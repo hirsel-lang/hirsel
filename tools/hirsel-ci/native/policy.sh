@@ -62,7 +62,7 @@ profile() {
     } >>"$d/profiles"
 }
 : >"$d/profiles"
-profile git git "$git_image" git ls-files diff log cat-file
+profile git git "$git_image" git ls-files ls-tree diff log cat-file
 profile hirsel hirsel "$hirsel_image" "$hirsel_image" check test fmt lock
 profile builder rt-build "$builder" "$builder" --runtime-build
 echo '])' >>"$policy"

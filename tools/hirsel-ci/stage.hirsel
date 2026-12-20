@@ -4,6 +4,22 @@ const STAGE: String = ".hirsel-ci-work"
 
 const IROH_PIN: String = "iroh@13a04e9d68a0035e8e04b0ef47cbf86ec788a1ad"
 
+const LAUNCHER_TESTS: String = "runtime/hirsel-launcher-shell/tests"
+
+fn test_fixture(dir: String) -> Option[String] {
+    match dir {
+        "compiler/hirsel-code-admission" => Some("wasm_laws=core/programs/wasm_laws"),
+        "compiler/hirsel-macho-input" => Some("host=\(INPUTS)/macho"),
+        "runtime/hirsel-launcher-shell/tests" => Some("host=\(INPUTS)/launcher/host"),
+        "tools/retrospective/observer" => Some("evidence=\(INPUTS)/settled"),
+        _ => None,
+    }
+}
+
+fn isolated_root(root: String) -> String {
+    "\(STAGE)/standalone/\(root)"
+}
+
 fn stage_root(root: String) -> String {
     if staged_root(root) {
         return "\(STAGE)/\(std.path.name(root))"
@@ -33,11 +49,36 @@ fn write_source(h: Host, path: String, data: Bytes) -> Result[(), String] waits 
     Ok(())
 }
 
+fn stage_pack(h: Host, dest: String) -> Result[(), String] waits {
+    for file in ["hirsel.hcfg", "hirsel.lock"] {
+        write_source(h, "\(dest)/\(file)", load(h.root, "\(PACK)/\(file)")?)?
+    }
+    for dir in ["host", "unicode", "evaluator", "source"] {
+        copy_source(h, "\(PACK)/\(dir)", "\(dest)/\(dir)")?
+    }
+    for dir in ["pack-ops", "pack-runtime"] {
+        copy_source(h, "crates/hirsel-core-rt/\(dir)", "\(dest)/\(dir)")?
+    }
+    let files = paths(h, ["ls-tree", "-rz", "--name-only", MOD_TREE])?
+    for file in files {
+        if !std.path.is_valid(file) {
+            return Error("invalid module path \(file)")
+        }
+        let path = "\(dest)/mod/\(file)"
+        let _ = std.dir.create_dir_all(h.root, parent(path)) ?=> |_| "cannot stage \(path)"
+        write_source(h, path, capture(h, "git", ["cat-file", "blob", "\(MOD_TREE)/\(file)"])?)?
+    }
+    Ok(())
+}
+
 fn stage_fixture(h: Host, root: String) -> Result[(), String] waits {
     let dest = stage_root(root)
     std.dir.create_dir(h.root, dest) ?=> |_| "need a fresh fixture workspace: \(dest)"
     let name = std.path.name(root)
     let mut members: List[String] = [clone(name)]
+    if root == PACK {
+        return stage_pack(h, dest)
+    }
     if root == SCHEMA {
         copy_source(h, "\(root)/app", "\(dest)/app")?
         write_source(
@@ -114,26 +155,64 @@ fn stage_fixture(h: Host, root: String) -> Result[(), String] waits {
     write_source(h, "\(dest)/hirsel.hcfg", string.as_bytes(body))
 }
 
+fn stage_standalone(h: Host, root: String, path: String) -> Result[(), String] waits {
+    copy_source(h, root, path)?
+    if root == LAUNCHER_TESTS {
+        let body = read_text(h.root, "tools/self-hosting/prepared_launcher_bind.hirsel")?
+        let Some((binder, _)) = string.split_once(body, "\nfn es_sort_sym_keys(") else {
+            return Error("missing launcher binder boundary")
+        }
+        return write_source(h, "\(path)/binder.hirsel", string.as_bytes(binder))
+    }
+    let compiler = match root {
+        "core/programs/source" => "compiler/hirsel-source",
+        "core/programs/unicode_text" => "compiler/hirsel-unicode-text",
+        "core/programs/hcompiler" => "compiler/hirsel-compiler",
+        "core/programs/workspace_analysis" => "compiler/hirsel-workspace-analysis",
+        _ => return Ok(()),
+    }
+    for (_, file) in package_sources(document(h.root, "\(root)/hirsel.hcfg")?)? {
+        if !std.path.is_valid(file) {
+            return Error("invalid template source \(file)")
+        }
+        let dest = "\(path)/\(file)"
+        let _ = std.dir.create_dir_all(h.root, parent(dest)) ?=> |_| "cannot stage \(dest)"
+        write_source(h, dest, load(h.root, "\(compiler)/\(file)")?)?
+    }
+    Ok(())
+}
+
+fn fixture_lock(h: Host, root: String, tracked: bool, dry: bool) -> Result[(), String] waits {
+    let path = if staged_root(root) {
+        stage_root(root)
+    } else {
+        isolated_root(root)
+    }
+    show(h, "stage \(root) -> \(path)")?
+    if !dry {
+        if staged_root(root) {
+            stage_fixture(h, root)?
+        } else {
+            stage_standalone(h, root, path)?
+        }
+    }
+    let store = package_store(root)
+    if !tracked {
+        command(h, dry, ["lock", clone(path), "--offline", "--package-store", clone(store)])?
+    }
+    command(h, dry, ["lock", clone(path), "--frozen", "--package-store", clone(store)])
+}
+
 fn fixture_locks(h: Host, plan: Locks, dry: bool) -> Result[(), String] waits {
     if !dry && !list.is_empty(plan.staged) {
         std.dir.create_dir(h.root, STAGE) ?=> |_| "need a fresh \(STAGE)"
     }
     let mut failed = 0u64
     for root in plan.staged {
-        let path = stage_root(root)
-        show(h, "stage \(root) -> \(path)")?
-        if !dry {
-            if let Error(why) = stage_fixture(h, root) {
-                failed += 1
-                show(h, "cannot stage \(root): \(why)")?
-                continue
-            }
+        if let Error(why) = fixture_lock(h, root, list.contains(plan.tracked, root), dry) {
+            failed += 1
+            show(h, "cannot stage \(root): \(why)")?
         }
-        let store = package_store(root)
-        if root != EXPLAIN {
-            command(h, dry, ["lock", clone(path), "--offline", "--package-store", clone(store)])?
-        }
-        command(h, dry, ["lock", clone(path), "--frozen", "--package-store", clone(store)])?
     }
     if failed != 0 {
         return Error("\(failed) fixture workspaces not staged")

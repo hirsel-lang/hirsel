@@ -12,7 +12,8 @@ AArch64 GNU cross compiler. Pass the staged Linux x86-64 kit directory
 and, for Darwin, the Zig SDK's `libSystem.tbd`. Use `all` to compile the
 emitter once for all three targets. A single target name also works.
 Runners can supply `HIRSEL` (the executable), `RT_BUILD` and `LIBSYSTEM_TBD`
-as absolute paths instead.
+as absolute paths instead. The build installs a read-only executable copy
+of the runtime builder beside the target directories for the Exec policy.
 
 Use trusted, protected executable images and paths containing only letters,
 digits, slash, dot, underscore, plus or hyphen. The build stages an offline
@@ -80,7 +81,12 @@ tools/hirsel-ci/workspace.sh target/ci-laws
   core signatures. Lint checks graph resolution and verifies each distinct
   selected workspace lock with `hirsel lock --frozen`. Check and test also
   use frozen resolution. Test runs packages declaring tests, two children
-  per invocation, with `--rerun` and `--no-cache-write`. Empty selections, missing bodies, cached
+  per invocation, with `--rerun` and `--no-cache-write`. It passes declared
+  stream, Tasks, Clock and Random test grants, including run overrides.
+  Use `test --grant Fs`, `--grant Net` or `--grant Telemetry` to approve
+  those additional classes for tests declaring them. The compiler applies
+  each test's effective policy. Program grants and dependency authority
+  do not authorize a test. Empty selections, missing bodies, cached
   passes, incomplete runs and truncated reports fail. Checked refusals
   alone cannot pass. Git and gate output limits are 16 MiB stdout and
   4 MiB stderr per process. Overflow fails explicitly.
@@ -97,8 +103,9 @@ tools/hirsel-ci/workspace.sh target/ci-laws
 Use `hirsel_ci graph` to see the current packages, workspaces, edges and pins.
 The graph follows pack-host staged members to the source packages used by
 [its staging script](../pack-host/native/stage.sh). When the module is absent,
-Git must have the pinned commit for its manifest. Run staging before
-checking the host. A resolved edge does not verify a generated file or lock.
+Git must have the pinned commit for its manifest and sources. CI stages
+the host workspace separately and verifies its tracked lock. Building the
+generated host sources and foreign archives remains a separate operation.
 
 The graph maps staged paths to source packages, SDK producers and
 a single pinned Iroh tree. The schema fixture's missing member is supplied by
@@ -123,11 +130,14 @@ hirsel_ci lint
   using `core/vendor` and verifies them frozen. It leaves generated locks in
   the checkout. The command verifies existing untracked locks without
   overwriting them. It does not update a tracked lock.
-* `stage` requires a fresh `.hirsel-ci-work`. It copies eight staged
-  workspaces including runtime integration, relocates the explain lock,
-  and creates the other seven offline.
-  Every staged lock must pass frozen resolution. Package lint, check and test
-  use these locations. Formatting uses tracked source paths.
+* `stage` requires a fresh `.hirsel-ci-work`. It stages fixture workspaces
+  and isolates standalone packages nested under workspaces that do not
+  list them. It copies the declared compiler sources into their toolchain
+  templates and extracts the launcher's binder for the slot tests.
+  It preserves tracked locks, creates missing locks offline and checks
+  every staged lock frozen. A failed fixture does not prevent checking
+  the rest. Package lint, check and test use these locations. Formatting
+  uses tracked source paths and the staged module for pack-host.
 * A trusted runner supplies `.hirsel-ci-inputs` for the tested revision.
   It contains the generated `diag_data.hirsel` from the core diagnostic
   generator, `place_sdk/` from `hirsel sdk hirsel` on the fleet holder,
@@ -136,6 +146,14 @@ hirsel_ci lint
   and witness share that revision and resolve typed QUIC from `core/vendor`.
 * Populate `packages/` with the vendor closure and the platform auth roots
   for `tools/toolchain-dist/platform`. Resolution stays offline.
+* On Linux x86-64, run `tools/hirsel-ci/native/fixtures.sh INPUTS` with
+  `RT_BUILD` set to populate the input directory's `macho/` and
+  `launcher/host/` test fixtures. The package tests also use the checkout's
+  `core/programs/wasm_laws`. The pinned CLI needs its matching installed
+  `core-packages` archives for packages with toolchain dependencies.
+* Supply `settled/case` from the [transfer history recording](../retrospective/README.md#record)
+  under the same input directory. The observer reads `settled/` as its
+  read-only `evidence` fixture.
 
 ## Specialized gates
 

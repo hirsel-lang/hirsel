@@ -25,6 +25,9 @@ native=tools/hirsel-ci/native
 mkdir -p "$work"
 stage=$(mktemp -d "$work/build.XXXXXXXX")
 trap 'rm -rf -- "$stage"' EXIT
+install -m500 "$RT_BUILD" "$stage/rt-build"
+RT_BUILD=$PWD/$work/rt-build
+mv -f "$stage/rt-build" "$RT_BUILD"
 tools/hirsel-ci/workspace.sh "$stage/work"
 cp "$native/process.hirsel" "$stage/work/ci/"
 sed -i 's/Program(module: Some("main"))/Program(module: Some("main"), grants: Some([Stdin, Stdout, Stderr, Dir(".")]))/' "$stage/work/ci/hirsel.hcfg"
