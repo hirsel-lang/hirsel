@@ -1,0 +1,181 @@
+type Record: codec {
+    id: u64,
+    payload: Bytes,
+    value: u64,
+}
+
+type Hit: key + codec {
+    id: u64,
+    value: u64,
+}
+
+const GROUP: u64 = 32
+
+fn fixture(groups: u64) -> Bytes {
+    let mut t: parquet.Table[Record] = result.unwrap(parquet.table(Uncompressed, GROUP))
+    for id in 0u64 .. groups * GROUP {
+        let octet: u8 = int.narrow(id % 256)
+        let row = Record(id, payload: list.filled(1024, octet), value: id % GROUP)
+        result.unwrap(parquet.append(mut t, row))
+    }
+    parquet.table_finish(take t)
+}
+
+fn predicate(which: String) -> Option[parquet.Pred] {
+    match which {
+        "cluster" => Some(Lt("id", Unsigned(3))),
+        "scatter" => Some(Eq("value", Unsigned(7))),
+        "dense" => None,
+        "empty" => Some(Ge("value", Unsigned(GROUP))),
+        _ => fail("unknown query")
+    }
+}
+
+fn full_read(raw: Bytes, which: String) -> List[Hit] {
+    let file = result.unwrap(parquet.open(raw, parquet.limits()))
+    let reader: parquet.Reader[Record] = result.unwrap(parquet.reader(file, Exact))
+    let plan = result.unwrap(parquet.plan(file, parquet.typed_query(reader, None, None)))
+    assert(list.len(plan.groups) == list.len(file.groups))
+    let mut hits: List[Hit] = []
+    for n in 0u64 .. list.len(file.groups) {
+        let rows = result
+            .unwrap(parquet.read_rows(reader, file, plan, n, raw, [], parquet.limits()))
+        for row in rows {
+            let octet: u8 = int.narrow(row.id % 256)
+            assert(row.payload == list.filled(1024, octet))
+            if which == "dense"
+                || (which == "cluster" && row.id < 3)
+                || (which == "scatter" && row.value == 7) {
+                list.push(mut hits, Hit(id: row.id, value: row.value))
+            }
+        }
+    }
+    take hits
+}
+
+type Reply = Body(u64, Bytes) | Interrupted(Bytes) | Refused
+
+type Read = scoped fn(u64, u64) -> Reply waits
+
+type Cache {
+    size: u64,
+    parts: parquet.Spans,
+    data: Bytes,
+}
+
+type Trace {
+    requests: List[(u64, u64)],
+    arrivals: List[(u64, u64)],
+    wire: u64,
+    peak: u64,
+    first_ns: Option[u64],
+}
+
+fn empty(size: u64) -> Cache {
+    Cache(size, parts: [], data: [])
+}
+
+fn trace() -> Trace {
+    Trace(requests: [], arrivals: [], wire: 0, peak: 0, first_ns: None)
+}
+
+fn fill(
+    mut cache: Cache,
+    mut log: Trace,
+    read: Read,
+    at: u64,
+    length: u64,
+) -> Result[(), ()] waits {
+    if length == 0 || at > cache.size || length > cache.size - at {
+        return Error(())
+    }
+    if list.len(cache.data) == cache.size || list.contains(cache.parts, (at, length)) {
+        return Ok(())
+    }
+    for attempt in 0u64 .. 2 {
+        list.push(mut log.requests, (at, length))
+        match read(at, length) {
+            Body(offset, take data) => {
+                let n = list.len(data)
+                list.push(mut log.arrivals, (offset, n))
+                log.wire += n
+                log.peak = order.max(log.peak, list.len(cache.data) + n)
+                if offset != at || n != length {
+                    return Error(())
+                }
+                if length == cache.size {
+                    cache.data = take data
+                } else {
+                    list.push(mut cache.parts, (at, length))
+                    list.append(mut cache.data, data)
+                    log.peak = order.max(log.peak, list.len(cache.data) + n)
+                }
+                return Ok(())
+            },
+            Interrupted(data) => {
+                let n = list.len(data)
+                list.push(mut log.arrivals, (at, n))
+                log.wire += n
+                log.peak = order.max(log.peak, list.len(cache.data) + n)
+            },
+            Refused => return Error(()),
+        }
+    }
+    Error(())
+}
+
+fn scan(
+    c: Clock,
+    start: u64,
+    mut cache: Cache,
+    mut log: Trace,
+    read: Read,
+    whole: bool,
+    which: String,
+) -> Result[List[Hit], ()] waits {
+    log.peak = list.len(cache.data)
+    if whole {
+        let size = cache.size
+        fill(mut cache, mut log, read, 0, size)?
+    }
+    let file = loop {
+        match parquet.open_staged(cache.size, cache.data, cache.parts, parquet.limits()) {
+            Ok(Ready(take f)) => break take f,
+            Ok(Need(ranges)) => {
+                for (at, length) in ranges {
+                    fill(mut cache, mut log, read, at, length)?
+                }
+            },
+            Error(_) => return Error(()),
+        }
+    }
+    let reader: parquet.Reader[Hit] = result.unwrap(parquet.reader(file, Exact))
+    let plan = result
+        .unwrap(parquet.plan(file, parquet.typed_query(reader, None, predicate(which))))
+    let mut hits: List[Hit] = []
+    for n in 0u64 .. list.len(plan.groups) {
+        if !whole {
+            let ranges = parquet.group_ranges(file, plan, n, parquet.limits()) ?=> |_| ()
+            for (at, length) in ranges {
+                fill(mut cache, mut log, read, at, length)?
+            }
+        }
+        let rows = parquet.read_rows(
+            reader,
+            file,
+            plan,
+            n,
+            cache.data,
+            cache.parts,
+            parquet.limits(),
+        )
+            ?=> |_| ()
+        for row in rows {
+            if log.first_ns == None {
+                log.first_ns = Some(host.mono_ns(c) - start)
+            }
+            list.push(mut hits, clone(row))
+        }
+    }
+    Ok(take hits)
+}

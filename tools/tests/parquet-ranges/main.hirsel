@@ -1,0 +1,155 @@
+fn peak_kib(proc: Dir) -> String waits {
+    let mut status = string.new()
+    result.unwrap(std.file.read_string(proc, mut status, "status"))
+    let mut at = 0u64
+    while let Some((line, next)) = string.next_line(status, at) {
+        if let Some(peak) = string.strip_prefix(line, "VmHWM:") {
+            let kib = option.unwrap(string.strip_suffix(peak, " kB"))
+            return string.from(string.trim_ascii(kib))
+        }
+        at = next
+    }
+    fail("missing peak resident memory")
+}
+
+fn lanes() -> s3.LaneConfig {
+    s3.LaneConfig(requested_lanes: 1, lane_bytes: 4194304)
+}
+
+fn remote(o: s3.Opener, name: String, pin: s3.Revision, at: u64, length: u64) -> Reply waits {
+    let range = s3.GetRange(
+        key: clone(name),
+        lo: at,
+        revision: pin,
+        hi: at + length,
+        buffer: list.with_capacity(length),
+        deadline: s3.opener_deadline_ms(o, 30000),
+    )
+    let (response, take data) = s3.read_range(o, take range)
+    match response {
+        Ok(meta) => {
+            assert(result.unwrap(s3.revision(meta)) == pin)
+            Body(at, take data)
+        },
+        Error(e) => fail(s3.error_text(e)),
+    }
+}
+
+fn measure(
+    proc: Dir,
+    c: Clock,
+    out: Stdout,
+    client: s3.Client,
+    name: String,
+    size: u64,
+    which: String,
+    whole: bool,
+    expected: Option[List[Hit]],
+) waits {
+    let o = s3.opener(client)
+    let monitor = s3.request_monitor(client)
+    let mut pin: s3.Revision = Latest
+    let mut cache = empty(size)
+    for warm in [false, true] {
+        let before = s3.request_counts(monitor, ObjectRequest(S3FetchRange))
+        let mut log = trace()
+        let heads = s3.request_counts(monitor, ObjectRequest(S3Head))
+        let start = host.mono_ns(c)
+        if !warm {
+            let meta = result.unwrap(s3.stat(o, name, Latest, s3.opener_deadline_ms(o, 30000)))
+            assert(meta.size == size)
+            pin = result.unwrap(s3.revision(meta))
+        }
+        let read = scoped fn(at: u64, length: u64) -> Reply waits {
+            remote(o, name, pin, at, length)
+        }
+        let hits = result.unwrap(scan(c, start, mut cache, mut log, read, whole, which))
+        let elapsed = host.mono_ns(c) - start
+        let after = s3.request_counts(monitor, ObjectRequest(S3FetchRange))
+        let opened = s3.request_counts(monitor, ObjectRequest(S3Head)).attempts - heads.attempts
+        assert(
+            opened
+                == if warm {
+                    0u64
+                } else {
+                    1u64
+                },
+        )
+        let attempts = after.attempts - before.attempts
+        assert(attempts == list.len(log.requests) && log.arrivals == log.requests)
+        if warm {
+            assert(attempts == 0)
+        }
+        if let Some(rows) = view expected {
+            assert(hits == rows)
+        }
+        let mut sum = 0u64
+        for hit in hits {
+            sum += hit.id + hit.value
+        }
+        let rss = peak_kib(proc)
+        let first = match log.first_ns {
+            Some(ns) => "\(ns)",
+            None => "NA",
+        }
+        result
+            .unwrap(stdout.write(
+            out, "\(name),\(size),\(which),\(whole),\(warm),\(list.len(hits)),\(sum),\(attempts + opened),\(list.len(log.requests) + opened),\(log.wire),\(log.peak),\(first),\(elapsed),\(rss)\n",
+        ))
+    }
+}
+
+pub fn main(
+    argv: Args,
+    d: Dir,
+    proc: Dir,
+    n: Net,
+    tasks: Tasks,
+    c: Clock,
+    r: Random,
+    out: Stdout,
+) -> Result[(), Exit] waits {
+    let mode = option.unwrap(args.get(argv, 0))
+    let groups: u64 = result.unwrap(int.parse_uint(option.unwrap(args.get(argv, 1)), 10))
+    let name = if groups == 4 {
+        "events.parquet"
+    } else {
+        "rows-\(groups).parquet"
+    }
+    if mode == "write" {
+        assert(groups != 4)
+        let raw = fixture(groups)
+        result.unwrap(std.file.write(d, name, raw))
+        result.unwrap(stdout.write(out, "\(list.len(raw))\n"))
+        return Ok(())
+    }
+    let size: u64 = result.unwrap(int.parse_uint(option.unwrap(args.get(argv, 2)), 10))
+    let which = option.unwrap(args.get(argv, 3))
+    let arm = option.unwrap(args.get(argv, 4))
+    assert(arm == "whole" || arm == "ranges")
+    let expected = if mode == "verify" {
+        let mut raw: Bytes = []
+        result.unwrap(std.file.read(d, mut raw, name))
+        assert(list.len(raw) == size)
+        Some(full_read(raw, which))
+    } else {
+        assert(mode == "time")
+        None
+    }
+    let place = s3.Bucket(
+        endpoint: "http://127.0.0.1:19074",
+        aws_region: "us-east-1",
+        bucket: "drill",
+        prefix: "",
+        style: Path,
+    )
+    let seed = result.unwrap(secret.seal(string.into_bytes("reader-fixture-secret"), "kdf"))
+    let keys = std.cred.from_secret("reader", take seed, "")
+    let due = std.clock.deadline_after_ms(host.mono_ns(c), 30000)
+    let client = match s3.start(n, tasks, take place, take keys, None, System, c, r, lanes(), due) {
+        Ok(take opened) => take opened,
+        Error(e) => fail(s3.error_text(e)),
+    }
+    measure(proc, c, out, client, name, size, which, arm == "whole", expected)
+    Ok(())
+}
