@@ -5,6 +5,7 @@ import CheckedIR.Validate
 import CheckedIR.Eval
 import CheckedIR.Spec
 import CheckedIR.EvidenceData
+import CheckedIR.Witness
 
 namespace CheckedIR
 namespace WitnessCheck
@@ -46,52 +47,6 @@ theorem isTailMaskCounterexample_sound (vb : ValidScalarBody) (n w : UInt64)
     · rfl
     · rw [hc] at h; cases h
   exact checkExactTailMask_false_imp_not n.toNat w.toNat mask hfalse hmask
-
-structure WitnessRecord where
-  kind : String
-  selector : String
-  inputs : List UInt64
-  outcome : String
-  value : Option UInt64
-  detail : String
-  deriving Repr
-
-private def jsonEscape (s : String) : String :=
-  s.foldl (fun acc c =>
-    match c with
-    | '"' => acc ++ "\\\""
-    | '\\' => acc ++ "\\\\"
-    | '\n' => acc ++ "\\n"
-    | '\r' => acc ++ "\\r"
-    | '\t' => acc ++ "\\t"
-    | _ => acc.push c) ""
-
-private def jsonQuote (s : String) : String :=
-  "\"" ++ jsonEscape s ++ "\""
-
-private def jsonUInt64List (xs : List UInt64) : String :=
-  "[" ++ String.intercalate "," (xs.map fun x => toString x.toNat) ++ "]"
-
-private def jsonOptUInt64 : Option UInt64 → String
-  | some v => toString v.toNat
-  | none => "null"
-
-def WitnessRecord.toJson (w : WitnessRecord) : String :=
-  "{" ++
-  "\"kind\":" ++ jsonQuote w.kind ++ "," ++
-  "\"selector\":" ++ jsonQuote w.selector ++ "," ++
-  "\"inputs\":" ++ jsonUInt64List w.inputs ++ "," ++
-  "\"outcome\":" ++ jsonQuote w.outcome ++ "," ++
-  "\"value\":" ++ jsonOptUInt64 w.value ++ "," ++
-  "\"detail\":" ++ jsonQuote w.detail ++
-  "}"
-
-private def outcomeTag : Outcome → String
-  | .returned _ => "returned"
-  | .failed _ => "failed"
-  | .unreachable => "unreachable"
-  | .unsupported _ => "unsupported"
-  | .outOfFuel => "out_of_fuel"
 
 private def boundaryNames : List UInt64 :=
   [0, 1, 2, 63, 64, 65, 127, 128, 129, UInt64.ofNat (2 ^ 64 - 1)]

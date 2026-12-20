@@ -172,5 +172,65 @@ private def checkNarrow : Bool :=
 theorem narrow_in_range_and_overflow : checkNarrow = true := by
   decide
 
+/-- The shape Direct emits for `f(a, b, c, d, e, x, y, z) = y`: five register
+parameters, the frame pointer as sixth entry parameter (value 5), and a placed
+read of frame field 1. -/
+private def frameBody (field : Nat) (base : AddressBase) : Body :=
+  { taskBase := 0
+    values := 7
+    sites := []
+    origins := [{ site := 0, cleaning := false }, { site := 0, cleaning := false }]
+    raises := [0]
+    addresses := [{ base := base, steps := { start := 0, len := 1 } }]
+    steps := [.field field]
+    blocks := [{ params := { start := 0, len := 6 }, insts := { start := 0, len := 2 }, term := .ret { start := 6, len := 1 } }]
+    insts := [.place 0 none, .read 6 0]
+    calls := []
+    args := []
+    edges := []
+    arms := []
+    pool := [0, 1, 2, 3, 4, 5, 6]
+    spelling := "" }
+
+private def readsFrame : Bool :=
+  match validateScalarBody (frameBody 1 (.value 5)) 3 with
+  | .ok vb =>
+    evalValid vb [10, 11, 12, 13, 14, 15, 16, 17] == .returned [16] &&
+    evalValid vb [10, 11, 12, 13, 14, 15, 16] == .unsupported "entry argument count mismatch"
+  | .error _ => false
+
+theorem frame_field_reads_its_argument : readsFrame = true := by
+  decide
+
+theorem rejects_field_beyond_frame :
+    isErr (validateScalarBody (frameBody 3 (.value 5)) 3) = true := by
+  decide
+
+theorem rejects_read_from_register_param :
+    isErr (validateScalarBody (frameBody 1 (.value 4)) 3) = true := by
+  decide
+
+theorem rejects_frame_without_extra_args :
+    isErr (validateScalarBody (frameBody 1 (.value 5))) = true := by
+  decide
+
+theorem rejects_too_many_extra_args :
+    isErr (validateScalarBody (frameBody 1 (.value 5)) (maxExtraArgs + 1)) = true := by
+  decide
+
+theorem rejects_placed_frame_fail_edge :
+    isErr (validateScalarBody { frameBody 1 (.value 5) with insts := [.place 0 (some 0), .read 6 0] } 3) = true := by
+  decide
+
+/-- The frame pointer has no value: arithmetic on it cannot be given a meaning. -/
+private def pointerArithmetic : Bool :=
+  match validateScalarBody { frameBody 1 (.value 5) with
+      insts := [.place 0 none, .binary .bitXor .u64 6 5 5 none] } 3 with
+  | .ok vb => evalValid vb [10, 11, 12, 13, 14, 15, 16, 17] == .unsupported "undefined binary operand"
+  | .error _ => false
+
+theorem frame_pointer_value_is_unsupported : pointerArithmetic = true := by
+  decide
+
 end ValidatorTests
 end CheckedIR

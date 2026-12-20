@@ -75,17 +75,22 @@ succeed:
   subject selectors/signatures, required obligations, assumptions, and the
   selected proof consumer.
 - Pinned contracts (`proofs/checked-ir/contracts.json`,
-  `hirsel.verify.contracts.v1`) separately pin each claim ID's exact subjects,
-  obligations, and consumer contract digest (the SHA-256 of
-  `CheckedIR/LivenessBitmapContract.lean`). Dropping an obligation, changing a
-  subject, or editing the contract file without updating the pin is refused.
-- Each Lean consumer also pins one theorem, `CheckedIR.fileProof :
-  CheckedIR.RequiredTyped CheckedIR.EvidenceData.bundle`, and the shared base:
-  the Lean export (format 3.1.0) of `CheckedIR.TypedClaim` over the pinned roots,
-  with its byte length and SHA-256. A proof's export starts with exactly these
-  base bytes, so a per-build recheck needs only the Zstd-compressed suffix
-  (about 450 KB for `liveness.bitmap`) plus the installed base, and
-  `con-leche --verified` replays the whole reconstructed export.
+  `hirsel.verify.contracts.v2`) separately pin each claim ID's exact subjects,
+  obligations, contract module and its SHA-256, theorem, and statement. Dropping
+  an obligation, changing a subject, or editing a contract file without updating
+  its pin is refused.
+- `consumers.lean4` holds what every claim shares: the toolchain, project,
+  allowed axioms, the pinned `con-leche` checker, and the shared base, the Lean
+  export (format 3.1.0) of `CheckedIR.TypedClaim` over the pinned roots with its
+  byte length and SHA-256. A claim may not override a shared key, and its
+  statement's predicate must be a definition of that base. A proof's export
+  starts with exactly these base bytes, so a per-build recheck needs only the
+  Zstd-compressed suffix (about 450 KB for `liveness.bitmap`) plus the installed
+  base, and `con-leche --verified` replays the whole reconstructed export.
+- The native recheck compiles every claim pinned with a Lean consumer into a
+  `recheck_claims()` table at staging. Seeds staged before contracts v2 emit a
+  single `recheck_claim()`; `stage_hirsel` then stages once from a private view
+  in that shape and restages with the result.
 
 ## Offline Recheck (`hirsel verify --recheck`)
 
@@ -95,7 +100,7 @@ mkdir offline && mv proof offline/ && mv offline/proof/image offline/compiler-el
 hirsel verify --recheck proof --only liveness.bitmap --image ./compiler-elf --json
 ```
 
-`hirsel verify --recheck DIR --only CLAIM --image FILE [--json]` reads
+`--only` takes a claim name or ID. `hirsel verify --recheck DIR --only CLAIM --image FILE [--json]` reads
 `evidence.json` and `proof.zst` from `DIR`; `FILE` is the placed executable,
 read as data and never run. A native producer command (`hirsel verify
 <package-dir>`) is deferred; `verify_cli.py` produces bundles. The launcher's built-in verifier, with no Lean
@@ -128,13 +133,25 @@ development launcher first. Release toolchains do not ship them yet.
 
 - **One reusable acyclic scalar IR semantics** (`CheckedIR/Validate.lean` and
   `CheckedIR/Eval.lean`): validates table bounds, edge-argument arities,
-  signatures, and strict topological block ranks (rejecting cycles, address ops,
-  cleanup raises, signed ops outside the fragment, and unknown runtime calls),
-  and proves general termination (`evalValid_ne_outOfFuel`).
+  signatures, and strict topological block ranks (rejecting cycles, address ops
+  other than extra-argument reads, cleanup raises, signed ops outside the
+  fragment, and unknown runtime calls), and proves general termination
+  (`evalValid_ne_outOfFuel`). A signature with more than 6 scalar parameters
+  enters with 6: the first 5 arguments and a frame pointer, from which
+  `place a none; read v a` at field `k` reads argument `5 + k` (up to 16 extra).
+- **Fuel from validation**: `evalValid_eq_fuel` shows that any fuel above the
+  validated entry rank gives the same result, so a proof fixes fuel 64 and
+  discharges `decidedShape` (body, no extra arguments, rank bound) by kernel
+  `decide`. Rank changes from graph rewrites need no proof edits.
 - **Composed all-`u64` bitmap proofs** (`CheckedIR/LivenessBitmap.lean`):
   proves `liveness.words_for` satisfies `minimumWords` for every `n : UInt64`,
   `liveness.tail_mask` satisfies `exactTailMask` for every valid `(n, w)`, and
   their composition `liveness_bitmap_composed`.
+- **`member.is_power_of_two`** (`CheckedIR/PowerOfTwo.lean`,
+  `CheckedIR/PowerOfTwoContract.lean`, claim `PowerOfTwoTyped`): for every
+  `x : UInt64` the result is `1` iff `x = 2^k` for some `k < 64`, else `0`. Its
+  witness checker (`CheckedIR/PowerOfTwoWitness.lean`) evaluates `0`, `MAX` and
+  `2^k - 1`, `2^k`, `2^k + 1` for each `k < 64`.
 - **Independent statement and axiom check**
   (`CheckedIR/LivenessBitmapContract.lean`, claim in `CheckedIR/TypedClaim.lean`):
   proves `fileProof : RequiredTyped EvidenceData.bundle`, whose conjuncts are
@@ -181,34 +198,19 @@ What remains in the trusted computing base:
   and runs `CheckedIR.Decode.decodeEvidence` during elaboration.
 - The Lean 4.35 kernel and `lake` build driver.
 
-## Next Consumer: Store `Sequence` (`sequence_successor`)
+## Workspace Packages
 
-The next target on this same boundary is `sequence_successor` in
-`core/programs/store/transfer-prepared.hirsel`, built through
-`core/programs/store/store-index-build.hirsel`:
+`verify_cli.py` builds a member of a workspace other than the compiler (for
+example `core/programs/store`) with the verified producer from its Direct
+capture: the driver's two `capture-paths --production` rounds (manifests, then
+sources), `hirsel.lock` when the first round lists no paths, `@store/<root>`
+keys from `core/vendor/<2>/<62>` (the compiler binds each by identity), std@1 when the
+plan asks for it, on the development shell kit.
+The evidence must carry that image, shell, descriptor and
+`package_sources_digest(member, std, capture)`.
 
-1. **Evidence export — already supported without schema changes**:
-   `main.hirsel` already accepts `--evidence-def`<!-- doc-ref: external --> on resident `--package`
-   standalone requests (`package_request`), exporting `hirsel.evidence.v2` with
-   `package_sources_digest` and the placed standalone `image_sha256`. Select
-   `--evidence-def transfer.sequence_successor`<!-- doc-ref: external --> on the store index package.
-2. **Signature and calling-convention detail**:
-   `sequence_successor` takes 8 scalar arguments (`7 x u32, bool -> bool`),
-   exceeding Direct's 6 register arguments. The lowered IR keeps 6 scalar entry
-   parameters plus a 7th extra-argument frame pointer (`entry_params == 7`), and
-   loads arguments 6 and 7 via two fixed-offset `Read` instructions from that
-   frame pointer (`AddressBase.local` / `AddressBase.param` with byte offset).
-3. **Minimal reusable semantics extension**:
-   Extend `CheckedIR/Validate.lean` and `CheckedIR/Eval.lean` once with a
-   read-only `extraArgs : List UInt64` parameter table for fixed-offset loads
-   from the extra-arg base pointer (keeping `hirsel.evidence.v2` unchanged, since
-   `addresses`, `steps`, and `Read` are already emitted in the canonical body).
-   All arithmetic, comparisons, branches, switches, and `u32`/`bool` narrowing
-   reuse the existing `CheckedIR.Eval` evaluator unchanged.
-4. **Contract and proof**:
-   Register a new claim ID (e.g. `hirsel.claim.store.sequence.v1`) in
-   `proofs/checked-ir/contracts.json` and the package's `verify.json`, prove
-   bidirectional equivalence between `evalValid` on exported
-   `transfer.sequence_successor` and the pure `SequenceProofs.publish` relation
-   over all `(u32)^7 x bool`, and retire the legacy source-extraction proof once
-   the checked-IR claim is green in CI.
+Store's `transfer.sequence_successor` (`7 x u32, bool -> bool`) uses this
+path: its entry has 6 parameters and reads arguments 5 to 7 from the frame
+pointer. A claim for it adds its predicate to `CheckedIR/TypedClaim.lean`
+(changing the base pin), its contract module, and a row in `contracts.json` and
+the package's `verify.json`.

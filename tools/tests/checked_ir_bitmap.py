@@ -197,7 +197,7 @@ def _check_mutation(label: str, old: str, new: str, want_selector: str, want_inp
     evidence = res["evidence"]
     assert evidence["build"]["image_sha256"] == res["candidate_sha256"]
     contracts = verify_cli.load_contracts(ROOT)
-    consumer_cfg = contracts["claims"]["hirsel.claim.liveness.bitmap.v2"]["consumers"]["lean4"]
+    consumer_cfg = verify_cli.consumer_config(contracts, "hirsel.claim.liveness.bitmap.v2", "lean4")
     proof = verify_cli.run_lean_consumer(evidence, consumer_cfg, claim_name="liveness.bitmap",
                                          image=work / f"mut-{label}-out", root=ROOT)
     assert proof["result"] == "disproved", f"mutation {label} expected disproved, got {proof}"

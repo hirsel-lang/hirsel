@@ -1,4 +1,4 @@
-import Lean.Elab.Command
+import CheckedIR.AxiomAudit
 import CheckedIR.LivenessBitmap
 import CheckedIR.TypedClaim
 
@@ -91,27 +91,6 @@ open LivenessBitmapContract in
 theorem fileProof : RequiredTyped EvidenceData.bundle :=
   ⟨claim_termination, claim_words_for_spec, claim_tail_mask_spec, claim_liveness_bitmap_composed⟩
 
-namespace LivenessBitmapContract
+audit_axioms
 
-open Lean in
-run_cmd do
-  let allowed := #[`propext, `Classical.choice, `Quot.sound]
-  let env ← getEnv
-  let mut seen : Array Name := #[]
-  let mut theorems : Nat := 0
-  for (name, info) in env.constants.toList do
-    let some module := env.getModuleIdxFor? name | continue
-    if [`Init, `Std, `Lean, `Lake].contains (env.header.moduleNames[module]!).getRoot then continue
-    if let .thmInfo _ := info then
-      theorems := theorems + 1
-      for axiomName in ← collectAxioms name do
-        unless allowed.contains axiomName do
-          throwError "{name} depends on unexpected axiom {axiomName}"
-        unless seen.contains axiomName do
-          seen := seen.push axiomName
-  if theorems == 0 then
-    throwError "the axiom audit found no theorem"
-  logInfo m!"axiom audit: {theorems} theorems depend on axioms: {seen.qsort Name.lt}"
-
-end LivenessBitmapContract
 end CheckedIR

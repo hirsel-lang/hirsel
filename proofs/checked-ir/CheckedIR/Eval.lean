@@ -114,7 +114,9 @@ def evalUnsignedCompare (op : CompareOp) (ty : IntTy) (a b : UInt64) : Option UI
       | .ge => b ≤ a
     some (if hold then 1 else 0)
 
-def stepInst (b : Body) (env : Env) (inst : Inst) : StepOutcome :=
+/-- One instruction. `frame` holds the read-only extra arguments; the frame pointer
+itself stays unbound, so any use of it other than a fixed field read is unsupported. -/
+def stepInst (b : Body) (frame : List UInt64) (env : Env) (inst : Inst) : StepOutcome :=
   match inst with
   | .const r bits => .next (env.set r bits)
   | .binary op ty r l x fail =>
@@ -147,13 +149,24 @@ def stepInst (b : Body) (env : Env) (inst : Inst) : StepOutcome :=
           | _, _ => .bad "undefined narrow operand"
         | _, _ => .bad "invalid narrow call shape"
       | _, _ => .bad "unsupported call"
+  | .place a none =>
+    match frameField b a with
+    | some k => if k < frame.length then .next env else .bad "extra-argument field beyond the frame"
+    | none => .bad "unsupported address"
+  | .read r a =>
+    match frameField b a with
+    | some k =>
+      match frame[k]? with
+      | some x => .next (env.set r x)
+      | none => .bad "extra-argument field beyond the frame"
+    | none => .bad "unsupported address"
   | _ => .bad "unsupported instruction"
 
-def stepInsts (b : Body) (env : Env) : List Inst → StepOutcome
+def stepInsts (b : Body) (frame : List UInt64) (env : Env) : List Inst → StepOutcome
   | [] => .next env
   | inst :: rest =>
-    match stepInst b env inst with
-    | .next env' => stepInsts b env' rest
+    match stepInst b frame env inst with
+    | .next env' => stepInsts b frame env' rest
     | other => other
 
 def causeKind : Cause → FailKind
@@ -174,20 +187,20 @@ def takeEdge (b : Body) (env : Env) (eid : Nat) : Option (Nat × Env) := do
   let env' ← env.bindMany (sliceList b.pool targetBlk.params) argVals
   some (e.target, env')
 
-def evalBlock (b : Body) : Nat → Nat → Env → Option FailKind → Outcome
+def evalBlock (b : Body) (frame : List UInt64) : Nat → Nat → Env → Option FailKind → Outcome
   | 0, _, _, _ => .outOfFuel
   | fuel + 1, blkIdx, env, pendingFail =>
     match b.blocks[blkIdx]? with
     | none => .unsupported "block index out of bounds"
     | some blk =>
-      match stepInsts b env (sliceList b.insts blk.insts) with
+      match stepInsts b frame env (sliceList b.insts blk.insts) with
       | .bad why => .unsupported why
-      | .branchFail fb kind => evalBlock b fuel fb env (some kind)
+      | .branchFail fb kind => evalBlock b frame fuel fb env (some kind)
       | .next env' =>
         match blk.term with
         | .jump eid =>
           match takeEdge b env' eid with
-          | some (target, nextEnv) => evalBlock b fuel target nextEnv pendingFail
+          | some (target, nextEnv) => evalBlock b frame fuel target nextEnv pendingFail
           | none => .unsupported "malformed jump edge"
         | .branch cond y n =>
           match env' cond with
@@ -195,7 +208,7 @@ def evalBlock (b : Body) : Nat → Nat → Env → Option FailKind → Outcome
           | some c =>
             let eid := if c != 0 then y else n
             match takeEdge b env' eid with
-            | some (target, nextEnv) => evalBlock b fuel target nextEnv pendingFail
+            | some (target, nextEnv) => evalBlock b frame fuel target nextEnv pendingFail
             | none => .unsupported "malformed branch edge"
         | .switch val ar ow =>
           match env' val with
@@ -203,7 +216,7 @@ def evalBlock (b : Body) : Nat → Nat → Env → Option FailKind → Outcome
           | some v =>
             let eid := (selectArm v (sliceList b.arms ar)).getD ow
             match takeEdge b env' eid with
-            | some (target, nextEnv) => evalBlock b fuel target nextEnv pendingFail
+            | some (target, nextEnv) => evalBlock b frame fuel target nextEnv pendingFail
             | none => .unsupported "malformed switch edge"
         | .raise _ (some _) => .unsupported "cleanup block unsupported"
         | .raise cause none => .failed (causeKind cause)
@@ -214,16 +227,26 @@ def evalBlock (b : Body) : Nat → Nat → Env → Option FailKind → Outcome
         | .propagate => .failed (pendingFail.getD .propagate)
         | .unreachable => .unreachable
 
-def evalBody (b : Body) (fuel : Nat) (args : List UInt64) : Outcome :=
+/-- Runs `b` on `args`. With `extra > 0` the first five arguments bind the register
+parameters and the last `extra` form the read-only frame behind the sixth. -/
+def evalBody (b : Body) (fuel : Nat) (args : List UInt64) (extra : Nat := 0) : Outcome :=
   match b.blocks[0]? with
   | none => .unsupported "body has no entry block"
   | some entry =>
-    match Env.empty.bindMany (sliceList b.pool entry.params) args with
-    | none => .unsupported "entry argument count mismatch"
-    | some env => evalBlock b fuel 0 env none
+    let params := sliceList b.pool entry.params
+    if extra = 0 then
+      match Env.empty.bindMany params args with
+      | none => .unsupported "entry argument count mismatch"
+      | some env => evalBlock b [] fuel 0 env none
+    else if entry.params.len ≠ registerParams ∨ args.length ≠ 5 + extra then
+      .unsupported "entry argument count mismatch"
+    else
+      match Env.empty.bindMany (params.take 5) (args.take 5) with
+      | none => .unsupported "entry argument count mismatch"
+      | some env => evalBlock b (args.drop 5) fuel 0 env none
 
 def evalValid (vb : ValidScalarBody) (args : List UInt64) : Outcome :=
-  evalBody vb.body (vb.entryRank + 1) args
+  evalBody vb.body (vb.entryRank + 1) args vb.extra
 
 private theorem evalUnsignedBinary_fail_eq (op : BinaryOp) (ty : IntTy) (a b : UInt64)
     (fail : Option Nat) (fb : Nat) (kind : FailKind)
@@ -235,8 +258,8 @@ private theorem evalUnsignedBinary_fail_eq (op : BinaryOp) (ty : IntTy) (a b : U
   · cases op <;> cases fail <;> simp at h
     all_goals split at h <;> simp at h <;> exact congrArg some h.1
 
-private theorem stepInst_branchFail_mem (b : Body) (env : Env) (inst : Inst) (fb : Nat) (kind : FailKind)
-    (h : stepInst b env inst = .branchFail fb kind) : instFailTarget b inst = some fb := by
+private theorem stepInst_branchFail_mem (b : Body) (frame : List UInt64) (env : Env) (inst : Inst) (fb : Nat) (kind : FailKind)
+    (h : stepInst b frame env inst = .branchFail fb kind) : instFailTarget b inst = some fb := by
   cases inst with
   | const _ _ => simp [stepInst] at h
   | binary op ty r l x fail =>
@@ -295,21 +318,28 @@ private theorem stepInst_branchFail_mem (b : Body) (env : Env) (inst : Inst) (fb
                         rcases h with ⟨rfl, _⟩
                         simp [instFailTarget, hc, hfail]
       · simp [hnm] at h
-  | place _ _ => simp [stepInst] at h
-  | read _ _ => simp [stepInst] at h
+  | place a f =>
+    cases f with
+    | some _ => simp [stepInst] at h
+    | none =>
+      simp only [stepInst] at h
+      split at h <;> (try split at h) <;> simp at h
+  | read r a =>
+    simp only [stepInst] at h
+    split at h <;> (try split at h) <;> simp at h
   | locate _ _ => simp [stepInst] at h
   | store _ _ => simp [stepInst] at h
   | drop _ _ => simp [stepInst] at h
   | tick _ => simp [stepInst] at h
 
-private theorem stepInsts_branchFail_mem (b : Body) (env : Env) (insts : List Inst) (fb : Nat) (kind : FailKind)
-    (h : stepInsts b env insts = .branchFail fb kind) :
+private theorem stepInsts_branchFail_mem (b : Body) (frame : List UInt64) (env : Env) (insts : List Inst) (fb : Nat) (kind : FailKind)
+    (h : stepInsts b frame env insts = .branchFail fb kind) :
     ∃ inst ∈ insts, instFailTarget b inst = some fb := by
   induction insts generalizing env with
   | nil => simp [stepInsts] at h
   | cons inst rest ih =>
     simp only [stepInsts] at h
-    cases hs : stepInst b env inst with
+    cases hs : stepInst b frame env inst with
     | next env' =>
       simp [hs] at h
       obtain ⟨i, hi, ht⟩ := ih env' h
@@ -317,7 +347,7 @@ private theorem stepInsts_branchFail_mem (b : Body) (env : Env) (insts : List In
     | branchFail fb' k' =>
       simp [hs] at h
       rcases h with ⟨rfl, rfl⟩
-      exact ⟨inst, List.mem_cons_self, stepInst_branchFail_mem b env inst fb' k' hs⟩
+      exact ⟨inst, List.mem_cons_self, stepInst_branchFail_mem b frame env inst fb' k' hs⟩
     | bad _ => simp [hs] at h
 
 private theorem selectArm_mem (val : UInt64) (arms : List Arm) (eid : Nat)
@@ -365,9 +395,9 @@ private theorem checkRanks_succ (b : Body) (ranks : List Nat) (h : checkRanks b 
   have hmem : (blk, blkIdx) ∈ b.blocks.zipIdx := List.mem_of_getElem? hzip
   exact (h.2 (blk, blkIdx) hmem s hs).2
 
-theorem evalBlock_ne_outOfFuel (b : Body) (ranks : List Nat) (h : checkRanks b ranks = true) :
+theorem evalBlock_ne_outOfFuel (b : Body) (frame : List UInt64) (ranks : List Nat) (h : checkRanks b ranks = true) :
     ∀ fuel blkIdx env pendingFail, ranks.getD blkIdx 0 < fuel →
-      evalBlock b fuel blkIdx env pendingFail ≠ .outOfFuel := by
+      evalBlock b frame fuel blkIdx env pendingFail ≠ .outOfFuel := by
   intro fuel
   induction fuel with
   | zero => intro _ _ _ hlt; omega
@@ -378,11 +408,11 @@ theorem evalBlock_ne_outOfFuel (b : Body) (ranks : List Nat) (h : checkRanks b r
     | none => simp
     | some blk =>
       simp only []
-      cases hsteps : stepInsts b env (sliceList b.insts blk.insts) with
+      cases hsteps : stepInsts b frame env (sliceList b.insts blk.insts) with
       | bad _ => simp
       | branchFail fb kind =>
         simp only []
-        obtain ⟨inst, hmem, hfail⟩ := stepInsts_branchFail_mem b env _ fb kind hsteps
+        obtain ⟨inst, hmem, hfail⟩ := stepInsts_branchFail_mem b frame env _ fb kind hsteps
         have hsucc : fb ∈ succsOfBlock b blk := by
           unfold succsOfBlock
           apply List.mem_append_left
@@ -492,10 +522,110 @@ theorem evalValid_ne_outOfFuel (vb : ValidScalarBody) (args : List UInt64) :
   | none => simp
   | some entry =>
     simp only []
-    cases hb : Env.empty.bindMany (sliceList vb.body.pool entry.params) args with
-    | none => simp
-    | some env =>
-      simp only []
-      exact evalBlock_ne_outOfFuel vb.body vb.ranks vb.h_ranks (vb.ranks.getD 0 0 + 1) 0 env none (by omega)
+    split
+    · cases hb : Env.empty.bindMany (sliceList vb.body.pool entry.params) args with
+      | none => simp
+      | some env =>
+        simp only []
+        exact evalBlock_ne_outOfFuel vb.body [] vb.ranks vb.h_ranks (vb.ranks.getD 0 0 + 1) 0 env none (by omega)
+    · split
+      · simp
+      · cases hb : Env.empty.bindMany ((sliceList vb.body.pool entry.params).take 5) (args.take 5) with
+        | none => simp
+        | some env =>
+          simp only []
+          exact evalBlock_ne_outOfFuel vb.body (args.drop 5) vb.ranks vb.h_ranks
+            (vb.ranks.getD 0 0 + 1) 0 env none (by omega)
+
+/-- Extra fuel never changes a run that finished. -/
+theorem evalBlock_fuel_mono (b : Body) (frame : List UInt64) :
+    ∀ (f g blkIdx : Nat) (env : Env) (pf : Option FailKind), f ≤ g →
+      evalBlock b frame f blkIdx env pf ≠ .outOfFuel →
+      evalBlock b frame g blkIdx env pf = evalBlock b frame f blkIdx env pf := by
+  intro f
+  induction f with
+  | zero => intro g blkIdx env pf _ h; simp [evalBlock] at h
+  | succ f ih =>
+    intro g blkIdx env pf hle h
+    obtain ⟨g, rfl⟩ : ∃ g', g = g' + 1 := ⟨g - 1, by omega⟩
+    have hle' : f ≤ g := by omega
+    simp only [evalBlock] at h ⊢
+    split <;> (try rfl)
+    rename_i blk hblk
+    simp only [hblk] at h
+    split <;> (try rfl)
+    · rename_i fb kind hs
+      simp only [hs] at h
+      exact ih g fb env (some kind) hle' h
+    · rename_i env' hs
+      simp only [hs] at h
+      split <;> (try rfl)
+      · rename_i eid hterm
+        simp only [hterm] at h
+        split <;> (try rfl)
+        rename_i target nextEnv hte
+        simp only [hte] at h
+        exact ih g target nextEnv pf hle' h
+      · rename_i cond y n hterm
+        simp only [hterm] at h
+        split <;> (try rfl)
+        rename_i c hc
+        simp only [hc] at h
+        split <;> (try rfl)
+        rename_i target nextEnv hte
+        simp only [hte] at h
+        exact ih g target nextEnv pf hle' h
+      · rename_i val ar ow hterm
+        simp only [hterm] at h
+        split <;> (try rfl)
+        rename_i v hv
+        simp only [hv] at h
+        split <;> (try rfl)
+        rename_i target nextEnv hte
+        simp only [hte] at h
+        exact ih g target nextEnv pf hle' h
+
+/-- Any fuel at or above the validated bound gives the validated run, so a proof may
+evaluate at a generous fixed fuel instead of restating the body's rank. -/
+theorem evalValid_eq_fuel (vb : ValidScalarBody) (args : List UInt64) (fuel : Nat)
+    (hf : vb.entryRank + 1 ≤ fuel) :
+    evalValid vb args = evalBody vb.body fuel args vb.extra := by
+  have hne := evalValid_ne_outOfFuel vb args
+  unfold evalValid evalBody at hne ⊢
+  split <;> (try rfl)
+  rename_i entry hentry
+  simp only [hentry] at hne
+  split
+  · rename_i hx
+    simp only [hx, ↓reduceIte] at hne
+    dsimp only
+    split <;> (try rfl)
+    rename_i env henv
+    simp only [henv] at hne
+    exact (evalBlock_fuel_mono _ _ _ _ _ _ _ hf hne).symm
+  · rename_i hx
+    simp only [hx, ↓reduceIte] at hne
+    dsimp only
+    split <;> (try rfl)
+    rename_i hcount
+    simp only [hcount, ↓reduceIte] at hne
+    split <;> (try rfl)
+    rename_i env henv
+    simp only [henv] at hne
+    exact (evalBlock_fuel_mono _ _ _ _ _ _ _ hf hne).symm
+
+/-- Links a kernel-decided fact about a decoded definition to its evaluation: the
+validated body is `body`, it reads no frame, and its validated rank fits in `fuel`. -/
+def decidedShape (body : Body) (fuel : Nat) : Except String ValidScalarBody → Bool
+  | .ok x => decide (x.body = body ∧ x.extra = 0 ∧ x.entryRank + 1 ≤ fuel)
+  | .error _ => false
+
+theorem evalValid_of_decided {d : Except String ValidScalarBody} {vb : ValidScalarBody}
+    (body : Body) (fuel : Nat) (hc : decidedShape body fuel d = true)
+    (h : d = .ok vb) (args : List UInt64) :
+    evalValid vb args = evalBody body fuel args := by
+  rw [h] at hc
+  obtain ⟨hb, hx, hf⟩ := of_decide_eq_true hc
+  rw [evalValid_eq_fuel vb args fuel hf, hb, hx]
 
 end CheckedIR

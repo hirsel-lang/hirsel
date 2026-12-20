@@ -22,14 +22,16 @@ import time
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
-if str(ROOT) not in sys.path:
-    sys.path.insert(0, str(ROOT))
+for path in (ROOT, HERE):
+    if str(path) not in sys.path:
+        sys.path.insert(0, str(path))
 
 from tools.compiler_cycle import development, session as producer
 from tools.compiler_cycle.cache import NativeBuildCache
 from tools.compiler_cycle.errors import Refused
 from tools.compiler_cycle.seed import read_sources
 from tools.lib.hashutil import sha256_bytes, sha256_file
+import package_capture as framing  # noqa: E402
 
 CONTRACTS_REL = Path("proofs/checked-ir/contracts.json")
 DEFAULT_TIMEOUT_S = 180
@@ -145,9 +147,21 @@ def load_contracts(root: Path = ROOT) -> dict:
     if not path.is_file() or path.is_symlink():
         raise Refused(f"missing pinned contract registry: {path}")
     doc = json.loads(path.read_text(encoding="utf-8"))
-    if doc.get("format") != "hirsel.verify.contracts.v1" or not isinstance(doc.get("claims"), dict):
+    if (doc.get("format") != "hirsel.verify.contracts.v2" or not isinstance(doc.get("claims"), dict)
+            or not isinstance(doc.get("consumers"), dict)):
         raise Refused(f"invalid contract registry format in {path}")
     return doc
+
+
+def consumer_config(contracts: dict, claim_id: str, consumer: str) -> dict:
+    """The shared `consumers.<consumer>` config with the claim's own keys; a claim may not override a shared key."""
+    shared = contracts["consumers"].get(consumer)
+    own = contracts["claims"][claim_id].get("consumers", {}).get(consumer)
+    if not isinstance(shared, dict) or not isinstance(own, dict):
+        raise Refused(f"unsupported proof consumer `{consumer}` for {claim_id}")
+    if overlap := sorted(shared.keys() & own.keys()):
+        raise Refused(f"claim `{claim_id}` overrides shared {consumer} keys {overlap}")
+    return {**shared, **own}
 
 
 def load_package_manifest(pkg_dir: Path) -> dict:
@@ -171,10 +185,9 @@ def validate_claim_against_pin(pkg_doc: dict, claim: dict, contracts: dict, root
         if claim.get(key) != pinned[key]:
             raise Refused(f"claim `{claim_id}` field `{key}` disagrees with pinned contract")
     consumer_name = claim.get("consumer")
-    consumers = pinned.get("consumers", {})
-    if not isinstance(consumer_name, str) or consumer_name not in consumers:
+    if not isinstance(consumer_name, str):
         raise Refused(f"unsupported proof consumer `{consumer_name}` for {claim_id}")
-    consumer_cfg = consumers[consumer_name]
+    consumer_cfg = consumer_config(contracts, claim_id, consumer_name)
     contract_file = root / consumer_cfg["project_dir"] / consumer_cfg["contract_file"]
     if not contract_file.is_file() or contract_file.is_symlink():
         raise Refused(f"missing pinned contract file: {contract_file}")
@@ -187,22 +200,21 @@ def validate_claim_against_pin(pkg_doc: dict, claim: dict, contracts: dict, root
     return pinned, consumer_cfg, actual_sha
 
 
+COMPILER_PACKAGE = Path("compiler/hirsel-compiler")
 def _build_and_export(pkg_dir: Path, selectors: tuple[str, ...], *, no_cache: bool, work: Path) -> dict:
     dev_dir = work / "dev"
     dev_dir.mkdir(parents=True, exist_ok=True)
     dev = development.open_development(dev_dir)
-    compiler_root = pkg_dir.parent
+    compiler_root = ROOT / COMPILER_PACKAGE.parent
     manifest, units = read_sources(compiler_root)
-    expected_sources_sha = compute_unit_sources_sha256(units)
-    expected_shell_sha = dev["record"]["shell_sha256"]
-    expected_desc_sha = dev["kit"][1]
+    is_compiler = pkg_dir.resolve() == (ROOT / COMPILER_PACKAGE).resolve()
 
     fp_dir = work / "fp"
     fp_dir.mkdir(parents=True, exist_ok=True)
     c3_path = fp_dir / "c3"
     stages: dict | None = None
 
-    if not no_cache and pkg_dir.resolve() == (ROOT / "compiler/hirsel-compiler").resolve():
+    if not no_cache:
         with NativeBuildCache.open() as cache:
             built = producer.cached_driver(cache, compiler_root, c3_path)
         c3_sha = built.digest
@@ -217,17 +229,34 @@ def _build_and_export(pkg_dir: Path, selectors: tuple[str, ...], *, no_cache: bo
         fixpoint = "compared"
 
     if read_sources(compiler_root) != (manifest, units):
-        raise Refused("package sources changed during verification")
+        raise Refused("compiler sources changed during verification")
 
     ev_flags: list[str] = []
     for sel in selectors:
         ev_flags.extend(["--evidence-def", sel])
 
-    session = producer.ProducerSession(c3_path, dev["kit"], c3_sha)
+    if is_compiler:
+        kit = dev["kit"]
+        expected_sources_sha = compute_unit_sources_sha256(units)
+    else:
+        kit = dev["kit"]
+        member = str(pkg_dir.resolve().relative_to(pkg_dir.resolve().parent))
+        workspace = pkg_dir.resolve().parent
+        capture, std = framing.workspace_member([str(c3_path)], workspace, member, ROOT / "core/vendor")
+        expected_sources_sha = framing.sources_sha256(member, std, capture)
+    expected_shell_sha = sha256_bytes(kit[0])
+    expected_desc_sha = kit[1]
+
+    session = producer.ProducerSession(c3_path, kit, c3_sha)
     try:
-        res = session.lay_out(units, work / "resident_out", flags=tuple(ev_flags))
+        if is_compiler:
+            res = session.lay_out(units, work / "resident_out", flags=tuple(ev_flags))
+        else:
+            res = session.lay_out_package(member, capture, std, kit, work / "resident_out", flags=tuple(ev_flags))
     finally:
         session.close()
+    if not is_compiler and framing.workspace_member([str(c3_path)], workspace, member, ROOT / "core/vendor") != (capture, std):
+        raise Refused("package sources changed during verification")
 
     if res["rc"] != 0:
         if "evidence" in res:
@@ -236,7 +265,9 @@ def _build_and_export(pkg_dir: Path, selectors: tuple[str, ...], *, no_cache: bo
 
     resident_bytes = (work / "resident_out").read_bytes()
     resident_sha = res["candidate_sha256"]
-    if resident_sha != c3_sha or resident_bytes != c3_bytes:
+    if resident_sha != sha256_bytes(resident_bytes):
+        raise Refused("resident standalone image changed after publication")
+    if is_compiler and (resident_sha != c3_sha or resident_bytes != c3_bytes):
         raise Refused(f"resident standalone image {resident_sha} differs from C3 fixed point {c3_sha}")
 
     evidence = res.get("evidence")
@@ -250,8 +281,8 @@ def _build_and_export(pkg_dir: Path, selectors: tuple[str, ...], *, no_cache: bo
         raise Refused(f"unexpected evidence backend: {evidence.get('backend')!r}")
     if build_meta.get("mode") != "standalone":
         raise Refused(f"unexpected evidence build mode: {build_meta.get('mode')!r}")
-    if build_meta.get("image_sha256") != c3_sha:
-        raise Refused(f"evidence image_sha256 {build_meta.get('image_sha256')} != selected image {c3_sha}")
+    if build_meta.get("image_sha256") != resident_sha:
+        raise Refused(f"evidence image_sha256 {build_meta.get('image_sha256')} != selected image {resident_sha}")
     if build_meta.get("shell_sha256") != expected_shell_sha:
         raise Refused(f"evidence shell_sha256 {build_meta.get('shell_sha256')} != {expected_shell_sha}")
     if build_meta.get("shell_descriptor_sha256") != expected_desc_sha:
@@ -266,10 +297,11 @@ def _build_and_export(pkg_dir: Path, selectors: tuple[str, ...], *, no_cache: bo
 
     return {
         "evidence": evidence,
-        "c3_sha256": c3_sha,
-        "c3_bytes": len(c3_bytes),
+        "image_sha256": resident_sha,
+        "image_bytes": len(resident_bytes),
+        "producer_sha256": c3_sha,
         "fixpoint": fixpoint,
-        "resident_eq_c3": True,
+        "resident_eq_c3": True if is_compiler else None,
         "stages": stages,
         "shell_sha256": expected_shell_sha,
         "sources_sha256": expected_sources_sha,
@@ -794,8 +826,9 @@ def _verify_claims(pkg_doc: dict, claims: list, contracts: dict, pkg_dir: Path, 
                 "build": {
                     "fixpoint": export["fixpoint"],
                     "resident_eq_c3": export["resident_eq_c3"],
-                    "image_sha256": export["c3_sha256"],
-                    "image_bytes": export["c3_bytes"],
+                    "image_sha256": export["image_sha256"],
+                    "image_bytes": export["image_bytes"],
+                    "producer_sha256": export["producer_sha256"],
                     "shell_sha256": export["shell_sha256"],
                     "sources_sha256": export["sources_sha256"],
                     "layout_ms": export["layout_ms"],

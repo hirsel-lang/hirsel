@@ -146,7 +146,7 @@ def fleet_veil(name='FleetMoveVeil', obligations=()):
 def checked_ir():
     project = ROOT / 'checked-ir'
     contracts = json.loads((project / 'contracts.json').read_text(encoding='utf-8'))
-    if contracts.get('format') != 'hirsel.verify.contracts.v1':
+    if contracts.get('format') != 'hirsel.verify.contracts.v2':
         raise SystemExit('invalid proofs/checked-ir/contracts.json format')
     for claim_id, claim in contracts.get('claims', {}).items():
         lean_cfg = claim.get('consumers', {}).get('lean4')
@@ -172,15 +172,18 @@ def checked_ir():
             dest.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(project / path, dest)
         subprocess.run([*lake, 'build'], cwd=work, env=env, check=True)
-        # The typed claim's export is the shared base every recheck suffix extends;
-        # its pin must follow the claim sources.
+        # The typed claims' export is the shared base every recheck suffix extends;
+        # its pin must follow the claim sources, and it must declare every claim predicate.
+        base = contracts['consumers']['lean4']['base']
         for claim_id, claim in contracts['claims'].items():
-            base = claim['consumers']['lean4']['base']
-            exported = subprocess.run([*lake[:2], 'env', 'leanexport', base['module'], '--', *base['roots']],
-                                      cwd=work, env=env, check=True, capture_output=True).stdout
-            if len(exported) != base['bytes'] or hashlib.sha256(exported).hexdigest() != base['sha256']:
-                raise SystemExit(f'pinned typed-claim base mismatch for {claim_id}: '
-                                 f'{len(exported)} B {hashlib.sha256(exported).hexdigest()}')
+            predicate = claim['consumers']['lean4']['statement'].split(' ')[0]
+            if predicate not in base['roots']:
+                raise SystemExit(f'{claim_id} predicate {predicate} is not a shared base root')
+        exported = subprocess.run([*lake[:2], 'env', 'leanexport', base['module'], '--', *base['roots']],
+                                  cwd=work, env=env, check=True, capture_output=True).stdout
+        if len(exported) != base['bytes'] or hashlib.sha256(exported).hexdigest() != base['sha256']:
+            raise SystemExit(f'pinned typed-claim base mismatch: '
+                             f'{len(exported)} B {hashlib.sha256(exported).hexdigest()}')
 
 
 def main():

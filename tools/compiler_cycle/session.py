@@ -460,8 +460,20 @@ class ProducerSession:
     def lay_out(self, units: list[tuple[str, bytes]], dest: Path, *,
                 flags: tuple[str, ...] = ()) -> dict:
         """Lay `units` out on the registered shell; publish `dest` read-only on success."""
-        _verified_compiler(self.compiler, self.sha256)
         args, payload = _standalone_args(self.kit, units, flags)
+        return self._standalone(args, payload, dest)
+
+    def lay_out_package(self, member: str, capture: bytes, std: bytes, kit: tuple[bytes, str], dest: Path, *,
+                        flags: tuple[str, ...] = ()) -> dict:
+        """Build workspace `member` from its Direct `capture` (and std@1 `std`) on `kit`'s shell."""
+        shell, descriptor = kit
+        args = ["--package", member, sha256_bytes(capture),
+                *(("--std", str(len(std)), sha256_bytes(std)) if std else ()),
+                "--shell", str(len(shell)), "--descriptor", descriptor, *flags]
+        return self._standalone(args, shell + std + capture, dest)
+
+    def _standalone(self, args: list[str], payload: bytes, dest: Path) -> dict:
+        _verified_compiler(self.compiler, self.sha256)
         started = time.monotonic_ns()
         try:
             reply = self._client.request("standalone", payload, tuple(args))

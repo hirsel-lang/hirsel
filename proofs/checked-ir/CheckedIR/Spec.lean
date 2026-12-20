@@ -55,6 +55,36 @@ theorem checkExactTailMask_false_imp_not (n w : Nat) (mask : UInt64)
   rw [hall] at h
   cases h
 
+/-- `x` equals `2 ^ k` for some `0 ≤ k < 64`. -/
+def powerOfTwo64 (x : Nat) : Prop := ∃ k, k < 64 ∧ x = 2 ^ k
+
+/-- `r` is the compiled boolean for `p`: `1` when `p` holds and `0` when it does not. -/
+def boolFor (p : Prop) (r : UInt64) : Prop := (p ∧ r = 1) ∨ (¬p ∧ r = 0)
+
+def checkPowerOfTwo64 (x : Nat) : Bool :=
+  (List.range 64).any fun k => x == 2 ^ k
+
+theorem checkPowerOfTwo64_iff (x : Nat) : checkPowerOfTwo64 x = true ↔ powerOfTwo64 x := by
+  unfold checkPowerOfTwo64 powerOfTwo64
+  simp [List.any_eq_true, List.mem_range]
+
+def checkBoolFor (p : Bool) (r : UInt64) : Bool :=
+  if p then r == 1 else r == 0
+
+theorem checkPowerOfTwo64_false_imp_not (x : Nat) (r : UInt64)
+    (h : checkBoolFor (checkPowerOfTwo64 x) r = false) : ¬ boolFor (powerOfTwo64 x) r := by
+  intro hb
+  unfold checkBoolFor at h
+  rcases hb with ⟨hp, hr⟩ | ⟨hp, hr⟩
+  · rw [(checkPowerOfTwo64_iff x).mpr hp] at h
+    simp [hr] at h
+  · have hc : checkPowerOfTwo64 x = false := by
+      cases hc : checkPowerOfTwo64 x
+      · rfl
+      · exact absurd ((checkPowerOfTwo64_iff x).mp hc) hp
+    rw [hc] at h
+    simp [hr] at h
+
 def decodeAndValidate (raw selector : String) (params : List String) (result : String) :
     Except String ValidScalarBody := do
   let bundle ← Decode.decodeEvidence raw

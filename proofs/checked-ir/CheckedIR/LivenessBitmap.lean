@@ -98,33 +98,11 @@ private def wordsForBody : Body := lookupBody "liveness.words_for"
 
 private def tailMaskBody : Body := lookupBody "liveness.tail_mask"
 
-private theorem words_for_body_eq (vb : ValidScalarBody) (h : wordsForDecoded = .ok vb) :
-    vb.body = wordsForBody := by
-  have hc : (match wordsForDecoded with | .ok x => decide (x.body = wordsForBody) | .error _ => false) = true := by
-    decide +kernel
-  rw [h] at hc
-  exact of_decide_eq_true hc
+private theorem words_for_decided : decidedShape wordsForBody 64 wordsForDecoded = true := by
+  decide +kernel
 
-private theorem words_for_fuel_eq (vb : ValidScalarBody) (h : wordsForDecoded = .ok vb) :
-    vb.entryRank + 1 = 5 := by
-  have hc : (match wordsForDecoded with | .ok x => decide (x.entryRank + 1 = 5) | .error _ => false) = true := by
-    decide +kernel
-  rw [h] at hc
-  exact of_decide_eq_true hc
-
-private theorem tail_mask_body_eq (vb : ValidScalarBody) (h : tailMaskDecoded = .ok vb) :
-    vb.body = tailMaskBody := by
-  have hc : (match tailMaskDecoded with | .ok x => decide (x.body = tailMaskBody) | .error _ => false) = true := by
-    decide +kernel
-  rw [h] at hc
-  exact of_decide_eq_true hc
-
-private theorem tail_mask_fuel_eq (vb : ValidScalarBody) (h : tailMaskDecoded = .ok vb) :
-    vb.entryRank + 1 = 3 := by
-  have hc : (match tailMaskDecoded with | .ok x => decide (x.entryRank + 1 = 3) | .error _ => false) = true := by
-    decide +kernel
-  rw [h] at hc
-  exact of_decide_eq_true hc
+private theorem tail_mask_decided : decidedShape tailMaskBody 64 tailMaskDecoded = true := by
+  decide +kernel
 
 private theorem uint64_ofNat_beq_zero {k : Nat} (hk : k < 2 ^ 64) :
     (UInt64.ofNat k == 0) = decide (k = 0) := by
@@ -137,7 +115,7 @@ private theorem uint64_ofNat_beq_zero {k : Nat} (hk : k < 2 ^ 64) :
     exact h0 this
 
 private theorem words_for_eval (n : UInt64) :
-    evalBody wordsForBody 5 [n] =
+    evalBody wordsForBody 64 [n] =
       .returned [
         let w0 := n.toNat / 64
         let w1 := if n.toNat % 64 = 0 then w0 else w0 + 1
@@ -192,8 +170,7 @@ theorem words_for_spec (n : UInt64) :
   let w1 := if n.toNat % 64 = 0 then w0 else w0 + 1
   let w := UInt64.ofNat (if w1 = 0 then 1 else w1)
   refine ⟨vb, w, hvb, ?_, ?_⟩
-  · unfold evalValid
-    rw [words_for_body_eq vb hvb, words_for_fuel_eq vb hvb]
+  · rw [evalValid_of_decided wordsForBody 64 words_for_decided hvb]
     exact words_for_eval n
   · have hn := n.toNat_lt
     change n.toNat < 2 ^ 64 at hn
@@ -246,8 +223,7 @@ theorem tail_mask_spec (n w : UInt64) (hw : minimumWords n.toNat w.toNat) :
     if used ≥ 64 then UInt64.ofNat (2 ^ 64 - 1)
     else UInt64.ofNat (2 ^ used - 1)
   refine ⟨vb, mask, hvb, ?_, ?_⟩
-  · unfold evalValid
-    rw [tail_mask_body_eq vb hvb, tail_mask_fuel_eq vb hvb]
+  · rw [evalValid_of_decided tailMaskBody 64 tail_mask_decided hvb]
     have hmul_mod : (w.toNat - 1) * 64 % 18446744073709551616 = (w.toNat - 1) * 64 :=
       Nat.mod_eq_of_lt (by omega)
     have hused_mod : (n.toNat - (w.toNat - 1) * 64) % 18446744073709551616 = n.toNat - (w.toNat - 1) * 64 :=

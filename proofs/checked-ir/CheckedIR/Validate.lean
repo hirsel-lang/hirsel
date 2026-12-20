@@ -11,6 +11,29 @@ def inRange (r : Range) (limit : Nat) : Bool :=
 def sliceStr (s : String) (r : Range) : String :=
   String.ofList (sliceList s.toList r)
 
+/-- Direct passes at most six scalar entry parameters. A function with more keeps the
+first five in registers and receives the rest as fields of a read-only frame whose
+address is its sixth entry parameter. -/
+def registerParams : Nat := 6
+
+/-- The most frame-passed arguments the scalar fragment admits. -/
+def maxExtraArgs : Nat := 16
+
+/-- The value id of the extra-argument frame pointer, the last of six entry parameters. -/
+def framePointer (b : Body) : Option Nat :=
+  match b.blocks[0]? with
+  | some entry => if entry.params.len = registerParams then b.pool[entry.params.start + 5]? else none
+  | none => none
+
+/-- `some k` when address row `a` is field `k` of the extra-argument frame. -/
+def frameField (b : Body) (a : Nat) : Option Nat :=
+  match b.addresses[a]?, framePointer b with
+  | some row, some fp =>
+    match row.base, sliceList b.steps row.steps with
+    | .value v, [.field k] => if v = fp then some k else none
+    | _, _ => none
+  | _, _ => none
+
 def instFailTarget (b : Body) : Inst → Option Nat
   | .binary _ _ _ _ _ f => f
   | .place _ f => f
@@ -67,6 +90,8 @@ def checkRanks (b : Body) (ranks : List Nat) : Bool :=
 
 structure ValidScalarBody where
   body : Body
+  /-- How many arguments arrive as fields of the extra-argument frame (0 for none). -/
+  extra : Nat
   ranks : List Nat
   h_ranks : checkRanks body ranks = true
 
@@ -98,7 +123,15 @@ private def checkCallRow (b : Body) (row : CallRow) : Except String Unit := do
   | .indirect _ => throw "unsupported indirect call in scalar IR fragment"
   | .closure _ => throw "unsupported closure call in scalar IR fragment"
 
-private def checkInst (b : Body) (inst : Inst) : Except String Unit := do
+private def checkFrameAddress (b : Body) (extra a : Nat) : Except String Unit :=
+  if extra = 0 then
+    throw "address and memory operations are outside scalar IR fragment"
+  else
+    match frameField b a with
+    | some k => if k < extra then pure () else throw "extra-argument field beyond the frame"
+    | none => throw "address is not a fixed field of the extra-argument frame"
+
+private def checkInst (b : Body) (extra : Nat) (inst : Inst) : Except String Unit := do
   match inst with
   | .const r _ =>
     if r ≥ b.values then throw "const result out of bounds"
@@ -121,7 +154,11 @@ private def checkInst (b : Body) (inst : Inst) : Except String Unit := do
       throw "compare operand out of bounds"
   | .call cid =>
     if cid ≥ b.calls.length then throw "call index out of bounds"
-  | .place _ _ | .read _ _ | .locate _ _ | .store _ _ =>
+  | .place a none => checkFrameAddress b extra a
+  | .read r a =>
+    if r ≥ b.values then throw "read result out of bounds"
+    checkFrameAddress b extra a
+  | .place _ (some _) | .locate _ _ | .store _ _ =>
     throw "address and memory operations are outside scalar IR fragment"
   | .drop _ _ => throw "drop is outside scalar IR fragment"
   | .tick _ => throw "tick is outside scalar IR fragment"
@@ -166,15 +203,19 @@ private def checkBlock (b : Body) (blk : Block) : Except String Unit := do
     if !inRange vals b.pool.length then throw "return values range out of bounds"
   | .propagate | .unreachable => pure ()
 
-def validateScalarBody (b : Body) : Except String ValidScalarBody := do
+def validateScalarBody (b : Body) (extra : Nat := 0) : Except String ValidScalarBody := do
   if b.blocks.isEmpty then
     throw "body has no blocks"
   if b.origins.length != b.insts.length then
     throw "origins table length disagrees with insts"
   if b.raises.length != b.blocks.length then
     throw "raises table length disagrees with blocks"
-  if !b.addresses.isEmpty || !b.steps.isEmpty then
+  if extra > maxExtraArgs then
+    throw "too many extra arguments for the scalar IR fragment"
+  if extra = 0 && (!b.addresses.isEmpty || !b.steps.isEmpty) then
     throw "address tables are outside scalar IR fragment"
+  for a in List.range b.addresses.length do
+    checkFrameAddress b extra a
   for v in b.pool do
     if v ≥ b.values then throw "pool value out of bounds"
   for a in b.args do
@@ -185,7 +226,7 @@ def validateScalarBody (b : Body) : Except String ValidScalarBody := do
   for row in b.calls do
     checkCallRow b row
   for inst in b.insts do
-    checkInst b inst
+    checkInst b extra inst
   for arm in b.arms do
     if arm.edge ≥ b.edges.length then throw "switch arm edge out of bounds"
   for e in b.edges do
@@ -194,7 +235,7 @@ def validateScalarBody (b : Body) : Except String ValidScalarBody := do
     checkBlock b blk
   let ranks := computeRanks b
   if h : checkRanks b ranks = true then
-    .ok { body := b, ranks := ranks, h_ranks := h }
+    .ok { body := b, extra := extra, ranks := ranks, h_ranks := h }
   else
     .error "control-flow cycle detected in IR body"
 
@@ -224,11 +265,14 @@ def validateDefinition (ev : DefinitionEvidence) (expectedSelector : String)
       throw s!"parameter `{p.name}` of `{expectedSelector}` does not match `{want}`"
   if ev.signature.result.words != 1 || !checkTypeMatches ev.signature.result.ty expectedResult then
     throw s!"result type of `{expectedSelector}` does not match `{expectedResult}`"
-  let vb ← validateScalarBody ev.body
+  -- Arguments past the fifth arrive in the frame once the registers run out.
+  let extra := if expectedParams.length > registerParams then expectedParams.length - 5 else 0
+  let entryArity := min expectedParams.length registerParams
+  let vb ← validateScalarBody ev.body extra
   match ev.body.blocks[0]? with
   | none => throw "missing entry block"
   | some entry =>
-    if entry.params.len != expectedParams.length || ev.signature.entryParams != expectedParams.length then
+    if entry.params.len != entryArity || ev.signature.entryParams != entryArity then
       throw s!"entry block arity mismatch for `{expectedSelector}`"
   .ok vb
 

@@ -139,6 +139,24 @@ def find_hirsel_seed(root: Path = ROOT, *, checkout_native: bool = True) -> Path
     raise Refused("no standalone self-hosting hirsel seed found (set HIRSEL_BIN or install ~/.cache/hirsel/self-host/hirsel)")
 
 
+def _bootstrap_recheck_layout(root: Path, source: Path, seed: Path, tasks_shell: bytes | None):
+    # Seeds before contracts v2 emit one `recheck_claim()`: stage the v2 emitter from a view in that shape.
+    listed = subprocess.run(["git", "ls-files", "-z", "-co", "--exclude-standard"], cwd=root, capture_output=True, check=True)
+    present = [rel for rel in listed.stdout.split(b"\0") if rel and os.path.lexists(root / os.fsdecode(rel))]
+    subprocess.run(["xargs", "-0", "cp", "-Pl", "--parents", "-t", str(source)], input=b"\0".join(present), cwd=root, check=True)
+    contracts = json.loads((root / "proofs/checked-ir/contracts.json").read_text())
+    claim_id, claim = next((k, c) for k, c in contracts["claims"].items() if "lean4" in c.get("consumers", {}))
+    claim["consumers"]["lean4"].update(contracts["consumers"]["lean4"])
+    cli = source / "tools/self-hosting/prepared_recheck_cli.hirsel"
+    for path, text in ((source / "proofs/checked-ir/contracts.json", json.dumps({"claims": {claim_id: claim}})),
+                       (cli, cli.read_text() + "\nfn recheck_claims() -> List[(String, String, Claim)] "
+                        "{ [(recheck_claim_id(), recheck_claim_name(), recheck_claim())] }\n")):
+        path.unlink()  # a hard link into the checkout
+        path.write_text(text)
+    stage_hirsel(source / "bootstrap", root=source, refresh_units=False, tasks_shell=tasks_shell, seed=seed)
+    return source / "bootstrap/hirsel"
+
+
 def _bootstrap_protocol_layout(root: Path, source: Path, protocol: str, seed: Path, tasks_shell: bytes | None):
     # Older seeds read the protocol from a Cargo member. Stage a compiler that
     # understands this checkout in a private view, outside the crates/* glob.
@@ -206,6 +224,10 @@ def stage_hirsel(
                 # Re-read the actual checkout with the new compiler and check
                 # its normal snapshot, cache and Tasks shell receipts.
                 proc = subprocess.run(cmd, cwd=root, capture_output=True, text=True)
+        if proc.returncode and "contracts.json must pin exactly one rechecked claim" in proc.stderr:
+            work = staging.enter_context(tempfile.TemporaryDirectory(dir=root, prefix=".recheck-seed-"))
+            cmd[0] = str(_bootstrap_recheck_layout(root, Path(work), seed, tasks_shell))
+            proc = subprocess.run(cmd, cwd=root, capture_output=True, text=True)
     if proc.returncode != 0:
         raise Refused(f"hirsel self-host stage failed ({proc.returncode}): {proc.stderr.strip()}")
     doc = json.loads(proc.stdout)
