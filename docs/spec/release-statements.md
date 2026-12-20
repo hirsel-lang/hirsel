@@ -366,7 +366,7 @@ string `Hirsel v2 public fixture ` followed by the label `root`, `record`, `next
    dispatcher, Release plan and release gates refuse tags below the source's toolchain
    distribution floor: the highest of `docs/spec/package-minimum-base`, the first Hirsel that
    reads the package encoding the source writes, and every vendored package's `min_hirsel`
-   (`hirsel run tools/toolchain-dist/images --frozen -- --terms`). A toolchain below it refuses its own
+   (`hirsel run tools/toolchain-dist/images --frozen --grant Stdout --grant Stderr --grant ReadOnlyDir=. -- --terms`). A toolchain below it refuses its own
    vendored packages.
 2. A stable tag starts the hosted Release workflow, which runs the full Linux
    qualification and uses `_dist-pipeline.yml` to build and smoke both Linux

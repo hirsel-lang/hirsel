@@ -20,6 +20,14 @@ def run_driver():
         env.update({k: os.environ[k] for k in ('HIRSEL_CACHE_DIR', 'HIRSEL_CONFIG_EXPORTER') if os.getenv(k)})
         tools = {name: shutil.which(name, path=env['PATH']) for name in plan['tools']}
         tools['fixture'] = sys.executable
+        if 'decision' in tools:
+            root = Path(hdata.workspace().name)
+            subprocess.run([compiler, 'build', 'toolchain-dist/images', '--frozen',
+                            '--entry', 'local/release_images@1/main/hosted',
+                            '--grant', 'Env=GITHUB_REF_NAME,GITHUB_SHA,RELEASE_DECISION',
+                            '--grant', 'Clock', '--grant', 'Stderr', '-o', 'decision'], cwd=root, check=True)
+            tools['decision'] = root / 'decision'
+            tools['decision'].chmod(0o500)
         inputs = {'FIXTURE_POLICY': hdata.policy, 'FIXTURE_VERIFY': hdata.verifier,
                   'FIXTURE_IMAGES': lambda: build_api()['release_images'](scratch),
                   'HIRSEL_RELEASE_TOOL': lambda: Path(os.environ['HIRSEL_RELEASE_TOOL']).resolve(strict=True)}
