@@ -88,7 +88,7 @@ if "$tool" --runtime-build --emit=archive package ordinary.hirsel >bad.a 2>log; 
 test ! -s bad.a
 grep -Fq 'invalid or duplicate runtime function' log
 "$tool" --runtime-build --emit=archive ./package/ >abi.a
-"$tool" --runtime-build --emit=archive package/native/{entry,types}.hirsel >files.a
+"$tool" --runtime-build --emit=archive package/native/{entry,matrix,types}.hirsel >files.a
 cmp abi.a files.a
 nm --print-armap abi.a >abi.symbols
 grep -Fq 'hirsel_core_cross in runtime.o' abi.symbols

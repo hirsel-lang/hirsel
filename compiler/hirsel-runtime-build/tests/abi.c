@@ -1,5 +1,151 @@
 #define _GNU_SOURCE
+#include <stdint.h>
+#if defined(__APPLE__) && defined(ABI_MATRIX_ONLY)
+#define assert(expr) ((expr) ? (void)0 : __builtin_trap())
+#else
 #include <assert.h>
+#endif
+
+typedef uint64_t word;
+typedef struct { word first, second; } Pair;
+typedef struct { word first, second, third; } Triple;
+typedef struct { double a, b, d, e; } Four;
+typedef struct { double a, b, d, e, f; } Five;
+typedef struct { float a, b, d; } Singles;
+typedef struct Receiver Receiver;
+typedef struct Context Context;
+typedef Pair (*Reply)(Receiver *, Context *, word);
+struct Receiver { word cookie; Context *context; Reply callback; };
+struct Context { Receiver *receiver; word calls, replies; };
+
+typedef Triple (*Crowded)(Receiver *, Context *, Reply,
+    word, double, word, double, word, double, word, double, word, double,
+    word, double, word, double, word, double, word, double, word, double);
+typedef Pair (*Words)(word, word, word, word, word, word, word, word, word, word);
+typedef Four (*Reals)(double, double, double, double, double, double, double, double, double, double);
+typedef Four (*Spill)(double, double, double, double, double, double, double, Singles, double, word);
+
+extern Pair hirsel_core_reply(Receiver *, Context *, word);
+extern Triple hirsel_core_crowded(Receiver *, Context *, Crowded,
+    word, double, word, double, word, double, word, double, word, double,
+    word, double, word, double, word, double, word, double, word, double);
+extern Pair hirsel_core_words(Words, word, word, word, word, word, word, word, word, word, word);
+extern Four hirsel_core_reals(Reals, double, double, double, double, double,
+                              double, double, double, double, double);
+extern Five hirsel_core_five(Five (*)(Five), Five);
+extern Four hirsel_core_quads(Four (*)(Four, double, Four, double), Four, double, Four, double);
+extern Singles hirsel_core_singles(Singles (*)(Singles), Singles);
+extern Four hirsel_core_spill(Spill, double, double, double, double, double, double, double,
+                              Singles, double, word);
+
+#define BEFORE UINT64_C(0xabcdef0123456789)
+#define AFTER UINT64_C(0x1020304050607080)
+#define GUARDED(type, name) \
+    struct { volatile word before; type value; volatile word after; } name = \
+        { .before = BEFORE, .after = AFTER }
+#define CHECK(name) assert((name).before == BEFORE && (name).after == AFTER)
+
+static Triple crowded(Receiver *self, Context *ctx, Reply reply,
+                      word a, double f0, word b, double f1, word c, double f2,
+                      word d, double f3, word e, double f4, word f, double f5,
+                      word g, double f6, word h, double f7, word i, double f8, word j, double f9) {
+    assert(self == ctx->receiver && ctx == self->context);
+    assert(reply == hirsel_core_reply && reply == self->callback);
+    assert(a == 110 && b == 109 && c == 108 && d == 107 && e == 106);
+    assert(f == 105 && g == 104 && h == 103 && i == 102 && j == 101);
+    assert(f0 == 9.25 && f1 == 8.25 && f2 == 7.25 && f3 == 6.25 && f4 == 5.25);
+    assert(f5 == 4.25 && f6 == 3.25 && f7 == 2.25 && f8 == 1.25 && f9 == 0.25);
+    assert(ctx->calls == 0 && ctx->replies == 0);
+    ctx->calls++;
+    GUARDED(Pair, p);
+    p.value = reply(self, ctx, AFTER);
+    CHECK(p);
+    assert(ctx->replies == 1 && p.value.first == BEFORE && p.value.second == ((word)self ^ AFTER));
+    return (Triple){p.value.first, p.value.second, (word)ctx};
+}
+
+static Pair words(word a, word b, word c, word d, word e, word f, word g, word h, word i, word j) {
+    assert(a == 10 && b == 9 && c == 8 && d == 7 && e == 6);
+    assert(f == 5 && g == 4 && h == 3 && i == 2 && j == 1);
+    return (Pair){BEFORE, AFTER};
+}
+
+static Four reals(double a, double b, double c, double d, double e,
+                  double f, double g, double h, double i, double j) {
+    assert(a == 10.5 && b == 9.5 && c == 8.5 && d == 7.5 && e == 6.5);
+    assert(f == 5.5 && g == 4.5 && h == 3.5 && i == 2.5 && j == 1.5);
+    return (Four){a, d, g, j};
+}
+
+static Five five(Five p) {
+    assert(p.a == 5 && p.b == 1 && p.d == 2 && p.e == 3 && p.f == 4);
+    return (Five){11, 12, 13, 14, 15};
+}
+
+static Four quads(Four p, double a, Four q, double b) {
+    assert(p.a == 5 && p.b == 6 && p.d == 7 && p.e == 8 && a == 9.5);
+    assert(q.a == 1 && q.b == 2 && q.d == 3 && q.e == 4 && b == 4.5);
+    return (Four){p.d, q.e, a, b};
+}
+
+static Singles singles(Singles p) {
+    assert(p.a == 3 && p.b == 1 && p.d == 2);
+    return (Singles){4, 5, 6};
+}
+
+static Four spill(double a, double b, double c, double d, double e, double f, double g,
+                  Singles p, double tail, word tag) {
+    assert(a == 7 && b == 6 && c == 5 && d == 4 && e == 3 && f == 2 && g == 1);
+    assert(p.a == 3 && p.b == 2 && p.d == 1 && tail == 8.5 && tag == AFTER);
+    return (Four){a, g, p.b, tail};
+}
+
+static void matrix(void) {
+    GUARDED(Receiver, self);
+    GUARDED(Context, ctx);
+    self.value = (Receiver){BEFORE, &ctx.value, hirsel_core_reply};
+    ctx.value = (Context){&self.value, 0, 0};
+    GUARDED(Triple, r);
+    r.value = hirsel_core_crowded(&self.value, &ctx.value, crowded,
+        101, 0.25, 102, 1.25, 103, 2.25, 104, 3.25, 105, 4.25,
+        106, 5.25, 107, 6.25, 108, 7.25, 109, 8.25, 110, 9.25);
+    CHECK(r);
+    CHECK(self);
+    CHECK(ctx);
+    assert(ctx.value.calls == 1 && ctx.value.replies == 1 && ctx.value.receiver == &self.value);
+    assert(self.value.context == &ctx.value && self.value.callback == hirsel_core_reply);
+    assert(self.value.cookie == BEFORE && r.value.first == (word)&ctx.value);
+    assert(r.value.second == BEFORE && r.value.third == ((word)&self.value ^ AFTER));
+    GUARDED(Pair, pair);
+    pair.value = hirsel_core_words(words, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10);
+    CHECK(pair);
+    assert(pair.value.first == AFTER && pair.value.second == BEFORE);
+    GUARDED(Four, q);
+    q.value = hirsel_core_reals(reals, 1.5, 2.5, 3.5, 4.5, 5.5, 6.5, 7.5, 8.5, 9.5, 10.5);
+    CHECK(q);
+    assert(q.value.a == 1.5 && q.value.b == 4.5 && q.value.d == 7.5 && q.value.e == 10.5);
+    q.value = hirsel_core_quads(quads, (Four){1, 2, 3, 4}, 4.5, (Four){5, 6, 7, 8}, 9.5);
+    CHECK(q);
+    assert(q.value.a == 4 && q.value.b == 7 && q.value.d == 4.5 && q.value.e == 9.5);
+    GUARDED(Five, v);
+    v.value = hirsel_core_five(five, (Five){1, 2, 3, 4, 5});
+    CHECK(v);
+    assert(v.value.a == 12 && v.value.b == 13 && v.value.d == 14 && v.value.e == 15 && v.value.f == 11);
+    GUARDED(Singles, s);
+    s.value = hirsel_core_singles(singles, (Singles){1, 2, 3});
+    CHECK(s);
+    assert(s.value.a == 5 && s.value.b == 6 && s.value.d == 4);
+    q.value = hirsel_core_spill(spill, 1, 2, 3, 4, 5, 6, 7, (Singles){1, 2, 3}, 8.5, AFTER);
+    CHECK(q);
+    assert(q.value.a == 8.5 && q.value.b == 7 && q.value.d == 1 && q.value.e == 2);
+}
+
+#ifdef ABI_MATRIX_ONLY
+int main(void) {
+    matrix();
+    return 0;
+}
+#else
 #include <errno.h>
 #include <linux/io_uring.h>
 #include <linux/sched.h>
@@ -8,13 +154,11 @@
 #include <pthread.h>
 #include <stdbool.h>
 #include <stddef.h>
-#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/epoll.h>
 #include <sys/socket.h>
 
-typedef uint64_t word;
 typedef struct { word ptr, size; } Resize;
 typedef struct { word ptr, size, owner; } Allocation;
 extern int32_t hirsel_core_cross(int32_t);
@@ -82,6 +226,7 @@ static void secondary(void) {
 }
 
 int main(void) {
+    matrix();
     assert(hirsel_core_cross(-4) == -3);
     assert(hirsel_core_dispatch(twice, -9) == -18);
     assert(hirsel_core_table(&(Ops){twice}, -8) == -16);
@@ -127,3 +272,4 @@ int main(void) {
     hirsel_core_switch(&initial, suspended);
     assert(stage == 3);
 }
+#endif

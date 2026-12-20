@@ -17,6 +17,12 @@ for kind in ADR_PREL_PG_HI21 ADD_ABS_LO12_NC TLSLE_ADD_TPREL_HI12 TLSLE_ADD_TPRE
     grep -wq "R_AARCH64_$kind" "$out/abi.rel"
 done
 
+"${arm[@]}" --emit=obj "$fixture/package/native/matrix.hirsel" > "$out/matrix.o"
+aarch64-linux-gnu-gcc -std=c11 -O2 -Wall -Wextra -Werror -DABI_MATRIX_ONLY \
+    "$fixture/abi.c" "$out/matrix.o" -o "$out/matrix"
+"${QEMU_AARCH64:-qemu-aarch64-static}" -L /usr/aarch64-linux-gnu "$out/matrix"
+echo 'Linux arm64 C ABI matrix passed'
+
 "${arm[@]}" --emit=archive "$fixture/unwind.hirsel" > "$out/unwind.a"
 readelf -Wr "$out/unwind.a" > "$out/unwind.rel"
 test "$(grep -cw R_AARCH64_PREL64 "$out/unwind.rel")" = 3

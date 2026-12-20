@@ -1,3 +1,30 @@
+// AAPCS64 assigns each member of a homogeneous floating aggregate (HFA)
+// its own SIMD register, even when the record exceeds two machine words.
+fn arm_fp_count(types: Types, k: Kind) -> u64 {
+    let width = float_width(types, k)
+    if width == 0 || size_of_kind(types, k) > 4 * width {
+        return 0
+    }
+    size_of_kind(types, k) / width
+}
+
+// Consecutive S or D registers to or from the record at x9.
+fn arm_hfa(mut code: Bytes, width: u64, count: u64, first: u64, load: bool) {
+    let base = if width == 4 {
+        0xbd000000u64
+    } else {
+        0xfd000000u64
+    }
+    let op = if load {
+        base + 0x400000
+    } else {
+        base
+    }
+    for i in 0u64 .. count {
+        arm_op(mut code, op + i * 1024 + 9 * 32 + first + i)
+    }
+}
+
 fn arm_classify(
     types: Types,
     sig: Signature,
@@ -6,7 +33,7 @@ fn arm_classify(
 ) -> Result[Convention, String] {
     let mut plan = Convention(
         args: [],
-        hidden: size_of_kind(types, sig.result) > 16,
+        hidden: size_of_kind(types, sig.result) > 16 && arm_fp_count(types, sig.result) == 0,
         stack: 0,
         xmm: 0,
     )
@@ -17,28 +44,26 @@ fn arm_classify(
         if i >= fixed && !(integer(k) && (size == 4 || size == 8)) {
             return Error("expected promoted Darwin variadic integer or address")
         }
-        let indirect = size > 16
+        let lanes = arm_fp_count(types, k)
+        let indirect = size > 16 && lanes == 0
         let words = if indirect {
             1u64
         } else {
             (size + 7) / 8
         }
-        let fp = floating(k)
-        if let Data(id) = k {
-            if types.layouts[id].floats {
-                return Error("pass floating aggregates by pointer")
-            }
-        }
+        let fp = lanes != 0
         let stack = i >= fixed
             || (
                 if fp {
-                    plan.xmm == 8
+                    plan.xmm + lanes > 8
                 } else {
                     gp + words > 8
                 }
             )
         let start = if stack {
-            if !fp {
+            if fp {
+                plan.xmm = 8
+            } else {
                 gp = 8
             }
             let word = linux || indirect || i >= fixed
@@ -58,18 +83,13 @@ fn arm_classify(
                 )
             at
         } else if fp {
-            plan.xmm += 1
-            plan.xmm - 1
+            plan.xmm += lanes
+            plan.xmm - lanes
         } else {
             gp += words
             gp - words
         }
         list.push(mut plan.args, Location(start: start, words: words, stack: stack, xmm: fp))
-    }
-    if let Data(id) = sig.result {
-        if types.layouts[id].floats {
-            return Error("return floating aggregates by pointer")
-        }
     }
     Ok(take plan)
 }
@@ -109,7 +129,7 @@ fn arm_entry(
         let loc = plan.args[i]
         let size = size_of_kind(image.types, k)
         if let Data(_) = k {
-            if size <= 16 {
+            if size <= 16 || loc.xmm {
                 let end = reserve(mut frame, loc.words)? + loc.words - 1
                 arm_slot(mut image.code, end, 9)
                 arm_spill(mut image.code, slot, 9, false)
@@ -117,6 +137,14 @@ fn arm_entry(
                     arm_stack_address(mut image.code, loc.start + 16, true)
                     arm_op(mut image.code, 0xaa0c03eb)
                     arm_copy_value(mut image.code, size, true)
+                } else if loc.xmm {
+                    arm_hfa(
+                        mut image.code,
+                        float_width(image.types, k),
+                        arm_fp_count(image.types, k),
+                        loc.start,
+                        false,
+                    )
                 } else {
                     for j in 0u64 .. loc.words {
                         arm_spill(mut image.code, end - j, loc.start + j, false)
@@ -142,7 +170,10 @@ fn arm_entry(
 fn arm_finish(mut image: Image, frame: Frame, k: Kind, locals: u64, patch: u64) {
     if let Data(id) = k {
         let size = image.types.layouts[id].size
-        if size > 16 {
+        let lanes = arm_fp_count(image.types, k)
+        if lanes != 0 {
+            arm_hfa(mut image.code, float_width(image.types, k), lanes, 0, true)
+        } else if size > 16 {
             arm_op(mut image.code, 0xaa0903eb)
             arm_spill(mut image.code, 0, 9, true)
             arm_copy_value(mut image.code, size, false)
@@ -259,7 +290,7 @@ fn arm_call(
         if loc.stack {
             arm_stack_address(mut image.code, loc.start, false)
             if let Data(_) = k {
-                if size <= 16 {
+                if size <= 16 || loc.xmm {
                     arm_op(mut image.code, 0xaa0903eb)
                     arm_constant(mut image.code, 14, size)
                     arm_loop(mut image.code, false)
@@ -268,7 +299,17 @@ fn arm_call(
             }
             arm_access(mut image.code, false, size, 12, 9)
         } else if loc.xmm {
-            arm_float(mut image.code, loc.start, true)
+            if let Data(_) = k {
+                arm_hfa(
+                    mut image.code,
+                    float_width(image.types, k),
+                    arm_fp_count(image.types, k),
+                    loc.start,
+                    true,
+                )
+            } else {
+                arm_float(mut image.code, loc.start, true)
+            }
         } else {
             if let Data(_) = k {
                 if size <= 16 {
@@ -292,7 +333,10 @@ fn arm_call(
     }
     if let Data(id) = sig.result {
         arm_spill(mut image.code, output, 9, true)
-        if !plan.hidden {
+        let lanes = arm_fp_count(image.types, sig.result)
+        if lanes != 0 {
+            arm_hfa(mut image.code, float_width(image.types, sig.result), lanes, 0, false)
+        } else if !plan.hidden {
             arm_op(mut image.code, 0xf9000120)
             if image.types.layouts[id].size > 8 {
                 arm_op(mut image.code, 0xf9000521)

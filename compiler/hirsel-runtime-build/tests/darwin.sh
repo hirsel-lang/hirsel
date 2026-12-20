@@ -37,6 +37,13 @@ inspect() {
     echo "$name arm64: $(wc -l <"$obj.names") exports, $(wc -l <"$obj.frames") linked FDEs"
 }
 inspect "$fixture/package" abi _hirsel_core_cross
+"$tool" --runtime-build --target=darwin-arm64 --emit=obj "$fixture/package/native/matrix.hirsel" >"$out/matrix.o"
+"clang$suffix" -target arm64-apple-macos26 -ffreestanding -fno-stack-protector \
+    -std=c11 -O2 -Wall -Wextra -Werror -DABI_MATRIX_ONLY -c "$fixture/abi.c" -o "$out/matrix-c.o"
+"ld64.lld$suffix" -arch arm64 -platform_version macos 26 26 -dylib \
+    -o "$out/matrix.dylib" "$out/matrix-c.o" "$out/matrix.o"
+test -z "$("llvm-nm$suffix" -u "$out/matrix.dylib")"
+echo 'Darwin arm64 C ABI matrix cross-linked'
 inspect "$fixture/darwin.hirsel" ordered _hirsel_core_ordered
 (cd "$runtime" && inspect "$host" libhirsel_rt_darwin_arm64 _hirsel_core_host_spawn)
 sed -n 's/^pub fn \(hirsel_core_host_[a-z0-9_]*\)(.*/_\1/p' "$runtime/$host"/native/*.hirsel |
@@ -53,4 +60,4 @@ printf '.text\n.globl _entry\n_entry:\n  b _external\n' |
     "llvm-mc$suffix" -triple=arm64-apple-macos11 -filetype=obj -o "$out/reference.o"
 "llvm-objdump$suffix" -dr "$out/reference.o" | grep -w ARM64_RELOC_BRANCH26
 cd compiler
-"$checker" test hirsel-macho-input --filter /input/ --fixture "host=$out" --rerun -j 2 --test-timeout 300
+"$checker" test hirsel-macho-input --all --filter /input/ --fixture "host=$out" --rerun -j 2 --test-timeout 300

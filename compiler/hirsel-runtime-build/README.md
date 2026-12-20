@@ -81,8 +81,9 @@ and [Linux C consumer](tests/abi.c) for runnable examples.
   arguments go on the stack. Integer-class aggregates up to 16 bytes use
   one or two integer registers when available and return in RAX and RDX.
   Larger aggregates and aggregates containing unaligned fields pass in
-  memory and use a hidden result pointer. Pass small floating aggregates
-  by pointer. The compiler refuses them by value.
+  memory and use a hidden result pointer. Homogeneous floating records up
+  to 16 bytes use one XMM register per eightbyte. Pass small records that
+  mix floating and other field types by pointer.
 * Use `u8`, `u16`, `u32`, `u64`, their signed `i` counterparts, and `bool`.
   Unsuffixed positive integers default to u64, negative integers to i64,
   and floats to f64. Use literal suffixes for other widths. Integer casts
@@ -124,6 +125,10 @@ bash hirsel-runtime-build/tests/linux-arm64.sh ./rt-build /tmp/hirsel-linux-arm6
 ```
 
 The test checks ELF relocations and links a PIE with `aarch64-linux-gnu-gcc`.
+The [C fixture](tests/abi.c) calls [Hirsel](tests/package/native/matrix.hirsel)
+and receives callbacks with a receiver and context, spilled integer and
+floating arguments, and guarded aggregate results. The same calls run on
+Linux x86-64 and cross-link with Clang for Darwin arm64.
 It runs `_Unwind_Backtrace` through three emitted frames under
 `qemu-aarch64-static` (override with `QEMU_AARCH64`). If the checkout contains
 `runtime/hirsel-rt-host` and `runtime/hirsel-rt-contained`, it also compares
@@ -225,8 +230,11 @@ cross-link allows unresolved SDK imports. Native execution requires macOS.
 * Scalar integers and addresses use x0–x7, scalar floats use v0–v7.
   Fixed stack arguments use natural alignment. Integer records through
   16 bytes use up to two registers, including packed records. Larger
-  arguments use private copies and larger results use x8. Pass records
-  containing floating fields by pointer.
+  arguments use private copies and larger results use x8. On both arm64
+  targets, homogeneous aggregates of one to four floats of the same width
+  use one SIMD register per member, including for results. If the remaining
+  SIMD registers cannot hold the full argument, it goes on the stack and
+  later floating arguments go on the stack too.
 * Direct imports of open, openat, fcntl and ioctl put trailing promoted
   integers and addresses on the stack. Declare one concrete signature per
   import. Other C calls require a fixed prototype. The errno helper calls
