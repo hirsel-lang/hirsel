@@ -16,9 +16,17 @@ YAML, XML, and domain engines.
 [`hirsel.hcfg`](hirsel.hcfg) maps each module to one or more `.hirsel` files.
 Each public module has a contract in `api/<module>.md`. This document explains how
 to read contracts, name modules and run contract tests. Signatures and implementations
-live in the source files. The
-[operation index](API-INDEX.md) is generated from those files by
-`python3 core/tools/std_api_index.py --write` (`--check` exits 1 when it is stale).
+live in the source files. Generate the [operation index](API-INDEX.md),
+[capabilities](CAPABILITIES.md) and lexer keyword list from the checkout
+root. Pass the core interface first, then std. Use `--check` in place of
+`--write` to fail on stale files, or omit the mode to print just the index.
+
+```bash
+{
+  hirsel inspect --core --interface --json --libraries core &&
+  hirsel inspect --std --interface --json --libraries core
+} | hirsel run core/tools/std_api_index --frozen -- --write
+```
 
 **Core and std code.** `core/core/*.hirsel` contains the core types, engine-backed
 operations and Hirsel bodies over private kernels. `core/std/*.hirsel` extends that library
@@ -109,7 +117,7 @@ the seed's, read through one name. No extension declares a core member's name.
 The generated [operation index](API-INDEX.md) lists every module and operation.
 Module contracts live in [api/](api/), one file per module named `<module>.md`.
 [Process](api/process.md) covers CLI child processes and the core stop wait.
-Add or update a module contract there; regenerate the index and its links with `python3 core/tools/std_api_index.py --write`.
+After changing a module contract, regenerate the index and its links with the command above.
 
 ## Reading a contract
 
