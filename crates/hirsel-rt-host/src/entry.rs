@@ -144,6 +144,11 @@ impl CompilerOperations {
         unsafe { (self.table.install)() };
         (self.table.methods.bind)(worker, file, assignments, self)
     }
+
+    /// These operations naming the guest producer a test build pinned.
+    pub fn with_guest_pin(&self, guest_pin: [u8; 32]) -> &'static Self {
+        Box::leak(Box::new(Self { guest_pin, ..*self }))
+    }
 }
 
 pub(crate) struct CompilerMethods {

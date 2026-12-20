@@ -28,9 +28,9 @@ TEST_FILES_ENV = {
         "HIRSEL_COMPILER_WORKER": "//:hirsel-compiler-pair[hirsel]",
         "HIRSEL_OS_WORKER": "//:hirsel-compiler-pair[hirsel-os-worker]",
         "HIRSEL_OS_WORKER_PIN": "//:hirsel-compiler-pair[hirsel-os-worker.pin]",
+        "HIRSEL_GUEST_PIN": "//:hirsel-compiler-pair[guest-pin]",
     },
     "hirsel-compiler-unittest": {
-        "HIRSEL_CORE_RT_ARCHIVE": "//:runtime-contained-pic",
         "HIRSEL_COMPILER_WORKER": "//:hirsel-compiler-pair[hirsel]",
         "HIRSEL_READ_SOURCE_WORKER": "//:hirsel-read-source",
         "HIRSEL_OS_WORKER": "//:hirsel-compiler-pair[hirsel-os-worker]",

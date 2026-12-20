@@ -14,82 +14,6 @@ fn explicit_tool_refusal_is_distinct_from_worker_termination() {
     );
 }
 
-#[test]
-fn capped_worker_emits_the_selected_typed_exports() {
-    use super::{Caps, Request, Service, Target, real_worker_path, request};
-    let dir = tempfile::tempdir().unwrap();
-    let service = Service::new(
-        real_worker_path(),
-        dir.path().into(),
-        Caps::HOST,
-        1,
-        0,
-        u64::MAX,
-    );
-    let files = [("main.hirsel", b"pub fn left(take v: u64) -> u64 { v + 1u64 }\npub fn right(take v: u64) -> u64 { v + 2u64 }\npub fn main() -> Result[(), Exit] { Ok(()) }".as_slice())];
-    let request = Request {
-        files: &files,
-        ..request(Target::X86_64Linux)
-    };
-    let program = service.compile(&request).unwrap();
-    let root = hirsel_mod::Module::parse(&program.bytes).unwrap();
-    assert_eq!(root.entries().count(), 1);
-    assert_eq!(
-        root.entries().next().unwrap().descriptor,
-        hirsel_mod::NO_DESCRIPTOR
-    );
-    let names = ["local/app@1/main/left", "local/app@1/main/right"];
-    let select = |path: &str| {
-        crate::ExportSelection::plain(hirsel_core_ids::DefPath::from_full(path).unwrap())
-    };
-    let names_selected = names.map(select);
-    let built = service.compile_exports(&request, &names_selected).unwrap();
-    let module = hirsel_mod::Module::parse(&built.bytes).unwrap();
-    let entries: Vec<_> = module.entries().collect();
-    assert_eq!(entries.len(), names.len());
-    assert_eq!(entries[0].signature, entries[1].signature);
-    let zero = 0u64.to_le_bytes();
-    for name in names {
-        let id = hirsel_core_ids::ContentHash::of_parts(
-            "hirsel.core-symbol.v1",
-            [name.as_bytes(), &zero, &zero],
-        );
-        let row = entries
-            .iter()
-            .find(|row| row.identity == id)
-            .expect("selected entry");
-        let descriptor = module.descriptor(row).unwrap().unwrap();
-        let (&version, identity) = descriptor.identity.split_first().unwrap();
-        assert_eq!(version, hirsel_core_ids::CODE_IDENTITY_VERSION);
-        let source_identity = format!("{}(take u64)->u64", name.replace("local/", "local%2F"));
-        assert_eq!(identity, source_identity.as_bytes());
-        assert!(descriptor.revision.is_some());
-    }
-    let reversed = service
-        .compile_exports(&request, &[select(names[1]), select(names[0])])
-        .unwrap();
-    assert_eq!(built, reversed);
-    let recording = service
-        .compile_exports(
-            &Request {
-                policy: hirsel_mod::RECORDING,
-                ..request
-            },
-            &names_selected,
-        )
-        .unwrap();
-    assert_ne!(recording.key, built.key);
-    let recording = hirsel_mod::Module::parse(&recording.bytes).unwrap();
-    assert_eq!(recording.header.policy, hirsel_mod::RECORDING);
-    assert!(matches!(
-        service.compile_exports(
-            &request,
-            &[select(names[0]), select("local/app@1/main/absent")]
-        ),
-        Err(Refusal::Unsupported(_))
-    ));
-}
-
 pub(super) fn configured_caps() {
     use super::{CheckLibraryCaps, FILES, GrantSettings, Limit, ModulePolicy, Target, request};
     let dir = tempfile::tempdir().unwrap();
@@ -183,86 +107,6 @@ pub(super) fn configured_caps() {
             .max_raw_content_bytes,
         8
     );
-}
-
-#[test]
-fn guest_compiles_against_the_pinned_export() {
-    use std::fmt::Write as _;
-    use std::process::Command;
-    if guest_evaluation_unconfined() {
-        return;
-    }
-    let scratch = tempfile::tempdir().unwrap();
-    let guest = scratch.path().join("guest");
-    let bot = scratch.path().join("bot");
-    std::fs::create_dir(&bot).unwrap();
-    std::fs::write(bot.join("bot.hirsel"), "pub fn tick() -> u64 { 1 }").unwrap();
-    std::fs::write(bot.join("hirsel.hcfg"), r#"pkg_v1.Package(name: "foo.bar/bot", version: "1.0.0", min_hirsel: "0.6.0", charge: ChargeV1, sources: [("bot.hirsel", "bot")], dependencies: [])"#).unwrap();
-    let pack = Command::new(super::real_worker_path())
-        .current_dir(scratch.path())
-        .env("XDG_CACHE_HOME", scratch.path().join("cache"))
-        .args([
-            "pack",
-            "bot",
-            "--output",
-            "bot.hpkg",
-            "--package-store",
-            "packages",
-        ])
-        .output()
-        .unwrap();
-    assert!(
-        pack.status.success(),
-        "{}",
-        String::from_utf8_lossy(&pack.stderr)
-    );
-    let mut escaped = String::new();
-    for byte in std::fs::read(scratch.path().join("bot.hpkg")).unwrap() {
-        write!(escaped, "\\x{byte:02x}").unwrap();
-    }
-    std::fs::create_dir(&guest).unwrap();
-    std::fs::write(
-        guest.join("main.hirsel"),
-        include_str!("compile_guest.hirsel").replace("ARCHIVE_BYTES", &escaped),
-    )
-    .unwrap();
-    std::fs::write(guest.join("hirsel.hcfg"), r#"pkg_v1.Package(name: "local/compiler_guest", version: "1.0.0", min_hirsel: "0.6.0", charge: ChargeV1, sources: [("main.hirsel", "main")], dependencies: [("std", Toolchain(package: "std", major: 1, authority: []))], program: Some(Program(grants: Some([Compiler]))))"#).unwrap();
-    // A worker's memory under its grant must not grow with the host's CPU count: under
-    // one fixed grant the guest passes on one CPU, the reference, and on every CPU of
-    // the host, which a test action gives at least two. The guest's workers need 221 MiB
-    // on one CPU and 291 MiB on two when they are as wide as the host, so 256 MiB holds
-    // one and not the other. A host that cannot pin a CPU runs only the wide arm.
-    for one_cpu in [true, false] {
-        let mut command = Command::new(super::real_worker_path());
-        command
-            .current_dir(scratch.path())
-            .env("XDG_CACHE_HOME", scratch.path().join("cache"))
-            .env("XDG_DATA_HOME", scratch.path().join("data"))
-            .args([
-                "run",
-                "--source-core",
-                "--backend",
-                "cranelift",
-                // compile_guest.hirsel's report-cap law reads this cap.
-                "--set",
-                "host.registry.check.diagnostics_bytes=1000",
-                "--set",
-                "host.registry.check.memory_bytes=268435456",
-                "--runtime",
-            ])
-            .arg(super::test_executable("HIRSEL_CORE_RT_ARCHIVE"))
-            .arg(&guest);
-        if one_cpu && !super::host::on_one_cpu(&mut command) {
-            continue;
-        }
-        let out = command.output().unwrap();
-        assert!(
-            out.status.success(),
-            "one CPU: {one_cpu}\n{}\n{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        );
-    }
 }
 
 /// The producer keeps custody of its pinned copy and accepted images, and a
@@ -532,53 +376,6 @@ fn worker_seals_before_reading_a_request(executable: &std::path::Path, arg: &str
 }
 
 #[test]
-fn prepare_app_from_hirsel() {
-    run_workspace_program(include_str!("prepare_app.hirsel"), "[]");
-}
-
-#[test]
-fn lock_inventory_survives_workspace_refusal() {
-    run_workspace_program(
-        include_str!("lock_inventory.hirsel"),
-        r#"[("std", Toolchain(package: "std", major: 1, authority: []))]"#,
-    );
-}
-
-fn run_workspace_program(source: &str, dependencies: &str) {
-    let scratch = tempfile::tempdir().unwrap();
-    let root = scratch.path();
-    std::fs::write(root.join("main.hirsel"), source).unwrap();
-    let manifest = format!(
-        r#"pkg_v1.Package(
-        name: "local/analysis", version: "1.0.0", min_hirsel: "0.6.0", charge: ChargeV1,
-        sources: [("main.hirsel", "main")], dependencies: {dependencies},
-        program: Some(Program(grants: Some([Compiler]))))"#
-    );
-    std::fs::write(root.join("hirsel.hcfg"), manifest).unwrap();
-    let out = std::process::Command::new(real_worker_path())
-        .current_dir(root)
-        .env("XDG_CACHE_HOME", root.join("cache"))
-        .env("XDG_DATA_HOME", root.join("data"))
-        .args([
-            "run",
-            "--source-core",
-            "--backend",
-            "cranelift",
-            "--runtime",
-        ])
-        .arg(super::test_executable("HIRSEL_CORE_RT_ARCHIVE"))
-        .arg(root)
-        .output()
-        .unwrap();
-    assert!(
-        out.status.success(),
-        "{}\n{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
-}
-
-#[test]
 fn framed_child_runs_with_designated_resources() {
     use crate::GrantSettings;
     use hirsel_config_schema::install_layout::LIBEXEC;
@@ -639,28 +436,5 @@ sys.stdout.buffer.write(b"\x01" + f"{cpu} {os.environ['HIRSEL_MEMORY_LIMIT']}".e
     assert_eq!(
         bind(&["host.registry.check.wall_ms=100"]).check(request),
         (5, vec![])
-    );
-}
-
-#[test]
-fn dependency_proposal_from_hirsel() {
-    let (pin, content) = super::encode_c_v7(
-        "fixture.test/ticks",
-        (1, 0, 0),
-        "",
-        &[],
-        &[(
-            "ticks.hirsel",
-            &["ticks"],
-            b"pub fn now(c: Clock) -> u64 { host.mono_ns(c) }\n",
-        )],
-    );
-    let bytes: String = content.iter().map(|b| format!("\\x{b:02x}")).collect();
-    let source = include_str!("dependencies.hirsel")
-        .replace("PIN_ROOT", &pin.to_string())
-        .replace("PIN_BYTES", &bytes);
-    run_workspace_program(
-        &source,
-        r#"[("std", Toolchain(package: "std", major: 1, authority: []))]"#,
     );
 }

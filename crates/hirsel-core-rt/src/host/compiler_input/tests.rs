@@ -114,17 +114,14 @@ unsafe extern "C" fn diagnostic(_: *mut u8, _: *const u8, _: usize) {}
 
 #[test]
 fn library_input_queue_custody_and_hcl2() {
-    let worker = std::path::PathBuf::from(std::env::var_os("HIRSEL_COMPILER_WORKER").unwrap());
-    let worker = if worker.is_absolute() {
-        worker
-    } else {
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../..")
-            .join(worker)
-            .canonicalize()
-            .unwrap()
+    let input = |name| {
+        let path = std::path::PathBuf::from(std::env::var_os(name).unwrap());
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        root.join(path).canonicalize().unwrap()
     };
-    let operations = operations();
+    let worker = input("HIRSEL_COMPILER_WORKER");
+    let pin = std::fs::read(input("HIRSEL_GUEST_PIN")).unwrap();
+    let operations = operations().with_guest_pin(pin.try_into().unwrap());
     let binding = operations
         .bind(
             worker,
