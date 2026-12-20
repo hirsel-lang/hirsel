@@ -22,7 +22,7 @@ target=aarch64-unknown-linux-gnu
     "$tool" --runtime-build --emit=obj --target=linux-arm64 "${inputs[@]}" services.hirsel operator/*.hirsel >"$out/core.o"
 )
 llvm-objcopy --redefine-syms=.build/host.names "$out/core.o"
-"$cc" -Wall -Wextra -Werror -O2 -fPIC -I.build/include -c native/system.c -o "$out/system.o"
+native/objects.sh "$tool" linux-arm64 system "$out/system.o"
 (
     cd .build/runtime/hirsel-code-mod
     {
@@ -40,19 +40,21 @@ llvm-objcopy --redefine-sym hirsel_core_open_pool=hirsel_pack_open_pool --redefi
 cat native/registry-arm64.S >"$out/registry.s"
 sed -n '/^addresses:$/,$p' .build/loader/registry.s | tail -n +2 >>"$out/registry.s"
 "$cc" -fPIC -c "$out/registry.s" -o "$out/registry.o"
-aarch64-linux-gnu-ld -r "$out"/{core,system,code,registry}.o -o "$out/packed-core.o"
+"$cc" -c native/init.S -o "$out/init.o"
+aarch64-linux-gnu-ld -r "$out"/{core,system,init,code,registry}.o -o "$out/packed-core.o"
 cat native/kernel.abi native/kernel.hirsel | "$tool" --runtime-build --target=linux-arm64 --emit=obj >"$out/kernel.o"
 native/decode.sh "$target" "$out" aarch64-linux-gnu-
 llvm-ar rcsD "$out/ordinary.a" "$out"/{packed-core,kernel,entry.c.pic}.o
 cp -r host mod pack-ops pack-runtime evaluator source unicode hirsel.hcfg hirsel.lock "$out/workspace/"
-awk -f native/imports.awk <(nm -g --defined-only "$out/ordinary.a") mod/rows.hirsel >"$out/imports.c"
-for part in native/spawn .build/pack-runtime/{pack_cgroup,pack_exec} "$out/imports" native/{worker,resident,place}; do
-    clang --target=aarch64-linux-gnu -mno-outline-atomics -std=c11 -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0 -O2 -Wall -Wextra -Werror -fPIC -ftls-model=local-exec -fno-ident -I.build -I.build/pack-runtime \
-        -c "$part.c" -o "$out/$(basename "$part").o"
+awk -f native/imports.awk native/pack.abi <(nm -g --defined-only "$out/ordinary.a") mod/rows.hirsel >"$out/imports.hirsel"
+native/objects.sh "$tool" linux-arm64 pack "$out/pack.o" "$out/imports.hirsel"
+for part in pack_spawn pack_cgroup pack_exec; do
+    clang --target=aarch64-linux-gnu -mno-outline-atomics -std=c11 -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0 -O2 -Wall -Wextra -Werror -fPIC -fno-ident -Dhpr_spawn=hpr_spawn_on_parent -I.build -I.build/pack-runtime \
+        -c ".build/pack-runtime/$part.c" -o "$out/$part.o"
 done
-for part in worker place; do llvm-objcopy --strip-unneeded "$out/$part.o"; done
 archive=runtime-$target.a
-llvm-ar rcsD "$out/$archive" "$out"/{spawn,pack_cgroup,pack_exec,worker,resident,imports,place}.o
+rm -f "$out/$archive"
+llvm-ar rcsD "$out/$archive" "$out"/{pack_spawn,pack_cgroup,pack_exec,pack}.o
 cp "$out/$archive" "$out/workspace/pack-runtime/"
 pin=$(sha256sum "$out/$archive" | cut -d' ' -f1)
 sed -i "/file: \"$archive\"/{n;s/[a-f0-9]\\{64\\}/$pin/;}" "$out/workspace/pack-runtime/hirsel.hcfg"

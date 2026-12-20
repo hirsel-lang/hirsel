@@ -1,0 +1,866 @@
+type Escape {
+    pid: u64,
+    fd: u64,
+    next: u64,
+    image: u64,
+    id: u64,
+    recipient: u64,
+    data: u64,
+    length: u64,
+    resource: bool,
+    done: bool,
+    handle: u64,
+    error: u64
+}
+
+type Group {
+    next: u64,
+    scope: u64,
+    users: u64,
+    used: u64,
+    tid: u64,
+    thread: u64,
+    stopped: bool,
+    closing: bool,
+    finalize: u64,
+    ctx: u64
+}
+
+type Reply {
+    answer: u64,
+    error: u64,
+    data: u64,
+    len: u64,
+    capacity: u64,
+    held: u64,
+    retained: u64
+}
+
+const group_entry: Inline[u64, 1] = [serve_group]
+
+@private_kernel
+fn class_bytes() -> u64 noalloc {
+    8 << 20
+}
+
+@private_kernel
+fn max_groups() -> u64 noalloc {
+    32
+}
+
+@private_kernel
+fn max_pins() -> u64 noalloc {
+    4096
+}
+
+@private_kernel
+fn reap_call(child: u64) -> u64 noalloc {
+    let status = rt.stack_alloc(8, 8)
+    rt.store64(status, 0)
+    let mut waited = os_wait4(child, status)
+    while waited == 0 - 4 {
+        waited = os_wait4(child, status)
+    }
+    let code = rt.load32(status)
+    if waited != child {
+        5
+    } else if (code & 0x7f) == 14 {
+        e_timedout()
+    } else if code != 0 {
+        5
+    } else {
+        0
+    }
+}
+
+@private_kernel
+fn drop_child(pid: u64, fd: u64) -> u64 noalloc {
+    let release = rt.stack_alloc(8, 8)
+    rt.store8(release, 1)
+    let mut sent = os_send(fd, release, 1, msg_nosignal())
+    while sent == 0 - 4 {
+        sent = os_send(fd, release, 1, msg_nosignal())
+    }
+    let shut = os_shutdown(fd)
+    let closed = os_close(fd)
+    let rc = reap_call(pid)
+    if sent == 1 {
+        rc
+    } else {
+        5
+    }
+}
+
+@private_kernel
+fn child_call(place: u64, ctx: u64, granted: bool, input: u64, ordinal: u64, channel: u64) noalloc {
+    let reply = rt.stack_alloc(bytes[Reply], 8)
+    rt.zero(reply, bytes[Reply])
+    let answer = rt.borrow_mut(Reply, reply)
+    answer.error = place_call(place, ctx, granted, input, reply, ordinal)
+    take_recorded(reply + rt.offset_of(Reply, data))
+    let held = answer.held
+    if held != 0 && place_child_held(held) {
+        if failed(os_alarm(0)) {
+            os_exit(1)
+        }
+        answer.held = 0
+        answer.retained = 1
+    }
+    if os_write(channel, reply, bytes[Reply]) != bytes[Reply] {
+        os_exit(1)
+    }
+    if answer.retained != 0 {
+        let release = rt.stack_alloc(8, 8)
+        rt.store64(release, 0)
+        let mut got = os_read(channel, release, 1)
+        while got == 0 - 4 {
+            got = os_read(channel, release, 1)
+        }
+        if got != 1
+            || rt.load8(release) != 1
+            || failed(os_alarm(250000))
+            || place_held_drop_word(ctx, held) != 0 {
+            os_exit(1)
+        }
+    }
+    os_exit(0)
+}
+
+@private_kernel
+fn place_held_drop_word(ctx: u64, held: u64) -> u64 noalloc {
+    rt.u64(hirsel_core_hpr_place_held_drop(ctx, held))
+}
+
+@private_kernel
+fn contained_call(
+    place: u64,
+    ctx: u64,
+    granted: bool,
+    input: u64,
+    answer: u64,
+    payload: u64,
+    owner: u64,
+    ordinal: u64,
+) -> u64 noalloc {
+    rt.zero(payload, 32)
+    rt.zero(owner, 16)
+    let channel = rt.stack_alloc(8, 8)
+    let paired = os_socketpair(channel)
+    if failed(paired) {
+        0 - paired
+    } else {
+        let ours = rt.load32(channel)
+        let theirs = rt.load32(channel + 4)
+        let reply = rt.stack_alloc(bytes[Reply], 8)
+        rt.zero(reply, bytes[Reply])
+        let parent = os_getpid()
+        let child = os_fork()
+        if child == 0 {
+            let closed = os_close(ours)
+            if !os_child_alarm(parent) {
+                os_exit(1)
+            }
+            child_call(place, ctx, granted, input, ordinal, theirs)
+        }
+        let mut error = if failed(child) {
+            0 - child
+        } else {
+            0
+        }
+        let closed = os_close(theirs)
+        if !failed(child) {
+            let event = os_exit_watch(child)
+            let ready = rt.stack_alloc(16, 8)
+            rt.store32(ready, ours)
+            rt.store32(ready + 4, 1)
+            rt.store32(
+                ready + 8,
+                if failed(event) {
+                    0xffffffff
+                } else {
+                    event
+                },
+            )
+            rt.store32(ready + 12, 1)
+            let mut polled = os_poll(
+                ready,
+                2,
+                if failed(event) {
+                    1000
+                } else {
+                    0xffffffffffffffff
+                },
+            )
+            while polled == 0 - 4 {
+                polled = os_poll(
+                    ready,
+                    2,
+                    if failed(event) {
+                        1000
+                    } else {
+                        0xffffffffffffffff
+                    },
+                )
+            }
+            if !failed(event) {
+                let watched = os_close(event)
+            }
+            let flags = msg_dontwait() | msg_waitall()
+            let mut got = os_recv(ours, reply, bytes[Reply], flags)
+            while got == 0 - 4 {
+                got = os_recv(ours, reply, bytes[Reply], flags)
+            }
+            if got != bytes[Reply] {
+                let shut = os_shutdown(ours)
+            }
+            let result = rt.borrow(Reply, reply)
+            if got == bytes[Reply] && result.retained != 0 {
+                rt.store64(owner, child)
+                rt.store64(owner + 8, ours)
+            } else {
+                error = reap_call(child)
+                if error == 0 && got != bytes[Reply] {
+                    error = 5
+                }
+            }
+            if error == 0 {
+                error = result.error
+                rt.copy(payload, reply + rt.offset_of(Reply, data), 32)
+                if error == 0 {
+                    rt.store64(answer, result.answer)
+                }
+            }
+        }
+        if rt.load64(owner) == 0 {
+            let shut = os_close(ours)
+        }
+        error
+    }
+}
+
+@private_kernel
+fn scheduled(g: u64) -> u64 noalloc {
+    let mut at = pool() + rt.offset_of(Pool, runs)
+    let mut found = 0
+    while found == 0 && rt.load64(at) != 0 {
+        let r = rt.load64(at)
+        let run = rt.borrow_mut(Run, r)
+        if rt.borrow(Image, run.root).group == g
+            && run.finished == 0
+            && (!run.ready || run.first != 0 || (run.stopping != 0 && run.incoming == 0)) {
+            rt.store64(at, run.next)
+            while rt.load64(at) != 0 {
+                at = rt.load64(at) + rt.offset_of(Run, next)
+            }
+            rt.store64(at, r)
+            run.next = 0
+            found = r
+        } else {
+            at = r + rt.offset_of(Run, next)
+        }
+    }
+    found
+}
+
+@private_kernel
+fn complete(r: u64, error: u64) noalloc {
+    let run = rt.borrow_mut(Run, r)
+    let mut failure = error
+    while run.pins != 0 {
+        if drop_pin(r + rt.offset_of(Run, pins)) != 0 {
+            failure = 5
+        }
+    }
+    run.status = if run.force != 0 {
+        256
+    } else if failure != 0 {
+        1
+    } else {
+        0
+    }
+    run.finished = 1
+    run.stopping = 1
+    ended(r, run.status)
+}
+
+@private_kernel
+fn current_group() -> u64 noalloc {
+    let l = rt.tls_get()
+    if l == 0 {
+        0
+    } else {
+        rt.borrow(Local, l).group
+    }
+}
+
+@private_kernel
+fn finalize_one(g: u64) noalloc {
+    let group = rt.borrow_mut(Group, g)
+    let job = rt.borrow_mut(Escape, group.finalize)
+    let place = rt.borrow(Image, job.image).place
+    unlock()
+    let error = if job.handle != 0 {
+        place_finalize(place, group.ctx, job.handle)
+    } else {
+        place_finish(place, group.ctx)
+    }
+    lock()
+    job.error = error
+    job.done = true
+    group.finalize = 0
+    wake()
+}
+
+@private_kernel
+fn await_finalizer() noalloc {
+    let g = current_group()
+    if g != 0 && rt.borrow(Group, g).finalize != 0 {
+        finalize_one(g)
+    } else {
+        block()
+    }
+}
+
+@private_kernel
+fn serve_request(r: u64, ctx: u64) noalloc {
+    let run = rt.borrow_mut(Run, r)
+    let i = run.root
+    let q = run.first
+    let request = rt.borrow_mut(Request, q)
+    run.first = request.next
+    if run.first == 0 {
+        run.last = 0
+    }
+    unlock()
+    let payload = rt.stack_alloc(32, 8)
+    let child = rt.stack_alloc(16, 8)
+    request
+        .error = contained_call(
+        rt.borrow(Image, i).place,
+        ctx,
+        request.granted,
+        request.input,
+        q + rt.offset_of(Request, answer),
+        payload,
+        child,
+        request.ordinal,
+    )
+    lock()
+    let pin = rt.borrow_mut(Pin, request.pin)
+    if request.error != 0 {
+        rt.copy(request.pin + rt.offset_of(Pin, cause), payload, 24)
+    } else {
+        rt.zero(request.pin + rt.offset_of(Pin, cause), 24)
+    }
+    if request.receiver != 0 {
+        if request.error == 0 || rt.load64(payload) != 0 {
+            let error = deliver(i, q, payload, rt.load64(child), rt.load64(child + 8))
+            if error == 0 {
+                rt.store64(child, 0)
+            } else {
+                request.error = error
+                request.answer = 0
+            }
+        }
+        let receiver = rt.borrow_mut(Pin, request.receiver)
+        receiver.busy = false
+        let destination = rt.borrow_mut(Run, request.destination)
+        destination.incoming = destination.incoming - 1
+    }
+    if rt.load64(child) != 0 {
+        unlock()
+        if drop_child(rt.load64(child), rt.load64(child + 8)) != 0 {
+            request.error = 5
+        }
+        lock()
+    }
+    pin.busy = false
+    request.done = true
+}
+
+@private_kernel
+fn retire_run(r: u64, ctx: u64) noalloc {
+    let run = rt.borrow(Run, r)
+    let image = rt.borrow_mut(Image, run.root)
+    let mut error = 0
+    while run.pins != 0 {
+        if drop_pin(r + rt.offset_of(Run, pins)) != 0 {
+            error = 5
+        }
+    }
+    image.retired = true
+    if image.resources == 0 {
+        unlock()
+        if place_finish(image.place, ctx) != 0 {
+            error = 5
+        }
+        lock()
+    }
+    complete(r, error)
+}
+
+@private_kernel
+fn serve_group(ctx: u64, config: u64, result: u64) -> u8 noalloc {
+    let g = rt.load64(config + 48)
+    rt.zero(result, 24)
+    lock()
+    let local = rt.borrow_mut(Local, rt.tls_get())
+    local.group = g
+    let group = rt.borrow_mut(Group, g)
+    group.ctx = ctx
+    group.tid = thread_id()
+    while !group.closing {
+        if group.finalize != 0 {
+            finalize_one(g)
+        } else {
+            let r = scheduled(g)
+            if r == 0 {
+                block()
+            } else {
+                let run = rt.borrow_mut(Run, r)
+                let place = rt.borrow(Image, run.root).place
+                if !run.ready {
+                    unlock()
+                    let error = place_start(place, ctx, config)
+                    if error != 0 {
+                        let finished = place_finish(place, ctx)
+                    }
+                    lock()
+                    if error != 0 {
+                        complete(r, error)
+                    } else {
+                        run.ready = true
+                    }
+                } else if run.first != 0 {
+                    serve_request(r, ctx)
+                } else {
+                    retire_run(r, ctx)
+                }
+                wake()
+            }
+        }
+    }
+    local.group = 0
+    unlock()
+    0u8
+}
+
+@private_kernel
+fn group_worker(g: u64) -> u64 noalloc {
+    let l = rt.stack_alloc(bytes[Local], 8)
+    rt.zero(l, bytes[Local])
+    rt.tls_set(l)
+    let status = hosted(g, class_bytes() + initial(), rt.load64(rt.global(group_entry)))
+    lock()
+    let group = rt.borrow_mut(Group, g)
+    group.stopped = true
+    wake()
+    unlock()
+    rt.tls_set(0)
+    0
+}
+
+@private_kernel
+fn admit_place(r: u64) -> bool noalloc {
+    let run = rt.borrow_mut(Run, r)
+    let i = run.root
+    let s = rt.borrow_mut(Pool, pool())
+    let scope = rt.load64(plan_of(i) + 8)
+    let mut g = s.groups
+    let mut count = 0
+    while g != 0 && rt.borrow(Group, g).scope != scope {
+        count = count + 1
+        g = rt.borrow(Group, g).next
+    }
+    if g == 0 && count < max_groups() {
+        let fresh = c.calloc(1, bytes[Group])
+        if fresh != 0 {
+            let group = rt.borrow_mut(Group, fresh)
+            group.scope = scope
+            if (
+                c.pthread_create(
+                    fresh + rt.offset_of(Group, thread),
+                    0,
+                    rt.load64(rt.global(run_entries) + 16),
+                    fresh,
+                )
+                    & 0xffffffff
+            )
+                != 0 {
+                c_void.free(fresh)
+            } else {
+                group.next = s.groups
+                s.groups = fresh
+                g = fresh
+            }
+        }
+    }
+    if g == 0 {
+        false
+    } else {
+        let group = rt.borrow_mut(Group, g)
+        let charge = place_allowance(rt.borrow(Image, i).place)
+        if group.stopped || charge > class_bytes() - group.used {
+            false
+        } else {
+            group.used = group.used + charge
+            group.users = group.users + 1
+            let image = rt.borrow_mut(Image, i)
+            image.group = g
+            run.started = 1
+            wake()
+            while !run.ready && run.finished == 0 && !group.stopped {
+                block()
+            }
+            run.ready
+        }
+    }
+}
+
+@private_kernel
+fn leave_group(i: u64) noalloc {
+    let image = rt.borrow_mut(Image, i)
+    let g = image.group
+    let group = rt.borrow_mut(Group, g)
+    image.group = 0
+    group.used = group.used - place_allowance(image.place)
+    group.users = group.users - 1
+    if group.users == 0 {
+        let mut at = pool() + rt.offset_of(Pool, groups)
+        while rt.load64(at) != g {
+            at = rt.load64(at) + rt.offset_of(Group, next)
+        }
+        rt.store64(at, group.next)
+        group.closing = true
+        wake()
+        unlock()
+        let joined = c.pthread_join(group.thread, 0)
+        c_void.free(g)
+        lock()
+    }
+}
+
+@private_kernel
+pub fn hirsel_core_hpr_pool_usage(owner: u64, out: u64, n: u64) -> u64 noalloc {
+    if n != 3 {
+        22
+    } else {
+        lock()
+        let r = find(owner)
+        let g = if r != 0 && rt.borrow(Run, r).ready && rt.borrow(Run, r).stopping == 0 {
+            rt.borrow(Image, rt.borrow(Run, r).root).group
+        } else {
+            0
+        }
+        if g != 0 {
+            let group = rt.borrow(Group, g)
+            rt.store64(out, group.tid)
+            rt.store64(out + 8, group.users)
+            rt.store64(out + 16, group.used)
+        }
+        unlock()
+        if g != 0 {
+            0
+        } else {
+            13
+        }
+    }
+}
+
+@private_kernel
+fn charge_pin(i: u64) noalloc {
+    let image = rt.borrow_mut(Image, i)
+    if image.pins == 0 {
+        let s = rt.borrow_mut(Pool, pool())
+        s.retired = s.retired + image.size
+    }
+    image.pins = image.pins + 1
+}
+
+@private_kernel
+fn room_for_pin(i: u64) -> bool noalloc {
+    let image = rt.borrow(Image, i)
+    let s = rt.borrow(Pool, pool())
+    image.pins < max_pins() && (image.pins != 0 || image.size <= s.limit - s.retired)
+}
+
+@private_kernel
+fn deliver(i: u64, q: u64, payload: u64, pid: u64, fd: u64) -> u64 noalloc {
+    let image = rt.borrow_mut(Image, i)
+    let held = rt.load64(payload + 24)
+    let pair = rt.stack_alloc(16, 8)
+    rt.copy(pair, payload, 16)
+    if rt.load64(payload + 16) != 0 || !place_view(image.place, pair, pair + 8) {
+        13
+    } else if !room_for_pin(i) {
+        28
+    } else {
+        let e = c.calloc(1, bytes[Escape])
+        if e == 0 {
+            12
+        } else {
+            let band = c.hirsel_core_pool_pin_data(rt.load64(pair), rt.load64(pair + 8))
+            if band != image.band || (held != 0 && !place_detach(image.place, held)) {
+                if band != 0 {
+                    c_void.hirsel_core_pool_unpin(band)
+                }
+                c_void.free(e)
+                13
+            } else {
+                let escape = rt.borrow_mut(Escape, e)
+                escape.image = i
+                escape.data = rt.load64(pair)
+                escape.length = rt.load64(pair + 8)
+                escape.handle = held
+                escape.pid = pid
+                escape.fd = fd
+                charge_pin(i)
+                if held != 0 || pid != 0 {
+                    image.handles = image.handles + 1
+                }
+                let receiver = rt.borrow_mut(Pin, rt.borrow(Request, q).receiver)
+                receiver.delivery = e
+                0
+            }
+        }
+    }
+}
+
+@private_kernel
+fn retain(
+    owner: u64,
+    origin: u64,
+    pin: u64,
+    recipient: u64,
+    kind: u64,
+    handle: u64,
+    data: u64,
+    length: u64,
+    out: u64,
+) -> u64 noalloc {
+    lock()
+    let r = find(owner)
+    let p = find_pin(r, pin)
+    let mut error = 13
+    if p != 0
+        && rt.borrow(Run, r).stopping == 0
+        && !rt.borrow(Pin, p).busy
+        && rt.borrow(Image, rt.borrow(Run, r).root).place != 0
+        && rt.borrow(Pin, p).record == rt.borrow(Run, r).root
+        && rt.borrow(Image, rt.borrow(Run, r).root).registration == origin
+        && recipient != 0 {
+        let i = rt.borrow(Run, r).root
+        let image = rt.borrow_mut(Image, i)
+        let lent = kind == 1
+        let pair = rt.stack_alloc(16, 8)
+        rt.store64(
+            pair,
+            if kind == 2 {
+                rt.borrow(Pin, p).cause
+            } else {
+                data
+            },
+        )
+        rt.store64(
+            pair + 8,
+            if kind == 2 {
+                rt.borrow(Pin, p).cause_len
+            } else {
+                length
+            },
+        )
+        if kind == 2 && rt.load64(pair) == 0 {
+            error = e_nodata()
+        } else if lent || handle != 0 || place_view(image.place, pair, pair + 8) {
+            error = 28
+            if room_for_pin(i) {
+                let e = c.calloc(1, bytes[Escape])
+                error = 12
+                if e != 0 {
+                    let escape = rt.borrow_mut(Escape, e)
+                    escape.id = token()
+                    if escape.id == 0 {
+                        c_void.free(e)
+                    } else if handle != 0 && !place_detach(image.place, handle) {
+                        c_void.free(e)
+                        error = 13
+                    } else {
+                        escape.handle = handle
+                        if handle != 0 {
+                            image.handles = image.handles + 1
+                        }
+                        charge_pin(i)
+                        if lent {
+                            image.resources = image.resources + 1
+                        }
+                        escape.image = i
+                        escape.recipient = recipient
+                        escape.resource = lent
+                        escape.data = rt.load64(pair)
+                        escape.length = rt.load64(pair + 8)
+                        let s = rt.borrow_mut(Pool, pool())
+                        escape.next = s.escapes
+                        s.escapes = e
+                        rt.store64(out, escape.id)
+                        error = 0
+                    }
+                }
+            }
+        }
+    }
+    unlock()
+    error
+}
+
+@private_kernel
+pub fn hirsel_core_hpr_escape(
+    owner: u64,
+    origin: u64,
+    pin: u64,
+    recipient: u64,
+    kind_byte: u64,
+    out: u64,
+    n: u64,
+) -> u64 noalloc {
+    let kind = kind_byte & 0xff
+    if n != 1 || kind > 2 {
+        22
+    } else {
+        retain(owner, origin, pin, recipient, kind, 0, 0, 0, out)
+    }
+}
+
+@private_kernel
+pub fn hirsel_core_hpr_escape_message(
+    owner: u64,
+    origin: u64,
+    pin: u64,
+    recipient: u64,
+    data: u64,
+    len: u64,
+    capacity: u64,
+    out: u64,
+) -> u64 noalloc {
+    if data == 0 || capacity != 0 {
+        22
+    } else {
+        retain(owner, origin, pin, recipient, 0, 0, data, len, out)
+    }
+}
+
+@private_kernel
+pub fn hirsel_core_hpr_transfer_held(
+    owner: u64,
+    origin: u64,
+    pin: u64,
+    recipient: u64,
+    handle: u64,
+    out: u64,
+) -> u64 noalloc {
+    if handle == 0 {
+        22
+    } else {
+        retain(owner, origin, pin, recipient, 0, handle, 0, 0, out)
+    }
+}
+
+@private_kernel
+fn locate(recipient: u64, id: u64) -> u64 noalloc {
+    let mut at = pool() + rt.offset_of(Pool, escapes)
+    while rt.load64(at) != 0
+        && (
+            rt.borrow(Escape, rt.load64(at)).id != id
+                || rt.borrow(Escape, rt.load64(at)).recipient != recipient
+        ) {
+        at = rt.load64(at) + rt.offset_of(Escape, next)
+    }
+    at
+}
+
+@private_kernel
+pub fn hirsel_core_hpr_inspect_escape(recipient: u64, id: u64, out: u64, n: u64) -> u64 noalloc {
+    lock()
+    let e = rt.load64(locate(recipient, id))
+    let rc = if e != 0
+        && !rt.borrow(Escape, e).resource
+        && rt.borrow(Escape, e).handle == 0
+        && n == rt.borrow(Escape, e).length {
+        rt.copy(out, rt.borrow(Escape, e).data, n)
+        0
+    } else {
+        13
+    }
+    unlock()
+    rc
+}
+
+@private_kernel
+pub fn hirsel_core_hpr_drop_escape(recipient: u64, id: u64) -> u64 noalloc {
+    lock()
+    let at = locate(recipient, id)
+    let e = rt.load64(at)
+    let rc = if e == 0 {
+        13
+    } else {
+        rt.store64(at, rt.borrow(Escape, e).next)
+        release_escape(e)
+    }
+    unlock()
+    rc
+}
+
+@private_kernel
+fn release_escape(e: u64) -> u64 noalloc {
+    let escape = rt.borrow_mut(Escape, e)
+    let i = escape.image
+    let image = rt.borrow_mut(Image, i)
+    let mut error = 0
+    if escape.pid != 0 {
+        unlock()
+        error = drop_child(escape.pid, escape.fd)
+        lock()
+    } else if escape.handle != 0 || (escape.resource && image.resources == 1 && image.retired) {
+        let g = image.group
+        let group = rt.borrow_mut(Group, g)
+        if thread_id() == group.tid {
+            unlock()
+            error = place_finalize(image.place, group.ctx, escape.handle)
+            lock()
+        } else {
+            while group.finalize != 0 {
+                await_finalizer()
+            }
+            group.finalize = e
+            wake()
+            while !escape.done {
+                await_finalizer()
+            }
+            error = escape.error
+        }
+    }
+    if escape.resource {
+        image.resources = image.resources - 1
+    }
+    if escape.handle != 0 || escape.pid != 0 {
+        image.handles = image.handles - 1
+    }
+    if (escape.resource || escape.handle != 0 || escape.pid != 0)
+        && image.detached
+        && image.resources == 0
+        && image.handles == 0 {
+        leave_group(i)
+    }
+    if escape.id == 0 {
+        c_void.hirsel_core_pool_unpin(image.band)
+    }
+    image.pins = image.pins - 1
+    if image.pins == 0 {
+        let s = rt.borrow_mut(Pool, pool())
+        s.retired = s.retired - image.size
+        if image.released {
+            reclaim_image(i)
+        }
+    }
+    c_void.free(e)
+    error
+}

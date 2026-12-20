@@ -31,14 +31,14 @@ cat native/api.hirsel >>pack-runtime/native.hirsel
 cat native/worker.hirsel >>pack-runtime/exec.hirsel
 "$H" inspect pack-runtime --foreign-header local/pack_runtime@0/native >.build/native.h
 ar="$(dirname "$(realpath "$H")")/bin/llvm-ar"
-awk -f native/imports.awk <(nm -g --defined-only .build/ordinary.a) mod/rows.hirsel >.build/imports.c
-for part in native/spawn .build/pack-runtime/{pack_cgroup,pack_exec} .build/imports native/{worker,resident,place}; do
-    cc -std=c11 -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0 -O2 -Wall -Wextra -Werror -fPIC -ftls-model=local-exec -fno-ident -I.build -I.build/pack-runtime \
-        -c "$part.c" -o ".build/$(basename "$part").o"
+awk -f native/imports.awk native/pack.abi <(nm -g --defined-only .build/ordinary.a) mod/rows.hirsel >.build/imports.hirsel
+native/objects.sh "$tool" linux-x86_64 pack "$PWD/.build/pack.o" "$PWD/.build/imports.hirsel"
+for part in pack_spawn pack_cgroup pack_exec; do
+    cc -std=c11 -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0 -O2 -Wall -Wextra -Werror -fPIC -fno-ident -Dhpr_spawn=hpr_spawn_on_parent -I.build -I.build/pack-runtime \
+        -c ".build/pack-runtime/$part.c" -o ".build/$part.o"
 done
-for part in worker place; do "$(dirname "$ar")/llvm-objcopy" --strip-unneeded ".build/$part.o"; done
 archive=runtime-x86_64-unknown-linux-gnu.a
-"$ar" rcsD ".build/$archive.new" .build/{spawn,pack_cgroup,pack_exec,worker,resident,imports,place}.o
+"$ar" rcsD ".build/$archive.new" .build/{pack_spawn,pack_cgroup,pack_exec,pack}.o
 mv ".build/$archive.new" ".build/$archive"
 cp ".build/$archive" pack-runtime/
 pin=$(sha256sum "pack-runtime/$archive" | cut -d' ' -f1)

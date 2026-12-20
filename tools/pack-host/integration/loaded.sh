@@ -42,12 +42,12 @@ echo 'pub fn fixture(f: Foreign[Host], raw: Bytes, pin: Bytes, key: Bytes) -> i3
     native.fixture(f, raw, pin, key)
 }' >>pack-runtime/exec.hirsel
 "$H" inspect pack-runtime --foreign-header local/pack_runtime@0/native >native.h
-for part in native/spawn integration/admission; do
-    cc -std=c11 -O2 -Wall -Wextra -Werror -fPIC -fno-ident -I. -I"$root/.build/pack-runtime" \
+for part in .build/pack-runtime/pack_spawn integration/admission; do
+    cc -std=c11 -O2 -Wall -Wextra -Werror -fPIC -fno-ident -Dhpr_spawn=hpr_spawn_on_parent -I. -I"$root/.build/pack-runtime" \
         -c "$root/$part.c" -o "$(basename "$part").o"
 done
 archive=runtime-x86_64-unknown-linux-gnu.a
-llvm-ar rcsD "pack-runtime/$archive" spawn.o admission.o
+llvm-ar rcsD "pack-runtime/$archive" pack_spawn.o admission.o
 pin=$(sha256sum "pack-runtime/$archive" | cut -d' ' -f1)
 sed -i "/file: \"$archive\"/{n;s/[a-f0-9]\\{64\\}/$pin/;}" pack-runtime/hirsel.hcfg
 PLACE_FIXTURE=$scratch "$H" test host --cc /usr/bin/cc -j2 --test-timeout 300 --runtime "$root/.build/ordinary.a" --frozen --backend "$backend" --rerun \

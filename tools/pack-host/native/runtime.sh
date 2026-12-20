@@ -33,7 +33,7 @@ for op in os_run_with_sources os_run_without_digest os_run_with_units os_run_for
     echo "hirsel_core_$op hpr_core_$op"
 done >.build/host.names
 objcopy --redefine-syms=.build/host.names .build/core.o
-gcc -Wall -Wextra -Werror -O2 -fPIC -I.build/include -c native/system.c -o .build/system.o
+native/objects.sh "$tool" linux-x86_64 system "$PWD/.build/system.o"
 mkdir -p .build/runtime/hirsel-code-mod
 cp -r mod/. .build/runtime/hirsel-code-mod/
 platform=.build/runtime/hirsel-code-mod/platform
@@ -49,7 +49,8 @@ nm -g --defined-only .build/loader/loader.o |
     awk '$3 ~ /^hirsel_core_code_/ {print $3, "hpr_pool_" substr($3,18)}' >.build/provider.names
 # Loaded guests must use the kernel slot layout, including nested dispatch.
 objcopy --redefine-syms=.build/provider.names .build/loader/code.o .build/pools.o
-ld -r .build/{core,system,pools,loader/registry}.o -o .build/packed-core.o
+cc -c native/init.S -o .build/init.o
+ld -r .build/{core,system,init,pools,loader/registry}.o -o .build/packed-core.o
 cat native/kernel.abi native/kernel.hirsel | "$tool" --runtime-build --emit=obj >.build/kernel.o
 native/decode.sh
 ar rcsD .build/ordinary.a.new .build/{packed-core,kernel,entry.c.pic}.o

@@ -1,6 +1,6 @@
 #define _GNU_SOURCE
 #include "native.h"
-#include "../native/place.h"
+#include "pack_exec.h"
 #include <assert.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -13,6 +13,24 @@
 #include <unistd.h>
 
 extern const unsigned long hpr_rows;
+typedef struct {
+    size_t bytes, align;
+    uint64_t logical;
+    HirselCoreDropRecipe clean;
+} PlaceLayout;
+typedef struct { void *handle; uint64_t available; } HeldAdmission;
+extern HeldAdmission hpr_place_held_new(HirselCoreContext *, const void *, const uint8_t *, uint64_t,
+                                        const PlaceLayout *);
+extern bool hpr_place_held_take(void *, const uint8_t *, void *);
+extern uint8_t hpr_place_held_drop(HirselCoreContext *, void *);
+extern bool hpr_place_reply(HirselCoreContext *, uint8_t *, uint64_t, uint64_t, void *);
+extern int hpr_transfer_held(uint64_t, uint64_t, uint64_t, uint64_t, void *, uint64_t *);
+extern int hpr_escape_message(uint64_t, uint64_t, uint64_t, uint64_t, uint8_t *, uint64_t, uint64_t,
+                              uint64_t *);
+enum {
+    SCOPE, EPOCH, MOUNTS, ALLOWANCE, ACTIVATE, FACT, KEY, DROP, FACTORY,
+    ADAPTER, DESCRIPTOR, TABLE_SIZE, TABLE_ALIGN, NAME, NAME_LEN, PLAN_WORDS = 22
+};
 extern uint64_t hirsel_core_pool_pin_pc(uintptr_t, uint8_t *, uint64_t *);
 extern void hirsel_core_pool_unpin(uint64_t);
 extern void *hirsel_core_code_bind(void *);
@@ -133,15 +151,15 @@ static uint8_t compute(HirselCoreContext *ctx, void *raw, Generation **table, Hi
             hpr_place_raise_string(ctx, 99, (void *)msg.data, msg.len, 0);
             return 1;
         }
-        assert(!hpr_place_reply(ctx, msg, next.held[0]));
+        assert(!hpr_place_reply(ctx, msg.data, msg.len, msg.capacity, next.held[0]));
         if (answer == 39) msg.data = (void *)(next.data+hpr_rows*8+8);
         if (answer == 37) {
             uint64_t value = 919;
             PlaceLayout layout = {8, 8, 8, (HirselCoreDropRecipe)(old.text + 96)};
             void *held = hpr_place_held_new(ctx, &value, witness, 256, &layout).handle;
-            assert(held && hpr_place_reply(ctx, msg, held));
+            assert(held && hpr_place_reply(ctx, msg.data, msg.len, msg.capacity, held));
             assert(hpr_place_held_drop(ctx, held));
-        } else assert(hpr_place_reply(ctx, msg, old.held[0]));
+        } else assert(hpr_place_reply(ctx, msg.data, msg.len, msg.capacity, old.held[0]));
     }
     answer += *table == &old ? 1 : 2;
     *(struct Result *)raw = (struct Result){11, {(void *)&answer, 8, 0}};
@@ -354,8 +372,8 @@ int main(void) {
     assert(!hpr_literal(old.owner, old.pin, old.origin, &out, 1) && out == 'a');
     assert(!hpr_escape(old.owner, old.origin, old.pin, next.owner, 0, &literal, 1));
     HirselCoreCause recorded = {.message={(void *)(old.data+hpr_rows*8+8), 1, 0}, .site=99};
-    assert(hpr_escape_message(next.owner, next.origin, next.pin, old.owner, recorded.message, &cause) == EACCES);
-    assert(!hpr_escape_message(old.owner, old.origin, old.pin, next.owner, recorded.message, &cause));
+    assert(hpr_escape_message(next.owner, next.origin, next.pin, old.owner, recorded.message.data, recorded.message.len, recorded.message.capacity, &cause) == EACCES);
+    assert(!hpr_escape_message(old.owner, old.origin, old.pin, next.owner, recorded.message.data, recorded.message.len, recorded.message.capacity, &cause));
     assert(hpr_transfer_held(old.owner, old.origin, old.pin, next.owner, next.held[0], &held) == EACCES);
     assert(!hpr_transfer_held(old.owner, old.origin, old.pin, next.owner, old.held[0], &held));
     assert(!hpr_finish_place(old.owner, old.origin));

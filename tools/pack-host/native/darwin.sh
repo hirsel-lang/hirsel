@@ -42,23 +42,24 @@ sed -E 's/^/_/;s/ / _/' .build/provider.names >"$out/provider.names"
 llvm-objcopy-21 --redefine-sym _hirsel_core_open_pool=_hirsel_pack_open_pool --redefine-syms="$out/provider.names" "$out/pools.o"
 cat native/kernel.abi native/kernel.hirsel | "$tool" --runtime-build --target=darwin-arm64 --emit=obj >"$out/kernel.o"
 native/decode.sh "$target" "$out"
-"${cc[@]}" -c native/system.c -o "$out/system.o"
-"${cc[@]}" -c native/darwin.c -o "$out/darwin.o"
+native/objects.sh "$tool" darwin-arm64 system "$out/system.o"
 # Keep the platform calls outside the compiler's portable FFI inventory in the runtime.
 : >"$out/system.names"
 for op in fchmodat fsync getegid getpagesize mkstemp ntp_gettime recvfrom setitimer sigprocmask; do
     echo "_$op _hirsel_core_darwin_$op" >>"$out/system.names"
     printf '.globl _hirsel_core_darwin_%s\n_hirsel_core_darwin_%s: b _%s\n' "$op" "$op" "$op"
 done >"$out/libSystem.s"
+printf '.section __DATA,__mod_init_func,mod_init_funcs\n.p2align 3\n.quad _hirsel_core_pack_loader\n' >>"$out/libSystem.s"
 "${cc[@]}" -c "$out/libSystem.s" -o "$out/libSystem.o"
-llvm-ar-21 rcsD "$out/ordinary.a" "$out"/{core,system,darwin,libSystem,pools,kernel,entry.c.pic}.o
-awk -v prefix=_ -f native/imports.awk <(llvm-nm-21 -g --defined-only "$out/ordinary.a" | sed 's/ _/ /') mod/rows.hirsel >"$out/imports.c"
-for part in .build/pack-runtime/{pack_spawn,pack_cgroup,pack_exec} "$out/imports" native/{worker,resident,place}; do
-    "${cc[@]}" -c "$part.c" -o "$out/$(basename "$part").o"
+llvm-ar-21 rcsD "$out/ordinary.a" "$out"/{core,system,libSystem,pools,kernel,entry.c.pic}.o
+awk -f native/imports.awk native/pack.abi <(llvm-nm-21 -g --defined-only "$out/ordinary.a" | sed 's/ _/ /') mod/rows.hirsel >"$out/imports.hirsel"
+native/objects.sh "$tool" darwin-arm64 pack "$out/pack.o" "$out/imports.hirsel"
+for part in pack_spawn pack_cgroup pack_exec; do
+    "${cc[@]}" -c ".build/pack-runtime/$part.c" -o "$out/$part.o"
 done
 archive=runtime-$target.a
 rm -f "$out/$archive"
-llvm-ar-21 rcsD "$out/$archive" "$out"/{pack_spawn,pack_cgroup,pack_exec,worker,resident,imports,place}.o
+llvm-ar-21 rcsD "$out/$archive" "$out"/{pack_spawn,pack_cgroup,pack_exec,pack}.o
 cp -r host mod pack-ops pack-runtime evaluator source unicode hirsel.hcfg hirsel.lock "$out/workspace/"
 for item in "pack-ops/pack-$target.a" "pack-runtime/$archive"; do
     file="$out/workspace/$item"
