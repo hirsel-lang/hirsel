@@ -237,24 +237,45 @@ fn task_layout(m: source.syntax.Module, c: check.Checked, mut l: Lower, layout_p
     Ok(size)
 }
 
+fn task_adapter(mut l: Lower, f: u64) -> ir.ValueId {
+    let ir.Direct(adapter) = helper(mut l, TASK_BODY, int.narrow(f)) else { fail("missing task adapter") }
+    one(call(mut l, ir.TaskEntry(adapter), [], 1, false))
+}
+
 fn spawn_task(m: source.syntax.Module, c: check.Checked, mut l: Lower, e: source.syntax.ExprId, args: source.syntax.Range, ty: u32, attempt: bool) -> Result[Values, String] {
     let first = check.low(args)
-    let callback: u64 = int.widen(m.args[first + 3].value.index)
-    let (f, param) = if c.kind[callback] == check.FUNCTION_VALUE {
-        (c.target[callback], 0u64)
-    } else if let source.syntax.Closure(..) = source.syntax.expr(m, m.args[first + 3].value) {
-        let k: u64 = int.widen(c.target[callback])
-        if !list.is_empty(c.lifted[k].captures) { return refuse(m, e, "capturing task callback") }
-        (int.narrow(list.len(m.functions) + k), 1u64)
-    } else { return refuse(m, e, "indirect task callback") }
-    let sig = view c.signatures[int.widen(f)]
-    if list.len(sig.params) != param + 1 || sig.modes[param] != source.syntax.TAKE
-        || l.program.header_counts[int.widen(f)] != 0 || sig.result == types.NEVER {
-        return refuse(m, e, "unsupported task callback")
+    let callback = m.args[first + 3].value
+    let at: u64 = int.widen(callback.index)
+    let direct = c.kind[at] == check.FUNCTION_VALUE || c.kind[at] == check.CLOSURE
+    let targets: List[u64] = if c.kind[at] == check.FUNCTION_VALUE {
+        [int.widen::[u32, u64](c.target[at])]
+    } else if c.kind[at] == check.CLOSURE {
+        [list.len(m.functions) + int.widen::[u32, u64](c.target[at])]
+    } else {
+        let ft = type_at(c, callback)
+        if types.callable_scope(c.tys, ft) != Some(source.syntax.PLAIN) {
+            return refuse(m, e, "unsupported task callback")
+        }
+        callable_targets(m, c, ft, true)
+    }
+    if list.is_empty(targets) { return refuse(m, e, "indirect task callback") }
+    let input_ty = type_at(c, m.args[first + 2].value)
+    let result_ty = c.signatures[targets[0]].result
+    for f in targets {
+        let sig = view c.signatures[f]
+        let lifted = f >= list.len(m.functions)
+        if lifted && !list.is_empty(c.lifted[f - list.len(m.functions)].captures) {
+            return refuse(m, e, "capturing task callback")
+        }
+        let param = if lifted { 1u64 } else { 0u64 }
+        if list.len(sig.params) != param + 1 || sig.modes[param] != source.syntax.TAKE
+            || sig.params[param] != input_ty || sig.result != result_ty
+            || l.program.header_counts[f] != 0 || sig.result == types.NEVER {
+            return refuse(m, e, "unsupported task callback")
+        }
     }
     let grant = one(sub(m, c, mut l, m.args[first].value)?)
     let budget = one(sub(m, c, mut l, m.args[first + 1].value)?)
-    let input_ty = sig.params[param]
     let Some(take input) = value_at(m, c, mut l, m.args[first + 2].value, MOVE)? else { return Ok(None) }
     if l.cur == None { return Ok(None) }
     let held = needs_drop(m, c, mut l, input_ty)
@@ -263,9 +284,26 @@ fn spawn_task(m: source.syntax.Module, c: check.Checked, mut l: Lower, e: source
     store_words(mut l, data, 0, input)
     let layout_ptr = scratch_words(mut l, 8)
     let _ = task_layout(m, c, mut l, layout_ptr, 0, input_ty, false)?
-    let size = task_layout(m, c, mut l, layout_ptr, 4, sig.result, true)?
-    let ir.Direct(adapter) = helper(mut l, TASK_BODY, f) else { fail("missing task adapter") }
-    let body = one(call(mut l, ir.TaskEntry(adapter), [], 1, false))
+    let size = task_layout(m, c, mut l, layout_ptr, 4, result_ty, true)?
+    let body = if direct {
+        task_adapter(mut l, targets[0])
+    } else {
+        // Evaluate the fourth argument once, with the input still held for
+        // unwind. Only a pinned task entry crosses the scheduler boundary.
+        let mark = list.len(l.scope)
+        let callee = sub(m, c, mut l, callback)?
+        close_to(m, c, mut l, mark)
+        if l.cur == None { return Ok(None) }
+        let join = block(mut l, 1)
+        let entries = callable_entries(mut l, callee[0], targets)
+        for i in 0u64 .. list.len(targets) {
+            l.cur = Some(entries[i])
+            let entry = task_adapter(mut l, targets[i])
+            jump(mut l, join, [entry])
+        }
+        l.cur = Some(join)
+        one(params_of(l, join))
+    }
     let site = task_site(mut l)
     task_tick(mut l)
     let got = runtime(mut l, "task_spawn", [grant, budget, data, body, layout_ptr, site], 2, true)
