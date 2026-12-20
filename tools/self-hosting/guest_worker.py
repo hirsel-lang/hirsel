@@ -138,7 +138,7 @@ def stage_reference(root, compiler=PACKAGE, *, target, hirsel):
     production = header + "\n" + build + program
     manifest = (Path(compiler.name) / "hirsel.hcfg", "manifest", production.encode())
     identity = worker_identity(producer, (*sources, manifest), workspace, standard, providers)
-    shutil.copytree(compiler.parent, root, ignore=shutil.ignore_patterns(compiler.name))
+    shutil.copytree(compiler.parent, root, ignore=shutil.ignore_patterns(compiler.name, "*.py", "*.sh"))
     if workspace_inputs(root) != workspace:
         raise Refused("staged guest workspace differs from captured inputs")
     package = root / compiler.name

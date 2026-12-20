@@ -2,22 +2,21 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 import json
-import os
 from pathlib import Path
 import re
-import shlex
 import stat
 import subprocess
 import tempfile
 import threading
 import time
 
-from tools.lib.atomic import atomic_write_bytes, atomic_write_json, utc_now
+from tools.lib.atomic import atomic_write_bytes
 from tools.lib.hashutil import sha256_bytes, sha256_file
 
 from .errors import Refused
-from .seed import ROOT, read_sources
+from .cache import ROOT, find_hirsel_seed, _native_tasks_shell, _read_regular_nofollow
 
 BWRAP = Path("/usr/bin/bwrap")
 SESSION_HEADER = b"session v1\n"
@@ -58,15 +57,6 @@ def isolated_command(candidate_path: Path) -> list[str]:
     return [*_isolation(), "--ro-bind", str(candidate_path), "/candidate", "--", "/candidate"]
 
 
-class SessionClosed(Refused):
-    """The process exited before writing any part of the next response."""
-
-    def __init__(self, mode: str, rc: int, stderr: bytes):
-        self.rc = rc
-        self.stderr = stderr
-        super().__init__(f"session v1 closed without response on {mode} (exit {rc}): {stderr[:400]!r}")
-
-
 def _read_exact(stream, count: int, label: str) -> bytes:
     if count == 0:
         return b""
@@ -82,18 +72,13 @@ def _read_exact(stream, count: int, label: str) -> bytes:
 class SessionV1Client:
     """Single stdio-framed `session v1` process without external daemons or fallback."""
 
-    def __init__(self, cmd: list[str], *, cwd: str, env: dict[str, str], timeout_s: int = 120):
+    def __init__(self, compiler: Path, timeout_s: int):
         proc = subprocess.Popen(
-            cmd,
-            cwd=cwd,
-            env=env,
+            isolated_command(compiler),
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
         )
-        self._attach(proc, timeout_s)
-
-    def _attach(self, proc: subprocess.Popen, timeout_s: int) -> None:
         self._timeout_s = timeout_s
         self._closed = False
         self.timed_out = False
@@ -106,14 +91,7 @@ class SessionV1Client:
         assert self._proc.stdin is not None
         assert self._proc.stdout is not None
         assert self._proc.stderr is not None
-        # The handshake goes out with the first request, so a process that ends before it
-        # (a runner refusing admission) fails that request with its exit status readable.
         self._handshake_sent = False
-
-    @property
-    def exit_code(self) -> int | None:
-        """The process's exit status once it has ended, else None."""
-        return self._proc.poll()
 
     def _expire(self) -> None:
         if self._proc.poll() is None:
@@ -168,7 +146,7 @@ class SessionV1Client:
             self._watchdog.cancel()
             if self.timed_out:
                 raise Refused(f"session v1 candidate timed out after {self._timeout_s}s on {mode} (pid {self.pid})")
-            raise SessionClosed(mode, self._proc.returncode, stderr)
+            raise Refused(f"session closed on {mode} (exit {self._proc.returncode}): {stderr[:400]!r}")
         m = RESPONSE_RE.match(line)
         if not m:
             stderr = self._abort_and_read_stderr()
@@ -201,18 +179,14 @@ class SessionV1Client:
         return {
             "status": status,
             "meta": meta,
-            "metadata_bytes": meta_len,
             "body": body_bytes,
             "exec_ms": round(elapsed_ms, 3),
-            "payload_sha256": sha256_bytes(payload),
-            "body_sha256": sha256_bytes(body_bytes),
         }
 
-    def close(self) -> dict:
+    def close(self) -> None:
         if self._closed:
-            return {"exit_rc": self._proc.returncode, "stderr": ""}
+            return
         self._closed = True
-        self._watchdog.cancel()
         assert self._proc.stdin is not None
         try:
             self._proc.stdin.close()
@@ -229,12 +203,13 @@ class SessionV1Client:
             self._proc.kill()
             self._proc.wait()
             raise Refused(f"session v1 process did not exit cleanly after EOF (pid {self.pid})") from None
+        finally:
+            self._watchdog.cancel()
         err_text = err.decode("utf-8", errors="replace")
         if tail_out:
             raise Refused(f"session v1 wrote {len(tail_out)} trailing bytes after final response")
         if rc != 0:
             raise Refused(f"session v1 process exited {rc} on EOF: {err_text.strip()!r}")
-        return {"exit_rc": rc, "stderr": err_text}
 
     def abort(self) -> str:
         """Stop the process without waiting for a clean exit; return its stderr."""
@@ -242,27 +217,10 @@ class SessionV1Client:
             return ""
         return self._abort_and_read_stderr()
 
-    def __enter__(self) -> SessionV1Client:
-        return self
 
-    def __exit__(self, exc_type, exc, tb) -> None:
-        if exc_type is not None:
-            self.abort()
-        else:
-            self.close()
-
-
-# No program in the ordinary producer, seed or session path is a private checker.
 LAYOUT_LIMIT = 16 << 20
 # The bounded runner stops every local invocation at 300 s; end the session first.
 SESSION_LIMIT_S = 295
-# Exit statuses of a runner that refused or timed out the producer before it answered.
-RUNNER_REFUSALS = (75, 124, 125)
-
-
-def _check_pin(name: str, digest: str) -> None:
-    if not isinstance(digest, str) or not re.fullmatch("[0-9a-f]{64}", digest):
-        raise Refused(f"{name} must be 64 lowercase hex digits")
 
 
 def _verified_compiler(path: Path, expected: str) -> None:
@@ -272,11 +230,6 @@ def _verified_compiler(path: Path, expected: str) -> None:
         raise Refused(f"refusing writable producer: {path}")
     if sha256_file(path) != expected:
         raise Refused(f"producer {path} no longer matches {expected}")
-
-
-def _producer_command(compiler: Path, runner_cmd: str | None) -> list[str]:
-    prefix = shlex.split(runner_cmd) if runner_cmd else []
-    return [*prefix, *isolated_command(compiler)]
 
 
 def _standalone_args(kit: tuple[bytes, str], units: list[tuple[str, bytes]],
@@ -296,7 +249,7 @@ def _publish(image: bytes, dest: Path) -> dict:
     if dest.exists():
         raise Refused(f"staged output path already exists: {dest}")
     atomic_write_bytes(dest, image, mode=0o555)
-    return {"candidate_sha256": sha256_bytes(image), "candidate_bytes": len(image)}
+    return {"candidate_sha256": sha256_bytes(image)}
 
 
 def fresh_layout(
@@ -306,47 +259,31 @@ def fresh_layout(
     dest: Path,
     *,
     expected_sha256: str,
-    runner_cmd: str | None = None,
-    flags: tuple[str, ...] = (),
 ) -> dict:
-    """Lay `units` out with a one-shot `compiler standalone`, which starts from no session state."""
-    if flags not in ((), ("--grant", "ReadOnlyDir=.")):
-        raise Refused("unsupported standalone layout flags")
-    args, stdin = _standalone_args(kit, units, flags)
-    cmd = [*_producer_command(compiler, runner_cmd), "standalone", *args]
+    """Compile the native witness replay without resident state."""
+    args, stdin = _standalone_args(kit, units)
+    cmd = [*isolated_command(compiler), "standalone", *args]
     _verified_compiler(compiler, expected_sha256)
-    started = time.monotonic_ns()
     proc = subprocess.run(cmd, input=stdin, capture_output=True)
     _verified_compiler(compiler, expected_sha256)
-    result = {
-        "rc": proc.returncode,
-        "layout_ms": round((time.monotonic_ns() - started) / 1_000_000.0, 3),
-        "stderr": proc.stderr.decode("utf-8", errors="replace"),
-        "candidate_sha256": None,
-        "candidate_bytes": None,
-    }
-    if proc.returncode != 0:
-        return result
+    if proc.returncode:
+        return {"rc": proc.returncode, "stderr": proc.stderr.decode("utf-8", errors="replace")}
     if proc.stderr:
         raise Refused(f"layout exited 0 with stderr {proc.stderr[:200]!r}")
-    result.update(_publish(proc.stdout, dest))
-    return result
+    _publish(proc.stdout, dest)
+    return {"rc": 0}
 
 
 class ProducerSession:
     """One resident `session v1` process of the verified producer, serving `standalone` layouts."""
 
-    def __init__(self, compiler: Path, kit: tuple[bytes, str], expected_sha256: str, *,
-                 runner_cmd: str | None = None):
+    def __init__(self, compiler: Path, kit: tuple[bytes, str], expected_sha256: str):
         _verified_compiler(compiler, expected_sha256)
         self.compiler = compiler
         self.sha256 = expected_sha256
         self.kit = kit
         self.requests = 0
-        self.causes: list[dict] = []
-        cmd = _producer_command(compiler, runner_cmd)
-        self._client = SessionV1Client(cmd, cwd=os.getcwd(), env=dict(os.environ), timeout_s=SESSION_LIMIT_S)
-        self.pid = self._client.pid
+        self._client = SessionV1Client(compiler, SESSION_LIMIT_S)
 
     def lay_out(self, units: list[tuple[str, bytes]], dest: Path, *,
                 flags: tuple[str, ...] = ()) -> dict:
@@ -365,18 +302,9 @@ class ProducerSession:
 
     def _standalone(self, args: list[str], payload: bytes, dest: Path) -> dict:
         _verified_compiler(self.compiler, self.sha256)
-        started = time.monotonic_ns()
-        try:
-            reply = self._client.request("standalone", payload, tuple(args))
-        except Refused as exc:
-            code = self._client.exit_code
-            if self.requests == 0 and code in RUNNER_REFUSALS:
-                return {"rc": code, "layout_ms": round((time.monotonic_ns() - started) / 1_000_000.0, 3),
-                        "stderr": str(exc), "candidate_sha256": None, "candidate_bytes": None, "work": None}
-            raise
+        reply = self._client.request("standalone", payload, tuple(args))
         self.requests += 1
         meta = reply["meta"]
-        self.causes = meta.get("causes", [])
         if meta.get("mode") != "standalone" or meta.get("request") != self.requests:
             self._client.abort()
             raise Refused(f"producer reply does not answer standalone request {self.requests}: {meta!r}")
@@ -385,8 +313,6 @@ class ProducerSession:
             "layout_ms": reply["exec_ms"],
             "stderr": "" if reply["status"] == 0 else reply["body"].decode("utf-8", errors="replace"),
             "candidate_sha256": None,
-            "candidate_bytes": None,
-            "work": {key: meta.get(key) for key in ("checked", "reused", "relink", "compile", "layout", "retained")},
         }
         if "evidence" in meta:
             result["evidence"] = meta["evidence"]
@@ -398,220 +324,63 @@ class ProducerSession:
     def abort(self) -> None:
         self._client.abort()
 
-    def close(self) -> dict:
-        exit_info = self._client.close()
-        try:
-            _verified_compiler(self.compiler, self.sha256)
-        except Refused as exc:
-            raise Refused(f"producer {self.compiler} changed while it served layouts") from exc
-        return {"pid": self.pid, "requests": self.requests, "exit_rc": exit_info["exit_rc"]}
+    def close(self) -> None:
+        self._client.close()
+        _verified_compiler(self.compiler, self.sha256)
 
 
-def _fixed_point(work, previous, expected, kit, units, runner_cmd=None, expected_stages=None):
-    stages = {}
-    for stage in ("c1", "c2", "c3"):
-        dest = work / stage
-        result = fresh_layout(previous, kit, units, dest, expected_sha256=expected, runner_cmd=runner_cmd)
-        if result["rc"] != 0:
-            raise Refused(f"{stage} layout failed (rc {result['rc']}): {result['stderr'][-2000:]}")
-        identity = {"input_sha256": expected, "sha256": result["candidate_sha256"],
-                    "bytes": result["candidate_bytes"]}
-        if expected_stages is not None and expected_stages.get(stage) != identity:
-            raise Refused(f"{stage} differs from the declared stage before use")
-        stages[stage] = {**identity, "layout_ms": result["layout_ms"]}
-        previous, expected = dest, result["candidate_sha256"]
-
-    _verified_compiler(previous, expected)
-    if stages["c2"]["sha256"] != expected or (work / "c2").read_bytes() != previous.read_bytes():
-        raise Refused(f"no fixpoint: C2 {stages['c2']['sha256']} differs from C3 {expected}")
-    return previous, expected, stages
+@dataclass(frozen=True)
+class Driver:
+    path: Path
+    digest: str
+    kit: tuple[bytes, str]
+    fixpoint: str
 
 
-def cached_driver(cache, compiler_root: Path, destination: Path):
-    """Materialize the verified Direct fixed point via native `hirsel self-host bootstrap-driver`."""
-    from .cache import BuildResult, ComponentSpec, find_hirsel_seed
-
-    compiler_root = Path(compiler_root).resolve()
-    root_resolved = ROOT.resolve()
-    try:
-        comp_rel = compiler_root.relative_to(root_resolved).as_posix()
-    except ValueError:
-        comp_rel = None
-
-    if comp_rel is not None:
-        try:
-            seed_bin = find_hirsel_seed(ROOT)
-        except Refused:
-            seed_bin = None
-        if seed_bin is not None:
-            tmp_root = root_resolved / "target"
-            try:
-                tmp_root.mkdir(parents=True, exist_ok=True)
-                fd, tmp_name = tempfile.mkstemp(prefix=".driver-", dir=tmp_root)
-                os.close(fd)
-            except OSError:
-                tmp_path = None
-            else:
-                tmp_path = Path(tmp_name)
-                tmp_path.unlink(missing_ok=True)
-            if tmp_path is not None:
-                out_rel = tmp_path.relative_to(root_resolved).as_posix()
-                try:
-                    proc = subprocess.run(
-                        [str(seed_bin), "self-host", "bootstrap-driver",
-                         "--compiler", comp_rel, "--out", out_rel],
-                        cwd=root_resolved,
-                        capture_output=True,
-                        text=True,
-                    )
-                    if proc.returncode != 0:
-                        raise Refused(proc.stderr.strip() or f"hirsel self-host bootstrap-driver failed ({proc.returncode})")
-                    doc = json.loads(proc.stdout)
-                    # A seed staged before `fixpoint` existed reports only `hit`; its misses did compare.
-                    fixpoint = doc.get("fixpoint") or ("reused" if doc.get("hit") else "compared")
-                    if fixpoint == "compared" and doc.get("c2_eq_c3") is not True:
-                        raise Refused("compared driver receipt lacks C2 == C3")
-                    if fixpoint not in ("reused", "compared"):
-                        raise Refused(f"driver receipt has unknown fixpoint {fixpoint!r}")
-                    data = tmp_path.read_bytes()
-                    if sha256_bytes(data) != doc["digest"]:
-                        raise Refused("bootstrapped driver digest differs from receipt")
-                finally:
-                    tmp_path.unlink(missing_ok=True)
-                _publish(data, Path(destination))
-                return BuildResult(
-                    name="hirsel-compiler-fixed-point",
-                    scope="",
-                    key="",
-                    digest=doc["digest"],
-                    data=data,
-                    hit=fixpoint == "reused",
-                    pack_path=root_resolved / doc["pack"],
-                    elapsed_ms=float(doc.get("elapsed_ms", 0.0)),
-                )
-
-    def snapshot():
-        for name in ("hirsel.lock", "hirsel.hcfg"):
-            path = compiler_root / name
-            if path.is_symlink() or not path.is_file():
-                raise Refused(f"missing or symlinked workspace input: {path}")
-        return read_sources(compiler_root)
-
-    manifest, units = snapshot()
-    spec = ComponentSpec("hirsel-compiler-fixed-point", tuple(units),
-                         deps=(("compiler-manifest", manifest["manifest_sha256"]),))
-
-    def unchanged():
-        if snapshot() != (manifest, units):
-            raise Refused("compiler inputs changed during driver build or reuse")
-
-    def build(seed, resolved, work):
-        image, digest, _ = _fixed_point(work, seed["path"], seed["record"]["producer_sha256"], seed["kit"], resolved)
-        data = image.read_bytes()
-        if sha256_bytes(data) != digest:
-            raise Refused("compiler changed after convergence")
-        unchanged()
-        return data
-
-    result = cache.build_component(spec, builder=build)
-    unchanged()
-    _publish(result.data, Path(destination))
-    return result
+def _descriptor(compiler: Path, shell: bytes) -> str:
+    proc = subprocess.run([*isolated_command(compiler), "shell-descriptor"], input=shell, capture_output=True)
+    if proc.returncode or proc.stderr or len(proc.stdout) != 32:
+        raise Refused(f"compiler refused the staged shell (rc {proc.returncode}): {proc.stderr[:200]!r}")
+    return proc.stdout.hex()
 
 
-def establish_producer(
-    state_dir: Path,
-    seed: Path,
-    compiler_root: Path,
-    kit: tuple[bytes, str],
-    *,
-    seed_sha256: str,
-    shell_sha256: str,
-    runner_cmd: str | None = None,
-    expected_stages: dict | None = None,
-) -> dict:
-    """Force S -> C1 -> C2 -> C3 on one frozen input. Only C2 and C3 must agree."""
-    started = time.monotonic_ns()
-    shell, descriptor = kit
-    _check_pin("--seed-sha256", seed_sha256)
-    _check_pin("--shell-sha256", shell_sha256)
-    _check_pin("--descriptor", descriptor)
-    if not shell or sha256_bytes(shell) != shell_sha256:
-        raise Refused(f"registered shell digest mismatch, expected {shell_sha256}")
-    if seed.is_symlink() or not seed.is_file() or not os.access(seed, os.X_OK):
-        raise Refused(f"need executable Direct seed {seed_sha256} at {seed}")
-    image = seed.read_bytes()
-    if sha256_bytes(image) != seed_sha256:
-        raise Refused(f"Direct seed digest mismatch at {seed}, expected {seed_sha256}")
-
-    state_dir = Path(state_dir).resolve()
-    state_dir.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(dir=state_dir, prefix="producer-") as tmp:
-        work = Path(tmp)
-        manifest, units = read_sources(compiler_root)
-        previous = work / "seed"
-        _publish(image, previous)
-        previous, expected, stages = _fixed_point(work, previous, seed_sha256, kit, units, runner_cmd, expected_stages)
-        record = {
-            "version": 2,
-            "established_at": utc_now(),
-            "producer_sha256": expected,
-            "producer_bytes": stages["c3"]["bytes"],
-            "shell_sha256": shell_sha256,
-            "descriptor": descriptor,
-            "seed_sha256": seed_sha256,
-            "stages": stages,
-            "isolation": "bwrap-unshare-all",
-            "baseline_manifest_sha256": manifest["manifest_sha256"],
-            "baseline_unit_count": manifest["unit_count"],
-            "intervals_ms": {"total_ms": round((time.monotonic_ns() - started) / 1_000_000.0, 3)},
-        }
-        ready = work / "ready"
-        ready.mkdir()
-        atomic_write_bytes(ready / "shell", shell, mode=0o444)
-        previous.rename(ready / "compiler")
-        atomic_write_json(ready / "record.json", record)
-        target = state_dir / "producer"
-        if target.exists():
-            target.rename(work / "old")
-        try:
-            ready.rename(target)
-        except OSError:
-            if (work / "old").exists():
-                (work / "old").rename(target)
-            raise
-        return record
+def bootstrap_driver(work: Path, *, fresh: bool = False) -> Driver:
+    """Let the native bootstrap own the compiler snapshot, cache and convergence check."""
+    seed = find_hirsel_seed().resolve()
+    tools = seed.parent / "toolchain"
+    target = ROOT / "target"
+    target.mkdir(exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=target, prefix=".driver-") as tmp:
+        out = Path(tmp) / "driver"
+        cmd = [seed, "self-host", "bootstrap-driver", "--out", out.relative_to(ROOT)]
+        if fresh:
+            cmd.append("--fresh")
+        proc = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True)
+        if proc.returncode:
+            raise Refused(proc.stderr.strip() or f"native bootstrap failed ({proc.returncode})")
+        receipt = json.loads(proc.stdout)
+        image = _read_regular_nofollow(out, max_bytes=LAYOUT_LIMIT)
+    digest = sha256_bytes(image)
+    if digest != receipt["digest"] or len(image) != receipt["bytes"]:
+        raise Refused("bootstrapped driver differs from its receipt")
+    fixpoint = receipt["fixpoint"]
+    if fixpoint == "compared":
+        if (receipt.get("c2_eq_c3") is not True or receipt.get("c2_digest") != digest
+                or receipt.get("c3_digest") != digest):
+            raise Refused("the driver receipt does not establish C2 == C3")
+    elif fresh or fixpoint != "reused":
+        raise Refused(f"unexpected bootstrap result: {fixpoint}")
+    compiler = work / "driver"
+    _publish(image, compiler)
+    shell = _read_regular_nofollow(tools / "shell", max_bytes=64 << 20)
+    descriptor = _descriptor(compiler, shell)
+    if descriptor.encode() != _read_regular_nofollow(tools / "descriptor", max_bytes=64):
+        raise Refused("shell descriptor differs from the installed kit")
+    return Driver(compiler, digest, (shell, descriptor), fixpoint)
 
 
-def load_producer(state_dir: Path) -> dict:
-    """The established producer, its shell and record, after checking both against the record."""
-    target = Path(state_dir).resolve() / "producer"
-    record_path = target / "record.json"
-    if record_path.is_symlink() or not record_path.is_file():
-        raise Refused(f"no baseline producer in {Path(state_dir).resolve()}; run `tools/compiler-cycle baseline`")
-    try:
-        record = json.loads(record_path.read_text(encoding="utf-8"))
-        if record["version"] != 2:
-            raise Refused("unsupported producer record, establish a Direct baseline")
-        _check_pin("descriptor", record["descriptor"])
-        digest = record["seed_sha256"]
-        _check_pin("seed digest", digest)
-        for name in ("c1", "c2", "c3"):
-            stage = record["stages"][name]
-            if stage["input_sha256"] != digest:
-                raise Refused(f"broken producer chain at {name}")
-            digest = stage["sha256"]
-            _check_pin(name, digest)
-        if digest != record["producer_sha256"] or digest != record["stages"]["c2"]["sha256"]:
-            raise Refused("producer record has no fixpoint")
-    except (KeyError, TypeError, ValueError) as exc:
-        raise Refused(f"invalid producer record {record_path}: {exc}") from None
-    compiler = target / "compiler"
-    shell = target / "shell"
-    _verified_compiler(compiler, digest)
-    if shell.is_symlink() or not shell.is_file():
-        raise Refused(f"registered shell missing or symlinked: {shell}")
-    shell_bytes = shell.read_bytes()
-    if sha256_bytes(shell_bytes) != record["shell_sha256"]:
-        raise Refused(f"registered shell copy {shell} no longer matches {record['shell_sha256']}")
-    return {"path": compiler, "kit": (shell_bytes, record["descriptor"]), "record": record}
+def tasks_kit(compiler: Path) -> tuple[bytes, str]:
+    shell = _native_tasks_shell(ROOT, find_hirsel_seed().resolve().parent)
+    if shell is None:
+        raise Refused("package requires Tasks but no staged Tasks shell was found")
+    return shell, _descriptor(compiler, shell)

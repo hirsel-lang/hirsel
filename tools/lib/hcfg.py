@@ -65,16 +65,27 @@ def native_exporter():
         sys.path.insert(0, str(ROOT))
     from tools.compiler_cycle.cache import stage_config_export
 
-    return stage_config_export(ROOT, out_rel='target/hirsel-config-export')['exporter']
+    return stage_config_export()
 
 
 def refresh(projections):
-    """Publish the complete corpus via project_config_corpus's atomic sibling-file replacement."""
     exporter = native_exporter()
-    from tools.compiler_cycle.cache import project_config_corpus
-
+    from tools.lib.atomic import atomic_write_bytes
     print(f'hcfg: regenerating {projections} with the native config exporter', file=sys.stderr, flush=True)
-    project_config_corpus(exporter, projections, root=ROOT)
+    files = subprocess.check_output(
+        ['git', 'ls-files', '-z', '--cached', '--others', '--exclude-standard', '--', '*.hcfg'], cwd=ROOT)
+    records = {}
+    for rel in filter(None, files.split(b'\0')):
+        path = ROOT / os.fsdecode(rel)
+        if path.is_symlink() or not path.is_file():
+            continue
+        data = path.read_bytes()
+        key = projection_key('--auto', data)
+        if key in records:
+            continue
+        proc = subprocess.run([exporter, '--auto', '/dev/stdin'], input=data, capture_output=True, env={})
+        records[key] = dict(status=proc.returncode, stdout=proc.stdout.decode(), stderr=proc.stderr.decode())
+    atomic_write_bytes(projections, (json.dumps(records, sort_keys=True) + '\n').encode(), mode=0o444)
 
 
 def projected(path, root='--auto', *, projections=None, input_bytes=None):

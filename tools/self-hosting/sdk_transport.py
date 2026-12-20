@@ -1,22 +1,23 @@
-"""Project checked SDK transport declarations with the pinned development producer.
+"""Project checked SDK transport declarations with the native fixed-point compiler.
 
 The package checker emits a Hirsel data unit. Only the small renderer and that
 unit enter the customer emitter. The lowering checks a driver unit with the same
 sources and emits its reachable bodies. No generator step invokes a Rust toolchain.
 """
 
+from dataclasses import dataclass
 from hashlib import sha256
 import json
 from pathlib import Path
 import subprocess
+import tempfile
 
 from guest_worker import GUEST_MODULES, package_inputs
-from tools.compiler_cycle import development
-from tools.compiler_cycle.cache import ComponentSpec, NativeBuildCache
+from tools.compiler_cycle.cache import cache_root, find_hirsel_seed, _read_regular_nofollow
 from tools.compiler_cycle.errors import Refused
-from tools.compiler_cycle.session import ProducerSession
-from tools.compiler_cycle.seed import guest_producer
-from tools.compiler_cycle.session import isolated_command
+from tools.compiler_cycle.session import ProducerSession, bootstrap_driver, isolated_command
+from tools.compiler_cycle.seed import guest_producer, check_empty_image
+from tools.lib.atomic import atomic_write_bytes, canonical_json
 from tools.lib.hashutil import sha256_file
 
 
@@ -34,7 +35,7 @@ def transport_sources(root):
     """Keep the std manifest order, including all files of each shared module."""
     target = Path('core/core/target.hirsel')
     yield target.as_posix(), 'core.target', (root / target).read_bytes()
-    modules = GUEST_MODULES | {'base64', 'sha1', 'uri'}
+    modules = GUEST_MODULES | {'base64', 'hex', 'sha1', 'uri'}
     required = set(SOCKET_FILES)
     found = set()
     for path, module, data in package_inputs(root / 'core/std'):
@@ -80,20 +81,45 @@ def _run(program, digest, data):
     return result.stdout
 
 
+@dataclass(frozen=True)
+class ComponentSpec:
+    name: str
+    units: tuple[tuple[str, bytes], ...]
+    flags: tuple[str, ...] = ()
+    deps: tuple[tuple[str, str], ...] = ()
+
+    def key(self):
+        # Frame names, ordered input paths, dependencies and module boundaries separately.
+        digest = sha256(canonical_json([self.name, self.flags, self.deps, [m for m, _ in self.units]]))
+        for _, body in self.units:
+            digest.update(len(body).to_bytes(8, 'little'))
+            digest.update(body)
+        return digest.hexdigest()
+
+
 class Transport:
     """One checked inventory. Bind module boundaries, paths, source bytes and producer."""
 
     def __init__(self, root, work):
-        self.producer = development.open_development(work)
+        self.producer = bootstrap_driver(work)
         self.work = work
         checker = guest_producer(root / 'compiler/hirsel-compiler')
-        self.units = (*checker.units, ('closed', (SOURCE / 'target.hirsel').read_bytes()))
+        self.units = (*checker.units, ('closed', (SOURCE / 'target.hirsel').read_bytes()),
+                      ('check', (SOURCE / 'inventory.hirsel').read_bytes()))
         self.identity = checker.identity
         self.files = tuple(transport_sources(root))
         self.checker = work / 'check-transport'
         self.session = None
         self.misses = []
-        self.cache = NativeBuildCache.open()
+        self.hirsel = find_hirsel_seed().resolve()
+        self.cache = cache_root() / 'native-build-cache'
+        if self.cache.is_symlink() or self.cache.with_suffix('.key').is_symlink():
+            raise Refused('symlinked build cache or key')
+        self.cache.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        shell, descriptor = self.producer.kit
+        self.scope = sha256(b'hirsel.sdk-transport.v1\0' + bytes.fromhex(self.producer.digest)
+                            + bytes.fromhex(descriptor) + shell).hexdigest()
+        self._cache('init')
         try:
             self.build, main = self._entry(self.files, ('identity', 'project'))
             spec = ComponentSpec('sdk-check-transport', (*self.units, ('main', main)))
@@ -105,8 +131,8 @@ class Transport:
     def _entry(self, files, parts):
         """Bind the producer, checker, target and generator sources, then inline the inventory."""
         sources = [(SOURCE / f'{name}.hirsel').read_bytes() for name in (*parts, 'main')]
-        build = bytes.fromhex(development.PIN) + self.identity + b''.join(
-            sha256(data).digest() for data in (self.units[-1][1], *sources))
+        build = bytes.fromhex(self.producer.digest) + self.identity + b''.join(
+            sha256(data).digest() for data in (self.units[-2][1], self.units[-1][1], *sources))
         rows = ''.join(f'    ({json.dumps(path)}, {json.dumps(module)}, {len(data)}u64),\n'
                        for path, module, data in files)
         literal = ''.join(f'\\x{x:02x}' for x in build)
@@ -121,44 +147,65 @@ class Transport:
         self._close(abort=kind is not None)
 
     def _close(self, *, abort):
-        self.cache.close()
         if self.session is None:
             return
         if abort:
             self.session.abort()
-        elif self.session.close()['exit_rc'] != 0:
-            raise Refused('SDK producer session failed to close')
+        else:
+            self.session.close()
 
-    def _component(self, spec, builder, dest=None):
-        result = self.cache.build_component(spec, producer=self.producer, builder=builder, materialize=dest)
-        if not result.hit:
+    def _cache(self, verb, *args):
+        cmd = [self.hirsel, 'self-host', 'cache-' + verb, '--cache', self.cache.name,
+               '--key-file', self.cache.name + '.key', *args]
+        proc = subprocess.run(cmd, cwd=self.cache.parent, capture_output=True, text=True)
+        if proc.returncode:
+            raise Refused(proc.stderr.strip() or f'cache-{verb} failed ({proc.returncode})')
+        return json.loads(proc.stdout)
+
+    def _component(self, spec, builder):
+        args = ('--scope', self.scope, '--key', spec.key())
+        with tempfile.TemporaryDirectory(dir=self.cache.parent) as tmp:
+            artifact = Path(tmp) / 'artifact'
+            rel = artifact.relative_to(self.cache.parent)
+            if self._cache('get', *args, '--out', rel)['hit']:
+                return _read_regular_nofollow(artifact)
             self.misses.append(spec.name)
-        return result
+            data = builder()
+            if not data:
+                raise Refused(f'empty SDK component: {spec.name}')
+            artifact.write_bytes(data)
+            self._cache('put', *args, '--in', rel)
+            return data
 
     def _layout(self, spec, dest, *, limit=None):
         def validate(image):
             if limit is not None and image.stat().st_size > limit:
                 raise Refused(f'SDK transport emitter exceeds {limit} bytes')
-            development.check_image(self.producer['kit'], image, spec.name)
+            check_empty_image(image)
 
-        def compile_image(producer, units, work):
+        def compile_image():
             if self.session is None:
-                self.session = ProducerSession(producer['path'], producer['kit'],
-                                               producer['record']['producer_sha256'])
-            image = work / spec.name
-            result = self.session.lay_out(units, image)
+                driver = self.producer
+                self.session = ProducerSession(driver.path, driver.kit, driver.digest)
+            image = self.work / spec.name
+            result = self.session.lay_out(spec.units, image)
             if result['rc']:
                 raise Refused(f"{spec.name} layout failed: {result['stderr']}")
             validate(image)
             data = image.read_bytes()
+            image.unlink()
             if sha256(data).hexdigest() != result['candidate_sha256']:
                 raise Refused(f'{spec.name} changed after layout')
             return data
 
-        result = self._component(spec, compile_image, dest)
+        data = self._component(spec, compile_image)
+        digest = sha256(data).hexdigest()
+        if dest.is_symlink():
+            raise Refused(f'symlinked SDK output: {dest}')
+        atomic_write_bytes(dest, data, mode=0o555)
         validate(dest)
-        _verify(dest, result.digest)
-        return result.digest
+        _verify(dest, digest)
+        return digest
 
     def project(self, files, *, regenerate=False):
         if [(p, m, len(d)) for p, m, d in files] != [(p, m, len(d)) for p, m, d in self.files]:
@@ -175,7 +222,7 @@ class Transport:
         try:
             if regenerate:
                 return check(units)
-            return self._component(spec, lambda _, inputs, work: check(inputs)).data
+            return self._component(spec, lambda: check(units))
         except _Unsupported:
             return None
 
@@ -196,7 +243,7 @@ class Transport:
                              deps=(('sdk-lower-transport', digest),))
         try:
             return self._component(
-                spec, lambda _, inputs, work: _run(program, digest, b''.join(data for _, data in inputs))).data
+                spec, lambda: _run(program, digest, b''.join(data for _, data in units)))
         except _Unsupported:
             return None
 
@@ -217,6 +264,6 @@ class Transport:
         output = ComponentSpec('sdk-transport-rust', (('main', expected),),
                                deps=((image.name, image_digest),))
         try:
-            return self._component(output, lambda *_: _run(dest, image_digest, b'')).data
+            return self._component(output, lambda: _run(dest, image_digest, b''))
         except _Unsupported:
             return None

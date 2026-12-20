@@ -26,8 +26,7 @@ for path in (ROOT, HERE):
     if str(path) not in sys.path:
         sys.path.insert(0, str(path))
 
-from tools.compiler_cycle import development, session as producer
-from tools.compiler_cycle.cache import NativeBuildCache
+from tools.compiler_cycle import session as producer
 from tools.compiler_cycle.errors import Refused
 from tools.compiler_cycle.seed import read_sources
 from tools.lib.hashutil import sha256_bytes, sha256_file
@@ -202,32 +201,11 @@ def validate_claim_against_pin(pkg_doc: dict, claim: dict, contracts: dict, root
 
 COMPILER_PACKAGE = Path("compiler/hirsel-compiler")
 def _build_and_export(pkg_dir: Path, selectors: tuple[str, ...], *, no_cache: bool, work: Path) -> dict:
-    dev_dir = work / "dev"
-    dev_dir.mkdir(parents=True, exist_ok=True)
-    dev = development.open_development(dev_dir)
     compiler_root = ROOT / COMPILER_PACKAGE.parent
     manifest, units = read_sources(compiler_root)
     is_compiler = pkg_dir.resolve() == (ROOT / COMPILER_PACKAGE).resolve()
-
-    fp_dir = work / "fp"
-    fp_dir.mkdir(parents=True, exist_ok=True)
-    c3_path = fp_dir / "c3"
-    stages: dict | None = None
-
-    if not no_cache:
-        with NativeBuildCache.open() as cache:
-            built = producer.cached_driver(cache, compiler_root, c3_path)
-        c3_sha = built.digest
-        c3_bytes = built.data
-        fixpoint = "reused" if built.hit else "compared"
-    else:
-        c3_built, c3_sha, stages = producer._fixed_point(
-            fp_dir, dev["path"], dev["record"]["producer_sha256"], dev["kit"], units
-        )
-        c3_path = c3_built
-        c3_bytes = c3_path.read_bytes()
-        fixpoint = "compared"
-
+    driver = producer.bootstrap_driver(work, fresh=no_cache)
+    c3_path, c3_sha = driver.path, driver.digest
     if read_sources(compiler_root) != (manifest, units):
         raise Refused("compiler sources changed during verification")
 
@@ -235,7 +213,7 @@ def _build_and_export(pkg_dir: Path, selectors: tuple[str, ...], *, no_cache: bo
     for sel in selectors:
         ev_flags.extend(["--evidence-def", sel])
 
-    kit = dev["kit"]
+    kit = driver.kit
     if is_compiler:
         expected_sources_sha = compute_unit_sources_sha256(units)
     else:
@@ -251,7 +229,7 @@ def _build_and_export(pkg_dir: Path, selectors: tuple[str, ...], *, no_cache: bo
         else:
             res = session.lay_out_package(member, capture, std, kit, work / "resident_out", flags=tuple(ev_flags))
             if res["rc"] != 0 and "shell section .hirsel_task_abi" in res["stderr"]:
-                kit = development.tasks_kit(c3_path)
+                kit = producer.tasks_kit(c3_path)
                 res = session.lay_out_package(member, capture, std, kit, work / "resident_out", flags=tuple(ev_flags))
     finally:
         session.close()
@@ -268,7 +246,7 @@ def _build_and_export(pkg_dir: Path, selectors: tuple[str, ...], *, no_cache: bo
     resident_sha = res["candidate_sha256"]
     if resident_sha != sha256_bytes(resident_bytes):
         raise Refused("resident standalone image changed after publication")
-    if is_compiler and (resident_sha != c3_sha or resident_bytes != c3_bytes):
+    if is_compiler and (resident_sha != c3_sha or resident_bytes != c3_path.read_bytes()):
         raise Refused(f"resident standalone image {resident_sha} differs from C3 fixed point {c3_sha}")
 
     evidence = res.get("evidence")
@@ -301,13 +279,11 @@ def _build_and_export(pkg_dir: Path, selectors: tuple[str, ...], *, no_cache: bo
         "image_sha256": resident_sha,
         "image_bytes": len(resident_bytes),
         "producer_sha256": c3_sha,
-        "fixpoint": fixpoint,
+        "fixpoint": driver.fixpoint,
         "resident_eq_c3": True if is_compiler else None,
-        "stages": stages,
         "shell_sha256": expected_shell_sha,
         "sources_sha256": expected_sources_sha,
         "layout_ms": res["layout_ms"],
-        "work": res["work"],
         "image": work / "resident_out",
         "subjects": [
             {
