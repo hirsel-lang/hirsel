@@ -162,6 +162,8 @@ pub fn client_entry(m: source.syntax.Module, c: check.Checked) -> Result[ir.Body
 
 const TASK_BODY: u8 = 12
 const TASK_CLEAN: u8 = 18
+const UNIT_BODY: u8 = 20
+const UNIT_CLEAN: u8 = 21
 
 // Source references stay local to the body across session repairs. The
 // runtime's file directory binds each range to its current source offset.
@@ -214,16 +216,44 @@ fn task_stack_check(mut l: Lower) {
     }
 }
 
-// One Direct adapter per checked function. The outer SysV callback
+// A unit input starts with the spawn budget. A unit result ends its Direct
+// words with a marker so join can also receive an ordinary Task of that type.
+// Any inline sequence headers follow these words in both directions.
+fn unit_plan(m: source.syntax.Module, c: check.Checked, t: u32, input: bool) -> Result[ConnLayout, String] {
+    let mut plan = ConnLayout(size: words(m, c, t) + 1, rows: [])
+    if !connection_rows(m, c, t, if input { 1u64 } else { 0u64 }, mut plan) {
+        return Error("spawn_unit: unsupported Cross layout for \(types.type_text(m, c.tys, t))")
+    }
+    Ok(take plan)
+}
+
+fn unit_cross(mut l: Lower, entry: ir.ValueId, at: u64, plan: ConnLayout) {
+    let desc = connection_descriptor(mut l, plan)
+    let fields = read_words(mut l, desc, 0, 3)
+    let zero = constant(mut l, 0)
+    store_words(mut l, entry, at, [fields[0], fields[1], fields[2], zero, fields[0]])
+}
+
+fn unpack_unit(mut l: Lower, plan: ConnLayout, buf: ir.ValueId, n: u64) {
+    if plan.size > n + 1 {
+        let data = read_words(mut l, buf, 0, n + 1)
+        connection_headers(mut l, plan.rows, 0, list.len(plan.rows), buf, data, UnpackItem)
+    }
+}
+
+// One Direct adapter per checked function and transfer mode. The outer SysV callback
 // establishes Context and passes the two pinned, word-aligned slots.
-fn task_body(m: source.syntax.Module, c: check.Checked, f: u32, mut p: Program) -> Result[ir.Body, String] {
+fn task_body(m: source.syntax.Module, c: check.Checked, f: u32, unit: bool, mut p: Program) -> Result[ir.Body, String] {
     let sig = view c.signatures[int.widen(f)]
     let mut l = fresh(c, types.U64, replace(mut p, blank()))
     let first = block(mut l, 2)
     l.cur = Some(first)
     let args = params_of(l, first)
     let lifted = int.widen::[u32, u64](f) >= list.len(m.functions)
-    let x = read_words(mut l, args[1], 1, words(m, c, sig.params[if lifted { 1u64 } else { 0u64 }]))
+    let input = sig.params[if lifted { 1u64 } else { 0u64 }]
+    let count = words(m, c, input)
+    if unit { unpack_unit(mut l, unit_plan(m, c, input, true)?, args[1], count) }
+    let x = read_words(mut l, args[1], 1, count)
     let n = words(m, c, sig.result)
     let base = direct_base(mut l, f, n)
     let mut passed: List[ir.Arg] = []
@@ -235,18 +265,29 @@ fn task_body(m: source.syntax.Module, c: check.Checked, f: u32, mut p: Program) 
     }
     let result = direct_result(mut l, f, n, base, take passed)
     store_words(mut l, args[0], 0, result)
+    if unit {
+        let plan = unit_plan(m, c, sig.result, false)?
+        let packed = constant(mut l, 1)
+        store_word(mut l, args[0], int.narrow(n), packed)
+        if plan.size > n + 1 {
+            connection_headers(mut l, plan.rows, 0, list.len(plan.rows), args[0], result, PackItem)
+            connection_headers(mut l, plan.rows, 0, list.len(plan.rows), args[0], result, ReleaseHeaders)
+        }
+    }
     let zero = constant(mut l, 0)
     ret(m, c, mut l, [zero])
     assemble(take l, mut p)
 }
 
 // Synchronous cleanup recipe for an abandoned task result or queued channel item.
-fn task_clean_body(m: source.syntax.Module, c: check.Checked, ty: u32, mut p: Program) -> Result[ir.Body, String] {
+fn task_clean_body(m: source.syntax.Module, c: check.Checked, ty: u32, unit: bool, mut p: Program) -> Result[ir.Body, String] {
     let mut l = fresh(c, types.U64, replace(mut p, blank()))
     let first = block(mut l, 3)
     l.cur = Some(first)
     let args = params_of(l, first)
-    let vals = read_words(mut l, args[0], 0, words(m, c, ty))
+    let n = words(m, c, ty)
+    if unit { unpack_unit(mut l, unit_plan(m, c, ty, false)?, args[0], n) }
+    let vals = read_words(mut l, args[0], 0, n)
     let failed = block(mut l, 0)
     let done = block(mut l, 0)
     l.fail = Some(ir.BlockId(id: failed))
@@ -263,18 +304,17 @@ fn task_clean_body(m: source.syntax.Module, c: check.Checked, ty: u32, mut p: Pr
     assemble(take l, mut p)
 }
 
-fn task_layout(m: source.syntax.Module, c: check.Checked, mut l: Lower, layout_ptr: ir.ValueId, at: u64, ty: u32, spawn_input: bool) -> Result[u64, String] {
+fn task_layout(m: source.syntax.Module, c: check.Checked, mut l: Lower, layout_ptr: ir.ValueId, at: u64, ty: u32, width: u64, clean_kind: u8) -> Result[u64, String] {
     let Some(size) = types.logical_size(m, c.tys, c.field_ty, ty) else { return Error("unsupported task layout") }
     if types.reader_result(m, c.tys, ty) {
         return Error("task payload requires a cleanup recipe")
     }
-    // Only the physical task input includes the immutable spawn budget.
-    // The logical charge is still the payload's and the scheduler's.
-    let count = constant(mut l, 8 * (words(m, c, ty) + (if spawn_input { 1u64 } else { 0u64 })))
+    // The budget, transfer marker and inline headers are physical only.
+    let count = constant(mut l, 8 * width)
     let align = constant(mut l, 8)
     let logical = constant(mut l, size)
-    let clean = if !spawn_input && needs_drop(m, c, mut l, ty) {
-        let ir.Direct(adapter) = helper(mut l, TASK_CLEAN, ty) else { fail("missing task clean adapter") }
+    let clean = if clean_kind != 0 && needs_drop(m, c, mut l, ty) {
+        let ir.Direct(adapter) = helper(mut l, clean_kind, ty) else { fail("missing task clean adapter") }
         one(call(mut l, ir.TaskEntry(adapter), [], 1, false))
     } else {
         constant(mut l, 0)
@@ -283,12 +323,14 @@ fn task_layout(m: source.syntax.Module, c: check.Checked, mut l: Lower, layout_p
     Ok(size)
 }
 
-fn task_adapter(mut l: Lower, f: u64) -> ir.ValueId {
-    let ir.Direct(adapter) = helper(mut l, TASK_BODY, int.narrow(f)) else { fail("missing task adapter") }
+fn task_adapter(mut l: Lower, f: u64, unit: bool) -> ir.ValueId {
+    let ir.Direct(adapter) = helper(mut l, if unit { UNIT_BODY } else { TASK_BODY }, int.narrow(f)) else { fail("missing task adapter") }
     one(call(mut l, ir.TaskEntry(adapter), [], 1, false))
 }
 
-fn spawn_task(m: source.syntax.Module, c: check.Checked, mut l: Lower, e: source.syntax.ExprId, args: source.syntax.Range, ty: u32, attempt: bool) -> Result[Values, String] {
+fn spawn_task(m: source.syntax.Module, c: check.Checked, mut l: Lower, e: source.syntax.ExprId, args: source.syntax.Range, ty: u32, name: String) -> Result[Values, String] {
+    let unit = name == "spawn_unit"
+    let attempt = name != "spawn"
     let first = check.low(args)
     let callback = m.args[first + 3].value
     let at: u64 = int.widen(callback.index)
@@ -335,14 +377,21 @@ fn spawn_task(m: source.syntax.Module, c: check.Checked, mut l: Lower, e: source
         return Ok(None)
     }
     let result_ty = c.signatures[targets[0]].result
-    let data = scratch_words(mut l, list.len(input) + 1)
-    store_word(mut l, data, 0, budget)
-    store_words(mut l, data, 1, input)
-    let layout_ptr = scratch_words(mut l, 8)
-    let _ = task_layout(m, c, mut l, layout_ptr, 0, input_ty, true)?
-    let size = task_layout(m, c, mut l, layout_ptr, 4, result_ty, false)?
+    let input_plan = if unit { unit_plan(m, c, input_ty, true)? } else { ConnLayout(size: list.len(input) + 1, rows: []) }
+    let result_plan = if unit { unit_plan(m, c, result_ty, false)? } else { ConnLayout(size: words(m, c, result_ty), rows: []) }
+    let data = scratch_words(mut l, input_plan.size)
+    let mut payload: List[ir.ValueId] = [budget]
+    list.append(mut payload, input)
+    store_words(mut l, data, 0, payload)
+    let headers = input_plan.size > list.len(payload)
+    if headers { connection_headers(mut l, input_plan.rows, 0, list.len(input_plan.rows), data, payload, PackItem) }
+    let entry = scratch_words(mut l, if unit { 20u64 } else { 8u64 })
+    let start = if unit { 2u64 } else { 0u64 }
+    let _ = task_layout(m, c, mut l, entry, start, input_ty, input_plan.size, 0)?
+    let clean = if unit { UNIT_CLEAN } else { TASK_CLEAN }
+    let size = task_layout(m, c, mut l, entry, start + 4, result_ty, result_plan.size, clean)?
     let body = if direct {
-        task_adapter(mut l, targets[0])
+        task_adapter(mut l, targets[0], unit)
     } else {
         // Evaluate the fourth argument once, with the input still held for
         // unwind. Only a pinned task entry crosses the scheduler boundary.
@@ -354,29 +403,45 @@ fn spawn_task(m: source.syntax.Module, c: check.Checked, mut l: Lower, e: source
         let entries = callable_entries(mut l, callee[0], targets)
         for i in 0u64 .. list.len(targets) {
             l.cur = Some(entries[i])
-            let entry = task_adapter(mut l, targets[i])
-            jump(mut l, join, [entry])
+            let adapter = task_adapter(mut l, targets[i], unit)
+            jump(mut l, join, [adapter])
         }
         l.cur = Some(join)
         one(params_of(l, join))
     }
     let site = task_site(mut l)
     task_tick(mut l)
-    let got = runtime(mut l, "task_spawn", [grant, budget, data, body, layout_ptr, site], 2, true)
+    let got: List[ir.ValueId] = if unit {
+        // TaskEntry is already the C bridge. No separate adapter is needed.
+        let zero = constant(mut l, 0)
+        store_words(mut l, entry, 0, [body, zero])
+        unit_cross(mut l, entry, 10, input_plan)
+        unit_cross(mut l, entry, 15, result_plan)
+        let out = scratch_words(mut l, 4)
+        let _ = runtime(mut l, "task_spawn_unit", [out, grant, budget, data, entry, site], 0, true)
+        let reply = read_words(mut l, out, 0, 3)
+        [reply[0], reply[2], reply[1]]
+    } else {
+        runtime(mut l, "task_spawn", [grant, budget, data, body, entry, site], 2, true)
+    }
     if held { let _ = pop_hold(m, c, mut l) }
     let ok = block(mut l, 0)
     let no = block(mut l, 0)
     let done = block(mut l, words(m, c, ty))
     branch(mut l, got[0], ok, no)
     l.cur = Some(ok)
+    // Only success has moved the backing storage. Refusal returns the original headers.
+    if headers { connection_headers(mut l, input_plan.rows, 0, list.len(input_plan.rows), data, payload, ReleaseHeaders) }
     let out = if attempt { variant_value(m, c, mut l, ty, 0, [got[0]]) } else { [got[0]] }
     jump(mut l, done, out)
     l.cur = Some(no)
-    let fixed = constant(mut l, 288 + size)
-    let total = wrap(mut l, ir.Add, budget, fixed)
-    let overflow = compare(mut l, ir.Lt, types.U64, total, budget)
-    let max = constant(mut l, 18446744073709551615)
-    let requested = select(mut l, overflow, max, total)
+    let requested = if unit { got[2] } else {
+        let fixed = constant(mut l, 288 + size)
+        let total = wrap(mut l, ir.Add, budget, fixed)
+        let overflow = compare(mut l, ir.Lt, types.U64, total, budget)
+        let max = constant(mut l, 18446744073709551615)
+        select(mut l, overflow, max, total)
+    }
     if attempt {
         let mut back: List[ir.ValueId] = [requested, got[1]]
         list.append(mut back, input)
@@ -401,7 +466,16 @@ fn join_task(m: source.syntax.Module, c: check.Checked, mut l: Lower, arg: sourc
     // abandonment. Only successful completion or a poll transfers the handle.
     list.push(mut l.scope, Temp(values: take v, ty: h))
     let n = words(m, c, t)
-    let result = scratch_words(mut l, n + 1)
+    // Ordinary tasks may carry Send-only values and copy just n words.
+    let plan = match unit_plan(m, c, t, false) {
+        Ok(take layout) => take layout,
+        Error(_) => ConnLayout(size: n + 1, rows: []),
+    }
+    let result = scratch_words(mut l, plan.size)
+    if plan.size > n + 1 {
+        let zero = constant(mut l, 0)
+        store_word(mut l, result, int.narrow(n), zero)
+    }
     let site = task_site(mut l)
     task_tick(mut l)
     let got = if poll {
@@ -429,6 +503,16 @@ fn join_task(m: source.syntax.Module, c: check.Checked, mut l: Lower, arg: sourc
     let mut good: List[ir.ValueId] = []
     if poll { list.push(mut good, constant(mut l, 0)) }
     list.push(mut good, constant(mut l, 0))
+    if plan.size > n + 1 {
+        let packed = read_word(mut l, result, int.narrow(n))
+        let unpack = block(mut l, 0)
+        let ready = block(mut l, 0)
+        branch(mut l, packed, unpack, ready)
+        l.cur = Some(unpack)
+        unpack_unit(mut l, plan, result, n)
+        jump(mut l, ready, [])
+        l.cur = Some(ready)
+    }
     let value = read_words(mut l, result, 0, n)
     list.append(mut good, value)
     zeros(mut l, words(m, c, ty) - list.len(good), mut good)
@@ -452,7 +536,7 @@ fn channel_new_call(m: source.syntax.Module, c: check.Checked, mut l: Lower, arg
     let cap = one(sub(m, c, mut l, m.args[check.low(args)].value)?)
     if l.cur == None { return Ok(None) }
     let val_ptr = scratch_words(mut l, 4)
-    let size = task_layout(m, c, mut l, val_ptr, 0, item_ty, false)?
+    let size = task_layout(m, c, mut l, val_ptr, 0, item_ty, words(m, c, item_ty), TASK_CLEAN)?
     let out_ptr = scratch_words(mut l, 3)
     let site = task_site(mut l)
     task_tick(mut l)
@@ -1009,8 +1093,8 @@ fn try_task_or_channel_call(m: source.syntax.Module, c: check.Checked, mut l: Lo
         return live_operation(m, c, mut l, check.spelled(m, t, "host"), name, args, ty)
     }
     if check.spelled(m, t, "task") {
-        if name == "spawn" || name == "try_spawn" {
-            return Ok(Some(spawn_task(m, c, mut l, e, args, ty, name == "try_spawn")?))
+        if name == "spawn" || name == "try_spawn" || name == "spawn_unit" {
+            return Ok(Some(spawn_task(m, c, mut l, e, args, ty, name)?))
         }
         if name == "join" || name == "try_join" {
             return Ok(Some(join_task(m, c, mut l, m.args[check.low(args)].value, ty, name == "try_join")?))
