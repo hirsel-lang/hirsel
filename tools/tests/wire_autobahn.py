@@ -113,8 +113,6 @@ def main():
     parser.add_argument('--cases', action='append', help='suite case patterns; default sections 1-7 and 9')
     parser.add_argument('--resume', action='store_true', help='retain completed groups in --reports')
     args = parser.parse_args()
-    if args.compiler and args.runtime is None:
-        parser.error('pass --runtime or set HIRSEL_CORE_RT_ARCHIVE')
     if args.resume and not args.reports:
         parser.error('--resume needs --reports')
     groups = [args.cases] if args.cases else FULL
@@ -123,8 +121,9 @@ def main():
         reports.mkdir(parents=True, exist_ok=True)
         echo = args.echo
         if args.compiler:
+            runtime = ['--runtime', str(args.runtime)] if args.runtime else []
             built = subprocess.run([sys.executable, str(TESTS/'wire_build.py'), '--compiler', str(args.compiler),
-                                    '--runtime', str(args.runtime), '--backend', 'direct', '--release', '--output', tmp])
+                                    *runtime, '--backend', 'direct', '--release', '--output', tmp])
             if built.returncode:
                 print('WIRE AUTOBAHN build: FAILED', flush=True)
                 return 1

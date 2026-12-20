@@ -161,13 +161,13 @@ class DriverInputsExportTest(unittest.TestCase):
             (root / "buck-out/kit/manifest.json").write_text("{}\n")
             (root / "buck-out/libhirsel_data_decode_component.a").write_text("decode-darwin")
             runtime_outputs = {
+                mac_native.MAC_COMPILER: "buck-out/hirsel",
                 mac_native.LINK_KIT: "buck-out/kit",
                 mac_native.DECODE_COMPONENT: "buck-out/libhirsel_data_decode_component.a",
             }
-            for name in mac_native.DRIVER_RUNTIMES.values():
-                out = f"buck-out/{name}.a"
-                (root / out).write_text(name)
-                runtime_outputs[f"root//:{name}[aarch64-apple-darwin]"] = out
+
+            def darwin_runtime(compiler, destination):
+                destination.write_text(f"pure-hirsel runtime from {compiler.name}")
 
             pkg_dest = root / "out-packages"
             rt_dest = root / "out-runtimes"
@@ -185,13 +185,15 @@ class DriverInputsExportTest(unittest.TestCase):
             self.assertEqual((pkg_dest / "mapped-srcs/.hirsel/config-projections.json").read_text(), '{"ok":true}\n')
 
             with (patch.object(mac_native, "ROOT", root),
+                  patch.object(mac_native, "darwin_runtime", side_effect=darwin_runtime),
                   patch.object(mac_native, "buck_outputs", return_value=runtime_outputs) as buck_rt):
                 mac_native.export_driver_inputs(rt_dest, "runtimes")
             self.assertIn(mac_native.DECODE_COMPONENT, buck_rt.call_args.args)
             self.assertEqual((rt_dest / "libhirsel_data_decode_component.a").read_text(), "decode-darwin")
             self.assertTrue((rt_dest / "kit/manifest.json").is_file())
-            for name in mac_native.DRIVER_RUNTIMES.values():
-                self.assertEqual((rt_dest / f"{name}.a").read_text(), name)
+            self.assertEqual(sorted(p.name for p in rt_dest.glob("*.a")),
+                             ["libhirsel_data_decode_component.a", "libhirsel_rt_darwin_arm64.a"])
+            self.assertEqual((rt_dest / "libhirsel_rt_darwin_arm64.a").read_text(), "pure-hirsel runtime from hirsel")
 
 
 class MacCiWorkflowTest(unittest.TestCase):
@@ -210,7 +212,7 @@ class MacCiWorkflowTest(unittest.TestCase):
         self.assertIn(marker, job_block)
         return job_block.split(marker, 1)[1].split("\n      - ", 1)[0]
 
-    def test_cross_and_mac_fast_wire_all_four_darwin_inputs_at_build_and_run(self):
+    def test_cross_and_mac_fast_wire_the_darwin_inputs_at_build_and_run(self):
         cross = self._job_block("cross")
         images_step = self._step_block(cross, "Cross-build the Mach-O law images")
         self.assertIn("NATIVE: ${{ needs.plan.outputs.native }}", images_step)
@@ -237,7 +239,6 @@ class MacCiWorkflowTest(unittest.TestCase):
         build = self._step_block(mac, "Build the host test binaries and independent C compiler fixture")
         for expected in (
             "LLVM_SYS_231_PREFIX: ${{ github.workspace }}/tools/buck2/toolchains/llvm-files",
-            "HIRSEL_CORE_RT_ARCHIVE: ${{ runner.temp }}/mac-artifacts/libhirsel_core_rt.a",
             "HIRSEL_DATA_DECODE_COMPONENT: ${{ runner.temp }}/mac-native-inputs/libhirsel_data_decode_component.a",
             "HIRSEL_MAC_MAPPED_SRCS: ${{ runner.temp }}/mac-native-inputs/mapped-srcs",
             "HIRSEL_TEST_SUPERVISOR: ${{ runner.temp }}/mac-native-inputs/supervisor",
@@ -250,7 +251,6 @@ class MacCiWorkflowTest(unittest.TestCase):
 
         laws = self._step_block(mac, "Run the native Darwin backend laws")
         for expected in (
-            "HIRSEL_CORE_RT_ARCHIVE: ${{ runner.temp }}/mac-artifacts/libhirsel_core_rt.a",
             "HIRSEL_DATA_DECODE_COMPONENT: ${{ runner.temp }}/mac-native-inputs/libhirsel_data_decode_component.a",
             "HIRSEL_TEST_SUPERVISOR: ${{ runner.temp }}/mac-native-inputs/supervisor",
             '--supervisor "$HIRSEL_TEST_SUPERVISOR"',
@@ -271,7 +271,7 @@ class MacCiWorkflowTest(unittest.TestCase):
             self.assertLess(stage, block.index("export HIRSEL_BIN"))
             self.assertLess(block.index("export HIRSEL_BIN"), block.index("source tools/ci/mac_driver_setup.sh"))
 
-    def test_driver_jobs_wire_all_four_darwin_inputs_and_preserve_guards(self):
+    def test_driver_jobs_wire_the_darwin_inputs_and_preserve_guards(self):
         inputs_job = self._job_block("mac_driver_inputs")
         self.assertIn("part: [packages, runtimes]", inputs_job)
         self.assertIn('mac_native.py export-driver-inputs "$RUNNER_TEMP/driver-inputs"', inputs_job)
@@ -289,7 +289,6 @@ class MacCiWorkflowTest(unittest.TestCase):
         self.assertIn("path: ${{ runner.temp }}/driver-inputs", parts)
         build_part = self._step_block(parts, "Build one checked driver part")
         for expected in (
-            "HIRSEL_CORE_RT_ARCHIVE: ${{ runner.temp }}/driver-inputs/hirsel-core-rt-archives.a",
             "HIRSEL_DATA_DECODE_COMPONENT: ${{ runner.temp }}/driver-inputs/libhirsel_data_decode_component.a",
             "HIRSEL_MAC_MAPPED_SRCS: ${{ runner.temp }}/driver-inputs/mapped-srcs",
             'tar -xf "$RUNNER_TEMP/driver-inputs/mapped-srcs.tar" -C "$HIRSEL_MAC_MAPPED_SRCS"',
@@ -301,14 +300,12 @@ class MacCiWorkflowTest(unittest.TestCase):
 
         build = self._job_block("mac_driver_build")
         bundle = self._step_block(build, "Verify the checked binaries and build the native helpers")
-        self.assertIn("HIRSEL_CORE_RT_ARCHIVE: ${{ runner.temp }}/driver-inputs/hirsel-core-rt-archives.a", bundle)
         self.assertIn("HIRSEL_DATA_DECODE_COMPONENT: ${{ runner.temp }}/driver-inputs/libhirsel_data_decode_component.a", bundle)
         self.assertIn("tools/ci/mac_assert.sh", build)
 
         driver = self._job_block("mac_driver")
         run_step = self._step_block(driver, "Run each default driver case with the SDK environment scrubbed")
         for expected in (
-            "HIRSEL_CORE_RT_ARCHIVE: ${{ runner.temp }}/driver-inputs/hirsel-core-rt-archives.a",
             "HIRSEL_DATA_DECODE_COMPONENT: ${{ runner.temp }}/driver-inputs/libhirsel_data_decode_component.a",
             "HIRSEL_TEST_SUPERVISOR: ${{ runner.temp }}/driver-binaries/supervisor",
             "tools/ci/mac_scrub.sh python3 tools/ci/mac_native.py run-driver",

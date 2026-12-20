@@ -26,7 +26,7 @@ MODES = {
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--compiler', type=Path, required=True)
-    parser.add_argument('--runtime', type=Path, required=True)
+    parser.add_argument('--runtime', type=Path)
     parser.add_argument('--fault-install', type=Path,
                         help='private installation for the socket and admission laws')
     parser.add_argument('--output', type=Path, required=True)
@@ -57,7 +57,8 @@ def main():
                    '--set', f'build.root_limit={limit}', '--grant', 'Clock', '--grant', net,
                    '--json', '-o', str(output / stem)]
         if not fault:
-            command.extend(['--runtime', str(args.runtime.resolve())])
+            if args.runtime:
+                command.extend(['--runtime', str(args.runtime.resolve())])
             if args.cc:
                 command.extend(['--cc', str(args.cc.resolve())])
         if name in ('main', 'idle_probe', 'session', 'session-idle', 'admission'):

@@ -10,7 +10,6 @@ import json
 import os
 from pathlib import Path
 import re
-import shlex
 import shutil
 import signal
 import struct
@@ -34,21 +33,11 @@ from mac_cargo_fixtures import (
     staged_cargo_fixtures,
 )
 
-RUNTIME_TESTS = ("--lib", (
-    "host::tls::tests::platform::system_trust_laws",
-    "provider_tests::exec_group_identity_and_early_exit_schedules",
-    "provider_tests::exec_release_and_signal_under_transport_backpressure",
-    "provider_tests::exec_helper_releases_groups_on_caller_death",
-    "provider_tests::exec_provider_tests::exec_provider_runs_in_place_and_uses_directional_pipes",
-    "provider_tests::paths_cannot_escape_grants_and_tree_drop_never_follows_links",
-    "host::entry::startup_host_tests::sealed_grant_enters_only_with_its_pipe_right",
-))
 FAST_SUITES = {
     "hirsel-cli-launcher": ("--lib", (
         "launcher::supervision_laws::old_readiness_batch_cannot_fire_a_replacement_watch",
         "launcher::supervision_laws::slow_exec_does_not_block_unrelated_start",
     )),
-    "hirsel-core-rt": RUNTIME_TESTS,
 }
 SUITES = {
     "hirsel-guard": ("--lib", (
@@ -58,7 +47,6 @@ SUITES = {
         "reactor::tests::a_writer_parked_beside_a_waiting_reader_is_woken_alone",
         "reactor::tests::a_send_after_an_abandoned_one_closes_without_a_reset",
     )),
-    "hirsel-core-rt": RUNTIME_TESTS,
 }
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -80,10 +68,6 @@ MULTI_BUILD_DEV_CASES = {
         "package_dev_releases_held_runs",
     )
 }
-FAULT_DEV_CASES = {
-    case for case in MULTI_BUILD_DEV_CASES
-    if "recovers_" in case or case.endswith("::package_dev_releases_held_runs")
-}
 # The place_starter laws copy the installation build-driver stages once in the
 # bundle, so these budgets hold each law's own exercise only.
 PLACE_STARTER = "native::tests::dev_laws::place_starter::"
@@ -95,20 +79,11 @@ PLACE_CASE_SETUP_SECONDS = {
 LINUX_ONLY = "launcher::laws::cgroup_lifecycle"
 LINK_KIT = "root//tools/buck2/native-toolchain:kit"
 MAC_COMPILER = "root//:hirsel-native"
-MAC_RUNTIME = "root//:hirsel-core-rt-archives[aarch64-apple-darwin]"
 DECODE_COMPONENT = DATA_DECODE_COMPONENT_TARGET
 PLACE_PACKAGES = "root//:place-starter-packages"
 WASMTIME_CRATE = "wasmtime-48.0.10"
 WASMTIME_PATCH = ROOT / "third-party/fixups/wasmtime/checkpoints.py"
-DRIVER_RUNTIMES = {
-    "HIRSEL_CORE_RT_ARCHIVE": "hirsel-core-rt-archives",
-    "HIRSEL_CORE_RT_SCRIPTED_ARCHIVE": "core-scripted-runtime-archives",
-    "HIRSEL_CORE_RT_RECORD_ARCHIVE": "hirsel-core-rt-record-archives",
-    "HIRSEL_CORE_RT_OBSERVED_ARCHIVE": "hirsel-core-rt-observed-archives",
-    "HIRSEL_CORE_RT_OBSERVED_RECORD_ARCHIVE": "hirsel-core-rt-observed-record-archives",
-    "HIRSEL_CORE_RT_PROF_ARCHIVE": "hirsel-core-rt-prof-archives",
-    "HIRSEL_CORE_RT_PROF_RECORD_ARCHIVE": "hirsel-core-rt-prof-record-archives",
-}
+DARWIN_RUNTIME = "libhirsel_rt_darwin_arm64.a"
 INSTALL_HELPERS = ("supervisor", "store_desk", "local_bucket", "fleet_control", "fleet_janitor")
 DARWIN_MAP_PRIVATE = 0x0002
 DARWIN_MAP_ANON = 0x1000
@@ -271,51 +246,10 @@ def cargo_executable(command, env, *, test):
         return candidates[0]
 
 
-def darwin_sdk_path(base_env):
-    if sdk := base_env.get("SDKROOT"):
-        return sdk
-    try:
-        sdk = subprocess.check_output(
-            ["xcrun", "--sdk", "macosx", "--show-sdk-path"], text=True,
-        ).strip()
-    except (OSError, subprocess.SubprocessError) as error:
-        raise SystemExit(
-            f"Unable to locate macOS SDK via xcrun for hirsel-core-rt ASan build: {error}"
-        ) from error
-    if not sdk:
-        raise SystemExit("xcrun returned an empty macOS SDK path for hirsel-core-rt ASan build")
-    return sdk
-
-
 def ensure_llvm_prefix(env):
     if not env.get("LLVM_SYS_231_PREFIX"):
         env["LLVM_SYS_231_PREFIX"] = str(PINNED_LLVM_PREFIX.absolute())
     return env
-
-
-def asan_cc_env(base_env):
-    llvm_prefix = (
-        Path(base_env["LLVM_SYS_231_PREFIX"])
-        if base_env.get("LLVM_SYS_231_PREFIX")
-        else PINNED_LLVM_PREFIX
-    )
-    clang = (llvm_prefix / "bin/clang").absolute()
-    if not clang.is_file():
-        raise SystemExit(
-            f"Missing pinned LLVM clang for hirsel-core-rt ASan build: {clang}; "
-            "run python3 tools/buck2/bootstrap_llvm.py or set LLVM_SYS_231_PREFIX"
-        )
-    sdk = darwin_sdk_path(base_env)
-    extra_cflags = f"-isysroot {shlex.quote(sdk)} -arch arm64 -fsanitize=address"
-    existing_cflags = base_env.get("CFLAGS_aarch64_apple_darwin", "").strip()
-    cflags = f"{existing_cflags} {extra_cflags}".strip() if existing_cflags else extra_cflags
-    return {
-        "LLVM_SYS_231_PREFIX": str(llvm_prefix.absolute()),
-        "CC": str(clang),
-        "CC_aarch64_apple_darwin": str(clang),
-        "SDKROOT": sdk,
-        "CFLAGS_aarch64_apple_darwin": cflags,
-    }
 
 
 def resolve_supervisor_dir(supervisor_dir=None, *, default_dir=None, env=None):
@@ -353,13 +287,7 @@ def build(destination, suites=SUITES, *, mapped_srcs_dir=None):
         ensure_llvm_prefix(base_env)
         for package, (selection, _) in suites.items():
             command = ["cargo", "test", "--locked", "--no-run", "-p", package, selection]
-            env = base_env.copy()
-            if package == "hirsel-core-rt":
-                command.extend(["--features", "record", "--target=aarch64-apple-darwin"])
-                env["RUSTC_BOOTSTRAP"] = "1"
-                env["RUSTFLAGS"] = f"{env.get('RUSTFLAGS', '')} -Zsanitizer=address"
-                env.update(asan_cc_env(env))
-            harnesses[package] = cargo_executable(command, env, test=True)
+            harnesses[package] = cargo_executable(command, base_env.copy(), test=True)
     destination.write_text(json.dumps(harnesses) + "\n")
 
 
@@ -409,10 +337,20 @@ def verify_darwin_macho(path):
         raise SystemExit(f"{path}: expected an arm64 Mach-O executable")
 
 
+def darwin_runtime(compiler, destination):
+    """Build the pure-Hirsel Darwin runtime archive with runtime/build.sh."""
+    with tempfile.TemporaryDirectory(prefix="hirsel-rt-build-") as scratch:
+        tool = Path(scratch) / "rt-build"
+        subprocess.run([compiler, "build", "hirsel-runtime-build", "-o", tool], cwd=ROOT / "compiler", check=True)
+        subprocess.run(["bash", ROOT / "runtime/build.sh", tool, scratch, "darwin-arm64"], check=True)
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(Path(scratch) / DARWIN_RUNTIME, destination)
+    return destination
+
+
 def export_supervisor(destination):
-    built = buck_outputs(MAC_COMPILER, MAC_RUNTIME, LINK_KIT, PLACE_PACKAGES)
+    built = buck_outputs(MAC_COMPILER, LINK_KIT, PLACE_PACKAGES)
     compiler = (ROOT / built[MAC_COMPILER]).resolve()
-    runtime = (ROOT / built[MAC_RUNTIME]).resolve()
     kit = (ROOT / built[LINK_KIT]).resolve()
     packages = (ROOT / built[PLACE_PACKAGES]).resolve()
     target = "aarch64-apple-darwin"
@@ -424,6 +362,7 @@ def export_supervisor(destination):
     with tempfile.TemporaryDirectory(prefix="hirsel-mac-supervisor-") as scratch:
         work = Path(scratch)
         prefix = work / "prefix"
+        runtime = darwin_runtime(compiler, work / DARWIN_RUNTIME)
         subprocess.run(
             [compiler, "core-product", "--install", prefix, "--runtime", runtime,
              "--target", target, "--link-kit", kit],
@@ -477,7 +416,6 @@ def export_driver_inputs(destination, part, release_runtimes=None):
             dest_proj.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(projections, dest_proj)
         return
-    targets = {name: f"root//:{name}[aarch64-apple-darwin]" for name in DRIVER_RUNTIMES.values()}
     if release_runtimes is not None:
         sys.path.insert(0, str(ROOT / "tools/toolchain-dist"))
         from product import load, runtime_slots
@@ -487,12 +425,11 @@ def export_driver_inputs(destination, part, release_runtimes=None):
             slot: f"root//:hirsel-core-rt{config['buck_suffix']}-archives[{macos}]"
             for slot, config in runtime_slots(load(), macos).items()
         }
-    built = buck_outputs(LINK_KIT, DECODE_COMPONENT, *dict.fromkeys([*targets.values(), *archives.values()]))
+    built = buck_outputs(MAC_COMPILER, LINK_KIT, DECODE_COMPONENT, *archives.values())
     destination.mkdir(parents=True)
     shutil.copytree(ROOT / built[LINK_KIT], destination / "kit")
     shutil.copyfile(ROOT / built[DECODE_COMPONENT], destination / "libhirsel_data_decode_component.a")
-    for name, target in targets.items():
-        shutil.copyfile(ROOT / built[target], destination / f"{name}.a")
+    darwin_runtime((ROOT / built[MAC_COMPILER]).resolve(), destination / DARWIN_RUNTIME)
     if release_runtimes is not None:
         release_runtimes.mkdir()
         for slot, target in archives.items():
@@ -512,9 +449,7 @@ UNIT_TESTS = {"launcher": DRIVER}
 LLVM_FILES = ("lib/libLLVM.23.1.dylib", "bin/ld.lld", "bin/llvm-ar", "bin/llvm-objcopy")
 DRIVER_PARTS = {
     "unit": tuple(UNIT_TESTS),
-    "tools": ("compiler", "pack_host", "scripted_record", "store-retain",
-              *(Path(path).name for path in LLVM_FILES)),
-    "fault": ("fault-compiler", "fault-runtime.a"),
+    "tools": ("compiler", "pack_host", "store-retain", *(Path(path).name for path in LLVM_FILES)),
 }
 
 
@@ -523,8 +458,7 @@ def native_driver_tools(env):
         raise SystemExit("Set HIRSEL_BIN to the staged Apple Silicon compiler with its native helpers")
     compiler = Path(env["HIRSEL_BIN"])
     helpers = compiler.parent / "libexec/hirsel"
-    tools = {"compiler": compiler, "pack_host": helpers / "pack_host",
-             "fault-compiler": helpers / "hirsel-fault-laws", "store-retain": helpers / "store_retain"}
+    tools = {"compiler": compiler, "pack_host": helpers / "pack_host", "store-retain": helpers / "store_retain"}
     for path in tools.values():
         if path.is_symlink() or not path.is_file() or not os.access(path, os.X_OK):
             raise SystemExit(f"Invalid Mac driver executable: {path}")
@@ -541,23 +475,8 @@ def driver_cargo_outputs(part, env):
             for name, package in UNIT_TESTS.items()
         }
     tools = native_driver_tools(env)
-    checked = Path(env.get("CARGO_TARGET_DIR", ROOT / "target")) / "checked"
-    if part == "fault":
-        fault_env = dict(env, RUSTFLAGS=f"{env.get('RUSTFLAGS', '')} --cfg hirsel_fault_laws")
-        subprocess.run(
-            ["cargo", "rustc", *options, "hirsel-core-rt", "--lib",
-             "--features", "contained,standalone", "--crate-type", "staticlib"], check=True, env=fault_env,
-        )
-        return {"fault-compiler": tools["fault-compiler"], "fault-runtime.a": checked / "libhirsel_core_rt.a"}
-    subprocess.run(
-        ["cargo", "rustc", "--locked", "--profile", "checked", "-p", "hirsel-core-rt", "--lib",
-         "--features", "contained,testing,memcheck,charge-observation,record", "--crate-type", "staticlib"],
-        check=True, env=env,
-    )
     return {
-        "compiler": tools["compiler"], "pack_host": tools["pack_host"],
-        "scripted_record": checked / "libhirsel_core_rt.a",
-        "store-retain": tools["store-retain"],
+        "compiler": tools["compiler"], "pack_host": tools["pack_host"], "store-retain": tools["store-retain"],
         **{Path(path).name: Path(env["LLVM_SYS_231_PREFIX"]) / path for path in LLVM_FILES},
     }
 
@@ -613,14 +532,14 @@ def collect_driver_parts(parts, destination):
         output.parent.mkdir(exist_ok=True)
         shutil.copyfile(path, output)
         # upload-artifact does not preserve executable permissions.
-        if name not in ("scripted_record", "fault-runtime.a", LLVM_FILES[0]):
+        if name != LLVM_FILES[0]:
             output.chmod(0o755)
 
 
 def build_driver(destination, inputs, parts):
     collect_driver_parts(parts, destination)
     # The independently built parts must match the pinned installation whose
-    # companion files will accompany both compilers on every shard.
+    # companion files will accompany the compiler on every shard.
     tools = native_driver_tools(os.environ)
     for name, path in tools.items():
         with path.open("rb") as staged, (destination / name).open("rb") as part:
@@ -636,22 +555,12 @@ def build_driver(destination, inputs, parts):
     linker = kit / "ld.lld"
     linker.unlink()
     linker.symlink_to(llvm / "bin/ld.lld")
-    with (tempfile.TemporaryDirectory(prefix="hirsel-ci-platform-host-") as scratch,
-          ThreadPoolExecutor(max_workers=2) as seeds):
+    runtime = inputs / DARWIN_RUNTIME
+    with tempfile.TemporaryDirectory(prefix="hirsel-ci-platform-host-") as scratch:
         work = Path(scratch)
         install = destination / "place-install"
-        runtime = inputs / f"{DRIVER_RUNTIMES['HIRSEL_CORE_RT_ARCHIVE']}.a"
-        helper_env = dict(env, HIRSEL_JOBS="1", HIRSEL_CORE_RT_ARCHIVE=str(runtime),
-                          HIRSEL_LINK_KIT=str(kit))
-        fault_env = dict(helper_env, HIRSEL_CORE_RT_ARCHIVE=str(destination / "fault-runtime.a"))
-        # Each dev cache is a chain of compiler builds. Seed both once for every
-        # shard, beside the installations.
-        caches = [
-            seeds.submit(seed_dev_cache, compiler, destination / "dev-cache", helper_env),
-            seeds.submit(seed_dev_cache, destination / "fault-compiler", destination / "fault-dev-cache",
-                         fault_env, dedicated=True),
-        ]
-        place_test_install(compiler, inputs, install, helper_env, pack_host, label="place-install")
+        helper_env = dict(env, HIRSEL_JOBS="1", HIRSEL_LINK_KIT=str(kit))
+        place_test_install(compiler, inputs, install, runtime, kit, helper_env, pack_host)
         for name, folder in (("platform_main", "platform-host"), ("supervisor", "supervisor"),
                              ("store_desk", "store_desk"), ("local_bucket", "local_bucket"),
                              ("fleet_control", "fleet_control"), ("fleet_janitor", "fleet_janitor")):
@@ -663,55 +572,13 @@ def build_driver(destination, inputs, parts):
                 check=True, env=helper_env,
             )
         install_helpers(destination, install)
-        fault_install = destination / "fault-install"
-        place_test_install(destination / "fault-compiler", inputs, fault_install, fault_env,
-                           pack_host, label="fault-install")
-        install_helpers(destination, fault_install)
-        for cache in caches:
-            cache.result()
 
 
-def seed_dev_cache(compiler, cache, env, *, dedicated=False):
-    testdata = ROOT / "core/tools/edit_latency/fixtures"
-    prefix = "fault-dev-cache" if dedicated else "dev-cache"
-    Path(cache).mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix="hirsel-ci-dev-") as directory:
-        work = Path(directory)
-        run_timed(
-            f"{prefix}: dev_fixture.sh",
-            ["/bin/sh", testdata / "dev_fixture.sh", ROOT / "core", testdata, work],
-            check=True,
-        )
-        dev = work / "runner/.hirsel-dev"
-        (dev / "stores/1/app").mkdir(parents=True)
-        source = (testdata / "dev_place.hirsel").read_text()
-        net = "Net=Listen 127.0.0.1/32 0-65535"
-        if dedicated:
-            net += ";UdpBind 127.0.0.1/32 32000-32000"
-        for release in range(5 if dedicated else 4):
-            (work / "runner/dev_place.hirsel").write_text(source.replace(
-                "DEV_FIXTURE_RELEASE: u64 = 0u64", f"DEV_FIXTURE_RELEASE: u64 = {release}u64",
-            ))
-            run_timed(
-                f"{prefix}: release {release} (direct)",
-                [compiler, "build", work / "runner",
-                 "--dir", dev / "stores/1/app", "--backend", "direct", "--source-core", "--source-std",
-                 "--runtime", env["HIRSEL_CORE_RT_ARCHIVE"], "--libraries", work / "libraries",
-                 "--set", "build.root_limit=1610612736", "--set", "place.n_place=8388608",
-                 "--grant", "Clock", "--grant", "Random", "--grant", "Telemetry",
-                 "--grant", "Tasks", "--grant", "Process", "--grant", "Stderr",
-                 "--grant", net, "--output", work / "place"],
-                check=True, cwd=work, env=dict(env, XDG_CACHE_HOME=str(cache),
-                                               XDG_STATE_HOME=str(Path(cache) / "state")),
-            )
-
-
-def place_test_install(compiler, inputs, install, env, pack_host, *, label="place-install"):
+def place_test_install(compiler, inputs, install, runtime, kit, env, pack_host):
     # The installation //:place-test-install makes on Linux, from this compiler.
     run_timed(
-        f"{label}: std-product",
-        [compiler, "std-product", "--install", install, "--runtime", env["HIRSEL_CORE_RT_ARCHIVE"],
-         "--link-kit", env["HIRSEL_LINK_KIT"]],
+        "place-install: std-product",
+        [compiler, "std-product", "--install", install, "--runtime", runtime, "--link-kit", kit],
         check=True, env=env, stdout=subprocess.DEVNULL,
     )
     for package in (inputs / "place-packages").glob("*.hpkg"):
@@ -720,7 +587,7 @@ def place_test_install(compiler, inputs, install, env, pack_host, *, label="plac
     helpers.mkdir(parents=True, exist_ok=True)
     shutil.copy2(pack_host, helpers / "pack_host")
     run_timed(
-        f"{label}: toolchain-images",
+        "place-install: toolchain-images",
         [compiler, "toolchain-images", install],
         check=True, env=env, stdout=subprocess.DEVNULL,
     )
@@ -779,28 +646,20 @@ def run_driver(source, inputs, shard=0, shards=1):
     inputs = inputs.resolve()
     kit = inputs / "kit"
     (kit / "manifest.json").resolve(strict=True)
-    scripted_record = (source / "scripted_record").resolve(strict=True)
     node = shutil.which("node")
     if node is None:
         raise SystemExit("The place starter law requires Node")
     env = dict(os.environ, HIRSEL_JOBS="1", HIRSEL_LINK_KIT=str(kit),
                HIRSEL_DEV_TEST_DRIVER=str(source / "compiler"),
                HIRSEL_PACK_HOST_TEST_HELPER=str(source / "pack_host"),
-               HIRSEL_CORE_RT_SCRIPTED_RECORD_ARCHIVE=str(scripted_record),
                HIRSEL_PLACE_TEST_NODE=node,
                HIRSEL_TEST_SUPERVISOR=str((source / "supervisor").resolve(strict=True)),
                HIRSEL_PLACE_TEST_HOST=str((source / "platform-host").resolve(strict=True)),
                HIRSEL_FLEET_TEST_CONTROL=str((source / "fleet_control").resolve(strict=True)),
                HIRSEL_FLEET_TEST_JANITOR=str((source / "fleet_janitor").resolve(strict=True)),
                HIRSEL_PLACE_TEST_PACKAGES=str((inputs / "place-packages").resolve(strict=True)),
-               # build-driver stages the installations and dev caches once for every shard.
-               HIRSEL_PLACE_TEST_INSTALL=str((source / "place-install").resolve(strict=True)),
-               HIRSEL_DEV_TEST_CACHE=str((source / "dev-cache").resolve(strict=True)),
-               HIRSEL_PLACE_FAULT_INSTALL=str((source / "fault-install").resolve(strict=True)),
-               HIRSEL_DEV_FAULT_CACHE=str((source / "fault-dev-cache").resolve(strict=True)),
-               HIRSEL_DEV_FAULT_RUNTIME=str((source / "fault-runtime.a").resolve(strict=True)))
-    for variable, name in DRIVER_RUNTIMES.items():
-        env[variable] = str((inputs / f"{name}.a").resolve(strict=True))
+               # build-driver stages the installation once for every shard.
+               HIRSEL_PLACE_TEST_INSTALL=str((source / "place-install").resolve(strict=True)))
     if jit := probe_darwin_jit():
         print(describe_jit(jit), flush=True)
     all_cases = sorted(

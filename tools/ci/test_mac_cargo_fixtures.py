@@ -6,7 +6,6 @@ import os
 from pathlib import Path
 import sys
 import tempfile
-import tomllib
 import unittest
 from unittest.mock import Mock, patch
 
@@ -227,12 +226,6 @@ def _rust(rule, name, **attrs):
             (root / "buck-out/kit").mkdir(parents=True)
             (root / "buck-out/kit/manifest.json").write_text("{}")
             (root / "buck-out/decode.a").write_bytes(b"!<arch>\ndecode\n")
-            runtime_outputs = {}
-            for name in mac_native.DRIVER_RUNTIMES.values():
-                archive = root / f"buck-out/{name}.a"
-                archive.write_text(name)
-                runtime_outputs[f"root//:{name}[aarch64-apple-darwin]"] = f"buck-out/{name}.a"
-
             rt_dest = root / "driver-runtimes"
             release_dest = root / "release-runtimes"
             product = Mock()
@@ -240,11 +233,12 @@ def _rust(rule, name, **attrs):
             with (patch.object(mac_native, "ROOT", root),
                   patch.dict(sys.modules, product=product),
                   patch.object(sys, "path", sys.path.copy()),
+                  patch.object(mac_native, "darwin_runtime"),
                   patch.object(mac_native, "buck_outputs", return_value={
+                      mac_native.MAC_COMPILER: "buck-out/hirsel",
                       mac_native.LINK_KIT: "buck-out/kit",
                       mac_native.DECODE_COMPONENT: "buck-out/decode.a",
                       "root//:hirsel-core-rt-slot-archives[aarch64-apple-darwin]": "buck-out/decode.a",
-                      **runtime_outputs,
                   }) as buck):
                 mac_native.export_driver_inputs(rt_dest, "runtimes", release_dest)
             self.assertEqual((release_dest / "slot.a").read_bytes(), b"!<arch>\ndecode\n")
@@ -254,7 +248,7 @@ def _rust(rule, name, **attrs):
     def test_cargo_builds_export_pinned_llvm_prefix_and_decode_component_when_unset(self):
         with tempfile.TemporaryDirectory() as scratch:
             root = Path(scratch)
-            llvm, clang, sdk = _fake_llvm_sdk(root)
+            llvm, _clang, sdk = _fake_llvm_sdk(root)
             decode_path = root / mac_native.DATA_DECODE_COMPONENT_REL
             decode_path.parent.mkdir(parents=True)
             decode_path.write_bytes(b"!<arch>\ndecode\n")
@@ -275,15 +269,11 @@ def _rust(rule, name, **attrs):
             with (patch.object(mac_native, "PINNED_LLVM_PREFIX", llvm),
                   patch.object(mac_native, "patched_cargo_home", side_effect=fake_cargo_home),
                   patch.object(mac_native, "staged_cargo_fixtures", side_effect=fake_fixtures),
-                  patch.object(mac_native, "cargo_executable", side_effect=["launcher", "runtime"]) as cargo):
+                  patch.object(mac_native, "cargo_executable", side_effect=["launcher"]) as cargo):
                 mac_native.build(manifest, mac_native.FAST_SUITES)
             for call in cargo.call_args_list:
                 self.assertEqual(call.args[1]["LLVM_SYS_231_PREFIX"], str(llvm.absolute()))
                 self.assertEqual(call.args[1][mac_native.DATA_DECODE_COMPONENT_ENV], str(decode_path.resolve()))
-            runtime_env = cargo.call_args_list[1].args[1]
-            self.assertEqual(runtime_env["CC"], str(clang.absolute()))
-            self.assertEqual(runtime_env["SDKROOT"], str(sdk))
-            self.assertIn("-Zsanitizer=address", runtime_env["RUSTFLAGS"])
 
             part_dest = root / "part-unit"
             seen_envs = []
@@ -302,43 +292,6 @@ def _rust(rule, name, **attrs):
             self.assertEqual(len(seen_envs), 1)
             self.assertEqual(seen_envs[0][1]["LLVM_SYS_231_PREFIX"], str(llvm.absolute()))
             self.assertEqual(seen_envs[0][1][mac_native.DATA_DECODE_COMPONENT_ENV], str(decode_path.resolve()))
-
-    def test_hirsel_core_rt_asan_build_enables_record_feature_aligned_with_cargo_toml(self):
-        cargo_toml = tomllib.loads((mac_native.ROOT / "crates/hirsel-core-rt/Cargo.toml").read_text())
-        self.assertIn("record", cargo_toml["features"])
-
-        @contextmanager
-        def fake_fixtures(*_args, **_kwargs):
-            yield {}
-
-        for suite_name, suites in (("fast", mac_native.FAST_SUITES), ("full", mac_native.SUITES)):
-            with self.subTest(suite=suite_name), tempfile.TemporaryDirectory() as scratch:
-                root = Path(scratch)
-                llvm, clang, sdk = _fake_llvm_sdk(root)
-
-                @contextmanager
-                def fake_cargo_home(env=None):
-                    yield dict(os.environ if env is None else env, CARGO_HOME="/tmp/patched-cargo",
-                               LLVM_SYS_231_PREFIX=str(llvm), SDKROOT=str(sdk))
-
-                manifest = root / "native-tests.json"
-                with (patch.object(mac_native, "patched_cargo_home", side_effect=fake_cargo_home),
-                      patch.object(mac_native, "staged_cargo_fixtures", side_effect=fake_fixtures),
-                      patch.object(mac_native, "cargo_executable",
-                                   side_effect=[f"bin-{pkg}" for pkg in suites]) as cargo):
-                    mac_native.build(manifest, suites)
-                rt_calls = [call for call in cargo.call_args_list if "hirsel-core-rt" in call.args[0]]
-                self.assertEqual(len(rt_calls), 1)
-                command, env = rt_calls[0].args
-                self.assertEqual(command, [
-                    "cargo", "test", "--locked", "--no-run", "-p", "hirsel-core-rt", "--lib",
-                    "--features", "record", "--target=aarch64-apple-darwin",
-                ])
-                self.assertEqual(env["RUSTC_BOOTSTRAP"], "1")
-                self.assertIn("-Zsanitizer=address", env["RUSTFLAGS"])
-                self.assertEqual(env["CC"], str(clang.absolute()))
-                self.assertEqual(env["CC_aarch64_apple_darwin"], str(clang.absolute()))
-                self.assertIn(f"-isysroot {sdk} -arch arm64 -fsanitize=address", env["CFLAGS_aarch64_apple_darwin"])
 
     def test_apple_action_stages_mapped_srcs_in_isolated_workspace_without_mutating_repo(self):
         with tempfile.TemporaryDirectory() as scratch:

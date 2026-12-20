@@ -34,13 +34,9 @@ else:
     assert flag == "--exact" and threads == "--test-threads=1"
     assert case in ("first", "second", "third")
     assert os.environ["HIRSEL_JOBS"] == "1"
-    for variable, staged in (("HIRSEL_PLACE_TEST_INSTALL", "place-install"), ("HIRSEL_DEV_TEST_CACHE", "dev-cache"),
-                             ("HIRSEL_PLACE_FAULT_INSTALL", "fault-install"), ("HIRSEL_DEV_FAULT_CACHE", "fault-dev-cache")):
-        assert os.environ[variable] == os.path.join(os.environ["BUNDLE"], staged), variable
+    assert os.environ["HIRSEL_PLACE_TEST_INSTALL"] == os.path.join(os.environ["BUNDLE"], "place-install")
     assert os.path.isdir(os.environ["HIRSEL_FLEET_TEST_CONTROL"])
     assert os.path.isdir(os.environ["HIRSEL_FLEET_TEST_JANITOR"])
-    assert os.path.isfile(os.environ["HIRSEL_CORE_RT_SCRIPTED_ARCHIVE"])
-    assert os.path.isfile(os.environ["HIRSEL_CORE_RT_SCRIPTED_RECORD_ARCHIVE"])
     if case == os.environ.get("CLI_SUMMARY_CASE"):
         print("test result: 1 passed, 0 failed, 0 timed out, 0 cached, 0 not run")
     if case == os.environ.get("REFUSED_CASE"):
@@ -56,14 +52,12 @@ class NativeDriverTest(unittest.TestCase):
     def setUp(self):
         work = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.harness = work / "libtest"
-        self.harness.write_text(f"#!{sys.executable}\n"
-                                f"FAULT_CASES = {sorted(mac_native.FAULT_DEV_CASES)!r}\n{HARNESS}")
+        self.harness.write_text(f"#!{sys.executable}\n{HARNESS}")
         self.harness.chmod(0o755)
         self.binaries = work / "binaries"
         self.binaries.mkdir()
         (self.binaries / "launcher").symlink_to(self.harness)
-        for name in ("scripted_record", "store-retain", "fault-runtime.a", "fault-compiler"):
-            (self.binaries / name).touch()
+        (self.binaries / "store-retain").touch()
         for helper in ("platform-host", "supervisor"):
             (self.binaries / helper).mkdir()
         for helper in ("supervisor", "store_desk", "local_bucket", "fleet_control", "fleet_janitor"):
@@ -75,10 +69,7 @@ class NativeDriverTest(unittest.TestCase):
         (self.inputs / "kit").mkdir()
         (self.inputs / "kit/manifest.json").touch()
         (self.inputs / "place-packages").mkdir()
-        for archive in mac_native.DRIVER_RUNTIMES.values():
-            (self.inputs / f"{archive}.a").touch()
-        for staged in ("place-install", "dev-cache", "fault-install", "fault-dev-cache"):
-            (self.binaries / staged).mkdir()
+        (self.binaries / "place-install").mkdir()
         self.output = self.enterContext(redirect_stdout(StringIO()))
         self.enterContext(patch.object(mac_native.shutil, "which", return_value=sys.executable))
         self.enterContext(patch.dict(os.environ, BUNDLE=str(self.binaries.resolve())))
@@ -131,12 +122,6 @@ class NativeDriverTest(unittest.TestCase):
         for case in ("first", "second", "third"):
             self.assertEqual(summary.count(f"PASS {case}\n"), 1)
 
-    def test_absent_scripted_record_runtime_fails_before_running_tests(self):
-        (self.binaries / "scripted_record").unlink()
-        with self.assertRaises(FileNotFoundError):
-            mac_native.run_driver(self.binaries, self.inputs)
-        self.assertEqual(self.output.getvalue(), "")
-
     def test_list_count_must_match_the_parsed_cases(self):
         with patch.object(mac_native.subprocess, "check_output",
                           return_value="first: test\n2 tests, 0 benchmarks\n"):
@@ -155,21 +140,16 @@ class NativeDriverTest(unittest.TestCase):
                     mac_native.driver_cases(self.harness, {})
 
     def test_shards_run_on_the_bundle_staging_without_building_any(self):
-        with (patch.object(mac_native, "seed_dev_cache") as seed,
-              patch.object(mac_native, "place_test_install") as install):
+        with patch.object(mac_native, "place_test_install") as install:
             for shard in range(3):
                 self.assertFalse(mac_native.run_driver(self.binaries, self.inputs, shard=shard, shards=3))
-        seed.assert_not_called()
         install.assert_not_called()
 
-    def test_absent_staged_dev_cache_fails_before_running_tests(self):
-        for staged in ("dev-cache", "fault-dev-cache"):
-            with self.subTest(staged=staged):
-                (self.binaries / staged).rmdir()
-                with self.assertRaises(FileNotFoundError):
-                    mac_native.run_driver(self.binaries, self.inputs)
-                self.assertEqual(self.output.getvalue(), "")
-                (self.binaries / staged).mkdir()
+    def test_absent_staged_install_fails_before_running_tests(self):
+        (self.binaries / "place-install").rmdir()
+        with self.assertRaises(FileNotFoundError):
+            mac_native.run_driver(self.binaries, self.inputs)
+        self.assertEqual(self.output.getvalue(), "")
 
     def test_loader_refusal_is_attributed_from_the_jit_probe_and_still_fails(self):
         probe = {"write_protect_supported": 0, "mmap_prot_none": "ok", "mmap_rwx": "skipped",
@@ -277,22 +257,12 @@ class DriverBuildTest(unittest.TestCase):
     def cargo(self, command, env, *, test=False, check=True):
         self.assertTrue(check)
         self.assertEqual(env["CARGO_HOME"], "patched")
-        self.assertEqual(env["RUSTFLAGS"], "rpath" + (" --cfg hirsel_fault_laws" if self.part == "fault" else ""))
+        self.assertEqual(env["RUSTFLAGS"], "rpath")
         self.assertEqual(command[2:6], ["--locked", "--profile", "checked", "-p"])
-        self.assertEqual(test, command[1] == "test")
-        if test:
-            self.assertIn("--no-run", command)
-        package = command[6]
-        if command[1] == "rustc":
-            self.assertEqual(package, "hirsel-core-rt")
-            features = ("contained,standalone" if self.part == "fault" else
-                        "contained,testing,memcheck,charge-observation,record")
-            self.assertEqual(command[-4:], ["--features", features, "--crate-type", "staticlib"])
-            target = "libhirsel_core_rt.a"
-        elif "--lib" in command:
-            target = package
-        else:
-            target = command[8]
+        self.assertTrue(test)
+        self.assertEqual(command[1], "test")
+        self.assertIn("--no-run", command)
+        target = command[6]
         self.commands.append((self.part, target))
         path = self.root / self.part / "checked" / target
         path.parent.mkdir(exist_ok=True)
@@ -303,11 +273,10 @@ class DriverBuildTest(unittest.TestCase):
         compiler = self.root / "hirsel"
         compiler.write_text("compiler")
         compiler.chmod(0o500)
-        for part in ("tools", "fault"):
-            with self.subTest(part=part), patch.object(subprocess, "run") as run:
-                with self.assertRaisesRegex(SystemExit, "pack_host"):
-                    mac_native.driver_cargo_outputs(part, {"HIRSEL_BIN": str(compiler)})
-                run.assert_not_called()
+        with patch.object(subprocess, "run") as run:
+            with self.assertRaisesRegex(SystemExit, "pack_host"):
+                mac_native.driver_cargo_outputs("tools", {"HIRSEL_BIN": str(compiler)})
+            run.assert_not_called()
 
     def test_cold_parts_supply_the_exact_driver_and_native_assembly_inputs(self):
         @contextmanager
@@ -316,7 +285,7 @@ class DriverBuildTest(unittest.TestCase):
                    "HIRSEL_BIN": str(self.root / "hirsel"), "CARGO_TARGET_DIR": str(self.root / self.part)}
 
         (self.root / "libexec/hirsel").mkdir(parents=True)
-        for name in ("hirsel", "libexec/hirsel/pack_host", "libexec/hirsel/hirsel-fault-laws", "libexec/hirsel/store_retain"):
+        for name in ("hirsel", "libexec/hirsel/pack_host", "libexec/hirsel/store_retain"):
             (self.root / name).write_text(name)
             (self.root / name).chmod(0o500)
         (self.root / "toolchain").mkdir()
@@ -343,17 +312,13 @@ class DriverBuildTest(unittest.TestCase):
               patch.object(mac_native, "staged_cargo_fixtures", staged),
               patch.object(mac_native, "cargo_executable", self.cargo),
               patch.object(subprocess, "run", execute)):
-            for part in ("unit", "tools", "fault"):
+            for part in ("unit", "tools"):
                 self.part = part
                 (self.root / part).mkdir()
                 path = self.parts / f"mac-driver-part-3-{part}"
                 with patch.object(sys, "argv", ["mac_native", "build-driver-part", str(path), "--part", part]):
                     self.assertEqual(mac_native.main(), 0)
-        expected = {
-            "unit": {"launcher": "hirsel-cli-launcher"},
-            "tools": {"scripted_record": "libhirsel_core_rt.a"},
-            "fault": {"fault-runtime.a": "libhirsel_core_rt.a"},
-        }
+        expected = {"unit": {"launcher": "hirsel-cli-launcher"}}
         self.assertCountEqual(self.commands, [(part, target) for part, files in expected.items()
                                               for target in files.values()])
         inputs = self.root / "inputs"
@@ -375,66 +340,44 @@ class DriverBuildTest(unittest.TestCase):
             (self.root / name).write_text("assembly host file")
         staged = []
 
-        def install(compiler, _inputs, destination, _env, _pack_host, **_kwargs):
+        def install(compiler, _inputs, destination, runtime, kit, _env, _pack_host):
             # The compiler outside its Cargo profile resolves the engine and its tools beside it.
-            staged.append((destination.name, {name: (compiler.parent / name).read_text() for name in llvm}))
+            staged.append((destination.name, runtime, kit,
+                           {name: (compiler.parent / name).read_text() for name in llvm}))
             (destination / "libexec/hirsel").mkdir(parents=True)
-
-        seeded = []
-
-        def seed(compiler, cache, env, *, dedicated=False):
-            seeded.append((compiler, cache, env["HIRSEL_CORE_RT_ARCHIVE"], dedicated))
-            (cache / "hirsel/store").mkdir(parents=True)
-            (cache / "hirsel/store/FORMAT").write_text(compiler.name)
 
         argv = ["mac_native", "build-driver", str(self.bundle), str(inputs), "--parts", str(self.parts)]
         with (patch.object(sys, "argv", argv), patch.object(subprocess, "run", assemble),
               patch.object(mac_native, "place_test_install", side_effect=install) as install,
-              patch.object(mac_native, "seed_dev_cache", side_effect=seed),
               redirect_stdout(StringIO())):
             self.assertEqual(mac_native.main(), 0)
-        # Every shard reads one dev cache per compiler, each built against its own runtime.
-        self.assertCountEqual(seeded, [
-            (self.bundle / "compiler", self.bundle / "dev-cache",
-             str(inputs / "hirsel-core-rt-archives.a"), False),
-            (self.bundle / "fault-compiler", self.bundle / "fault-dev-cache",
-             str(self.bundle / "fault-runtime.a"), True),
-        ])
-        self.assertEqual(staged, [
-            ("place-install", {name: f"pinned {name}" for name in llvm}),
-            ("fault-install", {name: f"pinned {name}" for name in llvm}),
-        ])
+        # The installation links the pure-Hirsel Darwin runtime the runtimes part exported.
+        self.assertEqual(staged, [("place-install", inputs / "libhirsel_rt_darwin_arm64.a", inputs / "kit",
+                                   {name: f"pinned {name}" for name in llvm})])
         self.assertEqual((self.bundle / "store-retain").read_text(), "libexec/hirsel/store_retain")
-        self.assertEqual(install.call_args_list[0].args[0], self.bundle / "compiler")
-        self.assertEqual(install.call_args_list[0].args[-1], self.bundle / "pack_host")
-        self.assertEqual(install.call_args_list[1].args[0], self.bundle / "fault-compiler")
-        self.assertEqual(install.call_args_list[1].args[3]["HIRSEL_CORE_RT_ARCHIVE"], str(self.bundle / "fault-runtime.a"))
-        self.assertEqual(install.call_args_list[1].args[-1], self.bundle / "pack_host")
+        self.assertEqual(install.call_args.args[0], self.bundle / "compiler")
+        self.assertEqual(install.call_args.args[-1], self.bundle / "pack_host")
         self.assertCountEqual(helpers, [("platform_main", "platform-host"), ("supervisor", "supervisor"),
                                         ("store_desk", "store_desk"), ("local_bucket", "local_bucket"),
                                         ("fleet_control", "fleet_control"), ("fleet_janitor", "fleet_janitor")])
         files = {name: f"{part} {target}" for part, outputs in expected.items() for name, target in outputs.items()}
         files.update({"toolchain/launcher-shell": "shell", "compiler": "hirsel", "pack_host": "libexec/hirsel/pack_host",
-                      "fault-compiler": "libexec/hirsel/hirsel-fault-laws", "store-retain": "libexec/hirsel/store_retain"})
+                      "store-retain": "libexec/hirsel/store_retain"})
         files.update({name: f"pinned {name}" for name in llvm})
         for name, folder in (("platform_main", "platform-host"), ("supervisor", "supervisor"),
                              ("store_desk", "store_desk"), ("local_bucket", "local_bucket"),
                              ("fleet_control", "fleet_control"), ("fleet_janitor", "fleet_janitor")):
             files[f"{folder}/{folder}"] = f"helper {name}"
-        for prefix in ("place-install", "fault-install"):
-            for helper in mac_native.INSTALL_HELPERS:
-                files[f"{prefix}/libexec/hirsel/{helper}"] = f"helper {helper}"
-        files["dev-cache/hirsel/store/FORMAT"] = "compiler"
-        files["fault-dev-cache/hirsel/store/FORMAT"] = "fault-compiler"
+        for helper in mac_native.INSTALL_HELPERS:
+            files[f"place-install/libexec/hirsel/{helper}"] = f"helper {helper}"
         self.assertEqual({str(p.relative_to(self.bundle)): p.read_text()
                           for p in self.bundle.rglob("*") if p.is_file()}, files)
         for name in files:
             if name.startswith(("platform-host/", "supervisor/", "store_desk/", "local_bucket/",
-                                "fleet_control/", "fleet_janitor/", "place-install/", "fault-install/",
-                                "dev-cache/", "fault-dev-cache/")):
+                                "fleet_control/", "fleet_janitor/", "place-install/")):
                 continue
             self.assertEqual(os.access(self.bundle / name, os.X_OK),
-                             name not in ("toolchain/launcher-shell", "fault-runtime.a", "scripted_record", "lib/libLLVM.23.1.dylib"))
+                             name not in ("toolchain/launcher-shell", "lib/libLLVM.23.1.dylib"))
 
     def test_stale_mixed_or_damaged_parts_fail_before_assembly(self):
         for part, files in mac_native.DRIVER_PARTS.items():
@@ -452,7 +395,7 @@ class DriverBuildTest(unittest.TestCase):
                 mac_native.build_driver(self.bundle, self.root / "inputs", self.parts)
             self.assertFalse(self.bundle.exists())
 
-        for field, value in (("source", "0" * 40), ("part", "fault")):
+        for field, value in (("source", "0" * 40), ("part", "unit")):
             manifest.write_text(json.dumps(original | {field: value}))
             refused("Invalid Mac driver manifest: tools")
         manifest.write_text(json.dumps(original))
@@ -464,80 +407,7 @@ class DriverBuildTest(unittest.TestCase):
         refused("Unexpected Mac driver build parts")
 
 
-def _fake_llvm_sdk(root):
-    llvm, sdk = root / "llvm", root / "MacOSX.sdk"
-    clang = llvm / "bin/clang"
-    clang.parent.mkdir(parents=True)
-    clang.touch()
-    sdk.mkdir()
-    return llvm, clang, sdk
-
-
 class FastMacTest(unittest.TestCase):
-    def test_build_uses_only_cli_and_asan_runtime_harnesses(self):
-        with tempfile.TemporaryDirectory() as scratch:
-            root = Path(scratch)
-            llvm, clang, sdk = _fake_llvm_sdk(root)
-
-            @contextmanager
-            def fake_cargo_home(env=None):
-                yield dict(os.environ if env is None else env, CARGO_HOME="/tmp/patched-cargo",
-                           LLVM_SYS_231_PREFIX=str(llvm), SDKROOT=str(sdk),
-                           CC="/usr/bin/clang", CC_aarch64_apple_darwin="/usr/bin/clang")
-
-            @contextmanager
-            def fake_fixtures(*_args, **_kwargs):
-                yield {}
-
-            with (patch.object(mac_native, "patched_cargo_home", side_effect=fake_cargo_home),
-                  patch.object(mac_native, "staged_cargo_fixtures", side_effect=fake_fixtures),
-                  patch.object(mac_native, "cargo_executable", side_effect=["launcher", "runtime"]) as cargo):
-                manifest = root / "native-tests.json"
-                mac_native.build(manifest, mac_native.FAST_SUITES)
-            self.assertEqual(json.loads(manifest.read_text()),
-                             {"hirsel-cli-launcher": "launcher", "hirsel-core-rt": "runtime"})
-            launcher, runtime = cargo.call_args_list
-            self.assertEqual(launcher.args[0],
-                             ["cargo", "test", "--locked", "--no-run", "-p", "hirsel-cli-launcher", "--lib"])
-            self.assertEqual(launcher.args[1]["CARGO_HOME"], "/tmp/patched-cargo")
-            self.assertNotIn("-Zsanitizer=address", launcher.args[1].get("RUSTFLAGS", ""))
-            self.assertNotIn("-fsanitize=address", launcher.args[1].get("CFLAGS_aarch64_apple_darwin", ""))
-            self.assertEqual(runtime.args[0], ["cargo", "test", "--locked", "--no-run", "-p",
-                                               "hirsel-core-rt", "--lib", "--features", "record",
-                                               "--target=aarch64-apple-darwin"])
-            self.assertEqual(runtime.args[1]["CARGO_HOME"], "/tmp/patched-cargo")
-            self.assertIn("-Zsanitizer=address", runtime.args[1]["RUSTFLAGS"])
-            self.assertEqual(runtime.args[1]["CC"], str(clang.absolute()))
-            self.assertEqual(runtime.args[1]["CC_aarch64_apple_darwin"], str(clang.absolute()))
-            self.assertEqual(runtime.args[1]["SDKROOT"], str(sdk))
-            self.assertIn(f"-isysroot {sdk} -arch arm64 -fsanitize=address",
-                          runtime.args[1]["CFLAGS_aarch64_apple_darwin"])
-
-    def test_asan_cc_env_uses_pinned_llvm_clang_and_fails_closed_when_missing(self):
-        with tempfile.TemporaryDirectory() as scratch:
-            root = Path(scratch)
-            pinned, clang, _ = _fake_llvm_sdk(root)
-            with (patch.object(mac_native, "PINNED_LLVM_PREFIX", pinned),
-                  patch.object(mac_native.subprocess, "check_output", return_value="/SDK/MacOSX.sdk\n") as xcrun):
-                cc_env = mac_native.asan_cc_env({"CC": "/usr/bin/clang", "CFLAGS_aarch64_apple_darwin": "-O1"})
-            xcrun.assert_called_once_with(["xcrun", "--sdk", "macosx", "--show-sdk-path"], text=True)
-            self.assertEqual(cc_env["LLVM_SYS_231_PREFIX"], str(pinned.absolute()))
-            self.assertEqual(cc_env["CC"], str(clang.absolute()))
-            self.assertEqual(cc_env["CC_aarch64_apple_darwin"], str(clang.absolute()))
-            self.assertEqual(cc_env["SDKROOT"], "/SDK/MacOSX.sdk")
-            self.assertEqual(cc_env["CFLAGS_aarch64_apple_darwin"],
-                             "-O1 -isysroot /SDK/MacOSX.sdk -arch arm64 -fsanitize=address")
-            with self.assertRaisesRegex(SystemExit, "Missing pinned LLVM clang"):
-                mac_native.asan_cc_env({"LLVM_SYS_231_PREFIX": str(root / "missing-llvm"), "SDKROOT": "/SDK"})
-            with (patch.object(mac_native, "PINNED_LLVM_PREFIX", pinned),
-                  patch.object(mac_native.subprocess, "check_output", side_effect=FileNotFoundError("xcrun"))):
-                with self.assertRaisesRegex(SystemExit, "Unable to locate macOS SDK"):
-                    mac_native.asan_cc_env({})
-            with (patch.object(mac_native, "PINNED_LLVM_PREFIX", pinned),
-                  patch.object(mac_native.subprocess, "check_output", return_value="   \n")):
-                with self.assertRaisesRegex(SystemExit, "empty macOS SDK path"):
-                    mac_native.asan_cc_env({})
-
     def test_patched_cargo_home_extracts_and_patches_wasmtime_without_touching_base(self):
         with tempfile.TemporaryDirectory() as scratch:
             root = Path(scratch)
@@ -601,7 +471,7 @@ print(f"test result: ok. {count} passed; 0 failed; 0 ignored; 0 measured; 1 filt
 ''')
             harness.chmod(0o755)
             manifest = root / "native-tests.json"
-            manifest.write_text(json.dumps({"hirsel-cli-launcher": str(harness), "hirsel-core-rt": str(harness)}))
+            manifest.write_text(json.dumps({"hirsel-cli-launcher": str(harness)}))
             trace, output = root / "trace", root / "output"
             absent = "launcher::supervision_laws::slow_exec_does_not_block_unrelated_start"
             clean_env = {k: v for k, v in os.environ.items() if k != "HIRSEL_TEST_SUPERVISOR"}
@@ -612,13 +482,6 @@ print(f"test result: ok. {count} passed; 0 failed; 0 ignored; 0 measured; 1 filt
             self.assertCountEqual(trace.read_text().splitlines(), (
                 "launcher::supervision_laws::old_readiness_batch_cannot_fire_a_replacement_watch",
                 absent,
-                "host::tls::tests::platform::system_trust_laws",
-                "provider_tests::exec_group_identity_and_early_exit_schedules",
-                "provider_tests::exec_release_and_signal_under_transport_backpressure",
-                "provider_tests::exec_helper_releases_groups_on_caller_death",
-                "provider_tests::exec_provider_tests::exec_provider_runs_in_place_and_uses_directional_pipes",
-                "provider_tests::paths_cannot_escape_grants_and_tree_drop_never_follows_links",
-                "host::entry::startup_host_tests::sealed_grant_enters_only_with_its_pipe_right",
             ))
             self.assertEqual(json.loads(output.read_text().removeprefix("failures=")),
                              ["slow_exec_does_not_block_unrelated_start"])
@@ -637,8 +500,7 @@ print("test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1 filtered ou
 ''')
             harness.chmod(0o755)
             manifest = root / "native-tests.json"
-            manifest.write_text(json.dumps({"hirsel-cli-launcher": str(harness), "hirsel-core-rt": str(harness),
-                                            "hirsel-guard": str(harness)}))
+            manifest.write_text(json.dumps({"hirsel-cli-launcher": str(harness), "hirsel-guard": str(harness)}))
             log, output = root / "supervisor.log", root / "output"
             base_env = {k: v for k, v in os.environ.items() if k != "HIRSEL_TEST_SUPERVISOR"}
             base_env.update(GITHUB_OUTPUT=str(output), SUPERVISOR_LOG=str(log))
@@ -664,7 +526,6 @@ print("test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1 filtered ou
             recorded = dict(line.split("=", 1) for line in log.read_text().splitlines())
             for case in mac_native.FAST_SUITES["hirsel-cli-launcher"][1]:
                 self.assertEqual(recorded[case], str(custom_sup.resolve()))
-            self.assertEqual(recorded["host::tls::tests::platform::system_trust_laws"], "")
             log.unlink()
             with patch.dict(os.environ, base_env, clear=True), redirect_stdout(StringIO()):
                 self.assertFalse(mac_native.run(manifest, {"hirsel-guard": mac_native.SUITES["hirsel-guard"]}))
@@ -678,7 +539,6 @@ print("test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1 filtered ou
             (root / "buck-out/kit").mkdir(parents=True)
             (root / "buck-out/place-packages").mkdir(parents=True)
             (root / "buck-out/hirsel").touch()
-            (root / "buck-out/libhirsel_core_rt.a").touch()
             (root / "buck-out/place-packages/analytics-1.hpkg").write_text("pkg")
             dest, calls, helper_builds = root / "exported-supervisor", [], []
 
@@ -698,16 +558,25 @@ print("test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1 filtered ou
                     image.write_bytes(macho)
 
             buck_map = {
-                mac_native.MAC_COMPILER: "buck-out/hirsel", mac_native.MAC_RUNTIME: "buck-out/libhirsel_core_rt.a",
+                mac_native.MAC_COMPILER: "buck-out/hirsel",
                 mac_native.LINK_KIT: "buck-out/kit", mac_native.PLACE_PACKAGES: "buck-out/place-packages",
             }
+            runtimes = []
+
+            def fake_runtime(compiler, destination):
+                runtimes.append(compiler)
+                return destination
+
             with (patch.object(mac_native, "ROOT", root),
+                  patch.object(mac_native, "darwin_runtime", side_effect=fake_runtime),
                   patch.object(mac_native, "buck_outputs", return_value=buck_map) as buck,
                   patch.object(mac_native.subprocess, "run", side_effect=fake_run),
                   patch.dict(sys.modules, {"toolchain_programs": type("M", (), {"Helpers": FakeHelpers})})):
                 image = mac_native.export_supervisor(dest)
-            buck.assert_called_once_with(
-                mac_native.MAC_COMPILER, mac_native.MAC_RUNTIME, mac_native.LINK_KIT, mac_native.PLACE_PACKAGES)
+            buck.assert_called_once_with(mac_native.MAC_COMPILER, mac_native.LINK_KIT, mac_native.PLACE_PACKAGES)
+            self.assertEqual(runtimes, [(root / "buck-out/hirsel").resolve()])
+            runtime = calls[0][calls[0].index("--runtime") + 1]
+            self.assertEqual(runtime.name, mac_native.DARWIN_RUNTIME)
             self.assertEqual(image, dest / "supervisor")
             self.assertTrue(os.access(image, os.X_OK))
             self.assertEqual(calls[0][1:3], ["core-product", "--install"])

@@ -17,7 +17,6 @@ ROUTES = {
     "images": {"plan", "cross", "mac"},
     "host-laws": {"plan", "mac"},
     "apfs-cycle": {"plan", "cross", "mac"},
-    "packed-places": {"plan", "mac_driver_inputs", "mac_driver_parts", "mac_driver_build", "packed_places"},
     "driver": {"plan", "mac_driver_inputs", "mac_driver_parts", "mac_driver_build", "mac_driver"},
 }
 COMMON = {"platform", "hygiene"}
@@ -29,7 +28,6 @@ ROUTE_STEPS = {
     "images": COMMON | IMAGES,
     "host-laws": COMMON | HOST_LAWS,
     "apfs-cycle": COMMON | APFS,
-    "packed-places": set(),
     "driver": set(),
     "release": COMMON | IMAGES | HOST_LAWS,
 }
@@ -49,8 +47,6 @@ def run_state(scope="fast", *, release_cut=False, control="none", public=True):
         jobs["mac"]["outputs"] = dict.fromkeys(step_names, "success")
     if "mac_driver_build" in required:
         jobs["mac_driver_build"]["outputs"] = {"swift": "success", "sha256": "c" * 64}
-    if "packed_places" in required:
-        jobs["packed_places"]["outputs"] = {"tests": "success"}
     return jobs
 
 
@@ -127,7 +123,7 @@ class AggregateTest(unittest.TestCase):
             if job in ("mac_driver", "mac_compute"):
                 self.assertIn("DRIVER_SHA256: ${{ needs.mac_driver_build.outputs.sha256 }}", block)
                 self.assertLess(block.index('test "${digest%% *}" = "$DRIVER_SHA256"'), block.index("tar -xf"))
-        self.assertIn("part: [unit, tools, fault]", workflow)
+        self.assertIn("part: [unit, tools]", workflow)
         self.assertIn("shard: [0, 1, 2, 3, 4, 5, 6, 7]", workflow)
         self.assertIn('core/tools/client_corpus.py --compiler "$RUNNER_TEMP/driver-binaries/compiler"', workflow)
 
@@ -155,11 +151,6 @@ class AggregateTest(unittest.TestCase):
         jobs["mac_driver"]["result"] = "success"
         failures, _ = aggregate(jobs)
         self.assertEqual(set(failures), {"mac-mac_driver"})
-
-    def test_packed_places_requires_measurement_step(self):
-        jobs = run_state("packed-places")
-        jobs["packed_places"]["outputs"]["tests"] = "skipped"
-        self.assertEqual(set(aggregate(jobs, scope="packed-places")[0]), {"mac-packed_places"})
 
     def test_mac_step_failures_report_named_cases(self):
         jobs = run_state()

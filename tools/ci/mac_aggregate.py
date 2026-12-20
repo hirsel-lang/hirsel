@@ -12,7 +12,6 @@ SCOPES = {
     "images": ("mac",),
     "host-laws": ("mac",),
     "apfs-cycle": ("mac",),
-    "packed-places": ("packed_places",),
     "driver": ("mac_driver",),
 }
 RELEASE = ("mac", "mac_driver", "mac_compute", "ios_simulator", "nightly_native")
@@ -195,8 +194,6 @@ def aggregate(jobs, *, scope="fast", release_cut=False, control="none", public=T
                 expected = {f"{shard}.sha": source_commit for shard in range(8)}
                 if not source_commit or driver_receipts != expected:
                     failures["mac-mac_driver"] = "The eight driver test shards lack exact-source pass receipts."
-            if job == "packed_places" and outputs.get("tests") != "success":
-                failures["mac-packed_places"] = "Packed Places measurements lack a successful outcome."
         elif result == "skipped" and reason:
             detail = f"skipped · {reason}"
         else:

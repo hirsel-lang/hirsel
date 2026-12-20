@@ -18,6 +18,7 @@ import tempfile
 
 CONTAINED = "contained_simd_and_trap"
 ARCHIVE = "libhirsel_core_rt.a"
+RUNTIME = "root//:hirsel-core-rt-archives[aarch64-apple-darwin]"
 PARTS = {"contained": {CONTAINED: 1}}
 
 
@@ -96,7 +97,7 @@ def export_inputs(images_only):
     else:
         import mac_native
 
-        targets = [mac_native.MAC_COMPILER, mac_native.MAC_RUNTIME, mac_native.LINK_KIT]
+        targets = [mac_native.MAC_COMPILER, RUNTIME, mac_native.LINK_KIT]
         if not images_only:
             targets.append("root//:core-scripted-runtime-archives[aarch64-apple-darwin]")
         built = mac_native.buck_outputs(*targets)

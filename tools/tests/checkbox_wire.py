@@ -51,10 +51,8 @@ def main():
     parser.add_argument("--node", type=Path, required=True)
     parser.add_argument("--runtime", type=Path, default=os.environ.get("HIRSEL_CORE_RT_ARCHIVE"))
     args = parser.parse_args()
-    if args.runtime is None:
-        parser.error("pass --runtime or set HIRSEL_CORE_RT_ARCHIVE")
     compiler = args.compiler.resolve()
-    flags = ("--runtime", args.runtime.resolve())
+    flags = ("--runtime", args.runtime.resolve()) if args.runtime else ()
     os.environ["PATH"] = f"{args.node.resolve().parent}{os.pathsep}{os.environ['PATH']}"
     scratch = Path(os.environ.get("TMPDIR", "/tmp"))
     failures = []
