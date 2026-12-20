@@ -263,12 +263,8 @@ def stage_seed_cli(archive: Path, pin: dict, variable: str, *, scratch: Path, ro
             path = helpers / name
             if not path.is_file() or not os.access(path, os.X_OK):
                 raise Refused(f"{variable} archive lacks executable toolchain/libexec/hirsel/{name}")
-        tasks = launcher = None
-        if (sys.platform, os.uname().machine) == ("linux", "x86_64"):
-            tasks = (seed.parent / "toolchain/tasks-shell").read_bytes()
-            launcher = (seed.parent / "toolchain/launcher-shell").read_bytes()
         try:
-            cache.stage_shell_kit(destination, root=root, tasks_shell=tasks, launcher_shell=launcher, seed=seed)
+            cache.stage_shell_kit(destination, root=root, seed=seed)
         except Refused:
             shutil.rmtree(destination, ignore_errors=True)
             raise
