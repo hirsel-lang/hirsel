@@ -866,7 +866,7 @@ object cannot link into a simulator archive or vice versa.
 ## EMB-9: Qualification
 
 The [Mac workflow](../../.github/workflows/mac-ci.yml) owns the simulator and macOS gates.
-It plans them only for a release cut (`tools/ci/mac_aggregate.py`).
+It plans them only for a release cut (`tools/ci/mac_aggregate`).
 [Embedding verification](../../tools/tests/embed/VERIFICATION.md) lists their oracles and
 the signed-device qualification criteria. The simulator probe packages link a gate-only
 runtime archive (Cargo feature `embed-gate`) that adds Pipe controls: a one-shot pause

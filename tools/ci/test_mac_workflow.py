@@ -315,7 +315,7 @@ class MacCiWorkflowTest(unittest.TestCase):
             "release_cut:",
             "source_commit:",
             "permissions:\n  contents: read",
-            "python3 tools/ci/test_mac_aggregate.py",
+            "test tools/ci/mac_aggregate --all --grant Fs",
             "python3 tools/ci/test_mac_native.py",
             "python3 tools/ci/test_mac_cargo_fixtures.py",
             "python3 tools/ci/test_mac_workflow.py",

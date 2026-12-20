@@ -1,0 +1,577 @@
+// Mac CI strictness: which jobs a dispatch plans, and which missing, failed or unjustified
+// skipped jobs turn the aggregate red.
+
+/// The jobs of a workflow's `jobs:` mapping: display labels and `needs`, in file order.
+pub type Workflow {
+    labels: Map[String, String],
+    needs: Map[String, List[String]]
+}
+
+/// One job's entry in `toJSON(needs)`.
+pub type Job {
+    result: String,
+    outputs: Map[String, String]
+}
+
+pub type Verdict {
+    failures: Map[String, String],
+    rows: List[String]
+}
+
+fn release() -> List[String] {
+    ["mac", "mac_driver", "mac_compute", "ios_simulator", "nightly_native"]
+}
+
+fn steps() -> List[String] {
+    [
+        "platform",
+        "keychain",
+        "build",
+        "laws",
+        "apfs_download",
+        "apfs",
+        "apfs_evidence",
+        "apfs_upload",
+        "hygiene",
+    ]
+}
+
+fn step_label(step: String) -> String {
+    match step {
+        "platform" => "Host platform assertion",
+        "keychain" => "Keychain bootstrap",
+        "build" => "Native backend test build",
+        "laws" => "Native backend laws",
+        "apfs_download" => "APFS fixture download",
+        "apfs" => "Native APFS cycle",
+        "apfs_evidence" => "APFS receipt validation",
+        "apfs_upload" => "APFS evidence upload",
+        _ => "Mac hygiene",
+    }
+}
+
+fn roots(scope: String) -> Option[List[String]] {
+    match scope {
+        "fast" | "host-laws" | "apfs-cycle" => Some(["mac"]),
+        "driver" => Some(["mac_driver"]),
+        _ => None,
+    }
+}
+
+fn own(s: String) -> String {
+    string.from(s)
+}
+
+fn is_quote(b: u8) -> bool {
+    b == b'\'' || b == b'"'
+}
+
+/// s trimmed of whitespace and then of any surrounding quote characters (Python strip("'\"")).
+fn unquote(s: String) -> String {
+    let t = own(string.trim(s))
+    let raw = string.as_bytes(t)
+    let mut lo = 0u64
+    let mut hi = list.len(raw)
+    while lo < hi && is_quote(raw[lo]) {
+        lo += 1
+    }
+    while hi > lo && is_quote(raw[hi - 1]) {
+        hi -= 1
+    }
+    own(string.slice(t, lo, hi))
+}
+
+fn trim_end(s: String) -> String {
+    let raw = string.as_bytes(s)
+    let mut hi = list.len(raw)
+    while hi > 0 && (raw[hi - 1] == b' ' || raw[hi - 1] == b'\t' || raw[hi - 1] == b'\r') {
+        hi -= 1
+    }
+    own(string.slice(s, 0, hi))
+}
+
+fn after_colon(raw: String) -> String {
+    match string.split_once(raw, ":") {
+        Some((_, rest)) => own(string.trim(rest)),
+        None => "",
+    }
+}
+
+/// A job label without a trailing matrix suffix such as ` (${{ matrix.part }})`.
+fn label_of(raw: String) -> String {
+    let label = unquote(after_colon(raw))
+    if !string.ends_with(label, "}})") {
+        return label
+    }
+    match string.find(label, 0, "(${{") {
+        Some(at) => trim_end(own(string.slice(label, 0, at))),
+        None => label,
+    }
+}
+
+fn needs_of(rest: String) -> List[String] {
+    let mut out: List[String] = list.new()
+    if string.starts_with(rest, "[") && string.ends_with(rest, "]") {
+        let inner = own(string.slice(rest, 1, string.byte_len(rest) - 1))
+        let mut at = 0u64
+        while let Some((item, next)) = string.next_split(inner, at, ",") {
+            if !string.is_empty(string.trim(item)) {
+                list.push(mut out, unquote(item))
+            }
+            at = next
+        }
+    } else {
+        list.push(mut out, unquote(rest))
+    }
+    take out
+}
+
+/// Reads job labels and needs from the workflow's top-level `jobs:` mapping, line by line.
+pub fn workflow(text: String) -> Workflow {
+    let mut labels: Map[String, String] = map.new()
+    let mut needs: Map[String, List[String]] = map.new()
+    let mut in_jobs = false
+    let mut current: Option[String] = None
+    let mut listing = false
+    let mut at = 0u64
+    while let Some((piece, next)) = string.next_line(text, at) {
+        at = next
+        let raw = own(piece)
+        let line = trim_end(raw)
+        if string.is_empty(line) || string.starts_with(string.trim(line), "#") {
+            continue
+        }
+        if !string.starts_with(raw, " ") {
+            in_jobs = line == "jobs:"
+            current = None
+            listing = false
+            continue
+        }
+        if !in_jobs {
+            continue
+        }
+        if string.starts_with(raw, "  ")
+            && !string.starts_with(raw, "   ")
+            && string.ends_with(line, ":") {
+            let name = own(string.trim(string.slice(line, 0, string.byte_len(line) - 1)))
+            map.put(mut labels, clone(name), clone(name))
+            map.put(mut needs, clone(name), list.new())
+            current = Some(take name)
+            listing = false
+            continue
+        }
+        let Some(job) = clone(current) else {
+            continue
+        }
+        if listing {
+            if let Some(item) = string.strip_prefix(raw, "      - ") {
+                let mut deps: List[String] = match map.get(needs, job) {
+                    Some(v) => clone(v),
+                    None => list.new(),
+                }
+                list.push(mut deps, unquote(item))
+                map.put(mut needs, clone(job), take deps)
+                continue
+            }
+            listing = false
+        }
+        if string.starts_with(raw, "    name:") {
+            map.put(mut labels, clone(job), label_of(raw))
+        } else if string.starts_with(raw, "    needs:") {
+            let rest = after_colon(raw)
+            if string.is_empty(rest) {
+                listing = true
+            } else {
+                map.put(mut needs, clone(job), needs_of(rest))
+            }
+        }
+    }
+    Workflow(labels: take labels, needs: take needs)
+}
+
+fn quoted_list(parts: List[String]) -> String {
+    let mut out = "["
+    let mut first = true
+    for p in parts {
+        if !first {
+            string.push(mut out, ", ")
+        }
+        first = false
+        string.push(mut out, "\"\(p)\"")
+    }
+    string.push(mut out, "]")
+    take out
+}
+
+/// The GitHub step outputs of the plan job for one dispatch.
+pub fn plan(
+    w: Workflow,
+    scope: String,
+    release_cut: bool,
+    control: String,
+    public: bool,
+) -> Result[Map[String, String], String] {
+    let Some(lane_roots) = roots(scope) else {
+        return Error("unknown Mac CI scope '\(scope)'")
+    }
+    if control != "none" && control != "linux-platform" && control != "unexplained-skip" {
+        return Error("unknown Mac CI control '\(control)'")
+    }
+    if control != "none" && (scope != "fast" || release_cut) {
+        return Error("Mac CI controls require the fast dispatch")
+    }
+    if scope == "apfs-cycle" && !public {
+        return Error("APFS diagnostics require a public repository")
+    }
+    if (release_cut || scope == "driver") && !public {
+        return Error("Mac driver jobs require a public repository")
+    }
+    let scope = if release_cut {
+        "release"
+    } else {
+        clone(scope)
+    }
+    let mut pending: List[String] = if release_cut {
+        release()
+    } else {
+        lane_roots
+    }
+    let mut required: List[String] = ["plan", "aggregate"]
+    while let Some(job) = list.pop(mut pending) {
+        if !list.contains(required, job) {
+            let Some(deps) = map.get(w.needs, job) else {
+                return Error("unknown Mac CI job '\(job)'")
+            }
+            for d in deps {
+                list.push(mut pending, clone(d))
+            }
+            list.push(mut required, take job)
+        }
+    }
+    let native = scope == "fast" || scope == "host-laws" || scope == "release"
+    let apfs = public && (scope == "fast" || scope == "apfs-cycle") && control == "none"
+    let parts: List[String] = if scope == "fast" || scope == "release" {
+        ["native"]
+    } else if apfs {
+        ["apfs"]
+    } else {
+        list.new()
+    }
+    if list.is_empty(parts) {
+        list.retain(
+            mut required,
+            scoped fn(j: String) -> bool {
+                j != "cross"
+            },
+        )
+    }
+    let reason = "The \(scope) plan does not include this job."
+    let mut out: Map[String, String] = map.new()
+    map.put(mut out, "scope", clone(scope))
+    map.put(mut out, "control", clone(control))
+    map.put(mut out, "parts", quoted_list(parts))
+    map.put(
+        mut out,
+        "native",
+        if native {
+            "true"
+        } else {
+            "false"
+        },
+    )
+    map.put(
+        mut out,
+        "apfs",
+        if apfs {
+            "true"
+        } else {
+            "false"
+        },
+    )
+    if scope == "fast" && !public {
+        map.put(mut out, "apfs_reason", "Fast APFS requires a public repository.")
+    }
+    for (job, _) in w.labels {
+        if !list.contains(required, job) {
+            map.put(mut out, "\(job)_reason", clone(reason))
+        }
+    }
+    if control == "linux-platform" {
+        map.put(
+            mut out,
+            "cross_reason",
+            "The platform negative control needs no Linux-built inputs.",
+        )
+    } else if control == "unexplained-skip" {
+        map.put(
+            mut out,
+            "mac_reason",
+            "The aggregate negative control skips the Linux cross build.",
+        )
+    }
+    Ok(take out)
+}
+
+fn get(m: Map[String, String], key: String) -> String {
+    match map.get(m, key) {
+        Some(v) => clone(v),
+        None => "",
+    }
+}
+
+fn strings(raw: String) -> Result[List[String], String] {
+    let mut out: List[String] = list.new()
+    if string.is_empty(raw) {
+        return Ok(take out)
+    }
+    region r {
+        let doc = std.json.parse(r, raw) ?=> |_| "invalid failure list \(raw)"
+        let Some(n) = std.json.array_len(doc) else {
+            return Error("invalid failure list \(raw)")
+        }
+        for i in 0u64 .. n {
+            let Some(item) = std.json.array_get(doc, i) else {
+                return Error("invalid failure list \(raw)")
+            }
+            let Some(s) = std.json.as_text(item) else {
+                return Error("invalid failure list \(raw)")
+            }
+            list.push(mut out, string.from(s))
+        }
+    }
+    Ok(take out)
+}
+
+fn failed_mac_steps(outputs: Map[String, String]) -> Result[Map[String, String], String] {
+    let mut failures: Map[String, String] = map.new()
+    for step in steps() {
+        if get(outputs, step) != "failure" {
+            continue
+        }
+        let cases = strings(get(outputs, "\(step)_failures"))?
+        let label = step_label(step)
+        if list.is_empty(cases) {
+            map.put(mut failures, "mac-\(step)", "\(label) failed.")
+        }
+        for case in cases {
+            map.put(mut failures, "mac-\(case)", "\(label) failed in `\(case)`.")
+        }
+    }
+    Ok(take failures)
+}
+
+fn is_digest(s: String) -> bool {
+    let raw = string.as_bytes(s)
+    if list.len(raw) != 64 {
+        return false
+    }
+    for b in raw {
+        if !((b >= b'0' && b <= b'9') || (b >= b'a' && b <= b'f')) {
+            return false
+        }
+    }
+    true
+}
+
+fn exact_receipts(receipts: Map[String, String], source: String) -> bool {
+    if string.is_empty(source) || map.len(receipts) != 8 {
+        return false
+    }
+    for shard in 0u64 .. 8u64 {
+        let Some(v) = map.get(receipts, "\(shard).sha") else {
+            return false
+        }
+        if v != source {
+            return false
+        }
+    }
+    true
+}
+
+fn joined(parts: List[String]) -> String {
+    let mut out = ""
+    string.join(mut out, parts, ", ")
+    take out
+}
+
+/// The strict verdict over every workflow job: failures by key, and one summary row per job.
+pub fn aggregate(
+    w: Workflow,
+    jobs: Map[String, Job],
+    scope: String,
+    release_cut: bool,
+    control: String,
+    public: bool,
+    receipts: Map[String, String],
+    source: String,
+) -> Result[Verdict, String] {
+    let Some(gate_needs) = map.get(w.needs, "aggregate") else {
+        return Error("mac-ci.yml: missing aggregate job")
+    }
+    if list.is_empty(gate_needs) {
+        return Error("mac-ci.yml: aggregate job has no needs")
+    }
+    let planned = plan(w, scope, release_cut, control, public)?
+    let observed = match map.get(jobs, "plan") {
+        Some(j) => clone(j.outputs),
+        None => map.new(),
+    }
+    let mut failures: Map[String, String] = map.new()
+    let mut rows: List[String] = list.new()
+    let mut omitted: List[String] = list.new()
+    for (job, _) in w.labels {
+        if job != "aggregate" && !list.contains(gate_needs, job) {
+            list.push(mut omitted, clone(job))
+        }
+    }
+    let mut unknown: List[String] = list.new()
+    for job in gate_needs {
+        if job == "aggregate" || option.is_none(map.get(w.labels, job)) {
+            list.push(mut unknown, clone(job))
+        }
+    }
+    if !list.is_empty(omitted) || !list.is_empty(unknown) {
+        let mut parts: List[String] = list.new()
+        if !list.is_empty(omitted) {
+            list.push(mut parts, "omits \(joined(omitted))")
+        }
+        if !list.is_empty(unknown) {
+            list.push(mut parts, "names unknown \(joined(unknown))")
+        }
+        let mut text = ""
+        string.join(mut text, parts, "; ")
+        map.put(mut failures, "mac-workflow-needs", "aggregate.needs \(text).")
+    }
+    let mut drift: List[String] = list.new()
+    for (name, value) in planned {
+        if get(observed, name) != value {
+            list.push(mut drift, clone(name))
+        }
+    }
+    for (name, value) in observed {
+        if option.is_none(map.get(planned, name)) && !string.is_empty(value) {
+            list.push(mut drift, clone(name))
+        }
+    }
+    if !list.is_empty(drift) {
+        list.sort_ordered(mut drift)
+        map.put(mut failures, "mac-plan", "Unexpected plan outputs: \(joined(drift)).")
+    }
+    let mut mac_steps: List[String] = ["platform", "hygiene"]
+    if get(planned, "native") == "true" {
+        for step in ["keychain", "build", "laws"] {
+            list.push(mut mac_steps, clone(step))
+        }
+    }
+    if get(planned, "apfs") == "true" {
+        for step in ["apfs_download", "apfs", "apfs_evidence", "apfs_upload"] {
+            list.push(mut mac_steps, clone(step))
+        }
+    }
+    list.sort_ordered(mut mac_steps)
+    let none: Map[String, String] = map.new()
+    for (job, label) in w.labels {
+        if job == "aggregate" {
+            continue
+        }
+        let (result, outputs) = match map.get(jobs, job) {
+            Some(state) => (clone(state.result), clone(state.outputs)),
+            None => ("missing", clone(none)),
+        }
+        let reason = get(planned, "\(job)_reason")
+        let detail = if result == "success" && !string.is_empty(reason) {
+            let detail = "ran despite planned exclusion · \(reason)"
+            map.put(mut failures, "mac-\(job)", "\(label): \(detail).")
+            detail
+        } else if result == "success" {
+            if job == "mac" {
+                for step in mac_steps {
+                    if get(outputs, step) != "success" {
+                        map.put(
+                            mut failures, "mac-\(step)", "\(step_label(step)) lacks a successful outcome.",
+                        )
+                    }
+                }
+            }
+            if job == "mac_driver_build" {
+                if get(outputs, "swift") != "success" {
+                    map.put(
+                        mut failures,
+                        "mac-swift",
+                        "Swift client qualification lacks a successful outcome.",
+                    )
+                }
+                if !is_digest(get(outputs, "sha256")) {
+                    map.put(
+                        mut failures,
+                        "mac-driver-bundle",
+                        "Missing checked Mac driver bundle digest.",
+                    )
+                }
+            }
+            if job == "mac_driver" && !exact_receipts(receipts, source) {
+                map.put(
+                    mut failures,
+                    "mac-mac_driver",
+                    "The eight driver test shards lack exact-source pass receipts.",
+                )
+            }
+            "passed"
+        } else if result == "skipped" && !string.is_empty(reason) {
+            "skipped · \(reason)"
+        } else {
+            let detail = if result == "skipped" {
+                "unexpected skip"
+            } else {
+                clone(result)
+            }
+            let checks = if job == "mac" {
+                failed_mac_steps(outputs)?
+            } else {
+                map.new()
+            }
+            if map.len(checks) == 0 {
+                map.put(mut failures, "mac-\(job)", "\(label): \(detail).")
+            }
+            for (key, value) in checks {
+                map.put(mut failures, clone(key), clone(value))
+            }
+            detail
+        }
+        list.push(mut rows, "- \(label): \(detail)")
+    }
+    let apfs_reason = get(planned, "apfs_reason")
+    if !string.is_empty(apfs_reason) {
+        list.push(mut rows, "- APFS cycle: skipped · \(apfs_reason)")
+    }
+    list.push(
+        mut rows,
+        "- S8 store crash cuts: Linux only. The provider fixture requires ELF linker wrapping.",
+    )
+    Ok(Verdict(failures: take failures, rows: take rows))
+}
+
+/// Reads `toJSON(needs)`: each job's result and string outputs.
+pub fn needs(raw: String) -> Result[Map[String, Job], String] {
+    let mut out: Map[String, Job] = map.new()
+    region r {
+        let doc = std.json.parse(r, raw) ?=> |_| "invalid needs JSON"
+        let Obj(ms) = doc else {
+            return Error("needs JSON is not an object")
+        }
+        for m in ms {
+            let name = string.from(text.as_string(m.key))
+            let result = std.json.text_field(m.value, "result") ?=> |_| "\(name): missing result"
+            let mut outputs: Map[String, String] = map.new()
+            if let Some(Obj(os)) = std.json.field(m.value, "outputs") {
+                for o in os {
+                    if let Some(v) = std.json.as_text(o.value) {
+                        map.put(mut outputs, string.from(text.as_string(o.key)), string.from(v))
+                    }
+                }
+            }
+            map.put(mut out, take name, Job(result: result, outputs: take outputs))
+        }
+    }
+    Ok(take out)
+}
