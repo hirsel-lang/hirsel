@@ -199,15 +199,15 @@ fn main() -> io::Result<()> {
         // staged tree is the sole std selector. A staged std without its
         // complete inventory fails in source_std.
         let std = sources.join("core/std");
-        let deps: &[&str] = if std.try_exists()? {
+        let staged = std.try_exists()?;
+        if staged {
             packages.push(CheckRequest::source_std(&std)?);
-            if name == "release_manifest" {
-                &["core", "std", "hirsel.ai/source"]
-            } else {
-                &["core", "std"]
-            }
-        } else {
-            &["core"]
+        }
+        let deps: &[&str] = match (staged, name) {
+            (true, "release_manifest") => &["core", "std", "hirsel.ai/source"],
+            (true, _) => &["core", "std"],
+            (false, "diagnostic") => &["core", "hirsel.ai/source"],
+            (false, _) => &["core"],
         };
         let mut files: Vec<(&str, &str)> = vec![(name, name)];
         if name == "release_manifest" {
