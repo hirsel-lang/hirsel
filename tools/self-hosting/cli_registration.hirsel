@@ -21,3 +21,275 @@ fn registration(input: String, path: String) -> Result[List[RegisteredRuntime], 
     }
     Ok(take out)
 }
+
+fn product_options(commands: List[table.Command], request: parse.Request) -> Map[String, String] {
+    let mut options: Map[String, String] = map.new()
+    for given in request.options {
+        if let Some(value) = given.value {
+            let name = view commands[request.command].options[given.option].names[0]
+            map.insert(mut options, clone(name), clone(value))
+        }
+    }
+    take options
+}
+
+fn read_registration(root: Dir) -> Result[String, String] waits {
+    let path = "hirsel-core-toolchain.json"
+    match host.stat(root, path) {
+        Error(NotFound) => return Ok(startup_version_core.new_registration()),
+        Error(_) => return Error("cannot inspect \(path)"),
+        Ok(_) => {},
+    }
+    let raw = self_host.read_regular_bounded(root, path, 16777216)?
+    let Ok(data) = string.from_utf8(take raw) else {
+        return Error(BAD_SCHEMA)
+    }
+    Ok(take data)
+}
+
+fn product_install(
+    d: Dir,
+    t: Dir,
+    root: Dir,
+    target: String,
+    options: Map[String, String],
+    product: String,
+    id: String,
+) -> Result[(), String] waits {
+    let previous = read_registration(root)?
+    let mut fields: List[
+        (String, String, String),
+    ] = [("products", clone(product), "core-packages/\(id)")]
+    let mut slots: List[(String, String, bool, bool, String)] = []
+    let mut archives: List[(String, Bytes)] = []
+    let mut components: Map[String, ()] = map.new()
+    for (
+        flag,
+        observation,
+        record,
+        embed,
+    ) in [
+        ("--runtime", "none", false, false),
+        ("--recording-runtime", "none", true, false),
+        ("--prof-runtime", "prof", false, false),
+        ("--prof-recording-runtime", "prof", true, false),
+        ("--observed-runtime", "observed", false, false),
+        ("--observed-recording-runtime", "observed", true, false),
+        ("--embed-runtime", "none", false, true),
+    ] {
+        let Some(file) = map.get(options, flag) else {
+            continue
+        }
+        let raw = self_host.product_input(d, file, 268435456)?
+        let flavour = startup_version_core.runtime_flavour(raw)?
+        if flavour.0 != observation || flavour.1 != record {
+            return Error("runtime archive does not match \(flag): \(file)")
+        }
+        let Some(binding) = startup_version_core.runtime_component(raw) else {
+            return Error("missing or invalid data_decode seal in \(file)")
+        }
+        let hash = self_host.hex_encode(binding)
+        let archive = "libhirsel_data_decode_component.a"
+        let path = "runtime/\(target)/\(std.sha256.hex(raw))/libhirsel_core_rt.a"
+        let component = "runtime/\(target)/\(hash)/\(archive)"
+        let input = if let Some(prefix) = string.strip_suffix(file, path) {
+            "\(prefix)\(component)"
+        } else if let Some((parent, _)) = string.rsplit_once(file, "/") {
+            "\(parent)/\(archive)"
+        } else {
+            clone(archive)
+        }
+        let decoder = self_host.product_input(d, input, 268435456)?
+        if std.sha256.hex(decoder) != hash { return Error("data_decode archive digest mismatch: \(input)") }
+        if !map.contains(components, component) {
+            map.insert(mut components, clone(component), ())
+            list.push(mut archives, (take component, take decoder))
+        }
+        list.push(mut slots, (clone(target), clone(observation), record, embed, clone(path)))
+        list.push(mut archives, (take path, take raw))
+    }
+    if let Some(helper) = map.get(options, "--exec-helper") {
+        if !map.contains(options, "--embed-runtime") {
+            return Error("--exec-helper requires --embed-runtime")
+        }
+        let image = self_host.product_input(d, helper, 67108864)?
+        let path = "runtime/\(target)/\(std.sha256.hex(image))/hirsel-exec-helper"
+        list.push(mut fields, ("exec_helpers", clone(target), clone(path)))
+        list.push(mut archives, (take path, take image))
+    }
+    let linked = map.contains(options, "--runtime")
+        || (string.contains(target, "apple-ios") && map.contains(options, "--embed-runtime"))
+    if linked != map.contains(options, "--link-kit") {
+        return Error("--link-kit requires --runtime or an iOS --embed-runtime and vice versa")
+    }
+    if linked {
+        list.push(mut fields, ("links", clone(target), "link/\(target).json"))
+    }
+    let updated = startup_version_core.update_registration(previous, fields, slots)?
+    let compiler = match map.get(options, "--consumer-compiler") {
+        Some(file) => clone(file),
+        None => {
+            let path = generation_platform.image() ?=> |_| "cannot locate compiler executable"
+            let Ok(file) = string.from_utf8(take path) else {
+                return Error("invalid compiler path")
+            }
+            take file
+        },
+    }
+    let executable = self_host.product_input(d, compiler, 67108864)?
+    if let Some(kit) = map.get(options, "--link-kit") {
+        self_host.install_link_kit(root, kit, target)?
+    }
+    for (path, data) in archives {
+        let mode = if string.ends_with(path, "hirsel-exec-helper") {
+            320u64
+        } else {
+            256u64
+        }
+        self_host.write_staged_rel(root, path, data, mode)?
+    }
+    self_host.install_companions(t, root)?
+    self_host.write_staged_rel(root, "hirsel", executable, 320)?
+    self_host.atomic_write_rel(root, "hirsel-core-toolchain.json", string.as_bytes(updated))
+}
+
+fn publish_product(
+    d: Dir,
+    t: Dir,
+    launcher: prepared_run.Launcher,
+    standard: bool,
+    options: Map[String, String],
+) -> Result[(String, bool), String] waits {
+    let product = if standard {
+        "std"
+    } else {
+        "core"
+    }
+    for flag in ["--name", "--image", "--metrics"] {
+        if map.contains(options, flag) {
+            return Error("unsupported product option \(flag)")
+        }
+    }
+    if map.contains(options, "--install") && map.contains(options, "--store") {
+        return Error("--install and --store select different product locations")
+    }
+    let target = match map.get(options, "--target") {
+        Some(value) => clone(value),
+        None => generation_platform.host_target(),
+    }
+    let mut supported = false
+    for row in startup_version_core.source_targets() {
+        if row.triple == target && row.os != "Freestanding" {
+            supported = true
+        }
+    }
+    if !supported {
+        return Error("unsupported product target \(target)")
+    }
+    let (shell, descriptor) = prepared_run.load_shell(t) ?=> |_| "untrusted target shell"
+    let capture = driver.standard(t, standard) ?=> |why| clone(why.err)
+    let mut identity = string.into_bytes("hirsel.direct.\(product).v1")
+    list.append(mut identity, prepared_run.compiler_digest(launcher))
+    list.append(mut identity, descriptor)
+    list.append(mut identity, string.as_bytes(std.sha256.hex(shell)))
+    list.append(mut identity, string.as_bytes(std.sha256.hex(capture)))
+    if let Some(llvm) = map.get(options, "--consumer-llvm") {
+        let engine = self_host.product_input(d, llvm, 536870912)?
+        list.append(mut identity, string.as_bytes(std.sha256.hex(engine)))
+    }
+    let id = std.sha256.hex(identity)
+    let mut install: Option[Dir] = None
+    let store = if let Some(prefix) = map.get(options, "--install") {
+        let root = self_host.ensure_dir_all(d, self_host.product_output(d, prefix)?)?
+        install = Some(root)
+        self_host.ensure_dir_all(root, "core-packages")?
+    } else {
+        for flag in [
+            "--runtime",
+            "--recording-runtime",
+            "--prof-runtime",
+            "--prof-recording-runtime",
+            "--observed-runtime",
+            "--observed-recording-runtime",
+            "--embed-runtime",
+            "--exec-helper",
+            "--link-kit",
+            "--consumer-compiler",
+        ] {
+            if map.contains(options, flag) {
+                return Error("\(flag) requires --install")
+            }
+        }
+        if let Some(path) = map.get(options, "--store") {
+            self_host.ensure_dir_all(d, self_host.product_output(d, path)?)?
+        } else {
+            prepared_run.default_store_dir() ?=> |_| "cannot open product store"
+        }
+    }
+    let dir = self_host.ensure_dir_all(store, id)?
+    let mut rebuilt = self_host.product_file(
+        dir,
+        "compiler",
+        prepared_run.compiler_digest(launcher),
+    )?
+    if standard {
+        let std_dir = self_host.ensure_dir_all(dir, "release-std/\(target)")?
+        if self_host.product_file(std_dir, "std@1.capture", capture)? {
+            rebuilt = true
+        }
+        if self_host.product_file(
+            std_dir,
+            "std@1.sha256",
+            string.as_bytes(std.sha256.hex(capture)),
+        )? {
+            rebuilt = true
+        }
+    }
+    if self_host.product_file(dir, "shell", shell)? {
+        rebuilt = true
+    }
+    if self_host.product_file(
+        dir,
+        "descriptor",
+        string.as_bytes(self_host.hex_encode(descriptor)),
+    )? {
+        rebuilt = true
+    }
+    if let Some(root) = install {
+        let lock = self_host.acquire_lock(root, "core-packages/.install.lock", true)?
+        let result = product_install(d, t, root, target, options, product, id)
+        self_host.release_lock(take lock)
+        result?
+    }
+    Ok((take id, rebuilt))
+}
+
+fn serve_product(
+    d: Dir,
+    t: Dir,
+    launcher: prepared_run.Launcher,
+    commands: List[table.Command],
+    request: parse.Request,
+) -> render.Output waits {
+    let command = view commands[request.command].name
+    let json = parse.has_option(commands, request, "--json")
+    let opts = product_options(commands, request)
+    let (id, rebuilt) = match publish_product(d, t, launcher, command == "std-product", opts) {
+        Ok(take pair) => take pair,
+        Error(
+            why,
+        ) => return compiler_flags_core.invalid_output(command, "execute", json, None, why),
+    }
+    let result = "{\"image\":\"\(id)\",\"rebuilt\":\(rebuilt),\"name\":null,\"index_pages\":0,\"index_rows\":0}"
+    let effect = if rebuilt || map.contains(opts, "--install") {
+        "committed"
+    } else {
+        "none"
+    }
+    let line = if json {
+        "{\"v\":2,\"command\":\"\(command)\",\"contract\":\"execute\",\"exit\":0,\"exit_class\":\"ok\",\"outcome\":{\"kind\":\"Published\",\"effect\":\"\(effect)\"},\"result\":\(result),\"diagnostics\":[],\"error\":null,\"next\":[]}"
+    } else {
+        take result
+    }
+    render.Output(status: 0, out: "\(line)\n", err: "")
+}

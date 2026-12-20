@@ -1172,3 +1172,328 @@ pub fn validate_generation_records(
     }
     Ok(take h_archive)
 }
+
+// Read the symbol index, never member contents. Undefined references in a
+// runtime object cannot identify a recording or profiling archive.
+fn index_word(data: Bytes, at: u64, width: u64, little: bool) -> Option[u64] {
+    if at > list.len(data) || width > list.len(data) - at {
+        return None
+    }
+    let mut n = 0u64
+    for i in 0u64 .. width {
+        let ix = if little {
+            width - 1 - i
+        } else {
+            i
+        }
+        n = (n << 8) | int.widen(data[at + ix])
+    }
+    Some(n)
+}
+
+fn archive_decimal(data: Bytes, first: u64, last: u64) -> Option[u64] {
+    let mut end = last
+    while end > first && data[end - 1] == b' ' {
+        end -= 1
+    }
+    let Ok(value) = int.parse_decimal_span(data, first, end, list.len(data)) else {
+        return None
+    }
+    Some(value)
+}
+
+fn archive_names(data: Bytes) -> Option[(u64, u64, bool)] {
+    let len = list.len(data)
+    if len < 68 || list.slice(data, 0, 8) != b"!<arch>\n" {
+        return None
+    }
+    let mut at = 8u64
+    while len - at >= 60 {
+        if data[at + 58] != b'`' || data[at + 59] != 10 {
+            return None
+        }
+        let size = archive_decimal(data, at + 48, at + 58)?
+        let first = at + 60
+        if size > len - first {
+            return None
+        }
+        let last = first + size
+        let wide = list.slice(data, at, at + 8) == b"/SYM64/ "
+        if wide || list.slice(data, at, at + 2) == b"/ " {
+            let width = if wide { 8u64 } else { 4u64 }
+            let count = index_word(data, first, width, false)?
+            if count >= size / width {
+                return None
+            }
+            return Some((first + (count + 1) * width, last, false))
+        }
+        if list.slice(data, at, at + 3) == b"#1/" {
+            let n = archive_decimal(data, at + 3, at + 16)?
+            if n > size {
+                return None
+            }
+            if n >= 9 && list.slice(data, first, first + 9) == b"__.SYMDEF" {
+                let width = if n >= 12 && list.slice(data, first + 9, first + 12) == b"_64" {
+                    8u64
+                } else {
+                    4u64
+                }
+                let ranlib = first + n
+                let entries = index_word(data, ranlib, width, true)?
+                if entries > last - ranlib || entries % (width * 2) != 0 {
+                    return None
+                }
+                let start = ranlib + entries + 2 * width
+                if start > last {
+                    return None
+                }
+                let length = index_word(data, start - width, width, true)?
+                if length > last - start {
+                    return None
+                }
+                return Some((start, start + length, true))
+            }
+        }
+        if last == len {
+            break
+        }
+        at = last + size % 2
+    }
+    None
+}
+
+// The runtime entry binds the decoder table, object, then companion archive.
+pub fn runtime_component(data: Bytes) -> Option[Bytes] {
+    let len = list.len(data)
+    if len < 68 || list.slice(data, 0, 8) != b"!<arch>\n" { return None }
+    let mut at = 8u64
+    let mut digest: Option[Bytes] = None
+    while len - at >= 60 {
+        if data[at + 58] != b'`' || data[at + 59] != 10 { return None }
+        let size = archive_decimal(data, at + 48, at + 58)?
+        let mut first = at + 60
+        if size > len - first { return None }
+        let last = first + size
+        let mut entry = list.slice(data, at, at + 14) == b"entry.c.pic.o/"
+        if list.slice(data, at, at + 3) == b"#1/" {
+            let n = archive_decimal(data, at + 3, at + 16)?
+            if n > size { return None }
+            entry = n >= 13 && list.slice(data, first, first + 13) == b"entry.c.pic.o"
+            first += n
+        }
+        if entry {
+            for i in first .. last {
+                if data[i] != b'H' || last - i < 8 || list.slice(data, i, i + 8) != b"HDWseal1" { continue }
+                if last - i < 104 || option.is_some(digest) { return None }
+                digest = Some(clone(list.slice(data, i + 72, i + 104)))
+            }
+        }
+        if last == len { break }
+        at = last + size % 2
+    }
+    take digest
+}
+
+pub fn runtime_flavour(data: Bytes) -> Result[(String, bool), String] {
+    let Some((first, last, darwin)) = archive_names(data) else {
+        return Error("invalid runtime archive symbol index")
+    }
+    let mut record = false
+    let mut prof = false
+    let mut observed = false
+    let mut start = first
+    for i in first .. last {
+        if data[i] != 0 {
+            continue
+        }
+        if darwin && start < i && data[start] == b'_' {
+            start += 1
+        }
+        let name = list.slice(data, start, i)
+        if name == b"hirsel_core_os_run_recording" {
+            record = true
+        }
+        if name == b"hirsel_core_prof_runtime" {
+            prof = true
+        }
+        if name == b"hirsel_core_observe_charge" {
+            observed = true
+        }
+        start = i + 1
+    }
+    if start != last || (prof && observed) {
+        return Error("invalid runtime flavour")
+    }
+    Ok((
+        if prof {
+            "prof"
+        } else if observed {
+            "observed"
+        } else {
+            "none"
+        },
+        record,
+    ))
+}
+
+pub fn new_registration() -> String {
+    let mut sources = string.new()
+    for row in source_targets() {
+        if !string.is_empty(sources) {
+            string.push(mut sources, ",")
+        }
+        string.push(
+            mut sources, "{\"triple\":\"\(row.triple)\",\"os\":\"\(row.os)\",\"arch\":\"\(row.arch)\",\"layout\":\"\(row.layout)\"}",
+        )
+    }
+    "{\"version\":12,\"source_targets\":[\(sources)],\"products\":{},\"platform\":{},\"prepared\":{},\"runtimes\":[],\"links\":{},\"exec_helpers\":{}}"
+}
+
+pub fn update_registration(
+    previous: String,
+    fields: List[(String, String, String)],
+    runtimes: List[(String, String, bool, bool, String)],
+) -> Result[String, String] {
+    let _ = registration(previous, "hirsel-core-toolchain.json")?
+    let mut out = string.from("{")
+    region r {
+        let Ok(Obj(entries)) = std.json.parse(r, clone(previous)) else {
+            return Error(BAD_SCHEMA)
+        }
+        let mut comma = ""
+        for entry in entries {
+            let key = text.as_string(entry.key)
+            string.push(mut out, comma)
+            comma = ","
+            std.json.push_quoted(mut out, key)
+            string.push(mut out, ":")
+            if key == "products" || key == "links" || key == "exec_helpers" {
+                let Obj(items) = entry.value else {
+                    return Error(BAD_SCHEMA)
+                }
+                let mut sep = ""
+                string.push(mut out, "{")
+                for item in items {
+                    let name = text.as_string(item.key)
+                    let mut replace = false
+                    for (field, slot, _) in fields {
+                        if field == key && slot == name {
+                            replace = true
+                        }
+                    }
+                    if replace {
+                        continue
+                    }
+                    string.push(mut out, sep)
+                    sep = ","
+                    std.json.push_quoted(mut out, name)
+                    string.push(mut out, ":")
+                    std.json.push_json(mut out, item.value)
+                }
+                for (field, slot, value) in fields {
+                    if field != key {
+                        continue
+                    }
+                    string.push(mut out, sep)
+                    sep = ","
+                    std.json.push_quoted(mut out, slot)
+                    string.push(mut out, ":")
+                    std.json.push_quoted(mut out, value)
+                }
+                string.push(mut out, "}")
+            } else if key == "runtimes" {
+                let Arr(items) = entry.value else {
+                    return Error(BAD_SCHEMA)
+                }
+                string.push(mut out, "[")
+                let mut sep = ""
+                for item in items {
+                    let t = read_text(item, "target")?
+                    let o = read_text(item, "observation")?
+                    let rec = read_flag(item, "record")?
+                    let emb = read_flag(item, "embedded")?
+                    let mut replace = false
+                    for (target, obs, recorded, embed, _) in runtimes {
+                        if target == t && obs == o && recorded == rec && embed == emb {
+                            replace = true
+                        }
+                    }
+                    if replace {
+                        continue
+                    }
+                    string.push(mut out, sep)
+                    sep = ","
+                    std.json.push_json(mut out, item)
+                }
+                for (target, obs, recorded, embed, path) in runtimes {
+                    string.push(mut out, sep)
+                    sep = ","
+                    string.push(mut out, "{\"target\":")
+                    std.json.push_quoted(mut out, target)
+                    string.push(mut out, ",\"observation\":")
+                    std.json.push_quoted(mut out, obs)
+                    string.push(mut out, ",\"record\":\(recorded),\"embedded\":\(embed),\"path\":")
+                    std.json.push_quoted(mut out, path)
+                    string.push(mut out, "}")
+                }
+                string.push(mut out, "]")
+            } else {
+                std.json.push_json(mut out, entry.value)
+            }
+        }
+    }
+    string.push(mut out, "}\n")
+    let _ = registration(out, "hirsel-core-toolchain.json")?
+    Ok(take out)
+}
+
+pub fn link_inputs(
+    manifest: Bytes,
+    target: String,
+) -> Result[List[(String, String, String, bool)], String] {
+    let Ok(input) = string.from_utf8(clone(manifest)) else {
+        return Error("invalid link kit manifest")
+    }
+    let mut inputs: List[(String, String, String, bool)] = []
+    region r {
+        let bad = "invalid link kit manifest"
+        let Ok(doc) = std.json.parse(r, take input) else {
+            return Error(bad)
+        }
+        let Some(targets) = field(doc, "targets") else {
+            return Error(bad)
+        }
+        let Some(row) = field(targets, target) else {
+            return Error("missing link kit for \(target)")
+        }
+        let Some(Obj(files)) = field(row, "files") else {
+            return Error(bad)
+        }
+        for file in files {
+            let name = text.as_string(file.key)
+            let Ok(hash) = read_text(file.value, "sha256") else {
+                return Error(bad)
+            }
+            let rel = "\(target)/\(name)"
+            list.push(mut inputs, (clone(rel), "link/kit/\(rel)", take hash, false))
+        }
+        if list.is_empty(inputs) {
+            return Error("empty link kit for \(target)")
+        }
+        for tool in ["ld.lld", "llvm-ar", "llvm-objcopy"] {
+            let hash = if let Some(installed) = field(doc, "installed_tools") {
+                read_text(installed, tool)
+            } else {
+                let Some(tools) = field(doc, "tools") else {
+                    return Error(bad)
+                }
+                read_text(tools, "\(tool).sha256")
+            }
+            let Ok(take expected) = take hash else {
+                return Error(bad)
+            }
+            list.push(mut inputs, (clone(tool), "bin/\(tool)", take expected, true))
+        }
+    }
+    Ok(take inputs)
+}

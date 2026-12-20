@@ -139,7 +139,7 @@ def _toolchain_package_impl(ctx):
                      cmd_args(sources, format = "{}/programs"), archive.as_output(), ctx.attrs.package,
                      ctx.attrs.closed_example or "",
                      [installed[name] for name in sorted(installed)],
-                     hidden = [ctx.attrs._hcfg, ctx.attrs._config_exporter] + ctx.attrs._hcfg_lib + ctx.attrs.llvm_libraries[DefaultInfo].default_outputs),
+                     hidden = [ctx.attrs._hcfg, ctx.attrs._config_exporter] + ctx.attrs._hcfg_lib + ctx.attrs.hirsel[DefaultInfo].other_outputs + ctx.attrs.llvm_libraries[DefaultInfo].default_outputs),
             env = {"HIRSEL_MEMORY_LIMIT": PRODUCT_MEMORY_LIMIT, "HIRSEL_JOBS": "1", "HIRSEL_NO_RESIDENT": "1",
                    "HIRSEL_CONFIG_EXPORTER": cmd_args(ctx.attrs._config_exporter)},
             category = "toolchain_packages",
@@ -304,7 +304,7 @@ def _place_products_impl(ctx):
                  ctx.attrs.hirsel[DefaultInfo].default_outputs[0],
                  ctx.attrs.runtime[DefaultInfo].default_outputs[0],
                  ctx.attrs._link_kit[DefaultInfo].default_outputs[0],
-                 hidden = ctx.attrs._llvm_libraries[DefaultInfo].default_outputs),
+                 hidden = ctx.attrs.hirsel[DefaultInfo].other_outputs + ctx.attrs._llvm_libraries[DefaultInfo].default_outputs),
         env = _product_env(ctx),
         category = "place_test_install",
     )
@@ -459,12 +459,8 @@ def _dist_compiler(ctx):
 DIST_COMPILER_ATTRS = {"_bolt_compiler": attrs.source(default = "root//tools/toolchain-dist:hirsel-bolt")} if DIST_BOLT == "use" else {}
 
 def _std_release_impl(ctx):
-    # Speed and size executable std products share a store with the packed-module side.
-    # The release std of the compiler's std image is lowered for one target per
-    # action: <image>/release-std as an archive the bundle unpacks into its
-    # core-packages, where `std-product --install` finds the side whole and
-    # lowers none of it. The side is a function of the compiler and the target
-    # alone, so every bundle of one compiler shares these actions.
+    # Share the pinned standard library capture across installations. Each
+    # target has its own directory below <image>/release-std.
     triple = ctx.attrs.triple
     archive = ctx.actions.declare_output("std-release/{}.tar".format(triple))
     consumer = ctx.attrs.consumer_llvm
@@ -477,7 +473,7 @@ def _std_release_impl(ctx):
                  TAR_SH + '-C "$scratch/store" -cf "$archive" ' +
                  '$(cd "$scratch/store" && echo */release-std)', "sh",
                  _dist_compiler(ctx), triple, archive.as_output(), identity,
-                 hidden = ctx.attrs.llvm_libraries[DefaultInfo].default_outputs),
+                 hidden = ctx.attrs.hirsel[DefaultInfo].other_outputs + ctx.attrs.llvm_libraries[DefaultInfo].default_outputs),
         env = _product_env(ctx),
         category = "std_release_prebuild",
         identifier = triple,
@@ -560,7 +556,9 @@ def _toolchain_base_impl(ctx):
         runtimes.append(triple)
         runtimes.append(ctx.attrs.embed_runtime[DefaultInfo].sub_targets[runtime_target_key(triple)][DefaultInfo].default_outputs[0])
     std_release = [dep[DefaultInfo].default_outputs[0] for dep in ctx.attrs.std_release.values()]
-    hidden = list(ctx.attrs._llvm_libraries[DefaultInfo].default_outputs)
+    hidden = ctx.attrs.hirsel[DefaultInfo].other_outputs + ctx.attrs._llvm_libraries[DefaultInfo].default_outputs
+    if ctx.attrs.host_hirsel:
+        hidden.extend(ctx.attrs.host_hirsel[DefaultInfo].other_outputs)
     if ctx.attrs.host_llvm_libraries:
         hidden.extend(ctx.attrs.host_llvm_libraries[DefaultInfo].default_outputs)
     ctx.actions.run(
