@@ -4,12 +4,10 @@
 
 ## Simulator and macOS oracles
 
-The [Mac workflow](../../../.github/workflows/mac-ci.yml) generates the Swift packages,
-archives, headers and the symbol reference fixture on Linux (`ios_inputs`, building
-`//:ios-gate-inputs`). Its `ios_simulator` job runs `tools/ci/ios_gate/link.py` and
-`tools/ci/ios_gate/test.py` on a `macos-26` runner. `tools/ci/mac_aggregate.py` plans both
-jobs only for a release cut; the scheduled and diagnostic plans skip them. These are the
-qualification criteria.
+The [Mac workflow](../../../.github/workflows/mac-ci.yml) no longer runs the
+embedding probes. To qualify a release, stage the generated Swift packages,
+archives, headers and symbol reference fixture on a Mac with Xcode and an
+iOS simulator. Record the results against these criteria.
 
 1. **Check the XCFramework against Apple's tools.** Run `xcodebuild -create-xcframework`
    over the same three archives and headers. Compare its `Info.plist` with the driver's,
@@ -51,7 +49,7 @@ qualification criteria.
        wrong name, expired leaf and not-yet-valid leaf give their named variants; a `Roots`
        grant with another digest is `Denied`;
      - **on hosts deliberately provisioned with the private test CA** (the disposable
-       simulator above; `test.py` provisions no other host): the test CA's leaf also
+       simulator above, with no change to the host trust store): the test CA's leaf also
        succeeds under `Trust.System` and gives `NameMismatch`, `Expired` and `NotYetValid`
        against it;
    - a stop and a second start, after which the old session handle returns
@@ -74,13 +72,13 @@ qualification criteria.
 | 7. Slow host | With a staged frame and 16 KiB of small frames behind it, reads pause, the Place sees backpressure and accounting stays bounded. | Pending |
 | 8. Close causes | Peer Close 1008, 1012 and 1013 beat EOF. Dial refusal, Place failure and decoder error each preserve their cause and code. | `testPipe08CloseCausesKeepPeerCode` covers connect refusal (4403) and a malformed Hello (a peer Close of 1002, 1007 or 1008). Place-initiated 1012/1013, Place failure and decoder error are pending fixture controls. |
 | 9. Terminal progress | Hangup and stop deliver end readiness while the receive slot is full. | `testPipe09TerminalProgressAtCapacity` |
-| 10. Suspension | Suspend the process with a staged frame and parked waiter, then verify delivery and monotonic timeout behavior after resume. | `testPipe10SuspendedHostKeepsFrameAndCountsTimeout`: `test.py` stops the host for 6 s across a 3 s wait, which must return TIMEOUT within 1 s of resume with the frame still staged. Runs on macOS and the simulator; a signed device is not run. |
+| 10. Suspension | Suspend the process with a staged frame and parked waiter, then verify delivery and monotonic timeout behavior after resume. | `testPipe10SuspendedHostKeepsFrameAndCountsTimeout`: Stop the host for 6 s across a 3 s wait, which must return TIMEOUT within 1 s of resume with the frame still staged. Runs on macOS and the simulator; a signed device is not run. |
 | 11. Buffer lifetime | Caller-owned bytes remain readable after hangup and stop. | `testPipe11CopiedBufferOutlivesHangupAndStop` |
-| 12. Symbol inventory | Each archive's unprefixed public symbols are exactly the eight `hirsel_embed_v4_*` operations of EMB-4 and its product anchor (item 2). | `link.py` |
+| 12. Symbol inventory | Each archive's unprefixed public symbols are exactly the eight `hirsel_embed_v4_*` operations of EMB-4 and its product anchor (item 2). | Compare the output of `nm` as described in item 2. |
 | 13. Swift transport | Idle receives leave Swift cooperative workers available. Cancelling an awaiting task releases its reader. | `testPipe13IdleReadersReleaseOnCancellation` |
 
-The workflow publishes the Apple tool output, host OS and SDK builds, and
-XCTest results with counts and names in `ios-simulator-gate-test-results`.
+Save the Apple tool output, host OS and SDK builds, and
+XCTest results with counts and names alongside the release evidence.
 
 | Target | Qualification |
 |---|---|

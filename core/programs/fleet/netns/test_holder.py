@@ -149,8 +149,14 @@ class HolderTest(unittest.TestCase):
 
     def check_native_receipt(self):
         """Run test_holder.py --receipt-reader BUILD/fleet-receipt against a local Catalog peer."""
-        sys.path.insert(0, str(Path(__file__).resolve().parents[4] / 'tools/tests/fixtures/fleet-receipt'))
-        import test_receipt as wire
+        fixture = Path(__file__).resolve().parents[4] / 'tools/tests/receipt-peer/operator.json'
+        wire = json.loads(fixture.read_bytes())
+        answer = bytes.fromhex(wire['answer'])
+        raw = bytes.fromhex(wire['row'])
+        place = wire['place']
+        other = raw[:place] + b'\x02' + raw[place + 1:]
+        role = place + 12
+        wrong_role = raw[:role] + b'\x00' + raw[role + 1:]
 
         hub = self.holder_store['state']
         (hub / 'state').mkdir()
@@ -158,16 +164,15 @@ class HolderTest(unittest.TestCase):
         server.bind(str(hub / 'state/operator.sock'))
         server.listen()
         server.settimeout(10)
-        pin = dict(catalog='00000000000000040000000000000005', request=wire.REQUEST.hex(),
-                   digest=wire.DIGEST.hex())
+        pin = dict(catalog='00000000000000040000000000000005', request=wire['request'],
+                   digest=wire['digest'])
         client = READER.with_name('fleet-client')
-        self._runtime_launch = (self.holder_store['kit'], [client, 'primary', wire.HOST.decode()], {})
-        self._holder_identity = (wire.RELEASE.hex(), 'a' * 32)
+        self._runtime_launch = (self.holder_store['kit'], [client, 'primary', wire['host']], {})
+        self._holder_identity = (wire['release'], 'a' * 32)
         inventory = json.loads(READER.with_suffix('.json').read_bytes())['kit']
         self._receipt_inputs = observers._receipt_inputs(dict(origin_receipt=pin), client, inventory)
         self.enterContext(patch.object(holder, 'kit_identity', return_value=inventory))
-        inner = wire.u32(99) + wire.field(wire.REQUEST) + wire.DIGEST
-        ask = wire.field(wire.u32(11) + wire.CATALOG + wire.field(inner))
+        ask = bytes.fromhex(wire['ask'])
         store = self.exec
 
         def execute(host, argv, timeout):
@@ -179,16 +184,15 @@ class HolderTest(unittest.TestCase):
                 with conn, conn.makefile('rb') as stream:
                     conn.settimeout(10)
                     self.assertEqual(stream.read(len(ask)), ask)
-                    conn.sendall(wire.field(reply))
+                    conn.sendall(len(reply).to_bytes(4, 'little') + reply)
                 out, _ = proc.communicate(timeout=timeout)
                 return CompletedProcess(argv, proc.returncode, out)
 
         self.exec = execute
         self.observe('launch')
-        raw = wire.row()
         oracle = hashlib.sha256(raw).hexdigest()
-        for reply, expected in [(wire.ANSWER + raw, 'PASS'), (wire.u32(71) + wire.u32(0), 'OPEN'),
-                                (wire.ANSWER + wire.row(place=2), 'FAIL')]:
+        for reply, expected in [(answer + raw, 'PASS'), (bytes.fromhex(wire['absent']), 'OPEN'),
+                                (answer + other, 'FAIL')]:
             with self.subTest(expected=expected):
                 self.records.clear()
                 self.record('collect', observers.COMPILER, observation='receipt_identity', kind='identity',
@@ -200,10 +204,9 @@ class HolderTest(unittest.TestCase):
                 if expected == 'OPEN':
                     self.assertEqual(evidence['kind'], 'open')
                 else:
-                    digest = hashlib.sha256(reply[len(wire.ANSWER):]).hexdigest()
+                    digest = hashlib.sha256(reply[len(answer):]).hexdigest()
                     self.assertEqual(evidence['detail'], dict(kit=inventory, receipt=digest))
-        refusal = wire.u32(4) + wire.u32(1) + wire.field(b'denied')
-        for reply in [wire.ANSWER + raw[:-1], wire.ANSWER + wire.row(role=0), refusal]:
+        for reply in [answer + raw[:-1], answer + wrong_role, bytes.fromhex(wire['denied'])]:
             with self.assertRaisesRegex(RuntimeError, 'lookup failed'):
                 self.observe('collect')
 

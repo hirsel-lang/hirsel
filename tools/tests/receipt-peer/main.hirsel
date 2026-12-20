@@ -1,0 +1,258 @@
+// Fixed independent operator frames shared with the two-hub observer.
+// The response identity excludes the length and the Answer and Some tags.
+type Sample {
+    ask: Bytes,
+    row: Bytes,
+    place: u64,
+    phase: u64,
+    answer: Bytes,
+    absent: Bytes,
+    denied: Bytes,
+    request: String,
+    digest: String,
+    host: String,
+    release: String
+}
+
+fn raw(doc: std.json.Json, name: String) -> Result[Bytes, String] {
+    let text = std.json.text_field(doc, name) ?=> |_| "missing \(name)"
+    Ok(std.hex.decode_string(text) ?=> |_| "bad hex in \(name)")
+}
+
+fn load(dir: Dir) -> Result[Sample, String] waits {
+    let mut text = string.new()
+    std.file.read_string_bounded(dir, mut text, "operator.json", 4096)
+        ?=> |_| "cannot read operator.json"
+    region r {
+        let doc = std.json.parse(r, text) ?=> |_| "invalid operator fixture"
+        let row = raw(doc, "row")?
+        let place = std.json.u64_field(doc, "place") ?=> |_| "missing place offset"
+        let phase = std.json.u64_field(doc, "phase") ?=> |_| "missing phase offset"
+        if list.len(row) != 576 || place != 348 || phase != 484 {
+            return Error("unexpected receipt layout")
+        }
+        let host = std.json.text_field(doc, "host") ?=> |_| "missing host"
+        Ok(Sample(
+            ask: raw(doc, "ask")?,
+            row: take row,
+            place: place,
+            phase: phase,
+            answer: raw(doc, "answer")?,
+            absent: raw(doc, "absent")?,
+            denied: raw(doc, "denied")?,
+            request: std.hex.encode(raw(doc, "request")?),
+            digest: std.hex.encode(raw(doc, "digest")?),
+            host: clone(host),
+            release: std.hex.encode(raw(doc, "release")?),
+        ))
+    }
+}
+
+fn frame(data: Bytes) -> Bytes {
+    let mut out: Bytes = []
+    list.put_word_le(mut out, int.narrow::[u64, u32](list.len(data)))
+    list.append(mut out, data)
+    take out
+}
+
+fn answer(s: Sample, row: Bytes) -> Bytes {
+    let mut out = clone(s.answer)
+    list.append(mut out, row)
+    take out
+}
+
+fn place_row(s: Sample, place: u64) -> Bytes {
+    let mut row = clone(s.row)
+    list.set_word_le(mut row, s.place, place)
+    take row
+}
+
+fn refusals(s: Sample) -> List[Bytes] {
+    let mut trailing = answer(s, s.row)
+    list.push(mut trailing, 0)
+    let mut other = answer(s, list.slice(s.row, 0, s.phase))
+    list.put_word_le(mut other, 10u32)
+    // Installed, but the start report's pause is StartFailed("failed").
+    let mut failed = answer(s, list.slice(s.row, 0, s.phase + 48 + 12))
+    list.put_word_le(mut failed, 4u32)
+    list.append(mut failed, frame(b"failed"))
+    list.append(mut failed, list.slice(s.row, s.phase + 64, list.len(s.row)))
+    let mut replies: List[
+        Bytes,
+    ] = [
+        clone(s.denied),
+        answer(s, list.slice(s.row, 0, list.len(s.row) - 1)),
+        take trailing,
+        take other,
+        take failed,
+    ]
+    // Catalog halves, request and digest.
+    for offset in [0u64, 8, 20, 36] {
+        let mut row = clone(s.row)
+        row[offset] = row[offset] ^ 1u8
+        list.push(mut replies, answer(s, row))
+    }
+    let mut role = clone(s.row)
+    list.set_word_le(mut role, s.place + 12, 0u32)
+    list.push(mut replies, answer(s, role))
+    list.push(mut replies, answer(s, place_row(s, 0)))
+    let mut origin = clone(s.row)
+    list.set_word_le(mut origin, 88, list.word_le::[u32](b"peer", 0))
+    list.push(mut replies, answer(s, origin))
+    take replies
+}
+
+fn serve(take socket: Socket, ask: Bytes, reply: Bytes, until: Until) waits {
+    let (take rd, take wr) = net.split(take socket)
+    let mut r = take rd
+    let mut w = take wr
+    let mut got: Bytes = []
+    assert(result.unwrap(std.net.read_exact(mut r, mut got, list.len(ask), until)))
+    assert(got == ask)
+    result.unwrap(std.net.send_all(mut w, frame(reply), b"", until))
+}
+
+type Case {
+    reply: Bytes,
+    hostname: String,
+    release: String,
+    expected: Option[String]
+}
+
+fn cases(s: Sample) -> List[Case] {
+    let mut rows: List[Case] = []
+    for place in [1u64, 2] {
+        let row = place_row(s, place)
+        list.push(
+            mut rows,
+            Case(
+                reply: answer(s, row),
+                hostname: clone(s.host),
+                release: clone(s.release),
+                expected: Some(std.sha256.hex(row)),
+            ),
+        )
+    }
+    list.push(
+        mut rows,
+        Case(
+            reply: clone(s.absent),
+            hostname: clone(s.host),
+            release: clone(s.release),
+            expected: Some("absent"),
+        ),
+    )
+    for reply in refusals(s) {
+        list.push(
+            mut rows,
+            Case(
+                reply: clone(reply),
+                hostname: clone(s.host),
+                release: clone(s.release),
+                expected: None,
+            ),
+        )
+    }
+    list.push(
+        mut rows,
+        Case(
+            reply: answer(s, s.row),
+            hostname: "survive.test",
+            release: clone(s.release),
+            expected: None,
+        ),
+    )
+    list.push(
+        mut rows,
+        Case(
+            reply: answer(s, s.row),
+            hostname: clone(s.host),
+            release: "1111111111111111111111111111111111111111111111111111111111111111",
+            expected: None,
+        ),
+    )
+    take rows
+}
+
+// Keep Net on the operator image. The driver has only the two pinned Exec profiles.
+pub fn peer(dir: Dir, n: Net, c: Clock, out: Stdout) -> Result[(), Exit] waits {
+    let s = result.unwrap(load(dir))
+    let mut server = result.unwrap(host.listen_unix(n, "hub", "state/operator.sock", 1))
+    result.unwrap(stdout.write_line(out, "ready"))
+    for row in cases(s) {
+        let until = At(c, std.clock.deadline_after_ms(host.mono_ns(c), 10000))
+        let socket = result.unwrap(host.accept_unix(mut server, until))
+        serve(take socket, s.ask, row.reply, until)
+    }
+    Ok(())
+}
+
+fn child(x: Exec, name: String, args: List[Bytes]) -> (Proc, ReadHalf) waits {
+    let cmd = Launch(
+        program: clone(name),
+        args: clone(args),
+        env: [],
+        dir: "hub",
+        path: "",
+        io: Streams(stdin: Discard, stdout: Piped, stderr: Discard),
+    )
+    let Spawned(take child, take input, take out, take err) = result.unwrap(exec.spawn(x, cmd))
+    let Some(take output) = take out else {
+        fail("missing child stdout")
+    }
+    (take child, take output)
+}
+
+fn lookup(x: Exec, c: Clock, s: Sample, row: Case) waits {
+    let until = At(c, std.clock.deadline_after_ms(host.mono_ns(c), 10000))
+    let (
+        take proc,
+        take output,
+    ) = child(
+        x,
+        "reader",
+        [
+            b"0000000000000004",
+            b"0000000000000005",
+            clone(string.as_bytes(s.request)),
+            clone(string.as_bytes(s.digest)),
+            clone(string.as_bytes(row.hostname)),
+            clone(string.as_bytes(row.release)),
+        ],
+    )
+    let mut p = take proc
+    let mut r = take output
+    let mut data: Bytes = list.with_capacity(66)
+    while list.len(data) < 66 {
+        let room = 66 - list.len(data)
+        if result.unwrap(host.recv_bounded(mut r, mut data, room, until)) == 0 {
+            break
+        }
+    }
+    let Exited(status) = result.unwrap(exec.wait(mut p, until)) else {
+        fail("reader was signalled")
+    }
+    match row.expected {
+        Some(text) => assert(status == 0 && data == string.as_bytes("\(text)\n")),
+        None => assert(status == 1 && list.is_empty(data)),
+    }
+}
+
+pub fn main(dir: Dir, c: Clock, x: Exec) -> Result[(), Exit] waits {
+    let s = result.unwrap(load(dir))
+    let (take proc, take output) = child(x, "peer", [])
+    let mut p = take proc
+    let mut r = take output
+    let mut data: Bytes = []
+    let until = At(c, std.clock.deadline_after_ms(host.mono_ns(c), 10000))
+    assert(result.unwrap(std.net.read_exact(mut r, mut data, 6, until)))
+    assert(data == b"ready\n")
+    for row in cases(s) {
+        lookup(x, c, s, row)
+    }
+    let end = At(c, std.clock.deadline_after_ms(host.mono_ns(c), 10000))
+    let Exited(0) = result.unwrap(exec.wait(mut p, end)) else {
+        fail("operator peer failed")
+    }
+    Ok(())
+}

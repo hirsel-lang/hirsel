@@ -40,6 +40,3 @@ failure and substituted token. It runs all 18 resolver cases before and after
 a wrong-tag control. The Darwin gate verifies the generated stub and cached
 linker, then checks the specific refusal for a same-size edit, missing file,
 external symlink and wrong requested digest.
-
-The separate Python split-archive cache test still exercises the private
-development binding. Run it with `python3 -B -m tools.tests.split_bytes_cache`.
