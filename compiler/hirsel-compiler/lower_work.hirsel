@@ -1,0 +1,208 @@
+fn push_base64_text(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    args: source.syntax.Range,
+) -> Result[Values, String] {
+    let Some(p) = place(m, c, mut l, check.arg(m, args, 0).value)? else {
+        return Ok(None)
+    }
+    let input = sub(m, c, mut l, check.arg(m, args, 1).value)?
+    if l.cur == None {
+        return Ok(None)
+    }
+    // Like string.push, growth must detach a pooled literal, including string.new().
+    let n = read_word(mut l, input[0], 1)
+    let grow = block(mut l, 0)
+    let done = block(mut l, 0)
+    branch(mut l, n, grow, done)
+    l.cur = Some(grow)
+    let out = writable_text(m, c, mut l, p)?
+    append_base64(mut l, input[0], out)
+    jump0(mut l, done)
+    l.cur = Some(done)
+    Ok(Some(ir.empty_list()))
+}
+
+fn runtime_query(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    e: source.syntax.ExprId,
+    args: source.syntax.Range,
+    ty: u32,
+) -> Result[Values, String] {
+    if library_member(m, e, "runtime", "root_limit") {
+        if l.program.tasks {
+            return Ok(Some(runtime0(mut l, "task_root_limit", 1, false)))
+        }
+        return single_result(constant(mut l, option.unwrap_or(c.root_limit, 67108864u64)))
+    }
+    if library_member(m, e, "runtime", "remaining_steps") {
+        if l.program.tasks {
+            return Ok(Some(runtime0(mut l, "task_step_remaining", 1, false)))
+        }
+        return single_result(constant(mut l, int.U64_MAX))
+    }
+    if !library_member(m, e, "runtime", "measured_steps") || !l.program.tasks {
+        return refuse(m, e, "measured steps require the task runtime")
+    }
+    let types.TupleOf(head: bounded, ..) = c.tys[int.widen(ty)] else {
+        return refuse(m, e, "expected step receipt")
+    }
+    let Some((caught, _)) = result_parts(c, bounded) else {
+        return refuse(m, e, "expected isolation result")
+    }
+    let Some((timed, _)) = result_parts(c, caught) else {
+        return refuse(m, e, "expected cause result")
+    }
+    let Some((r, _)) = result_parts(c, timed) else {
+        return refuse(m, e, "expected timed result")
+    }
+    let grant = sub(m, c, mut l, check.arg(m, args, 0).value)?
+    if l.cur == None {
+        return Ok(None)
+    }
+    let n = one(grant)
+    let x = check.arg(m, args, 1).value
+    let callee = sub(m, c, mut l, x)?
+    if l.cur == None {
+        return Ok(None)
+    }
+
+    // The callback sees the entire grant. Sample its balance after callback
+    // cleanup and before leaving the account, including on an isolated failure.
+    let site = task_site(mut l)
+    let record = scratch_words(mut l, 6)
+    let fits = one(runtime3(mut l, "task_step_enter", record, n, site, 1, false))
+    let entered = block(mut l, 0)
+    let refused = block(mut l, 0)
+    let invoke = block(mut l, 0)
+    let capacity = block(mut l, 0)
+    let failure = block(mut l, 0)
+    let exhausted = block(mut l, 0)
+    let causes = block(mut l, 0)
+    let timeout = block(mut l, 2)
+    let join = block(mut l, words(m, c, ty))
+    branch(mut l, fits, entered, refused)
+    l.cur = Some(refused)
+    jump2(mut l, timeout, site, n)
+    l.cur = Some(entered)
+    let cell = runtime0(mut l, "task_isolate_enter", 2, false)
+    branch(mut l, cell[0], invoke, capacity)
+    l.cur = Some(capacity)
+    let _ = runtime0(mut l, "task_step_leave", 0, false)
+    let cost = constant(mut l, 32)
+    let mut no = variant_value(m, c, mut l, bounded, 1, [cost, cell[1]])
+    ir.push(mut no, n)
+    jump(mut l, join, no)
+
+    l.cur = Some(invoke)
+    let out = isolated_call(m, c, mut l, x, callee, r, failure)?
+    let _ = runtime0(mut l, "task_isolate_leave", 0, false)
+    let left = one(runtime0(mut l, "task_step_remaining", 1, false))
+    let _ = runtime0(mut l, "task_step_leave", 0, false)
+    let ok = variant_value(m, c, mut l, timed, 0, out)
+    let success = variant_value(m, c, mut l, caught, 0, ok)
+    let mut yes = variant_value(m, c, mut l, bounded, 0, success)
+    ir.push(mut yes, left)
+    jump(mut l, join, yes)
+
+    // step_catch closes the account on either edge. Only exhaustion from
+    // this account is a timeout. Other failures belong to the isolation.
+    l.cur = Some(failure)
+    let status = one(runtime0(mut l, "fail_status", 1, false))
+    let unused = one(runtime0(mut l, "task_step_remaining", 1, false))
+    let handled = runtime0(mut l, "task_step_catch", 2, false)
+    branch(mut l, handled[0], exhausted, causes)
+    l.cur = Some(causes)
+    let chain = one(runtime1(mut l, "task_isolate_catch", status, 1, true))
+    let error = variant_value(m, c, mut l, caught, 1, [chain])
+    let mut failed = variant_value(m, c, mut l, bounded, 0, error)
+    ir.push(mut failed, unused)
+    jump(mut l, join, failed)
+    l.cur = Some(exhausted)
+    let _ = runtime0(mut l, "task_isolate_leave", 0, false)
+    let zero = constant(mut l, 0)
+    jump2(mut l, timeout, handled[1], zero)
+    l.cur = Some(timeout)
+    let reason = params_of(l, timeout)
+    let limit = variant_value(m, c, mut l, timed, 1, [n, reason[0]])
+    let stopped = variant_value(m, c, mut l, caught, 0, limit)
+    let mut receipt = variant_value(m, c, mut l, bounded, 0, stopped)
+    ir.push(mut receipt, reason[1])
+    jump(mut l, join, receipt)
+    l.cur = Some(join)
+    Ok(Some(params_of(l, join)))
+}
+
+// Scalar write_base64 from core.string. Reserve the entire append before
+// writing. A short last triple reads its first byte in place of each absent
+// byte, then masks the substitute to zero before selecting the padding.
+fn append_base64(mut l: Lower, input: ir.ValueId, output: ir.ValueId) {
+    let n = read_word(mut l, input, 1)
+    let done = block(mut l, 0)
+    let init = block(mut l, 0)
+    branch(mut l, n, init, done)
+    l.cur = Some(init)
+    let zero = constant(mut l, 0)
+    let two = constant(mut l, 2)
+    let three = constant(mut l, 3)
+    let four = constant(mut l, 4)
+    let rounded = binary_op(mut l, ir.Add, types.U64, n, two)
+    let groups = binary_op(mut l, ir.Div, types.U64, rounded, three)
+    let size = binary_op(mut l, ir.Mul, types.U64, groups, four)
+    let dst = reserve(mut l, output, packed_list(1), size)
+    let data = read_word(mut l, input, 0)
+    let alphabet = scratch_words(mut l, 8)
+    write_literal(
+        mut l,
+        alphabet,
+        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/",
+    )
+    let mask = constant(mut l, 63)
+    let pad = constant(mut l, 61)
+    let head = block(mut l, 2)
+    jump2(mut l, head, zero, dst)
+    l.cur = Some(head)
+    let pair = params_of(l, head)
+    let src = pair[0]
+    let mut bits = zero
+    let mut present: List[ir.ValueId] = ir.empty_list()
+    for i in 0u64 .. 3 {
+        let offset = constant(mut l, i)
+        let at = wrap(mut l, ir.Add, src, offset)
+        let valid = compare(mut l, ir.Lt, types.U64, at, n)
+        let safe = select(mut l, valid, at, src)
+        let addr = address(mut l, ir.ValueBase(data), [ir.Byte(safe)])
+        let octet = load(mut l, addr)
+        let byte = select(mut l, valid, octet, zero)
+        let shift = constant(mut l, (2 - i) * 8)
+        let part = binary_op(mut l, ir.Shl, types.U64, byte, shift)
+        bits = wrap(mut l, ir.BitOr, bits, part)
+        ir.push(mut present, valid)
+    }
+    for i in 0u64 .. 4 {
+        let shift = constant(mut l, (3 - i) * 6)
+        let part = binary_op(mut l, ir.Shr, types.U64, bits, shift)
+        let index = wrap(mut l, ir.BitAnd, part, mask)
+        let addr = address(mut l, ir.ValueBase(alphabet), [ir.Byte(index)])
+        let symbol = load(mut l, addr)
+        let ch = if i < 2 {
+            symbol
+        } else {
+            select(mut l, present[i - 1], symbol, pad)
+        }
+        let offset = constant(mut l, i)
+        let out = address(mut l, ir.ValueBase(pair[1]), [ir.Byte(offset)])
+        emit(mut l, ir.Store(address: out, value: ch))
+    }
+    let next = wrap(mut l, ir.Add, src, three)
+    let more = compare(mut l, ir.Lt, types.U64, next, n)
+    let step = block(mut l, 0)
+    branch(mut l, more, step, done)
+    l.cur = Some(step)
+    let tail = wrap(mut l, ir.Add, pair[1], four)
+    jump2(mut l, head, next, tail)
+    l.cur = Some(done)
+}

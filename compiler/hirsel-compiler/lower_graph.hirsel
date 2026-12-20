@@ -1,0 +1,377 @@
+fn value(mut l: Lower) -> ir.ValueId {
+    let v = ir.ValueId(id: l.values)
+    l.values += 1
+    v
+}
+
+fn block(mut l: Lower, params: u64) -> u32 {
+    let start: u32 = ir.narrow(list.len(l.pool))
+    for _ in 0u64 .. params {
+        let v = value(mut l)
+        ir.push(mut l.pool, v)
+    }
+    let id: u32 = ir.narrow(list.len(l.drafts))
+    ir.push(
+        mut l.drafts,
+        Draft(
+            params: ir.Range(start: start, len: ir.narrow(params)),
+            insts: ir.empty_list(),
+            origins: ir.empty_list(),
+            raise_site: 0,
+            term: ir.Unreachable,
+        ),
+    )
+    id
+}
+
+fn params_of(l: Lower, b: u32) -> List[ir.ValueId] {
+    let r = l.drafts[int.widen(b)].params
+    let mut out: List[ir.ValueId] = ir.empty_list()
+    for i in int.widen(r.start) .. ir.end(r) {
+        ir.push(mut out, l.pool[i])
+    }
+    out
+}
+
+fn emit(mut l: Lower, take inst: ir.Inst) {
+    let Some(b) = l.cur else {
+        return
+    }
+    let locate = match inst {
+        ir.Binary(fail: Some(_), ..) | ir.Tick(..) | ir.Drop(fail: Some(_), ..) => true,
+        ir.Call(call: id) => {
+            let row = l.calls[int.widen(id.id)]
+            match row.callee {
+                ir.Direct(f) => row.fail != None && int.widen(f) >= l.first_helper,
+                _ => row.fail != None,
+            }
+        }
+        _ => false,
+    }
+    let site = if locate {
+        origin(mut l)
+    } else {
+        0u32
+    }
+    ir.push(mut l.drafts[int.widen(b)].origins, ir.Origin(site: site, cleaning: l.cleaning))
+    ir.push(mut l.drafts[int.widen(b)].insts, take inst)
+}
+
+fn close(mut l: Lower, take term: ir.Terminator) {
+    let Some(b) = l.cur else {
+        return
+    }
+    if let ir.Raise(..) = term {
+        let site = origin(mut l)
+        l.drafts[int.widen(b)].raise_site = site
+    }
+    l.drafts[int.widen(b)].term = take term
+    l.cur = None
+}
+
+fn edge(mut l: Lower, target: u32, args: List[ir.ValueId]) -> ir.EdgeId {
+    let start: u32 = ir.narrow(list.len(l.pool))
+    ir.extend(mut l.pool, args)
+    let id: u32 = ir.narrow(list.len(l.edges))
+    ir.push(
+        mut l.edges,
+        ir.Edge(
+            target: ir.BlockId(id: target),
+            args: ir.Range(start: start, len: ir.narrow(list.len(args))),
+        ),
+    )
+    ir.EdgeId(id: id)
+}
+
+fn jump(mut l: Lower, target: u32, args: List[ir.ValueId]) {
+    if l.cur == None {
+        return
+    }
+    let e = edge(mut l, target, args)
+    close(mut l, ir.Jump(e))
+}
+
+fn branch(mut l: Lower, condition: ir.ValueId, yes: u32, no: u32) {
+    let ey = edge(mut l, yes, ir.empty_list())
+    let en = edge(mut l, no, ir.empty_list())
+    close(mut l, ir.Branch(condition: condition, yes: ey, no: en))
+}
+
+fn constant(mut l: Lower, bits: u64) -> ir.ValueId {
+    let r = value(mut l)
+    emit(mut l, ir.Const(result: r, bits: bits))
+    r
+}
+
+fn zeros(mut l: Lower, n: u64, mut out: List[ir.ValueId]) {
+    if n != 0 {
+        let z = constant(mut l, 0)
+        ir.fill(mut out, n, z)
+    }
+}
+
+fn int_type(t: u32) -> ir.Int {
+    if t == types.U64 || t == types.BOOL {
+        ir.U64
+    } else if t == types.U8 {
+        ir.U8
+    } else if t == types.U16 {
+        ir.U16
+    } else if t == types.U32 || t == types.CHAR {
+        ir.U32
+    } else if t == types.I8 {
+        ir.I8
+    } else if t == types.I16 {
+        ir.I16
+    } else if t == types.I32 {
+        ir.I32
+    } else {
+        ir.I64
+    }
+}
+
+fn binary_op(mut l: Lower, op: ir.BinaryOp, ty: u32, a: ir.ValueId, b: ir.ValueId) -> ir.ValueId {
+    let r = value(mut l)
+    let fails = match op {
+        ir.BitAnd => false,
+        ir.BitOr => false,
+        ir.BitXor => false,
+        _ => true,
+    }
+    let f = if fails {
+        Some(fail_block(mut l))
+    } else {
+        None
+    }
+    emit(mut l, ir.Binary(op: op, ty: int_type(ty), result: r, left: a, right: b, fail: f))
+    r
+}
+
+fn compare(mut l: Lower, op: ir.CompareOp, ty: u32, a: ir.ValueId, b: ir.ValueId) -> ir.ValueId {
+    let r = value(mut l)
+    emit(mut l, ir.Compare(op: op, ty: int_type(ty), result: r, left: a, right: b))
+    r
+}
+
+fn address(mut l: Lower, base: ir.AddressBase, steps: List[ir.Step]) -> ir.AddressId {
+    let start: u32 = ir.narrow(list.len(l.steps))
+    ir.extend(mut l.steps, steps)
+    let id: u32 = ir.narrow(list.len(l.addresses))
+    ir.push(
+        mut l.addresses,
+        ir.AddressRow(base: base, steps: ir.Range(start: start, len: ir.narrow(list.len(steps)))),
+    )
+    let a = ir.AddressId(id: id)
+    emit(mut l, ir.Place(address: a, fail: None))
+    a
+}
+
+fn load(mut l: Lower, a: ir.AddressId) -> ir.ValueId {
+    let r = value(mut l)
+    emit(mut l, ir.Read(result: r, address: a))
+    r
+}
+
+// Word `k` at `ptr`.
+fn read_word(mut l: Lower, ptr: ir.ValueId, k: u32) -> ir.ValueId {
+    let a = address(mut l, ir.ValueBase(ptr), [ir.Field(k)])
+    load(mut l, a)
+}
+
+fn store_word(mut l: Lower, ptr: ir.ValueId, k: u32, v: ir.ValueId) {
+    let a = address(mut l, ir.ValueBase(ptr), [ir.Field(k)])
+    emit(mut l, ir.Store(address: a, value: v))
+}
+
+fn byte_at(mut l: Lower, ptr: ir.ValueId) -> ir.AddressId {
+    let zero = constant(mut l, 0)
+    address(mut l, ir.ValueBase(ptr), [ir.Byte(zero)])
+}
+
+fn slot_address(mut l: Lower, s: u32) -> ir.AddressId {
+    address(mut l, ir.SlotBase(ir.SlotId(id: s)), ir.empty_list())
+}
+
+fn runtime(
+    mut l: Lower,
+    name: String,
+    take args: List[ir.ValueId],
+    results: u64,
+    fails: bool,
+) -> List[ir.ValueId] {
+    let mut out: List[ir.ValueId] = ir.empty_list()
+    if l.cur == None {
+        return out
+    }
+    let s: u32 = ir.narrow(string.byte_len(l.spelling))
+    ir.put_text(mut l.spelling, name)
+    let spelling = ir.Range(start: s, len: ir.narrow(string.byte_len(name)))
+    let mut passed: List[ir.Arg] = ir.empty_list()
+    for i in 0u64 .. list.len(args) {
+        ir.push(mut passed, ir.ByValue(args[i]))
+    }
+    call(mut l, ir.Runtime(spelling), take passed, results, fails)
+}
+
+fn words(m: source.syntax.Module, c: check.Checked, t: u32) -> u64 {
+    types.direct_words(m, c.tys, c.field_ty, t, c.served.streams, c.fault_runtime)
+}
+
+// The bytes one element of a list of `t` takes.
+fn element_size(m: source.syntax.Module, c: check.Checked, t: u32) -> u64 {
+    if t == types.U8 {
+        1
+    } else {
+        8 * words(m, c, t)
+    }
+}
+
+fn one(v: List[ir.ValueId]) -> ir.ValueId {
+    if list.len(v) == 0 {
+        ir.ValueId(id: 0)
+    } else {
+        v[0]
+    }
+}
+
+fn type_at(c: check.Checked, e: source.syntax.ExprId) -> u32 {
+    c.types[int.widen(e.index)]
+}
+
+fn refuse(
+    m: source.syntax.Module,
+    e: source.syntax.ExprId,
+    take why: String,
+) -> Result[Values, String] {
+    let s = source.syntax.token(m, check.token_of(m, e)).span
+    Error(ir.cat4("@", ir.int_text(s.start), ": ", why))
+}
+
+fn slice(v: List[ir.ValueId], from: u64, n: u64) -> List[ir.ValueId] {
+    let mut out: List[ir.ValueId] = ir.empty_list()
+    for i in from .. from + n {
+        ir.push(mut out, v[i])
+    }
+    out
+}
+
+// The value of `e` in a view position; a fresh owned value is held until its scope closes.
+fn sub(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    e: source.syntax.ExprId,
+) -> Result[List[ir.ValueId], String] {
+    match value_at(m, c, mut l, e, VIEW)? {
+        Some(v) => {
+            if l.owned {
+                hold_temp(m, c, mut l, v, type_at(c, e))
+            }
+            Ok(v)
+        }
+        None => Ok(ir.empty_list()),
+    }
+}
+
+fn local_value(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    local: u64,
+) -> List[ir.ValueId] {
+    local_words(mut l, local, 0, words(m, c, c.local_ty[local]))
+}
+
+fn home(mut l: Lower, local: u64, j: u64) -> ir.AddressId {
+    let p = binding(l, local).ptr
+    if p != check.NONE {
+        return address(mut l, ir.ValueBase(ir.ValueId(id: p)), [ir.Field(ir.narrow(j))])
+    }
+    let slot = binding(l, local).slot
+    slot_address(mut l, slot - ir.narrow(j))
+}
+
+fn slots_for(mut l: Lower, n: u64) -> u32 {
+    let size: u32 = if n == 0 {
+        1
+    } else {
+        ir.narrow(n)
+    }
+    let first = l.slots + size - 1
+    l.slots += size
+    first
+}
+
+fn settle(mut l: Lower, local: u64, x: List[ir.ValueId]) {
+    let s = slots_for(mut l, list.len(x))
+    let row = bind_local(mut l, local)
+    l.locals[row].slot = s
+    store_slots(mut l, s, x)
+}
+
+fn result_parts(c: check.Checked, t: u32) -> Option[(u32, u32)] {
+    if int.widen(t) >= list.len(c.tys) {
+        return None
+    }
+    match c.tys[int.widen(t)] {
+        types.ResultOf(ok: o, err: e) => Some((o, e)),
+        _ => None,
+    }
+}
+
+fn jump0(mut l: Lower, target: u32) {
+    jump(mut l, target, ir.empty_list())
+}
+
+fn jump1(mut l: Lower, target: u32, a: ir.ValueId) {
+    jump(mut l, target, [a])
+}
+
+fn jump2(mut l: Lower, target: u32, a: ir.ValueId, b: ir.ValueId) {
+    jump(mut l, target, [a, b])
+}
+
+fn runtime0(mut l: Lower, name: String, results: u64, fails: bool) -> List[ir.ValueId] {
+    runtime(mut l, name, ir.empty_list(), results, fails)
+}
+
+fn runtime1(
+    mut l: Lower,
+    name: String,
+    a: ir.ValueId,
+    results: u64,
+    fails: bool,
+) -> List[ir.ValueId] {
+    runtime(mut l, name, [a], results, fails)
+}
+
+fn runtime2(
+    mut l: Lower,
+    name: String,
+    a: ir.ValueId,
+    b: ir.ValueId,
+    results: u64,
+    fails: bool,
+) -> List[ir.ValueId] {
+    runtime(mut l, name, [a, b], results, fails)
+}
+
+fn runtime3(
+    mut l: Lower,
+    name: String,
+    a: ir.ValueId,
+    b: ir.ValueId,
+    c: ir.ValueId,
+    results: u64,
+    fails: bool,
+) -> List[ir.ValueId] {
+    runtime(mut l, name, [a, b, c], results, fails)
+}
+
+fn single_result(a: ir.ValueId) -> Result[Values, String] {
+    Ok(Some([a]))
+}
+
+fn pair_result(a: ir.ValueId, b: ir.ValueId) -> Result[Values, String] {
+    Ok(Some([a, b]))
+}
