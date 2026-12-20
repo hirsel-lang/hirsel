@@ -1,0 +1,793 @@
+// External HTTP/3 interop: the h3-image server against pinned quiche and quinn
+// clients in the upstream QUIC Interop Runner's `http3` case. The runner is the
+// oracle for the transfer: it counts handshakes, checks the QUIC version and
+// compares every download to its fixture byte for byte. The gate adds what the
+// runner does not check, from the client-side trace the runner decrypts:
+//
+// - the server's TLS EncryptedExtensions ALPN is exactly `h3`;
+// - in `goaway`, the server's GOAWAY IDs never increase and the last one is
+//   the first request stream it did not accept (RFC 9114 §5.2).
+//
+// `goaway` serves one 1 MiB file from a server that starts its GOAWAY drain
+// when it accepts the request (the image entrypoint's SERVER_PARAMS=goaway).
+// The gate stages the pinned runner tree beneath the work directory and edits
+// three exact passages of the copy: the simulator image digest, the
+// implementation list, and for `goaway` the http3 case's files and server
+// environment. Any upstream drift in those passages refuses the run.
+
+const RUNNER_REV: String = "6eefc1cd8ee7bf00a31ea902ffbfd420a6b83c2a"
+
+const SIMULATOR: String =
+    "martenseemann/quic-network-simulator@sha256:6f2ff16e82be32204b789eff2459ebfc23347979fe01713304a39270a889c678"
+
+const SERVER_IP4: String = "193.167.100.100"
+
+const SERVER_IP6: String = "fd00:cafe:cafe:100::100"
+
+const CLIENT_IP4: String = "193.167.0.100"
+
+const CLIENT_IP6: String = "fd00:cafe:cafe:0::100"
+
+const H3_GOAWAY: u64 = 7
+
+/// The pinned HTTP/3 client image and project URL of each supported peer.
+fn peer(name: String) -> Option[(String, String)] {
+    if name == "quiche" {
+        return Some((
+            "cloudflare/quiche-qns@sha256:8e89617262cb43fe2244ed02fe76c00f29fecb4fe0d287e3d41381b29dc9dfec",
+            "https://github.com/cloudflare/quiche",
+        ))
+    }
+    if name == "quinn" {
+        return Some((
+            "stammw/quinn-interop@sha256:66fb3e1abbf45208592860c57011099067f9b6f2c3187671967617a127624667",
+            "https://github.com/quinn-rs/quinn",
+        ))
+    }
+    None
+}
+
+/// The upstream http3 case's file list, and what `goaway` puts in its place.
+const HTTP3_FILES: String =
+    "    def get_paths_raw(self):\n        self._files = [\n            self._generate_random_file(5 * KB),\n            self._generate_random_file(10 * KB),\n            self._generate_random_file(500 * KB),\n        ]\n        return self._files\n\n    def check(self) -> TestResult:\n        super().check()\n        num_handshakes = self._count_handshakes()\n        if num_handshakes != 1:\n            logging.info(\"Expected exactly 1 handshake. Got: %d\", num_handshakes)\n            return TestResult.FAILED\n        if not self._check_version_and_files():\n            return TestResult.FAILED\n        return TestResult.SUCCEEDED\n\n\nclass TestCaseAmplificationLimit"
+
+const GOAWAY_FILES: String =
+    "    def get_paths_raw(self):\n        self._files = [\n            self._generate_random_file(1 * MB),\n        ]\n        return self._files\n\n    @staticmethod\n    def additional_envs():\n        return [\"SERVER_PARAMS=goaway\"]\n\n    def check(self) -> TestResult:\n        super().check()\n        num_handshakes = self._count_handshakes()\n        if num_handshakes != 1:\n            logging.info(\"Expected exactly 1 handshake. Got: %d\", num_handshakes)\n            return TestResult.FAILED\n        if not self._check_version_and_files():\n            return TestResult.FAILED\n        return TestResult.SUCCEEDED\n\n\nclass TestCaseAmplificationLimit"
+
+/// One server/client cell and what the gate learned about it.
+type Cell {
+    peer: String,
+    image: String,
+    url: String,
+    verdict: String,
+    runner: Option[String],
+    reason: Option[String],
+    alpn: List[String],
+    goaway: List[u64],
+    requests: List[u64]
+}
+
+fn split(text: String, sep: String) -> List[String] {
+    let mut out: List[String] = list.new()
+    let mut rest = clone(text)
+    while let Some((head, tail)) = std.string.split_once(rest, sep) {
+        list.push(mut out, string.from(head))
+        rest = string.from(tail)
+    }
+    list.push(mut out, take rest)
+    out
+}
+
+/// `text` with every occurrence of `from` replaced, and how many there were.
+fn replaced(text: String, from: String, to: String) -> (String, u64) {
+    let parts = split(text, from)
+    (joined(parts, to), list.len(parts) - 1)
+}
+
+/// The leading `major.minor` of the first `N.N.` in `text`.
+fn version(text: String) -> Option[(u64, u64)] {
+    for word in split(text, " ") {
+        let parts = split(clone(word), ".")
+        if list.len(parts) >= 3 {
+            if let (
+                Some(major),
+                Some(minor),
+            ) = (decimal(clone(parts[0])), decimal(clone(parts[1]))) {
+                return Some((major, minor))
+            }
+        }
+    }
+    None
+}
+
+fn at_least(v: Option[(u64, u64)], major: u64, minor: u64) -> bool {
+    match v {
+        Some((a, b)) => a > major || (a == major && b >= minor),
+        None => false,
+    }
+}
+
+/// An integer tshark printed in decimal or as 0x-prefixed hex.
+fn number(text: String) -> Option[u64] {
+    match std.string.strip_prefix(text, "0x") {
+        Some(hex) => {
+            let mut n = 0u64
+            if string.byte_len(hex) == 0 {
+                return None
+            }
+            for b in string.as_bytes(hex) {
+                let d: u64 = int.widen(nibble(b)?)
+                n = n * 16 + d
+            }
+            Some(n)
+        },
+        None => decimal(clone(text)),
+    }
+}
+
+fn nibble(b: u8) -> Option[u8] {
+    if b >= 48u8 && b <= 57u8 {
+        return Some(b - 48u8)
+    }
+    if b >= 97u8 && b <= 102u8 {
+        return Some(b - 87u8)
+    }
+    if b >= 65u8 && b <= 70u8 {
+        return Some(b - 55u8)
+    }
+    None
+}
+
+/// The bytes of tshark's hex rendering of a byte field, with or without `:`.
+fn hex_bytes(text: String) -> Option[Bytes] {
+    let (digits, _) = replaced(text, ":", "")
+    let raw = string.as_bytes(digits)
+    if list.len(raw) % 2 != 0 {
+        return None
+    }
+    let mut out: Bytes = list.new()
+    let mut i = 0u64
+    while i < list.len(raw) {
+        let hi = nibble(raw[i])?
+        let lo = nibble(raw[i + 1])?
+        list.push(mut out, hi * 16u8 + lo)
+        i = i + 2
+    }
+    Some(out)
+}
+
+/// The QUIC variable-length integer (RFC 9000 §16) that is all of `data`.
+fn varint(data: Bytes) -> Option[u64] {
+    if list.is_empty(data) {
+        return None
+    }
+    let shift: u64 = int.widen(data[0] >> 6)
+    let len = 1u64 << shift
+    if list.len(data) != len {
+        return None
+    }
+    let mut value: u64 = int.widen(data[0] & 63u8)
+    for i in 1u64 .. len {
+        let b: u64 = int.widen(data[i])
+        value = (value << 8) | b
+    }
+    Some(value)
+}
+
+fn json_text(s: String) -> String {
+    let mut out = "\""
+    let mut at = 0u64
+    while let Some((c, next)) = string.next_scalar(s, at) {
+        at = next
+        if c == '"' {
+            string.push(mut out, "\\\"")
+        } else if c == '\\' {
+            string.push(mut out, "\\\\")
+        } else if c < ' ' {
+            string.push_char(mut out, ' ')
+        } else {
+            string.push_char(mut out, c)
+        }
+    }
+    string.push(mut out, "\"")
+    out
+}
+
+fn json_opt(s: Option[String]) -> String {
+    match s {
+        Some(t) => json_text(t),
+        None => "null",
+    }
+}
+
+fn json_texts(xs: List[String]) -> String {
+    let mut parts: List[String] = list.new()
+    for x in xs {
+        list.push(mut parts, json_text(clone(x)))
+    }
+    "[\(joined(parts, ", "))]"
+}
+
+fn json_numbers(xs: List[u64]) -> String {
+    let mut parts: List[String] = list.new()
+    for x in xs {
+        list.push(mut parts, "\(x)")
+    }
+    "[\(joined(parts, ", "))]"
+}
+
+fn summary(case: String, cells: List[Cell]) -> String {
+    let mut rows: List[String] = list.new()
+    for c in cells {
+        list.push(
+            mut rows, "    {\"server\": \"hirsel\", \"peer\": \(json_text(clone(c.peer))), \"image\": \(json_text(clone(c.image))), \"case\": \(json_text(clone(case))), \"verdict\": \(json_text(clone(c.verdict))), \"runner_result\": \(json_opt(clone(c.runner))), \"reason\": \(json_opt(clone(c.reason))), \"alpn\": \(json_texts(c.alpn)), \"goaway\": \(json_numbers(c.goaway)), \"requests\": \(json_numbers(c.requests))}",
+        )
+    }
+    "{\n  \"mode\": \"interop\",\n  \"runner\": \"\(RUNNER_REV)\",\n  \"simulator\": \"\(SIMULATOR)\",\n  \"cells\": [\n\(joined(rows, ",\n"))\n  ]\n}\n"
+}
+
+fn read_text(g: Gate, path: String) -> Result[String, String] waits {
+    let mut data: Bytes = list.new()
+    std.file.read(g.work, mut data, clone(path)) ?=> |_| "cannot read \(path)"
+    Ok(string.lossy_utf8(data))
+}
+
+/// Replaces the one exact `from` passage of a staged runner file.
+fn patch(g: Gate, path: String, from: String, to: String) -> Result[(), String] waits {
+    let text = read_text(g, clone(path))?
+    let (out, n) = replaced(text, from, to)
+    if n != 1 {
+        return Error("pinned QNS runner \(path) changed: expected one patched passage, found \(n)")
+    }
+    put(g, path, out)
+}
+
+fn run_env(
+    g: Gate,
+    program: String,
+    argv: List[String],
+    env: List[(String, Bytes)],
+    label: String,
+    path: String,
+    seconds: u64,
+) -> Ran waits {
+    let mut c = match start(g, program, argv, env, label, path) {
+        Ok(take c) => take c,
+        Error(m) => return Ran(code: None, out: "", err: m),
+    }
+    let until = deadline(g, seconds)
+    let finished = drain_alone(g, mut c, until)
+    settle(g, take c, finished, program, seconds, until)
+}
+
+/// Checks the host tools and stages the pinned runner tree at `stage`.
+fn stage(
+    g: Gate,
+    source: String,
+    stage: String,
+    tag: String,
+    case: String,
+    peers: List[String],
+) -> Result[(), String] waits {
+    let engine = must(g, "docker", ["version", "--format", "{{.Server.Version}}"], "work", "", 60)?
+    if !at_least(version(string.from(std.string.trim(engine))), 28, 1) {
+        return Error(
+            "the QNS simulator's interface_name needs Docker Engine >= 28.1, found \(std.string.trim(engine))",
+        )
+    }
+    let tshark = must(g, "tshark", ["--version"], "work", "", 60)?
+    let first = match std.string.next_line(tshark, 0) {
+        Some((line, _)) => string.from(line),
+        None => "",
+    }
+    if !at_least(version(clone(first)), 4, 5) {
+        return Error("QNS needs tshark >= 4.5, found \(first)")
+    }
+    let _ = must(g, "editcap", ["--version"], "work", "", 60)?
+    let head = must(g, "git", ["-C", clone(source), "rev-parse", "HEAD"], "work", "", 60)?
+    if std.string.trim(head) != RUNNER_REV {
+        return Error("QNS runner is at \(std.string.trim(head)), expected \(RUNNER_REV)")
+    }
+    let _ = std.dir.remove_all(g.work, clone(stage))
+    let _ = std.dir.create_dir_all(g.work, clone(stage)) ?=> |_| "cannot create \(stage)"
+    let _ = must(
+        g,
+        "git",
+        ["-C", clone(source), "archive", "-o", "\(g.dir)/\(stage).tar", RUNNER_REV],
+        "work",
+        "",
+        120,
+    )?
+    let _ = must(
+        g,
+        "tar",
+        ["-xf", "\(g.dir)/\(stage).tar", "-C", "\(g.dir)/\(stage)"],
+        "work",
+        "",
+        120,
+    )?
+    patch(
+        g, "\(stage)/docker-compose.yml",
+        "image: martenseemann/quic-network-simulator\n", "image: \(SIMULATOR)\n",
+    )?
+    let mut rows: List[
+        String,
+    ] = [
+        "  \"hirsel\": {\"image\": \(json_text(clone(tag))), \"url\": \"https://github.com/hirsel-lang/hirsel\", \"role\": \"server\"}",
+    ]
+    for p in peers {
+        let Some((image, url)) = peer(clone(p)) else {
+            return Error("unknown peer \(p)")
+        }
+        list.push(
+            mut rows, "  \(json_text(clone(p))): {\"image\": \(json_text(image)), \"url\": \(json_text(url)), \"role\": \"client\"}",
+        )
+    }
+    put(g, "\(stage)/implementations_quic.json", "{\n\(joined(rows, ",\n"))\n}\n")?
+    if case == "goaway" {
+        patch(g, "\(stage)/testcases_quic.py", HTTP3_FILES, GOAWAY_FILES)?
+    }
+    let _ = must(g, "docker", ["pull", SIMULATOR], "work", "", 600)?
+    let _ = must(g, "docker", ["image", "inspect", clone(tag)], "work", "", 60)?
+    Ok(())
+}
+
+/// Every value tshark printed for each matching frame, one list per field.
+fn fields(
+    g: Gate,
+    pcap: String,
+    keylog: Option[String],
+    http3: bool,
+    filter: String,
+    names: List[String],
+) -> Result[List[List[List[String]]], String] waits {
+    let mut argv: List[String] = ["-n", "-r", clone(pcap)]
+    if let Some(k) = keylog {
+        list.push(mut argv, "-o")
+        list.push(mut argv, "tls.keylog_file:\(k)")
+    }
+    if !http3 {
+        list.push(mut argv, "--disable-protocol")
+        list.push(mut argv, "http3")
+    }
+    for w in [
+        "-d",
+        "udp.port==443,quic",
+        "-Y",
+        clone(filter),
+        "-T",
+        "fields",
+        "-E",
+        "separator=/t",
+        "-E",
+        "occurrence=a",
+        "-E",
+        "aggregator=,",
+    ] {
+        list.push(mut argv, clone(w))
+    }
+    for n in names {
+        list.push(mut argv, "-e")
+        list.push(mut argv, clone(n))
+    }
+    let r = run(g, "tshark", argv, "work", "", 300)
+    if r.code != Some(0u8) && string.byte_len(r.out) == 0 {
+        return Error("tshark \(filter) failed\n\(tail(r.err, 4000))")
+    }
+    let mut frames: List[List[List[String]]] = list.new()
+    for line in lines(r.out) {
+        let mut frame: List[List[String]] = list.new()
+        let cols = split(line, "\t")
+        for i in 0u64 .. list.len(names) {
+            let mut values: List[String] = list.new()
+            if i < list.len(cols) && string.byte_len(cols[i]) > 0 {
+                for v in split(clone(cols[i]), ",") {
+                    list.push(mut values, clone(v))
+                }
+            }
+            list.push(mut frame, take values)
+        }
+        list.push(mut frames, take frame)
+    }
+    Ok(frames)
+}
+
+fn direction(ip4: String, ip6: String) -> String {
+    "(quic && !icmp && !icmpv6) && (ip.src==\(ip4) || ipv6.src==\(ip6)) && "
+}
+
+/// The server's EncryptedExtensions ALPN values, sorted and unique.
+fn alpn(g: Gate, pcap: String, keylog: Option[String]) -> Result[List[String], String] waits {
+    let field = "tls.handshake.extensions_alpn_str"
+    let frames = fields(
+        g,
+        pcap,
+        keylog,
+        false, "\(direction(SERVER_IP4, SERVER_IP6))tls.handshake.type == 8 && \(field)",
+        [field],
+    )?
+    let mut seen: List[String] = list.new()
+    for f in frames {
+        for v in f[0] {
+            if !list.contains(seen, v) {
+                list.push(mut seen, clone(v))
+            }
+        }
+    }
+    list.sort_ordered(mut seen)
+    Ok(seen)
+}
+
+/// The server's GOAWAY IDs in trace order, and the client's request stream IDs.
+fn goaway(
+    g: Gate,
+    pcap: String,
+    keylog: Option[String],
+) -> Result[(List[u64], List[u64]), String] waits {
+    let frames = fields(
+        g,
+        clone(pcap),
+        clone(keylog),
+        true, "\(direction(SERVER_IP4, SERVER_IP6))http3.frame_type == \(H3_GOAWAY)",
+        ["http3.frame_type", "http3.frame_payload"],
+    )?
+    let mut ids: List[u64] = list.new()
+    for f in frames {
+        // A frame with an empty payload prints no payload value, so the two
+        // lists pair up only when every frame in the packet carries one.
+        if list.len(f[0]) != list.len(f[1]) {
+            return Error("cannot pair HTTP/3 frame types with payloads in a GOAWAY packet")
+        }
+        for i in 0u64 .. list.len(f[0]) {
+            let Some(t) = number(clone(f[0][i])) else {
+                return Error("unreadable HTTP/3 frame type \(f[0][i])")
+            }
+            if t == H3_GOAWAY {
+                let Some(payload) = hex_bytes(clone(f[1][i])) else {
+                    return Error("unreadable GOAWAY payload \(f[1][i])")
+                }
+                let Some(id) = varint(payload) else {
+                    return Error("unreadable GOAWAY payload \(f[1][i])")
+                }
+                list.push(mut ids, id)
+            }
+        }
+    }
+    let streams = fields(
+        g,
+        pcap,
+        keylog,
+        true, "\(direction(CLIENT_IP4, CLIENT_IP6))quic.stream.stream_id",
+        ["quic.stream.stream_id"],
+    )?
+    let mut requests: List[u64] = list.new()
+    for f in streams {
+        for v in f[0] {
+            let Some(id) = number(clone(v)) else {
+                return Error("unreadable stream ID \(v)")
+            }
+            if id % 4 == 0 && !list.contains(requests, id) {
+                list.push(mut requests, id)
+            }
+        }
+    }
+    list.sort_ordered(mut requests)
+    Ok((ids, requests))
+}
+
+/// RFC 9114 §5.2: the server's GOAWAY IDs never increase, and the last one is
+/// the first request stream it did not accept: the one after the single
+/// request, since the drain starts only once that request is accepted.
+fn goaway_reason(ids: List[u64], requests: List[u64]) -> Option[String] {
+    if list.len(requests) != 1 {
+        return Some("expected one client request stream, saw \(json_numbers(requests))")
+    }
+    if list.is_empty(ids) {
+        return Some("the server sent no GOAWAY")
+    }
+    for i in 1u64 .. list.len(ids) {
+        if ids[i] > ids[i - 1] {
+            return Some("GOAWAY IDs increased: \(json_numbers(ids))")
+        }
+    }
+    let expected = requests[0] + 4
+    if ids[list.len(ids) - 1] != expected {
+        return Some(
+            "last GOAWAY(\(ids[list.len(ids) - 1])), expected GOAWAY(\(expected)) after request \(requests[0])",
+        )
+    }
+    None
+}
+
+/// The one text element of the array field `key`.
+fn only_text(doc: std.json.Json, key: String) -> Option[String] {
+    let a = std.json.field(doc, key)?
+    if std.json.array_len(a)? != 1 {
+        return None
+    }
+    Some(string.from(std.json.as_text(std.json.array_get(a, 0)?)?))
+}
+
+/// The runner's own verdict on the cell from its JSON matrix.
+fn runner_result(raw: String, p: String) -> Result[String, String] {
+    region r {
+        let Ok(doc) = std.json.parse(r, clone(raw)) else {
+            return Error("unreadable QNS result matrix")
+        }
+        if only_text(doc, "servers") != Some("hirsel")
+            || only_text(doc, "clients") != Some(clone(p)) {
+            return Error("missing or incorrect QNS server/client identity")
+        }
+        let Some(rows) = std.json.field(doc, "results") else {
+            return Error("missing QNS result row")
+        }
+        if std.json.array_len(rows) != Some(1) {
+            return Error("missing or invalid QNS result row")
+        }
+        let Some(row) = std.json.array_get(rows, 0) else {
+            return Error("missing QNS result row")
+        }
+        let Some(n) = std.json.array_len(row) else {
+            return Error("invalid QNS result row")
+        }
+        let mut found: List[String] = list.new()
+        for i in 0u64 .. n {
+            let Some(cell) = std.json.array_get(row, i) else {
+                continue
+            }
+            if let (
+                Ok(name),
+                Ok(result),
+            ) = (std.json.text_field(cell, "name"), std.json.text_field(cell, "result")) {
+                if name == "http3" {
+                    list.push(mut found, take result)
+                }
+            }
+        }
+        if list.len(found) != 1 {
+            return Error("missing or duplicate QNS case")
+        }
+        Ok(clone(found[0]))
+    }
+}
+
+/// Runs one cell in the staged runner and judges it.
+fn run_cell(g: Gate, mut c: Cell, stage: String, tag: String, case: String) waits {
+    if let Error(_) = must(g, "docker", ["pull", clone(c.image)], "work", "", 600) {
+        c.reason = Some("could not pull the pinned \(c.peer) HTTP/3 client image \(c.image)")
+        return
+    }
+    // The upstream runner names its containers explicitly. Refuse an occupied
+    // name before running so its docker cp cannot read another job's logs.
+    let names = match must(g, "docker", ["ps", "-a", "--format", "{{.Names}}"], "work", "", 60) {
+        Ok(n) => lines(n),
+        Error(m) => {
+            c.reason = Some(m)
+            return
+        },
+    }
+    let mut occupied: List[String] = list.new()
+    for n in ["client", "server", "sim"] {
+        if list.contains(names, n) {
+            list.push(mut occupied, string.from(n))
+        }
+    }
+    if !list.is_empty(occupied) {
+        c.reason = Some("QNS container names already in use: \(joined(occupied, ", "))")
+        return
+    }
+    let logs = "\(stage)/logs-\(c.peer)"
+    let matrix = "\(stage)/\(c.peer).json"
+    let env: List[
+        (String, Bytes),
+    ] = [
+        ("COMPOSE_PROJECT_NAME", string.into_bytes("qns-interop-\(c.peer)")),
+        ("COMPOSE_ANSI", string.into_bytes("never")),
+        ("COMPOSE_PROGRESS", string.into_bytes("plain")),
+    ]
+    let ran = run_env(
+        g,
+        "runner",
+        [
+            "run.py",
+            "-s",
+            "hirsel",
+            "-c",
+            clone(c.peer),
+            "-t",
+            "http3",
+            "-d",
+            "-l", "\(g.dir)/\(logs)",
+            "-j", "\(g.dir)/\(matrix)",
+        ],
+        clone(env),
+        "work",
+        clone(stage),
+        300,
+    )
+    // Compose needs nonempty volumes and images even for project teardown.
+    let mut down = clone(env)
+    list.push(mut down, ("CLIENT", string.into_bytes(clone(c.image))))
+    list.push(mut down, ("SERVER", string.into_bytes(clone(tag))))
+    for v in ["CERTS", "CLIENT_WWW", "CLIENT_DOWNLOADS", "SERVER_WWW", "SERVER_DOWNLOADS"] {
+        list.push(mut down, (string.from(v), string.into_bytes("\(g.dir)/\(stage)")))
+    }
+    let teardown = run_env(
+        g,
+        "docker",
+        ["compose", "--env-file", "empty.env", "down"],
+        down,
+        "work",
+        clone(stage),
+        60,
+    )
+    let raw = match read_text(g, clone(matrix)) {
+        Ok(t) => t,
+        Error(_) => {
+            let exit = match ran.code {
+                Some(n) => "exit \(n)",
+                None => "no exit",
+            }
+            c
+                .reason = Some(
+                "the QNS runner wrote no result matrix (\(exit))\n\(tail(ran.out, 4000))\(tail(ran.err, 4000))",
+            )
+            return
+        },
+    }
+    if teardown.code != Some(0u8) {
+        c.reason = Some("docker compose down failed\n\(tail(teardown.err, 4000))")
+        return
+    }
+    let result = match runner_result(raw, clone(c.peer)) {
+        Ok(r) => r,
+        Error(m) => {
+            c.reason = Some(m)
+            return
+        },
+    }
+    c.runner = Some(clone(result))
+    if result == "failed" {
+        c.verdict = "failed"
+        c.reason = Some("QNS reported a failed case")
+        return
+    }
+    if result != "succeeded" {
+        c.reason = Some("QNS case result was \(result)")
+        return
+    }
+    // The runner injects the client's TLS secrets into the trace it keeps.
+    let cell_logs = "\(g.dir)/\(logs)/hirsel_\(c.peer)/http3"
+    let pcap = "\(cell_logs)/sim/trace_node_left.pcap"
+    let mut probe: Bytes = list.new()
+    let keylog = match std.file.read(
+        g.work,
+        mut probe, "\(logs)/hirsel_\(c.peer)/http3/client/keys.log",
+    ) {
+        Ok(_) => Some("\(cell_logs)/client/keys.log"),
+        Error(_) => None,
+    }
+    match alpn(g, clone(pcap), clone(keylog)) {
+        Ok(a) => {
+            c.alpn = a
+        },
+        Error(m) => {
+            c.reason = Some(m)
+            return
+        },
+    }
+    if list.is_empty(c.alpn) {
+        c.reason = Some("missing server TLS EncryptedExtensions ALPN")
+        return
+    }
+    if c.alpn != ["h3"] {
+        c.verdict = "failed"
+        c.reason = Some("unexpected server ALPN \(json_texts(c.alpn))")
+        return
+    }
+    if case == "goaway" {
+        match goaway(g, pcap, keylog) {
+            Ok((ids, requests)) => {
+                c.goaway = ids
+                c.requests = requests
+            },
+            Error(m) => {
+                c.reason = Some(m)
+                return
+            },
+        }
+        if list.is_empty(c.requests) {
+            c.reason = Some("no client request stream in the trace")
+            return
+        }
+        if let Some(m) = goaway_reason(c.goaway, c.requests) {
+            c.verdict = "failed"
+            c.reason = Some(m)
+            return
+        }
+    }
+    c.verdict = "succeeded"
+}
+
+/// The interop mode: 0 when every requested cell succeeded.
+fn interop_gate(g: Gate, all: List[String], tag: String) -> u8 waits {
+    let Some(source) = option(all, "--qns-runner") else {
+        say(g, usage())
+        return 2
+    }
+    let case = match option(all, "--case") {
+        Some(c) => c,
+        None => "http3",
+    }
+    if case != "http3" && case != "goaway" {
+        say(g, "--case is http3 or goaway")
+        return 2
+    }
+    let names = split(
+        match option(all, "--peers") {
+            Some(p) => p,
+            None => "quiche,quinn",
+        },
+        ",",
+    )
+    let mut cells: List[Cell] = list.new()
+    for n in names {
+        let Some((image, url)) = peer(clone(n)) else {
+            say(g, "--peers names quiche, quinn or both")
+            return 2
+        }
+        for c in cells {
+            if c.peer == n {
+                say(g, "--peers names quiche, quinn or both")
+                return 2
+            }
+        }
+        list.push(
+            mut cells,
+            Cell(
+                peer: clone(n),
+                image: image,
+                url: url,
+                verdict: "incomplete",
+                runner: None,
+                reason: None,
+                alpn: list.new(),
+                goaway: list.new(),
+                requests: list.new(),
+            ),
+        )
+    }
+    let runner = "interop/runner"
+    match stage(g, source, runner, clone(tag), clone(case), names) {
+        Ok(_) => {
+            for i in 0u64 .. list.len(cells) {
+                run_cell(g, mut cells[i], runner, clone(tag), clone(case))
+            }
+        },
+        Error(m) => {
+            for i in 0u64 .. list.len(cells) {
+                cells[i].reason = Some("QNS setup: \(m)")
+            }
+        },
+    }
+    if let Error(m) = put(g, "interop/matrix.json", summary(clone(case), cells)) {
+        say(g, m)
+        return 1
+    }
+    let mut failed = false
+    for c in cells {
+        let why = match c.reason {
+            Some(r) => " (\(r))",
+            None => "",
+        }
+        say(g, "QNS external hirsel/\(c.peer)/\(case): \(c.verdict)\(why)")
+        if c.verdict != "succeeded" {
+            failed = true
+        }
+    }
+    if failed {
+        1
+    } else {
+        0
+    }
+}
