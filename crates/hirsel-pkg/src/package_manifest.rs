@@ -80,7 +80,7 @@ pub fn package_document(
     bytes: &[u8],
     is_workspace: &mut bool,
 ) -> Result<hirsel_config_schema::Document<'static>, hirsel_config_schema::Report> {
-    hirsel_data::decode_with_root(
+    hirsel_config_schema::decode_with_root(
         bytes,
         &[cfg::Package::schema(), cfg::Workspace::schema()],
         hirsel_config_schema::Limits {

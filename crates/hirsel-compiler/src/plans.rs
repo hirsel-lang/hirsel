@@ -9,12 +9,12 @@ use std::sync::OnceLock;
 use std::sync::atomic::AtomicBool;
 
 /// The plans executable's file name in the toolchain's `libexec/hirsel`.
-pub const WORKER_NAME: &str = "hirsel-plans";
+const WORKER_NAME: &str = "hirsel-plans";
 /// The file beside it that pins its bytes under [`crate::pinned::WORKER_DIGEST_DOMAIN`].
-pub const PIN_NAME: &str = "hirsel-plans.pin";
+const PIN_NAME: &str = "hirsel-plans.pin";
 /// The packed Place tool beside the plans: `hirsel-packed-place <verb>` answers one
 /// std codec request on standard input with one reply on standard output.
-pub const PACKED_PLACE_NAME: &str = "hirsel-packed-place";
+const PACKED_PLACE_NAME: &str = "hirsel-packed-place";
 /// The file beside it that pins its bytes.
 pub const PACKED_PLACE_PIN_NAME: &str = "hirsel-packed-place.pin";
 

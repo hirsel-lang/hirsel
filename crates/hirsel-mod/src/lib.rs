@@ -13,7 +13,7 @@ pub use assemble::{
     Assembly, FileAssembly, Refused, Source, Verified, VerifiedDelta, VerifiedFile, assemble,
     assemble_file, named,
 };
-pub use geometry::{BLOCK, Block, Density, File, Geometry, Part, SectionId};
+pub use geometry::{BLOCK, Density, Geometry, SectionId};
 
 pub use read::{
     ACTIVATOR, BindingCandidate, BindingOperation, BindingTable, Descriptor, DevBinding, Handoff,

@@ -5,7 +5,7 @@ pub mod launch;
 
 pub use hirsel_core_layout::COMPUTE_WIRE_BYTES_MAX;
 use hirsel_data::{Descriptor, quote};
-pub use hirsel_data::{Document, Limits, PathPart, decode};
+pub use hirsel_data::{Document, Limits, PathPart, decode_with_root};
 use serde_json::Value;
 #[cfg(test)]
 hirsel_guard::install!();
@@ -53,10 +53,6 @@ pub fn read_bounded(input: impl std::io::Read) -> std::io::Result<Vec<u8>> {
         .take(Limits::default().input_bytes as u64 + 1)
         .read_to_end(&mut bytes)?;
     Ok(bytes)
-}
-
-pub fn std_sources(root: &std::path::Path) -> std::io::Result<Vec<(String, String)>> {
-    Ok(std_package(root)?.sources)
 }
 
 pub fn std_package(root: &std::path::Path) -> std::io::Result<pkg_v1::Package> {

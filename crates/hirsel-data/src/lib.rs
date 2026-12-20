@@ -7,7 +7,8 @@ pub mod image;
 mod read;
 mod report;
 pub mod validate;
-pub use report::{Issue, Origin, Outcome, Report, Role, RuleSite};
+use report::{Issue, Origin, Role, RuleSite};
+pub use report::{Outcome, Report};
 mod scalar;
 mod syntax;
 
@@ -22,7 +23,7 @@ pub struct Span {
     pub end: u32,
 }
 
-pub use edit::{Edit, PathPart, quote};
+pub use edit::{PathPart, quote};
 pub use read::{decode, decode_with_root, pre_read_strings, project_field, structure};
 
 #[derive(Clone, Copy, Debug)]
@@ -138,7 +139,7 @@ enum Body {
     Sum(Vec<Case>),
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Nominal {
+struct Nominal {
     pub module: String,
     pub name: String,
     body: Body,
@@ -163,10 +164,6 @@ impl Descriptor {
     }
     pub fn digest(&self) -> &str {
         &self.digest
-    }
-    /// The first reachable nominal that declares a validation hook.
-    pub fn hooked(&self) -> Option<&Nominal> {
-        self.types.iter().find(|t| t.validate.is_some())
     }
     /// The index of each type with a validation hook, in descriptor order.
     pub fn hooks(&self) -> impl Iterator<Item = usize> + '_ {

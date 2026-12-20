@@ -5,7 +5,7 @@
 //! JSON stdout reply, and bounded stderr diagnostics.
 
 use crate::{Caps, Limit, Refusal, Service, host, supervise, worker};
-pub use hirsel_core_ids::authority::AuthorityVerdict;
+pub(crate) use hirsel_core_ids::authority::AuthorityVerdict;
 use hirsel_core_ids::hirsel_version::HirselVersion;
 use hirsel_core_ids::{ContentHash, PackageId};
 use serde::de::{self, SeqAccess, Visitor};
@@ -18,7 +18,7 @@ use std::fmt;
 use std::sync::atomic::AtomicBool;
 
 /// Internal worker entry recognized by the driver and its contract evaluator.
-pub const WORKER_ARG: &str = "__check-library";
+pub(crate) const WORKER_ARG: &str = "__check-library";
 pub(crate) mod staged;
 pub(crate) mod wire;
 use wire::{
@@ -26,7 +26,7 @@ use wire::{
 };
 
 /// Set in the environment of every confined worker.
-pub const SEAL_ENV: &str = "HIRSEL_WORKER_SEAL";
+pub(crate) const SEAL_ENV: &str = "HIRSEL_WORKER_SEAL";
 
 /// Run by a Hirsel program's runtime before `main`, so before it reads any
 /// input: seals the process when [`SEAL_ENV`] is set. A
@@ -84,14 +84,14 @@ impl CheckLibraryCaps {
 /// One closure entry in a [`CheckLibraryRequest`]: its claimed library
 /// root and expanded canonical `C` bytes.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct LibraryEntry<'a> {
+pub(crate) struct LibraryEntry<'a> {
     pub root: ContentHash,
     pub content: &'a [u8],
 }
 
 /// One registry-verified release history tuple for a child package (`registry.md` §2).
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct HistoryRow {
+pub(crate) struct HistoryRow {
     pub origin: String,
     pub identity: String,
     pub version: String,
@@ -99,7 +99,7 @@ pub struct HistoryRow {
 }
 
 #[derive(Clone, Copy, Debug)]
-pub struct CheckLibraryRequest<'a> {
+pub(crate) struct CheckLibraryRequest<'a> {
     pub root: ContentHash,
     pub content: &'a [u8],
     pub closure: &'a [LibraryEntry<'a>],
@@ -109,7 +109,7 @@ pub struct CheckLibraryRequest<'a> {
 #[derive(Clone, Debug, Eq, PartialEq, Deserialize)]
 #[cfg_attr(test, derive(Serialize))]
 #[serde(deny_unknown_fields)]
-pub struct CheckedHeader {
+pub(crate) struct CheckedHeader {
     pub identity: String,
     pub version: String,
     pub min_hirsel: String,
@@ -119,7 +119,7 @@ pub struct CheckedHeader {
 /// One dependency binding in canonical `C` order (`registry.md` §2):
 /// `[alias, id, "toolchain"] | [alias, id, "exact", tested_root] | [alias, id, "floor", tested_root, bound_version]`.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub enum CheckedBinding {
+pub(crate) enum CheckedBinding {
     Toolchain {
         alias: String,
         id: String,
@@ -250,7 +250,7 @@ impl<'de> Deserialize<'de> for CheckedBinding {
 #[derive(Clone, Debug, Eq, PartialEq, Deserialize)]
 #[cfg_attr(test, derive(Serialize))]
 #[serde(deny_unknown_fields)]
-pub struct InterfaceV1 {
+pub(crate) struct InterfaceV1 {
     pub version: u32,
     pub package: PackageId,
     pub modules: Vec<InterfaceModule>,
@@ -259,7 +259,7 @@ pub struct InterfaceV1 {
 #[derive(Clone, Debug, Eq, PartialEq, Deserialize)]
 #[cfg_attr(test, derive(Serialize))]
 #[serde(deny_unknown_fields)]
-pub struct InterfaceModule {
+pub(crate) struct InterfaceModule {
     pub path: Vec<String>,
     pub extends_core: bool,
     #[serde(deserialize_with = "Deserialize::deserialize")]
@@ -270,7 +270,7 @@ pub struct InterfaceModule {
 #[derive(Clone, Debug, Eq, PartialEq, Deserialize)]
 #[cfg_attr(test, derive(Serialize))]
 #[serde(deny_unknown_fields)]
-pub struct InterfaceItem {
+pub(crate) struct InterfaceItem {
     pub definition: String,
     pub name: String,
     pub kind: String,
@@ -283,7 +283,7 @@ pub struct InterfaceItem {
 #[derive(Clone, Debug, Eq, PartialEq, Deserialize)]
 #[cfg_attr(test, derive(Serialize))]
 #[serde(deny_unknown_fields)]
-pub struct CarriedAuthority {
+pub(crate) struct CarriedAuthority {
     pub takes: Vec<String>,
     pub returns: Vec<String>,
 }
@@ -291,7 +291,7 @@ pub struct CarriedAuthority {
 #[derive(Clone, Debug, Eq, PartialEq, Deserialize)]
 #[cfg_attr(test, derive(Serialize))]
 #[serde(deny_unknown_fields)]
-pub struct ReachedAuthority {
+pub(crate) struct ReachedAuthority {
     pub kinds: Vec<String>,
     pub operations: BTreeSet<String>,
     pub provided: Vec<String>,
@@ -302,7 +302,7 @@ pub struct ReachedAuthority {
 #[derive(Clone, Debug, Eq, PartialEq, Deserialize)]
 #[cfg_attr(test, derive(Serialize))]
 #[serde(deny_unknown_fields)]
-pub struct AuthorityCard {
+pub(crate) struct AuthorityCard {
     pub carried: BTreeMap<String, CarriedAuthority>,
     pub reached: BTreeMap<String, ReachedAuthority>,
     pub verdict: AuthorityVerdict,
@@ -311,7 +311,7 @@ pub struct AuthorityCard {
 #[derive(Clone, Debug, Eq, PartialEq, Deserialize)]
 #[cfg_attr(test, derive(Serialize))]
 #[serde(deny_unknown_fields)]
-pub struct CheckedLibrary {
+pub(crate) struct CheckedLibrary {
     pub root: String,
     pub header: CheckedHeader,
     pub bindings: Vec<CheckedBinding>,
@@ -334,7 +334,7 @@ impl CheckedLibrary {
 }
 
 /// Parse a 64-character lowercase hex digest (`registry.md` §1).
-pub fn parse_digest(text: &str) -> Option<ContentHash> {
+pub(crate) fn parse_digest(text: &str) -> Option<ContentHash> {
     hirsel_core_ids::hex::decode_lower_32(text).map(ContentHash)
 }
 

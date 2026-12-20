@@ -337,7 +337,3 @@ pub fn compiler_executable() -> io::Result<PathBuf> {
 pub(super) fn compiler_path_is_named(executable: &Path) -> io::Result<bool> {
     executable.try_exists()
 }
-
-pub fn compiler_executable_metadata(executable: &Path) -> io::Result<std::fs::Metadata> {
-    executable.metadata()
-}

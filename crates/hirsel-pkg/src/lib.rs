@@ -4,7 +4,7 @@
 pub mod bundled {
     include!(concat!(env!("OUT_DIR"), "/bundled.rs"));
 }
-pub mod exec_binding;
+mod exec_binding;
 mod fs;
 pub mod grant;
 

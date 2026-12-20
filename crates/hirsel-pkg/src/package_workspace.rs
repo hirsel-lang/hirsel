@@ -2,7 +2,6 @@ use crate::package_content::{ARCHIVE_LIMIT, Id, Root};
 use crate::package_dir::MANIFEST;
 use crate::package_files::{Captured, FileId, WalkError, open_directory, walk};
 use crate::package_manifest::{Dependency, Manifest, Package, SourceLocation};
-use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io;

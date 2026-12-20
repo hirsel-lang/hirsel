@@ -4,15 +4,6 @@
 //! that cap, before anything is allocated for it.
 
 use std::fmt;
-use std::io;
-
-/// One frame of `bytes` at `level`, recording its content size.
-pub fn encode(bytes: &[u8], level: i32) -> io::Result<Vec<u8>> {
-    let mut frame = Vec::with_capacity(zstd_safe::compress_bound(bytes.len()));
-    zstd_safe::compress(&mut frame, bytes, level)
-        .map_err(|code| io::Error::other(zstd_safe::get_error_name(code)))?;
-    Ok(frame)
-}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Refused {
@@ -35,12 +26,6 @@ impl fmt::Display for Refused {
 }
 
 impl std::error::Error for Refused {}
-
-impl From<Refused> for io::Error {
-    fn from(refused: Refused) -> Self {
-        io::Error::new(io::ErrorKind::InvalidData, refused)
-    }
-}
 
 /// The content size `frame` records, when it records one of at most `max`.
 pub fn recorded_size(frame: &[u8], max: usize) -> Result<usize, Refused> {
@@ -69,37 +54,36 @@ pub fn decode_into(out: &mut Vec<u8>, frame: &[u8], size: usize) -> Result<(), R
     Ok(())
 }
 
-/// The content of `frame`, when it records a size of at most `max` and holds
-/// exactly that.
-#[cfg(test)]
-fn decode_bounded(frame: &[u8], max: usize) -> Result<Vec<u8>, Refused> {
-    let size = recorded_size(frame, max)?;
-    let mut out = Vec::with_capacity(size);
-    decode_into(&mut out, frame, size)?;
-    Ok(out)
-}
-
-/// A frame header (RFC 8878 §3.1.1) that records `size` bytes of content,
-/// followed by one empty last raw block: a frame whose header lies.
-#[cfg(test)]
-fn forged_frame(size: u64) -> Vec<u8> {
-    // Magic, then a descriptor with an 8-byte content size field (bits 7-6 =
-    // 3) and the single-segment flag (bit 5), so no window descriptor.
-    let mut frame = vec![0x28, 0xb5, 0x2f, 0xfd, 0xe0];
-    frame.extend_from_slice(&size.to_le_bytes());
-    // Block header: last block, raw, size 0.
-    frame.extend_from_slice(&[0x01, 0x00, 0x00]);
-    frame
-}
-
 #[cfg(test)]
 mod frame_laws {
     use super::*;
 
+    /// The content of `frame`, when it records a size of at most `max` and holds
+    /// exactly that.
+    fn decode_bounded(frame: &[u8], max: usize) -> Result<Vec<u8>, Refused> {
+        let size = recorded_size(frame, max)?;
+        let mut out = Vec::with_capacity(size);
+        decode_into(&mut out, frame, size)?;
+        Ok(out)
+    }
+
+    /// A frame header (RFC 8878 §3.1.1) that records `size` bytes of content,
+    /// followed by one empty last raw block: a frame whose header lies.
+    fn forged_frame(size: u64) -> Vec<u8> {
+        // Magic, then a descriptor with an 8-byte content size field (bits 7-6 =
+        // 3) and the single-segment flag (bit 5), so no window descriptor.
+        let mut frame = vec![0x28, 0xb5, 0x2f, 0xfd, 0xe0];
+        frame.extend_from_slice(&size.to_le_bytes());
+        // Block header: last block, raw, size 0.
+        frame.extend_from_slice(&[0x01, 0x00, 0x00]);
+        frame
+    }
+
     #[test]
     fn a_frame_is_read_up_to_its_cap_and_refused_past_it() {
         let bytes: Vec<u8> = (0..4096u32).map(|i| (i % 251) as u8).collect();
-        let frame = encode(&bytes, 3).unwrap();
+        let mut frame = Vec::with_capacity(zstd_safe::compress_bound(bytes.len()));
+        zstd_safe::compress(&mut frame, &bytes, 3).unwrap();
         assert_eq!(decode_bounded(&frame, bytes.len()).unwrap(), bytes);
         assert_eq!(
             decode_bounded(&frame, bytes.len() - 1),

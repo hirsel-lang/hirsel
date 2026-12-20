@@ -14,11 +14,6 @@ pub(crate) fn running_version() -> io::Result<&'static HirselVersion> {
         .map_err(|error| io::Error::other(error.clone()))
 }
 
-/// Full release or pre-release version of this toolchain (`running_version`).
-pub fn version() -> io::Result<&'static str> {
-    running_version().map(HirselVersion::as_str)
-}
-
 fn stamped_version() -> io::Result<HirselVersion> {
     let executable = hirsel_host_tools::compiler_executable()?;
     hirsel_host_tools::require_named_compiler(&executable)?;

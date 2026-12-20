@@ -318,10 +318,6 @@ pub(super) fn compiler_path_is_named(executable: &Path) -> io::Result<bool> {
     let Ok(named) = executable.metadata() else {
         return Ok(false);
     };
-    let running = compiler_executable_metadata(executable)?;
+    let running = std::fs::metadata("/proc/self/exe")?;
     Ok((named.dev(), named.ino()) == (running.dev(), running.ino()))
-}
-
-pub fn compiler_executable_metadata(_executable: &Path) -> io::Result<std::fs::Metadata> {
-    std::fs::metadata("/proc/self/exe")
 }

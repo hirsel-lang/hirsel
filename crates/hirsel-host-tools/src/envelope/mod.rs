@@ -50,7 +50,7 @@ impl ExitClass {
         }
     }
 
-    pub const fn from_exit(exit: i32) -> Self {
+    const fn from_exit(exit: i32) -> Self {
         match exit {
             0 => Self::Ok,
             1 => Self::Negative,
@@ -197,28 +197,6 @@ impl<R> Envelope<R> {
         );
         self.diagnostics.extend(diagnostics);
         self.error = Some(refusal);
-    }
-
-    pub fn fail_simple(
-        &mut self,
-        code: RefusalCode,
-        exit_class: ExitClass,
-        kind: DiagnosticKind,
-        message: impl Into<String>,
-        retry: RetryPolicy,
-        field: Option<String>,
-    ) {
-        let message = message.into();
-        let refusal = Refusal {
-            code,
-            exit_class,
-            message: message.clone(),
-            retry,
-            field: field.clone(),
-        };
-        let mut diag = Diagnostic::error(kind, code, message);
-        diag.field = field;
-        self.fail(refusal, vec![diag]);
     }
 
     pub fn normalize(&mut self) {

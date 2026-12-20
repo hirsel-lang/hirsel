@@ -119,7 +119,7 @@ impl Services {
             .map(|(_, name)| name.as_str())
     }
 
-    pub fn require_unhosted_places(&self) -> io::Result<()> {
+    fn require_unhosted_places(&self) -> io::Result<()> {
         if self.places.as_ref().is_some_and(|p| !p.called.is_empty()) {
             return Err(io::Error::other(
                 "a called Places slot requires a serving class assignment",
@@ -141,11 +141,6 @@ fn is_executable(executable: &std::fs::File) -> bool {
 
 pub fn is_place(executable: &std::fs::File) -> bool {
     place_word(executable).is_some_and(|word| word != 0)
-}
-
-pub fn allowance(path: &Path) -> Option<u64> {
-    let word = place_word(&std::fs::File::open(path).ok()?)?;
-    (word > 1).then(|| word - 1)
 }
 
 fn place_word(executable: &std::fs::File) -> Option<u64> {
@@ -220,7 +215,7 @@ fn launch_data<T>(
     Ok(read(section.data().map_err(io::Error::other)?))
 }
 
-pub fn outcome_text(status: ExitStatus) -> String {
+fn outcome_text(status: ExitStatus) -> String {
     match (status.code(), status.signal()) {
         (Some(code @ 1..=100), _) => format!("returned an error, exit status {code}"),
         (Some(101), _) => "failed, exit status 101".into(),
@@ -238,7 +233,7 @@ fn guest_exit(status: ExitStatus) -> i32 {
         .unwrap_or_else(|| 128 + status.signal().unwrap())
 }
 
-pub fn execute(command: &mut Command, image: &Path) -> io::Result<ExitStatus> {
+fn execute(command: &mut Command, image: &Path) -> io::Result<ExitStatus> {
     services(image)?.direct(command)?;
     signals::status(command)
 }

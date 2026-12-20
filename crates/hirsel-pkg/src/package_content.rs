@@ -30,36 +30,8 @@ const CHARGE: &str = "charge-v1";
 pub(crate) fn toolchain_major(name: &str) -> Option<u32> {
     TOOLCHAIN
         .iter()
-        .find(|((supplied, _), _)| *supplied == name)
-        .map(|((_, major), _)| *major)
-}
-
-fn toolchain_closure(bound: &[Id]) -> (BTreeSet<Id>, BTreeSet<(Id, Root)>) {
-    let mut closure = BTreeSet::new();
-    let mut pins = BTreeSet::new();
-    let mut pending = bound.to_vec();
-    while let Some(id) = pending.pop() {
-        if id.name == "std" || !closure.insert(id.clone()) {
-            continue;
-        }
-        if let Some((_, bindings)) = TOOLCHAIN
-            .iter()
-            .find(|(package, _)| *package == (id.name.as_str(), id.major))
-        {
-            for &(name, major, pin) in *bindings {
-                let id = Id {
-                    name: name.into(),
-                    major,
-                };
-                if let Some(root) = pin {
-                    pins.insert((id, Root(root)));
-                } else {
-                    pending.push(id);
-                }
-            }
-        }
-    }
-    (closure, pins)
+        .find(|(supplied, _)| *supplied == name)
+        .map(|(_, major)| *major)
 }
 
 pub fn is_vendored(root: Root) -> bool {
@@ -80,35 +52,6 @@ pub fn vendored(root: Root) -> Option<Result<Library, String>> {
     )
 }
 
-pub fn toolchain_supply(
-    mut bound: Vec<Id>,
-) -> Result<(BTreeSet<Id>, BTreeMap<Root, Library>), String> {
-    let mut pinned = BTreeMap::new();
-    loop {
-        let (toolchain, pins) = toolchain_closure(&bound);
-        let mut pending: Vec<_> = pins.into_iter().map(|(_, root)| root).collect();
-        while let Some(root) = pending.pop() {
-            if pinned.contains_key(&root) {
-                continue;
-            }
-            let library: Library = vendored(root)
-                .ok_or_else(|| format!("the toolchain pins {root} but does not vendor it"))??;
-            pending.extend(library.content.edges().into_values().flatten());
-            pinned.insert(root, library);
-        }
-        let more: Vec<Id> = pinned
-            .values()
-            .flat_map(|library| library.content.edges())
-            .filter_map(|(id, root)| root.is_none().then_some(id))
-            .filter(|id| !bound.contains(id))
-            .collect();
-        if more.is_empty() {
-            return Ok((toolchain, pinned));
-        }
-        bound.extend(more);
-    }
-}
-
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Id {
     pub name: String,
@@ -121,14 +64,8 @@ impl fmt::Display for Id {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Root(pub [u8; 32]);
-
-impl From<[u8; 32]> for Root {
-    fn from(value: [u8; 32]) -> Self {
-        Self(value)
-    }
-}
 
 impl Root {
     pub fn of(bytes: &[u8]) -> Self {
@@ -165,15 +102,6 @@ pub enum Binding {
     },
 }
 
-impl Binding {
-    fn root(&self) -> Option<Root> {
-        match *self {
-            Self::Toolchain => None,
-            Self::Exact(root) | Self::Floor { tested: root, .. } => Some(root),
-        }
-    }
-}
-
 #[derive(Clone)]
 pub struct Source {
     pub module: Vec<String>,
@@ -184,7 +112,7 @@ pub use hirsel_core_ids::package_input::{
     ForeignArchiveCapture as ArchiveRow, ForeignCode, ForeignModuleCapture as ForeignModule,
 };
 
-pub fn archive_digest(bytes: &[u8]) -> [u8; 32] {
+pub(crate) fn archive_digest(bytes: &[u8]) -> [u8; 32] {
     Sha256::digest(bytes).into()
 }
 
@@ -205,13 +133,6 @@ pub struct Content {
 pub struct ContentInventory<'a>(&'a Content);
 
 impl Content {
-    fn edges(&self) -> BTreeMap<Id, Option<Root>> {
-        self.bindings
-            .values()
-            .map(|(id, binding)| (id.clone(), binding.root()))
-            .collect()
-    }
-
     pub fn inventory(&self) -> Result<ContentInventory<'_>, String> {
         let mut count = source_count(self.files.len())?;
         for module in self.foreign.values() {

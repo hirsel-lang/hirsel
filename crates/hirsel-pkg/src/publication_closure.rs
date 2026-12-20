@@ -1,8 +1,7 @@
 use std::io::{self, Write};
-use std::io::{BufRead, Read};
 
-const MAGIC: &[u8; 8] = b"HIRSCLOS";
-const VERSION: u8 = 1;
+pub(crate) const MAGIC: &[u8; 8] = b"HIRSCLOS";
+pub(crate) const VERSION: u8 = 1;
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct Key {
@@ -69,87 +68,6 @@ pub(crate) fn read_number(
         }
     }
     Err(format!("bad number at byte {start}"))
-}
-
-pub struct BundleReader<R> {
-    input: R,
-    offset: usize,
-    limit: usize,
-    last: Option<Key>,
-}
-
-impl<R: BufRead> BundleReader<R> {
-    pub fn open(input: R, limit: usize) -> Result<Self, String> {
-        let mut bundle = Self {
-            input,
-            offset: 0,
-            limit,
-            last: None,
-        };
-        if &bundle.bytes::<8>()? != MAGIC {
-            return Err("Unsupported(closure bundle magic)".into());
-        }
-        if bundle.bytes::<1>()?[0] != VERSION {
-            return Err("Unsupported(closure bundle version)".into());
-        }
-        Ok(bundle)
-    }
-
-    fn bytes<const N: usize>(&mut self) -> Result<[u8; N], String> {
-        let mut bytes = [0; N];
-        self.advance(N)?;
-        self.input
-            .read_exact(&mut bytes)
-            .map_err(|e| e.to_string())?;
-        Ok(bytes)
-    }
-
-    fn advance(&mut self, bytes: usize) -> Result<(), String> {
-        if bytes > self.limit - self.offset {
-            return Err(format!("over the limit of {} bytes", self.limit));
-        }
-        self.offset += bytes;
-        Ok(())
-    }
-
-    pub fn key(&mut self, allowed: impl FnOnce(u8) -> bool) -> Result<Key, String> {
-        let [kind] = self.bytes()?;
-        if !allowed(kind) {
-            return Err(format!("Unsupported(closure kind {kind})"));
-        }
-        Ok(Key {
-            kind,
-            digest: self.bytes()?,
-        })
-    }
-
-    pub fn number(&mut self) -> Result<usize, String> {
-        read_number(self.offset, usize::MAX as u64, || Ok(self.bytes::<1>()?[0]))
-            .map(|n| n as usize)
-    }
-
-    pub fn entry(
-        &mut self,
-        allowed: impl FnOnce(u8) -> bool,
-    ) -> Result<(Key, usize, std::io::Take<&mut R>), String> {
-        let key = self.key(allowed)?;
-        if self.last.replace(key).is_some_and(|last| last >= key) {
-            return Err("closure keys are out of order or duplicated".into());
-        }
-        let len = self.number()?;
-        self.advance(len)?;
-        Ok((key, len, (&mut self.input).take(len as u64)))
-    }
-
-    pub fn end(mut self) -> Result<usize, String> {
-        if !self.input.fill_buf().map_err(|e| e.to_string())?.is_empty() {
-            if self.offset == self.limit {
-                return Err(format!("over the limit of {} bytes", self.limit));
-            }
-            return Err(format!("trailing bytes at {}", self.offset));
-        }
-        Ok(self.offset)
-    }
 }
 
 pub struct ExactClosure<K, S = std::hash::RandomState>(std::collections::HashMap<K, bool, S>);

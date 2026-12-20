@@ -21,8 +21,7 @@ impl PackageStore {
     pub fn new(path: Option<PathBuf>) -> Result<Self, &'static str> {
         let path = match path {
             Some(path) => path,
-            None => hirsel_config_schema::user_config::CacheDir::Packages
-                .path()
+            None => hirsel_config_schema::user_config::package_cache()
                 .map_err(|err| match err.kind() {
                     io::ErrorKind::InvalidInput => {
                         "package store needs an absolute HIRSEL_CACHE_DIR, XDG_CACHE_HOME or HOME, or pass --package-store DIR"

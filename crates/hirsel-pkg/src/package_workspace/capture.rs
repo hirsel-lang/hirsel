@@ -1,6 +1,6 @@
 use super::*;
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Debug)]
 pub struct WorkspaceRootRefusal {
     manifest: PathBuf,
     members: Vec<String>,

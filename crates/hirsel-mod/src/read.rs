@@ -36,7 +36,6 @@ pub struct Module<'a> {
     pub header: Header,
     activator: Option<u32>,
     geometry: &'a [u8],
-    table: &'a [u8],
     sections: [&'a [u8]; SECTIONS],
 }
 
@@ -137,7 +136,6 @@ impl<'a> Module<'a> {
             header,
             activator: None,
             geometry: &bytes[HEADER..file.front],
-            table: &bytes[file.front..table_end],
             sections,
         };
         module.check(delta)?;
@@ -167,22 +165,6 @@ impl<'a> Module<'a> {
             index: 0,
             left,
         }
-    }
-
-    pub fn blocks(&self) -> impl ExactSizeIterator<Item = crate::Block> + 'a {
-        let geometry =
-            Geometry::decode(self.header.density, self.geometry).expect("checked by parse");
-        let table = self.table;
-        let blocks: Vec<_> = geometry.file().blocks().collect();
-        blocks.into_iter().zip(table.chunks_exact(32)).map(
-            |((section, index, offset, len), digest)| crate::Block {
-                section,
-                index,
-                offset,
-                len,
-                digest: ContentHash(digest.try_into().unwrap()),
-            },
-        )
     }
 
     pub fn geometry(&self) -> Geometry {

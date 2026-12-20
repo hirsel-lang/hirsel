@@ -55,7 +55,7 @@ impl Descriptor {
     }
 
     pub(crate) fn unrunnable(&self) -> Option<&'static str> {
-        self.hooked()?;
+        self.hooks().next()?;
         if self.validation.is_none() {
             Some(
                 "schema declares a validation hook but carries no rule image (a built-in root's is rebuilt by `hirsel builtin-rules`)",

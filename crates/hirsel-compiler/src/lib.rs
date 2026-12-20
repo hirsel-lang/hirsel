@@ -24,7 +24,7 @@ mod pinned;
 pub mod plans;
 pub use module_settings::{DEFAULT_RETIRED_BYTES, ModulePolicy};
 use pinned::PinnedWorker;
-pub use pinned::worker_digest;
+use pinned::worker_digest;
 mod read_source;
 mod supervise;
 mod worker;

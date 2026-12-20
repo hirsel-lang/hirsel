@@ -273,16 +273,20 @@ fn growing_a_partition_across_a_power_of_two_moves_no_later_section_or_other_cla
         img.encode()
     };
 
+    let digests = |bytes: &[u8]| {
+        let file = Module::parse(bytes).unwrap().geometry().file();
+        let table = &bytes[file.front..file.front + file.blocks * 32];
+        file.blocks()
+            .zip(table.as_chunks::<32>().0)
+            .map(|((section, index, _, _), digest)| ((section, index), ContentHash(*digest)))
+            .collect::<BTreeMap<_, _>>()
+    };
     let diff_by_section = |before: &[u8], after: &[u8]| {
-        let old: BTreeMap<_, _> = Module::parse(before)
-            .unwrap()
-            .blocks()
-            .map(|b| ((b.section, b.index), b.digest))
-            .collect();
+        let old = digests(before);
         let mut changed: BTreeMap<SectionId, usize> = BTreeMap::new();
-        for b in Module::parse(after).unwrap().blocks() {
-            if old.get(&(b.section, b.index)) != Some(&b.digest) {
-                *changed.entry(b.section).or_default() += 1;
+        for (key, digest) in digests(after) {
+            if old.get(&key) != Some(&digest) {
+                *changed.entry(key.0).or_default() += 1;
             }
         }
         changed
@@ -556,7 +560,10 @@ fn truncated_and_corrupted_modules_are_refused_without_a_panic() {
             let mut bytes = bytes.clone();
             put(&mut bytes, at, value);
             if let Ok(module) = Module::parse(&bytes) {
-                let _ = (module.spans().count(), module.blocks().count());
+                let _ = (
+                    module.spans().count(),
+                    module.geometry().file().blocks().count(),
+                );
                 let _ = (module.imports().count(), module.entries().count());
                 let _ = (module.text_fixups().count(), module.data_fixups().count());
             }

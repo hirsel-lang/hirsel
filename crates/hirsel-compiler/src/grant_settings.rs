@@ -8,7 +8,7 @@ use std::path::Path;
 pub struct GrantSettings {
     pub check: CheckLibraryCaps,
     /// The most bytes the designation's evaluated images hold.
-    pub image_bytes: u64,
+    pub(crate) image_bytes: u64,
     pub workers: usize,
     pub queue: usize,
     pub input_allowance: u64,

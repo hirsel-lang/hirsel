@@ -50,13 +50,12 @@ fn installed_row(path: &Path, installed: &[String]) -> (String, u32, Vec<Binding
         .unwrap_or_else(|| panic!("{}: invalid version {:?}", path.display(), package.version));
     let closed = installed::closed(package.dependencies, installed)
         .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
-    let mut bindings: Vec<Binding> = closed
+    let bindings: Vec<Binding> = closed
         .into_iter()
         .map(|(alias, package, major, root)| {
             (package, major, root.map(|root| pin(path, &alias, &root)))
         })
         .collect();
-    bindings.sort_unstable();
     (package.name, major, bindings)
 }
 
@@ -88,7 +87,7 @@ fn pinned(core: &Path, rows: &[(String, Vec<Binding>)], out: &Path, generated: &
     }
     let copies = out.join("vendor");
     fs::create_dir_all(&copies).unwrap();
-    generated.push_str("pub const PINNED: &[([u8; 32], &[u8])] = &[\n");
+    generated.push_str("pub(crate) const PINNED: &[([u8; 32], &[u8])] = &[\n");
     for (root, content) in entries {
         let name = vendor::spelling(&root)[7..].to_owned();
         fs::write(copies.join(&name), content).unwrap();
@@ -113,17 +112,13 @@ fn toolchain_packages(
         !inventory.packages.iter().any(|name| name == "std"),
         "toolchain-packages.hcfg: std@1 has its own source inventory and binds no published package"
     );
-    generated.push_str(
-        "type ToolchainId = (&'static str, u32);\n\
-         type ToolchainBinding = (&'static str, u32, Option<[u8; 32]>);\n\
-         pub const TOOLCHAIN: &[(ToolchainId, &[ToolchainBinding])] = &[\n    ((\"std\", 1), &[]),\n",
-    );
+    generated.push_str("pub(crate) const TOOLCHAIN: &[(&str, u32)] = &[\n    (\"std\", 1),\n");
     let mut rows = Vec::new();
     for name in &inventory.packages {
         let path = programs.join(name).join("hirsel.hcfg");
         let (bound, major, bindings) = installed_row(&path, &inventory.packages);
         assert_eq!(&bound, name, "{}", path.display());
-        writeln!(generated, "    (({name:?}, {major}), &{bindings:?}),").unwrap();
+        writeln!(generated, "    ({name:?}, {major}),").unwrap();
         rows.push((bound, bindings));
     }
     generated.push_str("];\n");
@@ -154,12 +149,12 @@ fn main() {
     let product: product_v1::Product =
         manifest(&repository.join("tools/toolchain-dist/product.hcfg"));
     toolchain_packages(&root, &product, &out, &mut generated);
-    for (symbol, name) in [
-        ("LAUNCHER_SOCKET", product.sockets.launcher),
-        ("OPERATOR_SOCKET", product.sockets.operator),
-    ] {
-        writeln!(generated, "pub const {symbol}: &str = {name:?};").unwrap();
-    }
+    writeln!(
+        generated,
+        "pub const OPERATOR_SOCKET: &str = {:?};",
+        product.sockets.operator
+    )
+    .unwrap();
     if env::var("CARGO_CFG_TARGET_OS").unwrap() == "macos" {
         let target = env::var("TARGET").unwrap();
         let (_, host) = product

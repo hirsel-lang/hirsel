@@ -75,7 +75,7 @@ impl Density {
         }
     }
 
-    pub fn capacity(self, count: usize, floor: usize) -> usize {
+    fn capacity(self, count: usize, floor: usize) -> usize {
         match self {
             Self::Packed => count,
             Self::Edit => (2 * count).next_power_of_two().max(floor),
@@ -99,7 +99,7 @@ pub enum SectionId {
 }
 
 impl SectionId {
-    pub const ALL: [Self; SECTIONS] = [
+    pub(crate) const ALL: [Self; SECTIONS] = [
         Self::Text,
         Self::Data,
         Self::Imports,
@@ -201,15 +201,6 @@ pub struct Geometry {
     pub spans: Vec<Part>,
     pub names: Vec<Part>,
     pub data_fixups: Vec<Part>,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct Block {
-    pub section: SectionId,
-    pub index: u32,
-    pub offset: u64,
-    pub len: u32,
-    pub digest: ContentHash,
 }
 
 pub(crate) fn block_digest(

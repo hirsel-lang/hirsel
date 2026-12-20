@@ -72,7 +72,7 @@ fn main() {
             let schema = Descriptor::embedded(json.as_bytes(), digest).unwrap();
             assert_eq!((schema.module(), schema.root()), (module, root));
             catalog.extend([module, root]);
-            if schema.hooked().is_some() {
+            if schema.hooks().next().is_some() {
                 let name = format!("{module}.{root}.witness");
                 let path = base.join("../rules").join(&name);
                 let witness = files

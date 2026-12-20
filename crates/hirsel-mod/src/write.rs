@@ -124,7 +124,3 @@ impl Image {
         Ok(out)
     }
 }
-
-pub(crate) fn fixups(list: &[Fixup]) -> Vec<u8> {
-    list.iter().flat_map(fixup_bytes).collect()
-}

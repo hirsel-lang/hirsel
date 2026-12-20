@@ -6,7 +6,7 @@ mod release;
 pub use release::compiler_installation;
 
 pub const REGISTRATION: &str = "hirsel-core-toolchain.json";
-pub const PACKAGES: &str = "core-packages";
+const PACKAGES: &str = "core-packages";
 pub const LINK_KIT: &str = "link/kit";
 pub const LIBEXEC: &str = "libexec/hirsel";
 pub const SOURCE_WORKER: &str = "hirsel-read-source";

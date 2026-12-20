@@ -1,5 +1,5 @@
 use super::*;
-use crate::publication_closure::{BundleReader, Key, write_bundle_prefix, write_member_prefix};
+use crate::publication_closure::{Key, MAGIC, VERSION, write_bundle_prefix, write_member_prefix};
 use std::io::{self, BufRead, BufReader, Read};
 use zstd_safe::{DCtx, DParameter, InBuffer, OutBuffer};
 
@@ -12,11 +12,80 @@ const FRAME_LIMIT: usize = 65 << 20;
 
 const FRAME_READ_BUFFER: usize = 8192;
 
+struct BundleReader<R> {
+    input: R,
+    offset: usize,
+    limit: usize,
+}
+
+impl<R: BufRead> BundleReader<R> {
+    fn open(input: R, limit: usize) -> Result<Self, String> {
+        let mut bundle = Self {
+            input,
+            offset: 0,
+            limit,
+        };
+        if &bundle.bytes::<8>()? != MAGIC {
+            return Err("Unsupported(closure bundle magic)".into());
+        }
+        if bundle.bytes::<1>()?[0] != VERSION {
+            return Err("Unsupported(closure bundle version)".into());
+        }
+        Ok(bundle)
+    }
+
+    fn bytes<const N: usize>(&mut self) -> Result<[u8; N], String> {
+        let mut bytes = [0; N];
+        self.advance(N)?;
+        self.input
+            .read_exact(&mut bytes)
+            .map_err(|e| e.to_string())?;
+        Ok(bytes)
+    }
+
+    fn advance(&mut self, bytes: usize) -> Result<(), String> {
+        if bytes > self.limit - self.offset {
+            return Err(format!("over the limit of {} bytes", self.limit));
+        }
+        self.offset += bytes;
+        Ok(())
+    }
+
+    fn key(&mut self) -> Result<Key, String> {
+        let [kind] = self.bytes()?;
+        if kind != LIBRARY {
+            return Err(format!("Unsupported(closure kind {kind})"));
+        }
+        Ok(Key {
+            kind,
+            digest: self.bytes()?,
+        })
+    }
+
+    fn number(&mut self) -> Result<usize, String> {
+        read_number(self.offset, usize::MAX as u64, || Ok(self.bytes::<1>()?[0]))
+            .map(|n| n as usize)
+    }
+
+    fn end(mut self) -> Result<usize, String> {
+        if !self.input.fill_buf().map_err(|e| e.to_string())?.is_empty() {
+            if self.offset == self.limit {
+                return Err(format!("over the limit of {} bytes", self.limit));
+            }
+            return Err(format!("trailing bytes at {}", self.offset));
+        }
+        Ok(self.offset)
+    }
+}
+
 fn read_single_library(reader: impl Read) -> Result<(Root, usize), String> {
     let mut input = BundleReader::open(BufReader::new(reader), ARCHIVE_LIMIT)?;
-    let head = input.key(|kind| kind == LIBRARY)?;
+    let head = input.key()?;
     assert_eq!(input.number()?, 1);
-    let (key, len, frame) = input.entry(|kind| kind == LIBRARY)?;
+    let key = input.key()?;
+    let len = input.number()?;
+    input.advance(len)?;
+    let frame = (&mut input.input).take(len as u64);
     assert_eq!(key, head);
     let (root, encoded) = inflate(frame, Some(len), |_, _, _| {})
         .map_err(|why| format!("bad compressed entry 0: {why}"))?;

@@ -1,6 +1,6 @@
 use super::{
     Caps, Limit, Refusal, Service, assert_scratch_empty, caps, grant, read_source,
-    read_source_worker_path, real_worker_path, refusal, service, worker,
+    read_source_worker_path, refusal, service, worker,
 };
 
 #[test]

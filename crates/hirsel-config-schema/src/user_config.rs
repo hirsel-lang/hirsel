@@ -1,19 +1,15 @@
 use std::io;
 use std::path::PathBuf;
 
-pub fn path() -> Option<PathBuf> {
-    crate::dirs::config_home().map(|base| base.join("hirsel/config.hcfg"))
-}
-
-fn cache_root(env: impl Fn(&str) -> Option<std::ffi::OsString>) -> io::Result<PathBuf> {
+fn package_cache_in(env: impl Fn(&str) -> Option<std::ffi::OsString>) -> io::Result<PathBuf> {
     if let Some(path) = env("HIRSEL_CACHE_DIR") {
         return match PathBuf::from(path) {
-            path if path.is_absolute() => Ok(path),
+            path if path.is_absolute() => Ok(path.join("packages")),
             _ => Err(io::Error::other("HIRSEL_CACHE_DIR must be absolute")),
         };
     }
     crate::dirs::cache_home_in(env)
-        .map(|base| base.join("hirsel"))
+        .map(|base| base.join("hirsel/packages"))
         .ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -22,27 +18,8 @@ fn cache_root(env: impl Fn(&str) -> Option<std::ffi::OsString>) -> io::Result<Pa
         })
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum CacheDir {
-    Store,
-    Packages,
-}
-
-impl CacheDir {
-    fn name(self) -> &'static str {
-        match self {
-            Self::Store => "store",
-            Self::Packages => "packages",
-        }
-    }
-
-    pub fn path(self) -> io::Result<PathBuf> {
-        Ok(cache_root(|name| std::env::var_os(name))?.join(self.name()))
-    }
-}
-
-pub fn compiler_store() -> io::Result<PathBuf> {
-    CacheDir::Store.path()
+pub fn package_cache() -> io::Result<PathBuf> {
+    package_cache_in(|name| std::env::var_os(name))
 }
 
 #[cfg(test)]
@@ -50,7 +27,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn cache_root_honors_hirsel_cache_dir_for_every_cache_class() {
+    fn package_cache_honors_hirsel_cache_dir() {
         let lookup = |pairs: &[(&str, &str)]| {
             let map: std::collections::BTreeMap<_, _> = pairs
                 .iter()
@@ -59,22 +36,14 @@ mod tests {
             move |name: &str| map.get(name).cloned()
         };
 
-        let root = cache_root(lookup(&[
+        let root = package_cache_in(lookup(&[
             ("HIRSEL_CACHE_DIR", "/opt/hirsel-cache"),
             ("XDG_CACHE_HOME", "/var/cache/xdg"),
             ("HOME", "/home/alice"),
         ]))
         .unwrap();
-        assert_eq!(root, PathBuf::from("/opt/hirsel-cache"));
-        assert_eq!(
-            root.join(CacheDir::Store.name()),
-            PathBuf::from("/opt/hirsel-cache/store")
-        );
-        assert_eq!(
-            root.join(CacheDir::Packages.name()),
-            PathBuf::from("/opt/hirsel-cache/packages")
-        );
-        let relative = cache_root(lookup(&[
+        assert_eq!(root, PathBuf::from("/opt/hirsel-cache/packages"));
+        let relative = package_cache_in(lookup(&[
             ("HIRSEL_CACHE_DIR", "relative/cache"),
             ("XDG_CACHE_HOME", "/var/cache/xdg"),
         ]))
@@ -82,21 +51,21 @@ mod tests {
         .unwrap();
         assert_eq!(relative.to_string(), "HIRSEL_CACHE_DIR must be absolute");
 
-        let xdg = cache_root(lookup(&[
+        let xdg = package_cache_in(lookup(&[
             ("XDG_CACHE_HOME", "/var/cache/xdg"),
             ("HOME", "/home/alice"),
         ]))
         .unwrap();
-        assert_eq!(xdg, PathBuf::from("/var/cache/xdg/hirsel"));
+        assert_eq!(xdg, PathBuf::from("/var/cache/xdg/hirsel/packages"));
 
-        let home = cache_root(lookup(&[
+        let home = package_cache_in(lookup(&[
             ("XDG_CACHE_HOME", "relative/ignored"),
             ("HOME", "/home/alice"),
         ]))
         .unwrap();
-        assert_eq!(home, PathBuf::from("/home/alice/.cache/hirsel"));
+        assert_eq!(home, PathBuf::from("/home/alice/.cache/hirsel/packages"));
 
-        let missing = cache_root(lookup(&[])).err().unwrap();
+        let missing = package_cache_in(lookup(&[])).err().unwrap();
         assert_eq!(missing.kind(), io::ErrorKind::InvalidInput);
     }
 }
