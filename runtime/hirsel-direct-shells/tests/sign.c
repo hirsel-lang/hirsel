@@ -19,6 +19,8 @@ extern Outcome hirsel_core_secret_sign_key(Word, Word, Word, Buffer *, Buffer *,
 extern Outcome hirsel_core_secret_sign(Word, Word, Word, Word, Buffer *, Buffer *, Word);
 extern Outcome hirsel_core_secret_sign_tls_server_verify(Word, Word, Word, Word, Buffer *, Buffer *, Word);
 extern Outcome hirsel_core_secret_seal(Word, Buffer *, Buffer *, Word);
+extern Outcome hirsel_core_secret_wrap(Word, Word, Word, Buffer *, Word);
+extern Outcome hirsel_core_secret_unwrap(Word, Word, Buffer *, Buffer *, Word);
 extern Outcome hirsel_core_secret_narrow(Word, Word, Buffer *, Word);
 extern void hirsel_core_secret_drop(Word, Word);
 extern Word hirsel_core_p256_verify(const void *, const void *, Word, const void *);
@@ -74,6 +76,106 @@ static void capacity(Outcome r, Word requested, Word available) {
 
 static void refused(Outcome r, Word tag) {
     assert(!r.status && !r.kind && r.error == tag && !r.value && !r.written);
+}
+
+static void wrapped_identity(Word ctx, Word alg, Word key, Word size, const unsigned char *point) {
+    Buffer raw = TEXT("0123456789abcdef0123456789abcdef"), wrap = TEXT("wrap");
+    Buffer serve = TEXT("tls_serve"), dual = TEXT("tls_serve sign(ed25519)");
+    Buffer reversed = TEXT("sign(p256) tls_serve"), more = TEXT("tls_serve sign(p256) kdf");
+    Buffer kdf = TEXT("kdf"), aead = TEXT("aead"), cipher = TEXT("aead(aes128-gcm)");
+    Buffer *full = alg ? &tls : &dual, *sign = alg ? &p256 : &ed;
+    Word kek = ok(hirsel_core_secret_seal(ctx, &raw, &wrap, 0));
+    Word total = 53 + full->len + size;
+    unsigned char data[512] = {42}, sig[64] = {0}, digest[32] = {0};
+    Buffer out = {data, 1, total}, hash = {digest, 32, 0}, signature = {sig, 0, 64};
+    capacity(hirsel_core_secret_wrap(ctx, kek, key, &out, 0), total, total - 1);
+    assert(out.len == 1 && !memcmp(data, (unsigned char[512]){42}, sizeof data));
+    out.cap++;
+    assert(ok(hirsel_core_secret_wrap(ctx, kek, key, &out, 0)) == total);
+    assert(out.len == total + 1 && data[0] == 42);
+    Buffer blob = {data + 1, total, 0};
+    assert(blob.data[0] == 2 && blob.data[1] == full->len && !memcmp(blob.data + 2, "\0\0\0", 3));
+    assert(!memcmp(blob.data + 5, full->data, full->len));
+    refused(hirsel_core_secret_unwrap(ctx, kek, &blob, &aead, 0), 2);
+    refused(hirsel_core_secret_unwrap(ctx, kek, &blob, &cipher, 0), 1);
+    refused(hirsel_core_secret_unwrap(ctx, kek, &blob, &kdf, 0), 1);
+    refused(hirsel_core_secret_unwrap(ctx, kek, &blob, &more, 0), 1);
+    refused(hirsel_core_secret_unwrap(ctx, kek, &blob, alg ? &ed : &p256, 0), 1);
+    Word offsets[] = {0, 1, 4, 5, 5 + full->len, total - 1};
+    for (unsigned i = 0; i < sizeof offsets / sizeof *offsets; ++i) {
+        blob.data[offsets[i]] ^= 1;
+        refused(hirsel_core_secret_unwrap(ctx, kek, &blob, sign, 0), 3);
+        blob.data[offsets[i]] ^= 1;
+    }
+    Word both = ok(hirsel_core_secret_unwrap(ctx, kek, &blob, full, 0));
+    Word generic = ok(hirsel_core_secret_unwrap(ctx, kek, &blob, sign, 0));
+    Word server = ok(hirsel_core_secret_unwrap(ctx, kek, &blob, &serve, 0));
+    check_public(ctx, both, alg, point);
+    check_public(ctx, generic, alg, point);
+    Word rng = alg ? ok(hirsel_core_provide_random(ctx, 71, 0)) : 4;
+    refused(hirsel_core_secret_sign(ctx, server, alg, rng, &sample, &signature, 0), 1);
+    refused(hirsel_core_secret_sign_tls_server_verify(ctx, generic, alg, rng, &hash, &signature, 0), 1);
+    assert(!signature.len && !memcmp(sig, (unsigned char[64]){0}, 64));
+    assert(ok(hirsel_core_secret_sign_tls_server_verify(ctx, server, alg, rng, &hash, &signature, 0)) == 64);
+    if (alg) {
+        Word reverse = ok(hirsel_core_secret_unwrap(ctx, kek, &blob, &reversed, 0));
+        check_public(ctx, reverse, alg, point);
+        hirsel_core_secret_drop(ctx, reverse);
+    } else {
+        // Independent HKDF-SHA512 / ChaCha20-Poly1305 envelope, salt 00..1f.
+        hex(blob.data, "0217000000746c735f7365727665207369676e28656432353531392900010203"
+                       "0405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f59f974c1"
+                       "77eba74a115294c857d0f2b0fd79c855d4a11ba0d37aca0955e6924d982e894d"
+                       "a3727158f7f81dbf0812b9c41d3c800bfe7ba2aaade25e60e11877eb");
+        Word external = ok(hirsel_core_secret_unwrap(ctx, kek, &blob, &ed, 0));
+        check_public(ctx, external, 0, point);
+        hirsel_core_secret_drop(ctx, external);
+    }
+    blob.len = 0;
+    blob.cap = sizeof data - 1;
+    ok(hirsel_core_secret_wrap(ctx, kek, generic, &blob, 0));
+    refused(hirsel_core_secret_unwrap(ctx, kek, &blob, full, 0), 1);
+    hirsel_core_secret_drop(ctx, server);
+    hirsel_core_secret_drop(ctx, generic);
+    hirsel_core_secret_drop(ctx, both);
+    hirsel_core_secret_drop(ctx, kek);
+}
+
+static void wrapped_permissions(Word ctx) {
+    Buffer raw = TEXT("0123456789abcdef0123456789abcdef"), wrap = TEXT("kdf wrap");
+    Buffer other = TEXT("0123456789abcdef0123456789abcdeg");
+    Buffer policy = TEXT("redact(32) aead(aes128-gcm) kdf mac tls_send(*.EXAMPLE.org.)");
+    Buffer canonical = TEXT("tls_send(*.example.org) mac kdf aead(aes128-gcm) redact(32)");
+    Buffer allowed[] = {TEXT("open(aes128-gcm) verify"), TEXT("kdf mac"), TEXT("redact(32)"),
+                        TEXT("tls_send(a.example.org,*.b.example.org)")};
+    Buffer denied[] = {TEXT("wrap"), TEXT("digest"), TEXT("open(aes256-gcm)"), TEXT("redact(31)"),
+                       TEXT("tls_send(example.org)"), TEXT("tls_send(a.example.org,*.org)"),
+                       TEXT("mtls_client_id(a.example.org)")};
+    Buffer invalid[] = {TEXT(""), TEXT("mac verify"), TEXT("kdf  mac"), TEXT("mac mac"), TEXT("kdf "),
+                        TEXT("tls_ticket kdf"), TEXT("nonce(aes128-gcm) mac"), TEXT("traffic_import(send)"),
+                        TEXT("aead(aes128-gcm) open(aes256-gcm)"), TEXT("redact(032)")};
+    Word kek = ok(hirsel_core_secret_seal(ctx, &raw, &wrap, 0));
+    Word wrong = ok(hirsel_core_secret_seal(ctx, &other, &wrap, 0));
+    Word key = ok(hirsel_core_secret_seal(ctx, &raw, &policy, 0));
+    unsigned char data[256];
+    Buffer blob = {data, 0, sizeof data};
+    assert(ok(hirsel_core_secret_wrap(ctx, kek, key, &blob, 0)) == 53 + canonical.len + raw.len);
+    assert(data[1] == canonical.len && !memcmp(data + 5, canonical.data, canonical.len));
+    refused(hirsel_core_secret_unwrap(ctx, wrong, &blob, allowed, 0), 3);
+    assert(hirsel_core_limit_enter(ctx, 63).ptr);
+    capacity(hirsel_core_secret_unwrap(ctx, kek, &blob, allowed, 0), 64, 63);
+    hirsel_core_limit_exit(ctx);
+    for (unsigned i = 0; i < sizeof denied / sizeof *denied; ++i)
+        refused(hirsel_core_secret_unwrap(ctx, kek, &blob, denied + i, 0), 1);
+    for (unsigned i = 0; i < sizeof invalid / sizeof *invalid; ++i)
+        refused(hirsel_core_secret_unwrap(ctx, kek, &blob, invalid + i, 0), 2);
+    for (unsigned i = 0; i < sizeof allowed / sizeof *allowed; ++i) {
+        Word child = ok(hirsel_core_secret_unwrap(ctx, kek, &blob, allowed + i, 0));
+        hirsel_core_secret_drop(ctx, child);
+    }
+    hirsel_core_secret_drop(ctx, key);
+    hirsel_core_secret_drop(ctx, wrong);
+    hirsel_core_secret_drop(ctx, kek);
 }
 
 static void seeded_ed(Word ctx, Word rng, Buffer *msg, const char *seed_hex,
@@ -313,6 +415,11 @@ static void imported(Word ctx, Word alg, const char *prefix, const char *private
     Word n = alg ? 65 : 32;
     memcpy(doc + at, point, n);
     Buffer input = {doc, at + n, 0}, out = {bytes, 1, 1};
+    if (alg) {
+        Word dual = ok(hirsel_core_secret_seal(ctx, &input, &tls, 0));
+        wrapped_identity(ctx, alg, dual, input.len, point);
+        hirsel_core_secret_drop(ctx, dual);
+    }
     Buffer *uses = alg ? &p256 : &ed;
     Word key = ok(hirsel_core_secret_seal(ctx, &input, uses, 0));
     check_public(ctx, key, alg, point);
@@ -378,6 +485,7 @@ static void server_identity(Word ctx) {
     Buffer input = {doc, sizeof doc, sizeof doc}, policy = TEXT("tls_serve sign(ed25519)");
     Word key = ok(hirsel_core_secret_seal(ctx, &input, &policy, 0));
     assert(key && !memcmp(doc, (unsigned char[48]){0}, sizeof doc));
+    wrapped_identity(ctx, 0, key, sizeof doc, point);
     check_public(ctx, key, 0, point);
     memset(content, ' ', 64);
     memcpy(content + 64, "TLS 1.3, server CertificateVerify", 34);
@@ -391,6 +499,7 @@ static uint8_t live(Word ctx, Word cfg, Word result) {
     (void)cfg;
     (void)result;
     server_identity(ctx);
+    wrapped_permissions(ctx);
     generated(ctx, 4, 1);
     return 0;
 }
@@ -403,5 +512,5 @@ int main(void) {
     input[7] = (Word)params;
     input[8] = 1;
     assert(!hirsel_core_os_run(input, 0, live));
-    puts("P-256, Ed25519 and ML-DSA-65 signing, verification, public key extraction, seed vectors, TLS, opacity and refusals passed");
+    puts("P-256, Ed25519 and ML-DSA-65 signing, verification, public key extraction, seed vectors, TLS, wrapped policy subsets, opacity and refusals passed");
 }

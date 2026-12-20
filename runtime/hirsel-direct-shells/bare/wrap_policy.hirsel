@@ -1,0 +1,287 @@
+// Canonical order. The high bits identify tls_send, mtls_client_id and
+// single-purpose policies whose parameters must also be compared.
+const policy_order: Inline[
+    u64,
+    20,
+] = [
+    0x10000000,
+    524288,
+    3,
+    1,
+    128,
+    262144,
+    4,
+    8,
+    16,
+    2097152,
+    0x300,
+    0xc00,
+    0x3000,
+    0x100,
+    0x400,
+    0x1000,
+    32,
+    1048576,
+    0x20000000,
+    0x40000000,
+]
+
+// sign(rs256)
+const rsa_sign_use: Inline[u64, 2] = [0x327372286e676973, 0x293635]
+
+@private_kernel
+fn redact_word(p: u64, n: u64, len: u64) -> bool noalloc {
+    let mut ok = n >= 9
+        && n <= 28
+        && rt.load32(p) == 0x61646572
+        && rt.load16(p + 4) == 0x7463
+        && rt.load8(p + 6) == 40
+        && rt.load8(p + n - 1) == 41
+        && (n == 9 || rt.load8(p + 7) != 48)
+    let mut i = 7
+    let mut max = 0
+    while ok && i + 1 < n {
+        let digit = rt.load8(p + i) - 48
+        ok = digit <= 9 && (max < 1844674407370955161 || (max == 1844674407370955161 && digit <= 5))
+        if ok {
+            max = max * 10 + digit
+        }
+        i = i + 1
+    }
+    ok && len <= max
+}
+
+@private_kernel
+fn policy_word(p: u64, n: u64, len: u64) -> u64 noalloc {
+    let bits = derived_word(p, n)
+    if bits != 0 {
+        bits
+    } else if wrap_policy(p, n) {
+        32
+    } else if matches_text(p, n, rt.global(serve_use), 9) {
+        524288
+    } else if matches_text(p, n, rt.global(sign_use), 13) {
+        4
+    } else if matches_text(p, n, rt.global(p256_use), 10) {
+        8
+    } else if matches_text(p, n, rt.global(rsa_sign_use), 11) {
+        16
+    } else if matches_text(p, n, rt.global(dsa_sign_use), 13) {
+        2097152
+    } else if redact_word(p, n, len) {
+        1048576
+    } else if tls_send_scope(p, n, 0, 0) {
+        0x10000000
+    } else if mtls_policy(p, n, 0, 0) {
+        0x20000000
+    } else if matches_text(p, n, rt.global(ed_seed_use), 13)
+        || matches_text(p, n, rt.global(dsa_seed_use), 13)
+        || matches_text(p, n, rt.global(psk256), 15)
+        || matches_text(p, n, rt.global(psk384), 15)
+        || matches_text(p, n, rt.global(ticket_use), 10)
+        || matches_text(p, n, rt.global(hse_restore), 13)
+        || matches_text(p, n, rt.global(nonce_0), 17)
+        || matches_text(p, n, rt.global(nonce_1), 17)
+        || matches_text(p, n, rt.global(nonce_2), 24) {
+        0x40000000
+    } else {
+        0
+    }
+}
+
+// Each slot borrows a token span. Storage depends only on the vocabulary.
+@private_kernel
+fn policy_uses(p: u64, n: u64, len: u64, slots: u64) -> u64 noalloc {
+    if slots != 0 {
+        rt.zero(slots, 320)
+    }
+    let mut bits = 0
+    let mut start = 0
+    let mut ok = p != 0 && n <= 0xffffffff
+    while ok && start <= n {
+        let mut i = start
+        while i < n && rt.load8(p + i) != 32 {
+            i = i + 1
+        }
+        let word = policy_word(p + start, i - start, len)
+        ok = word != 0
+            && (bits & word) == 0
+            && ((bits & 0x3f00) == 0 || (word & 0x3f00) == 0)
+            && (word != 0x40000000 || i - start == n)
+        if ok && slots != 0 {
+            let mut j = 0
+            while j < 160 && rt.load64(rt.global(policy_order) + j) != word {
+                j = j + 8
+            }
+            ok = j < 160
+            if ok {
+                rt.store64(slots + 2 * j, p + start)
+                rt.store64(slots + 2 * j + 8, i - start)
+            }
+        }
+        bits = bits | word
+        start = i + 1
+    }
+    if ok {
+        bits
+    } else {
+        0
+    }
+}
+
+@private_kernel
+fn permits_use(p: u64, needed: u64) -> bool noalloc {
+    p != 0 && (policy_uses(p + 56, rt.load64(p + 48), 0, 0) & needed) == needed
+}
+
+// A wildcard suffix with a literal * label can only match another
+// wildcard covering that suffix, never an exact DNS grant.
+@private_kernel
+fn scope_within(request: u64, bound: u64, prefix: u64) -> bool noalloc {
+    let key = rt.stack_alloc(258, 8)
+    let p = rt.load64(request) + prefix
+    let n = rt.load64(request + 8) - prefix - 1
+    let mut ok = true
+    let mut i = 0
+    while ok && i < n {
+        let start = i
+        while i < n && rt.load8(p + i) != 44 {
+            i = i + 1
+        }
+        let wild = rt.load8(p + start) == 42
+        let skip = if wild {
+            2
+        } else {
+            0
+        }
+        let k = resolve_name(p + start + skip, i - start - skip, key + skip)
+        if wild {
+            rt.store8(key, 2)
+            rt.store16(key + 1, 0x2e2a)
+        }
+        ok = k != 0
+            && resolve_patterns(
+                rt.load64(bound) + prefix,
+                rt.load64(bound + 8) - prefix - 1,
+                key,
+                k + skip,
+            )
+        i = i + 1
+    }
+    ok
+}
+
+@private_kernel
+fn policy_within(request: u64, uses: u64, bound: u64, rights: u64) -> bool noalloc {
+    let mut ok = (uses & rights) == uses
+    let mut i = 0
+    while ok && i < 320 {
+        let size = rt.load64(request + i + 8)
+        let word = rt.load64(rt.global(policy_order) + (i >> 1))
+        if size != 0 {
+            if word == 0x10000000 {
+                ok = scope_within(request + i, bound + i, 9)
+            } else if word == 0x20000000 {
+                ok = scope_within(request + i, bound + i, 15)
+            } else if word == 1048576 || word == 0x40000000 {
+                ok = matches_text(
+                    rt.load64(request + i),
+                    size,
+                    rt.load64(bound + i),
+                    rt.load64(bound + i + 8),
+                )
+            }
+        }
+        i = i + 16
+    }
+    ok
+}
+
+@private_kernel
+fn scope_text(p: u64, size: u64, prefix: u64, out: u64) -> u64 noalloc {
+    let key = rt.stack_alloc(256, 8)
+    let name = rt.stack_alloc(256, 8)
+    if out != 0 {
+        rt.copy(out, p, prefix)
+    }
+    let mut n = prefix
+    let mut i = prefix
+    let mut ok = true
+    while ok && i < size - 1 {
+        if rt.load8(p + i) == 42 {
+            n = tls_byte(out, n, 42)
+            n = tls_byte(out, n, 46)
+            i = i + 2
+        }
+        let start = i
+        while i < size - 1 && rt.load8(p + i) != 44 {
+            i = i + 1
+        }
+        let k = resolve_name(p + start, i - start, key)
+        let len = if k == 0 {
+            0
+        } else {
+            tls_name(key, k, name)
+        }
+        ok = len != 0
+        if ok {
+            if out != 0 {
+                rt.copy(out + n, name, len)
+            }
+            n = tls_byte(out, n + len, rt.load8(p + i))
+        }
+        i = i + 1
+    }
+    if ok {
+        n
+    } else {
+        0
+    }
+}
+
+@private_kernel
+fn policy_text(slots: u64, out: u64) -> u64 noalloc {
+    let mut i = 0
+    let mut n = 0
+    let mut ok = true
+    while ok && i < 320 {
+        let size = rt.load64(slots + i + 8)
+        if size != 0 {
+            if n != 0 {
+                n = tls_byte(out, n, 32)
+            }
+            let word = rt.load64(rt.global(policy_order) + (i >> 1))
+            let p = rt.load64(slots + i)
+            if word == 0x10000000 || word == 0x20000000 {
+                let prefix = if word == 0x10000000 {
+                    9
+                } else {
+                    15
+                }
+                let len = scope_text(
+                    p,
+                    size,
+                    prefix,
+                    if out != 0 {
+                        out + n
+                    } else {
+                        0
+                    },
+                )
+                ok = len != 0
+                n = n + len
+            } else {
+                if out != 0 {
+                    rt.copy(out + n, p, size)
+                }
+                n = n + size
+            }
+        }
+        i = i + 16
+    }
+    if ok {
+        n
+    } else {
+        0
+    }
+}
