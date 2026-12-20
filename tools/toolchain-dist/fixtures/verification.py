@@ -474,10 +474,6 @@ def archive(op, args):
     import release_prepare
     pack = runpy.run_path(str(DIST / 'pack-release'))
     prefix = Path('prefix')
-    if op == 'digest':
-        return hashlib.sha256(Path(args[0]).read_bytes()).hexdigest()
-    if op == 'mode':
-        return Path(args[0]).stat().st_mode & 0o777
     if op == 'qualify':
         root = Path.cwd()
         release_prepare.qualify(DIST.parents[1], args[0], args[1], root, root / 'release',
