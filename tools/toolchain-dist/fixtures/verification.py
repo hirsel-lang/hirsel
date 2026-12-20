@@ -34,7 +34,7 @@ def run_driver():
                 shutil.copyfile(DIST.parent / 'distribution/fixtures' / name, work / name)
             if selection == ['catalog'] or 'catalog_assets' in selection[0]:
                 env['FIXTURE_POLICY'] = str(hcfg.policy())
-        if not selection or {'inputs', 'requests', 'cooldown', 'kit_receipt', 'kit_checks'}.intersection(selection[0].split(',')):
+        if selection != ['catalog']:
             env['FIXTURE_VERIFY'] = str(hcfg.verifier())
         if not selection or any(name.startswith('build_') for name in selection[0].split(',')):
             env['FIXTURE_IMAGES'] = str(build_api()['release_images'](scratch))
@@ -92,12 +92,8 @@ def controller(op, args):
     time.time = lambda: settings.get('now', 1700000020)
     publisher.rolling_channels = lambda *_: settings.get('channels', {'pre': 'v0.4.4-pre'})
 
-    def log(*words):
-        with open('calls', 'a') as calls:
-            print(*(str(w).replace(str(root) + '/', '') for w in words), file=calls)
-
     def build(q, directory, request, **kwargs):
-        log('build', request['commit'])
+        trace('build', request['commit'])
         fault = settings.get('build')
         if fault == 'interrupt':
             raise KeyboardInterrupt
@@ -117,14 +113,14 @@ def controller(op, args):
         return dict(candidate=candidate, gates=gates)
 
     def measure(*args, public):
-        log('measure', public)
+        trace('measure', public)
         if settings.get('interrupt_install'):
             raise ValueError('interrupted install')
         return settings['hosts_done']
 
     def invoke(command, *args, **kwargs):
         tool = Path(command).name
-        log(tool, *args)
+        trace(tool, *args)
         if tool == 'stranger-cold-start':
             raise ValueError('stranger refused')
         if tool == 'sign-release' and args[0] == 'prepare-macos':
@@ -149,7 +145,7 @@ def controller(op, args):
     preparation.build_candidate = build
     publisher.measure_hosts = measure
     publisher.invoke = invoke
-    publisher.catalog = lambda directory, *words: log('catalog', *words)
+    publisher.catalog = lambda directory, *words: trace('catalog', *words)
     if op == 'cut':
         sys.argv = ['cut', '--state-dir', str(state), *args]
         if args[0] == 'record-decision':
@@ -198,7 +194,7 @@ def controller(op, args):
 def canary(op, args):
     import shutil
     from threading import Barrier
-    import linux_cut
+    import release_prepare
 
     root = Path.cwd()
     os.environ.update(HOME=str(root), TMPDIR=str(root / 'tmp'), HIRSEL_CANARY_PUBLISH='0',
@@ -207,7 +203,7 @@ def canary(op, args):
     api = main.__globals__
     settings = api['read_json'](root / 'services.json', {})
     time.time = lambda: 1700000020
-    barrier = Barrier(len(linux_cut.TARGETS), timeout=5)
+    barrier = Barrier(len(release_prepare.TARGETS), timeout=5)
 
     def log(*words, path='calls', **kwargs):
         with open(path, 'a') as calls:
@@ -226,14 +222,14 @@ def canary(op, args):
         elif tool == 'tools/toolchain-dist/build' and '--output' in command:
             log('bundle', command[command.index('--linux-target') + 1])
             if 'report' in settings:
-                api['write_json'](command[command.index('--buck-report') + 1], settings['report'])
+                api['write_json'](Path(command[command.index('--buck-report') + 1]), settings['report'])
                 raise subprocess.CalledProcessError(1, command)
-            command[command.index('--output') + 1].mkdir()
+            Path(command[command.index('--output') + 1]).mkdir()
         elif command[1] == 'uquery':
             return subprocess.CompletedProcess(command, 0, json.dumps(settings['inputs']))
-        elif tool == linux_cut.BUCK:
+        elif tool == release_prepare.BUCK:
             outputs = {'sysroot': 'sysroot'} if '--target-platforms' not in command else {
-                'root' + label: str(root / 'helper') for label in linux_cut.HELPERS}
+                'root' + label: str(root / 'helper') for label in command if str(label).startswith('//:')}
             return subprocess.CompletedProcess(command, 0, json.dumps(outputs))
         elif tool == 'tools/toolchain-dist/candidate':
             directory = command[6]
@@ -251,13 +247,13 @@ def canary(op, args):
 
     def qualify(*words, **kwargs):
         try:
-            linux_cut.qualify(*words, invoke=invoke, **kwargs)
+            release_prepare.qualify(*words, invoke=invoke, **kwargs)
         finally:
             log('qualified', (api['WORK'] / 'qualified.json').exists())
 
     def host(checkout, target, tag, work, release, **kwargs):
         log('host', target, release.is_dir(), sorted(p.name for p in release.iterdir()), work.exists())
-        linux_cut.build_host(checkout, target, tag, work, release, **kwargs)
+        release_prepare.build_host(checkout, target, tag, work, release, **kwargs)
 
     def build(tag, commit, work, timings):
         log('build', commit)
@@ -273,8 +269,8 @@ def canary(op, args):
         raise RuntimeError('unexpected signing request')
 
     if op == 'host':
-        return linux_cut.build_host(root, *args, root / 'work', root / 'release', invoke=invoke,
-                                    docs_signing_key=root / 'signing.der')
+        return release_prepare.build_host(root, *args, root / 'work', root / 'release', invoke=invoke,
+                                          docs_signing_key=root / 'signing.der')
     run = api['run']
 
     def local(*words, **kwargs):
@@ -285,7 +281,7 @@ def canary(op, args):
     api['run'] = log if op == 'install' else local
     if 'stop' in settings or settings.get('prepared'):
         api['build'] = build
-    linux_cut.qualify_host = smoke
+    release_prepare.qualify_host = smoke
     api.update(mem_available=lambda: 10**12, in_checkout=invoke, build_host=host, qualify=qualify,
                sign_record=refuse, sign_pointers=refuse, publish=publish, maintain=lambda *_: None,
                nightly_age=lambda _: 0)
@@ -540,7 +536,7 @@ def archive(op, args):
     import gzip
     import tarfile
     import archive_members as members
-    import linux_cut
+    import release_prepare
     pack = runpy.run_path(str(DIST / 'pack-release'))
     prefix = Path('prefix')
     if op == 'digest':
@@ -549,8 +545,8 @@ def archive(op, args):
         return Path(args[0]).stat().st_mode & 0o777
     if op == 'qualify':
         root = Path.cwd()
-        linux_cut.qualify(DIST.parents[1], linux_cut.TARGETS, args[0], args[1], root, root / 'release',
-                          rolling=True, asset_digests={args[2]: args[3]})
+        release_prepare.qualify(DIST.parents[1], args[0], args[1], root, root / 'release',
+                                rolling=True, asset_digests={args[2]: args[3]})
     elif op == 'chunks':
         with open(args[0], 'rb') as stream:
             return hashlib.sha256(b''.join(members.final_chunks(stream))).hexdigest()

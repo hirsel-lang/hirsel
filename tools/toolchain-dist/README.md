@@ -86,7 +86,7 @@ To include the signed offline documentation sidecar (`share/hirsel/docs/manifest
 `index.zst`, and `sections/*.zst`), pass `--docs-signing-key KEY` (or set
 `HIRSEL_DOCS_SIGNING_KEY`) with the host-held Ed25519 `Role::Record` PKCS#8 DER key.
 On the signing host, `cut pre`/`cut canary` reuse `--key` (and `canary` reuses
-`~/.config/hirsel/hirsel-release-rolling.der`) automatically, `linux_cut.build_host`
+`~/.config/hirsel/hirsel-release-rolling.der`) automatically. The Linux builder
 forwards the key to `build` and runs `pack-release --require-signed-docs --verifier
 hirsel-release` so release packing refuses any omitted, tampered, or unverified
 sidecar, and `smoke` exercises `hirsel docs search` when the sidecar is present.

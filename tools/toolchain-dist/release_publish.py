@@ -11,7 +11,7 @@ from tempfile import TemporaryDirectory
 import time
 from urllib.request import Request, urlopen
 
-import linux_cut
+import release_prepare
 import release_decision
 from release_queue import read_json, sync_directory, sync_files, version_core, write_bytes
 from release_record import check, checksums, encode, sha
@@ -212,7 +212,7 @@ def github_publish(queue, directory, request, ready):
 
 
 def signer(directory):
-    return directory / linux_cut.TARGETS[0] / "build/hirsel-release"
+    return directory / release_prepare.X86 / "build/hirsel-release"
 
 
 def catalog(directory, *args):
@@ -294,16 +294,16 @@ def measure_hosts(directory, request, ready, *, public):
             worker = next(asset for asset in entry["assets"] if asset["role"] == "worker")
             asset = directory / "release" / worker["name"]
             check(sha(asset) == worker["sha256"], f"{target} bootstrap worker differs from the record")
-            linux_cut.public_smoke(TOOLS.parents[1], target, request["tag"], digest, asset,
-                                   rolling=request["kind"] == "canary")
+            release_prepare.smoke(TOOLS.parents[1], target, request["tag"], digest, asset, invoke,
+                                  public=True, rolling=request["kind"] == "canary")
         else:
             with TemporaryDirectory(prefix="probe-", dir=directory) as raw:
                 path = Path(raw)
                 (path / target).mkdir()
                 (path / target / "fault-worker").hardlink_to(directory / target / "build/fault-worker")
                 checkout = TOOLS.parents[1]
-                linux_cut.qualify_host(checkout, target, request["tag"], path, directory / "release",
-                                       directory / "candidate", digest, invoke)
+                release_prepare.qualify_host(checkout, target, request["tag"], path, directory / "release",
+                                             directory / "candidate", digest, invoke)
         return target, dict(finished_at=time.time(), seconds=round(time.monotonic() - start, 3))
 
     with ThreadPoolExecutor(max_workers=2) as pool:

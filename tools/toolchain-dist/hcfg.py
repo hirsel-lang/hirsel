@@ -7,6 +7,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from threading import Lock
 
 DIST = Path(__file__).resolve().parent
 sys.path.insert(0, str(DIST.parents[1]))
@@ -47,8 +48,13 @@ def verifier():
     return work / 'verify'
 
 
+_verifier_lock = Lock()
+
+
 def verify(command, **data):
-    return ask(verifier(), command, None, data)
+    with _verifier_lock:
+        binary = verifier()
+    return ask(binary, command, None, data)
 
 
 def query(command, *, directory=None, destination=None, **data):

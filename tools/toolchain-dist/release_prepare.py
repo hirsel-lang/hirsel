@@ -10,14 +10,15 @@ import sys
 from tempfile import TemporaryDirectory
 import time
 
-import linux_cut
 import release_decision
 from hcfg import verify
 from release_queue import read_json, remember, sync_directory, sync_files, write_bytes, write_json
-from release_record import check, decode, sha
+from release_record import check, decode, encode, sha
 
 DIST = Path("tools/toolchain-dist")
-X86, ARM = linux_cut.TARGETS
+TARGETS = ("x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu")
+X86, ARM = TARGETS
+BUCK = "./.buck2/bin/buck2"
 MEMORY_FLOOR = 25 * 10**9
 
 
@@ -80,6 +81,89 @@ def diagnose(checkout, report, invoke):
         return actions["owners"], actions["error"], inputs
 
 
+def build_host(checkout, target, tag, work, release, *, invoke, rolling=False, archive_cache=None,
+               docs_signing_key=None, docs_trust_root=None, docs_trust_keys=None):
+    arch = target.split('-')[0]
+    environment = dict(os.environ, RELEASE_TAG=tag)
+    work.mkdir(parents=True)
+    prefix = work / 'prefix'
+    if target == ARM:
+        sysroot = invoke(BUCK, 'build', '--show-full-json-output',
+                         '//tools/buck2/native-toolchain:dist-run-sysroot-arm64',
+                         stdout=subprocess.PIPE, text=True)
+        path, = json.loads(sysroot.stdout).values()
+        environment['QEMU_LD_PREFIX'] = str((checkout / path).resolve())
+        environment['QEMU_SET_ENV'] = f'LD_LIBRARY_PATH={environment["QEMU_LD_PREFIX"]}/usr/lib/aarch64-linux-gnu'
+    plan = verify("linux-plan", target=target, tag=tag, work=str(work), release=str(release), rolling=rolling,
+                  cache=str(archive_cache) if archive_cache else None,
+                  key=str(docs_signing_key) if docs_signing_key else environment.get("HIRSEL_DOCS_SIGNING_KEY") or None,
+                  root=str(docs_trust_root) if docs_trust_root else environment.get("HIRSEL_DOCS_TRUST_ROOT") or None,
+                  keys=str(docs_trust_keys) if docs_trust_keys else environment.get("HIRSEL_DOCS_TRUST_KEYS") or None)
+    invoke(*plan["assemble"], env=environment)
+    built = invoke(BUCK, "build", "--target-platforms", f"//tools/buck2:dist-floor-{arch}",
+                   "--show-full-json-output", "--build-report", work / "helpers-buck.json",
+                   *(row[0] for row in plan["helpers"]), stdout=subprocess.PIPE, text=True)
+    outputs = json.loads(built.stdout)
+    for label, destination, worker in plan["helpers"]:
+        asset = Path(destination)
+        shutil.copyfile(checkout / outputs["root" + label], asset)
+        asset.chmod(0o755)
+        if worker:
+            invoke(checkout / "tools/buck2/toolchains/llvm-files/bin/llvm-strip", asset)
+    invoke(*plan["check"])
+    invoke(*plan["pack"], env=environment)
+    if plan["signer"]:
+        invoke(*plan["signer"], env=dict(environment, HIRSEL=str((prefix / "hirsel").resolve())))
+    shutil.rmtree(prefix)
+    shutil.rmtree(work / "prefix-work", ignore_errors=True)
+
+
+def smoke(checkout, target, tag, digest, mount, invoke, *, public=False, rolling=False):
+    plan = verify("linux-smoke", target=target, tag=tag, digest=digest, mount=str(mount),
+                  smoke=str(checkout / DIST / "smoke"), public=public, rolling=rolling)
+    invoke(*plan["build"], input=plan["recipe"].encode(), stdout=subprocess.DEVNULL)
+    invoke(*plan["run"])
+
+
+def qualify_host(checkout, target, tag, work, release, candidate, digest, invoke):
+    stage = work / target / "candidate"
+    shutil.copytree(candidate, stage)
+    invoke(DIST / "candidate", "stage", target, release, work / target / "fault-worker", stage)
+    smoke(checkout, target, tag, digest, stage, invoke)
+    shutil.rmtree(stage)
+
+
+def qualify(checkout, tag, commit, work, release, *, rolling, invoke=None, asset_digests=None):
+    """Qualify the same sealed inventory for every host in its candidate record."""
+    invoke = invoke or partial(run_in, checkout)
+    assets = {path.name for path in release.iterdir()}
+    if asset_digests is None:
+        asset_digests = {name: sha(release / name) for name in assets}
+    else:
+        check(asset_digests.keys() == assets, "completed host outputs differ from their build inventories")
+        asset_digests = dict(asset_digests)
+    if not rolling:
+        script = release / 'install.sh'
+        with script.open('wb') as stream:
+            invoke(sys.executable, DIST / 'hcfg.py', 'installer', tag, release, '--linux', stdout=stream)
+        asset_digests[script.name] = sha(script)
+    (release / 'SHA256SUMS').write_text(''.join(f'{digest}  {name}\n'
+                                             for name, digest in sorted(asset_digests.items())))
+    candidate = work / 'candidate'
+    signer = work / X86 / 'hirsel-candidate'
+    invoke(DIST / 'candidate', 'build', tag, commit, release, signer, candidate,
+           *[arg for target in TARGETS for arg in ('--host', target)])
+    proof = verify("linux-qualification", sealed=(candidate / "candidate.json").read_text())
+    with ThreadPoolExecutor(max_workers=len(TARGETS)) as pool:
+        smokes = [pool.submit(qualify_host, checkout, target, tag, work, release, candidate,
+                              proof["install_run"][target], invoke) for target in TARGETS]
+        for job in smokes:
+            job.result()
+    if rolling:
+        (work / "qualified.json").write_bytes(encode(proof))
+    return candidate
+
+
 def build_one(directory, request, checkout, target, cache, *, docs_signing_key=None):
     finished = directory / target
     if finished.is_dir():
@@ -96,9 +180,9 @@ def build_one(directory, request, checkout, target, cache, *, docs_signing_key=N
         assets.mkdir(parents=True)
         work = destination / "build"
         try:
-            linux_cut.build_host(checkout, target, request["tag"], work, assets,
-                                 invoke=run, rolling=request["kind"] == "canary", archive_cache=cache,
-                                 docs_signing_key=docs_signing_key)
+            build_host(checkout, target, request["tag"], work, assets,
+                       invoke=run, rolling=request["kind"] == "canary", archive_cache=cache,
+                       docs_signing_key=docs_signing_key)
         except subprocess.CalledProcessError:
             if request["kind"] == "canary":
                 try:
@@ -126,7 +210,7 @@ def seal(directory, request, checkout, timed):
         work = Path(raw)
         release = work / "release"
         release.mkdir()
-        for target in linux_cut.TARGETS:
+        for target in TARGETS:
             host = directory / target
             (work / target).mkdir()
             (work / target / "fault-worker").hardlink_to(host / "build/fault-worker")
@@ -138,9 +222,9 @@ def seal(directory, request, checkout, timed):
             check(assets.keys().isdisjoint(build["assets"]), "duplicate host output in the candidate")
             assets.update(build["assets"])
         start = time.monotonic()
-        candidate = linux_cut.qualify(checkout, linux_cut.TARGETS, request["tag"], request["commit"],
-                                      work, release, rolling=request["kind"] == "canary",
-                                      invoke=partial(run_in, checkout), asset_digests=assets)
+        candidate = qualify(checkout, request["tag"], request["commit"],
+                            work, release, rolling=request["kind"] == "canary",
+                            invoke=partial(run_in, checkout), asset_digests=assets)
         candidate_body = (candidate / "candidate.json").read_bytes()
         sealed = decode(candidate_body)
         sync_files(release)
