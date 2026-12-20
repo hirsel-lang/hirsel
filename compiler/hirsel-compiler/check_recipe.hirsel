@@ -1,0 +1,174 @@
+// Retain the package graph's origins while the frozen plan is still available.
+// Neither the spelling of a bare package name nor a path grants toolchain status.
+pub type RecipeSettings {
+    declared: bool,
+    exec: Option[(bool, String, String)],
+    n_place: Option[u64],
+    exports: bool,
+}
+
+pub type RecipeOrigin {
+    settings: RecipeSettings,
+    dirs: Map[u32, String],
+    installed: Map[String, bool],
+}
+
+fn empty_recipe_settings() -> RecipeSettings {
+    RecipeSettings(declared: false, exec: None, n_place: None, exports: false)
+}
+
+fn empty_recipe_origin() -> RecipeOrigin {
+    RecipeOrigin(settings: empty_recipe_settings(), dirs: map.new(), installed: map.new())
+}
+
+fn recipe_exec(
+    doc: source.hcfg.Document,
+    node: source.hcfg.NodeId,
+) -> Result[(bool, String, String), String] {
+    cfg_fields(doc, node, ["policy", "profiles"])?
+    let installed = cfg_is(doc, node, source.hcfg.CALL, "InstalledExec")
+    let path = cfg_text(doc, cfg_get(doc, node, "policy")?)?
+    if !valid_plain_dir(path) || (installed && (!valid_installed_dir(path) || path == ".")) {
+        return Error("invalid Exec policy path")
+    }
+    let profiles = cfg_get(doc, node, "profiles")?
+    let n = source.hcfg.node(doc, profiles)
+    if n.kind != source.hcfg.LIST || n.count == 0 {
+        return Error("expected Exec profiles")
+    }
+    let mut names = ""
+    for i in 0u32 .. n.count {
+        let name = cfg_text(doc, source.hcfg.child(doc, profiles, i))?
+        if !valid_plain_dir(name) || string.contains(name, ",") || string.contains(name, " ") {
+            return Error("invalid Exec profile name")
+        }
+        if i > 0 {
+            string.push(mut names, ",")
+        }
+        string.push(mut names, name)
+    }
+    Ok((installed, take path, take names))
+}
+
+fn recipe_settings(
+    doc: source.hcfg.Document,
+    root: source.hcfg.NodeId,
+    selected: bool,
+) -> Result[RecipeSettings, String] {
+    let mut settings = empty_recipe_settings()
+    if !selected {
+        return Ok(take settings)
+    }
+    if let Some(place) = cfg_option(doc, root, "place")? {
+        if !cfg_is(doc, place, source.hcfg.CALL, "Place") {
+            return Error("expected Place")
+        }
+        if let Some(size) = cfg_option(doc, place, "n_place")? {
+            settings.n_place = Some(cfg_uint(doc, size, source.number.U64)?)
+        }
+    }
+    if let Some(program) = cfg_option(doc, root, "program")? {
+        if let Some(exports) = cfg_option(doc, program, "exports")? {
+            settings.exports = source.hcfg.node(doc, exports).count > 0
+        }
+        if let Some(grants) = cfg_option(doc, program, "grants")? {
+            settings.declared = true
+            for i in 0u32 .. source.hcfg.node(doc, grants).count {
+                let v = source.hcfg.child(doc, grants, i)
+                if cfg_is(doc, v, source.hcfg.CALL, "Exec")
+                    || cfg_is(doc, v, source.hcfg.CALL, "InstalledExec") {
+                    settings.exec = Some(recipe_exec(doc, v)?)
+                }
+            }
+        }
+    }
+    Ok(take settings)
+}
+
+pkg fn recipe_input(
+    raw: Bytes,
+    dir: String,
+    standard: Bytes,
+) -> Result[(MemberInput, RecipeOrigin), String] {
+    let mut origin = empty_recipe_origin()
+    let mut scratch = source_reads(false)
+    let input = read_captured(
+        source_reads(false),
+        mut scratch,
+        raw,
+        dir,
+        standard,
+        false,
+        true,
+        true,
+        [],
+        true,
+        mut origin,
+    )?
+    Ok((take input, take origin))
+}
+
+pkg fn recipe_entry(
+    mut input: MemberInput,
+    m: source.syntax.Module,
+    path: Option[String],
+) -> Result[MemberEntry, String] {
+    if let Some(name) = view path {
+        let mut found = false
+        for i in 0u64 .. list.len(m.functions) {
+            let f = view m.functions[i]
+            let u = view m.units[int.widen(f.unit)]
+            if u.package == input.selected && def_path(m, i) == name {
+                input.module = clone(u.module)
+                input.function = token_text(m, f.name)
+                found = true
+                break
+            }
+        }
+        if !found {
+            return Error("entry is outside the selected package")
+        }
+    }
+    let mut entry = member_entry(input, m, false)?
+    entry.root_limit = input.root_limit
+    Ok(take entry)
+}
+
+/// Use the manifest selection when present. Flat reads retain last-unit main.
+pub fn check_entry(
+    mut m: source.syntax.Module,
+    selected: Option[MemberEntry],
+) -> Result[Checked, Refusal] {
+    let mut rechecked = 0u64
+    check_entry_counted(mut m, selected, mut rechecked)
+}
+
+/// `rechecked` receives the distinct function bodies entered, including one that refuses.
+pub fn check_entry_counted(
+    mut m: source.syntax.Module,
+    selected: Option[MemberEntry],
+    mut rechecked: u64,
+) -> Result[Checked, Refusal] {
+    check_selected(mut m, selected, mut rechecked, false)
+}
+
+pkg fn check_recipe(mut m: source.syntax.Module, entry: MemberEntry) -> Result[Checked, String] {
+    let mut count = 0u64
+    let c = check_selected(mut m, Some(clone(entry)), mut count, true) ?=> |r| clone(r.message)
+    Ok(take c)
+}
+
+// Read only the file table. Admission checks the remaining annex against the
+// body. Bound every read by the frame, including the number of empty names.
+pkg fn annex_files(raw: Bytes, mut names: Map[String, bool]) -> Result[(), String] {
+    if list.len(raw) < 12 || list.slice(raw, 0, 11) != b"HIRANNEX\x00\x0d\x00" {
+        return Error("expected a v13 annex")
+    }
+    let mut at = 11u64
+    let n = store_uleb(raw, mut at, list.len(raw)) ?=> |_| "invalid annex file count"
+    for _ in 0u64 .. n {
+        let path = pkg_store_text(raw, mut at) ?=> |_| "invalid annex file name"
+        map.insert(mut names, take path, true)
+    }
+    Ok(())
+}

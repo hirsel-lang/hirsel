@@ -1,0 +1,308 @@
+pub type Options {
+    target: String,
+    entry: Option[String],
+    grants: List[String],
+    root_limit: Option[u64],
+    n_place: Option[u64],
+}
+
+pub type Prepared {
+    m: source.syntax.Module,
+    c: check.Checked,
+    entry: u32,
+    origin: check.RecipeOrigin,
+    target: String,
+    root_limit: u64,
+    n_place: u64,
+    dirs: List[check.DirGrant],
+    policy: Option[(bool, String, String)],
+}
+
+fn tag_name(ty: u32) -> Result[(u8, String), String] {
+    if ty == types.DIR {
+        return Ok((0, "Dir"))
+    }
+    if ty == types.CLOCK {
+        return Ok((2, "Clock"))
+    }
+    if ty == types.RANDOM {
+        return Ok((3, "Random"))
+    }
+    if ty == types.STDOUT {
+        return Ok((4, "Stdout"))
+    }
+    if ty == types.STDERR {
+        return Ok((5, "Stderr"))
+    }
+    if ty == types.STDIN {
+        return Ok((6, "Stdin"))
+    }
+    if ty == types.TASKS {
+        return Ok((9, "Tasks"))
+    }
+    if ty == types.ARGS {
+        return Ok((10, "Args"))
+    }
+    if ty == types.EXEC {
+        return Ok((13, "Exec"))
+    }
+    if ty == types.COMPILER {
+        return Ok((15, "Compiler"))
+    }
+    Error("unsupported recipe parameter")
+}
+
+fn request_grant(
+    value: String,
+    mut dirs: List[check.DirGrant],
+    mut policy: Option[(bool, String, String)],
+) -> Result[u32, String] {
+    if string.contains(value, "\0") {
+        return Error("NUL in recipe grant")
+    }
+    for ty in [
+        types.CLOCK,
+        types.RANDOM,
+        types.STDIN,
+        types.STDOUT,
+        types.STDERR,
+        types.TASKS,
+        types.COMPILER,
+    ] {
+        let (_, name) = tag_name(ty)?
+        if name == value {
+            return Ok(ty)
+        }
+    }
+    for key in ["InstalledExec=", "Exec="] {
+        if let Some(spec) = string.strip_prefix(value, key) {
+            let Some((path, names)) = string.rsplit_once(spec, " ") else {
+                return Error("expected Exec=FILE NAME[,NAME]")
+            }
+            let installed = key == "InstalledExec="
+            if string.is_empty(path)
+                || (installed && (!check.valid_installed_dir(path) || path == ".")) {
+                return Error("invalid Exec policy path")
+            }
+            let _ = check.exec_names(names)?
+            policy = Some((installed, clone(path), clone(names)))
+            return Ok(types.EXEC)
+        }
+    }
+    let Some(take g) = native.grant(value) else {
+        return Error("unsupported recipe grant")
+    }
+    if g.kind != types.DIR {
+        return Error("unsupported recipe grant")
+    }
+    for dir in dirs {
+        if dir.path == g.value {
+            return Error("duplicate directory grant")
+        }
+    }
+    list.push(
+        mut dirs,
+        check.DirGrant(path: clone(g.value), installed: g.installed, read_only: g.read_only),
+    )
+    Ok(types.DIR)
+}
+
+// Only the selected, frozen package can supply the entry and the authority
+// ceilings. An explicit entry replaces the declaration, never its grants.
+pub fn prepare(
+    capture: Bytes,
+    member: String,
+    standard: Bytes,
+    options: Options,
+) -> Result[Prepared, String] {
+    let (take base, take origin) = check.recipe_input(capture, member, standard)?
+    let mut input = take base
+    if origin.settings.exports {
+        return Error("additional recipe exports require a role binding")
+    }
+    if origin.settings.declared
+        && (!list.is_empty(options.grants) || option.is_some(options.entry)) {
+        return Error("program already declares grants")
+    }
+    let mut scratch = check.source_reads(false)
+    let Ok(
+        take parsed,
+    ) = check.read_member(input, 134217728, check.source_reads(false), mut scratch) else {
+        return Error("cannot parse recipe sources")
+    }
+    let mut m = take parsed
+    let Ok(()) = closed.compact_target(mut m, options.target) else {
+        return Error("invalid recipe target")
+    }
+    let mut entry = check.recipe_entry(mut input, m, options.entry)?
+    let mut policy = clone(origin.settings.exec)
+    for value in options.grants {
+        let ty = request_grant(value, mut input.dirs, mut policy)?
+        let bit = check.program_capability(ty)
+        if ty == types.DIR {
+            entry.dir_count += 1
+        } else if entry.streams & bit != 0 {
+            return Error("duplicate recipe grant")
+        }
+        entry.streams = entry.streams | bit
+    }
+    let root = option.unwrap_or(options.root_limit, option.unwrap_or(entry.root_limit, 67108864u64))
+    let place = option.unwrap_or(
+        options.n_place,
+        option.unwrap_or(origin.settings.n_place, 16777216u64),
+    )
+    if root < check.ENTRY_CHARGE || place == 0 || place == 0xffffffffffffffffu64 {
+        return Error("invalid recipe allowance")
+    }
+    entry.root_limit = Some(root)
+    let c = check.check_recipe(mut m, entry)?
+    let check.MemberInput(dirs: take dirs, ..) = take input
+    Ok(Prepared(
+        m: take m,
+        c: take c,
+        entry: entry.row,
+        origin: take origin,
+        target: clone(options.target),
+        root_limit: root,
+        n_place: place,
+        dirs: take dirs,
+        policy: take policy,
+    ))
+}
+
+pub fn launch(plan: Prepared, take policy: Bytes) -> Result[Launch, String] {
+    let sig = view plan.c.signatures[int.widen(plan.entry)]
+    let exit = match plan.c.tys[int.widen(sig.result)] {
+        types.ResultOf(ok: _, err: e) => e == types.EXIT,
+        _ => false,
+    }
+    let mut grants: List[Grant] = []
+    let mut dir = 0u64
+    let mut pending = take policy
+    for param in sig.params {
+        let ty = types.program_grant_kind(plan.c.tys, param)
+        let (kind, take name) = tag_name(ty)?
+        if ty == types.DIR {
+            let d = view plan.dirs[dir]
+            let slot = if d.installed {
+                "\0ro:\0install:\(d.path)"
+            } else if d.read_only {
+                "\0ro:\(d.path)"
+            } else {
+                clone(d.path)
+            }
+            list.push(mut grants, Parameter(kind: kind, values: [take slot]))
+            dir += 1
+        } else if ty == types.EXEC {
+            let Some((installed, path, names)) = view plan.policy else {
+                return Error("missing recipe Exec grant")
+            }
+            let data = replace(mut pending, [])
+            if installed {
+                list.push(
+                    mut grants,
+                    InstalledExec(path: clone(path), profiles: clone(names), policy: take data),
+                )
+            } else {
+                list.push(
+                    mut grants,
+                    HostExec(path: clone(path), profiles: clone(names), policy: take data),
+                )
+            }
+        } else {
+            list.push(mut grants, Parameter(kind: kind, values: [take name]))
+        }
+    }
+    if !list.is_empty(pending) {
+        return Error("unused Exec policy")
+    }
+    Ok(Launch(
+        target: clone(plan.target),
+        root_limit: plan.root_limit,
+        n_place: plan.n_place,
+        unit: sig.result == types.UNIT,
+        exit_status: exit,
+        grants: take grants,
+    ))
+}
+
+pub type Inputs {
+    sources: List[(String, Hash)],
+    toolchain: List[(String, String)],
+}
+
+// A source row commits to exactly the bytes indexed by the checker, independent
+// of workspace and store locations. A site-free closure has no source rows.
+pub fn inputs(plan: Prepared, groups: List[List[closed.Normalized]]) -> Result[Inputs, String] {
+    let mut files: Map[String, bool] = map.new()
+    let mut used: Map[u32, bool] = map.new()
+    let mut tools: List[(String, String)] = []
+    for group in groups {
+        for item in group {
+            check.annex_files(item.annex, mut files)?
+            let i: u64 = int.widen(item.function)
+            if i >= list.len(plan.m.functions) {
+                return Error("unknown normalized function")
+            }
+            let pkg = plan.m.units[int.widen(plan.m.functions[i].unit)].package
+            if option.is_some(map.get(used, pkg)) {
+                continue
+            }
+            map.insert(mut used, pkg, true)
+            if pkg == check.STD_PACKAGE {
+                list.push(mut tools, ("std", "1"))
+            } else if pkg == check.CORE_PACKAGE {
+                list.push(mut tools, ("core", "1"))
+            } else {
+                let id = view plan.m.packages[int.widen(pkg)].id
+                if option.is_some(map.get(plan.origin.installed, id)) {
+                    let Some((name, version)) = string.rsplit_once(id, "@") else {
+                        return Error("invalid toolchain id")
+                    }
+                    list.push(mut tools, (clone(name), clone(version)))
+                }
+            }
+        }
+    }
+    let mut sources: List[(String, Hash)] = []
+    for u in plan.m.units {
+        if map.len(files) == 0 {
+            break
+        }
+        let mut path = clone(u.name)
+        if let Some(dir) = map.get(plan.origin.dirs, u.package) {
+            let id = view plan.m.packages[int.widen(u.package)].id
+            if dir == "." {
+                path = "\(id)/\(u.name)"
+            } else if let Some(local) = string.strip_prefix(u.name, "\(dir)/") {
+                path = "\(id)/\(local)"
+            } else {
+                continue
+            }
+        }
+        if option.is_some(map.remove(mut files, path)) {
+            let data = list.slice(plan.m.source, u.start, u.start + u.len)
+            list.push(mut sources, (take path, sha256.hash(data)))
+        }
+    }
+    if map.len(files) != 0 {
+        return Error("annex names an unknown source file")
+    }
+    list.sort_stable(
+        mut sources,
+        fn(a: (String, Hash), b: (String, Hash)) -> Order {
+            order.compare(a.0, b.0)
+        },
+    )
+    list.sort_ordered(mut tools)
+    Ok(Inputs(sources: take sources, toolchain: take tools))
+}
+
+pub fn emit_recipe_from_normalized(
+    plan: Prepared,
+    take groups: List[List[closed.Normalized]],
+    take policy: Bytes,
+) -> Result[Publication, String] {
+    let Inputs(sources: take sources, toolchain: take tools) = inputs(plan, groups)?
+    from_normalized(take groups, plan.entry, take sources, take tools, launch(plan, take policy)?)
+}

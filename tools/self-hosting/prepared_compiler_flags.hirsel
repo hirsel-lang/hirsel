@@ -167,6 +167,109 @@ fn strip_recipe_emit_options(
     )
 }
 
+// The code store is rooted beneath the existing workspace grant. A recipe
+// becomes visible only after all of its immutable dependencies are present.
+fn write_publication(
+    d: Dir,
+    store: String,
+    publication: release.Publication,
+) -> Result[String, String] waits {
+    let names = ["bodies", "annexes", "groups", "recipes", "archives", "values"]
+    for kind in [0u8, 1u8, 2u8, 4u8, 5u8, 3u8] {
+        let name = view names[int.widen(kind)]
+        let path = if store == "." {
+            clone(name)
+        } else {
+            "\(store)/\(name)"
+        }
+        let mut dir: Option[Dir] = None
+        for item in publication.objects {
+            if item.kind != kind {
+                continue
+            }
+            if option.is_none(dir) {
+                let folder = std.dir.create_dir_all(d, clone(path))
+                    ?=> |_| "cannot create code store directory \(path)"
+                dir = Some(take folder)
+            }
+            let Some(folder) = view dir else {
+                return Error("missing code store directory")
+            }
+            let key = compiler_flags_core.hex_of_digest(item.digest)
+            std.file.replace(folder, clone(key), item.data) ?=> |_| "cannot write \(path)/\(key)"
+        }
+    }
+    Ok(compiler_flags_core.hex_of_digest(publication.root))
+}
+
+fn checked_publication(
+    d: Dir,
+    t: Dir,
+    launcher: prepared_run.Launcher,
+    commands: List[table.Command],
+    request: parse.Request,
+    target: String,
+    host_target: String,
+    store: String,
+) -> Result[Option[String], String] waits {
+    let (build, place) = compiler_flags_core.recipe_build(commands, request, check.ENTRY_CHARGE)?
+    let path = option.unwrap_or(clone(request.positional), ".")
+    let dir = if path == "." || path == "./" {
+        d
+    } else {
+        let Ok((opened, _, _)) = driver_call.open_readonly_dir(clone(path)) else {
+            return Error("cannot open package directory \(path)")
+        }
+        opened
+    }
+    let enclosing = driver.find_enclosing_workspace(dir, path) ?=> |o| clone(o.err)
+    let (ws, member) = option.unwrap_or(take enclosing, (dir, "."))
+    let mut diagnostic: Option[diagnostic.Diagnostic] = None
+    let mut files: List[String] = []
+    let planned = driver.capture_member(
+        ws,
+        launcher,
+        member,
+        driver_call.Production,
+        build.package_store,
+        mut diagnostic,
+        mut files,
+    )
+        ?=> |o| clone(o.err)
+    let standard = driver.standard(t, planned.standard) ?=> |o| clone(o.err)
+    let options = release.Options(
+        target: clone(target),
+        entry: clone(build.entry),
+        grants: clone(build.grants),
+        root_limit: build.root_limit,
+        n_place: place,
+    )
+    let plan = release.prepare(planned.capture, member, standard, options)?
+    let policy = if let Some((_, file, _)) = view plan.policy {
+        read_any_file(d, file, source.hcfg.limits().bytes)?
+    } else {
+        b""
+    }
+    let groups = match closed.normalized(plan.m, plan.c, plan.entry) {
+        Ok(take rows) => take rows,
+        // Existing host image recipes remain readable while Direct's typed
+        // normalizer acquires Result returns. Never turn a policy request,
+        // cross target, or explicit place setting into an image envelope.
+        Error(why) => {
+            if target == host_target
+                && option.is_none(plan.policy)
+                && place == None
+                && plan.origin.settings.n_place == None
+                && plan.c.signatures[int.widen(plan.entry)].result != types.UNIT {
+                return Ok(None)
+            }
+            return Error(clone(why))
+        },
+    }
+    let output = release.emit_recipe_from_normalized(plan, take groups, take policy)?
+    Ok(Some(write_publication(d, store, output)?))
+}
+
 fn serve_emit_recipe(
     d: Dir,
     t: Dir,
@@ -175,6 +278,7 @@ fn serve_emit_recipe(
     request: parse.Request,
     code_store: String,
     target: String,
+    host_target: String,
     backend: String,
     release: bool,
     json: bool,
@@ -187,6 +291,35 @@ fn serve_emit_recipe(
             Some(
                 "request",
             ), "--code-store \(code_store) escapes the workspace; standalone native hirsel writes only inside the workspace",
+        )
+    }
+    if backend != "llvm" {
+        match checked_publication(
+            d,
+            t,
+            launcher,
+            commands,
+            request,
+            target,
+            host_target,
+            rel_store,
+        ) {
+            Ok(Some(root)) => return published_recipe(root, json),
+            Ok(None) => {},
+            Error(why) => {
+                let out = render.Output(status: 1, out: "", err: "hirsel: \(why)\n")
+                if json {
+                    return driver.json_plan_error("build", "execute", None, take out)
+                }
+                return take out
+            },
+        }
+    } else if target != host_target {
+        return compiler_flags_core.invalid_output(
+            "build",
+            "execute",
+            json,
+            Some("request"), "no staged target shell for \(target)",
         )
     }
     let build_req = strip_recipe_emit_options(commands, request)
@@ -259,6 +392,10 @@ fn serve_emit_recipe(
             Some("request"), "cannot write recipe \(root_hex) to code store \(code_store)",
         )
     }
+    published_recipe(root_hex, json)
+}
+
+fn published_recipe(root_hex: String, json: bool) -> render.Output {
     if json {
         let q_root = compiler_flags_core.quote_json(root_hex)
         let out = "{\"v\":2,\"command\":\"build\",\"contract\":\"execute\",\"exit\":0,\"exit_class\":\"ok\",\"outcome\":{\"kind\":\"Published\",\"effect\":\"committed\"},\"result\":{\"recipe\":\(q_root)},\"diagnostics\":[],\"error\":null,\"next\":[]}\n"
@@ -649,6 +786,7 @@ pub fn serve(
                 request,
                 take store_dir,
                 take target,
+                host_target,
                 take backend,
                 release,
                 json,
