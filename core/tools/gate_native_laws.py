@@ -208,7 +208,6 @@ def main():
                         ffi += ffi_laws(args, root, engine)
             findings = [f"{row['engine']} {row['file']}:{row['line']} {row['test']}: {row['cause']}"
                         for row in rows if row['applicable'] and not row['passed']]
-            # tools/sweep counts this line: one body per law and engine.
             print(f"native laws: {ffi + sum(row['applicable'] and row['passed'] for row in rows)} passed, "
                   f"{len(findings)} failed", flush=True)
             if findings:
