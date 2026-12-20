@@ -417,7 +417,7 @@ fn import_prefix(shell: Shell, prog: Program) -> Result[ImportPrefix, Fault] {
     let mut dynamic_rows = list.len(prog.imports) + list.len(prog.data_relocs)
     for i in 0u64 .. list.len(prog.data_relocs) {
         match view prog.data_relocs[i] {
-            RelCodeDelta(..) => {
+            RelCodeDelta(..) | RelPc32(..) => {
                 dynamic_rows -= 1
             }
             RelExecOps => {
@@ -718,17 +718,17 @@ fn place(
         }
     }
 
-    let mut added_sites: List[u64] = ir.empty_list()
+    let mut added_sites: List[ByteRange] = ir.empty_list()
     // Delta sites participate in overlap checks, but have no loader addend.
     let mut added_addends: List[Option[u64]] = ir.empty_list()
     for i in 0u64 .. list.len(prefix.words) {
         let site = 8 * i
-        ir.push(mut added_sites, d + site)
+        ir.push(mut added_sites, ByteRange(start: d + site, len: 8))
         ir.push(mut added_addends, Some(prefix.words[i]))
         set_u64_le(mut out, data_file + site, prefix.words[i])
     }
     if let Some(cp) = view prefix.compiler {
-        ir.push(mut added_sites, d + cp.offset)
+        ir.push(mut added_sites, ByteRange(start: d + cp.offset, len: 8))
         ir.push(mut added_addends, Some(cp.table))
         set_u64_le(mut out, data_file + cp.offset, cp.table)
         list.copy_from_slice(mut out, data_file + cp.offset + 8, cp.source_pin)
@@ -742,6 +742,20 @@ fn place(
                     return Error(RelocInvalid(index: i))
                 }
                 (site, t + off)
+            }
+            RelPc32(site: site, target: target, ..) => {
+                if shell.target != member.X86_64Linux { return Error(RelocInvalid(index: i)) }
+                let addr = match target {
+                    AtText(off) => {
+                        if off > text_len { return Error(RelocInvalid(index: i)) }
+                        t + off
+                    }
+                    AtData(off) => {
+                        if off > capacity { return Error(RelocInvalid(index: i)) }
+                        d + off
+                    }
+                }
+                (site, addr)
             }
             RelData(site: site, target_offset: off) => {
                 if off >= capacity {
@@ -759,23 +773,27 @@ fn place(
                 (site, val)
             }
         }
-        let Some(site_end) = int.checked_add(site_off, 8) else {
+        let width = match view prog.data_relocs[i] { RelPc32(..) => 4u64, _ => 8u64 }
+        let Some(site_end) = int.checked_add(site_off, width) else {
             return Error(RelocInvalid(index: i))
         }
         if site_off < import_bytes || site_end > data_len {
             return Error(RelocInvalid(index: i))
         }
         let vaddr = d + site_off
-        for prev in 0u64 .. list.len(added_sites) {
-            if range_overlaps(
-                ByteRange(start: added_sites[prev], len: 8),
-                ByteRange(start: vaddr, len: 8),
-            ) {
-                return Error(RelocInvalid(index: i))
-            }
+        let field = ByteRange(start: vaddr, len: width)
+        for prev in added_sites {
+            if range_overlaps(prev, field) { return Error(RelocInvalid(index: i)) }
         }
-        ir.push(mut added_sites, vaddr)
-        if let RelCodeDelta(..) = prog.data_relocs[i] {
+        ir.push(mut added_sites, field)
+        if let RelPc32(addend: a, ..) = view prog.data_relocs[i] {
+            // S + A - P is signed and relative to the field's virtual address.
+            let Some(delta) = signed_diff(target_addr, vaddr) else { return Error(RelocInvalid(index: i)) }
+            let Some(value) = int.checked_add(delta, a) else { return Error(RelocInvalid(index: i)) }
+            let Some(word): Option[i32] = int.try_narrow(value) else { return Error(RelocInvalid(index: i)) }
+            ir.push(mut added_addends, None)
+            set_u32_le(mut out, data_file + site_off, int.truncate(word))
+        } else if let RelCodeDelta(..) = prog.data_relocs[i] {
             // S + A - P uses virtual addresses, even when the data segment
             // grew into another file range. Both ends share the load bias.
             ir.push(mut added_addends, None)
@@ -814,7 +832,7 @@ fn place(
                 let Some(addend) = added_addends[i] else {
                     continue
                 }
-                ir.put_word_le(mut out, added_sites[i])
+                ir.put_word_le(mut out, added_sites[i].start)
                 ir.put_word_le(mut out, relative)
                 ir.put_word_le(mut out, addend)
             }
