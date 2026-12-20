@@ -130,6 +130,48 @@ static void seeded_ed(Word ctx, Word rng, Buffer *msg, const char *seed_hex,
     hirsel_core_secret_drop(ctx, key);
 }
 
+static Word verify_dsa(Word ctx, Word handle, Buffer **args, uint8_t mode) {
+    Outcome r = hirsel_core_host_io(ctx, 232, handle, args, mode, 42);
+    assert(!r.error && !r.written && !r.status && !r.kind);
+    return r.value;
+}
+
+static void check_dsa_verify(Word ctx, unsigned char *point, unsigned char *sig) {
+    unsigned char text[] = "Hello world";
+    Buffer key = {point, 1952, 0}, msg = {text, sizeof text - 1, 0}, signature = {sig, 3309, 0};
+    Buffer *args[] = {&key, &msg, &signature};
+    assert(hirsel_core_limit_enter(ctx, 0).ptr);
+    assert(verify_dsa(ctx, 0, args, 0) == 1);
+    text[0] ^= 1;
+    assert(!verify_dsa(ctx, 0, args, 0));
+    text[0] ^= 1;
+    sig[0] ^= 1;
+    assert(!verify_dsa(ctx, 0, args, 0));
+    sig[0] ^= 1;
+    key.len--;
+    assert(!verify_dsa(ctx, 0, args, 0));
+    key.len++;
+    signature.len--;
+    assert(!verify_dsa(ctx, 0, args, 0));
+    signature.len++;
+    assert(!verify_dsa(ctx, 0, NULL, 0));
+    for (unsigned i = 0; i < 3; ++i) {
+        Buffer *saved = args[i];
+        args[i] = NULL;
+        assert(!verify_dsa(ctx, 0, args, 0));
+        args[i] = saved;
+        unsigned char *data = saved->data;
+        saved->data = NULL;
+        assert(!verify_dsa(ctx, 0, args, 0));
+        saved->data = data;
+    }
+    assert(!verify_dsa(ctx, 1, args, 0));
+    assert(!verify_dsa(ctx, 0, args, 1));
+    assert(verify_dsa(ctx, 0, args, 0) == 1);
+    assert(!memcmp(text, "Hello world", sizeof text));
+    hirsel_core_limit_exit(ctx);
+}
+
 static void seeded_dsa(Word ctx) {
     unsigned char vector[32 + 1952 + 3309], point[1953] = {42}, sig[3310] = {99}, zeros[32] = {0};
     FILE *f = fopen("mldsa.vector", "rb");
@@ -154,6 +196,8 @@ static void seeded_dsa(Word ctx) {
     assert(ok(hirsel_core_secret_sign(ctx, key, 3, rng, &msg, &out, 0)) == 3309);
     assert(out.len == 3310 && sig[0] == 99 && !memcmp(sig + 1, vector + 32 + 1952, 3309));
     hirsel_core_secret_drop(ctx, key);
+    check_dsa_verify(ctx, point + 1, sig + 1);
+    assert(!memcmp(point + 1, vector + 32, 1952) && !memcmp(sig + 1, vector + 32 + 1952, 3309));
 
     // Direct seal creates visible seeds. Model a host-supplied opaque seed in this single-task fixture.
     Word *cfg = (Word *)((Word *)ctx)[20];
@@ -341,5 +385,5 @@ int main(void) {
     input[7] = (Word)params;
     input[8] = 1;
     assert(!hirsel_core_os_run(input, 0, live));
-    puts("P-256, Ed25519 and ML-DSA-65 signing, public key extraction, seed vectors, TLS, opacity and refusals passed");
+    puts("P-256, Ed25519 and ML-DSA-65 signing, verification, public key extraction, seed vectors, TLS, opacity and refusals passed");
 }

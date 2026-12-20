@@ -122,13 +122,14 @@ contains those veneers and the four bare Hirsel objects. The cross-link
 checks the complete export list, resolves the scoped HKDF program and
 checks both images for libSystem-only imports. Execution requires macOS.
 
-## TLS on Direct
+## TLS and signature verification on Direct
 
 Call `hirsel_core_host_io(ctx, op, handle, operand, mode, site)`. Op 220
-takes a Net handle. Op 224 ignores the handle. Each operand below is an
+takes a Net handle. Op 224 ignores the handle. Op 232 requires handle zero.
+Each operand below is an
 array of u64 words. A star denotes a borrowed Direct buffer descriptor
 (data, length, capacity). Lists of strings or bytes contain descriptor
-pointers. Keys are borrowed Secret designations.
+pointers. TLS keys are borrowed Secret designations.
 
 | Op | Mode | Operation | Operand words in order | Outcome.value | Outcome.written |
 |---|---|---|---|---|---|
@@ -138,6 +139,14 @@ pointers. Keys are borrowed Secret designations.
 | 224 | 1 | server_name | hello, out* | out* | name bytes |
 | 224 | 2 | alpn_offers | hello, out* | out* | offer count |
 | 224 | 3 | accept | hello, chain*, key, alpn*, until, clock, deadline, profile, receipt-out | TLS socket | selection |
+| 232 | 0 | mldsa65.verify | key*, msg*, sig* | 1 valid, 0 invalid | 0 |
+
+The global ELF function `hirsel_core_mldsa65_verify` marks support for
+op 232. It verifies with an empty context, a 1952-byte public key and a
+3309-byte signature. All three Bytes inputs are borrowed. Verification
+needs no grant, allocation or output buffer. A null operand or descriptor,
+wrong length, nonzero mode or nonzero handle returns zero. Cancellation
+uses the ordinary outcome status.
 
 `until` is 0 for Never or 1 for At(clock, deadline). Trust 0 reads
 system PEM roots and ignores roots*. Trust 1 uses only the supplied PEM
