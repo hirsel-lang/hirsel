@@ -710,9 +710,12 @@ come from the described program; the generator does not implement fingerprinting
 `client/protocol/frame.js` exports the Frame, Outcome, Fault and Refusal codecs, the fixed Raised
 and BadKind number tables, and `subprotocol = "hirsel.17"`. CallItem, LocalItem and Subscribe carry an optional trace context. A client with no context sends None. Frame is a protocol
 type shared by every executable. The schema that `std.codec.schema(of[runner.Frame](), mut out)` appends
-is generated from the Runner and std sources by `core/tools/frame_schema.py`
-and checked in as `core/programs/runner/frame-schema.bin`. The
-`core-runner-frame-schema` CI target regenerates it and compares the bytes. The generator reads that file, and
+is generated from the Runner and std sources by `core/programs/frame_schema`
+and checked in as `core/programs/runner/frame-schema.bin`. The native law
+`runner_frame_schema_matches_the_sdk_protocol` compares the bytes. To regenerate
+the file, build with `hirsel build core/programs/frame_schema --frozen --package-store core/vendor --backend direct -o target/frame-schema`
+and run `target/frame-schema > core/programs/runner/frame-schema.bin`.
+The SDK generator reads that file, and
 Describe contains only per-program data. A Frame change requires a subprotocol
 change. The client offers `hirsel.17` and then the revision-neutral `hirsel`, and
 checks the negotiated subprotocol. The server answers HTTP 400 if the offer names
