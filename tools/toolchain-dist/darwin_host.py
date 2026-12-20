@@ -1,43 +1,23 @@
-"""Build and check the distribution bundle natively on an Apple Silicon Mac.
-
-    tools/toolchain-dist/build --host aarch64-apple-darwin --output DIR --runtime-archives DIR [--work DIR]
-    tools/toolchain-dist/build --host aarch64-apple-darwin --check-fresh PREFIX
-
-The Mac uses the native HIRSEL_BIN installation and builds the Exec helper with Cargo. It packages:
-
-- the native compiler with its signed platform host and pinned LLVM tree
-  (tools/buck2/bootstrap_llvm.py), whose ld.lld and libLLVM.23.1.dylib ship;
-- the Darwin runtime archives built for the release commit;
-- the Darwin link kit, the text stubs link_kit.py makes from Hirsel's allowlists
-  and the pinned Zig libSystem.tbd;
-- the core and std images, the toolchain packages and the helpers, installed by
-  the bundle's own compiler.
-
-Every Mach-O is built for the floor in the macOS target record and carries an
-ad-hoc signature. The check reads every
-shipped Mach-O's load commands by file class, runs
-`codesign -v --strict` on it, then installs the bundle into an empty prefix and
-runs the fresh-machine sequence under `env -i`.
-"""
-import hashlib
+"""Build and check the native Apple Silicon bundle using the staged Hirsel kit."""
 import json
 import os
 from pathlib import Path
 import platform
+import runpy
 import shutil
 import subprocess
 import sys
 import tempfile
 import hcfg
 from fixture_dist import compute_smoke, programs
-import urllib.request
 
 ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(ROOT / 'tools/native-toolchain'))
-sys.path.insert(0, str(ROOT / 'tools/buck2'))
+NATIVE = ROOT / 'tools/native-toolchain'
+sys.path.insert(0, str(NATIVE))
 from apple_records import AppleRecords, SOURCE  # noqa: E402
 import link_kit  # noqa: E402
 
+INPUTS = runpy.run_path(str(NATIVE / 'darwin/prepare-inputs.py'))
 APPLE = AppleRecords((ROOT / SOURCE).read_text()).rows['macos']
 TARGET = APPLE['triple']
 FLOOR = APPLE['floor']
@@ -83,30 +63,31 @@ def check_machos(root, images, *, witness=False):
           flush=True)
 
 
-def cargo_env(work, llvm):
-    return {**os.environ, APPLE['deployment_env']: FLOOR,
-            'LLVM_SYS_231_PREFIX': str(llvm), 'CARGO_TARGET_DIR': str(work / 'target'),
-            'SOURCE_DATE_EPOCH': '0'}
-
-
-def zig_libsystem(work):
-    pin = json.loads((ROOT / 'tools/native-toolchain/native.lock.json').read_text())['link_kit']['libSystem-tbd']
-    cache_dir = work / 'cache'
-    cached = cache_dir / f"{pin['sha256']}.libSystem.tbd"
-    if cached.is_file():
-        data = cached.read_bytes()
-        if len(data) == pin['size'] and hashlib.sha256(data).hexdigest() == pin['sha256']:
-            return data.decode()
-    with urllib.request.urlopen(urllib.request.Request(pin['url'], headers={'User-Agent': 'hirsel-dist'}),
-                                timeout=120) as response:
-        data = response.read()
-    if len(data) != pin['size'] or hashlib.sha256(data).hexdigest() != pin['sha256']:
-        raise SystemExit(f"{pin['url']}: size or SHA-256 differs from native.lock.json")
-    cache_dir.mkdir(parents=True, exist_ok=True)
-    tmp = cached.with_suffix('.tmp')
-    tmp.write_bytes(data)
-    tmp.replace(cached)
-    return data.decode()
+def llvm_tree(work):
+    plan = hcfg.verify('darwin-bootstrap', lock=(NATIVE / 'llvm-23.lock').read_text(), library=LIBLLVM)
+    cache = work / 'cache'
+    cache.mkdir(exist_ok=True)
+    llvm = work / 'llvm'
+    with tempfile.TemporaryDirectory(dir=work) as raw:
+        stage = Path(raw)
+        tools = stage / 'tools'
+        binaries, resources = plan['binaries'], plan['resources']
+        INPUTS['extract'](INPUTS['fetch'](plan['tools'], cache), tools)
+        INPUTS['extract'](INPUTS['fetch'](plan['compiler'], cache), stage,
+                          lambda path: path in binaries or path.startswith(resources + '/'))
+        tree = shutil.copytree(tools, stage / 'tree')
+        for src, dst in binaries.items():
+            shutil.copy2(stage / src, tree / dst)
+        shutil.copytree(stage / resources, tree / plan['destination'])
+        for name in plan['required']:
+            if not (tree / name).is_file():
+                raise ValueError(f'missing Darwin LLVM input: {name}')
+        for tool in plan['probe']:
+            run([tree / 'bin' / tool, '--version'])
+        if llvm.exists():
+            llvm.rename(stage / 'previous')
+        tree.rename(llvm)
+    return llvm
 
 
 def link_kit_tree(work):
@@ -116,7 +97,9 @@ def link_kit_tree(work):
     kit.mkdir(parents=True)
     allowlists = {library: ROOT / f'tools/native-toolchain/darwin/{library}.symbols'
                   for library in DARWIN}
-    row = link_kit.darwin_kit(kit, allowlists, zig_libsystem(work), APPLE, REGISTRY)
+    pin = json.loads((NATIVE / 'native.lock.json').read_text())['link_kit']['libSystem-tbd']
+    stub = INPUTS['fetch'](pin, work / 'cache').read_text()
+    row = link_kit.darwin_kit(kit, allowlists, stub, APPLE, REGISTRY)
     link_kit.write_manifest(kit, {'targets': {TARGET: row}})
     return kit
 
@@ -124,12 +107,9 @@ def link_kit_tree(work):
 def build(output, work, archives, images):
     require_host()
     work.mkdir(parents=True, exist_ok=True)
-    llvm = work / 'llvm'
-    run([sys.executable, ROOT / 'tools/buck2/bootstrap_llvm.py', '--output', llvm], cwd=ROOT)
-    env = cargo_env(work, llvm)
-    if not env.get("HIRSEL_BIN"):
+    if not os.environ.get("HIRSEL_BIN"):
         raise SystemExit("Set HIRSEL_BIN to the staged Apple Silicon compiler with its native helpers")
-    compiler = Path(env["HIRSEL_BIN"]).resolve(strict=True)
+    compiler = Path(os.environ["HIRSEL_BIN"]).resolve(strict=True)
     pack = (compiler.parent / 'libexec/hirsel/pack_host').resolve(strict=True)
     for binary in (compiler, pack):
         run(['/usr/bin/codesign', '--verify', '--strict', binary])
@@ -141,21 +121,22 @@ def build(output, work, archives, images):
     profiler_image = helpers / 'prof'
     for binary in (helper_image, retain, validator, profiler_image):
         run(['/usr/bin/codesign', '--verify', '--strict', binary])
+    llvm = llvm_tree(work)
     kit = link_kit_tree(work)
     scratch = work / 'install'
     if scratch.exists():
         shutil.rmtree(scratch)
     scratch.mkdir(parents=True)
     jobs = os.environ.get('HIRSEL_JOBS') or str(os.cpu_count() or 1)
-    install = dict(env, TMPDIR=str(scratch), XDG_CACHE_HOME=str(scratch / 'cache'),
+    install = dict(os.environ, **{APPLE['deployment_env']: FLOOR}, LLVM_SYS_231_PREFIX=str(llvm),
+                   SOURCE_DATE_EPOCH='0', TMPDIR=str(scratch), XDG_CACHE_HOME=str(scratch / 'cache'),
                    XDG_STATE_HOME=str(scratch / 'state'), HIRSEL_JOBS=jobs)
     run([compiler, 'core-product', '--install', output], env=install, stdout=subprocess.DEVNULL)
     run([compiler, 'std-product', '--install', output,
          *[option for slot, archive in archives.items() for option in (f'--{slot}', archive)],
          '--target', TARGET, '--link-kit', kit, '--exec-helper', helper_image],
         env=install, stdout=subprocess.DEVNULL)
-    native_tools = ROOT / 'tools/native-toolchain'
-    run([native_tools / 'build-compute-kit', llvm, output, work / 'compute-kit',
+    run([NATIVE / 'build-compute-kit', llvm, output, work / 'compute-kit',
          '--jobs', str(jobs)], cwd=ROOT)
     hcfg.install_foreign(output / 'libexec/hirsel/darwin-foreign', kit, TARGET)
     shutil.copy2(profiler_image, output / 'libexec/hirsel/prof')

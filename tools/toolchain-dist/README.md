@@ -320,32 +320,33 @@ the CRT and link-time libraries.
 
 ## The macOS bundle
 
-Buck2 produces the Darwin runtime archives as part of the Linux bundle. On Linux,
-export them from an unpacked bundle built at the same commit:
+On Linux, export the Darwin runtime archives from an unpacked bundle built at
+the same commit.
 
 ```sh
 python3 tools/toolchain-dist/hcfg.py export-runtimes aarch64-apple-darwin \
   /tmp/hirsel-linux /tmp/darwin-runtime-archives
 ```
 
-Copy that directory to an Apple Silicon Mac with rustup. From a checkout of the
-same commit, run:
+Copy that directory to an Apple Silicon Mac. Set `HIRSEL_BIN` to the staged native
+compiler with its signed helpers. Run the build from a checkout of the same commit.
 
 ```sh
 RELEASE_TAG=v0.0.0-local tools/toolchain-dist/build --host aarch64-apple-darwin \
   --runtime-archives /tmp/darwin-runtime-archives --output /tmp/hirsel-darwin
 ```
 
-`darwin_host.py` builds the compiler and Exec helper in Cargo's `dist` profile
-against the pinned LLVM tree and generates the Darwin link kit's text stubs. It
-installs the six standalone runtime archives and the embedded archive from
+The Darwin builder checks the staged compiler and helpers with `codesign`,
+installs the LLVM tools and Clang from the pins in `llvm-23.lock`, and
+generates the Darwin link kit's text stubs. It installs the six standalone runtime
+archives and the embedded archive from
 `--runtime-archives`. The bundle ships `hirsel`, the linker and archive tools, and `lib/libLLVM.23.1.dylib` from the pinned
 tree, the runtimes, Exec helper and link kit for `aarch64-apple-darwin` only, the core and std
 images, the toolchain packages and the helpers in `libexec/hirsel/`. The last two
 come from the [Hirsel distribution driver](programs), which also builds the Places harness for Linux CI. The native kit supplies the signed Exec,
 precompile and Store images. The kit inspection checks the architecture,
 entry points and system imports before packaging. Every Mach-O is
-built with `MACOSX_DEPLOYMENT_TARGET` from `link_kit.DARWIN_FLOOR` and carries an
+built with `MACOSX_DEPLOYMENT_TARGET` from the macOS target record and carries an
 ad-hoc signature. The bundle includes `notices/` and `hirsel-build.json` with the
 version, compiler, core package and notice digests.
 
