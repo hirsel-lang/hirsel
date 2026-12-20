@@ -3,72 +3,29 @@ mod local;
 pub use directory::{Invocation, Override, Source, Winner, discover, pinned_within};
 pub use local::LocalCompiler;
 
-use crate::{
-    Digest, Failure, Result, Tag,
-    install::valid_hex,
-    statements::{Class, valid_tag},
-};
+use crate::{Digest, Failure, Result, Tag, install::valid_hex, statements::query};
 use hirsel_config_schema::pkg_v1::ToolchainPin;
 use std::{io::Read, path::PathBuf, str::FromStr};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Selector {
     Exact(Tag),
-    Series(u64, u64),
-    Stable,
-    Pre,
-    Canary,
-    Nightly,
-    Latest,
-    Commit(String),
+    Named(String),
 }
 
 impl FromStr for Selector {
     type Err = Failure;
 
     fn from_str(text: &str) -> Result<Self> {
-        match text {
-            "stable" => return Ok(Self::Stable),
-            "pre" => return Ok(Self::Pre),
-            "canary" => return Ok(Self::Canary),
-            "nightly" => return Ok(Self::Nightly),
-            "latest" => return Ok(Self::Latest),
-            _ => {}
-        }
-        if let Some(oid) = text.strip_prefix("commit:") {
-            if valid_hex(oid, 40) {
-                return Ok(Self::Commit(oid.to_owned()));
-            }
-        } else if let Ok(tag) = text.parse() {
-            return Ok(Self::Exact(tag));
-        } else if let Some((major, minor)) = text.split_once('.')
-            && let (Ok(a), Ok(b)) = (major.parse(), minor.parse())
-            && format!("{a}.{b}") == text
-        {
-            return Ok(Self::Series(a, b));
-        }
-        Err(Failure::input(
-            "toolchain",
-            format!("invalid toolchain selector {text:?}"),
-        ))
-    }
-}
-
-impl Selector {
-    pub fn matches(&self, tag: &Tag, commit: &str) -> bool {
-        let version = tag.version();
-        let class = Class::of_tag(tag);
-        match self {
-            Self::Exact(wanted) => wanted == tag,
-            Self::Series(major, minor) => {
-                class == Class::Stable && (*major, *minor) == (version.major, version.minor)
-            }
-            Self::Stable => class == Class::Stable,
-            Self::Pre => class == Class::Pre,
-            Self::Canary => class == Class::Canary && valid_tag(tag),
-            Self::Nightly => class == Class::Nightly && valid_tag(tag),
-            Self::Latest => !class.is_rolling(),
-            Self::Commit(oid) => oid == commit,
+        let name = query(&[b"selector", text.as_bytes()]).map_err(|_| {
+            Failure::input("toolchain", format!("invalid toolchain selector {text:?}"))
+        })?;
+        let name =
+            String::from_utf8(name).map_err(|_| Failure::integrity("invalid release selector"))?;
+        if name.starts_with('v') {
+            Ok(Self::Exact(Tag::try_from(name)?))
+        } else {
+            Ok(Self::Named(name))
         }
     }
 }
@@ -96,8 +53,12 @@ impl TryFrom<ToolchainPin> for Pin {
     fn try_from(pin: ToolchainPin) -> Result<Self> {
         let request: Selector = pin.request.parse()?;
         let release: Tag = pin.release.parse()?;
-        if release.version().to_string() != pin.release
-            || !matches!(request, Selector::Commit(_)) && !request.matches(&release, "")
+        if release.version() != pin.release
+            || query(&[
+                b"pin",
+                pin.request.as_bytes(),
+                release.canonical().as_bytes(),
+            ])? != b"yes"
         {
             return Err(Failure::input(
                 "toolchain",
@@ -160,7 +121,7 @@ pub trait Catalog {
     fn open(&self, key: Lookup<'_>) -> Result<Option<Box<dyn Read + '_>>>;
 }
 
-#[derive(Debug)]
+#[derive(Debug, serde::Deserialize)]
 pub struct Release {
     pub tag: Tag,
     pub commit: String,
@@ -169,7 +130,9 @@ pub struct Release {
     pub size: u64,
     pub host: String,
     pub targets: Vec<String>,
+    #[serde(skip)]
     pub root: PathBuf,
+    #[serde(skip)]
     pub envelope: Vec<u8>,
     pub launcher_asset: Option<(String, Digest)>,
 }
@@ -178,13 +141,7 @@ impl std::fmt::Display for Selector {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Exact(tag) => f.write_str(&tag.canonical()),
-            Self::Series(a, b) => write!(f, "{a}.{b}"),
-            Self::Stable => f.write_str("stable"),
-            Self::Pre => f.write_str("pre"),
-            Self::Canary => f.write_str("canary"),
-            Self::Nightly => f.write_str("nightly"),
-            Self::Latest => f.write_str("latest"),
-            Self::Commit(oid) => write!(f, "commit:{oid}"),
+            Self::Named(name) => f.write_str(name),
         }
     }
 }

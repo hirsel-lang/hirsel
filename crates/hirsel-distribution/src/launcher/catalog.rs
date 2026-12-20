@@ -3,7 +3,7 @@ use crate::{
     host::HOST,
     selection::{Catalog, Lookup, Release, Request, Selector, Winner},
     startup::Authorization,
-    statements::{ENVELOPE_LIMIT, Record, Trust, compare},
+    statements::{Checkpoint, ENVELOPE_LIMIT, Trust, compare},
 };
 use rustix::fd::OwnedFd;
 use serde::{Deserialize, Serialize};
@@ -14,13 +14,6 @@ use std::{
 };
 
 const FIRST_INLINE_RELEASE: &str = include_str!("../../../../docs/spec/inline-toolchain-floor");
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-struct Checkpoint {
-    sequence: u64,
-    expires: u64,
-    envelope: Digest,
-}
 
 #[derive(Deserialize, Serialize)]
 struct Pointer {
@@ -294,7 +287,7 @@ pub(super) fn remember(locked: &Locked, tag: &Tag, digest: Digest, bytes: &[u8])
 
 pub(super) fn check_pin_floor(tag: &Tag) -> Result<()> {
     let first: Tag = FIRST_INLINE_RELEASE.trim().parse()?;
-    if tag.cmp_precedence(&first).is_lt() {
+    if tag.cmp_precedence(&first)?.is_lt() {
         return Err(Failure::new(
             Code::UnsupportedInlineToolchain,
             format!(
@@ -447,6 +440,8 @@ pub(super) fn recheck(
         &release.envelope,
         &release.tag,
         Some(release.record),
+        "",
+        "",
     )?;
     Ok(())
 }
@@ -523,36 +518,20 @@ impl Resolver<'_> {
         let Some(bytes) = read_statement(source, Lookup::Pointer(name))? else {
             return Ok(None);
         };
-        // An exact replay of the committed envelope reopens that decision.
-        // Any new envelope must advance the persisted per-selector sequence.
-        let envelope = Digest::of(&bytes);
-        let prior = previous.map_or(0, |p| {
-            if cached && p.envelope == envelope {
-                p.sequence.saturating_sub(1)
-            } else {
-                p.sequence
-            }
-        });
-        let pointer = self.trust.pointer(&bytes, name, self.now, prior)?;
-        let new = Checkpoint {
-            sequence: pointer.sequence,
-            expires: pointer.expires,
-            envelope,
-        };
-        if cached && previous != Some(new) {
-            return Err(Failure::integrity(
-                "cached pointer differs from local checkpoint",
-            ));
-        }
-        let record = self.bytes(&pointer.tag, Some(pointer.record_sha256), offline)?;
-        let release = self.host_release(
-            pointer.record(self.trust, &record)?,
-            pointer.record_sha256,
+        let pointer = self
+            .trust
+            .pointer(&bytes, name, self.now, cached, previous)?;
+        let release = self.selected(
+            &pointer.tag,
+            Some(pointer.record),
+            offline,
             targets,
-            record,
+            "",
+            name,
         )?;
-        if previous != Some(new) {
-            self.store.advance(name, previous, new, &bytes, &release)?;
+        if previous != Some(pointer.checkpoint) {
+            self.store
+                .advance(name, previous, pointer.checkpoint, &bytes, &release)?;
         }
         Ok(Some(release))
     }
@@ -591,68 +570,47 @@ impl Resolver<'_> {
         targets: &[String],
         selector: Option<&Selector>,
     ) -> Result<Release> {
-        let bytes = self.bytes(tag, digest, offline)?;
-        let (record, digest) = self.trust.record(&bytes, tag, digest)?;
-        if selector.is_some_and(|s| !s.matches(&record.tag, &record.commit)) {
-            return Err(Failure::integrity(
-                "release record differs from the pinned request",
-            ));
-        }
-        self.host_release(record, digest, targets, bytes)
+        self.selected(
+            tag,
+            digest,
+            offline,
+            targets,
+            &selector.map(ToString::to_string).unwrap_or_default(),
+            "",
+        )
     }
 
-    fn host_release(
+    fn selected(
         &self,
-        record: Record,
-        digest: Digest,
+        tag: &Tag,
+        digest: Option<Digest>,
+        offline: bool,
         targets: &[String],
-        envelope: Vec<u8>,
+        selector: &str,
+        pointer: &str,
     ) -> Result<Release> {
-        let tag = record.tag.canonical();
-        let row = record
-            .hosts
-            .into_iter()
-            .find(|h| h.host == HOST)
-            .ok_or_else(|| {
-                Failure::new(
-                    Code::UnsupportedHost,
-                    format!("host absent: {tag} has no archive for {}", HOST),
-                )
-            })?;
+        let bytes = self.bytes(tag, digest, offline)?;
+        let mut release = self.trust.record(&bytes, tag, digest, selector, pointer)?;
+        let tag = tag.canonical();
         for target in targets {
-            if !row.targets.contains(target) {
+            if !release.targets.contains(target) {
                 return Err(Failure::input(
                     "targets",
                     format!(
-                        "{tag} on {} lacks {target}; available targets: {}",
-                        HOST,
-                        row.targets.join(", ")
+                        "{tag} on {HOST} lacks {target}; available targets: {}",
+                        release.targets.join(", ")
                     ),
                 ));
             }
         }
-        let root = self
+        release.root = self
             .store
             .home
             .join("toolchains")
             .join(tag)
-            .join(&row.host)
-            .join(row.sha256.to_string());
-        Ok(Release {
-            tag: record.tag,
-            commit: record.commit,
-            record: digest,
-            host: row.host,
-            targets: row.targets,
-            archive: row.sha256,
-            size: row.size,
-            root,
-            envelope,
-            launcher_asset: row
-                .assets
-                .into_iter()
-                .find(|a| a.role == crate::statements::AssetRole::Launcher)
-                .map(|a| (a.name, a.sha256)),
-        })
+            .join(HOST)
+            .join(release.archive.to_string());
+        release.envelope = bytes;
+        Ok(release)
     }
 }

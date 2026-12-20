@@ -10,8 +10,8 @@ trap 'rm -rf "$work"' EXIT
 mkdir "$work/reader"
 cp -RL core/net_client "$work/"
 cp tools/sdk-dist/reader.hcfg "$work/reader/hirsel.hcfg"
-cp tools/distribution/host.hirsel tools/sdk-dist/reader.hirsel compiler/hirsel-cli-args/ed25519_core.hirsel \
-    tools/self-hosting/hirsel_install_{statements,provenance}.hirsel "$work/reader/"
+cp tools/distribution/{host,regular}.hirsel tools/sdk-dist/reader.hirsel compiler/hirsel-cli-args/ed25519_core.hirsel \
+    tools/self-hosting/hirsel_install_{catalog,statements,provenance}.hirsel "$work/reader/"
 cp tools/sdk-dist/reader.c "$work/"
 cd "$work"
 echo 'pkg_v1.Workspace(members: ["reader", "net_client"])' >hirsel.hcfg

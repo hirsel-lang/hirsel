@@ -1,4 +1,4 @@
-use crate::{Digest, Failure, Result, Tag};
+use crate::{Digest, Failure, Result, Tag, host::HOST, selection::Release};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 pub const ENVELOPE_LIMIT: usize = 128 * 1024;
@@ -93,16 +93,27 @@ impl Trust {
         bytes: &[u8],
         tag: &Tag,
         expected: Option<Digest>,
-    ) -> Result<(Record, Digest)> {
+        selector: &str,
+        pointer: &str,
+    ) -> Result<Release> {
+        let tag = tag.canonical();
         let raw = query(&[
             b"record",
             &self.root,
             &self.keys,
             bytes,
-            tag.canonical().as_bytes(),
+            tag.as_bytes(),
             expected.map(String::from).unwrap_or_default().as_bytes(),
+            HOST.as_bytes(),
+            selector.as_bytes(),
+            pointer.as_bytes(),
         ])?;
-        Ok((decode(&raw)?, Digest::of(&raw)))
+        decode::<Option<Release>>(&raw)?.ok_or_else(|| {
+            Failure::new(
+                crate::Code::UnsupportedHost,
+                format!("host absent: {tag} has no archive for {HOST}"),
+            )
+        })
     }
 
     pub fn pointer(
@@ -110,17 +121,27 @@ impl Trust {
         bytes: &[u8],
         selector: &str,
         now: u64,
-        previous: u64,
+        cached: bool,
+        previous: Option<Checkpoint>,
     ) -> Result<Pointer> {
-        decode(&query(&[
+        let now = now.to_string();
+        let mut fields: Vec<&[u8]> = vec![
             b"pointer",
             &self.root,
             &self.keys,
             bytes,
             selector.as_bytes(),
-            now.to_string().as_bytes(),
-            previous.to_string().as_bytes(),
-        ])?)
+            now.as_bytes(),
+            if cached { b"cached" } else { b"remote" },
+        ];
+        let (sequence, expires, envelope);
+        if let Some(p) = previous {
+            sequence = p.sequence.to_string();
+            expires = p.expires.to_string();
+            envelope = p.envelope.to_string();
+            fields.extend([sequence.as_bytes(), expires.as_bytes(), envelope.as_bytes()]);
+        }
+        decode(&query(&fields)?)
     }
 }
 
@@ -148,112 +169,16 @@ pub(crate) fn compare(
     }
 }
 
-pub(crate) fn valid_tag(tag: &Tag) -> bool {
-    query(&[b"valid", tag.canonical().as_bytes()]).is_ok_and(|v| v == b"yes")
-}
-
-#[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct Record {
-    pub schema: u8,
-    pub tag: Tag,
-    pub commit: String,
-    pub class: Class,
-    pub published_at: u64,
-    pub sums_sha256: Digest,
-    pub hosts: Vec<Host>,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Class {
-    Stable,
-    Pre,
-    Canary,
-    Nightly,
-}
-
-impl Class {
-    pub(crate) fn of_tag(tag: &Tag) -> Self {
-        match tag.version().pre.as_str().split('.').next() {
-            Some("") => Self::Stable,
-            Some("canary") => Self::Canary,
-            Some("nightly") => Self::Nightly,
-            _ => Self::Pre,
-        }
-    }
-
-    pub(crate) fn is_rolling(self) -> bool {
-        matches!(self, Self::Canary | Self::Nightly)
-    }
-}
-
-#[derive(Deserialize, Eq, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct Host {
-    pub host: String,
-    pub name: String,
-    pub size: u64,
-    pub sha256: Digest,
-    pub targets: Vec<String>,
-    pub assets: Vec<Asset>,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum AssetRole {
-    Worker,
-    Launcher,
-}
-
-#[derive(Deserialize, Eq, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct Asset {
-    pub role: AssetRole,
-    pub name: String,
-    pub host: String,
-    pub sha256: Digest,
-}
-
-#[cfg(test)]
-fn require(condition: bool, reason: &'static str) -> Result<()> {
-    condition
-        .then_some(())
-        .ok_or_else(|| Failure::integrity(reason))
-}
-
-#[cfg(test)]
-impl Asset {
-    pub fn verify(&self, bytes: &[u8]) -> Result<()> {
-        require(
-            Digest::of(bytes) == self.sha256,
-            "release helper digest mismatch",
-        )
-    }
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub(crate) struct Checkpoint {
+    pub sequence: u64,
+    pub expires: u64,
+    pub envelope: Digest,
 }
 
 #[derive(Deserialize)]
-pub struct Pointer {
-    pub expires: u64,
-    pub sequence: u64,
-    pub selector: String,
+pub(crate) struct Pointer {
     pub tag: Tag,
-    pub record_sha256: Digest,
+    pub record: Digest,
+    pub checkpoint: Checkpoint,
 }
-
-impl Pointer {
-    pub fn record(&self, trust: &Trust, bytes: &[u8]) -> Result<Record> {
-        let (record, _) = trust.record(bytes, &self.tag, Some(self.record_sha256))?;
-        if self
-            .selector
-            .strip_prefix("commit:")
-            .is_some_and(|c| c != record.commit)
-        {
-            return Err(Failure::integrity("pointer commit mismatch"));
-        }
-        Ok(record)
-    }
-}
-
-#[cfg(test)]
-mod tests;

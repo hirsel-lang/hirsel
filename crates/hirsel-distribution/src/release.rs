@@ -1,24 +1,38 @@
+use crate::statements::query;
 use crate::{Failure, Result};
-use semver::Version;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use std::{cmp::Ordering, fmt, str::FromStr};
 
 #[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
 #[serde(try_from = "String", into = "String")]
-pub struct Tag(Version);
+pub struct Tag {
+    version: String,
+    pub(crate) rolling: bool,
+}
 
 impl Tag {
-    pub fn version(&self) -> &Version {
-        &self.0
+    pub fn version(&self) -> &str {
+        &self.version
     }
 
     pub fn canonical(&self) -> String {
-        format!("v{}", self.0)
+        format!("v{}", self.version)
     }
 
-    pub fn cmp_precedence(&self, other: &Self) -> Ordering {
-        self.0.cmp_precedence(&other.0)
+    pub fn cmp_precedence(&self, other: &Self) -> Result<Ordering> {
+        match query(&[
+            b"precedence",
+            self.canonical().as_bytes(),
+            other.canonical().as_bytes(),
+        ])?
+        .as_slice()
+        {
+            b"-1" => Ok(Ordering::Less),
+            b"0" => Ok(Ordering::Equal),
+            b"1" => Ok(Ordering::Greater),
+            _ => Err(Failure::integrity("invalid version comparison")),
+        }
     }
 
     pub fn asset(&self, host: &str) -> String {
@@ -30,9 +44,20 @@ impl FromStr for Tag {
     type Err = Failure;
 
     fn from_str(text: &str) -> Result<Self> {
-        Version::parse(text.strip_prefix('v').unwrap_or(text))
-            .map(Self)
-            .map_err(|_| Failure::input("version", "--version requires an exact SemVer version"))
+        let rolling = match query(&[b"tag", text.as_bytes()]).as_deref() {
+            Ok(b"rolling") => true,
+            Ok(b"tagged") => false,
+            _ => {
+                return Err(Failure::input(
+                    "version",
+                    "--version requires an exact SemVer version",
+                ));
+            }
+        };
+        Ok(Self {
+            version: text.strip_prefix('v').unwrap_or(text).into(),
+            rolling,
+        })
     }
 }
 
@@ -192,7 +217,7 @@ impl crate::selection::Release {
             }
             return Ok(Status::Current);
         }
-        if !matches!(channel, Channel::Exact(_)) && !self.tag.cmp_precedence(current).is_gt() {
+        if !matches!(channel, Channel::Exact(_)) && !self.tag.cmp_precedence(current)?.is_gt() {
             return Ok(Status::Ahead);
         }
         Ok(if dry_run {

@@ -16,7 +16,7 @@ for law in evaluator/mcp_schema/http_defaults_have_a_separate_input_type \
     sdk_cli/candidate_must_register_the_staged_products \
     archive/{activation_and_rollback,archive_stage,cache_maintenance,manager_initialization} \
     archive/link_failure_cleans_the_executable_stage catalog/signed_transaction \
-    catalog/trust_and_record_are_bound_to_root_tag_and_payload \
+    catalog/signed_release_fixture_table catalog/trust_and_record_are_bound_to_root_tag_and_payload \
     catalog/channel_slots_and_unknown_scope_duplicates_are_checked \
     catalog/selection_checks_version_identity_host_and_targets \
     sdk_describe/{rust_kernel_publication,sdk_publication,swift_package_publication}; do

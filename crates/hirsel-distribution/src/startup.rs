@@ -112,8 +112,7 @@ pub(crate) fn read_receipt(
 ) -> Result<Receipt> {
     let receipt = fsx::read_record::<Receipt>(dir, RECEIPT)?
         .ok_or_else(|| Failure::integrity("generation has no receipt"))?;
-    validate_receipt(&receipt, owner, home, &tag.version().to_string(), HOST)
-        .map_err(Failure::integrity)?;
+    validate_receipt(&receipt, owner, home, tag.version(), HOST).map_err(Failure::integrity)?;
     if receipt.archive_sha256 != archive {
         return Err(Failure::integrity(
             "generation receipt differs from signed archive",

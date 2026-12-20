@@ -160,9 +160,9 @@ def runner_gates(out):
         out.append("\n" + call("genrule", name="hirsel-distribution-reader-" + arch,
                                 out="libhirsel_distribution.a",
                                 exec_compatible_with=["root//tools/buck2:host"], cacheable=False,
-                                srcs=Raw('glob(["tools/distribution/host.hirsel", "tools/sdk-dist/reader.*", "tools/sdk-dist/build-reader.sh", '
+                                srcs=Raw('glob(["tools/distribution/host.hirsel", "tools/distribution/regular.hirsel", "tools/sdk-dist/reader.*", "tools/sdk-dist/build-reader.sh", '
                                          '"compiler/hirsel-cli-args/ed25519_core.hirsel", "tools/self-hosting/hirsel_install_provenance.hirsel", '
-                                         '"tools/self-hosting/hirsel_install_statements.hirsel", "core/net_client/**"])'),
+                                         '"tools/self-hosting/hirsel_install_catalog.hirsel", "tools/self-hosting/hirsel_install_statements.hirsel", "core/net_client/**"])'),
                                 env={"HIRSEL": sdk_compiler},
                                 cmd='export PATH="$PATH:$HOME/.hirsel/bin"; '
                                     'export LLVM_SYS_231_PREFIX="$PWD/$(location toolchains//:clang)"; '
@@ -177,6 +177,7 @@ def runner_gates(out):
               "tools/self-hosting/hirsel_install_statements.hirsel", "core/net_client/**"]
     for name, sources in {
         "hirsel-sdk-dist": ["tools/sdk-dist/*", "tools/sdk-bindings/*.hirsel", "tools/sdk-compute/*.hirsel",
+                            "tools/distribution/fixtures/corpus.json", "tools/distribution/fixtures/oracle.json",
                             "tools/distribution/*.hirsel", "tools/self-hosting/prepared_sdk_*.hirsel",
                             "tools/self-hosting/hirsel_install_transaction.hirsel",
                             "core/programs/runner/runner-manifest.hirsel", "compiler/hirsel-guest-eval/*.hirsel"],

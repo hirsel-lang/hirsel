@@ -69,6 +69,11 @@ pub(super) fn run(
     });
     let (exit, outcome, effect, message) = match status {
         Status::Available if !check => {
+            let change = if selected.tag.cmp_precedence(&active.tag)?.is_lt() {
+                "downgraded"
+            } else {
+                "upgraded"
+            };
             let _lease = if let Some(lease) = retained {
                 lease
             } else {
@@ -78,11 +83,6 @@ pub(super) fn run(
                 generations::ensure(home, &selected, invocation.offline, authority)?
             };
             activate(home, &selected, Some(default), authority)?;
-            let change = if selected.tag.cmp_precedence(&active.tag).is_lt() {
-                "downgraded"
-            } else {
-                "upgraded"
-            };
             result["status"] = change.into();
             result["notes"] = json!([]);
             (

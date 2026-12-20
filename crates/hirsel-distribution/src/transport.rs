@@ -1,6 +1,4 @@
-use crate::{
-    ArchiveLimits, Code, Digest, Failure, Result, Tag, fsx, selection::Release, statements::Class,
-};
+use crate::{ArchiveLimits, Code, Digest, Failure, Result, Tag, fsx, selection::Release};
 use rustix::fs::{Mode, OFlags, open, openat};
 use sha2::{Digest as _, Sha256};
 use std::{
@@ -196,7 +194,7 @@ impl ReleaseSource {
 
     fn fetch_asset(&self, tag: &Tag, name: &str, range: Option<(u64, u64)>) -> Result<Body> {
         let base = match &self.assets {
-            Assets::Published if Class::of_tag(tag).is_rolling() => ROLLING_ASSETS,
+            Assets::Published if tag.rolling => ROLLING_ASSETS,
             Assets::Published => TAGGED_ASSETS,
             Assets::Https(base) => base,
             Assets::Directory { path, pinned } => {

@@ -32,6 +32,11 @@ cp -RL compiler/hirsel-macho-input "$work/"
 cat tools/sdk-dist/macho.hirsel >> "$work/hirsel-macho-input/archive.hirsel"
 echo 'pkg_v1.Workspace(members: ["cli", "release", "install", "net_client", "pack-ops", "hirsel-macho-input"])' > "$work/hirsel.hcfg"
 cp tools/sdk-dist/{cli.hcfg,archive_check.hirsel,main.hirsel,approval.hirsel,release.hirsel,release_sign.hirsel,release_docs.hirsel,publication.hirsel,live.hirsel,probe.hirsel,bundles.hirsel,*_laws.hirsel} "$app/"
+# Embed the signed fixture corpus in test sources only. The test runner has no host filesystem grant.
+for fixture in corpus oracle; do
+    printf '\nconst %s_DATA: String = "%s"\n' "$(echo "$fixture" | tr '[:lower:]' '[:upper:]')" \
+        "$(base64 <"tools/distribution/fixtures/$fixture.json" | tr -d '\n')" >> "$app/statement_laws.hirsel"
+done
 mv "$app/cli.hcfg" "$app/hirsel.hcfg"
 cp compiler/hirsel-cli-args/ed25519_core.hirsel tools/distribution/*.hirsel tools/sdk-bindings/*.hirsel \
     tools/sdk-compute/{loader,loader_laws,templates}.hirsel \
