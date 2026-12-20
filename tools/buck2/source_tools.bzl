@@ -165,7 +165,7 @@ def hirsel_plans_worker(name, hirsel, **kwargs):
                  members = members, binder = ":hirsel-pin-source", srcs = srcs, **kwargs)
 
 def hirsel_packed_place_worker(name, hirsel, **kwargs):
-    members = ["hirsel-packed-place", "hirsel-compiler", "hirsel-code-admission", "hirsel-guest-eval",
+    members = ["hirsel-packed-place", "hirsel-compiler", "hirsel-code-admission", "hirsel-guest-eval", "hirsel-native-archive",
                "hirsel-read-source", "hirsel-registry-check", "hirsel-source", "hirsel-unicode-text"]
     srcs = native.glob(["core/core/**", "core/std/**"] + ["compiler/{}/**".format(m) for m in members])
     if BUCK_HOST == "x86_64-unknown-linux-gnu" and not kwargs.get("arm"):

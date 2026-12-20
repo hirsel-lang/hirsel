@@ -1,0 +1,164 @@
+// The import rows of FFI-3: every symbol a member leaves undefined is
+// defined by an admitted input, the target's base list or the list of a
+// system library its row declares.
+
+// One list entry for a C name. `spelling` is the version an import must
+// name to select a hidden entry (`name@V`); a default entry (`name@@V`)
+// or an unversioned one has none.
+pub type Candidate {
+    base: bool,
+    library: String,
+    spelling: Option[String],
+    kind: Option[String],
+    version: Option[String],
+}
+
+// The target's lists by C name, the base list's entries first.
+pub type SystemLists {
+    index: Map[Bytes, List[Candidate]],
+}
+
+// One selected archive row: its diagnostic context, its archive among
+// the admitted ones and the system libraries the row declares.
+pub type ImportRow {
+    context: String,
+    archive: u64,
+    system: List[String],
+}
+
+pub fn no_lists() -> SystemLists {
+    SystemLists(index: map.new())
+}
+
+// An ELF spelling carries its version after the first `@`; Mach-O has none.
+fn symbol_version(name: Bytes, macho: bool) -> (Bytes, Option[Bytes]) {
+    if !macho {
+        for i in 0u64 .. list.len(name) {
+            if name[i] == 64 { return (clone(list.slice(name, 0, i)), Some(clone(list.slice(name, i+1, list.len(name))))) }
+        }
+    }
+    (clone(name), None)
+}
+
+// Each spelling a definition provides: foo@@v provides both foo@v and the unversioned foo.
+fn spellings(name: Bytes, macho: bool) -> List[Bytes] {
+    let split = symbol_base(name, macho)
+    if split + 1 < list.len(name) && name[split + 1] == 64 {
+        let base = list.slice(name, 0, split)
+        let mut qualified = clone(base)
+        list.append(mut qualified, list.slice(name, split + 1, list.len(name)))
+        return [take qualified, clone(base)]
+    }
+    [clone(name)]
+}
+
+fn import_kind(kind: u8) -> Option[String] {
+    match kind {
+        1u8 => Some("data object"),
+        2u8 => Some("function"),
+        _ => None,
+    }
+}
+
+fn declared(row: Candidate, libraries: Map[String, ()]) -> bool {
+    row.base || option.is_some(map.get(libraries, row.library))
+}
+
+// Choose the first declared owner before comparing spellings within that owner.
+// A different version is still evidence for a mismatch diagnostic.
+fn select(rows: List[Candidate], libraries: Map[String, ()], version: Option[String]) -> Option[u64] {
+    let mut best = list.len(rows)
+    for i in 0u64 .. list.len(rows) {
+        let row = rows[i]
+        if option.is_none(version) && option.is_some(row.spelling) { continue }
+        if best == list.len(rows) {
+            best = i
+        } else {
+            let prior = rows[best]
+            if prior.library != row.library {
+                if !declared(prior, libraries) && declared(row, libraries) { best = i }
+            } else if prior.spelling != version && (row.spelling == version || option.is_none(row.spelling)) {
+                best = i
+            }
+        }
+    }
+    if best == list.len(rows) { None } else { Some(best) }
+}
+
+// The library that defines one import, which a list must hold.
+fn resolve(lists: SystemLists, libraries: Map[String, ()], context: String, member: String, item: NativeImport,
+    macho: bool) -> Result[String, ArchiveError] {
+    let (base, spelled) = symbol_version(item.name, macho)
+    let start = if macho && std.list.starts_with(base, b"_") { 1u64 } else { 0u64 }
+    let key = list.slice(base, start, list.len(base))
+    let symbol = object_text(key)
+    let undefined = "FFI-3: \(context): member \(member) imports \(symbol), which no admitted input defines"
+    let version = match take spelled {
+        None => None,
+        Some(take v) => {
+            let Ok(take text) = string.from_utf8(take v) else { return Error(Refusal(undefined)) }
+            Some(take text)
+        },
+    }
+    let Some(rows) = map.get(lists.index, key) else { return Error(Refusal(undefined)) }
+    let Some(i) = select(rows, libraries, version) else { return Error(Refusal(undefined)) }
+    let row = rows[i]
+    let library = row.library
+    if !declared(row, libraries) {
+        return Error(Refusal("FFI-3: \(context): member \(member) imports \(symbol) of system library \(library), which its row does not declare"))
+    }
+    if let Some(got) = import_kind(item.kind) {
+        if let Some(expected) = row.kind {
+            if got != expected {
+                return Error(Refusal("FFI-3: \(context): member \(member) imports \(symbol) as \(got), which the list of \(library) gives as \(expected)"))
+            }
+        }
+    }
+    if let Some(got) = version {
+        if version != row.version {
+            let expected = match row.version { Some(v) => clone(v), None => "unversioned" }
+            return Error(Refusal("FFI-3: \(context): member \(member) imports \(symbol) as \(got), which the list of \(library) gives as \(expected)"))
+        }
+    }
+    Ok(clone(library))
+}
+
+// Checks every row's imports in order, then refuses the first row that
+// declares a library it imports nothing from, for the least such name.
+// `defined` holds what the runtime and the generated code define.
+pub fn check_imports(archives: List[NativeArchive], rows: List[ImportRow], defined: Map[Bytes, bool],
+    lists: SystemLists, macho: bool) -> Result[(), ArchiveError] {
+    let mut provided = clone(defined)
+    for archive in archives {
+        for obj in archive.members {
+            for symbol in obj.symbols {
+                for take spelling in spellings(symbol.name, macho) { map.insert(mut provided, take spelling, true) }
+            }
+        }
+    }
+    let mut unused: Option[String] = None
+    for row in rows {
+        let mut libraries: Map[String, ()] = map.new()
+        for name in row.system { map.insert(mut libraries, clone(name), ()) }
+        let mut used: Map[String, ()] = map.new()
+        for obj in archives[row.archive].members {
+            for item in obj.imports {
+                if option.is_some(map.get(provided, item.name)) { continue }
+                let owner = resolve(lists, libraries, row.context, obj.name, item, macho)?
+                map.insert(mut used, take owner, ())
+            }
+        }
+        if option.is_some(unused) { continue }
+        let mut least: Option[String] = None
+        for name in row.system {
+            if option.is_some(map.get(used, name)) { continue }
+            let lower = match view least { None => true, Some(l) => name < l }
+            if lower { least = Some(clone(name)) }
+        }
+        if let Some(name) = least {
+            unused = Some("FFI-3: \(row.context) declares system library \(name) and imports nothing from it")
+        }
+    }
+    if let Some(message) = unused { return Error(Refusal(clone(message))) }
+    Ok(())
+}

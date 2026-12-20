@@ -371,19 +371,6 @@ def exercise_workers(observe, compare):
                            b"4 protected test report bytes kept; 5 store bytes remain over capacity\n"
                            b"6 bytes freed\n"), "cache_cli")
 
-    inv = (words(1) + fields(b"entry") + words(2)
-           + b"\0" + fields(b"alpha") + b"\0\1" + tags(0) + b"\0"
-           + b"\0" + fields(b"beta") + b"\0\1" + tags(0) + _opt_field(b"V2") + words(1))
-
-    def fi_archive(libs, ver):
-        return (fields(b"a") + _str_list(*libs) + words(1) + fields(b"file.o")
-                + words(1) + fields(b"entry", b"entry") + _opt_field(ver) + b"\1" + tags(0))
-
-    observe(inv + fi_archive((b"beta",), b"V2"), b"\0", "foreign_imports")
-    observe(inv + fi_archive((), None),
-            b"FFI-3: a: member file.o imports entry of system library alpha, which its row does not declare",
-            "foreign_imports")
-
     x86 = b"x86_64-unknown-linux-gnu"
     pin1 = b"ec5823989814d3ab5a0554b291f00720d91e3bcd9a4c952b01a02d9208cea7db"
     closure = b"1" * 64

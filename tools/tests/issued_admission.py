@@ -16,6 +16,7 @@ from tools.tests.issued_launch import OWNER, ROOT, stage
 LOCK_PACKAGES = (
     "hirsel.ai/source@1",
     "local/hirsel_code_admission@0",
+    "local/hirsel_native_archive@0",
     "local/hirsel_read_source@0",
     "std@1",
 )
@@ -42,7 +43,7 @@ def _admitted_lock():
 
 
 def stage_admission(work):
-    members = ("hirsel-code-admission", "hirsel-read-source", "hirsel-source")
+    members = ("hirsel-code-admission", "hirsel-native-archive", "hirsel-read-source", "hirsel-source")
     for name in members:
         shutil.copytree(ROOT / "compiler" / name, work / name)
     package = work / members[0]

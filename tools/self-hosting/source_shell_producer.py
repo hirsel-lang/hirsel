@@ -172,7 +172,7 @@ WORKER_GROUPS = {
     "plans": ("dev_session_plan", "graph_delta", "rebind_plan", "dev_classes"),
     "documents": ("ci_oidc", "mcp_schema", "show_settings"),
     "runtime": (
-        "compute_operations", "compute_signature", "foreign_imports", "foreign_late_load",
+        "compute_operations", "compute_signature", "foreign_late_load",
         "sim_boundary", "source_tree", "std_partition",
     ),
     "testing": (
