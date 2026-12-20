@@ -35,10 +35,17 @@ executor-supervisor serve test FRONT_UID WORKER_UID PUBLISHER_UID KIT TEST_WORKE
 * For test service, KIT names an absolute, root-managed, read-only mount of
   the operator-verified native kit. Include `test-worker`, `hirsel`, the full
   matching toolchain and Exec helper, and `exec.hcfg`. Make them accessible
-  to WORKER_UID. The supervisor checks both executable pins at startup and
+  to WORKER_UID. Keep the top level and both images root-owned. The compiler
+  expects its private `toolchain/` subtree to be owned by WORKER_UID with
+  installed modes preserved. Provision it offline and expose it only through
+  the read-only mount. Build the worker with its compiler mounted at `/kit`
+  so the pinned absolute helper path also resolves in the child.
+  The supervisor checks both executable pins at startup and
   again on the isolated mount. Direct checks the helper and policy pins.
   The test worker runs in `/` with one argument
-  `--hirsel-exec=/kit/exec.hcfg hirsel`. Configure that profile for
+  `--hirsel-exec=kit/exec.hcfg hirsel`. Build from a directory containing
+  `kit/exec.hcfg` with `Exec=kit/exec.hcfg hirsel`. The policy file is relative
+  to the build directory and to the worker root at launch. Configure it for
   `/kit/hirsel`, cwd key `work` bound to `/work`. Each attempt gets a
   read-only `/kit`, a fresh writable `/work`, private procfs and `/dev/null`.
   No credentials belong in the kit.
