@@ -3,8 +3,9 @@ set -euo pipefail
 export LC_ALL=C
 lib=$(realpath "${1:?pass the runtime/build.sh output directory}")
 out=${2:?pass an output directory}
-sdk=$(realpath "${3:?pass the macOS ARM64 libSystem SDK stub}")
-for target in linux-x86_64 linux-arm64 darwin-arm64; do
+source "$(dirname "$0")/../inputs.sh"
+desktop_targets "$3"
+for target in "${targets[@]}"; do
     archive=$lib/libhirsel_rt_${target//-/_}.a
     mkdir -p "$out/$target"
     image=$out/$target/hirsel-exec-helper

@@ -30,6 +30,7 @@ Buck2 itself is installed at `.buck2/bin/buck2`, not on PATH; on success
 prepare.py prints that path and an example invocation.
 """
 from pathlib import Path
+import hashlib
 import json
 import os
 import re
@@ -126,6 +127,98 @@ def prepare_native_cli(state, *, native_only=False):
         return staged
 
 
+def desktop_sdk(state):
+    supplied = os.environ.get('HIRSEL_ZIG_TBD') or os.environ.get('LIBSYSTEM_TBD')
+    if supplied:
+        return Path(supplied).resolve(strict=True)
+    pin = json.loads((ROOT / 'tools/native-toolchain/native.lock.json').read_text())['link_kit']['libSystem-tbd']
+    cache = Path(os.environ.get('XDG_CACHE_HOME') or Path.home() / '.cache')
+    for path in (state / 'libSystem.tbd', cache / 'hirsel' / (pin['sha256'] + '.libSystem.tbd')):
+        if path.is_file():
+            return path
+    return None
+
+
+def helper_inputs(native, sdk):
+    sources = [
+        'runtime', 'core/core', 'core/std', 'core/programs/store', 'core/programs/claim_rule',
+        'core/programs/platform/store-tool-publication.hirsel', 'tools/hirsel-precompile',
+        'tools/buck2/stage-helpers.sh', 'tools/self-hosting/bootstrap_zero_rust.sh', 'tools/self-hosting/build_helpers.sh',
+        *('compiler/hirsel-' + name for name in ('compiler', 'source', 'read-source', 'code-admission', 'runtime-build',
+                                                'macho-input', 'unicode-text', 'guest-eval', 'registry-check')),
+    ]
+    if sdk:
+        sources.extend(['tools/prof', 'core/hosts/prof_image', 'tools/buck2/native-toolchain/link_kit.py',
+                        'tools/native-toolchain/darwin', 'tools/native-toolchain/system-libraries.json',
+                        'tools/buck2/apple_records.py', 'tools/native-toolchain/apple-targets.json'])
+    files = subprocess.check_output(['git', 'ls-files', '-z', '--cached', '--others', '--exclude-standard', '--', *sources],
+                                    cwd=ROOT).decode().split('\0')
+    digest = hashlib.sha256()
+
+    def include(name, path):
+        digest.update(name.encode() + b'\0' + bytes.fromhex(bootstrap.digest(path)))
+
+    for name in sorted(filter(None, files)):
+        if (ROOT / name).is_file():
+            include(name, ROOT / name)
+    compiler = Path(os.environ.get('HIRSEL_BOOTSTRAP') or Path.home() / '.hirsel/bin/hirsel').resolve(strict=True)
+    include('bootstrap', compiler)
+    libraries = os.environ.get('HIRSEL_BOOTSTRAP_LIBRARIES')
+    if not libraries:
+        package = json.loads((compiler.parent / 'hirsel-core-toolchain.json').read_text())['products']['core']
+        libraries = compiler.parent / package / 'sources/core'
+    for directory in (libraries, sdk and os.environ.get('HIRSEL_DARWIN_FRAMEWORKS')):
+        if directory:
+            for path in sorted(Path(directory).rglob('*')):
+                if path.is_file():
+                    include(str(path.relative_to(directory)), path)
+    if sdk:
+        include('libSystem.tbd', sdk)
+    record = json.loads((native / 'record.json').read_text())
+    return dict(compiler=record['driver_digest'], cli=record['digest'], sources=digest.hexdigest(), cross=bool(sdk))
+
+
+def stage_desktop_helpers(state):
+    if (sys.platform, os.uname().machine) != ('linux', 'x86_64'):
+        return
+    tools = ROOT / 'tools/buck2/toolchains'
+    destination = tools / 'hirsel-helpers'
+    sdk = desktop_sdk(state)
+    identity = helper_inputs(tools / 'hirsel-native', sdk)
+    targets = ['linux-x86_64', 'linux-arm64', 'darwin-arm64'] if sdk else ['linux-x86_64']
+    programs = ['hirsel-exec-helper', 'libexec/hirsel/hirsel-precompile', 'libexec/hirsel/store_retain']
+    if sdk:
+        programs.append('libexec/hirsel/prof')
+
+    def complete(tree):
+        pin = tree / 'compiler'
+        return (pin.is_file() and pin.read_text().strip() == identity['compiler']
+                and all((tree / target / name).is_file() and os.access(tree / target / name, os.X_OK)
+                        for target in targets for name in programs))
+
+    def build(tree):
+        subprocess.run(['bash', 'tools/buck2/stage-helpers.sh', sdk or '', tree], cwd=ROOT,
+                       stdout=sys.stderr, check=True)
+        if not complete(tree):
+            raise ValueError('incomplete desktop helpers or compiler identity mismatch')
+
+    stamp = state / 'hirsel-helpers.key'
+    key = bootstrap_store.entry_name('hirsel-helpers', identity)
+    if stamp.is_file() and stamp.read_text() == key and complete(destination):
+        return
+    with tempfile.TemporaryDirectory(dir=state) as work:
+        tree = Path(work) / 'helpers'
+        if not bootstrap_store.materialize(ROOT, 'hirsel-helpers', identity, build, tree, private=True):
+            build(tree)
+        if destination.exists():
+            destination.rename(Path(work) / 'previous')
+        tree.rename(destination)
+        # Buck can miss replacements inside an entire renamed toolchain tree.
+        if (state / 'bin/buck2').is_file():
+            subprocess.run([state / 'bin/buck2', 'kill'], cwd=ROOT, capture_output=True)
+        stamp.write_text(key)
+
+
 def remote_hook():
     configured = os.environ.get('HIRSEL_BUCK2_REMOTE_CONFIG')
     if configured:
@@ -206,7 +299,9 @@ def main(arguments=None, *, projection_output=None):
             return 0
         with bootstrap.preparation_lock(state) as lock_fd:
             if arguments == ['--native-only']:
-                print(prepare_native_cli(state, native_only=True))
+                cli = prepare_native_cli(state, native_only=True)
+                stage_desktop_helpers(state)
+                print(cli)
                 return 0
             configure(state, lock_fd, bool(arguments), projection_output)
     except (ValueError, OSError, subprocess.CalledProcessError) as error:
@@ -223,6 +318,7 @@ def configure(state, lock_fd, local_execution, projection_output):
     from tools.compiler_cycle import cache as cc_cache
     if (ROOT / 'tools/self-hosting/prepared_cli.hirsel').is_file():
         prepare_native_cli(state)
+        stage_desktop_helpers(state)
     exporter = bootstrap_config_exporter.prepare_exporter()
     if (ROOT / 'compiler/hirsel-core-diag').is_dir():
         cc_cache.stage_diag_catalogue(ROOT)

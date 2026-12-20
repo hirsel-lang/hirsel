@@ -4,7 +4,8 @@ set -euo pipefail
 kit=$(realpath "${1:?pass the extracted Linux x86-64 native kit}")
 builder=$(realpath "${2:?pass the matching Hirsel rt-build}")
 lib=$(realpath "${3:?pass the three runtime archives directory}")
-sdk=$(realpath "${4:?pass the Darwin libSystem.tbd}")
+source "$(dirname "$0")/../../runtime/inputs.sh"
+desktop_targets "$4"
 out=$(realpath -m "${5:?pass the kit staging root}")
 cd "$(dirname "$0")"
 work=$(mktemp -d)
@@ -18,7 +19,7 @@ cp native/emit.hirsel "$work/compiler/hirsel-compiler/main.hirsel"
 cat native/arm.hirsel >> "$work/compiler/hirsel-compiler/native_object.hirsel"
 (cd "$work/compiler" && "$kit/hirsel" build hirsel-compiler --frozen -o emit)
 cat main.hirsel module.hirsel code.hirsel operators.hirsel > "$work/program"
-for target in linux-x86_64 linux-arm64 darwin-arm64; do
+for target in "${targets[@]}"; do
     "$work/compiler/emit" "$target" < "$work/program" > "$work/program.o"
     cat native/extern.inc native/{guard,${target%%-*}}.hirsel |
         "$builder" --runtime-build --target="$target" --emit=obj > "$work/guard.o"

@@ -29,6 +29,7 @@ for item in "${objects[@]}"; do
 done
 llvm-objcopy-21 --redefine-sym "${prefix}hirsel_core_os_run_with_units=${prefix}hirsel_core_retain_run" "$d/entry.o" "$d/start.o"
 llvm-objcopy-21 --redefine-sym "${prefix}hirsel_core_host_op=${prefix}hirsel_core_retain_op" \
+    --redefine-sym "${prefix}hirsel_core_host_rename=${prefix}hirsel_core_retain_rename" \
     --redefine-sym "${prefix}hirsel_core_hostfile_drop=${prefix}hirsel_core_retain_drop" "$d/body.a" "$d/program.a"
 if [[ $target == darwin-* ]]; then
     ld64.lld-21 -arch arm64 -platform_version macos 26 26 -no_fixup_chains -e _main \

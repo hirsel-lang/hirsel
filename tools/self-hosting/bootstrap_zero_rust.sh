@@ -58,10 +58,11 @@ if [[ ${1:-} == --cross ]]; then
 fi
 stage=$(realpath "${1:?pass a prepared stage with hirsel and toolchain}")
 inputs=$(realpath -m "${2:?pass a new source list directory}")
-sdk=$(realpath "${3:?pass the pinned Zig libSystem.tbd}")
+source "$root/runtime/inputs.sh"
+desktop_targets "$3"
 cd "$root"
 mkdir "$inputs"
-cp "$sdk" "$inputs/libSystem.tbd"
+if [[ -n $sdk ]]; then cp "$sdk" "$inputs/libSystem.tbd"; fi
 git ls-files -z -- core/core core/std ':!core/core/tests' ':!core/std/tests' >"$inputs/core.list"
 git ls-files -z -- compiler/{hirsel-source,hirsel-unicode-text,hirsel-compiler,hirsel-guest-eval,hirsel-registry-check} |
     grep -zE '(\.hirsel|\.hcfg|/LICENSE|/NOTICES.md)$' >"$inputs/compiler.list"
@@ -74,4 +75,4 @@ cp -R compiler/{hirsel-runtime-build,hirsel-macho-input,hirsel-source,hirsel-uni
     "$stage/hirsel" build hirsel-runtime-build --frozen -o rt-build
 )
 mv "$stage/builder/rt-build" "$stage/rt-build"
-bash runtime/build.sh "$stage/rt-build" "$stage"
+bash runtime/build.sh "$stage/rt-build" "$stage" "${targets[@]}"

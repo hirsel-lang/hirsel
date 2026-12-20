@@ -40,15 +40,16 @@ existing directory with a mismatched receipt or kit digest causes a refusal.
 
 Each bundle ships `hirsel-exec-helper` for the desktop targets of its runtime
 archives. The same native build supplies the Store receiver and the bounded
-Wasm precompiler for each host. Before building a bundle with Buck, run
-`python3 tools/buck2/prepare.py` and then
-`tools/buck2/stage-helpers.sh /path/to/zig/libSystem.tbd` on Linux x86-64.
-Set `HIRSEL_BOOTSTRAP` to the standalone compiler, `HIRSEL_BOOTSTRAP_LIBRARIES`
-to its matching core and std directory and `HIRSEL_DARWIN_FRAMEWORKS` to the
-directory containing Security.tbd and CoreFoundation.tbd. Use LLVM 21, the
-native GNU driver and the AArch64 GNU cross-driver. Repeat staging when
-the compiler or helper sources change. Buck checks the kit compiler identity
-before installing the receiver. The three-target kit builder uses the same
+Wasm precompiler for each host. Run `python3 tools/buck2/prepare.py` on Linux x86-64.
+The host build uses LLVM 21, the native GNU driver and the standalone
+compiler installed at `~/.hirsel/bin/hirsel`. To supply a different compiler
+and its matching core and std directory, set `HIRSEL_BOOTSTRAP` and
+`HIRSEL_BOOTSTRAP_LIBRARIES`. For all three targets, install the AArch64 GNU
+cross-driver and place the pinned Zig stub at `.buck2/libSystem.tbd` or set
+`HIRSEL_ZIG_TBD` to its path. Preparation generates the framework stubs
+from the repository's symbol lists and reuses helpers until their inputs
+change. Buck checks the kit compiler identity before installing the receiver.
+The three-target kit builder uses the same
 inputs and packages these helpers directly.
 
 For

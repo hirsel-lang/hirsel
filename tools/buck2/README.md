@@ -23,6 +23,13 @@ host helpers separately so that the private fault compiler stays outside
 the shipped companion tree. Ordinary Linux preparation can still use a
 local compiler for targets that do not need either helper.
 
+Both preparation modes stage the Linux x86-64 Exec helper, Store receiver
+and Wasm precompiler from source using LLVM 21, GCC and the standalone
+bootstrap at `~/.hirsel/bin/hirsel`. The native CLI supplies the host profiler.
+With the pinned Zig SDK stub at `.buck2/libSystem.tbd` and the AArch64 GNU
+cross-driver installed, preparation also builds the ARM64 helpers including
+the profiler. See [distribution inputs](../toolchain-dist/README.md).
+
 For Linux x86-64 Direct tests, run `python3 tools/buck2/prepare.py --stage-sim`
 after preparation. The bootstrap CLI builds the decode component needed by
 `//tools/target-shell:sim-shells[x86_64-unknown-linux-gnu]`. The second stage

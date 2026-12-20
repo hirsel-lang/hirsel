@@ -16,7 +16,9 @@ for group in "C function" Data; do
 done
 test "$(wc -l <"$work/C function")" = 94
 test "$(wc -l <"$work/Data")" = 6
-for target in linux-x86_64 linux-arm64 darwin-arm64; do
+shift 2
+if (( !$# )); then set -- linux-x86_64 linux-arm64 darwin-arm64; fi
+for target; do
     runtime_inputs "$target" recording
     names="nm"
     prefix=

@@ -1,3 +1,12 @@
+desktop_targets() {
+    sdk=$1
+    targets=(linux-x86_64)
+    if [[ -n $sdk ]]; then
+        sdk=$(realpath "$sdk")
+        targets+=(linux-arm64 darwin-arm64)
+    fi
+}
+
 # Run from the runtime directory. The ordinary CLI excludes profiling.
 runtime_inputs() {
     local target=$1 mode=$2

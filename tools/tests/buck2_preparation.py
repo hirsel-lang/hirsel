@@ -294,6 +294,59 @@ class Preparation(unittest.TestCase):
                 self.assertEqual(helper.read_bytes(), binary.read_bytes())
                 self.assertEqual(helper.stat().st_mode & 0o777, 0o500)
 
+    @unittest.skipUnless(sys.platform == 'linux' and os.uname().machine == 'x86_64', 'desktop builder')
+    def test_native_prepare_installs_repairs_and_reuses_the_selected_helpers(self):
+        import prepare
+
+        root = self.directory()
+        state = root / '.buck2'
+        tools = root / 'tools/buck2/toolchains'
+        native = tools / 'hirsel-native'
+        helpers = tools / 'hirsel-helpers'
+        generated.write(native / 'record.json', json.dumps(dict(driver_digest='a' * 64, digest='cli')))
+        generated.write(root / 'tools/native-toolchain/native.lock.json',
+                        json.dumps(dict(link_kit={'libSystem-tbd': dict(sha256='sdk')})))
+        generated.write(root / 'bootstrap', 'standalone')
+        generated.write(root / 'libraries/core/source', 'core')
+        generated.write(root / 'runtime/source', 'runtime')
+        env = dict(HOME=str(root), CI='true', HIRSEL_BOOTSTRAP=str(root / 'bootstrap'),
+                   HIRSEL_BOOTSTRAP_LIBRARIES=str(root / 'libraries'))
+
+        def builder(command, **kwargs):
+            self.assertIs(kwargs['stdout'], sys.stderr)
+            sdk, tree = command[-2:]
+            generated.write(tree / 'compiler', 'a' * 64 + '\n')
+            for target in ['linux-x86_64'] + (['linux-arm64', 'darwin-arm64'] if sdk else []):
+                base = tree / target
+                for name in ['hirsel-exec-helper', 'libexec/hirsel/store_retain', 'libexec/hirsel/hirsel-precompile',
+                             *(['libexec/hirsel/prof'] if sdk else [])]:
+                    generated.write(base / name, 'image')
+                    (base / name).chmod(0o500)
+
+        with patch.object(prepare, 'ROOT', root), patch.dict(os.environ, env, clear=True), \
+             patch.object(prepare, 'prepare_native_cli', return_value=native / 'hirsel'), \
+             patch.object(prepare.subprocess, 'check_output', return_value=b'runtime/source\0'), \
+             patch.object(prepare.subprocess, 'run', side_effect=builder) as run, patch('builtins.print') as output:
+            self.assertEqual(prepare.main(['--native-only']), 0)
+            output.assert_called_once_with(native / 'hirsel')
+            self.assertTrue((helpers / 'linux-x86_64/hirsel-exec-helper').is_file())
+            self.assertFalse((helpers / 'darwin-arm64').exists())
+            with patch.object(prepare.bootstrap_config_exporter, 'prepare_exporter', side_effect=StopIteration):
+                generated.write(root / 'tools/self-hosting/prepared_cli.hirsel', 'cli')
+                with self.assertRaises(StopIteration):
+                    prepare.main([])
+            run.assert_called_once()
+            (helpers / 'linux-x86_64/libexec/hirsel/store_retain').unlink()
+            self.assertEqual(prepare.main(['--native-only']), 0)
+            self.assertEqual(run.call_count, 2)
+            generated.write(root / 'runtime/source', 'changed')
+            self.assertEqual(prepare.main(['--native-only']), 0)
+            self.assertEqual(run.call_count, 3)
+            generated.write(state / 'libSystem.tbd', 'sdk')
+            self.assertEqual(prepare.main(['--native-only']), 0)
+            self.assertTrue((helpers / 'linux-arm64/libexec/hirsel/prof').is_file())
+            self.assertTrue((helpers / 'darwin-arm64/libexec/hirsel/store_retain').is_file())
+
     def test_old_seed_reads_protocol_in_private_source_view_only(self):
         import prepare
         from tools.compiler_cycle import cache
