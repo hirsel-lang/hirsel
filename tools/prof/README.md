@@ -19,8 +19,9 @@ target/release-prof/hirsel self-host prof
 target/release-prof/hirsel self-host prof-image
 cmp target/prof target/release-prof/toolchain/libexec/hirsel/prof
 bash tools/prof/tests/live.sh
-HIRSEL_TOOLCHAIN_BUNDLE="$PWD/target/release-prof" python3 -B tools/tests/prof_toolchain.py
 ```
+
+Run the [native toolchain gate](../tests/prof-gate/README.md) with the staged CLI to verify attach, capture, readers and exports.
 
 The build script runs the bare ring checks. To run the checked laws outside
 the parent hosts workspace, copy the package to an empty directory.

@@ -1,10 +1,10 @@
-/* Linux x86-64. Both the standalone and scoped cases:
-   python3 -B tools/tests/live_metadata.py
-   Scoped cases alone, from the repository root in bash:
+/* Linux x86-64. From the repository root in bash:
    tmp=$(mktemp -d)
-   cc -Wl,--wrap=checker_stat tools/tests/git-credential.c \
+   hirsel build tools/tests/live-metadata --frozen -o target/metadata
+   cc -std=c11 -Wall -Wextra -Werror -O2 -Wl,--wrap=checker_stat tools/tests/git-credential.c \
       tools/self-hosting/{git-credential,checker-files,checker-stat}-x86_64.s -o "$tmp/law"
-   (cd "$tmp" && ./law </dev/null)
+   image=$PWD/target/metadata
+   (cd "$tmp" && ./law "$image" </dev/null)
 */
 #define _GNU_SOURCE
 #undef NDEBUG

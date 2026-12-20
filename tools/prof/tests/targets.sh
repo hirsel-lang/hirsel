@@ -4,7 +4,7 @@ set -euo pipefail
 kits=$(realpath "${1:?extracted kits}")
 image=$(realpath "${2:?standalone prof-image}")
 profile=$(realpath "${3:?live Linux spin profile}")
-memory=$(realpath "${4:?rate-1 prof_toolchain allocation profile}")
+memory=$(realpath "${4:?rate-1 prof-gate allocation profile}")
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 cd "$work"

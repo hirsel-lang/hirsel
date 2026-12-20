@@ -1,0 +1,218 @@
+// The attach target reports its own Linux PID before burning CPU. It has
+// no access to the profiler's directory, other processes, or child launch.
+pub fn workload(proc: Dir, out: Stdout, clock: Clock) -> Result[(), Exit] waits {
+    let mut stat = string.new()
+    result.unwrap(std.file.read_string_bounded(proc, mut stat, "stat", 8192))
+    let (pid, _) = option.unwrap(string.split_once(stat, " "))
+    result.unwrap(stdout.write_line(out, pid))
+    let end = std.clock.deadline_after_ms(host.mono_ns(clock), 3000)
+    while host.mono_ns(clock) < end {}
+    Ok(())
+}
+
+type Gate {
+    x: Exec,
+    work: Dir,
+    clock: Clock
+}
+
+fn prof(g: Gate, words: List[String], code: u8) -> Result[String, String] waits {
+    let mut args: List[Bytes] = [b"prof"]
+    for word in words {
+        list.push(mut args, clone(string.as_bytes(word)))
+    }
+    let cmd = Launch(
+        program: "hirsel",
+        args: take args,
+        env: [],
+        dir: "work",
+        path: "",
+        io: Streams(
+            stdin: Discard,
+            stdout: if code == 0 {
+                Piped
+            } else {
+                Discard
+            },
+            stderr: if code == 0 {
+                Discard
+            } else {
+                Piped
+            },
+        ),
+    )
+    let until = At(g.clock, std.clock.deadline_after_ms(host.mono_ns(g.clock), 60000))
+    let spawned = exec.spawn(g.x, cmd) ?=> |_| "could not launch prof \(words[0])"
+    let Spawned(take child, take input, take out, take err) = take spawned
+    let mut p = take child
+    let pipe = if code == 0 {
+        take out
+    } else {
+        take err
+    }
+    let Some(take output) = take pipe else {
+        return Error("missing capture pipe")
+    }
+    let mut r = take output
+    let mut data: Bytes = list.with_capacity(16777216)
+    loop {
+        let room = 16777216 - list.len(data)
+        if room == 0 {
+            return Error("prof \(words[0]) capture limit")
+        }
+        let size = host.recv_bounded(mut r, mut data, room, until) ?=> |_| "cannot read \(words[0])"
+        if size == 0 {
+            break
+        }
+    }
+    let status = exec.wait(mut p, until) ?=> |_| "cannot wait for \(words[0])"
+    let Exited(rc) = status else {
+        return Error("prof \(words[0]) signalled")
+    }
+    if rc != code {
+        return Error("prof \(words[0]) exit \(rc), expected \(code)")
+    }
+    Ok(string.from_utf8(take data) ?=> |_| "invalid output for \(words[0])")
+}
+
+fn query(g: Gate, kind: String, path: String, tail: List[String]) -> Result[u64, String] waits {
+    let mut args: List[String] = [
+        if kind == "attach" {
+            "summary"
+        } else {
+            clone(kind)
+        },
+        clone(path),
+    ]
+    for arg in tail {
+        list.push(mut args, clone(arg))
+    }
+    list.push(mut args, "--json")
+    check_report(kind, prof(g, args, 0)?)
+}
+
+fn attach(g: Gate) -> Result[(), String] waits {
+    let cmd = Launch(
+        program: "workload",
+        args: [],
+        env: [],
+        dir: "work",
+        path: "",
+        io: Streams(stdin: Discard, stdout: Piped, stderr: Discard),
+    )
+    let spawned = exec.spawn(g.x, cmd) ?=> |_| "cannot start attach target"
+    let Spawned(take child, take input, take out, take err) = take spawned
+    let mut p = take child
+    let Some(take output) = take out else {
+        return Error("missing PID pipe")
+    }
+    let mut r = take output
+    let mut pid: Bytes = list.with_capacity(24)
+    let until = At(g.clock, std.clock.deadline_after_ms(host.mono_ns(g.clock), 10000))
+    loop {
+        let count = host.recv_bounded(mut r, mut pid, 1, until) ?=> |_| "cannot read PID"
+        if count == 0 || list.len(pid) >= 24 {
+            return Error("invalid target PID")
+        }
+        let c = pid[list.len(pid) - 1]
+        if c == 10 {
+            break
+        }
+        if !int.is_ascii_digit(c) {
+            return Error("non-numeric PID")
+        }
+    }
+    let id = string.lossy_utf8(list.slice(pid, 0, list.len(pid) - 1))
+    let _ = prof(
+        g,
+        ["attach", take id, "--duration", "0.5", "--pmu", "cpu-clock", "--out", "attach.hprof"],
+        0,
+    )?
+    let Ok(Exited(0)) = exec.wait(mut p, until) else {
+        return Error("attach target failed")
+    }
+    let _ = query(g, "attach", "attach.hprof", [])?
+    Ok(())
+}
+
+fn read(d: Dir, path: String) -> Result[Bytes, String] waits {
+    let mut data: Bytes = []
+    std.file.read_bounded(d, mut data, path, 67108864) ?=> |_| "cannot read \(path)"
+    Ok(take data)
+}
+
+fn capture(g: Gate) -> Result[(), String] waits {
+    if prof(g, ["run", "spin", "--out", "run.hprof"], 0)? != "done\n" {
+        return Error("spin output")
+    }
+    let data = read(g.work, "run.hprof")?
+    if list.len(data) < 8 || list.slice(data, 0, 8) != b"HPROF\x00\x00\x01" {
+        return Error("missing HPROF v1")
+    }
+    for name in ["summary", "tail", "schema", "stages", "units", "losses", "top", "timeline"] {
+        let _ = query(g, name, "run.hprof", [])?
+    }
+    for name in ["annotate", "callers", "callees"] {
+        let _ = query(g, name, "run.hprof", [SPIN])?
+    }
+    if !string.contains(prof(g, ["peak-mem", "run.hprof"], 2)?, "no memory capture") {
+        return Error("CPU-only capture did not refuse peak-mem")
+    }
+    let leaf = query(g, "top", "run.hprof", ["--limit", "1000"])?
+    let _ = query(g, "diff", "run.hprof", ["run.hprof"])?
+    let _ = prof(g, ["view", "run.hprof", "-o", "run.html"], 0)?
+    if list.is_empty(read(g.work, "run.html")?) {
+        return Error("empty view")
+    }
+    for format in ["pprof", "folded"] {
+        let _ = prof(
+            g,
+            ["export", "run.hprof", "--format", clone(format), "--out", "run.\(format)"],
+            0,
+        )?
+        let raw = read(g.work, "run.\(format)")?
+        if format == "pprof" {
+            if !string.contains(string.lossy_utf8(raw), SPIN) {
+                return Error("missing pprof symbol")
+            }
+        } else if folded(string.lossy_utf8(raw)) != Some(leaf) {
+            return Error("folded leaf cost mismatch")
+        }
+    }
+    Ok(())
+}
+
+fn memory(g: Gate) -> Result[(), String] waits {
+    let refused = prof(
+        g,
+        ["run", "alloc", "--set", "host.prof.mem_rate=1", "--out", "mem.hprof"],
+        2,
+    )?
+    if !string.contains(refused, "host.prof.mem_rate") {
+        return Error("wrong mem_rate refusal")
+    }
+    let ran = prof(
+        g,
+        ["run", "alloc", "--mem", "--set", "host.prof.mem_rate=1", "--out", "mem.hprof"],
+        0,
+    )?
+    if ran != "done\n" {
+        return Error("alloc output")
+    }
+    let _ = query(g, "peak-mem", "mem.hprof", ["--limit", "1000"])?
+    Ok(())
+}
+
+fn run(g: Gate) -> Result[(), String] waits {
+    attach(g)?
+    capture(g)?
+    memory(g)
+}
+
+pub fn main(x: Exec, work: Dir, c: Clock, err: Stderr) -> Result[(), Exit] waits {
+    if let Error(why) = run(Gate(x: x, work: work, clock: c)) {
+        let _ = stderr.write_line(err, why)
+        return Error(Exit(status: 1))
+    }
+    Ok(())
+}

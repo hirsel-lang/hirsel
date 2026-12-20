@@ -22,24 +22,11 @@ ENTRY = "hirsel.ai/checkbox@1/main"
 N_PLACE = "1048576"
 
 sys.path.insert(0, str(ROOT / "tools/tests"))
-from library_root import library_root
 from wire_process import stop_process
-
-PROGRAMS = ROOT / "core/programs"
 
 WIRE = {
     "bit_pixels", "toggle_smoke", "toggle_no_rerun", "owner_limit_503",
     "pending_limit_503", "bearer_binding",
-}
-SERVER_EDITS = {
-    "bit_order_msb": ("main", "1u8 << int.narrow(bit & 7u32)", "128u8 >> int.narrow(bit & 7u32)"),
-    "unchecked_u32_arg": ("rules", "if i < 1000000 {", "if true {"),
-    "range_in_board": ("main", '    Ok(Allow(runner.table_answer("chunks", h.chunks, Unbounded, Unbounded)?))',
-                      "    let mut rows = result.unwrap(store.range(_tx, h.chunks, Unbounded, Unbounded))\n"
-                      "    while let Some(_) = result.unwrap(store.next_in(_tx, mut rows)) {}\n"
-                      '    Ok(Allow(runner.table_answer("chunks", h.chunks, Unbounded, Unbounded)?))'),
-    "old_owner_limit": ("main", "max_sessions: runner.WIRE_OWNER_LIMIT,",
-                        "max_sessions: 1024u64,"),
 }
 
 def build(compiler, work, libraries=ROOT / "core", *, prefix=(), flags=(), env=None, stdout=None,
@@ -110,37 +97,19 @@ MUTANT_CASES = {
     "old_owner_limit": "owner_limit_503",
 }
 
-def replace(text, before, after):
-    assert text.count(before) == 1, before
-    return text.replace(before, after)
-
-def scratch_libraries(work, case, mutant):
-    """The checkout's core, or a scratch library root carrying the case's and mutant's edits."""
-    paths = {
-        "main": "checkbox/main.hirsel",
-        "rules": "checkbox_rules/rules.hirsel",
-        "runner": "runner/runner.hirsel",
-        "runner_subscriptions": "runner/runner-subscriptions.hirsel",
-    }
-    changed = {}
-    if case == "toggle_no_rerun":
-        # Empty key cannot collide with a data-tree key.
-        text = replace((PROGRAMS / paths["runner_subscriptions"]).read_text(),
-                       "    match view registered.run {", "    let answer = match view registered.run {")
-        changed["runner_subscriptions"] = replace(
-            text, "            old,\n        ),\n    }\n}\n\nfn projection_error(",
-            "            old,\n        ),\n    }\n"
-            "    if let Imaged(_) = answer {\n"
-            "        log.append(rows, Row(slot: 0u16, key: list.new(), value: None))\n"
-            "    }\n"
-            "    take answer\n}\n\nfn projection_error(")
-    if mutant in SERVER_EDITS:
-        module, before, after = SERVER_EDITS[mutant]
-        changed[module] = replace(changed.get(module, (PROGRAMS / paths[module]).read_text()), before, after)
-    if not changed:
+def scratch_libraries(compiler, work, case, mutant):
+    """Stage only variants that need edited library sources."""
+    if mutant is None and case != "toggle_no_rerun":
         return ROOT / "core"
-    return library_root(work / "libraries", ("claim_rule", "store", "runner", "checkbox", "checkbox_rules", "wasm_numbers"),
-                        {paths[module]: text for module, text in changed.items()})
+    scratch = work / "libraries"
+    libraries = scratch / "core"
+    libraries.mkdir(parents=True)
+    shutil.copytree(ROOT / "tools/tests/checkbox-stage", scratch / "fixture")
+    subprocess.run([compiler, "build", "fixture", "--frozen", "--grant", f"ReadOnlyDir={ROOT / 'core'}",
+                    "--dir", "core", "--grant", "Stderr", "-o", "stage"], cwd=scratch, check=True)
+    subprocess.run(["./stage", mutant or case], cwd=scratch, check=True)
+    return libraries
+
 
 def variant_key(case, mutant):
     if mutant is not None:
@@ -155,7 +124,7 @@ def prepare_prebuilt(compiler, out_dir, case, mutant=None, *, flags=(), source_c
         shutil.rmtree(out_dir)
     out_dir.mkdir(parents=True)
     with TemporaryDirectory(prefix="checkbox-lib-") as lib_tmp:
-        libraries = scratch_libraries(Path(lib_tmp), case, mutant)
+        libraries = scratch_libraries(compiler, Path(lib_tmp), case, mutant)
         executable = build(compiler, out_dir, libraries, flags=flags, source_core=source_core, store=store)
     prepare_web(compiler, executable, out_dir)
     (out_dir / "meta.json").write_text(json.dumps({"variant": variant_key(case, mutant)}) + "\n", encoding="utf-8")
@@ -207,7 +176,7 @@ def qualify(compiler, work, case, mutant, flags=(), capture=False, timeout=None,
     """The wire law's exit status against a fresh server, or (status, output) when `capture`.
 
     A law still running after `timeout` seconds is killed and raises subprocess.TimeoutExpired."""
-    executable = build(compiler, work, scratch_libraries(work, case, mutant), flags=flags,
+    executable = build(compiler, work, scratch_libraries(compiler, work, case, mutant), flags=flags,
                        source_core=source_core, store=store)
     prepare_web(compiler, executable, work)
     return run_case(executable, work / "web", work, case, node=node, capture=capture, timeout=timeout)

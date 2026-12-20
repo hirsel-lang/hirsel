@@ -1,0 +1,124 @@
+// The workspace owns its member files. The original source tree is read-only.
+fn copy_member(root: Dir, work: Dir, path: String) -> Result[(), String] waits {
+    std.dir.create_dir(work, path) ?=> |_| "cannot create \(path)"
+    let mut walk = std.dir.walk(root, Some(clone(path)))
+    loop {
+        let entry = std.dir.next(mut walk) ?=> |_| "cannot walk \(path)"
+        let Some(file) = entry else {
+            break
+        }
+        let name = std.path.name(file.name)
+        if string.starts_with(name, ".hirsel-")
+            || name == "__pycache__"
+            || string.ends_with(name, ".py")
+            || string.ends_with(name, ".sh") {
+            std.dir.skip(mut walk)
+            continue
+        }
+        match file.kind {
+            Directory => std.dir.create_dir(work, file.name) ?=> |_| "cannot create \(file.name)",
+            File => {
+                let mut data: Bytes = []
+                std.file.read_bounded(root, mut data, file.name, 16777216)
+                    ?=> |_| "cannot read \(file.name)"
+                std.file.write(work, file.name, data) ?=> |_| "cannot copy \(file.name)"
+            },
+            _ => return Error("unexpected entry \(file.name)"),
+        }
+    }
+    Ok(())
+}
+
+fn edit(text: String, from: String, to: String) -> Result[String, String] {
+    let Some((before, after)) = string.split_once(text, from) else {
+        return Error("missing \(from)")
+    }
+    if string.contains(after, from) {
+        return Error("ambiguous \(from)")
+    }
+    Ok("\(before)\(to)\(after)")
+}
+
+fn mutate(text: String, variant: String) -> Result[String, String] {
+    match variant {
+        "bit_order_msb" => edit(
+            text,
+            "1u8 << int.narrow(bit & 7u32)",
+            "128u8 >> int.narrow(bit & 7u32)",
+        ),
+        "unchecked_u32_arg" => edit(text, "if i < 1000000 {", "if true {"),
+        "old_owner_limit" => edit(
+            text,
+            "max_sessions: runner.WIRE_OWNER_LIMIT,",
+            "max_sessions: 1024u64,",
+        ),
+        "range_in_board" => {
+            let line =
+                "    Ok(Allow(runner.table_answer(\"chunks\", h.chunks, Unbounded, Unbounded)?))"
+            edit(
+                text,
+                line, "    let mut rows = result.unwrap(store.range(_tx, h.chunks, Unbounded, Unbounded))\n    while let Some(_) = result.unwrap(store.next_in(_tx, mut rows)) {}\n\(line)",
+            )
+        },
+        "toggle_no_rerun" => {
+            // An empty key cannot collide with a data-tree key.
+            let body = edit(
+                text,
+                "    match view registered.run {",
+                "    let answer = match view registered.run {",
+            )?
+            let end = "            old,\n        ),\n    }\n"
+            let next = "}\n\nfn projection_error("
+            edit(
+                body, "\(end)\(next)", "\(end)    if let Imaged(_) = answer {\n        log.append(rows, Row(slot: 0u16, key: list.new(), value: None))\n    }\n    take answer\n\(next)",
+            )
+        },
+        _ => Error("unknown checkbox variant \(variant)"),
+    }
+}
+
+fn patch(work: Dir, variant: String) -> Result[(), String] waits {
+    let file = match variant {
+        "unchecked_u32_arg" => "checkbox_rules/rules.hirsel",
+        "toggle_no_rerun" => "runner/runner-subscriptions.hirsel",
+        _ => "checkbox/main.hirsel",
+    }
+    let path = "programs/\(file)"
+    let mut source = string.new()
+    std.file.read_string_bounded(work, mut source, path, 16777216) ?=> |_| "cannot read \(path)"
+    let data = mutate(source, variant)?
+    std.file.write(work, path, string.as_bytes(data)) ?=> |_| "cannot patch \(path)"
+    Ok(())
+}
+
+fn stage(root: Dir, work: Dir, variant: String) -> Result[(), String] waits {
+    copy_member(root, work, "core")?
+    copy_member(root, work, "std")?
+    std.dir.create_dir(work, "programs") ?=> |_| "need a fresh workspace"
+    let mut manifest = "pkg_v1.Workspace(members: ["
+    for member in ["claim_rule", "store", "runner", "checkbox", "checkbox_rules", "wasm_numbers"] {
+        copy_member(root, work, "programs/\(member)")?
+        string.push(mut manifest, "\"\(member)\",")
+    }
+    string.push(mut manifest, "])\n")
+    std.file.write(work, "programs/hirsel.hcfg", string.as_bytes(manifest))
+        ?=> |_| "cannot write workspace"
+    if variant == "range_in_board" {
+        patch(work, "toggle_no_rerun")?
+    }
+    patch(work, variant)
+}
+
+pub fn main(a: Args, root: Dir, work: Dir, err: Stderr) -> Result[(), Exit] waits {
+    let Some(variant) = args.get(a, 0) else {
+        return Error(Exit(status: 2))
+    }
+    if args.len(a) != 1 {
+        return Error(Exit(status: 2))
+    }
+    if let Error(why) = stage(root, work, variant) {
+        let _ = stderr.write_line(err, why)
+        return Error(Exit(status: 1))
+    }
+    Ok(())
+}

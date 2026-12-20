@@ -1,0 +1,165 @@
+const SPIN: String = "local/app@1/main/spin"
+
+fn samples(doc: std.json.Json) -> bool {
+    let Ok(hotspots) = std.json.object_field(doc, "hotspots") else {
+        return false
+    }
+    let Ok(rows) = std.json.array_field(hotspots, "cpu-clock") else {
+        return false
+    }
+    let mut total = 0u64
+    for i in 0u64 .. option.unwrap(std.json.array_len(rows)) {
+        let row = option.unwrap(std.json.array_get(rows, i))
+        let Ok(count) = std.json.u64_field(row, "sample_count") else {
+            return false
+        }
+        total += count
+    }
+    total > 0
+}
+
+fn top(doc: std.json.Json) -> Option[u64] {
+    let Ok(rows) = std.json.array_field(doc, "rows") else {
+        return None
+    }
+    let first = std.json.array_get(rows, 0)?
+    if std.json.text_field(first, "function") != Ok(SPIN) {
+        return None
+    }
+    let Ok(leaf) = std.json.u64_field(first, "self_total") else {
+        return None
+    }
+    let mut total = 0u64
+    for i in 0u64 .. std.json.array_len(rows)? {
+        let row = std.json.array_get(rows, i)?
+        let Ok(weight) = std.json.u64_field(row, "self_total") else {
+            return None
+        }
+        total += weight
+    }
+    if leaf * 10 > total * 9 {
+        Some(leaf)
+    } else {
+        None
+    }
+}
+
+fn folded(text: String) -> Option[u64] {
+    let mut total = 0u64
+    let mut at = 0u64
+    while let Some((line, next)) = std.string.next_line(text, at) {
+        let (stack, weight) = string.rsplit_once(line, " ")?
+        let parsed: Result[u64, ParseError] = int.parse(weight)
+        let Ok(value) = parsed else {
+            return None
+        }
+        if stack == SPIN || string.ends_with(stack, ";\(SPIN)") {
+            total += value
+        }
+        at = next
+    }
+    Some(total)
+}
+
+fn unchanged(doc: std.json.Json) -> bool {
+    let Ok(rows) = std.json.array_field(doc, "rows") else {
+        return false
+    }
+    let n = option.unwrap(std.json.array_len(rows))
+    for i in 0u64 .. n {
+        let row = option.unwrap(std.json.array_get(rows, i))
+        if std.json.i64_field(row, "delta") != Ok(0) {
+            return false
+        }
+    }
+    n > 0
+}
+
+fn column(names: std.json.Json, name: String) -> Option[u64] {
+    let mut found: Option[u64] = None
+    for i in 0u64 .. std.json.array_len(names)? {
+        if std.json.as_text(std.json.array_get(names, i)?)? == name {
+            if found != None {
+                return None
+            }
+            found = Some(i)
+        }
+    }
+    found
+}
+
+fn exact_allocations(doc: std.json.Json) -> Option[u64] {
+    let Ok(table) = std.json.object_field(doc, "allocations") else {
+        return None
+    }
+    let Ok(columns) = std.json.array_field(table, "columns") else {
+        return None
+    }
+    let Ok(rows) = std.json.array_field(table, "rows") else {
+        return None
+    }
+    let n = std.json.array_len(rows)?
+    if n == 0 {
+        return None
+    }
+    for key in ["count", "bytes"] {
+        let observed = column(columns, "observed_\(key)")?
+        let estimated = column(columns, "estimated_\(key)")?
+        for i in 0u64 .. n {
+            let row = std.json.array_get(rows, i)?
+            let a = std.json.as_f64(std.json.array_get(row, observed)?)?
+            let b = std.json.as_f64(std.json.array_get(row, estimated)?)?
+            if !float.eq(a, b) {
+                return None
+            }
+        }
+    }
+    Some(n)
+}
+
+fn check_report(command: String, text: String) -> Result[u64, String] {
+    region r {
+        let doc = std.json.parse(r, text) ?=> |_| "\(command): invalid JSON"
+        if option.is_some(std.json.field(doc, "exit_class"))
+            && std.json.text_field(doc, "exit_class") != Ok("ok") {
+            return Error("\(command) failed")
+        }
+        let report = std.json.object_field(doc, "result") ?=> |_| "no report for \(command)"
+        if command == "timeline" {
+            let _ = std.json.array_field(report, "events") ?=> |_| "no timeline events"
+            return Ok(0)
+        }
+        let data = std.json.object_field(report, "result") ?=> |_| "no data for \(command)"
+        match command {
+            "attach" => if !samples(data) {
+                return Error("no attached CPU samples")
+            },
+            "summary" => {
+                let quality = std.json.object_field(report, "quality") ?=> |_| "missing quality"
+                let pct = std.json.f64_field(quality, "profiler_cpu_pct")
+                    ?=> |_| "missing CPU share"
+                if float.lt(pct, 0.0) || float.ge(pct, 25.0) {
+                    return Error("profiler CPU outside [0,25)")
+                }
+            },
+            "top" => {
+                let Some(leaf) = top(data) else {
+                    return Error("spin needs over 90% of self cost")
+                }
+                return Ok(leaf)
+            },
+            "diff" => if !unchanged(data) {
+                return Error("nonzero self diff")
+            },
+            "peak-mem" => {
+                let quality = std.json.object_field(report, "quality") ?=> |_| "missing quality"
+                if std.json.u64_field(quality, "host.prof.mem_rate") != Ok(1)
+                    || exact_allocations(data) == None {
+                    return Error("rate-one estimates differ from observations")
+                }
+            },
+            _ => (),
+        }
+        Ok(0)
+    }
+}
