@@ -8,14 +8,14 @@ target=${PWD##*/}
 lib=lib/libhirsel_core_rt.a
 pq=lib/libhirsel_pq_${target//-/_}.a
 case $target in
-    linux-x86_64) format=elf64-x86-64; count=587 ;;
-    linux-arm64) format=elf64-littleaarch64; count=587 ;;
-    darwin-arm64) format='mach-o arm64'; count=585 ;;
+    linux-x86_64) format=elf64-x86-64; count=599; decode=hirsel_data_decode_component ;;
+    linux-arm64) format=elf64-littleaarch64; count=599; decode=hirsel_data_decode_component ;;
+    darwin-arm64) format='mach-o arm64'; count=597; decode=_hirsel_data_decode_component ;;
     *) exit 64 ;;
 esac
 test -s toolchain/core/core.hirsel
 test -s toolchain/std/hirsel.hcfg
-test "$(llvm-ar t "$lib")" = runtime.o
+llvm-ar t "$lib" | diff -u <(printf '%s\n' runtime.o slab.o pools.o hirsel_pack_open_pool.o entry.c.pic.o) -
 llvm-objdump -h "$lib" | grep -F "file format $format"
 exports=$(llvm-nm -g --defined-only -j "$lib" | sed '/^$/d; /:$/d' | sort)
 test "$(wc -l <<<"$exports")" = "$count"
@@ -121,8 +121,14 @@ for image in "${images[@]}"; do
     opts=()
     if [[ $image == toolchain/* && $image != toolchain/launcher-shell ]]; then opts=(-D); fi
     imports=$(llvm-nm "${opts[@]}" -u -j "$image" | sed '/^$/d; /:$/d')
-    if grep -E '^_?hirsel_' <<<"$imports"; then exit 1; fi
-    echo "$image $(grep -c . <<<"$imports" || true) imports, 0 unresolved Hirsel symbols"
+    if [[ $image == "$lib" ]]; then
+        imports=$(comm -23 <(printf '%s\n' "$imports" | sort -u) <(printf '%s\n' "$exports"))
+        grep -E '^_?hirsel_' <<<"$imports" | diff -u <(printf '%s\n' "$decode") -
+        echo "$image $(grep -c . <<<"$imports" || true) external imports, 1 expected decode-component symbol ($decode)"
+    else
+        if grep -E '^_?hirsel_' <<<"$imports"; then exit 1; fi
+        echo "$image $(grep -c . <<<"$imports" || true) imports, 0 unresolved Hirsel symbols"
+    fi
     # Also scan stripped images and static archives for embedded linkage markers.
     markers='lib(crypto|ssl|curl|sqlite3|pqclean)\.(a|so|dylib)|__rust_|rust_eh_personality|core::panicking|_ZN.*17h[0-9a-f]{16}E|\.rlib([^a-zA-Z0-9_]|$)|/rustc/|^_?(OPENSSL_|EVP_|SSL_|CRYPTO_|HMAC_|PQCLEAN_|curl_|sqlite3_)'
     strings -a "$image" | markers="$markers" awk '$0 ~ ENVIRON["markers"] {print; bad=1} END {exit bad}'
