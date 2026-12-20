@@ -240,23 +240,19 @@ def emit_core_and_tool_script_gates(out: list[str], std_schema_vectors: str, emi
     emit(out, "hirsel_guest_check", name="hirsel-guest-check", hirsel="//:hirsel-native",
          base_runtime="//:runtime-base-pic", visibility=["PUBLIC"])
     emit(out, "hirsel_read_source_worker", name="hirsel-read-source", hirsel="//:hirsel-native",
-         base_runtime="//:runtime-base-pic",
          visibility=["PUBLIC"])
     emit(out, "hirsel_read_source_worker", name="hirsel-read-source-arm", hirsel="//:hirsel-native",
-         base_runtime="//:hirsel-core-rt-base-archives[aarch64]",
-         arm="//tools/buck2/native-toolchain:arm")
+         arm=True)
     emit(out, "hirsel_plans_worker", name="hirsel-plans", hirsel="//:hirsel-native",
-         base_runtime="//:runtime-base-pic", visibility=["PUBLIC"])
+         visibility=["PUBLIC"])
     emit(out, "hirsel_plans_worker", name="hirsel-plans-arm", hirsel="//:hirsel-native",
-         base_runtime="//:hirsel-core-rt-base-archives[aarch64]",
-         arm="//tools/buck2/native-toolchain:arm")
+         arm=True)
     emit(out, "hirsel_packed_place_worker", name="hirsel-packed-place", hirsel="//:hirsel-native",
-         base_runtime="//:runtime-base-pic", visibility=["PUBLIC"])
+         visibility=["PUBLIC"])
     emit(out, "hirsel_os_worker", name="hirsel-os-worker", hirsel="//:hirsel-native",
-         base_runtime="//:runtime-base-pic", visibility=["PUBLIC"])
+         visibility=["PUBLIC"])
     emit(out, "hirsel_os_worker", name="hirsel-os-worker-arm", hirsel="//:hirsel-native",
-         base_runtime="//:hirsel-core-rt-base-archives[aarch64]",
-         arm="//tools/buck2/native-toolchain:arm")
+         arm=True)
     emit(out, "hirsel_script_test", name="test-source-worker-pins", script="tools/tests/source_worker_pins.py", data=[],
          needs_llvm=False, files_env={"SOURCE_BINDER": "//:hirsel-pin-source", "SOURCE_WORKER": "//:hirsel-read-source",
                                       "BASE": "//:runtime-base-pic",
