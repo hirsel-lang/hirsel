@@ -9,7 +9,7 @@ def main():
     core = HERE.parents[1] / "core/core"
     groups = [
         ("ADDRESS_CLASS", [(core, "core", "AddressClass")]),
-        ("NET_READBACK", [(core, "core", "TcpEffectiveOptions TxStage TxStamp")]),
+        ("NET_READBACK", [(core, "core", "TcpEffectiveOptions TxStage TxStamp TcpState TcpInfo")]),
         ("NET_ERRORS", [(core, "net", "OPTION_UNSUPPORTED RECORDING_UNSUPPORTED tcp_defaults udp_defaults")]),
         ("NET_JOIN", [(core, "net", "Unjoined")]),
         ("NET_CLASS", [(core, "net", "class V4_CLASSES class_v4")]),

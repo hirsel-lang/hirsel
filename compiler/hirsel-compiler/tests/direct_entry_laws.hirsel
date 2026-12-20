@@ -1058,6 +1058,186 @@ fn direct_task_give_back_only_schedules_a_reached_call() -> Result[(), ()] {
 }
 
 @test
+fn shared_writers_lend_their_half_to_a_mutable_receive() -> Result[(), ()] {
+    let source =
+        #|fn lend(mut s: SharedReceive, take w: WriteHalf, take r: ReadHalf, b: Bytes) -> Result[u64, NetError] {
+        #|    host.shared_add_writer(mut s, take w, 1)?
+        #|    host.shared_add(mut s, take r, 2)?
+        #|    host.shared_commit(mut s, 1, b, b)?
+        #|    host.shared_remove_writer(mut s, 1)?
+        #|    host.shared_abort_writer(mut s, 1)?
+        #|    host.shared_forget(mut s, 2)?
+        #|    host.shared_send(mut s, 1, b, b)
+        #|}
+        #|
+    let laws = "@test\nfn pure() {}\n"
+    for lib in [clone(source), swap(source, "shared_add(mut s, take r, 2)", "shared_add_credit(mut s, take r, 2, 64)")] {
+        if let Error(why) = cbp_check_test_member(cbp_authority_capture("Net", "", lib, laws), []) {
+            fail(clone(why))
+        }
+        let Error(why) = cbp_check_test_member(cbp_authority_capture("Tasks", "", lib, laws), []) else {
+            fail("attaching socket halves requires Net")
+        }
+        assert(string.contains(why, "reaches Net, which authority"))
+    }
+    if let Error(why) = checked(source) { fail(take why) }
+    for (bad, expected) in [
+        (swap(source, "(mut s, take w, 1)", "(s, take w, 1)"), "expected a `mut` argument"),
+        (swap(source, "(mut s, take w, 1)", "(mut s, w, 1)"), "a moving place requires `take`"),
+        (swap(source, "take r: ReadHalf", "take r: WriteHalf"), "expected ReadHalf, found WriteHalf"),
+    ] {
+        let Error(why) = checked(bad) else { fail(clone(bad)) }
+        if why != expected { fail(take why) }
+    }
+    Ok(())
+}
+
+@test
+fn a_shared_receive_reserves_for_a_client_and_watches_an_inbox_of_any_payload() -> Result[(), ()] {
+    // core/core/host.hirsel: shared_reserve[T: cross](mut s, Client[T], u64, u64) and
+    // shared_watch[T: cross](mut s, Inbox[T], u64).
+    let source =
+        #|fn arm(mut s: SharedReceive, c: Client[u64], i: Inbox[String], k: u64) -> Result[(), NetError] {
+        #|    host.shared_reserve(mut s, c, 64, k)?
+        #|    host.shared_watch(mut s, i, k)
+        #|}
+        #|
+    if let Error(why) = checked(source) { fail(take why) }
+    for (bad, expected) in [
+        (swap(source, "(mut s, c, 64, k)", "(mut s, i, 64, k)"), "wrong handle type"),
+        (swap(source, "(mut s, i, k)", "(mut s, c, k)"), "wrong handle type"),
+        (swap(source, "(mut s, i, k)", "(s, i, k)"), "expected a `mut` argument"),
+        (swap(source, "(mut s, c, 64, k)", "(mut s, c, k)"), "expected 4 arguments, found 3"),
+    ] {
+        let Error(why) = checked(bad) else { fail(clone(bad)) }
+        if why != expected { fail(take why) }
+    }
+    Ok(())
+}
+
+@test
+fn shared_receive_readback_preserves_effects_and_half_types() {
+    let read =
+        #|fn detach(mut s: SharedReceive, mut tail: Bytes) -> Result[ReadHalf, NetError] waits {
+        #|    host.shared_detach_reader(mut s, 9, mut tail)
+        #|}
+        #|
+    let write = "fn detach(mut s: SharedReceive) -> Result[WriteHalf, NetError] { host.shared_detach_writer(mut s, 9) }\n"
+    let info = "fn inspect(s: SharedReceive) -> Result[TcpInfo, NetError] waits noalloc { host.shared_info(s, 9) }\n"
+    let stamps = "fn dropped(s: SharedReceive) -> u64 noalloc { host.shared_tx_stamps_dropped(s) }\n"
+    for source in [clone(read), clone(write), clone(info), stamps] {
+        if let Error(why) = checked(source) { fail(take why) }
+    }
+    for source in [clone(read), info] {
+        assert(checked(swap(source, " waits", "")) == Error("a waiting call requires `waits`"))
+    }
+    assert(checked(swap(read, "9, mut tail", "9, tail")) == Error("expected a `mut` argument"))
+    assert(!result.is_ok(checked(swap(write, "WriteHalf", "ReadHalf"))))
+}
+
+fn shared_receive_link(source: String, grants: List[native.Grant], live: bool) -> Result[(), ()] {
+    let (m, c) = if live { st_check_source(source)? } else { suite_check(source)? }
+    for target in [member.X86_64Linux, member.Aarch64Linux] {
+        let mut session = native.session()
+        if let Error(why) = native.shell_target(mut session, m, c, grants, target, live) { fail(why) }
+        let Some(link) = native.checked_link(session) else { fail("missing scheduler link") }
+        assert(native.needs_task_op(link, "task_host_io"))
+        assert(native.needs_task_op(link, "task_socket_drop"))
+        let imports = native.task_imports(link, live) ?=> |_| ()
+        for op in ["hirsel_core_host_io", "hirsel_core_socket_drop"] {
+            let mut found = false
+            for (_, name) in imports {
+                if name == op { found = true }
+            }
+            if !found { fail(clone(op)) }
+        }
+    }
+    Ok(())
+}
+
+@test
+fn direct_shared_receive_lends_and_detaches_live_halves() -> Result[(), ()] {
+    let source =
+        #|pub fn main(n: Net, c: Clock) -> Result[(), Exit] waits {
+        #|    let (tx, rx) = channel.new::[u64](8)
+        #|    let mut s = result.unwrap(host.shared_receive(tx, 101))
+        #|    let (take site, addr) = result.unwrap(host.listen(n, Addr(ip: V4(127, 0, 0, 1), port: 0), 8))
+        #|    let mut listener = take site
+        #|    let end = At(c, host.mono_ns(c) + 2000000000)
+        #|    let socket = result.unwrap(host.connect(n, addr, end))
+        #|    let (take peer, _) = result.unwrap(host.accept(mut listener, end))
+        #|    let (take r, take w) = net.split(take socket)
+        #|    let (take input, take output) = net.split(take peer)
+        #|    result.unwrap(host.shared_add_credit(mut s, take input, 71, 0))
+        #|    result.unwrap(host.shared_add_writer(mut s, take w, 92))
+        #|    let info = result.unwrap(host.shared_info(s, 71))
+        #|    assert(info.state == Established && info.snd_mss > 0)
+        #|    let Error(Other(22)) = host.shared_commit(mut s, 92, b"wrong", b"") else { fail("plain") }
+        #|    let Error(Other(22)) = host.shared_send_stamped(mut s, 92, b"no", b"") else { fail("timestamp") }
+        #|    let Ok(4) = host.shared_send(mut s, 92, b"ab", b"cd") else { fail("unexpected event") }
+        #|    let mut buf: Bytes = list.with_capacity(128)
+        #|    let mut keys: List[u64] = list.with_capacity(4)
+        #|    let Error(TimedOut) = host.shared_take(mut s, mut buf) else { fail("credit") }
+        #|    result.unwrap(host.shared_credit(mut s, 71, 2))
+        #|    let Ok((1, false)) = host.shared_hints(mut s, mut keys) else { fail("unexpected event") }
+        #|    assert(keys[0] == 71)
+        #|    let Ok(2) = host.shared_take_selected(mut s, 71, mut buf) else { fail("unexpected event") }
+        #|    result.unwrap(host.shared_credit(mut s, 71, 2))
+        #|    let Ok((71, 2, None)) = host.shared_take_stamped(mut s, mut buf) else { fail("stamp") }
+        #|    assert(buf == b"abcd")
+        #|    let reader = result.unwrap(host.shared_detach_reader(mut s, 71, mut buf))
+        #|    let writer = result.unwrap(host.shared_detach_writer(mut s, 92))
+        #|    result.unwrap(host.shared_add(mut s, take reader, 74))
+        #|    result.unwrap(host.shared_add_writer(mut s, take writer, 95))
+        #|    result.unwrap(host.shared_remove(mut s, 74))
+        #|    result.unwrap(host.shared_remove_writer(mut s, 95))
+        #|    result.unwrap(host.shared_add_writer(mut s, take output, 99))
+        #|    result.unwrap(host.shared_abort_writer(mut s, 99))
+        #|    Ok(())
+        #|}
+        #|
+    let grants: List[native.Grant] = [
+        option.unwrap(native.grant("Net=Listen 127.0.0.1/32 0-65535;Connect 127.0.0.0/8 1-65535")),
+        option.unwrap(native.grant("Clock")),
+    ]
+    shared_receive_link(source, grants, true)
+}
+
+@test
+fn direct_shared_receive_uses_the_channel_scheduler() -> Result[(), ()] {
+    let source =
+        #|@test
+        #|fn local() waits {
+        #|    let (n, take port) = provide.net(bytes 4096)
+        #|    let (tx, rx) = channel.new::[u64](8)
+        #|    let mut s = result.unwrap(host.shared_receive(tx, 101))
+        #|    let mut buf: Bytes = list.with_capacity(128)
+        #|    let mut keys: List[u64] = list.with_capacity(8)
+        #|    let Error(TimedOut) = host.shared_take(mut s, mut buf) else { fail("empty") }
+        #|    let Error(TimedOut) = host.shared_take_stamped(mut s, mut buf) else { fail("no stamp") }
+        #|    let Error(TimedOut) = host.shared_tx_stamp(mut s) else { fail("no tx") }
+        #|    assert(host.shared_tx_stamps_dropped(s) == 0)
+        #|    let Ok((0, false)) = host.shared_hints(mut s, mut keys) else { fail("unexpected event") }
+        #|    let Error(Other(2)) = host.shared_info(s, 7) else { fail("unknown key") }
+        #|    let Error(Other(2)) = host.shared_take_selected(mut s, 7, mut buf) else { fail("missing") }
+        #|    let (client, inbox) = result.unwrap(conn.new::[u64](1, bytes 0))
+        #|    result.unwrap(host.shared_watch(mut s, inbox, 45))
+        #|    result.unwrap(conn.try_send(client, 37))
+        #|    let Ok((45, 0)) = host.shared_writable(mut s) else { fail("unexpected event") }
+        #|    let Ok(37) = conn.try_receive(inbox) else { fail("unexpected event") }
+        #|    result.unwrap(host.shared_reserve(mut s, client, 0, 76))
+        #|    let Ok((76, 0)) = host.shared_writable(mut s) else { fail("unexpected event") }
+        #|    result.unwrap(host.shared_forget(mut s, 76))
+        #|    let Error(TimedOut) = host.shared_writable(mut s) else { fail("stale") }
+        #|    drop(take s)
+        #|    result.unwrap(channel.try_send(tx, 54))
+        #|    drop(take tx)
+        #|}
+        #|
+    shared_receive_link(source, [], false)
+}
+
+@test
 fn direct_resolve_checks_each_narrowed_net_and_appends_ips() -> Result[(), ()] {
     let source =
         #|pub fn main(n: Net, c: Clock) -> Result[(), Exit] waits {
