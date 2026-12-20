@@ -129,11 +129,14 @@ fn retain_shared(mut l: Lower, node: ir.ValueId) -> List[ir.ValueId] {
 
 // Direct keeps a pointer to a list header. Cross stores the three header
 // words inline, so construction and borrowed reads must agree on every offset.
-type SharedPart = InlineWords(ConnLayout) | SequenceHeader(ListLayout)
+// Inline words hold a value's Direct words, then the headers of its active
+// sum arms, as in a connection item.
+type SharedPart = InlineWords(u64, ConnLayout) | SequenceHeader(ListLayout)
 
 fn shared_parts(m: source.syntax.Module, c: check.Checked, t: u32, mut parts: List[SharedPart]) -> bool {
     if types.plain(m, c.tys, c.field_ty, t) {
-        ir.push(mut parts, InlineWords(ConnLayout(size: words(m, c, t), rows: ir.empty_list())))
+        let n = words(m, c, t)
+        ir.push(mut parts, InlineWords(n, ConnLayout(size: n, rows: ir.empty_list())))
     } else if let Some(el) = types.element(c.tys, t) {
         if !types.plain(m, c.tys, c.field_ty, el) { return false }
         let Ok(layout) = list_layout(m, c, el) else { return false }
@@ -147,14 +150,13 @@ fn shared_parts(m: source.syntax.Module, c: check.Checked, t: u32, mut parts: Li
             if !shared_parts(m, c, el, mut parts) { return false }
         }
     } else {
-        // A sum of handles has the same words in Direct and Cross. Reuse
-        // the connection tag guards so only active owners are released.
-        // An arm with a sequence needs header conversion and cannot be
-        // copied inline. Never follow a Shared handle into its payload.
+        // A sum reuses the connection tag guards so only active owners are
+        // released. An arm's sequence header moves after the sum's words.
+        // Never follow a Shared handle into its payload.
         let n = words(m, c, t)
         let mut plan = ConnLayout(size: n, rows: ir.empty_list())
-        if !connection_rows(m, c, t, 0, mut plan) || plan.size != n { return false }
-        ir.push(mut parts, InlineWords(take plan))
+        if !connection_rows(m, c, t, 0, mut plan) { return false }
+        ir.push(mut parts, InlineWords(n, take plan))
     }
     true
 }
@@ -167,8 +169,13 @@ fn shared_words(
     let mut data: List[ir.ValueId] = ir.empty_list()
     let mut offset = 1u64
     for part in parts {
-        if let InlineWords(plan) = part {
-            ir.extend(mut data, read_words(mut l, node, offset, plan.size))
+        if let InlineWords(n, plan) = part {
+            let mut held = read_words(mut l, node, offset, n)
+            if plan.size > n {
+                let live = constant(mut l, 1)
+                shared_headers(mut l, plan.rows, 0, list.len(plan.rows), node, offset, live, mut held)
+            }
+            ir.extend(mut data, held)
             offset += plan.size
         } else {
             let header = address(mut l, ir.ValueBase(node), [ir.Field(ir.narrow(offset))])
@@ -179,6 +186,32 @@ fn shared_words(
         }
     }
     Some(take data)
+}
+
+// A borrowed read sees each active arm's sequence through its header inside
+// the node. Inactive arms keep their words.
+fn shared_headers(
+    mut l: Lower, rows: List[ConnRow], start: u64, end: u64, node: ir.ValueId, base: u64, live: ir.ValueId,
+    mut held: List[ir.ValueId],
+) {
+    let mut i = start
+    while i < end {
+        let row = rows[i]
+        i += 1
+        if (row.kind & 16) != 0 {
+            let key = constant(mut l, row.physical)
+            let hit = compare(mut l, ir.Eq, types.U64, held[row.slot], key)
+            let both = wrap(mut l, ir.BitAnd, live, hit)
+            let next = i + (row.kind >> 16)
+            shared_headers(mut l, rows, i, next, node, base, both, mut held)
+            i = next
+        } else if row.kind == 0 {
+            let header = address(mut l, ir.ValueBase(node), [ir.Field(ir.narrow(base + row.offset))])
+            let ptr = value(mut l)
+            emit(mut l, ir.Locate(result: ptr, address: header))
+            held[row.slot] = select(mut l, live, ptr, held[row.slot])
+        }
+    }
 }
 
 fn shared_call(
@@ -208,7 +241,7 @@ fn shared_call(
     let mut headers: List[ir.ValueId] = ir.empty_list()
     let mut at = 0u64
     for part in parts {
-        if let InlineWords(plan) = part {
+        if let InlineWords(n, plan) = part {
             for row in plan.rows {
                 let off = constant(mut l, 8 * (list.len(payload) + row.offset))
                 let kind = constant(mut l, row.kind)
@@ -216,8 +249,9 @@ fn shared_call(
                 let width = constant(mut l, row.logical)
                 ir.extend(mut rows, [off, kind, value, width])
             }
-            ir.extend(mut payload, slice(data, at, plan.size))
-            at += plan.size
+            ir.extend(mut payload, slice(data, at, n))
+            zeros(mut l, plan.size - n, mut payload)
+            at += n
         } else if let SequenceHeader(layout) = part {
             let off = constant(mut l, 8 * list.len(payload))
             let stride = constant(mut l, layout.stride)
@@ -230,6 +264,7 @@ fn shared_call(
     }
     let input = scratch_words(mut l, list.len(payload))
     store_words(mut l, input, 0, payload)
+    shared_arms(mut l, parts, input, data, PackItem)
     let owners = scratch_words(mut l, list.len(rows))
     store_words(mut l, owners, 0, rows)
     let size = constant(mut l, 8 * list.len(payload))
@@ -245,11 +280,32 @@ fn shared_call(
     // Refusal unwinds the original owners. On success the node owns every
     // backing and nested handle, leaving only Direct's headers to release.
     if list.len(l.scope) > mark { let _ = pop_hold(m, c, mut l) }
+    shared_arms(mut l, parts, input, data, ReleaseHeaders)
     for header in headers {
         store_word(mut l, header, 0, zero)
         let _ = runtime1(mut l, "free_list", header, 0, false)
     }
     single_result(got[0])
+}
+
+// Each sum's active sequence headers, at the offsets its owner rows name.
+fn shared_arms(mut l: Lower, parts: List[SharedPart], input: ir.ValueId, data: List[ir.ValueId], step: ConnStep) {
+    let mut base = 0u64
+    let mut at = 0u64
+    for part in parts {
+        if let InlineWords(n, plan) = part {
+            if plan.size > n {
+                let skip = constant(mut l, 8 * base)
+                let buf = wrap(mut l, ir.Add, input, skip)
+                connection_headers(mut l, plan.rows, 0, list.len(plan.rows), buf, slice(data, at, n), step)
+            }
+            base += plan.size
+            at += n
+        } else {
+            base += 3
+            at += 1
+        }
+    }
 }
 
 fn held_field_value(
