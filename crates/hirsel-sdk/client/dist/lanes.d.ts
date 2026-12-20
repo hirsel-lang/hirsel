@@ -76,7 +76,7 @@ export interface Lane {
     abort?: AbortController;
     retry?: unknown;
     remintOnWelcome?: boolean;
-    connectDenied?: boolean;
+    forbidden?: boolean;
 }
 export interface Completion {
     lane: Lane;

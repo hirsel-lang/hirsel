@@ -1025,6 +1025,49 @@ export async function laws(codec, only, mutant, entries, http, corpus) {
     await h.time.advance(1000);
     assert.equal(posts,1);assert.equal(effects,1);
   };
+  // Ruling 2A: an unmarked empty 403 is a binding denial or an unmarked NotAllowed with identical
+  // bytes. It is Forbidden, proves neither dispatch nor its absence, and keeps credential and key.
+  tests.http_403_forbidden_keeps_key_and_credential=async()=>{
+    const c=source(),sent=[],answers=[];
+    const fetch=async(_url,request)=>{
+      const key=request.headers.get('Idempotency-Key');
+      sent.push({key,auth:request.headers.get('Authorization')});
+      const answer=answers.shift();
+      if(answer==='lost')throw new TypeError('connection reset');
+      return answer(key);
+    };
+    const empty403=()=>new Response(null,{status:403});
+    const h=await setup(new Memory(),{credential:c.fn,http:{url:'https://scripted.invalid',fetch}});
+    await c.give(0,credential);await ready(h);
+    const put={path:'/.hirsel/op/put',body:'"X"'};
+    const forbidden=error=>error instanceof runtime.ClientError && error.code==='Forbidden';
+
+    answers.push(empty403);
+    await assert.rejects(h.client.callHttp(want,put),forbidden);
+    await h.time.advance(120000);
+    assert.equal(sent.length,1,'an ambiguous 403 is never resent automatically');
+    answers.push(key=>new Response(null,{status:403,headers:{'Hirsel-Refused':`not_allowed;key=${key}x`}}));
+    await assert.rejects(h.client.callHttp(want,put),forbidden,'a marker for another delivery proves nothing');
+    await h.time.advance(120000);
+    answers.push('lost',key=>new Response('{"saved":true}',{status:200,headers:{'Idempotent-Outcome':'committed'}}));
+    const retried=h.client.callHttp(want,put);
+    await settle();assert.equal(sent.length,3);
+    await h.time.advance(120000);
+    assert.equal((await retried).tag,'Returned');
+    assert.equal(sent.length,4);
+    assert.deepEqual(new Set(sent.map(s=>s.key)).size,1,'explicit retries and the loss retry keep the durable key');
+    assert.deepEqual(new Set(sent.map(s=>s.auth)).size,1,'no credential refresh on 403');
+    assert.equal(c.asks.length,1);assert.equal(h.client.state,'Ready');
+
+    answers.push(key=>new Response(null,{status:403,headers:{'Hirsel-Refused':`not_allowed;key=${key}`}}));
+    assert.deepEqual(await h.client.callHttp(want,{path:'/.hirsel/op/put',body:'"Y"'}).catch(error=>error.code),refused('NotAllowed'));
+    answers.push(()=>new Response('{"e":1}',{status:403,headers:{'Idempotent-Outcome':'committed','Hirsel-Result':'error'}}));
+    assert.deepEqual(await h.client.callHttp(want,{path:'/.hirsel/op/put',body:'"Z"'}),{tag:'Returned',value:{
+      status:403,body:'{"e":1}',applicationError:true,committed:true,replayed:false,
+    }});
+    await h.time.advance(120000);
+    assert.equal(sent.length,6);assert.equal(c.asks.length,1);
+  };
   tests.copied_storage_never_remints=async()=>{
     const source=await setup();await ready(source);
     source.storage.afterWrite=state=>{

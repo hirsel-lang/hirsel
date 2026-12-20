@@ -236,7 +236,7 @@ export class TypedCall {
     }
 }
 /**
- * @typedef {{ readonly id: number; stream: string; record: StreamRecord; lease: Lease; call?: Waiter; binding?: Binding; abort?: AbortController; retry?: unknown; remintOnWelcome?: boolean; connectDenied?: boolean }} Lane
+ * @typedef {{ readonly id: number; stream: string; record: StreamRecord; lease: Lease; call?: Waiter; binding?: Binding; abort?: AbortController; retry?: unknown; remintOnWelcome?: boolean; forbidden?: boolean }} Lane
  */
 /**
  * @typedef {{ lane: Lane; outcome: Outcome<Uint8Array>; advance: boolean; retire?: boolean; http?: HttpReply; deliveryVersion?: bigint }} Completion
@@ -453,7 +453,7 @@ export class CallSelection {
         let count = 0, bytes = 0;
         for (const lane of recovery) {
             const row = lane.record.pending;
-            if (!row || lane.connectDenied || laneAttempt(phase, lane.id).attempt.tag !== 'Idle')
+            if (!row || lane.forbidden || laneAttempt(phase, lane.id).attempt.tag !== 'Idle')
                 continue;
             if (!row.http) {
                 const size = callItemBytes(row.args, window.frameMax);

@@ -36,7 +36,7 @@ export declare const authorization: (credential: Uint8Array | undefined) => stri
 export declare function setHttpContentType(headers: Headers, request: HttpRequest): void;
 export declare function sendHttp(options: HttpOptions, credential: Uint8Array | undefined, request: HttpRequest, id: StreamId, p: bigint, caller: Caller, signal: AbortSignal): Promise<HttpAttempt>;
 export type HttpVerdict = {
-    tag: 'Committed' | 'CredentialLost' | 'ConnectDenied' | 'Fenced' | 'RequestMismatch' | 'HistoryUnavailable';
+    tag: 'Committed' | 'CredentialLost' | 'Forbidden' | 'Fenced' | 'RequestMismatch' | 'HistoryUnavailable';
 } | {
     tag: 'SubjectTooLong';
     error: SubjectTooLong;

@@ -192,7 +192,7 @@ export async function sendHttp(options, credential, request, id, p, caller, sign
         retention: decimalU64(result.headers.get('Hirsel-Retention')) };
 }
 /**
- * @typedef {| {tag: 'Committed' | 'CredentialLost' | 'ConnectDenied' | 'Fenced' | 'RequestMismatch' | 'HistoryUnavailable'}
+ * @typedef {| {tag: 'Committed' | 'CredentialLost' | 'Forbidden' | 'Fenced' | 'RequestMismatch' | 'HistoryUnavailable'}
   | {tag: 'SubjectTooLong'; error: SubjectTooLong}
   | {tag: 'Retry'; proven: boolean}
   | {tag: 'Refused'; refusal: Refusal}} HttpVerdict
@@ -208,8 +208,11 @@ export function httpVerdict(reply, refusal) {
         return { tag: 'CredentialLost' };
     if (reply.committed)
         return { tag: 'Committed' };
+    if (reply.status === 403 && refusal === 'not_allowed')
+        return { tag: 'Refused', refusal: { tag: 'NotAllowed' } };
+    // A binding denial and an unmarked NotAllowed send the same bytes; neither proves dispatch or its absence.
     if (reply.status === 403 && reply.body === '')
-        return { tag: 'ConnectDenied' };
+        return { tag: 'Forbidden' };
     if (reply.status === 403 && reply.body === '{"refused":"fenced"}')
         return { tag: 'Fenced' };
     if (reply.status === 422 && refusal === 'request_mismatch')
@@ -223,8 +226,6 @@ export function httpVerdict(reply, refusal) {
         return { tag: 'Retry', proven: true };
     if (reply.status === 404 && refusal === 'no_entry')
         return { tag: 'Refused', refusal: { tag: 'NoEntry' } };
-    if (reply.status === 403 && refusal === 'not_allowed')
-        return { tag: 'Refused', refusal: { tag: 'NotAllowed' } };
     if (reply.status === 429 && refusal === 'room_membership_quota') {
         const limit = Number(/^\{"refused":"room_membership_quota","limit":([0-9]{1,10})\}$/.exec(reply.body)?.[1]);
         if (limit <= 0xffffffff)

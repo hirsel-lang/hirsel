@@ -93,7 +93,7 @@ export class TypedCall<R> implements QueuedCall {
 export interface Lane {
   readonly id: number; stream: string; record: StreamRecord; lease: Lease;
   call?: Waiter; binding?: Binding; abort?: AbortController; retry?: unknown; remintOnWelcome?: boolean;
-  connectDenied?: boolean;
+  forbidden?: boolean;
 }
 export interface Completion { lane: Lane; outcome: Outcome<Uint8Array>; advance: boolean; retire?: boolean; http?: HttpReply; deliveryVersion?: bigint }
 
@@ -204,7 +204,7 @@ export class CallSelection {
     let count = 0, bytes = 0;
     for (const lane of recovery) {
       const row = lane.record.pending;
-      if (!row || lane.connectDenied || laneAttempt(phase, lane.id).attempt.tag !== 'Idle') continue;
+      if (!row || lane.forbidden || laneAttempt(phase, lane.id).attempt.tag !== 'Idle') continue;
       if (!row.http) {
         const size = callItemBytes(row.args, window.frameMax);
         if (count === callsMax || BigInt(count + 1) > room.calls || BigInt(bytes + size) > room.bytes ||

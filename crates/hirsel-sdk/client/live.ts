@@ -556,7 +556,7 @@ export class Client extends Session implements EventTransport {
         if (!recovered) continue;
         this.calls.delete(call);
         if (recovered.call) this.publications.reject(call, new ClientError('AlreadySending'));
-        else { recovered.call = call; recovered.connectDenied = false; }
+        else { recovered.call = call; recovered.forbidden = false; }
       }
     }
     for (const lane of this.lanes.values()) {
@@ -792,12 +792,12 @@ export class Client extends Session implements EventTransport {
         if (current(this.phase, {epoch})) await this.run({tag: 'CredentialLost', cause: 'HTTP 401'});
         return;
       case 'SubjectTooLong':
-      case 'ConnectDenied': {
-        // Binding refused this delivery before dispatch. The subject refusal ends recovery.
+      case 'Forbidden': {
+        // The subject refusal ends recovery. Forbidden keeps the key and any prior uncertainty for an explicit retry.
         if (!await this.edit(lane, record => recordHttpRefusal(record, verdict.tag === 'SubjectTooLong'))) return;
-        lane.connectDenied = verdict.tag === 'ConnectDenied';
+        lane.forbidden = verdict.tag === 'Forbidden';
         await this.run({tag: 'CallFinished', epoch, lane: lane.id});
-        rejectLaneCall(lane, verdict.tag === 'SubjectTooLong' ? verdict.error : new ClientError('ConnectDenied'));
+        rejectLaneCall(lane, verdict.tag === 'SubjectTooLong' ? verdict.error : new ClientError('Forbidden'));
         if (verdict.tag === 'SubjectTooLong' && lane.record.retired) await this.dropLane(lane);
         break;
       }

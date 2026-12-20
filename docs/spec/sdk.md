@@ -1115,9 +1115,15 @@ so the consumer never needs the event to stay correct. Every re-request is a
 fresh subscription (no `Last-Event-ID`), and the image is replaced from empty
 at its completing `batch` event.
 
-A connect hook denial closes a WebSocket with 4403 before Welcome or returns
-HTTP 403 with an empty body. The client reports `ConnectDenied` and keeps its
-credential. A denied durable request retains its key for an explicit new request.
+A connect hook denial closes a WebSocket with 4403 before Welcome, and the
+client reports `ConnectDenied`. Over HTTP a binding denial and an unmarked
+`NotAllowed` both send 403 with an empty body. Neither proves dispatch or its
+absence, so a durable request rejects with `ClientError('Forbidden')`. It keeps
+the credential, any earlier uncertainty and the durable key, and nothing is
+resent or refreshed until the caller repeats the same request, which reuses
+that key. A 403 whose `Hirsel-Refused: not_allowed` marker names this delivery's
+key reports `Refused(NotAllowed)`. A committed 403 returns the application
+result.
 
 Call `bindHttp(client, {url}).<op>(args, {signal, onChange, onEnd})` for a
 generated Subscribe binding. It returns the same typed image reads as a

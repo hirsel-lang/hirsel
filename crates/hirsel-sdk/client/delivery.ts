@@ -117,7 +117,7 @@ export async function sendHttp(options: HttpOptions, credential: Uint8Array | un
 
 // What one HTTP answer proves about its pending call. `proven` retries know this delivery did not run.
 export type HttpVerdict =
-  | {tag: 'Committed' | 'CredentialLost' | 'ConnectDenied' | 'Fenced' | 'RequestMismatch' | 'HistoryUnavailable'}
+  | {tag: 'Committed' | 'CredentialLost' | 'Forbidden' | 'Fenced' | 'RequestMismatch' | 'HistoryUnavailable'}
   | {tag: 'SubjectTooLong'; error: SubjectTooLong}
   | {tag: 'Retry'; proven: boolean}
   | {tag: 'Refused'; refusal: Refusal};
@@ -126,7 +126,9 @@ export function httpVerdict(reply: HttpReply, refusal: string | undefined): Http
   // 401: the binding refused or expired the credential before anything was recorded.
   if (!reply.committed && reply.status === 401) return {tag: 'CredentialLost'};
   if (reply.committed) return {tag: 'Committed'};
-  if (reply.status === 403 && reply.body === '') return {tag: 'ConnectDenied'};
+  if (reply.status === 403 && refusal === 'not_allowed') return {tag: 'Refused', refusal: {tag: 'NotAllowed'}};
+  // A binding denial and an unmarked NotAllowed send the same bytes; neither proves dispatch or its absence.
+  if (reply.status === 403 && reply.body === '') return {tag: 'Forbidden'};
   if (reply.status === 403 && reply.body === '{"refused":"fenced"}') return {tag: 'Fenced'};
   if (reply.status === 422 && refusal === 'request_mismatch') return {tag: 'RequestMismatch'};
   // This marker proves only the delivery it answers. A proxy or a supplied
@@ -135,7 +137,6 @@ export function httpVerdict(reply: HttpReply, refusal: string | undefined): Http
   if ((reply.status === 503 && (refusal === 'overloaded' || refusal === 'budget')) ||
       (reply.status === 504 && refusal === 'deadline')) return {tag: 'Retry', proven: true};
   if (reply.status === 404 && refusal === 'no_entry') return {tag: 'Refused', refusal: {tag: 'NoEntry'}};
-  if (reply.status === 403 && refusal === 'not_allowed') return {tag: 'Refused', refusal: {tag: 'NotAllowed'}};
   if (reply.status === 429 && refusal === 'room_membership_quota') {
     const limit = Number(/^\{"refused":"room_membership_quota","limit":([0-9]{1,10})\}$/.exec(reply.body)?.[1]);
     if (limit <= 0xffffffff) return {tag: 'Refused', refusal: {tag: 'RoomMembershipQuota', value: limit}};
