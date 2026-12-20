@@ -1,0 +1,189 @@
+const TEST_SYMBOLS: String =
+    "hirsel_(fault_law_|test_platform|core_(fault_|store_crash_|test_hold))"
+
+fn inspect_output(h: Host, name: String, cmd: List[String]) -> String waits {
+    let path = if h.tools == "." {
+        clone(name)
+    } else {
+        "\(h.tools)/\(name)"
+    }
+    expect(h, h.tools, [(1, ">\(path)")], cmd, 0)
+    text(h, path)
+}
+
+fn exported_names(h: Host, nm: String, image: String) -> List[String] waits {
+    let raw = inspect_output(h, "\(image).nm", [clone(nm), "-g", "--defined-only", clone(image)])
+    let mut names: List[String] = []
+    for line in lines(raw) {
+        if line != "" && !string.ends_with(line, ":") {
+            let (_, name) = option.unwrap(string.rsplit_once(line, " "))
+            assert(name != "")
+            list.push(mut names, clone(name))
+        }
+    }
+    list.sort_ordered(mut names)
+    let mut i = 1u64
+    while i < list.len(names) {
+        assert(names[i] != names[i - 1])
+        i += 1
+    }
+    take names
+}
+
+fn inspect_elf(h: Host, image: String, reject: String) waits {
+    let d = view h.tools
+    let imports = inspect_output(h, "\(image).undefined", ["nm", "-u", clone(image)])
+    let names = exported_names(h, "nm", image)
+    let mut data = string.new()
+    for name in names {
+        string.push(mut data, "\(name)\n")
+    }
+    put(h, "\(d)/\(image).exports", string.as_bytes(data))
+    expect(h, d, [], ["grep", "-E", clone(reject), "\(image).undefined", "\(image).exports"], 1)
+    if string.ends_with(image, ".o") && image != "runtime.o" {
+        return
+    }
+    expect(h, d, [], ["grep", "-i", "hirsel", "\(image).undefined"], 1)
+    if image == "runtime.o" || image == "runtime.a" {
+        return
+    }
+    let dynamic = inspect_output(h, "\(image).dynamic", ["readelf", "-Wd", clone(image)])
+    let mut needed: List[String] = []
+    for row in lines(dynamic) {
+        if string.contains(row, "NEEDED") {
+            let (_, lib) = option.unwrap(string.rsplit_once(row, " "))
+            list.push(mut needed, clone(lib))
+        }
+    }
+    let loader: List[String] = if arm64(h) {
+        assert(string.contains(capture(h, ["readelf", "-h", "\(d)/\(image)"]), "AArch64"))
+        [
+            "qemu-aarch64-static",
+            "-L",
+            "/usr/aarch64-linux-gnu",
+            "/usr/aarch64-linux-gnu/lib/ld-linux-aarch64.so.1",
+            "--list", "./\(image)",
+        ]
+    } else {
+        ["ldd", clone(image)]
+    }
+    let deps = inspect_output(h, "\(image).ldd", loader)
+    for bad in ["libcrypto.", "libssl.", "not found"] {
+        assert(!string.contains(deps, bad))
+    }
+    // Only the two ARM64 C probes import their stack canary from the loader.
+    if arm64(h)
+        && (image == "tls_live" || image == "tls_connect")
+        && string.contains(imports, " U __stack_chk_guard@") {
+        assert(needed == ["[libc.so.6]", "[ld-linux-aarch64.so.1]"])
+    } else {
+        assert(needed == ["[libc.so.6]"])
+    }
+}
+
+fn direct_linkage(h: Host) waits {
+    let reject = "\(TEST_SYMBOLS)|lib(crypto|ssl)[.a-z0-9_]*\\b|EVP_|(OPEN|LIBRE)?SSL_|CRYPTO_|SHA[0-9_]|HMAC|AES_|EC_|__rust_|rust_eh_personality|\\.rlib\\b|\\.rcgu\\.o|lib(std|rustc|hirsel_core_rt).*\\.a\\b|\\b_R[NICM]|_ZN.*17h[0-9a-f]{16}E"
+    for image in [
+        "runtime.o",
+        "runtime.a",
+        "dispatch.o",
+        "tls.o",
+        "network.shell",
+        "sim.shell",
+        "dispatch",
+        "tls",
+        "tls_live",
+        "tls_connect",
+    ] {
+        inspect_elf(h, image, reject)
+    }
+    if !arm64(h) {
+        inspect_elf(h, "pair", reject)
+    }
+    expect(
+        h,
+        h.tools,
+        [],
+        ["grep", "-E", clone(reject), "network.map", "sim.map", "dispatch.map", "tls.map"],
+        1,
+    )
+}
+
+fn darwin_link(h: Host) waits {
+    let d = view h.tools
+    for kind in ["network", "sim"] {
+        let lib = "libhirsel_direct_\(kind)_v1.a"
+        let symbols = inspect_output(h, "\(lib).symbols", ["llvm-nm", "-g", clone(lib)])
+        for marker in ["scram_io", "telemetry_io"] {
+            assert(string.contains(symbols, " T _hirsel_core_\(marker)\n"))
+        }
+        expect(h, d, [], ["grep", "-E", TEST_SYMBOLS, "\(lib).symbols"], 1)
+        let dylib = "libhirsel_direct_\(kind)_v1.dylib"
+        expect(
+            h,
+            d,
+            [],
+            [
+                "ld64.lld-21",
+                "-arch",
+                "arm64",
+                "-platform_version",
+                "macos",
+                "26",
+                "26",
+                "-no_fixup_chains",
+                "-no_uuid",
+                "-dylib",
+                "-install_name", "@rpath/\(dylib)",
+                "-exported_symbols_list", "\(kind).exports", "\(kind).shell",
+                clone(lib),
+                clone(h.cli),
+                "-o",
+                clone(dylib),
+            ],
+            0,
+        )
+        let slots = lines(text(
+            h,
+            if d == "." {
+                "\(kind).exports"
+            } else {
+                "\(d)/\(kind).exports"
+            },
+        ))
+        assert(
+            list.len(slots)
+                == if kind == "sim" {
+                    213
+                } else {
+                    160
+                },
+        )
+        for image in [clone(dylib), "\(kind).hkdf"] {
+            let used = inspect_output(
+                h, "\(image).dylibs",
+                ["llvm-objdump", "--macho", "--dylibs-used", clone(image)],
+            )
+            let mut deps: List[String] = []
+            for row in lines(used) {
+                if string.contains(row, "compatibility version") {
+                    let (name, _) = option.unwrap(string.split_once(string.trim(row), " "))
+                    if name != "@rpath/\(image)" {
+                        list.push(mut deps, clone(name))
+                    }
+                }
+            }
+            assert(deps == ["/usr/lib/libSystem.B.dylib"])
+            let _ = inspect_output(h, "\(image).undefined", ["llvm-nm", "-ug", clone(image)])
+            expect(
+                h,
+                d,
+                [],
+                ["grep", "-Ei", "hirsel|rust|openssl|evp_|libcrypto|libssl", "\(image).undefined"],
+                1,
+            )
+            assert(exported_names(h, "llvm-nm", image) == slots)
+            note(h, "\(image) \(list.len(slots)) exports, libSystem only")
+        }
+    }
+}

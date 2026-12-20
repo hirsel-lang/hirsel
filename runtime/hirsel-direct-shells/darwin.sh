@@ -43,4 +43,5 @@ for kind in network sim; do
         -exported_symbols_list "$kind.exports" -map "$kind.map" "$kind.hkdf.o" "$lib" "$sdk" -o "$kind.hkdf"
     echo "$kind $count slots, descriptor $(cat "$kind.descriptor")"
 done
-bash "$here/tests/darwin-link.sh" "$sdk" "$out"
+tests=${HIRSEL_NATIVE_TESTS:-"$here/../../target/runtime-laws"}
+"$tests/launch" "$tests/driver" . darwin-link "$sdk"

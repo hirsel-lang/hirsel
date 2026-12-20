@@ -12,24 +12,47 @@ shell for programs without an Exec grant.
 
 ## Linux
 
-The native build takes a new output directory and a bootstrap Hirsel CLI.
-It requires Linux x86-64, GNU binutils, a C compiler and LLD. Set
-`LLD_DIR` to the directory containing `ld.lld` if needed.
+Run from the checkout root on Linux x86-64 with GNU binutils, a C compiler,
+OpenSSL 3 development files and LLD. Set `LLD_DIR` to the directory containing
+`ld.lld` if needed. Keep the output directory relative to the checkout so
+the [native test driver](../hirsel-native-tests/README.md) can read it.
+Build the launcher and driver once for all targets.
 
 ```sh
 shells=runtime/hirsel-direct-shells
+cli=$HOME/.cache/hirsel/self-host/hirsel
+out=target/direct-x86_64
+d=target/runtime-laws
+mkdir -p "$d"
 "$shells/build.sh" "$out" "$cli"
-"$shells/tests/dispatch.sh" "$out"
-"$shells/tests/observation.sh" "$out"
+"$out/rt-build" --runtime-build --emit=obj runtime/hirsel-native-tests/launcher.hirsel > "$d/launcher.o"
+cc -Wl,-z,noexecstack,--defsym,main=hirsel_core_native_tests "$d/launcher.o" -o "$d/launch"
+"$cli" build runtime/hirsel-native-tests --frozen -o "$d/driver"
+"$d/launch" "$d/driver" "$out" dispatch x86_64
+"$d/launch" "$d/driver" "$out" observation x86_64
 "$shells/tests/tls.sh" "$out"
-"$shells/tests/linkage.sh" "$out"
+"$d/launch" "$d/driver" "$out" linkage x86_64
 ```
+
+The [dispatch driver](../hirsel-native-tests/direct.hirsel) checks the
+resolver ABI and rejects libc resolver imports before running the launcher
+and served Net cases. Run [linkage](../hirsel-native-tests/direct_link.hirsel)
+after dispatch and TLS to include their binaries and link maps.
+[Observation](../hirsel-native-tests/direct_observation.hirsel) compares
+the in-memory report with the saved file and checks the v2 counters and
+exit statuses.
 
 The TLS test connects a Hirsel client and server in separate processes for
 X25519 and X25519MLKEM768. It then tests both roles against the external
 [interop oracle](tests/peer/main.c). It shares the runtime's ML-KEM implementation.
 The dispatch test also runs a [client-certificate oracle](tests/tls_request.c).
 Only these test peers link OpenSSL 3.
+
+For the [stage check](../hirsel-native-tests/direct_images.hirsel), run
+`"$d/launch" "$d/driver" "$out" stage "$cli"` from a scratch checkout.
+It checks the Sim binding and digest, verifies that a truncated shell
+leaves the kit unchanged, then checks removal of the binding on restage.
+The driver removes the test kit on success.
 
 Run the HTTP/1 laws with a CLI built with the Sim shell under test.
 Twenty laws use simulated I/O. The TCP FIN and duplex cases use live loopback.
@@ -65,7 +88,7 @@ the Sim archive, both import stubs and the verified Linux linker.
 
 ```sh
 "$shells/stage-darwin.sh" "$kit" "$out/mac" "$zig_tbd" "$lld"
-"$shells/tests/cross-build.sh" "$cli" "$arm/tasks-shell" "$out/mac/network.shell"
+"$d/launch" "$d/driver" "$out" cross-build "$cli" "$arm/tasks-shell" "$PWD/$out/mac/network.shell"
 "$cli" build my-package --target aarch64-unknown-linux-gnu --backend direct -o linux
 "$cli" build my-package --target aarch64-apple-darwin --backend direct -o mac
 ```
@@ -109,17 +132,26 @@ anything other than one successful spawn.
 
 ## Linux ARM64
 
-For Linux ARM64 pass `aarch64` after the CLI in the build command and after
-the output directory in the four checks. The TLS check also takes the
-absolute path of the native peer executable as its last argument. The cross
-toolchain uses `aarch64-linux-gnu-gcc` and `qemu-aarch64-static` with
-`/usr/aarch64-linux-gnu` as its sysroot.
+Use `aarch64-linux-gnu-gcc` and `qemu-aarch64-static` with the
+`/usr/aarch64-linux-gnu` sysroot. The TLS check needs the native peer
+from the x86-64 run.
+
+```sh
+linux_arm=target/direct-aarch64
+"$shells/build.sh" "$linux_arm" "$cli" aarch64
+"$d/launch" "$d/driver" "$linux_arm" dispatch aarch64
+"$d/launch" "$d/driver" "$linux_arm" observation aarch64
+"$shells/tests/tls.sh" "$linux_arm" aarch64 "$PWD/$out/peer"
+"$d/launch" "$d/driver" "$linux_arm" linkage aarch64
+```
 
 ## Darwin ARM64
 
 Use the native builder from the Linux build above, a current Hirsel compiler
 and an arm64 macOS 26 libSystem text stub. The cross-link needs LLVM tools
-and `ld64.lld-21`.
+and `ld64.lld-21`. The build calls the driver's `darwin-link` mode
+in the output directory. Set `HIRSEL_NATIVE_TESTS` to the absolute directory
+containing `launch` and `driver` if they are outside `target/runtime-laws`.
 
 ```sh
 (cd compiler && "$cli" build hirsel-compiler -o shell-compiler)

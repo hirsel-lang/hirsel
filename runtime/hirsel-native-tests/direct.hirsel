@@ -1,0 +1,209 @@
+const DIRECT: String = "runtime/hirsel-direct-shells"
+
+const PROBES: String = "runtime/hirsel-direct-shells/tests"
+
+fn arm64(h: Host) -> bool {
+    assert(h.cli == "x86_64" || h.cli == "aarch64")
+    h.cli == "aarch64"
+}
+
+fn direct_cc(h: Host) -> String {
+    if arm64(h) {
+        "aarch64-linux-gnu-gcc"
+    } else {
+        "cc"
+    }
+}
+
+fn executable(h: Host, name: String) -> List[String] {
+    if arm64(h) {
+        ["qemu-aarch64-static", "-L", "/usr/aarch64-linux-gnu", "./\(name)"]
+    } else {
+        ["./\(name)"]
+    }
+}
+
+fn compile_probe(h: Host, name: String, flags: String) waits {
+    let d = view h.tools
+    let mut cmd: List[
+        String,
+    ] = [direct_cc(h), "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "\(PROBES)/\(name).c"]
+    if flags != "" {
+        for unit in ["capabilities", "kernel", "core", "platform"] {
+            list.push(mut cmd, "\(d)/\(unit).o")
+        }
+        list.push(mut cmd, "-Wl,\(flags)")
+    } else {
+        list.push(mut cmd, "\(d)/runtime.a")
+    }
+    if name == "resolve" {
+        list.push(mut cmd, "-ldl")
+        list.push(mut cmd, "-Wl,--wrap=dlopen")
+    }
+    append_args(mut cmd, ["-pthread", "-Wl,-z,noexecstack", "-o", "\(d)/\(name)"])
+    run(h, cmd)
+}
+
+fn direct_vectors(h: Host) waits {
+    let d = view h.tools
+    let vectors = "core/core/tests/vectors"
+    let certs = "crates/hirsel-core-rt/testdata/tls"
+    run(h, ["cp", "-R", "\(certs)/ca.pem", "\(certs)/server", clone(d)])
+    for path in lines(capture(h, ["git", "ls-files", "\(vectors)/hse1/hse1-*"])) {
+        run(h, ["cp", clone(path), clone(d)])
+    }
+    run(h, ["cp", "\(vectors)/mlkem/keygen.bin", "\(d)/mlkem.vector"])
+    let data = text(h, "\(vectors)/mldsa65/mldsa_65_sign_seed_test.json")
+    region r {
+        let doc = result.unwrap(std.json.parse(r, data))
+        let Ok(groups) = std.json.array_field(doc, "testGroups") else {
+            fail("missing test groups")
+        }
+        let Some(group) = std.json.array_get(groups, 0) else {
+            fail("missing ML-DSA group")
+        }
+        let Ok(tests) = std.json.array_field(group, "tests") else {
+            fail("missing tests")
+        }
+        let Some(row) = std.json.array_get(tests, 0) else {
+            fail("missing signature")
+        }
+        let seed = result.unwrap(std.json.text_field(group, "privateSeed"))
+        let key = result.unwrap(std.json.text_field(group, "publicKey"))
+        let sig = result.unwrap(std.json.text_field(row, "sig"))
+        put(h, "\(d)/mldsa.vector", result.unwrap(std.hex.decode_string("\(seed)\(key)\(sig)")))
+    }
+}
+
+fn direct_resolver(h: Host) waits {
+    let d = view h.tools
+    let abi =
+        "host_resolve Outcome(ctx,u64,ptr,ptr,u8,u64,u64,u64)\nnet_narrow_begin Outcome(ctx,u64,u64)\nnet_narrow_resolve Outcome(ctx,u64,ptr,u64)\nnet_narrow_end Outcome(ctx,u64,u64)\n"
+    put(h, "\(h.work)/resolver.abi", string.as_bytes(abi))
+    expect(
+        h,
+        "",
+        [(0, "<\(h.work)/resolver.abi")],
+        ["awk", "-f", "\(DIRECT)/signatures.awk", "-", "\(d)/capabilities.hirsel"],
+        0,
+    )
+    compile_probe(h, "resolver", "")
+    expect(h, "", [(1, ">\(d)/resolver.undefined")], ["nm", "-u", "\(d)/runtime.o"], 0)
+    expect(
+        h,
+        "",
+        [],
+        ["grep", "-E", "get(addrinfo|hostbyname)|res_(query|search)", "\(d)/resolver.undefined"],
+        1,
+    )
+    expect(h, d, [], executable(h, "resolver"), 0)
+}
+
+fn direct_dispatch(h: Host) waits {
+    let d = view h.tools
+    let target = if arm64(h) {
+        "linux-arm64"
+    } else {
+        "linux-x86_64"
+    }
+    run(h, ["mkdir", "-p", "\(d)/files"])
+    put(h, "\(d)/files/ping", b"ping")
+    let mut source: Bytes = []
+    for name in [
+        "abi.inc",
+        "imports.inc",
+        "crypto.inc",
+        "host.inc",
+        "shared.hirsel",
+        "host.hirsel",
+        "crypto.hirsel",
+        "hkdf.hirsel",
+        "process.hirsel",
+        "dispatch.hirsel",
+    ] {
+        list.append(mut source, load(h, "\(PROBES)/\(name)"))
+    }
+    put(h, "\(h.work)/dispatch.hirsel", source)
+    expect(
+        h,
+        d,
+        [(0, "<\(h.work)/dispatch.hirsel"), (1, ">\(d)/dispatch.o")],
+        ["./rt-build", "--runtime-build", "--emit=obj", "--target=\(target)"],
+        0,
+    )
+    expect(
+        h,
+        d,
+        [],
+        [
+            direct_cc(h),
+            "-Wl,-z,noexecstack,--defsym,main=hirsel_core_dispatch_test,-Map,dispatch.map",
+            "dispatch.o",
+            "runtime.a",
+            "-pthread",
+            "-o",
+            "dispatch",
+        ],
+        0,
+    )
+    assert(string.contains(text(h, "\(d)/dispatch.map"), "runtime.a(runtime.o)"))
+    expect(h, d, [], executable(h, "dispatch"), 0)
+    direct_vectors(h)
+    for name in ["tls_request", "tls_ticket_peer"] {
+        run(
+            h,
+            [
+                "cc",
+                "-std=c11",
+                "-O2",
+                "-Wall",
+                "-Wextra",
+                "-Werror", "\(PROBES)/\(name).c",
+                "-lssl",
+                "-lcrypto",
+                "-o", "\(d)/\(name)",
+            ],
+        )
+    }
+    for name in [
+        "tls_tickets",
+        "exchange",
+        "grants",
+        "telemetry",
+        "resource",
+        "terminal",
+        "places",
+        "directory",
+        "shared",
+        "udp",
+        "sign",
+        "agree",
+        "mlkem",
+        "argon2",
+        "hmac",
+        "cred",
+        "hse1",
+        "scram",
+        "tls_connect",
+        "tls_live",
+        "volume",
+        "resolve",
+    ] {
+        let flags = match name {
+            "tls_tickets" => "--wrap=hirsel_core_host_clock_gettime",
+            "exchange" => "--wrap=hirsel_core_host_getrandom",
+            "volume" =>
+                "--wrap=hirsel_core_host_fstatfs,--wrap=hirsel_core_host_statx,--wrap=fopen",
+            _ => "",
+        }
+        compile_probe(h, name, flags)
+        expect(h, d, [], executable(h, name), 0)
+    }
+    direct_resolver(h)
+}
+
+fn append_args(mut cmd: List[String], words: List[String]) {
+    for word in words {
+        list.push(mut cmd, clone(word))
+    }
+}
