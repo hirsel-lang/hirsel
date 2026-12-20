@@ -650,6 +650,10 @@ def _rust_test_impl(ctx):
     exes = {bin: dep[DefaultInfo].default_outputs[0] for bin, dep in binaries.items()}
     inputs = ctx.attrs.data + [exe for _, exe in sorted(exes.items())] + [ctx.attrs._test_reporter, ctx.attrs._scratch_owner,
                                                                            ctx.attrs._test_supervisor]
+    # A bin_exe can be projected from an installation. The native compiler
+    # reads its shell and standard library beside the resolved executable.
+    for _, dep in sorted(binaries.items()):
+        inputs.extend(dep[DefaultInfo].other_outputs)
     tools = {name: dep[DefaultInfo].default_outputs[0] for name, dep in ctx.attrs.native_tools.items()}
     inputs += list(tools.values())
     env = {

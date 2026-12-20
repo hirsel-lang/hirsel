@@ -53,6 +53,7 @@ import threading
 from case_progress import Case
 
 ROOT = Path(__file__).resolve().parents[2]
+BACKENDS = ('direct',)
 
 
 def spec(path):
@@ -132,7 +133,7 @@ def spec(path):
         elif key == 'core-append':
             module, rel = value.split(' ', 1)
             found['core_append'].append((module, rel))
-        elif key == 'also-release' and value in ('llvm', 'cranelift'):
+        elif key == 'also-release' and value in BACKENDS:
             found['also_release'] = value
         else:
             raise ValueError(f'{where}: unknown program line {text!r}')
@@ -704,7 +705,7 @@ def main():
     parser.add_argument('--compiler', type=Path, required=True)
     parser.add_argument('--runtime', type=Path, default=os.environ.get('HIRSEL_CORE_RT_ARCHIVE'))
     parser.add_argument('--cc', type=Path)
-    parser.add_argument('--backend', choices=['direct'], default='direct')
+    parser.add_argument('--backend', choices=BACKENDS, default='direct')
     parser.add_argument('--dev', action='store_true')
     parser.add_argument('--target')
     parser.add_argument('--emulator', type=Path)
