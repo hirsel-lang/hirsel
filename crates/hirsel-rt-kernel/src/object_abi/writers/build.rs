@@ -33,7 +33,7 @@ pub unsafe extern "C" fn hirsel_core_build_stream(
     if capacity > u64::MAX >> (64 - 8 * width) {
         return overflow();
     }
-    let previous = charge::round8(capacity);
+    let previous = charge::round8(capacity).unwrap_or(u64::MAX);
     let bytes = capacity
         .checked_add(16)
         .and_then(|n| usize::try_from(n).ok());
@@ -45,11 +45,7 @@ pub unsafe extern "C" fn hirsel_core_build_stream(
             region,
             bytes.unwrap_or(usize::MAX),
             8,
-            if too_large {
-                u64::MAX
-            } else {
-                previous.unwrap()
-            },
+            previous,
             too_large,
         )
     };
@@ -114,7 +110,9 @@ pub unsafe extern "C" fn hirsel_core_build_stream(
         return unsafe { bounds(ctx, site) };
     }
     let used = root.used;
-    let retained = charge::round8(used).expect("used within admitted capacity");
+    let Some(retained) = charge::round8(used) else {
+        return unsafe { bounds(ctx, site) };
+    };
     unsafe {
         block.cast::<[u64; 2]>().write([used, width]);
         dest.add(((result >> 16) & 255) as usize)
@@ -126,7 +124,7 @@ pub unsafe extern "C" fn hirsel_core_build_stream(
                 width,
                 block as u64,
                 entry as u64,
-                previous.unwrap(),
+                previous,
                 retained,
             ]);
         tag.write(0);

@@ -13,6 +13,7 @@ pub(super) unsafe fn read_word(base: u64, off: u64, bytes: usize) -> u64 {
             2 => u64::from(u16::from_le(ptr.cast::<u16>().read_unaligned())),
             4 => u64::from(u32::from_le(ptr.cast::<u32>().read_unaligned())),
             8 => u64::from_le(ptr.cast::<u64>().read_unaligned()),
+            #[expect(clippy::unreachable, reason = "the layout fixes tag and offset widths")]
             _ => unreachable!("invalid compact word width"),
         }
     }
@@ -114,11 +115,11 @@ pub unsafe extern "C" fn hirsel_core_sequence_offsets(
         )
     };
     let block = allocated.pointer;
-    if block.is_null() {
+    let Some(size) = size.filter(|_| !block.is_null()) else {
         unsafe { causes::record_capacity(&mut *context, allocated.capacity, site) };
         return 1;
-    }
-    let used = size.unwrap() as u64 - 16;
+    };
+    let used = size as u64 - 16;
     if plan.copy {
         unsafe {
             std::ptr::copy_nonoverlapping(

@@ -857,8 +857,7 @@ pub fn shared_memory(bytes: u64) -> io::Result<OwnedFd> {
         "/hirsel-telemetry-{}-{}",
         std::process::id(),
         NEXT.fetch_add(1, Ordering::Relaxed)
-    ))
-    .expect("no NUL");
+    ))?;
     // SAFETY: shm_open reads one NUL-terminated name.
     let raw = unsafe {
         libc::shm_open(

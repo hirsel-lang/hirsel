@@ -373,6 +373,7 @@ pub fn suspend(context: &mut Context) {
 pub fn private_residual(context: &Context) -> u64 {
     match context.step_bounds.last() {
         Some(Bound::Inline { balance, .. }) => balance.left + window_left(context),
+        #[expect(clippy::unreachable, reason = "flow items run in an inline step scope")]
         _ => unreachable!("a private flow item cannot share its account"),
     }
 }
