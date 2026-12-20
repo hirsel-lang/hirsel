@@ -429,7 +429,19 @@ def stage_native_cli(root: Path = ROOT) -> Path | None:
         except Refused:
             hirsel = None
         if hirsel is not None:
-            stage_hirsel(dest, root=root, refresh_units=False, tasks_shell=shell)
+            try:
+                stage_hirsel(dest, root=root, refresh_units=False, tasks_shell=shell)
+            except Refused as exc:
+                # A cached tasks-shell from an older bootstrap seed can lag a HEAD export bump;
+                # drop it and restage without a stale shell, while keeping explicit env shells strict.
+                if (
+                    shell is None
+                    or os.environ.get("HIRSEL_TARGET_SHELL_X86_64")
+                    or "invalid --tasks-shell: standalone.read_shell refused" not in str(exc)
+                ):
+                    raise
+                (dest / "toolchain/tasks-shell").unlink(missing_ok=True)
+                stage_hirsel(dest, root=root, refresh_units=False, tasks_shell=None)
             return dest
     if not dest.exists():
         return None

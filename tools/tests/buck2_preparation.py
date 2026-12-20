@@ -330,6 +330,44 @@ class Preparation(unittest.TestCase):
                 with self.subTest(staged=staged), self.assertRaisesRegex(cache.Refused, 'staged Tasks shell'):
                     cache.stage_native_cli(root)
 
+    def test_native_cli_drops_stale_cached_tasks_shell_but_rejects_explicit_env_shell(self):
+        import prepare
+        from tools.compiler_cycle import cache
+
+        root = self.directory()
+        for rel in ('tools/self-hosting/prepared_cli.hirsel', 'core/std/hirsel.hcfg'):
+            generated.write(root / rel, 'source')
+        dest = cache.native_cli_dir(root)
+        generated.write(dest / 'toolchain/tasks-shell', 'old-sim177')
+        generated.write(dest / 'record.json', json.dumps(dict(tasks_shell_digest=hashlib.sha256(b'old-sim177').hexdigest())))
+        seen = []
+
+        def stage(command, **kwargs):
+            seen.append('--tasks-shell' in command)
+            if '--tasks-shell' in command:
+                return prepare.subprocess.CompletedProcess(
+                    command, 1, '', 'hirsel self-host: invalid --tasks-shell: standalone.read_shell refused\n')
+            return prepare.subprocess.CompletedProcess(command, 0, '{}')
+
+        with patch.dict(os.environ, {}, clear=True), \
+                patch.object(cache.sys, 'platform', 'linux'), \
+                patch.object(cache.platform, 'machine', return_value='x86_64'), \
+                patch.object(cache, 'find_hirsel_seed', return_value=root / 'hirsel'), \
+                patch.object(cache.subprocess, 'run', side_effect=stage):
+            self.assertEqual(cache.stage_native_cli(root), dest)
+            self.assertEqual(seen, [True, False])
+            self.assertFalse((dest / 'toolchain/tasks-shell').exists())
+
+        explicit = self.directory() / 'hirsel-target-shell'
+        explicit.write_bytes(b'old-sim177')
+        with patch.dict(os.environ, {'HIRSEL_TARGET_SHELL_X86_64': str(explicit)}), \
+                patch.object(cache.sys, 'platform', 'linux'), \
+                patch.object(cache.platform, 'machine', return_value='x86_64'), \
+                patch.object(cache, 'find_hirsel_seed', return_value=root / 'hirsel'), \
+                patch.object(cache.subprocess, 'run', side_effect=stage):
+            with self.assertRaisesRegex(cache.Refused, 'standalone.read_shell refused'):
+                cache.stage_native_cli(root)
+
     def test_sim_stage_uses_the_linux_shell_for_the_native_cli(self):
         import prepare
         from tools.compiler_cycle import cache
