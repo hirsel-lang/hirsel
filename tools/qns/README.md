@@ -5,13 +5,27 @@
 - the HQ endpoint, `tools/qns/endpoint.hirsel` on pinned `h3`, `quic` and `bitpack` sources;
 - the live Edge Front HTTP/3 endpoint, `core/programs/wire/qns_h3.hirsel`.
 
-The gate has three modes:
+The gate has four modes:
 
 - `loopback` builds both endpoints and runs the seven cases over loopback UDP: handshake,
   transfer, multiplexing, retry, resumption, zerortt and http3.
 - `image` runs loopback, then builds the full server image from `Dockerfile`.
 - `h3-image` builds only the HTTP/3 image. `tools/tests/qns_external.py` runs that image against
   the pinned quinn and quiche clients.
+- `h3spec` builds the HTTP/3 endpoint and runs h3spec 0.1.15 against it.
+
+## How h3spec passes
+
+h3spec's own summary line is the oracle for its case lines: the gate refuses output whose counts
+disagree with it. A run passes only when all of these hold:
+
+- an unknown-CA control run fails with `TLSUnknownCa` before ALPN, so h3spec checks the chain;
+- all 86 cases execute and none is pending;
+- the only failure is the over-long-frame case, which upstream h3spec gets wrong, and it must
+  show the close the endpoint actually sends;
+- every case negotiates `h3` against the endpoint's own port;
+- a case with no logged connection evidence runs again alone, up to five times, until a run
+  shows it with the same result.
 
 ## How a case passes
 
@@ -37,6 +51,7 @@ The gate spawns these external programs through an Exec policy, one profile each
 | `endpoint` | `/usr/bin/env` | runs only the two endpoint paths the gate builds |
 | `identity` | the Go oracle `tools/tests/_support/identity.go` | `cert-ed25519` only |
 | `docker` | docker | `build` only |
+| `h3spec` | h3spec 0.1.15 | `--debug` first; CA paths come from the gate |
 
 The CLI writes build outputs only beneath its working directory, so the work directory must lie
 inside the checkout. Use `target/qns/work`, which is ignored by git.

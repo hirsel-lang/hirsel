@@ -1,0 +1,438 @@
+// h3spec against the Edge Front's HTTP/3 path: qns_h3 in `server-h3spec` mode,
+// live runner.serve_edge_h3 on 127.0.0.1 for `localhost`, with a fleet ticket
+// key so 0-RTT cases run. h3spec (kazu-yamamoto/h3spec 0.1.15) is the oracle:
+// every case names the RFC 9000/9001/9114/9204 error the server must send, and
+// h3spec trusts only the fixture's own certificate, so no case runs unverified.
+//
+// Every case must execute and pass, except the exact upstream h3spec bugs in
+// upstream(), which must fail with their named wire close.
+
+// h3spec 0.1.15: 44 QUIC server cases and 42 HTTP/3 server cases.
+const H3SPEC_CASES: u64 = 86
+
+// A positive case reused for the negative trust control: with the fixture CA
+// absent it must fail with TLSUnknownCa and negotiate no ALPN.
+const CA_NEGATIVE_CONTROL: String = "HTTP/3 servers/MUST accept TE with trailers [HTTP/3 4.2]"
+
+// h3spec's client logs a connection's ALPN and addresses only when its TLS
+// handshake callback ends (quic Network/QUIC/Handshake.hs `done`), after 1-RTT
+// is ready and the case has begun sending. A server that closes at once with
+// the case's error can end the connection before that log, most often on a
+// loaded host: the case still ran, but its trace has no block. Such a case runs
+// again alone against a fresh fixture, up to EVIDENCE_RUNS times, until a run
+// shows the block; that run must give the same result and the same evidence.
+const EVIDENCE_RUNS: u64 = 5
+
+const PASSED: String = "✔"
+
+const FAILED: String = "✘"
+
+const PENDING: String = "‐"
+
+/// Upstream h3spec 0.1.15 bugs (tag v0.1.15 = 03533f5e, HTTP3Error.hs unchanged
+/// to 45444f7), each with the wire close the Front must send instead.
+///
+/// "MUST NOT buffer an over-long frame on a control stream" (HTTP3Error.hs:293-298,
+/// frame built by overLongFrame at :708-709) sends a GOAWAY whose length field is
+/// 2^30 after SETTINGS and accepts only H3_EXCESSIVE_LOAD. The Front refuses the
+/// oversized GOAWAY with H3_FRAME_ERROR (0x106 = 262): RFC 9114 §7.1 says a frame
+/// payload with bytes beyond its fields "MUST be treated as a connection error of
+/// type H3_FRAME_ERROR", and §10.5 makes H3_EXCESSIVE_LOAD a MAY.
+fn upstream() -> List[(String, String)] {
+    [
+        (
+            "HTTP/3 servers/MUST NOT buffer an over-long frame on a control stream [HTTP/3 7.1]",
+            "ApplicationProtocolErrorIsReceived (ApplicationProtocolError 262)",
+        ),
+    ]
+}
+
+/// One executed h3spec case: `<group>/<name>`, its mark and its debug lines.
+type Case {
+    name: String,
+    mark: String,
+    trace: List[String]
+}
+
+fn decimal(text: String) -> Option[u64] {
+    if string.byte_len(text) == 0 {
+        return None
+    }
+    let mut n = 0u64
+    for b in string.as_bytes(text) {
+        if b < 48u8 || b > 57u8 {
+            return None
+        }
+        n = n * 10 + int.widen(b - 48u8)
+    }
+    Some(n)
+}
+
+/// `count word` or `count words`, e.g. `1 failure` / `3 failures`.
+fn counted(part: String, word: String) -> Option[u64] {
+    let Some((n, w)) = std.string.split_once(part, " ") else {
+        return None
+    }
+    if w != word && w != "\(word)s" {
+        return None
+    }
+    decimal(string.from(n))
+}
+
+/// h3spec's closing `N examples, M failures[, P pending]` line.
+fn summary_line(line: String) -> Option[(u64, u64, u64)] {
+    let Some((first, rest)) = std.string.split_once(line, ", ") else {
+        return None
+    }
+    let examples = counted(string.from(first), "example")?
+    let (failures, pending) = match std.string.split_once(rest, ", ") {
+        Some((f, p)) => {
+            let Some(n) = std.string.strip_suffix(p, " pending") else {
+                return None
+            }
+            (counted(string.from(f), "failure")?, decimal(string.from(n))?)
+        },
+        None => (counted(string.from(rest), "failure")?, 0u64),
+    }
+    Some((examples, failures, pending))
+}
+
+/// `  NAME [MARK]` with NAME starting at column 2.
+fn case_line(line: String) -> Option[(String, String)] {
+    let Some(rest) = std.string.strip_prefix(line, "  ") else {
+        return None
+    }
+    if std.string.starts_with(rest, " ") {
+        return None
+    }
+    for mark in [PASSED, FAILED, PENDING] {
+        if let Some(name) = std.string.strip_suffix(rest, " [\(mark)]") {
+            if string.byte_len(name) > 0 {
+                return Some((string.from(name), clone(mark)))
+            }
+        }
+    }
+    None
+}
+
+fn find_case(cases: List[Case], name: String) -> Option[u64] {
+    for i in 0u64 .. list.len(cases) {
+        if cases[i].name == name {
+            return Some(i)
+        }
+    }
+    None
+}
+
+fn marked(cases: List[Case], mark: String) -> List[String] {
+    let mut out: List[String] = list.new()
+    for c in cases {
+        if c.mark == mark {
+            list.push(mut out, clone(c.name))
+        }
+    }
+    out
+}
+
+/// Each case with its debug lines, checked against h3spec's own summary line.
+fn parse(stdout: String) -> Result[List[Case], String] {
+    let mut cases: List[Case] = list.new()
+    let mut group = ""
+    let mut trace: List[String] = list.new()
+    let mut summary: Option[(u64, u64, u64)] = None
+    for line in lines(stdout) {
+        if line == "QUIC servers" || line == "HTTP/3 servers" {
+            group = string.from(line)
+            list.clear(mut trace)
+            continue
+        }
+        if line == "Failures:" || std.string.starts_with(line, "Finished in ") {
+            group = ""
+            list.clear(mut trace)
+            continue
+        }
+        if let Some(s) = summary_line(string.from(std.string.trim(line))) {
+            summary = Some(s)
+            continue
+        }
+        if group == "" {
+            continue
+        }
+        match case_line(line) {
+            Some((name, mark)) => {
+                let full = "\(group)/\(name)"
+                if let Some(_) = find_case(cases, full) {
+                    return Error("duplicate h3spec case result: \(full)")
+                }
+                list.push(mut cases, Case(name: full, mark: mark, trace: take trace))
+                trace = list.new()
+            },
+            None => list.push(mut trace, string.from(line)),
+        }
+    }
+    let Some((examples, failures, pending)) = summary else {
+        return Error("missing h3spec summary line")
+    }
+    let parsed = (list.len(cases), list.len(marked(cases, FAILED)), list.len(marked(cases, PENDING)))
+    if parsed != (examples, failures, pending) {
+        return Error("stdout parse mismatch: summary \(examples)/\(failures)/\(pending), parsed \(parsed.0)/\(parsed.1)/\(parsed.2)")
+    }
+    Ok(cases)
+}
+
+fn prefixed(trace: List[String], prefix: String) -> List[String] {
+    let mut out: List[String] = list.new()
+    for line in trace {
+        if let Some(v) = std.string.strip_prefix(line, prefix) {
+            list.push(mut out, string.from(v))
+        }
+    }
+    out
+}
+
+fn any_contains(trace: List[String], snippet: String) -> bool {
+    for line in trace {
+        if std.string.contains(line, snippet) {
+            return true
+        }
+    }
+    false
+}
+
+/// Violations of `c` negotiating ALPN `h3` against 127.0.0.1:PORT.
+fn connection_evidence(c: Case, port: String) -> List[String] {
+    let mut errors: List[String] = list.new()
+    let alpns = prefixed(c.trace, "ALPN: ")
+    if alpns != ["h3"] {
+        list.push(mut errors, "\(c.name): expected ALPN [h3], got [\(joined(alpns, ", "))]")
+    }
+    let addrs = prefixed(c.trace, "Remote SockAddr: ")
+    if addrs != ["127.0.0.1:\(port)"] {
+        list.push(mut errors, "\(c.name): expected Remote SockAddr [127.0.0.1:\(port)], got [\(joined(addrs, ", "))]")
+    }
+    errors
+}
+
+fn is_h3(name: String) -> bool {
+    std.string.starts_with(name, "HTTP/3 servers/")
+}
+
+/// HTTP/3 cases whose trace has no connection block at all (see EVIDENCE_RUNS).
+fn unlogged(cases: List[Case]) -> List[String] {
+    let mut out: List[String] = list.new()
+    for c in cases {
+        if is_h3(c.name) && list.is_empty(prefixed(c.trace, "ALPN: ")) && list.is_empty(prefixed(c.trace, "Remote SockAddr: ")) {
+            list.push(mut out, clone(c.name))
+        }
+    }
+    out
+}
+
+fn required_close(name: String) -> Option[String] {
+    for (case, close) in upstream() {
+        if case == name {
+            return Some(clone(close))
+        }
+    }
+    None
+}
+
+/// Violations of the exact contract: all H3SPEC_CASES executed, none pending,
+/// the failures exactly upstream() with their wire close, and every HTTP/3 case
+/// outside `rerun` negotiating `h3` against the fixture.
+fn evaluate(cases: List[Case], port: String, rerun: List[String]) -> List[String] {
+    let mut errors: List[String] = list.new()
+    if list.len(cases) != H3SPEC_CASES {
+        list.push(mut errors, "executed \(list.len(cases)) cases, expected \(H3SPEC_CASES)")
+    }
+    let pending = marked(cases, PENDING)
+    if !list.is_empty(pending) {
+        list.push(mut errors, "pending (\(list.len(pending))): \(joined(pending, ", "))")
+    }
+    for name in marked(cases, FAILED) {
+        if let None = required_close(name) {
+            list.push(mut errors, "unexpected failure: \(name)")
+        }
+    }
+    for (name, close) in upstream() {
+        match find_case(cases, name) {
+            Some(i) => {
+                if cases[i].mark != FAILED {
+                    list.push(mut errors, "expected upstream failure passed: \(name)")
+                } else if !any_contains(cases[i].trace, close) {
+                    list.push(mut errors, "\(name): missing required close evidence \(close)")
+                }
+            },
+            None => list.push(mut errors, "expected upstream failure did not run: \(name)"),
+        }
+    }
+    for c in cases {
+        if is_h3(c.name) && !list.contains(rerun, c.name) {
+            for e in connection_evidence(c, port) {
+                list.push(mut errors, clone(e))
+            }
+        }
+    }
+    errors
+}
+
+/// The fixture certificate as PEM: the only trust anchor h3spec gets.
+fn pem(der: Bytes) -> String {
+    let mut b64 = string.new()
+    std.base64.encode(mut b64, der)
+    let mut out = "-----BEGIN CERTIFICATE-----\n"
+    let n = string.byte_len(b64)
+    let mut at = 0u64
+    while at < n {
+        let end = if n - at > 64 {
+            at + 64
+        } else {
+            n
+        }
+        string.push(mut out, string.slice(b64, at, end))
+        string.push(mut out, "\n")
+        at = end
+    }
+    string.push(mut out, "-----END CERTIFICATE-----\n")
+    out
+}
+
+/// h3spec against the running server, trusting only `ca` (beneath the work directory).
+fn h3spec(g: Gate, mut s: Server, selection: List[String], ca: String) -> Ran waits {
+    let mut argv: List[String] = ["--debug"]
+    for w in selection {
+        list.push(mut argv, clone(w))
+    }
+    list.push(mut argv, "localhost")
+    list.push(mut argv, clone(s.port))
+    let env: List[(String, Bytes)] = [
+        ("SSL_CERT_FILE", string.into_bytes("\(g.dir)/\(ca)")),
+        ("SSL_CERT_DIR", string.into_bytes("\(g.dir)/no-roots")),
+        ("SYSTEM_CERTIFICATE_PATH", string.into_bytes("\(g.dir)/no-roots")),
+    ]
+    run_beside_env(g, "h3spec", argv, env, "work", "", 600, mut s.child)
+}
+
+fn server_args(g: Gate) -> List[String] {
+    ["\(g.dir)/bin/endpoint-h3-local", "server-h3spec", "1"]
+}
+
+/// Runs `name` alone against fresh servers until a run logs its connection
+/// block; violations of that run's result and evidence.
+fn rerun_evidence(g: Gate, name: String, mark: String) -> List[String] waits {
+    for _ in 0u64 .. EVIDENCE_RUNS {
+        let mut s = match serve(g, server_args(g), 120) {
+            Ok(take s) => take s,
+            Error(m) => return ["\(name): evidence run: \(m)"],
+        }
+        let r = h3spec(g, mut s, ["-m", "/\(name)/"], "ca.pem")
+        let port = clone(s.port)
+        let _ = stop(g, take s)
+        let cases = match parse(r.out) {
+            Ok(c) => c,
+            Error(m) => return ["\(name): evidence run: \(m)"],
+        }
+        if list.len(cases) != 1 || cases[0].name != name || cases[0].mark != mark {
+            return ["\(name): evidence run gave \(joined(marked(cases, PASSED), ", ")) passed, \(joined(marked(cases, FAILED), ", ")) failed; the full run \(mark)"]
+        }
+        if !list.is_empty(unlogged(cases)) {
+            continue
+        }
+        let mut errors = connection_evidence(cases[0], port)
+        if let Some(close) = required_close(name) {
+            if !any_contains(cases[0].trace, close) {
+                list.push(mut errors, "\(name): evidence run missing required close evidence \(close)")
+            }
+        }
+        return errors
+    }
+    ["\(name): no connection block in the full run or \(EVIDENCE_RUNS) runs alone"]
+}
+
+/// The negative trust control's violations: with no CA, h3spec must refuse the
+/// server (TLSUnknownCa) before any ALPN.
+fn negative_control(r: Ran) -> List[String] {
+    let mut errors: List[String] = list.new()
+    let combined = "\(r.out)\n\(r.err)"
+    let ok = match parse(r.out) {
+        Ok(cases) => list.len(cases) == 1 && cases[0].name == CA_NEGATIVE_CONTROL && cases[0].mark == FAILED,
+        Error(_) => false,
+    }
+    if r.code == Some(0u8) || !ok {
+        list.push(mut errors, "negative CA control did not fail as expected")
+    }
+    if !std.string.contains(combined, "TLSUnknownCa") {
+        list.push(mut errors, "negative CA control missing TLSUnknownCa diagnostic")
+    }
+    if !list.is_empty(prefixed(lines(combined), "ALPN: ")) {
+        list.push(mut errors, "negative CA control unexpectedly negotiated ALPN")
+    }
+    errors
+}
+
+fn fail(g: Gate, report: String, errors: List[String]) -> u8 waits {
+    say(g, tail(report, 6000))
+    for e in errors {
+        say(g, "H3SPEC GATE DIFF: \(e)")
+    }
+    say(g, "H3SPEC GATE: FAILED")
+    1
+}
+
+/// The h3spec mode: 0 on the exact contract, 1 otherwise.
+fn h3spec_gate(g: Gate, rnd: Random) -> u8 waits {
+    for d in ["www", "downloads", "no-roots"] {
+        let _ = std.dir.create_dir_all(g.work, d)
+    }
+    if let Error(m) = identity(g, rnd) {
+        return fail(g, m, ["identity failed"])
+    }
+    let mut der: Bytes = list.new()
+    if let Error(_) = std.file.read(g.work, mut der, "hq/cert-0.der") {
+        return fail(g, "", ["no fixture certificate"])
+    }
+    let wrote = std.file.write(g.work, "ca.pem", string.into_bytes(pem(der)))
+    let empty = std.file.write(g.work, "empty-ca.pem", list.new())
+    if let (Ok(_), Ok(_)) = (wrote, empty) {
+    } else {
+        return fail(g, "", ["cannot write the trust files"])
+    }
+    let _ = std.dir.create_dir_all(g.work, "bin")
+    if let Error(m) = build(g, h3_endpoint(g, "endpoint-h3-local", false), "bin/endpoint-h3-local") {
+        return fail(g, m, ["endpoint build failed"])
+    }
+    let mut s = match serve(g, server_args(g), 120) {
+        Ok(take s) => take s,
+        Error(m) => return fail(g, m, ["server did not start"]),
+    }
+    let control = h3spec(g, mut s, ["-m", "/\(CA_NEGATIVE_CONTROL)/"], "empty-ca.pem")
+    let ca_errors = negative_control(control)
+    if !list.is_empty(ca_errors) {
+        let _ = stop(g, take s)
+        return fail(g, "\(control.out)\(control.err)", ca_errors)
+    }
+    let full = h3spec(g, mut s, list.new(), "ca.pem")
+    let port = clone(s.port)
+    let _ = stop(g, take s)
+    let cases = match parse(full.out) {
+        Ok(c) => c,
+        Error(m) => return fail(g, "\(full.out)\(full.err)", [m]),
+    }
+    let rerun = unlogged(cases)
+    let mut errors = evaluate(cases, port, rerun)
+    for name in rerun {
+        let Some(i) = find_case(cases, name) else {
+            continue
+        }
+        for e in rerun_evidence(g, name, cases[i].mark) {
+            list.push(mut errors, clone(e))
+        }
+    }
+    say(g, tail(full.out, 6000))
+    say(g, "H3SPEC GATE: \(list.len(cases)) executed, \(list.len(marked(cases, PASSED))) passed (expected upstream h3spec 0.1.15 failures: \(list.len(upstream())); negative CA control: TLSUnknownCa; connection evidence from runs alone: \(list.len(rerun)))")
+    if !list.is_empty(errors) {
+        return fail(g, full.err, errors)
+    }
+    say(g, "H3SPEC GATE: PASS")
+    0
+}
