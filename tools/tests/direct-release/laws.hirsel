@@ -1,11 +1,12 @@
-// Start with an empty target/release-laws and project directories cached, plain, left, right.
+// Start with an empty target/release-laws and project directories cached, plain, left, right,
+// inputs and deps. Copy the candidate toolchain/shell to inputs/shell.
 // kit.hdata pins hirsel for lock and build, with a separate empty HIRSEL_CACHE_DIR
 // per compiler profile. shared.path contains the absolute path of shared/code
 // under the shared profile's cache. The run profile pins /usr/bin/env with
-// [Lit("--"), Lit("./image")] in the project directories only.
+// [Lit("--"), Lit("./image")] or [Lit("--"), Lit("./other")] there only.
 // hirsel test tools/tests/direct-release --affected --since no-such-baseline \
 //   --filter release_ --no-cache -j 1 --test-timeout 300 --grant Fs \
-//   --grant 'Exec=target/release-laws/kit.hdata hirsel,clean,edited,shared,fresh_edit,fresh_b,run'
+//   --grant 'Exec=target/release-laws/kit.hdata hirsel,clean,edited,shared,fresh_edit,fresh_b,fresh_dep,run'
 
 const MANIFEST: String =
     "pkg_v1.Package(name: \"local/release_example\", version: \"1.0.0\", min_hirsel: \"0.6.0\", charge: ChargeV1, sources: [(\"main.hirsel\", \"main\")], dependencies: [(\"std\", Toolchain(package: \"std\", major: 1, authority: []))])\n"
@@ -32,23 +33,26 @@ fn release_code_store_reuses_members_across_rebuild_and_edit(
     let d = project(x, root, "cached")?
     let cold = build(x, d, "cached", "hirsel", "code", 11, "cold")?
     assert(cold.compiled >= 7 && cold.reused == 0)
-    let mut files: List[std.dir.Entry] = []
-    let path = "code/direct/packs/g0"
-    std.dir.list(d, mut files, Some(clone(path))) ?=> |_| "missing code store"
-    let mut populated = false
-    for f in files {
-        if string.ends_with(f.name, ".hpack") {
-            let mut data: Bytes = []
-            std.file.read(d, mut data, "\(path)/\(f.name)") ?=> |_| "missing member pack"
-            if !list.is_empty(data) {
-                populated = true
-            }
-        }
-    }
-    assert(populated)
-    // Switch the default cache so only the explicit code store can supply hits.
-    let warm = build(x, d, "cached", "clean", "code", 11, "warm")?
-    warm_hit(warm, cold)
+    let pack = checkpoint(d)?
+    let before = host.stat(d, clone(pack)) ?=> |_| "cannot stat checkpoint"
+    let hit = build(x, d, "cached", "hirsel", "code", 11, "hit")?
+    warm_hit(hit, cold)
+    let after = host.stat(d, clone(pack)) ?=> |_| "missing checkpoint"
+    assert(before.inode == after.inode && before.modified_ns == after.modified_ns)
+    assert(checkpoint(d)? == pack)
+    // The new request store still needs source and object publication.
+    let warm = configured(
+        x,
+        d,
+        "cached",
+        "clean",
+        "code",
+        11,
+        "warm",
+        "image",
+        [b"--report-frames"],
+    )?
+    all_members(warm, cold)
     source(d, 22, "ordinary")?
     let edit = build(x, d, "cached", "hirsel", "code", 22, "edit")?
     assert(edit.compiled > 0 && edit.reused * 4 >= cold.compiled * 3 && edit.bytes != cold.bytes)
@@ -73,12 +77,16 @@ fn release_default_cache_matches_clean_images(root: Dir, x: Exec) -> Result[(), 
 }
 
 fn matches_clean(actual: Image, clean: Image) {
-    assert(clean.reused == 0 && clean.compiled >= 7)
+    assert(!actual.artifact_hit && clean.reused == 0 && clean.compiled >= 7)
     assert(actual.compiled + actual.reused == clean.compiled)
     assert(actual.rechecked == clean.rechecked && actual.bytes == clean.bytes)
 }
 
 fn warm_hit(actual: Image, clean: Image) {
+    assert(actual.artifact_hit && !clean.artifact_hit && actual.bytes == clean.bytes)
+}
+
+fn all_members(actual: Image, clean: Image) {
     matches_clean(actual, clean)
     assert(actual.compiled == 0 && actual.reused == clean.compiled)
 }
@@ -129,5 +137,151 @@ fn release_shared_store_tracks_divergent_roots(root: Dir, x: Exec) -> Result[(),
     source(right, 11, "ordinary")?
     let restored = build(x, right, "right", "shared", store, 11, "restored")?
     warm_hit(restored, clean_a)
+    Ok(())
+}
+
+fn checkpoint(d: Dir) -> Result[String, String] waits {
+    let path = "code/direct/packs/g0"
+    let mut files: List[std.dir.Entry] = []
+    std.dir.list(d, mut files, Some(clone(path))) ?=> |_| "missing code store"
+    assert(list.len(files) == 1 && string.ends_with(files[0].name, ".hpack"))
+    Ok("\(path)/\(files[0].name)")
+}
+
+fn refuses(x: Exec, d: Dir, extra: List[Bytes], code: u8, why: String) -> Result[(), String] waits {
+    clear_image(d, "image")?
+    let reply = invoke(x, "hirsel", "inputs", arguments(".", "code", "image", extra), code)?
+    if !string.contains(reply, why) {
+        fail("expected \(why): \(reply)")
+    }
+    let Error(NotFound) = host.stat(d, "image") else {
+        fail("refusal published an executable")
+    }
+    Ok(())
+}
+
+@test
+fn release_artifact_binds_inputs_and_rejects_corruption(
+    root: Dir,
+    x: Exec,
+) -> Result[(), String] waits {
+    let d = project(x, root, "inputs")?
+    let first = build(x, d, "inputs", "hirsel", "code", 11, "first")?
+    let pack = checkpoint(d)?
+    let mut raw: Bytes = []
+    std.file.read(d, mut raw, clone(pack)) ?=> |_| "cannot read checkpoint"
+    let mid = list.len(raw) / 2
+    raw[mid] = raw[mid] ^ 1u8
+    std.file.write(d, clone(pack), raw) ?=> |_| "cannot alter checkpoint"
+    let repaired = build(x, d, "inputs", "hirsel", "code", 11, "repaired")?
+    matches_clean(first, repaired)
+    refuses(x, d, [b"--grant", b"Stdout", b"--grant", b"Stdout"], 1, "duplicate program grant")?
+    refuses(x, d, [b"--set", b"build.native.instance_limit=1"], 1, "build.native.instance_limit")?
+    let recovered = build(x, d, "inputs", "hirsel", "code", 11, "recovered")?
+    warm_hit(recovered, first)
+    let moved = configured(x, d, "inputs", "hirsel", "code", 11, "moved", "other", [])?
+    all_members(moved, first)
+    let changed = configured(
+        x,
+        d,
+        "inputs",
+        "hirsel",
+        "code",
+        11,
+        "limit",
+        "other",
+        [b"--set", b"build.native.instance_limit=128"],
+    )?
+    all_members(changed, first)
+    let explicit = configured(
+        x,
+        d,
+        "inputs",
+        "hirsel",
+        "code",
+        11,
+        "explicit",
+        "image",
+        [b"--runtime", b"shell"],
+    )?
+    matches_clean(explicit, first)
+    std.file.write(d, "shell", b"invalid") ?=> |_| "cannot replace test runtime"
+    refuses(x, d, [b"--runtime", b"shell"], 2, "target shell")?
+    std.file.write(d, "code/direct.key", b"invalid") ?=> |_| "cannot replace test key"
+    refuses(x, d, [], 1, "32-byte regular file")?
+    let mut key: Bytes = []
+    std.file.read(d, mut key, "code/direct.key") ?=> |_| "missing invalid key"
+    assert(key == b"invalid")
+    Ok(())
+}
+
+fn dependency(d: Dir, value: u8) -> Result[(), String] waits {
+    let text = "pub fn adjust(n: u8) -> u8 { n + \(value)u8 }\n"
+    std.file.write(d, "lib/lib.hirsel", string.as_bytes(text)) ?=> |_| "cannot write dependency"
+    Ok(())
+}
+
+@test
+fn release_artifact_tracks_path_dependency_edits(root: Dir, x: Exec) -> Result[(), String] waits {
+    let d = host.open_dir(root, "deps") ?=> |_| "missing deps directory"
+    host.mkdir(d, "app") ?=> |_| "cannot create app"
+    host.mkdir(d, "lib") ?=> |_| "cannot create dependency"
+    let lib =
+        "pkg_v1.Package(name: \"local/lib\", version: \"1.0.0\", min_hirsel: \"0.6.0\", charge: ChargeV1, sources: [(\"lib.hirsel\", \"lib\")], dependencies: [])\n"
+    let app =
+        "pkg_v1.Package(name: \"local/with_dep\", version: \"1.0.0\", min_hirsel: \"0.6.0\", charge: ChargeV1, sources: [(\"main.hirsel\", \"main\")], dependencies: [(\"lib\", Path(package: \"local/lib\", major: 1, path: \"../lib\", authority: []))])\n"
+    std.file.write(d, "lib/hirsel.hdata", string.as_bytes(lib)) ?=> |_| "cannot write library"
+    std.file.write(d, "hirsel.hdata", b"pkg_v1.Workspace(members: [\"lib\", \"app\"])\n")
+        ?=> |_| "cannot write workspace"
+    std.file.write(d, "app/hirsel.hdata", string.as_bytes(app)) ?=> |_| "cannot write package"
+    let main =
+        "fn one() -> u8 { 1u8 }\nfn two() -> u8 { one() + 1u8 }\nfn three() -> u8 { two() + 1u8 }\nfn four() -> u8 { three() + 1u8 }\nfn five() -> u8 { four() + 1u8 }\npub fn main() -> Result[(), Exit] { Error(Exit(status: lib.adjust(five()))) }\n"
+    std.file.write(d, "app/main.hirsel", string.as_bytes(main)) ?=> |_| "cannot write entry"
+    dependency(d, 6)?
+    let _ = invoke(x, "hirsel", "deps", [b"lock"], 0)?
+    let first = build_member(
+        x,
+        d,
+        "deps",
+        "hirsel",
+        11,
+        "first",
+        "image",
+        arguments("app", "code", "image", []),
+    )?
+    let warm = build_member(
+        x,
+        d,
+        "deps",
+        "hirsel",
+        11,
+        "warm",
+        "image",
+        arguments("app", "code", "image", []),
+    )?
+    warm_hit(warm, first)
+    dependency(d, 17)?
+    let edit = build_member(
+        x,
+        d,
+        "deps",
+        "hirsel",
+        22,
+        "edit",
+        "image",
+        arguments("app", "code", "image", []),
+    )?
+    assert(edit.compiled > 0 && edit.reused > 0 && edit.bytes != first.bytes)
+    let clean = build_member(
+        x,
+        d,
+        "deps",
+        "fresh_dep",
+        22,
+        "clean",
+        "image",
+        arguments("app", "", "image", []),
+    )?
+    matches_clean(edit, clean)
     Ok(())
 }
