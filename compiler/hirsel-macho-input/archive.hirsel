@@ -68,3 +68,246 @@ pub fn archive(raw: Bytes) -> Result[File, String] {
     }
     Ok(take file)
 }
+
+// Darwin ar uses extended member names. Both the name and the object include
+// padding in ar_size. Ranlib indexes point at the header, never the object.
+pub type Member {
+    name: String,
+    object: Bytes,
+}
+
+pub fn members(raw: Bytes) -> Result[List[Member], String] {
+    if !fits(raw, 0, 8) || list.slice(raw, 0, 8) != b"!<arch>\n" {
+        return Error("expected Darwin archive")
+    }
+    let mut at = 8u64
+    let mut out: List[Member] = []
+    while at < list.len(raw) {
+        let end = member_end(raw, at)?
+        let first = at + 60
+        if list.slice(raw, at, at + 3) != b"#1/" {
+            return Error("expected extended Darwin member name")
+        }
+        let mut stop = at + 16
+        while stop > at + 3 && raw[stop - 1] == 32 {
+            stop -= 1
+        }
+        let n = int.parse_decimal_span(raw, at + 3, stop, end - first)
+            ?=> |_| "invalid Darwin member name length"
+        let last = name_end(raw, first, first + n)
+        let name = string.from_utf8(clone(list.slice(raw, first, last)))
+            ?=> |_| "invalid Darwin member name"
+        if string.is_empty(name) {
+            return Error("empty Darwin member name")
+        }
+        if at != 8 || (name != "__.SYMDEF" && name != "__.SYMDEF SORTED") {
+            list.push(
+                mut out,
+                Member(name: take name, object: clone(list.slice(raw, first + n, end))),
+            )
+        }
+        at = end + end % 2
+    }
+    if at != list.len(raw) || list.is_empty(out) {
+        return Error("incomplete Darwin archive")
+    }
+    Ok(take out)
+}
+
+fn padded(n: u64) -> u64 {
+    (n + 7) / 8 * 8
+}
+
+fn ar_header(mut out: Bytes, name: String, size: u64) {
+    let n = padded(60 + string.byte_len(name)) - 60
+    let tag = "#1/\(n)"
+    list.append(mut out, string.as_bytes(tag))
+    list.fill(mut out, 16 - string.byte_len(tag), 32)
+    list.append(mut out, b"0           0     0     644     ")
+    let decimal = "\(size + n)"
+    list.append(mut out, string.as_bytes(decimal))
+    list.fill(mut out, 10 - string.byte_len(decimal), 32)
+    list.append(mut out, b"\x60\n")
+    list.append(mut out, string.as_bytes(name))
+    list.fill(mut out, n - string.byte_len(name), 0)
+}
+
+fn ar_word(mut out: Bytes, n: u64) {
+    list.put_word_le(mut out, int.narrow::[u64, u32](n))
+}
+
+// Keep member order independent of the byte-sorted symbol index.
+pub fn bsd_archive(objects: List[Member]) -> Result[Bytes, String] {
+    if list.is_empty(objects) {
+        return Error("missing archive members")
+    }
+    let mut rows: List[(Bytes, u64)] = []
+    let mut size = 0u64
+    let mut names = 0u64
+    for m in objects {
+        let n = string.byte_len(m.name)
+        if n == 0
+            || n > 255
+            || option.is_some(string.find(m.name, 0, "\0"))
+            || string.starts_with(m.name, "__.SYMDEF") {
+            return Error("invalid archive member name")
+        }
+        let file = parse(m.object)?
+        if file.kind != 1 || file.cpu != 0x100000c {
+            return Error("expected Mach-O arm64 object")
+        }
+        for s in file.symbols {
+            if defines(s) {
+                names += list.len(s.name) + 1
+                list.push(mut rows, (clone(s.name), size))
+            }
+        }
+        size += padded(60 + n) + padded(list.len(m.object))
+    }
+    let length = 8 * list.len(rows)
+    let first = 96 + length + padded(names)
+    if first + size > 0xffffffff {
+        return Error("Darwin archive exceeds 32-bit ranlib")
+    }
+    list.sort_stable(
+        mut rows,
+        fn(a: (Bytes, u64), b: (Bytes, u64)) -> Order {
+            byte_order(a.0, b.0)
+        },
+    )
+    let mut out: Bytes = b"!<arch>\n"
+    ar_header(mut out, "__.SYMDEF SORTED", first - 88)
+    ar_word(mut out, length)
+    let mut pos = 0u64
+    for (name, offset) in rows {
+        ar_word(mut out, pos)
+        ar_word(mut out, first + offset)
+        pos += list.len(name) + 1
+    }
+    ar_word(mut out, names)
+    for (name, _) in rows {
+        list.append(mut out, name)
+        list.push(mut out, 0)
+    }
+    list.fill(mut out, first - list.len(out), 0)
+    for m in objects {
+        let size = padded(list.len(m.object))
+        ar_header(mut out, m.name, size)
+        list.append(mut out, m.object)
+        list.fill(mut out, size - list.len(m.object), 10)
+    }
+    Ok(take out)
+}
+
+fn slice_object(raw: Bytes, platform: u64) -> Result[File, String] {
+    let file = parse(raw)?
+    if file.cpu != 0x100000c || file.kind != 1 {
+        return Error("expected arm64 relocatable object")
+    }
+    let mut found = false
+    for cmd in file.commands {
+        if cmd.kind == 50 {
+            if found
+                || cmd.size < 24
+                || read32(raw, cmd.offset + 8) != platform
+                || read32(raw, cmd.offset + 12) != 0x1a0000 {
+                return Error("Apple archive target mismatch")
+            }
+            found = true
+        }
+    }
+    if !found {
+        return Error("missing Apple build version")
+    }
+    Ok(take file)
+}
+
+// Preserve nlist order and relocation indexes. Only external definitions and
+// references resolved within this product get a new string table offset.
+fn renamed(raw: Bytes, file: File, names: Map[Bytes, Bytes]) -> Result[Bytes, String] {
+    let mut out = clone(raw)
+    for cmd in file.commands {
+        if cmd.kind != 2 {
+            continue
+        }
+        let table = read32(raw, cmd.offset + 8)
+        let start = read32(raw, cmd.offset + 16)
+        let size = read32(raw, cmd.offset + 20)
+        if table + 16 * list.len(file.symbols) > start || start + size + 8 <= list.len(raw) {
+            return Error("expected trailing Mach-O string table")
+        }
+        let mut end = list.len(out)
+        for i in 0u64 .. list.len(file.symbols) {
+            let s = view file.symbols[i]
+            if !defines(s) && !imports(s) {
+                continue
+            }
+            if let Some(name) = map.get(names, s.name) {
+                if end + list.len(name) + 1 > 0xffffffff {
+                    return Error("Mach-O string table overflow")
+                }
+                list.set_word_le(mut out, table + 16 * i, int.narrow::[u64, u32](end - start))
+                list.append(mut out, name)
+                list.push(mut out, 0)
+                end = list.len(out)
+            }
+        }
+        list.set_word_le(mut out, cmd.offset + 20, int.narrow::[u64, u32](end - start))
+    }
+    Ok(take out)
+}
+
+pub fn product_archive(
+    platform: u64,
+    build: String,
+    take exports: Bytes,
+    objects: List[Member],
+) -> Result[Bytes, String] {
+    if platform != 1 && platform != 2 && platform != 7 {
+        return Error("unsupported Apple platform")
+    }
+    if string.byte_len(build) != 16 {
+        return Error("invalid build anchor")
+    }
+    for c in string.as_bytes(build) {
+        if !std.int.is_ascii_hex(c) || std.int.to_ascii_lower(c) != c {
+            return Error("invalid build anchor")
+        }
+    }
+    let mut names: Map[Bytes, Bytes] = map.new()
+    let mut files: List[File] = []
+    for m in objects {
+        let file = slice_object(m.object, platform)?
+        for s in file.symbols {
+            if defines(s) {
+                if list.is_empty(s.name) || s.name[0] != b'_' || (s.kind & 14) == 10 {
+                    return Error("unsupported Mach-O definition")
+                }
+                if option.is_some(map.get(names, s.name)) {
+                    return Error("duplicate archive definition")
+                }
+                let mut name = string.into_bytes("_hirsel_\(build)")
+                list.append(mut name, s.name)
+                map.insert(mut names, clone(s.name), take name)
+            }
+        }
+        list.push(mut files, take file)
+    }
+    let public = slice_object(exports, platform)?
+    let mut resolved: Map[Bytes, bool] = map.new()
+    for (_, name) in names {
+        map.insert(mut resolved, clone(name), true)
+    }
+    for s in public.symbols {
+        if imports(s) && option.is_none(map.get(resolved, s.name)) {
+            return Error("unresolved archive export: \(string.lossy_utf8(s.name))")
+        }
+    }
+    let mut out: List[Member] = [Member(name: "exports.o", object: take exports)]
+    for i in 0u64 .. list.len(objects) {
+        let m = view objects[i]
+        let image = renamed(m.object, files[i], names)?
+        list.push(mut out, Member(name: clone(m.name), object: take image))
+    }
+    bsd_archive(out)
+}
