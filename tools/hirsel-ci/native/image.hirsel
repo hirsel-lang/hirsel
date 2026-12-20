@@ -1,0 +1,282 @@
+pub fn ci_program(
+    mut m: source.syntax.Module,
+    c: check.Checked,
+    target: member.Target,
+) -> Result[Bytes, String] {
+    let host = view m.functions[0]
+    if !check.staged_core_unit(m, 0)
+        || m.units[0].name != "ci_host"
+        || host.unit != 0
+        || !check.signature_only(host)
+        || !host.waits
+        || !check.spelled(m, host.name, "output") {
+        return Error("unexpected CI host declaration")
+    }
+    m.staged[0] = false
+    check_layouts(m, c, true)?
+    let Some(entry) = c.entry else {
+        return Error("missing CI entry")
+    }
+    let mut pool: Bytes = []
+    let arm = member.is_arm64(target)
+    let darwin = target == member.Aarch64Darwin
+    let shift = if darwin {
+        DARWIN_DYNAMIC
+    } else {
+        0u64
+    }
+    let args = grant_data(
+        mut pool,
+        [option.unwrap(grant("Dir=."))],
+        check.STATIC_ROOM - check.static_size(list.len(c.statics), c.static_count),
+        shift,
+    )?
+    let root = 0xFFFFFFFEu32
+    let wrapper = lower.host_entry_with_shift(m, c, entry, args, shift)?
+    let mut rows: List[
+        member.Member,
+    ] = [
+        start(root, true, true, Some(list.len(pool)), target, c.root_limit, 0)?,
+        compile_target(wrapper, root, target)?,
+        ci_slot(0, target)?,
+    ]
+    let mut marks = check.type_marks(c)
+    let mut probes = lower.probes()
+    let state = if arm {
+        BASE
+    } else {
+        STATE
+    }
+    let mut p = lower.planned_for(m, c, None, state, shift, lower.probes(), mut probes, mut marks)
+    if let Error(why) = view p.admission {
+        return Error(clone(why))
+    }
+    let mut seen: List[bool] = []
+    list.fill(mut seen, list.len(c.signatures), false)
+    seen[0] = true
+    let mut pending: List[u32] = []
+    enqueue(mut seen, mut pending, entry)?
+    let mut unused = Batch(
+        target: target,
+        next: inputs(false),
+        shared: list.new(),
+        marks: unmarked(),
+    )
+    compile_waves(
+        m,
+        c,
+        mut p,
+        mut seen,
+        mut pending,
+        target,
+        false,
+        true,
+        mut rows,
+        mut unused,
+        false,
+    )?
+    let features = required_cpu_features(rows)
+    if features != 0 {
+        rows[0] = start(root, true, true, Some(list.len(pool)), target, c.root_limit, features)?
+    }
+    let mut imports: Map[member.Symbol, String] = map.new()
+    map.insert(mut imports, member.Function(0), "hirsel_core_ci_output")
+    if arm {
+        ci_imports(mut rows, target, mut imports)?
+    }
+    count_routines(mut rows, target, true, false)?
+    match target {
+        Aarch64Linux => arm_routines(mut rows, false, false)?,
+        Aarch64Darwin => arm_darwin_routines(mut rows, false, false)?,
+        X86_64Linux => {
+            host_routines(mut rows, false)?
+            routines(mut rows)?
+        },
+    }
+    if let Error((bad, fault)) = direct_check.references(rows, 0) {
+        return Error(direct_error.member_ref_error("native-ci", rows, bad, fault))
+    }
+    let link = layout.link(
+        layout.Plan(
+            cell: 64,
+            fill: if arm {
+                0u8
+            } else {
+                0xccu8
+            },
+        ),
+        take rows,
+    )
+        ?=> |f| direct_error.link_error("native-ci", Some(target), false, f)
+    ci_image(link, rodata(c, pool), target, imports)
+}
+
+fn ci_slot(id: u32, target: member.Target) -> Result[member.Member, String] {
+    let mut slot = match target {
+        X86_64Linux => routine(id, b"\x0f\x0b", None)?,
+        Aarch64Linux => arm_member(id, b"\x40\x00\x20\xd4", None, 0)?,
+        Aarch64Darwin => arm_darwin_member(id, b"\x40\x00\x20\xd4", None, 0, [])?,
+    }
+    slot.header.origin = member.Function(id)
+    slot.defs[0].symbol = member.Function(id)
+    Ok(take slot)
+}
+
+fn ci_imports(
+    mut rows: List[member.Member],
+    target: member.Target,
+    mut imports: Map[member.Symbol, String],
+) -> Result[(), String] {
+    let host = direct.host_names()
+    let n = list.len(rows)
+    for i in 0u64 .. n {
+        for j in 0u64 .. list.len(rows[i].refs) {
+            let member.Runtime(id) = rows[i].refs[j].target else {
+                continue
+            }
+            if id < direct.HOST_FIRST || int.widen(id - direct.HOST_FIRST) >= list.len(host) {
+                continue
+            }
+            let name = view host[int.widen(id - direct.HOST_FIRST)]
+            match name {
+                "dir_rename"
+                    | "name_check"
+                    | "dir_mkdir"
+                    | "dir_remove_tree"
+                    | "dir_mktemp"
+                    | "dir_rename_file"
+                    | "dir_remove"
+                    | "file_read_at"
+                    | "file_flock"
+                    | "file_sync"
+                    | "dir_sync" => {},
+                "dir_grant" | "dir_open" | "dir_entries" if target == member.Aarch64Linux => {},
+                _ => continue,
+            }
+            let key = 0xffffff00u32 + (id - direct.HOST_FIRST)
+            let sym = member.Function(key)
+            if !map.contains(imports, sym) {
+                list.push(mut rows, ci_slot(key, target)?)
+                map.insert(mut imports, sym, "hirsel_core_launcher_\(name)")
+            }
+            rows[i].refs[j].target = sym
+        }
+    }
+    Ok(())
+}
+
+fn ci_image(
+    link: layout.Link,
+    pool: Bytes,
+    target: member.Target,
+    imports: Map[member.Symbol, String],
+) -> Result[Bytes, String] {
+    let arm = member.is_arm64(target)
+    let darwin = target == member.Aarch64Darwin
+    let prefix = if darwin {
+        "_"
+    } else {
+        ""
+    }
+    let mut asm = ".text\n.p2align 14\n.globl \(prefix)hirsel_core_ci_program\n\(prefix)hirsel_core_ci_program:\n"
+    let mut pos = 0u64
+    if arm {
+        if list.word_le::[u32](link.image, 0) != 0xd4200040
+            || list.word_le::[u32](link.image, 4) != 0x91000210 {
+            return Error("unexpected ARM64 entry")
+        }
+        if darwin {
+            string.push(mut asm, "adrp x16, _ci_pool@PAGE\nadd x16, x16, _ci_pool@PAGEOFF\n")
+        } else {
+            string.push(mut asm, "adrp x16, ci_pool\nadd x16, x16, :lo12:ci_pool\n")
+        }
+        pos = 8
+    } else {
+        string.push(
+            mut asm,
+            "lea ci_pool(%rip), %rbx\nsub $8, %rsp\nmov %edi, %edi\nmov %rsi, %r12\n",
+        )
+    }
+    let system = darwin_imports()
+    for i in 0u64 .. list.len(link.members) {
+        let row = view link.members[i]
+        let origin = row.header.origin
+        let at = link.starts[i]
+        if let Some(name) = map.get(imports, origin) {
+            let jump = if arm {
+                "b"
+            } else {
+                "jmp"
+            }
+            let width = if arm {
+                4u64
+            } else {
+                5u64
+            }
+            if (arm && list.word_le::[u32](link.image, at) != 0xd4200040)
+                || (!arm && list.word_le::[u16](link.image, at) != 0x0b0f) {
+                return Error("unexpected CI import")
+            }
+            ci_segment(mut asm, pos, at)
+            string.push(mut asm, "\(jump) \(prefix)\(name)\n")
+            pos = at + width
+        } else if darwin {
+            let member.Runtime(id) = origin else {
+                continue
+            }
+            if id == DARWIN_REGION {
+                continue
+            }
+            if id >= DARWIN_IMPORT_FIRST {
+                let idx: u64 = int.widen(id - DARWIN_IMPORT_FIRST)
+                if idx >= list.len(system) || list.word_le::[u32](link.image, at) != 0x14000000 {
+                    return Error("unexpected Darwin import")
+                }
+                ci_segment(mut asm, pos, at)
+                string.push(mut asm, "b _\(system[idx])\n")
+                pos = at + 4
+            } else {
+                for r in row.refs {
+                    if r.target != member.Runtime(DARWIN_REGION) {
+                        continue
+                    }
+                    let field = at + r.field
+                    let word: u32 = list.word_le(link.image, field)
+                    let dst = word & 31
+                    ci_segment(mut asm, pos, field)
+                    match r.kind {
+                        member.Page21 => string.push(mut asm, "adrp x\(dst), _ci_region@PAGE\n"),
+                        member.Low12Add => {
+                            let src = (word >> 5) & 31
+                            string.push(mut asm, "add x\(dst), x\(src), _ci_region@PAGEOFF\n")
+                        },
+                        _ => return Error("unexpected Darwin region reference"),
+                    }
+                    pos = field + 4
+                }
+            }
+        }
+    }
+    ci_segment(mut asm, pos, list.len(link.image))
+    if darwin {
+        string.push(
+            mut asm, ".zerofill __DATA,__bss,_ci_region,\(DARWIN_REGION_BYTES),14\n.const\n",
+        )
+    } else {
+        string.push(mut asm, ".section .rodata\n")
+    }
+    string.push(mut asm, ".p2align 3\n\(prefix)ci_pool:\n")
+    ci_segment(mut asm, list.len(link.image), list.len(link.image) + list.len(pool))
+    let mut out: Bytes = []
+    list.put_word_le(mut out, string.byte_len(asm))
+    list.append(mut out, string.as_bytes(asm))
+    list.append(mut out, link.image)
+    list.append(mut out, pool)
+    Ok(take out)
+}
+
+fn ci_segment(mut asm: String, start: u64, end: u64) {
+    if end != start {
+        string.push(mut asm, ".incbin \"body\", \(start), \(end - start)\n")
+    }
+}

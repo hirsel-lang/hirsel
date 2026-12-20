@@ -10,7 +10,7 @@ builder=$(realpath "${RT_BUILD:?set RT_BUILD to the native runtime compiler}")
 for path in "$git_image" "$hirsel_image" "$builder" "$PWD" "$HOME" "$HIRSEL_CACHE_DIR" "$d"; do
     [[ $path =~ ^/[a-zA-Z0-9_./+-]+$ && ${#path} -lt 4096 ]] || exit 2
 done
-# Emit the same closed profiles for the compiler and the embedded Exec loader.
+# Generate the approval file and its embedded checks from one profile list.
 constant() {
     local name=$1
     local -a words
@@ -24,7 +24,6 @@ literal() {
 }
 literal cwd "$PWD"
 literal path "$policy"
-literal request "$request"
 literal approval "--hirsel-exec=$request"
 literal home "HOME=$HOME"
 literal search 'PATH=/usr/bin:/bin'

@@ -1,49 +1,42 @@
 #!/usr/bin/env bash
 set -euo pipefail
 export LC_ALL=C
-cd "$(dirname "$0")/../.."
-target=${1:?expected target}
-case "$target" in
-    linux-x86_64) triple=x86_64-unknown-linux-gnu;;
-    linux-arm64) triple=aarch64-unknown-linux-gnu;;
-    darwin-arm64) triple=aarch64-apple-darwin;;
+case ${1:?expected target or all} in
+    all) targets=(linux-x86_64 linux-arm64 darwin-arm64);;
+    linux-x86_64|linux-arm64|darwin-arm64) targets=("$1");;
     *) exit 2;;
 esac
+if [[ $# -gt 1 ]]; then
+    HIRSEL=$2/hirsel
+    RT_BUILD=${3:?pass the matching rt-build}
+    LIBSYSTEM_TBD=${4:-}
+fi
+HIRSEL=$(realpath "${HIRSEL:?pass the staged Hirsel CLI}")
+RT_BUILD=$(realpath "${RT_BUILD:?pass the matching rt-build}")
+export HIRSEL RT_BUILD
 export HIRSEL_CACHE_DIR=${HIRSEL_CACHE_DIR:-$HOME/.cache/hirsel}
+if [[ " ${targets[*]} " == *' darwin-arm64 '* ]]; then
+    LIBSYSTEM_TBD=$(realpath "${LIBSYSTEM_TBD:?pass libSystem.tbd}")
+    export LIBSYSTEM_TBD
+fi
+cd "$(dirname "$0")/../.."
 work=target/hirsel-ci
-out=$work/$target
-d=$PWD/$out
 native=tools/hirsel-ci/native
-mkdir -p "$d"
-stage=$(mktemp -d "$out/build.XXXXXXXX")
+mkdir -p "$work"
+stage=$(mktemp -d "$work/build.XXXXXXXX")
 trap 'rm -rf -- "$stage"' EXIT
 tools/hirsel-ci/workspace.sh "$stage/work"
-echo "$target" >"$d/target"
-driver=static-gcc
-editor=ld.lld
-if [[ $target == darwin-* ]]; then
-    driver=clang
-    editor=ld64.lld
-    cp "${LIBSYSTEM_TBD:?pass libSystem.tbd}" "$d/libSystem.tbd"
-    for f in Security CoreFoundation; do
-        mkdir -p "$d/$f.framework"
-        cp "${FRAMEWORK_STUBS:?pass Darwin framework stubs}/$f.tbd" "$d/$f.framework/"
-    done
-fi
-install runtime/hirsel-store-retain/driver.sh "$d/$driver"
-install "$native/link.sh" "$d/$editor"
-bash "$native/policy.sh" "$d" >"$d/profiles.hirsel"
-cd runtime
-# shellcheck source=runtime/inputs.sh
-source inputs.sh
-inputs=()
-runtime_inputs "$target" ordinary
-cd ..
-"$RT_BUILD" --runtime-build --target="$target" --emit=archive "${inputs[@]/#/runtime/}" \
-    runtime/hirsel-store-retain/native "runtime/hirsel-store-retain/${target%-*}.hirsel" \
-    "$native"/{entry,exec}.hirsel "$native/${target%-*}.hirsel" "$out/profiles.hirsel" >"$d/runtime.a"
-ar rcsD "$d/launch.a"
-"${BOOTSTRAP:?pass the bootstrap compiler}" build "$stage/work/ci" --frozen --libraries "${LIBRARIES:?pass core and std root}" \
-    --source-std --target "$triple" --grant Stdout --grant Stderr --grant Tasks --dir . \
-    --grant "Exec=$d/exec.hcfg git,hirsel,rt-build" --debug-lines on --runtime "$d/launch.a" \
-    --cc "$d/$driver" -o "$d/native-ci"
+cp "$native/process.hirsel" "$stage/work/ci/"
+sed -i 's/Program(module: Some("main"))/Program(module: Some("main"), grants: Some([Stdin, Stdout, Stderr, Dir(".")]))/' "$stage/work/ci/hirsel.hcfg"
+mkdir "$stage/compiler"
+cp -R compiler/{hirsel-source,hirsel-unicode-text,hirsel-guest-eval,hirsel-registry-check,hirsel-compiler} "$stage/compiler/"
+cp "$native/emit.hirsel" "$stage/compiler/hirsel-compiler/main.hirsel"
+cat "$native/image.hirsel" >>"$stage/compiler/hirsel-compiler/native_object.hirsel"
+cat "$native/member.hirsel" >>"$stage/compiler/hirsel-compiler/check_package.hirsel"
+(
+    cd "$stage/compiler"
+    echo 'pkg_v1.Workspace(members: ["hirsel-source", "hirsel-unicode-text", "hirsel-guest-eval", "hirsel-registry-check", "hirsel-compiler"])' >hirsel.hcfg
+    "$HIRSEL" lock . --offline
+    "$HIRSEL" build hirsel-compiler --frozen -o emit
+)
+bash "$native/targets.sh" "$stage" "${targets[@]}"

@@ -23,7 +23,7 @@ else
     [[ -z $undefined ]]
 fi
 llvm-nm-21 "$image" > "$d/symbols"
-for symbol in ci_spawn ci_wait exec_launch exec_release os_exec_ops; do
+for symbol in ci_run ci_program ci_output exec_launch exec_release; do
     grep -Eq "[[:space:]]_?hirsel_core_$symbol$" "$d/symbols"
 done
 test -s "$d/link.map"

@@ -2,8 +2,6 @@
 set -euo pipefail
 export HIRSEL=${HIRSEL:-/opt/hirsel/bin/hirsel}
 export RT_BUILD=${RT_BUILD:-/opt/hirsel/bin/rt-build}
-export BOOTSTRAP=${BOOTSTRAP:-/opt/hirsel/bootstrap/hirsel}
-export LIBRARIES=${LIBRARIES:-/opt/hirsel/bootstrap/libraries}
 if [[ $(uname -s)-$(uname -m) == Linux-x86_64 ]]; then
     tools/hirsel-ci/build.sh linux-x86_64
     HIRSEL_CI_DIR="$GITHUB_WORKSPACE/target/hirsel-ci/linux-x86_64"

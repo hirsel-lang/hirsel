@@ -6,30 +6,32 @@ The CI package has no generated build graph or separate result cache.
 
 ## Build and run
 
-Build on Linux x86-64 with GNU tools, LLVM 21, GCC and the AArch64 GNU
-cross compiler. Set these environment variables to absolute paths.
-
-* `HIRSEL` is the native CLI for locking and package gates.
-* `RT_BUILD` is the native runtime compiler.
-* `BOOTSTRAP` is the bootstrap compiler for the application objects.
-* `LIBRARIES` contains its core and std sources.
-* For Darwin, `LIBSYSTEM_TBD` points to the libSystem stub and
-  `FRAMEWORK_STUBS` contains the Security and CoreFoundation stubs.
+Build on Linux x86-64 with Bash, GNU tools, Perl, LLVM 21, GCC and the
+AArch64 GNU cross compiler. Pass the staged Linux x86-64 kit directory
+(containing `hirsel` and `toolchain/std@1.capture`), its matching `rt-build`
+and, for Darwin, the Zig SDK's `libSystem.tbd`. Use `all` to compile the
+emitter once for all three targets. A single target name also works.
+Runners can supply `HIRSEL` (the executable), `RT_BUILD` and `LIBSYSTEM_TBD`
+as absolute paths instead.
 
 Use trusted, protected executable images and paths containing only letters,
 digits, slash, dot, underscore, plus or hyphen. The build stages an offline
-workspace with the checkout's `compiler/hirsel-source`. It links the application
-to the native disk provider and a Hirsel adapter for sequential
-`std.exec.output`. The adapter uses the native Exec helper to launch and
-reap children and drains both output pipes. The generated policy pins Git,
+workspace with the checkout's `compiler/hirsel-source`. It builds a Direct
+emitter from a temporary copy of the compiler sources and links the checked
+program to the ordinary runtime. The native entry uses one private operation
+to launch each approved program via the runtime Exec helper, drain both
+pipes and reap the child. The package entry uses `std.exec.output`.
+The generated policy pins Git,
 Hirsel and the runtime builder by digest, restricts their command prefixes
 and fixes the checkout and child environment. Rebuild when these change.
 The first argument must approve the embedded policy and all three profiles.
 
 ```bash
 export HIRSEL_CACHE_DIR="$HOME/.cache/hirsel"
-tools/hirsel-ci/build.sh linux-x86_64
-tools/hirsel-ci/inspect.sh linux-x86_64
+tools/hirsel-ci/build.sh all "$kit" "$builder" "$sdk"
+for target in linux-x86_64 linux-arm64 darwin-arm64; do
+  tools/hirsel-ci/inspect.sh "$target"
+done
 D="$PWD/target/hirsel-ci/linux-x86_64"
 hirsel_ci() { "$D/native-ci" "--hirsel-exec=$D/exec.hcfg git,hirsel,rt-build" "$@"; }
 hirsel_ci graph
@@ -39,12 +41,12 @@ hirsel_ci check --changed HEAD^ --dry-run
 hirsel_ci test --package runtime/hirsel-rt-reactor
 ```
 
-Build and inspect `linux-arm64` or `darwin-arm64` with the same scripts.
 Linux ARM64 can run under QEMU user emulation with support for the native
 process syscalls. Cross-link inspection alone does not exercise Darwin.
 Run the CI laws in a fresh relative workspace from the checkout root.
 
 ```bash
+export HIRSEL="$kit/hirsel"
 mkdir -p target
 tools/hirsel-ci/workspace.sh target/ci-laws
 "$HIRSEL" test target/ci-laws/ci --all --frozen --rerun --no-cache-write -j 2 --test-timeout 300
@@ -99,7 +101,7 @@ Git must have the pinned commit for its manifest. Run staging before
 checking the host. A resolved edge does not verify a generated file or lock.
 
 The graph maps staged paths to source packages, SDK producers and
-two pinned Iroh trees. The schema fixture's missing member is supplied by
+a single pinned Iroh tree. The schema fixture's missing member is supplied by
 the matching contained FFI case. Graph resolution does not establish that
 external inputs exist. The staging step checks this separately. The app
 and dependency manifests of the schema case are staged with the contained
@@ -129,17 +131,11 @@ hirsel_ci lint
 * A trusted runner supplies `.hirsel-ci-inputs` for the tested revision.
   It contains the generated `diag_data.hirsel` from the core diagnostic
   generator, `place_sdk/` from `hirsel sdk hirsel` on the fleet holder,
-  and the archive and package store below. Extract the exact public Iroh
-  commits to `iroh@13a04e9d68a0035e8e04b0ef47cbf86ec788a1ad/` and
-  `iroh@789df6decfc069626b97f374675d1944bd55654d/` there. The first
-  supplies the native client and the second supplies the witness. The runner
-  must authenticate these trees before mounting them. Directory names
-  alone do not authenticate a checkout.
-* Supply `quic.hpkg` from hirsel-lang/quic at
-  `04920fceed397a760b9300f96c0cff878e0a1287`. The stage verifies the
-  archive digest in [stage.hirsel](stage.hirsel). Populate `packages/` with
-  the vendor closure and the exact QUIC 1.6.0 and platform auth roots.
-  These two workspaces use the supplied store. There is no network fallback.
+  and the package store below. Extract the authenticated public Iroh tree
+  to `iroh@13a04e9d68a0035e8e04b0ef47cbf86ec788a1ad/` there. The native client
+  and witness share that revision and resolve typed QUIC from `core/vendor`.
+* Populate `packages/` with the vendor closure and the platform auth roots
+  for `tools/toolchain-dist/platform`. Resolution stays offline.
 
 ## Specialized gates
 
@@ -172,7 +168,7 @@ HEAD. Workflow and runner edits select every gate.
 Use the approved self-hosted compiler and `rt-build` from the same
 integration. Build
 `compiler/hirsel-runtime-build` with the self-hosted CLI in a workspace
-also containing `hirsel-source` and `hirsel-macho-input`. Resolve its lock
+also containing `hirsel-source`, `hirsel-unicode-text` and `hirsel-macho-input`. Resolve its lock
 first. Keep build output relative to the working directory. Rebuild the exec
 policy above whenever the builder changes.
 
