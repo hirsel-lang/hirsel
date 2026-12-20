@@ -1,0 +1,87 @@
+// Consume the resident compiler's exact evidence bytes and separately placed
+// image. The scratch Lake project never supplies its own verification policy.
+fn evidence_input(
+    h: Host,
+    work: String,
+    dir: String,
+    claim: Requirement,
+) -> Result[(), String] waits {
+    let raw = protected_file(h, "\(claim.name)/evidence.json", 8388608)?
+    let mut image = protected_file(h, "\(claim.name)/image", 16777216)?
+    let data = string.view_utf8(raw)
+    let Some(s) = data else {
+        return Error("non-UTF8 evidence")
+    }
+    let doc = strict_doc(string.from(s))?
+    let Some(build) = get(doc, "build") else {
+        return Error("missing build")
+    }
+    let digest = std.digest.sha256_hex(image)
+    let sources = required(build, "sources_sha256")?
+    let shell = required(build, "shell_sha256")?
+    if list.is_empty(image)
+        || text(build, "image_sha256") != digest
+        || num_at(build, "image_bytes") != Some(list.len(image))
+        || !hex_string(sources, 64)
+        || !hex_string(shell, 64) {
+        return Error("invalid build binding for \(claim.id)")
+    }
+    let loader = "import CheckedIR.ImportEvidence\nnamespace CheckedIR.EvidenceData\nload_checked_evidence \"evidence.json\" \"\(digest)\" \"\(sources)\" \"\(shell)\"\nend CheckedIR.EvidenceData\n"
+    write_text(h, "\(work)/CheckedIR/EvidenceData.lean", loader)?
+    for dest in [clone(dir), "\(work)/CheckedIR"] {
+        std.file.write(h.root, "\(dest)/evidence.json", raw) ?=> |_| "cannot stage evidence"
+    }
+    std.file.write(h.root, "\(dir)/image", image) ?=> |_| "cannot stage image"
+    // Preserve the file length and ELF header. Only the image bytes change.
+    let last = list.len(image) - 1
+    image[last] = image[last] ^ 1u8
+    std.file.write(h.root, "\(dir)/stale", image) ?=> |_| "cannot stage stale image"
+    Ok(())
+}
+
+fn evidence_test(
+    h: Host,
+    work: String,
+    r: Registry,
+    c: Requirement,
+    module: String,
+) -> Result[(), String] waits {
+    let dir = "\(work)/\(c.id)"
+    make_dir(h, dir)?
+    evidence_input(h, work, dir, c)?
+    let tc = toolchain_text(r.version)
+    let mut build: List[String] = [clone(tc), "--no-cache", "--wfail", "build", clone(module)]
+    if c.id == "hirsel.claim.member.power_of_two.v1" {
+        list.push(mut build, "CheckedIR.GuardTests")
+    }
+    if !lake_build(h, build, "repo", work)? {
+        return Error("Lean build failed for \(c.id)")
+    }
+    let mut args: List[String] = [clone(tc), "env", "leanexport", clone(module), "--"]
+    for root in r.roots {
+        list.push(mut args, clone(root))
+    }
+    list.push(mut args, clone(c.theorem))
+    let (rc, data) = capture(h, call("lake", args, "repo", work))?
+    if rc != 0 || list.len(data) <= r.bytes {
+        return Error("missing proof export for \(c.id)")
+    }
+    export_pin(list.slice(data, 0, r.bytes), r.bytes, r.digest)?
+    let mut frame: Bytes = []
+    std.zstd.encode(
+        mut frame,
+        list.slice(data, r.bytes, list.len(data)),
+        option.unwrap(std.zstd.checked_level(3u8)),
+    )
+    std.file.write(h.root, "\(dir)/proof.zst", frame) ?=> |_| "cannot stage proof suffix"
+    let Verified = offline(h, dir, c, "image")? else {
+        return Error("original image did not verify for \(c.id)")
+    }
+    let ProofFailed(why) = offline(h, dir, c, "stale")? else {
+        return Error("expected a stale image rejection for \(c.id)")
+    }
+    if why != "the image is not the one the evidence names" {
+        return Error("wrong stale image rejection for \(c.id): \(why)")
+    }
+    say(h, "PASS \(c.id) pinned export, offline proof and stale image rejection")
+}

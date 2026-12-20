@@ -6,7 +6,7 @@ The TLC and Lean proof checker, in Hirsel. The Store, Runner and Fleet model che
 store  [--module M] [--workers N] [--deep] [--save-traces] [--trace F | --trace-from-tests R] [--trace-only] [--list]
 runner [--module M] [--workers N] [--trace-only] [--trace-from-tests R] [--list]
 fleet  [--module M] [--workers N] [--list]
-lean   core-ir | checked-ir
+lean   core-ir | checked-ir | evidence
 lean   admission --base SHA --candidate SHA
 ```
 
@@ -52,7 +52,39 @@ proofs_check store --module StoreCatchUp
 proofs_check lean core-ir
 ```
 
-`hirsel test proofs/gate/check --all` runs the checker's laws.
+`hirsel test proofs/gate/check --all -j 2` runs the checker's laws.
+
+## Compiled evidence tests
+
+`lean evidence` extends the local checked-IR build with an end-to-end test
+for every registered claim. Give it the resident standalone compiler's
+`evidence.json` and independently placed `image` under each claim name
+in the second directory grant. Keep the exact bytes from each request.
+For example, the input tree for the compiler claims is
+
+```text
+inputs/liveness.bitmap/{evidence.json,image}
+inputs/member.power_of_two/{evidence.json,image}
+```
+
+Use the `lake` profile above and pin the trusted offline verifier as
+`recheck` with the same `repo` directory. Install its pinned shared base
+and checker as described below. The test can run outside Git with just
+the checker package, `proofs/checked-ir`, `compiler/hirsel-compiler/verify.json`,
+the two input pairs and the installed tools.
+
+```bash
+hirsel run proofs/gate/check --frozen --grant Stdout --grant Stderr \
+  --grant 'Exec=policy.hcfg lake,recheck' --dir . --grant ReadOnlyDir=inputs -- \
+  --root "$PWD" --tools "$PWD/inputs" lean evidence
+```
+
+The test builds the contract against its own evidence, checks the exact
+shared export prefix and stages only the compressed proof suffix. It
+requires a verified theorem on the original image and the image mismatch
+diagnostic on a same-length copy with one changed byte. A missing checker
+cannot satisfy either assertion. Generated guard variants exercise the
+checked evaluator separately and never enter a submitted proof bundle.
 
 ## Protected admission
 
@@ -101,7 +133,7 @@ both definitions independently, the change requires review.
 Exit 0 requires preservation and successful recheck. Exit 1 reports
 `REVIEW` or `PROOF FAILED` separately. Review the exact commit pair through
 the landing review process. Approval cannot override a failed proof.
-Exit 2 refuses invalid inputs or execution errors. A local build, a list
+Exit 2 reports invalid inputs, checker refusals or execution errors. A local build, a list
 of selected claims or a previous recheck cannot confer admission.
 
 ### Explain a claim offline

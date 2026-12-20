@@ -21,6 +21,7 @@ Ordinary Hirsel builds, tests, and self-hosting checks have no Lean dependency.
 - `CheckedIR/AxiomAudit.lean` — `audit_axioms`, shared by the contract modules.
 - `CheckedIR/Witness.lean` — typed witness records and their JSON.
 - `CheckedIR/WitnessCheck.lean`, `CheckedIR/PowerOfTwoWitness.lean` — counterexample witness checkers for disproved candidates.
+- `CheckedIR/GuardTests.lean` — five kernel-checked tests of the compiled power-of-two guard. The [compiled evidence tests](../gate/check/README.md#compiled-evidence-tests) generate the evidence module and build these tests. They check returned values and checked overflow for the original, omitted, reversed, off-by-one and equivalent guards.
 - `CheckedIR/ValidatorTests.lean` — kernel-checked rejection tests for malformed branch args, cycles, unknown ops/runtime calls, address ops, cleanup raises, signed ops, and mismatched definitions, plus valid `narrow` evaluation.
 - `contracts.json` — separately pinned claim registry (contract module digest, theorem, statement per claim) and the shared Lean config with the typed-claim base pin.
 
