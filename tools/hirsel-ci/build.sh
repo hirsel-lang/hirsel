@@ -1,44 +1,252 @@
 #!/usr/bin/env bash
+# The one bootstrap shim for native-ci. Exec reads its policy when a program is built and pins each
+# tool by real path and digest, so the first policy cannot come from an Exec-granted Hirsel program,
+# and the runtime input list comes from runtime/inputs.sh. Approval text lives in exec_policy.hirsel.
+#
+#   build.sh TARGET|all [KIT_DIR RT_BUILD [LIBSYSTEM_TBD]]   build target/hirsel-ci/TARGET/native-ci
+#   build.sh workspace DIR                                    stage the laws workspace at DIR
+#   build.sh inspect TARGET                                   check the linked image's linkage
+#   build.sh runner                                           expose `hirsel-ci` on a GitHub runner
+#   build.sh kit TARGET COMPILER                              pack and verify a kit under .seed/
+#   build.sh fixtures INPUTS                                  build the Linux-built CI input fixtures
 set -euo pipefail
 export LC_ALL=C
-case ${1:?expected target or all} in
-    all) targets=(linux-x86_64 linux-arm64 darwin-arm64);;
-    linux-x86_64|linux-arm64|darwin-arm64) targets=("$1");;
-    *) exit 2;;
-esac
-if [[ $# -gt 1 ]]; then
-    HIRSEL=$(realpath "$2/hirsel")
-    RT_BUILD=$(realpath "${3:?pass the matching rt-build}")
-    LIBSYSTEM_TBD=${4:-}
-fi
-export HIRSEL_CACHE_DIR=${HIRSEL_CACHE_DIR:-$HOME/.cache/hirsel}
-if [[ " ${targets[*]} " == *' darwin-arm64 '* ]]; then
-    LIBSYSTEM_TBD=$(realpath "${LIBSYSTEM_TBD:?pass libSystem.tbd}")
-    export LIBSYSTEM_TBD
-fi
 cd "$(dirname "$0")/../.."
-# shellcheck source=tools/hirsel-ci/toolchain.sh
-source tools/hirsel-ci/toolchain.sh
-work=target/hirsel-ci
 native=tools/hirsel-ci/native
-mkdir -p "$work"
-stage=$(mktemp -d "$work/build.XXXXXXXX")
-trap 'rm -rf -- "$stage"' EXIT
-install -m500 "$RT_BUILD" "$stage/rt-build"
-RT_BUILD=$PWD/$work/rt-build
-mv -f "$stage/rt-build" "$RT_BUILD"
-tools/hirsel-ci/workspace.sh "$stage/work"
-cp "$native/process.hirsel" "$stage/work/ci/"
-sed -i 's/Program(module: Some("main"))/Program(module: Some("main"), grants: Some([Stdin, Stdout, Stderr, Dir(".")]))/' "$stage/work/ci/hirsel.hcfg"
-mkdir "$stage/compiler"
-cp -R compiler/{hirsel-source,hirsel-unicode-text,hirsel-guest-eval,hirsel-registry-check,hirsel-compiler} "$stage/compiler/"
-cp "$native/emit.hirsel" "$stage/compiler/hirsel-compiler/main.hirsel"
-cat "$native/image.hirsel" >>"$stage/compiler/hirsel-compiler/native_object.hirsel"
-cat "$native/member.hirsel" >>"$stage/compiler/hirsel-compiler/check_package.hirsel"
-(
-    cd "$stage/compiler"
-    echo 'pkg_v1.Workspace(members: ["hirsel-source", "hirsel-unicode-text", "hirsel-guest-eval", "hirsel-registry-check", "hirsel-compiler"])' >hirsel.hcfg
-    "$HIRSEL" lock . --offline
-    "$HIRSEL" build hirsel-compiler --frozen -o emit
-)
-bash "$native/targets.sh" "$stage" "${targets[@]}"
+
+# Resolve HIRSEL and RT_BUILD when the caller did not supply them: the CLI comes from the pinned
+# seed (Linux x86-64 only) and rt-build is built from this checkout.
+toolchain() {
+    if [[ -z ${HIRSEL:-} ]]; then
+        [[ $(uname -s)-$(uname -m) == Linux-x86_64 ]] || { echo "set HIRSEL: no pinned seed for this host" >&2; exit 1; }
+        HIRSEL=$(tools/compiler-cycle native)
+    fi
+    HIRSEL=$(realpath "$HIRSEL")
+    if [[ -z ${RT_BUILD:-} ]]; then
+        mkdir -p target/hirsel-ci/builder
+        (cd compiler && "$HIRSEL" build hirsel-runtime-build --frozen -o rt-build)
+        mv -f compiler/rt-build target/hirsel-ci/builder/rt-build
+        RT_BUILD=$PWD/target/hirsel-ci/builder/rt-build
+    fi
+    export HIRSEL RT_BUILD
+}
+
+workspace() {
+    local work=${1:?expected a new relative workspace directory}
+    mkdir "$work"
+    cp -R tools/hirsel-ci "$work/ci"
+    cp -R compiler/hirsel-source "$work/source"
+    sed -i 's|Toolchain(package: "source"|Path(package: "hirsel.ai/source", path: "../source"|' "$work/ci/hirsel.hcfg"
+    echo 'pkg_v1.Workspace(members: ["ci", "source"])' >"$work/hirsel.hcfg"
+    "${HIRSEL:?pass the native CLI}" lock "$work" --offline
+}
+
+# The runtime archive inputs for TARGET, as repository paths, in `inputs`.
+runtime_paths() {
+    inputs=()
+    pushd runtime >/dev/null
+    # shellcheck source=runtime/inputs.sh
+    source inputs.sh
+    runtime_inputs "$1" ordinary
+    popd >/dev/null
+    inputs=("${inputs[@]/#/runtime/}")
+}
+
+link() {
+    local target=$1 d=$2
+    (
+        cd "$d"
+        perl -e '
+            read STDIN, my $header, 8 or die "missing assembly";
+            my $n = unpack("Q<", $header);
+            read(STDIN, my $asm, $n) == $n or die "short assembly";
+            open my $file, ">", "program.s" or die $!;
+            print $file $asm;
+            local $/; print scalar <STDIN>;
+        ' <program >body
+        case "$target" in
+            linux-x86_64) as program.s -o program.o;;
+            linux-arm64) aarch64-linux-gnu-as program.s -o program.o;;
+            darwin-arm64) clang-21 -target arm64-apple-macos26 -c program.s -o program.o;;
+        esac
+    )
+    runtime_paths "$target"
+    local rt=("$RT_BUILD" --runtime-build --target="$target")
+    "${rt[@]}" --emit=archive "${inputs[@]}" "$native"/{entry,exec}.hirsel \
+        "$native/${target%-*}.hirsel" "$d/profiles.hirsel" >"$d/runtime.a"
+    local objects=("$d/program.o")
+    if [[ $target == *-arm64 ]]; then
+        local shell=runtime/hirsel-launcher-shell
+        local host=("$shell/native" "$shell/${target%-*}" "$shell/archive.hirsel" runtime/kit/prepared_arm64/{host,${target%-*}}.hirsel)
+        if [[ $target == linux-arm64 ]]; then
+            host+=("$shell/arm64.hirsel")
+            sed -n '/^.globl hirsel_sigreturn/,/^.macro slot/{/^.macro slot/!p;}' \
+                runtime/kit/prepared_entry_arm64_linux.s | aarch64-linux-gnu-as -o "$d/sys.o"
+            objects+=("$d/sys.o")
+        fi
+        "${rt[@]}" --emit=obj "${host[@]}" >"$d/host.o"
+        objects+=("$d/host.o")
+    fi
+    if [[ $target == darwin-arm64 ]]; then
+        # LLVM 21 does not recognize the Zig SDK's arm64e.x1 target.
+        perl -0777 -pe 's/,\s*arm64e\.x1-(macos|maccatalyst)//g' "$LIBSYSTEM_TBD" >"$d/libSystem.tbd"
+        ld64.lld-21 -arch arm64 -platform_version macos 26 26 -no_fixup_chains -e _hirsel_core_ci_run \
+            -map "$d/link.map" -o "$d/native-ci" "${objects[@]}" "$d/runtime.a" "$d/libSystem.tbd"
+    else
+        local cc=(gcc)
+        if [[ $target == linux-arm64 ]]; then cc=(aarch64-linux-gnu-gcc "-Wl,-Ttext-segment=0x800000"); fi
+        "${cc[@]}" -static -no-pie "-Wl,-z,noexecstack,-Map,$d/link.map,--defsym,main=hirsel_core_ci_run" \
+            "${objects[@]}" "$d/runtime.a" -o "$d/native-ci"
+    fi
+    chmod 500 "$d/native-ci"
+}
+
+build() {
+    local targets
+    case $1 in
+        all) targets=(linux-x86_64 linux-arm64 darwin-arm64);;
+        linux-x86_64|linux-arm64|darwin-arm64) targets=("$1");;
+        *) exit 2;;
+    esac
+    if [[ $# -gt 1 ]]; then
+        HIRSEL=$(realpath "$2/hirsel")
+        RT_BUILD=$(realpath "${3:?pass the matching rt-build}")
+        LIBSYSTEM_TBD=${4:-}
+    fi
+    export HIRSEL_CACHE_DIR=${HIRSEL_CACHE_DIR:-$HOME/.cache/hirsel}
+    if [[ " ${targets[*]} " == *' darwin-arm64 '* ]]; then
+        LIBSYSTEM_TBD=$(realpath "${LIBSYSTEM_TBD:?pass libSystem.tbd}")
+    fi
+    toolchain
+    local work=target/hirsel-ci
+    mkdir -p "$work"
+    stage=$(mktemp -d "$work/build.XXXXXXXX")
+    trap 'rm -rf -- "$stage"' EXIT
+    install -m500 "$RT_BUILD" "$stage/rt-build"
+    RT_BUILD=$PWD/$work/rt-build
+    mv -f "$stage/rt-build" "$RT_BUILD"
+    workspace "$stage/work"
+    cp "$native/process.hirsel" "$stage/work/ci/"
+    sed -i 's/Program(module: Some("main"))/Program(module: Some("main"), grants: Some([Stdin, Stdout, Stderr, Dir(".")]))/' "$stage/work/ci/hirsel.hcfg"
+    mkdir "$stage/compiler"
+    cp -R compiler/{hirsel-source,hirsel-unicode-text,hirsel-guest-eval,hirsel-registry-check,hirsel-compiler} "$stage/compiler/"
+    cat "$native/emit.hirsel" tools/hirsel-ci/exec_policy.hirsel >"$stage/compiler/hirsel-compiler/main.hirsel"
+    cat "$native/image.hirsel" >>"$stage/compiler/hirsel-compiler/native_object.hirsel"
+    cat "$native/member.hirsel" >>"$stage/compiler/hirsel-compiler/check_package.hirsel"
+    (
+        cd "$stage/compiler"
+        echo 'pkg_v1.Workspace(members: ["hirsel-source", "hirsel-unicode-text", "hirsel-guest-eval", "hirsel-registry-check", "hirsel-compiler"])' >hirsel.hcfg
+        "$HIRSEL" lock . --offline
+        "$HIRSEL" build hirsel-compiler --frozen -o emit
+    )
+    (
+        cd "$stage/work"
+        perl -e '
+            use strict;
+            my $std = shift;
+            sub contents { open my $f, "<", $_[0] or die "$_[0]: $!"; local $/; return scalar <$f> }
+            print pack("Q<", -s $std), contents($std);
+            for my $p (sort @ARGV) { next if $p =~ m{(?:^ci/laws|_law)\.hirsel$}; print pack("V/a*V/a*", $p, contents($p)) }
+        ' "$(dirname "$HIRSEL")/toolchain/std@1.capture" hirsel.hcfg hirsel.lock {ci,source}/{hirsel.hcfg,*.hirsel} >../package
+    )
+    # Exec opens each profile image without following links, so pin real paths and their digests.
+    local images=() image
+    for image in "$(command -v git)" "$HIRSEL" "$RT_BUILD"; do
+        image=$(realpath "$image")
+        images+=("$image" "$(sha256sum "$image" | cut -d' ' -f1)")
+    done
+    local target d
+    for target in "${targets[@]}"; do
+        d=$PWD/$work/$target
+        mkdir -p "$d"
+        "$stage/compiler/emit" "$target" <"$stage/package" >"$d/program"
+        "$stage/compiler/emit" policy "$d" "$PWD" "$HOME" "$HIRSEL_CACHE_DIR" "${images[@]}" >"$d/exec.hcfg"
+        "$stage/compiler/emit" profiles "$d" "$PWD" "$HOME" "$HIRSEL_CACHE_DIR" "${images[@]}" >"$d/profiles.hirsel"
+        link "$target" "$work/$target"
+    done
+}
+
+inspect() {
+    local target=${1:?expected target} d image arch symbol libs undefined
+    d=target/hirsel-ci/$target
+    image=$d/native-ci
+    case $target in
+        linux-x86_64) arch='Advanced Micro Devices X86-64';;
+        linux-arm64) arch=AArch64;;
+        darwin-arm64) arch=arm64;;
+        *) exit 2;;
+    esac
+    if [[ $target == darwin-* ]]; then
+        file "$image" | grep -F 'Mach-O 64-bit arm64 executable'
+        libs=$(llvm-objdump-21 --macho --dylibs-used "$image" | awk 'NR > 1 {print $1}')
+        [[ $libs == /usr/lib/libSystem.B.dylib ]]
+        echo "$libs"
+    else
+        readelf -h "$image" | grep -F 'Machine:' | grep -F "$arch"
+        readelf -l "$image" >"$d/headers"
+        if grep -E 'INTERP|DYNAMIC' "$d/headers"; then exit 1; fi
+        undefined=$(nm -u "$image")
+        [[ -z $undefined ]]
+    fi
+    llvm-nm-21 "$image" >"$d/symbols"
+    for symbol in ci_run ci_program ci_output exec_launch exec_release; do
+        grep -Eq "[[:space:]]_?hirsel_core_$symbol$" "$d/symbols"
+    done
+    test -s "$d/link.map"
+    if grep -Ei 'rust_eh_personality|__rust_|\.rcgu\.o|\.rlib\b|lib(crypto|ssl|curl|sqlite3?|rustc[^ /]*)\.(a|so|dylib)\b|[[:space:]]_?(OPENSSL_|EVP_|SSL_|sqlite3_|curl_)' "$d/link.map" "$d/symbols"; then
+        exit 1
+    fi
+    echo "$target native Exec linkage passed"
+}
+
+runner() {
+    if [[ $(uname -s)-$(uname -m) == Linux-x86_64 ]]; then
+        toolchain
+        build linux-x86_64
+        HIRSEL_CI_DIR="$GITHUB_WORKSPACE/target/hirsel-ci/linux-x86_64"
+    fi
+    test -x "${HIRSEL_CI_DIR:?provide the native runner directory}/native-ci"
+    test -f "$HIRSEL_CI_DIR/exec.hcfg"
+    echo "HIRSEL_CI_DIR=$HIRSEL_CI_DIR" >>"$GITHUB_ENV"
+    printf '%s\n' '#!/usr/bin/env bash' 'set -eu' 'd="$HIRSEL_CI_DIR"' \
+        'exec "$d/native-ci" "--hirsel-exec=$d/exec.hcfg git,hirsel,rt-build" "$@"' >"$RUNNER_TEMP/hirsel-ci"
+    chmod +x "$RUNNER_TEMP/hirsel-ci"
+    echo "$RUNNER_TEMP" >>"$GITHUB_PATH"
+    echo "HIRSEL=${HIRSEL:?set HIRSEL to the host CLI}" >>"$GITHUB_ENV"
+}
+
+kit() {
+    local target=${1:?expected a runtime target} compiler=${2:?expected the matching host compiler}
+    runtime_paths "$target"
+    local dir=.seed/$target
+    mkdir -p .seed
+    mkdir "$dir"
+    cp "$compiler" "$dir/hirsel"
+    local dest=$dir/kit.tar pin
+    hirsel-ci kit "--target=$target" "$dir/hirsel" "$dest" "${inputs[@]}" >"$dest.log"
+    cat "$dest.log"
+    pin=$(sed -n 's/^.*manifest-sha256=//p' "$dest.log")
+    hirsel-ci verify-kit "$dest" "$pin" "--target=$target"
+    tar -xf "$dest" -C "$dir"
+    cmp "$dir/hirsel" "$dir/bin/hirsel"
+    hirsel-ci notices "$dir/bin/hirsel" "$dir"/lib/*/*.a >"$dir/NOTICES.md"
+    cat "$dir/NOTICES.md"
+}
+
+fixtures() {
+    local builder inputs
+    builder=$(realpath "${RT_BUILD:?pass the runtime builder}")
+    inputs=$(realpath "${1:?pass the CI input directory}")
+    mkdir "$inputs/macho" "$inputs/launcher"
+    "$builder" --runtime-build --target=darwin-arm64 --emit=archive runtime/hirsel-rt-host-darwin \
+        >"$inputs/macho/libhirsel_rt_darwin_arm64.a"
+    printf '.text\n.globl _entry\n_entry:\n  b _external\n' |
+        llvm-mc-21 -triple=arm64-apple-macos11 -filetype=obj -o "$inputs/macho/reference.o"
+    bash runtime/hirsel-launcher-shell/build.sh "$builder" --fixtures "$inputs/launcher"
+}
+
+case ${1:?expected a target, all, workspace, inspect, runner, kit or fixtures} in
+    workspace|inspect|kit|fixtures) mode=$1; shift; "$mode" "$@";;
+    runner) runner;;
+    *) build "$@";;
+esac

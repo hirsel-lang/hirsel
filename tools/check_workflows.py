@@ -5,7 +5,7 @@
     tools/check_workflows.py --staged   lint every workflow when one is staged (.githooks/pre-commit)
 
 A workflow that does not parse fails every run that uses it within seconds of
-starting, on every push, so this runs before commit and in `lint.py`.
+starting, on every push, so this runs before commit and in the Linux CI lint job.
 The binary is fetched once per version into the user cache
 and checked against its pinned SHA-256.
 """

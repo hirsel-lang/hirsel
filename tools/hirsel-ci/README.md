@@ -12,7 +12,7 @@ AArch64 GNU cross compiler. Pass the staged Linux x86-64 kit directory
 and, for Darwin, the Zig SDK's `libSystem.tbd`. Use `all` to compile the
 emitter once for all three targets. A single target name also works.
 Runners can supply `HIRSEL` (the executable), `RT_BUILD` and `LIBSYSTEM_TBD`
-as absolute paths instead. Without them, [toolchain.sh](toolchain.sh) stages
+as absolute paths instead. Without them, [build.sh](build.sh) stages
 the CLI with `tools/compiler-cycle native` (Linux x86-64 only) and builds
 `rt-build` from `compiler/hirsel-runtime-build`, so a standard Linux x86-64
 runner needs no installed toolchain and no Buck2 or Cargo. The build installs
@@ -30,13 +30,21 @@ The generated policy pins Git,
 Hirsel and the runtime builder by digest, restricts their command prefixes
 and fixes the checkout and child environment. Rebuild when these change.
 The first argument must approve the embedded policy and all three profiles.
+[exec_policy.hirsel](exec_policy.hirsel) generates both the approval file and
+the kernel constants that embed it; the build runs it through the staged
+emitter. `build.sh` is the only shell left here. Exec reads its policy when the
+program is built, pinning each tool by real path and digest, so something
+other than an Exec-granted Hirsel program must write the first policy, and
+the runtime input list comes from `runtime/inputs.sh`. Its
+`workspace`, `inspect`, `runner`, `kit` and `fixtures` modes cover the other
+bootstrap steps.
 
 ```bash
 export HIRSEL_CACHE_DIR="$HOME/.cache/hirsel"
 tools/hirsel-ci/build.sh linux-x86_64
 tools/hirsel-ci/build.sh all "$kit" "$builder" "$sdk"
 for target in linux-x86_64 linux-arm64 darwin-arm64; do
-  tools/hirsel-ci/inspect.sh "$target"
+  tools/hirsel-ci/build.sh inspect "$target"
 done
 D="$PWD/target/hirsel-ci/linux-x86_64"
 hirsel_ci() { "$D/native-ci" "--hirsel-exec=$D/exec.hcfg git,hirsel,rt-build" "$@"; }
@@ -54,12 +62,12 @@ Run the CI laws in a fresh relative workspace from the checkout root.
 ```bash
 export HIRSEL="$kit/hirsel"
 mkdir -p target
-tools/hirsel-ci/workspace.sh target/ci-laws
+tools/hirsel-ci/build.sh workspace target/ci-laws
 "$HIRSEL" test target/ci-laws/ci --all --frozen --rerun --no-cache-write -j 2 --test-timeout 300
 ```
 
 * Native commands and gates skip the retired trees that `verify-clean`
-  refuses (`crates/`, `tools/buck2/`, `tools/ci/` and Buck, Cargo and Rust
+  refuses (`crates/`, `tools/buck2/` and Buck, Cargo and Rust
   files). Changes there select no package.
 * `graph` reads every tracked `hirsel.hcfg` with the toolchain's HCFG parser.
   Nodes are package directories, so fixtures may reuse a package name.
@@ -164,7 +172,7 @@ hirsel_ci lint
   and witness share that revision and resolve typed QUIC from `core/vendor`.
 * Populate `packages/` with the vendor closure and the platform auth roots
   for `tools/toolchain-dist/platform`. Resolution stays offline.
-* On Linux x86-64, run `tools/hirsel-ci/native/fixtures.sh INPUTS` with
+* On Linux x86-64, run `tools/hirsel-ci/build.sh fixtures INPUTS` with
   `RT_BUILD` set to populate the input directory's `macho/` and
   `launcher/host/` test fixtures. The package tests also use the checkout's
   `core/programs/wasm_laws`. The pinned CLI needs its matching installed
@@ -225,9 +233,9 @@ mkdir "$D/bin"
 printf '#!/bin/sh\nexec "%s/native-ci" --hirsel-exec="%s/exec.hcfg git,hirsel,rt-build" "$@"\n' "$D" "$D" > "$D/bin/hirsel-ci"
 chmod +x "$D/bin/hirsel-ci"
 export PATH="$D/bin:$PATH"
-tools/hirsel-ci/kits.sh linux-x86_64 "$HIRSEL"
+tools/hirsel-ci/build.sh kit linux-x86_64 "$HIRSEL"
 for target in linux-arm64 darwin-arm64; do
-  tools/hirsel-ci/kits.sh "$target" "$host_cli_dir/$target/hirsel"
+  tools/hirsel-ci/build.sh kit "$target" "$host_cli_dir/$target/hirsel"
 done
 ```
 
@@ -249,8 +257,8 @@ compiler workers, products, SDKs and installer inputs needed for a release.
 
 ## Workflows
 
-The templates under `workflows/` are inactive. Existing workflows and
-`tools/ci` still apply. Strict `verify-clean` refuses the legacy files in
+The templates under `workflows/` are inactive. Existing workflows still
+apply. Strict `verify-clean` refuses the legacy files in
 this checkout. Use `verify-clean --report` for the inventory during migration.
 
 The Linux x86-64 runner stages its CLI and `rt-build` from the checkout.
