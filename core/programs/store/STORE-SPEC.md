@@ -1853,7 +1853,7 @@ Store file I/O must preserve the durability, cancellation and alignment contract
 
 **`F_BARRIERFSYNC` is rejected (D5).** It orders writes without forcing them to media, and Apple documents no durability guarantee for it. Store has one durability class, `host.sync`. A weaker class on one host would give the Store a different crash model there, and Linux has no matching primitive. If a Mac measurement later shows `F_FULLFSYNC` is the bottleneck after group commit, an ordering-barrier class is added to this spec for both hosts first.
 
-**Enforced at link time.** The Darwin libSystem allowlist leaves out `fsync` and `fdatasync` ([FFI-3](../../../docs/spec/foreign.md#ffi-3-archives-are-admitted-by-their-pin-before-linking)). So a runtime path or a foreign archive that forgets `F_FULLFSYNC` fails to link for Darwin on every Linux CI run. A second law reads every member of each Darwin runtime archive, linked or not, and is red when one references either name (`tools/buck2/native-toolchain/darwin_sync_ban.py`, bound for each Darwin row of the runtime targets).
+**Enforced at link time.** The Darwin libSystem allowlist leaves out `fsync` and `fdatasync` ([FFI-3](../../../docs/spec/foreign.md#ffi-3-archives-are-admitted-by-their-pin-before-linking)). So a runtime path or a foreign archive that forgets `F_FULLFSYNC` fails to link for Darwin on every Linux CI run. The `darwin-archive` CI gate reads the Darwin runtime object and is red when it imports a name outside that allowlist, so either name is refused before any link (`tools/hirsel-ci/runtime.hirsel`).
 
 ### 3.4 Recovery, step by step (`open`)
 
@@ -6382,7 +6382,7 @@ A restore reads the staged copy once bounded by `EXPORT.end`, frame by frame. Be
 
 **Capture and backup.** The files above, written into a directory, are a *capture*: the stamped image as the Store wrote it, with the confidentiality of the Store's own directory and no more. A capture stays in the host's private scratch. A deploy export and a restore's staging are captures. A *backup* is a capture sealed into HSE1 objects and signed, as below. It is the only form in which a capture leaves the host's custody: `hirsel store backup` writes nothing else to its target, and `hirsel store restore` and `hirsel store repair` take no capture as an operator's source. A directory that holds a capture and no `BACKUP` is not a backup. Store has no reader for it as one and no rule that recognises it, so a restore from it is `Scratch(Io(NotFound))`, the answer an empty directory gets. Only backups are sealed. The live Store, its journal and packs, and a capture stay as the Store wrote them until PQC Phase 2.
 
-**The sealed backup.** HSE1 is the envelope of `crates/hirsel-core-net/src/host/hse1/`, and its integers are big-endian. The *stream* is the capture's regular files, concatenated in ascending bytewise order of their paths in the capture. The *table* is the `std.codec` encoding of `BackupTable`, which gives each file's path and length in that order. A backup holds `objects` HSE1 objects, numbered by ordinal from 0:
+**The sealed backup.** HSE1 is the envelope of `core/core/hse1.hirsel`, and its integers are big-endian. The *stream* is the capture's regular files, concatenated in ascending bytewise order of their paths in the capture. The *table* is the `std.codec` encoding of `BackupTable`, which gives each file's path and length in that order. A backup holds `objects` HSE1 objects, numbered by ordinal from 0:
 
 | Ordinal | Purpose | Plaintext |
 |---|---|---|

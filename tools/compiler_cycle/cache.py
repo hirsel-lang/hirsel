@@ -11,7 +11,6 @@ import json
 import os
 from pathlib import Path
 import platform
-import re
 import shutil
 import stat
 import struct
@@ -157,21 +156,6 @@ def _bootstrap_recheck_layout(root: Path, source: Path, seed: Path, tasks_shell:
     return source / "bootstrap/hirsel"
 
 
-def _bootstrap_protocol_layout(root: Path, source: Path, protocol: str | None, seed: Path, tasks_shell: bytes | None):
-    # Older seeds read the protocol from Cargo members. Stage a compiler that
-    # understands this checkout in a private view that also has those paths.
-    for path in ("compiler", "core", "config/schema", "tools/sdk-bindings/rust",
-                 "docs", "proofs/checked-ir", "tools/self-hosting", "tools/native-toolchain",
-                 "tools/compiler_cycle/hirsel-build-cache"):
-        shutil.copytree(root / path, source / path, symlinks=True, copy_function=os.link,
-                        ignore=shutil.ignore_patterns("target", "node_modules", "__pycache__"))
-    shutil.copytree(root / "tools/sdk-bindings/rust", source / "crates/hirsel-client/src", copy_function=os.link)
-    if protocol:
-        shutil.copytree(root / "tools/sdk-bindings/client/protocol", source / protocol, symlinks=True)
-    stage_hirsel(source / "bootstrap", root=source, refresh_units=False, tasks_shell=tasks_shell, seed=seed)
-    return source / "bootstrap/hirsel"
-
-
 def stage_hirsel(
     dest: Path | None = None,
     *,
@@ -193,7 +177,7 @@ def stage_hirsel(
         cmd.append("--no-refresh-units")
     with ExitStack() as staging:
         if tasks_shell is not None:
-            # Native staging requires a checkout-relative regular file even for external Buck outputs.
+            # Native staging requires a checkout-relative regular file.
             work = staging.enter_context(tempfile.TemporaryDirectory(dir=root, prefix=".tasks-shell-"))
             local = Path(work) / "shell"
             local.write_bytes(tasks_shell)
@@ -202,11 +186,6 @@ def stage_hirsel(
         def run_stage() -> subprocess.CompletedProcess:
             # Older seeds refuse this layout: stage a compiler that reads it, then rerun the checked stage with it.
             proc = subprocess.run(cmd, cwd=root, capture_output=True, text=True)
-            if proc.returncode and (missing := re.search(r"missing file: (?:(crates/[a-z0-9-]+/client/protocol)/codec\.d\.ts"
-                                                         r"|crates/hirsel-client/src/protocol\.rs)$", proc.stderr.strip())):
-                work = Path(staging.enter_context(tempfile.TemporaryDirectory(dir=root, prefix=".protocol-seed-")))
-                cmd[0] = str(_bootstrap_protocol_layout(root, work, missing[1], seed, tasks_shell))
-                proc = subprocess.run(cmd, cwd=root, capture_output=True, text=True)
             if proc.returncode and "contracts.json must pin exactly one rechecked claim" in proc.stderr:
                 work = Path(staging.enter_context(tempfile.TemporaryDirectory(dir=root, prefix=".recheck-seed-")))
                 cmd[0] = str(_bootstrap_recheck_layout(root, work, seed, tasks_shell))
@@ -258,19 +237,60 @@ def build_tasks_shell(cli: Path, root: Path = ROOT) -> bytes:
         return _read_regular_nofollow(Path(work) / "sim.shell", max_bytes=64 << 20)
 
 
-def stage_tasks_kit(dest: Path, *, root: Path = ROOT, tasks_shell: bytes | None, seed: Path | None = None) -> dict:
-    """Stage `dest` with `tasks_shell`, relinking it when this checkout's Tasks ABI refuses it.
+# The sources `build_tasks_shell` links. A shell is current only for the fingerprint of these trees.
+TASKS_SHELL_TREES = ("runtime/hirsel-direct-shells", "runtime/hirsel-native-tests", "compiler/hirsel-runtime-build")
+TASKS_SHELL_INPUTS = "tasks-shell.inputs.json"
 
-    Seeds and cached kits carry the shell of the ABI they were built at; a slot bump at HEAD refuses it."""
+
+def tasks_shell_inputs_fingerprint(root: Path = ROOT) -> str:
+    """SHA-256 over the tracked and untracked files of TASKS_SHELL_TREES, as the working tree holds them."""
+    listed = subprocess.run(["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--",
+                             *TASKS_SHELL_TREES], cwd=root, capture_output=True, check=True).stdout
+    h = hashlib.sha256(b"hirsel.tasks-shell.inputs.v1\0")
+    for rel in sorted(set(filter(None, listed.split(b"\0")))):
+        path = root / os.fsdecode(rel)
+        if path.is_symlink():
+            data = b"link:" + os.fsencode(os.readlink(path))
+        elif path.is_file():
+            data = _read_regular_nofollow(path)
+        else:
+            continue
+        _hash_field(h, rel)
+        _hash_field(h, data)
+    return h.hexdigest()
+
+
+def _recorded_tasks_inputs(dest: Path) -> dict | None:
+    path = dest / TASKS_SHELL_INPUTS
+    if path.is_symlink() or not path.is_file():
+        return None
     try:
-        return stage_hirsel(dest, root=root, refresh_units=False, tasks_shell=tasks_shell, seed=seed)
-    except Refused as exc:
-        if tasks_shell is None or "invalid --tasks-shell: standalone.read_shell refused" not in str(exc):
-            raise
+        return json.loads(_read_regular_nofollow(path, max_bytes=4096))
+    except ValueError:
+        return None
+
+
+def stage_tasks_kit(dest: Path, *, root: Path = ROOT, tasks_shell: bytes | None, seed: Path | None = None) -> dict:
+    """Stage `dest` with `tasks_shell` when `dest` records it as linked from this checkout's shell sources.
+
+    Seeds and cached kits carry the shell of the sources they were built from. Any other shell, or one
+    this checkout's Tasks ABI refuses, is relinked with the staged CLI and recorded beside the kit."""
+    inputs = tasks_shell_inputs_fingerprint(root)
+    if tasks_shell is not None and _recorded_tasks_inputs(dest) == {
+            "inputs": inputs, "tasks_shell_digest": sha256_bytes(tasks_shell)}:
+        try:
+            return stage_hirsel(dest, root=root, refresh_units=False, tasks_shell=tasks_shell, seed=seed)
+        except Refused as exc:
+            if "invalid --tasks-shell: standalone.read_shell refused" not in str(exc):
+                raise
+    (dest / TASKS_SHELL_INPUTS).unlink(missing_ok=True)
     (dest / "toolchain/tasks-shell").unlink(missing_ok=True)
     stage_hirsel(dest, root=root, refresh_units=False, seed=seed)
     shell = build_tasks_shell(dest / "hirsel", root)
-    return stage_hirsel(dest, root=root, refresh_units=False, tasks_shell=shell, seed=dest / "hirsel")
+    doc = stage_hirsel(dest, root=root, refresh_units=False, tasks_shell=shell, seed=dest / "hirsel")
+    atomic_write_bytes(dest / TASKS_SHELL_INPUTS,
+                       canonical_json({"inputs": inputs, "tasks_shell_digest": sha256_bytes(shell)}), mode=0o400)
+    return doc
 
 
 def ensure_staged_hirsel(dest: Path | None = None, *, root: Path = ROOT, refresh_units: bool = True) -> Path:
@@ -340,18 +360,13 @@ def emit_config_projections(exporter: Path | str, request: dict[str, str]) -> di
 
 def project_config_corpus(exporter: Path | str, output: Path, *, root: Path = ROOT) -> tuple[str, int]:
     """Emit canonical repository *.hcfg projections using the staged zero-import exporter."""
-    import sys
+    from tools.lib import hcfg
 
-    tools_dir = str(Path(root) / "tools")
-    if tools_dir not in sys.path:
-        sys.path.insert(0, tools_dir)
-    from check_boundaries import hcfg, package_manifests
-    from check_file_lengths import git_paths, snapshot
-
-    paths = git_paths(root, "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", "*.hcfg")
-    files = snapshot(root, None, set(paths))
-    staged = package_manifests(root, staged=True)
-    request = {hcfg.projection_key("--auto", data): data.hex() for data in (*files.values(), *staged.values())}
+    listed = subprocess.run(["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", "*.hcfg"],
+                            cwd=root, capture_output=True, check=True).stdout
+    files = [file.read_bytes() for rel in sorted(set(filter(None, listed.split(b"\0"))))
+             if (file := Path(root) / os.fsdecode(rel)).is_file() and not file.is_symlink()]
+    request = {hcfg.projection_key("--auto", data): data.hex() for data in files}
     records = emit_config_projections(exporter, request)
     raw = (json.dumps(records, sort_keys=True, allow_nan=False) + "\n").encode()
     atomic_write_bytes(Path(output), raw, mode=0o444)
@@ -492,8 +507,7 @@ def stage_source_tools(root: Path = ROOT) -> dict[str, Path] | None:
 def _native_tasks_shell(root: Path, dest: Path) -> bytes | None:
     if sys.platform != "linux" or platform.machine() != "x86_64":
         return None
-    # Buck calls stage_native_cli before each build. Consume the materialized
-    # //tools/target-shell:sim-shells[x86_64-unknown-linux-gnu] output without starting Buck recursively.
+    # An explicitly supplied Linux x86-64 Sim shell wins over the cached kit's.
     if shell := os.environ.get("HIRSEL_TARGET_SHELL_X86_64"):
         return _read_regular_nofollow((root / shell).resolve(strict=True), max_bytes=64 << 20)
     record = dest / "record.json"
@@ -533,25 +547,6 @@ def stage_native_cli(root: Path = ROOT) -> Path | None:
     if not (dest / "hirsel").is_file() or not (dest / "toolchain/shell").is_file():
         raise Refused(f"incomplete hirsel-native stage: {dest}")
     return dest
-
-
-def fma_object(digest: str) -> Path:
-    if len(digest) != 64 or not all(c in "0123456789abcdef" for c in digest):
-        raise Refused("invalid baseline FMA pin")
-    path = cache_root() / "baseline-fma" / digest / "baseline-fma.o"
-    if path.parent.is_symlink() or path.parent.parent.is_symlink():
-        raise Refused("symlinked baseline FMA cache directory")
-    return path
-
-
-def read_fma(digest: str) -> bytes:
-    path = fma_object(digest)
-    if path.is_symlink() or not path.is_file() or path.stat().st_mode & 0o222:
-        raise Refused(f"missing, writable or symlinked baseline FMA input: {path}")
-    data = path.read_bytes()
-    if sha256_bytes(data) != digest:
-        raise Refused("baseline FMA object differs from the verified pin")
-    return data
 
 
 class NativeBuildCache:

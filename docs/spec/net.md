@@ -638,8 +638,8 @@ configuration and are not program connects (NET-11).
 The check has two parts, kept apart because they depend on different things.
 
 1. **Address class.** A pure function of the address: `net.class(ip)` must be `Public`.
-   It runs in the same preflight as the rule match (`hirsel_core_net::address_denial`,
-   called by the native runtime in `crates/hirsel-rt-host/src/net/addr.rs`). That is before issue, with no
+   It runs in the same preflight as the rule match (`net.class` in
+   `core/core/net.hirsel`). That is before issue, with no
    host effect and no replay point passed. NET-6's own refusals come first: an
    IPv4-mapped IPv6 address, an unscoped `fe80::/10` and the unspecified address are
    already `Denied` by every rule, whatever its reach. A replay makes the same check from
@@ -1646,9 +1646,9 @@ the named discards of Order and loss. For a standalone socket the trace lists ea
 the host kept after splitting the records it took from the kernel and filtering them. For a
 member it lists each datagram the
 intake wrote into the member's queue. The ingress filter, a full queue, a dropped member and
-a cut record discard before that point, so they never appear in the trace. The harness is the
-existing socket-transfer tests (`crates/hirsel-rt-reactor/src/reactor/tests.rs`). Its oracle is
-that trace, not the sender's sequence: a loopback kernel may drop on a full queue, and only
+a cut record discard before that point, so they never appear in the trace. The harness is a
+socket-transfer law over the reactor; its Rust form is at tag `archive/rust-reference` and it is
+not built in Hirsel. Its oracle is that trace, not the sender's sequence: a loopback kernel may drop on a full queue, and only
 the trace tells that drop from a transfer error.
 
 **Replay.** The grant snapshot holds each UDP rule's direction, prefix and ports. An issue

@@ -31,8 +31,6 @@ class Changes:
 
 
 sys.path.insert(0, str(ROOT / 'tools'))
-import check_boundaries
-import check_file_lengths
 import check_repo_hygiene
 import check_workflows
 
@@ -56,11 +54,6 @@ def editor_input(path, gated=None):
     return corpus_manifest.is_editor_input(ROOT, path, gated)
 
 
-def notices_input(path):
-    return (under(path, 'tools/native-toolchain', 'tools/toolchain-dist')
-            or ('/' not in path and path.startswith('NOTICES') and path.endswith('.md')))
-
-
 def _library_hirsel(paths, root):
     return any(under(path, root) and not under(path, f'{root}/tests') and path.endswith('.hirsel') for path in paths)
 
@@ -72,7 +65,6 @@ def checks(changes):
     def touches(*roots):
         return any(under(path, *roots) for path in paths)
 
-    hirsel = any(path.endswith('.hirsel') for path in paths)
     core_hirsel = _library_hirsel(paths, 'core/core')
     std_hirsel = _library_hirsel(paths, 'core/std')
     editor_full = full or touches(EDITOR, corpus_manifest.REGISTRY)
@@ -81,9 +73,7 @@ def checks(changes):
     editor_args = [] if editor_full else ['--paths', *('./' + path for path in editor_paths)]
 
     return [
-        ('file lengths', full or bool(paths), lambda: check_file_lengths.check_changed(ROOT, full_tree=full)),
         ('repo hygiene', full or bool(paths), lambda: check_repo_hygiene.check(ROOT, None if full else paths)),
-        ('boundaries', full or hirsel, lambda: check_boundaries.check(ROOT)),
         ('workflows', full or touches('.github'), lambda: check_workflows.check(ROOT)),
         # The standalone checker reads core and std declarations projected from their sources.
         ('checker projections', full or core_hirsel or std_hirsel or touches(
@@ -102,7 +92,6 @@ def checks(changes):
         ('xxh3 projection', touches('tools/native-toolchain/wasm32/xxh3.cpp', 'compiler/hirsel-compiler/project_xxh3.py',
                                     'compiler/hirsel-compiler/native_xxh3.hirsel'),
          lambda: script('compiler/hirsel-compiler/project_xxh3.py', '--check')),
-        ('notices', full or any(map(notices_input, paths)), lambda: script('tools/toolchain-dist/notices.py', '--check')),
         # The rolling and release tags read this floor; it must stay derivable from its terms.
         ('distribution floor', full or touches(*FLOOR_INPUTS),
          lambda: script('tools/toolchain-dist/release_version.py', '--floor')),

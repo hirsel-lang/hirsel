@@ -1460,8 +1460,8 @@ The user cache root (`HIRSEL_CACHE_DIR`, else `$XDG_CACHE_HOME/hirsel`, else
 fetched packages and each registry's verified state (`packages`), and guest
 archives assembled from package sources (`guest-archives`). The self-hosted
 toolchain also keeps sealed build packs in `native-build-cache`, with
-`native-build-cache.key` and `native-build-cache.lock` beside it. `hirsel
-self-host` and the native `check`, `build` and `test` share it across every
+`native-build-cache.key` and `native-build-cache.lock` beside it. Self-host
+staging and the native `check`, `build` and `test` share it across every
 workspace when no explicit cache or `--store` is given. Only stores in the
 workspace or the user cache root are written: `check` and `build` refuse any
 other absolute `--store`, and `test` only reads one. Removing the three

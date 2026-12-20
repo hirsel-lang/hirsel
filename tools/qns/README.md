@@ -57,7 +57,7 @@ The CLI writes build outputs only beneath its working directory, so the work dir
 inside the checkout. Use `target/qns/work`, which is ignored by git.
 `.github/workflows/linux-ci.yml` writes the policy inline and is the reference.
 
-```
+```bash
 work=$PWD/target/qns/work
 hirsel build tools/qns/gate --offline --grant Stdout --grant Clock --grant Random \
   --grant ReadOnlyDir=/ --dir "$work" --grant "Exec=target/qns/exec.hcfg hirsel,endpoint,identity" \

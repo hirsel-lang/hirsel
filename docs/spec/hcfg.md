@@ -753,11 +753,11 @@ backslashes, or empty, `.` or `..` path components. See
 
 [input]: ../../compiler/hirsel-source/lex.hirsel
 [data-parser]: ../../compiler/hirsel-source/hcfg.hirsel
-[scalar-reader]: ../../crates/hirsel-data/src/scalar.rs
-[data-reader]: ../../crates/hirsel-data/src/read.rs
-[data-limits]: ../../crates/hirsel-data/src/lib.rs
-[data-editor]: ../../crates/hirsel-data/src/edit.rs
-[project-roots]: ../../crates/hirsel-config-schema/src/lib.rs
+[scalar-reader]: ../../compiler/hirsel-source/number.hirsel
+[data-reader]: ../../compiler/hirsel-source/schema.hirsel
+[data-limits]: ../../compiler/hirsel-source/hcfg.hirsel
+[data-editor]: ../../compiler/hirsel-cli-args/dep_edit_core.hirsel
+[project-roots]: ../../compiler/hirsel-os-worker/dp_workspace.hirsel
 [pkg-schema]: ../../config/schema/schemas/pkg_v1.hirsel
 [grant-schema]: ../../config/schema/schemas/grants.hirsel
 [manifest-loader]: ../../compiler/hirsel-cli-args/pkg_capture.hirsel

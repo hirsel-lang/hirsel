@@ -769,7 +769,7 @@ The four H outcomes:
 
 `StoreId`, `StorageKind`, `Caller`, `Limit`, `Why`, `Fault`, `StoreCapacity`, `Error`, `Db`, `Branch`, `CallId`, `CallInfo`, `Mark`, `Ticket`, `Read`, `StoreFailure`, `Outcome`, `Undone`, `Done`, `Bound`, `Limits`, `Resume`, `Page`, `Resumed`, `Tx`, `Snapshot`, `splitmix64`, `memory`, `fence_level`, `is_disk`, `identity`, `main_branch`, `snapshot`, `snapshot_of`, `branch`, `adopt`, `delete_branch`, `version`, `follow`, `Receipt`, `Stop`, `Plan`, `CallReserve`, `call_reserves`, `ServeError`, `Reserve`, `Pending`, `Served`, `next_call_info`, `stream_retention_ms`, `untried`, `serve`, `conclude`, `info`, `run`, `run_on`, `run_with_reply`, `durable`, `sync_notices`, `acknowledge`, `body_capacity`, `RequestDigest`, `request_digest`, `Stored`, `RowSchemas`, `Readers`, `Table`, `IndexKind`, `Index`, `row_schemas`, `fetch_bytes`, `fetch`, `key_span`, `published_value`, `reads_key`, `system_table`, `table`, `put`, `delete`, `Looked`, `Seen`, `Change`, `changes`, `stage_export_migration`, `export_system_get`, `staged_snapshot`, `PreparedTarget`, `validate_preparation`, `write_prepared`, `ValidatedImport`, `validate_prepared`, `Imported`, `ImportWork`, `reserve_import`, `import_trees`, `imported_digest`, `prepared_matches`, `identity_words`, `Cutover`, `retained_main_after`, `open`, `open_read_only`, `checkpoint`, `CallRecord`, `StopKind`, `Recorded`, `recorded`, `law_call_reserve`.
 
-Within `"store"` they may be distributed across `store.hirsel`, `store-api-types.hirsel` and `store-coordinators.hirsel` by declaration. No file exceeds its `tools/file_length_ratchet.json` entry, which is 5,153 lines for `store.hirsel`. `law_call_reserve` stays public at the root, allow-listed in `tools/check_boundaries.py`.
+Within `"store"` they may be distributed across `store.hirsel`, `store-api-types.hirsel` and `store-coordinators.hirsel` by declaration. No file exceeds its `tools/file_length_ratchet.json` entry, which is 5,153 lines for `store.hirsel`. `law_call_reserve` stays public at the root, allow-listed by the `boundaries` gate in `tools/hirsel-ci/repo.hirsel`.
 
 ### 7.2 Private declarations (269)
 
@@ -792,7 +792,7 @@ Notes:
 - A private declaration that names a root type is rewritten over the internal representation (R2) before it moves. For example, `JournalCommit` carries a `format.CallRecordRep` and the root keeps public `CallRecord`.
 - `call_info` builds the public `CallInfo`, so it stays at the root.
 - `ProposedMain` carries `HistoryActivation`, so it stays at the root and `pages` gets resolved roots.
-- Only the four test-only helpers move to `store_law_schema.hirsel` (`[tests.sources]`, module `"store"`). Public `law_call_reserve` (called by `runner-call-outcomes.hirsel:614`) is production code, so the helpers it reaches stay in production at the root; the `tools/check_boundaries.py` allow-list entry stays.
+- Only the four test-only helpers move to `store_law_schema.hirsel` (`[tests.sources]`, module `"store"`). Public `law_call_reserve` (called by `runner-call-outcomes.hirsel:614`) is production code, so the helpers it reaches stay in production at the root; the `boundaries` gate's allow-list entry stays.
 - §3.5 overrides rows of this table declaration by declaration (for example `disk_session` stays at the root and `JournalReplay` lands with `pager`).
 
 ---

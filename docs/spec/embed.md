@@ -739,8 +739,8 @@ chosen by a run-time value, such as `Trust` (`System | Roots(b)`), is retained b
 program that uses the shared operation, so it cannot be refused by reach. On iOS every such
 capability is provided.
 
-Inherited listeners are not a refusal. The standalone entry takes them
-(`crates/hirsel-rt-host/src/entry.rs`), and the embedded launch never runs that entry. So an
+Inherited listeners are not a refusal. Only the standalone native launch takes them
+([descriptor 3](net.md)), and the embedded launch never runs that path. So an
 embedded program sees exactly what a standalone program started without activation sees.
 
 | Capability | iOS | Rule amended |
@@ -831,9 +831,9 @@ applies its own local trust policy. That policy may include revocation and distr
 the system already holds, and its certificate-transparency requirements. A chain that
 policy rejects gets the mapped code above, usually `Invalid`.
 
-On macOS, `Trust.System` uses the Keychain roots read through
-`rustls-native-certs`, at `crates/hirsel-rt-host/src/os_tls.rs` (`system_roots`; the
-variant mapping is `protocol_error`).
+On macOS, `Trust.System` evaluates the chain with SecTrust against the Keychain
+(`runtime/layout/stack/trust_apple.c`). The portable policy and the SecTrust status
+mapping are in `core/hosts/trust/trust.hirsel`.
 
 ## EMB-8: Refusals
 
