@@ -25,7 +25,7 @@ const client = {
     httpSubscribe(...args) {return subscribeHttp(this,...args)}
 }
 const sub = bindHttp(client,{url,fetch(...args){attempts++;return denied(...args)}}).watch()
-assert.deepEqual(await sub.done,{tag:'Forbidden'})
+assert.deepEqual(await sub.done,{tag:'ConnectDenied'})
 assert.equal(attempts,1)
 for (const match of [true,false]) {
     const attempt = await sendHttp({url, fetch: async (_url,{headers}) => {

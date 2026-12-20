@@ -120,19 +120,6 @@ fn verify_archive(file: &mut File, expected: Digest, limits: ArchiveLimits) -> R
     file.rewind().map_err(read_error)
 }
 
-/// Verify the same private archive descriptor used for admission. Create a
-/// fresh stage relative to the caller's protected directory descriptor. Remove
-/// only the newly created stage on refusal.
-pub fn extract(
-    file: &mut File,
-    expected: Digest,
-    stage_parent: &impl AsFd,
-    stage_name: &OsStr,
-    limits: ArchiveLimits,
-) -> Result<Vec<Member>> {
-    Verified::new(file, expected, limits)?.extract(stage_parent, stage_name)
-}
-
 pub(crate) struct Verified<'a> {
     file: &'a mut File,
     limits: ArchiveLimits,
@@ -554,3 +541,7 @@ impl Tree {
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[path = "archive_tests.rs"]
+mod tests;

@@ -46,6 +46,21 @@ class Store:
 
 
 class CatalogTest(unittest.TestCase):
+    def test_tagged_cores(self):
+        oracle = HERE.parents[1] / "crates/hirsel-distribution/src/statements/fixtures/oracle.json"
+        cases = [case for case in json.loads(oracle.read_bytes()) if case["op"] == "core"]
+        self.assertTrue(cases)
+        for case in cases:
+            with self.subTest(case=case["name"]):
+                result = subprocess.run([os.environ["HIRSEL_RELEASE_TOOL"], "check-core", case["input"],
+                                         *case["history"]], capture_output=True, text=True)
+                if case["expect"] == "ok":
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                else:
+                    self.assertEqual(result.returncode, 1)
+                    self.assertIn(case["expect"], result.stderr)
+                    self.assertFalse(result.stdout)
+
     def test_hosted_publication_requires_the_exact_current_owner_decision(self):
         tag, commit = "v1.2.3", "a" * 40
         verdict = decision(tag, commit)

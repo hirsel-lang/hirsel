@@ -15,14 +15,18 @@ mod setup;
 mod upgrade;
 
 use crate::{
-    Code, Digest, Failure, ReleaseSource, Result, Tag, fsx,
+    Code, Failure, ReleaseSource, Result, fsx,
     host::HOST,
     install::STATE,
     selection::{self, Invocation, LocalCompiler, Request, Resolution},
     startup::{startup_json_failure, state},
 };
 use hirsel_host_tools::{envelope as hirsel_envelope, launch as hirsel_launch};
-use rustix::{fd::OwnedFd, fs::Mode, io::Errno};
+use rustix::{
+    fd::{AsRawFd, OwnedFd},
+    fs::Mode,
+    io::Errno,
+};
 use std::{
     env,
     ffi::OsStr,
@@ -225,72 +229,12 @@ pub fn bootstrap(request: &Bootstrap<'_>, authority: &Authority<'_>) -> Result<B
     }
     Ok(Bootstrapped {
         status,
-        asset: generations::plan(&selected).asset,
+        asset: selected.asset(),
         sha256: selected.archive,
         selected: selected.tag,
         prefix,
         notes,
     })
-}
-
-pub fn with_tagged_compiler_at<T>(
-    authority: &Authority<'_>,
-    executable: &Path,
-    core: (u32, u32, u32),
-    use_compiler: impl FnOnce(&Tag, &Path, Digest) -> Result<T>,
-) -> Result<T> {
-    let home = home(executable)?;
-    let state = state(&home)?;
-    let resolve = |selection: catalog::Selection<'_>, cached_only| match catalog::resolve(
-        &home,
-        executable,
-        selection,
-        authority,
-        cached_only,
-        state.as_ref(),
-        &[],
-    ) {
-        Ok(Resolution::Release(release)) => Ok(Some(release)),
-        Ok(Resolution::Local(_)) => unreachable!("a channel resolves to a release"),
-        Err(error) if error.code == Code::ReleaseMissing => Ok(None),
-        Err(error) => Err(error),
-    };
-    let (major, minor, patch) = core;
-    let name = format!("{major}.{minor}.{patch}");
-    let mut release = None;
-    let tags = [
-        crate::Channel::Exact(format!("v{name}").parse()?),
-        crate::Channel::Exact(format!("v{name}-pre").parse()?),
-    ];
-    // One core has at most one signed tag. Try both cached spellings before
-    // contacting the catalog for a spelling that may never have existed.
-    'discovery: for cached_only in [true, false] {
-        for tag in &tags {
-            release = resolve(catalog::Selection::Bootstrap(tag), cached_only)?;
-            if release.is_some() {
-                break 'discovery;
-            }
-        }
-    }
-    let has_core = |tag: &Tag| {
-        let version = tag.version();
-        (version.major, version.minor, version.patch) == (major.into(), minor.into(), patch.into())
-    };
-    if release.is_none()
-        && let Some(latest) = resolve(catalog::Selection::Inspect(&crate::Channel::Latest), false)?
-        && has_core(&latest.tag)
-    {
-        let tag = crate::Channel::Exact(latest.tag);
-        release = resolve(catalog::Selection::Bootstrap(&tag), false)?;
-    }
-    let release = release.ok_or_else(|| {
-        Failure::new(
-            Code::ReleaseMissing,
-            format!("the signed release catalog names no tagged Hirsel release for {name}"),
-        )
-    })?;
-    let _lease = generations::ensure(&home, &release, false, authority)?;
-    use_compiler(&release.tag, &release.root.join("hirsel"), release.record)
 }
 
 pub fn run() -> Result<i32> {
@@ -624,8 +568,13 @@ fn dispatch(
                 Some(_) => return Err(Failure::input("arguments", "invalid manager arguments")),
                 None => (),
             }
-            // All compiler descendants inherit this open file description.
-            // Closing our Rust handle after a failed exec releases the lease.
+            // The native compiler binds its toolchain directory to descriptor 3.
+            let dir = if dir.as_raw_fd() <= 3 {
+                rustix::io::fcntl_dupfd_cloexec(&dir, 4)
+                    .map_err(fsx::fs("relocate generation lease"))?
+            } else {
+                dir
+            };
             rustix::io::fcntl_setfd(&dir, rustix::io::FdFlags::empty())
                 .map_err(fsx::fs("inherit generation lease"))?;
             lease = Some(dir);

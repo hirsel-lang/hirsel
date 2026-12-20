@@ -1,6 +1,6 @@
 use super::catalog;
 use crate::{
-    ArchiveLimits, Code, Digest, Failure, Locked, Owner, PathPolicy, PathStatus, Plan, Receipt,
+    ArchiveLimits, Code, Digest, Failure, Locked, Owner, PathPolicy, PathStatus, Receipt,
     ReceiptPath, Result, Tag, fsx,
     host::HOST,
     install::{RECEIPT, STATE, valid_hex, validate_receipt},
@@ -83,15 +83,6 @@ fn missing(release: &Release) -> Failure {
     )
 }
 
-pub(super) fn plan(release: &Release) -> Plan {
-    Plan {
-        selected: release.tag.clone(),
-        target: HOST.into(),
-        asset: release.tag.asset(HOST),
-        sha256: release.archive,
-    }
-}
-
 #[derive(Default)]
 pub(super) struct Admission<'a> {
     pub offline: bool,
@@ -154,7 +145,7 @@ fn supplied(path: &Path, release: &Release, copy: &mut File) -> Result<()> {
     if !metadata.is_file() {
         return Err(Failure::input("archive", "expected a regular file"));
     }
-    let name = release.tag.asset(HOST);
+    let name = release.asset();
     if metadata.len() != release.size {
         return Err(refused(Failure::integrity(format!(
             "supplied {name} has {} bytes; the signed archive has {}",
@@ -183,7 +174,7 @@ pub(super) fn admit(
             field: Some("checksum"),
             ..Failure::integrity(format!(
                 "the signed {} has digest {}, not the required checksum",
-                release.tag.asset(HOST),
+                release.asset(),
                 release.archive
             ))
         });
@@ -253,12 +244,9 @@ pub(super) fn admit(
         if let Some(path) = admission.archive {
             supplied(path, release, &mut file)?;
         } else if source != Reuse::Store {
-            authority.assets.download_to(
-                &plan(release),
-                release.size,
-                &mut file,
-                &mut interrupted,
-            )?;
+            authority
+                .assets
+                .download_to(release, &mut file, &mut interrupted)?;
         }
         let before = file
             .metadata()

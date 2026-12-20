@@ -66,16 +66,6 @@ impl Fixture {
         })
     }
 
-    pub(super) fn directory(directory: &Path, argv: Vec<OsString>) -> Self {
-        Self {
-            root: directory.join("root.pub"),
-            grants: directory.join("catalog/keys.json"),
-            catalog: directory.join("catalog"),
-            assets: directory.join("assets"),
-            argv,
-        }
-    }
-
     pub(super) fn run(&self, hooks: &dyn Hooks) -> Result<i32> {
         let read = |path: &Path, limit: usize| {
             let mut bytes = Vec::new();
@@ -114,36 +104,6 @@ impl Fixture {
             && flag == "--as-launcher"
         {
             return run_at(&authority, Path::new(launcher), argv.to_vec());
-        }
-        if let [flag, core, argv @ ..] = self.argv.as_slice()
-            && flag == "--use-tagged-compiler"
-        {
-            let version: hirsel_distribution::Tag = core.to_string_lossy().parse()?;
-            let version = version.version();
-            let core = (
-                version.major as u32,
-                version.minor as u32,
-                version.patch as u32,
-            );
-            let caller = std::env::current_exe()
-                .map_err(|error| Failure::new(Code::Filesystem, error.to_string()))?;
-            return hirsel_distribution::launcher::with_tagged_compiler_at(
-                &authority,
-                &caller,
-                core,
-                |_, compiler, record| {
-                    #[expect(
-                        clippy::disallowed_methods,
-                        reason = "test the leased compiler in the qualification session"
-                    )]
-                    let status = std::process::Command::new(compiler)
-                        .env("HIRSEL_TOOLCHAIN", format!("record:{record}"))
-                        .args(argv)
-                        .status()
-                        .map_err(|error| Failure::new(Code::Filesystem, error.to_string()))?;
-                    Ok(status.code().unwrap_or(1))
-                },
-            );
         }
         run_with(&authority, self.argv.clone())
     }

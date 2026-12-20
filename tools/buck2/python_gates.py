@@ -156,9 +156,12 @@ def python_gates(out, reads, root):
                            files_env={"HIRSEL_UPGRADE_TEST_DRIVER": "//:hirsel-native"}))
     out.append("\n" + call("hirsel_script_test", name="test-upgrade-apply", script="tools/tests/upgrade_apply.py",
                            host=True, needs_llvm=False,
-                           data=product + ["tools/tests/upgrade_read.py", "tools/tests/upgrade_launcher.py", "//tools/toolchain-dist:fixtures/synthetic_releases.py",
+                           data=product + ["tools/compiler_cycle/" + f for f in ("__init__.py", "errors.py", "seed.py", "session.py")] +
+                                ["//tools/lib:__init__.py", "//tools/lib:atomic.py", "//tools/lib:hashutil.py",
+                                 "tools/tests/upgrade_read.py", "tools/tests/upgrade_launcher.py", "//tools/toolchain-dist:fixtures/synthetic_releases.py",
                                            "//tools/toolchain-dist:install.sh.in", "//tools/toolchain-dist:validate-install"],
                            files_env={**exporter, "HIRSEL_UPGRADE_TEST_DRIVER": "//:hirsel-native",
+                                      "HIRSEL_UPGRADE_TEST_SDK": "//:hirsel-sdk-dist",
                                       "HIRSEL_UPGRADE_TEST_WORKER": "//:hirsel-distribution-bin-hirsel-install",
                                       "HIRSEL_UPGRADE_TEST_LAUNCHER": "//:hirsel-distribution-bin-hirsel-launcher",
                                       "HIRSEL_UPGRADE_TEST_FAULT_WORKER": "//:hirsel-distribution-example-fault-worker"}))
@@ -375,6 +378,7 @@ def python_gates(out, reads, root):
                                   "//tools/toolchain-dist:release_record.py", "//tools/toolchain-dist:fixtures/synthetic_releases.py",
                                   "//tools/toolchain-dist:fixtures/verification.py",
                                   "tools/native-toolchain/apple-targets.json",
+                                  "crates/hirsel-distribution/src/statements/fixtures/oracle.json",
                                   "crates/hirsel-distribution/src/statements/fixtures/corpus.json"],
                             files_env={**exporter, "HIRSEL_RELEASE_TOOL": "//:hirsel-release"},
                             needs_llvm=False))

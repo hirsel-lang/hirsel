@@ -18,7 +18,7 @@ fn refused(release: &Release, reason: impl std::fmt::Display) -> Failure {
         field: Some("verify"),
         ..Failure::integrity(format!(
             "{} has no accepted build attestation: {reason}",
-            release.tag.asset(&release.host)
+            release.asset()
         ))
     }
 }

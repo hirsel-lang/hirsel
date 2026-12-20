@@ -58,7 +58,7 @@ def direct_units(repo):
         ("installer", read("hirsel_install")),
         ("catalog.catalog", read("hirsel_install_statements")),
         ("catalog.catalog", catalog),
-        ("worker", worker[worker.index(b"pub fn discover_tagged_compiler("):]),
+        ("worker", worker[worker.index(b"pub type TaggedRefusal"):]),
         ("worker", read("minimum_profile")),
         ("minimum", read("cli_publish_minimum")),
         ("main", read("minimum_tagged_law")),

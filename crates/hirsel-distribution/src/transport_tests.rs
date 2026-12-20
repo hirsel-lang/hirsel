@@ -2,7 +2,6 @@ use super::*;
 use crate::{Channel, Status, Tag};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
 use std::{
-    fs,
     io::{BufRead, BufReader, Write},
     net::TcpListener,
     sync::{Arc, Condvar, Mutex},
@@ -23,9 +22,7 @@ const WRONG_NAME_CERT: &[u8] = include_bytes!("../testdata/native_roots/wrong_na
 
 #[derive(Clone, Copy)]
 enum Scenario {
-    Ok,
-    MaxRedirects,
-    TooManyRedirects,
+    Redirect(usize),
     Downgrade,
     Http404,
     Chunked,
@@ -72,7 +69,7 @@ impl ServerState {
             asset_path,
             plain_port: Mutex::new(0),
             trusted_port: Mutex::new(0),
-            scenario: Mutex::new(Scenario::Ok),
+            scenario: Mutex::new(Scenario::Redirect(1)),
             requests: Mutex::new(Vec::new()),
             stall_release: (Mutex::new(false), Condvar::new()),
         }
@@ -214,24 +211,10 @@ fn handle_connection<S: Read + Write>(label: &'static str, stream: S, state: &Se
 
     if path == state.asset_path {
         match scenario {
-            Scenario::Ok => {
-                send_redirect(
-                    &mut stream,
-                    &format!("https://localhost:{trusted_port}/hop/1"),
-                );
-            }
-            Scenario::MaxRedirects => {
-                send_redirect(
-                    &mut stream,
-                    &format!("https://localhost:{trusted_port}/hop/5"),
-                );
-            }
-            Scenario::TooManyRedirects => {
-                send_redirect(
-                    &mut stream,
-                    &format!("https://localhost:{trusted_port}/hop/6"),
-                );
-            }
+            Scenario::Redirect(n) => send_redirect(
+                &mut stream,
+                &format!("https://localhost:{trusted_port}/hop/{n}"),
+            ),
             Scenario::Downgrade => {
                 send_redirect(&mut stream, &format!("http://localhost:{plain_port}/hop/1"));
             }
@@ -327,26 +310,6 @@ fn send_bytes<S: Write>(stream: &mut S, status: &str, kind: &str, body: &[u8]) {
     let _ = stream.flush();
 }
 
-fn download_staged(
-    source: &ReleaseSource,
-    plan: &Plan,
-    limits: ArchiveLimits,
-    dir: &Path,
-) -> Result<Vec<u8>> {
-    let mut file = tempfile::tempfile().unwrap();
-    source.download_to(
-        plan,
-        limits.compressed.min(ARTIFACT.len() as u64),
-        &mut file,
-        &mut false,
-    )?;
-    file.rewind().unwrap();
-    let mut scratch = Vec::new();
-    file.read_to_end(&mut scratch).unwrap();
-    fs::write(dir.join(&plan.asset), &scratch).unwrap();
-    Ok(scratch)
-}
-
 struct InterruptAfterFirstChunk {
     inner: Box<dyn Read>,
     saw_chunk: bool,
@@ -400,34 +363,30 @@ fn asset_mirror_refuses_https_redirect() {
 fn release_transport() {
     let rc2: Tag = "1.1.0-rc.2".parse().unwrap();
     let rc10: Tag = "1.1.0-rc.10".parse().unwrap();
-    assert!(rc10.cmp_catalog(&rc2).is_gt());
     let build2: Tag = "1.1.0-rc.10+2".parse().unwrap();
     let build10: Tag = "1.1.0-rc.10+10".parse().unwrap();
     assert!(build2.cmp_precedence(&build10).is_eq());
-    assert!(build2.cmp_catalog(&build10).is_gt());
-
-    let plan = Plan {
-        selected: rc10.clone(),
-        target: TARGET.into(),
-        asset: rc10.asset(TARGET),
-        sha256: Digest::of(ARTIFACT),
+    let release = Release {
+        tag: rc10,
+        host: TARGET.into(),
+        archive: Digest::of(ARTIFACT),
+        size: ARTIFACT.len() as u64,
+        commit: String::new(),
+        targets: vec![TARGET.into()],
+        root: PathBuf::new(),
+        record: Digest::of(b"record"),
+        envelope: Vec::new(),
+        launcher_asset: None,
     };
-    assert_eq!(
-        plan.status(&Channel::Default, Some((&rc2, Digest::of(b"old"))), false)
-            .unwrap(),
-        Status::Available
-    );
-    assert_eq!(
-        plan.status(
-            &Channel::Default,
-            Some((&build2, Digest::of(b"other"))),
-            false
-        )
-        .unwrap(),
-        Status::Ahead
-    );
-
-    let asset_path = format!("/{}/{}", rc10.canonical(), plan.asset);
+    let status = |current| {
+        release
+            .status(&Channel::Default, current, Digest::of(b"old"), false)
+            .unwrap()
+    };
+    assert_eq!(status(&rc2), Status::Available);
+    assert_eq!(status(&build2), Status::Ahead);
+    let asset = release.asset();
+    let asset_path = format!("/{}/{}", release.tag.canonical(), asset);
     let state = Arc::new(ServerState::new(asset_path.clone()));
     let plain_port = serve_plain("plain", state.clone());
     let trusted_port = serve_tls("trusted", TRUSTED_CERT, TRUSTED_KEY, state.clone());
@@ -462,191 +421,143 @@ fn release_transport() {
             .new_agent(),
     );
 
-    state.set_scenario(Scenario::Chunked);
-    let out = tempfile::tempdir().unwrap();
-    let bytes = download_staged(&trusted, &plan, ArchiveLimits::default(), out.path()).unwrap();
-    assert_eq!(bytes, ARTIFACT);
-    let limits = ArchiveLimits {
-        compressed: 4,
-        ..ArchiveLimits::default()
+    let download = |source: &ReleaseSource, release: &Release| {
+        let mut file = tempfile::tempfile().unwrap();
+        let result = source.download_to(release, &mut file, &mut false);
+        file.rewind().unwrap();
+        let mut bytes = vec![];
+        file.read_to_end(&mut bytes).unwrap();
+        (result, bytes)
     };
-    let out = tempfile::tempdir().unwrap();
-    assert_eq!(
-        download_staged(&trusted, &plan, limits, out.path())
-            .unwrap_err()
-            .code,
-        Code::IntegrityFailure
-    );
-    assert!(fs::read_dir(out.path()).unwrap().next().is_none());
-
-    state.set_scenario(Scenario::Ok);
-    let out = tempfile::tempdir().unwrap();
-    let bytes = download_staged(&trusted, &plan, ArchiveLimits::default(), out.path()).unwrap();
-    assert_eq!(bytes, ARTIFACT);
-    let seen = state.take_requests();
-    assert_eq!(
-        seen.iter()
-            .map(|r| (r.listener, r.path.as_str()))
-            .collect::<Vec<_>>(),
-        vec![("trusted", asset_path.as_str()), ("trusted", "/hop/1")]
-    );
-    state.set_scenario(Scenario::Ok);
+    let seen = |expected: &[&str]| {
+        let requests = state.take_requests();
+        assert_eq!(
+            requests.iter().map(|r| r.path.as_str()).collect::<Vec<_>>(),
+            expected
+        );
+        assert!(
+            requests
+                .iter()
+                .all(|r| r.listener == "trusted" && r.authorization.is_none())
+        );
+    };
+    for (scenario, hops) in [
+        (Scenario::Chunked, &[][..]),
+        (Scenario::Redirect(1), &["/hop/1"]),
+        (
+            Scenario::Redirect(5),
+            &["/hop/5", "/hop/4", "/hop/3", "/hop/2", "/hop/1"],
+        ),
+    ] {
+        state.set_scenario(scenario);
+        let (result, bytes) = download(&trusted, &release);
+        result.unwrap();
+        assert_eq!(bytes, ARTIFACT);
+        seen(&[&[asset_path.as_str()][..], hops].concat());
+    }
+    state.set_scenario(Scenario::Chunked);
+    let small = Release { size: 4, ..release };
+    let (result, bytes) = download(&trusted, &small);
+    assert_eq!(result.unwrap_err().code, Code::IntegrityFailure);
+    assert!(bytes.len() <= 4);
+    let release = Release {
+        size: ARTIFACT.len() as u64,
+        ..small
+    };
+    state.set_scenario(Scenario::Redirect(1));
     let (body, length) = trusted
         .request(
             &format!("https://localhost:{trusted_port}{asset_path}"),
-            &plan.asset,
+            &asset,
             Some("secret-token"),
         )
         .unwrap();
-    let got = metadata(body, length, 1024, &plan.asset).unwrap();
+    let got = metadata(body, length, 1024, &asset).unwrap();
     assert_eq!(got, ARTIFACT);
-    let seen = state.take_requests();
-    assert_eq!(seen.len(), 2);
+    let requests = state.take_requests();
+    assert_eq!(requests.len(), 2);
     assert_eq!(
-        seen[0].authorization.as_deref(),
+        requests[0].authorization.as_deref(),
         Some("Bearer secret-token")
     );
-    assert_eq!(seen[1].authorization, None);
-
-    state.set_scenario(Scenario::MaxRedirects);
-    let out = tempfile::tempdir().unwrap();
-    let bytes = download_staged(&trusted, &plan, ArchiveLimits::default(), out.path()).unwrap();
-    assert_eq!(bytes, ARTIFACT);
-    let seen = state.take_requests();
-    assert_eq!(
-        seen.iter()
-            .map(|r| (r.listener, r.path.as_str()))
-            .collect::<Vec<_>>(),
-        vec![
-            ("trusted", asset_path.as_str()),
-            ("trusted", "/hop/5"),
-            ("trusted", "/hop/4"),
-            ("trusted", "/hop/3"),
-            ("trusted", "/hop/2"),
-            ("trusted", "/hop/1"),
-        ]
-    );
+    assert_eq!(requests[1].authorization, None);
 
     for (label, port) in [
         ("stranger", stranger_port),
         ("expired", expired_port),
         ("wrong-name", wrong_name_port),
     ] {
-        state.set_scenario(Scenario::Ok);
+        state.set_scenario(Scenario::Redirect(1));
         let source = ReleaseSource::pinned_https_with_roots(
             &format!("https://localhost:{port}"),
             trust_only(TRUSTED_CA),
         )
         .unwrap();
-        let mut partial = tempfile::tempfile().unwrap();
-        let failure = source
-            .download_to(&plan, ARTIFACT.len() as u64, &mut partial, &mut false)
-            .unwrap_err();
+        let (result, bytes) = download(&source, &release);
+        let failure = result.unwrap_err();
         assert_eq!(failure.code, Code::Unavailable, "{label}: {failure}");
         assert!(
             failure
                 .detail
                 .contains("TLS verification or handshake failed"),
-            "{label}: unexpected detail: {}",
-            failure.detail
+            "{label}: {failure}"
         );
-        assert!(
-            partial.metadata().unwrap().len() == 0,
-            "{label}: wrote partial bytes"
-        );
-        assert!(
-            state.take_requests().is_empty(),
-            "{label}: server received an HTTP request despite invalid TLS cert"
-        );
+        assert!(bytes.is_empty(), "{label}: wrote partial bytes");
+        seen(&[]);
     }
 
-    state.set_scenario(Scenario::TooManyRedirects);
-    let mut partial = tempfile::tempfile().unwrap();
-    let failure = trusted
-        .download_to(&plan, ARTIFACT.len() as u64, &mut partial, &mut false)
-        .unwrap_err();
-    assert_eq!(failure.code, Code::Unavailable);
-    assert!(
-        failure.detail.contains("exceeded five redirects"),
-        "unexpected detail: {}",
-        failure.detail
-    );
-    assert!(partial.metadata().unwrap().len() == 0);
-    let seen = state.take_requests();
-    assert_eq!(
-        seen.iter()
-            .map(|r| (r.listener, r.path.as_str()))
-            .collect::<Vec<_>>(),
-        vec![
-            ("trusted", asset_path.as_str()),
-            ("trusted", "/hop/6"),
-            ("trusted", "/hop/5"),
-            ("trusted", "/hop/4"),
-            ("trusted", "/hop/3"),
-            ("trusted", "/hop/2"),
-        ]
-    );
-
-    state.set_scenario(Scenario::Downgrade);
-    let mut partial = tempfile::tempfile().unwrap();
-    let failure = trusted
-        .download_to(&plan, ARTIFACT.len() as u64, &mut partial, &mut false)
-        .unwrap_err();
-    assert_eq!(failure.code, Code::Unavailable);
-    assert!(
-        failure.detail.contains("refused a redirect outside HTTPS"),
-        "unexpected detail: {}",
-        failure.detail
-    );
-    assert!(partial.metadata().unwrap().len() == 0);
-    let seen = state.take_requests();
-    assert_eq!(
-        seen.iter()
-            .map(|r| (r.listener, r.path.as_str()))
-            .collect::<Vec<_>>(),
-        vec![("trusted", asset_path.as_str())]
-    );
-
-    state.set_scenario(Scenario::Http404);
-    let mut partial = tempfile::tempfile().unwrap();
-    let failure = trusted
-        .download_to(&plan, ARTIFACT.len() as u64, &mut partial, &mut false)
-        .unwrap_err();
-    assert_eq!(failure.code, Code::ReleaseMissing);
-    assert!(
-        failure.detail.contains("returned HTTP 404"),
-        "unexpected detail: {}",
-        failure.detail
-    );
-    assert!(
-        !failure.detail.contains("checksum mismatch"),
-        "unexpected detail: {}",
-        failure.detail
-    );
-    assert!(partial.metadata().unwrap().len() == 0);
-    let seen = state.take_requests();
-    assert_eq!(
-        seen.iter()
-            .map(|r| (r.listener, r.path.as_str()))
-            .collect::<Vec<_>>(),
-        vec![("trusted", asset_path.as_str())]
-    );
-
-    state.set_scenario(Scenario::Truncated);
-    let out = tempfile::tempdir().unwrap();
-    let failure =
-        download_staged(&trusted, &plan, ArchiveLimits::default(), out.path()).unwrap_err();
-    assert_eq!(failure.code, Code::IntegrityFailure);
-    assert!(
-        failure.detail.contains("truncated"),
-        "unexpected detail: {}",
-        failure.detail
-    );
-    assert!(fs::read_dir(out.path()).unwrap().next().is_none());
+    let redirects = [
+        asset_path.as_str(),
+        "/hop/6",
+        "/hop/5",
+        "/hop/4",
+        "/hop/3",
+        "/hop/2",
+    ];
+    for (scenario, code, reason, paths) in [
+        (
+            Scenario::Redirect(6),
+            Code::Unavailable,
+            "exceeded five redirects",
+            &redirects[..],
+        ),
+        (
+            Scenario::Downgrade,
+            Code::Unavailable,
+            "refused a redirect outside HTTPS",
+            &redirects[..1],
+        ),
+        (
+            Scenario::Http404,
+            Code::ReleaseMissing,
+            "returned HTTP 404",
+            &redirects[..1],
+        ),
+        (
+            Scenario::Truncated,
+            Code::IntegrityFailure,
+            "truncated",
+            &redirects[..1],
+        ),
+    ] {
+        state.set_scenario(scenario);
+        let (result, bytes) = download(&trusted, &release);
+        let failure = result.unwrap_err();
+        assert_eq!(failure.code, code);
+        assert!(
+            failure.detail.contains(reason) && !failure.detail.contains("checksum mismatch"),
+            "{failure}"
+        );
+        if matches!(scenario, Scenario::Truncated) {
+            assert!(bytes.len() < ARTIFACT.len());
+        } else {
+            assert!(bytes.is_empty());
+        }
+        seen(paths);
+    }
 
     state.set_scenario(Scenario::Stall);
-    let out = tempfile::tempdir().unwrap();
-    let (body, length) = trusted.asset(&plan.selected, &plan.asset).unwrap();
+    let (body, length) = trusted.asset(&release.tag, &asset).unwrap();
     let mut reader = InterruptAfterFirstChunk {
         inner: body,
         saw_chunk: false,
@@ -656,7 +567,7 @@ fn release_transport() {
         &mut reader,
         length,
         ArchiveLimits::default().compressed,
-        &plan.asset,
+        &asset,
         &mut scratch,
     )
     .unwrap_err();
@@ -668,5 +579,5 @@ fn release_transport() {
         failure.detail
     );
     assert!(reader.saw_chunk);
-    assert!(fs::read_dir(out.path()).unwrap().next().is_none());
+    assert!(scratch.len() <= 8 && ARTIFACT.starts_with(&scratch));
 }

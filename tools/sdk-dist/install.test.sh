@@ -182,6 +182,17 @@ for i in 1 2 3 4; do
     "${alias_path[i]}" "$tag" | grep -Fx "$tag"
     run install "${args[@]}" home "$name" | grep -Fx "installed ${id[i]}"
     if [[ $i == 3 ]]; then
+        lookup=(resolve-tagged "$anchor" catalog-v1.0.1 1.0.1 "$host" home 1766000000)
+        tagged=catalog-v1.0.1/tags/v1.0.1.json
+        cached=home/.install/record-${id[1]}.json
+        mv "$tagged" original.json
+        run "${lookup[@]}" | grep -Fx "v1.0.1 ${id[1]}"
+        mv original.json "$tagged"
+        refuse 'expected a version core' resolve-tagged "$anchor" "$mirror" 1.0.1-pre "$host" home 1766000000
+        cp "$cached" saved.json
+        cp "$record" "$cached"
+        refuse "integrity_failure: cached release record ${id[1]} changed" "${lookup[@]}"
+        mv saved.json "$cached"
         activate=(activate "$anchor" catalog-v1.0.1 v1.0.1 "$host" home -)
         echo occupied >home/current
         refuse 'occupied manager path' "${activate[@]}"

@@ -21,12 +21,6 @@ impl Tag {
         self.0.cmp_precedence(&other.0)
     }
 
-    #[cfg(test)]
-    pub(crate) fn cmp_catalog(&self, other: &Self) -> Ordering {
-        self.cmp_precedence(other)
-            .then_with(|| self.canonical().cmp(&other.canonical()))
-    }
-
     pub fn asset(&self, host: &str) -> String {
         format!("hirsel-{}-{host}.tar.gz", self.canonical())
     }
@@ -201,36 +195,28 @@ pub enum Status {
     Planned,
 }
 
-#[derive(Debug)]
-pub struct Plan {
-    pub selected: Tag,
-    pub target: String,
-    pub sha256: Digest,
-    pub asset: String,
-}
+impl crate::selection::Release {
+    pub(crate) fn asset(&self) -> String {
+        self.tag.asset(&self.host)
+    }
 
-impl Plan {
-    pub fn status(
+    pub(crate) fn status(
         &self,
         channel: &Channel,
-        current: Option<(&Tag, Digest)>,
+        current: &Tag,
+        archive: Digest,
         dry_run: bool,
     ) -> Result<Status> {
-        let observed = current
-            .filter(|(tag, _)| *tag == &self.selected)
-            .map(|(_, digest)| digest);
-        if observed.is_some_and(|digest| digest != self.sha256) {
-            return Err(Failure::integrity(format!(
-                "archive checksum changed for {}",
-                self.selected.canonical()
-            )));
-        }
-        if observed.is_some() {
+        if self.tag == *current {
+            if self.archive != archive {
+                return Err(Failure::integrity(format!(
+                    "archive checksum changed for {}",
+                    self.tag.canonical()
+                )));
+            }
             return Ok(Status::Current);
         }
-        if !matches!(channel, Channel::Exact(_))
-            && current.is_some_and(|(tag, _)| !self.selected.cmp_precedence(tag).is_gt())
-        {
+        if !matches!(channel, Channel::Exact(_)) && !self.tag.cmp_precedence(current).is_gt() {
             return Ok(Status::Ahead);
         }
         Ok(if dry_run {

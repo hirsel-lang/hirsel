@@ -71,16 +71,16 @@ pub(super) fn run(
         },
         invocation.offline,
     )?;
-    let plan = generations::plan(&selected);
+    let asset = selected.asset();
     let retained = generations::lease(home, state.as_ref(), &selected)?;
-    let status = plan.status(&channel, Some((&active.tag, active.archive)), dry)?;
+    let status = selected.status(&channel, &active.tag, active.archive, dry)?;
     let facts = UpgradeFacts {
         status,
         current: Some(active.tag.version()),
         selected: selected.tag.version(),
         channel: channel.name(),
         prefix: Some(home.into()),
-        asset: &plan.asset,
+        asset: &asset,
         sha256: selected.archive,
     };
     let mut result = json!(facts);
@@ -127,7 +127,7 @@ pub(super) fn run(
                 "Would install Hirsel {} (was {}).\nasset {}\nsha256 {}\nprefix {}",
                 facts.selected,
                 active.tag.version(),
-                plan.asset,
+                asset,
                 selected.archive,
                 home.display()
             ),

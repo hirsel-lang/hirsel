@@ -66,15 +66,12 @@ fn main() {
     if args.first().is_some_and(|verb| verb == "candidate") {
         return finish(qualification::candidate(&args[1..]));
     }
-    let fixture = if args.first().is_some_and(|v| v == "qualify") {
-        Fixture::explicit(&args[1..])
-    } else {
-        let directory = std::env::var_os("HIRSEL_QUALIFICATION_DIR")
-            .expect("usage: fault-worker qualify ROOT GRANTS CATALOG ASSETS -- ARGV | candidate DIR TAG PAYLOAD");
-        Ok(Fixture::directory(
-            std::path::Path::new(&directory),
-            args.to_vec(),
-        ))
+    let fixture = match args.split_first() {
+        Some((verb, args)) if verb == "qualify" => Fixture::explicit(args),
+        _ => Err(hirsel_distribution::Failure::input(
+            "qualification",
+            "expected qualify ROOT GRANTS CATALOG ASSETS -- ARGV or candidate DIR TAG PAYLOAD",
+        )),
     };
     #[cfg(hirsel_fault_laws)]
     if let Some(fault) = fault {

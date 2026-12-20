@@ -367,21 +367,6 @@ impl Class {
     }
 }
 
-/// No two tagged records may share a MAJOR.MINOR.PATCH core because `min_hirsel` compares cores.
-#[cfg(test)]
-fn distinct_core<'a>(tag: &Tag, tagged: impl IntoIterator<Item = &'a Tag>) -> Result<()> {
-    if Class::of_tag(tag).is_rolling() {
-        return Ok(());
-    }
-    let core = |t: &Tag| (t.version().major, t.version().minor, t.version().patch);
-    require(
-        tagged.into_iter().all(|other| {
-            other == tag || Class::of_tag(other).is_rolling() || core(other) != core(tag)
-        }),
-        "repeated tagged core",
-    )
-}
-
 pub(crate) fn valid_tag(tag: &Tag) -> bool {
     !Class::of_tag(tag).is_rolling() || rolling_identity(tag).is_some()
 }

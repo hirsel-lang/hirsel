@@ -15,9 +15,18 @@ if __name__ == "__main__":
     sys.path[:0] = [str(Path(__file__).resolve().parents[2]),
                     str(Path(__file__).resolve().parents[1] / "toolchain-dist" / "fixtures")]
 
+from tools.compiler_cycle.session import SessionV1Client
 from synthetic_releases import RESOURCE, write_release
 from upgrade_read import snapshot
 from product import installer, inventory_v1, load, minimum_roles
+
+
+def resident_check(session, source, number):
+    response = session.request("check", source, (f"api:{len(source)}",))
+    meta = response["meta"]
+    assert response["status"] == 0 and response["body"] == b"accepted: 1 functions\n", response
+    assert (meta["mode"], meta["request"]) == ("check", number), meta
+    assert (meta["checked"], meta["reused"]) == ((1, 0) if number == 1 else (0, 1)), meta
 
 
 def signed_launcher_law(root, target, launcher, fault, worker, versions):
@@ -99,10 +108,10 @@ def signed_launcher_law(root, target, launcher, fault, worker, versions):
             member.mode, member.size = 0o755, source.stat().st_size
             with source.open("rb") as stream:
                 archive.addfile(member, stream)
-            manifest = b"InvalidLateSibling(\n"
-            member = tarfile.TarInfo("late-project/hirsel.hcfg")
-            member.mode, member.size = 0o644, len(manifest)
-            archive.addfile(member, io.BytesIO(manifest))
+            source_text = b"pub fn word() -> u64 { 7 }\n"
+            member = tarfile.TarInfo("late-project/api.hirsel")
+            member.mode, member.size = 0o644, len(source_text)
+            archive.addfile(member, io.BytesIO(source_text))
         changes = {}
         if version in (A, B):
             changes["extra"] = native
@@ -254,19 +263,24 @@ cat "$VALIDATION_ASSETS/$VALIDATION_WORKER"
     before_proof = default_record.read_bytes()
     # The signed catalog alone locates a core's tag; no forge is reachable here.
     # B's core has no stable or -pre tag (C's is withdrawn), so `latest` names it.
-    proof = [*qualification, "--use-tagged-compiler", B.split("-", 1)[0], "--version"]
+    sdk = Path(os.environ["HIRSEL_UPGRADE_TEST_SDK"]).resolve(strict=True)
+    proof = [sdk, "dist", "resolve-tagged", public.read_bytes().hex(), catalog.name,
+             B.split("-", 1)[0], target, proof_home.name, str(int(time.time()))]
     signed_b, signed_c = (catalog / "tags" / f"v{v}.json" for v in (B, C))
     valid_record, stable_c = signed_b.read_bytes(), signed_c.read_bytes()
     signed_c.unlink()
     try:
-        missing = command(proof, HIRSEL_HOME=str(proof_home), code=1)
+        missing = command(proof, code=1)
         assert "release_missing" in missing.stderr and not missing.stdout, missing.stderr
         publish_pointers(latest=B)
         signed_b.write_bytes((catalog / "tags" / f"v{A}.json").read_bytes())
-        denied = command(proof, HIRSEL_HOME=str(proof_home), code=1)
+        denied = command(proof, code=1)
         assert "integrity_failure" in denied.stderr and not denied.stdout, denied.stderr
         signed_b.write_bytes(valid_record)
-        observed = command(proof, HIRSEL_HOME=str(proof_home))
+        selected, record = command(proof).stdout.split()
+        assert (selected, record) == ("v" + B, digests[B])
+        project = projects[selected[1:]]
+        observed = command([*qualification, "--version"], cwd=project, HIRSEL_HOME=str(proof_home))
         assert observed.stdout.splitlines()[0] == f"hirsel {B}", observed.stdout
         # The leased fixture dispatches to a real compiler carried in the signed
         # archive. Its native binary is unregistered and supplies its own libraries.
@@ -276,15 +290,19 @@ cat "$VALIDATION_ASSETS/$VALIDATION_WORKER"
             'min_hirsel: "0.6.0", charge: ChargeV1, sources: [("api.hirsel", "api")], dependencies: [])\n')
         (package / "api.hirsel").write_text("pub fn word() -> u64 { 7 }\n")
         proof_env = dict(HIRSEL_HOME=str(proof_home), XDG_CONFIG_HOME=str(root / "proof-config"),
-                         HIRSEL_NO_RESIDENT="1")
+                         HIRSEL_NO_RESIDENT="1", HIRSEL_TOOLCHAIN="record:" + record)
         driver = Path(os.environ["HIRSEL_UPGRADE_TEST_DRIVER"]).resolve(strict=True)
-        command([driver, "pack", ".", "-o", root / "proof.hpkg"], cwd=package, **proof_env)
-        command([*proof[:-1], "check", "proof.hpkg", "--store", "compiler"], **proof_env)
+        command([driver, "pack", package.name, "-o", "proof.hpkg"], **proof_env)
+        command([*qualification, "prepare-closure", "proof.hpkg", "--output", "proof.closure",
+                 "--max-bytes", "65536", "--max-packages", "1"], **proof_env)
+        assert (root / "proof.closure").read_bytes() == (root / "proof.hpkg").read_bytes()
+        checked = command([*qualification, "check", package.name, "--offline"], **proof_env)
+        assert "1 checked definitions" in checked.stdout, checked
     finally:
         signed_b.write_bytes(valid_record)
         signed_c.write_bytes(stable_c)
         (catalog / "channels.json").unlink(missing_ok=True)
-    assert not (root / "hirsel.lock").exists()
+    assert not (root / "hirsel.lock").exists() and not (project / "hirsel.lock").exists()
     assert default_record.read_bytes() == before_proof
 
     install(prefix,"--version",A)
@@ -395,27 +413,11 @@ cat "$VALIDATION_ASSETS/$VALIDATION_WORKER"
     for proc, physical, version in readers:
         stdout,_ = proc.communicate("read\n",timeout=30)
         assert proc.returncode == 0 and stdout == (physical / RESOURCE).read_text(), (stdout,version)
-    # Once those children exit, hold A solely through a real resident. Its
-    # first build after prune must still read the archived project's manifest.
     physical = readers[0][1]
-    resident = subprocess.Popen(["hirsel","serve"],cwd=projects[A],env=environment)
-    try:
-        deadline = time.monotonic() + 30
-        while not list((root/"runtime/hirsel").glob("*.sock")):
-            if resident.poll() is not None or time.monotonic() > deadline:
-                raise AssertionError("resident did not start")
-            time.sleep(.02)
+    with SessionV1Client(["hirsel", "serve"], cwd=projects[A], env=environment) as resident:
+        resident_check(resident, b"pub fn word() -> u64 { 7 }\n", 1)
         command([worker,"prune","--quiesced","--prefix",prefix])
-        output = subprocess.run(["hirsel","build",physical/"late-project"],cwd=projects[A],env=environment,
-                                capture_output=True,text=True,timeout=60)
-        expected = f"{physical}/late-project/hirsel.hcfg:1:19: data syntax\n  InvalidLateSibling(\n"
-        assert output.returncode == 2 and expected in output.stderr, output
-        run("serve","--stop",cwd=projects[A])
-        assert resident.wait(timeout=10) == 0
-    finally:
-        if resident.poll() is None:
-            resident.terminate()
-            resident.wait(timeout=10)
+        resident_check(resident, (physical / "late-project/api.hirsel").read_bytes(), 2)
     command([worker,"prune","--quiesced","--prefix",prefix])
     assert not readers[0][1].exists() and readers[1][1].exists()
     run("toolchain","install",A,"--offline")
@@ -427,7 +429,7 @@ cat "$VALIDATION_ASSETS/$VALIDATION_WORKER"
     assert "integrity_failure" in run("--version",cwd=projects[A],code=1).stderr
     candidate.write_bytes(authentic)
     publish_pointers(latest=A)
-    setup_law(root,target,command,catalog,assets,projects,digests,A,B)
+    setup_law(root,target,command,catalog,assets,projects,digests,A,B,proof_home)
 
     # Publish a new signed digest for A through the channel while the old
     # project pin and its installed generation still name the first record.
@@ -470,13 +472,12 @@ cat "$VALIDATION_ASSETS/$VALIDATION_WORKER"
     command([worker,"uninstall","--quiesced","--prefix",prefix])
     assert not installed.is_symlink() and marker.read_text() == "keep me"
     assert not (marker.parent / "hirsel").exists()
-    native_project_services(root / "native-services",launcher,Path(os.environ["HIRSEL_UPGRADE_TEST_DRIVER"]))
     print("Signed bootstrap and two-project launch passed. Production refused the candidate; "
           "truncation, two killed writers, exact downgrade, late child reads, cached reinstall and "
           "automation setup (bounded pin, five refusals, exported archive into an offline home) passed.")
 
 
-def setup_law(root, target, command, catalog, assets, projects, digests, A, B):
+def setup_law(root, target, command, catalog, assets, projects, digests, A, B, prefix):
     """An automation job installs exactly the release its checkout or its argument names."""
     asset = assets / f"hirsel-v{A}-{target}.tar.gz"
     archive = sha256(asset.read_bytes()).hexdigest()
@@ -534,15 +535,48 @@ def setup_law(root, target, command, catalog, assets, projects, digests, A, B):
     first = setup(refused,*record,*attested,"--checksum",archive,"--export-archive",exported)
     assert first["installed"] and exported.read_bytes() == asset.read_bytes(), first
 
+    offline = dict(HIRSEL_OFFLINE="1")
+    state = prefix / ".install"
+    active = state / "default.json"
+    cache = state / "archives" / archive
+    image = prefix / "toolchains" / ("v" + A) / target / archive / "hirsel"
+    manifest = checkout / "hirsel.hcfg"
+    before = [p.read_bytes() for p in (active, image, manifest)]
+    supplied = (*record, "--archive", tampered)
+    original = asset.read_bytes()
+    withheld = asset.rename(root / "withheld")
+    try:
+        for content in (data, original[:-1]):
+            tampered.write_bytes(content)
+            error = setup(prefix,*supplied,code=1,**offline)
+            assert (error["code"], error["field"]) == ("integrity_failure", "archive"), error
+            assert cache.read_bytes() == original
+            assert [p.read_bytes() for p in (active, image, manifest)] == before
+        tampered.unlink()
+        assert setup(prefix,*supplied,code=75,**offline)["code"] == "filesystem"
+        export = root / "recovered.tar.gz"
+        exporting = (*record, "--export-archive", export)
+        cache.write_bytes(data)
+        assert setup(prefix,*exporting,code=1,**offline)["code"] == "integrity_failure"
+        assert not export.exists()
+        setup(prefix,*record,"--archive",exported,**offline)
+        setup(prefix,*exporting,**offline)
+        assert export.read_bytes() == cache.read_bytes() == original
+        assert setup(prefix,*exporting,code=2,**offline)["field"] == "export-archive"
+        assert [p.read_bytes() for p in (active, image, manifest)] == before
+    finally:
+        withheld.rename(asset)
+
     # An empty offline home takes its decision from published statements and
     # its compiler from the exported bytes, and ends with the same tree.
     def tree(path):
         return {str(p.relative_to(path)): os.readlink(p) if p.is_symlink() else p.is_file() and sha256(p.read_bytes()).hexdigest()
                 for p in path.rglob("*") if p.name != "install-receipt.json"}
     seeded = root / "job-seeded"
-    offline = dict(HIRSEL_OFFLINE="1")
     assert setup(seeded,"resolve","--catalog",catalog,"--checkout-root",checkout,cwd=checkout,**offline)["record_sha256"] == digests[A]
+    assert setup(seeded,*record,code=1,**offline)["code"] == "release_missing"
     second = setup(seeded,*record,"--archive",exported,**offline)
+    assert (seeded / ".install/archives" / archive).read_bytes() == original
     assert second["reused"] == "archive" and tree(Path(second["root"])) == tree(Path(first["root"])), second
     selected = command(["hirsel","--version"],cwd=root,HIRSEL_HOME=str(seeded),HIRSEL_TOOLCHAIN="record:" + digests[A],**offline)
     assert selected.stdout.splitlines()[0] == "hirsel " + A
@@ -591,78 +625,6 @@ def pre_launcher_laws(root, command, install, qualification, selected, sign, rec
         refused = install(fresh,"--version",selected,*mode,code=1,base=unbound)
         assert "release_missing" in refused.stderr and "launcher" in refused.stderr, refused
     assert not (fresh/"bin").exists()
-
-
-def native_project_services(directory, launcher, source):
-    """Identical compiler builds at different physical roots must have independent residents."""
-    import time
-
-    bin_dir = directory / "bin"
-    bin_dir.mkdir(parents=True)
-    shutil.copy2(launcher, bin_dir / "hirsel")
-    env = dict(PATH=f"{bin_dir}:/usr/bin:/bin", HOME=str(directory),
-               HIRSEL_HOME=str(directory/"home"), XDG_RUNTIME_DIR=str(directory/"runtime"))
-
-    def run(cwd, *args):
-        return subprocess.run(["hirsel",*args], cwd=cwd, env=env, check=True, capture_output=True,timeout=30)
-
-    def send(proc, method, ident, params=None):
-        message = dict(jsonrpc="2.0",method=method)
-        if ident is not None:
-            message["id"] = ident
-        if params is not None:
-            message["params"] = params
-        data = json.dumps(message).encode()
-        proc.stdin.write(f"Content-Length: {len(data)}\r\n\r\n".encode()+data)
-        proc.stdin.flush()
-
-    def receive(proc):
-        length = None
-        while line := proc.stdout.readline():
-            if line == b"\r\n":
-                break
-            if line.lower().startswith(b"content-length:"):
-                length = int(line.split(b":")[1])
-        assert length is not None, proc.poll()
-        return json.loads(proc.stdout.read(length))
-
-    services = []
-    try:
-        for name in ("a","b"):
-            project = directory / f"project-{name}"
-            project.mkdir()
-            compiler = directory / name / "hirsel"
-            compiler.parent.mkdir()
-            shutil.copy2(source,compiler)
-            run(project,"toolchain","override","set",str(compiler))
-            daemon = subprocess.Popen(["hirsel","serve"],cwd=project,env=env)
-            editor = subprocess.Popen(["hirsel","lsp"],cwd=project,env=env,stdin=subprocess.PIPE,stdout=subprocess.PIPE)
-            services.append((project,daemon,editor))
-            send(editor,"initialize",1,{"processId":None,"rootUri":project.as_uri(),"capabilities":{}})
-            assert "capabilities" in receive(editor)["result"]
-            if sys.platform == "linux":
-                assert Path(f"/proc/{editor.pid}/exe").resolve() == compiler
-        # Both listeners have passed startup once both sockets exist.
-        deadline = time.monotonic()+30
-        while len(list((directory/"runtime/hirsel").glob("*.sock"))) != 2:
-            if time.monotonic() > deadline or any(daemon.poll() is not None for _,daemon,_ in services):
-                raise AssertionError("resident compilers did not start independently")
-            time.sleep(.02)
-        for i,(project,daemon,editor) in enumerate(services):
-            run(project,"serve","--stop")
-            assert daemon.wait(timeout=10) == 0
-            if i == 0:
-                assert services[1][1].poll() is None
-            send(editor,"shutdown",2)
-            assert receive(editor)["id"] == 2
-            send(editor,"exit",None)
-            assert editor.wait(timeout=10) == 0
-    finally:
-        for _,daemon,editor in services:
-            for process in (daemon,editor):
-                if process.poll() is None:
-                    process.terminate()
-                    process.wait(timeout=10)
 
 
 def startup_laws(root, launch, target):

@@ -1,5 +1,5 @@
 use super::*;
-use crate::{PathPolicy, statements};
+use crate::{Digest, PathPolicy, Tag, statements};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use flate2::{Compression, write::GzEncoder};
 use hirsel_config_schema::{
@@ -504,100 +504,9 @@ fn asset_mirror_flat_file_worker_and_offline() {
         manifest
     );
     fs::rename(mirror, root.join("unavailable")).unwrap();
-    let input = root.join("supplied");
-    let export = root.join("export");
-    let offline = Some(OsStr::new("1"));
-    let supplied = [&install[..], &["--archive", input.to_str().unwrap()]].concat();
-    let bytes = fs::read(generation.join("hirsel")).unwrap();
-    let active = fs::read(home.join(".install/default.json")).unwrap();
-    let cache = home
-        .join(".install/archives")
-        .join(Digest::of(&uncached.archive).to_string());
-    let mut corrupt = uncached.archive.clone();
-    corrupt[0] ^= 1;
-    for data in [
-        &corrupt[..],
-        &uncached.archive[..uncached.archive.len() - 1],
-    ] {
-        fs::write(&input, data).unwrap();
-        let failure = command(&supplied, offline).unwrap_err();
-        assert_eq!(failure.code, Code::IntegrityFailure);
-        assert_eq!(failure.field, Some("archive"));
-        assert_eq!(fs::read(&cache).unwrap(), uncached.archive);
-        assert_eq!(fs::read(generation.join("hirsel")).unwrap(), bytes);
-        assert_eq!(
-            fs::read(home.join(".install/default.json")).unwrap(),
-            active
-        );
-    }
-    fs::remove_file(&input).unwrap();
-    assert_eq!(
-        command(&supplied, offline).unwrap_err().code,
-        Code::Filesystem
-    );
-    let exporting = [
-        &install[..],
-        &["--export-archive", export.to_str().unwrap()],
-    ]
-    .concat();
-    fs::write(&cache, &corrupt).unwrap();
-    assert_eq!(
-        command(&exporting, offline).unwrap_err().code,
-        Code::IntegrityFailure
-    );
-    assert!(!export.exists());
-    fs::write(&input, &uncached.archive).unwrap();
-    command(&supplied, offline).unwrap();
-    command(&exporting, offline).unwrap();
-    assert_eq!(fs::read(&export).unwrap(), uncached.archive);
-    assert_eq!(
-        command(&exporting, offline).unwrap_err().field,
-        Some("export-archive")
-    );
     command(&install, Some(OsStr::new("1"))).unwrap();
     command(&install, None).unwrap();
     assert!(published.web.asset_requests().is_empty());
-
-    let empty = root.join("empty");
-    let catalog = root.join("catalog");
-    for (url, data) in published.web.files.lock().unwrap().iter() {
-        let local = catalog.join(url.strip_prefix("https://hirsel.ai/releases/v2/").unwrap());
-        fs::create_dir_all(local.parent().unwrap()).unwrap();
-        fs::write(local, data).unwrap();
-    }
-    let seed = |arguments: &[&str]| {
-        let invocation = Invocation::parse(
-            &project,
-            arguments.iter().copied().map(Into::into).collect(),
-            offline,
-        )
-        .unwrap();
-        dispatch(&empty, &root.join("launcher"), &invocation, &authority)
-    };
-    seed(&[
-        "toolchain",
-        "setup",
-        "resolve",
-        "--catalog",
-        catalog.to_str().unwrap(),
-        "--checkout-root",
-        project.to_str().unwrap(),
-    ])
-    .unwrap();
-    assert_eq!(seed(&install).unwrap_err().code, Code::ReleaseMissing);
-    seed(&[&install[..], &["--archive", export.to_str().unwrap()]].concat()).unwrap();
-    let seeded = empty.join(generation.strip_prefix(&home).unwrap());
-    assert_eq!(fs::read(seeded.join("hirsel")).unwrap(), bytes);
-    assert_eq!(
-        fs::read(
-            empty
-                .join(".install/archives")
-                .join(Digest::of(&uncached.archive).to_string())
-        )
-        .unwrap(),
-        uncached.archive
-    );
-    assert!(published.web.requests.lock().unwrap().is_empty());
 }
 
 #[test]

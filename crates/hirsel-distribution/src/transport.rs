@@ -1,4 +1,6 @@
-use crate::{ArchiveLimits, Code, Digest, Failure, Plan, Result, Tag, fsx, statements::Class};
+use crate::{
+    ArchiveLimits, Code, Digest, Failure, Result, Tag, fsx, selection::Release, statements::Class,
+};
 use rustix::fs::{Mode, OFlags, open, openat};
 use sha2::{Digest as _, Sha256};
 use std::{
@@ -115,22 +117,22 @@ impl ReleaseSource {
 
     pub(crate) fn download_to(
         &self,
-        plan: &Plan,
-        size: u64,
+        release: &Release,
         file: &mut File,
         interrupted: &mut bool,
     ) -> Result<()> {
-        supported_host(&plan.target)?;
+        supported_host(&release.host)?;
+        let size = release.size;
         if size == 0 || size > ArchiveLimits::default().compressed {
             return Err(Failure::integrity("invalid signed archive size"));
         }
-        let asset = plan.selected.asset(&plan.target);
+        let asset = release.asset();
         let prefix = file
             .metadata()
             .map_err(fsx::io_failure("inspect partial archive"))?
             .len();
         let range = (0 < prefix && prefix < size).then_some((prefix, size));
-        let body = self.fetch_asset(&plan.selected, &asset, range)?;
+        let body = self.fetch_asset(&release.tag, &asset, range)?;
         let remaining = size - body.offset;
         if body.length.is_some_and(|length| length != remaining) {
             return Err(Failure::integrity(format!(
@@ -164,7 +166,7 @@ impl ReleaseSource {
             hash,
             interrupted,
         )?;
-        if digest != plan.sha256 {
+        if digest != release.archive {
             return Err(Failure::integrity(format!("{asset} checksum mismatch")));
         }
         Ok(())

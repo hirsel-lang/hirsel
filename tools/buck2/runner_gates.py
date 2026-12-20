@@ -154,7 +154,11 @@ def runner_gates(out):
                             files_env={"HIRSEL_CORE_RT_ARCHIVE": "//:runtime-contained-pic"},
                             data=Raw('glob(["core/core/**", "core/std/**", "core/sdk_client/*.hirsel"]) + ["core/sdk_client/hirsel.hcfg", "core/programs/runner/tests/client_kernel.hirsel", "core/programs/runner/tests/client-corpus.json"]')))
     sdk_compiler = Raw('read_root_config("hirsel", "sdk_compiler", "hirsel")')
-    shared = ["tools/sdk-dist/stage.sh", "tools/self-hosting/hirsel_install_catalog.hirsel",
+    shared = ["tools/sdk-dist/stage.sh", "tools/sdk-dist/host.sh", "tools/sdk-dist/host/*.hirsel",
+              "tools/sdk-dist/host.hcfg.in", "tools/sdk-dist/native.hirsel", "tools/sdk-dist/beneath.hirsel",
+              "runtime/hirsel-launcher-shell/**", "compiler/hirsel-runtime-build/**",
+              "compiler/hirsel-macho-input/**", "compiler/hirsel-source/**",
+              "compiler/hirsel-cli-args/ed25519_core.hirsel", "tools/self-hosting/hirsel_install_catalog.hirsel",
               "tools/self-hosting/hirsel_install_online.hirsel",
               "tools/self-hosting/hirsel_install_statements.hirsel", "core/net_client/**",
               "crates/hirsel-core-rt/pack-ops/**"]
@@ -162,10 +166,9 @@ def runner_gates(out):
         "hirsel-sdk-dist": ["tools/sdk-dist/*", "tools/sdk-bindings/*.hirsel", "tools/sdk-compute/*.hirsel",
                             "tools/distribution/*.hirsel", "tools/self-hosting/prepared_sdk_*.hirsel",
                             "tools/self-hosting/hirsel_install_transaction.hirsel",
-                            "core/programs/runner/runner-manifest.hirsel", "compiler/hirsel-guest-eval/*.hirsel",
-                            "compiler/hirsel-macho-input/**"],
+                            "core/programs/runner/runner-manifest.hirsel", "compiler/hirsel-guest-eval/*.hirsel"],
         "hirsel-release": ["tools/sdk-dist/release*.hirsel", "tools/sdk-dist/release.hcfg",
-                           "tools/distribution/archive.hirsel", "compiler/hirsel-cli-args/ed25519_core.hirsel"],
+                           "tools/distribution/archive.hirsel"],
     }.items():
         out.append("\n" + call("genrule", name=name, out=name,
                                 exec_compatible_with=["root//tools/buck2:host"], cacheable=False,

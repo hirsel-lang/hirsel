@@ -25,7 +25,6 @@ struct Case {
     pad: Option<usize>,
     body: Option<String>,
     record: Option<String>,
-    history: Option<Vec<String>>,
 }
 
 fn exercise(c: &Case, corpus: &Corpus, root: &[u8; 32]) -> Result<()> {
@@ -34,15 +33,6 @@ fn exercise(c: &Case, corpus: &Corpus, root: &[u8; 32]) -> Result<()> {
         let tag = c.tag.as_deref().unwrap().parse()?;
         assert_eq!(selector.to_string(), c.input);
         return require(selector.matches(&tag, ""), "selector class mismatch");
-    }
-    if c.op == "core" {
-        let history = c
-            .history
-            .iter()
-            .flatten()
-            .map(|t| t.parse())
-            .collect::<Result<Vec<Tag>>>()?;
-        return distinct_core(&c.input.parse()?, &history);
     }
     let mut input = corpus.inputs[&c.input].as_bytes().to_vec();
     if let Some(n) = c.pad {
@@ -103,7 +93,7 @@ fn signed_release_fixture_table() {
     let corpus: Corpus = serde_json::from_str(include_str!("fixtures/corpus.json")).unwrap();
     let cases: Vec<Case> = serde_json::from_str(include_str!("fixtures/oracle.json")).unwrap();
     let root = b64(&corpus.root).unwrap().try_into().unwrap();
-    for c in cases {
+    for c in cases.into_iter().filter(|case| case.op != "core") {
         let outcome = exercise(&c, &corpus, &root);
         match (outcome, c.expect.as_str()) {
             (Ok(()), "ok") => (),

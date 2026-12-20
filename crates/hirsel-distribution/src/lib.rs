@@ -39,11 +39,11 @@ mod transport;
 mod tree;
 pub mod worker;
 
-pub use archive::{ArchiveLimits, Member, MemberKind, extract};
+use archive::{ArchiveLimits, Member, MemberKind};
 pub use install::{
     Owner, PathPolicy, PathStatus, Receipt, ReceiptPath, display_path, installed_archive,
 };
-pub use release::{Channel, Digest, Plan, Status, Tag, UpgradeFacts};
+pub use release::{Channel, Digest, Status, Tag, UpgradeFacts};
 pub use transaction::{Barrier, Hooks, Locked};
 pub use transport::ReleaseSource;
 
