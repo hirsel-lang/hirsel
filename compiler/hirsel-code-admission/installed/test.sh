@@ -37,7 +37,7 @@ sed -i '
     /("tests\/publication.hirsel", "publication"),/a\
             ("installed/laws.hirsel", "publication"),
     s/root_limit: Some(16777216)/root_limit: Some(268435456)/
-    s/grants: \[Tasks\]/grants: [Tasks, Compiler, Stdin, Exec(policy: "engine.hcfg", profiles: ["hirsel-precompile"])]/
+    s/grants: \[Tasks/grants: [Tasks, Compiler, Stdin, Exec(policy: "engine.hcfg", profiles: ["hirsel-precompile"])/
 ' hirsel-code-admission/hirsel.hcfg
 "$hirsel" test hirsel-code-admission --all --grant Compiler --grant Stdin --grant Tasks \
     --exact local/hirsel_code_admission@0/publication/publication_installed_entry \
