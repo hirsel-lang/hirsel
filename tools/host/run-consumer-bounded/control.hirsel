@@ -7,17 +7,15 @@
 
 const SYNOPSIS: String =
     #|usage: run-consumer-bounded [--tasks-max N] [--memory-max N[K|M|G|T]] [--timeout N[s]]
-    #|                            [--buck-session] [--timing] [--stats] -- COMMAND [ARG...]
+    #|                            [--timing] [--stats] -- COMMAND [ARG...]
     #|
 
 const HELP: String =
     #|
-    #|Run a command, or with --buck-session a ':::'-separated sequence of Buck commands, in
-    #|one transient systemd service. The whole batch shares one deadline.
+    #|Run a command in one transient systemd service.
     #|
     #|  run-consumer-bounded -- my-command arg
-    #|  run-consumer-bounded --buck-session -- .buck2/bin/buck2 build //:x ::: cquery //:x
-    #|  run-consumer-bounded --timing -- python3 probe.py
+    #|  run-consumer-bounded --timing -- ./probe
     #|
     #|Defaults and hard maxima are 4 GiB, 128 tasks and 300 seconds; swap is disabled.
     #|CONSUMER_MEMORY_MAX, CONSUMER_TASKS_MAX and CONSUMER_TIMEOUT set the defaults.
@@ -28,15 +26,12 @@ const HELP: String =
     #|after a timeout, a kill or an OOM kill.
     #|
     #|Commands get no stdin, and their output is relayed through pipes, not a terminal.
-    #|A nonzero command exit stops the batch. Exit 124 is a timeout, 137 a command or unit
-    #|killed (systemctl stop, or the OOM killer, which takes the largest process), 125 a
-    #|setup failure or a full slot pool, 128+N a wrapper stopped by signal N, 127 a command
-    #|that was not found, 2 invalid usage.
+    #|Exit 124 is a timeout, 137 a command or unit killed (systemctl stop, or the OOM
+    #|killer, which takes the largest process), 125 a setup failure, 128+N a wrapper stopped
+    #|by signal N, 127 a command that was not found, 2 invalid usage.
     #|
     #|Do not nest wrappers: the service isolates the session bus, so a nested wrapper can
-    #|fail admission (125). Run from inside one checkout. Buck slots bounded-0 through
-    #|bounded-7 belong to this wrapper; the lowest free one is reused so each warms its own
-    #|cache once. This is a resource bound, not a same-uid sandbox.
+    #|fail admission (125). This is a resource bound, not a same-uid sandbox.
     #|
 
 const PAGE: u64 = 4096
@@ -48,7 +43,6 @@ const FIRST_ARG: u64 = 5
 type Fail = Usage(String) | Help() | Setup(String)
 
 type Plan {
-    batch: bool,
     timing: bool,
     stats: bool,
     request: unit.Request
@@ -147,17 +141,6 @@ fn env_or(e: Env, name: String, fallback: String) -> String {
     }
 }
 
-fn is_buck(path: String) -> bool {
-    match string.rsplit_once(path, "/") {
-        Some((_, tail)) => tail == "buck2",
-        None => path == "buck2",
-    }
-}
-
-fn is_subcommand(w: String) -> bool {
-    w == "build" || w == "test" || w == "cquery" || w == "uquery" || w == "targets"
-}
-
 /// A flag's value, inline as `--flag=v` or as the next argument; `used` is how many
 /// arguments the flag consumed.
 fn flag_value(a: Args, i: u64, flag: String, w: String) -> Result[(String, u64), Fail] {
@@ -178,7 +161,6 @@ fn parse(a: Args, e: Env, take cwd: String) -> Result[Plan, Fail] {
     let mut tasks_text = env_or(e, "CONSUMER_TASKS_MAX", "128")
     let mut memory_text = env_or(e, "CONSUMER_MEMORY_MAX", "4G")
     let mut timeout_text = env_or(e, "CONSUMER_TIMEOUT", "300")
-    let mut batch = false
     let mut timing = false
     let mut stats = false
     let n = args.len(a)
@@ -192,9 +174,6 @@ fn parse(a: Args, e: Env, take cwd: String) -> Result[Plan, Fail] {
         }
         if w == "-h" || w == "--help" {
             return Error(Help())
-        } else if w == "--buck-session" {
-            batch = true
-            i += 1
         } else if w == "--timing" {
             timing = true
             i += 1
@@ -253,53 +232,18 @@ fn parse(a: Args, e: Env, take cwd: String) -> Result[Plan, Fail] {
         return Error(Usage("memory limit below one page"))
     }
 
-    if batch || is_buck(cmd[0]) {
-        for j in 1u64 .. list.len(cmd) {
-            let w = view cmd[j]
-            if string.starts_with(w, "--isolation-dir")
-                || string.starts_with(w, "--flagfile")
-                || string.starts_with(w, "@") {
-                return Error(Usage("bounded Buck owns isolation, no argument files"))
-            }
-        }
-    }
-    let mut commands: List[List[String]] = list.new()
-    if batch {
-        let mut current: List[String] = [clone(cmd[0])]
-        for j in 1u64 .. list.len(cmd) {
-            if cmd[j] == ":::" {
-                list.push(mut commands, take current)
-                current = [clone(cmd[0])]
-            } else {
-                list.push(mut current, clone(cmd[j]))
-            }
-        }
-        list.push(mut commands, take current)
-        for c in commands {
-            if list.len(c) < 2 || !is_subcommand(c[1]) {
-                return Error(Usage(
-                    "expected build, test, cquery, uquery or targets after executable or :::",
-                ))
-            }
-        }
-    } else {
-        list.push(mut commands, take cmd)
-    }
     let request = unit.Request(
         memory: memory,
         tasks: tasks,
         seconds: seconds,
         cwd: take cwd,
-        commands: take commands,
+        command: take cmd,
         env: environment(e),
     )
-    Ok(Plan(batch: batch, timing: timing, stats: stats, request: take request))
+    Ok(Plan(timing: timing, stats: stats, request: take request))
 }
 
-/// The caller's environment for the commands. Under --timing the launcher runs through
-/// `sudo -E`, so sudo's own variables are dropped and the caller's identity restored.
-
-/// The caller's environment, for the commands.
+/// The caller's environment, for the command.
 fn environment(e: Env) -> List[(String, String)] {
     let mut vars: List[(String, String)] = list.new()
     for i in 0u64 .. env.len(e) {
@@ -443,14 +387,6 @@ fn plan_main(a: Args, out: Stdout, err: Stderr, e: Env, r: Random, run: Dir) -> 
         unit.say(err, "cannot write the unit state under /run/user/\(uid)")
         return 125
     }
-    if p.batch {
-        let stop = if p.timing {
-            "sudo systemctl stop"
-        } else {
-            "systemctl --user stop"
-        }
-        unit.say(err, "stop with \(stop) \(stem).service")
-    }
     let _ = stdout.write(out, "\(stem)\n")
     0
 }
@@ -458,7 +394,7 @@ fn plan_main(a: Args, out: Stdout, err: Stderr, e: Env, r: Random, run: Dir) -> 
 // ---------------------------------------------------------------- finish
 
 /// The run's exit status from what the unit left in its state directory: `admitted` once
-/// the worker held its slot, `done` with the commands' status, `stats` from the stop step.
+/// the worker was admitted, `done` with the command's status, `stats` from the stop step.
 fn finish(a: Args, err: Stderr, run: Dir) -> u8 waits {
     let (
         Some(uid),

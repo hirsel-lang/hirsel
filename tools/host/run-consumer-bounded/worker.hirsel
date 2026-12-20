@@ -1,6 +1,5 @@
-// The unit's main process. It checks that systemd applied the caps it was asked for, claims
-// a Buck slot for the checkout, and runs the commands in order under one deadline through
-// the pinned `env`, relaying their output to the unit's stdout and stderr, which systemd-run
+// The unit's main process. It checks that systemd applied the caps it was asked for and
+// runs the command under the unit's deadline through the pinned `env`, relaying its output to the unit's stdout and stderr, which systemd-run
 // --pipe connects to the caller's, and records the status in the state directory. Its only
 // Exec authority is `env -i`.
 
@@ -56,12 +55,18 @@ pub fn main(
         unit.say(err, "\(name) has no state under /run/user/\(uid)")
         return Error(Exit(status: 1))
     }
-    let rc = match admit(err, e, root, run, state, proc, pid, uid, name) {
+    let rc = match admit(e, root, state, proc, pid, name) {
         Ok(take admitted) => {
-            let (q, slot_file, words) = take admitted
-            let rc = run_all(tasks, clock, x, out, err, q, words)
+            let (q, words) = take admitted
+            let deadline = host.mono_ns(clock) + q.seconds * unit.SECOND_NS
+            let rc = match run_one(tasks, clock, x, out, err, words, q.command, q.cwd, deadline) {
+                Ok(rc) => rc,
+                Error(Setup(m)) => {
+                    unit.say(err, m)
+                    125
+                }
+            }
             let _ = std.file.write(state, "done", unit.word("\(rc)\n"))
-            drop(take slot_file)
             rc
         }
         Error(Setup(m)) => {
@@ -77,18 +82,15 @@ pub fn main(
     }
 }
 
-/// Reads the request, checks the caps, claims a slot and marks the unit admitted.
+/// Reads the request, checks the caps and marks the unit admitted.
 fn admit(
-    err: Stderr,
     e: Env,
     root: Dir,
-    run: Dir,
     state: Dir,
     proc: Dir,
     pid: u64,
-    uid: u64,
     name: String,
-) -> Result[(unit.Request, HostFile, List[Bytes]), Fail] waits {
+) -> Result[(unit.Request, List[Bytes]), Fail] waits {
     let mut data: Bytes = list.new()
     std.file.read(state, mut data, "request") ?=> |_| Setup("\(name) has no request")
     // The request holds the caller's environment; it lives only until the worker reads it.
@@ -102,7 +104,6 @@ fn admit(
         && q.tasks <= unit.MAX_TASKS
         && q.seconds > 0
         && q.seconds <= unit.MAX_SECONDS
-        && !list.is_empty(q.commands)
     if !fits {
         return Error(Setup("invalid service limits"))
     }
@@ -112,11 +113,9 @@ fn admit(
         Ok(Some(v)) => clone(v),
         _ => return Error(Setup("no RUNTIME_DIRECTORY")),
     }
-    // The slot's lock lives in the returned file through every command of the unit.
-    let (slot_file, slot) = claim_slot(root, run, uid, q.cwd, runtime)?
-    let words = child_env(q, runtime, slot)
+    let words = child_env(q, runtime)
     std.file.write(state, "admitted", list.new()) ?=> |_| Setup("cannot mark \(name) admitted")
-    Ok((take q, take slot_file, take words))
+    Ok((take q, take words))
 }
 
 fn cgroup_fail(take e: cgroup.Error) -> Fail {
@@ -166,157 +165,18 @@ fn beneath_root(absolute: String) -> String {
     }
 }
 
-/// The outermost ancestor of cwd holding a .buckconfig file, or cwd itself.
-fn buck_root(root: Dir, cwd: String) -> String waits {
-    let mut prefix = string.new()
-    let mut at: u64 = 1
-    loop {
-        let probe = if string.is_empty(prefix) {
-            ".buckconfig"
-        } else {
-            "\(prefix)/.buckconfig"
-        }
-        let file = match std.dir.stat(root, probe) {
-            Ok(st) => match st.kind {
-                File => true,
-                _ => false,
-            },
-            Error(_) => false,
-        }
-        if file {
-            return "/\(prefix)"
-        }
-        let Some((part, next)) = string.next_split(cwd, at, "/") else {
-            break
-        }
-        if string.is_empty(part) || next == at {
-            break
-        }
-        if string.is_empty(prefix) {
-            prefix = clone(part)
-        } else {
-            string.push(mut prefix, "/\(part)")
-        }
-        at = next
-    }
-    clone(cwd)
-}
-
-/// Claims the lowest free slot of this checkout's pool and records the unit's runtime
-/// directory in it. The returned file holds the slot's lock until it is dropped.
-fn claim_slot(
-    root: Dir,
-    run: Dir,
-    uid: u64,
-    cwd: String,
-    runtime: String,
-) -> Result[(HostFile, String), Fail] waits {
-    let key = std.sha256.hex(unit.word(buck_root(root, cwd)))
-    let pool = std.dir.create_dir_all(run, "\(uid)/hirsel-bounded/\(key)")
-        ?=> |_| Setup("cannot create the slot pool under /run/user/\(uid)")
-    for i in 0u64 .. unit.SLOTS {
-        let slot = "bounded-\(i)"
-        let mut f = std.file.open(pool, slot, ReadWrite) ?=> |_| Setup("cannot open slot \(slot)")
-        let locked = match host.try_lock(mut f) {
-            Ok(held) => held,
-            Error(_) => false,
-        }
-        if !locked {
-            continue
-        }
-        // A dying worker drops its lock before systemd kills the rest of its cgroup, so a
-        // slot whose last holder's runtime directory still exists is not free yet.
-        let mut held: Bytes = list.filled(4096, 0u8)
-        let got = match std.file.read_at(mut f, 0, mut held) {
-            Ok(n) => n,
-            Error(_) => 0,
-        }
-        let end = match list.find_byte(held, 0, got, b'\n') {
-            Some(nl) => nl,
-            None => got,
-        }
-        let previous = string.lossy_utf8_range(held, 0, end)
-        if !string.is_empty(previous) {
-            let alive = match std.dir.stat(root, beneath_root(previous)) {
-                Ok(_) => true,
-                Error(_) => false,
-            }
-            if alive {
-                continue
-            }
-        }
-        let mut record = unit.word("\(runtime)\n")
-        let pad = if got > list.len(record) {
-            got - list.len(record)
-        } else {
-            0
-        }
-        for _ in 0u64 .. pad {
-            list.push(mut record, b'\n')
-        }
-        std.file.write_at(mut f, 0, record) ?=> |_| Setup("cannot record slot \(slot)")
-        return Ok((take f, slot))
-    }
-    Error(Setup("all 8 bounded Buck slots are busy in this checkout"))
-}
-
-fn is_override(name: String) -> bool {
-    name == "XDG_RUNTIME_DIR"
-        || name == "BUCK_ISOLATION_DIR"
-        || name == "BUCK2_RUNTIME_THREADS"
-        || name == "BUCK2_IO_THREADS"
-        || name == "BUCK2_MAX_BLOCKING_THREADS"
-        || name == "BUCK2_IO_SEMAPHORE"
-        || name == "BUCK2_TEST_DISABLE_DAEMON_CGROUP"
-}
-
-/// `env -i -- NAME=VALUE...` assignments for every command of the unit.
-fn child_env(q: unit.Request, runtime: String, slot: String) -> List[Bytes] {
+/// `env -i -- NAME=VALUE...` assignments for the unit's command.
+fn child_env(q: unit.Request, runtime: String) -> List[Bytes] {
     let mut words: List[Bytes] = list.new()
     for (k, v) in q.env {
-        // Buck could otherwise ask the session bus for a sibling scope outside these caps.
-        if k == "DBUS_SESSION_BUS_ADDRESS" || is_override(k) {
+        // A command could otherwise ask the session bus for a sibling scope outside these caps.
+        if k == "DBUS_SESSION_BUS_ADDRESS" || k == "XDG_RUNTIME_DIR" {
             continue
         }
         list.push(mut words, unit.word("\(k)=\(v)"))
     }
     list.push(mut words, unit.word("XDG_RUNTIME_DIR=\(runtime)"))
-    list.push(mut words, unit.word("BUCK_ISOLATION_DIR=\(slot)"))
-    list.push(mut words, unit.word("BUCK2_RUNTIME_THREADS=4"))
-    list.push(mut words, unit.word("BUCK2_IO_THREADS=2"))
-    list.push(mut words, unit.word("BUCK2_MAX_BLOCKING_THREADS=8"))
-    list.push(mut words, unit.word("BUCK2_IO_SEMAPHORE=8"))
-    list.push(mut words, unit.word("BUCK2_TEST_DISABLE_DAEMON_CGROUP=1"))
     words
-}
-
-/// Runs the commands in order until one fails, the deadline passes, or none are left.
-fn run_all(
-    tasks: Tasks,
-    clock: Clock,
-    x: Exec,
-    out: Stdout,
-    err: Stderr,
-    q: unit.Request,
-    words: List[Bytes],
-) -> u8 waits {
-    let deadline = host.mono_ns(clock) + q.seconds * unit.SECOND_NS
-    for command in q.commands {
-        if host.mono_ns(clock) >= deadline {
-            return 124
-        }
-        let rc = match run_one(tasks, clock, x, out, err, words, command, q.cwd, deadline) {
-            Ok(rc) => rc,
-            Error(Setup(m)) => {
-                unit.say(err, m)
-                125
-            }
-        }
-        if rc != 0 {
-            return rc
-        }
-    }
-    0
 }
 
 fn forward(take job: Reader) -> bool waits {
