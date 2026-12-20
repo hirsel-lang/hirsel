@@ -13,7 +13,7 @@ import time
 import release_decision
 from hdata import query, verify
 from release_queue import read_json, remember, sync_directory, sync_files, write_bytes, write_json
-from release_record import check, decode, encode, sha
+from release_record import check, decode, encode
 
 DIST = Path("tools/toolchain-dist")
 TARGETS = ("x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu")
@@ -133,22 +133,15 @@ def qualify_host(checkout, target, tag, work, release, candidate, digest, invoke
     shutil.rmtree(stage)
 
 
-def qualify(checkout, tag, commit, work, release, *, rolling, invoke=None, asset_digests=None):
+def qualify(checkout, tag, commit, work, release, *, rolling, invoke=None, builds=None):
     """Qualify the same sealed inventory for every host in its candidate record."""
     invoke = invoke or partial(run_in, checkout)
-    assets = {path.name for path in release.iterdir()}
-    if asset_digests is None:
-        asset_digests = {name: sha(release / name) for name in assets}
-    else:
-        check(asset_digests.keys() == assets, "completed host outputs differ from their build inventories")
-        asset_digests = dict(asset_digests)
     if not rolling:
         script = release / 'install.sh'
-        with script.open('wb') as stream:
+        with script.open('xb') as stream:
             invoke(sys.executable, DIST / 'hdata.py', 'installer', tag, release, '--linux', stdout=stream)
-        asset_digests[script.name] = sha(script)
-    (release / 'SHA256SUMS').write_text(''.join(f'{digest}  {name}\n'
-                                             for name, digest in sorted(asset_digests.items())))
+    sums = query("release-sums", directory=release, builds=builds, installer=not rolling)
+    (release / 'SHA256SUMS').write_text(sums)
     candidate = work / 'candidate'
     signer = work / X86 / 'hirsel-candidate'
     invoke(DIST / 'candidate', 'build', tag, commit, release, signer, candidate,
@@ -195,7 +188,7 @@ def build_one(directory, request, checkout, target, cache, *, docs_signing_key=N
                     print(f"cut: cannot fingerprint {target} build failure: {error}", file=sys.stderr)
             raise
         result = dict(seconds=round(time.monotonic() - start, 3),
-                      assets={path.name: sha(path) for path in assets.iterdir()})
+                      assets=query("build-assets", directory=assets))
         write_json(destination / "build.json", result)
         sync_files(assets)
         sync_files(destination / "build")
@@ -217,14 +210,10 @@ def seal(directory, request, checkout, timed):
             for asset in (host / "assets").iterdir():
                 (release / asset.name).hardlink_to(asset)
         (work / X86 / "hirsel-candidate").hardlink_to(directory / X86 / "build/hirsel-candidate")
-        assets = {}
-        for build in timed["builds"].values():
-            check(assets.keys().isdisjoint(build["assets"]), "duplicate host output in the candidate")
-            assets.update(build["assets"])
         start = time.monotonic()
         candidate = qualify(checkout, request["tag"], request["commit"],
                             work, release, rolling=request["kind"] == "canary",
-                            invoke=partial(run_in, checkout), asset_digests=assets)
+                            invoke=partial(run_in, checkout), builds=timed["builds"])
         candidate_body = (candidate / "candidate.json").read_bytes()
         sealed = decode(candidate_body)
         sync_files(release)

@@ -1,0 +1,111 @@
+fn build_assets(root: Dir) -> Result[J, String] waits {
+    let mut entries: List[std.dir.Entry] = []
+    std.dir.list(root, mut entries, None) ?=> |_| "cannot list host assets"
+    let mut files: List[(String, J)] = []
+    for entry in entries {
+        list.push(mut files, (clone(entry.name), Str(digest_file(root, entry.name)?)))
+    }
+    Ok(Obj(take files))
+}
+
+// Keep the original host build pins through qualification. Rehashing the staged
+// links here would silently bless changes made after either host finished.
+fn build_pins(builds: J) -> Result[J, String] {
+    let mut pins: List[(String, J)] = []
+    let mut seen: Map[String, bool] = map.new()
+    for (_, build) in fields(builds)? {
+        for (name, pin) in fields(need(build, "assets")?)? {
+            if map.contains(seen, name) {
+                return Error("duplicate host output in the candidate")
+            }
+            map.insert(mut seen, clone(name), true)
+            list.push(mut pins, (clone(name), clone(pin)))
+        }
+    }
+    Ok(Obj(take pins))
+}
+
+fn release_sums(root: Dir, req: J) -> Result[J, String] waits {
+    let assets = match need(req, "builds")? {
+        Null => build_assets(root)?,
+        builds => {
+            let mut pins = build_pins(builds)?
+            if doc.json.is_true(req, "installer") {
+                if doc.json.has(pins, "install.sh") {
+                    return Error("duplicate host output in the candidate")
+                }
+                pins = overlay(pins, Obj([("install.sh", Str(digest_file(root, "install.sh")?))]))?
+            }
+            let mut entries: List[std.dir.Entry] = []
+            std.dir.list(root, mut entries, None) ?=> |_| "cannot list release assets"
+            let bad = "completed host outputs differ from their build inventories"
+            if list.len(entries) != list.len(fields(pins)?) {
+                return Error(take bad)
+            }
+            for entry in entries {
+                let File = entry.kind else {
+                    return Error(take bad)
+                }
+                if !doc.json.has(pins, entry.name) {
+                    return Error(take bad)
+                }
+            }
+            take pins
+        },
+    }
+    let mut sums = ""
+    for (name, value) in ordered(assets)? {
+        let Str(pin) = value else {
+            return Error("invalid build digest")
+        }
+        if name == "SHA256SUMS" {
+            return Error("checksum inventory includes itself")
+        }
+        string.push(mut sums, "\(pin)  \(name)\n")
+    }
+    let parsed = checksums(sums)?
+    if doc.json.compact(parsed) != doc.json.compact(assets) {
+        return Error("invalid build inventory")
+    }
+    Ok(Str(take sums))
+}
+
+fn retained_files(root: Dir, links: J) -> Result[J, String] waits {
+    let mut walk = std.dir.walk(root, None)
+    let mut files: List[(String, J)] = []
+    while let Some(entry) = (std.dir.next(mut walk) ?=> |e| "cannot inspect \(e.path)") {
+        let path = view entry.name
+        // Both are written after sealing. Files with these names below the root are covered.
+        if path == "retained.json" || path == "record.json" {
+            continue
+        }
+        let identity = match entry.kind {
+            Directory => continue,
+            File => digest_file(root, path)?,
+            Symlink => "symlink:\(text(links, path)?)",
+            _ => return Error("invalid retained candidate file \(path)"),
+        }
+        list.push(mut files, (clone(path), Str(take identity)))
+    }
+    Ok(Obj(take files))
+}
+
+fn verify_retained(root: Dir, manifest: J, links: J) -> Result[J, String] waits {
+    let files = retained_files(root, links)?
+    if doc.json.compact(files) != doc.json.compact(need(manifest, "files")?) {
+        return Error("the retained candidate's files changed since it was qualified")
+    }
+    if candidate_file(root, "qualified.json")? {
+        let record = need(doc.json.parse(load_text(root, "qualified.json")?)?, "record")?
+        for field in ["tag", "commit"] {
+            if text(record, field)? != text(manifest, field)? {
+                return Error("the retained candidate's sealed record names another tag or commit")
+            }
+        }
+    }
+    let path = text(manifest, "verifier")?
+    if !std.path.is_valid(path) || !doc.json.has(files, path) || !candidate_file(root, path)? {
+        return Error("invalid retained verifier")
+    }
+    Ok(Str(take path))
+}
