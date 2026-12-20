@@ -1,5 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 #include <assert.h>
+#include <sys/stat.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -169,6 +170,8 @@ static uint8_t position_server(Word ctx, Word *result, Word *input) {
     reply(ctx, port, request(ctx, port, 18, 74, 0, 0), 0, 0, 0, 0);
     reply(ctx, port, request(ctx, port, 0, 0, 3, 2), 6, 75, 0, 0);
     reply(ctx, port, request(ctx, port, 18, 75, 0, 0), 0, 0, 0, 0);
+    reply(ctx, port, request(ctx, port, 0, 0, 3, 6), 6, 76, 0, 0);
+    reply(ctx, port, request(ctx, port, 18, 76, 0, 0), 0, 0, 0, 0);
     *result = 1;
     return 0;
 }
@@ -201,6 +204,7 @@ static void served_positions(Word ctx) {
     assert(file_at(ctx, 38, file, 0, (Word)&buf).error == 2);
     assert(file_at(ctx, 173, file, 0, 1).error == 2);
     ok(hirsel_core_host_op(ctx, 3, file, NULL, 0, 0));
+    ok(hirsel_core_host_op(ctx, 3, ok(hirsel_core_host_op(ctx, 0, dir, &name, 6, 0)), NULL, 0, 0));
     Word value = 0;
     Join j = hirsel_core_join(ctx, task, &value, 1);
     assert(!j.status && !j.kind && value == 1);
@@ -225,6 +229,54 @@ static void local_positions(Word ctx, Word dir) {
     assert(pread(fd, bytes, 3, 4095) == 3 && !memcmp(bytes, "\0\0z", 3));
     assert(!close(fd));
     ok(hirsel_core_host_op(ctx, 3, file, NULL, 0, 0));
+}
+
+// rt-host's open contract: Durable (5) and Direct (6) open write-only,
+// create and truncate. Direct writes and zero fills take a 4096-aligned
+// offset, length and source, and refuse anything else with EINVAL.
+static void local_durable(Word ctx, Word dir) {
+    static _Alignas(4096) char block[8192];
+    const Word einval = 5 | (22UL << 32);
+    char path[] = "durable-XXXXXX";
+    int fd = mkstemp(path);
+    assert(fd >= 0);
+    Buffer name = {path, strlen(path), 0};
+    struct stat st;
+    for (uint8_t mode = 5; mode <= 6; mode++) {
+        assert(pwrite(fd, "stale", 5, 0) == 5);
+        Word file = ok(hirsel_core_host_op(ctx, 0, dir, &name, mode, 0));
+        assert(!fstat(fd, &st) && st.st_size == 0);
+        char bytes[4] = "!";
+        Buffer buf = {bytes, 1, 4};
+        assert(file_at(ctx, 37, file, 0, (Word)&buf).error == 2 && buf.len == 1);
+        Buffer data = {"xyz", 3, 3};
+        Outcome r = file_at(ctx, 38, file, 1, (Word)&data);
+        if (mode == 5) {
+            assert(!ok(r) && r.written == 3);
+            assert(pread(fd, bytes, 4, 0) == 4 && !memcmp(bytes, "\0xyz", 4));
+        } else {
+            assert(r.error == einval && !r.written);
+            memset(block, 'd', sizeof block);
+            Buffer aligned = {block, 4096, 4096};
+            assert(file_at(ctx, 38, file, 1, (Word)&aligned).error == einval);
+            aligned.len = 100;
+            assert(file_at(ctx, 38, file, 0, (Word)&aligned).error == einval);
+            aligned = (Buffer){block + 1, 4096, 4096};
+            assert(file_at(ctx, 38, file, 0, (Word)&aligned).error == einval);
+            assert(file_at(ctx, 173, file, 0, 100).error == einval);
+            assert(file_at(ctx, 173, file, 100, 4096).error == einval);
+            aligned.data = block;
+            r = file_at(ctx, 38, file, 4096, (Word)&aligned);
+            assert(!ok(r) && r.written == 4096);
+            assert(!ok(file_at(ctx, 173, file, 0, 4096)));
+            assert(!fstat(fd, &st) && st.st_size == 8192);
+            assert(pread(fd, block, 8192, 0) == 8192);
+            for (Word i = 0; i < 8192; i++) assert(block[i] == (i < 4096 ? 0 : 'd'));
+        }
+        ok(hirsel_core_host_op(ctx, 3, file, NULL, 0, 0));
+    }
+    assert(hirsel_core_host_op(ctx, 0, dir, &name, 7, 0).error == 2);
+    assert(!unlink(path) && !close(fd));
 }
 
 static void cancelled_stat(Word ctx, Word dir) {
@@ -519,6 +571,7 @@ static uint8_t run(Word ctx, Word cfg, Word out) {
     volume(ctx, 215, local, 0, 0);
     volume(ctx, 124, local | (1UL << 62), 1, 0);
     local_positions(ctx, hirsel_core_entry_grant(cfg, 0, 1));
+    local_durable(ctx, hirsel_core_entry_grant(cfg, 0, 1));
     served_positions(ctx);
     Outcome port = hirsel_core_provide_dir(ctx, 39, 0);
     Word dir = port.value;

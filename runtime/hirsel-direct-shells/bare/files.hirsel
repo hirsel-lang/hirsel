@@ -176,7 +176,7 @@ fn regular(ctx: u64, id: u64, name: u64, mode: u8, executable: bool) -> Outcome 
     let st = rt.stack_alloc(160, 8)
     if dir == 0
         || !component_name(name, path)
-        || mode > 4u8
+        || mode > 6u8
         || (mode != 0u8 && (dir_bits(dir, id) & 16) != 0)
         || (executable && (dir_bits(dir, id) & 4) == 0) {
         result(0, 2, 0)
@@ -184,7 +184,7 @@ fn regular(ctx: u64, id: u64, name: u64, mode: u8, executable: bool) -> Outcome 
         // component_name pins this to one non-symlink leaf under the directory.
         let permissions = if executable {
             448
-        } else if mode >= 1u8 && mode <= 3u8 {
+        } else if (mode >= 1u8 && mode <= 3u8) || mode >= 5u8 {
             384
         } else {
             0
@@ -196,7 +196,13 @@ fn regular(ctx: u64, id: u64, name: u64, mode: u8, executable: bool) -> Outcome 
             let closed = c.hirsel_core_host_close(fd)
             result(0, 2, 0)
         } else {
-            file_record(cfg, fd, 16, dir_bits(dir, id) | (rt.u64(mode) << 8))
+            let direct = if mode == 6u8 { enable_direct(fd) } else { 0 }
+            if rt.sys_errno(direct) != 0 {
+                let closed = c.hirsel_core_host_close(fd)
+                file_error(direct)
+            } else {
+                file_record(cfg, fd, 16, dir_bits(dir, id) | (rt.u64(mode) << 8))
+            }
         }
     }
 }
@@ -315,20 +321,23 @@ fn positioned(ctx: u64, op: u8, id: u64, at: u64, data: u64, site: u64) -> Outco
                 }
             }
         } else if mode == 0 || mode == 2 { result(0, 2, 0) }
+        else if mode == 6 && !direct_aligned(op, at, data) { file_error(0 - 22) }
         else if op == 173u8 && (at > 0x7fffffffffffffff || data > 0x7fffffffffffffff - at) {
             file_error(0 - 27)
         } else {
             let zero = op == 173u8
             let n = if zero { data } else { rt.load64(data + 8) }
-            let source = if zero { rt.stack_alloc(4096, 8) } else { rt.load64(data) }
+            // A Direct handle may need its zero source aligned to the block.
+            let source = if zero { ((rt.stack_alloc(8192, 8) + 4095) >> 12) << 12 } else { rt.load64(data) }
             if zero { rt.zero(source, 4096) }
-            write_positioned(fd, at, source, n, zero)
+            write_positioned(fd, at, source, n, zero, mode)
         }
     }
 }
 
 @private_kernel
-fn write_positioned(fd: u64, at: u64, data: u64, n: u64, zero: bool) -> Outcome noalloc {
+fn write_positioned(fd: u64, at: u64, data: u64, n: u64, zero: bool, mode: u64) -> Outcome noalloc {
+    let direct = mode == 6
     let mut done = 0
     let mut error = 0
     while done < n && error == 0 {
@@ -337,10 +346,26 @@ fn write_positioned(fd: u64, at: u64, data: u64, n: u64, zero: bool) -> Outcome 
         let rc = if at + done > 0x7fffffffffffffff { 0 - 27 }
             else { c.hirsel_core_host_pwrite(fd, src, count, at + done) }
         if rc == 0 { error = file_error(0 - 5).error }
-        else if rt.sys_errno(rc) == 0 { done = done + rc }
-        else if rt.sys_errno(rc) != 4 { error = file_error(rc).error }
+        else if rt.sys_errno(rc) == 0 {
+            done = done + rc
+            // A short Direct write must leave the rest aligned to resume.
+            if direct && done < n && (done & 4095) != 0 { error = file_error(0 - 5).error }
+        }
+        else if rt.sys_errno(rc) != 4 && !(direct && rt.sys_errno(rc) == 11) { error = file_error(rc).error }
     }
-    result(0, error, if zero { 0 } else { done })
+    // A Durable or Direct write completes once its bytes are durable. If the
+    // flush fails, no byte is known durable.
+    let synced = if (mode == 5 || direct) && done != 0 { durable_sync(fd) } else { 0 }
+    if rt.sys_errno(synced) != 0 { result(0, file_error(synced).error, 0) }
+    else { result(0, error, if zero { 0 } else { done }) }
+}
+
+// Direct writes and zero fills take a block-aligned offset, length and source.
+@private_kernel
+fn direct_aligned(op: u8, at: u64, data: u64) -> bool noalloc {
+    let n = if op == 173u8 { data } else { rt.load64(data + 8) }
+    let source = if op == 173u8 { 0 } else { rt.load64(data) }
+    ((at | n | source) & 4095) == 0
 }
 
 @private_kernel
