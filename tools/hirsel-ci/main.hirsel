@@ -1,0 +1,366 @@
+type Host {
+    root: Dir,
+    out: Stdout,
+    err: Stderr,
+    tasks: Tasks,
+    programs: Exec
+}
+
+fn show(h: Host, line: String) -> Result[(), String] waits {
+    let _ = stdout.write(h.out, "\(line)\n") ?=> |_| "cannot write stdout"
+    Ok(())
+}
+
+fn capture(h: Host, program: String, argv: List[String]) -> Result[Bytes, String] waits {
+    let mut words: List[Bytes] = list.new()
+    for arg in argv {
+        list.push(mut words, string.into_bytes(clone(arg)))
+    }
+    let cmd = Launch(
+        program: clone(program),
+        args: take words,
+        env: list.new(),
+        dir: "repo",
+        path: "",
+        io: Streams(stdin: Discard, stdout: Piped, stderr: Piped),
+    )
+    let result = std.exec.output(h.tasks, h.programs, cmd, bytes 16777216, bytes 4194304, Never)
+        ?=> |_| "cannot launch or read \(program)"
+    let _ = stderr.write(h.err, string.lossy_utf8(result.stderr.data))
+    if result.stdout.truncated || result.stderr.truncated {
+        return Error("\(program) output exceeded the capture limit")
+    }
+    match result.termination {
+        Exited(0) => Ok(clone(result.stdout.data)),
+        Exited(code) => {
+            if program != "rt-build" {
+                let _ = stderr.write(h.err, string.lossy_utf8(result.stdout.data))
+            }
+            Error("\(program) exited \(code)")
+        },
+        Signalled(code) => Error("\(program) received signal \(code)"),
+    }
+}
+
+fn child(h: Host, program: String, argv: List[String]) -> Result[String, String] waits {
+    let output = capture(h, program, argv)?
+    let value = string.from_utf8(take output) ?=> |_| "non-UTF-8 output from \(program)"
+    if program == "hirsel" && argv[0] != "test" {
+        let _ = stdout.write(h.out, value) ?=> |_| "cannot write stdout"
+    }
+    Ok(take value)
+}
+
+fn paths(h: Host, argv: List[String]) -> Result[List[String], String] waits {
+    let data = child(h, "git", argv)?
+    let mut files: List[String] = list.new()
+    let mut at = 0u64
+    while let Some(end) = list.find_byte(string.as_bytes(data), at, string.byte_len(data), 0) {
+        list.push(mut files, clone(string.slice(data, at, end)))
+        at = end + 1
+    }
+    if at != string.byte_len(data) {
+        return Error("incomplete git filename")
+    }
+    Ok(take files)
+}
+
+pub fn main(
+    a: Args,
+    out: Stdout,
+    err: Stderr,
+    tasks: Tasks,
+    root: Dir,
+    x: Exec,
+) -> Result[(), Exit] waits {
+    let mut argv: List[String] = list.new()
+    for i in 0u64 .. args.len(a) {
+        if let Some(word) = args.get(a, i) {
+            list.push(mut argv, clone(word))
+        }
+    }
+    let h = Host(root: root, out: out, err: err, tasks: tasks, programs: x)
+    if let Error(why) = run(h, argv) {
+        let _ = stderr.write(err, "hirsel-ci: \(why)\n")
+        return Error(Exit(status: 1))
+    }
+    Ok(())
+}
+
+fn test_count(doc: std.json.Json) -> Result[u64, String] {
+    let Some(rows) = std.json.pointer(doc, "/result/tests") else {
+        return Error("missing test report")
+    }
+    let Some(n) = std.json.array_len(rows) else {
+        return Error("invalid test report")
+    }
+    let mut executed = 0u64
+    for i in 0u64 .. n {
+        let Some(row) = std.json.array_get(rows, i) else {
+            return Error("missing verdict")
+        }
+        let label = std.json.text_field(row, "definition") ?=> |_| "missing test name"
+        let origin = std.json.text_field(row, "source") ?=> |_| "no verdict for \(label)"
+        let Ok(true) = std.json.bool_field(row, "passed") else {
+            return Error("failed \(label)")
+        }
+        for flag in ["timed_out", "incomplete", "not_run"] {
+            if let Ok(true) = std.json.bool_field(row, flag) {
+                return Error("\(flag): \(label)")
+            }
+        }
+        if origin == "checked" {
+            continue
+        }
+        let ms = std.json.f64_field(row, "wall_ms") ?=> |_| "no body timing for \(label)"
+        if origin != "executed" || ms < 0.0 {
+            return Error("no fresh execution for \(label)")
+        }
+        executed += 1
+    }
+    if executed == 0 {
+        return Error("no test bodies executed")
+    }
+    Ok(executed)
+}
+
+fn verdict(report: String) -> Result[u64, String] {
+    region r {
+        match std.json.parse(r, report) {
+            Ok(doc) => test_count(doc),
+            Error(_) => Error("invalid test report JSON"),
+        }
+    }
+}
+
+fn command(h: Host, dry: bool, words: List[String]) -> Result[(), String] waits {
+    show(h, "hirsel \(joined(words))")?
+    if !dry {
+        let output = child(h, "hirsel", words)?
+        if words[0] == "test" {
+            let n = verdict(output)?
+            show(h, "executed=\(n)")?
+        }
+    }
+    Ok(())
+}
+
+fn gates(
+    h: Host,
+    mode: String,
+    g: Graph,
+    selected: List[String],
+    limited: bool,
+    dry: bool,
+) -> Result[(), String] waits {
+    let mut count = 0u64
+    let mut locks: List[String] = list.new()
+    if mode == "fmt" && (!limited || list.len(selected) == list.len(g.nodes)) {
+        command(h, dry, ["fmt", "--check", "--signatures", "core/core"])?
+    }
+    if mode == "lint" {
+        let issues = unresolved(g, selected, limited)
+        for issue in issues {
+            show(h, "unresolved \(issue)")?
+        }
+        if !list.is_empty(issues) && !dry {
+            return Error("unresolved workspace inputs")
+        }
+    }
+    for p in g.nodes {
+        if limited && !list.contains(selected, p.dir) {
+            continue
+        }
+        if mode == "test" && !p.tests {
+            continue
+        }
+        let root = workspace(g, p.dir)
+        let lock_dir = stage_root(root)
+        let package_dir = stage_package(root, p.dir)
+        if string.starts_with(p.dir, "-") || string.starts_with(root, "-") {
+            return Error("unsafe package path")
+        }
+        if mode == "lint" {
+            if !list.contains(locks, root) {
+                command(
+                    h,
+                    dry,
+                    ["lock", clone(lock_dir), "--frozen", "--package-store", package_store(root)],
+                )?
+                list.push(mut locks, clone(root))
+            }
+        } else if mode == "fmt" {
+            if root != p.dir && !list.contains(locks, root) {
+                command(h, dry, ["fmt", "--check", "--data", relative(root, "hirsel.hcfg")?])?
+                list.push(mut locks, clone(root))
+            }
+            command(h, dry, ["fmt", "--check", "--data", relative(p.dir, "hirsel.hcfg")?])?
+            command(h, dry, ["fmt", "--check", clone(p.dir)])?
+        } else {
+            let mut args: List[
+                String,
+            ] = [
+                clone(mode),
+                clone(package_dir),
+                "--frozen",
+                "--package-store",
+                package_store(root),
+            ]
+            if mode == "test" {
+                list.push(mut args, "--all")
+                list.push(mut args, "-j")
+                list.push(mut args, "2")
+                list.push(mut args, "--test-timeout")
+                list.push(mut args, "300")
+                list.push(mut args, "--rerun")
+                list.push(mut args, "--no-cache-write")
+                list.push(mut args, "--json")
+            }
+            command(h, dry, args)?
+        }
+        count += 1
+    }
+    if mode == "test" && count == 0 {
+        return Error("no test packages selected")
+    }
+    show(h, "\(mode) packages=\(count) dry-run=\(dry)")
+}
+
+fn run(h: Host, argv: List[String]) -> Result[(), String] waits {
+    let usage =
+        "graph | affected [BASE] | check|test|fmt|lint [--changed BASE | --package DIR] [--dry-run] | prepare-locks [--dry-run] | stage [--dry-run] | gate NAME|--all|--changed [BASE] [--dry-run] | verify-clean [--report] | kit --target=TARGET COMPILER NEW.tar SOURCE... | verify-kit FILE.tar MANIFEST_SHA256 [--target=HOST] | dist COMMAND... | notices BINARY..."
+    if list.is_empty(argv) {
+        return Error(clone(usage))
+    }
+    let mode = clone(argv[0])
+    if mode == "--help" {
+        return show(h, usage)
+    }
+    if mode == "dist" && list.len(argv) >= 2 {
+        let reply = child(h, "sdk-dist", argv)?
+        return show(h, string.trim(reply))
+    }
+    let files = paths(h, ["ls-files", "-z"])?
+    if mode == "notices" && list.len(argv) > 1 {
+        clean(h, files, false, true)?
+        return notices(h, list.slice(argv, 1, list.len(argv)))
+    }
+    if mode == "verify-clean" && (list.len(argv) == 1 || argv == ["verify-clean", "--report"]) {
+        return clean(h, files, list.len(argv) == 2, false)
+    }
+    if mode == "kit" && list.len(argv) >= 5 {
+        let archive = runtime_archive(h, argv[1], list.slice(argv, 4, list.len(argv)))?
+        let names = kit_paths(files, runtime_name(argv[1], archive)?)?
+        return write_kit(h, names, argv[2], archive, argv[3])
+    }
+    if mode == "verify-kit" && (list.len(argv) == 3 || list.len(argv) == 4) {
+        let data = load(h.root, argv[1])?
+        let runtime = kit_runtime(data)?
+        verify_kit(kit_paths(files, runtime)?, data, argv[2])?
+        if list.len(argv) == 4 {
+            verify_host_kit(data, runtime, argv[3])?
+        }
+        return show(h, "verified \(argv[1])")
+    }
+    let g = read_graph(h, files)?
+    if mode == "stage" && (list.len(argv) == 1 || argv == ["stage", "--dry-run"]) {
+        return fixture_locks(h, lock_plan(g, files), list.len(argv) == 2)
+    }
+    if mode == "prepare-locks" && (list.len(argv) == 1 || argv == ["prepare-locks", "--dry-run"]) {
+        return prepare_locks(h, lock_plan(g, files), list.len(argv) == 2)
+    }
+    if mode == "gate" {
+        return specialized(h, g, files, argv)
+    }
+    if mode == "graph" && list.len(argv) == 1 {
+        let mut edges = 0u64
+        let mut pins = 0u64
+        for p in g.nodes {
+            let line = "\(p.dir) \(p.name) -> \(joined(p.deps)) \(joined(p.pins))"
+            show(h, string.trim(line))?
+            for item in p.staged {
+                show(h, "staged \(p.dir) \(item)")?
+            }
+            for dep in p.deps {
+                if contains_dir(g.nodes, dep) {
+                    edges += 1
+                }
+            }
+            pins += list.len(p.pins)
+        }
+        report_locks(h, lock_plan(g, files))?
+        for issue in unresolved(g, [], false) {
+            show(h, "unresolved \(issue)")?
+        }
+        show(
+            h, "packages=\(list.len(g.nodes)) workspaces=\(list.len(g.workspaces)) edges=\(edges) pins=\(pins) unresolved=\(list.len(g.missing))",
+        )?
+        if !list.is_empty(g.missing) {
+            return Error("unresolved package graph")
+        }
+        return Ok(())
+    }
+    let mut dry = false
+    let mut base = string.new()
+    let mut selection: List[String] = list.new()
+    if mode == "affected" && list.len(argv) <= 2 {
+        base = if list.len(argv) == 2 {
+            clone(argv[1])
+        } else {
+            "HEAD"
+        }
+        if base == "" {
+            return Error("empty base revision")
+        }
+    } else if mode == "check" || mode == "fmt" || mode == "test" || mode == "lint" {
+        let mut i = 1u64
+        while i < list.len(argv) {
+            if argv[i] == "--dry-run" && !dry {
+                dry = true
+            } else if argv[i] == "--changed"
+                && base == ""
+                && list.is_empty(selection)
+                && i + 1 < list.len(argv) {
+                i += 1
+                base = clone(argv[i])
+                if base == "" {
+                    return Error("empty base revision")
+                }
+            } else if argv[i] == "--package" && base == "" && i + 1 < list.len(argv) {
+                i += 1
+                if !contains_dir(g.nodes, argv[i]) {
+                    return Error("unknown package \(argv[i])")
+                }
+                add(mut selection, argv[i])
+            } else {
+                return Error(clone(usage))
+            }
+            i += 1
+        }
+    } else {
+        return Error(clone(usage))
+    }
+    if base != "" {
+        if string.starts_with(base, "-") {
+            return Error("invalid base revision")
+        }
+        let changes = paths(h, ["diff", "--no-renames", "--name-only", "-z", clone(base), "--"])?
+        selection = affected(g, changes)
+        if mode == "affected" {
+            let mut n = 0u64
+            for p in g.nodes {
+                if list.contains(selection, p.dir) {
+                    let tests = if p.tests {
+                        " test"
+                    } else {
+                        ""
+                    }
+                    show(h, "\(p.dir) fmt lint check\(tests)")?
+                    n += 1
+                }
+            }
+            return show(h, "changed=\(list.len(changes)) affected=\(n)")
+        }
+    }
+    gates(h, mode, g, selection, base != "" || !list.is_empty(selection), dry)
+}

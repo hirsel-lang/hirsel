@@ -1,0 +1,175 @@
+// One sequential std.exec.output invocation per CI root. Drain both pipes
+// while the child runs, retaining one extra byte for each truncation verdict.
+struct CiPipe { data: u64, limit: u64, used: u64, pos: u64, key: u64 }
+struct CiChild { status: u64, key: u64, out: CiPipe, err: CiPipe }
+struct CiSpawn { outcome: Outcome, input: u64, output: u64, error: u64 }
+const ci_room: u64 = 20971522
+pub const hirsel_core_os_exec_ops: Inline[u64,2] = [hirsel_core_ci_spawn, hirsel_core_ci_wait]
+
+@private_kernel
+fn ci_drain(poll: u64, stream: u64, scratch: u64) -> bool noalloc {
+    let pipe = rt.borrow_mut(CiPipe, stream)
+    let room = pipe.limit - pipe.used
+    let size = if room == 0 { 4096 } else { room }
+    let dest = if room == 0 { scratch } else { pipe.data + pipe.used }
+    let n = hirsel_core_host_read(rt.load32(poll), dest, size)
+    if n == 0 { rt.store32(poll, 0xffffffff) }
+    else if n <= size && room != 0 { pipe.used = pipe.used + n }
+    n <= size || n == 0 - 4 || n == 0 - blocked_errno()
+}
+
+@private_kernel
+fn ci_capture(s: u64, child: u64) -> bool noalloc {
+    let result = rt.borrow_mut(CiChild, child)
+    let info = rt.stack_alloc(128, 8)
+    let slot = rt.stack_alloc(16, 8)
+    let scratch = rt.stack_alloc(4096, 8)
+    let fds = rt.stack_alloc(16, 8)
+    rt.store64(slot, 0)
+    rt.store32(slot + 8, rt.load32(s + 108))
+    rt.store32(slot + 12, rt.load32(s + 104))
+    rt.store64(fds, rt.load32(s + 76) | 0x100000000)
+    rt.store64(fds + 8, rt.load32(s + 80) | 0x100000000)
+    let mut ok = rt.load32(s + 92) == 6 && rt.load32(s + 88) == 2
+    let mut running = true
+    while ok && (running || rt.load32(fds) != 0xffffffff || rt.load32(fds + 8) != 0xffffffff) {
+        let n = hirsel_core_host_poll(fds, 2, 20)
+        ok = n <= 2 || n == 0 - 4
+        if n > 0 && n <= 2 {
+            if rt.load16(fds + 6) != 0 { ok = ci_drain(fds, child + rt.offset_of(CiChild, out), scratch) }
+            if rt.load16(fds + 14) != 0 { ok = ok && ci_drain(fds + 8, child + rt.offset_of(CiChild, err), scratch) }
+        }
+        if running {
+            let code = ci_peek(slot, info)
+            if code != 512 {
+                ok = ok && code < 512
+                result.status = code
+                running = false
+                if code != 0 - 10 { hirsel_core_exec_release(slot, info) }
+            }
+        }
+    }
+    if running { hirsel_core_exec_release(slot, info) }
+    ok
+}
+
+@private_kernel
+fn ci_words(args: u64, argv: u64, at: u64, end: u64) -> bool noalloc {
+    let mut i = 0
+    let mut pos = at
+    let mut ok = true
+    while ok && i < rt.load64(args + 8) {
+        let item = rt.load64(args) + i * 24
+        let n = rt.load64(item + 8)
+        ok = n < end - pos
+        if ok {
+            rt.store64(argv + 8 * i, pos)
+            copy_name(pos, rt.load64(item), n)
+            let mut j = 0
+            while j < n && rt.load8(pos + j) != 0 { j = j + 1 }
+            ok = j == n
+            pos = pos + n + 1
+        }
+        i = i + 1
+    }
+    rt.store64(argv + 8 * i, 0)
+    ok
+}
+
+@private_kernel
+fn ci_matches(value: u64, text: u64, n: u64) -> bool noalloc {
+    rt.load64(value + 8) == n && equal(rt.load64(value), text, n)
+}
+
+@private_kernel
+fn ci_launch(s: u64, program: u64, args: u64, child: u64, cwd: u64) -> bool noalloc {
+    let argv = s + 8192
+    let env = s + 4096
+    rt.store32(s, cwd)
+    rt.store64(s + 8, 1)
+    rt.store64(s + 16, 1)
+    rt.store64(s + 40, argv)
+    rt.store64(s + 48, env)
+    let count = rt.load64(args + 8)
+    let mut ok = count > 0 && count <= 524288
+    if ok {
+        ok = ci_profile(s, program, rt.load64(args), argv, env)
+            && ci_words(args, argv + 8, argv + (count + 2) * 8, s + 8388608)
+    }
+    if ok {
+        ok = hirsel_core_exec_launch(s) == 0
+        if ok { ok = ci_capture(s, child) }
+        hirsel_core_exec_close(s + 76, rt.load32(s + 88))
+    }
+    ok
+}
+
+@private_kernel
+pub fn hirsel_core_ci_spawn(ctx: u64, key: u64, program: u64, args: u64, env: u64, dir: u64,
+    path: u64, mode: u8, stdout: u16, stderr: u16, site: u64) -> CiSpawn noalloc {
+    let state = core_state(ctx)
+    let mut reply = CiSpawn(outcome: denied(), input: 0, output: 0, error: 0)
+    if state != 0 && bound(state, key, 13) != 0 && mode == 0u8 && stdout == 1u16 && stderr == 1u16 &&
+        rt.load64(env + 8) == 0 && rt.load64(path + 8) == 0 && ci_matches(dir, rt.global(ci_repo), 4) {
+        let child = state + bytes[TapeRun]
+        let held = rt.borrow_mut(CiChild, child)
+        let s = core_pages(8388608)
+        let cwd = rt.borrow(Binding, rt.borrow(TapeRun, state).bindings + 4 * bytes[Binding]).fd
+        if s != 0 && cwd > 3 && held.key == 0 && held.out.key == 0 && held.err.key == 0 {
+            held.out.used = 0
+            held.out.pos = 0
+            held.err.used = 0
+            held.err.pos = 0
+            if ci_launch(s, program, args, child, cwd - 1) {
+                held.key = new_handle() | 0x8000000000000000
+                held.out.key = new_handle()
+                held.err.key = new_handle()
+                reply = CiSpawn(outcome: success(held.key, 0), input: 0, output: held.out.key, error: held.err.key)
+            }
+        }
+        release(s, 8388608)
+    }
+    reply
+}
+
+@private_kernel
+pub fn hirsel_core_ci_wait(ctx: u64, key: u64, kind: u8, clock: u64, at: u64, site: u64) -> Outcome noalloc {
+    let state = core_state(ctx)
+    if state == 0 || kind != 0u8 || key == 0 { denied() } else {
+        let child = rt.borrow(CiChild, state + bytes[TapeRun])
+        if child.key == key { success(child.status, 0) } else { denied() }
+    }
+}
+
+@private_kernel
+pub fn hirsel_core_host_recv_bounded(ctx: u64, key: u64, buf: u64, max: u64, kind: u8,
+    clock: u64, at: u64, site: u64) -> Outcome noalloc {
+    let state = core_state(ctx)
+    let mut result = denied()
+    if state != 0 && key != 0 && kind == 0u8 && buffer_valid(buf) {
+        let child = state + bytes[TapeRun]
+        let held = rt.borrow(CiChild, child)
+        let offset = if key == held.out.key { rt.offset_of(CiChild, out) } else { rt.offset_of(CiChild, err) }
+        let pipe = rt.borrow_mut(CiPipe, child + offset)
+        let n = rt.load64(buf + 8)
+        let size = if max < pipe.used - pipe.pos { max } else { pipe.used - pipe.pos }
+        if pipe.key == key && n <= rt.load64(buf + 16) && size <= rt.load64(buf + 16) - n {
+            rt.copy(rt.load64(buf) + n, pipe.data + pipe.pos, size)
+            rt.store64(buf + 8, n + size)
+            pipe.pos = pipe.pos + size
+            result = success(size, 0)
+        }
+    }
+    result
+}
+
+@private_kernel
+pub fn hirsel_core_ci_drop(ctx: u64, key: u64) noalloc {
+    let state = core_state(ctx)
+    if state != 0 {
+        let held = rt.borrow_mut(CiChild, state + bytes[TapeRun])
+        if key == held.key { held.key = 0 }
+        else if key == held.out.key { held.out.key = 0 }
+        else if key == held.err.key { held.err.key = 0 }
+    }
+}

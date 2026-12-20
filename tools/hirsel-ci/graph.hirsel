@@ -1,0 +1,272 @@
+type Graph {
+    nodes: List[Package],
+    workspaces: List[Package],
+    missing: List[(String, String)]
+}
+
+fn contains_dir(nodes: List[Package], dir: String) -> bool {
+    for p in nodes {
+        if p.dir == dir {
+            return true
+        }
+    }
+    false
+}
+
+fn joined(items: List[String]) -> String {
+    let mut text = string.new()
+    string.join(mut text, items, " ")
+    take text
+}
+
+fn resolve(all: List[Package]) -> Result[Graph, String] {
+    let mut pending: List[Package] = list.new()
+    let mut groups: List[Package] = list.new()
+    let mut membership: List[String] = []
+    let mut missing: List[(String, String)] = list.new()
+    let mut dirs: List[String] = list.new()
+    for p in all {
+        if list.contains(dirs, p.dir) {
+            return Error("duplicate manifest in \(p.dir)")
+        }
+        list.push(mut dirs, clone(p.dir))
+        if !list.is_empty(p.members) {
+            list.push(mut groups, clone(p))
+        }
+    }
+    for p in all {
+        for member in p.members {
+            if list.contains(membership, member) {
+                return Error("ambiguous workspace member \(member)")
+            }
+            add(mut membership, member)
+            let source_dir = member_source(p.dir, member)
+            if !contains_dir(all, source_dir) {
+                list.push(mut missing, (clone(p.dir), "member \(member)"))
+            }
+        }
+        if p.name == "" {
+            continue
+        }
+        let mut node = clone(p)
+        for tool in p.tools {
+            let mut found = false
+            for other in all {
+                if other.name == tool {
+                    if found {
+                        return Error("ambiguous toolchain package \(tool)")
+                    }
+                    add(mut node.deps, other.dir)
+                    found = true
+                }
+            }
+            if !found {
+                list.push(mut missing, (clone(p.dir), "toolchain \(tool)"))
+            }
+        }
+        for dep in node.deps {
+            let mut found = false
+            for other in all {
+                if other.dir == dep && other.name != "" {
+                    found = true
+                }
+            }
+            if !found {
+                list.push(mut missing, (clone(p.dir), "dependency \(dep)"))
+            }
+        }
+        list.push(mut pending, take node)
+    }
+    let mut ordered: List[Package] = list.new()
+    while !list.is_empty(pending) {
+        let n = list.len(pending)
+        let mut i = 0u64
+        while i < list.len(pending) {
+            let mut ready = true
+            for dep in pending[i].deps {
+                if contains_dir(pending, dep) {
+                    ready = false
+                }
+            }
+            if ready {
+                list.push(mut ordered, list.remove(mut pending, i))
+            } else {
+                i += 1
+            }
+        }
+        if n == list.len(pending) {
+            let mut stuck: List[String] = list.new()
+            for node in pending {
+                list.push(mut stuck, clone(node.dir))
+            }
+            return Error("dependency cycle blocks \(joined(stuck))")
+        }
+    }
+    Ok(Graph(nodes: take ordered, workspaces: take groups, missing: take missing))
+}
+
+fn read_graph(h: Host, files: List[String]) -> Result[Graph, String] waits {
+    let mut all: List[Package] = list.new()
+    for file in files {
+        let name = std.path.name(file)
+        if name == "hirsel.hcfg" || name == "hirsel.toml" {
+            let mut source = string.new()
+            std.file.read_string(h.root, mut source, file) ?=> |_| "cannot read \(file)"
+            let p = parse(file, source) ?=> |why| "\(file): \(why)"
+            list.push(mut all, take p)
+        }
+    }
+    if list.is_empty(all) {
+        return Error("no tracked manifests")
+    }
+    if contains_dir(all, PACK) && !contains_dir(all, "\(PACK)/mod") {
+        let manifest = child(h, "git", [
+            "cat-file",
+            "blob",
+            "fec4a93cd582a7ac1086a36bd07dae2d81049320:runtime/hirsel-code-mod/hirsel.hcfg",
+        ])?
+        let module = parse("\(PACK)/mod/hirsel.hcfg", manifest)?
+        if module.name != "local/hirsel_code_mod" {
+            return Error("unexpected pack-host module package")
+        }
+        list.push(mut all, take module)
+    }
+    resolve(all)
+}
+
+fn under(file: String, dir: String) -> bool {
+    dir == "." || string.starts_with(file, "\(dir)/")
+}
+
+fn workspace(g: Graph, dir: String) -> String {
+    for group in g.workspaces {
+        if list.contains(group.members, dir) {
+            return clone(group.dir)
+        }
+    }
+    clone(dir)
+}
+
+fn unresolved(g: Graph, selected: List[String], limited: bool) -> List[String] {
+    let mut issues: List[String] = []
+    for (owner, why) in g.missing {
+        if !limited || list.contains(selected, owner) {
+            list.push(mut issues, "\(owner) \(why)")
+        } else {
+            for dir in selected {
+                if workspace(g, dir) == owner {
+                    list.push(mut issues, "\(owner) \(why)")
+                    break
+                }
+            }
+        }
+    }
+    take issues
+}
+
+fn affected(g: Graph, changes: List[String]) -> List[String] {
+    let mut selected: List[String] = list.new()
+    for file in changes {
+        let mut owner = string.new()
+        let mut global = under(file, "core/core")
+            || under(file, "core/vendor")
+            || under(file, "docs/spec")
+            || under(file, ".github/workflows")
+            || under(file, "tools/hirsel-ci")
+        for p in g.nodes {
+            if under(file, p.dir)
+                && (owner == "." || string.byte_len(p.dir) > string.byte_len(owner)) {
+                owner = clone(p.dir)
+            }
+        }
+        let mut workspace = false
+        for group in g.workspaces {
+            if parent(file) == group.dir
+                && (
+                    std.path.name(file) == "hirsel.hcfg"
+                        || std.path.name(file) == "hirsel.toml"
+                        || string.ends_with(file, ".lock")
+                ) {
+                for member in group.members {
+                    add(mut selected, member_source(group.dir, member))
+                }
+                workspace = true
+            }
+        }
+        if owner != "" {
+            add(mut selected, owner)
+        }
+        if !workspace && owner == "" && !string.ends_with(file, ".md") {
+            global = true
+        }
+        if global {
+            for node in g.nodes {
+                add(mut selected, node.dir)
+            }
+            break
+        }
+    }
+    for p in g.nodes {
+        for dep in p.deps {
+            if list.contains(selected, dep) {
+                add(mut selected, p.dir)
+            }
+        }
+    }
+    take selected
+}
+
+fn forbidden(path: String) -> bool {
+    let name = std.path.name(path)
+    name == "BUCK"
+        || string.starts_with(name, "Cargo.")
+        || name == ".buckroot"
+        || string.starts_with(name, ".buckconfig")
+        || string.ends_with(name, ".rs")
+        || string.ends_with(name, ".bzl")
+        || string.starts_with(name, "rust-toolchain")
+        || under(path, "crates")
+        || under(path, "prelude")
+        || under(path, "third-party")
+        || string.contains("/\(path)/", "/.cargo/")
+        || under(path, "tools/buck2")
+        || under(path, "tools/ci")
+        || under(path, ".buck2")
+}
+
+fn stale_workflow(body: String) -> bool {
+    let mut lower = string.new()
+    string.push_lower(mut lower, body)
+    string.contains(lower, "buck2")
+        || string.contains(lower, "tools/ci/")
+        || string.contains(lower, "crates/")
+        || string.contains(lower, "cargo")
+        || string.contains(lower, "rustup")
+}
+
+fn clean(h: Host, files: List[String], report: bool, quiet: bool) -> Result[(), String] waits {
+    let mut count = 0u64
+    for path in files {
+        let mut rejected = forbidden(path)
+        if (under(path, ".github/workflows") || under(path, "tools/hirsel-ci/workflows"))
+            && (string.ends_with(path, ".yml") || string.ends_with(path, ".yaml")) {
+            let mut body = string.new()
+            std.file.read_string(h.root, mut body, path) ?=> |_| "cannot read \(path)"
+            rejected = rejected || stale_workflow(body)
+        }
+        if rejected {
+            show(h, "forbidden \(path)")?
+            count += 1
+        }
+    }
+    if report {
+        return show(h, "forbidden=\(count) report=true")
+    }
+    if count > 0 {
+        return Error("\(count) forbidden tracked paths")
+    }
+    if quiet {
+        return Ok(())
+    }
+    show(h, "clean")
+}

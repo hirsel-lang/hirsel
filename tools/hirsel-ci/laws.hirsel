@@ -1,0 +1,533 @@
+@test
+fn hcfg_edges_include_tests_and_driver_but_not_grants_or_comments() -> Result[(), String] {
+    let source_text =
+        #|pkg_v1.Package(
+        #|    name: "local/app",
+        #|    dependencies: [
+        #|        ("base", Path(package: "base", path: "../base")),
+        #|        ("std", Toolchain(package: "std")),
+        #|        ("external", Published(package: "test.io/base", root: "sha256:0123")),
+        #|    ],
+        #|    // Path(path: "../ghost")
+        #|    tests: Some(Tests(dependencies: [("oracle", Path(path: "../check"))])),
+        #|    place: Some(Place(driver: Some(Path(path: "../driver")))),
+        #|    program: Some(Program(grants: [Net(UnixConnect(path: "sock"))])),
+        #|)
+    let p = parse("w/app/hirsel.hcfg", source_text)?
+    assert(p.name == "local/app" && p.tests)
+    assert(p.deps == ["w/base", "w/check", "w/driver"])
+    assert(p.tools == ["std"] && p.pins == ["test.io/base@sha256:0123"])
+    Ok(())
+}
+
+@test
+fn toml_workspaces_relative_paths_and_inline_tables() -> Result[(), String] {
+    let root = parse("ws/hirsel.toml", "[workspace]\nmembers = ['app', \"lib\"]\n")?
+    let body =
+        #|[package]
+        #|name = "app"
+        #|[dependencies]
+        #|lib = { path = ".././lib" } # path = "fake"
+        #|[dependencies.other]
+        #|path = "../../shared"
+    let p = parse("ws/app/hirsel.toml", body)?
+    assert(root.members == ["ws/app", "ws/lib"])
+    assert(p.name == "app" && p.deps == ["ws/lib", "shared"])
+    Ok(())
+}
+
+@test
+fn workspace_root_package_and_member_share_lock() -> Result[(), String] {
+    let root = parse(
+        "api/hirsel.hcfg",
+        "pkg_v1.Workspace(members: [\"cli\"], root_package: Some(Package(name: \"lib\")))",
+    )?
+    let cli = parse(
+        "api/cli/hirsel.hcfg",
+        "pkg_v1.Package(name: \"cli\", dependencies: [(\"lib\", Path(path: \"..\"))])",
+    )?
+    let g = resolve([take cli, take root])?
+    assert(g.nodes[0].dir == "api" && g.nodes[1].dir == "api/cli")
+    assert(list.is_empty(g.missing))
+    assert(affected(g, ["api/cli/main.hirsel"]) == ["api/cli"])
+    assert(list.len(affected(g, ["api/hirsel.lock"])) == 2)
+    Ok(())
+}
+
+@test
+fn malformed_manifest_and_escaping_paths_are_refused() -> Result[(), String] {
+    for s in [
+        "pkg_v1.Package(",
+        "pkg_v1.Package(name: \"x\", name: \"y\")",
+        "pkg_v1.Package(name: \"x\", dependencies: [(\"a\", Path(path: \"../../root\"))])",
+        "pkg_v1.Workspace(members: [\"lib\", \"./lib\"])",
+    ] {
+        if let Ok(_) = parse("app/hirsel.hcfg", s) {
+            return Error("accepted \(s)")
+        }
+    }
+    if let Ok(_) = parse("hirsel.toml", "[package]\nname = 'bad") {
+        return Error("accepted open literal")
+    }
+    Ok(())
+}
+
+fn package(dir: String, deps: List[String]) -> Package {
+    let mut p = blank(dir)
+    p.name = clone(dir)
+    p.deps = clone(deps)
+    take p
+}
+
+@test
+fn self_and_transitive_cycles_are_refused() -> Result[(), String] {
+    if let Ok(_) = resolve([package("a", ["a"])]) {
+        return Error("self cycle")
+    }
+    let cycle: List[
+        Package,
+    ] = [package("a", ["b"]), package("b", ["c"]), package("c", ["a"]), package("leaf", [])]
+    let Error(msg) = resolve(cycle) else {
+        return Error("accepted cycle")
+    }
+    assert(msg == "dependency cycle blocks a b c")
+    Ok(())
+}
+
+@test
+fn unresolved_paths_stay_visible_and_duplicate_dirs_fail() -> Result[(), String] {
+    let app = package("app", ["missing"])
+    let g = resolve([clone(app)])?
+    assert(unresolved(g, [], false) == ["app dependency missing"])
+    assert(list.is_empty(unresolved(g, ["other"], true)))
+    if let Ok(_) = resolve([clone(app), clone(app)]) {
+        return Error("duplicate directory accepted")
+    }
+    Ok(())
+}
+
+@test
+fn affected_is_reverse_transitive_through_diamond_and_toolchain() -> Result[(), String] {
+    let mut base = package("lib", [])
+    base.tools = ["std"]
+    let g = resolve([
+        package("app", ["left", "right"]),
+        package("left", ["lib"]),
+        package("right", ["lib"]),
+        take base,
+        package("lib2", []),
+        package("std", []),
+    ])?
+    assert(affected(g, ["lib/file with spaces.hirsel"]) == ["lib", "left", "right", "app"])
+    assert(affected(g, ["left/a", "left/b"]) == ["left", "app"])
+    assert(affected(g, ["std/api.hirsel"]) == ["std", "lib", "left", "right", "app"])
+    assert(affected(g, ["lib2/x"]) == ["lib2"])
+    assert(list.is_empty(affected(g, ["docs/guide.md"])))
+    assert(list.is_empty(affected(g, [])))
+    assert(list.len(affected(g, ["core/core/args.hirsel"])) == 6)
+    Ok(())
+}
+
+@test
+fn changed_workspace_lock_reaches_members_and_their_clients() -> Result[(), String] {
+    let group = parse("w/hirsel.hcfg", "pkg_v1.Workspace(members: [\"one\", \"two\"])")?
+    let g = resolve([
+        take group,
+        package("w/one", []),
+        package("w/two", []),
+        package("client", ["w/one"]),
+        package("other", []),
+    ])?
+    assert(affected(g, ["w/hirsel.test.lock"]) == ["w/one", "w/two", "client"])
+    Ok(())
+}
+
+@test
+fn clean_matches_exact_names_and_extensions_at_all_depths() -> Result[(), String] {
+    for path in [
+        "x.rs",
+        "dir/build.rs",
+        "BUCK",
+        "a/b/BUCK",
+        "rules.bzl",
+        "path/Cargo.toml",
+        "Cargo.lock",
+        "pkg/Cargo.toml.md",
+        ".buckconfig",
+        "x/.buckconfig.local",
+        ".buckroot",
+        ".buck2/bin/tool",
+        "tools/buck2/prepare.py",
+        "rust-toolchain.toml",
+        "crates/pkg/input",
+        "prelude/rules",
+        "third-party/inputs",
+        "pkg/.cargo/config.toml",
+    ] {
+        assert(forbidden(path))
+    }
+    for path in [
+        "x.rsp",
+        "doc/BUCKET",
+        "CargoGuide.md",
+        "main.hirsel",
+        "rules.bzl.in",
+        "docs/.buckroot.md",
+        "tools/buck20/demo",
+    ] {
+        assert(!forbidden(path))
+    }
+    Ok(())
+}
+
+const PIN: String = "0af90a9fb424fe39af272dde28bf7aa1e227edcd830b41703bb99e8550876104"
+
+fn sample_tar() -> Result[Bytes, String] {
+    let manifest = b"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad  bin/hirsel\n"
+    let mut tar = header("bin/hirsel", 3)?
+    list.append(mut tar, b"abc")
+    list.fill(mut tar, 509, 0)
+    list.append(mut tar, header("SHA256SUMS", list.len(manifest))?)
+    list.append(mut tar, manifest)
+    list.fill(mut tar, 1536 - list.len(manifest), 0)
+    Ok(take tar)
+}
+
+@test
+fn external_manifest_pin_and_payload_are_both_required() -> Result[(), String] {
+    let mut tar = sample_tar()?
+    verify_kit(["bin/hirsel"], tar, PIN)?
+    assert(verify_kit(["bin/hirsel"], tar, "other") == Error("manifest pin mismatch"))
+    tar[512] = 100
+    assert(verify_kit(["bin/hirsel"], tar, PIN) == Error("payload checksum mismatch"))
+    tar[1536] = 48
+    assert(verify_kit(["bin/hirsel"], tar, PIN) == Error("manifest pin mismatch"))
+    Ok(())
+}
+
+@test
+fn kit_refuses_bad_mode_padding_truncation_and_appended_entries() -> Result[(), String] {
+    let tar = sample_tar()?
+    for i in [100u64, 515u64, 2048u64] {
+        let mut changed = clone(tar)
+        changed[i] = 1
+        if let Ok(()) = verify_kit(["bin/hirsel"], changed, PIN) {
+            return Error("ignored byte \(i)")
+        }
+    }
+    for n in [0u64, 512u64, 2048u64, 3071u64] {
+        if let Ok(()) = verify_kit(["bin/hirsel"], list.slice(tar, 0, n), PIN) {
+            return Error("accepted length \(n)")
+        }
+    }
+    let mut extra = clone(tar)
+    list.push(mut extra, 0)
+    if let Ok(()) = verify_kit(["bin/hirsel"], extra, PIN) {
+        return Error("accepted trailer")
+    }
+    Ok(())
+}
+
+@test
+fn kit_includes_only_library_trees_and_rejects_unsafe_names() -> Result[(), String] {
+    let runtime = runtime_name(LINUX, b"abc")?
+    assert(
+        runtime
+            == "lib/ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad/libhirsel_rt_linux_x86_64.a",
+    )
+    assert(string.ends_with(runtime_name(ARM, b"abc")?, "/libhirsel_rt_linux_arm64.a"))
+    assert(string.ends_with(runtime_name(DARWIN, b"abc")?, "/libhirsel_rt_darwin_arm64.a"))
+    let names = kit_paths(
+        ["core/core/a.hirsel", "core/std/b.hirsel", "core/vendor/x", "docs/z"],
+        runtime,
+    )?
+    assert(names == ["bin/hirsel", clone(runtime), "core/a.hirsel", "std/b.hirsel"])
+    for name in ["/absolute", "../escape", "core/../std", "core/\nfile", "std/a\\b"] {
+        if let Ok(_) = header(name, 0) {
+            return Error("accepted unsafe name")
+        }
+    }
+    if let Ok(_) = kit_paths(["core/core/a.hirsel"], runtime) {
+        return Error("missing std")
+    }
+    Ok(())
+}
+
+@test
+fn test_gate_requires_executed_complete_uncached_bodies() -> Result[(), String] {
+    let row = "{\"definition\":\"example\",\"source\":\"executed\",\"passed\":true,\"wall_ms\":0}"
+    let checked = "{\"definition\":\"refusal\",\"source\":\"checked\",\"passed\":true}"
+    assert(verdict("{\"result\":{\"tests\":[\(row),\(checked)]}}")? == 1)
+    for bad in [
+        "",
+        clone(checked),
+        "{\"definition\":\"example\",\"source\":\"cached\",\"passed\":true,\"wall_ms\":1}",
+        "{\"definition\":\"example\",\"source\":\"executed\",\"passed\":true,\"incomplete\":true,\"wall_ms\":1}",
+        "{\"definition\":\"example\",\"source\":\"executed\",\"passed\":true}",
+    ] {
+        if let Ok(_) = verdict("{\"result\":{\"tests\":[\(bad)]}}") {
+            return Error("credited \(bad)")
+        }
+    }
+    Ok(())
+}
+
+@test
+fn cutover_catches_workflow_references_and_retired_trees() -> Result[(), String] {
+    assert(forbidden("tools/ci/hirsel_test.py"))
+    assert(stale_workflow("run: .buck2/bin/buck2 test"))
+    assert(stale_workflow("run: $BUCK2 build"))
+    assert(stale_workflow("run: tools/ci/old"))
+    assert(stale_workflow("run: cargo build"))
+    assert(stale_workflow("run: rustup show"))
+    assert(stale_workflow("run: cd crates/client"))
+    assert(!stale_workflow("run: hirsel-ci test"))
+    Ok(())
+}
+
+@test
+fn pack_host_edges_track_the_staged_runtime_sources() -> Result[(), String] {
+    for (
+        member,
+        name,
+        dir,
+    ) in [
+        ("mod", "local/hirsel_code_mod", "tools/pack-host/mod"),
+        ("pack-ops", "local/pack_ops", "crates/hirsel-core-rt/pack-ops"),
+        ("pack-runtime", "local/pack_runtime", "crates/hirsel-core-rt/pack-runtime"),
+    ] {
+        let path = "\(PACK)/\(member)"
+        assert(member_source(PACK, path) == dir)
+        assert(input_source("\(PACK)/host", path, name) == Some(clone(dir)))
+        assert(input_source("\(PACK)/host", path, "other") == None)
+        assert(input_source("other", path, name) == None)
+        if member != "mod" {
+            let staged = "crates/hirsel-core-rt/pack-runtime/\(member)"
+            assert(input_source(INTEGRATION, staged, name) == Some(clone(dir)))
+            assert(input_source(INTEGRATION, staged, "other") == None)
+        }
+    }
+    Ok(())
+}
+
+@test
+fn staged_paths_require_the_owner_path_and_package() -> Result[(), String] {
+    let source_text =
+        #|pkg_v1.Package(name: "local/explain", dependencies: [
+        #|    ("diag", Path(package: "hirsel.ai/core_diag", path: "../core_diag")),
+        #|])
+    let p = parse("core/hosts/explain/hirsel.hcfg", source_text)?
+    let g = resolve([clone(p), package("compiler/hirsel-core-diag", [])])?
+    assert(list.is_empty(g.missing))
+    assert(
+        affected(g, ["compiler/hirsel-core-diag/spec.hirsel"])
+            == ["compiler/hirsel-core-diag", EXPLAIN],
+    )
+    assert(list.len(resolve([take p])?.missing) == 1)
+    let other = parse("another/explain/hirsel.hcfg", source_text)?
+    assert(
+        unresolved(resolve([take other])?, [], false)
+            == ["another/explain dependency another/core_diag"],
+    )
+    assert(input_source(EXPLAIN, "core/hosts/core_diag", "other") == None)
+    Ok(())
+}
+
+@test
+fn external_revisions_are_scoped_to_the_fixture() -> Result[(), String] {
+    let n = external_input(
+        "\(CLIENT)/native", "\(CLIENT)/libs/path_driver",
+        "hirsel.ai/path_driver",
+    )
+    let w = external_input(
+        WITNESS,
+        "tools/tests/fixtures/libs/path_driver",
+        "hirsel.ai/path_driver",
+    )
+    assert(n == Some(NATIVE_PIN) && w == Some(WITNESS_PIN) && n != w)
+    assert(external_input(CLIENT, "\(CLIENT)/libs/path_driver", "hirsel.ai/path_driver") == None)
+    assert(external_input(WITNESS, "tools/tests/fixtures/other", "local/network_lab") == None)
+    assert(stage_package(SCHEMA, "\(SCHEMA)/app") == ".hirsel-ci-work/fixtures/app")
+    assert(stage_package("compiler", "compiler/tool") == "compiler/tool")
+    Ok(())
+}
+
+@test
+fn lock_plan_distinguishes_members_templates_and_standalone_roots() -> Result[(), String] {
+    let group = parse("w/hirsel.hcfg", "pkg_v1.Workspace(members: [\"a\",\"b\"])")?
+    let g = resolve([
+        take group,
+        package("w/a", []),
+        package("w/b", []),
+        package("lone", []),
+        package(WITNESS, []),
+    ])?
+    let plan = lock_plan(
+        g,
+        ["w/hirsel.lock", "w/hirsel.test.lock", "w/a/hirsel.lock", "detached/hirsel.lock"],
+    )
+    assert(plan.tracked == ["w"] && plan.generate == ["lone"])
+    assert(plan.extra == ["w/a", "detached"] && plan.tests == ["w"])
+    assert(plan.staged == [WITNESS])
+    Ok(())
+}
+
+@test
+fn runtime_builder_takes_only_source_inputs_and_selects_target() -> Result[(), String] {
+    assert(
+        runtime_args(LINUX, ["runtime/pkg"])?
+            == ["--runtime-build", "--emit=archive", "runtime/pkg"],
+    )
+    for target in [ARM, DARWIN] {
+        assert(
+            runtime_args(target, ["one", "two"])?
+                == ["--runtime-build", clone(target), "--emit=archive", "one", "two"],
+        )
+    }
+    for path in ["../host", "/tmp/unit", "--entry=x", "libhirsel_core_rt.a"] {
+        if let Ok(_) = runtime_args(LINUX, [clone(path)]) {
+            return Error("accepted \(path)")
+        }
+    }
+    if let Ok(_) = runtime_args("--target=other", ["one"]) {
+        return Error("unknown target")
+    }
+    if let Ok(_) = runtime_args(DARWIN, []) {
+        return Error("implicit stdin")
+    }
+    Ok(())
+}
+
+@test
+fn archive_rejects_wrong_cpu_truncation_and_extra_members() -> Result[(), String] {
+    let mut ar = clone(
+        b"!<arch>\n/               0           0     0     644     4         `\n\x00\x00\x00\x00runtime.o/      0           0     0     644     64        `\n",
+    )
+    list.append(mut ar, b"\x7fELF\x02\x01\x01")
+    list.fill(mut ar, 9, 0)
+    list.append(mut ar, b"\x01\x00\x3e\x00")
+    list.fill(mut ar, 44, 0)
+    assert(runtime_object(ar, LINUX)? == (132u64, 196u64))
+    if let Ok(_) = runtime_object(ar, DARWIN) {
+        return Error("ELF accepted as Mach-O")
+    }
+    if let Ok(_) = runtime_object(ar, ARM) {
+        return Error("wrong CPU")
+    }
+    if let Ok(_) = runtime_object(list.slice(ar, 0, 195), LINUX) {
+        return Error("truncated archive")
+    }
+    list.push(mut ar, 0)
+    if let Ok(_) = runtime_object(ar, LINUX) {
+        return Error("trailing data")
+    }
+    Ok(())
+}
+
+@test
+fn malformed_load_commands_cannot_supply_a_symbol_table() -> Result[(), String] {
+    let mut obj = zeros(56)
+    obj[16] = 1
+    obj[20] = 24
+    obj[32] = 2
+    obj[36] = 24
+    assert(symbol_table(obj)? == 32)
+    obj[36] = 25
+    assert(symbol_table(obj) == Error("invalid load command"))
+    assert(symbol_table(list.slice(obj, 0, 31)) == Error("invalid load commands"))
+    Ok(())
+}
+
+@test
+fn index_counts_public_operations_including_cold_declarations() -> Result[(), String] {
+    let mut ops: List[String] = []
+    let text =
+        #|// pub fn ghost() {}
+        #|pub type Item { n: u64 }
+        #|fn hidden() -> String { "pub fn ignored()" }
+        #|pub cold fn error() {}
+        #|pub fn visible() {}
+    assert(operations(string.as_bytes(text), mut ops)?)
+    assert(ops == ["error", "visible"])
+    Ok(())
+}
+
+@test
+fn changed_gates_cover_global_inputs_and_stay_scoped() -> Result[(), String] {
+    for name in gate_names() {
+        assert(relevant(name, ["tools/hirsel-ci/main.hirsel"]))
+        assert(relevant(name, [".github/workflows/linux-ci.yml"]))
+    }
+    assert(relevant("metadata", ["compiler/hirsel.test.lock"]))
+    assert(relevant("darwin-archive", ["runtime/host/native/io.hirsel"]))
+    assert(!relevant("darwin-archive", ["docs/index.md"]))
+    assert(!relevant("std-api-index", ["tools/perf/host/main.hirsel"]))
+    assert(relevant("std-api-index", ["core/std/net.hirsel"]))
+    Ok(())
+}
+
+@test
+fn pin_attribution_and_source_limits_fail_closed() -> Result[(), String] {
+    assert(valid_pin("local/name@sha256:\(PIN)"))
+    assert(!valid_pin("local/name@sha256:0123"))
+    assert(!valid_pin("local/name@sha256:\(PIN)0"))
+    assert(!valid_pin("local/name@sha256:z\(string.slice(PIN,1,64))"))
+    assert(attribution("A <a@example.org>\tA <a@example.org>"))
+    assert(!attribution("A <a@example.org>\tB <b@example.org>"))
+    assert(source_limit("tool.hirsel") == 2000 && source_limit("lib.c") == 1000)
+    assert(!large_file("core/vendor2/blob") && large_file("core/vendor/blob"))
+    assert(large_file("compiler/hirsel-os-worker/bundled_std.hirsel"))
+    assert(large_file("tools/sdk-bindings/web.hirsel"))
+    assert(!large_file("tools/sdk-bindings/other.hirsel"))
+    assert(source_limit("compiler/hirsel-unicode-text/grapheme_tables.hirsel") == 0)
+    assert(source_limit("compiler/hirsel-unicode-text/graphemes.hirsel") == 2000)
+    Ok(())
+}
+
+@test
+fn lock_pin_belongs_to_the_named_dependency() -> Result[(), String] {
+    let body = "pkg_v1.Lock(packages: [(\"acme/lib@1\", LockRow(kind: Published(root: \"sha256:\(PIN)\"), edges: []))])"
+    let doc = source.hcfg.read(clone(string.as_bytes(body)), source.hcfg.limits()) ?=> |_| "lock"
+    let mut roots: List[String] = []
+    published_rows(doc, mut roots)?
+    assert(roots == ["acme/lib@sha256:\(PIN)"])
+    assert(!list.contains(roots, "acme/other@sha256:\(PIN)"))
+    Ok(())
+}
+
+@test
+fn nested_workspaces_cannot_both_claim_one_lock_owner() -> Result[(), String] {
+    let outer = parse("hirsel.hcfg", "pkg_v1.Workspace(members: [\"w/lib\"])")?
+    let inner = parse("w/hirsel.hcfg", "pkg_v1.Workspace(members: [\"lib\"])")?
+    let Error(why) = resolve([take outer, take inner, package("w/lib", [])]) else {
+        return Error("ambiguous lock root")
+    }
+    assert(why == "ambiguous workspace member w/lib")
+    Ok(())
+}
+
+@test
+fn notice_scan_rejects_embedded_runtime_symbols() {
+    assert(rust_marker(b"\0__rust_alloc\0"))
+    assert(rust_marker(b"abc/rustc/0123"))
+    assert(rust_marker(b"rust_eh_personality"))
+    assert(!rust_marker(b"rust_eh_personalit"))
+    assert(!rust_marker(b"!<arch>\nruntime.o"))
+}
+
+@test
+fn host_check_distinguishes_executables_and_runtime_objects() {
+    let mut raw = zeros(64)
+    list.copy_from_slice(mut raw, 0, b"\x7fELF\x02\x01\x01")
+    raw[16] = 2
+    raw[18] = 62
+    assert(host_image(raw, LINUX) && !host_image(raw, ARM))
+    raw[18] = 183
+    raw[16] = 3
+    assert(host_image(raw, ARM) && !host_image(raw, DARWIN))
+    raw[16] = 1
+    assert(!host_image(raw, ARM))
+    list.copy_from_slice(mut raw, 0, b"\xcf\xfa\xed\xfe\x0c\x00\x00\x01")
+    raw[12] = 2
+    assert(host_image(raw, DARWIN) && !host_image(raw, LINUX))
+}

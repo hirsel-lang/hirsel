@@ -1,0 +1,202 @@
+const DARWIN: String = "--target=darwin-arm64"
+
+const LINUX: String = "--target=linux-x86_64"
+
+const ARM: String = "--target=linux-arm64"
+
+fn runtime_args(target: String, inputs: List[String]) -> Result[List[String], String] {
+    let mut args: List[String] = ["--runtime-build"]
+    if target == DARWIN || target == ARM {
+        list.push(mut args, clone(target))
+    } else if target != LINUX {
+        return Error("unsupported runtime target \(target)")
+    }
+    list.push(mut args, "--emit=archive")
+    if list.is_empty(inputs) {
+        return Error("missing runtime sources")
+    }
+    for path in inputs {
+        if string.starts_with(path, "-")
+            || !std.path.is_valid(path)
+            || string.ends_with(path, ".a") {
+            return Error("expected a runtime source or directory: \(path)")
+        }
+        list.push(mut args, clone(path))
+    }
+    Ok(take args)
+}
+
+fn ar_end(data: Bytes, start: u64, name: String) -> Result[u64, String] {
+    if start + 60 > list.len(data)
+        || string.trim(string.lossy_utf8_range(data, start, start + 16)) != name
+        || list.slice(data, start + 58, start + 60) != b"`\n" {
+        return Error("expected ar member \(name)")
+    }
+    let raw = string.lossy_utf8_range(data, start + 48, start + 58)
+    let size = int.parse_uint(string.trim(raw), 10) ?=> |_| "invalid archive size"
+    if size == 0 || size > list.len(data) - start - 60 {
+        return Error("truncated runtime archive")
+    }
+    Ok(start + 60 + size)
+}
+
+fn runtime_object(data: Bytes, target: String) -> Result[(u64, u64), String] {
+    if !list.starts_with(data, b"!<arch>\n") {
+        return Error("invalid ar magic")
+    }
+    let apple = target == DARWIN
+    let index = ar_end(
+        data,
+        8,
+        if apple {
+            "#1/20"
+        } else {
+            "/"
+        },
+    )?
+    let next = index + index % 2
+    let end = ar_end(
+        data,
+        next,
+        if apple {
+            "#1/12"
+        } else {
+            "runtime.o/"
+        },
+    )?
+    let start = next + 60
+    if end + end % 2 != list.len(data) || end < start + 64 {
+        return Error("expected one complete runtime.o")
+    }
+    if apple {
+        if !list.starts_with(list.slice(data, 68, index), b"__.SYMDEF SORTED\x00")
+            || !list.starts_with(
+                list.slice(data, start, end),
+                b"runtime.o\x00\x00\x00\xcf\xfa\xed\xfe\x0c\x00\x00\x01\x00\x00\x00\x00\x01\x00\x00\x00",
+            ) {
+            return Error("expected arm64 Mach-O object and sorted symbol index")
+        }
+        return Ok((start + 12, end))
+    }
+    let machine = if target == LINUX {
+        62u8
+    } else {
+        183u8
+    }
+    if !list.starts_with(list.slice(data, start, end), b"\x7fELF\x02\x01\x01")
+        || data[start + 16] != 1
+        || data[start + 17] != 0
+        || data[start + 18] != machine
+        || data[start + 19] != 0 {
+        return Error("incorrect ELF runtime target")
+    }
+    Ok((start, end))
+}
+
+fn runtime_archive(h: Host, target: String, inputs: List[String]) -> Result[Bytes, String] waits {
+    let args = runtime_args(target, inputs)?
+    let archive = capture(h, "rt-build", args)?
+    let (lo, hi) = runtime_object(archive, target)?
+    {
+        let object = list.slice(archive, lo, hi)
+        let unwind = if target == DARWIN {
+            b"__eh_frame"
+        } else {
+            b".eh_frame"
+        }
+        if list.find_slice(object, unwind) == None
+            || list.find_slice(object, b"hirsel_core_") == None {
+            return Error("missing runtime exports or unwind data")
+        }
+        show(h, "rt-build \(target) bytes=\(list.len(archive)) sha256=\(sha256.hex(archive))")?
+    }
+    Ok(take archive)
+}
+
+fn word(raw: Bytes, at: u64) -> u64 {
+    int.widen::[u32, u64](list.word_le(raw, at))
+}
+
+fn symbol_table(obj: Bytes) -> Result[u64, String] {
+    if list.len(obj) < 32 || word(obj, 20) > list.len(obj) - 32 {
+        return Error("invalid load commands")
+    }
+    let end = 32 + word(obj, 20)
+    let mut at = 32u64
+    let mut found = 0u64
+    for _ in 0u64 .. word(obj, 16) {
+        if at + 8 > end {
+            return Error("truncated load command")
+        }
+        let size = word(obj, at + 4)
+        if size < 8 || at + size > end {
+            return Error("invalid load command")
+        }
+        if word(obj, at) == 2 {
+            if found != 0 || size != 24 {
+                return Error("invalid LC_SYMTAB")
+            }
+            found = at
+        }
+        at += size
+    }
+    if at != end || found == 0 {
+        return Error("missing symbol table")
+    }
+    Ok(found)
+}
+
+fn check_symbols(obj: Bytes, allowed: std.json.Json) -> Result[(u64, u64), String] {
+    let at = symbol_table(obj)?
+    let start = word(obj, at + 8)
+    let count = word(obj, at + 12)
+    let names = word(obj, at + 16)
+    let end = names + word(obj, at + 20)
+    if start + count * 16 > list.len(obj) || end > list.len(obj) {
+        return Error("invalid table extent")
+    }
+    let mut exports = 0u64
+    let mut imports = 0u64
+    let mut missing: List[String] = []
+    for i in 0u64 .. count {
+        let row = start + i * 16
+        let kind = obj[row + 4]
+        if (kind & 0xe1) != 1 {
+            continue
+        }
+        let pos = names + word(obj, row)
+        if pos >= end {
+            return Error("invalid string table offset")
+        }
+        let Some(stop) = list.find_byte(obj, pos, end, 0) else {
+            return Error("unterminated symbol")
+        }
+        let name = string.lossy_utf8_range(obj, pos, stop)
+        if (kind & 14) == 14 && string.starts_with(name, "_hirsel_core_") {
+            exports += 1
+        } else if (kind & 14) == 0 || (kind & 14) == 12 {
+            imports += 1
+            if let None = std.json.field(allowed, name) {
+                add(mut missing, name)
+            }
+        }
+    }
+    if exports == 0 {
+        return Error("no Darwin runtime exports")
+    }
+    if !list.is_empty(missing) {
+        return Error("unlisted Darwin imports: \(joined(missing))")
+    }
+    Ok((exports, imports))
+}
+
+fn darwin_symbols(h: Host, archive: Bytes) -> Result[(), String] waits {
+    let (lo, hi) = runtime_object(archive, DARWIN)?
+    let text = read_text(h.root, "tools/native-toolchain/darwin/libSystem.symbols")?
+    region r {
+        let doc = std.json.parse(r, text) ?=> |_| "invalid Darwin symbol allowlist"
+        let allowed = std.json.object_field(doc, "symbols") ?=> |_| "missing symbols"
+        let (exports, imports) = check_symbols(list.slice(archive, lo, hi), allowed)?
+        show(h, "Darwin exports=\(exports) imports=\(imports)")
+    }
+}

@@ -1,0 +1,162 @@
+const INPUTS: String = ".hirsel-ci-inputs"
+
+const STAGE: String = ".hirsel-ci-work"
+
+const NATIVE_PIN: String = "iroh@13a04e9d68a0035e8e04b0ef47cbf86ec788a1ad"
+
+const WITNESS_PIN: String = "iroh@789df6decfc069626b97f374675d1944bd55654d"
+
+fn stage_root(root: String) -> String {
+    if staged_root(root) {
+        return "\(STAGE)/\(std.path.name(root))"
+    }
+    clone(root)
+}
+
+fn stage_package(root: String, dir: String) -> String {
+    if !staged_root(root) {
+        return clone(dir)
+    }
+    "\(stage_root(root))/\(std.path.name(dir))"
+}
+
+fn copy_source(h: Host, from: String, to: String) -> Result[(), String] waits {
+    let source_dir = std.dir.narrow(h.root, from) ?=> |_| "missing stage input \(from)"
+    let dest = std.dir.create_dir_all(h.root, to) ?=> |_| "cannot create \(to)"
+    let mut scratch: Bytes = list.with_capacity(65536)
+    let limits = std.dir.CopyLimits(entries: 65536, bytes: 536870912)
+    let _ = std.dir.copy_tree(source_dir, dest, limits, mut scratch)
+        ?=> |_| "cannot copy \(from) to \(to)"
+    Ok(())
+}
+
+fn write_source(h: Host, path: String, data: Bytes) -> Result[(), String] waits {
+    std.file.write(h.root, path, data) ?=> |_| "cannot stage \(path)"
+    Ok(())
+}
+
+fn stage_fixture(h: Host, root: String) -> Result[(), String] waits {
+    let dest = stage_root(root)
+    std.dir.create_dir(h.root, dest) ?=> |_| "need a fresh fixture workspace: \(dest)"
+    let name = std.path.name(root)
+    let mut members: List[String] = [clone(name)]
+    if root == SCHEMA {
+        copy_source(h, "\(root)/app", "\(dest)/app")?
+        write_source(
+            h, "\(dest)/app/main.hirsel",
+            load(h.root, "core/front/cases/ffi/contained/app/main.hirsel")?,
+        )?
+        copy_source(h, "core/front/cases/ffi/contained/ffi_laws", "\(dest)/ffi_laws")?
+        return write_source(h, "\(dest)/hirsel.hcfg", load(h.root, "\(root)/hirsel.hcfg")?)
+    }
+    let package_dir = stage_package(root, root)
+    copy_source(h, root, package_dir)?
+    if root == INTEGRATION {
+        for dep in ["pack-ops", "pack-runtime"] {
+            add(mut members, dep)
+            copy_source(h, "crates/hirsel-core-rt/\(dep)", "\(dest)/\(dep)")?
+        }
+    } else if root == EXPLAIN {
+        copy_source(h, "compiler/hirsel-core-diag", "\(dest)/core_diag")?
+        add(mut members, "core_diag")
+        write_source(h, "\(dest)/hirsel.lock", load(h.root, "\(root)/hirsel.lock")?)?
+        write_source(
+            h, "\(package_dir)/diag_data.hirsel",
+            load(h.root, "\(INPUTS)/diag_data.hirsel")?,
+        )?
+    } else if under(root, EMBED) {
+        for dep in ["claim_rule", "store", "runner"] {
+            add(mut members, dep)
+            copy_source(h, "core/programs/\(dep)", "\(dest)/\(dep)")?
+        }
+    } else {
+        if root == CLIENT || root == "\(CLIENT)/native" {
+            add(mut members, "place_sdk")
+            copy_source(h, "\(INPUTS)/place_sdk", "\(dest)/place_sdk")?
+            if root != CLIENT {
+                write_source(
+                    h, "\(package_dir)/main.hirsel",
+                    load(h.root, "\(CLIENT)/main.hirsel")?,
+                )?
+            }
+        }
+        if root == WITNESS {
+            for dep in ["fleet_kernel", "claim_rule"] {
+                add(mut members, dep)
+                copy_source(h, "core/programs/\(dep)", "\(dest)/\(dep)")?
+            }
+            write_source(
+                h, "\(package_dir)/disruption.hirsel",
+                load(h.root, "core/programs/fleet/disruption.hirsel")?,
+            )?
+            let quic = load(h.root, "\(INPUTS)/quic.hpkg")?
+            if sha256.hex(quic)
+                != "cdf7aab1b124e931167b8d9ed07eb6815239cd74a1bcd1847be7d03f234e6201" {
+                return Error("unexpected QUIC archive")
+            }
+            write_source(h, "\(package_dir)/quic.hpkg", quic)?
+        }
+        if root != CLIENT {
+            let pin = if root == WITNESS {
+                WITNESS_PIN
+            } else {
+                NATIVE_PIN
+            }
+            let extra = if root == WITNESS {
+                "tests/network_lab"
+            } else {
+                "iroh"
+            }
+            for dep in [
+                "libs/paths",
+                "libs/multipath",
+                "libs/nat_traversal",
+                "libs/path_driver",
+                clone(extra),
+            ] {
+                add(mut members, dep)
+                copy_source(h, "\(INPUTS)/\(pin)/\(dep)", "\(dest)/\(dep)")?
+            }
+        }
+    }
+    let mut body = "pkg_v1.Workspace(members: ["
+    for dep in members {
+        string.push(mut body, "\"\(dep)\",")
+    }
+    string.push(mut body, "])\n")
+    write_source(h, "\(dest)/hirsel.hcfg", string.as_bytes(body))
+}
+
+fn fixture_locks(h: Host, plan: Locks, dry: bool) -> Result[(), String] waits {
+    if !dry && !list.is_empty(plan.staged) {
+        std.dir.create_dir(h.root, STAGE) ?=> |_| "need a fresh \(STAGE)"
+    }
+    let mut failed = 0u64
+    for root in plan.staged {
+        let path = stage_root(root)
+        show(h, "stage \(root) -> \(path)")?
+        if !dry {
+            if let Error(why) = stage_fixture(h, root) {
+                failed += 1
+                show(h, "cannot stage \(root): \(why)")?
+                continue
+            }
+        }
+        let store = package_store(root)
+        if root != EXPLAIN {
+            command(h, dry, ["lock", clone(path), "--offline", "--package-store", clone(store)])?
+        }
+        command(h, dry, ["lock", clone(path), "--frozen", "--package-store", clone(store)])?
+    }
+    if failed != 0 {
+        return Error("\(failed) fixture workspaces not staged")
+    }
+    Ok(())
+}
+
+fn package_store(root: String) -> String {
+    if root == WITNESS || root == "tools/toolchain-dist/platform" {
+        return "\(INPUTS)/packages"
+    }
+    "core/vendor"
+}

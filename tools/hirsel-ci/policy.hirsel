@@ -1,0 +1,367 @@
+fn valid_pin(pin: String) -> bool {
+    let Some((name, hex)) = string.rsplit_once(pin, "@sha256:") else {
+        return false
+    }
+    if name == "" || string.byte_len(hex) != 64 {
+        return false
+    }
+    for c in string.as_bytes(hex) {
+        if !(c >= 48 && c <= 57 || c >= 97 && c <= 102) {
+            return false
+        }
+    }
+    true
+}
+
+fn attribution(line: String) -> bool {
+    let Some((author, committer)) = string.split_once(line, "\t") else {
+        return false
+    }
+    author == committer
+        && string.contains(author, " <")
+        && string.contains(author, "@")
+        && string.ends_with(author, ">")
+}
+
+fn commits(h: Host, base: String) -> Result[(), String] waits {
+    let range = if base == "HEAD" {
+        "HEAD^..HEAD"
+    } else {
+        "\(base)..HEAD"
+    }
+    let previous = if base == "HEAD" {
+        "HEAD^"
+    } else {
+        clone(base)
+    }
+    let owner = child(h, "git", ["log", "-1", "--format=%an <%ae>", clone(previous), "--"])?
+    let identity = string.trim(owner)
+    if identity == "" {
+        return Error("missing attribution base")
+    }
+    let rows = child(
+        h,
+        "git",
+        ["log", "--no-show-signature", "--format=%an <%ae>%x09%cn <%ce>", clone(range), "--"],
+    )?
+    let mut at = 0u64
+    while let Some((row, next)) = string.next_split(rows, at, "\n") {
+        if row != "" && (!attribution(row) || row != "\(identity)\t\(identity)") {
+            return Error("unexpected author/committer pair: \(row)")
+        }
+        at = next
+    }
+    let messages = child(
+        h,
+        "git",
+        ["log", "--no-show-signature", "--format=%B", clone(range), "--"],
+    )?
+    let mut lower = string.new()
+    string.push_lower(mut lower, messages)
+    for marker in [
+        "co-authored-by:",
+        "generated with ",
+        "claude.ai/code/session_",
+        "chatgpt.com/codex/tasks/",
+    ] {
+        if string.contains(lower, marker) {
+            return Error("unexpected attribution: \(marker)")
+        }
+    }
+    Ok(())
+}
+
+fn metadata(h: Host, files: List[String]) -> Result[(), String] waits {
+    let mut count = 0u64
+    for path in files {
+        if std.path.name(path) != "hirsel.lock" && std.path.name(path) != "hirsel.test.lock" {
+            continue
+        }
+        let doc = document(h.root, path)?
+        let Ok(Some(rows)) = source.hcfg.field(doc, source.hcfg.root(), "packages") else {
+            return Error("missing packages: \(path)")
+        }
+        let mut keys: List[String] = []
+        let mut edges: List[String] = []
+        for i in 0u32 .. source.hcfg.node(doc, rows).count {
+            let row = source.hcfg.child(doc, rows, i)
+            if source.hcfg.node(doc, row).count != 2 {
+                return Error("bad lock row: \(path)")
+            }
+            let key = text_value(doc, source.hcfg.child(doc, row, 0))?
+            if list.contains(keys, key) {
+                return Error("duplicate lock key \(key) in \(path)")
+            }
+            list.push(mut keys, take key)
+            let data = source.hcfg.child(doc, row, 1)
+            let Ok(Some(deps)) = source.hcfg.field(doc, data, "edges") else {
+                return Error("missing edges: \(path)")
+            }
+            for j in 0u32 .. source.hcfg.node(doc, deps).count {
+                add(mut edges, text_value(doc, source.hcfg.child(doc, deps, j))?)
+            }
+        }
+        if list.is_empty(keys) {
+            return Error("empty lock: \(path)")
+        }
+        for edge in edges {
+            if !list.contains(keys, edge) {
+                return Error("dangling lock edge \(edge) in \(path)")
+            }
+        }
+        count += 1
+    }
+    if count == 0 {
+        return Error("no locks")
+    }
+    show(h, "metadata locks=\(count)")
+}
+
+fn gate_names() -> List[String] {
+    [
+        "lint",
+        "style",
+        "attribution",
+        "file-size",
+        "manifest-pin",
+        "std-api-index",
+        "metadata",
+        "perf-smoke",
+        "darwin-archive",
+    ]
+}
+
+fn relevant(gate: String, changes: List[String]) -> bool {
+    if gate == "attribution" {
+        return true
+    }
+    for path in changes {
+        if under(path, "tools/hirsel-ci") || under(path, ".github/workflows") {
+            return true
+        }
+        if gate == "lint" || gate == "style" || gate == "file-size" {
+            return true
+        }
+        if (gate == "metadata" || gate == "manifest-pin")
+            && (
+                string.ends_with(path, ".hcfg")
+                    || string.ends_with(path, ".lock")
+                    || string.ends_with(path, ".toml")
+                    || under(path, "core/vendor")
+            ) {
+            return true
+        }
+        if gate == "std-api-index" && (under(path, "core/core") || under(path, "core/std")) {
+            return true
+        }
+        if gate == "perf-smoke"
+            && (
+                under(path, "tools/perf")
+                    || under(path, "bench")
+                    || under(path, "core")
+                    || under(path, "compiler")
+            ) {
+            return true
+        }
+        if gate == "darwin-archive"
+            && (
+                under(path, "runtime")
+                    || under(path, "compiler")
+                    || under(path, "tools/native-toolchain/darwin")
+            ) {
+            return true
+        }
+    }
+    false
+}
+
+fn one_gate(
+    h: Host,
+    g: Graph,
+    files: List[String],
+    name: String,
+    base: String,
+    darwin: String,
+) -> Result[(), String] waits {
+    match name {
+        "lint" => {
+            if !list.is_empty(g.missing) {
+                return Error(joined(unresolved(g, [], false)))
+            }
+            let _ = child(h, "git", ["diff", "--check", clone(base), "--"])?
+            Ok(())
+        },
+        "style" => {
+            let mut args: List[String] = ["fmt", "--check", "--data"]
+            for path in files {
+                if std.path.name(path) == "hirsel.hcfg" {
+                    list.push(mut args, clone(path))
+                }
+            }
+            let _ = child(h, "hirsel", args)?
+            Ok(())
+        },
+        "attribution" => commits(h, base),
+        "file-size" => sizes(h, files),
+        "manifest-pin" => pins(h, g, files),
+        "std-api-index" => api_index(h, files),
+        "metadata" => metadata(h, files),
+        "perf-smoke" => command(
+            h,
+            false,
+            [
+                "test",
+                "tools/perf/model",
+                "--all",
+                "--frozen",
+                "--filter",
+                "/verdict_laws/",
+                "--rerun",
+                "--no-cache-write",
+                "--json",
+                "-j",
+                "2",
+                "--test-timeout",
+                "300",
+            ],
+        ),
+        "darwin-archive" => {
+            let archive = runtime_archive(h, DARWIN, [clone(darwin)])?
+            darwin_symbols(h, archive)
+        },
+        _ => Error("unknown gate \(name)"),
+    }
+}
+
+fn specialized(
+    h: Host,
+    g: Graph,
+    files: List[String],
+    argv: List[String],
+) -> Result[(), String] waits {
+    if list.len(argv) < 2 {
+        return Error("gate NAME|--all|--changed [BASE] [--dry-run]")
+    }
+    let choice = argv[1]
+    let changed = choice == "--changed"
+    let names = gate_names()
+    if !changed && choice != "--all" && !list.contains(names, choice) {
+        return Error("unknown gate \(choice)")
+    }
+    let mut dry = false
+    let mut base = "HEAD"
+    let mut darwin = "runtime/hirsel-rt-host-darwin"
+    let mut i = 2u64
+    while i < list.len(argv) {
+        if argv[i] == "--dry-run" && !dry {
+            dry = true
+        } else if argv[i] == "--darwin-source" && i + 1 < list.len(argv) {
+            i += 1
+            darwin = clone(argv[i])
+        } else if i == 2 && changed && !string.starts_with(argv[i], "-") && argv[i] != "" {
+            base = clone(argv[i])
+        } else {
+            return Error("invalid gate argument \(argv[i])")
+        }
+        i += 1
+    }
+    let mut changes: List[String] = []
+    if changed {
+        changes = paths(h, ["diff", "--no-renames", "--name-only", "-z", clone(base), "--"])?
+    }
+    let mut passed = 0u64
+    let mut failed = 0u64
+    let mut planned = 0u64
+    for name in names {
+        if changed {
+            if !relevant(name, changes) {
+                continue
+            }
+        } else if choice != "--all" && name != choice {
+            continue
+        }
+        planned += 1
+        if dry {
+            show(h, "plan \(name)")?
+            continue
+        }
+        match one_gate(h, g, files, name, base, darwin) {
+            Ok(()) => {
+                passed += 1
+                show(h, "pass \(name)")?
+            },
+            Error(why) => {
+                failed += 1
+                show(h, "fail \(name): \(why)")?
+            },
+        }
+    }
+    show(h, "gates planned=\(planned) passed=\(passed) failed=\(failed) dry-run=\(dry)")?
+    if failed != 0 {
+        return Error("specialized gates failed")
+    }
+    Ok(())
+}
+
+fn published_rows(doc: Doc, mut roots: List[String]) -> Result[(), String] {
+    let Ok(Some(rows)) = source.hcfg.field(doc, source.hcfg.root(), "packages") else {
+        return Error("missing lock packages")
+    }
+    for i in 0u32 .. source.hcfg.node(doc, rows).count {
+        let row = source.hcfg.child(doc, rows, i)
+        if source.hcfg.node(doc, row).count != 2 {
+            return Error("invalid lock row")
+        }
+        let entry = source.hcfg.child(doc, row, 1)
+        let Ok(Some(kind)) = source.hcfg.field(doc, entry, "kind") else {
+            return Error("missing lock kind")
+        }
+        if named(doc, source.hcfg.node(doc, kind), "Published") {
+            let key = text_value(doc, source.hcfg.child(doc, row, 0))?
+            let Some((name, _)) = string.rsplit_once(key, "@") else {
+                return Error("missing major: \(key)")
+            }
+            let digest = field_text(doc, kind, "root")?
+            let pin = "\(name)@\(digest)"
+            if !valid_pin(pin) {
+                return Error("invalid lock pin: \(key)")
+            }
+            add(mut roots, pin)
+        }
+    }
+    Ok(())
+}
+
+fn pins(h: Host, g: Graph, files: List[String]) -> Result[(), String] waits {
+    let plan = lock_plan(g, files)
+    let mut verified = 0u64
+    let mut offline = 0u64
+    for p in g.nodes {
+        if list.is_empty(p.pins) {
+            continue
+        }
+        let root = workspace(g, p.dir)
+        let mut locked: List[String] = []
+        let tracked = list.contains(plan.tracked, root)
+        if tracked {
+            published_rows(document(h.root, relative(root, "hirsel.lock")?)?, mut locked)?
+            if list.contains(plan.tests, root) {
+                published_rows(document(h.root, relative(root, "hirsel.test.lock")?)?, mut locked)?
+            }
+        }
+        for pin in p.pins {
+            if !valid_pin(pin) {
+                return Error("invalid published root in \(p.dir): \(pin)")
+            }
+            if tracked {
+                if !list.contains(locked, pin) {
+                    return Error("unlocked dependency in \(p.dir): \(pin)")
+                }
+                verified += 1
+            } else {
+                offline += 1
+            }
+        }
+    }
+    show(h, "pins locked=\(verified) require-offline-resolution=\(offline)")
+}
