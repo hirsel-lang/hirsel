@@ -1,0 +1,291 @@
+// Resolve the installation once. A product never mixes runtime slots from
+// different registrations or falls back to the host's SDK.
+type Installation {
+    root: String,
+    runtimes: List[startup_version_core.RegisteredRuntime],
+}
+
+fn installation(d: Dir) -> Result[Installation, String] waits {
+    let path = generation_platform.image() ?=> |_| "cannot locate compiler executable"
+    for end in startup_version_core.registration_roots(path) {
+        let prefix = list.slice(path, 0, end)
+        let file = startup_version_core.record_path(prefix, "hirsel-core-toolchain.json")
+        let Ok(take raw) = self_host.product_input(d, file, 16777216) else {
+            continue
+        }
+        let text = string.from_utf8(take raw) ?=> |_| "invalid toolchain registration"
+        let runtimes = startup_version_core.registration(text, file)?
+        return Ok(Installation(root: string.lossy_utf8(prefix), runtimes: take runtimes))
+    }
+    Error("sdk swift requires a registered Apple toolchain")
+}
+
+fn verified(d: Dir, path: String, digest: String) -> Result[Bytes, String] waits {
+    let raw = self_host.product_input(d, path, 268435456)?
+    if std.sha256.hex(raw) != digest {
+        return Error("digest mismatch: \(path)")
+    }
+    Ok(take raw)
+}
+
+// The pinned link kit emits its TBD symbol lists as JSON flow arrays.
+fn stub_names(raw: Bytes, mut names: Map[Bytes, bool]) -> Result[(), String] {
+    let mut start = 0u64
+    for i in 0u64 .. list.len(raw) {
+        if raw[i] != b'\n' {
+            continue
+        }
+        let Some(line) = string.view_utf8(list.slice(raw, start, i)) else {
+            return Error("invalid Apple link stub")
+        }
+        start = i + 1
+        for key in ["symbols", "weak-symbols", "thread-local-symbols"] {
+            let Some(values) = string.strip_prefix(line, "    \(key): ") else {
+                continue
+            }
+            region r {
+                let Ok(Arr(items)) = std.json.parse(r, clone(values)) else {
+                    return Error("invalid link stub symbol list")
+                }
+                for v in items {
+                    let Some(name) = std.json.as_text(v) else {
+                        return Error("invalid link stub symbol")
+                    }
+                    map.insert(mut names, clone(string.as_bytes(name)), true)
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn audit(
+    d: Dir,
+    root: String,
+    target: String,
+    objects: List[mach.input.Member],
+    runtime_end: u64,
+) -> Result[(), String] waits {
+    let manifest = self_host.product_input(d, "\(root)/link/\(target).json", 16777216)?
+    let mut names: Map[Bytes, bool] = map.new()
+    for (rel, destination, expected, _) in startup_version_core.link_inputs(manifest, target)? {
+        if !string.ends_with(rel, ".tbd") {
+            continue
+        }
+        if !std.path.is_valid(destination) {
+            return Error("invalid link kit path")
+        }
+        let raw = verified(d, "\(root)/\(destination)", expected)?
+        stub_names(raw, mut names)?
+    }
+    if map.is_empty(names) {
+        return Error("missing Apple link stubs for \(target)")
+    }
+    let mut unresolved: List[(Bytes, String)] = []
+    for i in 0u64 .. list.len(objects) {
+        let m = view objects[i]
+        let file = mach.input.parse(m.object)?
+        for s in file.symbols {
+            if mach.input.defines(s) {
+                map.insert(mut names, clone(s.name), true)
+            } else if mach.input.imports(s) {
+                if i > 0 && i < runtime_end && (s.name == b"___dso_handle" || (s.desc & 64) != 0) {
+                    continue
+                }
+                list.push(mut unresolved, (clone(s.name), clone(m.name)))
+            }
+        }
+    }
+    for (name, member) in unresolved {
+        if !map.contains(names, name) {
+            return Error("UnlistedImport(\(string.lossy_utf8(name)), \(member))")
+        }
+    }
+    Ok(())
+}
+
+fn exports_object(target: String, build: String) -> Bytes {
+    let mut frame: Bytes = []
+    for field in [clone(target), clone(build)] {
+        list.put_word_le(mut frame, string.byte_len(field))
+        list.append(mut frame, string.as_bytes(field))
+    }
+    list.put_word_le(mut frame, 8u64)
+    for suffix in ["start", "stop", "dial", "hangup", "send", "recv", "wait", "manifest"] {
+        let name = "hirsel_embed_v4_\(suffix)"
+        list.put_word_le(mut frame, string.byte_len(name))
+        list.append(mut frame, string.as_bytes(name))
+    }
+    archive_object.worker(frame)
+}
+
+fn product_header(build: String) -> Bytes {
+    let anchor = "hirsel_embed_v4_anchor_\(build)"
+    string.into_bytes(
+        "#ifndef HIRSEL_PRODUCT_\(build)_H\n#define HIRSEL_PRODUCT_\(build)_H\n\n#include \"hirsel_embed.h\"\n\n#ifdef __cplusplus\nextern \"C\" {\n#endif\nextern const uint8_t \(anchor);\n#ifdef __cplusplus\n}\n#endif\n\nstatic inline void hirsel_embed_v4_require_anchor_\(build)(void) {\n    (void)*(const volatile uint8_t *)&\(anchor);\n}\n\n#endif\n",
+    )
+}
+
+fn archive_slice(
+    d: Dir,
+    install: Installation,
+    target: String,
+    platform: u64,
+    recipe: Inline[u8, 32],
+    take image: Bytes,
+    manifest: String,
+) -> Result[sdk_describe.Slice, String] waits {
+    for slot in install.runtimes {
+        if slot.target != target || !slot.embedded || slot.record || slot.observation != 0 {
+            continue
+        }
+        let parent = "\(install.root)/runtime/\(target)"
+        let id = compiler_flags_core.hex_of_digest(slot.identity)
+        let runtime = verified(d, "\(parent)/\(id)/libhirsel_core_rt.a", id)?
+        let Some(binding) = startup_version_core.runtime_component(runtime) else {
+            return Error("missing data_decode seal in \(target) runtime")
+        }
+        let decoder_id = self_host.hex_encode(binding)
+        let decoder = verified(
+            d, "\(parent)/\(decoder_id)/libhirsel_data_decode_component.a",
+            decoder_id,
+        )?
+        let root = compiler_flags_core.hex_of_digest(recipe)
+        let key = "hirsel.embed.apple.v4\n\(target)\n\(root)\n\(std.sha256.hex(image))\n\(id)\n\(decoder_id)"
+        let hash = std.sha256.hex(string.as_bytes(key))
+        let build = string.lossy_utf8(list.slice(string.as_bytes(hash), 0, 16))
+        let mut objects: List[
+            mach.input.Member,
+        ] = [mach.input.Member(name: "entry.o", object: take image)]
+        for take m in mach.input.members(runtime)? {
+            list.push(mut objects, take m)
+        }
+        let runtime_end = list.len(objects)
+        for take m in mach.input.members(decoder)? {
+            list.push(mut objects, take m)
+        }
+        audit(d, install.root, target, objects, runtime_end)?
+        let exports = exports_object(target, build)
+        let archive = mach.input.product_archive(platform, build, take exports, objects)?
+        let header = product_header(build)
+        return Ok(sdk_describe.Slice(
+            target: clone(target),
+            archive: take archive,
+            descriptor: clone(manifest),
+            header: embed_header(),
+            product: Embedded(anchor: take build, product_header: take header),
+        ))
+    }
+    Error("missing registered embed runtime for \(target)")
+}
+
+fn swift_package(
+    d: Dir,
+    t: Dir,
+    launcher: prepared_run.Launcher,
+    commands: List[table.Command],
+    request: parse.Request,
+    program: String,
+    path: String,
+) -> Result[(), String] waits {
+    let output = sdk_web.output_path(d, path)?
+    let (build, place) = compiler_flags_core.recipe_build(commands, request, check.ENTRY_CHARGE)?
+    if let Some(dir) = view build.libraries {
+        driver.matching_libraries(dir)?
+    }
+    if option.is_some(build.inputs) {
+        return Error("sdk swift requires a program directory")
+    }
+    let install = installation(d)?
+    let (
+        capture,
+        member,
+        standard,
+    ) = compiler_flags_cli.capture_sources(d, t, launcher, program, build.package_store)?
+    let limits = admission.publication.Limits(
+        recipe_bytes: 67108864,
+        closure_objects: 65536,
+        object_bytes: 67108864,
+        decoded_bytes: 536870912,
+        members: 65536,
+        edges: 1048576,
+        nesting: 128,
+    )
+    let mut slices: List[sdk_describe.Slice] = []
+    let mut name = ""
+    for (
+        target,
+        platform,
+    ) in [
+        ("aarch64-apple-darwin", 1u64),
+        ("aarch64-apple-ios", 2u64),
+        ("aarch64-apple-ios-sim", 7u64),
+    ] {
+        let options = release.Options(
+            target: clone(target),
+            entry: clone(build.entry),
+            grants: clone(build.grants),
+            root_limit: build.root_limit,
+            n_place: place,
+        )
+        let (short, publication) = release.apple_publication(capture, member, standard, options)?
+        name = take short
+        let admitted = packed.assemble_dedicated.apple_admit(publication, limits)?
+        let result = packed.describe_packed.describe_apple(admitted, limits)?
+        if result.status == 2 {
+            return Error(sdk_describe.place_error(result.stdout))
+        }
+        if result.status != 0 {
+            return Error(
+                "Place Describe exited \(result.status): \(string.lossy_utf8(result.stderr))",
+            )
+        }
+        let manifest = sdk_describe.render_apple(
+            result.stdout,
+            admitted.candidate.recipe.launch.n_place,
+            target,
+        )?
+        let image = packed.assemble_dedicated.apple_entry(
+            admitted,
+            clone(string.as_bytes(manifest)),
+            limits,
+        )?
+        let slice = archive_slice(
+            d,
+            install,
+            target,
+            platform,
+            publication.root,
+            take image,
+            manifest,
+        )?
+        list.push(mut slices, take slice)
+    }
+    apple_package(d, output, name, slices)
+}
+
+pub fn serve(
+    d: Dir,
+    t: Dir,
+    launcher: prepared_run.Launcher,
+    commands: List[table.Command],
+    request: parse.Request,
+) -> render.Output waits {
+    if commands[request.command].name == "sdk swift" {
+        match sdk_plan.plan(commands, request) {
+            Error(out) => return out,
+            Ok(PlaceSwift(program: program, output: path)) => {
+                return match swift_package(d, t, launcher, commands, request, program, path) {
+                    Ok(()) => render.Output(status: 0, out: "", err: ""),
+                    Error(why) => sdk_plan.err(why),
+                }
+            },
+            _ => (),
+        }
+    }
+    sdk_web.serve(d, t, launcher, commands, request)
+}
+
+fn embed_header() -> Bytes {
+    b"#ifndef HIRSEL_EMBED_H\n#define HIRSEL_EMBED_H\n#include <stddef.h>\n#include <stdint.h>\n#ifdef __cplusplus\nextern \"C\" {\n#endif\n\n#define HIRSEL_EMBED_ABI 4\ntypedef struct { uint64_t generation; } hirsel_runtime;\ntypedef struct { uint64_t generation, session; } hirsel_session;\ntypedef struct { const uint8_t *ptr; size_t len; } hirsel_bytes;\ntypedef struct { uint8_t *ptr; size_t cap, len; } hirsel_buffer;\n\ntypedef enum {\n    HIRSEL_OK = 0, HIRSEL_ABI_MISMATCH = 1, HIRSEL_REFUSED = 2, HIRSEL_STOPPED = 3,\n    HIRSEL_ALREADY_RUNNING = 4, HIRSEL_AGAIN = 5, HIRSEL_TOO_SMALL = 6,\n    HIRSEL_TOO_LARGE = 7, HIRSEL_ENDED = 8, HIRSEL_TIMEOUT = 9,\n    HIRSEL_FULL = 10, HIRSEL_HOST_MEMORY = 11\n} hirsel_status;\n\ntypedef enum {\n    HIRSEL_END_STOPPED = 0, HIRSEL_END_PLACE_FAILED = 2, HIRSEL_END_RUN_STOP = 3,\n    HIRSEL_END_HANGUP = 4, HIRSEL_END_REFUSED = 5, HIRSEL_END_PEER = 6,\n    HIRSEL_END_PROTOCOL = 7\n} hirsel_end_code;\n\n#define HIRSEL_READY_RECV 1u\n#define HIRSEL_READY_SEND 2u\n#define HIRSEL_READY_END 4u\n#define HIRSEL_READY_OPEN 8u\n#define HIRSEL_DIAL_TOKEN_MAX 4089u\n\ntypedef struct { hirsel_bytes name, value; } hirsel_env_value;\ntypedef struct { hirsel_bytes parameter, material, uses; } hirsel_secret_value;\ntypedef struct { hirsel_bytes parameter; int32_t fd; uint32_t access; } hirsel_dir_handle;\ntypedef struct {\n    uint32_t size, abi;\n    const hirsel_bytes *argv; size_t argc;\n    const hirsel_env_value *env; size_t envc;\n    const hirsel_secret_value *secrets; size_t secretc;\n    const hirsel_dir_handle *dirs; size_t dirc;\n} hirsel_embed_inputs;\n\ntypedef struct {\n    uint32_t size, abi;\n    hirsel_bytes manifest_fp, digest;\n    uint64_t n_place, client_bytes;\n    uint32_t start_timeout_ms;\n    hirsel_bytes grants, dir_bases, store_dir, exec_helper;\n    const hirsel_embed_inputs *inputs;\n} hirsel_embed_config;\n\nhirsel_status hirsel_embed_v4_start(const hirsel_embed_config *, hirsel_runtime *, hirsel_buffer *reason);\nhirsel_status hirsel_embed_v4_stop(hirsel_runtime, hirsel_buffer *end);\n/* token is the session's bearer token, empty for none, at most HIRSEL_DIAL_TOKEN_MAX\n * bytes (TOO_LARGE above it). The Place's binding reads it as Authorization: Bearer. */\nhirsel_status hirsel_embed_v4_dial(hirsel_runtime, hirsel_bytes token, uint64_t *max_frame,\n                                   hirsel_session *out);\n/* Release each dialed handle with hangup, including after ENDED. Its capacity is\n * reusable when all connection releases settle. stop releases every handle. */\nhirsel_status hirsel_embed_v4_hangup(hirsel_session);\nhirsel_status hirsel_embed_v4_send(hirsel_session, hirsel_bytes frame);\n/* ENDED leaves the record readable until hangup or stop. */\nhirsel_status hirsel_embed_v4_recv(hirsel_session, hirsel_buffer *frame);\nhirsel_status hirsel_embed_v4_wait(hirsel_session, uint32_t interests, uint64_t after_seq,\n                                   uint32_t timeout_ms, uint64_t *seq, uint32_t *ready);\nhirsel_bytes hirsel_embed_v4_manifest(void);\n\n#ifdef __cplusplus\n}\n#endif\n#endif\n"
+}

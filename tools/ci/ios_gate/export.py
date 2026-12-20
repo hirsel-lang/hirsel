@@ -26,7 +26,7 @@ PACKAGE = '''pkg_v1.Package(
               ("ingress_fixture.hirsel", "ingress_fixture")],
     dependencies: [
         ("std", Toolchain(package: "std", major: 1, authority: [])),
-        ("store", Path(package: "store", major: 1, path: "../store", authority: [Dir, Clock, Random, Tasks, Telemetry])),
+        ("store", Path(package: "store", major: 1, path: "../store", authority: [Dir, Net, Clock, Random, Tasks, Telemetry])),
         ("runner", Path(
             package: "runner",
             major: 1,
@@ -48,18 +48,13 @@ def export(compiler, package, output):
         source = alternate
     with tempfile.TemporaryDirectory(prefix="hirsel-swift-inputs-") as directory:
         workspace = Path(directory)
-        libraries = workspace / "libraries"
-        programs = libraries / "programs"
-        programs.mkdir(parents=True)
+        shutil.copytree(ROOT / "core/vendor", workspace / "vendor")
         (workspace / "hirsel.hcfg").write_text(
             'pkg_v1.Workspace(members: ["claim_rule", "store", "runner", "app"])\n'
         )
-        for name in ("core", "std"):
-            (libraries / name).symlink_to(ROOT / "core" / name, target_is_directory=True)
         for name in ("runner", "store", "claim_rule"):
             staged = workspace / name
             shutil.copytree(ROOT / "core/programs" / name, staged)
-            (programs / name).symlink_to(staged, target_is_directory=True)
 
         app = workspace / "app"
         app.mkdir()
@@ -68,14 +63,16 @@ def export(compiler, package, output):
         shutil.copyfile(HERE / "counter.hirsel", app / "counter.hirsel")
         shutil.copyfile(ROOT / "core/programs/runner/fixtures/ingress.hirsel",
                         app / "ingress_fixture.hirsel")
+        # Build actions have no HOME. Resolve only the declared vendor tree.
+        env = {**os.environ, "XDG_CACHE_HOME": str(workspace / "cache"),
+               "XDG_STATE_HOME": str(workspace / "state")}
+        subprocess.run([compiler, "lock", "--offline", "--package-store", "vendor"],
+                       cwd=workspace, env=env, check=True)
         subprocess.run(
-            [compiler, "sdk", "swift", app, "--libraries", libraries,
-             "--store", workspace / "compiler-store", '--set', 'build.root_limit=1073741824',
-             "-o", output / package],
-            # Scratch package cache and store-key state: build actions have no HOME.
-            env={**os.environ, "XDG_CACHE_HOME": str(workspace / "cache"),
-                 "XDG_STATE_HOME": str(workspace / "state")},
-            check=True,
+            [compiler, "sdk", "swift", app, "--libraries", ROOT / "core",
+             "--package-store", workspace / "vendor", "--set", "build.root_limit=1073741824",
+             "-o", package],
+            cwd=output, env=env, check=True,
         )
     kernel, = output.glob("hirsel-client-*")
     (output / "kernel-name").write_text(kernel.name)

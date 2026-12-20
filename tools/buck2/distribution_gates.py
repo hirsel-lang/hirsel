@@ -293,7 +293,7 @@ def distribution_gates(out, call, Raw, reads, slots):
                                 visibility=["PUBLIC"]))
     out.append("\n" + call("hirsel_ios_gate_inputs", name="ios-gate-inputs",
                             script="tools/ci/ios_gate/export.py",
-                            sources=Raw('glob(["core/core/**", "core/std/**", "core/programs/runner/**", '
+                            sources=Raw('glob(["core/core/**", "core/std/**", "core/vendor/**", "core/programs/runner/**", '
                                         '"core/programs/store/**", "core/programs/claim_rule/**", "tools/ci/ios_gate/*.hirsel"])'),
                             exec_compatible_with=Raw('[special_budget("ios_gate_inputs")]')))
     packages = toolchain_packages(reads, reads.root)
