@@ -252,13 +252,10 @@ def catalog(op, args):
 
     if op == 'mac':
         return signing['macos_run_ref'](settings, *args)
+    if op == 'jobs':
+        return list(signing['required_jobs']().values())
     if op == 'evidence':
-        def receipt(*words):
-            trace(*words)
-            return settings['receipt']
-        jobs = [dict(name=name, head_sha=args[1], conclusion=settings['jobs'].get(name, 'success'))
-                for name in signing['required_jobs']().values()]
-        signing.update(api=lambda _: settings['run'], attempt_jobs=lambda _: jobs, receipt=receipt)
+        signing.update(api=settings['api'].__getitem__, receipt=lambda *words: trace(*words) or settings['receipt'])
         return signing['evidence'](args[0], args[1], int(args[2]))
     if op == 'product':
         return hdata.release_product()
