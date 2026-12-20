@@ -161,5 +161,5 @@ The optional fourth argument to `build.sh` supplies the target's unified
 runtime archive. Without it, the standalone build emits a scheduled
 runtime archive alongside the shell. Linux uses static system startup.
 `headers.ld` leaves space before the first ELF note for the binder's
-two additional program headers. The [kit inspection](../../tools/self-hosting/inspect_kit.sh)
+two additional program headers. The [kit inspection](../../tools/ci/kit_inspect/abi.hirsel)
 checks the launcher table in the final CLI against the linked symbols.

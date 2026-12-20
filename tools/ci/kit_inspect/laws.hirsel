@@ -1,0 +1,556 @@
+// Laws over the inspector's parsers. Each specimen is laid out by hand from the format's
+// own definition (ar(5), the ELF64 gABI, Mach-O loader.h), so the expected fields come
+// from the layout and not from the parser.
+
+fn put(mut b: Bytes, v: u64, width: u64) {
+    for i in 0u64 .. width {
+        let byte: u8 = int.truncate(v >> (i * 8))
+        list.push(mut b, byte)
+    }
+}
+
+fn text(mut b: Bytes, s: String) {
+    for c in string.as_bytes(s) {
+        list.push(mut b, c)
+    }
+}
+
+fn pad(mut b: Bytes, to: u64) {
+    while list.len(b) < to {
+        list.push(mut b, 0)
+    }
+}
+
+fn field(mut b: Bytes, s: String, width: u64) {
+    text(mut b, s)
+    for _ in string.byte_len(s) .. width {
+        list.push(mut b, 32)
+    }
+}
+
+/// One ar(5) member: the 60-byte header, the data and the even-offset pad byte.
+fn member(mut b: Bytes, name: String, data: Bytes) {
+    field(mut b, name, 16)
+    field(mut b, "0", 12)
+    field(mut b, "0", 6)
+    field(mut b, "0", 6)
+    field(mut b, "644", 8)
+    field(mut b, "\(list.len(data))", 10)
+    text(mut b, "`\n")
+    for c in data {
+        list.push(mut b, c)
+    }
+    if list.len(data) % 2 == 1 {
+        list.push(mut b, 10)
+    }
+}
+
+fn refused[T](r: Result[T, String]) -> bool {
+    match r {
+        Ok(_) => false,
+        Error(_) => true,
+    }
+}
+
+fn ascii(s: String) -> Bytes {
+    clone(string.as_bytes(s))
+}
+
+fn names(ms: List[ar.Member]) -> List[String] {
+    let mut out: List[String] = list.new()
+    for m in ms {
+        list.push(mut out, clone(m.name))
+    }
+    out
+}
+
+/// GNU (`//` table, `/N`, `name/`) and BSD (`#1/N`) names resolve, the symbol indexes of
+/// both are skipped, and an odd-sized member's pad byte does not shift the next header.
+@test
+fn ar_members_resolve_gnu_and_bsd_names() -> Result[(), String] {
+    let mut raw = ar.magic()
+    member(mut raw, "/", b"\x00\x00\x00\x00")
+    member(mut raw, "//", ascii("a_very_long_member_name.o/\nsecond_long_name.o/\n"))
+    member(mut raw, "/27", b"two")
+    member(mut raw, "short.o/", b"odd")
+    member(mut raw, "/0", b"long")
+    let mut bsd: Bytes = ascii("bsd_member.o")
+    text(mut bsd, "body")
+    member(mut raw, "#1/12", bsd)
+    let mut symdef: Bytes = ascii("__.SYMDEF SORTED")
+    put(mut symdef, 0, 8)
+    member(mut raw, "#1/16", symdef)
+    let got = ar.members(raw)?
+    let want: List[
+        String,
+    ] = ["second_long_name.o", "short.o", "a_very_long_member_name.o", "bsd_member.o"]
+    if names(got) != want {
+        return Error("members [\(names(got)[0]) ...], expected \(want[0]) ...")
+    }
+    let datas: List[Bytes] = [b"two", b"odd", b"long", b"body"]
+    for i in 0u64 .. 4 {
+        if list.slice(raw, got[i].start, got[i].end) != datas[i] {
+            return Error("member \(want[i]) spans the wrong bytes")
+        }
+    }
+    Ok(())
+}
+
+/// A member whose size runs past the archive, a header with a bad terminator, a size that
+/// is not decimal and a long name outside its table are refused, not read short.
+@test
+fn ar_refuses_damaged_headers() {
+    let mut whole = ar.magic()
+    member(mut whole, "a.o/", b"abcd")
+    let cut = list.slice(whole, 0, list.len(whole) - 1)
+    assert(refused(ar.members(clone(cut))))
+    let mut bent = clone(whole)
+    bent[8 + 58] = b'x'
+    assert(refused(ar.members(bent)))
+    let mut size = clone(whole)
+    size[8 + 48] = b'z'
+    assert(refused(ar.members(size)))
+    let mut dangling = ar.magic()
+    member(mut dangling, "//", ascii("x.o/\n"))
+    member(mut dangling, "/40", b"data")
+    assert(refused(ar.members(dangling)))
+    assert(refused(ar.members(b"!<arch\n")))
+}
+
+const BASE: u64 = 0x400000
+
+/// One ELF64 program header whose segment maps `offset` to BASE + offset.
+fn program(mut b: Bytes, kind: u64, offset: u64, size: u64) {
+    put(mut b, kind, 4)
+    put(mut b, 4, 4)
+    put(mut b, offset, 8)
+    put(mut b, BASE + offset, 8)
+    put(mut b, BASE + offset, 8)
+    put(mut b, size, 8)
+    put(mut b, size, 8)
+    put(mut b, 8, 8)
+}
+
+/// One ELF64 section header.
+fn section(mut b: Bytes, kind: u64, offset: u64, size: u64, link: u64, entry: u64) {
+    put(mut b, 0, 4)
+    put(mut b, kind, 4)
+    put(mut b, 0, 8)
+    put(mut b, 0, 8)
+    put(mut b, offset, 8)
+    put(mut b, size, 8)
+    put(mut b, link, 4)
+    put(mut b, 0, 4)
+    put(mut b, 1, 8)
+    put(mut b, entry, 8)
+}
+
+/// An ELF64 x86-64 executable with one PT_LOAD over the whole file at BASE, and, when
+/// `dynamic`, PT_INTERP and PT_DYNAMIC naming libc.so.6 with DT_TEXTREL. Its .symtab
+/// holds `main` (global, defined), `imported` (global, undefined) and `local`.
+fn elf_image(dynamic: bool) -> Bytes {
+    let phnum: u64 = if dynamic {
+        3
+    } else {
+        1
+    }
+    let mut b: Bytes = list.new()
+    text(mut b, "\x7fELF")
+    put(mut b, 2, 1)
+    put(mut b, 1, 1)
+    put(mut b, 1, 1)
+    pad(mut b, 16)
+    put(mut b, 2, 2)
+    put(mut b, 62, 2)
+    put(mut b, 1, 4)
+    put(mut b, BASE + 0x1000, 8)
+    put(mut b, 64, 8)
+    put(mut b, 480, 8)
+    put(mut b, 0, 4)
+    put(mut b, 64, 2)
+    put(mut b, 56, 2)
+    put(mut b, phnum, 2)
+    put(mut b, 64, 2)
+    put(mut b, 3, 2)
+    put(mut b, 0, 2)
+    let total: u64 = 480 + 3 * 64
+    program(mut b, 1, 0, total)
+    if dynamic {
+        program(mut b, 3, 232, 28)
+        program(mut b, 2, 280, 80)
+    }
+    pad(mut b, 232)
+    if dynamic {
+        text(mut b, "/lib64/ld-linux-x86-64.so.2\x00")
+        pad(mut b, 264)
+        text(mut b, "\x00libc.so.6\x00")
+        pad(mut b, 280)
+        for (tag, value) in [(1u64, 1u64), (5, BASE + 264), (10, 11), (22, 0), (0, 0)] {
+            put(mut b, tag, 8)
+            put(mut b, value, 8)
+        }
+    }
+    pad(mut b, 360)
+    text(mut b, "\x00main\x00imported\x00local\x00")
+    pad(mut b, 384)
+    pad(mut b, 384 + 24)
+    for (
+        name,
+        info,
+        shndx,
+        value,
+    ) in [(1u64, 0x12u64, 1u64, BASE + 0x1000), (6, 0x10, 0, 0), (15, 0x01, 1, BASE + 0x100)] {
+        put(mut b, name, 4)
+        put(mut b, info, 1)
+        put(mut b, 0, 1)
+        put(mut b, shndx, 2)
+        put(mut b, value, 8)
+        put(mut b, 0, 8)
+    }
+    pad(mut b, 480 + 64)
+    section(mut b, 3, 360, 21, 0, 0)
+    section(mut b, 2, 384, 96, 1, 24)
+    b
+}
+
+fn symbol(name: String, value: u64, defined: bool, global: bool) -> bin.Symbol {
+    bin.Symbol(name: clone(name), value: value, defined: defined, global: global)
+}
+
+/// The dynamic image's interpreter, libc dependency and text relocations are found, and its
+/// symbol table splits into an export, an import and a local.
+@test
+fn elf_dynamic_image_reports_its_linkage_and_symbols() -> Result[(), String] {
+    let e = elf.read(elf_image(true))?
+    assert(elf.format(e) == "elf64-x86-64")
+    assert(e.kind == elf.EXEC && e.interp && e.dynamic && e.textrel)
+    assert(!elf.is_static(e))
+    assert(e.needed == ["libc.so.6"])
+    assert(e.segments == [bin.Segment(offset: 0, address: BASE, size: 672)])
+    let want: List[
+        bin.Symbol,
+    ] = [
+        symbol("main", BASE + 0x1000, true, true),
+        symbol("imported", 0, false, true),
+        symbol("local", BASE + 0x100, true, false),
+    ]
+    assert(e.symbols == want)
+    assert(image.exports(e.symbols) == ["main"])
+    assert(image.imports(e.symbols) == ["imported"])
+    Ok(())
+}
+
+/// Without PT_INTERP or PT_DYNAMIC an ET_EXEC image is static.
+@test
+fn elf_static_image_is_static() -> Result[(), String] {
+    let e = elf.read(elf_image(false))?
+    assert(elf.is_static(e) && e.needed == list.new() && !e.textrel)
+    Ok(())
+}
+
+/// A 32-bit or big-endian ELF, a section table past the end of the file, a symbol table
+/// running past the image and extended section numbering are refused.
+@test
+fn elf_refuses_unexpected_or_damaged_images() {
+    let whole = elf_image(true)
+    let mut narrow = clone(whole)
+    narrow[4] = 1
+    assert(refused(elf.read(narrow)))
+    let mut big = clone(whole)
+    big[5] = 2
+    assert(refused(elf.read(big)))
+    assert(refused(elf.read(clone(list.slice(whole, 0, 500)))))
+    let mut long = clone(whole)
+    long[480 + 128 + 33] = 0xff
+    assert(refused(elf.read(long)))
+    let mut extended = clone(whole)
+    extended[60] = 0
+    assert(refused(elf.read(extended)))
+    assert(refused(image.read(b"#!/bin/sh\nexit 0\n")))
+}
+
+const TEXT: u64 = 0x100000000
+
+/// An arm64 MH_EXECUTE image: one LC_SEGMENT_64 over the file at TEXT, dyld, libSystem,
+/// LC_MAIN, LC_SYMTAB and LC_CODE_SIGNATURE. Its symbols are `_main` (external, in a
+/// section), `_write` (external, undefined), `_helper` (private) and a stab.
+fn macho_image() -> Bytes {
+    let commands: u64 = 72 + 32 + 56 + 24 + 24 + 16
+    let symoff = 32 + commands
+    let stroff = symoff + 4 * 16
+    let mut b: Bytes = list.new()
+    put(mut b, 0xfeedfacf, 4)
+    put(mut b, macho.ARM64, 4)
+    put(mut b, 0, 4)
+    put(mut b, macho.EXECUTE, 4)
+    put(mut b, 6, 4)
+    put(mut b, commands, 4)
+    put(mut b, 0, 4)
+    put(mut b, 0, 4)
+    put(mut b, 25, 4)
+    put(mut b, 72, 4)
+    field(mut b, "__TEXT", 16)
+    put(mut b, TEXT, 8)
+    put(mut b, 0x4000, 8)
+    put(mut b, 0, 8)
+    put(mut b, 0x4000, 8)
+    put(mut b, 5, 4)
+    put(mut b, 5, 4)
+    put(mut b, 0, 4)
+    put(mut b, 0, 4)
+    put(mut b, macho.LC_LOAD_DYLINKER, 4)
+    put(mut b, 32, 4)
+    put(mut b, 12, 4)
+    text(mut b, "/usr/lib/dyld")
+    pad(mut b, 32 + 72 + 32)
+    put(mut b, macho.LC_LOAD_DYLIB, 4)
+    put(mut b, 56, 4)
+    put(mut b, 24, 4)
+    put(mut b, 2, 4)
+    put(mut b, 0x10000, 4)
+    put(mut b, 0x10000, 4)
+    text(mut b, "/usr/lib/libSystem.B.dylib")
+    pad(mut b, 32 + 72 + 32 + 56)
+    put(mut b, macho.LC_MAIN, 4)
+    put(mut b, 24, 4)
+    put(mut b, 0x400, 8)
+    put(mut b, 0, 8)
+    put(mut b, macho.LC_SYMTAB, 4)
+    put(mut b, 24, 4)
+    put(mut b, symoff, 4)
+    put(mut b, 4, 4)
+    put(mut b, stroff, 4)
+    put(mut b, 28, 4)
+    put(mut b, macho.LC_CODE_SIGNATURE, 4)
+    put(mut b, 16, 4)
+    put(mut b, 0x3000, 4)
+    put(mut b, 0x100, 4)
+    for (
+        strx,
+        kind,
+        value,
+    ) in [(1u64, 0x0fu64, TEXT + 0x400), (7, 0x01, 0), (14, 0x0e, TEXT + 0x500), (22, 0x24, TEXT)] {
+        put(mut b, strx, 4)
+        put(mut b, kind, 1)
+        put(mut b, 1, 1)
+        put(mut b, 0, 2)
+        put(mut b, value, 8)
+    }
+    text(mut b, "\x00_main\x00_write\x00_helper\x00_stab\x00")
+    b
+}
+
+/// The commands, the two libraries by their `lc_str`, the segment and the symbols come out
+/// of the image, with the stab left out.
+@test
+fn macho_executable_reports_commands_libraries_and_symbols() -> Result[(), String] {
+    let m = macho.read(macho_image())?
+    assert(macho.format(m) == "mach-o arm64" && m.filetype == macho.EXECUTE)
+    for cmd in [
+        macho.LC_MAIN,
+        macho.LC_SYMTAB,
+        macho.LC_LOAD_DYLINKER,
+        macho.LC_LOAD_DYLIB,
+        macho.LC_CODE_SIGNATURE,
+    ] {
+        assert(macho.has(m, cmd))
+    }
+    let libraries: List[
+        (String, String),
+    ] = [("LC_LOAD_DYLINKER", "/usr/lib/dyld"), ("LC_LOAD_DYLIB", "/usr/lib/libSystem.B.dylib")]
+    assert(m.libraries == libraries)
+    assert(m.segments == [bin.Segment(offset: 0, address: TEXT, size: 0x4000)])
+    let want: List[
+        bin.Symbol,
+    ] = [
+        symbol("_main", TEXT + 0x400, true, true),
+        symbol("_write", 0, false, true),
+        symbol("_helper", TEXT + 0x500, true, false),
+    ]
+    assert(m.symbols == want)
+    Ok(())
+}
+
+/// A load command whose size is zero or runs past `sizeofcmds`, a library name offset
+/// outside its command and a symbol table past the image are refused.
+@test
+fn macho_refuses_damaged_commands() {
+    let whole = macho_image()
+    let mut zero = clone(whole)
+    zero[32 + 4] = 0
+    assert(refused(macho.read(zero)))
+    let mut over = clone(whole)
+    over[32 + 4] = 0xf0
+    assert(refused(macho.read(over)))
+    let mut name = clone(whole)
+    name[32 + 72 + 8] = 40
+    assert(refused(macho.read(name)))
+    assert(refused(macho.read(clone(list.slice(whole, 0, list.len(whole) - 30)))))
+}
+
+/// The launcher ABI table: magic, version 1, slot count, three reserved words, then one
+/// pointer per slot, inside a segment mapping file offset 0 to 0x1000.
+fn abi_table(pointers: List[u64], count: u64) -> Bytes {
+    let mut b: Bytes = list.new()
+    pad(mut b, 0x40)
+    text(mut b, "HIRSEL_LSH_ABI03")
+    put(mut b, 1, 8)
+    put(mut b, count, 8)
+    pad(mut b, 0x40 + 56)
+    for p in pointers {
+        put(mut b, p, 8)
+    }
+    b
+}
+
+fn abi_symbols(prefix: String, b_at: u64) -> List[bin.Symbol] {
+    [
+        symbol("\(prefix)hirsel_launcher_abi", 0x1040, true, true),
+        symbol("\(prefix)hirsel_core_a", 0x2000, true, true),
+        symbol("\(prefix)hirsel_core_b", b_at, true, true),
+    ]
+}
+
+/// The table passes only when every slot holds its own symbol's address in declaration
+/// order: swapped slots, a wrong count, a damaged magic, a shared address and a table
+/// outside the segments fail. Darwin's leading underscore names the same symbols.
+@test
+fn abi_table_must_hold_each_slot_address_in_order() {
+    let slots: List[String] = ["hirsel_core_a", "hirsel_core_b"]
+    let segs: List[bin.Segment] = [bin.Segment(offset: 0, address: 0x1000, size: 0x100)]
+    let good = abi_table([0x2000, 0x2008], 2)
+    assert(!refused(abi.verify(good, segs, abi_symbols("", 0x2008), slots)))
+    assert(!refused(abi.verify(good, segs, abi_symbols("_", 0x2008), slots)))
+    assert(refused(abi.verify(
+        abi_table([0x2008, 0x2000], 2),
+        segs,
+        abi_symbols("", 0x2008),
+        slots,
+    )))
+    assert(refused(abi.verify(
+        abi_table([0x2000, 0x2008], 3),
+        segs,
+        abi_symbols("", 0x2008),
+        slots,
+    )))
+    let mut magic = clone(good)
+    magic[0x40 + 15] = b'2'
+    assert(refused(abi.verify(magic, segs, abi_symbols("", 0x2008), slots)))
+    assert(refused(abi.verify(
+        abi_table([0x2000, 0x2000], 2),
+        segs,
+        abi_symbols("", 0x2000),
+        slots,
+    )))
+    let away: List[bin.Segment] = [bin.Segment(offset: 0, address: 0x8000, size: 0x100)]
+    assert(refused(abi.verify(good, away, abi_symbols("", 0x2008), slots)))
+}
+
+const SPECS: String =
+    "fn bind() {\n    let specs: List[\n        (u32, String, bool),\n    ] = [\n        (0, \"seal_run\", true),\n        (2, \"sample_time\", false),\n    ]\n    let rest = 1\n}\n"
+
+/// Slot names come from every row of the `let specs:` list, the last included, in order.
+@test
+fn slot_order_reads_every_declared_row() -> Result[(), String] {
+    let got = abi.order(SPECS)?
+    assert(got == ["hirsel_core_seal_run", "hirsel_core_sample_time"])
+    Ok(())
+}
+
+/// A row with a name outside `[a-z_]`, a repeated name or no list at all is refused.
+@test
+fn slot_order_refuses_malformed_declarations() {
+    let mut bad = string.new()
+    string.push_replaced(mut bad, SPECS, "sample_time", "Sample-Time")
+    assert(refused(abi.order(bad)))
+    let mut repeated = string.new()
+    string.push_replaced(mut repeated, SPECS, "sample_time", "seal_run")
+    assert(refused(abi.order(repeated)))
+    assert(refused(abi.order("fn bind() {}\n")))
+}
+
+fn runs(parts: List[String]) -> Bytes {
+    let mut b: Bytes = b"\x01\x02"
+    for p in parts {
+        text(mut b, p)
+        list.push(mut b, 0)
+    }
+    b
+}
+
+/// Each marker family is found as `strings -a` would print it, and near misses — the
+/// wrong library suffix, a short or upper-case Rust hash, `.rlib` inside a word, a C
+/// prefix not at the start of a run, a run under four bytes — are not.
+@test
+fn markers_find_each_family_and_no_near_miss() {
+    let hits: List[
+        String,
+    ] = [
+        "libssl.so.3",
+        "link libsqlite3.a now",
+        "__rust_alloc",
+        "_ZN4core3fmt5write17h0123456789abcdefE",
+        "rust_eh_personality",
+        "core::panicking::panic",
+        "/rustc/90b35a6239c3d8bdabc530a6a0816f7ff89a0aaf/library",
+        "deps/libfoo.rlib",
+        "OPENSSL_init_ssl",
+        "_EVP_DigestInit",
+        "SSL_",
+        "sqlite3_open",
+    ]
+    let misses: List[
+        String,
+    ] = [
+        "libsslx.so",
+        "libcrypto.txt",
+        "_ZN4core17h0123E",
+        "_ZN4core17h0123456789ABCDEFE",
+        "x.rlibs",
+        "myOPENSSL_init",
+        "SSL",
+        "trust_store",
+        "crate core panicking",
+    ]
+    let mut all = clone(hits)
+    for m in misses {
+        list.push(mut all, clone(m))
+    }
+    assert(markers.scan(runs(all)) == hits)
+}
+
+/// Every native magic a kit could smuggle is recognised, and text or a near magic is not.
+@test
+fn native_payloads_are_recognised_by_magic() {
+    let native: List[
+        Bytes,
+    ] = [
+        b"\x7fELF\x02\x01\x01\x00",
+        b"\xcf\xfa\xed\xfe\x0c\x00\x00\x01",
+        b"\xce\xfa\xed\xfe",
+        b"\xfe\xed\xfa\xcf",
+        b"\xca\xfe\xba\xbe\x00\x00\x00\x02",
+        b"!<arch>\n",
+        b"!<thin>\n",
+    ]
+    for h in native {
+        assert(image.native(h))
+    }
+    let other: List[Bytes] = [b"#!/bin/sh", b"\x7fELG", b"\x7fEL", b"!<arch>", b"PK\x03\x04", b""]
+    for h in other {
+        assert(!image.native(h))
+    }
+}
+
+/// An archive member that is neither ELF64 nor Mach-O 64 is refused, naming the member.
+@test
+fn archive_refuses_a_foreign_member() {
+    let mut raw = ar.magic()
+    member(mut raw, "ok.o/", elf_image(false))
+    member(mut raw, "notes.txt/", b"plain text")
+    let Error(e) = image.archive(raw) else {
+        assert(false)
+        return
+    }
+    assert(string.starts_with(e, "member notes.txt:"))
+}

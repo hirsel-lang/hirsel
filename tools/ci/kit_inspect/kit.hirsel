@@ -1,0 +1,670 @@
+// The checks a per-target kit passes before build_3target_kits.sh archives it: the runtime
+// and PQ archives' members and exports, every helper's and image's format and linkage, the
+// captured inputs' digests, the launcher ABI tables, that no native payload escaped these
+// checks, and that no image carries a forbidden linkage marker. Every failed check is
+// reported, not only the first. Execute bits stay with the builder: a read-only grant
+// carries no right to classify a file's mode.
+
+/// The kit's target: its object format, runtime export count and the one Hirsel symbol
+/// the runtime archive imports.
+pub type Target {
+    name: String,
+    format: String,
+    exports: u64,
+    decode: String,
+    darwin: bool,
+}
+
+pub fn target(name: String) -> Result[Target, String] {
+    if name == "linux-x86_64" {
+        Ok(Target(
+            name: "linux-x86_64",
+            format: "elf64-x86-64",
+            exports: 599,
+            decode: "hirsel_data_decode_component",
+            darwin: false,
+        ))
+    } else if name == "linux-arm64" {
+        Ok(Target(
+            name: "linux-arm64",
+            format: "elf64-littleaarch64",
+            exports: 599,
+            decode: "hirsel_data_decode_component",
+            darwin: false,
+        ))
+    } else if name == "darwin-arm64" {
+        Ok(Target(
+            name: "darwin-arm64",
+            format: "mach-o arm64",
+            exports: 597,
+            decode: "_hirsel_data_decode_component",
+            darwin: true,
+        ))
+    } else {
+        Error("unknown target \(name); expected linux-x86_64, linux-arm64 or darwin-arm64")
+    }
+}
+
+pub const LIB: String = "lib/libhirsel_core_rt.a"
+
+const PQ_EXPORTS: u64 = 10
+
+const DYLD: String = "/usr/lib/dyld"
+
+const LIBSYSTEM: String = "/usr/lib/libSystem.B.dylib"
+
+/// What an inspection found: progress lines and failures.
+pub type Report {
+    notes: List[String],
+    failures: List[String],
+}
+
+/// A read native file: one image, or an archive's objects by member name.
+type Loaded {
+    path: String,
+    raw: Bytes,
+    objects: List[(String, image.Image)],
+    archive: bool,
+}
+
+type Kit {
+    dir: Dir,
+    t: Target,
+    slots: List[String],
+    loaded: List[Loaded],
+    images: List[String],
+    // Paths that could not be opened or parsed: reported once, then skipped.
+    broken: List[String],
+    report: Report,
+}
+
+fn fail(mut k: Kit, path: String, msg: String) {
+    list.push(mut k.report.failures, "\(path): \(msg)")
+}
+
+fn note(mut k: Kit, msg: String) {
+    list.push(mut k.report.notes, clone(msg))
+}
+
+fn read(d: Dir, path: String) -> Result[Bytes, String] waits {
+    let mut raw: Bytes = list.new()
+    std.file.read(d, mut raw, path) ?=> |_| "cannot read"
+    Ok(raw)
+}
+
+fn head(d: Dir, path: String) -> Result[Bytes, String] waits {
+    let mut f = std.file.open(d, path, Read) ?=> |_| "cannot open"
+    let mut buf: Bytes = list.with_capacity(8)
+    let got = std.file.read_at(mut f, 0, mut buf)
+    let _ = std.file.close(take f)
+    let _ = got ?=> |_| "cannot read"
+    Ok(buf)
+}
+
+fn nonempty(d: Dir, path: String) -> bool waits {
+    match std.dir.stat(d, path) {
+        Ok(s) => s.size > 0,
+        Error(_) => false,
+    }
+}
+
+/// The index of `path` among the loaded files, reading and parsing it on first use.
+fn load(mut k: Kit, path: String) -> Result[u64, String] waits {
+    for i in 0u64 .. list.len(k.loaded) {
+        if k.loaded[i].path == path {
+            return Ok(i)
+        }
+    }
+    let raw = read(k.dir, path)?
+    let archive = bin.holds(raw, 0, ar.magic())
+    let objects = if archive {
+        image.archive(raw)?
+    } else {
+        let one: List[(String, image.Image)] = [(string.new(), image.read(raw)?)]
+        one
+    }
+    list.push(
+        mut k.loaded,
+        Loaded(path: clone(path), raw: take raw, objects: take objects, archive: archive),
+    )
+    Ok(list.len(k.loaded) - 1)
+}
+
+fn broke(mut k: Kit, path: String, msg: String) {
+    fail(mut k, path, msg)
+    list.push(mut k.broken, clone(path))
+}
+
+/// Loads `path`, recording a failure the first time it cannot be read or parsed.
+fn expect(mut k: Kit, path: String) -> Option[u64] waits {
+    if !list.contains(k.images, path) {
+        list.push(mut k.images, clone(path))
+    }
+    if list.contains(k.broken, path) {
+        return None
+    }
+    match load(mut k, path) {
+        Ok(i) => Some(i),
+        Error(e) => {
+            broke(mut k, path, e)
+            None
+        },
+    }
+}
+
+fn formats(k: Kit, i: u64) -> Result[(), String] {
+    for (name, img) in k.loaded[i].objects {
+        let f = image.format(img)
+        if f != k.t.format {
+            let what = if string.is_empty(name) {
+                "image"
+            } else {
+                "member \(name)"
+            }
+            return Error("\(what) is \(f), expected \(k.t.format)")
+        }
+    }
+    Ok(())
+}
+
+fn all_symbols(k: Kit, i: u64) -> List[bin.Symbol] {
+    let mut out: List[bin.Symbol] = list.new()
+    for (_, img) in k.loaded[i].objects {
+        for s in image.symbols(img) {
+            list.push(mut out, clone(s))
+        }
+    }
+    out
+}
+
+fn member_names(k: Kit, i: u64) -> List[String] {
+    let mut out: List[String] = list.new()
+    for (name, _) in k.loaded[i].objects {
+        list.push(mut out, clone(name))
+    }
+    out
+}
+
+fn joined(names: List[String]) -> String {
+    let mut s = string.new()
+    string.join(mut s, names, " ")
+    s
+}
+
+/// The runtime archive's members and exports; returns its export names.
+fn runtime_archive(mut k: Kit) -> List[String] waits {
+    let Some(i) = expect(mut k, LIB) else {
+        return list.new()
+    }
+    let members = member_names(k, i)
+    let wanted: List[
+        String,
+    ] = ["runtime.o", "slab.o", "pools.o", "hirsel_pack_open_pool.o", "entry.c.pic.o"]
+    if members != wanted {
+        fail(mut k, LIB, "members are [\(joined(members))], expected [\(joined(wanted))]")
+    }
+    if let Error(e) = formats(k, i) {
+        fail(mut k, LIB, e)
+    }
+    let exports = image.exports(all_symbols(k, i))
+    let distinct = list.len(image.unique(exports))
+    if list.len(exports) != k.t.exports || distinct != k.t.exports {
+        let msg = "defines \(list.len(exports)) global symbols (\(distinct) distinct), expected \(k.t.exports) distinct"
+        fail(mut k, LIB, msg)
+    }
+    exports
+}
+
+fn pq_archive(mut k: Kit, runtime: List[String]) waits {
+    let path = "lib/libhirsel_pq_\(string_underscored(k.t.name)).a"
+    let Some(i) = expect(mut k, path) else {
+        return
+    }
+    let members = member_names(k, i)
+    if members != ["runtime.o"] {
+        fail(mut k, path, "members are [\(joined(members))], expected [runtime.o]")
+    }
+    if let Error(e) = formats(k, i) {
+        fail(mut k, path, e)
+    }
+    let symbols = all_symbols(k, i)
+    let exports = image.exports(symbols)
+    if list.len(exports) != PQ_EXPORTS || list.len(image.unique(exports)) != PQ_EXPORTS {
+        fail(
+            mut k,
+            path, "defines \(list.len(exports)) global symbols, expected \(PQ_EXPORTS) distinct",
+        )
+    }
+    for e in exports {
+        if list.contains(runtime, e) {
+            fail(mut k, path, "also defines runtime export \(e)")
+        }
+    }
+    let imports = image.imports(symbols)
+    if list.len(imports) > 0 {
+        fail(mut k, path, "imports [\(joined(imports))], expected none")
+    }
+}
+
+fn string_underscored(s: String) -> String {
+    let mut out = string.new()
+    string.push_replaced(mut out, s, "-", "_")
+    out
+}
+
+fn darwin_libraries(m: macho.MachO) -> Result[(), String] {
+    let mut got: List[String] = list.new()
+    for (cmd, path) in m.libraries {
+        list.push(mut got, "\(cmd) \(path)")
+    }
+    let wanted: List[String] = ["LC_LOAD_DYLINKER \(DYLD)", "LC_LOAD_DYLIB \(LIBSYSTEM)"]
+    if got != wanted {
+        return Error("links [\(string_list(got))], expected [\(string_list(wanted))]")
+    }
+    Ok(())
+}
+
+fn string_list(xs: List[String]) -> String {
+    let mut s = string.new()
+    string.join(mut s, xs, ", ")
+    s
+}
+
+/// A Linux image the kernel runs without a loader: ET_EXEC, no PT_INTERP or PT_DYNAMIC,
+/// and no undefined symbol.
+fn linux_static(img: image.Image) -> Result[(), String] {
+    let Elf(e) = img else {
+        return Error("is not ELF")
+    }
+    if !elf.is_static(e) {
+        return Error(
+            "is not a static executable (type \(e.kind), interpreter \(e.interp), dynamic \(e.dynamic))",
+        )
+    }
+    let imports = image.imports(e.symbols)
+    if list.len(imports) > 0 {
+        return Error("imports [\(joined(imports))], expected none")
+    }
+    Ok(())
+}
+
+/// A Linux image linked only against libc.so.6, without text relocations.
+fn linux_dynamic(img: image.Image) -> Result[(), String] {
+    let Elf(e) = img else {
+        return Error("is not ELF")
+    }
+    if e.needed != ["libc.so.6"] {
+        return Error("needs [\(joined(e.needed))], expected [libc.so.6]")
+    }
+    if e.textrel {
+        return Error("has text relocations")
+    }
+    Ok(())
+}
+
+fn helper(mut k: Kit, path: String) waits {
+    let Some(i) = expect(mut k, path) else {
+        return
+    }
+    if let Error(e) = formats(k, i) {
+        fail(mut k, path, e)
+        return
+    }
+    if let Error(e) = helper_linkage(k.loaded[i].objects[0].1) {
+        fail(mut k, path, e)
+    }
+}
+
+/// A helper runs without a loader on Linux and signed against libSystem on Darwin.
+fn helper_linkage(img: image.Image) -> Result[(), String] {
+    match img {
+        MachO(m) => {
+            if !macho.has(m, macho.LC_CODE_SIGNATURE) {
+                Error("has no LC_CODE_SIGNATURE")
+            } else {
+                darwin_libraries(m)
+            }
+        },
+        Elf(_) => linux_static(img),
+    }
+}
+
+fn digest(mut k: Kit, capture: String) waits {
+    let path = "toolchain/\(capture).capture"
+    let pin = "toolchain/\(capture).sha256"
+    match (read(k.dir, path), read(k.dir, pin)) {
+        (Ok(raw), Ok(expected)) => {
+            let got = std.sha256.hex(raw)
+            let want = match string.view_utf8(expected) {
+                Some(text) => string.from(string.trim(text)),
+                None => string.new(),
+            }
+            if got != want {
+                fail(mut k, path, "has sha256 \(got), \(pin) pins \(want)")
+            }
+        },
+        (Error(e), _) => fail(mut k, path, e),
+        (_, Error(e)) => fail(mut k, pin, e),
+    }
+}
+
+/// The ABI table of the image at `path`, with the slot addresses of `symbols_from`.
+fn slots(mut k: Kit, path: String, symbols_from: String) waits {
+    let (Some(i), Some(s)) = (expect(mut k, path), expect(mut k, symbols_from)) else {
+        return
+    }
+    let checked = abi.verify(
+        k.loaded[i].raw,
+        image.segments(k.loaded[i].objects[0].1),
+        image.symbols(k.loaded[s].objects[0].1),
+        k.slots,
+    )
+    match checked {
+        Ok(msg) => note(mut k, "\(path) \(msg)"),
+        Error(e) => fail(mut k, path, e),
+    }
+}
+
+fn same_bytes(mut k: Kit, a: String, b: String) waits {
+    match (read(k.dir, a), read(k.dir, b)) {
+        (Ok(x), Ok(y)) => {
+            if x != y {
+                fail(mut k, a, "differs from \(b)")
+            }
+        },
+        (Error(e), _) => fail(mut k, a, e),
+        (_, Error(e)) => fail(mut k, b, e),
+    }
+}
+
+/// The Darwin CLI: an arm64 MH_EXECUTE image with an entry point, symbols, a signature
+/// and only dyld and libSystem.
+fn darwin_cli(img: image.Image) -> Result[(), String] {
+    match img {
+        MachO(m) => {
+            let mut missing: List[String] = list.new()
+            for cmd in [
+                macho.LC_MAIN,
+                macho.LC_SYMTAB,
+                macho.LC_LOAD_DYLIB,
+                macho.LC_CODE_SIGNATURE,
+            ] {
+                if !macho.has(m, cmd) {
+                    list.push(mut missing, macho.command_name(cmd))
+                }
+            }
+            if m.cpu != macho.ARM64 || m.filetype != macho.EXECUTE {
+                Error("is not an arm64 MH_EXECUTE image")
+            } else if list.len(missing) > 0 {
+                Error("lacks [\(joined(missing))]")
+            } else {
+                darwin_libraries(m)
+            }
+        },
+        Elf(_) => Error("is not Mach-O"),
+    }
+}
+
+/// The libraries a Darwin image links outside dyld and libSystem.
+fn foreign_libraries(img: image.Image) -> List[String] {
+    let mut out: List[String] = list.new()
+    if let MachO(m) = img {
+        for (cmd, path) in m.libraries {
+            if path != DYLD && path != LIBSYSTEM {
+                list.push(mut out, "\(cmd) \(path) is outside dyld and libSystem")
+            }
+        }
+    }
+    out
+}
+
+/// A position-independent executable the dynamic loader starts.
+fn loaded_pie(img: image.Image) -> bool {
+    match img {
+        Elf(e) => e.kind == elf.DYN && e.interp,
+        MachO(_) => false,
+    }
+}
+
+fn darwin(mut k: Kit) waits {
+    if let Some(i) = expect(mut k, "hirsel") {
+        let checked = darwin_cli(k.loaded[i].objects[0].1)
+        if let Error(e) = checked {
+            fail(mut k, "hirsel", e)
+        }
+    }
+    if let Some(i) = expect(mut k, "libexec/hirsel/prof") {
+        let imports = image.imports(image.symbols(k.loaded[i].objects[0].1))
+        if !list.contains(imports, "_thread_get_state") {
+            fail(mut k, "libexec/hirsel/prof", "does not import _thread_get_state")
+        }
+    }
+    let shell = "toolchain/launcher-shell"
+    if let Some(i) = expect(mut k, shell) {
+        if let Error(e) = formats(k, i) {
+            fail(mut k, shell, e)
+        }
+        for msg in foreign_libraries(k.loaded[i].objects[0].1) {
+            fail(mut k, shell, msg)
+        }
+    }
+    slots(mut k, "hirsel", "hirsel")
+    slots(mut k, shell, shell)
+    same_bytes(mut k, "toolchain/shell", "toolchain/empty-shell")
+    same_bytes(mut k, "toolchain/descriptor", "toolchain/empty-shell.descriptor")
+    match (read(k.dir, "toolchain/shell"), read(k.dir, "toolchain/descriptor")) {
+        (Ok(raw), Ok(pin)) => {
+            let got = std.sha256.hex(raw)
+            let want = match string.view_utf8(pin) {
+                Some(text) => string.from(string.trim(text)),
+                None => string.new(),
+            }
+            if got != want {
+                fail(
+                    mut k,
+                    "toolchain/descriptor", "pins \(want), toolchain/shell has sha256 \(got)",
+                )
+            }
+        },
+        _ => {},
+    }
+}
+
+fn globbed(mut k: Kit, pattern: String) -> List[String] waits {
+    let mut out: List[String] = list.new()
+    if let Error(_) = std.dir.glob(k.dir, mut out, pattern) {
+        fail(mut k, pattern, "cannot be listed")
+    }
+    out
+}
+
+fn linux(mut k: Kit) waits {
+    let mut dynamic: List[
+        String,
+    ] = ["toolchain/shell", "toolchain/empty-shell", "libexec/hirsel/store_retain"]
+    if k.t.name == "linux-x86_64" {
+        if !nonempty(k.dir, "toolchain/tasks-shell") {
+            fail(mut k, "toolchain/tasks-shell", "is missing or empty")
+        }
+        list.push(mut dynamic, "toolchain/tasks-shell")
+        let mut tools: List[String] = ["toolchain/lsp/hirsel-lsp"]
+        let libexec = globbed(mut k, "toolchain/libexec/hirsel/*")
+        if list.len(libexec) == 0 {
+            fail(mut k, "toolchain/libexec/hirsel", "holds no executables")
+        }
+        for p in libexec {
+            list.push(mut tools, clone(p))
+        }
+        for p in tools {
+            list.push(mut dynamic, clone(p))
+        }
+    }
+    for p in dynamic {
+        let Some(i) = expect(mut k, p) else {
+            continue
+        }
+        let checked = match formats(k, i) {
+            Ok(()) => linux_dynamic(k.loaded[i].objects[0].1),
+            Error(e) => Error(e),
+        }
+        if let Error(e) = checked {
+            fail(mut k, p, e)
+        }
+    }
+    if let Some(i) = expect(mut k, "libexec/hirsel/store_retain") {
+        if !loaded_pie(k.loaded[i].objects[0].1) {
+            fail(mut k, "libexec/hirsel/store_retain", "is not a PIE with an interpreter")
+        }
+    }
+    for p in ["hirsel", "toolchain/launcher-shell"] {
+        let Some(i) = expect(mut k, p) else {
+            continue
+        }
+        let checked = match formats(k, i) {
+            Ok(()) => linux_static(k.loaded[i].objects[0].1),
+            Error(e) => Error(e),
+        }
+        if let Error(e) = checked {
+            fail(mut k, p, e)
+        }
+    }
+    slots(mut k, "toolchain/launcher-shell", "toolchain/launcher-shell")
+    // The x86 binder discards the CLI's symbol table; its slots match the shell it was
+    // bound from.
+    if k.t.name == "linux-x86_64" {
+        slots(mut k, "hirsel", "toolchain/launcher-shell")
+    } else {
+        slots(mut k, "hirsel", "hirsel")
+    }
+}
+
+/// Every native payload under the kit must be one of the checked images.
+fn payloads(mut k: Kit) waits {
+    let mut found: List[String] = list.new()
+    let mut w = std.dir.walk(k.dir, None)
+    loop {
+        match std.dir.next(mut w) {
+            Ok(Some(e)) => {
+                if let File = e.kind {
+                    match head(k.dir, e.name) {
+                        Ok(h) => {
+                            if image.native(h) {
+                                list.push(mut found, clone(e.name))
+                            }
+                        },
+                        Error(msg) => fail(mut k, e.name, msg),
+                    }
+                }
+            },
+            Ok(None) => break,
+            Error(e) => {
+                fail(mut k, e.path, "cannot be listed")
+                break
+            },
+        }
+    }
+    for p in image.unique(found) {
+        if !list.contains(k.images, p) {
+            fail(mut k, p, "is a native payload no kit check covers")
+        }
+    }
+    for p in image.unique(k.images) {
+        if !list.contains(k.broken, p) && !list.contains(found, p) {
+            fail(mut k, p, "is a checked image but not a native payload in the kit")
+        }
+    }
+}
+
+fn hirsel_named(name: String) -> bool {
+    string.starts_with(name, "hirsel_") || string.starts_with(name, "_hirsel_")
+}
+
+/// No image imports a Hirsel symbol, except the runtime archive's one decode component,
+/// and no image carries a linkage marker.
+fn linkage(mut k: Kit, runtime: List[String]) {
+    for i in 0u64 .. list.len(k.loaded) {
+        let path = clone(k.loaded[i].path)
+        let imports = image.imports(all_symbols(k, i))
+        let mut hirsel: List[String] = list.new()
+        let mut external = 0u64
+        for name in imports {
+            if path == LIB && list.contains(runtime, name) {
+                continue
+            }
+            external = external + 1
+            if hirsel_named(name) {
+                list.push(mut hirsel, clone(name))
+            }
+        }
+        if path == LIB {
+            if hirsel != [clone(k.t.decode)] {
+                let msg = "imports Hirsel symbols [\(joined(hirsel))], expected [\(k.t.decode)]"
+                fail(mut k, path, msg)
+            }
+            let msg = "\(path) \(external) external imports, 1 expected decode-component symbol (\(k.t.decode))"
+            note(mut k, msg)
+        } else {
+            if list.len(hirsel) > 0 {
+                fail(mut k, path, "imports unresolved Hirsel symbols [\(joined(hirsel))]")
+            }
+            note(mut k, "\(path) \(external) imports, 0 unresolved Hirsel symbols")
+        }
+        let hits = markers.scan(k.loaded[i].raw)
+        for h in hits {
+            fail(mut k, path, "carries linkage marker \"\(h)\"")
+        }
+    }
+}
+
+/// Inspects the kit in `dir` built for `t`, against the launcher slot order `slots`.
+pub fn inspect(dir: Dir, t: Target, slots: List[String]) -> Report waits {
+    let mut k = Kit(
+        dir: dir,
+        t: clone(t),
+        slots: clone(slots),
+        loaded: list.new(),
+        images: list.new(),
+        broken: list.new(),
+        report: Report(notes: list.new(), failures: list.new()),
+    )
+    for p in ["toolchain/core/core.hirsel", "toolchain/std/hirsel.hcfg"] {
+        if !nonempty(dir, p) {
+            fail(mut k, p, "is missing or empty")
+        }
+    }
+    let runtime = runtime_archive(mut k)
+    pq_archive(mut k, runtime)
+    let mut helpers = globbed(mut k, "runtime/*/*/hirsel-exec-helper")
+    if list.len(helpers) != 1 {
+        fail(
+            mut k,
+            "runtime/*/*/hirsel-exec-helper", "matches \(list.len(helpers)) files, expected 1",
+        )
+    }
+    list.push(mut helpers, "libexec/hirsel/hirsel-precompile")
+    list.push(mut helpers, "libexec/hirsel/prof")
+    // The Direct Store receiver links like the other Direct programs: Mach-O against
+    // libSystem, Linux as a libc-only PIE checked with the dynamic images.
+    if k.t.darwin {
+        list.push(mut helpers, "libexec/hirsel/store_retain")
+    }
+    for p in helpers {
+        helper(mut k, p)
+    }
+    for c in ["std@1", "builtin-schemas"] {
+        digest(mut k, c)
+    }
+    if k.t.darwin {
+        darwin(mut k)
+    } else {
+        linux(mut k)
+    }
+    payloads(mut k)
+    linkage(mut k, runtime)
+    if list.len(k.report.failures) == 0 {
+        let msg = "\(k.t.name) \(k.t.exports) unique runtime exports, \(list.len(image.unique(k.images))) images, no Rust, OpenSSL, libcurl, PQClean C or SQLite linkage markers"
+        note(mut k, msg)
+    }
+    let Kit(report: take report, ..) = take k
+    report
+}

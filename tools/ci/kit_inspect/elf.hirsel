@@ -1,0 +1,202 @@
+// Little-endian ELF64 images and objects: the file type and machine, the program headers'
+// loader requests, the dynamic section's needed libraries and text relocations, and the
+// symbols of `.symtab` and `.dynsym`.
+
+pub fn magic() -> Bytes {
+    b"\x7fELF"
+}
+
+pub const EXEC: u64 = 2
+
+pub const DYN: u64 = 3
+
+pub const X86_64: u64 = 62
+
+pub const AARCH64: u64 = 183
+
+const PT_LOAD: u64 = 1
+
+const PT_DYNAMIC: u64 = 2
+
+const PT_INTERP: u64 = 3
+
+const SHT_SYMTAB: u64 = 2
+
+const SHT_DYNSYM: u64 = 11
+
+const DT_NEEDED: u64 = 1
+
+const DT_STRTAB: u64 = 5
+
+const DT_STRSZ: u64 = 10
+
+const DT_TEXTREL: u64 = 22
+
+const DT_FLAGS: u64 = 30
+
+const DF_TEXTREL: u64 = 4
+
+pub type Elf {
+    kind: u64,
+    machine: u64,
+    interp: bool,
+    dynamic: bool,
+    needed: List[String],
+    textrel: bool,
+    segments: List[bin.Segment],
+    symbols: List[bin.Symbol],
+}
+
+/// The objdump spelling of the image's format.
+pub fn format(e: Elf) -> String {
+    if e.machine == X86_64 {
+        "elf64-x86-64"
+    } else if e.machine == AARCH64 {
+        "elf64-littleaarch64"
+    } else {
+        "elf64 machine \(e.machine)"
+    }
+}
+
+/// A static executable: ET_EXEC with no interpreter and no dynamic section.
+pub fn is_static(e: Elf) -> bool {
+    e.kind == EXEC && !e.interp && !e.dynamic
+}
+
+fn dynamic_section(raw: Bytes, mut e: Elf, offset: u64, size: u64) -> Result[(), String] {
+    let mut strtab = 0u64
+    let mut strsz = 0u64
+    let mut needed: List[u64] = list.new()
+    let mut at = offset
+    while at + 16 <= offset + size {
+        let tag = bin.field(raw, at, 8, "dynamic entry")?
+        let value = bin.field(raw, at + 8, 8, "dynamic entry")?
+        at = at + 16
+        if tag == 0 {
+            break
+        }
+        if tag == DT_NEEDED {
+            list.push(mut needed, value)
+        } else if tag == DT_STRTAB {
+            strtab = value
+        } else if tag == DT_STRSZ {
+            strsz = value
+        } else if tag == DT_TEXTREL || (tag == DT_FLAGS && (value & DF_TEXTREL) != 0) {
+            e.textrel = true
+        }
+    }
+    if list.len(needed) == 0 {
+        return Ok(())
+    }
+    let Some(table) = bin.file_offset(e.segments, strtab) else {
+        return Error(
+            "DT_STRTAB 0x\(std.hex.encode_u64_padded(strtab, 1)) is outside the loaded segments",
+        )
+    }
+    for n in needed {
+        list.push(mut e.needed, bin.name(raw, table + n, table + strsz, "DT_NEEDED")?)
+    }
+    Ok(())
+}
+
+fn symbol_table(
+    raw: Bytes,
+    mut e: Elf,
+    sections: u64,
+    entry: u64,
+    index: u64,
+) -> Result[(), String] {
+    let at = sections + index * entry
+    let offset = bin.field(raw, at + 24, 8, "symbol table header")?
+    let size = bin.field(raw, at + 32, 8, "symbol table header")?
+    let link = bin.field(raw, at + 40, 4, "symbol table header")?
+    let strings = sections + link * entry
+    let str_offset = bin.field(raw, strings + 24, 8, "string table header")?
+    let str_size = bin.field(raw, strings + 32, 8, "string table header")?
+    if !bin.within(raw, offset, size) || !bin.within(raw, str_offset, str_size) {
+        return Error("symbol table section \(index) runs past the image")
+    }
+    let mut s = offset + 24
+    while s + 24 <= offset + size {
+        let name = bin.field(raw, s, 4, "symbol")?
+        let info = bin.field(raw, s + 4, 1, "symbol")?
+        let shndx = bin.field(raw, s + 6, 2, "symbol")?
+        let value = bin.field(raw, s + 8, 8, "symbol")?
+        s = s + 24
+        if name == 0 {
+            continue
+        }
+        let text = bin.name(raw, str_offset + name, str_offset + str_size, "symbol")?
+        list.push(
+            mut e.symbols,
+            bin.Symbol(
+                name: take text,
+                value: value,
+                defined: shndx != 0,
+                global: (info >> 4) != 0,
+            ),
+        )
+    }
+    Ok(())
+}
+
+/// The ELF64 image `raw`.
+pub fn read(raw: Bytes) -> Result[Elf, String] {
+    if !bin.holds(raw, 0, magic()) {
+        return Error("not an ELF image")
+    }
+    if bin.field(raw, 4, 1, "ELF identification")? != 2 || raw[5] != 1 {
+        return Error("not a little-endian ELF64 image")
+    }
+    let mut e = Elf(
+        kind: bin.field(raw, 16, 2, "ELF header")?,
+        machine: bin.field(raw, 18, 2, "ELF header")?,
+        interp: false,
+        dynamic: false,
+        needed: list.new(),
+        textrel: false,
+        segments: list.new(),
+        symbols: list.new(),
+    )
+    let phoff = bin.field(raw, 32, 8, "ELF header")?
+    let shoff = bin.field(raw, 40, 8, "ELF header")?
+    let phentsize = bin.field(raw, 54, 2, "ELF header")?
+    let phnum = bin.field(raw, 56, 2, "ELF header")?
+    let shentsize = bin.field(raw, 58, 2, "ELF header")?
+    let shnum = bin.field(raw, 60, 2, "ELF header")?
+    if (phnum > 0 && phentsize < 56) || (shnum > 0 && shentsize < 64) {
+        return Error("ELF header entry sizes are too small")
+    }
+    if shoff != 0 && shnum == 0 {
+        return Error("extended ELF section numbering is not supported")
+    }
+    let mut dynamic: Option[(u64, u64)] = None
+    for i in 0u64 .. phnum {
+        let at = phoff + i * phentsize
+        let kind = bin.field(raw, at, 4, "program header")?
+        let offset = bin.field(raw, at + 8, 8, "program header")?
+        let address = bin.field(raw, at + 16, 8, "program header")?
+        let size = bin.field(raw, at + 32, 8, "program header")?
+        if kind == PT_LOAD {
+            list.push(mut e.segments, bin.Segment(offset: offset, address: address, size: size))
+        } else if kind == PT_INTERP {
+            e.interp = true
+        } else if kind == PT_DYNAMIC {
+            e.dynamic = true
+            dynamic = Some((offset, size))
+        }
+    }
+    if let Some((offset, size)) = dynamic {
+        if !bin.within(raw, offset, size) {
+            return Error("PT_DYNAMIC runs past the image")
+        }
+        dynamic_section(raw, mut e, offset, size)?
+    }
+    for i in 0u64 .. shnum {
+        let kind = bin.field(raw, shoff + i * shentsize + 4, 4, "section header")?
+        if kind == SHT_SYMTAB || kind == SHT_DYNSYM {
+            symbol_table(raw, mut e, shoff, shentsize, i)?
+        }
+    }
+    Ok(e)
+}

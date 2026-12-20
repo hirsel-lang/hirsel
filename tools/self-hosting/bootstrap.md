@@ -127,7 +127,7 @@ use Node with OpenSSL 3.5 and ML-DSA support. The last fixture also uses
 the system OpenSSL stateless TLS server for a cookie retry.
 
 ```sh
-tools/self-hosting/test-prepared-https.sh target/kit/hirsel
+target/kit/hirsel test --all tools/self-hosting
 for group in X25519MLKEM768 X25519; do
     HIRSEL_TEST_GROUP=$group compiler/hirsel-pkg-loopback/test.sh target/kit/hirsel ""
     HIRSEL_TEST_GROUP=$group node tools/self-hosting/dist-install.test.mjs target/kit/hirsel --https
