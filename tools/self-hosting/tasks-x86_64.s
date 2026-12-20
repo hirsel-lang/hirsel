@@ -58,60 +58,6 @@
 .Ldone\@:
 .endm
 
-.section .text.task_start
-    # Zero an OsConfig, a Requirement, its name and the SourceTable.
-    sub rsp, 384
-    xor eax, eax
-    mov rdi, rsp
-    mov ecx, 48
-.Lzero:
-    mov [rdi], rax
-    add rdi, 8
-    sub ecx, 1
-    jne .Lzero
-    mov QWORD PTR [rsp], 67108864   # development root_limit
-    mov QWORD PTR [rsp+40], 512     # GrantKind::Tasks and no other bit
-    mov DWORD PTR [rsp+48], 1
-    mov DWORD PTR [rsp+52], 2
-    lea rax, [rsp+320]
-    mov [rsp+56], rax
-    mov QWORD PTR [rsp+64], 1
-    mov QWORD PTR [rsp+320], 9      # Tasks, ordinal 0
-    mov rax, [rbx]
-    mov [rsp+360], rax
-    lea rax, [rbx+8]
-    mov [rsp+352], rax
-    mov rdi, rsp
-    lea rsi, [rsp+336]
-    lea rdx, [rsp+352]
-    lea rax, [rip+.Lroot]
-    mov rcx, rax
-    IMPORT
-    movzx edi, al
-    mov eax, 231
-    syscall
-    ud2
-.Lroot:
-    ENTER_TASK
-    mov r15, [rsi+24]              # Config.grants
-    mov rdi, [r15]
-    sub rsp, 16
-    mov [rsp], rdx                 # MainResult
-    .byte 0xe8
-    .long 0
-    mov r15, [rsp]
-    add rsp, 16
-    test rdx, rdx
-    jne .Lroot_end
-    test rax, rax
-    je .Lroot_end
-    mov eax, 2                     # Error(Exit)
-    mov [r15], al
-    mov [r15+1], r11b
-.Lroot_end:
-    FINISH
-    LEAVE_TASK
-
 .section .text.task_prologue
     ENTER_TASK
     mov rdi, rsi
@@ -247,6 +193,21 @@
 
 .section .text.task_check_cancel
     STATUS_CALL
+
+// Context.task points to the scheduler's Task, whose input starts with
+// the spawn grant. The root has no Task and reads Config.root_limit.
+.section .text.task_root_limit
+    mov rax, [r14+232]
+    test rax, rax
+    je .Lroot_config
+    mov rax, [rax+64]
+    jmp .Lread_limit
+.Lroot_config:
+    mov rax, [r14+160]
+.Lread_limit:
+    mov rax, [rax]
+    xor edx, edx
+    ret
 
 .section .text.task_work_steps
     mov r8, rcx

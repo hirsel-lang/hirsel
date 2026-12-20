@@ -52,98 +52,6 @@
 .Ldone\@:
 .endm
 
-.section .text.task_start
-    brk #2
-    add x16, x16, #0
-    mov x19, x16
-    ldr x9, [x1, #-8]
-    cmp x9, w0, uxtw
-    b.ne .Lrefused
-    // Descend from STATE by the static header size. Map full 64 KiB
-    // pages so this works with all Linux arm64 base page sizes.
-    ldr x9, [x19], #8
-    mov x20, #0x400000
-    sub x20, x20, #4096
-    sub x21, x20, x9
-    and x22, x21, #-65536
-    mov x23, #0x400000
-    sub x23, x23, x22
-    mov x0, x22
-    mov x1, x23
-    mov x2, #3
-    mov x3, #34
-    mov x4, #-1
-    mov x5, #0
-    mov x8, #222
-    svc #0
-    cmp x0, x22
-    b.ne .Lrefused
-.Lheaders:
-    cmp x20, x21
-    b.eq .Lprotect
-    ldp w9, w10, [x19], #8
-    stp x9, x10, [x20, #-16]!
-    str x19, [x20, #-8]!
-    add x19, x19, x9
-    add x19, x19, #7
-    and x19, x19, #-8
-    b .Lheaders
-.Lprotect:
-    mov x0, x22
-    mov x1, x23
-    mov x2, #1
-    mov x8, #226
-    svc #0
-    cbnz x0, .Lrefused
-    sub sp, sp, #384
-    mov x9, sp
-    mov x10, #24
-.Lzero:
-    stp xzr, xzr, [x9], #16
-    subs x10, x10, #1
-    b.ne .Lzero
-    mov x9, #67108864
-    str x9, [sp]
-    mov x9, #512
-    str x9, [sp, #40]
-    mov x9, #1
-    mov w10, #2
-    stp w9, w10, [sp, #48]
-    add x10, sp, #320
-    stp x10, x9, [sp, #56]
-    mov x9, #9
-    str x9, [sp, #320]
-    ldr x9, [x19], #8
-    stp x19, x9, [sp, #352]
-    mov x0, sp
-    add x1, sp, #336
-    add x2, sp, #352
-    adr x3, .Lroot
-    IMPORT
-    and w0, w0, #255
-    b .Lexit
-.Lrefused:
-    mov w0, #103
-.Lexit:
-    mov x8, #94
-    svc #0
-    brk #0
-.Lroot:
-    ENTER_TASK
-    ldr x0, [x1, #24]
-    ldr x0, [x0]
-    str x2, [sp, #-16]!
-    bl .
-    ldr x9, [sp], #16
-    cbnz x1, .Lend
-    cbz x0, .Lend
-    mov w10, #2
-    strb w10, [x9]
-    strb w2, [x9, #1]
-.Lend:
-    FINISH
-    LEAVE_TASK
-
 .section .text.task_callback
     adr x0, .Lchild
     mov x1, xzr
@@ -268,6 +176,19 @@
 
 .section .text.task_check_cancel
     CHECK
+
+// Context.task points to the scheduler's Task, whose input starts with
+// the spawn grant. The root has no Task and reads Config.root_limit.
+.section .text.task_root_limit
+    ldr x0, [x28, #232]
+    cbz x0, .Lroot_config
+    ldr x0, [x0, #64]
+    b .Lread_limit
+.Lroot_config:
+    ldr x0, [x28, #160]
+.Lread_limit:
+    ldr x0, [x0]
+    RETURN
 
 .section .text.task_work_steps
     mov x4, x3
