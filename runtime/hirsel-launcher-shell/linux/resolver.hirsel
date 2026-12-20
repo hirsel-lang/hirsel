@@ -1,0 +1,257 @@
+// HIRSEL_RESOLVER_INSTANCE=
+const resolver_env: Inline[
+    u64,
+    4,
+] = [0x525f4c4553524948, 0x5f5245564c4f5345, 0x45434e4154534e49, 0x3d]
+
+const resolver_hex: Inline[u64, 2] = [0x3736353433323130, 0x6665646362613938]
+
+@private_kernel
+fn resolver_permits(cfg: u64, name: u64, n: u64) -> bool noalloc {
+    let key = rt.stack_alloc(256, 8)
+    let k = resolve_name(name, n, key)
+    let rows = cfg + (rt.load64(cfg + 72) - 0x100000)
+    let mut i = 0
+    let mut allowed = false
+    while k != 0 && rt.load8(key) == 2 && !allowed && i < rt.load64(cfg + 80) {
+        let row = rows + i * 88
+        if rt.load8(row) == 3 {
+            allowed = resolve_patterns(
+                cfg + (rt.load64(row + 32) - 0x100000),
+                rt.load64(row + 40),
+                key,
+                k,
+            )
+        }
+        i = i + 1
+    }
+    allowed
+}
+
+@private_kernel
+fn resolver_transfer(fd: u64, p: u64, n: u64, send: bool) -> bool noalloc {
+    let mut pos = 0
+    let mut ok = true
+    while ok && pos < n {
+        let rc = if send {
+            rt.syscall(44, fd, p + pos, n - pos, 0x4000, 0, 0)
+        } else {
+            rt.syscall(0, fd, p + pos, n - pos)
+        }
+        if rc != 0 - 4 {
+            ok = rc != 0 && rc <= n - pos
+            if ok {
+                pos = pos + rc
+            }
+        }
+    }
+    ok
+}
+
+@private_kernel
+fn resolver_error(fd: u64, tag: u64, code: u64) noalloc {
+    let p = rt.stack_alloc(8, 8)
+    rt.store8(p, tag)
+    rt.store32(p + 1, code)
+    let sent = resolver_transfer(
+        fd,
+        p,
+        if tag == 2 {
+            1
+        } else {
+            5
+        },
+        true,
+    )
+}
+
+@private_kernel
+fn resolver_addresses(fd: u64, head: u64, room: u64) noalloc {
+    let buf = rt.stack_alloc(24, 8)
+    rt.store8(buf, 0)
+    let mut ok = resolver_transfer(fd, buf, 1, true)
+    let mut row = head
+    let mut count = 0
+    while ok && row != 0 && count < room {
+        let family = rt.load32(row + 4)
+        if family == 2 || family == 10 {
+            let n = if family == 2 {
+                4
+            } else {
+                16
+            }
+            let offset = if family == 2 {
+                4
+            } else {
+                8
+            }
+            let addr = rt.load64(row + 24) + offset
+            let mut other = head
+            while other != row
+                && (
+                    rt.load32(other + 4) != family || !same(addr, rt.load64(other + 24) + offset, n)
+                ) {
+                other = rt.load64(other + 40)
+            }
+            if other == row {
+                rt.store8(
+                    buf + 1,
+                    if family == 2 {
+                        4
+                    } else {
+                        6
+                    },
+                )
+                rt.copy(buf + 2, addr, n)
+                ok = resolver_transfer(fd, buf + 1, n + 1, true)
+                count = count + 1
+            }
+        }
+        row = rt.load64(row + 40)
+    }
+    if ok {
+        let sent = resolver_transfer(fd, buf, 1, true)
+    }
+}
+
+@private_kernel
+fn resolver_query(state: u64, tag: u64, fd: u64, p: u64, len: u64) noalloc {
+    if len < 16 {
+        resolver_error(fd, 3, 71)
+    } else if !same(p, state + 32, 16) || tag == 2 {
+        resolver_error(fd, 2, 0)
+    } else if tag != 1 || len < 25 || rt.load8(p + 24) != len - 25 {
+        resolver_error(fd, 3, 71)
+    } else if !resolver_permits(rt.load64(state + 16), p + 25, len - 25) {
+        resolver_error(fd, 2, 0)
+    } else {
+        let hints = rt.stack_alloc(48, 8)
+        let all = rt.stack_alloc(8, 8)
+        rt.store8(p + len, 0)
+        rt.zero(hints, 48)
+        rt.store32(hints + 8, 1)
+        let code = c.getaddrinfo(p + 25, 0, hints, all)
+        if code == 0i32 {
+            resolver_addresses(fd, rt.load64(all), rt.load64(p + 16))
+            c_void.freeaddrinfo(rt.load64(all))
+        } else if code == -2i32 || code == -5i32 {
+            resolver_addresses(fd, 0, 0)
+        } else {
+            resolver_error(fd, 1, rt.u64(rt.u32(code)))
+        }
+    }
+}
+
+// One tagged SCM_RIGHTS byte precedes each frame. Discard every installed
+// right on malformed or truncated input, including a partial control message.
+@private_kernel
+fn resolver_frame(state: u64) -> bool noalloc {
+    let fd = rt.load64(state + 24)
+    let msg = rt.stack_alloc(224, 8)
+    let data = rt.stack_alloc(288, 8)
+    let poll = rt.stack_alloc(8, 8)
+    rt.store64(poll, fd | 0x100000000)
+    let mut rc = 0 - 4
+    while rc == 0 - 4 || rc == 0 - 11 {
+        rc = rt.syscall(271, poll, 1, 0, 0, 8)
+        if rc == 1 {
+            rc = c.hirsel_core_host_receive(fd, data, 1, msg)
+        }
+    }
+    let mut ok = false
+    if !failed(rc) {
+        let count = rt.load64(msg + 152)
+        if rc == 1 && count == 1 && (rt.load32(msg + 48) & 8) == 0 {
+            let reply = rt.load32(msg + 160)
+            let peer = rt.stack_alloc(16, 8)
+            ok = c.hirsel_core_host_peer(reply, peer) == 0
+                && resolver_transfer(fd, data + 1, 2, false)
+            if ok {
+                let len = rt.load16(data + 1)
+                ok = len <= 280 && resolver_transfer(fd, data + 3, len, false)
+                if ok {
+                    resolver_query(state, rt.load8(data), reply, data + 3, len)
+                }
+            }
+        }
+        let mut i = 0
+        while i < count {
+            close_fd(rt.load32(msg + 160 + i * 4))
+            i = i + 1
+        }
+    }
+    ok
+}
+
+@private_kernel
+fn resolver_worker(state: u64) -> u64 noalloc {
+    let detached = c.pthread_detach(c.pthread_self())
+    while resolver_frame(state) {}
+    close_fd(rt.load64(state + 24))
+    unmap_args(rt.load64(state), rt.load64(state + 8))
+    unmap_args(state, 48)
+    0
+}
+
+@private_kernel
+fn start_resolver(image: u64, n: u64, cfg: u64, env: u64) -> u64 noalloc {
+    let state = map_args(48)
+    let pair = rt.stack_alloc(8, 8)
+    let thread = rt.stack_alloc(8, 8)
+    let mut rc = 0 - 5
+    if !failed(state) {
+        if rt.syscall(318, state + 32, 16, 0) == 16 && rt.syscall(53, 1, 0x80001, 0, pair) == 0 {
+            let peer = duplicate(rt.load32(pair + 4), 9)
+            close_fd(rt.load32(pair + 4))
+            rt.store64(state, image)
+            rt.store64(state + 8, n)
+            rt.store64(state + 16, cfg)
+            rt.store64(state + 24, rt.load32(pair))
+            rt.store64(env, env + 16)
+            rt.copy(env + 16, rt.global(resolver_env), 25)
+            let mut i = 0
+            while i < 16 {
+                let b = rt.load8(state + 32 + i)
+                rt.store8(env + 41 + 2 * i, rt.load8(rt.global(resolver_hex) + (b >> 4)))
+                rt.store8(env + 42 + 2 * i, rt.load8(rt.global(resolver_hex) + (b & 15)))
+                i = i + 1
+            }
+            if !failed(peer)
+                && rt.syscall(72, peer, 4, 2048) == 0
+                && c.pthread_create(thread, 0, resolver_worker, state) == 0i32 {
+                rc = peer
+            } else {
+                if !failed(peer) {
+                    close_fd(peer)
+                }
+                close_fd(rt.load32(pair))
+            }
+        }
+        if failed(rc) {
+            unmap_args(state, 48)
+        }
+    }
+    rc
+}
+
+@private_kernel
+fn resolver_channel(exe: u64, env: u64) -> u64 noalloc {
+    let s = rt.stack_alloc(56, 8)
+    let mut fd = 0
+    if facts(exe, s) == 0 && verified_seal(exe, s) && rt.load64(s + 48) >= 64 {
+        let n = rt.load64(s + 48)
+        let image = rt.syscall(9, 0, n, 1, 2, exe, 0)
+        if failed(image) {
+            fd = image
+        } else {
+            let cfg = image_resolver(image, n)
+            if cfg != 0 {
+                fd = start_resolver(image, n, cfg, env)
+            }
+            if fd == 0 || failed(fd) {
+                unmap_args(image, n)
+            }
+        }
+    }
+    fd
+}

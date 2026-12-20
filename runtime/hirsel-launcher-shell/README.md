@@ -23,7 +23,7 @@ The second command takes a trusted prepared x86-64 ELF and its sibling
 toolchain. The test extractor verifies the 35 jumps against the source table,
 restores the compiler's trap slots, and passes the code, pool and identity to
 the repository's Hirsel ELF binder. No code from the old launcher enters the
-shell. The test toolchain contains just the core program shell, descriptor,
+shell. The test toolchain contains the core and task shells, descriptors,
 schema and standard library inputs. Verification runs the bound CLI, compares
 all three tables to linked symbols in compiler order, and calls the Linux
 objects from independent Hirsel and C consumers. The driver prints the
@@ -61,6 +61,21 @@ precede ordinary operands. The boot call runs once before the Direct entry.
 Boot records the main pthread. The shell's file, view, lease, startup and
 process slots reject helper calls with scalar zero and fault 13 before
 touching their operands. A helper cannot rebind the boot thread.
+
+## Linux resolver
+
+When a sealed Direct image grants a Net parameter a Resolve rule, the
+launcher reads its ceiling from the image's static grant pool. It gives the
+child one private Unix stream at fd 4 and a fresh 16-byte instance encoded
+as `HIRSEL_RESOLVER_INSTANCE`. A launcher thread checks the instance and
+name against the sealed rules before calling the system resolver. It sends
+distinct addresses in resolver order up to the requested capacity, then
+closes the per-request reply socket. Closing the channel releases the
+thread and its image mapping.
+
+The smoke test checks raw startup refusal and a launcher-backed lookup.
+A separate wire client uses the same compiled grant table to check wrong
+instances and names outside the grant before a successful lookup.
 
 ## Compiler compute units
 
