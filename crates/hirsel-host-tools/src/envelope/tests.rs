@@ -2,178 +2,83 @@ use super::*;
 use serde_json::json;
 
 #[test]
-fn refusal_codes_are_closed_snake_case_and_round_trip() {
+fn refusal_codes_have_unique_wire_names() {
     let mut seen = std::collections::BTreeSet::new();
     for &code in RefusalCode::ALL {
         let wire = code.as_str();
         assert!(seen.insert(wire), "duplicate RefusalCode wire name {wire}");
-        assert_eq!(
-            serde_json::to_value(code).unwrap(),
-            Value::String(wire.to_owned()),
-            "RefusalCode::{code:?} serde spelling disagrees with as_str"
-        );
-        assert_eq!(RefusalCode::from_wire(wire), Some(code));
+        assert_eq!(serde_json::to_value(code).unwrap(), wire);
         assert!(
             wire.starts_with(|c: char| c.is_ascii_lowercase())
                 && wire
                     .bytes()
-                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_'),
-            "RefusalCode {wire} is not snake_case"
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
         );
     }
 }
 
 #[test]
-fn clean_success_envelope_validates_and_round_trips() {
-    let env = Envelope::ok("check", ContractMode::Read, Some(json!({"accepted": true})));
-    let value = serde_json::to_value(&env).unwrap();
-    schema::validate_envelope(&value).expect("clean success envelope must validate");
-    let decoded: Envelope<Value> = serde_json::from_value(value).unwrap();
-    assert_eq!(decoded, env);
-    assert!(decoded.diagnostics.is_empty());
-    assert!(decoded.error.is_none());
-}
-
-#[test]
-fn success_with_warning_validates_but_error_severity_on_exit_zero_is_rejected() {
-    let mut env = Envelope::ok(
-        "publish",
-        ContractMode::Submit,
-        Some(json!({"published": true})),
-    );
-    env.diagnostics.push(Diagnostic::warning(
-        DiagnosticKind::Input,
-        RefusalCode::RegistryInvalid,
-        "scope has no recovery key",
-    ));
-    let ok_val = serde_json::to_value(&env).unwrap();
-    schema::validate_envelope(&ok_val).expect("warning on exit 0 must validate");
-
-    env.diagnostics.push(Diagnostic::error(
-        DiagnosticKind::Refusal,
-        RefusalCode::CheckRefused,
-        "cannot have error diagnostic on exit 0",
-    ));
-    let bad_val = serde_json::to_value(&env).unwrap();
-    assert!(
-        schema::validate_envelope(&bad_val).is_err(),
-        "error-severity diagnostic on exit 0 must be rejected by schema"
+fn success_emits_only_the_end_record() {
+    let mut env = Envelope::ok("check", ContractMode::Read, Some(json!({"accepted": true})));
+    let records: Vec<_> = StreamRecord::terminal(json!({"id": 4}), &mut env).collect();
+    assert_eq!(
+        serde_json::to_value(records).unwrap(),
+        json!([{
+            "v": 2, "kind": "end", "subject": {"id": 4},
+            "payload": {
+                "v": 2, "command": "check", "contract": "read", "exit": 0, "exit_class": "ok",
+                "outcome": {"kind": "Observed", "effect": "none"},
+                "result": {"accepted": true}, "diagnostics": [], "error": null, "next": []
+            }
+        }])
     );
 }
 
 #[test]
-fn refusal_envelope_validates_and_catches_schema_violations() {
-    let mut env: Envelope<Value> = Envelope::read("check");
-    let mut diag = Diagnostic::error(
-        DiagnosticKind::Refusal,
-        RefusalCode::CheckRefused,
-        "value moved here",
-    );
-    diag.rule = Some("OWN-7".into());
-    diag.explain = Some(ExplainRef {
-        shape: None,
-        command: "hirsel explain OWN-7".into(),
-        spec_url: Some("https://hirsel.ai/spec/memory#OWN-7".into()),
-        statement: Some("A moved value cannot be used again.".into()),
-    });
-    diag.primary = Some(SourceSite {
-        module: "src/main.hirsel".into(),
-        span: Span { start: 10, end: 15 },
-        line: Some(2),
-        column: Some(5),
-        end_line: Some(2),
-        end_column: Some(10),
-        line_text: Some("    use(x)".into()),
-    });
+fn refusal_is_self_contained_and_end_keeps_diagnostics_outside_error() {
+    let mut env: Envelope = Envelope::read("upgrade");
     env.fail(
         Refusal::new(
-            RefusalCode::CheckRefused,
-            ExitClass::Negative,
-            "the package has diagnostics",
-            RetryPolicy::None,
-            None,
+            RefusalCode::RegistryBusy,
+            ExitClass::Transient,
+            "retry later",
+            RetryPolicy::After { after_seconds: 1 },
+            Some("registry".into()),
         ),
-        vec![diag],
+        vec![],
     );
-    env.next.push(NextAction::Explain {
-        rule: "OWN-7".into(),
-        argv: vec!["hirsel".into(), "explain".into(), "OWN-7".into()],
-    });
-
-    let value = serde_json::to_value(&env).unwrap();
-    schema::validate_envelope(&value).expect("valid refusal envelope must validate");
-    let decoded: Envelope<Value> = serde_json::from_value(value.clone()).unwrap();
-    assert_eq!(decoded, env);
-
-    let mut v1 = value.clone();
-    v1["v"] = json!(1);
-    assert!(schema::validate_envelope(&v1).is_err(), "v1 must fail");
-
-    let mut no_diags = value.clone();
-    no_diags["diagnostics"] = json!([]);
-    assert!(
-        schema::validate_envelope(&no_diags).is_err(),
-        "empty diagnostics on exit != 0 must fail"
-    );
-
-    let mut warn_only = value.clone();
-    warn_only["diagnostics"][0]["severity"] = json!("warning");
-    assert!(
-        schema::validate_envelope(&warn_only).is_err(),
-        "warning-only diagnostics on exit != 0 must fail"
-    );
-
-    let mut dup_error_diags = value.clone();
-    dup_error_diags["error"]["diagnostics"] = json!([]);
-    assert!(
-        schema::validate_envelope(&dup_error_diags).is_err(),
-        "G-99 forbids error.diagnostics duplication"
-    );
-
-    let mut pascal_code = value.clone();
-    pascal_code["error"]["code"] = json!("CheckRefused");
-    assert!(
-        schema::validate_envelope(&pascal_code).is_err(),
-        "PascalCase refusal code must fail"
-    );
-
-    let mut extra_field = value.clone();
-    extra_field["bogus"] = json!(true);
-    assert!(
-        schema::validate_envelope(&extra_field).is_err(),
-        "additionalProperties must be rejected"
+    let records: Vec<_> = StreamRecord::terminal(json!("upgrade"), &mut env).collect();
+    let diagnostic = json!({"severity":"error", "kind":"transport", "code":"registry_busy",
+        "message":"retry later", "field":"registry"});
+    let error = json!({"code":"registry_busy", "exit_class":"transient", "message":"retry later",
+        "retry":{"kind":"after", "after_seconds":1}, "field":"registry"});
+    let mut refusal = error.clone();
+    refusal["diagnostics"] = json!([diagnostic]);
+    assert_eq!(
+        serde_json::to_value(records).unwrap(),
+        json!([
+            {"v":2,"kind":"refusal","subject":"upgrade","payload":refusal},
+            {"v":2,"kind":"end","subject":"upgrade","payload":{
+                "v":2,"command":"upgrade","contract":"read","exit":5,"exit_class":"transient",
+                "outcome":{"kind":"Refused","effect":"none"},"result":null,
+                "diagnostics":[diagnostic],"error":error,"next":[]
+            }}
+        ])
     );
 }
 
 #[test]
-fn stream_records_validate_refusal_and_end_payloads() {
-    let refusal = StreamRefusal::from_parts(
-        Refusal::new(
-            RefusalCode::InstallRefused,
-            ExitClass::Negative,
-            "install refused",
-            RetryPolicy::None,
-            None,
-        ),
-        vec![Diagnostic::error(
-            DiagnosticKind::Refusal,
-            RefusalCode::InstallRefused,
-            "generation 2 failed check",
-        )],
+fn a_forwarded_exit_synthesizes_one_runtime_diagnostic() {
+    let mut env: Envelope = Envelope::read("run");
+    env.exit = 42;
+    env.normalize();
+    env.normalize();
+    let result = serde_json::to_value(env).unwrap();
+    assert_eq!(result["exit"], 42);
+    assert_eq!(result["exit_class"], "forwarded");
+    assert_eq!(
+        result["diagnostics"],
+        json!([{"severity":"error", "kind":"runtime",
+        "code":"guest_failed", "message":"run: Observed (exit 42)"}])
     );
-    let rec = StreamRecord::refusal(json!({"dev": "local"}), refusal);
-    let val = serde_json::to_value(&rec).unwrap();
-    schema::validate_stream_record(&val).expect("StreamRecord::refusal must validate");
-
-    let mut bad_rec = val.clone();
-    bad_rec["payload"]["diagnostics"] = json!([]);
-    assert!(
-        schema::validate_stream_record(&bad_rec).is_err(),
-        "StreamRecord::refusal without error diagnostics must fail"
-    );
-
-    let end_env: Envelope<Value> = Envelope::ok("dev", ContractMode::Execute, Some(json!({})));
-    let end_rec = StreamRecord::end(json!({"dev": "local"}), &end_env);
-    let end_val = serde_json::to_value(&end_rec).unwrap();
-    schema::validate_stream_record(&end_val).expect("StreamRecord::end must validate");
 }

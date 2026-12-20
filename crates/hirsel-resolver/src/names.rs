@@ -60,7 +60,7 @@ impl Pattern {
         patterns.split(',').map(Self::parse).collect()
     }
 
-    pub fn parse(pattern: &str) -> Option<Self> {
+    fn parse(pattern: &str) -> Option<Self> {
         if pattern == "*" {
             Some(Self::Any)
         } else if let Some(suffix) = pattern.strip_prefix("*.") {

@@ -27,12 +27,11 @@ pub struct CauseRecord {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum OutcomeRecord {
     CauseChain(Vec<CauseRecord>),
-    RunStop { name: String },
     NotStarted { message: String },
     MainError { message: String },
 }
 
-/// Async-signal-safe, zero-allocation encoding of `OutcomeRecord::RunStop` into `buf`.
+/// Async-signal-safe, zero-allocation encoding of a run stop into `buf`.
 /// Returns the number of bytes written (0 if `buf` is too small for the header).
 pub fn encode_stop_into(name: &[u8], buf: &mut [u8]) -> usize {
     const HEADER: usize = 4 + 1 + 1 + 4;
@@ -102,10 +101,6 @@ pub fn encode(record: &OutcomeRecord) -> Vec<u8> {
                 }
             }
         }
-        OutcomeRecord::RunStop { name } => {
-            out.push(TAG_RUN_STOP);
-            push_str(&mut out, name);
-        }
         OutcomeRecord::NotStarted { message } => {
             out.push(TAG_NOT_STARTED);
             push_str(&mut out, message);
@@ -174,11 +169,5 @@ mod tests {
         assert_eq!(encode_stop_into(b"Deadlock", &mut buf), 18);
         let wire = b"HOUT\x01\x02\x08\0\0\0Deadlock";
         assert_eq!(&buf, wire);
-        assert_eq!(
-            encode(&OutcomeRecord::RunStop {
-                name: "Deadlock".into()
-            }),
-            wire
-        );
     }
 }

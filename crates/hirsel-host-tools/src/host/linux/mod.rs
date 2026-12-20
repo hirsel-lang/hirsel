@@ -10,10 +10,6 @@ use std::{
     process::Command,
 };
 
-pub(super) fn runtime_root(uid: libc::uid_t) -> Option<PathBuf> {
-    Some(Path::new("/run/user").join(uid.to_string()))
-}
-
 pub const CGROUPS: bool = true;
 
 pub fn release_command(file: &File, executable: &Path) -> Command {
@@ -75,7 +71,8 @@ pub(crate) fn guard_run_entry(command: &mut Command) {
     }
 }
 
-pub fn errno_ptr() -> *mut libc::c_int {
+#[cfg(any(test, feature = "launch"))]
+pub(crate) fn errno_ptr() -> *mut libc::c_int {
     // SAFETY: libc returns this thread's errno cell.
     unsafe { libc::__errno_location() }
 }

@@ -10,9 +10,8 @@ pub use linux::*;
 pub use publish::{durable_publish, durable_publish_new, sync_dir};
 
 use std::ffi::OsStr;
-use std::fs::{self, DirBuilder};
 use std::io;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 pub fn require_named_compiler(executable: &Path) -> io::Result<()> {
@@ -65,34 +64,4 @@ fn find_program_path(program: &Path, search: &OsStr) -> io::Result<PathBuf> {
                 format!("program {} is not on PATH", program.display()),
             )
         })
-}
-
-fn check_runtime_directory(path: &Path, uid: libc::uid_t) -> io::Result<()> {
-    let meta = fs::symlink_metadata(path)?;
-    if meta.is_dir() && meta.uid() == uid && meta.mode() & 0o077 == 0 {
-        return Ok(());
-    }
-    Err(io::Error::new(
-        io::ErrorKind::PermissionDenied,
-        format!("{} is not a directory private to this user", path.display()),
-    ))
-}
-
-pub fn runtime_directory(name: &str) -> io::Result<PathBuf> {
-    // SAFETY: geteuid does not borrow any memory and cannot fail.
-    let uid = unsafe { libc::geteuid() };
-    let root = std::env::var_os("XDG_RUNTIME_DIR")
-        .map(PathBuf::from)
-        .filter(|path| path.is_absolute())
-        .or_else(|| runtime_root(uid).filter(|path| check_runtime_directory(path, uid).is_ok()));
-    let path = match root {
-        Some(root) => root.join(name),
-        None => Path::new("/tmp").join(format!("{name}-{uid}")),
-    };
-    DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(&path)?;
-    check_runtime_directory(&path, uid)?;
-    Ok(path)
 }

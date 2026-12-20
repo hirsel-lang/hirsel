@@ -4,20 +4,13 @@ use std::borrow::Cow;
 
 mod code;
 mod diagnostic;
-#[cfg(test)]
-mod schema;
 
 pub use code::RefusalCode;
-pub use diagnostic::{
-    Applicability, AvailableMember, BudgetAmount, Call, CauseLink, CauseLinkKind, Comparison,
-    ComparisonKind, ComparisonOrigin, ComparisonPath, ComparisonSide, Diagnostic, DiagnosticKind,
-    DiagnosticSeverity, Edit, ExplainRef, Fix, Introduced, OriginKind, RepairFact, SecondaryRole,
-    SecondarySpan, SiteRef, SourceSite, Span, Verified,
-};
+pub use diagnostic::{Diagnostic, DiagnosticKind};
 
-pub const SCHEMA_VERSION: u8 = 2;
+const SCHEMA_VERSION: u8 = 2;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ExitClass {
     Ok,
@@ -77,7 +70,7 @@ impl ExitClass {
         }
     }
 
-    pub const fn refusal_outcome_kind(self) -> &'static str {
+    const fn refusal_outcome_kind(self) -> &'static str {
         match self {
             Self::Ok => "Observed",
             Self::Blocked => "Blocked",
@@ -88,7 +81,7 @@ impl ExitClass {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ContractMode {
     Read,
@@ -104,11 +97,7 @@ pub enum Effect {
     #[default]
     None,
     Possible,
-    Partial,
     Committed,
-    Retired,
-    Retiring,
-    AwaitingStore,
 }
 
 impl Effect {
@@ -116,11 +105,7 @@ impl Effect {
         match self {
             Self::None => "none",
             Self::Possible => "possible",
-            Self::Partial => "partial",
             Self::Committed => "committed",
-            Self::Retired => "retired",
-            Self::Retiring => "retiring",
-            Self::AwaitingStore => "awaiting_store",
         }
     }
 }
@@ -129,8 +114,6 @@ impl Effect {
 pub struct Outcome {
     pub kind: String,
     pub effect: Effect,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub phase: Option<String>,
 }
 
 impl Outcome {
@@ -138,7 +121,6 @@ impl Outcome {
         Self {
             kind: kind.into(),
             effect,
-            phase: None,
         }
     }
 
@@ -147,25 +129,23 @@ impl Outcome {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Envelope<R = Value> {
     pub v: u8,
     pub command: Cow<'static, str>,
     pub contract: ContractMode,
     pub exit: i32,
     pub exit_class: ExitClass,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub target: Option<Value>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub operation: Option<Value>,
     pub outcome: Outcome,
     pub result: Option<R>,
     /// Empty on clean exit 0; contains at least one `Error` diagnostic on every non-zero exit.
-    #[serde(default)]
     pub diagnostics: Vec<Diagnostic>,
     /// `None` on exit 0; `Some(Refusal)` on every non-zero refusal. Never duplicates `diagnostics`.
     pub error: Option<Refusal>,
-    #[serde(default)]
     pub next: Vec<NextAction>,
 }
 
@@ -206,10 +186,7 @@ impl<R> Envelope<R> {
         mut diagnostics: Vec<Diagnostic>,
     ) {
         debug_assert!(exit != 0, "fail_with_exit called with exit 0");
-        if !diagnostics
-            .iter()
-            .any(|d| d.severity == DiagnosticSeverity::Error)
-        {
+        if diagnostics.is_empty() {
             diagnostics.insert(0, Diagnostic::from_refusal(&refusal));
         }
         self.exit = exit;
@@ -285,24 +262,20 @@ impl<R> Envelope<R> {
         if refusal.exit_class == ExitClass::Ok {
             refusal.exit_class = self.exit_class;
         }
-        if !self
-            .diagnostics
-            .iter()
-            .any(|d| d.severity == DiagnosticSeverity::Error)
-        {
+        if self.diagnostics.is_empty() {
             self.diagnostics
                 .insert(0, Diagnostic::from_refusal(refusal));
         }
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Refusal {
     pub code: RefusalCode,
     pub exit_class: ExitClass,
     pub message: String,
     pub retry: RetryPolicy,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub field: Option<String>,
 }
 
@@ -324,38 +297,7 @@ impl Refusal {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct StreamRefusal {
-    pub code: RefusalCode,
-    pub exit_class: ExitClass,
-    pub message: String,
-    pub retry: RetryPolicy,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub field: Option<String>,
-    /// Always non-empty with at least one `DiagnosticSeverity::Error` item.
-    pub diagnostics: Vec<Diagnostic>,
-}
-
-impl StreamRefusal {
-    pub fn from_parts(refusal: Refusal, mut diagnostics: Vec<Diagnostic>) -> Self {
-        if !diagnostics
-            .iter()
-            .any(|d| d.severity == DiagnosticSeverity::Error)
-        {
-            diagnostics.insert(0, Diagnostic::from_refusal(&refusal));
-        }
-        Self {
-            code: refusal.code,
-            exit_class: refusal.exit_class,
-            message: refusal.message,
-            retry: refusal.retry,
-            field: refusal.field,
-            diagnostics,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum RetryPolicy {
     None,
@@ -368,97 +310,50 @@ pub enum RetryPolicy {
 pub enum NextAction {
     Argv {
         argv: Vec<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(skip_serializing_if = "Option::is_none")]
         method: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        summary: Option<String>,
-    },
-    Fix {
-        argv: Vec<String>,
-        applicability: Applicability,
-    },
-    Explain {
-        rule: String,
-        argv: Vec<String>,
-    },
-    Edit {
-        fix: Fix,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(skip_serializing_if = "Option::is_none")]
         summary: Option<String>,
     },
     OpDecide {
         operation: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(skip_serializing_if = "Option::is_none")]
         plan_digest: Option<String>,
         argv: Vec<String>,
     },
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum StreamKind {
-    Snapshot,
-    Event,
-    Gap,
-    Refusal,
-    End,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Serialize)]
 pub struct StreamRecord {
-    pub v: u8,
-    pub kind: StreamKind,
-    pub subject: Value,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub operation: Option<Value>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cursor: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub observed_at: Option<String>,
-    pub payload: Value,
+    v: u8,
+    kind: &'static str,
+    subject: Value,
+    payload: Value,
 }
 
 impl StreamRecord {
-    pub fn new(kind: StreamKind, subject: Value, payload: Value) -> Self {
-        Self {
-            v: SCHEMA_VERSION,
-            kind,
-            subject,
-            operation: None,
-            cursor: None,
-            observed_at: None,
-            payload,
-        }
-    }
-
-    pub fn refusal(subject: Value, refusal: StreamRefusal) -> Self {
-        Self::new(
-            StreamKind::Refusal,
-            subject,
-            serde_json::to_value(refusal).expect("StreamRefusal serializes"),
-        )
-    }
-
     pub fn terminal<R: Serialize>(
         subject: Value,
         envelope: &mut Envelope<R>,
     ) -> impl Iterator<Item = Self> + use<R> {
         envelope.normalize();
-        let refusal = envelope.error.clone().map(|error| {
-            Self::refusal(
-                subject.clone(),
-                StreamRefusal::from_parts(error, envelope.diagnostics.clone()),
-            )
+        let refusal = envelope.error.as_ref().map(|error| {
+            let mut payload = serde_json::to_value(error).expect("Refusal serializes");
+            payload["diagnostics"] =
+                serde_json::to_value(&envelope.diagnostics).expect("diagnostics serialize");
+            Self {
+                v: SCHEMA_VERSION,
+                kind: "refusal",
+                subject: subject.clone(),
+                payload,
+            }
         });
-        refusal.into_iter().chain([Self::end(subject, envelope)])
-    }
-
-    pub fn end<R: Serialize>(subject: Value, envelope: &Envelope<R>) -> Self {
-        Self::new(
-            StreamKind::End,
+        refusal.into_iter().chain([Self {
+            v: SCHEMA_VERSION,
+            kind: "end",
             subject,
-            serde_json::to_value(envelope).expect("Envelope serializes"),
-        )
+            payload: serde_json::to_value(envelope).expect("Envelope serializes"),
+        }])
     }
 }
 

@@ -199,9 +199,7 @@ fn a_worker_s_end_is_classified_and_its_module_is_checked() {
     };
     let service = service(dir.path(), &copy, fits, 1, 0);
     let built = service.compile(&request(Target::X86_64Linux)).unwrap();
-    assert_eq!(built.bytes, bytes);
-    assert_eq!(built.digest, hirsel_mod::digest(&bytes));
-    assert_eq!(built.key, Module::parse(&bytes).unwrap().header.key());
+    assert_eq!(built, bytes);
     let other = service.compile(&request(Target::Aarch64Linux));
     assert!(matches!(other, Err(Refusal::Internal(_))));
     for name in ["../escape", "/escape", "a/../../escape", ""] {

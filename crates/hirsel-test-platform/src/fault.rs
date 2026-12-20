@@ -6,13 +6,17 @@ use std::process::Command;
 use std::time::Duration;
 
 pub mod disk;
-mod durability;
+mod fixture;
 #[path = "host/wire_fault.rs"]
 mod wire;
-pub use durability::{Barrier, Identity};
-mod fixture;
 pub use fixture::{FIXTURE_FLAG, Fixture};
 pub use wire::Wire;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Identity {
+    pub device: u64,
+    pub inode: u64,
+}
 
 const VERSION: [u8; 4] = *b"HFL1";
 pub const CONTROLLER_FLAG: &str = "--hirsel-fault-controller";
@@ -25,19 +29,15 @@ pub const INSTALL_REPLY_LIMIT: usize = 44;
 pub enum Point {
     InstallBeforeClaim = 1,
     InstallClosedBeforeReply = 2,
-    DevStateBeforeRename = 3,
     ExtractBefore = 4,
     ExtractAfter = 5,
     PublishBefore = 6,
     PublishAfter = 7,
     CommitBefore = 8,
     CommitAfter = 9,
-    PackageLock = 10,
     WireAccept = 11,
     WireOutcome = 12,
-    ResolverLookup = 13,
     RuntimeStartup = 14,
-    DevStageReply = 15,
 }
 
 impl Point {
@@ -45,19 +45,15 @@ impl Point {
         Ok(match tag {
             1 => Self::InstallBeforeClaim,
             2 => Self::InstallClosedBeforeReply,
-            3 => Self::DevStateBeforeRename,
             4 => Self::ExtractBefore,
             5 => Self::ExtractAfter,
             6 => Self::PublishBefore,
             7 => Self::PublishAfter,
             8 => Self::CommitBefore,
             9 => Self::CommitAfter,
-            10 => Self::PackageLock,
             11 => Self::WireAccept,
             12 => Self::WireOutcome,
-            13 => Self::ResolverLookup,
             14 => Self::RuntimeStartup,
-            15 => Self::DevStageReply,
             _ => return Err(invalid()),
         })
     }
@@ -65,10 +61,7 @@ impl Point {
     pub fn role(self) -> Role {
         match self {
             Self::InstallBeforeClaim | Self::InstallClosedBeforeReply => Role::Installer,
-            Self::DevStateBeforeRename | Self::DevStageReply => Role::Dev,
-            Self::PackageLock => Role::PackageLock,
             Self::WireAccept | Self::WireOutcome => Role::Wire,
-            Self::ResolverLookup => Role::Resolver,
             Self::RuntimeStartup => Role::Runtime,
             _ => Role::Distribution,
         }
@@ -81,9 +74,7 @@ pub enum Role {
     Dev = 1,
     Installer = 2,
     Distribution = 3,
-    PackageLock = 4,
     Wire = 5,
-    Resolver = 6,
     Runtime = 7,
 }
 
@@ -97,25 +88,16 @@ pub enum Action {
     CrossDevice = 5,
     Io = 6,
     Access = 7,
-    Observe = 8,
-    OmitFileSync = 9,
-    OmitDirectorySync = 10,
     SmallSendBuffer = 11,
     BrokenPipe = 12,
-    ResolveFixture = 13,
-    ResolverOffline = 14,
     StartFixture = 15,
-    /// Report the serving activation as the staged one.
-    StaleActivation = 16,
-    /// Report the serving release's Describe as the staged one.
-    ForeignRelease = 17,
 }
 
 impl Action {
     fn decode(point: Point, tag: u8) -> io::Result<Self> {
         use Point::*;
         Ok(match (point, tag) {
-            (InstallBeforeClaim | InstallClosedBeforeReply | DevStateBeforeRename, 1) => Self::Hold,
+            (InstallBeforeClaim | InstallClosedBeforeReply, 1) => Self::Hold,
             (InstallBeforeClaim | InstallClosedBeforeReply, 2) => Self::Exit,
             (
                 ExtractBefore | ExtractAfter | PublishBefore | PublishAfter | CommitBefore
@@ -126,32 +108,16 @@ impl Action {
             (ExtractBefore | PublishBefore | CommitBefore, 5) => Self::CrossDevice,
             (ExtractBefore | PublishBefore | CommitBefore, 6) => Self::Io,
             (ExtractBefore | PublishBefore | CommitBefore, 7) => Self::Access,
-            (PackageLock, 8) => Self::Observe,
-            (PackageLock, 9) => Self::OmitFileSync,
-            (PackageLock, 10) => Self::OmitDirectorySync,
             (WireAccept, 11) => Self::SmallSendBuffer,
             (WireOutcome, 12) => Self::BrokenPipe,
-            (ResolverLookup, 13) => Self::ResolveFixture,
-            (ResolverLookup, 14) => Self::ResolverOffline,
             (RuntimeStartup, 15) => Self::StartFixture,
-            (DevStageReply, 16) => Self::StaleActivation,
-            (DevStageReply, 17) => Self::ForeignRelease,
             _ => return Err(invalid()),
         })
     }
 
-    pub fn apply(self) -> io::Result<()> {
+    fn apply(self) -> io::Result<()> {
         let errno = match self {
-            Self::Hold
-            | Self::Observe
-            | Self::OmitFileSync
-            | Self::OmitDirectorySync
-            | Self::SmallSendBuffer
-            | Self::ResolveFixture
-            | Self::ResolverOffline
-            | Self::StartFixture
-            | Self::StaleActivation
-            | Self::ForeignRelease => {
+            Self::Hold | Self::SmallSendBuffer | Self::StartFixture => {
                 return Err(invalid());
             }
             Self::Exit => std::process::exit(121),
@@ -194,7 +160,7 @@ impl Plan {
         out.write_all(&bytes)
     }
 
-    pub fn receive(mut socket: &UnixStream) -> io::Result<Self> {
+    fn receive(mut socket: &UnixStream) -> io::Result<Self> {
         let mut bytes = [0; 16];
         socket.read_exact(&mut bytes)?;
         Self::decode(bytes)
@@ -225,11 +191,7 @@ impl Plan {
             return Err(invalid());
         }
         let point = Point::decode(point)?;
-        if matches!(
-            point,
-            Point::PackageLock | Point::WireAccept | Point::ResolverLookup | Point::RuntimeStartup
-        ) && occurrence != 1
-        {
+        if matches!(point, Point::WireAccept | Point::RuntimeStartup) && occurrence != 1 {
             return Err(invalid());
         }
         Ok(Self {
@@ -342,16 +304,6 @@ impl Armed {
         Ok(true)
     }
 
-    /// At the planned occurrence of `point`, wait for the controller to resume and
-    /// return the planned action for the subject to carry out.
-    pub fn pause(&mut self, point: Point) -> io::Result<Option<Action>> {
-        if !self.reached(point)? {
-            return Ok(None);
-        }
-        (&self.socket).read_exact(&mut [0])?;
-        Ok(Some(self.plan.action))
-    }
-
     pub fn hit(&mut self, point: Point) -> io::Result<()> {
         if !self.reached(point)? {
             return Ok(());
@@ -385,10 +337,6 @@ impl Armed {
         (&self.socket).write_all(&bytes[..18 + detail.len()])
     }
 
-    pub fn plan(&self) -> Plan {
-        self.plan
-    }
-
     pub fn install_pair(&self, scope: InstallScope) -> io::Result<(UnixStream, UnixStream)> {
         let (mut supervisor, installer) = UnixStream::pair()?;
         let wait = Some(std::time::Duration::from_secs(300));
@@ -396,52 +344,6 @@ impl Armed {
         supervisor.set_write_timeout(wait)?;
         scope.delegate(self.plan, &mut supervisor)?;
         Ok((supervisor, installer))
-    }
-
-    pub fn supervise_install(
-        &mut self,
-        mut socket: UnixStream,
-        scope: InstallScope,
-        matches_reply: impl Fn(&[u8]) -> io::Result<bool>,
-    ) -> io::Result<()> {
-        let mut hello = [0; 8];
-        socket.read_exact(&mut hello)?;
-        if u64::from_le_bytes(hello) != self.plan.invocation {
-            return Err(invalid());
-        }
-        let plan = self.plan;
-        let mut candidate = [0; INSTALL_REPLY_LIMIT];
-        while self.seen < plan.occurrence {
-            let mut prefix = [0; 2];
-            socket.read_exact(&mut prefix)?;
-            if prefix[0] != plan.point as u8 {
-                return Err(invalid());
-            }
-            let payload = candidate
-                .get_mut(..usize::from(prefix[1]))
-                .ok_or_else(invalid)?;
-            socket.read_exact(payload)?;
-            let matched = match plan.point {
-                Point::InstallBeforeClaim if payload.is_empty() => true,
-                Point::InstallClosedBeforeReply => matches_reply(payload)?,
-                _ => return Err(invalid()),
-            };
-            self.seen += u16::from(matched);
-            if self.seen == plan.occurrence {
-                (&self.socket).write_all(&[1, Role::Installer as u8])?;
-                plan.send(&self.socket)?;
-                (&self.socket).write_all(&scope.encode())?;
-                if plan.action == Action::Hold {
-                    // This peer remains in the dev supervisor. The stopped child
-                    // exits on EOF when the supervisor or the harness goes away.
-                    let _ = (&self.socket).read_exact(&mut [0]);
-                    return Ok(());
-                }
-                return socket.write_all(&[plan.action as u8]);
-            }
-            socket.write_all(&[0])?;
-        }
-        Err(invalid())
     }
 }
 
@@ -471,7 +373,7 @@ impl InstallScope {
         bytes
     }
 
-    pub fn receive(mut stream: &UnixStream) -> io::Result<Self> {
+    fn receive(mut stream: &UnixStream) -> io::Result<Self> {
         let mut image = [0; 32];
         stream.read_exact(&mut image)?;
         let hi = read_u64(stream)?;

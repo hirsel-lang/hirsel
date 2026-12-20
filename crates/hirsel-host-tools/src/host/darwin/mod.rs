@@ -13,20 +13,6 @@ use std::{
     process::Command,
 };
 
-pub(super) fn runtime_root(_uid: libc::uid_t) -> Option<PathBuf> {
-    let mut bytes = [0u8; libc::MAXPATHLEN as usize];
-    // SAFETY: confstr writes at most bytes.len() bytes into this buffer.
-    let length = unsafe {
-        libc::confstr(
-            libc::_CS_DARWIN_USER_TEMP_DIR,
-            bytes.as_mut_ptr().cast(),
-            bytes.len(),
-        )
-    };
-    let path = CStr::from_bytes_with_nul(bytes.get(..length)?).ok()?;
-    Some(PathBuf::from(OsStr::from_bytes(path.to_bytes()))).filter(|path| path.is_absolute())
-}
-
 pub const CGROUPS: bool = false;
 
 pub fn release_command(_file: &File, executable: &Path) -> Command {
@@ -49,7 +35,8 @@ pub(crate) fn guard_run_entry(command: &mut Command) {
     command.env("HIRSEL_HOST_PID", std::process::id().to_string());
 }
 
-pub fn errno_ptr() -> *mut libc::c_int {
+#[cfg(any(test, feature = "launch"))]
+pub(crate) fn errno_ptr() -> *mut libc::c_int {
     // SAFETY: libc returns this thread's errno cell.
     unsafe { libc::__error() }
 }

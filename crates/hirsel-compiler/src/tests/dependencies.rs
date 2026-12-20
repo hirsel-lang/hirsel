@@ -336,10 +336,18 @@ fn plan_dependencies_loads_std_from_kit_capture_and_dir_fallback() {
     use hirsel_config_schema::install_layout::{LIBEXEC, REGISTRATION};
     use std::os::unix::fs::PermissionsExt;
 
-    let std_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../core/std")
-        .canonicalize()
-        .unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let std_dir = temp.path().join("std");
+    fs::create_dir(&std_dir).unwrap();
+    fs::write(
+        std_dir.join("hirsel.hcfg"),
+        r#"pkg_v1.Package(name: "std", version: "1.0.0", charge: ChargeV1, sources: [("hex.hirsel", "hex")], dependencies: [])"#,
+    ).unwrap();
+    fs::write(
+        std_dir.join("hex.hirsel"),
+        b"pub fn encode(input: Bytes) -> String { \"hex\" }\n",
+    )
+    .unwrap();
     let std_capture = crate::os_worker::encode_std_dir(&std_dir).unwrap();
     assert!(!std_capture.is_empty());
 
@@ -364,7 +372,6 @@ fn plan_dependencies_loads_std_from_kit_capture_and_dir_fallback() {
 
     // Stage an installed kit layout with `bin/hirsel`, `libexec/hirsel/hirsel-os-worker`,
     // and `libexec/hirsel/toolchain/std@1.capture`.
-    let temp = tempfile::tempdir().unwrap();
     let kit = temp.path().join("kit");
     let bin_dir = kit.join("bin");
     let libexec = kit.join(LIBEXEC);
@@ -395,8 +402,7 @@ fn plan_dependencies_loads_std_from_kit_capture_and_dir_fallback() {
         &[("leaf.hirsel", &["leaf"], b"pub fn one() -> u64 { 1u64 }")],
     );
     let std_manifest = r#"pkg_v1.Package(name: "local/app", version: "1.0.0", min_hirsel: "0.6.0", charge: ChargeV1, sources: [("main.hirsel", "main")], dependencies: [("std", Toolchain(package: "std", major: 1, authority: []))])"#;
-    let std_main =
-        "pub fn main() -> Result[(), Exit] { let _ = std.hex.encode([1u8, 2u8])\nOk(()) }";
+    let std_main = "pub fn main() -> Result[(), Exit] { let encoded = std.hex.encode(string.as_bytes(\"ab\"))\nOk(()) }";
     let files = [
         ("hirsel.hcfg", std_manifest.as_bytes()),
         ("main.hirsel", std_main.as_bytes()),

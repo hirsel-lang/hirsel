@@ -65,7 +65,7 @@ impl Wire {
     }
 
     pub fn wants_outcomes(&self) -> bool {
-        let plan = self.armed.plan();
+        let plan = self.armed.plan;
         plan.point == Point::WireOutcome && self.outcomes < plan.occurrence
     }
 

@@ -1,5 +1,6 @@
 //! Supervision for pinned plans, compiler grants and pack host workers.
 
+#[cfg(test)]
 use hirsel_core_ids::ContentHash;
 use hirsel_core_layout::Target;
 use hirsel_mod::{Backend, Module};
@@ -115,13 +116,6 @@ pub struct Request<'a> {
     pub target: Target,
     pub backend: Backend,
     pub policy: u64,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct Built {
-    pub bytes: Vec<u8>,
-    pub digest: ContentHash,
-    pub key: ContentHash,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -302,7 +296,7 @@ impl Service {
     }
 
     #[cfg(test)]
-    fn compile(&self, request: &Request<'_>) -> Result<Built, Refusal> {
+    fn compile(&self, request: &Request<'_>) -> Result<Vec<u8>, Refusal> {
         self.compile_exports(request, &[])
     }
 
@@ -312,7 +306,7 @@ impl Service {
         &self,
         request: &Request<'_>,
         exports: &[ExportSelection],
-    ) -> Result<Built, Refusal> {
+    ) -> Result<Vec<u8>, Refusal> {
         let write_selections = |out: &mut dyn Write| -> std::io::Result<()> {
             for export in exports {
                 write_export_selection(&mut *out, export)?;
@@ -471,10 +465,6 @@ impl Service {
                 "the worker's module is for another request".into(),
             ));
         }
-        Ok(Built {
-            digest: hirsel_mod::digest(&bytes),
-            key: header.key(),
-            bytes,
-        })
+        Ok(bytes)
     }
 }

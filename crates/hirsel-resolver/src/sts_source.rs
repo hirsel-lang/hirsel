@@ -9,7 +9,7 @@ pub struct StsSource {
 }
 
 impl StsSource {
-    pub const HOST: &str = "sts.amazonaws.com";
+    const HOST: &str = "sts.amazonaws.com";
     pub const PORT: u16 = 443;
 
     pub fn needs_resolver(&self) -> bool {

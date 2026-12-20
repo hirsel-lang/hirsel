@@ -1,514 +1,57 @@
 use super::{Refusal, RefusalCode};
-use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde::Serialize;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum DiagnosticSeverity {
-    Error,
-    Warning,
-    Note,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DiagnosticKind {
     Refusal,
-    Gap,
     Resource,
     Runtime,
     Authority,
     Input,
     Transport,
-    Internal,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ExplainRef {
-    pub command: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub shape: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub spec_url: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub statement: Option<String>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct Span {
-    pub start: u32,
-    pub end: u32,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SourceSite {
-    pub module: String,
-    pub span: Span,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub line: Option<usize>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub column: Option<usize>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub end_line: Option<usize>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub end_column: Option<usize>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub line_text: Option<String>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum SecondaryRole {
-    DeclaredHere,
-    ConflictsHere,
-    MovedHere,
-    ViewedHere,
-    LentMutHere,
-    ReservedHere,
-    OpenedHere,
-    DerivedHere,
-    AuthorityHop,
-    ManifestEntry,
-    BudgetKnob,
-    RelatedValue,
-    RelatedField,
-    RelatedKey,
-    OmittedField,
-    DeclaredDefault,
-    SchemaRule,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SecondarySpan {
-    pub site: SourceSite,
-    pub role: SecondaryRole,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub label: Option<String>,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct CauseLink {
-    pub kind: CauseLinkKind,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub code: Option<RefusalCode>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub rule: Option<String>,
-    pub message: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub site: Option<SourceSite>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub data: Option<Value>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CauseLinkKind {
-    Overflow,
-    Bounds,
-    Division,
-    Unwrap,
-    Fail,
-    Cancelled,
-    Capacity,
-    OutOfTime,
-    Stack,
-    AuthorityHop,
-    DependencyCheck,
-    StartupGrant,
-    RunStop,
-    InstallRefusal,
-    HostError,
-    ValidatorFault,
-}
-
-/// A budget amount. Values wider than a JSON u64 keep their exact decimal bytes.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(untagged)]
-pub enum BudgetAmount {
-    Number(u64),
-    Decimal(String),
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum RepairFact {
-    MissingCapability {
-        capability: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        param_name: Option<String>,
-    },
-    UntypedNumericLiteral {
-        flavor: String,
-        expected_types: Vec<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        suffix_at: Option<u32>,
-    },
-    UnwritablePlace {
-        place: String,
-        reason: String,
-    },
-    MovedPlace {
-        place: String,
-    },
-    UnparenthesizedSubject {
-        span: Span,
-    },
-    MissingMutArg {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        place: Option<String>,
-    },
-    MutInPattern {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        place: Option<String>,
-    },
-    DeclaredDefinition {
-        def_path: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        signature: Option<String>,
-    },
-    MethodAsFunction {
-        names: Vec<String>,
-        receiver: Span,
-        callee_end: u32,
-        call: Span,
-        arity: usize,
-    },
-    OpaqueMember {
-        receiver_type: String,
-        member: String,
-        is_method: bool,
-    },
-    MissingPattern {
-        pattern: String,
-        close: Span,
-    },
-    UnresolvedName {
-        written: String,
-    },
-    WidenOperand {
-        operand: Span,
-    },
-    MissingArguments {
-        parameters: Vec<String>,
-    },
-    ClosureParameterTypes,
-    MissingGrant {
-        capability: String,
-        param_name: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        manifest_key: Option<String>,
-    },
-    AuthorityExceedsCeiling {
-        package: String,
-        denied: Vec<String>,
-        granted: Vec<String>,
-        allow_values: Vec<String>,
-    },
-    BudgetExceeded {
-        knob: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        amount: Option<BudgetAmount>,
-        limit: u64,
-        unit: String,
-    },
-    UnknownConfigField {
-        field: String,
-        suggestions: Vec<String>,
-        legal_fields: Vec<String>,
-    },
-    NeedsConsentFlag {
-        flag: String,
-        values: Vec<String>,
-    },
-    UnknownCommand {
-        written: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        suggestion: Option<String>,
-    },
-    RefusedFlag {
-        flag: String,
-        replacement: String,
-    },
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Applicability {
-    Safe,
-    Maybe,
-    Placeholder,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Edit {
-    pub module: String,
-    pub span: Span,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub line: Option<usize>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub column: Option<usize>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub end_line: Option<usize>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub end_column: Option<usize>,
-    pub old: String,
-    pub text: String,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Fix {
-    pub applicability: Applicability,
-    pub edits: Vec<Edit>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub signature: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub verified: Option<Verified>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Verified {
-    pub answered: bool,
-    pub introduced: Vec<Introduced>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Introduced {
-    pub rule: Option<String>,
-    pub message: String,
-    pub module: Option<String>,
-    pub span: Option<Span>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AvailableMember {
-    pub name: String,
-    pub signature: String,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum SiteRef {
-    Primary(bool),
-    Secondary(usize),
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ComparisonKind {
-    Arity,
-    ParameterMode,
-    Effect,
-    CallableKind,
-    Type,
-    RepeatedParameter,
-    Bound,
-    Unresolved,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Call {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub definition: Option<String>,
-    pub site: SiteRef,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ordinal: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub formal: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub producer: Option<String>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum ComparisonPath {
-    Parameter { index: u32 },
-    Result,
-    Argument { name: String, index: u32 },
-    TupleField { index: u32 },
-    ArrayElement,
-    View,
-    Anchor,
-    Anchored,
-    Ownership,
-    Effect,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ComparisonSide {
-    pub value: String,
-    pub path: Vec<ComparisonPath>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub site: Option<SiteRef>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum OriginKind {
-    ExplicitTypeArgument,
-    ExpectedResult,
-    DeclaredParameter,
-    Argument,
-    WithinArgument,
-    Unknown,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ComparisonOrigin {
-    pub kind: OriginKind,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub definition: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub call: Option<SiteRef>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub formal: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub other: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub site: Option<SiteRef>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Comparison {
-    pub kind: ComparisonKind,
-    pub call: Call,
-    pub provided: ComparisonSide,
-    pub expected: ComparisonSide,
-    pub origin: ComparisonOrigin,
-    pub partial: bool,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Diagnostic {
-    pub severity: DiagnosticSeverity,
-    pub kind: DiagnosticKind,
+    severity: &'static str,
+    kind: DiagnosticKind,
     pub code: RefusalCode,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub rule: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub explain: Option<ExplainRef>,
     pub message: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub primary: Option<SourceSite>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub secondary: Vec<SecondarySpan>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub comparison: Option<Box<Comparison>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub declared: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub required: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub repair: Option<RepairFact>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub fixes: Vec<Fix>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub cause_chain: Vec<CauseLink>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub available_members: Vec<AvailableMember>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub missing_patterns: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub field: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub rendered: Option<String>,
 }
 
 impl Diagnostic {
-    pub fn new(
-        severity: DiagnosticSeverity,
-        kind: DiagnosticKind,
-        code: RefusalCode,
-        message: impl Into<String>,
-    ) -> Self {
+    pub fn error(kind: DiagnosticKind, code: RefusalCode, message: impl Into<String>) -> Self {
         Self {
-            severity,
+            severity: "error",
             kind,
             code,
-            rule: None,
-            explain: None,
             message: message.into(),
-            primary: None,
-            secondary: Vec::new(),
-            comparison: None,
-            declared: None,
-            required: None,
-            repair: None,
-            fixes: Vec::new(),
-            cause_chain: Vec::new(),
-            available_members: Vec::new(),
-            missing_patterns: Vec::new(),
             field: None,
-            rendered: None,
         }
-    }
-
-    pub fn error(kind: DiagnosticKind, code: RefusalCode, message: impl Into<String>) -> Self {
-        Self::new(DiagnosticSeverity::Error, kind, code, message)
-    }
-
-    #[cfg(test)]
-    pub fn warning(kind: DiagnosticKind, code: RefusalCode, message: impl Into<String>) -> Self {
-        Self::new(DiagnosticSeverity::Warning, kind, code, message)
     }
 
     pub fn from_refusal(refusal: &Refusal) -> Self {
         let kind = match refusal.code {
-            RefusalCode::CheckRefused
-            | RefusalCode::BuildRefused
-            | RefusalCode::SchemaRefused
-            | RefusalCode::ReferenceRefused
-            | RefusalCode::NewStore
-            | RefusalCode::NotAPlace
-            | RefusalCode::PackageCheckFailed
-            | RefusalCode::DataInvalid
-            | RefusalCode::DataIncomplete => DiagnosticKind::Refusal,
-            RefusalCode::CompilerGap => DiagnosticKind::Gap,
-            RefusalCode::CompilerResourceRefused
-            | RefusalCode::FrameTooLarge
+            RefusalCode::FrameTooLarge
             | RefusalCode::Full
             | RefusalCode::Exhausted
-            | RefusalCode::NoSpace
-            | RefusalCode::RegistryTooLarge
-            | RefusalCode::RegistryQuota => DiagnosticKind::Resource,
-            RefusalCode::TestFailed
-            | RefusalCode::GuestFailed
-            | RefusalCode::LaunchFailed
-            | RefusalCode::ExecutionFailed
-            | RefusalCode::RuntimeFailure
-            | RefusalCode::RunStop
-            | RefusalCode::NotStarted
-            | RefusalCode::Nondeterministic
-            | RefusalCode::TimedOut
-            | RefusalCode::UnobservedLaws => DiagnosticKind::Runtime,
-            RefusalCode::GrantMissing
-            | RefusalCode::AuthorityDenied
-            | RefusalCode::AuditFindings
-            | RefusalCode::NeedsAllow
-            | RefusalCode::NeedsYes
-            | RefusalCode::NeedsFlag
-            | RefusalCode::TrustedAuthorRequired
-            | RefusalCode::DecisionInputRequired
+            | RefusalCode::NoSpace => DiagnosticKind::Resource,
+            RefusalCode::GuestFailed | RefusalCode::ExecutionFailed => DiagnosticKind::Runtime,
+            RefusalCode::NeedsFlag
             | RefusalCode::Denied
-            | RefusalCode::RegistryAuthority
-            | RefusalCode::RegistryRole
-            | RefusalCode::RegistryDenied
             | RefusalCode::RegistryTrust
             | RefusalCode::LifecycleDenied => DiagnosticKind::Authority,
             RefusalCode::Unavailable
-            | RefusalCode::Network
             | RefusalCode::ObjectStoreUnavailable
             | RefusalCode::Busy
             | RefusalCode::Held
             | RefusalCode::Interrupted
             | RefusalCode::Deadline
-            | RefusalCode::CursorGap
             | RefusalCode::Filesystem
-            | RefusalCode::PinUnavailable
-            | RefusalCode::DataSchemaUnavailable
-            | RefusalCode::RegistryBusy
-            | RefusalCode::RegistryRateLimited
-            | RefusalCode::RegistryForgeUnavailable => DiagnosticKind::Transport,
-            RefusalCode::Internal => DiagnosticKind::Internal,
+            | RefusalCode::RegistryBusy => DiagnosticKind::Transport,
             _ => DiagnosticKind::Input,
         };
         let mut diag = Self::error(kind, refusal.code, refusal.message.clone());

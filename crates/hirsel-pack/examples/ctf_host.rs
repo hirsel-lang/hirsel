@@ -176,7 +176,7 @@ impl Host {
             backend: self.backend,
             policy: 0,
         };
-        Ok(self.service.compile_exports(&request, &exports)?.bytes)
+        self.service.compile_exports(&request, &exports)
     }
 
     fn trusted(&self, dir: &str, module: &str, exports: &[&str]) -> (Vec<u8>, ContentHash) {
