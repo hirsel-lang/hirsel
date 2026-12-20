@@ -71,6 +71,26 @@ def ask(binary, command, directory, data):
     return json.loads(result.stdout)
 
 
+def check_release_tag(tag):
+    return query('check-tag', directory=ROOT, tag=tag)
+
+
+def distribution_floor(repository, commit):
+    git = ['git', '-C', repository]
+    names = subprocess.check_output([*git, 'ls-tree', '-r', '-z', '--name-only', commit, '--',
+                                     'docs/spec/package-minimum-base', 'compiler/hirsel-read-source/content.hirsel',
+                                     'core/vendor'])
+    with tempfile.TemporaryDirectory() as work:
+        for name in names.decode().split('\0')[:-1]:
+            if Path(name).is_absolute() or '..' in Path(name).parts:
+                raise ValueError(f'invalid release input path: {name}')
+            dest = Path(work) / name
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            with dest.open('xb') as stream:
+                subprocess.run([*git, 'show', f'{commit}:{name}'], stdout=stream, check=True)
+        return tuple(map(int, query('floor', directory=work).split('.')))
+
+
 def release_product():
     data = product(DIST / 'product.hdata', compiler())
     contract = read(ROOT / 'tools/sdk-dist/host-inventory-v1.hdata', 'product_v1.HostInventoryV1', compiler())

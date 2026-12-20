@@ -11,9 +11,9 @@ import subprocess
 from tempfile import NamedTemporaryFile
 import time
 
-from hdata import verify
+from hdata import distribution_floor, verify
 from release_record import check, rolling_instant, tag_class
-from release_version import RELEASE_TAG, distribution_floor
+from release_decision import RELEASE_TAG
 
 MAIN = "refs/hirsel-release/main"
 COMMIT = re.compile(r"[0-9a-f]{40}")

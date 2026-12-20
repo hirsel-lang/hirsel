@@ -6,7 +6,10 @@ import re
 import sys
 import time
 
-from release_version import CORE, RELEASE_TAG
+NUMBER = r'(?:0|[1-9][0-9]*)'
+CORE = rf'{NUMBER}\.{NUMBER}\.{NUMBER}'
+IDENTIFIERS = r'[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*'
+RELEASE_TAG = re.compile(rf'v({CORE})(?:-({IDENTIFIERS}))?(?:\+{IDENTIFIERS})?')
 
 ROWS = ("focused", "safety", "integration", "migrations", "performance", "independent")
 
