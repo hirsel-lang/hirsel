@@ -122,12 +122,12 @@ contains those veneers and the four bare Hirsel objects. The cross-link
 checks the complete export list, resolves the scoped HKDF program and
 checks both images for libSystem-only imports. Execution requires macOS.
 
-## TLS and signature verification on Direct
+## TLS, signature verification and terminal queries on Direct
 
 Call `hirsel_core_host_io(ctx, op, handle, operand, mode, site)`. Op 220
 takes a Net handle. Op 224 ignores the handle. Op 232 requires handle zero.
-Each operand below is an
-array of u64 words. A star denotes a borrowed Direct buffer descriptor
+Op 233 takes a stream id or zero for live output and requires a zero
+operand. Other operands are arrays of u64 words. A star denotes a borrowed Direct buffer descriptor
 (data, length, capacity). Lists of strings or bytes contain descriptor
 pointers. TLS keys are borrowed Secret designations.
 
@@ -140,6 +140,15 @@ pointers. TLS keys are borrowed Secret designations.
 | 224 | 2 | alpn_offers | hello, out* | out* | offer count |
 | 224 | 3 | accept | hello, chain*, key, alpn*, until, clock, deadline, profile, receipt-out | TLS socket | selection |
 | 232 | 0 | mldsa65.verify | key*, msg*, sig* | 1 valid, 0 invalid | 0 |
+| 233 | 8 / 9 | stdout / stderr terminal query | 0 | terminal word | 0 |
+
+The global ELF function `hirsel_core_terminal_query` marks support for
+op 233. A nonterminal returns zero. A terminal returns
+`(1 << 32) | (rows << 16) | cols`, keeping bit 32 even without a size.
+Live queries use the selected output descriptor. Provided streams retain
+their terminal word after the serving port closes. Queries allocate
+nothing and neither enqueue nor consume requests. A mismatched stream id
+or kind, unsupported mode or nonzero operand returns error 1.
 
 The global ELF function `hirsel_core_mldsa65_verify` marks support for
 op 232. It verifies with an empty context, a 1952-byte public key and a
