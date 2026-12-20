@@ -25,7 +25,8 @@ case $step in
         cp ../../runtime/hirsel-rt-tls/pq/keccak{,_api}.hirsel .build/vectors/
         ;;
     system)
-        names=(rt-build nm objcopy ar cc hirsel)
+        names=(rt-build nm objcopy ar cc hirsel archive)
+        if [[ ${3:-} == stage ]]; then names+=(ln host-cli install); fi
         case $platform in
             linux-x86_64)
                 out=$PWD/.build
@@ -41,7 +42,7 @@ case $step in
                 # The packed launcher owns these providers and their lifetime rules.
                 sed -i -E 's/\bhirsel_core_(host_connect|host_connect_unix|host_listen|host_op|host_udp_bind|host_udp_send|os_run|secret_drop|secret_hmac_sha256|secret_share|secret_verify_hmac_sha256|secret_wrap|socket_drop)\b/hpr_tape_\1/g; s/pub fn hpr_tape_/fn hpr_tape_/' .build/runtime/hirsel-core-rt/bare/*.hirsel
                 ;;
-            linux-arm64) out=$PWD/.build/arm64; compiler=aarch64-linux-gnu-gcc; section=aarch64-linux-gnu-objcopy; names+=(section) ;;
+            linux-arm64) out=$PWD/.build/arm64; compiler=aarch64-linux-gnu-gcc; section=aarch64-linux-gnu-objcopy; names+=(section ld clang) ;;
             darwin-arm64) out=$PWD/.build/darwin; suffix=-21; compiler=clang-21 ;;
             *) exit 2 ;;
         esac
@@ -65,6 +66,9 @@ echo 'pkg_v1.Workspace(members:["driver","tooling","projection","distribution"])
         case $name in
             rt-build) binary=$tool ;;
             nm|objcopy) binary=llvm-$name$suffix ;;
+            archive) binary=llvm-ar$suffix ;;
+            ld) if [[ $platform == linux-arm64 ]]; then binary=aarch64-linux-gnu-ld; else binary=ld; fi ;;
+            host-cli) binary=${HIRSEL:-$HOME/.hirsel/bin/hirsel} ;;
             cc) binary=$compiler ;;
             section) binary=$section ;;
             cross) binary=aarch64-linux-gnu-gcc ;;
@@ -108,12 +112,4 @@ if [[ $step != system ]]; then exit 0; fi
     done
     "$tool" --runtime-build --emit=obj --target="$platform" "${inputs[@]}" services.hirsel operator/*.hirsel >"$out/core.o"
 )
-if [[ $platform != linux-x86_64 ]]; then exit 0; fi
-for op in os_run_with_sources os_run_without_digest os_run_with_units os_run_foreign_with_sources os_directory_ops host_op host_io hostfile_drop host_stat host_rename host_rename_dir env_get; do
-    echo "hirsel_core_$op hpr_core_$op"
-done >.build/host.names
-objcopy --redefine-syms=.build/host.names .build/core.o
-cc -c native/init.S -o .build/init.o
-ld -r .build/{core,system,init,pools,loader/registry}.o -o .build/packed-core.o
-ar rcsD .build/ordinary.a.new .build/{packed-core,kernel,entry.c.pic}.o
-mv .build/ordinary.a{.new,}
+(cd "$out" && ./native-build "--hirsel-exec=$(<profiles)" ordinary "$platform" "$OLDPWD" "$HOME")

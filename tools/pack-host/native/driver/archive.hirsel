@@ -1,0 +1,325 @@
+fn triple(target: String) -> String {
+    match target {
+        "linux-x86_64" => "x86_64-unknown-linux-gnu",
+        "linux-arm64" => "aarch64-unknown-linux-gnu",
+        _ => "aarch64-apple-darwin",
+    }
+}
+
+fn host_symbols(darwin: bool) -> String {
+    let prefix = if darwin {
+        "_"
+    } else {
+        ""
+    }
+    let mut text = ""
+    for op in [
+        "os_run_with_sources",
+        "os_run_without_digest",
+        "os_run_with_units",
+        "os_run_foreign_with_sources",
+        "os_directory_ops",
+        "host_op",
+        "host_io",
+        "hostfile_drop",
+        "host_stat",
+        "host_rename",
+        "host_rename_dir",
+        "env_get",
+    ] {
+        string.push(mut text, "\(prefix)hirsel_core_\(op) \(prefix)hpr_core_\(op)\n")
+    }
+    take text
+}
+
+// Always start with an empty archive. Reusing an old file would retain
+// removed members and could pin a provider from a different build.
+fn archive(b: Build, name: String, objects: List[String]) -> Result[(), String] waits {
+    let dest = std.dir.narrow(b.root, b.out) ?=> |_| "cannot open \(b.out)"
+    tool.scratch.with_dir(
+        dest,
+        "archive-",
+        scoped fn(tmp: Dir, stage: String) -> Result[(), String] waits {
+            let mut words: List[String] = ["rcsD", "\(b.out)/\(stage)/\(name)"]
+            for part in objects {
+                list.push(mut words, "\(b.out)/\(part).o")
+            }
+            let _ = run(b, "archive", words)?
+            publish(tmp, dest, name)
+        },
+    )
+}
+
+fn publish(from: Dir, dest: Dir, name: String) -> Result[(), String] waits {
+    let expected = artifact(from, name)?
+    let mut file = host.open(from, name, Read) ?=> |_| "cannot reopen \(name)"
+    dist.archive.publish_verified(dest, name, expected, mut file, dist.archive.read_file_chunk)
+        ?=> |_| "cannot publish \(name)"
+    Ok(())
+}
+
+fn darwin_imports(b: Build) -> Result[(), String] waits {
+    let mut names = ""
+    let mut asm = ""
+    for op in [
+        "fchmodat",
+        "fsync",
+        "getegid",
+        "getpagesize",
+        "mkstemp",
+        "ntp_gettime",
+        "recvfrom",
+        "setitimer",
+        "sigprocmask",
+    ] {
+        string.push(mut names, "_\(op) _hirsel_core_darwin_\(op)\n")
+        string.push(
+            mut asm, ".globl _hirsel_core_darwin_\(op)\n_hirsel_core_darwin_\(op): b _\(op)\n",
+        )
+    }
+    string.push(
+        mut asm,
+        ".section __DATA,__mod_init_func,mod_init_funcs\n.p2align 3\n.quad _hirsel_core_pack_loader\n",
+    )
+    write(b.root, "\(b.out)/system.names", names)?
+    write(b.root, "\(b.out)/libSystem.s", asm)?
+    let _ = run(
+        b,
+        "cc",
+        [
+            "--target=arm64-apple-macos11",
+            "-fno-autolink",
+            "-c", "\(b.out)/libSystem.s",
+            "-o", "\(b.out)/libSystem.o",
+        ],
+    )?
+    Ok(())
+}
+
+fn ordinary(b: Build) -> Result[(), String] waits {
+    let out = clone(b.out)
+    write(b.root, "\(out)/host.names", host_symbols(b.darwin))?
+    let _ = run(b, "objcopy", ["--redefine-syms=\(out)/host.names", "\(out)/core.o"])?
+    if b.darwin {
+        darwin_imports(b)?
+        return archive(
+            b,
+            "ordinary.a",
+            ["core", "system", "libSystem", "pools", "kernel", "entry.c.pic"],
+        )
+    }
+    let mut registry = "\(out)/loader/registry.o"
+    if b.target == "linux-arm64" {
+        registry = "\(out)/registry.o"
+        let _ = run(b, "cc", ["-fPIC", "-c", "\(out)/registry.s", "-o", clone(registry)])?
+    }
+    let _ = run(b, "cc", ["-c", "native/init.S", "-o", "\(out)/init.o"])?
+    let _ = run(
+        b,
+        "ld",
+        [
+            "-r", "\(out)/core.o", "\(out)/system.o", "\(out)/init.o", "\(out)/pools.o",
+            take registry,
+            "-o", "\(out)/packed-core.o",
+        ],
+    )?
+    archive(b, "ordinary.a", ["packed-core", "kernel", "entry.c.pic"])
+}
+
+fn add_flags(mut words: List[String], flags: List[String]) {
+    for flag in flags {
+        list.push(mut words, clone(flag))
+    }
+}
+
+fn runtime_archive(b: Build, headers: String) -> Result[(), String] waits {
+    object(b, true)?
+    let arm = b.target == "linux-arm64"
+    let cc = if arm {
+        "clang"
+    } else {
+        "cc"
+    }
+    let mut flags: List[
+        String,
+    ] = [
+        "-U_FORTIFY_SOURCE",
+        "-D_FORTIFY_SOURCE=0",
+        "-O2",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        "-fno-ident",
+        "-I.build",
+        "-I.build/pack-runtime",
+    ]
+    if b.darwin {
+        add_flags(
+            mut flags,
+            [
+                "--target=arm64-apple-macos11",
+                "-isystem",
+                clone(headers),
+                "-fno-autolink",
+                "-Wno-unterminated-string-initialization",
+                "-I.build/include",
+            ],
+        )
+    } else {
+        add_flags(mut flags, ["-std=c11", "-fPIC", "-Dhpr_spawn=hpr_spawn_on_parent"])
+        if arm {
+            add_flags(mut flags, ["--target=aarch64-linux-gnu", "-mno-outline-atomics"])
+        }
+    }
+    for name in ["pack_spawn", "pack_cgroup", "pack_exec"] {
+        let mut words = clone(flags)
+        add_flags(mut words, ["-c", ".build/pack-runtime/\(name).c", "-o", "\(b.out)/\(name).o"])
+        let _ = run(b, cc, words)?
+    }
+    archive(b, "runtime-\(triple(b.target)).a", ["pack_spawn", "pack_cgroup", "pack_exec", "pack"])
+}
+
+fn pinned(text: String, name: String, digest: String) -> Result[String, String] {
+    let marker = "file: \"\(name)\","
+    let Some((head, rest)) = string.split_once(text, marker) else {
+        return Error("missing archive \(name)")
+    }
+    let Some((spaces, value)) = string.split_once(rest, "sha256: \"") else {
+        return Error("missing digest")
+    }
+    let Some((old, tail)) = string.split_once(value, "\"") else {
+        return Error("unterminated digest")
+    }
+    tool.verdict.expect(
+        string.trim(spaces) == "" && !string.contains(tail, marker), "ambiguous archive \(name)",
+    )?
+    let raw = std.hex.decode_string(old) ?=> |_| "bad digest"
+    tool.verdict.expect(list.len(raw) == 32, "wrong digest size")?
+    Ok("\(head)\(marker)\(spaces)sha256: \"\(digest)\"\(tail)")
+}
+
+fn pin_archive(
+    b: Build,
+    workspace: Dir,
+    path: String,
+    pkg: String,
+    name: String,
+) -> Result[(), String] waits {
+    let dest = std.dir.narrow(workspace, pkg) ?=> |_| "missing \(pkg)"
+    if pkg == "pack-runtime" {
+        let from = std.dir.narrow(b.root, b.out) ?=> |_| "missing archive directory"
+        publish(from, dest, name)?
+    }
+    if b.darwin {
+        let _ = run(
+            b,
+            "objcopy",
+            ["--redefine-syms=\(b.out)/system.names", "\(path)\(pkg)/\(name)"],
+        )?
+    }
+    let digest = std.sha256.hex_of(artifact(dest, name)?.sha256)
+    let text = pinned(read(dest, "hirsel.hcfg")?, name, digest)?
+    std.file.replace(dest, "hirsel.hcfg", string.as_bytes(text)) ?=> |_| "cannot pin \(name)"
+    Ok(())
+}
+
+fn link_host(b: Build, workspace: Dir, path: String) -> Result[(), String] waits {
+    let target = triple(b.target)
+    pin_archive(b, workspace, path, "pack-runtime", "runtime-\(target).a")?
+    if b.darwin {
+        pin_archive(b, workspace, path, "pack-ops", "pack-\(target).a")?
+    } else {
+        let library = string.lossy_utf8(run(b, "cc", ["-print-file-name=libgcc_eh.a"])?)
+        tool.verdict.expect(string.starts_with(library, "/"), "cannot locate static libgcc")?
+        let dir = "\(b.out)/static"
+        std.dir.create_dir_all(b.root, dir) ?=> |_| "cannot create \(dir)"
+        let _ = run(b, "ln", ["-sfn", clone(string.trim(library)), "\(dir)/libgcc_s.a"])?
+    }
+    // Clang reads the adjacent config even when the host CLI changes directory.
+    let config = if b.darwin {
+        "--target=arm64-apple-macos11 -fuse-ld=/usr/bin/ld64.lld-21 -nostdlib -Wl,-dead_strip_dylibs -F<CFGDIR> -L<CFGDIR> $-lSystem\n"
+    } else {
+        "--target=\(target) -L<CFGDIR>/static -static -no-pie\n"
+    }
+    write(b.root, "\(b.out)/clang.cfg", config)?
+    let output = if b.darwin {
+        "pack-host"
+    } else {
+        "pack-host-static"
+    }
+    let out = "\(b.base)/\(b.out)"
+    let _ = run(
+        b,
+        "host-cli",
+        [
+            "build", "\(path)host",
+            "--frozen",
+            "--target",
+            take target,
+            "--backend",
+            "cranelift",
+            "--runtime", "\(out)/ordinary.a",
+            "--cc", "\(out)/clang",
+            "-o", "\(out)/\(output)",
+        ],
+    )?
+    Ok(())
+}
+
+fn package_host(b: Build, headers: String) -> Result[(), String] waits {
+    runtime_archive(b, headers)?
+    if b.target == "linux-x86_64" {
+        return link_host(b, b.root, "")
+    }
+    let out = std.dir.narrow(b.root, b.out) ?=> |_| "missing build output"
+    tool.scratch.with_dir(
+        out,
+        "workspace-",
+        scoped fn(tmp: Dir, name: String) -> Result[(), String] waits {
+            let mut buf: Bytes = list.with_capacity(65536)
+            let limits = std.dir.CopyLimits(entries: 65536, bytes: 536870912)
+            for pkg in [
+                "host",
+                "mod",
+                "pack-ops",
+                "pack-runtime",
+                "evaluator",
+                "source",
+                "unicode",
+            ] {
+                let from = std.dir.narrow(b.root, pkg) ?=> |_| "missing \(pkg)"
+                let dest = std.dir.create_dir_all(tmp, pkg) ?=> |_| "cannot create \(pkg)"
+                let _ = std.dir.copy_tree(from, dest, limits, mut buf) ?=> |_| "cannot stage \(pkg)"
+            }
+            for file in ["hirsel.hcfg", "hirsel.lock"] {
+                write(tmp, file, read(b.root, file)?)?
+            }
+            link_host(b, tmp, "\(b.out)/\(name)/")
+        },
+    )
+}
+
+fn worker(b: Build, dir: String) -> Result[(), String] waits {
+    let mut packages: List[doc.hcfg.Value] = []
+    for name in [
+        "packed-place",
+        "code-admission",
+        "compiler",
+        "source",
+        "unicode-text",
+        "guest-eval",
+        "registry-check",
+        "read-source",
+    ] {
+        list.push(mut packages, Str("hirsel-\(name)"))
+    }
+    let text = doc.hcfg.canonical(Record("pkg_v1.Workspace", [("members", Seq(take packages))]))?
+    write(b.root, "\(dir)/hirsel.hcfg", text)?
+    let _ = capture(b, command("hirsel", dir, ["lock", "--offline"]))?
+    let _ = capture(
+        b,
+        command("hirsel", dir, ["build", "hirsel-packed-place", "--frozen", "-o", "packed-place"]),
+    )?
+    let _ = run(b, "install", ["-m", "500", "\(dir)/packed-place", ".build/packed-place"])?
+    Ok(())
+}
