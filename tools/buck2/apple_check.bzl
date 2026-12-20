@@ -1,7 +1,7 @@
 """Offline Cargo metadata checks using the released Apple standard libraries."""
 
 load("//tools/buck2:platforms.bzl", "special_budget")
-load("//tools/buck2:rust_rules.bzl", "GENERATED_MAPPED_SRCS")
+load("//tools/buck2:rust_rules.bzl", "DISTRIBUTION_READER")
 
 def _registry(ctx):
     out = ctx.actions.declare_output("vendor", dir = True)
@@ -66,8 +66,8 @@ _SCHEMA_GENERATOR = ".buck2/hirsel-config-export/schema-generator"
 def apple_metadata_checks(targets):
     cargo_sealed_fixtures(
         name = "cargo-sealed-fixtures",
-        mapped_srcs = GENERATED_MAPPED_SRCS | {
-            "crates/hirsel-distribution/libhirsel_distribution.a": "//:hirsel-distribution-reader-x86_64",
+        mapped_srcs = {
+            "crates/hirsel-distribution/libhirsel_distribution.a": DISTRIBUTION_READER.format("x86_64"),
             "crates/hirsel-core-rt/libhirsel_data_decode_component.a": "//:hirsel-data-decode-component[x86_64]",
         },
         visibility = ["PUBLIC"],
@@ -91,6 +91,7 @@ def apple_metadata_checks(targets):
         "tools/sdk-bindings/client/tests/board/describe.hex",
         "tools/sdk-bindings/client/tests/local-reads.json",
         "tools/reviewed-corpus/**",
+        "tools/distribution/fixtures/**",
         "tools/sdk-dist/host-inventory-v1.hcfg",
         "tools/native-toolchain/system-libraries.json",
         "tools/native-toolchain/darwin/*.symbols",
@@ -118,7 +119,7 @@ def apple_metadata_checks(targets):
             check_args = args,
             srcs = sources,
             # hirsel-config-schema/build.rs runs the prepared schema generator.
-            mapped_srcs = GENERATED_MAPPED_SRCS | {_SCHEMA_GENERATOR: _SCHEMA_GENERATOR},
+            mapped_srcs = {_SCHEMA_GENERATOR: _SCHEMA_GENERATOR},
             sysroot = "toolchains//:" + name,
             exec_compatible_with = [special_budget("apple_metadata_check")],
         )

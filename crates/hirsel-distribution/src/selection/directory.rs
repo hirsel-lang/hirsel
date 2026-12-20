@@ -43,7 +43,8 @@ impl Invocation {
                 format!("{} is not a directory", directory.display()),
             ));
         }
-        let offline = offline == Some(OsStr::new("1")) || crate::arguments::requires_offline(&args);
+        let offline =
+            offline == Some(OsStr::new("1")) || crate::arguments::requires_offline(&args)?;
         Ok(Self {
             selector,
             directory,

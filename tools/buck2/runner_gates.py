@@ -155,14 +155,23 @@ def runner_gates(out):
                             files_env={"HIRSEL_CORE_RT_ARCHIVE": "//:runtime-contained-pic"},
                             data=Raw('glob(["core/core/**", "core/std/**", "core/sdk_client/*.hirsel"]) + ["core/sdk_client/hirsel.hcfg", "core/programs/runner/tests/client_kernel.hirsel", "core/programs/runner/tests/client-corpus.json"]')))
     sdk_compiler = Raw('read_root_config("hirsel", "sdk_compiler", "hirsel")')
+    reader_sources = [
+        "tools/distribution/host.hirsel", "tools/distribution/regular.hirsel",
+        "tools/sdk-dist/reader.*", "tools/sdk-dist/launcher.hirsel", "tools/sdk-dist/build-reader.sh",
+        "tools/self-hosting/hirsel_install_provenance.hirsel", "tools/self-hosting/hirsel_install_catalog.hirsel",
+        "tools/self-hosting/hirsel_install_statements.hirsel", "core/net_client/**", "compiler/hirsel-unicode-text/**",
+        "compiler/hirsel-guest-eval/docs_library.hirsel", "compiler/hirsel-guest-eval/environment_plan.hirsel",
+        *[f"compiler/hirsel-cli-args/{unit}.hirsel" for unit in (
+            "ed25519_core", "types", "flags", "tool_flags", "commands", "operate_commands",
+            "profile_commands", "package_commands", "parse", "render",
+        )],
+    ]
     for arch in ["x86_64", "aarch64", "aarch64-apple-darwin"]:
         triple = arch if arch.endswith("-darwin") else arch + "-unknown-linux-gnu"
         out.append("\n" + call("genrule", name="hirsel-distribution-reader-" + arch,
                                 out="libhirsel_distribution.a",
                                 exec_compatible_with=["root//tools/buck2:host"], cacheable=False,
-                                srcs=Raw('glob(["tools/distribution/host.hirsel", "tools/distribution/regular.hirsel", "tools/sdk-dist/reader.*", "tools/sdk-dist/build-reader.sh", '
-                                         '"compiler/hirsel-cli-args/ed25519_core.hirsel", "tools/self-hosting/hirsel_install_provenance.hirsel", '
-                                         '"tools/self-hosting/hirsel_install_catalog.hirsel", "tools/self-hosting/hirsel_install_statements.hirsel", "core/net_client/**"])'),
+                                srcs=Raw(f'glob({reader_sources!r})'),
                                 env={"HIRSEL": sdk_compiler},
                                 cmd='export PATH="$PATH:$HOME/.hirsel/bin"; '
                                     'export LLVM_SYS_231_PREFIX="$PWD/$(location toolchains//:clang)"; '

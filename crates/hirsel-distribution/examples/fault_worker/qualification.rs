@@ -27,7 +27,7 @@ impl Provenance for Attestations {
             return Ok(());
         }
         Err(Failure {
-            field: Some("verify"),
+            field: Some("verify".into()),
             ..Failure::new(
                 Code::IntegrityFailure,
                 format!("{name} has no accepted build attestation"),

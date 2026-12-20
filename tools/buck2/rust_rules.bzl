@@ -231,12 +231,7 @@ CLIPPY_TWINS = read_root_config("hirsel", "clippy", "false") == "true"
 RUNTIME_CLIPPY_DENY = ["hirsel_core_rt", "hirsel_rt_contained", "hirsel_rt_host", "hirsel_rt_kernel"]
 RUNTIME_CLIPPY_LINTS = ["-Dclippy::" + lint for lint in ["disallowed_methods", "expect_used", "missing_safety_doc", "panic", "unreachable", "unwrap_used"]]
 
-_EXTRA_MAPPED_SRCS = {
-    "crates/hirsel-distribution/src/lib.rs": {"//:launcher-grammar": "crates/hirsel-distribution/launcher-grammar.json"},
-}
-GENERATED_MAPPED_SRCS = {
-    dest: target for mapping in _EXTRA_MAPPED_SRCS.values() for target, dest in mapping.items()
-}
+DISTRIBUTION_READER = "//:hirsel-distribution-reader-{}"
 
 def _rust(rule, name, **attrs):
     if name in [_DISTRIBUTION_FAULT_WORKER, _FAULT_PROTOCOL]:
@@ -245,14 +240,10 @@ def _rust(rule, name, **attrs):
         attrs["labels"] = attrs.get("labels", []) + select({_FAULT_CFG: ["hirsel_fault_laws"], "DEFAULT": []})
     if attrs.get("crate_root", "").startswith("crates/hirsel-distribution/"):
         if rule == native.rust_binary:
-            attrs["rustc_flags"] = attrs["rustc_flags"] + _component_link("-Clink-arg=$(location //:hirsel-distribution-reader-{})")
+            attrs["rustc_flags"] = attrs["rustc_flags"] + _component_link("-Clink-arg=$(location " + DISTRIBUTION_READER + ")")
         trust = ["tools/toolchain-dist/release-trust/" + file for file in ["keys.json", "root.pub"]]
         attrs["srcs"] = selects.apply(attrs["srcs"], lambda paths: [p for p in paths if p not in trust])
         attrs["mapped_srcs"] = {"//tools/toolchain-dist:" + path.removeprefix("tools/toolchain-dist/"): path for path in trust}
-    root = attrs.get("crate_root", "")
-    extra = _EXTRA_MAPPED_SRCS.get(root)
-    if extra:
-        attrs["mapped_srcs"] = attrs.get("mapped_srcs", {}) | extra
     if attrs.get("crate_root") == "crates/hirsel-data/src/lib.rs":
         attrs["srcs"] = attrs["srcs"] + ["compiler/hirsel-source/witness.hirsel"]
     if attrs.get("crate") == "hirsel_core_ids":

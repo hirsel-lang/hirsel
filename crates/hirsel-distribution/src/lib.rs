@@ -139,7 +139,7 @@ impl Effect {
 pub struct Failure {
     pub code: Code,
     pub detail: String,
-    pub field: Option<&'static str>,
+    pub field: Option<String>,
     pub next: Vec<String>,
     pub effect: Effect,
 }
@@ -155,9 +155,9 @@ impl Failure {
         }
     }
 
-    pub fn input(field: &'static str, detail: impl Into<String>) -> Self {
+    pub fn input(field: impl Into<String>, detail: impl Into<String>) -> Self {
         Self {
-            field: Some(field),
+            field: Some(field.into()),
             ..Self::new(Code::InvalidInput, detail)
         }
     }
@@ -198,7 +198,7 @@ impl Failure {
             exit_class,
             self.detail.clone(),
             retry,
-            self.field.map(str::to_owned),
+            self.field.clone(),
         );
         let diag = hirsel_envelope::Diagnostic::from_refusal(&refusal);
         let next = self

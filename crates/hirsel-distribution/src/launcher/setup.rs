@@ -83,7 +83,7 @@ fn resolve(
         (Some(spec), ..) => Winner {
             source: Source::Argument,
             request: Request::Published(spec.parse().map_err(|mut e: Failure| {
-                e.field = Some("version");
+                e.field = Some("version".into());
                 e
             })?),
         },

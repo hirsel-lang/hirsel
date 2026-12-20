@@ -1,4 +1,4 @@
-// Cargo uses the archive staged with launcher-grammar.json. Buck selects the
+// Cargo uses the staged native reader archive. Buck selects the
 // reader for the link target directly in rust_rules.bzl.
 fn main() {
     let dir = env!("CARGO_MANIFEST_DIR");

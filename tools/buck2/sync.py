@@ -371,8 +371,6 @@ def first_party(meta: dict, resolution: Resolution) -> str:
         'load("//tools/buck2:defs.bzl", "cargo_platforms", "hirsel_native_tool", "hirsel_binary", "hirsel_build_script", "hirsel_launcher_native_test", "hirsel_compiler_pair", "hirsel_core_image", "hirsel_ios_gate_inputs", "hirsel_apple_embed_archives", "hirsel_library", "hirsel_os_worker", "hirsel_pic_staticlib", "hirsel_core_runtime_archives", "hirsel_script_test", "hirsel_repro_install", "hirsel_toolchain_package", "hirsel_toolchain_packages", "hirsel_test", "hirsel_toolchain_base", "hirsel_toolchain_bundle", "hirsel_toolchain_helpers", "hirsel_toolchain_images", "hirsel_desktop_helpers", "hirsel_data_decode_component", "hirsel_std_release", "hirsel_darwin_foreign_kit", "hirsel_dev_fixture_cache", "hirsel_place_test_install", "hirsel_read_source_worker", "hirsel_plans_worker", "hirsel_packed_place_worker")\n',
     ]
     out.append("\n" + call("hirsel_native_tool", name="hirsel-native", path="hirsel-native", visibility=["PUBLIC"]))
-    out.append("\n" + call("genrule", name="launcher-grammar", out="launcher-grammar.json",
-                           cmd='"$(location toolchains//:hirsel-native)/hirsel-native" help --json > "$OUT"'))
     out.append("\n" + call("hirsel_runtime_build", name="hirsel-runtime-build", hirsel="//:hirsel-native", visibility=["PUBLIC"]))
     out.append("\n" + call("alias", name="prof-helper", actual="toolchains//:prof-helper", visibility=["PUBLIC"]))
     # The serving host and private law compiler are independent host executables.

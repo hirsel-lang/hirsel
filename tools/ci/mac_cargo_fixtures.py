@@ -260,9 +260,11 @@ def discover_mapped_srcs(rules_path=RUST_RULES, *, generated_only=True):
     tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
     found = {}
     _collect_mapped_srcs(tree.body, {}, found, generated_only=generated_only)
-    # Cargo links the native reader alongside the generated launcher grammar.
-    if "crates/hirsel-distribution/launcher-grammar.json" in found:
-        found["crates/hirsel-distribution/libhirsel_distribution.a"] = "root//:hirsel-distribution-reader-aarch64-apple-darwin"
+    # Cargo links the same bootstrap archive Buck selects for a Darwin binary.
+    for stmt in tree.body:
+        if isinstance(stmt, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "DISTRIBUTION_READER" for t in stmt.targets):
+            target = ast.literal_eval(stmt.value).format("aarch64-apple-darwin")
+            found["crates/hirsel-distribution/libhirsel_distribution.a"] = "root" + target
     return dict(sorted(found.items()))
 
 

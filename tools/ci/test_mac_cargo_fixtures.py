@@ -29,9 +29,7 @@ class CargoFixturesTest(unittest.TestCase):
         discovered = mac_native.discover_mapped_srcs()
         all_mapped = mac_native.discover_mapped_srcs(generated_only=False)
         self.assertEqual(discovered, {
-            "crates/hirsel-cli-launcher/operator_wire.rs": "root//:operator-wire[source]",
             "crates/hirsel-distribution/libhirsel_distribution.a": "root//:hirsel-distribution-reader-aarch64-apple-darwin",
-            "crates/hirsel-distribution/launcher-grammar.json": "root//:launcher-grammar",
         })
         self.assertNotIn("tools/toolchain-dist/release-trust/keys.json", discovered)
         self.assertNotIn("tools/decoder-fuzz/host_target.rs", discovered)
@@ -56,7 +54,7 @@ class CargoFixturesTest(unittest.TestCase):
             proj = staged_dir / mac_native.CONFIG_PROJECTIONS
             proj.parent.mkdir(parents=True, exist_ok=True)
             proj.write_text('{"ok":true}\n')
-            preexisting = checkout / "crates/hirsel-cli-launcher/src/lib.rs"
+            preexisting = checkout / "crates/hirsel-distribution/src/lib.rs"
             preexisting.parent.mkdir(parents=True, exist_ok=True)
             preexisting.write_text("preexisting")
 
@@ -91,7 +89,7 @@ class CargoFixturesTest(unittest.TestCase):
             proj = staged_dir / mac_native.CONFIG_PROJECTIONS
             proj.parent.mkdir(parents=True, exist_ok=True)
             proj.write_text('{"ok":true}\n')
-            omitted = "crates/hirsel-cli-launcher/operator_wire.rs"
+            omitted = "crates/hirsel-distribution/libhirsel_distribution.a"
             for rel_path in discovered:
                 if rel_path == omitted:
                     continue
@@ -99,7 +97,7 @@ class CargoFixturesTest(unittest.TestCase):
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_text("data")
 
-            with self.assertRaisesRegex(SystemExit, r"crates/hirsel-cli-launcher/operator_wire\.rs.*operator-wire\[source\]"):
+            with self.assertRaisesRegex(SystemExit, r"crates/hirsel-distribution/libhirsel_distribution\.a.*hirsel-distribution-reader-aarch64-apple-darwin"):
                 with mac_native.staged_cargo_fixtures(
                     checkout, mapped_srcs_dir=staged_dir, rules_path=mac_native.RUST_RULES, env={},
                 ):
@@ -359,8 +357,8 @@ def _rust(rule, name, **attrs):
 
     def test_apple_action_check_runs_cargo_in_staged_workspace_and_uses_rust_rules_single_source(self):
         apple_bzl = (mac_native.ROOT / "tools/buck2/apple_check.bzl").read_text(encoding="utf-8")
-        self.assertIn('load("//tools/buck2:rust_rules.bzl", "GENERATED_MAPPED_SRCS")', apple_bzl)
-        self.assertIn("mapped_srcs = GENERATED_MAPPED_SRCS", apple_bzl)
+        self.assertIn('load("//tools/buck2:rust_rules.bzl", "DISTRIBUTION_READER")', apple_bzl)
+        self.assertIn('"crates/hirsel-distribution/libhirsel_distribution.a": DISTRIBUTION_READER.format("x86_64")', apple_bzl)
 
         with tempfile.TemporaryDirectory() as scratch:
             root = Path(scratch)

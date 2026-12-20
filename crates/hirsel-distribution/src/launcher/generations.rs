@@ -121,7 +121,7 @@ pub(super) fn ensure(
 fn supplied(path: &Path, release: &Release, copy: &mut File) -> Result<()> {
     let refused = |mut failure: Failure| {
         if failure.code == Code::IntegrityFailure {
-            failure.field = Some("archive");
+            failure.field = Some("archive".into());
         }
         failure
     };
@@ -165,7 +165,7 @@ pub(super) fn admit(
 ) -> Result<(OwnedFd, Reuse)> {
     if admission.checksum.is_some_and(|d| d != release.archive) {
         return Err(Failure {
-            field: Some("checksum"),
+            field: Some("checksum".into()),
             ..Failure::integrity(format!(
                 "the signed {} has digest {}, not the required checksum",
                 release.asset(),

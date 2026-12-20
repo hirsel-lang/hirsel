@@ -15,7 +15,7 @@ pub trait Provenance {
 
 fn refused(release: &Release, reason: impl std::fmt::Display) -> Failure {
     Failure {
-        field: Some("verify"),
+        field: Some("verify".into()),
         ..Failure::integrity(format!(
             "{} has no accepted build attestation: {reason}",
             release.asset()

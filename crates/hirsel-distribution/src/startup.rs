@@ -122,17 +122,7 @@ pub(crate) fn read_receipt(
 }
 
 pub fn startup_json_failure<T: AsRef<OsStr>>(args: &[T], failure: &Failure) -> Option<i32> {
-    let (command, stream) = crate::arguments::detect_json_invocation(args)?;
-    let mut contract = crate::arguments::default_contract(&command);
-    if contract == hirsel_envelope::ContractMode::Submit
-        && args
-            .iter()
-            .map(AsRef::as_ref)
-            .take_while(|arg| *arg != "--")
-            .any(|arg| arg == "--dry-run" || arg == "--plan")
-    {
-        contract = hirsel_envelope::ContractMode::Plan;
-    }
+    let (command, stream, contract, registry) = crate::arguments::startup(args)?;
     let mut env: hirsel_envelope::Envelope<serde_json::Value> =
         hirsel_envelope::Envelope::ok(command.clone(), contract, None);
     env.outcome = hirsel_envelope::Outcome::new("Observed", failure.effect.envelope_effect());
@@ -140,7 +130,7 @@ pub fn startup_json_failure<T: AsRef<OsStr>>(args: &[T], failure: &Failure) -> O
         env.target = Some(serde_json::json!(HOST));
     }
     let (mut refusal, mut diagnostics, next) = failure.to_envelope_parts();
-    if crate::arguments::is_registry(&command) {
+    if registry {
         let (code, exit_class, retry) = match failure.code {
             Code::InvalidInput | Code::UnsupportedInlineToolchain | Code::StaleInstall => (
                 refusal.code,

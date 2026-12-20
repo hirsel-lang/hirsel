@@ -345,6 +345,18 @@ cat "$VALIDATION_ASSETS/$VALIDATION_WORKER"
         assert reason in result.stderr, result
         assert not (refused / ".install/default.json").exists(), result
     assert installed.read_bytes() == launcher.read_bytes()
+    # These requests must work before the production launcher can trust a compiler.
+    help_text = command([installed, "toolchain", "setup", "-h"]).stdout
+    assert "Subcommands:" in help_text and "toolchain setup resolve" in help_text, help_text
+    duplicate = command([installed, "upgrade", "--check", "--check", "--json"], code=2)
+    assert json.loads(duplicate.stdout)["error"]["field"] == "check", duplicate
+    missing = root / "absent-cwd"
+    startup = command([installed, "+stable", "-C", missing, "toolchain", "setup", "install",
+                       "--dry-run", "--json"], code=75)
+    result = json.loads(startup.stdout)
+    assert (result["command"], result["contract"]) == ("toolchain setup install", "plan"), result
+    opaque = command([installed, "launcher", "run", missing, "--", b"\xff", "--json"], code=75)
+    assert not opaque.stdout and "run image" in opaque.stderr, opaque
     production = command([installed,"--version"],code=1,HIRSEL_OFFLINE="1")
     assert "integrity_failure" in production.stderr and "unauthorized signer" in production.stderr, production
 
