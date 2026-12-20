@@ -12,14 +12,9 @@ else
 fi
 trap 'rm -rf -- "$bootstrap"' EXIT
 project() (
-    local output=$1
-    cp -R "$repo/tools/distribution/stage" "$repo/compiler/hirsel-source" "$bootstrap/"
+    cp -R "$repo/tools/distribution/stage" "$bootstrap/"
     cd "$bootstrap"
-    sed 's|Toolchain(package: "source"|Path(package: "hirsel.ai/source", path: "../hirsel-source"|' \
-        "$repo/tools/distribution/stage/hirsel.hdata" >stage/hirsel.hdata
-    echo 'pkg_v1.Workspace(members: ["stage", "hirsel-source"])' >hirsel.hdata
-    "$HIRSEL" lock . --offline
-    "$HIRSEL" build stage --frozen --dir "$repo" --dir "$output" --grant Stderr -o project
+    "$HIRSEL" build stage --frozen --dir "$repo" --dir "$1" --grant Stdout --grant Stderr -o project
     ./project "$2"
 )
 if [[ ${1:-} == --candidate ]]; then
@@ -149,13 +144,8 @@ if [[ ${1:-} == --test ]]; then
     shift
 fi
 work=$(realpath -m "${1:?expected a fresh build directory}")
-export SDK_ARCH=${SDK_ARCH:-x86_64}
-case $SDK_ARCH in
-    x86_64) triple=x86_64-unknown-linux-gnu; copy=objcopy ;;
-    arm64) triple=aarch64-unknown-linux-gnu; copy=aarch64-linux-gnu-objcopy ;;
-    darwin-arm64) triple=aarch64-apple-darwin ;;
-    *) exit 64 ;;
-esac
+arch=${SDK_ARCH:-x86_64}
+[[ $arch == x86_64 || $arch == arm64 || $arch == darwin-arm64 ]] || exit 64
 mkdir "$work"
 mkdir "$work/source"
 if [[ -z ${RT_BUILD:-} ]]; then
@@ -166,37 +156,37 @@ if [[ -z ${RT_BUILD:-} ]]; then
 else
     project "$work/source" sdk-prebuilt
 fi
+stage=$bootstrap/project
+host=$("$stage" "host-$arch")
+read -r triple target copy <<<"$host"
 (
     cd "$work/source"
-    stage=$bootstrap/project
-    "$stage" "host-$SDK_ARCH"
-    target=linux-$SDK_ARCH
-    if [[ $SDK_ARCH == darwin-arm64 ]]; then target=$SDK_ARCH; fi
     "$RT_BUILD" --runtime-build --emit=obj --target="$target" <launcher.hirsel >launcher.o
-    "${LLVM_NM:-llvm-nm-21}" -gj --defined-only launcher.o | sed -nE 's/^_?(hirsel_core_sdk_.*)$/\1/p' | sort >exports
-    if [[ $SDK_ARCH == darwin-arm64 ]]; then
+    "${LLVM_NM:-llvm-nm-21}" -gj --defined-only launcher.o >symbols
+    "$stage" exports
+    if [[ $arch == darwin-arm64 ]]; then
         cp launcher.o host.o
     else
         test -z "$(nm -u launcher.o)"
         "$copy" --keep-global-symbols=exports launcher.o host.o
     fi
     "${LLVM_AR:-llvm-ar-21}" rcsD pack-ops/host.a host.o
-    "$stage" "bind-$triple"
+    "$stage" "bind-$arch"
     "$HIRSEL" lock . --offline
     "$HIRSEL" inspect pack-ops --foreign-header local/pack_ops@0/native >native.h
     "$stage" abi
-    if [[ $SDK_ARCH == darwin-arm64 ]]; then
-        llvm-objcopy-21 --add-section "__TEXT,__hirsel_abi=abi" host.o sdk.o
+    if [[ $arch == darwin-arm64 ]]; then
+        "$copy" --add-section "__TEXT,__hirsel_abi=abi" host.o sdk.o
     else
         "$copy" --add-section .hirsel_abi=abi --set-section-flags .hirsel_abi=readonly host.o sdk.o
     fi
     "${LLVM_AR:-llvm-ar-21}" rcsD pack-ops/product.a sdk.o
     mv pack-ops/product.a pack-ops/host.a
-    "$stage" "bind-$triple"
+    "$stage" "bind-$arch"
     "$HIRSEL" lock . --offline
 )
 args=(--frozen --target "$triple" --no-debug-bundle)
-if [[ $SDK_ARCH == x86_64 ]]; then
+if [[ $arch == x86_64 ]]; then
     (cd "$work/source" && "$HIRSEL" build candidate --frozen -o hirsel-candidate)
     mv "$work/source/hirsel-candidate" "$work/"
 fi
@@ -206,7 +196,7 @@ cd "$work/source"
 chmod a-w hirsel-release
 mv hirsel-sdk-dist hirsel-release "$work/"
 # The resumable client needs the host runtime's network grants.
-if [[ $SDK_ARCH == x86_64 ]]; then
+if [[ $arch == x86_64 ]]; then
     "$HIRSEL" build install --frozen --no-debug-bundle -o hirsel-install-mirror
     mv hirsel-install-mirror "$work/"
 fi
