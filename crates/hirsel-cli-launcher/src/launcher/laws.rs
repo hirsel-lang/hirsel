@@ -112,7 +112,7 @@ fn images(dir: &Path, scripts: &[&str]) -> Scripts {
         .map(|(i, body)| {
             let path = dir.join(format!("image-{i}"));
             let script = format!("#!/bin/sh\n{body}\n");
-            hirsel_store::executable::write(&path, script.as_bytes(), 0o755).unwrap();
+            crate::host::executable::write(&path, script.as_bytes(), 0o755).unwrap();
             path
         })
         .collect();

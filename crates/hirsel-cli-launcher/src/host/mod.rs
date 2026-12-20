@@ -1,3 +1,5 @@
+#[cfg(any(test, target_os = "macos"))]
+pub(crate) mod executable;
 #[cfg(target_os = "linux")]
 #[path = "linux/platform_image.rs"]
 pub(crate) mod platform_image;

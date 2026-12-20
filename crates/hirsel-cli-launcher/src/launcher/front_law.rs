@@ -114,7 +114,7 @@ fn declared_front_admission() {
     let dir = tempfile::tempdir().unwrap();
     let work = dir.path();
     let child = work.join("place");
-    hirsel_store::executable::write(
+    crate::host::executable::write(
         &child,
         include_bytes!("../testdata/front_admission_place.py"),
         0o755,

@@ -529,7 +529,7 @@ fn packed_child_gets_its_group_directory_and_serves_seed_before_started() {
     fs::write(work.join("group"), group.to_str().unwrap()).unwrap();
 
     let host = work.join("seed-pack-host");
-    hirsel_store::executable::write(&host, SEED_PACK_HOST.as_bytes(), 0o755).unwrap();
+    crate::host::executable::write(&host, SEED_PACK_HOST.as_bytes(), 0o755).unwrap();
     rig.launcher.supervise_pack_host(
         host,
         crate::launcher::pack_host::WorkspaceSettings::DEFAULT,
@@ -736,7 +736,7 @@ fn packed_child_stderr_reaches_the_launcher_log_on_failure() {
         fs::write(work.join(name), serving(generation).encode()).unwrap();
     }
     let host = work.join("stderr-pack-host");
-    hirsel_store::executable::write(&host, STDERR_PACK_HOST.as_bytes(), 0o755).unwrap();
+    crate::host::executable::write(&host, STDERR_PACK_HOST.as_bytes(), 0o755).unwrap();
     rig.launcher.supervise_pack_host(
         host,
         crate::launcher::pack_host::WorkspaceSettings::DEFAULT,

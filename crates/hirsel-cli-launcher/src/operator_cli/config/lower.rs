@@ -368,7 +368,7 @@ impl DevRecipes {
         plan: &CheckedPlan,
         capture: &impl Manifests,
         bindings: impl Iterator<Item = &'a str>,
-        directory: Option<&Path>,
+        directory: &Path,
     ) -> Result<Self, Error> {
         use hirsel_code_admission::{code_store::CodeStore, read_stored_recipe};
         use hirsel_core_ir::release_recipe::{Role, Serve};
@@ -395,15 +395,9 @@ impl DevRecipes {
             }
         }
         if templates.is_empty() {
-            if directory.is_some() {
-                return Err("--code-store requires a pinned template".into());
-            }
-            return Ok(Self::default());
+            return Err("--code-store requires a pinned template".into());
         }
-        let store = match directory {
-            Some(path) => CodeStore::new(path),
-            None => CodeStore::cache(&hirsel_config_schema::user_config::compiler_store()?)?,
-        };
+        let store = CodeStore::new(directory);
         let limits = crate::launcher::admit::launcher_envelope(&mut Default::default(), None)?;
         for (key, fact) in templates {
             let root = roots.get(key).ok_or_else(|| missing_recipe(fact))?;

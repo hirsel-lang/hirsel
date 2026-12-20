@@ -357,3 +357,45 @@ sig g0 = () -> () dest t1
         assert!(!accepts(&forged), "{forged}");
     }
 }
+
+#[test]
+fn durable_objects_reopen_refresh_and_reject_wrong_bytes() {
+    use crate::{code_store::CodeStore, stored::read_stored_object};
+    use std::{
+        fs,
+        time::{Duration, UNIX_EPOCH},
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = CodeStore::new(dir.path());
+    let kind = ObjectKind::Body;
+    let kept = store.put(kind, b"body").unwrap();
+    let stale = store.put(kind, b"gone").unwrap();
+    let missing = store.put(ObjectKind::Annex, b"other").unwrap();
+    for object in [kept, stale] {
+        fs::File::open(store.path(kind, object.hash))
+            .unwrap()
+            .set_modified(UNIX_EPOCH)
+            .unwrap();
+    }
+    let reopened = CodeStore::new(dir.path());
+    assert_eq!(
+        reopened.republish_batch(kind, &[missing, kept]).unwrap(),
+        [false, true]
+    );
+    assert_eq!(
+        reopened
+            .collect(|_, _| false, Duration::from_secs(60))
+            .unwrap(),
+        1
+    );
+    let read = |object: &ObjectRef| {
+        read_stored_object(&reopened, kind, object, &limits::local_budget().debit())
+    };
+    assert!(matches!(read(&stale), Err(AdmissionError::Missing(hash)) if hash == stale.hash));
+    assert_eq!(read(&kept).unwrap(), b"body");
+    let path = store.path(kind, kept.hash);
+    fs::remove_file(&path).unwrap();
+    fs::write(&path, b"fake").unwrap();
+    assert!(matches!(read(&kept), Err(AdmissionError::Hash(hash)) if hash == kept.hash));
+}

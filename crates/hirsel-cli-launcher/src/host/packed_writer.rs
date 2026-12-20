@@ -103,16 +103,6 @@ fn poll(control: &UnixStream, listener: Option<&UnixListener>) -> io::Result<Opt
     }
 }
 
-const SESSION_CACHE_MAX_BYTES: u64 = 256 << 20;
-const SESSION_CACHE_MIN_BYTES: u64 = 32 << 20;
-
-pub(super) fn session_cache_capacity_for_memory_limit(limit: Option<u64>) -> u64 {
-    match limit {
-        Some(limit) => (limit / 8).clamp(SESSION_CACHE_MIN_BYTES, SESSION_CACHE_MAX_BYTES),
-        None => SESSION_CACHE_MAX_BYTES,
-    }
-}
-
 pub(super) fn resolve_memory_limit(explicit: Option<u64>, envelope: Option<u64>) -> Option<u64> {
     match (explicit, envelope) {
         (Some(a), Some(b)) => Some(a.min(b)),
@@ -346,7 +336,7 @@ pub fn run_packed_writer(
 ) -> io::Result<()> {
     crate::host::disable_pairing_core_dumps()?;
     let mut control = UnixStream::from(io::stdin().as_fd().try_clone_to_owned()?);
-    let (listener, session_cache) = match args {
+    let (listener, private_session) = match args {
         [] => (None, true),
         [arg] if arg == "local" => (
             Some(UnixListener::from(
@@ -358,23 +348,17 @@ pub fn run_packed_writer(
         _ => return Err(invalid("invalid compiler invocation")),
     };
     let dir = tempfile::tempdir()?;
-    let cas = if session_cache {
-        Some(session_cas()?)
-    } else {
-        None
-    };
     let compiler = Arc::new(Compiler {
         identity,
         store: AdmissionStore::open(
             dir.path(),
             hirsel_code_admission::limits::control_limits().object_bytes,
         )?,
-        passes: if session_cache {
+        passes: if private_session {
             Verdicts::private_session()
         } else {
             Verdicts::default()
         },
-        cas,
     });
     let slots = hirsel_config_schema::host_v1::LAUNCHER_ADMISSION_SLOTS as usize;
     while let Some(private) = poll(&control, listener.as_ref())? {

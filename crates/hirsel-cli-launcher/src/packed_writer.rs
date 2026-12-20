@@ -105,14 +105,6 @@ impl Metadata {
     }
 }
 
-pub(crate) fn session_cas() -> io::Result<tempfile::TempDir> {
-    let cas = tempfile::tempdir()?;
-    let limit = host::process_memory_limit();
-    hirsel_store::Store::cas(cas.path())?
-        .set_capacity(host::session_cache_capacity_for_memory_limit(limit))?;
-    Ok(cas)
-}
-
 #[derive(serde::Serialize, serde::Deserialize)]
 enum Reply {
     Complete(Metadata),
@@ -444,8 +436,6 @@ struct Compiler {
     identity: CompilerIdentity,
     store: AdmissionStore,
     passes: Verdicts,
-    #[allow(dead_code)]
-    cas: Option<tempfile::TempDir>,
 }
 
 impl Compiler {

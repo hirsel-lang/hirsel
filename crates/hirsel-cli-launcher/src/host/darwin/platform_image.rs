@@ -43,7 +43,7 @@ pub(crate) fn stage() -> io::Result<Option<PlatformImage>> {
         .prefix("hirsel-platform-")
         .tempdir()?;
     let program = directory.path().join("platform_main");
-    hirsel_store::executable::write(&program, section.data().map_err(io::Error::other)?, 0o500)?;
+    crate::host::executable::write(&program, section.data().map_err(io::Error::other)?, 0o500)?;
     Ok(Some(PlatformImage {
         _directory: directory,
         program,

@@ -214,26 +214,6 @@ SUITES: tuple[Suite, ...] = (
         ),
     ),
     Suite(
-        tool="asan",
-        crate="hirsel-store",
-        name="hirsel-store::lib",
-        package="hirsel-store",
-        target_args=("--lib",),
-        filters=("store::",),
-        exclusions=(
-            Exclusion(
-                "store::collect::tests::concurrent_parts_are_whole_or_miss_during_eviction",
-                "host-tool-dep",
-                "Requires Buck2-provisioned clang/runtime fixture paths.",
-            ),
-            Exclusion(
-                "store::tests::opening_removes_leftover_temporaries_and_keeps_live_ones",
-                "host-tool-dep",
-                "Requires Buck2-provisioned store fixture paths.",
-            ),
-        ),
-    ),
-    Suite(
         tool="asan", crate="hirsel-cli-args", name="hirsel-cli-args::lib",
         package="hirsel-cli-args", target_args=("--lib",),
     ),

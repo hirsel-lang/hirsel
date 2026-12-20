@@ -145,30 +145,6 @@ fn metadata_round_trips_nonzero_assembly_work_into_tally() {
 }
 
 #[test]
-fn session_cache_capacity_is_bounded_for_memory_limits() {
-    assert_eq!(
-        host::session_cache_capacity_for_memory_limit(None),
-        256 << 20
-    );
-    assert_eq!(
-        host::session_cache_capacity_for_memory_limit(Some(2 << 30)),
-        256 << 20
-    );
-    assert_eq!(
-        host::session_cache_capacity_for_memory_limit(Some(8 << 30)),
-        256 << 20
-    );
-    assert_eq!(
-        host::session_cache_capacity_for_memory_limit(Some(512 << 20)),
-        64 << 20
-    );
-    assert_eq!(
-        host::session_cache_capacity_for_memory_limit(Some(64 << 20)),
-        32 << 20
-    );
-}
-
-#[test]
 fn memory_limit_resolution_clamps_to_tighter_cgroup_envelope() {
     let default = hirsel_guard::DEFAULT_LIMIT;
     assert_eq!(host::resolve_memory_limit(None, None), None);

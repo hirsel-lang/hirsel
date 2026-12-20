@@ -384,7 +384,7 @@ mod tests {
     fn script(root: &Path, body: &str) -> std::path::PathBuf {
         let path = root.join("describe-child");
         let script = format!("#!/bin/sh\n{body}\n");
-        hirsel_store::executable::write(&path, script.as_bytes(), 0o700).unwrap();
+        crate::host::executable::write(&path, script.as_bytes(), 0o700).unwrap();
         path
     }
 
