@@ -14,7 +14,7 @@ from urllib.request import Request, urlopen
 import release_prepare
 import release_decision
 from hdata import query, verify
-from release_queue import read_json, sync_directory, sync_files, version_core, write_bytes
+from release_queue import read_json, sync_directory, sync_files, write_bytes
 from release_record import check, encode, sha
 
 TOOLS = Path(__file__).resolve().parent
@@ -158,19 +158,11 @@ def catalog(directory, *args):
 
 
 def stranger_gate(directory, record):
-    if version_core(record["tag"]) < (0, 4, 5):
-        return
     receipt = directory / "stranger-staged.json"
     target = f"{platform.machine()}-unknown-linux-gnu"
-    archive = next((entry for entry in record["hosts"] if entry["host"] == target), None)
-    check(archive is not None, f"stranger walkthrough has no staged archive for {target}")
-    required = dict(result="pass", mode="staged", tag=record["tag"], commit=record["commit"],
-                    sums_sha256=record["sums_sha256"], target=target, archive_sha256=archive["sha256"],
-                    registry="https://pkg.hirsel.ai")
 
     def qualified():
-        proof = read_json(receipt)
-        return proof and all(proof.get(field) == value for field, value in required.items())
+        return query("stranger", directory=directory, record=record, target=target)
 
     if not qualified():
         invoke(TOOLS / "stranger-cold-start", record["tag"], "--candidate", directory / "candidate",
@@ -210,12 +202,9 @@ def publish(queue, directory, request, ready, key, *, bootstrap_format_cutover=F
                            key, tag, payload, stdout=stream)
             write_bytes(envelope, pending.read_bytes())
     # Retry uses the exact verified envelope. Catalog CAS preserves a newer selection.
-    verified = json.loads(output(signer(directory), "inspect-record", TRUST / "root.pub", TRUST / "keys.json",
-                                 tag, envelope))
-    check(dict(verified["record"], published_at=expected["published_at"]) == expected,
-          "signed envelope differs from the prepared candidate")
+    verified = output(signer(directory), "inspect-record", TRUST / "root.pub", TRUST / "keys.json", tag, envelope)
+    query("signed-candidate", inspection=verified, expected=expected, kind=request["kind"])
     if request["kind"] == "canary":
-        check(verified["record"] == expected, "rolling envelope changed the frozen instant")
         catalog(directory, "publish", tag, envelope, "--upload-from", directory / "release", "--key", key,
                 "--source-repo", queue.repository)
     else:

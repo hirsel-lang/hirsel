@@ -11,7 +11,7 @@ from tempfile import TemporaryDirectory
 import time
 
 import release_decision
-from hdata import verify
+from hdata import query, verify
 from release_queue import read_json, remember, sync_directory, sync_files, write_bytes, write_json
 from release_record import check, decode, encode, sha
 
@@ -289,14 +289,7 @@ def build_candidate(queue, directory, request, *, docs_signing_key=None):
 
 def prepared(directory, request):
     ready = release_decision.read_ready(directory)
-    record = (directory / "candidate/candidate.json").read_bytes()
-    checksums = directory / "release/SHA256SUMS"
-    check(decode(record) == ready["candidate"] and ready["candidate"]["sums_sha256"] == sha(checksums),
-          "sealed candidate metadata or inventory changed")
-    check(all(ready["candidate"][key] == request[key] for key in ("tag", "commit"))
-          and ready["candidate"]["class"] == request["kind"], "ready evidence names another candidate")
-    proof = ready["gates"]
-    check(proof["release_gates"] == "passed", "release gates did not pass")
+    query("prepared", directory=directory, ready=ready, request=request)
     return ready
 
 
