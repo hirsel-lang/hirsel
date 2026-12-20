@@ -1,10 +1,8 @@
-pub type Credential: send = StaticKey(String, Secret[Bytes]) | Refreshing(Cred)
-
 pub type Rights: send {
     catalog: Socket,
     endpoint_net: Net,
     home: s3.Bucket,
-    credential: Credential,
+    credential: runner.JournalCredential,
     transfer: fn(u64) -> Option[runner.JournalStreams],
     fork_transfer: fn(u64) -> Option[runner.ForkLinks]
 }
@@ -18,8 +16,7 @@ type Host {
     random: Random,
     share: u64,
     slot_budget: u64,
-    input: ReadHalf,
-    output: WriteHalf,
+    catalog: runner.JournalCatalog,
     service: store.JournalService,
     pool_lead: String,
     cut_lead: String,
@@ -28,61 +25,11 @@ type Host {
     failures: cli_support.BucketLog
 }
 
-fn client(
-    tasks: Tasks,
-    c: Clock,
-    r: Random,
-    n: Net,
-    home: s3.Bucket,
-    prefix: String,
-    credential: Credential,
-    lanes: s3.LaneConfig,
-    op_ms: u64,
-) -> Result[s3.Client, store.Error] waits {
-    let deadline = std.clock.deadline_after_ms(host.mono_ns(c), op_ms)
-    let (keys, renewal): (std.cred.Credentials, Option[std.cred.RefreshSource]) = match credential {
-        StaticKey(
-            id,
-            key,
-        ) => (std.cred.from_secret(string.from(id), secret.share(key), string.new()), None),
-        Refreshing(grant) => {
-            let keys = std.cred.credentials(grant, At(c, deadline))
-                ?=> |_| Missing("host.bucket.cred")
-            let renewal: Option[
-                std.cred.RefreshSource,
-            ] = if keys.expires_ns == 18446744073709551615u64
-                || !std.string.starts_with(home.endpoint, "https://") {
-                None
-            } else {
-                Some(
-                    std.cred.refresh_source(
-                        grant,
-                        std.cred.RefreshSettings(refresh_lead_s: None, retry_initial_ms: None),
-                    )
-                        ?=> |_| Missing("host.bucket.cred"),
-                )
-            }
-            (take keys, take renewal)
-        },
-    }
-    let bucket = s3.Bucket(
-        endpoint: string.from(home.endpoint),
-        aws_region: string.from(home.aws_region),
-        bucket: string.from(home.bucket),
-        prefix: string.from(prefix),
-        style: home.style,
-    )
-    Ok(
-        s3.start(n, tasks, take bucket, take keys, renewal, System, c, r, lanes, deadline)
-            ?=> |problem| Remote(take problem),
-    )
-}
-
 fn ask(
     mut h: Host,
     request: platform.journal_wire.Ask,
 ) -> Result[platform.journal_wire.Answer, ()] waits {
-    match platform.journal_wire.exchange(mut h.input, mut h.output, request) {
+    match platform.journal_wire.exchange(mut h.catalog, request) {
         Some(take answer) => Ok(take answer),
         None => Error(()),
     }
@@ -499,13 +446,22 @@ pub fn serve(
         fork_transfer,
     ) = take rights
     let lanes = s3.LaneConfig(requested_lanes: count, lane_bytes)
-    let mut object = client(tasks, c, r, endpoint_net, home, home.prefix, credential, lanes, op_ms)
+    let mut object = runner.journal_client(
+        tasks,
+        c,
+        r,
+        endpoint_net,
+        home,
+        credential,
+        lanes,
+        op_ms,
+    )
         ?=> |_| Exit(status: 74)
     let Some(pool_count) = plan.pool.lanes else {
         return Error(Exit(status: 64))
     }
     let pool_lanes = s3.LaneConfig(requested_lanes: pool_count, lane_bytes)
-    let pool = client(tasks, c, r, endpoint_net, home, home.prefix, credential, pool_lanes, op_ms)
+    let pool = runner.journal_client(tasks, c, r, endpoint_net, home, credential, pool_lanes, op_ms)
         ?=> |_| Exit(status: 74)
     let stream_root = string.from(plan.prefix)
     let (stream_hi, stream_lo) = (plan.sid.hi, plan.sid.lo)
@@ -517,7 +473,7 @@ pub fn serve(
         ) => return Error(cli_support.refuse(err, "hirsel fleet janitor", PURGE_REFUSAL, 78)),
         Error(Unanswered) => return Error(Exit(status: 75)),
     }
-    let links = store.stream_links(s3.serve_link, s3.serve_link_stream, s3.relayed, net.split)
+    let links = runner.journal_stream_links()
     let svc = store.journal_service(
         tasks,
         store.object_authority(take object, "bucket", op_ms),
@@ -529,7 +485,6 @@ pub fn serve(
         links,
     )
         ?=> |_| Exit(status: 74)
-    let (take input, take output) = net.split(take catalog)
     let mut h = Host(
         transfer,
         fork_transfer,
@@ -539,8 +494,7 @@ pub fn serve(
         random: r,
         share,
         slot_budget,
-        input: take input,
-        output: take output,
+        catalog: runner.journal_catalog(take catalog),
         service: take svc,
         pool_lead: pool_lead(home.prefix),
         cut_lead: "\(home.prefix)cuts/",
