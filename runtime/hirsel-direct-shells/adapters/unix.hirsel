@@ -1,5 +1,5 @@
 @private_kernel
-fn unix_root(input: u64, root: u64, path: u64) -> u64 noalloc {
+fn unix_root(input: u64, root: u64, path: u64, direction: u64) -> u64 noalloc {
     let labels = rt.load64(root + 8)
     let n = rt.load64(path + 8)
     let mut i = 0
@@ -16,7 +16,7 @@ fn unix_root(input: u64, root: u64, path: u64) -> u64 noalloc {
             && same(text, rt.load64(root), labels) {
             if rt.load8(r) == 5 {
                 source = r
-            } else if rt.load8(r + 1) == 0
+            } else if rt.load8(r + 1) == direction
                 && size - labels == n
                 && same(text + labels, rt.load64(path), n) {
                 permit = true
@@ -31,29 +31,84 @@ fn unix_root(input: u64, root: u64, path: u64) -> u64 noalloc {
     }
 }
 
-// Pin the endpoint beneath its granted directory, then connect to the
-// descriptor. Re-resolving a checked path would allow a rename race.
+// The launch owns these descriptors until all guest tasks have exited.
+// Each entry links one immutable UnixRoot row to a pinned directory.
 @private_kernel
-fn pin_endpoint(r: u64, path: u64) -> u64 noalloc {
-    let split = rt.load64(r + 8)
-    let base = rt.load64(r + 32) + split
-    let len = rt.load64(r + 40) - split
-    let n = rt.load64(path + 8)
-    let mut socket = 0 - 1
-    if !apple() && len < 4096 && n < 4096 && no_nul(base, len) && no_nul(rt.load64(path), n) {
-        let text = rt.stack_alloc(4096, 8)
-        rt.copy(text, base, len)
-        rt.store8(text + len, 0)
-        let dir = c.open(text, directory_flags())
-        if dir >= 0i32 {
-            rt.copy(text, rt.load64(path), n)
-            rt.store8(text + n, 0)
-            let how = rt.stack_alloc(24, 8)
-            socket = c.hirsel_core_host_beneath(rt.u64(dir), text, 0x200000, 0, 0, how)
-            let rc = c.hirsel_core_host_close(rt.u64(dir))
+fn launch_unix(cfg: u64, input: u64) -> bool noalloc {
+    let mut i = 0
+    let mut ok = true
+    let text = rt.stack_alloc(4096, 8)
+    while ok && i < rt.load64(input + 80) {
+        let r = rt.load64(input + 72) + i * 88
+        if rt.load8(r) == 5 {
+            let split = rt.load64(r + 8)
+            let base = rt.load64(r + 32) + split
+            let n = rt.load64(r + 40) - split
+            ok = !apple() && split != 0 && n != 0 && n < 4096 && no_nul(base, n)
+            if ok {
+                rt.copy(text, base, n)
+                rt.store8(text + n, 0)
+                // The platform helper's /proc/self/cwd denotes the launch cwd.
+                if n == 14 && rt.load64(text) == 0x65732f636f72702f && rt.load32(text + 8) == 0x632f666c
+                    && rt.load16(text + 12) == 0x6477 { rt.store16(text, 46) }
+                let fd = c.open(text, directory_flags())
+                ok = fd >= 0i32
+                if ok {
+                    let p = c.calloc(1, 24)
+                    if p == 0 {
+                        let closed = c.hirsel_core_host_close(rt.u64(fd))
+                        ok = false
+                    } else {
+                        rt.store64(p, rt.load64(cfg + 136))
+                        rt.store64(p + 8, r)
+                        rt.store64(p + 16, rt.u64(fd))
+                        rt.store64(cfg + 136, p)
+                    }
+                }
+            }
+        }
+        i = i + 1
+    }
+    ok
+}
+
+@private_kernel
+fn close_unix_roots(cfg: u64) noalloc {
+    let mut p = rt.load64(cfg + 136)
+    while p != 0 {
+        let next = rt.load64(p)
+        let closed = c.hirsel_core_host_close(rt.load64(p + 16))
+        c_void.free(p)
+        p = next
+    }
+}
+
+// For connect pin the entire endpoint. For bind pin only the parent
+// and pass one validated leaf to the kernel. No second path walk.
+@private_kernel
+fn pin_endpoint(ctx: u64, net: u64, root: u64, path: u64, direction: u64, n: u64) -> u64 noalloc {
+    let cfg = config_of(ctx)
+    let input = rt.load64(cfg + 48)
+    let mut pin = 0 - 1
+    if live_network(ctx, net) && input != 0 && n < 4096 && net_path(path)
+        && unix_allowed(ctx, net, root, path, direction) {
+        let r = unix_root(input, root, path, direction)
+        let mut p = rt.load64(cfg + 136)
+        while p != 0 && rt.load64(p + 8) != r { p = rt.load64(p) }
+        if p != 0 {
+            let dir = rt.load64(p + 16)
+            if n == 0 {
+                pin = duplicate_directory(dir)
+            } else {
+                let text = rt.stack_alloc(4096, 8)
+                rt.copy(text, rt.load64(path), n)
+                rt.store8(text + n, 0)
+                let flags = if direction == 1 { rt.u64(directory_flags()) } else { 0x200000 }
+                pin = c.hirsel_core_host_beneath(dir, text, flags, 0, 0, rt.stack_alloc(24, 8))
+            }
         }
     }
-    socket
+    pin
 }
 
 @private_kernel
@@ -94,18 +149,12 @@ pub fn hirsel_core_host_connect_unix(
     at: u64,
     site: u64,
 ) -> Outcome noalloc {
-    let input = rt.load64(config_of(ctx) + 48)
     if c.hirsel_core_poll_cancel(ctx, site) != 0u8 {
         cancelled()
-    } else if !live_network(ctx, net) || !unix_allowed(ctx, net, root, path) || input == 0 || !valid_until(ctx, kind, clock) {
+    } else if !valid_until(ctx, kind, clock) {
         denied()
     } else {
-        let r = unix_root(input, root, path)
-        let pin = if r == 0 {
-            0 - 1
-        } else {
-            pin_endpoint(r, path)
-        }
+        let pin = pin_endpoint(ctx, net, root, path, 0, rt.load64(path + 8))
         if rt.sys_errno(pin) != 0 {
             net_error(rt.sys_errno(pin))
         } else {
@@ -124,7 +173,7 @@ pub fn hirsel_core_host_connect_unix(
 }
 
 @private_kernel
-fn unix_allowed(ctx: u64, net: u64, root: u64, path: u64) -> bool noalloc {
+fn unix_allowed(ctx: u64, net: u64, root: u64, path: u64, direction: u64) -> bool noalloc {
     let labels = rt.load64(root + 8)
     let n = rt.load64(path + 8)
     let mut layer = net_layer(ctx, net)
@@ -135,7 +184,7 @@ fn unix_allowed(ctx: u64, net: u64, root: u64, path: u64) -> bool noalloc {
         while !allowed && i < rt.load64(layer + 32) {
             let r = layer + 40 + i * 88
             let text = rt.load64(r + 32)
-            allowed = rt.load8(r) == 4 && rt.load8(r + 1) == 0
+            allowed = rt.load8(r) == 4 && rt.load8(r + 1) == direction
                 && rt.load64(r + 8) == labels && rt.load64(r + 40) == labels + n
                 && same(text, rt.load64(root), labels) && same(text + labels, rt.load64(path), n)
             i = i + 1
@@ -143,4 +192,61 @@ fn unix_allowed(ctx: u64, net: u64, root: u64, path: u64) -> bool noalloc {
         layer = rt.load64(layer + 24)
     }
     allowed
+}
+
+// Reserve the descriptor record before bind. A failure after a successful
+// bind must preserve the node and report BoundNotListening with errno.
+@private_kernel
+fn bind_unix(ctx: u64, pin: u64, leaf: u64, n: u64, backlog: u16) -> Outcome noalloc {
+    let addr = rt.stack_alloc(112, 8)
+    let start = proc_address(addr, pin)
+    let size = start + n + 1
+    let mut answer = denied()
+    if n != 0 && size <= 110 {
+        rt.store8(addr + start - 1, 47)
+        rt.copy(addr + start, leaf, n)
+        rt.store8(addr + start + n, 0)
+        let record = c.calloc(1, 56)
+        if record == 0 {
+            answer = result(0, 13, 0)
+        } else {
+            let fd = c.hirsel_core_host_socket(1, 0x80801, 0)
+            let mut rc = fd
+            if rt.sys_errno(fd) == 0 {
+                rc = c.hirsel_core_host_bind(fd, addr, size)
+                if rc == 0 {
+                    rc = c.hirsel_core_host_sys_listen(fd, rt.u64(backlog))
+                    if rc == 0 {
+                        rt.store64(record + 16, 1)
+                        rt.store64(record + 24, fd)
+                        rt.store64(record + 32, 4)
+                        answer = result(insert(config_of(ctx), record), 0, 0)
+                    } else { answer = result(0, 10 | (rt.sys_errno(rc) << 32), 0) }
+                } else { answer = net_error(rt.sys_errno(rc)) }
+                if rc != 0 { let closed = c.hirsel_core_host_close(fd) }
+            } else { answer = net_error(rt.sys_errno(fd)) }
+            if rc != 0 { c_void.free(record) }
+        }
+    }
+    answer
+}
+
+@private_kernel
+pub fn hirsel_core_host_listen_unix(ctx: u64, net: u64, root: u64, path: u64, backlog: u16, site: u64) -> Outcome noalloc {
+    let n = rt.load64(path + 8)
+    let name = rt.load64(path)
+    if c.hirsel_core_poll_cancel(ctx, site) != 0u8 { cancelled() }
+    else if backlog == 0u16 || n == 0 || n >= 4096 { denied() }
+    else {
+        let mut split = n
+        while split != 0 && rt.load8(name + split - 1) != 47 { split = split - 1 }
+        let count = if split == 0 { 0 } else { split - 1 }
+        let pin = pin_endpoint(ctx, net, root, path, 1, count)
+        if rt.sys_errno(pin) != 0 { denied() }
+        else {
+            let answer = bind_unix(ctx, pin, name + split, n - split, backlog)
+            let closed = c.hirsel_core_host_close(pin)
+            answer
+        }
+    }
 }
