@@ -219,12 +219,29 @@ Call `hirsel_core_host_io(ctx, 226, 0, src, 0, site)` with a pointer to a
 bytes. Success returns the virtual Random handle in `value`, with all other
 fields zero. Admission refusal returns error 1, requested bytes in `value`
 and available bytes in `written`. The global ELF function
-`hirsel_core_provide_random_tape` marks support without a new import slot.
+`hirsel_core_host_random_tape` marks support for op 226. Older shells already
+exported the underlying `hirsel_core_provide_random_tape` provider.
 
 X25519 key shares draw exactly 32 bytes from the supplied Random. A short
 tape raises Bounds at the call site and leaves the public output unchanged.
 Use a tape for deterministic fixtures. Production key generation needs a
 live Random grant.
+
+## Signing public keys (TLS-5)
+
+Call `hirsel_core_host_io(ctx, 227, key, operand, 0, site)`. The operand
+points to two native u64 words `[alg, out*]`, where `out*` points to a
+mutable `[data, len, capacity]` byte buffer. The global ELF function
+`hirsel_core_secret_public_key(ctx, key, alg, out, site)` marks op 227
+support. Neither op 226 nor op 227 adds an import slot.
+
+Success appends the Ed25519 public key (alg 0, 32 bytes) or uncompressed
+P-256 point (alg 1, 65 bytes) and returns the appended length in `value`.
+Other fields are zero. No Random is required. The operation checks, in order,
+the matching signing permission (error 1 Denied), the PKCS#8 document
+(error 2 Invalid), and spare room (error 4 Capacity, with requested bytes
+in `value` and available bytes in `written`). A TLS-only grant cannot export
+a public key. Refusals and cancellation (status 1) leave the buffer unchanged.
 
 ## Sealed credential fetch (TLS-7)
 
