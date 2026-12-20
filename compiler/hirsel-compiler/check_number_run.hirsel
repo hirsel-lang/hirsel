@@ -351,6 +351,7 @@ fn ct_start(
             GoRead(b)
         }
         Format(fields: r, ..) => ct_items(m, c, mut ev, e, JOB_FORMAT, r, 0, list.len(ev.ops)),
+        Closure(..) => GoDone(ct_closure(c, mut ev, e)),
         _ => GoDone(CtNonConst),
     }
 }
@@ -361,11 +362,11 @@ fn ct_literal(m: source.syntax.Module, c: Ctx, mut ev: CtEval, e: source.syntax.
     if types.static_buffer(c.tys, c.types[at]) {
         let at = static_offset(c.bits[at])
         let n: u64 = int.widen(list.word_le::[u32](c.statics, at))
-        if ev.byte_count + n > CT_MAX_POOL { return CtHost }
+        if ev.byte_count + n > CT_MAX_BYTES { return CtHost }
         ct_buffer(mut ev, clone(list.slice(c.statics, at + 8, at + 8 + n)))
     } else if source.syntax.token(m, t).kind == source.lex.BYTES {
         let mut data: Bytes = list.new()
-        if !source.lex.decode(m.source, source.syntax.token(m, t), mut data, CT_MAX_POOL - ev.byte_count) {
+        if !source.lex.decode(m.source, source.syntax.token(m, t), mut data, CT_MAX_BYTES - ev.byte_count) {
             return CtHost
         }
         ct_buffer(mut ev, take data)
@@ -385,6 +386,13 @@ fn ct_const(m: source.syntax.Module, c: Ctx, mut ev: CtEval, e: source.syntax.Ex
     }
     let k: u64 = int.widen(c.target[at])
     if m.constants[k].value.index == source.syntax.NO_BODY { return GoDone(CtNonConst) }
+    for r in 0u64 .. list.len(ev.read_consts) {
+        if ev.read_consts[r] == k {
+            let v = ev.read_vals[r]
+            ct_share(mut ev, v)
+            return GoDone(CtOk(v))
+        }
+    }
     let base = list.len(ev.ops)
     list.push(mut ev.ops, CtBits(ev.frame))
     list.push(mut ev.ops, CtBits(ev.steps))
@@ -397,7 +405,7 @@ fn ct_const(m: source.syntax.Module, c: Ctx, mut ev: CtEval, e: source.syntax.Ex
     for w in [fl, fh, fs, charged] {
         list.push(mut ev.ops, CtBits(w))
     }
-    ct_job(mut ev, e, JOB_CONST, 0, base, 0, CtUnit)
+    ct_job(mut ev, e, JOB_CONST, k, base, 0, CtUnit)
     if c.const_state[k] == DEFERRED {
         match ct_enter(mut ev) {
             CtOk(_) => {}
@@ -409,7 +417,7 @@ fn ct_const(m: source.syntax.Module, c: Ctx, mut ev: CtEval, e: source.syntax.Ex
 }
 
 // End a read constant's run: the reader's frame, steps and activations come back.
-fn ct_const_end(mut ev: CtEval, base: u64, r: CtStep) -> CtGo {
+fn ct_const_end(mut ev: CtEval, k: u64, base: u64, r: CtStep) -> CtGo {
     ev.depth -= 1
     ev.steps = ct_word(ev, base + 1)
     ev.active = ct_word(ev, base + 2)
@@ -418,6 +426,11 @@ fn ct_const_end(mut ev: CtEval, base: u64, r: CtStep) -> CtGo {
     ev.frame = ct_word(ev, base)
     let floors = (ct_word(ev, base + 3), ct_word(ev, base + 4), ct_word(ev, base + 5), ct_word(ev, base + 6))
     ct_run_end(mut ev, floors, r)
+    if let CtOk(v) = r {
+        list.push(mut ev.read_consts, k)
+        list.push(mut ev.read_vals, v)
+        ct_share(mut ev, v)
+    }
     ct_drop(mut ev, base, r)
 }
 
@@ -720,25 +733,35 @@ fn ct_range_step(
     GoEval(b)
 }
 
-// The iteration of group `for` `e` at item `i`.
+// The iteration of `for` `e` over group, bytes or list `src` at item `i`.
 fn ct_item_step(
     m: source.syntax.Module,
     c: Ctx,
     mut ev: CtEval,
     e: source.syntax.ExprId,
-    start: u64,
-    len: u64,
+    src: CtVal,
     i: u64,
 ) -> CtGo {
     let For(pattern: pt, body: b, ..) = source.syntax.expr(m, e) else { return GoDone(CtNonConst) }
+    let len: u64 = match src {
+        CtGroup(len: n, ..) => int.widen(n),
+        CtBuffer(k) => list.len(ev.buffers[k]),
+        CtList(k) => list.len(ev.lists[k]),
+        _ => return GoDone(CtNonConst),
+    }
     if i >= len {
         return GoDone(CtOk(CtUnit))
     }
-    let item = ev.pool[start + i]
+    let item = match src {
+        CtGroup(start: s, ..) => ev.pool[int.widen(s) + i],
+        CtBuffer(k) => CtBits(int.widen(ev.buffers[k][i])),
+        CtList(k) => ev.lists[k][i],
+        _ => CtUnit,
+    }
     if !ct_match_pat(m, c, mut ev, pt, item) {
         return GoDone(CtFail)
     }
-    ct_job(mut ev, e, JOB_FOR_ITEM, i, start, len, CtUnit)
+    ct_job(mut ev, e, JOB_FOR_ITEM, i, 0, 0, src)
     GoEval(b)
 }
 
@@ -823,7 +846,7 @@ fn ct_flow(m: source.syntax.Module, mut ev: CtEval, j: CtJob, r: CtStep) -> CtGo
     let e = j.e
     let p = j.phase
     if p == JOB_CONST {
-        return ct_const_end(mut ev, j.a, r)
+        return ct_const_end(mut ev, j.i, j.a, r)
     }
     if p == JOB_BLOCK {
         list.truncate(mut ev.locals, j.a)
@@ -942,6 +965,11 @@ fn ct_flow(m: source.syntax.Module, mut ev: CtEval, j: CtJob, r: CtStep) -> CtGo
             } else {
                 CtOk(CtBits(int.widen(ev.buffers[i][x])))
             },
+            CtList(i) => if x >= list.len(ev.lists[i]) {
+                CtBounds
+            } else {
+                CtOk(ev.lists[i][x])
+            },
             _ => CtNonConst,
         })
     }
@@ -970,7 +998,7 @@ fn ct_resume(
                     return GoDone(CtOutOfTime)
                 }
                 if p == JOB_FOR_ITEM {
-                    return ct_item_step(m, c, mut ev, e, j.a, j.b, j.i + 1)
+                    return ct_item_step(m, c, mut ev, e, j.v, j.i + 1)
                 }
                 let For(iter: it, ..) = source.syntax.expr(m, e) else { return GoDone(CtNonConst) }
                 let Interval(inclusive: inc, ..) = source.syntax.expr(m, it) else { return GoDone(CtNonConst) }
@@ -999,7 +1027,7 @@ fn ct_resume(
         let a = arg(m, args, j.i)
         if a.mode == source.syntax.TAKE { ct_moved(m, c, mut ev, a.value) }
         list.push(mut ev.ops, CtBits(int.widen(NONE)))
-        return ct_params(m, c, local_base, mut ev, e, args, j.i + 1, j.a, j.b)
+        return ct_params(m, c, local_base, mut ev, e, args, j.i + 1, j.a, j.b, j.v)
     }
     if p == JOB_ARG {
         let Call(args: args, ..) = source.syntax.expr(m, e) else { return ct_drop(mut ev, j.a, CtNonConst) }
@@ -1057,8 +1085,7 @@ fn ct_resume(
         return ct_stmts(m, c, mut ev, e, j.i + 1, j.a)
     }
     if p == JOB_FOR_ITER {
-        let CtGroup(start: start, len: len) = v else { return GoDone(CtNonConst) }
-        return ct_item_step(m, c, mut ev, e, int.widen(start), int.widen(len), 0)
+        return ct_item_step(m, c, mut ev, e, v, 0)
     }
     if p == JOB_SUBJECT {
         let Match(arms: arms, ..) = source.syntax.expr(m, e) else { return GoDone(CtNonConst) }

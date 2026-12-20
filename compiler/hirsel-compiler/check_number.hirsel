@@ -474,11 +474,16 @@ const CT_MAX_DEPTH: u64 = 65536
 
 const CT_MAX_POOL: u64 = 65536
 
+// The bytes and list items all of a host's snapshots may hold, apart from its pool.
+const CT_MAX_BYTES: u64 = 16777216
+
 type CtVal: plain + key =
     CtUnit
     | CtBits(u64)
     | CtText
     | CtBuffer(u64)
+    | CtList(u64)
+    | CtFn(lifted: u32, start: u32, len: u32)
     | CtTag(tag: u32, start: u32, len: u32)
     | CtGroup(start: u32, len: u32)
 
@@ -648,7 +653,7 @@ fn ct_called(
 ) -> CtGo {
     let at: u64 = int.widen(e.index)
     let kind = c.kind[at]
-    if kind != FUNCTION && kind != RECORD && kind != VARIANT {
+    if kind != FUNCTION && kind != RECORD && kind != VARIANT && kind != CALL_VALUE {
         match ct_enter(mut ev) {
             CtOk(_) => {}
             other => return GoDone(other),
@@ -659,7 +664,15 @@ fn ct_called(
         if signature_only(f) || f.generics.len > 0 && !f.codec_value {
             return GoDone(CtNonConst)
         }
-        return ct_params(m, c, local_base, mut ev, e, args, 0, list.len(ev.ops), list.len(ev.held))
+        return ct_params(m, c, local_base, mut ev, e, args, 0, list.len(ev.ops), list.len(ev.held), CtUnit)
+    }
+    if kind == CALL_VALUE {
+        let Call(callee: f, ..) = source.syntax.expr(m, e) else { return GoDone(CtNonConst) }
+        let fat: u64 = int.widen(f.index)
+        if c.kind[fat] != LOCAL { return GoDone(CtNonConst) }
+        let Some(callee) = ct_get(ev, c.target[fat]) else { return GoDone(CtNonConst) }
+        let CtFn(..) = callee else { return GoDone(CtNonConst) }
+        return ct_params(m, c, local_base, mut ev, e, args, 0, list.len(ev.ops), list.len(ev.held), callee)
     }
     if kind == RECORD || kind == VARIANT {
         return ct_items(m, c, mut ev, e, JOB_FIELDS, args, 0, list.len(ev.ops))
@@ -667,6 +680,12 @@ fn ct_called(
     if kind == STATIC_TEXT || kind == LIST_NEW && args.len == 0
         && types.element(c.tys, c.types[at]) == Some(types.U8) {
         return GoDone(ct_buffer(mut ev, list.new()))
+    }
+    if kind == LIST_NEW && args.len == 0 {
+        let Some(t) = types.element(c.tys, c.types[at]) else { return GoDone(CtNonConst) }
+        let Some(size) = types.logical_size(m, c.tys, c.field_ty, t) else { return GoDone(CtNonConst) }
+        let s = ct_storage_of(mut ev, 0, size)
+        return GoDone(ct_list_snapshot(mut ev, list.new(), s))
     }
     if kind == LIST_APPEND || kind == LIST_PUSH {
         if c.kind[int.widen(arg(m, args, 0).value.index)] != LOCAL { return GoDone(CtNonConst) }
@@ -682,7 +701,9 @@ fn ct_called(
     }
     let n: u64 = if kind == FLOAT_CALL {
         if is_constant(c, e) { 1 } else { 0 }
-    } else if kind == CHECKED || kind == WRAPPING || kind == SATURATING || kind == DIV_FLOOR || kind == UNWRAP_OR {
+    } else if kind == LIST_SLICE || kind == STRING_SLICE {
+        3
+    } else if kind == CHECKED || kind == WRAPPING || kind == STRING_RESERVE || kind == ASCII_DIGIT || kind == SATURATING || kind == DIV_FLOOR || kind == UNWRAP_OR {
         2
     } else if kind == ORDER {
         if c.target[at] < 2 { 2 } else { 3 }
@@ -690,7 +711,7 @@ fn ct_called(
         || kind == SAME_WORDS || kind == CLONE || kind == NARROW || kind == TRY_NARROW || kind == TRUNCATE
         || kind == WRAPPING_NEG || kind == COUNT_ONES || kind == LEADING_ZEROS || kind == TRAILING_ZEROS
         || kind == ILOG2 || kind == UNSIGNED_ABS || kind == INT_ABS || kind == TAG_IS || kind == UNWRAP
-        || kind == CHAR_FROM {
+        || kind == CHAR_FROM || kind == IS_ASCII_DIGIT {
         1
     } else {
         0
@@ -712,7 +733,8 @@ fn ct_admits(kind: u8, i: u64, v: CtVal) -> bool {
         }
     }
     if kind == FAIL || kind == LIST_LEN || kind == LIST_IS_EMPTY || kind == FREEZE_BYTES || kind == SAME_WORDS
-        || kind == CLONE || kind == TAG_IS || kind == UNWRAP {
+        || kind == CLONE || kind == TAG_IS || kind == UNWRAP || (kind == LIST_SLICE || kind == STRING_SLICE) && i == 0
+        || kind == STRING_RESERVE && i == 0 {
         return true
     }
     match v {
@@ -756,12 +778,24 @@ fn ct_builtin(
         return CtFail
     }
     if kind == LIST_LEN || kind == LIST_IS_EMPTY {
-        let CtBuffer(i) = x else { return CtNonConst }
-        let n = list.len(ev.buffers[i])
+        let n = match x {
+            CtBuffer(i) => list.len(ev.buffers[i]),
+            CtList(i) => list.len(ev.lists[i]),
+            _ => return CtNonConst,
+        }
         return CtOk(CtBits(if kind == LIST_LEN { n } else if n == 0 { 1 } else { 0 }))
     }
     if kind == FREEZE_BYTES || kind == SAME_WORDS {
         return CtOk(x)
+    }
+    if kind == LIST_SLICE || kind == STRING_SLICE {
+        let CtBits(hi) = vals[2] else { return CtNonConst }
+        return ct_slice(mut ev, x, b, hi, kind == STRING_SLICE)
+    }
+    if kind == STRING_RESERVE {
+        let x0 = arg(m, args, 0).value
+        if c.kind[int.widen(x0.index)] != LOCAL { return CtNonConst }
+        return ct_reserve(mut ev, c.target[int.widen(x0.index)], b)
     }
     if kind == CLONE {
         let Some(size) = types.logical_size(m, c.tys, c.field_ty, c.types[int.widen(arg(m, args, 0).value.index)]) else {
@@ -881,6 +915,15 @@ fn ct_builtin(
         }
         return CtOk(vals[1])
     }
+    if kind == IS_ASCII_DIGIT {
+        return CtOk(CtBits(if a >= 48 && a <= 57 { 1 } else { 0 }))
+    }
+    if kind == ASCII_DIGIT {
+        let lower = a | 32
+        let d = if a >= 48 && a <= 57 { a - 48 } else if lower >= 97 && lower <= 122 { lower - 87 } else { 36 }
+        if d < b { return ct_some(mut ev, d) }
+        return CtOk(CtTag(tag: 0, start: 0, len: 0))
+    }
     if kind == CHAR_FROM {
         if a <= 1114111 && !(a >= 55296 && a <= 57343) {
             return ct_some(mut ev, a)
@@ -888,6 +931,28 @@ fn ct_builtin(
         return CtOk(CtTag(tag: 0, start: 0, len: 0))
     }
     CtNonConst
+}
+
+// A view of `x` from `lo` up to `hi` on its own storage (core: slices).
+fn ct_slice(mut ev: CtEval, x: CtVal, lo: u64, hi: u64, text: bool) -> CtStep {
+    match x {
+        CtBuffer(i) => {
+            let n = list.len(ev.buffers[i])
+            if lo > hi || hi > n { return CtBounds }
+            if text && (lo < n && (ev.buffers[i][lo] & 0xc0) == 0x80 || hi < n && (ev.buffers[i][hi] & 0xc0) == 0x80) {
+                return CtBounds
+            }
+            let data = clone(list.slice(ev.buffers[i], lo, hi))
+            ct_snapshot(mut ev, take data, ev.store[i])
+        }
+        CtList(i) => {
+            let n = list.len(ev.lists[i])
+            if lo > hi || hi > n { return CtBounds }
+            let items = clone(list.slice(ev.lists[i], lo, hi))
+            ct_list_snapshot(mut ev, take items, ev.list_store[i])
+        }
+        _ => CtNonConst,
+    }
 }
 
 // `Some(x)` of a word.
@@ -910,13 +975,15 @@ fn ct_params(
     i: u64,
     base: u64,
     held: u64,
+    callee: CtVal,
 ) -> CtGo {
     for k in i .. int.widen(args.len) {
         let a = arg(m, args, k)
         if a.mode != source.syntax.MUT {
-            ct_job(mut ev, e, JOB_PARAM, k, base, held, CtUnit)
+            ct_job(mut ev, e, JOB_PARAM, k, base, held, callee)
             return GoEval(a.value)
         }
+        if let CtFn(..) = callee { return ct_drop(mut ev, base, CtNonConst) }
         let Name(..) = source.syntax.expr(m, a.value) else {
             return ct_drop(mut ev, base, CtNonConst)
         }
@@ -943,11 +1010,20 @@ fn ct_params(
         return ct_drop(mut ev, base, CtDeep)
     }
     let at: u64 = int.widen(e.index)
-    let fn_idx: u64 = int.widen(c.target[at])
     let saved_frame = ev.frame
     let locals = list.len(ev.locals)
     ev.frame = locals
-    let param_base = local_base[fn_idx]
+    let (param_base, body) = match callee {
+        CtFn(lifted: l, start: s, len: n) => {
+            let lifted = c.lifted[int.widen(l)]
+            for k in 0u64 .. int.widen(n) {
+                let v = ev.pool[int.widen(s) + k]
+                ct_bind(mut ev, lifted.captures[k], v)
+            }
+            (lifted.first, lifted.body)
+        }
+        _ => (local_base[int.widen(c.target[at])], m.functions[int.widen(c.target[at])].body),
+    }
     for k in 0u64 .. list.len(arg_vals) {
         let p_local: u32 = param_base + int.narrow(k)
         ct_bind(mut ev, p_local, arg_vals[k])
@@ -955,7 +1031,7 @@ fn ct_params(
     ev.depth += 1
     ev.active += 1
     ct_job(mut ev, e, JOB_CALL, locals, base, saved_frame, CtUnit)
-    GoEval(m.functions[fn_idx].body)
+    GoEval(body)
 }
 
 // Return from guest call job `j` with `r`: the callee's frame ends and each `mut`
@@ -971,7 +1047,7 @@ fn ct_returned(
     ev.active -= 1
     ev.depth -= 1
     let Call(args: args, ..) = source.syntax.expr(m, j.e) else { return ct_drop(mut ev, j.a, CtNonConst) }
-    let param_base = local_base[int.widen(c.target[int.widen(j.e.index)])]
+    let param_base = if c.kind[int.widen(j.e.index)] == FUNCTION { local_base[int.widen(c.target[int.widen(j.e.index)])] } else { 0 }
     let mut out_muts: List[CtVal] = list.new()
     for k in 0u64 .. int.widen(args.len) {
         let v = if ct_word(ev, j.a + 2 * k + 1) != int.widen(NONE) {
@@ -1005,13 +1081,30 @@ fn ct_shared(ev: CtEval, start: u64) -> bool {
     start < list.len(ev.shared) && ev.shared[start]
 }
 
+// Function literal `e` (kind CLOSURE) with its captures' values. A scoped literal's captures
+// cannot change while it lives, so the values it reads are those it was made with.
+fn ct_closure(c: Ctx, mut ev: CtEval, e: source.syntax.ExprId) -> CtStep {
+    let at: u64 = int.widen(e.index)
+    if c.kind[at] != CLOSURE { return CtNonConst }
+    let lifted = c.lifted[int.widen(c.target[at])]
+    if list.len(lifted.writes) > 0 { return CtNonConst }
+    let mut items: List[CtVal] = list.new()
+    for local in lifted.captures {
+        let Some(v) = ct_get(ev, local) else { return CtNonConst }
+        ct_share(mut ev, v)
+        list.push(mut items, v)
+    }
+    let Some((start, len)) = ct_pool_push(mut ev, items) else { return CtHost }
+    CtOk(CtFn(lifted: c.target[at], start: start, len: len))
+}
+
 // A value read from storage now has a second holder. Mark every group it
 // reaches so a later store copies instead of writing through either holder.
 // Marked groups only reach marked groups, so a marked group ends the walk.
 fn ct_share(mut ev: CtEval, v: CtVal) {
     let (s, n, group) = match v {
         CtGroup(start: s, len: n) => (s, n, true),
-        CtTag(start: s, len: n, ..) => (s, n, false),
+        CtTag(start: s, len: n, ..) | CtFn(start: s, len: n, ..) => (s, n, false),
         _ => return,
     }
     let start: u64 = int.widen(s)

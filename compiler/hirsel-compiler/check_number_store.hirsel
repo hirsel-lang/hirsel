@@ -10,10 +10,16 @@
 type CtEval {
     unknown_text: bool,
     buffers: List[Bytes],
+    // Lists of other elements: per snapshot its items and storage.
+    lists: List[List[CtVal]],
+    list_store: List[u64],
+    read_consts: List[u64],
+    read_vals: List[CtVal],
     byte_count: u64,
     // Per buffer snapshot, its storage; per storage, its capacity and whether it died.
     store: List[u64],
     caps: List[u64],
+    sizes: List[u64],
     dead: List[bool],
     held: List[CtVal],
     charged: u64,
@@ -40,9 +46,14 @@ fn evaluator(b: Comptime) -> CtEval {
     CtEval(
         unknown_text: false,
         buffers: list.new(),
+        lists: list.new(),
+        list_store: list.new(),
+        read_consts: list.new(),
+        read_vals: list.new(),
         byte_count: 0,
         store: list.new(),
         caps: list.new(),
+        sizes: list.new(),
         dead: list.new(),
         held: list.new(),
         charged: 0,
@@ -116,7 +127,7 @@ fn ct_pool_push(mut ev: CtEval, items: List[CtVal]) -> Option[(u32, u32)] {
 // Whether `v` can reach a byte buffer, so it must be held as a temporary.
 fn ct_holds(v: CtVal) -> bool {
     match v {
-        CtBuffer(_) | CtGroup(..) | CtTag(..) => true,
+        CtBuffer(_) | CtList(_) | CtGroup(..) | CtTag(..) | CtFn(..) => true,
         _ => false,
     }
 }
@@ -131,13 +142,25 @@ fn ct_charge(n: u64) -> u64 {
     n + (8 - n % 8) % 8
 }
 
-// A new storage of capacity `cap`, charged to the run.
+// A new byte storage of capacity `cap`, charged to the run.
 fn ct_storage(mut ev: CtEval, cap: u64) -> u64 {
+    ct_storage_of(mut ev, cap, 1)
+}
+
+// A new storage of `cap` elements of logical size `size` (MEM-24), charged to the run.
+fn ct_storage_of(mut ev: CtEval, cap: u64, size: u64) -> u64 {
     let s = list.len(ev.caps)
     list.push(mut ev.caps, cap)
+    list.push(mut ev.sizes, size)
     list.push(mut ev.dead, false)
-    ev.charged += ct_charge(cap)
+    ev.charged += ct_charge(cap * size)
     s
+}
+
+// The capacity a collection grows to from `cap` to hold `needed` (MEM-24).
+fn ct_grown(cap: u64, needed: u64) -> u64 {
+    let doubled = if cap < 2 { 4u64 } else { 2 * cap }
+    if doubled < needed { needed } else { doubled }
 }
 
 // Mark every storage `v` reaches in `live`.
@@ -146,7 +169,13 @@ fn ct_mark(ev: CtEval, v: CtVal, mut live: List[bool], mut seen: List[bool]) {
     while let Some(x) = list.pop(mut work) {
         match x {
             CtBuffer(i) => { live[ev.store[i]] = true },
-            CtGroup(start: s, len: n) | CtTag(start: s, len: n, ..) => for k in 0u64 .. int.widen(n) {
+            CtList(i) => {
+                live[ev.list_store[i]] = true
+                for item in ev.lists[i] {
+                    if ct_holds(item) { list.push(mut work, item) }
+                }
+            },
+            CtGroup(start: s, len: n) | CtTag(start: s, len: n, ..) | CtFn(start: s, len: n, ..) => for k in 0u64 .. int.widen(n) {
                 let at = int.widen(s) + k
                 if !seen[at] {
                     seen[at] = true
@@ -163,8 +192,8 @@ fn ct_reaches_buffer(ev: CtEval, v: CtVal) -> bool {
     let mut work: List[CtVal] = [v]
     while let Some(x) = list.pop(mut work) {
         match x {
-            CtBuffer(_) => return true,
-            CtGroup(start: s, len: n) | CtTag(start: s, len: n, ..) => for k in 0u64 .. int.widen(n) {
+            CtBuffer(_) | CtList(_) => return true,
+            CtGroup(start: s, len: n) | CtTag(start: s, len: n, ..) | CtFn(start: s, len: n, ..) => for k in 0u64 .. int.widen(n) {
                 list.push(mut work, ev.pool[int.widen(s) + k])
             },
             _ => {}
@@ -188,7 +217,7 @@ fn ct_sweep(mut ev: CtEval) {
     ev.charged = 0
     for s in ev.floor_store .. list.len(ev.caps) {
         if !live[s] { ev.dead[s] = true }
-        if !ev.dead[s] { ev.charged += ct_charge(ev.caps[s]) }
+        if !ev.dead[s] { ev.charged += ct_charge(ev.caps[s] * ev.sizes[s]) }
     }
 }
 
@@ -204,11 +233,21 @@ fn ct_admit(mut ev: CtEval, n: u64) -> bool {
 // A snapshot of `data` on storage `s`. The host bounds all snapshots together.
 fn ct_snapshot(mut ev: CtEval, take data: Bytes, s: u64) -> CtStep {
     ev.byte_count += list.len(data)
-    if ev.byte_count > CT_MAX_POOL { return CtHost }
+    if ev.byte_count > CT_MAX_BYTES { return CtHost }
     let i = list.len(ev.buffers)
     list.push(mut ev.buffers, take data)
     list.push(mut ev.store, s)
     CtOk(CtBuffer(i))
+}
+
+// A snapshot of list `items` on storage `s`. The host bounds all snapshots together.
+fn ct_list_snapshot(mut ev: CtEval, take items: List[CtVal], s: u64) -> CtStep {
+    ev.byte_count += list.len(items)
+    if ev.byte_count > CT_MAX_BYTES { return CtHost }
+    let i = list.len(ev.lists)
+    list.push(mut ev.lists, take items)
+    list.push(mut ev.list_store, s)
+    CtOk(CtList(i))
 }
 
 // A buffer of capacity 0: an empty list, or a static literal, which charges nothing.
@@ -227,7 +266,22 @@ fn ct_copy(mut ev: CtEval, v: CtVal) -> CtStep {
             let data = clone(ev.buffers[i])
             ct_snapshot(mut ev, take data, s)
         },
-        CtGroup(start: s, len: n) | CtTag(start: s, len: n, ..) => {
+        CtList(i) => {
+            let n = list.len(ev.lists[i])
+            let size = ev.sizes[ev.list_store[i]]
+            let mut items: List[CtVal] = list.new()
+            for k in 0u64 .. n {
+                let item = ev.lists[i][k]
+                match ct_copy(mut ev, item) {
+                    CtOk(x) => list.push(mut items, x),
+                    other => return other,
+                }
+            }
+            if !ct_admit(mut ev, ct_charge(n * size)) { return CtBytes }
+            let s = ct_storage_of(mut ev, n, size)
+            ct_list_snapshot(mut ev, take items, s)
+        },
+        CtGroup(start: s, len: n) | CtTag(start: s, len: n, ..) | CtFn(start: s, len: n, ..) => {
             if !ct_reaches_buffer(ev, v) { return CtOk(v) }
             let mut items: List[CtVal] = list.new()
             for k in 0u64 .. int.widen(n) {
@@ -240,6 +294,7 @@ fn ct_copy(mut ev: CtEval, v: CtVal) -> CtStep {
             let Some((start, len)) = ct_pool_push(mut ev, items) else { return CtHost }
             match v {
                 CtTag(tag: t, ..) => CtOk(CtTag(tag: t, start: start, len: len)),
+                CtFn(lifted: l, ..) => CtOk(CtFn(lifted: l, start: start, len: len)),
                 _ => CtOk(CtGroup(start: start, len: len)),
             }
         },
@@ -269,35 +324,97 @@ fn ct_append(
     value: CtVal,
 ) -> CtStep {
     let local = c.target[int.widen(arg(m, args, 0).value.index)]
+    if let Some(CtList(i)) = ct_get(ev, local) {
+        if !push { return CtNonConst }
+        return ct_list_push(mut ev, local, i, value)
+    }
     let Some(CtBuffer(i)) = ct_get(ev, local) else { return CtNonConst }
     let n = list.len(ev.buffers[i])
-    let extra = match value {
-        CtBits(x) if push && x <= 255 => 1u64,
-        CtBuffer(j) if !push => list.len(ev.buffers[j]),
+    let scalar = c.types[int.widen(arg(m, args, 1).value.index)] == types.CHAR
+    let mut added: Bytes = list.new()
+    match value {
+        CtBits(x) if push && x <= 255 => list.push(mut added, int.narrow(x)),
+        CtBits(x) if scalar => ct_utf8(mut added, x),
+        CtBuffer(j) if !push => { added = clone(ev.buffers[j]) }
         _ => return CtNonConst,
     }
+    let extra = list.len(added)
     if !push && !ct_work(mut ev, extra, 4096) { return CtOutOfTime }
-    if ev.byte_count + n + extra > CT_MAX_POOL { return CtHost }
+    if ev.byte_count + n + extra > CT_MAX_BYTES { return CtHost }
     let old = ev.store[i]
     let cap = ev.caps[old]
     let mut s = old
     if n + extra > cap {
-        let mut grown = if cap < 2 { 4u64 } else { 2 * cap }
-        if grown < n + extra { grown = n + extra }
+        let grown = ct_grown(cap, n + extra)
         if !ct_admit(mut ev, ct_charge(grown)) { return CtBytes }
         s = ct_storage(mut ev, grown)
         ev.dead[old] = true
         ev.charged -= ct_charge(cap)
     }
     let mut next = clone(ev.buffers[i])
-    match value {
-        CtBits(x) => list.push(mut next, int.narrow(x)),
-        CtBuffer(j) => list.append(mut next, ev.buffers[j]),
-        _ => return CtNonConst,
-    }
+    list.append(mut next, added)
     let CtOk(v) = ct_snapshot(mut ev, take next, s) else { return CtHost }
     if !ct_set(mut ev, local, v) { return CtNonConst }
     CtOk(CtUnit)
+}
+
+// Push `value` onto list `i`, the value of `local`, growing its storage by MEM-24.
+fn ct_list_push(mut ev: CtEval, local: u32, i: u64, value: CtVal) -> CtStep {
+    let n = list.len(ev.lists[i])
+    if ev.byte_count + n + 1 > CT_MAX_BYTES { return CtHost }
+    let old = ev.list_store[i]
+    let cap = ev.caps[old]
+    let size = ev.sizes[old]
+    let mut s = old
+    if n + 1 > cap {
+        let grown = ct_grown(cap, n + 1)
+        if !ct_admit(mut ev, ct_charge(grown * size)) { return CtBytes }
+        s = ct_storage_of(mut ev, grown, size)
+        ev.dead[old] = true
+        ev.charged -= ct_charge(cap * size)
+    }
+    let mut next = clone(ev.lists[i])
+    list.push(mut next, value)
+    let CtOk(v) = ct_list_snapshot(mut ev, take next, s) else { return CtHost }
+    if !ct_set(mut ev, local, v) { return CtNonConst }
+    CtOk(CtUnit)
+}
+
+// Leave the capacity of string `local` at least its length and `n` (core: `reserve`).
+fn ct_reserve(mut ev: CtEval, local: u32, n: u64) -> CtStep {
+    let Some(CtBuffer(i)) = ct_get(ev, local) else { return CtNonConst }
+    let len = list.len(ev.buffers[i])
+    let old = ev.store[i]
+    let cap = ev.caps[old]
+    if len + n <= cap { return CtOk(CtUnit) }
+    let grown = ct_grown(cap, len + n)
+    if !ct_admit(mut ev, ct_charge(grown)) { return CtBytes }
+    let s = ct_storage(mut ev, grown)
+    ev.dead[old] = true
+    ev.charged -= ct_charge(cap)
+    let data = clone(ev.buffers[i])
+    let CtOk(v) = ct_snapshot(mut ev, take data, s) else { return CtHost }
+    if !ct_set(mut ev, local, v) { return CtNonConst }
+    CtOk(CtUnit)
+}
+
+// Append scalar `x` encoded as UTF-8.
+fn ct_utf8(mut out: Bytes, x: u64) {
+    if x < 0x80 {
+        list.push(mut out, int.narrow(x))
+    } else if x < 0x800 {
+        list.push(mut out, int.narrow(0xc0 | (x >> 6)))
+        list.push(mut out, int.narrow(0x80 | (x & 0x3f)))
+    } else if x < 0x10000 {
+        list.push(mut out, int.narrow(0xe0 | (x >> 12)))
+        list.push(mut out, int.narrow(0x80 | ((x >> 6) & 0x3f)))
+        list.push(mut out, int.narrow(0x80 | (x & 0x3f)))
+    } else {
+        list.push(mut out, int.narrow(0xf0 | (x >> 18)))
+        list.push(mut out, int.narrow(0x80 | ((x >> 12) & 0x3f)))
+        list.push(mut out, int.narrow(0x80 | ((x >> 6) & 0x3f)))
+        list.push(mut out, int.narrow(0x80 | (x & 0x3f)))
+    }
 }
 
 // A whole local of an owning type, named where its value moves, leaves its slot (OWN-5).
