@@ -1684,6 +1684,73 @@ fn udp_send_outcome(mut l: Lower, vs: List[ir.ValueId]) -> ir.ValueId {
     out
 }
 
+// The LP64 PacketCarrier is eight words. Load the whole carrier before
+// expanding it in place into Direct's nineteen-word UdpPacket variant.
+fn udp_rx_row(mut l: Lower, src: ir.ValueId, dst: ir.ValueId) {
+    let v = read_words(mut l, src, 0, 8)
+    let zero = constant(mut l, 0)
+    let family = live_bits(mut l, v[5], 0, 255)
+    let mut row: List[ir.ValueId] = [zero, family]
+    for i in 0u64 .. 8 {
+        let v4 = if i < 4 { live_bits(mut l, v[5], 16 + 8 * i, 255) } else { zero }
+        let v6 = live_bits(mut l, v[5 + (i + 1) / 4], (i + 1) % 4 * 16, 65535)
+        list.push(mut row, select(mut l, family, v6, v4))
+    }
+    let port = live_bits(mut l, v[7], 16, 65535)
+    let truncated = live_bits(mut l, v[7], 32, 255)
+    let ecn = live_bits(mut l, v[7], 40, 255)
+    list.append(mut row, [port, v[3], v[4], truncated, ecn])
+    // Option[RxStamp] uses domain 2 for None in the host carrier.
+    let domain = live_bits(mut l, v[2], 0, 255)
+    let quality = live_bits(mut l, v[2], 8, 255)
+    let none = constant(mut l, 2)
+    let present = compare(mut l, ir.Ne, types.U64, domain, none)
+    list.push(mut row, present)
+    for item in [domain, quality, v[1]] {
+        list.push(mut row, select(mut l, present, item, zero))
+    }
+    store_words(mut l, dst, 0, row)
+}
+
+fn udp_recv_outcome(mut l: Lower, vs: List[ir.ValueId]) -> ir.ValueId {
+    // Lend only the spare suffix. Expand backwards so writing a Direct
+    // row never overlaps a carrier that has yet to be read.
+    let data = read_word(mut l, vs[2], 0)
+    let used = read_word(mut l, vs[2], 1)
+    let cap = read_word(mut l, vs[2], 2)
+    let spare = wrap(mut l, ir.Sub, cap, used)
+    let stride = constant(mut l, 19 * 8)
+    let offset = wrap(mut l, ir.Mul, used, stride)
+    let rows = wrap(mut l, ir.Add, data, offset)
+    let zero = constant(mut l, 0)
+    let packets = scratch_words(mut l, 3)
+    store_words(mut l, packets, 0, [rows, zero, spare])
+    let out = live_outcome(mut l, "live_udp_recv", [vs[0], vs[1], packets, vs[3], vs[4], vs[5]])
+    let count = read_word(mut l, packets, 1)
+    let head = block(mut l, 1)
+    let expand = block(mut l, 0)
+    let done = block(mut l, 0)
+    jump(mut l, head, [count])
+    l.cur = Some(head)
+    let left = one(params_of(l, head))
+    let more = compare(mut l, ir.Ne, types.U64, left, zero)
+    branch(mut l, more, expand, done)
+    l.cur = Some(expand)
+    let step = constant(mut l, 1)
+    let i = wrap(mut l, ir.Sub, left, step)
+    let width = constant(mut l, 64)
+    let from = wrap(mut l, ir.Mul, i, width)
+    let to = wrap(mut l, ir.Mul, i, stride)
+    let src = wrap(mut l, ir.Add, rows, from)
+    let dst = wrap(mut l, ir.Add, rows, to)
+    udp_rx_row(mut l, src, dst)
+    jump(mut l, head, [i])
+    l.cur = Some(done)
+    let size = wrap(mut l, ir.Add, used, count)
+    store_word(mut l, vs[2], 1, size)
+    out
+}
+
 fn live_net_result(
     mut l: Lower,
     out: ir.ValueId,
@@ -1747,6 +1814,7 @@ fn live_operation(
 ) -> Result[Option[Values], String] {
     if is_host {
         if name != "udp_send"
+            && name != "udp_recv"
             && name != "udp_bind"
             && name != "udp_local_addr"
             && name != "listen"
@@ -1782,6 +1850,8 @@ fn live_operation(
     }
     let out = if name == "udp_send" {
         udp_send_outcome(mut l, vs)
+    } else if name == "udp_recv" {
+        udp_recv_outcome(mut l, vs)
     } else if name == "udp_local_addr" {
         live_outcome(mut l, "live_udp_local_addr", [vs[0]])
     } else {
@@ -1795,6 +1865,6 @@ fn live_operation(
         }
         live_outcome(mut l, "live_\(name)", take call_args)
     }
-    let addr = name != "udp_send" && name != "connect"
+    let addr = name == "udp_bind" || name == "udp_local_addr" || name == "listen"
     Ok(Some(Some(live_net_result(mut l, out, words(m, c, ty), addr, name != "udp_local_addr"))))
 }
