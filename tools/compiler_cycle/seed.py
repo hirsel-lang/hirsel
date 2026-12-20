@@ -217,9 +217,9 @@ def read_sources(compiler_root: Path):
 NATIVE_HELPERS = ("pack_host", "hirsel-fault-laws")
 NATIVE_SEEDS = {
     ("linux", "x86_64"): {
-        "url": "https://github.com/hirsel-lang/hirsel/releases/download/bootstrap-4fd323e2/hirsel-seed-x86_64-unknown-linux-gnu.tar.gz",
-        "archive_sha256": "0a4a56b0701323c909bd79b647814c6e682bb560fac1025b2884afb1810c7705",
-        "executable_sha256": "595fc3d07c6e275a44a54adeb3ddb1fa2583c67d5653a01652b18cdb400903c7",
+        "url": "https://github.com/hirsel-lang/hirsel/releases/download/bootstrap-88431030/hirsel-seed-x86_64-unknown-linux-gnu.tar.gz",
+        "archive_sha256": "ddb44128d920f7250767b823623b471e7af9c950430be987f0ae98ddeea2b8f9",
+        "executable_sha256": "019957a8b8f105fcb94da6ac32522f9fbd401b9c5d12293c239321701b51f1e1",
     },
 }
 
