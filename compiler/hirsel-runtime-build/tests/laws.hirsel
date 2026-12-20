@@ -1,0 +1,136 @@
+fn build(text: String, format: String) -> Result[Bytes, String] {
+    compile_runtime("--runtime-build", format, clone(string.as_bytes(text)))
+}
+
+fn wrapper(body: String) -> String {
+    "@private_kernel\npub fn hirsel_core_test(p: u64, x: u64) -> u64 noalloc {\n\(body)\n}\n"
+}
+
+@test
+fn indexed_object_has_only_declared_definitions_and_calls() -> Result[(), String] {
+    let source_text = wrapper("c.sum(rt.load64(p), x)")
+    let obj = build(source_text, "--emit=obj")?
+    let lib = build(source_text, "--emit=archive")?
+    assert(list.slice(obj, 0, 7) == b"\x7fELF\x02\x01\x01")
+    assert(list.word_le::[u16](obj, 16) == 1 && list.word_le::[u16](obj, 18) == 62)
+    assert(list.word_le::[u64](obj, 24) == 0)
+    let sections: u64 = list.word_le(obj, 40)
+    let sym: u64 = list.word_le(obj, sections + 3 * 64 + 24)
+    let names: u64 = list.word_le(obj, sections + 4 * 64 + 24)
+    let rel: u64 = list.word_le(obj, sections + 2 * 64 + 24)
+    assert(list.word_le::[u64](obj, sections + 3 * 64 + 32) == 72)
+    assert(list.word_le::[u32](obj, sym + 28) == 0x10012)
+    let name = names + int.widen::[u32, u64](list.word_le(obj, sym + 24))
+    assert(list.slice(obj, name, name + 17) == b"hirsel_core_test\x00")
+    assert(list.word_le::[u64](obj, rel + 8) == 0x200000004)
+    assert(list.word_le::[i64](obj, rel + 16) == -4)
+    assert(list.slice(lib, 0, 9) == b"!<arch>\n/")
+    assert(list.word_be::[u32](lib, 68) == 1)
+    let at = int.widen::[u32, u64](list.word_be(lib, 72))
+    assert(list.slice(lib, 76, 93) == b"hirsel_core_test\x00")
+    assert(list.slice(lib, at, at + 10) == b"runtime.o/")
+    assert(list.slice(lib, at + 60, list.len(lib)) == obj)
+    Ok(())
+}
+
+@test
+fn runtime_mode_and_declaration_are_both_required() -> Result[(), String] {
+    for body in [
+        "rt.load8(p)",
+        "rt.store16(p,x)\nx",
+        "rt.copy(p,x,1)\nx",
+        "rt.zero(p,x)\nx",
+        "rt.syscall(39)",
+        "c.f(x)",
+        "c_void.f(x)\nx",
+        "rt.atomic_load64(p,Acquire)",
+        "rt.atomic_store32(p,x,Release)\nx",
+        "rt.atomic_cas64(p,0,x,AcqRel)",
+        "rt.atomic_exchange64(p,x,SeqCst)",
+        "rt.fence(SeqCst)\nx",
+        "rt.atomic_fetch_add8(p,x,Relaxed)",
+        "rt.atomic_fetch_sub16(p,x,Relaxed)",
+        "rt.atomic_fetch_and32(p,x,Relaxed)",
+        "rt.atomic_fetch_or64(p,x,Relaxed)",
+        "rt.atomic_fetch_xor64(p,x,Relaxed)",
+    ] {
+        let text = wrapper(body)
+        let _ = build(text, "--emit=obj")?
+        let Error(_) = compile_runtime("build", "--emit=obj", clone(string.as_bytes(text))) else {
+            return Error("accepted \(body) outside runtime mode")
+        }
+        let plain = string.slice(text, 16, string.byte_len(text))
+        let Error(_) = build(plain, "--emit=obj") else {
+            return Error("unmarked function")
+        }
+    }
+    Ok(())
+}
+
+@test
+fn invalid_orders_signatures_and_arity_are_refused() -> Result[(), String] {
+    for body in [
+        "rt.atomic_load64(p, Release)",
+        "rt.atomic_store32(p,x,Acquire)\nx",
+        "rt.atomic_cas8(p,x,1,x)",
+        "rt.atomic_load8(p)",
+        "rt.fence(Relaxed)\nx",
+        "rt.atomic_fetch_add32(p,x,Unknown)",
+        "rt.syscall(1,2,3,4,5,6,7,8)",
+        "rt.store16(p,x)",
+        "rt.load16(p,x)",
+        "rt.load128(p)",
+        "rt.load8(unknown)",
+        "rt.atomic_load64(p,x,1,1,1,1,1,Acquire)",
+        "c.func(c.func(x,p))",
+        "hirsel_core_test(p)",
+        "rt.zero(p,1)\nc_void.f(p)\nc.f(p)",
+    ] {
+        let Error(_) = build(wrapper(body), "--emit=obj") else {
+            return Error("accepted \(body)")
+        }
+    }
+    let text = wrapper("x")
+    let Error(_) = build("\(text)\(text)", "--emit=obj") else {
+        return Error("duplicate symbol")
+    }
+    for declaration in [
+        "pub fn main() noalloc {}",
+        "pub fn hirsel_core_f() {}",
+        "pub fn hirsel_core_f(p: String) noalloc {}",
+        "fn hirsel_core_f() noalloc {}",
+    ] {
+        let Error(_) = build("@private_kernel\n\(declaration)\n", "--emit=obj") else {
+            return Error("accepted \(declaration)")
+        }
+    }
+    Ok(())
+}
+
+@test
+fn x86_ordering_preserves_the_store_load_barrier() -> Result[(), String] {
+    for order in ["Relaxed", "Release", "SeqCst"] {
+        let mut code: Bytes = []
+        let _ = intrinsic(mut code, "atomic_store64", 2, order)?
+        if order == "SeqCst" {
+            assert(code == b"\x48\x87\x37")
+        } else {
+            assert(code == b"\x48\x89\x37")
+        }
+    }
+    for order in ["Relaxed", "Acquire", "SeqCst"] {
+        let mut code: Bytes = []
+        let _ = intrinsic(mut code, "atomic_load64", 1, order)?
+        assert(code == b"\x48\x8b\x07")
+    }
+    for order in ["Acquire", "Release", "AcqRel", "SeqCst"] {
+        let mut code: Bytes = []
+        let _ = intrinsic(mut code, "fence", 0, order)?
+        if order == "SeqCst" {
+            assert(code == b"\x0f\xae\xf0")
+        } else {
+            assert(list.is_empty(code))
+        }
+    }
+    Ok(())
+}

@@ -1,0 +1,427 @@
+// Runtime functions are a closed word subset of the shared Hirsel grammar.
+// Values live in fixed frame slots across every C call, including calls
+// nested inside arguments. The register result of an expression is rax.
+type Kind: key = Word | Truth | Void
+
+type Signature: key {
+    count: u64,
+    result: Kind
+}
+
+type Local {
+    name: String,
+    slot: u64,
+    mutable: bool,
+    kind: Kind
+}
+
+type Frame {
+    locals: List[Local],
+    slots: u64,
+    peak: u64,
+}
+
+type Definition {
+    name: String,
+    start: u64,
+    size: u64
+}
+
+type Relocation {
+    at: u64,
+    index: u64
+}
+
+type Image {
+    code: Bytes,
+    defs: List[Definition],
+    imports: List[String],
+    names: Map[String, u64],
+    signatures: Map[String, Signature],
+    calls: List[Relocation],
+}
+
+fn spelling(m: source.syntax.Module, token: u32) -> String {
+    let span = source.syntax.token(m, token).span
+    let raw = list.slice(m.source, int.widen(span.start), source.lex.end(span))
+    result.unwrap(string.from_utf8(clone(raw)))
+}
+
+fn symbol(name: String) -> bool {
+    if string.byte_len(name) == 0 || string.byte_len(name) > 255 {
+        return false
+    }
+    for ch in string.as_bytes(name) {
+        if !(
+            ch == b'_'
+                || (ch >= b'a' && ch <= b'z')
+                || (ch >= b'A' && ch <= b'Z')
+                || (ch >= b'0' && ch <= b'9')
+        ) {
+            return false
+        }
+    }
+    true
+}
+
+fn scalar(m: source.syntax.Module, ty: source.syntax.TypeId) -> Result[Kind, String] {
+    if ty.anchor == source.syntax.NO_TOKEN {
+        match source.syntax.type_expr_of(m, ty) {
+            source.syntax.UnitType(..) => return Ok(Void),
+            source.syntax.Named(name: n, args: a) => {
+                if a.len == 0 && spelling(m, n) == "u64" {
+                    return Ok(Word)
+                }
+            },
+            _ => (),
+        }
+    }
+    Error("runtime ABI takes u64 words and returns u64 or ()")
+}
+
+fn lower(m: source.syntax.Module) -> Result[Image, String] {
+    if list.is_empty(m.functions)
+        || !list.is_empty(m.constants)
+        || !list.is_empty(m.records)
+        || !list.is_empty(m.sums)
+        || !list.is_empty(m.aliases)
+        || !list.is_empty(m.clones) {
+        return Error("expected only runtime functions")
+    }
+    let mut image = Image(
+        code: [],
+        defs: [],
+        imports: [],
+        names: map.new(),
+        signatures: map.new(),
+        calls: [],
+    )
+    for f in m.functions {
+        let name = spelling(m, f.name)
+        if !f.private_kernel
+            || f.visibility != source.syntax.PUBLIC
+            || !f.noalloc
+            || f.waits
+            || f.test
+            || f.secret_fn
+            || f.codec_value
+            || f.generics.len != 0
+            || f.outlives.len != 0
+            || !symbol(name)
+            || string.byte_len(name) <= 12
+            || string.slice(name, 0, 12) != "hirsel_core_" {
+            return Error("expected @private_kernel pub fn hirsel_core_* noalloc, got \(name)")
+        }
+        let count = int.widen::[u32, u64](f.params.len)
+        if count > 64 || option.is_some(map.get(image.names, name)) {
+            return Error("duplicate or oversized runtime signature: \(name)")
+        }
+        let result = if let Some(t) = f.result {
+            scalar(m, t)?
+        } else {
+            Void
+        }
+        let i = list.len(image.defs)
+        map.insert(mut image.names, clone(name), i)
+        map.insert(mut image.signatures, clone(name), Signature(count: count, result: result))
+        list.push(mut image.defs, Definition(name: take name, start: 0, size: 0))
+    }
+    for i in 0u64 .. list.len(m.functions) {
+        let start = list.len(image.code)
+        image.defs[i].start = start
+        function(m, m.functions[i], mut image)
+            ?=> |why| "\(spelling(m, m.functions[i].name)): \(why)"
+        image.defs[i].size = list.len(image.code) - start
+    }
+    Ok(take image)
+}
+
+fn reserve(mut frame: Frame, count: u64) -> Result[u64, String] {
+    let base = frame.slots
+    frame.slots += count
+    if frame.slots > 8192 {
+        return Error("runtime frame exceeds 64 KiB")
+    }
+    if frame.slots > frame.peak {
+        frame.peak = frame.slots
+    }
+    Ok(base)
+}
+
+fn bind(mut frame: Frame, take name: String, mutable: bool, kind: Kind) -> Result[u64, String] {
+    if name == "rt" || name == "c" || name == "c_void" || kind == Void {
+        return Error("invalid runtime binding")
+    }
+    for item in frame.locals {
+        if item.name == name {
+            return Error("duplicate runtime binding \(name)")
+        }
+    }
+    let slot = reserve(mut frame, 1)?
+    list.push(mut frame.locals, Local(name: take name, slot: slot, mutable: mutable, kind: kind))
+    Ok(slot)
+}
+
+fn lookup(frame: Frame, name: String, write: bool) -> Result[(u64, Kind), String] {
+    for item in frame.locals {
+        if name == item.name {
+            if write && !item.mutable {
+                return Error("immutable runtime binding \(name)")
+            }
+            return Ok((item.slot, item.kind))
+        }
+    }
+    Error("unknown runtime binding \(name)")
+}
+
+fn function(
+    m: source.syntax.Module,
+    f: source.syntax.Function,
+    mut image: Image,
+) -> Result[(), String] {
+    let mut frame = Frame(locals: [], slots: 0, peak: 0)
+    list.append(mut image.code, b"\x55\x48\x89\xe5\x48\x81\xec")
+    let patch = list.len(image.code)
+    list.put_word_le(mut image.code, 0u32)
+    let start: u64 = int.widen(f.params.start)
+    for i in 0u64 .. int.widen::[u32, u64](f.params.len) {
+        let p = m.params[start + i]
+        if p.mode != source.syntax.PLAIN || scalar(m, p.ty)? != Word {
+            return Error("expected plain u64 argument")
+        }
+        let slot = bind(mut frame, spelling(m, p.name), false, Word)?
+        incoming(mut image.code, i)
+        save(mut image.code, slot)
+    }
+    let result = expression(m, f.body, mut frame, mut image)?
+    if result != option.unwrap(map.get(image.signatures, spelling(m, f.name))).result {
+        return Error("runtime result type mismatch")
+    }
+    list.set_word_le(mut image.code, patch, int.narrow::[u64, u32]((frame.peak + 1) / 2 * 16))
+    list.append(mut image.code, b"\xc9\xc3")
+    Ok(())
+}
+
+fn statement(
+    m: source.syntax.Module,
+    stmt: source.syntax.Stmt,
+    mut frame: Frame,
+    mut image: Image,
+) -> Result[(), String] {
+    match stmt {
+        source.syntax.Let(name: n, mutable: change, ty: ty, value: v, ..) => {
+            let kind = expression(m, v, mut frame, mut image)?
+            if let Some(t) = ty {
+                if scalar(m, t)? != kind {
+                    return Error("runtime local type mismatch")
+                }
+            }
+            let slot = bind(mut frame, spelling(m, n), change, kind)?
+            save(mut image.code, slot)
+        },
+        source.syntax.Assign(op: op, target: dest, value: v, ..) => {
+            let source.syntax.Name(token: n) = source.syntax.expr(m, dest) else {
+                return Error("expected local assignment")
+            }
+            let (slot, kind) = lookup(frame, spelling(m, n), true)?
+            if op != source.syntax.SET || expression(m, v, mut frame, mut image)? != kind {
+                return Error("expected matching runtime assignment")
+            }
+            save(mut image.code, slot)
+        },
+        source.syntax.Eval(e) => {
+            if expression(m, e, mut frame, mut image)? != Void {
+                return Error("unused runtime value")
+            }
+        },
+    }
+    Ok(())
+}
+
+fn expression(
+    m: source.syntax.Module,
+    e: source.syntax.ExprId,
+    mut frame: Frame,
+    mut image: Image,
+) -> Result[Kind, String] {
+    match source.syntax.expr(m, e) {
+        source.syntax.Block(stmts: stmts, tail: tail, ..) => {
+            let locals = list.len(frame.locals)
+            let base = frame.slots
+            let start: u64 = int.widen(stmts.start)
+            for i in start .. start + int.widen(stmts.len) {
+                statement(m, m.stmts[i], mut frame, mut image)?
+            }
+            let kind = if let Some(t) = tail {
+                expression(m, t, mut frame, mut image)?
+            } else {
+                Void
+            }
+            list.truncate(mut frame.locals, locals)
+            frame.slots = base
+            Ok(kind)
+        },
+        Unit(..) => Ok(Void),
+        source.syntax.Literal(token: n) => {
+            let v = source.number.integer(
+                m.source,
+                source.syntax.token(m, n),
+                source.number.U64,
+                false,
+            )
+                ?=> |_| "expected u64 literal"
+            list.append(mut image.code, b"\x48\xb8")
+            list.put_word_le(mut image.code, v.magnitude)
+            Ok(Word)
+        },
+        source.syntax.Name(token: n) => {
+            let (slot, kind) = lookup(frame, spelling(m, n), false)?
+            restore(mut image.code, slot, 0)
+            Ok(kind)
+        },
+        source.syntax.Call(callee: callee, args: a, ..) => call(m, callee, a, mut frame, mut image),
+        source.syntax.Binary(op: op, left: l, right: r, ..) => {
+            let slot = reserve(mut frame, 1)?
+            if expression(m, l, mut frame, mut image)? != Word {
+                return Error("expected u64 operand")
+            }
+            save(mut image.code, slot)
+            if expression(m, r, mut frame, mut image)? != Word {
+                return Error("expected u64 operand")
+            }
+            list.append(mut image.code, b"\x48\x89\xc1")
+            restore(mut image.code, slot, 0)
+            frame.slots = slot
+            binary(mut image.code, op)
+        },
+        source.syntax.If(condition: cond, yes: yes, no: no, ..) => {
+            if expression(m, cond, mut frame, mut image)? != Truth {
+                return Error("expected condition")
+            }
+            let skip = branch_false(mut image.code)
+            let kind = expression(m, yes, mut frame, mut image)?
+            list.push(mut image.code, 0xe9)
+            let end = hole(mut image.code)
+            patch_forward(mut image.code, skip)
+            let other = if let Some(alt) = no {
+                expression(m, alt, mut frame, mut image)?
+            } else {
+                Void
+            }
+            if kind != other {
+                return Error("runtime branches differ")
+            }
+            patch_forward(mut image.code, end)
+            Ok(kind)
+        },
+        source.syntax.While(condition: cond, body: body, limit: None, ..) => {
+            let top = list.len(image.code)
+            if expression(m, cond, mut frame, mut image)? != Truth {
+                return Error("expected condition")
+            }
+            let skip = branch_false(mut image.code)
+            if expression(m, body, mut frame, mut image)? != Void {
+                return Error("expected unit loop body")
+            }
+            list.push(mut image.code, 0xe9)
+            let back: i32 = int.narrow(list.len(image.code) + 4 - top)
+            list.put_word_le(mut image.code, -back)
+            patch_forward(mut image.code, skip)
+            Ok(Void)
+        },
+        _ => Error("unsupported runtime expression"),
+    }
+}
+
+fn call(
+    m: source.syntax.Module,
+    callee: source.syntax.ExprId,
+    a: source.syntax.Range,
+    mut frame: Frame,
+    mut image: Image,
+) -> Result[Kind, String] {
+    let (space, name) = match source.syntax.expr(m, callee) {
+        source.syntax.Name(token: n) => ("", spelling(m, n)),
+        source.syntax.Field(base: b, name: n) => {
+            let source.syntax.Name(token: t) = source.syntax.expr(m, b) else {
+                return Error("unbound runtime module")
+            }
+            (spelling(m, t), spelling(m, n))
+        },
+        _ => return Error("expected direct runtime call"),
+    }
+    if !symbol(name) || a.len > 64 {
+        return Error("invalid runtime call")
+    }
+    let mut count: u64 = int.widen(a.len)
+    let start: u64 = int.widen(a.start)
+    for i in start .. start + count {
+        if m.args[i].label != source.syntax.NO_TOKEN || m.args[i].mode != source.syntax.PLAIN {
+            return Error("expected plain positional arguments")
+        }
+    }
+    let mut ordering = ""
+    if space == "rt" && ordered(name) {
+        if count == 0 {
+            return Error("atomic order required")
+        }
+        count -= 1
+        let source.syntax.Name(token: t) = source.syntax.expr(m, m.args[start + count].value) else {
+            return Error("expected static memory order")
+        }
+        ordering = spelling(m, t)
+    }
+    let base = reserve(mut frame, count)?
+    for i in 0u64 .. count {
+        if expression(m, m.args[start + i].value, mut frame, mut image)? != Word {
+            return Error("expected u64 call argument")
+        }
+        save(mut image.code, base + i)
+    }
+    frame.slots = base
+    if space == "rt" {
+        if count > 7 || (name != "syscall" && count > 6) {
+            return Error("too many intrinsic arguments")
+        }
+        for i in 0u64 .. count {
+            restore(
+                mut image.code,
+                base + i,
+                if name == "syscall" {
+                    syscall_reg(i)
+                } else {
+                    argument_reg(i)
+                },
+            )
+        }
+        return intrinsic(mut image.code, name, count, ordering)
+    }
+    if space != "" && space != "c" && space != "c_void" {
+        return Error("unknown runtime module \(space)")
+    }
+    let result = if space == "c_void" {
+        Void
+    } else {
+        Word
+    }
+    if let Some(sig) = map.get(image.signatures, name) {
+        if sig.count != count || (space != "" && sig.result != result) {
+            return Error("runtime ABI disagreement for \(name)")
+        }
+    } else {
+        if space == "" {
+            return Error("unknown runtime function \(name)")
+        }
+        map.insert(mut image.signatures, clone(name), Signature(count: count, result: result))
+        let index = list.len(image.defs) + list.len(image.imports)
+        map.insert(mut image.names, clone(name), index)
+        list.push(mut image.imports, clone(name))
+    }
+    let index = option.unwrap(map.get(image.names, name))
+    if (space == "") != (index < list.len(image.defs)) {
+        return Error("use unqualified calls for local functions")
+    }
+    let at = c_call(mut image.code, base, count)
+    list.push(mut image.calls, Relocation(at: at, index: index))
+    Ok(option.unwrap(map.get(image.signatures, name)).result)
+}

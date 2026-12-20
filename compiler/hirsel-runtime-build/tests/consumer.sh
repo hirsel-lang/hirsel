@@ -1,0 +1,74 @@
+#!/usr/bin/env bash
+# Run with a built hirsel-runtime-build and the ordinary pinned Hirsel checker.
+set -euo pipefail
+tool=$(realpath "$1")
+checker=$(realpath "$2")
+here=$(cd "$(dirname "$0")" && pwd)
+scratch=$(mktemp -d)
+trap 'rm -rf -- "$scratch"' EXIT
+cd "$scratch"
+cat >hirsel.hcfg <<'EOF_CFG'
+pkg_v1.Package(
+    name: "local/ordinary",
+    version: "0.1.0",
+    min_hirsel: "0.6.0",
+    charge: ChargeV1,
+    sources: [("ordinary.hirsel", "ordinary")],
+    dependencies: [],
+)
+EOF_CFG
+echo 'pub fn f(p: u64) -> u64 noalloc { p }' >ordinary.hirsel
+"$checker" check .
+cp "$here/fixture.hirsel" runtime.hirsel
+cp runtime.hirsel ordinary.hirsel
+if "$checker" check . >log 2>&1; then exit 1; fi
+grep -F 'a private kernel body is outside the source subset' log
+if "$tool" --emit=obj <runtime.hirsel >bad.o 2>log; then exit 1; fi
+test ! -s bad.o
+grep -F -- '--runtime-build' log
+
+refuse_ordinary() {
+    echo "pub fn f(p: u64, x: u64, y: u64) noalloc { $1 }" >ordinary.hirsel
+    if "$checker" check . >log 2>&1; then
+        echo "ordinary package accepted $1" >&2
+        exit 1
+    fi
+    grep -Fq 'unknown function' log || { cat log >&2; exit 1; }
+}
+
+emit_case() {
+    printf '\n@private_kernel\npub fn hirsel_core_%s(%s) %s noalloc { %s }\n' "$1" "$2" "$3" "$4" >>runtime.hirsel
+    refuse_ordinary "$4"
+}
+
+for width in 8 16 32 64; do
+    emit_case "set$width" 'p: u64, x: u64' '' "rt.store$width(p,x)"
+    emit_case "get$width" 'p: u64' '-> u64' "rt.load$width(p)"
+    emit_case "store$width" 'p: u64, x: u64' '' "rt.atomic_store$width(p,x,SeqCst)"
+    emit_case "load$width" 'p: u64' '-> u64' "rt.atomic_load$width(p,Acquire)"
+    emit_case "cas$width" 'p: u64, x: u64, y: u64' '-> u64' "rt.atomic_cas$width(p,x,y,AcqRel)"
+    emit_case "swap$width" 'p: u64, x: u64' '-> u64' "rt.atomic_exchange$width(p,x,Release)"
+    for op in add sub and or xor; do
+        emit_case "$op$width" 'p: u64, x: u64' '-> u64' "rt.atomic_fetch_$op$width(p,x,Relaxed)"
+    done
+done
+for expr in 'rt.syscall(39)' 'rt.copy(p,x,y)' 'rt.zero(p,x)' 'rt.fence(SeqCst)' 'c.f(x)' 'c_void.f(x)'; do
+    refuse_ordinary "$expr"
+done
+"$tool" --runtime-build --emit=obj <runtime.hirsel >runtime.o
+"$tool" --runtime-build --emit=archive <runtime.hirsel >runtime.a
+ar p runtime.a runtime.o >extracted.o
+cmp runtime.o extracted.o
+nm -g --defined-only runtime.o >symbols
+test "$(grep -c ' T hirsel_core_' symbols)" = 50
+nm -u runtime.o | awk '{print $NF}' >imports
+printf 'observe\nweighted\n' | cmp - imports
+objdump -dr runtime.o >disassembly
+for instruction in 'lock cmpxchg' 'lock xadd' 'syscall' 'mfence' 'R_X86_64_PLT32'; do
+    grep -Fq "$instruction" disassembly
+done
+for input in runtime.o runtime.a; do
+    cc -std=c11 -O2 -Wall -Wextra -Werror -pthread "$here/caller.c" "$input" -o caller
+    ./caller
+done
+echo '50 symbols, 50 ordinary refusals, both C links and executions passed'
