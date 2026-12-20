@@ -1,0 +1,179 @@
+pub type BuildReach: key {
+    bodies: u64,
+    declarations: u64
+}
+
+type DeclarationWalk {
+    names: Map[u32, bool],
+    pending: List[(u32, source.syntax.TypeId)]
+}
+
+fn demand_fields(
+    m: source.syntax.Module,
+    mut walk: DeclarationWalk,
+    unit: u32,
+    fields: source.syntax.Range,
+) {
+    for i in low(fields) .. high(fields) {
+        list.push(mut walk.pending, (unit, m.fields[i].ty))
+    }
+}
+
+fn demand_type(m: source.syntax.Module, mut walk: DeclarationWalk, decl: TypeDecl) {
+    match decl {
+        RecordDecl(r) => {
+            let item = m.records[int.widen(r)]
+            if map.get(walk.names, item.name) != None {
+                return
+            }
+            map.insert(mut walk.names, item.name, true)
+            demand_fields(m, mut walk, item.unit, item.fields)
+        }
+        SumDecl(s) => {
+            let item = m.sums[int.widen(s)]
+            if map.get(walk.names, item.name) != None {
+                return
+            }
+            map.insert(mut walk.names, item.name, true)
+            for i in low(item.variants) .. high(item.variants) {
+                demand_fields(m, mut walk, item.unit, m.variants[i].fields)
+            }
+        }
+        AliasDecl(a) => {
+            let item = m.aliases[int.widen(a)]
+            if map.get(walk.names, item.name) != None {
+                return
+            }
+            map.insert(mut walk.names, item.name, true)
+            list.push(mut walk.pending, (item.unit, item.ty))
+        }
+    }
+}
+
+fn demand_signature(
+    m: source.syntax.Module,
+    mut walk: DeclarationWalk,
+    unit: u32,
+    params: source.syntax.Range,
+    result: Option[source.syntax.TypeId],
+) {
+    for i in low(params) .. high(params) {
+        list.push(mut walk.pending, (unit, m.params[i].ty))
+    }
+    if let Some(t) = result {
+        list.push(mut walk.pending, (unit, t))
+    }
+}
+
+fn demand_function(m: source.syntax.Module, mut walk: DeclarationWalk, row: u64) {
+    let f = m.functions[row]
+    if map.get(walk.names, f.name) != None {
+        return
+    }
+    map.insert(mut walk.names, f.name, true)
+    demand_signature(m, mut walk, f.unit, f.params, f.result)
+}
+
+fn demand_constant(m: source.syntax.Module, mut walk: DeclarationWalk, row: u64) {
+    let k = m.constants[row]
+    if map.get(walk.names, k.name) != None {
+        return
+    }
+    map.insert(mut walk.names, k.name, true)
+    list.push(mut walk.pending, (k.unit, k.ty))
+}
+
+fn demand_body(
+    m: source.syntax.Module,
+    c: Checked,
+    mut walk: DeclarationWalk,
+    unit: u32,
+    nodes: BodyNodes,
+) {
+    for id in nodes.stmts {
+        if let Let(ty: Some(t), ..) = m.stmts[int.widen(id)] {
+            list.push(mut walk.pending, (unit, t))
+        }
+    }
+    for id in nodes.exprs {
+        let i: u64 = int.widen(id)
+        let kind = c.kind[i]
+        if kind == FUNCTION || kind == FUNCTION_VALUE {
+            demand_function(m, mut walk, int.widen(c.target[i]))
+        } else if kind == CONSTANT {
+            demand_constant(m, mut walk, int.widen(c.target[i]))
+        } else if kind == RECORD {
+            demand_type(m, mut walk, RecordDecl(c.target[i]))
+        } else if kind == VARIANT || kind == MAPPED_VARIANT {
+            if let types.SumOf(s) = c.tys[int.widen(c.types[i])] {
+                demand_type(m, mut walk, SumDecl(s))
+            }
+        }
+        match source.syntax.expr(m, source.syntax.ExprId(index: id)) {
+            Ascribe(ty: t, ..) | SizeOf(ty: t, ..) => list.push(mut walk.pending, (unit, t)),
+            Explicit(types: r, ..) => for j in low(r) .. high(r) {
+                list.push(mut walk.pending, (unit, m.type_args[j]))
+            },
+            Closure(params: ps, result: res, ..) => demand_signature(m, mut walk, unit, ps, res),
+            _ => (),
+        }
+    }
+}
+
+// Direct indexes emitted functions by checked slot. Generic copies share their
+// declaration token. Lifted code, wrappers and cleanup have no source slot.
+pub fn build_reach(m: source.syntax.Module, c: Checked, emitted: Map[u32, u64]) -> BuildReach {
+    let mut bodies: Map[u32, bool] = map.new()
+    let mut walk = DeclarationWalk(names: map.new(), pending: [])
+    let units = program_units(m)
+    for i in 0u64 .. list.len(m.constants) {
+        if m.constants[i].unit < units {
+            demand_constant(m, mut walk, i)
+        }
+    }
+    for i in 0u64 .. list.len(m.functions) {
+        if map.get(emitted, int.narrow(i)) == None {
+            continue
+        }
+        demand_function(m, mut walk, i)
+        let f = m.functions[i]
+        if signature_only(f) {
+            continue
+        }
+        map.insert(mut bodies, f.name, true)
+        if i < list.len(c.body_nodes) {
+            if let Some(nodes) = view c.body_nodes[i] {
+                demand_body(m, c, mut walk, f.unit, nodes)
+                continue
+            }
+        }
+        let mut nodes = BodyNodes(
+            arguments: [],
+            structure: [0u32; 8],
+            first_token: 0,
+            formats: [],
+            exprs: [],
+            stmts: [],
+            pats: [],
+            pat_fields: [],
+            args: [],
+        )
+        walk_expr_nodes(m, mut nodes, f.body)
+        demand_body(m, c, mut walk, f.unit, nodes)
+    }
+    while let Some((unit, t)) = list.pop(mut walk.pending) {
+        match source.syntax.type_expr_of(m, t) {
+            Named(args: a, ..) | Qualified(args: a, ..) | TupleType(items: a, ..) => {
+                if let Some(SignatureName(decl: Some(decl), ..)) = signature_name(m, unit, t) {
+                    demand_type(m, mut walk, decl)
+                }
+                for j in low(a) .. high(a) {
+                    list.push(mut walk.pending, (unit, m.type_args[j]))
+                }
+            }
+            FnType(params: ps, result: res, ..) => demand_signature(m, mut walk, unit, ps, res),
+            UnitType(..) | Inferred(..) => (),
+        }
+    }
+    BuildReach(bodies: map.len(bodies), declarations: map.len(walk.names))
+}

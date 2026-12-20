@@ -6,6 +6,7 @@ pub type Counts {
     rechecked: u64,
     source_bytes: u64,
     root: String,
+    reachable: Option[check.BuildReach],
 }
 
 pub type PackageOutcome =
@@ -13,7 +14,7 @@ pub type PackageOutcome =
     | Refused(Counts, List[diagnostic.Diagnostic])
     | Failed(u8, String)
 
-fn unit_counts(units: List[source.syntax.Unit], root: String) -> Counts {
+pub fn unit_counts(units: List[source.syntax.Unit], root: String) -> Counts {
     let mut files = 0u64
     let mut source_bytes = 0u64
     for u in units {
@@ -22,7 +23,14 @@ fn unit_counts(units: List[source.syntax.Unit], root: String) -> Counts {
             source_bytes += u.len
         }
     }
-    Counts(files: files, checked_definitions: 0, rechecked: 0, source_bytes: source_bytes, root: clone(root))
+    Counts(
+        files: files,
+        checked_definitions: 0,
+        rechecked: 0,
+        source_bytes: source_bytes,
+        root: clone(root),
+        reachable: None,
+    )
 }
 
 fn module_counts(m: source.syntax.Module, units: List[source.syntax.Unit], root: String) -> Counts {
@@ -116,13 +124,25 @@ fn refusal_diag(m: source.syntax.Module, capture: Bytes, r: check.Refusal) -> di
     )
 }
 
-pub type PackageTarget = CheckMember | BuildMember(
-    shell: ShellInput, grants: List[native.Grant], entry: Option[String], root_limit: Option[u64],
-)
+pub type PackageTarget =
+    CheckMember
+    | BuildMember(
+        shell: ShellInput,
+        grants: List[native.Grant],
+        entry: Option[String],
+        root_limit: Option[u64],
+        report_reach: bool,
+    )
 
 pub fn build_target(
-    cwd: Dir, tools: Dir, specs: List[String], entry: Option[String], root_limit: Option[u64],
-    take shell: Bytes, descriptor: String,
+    cwd: Dir,
+    tools: Dir,
+    specs: List[String],
+    entry: Option[String],
+    root_limit: Option[u64],
+    take shell: Bytes,
+    descriptor: String,
+    report_reach: bool,
 ) -> Result[PackageTarget, String] waits {
     let mut grants: List[native.Grant] = []
     let mut live_shell = false
@@ -168,7 +188,13 @@ pub fn build_target(
         }
         ShellInput(bytes: take shell, descriptor: pin)
     }
-    Ok(BuildMember(shell: take input, grants: take grants, entry: clone(entry), root_limit: root_limit))
+    Ok(BuildMember(
+        shell: take input,
+        grants: take grants,
+        entry: clone(entry),
+        root_limit: root_limit,
+        report_reach: report_reach,
+    ))
 }
 
 fn select_program(mut input: check.MemberInput, path: String) -> Result[(), String] {
@@ -333,11 +359,29 @@ pub fn compile_package(
     take target: PackageTarget,
 ) -> PackageOutcome {
     let mut total = list.len(capture) + list.len(std_bytes)
-    let (take shell, take grants, take requested, limit): (Option[ShellInput], List[native.Grant], Option[String], Option[u64]) = match take target {
-        CheckMember => (None, [], None, None),
-        BuildMember(shell: take image, grants: take gs, entry: take path, root_limit: bound) => {
+    let (
+        take shell,
+        take grants,
+        take requested,
+        limit,
+        report_reach,
+    ): (
+        Option[ShellInput],
+        List[native.Grant],
+        Option[String],
+        Option[u64],
+        bool,
+    ) = match take target {
+        CheckMember => (None, [], None, None, false),
+        BuildMember(
+            shell: take image,
+            grants: take gs,
+            entry: take path,
+            root_limit: bound,
+            report_reach: report,
+        ) => {
             total += list.len(image.bytes)
-            (Some(take image), take gs, take path, bound)
+            (Some(take image), take gs, take path, bound, report)
         },
     }
     if total > MAX_REQUEST_BYTES { return Failed(64, "package capture exceeds request limit") }
@@ -348,7 +392,18 @@ pub fn compile_package(
         match check.analysis_parent(capture, member, std_bytes) {
             Error(why) => return input_refusal(root_hex, why),
             Ok(Some(take parent)) => {
-                match compile_input(mut cache, member, capture, root_hex, take parent, None, [], true, false) {
+                match compile_input(
+                    mut cache,
+                    member,
+                    capture,
+                    root_hex,
+                    take parent,
+                    None,
+                    [],
+                    true,
+                    false,
+                    false,
+                ) {
                     Accepted(_, _) => {}
                     Refused(take counts, take diagnostics) => return Refused(take counts, take diagnostics),
                     Failed(code, take why) => return Failed(code, take why),
@@ -371,18 +426,39 @@ pub fn compile_package(
     if let Some(path) = requested {
         if let Error(why) = select_program(mut input, path) { return input_refusal(root_hex, why) }
     }
-    if limit != None { input.root_limit = limit }
-    compile_input(mut cache, member, capture, root_hex, take input, take shell, take grants, false, tests)
+    if limit != None {
+        input.root_limit = limit
+    }
+    compile_input(
+        mut cache,
+        member,
+        capture,
+        root_hex,
+        take input,
+        take shell,
+        take grants,
+        false,
+        tests,
+        report_reach,
+    )
 }
 
 fn input_refusal(root: String, why: String) -> PackageOutcome {
-    let empty = Counts(files: 0, checked_definitions: 0, rechecked: 0, source_bytes: 0, root: clone(root))
+    let empty = unit_counts([], root)
     Refused(take empty, [plain_diag("refusal", clone(why))])
 }
 
 fn compile_input(
-    mut cache: WatchCheckCache, member: String, capture: Bytes, root_hex: String,
-    take input: check.MemberInput, take shell: Option[ShellInput], take grants: List[native.Grant], production: bool, tests: bool,
+    mut cache: WatchCheckCache,
+    member: String,
+    capture: Bytes,
+    root_hex: String,
+    take input: check.MemberInput,
+    take shell: Option[ShellInput],
+    take grants: List[native.Grant],
+    production: bool,
+    tests: bool,
+    report_reach: bool,
 ) -> PackageOutcome {
     let checking = option.is_none(view shell)
     let mut next_reads = check.source_reads(true)
@@ -497,7 +573,12 @@ fn compile_input(
     )
     let mut code = native.one_shot()
     match emit_mode(mut code, "standalone", checked, req) {
-        Ok(take image) => Accepted(take counts, take image),
+        Ok(take image) => {
+            if report_reach {
+                counts.reachable = Some(check.build_reach(req.module, checked, code.inputs.index))
+            }
+            Accepted(take counts, take image)
+        },
         Error(why) => Failed(70, clone(why)),
     }
 }
@@ -540,7 +621,7 @@ pub fn compile_test_entry(
     let input = match check.member_test_input(capture, member, std_bytes) {
         Ok(take x) => take x,
         Error(why) => {
-            let empty = Counts(files: 0, checked_definitions: 0, rechecked: 0, source_bytes: 0, root: take root_hex)
+            let empty = unit_counts([], root_hex)
             return Refused(take empty, [plain_diag("refusal", clone(why))])
         },
     }
