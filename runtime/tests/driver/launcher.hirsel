@@ -1,0 +1,188 @@
+fn launcher(h: Host, argv: List[String]) -> Result[(), String] waits {
+    let n = list.len(argv)
+    let mode = argv[3]
+    let base = absolute(h, argv[4])?
+    let full = mode == "--verify" && (n == 6 || n == 7)
+    let out = if full {
+        let scratch = absolute(h, argv[5])?
+        run(h, ".", ["mkdir", "-p", clone(scratch)])?
+        text(h, ".", ["mktemp", "-d", "\(scratch)/launcher.XXXXXX"])?
+    } else if mode == "--smoke" && n == 6 {
+        absolute(h, argv[5])?
+    } else {
+        clone(base)
+    }
+    let b = Build(
+        host: clone(h),
+        runtime: absolute(h, argv[1])?,
+        tool: absolute(h, argv[2])?,
+        work: clone(out),
+        out: clone(out),
+    )
+    if full {
+        report(h, "Launcher verification in \(out)")?
+        let vm = if n == 7 {
+            absolute(h, argv[6])?
+        } else {
+            ""
+        }
+        launcher_fixtures(b)?
+        launcher_bind(b, base)?
+        launcher_smoke(h, "\(out)/hirsel", out)?
+        launcher_slots(b, "linux-x86_64", [], true, "")?
+        return launcher_slots(b, "linux-arm64", [], true, vm)
+    }
+    if mode == "--fixtures" && n == 5 {
+        return launcher_fixtures(b)
+    }
+    if mode == "--tables" && n == 5 {
+        return launcher_tables(b)
+    }
+    if mode == "--smoke" && n == 6 {
+        launcher_package(b)?
+        return launcher_smoke(h, base, out)
+    }
+    if (mode == "--slots" || mode == "--build-slots") && n >= 6 {
+        let guest = n >= 8 && argv[6] == "--vm"
+        let vm = if guest {
+            absolute(h, argv[7])?
+        } else {
+            ""
+        }
+        let flags = list.slice(
+            argv,
+            if guest {
+                8
+            } else {
+                6
+            },
+            n,
+        )
+        return launcher_slots(b, argv[5], flags, mode == "--slots", vm)
+    }
+    verify(n == 5 || n == 6, "expected rt-build, target, out and optional archive")?
+    let archive_path = if n == 6 {
+        absolute(h, argv[5])?
+    } else {
+        ""
+    }
+    launcher_build(b, mode, base, archive_path)
+}
+
+fn launcher_targets() -> List[String] {
+    ["linux-x86_64", "linux-arm64", "darwin-arm64"]
+}
+
+fn launcher_fixtures(b: Build) -> Result[(), String] waits {
+    let out = view b.out
+    for target in launcher_targets() {
+        launcher_build(b, target, "\(out)/host", "")?
+    }
+    launcher_tables(b)
+}
+
+fn launcher_object(
+    b: Build,
+    target: String,
+    files: List[String],
+    output: String,
+) -> Result[(), String] waits {
+    let mut cmd: List[
+        String,
+    ] = [clone(b.tool), "--runtime-build", "--target=\(target)", "--emit=obj"]
+    extend(mut cmd, files)
+    binary(b.host, "\(b.runtime)/..", cmd, b"", output)
+}
+
+fn launcher_build(
+    b: Build,
+    target: String,
+    out: String,
+    supplied: String,
+) -> Result[(), String] waits {
+    let _ = desktop_base(target)?
+    let (os, arch) = option.unwrap(string.split_once(target, "-"))
+    let shell = "runtime/hirsel-launcher-shell"
+    let host = "tools/self-hosting/prepared_host"
+    let p = "\(out)/\(target)"
+    let cwd = "\(b.runtime)/hirsel-launcher-shell"
+    run(b.host, ".", ["mkdir", "-p", clone(out)])?
+    let lib = if string.is_empty(supplied) {
+        let lib = "\(p).runtime.a"
+        compile_archive(b, target, runtime_sources(b, target, "recording", [])?, lib)?
+        take lib
+    } else {
+        clone(supplied)
+    }
+    let mut platform: List[String] = ["\(shell)/native", "\(shell)/\(os)"]
+    if os == "darwin" {
+        list.push(mut platform, "\(host)_darwin_shell.hirsel")
+    } else {
+        list.push(mut platform, "\(shell)/\(arch).hirsel")
+        if arch == "arm64" {
+            list.push(mut platform, "\(host)_linux_arm64.hirsel")
+        }
+    }
+    extend(
+        mut platform,
+        [
+            "\(host).hirsel", "\(host)_\(os).hirsel", "\(host)_\(arch).hirsel", "\(shell)/archive.hirsel",
+        ],
+    )
+    let mut net: List[String] = ["\(host)_net.hirsel", "\(host)_net_\(os).hirsel"]
+    if arch == "arm64" {
+        list.push(mut net, "\(host)_clock.hirsel")
+    }
+    launcher_object(b, target, platform, "\(p).o")?
+    launcher_object(b, target, net, "\(p).host.o")?
+    launcher_object(
+        b,
+        target,
+        ["runtime/hirsel-rt-tls/pq", "tools/self-hosting/prepared_hybrid.hirsel"], "\(p).hybrid.o",
+    )?
+    let objects: List[
+        String,
+    ] = ["\(p).entry.o", "\(p).o", "\(p).host.o", "\(p).hybrid.o", clone(lib)]
+    if os == "darwin" {
+        run(
+            b.host,
+            cwd,
+            ["clang-21", "-target", "arm64-apple-macos26", "-c", "entry.S", "-o", "\(p).entry.o"],
+        )?
+        let mut link: List[
+            String,
+        ] = [
+            variable(b.host, "LD64", "ld64.lld-21"),
+            "-arch",
+            "arm64",
+            "-platform_version",
+            "macos",
+            "26",
+            "26",
+            "-no_fixup_chains",
+            "-undefined",
+            "dynamic_lookup",
+            "-e",
+            "__start",
+            "-o",
+            clone(p),
+        ]
+        extend(mut link, objects)
+        return run(b.host, cwd, link)
+    }
+    let mut cmd: List[String] = [compiler_for(arch), "-static", "-no-pie"]
+    if arch == "x86_64" {
+        extend(mut cmd, ["-DHIRSEL_ARCHIVE", "-Wl,--build-id=none,-T,headers.ld,-Map,\(p).map"])
+    } else {
+        list.push(mut cmd, "-DHIRSEL_ARM64_MAIN")
+    }
+    let mut assemble = clone(cmd)
+    extend(mut assemble, ["-c", "entry.S", "-o", "\(p).entry.o"])
+    run(b.host, cwd, assemble)?
+    extend(mut cmd, objects)
+    extend(mut cmd, ["-o", clone(p)])
+    run(b.host, cwd, cmd)?
+    let unresolved = capture(b.host, cwd, ["llvm-nm", "-u", clone(p)], b"")?
+    put(b.host, "\(p).undefined", unresolved)?
+    verify(list.is_empty(unresolved), "undefined symbols in \(p)")
+}

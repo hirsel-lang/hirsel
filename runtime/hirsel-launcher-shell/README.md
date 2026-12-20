@@ -1,11 +1,16 @@
 # Prepared launcher shell
 
-Build the shell with a native `hirsel-runtime-build` that supports writable
-runtime globals and two-word C returns. Run from this directory.
+Use a native `hirsel-runtime-build` with writable runtime globals and
+two-word C returns. [build.sh](build.sh) forwards to the shared runtime
+driver, which builds the [shell](../tests/driver/launcher.hirsel) and runs
+the [launcher tests](../tests/driver/launcher_tests.hirsel). Run from this
+directory on Linux x86-64 with at least two available CPUs.
 
 ```sh
-bash build.sh /path/to/rt-build linux-x86_64 /path/to/output
-bash tests/verify.sh /path/to/rt-build /path/to/staged/hirsel /path/to/scratch
+export HIRSEL="$HOME/.cache/hirsel/self-host/hirsel"
+builder=/path/to/rt-build
+bash build.sh "$builder" linux-x86_64 /path/to/output
+bash build.sh "$builder" --verify /path/to/staged/hirsel /path/to/scratch /path/to/arm64-vm
 ```
 
 The first command emits the object, entry object and unbound shell. Do not
@@ -21,10 +26,33 @@ the repository's Hirsel ELF binder. No code from the old launcher enters the
 shell. The test toolchain contains just the core program shell, descriptor,
 schema and standard library inputs. Verification runs the bound CLI, compares
 all three tables to linked symbols in compiler order, and calls the Linux
-objects from independent Hirsel and C consumers. Exit 77 from the QEMU
-consumer means the kernel interface required for the positive path is
-unavailable. The ARM run needs an emulator with Linux openat2 support and
-target executables for the child fixtures to test process execution.
+objects from independent Hirsel and C consumers. The driver prints the
+fresh verification directory and retains the fixtures there.
+
+The optional final VM directory selects full-system ARM64 QEMU. Supply a
+Linux kernel at `linux`, `host/usr/bin/qemu-system-aarch64` and its host
+libraries in `host/usr/lib/x86_64-linux-gnu`. The ARM64 sysroot must include
+`root/usr/bin/{dash,true}` and `root/usr/lib/aarch64-linux-gnu/{libc.so.6,ld-linux-aarch64.so.1}`.
+The driver builds an initramfs with `cpio`. Its [Hirsel init](tests/guest.hirsel)
+runs the consumer as uid 1000 and reports success only after a clean exit.
+Without a VM directory the driver uses `qemu-aarch64-static`. This requires
+working `openat2` and target-compatible child executables. Exit 77 means
+the required kernel interface is unavailable.
+
+For individual steps use `bash build.sh "$builder"` followed by one of these
+argument lists. `OUT` holds the target shells under `host/`.
+
+| Arguments | Action |
+|---|---|
+| `--fixtures OUT` | Build all three targets and extract their symbol tables for CI. |
+| `--tables OUT` | Extract the linked symbols in compiler declaration order. |
+| `--smoke CLI OUT` | Run five uncached binding laws and build and run the greeting with a bound CLI. |
+| `--build-slots OUT TARGET [LINK_ARGS...]` | Compile the bare Hirsel laws and link the Linux consumer. |
+| `--slots OUT TARGET [--vm ARM64_VM] [LINK_ARGS...]` | Build and run the consumer in a fresh fixture, including the report and unit checks. |
+
+With an existing [runtime test runner](../README.md#runtime-build-and-test-driver),
+use `"$runner/host" "$runner/driver" launcher runtime "$builder"` from the
+repository root followed by the same arguments.
 
 The slots use the Direct ABI from `tools/self-hosting/prepared_link.hirsel`.
 Each function returns two machine words for the scalar value and fault.

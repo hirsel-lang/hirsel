@@ -8,8 +8,4 @@ mkdir "$inputs/macho" "$inputs/launcher"
     > "$inputs/macho/libhirsel_rt_darwin_arm64.a"
 printf '.text\n.globl _entry\n_entry:\n  b _external\n' |
     llvm-mc-21 -triple=arm64-apple-macos11 -filetype=obj -o "$inputs/macho/reference.o"
-cd runtime/hirsel-launcher-shell
-for target in linux-x86_64 linux-arm64 darwin-arm64; do
-    bash build.sh "$builder" "$target" "$inputs/launcher/host"
-done
-bash tests/tables.sh "$inputs/launcher"
+bash runtime/hirsel-launcher-shell/build.sh "$builder" --fixtures "$inputs/launcher"

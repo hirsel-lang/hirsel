@@ -1,0 +1,346 @@
+// Read the compiler's ordered declaration list independently of entry.S.
+fn launcher_order(source: String) -> Result[List[String], String] {
+    let Some((_, body)) = string.split_once(source, "\n    let specs:") else {
+        return Error("missing launcher specs")
+    }
+    let Some((rows, _)) = string.split_once(body, "\n    ]\n") else {
+        return Error("unterminated launcher specs")
+    }
+    let mut names: List[String] = []
+    for row in lines(rows) {
+        if let Some((owner, rest)) = string.split_once(row, ", \"") {
+            let Some((name, flag)) = string.split_once(rest, "\", ") else {
+                return Error("bad launcher declaration \(row)")
+            }
+            verify(
+                list.contains(["(0", "(1", "(2"], string.trim(owner))
+                    && (flag == "true)," || flag == "false),"), "bad launcher slot \(row)",
+            )?
+            let symbol = "hirsel_core_\(name)"
+            verify(!list.contains(names, symbol), "duplicate launcher slot \(name)")?
+            list.push(mut names, take symbol)
+        }
+    }
+    verify(list.len(names) == 35, "expected 35 launcher slots")?
+    Ok(take names)
+}
+
+fn launcher_tables(b: Build) -> Result[(), String] waits {
+    let out = view b.out
+    let h = view b.host
+    let cwd = "\(b.runtime)/hirsel-launcher-shell"
+    run(h, cwd, ["gcc", "-Wall", "-Wextra", "-Werror", "tests/symbols.c", "-o", "\(out)/symbols"])?
+    let specs = text(h, cwd, ["cat", "../../tools/self-hosting/prepared_link.hirsel"])?
+    let mut names: List[String] = ["pool_address", "entry_address", "compiler_identity"]
+    extend(mut names, launcher_order(specs)?)
+    let rows = joined(names, "\n")
+    let order = "\(rows)\n"
+    save(h, "\(out)/order", order)?
+    for target in launcher_targets() {
+        let map_file = "\(out)/\(target).nm"
+        binary(h, cwd, ["llvm-nm", "\(out)/host/\(target)"], b"", map_file)?
+        binary(
+            h,
+            out,
+            ["./symbols", clone(map_file)],
+            string.as_bytes(order), "\(out)/host/\(target).symbols",
+        )?
+    }
+    Ok(())
+}
+
+fn launcher_package(b: Build) -> Result[(), String] waits {
+    let out = view b.out
+    let h = view b.host
+    let cwd = "\(b.runtime)/hirsel-launcher-shell/tests"
+    run(h, cwd, ["mkdir", "-p", "\(out)/bind", "\(out)/hello"])?
+    run(h, cwd, ["cp", "hirsel.hcfg", "bind.hirsel", "laws.hirsel", "\(out)/bind"])?
+    let source = text(h, cwd, ["cat", "../../../tools/self-hosting/prepared_launcher_bind.hirsel"])?
+    let Some((binder, _)) = string.split_once(source, "\nfn es_sort_sym_keys(") else {
+        return Error("missing prepared binder boundary")
+    }
+    save(h, "\(out)/bind/binder.hirsel", "\(binder)\n")
+}
+
+fn launcher_bind(b: Build, stage: String) -> Result[(), String] waits {
+    let out = view b.out
+    let h = view b.host
+    launcher_package(b)?
+    run(h, out, ["mkdir", "toolchain"])?
+    let parent = option.unwrap(std.path.parent(stage))
+    let kit = "\(parent)/toolchain"
+    let mut copier: List[
+        String,
+    ] = [
+        "cp",
+        "-t", "\(out)/toolchain",
+        "descriptor",
+        "shell",
+        "empty-shell",
+        "empty-shell.descriptor",
+    ]
+    for ext in ["capture", "sha256"] {
+        let files = lines(text(h, kit, ["find", ".", "-maxdepth", "1", "-name", "*.\(ext)"])?)
+        verify(!list.is_empty(files), "missing toolchain *.\(ext)")?
+        extend(mut copier, files)
+    }
+    run(h, kit, copier)?
+    run(
+        h,
+        out,
+        [
+            "gcc",
+            "-Wall",
+            "-Wextra",
+            "-Werror", "\(b.runtime)/hirsel-launcher-shell/tests/component.c",
+            "-o",
+            "component",
+        ],
+    )?
+    run(h, out, [clone(stage), "lock", "bind"])?
+    run(h, out, [clone(stage), "build", "bind", "-o", "binder"])?
+    let extract: List[String] = ["./component", clone(stage), "host/linux-x86_64"]
+    let r = request(h, out, extract, ["./binder"], ["", "", "", ""], b"")?
+    put(h, "\(out)/hirsel", expect(h, extract, take r, 0)?)?
+    run(h, out, ["chmod", "700", "hirsel"])
+}
+
+fn launcher_smoke(h: Host, cli: String, out: String) -> Result[(), String] waits {
+    run(h, out, [clone(cli), "lock", "bind"])?
+    run(h, out, [clone(cli), "--version"])?
+    let help = capture(h, out, [clone(cli), "--help"], b"")?
+    put(h, "\(out)/help", help)?
+    require_match(h, help, "^Usage: hirsel", true)?
+    let cmd: List[
+        String,
+    ] = [
+        clone(cli),
+        "test",
+        "bind",
+        "--all",
+        "--filter",
+        "/main/",
+        "--fixture", "host=\(out)/host",
+        "--rerun",
+        "-j",
+        "2",
+        "--test-timeout",
+        "300",
+    ]
+    let reply = invoke(h, out, cmd, b"")?
+    put(h, "\(out)/laws.log", reply.data)?
+    let log = string.lossy_utf8(expect(h, cmd, take reply, 0)?)
+    report(h, string.trim(log))?
+    verify(
+        list.contains(
+            lines(log),
+            "test result: 5 passed, 0 failed, 0 timed out, 0 cached, 0 not run",
+        ),
+        "expected five executed launcher laws",
+    )?
+    let manifest =
+        #|pkg_v1.Package(
+        #|    name: "local/launcher_hello",
+        #|    version: "0.1.0",
+        #|    min_hirsel: "0.6.0",
+        #|    charge: ChargeV1,
+        #|    sources: [("hello.hirsel", "main")],
+        #|    dependencies: [("std", Toolchain(package: "std", major: 1, authority: []))],
+        #|    program: Some(Program(module: Some("main"), grants: Some([Stdout]))),
+        #|)
+    let hello =
+        #|pub fn main(out: Stdout) -> Result[(), Exit] waits {
+        #|    stdout.write(out, "launcher ready\n") ?=> |_| Exit(status: 74)
+        #|    Ok(())
+        #|}
+    save(h, "\(out)/hello/hirsel.hcfg", "\(manifest)\n")?
+    save(h, "\(out)/hello/hello.hirsel", "\(hello)\n")?
+    run(h, out, [clone(cli), "fmt", "--check", "hello/hello.hirsel"])?
+    run(h, out, [clone(cli), "lock", "hello"])?
+    run(h, out, [clone(cli), "check", "hello"])?
+    run(h, out, [clone(cli), "build", "hello", "-o", "greeting"])?
+    let runs: List[List[String]] = [["./greeting"], [clone(cli), "run", "hello"]]
+    for args in runs {
+        let greeting = capture(h, out, args, b"")?
+        verify(greeting == b"launcher ready\n", "unexpected launcher greeting")?
+        report(h, "launcher ready")?
+    }
+    Ok(())
+}
+
+fn launcher_imports(b: Build) -> Result[Bytes, String] waits {
+    let out = view b.out
+    let mut declarations = string.new()
+    for dir in ["native", "linux"] {
+        for file in files_in(b, "hirsel-launcher-shell/\(dir)")? {
+            let source = text(b.host, b.runtime, ["cat", clone(file)])?
+            for line in lines(source) {
+                if string.starts_with(line, "struct Reply ") {
+                    string.push(mut declarations, "\(line)\n")
+                } else if let Some(signature) = string.strip_prefix(line, "pub fn hirsel_core_") {
+                    if let Some(name) = string.strip_suffix(signature, " -> Reply noalloc {") {
+                        string.push(
+                            mut declarations, "extern fn hirsel_core_\(name) -> Reply noalloc\n",
+                        )
+                    }
+                }
+            }
+        }
+    }
+    save(b.host, "\(out)/imports", declarations)?
+    let mut source = clone(string.as_bytes(declarations))
+    list.append(mut source, get(b.host, "\(b.runtime)/hirsel-launcher-shell/tests/slots.hirsel")?)
+    Ok(take source)
+}
+
+fn launcher_slots(
+    b: Build,
+    target: String,
+    flags: List[String],
+    execute: bool,
+    vm: String,
+) -> Result[(), String] waits {
+    let h = view b.host
+    let cwd = "\(b.runtime)/hirsel-launcher-shell"
+    let out = view b.out
+    let arm = target == "linux-arm64"
+    verify(arm || target == "linux-x86_64", "unknown launcher consumer \(target)")?
+    let prefix = "\(out)/host/\(target)"
+    let obj = "\(out)/\(target).laws.o"
+    let exe = "\(out)/\(target).consumer"
+    compile_unit(b, target, launcher_imports(b)?, "\(target).laws.o")?
+    verify(
+        list.len(lines(text(h, cwd, ["llvm-nm", "-u", clone(obj)])?)) == 31,
+        "expected 31 bare imports",
+    )?
+    let cc = compiler_for(
+        if arm {
+            "arm64"
+        } else {
+            "x86_64"
+        },
+    )
+    let mut cmd: List[
+        String,
+    ] = [
+        clone(cc),
+        "-std=gnu17",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        "-static",
+        "-DHARNESS",
+        "tests/consumer.c",
+        "tests/units.c",
+        "entry.S", "\(prefix).o", "\(prefix).host.o", "\(prefix).hybrid.o",
+        clone(obj), "\(prefix).runtime.a",
+    ]
+    extend(mut cmd, flags)
+    extend(mut cmd, ["-o", clone(exe)])
+    run(h, cwd, cmd)?
+    if !execute {
+        return Ok(())
+    }
+    if arm && !string.is_empty(vm) {
+        return launcher_guest(b, vm, exe)
+    }
+    let work = "\(out)/\(target).fixture"
+    run(h, out, ["mkdir", clone(work)])?
+    launcher_children(h, work, "/bin")?
+    let mut env_cmd: List[
+        String,
+    ] = ["env", "XDG_RUNTIME_DIR=\(work)", "XDG_CACHE_HOME=\(work)/cache"]
+    if arm {
+        list.push(mut env_cmd, "qemu-aarch64-static")
+    }
+    list.push(mut env_cmd, clone(exe))
+    let r = invoke(h, work, env_cmd, b"")?
+    if r.code == 77 {
+        report(h, string.lossy_utf8(r.diagnostics))?
+        return Error("launcher slots require openat2")
+    }
+    let data = expect(h, env_cmd, take r, 0)?
+    report(h, string.trim(string.lossy_utf8(data)))
+}
+
+fn launcher_children(h: Host, work: String, bin: String) -> Result[(), String] waits {
+    run(h, work, ["mkdir", "-p", "lsp/std@1/src", "libexec/hirsel", "cache/hirsel/packages"])?
+    run(h, work, ["install", "-m500", "\(bin)/true", "lsp/hirsel-lsp"])?
+    run(h, work, ["install", "-m500", "\(bin)/dash", "libexec/hirsel/helper"])
+}
+
+// qemu-user cannot supply openat2 or run the target child binaries on
+// every host. Boot an ARM kernel when given a system-emulation fixture.
+fn launcher_guest(b: Build, vm: String, exe: String) -> Result[(), String] waits {
+    let out = view b.out
+    let h = view b.host
+    let guest = "\(out)/guest"
+    let sys = "\(vm)/root/usr"
+    let lib = "\(sys)/lib/aarch64-linux-gnu"
+    run(h, out, ["mkdir", "guest"])?
+    run(
+        h,
+        guest,
+        ["mkdir", "-p", "bin", "lib/aarch64-linux-gnu", "dev", "proc", "opt/launcher", "work"],
+    )?
+    run(h, guest, ["chmod", "700", "work"])?
+    launcher_children(h, "\(guest)/work", "\(sys)/bin")?
+    run(h, guest, ["cp", "\(sys)/bin/dash", "bin/"])?
+    run(h, guest, ["cp", "\(lib)/libc.so.6", "lib/aarch64-linux-gnu/"])?
+    run(h, guest, ["cp", "\(lib)/ld-linux-aarch64.so.1", "lib/"])?
+    run(h, guest, ["cp", clone(exe), "opt/launcher/consumer"])?
+    let init = get(h, "\(b.runtime)/hirsel-launcher-shell/tests/guest.hirsel")?
+    compile_unit(b, "linux-arm64", init, "guest.o")?
+    run(
+        h,
+        out,
+        [
+            "aarch64-linux-gnu-gcc",
+            "-static",
+            "-Wl,-z,noexecstack,--defsym,main=hirsel_core_launcher_guest",
+            "guest.o",
+            "-o",
+            "guest/init",
+        ],
+    )?
+    let names = capture(h, guest, ["find", ".", "-print0"], b"")?
+    binary(
+        h,
+        guest,
+        ["cpio", "--null", "-o", "-H", "newc", "--owner=1000:1000", "--quiet"],
+        names, "\(out)/initrd",
+    )?
+    let cmd: List[
+        String,
+    ] = [
+        "env", "LD_LIBRARY_PATH=\(vm)/host/usr/lib/x86_64-linux-gnu", "\(vm)/host/usr/bin/qemu-system-aarch64",
+        "-machine",
+        "virt",
+        "-cpu",
+        "max",
+        "-smp",
+        "4",
+        "-m",
+        "768",
+        "-no-reboot",
+        "-nodefaults",
+        "-display",
+        "none",
+        "-serial",
+        "stdio",
+        "-kernel", "\(vm)/linux",
+        "-initrd",
+        "initrd",
+        "-append",
+        "console=ttyAMA0 quiet panic=-1",
+    ]
+    let log = capture(h, out, cmd, b"")?
+    put(h, "\(out)/guest.log", log)?
+    let output = string.lossy_utf8(log)
+    report(h, output)?
+    verify(
+        string.contains(output, "ARM64 slots OK")
+            && string.contains(output, "35/35 table entries exercised"),
+        "ARM64 guest did not finish launcher tests",
+    )
+}
