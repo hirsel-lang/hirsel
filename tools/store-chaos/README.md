@@ -17,7 +17,21 @@ The relay test needs Go on `PATH` or the prebuilt test identity helper in `HIRSE
 
 After building the controller, run `bash tools/store-chaos/minio.sh` for signed controls or add `--case put_lost_reply` to check only the dropped conditional PUT reply. The host needs Docker, Go, curl and boto3. It creates a disposable TLS endpoint on loopback, uses fresh local credentials and checks that the run prefix is empty after cleanup.
 
-Build the signed fixture with `python3 -B tools/store-chaos/build.py --bucket "$DRIVER" "$BIN/bucket"` using a driver that supports the environment-backed Secret grant and explicit Store inputs. To include Store histories, add `--bucket-fixture PATH` and set `HIRSEL` to the launcher. Keep the matching controller beside the fixture. Select `--case lincheck` for the two-client conditional write sample. With credentials for the development bucket, `python3 -B tools/store-chaos/relay.py --tigris --bucket-fixture PATH --case lincheck` samples one endpoint and prefix. It makes no claim across regions. Tigris runs only clean controls.
+Stage the signed fixture and the two-client provider check in one private Store workspace. Use a Store driver supporting the environment-backed KDF Secret grant. For a cross-build pass the same `--target` to both builds and supply the matching `--runtime` and `--cc` to the fixture build.
+
+```bash
+set -e
+mkdir -p target "$BIN"
+work=$(mktemp -d target/bucket-fixture.XXXXXXXX)
+"$HIRSEL" run tools/store-chaos/stage --frozen -- bucket "$work" >"$work/args"
+mapfile -t args <"$work/args"
+"$HIRSEL" lock "$work/src" --offline --package-store core/vendor
+"$DRIVER" build "$work/src/store" --frozen --package-store core/vendor "${args[@]}" -o "$work/bucket"
+"$HIRSEL" build tools/store-chaos --frozen --backend direct --no-debug-bundle -o "$work/store-chaos"
+mv "$work/bucket" "$work/store-chaos" "$BIN/"
+```
+
+To include Store histories, add `--bucket-fixture PATH` and set `HIRSEL` to the launcher. Keep the matching controller beside the fixture. Select `--case lincheck` for the two-client conditional write sample. With credentials for the development bucket, `python3 -B tools/store-chaos/relay.py --tigris --bucket-fixture PATH --case lincheck` samples one endpoint and prefix. It makes no claim across regions. Tigris runs only clean controls.
 
 The native controller selects the operations, checks each relay observation and compares recovered transactions with its synced history. The host runs the independent signed client, handles the loopback HTTP and TCP relay, and starts the fixture through `hirsel launcher run`.
 
