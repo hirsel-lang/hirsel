@@ -341,59 +341,152 @@ pub fn supply(
 
 pub type Edit = (String, Option[Bytes], Bytes)
 
-fn restore_edit(d: Dir, edit: Edit) -> Result[(), String] waits {
-    let (path, before, after) = view edit
-    let current = dep_read_optional(d, map.new(), path, dep_edit_core.dep_hcfg_limits().bytes)?
-    if current == before {
-        return Ok(())
+/// The first failure of a multi-file edit, by workspace-relative path.
+pub type EditError =
+    InvalidPath(String)
+    | TooLarge(String)
+    | Changed(String)
+    | Unreadable(String)
+    | NotWritten(String, std.file.ReplaceError)
+
+pub fn edit_reason(e: EditError) -> String {
+    match e {
+        InvalidPath(path) => "duplicate or invalid edit path \(path)",
+        TooLarge(path) => "\(path): exceeds size limit",
+        Changed(path) => "\(path) changed during resolution",
+        Unreadable(why) => clone(why),
+        NotWritten(path, why) => "\(path): \(replace_reason(why))",
     }
-    if current != Some(clone(after)) {
-        return Error("\(path) changed during rollback")
-    }
-    if let Some(data) = before {
-        return dep_atomic_write(d, path, data)
-    }
-    host.remove(d, path) ?=> |e| "\(path): \(pkg_archive_core.io_message(e))"
-    Ok(())
 }
 
-pub fn commit_edits(d: Dir, edits: List[Edit]) -> Result[List[String], String] waits {
+/// The primary failure, the effect when files changed, then each cleanup failure.
+pub fn edit_message(f: std.failure.Failure[EditError]) -> String {
+    let mut text = edit_reason(f.primary)
+    if f.effect != Unchanged {
+        string.push(mut text, "\neffect \(std.failure.effect_name(f.effect))")
+    }
+    string.push(mut text, std.failure.context(f))
+    take text
+}
+
+fn stronger(a: std.failure.Effect, b: std.failure.Effect) -> std.failure.Effect {
+    match (a, b) {
+        (Committed, _) => Committed,
+        (_, Committed) => Committed,
+        (Possible, _) => Possible,
+        (_, Possible) => Possible,
+        _ => Unchanged,
+    }
+}
+
+fn keep_cleanup[E, F](mut into: std.failure.Failure[E], from: std.failure.Failure[F]) {
+    for item in from.cleanup {
+        std.failure.add(mut into, item.step, item.resource, item.reason)
+    }
+    if from.truncated {
+        into.truncated = true
+    }
+}
+
+/// Restores one edit, records a failure in f and returns the effect left behind.
+fn restore_edit(
+    d: Dir,
+    edit: Edit,
+    mut f: std.failure.Failure[EditError],
+) -> std.failure.Effect waits {
+    let (path, before, after) = view edit
+    let current = match dep_read_optional(
+        d,
+        map.new(),
+        path,
+        dep_edit_core.dep_hcfg_limits().bytes,
+    ) {
+        Ok(take raw) => take raw,
+        Error(why) => {
+            std.failure.add(mut f, "restore", path, why)
+            return Possible
+        },
+    }
+    if current == before {
+        return Unchanged
+    }
+    if current != Some(clone(after)) {
+        std.failure.add(mut f, "restore", path, "changed during rollback")
+        return Possible
+    }
+    let Some(data) = before else {
+        if let Error(e) = host.remove(d, path) {
+            std.failure.add(mut f, "restore", path, pkg_archive_core.io_message(e))
+            return Committed
+        }
+        return Unchanged
+    }
+    let Error(r) = replace_rel(d, path, data) else {
+        return Unchanged
+    }
+    keep_cleanup(mut f, r)
+    std.failure.add(mut f, "restore", path, replace_reason(r.primary))
+    if r.effect == Committed {
+        Unchanged
+    } else {
+        Committed
+    }
+}
+
+/// Writes every edit or none. On failure, restores the attempted edits in reverse
+/// order and reports the first failure, what remains changed and each failed
+/// restoration.
+pub fn commit_edits(
+    d: Dir,
+    edits: List[Edit],
+) -> Result[List[String], std.failure.Failure[EditError]] waits {
     let limit = dep_edit_core.dep_hcfg_limits().bytes
     let mut seen: Map[String, bool] = map.new()
     for (path, before, after) in edits {
         if map.contains(seen, path) || pkg_archive_core.norm_file_rel(path) != Some(clone(path)) {
-            return Error("duplicate or invalid edit path \(path)")
+            return Error(std.failure.new(InvalidPath(clone(path)), Unchanged))
         }
         map.insert(mut seen, clone(path), true)
         if list.len(after) > limit {
-            return Error("\(path): exceeds size limit")
+            return Error(std.failure.new(TooLarge(clone(path)), Unchanged))
         }
-        if dep_read_optional(d, map.new(), path, limit)? != before {
-            return Error("\(path) changed during resolution")
+        let current = dep_read_optional(d, map.new(), path, limit)
+            ?=> |why| std.failure.new(Unreadable(why), Unchanged)
+        if current != before {
+            return Error(std.failure.new(Changed(clone(path)), Unchanged))
         }
     }
     let mut committed: List[String] = []
     for i in 0u64 .. list.len(edits) {
         let (path, before, after) = view edits[i]
-        let current = dep_read_optional(d, map.new(), path, limit)
         let mut count = i
-        let result = match current {
+        let failed = match dep_read_optional(d, map.new(), path, limit) {
             Ok(raw) if raw == before => {
                 count += 1
-                dep_atomic_write(d, path, after)
+                match replace_rel(d, path, after) {
+                    Ok(()) => None,
+                    Error(r) => {
+                        let mut f = std.failure.new(
+                            NotWritten(clone(path), clone(r.primary)),
+                            Unchanged,
+                        )
+                        keep_cleanup(mut f, r)
+                        Some(take f)
+                    },
+                }
             },
-            Ok(_) => Error("\(path) changed during resolution"),
-            Error(take why) => Error(take why),
+            Ok(_) => Some(std.failure.new(Changed(clone(path)), Unchanged)),
+            Error(take why) => Some(std.failure.new(Unreadable(take why), Unchanged)),
         }
-        if let Error(take why) = take result {
-            let mut reason = take why
+        if let Some(take f) = take failed {
+            let mut failure = take f
+            let mut effect: std.failure.Effect = Unchanged
             while count > 0 {
                 count -= 1
-                if let Error(problem) = restore_edit(d, edits[count]) {
-                    string.push(mut reason, "\nrollback failed: \(problem)")
-                }
+                effect = stronger(effect, restore_edit(d, edits[count], mut failure))
             }
-            return Error(take reason)
+            failure.effect = effect
+            return Error(take failure)
         }
         list.push(mut committed, clone(path))
     }

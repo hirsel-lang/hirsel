@@ -106,7 +106,7 @@ returns `f` still open (or `Error((e, f))` on an unlock failure), ending `l` onc
 pub fn host.mkstemp(d: Dir, mut name: String) -> Result[HostFile, IoError] waits
 pub fn file.create_temp(d: Dir, mut name: String) -> Result[HostFile, IoError] waits
 pub type ReplaceError = NotReplaced(IoError) | Unsynced(IoError)
-pub fn file.replace(d: Dir, name: String, data: Bytes) -> Result[(), ReplaceError] waits
+pub fn file.replace(d: Dir, name: String, data: Bytes) -> Result[(), failure.Failure[ReplaceError]] waits
 ```
 
 `file.replace(d, name, data)` makes the file `name` in `d` hold exactly `data`, so that a
@@ -115,8 +115,8 @@ the write-to-temp, sync, rename, sync-directory sequence that every program writ
 config, state or cache file otherwise hand-rolls, often without one of the two syncs.
 
 ```hirsel
-let state_dir = std.dir.narrow(d, "state") ?=> NotReplaced   // once, at startup
-std.file.replace(state_dir, "cursor.json", payload)?         // each save
+let state_dir = std.dir.narrow(d, "state")?                   // once, at startup
+std.file.replace(state_dir, "cursor.json", payload) ?=> |f| f.primary   // each save
 ```
 
 `name` is one component, so the file is directly in `d`'s root. A program that saves into
@@ -150,10 +150,13 @@ gives a new file. It is not removed automatically. `file.create_temp` is the std
 4. `host.rename(d, tmp, name)`.
 5. `host.sync_dir(d)`.
 
-A failure in steps 2 to 4 returns `NotReplaced(e)`. Before it returns, `replace` removes
-the temp file (`host.remove`) if step 2 created it, and ignores that removal's own error.
-`name` still holds its old contents, or is still absent. A failure in step 5 returns
-`Unsynced(e)`. Readers already see the new contents, but whether `name` survives a host
+The error is a `std.failure.Failure` whose `primary` is the
+`ReplaceError`. A failure in steps 2 to 4 returns `NotReplaced(e)` with effect `Unchanged`.
+Before it returns, `replace` removes the temp file (`host.remove`) if step 2 created it. If
+that removal fails, the failure's `cleanup` records step `remove temp`, the temp file's
+name as the resource and the removal's error as the reason. `name` still holds its old
+contents, or is still absent. A failure in step 5 returns `Unsynced(e)` with effect
+`Committed`. Readers already see the new contents, but whether `name` survives a host
 crash with them is an unknown outcome (core.md, sync barriers). The caller may call
 `host.sync_dir(d)` again, but a later success says nothing about this rename. Every error
 passes through from the host primitive that failed:
@@ -169,7 +172,7 @@ passes through from the host primitive that failed:
 `Prefix:` (what a failure, a cancellation or a crash leaves):
 
 - After a `NotReplaced` return, `name` is unchanged and the temp file is gone, unless its
-  removal failed.
+  removal failed, which `cleanup` then names.
 - A cancellation at any wait point from step 2 to step 4 (each is a
   [cancellation point](../../../docs/spec/tasks.md#conc-7-cancellation-points) at
   issue) stops `replace` without its removal step. Cleanup closes the temp file,

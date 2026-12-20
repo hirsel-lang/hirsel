@@ -1,0 +1,235 @@
+// A served Dir that forwards to a simulated disk until a rename onto the armed
+// name is refused. From then on every rename fails with EIO and every remove is
+// denied, so the edit's own temp cleanup and each restoration fail.
+
+type Forward: send {
+    backing: Dir,
+    port: core.Served[DirOp],
+    armed: String,
+}
+
+fn name_of(call: Call[DirOp], at: u64, len: u64) -> String {
+    let mut raw: Bytes = list.with_capacity(len)
+    provide.payload(call, at, mut raw)
+    result.unwrap(string.from_utf8(take raw))
+}
+
+fn reply(
+    mut s: core.Served[DirOp],
+    take call: Call[DirOp],
+    r: DirReply,
+    mut problem: Option[String],
+) {
+    if let Error(_) = provide.reply(mut s, take call, provide.dir_reply(r)) {
+        if !option.is_some(problem) {
+            problem = Some(string.from("a reply was withdrawn"))
+        }
+    }
+}
+
+fn done(r: Result[(), IoError]) -> DirReply {
+    match r {
+        Ok(()) => Done,
+        Error(e) => Failed(e),
+    }
+}
+
+fn opened(
+    take r: Result[HostFile, IoError],
+    mut files: Map[u64, HostFile],
+    mut next: u64,
+) -> DirReply {
+    match take r {
+        Ok(take f) => {
+            let id = next
+            next += 1
+            map.insert(mut files, id, take f)
+            File(id)
+        },
+        Error(e) => Failed(e),
+    }
+}
+
+fn forward(take job: Forward) -> Option[String] waits {
+    let Forward(backing, port: take p, armed: target) = take job
+    let mut s = take p
+    let mut problem: Option[String] = None
+    let mut refusing = false
+    let mut files: Map[u64, HostFile] = map.new()
+    let mut next = 1u64
+    while let Some(take call) = provide.next(mut s) forever {
+        let mut c = take call
+        let r: DirReply = match provide.dir_op(c) {
+            Stat(dir, path) if dir == 0 => match host.stat(backing, name_of(c, 1, path)) {
+                Ok(st) => Stat(st),
+                Error(e) => Failed(e),
+            },
+            Open(
+                dir,
+                path,
+                mode,
+            ) if dir
+                == 0 => opened(host.open(backing, name_of(c, 1, path), mode), mut files, mut next),
+            Mkstemp(dir, prefix, room) if dir == 0 => {
+                let mut name = string.with_capacity(prefix + room)
+                string.push(mut name, name_of(c, 1, prefix))
+                let r = opened(host.mkstemp(backing, mut name), mut files, mut next)
+                let full = string.as_bytes(name)
+                let _ = provide.fill(mut s, mut c, list.slice(full, prefix, list.len(full)))
+                r
+            },
+            StatFile(file: id) => match map.remove(mut files, id) {
+                Some(take f) => {
+                    let mut f = take f
+                    let r: DirReply = match host.stat_file(mut f) {
+                        Ok(st) => Stat(st),
+                        Error(e) => Failed(e),
+                    }
+                    map.insert(mut files, id, take f)
+                    r
+                },
+                None => Failed(Closed),
+            },
+            Read(file: id, room) => match map.remove(mut files, id) {
+                Some(take f) => {
+                    let mut f = take f
+                    let mut buf: Bytes = list.with_capacity(room)
+                    let r: DirReply = match host.read(mut f, mut buf) {
+                        Ok(_) => Count(provide.fill(mut s, mut c, buf)),
+                        Error(e) => Failed(e),
+                    }
+                    map.insert(mut files, id, take f)
+                    r
+                },
+                None => Failed(Closed),
+            },
+            Write(file: id, len) => match map.remove(mut files, id) {
+                Some(take f) => {
+                    let mut f = take f
+                    let mut data: Bytes = list.with_capacity(len)
+                    provide.payload(c, 1, mut data)
+                    let r: DirReply = match host.write(mut f, data) {
+                        Ok(()) => Done,
+                        Error(e) => WriteFailed(e),
+                    }
+                    map.insert(mut files, id, take f)
+                    r
+                },
+                None => Failed(Closed),
+            },
+            Sync(file: id) => match map.remove(mut files, id) {
+                Some(take f) => {
+                    let mut f = take f
+                    let r: DirReply = done(host.sync(mut f))
+                    map.insert(mut files, id, take f)
+                    r
+                },
+                None => Failed(Closed),
+            },
+            Close(file: id) => match map.remove(mut files, id) {
+                Some(take f) => done(host.close(take f)),
+                None => Failed(Closed),
+            },
+            Released(id) => {
+                if let Some(take f) = map.remove(mut files, id) {
+                    let _ = host.close(take f)
+                }
+                continue
+            },
+            Rename(dir, from, to) if dir == 0 => {
+                let target_name = name_of(c, 2, to)
+                if refusing || target_name == target {
+                    refusing = true
+                    Failed(Other(5))
+                } else {
+                    done(host.rename(backing, name_of(c, 1, from), target_name))
+                }
+            },
+            Remove(dir, path) if dir == 0 => if refusing {
+                Failed(Denied)
+            } else {
+                done(host.remove(backing, name_of(c, 1, path)))
+            },
+            SyncDir(dir) if dir == 0 => done(host.sync_dir(backing)),
+            _ => {
+                if !option.is_some(problem) {
+                    problem = Some(string.from("an operation the edit does not issue"))
+                }
+                Failed(Denied)
+            },
+        }
+        reply(mut s, take c, r, mut problem)
+    }
+    take problem
+}
+
+fn read_back(d: Dir, name: String) -> Option[Bytes] waits {
+    let mut raw: Bytes = list.new()
+    match std.file.read(d, mut raw, name) {
+        Ok(()) => Some(take raw),
+        Error(_) => None,
+    }
+}
+
+// Writing c is refused after a and b committed. Removing c's temp file, removing
+// the created b and renaming a's restored contents all fail. The first failure
+// stays primary, cleanup follows execution order and the effect is committed.
+@test
+fn partial_edit_keeps_its_cause_and_both_failed_restorations(
+    tasks: Tasks,
+) -> Result[(), String] waits {
+    let (clock, take hand) = provide.clock(0, 0)
+    let (
+        backing,
+        take disk,
+    ) = std.sim.fs.mount(tasks, clock, std.sim.fs.new(), 65536, bytes 4194304)
+    result.unwrap(std.file.write(backing, "a", b"a0"))
+    let (served, port) = provide.dir(bytes 65536)
+    let server = task.spawn(
+        tasks,
+        bytes 4194304,
+        Forward(backing: backing, port: take port, armed: "c"),
+        forward,
+    )
+    let edits: List[
+        pkg_resolve.Edit,
+    ] = [("a", Some(b"a0"), b"a1"), ("b", None, b"b1"), ("c", None, b"c1")]
+    let Error(f) = pkg_resolve.commit_edits(served, edits) else {
+        fail("a refused write committed")
+    }
+    let NotWritten(path, NotReplaced(Other(5))) = f.primary else {
+        fail("the refused write is not the primary failure")
+    }
+    assert(path == "c" && f.effect == Committed && !f.truncated)
+    assert(list.len(f.cleanup) == 4)
+    let mut steps: List[(String, String)] = list.new()
+    for c in f.cleanup {
+        list.push(mut steps, (clone(c.step), clone(c.reason)))
+    }
+    assert(
+        steps
+            == [
+                ("remove temp", "denied"),
+                ("restore", "Permission denied"),
+                ("remove temp", "denied"),
+                ("restore", "os error 5"),
+            ],
+    )
+    assert(f.cleanup[1].resource == "b" && f.cleanup[3].resource == "a")
+    // Both committed edits stay. Each stranded temp file is the one cleanup names.
+    assert(read_back(backing, "a") == Some(b"a1") && read_back(backing, "b") == Some(b"b1"))
+    assert(read_back(backing, "c") == None)
+    assert(read_back(backing, f.cleanup[0].resource) == Some(b"c1"))
+    assert(read_back(backing, f.cleanup[2].resource) == Some(b"a0"))
+    let mut entries: List[std.dir.Entry] = list.new()
+    result.unwrap(std.dir.list(backing, mut entries, None))
+    assert(list.len(entries) == 4)
+    drop(take served)
+    let Ok(None) = task.join(take server) else {
+        fail("the forwarding Dir saw an unexpected operation")
+    }
+    drop(take backing)
+    let _ = task.join(take disk)
+    drop(take hand)
+    Ok(())
+}

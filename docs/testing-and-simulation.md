@@ -132,6 +132,8 @@ would, and checks that:
 - a refused file sync leaves A for readers and after a crash;
 - a refused directory sync returns `Unsynced`, readers see B at once, and crashing two
   copies of the same image drops the rename in one and keeps it in the other.
+- a refused rename whose temp-file removal is also refused returns `NotReplaced` with the
+  stranded temp file named in the failure's `cleanup`, and that file is still on disk.
 
 The disk never fills. The adapter scripts the refusals at known operations, so the test
 says nothing about quotas or real capacity. Run it from the package directory:
