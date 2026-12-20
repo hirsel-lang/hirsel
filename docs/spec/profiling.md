@@ -479,9 +479,12 @@ requires a witnessed wake without a boundary. No task, sample or worker
 is linked to an event by temporal proximity. Correlation values belong
 to the producer. Unrelated producers can reuse them.
 
-The selection includes task lifetimes, slices, waits, located gaps,
-sample stacks and coverage counters. It excludes command lines, source,
-paths, raw PCs, window titles, input payloads and thread names. Symbols
+The selection includes task lifetimes, slices, waits, I/O operations
+(`io`), host-stack intervals (`host_stacks`), located gaps, sample stacks
+and coverage counters. An I/O row carries its task, numeric site and
+operation, its outcome's `written` word as `bytes`, error tag, status, pending
+and callback time. It excludes command lines, source, paths, raw PCs, window
+titles, input payloads and thread names. Symbols
 outside the short identifier vocabulary become frame IDs. The full
 profile can contain sensitive source and command information. Share the
 selection only after reviewing its identifiers and symbols.
@@ -550,8 +553,17 @@ reading leaves the callsite and snapshot resident total null. The weighted
 resident totals cover sampled backing classes and can differ from the
 process RSS.
 
+`prof peak-mem` reports an `rss` table with one row for each recorded
+read, `peak` and then `last`. Each row gives the process `rss_bytes` beside
+the `retained_bytes` snapshot taken at the same timestamp: its ID, the
+weighted `allocated_bytes`, the weighted `resident_bytes` and
+`resident_share`, the resident bytes divided by RSS. The remainder of RSS
+is memory outside sampled backings, such as code, stacks and allocator
+overhead. Replay captures have no RSS reads and an empty table.
+
 `mem_alloc_agg` gives weighted allocation traffic, and `prof peak-mem`
-divides it by the run time to report `bytes_per_s`. `run_meta` lists
+divides it by the run time to report `bytes_per_s`. Its `allocations`
+table ranks allocation sites by estimated bytes. `run_meta` lists
 `charged_bytes`, `slack_bytes` and `budget_near_misses` in
 `mem_absent_metrics`. `prof peak-mem` reports null budgets for live runs.
 
@@ -627,6 +639,16 @@ every event, including `instructions`. The result includes
 sampling frequency, duration, enabled collections and memory mode. It includes `capture_quality`
 if either verdict differs from `healthy`. An empty list cannot establish
 that the workload or the environment matched.
+
+When both captures recorded memory, `allocations` compares allocation
+traffic by definition, file, line and allocation kind, because callsite
+IDs are local to a capture. `exact` is true when both captures are exact
+replays with exact callsite aggregation. The rows then compare observed
+bytes and counts, so every difference was observed. Otherwise they
+compare the weighted estimates. Rows report `match`, base, head and delta
+bytes and counts, sorted by absolute byte delta. Matched sites with no
+change, or with a byte change below `--min-delta-pct` of the base, are
+omitted. `allocations` is null when either capture has no memory data.
 
 ### Annotate
 
@@ -1050,6 +1072,19 @@ nanoseconds over completed lifetimes. Each lifetime runs from task creation
 through its end. With no completed lifetime, the percentiles are null.
 The result includes measured causal edges, the count of wakes whose source
 does not identify an observed task and any truncation from `--limit`.
+
+`io_sites` groups `io_op` rows by runtime site and provider operation.
+Each row counts operations, open operations without an end, ended operations
+whose interval crosses a task gap (`incomplete`), errors, cancellations
+before issue and the sum of the outcomes' `written` words (bytes for writes,
+an operation-defined word otherwise; null once the sum exceeds u64). It sums
+`pending_ns`, `callback_ns` and the begin-to-end time of ended operations as
+`total_ns`, and names the
+longest ended operation's duration and task. `host_sites` groups
+`host_stack_interval` rows by site with interval, open, incomplete and
+distinct task counts and the same total and longest-interval columns. Both
+tables sort by `total_ns` descending, then by site, and are capped by
+`--limit`. A site is the runtime's numeric source-site word.
 The `task_wait_episode` view uses the ID of a waiting or provider slice.
 It pairs the slice with a unique wake for its destination, time interval
 and object when both records carry one. A paired wake ends the blocked

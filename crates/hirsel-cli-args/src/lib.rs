@@ -623,7 +623,7 @@ commands! {
         Attach(AttachOption), One: HELP, Setting as Repeatable, ProfOut, ProfPmu, ProfKernel, ProfDuration, ProfDebug, ProfSourceRoot, REFUSE_MEM;
     "prof snapshot", "prof snapshot <FILE.hprof>", "Save a running rolling capture's recent history as its next numbered profile and print its path.";
         ProfileSnapshot(NoOption), One: HELP;
-    "prof tail", "prof tail <FILE.hprof> [--limit 20] [--json]", "Report completed and censored task latencies and the observed causal edges.";
+    "prof tail", "prof tail <FILE.hprof> [--limit 20] [--json]", "Report task latencies, causal edges and I/O wait and host-stack time by site.";
         [ProfQuery] ProfileQuery(ProfileQueryOption), One: HELP, ProfRows, Json;
     "prof summary", "prof summary <FILE.hprof> [--json]", "Report capture quality and the five hottest functions per event.";
         [ProfQuery] ProfileQuery(ProfileQueryOption), One: HELP, ProfRows, Json;

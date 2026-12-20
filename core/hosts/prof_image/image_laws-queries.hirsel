@@ -546,3 +546,310 @@ fn related_has(t: prof_export.Table[prof_query.RelatedRow], def_path: String) ->
     }
     false
 }
+
+fn run_meta(duration_ns: u64) -> prof_import.RunMetaInput {
+    prof_import.RunMetaInput(
+        capture_mode: "run",
+        target: "x86_64-unknown-linux-gnu",
+        cmdline: "[\"app\"]",
+        build_id: "",
+        image_digest: "",
+        symbol_tier: "full_dwarf",
+        clock: "CLOCK_MONOTONIC",
+        primary_event: "cycles",
+        primary_unit: "cycles",
+        freq_hz: 997,
+        fallback_reason: "",
+        start_ns: 0,
+        duration_ns: duration_ns,
+        samples_lost: 0,
+    )
+}
+
+@test
+fn io_and_host_stack_records_are_attributed_by_site() {
+    // Tasks: T1 = (unit 2, runtime 1), T2 = (unit 2, runtime 2), named by first use.
+    let mut obs: Bytes = list.new()
+    list.append(mut obs, string.as_bytes("HIRSOBS5"))
+    // Host site 3: T1 100..160 (60 ns), T2 200..220 (20 ns). Host site 4: T1 from 300, never ends.
+    push_obs_rec(mut obs, 100, 1, 6, 5, [2, 1, 3], b"")
+    push_obs_rec(mut obs, 160, 1, 7, 5, [2, 1, 3], b"")
+    push_obs_rec(mut obs, 200, 1, 6, 6, [2, 2, 3], b"")
+    push_obs_rec(mut obs, 220, 1, 7, 6, [2, 2, 3], b"")
+    push_obs_rec(mut obs, 300, 1, 6, 7, [2, 1, 4], b"")
+    // I/O site 7, operation 1:
+    //   token 1, T1, 100..110: delivers 5 bytes after 15 ns pending and 4 ns of callbacks.
+    //   token 2, T2, 120..150: fails with error tag 3 after delivering 7 bytes.
+    //   token 3, T1, from 200: never ends.
+    //   token 5, T1, 160..165: ends after the slowest one.
+    // I/O site 9, operation 2: token 4, T2, 300..350, cancelled before issue.
+    // I/O site 11, operation 47: tokens 6 and 7, T1, whose written words overflow u64.
+    push_obs_rec(mut obs, 100, 1, 8, 0, [1, 2, 1, 1, 7], b"")
+    push_obs_rec(mut obs, 104, 1, 10, 0, [1, 15], b"")
+    push_obs_rec(mut obs, 106, 1, 9, 0, [1, 1, 4], b"")
+    push_obs_rec(mut obs, 110, 1, 11, 0, [1, 5, 0, 0, 0], b"")
+    push_obs_rec(mut obs, 120, 1, 8, 0, [2, 2, 2, 1, 7], b"")
+    push_obs_rec(mut obs, 150, 1, 11, 0, [2, 7, 3, 2, 0], b"")
+    push_obs_rec(mut obs, 160, 1, 8, 0, [5, 2, 1, 1, 7], b"")
+    push_obs_rec(mut obs, 165, 1, 11, 0, [5, 0, 0, 0, 0], b"")
+    push_obs_rec(mut obs, 200, 1, 8, 0, [3, 2, 1, 1, 7], b"")
+    push_obs_rec(mut obs, 300, 1, 8, 0, [4, 2, 2, 2, 9], b"")
+    push_obs_rec(mut obs, 350, 1, 11, 0, [4, 0, 0, 0, 1], b"")
+    push_obs_rec(mut obs, 400, 1, 8, 0, [6, 2, 1, 47, 11], b"")
+    push_obs_rec(mut obs, 401, 1, 11, 0, [6, 18446744073709551615, 0, 0, 0], b"")
+    push_obs_rec(mut obs, 402, 1, 8, 0, [7, 2, 1, 47, 11], b"")
+    push_obs_rec(mut obs, 403, 1, 11, 0, [7, 1, 0, 0, 0], b"")
+    let stream = match prof_rolling.decode_obs(obs, false) {
+        Ok(stream) => stream,
+        Error(e) => fail(e),
+    }
+    let mut b = prof_import.new_builder(100)
+    let _ = prof_import.intern_thread(mut b, 100, "main", 0)
+    match prof_rolling.ingest_obs(mut b, stream, None) {
+        Ok(()) => {}
+        Error(e) => fail(e),
+    }
+    let Ok(p) = prof_import.finalize(take b, run_meta(1000)) else {
+        fail("finalize must succeed")
+    }
+    let mut t1 = 0u64
+    let mut t2 = 0u64
+    for t in p.tasks {
+        if t.unit_id == 2 && t.runtime_id == 1 {
+            t1 = t.id
+        } else if t.unit_id == 2 && t.runtime_id == 2 {
+            t2 = t.id
+        }
+    }
+    assert(t1 != 0 && t2 != 0 && t1 != t2)
+
+    let Ok(tail) = prof_query.query_tail(p, 20) else {
+        fail("tail")
+    }
+    // Ordered by total ended time: site 9 (50 ns), site 7 (10 + 30 + 5 ns), site 11 (2 ns).
+    let io = view tail.io_sites.rows
+    assert(list.len(io) == 3 && io[0].site == 9 && io[1].site == 7 && io[2].site == 11)
+    // An overflowing written sum is unknown rather than a refusal of the whole query.
+    assert(io[2].operation == 47 && io[2].ops == 2 && io[2].total_ns == 2 && io[2].written == None)
+    assert(
+        io[0].operation == 2
+            && io[0].ops == 1
+            && io[0].cancelled == 1
+            && io[0].errors == 0
+            && io[0].total_ns == 50,
+    )
+    assert(
+        io[1].operation == 1
+            && io[1].ops == 4
+            && io[1].open == 1
+            && io[1].errors == 1
+            && io[1].cancelled == 0
+            && io[1].written == Some(12)
+            && io[1].pending_ns == 15
+            && io[1].callback_ns == 4
+            && io[1].total_ns == 45,
+    )
+    // The slowest ended operation names its task, not the last one seen.
+    assert(io[1].max_ns == Some(30) && io[1].max_task_id == Some(t2))
+    let host = view tail.host_sites.rows
+    assert(list.len(host) == 2 && host[0].site == 3 && host[1].site == 4)
+    assert(
+        host[0].intervals == 2
+            && host[0].tasks == 2
+            && host[0].open == 0
+            && host[0].total_ns == 80
+            && host[0].max_ns == Some(60)
+            && host[0].max_task_id == Some(t1),
+    )
+    assert(
+        host[1].intervals == 1
+            && host[1].open == 1
+            && host[1].total_ns == 0
+            && host[1].max_ns == None,
+    )
+    let Ok(capped) = prof_query.query_tail(p, 1) else {
+        fail("tail limit 1")
+    }
+    assert(
+        list.len(capped.io_sites.rows) == 1
+            && capped.io_sites.rows[0].site == 9
+            && prof_export.truncated(capped.io_sites),
+    )
+
+    // The timeline window [105, 200) keeps what overlaps it: I/O tokens 1, 2 and 5
+    // and the first host interval. Rows starting at its exclusive end stay out.
+    let Ok(
+        tj,
+    ) = prof_export.timeline(
+        p,
+        prof_export.TimelineSelection(
+            start_ns: Some(105),
+            end_ns: Some(200),
+            limit: 16,
+            incident: None,
+        ),
+    ) else {
+        fail("timeline must succeed")
+    }
+    assert(has_sub(tj, "\"io\":[{\"id\":\"1\",\"task_id\":\"\(t1)\",\"site\":\"7\""))
+    assert(has_sub(tj, "{\"id\":\"2\",\"task_id\":\"\(t2)\",\"site\":\"7\""))
+    assert(has_sub(tj, "\"error_tag\":\"3\""))
+    assert(has_sub(tj, "\"host_stacks\":[{\"id\":\"1\",\"task_id\":\"\(t1)\""))
+    assert(!has_sub(tj, "\"start_ns\":\"200\"") && !has_sub(tj, "\"site\":\"9\""))
+}
+
+fn snapshot(
+    id: u64,
+    scope: Option[u64],
+    metric: String,
+    ts: u64,
+    total: u64,
+) -> hprof_format.PeakSnapshotRow {
+    hprof_format.PeakSnapshotRow(
+        id: id,
+        scope_id: scope,
+        metric: clone(metric),
+        ts_ns: ts,
+        total_bytes: total,
+        resident_bytes: Some(total / 2),
+    )
+}
+
+@test
+fn rss_reads_join_the_retained_snapshot_taken_with_them() {
+    let mut p = hprof_format.empty_hprof()
+    hprof_format.meta_set(mut p.meta, "rss_peak_ns", "50", true)
+    hprof_format.meta_set(mut p.meta, "rss_peak_bytes", "8000", true)
+    hprof_format.meta_set(mut p.meta, "rss_last_ns", "90", true)
+    hprof_format.meta_set(mut p.meta, "rss_last_bytes", "6000", true)
+    list.push(mut p.peak_snapshots, snapshot(1, None, "charged_bytes", 50, 9999))
+    list.push(mut p.peak_snapshots, snapshot(2, Some(4), "retained_bytes", 50, 7777))
+    list.push(mut p.peak_snapshots, snapshot(3, None, "retained_bytes", 50, 4000))
+    let Ok(reads) = prof_query.rss_readings(p) else {
+        fail("rss readings")
+    }
+    assert(list.len(reads) == 2 && reads[0].reading == "peak" && reads[1].reading == "last")
+    assert(
+        reads[0].rss_bytes == 8000
+            && reads[0].snapshot_id == Some(3)
+            && reads[0].allocated_bytes == Some(4000)
+            && reads[0].resident_bytes == Some(2000),
+    )
+    // No retained snapshot at the last read: RSS alone, nothing joined.
+    assert(
+        reads[1].rss_bytes == 6000
+            && reads[1].snapshot_id == None
+            && reads[1].resident_bytes == None,
+    )
+    let mut view_json = std.json.builder()
+    prof_query.write_rss(mut view_json, prof_export.capped(take reads, 2))
+    assert(has_sub(std.json.finish_builder(take view_json), "[\"peak\",50,8000,3,4000,2000,0.25]"))
+    let mut torn = hprof_format.empty_hprof()
+    hprof_format.meta_set(mut torn.meta, "rss_last_ns", "90", true)
+    assert(result.is_err(prof_query.rss_readings(torn)))
+}
+
+fn alloc_site(mut b: prof_import.ProfileBuilder, def_path: String, line: u32) -> u64 {
+    let f = prof_import.intern_function(
+        mut b,
+        Some(string.from(def_path)), "\(def_path)@1",
+        def_path,
+        "hirsel",
+    )
+    let fr = prof_import.intern_frame(
+        mut b,
+        None,
+        None,
+        Some(f),
+        Some("src/m.hirsel"),
+        Some(line),
+        Some(1),
+        false,
+    )
+    prof_import.intern_callsite(mut b, None, fr)
+}
+
+fn alloc_row(site: u64, observed: u64, count: u64, estimated: u64) -> hprof_format.MemAllocAggRow {
+    hprof_format.MemAllocAggRow(
+        callsite_id: site,
+        allocation_kind: "block",
+        observed_count: count,
+        observed_bytes: observed,
+        estimated_count_x1000: count * 1000,
+        estimated_bytes_x1000: estimated * 1000,
+        freed_count: 0,
+        lifetime_ns: 0,
+    )
+}
+
+fn mem_capture(head: bool, mode: String) -> hprof_format.Hprof {
+    // Interning order differs between the captures, so their callsite IDs do too.
+    let mut b = prof_import.new_builder(1)
+    if head {
+        let d = alloc_site(mut b, "app/d", 40)
+        let c = alloc_site(mut b, "app/c", 30)
+        let a = alloc_site(mut b, "app/a", 10)
+        list.push(mut b.hprof.mem_alloc_agg, alloc_row(a, 500, 5, 800))
+        list.push(mut b.hprof.mem_alloc_agg, alloc_row(c, 64, 1, 64))
+        list.push(mut b.hprof.mem_alloc_agg, alloc_row(d, 64, 2, 64))
+    } else {
+        let a = alloc_site(mut b, "app/a", 10)
+        let bb = alloc_site(mut b, "app/b", 20)
+        let c = alloc_site(mut b, "app/c", 30)
+        list.push(mut b.hprof.mem_alloc_agg, alloc_row(a, 300, 3, 300))
+        list.push(mut b.hprof.mem_alloc_agg, alloc_row(bb, 100, 1, 100))
+        list.push(mut b.hprof.mem_alloc_agg, alloc_row(c, 64, 1, 64))
+    }
+    hprof_format.meta_set(mut b.hprof.meta, "mem_mode", mode, false)
+    hprof_format.meta_set(mut b.hprof.meta, "mem_callsites_exact", "1", true)
+    clone(b.hprof)
+}
+
+@test
+fn allocation_diff_matches_sites_across_captures() {
+    let base = mem_capture(false, "exact")
+    let head = mem_capture(true, "exact")
+    let Ok(Some(d)) = prof_query.alloc_diff(base, head, 0, 10) else {
+        fail("exact allocation diff")
+    }
+    // Exact captures compare observed bytes: a +200, b gone (-100), d new (+64).
+    // c allocated the same in both and drops out.
+    assert(d.exact && list.len(d.rows.rows) == 3)
+    let r = view d.rows.rows
+    assert(r[0].def_path == Some("app/a") && r[0].match_kind == prof_query.Matched)
+    assert(
+        float.eq(r[0].base_bytes, 300.0)
+            && float.eq(r[0].head_bytes, 500.0)
+            && float.eq(r[0].head_count, 5.0),
+    )
+    assert(
+        r[1].def_path == Some("app/b")
+            && r[1].match_kind == prof_query.BaseOnly
+            && float.eq(r[1].base_bytes, 100.0),
+    )
+    assert(
+        r[2].def_path == Some("app/d")
+            && r[2].match_kind == prof_query.HeadOnly
+            && float.eq(r[2].head_bytes, 64.0),
+    )
+    let mut diff_json = std.json.builder()
+    prof_query.write_alloc_diff(mut diff_json, Some(clone(d)))
+    assert(has_sub(std.json.finish_builder(take diff_json), "\"block\",300.0,500.0,200.0,"))
+
+    // A sampled side turns the comparison into estimates: a's head estimate is 800.
+    let Ok(Some(est)) = prof_query.alloc_diff(base, mem_capture(true, "sampled"), 0, 10) else {
+        fail("sampled allocation diff")
+    }
+    assert(!est.exact && est.rows.rows[0].def_path == Some("app/a"))
+    assert(float.eq(est.rows.rows[0].head_bytes, 800.0))
+    // --min-delta-pct drops matched sites below the threshold, not unmatched ones.
+    let Ok(Some(big)) = prof_query.alloc_diff(base, head, 10000, 10) else {
+        fail("thresholded allocation diff")
+    }
+    assert(list.len(big.rows.rows) == 2 && big.rows.rows[0].def_path == Some("app/b"))
+    // A capture without memory gives no allocation section.
+    let Ok(none) = prof_query.alloc_diff(base, hprof_format.empty_hprof(), 0, 10) else {
+        fail("cpu-only diff")
+    }
+    assert(option.is_none(none))
+}

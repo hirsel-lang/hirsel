@@ -1,0 +1,238 @@
+// --- Tail: I/O wait sites and host-stack intervals ---
+
+// The `io_op` rows that share a runtime site and provider operation.
+pub type IoSite {
+    site: u64,
+    operation: u32,
+    ops: u64,
+    // Operations without an observed end.
+    open: u64,
+    // Ended operations whose interval crosses a located task gap.
+    incomplete: u64,
+    // Ended operations that delivered an error.
+    errors: u64,
+    // Ended operations cancelled before issue.
+    cancelled: u64,
+    // Sum of ended operations' outcome `written` words: bytes for writes, an
+    // operation-defined word otherwise. None once the sum exceeds u64.
+    written: Option[u64],
+    pending_ns: u64,
+    callback_ns: u64,
+    // Sum of ended operations' begin-to-end intervals.
+    total_ns: u64,
+    max_ns: Option[u64],
+    max_task_id: Option[u64],
+}
+
+// The `host_stack_interval` rows that share a runtime site.
+pub type HostSite {
+    site: u64,
+    intervals: u64,
+    open: u64,
+    incomplete: u64,
+    tasks: u64,
+    total_ns: u64,
+    max_ns: Option[u64],
+    max_task_id: Option[u64],
+}
+
+fn add_ns(a: u64, b: u64, what: String) -> Result[u64, String] {
+    match int.checked_add(a, b) {
+        Some(v) => Ok(v),
+        None => Error("\(what) time overflows"),
+    }
+}
+
+fn longer(max_ns: Option[u64], span: u64) -> bool noalloc {
+    match max_ns {
+        None => true,
+        Some(m) => span > m,
+    }
+}
+
+// Per (site, operation), ordered by total wait time, then site and operation.
+pub fn io_sites(p: hprof_format.Hprof) -> Result[List[IoSite], String] {
+    let mut sites: List[IoSite] = list.new()
+    let mut index: Map[(u64, u32), u64] = map.new()
+    for io in p.io_ops {
+        let key = (io.site, io.operation)
+        let at = match option.copied(map.get(index, key)) {
+            Some(x) => x,
+            None => {
+                let x = list.len(sites)
+                list.push(
+                    mut sites,
+                    IoSite(
+                        site: io.site,
+                        operation: io.operation,
+                        ops: 0,
+                        open: 0,
+                        incomplete: 0,
+                        errors: 0,
+                        cancelled: 0,
+                        written: Some(0),
+                        pending_ns: 0,
+                        callback_ns: 0,
+                        total_ns: 0,
+                        max_ns: None,
+                        max_task_id: None,
+                    ),
+                )
+                map.insert(mut index, key, x)
+                x
+            },
+        }
+        sites[at].ops += 1
+        sites[at].pending_ns = add_ns(sites[at].pending_ns, io.pending_ns, "io pending")?
+        sites[at].callback_ns = add_ns(sites[at].callback_ns, io.callback_ns, "io callback")?
+        let Some(en) = io.end_ns else {
+            sites[at].open += 1
+            continue
+        }
+        if en < io.start_ns {
+            return Error("profile interval ends before it starts")
+        }
+        if option.is_some(io.boundary) {
+            sites[at].incomplete += 1
+        }
+        if option.unwrap_or(io.status, 0) != 0 {
+            sites[at].cancelled += 1
+        } else if option.unwrap_or(io.tag, 0) != 0 {
+            sites[at].errors += 1
+        }
+        sites[at].written = match sites[at].written {
+            Some(w) => int.checked_add(w, option.unwrap_or(io.byte_count, 0)),
+            None => None,
+        }
+        let span = en - io.start_ns
+        sites[at].total_ns = add_ns(sites[at].total_ns, span, "io operation")?
+        if longer(sites[at].max_ns, span) {
+            sites[at].max_ns = Some(span)
+            sites[at].max_task_id = Some(io.task_id)
+        }
+    }
+    std.list.sort_stable(
+        mut sites,
+        scoped fn(a: IoSite, b: IoSite) -> Order {
+            let by_total = order.compare(b.total_ns, a.total_ns)
+            if by_total != Equal {
+                return by_total
+            }
+            std.order.then(order.compare(a.site, b.site), order.compare(a.operation, b.operation))
+        },
+    )
+    Ok(take sites)
+}
+
+// Per site, ordered by total host-stack time, then site.
+pub fn host_sites(p: hprof_format.Hprof) -> Result[List[HostSite], String] {
+    let mut sites: List[HostSite] = list.new()
+    let mut seen: Map[(u64, u64), bool] = map.new()
+    let mut index: Map[u64, u64] = map.new()
+    for h in p.host_stack_intervals {
+        let at = match option.copied(map.get(index, h.site)) {
+            Some(x) => x,
+            None => {
+                let x = list.len(sites)
+                list.push(
+                    mut sites,
+                    HostSite(
+                        site: h.site,
+                        intervals: 0,
+                        open: 0,
+                        incomplete: 0,
+                        tasks: 0,
+                        total_ns: 0,
+                        max_ns: None,
+                        max_task_id: None,
+                    ),
+                )
+                map.insert(mut index, h.site, x)
+                x
+            },
+        }
+        sites[at].intervals += 1
+        if !map.contains(seen, (h.site, h.task_id)) {
+            map.insert(mut seen, (h.site, h.task_id), true)
+            sites[at].tasks += 1
+        }
+        let Some(en) = h.end_ns else {
+            sites[at].open += 1
+            continue
+        }
+        if en < h.start_ns {
+            return Error("profile interval ends before it starts")
+        }
+        if option.is_some(h.boundary) {
+            sites[at].incomplete += 1
+        }
+        let span = en - h.start_ns
+        sites[at].total_ns = add_ns(sites[at].total_ns, span, "host stack")?
+        if longer(sites[at].max_ns, span) {
+            sites[at].max_ns = Some(span)
+            sites[at].max_task_id = Some(h.task_id)
+        }
+    }
+    std.list.sort_stable(
+        mut sites,
+        scoped fn(a: HostSite, b: HostSite) -> Order {
+            std.order.then(order.compare(b.total_ns, a.total_ns), order.compare(a.site, b.site))
+        },
+    )
+    Ok(take sites)
+}
+
+fn write_io_sites(mut b: std.json.Builder, t: prof_export.Table[IoSite]) {
+    prof_export.write_table(
+        mut b,
+        [
+            "site",
+            "operation",
+            "ops",
+            "open",
+            "incomplete",
+            "errors",
+            "cancelled",
+            "written",
+            "pending_ns",
+            "callback_ns",
+            "total_ns",
+            "max_ns",
+            "max_task_id",
+        ],
+        t,
+        scoped fn(mut out: std.json.Builder, s: IoSite) {
+            prof_export.write_count(mut out, s.site)
+            std.json.builder_u64(mut out, int.widen(s.operation))
+            prof_export.write_count(mut out, s.ops)
+            prof_export.write_count(mut out, s.open)
+            prof_export.write_count(mut out, s.incomplete)
+            prof_export.write_count(mut out, s.errors)
+            prof_export.write_count(mut out, s.cancelled)
+            prof_export.write_optional_count(mut out, s.written)
+            prof_export.write_count(mut out, s.pending_ns)
+            prof_export.write_count(mut out, s.callback_ns)
+            prof_export.write_count(mut out, s.total_ns)
+            prof_export.write_optional_count(mut out, s.max_ns)
+            prof_export.write_optional_count(mut out, s.max_task_id)
+        },
+    )
+}
+
+fn write_host_sites(mut b: std.json.Builder, t: prof_export.Table[HostSite]) {
+    prof_export.write_table(
+        mut b,
+        ["site", "intervals", "open", "incomplete", "tasks", "total_ns", "max_ns", "max_task_id"],
+        t,
+        scoped fn(mut out: std.json.Builder, s: HostSite) {
+            prof_export.write_count(mut out, s.site)
+            prof_export.write_count(mut out, s.intervals)
+            prof_export.write_count(mut out, s.open)
+            prof_export.write_count(mut out, s.incomplete)
+            prof_export.write_count(mut out, s.tasks)
+            prof_export.write_count(mut out, s.total_ns)
+            prof_export.write_optional_count(mut out, s.max_ns)
+            prof_export.write_optional_count(mut out, s.max_task_id)
+        },
+    )
+}
