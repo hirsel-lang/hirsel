@@ -470,20 +470,26 @@ fn counted_call(
 fn owned_node(
     m: source.syntax.Module, c: check.Checked, mut l: Lower, t: u32, data: List[ir.ValueId],
 ) -> Result[ir.ValueId, String] {
+    payload_node(m, c, mut l, t, data, 0)
+}
+
+fn payload_node(
+    m: source.syntax.Module, c: check.Checked, mut l: Lower, t: u32, data: List[ir.ValueId], prefix: u64,
+) -> Result[ir.ValueId, String] {
     let Some(n) = types.logical_size(m, c.tys, c.field_ty, t) else {
         return Error("unknown node payload size")
     }
-    let Some(padded) = int.checked_add(n, 7u64) else {
+    let Some(padded) = int.checked_add(n, 7u64 + prefix * 8) else {
         return Error("node payload size overflow")
     }
-    let physical = constant(mut l, 8 * list.len(data))
+    let physical = constant(mut l, 8 * (prefix + list.len(data)))
     let price = constant(mut l, padded - padded % 8)
     // OWN-26 T1.3 keeps the moved payload live until allocation commits.
     let mark = list.len(l.scope)
     hold_temp(m, c, mut l, data, t)
     let node = one(runtime(mut l, "map_alloc", [physical, price], 1, true))
     if list.len(l.scope) > mark { let _ = pop_hold(m, c, mut l) }
-    store_words(mut l, node, 0, data)
+    store_words(mut l, node, prefix, data)
     Ok(node)
 }
 
@@ -829,4 +835,77 @@ fn indirect_equal_body(
     let Some(value) = equal else { return Error("cannot compare \(types.type_text(m, c.tys, t))") }
     ret(m, c, mut l, [value])
     assemble(take l, mut p)
+}
+
+// Direct binds one closed image for the lifetime of the pool. Its interned
+// type rows distinguish even layout-identical nominal types. This witness
+// is private to the image and must never cross an image replacement boundary.
+fn held_call(
+    m: source.syntax.Module, c: check.Checked, mut l: Lower, args: source.syntax.Range, ty: u32,
+) -> Result[Values, String] {
+    let x = m.args[check.low(args)].value
+    let data = owned_value(m, c, mut l, x)?
+    if l.cur == None { return Ok(None) }
+    if types.is_held(ty) {
+        let t = type_at(c, x)
+        let node = payload_node(m, c, mut l, t, data, 1)?
+        let witness = constant(mut l, int.widen(t))
+        store_words(mut l, node, 0, [witness])
+        return Ok(Some([node]))
+    }
+    let Some((t, _)) = types.result_parts(c.tys, ty) else { return Error("missing extraction result") }
+    let node = data[0]
+    let witness = read_word(mut l, node, 0)
+    let requested = constant(mut l, int.widen(t))
+    let matched = compare(mut l, ir.Eq, types.U64, witness, requested)
+    let yes = block(mut l, 0)
+    let no = block(mut l, 0)
+    let done = block(mut l, words(m, c, ty))
+    branch(mut l, matched, yes, no)
+    l.cur = Some(yes)
+    let value = read_words(mut l, node, 1, words(m, c, t))
+    let _ = runtime(mut l, "free", [node], 0, false)
+    let ok = variant_value(m, c, mut l, ty, 0, value)
+    jump(mut l, done, ok)
+    l.cur = Some(no)
+    let mismatch = constant(mut l, 0)
+    let err = variant_value(m, c, mut l, ty, 1, [mismatch, node])
+    jump(mut l, done, err)
+    l.cur = Some(done)
+    l.owned = true
+    Ok(Some(params_of(l, done)))
+}
+
+// As for an owning closure, dispatch to the original payload's drop glue.
+// The backing stays on the cleanup stack through a failing finalizer.
+fn drop_held(m: source.syntax.Module, c: check.Checked, mut l: Lower, h: u32, node: ir.ValueId) {
+    let zero = constant(mut l, 0)
+    let empty = compare(mut l, ir.Eq, types.U64, node, zero)
+    let live = block(mut l, 0)
+    let done = block(mut l, 0)
+    branch(mut l, empty, done, live)
+    l.cur = Some(live)
+    let witness = read_word(mut l, node, 0)
+    let mut seen: Map[u32, bool] = map.new()
+    for i in 0u64 .. list.len(c.kind) {
+        if c.kind[i] != check.HANDLE_TAKE || c.types[i] != h { continue }
+        let e = source.syntax.ExprId(index: int.narrow(i))
+        let source.syntax.Call(args: a, ..) = source.syntax.expr(m, e) else { continue }
+        let t = type_at(c, m.args[check.low(a)].value)
+        if !needs_drop(m, c, mut l, t) || map.contains(seen, t) { continue }
+        map.insert(mut seen, t, true)
+        let key = constant(mut l, int.widen(t))
+        let matched = compare(mut l, ir.Eq, types.U64, witness, key)
+        let yes = block(mut l, 0)
+        let no = block(mut l, 0)
+        branch(mut l, matched, yes, no)
+        l.cur = Some(yes)
+        let data = read_words(mut l, node, 1, words(m, c, t))
+        drop_fields(m, c, mut l, [t], data, 0, Some(Backing(ptr: node, header: false)))
+        jump(mut l, done, [])
+        l.cur = Some(no)
+    }
+    let _ = runtime(mut l, "free", [node], 0, false)
+    jump(mut l, done, [])
+    l.cur = Some(done)
 }
