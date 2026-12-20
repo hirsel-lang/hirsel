@@ -56,7 +56,7 @@ All items in the list passed to `app.new` share one opaque declaration type `app
 |---|---|---|
 | `std.app` | `app.program(key, package)`, `app.program_entry(key, package, function)`, `app.place(key, package)`, `app.place_entry(key, package, function)`, `app.template(key, package)` | Distinct opaque reference types carrying a stable key and workspace-relative package selector (with an explicit entry function for `program_entry` / `place_entry`). No registration effect; one package may back multiple named instances. |
 | `std.app` | `app.origin(key)`, `app.suffix(key)`, `app.site_region(key)` | Distinct opaque operator-binding slot references (`Origin`, `SuffixSlot`, `Region`) bound at deploy time via `--set deploy.origin.*`, `--set deploy.suffix.*`, or `--set deploy.region.*`. |
-| `std.app` | `app.entry(program)`, `app.host(place)`, `app.local(place)`, `app.local_program(program)`, `app.job(place)` | Register a runnable entry, hosted Place root, local-only Place, local-only background program, or hosted release job. A duplicate key fails even for identical code. |
+| `std.app` | `app.entry(program)`, `app.host(place)`, `app.host_program(program)`, `app.local(place)`, `app.local_program(program)`, `app.job(place)` | Register a runnable entry, hosted Place root, hosted standalone Program, local-only Place, local-only background program, or hosted release job. A duplicate key fails even for identical code. |
 | `std.app` | `app.default(program)` | At most one declaration, naming a registered `entry`. |
 | `std.app` | `app.assets(program, slot, directory)`, `app.place_assets(place, slot, directory)`, `app.bundle(program, profile, package)` | Bind a read-only asset directory slot or a private bundled executable package to its owner's Exec profile. One declaration per owner and destination; private paths never enter the member namespace. |
 | `std.app` | `app.optional(program, name, site)`, `app.require(program, name, site)` | Bind a published HTTP site to a consumer input name. Duplicate assignments to one destination fail even if one is optional. |
@@ -229,7 +229,7 @@ HTTP policy, routes, TURN, and stream rules live in their transport libraries. A
 
 ## APP-8: Hosted release and durable identity
 
-A hosted App release uses the App key as the custom revision name. Hosted `Host` and `Job` keys retain their exact host group names. Templates enter a release only through `app.class` bindings and jobs only through `app.job`. Each manager parameter and `ChildCall` is validated against its declared class before launch, including direct package launches.
+A hosted App release uses the App key as the custom revision name. Hosted `Host` and `Job` keys retain their exact host group names. A `Host` declared by `app.host_program` carries `program: true` in the checked plan: it is a standalone Program with only its package's Program grants, its `app.program_*` arguments, inputs, grant ceilings and endpoints, and it owns no Place classes, publications, Place assets or private Env. Deploy refuses an App that declares no `Host` of either form. Templates enter a release only through `app.class` bindings and jobs only through `app.job`. Each manager parameter and `ChildCall` is validated against its declared class before launch, including direct package launches.
 
 | Selected release input | Required evidence |
 |---|---|

@@ -6,7 +6,9 @@ A program or Place reference pairs an explicit member key with a package
 directory, and `program_entry` or `place_entry` selects a specific public entry
 function within that package. Creating a reference has no effect. Pass
 declarations to `new` to register entries, hosted Places, local providers and
-release jobs. `group` flattens nested declarations without assigning new names.
+release jobs. `host_program` hosts a standalone program on the App's group: it
+keeps its package's program grants and `program_*` facts and owns no Place
+classes, publications, Place assets or private Env. `group` flattens nested declarations without assigning new names.
 `grants` and `program_grants` narrow a Place's or program's grant ceiling
 without widening its declared grants, and `root_limit`, `program_root_limit`,
 and `template_root_limit` set a positive per-member or per-template root
