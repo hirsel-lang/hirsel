@@ -1485,3 +1485,220 @@ fn direct_launcher_hooks_lower_to_host_io_only_in_the_trusted_runner() -> Result
     }
     Ok(())
 }
+
+@test
+fn downstream_variants_do_not_reserve_library_locals() {
+    let lib = "pub fn get() -> u64 { let ab = 7u64; ab }\n"
+    let main = "pub type LocalCapability = Ab | ab(u8)\nfn main() -> u64 { lib.get() }\n"
+    assert(checked_program(["lib.lib", "main"], [lib, main]) == Ok(()))
+    assert(
+        checked_program(
+            ["lib.lib", "main"],
+            [
+                "pub type LocalCapability = Ab | ab(u8)\n",
+                "fn main() -> u64 { let ab = 7u64; ab }\n",
+            ],
+        )
+            == Error("a variant is not a local binding"),
+    )
+}
+
+fn cg_launch_io(mut vm: RnVm, input: u64, out: u64) -> Option[List[u64]] {
+    assert(rn_load(vm, input) == 243)
+    let a = rn_load(vm, input + 8)
+    let b = rn_load(vm, input + 16)
+    let mode = rn_load(vm, input + 24)
+    if mode == 1 {
+        assert(a == 5 && b == 9)
+        rn_store(mut vm, out, 16777216)
+    } else {
+        assert(mode == 2 && a == 400 && b == 27)
+        rn_store(mut vm, out, 1)
+    }
+    rn_store(mut vm, out + 8, 0)
+    Some([])
+}
+
+@test
+fn direct_runner_launch_binds_metadata_output_and_stripped_args() -> Result[(), ()] {
+    let main =
+        "pub fn main(n: Net, tasks: Tasks, a: Args) -> Result[(), Exit] waits { let _ = args.get(a, args.len(a)); let _ = read(5, 9); Ok(()) }\n"
+    let word =
+        "fn launch_word(field: u64, index: u64) -> u64 { 0u64 }\npub fn read(field: u64, index: u64) -> u64 { launch_word(field, index) }\n"
+    let emit =
+        "fn launch_emit(data: Bytes) -> bool { false }\npub fn read(x: u64, y: u64) -> u64 { 0u64 }\npub fn write(data: Bytes) -> bool { launch_emit(data) }\n"
+    for (
+        file,
+        hooks,
+        caller,
+        op,
+    ) in [
+        ("runner.hirsel", clone(word), clone(main), "read"),
+        ("runner-describe.hirsel", emit, swap(main, "read(5, 9)", "write(b\"test\")"), "write"),
+    ] {
+        let (m, c) = match cg_runner("runner", file, hooks, caller) {
+            Ok(take mc) => mc,
+            Error(why) => fail(why),
+        }
+        assert(c.runner_launch)
+        let graph = match native.bodies(m, c) {
+            Ok(take bs) => bs,
+            Error(why) => fail(why),
+        }
+        let mut vm = rn_vm()
+        let f = wf_fn_index(m, op)
+        if op == "read" {
+            assert(rn_body(mut vm, graph, f, [5, 9]) == Some([16777216]))
+        } else {
+            rn_store(mut vm, 256, 400)
+            rn_store(mut vm, 264, 27)
+            assert(rn_body(mut vm, graph, f, [256]) == Some([1]))
+        }
+        for (
+            target,
+            triple,
+        ) in [
+            (member.X86_64Linux, "x86_64-unknown-linux-gnu"),
+            (member.Aarch64Linux, "aarch64-unknown-linux-gnu"),
+        ] {
+            let mut session = native.session()
+            let data = match native.shell_target(
+                mut session,
+                m,
+                c,
+                cg_runner_grants(),
+                target,
+                true,
+            ) {
+                Ok(take d) => d,
+                Error(why) => fail(why),
+            }
+            let pool = list.slice(data, 8 + list.len(c.statics), list.len(data))
+            assert(list.word_le::[u64](pool, 16) == 1 && list.word_le::[u64](pool, 224) == 1)
+            scoped_view(pool, 88, triple)
+            let Some(link) = native.checked_link(session) else {
+                fail("missing Runner link")
+            }
+            for name in ["task_launch_io", "task_args_len", "task_args_get"] {
+                assert(native.needs_task_op(link, name))
+            }
+            let Ok(
+                mut shell,
+            ) = standalone.read_shell(target, st_make_shell(target, 65536, true)) else {
+                return Error(())
+            }
+            assert(
+                standalone.check_host_operations(shell, link, false)
+                    == Error(standalone.CompileFailed(
+                        reason: "requires a Direct shell with Runner launch metadata",
+                    )),
+            )
+            shell.launch_io = true
+            assert(standalone.check_host_operations(shell, link, false) == Ok(()))
+        }
+    }
+    for (
+        name,
+        file,
+        hooks,
+    ) in [
+        ("local/demo", "runner.hirsel", clone(word)),
+        ("runner", "wrong.hirsel", clone(word)),
+        ("runner", "runner.hirsel", swap(word, "fn launch_word", "pub fn launch_word")),
+    ] {
+        let (m, c) = match cg_runner(name, file, hooks, main) {
+            Ok(take mc) => mc,
+            Error(why) => fail(why),
+        }
+        if name == "runner" {
+            let Error(why) = native.bodies(m, c) else {
+                fail("untrusted Runner hook")
+            }
+            assert(string.contains(why, "private launcher hook outside the trusted Runner"))
+        } else {
+            assert(!c.runner_launch)
+        }
+    }
+    Ok(())
+}
+
+@test
+fn direct_place_image_encodes_allowance_for_sdk_describe() -> Result[(), ()] {
+    let (m, mut c) = st_check_source("fn main() -> i64 { 42 }\n")?
+    let (
+        granted,
+        mut checked,
+    ) = st_check_source("pub fn main(c: Compiler) -> Result[(), Exit] { Ok(()) }\n")?
+    let Some(grant) = native.compiler_grant(cg_pin(0x42u8), cg_pin(0x99u8)) else {
+        return Error(())
+    }
+    checked.n_place = Some(16777216)
+    let darwin = standalone.Pin(
+        target: member.Aarch64Darwin,
+        shell_digest: None,
+        image_digest: None,
+        abi_digest: None,
+        entry_origin: None,
+        output_limit: 16777216,
+    )
+    let mut mac = native.session()
+    c.n_place = Some(1)
+    assert(
+        standalone.compile_standalone(mut mac, m, c, [], [], darwin)
+            == Error(standalone.CompileFailed(
+                reason: "place.n_place requires a Linux Direct shell",
+            )),
+    )
+    for target in [member.X86_64Linux, member.Aarch64Linux] {
+        let raw = st_make_shell(target, 65536, true)
+        let Ok(shell) = standalone.read_shell(target, raw) else {
+            return Error(())
+        }
+        let pin = st_pin_for(shell, Some(member.Runtime(native.START)), 4194304)
+        let mut session = native.session()
+        let cases: List[Option[u64]] = [None, Some(713u64), Some(18446744073709551614u64)]
+        for allowance in cases {
+            c.n_place = allowance
+            let image = match standalone.compile_standalone(mut session, m, c, [], raw, pin) {
+                Ok(take data) => data,
+                Error(e) => fail(standalone.fault_text(e)),
+            }
+            let section = sd_section(image, ".hirsel_launch")
+            if let Some(n) = allowance {
+                let Some((_, offset, size)) = section else {
+                    fail("missing Place allowance")
+                }
+                assert(size == 8 && list.word_le::[u64](image, offset) == n + 1)
+            } else {
+                assert(section == None)
+            }
+        }
+        let typed = cg_make_compiler_shell(
+            target,
+            Some(clone(standalone.COMPILER_ABI)),
+            true,
+            true,
+            true,
+        )
+        let Ok(bound) = standalone.read_shell(target, typed) else {
+            return Error(())
+        }
+        let mut cold = native.session()
+        let image = match standalone.compile_standalone(
+            mut cold,
+            granted,
+            checked,
+            [clone(grant)],
+            typed,
+            st_pin_for(bound, None, 33554432),
+        ) {
+            Ok(take data) => data,
+            Error(e) => fail(standalone.fault_text(e)),
+        }
+        let Some((_, offset, size)) = sd_section(image, ".hirsel_launch") else {
+            fail("missing allowance after the sealed import table")
+        }
+        assert(size == 8 && list.word_le::[u64](image, offset) == 16777217)
+    }
+    Ok(())
+}

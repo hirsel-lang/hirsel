@@ -335,6 +335,9 @@ fn launcher_mode(m: source.syntax.Module, index: u64) -> Option[u64] {
     if index >= list.len(m.functions) {
         return None
     }
+    if let Some(mode) = check.runner_hook(m, index) {
+        return Some(mode + 3)
+    }
     let f = view m.functions[index]
     for (
         name,
@@ -354,7 +357,34 @@ fn launcher_mode(m: source.syntax.Module, index: u64) -> Option[u64] {
     None
 }
 
-// Each hook keeps its declared signature and is called directly, from its own file only.
+// Rights hooks are file-local. Metadata and Describe output are used across
+// the Runner module, including runner-binding.hirsel and runner-dry-run.hirsel.
+fn launch_signature(c: check.Checked, sig: check.Signature, mode: u64) -> bool {
+    if mode <= 3 {
+        let payload = match mode {
+            1 => types.LISTENER,
+            2 => types.SOCKET,
+            _ => types.UDP_SOCKET,
+        }
+        return sig.params == [types.U64, types.U64]
+            && sig.modes == [source.syntax.PLAIN, source.syntax.PLAIN]
+            && c.tys[int.widen(sig.result)] == types.OptionOf(payload)
+    }
+    if mode == 4 {
+        return sig.params == [types.U64, types.U64]
+            && sig.modes == [source.syntax.PLAIN, source.syntax.PLAIN]
+            && sig.result == types.U64
+    }
+    sig.modes == [source.syntax.PLAIN]
+        && list.len(sig.params) == 1
+        && c.tys[int.widen(sig.params[0])] == types.ListOf(types.U8)
+        && sig.result == types.BOOL
+}
+
+fn runner_source(path: String, file: String) -> bool {
+    path == file || ir.ends_with(path, ir.cat2("/", file))
+}
+
 fn check_launcher_hooks(m: source.syntax.Module, c: check.Checked) -> Result[(), String] {
     let mut hooks: List[u32] = ir.empty_list()
     let mut files: List[u64] = ir.empty_list()
@@ -364,33 +394,27 @@ fn check_launcher_hooks(m: source.syntax.Module, c: check.Checked) -> Result[(),
         }
         let f = view m.functions[fi]
         let sig = view c.signatures[fi]
-        let payload = if mode == 1 {
-            types.LISTENER
-        } else if mode == 2 {
-            types.SOCKET
-        } else {
-            types.UDP_SOCKET
+        let Some(unit) = file_unit(m, int.widen(source.syntax.token(m, f.name).span.start)) else {
+            return Error("missing Runner source")
         }
-        let file = file_unit(m, int.widen(source.syntax.token(m, f.name).span.start))
-        let trusted = match file {
-            Some(ui) => ir.ends_with(m.units[ui].name, "runner-front-supervised.hirsel"),
-            None => false,
+        let file = match mode {
+            4 => "runner.hirsel",
+            5 => "runner-describe.hirsel",
+            _ => "runner-front-supervised.hirsel",
         }
-        if !trusted
+        if !runner_source(m.units[unit].name, file)
             || f.visibility != source.syntax.MODULE
-            || !f.noalloc
             || f.waits
             || f.test
             || f.private_kernel
             || f.generics.len != 0
             || c.entry == Some(int.narrow(fi))
-            || sig.params != [types.U64, types.U64]
-            || sig.modes != [source.syntax.PLAIN, source.syntax.PLAIN]
-            || c.tys[int.widen(sig.result)] != types.OptionOf(payload) {
+            || mode <= 3 && !f.noalloc
+            || !launch_signature(c, sig, mode) {
             return Error("private launcher hook outside the trusted Runner")
         }
         ir.push(mut hooks, int.narrow(fi))
-        ir.push(mut files, option.unwrap(file))
+        ir.push(mut files, unit)
     }
     if list.is_empty(hooks) {
         return Ok(())
@@ -415,13 +439,24 @@ fn check_launcher_hooks(m: source.syntax.Module, c: check.Checked) -> Result[(),
             source.syntax.expr_span(m, source.syntax.ExprId(index: int.narrow(ei))).start,
         )
         if !in_unit(m, files[hook], at) {
+            if check.runner_hook(m, int.widen(c.target[ei])) != None
+                && runner_caller(m, files[hook], at) {
+                continue
+            }
             return Error("private launcher hook called outside the trusted Runner")
         }
     }
     Ok(())
 }
 
-// Zero selects the minimum spawn. Launcher hooks select their host_io 242 mode.
+fn runner_caller(m: source.syntax.Module, owner: u64, at: u64) -> bool {
+    let Some(u) = file_unit(m, at) else {
+        return false
+    }
+    m.units[u].package == m.units[owner].package && m.units[u].module == m.units[owner].module
+}
+
+// Zero selects minimum spawn, 1..3 acquire rights, 4 and 5 use the launch transport.
 fn private_mode(m: source.syntax.Module, index: u64) -> Option[u64] {
     if is_minimum_spawn(m, index) {
         return Some(0)
@@ -444,9 +479,17 @@ fn private_call(
     if l.cur == None {
         return Ok(None)
     }
+    if mode == 5 {
+        let data = read_word(mut l, index[0], 0)
+        let size = read_word(mut l, index[0], 1)
+        return Ok(Some([launch_result(mut l, 2, data, size)]))
+    }
     let role = sub(m, c, mut l, m.args[start + 1].value)?
     if l.cur == None {
         return Ok(None)
+    }
+    if mode == 4 {
+        return Ok(Some([launch_result(mut l, 1, index[0], role[0])]))
     }
     let site = task_site(mut l)
     let out = tls_io(mut l, "launcher_right_io", 242, mode, index[0], role[0], site)
@@ -463,6 +506,15 @@ fn private_call(
     let held = select(mut l, failed, zero, value)
     let tag = select(mut l, held, one, zero)
     Ok(Some([tag, held]))
+}
+
+fn launch_result(mut l: Lower, mode: u64, a: ir.ValueId, b: ir.ValueId) -> ir.ValueId {
+    let site = task_site(mut l)
+    let out = tls_io(mut l, "launch_io", 243, mode, a, b, site)
+    let value = read_word(mut l, out, 0)
+    let error = live_error(mut l, out)
+    let zero = constant(mut l, 0)
+    select(mut l, error, zero, value)
 }
 
 fn is_minimum_spawn(m: source.syntax.Module, index: u64) -> bool {
