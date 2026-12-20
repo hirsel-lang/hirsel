@@ -58,19 +58,17 @@ if [[ ${1:-} == --kit ]]; then
 fi
 sdk=$repo/tools/sdk-dist
 ready_check() {
-    local mode=$1 input=$2 tool hash
-    shift 2
+    local mode=$1
+    shift
     cp -R "$repo/tools/toolchain-dist/ready" ready
     install -m500 "$cli" sdk
-    local pins=() grants=()
-    for tool in "$PWD/sdk" "$@"; do
-        hash=$(sha256sum <"$tool")
-        pins+=("$tool" "${hash%% *}")
-    done
-    if [[ $mode == install ]]; then grants+=(--grant "ReadOnlyDir=$runtimes"); fi
+    local grants=(--grant ReadOnlyDir=/usr/bin)
+    if [[ $mode == install ]]; then
+        grants+=(--grant "ReadOnlyDir=$runtimes" --grant "ReadOnlyDir=$kit" --grant "ReadOnlyDir=$(dirname "$HIRSEL")")
+    fi
     "$HIRSEL" build ready --frozen --entry "local/ready_cut@1/main/${mode}_profiles" --dir . \
         "${grants[@]}" --grant Stderr -o profiles
-    ./profiles "$PWD" "$input" "${pins[@]}"
+    ./profiles "$PWD" "$@"
     grant=$(cat grant)
     "$HIRSEL" build ready --frozen --entry "local/ready_cut@1/main/${mode}_test" --dir . --grant Tasks \
         --grant Stderr --grant Stdout --grant "Exec=$grant" -o check
@@ -92,7 +90,7 @@ install_test() (
     done
     install -m500 "$kit/hirsel-candidate" signer
     install -m500 "$kit/hirsel-install-mirror" mirror
-    ready_check install "$source" "$kit/hirsel-release" "$PWD/signer" "$HIRSEL" /usr/bin/{chmod,ln,readlink,stat,env}
+    ready_check install "$source" "$kit" "$HIRSEL"
     ./check "--hirsel-exec=$grant" "$PWD"
 )
 if [[ ${1:-} == --install || ${1:-} == --smoke ]]; then
@@ -120,7 +118,7 @@ if [[ ${1:-} == --install || ${1:-} == --smoke ]]; then
     fi
     cd "$bootstrap"
     chmod u+w apple/compute.json
-    ready_check consumer "$tsc" "$PWD/node" /usr/bin/diff
+    ready_check consumer "$tsc"
     ./check "--hirsel-exec=$grant" bundles
     for name in place changed; do
         if [[ $name == changed ]]; then cp http/edge_next.hirsel http/edge.hirsel; fi
