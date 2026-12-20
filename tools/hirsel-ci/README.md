@@ -147,6 +147,8 @@ hirsel_ci lint
   every staged lock frozen. A failed fixture does not prevent checking
   the rest. Package lint, check and test use these locations. Formatting
   uses tracked source paths and the staged module for pack-host.
+  Use `stage --package DIR` to stage a single root from the graph's
+  staged lock list with only its required inputs.
 * A trusted runner supplies `.hirsel-ci-inputs` for the tested revision.
   It contains `diag_data.hirsel`, `lock_witness_data.hirsel` and
   `settings_data.hirsel` from `compiler/hirsel-cli-args/` and

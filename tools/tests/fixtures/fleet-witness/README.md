@@ -1,21 +1,20 @@
 # Fleet witness histories
 
-Run from the repository root with absolute paths for the native CLI
-(`HIRSEL`), a checkout of hirsel-lang/iroh (`IROH`) and a new workspace
-outside both source trees (`DEST`). Staging reads the network lab and path
-driver at `ab7914950b8872321db61673ec9646013595ea3f` and copies Fleet's
-disruption reducer unchanged. Offline resolution verifies the pinned QUIC
-package and its dependencies in `core/vendor`.
+Run from the repository root with the [native CI runner](../../../hirsel-ci/README.md#build-and-run),
+the matching CLI (`HIRSEL`) and a checkout of hirsel-lang/iroh (`IROH`).
+Start with fresh `.hirsel-ci-inputs` and `.hirsel-ci-work` paths.
+Staging copies Fleet's disruption reducer unchanged and verifies the
+pinned QUIC package and its dependencies offline in `core/vendor`.
 
 ```bash
-packages="$PWD/core/vendor"
-python3 tools/tests/fixtures/fleet-witness/stage.py "$IROH" "$DEST"
-(
-    cd "$DEST" || exit 1
-    "$HIRSEL" lock --offline --package-store "$packages" &&
-    "$HIRSEL" test witness --all --no-cache --frozen --package-store "$packages" \
-        --grant Random --grant Stdout -j 2 --test-timeout 300
-)
+set -euo pipefail
+pin=ab7914950b8872321db61673ec9646013595ea3f
+mkdir -m 700 .hirsel-ci-inputs .hirsel-ci-inputs/iroh@"$pin"
+git -C "$IROH" archive "$pin" -- tests/network_lab libs/paths libs/multipath libs/nat_traversal libs/path_driver |
+  tar -x -C ".hirsel-ci-inputs/iroh@$pin"
+hirsel_ci stage --package tools/tests/fixtures/fleet-witness
+"$HIRSEL" test .hirsel-ci-work/fleet-witness/fleet-witness --all --rerun --no-cache-write \
+    --frozen --package-store core/vendor --grant Random --grant Stdout -j 2 --test-timeout 300
 ```
 
 Each case issues two probes for each of two silent targets. Network's lab

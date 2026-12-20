@@ -65,20 +65,26 @@ checks the requested recovered entry, opens each session, then closes it. The
 listeners have no holder or Store. The test only measures transport. Its
 synthetic bindings must never be used for the launcher run.
 
-Use a local Iroh checkout containing the commit pinned in `native/stage.py`,
-the matching generated SDK directory and a fresh workspace path. Run from the
-repository root. Here `hirsel` denotes the matching CLI with its libraries and
-runtime available.
+From the repository root, use a local Iroh checkout, the matching generated
+SDK and the [native CI runner](../../../hirsel-ci/README.md#build-and-run).
+Start with fresh `.hirsel-ci-inputs` and `.hirsel-ci-work` paths. The runner
+copies the client entry into the fixture and locks the workspace offline.
 
-```sh
-python3 tools/tests/fixtures/fleet-client/native/stage.py "$IROH" "$BUILD/workspace/place_sdk" "$WS"
-hirsel lock "$WS" --offline --package-store "$PWD/core/vendor"
+```bash
+set -euo pipefail
+pin=ab7914950b8872321db61673ec9646013595ea3f
+mkdir -m 700 .hirsel-ci-inputs .hirsel-ci-inputs/iroh@"$pin"
+git -C "$IROH" archive "$pin" -- iroh libs/paths libs/multipath libs/nat_traversal libs/path_driver |
+  tar -x -C ".hirsel-ci-inputs/iroh@$pin"
+cp -R "$BUILD/workspace/place_sdk" .hirsel-ci-inputs/place_sdk
+hirsel_ci stage --package tools/tests/fixtures/fleet-client/native
+WS=.hirsel-ci-work/native
 hirsel build "$WS/native" --offline --frozen --package-store "$PWD/core/vendor" \
   --backend direct --entry local/fleet_native@1/native/main \
   --grant Clock --grant Random --grant Tasks --grant Stdin --grant Stdout \
   --grant 'Net=UdpBind 10.77.0.3/32 7340-7340;UdpBind 10.77.0.1/32 7339-7339;UdpBind 10.77.0.2/32 7339-7339;UdpSend 10.77.0.1/32 7339-7339;UdpSend 10.77.0.2/32 7339-7339;UdpSend 10.77.0.3/32 7340-7340' \
   -o "$WS/wire-probe"
-python3 core/programs/fleet/netns/two_hub.py selftest "$OUT" --case native --native-probe "$WS/wire-probe"
+python3 core/programs/fleet/netns/two_hub.py selftest "$OUT" --case native --native-probe "$PWD/$WS/wire-probe"
 ```
 
 Look in `$OUT/native/records.jsonl`. A `Bound` row records the actual socket
