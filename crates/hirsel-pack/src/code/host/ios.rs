@@ -1,4 +1,4 @@
-//! iOS: no slab. Every image is prelinked into the host image (PACK-5).
+//! iOS hosts do not publish dynamic code.
 
 use super::Access;
 use std::io;

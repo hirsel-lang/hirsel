@@ -459,7 +459,7 @@ impl Geometry {
     /// The bytes section `id` spans in the file, before its padding. At edit density
     /// every side-table section is quantized (power of two up to 2 MiB, then 2 MiB
     /// steps) so growing a section within its quantum moves no later section.
-    pub fn section_len(&self, id: SectionId) -> usize {
+    fn section_len(&self, id: SectionId) -> usize {
         const BIG_STEP: usize = 2 << 20;
         let used = match id {
             SectionId::Text => return self.text as usize,
@@ -581,7 +581,6 @@ pub(crate) fn read_front(front: &[u8]) -> Result<(crate::Header, File), Malforme
 pub fn digest(bytes: &[u8]) -> ContentHash {
     let checked = || -> Result<ContentHash, Malformed> {
         let (_, file) = read_front(bytes)?;
-        let front = &bytes[..file.front];
         if bytes.len() != file.len {
             return Err(Malformed::Sections);
         }

@@ -36,7 +36,7 @@ impl Grants {
         Ok(())
     }
 
-    pub fn child_call(
+    fn child_call(
         &mut self,
         parameter: String,
         class: String,
@@ -56,7 +56,7 @@ impl Grants {
         Ok(())
     }
 
-    pub fn hub(&mut self, parameter: String, entry: String) -> Result<(), String> {
+    fn hub(&mut self, parameter: String, entry: String) -> Result<(), String> {
         if parameter.is_empty() || !hirsel_core_ids::launch::valid_hub_entry(&entry) {
             return Err("a Hub grant requires a parameter and registered entry name".into());
         }
@@ -65,7 +65,7 @@ impl Grants {
         Ok(())
     }
 
-    pub fn delegate(&mut self, parameter: String, class: String) -> Result<(), String> {
+    fn delegate(&mut self, parameter: String, class: String) -> Result<(), String> {
         if parameter.is_empty() || class.is_empty() {
             return Err("a delegated Places grant requires a parameter and target class".into());
         }

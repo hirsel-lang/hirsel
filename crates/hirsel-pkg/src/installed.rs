@@ -6,7 +6,7 @@ pub mod registration;
 
 pub use install_layout::prepared_directory;
 
-pub fn running_version() -> io::Result<&'static HirselVersion> {
+pub(crate) fn running_version() -> io::Result<&'static HirselVersion> {
     static RUNNING: LazyLock<Result<HirselVersion, String>> =
         LazyLock::new(|| stamped_version().map_err(|error| error.to_string()));
     RUNNING

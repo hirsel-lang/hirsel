@@ -18,7 +18,7 @@ pub(super) struct Retire {
     pub(super) next: *mut Retire,
     pub(super) serial: u64,
     pub(super) digest: ContentHash,
-    pub(super) cohort: Option<u64>,
+    pub(super) cohort: u64,
     pub(super) text: (usize, usize),
     pub(super) owned: usize,
     pub(super) data: (usize, usize),
@@ -168,16 +168,15 @@ impl Shared {
             }
         }
         let (from, bytes) = record.data;
-        let cohort = record
-            .cohort
-            .and_then(|id| Some((id, slab.cohorts.get_mut(&id)?)));
-        let published = cohort.as_ref().map(|(_, cohort)| cohort.state);
-        if published == Some(State::Published) {
+        let id = record.cohort;
+        let Some(cohort) = slab.cohorts.get_mut(&id) else {
+            return;
+        };
+        if cohort.state == State::Published {
             self.table.change((at, at + length), &[]);
             // Returns when no reader holds the row, so the owner can go below.
             self.data_table.change((from, from + bytes), &[]);
         }
-        let Some((id, cohort)) = cohort else { return };
         cohort.live -= 1;
         if record.retired {
             cohort.retired += record.bytes;

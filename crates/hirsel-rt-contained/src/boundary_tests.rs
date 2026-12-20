@@ -235,8 +235,7 @@ fn check<'a>(
 
 fn artifact(guest: &[u8], policy: Boundaries<'_>) -> Vec<u8> {
     let checked = check(guest, policy).unwrap();
-    assert_eq!(checked.bytes(), guest);
-    assert_eq!(checked.private_memory(), policy.imported);
+    assert_ne!(checked.engine_bytes(), guest);
     hirsel_core_contained::compile::precompile(&compiler(), &checked).unwrap()
 }
 
@@ -252,6 +251,11 @@ fn imported(ty: &[u8]) -> Vec<u8> {
 
 #[test]
 fn memory_admission_is_explicit_compatible_and_separate_from_functions() {
+    let mut defined = b"\0asm\x01\0\0\0".to_vec();
+    section(&mut defined, 5, &[1, 1, 1, 2]);
+    section(&mut defined, 7, b"\x01\x06memory\x02\0");
+    let checked = check(&defined, Boundaries::default()).unwrap();
+    assert_eq!(checked.engine_bytes(), defined);
     let guest = imported(&[1, 2, 8]);
     assert!(
         check(&guest, Boundaries::default())
@@ -302,7 +306,6 @@ fn memory_admission_is_explicit_compatible_and_separate_from_functions() {
             allocator: None,
         };
         let checked = check(&guest, policy).unwrap();
-        assert_eq!(checked.private_memory(), policy.imported);
         assert!(
             checked
                 .engine_bytes()

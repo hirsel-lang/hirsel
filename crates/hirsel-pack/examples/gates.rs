@@ -218,7 +218,6 @@ fn main() {
         retired_bytes: 64 << 20,
         batch: Config::BATCH,
         row: Box::new(|_| Some(stub as *const () as usize)),
-        prelinked: &[],
         cause_data: None,
     };
     let loader = Loader::new(config).expect("a loader");

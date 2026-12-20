@@ -184,7 +184,7 @@ impl BindingSlot {
     }
 
     /// Keep a running factory's bindings installed independently of its dispatch slot.
-    pub fn serving(bindings: &super::Bindings) -> Result<Self, Stop> {
+    pub(crate) fn serving(bindings: &super::Bindings) -> Result<Self, Stop> {
         let slot = Self {
             lease: Lease::new(bindings.image().0.shared.clone()),
         };
@@ -192,7 +192,7 @@ impl BindingSlot {
         Ok(slot)
     }
 
-    pub fn owns(&self, checkout: &Checkout) -> bool {
+    pub(crate) fn owns(&self, checkout: &Checkout) -> bool {
         Arc::ptr_eq(&self.lease.0, &checkout.lease.0)
     }
 
@@ -472,7 +472,7 @@ impl Worker {
     }
 
     /// Keep the generation current at entry pinned through the whole invocation.
-    pub fn with_checkout<R>(
+    pub(crate) fn with_checkout<R>(
         &mut self,
         checkout: &Checkout,
         invoke: impl FnOnce() -> R,

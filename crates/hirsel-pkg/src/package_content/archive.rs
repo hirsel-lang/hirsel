@@ -1,13 +1,9 @@
-#[cfg(test)]
-mod library_frame;
 use super::*;
-use crate::package_docs::{DOCS, DOCS_LIMIT, DocsDigest};
-use crate::publication_closure::{BundleReader, LIBRARY};
-#[cfg(test)]
-use crate::publication_closure::{MAGIC, VERSION};
+use crate::publication_closure::{BundleReader, Key, write_bundle_prefix, write_member_prefix};
 use std::io::{self, BufRead, BufReader, Read};
 use zstd_safe::{DCtx, DParameter, InBuffer, OutBuffer};
 
+const LIBRARY: u8 = 6;
 const WINDOW_LOG: u32 = 23;
 const WINDOW_LIMIT: u64 = 1 << WINDOW_LOG;
 const FRAME_HEADER_MAX: usize = 18;
@@ -16,125 +12,25 @@ const FRAME_LIMIT: usize = 65 << 20;
 
 const FRAME_READ_BUFFER: usize = 8192;
 
-impl PackageArchive {
-    #[cfg(test)]
-    fn read(reader: impl Read, toolchain: bool) -> Result<(Self, usize), String> {
-        Self::read_bounded(
-            BufReader::new(reader),
-            toolchain,
-            ARCHIVE_LIMIT,
-            PACKAGE_LIMIT,
-        )
-    }
-
-    pub fn read_bounded(
-        reader: impl BufRead,
-        toolchain: bool,
-        canonical_limit: usize,
-        package_limit: usize,
-    ) -> Result<(Self, usize), String> {
-        let mut input = BundleReader::open(reader, ARCHIVE_LIMIT)?;
-        let head = Root(input.key(|kind| kind == LIBRARY)?.digest);
-        let count = input.number()?;
-        if count == 0 {
-            return Err("no packages".into());
-        }
-        let package_limit = package_limit.min(PACKAGE_LIMIT);
-        if count > package_limit + 1 {
-            return Err(format!("over the limit of {package_limit} packages"));
-        }
-        let mut entries = BTreeMap::new();
-        let mut has_docs = false;
-        let mut total = 0;
-        let mut decoder = DCtx::try_create().ok_or("could not allocate a Zstandard decoder")?;
-        decoder
-            .set_parameter(DParameter::WindowLogMax(WINDOW_LOG))
-            .map_err(zstd_safe::get_error_name)?;
-        for index in 0..count {
-            let (claimed, len, payload) = input.entry(|kind| kind == LIBRARY || kind == DOCS)?;
-            if claimed.kind == DOCS {
-                if has_docs {
-                    return Err("more than one docs entry".into());
-                }
-                docs_entry(DocsDigest(claimed.digest), head, payload, len)?;
-                has_docs = true;
-                continue;
-            }
-            if entries.len() == package_limit {
-                return Err(format!("over the limit of {package_limit} packages"));
-            }
-            let root = Root(claimed.digest);
-            let library = library_entry(
-                root,
-                payload,
-                len,
-                index,
-                &mut total,
-                canonical_limit.min(ARCHIVE_LIMIT),
-                &mut decoder,
-                toolchain && root == head,
-            )?;
-            entries.insert(root, library);
-        }
-        let offset = input.end()?;
-        check_library_closure(head, &entries)?;
-        Ok((Self { head, entries }, offset))
-    }
-}
-
-fn docs_entry(
-    digest: DocsDigest,
-    head: Root,
-    payload: impl Read,
-    len: usize,
-) -> Result<(), String> {
-    let refused = |refusal| format!("docs entry: {refusal}");
-    if len > DOCS_LIMIT {
-        return Err(refused(crate::package_docs::DocsRefusal::TooLarge));
-    }
-    let mut bytes = Vec::with_capacity(len);
-    payload
-        .take(len as u64)
-        .read_to_end(&mut bytes)
-        .map_err(|error| error.to_string())?;
-    if bytes.len() != len {
+fn read_single_library(reader: impl Read) -> Result<(Root, usize), String> {
+    let mut input = BundleReader::open(BufReader::new(reader), ARCHIVE_LIMIT)?;
+    let head = input.key(|kind| kind == LIBRARY)?;
+    assert_eq!(input.number()?, 1);
+    let (key, len, frame) = input.entry(|kind| kind == LIBRARY)?;
+    assert_eq!(key, head);
+    let (root, encoded) = inflate(frame, Some(len), |_, _, _| {})
+        .map_err(|why| format!("bad compressed entry 0: {why}"))?;
+    if root.0 != key.digest {
         return Err(format!(
-            "docs entry ends after {} of {len} bytes",
-            bytes.len()
+            "closure key {} does not match computed {root}",
+            Root(key.digest)
         ));
     }
-    crate::package_docs::verify(digest, head, &bytes).map_err(refused)
+    decode_verified(root, encoded)?;
+    Ok((root, input.end()?))
 }
 
-#[allow(clippy::too_many_arguments)]
-fn library_entry(
-    claimed: Root,
-    payload: impl Read,
-    len: usize,
-    index: usize,
-    total: &mut usize,
-    canonical_limit: usize,
-    decoder: &mut DCtx<'_>,
-    toolchain: bool,
-) -> Result<Library, String> {
-    let (root, encoded) = entry(
-        payload,
-        Some(len),
-        total,
-        canonical_limit,
-        decoder,
-        |_, _, _| {},
-    )
-    .map_err(|error| format!("bad compressed entry {index}: {error}"))?;
-    if root != claimed {
-        return Err(format!(
-            "closure key {claimed} does not match computed {root}"
-        ));
-    }
-    decode_verified(root, encoded, toolchain)
-}
-
-fn decode_verified(root: Root, encoded: Bytes, toolchain: bool) -> Result<Library, String> {
+fn decode_verified(root: Root, encoded: Bytes) -> Result<Library, String> {
     let running = crate::installed::running_version().map_err(|error| error.to_string())?;
     if let Some(required) = Content::unsatisfied_minimum(&encoded, running) {
         let subject = Content::minimum_subject(&encoded).map_or_else(
@@ -146,16 +42,13 @@ fn decode_verified(root: Root, encoded: Bytes, toolchain: bool) -> Result<Librar
             hirsel_core_ids::hirsel_version::minimum_remedy()
         ));
     }
-    let content = Content::decode_for(&encoded, toolchain, running)?;
+    let content = Content::decode_for(&encoded, false, running)?;
     Ok(Library { content, encoded })
 }
 
-fn entry(
+fn inflate(
     mut frame: impl Read,
     len: Option<usize>,
-    total: &mut usize,
-    canonical_limit: usize,
-    decoder: &mut DCtx<'_>,
     mut observe: impl FnMut(&Vec<u8>, usize, &DCtx<'_>),
 ) -> Result<(Root, Bytes), String> {
     let mut header = [0; FRAME_HEADER_MAX];
@@ -177,11 +70,10 @@ fn entry(
         &mut header[..length]
     };
     let (size, normalized) = frame_header(header)?;
-    *total += size;
-    if *total > canonical_limit {
-        return Err(format!("entries inflate past {canonical_limit} bytes"));
-    }
-
+    let mut decoder = DCtx::try_create().ok_or("could not allocate a Zstandard decoder")?;
+    decoder
+        .set_parameter(DParameter::WindowLogMax(WINDOW_LOG))
+        .map_err(zstd_safe::get_error_name)?;
     let mut encoded = frame_buffer(size);
     let frame_len = len.map(|len| len - header.len() + normalized.len());
     let normalized_len = normalized.len();
@@ -189,8 +81,7 @@ fn entry(
         BufReader::with_capacity(FRAME_READ_BUFFER, io::Cursor::new(normalized).chain(frame));
     let mut consumed = 0;
     let mut chunk = vec![0; DCtx::out_size()];
-    observe(&encoded, chunk.capacity(), decoder);
-    let mut hash = Root::hasher(size);
+    observe(&encoded, chunk.capacity(), &decoder);
     loop {
         let data = compressed.fill_buf().map_err(frame_read_error)?;
         if data.is_empty() {
@@ -218,14 +109,13 @@ fn entry(
                 consumed += read;
                 compressed.consume(read);
                 let bytes = &chunk[..produced];
-                hash.update(bytes);
                 if inflated > encoded.capacity() {
                     // Vec's automatic doubling can cross even the format limit.
                     let capacity = inflated.max(2 * encoded.capacity()).min(size);
                     encoded.reserve_exact(capacity - encoded.len());
                 }
                 encoded.extend_from_slice(bytes);
-                observe(&encoded, chunk.capacity(), decoder);
+                observe(&encoded, chunk.capacity(), &decoder);
                 if remaining == 0 {
                     if let Some(len) = frame_len {
                         if consumed != len {
@@ -247,7 +137,23 @@ fn entry(
             }
         }
     }
-    Ok((Root::finish(hash), encoded.into()))
+    Ok((Root::of(&encoded), encoded.into()))
+}
+
+fn read_frame(
+    reader: impl Read,
+    len: Option<u64>,
+    observe: impl FnMut(&Vec<u8>, usize, &DCtx<'_>),
+) -> Result<(Root, Library), String> {
+    if len.is_some_and(|len| len > FRAME_LIMIT as u64) {
+        return Err("compressed frame exceeds 65 MiB".into());
+    }
+    let (root, encoded) = inflate(
+        reader.take(FRAME_LIMIT as u64 + 1),
+        len.map(|len| len as usize),
+        observe,
+    )?;
+    Ok((root, decode_verified(root, encoded)?))
 }
 
 fn frame_read_error(error: io::Error) -> String {
@@ -325,18 +231,17 @@ fn reviewed_short_reads() {
         &b"HIRSCLOS\x02"[..],
         &b"HIRSCLOS\x01\x03"[..],
     ] {
-        let error = PackageArchive::read(unsupported, false).err().unwrap();
+        let error = read_single_library(unsupported).err().unwrap();
         assert!(error.starts_with("Unsupported("), "{error}");
     }
 }
 
-#[cfg(all(test, fuzzing))]
+#[cfg(fuzzing)]
 #[path = "../../../../tools/decoder-fuzz/host_target.rs"]
 mod host_target;
-#[cfg(all(test, fuzzing))]
+#[cfg(fuzzing)]
 use short_reads::discovered;
 
-#[cfg(test)]
 mod short_reads {
     use super::*;
     use serde::Deserialize;
@@ -420,7 +325,7 @@ mod short_reads {
     ) -> Exercised {
         let mut reader = Reads::new(frame, schedule);
         let mut observations = Vec::new();
-        let decoded = Library::read_frame_observed(
+        let decoded = read_frame(
             &mut reader,
             known.then_some(frame.len() as u64),
             |buf, chunk, decoder| {
@@ -444,7 +349,7 @@ mod short_reads {
             assert!(workspace >= DCtx::out_size(), "{id}");
         }
         let (last_len, last_cap, workspace) = observations.last().copied().unwrap_or_default();
-        eprintln!(
+        hirsel_guard::eprintln!(
             "{id} known={known} max_read={:?} reads={} output={last_len} capacity={:?}..{last_cap} codec_workspace={workspace}",
             schedule.max_read,
             reader.calls,
@@ -491,43 +396,31 @@ mod short_reads {
         frame: &[u8],
         schedule: &Schedule,
     ) -> (bool, Option<String>) {
-        let mut wrapped = Writer::new(ARCHIVE_LIMIT);
         let root = match expected {
             Expected::Decoded { root, .. } => Root::parse(root).unwrap(),
-            Expected::Refused { .. } => {
-                let mut decoder = DCtx::create();
-                entry(
-                    frame,
-                    Some(frame.len()),
-                    &mut 0,
-                    ARCHIVE_LIMIT,
-                    &mut decoder,
-                    |_, _, _| {},
-                )
-                .map_or(Root([0; 32]), |(root, _)| root)
-            }
+            Expected::Refused { .. } => inflate(frame, Some(frame.len()), |_, _, _| {})
+                .map_or(Root([0; 32]), |(root, _)| root),
         };
-        wrapped.raw(MAGIC);
-        wrapped.raw(&[VERSION, LIBRARY]);
-        wrapped.raw(&root.0);
-        wrapped.number(1);
-        wrapped.raw(&[LIBRARY]);
-        wrapped.raw(&root.0);
-        wrapped.frame(frame);
-        let mut wrapped = wrapped.finish().unwrap();
+        let key = Key {
+            kind: LIBRARY,
+            digest: root.0,
+        };
+        let mut wrapped = Vec::new();
+        write_bundle_prefix(&mut wrapped, key, 1).unwrap();
+        write_member_prefix(&mut wrapped, key, frame.len()).unwrap();
+        wrapped.extend_from_slice(frame);
         let mut reader = Reads::new(&wrapped, schedule);
-        let archive = PackageArchive::read(&mut reader, false);
+        let archive = read_single_library(&mut reader);
         let forced_short = reader.forced_short > 0;
         match expected {
             Expected::Decoded { root, .. } => {
-                let (archive, consumed) = archive.unwrap_or_else(|e| panic!("{id}: {e}"));
-                assert_eq!(&archive.head.to_string(), root, "{id}");
-                assert_eq!(archive.entries.len(), 1, "{id}");
+                let (head, consumed) = archive.unwrap_or_else(|e| panic!("{id}: {e}"));
+                assert_eq!(&head.to_string(), root, "{id}");
                 assert_eq!(consumed, wrapped.len(), "{id}");
                 assert!(reader.bytes.is_empty(), "{id}");
                 wrapped.push(0);
                 assert_eq!(
-                    PackageArchive::read(&wrapped[..], false).err().unwrap(),
+                    read_single_library(&wrapped[..]).err().unwrap(),
                     format!("trailing bytes at {consumed}"),
                     "{id}"
                 );
@@ -554,7 +447,7 @@ mod short_reads {
     pub(super) fn discovered(frame: &[u8], max_read: usize, expect: Option<&str>) -> String {
         let id = "discovered";
         let mut inflated = 0;
-        let answer = Library::read_frame_observed(frame, Some(frame.len() as u64), |buf, _, _| {
+        let answer = read_frame(frame, Some(frame.len() as u64), |buf, _, _| {
             inflated = buf.len()
         });
         let (expected, observation) = match answer {

@@ -21,7 +21,6 @@ pub(crate) fn config(
         retired_bytes,
         batch: Config::BATCH,
         row: Box::new(row),
-        prelinked: &[],
         cause_data: Some(CauseData::new),
     }
 }
@@ -79,7 +78,7 @@ pub(super) fn register(loader: &'static Loader, serving: bool) -> Result<(), Ref
             resolve_literal,
             pin: runtime::pin,
             bind: runtime::bind,
-            prelinked_bind: runtime::prelinked_bind,
+            prelinked_bind: |_, _, _| None,
         })),
         hirsel_rt_kernel::fiber::arm_code,
     )

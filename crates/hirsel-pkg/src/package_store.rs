@@ -94,7 +94,7 @@ impl PackageStore {
         Ok(true)
     }
 
-    pub fn record(&self, spelling: &str, root: Root) -> io::Result<()> {
+    fn record(&self, spelling: &str, root: Root) -> io::Result<()> {
         if !spelling.starts_with("git:") {
             return Ok(());
         }

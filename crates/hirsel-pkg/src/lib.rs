@@ -1,24 +1,11 @@
 #![cfg_attr(not(test), deny(clippy::disallowed_methods))]
 #![cfg_attr(test, allow(clippy::disallowed_methods))]
 
-// A request's prints go where `hirsel_guard::output` sends them: to the
-// process's streams, or into a workspace member's capture. These shadow
-// `std`'s macros in every module below.
-#[cfg(test)]
-macro_rules! eprintln {
-    () => {
-        ::hirsel_guard::output::write(true, format_args!("\n"))
-    };
-    ($($arg:tt)*) => {
-        ::hirsel_guard::output::write(true, format_args!("{}\n", format_args!($($arg)*)))
-    };
-}
-
 pub mod bundled {
     include!(concat!(env!("OUT_DIR"), "/bundled.rs"));
 }
 pub mod exec_binding;
-pub mod fs;
+mod fs;
 pub mod grant;
 
 pub mod installed;
@@ -27,7 +14,6 @@ mod installed_bindings;
 pub mod origin;
 pub mod package_content;
 pub mod package_dir;
-pub mod package_docs;
 pub mod package_files;
 pub mod package_lock;
 pub mod package_manifest;

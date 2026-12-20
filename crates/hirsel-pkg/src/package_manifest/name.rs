@@ -1,7 +1,7 @@
 use std::cmp::Ordering;
 use std::fmt;
 
-pub fn identifier(name: &str) -> bool {
+pub(crate) fn identifier(name: &str) -> bool {
     let mut bytes = name.bytes();
     name.len() <= 64
         && bytes.next().is_some_and(|b| b.is_ascii_lowercase())
@@ -34,18 +34,18 @@ pub fn scoped(name: &str) -> bool {
             .is_some_and(|(scope, name)| registry_scope(scope) && identifier(name))
 }
 
-pub fn registry_scope(scope: &str) -> bool {
+fn registry_scope(scope: &str) -> bool {
     match scope.split_once('/') {
         Some((h, t)) => host(h) && label(t, 64),
         None => host(scope),
     }
 }
 
-pub fn local(name: &str) -> bool {
+pub(crate) fn local(name: &str) -> bool {
     name.strip_prefix("local/").is_some_and(identifier)
 }
 
-pub fn any(name: &str) -> bool {
+pub(crate) fn any(name: &str) -> bool {
     scoped(name) || local(name) || identifier(name)
 }
 
@@ -76,7 +76,7 @@ pub(super) fn dashed_package_name(fixed: &str) -> String {
     format!("package names do not allow `-` in the final component; use `{fixed}`")
 }
 
-pub fn alias(alias: &str) -> bool {
+pub(crate) fn alias(alias: &str) -> bool {
     identifier(alias) && alias != "core"
 }
 
@@ -96,24 +96,6 @@ fn number(text: &str) -> Option<u32> {
         return None;
     }
     text.parse().ok()
-}
-
-/// A fully qualified CLI selector with a canonical numeric major.
-pub fn definition(written: &str) -> Option<hirsel_core_ids::DefPath> {
-    let path = hirsel_core_ids::DefPath::from_full(written)?;
-    let item = &path.0;
-    number(&item.package.version)?;
-    let component = |text: &str| {
-        !matches!(text, "" | "." | "..")
-            && !text.contains('@')
-            && !text.contains(char::is_whitespace)
-            && !text.contains(char::is_control)
-    };
-    (any(&item.package.name)
-        && !item.modules.is_empty()
-        && item.modules.iter().all(|part| component(part))
-        && component(&item.name))
-    .then_some(path)
 }
 
 pub(crate) fn prerelease(pre: &str) -> bool {

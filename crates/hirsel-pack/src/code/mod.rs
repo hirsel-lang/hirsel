@@ -77,8 +77,7 @@ pub struct Config {
     pub abi: ContentHash,
     pub policy: u64,
     pub mask: Mask,
-    /// The length of each band, at most 1 GiB. Zero is a loader with no slab, which
-    /// gives prelinked images only.
+    /// Each band is at most 1 GiB. Zero reserves no code or data.
     pub band_bytes: usize,
     pub installed_bytes: u64,
     pub retired_bytes: u64,
@@ -86,57 +85,8 @@ pub struct Config {
     pub batch: Duration,
     /// The host image's address of a runtime row.
     pub row: Box<dyn Fn(u32) -> Option<usize> + Send + Sync>,
-    /// The images compiled into the host image (PACK-5).
-    pub prelinked: &'static [Prelinked],
     /// Independent R/NX owner for loaded sites and literals (PACK-9.7).
     pub cause_data: Option<fn(&[u8], &[u8]) -> Option<CauseDataRef>>,
-}
-
-/// An image that was compiled ahead of time and linked into the host image.
-pub struct Prelinked {
-    /// The module key and the module digest of the release it was built from.
-    pub key: ContentHash,
-    pub digest: ContentHash,
-    /// Runtime import rows certified by the signed image directory.
-    pub imports: &'static [u32],
-    /// The address of its text.
-    pub text: usize,
-    /// Linked code and data ranges, including private functions and descriptors.
-    pub text_bytes: usize,
-    pub data: usize,
-    pub data_bytes: usize,
-    /// The compiler's signed entry directory with final addresses.
-    pub entries: &'static [PrelinkedEntry],
-}
-
-impl Prelinked {
-    fn check_imports(&self, mask: Mask) -> Result<(), Refusal> {
-        for row in self.imports {
-            if !mask.admits_row(*row, false) {
-                return Err(Refusal::Import(*row));
-            }
-        }
-        Ok(())
-    }
-}
-
-pub struct PrelinkedEntry {
-    pub role: hirsel_mod::EntryRole,
-    pub identity: ContentHash,
-    pub signature: ContentHash,
-    pub waits: bool,
-    pub address: usize,
-    pub descriptor: usize,
-}
-
-impl PrelinkedEntry {
-    fn matches(&self, want: &Want<'_>) -> bool {
-        matches!(
-            self.role,
-            hirsel_mod::EntryRole::Callable | hirsel_mod::EntryRole::Program
-        ) && (&self.identity, &self.signature, self.waits)
-            == (want.identity, want.signature, want.waits)
-    }
 }
 
 impl Config {
@@ -223,14 +173,6 @@ impl Want<'_> {
     }
 }
 
-enum ImageEntries {
-    Native {
-        entries: Box<[hirsel_mod::Entry]>,
-        bindable: Box<[(u32, u32)]>,
-    },
-    Prelinked(&'static [PrelinkedEntry]),
-}
-
 impl Image {
     fn pin(self: Arc<Self>) -> CodePin {
         unsafe fn release(ptr: *const ()) {
@@ -242,27 +184,20 @@ impl Image {
     }
 
     fn entry(&self, want: &Want<'_>) -> Option<(usize, usize)> {
-        match &self.entries {
-            ImageEntries::Native { entries, .. } => {
-                let index = entries
-                    .binary_search_by_key(want.identity, |row| row.identity)
-                    .ok()?;
-                let row = &entries[index];
-                if !want.names(row) {
-                    return None;
-                }
-                let descriptor = if row.descriptor == hirsel_mod::NO_DESCRIPTOR {
-                    0
-                } else {
-                    self.data + row.descriptor as usize
-                };
-                Some((self.text + row.text as usize, descriptor))
-            }
-            ImageEntries::Prelinked(entries) => entries
-                .iter()
-                .find(|row| row.matches(want))
-                .map(|row| (row.address, row.descriptor)),
+        let entries = &self.entries;
+        let index = entries
+            .binary_search_by_key(want.identity, |row| row.identity)
+            .ok()?;
+        let row = &entries[index];
+        if !want.names(row) {
+            return None;
         }
+        let descriptor = if row.descriptor == hirsel_mod::NO_DESCRIPTOR {
+            0
+        } else {
+            self.data + row.descriptor as usize
+        };
+        Some((self.text + row.text as usize, descriptor))
     }
 }
 
@@ -276,11 +211,12 @@ struct Image {
     private_runner_row: Option<u32>,
     shared: Arc<Shared>,
     digest: ContentHash,
-    cohort: Option<u64>,
+    cohort: u64,
     text: usize,
     data: usize,
     bytes: u64,
-    entries: ImageEntries,
+    entries: Box<[hirsel_mod::Entry]>,
+    bindable: Box<[(u32, u32)]>,
     slots: AtomicU32,
     retired: AtomicBool,
     retire: Option<Box<Retire>>,
@@ -357,9 +293,7 @@ impl Shared {
         flush: bool,
     ) -> (MutexGuard<'a, Slab>, bool) {
         loop {
-            let Some(id) = image.cohort else {
-                return (slab, true);
-            };
+            let id = image.cohort;
             let Some(cohort) = slab.cohorts.get(&id) else {
                 return (slab, false);
             };
@@ -458,24 +392,24 @@ impl Loader {
     }
 
     /// The text band `[low, high)`: every loaded code address is in it.
-    pub fn text_band(&self) -> (usize, usize) {
+    pub(crate) fn text_band(&self) -> (usize, usize) {
         (self.0.base, self.0.base + self.0.config.band_bytes)
     }
 
     /// Whether `other` is a handle on this loader's pool.
-    pub fn same_pool(&self, other: &Loader) -> bool {
+    pub(crate) fn same_pool(&self, other: &Loader) -> bool {
         Arc::ptr_eq(&self.0, &other.0)
     }
 
     /// The data band `[low, high)`: every loaded module's data slice is in it.
-    pub fn data_band(&self) -> (usize, usize) {
+    pub(crate) fn data_band(&self) -> (usize, usize) {
         let low = self.0.base + self.0.config.band_bytes;
         (low, low + self.0.config.band_bytes)
     }
 
     /// The image whose text holds the code address `pc` and the address's offset in
     /// that text (PACK-9). Async-signal-safe: a fault or a sampling handler calls it.
-    pub fn resolve(&self, pc: usize) -> Option<Hit> {
+    pub(crate) fn resolve(&self, pc: usize) -> Option<Hit> {
         self.0.table.find(pc, 1, |row, offset| Hit {
             digest: row.digest,
             offset: offset as u32,
@@ -500,7 +434,7 @@ impl Loader {
     /// The fault reporter calls this outside its signal handler, after the pool has
     /// stopped. It goes by the digest and never by the address, which another image may
     /// own by then.
-    pub fn fault(&self, hit: Hit) -> Option<ContentHash> {
+    pub(crate) fn fault(&self, hit: Hit) -> Option<ContentHash> {
         let mut slab = self.0.slab.lock().unwrap();
         let named = |digest: &&ContentHash| digest.0[..16] == hit.digest;
         let live = slab.cohorts.values().flat_map(|cohort| &cohort.images);
@@ -594,7 +528,7 @@ impl Loader {
             }
         }
         if config.band_bytes == 0 {
-            return self.prelinked_image(&header.key(), want);
+            return Err(Refusal::NotPrelinked);
         }
         let mut slab = shared.slab.lock().unwrap();
         let _ = shared.reclaim(&mut slab);
@@ -618,62 +552,6 @@ impl Loader {
             None => self.install(&mut slab, module, digest, private_runner_row)?,
         };
         shared.settled(slab, image, flush)
-    }
-
-    fn prelinked_image(
-        &self,
-        key: &ContentHash,
-        want: Option<&Want<'_>>,
-    ) -> Result<Arc<Image>, Refusal> {
-        let config = &self.0.config;
-        let held = config.prelinked.iter().find(|held| held.key == *key);
-        let held = held.ok_or(Refusal::NotPrelinked)?;
-        held.check_imports(config.mask)?;
-        let has = |want: &Want<'_>| held.entries.iter().any(|row| row.matches(want));
-        if want.is_some_and(|want| !has(want)) {
-            return Err(Refusal::NoEntry);
-        }
-        let mut slab = self.0.slab.lock().unwrap();
-        let _ = self.0.reclaim(&mut slab);
-        if slab.quarantined.contains(&held.digest) {
-            return Err(Refusal::Quarantined);
-        }
-        let live = slab
-            .images
-            .get(&held.digest)
-            .and_then(|held| held.1.upgrade());
-        if let Some(image) = live {
-            return Ok(image);
-        }
-        let serial = slab.installs;
-        let image = Arc::new(Image {
-            private_runner_row: None,
-            shared: self.0.clone(),
-            digest: held.digest,
-            cohort: None,
-            text: held.text,
-            data: 0,
-            bytes: 0,
-            entries: ImageEntries::Prelinked(held.entries),
-            slots: AtomicU32::new(0),
-            retired: AtomicBool::new(false),
-            retire: Some(Box::new(Retire {
-                next: null_mut(),
-                serial,
-                digest: held.digest,
-                cohort: None,
-                text: (0, 0),
-                owned: 0,
-                data: (0, 0),
-                bytes: 0,
-                retired: false,
-                cause_data: None,
-            })),
-        });
-        slab.images
-            .insert(held.digest, (serial, Arc::downgrade(&image)));
-        slab.installs += 1;
-        Ok(image)
     }
 
     pub fn worker(&self) -> Worker {

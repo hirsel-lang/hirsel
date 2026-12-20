@@ -9,12 +9,12 @@ fn identity() -> u64 {
 
 pub(super) struct Image {
     generation: u64,
-    pub prepared: InstancePre<State>,
-    pub allocator: Option<allocator::Policy>,
+    pub(super) prepared: InstancePre<State>,
+    pub(super) allocator: Option<allocator::Policy>,
 }
 
 impl Image {
-    pub fn instance(&self) -> InstanceKey {
+    pub(super) fn instance(&self) -> InstanceKey {
         InstanceKey {
             id: identity(),
             generation: self.generation,
@@ -56,7 +56,7 @@ impl RunEngine {
         clippy::unwrap_used,
         reason = "only this provider installs the run engine"
     )]
-    pub unsafe fn of<'a>(context: *mut Context) -> &'a Self {
+    pub(super) unsafe fn of<'a>(context: *mut Context) -> &'a Self {
         // SAFETY: the task pins its foreign run through this entry.
         unsafe {
             let run = &*(*context).foreign.cast::<Run>();
@@ -114,7 +114,7 @@ impl RunEngine {
             .semantic_lookups
     }
 
-    pub unsafe fn pinned(
+    pub(super) unsafe fn pinned(
         &self,
         module: &'static ModuleV4,
         allocator: Option<allocator::Policy>,

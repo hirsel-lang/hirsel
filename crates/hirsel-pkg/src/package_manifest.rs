@@ -13,8 +13,8 @@ pub use driver::{Callable, DriverEntry, DriverProtocol};
 pub(crate) use driver::{
     check_entry as check_driver_entry, check_protocol as check_driver_protocol,
 };
-use git::git_ref_rule;
-pub use git::{GitSource, git_dir_rule, git_rev_rule, git_url_rule};
+pub use git::GitSource;
+use git::{git_dir_rule, git_ref_rule, git_rev_rule, git_url_rule};
 use hirsel_core_ids::DefPath;
 use hirsel_core_ids::hirsel_version::{Core, HirselVersion};
 use hirsel_core_layout::driver_abi::inventory::Call;
@@ -23,7 +23,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
-pub enum SourceLocation {
+pub(crate) enum SourceLocation {
     Archive(String),
     Url(String),
     Registry(crate::origin::Origin),
@@ -31,7 +31,7 @@ pub enum SourceLocation {
 }
 
 #[derive(Clone)]
-pub enum Dependency {
+pub(crate) enum Dependency {
     Toolchain(Id),
     Member(Id, String),
     Published(Id, Root, Option<SourceLocation>),
@@ -53,19 +53,19 @@ pub struct Package {
     pub(crate) foreign: BTreeMap<Vec<String>, Vec<(String, &'static str)>>,
 }
 
-pub struct Workspace {
+pub(crate) struct Workspace {
     pub members: Vec<String>,
     pub charge: Option<String>,
     pub dependencies: BTreeMap<String, Dependency>,
 }
 
-pub type Selections = BTreeMap<Id, (Root, Option<SourceLocation>)>;
+pub(crate) type Selections = BTreeMap<Id, (Root, Option<SourceLocation>)>;
 
 pub struct Manifest {
-    pub toolchain: Option<cfg::ToolchainPin>,
-    pub selections: Option<Selections>,
+    pub(crate) toolchain: Option<cfg::ToolchainPin>,
+    pub(crate) selections: Option<Selections>,
     pub package: Option<Package>,
-    pub workspace: Option<Workspace>,
+    pub(crate) workspace: Option<Workspace>,
 }
 
 /// Settings declared by the selected package, outside its content identity.
@@ -96,7 +96,7 @@ impl Manifest {
         Self::classify(bytes, path).1
     }
 
-    pub fn classify(bytes: &[u8], path: &Path) -> (bool, Result<Self, String>) {
+    pub(crate) fn classify(bytes: &[u8], path: &Path) -> (bool, Result<Self, String>) {
         match crate::installed::running_version() {
             Ok(running) => Self::classify_with(bytes, path, running),
             Err(error) => (false, Err(format!("{}: {error}", path.display()))),
@@ -556,7 +556,7 @@ fn selected_identity(key: &str) -> Option<Id> {
     (names::scoped(name) && id.to_string() == key).then_some(id)
 }
 
-pub fn selections(rows: Vec<(String, cfg::Selection)>) -> Result<Selections, String> {
+fn selections(rows: Vec<(String, cfg::Selection)>) -> Result<Selections, String> {
     rows.into_iter()
         .map(|(key, selection)| {
             let id = selected_identity(&key).ok_or_else(|| {

@@ -1,4 +1,5 @@
 use sha2::{Digest, Sha256};
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use wasmparser::{ExternalKind, FuncType, Parser, Payload, TypeRef, ValType, Validator};
 
@@ -7,30 +8,13 @@ use super::imports::{Bindings, ImportRow, walk};
 /// A module admitted against its content pin, shape, import bindings and
 /// reached headers, with its import table in binary order.
 pub struct CheckedModule<'a, T> {
-    bytes: &'a [u8],
-    lowered: Option<Vec<u8>>,
-    private: Option<(String, String, u32, u32)>,
+    engine_bytes: Cow<'a, [u8]>,
     pub imports: Vec<ImportRow<T>>,
 }
 
-impl<'a, T> CheckedModule<'a, T> {
-    pub fn private_memory(&self) -> Option<super::PrivateMemory<'_>> {
-        self.private.as_ref().map(
-            |(namespace, field, initial, maximum)| super::PrivateMemory {
-                namespace,
-                field,
-                initial: *initial,
-                maximum: *maximum,
-            },
-        )
-    }
-
+impl<T> CheckedModule<'_, T> {
     pub fn engine_bytes(&self) -> &[u8] {
-        self.lowered.as_deref().unwrap_or(self.bytes)
-    }
-
-    pub fn bytes(&self) -> &'a [u8] {
-        self.bytes
+        &self.engine_bytes
     }
 }
 
@@ -221,14 +205,6 @@ pub fn admit_with<'a, B: Bindings>(
         )
         .map_err(|e| format!("{module}: {e}"))?;
     }
-    let private = boundaries.imported.map(|m| {
-        (
-            m.namespace.to_owned(),
-            m.field.to_owned(),
-            m.initial,
-            m.maximum,
-        )
-    });
     let lowered = boundaries
         .imported
         .map(|private| {
@@ -253,9 +229,7 @@ pub fn admit_with<'a, B: Bindings>(
         }
     }
     Ok(CheckedModule {
-        private,
-        lowered,
-        bytes,
+        engine_bytes: lowered.map_or(Cow::Borrowed(bytes), Cow::Owned),
         imports,
     })
 }

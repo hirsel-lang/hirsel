@@ -7,10 +7,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::Path;
 
-pub const NAME: &str = "hirsel.lock";
+const NAME: &str = "hirsel.lock";
 pub const FROZEN_FLAG: &str = "--frozen";
 
-pub const LEGACY_TOML_REFUSAL: &str =
+const LEGACY_TOML_REFUSAL: &str =
     "hirsel.lock uses the retired TOML format. Delete hirsel.lock and run `hirsel lock`.";
 
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -97,7 +97,7 @@ impl Row {
 
 pub type Rows = BTreeMap<Id, Row>;
 
-pub fn is_legacy_toml(bytes: &[u8]) -> bool {
+fn is_legacy_toml(bytes: &[u8]) -> bool {
     let Ok(text) = std::str::from_utf8(bytes) else {
         return false;
     };

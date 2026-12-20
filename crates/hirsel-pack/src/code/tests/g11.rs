@@ -224,8 +224,7 @@ fn retired_text_traps_while_its_shared_page_neighbor_runs() {
         .data_fixups
         .push(fixup(at as u32, Kind::Abs64Text, 0, 0));
     let replacement = load(&loader, &replacement.encode()).unwrap();
-    let data = loader.0.slab.lock().unwrap().cohorts
-        [&replacement.image.as_ref().unwrap().cohort.unwrap()]
+    let data = loader.0.slab.lock().unwrap().cohorts[&replacement.image.as_ref().unwrap().cohort]
         .data
         .0;
     // SAFETY: the replacement's read-only data holds its aligned text-address fixup at `at`.

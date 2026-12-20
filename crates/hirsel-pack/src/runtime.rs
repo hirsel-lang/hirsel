@@ -182,16 +182,6 @@ pub(crate) unsafe fn bind(loader: *const (), entry: usize, descriptor: usize) ->
         .map_or(ptr::null_mut(), alloc_dynamic_code)
 }
 
-/// # Safety
-/// The band supplies the loader registered by `start`.
-pub(crate) unsafe fn prelinked_bind(
-    loader: *const (),
-    entry: usize,
-    descriptor: usize,
-) -> Option<bool> {
-    unsafe { &*loader.cast::<Loader>() }.prelinked_bind(entry, descriptor)
-}
-
 /// A band's `pin`: an owning pin on the live image of `loader`'s pool that holds `pc`.
 ///
 /// # Safety

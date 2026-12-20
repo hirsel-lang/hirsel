@@ -37,18 +37,18 @@ pub struct DriverContent {
 }
 
 impl ContentExtension {
-    pub fn is_empty(&self) -> bool {
+    pub(super) fn is_empty(&self) -> bool {
         self.driver.is_none() && self.declarations.is_empty()
     }
 
-    pub fn open_alias(&self) -> Option<&str> {
+    fn open_alias(&self) -> Option<&str> {
         self.driver
             .as_ref()
             .map(|driver| driver.open_alias.as_str())
     }
 
     /// The one encoding version content with this extension is written in.
-    pub fn version(&self) -> u64 {
+    pub(super) fn version(&self) -> u64 {
         if self.is_empty() {
             CONTENT_VERSION
         } else {

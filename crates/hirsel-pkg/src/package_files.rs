@@ -7,16 +7,16 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 #[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
-pub struct FileId(u64, u64);
+pub(crate) struct FileId(u64, u64);
 
 impl FileId {
-    pub fn of(metadata: &Metadata) -> Self {
+    pub(crate) fn of(metadata: &Metadata) -> Self {
         Self(metadata.dev(), metadata.ino())
     }
 }
 
 #[derive(Debug)]
-pub enum WalkError {
+pub(crate) enum WalkError {
     Outside,
     Missing,
     WrongType,
@@ -37,7 +37,7 @@ impl From<io::Error> for WalkError {
 }
 
 impl WalkError {
-    pub fn explain(&self, boundary: &str, object: &str) -> String {
+    pub(crate) fn explain(&self, boundary: &str, object: &str) -> String {
         match self {
             Self::Outside => format!("resolves outside the {boundary}"),
             Self::Missing => "does not exist".into(),
@@ -60,11 +60,11 @@ pub fn open_directory(path: &Path) -> io::Result<File> {
 }
 
 #[derive(Clone, Eq, PartialEq)]
-pub struct Captured {
+pub(crate) struct Captured {
     pub bytes: Arc<[u8]>,
 }
 
-pub struct Walked {
+pub(crate) struct Walked {
     file: File,
     metadata: Metadata,
     parent: Option<(File, CString)>,
@@ -72,14 +72,14 @@ pub struct Walked {
 }
 
 impl Walked {
-    pub fn directory(self) -> Result<File, WalkError> {
+    pub(crate) fn directory(self) -> Result<File, WalkError> {
         if !self.metadata.is_dir() {
             return Err(WalkError::WrongType);
         }
         Ok(self.file)
     }
 
-    pub fn reader(self) -> Result<File, WalkError> {
+    fn reader(self) -> Result<File, WalkError> {
         if !self.metadata.is_file() {
             return Err(WalkError::WrongType);
         }
@@ -102,7 +102,7 @@ impl Walked {
         self.metadata.len()
     }
 
-    pub fn read_vec(self, limit: usize) -> Result<Vec<u8>, WalkError> {
+    pub(crate) fn read_vec(self, limit: usize) -> Result<Vec<u8>, WalkError> {
         let file = self.reader()?;
         let mut bytes = Vec::new();
         file.take(limit as u64 + 1).read_to_end(&mut bytes)?;
@@ -114,7 +114,7 @@ impl Walked {
         Ok(bytes)
     }
 
-    pub fn read(self, limit: usize) -> Result<Captured, WalkError> {
+    pub(crate) fn read(self, limit: usize) -> Result<Captured, WalkError> {
         let bytes = self.read_vec(limit)?;
         Ok(Captured {
             bytes: bytes.into(),

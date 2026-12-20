@@ -1,6 +1,6 @@
 //! The PACK-17 binding contract of an installed Place image: where its activation
 //! and its table's functions are, and which closed adapter a row's descriptor names.
-use super::{ImageEntries, Installed, Refusal};
+use super::{Installed, Refusal};
 use hirsel_core_ids::module_build::ExportSelection;
 use hirsel_mod::{BindingCandidate, EntryRole, Module};
 
@@ -52,9 +52,6 @@ impl Installed {
             .ok_or(Refusal::NoEntry)?;
         let registration =
             ExportSelection::from_descriptor(descriptor.identity).ok_or(Refusal::NoEntry)?;
-        if !matches!(self.0.entries, ImageEntries::Native { .. }) {
-            return Err(Refusal::Unsupported);
-        }
         // PACK-14 keeps descriptors bound only within the image after its roots,
         // in identity order.
         let locals: Vec<_> = module
@@ -138,59 +135,62 @@ impl Bindings {
     }
 
     /// Closed registration named by the activation root.
-    pub fn registration(&self) -> &ExportSelection {
+    pub(crate) fn registration(&self) -> &ExportSelection {
         &self.registration
     }
 
-    pub fn schema(&self) -> Option<hirsel_core_ids::ContentHash> {
+    pub(crate) fn schema(&self) -> Option<hirsel_core_ids::ContentHash> {
         self.schema
     }
 
     /// Private factory entry in the native process-entry ABI.
-    pub fn serving_factory(&self) -> Option<usize> {
+    pub(crate) fn serving_factory(&self) -> Option<usize> {
         self.serving_factory.map(|offset| self.text(offset))
     }
 
     /// `activate(context, table, n_place) -> status`.
-    pub fn activator(&self) -> usize {
+    pub(crate) fn activator(&self) -> usize {
         self.text(self.activator)
     }
 
     /// `fact(context, out, table, row, field) -> status`.
-    pub fn fact(&self) -> usize {
+    pub(crate) fn fact(&self) -> usize {
         self.text(self.fact)
     }
 
     /// `key(context, out, table, row, at) -> status`.
-    pub fn key(&self) -> usize {
+    pub(crate) fn key(&self) -> usize {
         self.text(self.key)
     }
 
     /// `release(context, out, table) -> status`.
-    pub fn release(&self) -> usize {
+    pub(crate) fn release(&self) -> usize {
         self.text(self.release)
     }
 
     /// Descriptor and entry addresses and the verified return type.
-    pub fn handoff(&self) -> Option<BindingHandoff> {
+    pub(crate) fn handoff(&self) -> Option<BindingHandoff> {
         self.handoff
     }
 
     /// The private development adapter is callable only while this image is pinned.
-    pub fn dev_constructor(&self, revision: [u8; 32]) -> Option<(hirsel_mod::DevBinding, usize)> {
+    pub(crate) fn dev_constructor(
+        &self,
+        revision: [u8; 32],
+    ) -> Option<(hirsel_mod::DevBinding, usize)> {
         self.dev
             .filter(|(_, _, pin)| pin.0 == revision)
             .map(|(dev, entry, _)| (dev, self.text(entry)))
     }
 
     /// The table's `(size, align)`.
-    pub fn layout(&self) -> (usize, usize) {
+    pub(crate) fn layout(&self) -> (usize, usize) {
         (self.size, self.align)
     }
 
     /// The checked candidate whose local callable descriptor is at `descriptor`,
     /// and its adapter's address.
-    pub fn candidate(&self, descriptor: usize) -> Option<(&BindingCandidate, usize)> {
+    pub(crate) fn candidate(&self, descriptor: usize) -> Option<(&BindingCandidate, usize)> {
         let offset = descriptor.checked_sub(self.image.0.data)?;
         let at = self
             .described
@@ -200,7 +200,7 @@ impl Bindings {
         Some((candidate, self.text(candidate.adapter as usize)))
     }
 
-    pub fn image(&self) -> &Installed {
+    pub(crate) fn image(&self) -> &Installed {
         &self.image
     }
 }

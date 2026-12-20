@@ -3,8 +3,8 @@
 use super::retire::Retire;
 use super::table::{DataRow, Owner};
 use super::{
-    Cohort, ContentHash, Image, ImageEntries, Loader, Refusal, Shared, Slab, State, TARGET, WINDOW,
-    Window, fixup, host,
+    Cohort, ContentHash, Image, Loader, Refusal, Shared, Slab, State, TARGET, WINDOW, Window,
+    fixup, host,
 };
 use hirsel_mod::Module;
 use host::Access;
@@ -276,21 +276,19 @@ impl Loader {
             private_runner_row,
             shared: self.0.clone(),
             digest,
-            cohort: Some(cohort),
+            cohort,
             text: t,
             data: d,
             bytes,
-            entries: ImageEntries::Native {
-                entries: module.entries().collect(),
-                bindable: bindable.into_boxed_slice(),
-            },
+            entries: module.entries().collect(),
+            bindable: bindable.into_boxed_slice(),
             slots: AtomicU32::new(0),
             retired: AtomicBool::new(false),
             retire: Some(Box::new(Retire {
                 next: null_mut(),
                 serial,
                 digest,
-                cohort: Some(cohort),
+                cohort,
                 text: (at, logical),
                 owned,
                 data: data_range,

@@ -17,7 +17,11 @@ pub(super) struct Guard(*mut Context);
 impl Guard {
     /// # Safety
     /// The active task pins its context until the guard is dropped.
-    pub unsafe fn enter(context: *mut Context, release: bool, site: u64) -> Result<Self, Stop> {
+    pub(super) unsafe fn enter(
+        context: *mut Context,
+        release: bool,
+        site: u64,
+    ) -> Result<Self, Stop> {
         // SAFETY: the guard belongs to this task alone.
         unsafe {
             if (*context).contained_active {
@@ -48,9 +52,9 @@ pub(super) type Invoke<'a> =
     dyn FnMut(*mut Context, usize, u32, GuestMemory<'_>) -> Result<u32, Stop> + 'a;
 
 pub(super) struct Task<'a> {
-    pub context: *mut Context,
-    pub site: u64,
-    pub callback: Option<&'a mut Invoke<'a>>,
+    pub(super) context: *mut Context,
+    pub(super) site: u64,
+    pub(super) callback: Option<&'a mut Invoke<'a>>,
 }
 
 impl<'a> Host for Task<'a> {

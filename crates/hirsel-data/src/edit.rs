@@ -58,10 +58,7 @@ fn lookup<'a, 's>(
     Some((index, value))
 }
 impl Document<'_> {
-    pub fn at(&self, path: &[PathPart]) -> Option<&Value> {
-        lookup(&self.index, &self.value, path).map(|(_, v)| v)
-    }
-    pub fn literal_span(&self, path: &[PathPart]) -> Option<Span> {
+    pub(crate) fn literal_span(&self, path: &[PathPart]) -> Option<Span> {
         let index = lookup(&self.index, &self.value, path)?.0;
         index.written().then_some(index.span)
     }

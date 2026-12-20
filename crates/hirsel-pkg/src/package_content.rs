@@ -9,78 +9,57 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 pub const CONTENT_LIMIT: usize = 64 << 20;
-pub const ARCHIVE_LIMIT_MIB: usize = 512;
-pub const ARCHIVE_LIMIT: usize = ARCHIVE_LIMIT_MIB << 20;
+pub const ARCHIVE_LIMIT: usize = 512 << 20;
 const FILE_LIMIT: usize = 65_536;
-pub const PACKAGE_LIMIT: usize = 4096;
+#[cfg(test)]
 mod archive;
 mod assets;
 mod extension;
-pub use assets::{ASSET_BYTES, ASSET_OVERFLOW};
+pub(crate) use assets::{ASSET_BYTES, ASSET_OVERFLOW};
 pub(crate) use assets::{asset_count, asset_path};
-pub use extension::{ContentExtension, DriverContent, EXTENDED_CONTENT_VERSION};
+pub use extension::ContentExtension;
+pub(crate) use extension::EXTENDED_CONTENT_VERSION;
 mod path_tree;
 
 mod wasm;
 
-pub use path_tree::PathTree;
+pub(crate) use path_tree::PathTree;
 pub(crate) use path_tree::admit_path;
-pub const CHARGE: &str = "charge-v1";
+const CHARGE: &str = "charge-v1";
 
-pub fn toolchain_major(name: &str) -> Option<u32> {
+pub(crate) fn toolchain_major(name: &str) -> Option<u32> {
     TOOLCHAIN
         .iter()
         .find(|((supplied, _), _)| *supplied == name)
         .map(|((_, major), _)| *major)
 }
 
-pub fn toolchain_bindings(id: &Id) -> Option<BTreeMap<Id, Option<Root>>> {
-    let (_, bound) = TOOLCHAIN
-        .iter()
-        .find(|(package, _)| *package == (id.name.as_str(), id.major))?;
-    Some(
-        bound
-            .iter()
-            .map(|&(name, major, pin)| {
-                (
-                    Id {
-                        name: name.into(),
-                        major,
-                    },
-                    pin.map(Root),
-                )
-            })
-            .collect(),
-    )
-}
-
-pub fn toolchain_closure<'a>(
-    bound: impl IntoIterator<Item = &'a Id>,
-    source_member: impl Fn(&Id) -> bool,
-) -> BTreeSet<Id> {
+fn toolchain_closure(bound: &[Id]) -> (BTreeSet<Id>, BTreeSet<(Id, Root)>) {
     let mut closure = BTreeSet::new();
-    let mut pending: Vec<Id> = bound.into_iter().cloned().collect();
+    let mut pins = BTreeSet::new();
+    let mut pending = bound.to_vec();
     while let Some(id) = pending.pop() {
-        if id.name == "std" || source_member(&id) || !closure.insert(id.clone()) {
+        if id.name == "std" || !closure.insert(id.clone()) {
             continue;
         }
-        if let Some(bindings) = toolchain_bindings(&id) {
-            pending.extend(
-                bindings
-                    .into_iter()
-                    .filter_map(|(id, pin)| pin.is_none().then_some(id)),
-            );
+        if let Some((_, bindings)) = TOOLCHAIN
+            .iter()
+            .find(|(package, _)| *package == (id.name.as_str(), id.major))
+        {
+            for &(name, major, pin) in *bindings {
+                let id = Id {
+                    name: name.into(),
+                    major,
+                };
+                if let Some(root) = pin {
+                    pins.insert((id, Root(root)));
+                } else {
+                    pending.push(id);
+                }
+            }
         }
     }
-    closure
-}
-
-pub fn toolchain_pins(closure: &BTreeSet<Id>) -> BTreeSet<(Id, Root)> {
-    closure
-        .iter()
-        .flat_map(|id| toolchain_bindings(id).unwrap_or_default())
-        .filter_map(|(id, pin)| Some((id, pin?)))
-        .collect()
+    (closure, pins)
 }
 
 pub fn is_vendored(root: Root) -> bool {
@@ -106,11 +85,8 @@ pub fn toolchain_supply(
 ) -> Result<(BTreeSet<Id>, BTreeMap<Root, Library>), String> {
     let mut pinned = BTreeMap::new();
     loop {
-        let toolchain = toolchain_closure(&bound, |_| false);
-        let mut pending: Vec<Root> = toolchain_pins(&toolchain)
-            .into_iter()
-            .map(|(_, root)| root)
-            .collect();
+        let (toolchain, pins) = toolchain_closure(&bound);
+        let mut pending: Vec<_> = pins.into_iter().map(|(_, root)| root).collect();
         while let Some(root) = pending.pop() {
             if pinned.contains_key(&root) {
                 continue;
@@ -156,22 +132,7 @@ impl From<[u8; 32]> for Root {
 
 impl Root {
     pub fn of(bytes: &[u8]) -> Self {
-        let mut hash = Self::hasher(bytes.len());
-        hash.update(bytes);
-        Self::finish(hash)
-    }
-
-    fn hasher(length: usize) -> ring::digest::Context {
-        const DOMAIN: &[u8] = b"hirsel.library-root.v1";
-        let mut hash = ring::digest::Context::new(&ring::digest::SHA256);
-        hash.update(&(DOMAIN.len() as u64).to_le_bytes());
-        hash.update(DOMAIN);
-        hash.update(&(length as u64).to_le_bytes());
-        hash
-    }
-
-    fn finish(hash: ring::digest::Context) -> Self {
-        Self(hash.finish().as_ref().try_into().expect("SHA-256 digest"))
+        Self(ContentHash::of_parts("hirsel.library-root.v1", [bytes]).0)
     }
 
     pub fn parse(text: &str) -> Option<Self> {
@@ -187,7 +148,7 @@ impl fmt::Display for Root {
     }
 }
 
-pub const CONTENT_VERSION: u64 = 7;
+pub(crate) const CONTENT_VERSION: u64 = 7;
 
 pub const fn encoding_first_reader() -> Core {
     Core::new(0, 6, 0)
@@ -205,7 +166,7 @@ pub enum Binding {
 }
 
 impl Binding {
-    pub fn root(&self) -> Option<Root> {
+    fn root(&self) -> Option<Root> {
         match *self {
             Self::Toolchain => None,
             Self::Exact(root) | Self::Floor { tested: root, .. } => Some(root),
@@ -244,7 +205,7 @@ pub struct Content {
 pub struct ContentInventory<'a>(&'a Content);
 
 impl Content {
-    pub fn edges(&self) -> BTreeMap<Id, Option<Root>> {
+    fn edges(&self) -> BTreeMap<Id, Option<Root>> {
         self.bindings
             .values()
             .map(|(id, binding)| (id.clone(), binding.root()))
@@ -265,13 +226,13 @@ impl Content {
         Self::decode_for(bytes, toolchain, running)
     }
 
-    pub fn unsatisfied_minimum(bytes: &Bytes, running: &HirselVersion) -> Option<Core> {
+    pub(crate) fn unsatisfied_minimum(bytes: &Bytes, running: &HirselVersion) -> Option<Core> {
         let mut input = Reader::new(bytes, CONTENT_LIMIT).ok()?;
         let (_, minimum) = leading_items(&mut input).ok()?;
         (!running.satisfies(minimum)).then_some(minimum)
     }
 
-    pub fn unsupported_encoding(bytes: &Bytes, running: &HirselVersion) -> Option<u64> {
+    pub(crate) fn unsupported_encoding(bytes: &Bytes, running: &HirselVersion) -> Option<u64> {
         let mut input = Reader::new(bytes, CONTENT_LIMIT).ok()?;
         let version = input.number(u64::MAX).ok()?;
         if version < CONTENT_VERSION {
@@ -290,7 +251,7 @@ impl Content {
         None
     }
 
-    pub fn minimum_subject(bytes: &Bytes) -> Option<(Id, Version)> {
+    pub(crate) fn minimum_subject(bytes: &Bytes) -> Option<(Id, Version)> {
         let mut input = Reader::new(bytes, CONTENT_LIMIT).ok()?;
         let (encoding, _) = leading_items(&mut input).ok()?;
         if encoding > EXTENDED_CONTENT_VERSION {
@@ -320,7 +281,7 @@ impl Content {
         ))
     }
 
-    pub fn decode_for(
+    pub(crate) fn decode_for(
         bytes: &Bytes,
         toolchain: bool,
         running: &HirselVersion,
@@ -683,7 +644,7 @@ fn ordered<T: Ord + ?Sized>(
     Ok(())
 }
 
-pub fn symbol_prefix(text: &str) -> bool {
+pub(crate) fn symbol_prefix(text: &str) -> bool {
     let mut bytes = text.bytes();
     text.len() <= 32
         && bytes.next().is_some_and(|b| b.is_ascii_alphabetic())
@@ -847,55 +808,4 @@ impl<'a> Reader<'a> {
 pub struct Library {
     pub content: Content,
     pub encoded: Bytes,
-}
-
-pub struct PackageArchive {
-    pub head: Root,
-    pub entries: BTreeMap<Root, Library>,
-}
-
-pub fn check_library_closure(head: Root, entries: &BTreeMap<Root, Library>) -> Result<(), String> {
-    use crate::publication_closure::ExactClosure;
-
-    let head_entry = entries
-        .get(&head)
-        .ok_or_else(|| format!("missing root {head}"))?;
-    let mut closure = ExactClosure::<_>::new(entries.keys().copied());
-    closure.require(head);
-    let head = &head_entry.content;
-    let mut visiting = BTreeSet::from([&head.id]);
-    let mut stack = vec![(head, head.bindings.values())];
-    while let Some((binder, bindings)) = stack.last_mut() {
-        let Some((id, binding)) = bindings.next() else {
-            visiting.remove(&binder.id);
-            stack.pop();
-            continue;
-        };
-        let Some(root) = binding.root() else {
-            continue;
-        };
-        let first = closure
-            .require(root)
-            .ok_or_else(|| format!("closure lacks {root}, which {} binds as {id}", binder.id))?;
-        let child = &entries[&root].content;
-        check_identity(id, root, &child.id)?;
-        if visiting.contains(&child.id) {
-            return Err(format!("dependency cycle involving {id}"));
-        }
-        if first {
-            visiting.insert(&child.id);
-            stack.push((child, child.bindings.values()));
-        }
-    }
-    if let Some(extra) = closure.extra() {
-        return Err(format!("closure holds {extra}, which nothing in it binds"));
-    }
-    Ok(())
-}
-
-pub fn check_identity(expected: &Id, root: Root, found: &Id) -> Result<(), String> {
-    if expected != found {
-        return Err(format!("{expected}: {root} is {found}"));
-    }
-    Ok(())
 }

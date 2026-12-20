@@ -23,10 +23,10 @@ use std::{
 /// import table, in binary order. The table address is null when it is empty.
 #[repr(C)]
 pub(crate) struct ModuleV4 {
-    pub base: Module,
+    pub(super) base: Module,
     imports: *const Row,
     import_count: usize,
-    pub mode: u8,
+    pub(super) mode: u8,
     pub(super) reserved: [u8; 7],
     memory: *const u8,
     memory_len: usize,
@@ -125,7 +125,7 @@ impl ModuleV4 {
         }
     }
 
-    pub fn rows(&self) -> &'static [Row] {
+    pub(super) fn rows(&self) -> &'static [Row] {
         if self.import_count == 0 {
             &[]
         } else {
@@ -296,10 +296,10 @@ fn cross(
 }
 
 pub(crate) struct Crossing {
-    pub rows: &'static [Row],
-    pub words: Words,
-    pub state: *mut c_void,
-    pub site: u64,
+    pub(super) rows: &'static [Row],
+    pub(super) words: Words,
+    pub(super) state: *mut c_void,
+    pub(super) site: u64,
 }
 
 impl Crossing {
@@ -309,7 +309,7 @@ impl Crossing {
     ///
     /// # Safety
     /// The current task owns `context` and the engine is parked on `slot`.
-    pub unsafe fn run(
+    pub(super) unsafe fn run(
         &self,
         context: *mut Context,
         slot: usize,

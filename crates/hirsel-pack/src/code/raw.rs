@@ -22,7 +22,7 @@ impl RawCode {
     /// # Safety
     /// The native caller has established a process-lifetime PACK-15 entry and
     /// its matching static descriptor. A loaded image requires a counted owner.
-    pub const unsafe fn static_entry(entry: usize, descriptor: usize) -> Self {
+    pub(crate) const unsafe fn static_entry(entry: usize, descriptor: usize) -> Self {
         Self {
             image: None,
             entry,
@@ -40,7 +40,7 @@ impl RawCode {
         self.descriptor
     }
 
-    /// The owning image's module digest, if dynamically loaded or prelinked.
+    /// The owning image's module digest, if dynamically loaded.
     #[cfg(test)]
     pub(super) fn digest(&self) -> Option<ContentHash> {
         self.image.as_ref().map(|img| img.digest)
@@ -128,7 +128,7 @@ impl Loader {
             waits,
         };
         if shared.config.band_bytes == 0 {
-            return want.code(self.prelinked_image(key, Some(&want))?);
+            return Err(Refusal::NotPrelinked);
         }
         let mut slab = shared.slab.lock().unwrap();
         let _ = shared.reclaim(&mut slab);
@@ -176,14 +176,11 @@ impl Loader {
 
     /// Bind an entry defined inside a live loaded image in this pool, retaining
     /// an owning pin on that image so the handle can never outlive it (PACK-14).
-    pub fn bind_loaded(&self, entry_ptr: usize, descriptor: usize) -> Option<RawCode> {
+    pub(crate) fn bind_loaded(&self, entry_ptr: usize, descriptor: usize) -> Option<RawCode> {
         let image = self.image_at(entry_ptr)?;
-        let super::ImageEntries::Native { bindable, .. } = &image.entries else {
-            return None;
-        };
         let data = u32::try_from(descriptor.checked_sub(image.data)?).ok()?;
         let text = u32::try_from(entry_ptr.checked_sub(image.text)?).ok()?;
-        bindable.binary_search(&(data, text)).ok()?;
+        image.bindable.binary_search(&(data, text)).ok()?;
         Some(RawCode {
             image: Some(image),
             entry: entry_ptr,
@@ -191,29 +188,10 @@ impl Loader {
         })
     }
 
-    /// Resolve native bind within signed prelinked ranges. Outside these
-    /// images the process supplies its ordinary static descriptors.
-    pub fn prelinked_bind(&self, entry: usize, descriptor: usize) -> Option<bool> {
-        let contains =
-            |base, len, address: usize| address.checked_sub(base).is_some_and(|n| n < len);
-        self.0.config.prelinked.iter().find_map(|image| {
-            (contains(image.text, image.text_bytes, entry)
-                || contains(image.data, image.data_bytes, descriptor))
-            .then(|| {
-                image.check_imports(self.0.config.mask).is_ok()
-                    && image.entries.iter().any(|row| {
-                        row.role.bindable()
-                            && row.descriptor != 0
-                            && (row.address, row.descriptor) == (entry, descriptor)
-                    })
-            })
-        })
-    }
-
     /// Acquire an owning [`CodePin`] for the live image whose text contains `pc`.
     /// Used when a Unit spawns onto loaded code so the Unit owns its generation
     /// through end publication (PACK-14).
-    pub fn pin_pc(&self, pc: usize) -> Option<CodePin> {
+    pub(crate) fn pin_pc(&self, pc: usize) -> Option<CodePin> {
         self.image_at(pc).map(Image::pin)
     }
 

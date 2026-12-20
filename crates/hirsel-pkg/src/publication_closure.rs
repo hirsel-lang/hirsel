@@ -1,9 +1,8 @@
 use std::io::{self, Write};
 use std::io::{BufRead, Read};
 
-pub const MAGIC: &[u8; 8] = b"HIRSCLOS";
-pub const VERSION: u8 = 1;
-pub const LIBRARY: u8 = 6;
+const MAGIC: &[u8; 8] = b"HIRSCLOS";
+const VERSION: u8 = 1;
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct Key {
@@ -12,13 +11,13 @@ pub struct Key {
 }
 
 impl Key {
-    pub fn write(self, mut write: impl FnMut(&[u8])) {
+    fn write(self, mut write: impl FnMut(&[u8])) {
         write(&[self.kind]);
         write(&self.digest);
     }
 }
 
-pub(crate) fn write_header(root: Key, count: usize, mut write: impl FnMut(&[u8])) {
+fn write_header(root: Key, count: usize, mut write: impl FnMut(&[u8])) {
     write(MAGIC);
     write(&[VERSION]);
     root.write(&mut write);

@@ -90,7 +90,7 @@ impl ReadFault {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub enum Shape {
+enum Shape {
     Scalar(Scalar),
     Unit,
     List(Box<Shape>),
@@ -100,7 +100,7 @@ pub enum Shape {
     Named(usize),
 }
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub enum Scalar {
+enum Scalar {
     Bool,
     Char,
     String,
@@ -117,23 +117,23 @@ pub enum Scalar {
     F64,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Field {
+struct Field {
     pub name: String,
     pub shape: Shape,
     pub default: Option<Value>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub enum Fields {
+enum Fields {
     Labelled(Vec<Field>),
     Positional(Vec<Shape>),
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Case {
+struct Case {
     pub name: String,
     pub fields: Fields,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub enum Body {
+enum Body {
     Record(Vec<Field>),
     Sum(Vec<Case>),
 }
@@ -141,7 +141,7 @@ pub enum Body {
 pub struct Nominal {
     pub module: String,
     pub name: String,
-    pub body: Body,
+    body: Body,
     /// The `@validate(function)` hook of the declaration (HCFG-VALIDATE-1), a
     /// function of `module`. A hooked nominal is part of the schema identity.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -160,9 +160,6 @@ impl Descriptor {
     }
     pub fn root(&self) -> &str {
         &self.types[0].name
-    }
-    pub fn types(&self) -> &[Nominal] {
-        &self.types
     }
     pub fn digest(&self) -> &str {
         &self.digest

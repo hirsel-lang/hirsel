@@ -48,7 +48,6 @@ fn loaded_calls_and_dispatch_allocate_nothing_across_replacement() {
         retired_bytes: 1 << 20,
         batch: Config::BATCH,
         row: Box::new(|_| None),
-        prelinked: &[],
         cause_data: None,
     })
     .unwrap();

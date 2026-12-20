@@ -44,10 +44,6 @@ impl Origin {
         };
         Ok(Self(format!("https://{authority}")))
     }
-
-    pub fn authority(&self) -> &str {
-        &self.0["https://".len()..]
-    }
 }
 
 impl fmt::Display for Origin {

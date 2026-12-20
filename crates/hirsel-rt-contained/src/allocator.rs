@@ -20,17 +20,17 @@ const GROW: u8 = 3;
 
 #[repr(C)]
 pub(super) struct Descriptor {
-    pub module: ModuleV4,
-    pub name: *const u8,
-    pub len: usize,
-    pub end: u64,
-    pub start: u32,
-    pub alignment: u32,
-    pub state_bytes: u32,
-    pub slot: u32,
-    pub place_inputs: u8,
-    pub grow: u8,
-    pub reserved: [u8; 6],
+    pub(super) module: ModuleV4,
+    pub(super) name: *const u8,
+    pub(super) len: usize,
+    pub(super) end: u64,
+    pub(super) start: u32,
+    pub(super) alignment: u32,
+    pub(super) state_bytes: u32,
+    pub(super) slot: u32,
+    pub(super) place_inputs: u8,
+    pub(super) grow: u8,
+    pub(super) reserved: [u8; 6],
 }
 
 const _: () = {
@@ -93,13 +93,13 @@ struct Storage {
 }
 
 pub(super) struct Heap {
-    pub policy: Policy,
+    pub(super) policy: Policy,
     base: u32,
     storage: Mutex<Storage>,
 }
 
 impl Heap {
-    pub fn bind(
+    pub(super) fn bind(
         store: &mut Store<State>,
         instance: Instance,
         memory: Memory,
@@ -132,7 +132,11 @@ impl Heap {
     /// # Safety
     /// The current task owns the context. Finish these debits before any
     /// instance exists so abandonment cannot strand an unregistered Store.
-    pub unsafe fn new(ctx: *mut Context, policy: Policy, site: u64) -> Result<Arc<Self>, Stop> {
+    pub(super) unsafe fn new(
+        ctx: *mut Context,
+        policy: Policy,
+        site: u64,
+    ) -> Result<Arc<Self>, Stop> {
         let bytes = round8(u64::from(policy.state_bytes));
         if !unsafe { steps::take_many(ctx, bytes.div_ceil(16384), site) } {
             return Err(Stop::Recorded);
@@ -232,7 +236,7 @@ impl Heap {
         Ok(u32::from(status))
     }
 
-    pub fn finish_input(&self) {
+    pub(super) fn finish_input(&self) {
         self.storage().input = None;
     }
 

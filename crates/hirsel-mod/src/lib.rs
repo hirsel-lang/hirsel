@@ -116,7 +116,7 @@ impl Backend {
         }
     }
 
-    pub const fn admits_density(self, density: Density) -> bool {
+    pub(crate) const fn admits_density(self, density: Density) -> bool {
         match self {
             Self::Direct => matches!(density, Density::Edit),
             Self::Llvm => matches!(density, Density::Packed),
@@ -189,7 +189,7 @@ impl Kind {
     }
     /// Encode the page or low-12 address field of an AArch64 instruction.
     /// Both addresses must use the same coordinate system.
-    pub fn patch_aarch64(self, old: u32, pc: u64, to: u64) -> Option<u32> {
+    pub(crate) fn patch_aarch64(self, old: u32, pc: u64, to: u64) -> Option<u32> {
         if pc % 4 != 0 {
             return None;
         }

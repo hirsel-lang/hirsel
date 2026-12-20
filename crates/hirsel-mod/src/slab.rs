@@ -1,7 +1,7 @@
-use crate::{FIXUP, Fixup, Kind};
+use crate::Fixup;
 use hirsel_core_layout::Target;
 
-pub const MAGIC: [u8; 8] = *b"HIRSLAB\x02";
+const MAGIC: [u8; 8] = *b"HIRSLAB\x02";
 pub const HEADER: usize = 8 + 4 * 12;
 const WORD: usize = 4 + 4 + 8;
 
@@ -37,7 +37,8 @@ pub fn script_prefix(host: &[u8]) -> Vec<u8> {
     prefix
 }
 
-pub fn script_host(script: &[u8]) -> Option<Vec<u8>> {
+#[cfg(unix)]
+fn script_host(script: &[u8]) -> Option<Vec<u8>> {
     let command = script.get(SCRIPT_HEADER..script_offset(script)?)?;
     let quoted = command
         .strip_prefix(b"exec '")?
@@ -88,11 +89,6 @@ pub fn script_offset(prefix: &[u8]) -> Option<usize> {
     let digits = std::str::from_utf8(field.strip_suffix(b"\n")?).ok()?;
     let offset = usize::from_str_radix(digits, 16).ok()?;
     (offset >= SCRIPT_HEADER).then_some(offset)
-}
-
-pub fn image_start(script: &[u8]) -> Option<usize> {
-    let start = script_offset(script)?;
-    script.get(start..)?.starts_with(&MAGIC).then_some(start)
 }
 
 pub fn launch_range(header: &[u8; HEADER], start: u64) -> Option<std::ops::Range<u64>> {
@@ -153,45 +149,7 @@ fn symbol_table(symbols: &[Symbol]) -> Vec<u8> {
     out
 }
 
-fn parse_symbols(mut bytes: &[u8], text: usize) -> Result<Vec<Symbol>, &'static str> {
-    let mut symbols = Vec::new();
-    let mut previous = 0u64;
-    while !bytes.is_empty() {
-        let head = bytes.get(..8).ok_or("a slab symbol of a partial row")?;
-        let start = u32::from_le_bytes(head[..4].try_into().unwrap());
-        let len = u32::from_le_bytes(head[4..].try_into().unwrap());
-        bytes = &bytes[8..];
-        let mut string = || {
-            let end = bytes
-                .iter()
-                .position(|&b| b == 0)
-                .ok_or("an unterminated slab symbol name")?;
-            let text = std::str::from_utf8(&bytes[..end])
-                .map_err(|_| "a slab symbol name that is not UTF-8")?;
-            bytes = &bytes[end + 1..];
-            Ok::<_, &'static str>(text.to_owned())
-        };
-        let (name, definition) = (string()?, string()?);
-        let end = u64::from(start) + u64::from(len);
-        if len == 0 || u64::from(start) < previous || end > text as u64 {
-            return Err("a slab symbol out of order or past the text");
-        }
-        previous = end;
-        symbols.push(Symbol {
-            start,
-            len,
-            name,
-            definition,
-        });
-    }
-    Ok(symbols)
-}
-
 impl Image {
-    pub fn data_len(&self) -> usize {
-        8 * self.imports.len() + self.data.len()
-    }
-
     pub fn encode_with_prefix(self, prefix: &[u8]) -> Vec<u8> {
         let names: Vec<u8> = self
             .imports
@@ -251,106 +209,4 @@ impl Image {
         out.extend_from_slice(&symbols);
         out
     }
-
-    pub fn parse(bytes: &[u8]) -> Result<Self, &'static str> {
-        let header = bytes
-            .get(..HEADER)
-            .ok_or("a slab image shorter than its header")?;
-        if header[..8] != MAGIC {
-            return Err("not a slab image of this revision");
-        }
-        let word = |i: usize| u32::from_le_bytes(header[8 + 4 * i..12 + 4 * i].try_into().unwrap());
-        let target = Target::ALL
-            .get(word(0) as usize)
-            .copied()
-            .ok_or("a slab image for an unknown target")?;
-        let mut rest = &bytes[HEADER..];
-        let mut take = |n: u32| -> Result<&[u8], &'static str> {
-            let n = n as usize;
-            if rest.len() < n {
-                return Err("a slab image section past its end");
-            }
-            let (head, tail) = rest.split_at(n);
-            rest = tail;
-            Ok(head)
-        };
-        let text = take(word(4))?.to_vec();
-        let data = take(word(5))?.to_vec();
-        let names = take(word(6))?;
-        let words = take(word(7))?;
-        let text_fixups = take(word(8))?;
-        let data_fixups = take(word(9))?;
-        let launch = take(word(10))?.to_vec();
-        let symbols = parse_symbols(take(word(11))?, text.len())?;
-        if !rest.is_empty() {
-            return Err("bytes after a slab image");
-        }
-        let imports = match names.split_last() {
-            None => Vec::new(),
-            Some((0, names)) => names
-                .split(|&b| b == 0)
-                .map(|name| std::str::from_utf8(name).map(str::to_owned))
-                .collect::<Result<_, _>>()
-                .map_err(|_| "a slab import name that is not UTF-8")?,
-            Some(_) => return Err("an unterminated slab import name"),
-        };
-        if words.len() % WORD != 0 {
-            return Err("a slab import word table of partial rows");
-        }
-        let words = words
-            .chunks_exact(WORD)
-            .map(|row| Word {
-                site: u32::from_le_bytes(row[..4].try_into().unwrap()),
-                import: u32::from_le_bytes(row[4..8].try_into().unwrap()),
-                addend: i64::from_le_bytes(row[8..].try_into().unwrap()),
-            })
-            .collect::<Vec<_>>();
-        let image = Self {
-            target,
-            text_align: word(1),
-            data_align: word(2),
-            entry: word(3),
-            text,
-            data,
-            imports,
-            words,
-            text_fixups: fixups(text_fixups)?,
-            data_fixups: fixups(data_fixups)?,
-            launch,
-            symbols,
-        };
-        let data_len = image.data_len() as u64;
-        let in_data = |site: u32| u64::from(site) + 8 <= data_len;
-        if image.entry as usize >= image.text.len()
-            || !image.text_align.is_power_of_two()
-            || !image.data_align.is_power_of_two()
-        {
-            return Err("a slab image entry or alignment out of range");
-        }
-        if image
-            .words
-            .iter()
-            .any(|w| !in_data(w.site) || w.import as usize >= image.imports.len())
-        {
-            return Err("a slab import word out of range");
-        }
-        Ok(image)
-    }
-}
-
-fn fixups(bytes: &[u8]) -> Result<Vec<Fixup>, &'static str> {
-    if bytes.len() % FIXUP != 0 {
-        return Err("a slab fixup table of partial rows");
-    }
-    bytes
-        .chunks_exact(FIXUP)
-        .map(|row| {
-            Ok(Fixup {
-                site: u32::from_le_bytes(row[..4].try_into().unwrap()),
-                kind: Kind::of(row[4]).ok_or("a slab fixup of unknown kind")?,
-                bias: row[5],
-                addend: i64::from_le_bytes(row[8..].try_into().unwrap()),
-            })
-        })
-        .collect()
 }

@@ -1,9 +1,10 @@
 pub use hirsel_config_schema::install_layout::registration::{
-    Engine, Flavour, NativeKitRow, NativeKitSide, Observation, PlatformSelection,
-    PreparedSelection, check_runtime_rows, check_runtime_slot, read_prepared, runtime_path,
+    Flavour, NativeKitRow, NativeKitSide, Observation, check_runtime_slot, read_prepared,
+    runtime_path,
 };
 use hirsel_config_schema::install_layout::registration::{
-    RegistrationFile, RuntimeRow, VERSION, check_native_kits, source_targets,
+    PlatformSelection, PreparedSelection, RegistrationFile, RuntimeRow, VERSION, check_native_kits,
+    check_runtime_rows, source_targets,
 };
 use hirsel_config_schema::install_layout::{REGISTRATION as FILE, registration_roots};
 use std::{
@@ -25,14 +26,6 @@ pub struct Registration {
 }
 
 impl Registration {
-    pub fn select(&mut self, target: &str, selection: PreparedSelection) {
-        let rows = self.prepared.entry(target.to_owned()).or_default();
-        match rows.binary_search_by_key(&selection.image, |s| s.image) {
-            Ok(at) => rows[at] = selection,
-            Err(at) => rows.insert(at, selection),
-        }
-    }
-
     pub fn discover(executable: &Path) -> io::Result<Option<(PathBuf, Self)>> {
         hirsel_host_tools::require_named_compiler(executable)?;
         let directory = executable

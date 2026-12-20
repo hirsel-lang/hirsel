@@ -127,7 +127,6 @@ pub(super) fn config() -> Config {
         retired_bytes: 64 << 20,
         batch: Config::BATCH,
         row: Box::new(|_| Some(double as *const () as usize)),
-        prelinked: &[],
         cause_data: None,
     }
 }
@@ -735,44 +734,15 @@ fn a_code_address_resolves_to_its_image_and_a_fault_quarantines_it() {
 }
 
 #[test]
-fn a_loader_without_a_slab_gives_prelinked_code_and_refuses_every_other_key() {
-    let (held, other) = (image(5).encode(), image(6).encode());
-    let key = |bytes: &[u8]| Module::parse(bytes).unwrap().header.key();
-    let entries = vec![PrelinkedEntry {
-        role: hirsel_mod::EntryRole::Callable,
-        identity: IDENTITY,
-        signature: LEAF,
-        waits: false,
-        address: double as *const () as usize,
-        descriptor: 0,
-    }];
-    let prelinked = vec![Prelinked {
-        key: key(&held),
-        digest: hirsel_mod::digest(&held),
-        imports: Box::leak(Box::new([hirsel_mod::row("hirsel_core_alloc").unwrap()])),
-        text: double as *const () as usize,
-        text_bytes: 1,
-        data: 0,
-        data_bytes: 0,
-        entries: entries.leak(),
-    }];
+fn a_loader_without_a_slab_refuses_code_and_serving() {
+    let other = image(6).encode();
+    let key = Module::parse(&other).unwrap().header.key();
     let loader = Loader::new(Config {
         band_bytes: 0,
         installed_bytes: 0,
-        prelinked: prelinked.leak(),
         ..config()
     })
     .unwrap();
-    let code = loader
-        .load_entry_raw(&held, &IDENTITY, &LEAF, false, true)
-        .unwrap();
-    assert_eq!((call(&code, 21), loader.installed()), (42, 0));
-    assert_eq!(
-        loader
-            .load_entry_raw(&held, &IDENTITY, &OTHER, false, true)
-            .err(),
-        Some(Refusal::NoEntry)
-    );
     assert_eq!(
         loader
             .load_entry_raw(&other, &IDENTITY, &LEAF, false, true)
@@ -781,24 +751,12 @@ fn a_loader_without_a_slab_gives_prelinked_code_and_refuses_every_other_key() {
     );
     assert_eq!(
         loader
-            .load_by_key(&key(&other), &IDENTITY, &LEAF, false, true)
+            .load_by_key(&key, &IDENTITY, &LEAF, false, true)
             .err(),
         Some(Refusal::NotPrelinked)
     );
 
-    let slot = loader.raw_slot();
-    assert_eq!(slot.activate(0, &code), Ok(1));
-    let mut worker = loader.worker();
-    assert_eq!(dispatch(&mut worker, &slot, 4), Some(8));
-    assert_eq!(loader.resolve(code.text()), None);
-
-    loader.quarantine(code.digest().unwrap());
-    assert_eq!(
-        loader
-            .load_by_key(&key(&held), &IDENTITY, &LEAF, false, true)
-            .err(),
-        Some(Refusal::Quarantined)
-    );
+    assert_eq!((loader.installed(), loader.live_images()), (0, 0));
     assert_eq!(
         ServingInstaller::new(Config {
             band_bytes: 0,

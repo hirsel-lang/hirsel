@@ -5,14 +5,14 @@ const RATE: u64 = 16;
 
 #[derive(Debug)]
 pub(super) struct Ledger {
-    pub armed: u64,
-    pub bounded: bool,
+    pub(super) armed: u64,
+    pub(super) bounded: bool,
     used: u64,
     paid: u64,
 }
 
 impl Ledger {
-    pub fn new(remaining: Option<u64>) -> Self {
+    pub(super) fn new(remaining: Option<u64>) -> Self {
         let mut ledger = Self {
             armed: u64::MAX,
             bounded: remaining.is_some(),
@@ -24,12 +24,12 @@ impl Ledger {
     }
 
     // Some(0) is distinct from an unbounded normal return at zero.
-    pub fn exhausted(&self, left: u64, handoff: bool) -> bool {
+    pub(super) fn exhausted(&self, left: u64, handoff: bool) -> bool {
         left == 0 && (self.bounded || handoff)
     }
 
     // On refusal the entire ledger is retired. Never retry a partial debit.
-    pub fn settle(&mut self, left: u64, trap: bool) -> Option<u64> {
+    pub(super) fn settle(&mut self, left: u64, trap: bool) -> Option<u64> {
         self.used = self.used.checked_add(self.armed.checked_sub(left)?)?;
         self.armed = left;
         let total = if trap {
@@ -43,7 +43,7 @@ impl Ledger {
         Some(debit)
     }
 
-    pub fn resume(&mut self, remaining: Option<u64>) -> u64 {
+    pub(super) fn resume(&mut self, remaining: Option<u64>) -> u64 {
         if let Some(steps) = remaining {
             // Products are at most 68 bits. A settled ledger pays ceil(U/16).
             let credit = u128::from(self.paid) * 16 - u128::from(self.used);
