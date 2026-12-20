@@ -248,6 +248,12 @@
 .section .text.task_check_cancel
     STATUS_CALL
 
+.section .text.task_work_steps
+    mov r8, rcx
+    mov rcx, rdx
+    mov rdx, rsi
+    STATUS_CALL
+
 .section .text.task_drop
     xor edx, edx
     test rdi, rdi

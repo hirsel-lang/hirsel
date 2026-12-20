@@ -269,6 +269,12 @@
 .section .text.task_check_cancel
     CHECK
 
+.section .text.task_work_steps
+    mov x4, x3
+    mov x3, x2
+    mov x2, x1
+    CHECK
+
 .section .text.task_drop
     cbz x0, .Lempty
     CHECK
