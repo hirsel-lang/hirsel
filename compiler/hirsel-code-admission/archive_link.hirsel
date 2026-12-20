@@ -1,128 +1,55 @@
-// Origins arrive in module order. One object may be selected under
-// several grants. Only distinct pins can collide.
-type NativeArchive {
-    pin: Inline[u8, 32],
-    module_name: String,
-    names: Map[Bytes, u64],
-    matches: Bytes,
-    members: List[NativeMember],
+// The native archive reader keeps its own ledger. Each call starts from
+// the debit's counters and writes them back, mapping its over-budget
+// refusals to this object's ceilings.
+fn archive_ledger(d: Debit) -> native.archive.Ledger {
+    native.archive.ledger(d.decoded, d.limits.decoded_bytes, d.slots, d.limits.edges)
 }
 
-type NativeLink {
-    definitions: Map[Bytes, u64],
-    unresolved: Map[Bytes, bool],
-}
-
-fn symbol_base(name: Bytes, macho: bool) -> u64 {
-    if !macho {
-        for i in 0u64 .. list.len(name) {
-            if name[i] == 64 {
-                return i
-            }
-        }
+fn settle[T](mut d: Debit, l: native.archive.Ledger, take r: Result[T, native.archive.ArchiveError]) -> Result[T, AdmissionError] {
+    d.decoded = l.decoded
+    d.slots = l.edges
+    match take r {
+        Ok(take value) => Ok(take value),
+        Error(native.archive.Refusal(take why)) => Error(Refused(take why)),
+        Error(native.archive.DecodeOver(used)) => Error(over(d, DecodeBytes, used, d.limits.decoded_bytes)),
+        Error(native.archive.EdgesOver(used)) => Error(over(d, Edges, used, d.limits.edges)),
     }
-    list.len(name)
 }
 
-fn archive_label(row: NativeArchive) -> String {
-    "archive object \(hex_pin(row.pin)) of \(row.module_name)"
+fn link_archives(rows: List[native.archive.NativeArchive], macho: bool, mut d: Debit) -> Result[native.archive.NativeLink, AdmissionError] {
+    let mut l = archive_ledger(d)
+    let linked = native.archive.link_archives(rows, macho, mut l)
+    settle(mut d, l, take linked)
 }
 
-fn link_archives(
-    rows: List[NativeArchive],
-    macho: bool,
-    mut d: Debit,
-) -> Result[NativeLink, AdmissionError] {
-    let mut scratch = 0u64
-    let result = link_symbols(rows, macho, mut scratch, mut d)
-    d.decoded -= scratch
-    take result
-}
-
-// The object reader has already charged the symbol strings. The link
-// ledger charges one pair of slices twice per provided spelling, one
-// origin per distinct base and two slices per unresolved name.
-fn link_symbols(
-    rows: List[NativeArchive],
-    macho: bool,
-    mut scratch: u64,
-    mut d: Debit,
-) -> Result[NativeLink, AdmissionError] {
-    let mut seen: Map[Inline[u8, 32], bool] = map.new()
-    let mut provided: Map[Bytes, bool] = map.new()
-    let mut out = NativeLink(definitions: map.new(), unresolved: map.new())
-    for i in 0u64 .. list.len(rows) {
-        let row = view rows[i]
-        if option.is_some(map.get(seen, row.pin)) {
-            continue
-        }
-        map.insert(mut seen, row.pin, true)
-        for obj in row.members {
-            for symbol in obj.symbols {
-                edges(mut d, 1)?
-                let name = view symbol.name
-                let split = symbol_base(name, macho)
-                let base = list.slice(name, 0, split)
-                let default_version = split + 1 < list.len(name) && name[split + 1] == 64
-                charge(mut d, 64)?
-                scratch += 64
-                if default_version {
-                    // foo@@v provides both foo@v and the unversioned foo.
-                    let mut qualified = clone(base)
-                    list.append(mut qualified, list.slice(name, split + 1, list.len(name)))
-                    map.insert(mut provided, take qualified, true)
-                    charge(mut d, 64)?
-                    scratch += 64
-                    map.insert(mut provided, clone(base), true)
-                } else {
-                    map.insert(mut provided, clone(name), true)
-                }
-                if let Some(first) = map.get(out.definitions, base) {
-                    if first != i {
-                        let start = if macho && std.list.starts_with(base, b"_") {
-                            1u64
-                        } else {
-                            0u64
-                        }
-                        let text = object_text(list.slice(base, start, split))
-                        return Error(Refused(
-                            "FFI-3: symbol \(text) is defined by \(archive_label(rows[first])) and by \(archive_label(row))",
-                        ))
-                    }
-                } else {
-                    charge(mut d, 80)?
-                    map.insert(mut out.definitions, clone(base), i)
-                }
-            }
-        }
-    }
-    seen = map.new()
-    for row in rows {
-        if option.is_some(map.get(seen, row.pin)) {
-            continue
-        }
-        map.insert(mut seen, row.pin, true)
-        for obj in row.members {
-            for item in obj.imports {
-                if option.is_some(map.get(provided, item.name)) {
-                    continue
-                }
-                edges(mut d, 1)?
-                if option.is_some(map.get(out.unresolved, item.name)) {
-                    continue
-                }
-                charge(mut d, 32)?
-                map.insert(mut out.unresolved, clone(item.name), true)
-            }
-        }
+fn reached(leaf: ForeignLeaf) -> Result[List[native.archive.Reached], AdmissionError] {
+    let mut out: List[native.archive.Reached] = list.new()
+    for function in leaf.functions {
+        let (id, _) = view function
+        let symbol = "\(leaf.symbols)\(foreign_name(id.definition)?)"
+        list.push(mut out, native.archive.Reached(symbol: take symbol, site: clone(id.definition)))
     }
     Ok(take out)
+}
+
+// The definition, feature, prefix and ABI rows for one module's use of
+// an archive. The ABI row's charges are released when it passes.
+fn leaf_rows(leaf: ForeignLeaf, archive: native.archive.NativeArchive, context: String, macho: bool,
+    mut d: Debit) -> Result[(), AdmissionError] {
+    let functions = reached(leaf)?
+    let checked = native.archive.check_definitions(archive, leaf.symbols, functions, context, macho)
+    let l = archive_ledger(d)
+    settle(mut d, l, take checked)?
+    let held = d.decoded
+    let result = archive_abi(leaf, archive.members, context, mut d)
+    d.decoded = held
+    take result
 }
 
 // Distinct bindings of one pin share the object reader within this candidate.
 type NativePins {
     by_hash: Map[Inline[u8, 32], u64],
-    rows: List[NativeArchive],
+    rows: List[native.archive.NativeArchive],
 }
 
 fn select_native(
@@ -135,11 +62,19 @@ fn select_native(
     let target = view item.target
     let pin = item.archive.hash
     if let Some(i) = map.get(pins.by_hash, pin) {
-        let context = archive_context(pin, leaf.module, target)
-        check_definitions(leaf, pins.rows[i], context, apple_platform(target) != 0, mut d)?
+        let context = native.archive.archive_context(pin, leaf.module, target)
+        leaf_rows(leaf, pins.rows[i], context, native.archive.apple_platform(target) != 0, mut d)?
     } else {
         let raw = member(c, 4, item.archive)?
-        let archive = native_objects(raw, leaf, target, pin, mut d)?
+        let functions = reached(leaf)?
+        let mut l = archive_ledger(d)
+        let read = native.archive.native_objects(raw, leaf.module, leaf.symbols, functions, target, pin, mut l)
+        let archive = settle(mut d, l, take read)?
+        let context = native.archive.archive_context(pin, leaf.module, target)
+        let held = d.decoded
+        let abi = archive_abi(leaf, archive.members, context, mut d)
+        d.decoded = held
+        abi?
         map.insert(mut pins.by_hash, pin, list.len(pins.rows))
         list.push(mut pins.rows, take archive)
     }
@@ -173,7 +108,7 @@ fn native_leaf(
     Error(Refused("Missing(archive of \(leaf.module) for \(target))"))
 }
 
-fn native_links(c: Candidate, mut d: Debit) -> Result[NativeLink, AdmissionError] {
+fn native_links(c: Candidate, mut d: Debit) -> Result[native.archive.NativeLink, AdmissionError] {
     let target = view c.recipe.launch.target
     let mut pins = NativePins(by_hash: map.new(), rows: list.new())
     let held = d.decoded
@@ -183,7 +118,7 @@ fn native_links(c: Candidate, mut d: Debit) -> Result[NativeLink, AdmissionError
         }
     }
     let before = d.decoded
-    let result = link_archives(pins.rows, apple_platform(target) != 0, mut d)?
+    let result = link_archives(pins.rows, native.archive.apple_platform(target) != 0, mut d)?
     d.decoded -= before - held
     Ok(take result)
 }
