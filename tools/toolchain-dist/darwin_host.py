@@ -9,7 +9,6 @@ import subprocess
 import sys
 import tempfile
 import hdata
-from fixture_dist import compute_smoke, programs
 
 ROOT = Path(__file__).resolve().parents[2]
 NATIVE = ROOT / 'tools/native-toolchain'
@@ -158,11 +157,11 @@ def build(output, work, archives, images):
     pack_host = output / 'libexec/hirsel/pack_host'
     shutil.copy2(pack, pack_host)
     run(['/usr/bin/codesign', '--force', '--sign', '-', pack_host])
-    programs(compiler, scratch, 'pack', output=output / 'core-packages')
+    hdata.programs(compiler, scratch, 'pack', output=output / 'core-packages')
     run([compiler, 'toolchain-images', output], env=install)
     host = scratch / 'platform_main'
     shutil.copy2(validator, output / 'libexec/hirsel/hirsel-precompile')
-    programs(output / 'hirsel', scratch, 'darwin', ROOT, output=output / 'libexec/hirsel')
+    hdata.programs(output / 'hirsel', scratch, 'darwin', output=output / 'libexec/hirsel')
     shutil.copy2(retain, output / 'libexec/hirsel/store_retain')
     run(['/usr/bin/codesign', '-v', '--strict', host])
     if subprocess.check_output([images, 'embedded'], cwd=output) != host.read_bytes():
@@ -198,7 +197,7 @@ def check(prefix, images, sequence=None, accept=None, relocation=None):
             accept(passed, fresh)
             # Each relocation build also runs with exactly `env`, no inherited variable.
             built = relocation(fresh / 'hirsel', work, env)
-            compute_smoke(fresh / 'hirsel', work)
+            hdata.programs(fresh / 'hirsel', work, 'witness')
             outputs = work / 'witness'
             outputs.mkdir()
             for path in [work / 'demo/program', *built]:

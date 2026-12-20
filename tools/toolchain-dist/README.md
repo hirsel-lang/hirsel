@@ -22,9 +22,9 @@ to build the check. The launcher pins the compiler under test and Node by digest
 and runs each check in a fresh directory with an empty child PATH.
 
 ```sh
-python3 tools/toolchain-dist/fixture_dist.py compute "$prefix/hirsel" witness
-python3 tools/toolchain-dist/fixture_dist.py compute "$prefix/hirsel" sizes
-python3 tools/toolchain-dist/fixture_dist.py compute "$prefix/hirsel" all \
+python3 tools/toolchain-dist/hdata.py compute "$prefix/hirsel" witness
+python3 tools/toolchain-dist/hdata.py compute "$prefix/hirsel" sizes
+python3 tools/toolchain-dist/hdata.py compute "$prefix/hirsel" all \
   --node "$(command -v node)" --tsc "$typescript/lib/tsc.js"
 ```
 

@@ -12,6 +12,7 @@ from threading import Lock
 DIST = Path(__file__).resolve().parent
 sys.path.insert(0, str(DIST.parents[1]))
 from tools.lib.hdata import ROOT, host_target, package, product, read  # noqa: E402
+from tools.lib.hashutil import sha256_file  # noqa: E402
 from tools.compiler_cycle.cache import find_hirsel_seed  # noqa: E402
 
 
@@ -111,7 +112,7 @@ def installer(hosts, tag, release):
 
 def stage_archive(spec, stage, supplied):
     import tarfile
-    from tools.lib.hashutil import fetch_verified, sha256_file
+    from tools.lib.hashutil import fetch_verified
 
     digest = spec['sha256']
     cache = Path(os.environ.get('XDG_CACHE_HOME') or Path.home() / '.cache') / 'hirsel/llvm-source'
@@ -140,16 +141,12 @@ def stage_archive(spec, stage, supplied):
 
 
 def file_inventory(bundle):
-    from tools.lib.hashutil import sha256_file
-
     return {p.relative_to(bundle).as_posix(): dict(sha256=sha256_file(p), size=p.stat().st_size)
             for p in bundle.rglob('*') if p.is_file() and 'notices' not in p.relative_to(bundle).parts
             and p.name != 'hirsel-build.json'}
 
 
 def install_foreign(output, kit, target):
-    from tools.lib.hashutil import sha256_file
-
     native = ROOT / 'tools/native-toolchain'
     source = native / 'darwin'
     row = json.loads((kit / 'manifest.json').read_bytes())['targets'][target]
@@ -236,11 +233,66 @@ def notice_command(args):
         return 2
 
 
+def driver(host, package, scratch, tools, arguments, **options):
+    work = scratch / 'work'
+    images = {}
+    for name, tool in tools.items():
+        path = Path(tool).resolve(strict=True)
+        images[name] = dict(path=str(path), sha256=sha256_file(path))
+    plan = verify('program-profiles' if package == 'programs' else 'fixture-profiles',
+                  work=str(work), images=images, **options)
+    (scratch / 'exec.hdata').write_text(plan['policy'])
+    grant = plan['grant']
+    repo = ['--grant', f'ReadOnlyDir={ROOT}'] if package == 'programs' else []
+    shutil.copytree(DIST / package, scratch / package)
+    subprocess.run([host, 'build', package, '--frozen', '--grant', 'Stdout', '--grant', 'Stderr',
+                    '--grant', 'Tasks', *repo, '--dir', work, '--grant', 'Exec=' + grant,
+                    '-o', 'driver'], cwd=scratch, check=True)
+    return subprocess.call([scratch / 'driver', '--hirsel-exec=' + grant, *arguments], cwd=scratch)
+
+
+def programs(image, work, mode, *, output=None, node=None, tsc=None):
+    with tempfile.TemporaryDirectory(prefix='programs-', dir=work) as raw:
+        scratch = Path(raw).resolve()
+        run = scratch / 'work'
+        run.mkdir()
+        tools = {'hirsel': image}
+        if node:
+            tools['node'] = node
+        script = str(tsc.resolve()) if tsc else ''
+        arguments = [mode, ROOT] if mode == 'darwin' else [mode, script] if script else [mode]
+        status = driver(image.resolve() if output else compiler(), 'programs', scratch, tools,
+                        arguments, mode=mode, tsc=script)
+        if status:
+            raise subprocess.CalledProcessError(status, arguments)
+        if output is None:
+            return
+        if mode == 'pack':
+            shutil.copytree(run / 'archives', output, dirs_exist_ok=True)
+            return
+        output.mkdir(parents=True, exist_ok=True)
+        for path in (run / 'images').iterdir():
+            if path.is_file():
+                path.chmod(0o500)
+                shutil.move(path, output / path.name)
+        if mode == 'darwin':
+            (run / 'platform_main').chmod(0o500)
+            shutil.move(run / 'platform_main', work / 'platform_main')
+
+
 def main():
     import argparse
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest='command', required=True)
     sub.add_parser('test')
+    places = sub.add_parser('places')
+    places.add_argument('compiler', type=Path)
+    places.add_argument('output', type=Path)
+    compute = sub.add_parser('compute')
+    compute.add_argument('compiler', type=Path)
+    compute.add_argument('case', choices=['witness', 'sizes', 'parity', 'packet_sdk', 'exports', 'all'])
+    compute.add_argument('--node', type=Path)
+    compute.add_argument('--tsc', type=Path)
     notice = sub.add_parser('notices')
     action = notice.add_mutually_exclusive_group(required=True)
     for mode in ('check', 'write', 'check-native'):
@@ -267,6 +319,16 @@ def main():
         cmd.add_argument('archives', type=Path)
     args = parser.parse_args()
     op = args.command
+    if op == 'places':
+        os.environ['HIRSEL_BIN'] = str(args.compiler.resolve())
+        return programs(args.compiler, None, 'places', output=args.output)
+    if op == 'compute':
+        try:
+            return programs(args.compiler, None, args.case, node=args.node, tsc=args.tsc)
+        except subprocess.CalledProcessError as error:
+            return error.returncode
+        except ValueError as error:
+            parser.error(str(error))
     if op == 'notices':
         return notice_command(args)
     if op == 'test':

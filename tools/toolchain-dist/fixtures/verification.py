@@ -7,48 +7,29 @@ def run_driver():
     import shutil
     import tempfile
 
-    compiler = shutil.which(os.environ.get('HIRSEL_BIN') or os.environ['HIRSEL'])
-    selection = sys.argv[2:] if sys.argv[1:2] != ['--catalog'] else ['catalog']
+    compiler = Path(shutil.which(os.environ.get('HIRSEL_BIN') or os.environ['HIRSEL'])).resolve()
+    os.environ['HIRSEL_BIN'] = str(compiler)
     with tempfile.TemporaryDirectory() as raw:
         scratch = Path(raw).resolve()
         work = scratch / 'work'
         work.mkdir()
-        shutil.copytree(DIST / 'ready', scratch / 'ready')
-        env = dict(PATH='/usr/bin:/bin', HOME=str(work), TMPDIR=str(work), GIT_CONFIG_NOSYSTEM='1')
-        os.environ['HIRSEL_BIN'] = env['HIRSEL_BIN'] = str(Path(compiler).resolve())
+        git = os.getenv('HIRSEL_TEST_GIT')
+        plan = hdata.verify('fixture-plan', args=sys.argv[1:], compiler=str(compiler), work=str(work),
+                           git=str(Path(git).resolve()) if git else '', defpath=os.defpath)
+        env = plan['env']
         env.update({k: os.environ[k] for k in ('HIRSEL_CACHE_DIR', 'HIRSEL_CONFIG_EXPORTER') if os.getenv(k)})
-        if git := os.environ.get('HIRSEL_TEST_GIT'):
-            tree = Path(git).resolve()
-            env.update(PATH=str(tree / 'bin') + os.pathsep + os.defpath,
-                       GIT_EXEC_PATH=str(tree / 'libexec/git-core'),
-                       GIT_TEMPLATE_DIR=str(tree / 'share/git-core/templates'))
-        if selection and any(name.startswith('catalog') for name in selection[0].split(',')):
-            release = Path(os.environ['HIRSEL_RELEASE_TOOL']).resolve(strict=True)
-            env['HIRSEL_RELEASE_TOOL'] = str(release)
-            for name in ('corpus.json', 'oracle.json'):
-                shutil.copyfile(DIST.parent / 'distribution/fixtures' / name, work / name)
-            if selection == ['catalog'] or 'catalog_assets' in selection[0]:
-                env['FIXTURE_POLICY'] = str(hdata.policy())
-        if selection != ['catalog']:
-            env['FIXTURE_VERIFY'] = str(hdata.verifier())
-        if not selection or any(name.startswith('build_') for name in selection[0].split(',')):
-            env['FIXTURE_IMAGES'] = str(build_api()['release_images'](scratch))
-        tools = {name: shutil.which(name, path=env['PATH']) for name in ('git', 'tar', 'chmod', 'ln', 'pwd')}
+        tools = {name: shutil.which(name, path=env['PATH']) for name in plan['tools']}
         tools['fixture'] = sys.executable
+        inputs = {'FIXTURE_POLICY': hdata.policy, 'FIXTURE_VERIFY': hdata.verifier,
+                  'FIXTURE_IMAGES': lambda: build_api()['release_images'](scratch),
+                  'HIRSEL_RELEASE_TOOL': lambda: Path(os.environ['HIRSEL_RELEASE_TOOL']).resolve(strict=True)}
+        for key in plan['required']:
+            env[key] = str(inputs[key]())
         if 'HIRSEL_RELEASE_TOOL' in env:
             tools['release'] = env['HIRSEL_RELEASE_TOOL']
-        images = {}
-        for name, tool in tools.items():
-            path = Path(tool).resolve(strict=True)
-            with path.open('rb') as stream:
-                images[name] = dict(path=str(path), sha256=hashlib.file_digest(stream, 'sha256').hexdigest())
-        plan = hdata.verify('fixture-profiles', script=str(SCRIPT), work=str(work), env=env, images=images)
-        (scratch / 'exec.hdata').write_text(plan['policy'])
-        grant = plan['grant']
-        subprocess.run([compiler, 'build', 'ready', '--frozen', '--grant', 'Tasks', '--grant', 'Stderr',
-                        '--grant', 'Stdout', '--grant', 'Exec=' + grant, '--dir', work, '-o', 'check'],
-                       cwd=scratch, check=True)
-        return subprocess.call([scratch / 'check', '--hirsel-exec=' + grant, SCRIPT, *selection], cwd=scratch)
+            for name in ('corpus.json', 'oracle.json'):
+                shutil.copyfile(DIST.parent / 'distribution/fixtures' / name, work / name)
+        return hdata.driver(compiler, 'ready', scratch, tools, [SCRIPT, plan['selected']], script=str(SCRIPT), env=env)
 
 
 def controller(op, args):
@@ -546,13 +527,9 @@ if __name__ == '__main__':
         hdata.policy = lambda _: Path(policy)
     if verifier := os.environ.get("FIXTURE_VERIFY"):
         hdata.verifier = lambda: Path(verifier)
-    if sys.argv[1:] == ['--catalog']:
-        sys.exit(run_driver())
-    if len(sys.argv) == 1 or sys.argv[1] == '--case':
-        if len(sys.argv) > 1 and (len(sys.argv) != 3 or not sys.argv[2]):
-            sys.exit('usage: verification.py [--catalog | --case NAME[,NAME...]]')
-        sys.exit(run_driver())
     try:
+        if len(sys.argv) == 1 or sys.argv[1].startswith('--'):
+            sys.exit(run_driver())
         group, op, *args = sys.argv[1:]
         from contextlib import redirect_stdout
         with redirect_stdout(sys.stderr):
