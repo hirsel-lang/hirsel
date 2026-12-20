@@ -8,10 +8,7 @@ compiler=$(realpath "${3:?hirsel-compiler executable}")
 sdk=$(realpath "${4:?arm64 macOS libSystem.tbd}")
 mkdir -p "$out"
 cd "$here"
-cat darwin/host/*.hirsel platform/reactor/{shared,socket}.hirsel darwin/reactor/*.hirsel platform/tls/*.hirsel ../hirsel-rt-tls/pq/keccak*.hirsel ../hirsel-rt-tls/mldsa/*.hirsel > "$out/platform.hirsel"
-cat darwin/kernel.hirsel kernel/base/*.hirsel kernel/imports.inc kernel/*.hirsel arch/aarch64/isa.hirsel kernel/scheduled/*.hirsel > "$out/kernel.hirsel"
-cat darwin/process.hirsel core/imports.inc core/services/*.hirsel core/*.hirsel > "$out/core.hirsel"
-cat darwin/adapters.hirsel adapters/*.hirsel bare/imports.inc bare/*.hirsel > "$out/capabilities.hirsel"
+bash ./components.sh "$out" --assemble darwin-arm64
 cd "$out"
 for unit in platform kernel core capabilities; do
     "$builder" --runtime-build --emit=obj --target=darwin-arm64 < "$unit.hirsel" > "$unit.o"

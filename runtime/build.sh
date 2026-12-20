@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 export LC_ALL=C
+if [[ ${1:-} == --private-faults ]]; then
+    shift
+    exec bash "$(dirname "$0")/private-faults/build.sh" "$@"
+fi
 tool=$(realpath "${1:?pass rt-build}")
 mkdir -p "${2:?pass output directory}"
 out=$(realpath "$2")

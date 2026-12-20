@@ -38,6 +38,8 @@ signs the 47-byte pack message and checks refusals. The Depot record
 verifier continues to require Ed25519. The tests establish functional
 conformance on those vectors. Side-channel review and certification are separate.
 
+See [private Direct fault shells](private-faults/README.md) for the Store crash and disk fault fixtures.
+
 ## Apple embed archives
 
 On a Linux host with LLVM, use separate output directories for shipping and

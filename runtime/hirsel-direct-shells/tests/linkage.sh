@@ -3,7 +3,7 @@
 set -euo pipefail
 export LC_ALL=C
 cd "${1:?build directory}"
-reject='lib(crypto|ssl)[.a-z0-9_]*\b|EVP_|(OPEN|LIBRE)?SSL_|CRYPTO_|SHA[0-9_]|HMAC|AES_|EC_|__rust_|rust_eh_personality|\.rlib\b|\.rcgu\.o|lib(std|rustc|hirsel_core_rt).*\.a\b|\b_R[NICM]|_ZN.*17h[0-9a-f]{16}E'
+reject='hirsel_(fault_law_|test_platform|core_(fault_|store_crash_|test_hold))|lib(crypto|ssl)[.a-z0-9_]*\b|EVP_|(OPEN|LIBRE)?SSL_|CRYPTO_|SHA[0-9_]|HMAC|AES_|EC_|__rust_|rust_eh_personality|\.rlib\b|\.rcgu\.o|lib(std|rustc|hirsel_core_rt).*\.a\b|\b_R[NICM]|_ZN.*17h[0-9a-f]{16}E'
 mode=${2:-native}
 inspect() {
     local file=$1
