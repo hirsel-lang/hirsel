@@ -12,8 +12,12 @@ AArch64 GNU cross compiler. Pass the staged Linux x86-64 kit directory
 and, for Darwin, the Zig SDK's `libSystem.tbd`. Use `all` to compile the
 emitter once for all three targets. A single target name also works.
 Runners can supply `HIRSEL` (the executable), `RT_BUILD` and `LIBSYSTEM_TBD`
-as absolute paths instead. The build installs a read-only executable copy
-of the runtime builder beside the target directories for the Exec policy.
+as absolute paths instead. Without them, [toolchain.sh](toolchain.sh) stages
+the CLI with `tools/compiler-cycle native` (Linux x86-64 only) and builds
+`rt-build` from `compiler/hirsel-runtime-build`, so a standard Linux x86-64
+runner needs no installed toolchain and no Buck2 or Cargo. The build installs
+a read-only executable copy of the runtime builder beside the target
+directories for the Exec policy.
 
 Use trusted, protected executable images and paths containing only letters,
 digits, slash, dot, underscore, plus or hyphen. The build stages an offline
@@ -29,6 +33,7 @@ The first argument must approve the embedded policy and all three profiles.
 
 ```bash
 export HIRSEL_CACHE_DIR="$HOME/.cache/hirsel"
+tools/hirsel-ci/build.sh linux-x86_64
 tools/hirsel-ci/build.sh all "$kit" "$builder" "$sdk"
 for target in linux-x86_64 linux-arm64 darwin-arm64; do
   tools/hirsel-ci/inspect.sh "$target"
@@ -53,6 +58,9 @@ tools/hirsel-ci/workspace.sh target/ci-laws
 "$HIRSEL" test target/ci-laws/ci --all --frozen --rerun --no-cache-write -j 2 --test-timeout 300
 ```
 
+* Native commands and gates skip the retired trees that `verify-clean`
+  refuses (`crates/`, `tools/buck2/`, `tools/ci/` and Buck, Cargo and Rust
+  files). Changes there select no package.
 * `graph` reads every tracked `hirsel.hcfg` with the toolchain's HCFG parser.
   Nodes are package directories, so fixtures may reuse a package name.
   Edges include test and driver paths, normalized relative to the declaring
@@ -103,18 +111,16 @@ tools/hirsel-ci/workspace.sh target/ci-laws
 ## Inputs and locks
 
 Use `hirsel_ci graph` to see the current packages, workspaces, edges and pins.
-The graph follows pack-host staged members to the source packages used by
-[its staging script](../pack-host/native/stage.sh). When the module is absent,
-Git must have the pinned commit for its manifest and sources. CI stages
-the host workspace separately and verifies its tracked lock. Building the
-generated host sources and foreign archives remains a separate operation.
+Pack-host's `mod`, `pack-ops` and `pack-runtime` members come from the
+pinned Git trees that [its staging script](../pack-host/native/stage.sh)
+uses. The graph reads their manifests from those trees, so Git must have the
+pinned commits, and refuses a tracked copy at a pinned member path. CI
+stages the host workspace separately and verifies its tracked lock. Building
+the generated host sources and foreign archives remains a separate operation.
 
 The graph maps staged paths to source packages, SDK producers and
-a single pinned Iroh tree. The schema fixture's missing member is supplied by
-the matching contained FFI case. Graph resolution does not establish that
-external inputs exist. The staging step checks this separately. The app
-and dependency manifests of the schema case are staged with the contained
-case's source files. Embedded runtime cases use Store, Runner and claim_rule.
+a single pinned Iroh tree. Graph resolution does not establish that
+external inputs exist. The staging step checks this separately.
 An unexpected owner, path or package name stays unresolved.
 
 Use a disposable checkout. These are explicit preparation commands.
@@ -201,8 +207,9 @@ mkdir "$D/bin"
 printf '#!/bin/sh\nexec "%s/native-ci" --hirsel-exec="%s/exec.hcfg git,hirsel,rt-build" "$@"\n' "$D" "$D" > "$D/bin/hirsel-ci"
 chmod +x "$D/bin/hirsel-ci"
 export PATH="$D/bin:$PATH"
-for target in linux-x86_64 linux-arm64 darwin-arm64; do
-  tools/hirsel-ci/kits.sh "$target" "/opt/hirsel/hosts/$target/hirsel"
+tools/hirsel-ci/kits.sh linux-x86_64 "$HIRSEL"
+for target in linux-arm64 darwin-arm64; do
+  tools/hirsel-ci/kits.sh "$target" "$host_cli_dir/$target/hirsel"
 done
 ```
 
@@ -228,8 +235,10 @@ The templates under `workflows/` are inactive. Existing workflows and
 `tools/ci` still apply. Strict `verify-clean` refuses the legacy files in
 this checkout. Use `verify-clean --report` for the inventory during migration.
 
-The Linux runner builds from the checkout. Other hosts need a prebuilt
-runner and matching policy in `HIRSEL_CI_DIR` with the same absolute paths
-and pinned images. Package jobs also need authenticated fixture inputs under
+The Linux x86-64 runner stages its CLI and `rt-build` from the checkout.
+Other hosts need `HIRSEL` and a prebuilt runner and matching policy in
+`HIRSEL_CI_DIR` with the same absolute paths and pinned images. The
+three-target build still needs the Darwin `libSystem.tbd` and the ARM64 and
+Darwin kits need those hosts' CLIs. Package jobs also need authenticated fixture inputs under
 `/opt/hirsel/ci-inputs`. The CI runner has no distribution or signing grant.
 Release jobs require an independently provisioned signing launcher.

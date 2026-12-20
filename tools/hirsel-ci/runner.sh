@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
-export HIRSEL=${HIRSEL:-/opt/hirsel/bin/hirsel}
-export RT_BUILD=${RT_BUILD:-/opt/hirsel/bin/rt-build}
 if [[ $(uname -s)-$(uname -m) == Linux-x86_64 ]]; then
+    # shellcheck source=tools/hirsel-ci/toolchain.sh
+    source tools/hirsel-ci/toolchain.sh
     tools/hirsel-ci/build.sh linux-x86_64
     HIRSEL_CI_DIR="$GITHUB_WORKSPACE/target/hirsel-ci/linux-x86_64"
 fi
@@ -17,4 +17,4 @@ exec "$d/native-ci" "--hirsel-exec=$d/exec.hcfg git,hirsel,rt-build" "$@"
 RUN
 chmod +x "$RUNNER_TEMP/hirsel-ci"
 echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
-echo "HIRSEL=$HIRSEL" >> "$GITHUB_ENV"
+echo "HIRSEL=${HIRSEL:?set HIRSEL to the host CLI}" >> "$GITHUB_ENV"
