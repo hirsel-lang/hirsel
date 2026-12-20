@@ -649,11 +649,13 @@ if __name__ == "__main__":
         work = Path(temp)
         package = work / "release"
         shutil.copytree("tools/tests/fixtures/store-recovery-release", package)
-        code = Path(sys.argv[3]).resolve() if len(sys.argv) == 4 else work / "code"
+        code = work / "code"
+        if len(sys.argv) == 4:
+            shutil.copytree(Path(sys.argv[3]).resolve(), code)
 
         def build(entry, extra):
-            args = [hirsel, "build", package, "--entry", f"hirsel.ai/recovery_drill@1/main/{entry}",
-                    "--emit", "recipe", "--backend", "direct", "--code-store", code,
+            args = [hirsel, "build", package.name, "--entry", f"hirsel.ai/recovery_drill@1/main/{entry}",
+                    "--emit", "recipe", "--backend", "direct", "--code-store", code.name,
                     "--dir", "live", '--set', 'build.root_limit=2147483648', '--set', 'place.n_place=1048576']
             for grant in ["Net=Listen 127.0.0.0/8 0-65535", "Clock", "Random", "Telemetry", "Tasks", "Process", "Stderr"]:
                 args.extend(["--grant", grant])

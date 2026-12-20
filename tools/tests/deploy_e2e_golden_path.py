@@ -87,6 +87,8 @@ def wait_dev_listening(proc, log, limit=300.0, interval=0.05):
 
 def run_cli(hirsel, env, *args, expected_code=0, stdin=None, binary_stdin=None, cwd=None):
     data = binary_stdin if binary_stdin is not None else (stdin.encode() if stdin is not None else None)
+    if cwd is not None:
+        args = tuple(a.relative_to(cwd) if isinstance(a, Path) and a.is_relative_to(cwd) else a for a in args)
     proc = subprocess.run(
         [str(hirsel), *(str(a) for a in args)],
         env=env,

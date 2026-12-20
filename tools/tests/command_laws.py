@@ -63,12 +63,9 @@ def package_entry_rel(root_dir: str, digest: str) -> str:
 
 
 class Host:
-    def __init__(self, root: Path, compiler: str, runtime: str, record_runtime: str,
-                 libraries: str, base_env: dict[str, str]):
+    def __init__(self, root: Path, compiler: str, libraries: str, base_env: dict[str, str]):
         self.root = root
         self.compiler = compiler
-        self.runtime = runtime
-        self.record_runtime = record_runtime
         self.libraries = libraries
         self.base_env = base_env
         (root / "packages").mkdir(parents=True, exist_ok=True)
@@ -78,15 +75,14 @@ class Host:
 
     def request_args(self, args: list[str], store: str = "packages") -> list[str]:
         out = list(args) + ["--package-store", str(self.path(store))]
-        if args[0] in ("check", "test", "run", "build", "inspect"):
-            if "--recipe" not in args and "--libraries" not in args:
-                out += ["--libraries", self.libraries]
         if args[0] == "build":
-            out += ["--code-store", str(self.path("code-store"))]
+            out += ["--code-store", "code-store"]
         if args[0] in ("run", "test", "build"):
             var = "HIRSEL_CORE_RT_RECORD_ARCHIVE" if ("--laws" in args or "--debug" in args) else "HIRSEL_CORE_RT_ARCHIVE"
-            rt = self.record_runtime if var == "HIRSEL_CORE_RT_RECORD_ARCHIVE" else self.runtime
-            out += ["--runtime", rt]
+            if var in self.base_env:
+                out += ["--runtime", resolve_input(self.base_env[var])]
+            elif not (Path(self.compiler).parent / "toolchain/shell").is_file():
+                raise SystemExit(f"command_laws: missing {var} or installed Direct shell")
             twin_var = var.replace("HIRSEL_CORE_RT_", "HIRSEL_CORE_RT_CONTAINED_", 1)
             if twin_var in self.base_env:
                 out += ["--contained-runtime", resolve_input(self.base_env[twin_var])]
@@ -135,6 +131,7 @@ def run_models(law, make_host) -> None:
         host = make_host(f"model-{kind}")
         write(host.path("app/hirsel.hcfg"), law("model-manifest"))
         write(host.path("app/main.hirsel"), law("model-source", kind, stdin=raw_fixture))
+        host.pass_("lock", "app")
         out = host.pass_("test", "--all", "app", "--laws", *extra)
         law("model-check", kind, stdin=out)
         print(f"model_{kind}: PASS", flush=True)
@@ -180,6 +177,7 @@ def run_report_killed(law, make_host) -> None:
     host = make_host("report-killed")
     write(host.path("app/hirsel.hcfg"), law("report-manifest"))
     write(host.path("app/main.hirsel"), law("report-kill-main"))
+    host.pass_("lock", "app")
     report = host.path("tests.jsonl")
     report.write_text("")
     cmd = [host.compiler, *host.request_args(["test", "--all", "app", "--laws", "--json", "-j", "1"], "packages")]
@@ -220,16 +218,23 @@ def run_report_killed(law, make_host) -> None:
     print("law_report_keeps_completed_phases_when_the_package_is_killed: PASS", flush=True)
 
 
-def run_report_cached(law, make_host, link_kit: str) -> None:
+def run_report_cached(law, make_host) -> None:
     host = make_host("report-cached")
-    prefix = host.path("toolchain")
-    run_checked([
-        host.compiler, "core-product", "--install", str(prefix),
-        "--runtime", host.runtime, "--link-kit", link_kit,
-    ], cwd=host.root, env=host.env())
-    installed = str(prefix / "hirsel")
+    if "HIRSEL_LINK_KIT" in host.base_env:
+        prefix = host.path("toolchain")
+        run_checked([
+            host.compiler, "core-product", "--install", str(prefix),
+            "--runtime", resolve_input(host.base_env["HIRSEL_CORE_RT_ARCHIVE"]),
+            "--link-kit", resolve_input(host.base_env["HIRSEL_LINK_KIT"]),
+        ], cwd=host.root, env=host.env())
+        installed = str(prefix / "hirsel")
+    elif (Path(host.compiler).parent / "toolchain/shell").is_file():
+        installed = host.compiler
+    else:
+        raise SystemExit("command_laws: missing HIRSEL_LINK_KIT or installed Direct shell")
     write(host.path("app/hirsel.hcfg"), law("report-manifest"))
     write(host.path("app/main.hirsel"), law("report-cache-ok"))
+    host.pass_("lock", "app")
     base_args = ["test", "--all", "app", "--laws", "--json", "--test-cache", "passes"]
     warm_cmd = [installed, *host.request_args([*base_args, "--exact", "local/app@1/main/first"], "packages")]
     warm = subprocess.run(warm_cmd, cwd=host.root, env=host.env(remove_ld=True), text=True, capture_output=True)
@@ -304,9 +309,10 @@ def run_http_assets(law, make_host) -> None:
         app_dir = f"app_{case_name}"
         write(host.path(f"{app_dir}/hirsel.hcfg"), law("assets-app-manifest"))
         write(host.path(f"{app_dir}/main.hirsel"), law("assets-app-main", case_name))
+        host.pass_("lock", app_dir)
         exe = host.path(f"server_{case_name}")
         host.pass_(
-            "build", app_dir, "--output", str(exe), "--dir", str(out),
+            "build", app_dir, "--output", exe.name, "--dir", out.name,
             "--grant", "Tasks", "--grant", "Clock", "--grant", "Stderr", "--grant", "Stdout",
             "--grant", "Net=Listen 127.0.0.1/32 0-65535",
         )
@@ -459,8 +465,6 @@ def main() -> int:
     tool = str(tool_path)
     compiler = str(args.compiler.resolve())
     base_env = dict(os.environ)
-    runtime = resolve_input(base_env["HIRSEL_CORE_RT_ARCHIVE"])
-    record_runtime = resolve_input(base_env["HIRSEL_CORE_RT_RECORD_ARCHIVE"])
     libraries = str((ROOT / "core").resolve())
     selected = args.case or all_cases
 
@@ -474,7 +478,7 @@ def main() -> int:
             run_checked_bytes([tool, *law_args], env={}, stdin=stdin)
 
         def make_host(name: str) -> Host:
-            return Host(work / name, compiler, runtime, record_runtime, libraries, base_env)
+            return Host(work / name, compiler, libraries, base_env)
 
         if "models" in selected:
             run_models(law, make_host)
@@ -485,7 +489,7 @@ def main() -> int:
         if "report_killed" in selected:
             run_report_killed(law, make_host)
         if "report_cached" in selected:
-            run_report_cached(law, make_host, resolve_input(base_env["HIRSEL_LINK_KIT"]))
+            run_report_cached(law, make_host)
         if "http_assets" in selected:
             run_http_assets(law, make_host)
         if "registry" in selected:

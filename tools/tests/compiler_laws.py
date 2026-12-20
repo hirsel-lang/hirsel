@@ -4,8 +4,8 @@
     compiler_laws.py [MEMBER...]
     compiler_laws.py --compiler COMPILER [MEMBER...]
 
-On Linux x86-64 (default, no --compiler), runs each member through the checkout's
-staged standalone native `hirsel test MEMBER --json` binary and reads package manifests via
+On Linux x86-64, runs each member through the supplied or staged standalone
+native `hirsel test MEMBER --json` binary and reads package manifests via
 the verified config exporter or projections, with no Rust CLI, runtime archive, Python
 runtime wrapper, or Buck build dependency. On other hosts, --compiler preserves the
 dev-compiler path.
@@ -90,7 +90,8 @@ def check_report(member, expected, stdout, returncode, stderr=''):
         if not isinstance(rows, list):
             raise ValueError('tests is not a list')
     except (ValueError, KeyError, TypeError):
-        detail = f': {stderr.strip()}' if stderr.strip() else ''
+        diagnostic = stderr.strip() or stdout.strip()
+        detail = f': {diagnostic}' if diagnostic else ''
         return [f'{member}: exit {returncode} without a test report{detail}'], 0
 
     problems = []
@@ -141,6 +142,8 @@ def run_native_checked(member, hirsel=None):
         return [f'{member}: its test sources declare no @test'], 0
     binary = staged_hirsel() if hirsel is None else Path(hirsel)
     command = [str(binary), 'test', '--all', member, '--json']
+    if member == 'hirsel-cli-args':
+        command += ['--grant', 'Fs']
     result = subprocess.run(command, cwd=WORKSPACE, stdin=subprocess.DEVNULL,
                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     problems, passed = check_report(member, expected, result.stdout, result.returncode, result.stderr)
@@ -174,26 +177,30 @@ def run_compiler(compiler, runtime, member, scratch):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--compiler', type=Path, default=None,
-                        help='Explicit compiler binary for platforms without the native checkout entry.')
+                        help='Use this compiler binary instead of staging a checkout entry.')
     parser.add_argument('--no-stage', action='store_true',
                         help='Require an already-staged development launcher without restaging.')
     parser.add_argument('members', nargs='*', default=list(DEFAULT_MEMBERS))
     args = parser.parse_args(argv)
     problems = []
-    if args.compiler is not None:
+    native = sys.platform == 'linux' and platform.machine() == 'x86_64'
+    if args.compiler is not None and not native:
         runtime = str(Path(os.environ['HIRSEL_CORE_RT_ARCHIVE']).resolve())
         compiler = str(args.compiler.resolve())
         with tempfile.TemporaryDirectory(prefix='compiler-laws-') as scratch:
             for member in args.members:
                 problems += run_compiler(compiler, runtime, member, Path(scratch) / member)
     else:
-        if sys.platform != 'linux' or platform.machine() != 'x86_64':
+        if not native:
             print('compiler_laws: native checkout entry requires Linux x86-64; pass --compiler on other hosts',
                   file=sys.stderr)
             return 2
         from tools.compiler_cycle.cache import staged_hirsel
 
-        hirsel = staged_hirsel() if args.no_stage else ensure_native_entry()
+        if args.compiler is not None:
+            hirsel = args.compiler.resolve()
+        else:
+            hirsel = staged_hirsel() if args.no_stage else ensure_native_entry()
         for member in args.members:
             problems += run_native(member, hirsel=hirsel)
         if not problems and args.members == list(DEFAULT_MEMBERS):

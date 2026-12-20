@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build the operator-remote ledger fixture's two releases as a Buck action.
+"""Build the operator-remote ledger fixture's two releases in an isolated workspace.
 
 `OUT` gets each release's code store (`code-<v>/`) and recipe (`recipes.json`), and
 a compiler store (`cache/`, keyed by `state/`) holding every native object both
@@ -26,29 +26,30 @@ def releases():
 
 def main(driver, out):
     out.mkdir(parents=True, exist_ok=True)
-    scratch = os.environ.get("BUCK_SCRATCH_PATH") or os.environ.get("TMPDIR")
-    with tempfile.TemporaryDirectory(dir=scratch) as work:
+    with tempfile.TemporaryDirectory(dir=out) as work:
         work = Path(work).resolve()
         env = dict(os.environ, XDG_CACHE_HOME=str(out / "cache"), XDG_STATE_HOME=str(out / "state"),
                    XDG_CONFIG_HOME=str(work / "config"), TMPDIR=str(work))
+        env.pop("HIRSEL_CACHE_DIR", None)
         app = work / "ledger"
         app.mkdir()
         shutil.copyfile(FIXTURE / "place.hcfg", app / "hirsel.hcfg")
         texts = releases()
         (app / "main.hirsel").write_text(texts[1])
-        subprocess.run([driver, "lock", app], check=True, cwd=work, env=env)
+        subprocess.run([driver, "lock", app.name], check=True, cwd=work, env=env)
         recipes = {}
         for version, text in texts.items():
             (app / "main.hirsel").write_text(text)
-            store = out / f"code-{version}"
+            store = f"code-{version}"
             recipes[version] = subprocess.run(
-                [driver, "build", app, "--locked", "--backend", "direct", "--emit", "recipe",
+                [driver, "build", app.name, "--locked", "--backend", "direct", "--emit", "recipe",
                  "--code-store", store], check=True, cwd=work, env=env, text=True,
                 stdout=subprocess.PIPE).stdout.strip()
             # Assemble the dedicated executable once to leave its objects in the store.
             subprocess.run([driver, "build", "--recipe", recipes[version], "--code-store", store,
-                            "-o", work / f"ledger-{version}"], check=True, cwd=work, env=env,
+                            "-o", f"ledger-{version}"], check=True, cwd=work, env=env,
                            stdout=subprocess.DEVNULL)
+            (work / store).rename(out / store)
         assert recipes[1] != recipes[2], recipes
     (out / "recipes.json").write_text(json.dumps(recipes))
 

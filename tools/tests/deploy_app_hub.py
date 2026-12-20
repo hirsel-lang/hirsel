@@ -143,8 +143,8 @@ def check_inbox(hirsel, work, env):
     checkout = work / "manager"
     source = sources(checkout, 1)
     archive = work / "manager.hpkg"
-    packed = run_json(hirsel, env, "pack", source, "--offline", "-o", archive, "--json")["result"]
-    result = run_json(hirsel, env, "inspect", archive, "--member", "api", "--offline", "--json")["result"]
+    packed = run_json(hirsel, env, "pack", source, "--offline", "-o", archive, "--json", cwd=work)["result"]
+    result = run_json(hirsel, env, "inspect", archive, "--member", "api", "--offline", "--json", cwd=work)["result"]
     assert result["root"] == packed["root"] and result["declarations"] == packed["declarations"]
     [offer] = result["permissions"]["hub"]
     assert (offer["key"], offer["kind"], offer["recovery"]) == ("accept", "Transact", "Recovered")
@@ -154,7 +154,7 @@ def check_inbox(hirsel, work, env):
     assert original.count("code.identity(code.describe(accept))") == 1
     manager.write_text(original.replace("code.identity(code.describe(accept))", "code.identity(code.describe(remember))"))
     refused = work / "private-attempt.hpkg"
-    response = run_json(hirsel, env, "pack", source, "--offline", "-o", refused, "--json", expected_code=2)
+    response = run_json(hirsel, env, "pack", source, "--offline", "-o", refused, "--json", expected_code=2, cwd=work)
     assert "not registered by the selected Place" in str(response) and not refused.exists(), response
 
 
@@ -189,9 +189,9 @@ def sign_children(hirsel, work, env, info):
         source = sources(checkout, edition)
         archive = work / f"{tag}.hpkg"
         report = run_json(hirsel, env, "pack", source, "--app-name", name, "--key", pem,
-                          "--version", f"1.{edition - 1}.0", "-o", archive, "--json")["result"]
+                          "--version", f"1.{edition - 1}.0", "-o", archive, "--json", cwd=work)["result"]
         inspected = run_json(hirsel, env, "inspect", archive, "--member", "api", "--offline",
-                             "--package-store", work / "recipient", "--json")["result"]
+                             "--package-store", work / "recipient", "--json", cwd=work)["result"]
         assert report["root"] == inspected["root"] and report["declarations"] == inspected["declarations"]
         staged(inspected, inspected)
         releases[tag] = inspected

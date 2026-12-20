@@ -266,6 +266,7 @@ def run_packages_policy(law, law_bytes, make_host) -> None:
     enc_root = host.cli_pass("pack", "lib", "--output", "app/encoder.hpkg", store="fixtures").split()[-1]
     write(host.path("app/hirsel.hcfg"), law("pkgp-file", "gcodec.app.hcfg", enc_root))
     write(host.path("app/main.hirsel"), law("pkgp-file", "gcodec.app.main"))
+    host.cli_pass("lock", "app")
     host.cli_pass("check", "app")
     host.cli_pass("run", "app", "--backend", "direct")
     write(host.path("app/main.hirsel"), law("pkgp-file", "gcodec.app.bad"))

@@ -84,12 +84,12 @@ def client_sources():
     yield "core.target", (ROOT / "core/core/target.hirsel").read_bytes()
     modules = set("""
         app arc arena base64 bits bitset char check clock codec codec_mismatch codec_sink
-        codec_storage codec_walk config crc32 crc64avro cursor data dns edge_claim file flate
+        codec_storage codec_walk crc32 crc64avro cursor data dns edge_claim file flate
         float format hex http http1 http_client http_coding http_connection_fields http_date
         http_diagnostics http_fetch http_multipart http_origin http_range http_request http_writer
         https int io json json.budget json.glyphs json_scan json_schema key_sink list map media_type
         net order path path_pattern pem pool rand result rotate router set sha1 sha256 sse stream
-        stream_watch string task telemetry time trace upgrade uri utf8 websocket x509_build x509_key
+        stream_watch string task telemetry time upgrade uri utf8 websocket x509_build x509_key
         zstd zstd_encode
     """.split())
     standard = [(name, path) for name, path in sources("std") if name in modules]

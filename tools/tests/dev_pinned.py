@@ -86,7 +86,7 @@ def stage(root, hirsel):
     # packages pinned by its installed Runner and Store.
     published = root.parent / "published"
     shutil.copytree(root / "pieces", published)
-    subprocess.run([hirsel, "lock", published], check=True, cwd=published)
+    subprocess.run([hirsel, "lock", "."], check=True, cwd=published)
     pins = re.findall(
         r'\("([^"]+)@(\d+)", LockRow\(\s+kind: Published\(\s+version: "[^"]+",\s+root: "(sha256:[0-9a-f]{64})",',
         (published / "hirsel.lock").read_text(),
@@ -307,11 +307,12 @@ def private_classes(port, work, phase):
 
 def setup(prefix, work):
     hirsel = prefix / "hirsel"
-    root, store = work / "workspace", work / "code"
+    root = work / "workspace"
     stage(root, hirsel)
+    subprocess.run([hirsel, "lock", "."], cwd=root, check=True)
     roots = {
         key: subprocess.check_output(
-            [hirsel, "build", key, "--emit", "recipe", "--backend", "direct", "--code-store", store],
+            [hirsel, "build", key, "--emit", "recipe", "--backend", "direct", "--code-store", "code"],
             cwd=root, text=True,
         ).strip()
         for key in PINS
@@ -325,9 +326,9 @@ def setup(prefix, work):
 
 def exercise(prefix, work, phase):
     hirsel = prefix / "hirsel"
-    root, store = work / "workspace", work / "code"
+    root = work / "workspace"
     roots, fixed = json.loads((work / "inputs.json").read_text())
-    command = [hirsel, "dev", "app.hirsel", "--json", "--backend", "direct", "--no-reload", "--code-store", store, "--port", str(fixed),
+    command = [hirsel, "dev", "app.hirsel", "--json", "--backend", "direct", "--no-reload", "--code-store", "code", "--port", str(fixed),
                "--set", "host.places.image_bytes=536870912", "--set", "host.places.publish.memory_bytes=2147483648"]
     platform = prefix / "libexec/hirsel/platform_main"
     if platform.is_file():
@@ -370,14 +371,14 @@ def exercise(prefix, work, phase):
         manifest.write_text(original)
 
         # A store entry under the approved name still has to hash to that name.
-        altered = work / "altered/recipes"
+        altered = root / "altered/recipes"
         altered.mkdir(parents=True)
         for name, digest in roots.items():
             source = roots["pieces"] if name == "manager" else digest
-            shutil.copyfile(store / "recipes" / source, altered / digest)
-        command[command.index(store)] = altered.parent
+            shutil.copyfile(root / "code/recipes" / source, altered / digest)
+        command[command.index("code")] = "altered"
         refusal(f"Hash({roots['manager']})", *bindings(), "--approve-classes", review["digest"])
-        command[command.index(altered.parent)] = store
+        command[command.index("altered")] = "code"
 
         digest_file.write_text(review["digest"])
         print("review", review, flush=True)
@@ -475,9 +476,9 @@ def exercise(prefix, work, phase):
     if phase == "refusals":
         refusal("names another review", *bindings(), "--approve-classes", "0" * 64)
         refusal("missing attested recipe", "--recipe", "manager=" + roots["manager"])
-        command[command.index(store)] = work / "altered"
+        command[command.index("code")] = "altered"
         refusal(f"Hash({roots['manager']})", *bindings(), "--approve-classes", digest)
-        command[command.index(work / "altered")] = store
+        command[command.index("altered")] = "code"
         # A new approval cannot add a missing binding or conceal excess authority.
         service = root / "checks/hirsel.hcfg"
         spec = service.read_text()
@@ -506,7 +507,7 @@ def exercise(prefix, work, phase):
                         raise AssertionError(dev.wait())
                 finally:
                     if dev.poll() is None:
-                        subprocess.run([hirsel, "dev", "stop", root / "hub"], check=True, cwd=root)
+                        subprocess.run([hirsel, "dev", "stop", "hub"], check=True, cwd=root)
                         dev.communicate()
                     service.write_text(spec)
 
@@ -530,7 +531,7 @@ def exercise(prefix, work, phase):
             private_classes(port, work, phase)
         finally:
             if dev.poll() is None:
-                subprocess.run([hirsel, "dev", "stop", root / "hub"], check=True, cwd=root)
+                subprocess.run([hirsel, "dev", "stop", "hub"], check=True, cwd=root)
                 dev.communicate()
 
 

@@ -24,9 +24,9 @@ pub fn main(tasks: Tasks, f: Foreign[laws.Laws]) -> Result[(), Exit] waits {
 def published(hirsel, work, package, *grants):
     code = work / "code"
     recipe = subprocess.check_output([
-        hirsel, "build", work / package, "--entry", f"hirsel.ai/{package}@1/main/main",
+        hirsel, "build", package, "--entry", f"hirsel.ai/{package}@1/main/main",
         *(arg for grant in grants for arg in ("--grant", grant)),
-        "--backend", "direct", "--code-store", code, "--emit", "recipe",
+        "--backend", "direct", "--code-store", code.name, "--emit", "recipe",
     ], cwd=work, text=True).strip()
     raw = (code / "recipes" / recipe).read_bytes()
     if package == "ffi_laws":
@@ -75,9 +75,9 @@ def main():
             helper.write(contract(hirsel, work))
         name = "store@1/store/compiler_recipe"
         run = subprocess.run([
-            "timeout", "120", hirsel, "test", "--all", store, "--libraries", libraries, "--offline",
+            "timeout", "120", hirsel, "test", "--all", store.relative_to(work), "--libraries", libraries.name, "--offline",
             "--backend", "direct", "--exact", name, "--rerun", "--json",
-        ], text=True, stdout=subprocess.PIPE)
+        ], cwd=work, text=True, stdout=subprocess.PIPE)
         if run.returncode:
             print(run.stdout)
             run.check_returncode()

@@ -58,7 +58,7 @@ def run_checked_bytes(cmd, *, cwd=None, env=None, stdin=None) -> bytes:
 class CaseHost:
     """Minimal isolated host directory and CLI runner matching PackageLaw."""
 
-    def __init__(self, root: Path, compiler: str, runtime: str, contained_flags: list[str],
+    def __init__(self, root: Path, compiler: str, runtime: str | None, contained_flags: list[str],
                  libraries: str, base_env: dict[str, str]):
         self.root = root
         self.compiler = compiler
@@ -76,13 +76,12 @@ class CaseHost:
             extra_env: dict[str, str] | None = None) -> subprocess.CompletedProcess:
         cmd = [self.compiler, *args, "--package-store", str(self.path(store))]
         sub = args[0]
-        if sub in ("check", "test", "run", "build", "inspect"):
-            if "--recipe" not in args and "--libraries" not in args:
-                cmd += ["--libraries", self.libraries]
         if sub == "build":
-            cmd += ["--code-store", str(self.path("code-store"))]
+            cmd += ["--code-store", os.path.relpath(self.path("code-store"), self.path(cwd))]
         if sub in ("run", "test", "build"):
-            cmd += ["--runtime", self.runtime, *self.contained_flags]
+            if self.runtime is not None:
+                cmd += ["--runtime", self.runtime]
+            cmd += self.contained_flags
         env = self.base_env | scratch_xdg(self.path("cache"), self.path("state"))
         if extra_env:
             env |= extra_env
@@ -137,10 +136,12 @@ def run_codec_source(law, make_host) -> None:
         host = make_host(f"codec-seed-{seed}")
         write(host.path("first/hirsel.hcfg"), law("manifest-first"))
         write(host.path("first/main.hirsel"), law("first", seed))
+        host.cli_pass("lock", "first")
         first = host.cli_pass("run", "first", "--backend", "direct", "--grant", "Stdout")
         write(host.path("second/hirsel.hcfg"), law("manifest-second"))
         write(host.path("second/desk.hirsel"), law("desk"))
         write(host.path("second/main.hirsel"), law("second", stdin=first))
+        host.cli_pass("lock", "second")
         second = host.cli_pass("run", "second", "--backend", "direct", "--grant", "Stdout")
         law("check-fingerprints", stdin=first + SEPARATOR + second)
         print(f"codec_source seed {seed}: PASS", flush=True)
@@ -153,6 +154,7 @@ def run_codec_projection(law, make_host) -> None:
     write(host.path("doc/doc.hirsel"), law("doc"))
     write(host.path("app/hirsel.hcfg"), law("manifest-app"))
     write(host.path("app/main.hirsel"), law("app"))
+    host.cli_pass("lock", ".")
     host.cli_pass("run", "app", "--backend", "direct")
     write(host.path("app/main.hirsel"), law("app-bad"))
     bad = host.cli("check", "app")
@@ -334,6 +336,7 @@ def run_class_policy(law, law_bytes, make_host) -> None:
     ]
     write(host.path("app/hirsel.hcfg"), law("cp-file", "policy.app.hcfg"))
     write(host.path("app/main.hirsel"), law_bytes("cp-generate-app", stdin=frame_bytes(*inputs)).decode("utf-8"))
+    host.cli_pass("lock", "app")
     host.cli_pass("run", "app", "--backend", "direct")
     for grant_name in ("Hub", "ChildCall"):
         res = host.cli("run", "app", "--backend", "direct", "--grant", grant_name)
@@ -469,7 +472,7 @@ def run_visibility(law, law_bytes, make_host) -> None:
     # 7. package_visibility_survives_archives_and_authority_cards
     host = make_host("vis-archives-cards")
     setup_visibility(law, host)
-    archive = str(host.path("installed/scope.hpkg"))
+    archive = "installed/scope.hpkg"
     write(host.path("installed/reader.hirsel"), law("vis-file", "reader.first"))
 
     def pack_provider() -> str:
@@ -532,12 +535,12 @@ def main() -> int:
         "packages_core", "packages_policy", "workspace_locks",
     ])
     args = parser.parse_args()
-    if args.runtime is None:
-        parser.error("missing --runtime or HIRSEL_CORE_RT_ARCHIVE")
     if args.tool is None:
         parser.error("missing --tool or HIRSEL_PACKAGE_CODEC_TOOL")
     compiler = str(args.compiler.resolve())
-    runtime = str((args.runtime if args.runtime.is_absolute() else ROOT / args.runtime).resolve())
+    if args.runtime is None and not (Path(compiler).parent / "toolchain/shell").is_file():
+        parser.error("missing --runtime, HIRSEL_CORE_RT_ARCHIVE or installed Direct shell")
+    runtime = str((ROOT / args.runtime).resolve()) if args.runtime is not None else None
     tool_path = (args.tool if args.tool.is_absolute() else ROOT / args.tool).resolve()
     if not tool_path.is_file() or not os.access(tool_path, os.X_OK):
         raise SystemExit(f"package_codec: missing or non-executable tool {tool_path}")

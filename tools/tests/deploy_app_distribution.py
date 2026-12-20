@@ -28,7 +28,7 @@ def check_permissions(hirsel, work, env):
     def pack(output, refusal=None):
         answer = run_json(
             hirsel, env, "pack", checkout / "app.hirsel", "--offline",
-            "-o", output, "--json", expected_code=2 if refusal else 0,
+            "-o", output, "--json", expected_code=2 if refusal else 0, cwd=work,
         )
         if refusal:
             assert refusal in str(answer), (refusal, answer)
@@ -37,11 +37,11 @@ def check_permissions(hirsel, work, env):
         return answer["result"]
 
     first = pack(archive)
-    inspect = run_json(hirsel, env, "inspect", archive, "--offline", "--json")["result"]
+    inspect = run_json(hirsel, env, "inspect", archive, "--offline", "--json", cwd=work)["result"]
     assert first["root"] == inspect["root"]
     assert first["declarations"] == inspect["declarations"]
     entries = inspect["permissions"]
-    assert entries["worker"] == []
+    assert "worker" in entries and entries["worker"] == [], entries
     [offer] = entries["api"]
     assert bytes(offer["identity"]).startswith(b"\x03") and b"double" in bytes(offer["identity"])
     assert offer["key"] == "double" and offer["kind"] == "Compute"
@@ -104,11 +104,11 @@ def check_publication(hirsel, work, env):
     def packed(name, refusal=None):
         target = work / f"{name}.hpkg"
         report = run_json(hirsel, env, "pack", source, "--offline", "-o", target, "--json",
-                          expected_code=2 if refusal else 0)
+                          expected_code=2 if refusal else 0, cwd=work)
         if refusal:
             assert refusal in str(report) and not target.exists(), report
             return None
-        result = run_json(hirsel, env, "inspect", target, "--offline", "--json")["result"]
+        result = run_json(hirsel, env, "inspect", target, "--offline", "--json", cwd=work)["result"]
         [publication] = result["publications"]
         assert publication["hub"] == "worker" and publication["param"] == "items"
         assert publication["member_key"] == "api"
@@ -128,7 +128,7 @@ def check_publication(hirsel, work, env):
     source.write_text(original)
     first, tree, _ = packed("publication")
     staged = run_json(hirsel, env, "inspect", work / "publication.hpkg",
-                      "--member", "api", "--offline", "--json")["result"]["publication_input"]
+                      "--member", "api", "--offline", "--json", cwd=work)["result"]["publication_input"]
     assert (staged["hub"], staged["param"], staged["member"]) == ("worker", "items", "api")
     assert staged["assets"] == {} and staged["asset_generation"] is None
     payload = bytes.fromhex(staged["payload"])
@@ -189,13 +189,13 @@ fn check(_context: runner.PermissionContext, _offer: runner.PermissionOffer, _ar
     manager.write_text(manager.read_text().replace("main(items:", "main(z: places.Places, items:"))
     source.write_text(original.replace(binding("items", 3), binding("items", 3) + binding("z", 7)))
     pair = work / "pair.hpkg"
-    run_json(hirsel, env, "pack", source, "--offline", "-o", pair, "--json")
-    rows = run_json(hirsel, env, "inspect", pair, "--offline", "--json")["result"]["publications"]
+    run_json(hirsel, env, "pack", source, "--offline", "-o", pair, "--json", cwd=work)
+    rows = run_json(hirsel, env, "inspect", pair, "--offline", "--json", cwd=work)["result"]["publications"]
     assert [(r["hub"], r["param"], r["member_key"], r["ceiling"]["count"]) for r in rows] == [
         ("worker", "z", "api", 7), ("worker", "items", "api", 3),
     ]
     assert rows[0]["tree"] == rows[1]["tree"] == tree
-    ambiguous = run_json(hirsel, env, "inspect", pair, "--member", "api", "--offline", "--json", expected_code=2)
+    ambiguous = run_json(hirsel, env, "inspect", pair, "--member", "api", "--offline", "--json", expected_code=2, cwd=work)
     assert "ambiguous publication member" in str(ambiguous)
 
 
@@ -274,8 +274,8 @@ fn check(context: runner.PermissionContext, offer: runner.PermissionOffer, args:
 def check_counter_permissions(hirsel, work, env):
     source = stage_sources(work / "counter", 1, shared_keys=True)
     archive = work / "counter.hpkg"
-    packed = run_json(hirsel, env, "pack", source, "--offline", "-o", archive, "--json")["result"]
-    opened = run_json(hirsel, env, "inspect", archive, "--offline", "--json")["result"]
+    packed = run_json(hirsel, env, "pack", source, "--offline", "-o", archive, "--json", cwd=work)["result"]
+    opened = run_json(hirsel, env, "inspect", archive, "--offline", "--json", cwd=work)["result"]
     assert packed["root"] == opened["root"] and packed["declarations"] == opened["declarations"]
     offers = opened["permissions"]
     compute, bulk, write, original = offers["api"]
@@ -289,7 +289,7 @@ def check_counter_permissions(hirsel, work, env):
     member = source.parent / "api/main.hirsel"
     member.write_text(member.read_text().replace("Some(runner.Recovered)", "Some(runner.Unrecovered)", 1))
     refused = work / "wrong-recovery.hpkg"
-    report = run_json(hirsel, env, "pack", source, "--offline", "-o", refused, "--json", expected_code=2)
+    report = run_json(hirsel, env, "pack", source, "--offline", "-o", refused, "--json", expected_code=2, cwd=work)
     assert "permission contract differs from registration" in str(report) and not refused.exists(), report
 
 
@@ -311,7 +311,7 @@ def stage_release(hirsel, work, env, name, key, version):
         assert len(bytes.fromhex(recipes[member])) == 32
     archive = work / f"release-{version}.hpkg"
     packed = run_json(hirsel, env, "pack", source, "--app-name", name, "--key", key,
-                      "--version", f"1.{version - 1}.0", "-o", archive, "--json")["result"]
+                      "--version", f"1.{version - 1}.0", "-o", archive, "--json", cwd=work)["result"]
     shutil.rmtree(checkout)
     return archive, recipes, packed
 
@@ -590,22 +590,15 @@ def check_lifecycle(hirsel, work, boot, phase):
 
 
 def stage(hirsel, work, env, boot, prepare=None):
-    from deploy_app_registry import enroll
-    with subprocess.Popen([boot.resolve()], stdout=subprocess.PIPE, text=True) as proc:
-        try:
-            info = json.loads(proc.stdout.readline())
-            if prepare:
-                return prepare(hirsel, work, env, info)
-            name, pem = enroll(info, work)
-            (work / "config").chmod(0o700)
-            (work / "config/hirsel").chmod(0o700)
-            env["SSL_CERT_FILE"] = info["ca"]
-            releases = {v: stage_release(hirsel, work, env, name, pem, v) for v in (1, 2)}
-        finally:
-            if proc.poll() is None:
-                assert subprocess.check_output(["ps", "-o", "comm=", "-p", str(proc.pid)]).strip() in (b"sh", b"dash", b"boot")
-                proc.terminate()
-            proc.wait(timeout=10)
+    from deploy_app_registry import enroll, running_registry
+    with running_registry(hirsel, boot) as info:
+        if prepare:
+            return prepare(hirsel, work, env, info)
+        name, pem = enroll(info, work)
+        (work / "config").chmod(0o700)
+        (work / "config/hirsel").chmod(0o700)
+        env["SSL_CERT_FILE"] = info["ca"]
+        releases = {v: stage_release(hirsel, work, env, name, pem, v) for v in (1, 2)}
     print("two signed releases staged, registry stopped", flush=True)
     pem.unlink()
     return {v: (recipes, packed) for v, (_, recipes, packed) in releases.items()}

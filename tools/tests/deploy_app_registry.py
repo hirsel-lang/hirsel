@@ -2,6 +2,7 @@
 
 import argparse
 import base64
+from contextlib import contextmanager
 import hashlib
 import http.client
 import json
@@ -101,7 +102,7 @@ def exercise(hirsel, work, info):
     archive = work / "notes.hpkg"
     cache = work / "packages"
     def run(*args, expected=0):
-        return run_json(hirsel, env, *args, "--package-store", cache, "--json", expected_code=expected)
+        return run_json(hirsel, env, *args, "--package-store", cache, "--json", expected_code=expected, cwd=work)
 
     packed = run("pack", source, "--version", "1.2.0+a", "--app-name", name, "--key", pem, "-o", archive)["result"]
     shutil.rmtree(root)
@@ -137,14 +138,31 @@ def exercise(hirsel, work, info):
     assert first["inclusion"]["index"] == "1" and first["inclusion"]["size"] == "2"
     assert first["mapping"] == second["mapping"] == review["mapping"]
     recipient = work / "empty"
-    inspected = run_json(hirsel, env, "inspect", logged, "--offline", "--package-store", recipient, "--json")["result"]
+    inspected = run_json(hirsel, env, "inspect", logged, "--offline", "--package-store", recipient, "--json", cwd=work)["result"]
     assert inspected["verified_file_prefix"]["inclusion"] == first["inclusion"]["index"]
     assert inspected["root"] == packed["root"] and inspected["declarations"] == packed["declarations"]
     assert "registry inclusion verified" in inspected["provenance"]
-    review_update = run_json(hirsel, env, "update", "--instance", "work", logged, "--offline", "--plan", "--set", "deploy.origin.web=work.example", "--package-store", recipient, "--json")
+    review_update = run_json(hirsel, env, "update", "--instance", "work", logged, "--offline", "--plan", "--set", "deploy.origin.web=work.example", "--package-store", recipient, "--json", cwd=work)
     assert review_update["result"]["distribution"]["action"] == "update"
     assert review_update["result"]["distribution"]["reviewable"] is False
     print("verified publish, replay and inclusion", first["mapping"], first["inclusion"])
+
+
+@contextmanager
+def running_registry(hirsel, boot):
+    # Exercise the same compiler in the registry and its client.
+    env = dict(os.environ, HIRSEL_LAUNCH_COMPILER=str(hirsel))
+    with subprocess.Popen([boot.resolve()], stdout=subprocess.PIPE, text=True, env=env) as proc:
+        try:
+            ready = proc.stdout.readline()
+            if not ready:
+                raise AssertionError("registry boot closed stdout before reporting readiness")
+            yield json.loads(ready)
+        finally:
+            if proc.poll() is None:
+                assert subprocess.check_output(["ps", "-o", "comm=", "-p", str(proc.pid)]).strip() in (b"sh", b"dash", b"boot")
+                proc.terminate()
+            proc.wait(timeout=10)
 
 
 def main():
@@ -153,15 +171,8 @@ def main():
     parser.add_argument("boot", type=Path)
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as work:
-        proc = subprocess.Popen([args.boot.resolve()], stdout=subprocess.PIPE, text=True)
-        try:
-            info = json.loads(proc.stdout.readline())
+        with running_registry(args.hirsel.resolve(), args.boot) as info:
             exercise(args.hirsel.resolve(), Path(work), info)
-        finally:
-            if proc.poll() is None:
-                assert subprocess.check_output(["ps", "-o", "comm=", "-p", str(proc.pid)]).strip() in (b"sh", b"dash", b"boot")
-                proc.terminate()
-            proc.wait(timeout=10)
 
 
 if __name__ == "__main__":

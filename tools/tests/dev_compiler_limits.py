@@ -36,9 +36,10 @@ def setup(prefix, work):
     ])
 }
 ''')
+    subprocess.run([prefix / "hirsel", "lock", "."], cwd=root, check=True)
     recipe = subprocess.check_output(
         [prefix / "hirsel", "build", "checks", "--emit", "recipe", "--backend", "direct",
-         "--code-store", work / "code"], cwd=root, text=True,
+         "--code-store", "code"], cwd=root, text=True,
     ).strip()
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
@@ -57,11 +58,11 @@ def exercise(prefix, work, phase):
     if platform.is_file():
         command.extend(["--platform-host", platform])
     if restart:
-        settings = work / "dev.hcfg"
+        settings = root / "dev.hcfg"
         settings.write_text("""host_v1.DevSession(host: DevHost(registry: Some(DevRegistry(
             check: Some(DevCheck(cpu_seconds: Some(2), wall_ms: Some(3), memory_bytes: Some(335544320)))
         ))))""")
-        command.extend(["--settings", settings])
+        command.extend(["--settings", settings.name])
         expected = "2 3 335544320"
     else:
         command.extend(["--set", "host.registry.check.cpu_seconds=1",
@@ -79,7 +80,7 @@ def exercise(prefix, work, phase):
         print("compiler setting and file overrides refused", flush=True)
         return
     if not direct:
-        command.extend(["--recipe", "checks=" + recipe, "--code-store", work / "code"])
+        command.extend(["--recipe", "checks=" + recipe, "--code-store", "code"])
         if phase == "review":
             review = subprocess.run(command, cwd=root, text=True, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE)
             row = json.loads(review.stdout.splitlines()[0])["payload"]
@@ -118,7 +119,7 @@ def exercise(prefix, work, phase):
                 native(reach, 1, 2 if restart else 1)
         finally:
             if dev.poll() is None:
-                subprocess.run([hirsel, "dev", "stop", root / ("checks" if direct else "hub")], check=True, cwd=root)
+                subprocess.run([hirsel, "dev", "stop", "checks" if direct else "hub"], check=True, cwd=root)
                 dev.communicate()
 
 

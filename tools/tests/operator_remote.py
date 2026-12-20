@@ -18,9 +18,6 @@ from urllib.request import Request, urlopen
 sys.path.insert(0, str(Path("core/tools").resolve()))
 from scratch_xdg import scratch_xdg
 
-# The ledger fixture's releases, built by `//:operator-remote-releases`.
-RELEASES = Path(os.environ["HIRSEL_OPERATOR_RELEASES"])
-
 
 @contextmanager
 def running(args, log, cwd, env):
@@ -36,6 +33,12 @@ def running(args, log, cwd, env):
 
 
 def law(driver, root, fault_runtime=None):
+    if "HIRSEL_OPERATOR_RELEASES" in os.environ:
+        releases = Path(os.environ["HIRSEL_OPERATOR_RELEASES"]).resolve()
+    else:
+        from operator_remote_release import main as build_releases
+        releases = root / "releases"
+        build_releases(driver, releases)
     state = root / "host"
     state.mkdir(mode=0o700)
     app = root / "source"
@@ -47,14 +50,15 @@ def law(driver, root, fault_runtime=None):
             f'pkg_v1.Package(name: "local/{name}", version: "1.0.0", min_hirsel: "0.4.4", '
             'charge: ChargeV1, sources: [], dependencies: [], program: Some(Program()))\n'
         )
-        return ["deploy", directory, "--set", "deploy.trusted=true", "--recipe", recipe,
-                "--code-store", code_store, "--plan", "--json"]
+        return ["deploy", directory.name, "--set", "deploy.trusted=true", "--recipe", recipe,
+                "--code-store", code_store.name, "--plan", "--json"]
     # Start from the compiler store the release build left, so assembling a
     # ledger release at `op decide` links objects that are already compiled.
     for built, scratch in (("cache", "ops-cache"), ("state", "ops")):
-        shutil.copytree(RELEASES / built, root / scratch)
+        shutil.copytree(releases / built, root / scratch)
         subprocess.run(["chmod", "-R", "u+w", root / scratch], check=True)
     local = dict(os.environ, XDG_CONFIG_HOME=str(root / "local"), **scratch_xdg(root / "ops-cache", root / "ops"))
+    local.pop("HIRSEL_CACHE_DIR", None)
     remote = dict(local, XDG_CONFIG_HOME=str(root / "remote"))
     unaffiliated = dict(local, XDG_CONFIG_HOME=str(root / "unaffiliated"))
     def run(env, *args, exit_code=0, input=None, timeout=30, error=None):
@@ -73,11 +77,11 @@ def law(driver, root, fault_runtime=None):
         return run(env, "op", "decide", receipt["operation"]["id"], "--decision", "-",
                    "--wait=25s", "--json", input=doc, exit_code=exit_code)
 
-    run(local, "new", app)
-    run(local, "lock", app)
+    run(local, "new", app.name)
+    run(local, "lock", app.name)
     code_store = root / "code"
-    recipe = run(local, "build", app, "--backend", "direct", "--emit", "recipe",
-                 "--code-store", code_store)
+    recipe = run(local, "build", app.name, "--backend", "direct", "--emit", "recipe",
+                 "--code-store", code_store.name)
     (body,) = list((code_store / "bodies").iterdir())
     cached = state / "code" / body.relative_to(code_store)
     cached.parent.mkdir(parents=True)
@@ -164,7 +168,7 @@ def law(driver, root, fault_runtime=None):
         assert invalid["result"]["class"] == "invalid_input", invalid
         assert invalid["result"]["detail"] == f"admission exchange: Hash({body.name})", invalid
 
-        lifecycle(root, local, remote, run, host, fault_runtime)
+        lifecycle(root, local, remote, run, host, fault_runtime, releases)
         keys = run(local, "host", "operators", "--json")["result"]["keys"]
         fingerprint, = keys
         assert len(fingerprint) == 64 and len(bytes.fromhex(fingerprint)) == 32
@@ -175,7 +179,7 @@ def law(driver, root, fault_runtime=None):
         assert denied["error"]["code"] == "denied", denied
 
 
-def lifecycle(root, local, remote, run, host, fault_runtime):
+def lifecycle(root, local, remote, run, host, fault_runtime, releases):
     name = "ledger"
     app = root / name
     fixture = Path(__file__).resolve().parent / "fixtures/operator-lifecycle"
@@ -184,12 +188,12 @@ def lifecycle(root, local, remote, run, host, fault_runtime):
     shutil.copyfile(fixture / "place.hcfg", manifest)
     source = app / "main.hirsel"
     source.write_text((fixture / "place.hirsel").read_text())
-    run(local, "lock", app)
+    run(local, "lock", app.name)
     if fault_runtime is not None:
         image = root / "local-law-client"
         # `build` links the archive into a standalone executable; `run` starts a development slab.
-        run(local, "build", app, "--backend", "direct", "--runtime", fault_runtime,
-            "--debug-lines", "on", "--output", image, timeout=300)
+        run(local, "build", app.name, "--backend", "direct", "--runtime", fault_runtime,
+            "--debug-lines", "on", "--output", image.name, timeout=300)
         assert has_fault_hooks(image), "local --runtime did not select the law archive"
     with socket.socket() as reservation:
         reservation.bind(("127.0.0.1", 0))
@@ -199,11 +203,11 @@ def lifecycle(root, local, remote, run, host, fault_runtime):
         "--set", "deploy.trusted=true",
         "--set", f"deploy.listen={address}",
     ]
-    recipes = {int(v): recipe for v, recipe in json.loads((RELEASES / "recipes.json").read_text()).items()}
+    recipes = {int(v): recipe for v, recipe in json.loads((releases / "recipes.json").read_text()).items()}
     stores = {}
     for version in recipes:
         stores[version] = root / f"ledger-code-{version}"
-        shutil.copytree(RELEASES / f"code-{version}", stores[version])
+        shutil.copytree(releases / f"code-{version}", stores[version])
     trace = []
     store_id = None
     # An activation is the Store version an install commits at (`v = head + 1`), so writes
@@ -284,7 +288,7 @@ def lifecycle(root, local, remote, run, host, fault_runtime):
         return args, reply, saved
 
     def deploy(version):
-        return ["deploy", app, "--recipe", recipes[version], "--code-store", stores[version],
+        return ["deploy", app.name, "--recipe", recipes[version], "--code-store", stores[version].name,
                 *bindings]
 
     def apply(op, planned, *, lost=False, stale=False):
@@ -380,7 +384,7 @@ def lifecycle(root, local, remote, run, host, fault_runtime):
     model.mkdir()
     for filename in ("hirsel.hcfg", "main.hirsel"):
         shutil.copyfile(fixture / filename, model / filename)
-    run(local, "run", model, "--backend", "direct", input=json.dumps(trace), timeout=120)
+    run(local, "run", model.name, "--backend", "direct", input=json.dumps(trace), timeout=120)
     print(f"operator lifecycle: {len(trace)} checked observations", flush=True)
 
 

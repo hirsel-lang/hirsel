@@ -196,10 +196,10 @@ class AppCliAndRejectionTests(unittest.TestCase):
             if option not in help_text:
                 raise AssertionError(f"{command} help is missing {option}")
 
-    def _run(self, *args: str, cwd: Path | None = None) -> subprocess.CompletedProcess[str]:
+    def _run(self, command: str, workspace: Path, *args: str) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
-            [str(self.hirsel), *args],
-            cwd=cwd,
+            [str(self.hirsel), command, workspace.name, *args],
+            cwd=workspace.parent,
             capture_output=True,
             text=True,
             timeout=60,
@@ -213,18 +213,18 @@ class AppCliAndRejectionTests(unittest.TestCase):
             helper = fx.stage_notes_workspace(base / "notes-helper", variant="helper_extraction")
             render = fx.stage_render_workspace(base / "render")
 
-            res_base = self._run("inspect", str(baseline), "--member", "editor", "--json")
-            self.assertEqual(res_base.returncode, 0, res_base.stderr)
+            res_base = self._run("inspect", baseline, "--member", "editor", "--json")
+            self.assertEqual(res_base.returncode, 0, res_base.stdout + res_base.stderr)
             plan_base = json.loads(res_base.stdout)["result"]
 
             for label, ws in (("reordered_grouped", reordered), ("helper_extraction", helper)):
-                res = self._run("inspect", str(ws), "--member", "editor", "--json")
-                self.assertEqual(res.returncode, 0, f"{label}: {res.stderr}")
+                res = self._run("inspect", ws, "--member", "editor", "--json")
+                self.assertEqual(res.returncode, 0, f"{label}: {res.stdout}{res.stderr}")
                 plan = json.loads(res.stdout)["result"]
                 self.assertEqual(plan["desired_state_digest"], plan_base["desired_state_digest"], label)
 
-            res_render = self._run("inspect", str(render), "--json")
-            self.assertEqual(res_render.returncode, 0, res_render.stderr)
+            res_render = self._run("inspect", render, "--json")
+            self.assertEqual(res_render.returncode, 0, res_render.stdout + res_render.stderr)
 
     def test_inspect_rejects_invalid_notes_mutations(self):
         negative_variants = (
@@ -241,13 +241,13 @@ class AppCliAndRejectionTests(unittest.TestCase):
             base = Path(tmp)
             for variant in negative_variants:
                 ws = fx.stage_notes_workspace(base / variant, variant=variant)
-                res = self._run("inspect", str(ws), "--json")
+                res = self._run("inspect", ws, "--json")
                 self.assertNotEqual(res.returncode, 0, f"expected refusal for {variant}, got stdout={res.stdout!r}")
 
     def test_deploy_offline_rejects_local_only_render_app(self):
         with tempfile.TemporaryDirectory() as tmp:
             render = fx.stage_render_workspace(Path(tmp) / "render")
-            res = self._run("deploy", str(render), "--plan", "--offline", "--json")
+            res = self._run("deploy", render, "--plan", "--offline", "--json")
             self.assertNotEqual(res.returncode, 0, f"expected empty-hosted refusal: {res.stdout!r}")
 
     def test_app_build_refuses_remote_instead_of_building_its_bare_package(self):

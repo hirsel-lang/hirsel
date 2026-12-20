@@ -48,7 +48,7 @@ def syncs(args, witness, log, **extra):
     """Run the traced process tree and require a complete kernel observation."""
     pidfile = log.with_suffix(".pid")
     pidfile.unlink(missing_ok=True)
-    run = subprocess.run([witness, log, pidfile, *args], capture_output=True,
+    run = subprocess.run([witness, log, pidfile, *args], cwd=witness.parent, capture_output=True,
                          text=True, env=dict(os.environ, **extra), check=False)
     return run, read_syncs(log, run.stderr)
 
@@ -126,24 +126,24 @@ class StoreNoSync(unittest.TestCase):
                 stores = (store, xdg / "hirsel/store")
                 allowed = (*stores, *map(store_lock, stores), metrics, cache)
                 before = tree(root, allowed)
-                checked = cli("check", source, "--libraries", ROOT / "core",
-                              "--core-product", cache, "--store", store,
-                              "--metrics", metrics)
+                checked = cli("check", source.name, "--libraries", ROOT / "core",
+                              "--core-product", cache, "--store", store.name,
+                              "--metrics", metrics.name)
                 self.assertEqual(checked.returncode, 0, checked.stdout + checked.stderr)
                 self.assertTrue(store.is_dir() and metrics.is_file())
                 self.assertEqual(changed_paths(before, tree(root, allowed)), set())
 
             with self.subTest(command="fmt --check"):
                 before = tree(root)
-                checked = cli("fmt", "--check", source)
+                checked = cli("fmt", "--check", source.name)
                 self.assertEqual((checked.returncode, checked.stderr), (1, ""))
                 self.assertEqual(changed_paths(before, tree(root)), set())
 
             with self.subTest(command="fmt"):
                 before = tree(root)
-                formatted = cli("fmt", source)
+                formatted = cli("fmt", source.name)
                 self.assertEqual((formatted.returncode, formatted.stderr), (0, ""))
-                reported = [Path(line) for line in formatted.stdout.splitlines()]
+                reported = [work / line for line in formatted.stdout.splitlines()]
                 self.assertEqual(reported, [dirty])
                 self.assertEqual(changed_paths(before, tree(root)), set(reported))
                 self.assertEqual(dirty.read_text(), "fn helper() {}\n")
@@ -152,7 +152,6 @@ class StoreNoSync(unittest.TestCase):
         cc = (Path(os.environ["LLVM_SYS_231_PREFIX"]) / "bin/clang").resolve()
         archive = (Path(os.environ["HIRSEL_CORE_RT_DEFAULT_ARCHIVES"]).resolve()
                    / "x86_64-unknown-linux-gnu/libhirsel_core_rt.a")
-        recording = Path(os.environ["HIRSEL_CORE_RT_RECORD_ARCHIVE"]).resolve()
         with tempfile.TemporaryDirectory(prefix="hirsel-offline-") as scratch:
             root = Path(scratch).resolve()
             work = root / "work"
@@ -179,21 +178,21 @@ class StoreNoSync(unittest.TestCase):
                 (app / "main.hirsel").write_text(
                     "pub fn main() -> Result[(), Exit] { Error(Exit(status: 7)) }\n"
                 )
-                code = root / "code"
-                published = cli("build", app, "--emit", "recipe", "--libraries", ROOT / "core", "--backend", "direct",
-                                "--store", root / "publish-store", "--code-store", code)
+                published = cli("build", app.name, "--emit", "recipe", "--backend", "direct",
+                                "--store", "publish-store", "--code-store", "code")
                 self.assertEqual(published.returncode, 0, published.stdout + published.stderr)
                 recipe = published.stdout.strip()
                 self.assertRegex(recipe, r"\A[0-9a-f]{64}\Z")
                 app.rename(root / "moved")
-                binary = root / "recipe-program"
-                built = cli("build", "--recipe", recipe, "--code-store", code, "--cc", recipe_linker,
-                            "--runtime", archive, "--store", root / "build-store", "-o", binary)
+                binary = work / "recipe-program"
+                built = cli("build", "--recipe", recipe, "--code-store", "code", "--cc", recipe_linker,
+                            "--runtime", archive, "--store", "build-store", "-o", binary.name)
                 self.assertEqual(built.returncode, 0, built.stdout + built.stderr)
                 ran = subprocess.run([binary], cwd=work, capture_output=True, text=True)
                 self.assertEqual((ran.returncode, ran.stdout, ran.stderr), (7, "", ""))
 
             with self.subTest(command="replay"):
+                recording = Path(os.environ["HIRSEL_CORE_RT_RECORD_ARCHIVE"]).resolve()
                 self.assert_offline_replay(root, cc, recording, cli)
 
     def assert_offline_replay(self, root, cc, recording, cli):
@@ -402,7 +401,7 @@ assert syscall(74, second) == -1 and ctypes.get_errno() == errno.EBADF
             (source / "main.hirsel").write_text(
                 "pub fn main() -> Result[(), Exit] { Error(Exit(status:7)) }\n"
             )
-            check = [self.compiler, "check", source, "--store", scratch / "check-store"]
+            check = [self.compiler, "check", source.name, "--store", "check-store"]
             for request in ("cold", "warm"):
                 run, calls = syncs(check, witness, scratch / "check.log", **user)
                 self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
@@ -414,13 +413,13 @@ assert syscall(74, second) == -1 and ctypes.get_errno() == errno.EBADF
             build_inputs = [
                 self.compiler,
                 "build",
-                source,
+                source.name,
                 "--entry",
                 "local/app@1/main/main",
                 "--backend",
                 "direct",
                 "--store",
-                store,
+                store.name,
             ]
             build = [
                 *build_inputs,
@@ -429,7 +428,7 @@ assert syscall(74, second) == -1 and ctypes.get_errno() == errno.EBADF
                 "--cc",
                 cc,
                 "-o",
-                binary,
+                binary.name,
                 "--json",
             ]
             run, calls = syncs(build, witness, scratch / "build.log", **user)
@@ -443,18 +442,18 @@ assert syscall(74, second) == -1 and ctypes.get_errno() == errno.EBADF
             self.assertEqual(subprocess.run([binary], check=False).returncode, 7)
 
             published = subprocess.run(
-                [*build_inputs, "--emit", "recipe", "--code-store", code],
-                capture_output=True, text=True, check=False, env=dict(os.environ, **user),
+                [*build_inputs, "--emit", "recipe", "--code-store", code.name],
+                cwd=scratch, capture_output=True, text=True, check=False, env=dict(os.environ, **user),
             )
             self.assertEqual(published.returncode, 0, published.stdout + published.stderr)
             self.assertEqual(published.stdout.strip(), recipe)
 
             replayed = scratch / "recipe-program"
             run = subprocess.run(
-                [self.compiler, "build", "--recipe", recipe, "--code-store", code,
-                 "--cc", cc, "--runtime", archive, "--store", scratch / "recipe-store",
-                 "-o", replayed],
-                capture_output=True, text=True, check=False, env=dict(os.environ, **user),
+                [self.compiler, "build", "--recipe", recipe, "--code-store", code.name,
+                 "--cc", cc, "--runtime", archive, "--store", "recipe-store",
+                 "-o", replayed.name],
+                cwd=scratch, capture_output=True, text=True, check=False, env=dict(os.environ, **user),
             )
             self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
             self.assertEqual(subprocess.run([replayed], check=False).returncode, 7)
