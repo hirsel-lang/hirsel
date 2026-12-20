@@ -415,10 +415,10 @@ fn elf_segment(
     list.put_word_le(mut out, 4096u64)
 }
 
-// Wrap a linked x86-64 code image in a static Linux ELF64 executable matching
+// Wrap a linked code image in a static Linux ELF64 executable matching
 // `hcompiler.native.elf`'s segment layout (`BASE = 4194304`, `HEADER = 232`,
 // `STATE = 4190208`, entry `BASE + HEADER`).
-fn emit_elf64(code_image: Bytes) -> Result[Bytes, DedicatedError] {
+fn emit_elf64(code_image: Bytes, machine: u16) -> Result[Bytes, DedicatedError] {
     let size = hcompiler.native.HEADER + list.len(code_image)
     if size > hcompiler.layout.LIMIT {
         return Error(ImageLimitExceeded(size))
@@ -426,9 +426,9 @@ fn emit_elf64(code_image: Bytes) -> Result[Bytes, DedicatedError] {
     let mut out: Bytes = list.with_capacity(size)
     let ident: List[u8] = [0x7Fu8, 0x45, 0x4C, 0x46, 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0]
     list.append(mut out, ident)
-    // e_type = ET_EXEC (2), e_machine = EM_X86_64 (0x3E), e_version = 1
+
     list.put_word_le(mut out, 2u16)
-    list.put_word_le(mut out, 0x3Eu16)
+    list.put_word_le(mut out, machine)
     list.put_word_le(mut out, 1u32)
     // e_entry, e_phoff, e_shoff, e_flags
     list.put_word_le(mut out, hcompiler.native.BASE + hcompiler.native.HEADER)
@@ -499,6 +499,17 @@ fn link_image(
     if options.target != "x86_64-unknown-linux-gnu" {
         return Error(UnsupportedTarget(string.from(options.target)))
     }
+    link_program(root, recipe, objects, options.entry_mode, limits, hcompiler.member.X86_64Linux)
+}
+
+fn link_program(
+    root: Inline[u8, 32],
+    recipe: admission.publication.Recipe,
+    objects: RecipeObjects,
+    mode: EntryMode,
+    limits: admission.publication.Limits,
+    target: hcompiler.member.Target,
+) -> Result[(u32, u64, u64, Bytes), DedicatedError] {
     if !list.is_empty(recipe.foreign_modules) || !list.is_empty(recipe.archives) {
         return Error(UnsupportedConstruct(
             "foreign modules and archives require the foreign linker",
@@ -515,7 +526,7 @@ fn link_image(
         ))
     }
     let serve_idx = find_serve_export(recipe)?
-    let entry_address = match options.entry_mode {
+    let entry_address = match mode {
         Publication(_) => return Error(RuntimeRequired),
         Serve => recipe.exports[serve_idx].target.address,
         PackedInstall => match view recipe.exports[serve_idx].role {
@@ -694,32 +705,36 @@ fn link_image(
                 }
             }
             let remapped = remap_calls(take translated, local_to_global, label)?
-            let plan = match hcompiler.direct.select(remapped) {
-                Ok(take p) => take p,
-                Error(
-                    e,
-                ) => return Error(DirectSelectFailed(
-                    function: take label,
-                    message: hcompiler.direct_error.select_error_text(
+            let encoded = if hcompiler.member.is_arm64(target) {
+                arm_function(remapped, gid, target, label)?
+            } else {
+                let plan = match hcompiler.direct.select(remapped) {
+                    Ok(take p) => take p,
+                    Error(
                         e,
-                        hcompiler.ir.names(remapped),
-                    ),
-                )),
-            }
-            if let Error(f) = hcompiler.direct_check.plan(remapped, plan) {
-                return Error(DirectCheckFailed(
-                    function: take label,
-                    message: hcompiler.direct_error.check_fault_text(f),
-                ))
-            }
-            let encoded = match hcompiler.x86_64.encode(plan, gid, 0) {
-                Ok(take m) => take m,
-                Error(
-                    f,
-                ) => return Error(EncodeFailed(
-                    function: take label,
-                    message: hcompiler.direct_error.x86_encode_text(f),
-                )),
+                    ) => return Error(DirectSelectFailed(
+                        function: take label,
+                        message: hcompiler.direct_error.select_error_text(
+                            e,
+                            hcompiler.ir.names(remapped),
+                        ),
+                    )),
+                }
+                if let Error(f) = hcompiler.direct_check.plan(remapped, plan) {
+                    return Error(DirectCheckFailed(
+                        function: take label,
+                        message: hcompiler.direct_error.check_fault_text(f),
+                    ))
+                }
+                match hcompiler.x86_64.encode(plan, gid, 0) {
+                    Ok(take m) => take m,
+                    Error(
+                        f,
+                    ) => return Error(EncodeFailed(
+                        function: take label,
+                        message: hcompiler.direct_error.x86_encode_text(f),
+                    )),
+                }
             }
             for r_idx in 0u64 .. list.len(encoded.refs) {
                 match encoded.refs[r_idx].target {
@@ -734,6 +749,10 @@ fn link_image(
             list.push(mut ir_bodies, take remapped)
             list.push(mut compiled, take encoded)
         }
+    }
+    if hcompiler.member.is_arm64(target) {
+        let (size, take image) = arm_image(take compiled, entry_fn_id, target, recipe.launch)?
+        return Ok((entry_fn_id, next_fn_id, size, take image))
     }
     // Independently verify all decoded instruction boundaries and call references.
     match hcompiler.direct_check.object_references(ir_bodies, compiled) {
@@ -769,7 +788,7 @@ fn link_image(
         Error(fault) => return Error(LinkFailed(hcompiler.direct_error.link_fault_text(fault))),
     }
     let code_bytes = list.len(linked.image)
-    let elf = emit_elf64(linked.image)?
+    let elf = emit_elf64(linked.image, 0x3E)?
     Ok((entry_fn_id, next_fn_id, code_bytes, take elf))
 }
 
@@ -848,7 +867,7 @@ fn runtime_object(
         }
     }
     let closure = place_project.bind_closure(c, bodies, len, mut d)
-        ?=> |f| AdmissionFailed(cli.fault_text(f))
+        ?=> |f| AdmissionFailed(admit_serving.fault_text(f))
     let main = view r.exports[find_serve_export(r)?]
     let publication = if let Publication(_) = view options.entry_mode {
         true
