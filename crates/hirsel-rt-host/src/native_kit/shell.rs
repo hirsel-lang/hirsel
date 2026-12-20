@@ -124,7 +124,7 @@ fn put_u64(out: &mut Vec<u8>, value: u64) {
 }
 
 fn put_len(out: &mut Vec<u8>, len: usize) {
-    put_u64(out, u64::try_from(len).expect("a length fits a u64"));
+    put_u64(out, len as u64);
 }
 
 fn put_symbols(out: &mut Vec<u8>, symbols: &BTreeSet<String>) {

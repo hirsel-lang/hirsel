@@ -279,13 +279,10 @@ pub fn admit(
         }
         None => Vec::new(),
     };
-    if let Some(pair) = inventory.launch.as_ref().and_then(|l| l.pair.as_ref()) {
-        let slots = &inventory
-            .launch
-            .as_ref()
-            .expect("pair has launch")
-            .grants
-            .slots;
+    if let Some(launch) = &inventory.launch
+        && let Some(pair) = &launch.pair
+    {
+        let slots = &launch.grants.slots;
         let agrees = pair.thunk.len() == slots.len()
             && pair
                 .thunk

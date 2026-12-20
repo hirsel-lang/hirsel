@@ -255,7 +255,9 @@ impl SharedReceives for Sets {
         }
         self.ready.drain(&mut self.work);
         for ordinal in self.work.drain(..) {
-            let set = self.live.get_mut(&ordinal).unwrap();
+            let Some(set) = self.live.get_mut(&ordinal) else {
+                continue;
+            };
             set.settle_served();
             // SAFETY: the run pins its files; the set's sender pins the channel.
             unsafe {

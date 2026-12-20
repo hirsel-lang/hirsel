@@ -33,11 +33,11 @@ pub struct Selection<'a> {
 }
 
 impl Admitted {
-    fn export_address(&self, key: &str) -> u64 {
+    fn export_address(&self, key: &str) -> Result<u64, SelectError> {
         self.addresses
             .binary_search_by(|(k, _)| k.as_str().cmp(key))
             .map(|i| self.addresses[i].1)
-            .expect("admitted export has an address")
+            .map_err(|_| SelectError::NotInImage(key.to_owned()))
     }
 
     /// Select the Host export `key`. The primary acquires every launch slot,
@@ -73,7 +73,7 @@ impl Admitted {
         };
         let address = match self.thunk {
             Some(thunk) if primary => thunk,
-            _ => self.export_address(key),
+            _ => self.export_address(key)?,
         };
         Ok(Selection {
             key: &export.key,
@@ -95,7 +95,7 @@ impl Admitted {
         }
         Ok(Selection {
             key: &export.key,
-            address: self.export_address(key),
+            address: self.export_address(key)?,
             slots: Vec::new(),
         })
     }

@@ -448,12 +448,10 @@ pub(crate) unsafe fn step(row: &mut Request, token: u64, first: bool) -> Step {
                 .lane
                 .submit(row.operation, token, input, source, call)
                 .err()
-        } else {
-            let pending = call
-                .pending
-                .as_ref()
-                .expect("resuming an issued Compiler call");
+        } else if let Some(pending) = &call.pending {
             lock(&pending.state).1.take()
+        } else {
+            Some((9, b"compiler call was not issued".to_vec()))
         }
     } else {
         Some((9, b"compiler worker was not designated".to_vec()))

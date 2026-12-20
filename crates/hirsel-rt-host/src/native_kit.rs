@@ -446,21 +446,14 @@ impl Kit {
     pub fn inventory_digest(&self) -> Digest {
         let mut out = OPERATION_ABI_VERSION.to_le_bytes().to_vec();
         out.push(batch::target_tag(self.target));
-        out.extend(
-            u32::try_from(self.approved.len())
-                .expect("closed roles")
-                .to_le_bytes(),
-        );
+        // Roles, grants and kit inputs are closed sets with distinct one-byte tags.
+        out.extend((self.approved.len() as u32).to_le_bytes());
         for (role, grants) in &self.approved {
             out.push(role.tag());
-            out.push(u8::try_from(grants.0.len()).expect("closed grants"));
+            out.push(grants.0.len() as u8);
             out.extend(grants.iter().map(Grant::tag));
         }
-        out.extend(
-            u32::try_from(self.inputs.len())
-                .expect("closed inputs")
-                .to_le_bytes(),
-        );
+        out.extend((self.inputs.len() as u32).to_le_bytes());
         for (input, digest) in &self.inputs {
             out.push(input.tag());
             out.extend(digest);
@@ -473,9 +466,8 @@ impl Kit {
 pub fn operation_table(operations: &[Operation]) -> Vec<u8> {
     let tags: BTreeSet<u8> = operations.iter().map(|op| op.tag()).collect();
     let mut out = OPERATION_ABI_VERSION.to_le_bytes().to_vec();
-    out.push(
-        u8::try_from(tags.len()).expect("the closed operation table has fewer than 256 operations"),
-    );
+    // Operation tags are nonzero, so there are at most 255 distinct tags.
+    out.push(tags.len() as u8);
     out.extend(tags);
     out
 }

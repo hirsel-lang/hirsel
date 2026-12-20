@@ -435,6 +435,10 @@ impl Pump {
 
     pub(super) fn join(self) {
         for thread in self.threads {
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "join every pump even if one panicked so all charges retire before the run"
+            )]
             let _ = thread.join();
         }
     }

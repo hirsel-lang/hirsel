@@ -38,11 +38,8 @@ pub struct BatchRequest {
 }
 
 fn put_len(out: &mut Vec<u8>, len: usize) {
-    out.extend(
-        u32::try_from(len)
-            .expect("a batch section fits a u32 length")
-            .to_le_bytes(),
-    );
+    assert!(len <= u32::MAX as usize, "batch section exceeds u32 length");
+    out.extend((len as u32).to_le_bytes());
 }
 
 impl BatchRequest {
@@ -135,16 +132,13 @@ struct Reader<'a>(&'a [u8]);
 
 impl<'a> Reader<'a> {
     fn take(&mut self, len: usize) -> Result<&'a [u8], BatchRefusal> {
-        if len > self.0.len() {
-            return Err(BatchRefusal::Truncated);
-        }
-        let (head, rest) = self.0.split_at(len);
-        self.0 = rest;
-        Ok(head)
+        self.0.split_off(..len).ok_or(BatchRefusal::Truncated)
     }
 
     fn array<const N: usize>(&mut self) -> Result<[u8; N], BatchRefusal> {
-        Ok(self.take(N)?.try_into().expect("take returned N bytes"))
+        self.take(N)?
+            .try_into()
+            .map_err(|_| BatchRefusal::Truncated)
     }
 
     fn u8(&mut self) -> Result<u8, BatchRefusal> {
@@ -219,7 +213,7 @@ pub fn decode_reply(request: &BatchRequest, bytes: &[u8]) -> Result<BatchReply, 
     Ok(BatchReply {
         items: slots
             .into_iter()
-            .map(|slot| slot.expect("arity and duplicate checks answer every index once"))
-            .collect(),
+            .collect::<Option<_>>()
+            .ok_or(BatchRefusal::Arity { items, answered })?,
     })
 }

@@ -180,19 +180,22 @@ impl<'a> Reader<'a> {
             .ok_or(ShellImageRefusal::Truncated(what))
     }
 
+    fn header<const N: usize>(&self, at: u64) -> Result<[u8; N], ShellImageRefusal> {
+        self.bytes(at, N as u64, "header")?
+            .try_into()
+            .map_err(|_| ShellImageRefusal::Truncated("header"))
+    }
+
     fn u16(&self, at: u64) -> Result<u16, ShellImageRefusal> {
-        let b = self.bytes(at, 2, "header")?;
-        Ok(u16::from_le_bytes([b[0], b[1]]))
+        self.header(at).map(u16::from_le_bytes)
     }
 
     fn u32(&self, at: u64) -> Result<u32, ShellImageRefusal> {
-        let b = self.bytes(at, 4, "header")?;
-        Ok(u32::from_le_bytes(b.try_into().expect("four bytes")))
+        self.header(at).map(u32::from_le_bytes)
     }
 
     fn u64(&self, at: u64) -> Result<u64, ShellImageRefusal> {
-        let b = self.bytes(at, 8, "header")?;
-        Ok(u64::from_le_bytes(b.try_into().expect("eight bytes")))
+        self.header(at).map(u64::from_le_bytes)
     }
 }
 
@@ -537,7 +540,7 @@ pub fn read_shell_image(target: Target, bytes: &[u8]) -> Result<ShellImage, Shel
         (Some(table), None) => *table,
         _ => return Err(ShellImageRefusal::Missing("export table")),
     };
-    if table.size != 8 * u64::try_from(exports.len()).expect("short") {
+    if (exports.len() as u64).checked_mul(8) != Some(table.size) {
         return Err(ShellImageRefusal::Names);
     }
     let protected = ByteRange {
@@ -663,7 +666,7 @@ pub fn read_shell_image(target: Target, bytes: &[u8]) -> Result<ShellImage, Shel
     {
         return Err(ShellImageRefusal::Relro);
     }
-    let file_extent = u64::try_from(bytes.len()).expect("an image fits a u64");
+    let file_extent = bytes.len() as u64;
     let start = occupied
         .iter()
         .filter_map(|range| range.end())
@@ -866,7 +869,7 @@ pub fn read_shell_image(target: Target, bytes: &[u8]) -> Result<ShellImage, Shel
             }
             if write.overlaps(functions) {
                 let diff = place.saturating_sub(table.address);
-                let slot = usize::try_from(diff / 8).expect("small");
+                let slot = usize::try_from(diff / 8).map_err(|_| bad_dynamic.clone())?;
                 if is_plt
                     || place < table.address
                     || diff % 8 != 0

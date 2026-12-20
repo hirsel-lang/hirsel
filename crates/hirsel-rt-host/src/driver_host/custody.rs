@@ -81,7 +81,7 @@ impl Admitted {
             .inputs
             .iter()
             .find(|i| &i.decl.key == key && i.ty == slot.ty)
-            .expect("admission classified this slot");
+            .ok_or(CustodyError::Grant)?;
         Ok(ProviderGrant {
             release: self.release,
             input: input.clone(),
@@ -170,6 +170,17 @@ struct State {
 }
 
 impl State {
+    #[expect(
+        clippy::expect_used,
+        reason = "activate cannot replace a generation while Live or InFlight holds it"
+    )]
+    fn guarded(&mut self, owner: ExecutionId) -> &mut Execution {
+        self.executions
+            .get_mut(&owner.execution)
+            .filter(|e| e.generation == owner.generation)
+            .expect("guard pins its generation")
+    }
+
     fn live(&self, caller: ExecutionId) -> Result<&Execution, CustodyError> {
         match self.executions.get(&caller.execution) {
             Some(e) if e.phase == Phase::Live && e.generation == caller.generation => Ok(e),
@@ -199,16 +210,15 @@ impl State {
     }
 
     fn issue(&mut self, designation: Designation) -> Result<u64, CustodyError> {
-        let owner = designation.owner.execution;
+        let owner = self
+            .executions
+            .get_mut(&designation.owner.execution)
+            .ok_or(CustodyError::Retired)?;
         let handle = self
             .slots
             .issue(designation)
             .map_err(CustodyError::Handle)?;
-        self.executions
-            .get_mut(&owner)
-            .expect("issuer is live")
-            .issued
-            .push(handle);
+        owner.issued.push(handle);
         Ok(handle.abi_word())
     }
 }
@@ -296,7 +306,7 @@ impl ProviderTable {
             state
                 .executions
                 .get_mut(&caller.execution)
-                .expect("checked caller is live")
+                .ok_or(CustodyError::Retired)?
                 .in_flight += 1;
             designation
         };
@@ -326,11 +336,8 @@ impl ProviderTable {
 
     fn teardown(&self, owner: ExecutionId) {
         let mut state = self.lock();
-        let execution = state
-            .executions
-            .get_mut(&owner.execution)
-            .filter(|e| e.phase == Phase::Live && e.generation == owner.generation)
-            .expect("only Live tears down, once");
+        let execution = state.guarded(owner);
+        assert!(execution.phase == Phase::Live, "only Live tears down, once");
         execution.phase = Phase::Ending;
         while state.executions[&owner.execution].in_flight > 0 {
             state = self
@@ -338,14 +345,13 @@ impl ProviderTable {
                 .wait(state)
                 .unwrap_or_else(PoisonError::into_inner);
         }
-        let state = &mut *state;
-        let execution = state
-            .executions
-            .get_mut(&owner.execution)
-            .expect("torn-down execution stays recorded");
+        let execution = state.guarded(owner);
         execution.phase = Phase::Ended;
-        for handle in execution.issued.drain(..) {
-            // Supplied and attenuated slots alike belong to this generation alone.
+        for handle in std::mem::take(&mut execution.issued) {
+            #[expect(
+                clippy::expect_used,
+                reason = "only teardown retires each issued slot once"
+            )]
             state
                 .slots
                 .retire(handle)
@@ -363,10 +369,7 @@ struct InFlight<'a> {
 impl Drop for InFlight<'_> {
     fn drop(&mut self) {
         let mut state = self.table.lock();
-        let execution = state
-            .executions
-            .get_mut(&self.owner.execution)
-            .expect("a counted use keeps its execution recorded");
+        let execution = state.guarded(self.owner);
         execution.in_flight -= 1;
         if execution.in_flight == 0 && execution.phase == Phase::Ending {
             self.table.returned.notify_all();
