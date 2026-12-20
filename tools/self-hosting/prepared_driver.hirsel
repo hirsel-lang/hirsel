@@ -22,11 +22,13 @@ type CasePlan {
 }
 
 pub fn launch_identity(launcher: Launcher, opts: driver.TestOptions, timeout: Option[u64]) -> String {
-    let pins: List[(String, String)] = [
+    let mut pins: List[(String, String)] = [
         ("driver", hex_lower(launcher.compiler)), ("std@1", hex_lower(standard_pin())),
         ("shell", hex_lower(shell_pin())), ("tasks-shell", hex_lower(tasks_shell_pin())),
         ("descriptor", hex_lower(descriptor_pin())),
     ]
+    if let Some(n) = opts.inputs.root_limit { list.push(mut pins, ("tests.root_limit", "\(n)")) }
+    if opts.inputs.laws { list.push(mut pins, ("laws", "witnesses")) }
     evaluator.remote_test_client_plan.launch_identity(evaluator.remote_test_client_plan.LaunchInputs(
         pins: take pins, target: clone(opts.target), release: opts.release, engine: clone(opts.engine),
         runs: opts.runs, grants: clone(opts.grants), budget: evaluator.remote_test_client_plan.Native(timeout_secs: timeout)))
@@ -70,16 +72,99 @@ pub fn previous_failures(
     Ok(take selected)
 }
 
+// An absolute operand can name a directory outside Dir=., but only the
+// workspace capability may create or update a request store.
+fn discovery_store(
+    launcher: Launcher, path: String, write: bool,
+) -> Result[Option[(self_host.BuildCache, bool)], String] waits {
+    let mut base = launcher.workspace
+    let mut rel = clone(path)
+    let mut create = write
+    if string.starts_with(path, "/") {
+        let Some((parent, take leaf)) = compiler_flags_core.split_parent_leaf(path) else {
+            return Error("invalid --store path")
+        }
+        let workspace = dir_identity(launcher.workspace, ".") ?=> |_| "cannot identify workspace"
+        let mut prefix = clone(parent)
+        let mut local = false
+        loop {
+            match readonly_dir(prefix) {
+                Ok((dir, dev, ino)) => {
+                    if (dev, ino) == workspace {
+                        let start = if prefix == "/" { 1u64 } else { string.byte_len(prefix) + 1 }
+                        rel = clone(string.slice(path, start, string.byte_len(path)))
+                        local = true
+                        break
+                    }
+                    if prefix == parent { base = dir }
+                },
+                Error(NotFound) => if prefix == parent { return Ok(None) },
+                Error(_) => return Error("cannot open --store parent \(prefix)"),
+            }
+            if prefix == "/" { break }
+            let Some((take next, _)) = compiler_flags_core.split_parent_leaf(prefix) else {
+                return Error("invalid --store path")
+            }
+            prefix = take next
+        }
+        if !local {
+            rel = take leaf
+            create = false
+        }
+    }
+    if !watch_cli.relative_path(rel) { return Error("invalid --store path \(path)") }
+    if !create {
+        match host.stat(base, clone(rel)) {
+            Error(NotFound) => return Ok(None),
+            Ok(Stat(kind: Directory, ..)) => (),
+            _ => return Error("cannot open --store \(path)"),
+        }
+        if let Error(NotFound) = host.stat(base, "\(rel).key") { return Ok(None) }
+    }
+    let cache = self_host.cache_open(base, launcher, rel, None, create)?
+    Ok(Some((take cache, create)))
+}
+
+fn discovered_names(
+    launcher: Launcher, input: check.MemberInput, shell: Bytes, revision: String, member: String,
+    fixtures: List[String], opts: driver.TestOptions,
+) -> Result[List[String], driver.TestFault] waits {
+    let store = if let Some(path) = view opts.inputs.store {
+        discovery_store(launcher, path, opts.write) ?=> |why| driver.TestProblem(1u8, clone(why))
+    } else { None }
+    let scope = standalone.sha256_bytes(b"hirsel.test.discovery.v1")
+    let mut fields: List[(String, String)] = [("compiler", hex_lower(launcher.compiler)), ("std", hex_lower(standard_pin())),
+        ("shell", hex_lower(shell_pin())), ("capture", clone(revision)), ("member", clone(member))]
+    for name in fixtures { list.push(mut fields, ("fixture", clone(name))) }
+    let key = standalone.sha256_bytes(string.as_bytes(evaluator.remote_test_client_plan.digest(take fields)))
+    let codec: std.codec.Codec[List[String]] = std.codec.of()
+    if let Some((cache, _)) = view store {
+        let hit = self_host.cache_lookup(cache, scope, key) ?=> |why| driver.TestProblem(1u8, clone(why))
+        if let Some((take body, _)) = take hit {
+            return Ok(std.codec.decode(codec, body) ?=> |_| driver.TestProblem(1u8, "invalid test discovery record"))
+        }
+    }
+    let m = read_target(input, shell) ?=> problem
+    let names = check.discover_tests(input, m, fixtures) ?=> |why| driver.TestProblem(1, clone(why))
+    if let Some((cache, true)) = view store {
+        let mut data: Bytes = []
+        std.codec.encode(codec, mut data, names) ?=> |_| driver.TestProblem(1u8, "cannot encode test discovery")
+        let _ = self_host.cache_store(cache, scope, key, data) ?=> |why| driver.TestProblem(1u8, clone(why))
+    }
+    Ok(take names)
+}
+
 pub fn discover_tests(
-    launcher: Launcher, capture: Bytes, revision: String, member: String, fixtures: List[String], workspace: bool,
+    launcher: Launcher, capture: Bytes, revision: String, member: String, fixtures: List[String], opts: driver.TestOptions,
 ) -> Result[(evaluator.remote_test_client_plan.Member, bool, Map[String, u64]), driver.TestFault] waits {
-    let (take input, _, take shell) = source_input(launcher.toolchain, capture, member, true)
+    let workspace = opts.workspace
+    let (mut input, _, take shell) = source_input(launcher.toolchain, capture, member, true)
         ?=> |why| match take why {
             Refused => driver.LauncherRefused(clone(member)),
             other => problem(take other),
         }
-    let m = read_target(input, shell) ?=> problem
-    let names = check.discover_tests(input, m, fixtures) ?=> |why| driver.TestProblem(1, clone(why))
+    if opts.inputs.root_limit != None { input.root_limit = opts.inputs.root_limit }
+    let names = discovered_names(launcher, input, shell, revision, member, fixtures, opts)?
     let prefix = if member == "." { "" } else { "\(member)/" }
     let Some(take raw) = check.captured_bytes(capture, "\(prefix)hirsel.hcfg") else {
         return Error(driver.TestProblem(1, "missing member manifest"))
@@ -248,7 +333,10 @@ fn emit_run(
     launcher: Launcher, tools: Dir, request: Request, fixtures: List[HeldFixture],
 ) -> Result[(u32, Bytes, Option[CasePlan]), PrepareError] waits {
     let tests = match request.invocation { Tests(_, _, _) => true, Member(_) => false }
-    let (take input, take standard, take shell) = source_input(tools, request.capture, request.member, tests)?
+    let (mut input, take standard, take shell) = source_input(tools, request.capture, request.member, tests)?
+    if let Tests(_, _, opts) = view request.invocation && opts.inputs.root_limit != None {
+        input.root_limit = opts.inputs.root_limit
+    }
     if let Tests(names, _, _) = view request.invocation && list.is_empty(names) {
         let cases = prepare_cases(request, input, standard, shell)?
         if !option.is_some(cases) { return Error(NoTests("\(request.member) has no tests", true)) }
@@ -286,6 +374,7 @@ fn emit_run(
         checked.seeded_test = true
     }
     if let Tests(names, _, opts) = view request.invocation {
+        checked.observe_laws = opts.inputs.laws
         if let Some((path, count)) = view opts.try_sends {
             if list.len(names) != 1 { return Error(CheckFailed("expected one observed test")) }
             check.observe_try_sends(m, mut checked, path, count) ?=> |why| CheckFailed(clone(why))
