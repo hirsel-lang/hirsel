@@ -169,30 +169,9 @@ def _generate_der_cert_and_key(hq_dir: Path) -> str:
     """
     hq_dir.mkdir(parents=True, exist_ok=True)
     (hq_dir.parent / 'kek.bin').write_bytes(os.urandom(32))
-    priv_pem = hq_dir / 'priv.pem'
-    cert_pem = hq_dir / 'cert.pem'
-    cert_der = hq_dir / 'cert-0.der'
-    key_der = hq_dir / 'key.der'
-    subprocess.run(
-        ['openssl', 'ecparam', '-name', 'prime256v1', '-genkey', '-noout', '-out', str(priv_pem)],
-        check=True, capture_output=True,
-    )
-    subprocess.run(
-        [
-            'openssl', 'req', '-x509', '-new', '-key', str(priv_pem), '-sha256', '-days', '10',
-            '-subj', '/CN=localhost', '-addext', 'subjectAltName=DNS:localhost,DNS:server',
-            '-out', str(cert_pem),
-        ],
-        check=True, capture_output=True,
-    )
-    subprocess.run(
-        ['openssl', 'x509', '-in', str(cert_pem), '-outform', 'DER', '-out', str(cert_der)],
-        check=True, capture_output=True,
-    )
-    subprocess.run(
-        ['openssl', 'pkcs8', '-topk8', '-nocrypt', '-in', str(priv_pem), '-outform', 'DER', '-out', str(key_der)],
-        check=True, capture_output=True,
-    )
+    from tools.tests._support.harness import identity
+    cert_der = hq_dir / "cert-0.der"
+    identity("cert", cert_der, hq_dir / "key.der", "localhost", 10, "-", "-", "DNS:localhost", "DNS:server")
     return hashlib.sha256(cert_der.read_bytes()).hexdigest()
 
 

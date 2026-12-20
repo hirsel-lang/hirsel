@@ -3,7 +3,7 @@
 set -euo pipefail
 export LC_ALL=C
 cd "${1:?build directory}"
-reject='lib(crypto|ssl)[.a-z0-9_]*\b|EVP_|OPENSSL_|CRYPTO_|SHA[0-9_]|HMAC|AES_|EC_|SSL_|__rust_|rust_eh_personality|\.rlib\b|\.rcgu\.o|lib(std|rustc|hirsel_core_rt).*\.a\b|\b_R[NICM]|_ZN.*17h[0-9a-f]{16}E'
+reject='lib(crypto|ssl)[.a-z0-9_]*\b|EVP_|(OPEN|LIBRE)?SSL_|CRYPTO_|SHA[0-9_]|HMAC|AES_|EC_|__rust_|rust_eh_personality|\.rlib\b|\.rcgu\.o|lib(std|rustc|hirsel_core_rt).*\.a\b|\b_R[NICM]|_ZN.*17h[0-9a-f]{16}E'
 mode=${2:-native}
 inspect() {
     local file=$1
@@ -28,5 +28,6 @@ inspect() {
 for file in runtime.o runtime.a dispatch.o tls.o network.shell sim.shell dispatch tls; do
     inspect "$file"
 done
+if [[ $mode == native ]]; then inspect pair; fi
 if grep -E "$reject" network.map sim.map dispatch.map tls.map; then exit 1; fi
-echo 'OpenSSL, Rust, duplicate exports and unresolved runtime symbols in linked products: 0'
+echo 'external TLS, Rust, duplicate exports and unresolved runtime symbols in linked products: 0'

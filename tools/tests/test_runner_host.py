@@ -13,6 +13,8 @@ import sys
 import tempfile
 import time
 
+from _support.harness import certificate, identity
+
 UNIT = "hirsel-test-attempt.service"
 SUPERVISOR = "hirsel-runner.service"
 GROUP = Path("/sys/fs/cgroup/system.slice") / UNIT
@@ -29,10 +31,7 @@ def run(*words, code=0, **kwargs):
 
 def credentials():
     CONFIG.mkdir(mode=0o700)
-    run("openssl", "req", "-x509", "-nodes", "-newkey", "rsa:2048", "-days", "1",
-        "-subj", "/CN=localhost", "-addext", "subjectAltName=DNS:localhost",
-        "-addext", "basicConstraints=critical,CA:FALSE",
-        "-keyout", CONFIG / "tls.key", "-out", CONFIG / "tls.pem")
+    certificate(CONFIG, "tls", "localhost", "DNS:localhost")
     tokens = ["ht1_" + secrets.token_hex(32) for _ in range(2)]
     (CONFIG / "tokens").write_text("\n".join(tokens) + "\n")
     (CONFIG / "tokens").chmod(0o600)
@@ -130,8 +129,7 @@ def signing_depot(root, *, build=False):
     Thread(target=server.serve_forever, daemon=True).start()
     key, credential, policy = (("builder_key", "builder-depot-token", "builder.hcfg") if build
                                else ("signing_key", "depot-token", "verdict.hcfg"))
-    run("openssl", "genpkey", "-algorithm", "ed25519", "-outform", "DER", "-out", CONFIG / key)
-    pub = run("openssl", "pkey", "-in", CONFIG / key, "-inform", "DER", "-pubout", "-outform", "DER")[-32:].hex()
+    pub = identity("ed25519", CONFIG / key).hex()
     builders = f'"{pub}"' if build else ""
     testers = "" if build else f'Tester(key: "{pub}", tier: Sentinel)'
     settings = f'url: "{url}", trusted: [{builders}], trusted_checkers: [], trusted_testers: [{testers}], verdict_epochs: [], settings: Some(RemoteSettings(record_bytes: Some(1048576), blob_bytes: Some(8388608), work_bytes: Some(16777216)))'
@@ -238,8 +236,7 @@ def build_attempt(driver, root, token):
             if arm == "remote":
                 policy = reader / "hirsel/config.hcfg"
                 original = policy.read_text()
-                wrong_key = run("openssl", "genpkey", "-algorithm", "ed25519", "-outform", "DER")
-                wrong = run("openssl", "pkey", "-inform", "DER", "-pubout", "-outform", "DER", input=wrong_key)[-32:].hex()
+                wrong = identity("ed25519").hex()
                 trusted = original.split('trusted: ["')[1].split('"')[0]
                 policy.write_text(original.replace(trusted, wrong))
                 refused = subprocess.run([driver, "build", package, "--release", *args, "-o", output],

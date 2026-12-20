@@ -45,22 +45,16 @@ def signed_launcher_law(root, target, launcher, fault, worker, versions):
         path.mkdir(parents=True)
     environment = dict(HOME=str(root), HIRSEL_HOME=str(prefix), XDG_RUNTIME_DIR=str(root / "runtime"),
                        PATH=f"{bin_dir}:/usr/bin:/bin", LC_ALL="C")
-    def openssl(*args):
-        return subprocess.check_output(["openssl", *map(str, args)], cwd=root)
+    from tools.tests._support.harness import identity
     def key(name):
         secret = root / name
-        openssl("genpkey", "-algorithm", "ED25519", "-out", secret)
-        der = openssl("pkey", "-in", secret, "-pubout", "-outform", "DER")
-        assert der[:-32] == bytes.fromhex("302a300506032b6570032100")
-        return secret, der[-32:]
+        return secret, identity("ed25519", secret)
     def signed(domain, payload, keypair):
         raw = json.dumps(payload, separators=(",", ":")).encode()
-        message = root / "signing-input"
-        message.write_bytes(b"hirsel.release." + domain + b".v2\0" + raw)
-        signature = openssl("pkeyutl", "-sign", "-rawin", "-inkey", keypair[0], "-in", message)
+        signature = identity("sign", keypair[0], data=b"hirsel.release." + domain + b".v2\0" + raw)
         return sha256(raw).hexdigest(), json.dumps(dict(key_id=sha256(keypair[1]).hexdigest(),
             payload=base64.b64encode(raw).decode(), signature=base64.b64encode(signature).decode()))
-    root_key, delegate = key("qualification-root.pem"), key("qualification-delegate.pem")
+    root_key, delegate = key("qualification-root.der"), key("qualification-delegate.der")
     public = root / "qualification-root.pub"
     public.write_bytes(root_key[1])
     keys = catalog / "keys.json"
@@ -80,7 +74,7 @@ def signed_launcher_law(root, target, launcher, fault, worker, versions):
     # A distribution may replace its launcher independently of the selected project.
     first_image = helper.read_bytes()
     update_image = first_image + b"qualified-test-image"
-    pointer_key = key("qualification-pointer.pem")
+    pointer_key = key("qualification-pointer.der")
     def publish_pointers(**slots):
         now = int(time.time())
         def pointer(name):

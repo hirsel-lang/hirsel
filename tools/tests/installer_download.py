@@ -287,14 +287,9 @@ def tls_peer(root):
 
 
 def make_certificate(root):
-    key, cert = root / "peer.key", root / "peer.pem"
-    subprocess.run(["openssl", "req", "-new", "-x509", "-nodes", "-days", "1",
-                    "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
-                    "-subj", "/CN=loopback", "-addext", "subjectAltName=IP:127.0.0.1",
-                    "-addext", "basicConstraints=critical,CA:FALSE",
-                    "-addext", "extendedKeyUsage=serverAuth",
-                    "-keyout", key, "-out", cert], check=True, capture_output=True)
-    return cert.read_bytes()
+    from _support.harness import certificate
+    certificate(root, "peer", "loopback", "IP:127.0.0.1")
+    return (root / "peer.pem").read_bytes()
 
 
 def loopback(root):

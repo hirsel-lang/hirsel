@@ -25,6 +25,11 @@ instead of falling back.
 Clear the variable to return to hosted local execution. Strict release calls,
 branch diagnostics, and jobs that don't run Buck are unaffected.
 
+The loopback TLS and signing fixtures in the Python test harnesses use
+a pinned Go helper under Buck. Direct script runs need Go 1.18 or newer
+on the test host. The QNS endpoint image uses GnuTLS certtool to convert the
+runner's certificate chain and key to DER.
+
 Additional scheduled workflows on `main` (each also supports `workflow_dispatch`):
 
 - `vopr.yml`: the nightly VOPR, daily at 01:15Z and from the host cadence timer when that cron is late. One build job, 8 shards that each prepare a day-rotated slice of the simulation laws and sweep fresh seeds on a local executor until 45 minutes after the shard started (shard 0 also runs the negative control, W2 cross-build, ACE and both second witnesses), then a verdict that joins them into one night receipt and goes red on a failing seed. The seed ledger is the `vopr-night` artifact; receipts, the failure history and the last green W2 set are assets of the `nightly-vopr` release, which only the verdict job writes. Dispatch with `laws` for a focused night.

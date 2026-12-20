@@ -1,7 +1,8 @@
 #ifndef HIRSEL_RT_H
 #define HIRSEL_RT_H
 #include <stdbool.h>
-#include "../hirsel-rt-tls/native/hirsel_tls_provider.h"
+#include <stddef.h>
+#include <stdint.h>
 #include "../hirsel-rt-tls/native/pq.h"
 
 // Pure ML-DSA-65. Fixed, disjoint spans. Use a fresh 32-byte seed for keygen.
@@ -314,6 +315,20 @@ uint64_t hirsel_core_reactor_turn(void *, hirsel_event *, uint64_t, uint64_t);
 uint64_t hirsel_core_reactor_stop(void *);
 uint64_t hirsel_core_reactor_pending(void *);
 uint64_t hirsel_core_reactor_destroy(void *);
+
+typedef struct ht_connection ht_connection;
+typedef struct { const uint8_t *p; size_t n; } ht_input;
+typedef struct { uint8_t *p; size_t n; } ht_output;
+typedef enum { HT_NEED_INPUT, HT_NEED_OUTPUT, HT_READY, HT_CLOSED, HT_ALERT, HT_ERROR } ht_status;
+typedef struct {
+    ht_status status;
+    size_t consumed, produced, wire_produced;
+    unsigned alert;
+} ht_result;
+
+ht_result hirsel_core_tls_advance(ht_connection *, ht_input, ht_output,
+                                 ht_result (*drain)(ht_connection *, ht_output),
+                                 ht_result (*handshake)(ht_connection *, ht_input, ht_output));
 
 typedef struct {
     ht_connection *connection;

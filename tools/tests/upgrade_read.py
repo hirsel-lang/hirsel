@@ -13,7 +13,7 @@ import sys
 import tempfile
 import threading
 
-from tools.tests._support.harness import make_tls_ca as openssl_ca
+from tools.tests._support.harness import make_tls_ca
 
 sys.dont_write_bytecode = True
 
@@ -357,7 +357,7 @@ def main():
         home = root / "isolated-home"
         (home / ".config/hirsel").mkdir(parents=True)
         (home / ".config/hirsel/config.hcfg").write_text("poisoned user config")
-        with serving(ReleaseProxy(openssl_ca(root))) as proxy:
+        with serving(ReleaseProxy(make_tls_ca(root))) as proxy:
             def run(executable, *args, **env):
                 env = {"HOME": str(home), "PATH": "/does-not-exist", "LC_ALL": "C",
                        "SSL_CERT_FILE": str(root / "ca.pem"), "HTTPS_PROXY": proxy.url, **env}

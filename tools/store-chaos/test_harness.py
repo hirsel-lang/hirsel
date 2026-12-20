@@ -17,7 +17,9 @@ import threading
 import unittest
 
 HERE = Path(__file__).resolve().parent
-sys.path.insert(0, str(HERE))
+sys.path[:0] = [str(HERE), str(HERE.parent / "tests")]
+
+from _support.harness import identity
 
 import fault_disk as disk
 from history import History, digest
@@ -234,12 +236,8 @@ class RelayTests(unittest.TestCase):
     def test_http_oneshot_and_tcp_faults(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            cert, key = root / 'pub.crt', root / 'priv.key'
-            subprocess.run([
-                'openssl', 'req', '-new', '-newkey', 'rsa:2048', '-x509', '-nodes', '-days', '1',
-                '-subj', '/CN=localhost', '-addext', 'subjectAltName=DNS:localhost,IP:127.0.0.1',
-                '-keyout', key, '-out', cert,
-            ], check=True, capture_output=True)
+            cert, key = root / "pub.crt", root / "priv.key"
+            identity("cert", cert, key, "localhost", 1, "-", "-", "DNS:localhost", "IP:127.0.0.1")
 
             body = b'H' * 4096
 

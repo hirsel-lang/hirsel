@@ -1,4 +1,4 @@
-"""Load the pinned Wycheproof cases, the OpenSSL-signed key widths and RFC 7515 Appendix A.2's JWS."""
+"""Load the pinned Wycheproof cases, the independently signed key widths and RFC 7515 Appendix A.2's JWS."""
 
 import base64
 from pathlib import Path

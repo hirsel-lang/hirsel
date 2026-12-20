@@ -35,9 +35,9 @@ mkdir -p /hq /logs
 awk '/BEGIN CERTIFICATE/ { n++ } { print > ("/hq/c" n ".pem") }' /certs/cert.pem
 count=$(ls /hq/c*.pem | wc -l)
 for i in $(seq 1 "$count"); do
-  openssl x509 -in "/hq/c$i.pem" -outform DER -out "/hq/cert-$((i - 1)).der"
+  certtool --certificate-info --infile "/hq/c$i.pem" --outder --outfile "/hq/cert-$((i - 1)).der"
 done
-openssl pkcs8 -topk8 -nocrypt -in /certs/priv.key -outform DER -out /hq/key.der
+certtool --to-p8 --no-text --password= --load-privkey /certs/priv.key --outder --outfile /hq/key.der
 # The fleet KEK the Edge wraps its leaf and ticket keys under (endpoint-h3's Secret grant),
 # outside the granted /hq directory.
 mkdir -p /kek

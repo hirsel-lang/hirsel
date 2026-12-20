@@ -39,25 +39,20 @@ sys.path.insert(0, str(Path("core/tools").resolve()))
 from scratch_xdg import scratch_xdg
 from operator_fixture import deploy_fixture, group_dir, listening, pin_host, release_artifact, submit_fixture
 from store_object_server import ObjectHandler, ObjectServer, KEYS, etag
-from tools.tests._support.harness import free_address as address, run_openssl as openssl
+from tools.tests._support.harness import free_address as address, identity
 
 
 def link_identity(directory, name):
     """A P-256 link identity as FLT-4 reads it, and the SPKI pin the roster holds for it."""
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-    key, cert = directory / "key.pem", directory / "cert.der"
-    openssl("req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-keyout", key,
-            "-outform", "DER", "-out", cert, "-days", "1", "-subj", "/CN=" + name)
-    openssl("pkcs8", "-topk8", "-nocrypt", "-in", key, "-outform", "DER", "-out", directory / "key.der")
-    key.unlink()
-    public = openssl("x509", "-inform", "DER", "-in", cert, "-noout", "-pubkey")
-    return hashlib.sha256(openssl("pkey", "-pubin", "-outform", "DER", data=public)).hexdigest()
+    cert = directory / "cert.der"
+    identity("cert", cert, directory / "key.der", name, 1, "-", "-")
+    return hashlib.sha256(identity("spki", cert)).hexdigest()
 
 
 def assignment_key(directory):
     """The Fleet's Ed25519 assignment key and its 32 raw public bytes."""
-    openssl("genpkey", "-algorithm", "ed25519", "-outform", "DER", "-out", directory / "assign.der")
-    public = openssl("pkey", "-inform", "DER", "-in", directory / "assign.der", "-pubout", "-outform", "DER")[-32:]
+    public = identity("ed25519", directory / "assign.der")
     (directory / "assign.pub").write_bytes(public)
     return public.hex()
 

@@ -1,4 +1,4 @@
-"""Configure the pinned nginx peer and verify the shared Edge fixture over TLS."""
+"""Optional third-party nginx interop benchmark. Its TLS library is confined to the external peer."""
 
 import gzip
 import hashlib
@@ -57,10 +57,6 @@ def asset_paths(assets):
     return paths
 
 
-def _openssl(work, *args):
-    subprocess.run(['openssl', *args], cwd=work, check=True, capture_output=True)
-
-
 def nginx_config(work, host, port, protocol, assets):
     work.mkdir()
     (work / 'logs').mkdir()
@@ -71,15 +67,10 @@ def nginx_config(work, host, port, protocol, assets):
         dest.hardlink_to(source)
         dest.with_suffix(dest.suffix + '.gz').hardlink_to(source.with_suffix(source.suffix + '.gz'))
 
-    _openssl(work, 'req', '-new', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:prime256v1',
-             '-noenc', '-sha256', '-days', '1', '-subj', '/CN=edge-latency fixture CA',
-             '-keyout', 'ca.key', '-out', 'ca.pem')
-    _openssl(work, 'req', '-new', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:prime256v1',
-             '-noenc', '-sha256', '-subj', '/CN=localhost', '-addext', 'subjectAltName=DNS:localhost',
-             '-keyout', 'leaf.key', '-out', 'leaf.csr')
-    _openssl(work, 'x509', '-req', '-in', 'leaf.csr', '-CA', 'ca.pem', '-CAkey', 'ca.key',
-             '-set_serial', '2', '-copy_extensions', 'copy', '-sha256', '-days', '1', '-out', 'leaf.pem')
-    _openssl(work, 'x509', '-in', 'leaf.pem', '-outform', 'DER', '-out', 'leaf.der')
+    from _support.harness import certificate, identity
+    certificate(work, "ca", "edge-latency fixture CA", ca=True)
+    certificate(work, "leaf", "localhost", "DNS:localhost", issuer="ca")
+    (work / "leaf.der").write_bytes(identity("der", work / "leaf.pem"))
 
     h3 = (f'listen {host}:{port} quic;\n        add_header Alt-Svc \'h3=":{port}"\';' if protocol == 'h3' else '')
     # Hirsel negotiates the hybrid group on TCP and X25519 on QUIC.

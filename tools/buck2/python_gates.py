@@ -150,7 +150,11 @@ def python_gates(out, reads, root):
     out.append("\n" + call("hirsel_script_test", name="test-fmt", script="tools/tests/fmt.py", host=True,
                            data=["//tools/buck2:" + file for file in ("fmt.py", "lint.py", "ci_gates.py", "gate_paths.py")]
                                 + ["tools/fmt_corpus.py", "tools/format_printer.py", "tools/format_cases.py"]))
-    # Runs the driver against a loopback TLS proxy whose CA openssl creates on the host.
+    out.append("\n" + call("genrule", name="test-identity", srcs=["tools/tests/_support/identity.go"],
+                           remote=True, out="identity", executable=True,
+                           cmd='export GOROOT="$PWD/$(location //tools/buck2:fixture-go)" GOCACHE="$TMP/cache" '
+                               'CGO_ENABLED=0 GOTOOLCHAIN=local GO111MODULE=off && '
+                               '"$GOROOT/bin/go" build -trimpath -o "$OUT" "$SRCS"'))
     out.append("\n" + call("hirsel_script_test", name="test-upgrade-read", script="tools/tests/upgrade_read.py",
                            host=True, needs_llvm=False, data=[],
                            files_env={"HIRSEL_UPGRADE_TEST_DRIVER": "//:hirsel-native"}))

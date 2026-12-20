@@ -1,6 +1,8 @@
 #define _GNU_SOURCE
 #include "hirsel_rt.h"
-#include "../hirsel-rt-tls/tests/identity.h"
+#include <assert.h>
+#include <stdio.h>
+#include <string.h>
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -11,6 +13,8 @@
 #include <unwind.h>
 #include <unistd.h>
 
+#define OUT(x) ((ht_output){(x), sizeof(x)})
+
 static _Unwind_Reason_Code visit(struct _Unwind_Context *ctx, void *arg) {
     unsigned *depth = arg;
     uintptr_t start = _Unwind_GetRegionStart(ctx);
@@ -19,11 +23,44 @@ static _Unwind_Reason_Code visit(struct _Unwind_Context *ctx, void *arg) {
     return _URC_NO_REASON;
 }
 
+// Exercise the pump's span and completion contract independently of the
+// two-process protocol test. Split each record across multiple receives.
+struct ht_connection { size_t received; int sent; };
+static ht_result drain(ht_connection *c, ht_output out) {
+    (void)c;
+    (void)out;
+    return (ht_result){.status = HT_READY};
+}
+
 static ht_result handshake(ht_connection *c, ht_input in, ht_output out) {
     unsigned depth = 0;
     _Unwind_Backtrace(visit, &depth);
     assert(depth == 2);
-    return ht_handshake(c, in, out);
+    if (!c->sent) {
+        assert(out.n && !in.n);
+        c->sent = 1;
+        out.p[0] = 22;
+        return (ht_result){.status = HT_NEED_INPUT, .wire_produced = 1};
+    }
+    assert(in.n == 1 && in.p[0] == 22);
+    return (ht_result){.status = HT_READY, .consumed = 1};
+}
+
+static ht_result send_span(ht_connection *c, ht_input in, ht_output out) {
+    assert(c->sent && in.n <= out.n);
+    memcpy(out.p, in.p, in.n);
+    return (ht_result){.status = HT_READY, .consumed = in.n, .wire_produced = in.n};
+}
+
+static ht_result receive_span(ht_connection *c, ht_input in, ht_output plain, ht_output out) {
+    (void)out;
+    assert(c->received + in.n <= plain.n);
+    if (in.n) memcpy(plain.p + c->received, in.p, in.n);
+    c->received += in.n;
+    if (c->received != plain.n)
+        return (ht_result){.status = HT_NEED_INPUT, .consumed = in.n};
+    c->received = 0;
+    return (ht_result){.status = HT_READY, .consumed = in.n, .produced = plain.n};
 }
 
 static hirsel_event next(void *r) {
@@ -51,14 +88,15 @@ static void exchange(void *r, hirsel_tls_stream s[2], int first, int second,
         if (s[i].pending == 6) {
             assert(e.committed == s[i].sent);
             if (op[i] == HIRSEL_WRITE)
-                assert(!memmem(s[i].tx.p, e.committed, plain[i].p, plain[i].n));
+                assert(e.committed == plain[i].n && !memcmp(s[i].tx.p, plain[i].p, e.committed));
         }
         busy[i] = hirsel_core_tls_pump(r, &s[i], op[i], plain[i], &e);
         assert(busy[i] <= 1);
     }
 }
 
-static void loopback(int mode, ht_context *client, ht_context *server) {
+static void loopback(int mode) {
+    ht_connection endpoints[2] = {0};
     void *r = calloc(1, hirsel_core_reactor_bytes(8));
     assert(r && !hirsel_core_reactor_init(r, 8, mode, 11));
     struct sockaddr_in addr = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
@@ -80,19 +118,14 @@ static void loopback(int mode, ht_context *client, ht_context *server) {
     hirsel_tls_stream s[2];
     for (int i = 0; i < 2; i++) {
         s[i] = (hirsel_tls_stream){
-            .connection = ht_connect(i ? server : client), .fd = fd[i], .token = i + 1,
-            .rx = OUT(rx[i]), .tx = OUT(tx[i]), .drain = ht_drain,
-            .handshake = handshake, .seal = ht_seal, .open = ht_open
+            .connection = &endpoints[i], .fd = fd[i], .token = i + 1,
+            .rx = OUT(rx[i]), .tx = OUT(tx[i]), .drain = drain,
+            .handshake = handshake, .seal = send_span, .open = receive_span
         };
         assert(s[i].connection);
     }
     exchange(r, s, HIRSEL_HANDSHAKE, HIRSEL_HANDSHAKE, (ht_output){0}, (ht_output){0});
-    for (int i = 0; i < 2; i++) {
-        ht_parameters p;
-        assert(ht_negotiated(s[i].connection, &p) && p.version == 0x304);
-        assert(p.alpn.n == 2 && !memcmp(p.alpn.p, "h2", 2));
-    }
-    uint8_t msg[] = "a private payload across multiple reactor turns";
+    uint8_t msg[] = "a wire span across multiple reactor turns";
     uint8_t echo[sizeof msg], reply[sizeof msg];
     exchange(r, s, HIRSEL_WRITE, HIRSEL_READ, OUT(msg), OUT(echo));
     assert(s[0].transferred == sizeof msg && s[1].transferred == sizeof msg);
@@ -109,7 +142,6 @@ static void loopback(int mode, ht_context *client, ht_context *server) {
     assert((int64_t)hirsel_core_tls_pump(r, s, HIRSEL_READ, OUT(reply), &eof) == -ECONNRESET);
     assert(!s[0].transferred);
     for (int i = 0; i < 2; i++) {
-        ht_free(s[i].connection);
         assert(!hirsel_core_host_close(fd[i]));
     }
     assert(!hirsel_core_reactor_stop(r));
@@ -119,7 +151,7 @@ static void loopback(int mode, ht_context *client, ht_context *server) {
     }
     assert(!hirsel_core_reactor_destroy(r));
     free(r);
-    printf("%s TCP TLS 1.3 h2 encrypted echo passed\n", mode == 1 ? "io_uring" : "epoll");
+    printf("%s TCP fragmented pump echo passed\n", mode == 1 ? "io_uring" : "epoll");
 }
 
 static void containment(void) {
@@ -210,21 +242,8 @@ int main(int argc, char **argv) {
     containment();
     replay_checks();
     core_checks();
-    identity id;
-    EVP_PKEY *key = EVP_PKEY_Q_keygen(NULL, NULL, "ED25519");
-    generate(&id, key, 1);
-    EVP_PKEY_free(key);
-    ht_config cfg = {HT_CLIENT, 0x100, 0x304, 0x304, HT_NO_CLIENT_CERT,
-                     IN("localhost"), IN("\x02h2"), &id.der, 1};
-    ht_context *client = ht_create(&cfg);
-    cfg.role = HT_SERVER;
-    cfg.root_count = 0;
-    ht_context *server = ht_create(&cfg);
-    assert(client && server && ht_import_key(server, &id.der, 1, id.pkcs8));
-    loopback(1, client, server);
-    loopback(2, client, server);
-    ht_destroy(server);
-    ht_destroy(client);
+    loopback(1);
+    loopback(2);
     assert(argc == 3);
     profile(strtoull(argv[1], NULL, 16), strtoull(argv[2], NULL, 16));
 }

@@ -11,21 +11,16 @@ cleanup() {
     rm -rf "$pitr_tmp"
 }
 trap cleanup EXIT
-# Separate disposable CA + leaf cert so rustls/webpki and Python ssl both verify cleanly.
-openssl req -new -newkey rsa:2048 -x509 -nodes -days 1 -subj /CN=hirsel-chaos-ca \
-    -addext basicConstraints=critical,CA:TRUE -addext keyUsage=critical,keyCertSign,cRLSign \
-    -keyout "$pitr_tmp/ca.key" -out "$pitr_tmp/ca.crt" 2>"$pitr_tmp/openssl.log"
-openssl req -new -newkey rsa:2048 -nodes -subj /CN=localhost \
-    -keyout "$pitr_tmp/certs/private.key" -out "$pitr_tmp/leaf.csr" 2>>"$pitr_tmp/openssl.log"
-printf 'basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\nsubjectAltName=DNS:localhost,IP:127.0.0.1\n' >"$pitr_tmp/leaf.ext"
-openssl x509 -req -in "$pitr_tmp/leaf.csr" -CA "$pitr_tmp/ca.crt" -CAkey "$pitr_tmp/ca.key" \
-    -CAcreateserial -days 1 -extfile "$pitr_tmp/leaf.ext" \
-    -out "$pitr_tmp/certs/public.crt" 2>>"$pitr_tmp/openssl.log"
+fixture="$script_dir/../tests/_support/identity.go"
+go run "$fixture" cert "$pitr_tmp/ca.crt" "$pitr_tmp/ca.key" hirsel-chaos-ca 1 ca -
+go run "$fixture" cert "$pitr_tmp/certs/public.crt" "$pitr_tmp/certs/private.key" localhost 1 \
+    "$pitr_tmp/ca.crt" "$pitr_tmp/ca.key" DNS:localhost IP:127.0.0.1
 cp "$pitr_tmp/ca.crt" "$pitr_tmp/certs/CAs/ca.crt"
 # The unprivileged MinIO container must be able to read its disposable key.
 chmod 644 "$pitr_tmp/certs/private.key" "$pitr_tmp/certs/public.crt" "$pitr_tmp/ca.crt" "$pitr_tmp/certs/CAs/ca.crt"
 export MINIO_ROOT_USER="pitr-probe"
-export MINIO_ROOT_PASSWORD="$(openssl rand -hex 24)"
+MINIO_ROOT_PASSWORD=$(od -An -N24 -tx1 /dev/urandom | tr -d " \n")
+export MINIO_ROOT_PASSWORD
 export AWS_ACCESS_KEY_ID="$MINIO_ROOT_USER" AWS_SECRET_ACCESS_KEY="$MINIO_ROOT_PASSWORD"
 pitr_image='bitnamilegacy/minio@sha256:a70e90bb70f4732221901de53502334cef58665c6c4275a014d47adad10e1883'
 pitr_entrypoint=/opt/bitnami/minio/bin/minio

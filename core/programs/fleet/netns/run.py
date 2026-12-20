@@ -192,21 +192,14 @@ def on_signals():
         signal.signal(each, handle)
 
 
-def openssl(*args, data=None):
-    return subprocess.run(['openssl', *args], input=data, capture_output=True, check=True).stdout
-
-
 def credentials(run):
     for n in range(3):
         host = run / str(n)
         host.mkdir(mode=0o700)
-        key, cert = host / 'key.pem', host / 'cert.der'
-        openssl('req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:P-256',
-                '-nodes', '-keyout', key, '-outform', 'DER', '-out', cert, '-days', '1',
-                '-subj', f'/CN=fleet-{n}')
-        openssl('pkcs8', '-topk8', '-nocrypt', '-in', key, '-outform', 'DER', '-out', host / 'key.der')
-        pub = openssl('x509', '-inform', 'DER', '-in', cert, '-noout', '-pubkey')
-        spki = openssl('pkey', '-pubin', '-outform', 'DER', data=pub)
+        tool = ROOT / "tools/tests/_support/identity.go"
+        cert = host / "cert.der"
+        subprocess.run(["go", "run", tool, "cert", cert, host / "key.der", f"fleet-{n}", "1", "-", "-"], check=True)
+        spki = subprocess.check_output(["go", "run", tool, "spki", cert])
         (run / '0' / f'pin{n}').write_bytes(hashlib.sha256(spki).digest())
 
 

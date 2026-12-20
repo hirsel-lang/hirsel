@@ -225,16 +225,12 @@ may lower libc-equivalent Linux operations to syscall6.
 
 ## Provider and link requirements
 
-The [shared C boundary](../include/hirsel_rt.h) uses the TLS package’s
-[provider ABI](../hirsel-rt-tls/native/hirsel_tls_provider.h). The Linux
-reactor owns TCP and passes only memory spans to the provider.
-An audited non-Rust TLS provider needs a memory-only client/server interface.
-Use opaque handles, explicit bounded input and output spans, consumed and
+The [shared C boundary](../include/hirsel_rt.h) declares the TLS pump callbacks.
+The Linux reactor owns TCP and passes only memory spans to the provider.
+Hirsel owns the TLS handshake and record layer. The reactor only needs
+opaque connection handles, bounded input and output spans, consumed and
 produced counts and a tagged status (need input, need output, ready, closed,
-alert, error). The required operations are context creation with protocol,
-roots, ALPN and client-auth policy, key import, client/server creation,
-handshake step, record seal/open, peer chain and negotiated parameters,
-session import/export, ticket issue/accept, close_notify and destruction.
+alert, error). It calls drain, handshake, seal and open.
 Keep socket ownership in the driver. Linux and macOS need native root
 enumeration. iOS uses CFDataCreate, CFArrayCreate, CFStringCreateWithBytes,
 CFDateCreate, CFDateGetAbsoluteTime, CFErrorGetCode, CFRelease,

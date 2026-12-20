@@ -27,7 +27,7 @@ static_checks() {
             readelf -lW "$out/$name.$arch" >"$dir/segments"
             if grep -w INTERP "$dir/segments"; then return 1; fi
             nm "$out/$name.$arch" >"$dir/symbols"
-            if grep -E ' (OPENSSL_|EVP_|SSL_|CRYPTO_)' "$dir/symbols"; then return 1; fi
+            if grep -E ' ((OPEN|LIBRE)?SSL_|EVP_|CRYPTO_)' "$dir/symbols"; then return 1; fi
             mkdir "$dir/$name"
             (cd "$dir/$name" && "${runner[@]}" "$out/$name.$arch")
         done

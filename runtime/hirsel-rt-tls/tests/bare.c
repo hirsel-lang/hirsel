@@ -2,7 +2,14 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
-#include <openssl/sha.h>
+// Nettle's public hash descriptor (nettle-meta.h), test oracle only.
+extern const struct {
+    const char *name;
+    unsigned context_size, digest_size, block_size;
+    void (*init)(void *);
+    void (*update)(void *, size_t, const uint8_t *);
+    void (*digest)(void *, size_t, uint8_t *);
+} nettle_sha256;
 
 typedef uint64_t word;
 typedef unsigned char byte;
@@ -21,7 +28,12 @@ static void digest(const byte *p, size_t n) {
                     0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19};
     hirsel_core_sha256_blocks(h, padded, end / 64);
     for (int i = 0; i < 8; i++) h[i] = __builtin_bswap32(h[i]);
-    assert(SHA256(p, n, expected) && !memcmp(h, expected, 32));
+    uint64_t ctx[32];
+    assert(nettle_sha256.context_size <= sizeof ctx && nettle_sha256.digest_size == sizeof expected);
+    nettle_sha256.init(ctx);
+    nettle_sha256.update(ctx, n, p);
+    nettle_sha256.digest(ctx, sizeof expected, expected);
+    assert(!memcmp(h, expected, sizeof expected));
 }
 
 int main(void) {

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import re
 import socket
@@ -39,15 +40,17 @@ def wait_tcp(host: str, port: int, timeout: float = 10.0, interval: float = 0.05
             time.sleep(interval)
 
 
-def run_openssl(*args: str | Path, cwd: Path | None = None, data: bytes | None = None) -> bytes:
-    """Invoke `openssl` with captured output and raise on non-zero exit."""
-    return subprocess.run(
-        ["openssl", *args],
-        cwd=cwd,
-        input=data,
-        capture_output=True,
-        check=True,
-    ).stdout
+def identity(*args, data=None):
+    """Use a standalone Go standard-library oracle for disposable peer fixtures."""
+    binary = os.environ.get("HIRSEL_TEST_IDENTITY")
+    command = [binary] if binary else ["go", "run", Path(__file__).with_name("identity.go")]
+    return subprocess.check_output([*command, *map(str, args)], input=data)
+
+
+def certificate(directory, name, cn, *sans, issuer=None, ca=False, days=1):
+    identity("cert", directory / f"{name}.pem", directory / f"{name}.key", cn, days,
+             directory / f"{issuer}.pem" if issuer else ("ca" if ca else "-"),
+             directory / f"{issuer}.key" if issuer else "-", *sans)
 
 
 def make_tls_ca(
@@ -58,19 +61,10 @@ def make_tls_ca(
     sans: tuple[str, ...] = ("DNS:hirsel.ai", "DNS:github.com", "DNS:localhost", "IP:127.0.0.1"),
     days: int = 2,
 ) -> ssl.SSLContext:
-    """Generate a throwaway RSA CA + server cert in `directory` and return a server SSLContext."""
+    """Generate a throwaway P-256 CA and server certificate for a loopback peer."""
     directory = Path(directory)
-    run_openssl("req", "-new", "-x509", "-nodes", "-newkey", "rsa:2048", "-days", str(days),
-                "-subj", f"/CN={ca_cn}", "-keyout", "ca.key", "-out", "ca.pem", cwd=directory)
-    run_openssl("req", "-new", "-nodes", "-newkey", "rsa:2048", "-subj", f"/CN={cn}",
-                "-keyout", "fixture.key", "-out", "fixture.csr", cwd=directory)
-    (directory / "extensions").write_text(
-        "basicConstraints=critical,CA:FALSE\nextendedKeyUsage=serverAuth\n"
-        f"subjectAltName={','.join(sans)}\n"
-    )
-    run_openssl("x509", "-req", "-in", "fixture.csr", "-CA", "ca.pem", "-CAkey", "ca.key",
-                "-CAcreateserial", "-days", str(days), "-extfile", "extensions",
-                "-out", "fixture.pem", cwd=directory)
+    certificate(directory, "ca", ca_cn, ca=True, days=days)
+    certificate(directory, "fixture", cn, *sans, issuer="ca", days=days)
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.load_cert_chain(directory / "fixture.pem", directory / "fixture.key")
     return context

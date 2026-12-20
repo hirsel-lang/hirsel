@@ -25,9 +25,10 @@ shells=runtime/hirsel-direct-shells
 "$shells/tests/linkage.sh" "$out"
 ```
 
-Only the external TLS 1.3 peer needs OpenSSL 3 development files. The peer
-uses the same ML-KEM implementation. The endpoint runs in a separate
-process and exchanges handshake and application records in both roles.
+The TLS test connects a Hirsel client and server in separate processes for
+X25519 and X25519MLKEM768. It then tests both roles against the external
+[interop oracle](tests/peer/main.c). Only this oracle needs OpenSSL 3
+development files. It shares the runtime's ML-KEM implementation.
 
 From a scratch copy of the checkout, run `tests/stage.sh "$out" "$cli"`
 with a current compiler to bind the Sim shell, then `tests/http.sh "$out"`

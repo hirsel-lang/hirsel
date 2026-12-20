@@ -176,13 +176,8 @@ def count_pcap_flights(
 
 
 def _spki_sha256_base64(leaf_der: Path) -> str:
-    pub_der = subprocess.check_output(
-        ['openssl', 'x509', '-inform', 'DER', '-in', str(leaf_der), '-pubkey', '-noout'],
-    )
-    spki_der = subprocess.check_output(
-        ['openssl', 'pkey', '-pubin', '-outform', 'DER'],
-        input=pub_der,
-    )
+    from _support.harness import identity
+    spki_der = identity("spki", leaf_der)
     return base64.b64encode(hashlib.sha256(spki_der).digest()).decode('ascii')
 
 

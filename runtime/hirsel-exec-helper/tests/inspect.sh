@@ -28,6 +28,6 @@ case $target in
 esac
 llvm-nm -g --defined-only -j "$image" | grep -Ex '_?hirsel_core_exec_main'
 llvm-nm -uj "$image" | awk '/^_?hirsel_/ {print; exit 1}'
-strings -a "$image" | awk '/lib(crypto|ssl)\.(a|so|dylib)|__rust_|rust_eh_personality|_ZN.*17h[0-9a-f]{16}E|\.rlib|\/rustc\/|^_?(OPENSSL_|EVP_|SSL_|CRYPTO_|HMAC_)/ {print; bad=1} END {exit bad}'
-echo "$target $(stat -c%s "$image") bytes, no unresolved Hirsel, Rust or OpenSSL linkage markers"
+strings -a "$image" | awk '/lib(crypto|ssl)\.(a|so|dylib)|__rust_|rust_eh_personality|_ZN.*17h[0-9a-f]{16}E|\.rlib|\/rustc\/|^_?((OPEN|LIBRE)?SSL_|EVP_|CRYPTO_|HMAC_)/ {print; bad=1} END {exit bad}'
+echo "$target $(stat -c%s "$image") bytes, no unresolved Hirsel, Rust or external TLS linkage markers"
 sha256sum "$image"

@@ -94,10 +94,8 @@ cp -R core/hosts/prof_image "$out/prof_image"
 runtime/tests/unified.sh "$out/rt-build" "$out" "$out/prof_image/prof-image"
 ```
 
-The [static consumer](tests/unified.c) links the Linux x86-64 archive once
-with the OpenSSL 3 memory provider, static libssl, libcrypto and libc for
-the TLS tests. The standalone [parity suite](tests/parity.sh) links only
-the runtime, pthreads and libc. Both scripts stage the checked workspace
+The [static consumer](tests/unified.c) and [parity suite](tests/parity.sh)
+link the runtime, pthreads and libc. Both stage the checked workspace
 and build the reader. Set `HIRSEL_LIBRARIES` to a prepared core directory and `HIRSEL` to
 select another compatible installed CLI. The live test
 requires IPv4 loopback, both reactor backends, clone3, pidfds, memfd exec,
@@ -105,21 +103,21 @@ a user systemd manager delegating memory and pids, and self-sampling perf
 permission. There is no backend fallback. The main process exercises Exec
 clone/wait and supervises the separate [contained guest](hirsel-rt-contained/tests/guest.hirsel).
 It refuses a mismatched cgroup, receives 42, then checks ENOMEM at the
-16 MiB address-space limit and ECHILD after reap. It runs both TLS peers
+16 MiB address-space limit and ECHILD after reap. It checks the reactor with a fragmented wire fixture
 and samples its own CRC computation. The handshake callback unwinds through
 `tls_advance` and `tls_pump` in process. The script checks two CFI caller
 steps on the saved perf stack using prof-image, from `crc_reflected` through
 `hirsel_core_crc32` to `sample_crc`. The parity suite runs Linux arm64 under QEMU. Darwin arm64 is cross-inspected.
 
-[hirsel_rt.h](include/hirsel_rt.h) declares the consumer surface and includes
-the [memory provider ABI](hirsel-rt-tls/native/hirsel_tls_provider.h).
-Supply connections configured with verified roots, DNS name and ALPN.
+[hirsel_rt.h](include/hirsel_rt.h) declares the consumer surface, including
+the TLS pump callback ABI.
+The [Direct TLS test](hirsel-direct-shells/tests/tls.sh) runs both Hirsel peers.
 The [pump](hirsel-rt-tls/reactor.hirsel) owns one outstanding token per
 stream. It drains pending output, submits sends and receives, retains input
 suffixes and rejects EOF without a TLS close. Keep the stream, socket, spans
 and operation pinned through completion. Route each event to its token's
 owner. A write accepts the provider's reported prefix. The provider has no
-socket access. Link its C objects at the consumer, outside the bare archive.
+socket access.
 
 ## Format 36 verification
 

@@ -34,15 +34,16 @@ stage_runtime_workspace
 ld -static -e hirsel_core_guest "$work/guest.o" -o "$work/guest"
 source tests/static.sh
 static_checks
-cc -std=c11 -O2 -Wall -Wextra -Werror -static -Iinclude -Ihirsel-rt-tls/native \
+cc -std=c11 -O2 -Wall -Wextra -Werror -static -Iinclude \
     tests/unified.c tests/replay.c hirsel-core-rt/tests/native.c \
-    hirsel-rt-tls/native/{tls,crypto}.c "$lib" -lssl -lcrypto -ldl -pthread -o "$out/unified"
+    "$lib" -pthread -o "$out/unified"
 cd "$work"
 cp "$out/unified" .
 test -z "$(nm -u unified)"
 readelf -lW unified >segments
 if grep -w INTERP segments; then exit 1; fi
 nm -n unified >symbols
+if grep -E ' ((OPEN|LIBRE)?SSL_|EVP_|CRYPTO_|X509_|BIO_)' symbols; then exit 1; fi
 bounds() {
     awk -v sym="$1" '$3==sym {lo=$1; next} lo && $2~/^[tT]$/ {print lo, $1; exit}' symbols
 }

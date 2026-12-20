@@ -87,12 +87,19 @@ static void interop(const char *endpoint, int server, int hybrid) {
     assert(ht_negotiated(s, &params) && params.version == 0x304 && !params.resumed &&
            params.group == (hybrid ? 0x11ec : 29) && params.cipher == (hybrid ? 0x1302 : 0x1301) &&
            params.alpn.n == 2 && !memcmp(params.alpn.p, "h2", 2));
-    ht_result r = ht_seal(s, IN("ping"), OUT(wire));
-    assert(r.status == HT_READY && r.consumed == 4 && r.wire_produced);
-    transfer(fd, wire, r.wire_produced, 1);
-    r = ht_open(s, record(fd, buf), OUT(plain), OUT(wire));
-    assert(r.status == HT_READY && r.produced == 4 && !memcmp(plain, "pong", 4));
-    r = ht_close_notify(s, EMPTY, OUT(wire));
+    const char *outgoing = server ? "ping" : "pong";
+    const char *incoming = server ? "pong" : "ping";
+    for (int turn = 0; turn < 2; ++turn) {
+        if (server != turn) {
+            ht_result r = ht_seal(s, (ht_input){(const unsigned char *)outgoing, 4}, OUT(wire));
+            assert(r.status == HT_READY && r.consumed == 4 && r.wire_produced);
+            transfer(fd, wire, r.wire_produced, 1);
+        } else {
+            ht_result r = ht_open(s, record(fd, buf), OUT(plain), OUT(wire));
+            assert(r.status == HT_READY && r.produced == 4 && !memcmp(plain, incoming, 4));
+        }
+    }
+    ht_result r = ht_close_notify(s, EMPTY, OUT(wire));
     assert(r.status == HT_NEED_INPUT && r.wire_produced);
     transfer(fd, wire, r.wire_produced, 1);
     r = ht_close_notify(s, record(fd, buf), OUT(wire));

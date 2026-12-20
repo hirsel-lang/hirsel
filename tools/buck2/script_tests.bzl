@@ -20,6 +20,22 @@ def hirsel_script_test(name, script, data, args = [], bin_exes = {}, front_obser
         data = data + ["core/tools/scratch_xdg.py"]
     if script.startswith("tools/tests/"):
         data = data + [path for path in native.glob(["tools/tests/_support/*.py"]) if path not in data]
+    identity_users = (
+        "core/tools/runner_rest.py",
+        "tools/store-chaos/test_harness.py",
+        "tools/tests/edge_latency_gate.py",
+        "tools/tests/edge_latency_peer.py",
+        "tools/tests/fleet_deploy_delivery.py",
+        "tools/tests/installer_download.py",
+        "tools/tests/qns_gate.py",
+        "tools/tests/test_runner_host.py",
+        "tools/tests/upgrade_launcher.py",
+        "tools/tests/upgrade_read.py",
+    )
+    if any([path == script or path in data for path in identity_users]):
+        files_env = dict(files_env, HIRSEL_TEST_IDENTITY = "//:test-identity")
+        if "tools/tests/_support/harness.py" not in data:
+            data = data + ["tools/tests/_support/harness.py"]
     if any([path in data for path in ["core/tools/store_tests.py", "core/tools/m1.py", "core/tools/law_board.py", "core/tools/sim_campaign.py"]]) or name in ("test-fmt", "test-check-boundaries", "test-check-target", "test-vopr-failure-groups"):
         if "//tools/toolchain-dist:hcfg.py" not in data:
             data = data + ["//tools/toolchain-dist:hcfg.py"]

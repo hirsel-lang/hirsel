@@ -5,10 +5,12 @@ from pathlib import Path
 import re
 import shlex
 import shutil
-import subprocess
+import sys
 import tempfile
 import time
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools/tests"))
+from _support.harness import identity
 from case_progress import run_case
 from fault_fixture import checked
 from store_tests import place_fixture
@@ -18,39 +20,18 @@ def b64(data):
     return base64.urlsafe_b64encode(data).rstrip(b'=').decode('ascii')
 
 
-def der_ints(der):
-    assert der[0] == 0x30
-    at = 3 if der[1] & 0x80 else 2
-    out = []
-    for _ in range(2):
-        assert der[at] == 0x02
-        size = der[at + 1]
-        out.append(int.from_bytes(der[at + 2:at + 2 + size], 'big').to_bytes(32, 'big'))
-        at += 2 + size
-    return out
-
-
-def mint(work):
-    key = work / 'l68-key.pem'
-    subprocess.run(['openssl', 'genpkey', '-algorithm', 'EC', '-pkeyopt', 'ec_paramgen_curve:P-256', '-out', str(key)],
-                   check=True, capture_output=True)
-    spki = subprocess.run(['openssl', 'pkey', '-in', str(key), '-pubout', '-outform', 'DER'],
-                          check=True, capture_output=True).stdout
-    point = spki[-65:]
-    assert point[0] == 0x04
-    x, y = point[1:33], point[33:]
-    jwks = json.dumps({'keys': [{'kty': 'EC', 'crv': 'P-256', 'kid': 'l68', 'use': 'sig', 'alg': 'ES256',
-                                 'x': b64(x), 'y': b64(y)}]}, separators=(',', ':'))
+def mint():
     marker = os.urandom(16).hex()
     claims = {'iss': 'https://issuer.example', 'aud': 'place-a', 'sub': 'user-42',
               'exp': int(time.time()) + 600, 'l68': marker}
     header = b64(json.dumps({'alg': 'ES256', 'kid': 'l68'}, separators=(',', ':')).encode())
     payload = b64(json.dumps(claims, separators=(',', ':')).encode())
-    der = subprocess.run(['openssl', 'pkeyutl', '-sign', '-inkey', str(key), '-digest', 'sha256', '-rawin'],
-                         input=f'{header}.{payload}'.encode(), check=True, capture_output=True).stdout
-    r, s = der_ints(der)
-    signature = b64(r + s)
-    key.unlink()
+    result = identity("es256", data=f"{header}.{payload}".encode())
+    assert len(result) == 128
+    x, y = result[:32], result[32:64]
+    signature = b64(result[64:])
+    jwks = json.dumps({'keys': [{'kty': 'EC', 'crv': 'P-256', 'kid': 'l68', 'use': 'sig', 'alg': 'ES256',
+                                 'x': b64(x), 'y': b64(y)}]}, separators=(',', ':'))
     needles = {'payload': payload.encode(), 'signature': signature.encode(), 'marker': marker.encode(),
                'x': b64(x).encode(), 'y': b64(y).encode(), 'x_raw': x, 'y_raw': y}
     return jwks, f'{header}.{payload}.{signature}', needles
@@ -72,7 +53,7 @@ def no_jwt_at_rest(args, work, engine, selection, row):
     if args.cc:
         command += ['--cc', str(args.cc.resolve())]
     checked(command, os.environ, engine=engine, case=f'{name}:build')
-    jwks, token, needles = mint(work)
+    jwks, token, needles = mint()
     ran = run_case(name, engine, [str(binary), jwks, token], capture_output=True)
     files = [p for p in directory.rglob('*') if p.is_file()]
     found = sorted(f'{p.relative_to(directory)}:{what}' for p in files for what, needle in needles.items()
