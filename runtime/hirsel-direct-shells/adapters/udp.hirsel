@@ -1,4 +1,33 @@
 @private_kernel
+fn udp_layout(opts: u64) -> bool noalloc {
+    let slots = if opts == 0 { 0 } else { rt.load32(opts) }
+    let size = if opts == 0 { 0 } else { rt.load32(opts + 4) }
+    slots != 0 && slots <= 32768 && (slots & (slots - 1)) == 0
+        && size >= 1536 && size <= 65792 && (size & 7) == 0
+}
+
+struct PacketPeer { family: u8, hi: u64, lo: u64, port: u16 }
+
+@private_kernel
+fn packet_peer(row: u64) -> PacketPeer noalloc {
+    let family = rt.u8(rt.load8(row))
+    let port = rt.u16(rt.load16(row + 18))
+    let mut hi = 0
+    let mut lo = 0
+    if family == 0u8 {
+        lo = number(row + 2, 4)
+    } else {
+        let mut i = 0
+        while i < 4 {
+            hi = (hi << 16) | rt.load16(row + 2 + 2 * i)
+            lo = (lo << 16) | rt.load16(row + 10 + 2 * i)
+            i = i + 1
+        }
+    }
+    PacketPeer(family: family, hi: hi, lo: lo, port: port)
+}
+
+@private_kernel
 pub fn hirsel_core_host_udp_bind(
     ctx: u64,
     net: u64,
@@ -9,23 +38,10 @@ pub fn hirsel_core_host_udp_bind(
     opts: u64,
     site: u64,
 ) -> AddressOutcome noalloc {
-    let slots = if opts == 0 {
-        0
-    } else {
-        rt.load32(opts)
-    }
-    let size = if opts == 0 {
-        0
-    } else {
-        rt.load32(opts + 4)
-    }
-    if slots == 0
-        || slots > 32768
-        || (slots & (slots - 1)) != 0
-        || size < 1536
-        || size > 65792
-        || (size & 7) != 0 {
+    if !udp_layout(opts) {
         no_address(denied())
+    } else if !live_network(ctx, net) {
+        create_udp_port(ctx, net, family, hi, lo, port, opts, true, site)
     } else if rt.load64(opts + 8) != 0 || rt.load64(opts + 16) != 0 || rt.load64(opts + 24) != 0 {
         no_address(result(0, 0x4000000200000008, 0))
     } else {
@@ -38,6 +54,8 @@ pub fn hirsel_core_host_udp_local_addr(ctx: u64, key: u64, site: u64) -> Address
     let fd = descriptor(ctx, key, 3, 4)
     if c.hirsel_core_poll_cancel(ctx, site) != 0u8 {
         no_address(cancelled())
+    } else if key >> 63 != 0 {
+        udp_local(ctx, key, site)
     } else if rt.sys_errno(fd) != 0 {
         no_address(denied())
     } else {
@@ -56,21 +74,12 @@ fn udp_scope(ctx: u64, key: u64) -> u64 noalloc {
 }
 
 @private_kernel
-fn udp_address(ctx: u64, net: u64, row: u64, addr: u64) -> u64 noalloc {
-    let family = rt.u8(rt.load8(row + 24))
-    let port = rt.u16(rt.load16(row + 42))
-    let mut hi = 0
-    let mut lo = 0
-    if family == 0u8 {
-        lo = number(row + 26, 4)
-    } else {
-        let mut i = 0
-        while i < 4 {
-            hi = (hi << 16) | rt.load16(row + 26 + 2 * i)
-            lo = (lo << 16) | rt.load16(row + 34 + 2 * i)
-            i = i + 1
-        }
-    }
+fn udp_address(ctx: u64, net: u64, row: u64, addr: u64, served: bool) -> u64 noalloc {
+    let peer = packet_peer(row + 24)
+    let family = peer.family
+    let hi = peer.hi
+    let lo = peer.lo
+    let port = peer.port
     let mark = rt.load8(row + 45)
     let mut layer = net_layer(ctx, net)
     let mut allowed = mark < 64
@@ -83,7 +92,15 @@ fn udp_address(ctx: u64, net: u64, row: u64, addr: u64) -> u64 noalloc {
         }
         layer = rt.load64(layer + 24)
     }
-    if allowed && permits(ctx, net, 7, family, hi, lo, port) {
+    if served && allowed && mark == 0 && address_allowed(ctx, net, 7, family, hi, lo, port, false) {
+        rt.store8(addr, rt.u64(family))
+        rt.store64(addr + 1, hi)
+        rt.store64(addr + 9, lo)
+        rt.store16(addr + 17, rt.u64(port))
+        rt.copy(addr + 19, row + 8, 16)
+        rt.store8(addr + 35, (mark << 2) | rt.load8(row + 44))
+        36
+    } else if !served && allowed && permits(ctx, net, 7, family, hi, lo, port) {
         pack_addr(addr, family, hi, lo, port)
     } else {
         0
@@ -101,6 +118,15 @@ pub fn hirsel_core_host_udp_send(
     at: u64,
     site: u64,
 ) -> Outcome noalloc {
+    if key >> 63 != 0 {
+        send_udp_port(ctx, key, payload, packets, kind, clock, at, site)
+    } else {
+        live_udp_send(ctx, key, payload, packets, kind, clock, at, site)
+    }
+}
+
+@private_kernel
+fn live_udp_send(ctx: u64, key: u64, payload: u64, packets: u64, kind: u8, clock: u64, at: u64, site: u64) -> Outcome noalloc {
     let fd = descriptor(ctx, key, 3, 4)
     let net = udp_scope(ctx, key)
     let addr = rt.stack_alloc(32, 8)
@@ -117,7 +143,7 @@ pub fn hirsel_core_host_udp_send(
         if off > size
             || rt.load64(row + 16) > size - off
             || rt.load8(row) != 0
-            || udp_address(ctx, net, row, addr) == 0 {
+            || udp_address(ctx, net, row, addr, false) == 0 {
             answer = denied()
         } else if rt.load8(row + 44) > 3 || rt.load8(row + 45) > 63 {
             answer = result(0, 0x4000000200000008, 0)
@@ -127,7 +153,7 @@ pub fn hirsel_core_host_udp_send(
     i = 0
     while i < count && answer.error == 0 && answer.status == 0u8 {
         let row = rt.load64(packets) + 48 * i
-        let n = udp_address(ctx, net, row, addr)
+        let n = udp_address(ctx, net, row, addr, false)
         answer = wait_ready(ctx, fd, 4, kind, clock, at, site)
         if answer.status == 0u8 && answer.error == 0 {
             let rc = send_datagram(fd, addr, n, payload, row)

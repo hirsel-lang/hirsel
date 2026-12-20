@@ -1,0 +1,205 @@
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+typedef uintptr_t Word;
+typedef uint8_t (*Entry)(Word, Word, Word);
+typedef uint8_t (*Body)(Word, Word *, Word *);
+typedef struct { Word value, error, written; uint8_t status, kind; } Outcome;
+typedef struct { Word value, error, written; uint8_t status, family; Word hi, lo; uint16_t port; } Address;
+typedef struct { Word size, align, logical, clean; } Value;
+typedef struct { Value input, result; } Layout;
+typedef struct { Word task, available; uint8_t status; } Spawn;
+typedef struct { uint8_t kind; Word causes; uint8_t status; } Join;
+typedef struct { void *data; Word len, cap; } Buffer;
+extern uint8_t hirsel_core_os_run(Word *, Word, Entry);
+extern Spawn hirsel_core_spawn(Word, Word, Word, Word *, Body, Layout, Word);
+extern Join hirsel_core_join(Word, Word, Word *, Word);
+extern void hirsel_core_causes_drop(Word);
+extern Outcome hirsel_core_provide_clock(Word, Word, Word, Word);
+extern Outcome hirsel_core_clock_advance_to(Word, Word, Word, Word);
+extern Outcome hirsel_core_provide_net(Word, Word, Word);
+extern Outcome hirsel_core_host_io(Word, uint8_t, Word, Buffer *, uint8_t, Word);
+extern Address hirsel_core_host_udp_bind(Word, Word, uint8_t, Word, Word, uint16_t, Word *, Word);
+extern Address hirsel_core_host_udp_local_addr(Word, Word, Word);
+extern Outcome hirsel_core_host_udp_open(Word, Word, bool, Word *, Word);
+extern Outcome hirsel_core_host_udp_send(Word, Word, Buffer *, Buffer *, uint8_t, Word, Word, Word);
+extern Outcome hirsel_core_host_udp_recv(Word, Word, Buffer *, Buffer *, uint8_t, Word, Word, Word);
+extern Outcome hirsel_core_host_udp_try_recv(Word, Word, Buffer *, Buffer *, Word);
+extern void hirsel_core_socket_drop(Word, Word);
+extern Outcome hirsel_core_port_next(Word, Word, Word);
+extern Outcome hirsel_core_call_word(Word, Word, Word, Word);
+extern Outcome hirsel_core_call_payload(Word, Word, Word, Buffer *, Word);
+extern Outcome hirsel_core_port_fill(Word, Word, Word, Buffer *, Word);
+extern Outcome hirsel_core_udp_fill_packets(Word, Word, Word, Buffer *, Word);
+extern Outcome hirsel_core_port_reply(Word, Word, Word, Word, Word, Word, Word, Word, Word, Word, Word);
+
+static Word ok(Outcome r) {
+    assert(!r.status && !r.error);
+    return r.value;
+}
+
+static Word request(Word ctx, Word port, Word op, Word a, Word b, Word d) {
+    Outcome next = hirsel_core_port_next(ctx, port, 0);
+    Word call = ok(next);
+    assert(next.written == 1 && call);
+    Word expected[] = {op, a, b, d};
+    for (Word i = 0; i < 4; ++i) assert(ok(hirsel_core_call_word(ctx, call, i, 0)) == expected[i]);
+    return call;
+}
+
+static void reply(Word ctx, Word port, Word call, Word tag, Word a, Word b) {
+    assert(!ok(hirsel_core_port_reply(ctx, port, call, tag, a, b, 0, 0, 0, 0, 0)));
+}
+
+static Word clock_hand;
+static Word opts[] = {4UL | (1536UL << 32), 2048UL | (4096UL << 32), 25UL | (257UL << 32), 0};
+static void binding(Word ctx, Word port) {
+    Word call = request(ctx, port, 22, 0, 0, 0x0a000001);
+    Word tail[] = {4000, opts[0], opts[1], opts[2], 0, 1, 0, 0};
+    for (Word i = 4; i < 12; ++i) assert(ok(hirsel_core_call_word(ctx, call, i, 0)) == tail[i-4]);
+    assert(!ok(hirsel_core_port_reply(ctx, port, call, 17, 81, 0, 0, 0x0a000001, 4000, 1, 0)));
+}
+
+static uint8_t server(Word ctx, Word *result, Word *input) {
+    Word port = *input;
+    binding(ctx, port);
+    Word call = request(ctx, port, 25, 81, 0, 0);
+    assert(!ok(hirsel_core_port_reply(ctx, port, call, 16, 0, 0, 0, 0x0a000001, 4000, 0, 0)));
+    call = request(ctx, port, 21, 0, 4, 1536);
+    assert(!ok(hirsel_core_port_reply(ctx, port, call, 17, 82, 0, 0, 0, 0, 1, 0)));
+    for (Word peer = 81; peer <= 82; ++peer) {
+        call = request(ctx, port, 24, peer, 5, 1);
+        uint8_t bytes[36] = {0};
+        Buffer data = {bytes, 0, sizeof bytes};
+        assert(!ok(hirsel_core_call_payload(ctx, call, 1, &data, 0)));
+        assert(data.len == 5 && !memcmp(data.data, "!ping", 5));
+        data.len = 0;
+        assert(!ok(hirsel_core_call_payload(ctx, call, 2, &data, 0)));
+        uint8_t expected[36] = {[9]=2, [12]=10, [17]=0xa0, [18]=15, [19]=1, [27]=4, [35]=2};
+        assert(data.len == 36 && !memcmp(bytes, expected, sizeof bytes));
+        reply(ctx, port, call, 3, 1, 0);
+    }
+    call = request(ctx, port, 29, 82, 3, 2);
+    reply(ctx, port, call, 18, 0, 0);
+    call = request(ctx, port, 29, 82, 3, 2);
+    Word blocked[8] = {0, 0, 2, 1, 1, 0x0300000a0000UL, 0, 4000UL << 16};
+    Buffer record = {blocked, 1, 1}, byte = {"x", 1, 1};
+    assert(ok(hirsel_core_port_fill(ctx, port, call, &byte, 0)) == 1);
+    assert(ok(hirsel_core_udp_fill_packets(ctx, port, call, &record, 0)) == 1);
+    reply(ctx, port, call, 18, 1, 0);
+
+    Word late = request(ctx, port, 23, 81, 3, 2);
+    assert(ok(hirsel_core_port_fill(ctx, port, late, &byte, 0)) == 1);
+    assert(ok(hirsel_core_udp_fill_packets(ctx, port, late, &record, 0)) == 1);
+    assert(!ok(hirsel_core_clock_advance_to(ctx, clock_hand, 20, 0)));
+    Word other = ok(hirsel_core_provide_net(ctx, 128, 0));
+    for (int fail = 1; fail >= 0; --fail) {
+        call = request(ctx, port, 23, 81, 3, 2);
+        if (fail) {
+            assert(!ok(hirsel_core_udp_fill_packets(ctx, port, late, &record, 0)));
+            assert(ok(hirsel_core_port_reply(ctx, port, late, 18, 1, 0, 0, 0, 0, 0, 0)) == 1);
+        }
+        Buffer bytes = {"ping", 4, 4};
+        assert(ok(hirsel_core_port_fill(ctx, port, call, &bytes, 0)) == 3);
+        Word staged[16] = {0, 123456789, 0, 4, 3, 0x0200000a0000UL, 0, 4000UL << 16 | 2UL << 32};
+        Buffer packets = {staged, 2, 2};
+        assert(!ok(hirsel_core_udp_fill_packets(ctx, other, call, &packets, 0)));
+        Outcome over = hirsel_core_udp_fill_packets(ctx, port, call, &packets, 0);
+        assert(over.error == 1 && over.value == 128 && over.written == 93);
+        packets.len = 1;
+        assert(ok(hirsel_core_udp_fill_packets(ctx, port, call, &packets, 0)) == 1);
+        memset(staged, 0, sizeof staged);
+        if (fail) reply(ctx, port, call, 1, 8, 42);
+        else reply(ctx, port, call, 18, 1, 0);
+    }
+    for (Word peer = 81; peer <= 82; ++peer)
+        reply(ctx, port, request(ctx, port, 8, peer, 0, 0), 0, 0, 0);
+    *result = 1;
+    return 0;
+}
+
+static uint8_t invalid(Word ctx, Word *result, Word *input) {
+    (void)result;
+    Word port = *input;
+    binding(ctx, port);
+    Word call = request(ctx, port, 23, 81, 3, 2);
+    Word record[8] = {0, 0, 2, 3, 3};
+    Buffer packets = {record, 1, 1};
+    assert(ok(hirsel_core_udp_fill_packets(ctx, port, call, &packets, 0)) == 1);
+    Outcome rejected = hirsel_core_port_reply(ctx, port, call, 18, 1, 0, 0, 0, 0, 0, 0);
+    assert(rejected.status == 1);
+    return rejected.status;
+}
+
+static void exercise(Word ctx, Body body) {
+    Word net = ok(hirsel_core_provide_net(ctx, 160, 0));
+    clock_hand = ok(hirsel_core_provide_clock(ctx, 10, 0, 0));
+    Value word = {8, 8, 8, 0};
+    Spawn task = hirsel_core_spawn(ctx, 0, 65536, &net, body, (Layout){word, word}, 0);
+    assert(!task.status && task.task);
+    Word rows[2][15] = {{0, 2, 0, 10, 0, 0, 1, [11]=32, 4000, 4000},
+                        {0, 3, 0, 10, 0, 0, 2, [11]=32, 4000, 4000}};
+    Buffer rules = {rows, 2, 2};
+    Word child = ok(hirsel_core_host_io(ctx, 24, net, &rules, 0, 0));
+    assert(hirsel_core_host_udp_bind(ctx, child, 0, 0, 0x0a000002, 4000, opts, 0).error == 1);
+    Address a = hirsel_core_host_udp_bind(ctx, child, 0, 0, 0x0a000001, 4000, opts, 0);
+    assert(!a.status && !a.error && a.value && a.value != 81 && a.lo == 0x0a000001 && a.port == 4000);
+    char bytes[4] = "!";
+    Word records[24] = {99};
+    Buffer buf = {bytes, 1, 4}, packets = {records, 1, 3};
+    Word result = 0;
+    if (body == invalid) {
+        Outcome r = hirsel_core_host_udp_recv(ctx, a.value, &buf, &packets, 0, 0, 0, 0);
+        assert(r.error == 5 && !r.status && buf.len == 1 && packets.len == 1 && !bytes[1] && !records[8]);
+        Join j = hirsel_core_join(ctx, task.task, &result, 0);
+        assert(!j.status && j.kind == 1 && j.causes);
+        hirsel_core_causes_drop(j.causes);
+        hirsel_core_socket_drop(ctx, a.value);
+        return;
+    }
+    Address local = hirsel_core_host_udp_local_addr(ctx, a.value, 0);
+    assert(!local.error && local.lo == a.lo && local.port == a.port);
+    Word mobile = ok(hirsel_core_host_udp_open(ctx, child, false, opts, 0));
+    assert(hirsel_core_host_udp_try_recv(ctx, mobile, &buf, &packets, 0).error == 1);
+    Word tx[6] = {0, 1, 4, 0x0300000a0000UL, 0, 4000UL << 16 | 2UL << 32};
+    Buffer send = {"!ping", 5, 5}, entries = {tx, 1, 1};
+    assert(hirsel_core_host_udp_send(ctx, a.value, &send, &entries, 0, 0, 0, 0).error == 1);
+    tx[3] = 0x0200000a0000UL;
+    assert(ok(hirsel_core_host_udp_send(ctx, a.value, &send, &entries, 0, 0, 0, 0)) == 1);
+    assert(ok(hirsel_core_host_udp_send(ctx, mobile, &send, &entries, 0, 0, 0, 0)) == 1);
+    assert(!ok(hirsel_core_host_udp_try_recv(ctx, mobile, &buf, &packets, 0)));
+    assert(!ok(hirsel_core_host_udp_try_recv(ctx, mobile, &buf, &packets, 0)));
+    assert(buf.len == 1 && packets.len == 1 && !bytes[1] && !records[8]);
+    Outcome expired = hirsel_core_host_udp_recv(ctx, a.value, &buf, &packets, 1, clock_hand, 20, 0);
+    assert(expired.error == 6 && buf.len == 1 && packets.len == 1 && !bytes[1] && !records[8]);
+    Outcome failed = hirsel_core_host_udp_recv(ctx, a.value, &buf, &packets, 0, 0, 0, 0);
+    assert(failed.error == (8 | 42UL << 32) && buf.len == 1 && packets.len == 1 && !bytes[1] && !records[8]);
+    Outcome got = hirsel_core_host_udp_recv(ctx, a.value, &buf, &packets, 1, clock_hand, 100, 0);
+    assert(ok(got) == 1 && got.written == 3 && buf.len == 4 && !memcmp(bytes, "!pin", 4));
+    assert(packets.len == 2 && records[0] == 99 && records[9] == 123456789 && !records[10]);
+    assert(records[11] == 1 && records[12] == 4 && records[13] == 0x0200000a0000UL);
+    assert(records[15] == (4000UL << 16 | 1UL << 32 | 2UL << 40));
+    hirsel_core_socket_drop(ctx, a.value);
+    hirsel_core_socket_drop(ctx, a.value);
+    assert(hirsel_core_host_udp_local_addr(ctx, a.value, 0).error == 1);
+    hirsel_core_socket_drop(ctx, mobile);
+    Join j = hirsel_core_join(ctx, task.task, &result, 0);
+    assert(!j.status && !j.kind && result == 1);
+}
+
+static uint8_t run(Word ctx, Word cfg, Word out) {
+    (void)cfg;
+    (void)out;
+    exercise(ctx, server);
+    exercise(ctx, invalid);
+    return 0;
+}
+
+int main(void) {
+    Word input[40] = {1048576};
+    assert(!hirsel_core_os_run(input, 0, run));
+    puts("Direct served UDP bind, open, grants, packet staging, invalid replies and release passed");
+}

@@ -1,0 +1,226 @@
+struct UdpSocket { net: u64, family: u64, room: u64, bound: bool, receiving: bool }
+
+@private_kernel
+fn udp_options(ctx: u64, net: u64, opts: u64) -> bool noalloc {
+    let recv = rt.load32(opts + 8)
+    let send = rt.load32(opts + 12)
+    let busy = rt.load32(opts + 16)
+    let flags = rt.load32(opts + 20)
+    let mut valid = (recv | send | busy) <= 0x7fffffff
+        && (flags == 0 || ((flags & 0xfffff0fd) == 1 && (flags & 0xf00) != 0
+            && ((flags & 0x800) == 0 || (flags & 2) != 0)))
+    let mut layer = net_layer(ctx, net)
+    while valid && layer != 0 {
+        let mut i = 0
+        while valid && i < rt.load64(layer + 32) {
+            let rule = layer + 40 + 88 * i
+            if rt.load8(rule) == 10 {
+                valid = recv <= rt.load64(rule + 8) && send <= rt.load64(rule + 16)
+                    && busy <= rt.load64(rule + 24)
+                    && (flags == 0 || rt.load64(rule + (if (flags & 2) == 0 { 40 } else { 48 })) != 0)
+            }
+            i = i + 1
+        }
+        layer = rt.load64(layer + 24)
+    }
+    valid
+}
+
+@private_kernel
+fn create_udp_port(ctx: u64, net: u64, family: u8, hi: u64, lo: u64, port: u16, opts: u64, bind: bool, site: u64) -> AddressOutcome noalloc {
+    let root = net_root(ctx, net)
+    let charge = rt.load32(opts) * rt.load32(opts + 4) + 8
+    if c.hirsel_core_poll_cancel(ctx, site) != 0u8 {
+        no_address(cancelled())
+    } else if net_cell(ctx, root) == 0 || !udp_options(ctx, net, opts)
+        || (bind && !address_allowed(ctx, net, 6, family, hi, lo, port, false)) {
+        no_address(denied())
+    } else {
+        let alloc = c.hirsel_core_alloc(ctx, 0, bytes[UdpSocket], 8, charge, false, 0u8)
+        if alloc.ptr == 0 {
+            c_void.hirsel_core_raise_capacity(ctx, site, alloc.requested, alloc.available)
+            no_address(cancelled())
+        } else {
+            let opened = [21, rt.u64(family), rt.load32(opts), rt.load32(opts + 4),
+                rt.load32(opts + 8), rt.load32(opts + 12), rt.load32(opts + 16), rt.load32(opts + 20), 0]
+            let words = [22, rt.u64(family), hi, lo, rt.u64(port), rt.load64(opts),
+                rt.load64(opts + 8), rt.load64(opts + 16), 0, 1, 0]
+            let reply = rt.stack_alloc(56, 8)
+            let mut r = dispatch(ctx, root, 6, if bind { rt.ptr(words) } else { rt.ptr(opened) }, 0, reply, site)
+            let actual = rt.u16(rt.load64(reply + 40))
+            if r.status == 0u8 && r.error == 0 {
+                r = if !bind || address_allowed(ctx, net, 6, family, hi, lo, actual, false) {
+                    virtual_adopt(ctx, root, r.value, 3)
+                } else { denied() }
+            }
+            if r.status != 0u8 || r.error != 0 {
+                c_void.hirsel_core_free(alloc.ptr, charge)
+                no_address(r)
+            } else {
+                let state = rt.borrow_mut(UdpSocket, alloc.ptr)
+                state.net = net
+                state.family = rt.u64(family)
+                state.room = rt.load32(opts + 4) - 256
+                state.bound = bind
+                state.receiving = bind
+                let row = virtual_row(ctx, r.value, 3, 4, 0)
+                rt.store64(row + 24, alloc.ptr)
+                endpoint(r, family, hi, lo, actual)
+            }
+        }
+    }
+}
+
+@private_kernel
+fn release_udp(ctx: u64, port: u64, row: u64) noalloc {
+    let at = shared_storage(ctx, bytes[RequestRow])
+    let call = rt.borrow_mut(RequestRow, at)
+    rt.store64(at + 16, 8)
+    rt.store64(at + 24, rt.load64(row + 8))
+    // Reserve the provider id and charge until the server takes the notice.
+    rt.store64(row, 1)
+    call.dst = row
+    let queued = c.hirsel_core_shared_request(ctx, port, at, false)
+}
+
+@private_kernel
+fn udp_receiving_enabled(row: u64) -> bool noalloc {
+    let state = rt.borrow(UdpSocket, rt.load64(row + 24))
+    state.receiving
+}
+
+@private_kernel
+fn udp_local(ctx: u64, key: u64, site: u64) -> AddressOutcome noalloc {
+    let owner = rt.stack_alloc(8, 8)
+    let row = virtual_row(ctx, key, 3, 4, owner)
+    if row == 0 || !udp_receiving_enabled(row) { no_address(denied()) }
+    else {
+        let state = rt.borrow(UdpSocket, rt.load64(row + 24))
+        let words = [25, rt.load64(row + 8), 0, 0, 0, 0, 0, 0, 0]
+        let reply = rt.stack_alloc(56, 8)
+        let family = [state.family]
+        let r = dispatch(ctx, rt.load64(owner), 6, rt.ptr(words), rt.ptr(family), reply, site)
+        if r.error != 0 || r.status != 0u8 { no_address(r) }
+        else { endpoint(result(0, 0, 0), rt.u8(state.family), rt.load64(reply + 24),
+            rt.load64(reply + 32), rt.u16(rt.load64(reply + 40))) }
+    }
+}
+
+@private_kernel
+fn deliver_udp(ctx: u64, ingress: u64, stage: u64, buf: u64, packets: u64) -> Outcome noalloc {
+    let n = rt.load64(stage + 16)
+    let mut i = 0
+    let mut used = 0
+    let mut offset = 0
+    let mut count = 0
+    while i < n {
+        let src = rt.load64(stage + 8) + 64 * i
+        let peer = packet_peer(src + 40)
+        let appended = rt.load64(src + 32)
+        if ingress == 0 || address_allowed(ctx, ingress, 7, peer.family, peer.hi, peer.lo, peer.port, false) {
+            let dst = rt.load64(packets) + 64 * (rt.load64(packets + 8) + count)
+            let len = rt.load64(src + 24)
+            rt.zero(dst, 64)
+            if rt.load8(src + 16) < 2 && rt.load8(src + 17) <= 2 {
+                rt.copy(dst + 8, src + 8, 10)
+            } else { rt.store8(dst + 16, 2) }
+            rt.store64(dst + 24, rt.load64(buf + 8) + used)
+            rt.store64(dst + 32, len)
+            rt.copy(dst + 40, src + 40, 20)
+            if len > appended { rt.store8(dst + 60, 1) }
+            rt.store8(dst + 61, rt.load8(src + 60))
+            if appended != 0 { rt.copy(tail_ptr(buf) + used, rt.load64(stage) + offset, appended) }
+            used = used + appended
+            count = count + 1
+        }
+        offset = offset + appended
+        i = i + 1
+    }
+    advance(buf, used)
+    advance(packets, count)
+    result(count, 0, used)
+}
+
+@private_kernel
+fn receive_udp_port(ctx: u64, key: u64, buf: u64, packets: u64, op: u64, kind: u8, clock: u64, at: u64, site: u64) -> Outcome noalloc {
+    let owner = rt.stack_alloc(8, 8)
+    let row = virtual_row(ctx, key, 3, 4, owner)
+    let entries = spare(packets)
+    let room = spare(buf)
+    if row == 0 || rt.load64(rt.load64(owner) + 56) != 0
+        || !udp_receiving_enabled(row) { denied() }
+    else if entries == 0 { result(0, 0, 0) }
+    else {
+        let state = rt.borrow(UdpSocket, rt.load64(row + 24))
+        let limit = if entries > 0xffffffffffff { room } else { shared_min(room, entries * state.room) }
+        if c.hirsel_core_work_steps(ctx, entries, 6, 0, site) != 0u8
+            || c.hirsel_core_work_steps(ctx, limit, 14, 0, site) != 0u8 {
+            cancelled()
+        } else {
+            let words = [op, rt.load64(row + 8), room, entries, 0, 0, 0, 0, 0]
+            let stage = rt.stack_alloc(40, 8)
+            rt.store64(stage + 24, state.family)
+            rt.store64(stage + 32, state.room)
+            let reply = rt.stack_alloc(56, 8)
+            let ingress = if state.bound { 0 } else { state.net }
+            let mut answer = result(0, 0, 0)
+            let mut retry = true
+            while retry {
+                rt.zero(stage, 24)
+                let r = dispatch_until(ctx, rt.load64(owner), 6, rt.ptr(words), stage, reply, kind, clock, at, site)
+                answer = if r.status != 0u8 || r.error != 0 { r }
+                    else { deliver_udp(ctx, ingress, stage, buf, packets) }
+                c_void.hirsel_core_free(rt.load64(stage), 0)
+                c_void.hirsel_core_free(rt.load64(stage + 8), 0)
+                retry = op == 23 && answer.value == 0 && answer.error == 0 && answer.status == 0u8
+            }
+            answer
+        }
+    }
+}
+
+@private_kernel
+fn send_udp_port(ctx: u64, key: u64, payload: u64, packets: u64, kind: u8, clock: u64, at: u64, site: u64) -> Outcome noalloc {
+    let owner = rt.stack_alloc(8, 8)
+    let row = virtual_row(ctx, key, 3, 4, owner)
+    let count = rt.load64(packets + 8)
+    let size = rt.load64(payload + 8)
+    if row == 0 || count > 0x2aaaaaaaaaaaaaa { denied() }
+    else if c.hirsel_core_work_steps(ctx, count, 6, 0, site) != 0u8 { cancelled() }
+    else {
+        let state = rt.borrow_mut(UdpSocket, rt.load64(row + 24))
+        let max = if state.family == 0 { 65507 } else { 65527 }
+        let data = c.hirsel_core_alloc_admitted(ctx, 0, count * 36, 8, 0u8)
+        let mut i = 0
+        let mut sum = 0
+        let mut answer = result(0, 0, 0)
+        while i < count && answer.error == 0 {
+            let tx = rt.load64(packets) + 48 * i
+            let off = rt.load64(tx + 8)
+            let n = rt.load64(tx + 16)
+            if rt.load8(tx) != 0 || rt.load8(tx + 24) != state.family || rt.load8(tx + 44) > 3
+                || udp_address(ctx, state.net, tx, data + 36 * i, true) == 0 {
+                answer = denied()
+            } else if n > max { answer = result(0, 12 | (max << 32), 0) }
+            else if off > size || n > size - off || sum + n < sum { answer = denied() }
+            else { sum = sum + n }
+            i = i + 1
+        }
+        if answer.error == 0 {
+            if c.hirsel_core_work_steps(ctx, sum, 14, 0, site) != 0u8 { answer = cancelled() }
+            else {
+                let words = [24, rt.load64(row + 8), size, count, 0, 0, 0, 0, 0]
+                let encoded = [data, count * 36, count * 36]
+                let fields = [payload, rt.ptr(encoded)]
+                let reply = rt.stack_alloc(56, 8)
+                answer = dispatch_until(ctx, rt.load64(owner), 6, rt.ptr(words), rt.ptr(fields), reply, kind, clock, at, site)
+                if answer.status == 0u8 && answer.error == 0 {
+                    if answer.value != 0 { state.receiving = true }
+                    answer = result(answer.value, 0, answer.value)
+                }
+            }
+        }
+        c_void.hirsel_core_free(data, 0)
+        answer
+    }
+}
