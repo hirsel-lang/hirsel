@@ -1,12 +1,11 @@
 import OwnSoundness.Fixture
 
 /-!
-# Every body of `crates/hirsel-core-ir/src/tests/own*.rs`, as `wf::own` sees it
+# Frozen bodies of an earlier CoreIR ownership analysis
 
-Written by `crates/hirsel-core-ir/src/wf/own_proof.rs`; the test
-`own_proof_fixture_matches_every_own_body` checks this file is what it writes. Each `Prog`
-holds the tables and acts `prepare` builds and each table of rows the block start
-states `solve` reaches. `Fixture.lean` says what each verdict states.
+Each `Prog` holds the tables and acts that analysis built for one of its test bodies, and
+each table of rows the block start states it reached. The analysis no longer ships and
+nothing regenerates this file. `Fixture.lean` says what each verdict states.
 -/
 
 namespace Hirsel.CoreIR.Own.Fixture

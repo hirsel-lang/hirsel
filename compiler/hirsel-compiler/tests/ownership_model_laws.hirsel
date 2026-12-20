@@ -1,0 +1,760 @@
+// The shipping checker, lowering and an independent evaluator against the Lean ownership
+// model of proofs/core-ir. Each line of `ownership_model_cases` is a body over a resource `x`,
+// an owned local (`o`) or a view parameter (`w`), in the code of
+// proofs/core-ir/OwnSoundness/Correspondence.lean: `r` reads `x`, `d` drops it, `m` moves it
+// to a fresh local, `a` assigns it, `v` reads the view of the enclosing `{..}` anchor block,
+// `x` exits, `f` fails, `(yes|no)` branches on a run-time flag and `[body]` loops twice.
+//
+// The second field is what the model says of the body lowered to its `Prog`: accepted, or a
+// run of its machine to the fault named. The kernel checks each, and the Lean build checks
+// this table is the one the model, the ownership rules and the finalization rules give. The
+// third field is what the checker must do: refuse with that message, or accept, and then the
+// lowered program must print that output with every block freed, returning or failing as
+// stated. A `strict` refusal is one the rules make where the model faults on no run.
+@test
+fn checker_and_lowering_agree_with_the_ownership_model() -> Result[(), ()] {
+    let table = ownership_model_cases()
+    let raw = string.as_bytes(table)
+    let mut wrong = ""
+    let mut n = 0u64
+    let mut lo = 0u64
+    for i in 0u64 .. list.len(raw) {
+        if raw[i] != b'\n' {
+            continue
+        }
+        let line = string.from(string.slice(table, lo, i))
+        lo = i + 1
+        if line == "" {
+            continue
+        }
+        n += 1
+        if let Error(why) = om_case(line) {
+            string.push(mut wrong, "\(line)\n    \(why)\n")
+        }
+    }
+    if wrong != "" {
+        fail(wrong)
+    }
+    assert(n > 0)
+    Ok(())
+}
+
+fn om_case(line: String) -> Result[(), String] {
+    let Some((head, rest)) = string.split_once(line, " :: ") else {
+        return Error("malformed line")
+    }
+    let Some((_, verdict)) = string.split_once(rest, " :: ") else {
+        return Error("malformed line")
+    }
+    let borrowed = string.starts_with(head, "w ")
+    let code = string.from(string.slice(head, 2, list.len(string.as_bytes(head))))
+    let text = om_program(borrowed, code)
+    let plain = match string.strip_prefix(verdict, "strict ") {
+        Some(tail) => string.from(tail),
+        None => string.from(verdict),
+    }
+    if let Some(message) = string.strip_prefix(plain, "refused ") {
+        return match checked(text) {
+            Ok(()) => Error("accepted"),
+            Error(got) => if got == message {
+                Ok(())
+            } else {
+                Error("refused: \(got)")
+            },
+        }
+    }
+    let Some(printed) = string.strip_prefix(plain, "prints ") else {
+        return Error("malformed verdict")
+    }
+    let (out, ends) = match string.strip_suffix(printed, " then fails") {
+        Some(o) => (string.from(o), false),
+        None => (string.from(printed), true),
+    }
+    if let Error(got) = checked(text) {
+        return Error("refused: \(got)")
+    }
+    let ran = rn_run(text)
+    let returned = match ran.result {
+        Some(words) => list.len(words) == 1 && words[0] == 7,
+        None => false,
+    }
+    if ran.out != out || ran.leaked != 0 || returned != ends || ran.result == None && ends {
+        return Error("printed \(ran.out), \(ran.leaked) blocks left, returned \(returned)")
+    }
+    Ok(())
+}
+
+fn om_program(borrowed: bool, code: String) -> String {
+    let mut g = OmGen(code: clone(string.as_bytes(code)), at: 0, names: 0, tags: 0, text: "")
+    om_block(mut g, "    ")
+    let (signature, entry, call) = if borrowed {
+        ("flag: bool, x: Note, out: Stdout", "    let a = note(out, \"a\")\n", "a, out")
+    } else {
+        ("flag: bool, out: Stdout", "", "out")
+    }
+    let own = if borrowed {
+        ""
+    } else {
+        "    let mut x = note(out, \"a\")\n"
+    }
+    "\(rn_note())fn observe(x: Note, out: Stdout) waits { mark(out, \".\") }\nfn exercise(\(signature)) waits {\n\(own)\(g.text)    mark(out, \"|\")\n}\nfn main(out: Stdout) -> u64 waits {\n\(entry)    exercise(false, \(call))\n    mark(out, \"!\")\n    exercise(true, \(call))\n    mark(out, \"!\")\n    7\n}\n"
+}
+
+type OmGen {
+    code: Bytes,
+    at: u64,
+    names: u64,
+    tags: u64,
+    text: String
+}
+
+fn om_line(mut g: OmGen, indent: String, s: String) {
+    string.push(mut g.text, indent)
+    string.push(mut g.text, s)
+    string.push(mut g.text, "\n")
+}
+
+fn om_close(mut g: OmGen, c: u8) {
+    if g.at >= list.len(g.code) || g.code[g.at] != c {
+        fail("unbalanced case code")
+    }
+    g.at += 1
+}
+
+// One block of the code, up to the `|`, `)`, `]` or `}` that ends it.
+fn om_block(mut g: OmGen, indent: String) {
+    let inner = "\(indent)    "
+    while g.at < list.len(g.code) {
+        let c = g.code[g.at]
+        if c == b'|' || c == b')' || c == b']' || c == b'}' {
+            return
+        }
+        g.at += 1
+        if c == b'r' {
+            om_line(mut g, indent, "observe(x, out)")
+        } else if c == b'd' {
+            om_line(mut g, indent, "drop(take x)")
+        } else if c == b'm' {
+            g.names += 1
+            let y = "let y\(g.names) = take x"
+            om_line(mut g, indent, y)
+            om_line(mut g, indent, "mark(out, \"<\")")
+        } else if c == b'a' {
+            let tag = string.slice("bcdefghijklmnopq", g.tags, g.tags + 1)
+            g.tags += 1
+            om_line(mut g, indent, "x = note(out, \"\(tag)\")")
+        } else if c == b'v' {
+            om_line(mut g, indent, "observe(v, out)")
+        } else if c == b'x' {
+            om_line(mut g, indent, "mark(out, \"r\")")
+            om_line(mut g, indent, "return")
+        } else if c == b'f' {
+            om_line(mut g, indent, "core.fail(\"f\")")
+        } else if c == b'(' {
+            om_line(mut g, indent, "if flag {")
+            om_block(mut g, inner)
+            om_close(mut g, b'|')
+            om_line(mut g, indent, "} else {")
+            om_block(mut g, inner)
+            om_close(mut g, b')')
+            om_line(mut g, indent, "}")
+        } else if c == b'[' {
+            g.names += 1
+            let k = "n\(g.names)"
+            om_line(mut g, indent, "let mut \(k) = 0u64")
+            om_line(mut g, indent, "while \(k) < 2 {")
+            om_line(mut g, inner, "\(k) += 1")
+            om_block(mut g, inner)
+            om_close(mut g, b']')
+            om_line(mut g, indent, "}")
+        } else if c == b'{' {
+            om_line(mut g, indent, "{")
+            om_line(mut g, inner, "let v: View[Note] = view x")
+            om_block(mut g, inner)
+            om_close(mut g, b'}')
+            om_line(mut g, indent, "}")
+        } else {
+            fail("unknown case code")
+        }
+    }
+}
+
+fn ownership_model_cases() -> String {
+    #|o  :: accept :: prints |a!|a!
+    #|o r :: accept :: prints .|a!.|a!
+    #|o d :: accept :: prints a|!a|!
+    #|o m :: accept :: prints <|a!<|a!
+    #|o a :: accept :: prints a|b!a|b!
+    #|o rr :: accept :: prints ..|a!..|a!
+    #|o rd :: accept :: prints .a|!.a|!
+    #|o rm :: accept :: prints .<|a!.<|a!
+    #|o ra :: accept :: prints .a|b!.a|b!
+    #|o dr :: reject use after drop :: refused `x` was moved
+    #|o dd :: reject double drop :: refused `x` was moved
+    #|o dm :: reject double drop :: refused `x` was moved
+    #|o da :: accept :: prints a|b!a|b!
+    #|o mr :: reject use after drop :: refused `x` was moved
+    #|o md :: reject double drop :: refused `x` was moved
+    #|o mm :: reject double drop :: refused `x` was moved
+    #|o ma :: accept :: prints <|ab!<|ab!
+    #|o ar :: accept :: prints a.|b!a.|b!
+    #|o ad :: accept :: prints ab|!ab|!
+    #|o am :: accept :: prints a<|b!a<|b!
+    #|o aa :: accept :: prints ab|c!ab|c!
+    #|o rrr :: accept :: prints ...|a!...|a!
+    #|o rrd :: accept :: prints ..a|!..a|!
+    #|o rrm :: accept :: prints ..<|a!..<|a!
+    #|o rra :: accept :: prints ..a|b!..a|b!
+    #|o rdr :: reject use after drop :: refused `x` was moved
+    #|o rdd :: reject double drop :: refused `x` was moved
+    #|o rdm :: reject double drop :: refused `x` was moved
+    #|o rda :: accept :: prints .a|b!.a|b!
+    #|o rmr :: reject use after drop :: refused `x` was moved
+    #|o rmd :: reject double drop :: refused `x` was moved
+    #|o rmm :: reject double drop :: refused `x` was moved
+    #|o rma :: accept :: prints .<|ab!.<|ab!
+    #|o rar :: accept :: prints .a.|b!.a.|b!
+    #|o rad :: accept :: prints .ab|!.ab|!
+    #|o ram :: accept :: prints .a<|b!.a<|b!
+    #|o raa :: accept :: prints .ab|c!.ab|c!
+    #|o drr :: reject use after drop :: refused `x` was moved
+    #|o drd :: reject use after drop :: refused `x` was moved
+    #|o drm :: reject use after drop :: refused `x` was moved
+    #|o dra :: reject use after drop :: refused `x` was moved
+    #|o ddr :: reject double drop :: refused `x` was moved
+    #|o ddd :: reject double drop :: refused `x` was moved
+    #|o ddm :: reject double drop :: refused `x` was moved
+    #|o dda :: reject double drop :: refused `x` was moved
+    #|o dmr :: reject double drop :: refused `x` was moved
+    #|o dmd :: reject double drop :: refused `x` was moved
+    #|o dmm :: reject double drop :: refused `x` was moved
+    #|o dma :: reject double drop :: refused `x` was moved
+    #|o dar :: accept :: prints a.|b!a.|b!
+    #|o dad :: accept :: prints ab|!ab|!
+    #|o dam :: accept :: prints a<|b!a<|b!
+    #|o daa :: accept :: prints ab|c!ab|c!
+    #|o mrr :: reject use after drop :: refused `x` was moved
+    #|o mrd :: reject use after drop :: refused `x` was moved
+    #|o mrm :: reject use after drop :: refused `x` was moved
+    #|o mra :: reject use after drop :: refused `x` was moved
+    #|o mdr :: reject double drop :: refused `x` was moved
+    #|o mdd :: reject double drop :: refused `x` was moved
+    #|o mdm :: reject double drop :: refused `x` was moved
+    #|o mda :: reject double drop :: refused `x` was moved
+    #|o mmr :: reject double drop :: refused `x` was moved
+    #|o mmd :: reject double drop :: refused `x` was moved
+    #|o mmm :: reject double drop :: refused `x` was moved
+    #|o mma :: reject double drop :: refused `x` was moved
+    #|o mar :: accept :: prints <.|ab!<.|ab!
+    #|o mad :: accept :: prints <b|a!<b|a!
+    #|o mam :: accept :: prints <<|ba!<<|ba!
+    #|o maa :: accept :: prints <b|ac!<b|ac!
+    #|o arr :: accept :: prints a..|b!a..|b!
+    #|o ard :: accept :: prints a.b|!a.b|!
+    #|o arm :: accept :: prints a.<|b!a.<|b!
+    #|o ara :: accept :: prints a.b|c!a.b|c!
+    #|o adr :: reject use after drop :: refused `x` was moved
+    #|o add :: reject double drop :: refused `x` was moved
+    #|o adm :: reject double drop :: refused `x` was moved
+    #|o ada :: accept :: prints ab|c!ab|c!
+    #|o amr :: reject use after drop :: refused `x` was moved
+    #|o amd :: reject double drop :: refused `x` was moved
+    #|o amm :: reject double drop :: refused `x` was moved
+    #|o ama :: accept :: prints a<|bc!a<|bc!
+    #|o aar :: accept :: prints ab.|c!ab.|c!
+    #|o aad :: accept :: prints abc|!abc|!
+    #|o aam :: accept :: prints ab<|c!ab<|c!
+    #|o aaa :: accept :: prints abc|d!abc|d!
+    #|o (|) :: accept :: prints |a!|a!
+    #|o (|)r :: accept :: prints .|a!.|a!
+    #|o (|)d :: accept :: prints a|!a|!
+    #|o (|)a :: accept :: prints a|b!a|b!
+    #|o (|r) :: accept :: prints .|a!|a!
+    #|o (|r)r :: accept :: prints ..|a!.|a!
+    #|o (|r)d :: accept :: prints .a|!a|!
+    #|o (|r)a :: accept :: prints .a|b!a|b!
+    #|o (|d) :: accept :: prints a|!|a!
+    #|o (|d)r :: reject use after drop :: refused `x` may have been moved
+    #|o (|d)d :: reject double drop :: refused `x` may have been moved
+    #|o (|d)a :: accept :: prints a|b!a|b!
+    #|o (|m) :: accept :: prints <a|!|a!
+    #|o (|m)r :: reject use after drop :: refused `x` may have been moved
+    #|o (|m)d :: reject double drop :: refused `x` may have been moved
+    #|o (|m)a :: accept :: prints <a|b!a|b!
+    #|o (|a) :: accept :: prints a|b!|a!
+    #|o (|a)r :: accept :: prints a.|b!.|a!
+    #|o (|a)d :: accept :: prints ab|!a|!
+    #|o (|a)a :: accept :: prints ab|c!a|c!
+    #|o (|x) :: accept :: prints ra!|a!
+    #|o (|x)r :: accept :: prints ra!.|a!
+    #|o (|x)d :: accept :: prints ra!a|!
+    #|o (|x)a :: accept :: prints ra!a|b!
+    #|o (|f) :: accept :: prints a then fails
+    #|o (|f)r :: accept :: prints a then fails
+    #|o (|f)d :: accept :: prints a then fails
+    #|o (|f)a :: accept :: prints a then fails
+    #|o (|dx) :: accept :: prints ar!|a!
+    #|o (|dx)r :: accept :: prints ar!.|a!
+    #|o (|dx)d :: accept :: prints ar!a|!
+    #|o (|dx)a :: accept :: prints ar!a|b!
+    #|o (|da) :: accept :: prints a|b!|a!
+    #|o (|da)r :: accept :: prints a.|b!.|a!
+    #|o (|da)d :: accept :: prints ab|!a|!
+    #|o (|da)a :: accept :: prints ab|c!a|c!
+    #|o (r|) :: accept :: prints |a!.|a!
+    #|o (r|)r :: accept :: prints .|a!..|a!
+    #|o (r|)d :: accept :: prints a|!.a|!
+    #|o (r|)a :: accept :: prints a|b!.a|b!
+    #|o (r|r) :: accept :: prints .|a!.|a!
+    #|o (r|r)r :: accept :: prints ..|a!..|a!
+    #|o (r|r)d :: accept :: prints .a|!.a|!
+    #|o (r|r)a :: accept :: prints .a|b!.a|b!
+    #|o (r|d) :: accept :: prints a|!.|a!
+    #|o (r|d)r :: reject use after drop :: refused `x` may have been moved
+    #|o (r|d)d :: reject double drop :: refused `x` may have been moved
+    #|o (r|d)a :: accept :: prints a|b!.a|b!
+    #|o (r|m) :: accept :: prints <a|!.|a!
+    #|o (r|m)r :: reject use after drop :: refused `x` may have been moved
+    #|o (r|m)d :: reject double drop :: refused `x` may have been moved
+    #|o (r|m)a :: accept :: prints <a|b!.a|b!
+    #|o (r|a) :: accept :: prints a|b!.|a!
+    #|o (r|a)r :: accept :: prints a.|b!..|a!
+    #|o (r|a)d :: accept :: prints ab|!.a|!
+    #|o (r|a)a :: accept :: prints ab|c!.a|c!
+    #|o (r|x) :: accept :: prints ra!.|a!
+    #|o (r|x)r :: accept :: prints ra!..|a!
+    #|o (r|x)d :: accept :: prints ra!.a|!
+    #|o (r|x)a :: accept :: prints ra!.a|b!
+    #|o (r|f) :: accept :: prints a then fails
+    #|o (r|f)r :: accept :: prints a then fails
+    #|o (r|f)d :: accept :: prints a then fails
+    #|o (r|f)a :: accept :: prints a then fails
+    #|o (r|dx) :: accept :: prints ar!.|a!
+    #|o (r|dx)r :: accept :: prints ar!..|a!
+    #|o (r|dx)d :: accept :: prints ar!.a|!
+    #|o (r|dx)a :: accept :: prints ar!.a|b!
+    #|o (r|da) :: accept :: prints a|b!.|a!
+    #|o (r|da)r :: accept :: prints a.|b!..|a!
+    #|o (r|da)d :: accept :: prints ab|!.a|!
+    #|o (r|da)a :: accept :: prints ab|c!.a|c!
+    #|o (d|) :: accept :: prints |a!a|!
+    #|o (d|)r :: reject use after drop :: refused `x` may have been moved
+    #|o (d|)d :: reject double drop :: refused `x` may have been moved
+    #|o (d|)a :: accept :: prints a|b!a|b!
+    #|o (d|r) :: accept :: prints .|a!a|!
+    #|o (d|r)r :: reject use after drop :: refused `x` may have been moved
+    #|o (d|r)d :: reject double drop :: refused `x` may have been moved
+    #|o (d|r)a :: accept :: prints .a|b!a|b!
+    #|o (d|d) :: accept :: prints a|!a|!
+    #|o (d|d)r :: reject use after drop :: refused `x` was moved
+    #|o (d|d)d :: reject double drop :: refused `x` was moved
+    #|o (d|d)a :: accept :: prints a|b!a|b!
+    #|o (d|m) :: accept :: prints <a|!a|!
+    #|o (d|m)r :: reject use after drop :: refused `x` was moved
+    #|o (d|m)d :: reject double drop :: refused `x` was moved
+    #|o (d|m)a :: accept :: prints <a|b!a|b!
+    #|o (d|a) :: accept :: prints a|b!a|!
+    #|o (d|a)r :: reject use after drop :: refused `x` may have been moved
+    #|o (d|a)d :: reject double drop :: refused `x` may have been moved
+    #|o (d|a)a :: accept :: prints ab|c!a|c!
+    #|o (d|x) :: accept :: prints ra!a|!
+    #|o (d|x)r :: reject use after drop :: refused `x` was moved
+    #|o (d|x)d :: reject double drop :: refused `x` was moved
+    #|o (d|x)a :: accept :: prints ra!a|b!
+    #|o (d|f) :: accept :: prints a then fails
+    #|o (d|f)r :: reject use after drop :: refused `x` was moved
+    #|o (d|f)d :: reject double drop :: refused `x` was moved
+    #|o (d|f)a :: accept :: prints a then fails
+    #|o (d|dx) :: accept :: prints ar!a|!
+    #|o (d|dx)r :: reject use after drop :: refused `x` was moved
+    #|o (d|dx)d :: reject double drop :: refused `x` was moved
+    #|o (d|dx)a :: accept :: prints ar!a|b!
+    #|o (d|da) :: accept :: prints a|b!a|!
+    #|o (d|da)r :: reject use after drop :: refused `x` may have been moved
+    #|o (d|da)d :: reject double drop :: refused `x` may have been moved
+    #|o (d|da)a :: accept :: prints ab|c!a|c!
+    #|o (m|) :: accept :: prints |a!<a|!
+    #|o (m|)r :: reject use after drop :: refused `x` may have been moved
+    #|o (m|)d :: reject double drop :: refused `x` may have been moved
+    #|o (m|)a :: accept :: prints a|b!<a|b!
+    #|o (m|r) :: accept :: prints .|a!<a|!
+    #|o (m|r)r :: reject use after drop :: refused `x` may have been moved
+    #|o (m|r)d :: reject double drop :: refused `x` may have been moved
+    #|o (m|r)a :: accept :: prints .a|b!<a|b!
+    #|o (m|d) :: accept :: prints a|!<a|!
+    #|o (m|d)r :: reject use after drop :: refused `x` was moved
+    #|o (m|d)d :: reject double drop :: refused `x` was moved
+    #|o (m|d)a :: accept :: prints a|b!<a|b!
+    #|o (m|m) :: accept :: prints <a|!<a|!
+    #|o (m|m)r :: reject use after drop :: refused `x` was moved
+    #|o (m|m)d :: reject double drop :: refused `x` was moved
+    #|o (m|m)a :: accept :: prints <a|b!<a|b!
+    #|o (m|a) :: accept :: prints a|b!<a|!
+    #|o (m|a)r :: reject use after drop :: refused `x` may have been moved
+    #|o (m|a)d :: reject double drop :: refused `x` may have been moved
+    #|o (m|a)a :: accept :: prints ab|c!<a|c!
+    #|o (m|x) :: accept :: prints ra!<a|!
+    #|o (m|x)r :: reject use after drop :: refused `x` was moved
+    #|o (m|x)d :: reject double drop :: refused `x` was moved
+    #|o (m|x)a :: accept :: prints ra!<a|b!
+    #|o (m|f) :: accept :: prints a then fails
+    #|o (m|f)r :: reject use after drop :: refused `x` was moved
+    #|o (m|f)d :: reject double drop :: refused `x` was moved
+    #|o (m|f)a :: accept :: prints a then fails
+    #|o (m|dx) :: accept :: prints ar!<a|!
+    #|o (m|dx)r :: reject use after drop :: refused `x` was moved
+    #|o (m|dx)d :: reject double drop :: refused `x` was moved
+    #|o (m|dx)a :: accept :: prints ar!<a|b!
+    #|o (m|da) :: accept :: prints a|b!<a|!
+    #|o (m|da)r :: reject use after drop :: refused `x` may have been moved
+    #|o (m|da)d :: reject double drop :: refused `x` may have been moved
+    #|o (m|da)a :: accept :: prints ab|c!<a|c!
+    #|o (a|) :: accept :: prints |a!a|b!
+    #|o (a|)r :: accept :: prints .|a!a.|b!
+    #|o (a|)d :: accept :: prints a|!ab|!
+    #|o (a|)a :: accept :: prints a|c!ab|c!
+    #|o (a|r) :: accept :: prints .|a!a|b!
+    #|o (a|r)r :: accept :: prints ..|a!a.|b!
+    #|o (a|r)d :: accept :: prints .a|!ab|!
+    #|o (a|r)a :: accept :: prints .a|c!ab|c!
+    #|o (a|d) :: accept :: prints a|!a|b!
+    #|o (a|d)r :: reject use after drop :: refused `x` may have been moved
+    #|o (a|d)d :: reject double drop :: refused `x` may have been moved
+    #|o (a|d)a :: accept :: prints a|c!ab|c!
+    #|o (a|m) :: accept :: prints <a|!a|b!
+    #|o (a|m)r :: reject use after drop :: refused `x` may have been moved
+    #|o (a|m)d :: reject double drop :: refused `x` may have been moved
+    #|o (a|m)a :: accept :: prints <a|c!ab|c!
+    #|o (a|a) :: accept :: prints a|c!a|b!
+    #|o (a|a)r :: accept :: prints a.|c!a.|b!
+    #|o (a|a)d :: accept :: prints ac|!ab|!
+    #|o (a|a)a :: accept :: prints ac|d!ab|d!
+    #|o (a|x) :: accept :: prints ra!a|b!
+    #|o (a|x)r :: accept :: prints ra!a.|b!
+    #|o (a|x)d :: accept :: prints ra!ab|!
+    #|o (a|x)a :: accept :: prints ra!ab|c!
+    #|o (a|f) :: accept :: prints a then fails
+    #|o (a|f)r :: accept :: prints a then fails
+    #|o (a|f)d :: accept :: prints a then fails
+    #|o (a|f)a :: accept :: prints a then fails
+    #|o (a|dx) :: accept :: prints ar!a|b!
+    #|o (a|dx)r :: accept :: prints ar!a.|b!
+    #|o (a|dx)d :: accept :: prints ar!ab|!
+    #|o (a|dx)a :: accept :: prints ar!ab|c!
+    #|o (a|da) :: accept :: prints a|c!a|b!
+    #|o (a|da)r :: accept :: prints a.|c!a.|b!
+    #|o (a|da)d :: accept :: prints ac|!ab|!
+    #|o (a|da)a :: accept :: prints ac|d!ab|d!
+    #|o (x|) :: accept :: prints |a!ra!
+    #|o (x|)r :: accept :: prints .|a!ra!
+    #|o (x|)d :: accept :: prints a|!ra!
+    #|o (x|)a :: accept :: prints a|b!ra!
+    #|o (x|r) :: accept :: prints .|a!ra!
+    #|o (x|r)r :: accept :: prints ..|a!ra!
+    #|o (x|r)d :: accept :: prints .a|!ra!
+    #|o (x|r)a :: accept :: prints .a|b!ra!
+    #|o (x|d) :: accept :: prints a|!ra!
+    #|o (x|d)r :: reject use after drop :: refused `x` was moved
+    #|o (x|d)d :: reject double drop :: refused `x` was moved
+    #|o (x|d)a :: accept :: prints a|b!ra!
+    #|o (x|m) :: accept :: prints <a|!ra!
+    #|o (x|m)r :: reject use after drop :: refused `x` was moved
+    #|o (x|m)d :: reject double drop :: refused `x` was moved
+    #|o (x|m)a :: accept :: prints <a|b!ra!
+    #|o (x|a) :: accept :: prints a|b!ra!
+    #|o (x|a)r :: accept :: prints a.|b!ra!
+    #|o (x|a)d :: accept :: prints ab|!ra!
+    #|o (x|a)a :: accept :: prints ab|c!ra!
+    #|o (x|x) :: accept :: prints ra!ra!
+    #|o (x|f) :: accept :: prints a then fails
+    #|o (x|dx) :: accept :: prints ar!ra!
+    #|o (x|da) :: accept :: prints a|b!ra!
+    #|o (x|da)r :: accept :: prints a.|b!ra!
+    #|o (x|da)d :: accept :: prints ab|!ra!
+    #|o (x|da)a :: accept :: prints ab|c!ra!
+    #|o (f|) :: accept :: prints |a!a then fails
+    #|o (f|)r :: accept :: prints .|a!a then fails
+    #|o (f|)d :: accept :: prints a|!a then fails
+    #|o (f|)a :: accept :: prints a|b!a then fails
+    #|o (f|r) :: accept :: prints .|a!a then fails
+    #|o (f|r)r :: accept :: prints ..|a!a then fails
+    #|o (f|r)d :: accept :: prints .a|!a then fails
+    #|o (f|r)a :: accept :: prints .a|b!a then fails
+    #|o (f|d) :: accept :: prints a|!a then fails
+    #|o (f|d)r :: reject use after drop :: refused `x` was moved
+    #|o (f|d)d :: reject double drop :: refused `x` was moved
+    #|o (f|d)a :: accept :: prints a|b!a then fails
+    #|o (f|m) :: accept :: prints <a|!a then fails
+    #|o (f|m)r :: reject use after drop :: refused `x` was moved
+    #|o (f|m)d :: reject double drop :: refused `x` was moved
+    #|o (f|m)a :: accept :: prints <a|b!a then fails
+    #|o (f|a) :: accept :: prints a|b!a then fails
+    #|o (f|a)r :: accept :: prints a.|b!a then fails
+    #|o (f|a)d :: accept :: prints ab|!a then fails
+    #|o (f|a)a :: accept :: prints ab|c!a then fails
+    #|o (f|x) :: accept :: prints ra!a then fails
+    #|o (f|f) :: accept :: prints a then fails
+    #|o (f|dx) :: accept :: prints ar!a then fails
+    #|o (f|da) :: accept :: prints a|b!a then fails
+    #|o (f|da)r :: accept :: prints a.|b!a then fails
+    #|o (f|da)d :: accept :: prints ab|!a then fails
+    #|o (f|da)a :: accept :: prints ab|c!a then fails
+    #|o (dx|) :: accept :: prints |a!ar!
+    #|o (dx|)r :: accept :: prints .|a!ar!
+    #|o (dx|)d :: accept :: prints a|!ar!
+    #|o (dx|)a :: accept :: prints a|b!ar!
+    #|o (dx|r) :: accept :: prints .|a!ar!
+    #|o (dx|r)r :: accept :: prints ..|a!ar!
+    #|o (dx|r)d :: accept :: prints .a|!ar!
+    #|o (dx|r)a :: accept :: prints .a|b!ar!
+    #|o (dx|d) :: accept :: prints a|!ar!
+    #|o (dx|d)r :: reject use after drop :: refused `x` was moved
+    #|o (dx|d)d :: reject double drop :: refused `x` was moved
+    #|o (dx|d)a :: accept :: prints a|b!ar!
+    #|o (dx|m) :: accept :: prints <a|!ar!
+    #|o (dx|m)r :: reject use after drop :: refused `x` was moved
+    #|o (dx|m)d :: reject double drop :: refused `x` was moved
+    #|o (dx|m)a :: accept :: prints <a|b!ar!
+    #|o (dx|a) :: accept :: prints a|b!ar!
+    #|o (dx|a)r :: accept :: prints a.|b!ar!
+    #|o (dx|a)d :: accept :: prints ab|!ar!
+    #|o (dx|a)a :: accept :: prints ab|c!ar!
+    #|o (dx|x) :: accept :: prints ra!ar!
+    #|o (dx|f) :: accept :: prints a then fails
+    #|o (dx|dx) :: accept :: prints ar!ar!
+    #|o (dx|da) :: accept :: prints a|b!ar!
+    #|o (dx|da)r :: accept :: prints a.|b!ar!
+    #|o (dx|da)d :: accept :: prints ab|!ar!
+    #|o (dx|da)a :: accept :: prints ab|c!ar!
+    #|o (da|) :: accept :: prints |a!a|b!
+    #|o (da|)r :: accept :: prints .|a!a.|b!
+    #|o (da|)d :: accept :: prints a|!ab|!
+    #|o (da|)a :: accept :: prints a|c!ab|c!
+    #|o (da|r) :: accept :: prints .|a!a|b!
+    #|o (da|r)r :: accept :: prints ..|a!a.|b!
+    #|o (da|r)d :: accept :: prints .a|!ab|!
+    #|o (da|r)a :: accept :: prints .a|c!ab|c!
+    #|o (da|d) :: accept :: prints a|!a|b!
+    #|o (da|d)r :: reject use after drop :: refused `x` may have been moved
+    #|o (da|d)d :: reject double drop :: refused `x` may have been moved
+    #|o (da|d)a :: accept :: prints a|c!ab|c!
+    #|o (da|m) :: accept :: prints <a|!a|b!
+    #|o (da|m)r :: reject use after drop :: refused `x` may have been moved
+    #|o (da|m)d :: reject double drop :: refused `x` may have been moved
+    #|o (da|m)a :: accept :: prints <a|c!ab|c!
+    #|o (da|a) :: accept :: prints a|c!a|b!
+    #|o (da|a)r :: accept :: prints a.|c!a.|b!
+    #|o (da|a)d :: accept :: prints ac|!ab|!
+    #|o (da|a)a :: accept :: prints ac|d!ab|d!
+    #|o (da|x) :: accept :: prints ra!a|b!
+    #|o (da|x)r :: accept :: prints ra!a.|b!
+    #|o (da|x)d :: accept :: prints ra!ab|!
+    #|o (da|x)a :: accept :: prints ra!ab|c!
+    #|o (da|f) :: accept :: prints a then fails
+    #|o (da|f)r :: accept :: prints a then fails
+    #|o (da|f)d :: accept :: prints a then fails
+    #|o (da|f)a :: accept :: prints a then fails
+    #|o (da|dx) :: accept :: prints ar!a|b!
+    #|o (da|dx)r :: accept :: prints ar!a.|b!
+    #|o (da|dx)d :: accept :: prints ar!ab|!
+    #|o (da|dx)a :: accept :: prints ar!ab|c!
+    #|o (da|da) :: accept :: prints a|c!a|b!
+    #|o (da|da)r :: accept :: prints a.|c!a.|b!
+    #|o (da|da)d :: accept :: prints ac|!ab|!
+    #|o (da|da)a :: accept :: prints ac|d!ab|d!
+    #|o [r] :: accept :: prints ..|a!..|a!
+    #|o [r]r :: accept :: prints ...|a!...|a!
+    #|o [d] :: reject double drop :: refused `x` is not in its loop-entry state when the loop repeats
+    #|o [d]r :: reject double drop :: refused `x` is not in its loop-entry state when the loop repeats
+    #|o [a] :: accept :: prints ab|b!ab|b!
+    #|o [a]r :: accept :: prints ab.|b!ab.|b!
+    #|o [da] :: accept :: prints ab|b!ab|b!
+    #|o [da]r :: accept :: prints ab.|b!ab.|b!
+    #|o [ad] :: accept :: strict refused `x` is not in its loop-entry state when the loop repeats
+    #|o [ad]r :: reject use after drop :: refused `x` is not in its loop-entry state when the loop repeats
+    #|o [dx] :: accept :: prints ar!ar!
+    #|o [dx]r :: accept :: prints ar!ar!
+    #|o [(d|a)] :: reject double drop :: refused `x` is not in its loop-entry state when the loop repeats
+    #|o [(d|a)]r :: reject use after drop :: refused `x` is not in its loop-entry state when the loop repeats
+    #|o [(|x)] :: accept :: prints ra!|a!
+    #|o [(|x)]r :: accept :: prints ra!.|a!
+    #|o [(dx|)] :: accept :: prints |a!ar!
+    #|o [(dx|)]r :: accept :: prints .|a!ar!
+    #|o [ma] :: accept :: prints <a<b|b!<a<b|b!
+    #|o [ma]r :: accept :: prints <a<b.|b!<a<b.|b!
+    #|o [rd] :: reject use after drop :: refused `x` is not in its loop-entry state when the loop repeats
+    #|o [rd]r :: reject use after drop :: refused `x` is not in its loop-entry state when the loop repeats
+    #|o d[r] :: reject use after drop :: refused `x` was moved
+    #|o d[r]r :: reject use after drop :: refused `x` was moved
+    #|o d[d] :: reject double drop :: refused `x` was moved
+    #|o d[d]r :: reject double drop :: refused `x` was moved
+    #|o d[a] :: accept :: strict refused `x` is not in its loop-entry state when the loop repeats
+    #|o d[a]r :: reject use after drop :: refused `x` is not in its loop-entry state when the loop repeats
+    #|o d[da] :: reject double drop :: refused `x` was moved
+    #|o d[da]r :: reject double drop :: refused `x` was moved
+    #|o d[ad] :: accept :: prints abb|!abb|!
+    #|o d[ad]r :: reject use after drop :: refused `x` was moved
+    #|o d[dx] :: reject double drop :: refused `x` was moved
+    #|o d[dx]r :: reject double drop :: refused `x` was moved
+    #|o d[(d|a)] :: reject double drop :: refused `x` was moved
+    #|o d[(d|a)]r :: reject use after drop :: refused `x` was moved
+    #|o d[(|x)] :: accept :: prints ar!a|!
+    #|o d[(|x)]r :: reject use after drop :: refused `x` was moved
+    #|o d[(dx|)] :: reject double drop :: refused `x` was moved
+    #|o d[(dx|)]r :: reject use after drop :: refused `x` was moved
+    #|o d[ma] :: reject double drop :: refused `x` was moved
+    #|o d[ma]r :: reject double drop :: refused `x` was moved
+    #|o d[rd] :: reject use after drop :: refused `x` was moved
+    #|o d[rd]r :: reject use after drop :: refused `x` was moved
+    #|o (d|)[r] :: reject use after drop :: refused `x` may have been moved
+    #|o (d|)[r]r :: reject use after drop :: refused `x` may have been moved
+    #|o (d|)[d] :: reject double drop :: refused `x` may have been moved
+    #|o (d|)[d]r :: reject double drop :: refused `x` may have been moved
+    #|o (d|)[a] :: accept :: strict refused `x` is not in its loop-entry state when the loop repeats
+    #|o (d|)[a]r :: reject use after drop :: refused `x` is not in its loop-entry state when the loop repeats
+    #|o (d|)[da] :: reject double drop :: refused `x` may have been moved
+    #|o (d|)[da]r :: reject double drop :: refused `x` may have been moved
+    #|o (d|)[ad] :: accept :: strict refused `x` is not in its loop-entry state when the loop repeats
+    #|o (d|)[ad]r :: reject use after drop :: refused `x` is not in its loop-entry state when the loop repeats
+    #|o (d|)[dx] :: reject double drop :: refused `x` may have been moved
+    #|o (d|)[dx]r :: reject double drop :: refused `x` may have been moved
+    #|o (d|)[(d|a)] :: reject double drop :: refused `x` may have been moved
+    #|o (d|)[(d|a)]r :: reject use after drop :: refused `x` may have been moved
+    #|o (d|)[(|x)] :: accept :: prints ra!a|!
+    #|o (d|)[(|x)]r :: reject use after drop :: refused `x` may have been moved
+    #|o (d|)[(dx|)] :: reject double drop :: refused `x` may have been moved
+    #|o (d|)[(dx|)]r :: reject use after drop :: refused `x` may have been moved
+    #|o (d|)[ma] :: reject double drop :: refused `x` may have been moved
+    #|o (d|)[ma]r :: reject double drop :: refused `x` may have been moved
+    #|o (d|)[rd] :: reject use after drop :: refused `x` may have been moved
+    #|o (d|)[rd]r :: reject use after drop :: refused `x` may have been moved
+    #|o {v} :: accept :: prints .|a!.|a!
+    #|o {v}r :: accept :: prints ..|a!..|a!
+    #|o {v}d :: accept :: prints .a|!.a|!
+    #|o {rv} :: accept :: prints ..|a!..|a!
+    #|o {rv}r :: accept :: prints ...|a!...|a!
+    #|o {rv}d :: accept :: prints ..a|!..a|!
+    #|o {vd} :: accept :: strict refused `x` is viewed
+    #|o {vd}r :: reject use after drop :: refused `x` is viewed
+    #|o {vd}d :: reject double drop :: refused `x` is viewed
+    #|o {dv} :: reject dangling view :: refused `x` is viewed
+    #|o {dv}r :: reject dangling view :: refused `x` is viewed
+    #|o {dv}d :: reject dangling view :: refused `x` is viewed
+    #|o {av} :: reject dangling view :: refused `x` is viewed
+    #|o {av}r :: reject dangling view :: refused `x` is viewed
+    #|o {av}d :: reject dangling view :: refused `x` is viewed
+    #|o {va} :: accept :: strict refused `x` is viewed
+    #|o {va}r :: accept :: strict refused `x` is viewed
+    #|o {va}d :: accept :: strict refused `x` is viewed
+    #|o {m} :: accept :: strict refused `x` is viewed
+    #|o {m}r :: reject use after drop :: refused `x` is viewed
+    #|o {m}d :: reject double drop :: refused `x` is viewed
+    #|o {(d|)v} :: reject dangling view :: refused `x` is viewed
+    #|o {(d|)v}r :: reject dangling view :: refused `x` is viewed
+    #|o {(d|)v}d :: reject dangling view :: refused `x` is viewed
+    #|o {(x|)v} :: accept :: prints .|a!ra!
+    #|o {(x|)v}r :: accept :: prints ..|a!ra!
+    #|o {(x|)v}d :: accept :: prints .a|!ra!
+    #|o {(v|r)} :: accept :: prints .|a!.|a!
+    #|o {(v|r)}r :: accept :: prints ..|a!..|a!
+    #|o {(v|r)}d :: accept :: prints .a|!.a|!
+    #|o {[v]} :: accept :: prints ..|a!..|a!
+    #|o {[v]}r :: accept :: prints ...|a!...|a!
+    #|o {[v]}d :: accept :: prints ..a|!..a|!
+    #|o {f} :: accept :: prints a then fails
+    #|o {f}r :: accept :: prints a then fails
+    #|o {f}d :: accept :: prints a then fails
+    #|o d{v} :: reject use after drop :: refused `x` was moved
+    #|o d{v}r :: reject use after drop :: refused `x` was moved
+    #|o d{v}d :: reject use after drop :: refused `x` was moved
+    #|o d{rv} :: reject use after drop :: refused `x` was moved
+    #|o d{rv}r :: reject use after drop :: refused `x` was moved
+    #|o d{rv}d :: reject use after drop :: refused `x` was moved
+    #|o d{vd} :: reject use after drop :: refused `x` is viewed
+    #|o d{vd}r :: reject use after drop :: refused `x` is viewed
+    #|o d{vd}d :: reject use after drop :: refused `x` is viewed
+    #|o d{dv} :: reject use after drop :: refused `x` is viewed
+    #|o d{dv}r :: reject use after drop :: refused `x` is viewed
+    #|o d{dv}d :: reject use after drop :: refused `x` is viewed
+    #|o d{av} :: reject use after drop :: refused `x` is viewed
+    #|o d{av}r :: reject use after drop :: refused `x` is viewed
+    #|o d{av}d :: reject use after drop :: refused `x` is viewed
+    #|o d{va} :: reject use after drop :: refused `x` is viewed
+    #|o d{va}r :: reject use after drop :: refused `x` is viewed
+    #|o d{va}d :: reject use after drop :: refused `x` is viewed
+    #|o d{m} :: reject use after drop :: refused `x` is viewed
+    #|o d{m}r :: reject use after drop :: refused `x` is viewed
+    #|o d{m}d :: reject use after drop :: refused `x` is viewed
+    #|o d{(d|)v} :: reject use after drop :: refused `x` is viewed
+    #|o d{(d|)v}r :: reject use after drop :: refused `x` is viewed
+    #|o d{(d|)v}d :: reject use after drop :: refused `x` is viewed
+    #|o d{(x|)v} :: reject use after drop :: refused `x` was moved
+    #|o d{(x|)v}r :: reject use after drop :: refused `x` was moved
+    #|o d{(x|)v}d :: reject use after drop :: refused `x` was moved
+    #|o d{(v|r)} :: reject use after drop :: refused `x` was moved
+    #|o d{(v|r)}r :: reject use after drop :: refused `x` was moved
+    #|o d{(v|r)}d :: reject use after drop :: refused `x` was moved
+    #|o d{[v]} :: reject use after drop :: refused `x` was moved
+    #|o d{[v]}r :: reject use after drop :: refused `x` was moved
+    #|o d{[v]}d :: reject use after drop :: refused `x` was moved
+    #|o d{f} :: reject use after drop :: refused `x` was moved
+    #|o d{f}r :: reject use after drop :: refused `x` was moved
+    #|o d{f}d :: reject use after drop :: refused `x` was moved
+    #|o (d|){v} :: reject use after drop :: refused `x` may have been moved
+    #|o (d|){v}r :: reject use after drop :: refused `x` may have been moved
+    #|o (d|){v}d :: reject use after drop :: refused `x` may have been moved
+    #|o (d|){rv} :: reject use after drop :: refused `x` may have been moved
+    #|o (d|){rv}r :: reject use after drop :: refused `x` may have been moved
+    #|o (d|){rv}d :: reject use after drop :: refused `x` may have been moved
+    #|o (d|){vd} :: reject use after drop :: refused `x` is viewed
+    #|o (d|){vd}r :: reject use after drop :: refused `x` is viewed
+    #|o (d|){vd}d :: reject use after drop :: refused `x` is viewed
+    #|o (d|){dv} :: reject use after drop :: refused `x` is viewed
+    #|o (d|){dv}r :: reject use after drop :: refused `x` is viewed
+    #|o (d|){dv}d :: reject use after drop :: refused `x` is viewed
+    #|o (d|){av} :: reject use after drop :: refused `x` is viewed
+    #|o (d|){av}r :: reject use after drop :: refused `x` is viewed
+    #|o (d|){av}d :: reject use after drop :: refused `x` is viewed
+    #|o (d|){va} :: reject use after drop :: refused `x` is viewed
+    #|o (d|){va}r :: reject use after drop :: refused `x` is viewed
+    #|o (d|){va}d :: reject use after drop :: refused `x` is viewed
+    #|o (d|){m} :: reject use after drop :: refused `x` is viewed
+    #|o (d|){m}r :: reject use after drop :: refused `x` is viewed
+    #|o (d|){m}d :: reject use after drop :: refused `x` is viewed
+    #|o (d|){(d|)v} :: reject use after drop :: refused `x` is viewed
+    #|o (d|){(d|)v}r :: reject use after drop :: refused `x` is viewed
+    #|o (d|){(d|)v}d :: reject use after drop :: refused `x` is viewed
+    #|o (d|){(x|)v} :: reject use after drop :: refused `x` may have been moved
+    #|o (d|){(x|)v}r :: reject use after drop :: refused `x` may have been moved
+    #|o (d|){(x|)v}d :: reject use after drop :: refused `x` may have been moved
+    #|o (d|){(v|r)} :: reject use after drop :: refused `x` may have been moved
+    #|o (d|){(v|r)}r :: reject use after drop :: refused `x` may have been moved
+    #|o (d|){(v|r)}d :: reject use after drop :: refused `x` may have been moved
+    #|o (d|){[v]} :: reject use after drop :: refused `x` may have been moved
+    #|o (d|){[v]}r :: reject use after drop :: refused `x` may have been moved
+    #|o (d|){[v]}d :: reject use after drop :: refused `x` may have been moved
+    #|o (d|){f} :: reject use after drop :: refused `x` may have been moved
+    #|o (d|){f}r :: reject use after drop :: refused `x` may have been moved
+    #|o (d|){f}d :: reject use after drop :: refused `x` may have been moved
+    #|w  :: accept :: prints |!|!a
+    #|w r :: accept :: prints .|!.|!a
+    #|w d :: reject view drop :: refused cannot move out of a view
+    #|w m :: reject view drop :: refused cannot move out of a view
+    #|w rr :: accept :: prints ..|!..|!a
+    #|w rd :: reject view drop :: refused cannot move out of a view
+    #|w rm :: reject view drop :: refused cannot move out of a view
+    #|w dr :: reject view drop :: refused cannot move out of a view
+    #|w dd :: reject view drop :: refused cannot move out of a view
+    #|w dm :: reject view drop :: refused cannot move out of a view
+    #|w mr :: reject view drop :: refused cannot move out of a view
+    #|w md :: reject view drop :: refused cannot move out of a view
+    #|w mm :: reject view drop :: refused cannot move out of a view
+    #|w {v} :: accept :: prints .|!.|!a
+    #|w {rv} :: accept :: prints ..|!..|!a
+    #|w {vd} :: reject view drop :: refused `x` is viewed
+    #|w (d|) :: reject view drop :: refused cannot move out of a view
+    #|w (r|x)r :: accept :: prints r!..|!a
+    #|w [r] :: accept :: prints ..|!..|!a
+    #|w [d] :: reject view drop :: refused cannot move out of a view
+    #|w (f|r) :: accept :: prints .|!a then fails
+}

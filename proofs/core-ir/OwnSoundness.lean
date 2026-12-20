@@ -1,25 +1,29 @@
 import OwnSoundness.Simd
 import OwnSoundness.ProgFixture
 import OwnSoundness.Statements
+import OwnSoundness.Correspondence
 
 /-!
-# Soundness of the CoreIR ownership pass, joins included
+# Soundness of an ownership analysis over CoreIR-shaped bodies, joins included
 
-A Lean 4 model of `crates/hirsel-core-ir/src/wf/{own,own_flow,own_names}.rs` and a proof
-that a body the pass accepts drops no place twice (R1), uses no place after its drop (R2),
-drops no `view` parameter's place (R3), neither uses nor drops a view after its anchor
-is dropped or rewritten (OWN-20), gives up no block twice (consume), gives up no block
-through a pointer that owns none (forge), walks no pointer into a block given up or a
-slot whose storage ended (stale), and sees no element of an owning carrier while it holds
-no value (ledger), on any path. The bodies may have joins: pointer block
-parameters that stand for a different place on each incoming edge, as a `match` lowers to.
+A Lean 4 model of a place-based ownership analysis and a proof that a body it accepts drops
+no place twice (R1), uses no place after its drop (R2), drops no `view` parameter's place
+(R3), neither uses nor drops a view after its anchor is dropped or rewritten (OWN-20),
+gives up no block twice (consume), gives up no block through a pointer that owns none
+(forge), walks no pointer into a block given up or a slot whose storage ended (stale), and
+sees no element of an owning carrier while it holds no value (ledger), on any path. The
+bodies may have joins: pointer block parameters that stand for a different place on each
+incoming edge, as a `match` lowers to.
+
+The theorems are about the model. The shipping compiler has no pass that computes the
+model's tables or start states; how its move checker and lowering relate to the model is
+tested, not proved (`Correspondence`, and `README.md`).
 
 ## The statement
 
-`Accepted P` says some assignment of start states to blocks is a fixed point of
-`own_flow.rs` `solve` that passes every check of `own.rs` `apply`, over tables that pass
-the checks of `Prog.wf`. `Reachable P c` says the machine of `Model.lean` gets from the
-entry of the body to `c`.
+`Accepted P` says some assignment of start states to blocks is a fixed point of the
+analysis that passes every check, over tables that pass the checks of `Prog.wf`.
+`Reachable P c` says the machine of `Model.lean` gets from the entry of the body to `c`.
 
 * `sound : Accepted P → ¬ Reachable P (.fault k)`
 * `no_double_drop`, `no_use_after_drop`, `no_view_drop`, `no_dangling_view`,
@@ -28,30 +32,27 @@ entry of the body to `c`.
 * `preservation`: a step from a configuration the accepted start states describe reaches
   one they describe, and they describe no fault.
 
-`sound` has no hypothesis besides `Accepted`. The four hypotheses of the join-free proof
-are now part of the model: an edge into the entry block merges into its start state, a
-branch on a flag read goes by the value read and refines only a read that is not stale, a
-write that may touch a flag slot leaves the flag unknown, and a write begins only the
-places it covers. `README.md` says where each is modelled, lists what the model leaves
-out, and maps each definition to the Rust it models.
+`sound` has no hypothesis besides `Accepted`.
 
 ## Modules
 
-* `Model`: places, the tables `check` builds, the analysis, the machine.
+* `Model`: places, the tables, the analysis, the machine.
 * `Lemmas`, `Abs`, `Addr`: the invariant `Abs` (an analysis state describes a store) and
   what an address denotes under it. `Heap` (`Model`): the owners describe the heap.
 * `Drop`, `Write`, `Acts`: each act keeps `Abs` and `Heap` (`act_sound`).
 * `Edge`: taking an edge keeps `Abs` (`enter_sound`, `refine_sound`).
 * `Sound`: the owners an edge gives (`pass_sound`), the block invariant, `preservation`,
-  `sound` and its six corollaries.
+  `sound` and its corollaries.
 * `Exec`: an executable run of the machine (`exec_steps`, `reach_of_exec`).
-* `Fixture`: what the generated fixture states, and `rejected_of_faults`, which checks a
-  run the search finds to a fault.
-* `ProgFixture`: every body of `crates/hirsel-core-ir/src/tests/own*.rs`, written by
-  `crates/hirsel-core-ir/src/wf/own_proof.rs` from the Rust checker's own tables. Each
-  one the pass accepts is `Accepted`; each one it rejects fails the model's checks where
-  the Rust does, and runs to the fault the Rust names, so is not `Accepted`. Each
-  `Fault` has a canary body that runs to it alone (`every_fault_has_canary`).
+* `Fixture`: what a fixture verdict states, and `rejected_of_faults`, which checks a run
+  the search finds to a fault.
+* `ProgFixture`: frozen bodies with their verdicts. They were read off an earlier
+  analysis that no longer ships and are no longer regenerated; they exercise the model,
+  not the shipping compiler.
+* `Correspondence`: source bodies over one resource, lowered to `Prog`s, with the model's
+  verdict and the source rules' refusal kernel-checked for each, and the table the
+  shipping agreement law runs.
+* `ExplicitDrop`: one slot under explicit drop and its source rule.
 
 ## Axioms
 
@@ -174,5 +175,17 @@ info: 'Hirsel.CoreIR.Own.Fixture.verdicts' depends on axioms: [propext, Classica
 -/
 #guard_msgs in
 #print axioms Fixture.verdicts
+
+/--
+info: 'Hirsel.CoreIR.Own.Correspondence.holds_all' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms Correspondence.holds_all
+
+/--
+info: 'Hirsel.CoreIR.Own.Correspondence.model_refusal_is_refused' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms Correspondence.model_refusal_is_refused
 
 end Hirsel.CoreIR.Own

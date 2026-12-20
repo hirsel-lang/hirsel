@@ -4,20 +4,19 @@ import OwnSoundness.Sound
 /-!
 # What the generated fixture states
 
-`ProgFixture.lean` is written by `crates/hirsel-core-ir/src/wf/own_proof.rs` from every body
-of `crates/hirsel-core-ir/src/tests/own*.rs`, as `wf::own` sees it. Each body the model
-can express is a `Prog`, its tables and acts read off the Rust checker, with the block
-start states `solve` reached. For each such body:
+`ProgFixture.lean` holds bodies read off an earlier CoreIR ownership analysis, which no
+longer ships, with the block start states it reached. The file is frozen: nothing
+regenerates it, and it says nothing about the shipping compiler. For each body:
 
-* accepted by `wf::module`: those start states pass `validate`, so it is `Accepted`;
+* accepted: those start states pass `validate`, so it is `Accepted`;
 * rejected for a drop or use where a place may be dropped, or a drop of a view
-  parameter's place: those start states fail the model's checks at the block the Rust
-  names (`refuses`), and `exec` runs the body to a fault of the kind the Rust names, so
-  it is not `Accepted` (`rejected_of_faults`);
+  parameter's place: those start states fail the model's checks at the recorded block
+  (`refuses`), and `exec` runs the body to a fault of the recorded kind, so it is not
+  `Accepted` (`rejected_of_faults`);
 * rejected for a walk of a `pointer` result that may be stale: as for a drop, with the
   fault `staleBorrow`;
 * rejected for a drop of a view-derived place: those start states fail the model's checks
-  at the block the Rust names. The machine has no fault for it.
+  at the recorded block. The machine has no fault for it.
 
 The run to a fault is found by `witness`, an iterative-deepening search of `exec`. It is
 not trusted: the kernel checks the run it returns.

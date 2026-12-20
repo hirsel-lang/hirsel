@@ -1,8 +1,10 @@
 /-!
-# The model: places, the tables `check` builds, the analysis and the machine
+# The model: places, the tables, the analysis and the machine
 
-`OwnSoundness.lean` says what is proved of this model, and `README.md` maps each
-definition to the Rust it models and lists what the model leaves out.
+`OwnSoundness.lean` says what is proved of this model, and `README.md` lists what the
+model leaves out. A file name such as `own.rs` in a comment below names the item of the
+earlier Rust CoreIR analysis a definition was written from. That analysis no longer
+ships, and nothing in the shipping compiler implements these definitions.
 -/
 
 namespace Hirsel.CoreIR.Own
