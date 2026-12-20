@@ -455,8 +455,20 @@ fn channel_receive_call(m: source.syntax.Module, c: check.Checked, mut l: Lower,
     let n = words(m, c, item_ty)
     let buf = scratch_words(mut l, n + 1)
     let done = block(mut l, words(m, c, ty))
-    if poll {
-        let code = one(runtime(mut l, "task_channel_try_receive", [ch, buf], 1, false))
+    // A timed receive returns the same kind as a poll, plus a separate
+    // scheduler status. Never and At both use the checked runtime row.
+    if poll || args.len == 2 {
+        let code = if poll {
+            one(runtime(mut l, "task_channel_try_receive", [ch, buf], 1, false))
+        } else {
+            let until = sub(m, c, mut l, m.args[first + 1].value)?
+            if l.cur == None { return Ok(None) }
+            let site = task_site(mut l)
+            let inputs = scratch_words(mut l, 6)
+            store_words(mut l, inputs, 0, [ch, buf, until[0], until[1], until[2], site])
+            task_tick(mut l)
+            one(runtime(mut l, "task_channel_receive_until", [inputs], 1, true))
+        }
         let zero = constant(mut l, 0)
         let one_v = constant(mut l, 1)
         let is_ok = compare(mut l, ir.Eq, types.U64, code, zero)
@@ -508,6 +520,16 @@ fn try_task_or_channel_call(m: source.syntax.Module, c: check.Checked, mut l: Lo
     let source.syntax.Field(base: q, name: n) = source.syntax.expr(m, f) else { return Ok(None) }
     let source.syntax.Name(token: t) = source.syntax.expr(m, q) else { return Ok(None) }
     let name = check.token_text(m, n)
+    // A served designation uses the same scheduler operations as an OS
+    // grant. Its launch remains a Tasks test without a Net parameter.
+    if c.served.net {
+        if check.spelled(m, t, "host") && check.listed(" listen connect connect_unix accept recv_ready recv_bounded send_pair ", name) {
+            return Ok(Some(provider_call(m, c, mut l, args, "host_\(name)", ty)?))
+        }
+        if check.spelled(m, t, "net") && (name == "split" || name == "join") {
+            return Ok(Some(provider_call(m, c, mut l, args, "net_\(name)", ty)?))
+        }
+    }
     if l.program.network_run && (check.spelled(m, t, "host") || check.spelled(m, t, "secret")) {
         return live_operation(m, c, mut l, check.spelled(m, t, "host"), name, args, ty)
     }
@@ -540,7 +562,13 @@ fn try_task_or_channel_call(m: source.syntax.Module, c: check.Checked, mut l: Lo
         if name == "send" || name == "try_send" {
             return Ok(Some(channel_send_call(m, c, mut l, args, ty, name == "try_send")?))
         }
-        if name == "receive" || name == "try_receive" {
+        if name == "sender" {
+            let ch = one(sub(m, c, mut l, m.args[check.low(args)].value)?)
+            if l.cur == None { return Ok(Some(None)) }
+            task_tick(mut l)
+            return Ok(Some(Some(runtime(mut l, "task_channel_sender", [ch], 1, false))))
+        }
+        if name == "receive" || name == "try_receive" || name == "receive_until" {
             return Ok(Some(channel_receive_call(m, c, mut l, args, ty, name == "try_receive")?))
         }
         let s = source.syntax.token(m, check.token_of(m, e)).span
@@ -676,13 +704,13 @@ fn provider_operation(
         if op == "dir_op" || op == "dir_reply" {
             return Some(op)
         }
-        if op == "dir" || op == "clock" {
+        if op == "dir" || op == "clock" || op == "net" || op == "stdout" || op == "stderr" {
             return Some("provide_\(op)")
         }
         if op == "next" || op == "reply" || op == "fill" {
             return Some("port_\(op)")
         }
-        if op == "payload" || op == "payload_prefix" {
+        if op == "payload" || op == "payload_prefix" || op == "word" {
             return Some("call_\(op)")
         }
     }
@@ -719,7 +747,7 @@ fn provider_outcome(
     let input = scratch_words(mut l, list.len(args) + 1)
     store_words(mut l, input, 0, args)
     store_word(mut l, input, int.narrow(list.len(args)), site)
-    let out = scratch_words(mut l, 4)
+    let out = scratch_words(mut l, if op == "host_accept" || op == "host_listen" { 7 } else { 4 })
     let _ = runtime(mut l, "task_\(op)", [input, out], 0, true)
     out
 }
@@ -753,9 +781,9 @@ fn provider_call(
     let mut pending: List[u64] = []
     for i in first .. check.high(args) {
         let x = m.args[i].value
-        if op == "port_reply" && i == first + 1 {
+        if op == "port_reply" && i == first + 1 || op == "net_split" || op == "net_join" {
             // Evaluation of the reply and the step check may still fail.
-            // Transfer the call only when the runtime takes responsibility.
+            // Commit the call or socket only when the runtime takes responsibility.
             let Some(v) = value_at(m, c, mut l, x, MOVE)? else {
                 return Ok(None)
             }
@@ -768,6 +796,22 @@ fn provider_call(
             }
             list.append(mut inputs, v)
         }
+    }
+    let stream = op == "provide_stdout" || op == "provide_stderr"
+    if stream {
+        // A terminal is marked with bit 32 above cols | rows << 16.
+        let packed = live_pack(mut l, inputs[2], inputs[3], 16)
+        let flag = constant(mut l, 4294967296)
+        let marked = wrap(mut l, ir.BitOr, packed, flag)
+        let zero = constant(mut l, 0)
+        let size = select(mut l, inputs[1], marked, zero)
+        inputs = [inputs[0], size]
+    }
+    if op == "host_listen" || op == "host_connect" {
+        let mut wire: List[ir.ValueId] = [inputs[0]]
+        list.append(mut wire, live_address(mut l, list.slice(inputs, 1, 11)))
+        list.append(mut wire, list.slice(inputs, 11, list.len(inputs)))
+        inputs = take wire
     }
     if op == "dir_reply" {
         // The wire uses one-based IoError tags, including the nested WriteError.
@@ -813,7 +857,31 @@ fn provider_call(
     let out = provider_outcome(mut l, op, inputs, site)
     let value = read_word(mut l, out, 0)
     let written = read_word(mut l, out, 2)
-    if op == "provide_dir" || op == "provide_clock" {
+    if op == "net_split" { return Ok(Some([value, written])) }
+    if op == "net_join" {
+        // A refused join gives both halves back to the caller.
+        let Some((_, err)) = result_parts(c, ty) else { return Error("expected socket join result") }
+        let tag = live_error(mut l, out)
+        let failed = compare(mut l, ir.Ne, types.U64, tag, zero)
+        let bad = block(mut l, 0)
+        let ok = block(mut l, 0)
+        let done = block(mut l, words(m, c, ty))
+        branch(mut l, failed, bad, ok)
+        l.cur = Some(bad)
+        let halves = variant_value(m, c, mut l, err, 0, [value, written])
+        let unjoined = variant_value(m, c, mut l, ty, 1, halves)
+        jump(mut l, done, unjoined)
+        l.cur = Some(ok)
+        let joined = variant_value(m, c, mut l, ty, 0, [value])
+        jump(mut l, done, joined)
+        l.cur = Some(done)
+        return Ok(Some(params_of(l, done)))
+    }
+    if c.served.net && check.listed(" host_listen host_connect host_connect_unix host_accept host_recv_ready host_recv_bounded host_send_pair ", op) {
+        let addr = op == "host_listen" || op == "host_accept"
+        return Ok(Some(live_net_result(mut l, out, words(m, c, ty), addr, op != "host_recv_ready")))
+    }
+    if stream || op == "provide_net" || op == "provide_dir" || op == "provide_clock" {
         let cell = constant(mut l, 32)
         let requested = if op == "provide_clock" {
             cell
@@ -889,4 +957,37 @@ fn mixed_provider(c: check.Checked, row: u32, dir: bool, clock: bool) -> bool {
         }
     }
     false
+}
+
+// A served write always goes to the checked designation, never an OS fd.
+// HostOp Stdout and Stderr are 12 and 13. IoError has a one-based tag
+// and a u32 code at offset 12 in Outcome.
+fn served_write(mut l: Lower, handle: ir.ValueId, data: ir.ValueId, fd: u32) -> List[ir.ValueId] {
+    let op = constant(
+        mut l,
+        if fd == 1 {
+            12
+        } else {
+            13
+        },
+    )
+    let zero = constant(mut l, 0)
+    let site = task_site(mut l)
+    task_tick(mut l)
+    let out = provider_outcome(mut l, "host_io", [op, handle, data, zero], site)
+    let err = read_word(mut l, out, 1)
+    let mask = constant(mut l, 255)
+    let tag = wrap(mut l, ir.BitAnd, err, mask)
+    let bad = compare(mut l, ir.Ne, types.U64, tag, zero)
+    let one_v = constant(mut l, 1)
+    let kind = wrap(mut l, ir.Sub, tag, one_v)
+    let shift = constant(mut l, 32)
+    let code = binary_op(mut l, ir.Shr, types.U64, err, shift)
+    let written = read_word(mut l, out, 2)
+    [
+        bad,
+        select(mut l, bad, written, zero),
+        select(mut l, bad, kind, zero),
+        select(mut l, bad, code, zero),
+    ]
 }
