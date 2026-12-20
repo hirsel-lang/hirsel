@@ -95,9 +95,13 @@ def direct_std_names(root, compiler, sources):
         sources[file] = ''.join(parts) + source[start:]
 
 
+DIRECT_DIR = 'Dir("host")'
+
+
 def direct_grants(case):
     if (case.test_of or case.package != 'std' or case.schedule or case.first_write is not None
-            or case.arc_releases_after_capacity is not None or case.dir_fixture or case.run_env
+            or case.arc_releases_after_capacity is not None or case.run_env
+            or (case.dir_fixture and not case.dir_fixture.startswith('symlink '))
             or case.env_fixture or case.reviewed_id or case.requires_compiler_worker
             or case.evaluator_only or case.name in REFUSAL_CONTRACTS
             or case.call.startswith(('ts_codec_', 'ts_hirsel_'))):
@@ -115,6 +119,8 @@ def direct_grants(case):
                     raise ValueError(f'{case.name}: unsupported Direct Net grant {rule!r}')
                 op, cidr, low, high = match.groups()
                 grants.append(f'Net({op}(cidr: "{cidr}", first_port: {low}, last_port: {high}))')
+        elif kind == 'Dir':
+            grants.append(DIRECT_DIR)
         elif kind in ('Tasks', 'Stdout', 'Stderr', 'Clock', 'Random'):
             grants.append(kind)
         else:
@@ -128,12 +134,13 @@ def direct_suites(root, compiler, work, contracts, wrappers):
 
     groups, sources = {}, {}
     for case in contracts:
-        key = case.root_limit, direct_grants(case)
+        grants = direct_grants(case)
+        key = case.root_limit, grants, case.name if DIRECT_DIR in grants else None
         groups.setdefault(key, {}).setdefault(case.file, []).append(case)
         if case.file not in sources:
             sources[case.file] = fixture_source(case.file)
     direct_std_names(root, compiler, sources)
-    for index, ((limit, grants), files) in enumerate(groups.items()):
+    for index, ((limit, grants, directory_case), files) in enumerate(groups.items()):
         package = work / f'direct-{index}'
         package.mkdir()
         units, entries = [], {}
@@ -148,6 +155,11 @@ def direct_suites(root, compiler, work, contracts, wrappers):
                 entries[entry] = case
                 definitions[name] = case
             (package / file.name).write_text(sources[file] + wrappers(definitions))
+        if directory_case is not None:
+            case, = entries.values()
+            host = package / 'host'
+            host.mkdir()
+            contract_dir_fixture(case, host, package)
         (package / 'hirsel.hcfg').write_text(
             'pkg_v1.Package(name: "local/contracts", version: "1.0.0", min_hirsel: "0.6.0", charge: ChargeV1, '
             f'sources: [{", ".join(units)}], dependencies: [("std", Toolchain(package: "std", major: 1, authority: []))], '

@@ -46,6 +46,43 @@ def backend(command):
 
 
 class Walker(unittest.TestCase):
+    def test_direct_directory_laws_get_separate_granted_fixtures(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path = root / 'containment.hirsel'
+            path.write_text('fn first(d: Dir) -> bool { true }\n'
+                            'fn second(d: Dir, t: Tasks) -> bool { true }\n'
+                            'fn third(d: Dir) -> bool { true }\n')
+            cases = [Contract(path, 1, 'first(dir)', 'true', False),
+                     Contract(path, 2, 'second(dir, tasks)', 'true', False),
+                     Contract(path, 3, 'third(dir)', 'true', False, dir_fixture='symlink link a')]
+            hosts = set()
+
+            def invoke(progress, command, *, cwd, capture_output):
+                if command[1] == 'lock':
+                    return subprocess.CompletedProcess(command, 0)
+                self.assertEqual(command.count('--exact'), 1)
+                entry = command[command.index('--exact') + 1]
+                grants = [command[i + 1] for i, word in enumerate(command) if word == '--grant']
+                self.assertEqual(grants, ['Dir', 'Tasks'] if entry.endswith('/second_law') else ['Dir'])
+                self.assertIn('grants: [Dir("host")', (cwd / 'hirsel.hcfg').read_text())
+                host = cwd / 'host'
+                self.assertNotIn(host, hosts)
+                hosts.add(host)
+                if entry.endswith('/third_law'):
+                    self.assertEqual(os.readlink(host / 'link'), 'a')
+                else:
+                    self.assertEqual((host / 'link').read_text(), 'secret')
+                    self.assertEqual((host / 'sub/inside.txt').read_text(), 'inside')
+                row = dict(definition=entry, passed=True, source='executed', status=0,
+                           stdout='', stderr='', engine='direct')
+                return cli_result('test', dict(passed=True, tests=[row]))
+
+            with patch('contract_exec.library_sources', return_value=[]), patch('std_native.Case.run', invoke):
+                rows = run(root, root / 'hirsel', None, cases, ['direct'], None, [])
+            self.assertEqual(len(hosts), 3)
+            self.assertTrue(all(row['passed'] for row in rows))
+
     def test_direct_batches_by_grant_without_runtime_and_requires_fresh_bodies(self):
         import std_native
 
