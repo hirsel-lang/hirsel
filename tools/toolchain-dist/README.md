@@ -93,6 +93,12 @@ the compiler's reserved version slot and records the same version in
 and other build actions remain reusable across versions. Apple Silicon
 bundles re-sign and verify the stamped compiler before sealing.
 
+The host compiler (`HIRSEL_BIN` or `hirsel` on PATH) builds the `images` package
+for release stamping and Mach-O checks. It locates the compiler record in
+loaded bytes, excludes the embedded platform host, and uses the load segments
+for Direct executables without ELF section headers. Run its tests with
+`hirsel test tools/toolchain-dist/images --all --frozen` from the checkout.
+
 To include the signed offline documentation sidecar (`share/hirsel/docs/manifest.v1`,
 `index.zst`, and `sections/*.zst`), pass `--docs-signing-key KEY` (or set
 `HIRSEL_DOCS_SIGNING_KEY`) with the host-held Ed25519 `Role::Record` PKCS#8 DER key.

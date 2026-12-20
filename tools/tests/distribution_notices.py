@@ -341,6 +341,11 @@ def distribution_build():
 
 
 class DistributionBuild(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        work = cls.enterClassContext(tempfile.TemporaryDirectory())
+        cls.images = distribution_build().release_images(Path(work))
+
     @staticmethod
     def compiler_image(host):
         header = struct.pack('<IiiIIIII', 0xfeedfacf, 0x0100000c, 0, 2, 1, 152, 0, 0)
@@ -351,9 +356,13 @@ class DistributionBuild(unittest.TestCase):
         return header + segment + section + host
 
     def test_truncated_platform_host_is_refused(self):
-        import darwin_host
-        with self.assertRaisesRegex(ValueError, 'invalid embedded platform host'):
-            darwin_host.load_commands(self.compiler_image(b'platform')[:-1])
+        with tempfile.TemporaryDirectory() as raw:
+            (Path(raw) / 'hirsel').write_bytes(self.compiler_image(b'platform')[:-1])
+            refused = subprocess.run([self.images, 'embedded'],
+                                     cwd=raw, capture_output=True)
+            self.assertEqual(refused.returncode, 1)
+            self.assertIn(b'invalid embedded platform host', refused.stderr)
+            self.assertFalse(refused.stdout)
 
     def test_source_registration_is_for_the_shipped_target_and_executable(self):
         check = distribution_build().check_reader
@@ -451,6 +460,7 @@ class DistributionBuild(unittest.TestCase):
                     '--work', str(work), '--runtime-archives', str(transfer)]
             with (patch.object(sys, 'argv', args), patch.object(darwin_host, 'ROOT', root),
                   patch.dict(os.environ, RELEASE_TAG='v0.0.0-test', HIRSEL_BIN=str(compiler)),
+                  patch.object(build, 'release_images', return_value=self.images),
                   patch.object(darwin_host, 'require_host'), patch.object(darwin_host, 'run', side_effect=run),
                   patch.object(darwin_host, 'link_kit_tree', return_value=work / 'kit'),
                   patch.object(darwin_host.darwin_foreign, 'install', side_effect=lambda output, *_: output.mkdir(parents=True)),

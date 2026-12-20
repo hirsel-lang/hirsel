@@ -1,0 +1,334 @@
+type MachImage {
+    layout: Layout,
+    kind: u64,
+    libs: List[String],
+    paths: List[String],
+    id: String,
+    minimum: String,
+    legacy: bool,
+    uuid: Bytes,
+    signed: bool,
+    writable_code: bool,
+    initializers: bool,
+}
+
+fn name(b: Bytes, at: u64, limit: u64) -> Result[String, String] {
+    let end = option.unwrap_or(list.find_byte(b, at, limit, 0), limit)
+    Ok(string.from_utf8(clone(list.slice(b, at, end))) ?=> |_| "invalid Mach-O name")
+}
+
+fn segment(mut image: MachImage, b: Bytes, at: u64, size: u64) -> Result[(), String] {
+    if size < 72 {
+        return Error("short segment command")
+    }
+    let count = word(b, at + 64)
+    if 72 + count * 80 != size {
+        return Error("invalid section table")
+    }
+    let segment_name = name(b, at + 8, at + 24)?
+    if word(b, at + 56) & 6 == 6 {
+        image.writable_code = true
+    }
+    for i in 0u64 .. count {
+        let s = at + 72 + 80 * i
+        let section = name(b, s, s + 16)?
+        let length: u64 = list.word_le(b, s + 40)
+        let flags = b[s + 64]
+        if section == "__hirsel_host" && segment_name == "__TEXT" {
+            if name(b, s + 16, s + 32)? != "__TEXT" {
+                return Error("invalid embedded platform host")
+            }
+            embedded(mut image.layout, b, word(b, s + 48), length)?
+        }
+        if length != 0
+            && (
+                flags == 9
+                    || flags == 22
+                    || section == "__mod_init_func"
+                    || section == "__init_offsets"
+            ) {
+            image.initializers = true
+        }
+    }
+    let offset: u64 = list.word_le(b, at + 40)
+    let length: u64 = list.word_le(b, at + 48)
+    if length != 0 {
+        list.push(mut image.layout.loaded, span(b, offset, length)?)
+    }
+    Ok(())
+}
+
+fn macho(b: Bytes, platform: u64) -> Result[MachImage, String] {
+    if list.len(b) < 32
+        || word(b, 0) != 0xfeedfacf
+        || word(b, 4) != 0x0100000c
+        || word(b, 8) & 0xffffff != 0 {
+        return Error("not a thin little-endian arm64 (ALL) Mach-O")
+    }
+    let mut image = MachImage(
+        layout: Layout(loaded: [], embedded: None),
+        kind: word(b, 12),
+        libs: [],
+        paths: [],
+        id: "",
+        minimum: "",
+        legacy: false,
+        uuid: [],
+        signed: false,
+        writable_code: false,
+        initializers: false,
+    )
+    let limit = 32 + word(b, 20)
+    let mut at = 32u64
+    for i in 0u64 .. word(b, 16) {
+        if at + 8 > limit || at + 8 > list.len(b) {
+            return Error("truncated load command")
+        }
+        let cmd = word(b, at)
+        let n = word(b, at + 4)
+        if n < 8 || n % 8 != 0 || at + n > limit || at + n > list.len(b) {
+            return Error("invalid load command size")
+        }
+        match cmd {
+            0x19 => segment(mut image, b, at, n)?,
+            0xc | 0x80000018 | 0x8000001f | 0x20 | 0x80000023 | 0xd | 0x8000001c => {
+                let header: u64 = if cmd == 0x8000001c {
+                    12
+                } else {
+                    24
+                }
+                if n < header {
+                    return Error("short path command")
+                }
+                let pos = word(b, at + 8)
+                if pos < header || pos >= n || b[at + n - 1] != 0 {
+                    return Error("invalid load path")
+                }
+                let path = name(b, at + pos, at + n)?
+                if string.is_empty(path) {
+                    return Error("empty load path")
+                }
+                if cmd == 0xd {
+                    if image.id != "" {
+                        return Error("duplicate LC_ID_DYLIB")
+                    }
+                    image.id = take path
+                } else if cmd == 0x8000001c {
+                    list.push(mut image.paths, take path)
+                } else {
+                    if list.contains(image.libs, path) {
+                        return Error("repeated dylib \(path)")
+                    }
+                    list.push(mut image.libs, take path)
+                }
+            },
+            0x32 => {
+                if n < 24 {
+                    return Error("short build version")
+                }
+                if word(b, at + 8) == platform {
+                    if image.minimum != "" {
+                        return Error("duplicate platform version")
+                    }
+                    let v = word(b, at + 12)
+                    image.minimum = "\(v >> 16).\((v >> 8) & 255)"
+                    if v & 255 != 0 {
+                        string.push(mut image.minimum, ".\(v & 255)")
+                    }
+                }
+            },
+            0x24 => {
+                image.legacy = true
+            },
+            0x1b => {
+                if n != 24 || !list.is_empty(image.uuid) {
+                    return Error("invalid LC_UUID")
+                }
+                image.uuid = clone(list.slice(b, at + 8, at + 24))
+            },
+            0x1d => {
+                if n != 16 || image.signed {
+                    return Error("invalid LC_CODE_SIGNATURE")
+                }
+                let size = word(b, at + 12)
+                let _ = span(b, word(b, at + 8), size)?
+                image.signed = size != 0
+            },
+            _ => {},
+        }
+        at += n
+    }
+    if at != limit {
+        return Error("invalid load command extent")
+    }
+    Ok(take image)
+}
+
+type Policy {
+    target: String,
+    floor: String,
+    platform: u64,
+    llvm: String,
+    system: String,
+    foundation: String,
+    security: String,
+}
+
+type FileClass: key =
+    Relocatable
+    | Symbols(String)
+    | Driver
+    | Helper
+    | PackHost
+    | Linker
+    | Tool
+    | Library
+    | Guest
+
+fn lower_hex(s: String, n: u64) -> bool {
+    if n == 0 || string.byte_len(s) != n {
+        return false
+    }
+    for c in string.as_bytes(s) {
+        if !int.is_ascii_digit(c) && (c < b'a' || c > b'f') {
+            return false
+        }
+    }
+    true
+}
+
+fn classify(path: String, policy: Policy) -> Result[FileClass, String] {
+    let mut parts: List[String] = []
+    let mut at = 0u64
+    while let Some((part, next)) = string.next_split(path, at, "/") {
+        if part == "" || part == ".." || part == "." {
+            return Error("invalid bundle path")
+        }
+        list.push(mut parts, clone(part))
+        at = next
+    }
+    if list.len(parts) == 6
+        && parts[0] == "core-packages"
+        && lower_hex(parts[1], 64)
+        && parts[2] == "native"
+        && parts[3] == "o"
+        && lower_hex(parts[4], 2)
+        && lower_hex(parts[5], string.byte_len(parts[5])) {
+        return Ok(Relocatable)
+    }
+    if list.len(parts) == 4
+        && parts[0] == "runtime"
+        && parts[1] == policy.target
+        && lower_hex(parts[2], 64)
+        && parts[3] == "hirsel-exec-helper" {
+        return Ok(PackHost)
+    }
+    if path == policy.llvm {
+        return Ok(Library)
+    }
+    if path == "hirsel" {
+        return Ok(Driver)
+    }
+    if path == "bin/ld.lld" {
+        return Ok(Linker)
+    }
+    if path == "bin/llvm-ar" || path == "bin/llvm-objcopy" {
+        return Ok(Tool)
+    }
+    if let Some(leaf) = string.strip_prefix(path, "libexec/hirsel/") {
+        if leaf == "store_retain" || leaf == "hirsel-precompile" || leaf == "prof" {
+            return Ok(Helper)
+        }
+        if leaf == "pack_host" {
+            return Ok(PackHost)
+        }
+    } else if !string.starts_with(path, "witness/") {
+        return Error("Mach-O of no shipped role")
+    }
+    if let Some((program, filename)) = string.split_once(path, ".dSYM/Contents/Resources/DWARF/") {
+        if !string.contains(filename, "/")
+            && (
+                std.path.parent(program) == Some("libexec/hirsel")
+                    || std.path.parent(program) == Some("witness")
+            ) {
+            return Ok(Symbols(clone(program)))
+        }
+    }
+    Ok(Guest)
+}
+
+fn check_image(image: MachImage, role: FileClass, policy: Policy) -> Result[bool, String] {
+    let kind: u64 = match role {
+        Relocatable => 1,
+        Symbols(_) => 10,
+        Library => 6,
+        _ => 2
+    }
+    if image.kind != kind {
+        return Error("unexpected file type \(image.kind)")
+    }
+    let signed = kind == 2 || kind == 6
+    if image.legacy || (signed && image.minimum != policy.floor) {
+        return Error("minos \(image.minimum) differs from floor \(policy.floor)")
+    }
+    if signed && list.is_empty(image.uuid) {
+        return Error("no LC_UUID")
+    }
+    if signed && !image.signed {
+        return Error("no LC_CODE_SIGNATURE")
+    }
+    if signed && image.writable_code {
+        return Error("writable executable segment")
+    }
+    if role == Guest && image.initializers {
+        return Error("initializer sections")
+    }
+    let llvm_id = "@rpath/\(std.path.name(policy.llvm))"
+    let paths: List[String] = if role == Linker || role == Tool {
+        ["@loader_path/../lib"]
+    } else {
+        []
+    }
+    if image.paths != paths {
+        return Error("unexpected LC_RPATH")
+    }
+    if image.id
+        != (
+            if role == Library {
+                clone(llvm_id)
+            } else {
+                ""
+            }
+        ) {
+        return Error("unexpected LC_ID_DYLIB")
+    }
+    let mut libs: List[String] = []
+    if signed {
+        list.push(mut libs, clone(policy.system))
+    }
+    if role == Driver || role == Guest || role == PackHost {
+        list.push(mut libs, clone(policy.foundation))
+        list.push(mut libs, clone(policy.security))
+    }
+    if role == PackHost {
+        list.push(mut libs, "/usr/lib/libiconv.2.dylib")
+    }
+    if role == Tool || role == Linker || role == Library {
+        list.push(mut libs, "/usr/lib/libc++.1.dylib")
+        if role != Tool {
+            list.push(mut libs, "/usr/lib/libz.1.dylib")
+        }
+        if role != Library {
+            list.push(mut libs, take llvm_id)
+        }
+    }
+    for lib in image.libs {
+        if !list.contains(libs, lib) {
+            return Error("dylib off the kit: \(lib)")
+        }
+    }
+    if role != Guest && role != PackHost && list.len(image.libs) != list.len(libs) {
+        return Error("missing required dylib")
+    }
+    Ok(signed)
+}

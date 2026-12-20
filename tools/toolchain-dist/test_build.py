@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import struct
 import sys
 import tempfile
 from types import SimpleNamespace
@@ -15,8 +16,9 @@ import unittest
 from unittest.mock import patch
 
 import product
-import struct
-from version_stamp import EMPTY, MAGIC, VERSION_BYTES, stamp
+
+MAGIC = b"HIRSEL-REL-TAG\0\x01"
+EMPTY = MAGIC + bytes(128)
 
 
 spec = spec_from_loader('dist_build', SourceFileLoader('dist_build', str(Path(__file__).with_name('build'))))
@@ -45,62 +47,32 @@ def elf(sections):
     return bytes(header) + body + names + b''.join(headers)
 
 
-def macho(sections):
-    """A 64-bit Mach-O image whose one `__TEXT` segment maps every `(name, payload)` section."""
-    start = 32 + 72 + 80 * len(sections)
-    body, table = b'', b''
-    for name, payload in sections:
-        table += name.ljust(16, b'\0') + b'__TEXT'.ljust(16, b'\0') + struct.pack(
-            '<QQIIIIIIII', 0, len(payload), start + len(body), 0, 0, 0, 0, 0, 0, 0)
-        body += payload
-    segment = struct.pack('<II16sQQQQIIII', 0x19, 72 + len(table), b'__TEXT', 0, start + len(body),
-                          0, start + len(body), 7, 5, len(sections), 0)
-    header = struct.pack('<IiiIIIII', 0xFEEDFACF, 0, 0, 2, 1, len(segment) + len(table), 0, 0)
-    return header + segment + table + body
-
-
 ALLOC = 0x2
-STAMPED = MAGIC + b'0.1.0'.ljust(VERSION_BYTES, b'\0')
-
-
-class VersionStampTest(unittest.TestCase):
-    def test_stamps_only_the_compiler_slot_beside_an_embedded_hosts_records(self):
-        # The platform host links its own release records (Verification 6044);
-        # on Darwin its section lies in the mapped __TEXT segment.
-        host = b'h' + EMPTY + b'h' + EMPTY + b'h'
-        for image in (elf([(b'.rodata', ALLOC, b'ro' + EMPTY + b'ro'), (b'.hirsel_host', 0, host)]),
-                      macho([(b'__const', b'ro' + EMPTY + b'ro'), (b'__hirsel_host', host)])):
-            with self.subTest(magic=image[:4]), tempfile.TemporaryDirectory() as raw:
-                compiler = Path(raw) / 'hirsel'
-                compiler.write_bytes(image)
-                stamp(compiler, 'v0.6.0-pre')
-                field = image.index(b'ro' + EMPTY) + 2 + len(MAGIC)
-                expected = image[:field] + b'0.6.0-pre'.ljust(VERSION_BYTES, b'\0') + image[field + VERSION_BYTES:]
-                self.assertEqual(compiler.read_bytes(), expected)
-
-    def test_refuses_a_compiler_without_exactly_one_empty_loaded_slot(self):
-        host = (b'.hirsel_host', 0, EMPTY + EMPTY)
-        cases = {
-            'only host records': elf([(b'.rodata', ALLOC, b'ro'), host]),
-            'two compiler slots': elf([(b'.rodata', ALLOC, EMPTY + EMPTY), host]),
-            'slots in two sections': elf([(b'.rodata', ALLOC, EMPTY), (b'.data', ALLOC, EMPTY)]),
-            'already stamped': elf([(b'.rodata', ALLOC, STAMPED), host]),
-            'stamped beside an empty slot': elf([(b'.rodata', ALLOC, STAMPED + EMPTY)]),
-            'unloaded slot': elf([(b'.comment', 0, EMPTY)]),
-            'two hosts': elf([(b'.rodata', ALLOC, EMPTY), host, host]),
-            'darwin two slots': macho([(b'__const', EMPTY + EMPTY), (b'__hirsel_host', EMPTY)]),
-            'not an executable': EMPTY,
-        }
-        for case, image in cases.items():
-            with self.subTest(case), tempfile.TemporaryDirectory() as raw:
-                compiler = Path(raw) / 'hirsel'
-                compiler.write_bytes(image)
-                with self.assertRaises(ValueError):
-                    stamp(compiler, 'v0.6.0-pre')
-                self.assertEqual(compiler.read_bytes(), image)
 
 
 class BuildRecordTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        work = cls.enterClassContext(tempfile.TemporaryDirectory())
+        cls.images = build.release_images(Path(work))
+
+    def test_stamp_preserves_the_original_inode_and_refuses_a_second_stamp(self):
+        with tempfile.TemporaryDirectory() as raw:
+            compiler = Path(raw) / 'hirsel'
+            image = elf([(b'.rodata', ALLOC, EMPTY), (b'.hirsel_host', 0, EMPTY * 2)])
+            compiler.write_bytes(image)
+            compiler.chmod(0o555)
+            original = compiler.with_name('original')
+            original.hardlink_to(compiler)
+            build.stamp(self.images, compiler, 'v1.2.3', darwin=False)
+            self.assertEqual(original.read_bytes(), image)
+            self.assertEqual(compiler.stat().st_mode & 0o777, 0o555)
+            stamped = image.replace(EMPTY, MAGIC + b'1.2.3'.ljust(128, b'\0'), 1)
+            self.assertEqual(compiler.read_bytes(), stamped)
+            with self.assertRaises(build.subprocess.CalledProcessError):
+                build.stamp(self.images, compiler, 'v1.2.4', darwin=False)
+            self.assertEqual(compiler.read_bytes(), stamped)
+
     def test_stamped_compiler_sees_release_version_before_each_command(self):
         # A cross bundle's commands run on the x86_64 builder: the AArch64
         # compiler cannot execute on the build host (Exec format error).
@@ -127,7 +99,11 @@ class BuildRecordTest(unittest.TestCase):
                 notices = output / 'notices/manifest.json'
                 commands = []
 
+                launch = build.subprocess.run
+
                 def run(arguments, **_kwargs):
+                    if arguments[0] == self.images:
+                        return launch(arguments, **_kwargs)
                     executable, command, prefix, *rest = arguments
                     self.assertEqual((executable, prefix), (builder or compiler, output))
                     if command == 'platform-pack':
@@ -159,7 +135,7 @@ class BuildRecordTest(unittest.TestCase):
                       patch.object(build.subprocess, 'check_output', side_effect=['a' * 40, '', 'rustc']),
                       patch.object(build, 'inventory_at', return_value={}),
                       patch.object(build.notices, 'collect', side_effect=collect)):
-                    build.manifest(output, 'v0.0.0-local', 'off', None, linux_only=True,
+                    build.manifest(output, 'v0.0.0-local', 'off', None, images=self.images, linux_only=True,
                                    target=target,
                                    builder=builder,
                                    docs_signing_key=output / 'signing-key' if signed_docs else None)
@@ -239,6 +215,7 @@ class BuildRecordTest(unittest.TestCase):
                   patch.dict(os.environ, env, clear=True),
                   patch.object(sys, 'argv', argv),
                   patch.object(build.subprocess, 'run') as mock_run,
+                  patch.object(build, 'release_images', return_value=self.images),
                   patch.object(build, 'build', side_effect=fake_build),
                   patch.object(build, 'builder_compiler', return_value=builder_bin) as mock_builder,
                   patch.object(build, 'manifest', side_effect=fake_manifest),
@@ -271,6 +248,7 @@ class BuildRecordTest(unittest.TestCase):
                   patch.dict(os.environ, env, clear=True),
                   patch.object(sys, 'argv', argv),
                   patch.object(build.subprocess, 'run'),
+                  patch.object(build, 'release_images', return_value=self.images),
                   patch.object(build, 'build'),
                   patch.object(build, 'builder_compiler', side_effect=AssertionError('native uses output/hirsel')),
                   patch.object(build, 'manifest') as mock_manifest,

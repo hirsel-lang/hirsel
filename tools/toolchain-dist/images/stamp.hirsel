@@ -1,0 +1,206 @@
+const RECORD: String = "HIRSEL-REL-TAG\x00\x01"
+
+type Span {
+    start: u64,
+    end: u64
+}
+
+type Layout {
+    loaded: List[Span],
+    embedded: Option[Span]
+}
+
+fn word(b: Bytes, i: u64) -> u64 {
+    int.widen::[u32, u64](list.word_le(b, i))
+}
+
+fn short(b: Bytes, i: u64) -> u64 {
+    int.widen::[u16, u64](list.word_le(b, i))
+}
+
+fn span(b: Bytes, start: u64, n: u64) -> Result[Span, String] {
+    if start > list.len(b) || n > list.len(b) - start {
+        return Error("section outside executable")
+    }
+    Ok(Span(start, end: start + n))
+}
+
+fn embedded(mut layout: Layout, b: Bytes, start: u64, n: u64) -> Result[(), String] {
+    if option.is_some(layout.embedded) || n == 0 {
+        return Error("invalid embedded platform host")
+    }
+    layout.embedded = Some(span(b, start, n) ?=> |_| "invalid embedded platform host")
+    Ok(())
+}
+
+// Direct executables retain program headers but omit section headers.
+fn mapped_segments(b: Bytes) -> Result[Layout, String] {
+    let table: u64 = list.word_le(b, 32)
+    let stride = short(b, 54)
+    let count = short(b, 56)
+    if table < 64 || stride != 56 || count == 0 {
+        return Error("invalid ELF program headers")
+    }
+    let _ = span(b, table, stride * count)?
+    let mut layout = Layout(loaded: [], embedded: None)
+    for i in 0u64 .. count {
+        let at = table + stride * i
+        if word(b, at) == 1 {
+            let size: u64 = list.word_le(b, at + 32)
+            let memory: u64 = list.word_le(b, at + 40)
+            if size > memory {
+                return Error("invalid ELF load segment")
+            }
+            if size != 0 {
+                list.push(mut layout.loaded, span(b, list.word_le(b, at + 8), size)?)
+            }
+        }
+    }
+    Ok(take layout)
+}
+
+fn elf(b: Bytes) -> Result[Layout, String] {
+    if list.len(b) < 64 || !list.starts_with(b, b"\x7fELF\x02\x01") {
+        return Error("expected little-endian ELF64")
+    }
+    let table: u64 = list.word_le(b, 40)
+    let stride = short(b, 58)
+    let count = short(b, 60)
+    let index = short(b, 62)
+    if table == 0 && count == 0 && index == 0 {
+        return mapped_segments(b)
+    }
+    if table < 64 || stride < 64 || index >= count {
+        return Error("invalid ELF section table")
+    }
+    let _ = span(b, table, stride * count)?
+    let strings = table + stride * index
+    let names = span(b, list.word_le(b, strings + 24), list.word_le(b, strings + 32))?
+    let mut layout = Layout(loaded: [], embedded: None)
+    for i in 0u64 .. count {
+        let at = table + stride * i
+        if word(b, at + 4) == 8 {
+            continue
+        }
+        let name = word(b, at)
+        if name >= names.end - names.start {
+            return Error("invalid ELF section name")
+        }
+        let start = names.start + name
+        let Some(end) = list.find_byte(b, start, names.end, 0) else {
+            return Error("unterminated ELF section name")
+        }
+        let offset: u64 = list.word_le(b, at + 24)
+        let size: u64 = list.word_le(b, at + 32)
+        if list.slice(b, start, end) == b".hirsel_host" {
+            embedded(mut layout, b, offset, size)?
+        } else if word(b, at + 8) & 2 != 0 {
+            list.push(mut layout.loaded, span(b, offset, size)?)
+        }
+    }
+    Ok(take layout)
+}
+
+fn valid_tag(tag: String) -> bool {
+    let Some(version) = string.strip_prefix(tag, "v") else {
+        return false
+    }
+    let b = string.as_bytes(version)
+    let mut at = 0u64
+    let mut core = 0u64
+    let mut stage = 0u64
+    loop {
+        let start = at
+        let mut numeric = true
+        while at < list.len(b) {
+            let c = b[at]
+            if c == b'.' || c == b'+' || (stage == 0 && c == b'-') {
+                break
+            }
+            if !int.is_ascii_digit(c) {
+                if stage == 0 || !(c == b'-' || int.is_ascii_alpha(c)) {
+                    return false
+                }
+                numeric = false
+            }
+            at += 1
+        }
+        if start == at || (stage != 2 && numeric && at - start > 1 && b[start] == b'0') {
+            return false
+        }
+        if stage == 0 {
+            core += 1
+        }
+        if at == list.len(b) {
+            return core == 3
+        }
+        if b[at] == b'+' {
+            if stage == 2 {
+                return false
+            }
+            stage = 2
+        } else if b[at] == b'-' {
+            stage = 1
+        }
+        at += 1
+    }
+    false
+}
+
+fn slot(b: Bytes, layout: Layout) -> Result[u64, String] {
+    let magic = string.as_bytes(RECORD)
+    let mut at = 0u64
+    let mut count = 0u64
+    let mut found = 0u64
+    while let Some(i) = list.find_byte(b, at, list.len(b), magic[0]) {
+        at = i + 1
+        if let Some(host) = layout.embedded {
+            if i >= host.start && i < host.end {
+                at = host.end
+                continue
+            }
+        }
+        if i + list.len(magic) <= list.len(b) && list.slice(b, i, i + list.len(magic)) == magic {
+            count += 1
+            found = i
+        }
+    }
+    if count != 1 {
+        return Error("compiler must contain exactly one release version slot, found \(count)")
+    }
+    let field = found + list.len(magic)
+    let end = field + 128
+    if let Some(host) = layout.embedded {
+        if host.start < end && found < host.end {
+            return Error("release slot overlaps embedded host")
+        }
+    }
+    for section in layout.loaded {
+        if section.start <= found && end <= section.end {
+            for i in field .. end {
+                if b[i] != 0 {
+                    return Error("compiler release version slot is already stamped")
+                }
+            }
+            return Ok(field)
+        }
+    }
+    Error("compiler release version slot must lie in loaded bytes")
+}
+
+fn stamp(mut b: Bytes, tag: String) -> Result[(), String] {
+    if !valid_tag(tag) {
+        return Error("invalid compiler release tag: \(tag)")
+    }
+    if string.byte_len(tag) > 128 {
+        return Error("compiler release version exceeds 127 bytes")
+    }
+    let field = if list.starts_with(b, b"\x7fELF") {
+        slot(b, elf(b)?)?
+    } else {
+        let image = macho(b, 1)?
+        slot(b, image.layout)?
+    }
+    list.copy_from_slice(mut b, field, string.as_bytes(string.slice(tag, 1, string.byte_len(tag))))
+    Ok(())
+}

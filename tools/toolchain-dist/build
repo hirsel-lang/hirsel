@@ -46,7 +46,6 @@ import time
 
 import compute_smoke
 import notices
-from version_stamp import stamp
 from product import (HOST_INVENTORY, compiler_bolted, host_target, inventory_at, load,
                      prebuilt_runtimes, row_flavour, runtime_flavour, runtime_slots)
 
@@ -696,7 +695,37 @@ def check_reader(prefix, target):
         raise SystemExit(f'source reader registration mismatch for {target}')
 
 
-def manifest(output, release_tag, mode, fdata, *, darwin_llvm=None, target=HOST_TARGET, builder=None, thin=False,
+def release_images(work):
+    compiler = os.environ.get('HIRSEL_BIN') or shutil.which('hirsel')
+    if not compiler:
+        raise SystemExit('Set HIRSEL_BIN to the host Hirsel compiler')
+    work.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=work) as raw:
+        scratch = Path(raw)
+        shutil.copytree(ROOT / 'tools/toolchain-dist/images', scratch / 'images')
+        subprocess.run([Path(compiler).resolve(), 'build', 'images', '--frozen', '--backend', 'direct',
+                        '--no-debug-bundle', '-o', 'release-images'], cwd=scratch, check=True)
+        (scratch / 'release-images').replace(work / 'release-images')
+    return work / 'release-images'
+
+
+def stamp(images, compiler, tag, *, darwin):
+    if compiler.is_symlink() or not compiler.is_file():
+        raise ValueError(f'expected a regular compiler at {compiler}')
+    # Keep hard-linked inputs untouched, even if signing fails.
+    with tempfile.TemporaryDirectory(prefix='.release-version-', dir=compiler.parent) as raw:
+        copy = Path(raw) / compiler.name
+        with copy.open('xb') as output:
+            subprocess.run([images, 'stamp', tag], cwd=compiler.parent, stdout=output, check=True)
+        shutil.copystat(compiler, copy)
+        if darwin:
+            subprocess.run(['/usr/bin/codesign', '--force', '--sign', '-', '--timestamp=none',
+                            '--identifier', 'hirsel', copy], check=True)
+            subprocess.run(['/usr/bin/codesign', '--verify', '--strict', copy], check=True)
+        copy.replace(compiler)
+
+
+def manifest(output, release_tag, mode, fdata, *, images, darwin_llvm=None, target=HOST_TARGET, builder=None, thin=False,
              linux_only=False, docs_signing_key=None, docs_trust_root=None, docs_trust_keys=None, platform_seals=None):
     """Stamp the prefix and complete its record. A cross bundle (`target` other
     than the host) passes `builder`, the host compiler that produces its docs and
@@ -709,7 +738,7 @@ def manifest(output, release_tag, mode, fdata, *, darwin_llvm=None, target=HOST_
     version = release_tag.removeprefix('v')
     build_record = output / 'hirsel-build.json'
     try:
-        stamp(output / "hirsel", release_tag, darwin=darwin_llvm is not None)
+        stamp(images, output / "hirsel", release_tag, darwin=darwin_llvm is not None)
         # Package resolution checks the installed version against the compiler stamp.
         # Complete the record after the compiler produces the packs and optional docs.
         build_record.write_text(json.dumps({'version': version}, indent=2) + '\n')
@@ -871,7 +900,9 @@ def main():
         def accept(passed, prefix):
             accept_fresh(passed, prefix, {darwin_host.TARGET})
         if args.check_fresh is not None:
-            darwin_host.check(args.check_fresh.resolve(), FRESH_SEQUENCE, accept, relocation_witness)
+            with tempfile.TemporaryDirectory() as work:
+                images = release_images(Path(work))
+                darwin_host.check(args.check_fresh.resolve(), images, FRESH_SEQUENCE, accept, relocation_witness)
             return
         if args.runtime_archives is None:
             parser.error('--host with --output requires --runtime-archives DIR (see product.py export-runtimes)')
@@ -883,9 +914,10 @@ def main():
         if output.exists() or output.is_relative_to(ROOT):
             parser.error('output must be a fresh directory outside the checkout')
         work = args.work.resolve() if args.work else output.with_name(output.name + '-work')
-        llvm = darwin_host.build(output, work, archives)
-        manifest(output, release_tag, 'off', None, darwin_llvm=llvm, target=darwin_host.TARGET, **docs_opts)
-        darwin_host.check(output, FRESH_SEQUENCE, accept, relocation_witness)
+        images = release_images(work)
+        llvm = darwin_host.build(output, work, archives, images)
+        manifest(output, release_tag, 'off', None, images=images, darwin_llvm=llvm, target=darwin_host.TARGET, **docs_opts)
+        darwin_host.check(output, images, FRESH_SEQUENCE, accept, relocation_witness)
         return
     if args.check_glibc is not None or args.check_fresh is not None:
         if args.check_fresh is not None and target != HOST_TARGET:
@@ -932,10 +964,11 @@ def main():
         return
     # The receiver binds the same release core as the compiler stamped by manifest().
     options.extend(['-c', 'hirsel.dist_version=' + release_tag.removeprefix('v').split('-')[0].split('+')[0]])
+    images = release_images(work)
     if profile is None:
         build('off', output, options, work, linux_only=args.linux_only)
         builder = builder_compiler(options) if target != HOST_TARGET else None
-        manifest(output, release_tag, 'off', None, target=target, builder=builder, thin=args.thin_lto,
+        manifest(output, release_tag, 'off', None, images=images, target=target, builder=builder, thin=args.thin_lto,
                  linux_only=args.linux_only, **docs_opts)
         witness(output, target)
         return
@@ -943,7 +976,7 @@ def main():
         shutil.copyfile(profile, PROFILE)
         build('use', output, options, work, fdata=fdata, linux_only=args.linux_only)
         shutil.copyfile(profile, output / 'hirsel.profdata')
-        manifest(output, release_tag, 'use', fdata, linux_only=args.linux_only, **docs_opts)
+        manifest(output, release_tag, 'use', fdata, images=images, linux_only=args.linux_only, **docs_opts)
         witness(output, target)
 
 
