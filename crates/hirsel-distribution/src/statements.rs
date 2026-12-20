@@ -7,8 +7,7 @@ unsafe extern "C" {
     fn hirsel_distribution_query(input: *const u8, len: u32, result: *mut u8, cap: u32) -> u32;
 }
 
-// Compute ABI v2, List[Bytes] -> Result[Bytes, String]. The reader owns
-// signature, scope, schema, freshness, and cached record checks.
+// The reader checks signatures, scope, schema, freshness and cached records.
 pub(crate) fn query(fields: &[&[u8]]) -> Result<Vec<u8>> {
     query_bounded(fields, 3 * ENVELOPE_LIMIT + 1024)
 }
@@ -23,7 +22,7 @@ pub(crate) fn query_bounded(fields: &[&[u8]], limit: usize) -> Result<Vec<u8>> {
     }
     let len = u32::try_from(input.len()).map_err(|_| invalid())?;
     let mut output = vec![0; limit + 8];
-    // SAFETY: reader.c borrows disjoint buffers only during the call, checks
+    // SAFETY: reader-host.hirsel borrows disjoint buffers only during the call, checks
     // both spans and writes at most the supplied capacity.
     let written = unsafe {
         hirsel_distribution_query(

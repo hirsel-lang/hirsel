@@ -84,13 +84,18 @@ The installer's private worker is `hirsel-install` and the public command is
 `hirsel-launcher` (`buck2 build //:hirsel-distribution-bin-hirsel-install
 //:hirsel-distribution-bin-hirsel-launcher` on Linux x86_64). The pair links a native
 Hirsel archive with the compiler's command table, argument parser, help renderer
-and signed release reader. The launcher can select a compiler before running one. Use an installed
-SDK compiler with native Compute support. Buck reads it from the path or
-`-c hirsel.sdk_compiler=/absolute/path/to/hirsel`. For Cargo on macOS arm64,
-generate the archive before building the pair.
+and signed release reader. The launcher can select a compiler before running one.
+Buck builds the reader with Direct and the bare runtime compiler. For Cargo
+on macOS arm64, cross-build the archive on Linux x86_64.
 
 ```sh
-tools/sdk-dist/build-reader.sh aarch64-apple-darwin crates/hirsel-distribution/libhirsel_distribution.a
+buck2 build //:hirsel-distribution-reader-aarch64-apple-darwin --out libhirsel_distribution.a
+```
+
+Copy `libhirsel_distribution.a` into `crates/hirsel-distribution/` on the Mac
+and build the pair there.
+
+```sh
 cargo build -p hirsel-distribution --bin hirsel-install --bin hirsel-launcher
 ```
 

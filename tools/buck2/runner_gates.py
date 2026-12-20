@@ -155,9 +155,16 @@ def runner_gates(out):
                             files_env={"HIRSEL_CORE_RT_ARCHIVE": "//:runtime-pic"},
                             data=Raw('glob(["core/core/**", "core/std/**", "core/sdk_client/*.hirsel"]) + ["core/sdk_client/hirsel.hcfg", "core/programs/runner/tests/client_kernel.hirsel", "core/programs/runner/tests/client-corpus.json"]')))
     sdk_compiler = Raw('read_root_config("hirsel", "sdk_compiler", "hirsel")')
+    reader_driver = 'export HIRSEL="$PWD/$(location toolchains//:hirsel-native)/hirsel-native"; '
+    emitter_sources = ["tools/sdk-dist/build-reader.sh", "tools/sdk-dist/reader-emit.hirsel",
+                       "compiler/hirsel-compiler/**", "compiler/hirsel-source/**", "compiler/hirsel-unicode-text/**"]
+    out.append("\n" + call("genrule", name="hirsel-distribution-emitter", out="reader-emit",
+                            remote=True, srcs=Raw(f'glob({emitter_sources!r})'),
+                            cmd=reader_driver + '"$SRCDIR/tools/sdk-dist/build-reader.sh" --emitter "$OUT"'))
     reader_sources = [
         "tools/distribution/host.hirsel", "tools/distribution/regular.hirsel",
-        "tools/sdk-dist/reader.*", "tools/sdk-dist/launcher.hirsel", "tools/sdk-dist/build-reader.sh",
+        "tools/sdk-dist/reader.*", "tools/sdk-dist/reader-component.hirsel", "tools/sdk-dist/reader-host.hirsel",
+        "tools/sdk-dist/launcher.hirsel", "tools/sdk-dist/build-reader.sh",
         "tools/self-hosting/hirsel_install_provenance.hirsel", "tools/self-hosting/hirsel_install_catalog.hirsel",
         "tools/self-hosting/hirsel_install_statements.hirsel", "core/net_client/**", "compiler/hirsel-unicode-text/**",
         "compiler/hirsel-guest-eval/docs_library.hirsel", "compiler/hirsel-guest-eval/environment_plan.hirsel",
@@ -169,13 +176,11 @@ def runner_gates(out):
     for arch in ["x86_64", "aarch64", "aarch64-apple-darwin"]:
         triple = arch if arch.endswith("-darwin") else arch + "-unknown-linux-gnu"
         out.append("\n" + call("genrule", name="hirsel-distribution-reader-" + arch,
-                                out="libhirsel_distribution.a",
-                                exec_compatible_with=["root//tools/buck2:host"], cacheable=False,
+                                out="libhirsel_distribution.a", remote=True,
                                 srcs=Raw(f'glob({reader_sources!r})'),
-                                env={"HIRSEL": sdk_compiler},
-                                cmd='export PATH="$PATH:$HOME/.hirsel/bin"; '
+                                cmd=reader_driver + 'export READER_EMITTER="$PWD/$(location :hirsel-distribution-emitter)"; '
                                     'export LLVM_SYS_231_PREFIX="$PWD/$(location toolchains//:clang)"; '
-                                    'export CC="$LLVM_SYS_231_PREFIX/bin/clang"; '
+                                    'export RT_BUILD="$PWD/$(location :hirsel-runtime-build)"; '
                                     '"$SRCDIR/tools/sdk-dist/build-reader.sh" ' + triple + ' "$OUT"'))
     shared = ["tools/sdk-dist/stage.sh", "tools/sdk-dist/host.sh", "tools/sdk-dist/host/*.hirsel",
               "tools/sdk-dist/host.hcfg.in", "tools/sdk-dist/native.hirsel", "tools/sdk-dist/pack.hirsel",
