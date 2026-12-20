@@ -260,6 +260,9 @@ def discover_mapped_srcs(rules_path=RUST_RULES, *, generated_only=True):
     tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
     found = {}
     _collect_mapped_srcs(tree.body, {}, found, generated_only=generated_only)
+    # Cargo links the native reader alongside the generated launcher grammar.
+    if "crates/hirsel-distribution/launcher-grammar.json" in found:
+        found["crates/hirsel-distribution/libhirsel_distribution.a"] = "root//:hirsel-distribution-reader-aarch64-apple-darwin"
     return dict(sorted(found.items()))
 
 

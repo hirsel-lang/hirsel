@@ -18,8 +18,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-mod host_inventory;
-use host_inventory::{HOST_INVENTORY, HostInventory};
+const HOST_INVENTORY: &str = "hirsel-host.json";
 
 const SMOKE_TIMEOUT: Duration = Duration::from_secs(120);
 const SMOKE_OUTPUT: u64 = 64 * 1024;
@@ -41,7 +40,6 @@ struct Registration {
 #[derive(Deserialize)]
 struct RuntimeRow {
     path: PathBuf,
-    target: String,
 }
 
 pub(crate) fn local_product(root: &Path) -> Result<()> {
@@ -128,9 +126,9 @@ pub(crate) fn check_contents(tree: &OwnedFd, members: &[Member]) -> Result<()> {
             "hirsel executable disagrees with hirsel-build.json",
         ));
     }
-    let registration: Registration =
-        serde_json::from_slice(&read("hirsel-core-toolchain.json")?)
-            .map_err(|_| Failure::integrity("malformed hirsel-core-toolchain.json"))?;
+    let registration_bytes = read("hirsel-core-toolchain.json")?;
+    let registration: Registration = serde_json::from_slice(&registration_bytes)
+        .map_err(|_| Failure::integrity("malformed hirsel-core-toolchain.json"))?;
     let registered = registration
         .products
         .values()
@@ -152,9 +150,52 @@ pub(crate) fn check_contents(tree: &OwnedFd, members: &[Member]) -> Result<()> {
             return Err(missing(&display_path(path)));
         }
     }
-    let host: HostInventory = serde_json::from_slice(&read(HOST_INVENTORY)?)
+    // Include the images checked for overlap and the optional certificate
+    // packages even if a malformed roles document omits their membership.
+    #[derive(Deserialize)]
+    struct Inventory {
+        roles: BTreeMap<String, Vec<String>>,
+    }
+    let raw = read(HOST_INVENTORY)?;
+    let host: Inventory = serde_json::from_slice(&raw)
         .map_err(|_| Failure::integrity("malformed hirsel-host.json"))?;
-    host.check(&index, &registration)
+    let names = host.roles.values().flatten().map(String::as_str).chain([
+        "hirsel",
+        "bin/ld.lld",
+        "libexec/hirsel/pack_host",
+        "core-packages/certs-1.hpkg",
+        "core-packages/acme-1.hpkg",
+        "core-packages/dns_cloudflare-1.hpkg",
+        "core-packages/dns_route53-1.hpkg",
+    ]);
+    let mut rows = Vec::new();
+    for name in names {
+        if name.split('/').any(|part| matches!(part, "" | "." | "..")) {
+            return Err(Failure::integrity("invalid host inventory path"));
+        }
+        let mut row = match index.get(Path::new(name)) {
+            Some(MemberKind::File {
+                executable, sha256, ..
+            }) if executable & 0o100 != 0 => {
+                let mut row = vec![b'x'];
+                row.extend(sha256.0);
+                row
+            }
+            Some(MemberKind::File { .. }) => vec![b'f'],
+            Some(_) => vec![b's'],
+            None => continue,
+        };
+        row.extend_from_slice(name.as_bytes());
+        rows.push(row);
+    }
+    let mut fields: Vec<&[u8]> = vec![
+        b"inventory",
+        crate::host::HOST.as_bytes(),
+        &raw,
+        &registration_bytes,
+    ];
+    fields.extend(rows.iter().map(Vec::as_slice));
+    crate::statements::query(&fields).map(|_| ())
 }
 
 pub(crate) fn matches(found: &MemberKind, expected: &MemberKind) -> bool {

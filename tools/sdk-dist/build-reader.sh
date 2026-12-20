@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+# Build the same pure reader for both bootstrap binaries and the fault worker.
+set -euo pipefail
+target=${1:?expected target triple}
+out=${2:?expected archive path}
+case $out in /*) ;; *) out=$PWD/$out ;; esac
+cd "$(dirname "$0")/../.."
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+mkdir "$work/reader"
+cp -RL core/net_client "$work/"
+cp tools/sdk-dist/reader.hcfg "$work/reader/hirsel.hcfg"
+cp tools/distribution/host.hirsel tools/sdk-dist/reader.hirsel compiler/hirsel-cli-args/ed25519_core.hirsel \
+    tools/self-hosting/hirsel_install_{statements,provenance}.hirsel "$work/reader/"
+cp tools/sdk-dist/reader.c "$work/"
+cd "$work"
+echo 'pkg_v1.Workspace(members: ["reader", "net_client"])' >hirsel.hcfg
+export LLVM_SYS_231_PREFIX=${LLVM_SYS_231_PREFIX:-$(dirname "$(realpath "$(command -v "${HIRSEL:-hirsel}")")")}
+cc=${CC:-clang}
+"${HIRSEL:-hirsel}" lock . --offline
+"${HIRSEL:-hirsel}" build reader --frozen --product compute --emit staticlib \
+    --target "$target" --cc "$(command -v "$cc")" -o generated
+"$cc" -target "$target" -ffreestanding -fPIC -O2 -Igenerated -c reader.c -o reader.o
+"$LLVM_SYS_231_PREFIX/bin/llvm-ar" rcs generated/libhirsel_compute.a reader.o
+mv generated/libhirsel_compute.a "$out"

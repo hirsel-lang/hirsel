@@ -30,6 +30,7 @@ class CargoFixturesTest(unittest.TestCase):
         all_mapped = mac_native.discover_mapped_srcs(generated_only=False)
         self.assertEqual(discovered, {
             "crates/hirsel-cli-launcher/operator_wire.rs": "root//:operator-wire[source]",
+            "crates/hirsel-distribution/libhirsel_distribution.a": "root//:hirsel-distribution-reader-aarch64-apple-darwin",
             "crates/hirsel-distribution/launcher-grammar.json": "root//:launcher-grammar",
         })
         self.assertNotIn("tools/toolchain-dist/release-trust/keys.json", discovered)

@@ -67,6 +67,7 @@ def apple_metadata_checks(targets):
     cargo_sealed_fixtures(
         name = "cargo-sealed-fixtures",
         mapped_srcs = GENERATED_MAPPED_SRCS | {
+            "crates/hirsel-distribution/libhirsel_distribution.a": "//:hirsel-distribution-reader-x86_64",
             "crates/hirsel-core-rt/libhirsel_data_decode_component.a": "//:hirsel-data-decode-component[x86_64]",
         },
         visibility = ["PUBLIC"],

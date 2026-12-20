@@ -1,4 +1,4 @@
-use crate::{Code, Failure, ReleaseSource, Result, host::tagged_provenance, selection::Release};
+use crate::{Code, Failure, ReleaseSource, Result, selection::Release, statements};
 use serde::Deserialize;
 use std::{
     io::Write,
@@ -26,16 +26,12 @@ fn refused(release: &Release, reason: impl std::fmt::Display) -> Failure {
 impl Provenance for ReleaseSource {
     fn verify(&self, archive: &Path, release: &Release, token: Option<&str>) -> Result<()> {
         let tag = release.tag.canonical();
-        let pre = release.tag.version().pre.as_str();
-        let (workflow, source) = if pre.starts_with("canary.") {
-            return Err(refused(release, "canary releases carry none"));
-        } else if pre.starts_with("nightly.") {
-            ("nightly.yml", "refs/heads/main".to_owned())
-        } else {
-            let workflow = tagged_provenance(&release.tag)
-                .ok_or_else(|| refused(release, "the release host supplies the signature"))?;
-            (workflow, format!("refs/tags/{tag}"))
-        };
+        let identity = statements::query(&[b"workflow", tag.as_bytes(), release.host.as_bytes()])
+            .map_err(|error| refused(release, error.detail))?;
+        let (workflow, source) = std::str::from_utf8(&identity)
+            .ok()
+            .and_then(|text| text.split_once('\n'))
+            .ok_or_else(|| refused(release, "invalid workflow identity"))?;
         let url = format!(
             "https://api.github.com/repos/{REPOSITORY}/attestations/sha256:{}",
             release.archive
@@ -99,7 +95,7 @@ impl Provenance for ReleaseSource {
             .args(["--hostname", "github.com", "--repo", REPOSITORY])
             .arg("--signer-workflow")
             .arg(format!("{REPOSITORY}/.github/workflows/{workflow}"))
-            .args(["--source-ref", &source])
+            .args(["--source-ref", source])
             .args(["--source-digest", &release.commit])
             .env_clear()
             .env("GH_NO_UPDATE_NOTIFIER", "1")
@@ -131,65 +127,7 @@ impl Provenance for ReleaseSource {
 }
 
 fn unsnap(input: &[u8], limit: usize) -> Option<Vec<u8>> {
-    let (mut at, mut length, mut shift) = (0, 0usize, 0);
-    loop {
-        let byte = *input.get(at)?;
-        at += 1;
-        length |= usize::from(byte & 0x7f) << shift;
-        if byte < 0x80 {
-            break;
-        }
-        shift += 7;
-        if shift > 28 {
-            return None;
-        }
-    }
-    if length > limit {
-        return None;
-    }
-    let mut out = Vec::with_capacity(length);
-    while at < input.len() {
-        let tag = input[at];
-        at += 1;
-        let short = usize::from(tag >> 2);
-        let (count, offset) = match tag & 3 {
-            0 => {
-                let mut count = short;
-                if count >= 60 {
-                    let width = count - 59;
-                    let bytes = input.get(at..at + width)?;
-                    count = bytes.iter().rev().fold(0, |n, b| n << 8 | usize::from(*b));
-                    at += width;
-                }
-                let literal = input.get(at..at.checked_add(count + 1)?)?;
-                if literal.len() > length - out.len() {
-                    return None;
-                }
-                out.extend_from_slice(literal);
-                at += literal.len();
-                continue;
-            }
-            1 => {
-                let low = usize::from(*input.get(at)?);
-                at += 1;
-                ((short & 7) + 4, usize::from(tag >> 5) << 8 | low)
-            }
-            width => {
-                let width = if width == 2 { 2 } else { 4 };
-                let bytes = input.get(at..at + width)?;
-                at += width;
-                let offset = bytes.iter().rev().fold(0, |n, b| n << 8 | usize::from(*b));
-                (short + 1, offset)
-            }
-        };
-        if offset == 0 || offset > out.len() || count > length - out.len() {
-            return None;
-        }
-        for _ in 0..count {
-            out.push(out[out.len() - offset]);
-        }
-    }
-    (out.len() == length).then_some(out)
+    statements::query_bounded(&[b"unsnap", input, limit.to_string().as_bytes()], limit).ok()
 }
 
 #[cfg(test)]

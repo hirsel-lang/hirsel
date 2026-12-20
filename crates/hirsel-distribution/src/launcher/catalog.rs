@@ -3,7 +3,7 @@ use crate::{
     host::HOST,
     selection::{Catalog, Lookup, Release, Request, Selector, Winner},
     startup::Authorization,
-    statements::{ENVELOPE_LIMIT, Record, Trust},
+    statements::{ENVELOPE_LIMIT, Record, Trust, compare},
 };
 use rustix::fd::OwnedFd;
 use serde::{Deserialize, Serialize};
@@ -217,7 +217,7 @@ impl Catalog for Mirror {
     }
 }
 
-fn cached_record(dir: &OwnedFd, tag: &Tag, digest: Digest) -> Result<Record> {
+fn cached_record(dir: &OwnedFd, digest: Digest) -> Result<Vec<u8>> {
     let path = format!("record-{digest}.json");
     let file = fsx::open_owned_file(dir, &path)?
         .ok_or_else(|| Failure::integrity(format!("missing cached release record {digest}")))?;
@@ -225,7 +225,7 @@ fn cached_record(dir: &OwnedFd, tag: &Tag, digest: Digest) -> Result<Record> {
     file.take(ENVELOPE_LIMIT as u64 + 1)
         .read_to_end(&mut bytes)
         .map_err(|error| Failure::filesystem("read cached release record", error))?;
-    Record::cached(&bytes, tag, digest)
+    Ok(bytes)
 }
 
 pub(super) fn same_cached_release(
@@ -241,9 +241,14 @@ pub(super) fn same_cached_release(
     if previous.as_ref() != Some(tag) {
         return Ok(false);
     }
-    let first = cached_record(dir, tag, first)?;
-    let other = cached_record(dir, tag, other)?;
-    Ok(first.appends(&other) || other.appends(&first))
+    Ok(compare(
+        tag,
+        &cached_record(dir, first)?,
+        first,
+        &cached_record(dir, other)?,
+        other,
+    )?
+    .is_some())
 }
 
 pub(super) fn same_release(dir: &OwnedFd, release: &Release, digest: Digest) -> Result<bool> {
@@ -254,9 +259,14 @@ pub(super) fn same_release(dir: &OwnedFd, release: &Release, digest: Digest) -> 
     if previous.as_ref() != Some(&release.tag) {
         return Ok(false);
     }
-    let before = cached_record(dir, &release.tag, digest)?;
-    let candidate = Record::cached(&release.envelope, &release.tag, release.record)?;
-    Ok(candidate.appends(&before) || before.appends(&candidate))
+    Ok(compare(
+        &release.tag,
+        &release.envelope,
+        release.record,
+        &cached_record(dir, digest)?,
+        digest,
+    )?
+    .is_some())
 }
 
 pub(super) fn remember(locked: &Locked, tag: &Tag, digest: Digest, bytes: &[u8]) -> Result<()> {
@@ -266,15 +276,13 @@ pub(super) fn remember(locked: &Locked, tag: &Tag, digest: Digest, bytes: &[u8])
     if let Some(prior) = fsx::read_record::<Digest>(dir, &key)?
         && prior != digest
     {
-        let before = cached_record(dir, tag, prior)?;
-        let candidate = Record::cached(bytes, tag, digest)?;
-        select = candidate.appends(&before);
-        if !select && !before.appends(&candidate) {
-            return Err(Failure::integrity(format!(
-                "signed record replaced published hosts for {}",
-                tag.canonical()
-            )));
-        }
+        select =
+            compare(tag, bytes, digest, &cached_record(dir, prior)?, prior)?.ok_or_else(|| {
+                Failure::integrity(format!(
+                    "signed record replaced published hosts for {}",
+                    tag.canonical()
+                ))
+            })?;
     }
     fsx::write_bytes(dir, &format!("record-{digest}.json"), bytes, 0o600)?;
     fsx::write_record(dir, &format!("record-{digest}.tag"), tag)?;

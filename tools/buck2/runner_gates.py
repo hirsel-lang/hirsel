@@ -155,6 +155,19 @@ def runner_gates(out):
                             files_env={"HIRSEL_CORE_RT_ARCHIVE": "//:runtime-contained-pic"},
                             data=Raw('glob(["core/core/**", "core/std/**", "core/sdk_client/*.hirsel"]) + ["core/sdk_client/hirsel.hcfg", "core/programs/runner/tests/client_kernel.hirsel", "core/programs/runner/tests/client-corpus.json"]')))
     sdk_compiler = Raw('read_root_config("hirsel", "sdk_compiler", "hirsel")')
+    for arch in ["x86_64", "aarch64", "aarch64-apple-darwin"]:
+        triple = arch if arch.endswith("-darwin") else arch + "-unknown-linux-gnu"
+        out.append("\n" + call("genrule", name="hirsel-distribution-reader-" + arch,
+                                out="libhirsel_distribution.a",
+                                exec_compatible_with=["root//tools/buck2:host"], cacheable=False,
+                                srcs=Raw('glob(["tools/distribution/host.hirsel", "tools/sdk-dist/reader.*", "tools/sdk-dist/build-reader.sh", '
+                                         '"compiler/hirsel-cli-args/ed25519_core.hirsel", "tools/self-hosting/hirsel_install_provenance.hirsel", '
+                                         '"tools/self-hosting/hirsel_install_statements.hirsel", "core/net_client/**"])'),
+                                env={"HIRSEL": sdk_compiler},
+                                cmd='export PATH="$PATH:$HOME/.hirsel/bin"; '
+                                    'export LLVM_SYS_231_PREFIX="$PWD/$(location toolchains//:clang)"; '
+                                    'export CC="$LLVM_SYS_231_PREFIX/bin/clang"; '
+                                    '"$SRCDIR/tools/sdk-dist/build-reader.sh" ' + triple + ' "$OUT"'))
     shared = ["tools/sdk-dist/stage.sh", "tools/sdk-dist/host.sh", "tools/sdk-dist/host/*.hirsel",
               "tools/sdk-dist/host.hcfg.in", "tools/sdk-dist/native.hirsel", "tools/sdk-dist/pack.hirsel",
               "runtime/hirsel-launcher-shell/**", "compiler/hirsel-runtime-build/**",

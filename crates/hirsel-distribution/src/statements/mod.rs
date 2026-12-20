@@ -1,230 +1,91 @@
-use crate::{Digest, Failure, Result, Tag, install::valid_hex};
-use base64::{Engine as _, engine::general_purpose::STANDARD};
-use ring::signature::{ED25519, UnparsedPublicKey};
+use crate::{Digest, Failure, Result, Tag};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use std::{collections::BTreeSet, fmt, marker::PhantomData};
 
 pub const ENVELOPE_LIMIT: usize = 128 * 1024;
-pub(crate) const RECORD: &[u8] = b"hirsel.release.record.v2\0";
-const POINTER: &[u8] = b"hirsel.release.pointer.v2\0";
-pub(crate) const KEYS: &[u8] = b"hirsel.release.keys.v2\0";
-const CHANNEL_AND_SERIES: &str = "channel-and-series";
 
-fn require(condition: bool, reason: &'static str) -> Result<()> {
-    if condition {
-        Ok(())
-    } else {
-        Err(Failure::integrity(reason))
+unsafe extern "C" {
+    fn hirsel_distribution_query(input: *const u8, len: u32, result: *mut u8, cap: u32) -> u32;
+}
+
+// Compute ABI v2, List[Bytes] -> Result[Bytes, String]. The reader owns
+// signature, scope, schema, freshness, and cached record checks.
+pub(crate) fn query(fields: &[&[u8]]) -> Result<Vec<u8>> {
+    query_bounded(fields, 3 * ENVELOPE_LIMIT + 1024)
+}
+
+pub(crate) fn query_bounded(fields: &[&[u8]], limit: usize) -> Result<Vec<u8>> {
+    let invalid = || Failure::integrity("invalid release reader frame");
+    let mut input = Vec::from((fields.len() as u32).to_le_bytes());
+    for field in fields {
+        let n = u32::try_from(field.len()).map_err(|_| invalid())?;
+        input.extend(n.to_le_bytes());
+        input.extend_from_slice(field);
+    }
+    let len = u32::try_from(input.len()).map_err(|_| invalid())?;
+    let mut output = vec![0; limit + 8];
+    // SAFETY: reader.c borrows disjoint buffers only during the call, checks
+    // both spans and writes at most the supplied capacity.
+    let written = unsafe {
+        hirsel_distribution_query(
+            input.as_ptr(),
+            len,
+            output.as_mut_ptr(),
+            output.len() as u32,
+        )
+    } as usize;
+    if written < 8
+        || written > output.len()
+        || u32::from_le_bytes(output[4..8].try_into().unwrap()) as usize != written - 8
+    {
+        return Err(invalid());
+    }
+    output.truncate(written);
+    match output[..4] {
+        [0, 0, 0, 0] => Ok(output.split_off(8)),
+        [1, 0, 0, 0] => Err(Failure::integrity(String::from_utf8_lossy(&output[8..]))),
+        _ => Err(invalid()),
     }
 }
 
-// serde's derived struct visitor also accepts positional arrays. Wire objects
-// must be JSON maps, including each element of a host, asset or grant list.
-struct Object<T>(T);
-impl<'de, T: Deserialize<'de>> Deserialize<'de> for Object<T> {
-    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
-        struct Map<T>(PhantomData<T>);
-        impl<'de, T: Deserialize<'de>> serde::de::Visitor<'de> for Map<T> {
-            type Value = Object<T>;
-            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
-                f.write_str("JSON object")
-            }
-            fn visit_map<A: serde::de::MapAccess<'de>>(
-                self,
-                a: A,
-            ) -> std::result::Result<Self::Value, A::Error> {
-                T::deserialize(serde::de::value::MapAccessDeserializer::new(a)).map(Object)
-            }
-        }
-        d.deserialize_map(Map(PhantomData))
-    }
-}
-
-fn objects<'de, T: Deserialize<'de>, D: serde::Deserializer<'de>>(
-    d: D,
-) -> std::result::Result<Vec<T>, D::Error> {
-    Ok(Vec::<Object<T>>::deserialize(d)?
-        .into_iter()
-        .map(|v| v.0)
-        .collect())
-}
-
-fn parse<T: DeserializeOwned>(bytes: &[u8]) -> Result<T> {
-    serde_json::from_slice::<Object<T>>(bytes)
-        .map(|v| v.0)
+fn decode<T: DeserializeOwned>(raw: &[u8]) -> Result<T> {
+    serde_json::from_slice(raw)
         .map_err(|e| Failure::integrity(format!("invalid release JSON: {e}")))
 }
 
-#[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-struct Envelope {
-    key_id: Digest,
-    payload: String,
-    signature: String,
-}
-
 pub(crate) fn channel_envelope(bytes: &[u8], name: &str) -> Result<Option<Vec<u8>>> {
-    fn slot<'de, D: serde::Deserializer<'de>>(
-        d: D,
-    ) -> std::result::Result<Option<Envelope>, D::Error> {
-        Ok(Option::<Object<Envelope>>::deserialize(d)?.map(|object| object.0))
-    }
-    #[derive(Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct Channels {
-        #[serde(deserialize_with = "slot")]
-        latest: Option<Envelope>,
-        #[serde(deserialize_with = "slot")]
-        stable: Option<Envelope>,
-        #[serde(deserialize_with = "slot")]
-        pre: Option<Envelope>,
-    }
-    let channels: Channels = parse(bytes)?;
-    let selected = match name {
-        "stable" => channels.stable,
-        "latest" => channels.latest,
-        "pre" => channels.pre,
-        _ => return Err(Failure::input("channel", "unknown release channel")),
-    };
-    selected
-        .map(|value| serde_json::to_vec(&value).map_err(|e| Failure::integrity(e.to_string())))
-        .transpose()
-}
-
-fn b64(text: &str) -> Result<Vec<u8>> {
-    STANDARD
-        .decode(text)
-        .map_err(|_| Failure::integrity("invalid standard base64"))
-}
-
-impl Envelope {
-    fn read(bytes: &[u8]) -> Result<Self> {
-        require(bytes.len() <= ENVELOPE_LIMIT, "oversize release envelope")?;
-        parse(bytes)
-    }
-
-    fn open(&self, domain: &[u8], public: &[u8; 32]) -> Result<Vec<u8>> {
-        require(self.key_id == Digest::of(public), "wrong signing key")?;
-        let payload = b64(&self.payload)?;
-        let sig = b64(&self.signature)?;
-        UnparsedPublicKey::new(&ED25519, public)
-            .verify(&[domain, &payload].concat(), &sig)
-            .map_err(|_| Failure::integrity("invalid release signature"))?;
-        Ok(payload)
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Role {
-    Record,
-    Pointer,
-}
-
-#[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-struct Grant {
-    public_key: String,
-    role: Role,
-    scope: String,
-}
-
-impl Grant {
-    fn known_scope(&self) -> bool {
-        let scope = self.scope.as_str();
-        scope == "*"
-            || match self.role {
-                Role::Record => {
-                    matches!(scope, "stable" | "pre" | "canary" | "nightly")
-                        || Tag::try_from(self.scope.clone()).is_ok_and(|tag| valid_tag(&tag))
-                }
-                Role::Pointer => {
-                    matches!(scope, CHANNEL_AND_SERIES | "commit") || valid_selector(scope)
-                }
-            }
-    }
-}
-
-#[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-struct Keys {
-    schema: u8,
-    sequence: u64,
-    #[serde(deserialize_with = "objects")]
-    keys: Vec<Grant>,
-}
-
-struct Delegation {
-    public: [u8; 32],
-    role: Role,
-    scope: String,
+    let raw = query(&[b"channel", bytes, name.as_bytes()])?;
+    Ok((!raw.is_empty()).then_some(raw))
 }
 
 pub struct Trust {
-    grants: Vec<Delegation>,
+    root: [u8; 32],
+    keys: Vec<u8>,
     pub sequence: u64,
     pub payload_digest: Digest,
 }
 
 impl Trust {
-    pub fn update(root: &[u8; 32], bytes: &[u8], previous_sequence: u64) -> Result<Self> {
-        let raw = Envelope::read(bytes)?.open(KEYS, root)?;
-        let keys: Keys = parse(&raw)?;
-        require(
-            keys.schema == 2 && keys.sequence > previous_sequence,
-            "stale or unsupported key authorization",
-        )?;
-        let mut seen = BTreeSet::new();
-        let mut grants = Vec::new();
-        for grant in &keys.keys {
-            let public: [u8; 32] = b64(&grant.public_key)?
-                .try_into()
-                .map_err(|_| Failure::integrity("invalid or duplicate delegated key"))?;
-            require(
-                &public != root && seen.insert((public, grant.role, grant.scope.as_str())),
-                "invalid or duplicate delegated key",
-            )?;
-            if grant.known_scope() {
-                grants.push(Delegation {
-                    public,
-                    role: grant.role,
-                    scope: grant.scope.clone(),
-                });
-            }
-        }
+    pub fn update(root: &[u8; 32], bytes: &[u8], previous: u64) -> Result<Self> {
+        let (sequence, payload_digest) = decode(&query(&[
+            b"keys",
+            root,
+            bytes,
+            previous.to_string().as_bytes(),
+        ])?)?;
         Ok(Self {
-            sequence: keys.sequence,
-            grants,
-            payload_digest: Digest::of(&raw),
+            root: *root,
+            keys: bytes.to_vec(),
+            sequence,
+            payload_digest,
         })
     }
 
     pub fn cached(root: &[u8; 32], bytes: &[u8], sequence: u64, digest: Digest) -> Result<Self> {
         let trust = Self::update(root, bytes, 0)?;
-        require(
-            trust.sequence == sequence && trust.payload_digest == digest,
-            "cached trust checkpoint mismatch",
-        )?;
-        Ok(trust)
-    }
-
-    fn open(
-        &self,
-        bytes: &[u8],
-        role: Role,
-        domain: &[u8],
-        covers: impl Fn(&str) -> bool,
-    ) -> Result<Vec<u8>> {
-        let envelope = Envelope::read(bytes)?;
-        for grant in &self.grants {
-            if grant.role == role
-                && (grant.scope == "*" || covers(&grant.scope))
-                && envelope.key_id == Digest::of(&grant.public)
-            {
-                return envelope.open(domain, &grant.public);
-            }
+        if trust.sequence != sequence || trust.payload_digest != digest {
+            return Err(Failure::integrity("cached trust checkpoint mismatch"));
         }
-        Err(Failure::integrity("unauthorized signer for release scope"))
+        Ok(trust)
     }
 
     pub fn record(
@@ -233,20 +94,15 @@ impl Trust {
         tag: &Tag,
         expected: Option<Digest>,
     ) -> Result<(Record, Digest)> {
-        let canonical = tag.canonical();
-        let class = Class::of_tag(tag);
-        let raw = self.open(bytes, Role::Record, RECORD, |scope| {
-            scope == canonical || scope == class.name()
-        })?;
-        let digest = Digest::of(&raw);
-        require(
-            expected.is_none_or(|d| d == digest),
-            "record digest mismatch",
-        )?;
-        let record: Record = parse(&raw)?;
-        require(&record.tag == tag, "record tag mismatch")?;
-        record.validate()?;
-        Ok((record, digest))
+        let raw = query(&[
+            b"record",
+            &self.root,
+            &self.keys,
+            bytes,
+            tag.canonical().as_bytes(),
+            expected.map(String::from).unwrap_or_default().as_bytes(),
+        ])?;
+        Ok((decode(&raw)?, Digest::of(&raw)))
     }
 
     pub fn pointer(
@@ -254,25 +110,46 @@ impl Trust {
         bytes: &[u8],
         selector: &str,
         now: u64,
-        previous_sequence: u64,
+        previous: u64,
     ) -> Result<Pointer> {
-        let raw = self.open(bytes, Role::Pointer, POINTER, |scope| {
-            scope == selector
-                || (scope == CHANNEL_AND_SERIES && channel_or_series(selector))
-                || (scope == "commit" && commit_selector(selector))
-        })?;
-        let p: Pointer = parse(&raw)?;
-        require(
-            p.schema == 2 && p.selector == selector && p.matches_tag(),
-            "pointer selector or tag mismatch",
-        )?;
-        require(p.sequence > previous_sequence, "replayed pointer sequence")?;
-        require(
-            p.valid_from <= now && now < p.expires,
-            "pointer outside validity interval",
-        )?;
-        Ok(p)
+        decode(&query(&[
+            b"pointer",
+            &self.root,
+            &self.keys,
+            bytes,
+            selector.as_bytes(),
+            now.to_string().as_bytes(),
+            previous.to_string().as_bytes(),
+        ])?)
     }
+}
+
+pub(crate) fn compare(
+    tag: &Tag,
+    after: &[u8],
+    after_digest: Digest,
+    before: &[u8],
+    before_digest: Digest,
+) -> Result<Option<bool>> {
+    match query(&[
+        b"compare",
+        tag.canonical().as_bytes(),
+        after,
+        after_digest.to_string().as_bytes(),
+        before,
+        before_digest.to_string().as_bytes(),
+    ])?
+    .as_slice()
+    {
+        b"newer" => Ok(Some(true)),
+        b"older" => Ok(Some(false)),
+        b"conflict" => Ok(None),
+        _ => Err(Failure::integrity("invalid release comparison")),
+    }
+}
+
+pub(crate) fn valid_tag(tag: &Tag) -> bool {
+    query(&[b"valid", tag.canonical().as_bytes()]).is_ok_and(|v| v == b"yes")
 }
 
 #[derive(Deserialize, Serialize)]
@@ -284,31 +161,7 @@ pub struct Record {
     pub class: Class,
     pub published_at: u64,
     pub sums_sha256: Digest,
-    #[serde(deserialize_with = "objects")]
     pub hosts: Vec<Host>,
-}
-
-impl Record {
-    pub fn appends(&self, before: &Self) -> bool {
-        !self.class.is_rolling()
-            && self.schema == 3
-            && self.class == before.class
-            && self.tag == before.tag
-            && self.commit == before.commit
-            && self.published_at == before.published_at
-            && self.hosts.len() > before.hosts.len()
-            && before.hosts.iter().all(|host| self.hosts.contains(host))
-    }
-
-    pub(crate) fn cached(bytes: &[u8], tag: &Tag, digest: Digest) -> Result<Self> {
-        let envelope = Envelope::read(bytes)?;
-        let raw = b64(&envelope.payload)?;
-        require(Digest::of(&raw) == digest, "cached record digest mismatch")?;
-        let record: Self = parse(&raw)?;
-        require(&record.tag == tag, "cached record tag mismatch")?;
-        record.validate()?;
-        Ok(record)
-    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
@@ -330,76 +183,9 @@ impl Class {
         }
     }
 
-    fn name(self) -> &'static str {
-        match self {
-            Self::Stable => "stable",
-            Self::Pre => "pre",
-            Self::Canary => "canary",
-            Self::Nightly => "nightly",
-        }
-    }
-
     pub(crate) fn is_rolling(self) -> bool {
         matches!(self, Self::Canary | Self::Nightly)
     }
-}
-
-pub(crate) fn valid_tag(tag: &Tag) -> bool {
-    !Class::of_tag(tag).is_rolling() || rolling_identity(tag).is_some()
-}
-
-fn rolling_identity(tag: &Tag) -> Option<(u64, &str)> {
-    let version = tag.version();
-    let mut pre = version.pre.as_str().split('.');
-    pre.next()?;
-    let instant = utc_instant(pre.next()?)?;
-    let prefix = pre.next()?.strip_prefix('g')?;
-    (version.build.is_empty() && pre.next().is_none() && valid_hex(prefix, 7))
-        .then_some((instant, prefix))
-}
-
-fn utc_instant(text: &str) -> Option<u64> {
-    if text.len() != 14 || !text.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    let year: u64 = text[..4].parse().ok()?;
-    let month: usize = text[4..6].parse().ok()?;
-    let day: u64 = text[6..8].parse().ok()?;
-    let hour: u64 = text[8..10].parse().ok()?;
-    let minute: u64 = text[10..12].parse().ok()?;
-    let second: u64 = text[12..].parse().ok()?;
-    let leap = |y: u64| y.is_multiple_of(4) && (!y.is_multiple_of(100) || y.is_multiple_of(400));
-    let months = [
-        31,
-        if leap(year) { 29 } else { 28 },
-        31,
-        30,
-        31,
-        30,
-        31,
-        31,
-        30,
-        31,
-        30,
-        31,
-    ];
-    let month = month.checked_sub(1)?;
-    if year < 1970
-        || day == 0
-        || day > *months.get(month)?
-        || hour >= 24
-        || minute >= 60
-        || second >= 60
-    {
-        return None;
-    }
-    let leap_days_before = |y| (y - 1) / 4 - (y - 1) / 100 + (y - 1) / 400;
-    let days = (year - 1970) * 365 + leap_days_before(year) - leap_days_before(1970)
-        + months[..month].iter().sum::<u64>()
-        + day
-        - 1;
-    let seconds = ((days * 24 + hour) * 60 + minute) * 60 + second;
-    (seconds > 0).then_some(seconds)
 }
 
 #[derive(Deserialize, Eq, PartialEq, Serialize)]
@@ -410,7 +196,6 @@ pub struct Host {
     pub size: u64,
     pub sha256: Digest,
     pub targets: Vec<String>,
-    #[serde(deserialize_with = "objects")]
     pub assets: Vec<Asset>,
 }
 
@@ -431,6 +216,13 @@ pub struct Asset {
 }
 
 #[cfg(test)]
+fn require(condition: bool, reason: &'static str) -> Result<()> {
+    condition
+        .then_some(())
+        .ok_or_else(|| Failure::integrity(reason))
+}
+
+#[cfg(test)]
 impl Asset {
     pub fn verify(&self, bytes: &[u8]) -> Result<()> {
         require(
@@ -440,140 +232,25 @@ impl Asset {
     }
 }
 
-fn triple(s: &str) -> bool {
-    s.split('-').count() >= 3
-        && s.split('-').all(|part| {
-            !part.is_empty()
-                && part
-                    .bytes()
-                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
-        })
-}
-fn commit(s: &str) -> bool {
-    valid_hex(s, 40)
-}
-impl Record {
-    fn validate(&self) -> Result<()> {
-        require(
-            matches!(self.schema, 2 | 3),
-            "unsupported release record schema",
-        )?;
-        require(
-            commit(&self.commit) && self.published_at > 0,
-            "invalid release identity",
-        )?;
-        require(
-            self.class == Class::of_tag(&self.tag),
-            "release class mismatch",
-        )?;
-        if self.class.is_rolling() {
-            let (instant, prefix) = rolling_identity(&self.tag)
-                .ok_or_else(|| Failure::integrity("invalid rolling tag"))?;
-            require(instant == self.published_at, "rolling tag instant mismatch")?;
-            require(
-                self.commit.starts_with(prefix),
-                "rolling tag commit prefix mismatch",
-            )?;
-        }
-        let mut hosts = BTreeSet::new();
-        require(!self.hosts.is_empty(), "missing release hosts")?;
-        for h in &self.hosts {
-            require(
-                triple(&h.host) && hosts.insert(&h.host),
-                "invalid or duplicate host",
-            )?;
-            require(
-                h.name == self.tag.asset(&h.host) && h.size > 0,
-                "archive name or size mismatch",
-            )?;
-            let mut targets = BTreeSet::new();
-            require(
-                h.targets.iter().all(|t| triple(t) && targets.insert(t))
-                    && targets.contains(&h.host),
-                "invalid bundled target inventory",
-            )?;
-            let mut roles = BTreeSet::new();
-            for a in &h.assets {
-                let prefix = match a.role {
-                    AssetRole::Worker => "hirsel-install",
-                    AssetRole::Launcher => "hirsel-launcher",
-                };
-                require(
-                    roles.insert(a.role)
-                        && a.host == h.host
-                        && a.name == format!("{prefix}-{}", h.host),
-                    "release helper identity mismatch",
-                )?;
-            }
-        }
-        if self.schema == 3 && self.class.is_rolling() {
-            require(
-                self.hosts.len() == 2
-                    && ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"]
-                        .iter()
-                        .all(|host| {
-                            self.hosts
-                                .iter()
-                                .any(|entry| entry.host == *host && entry.assets.len() == 2)
-                        }),
-                "rolling record requires both Linux archives and their bootstrap helpers",
-            )?;
-        }
-        Ok(())
-    }
-}
-
-#[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Deserialize)]
 pub struct Pointer {
-    pub schema: u8,
-    pub sequence: u64,
-    pub valid_from: u64,
     pub expires: u64,
+    pub sequence: u64,
     pub selector: String,
     pub tag: Tag,
     pub record_sha256: Digest,
 }
 
-fn valid_selector(s: &str) -> bool {
-    matches!(s, "canary" | "nightly") || channel_or_series(s) || commit_selector(s)
-}
-
-fn commit_selector(s: &str) -> bool {
-    s.strip_prefix("commit:").is_some_and(commit)
-}
-
-fn channel_or_series(s: &str) -> bool {
-    matches!(s, "stable" | "latest" | "pre")
-        || s.split_once('.').is_some_and(|(major, minor)| {
-            [major, minor]
-                .iter()
-                .all(|s| s.parse::<u64>().is_ok_and(|n| n.to_string() == **s))
-        })
-}
 impl Pointer {
-    fn matches_tag(&self) -> bool {
-        let class = Class::of_tag(&self.tag);
-        let v = self.tag.version();
-        match self.selector.as_str() {
-            "stable" => class == Class::Stable,
-            "pre" => class == Class::Pre,
-            "latest" => !class.is_rolling(),
-            "canary" => class == Class::Canary && valid_tag(&self.tag),
-            "nightly" => class == Class::Nightly && valid_tag(&self.tag),
-            s if commit_selector(s) => valid_tag(&self.tag),
-            s => class == Class::Stable && s == format!("{}.{}", v.major, v.minor),
-        }
-    }
-
     pub fn record(&self, trust: &Trust, bytes: &[u8]) -> Result<Record> {
         let (record, _) = trust.record(bytes, &self.tag, Some(self.record_sha256))?;
-        require(
-            self.selector
-                .strip_prefix("commit:")
-                .is_none_or(|c| c == record.commit),
-            "pointer commit mismatch",
-        )?;
+        if self
+            .selector
+            .strip_prefix("commit:")
+            .is_some_and(|c| c != record.commit)
+        {
+            return Err(Failure::integrity("pointer commit mismatch"));
+        }
         Ok(record)
     }
 }

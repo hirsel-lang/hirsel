@@ -246,6 +246,8 @@ def _rust(rule, name, **attrs):
     elif attrs.get("crate_root", "").split("/")[1:2] in [[package] for package in _FAULT_PACKAGES]:
         attrs["labels"] = attrs.get("labels", []) + select({_FAULT_CFG: ["hirsel_fault_laws"], "DEFAULT": []})
     if attrs.get("crate_root", "").startswith("crates/hirsel-distribution/"):
+        if rule == native.rust_binary:
+            attrs["rustc_flags"] = attrs["rustc_flags"] + _component_link("-Clink-arg=$(location //:hirsel-distribution-reader-{})")
         trust = ["tools/toolchain-dist/release-trust/" + file for file in ["keys.json", "root.pub"]]
         attrs["srcs"] = selects.apply(attrs["srcs"], lambda paths: [p for p in paths if p not in trust])
         attrs["mapped_srcs"] = {"//tools/toolchain-dist:" + path.removeprefix("tools/toolchain-dist/"): path for path in trust}

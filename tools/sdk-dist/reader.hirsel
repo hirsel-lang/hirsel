@@ -1,0 +1,124 @@
+// The standalone installer has no compiler or filesystem grants at this boundary.
+// One Compute call consumes the original signed bytes and returns only checked data.
+fn field(raw: Bytes) -> Result[String, client.release_download.Refusal] {
+    Ok(string.from_utf8(clone(raw)) ?=> |_| InvalidInput)
+}
+
+fn digest_field(raw: Bytes) -> Result[Inline[u8, 32], client.release_download.Refusal] {
+    let Some(value) = parse_hex32(field(raw)?) else { return Error(InvalidInput) }
+    Ok(value)
+}
+
+fn number_field(raw: Bytes) -> Result[u64, client.release_download.Refusal] {
+    let Some(value) = parse_u64_strict(field(raw)?) else { return Error(InvalidInput) }
+    Ok(value)
+}
+
+fn tag_field(raw: Bytes) -> Result[Tag, client.release_download.Refusal] {
+    let Some(tag) = parse_canonical_tag(field(raw)?) else { return Error(InvalidInput) }
+    Ok(take tag)
+}
+
+fn read_statement(args: List[Bytes]) -> Result[Bytes, client.release_download.Refusal] {
+    let n = list.len(args)
+    if n < 2 { return Error(InvalidInput) }
+    let op = field(args[0])?
+    if op == "workflow" && n == 3 {
+        let w = provenance.workflow_for(field(args[1])?, field(args[2])?)?
+        return Ok(string.into_bytes("\(w.workflow)\n\(w.source_ref)"))
+    }
+    if op == "unsnap" && n == 3 {
+        let Some(take data) = provenance.unsnap(args[1], number_field(args[2])?) else {
+            return Error(Integrity("invalid compressed attestation"))
+        }
+        return Ok(take data)
+    }
+    if op == "inventory" && n >= 4 {
+        check_inventory(args) ?=> Integrity
+        return Ok(b"ok")
+    }
+    if op == "valid" && n == 2 {
+        if valid_tag(tag_field(args[1])?) { return Ok(b"yes") }
+        return Ok(b"no")
+    }
+    if op == "channel" && n == 3 {
+        return match channel_envelope(args[1], field(args[2])?) {
+            Ok(Some(take raw)) => Ok(take raw),
+            Ok(None) => Ok(b""),
+            Error(take reason) => Error(take reason),
+        }
+    }
+    if op == "compare" && n == 6 {
+        let tag = tag_field(args[1])?
+        let after = record_cached(args[2], tag, digest_field(args[3])?)?
+        let before = record_cached(args[4], tag, digest_field(args[5])?)?
+        if record_appends(after, before) { return Ok(b"newer") }
+        if record_appends(before, after) { return Ok(b"older") }
+        return Ok(b"conflict")
+    }
+    if n < 4 || list.len(args[1]) != 32 { return Error(InvalidInput) }
+    let mut root: Inline[u8, 32] = [0; 32]
+    for i in 0u64 .. 32 { root[i] = args[1][i] }
+    if op == "keys" && n == 4 {
+        let trust = trust_update(root, args[2], number_field(args[3])?)?
+        return Ok(string.into_bytes("[\(trust.sequence),\"\(hex32(trust.payload_digest))\"]"))
+    }
+    let trust = trust_update(root, args[2], 0)?
+    if op == "record" && n == 6 {
+        let pin = if list.is_empty(args[5]) { None } else { Some(digest_field(args[5])?) }
+        let _ = open_record(trust, args[3], tag_field(args[4])?, pin)?
+    } else if op == "pointer" && n == 7 {
+        let _ = open_pointer(trust, args[3], field(args[4])?, number_field(args[5])?, number_field(args[6])?)?
+    } else {
+        return Error(InvalidInput)
+    }
+    let env = read_envelope(args[3])?
+    b64(env.payload)
+}
+
+pub fn query(take args: List[Bytes]) -> Result[Bytes, String] {
+    match read_statement(args) {
+        Ok(take data) => Ok(take data),
+        Error(Integrity(take reason)) => Error(take reason),
+        Error(_) => Error("invalid release statement request"),
+    }
+}
+
+// Only names in the bounded roles document and optional certificate packages
+// need metadata. Never bring the archive or executable images into Compute.
+fn check_inventory(args: List[Bytes]) -> Result[(), String] {
+    let target = string.from_utf8(clone(args[1])) ?=> |_| "invalid target"
+    let host_doc = string.from_utf8(clone(args[2])) ?=> |_| "invalid host inventory"
+    let reg_doc = string.from_utf8(clone(args[3])) ?=> |_| "invalid registration"
+    let mut files: Map[String, HostResource] = map.new()
+    for i in 4u64 .. list.len(args) {
+        let row = args[i]
+        if list.is_empty(row) { return Error("missing host resource mode") }
+        let mut start = 1u64
+        let kind = match row[0] {
+            b'x' => {
+                if list.len(row) <= 33 { return Error("invalid image digest") }
+                let mut hash: Inline[u8, 32] = [0; 32]
+                for j in 0u64 .. 32 { hash[j] = row[j + 1] }
+                start = 33
+                Program(hash)
+            },
+            b'f' => Data,
+            b's' => Special,
+            _ => return Error("unknown resource mode"),
+        }
+        let name = string.from_utf8(clone(list.slice(row, start, list.len(row)))) ?=> |_| "invalid path"
+        map.insert(mut files, take name, kind)
+    }
+    region r {
+        let payload = std.json.parse(r, take host_doc) ?=> |_| "invalid host inventory"
+        let reg = std.json.parse(r, take reg_doc) ?=> |_| "invalid toolchain registration"
+        if !unique(payload) || !unique(reg) { return Error("duplicate release metadata field") }
+        check_roles(payload, reg, target, scoped fn(name: String) -> HostResource {
+            match map.get(files, name) {
+                Some(value) => clone(value),
+                None => Absent,
+            }
+        })
+    }
+}

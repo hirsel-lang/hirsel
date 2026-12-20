@@ -8,7 +8,3 @@ pub(crate) const HOST: &str = if !cfg!(target_env = "gnu") {
     "unsupported"
 };
 pub(crate) const BASH_STARTUP: &str = ".bashrc";
-
-pub(crate) fn tagged_provenance(tag: &crate::Tag) -> Option<&'static str> {
-    tag.version().pre.is_empty().then_some("release.yml")
-}

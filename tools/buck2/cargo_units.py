@@ -33,7 +33,7 @@ CROSS_ONLY_PLATFORMS = {'macos-arm64', 'ios-arm64', 'ios-sim-arm64'}
 EXTRA_NATIVE_DEPS = {
     'hirsel-core-layout': ('//:hirsel-abort-renderer', 'abort-renderer'),
 }
-CARGO_ONLY_BUILD_SCRIPTS = {*EXTRA_NATIVE_DEPS, 'hirsel-core-rt'}
+CARGO_ONLY_BUILD_SCRIPTS = {*EXTRA_NATIVE_DEPS, 'hirsel-core-rt', 'hirsel-distribution'}
 
 
 def native_deps(package, features):

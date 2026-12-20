@@ -1,4 +1,5 @@
 use super::*;
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use std::collections::BTreeMap;
 
 #[derive(Deserialize)]
@@ -91,7 +92,7 @@ fn signed_release_fixture_table() {
         "../../../../tools/distribution/fixtures/oracle.json"
     ))
     .unwrap();
-    let root = b64(&corpus.root).unwrap().try_into().unwrap();
+    let root = STANDARD.decode(&corpus.root).unwrap().try_into().unwrap();
     for c in cases
         .into_iter()
         .filter(|case| !matches!(case.op.as_str(), "core" | "authorize"))
