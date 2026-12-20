@@ -4,11 +4,18 @@
 use super::{
     Metadata, OsConfig, OsProcess, OsProvider, Scope, ServingStartup, StopRequest, report_startup,
 };
+use crate::{
+    host::resolver::Resolver,
+    runner_bindings::{ServingFactory, bind_prepare_fields},
+    secret::rights::{EntryRights, SeatRights},
+};
 use hirsel_core_ids::launch::{GrantKind, READ_ONLY_DIR_PREFIX};
 use hirsel_core_net::{LaunchPlan, RuleView};
 use hirsel_rt_kernel::{
     entry::Requirement,
-    process::{Config, View},
+    process::{Config, Entry, View},
+    run_stop::{ContainedWorker, EndReason, Execution},
+    units::HostPool,
 };
 use std::{
     io,
@@ -242,7 +249,7 @@ impl ExecutionGrants {
     pub fn open_prepare(
         plan: &LaunchPlan,
         prepare: PrepareScope,
-        entries: crate::secret::rights::EntryRights,
+        entries: EntryRights,
     ) -> Result<Self, ExecutionRefusal> {
         if plan.directories().next().is_none()
             || !prepare.export.is_absolute()
@@ -274,10 +281,10 @@ impl ExecutionGrants {
     pub fn open_serving(
         plan: &LaunchPlan,
         scope: ExecutionScope,
-        seat: Option<crate::secret::rights::SeatRights>,
-        resolver: crate::host::resolver::Resolver,
+        seat: Option<SeatRights>,
+        resolver: Resolver,
         store: Option<OwnedFd>,
-        entries: crate::secret::rights::EntryRights,
+        entries: EntryRights,
     ) -> Result<Self, ExecutionRefusal> {
         let (control, front, places, scratch) = match scope.serving {
             Some(serving) => (
@@ -375,30 +382,23 @@ impl ExecutionGrants {
             rules,
             _rule_text: rule_text,
         });
-        let secret_rows: Vec<_> = plan
-            .secret_grants()
-            .map(|grant| {
-                grant.map_or_else(Default::default, |g| {
-                    [
-                        g.parameter().to_owned(),
-                        g.source().text(),
-                        g.policy().text(),
-                    ]
-                })
-            })
-            .collect();
-        let cred_rows: Vec<_> = plan
-            .cred_grants()
-            .map(|grant| {
-                grant.map_or_else(Default::default, |g| {
-                    [
-                        g.parameter().to_owned(),
-                        g.source().text(),
-                        g.policy().text(),
-                    ]
-                })
-            })
-            .collect();
+        macro_rules! rows {
+            ($grants:expr) => {
+                $grants
+                    .map(|grant| {
+                        grant.map_or_else(Default::default, |g| {
+                            [
+                                g.parameter().to_owned(),
+                                g.source().text(),
+                                g.policy().text(),
+                            ]
+                        })
+                    })
+                    .collect::<Vec<_>>()
+            };
+        }
+        let secret_rows = rows!(plan.secret_grants());
+        let cred_rows = rows!(plan.cred_grants());
         let secret_views = grant_views(&secret_rows);
         let cred_views = grant_views(&cred_rows);
         let input = OsConfig {
@@ -551,5 +551,102 @@ fn empty_scope(launch: Box<Metadata>) -> Scope<'static> {
         places: None,
         workdir: None,
         assets: None,
+    }
+}
+
+pub type ServingInputs = (
+    ExecutionScope,
+    Option<SeatRights>,
+    Resolver,
+    Option<OwnedFd>,
+);
+
+pub enum PackScope {
+    Serving(Box<ServingInputs>),
+    Prepare(Box<PrepareScope>),
+}
+
+pub struct PackRun(Arc<Execution>, pub ExecutionGrants, Option<ServingFactory>);
+
+#[unsafe(no_mangle)]
+pub extern "C" fn hirsel_core_pack_open(
+    plan: &LaunchPlan,
+    execution: &Arc<Execution>,
+    input: Box<(PackScope, EntryRights)>,
+    refusal: &mut Option<ExecutionRefusal>,
+) -> Option<Box<PackRun>> {
+    use super::ServingExecution as _;
+    let (scope, entries) = *input;
+    let open = || {
+        let startup = ExecutionRefusal::Startup;
+        if !execution.is_contained() || execution.is_ended() {
+            return Err(startup(io::ErrorKind::PermissionDenied.into()));
+        }
+        let (grants, factory) = match scope {
+            PackScope::Serving(inputs) => {
+                let (scope, seat, resolver, store) = *inputs;
+                let grants =
+                    ExecutionGrants::open_serving(plan, scope, seat, resolver, store, entries)?;
+                let factory = grants.bind_factory(execution).map_err(startup)?;
+                (grants, Some(factory))
+            }
+            PackScope::Prepare(input) => {
+                bind_prepare_fields(execution, &input.launch).map_err(startup)?;
+                let grants = ExecutionGrants::open_prepare(plan, *input, entries)?;
+                let host = grants
+                    .serving_startup()
+                    .ok_or_else(|| startup(io::ErrorKind::NotFound.into()))?;
+                execution.install_serving_startup(host).map_err(startup)?;
+                (grants, None)
+            }
+        };
+        Ok(Box::new(PackRun(execution.clone(), grants, factory)))
+    };
+    open().map_err(|why| *refusal = Some(why)).ok()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn hirsel_core_pack_stop(run: &PackRun, force: bool) -> bool {
+    if force {
+        return run.0.request_host_stop();
+    }
+    run.1.stop_request().is_some_and(|stop| {
+        stop.request(&run.0);
+        true
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn hirsel_core_pack_close(_run: Box<PackRun>) {}
+
+/// # Safety
+/// Keep the run, its checked entry pin and cell alive until admission returns
+/// and retirement fires. Admit once. The callback cannot wait for this pool.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hirsel_core_pack_admit(
+    pool: &HostPool,
+    run: &mut PackRun,
+    entry: Entry,
+    cell: usize,
+    ended: extern "C" fn(usize, u16),
+) -> bool {
+    if run
+        .2
+        .take()
+        .is_some_and(|factory| factory.ready(&run.0).is_err())
+    {
+        return false;
+    }
+    let retire = move |_: &mut ContainedWorker, result| {
+        let status = match result {
+            Ok(status) => u16::from(status),
+            Err(EndReason::HostStop) => 256,
+            Err(EndReason::RunStop(_)) => 257,
+        };
+        ended(cell, status);
+    };
+    unsafe {
+        pool.admit_entry(run.0.clone(), run.1.config(), entry, retire)
+            .is_ok()
     }
 }

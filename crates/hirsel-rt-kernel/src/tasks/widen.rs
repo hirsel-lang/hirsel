@@ -13,15 +13,9 @@ pub struct Resize {
 
 impl Resize {
     fn of(result: Result<(), Capacity>) -> Self {
-        match result {
-            Ok(()) => Self {
-                admitted: 1,
-                available: 0,
-            },
-            Err(Capacity { available, .. }) => Self {
-                admitted: 0,
-                available,
-            },
+        Self {
+            admitted: u64::from(result.is_ok()),
+            available: result.err().map_or(0, |c| c.available),
         }
     }
 }
@@ -91,4 +85,25 @@ pub unsafe fn give_back_unit_root(context: *mut Context, bytes: u64) -> Result<(
         before_commit();
         (*context).current.give_back_unit_root(bytes)
     }
+}
+
+/// # Safety
+/// The funding host calls inside an operation of this running Unit.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hirsel_core_widen_unit_root(
+    context: *mut Context,
+    bytes: u64,
+    ceiling: u64,
+) -> Resize {
+    Resize::of(unsafe { widen_unit_root(context, bytes, ceiling) })
+}
+
+/// # Safety
+/// As for hirsel_core_widen_unit_root.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hirsel_core_give_back_unit_root(
+    context: *mut Context,
+    bytes: u64,
+) -> Resize {
+    Resize::of(unsafe { give_back_unit_root(context, bytes) })
 }

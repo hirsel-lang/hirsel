@@ -20,27 +20,15 @@ impl Payer {
         // checked the room (give_back) or admitted the bytes (widen).
         unsafe {
             let local = &mut *self.local();
+            let resized = |n: u64| if grow { n + bytes } else { n - bytes };
             if self.domain().compact() {
-                let capacity = self.domain().initial_capacity();
-                let capacity = if grow {
-                    capacity + bytes
-                } else {
-                    capacity - bytes
-                };
+                let capacity = resized(self.domain().initial_capacity());
                 self.slot().detail.set(SlotDetail { capacity });
             } else {
                 let live = &mut (*self.links()).live;
-                live.capacity = if grow {
-                    live.capacity + bytes
-                } else {
-                    live.capacity - bytes
-                };
+                live.capacity = resized(live.capacity);
             }
-            local.available = if grow {
-                local.available + bytes
-            } else {
-                local.available - bytes
-            };
+            local.available = resized(local.available);
         }
     }
 

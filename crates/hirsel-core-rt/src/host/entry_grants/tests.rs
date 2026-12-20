@@ -1,13 +1,38 @@
 use super::*;
-use hirsel_core_ids::launch::GrantKind;
-use hirsel_core_ids::launch::Metadata;
-use hirsel_core_ids::launch::READ_ONLY_DIR_PREFIX;
+use hirsel_core_ids::launch::{GrantKind, Metadata, READ_ONLY_DIR_PREFIX};
 use hirsel_core_net::{LaunchBinding, LaunchParameter, LaunchPlan, MaskedGrant};
 use std::io;
 use std::os::unix::net::UnixStream;
 
-fn open(workdir: &std::path::Path, plan: &LaunchPlan) -> Result<(), io::ErrorKind> {
-    let scope = ExecutionScope {
+fn plan_for(parameters: Vec<LaunchParameter>) -> LaunchPlan {
+    LaunchPlan {
+        parameters,
+        net_rules: vec![],
+        unix_roots: Default::default(),
+        env_patterns: None,
+        root_limit: 1 << 20,
+        place_allowance: None,
+        accepts_place_links: false,
+        target: "test".into(),
+    }
+}
+
+fn directories(slots: [String; 2]) -> LaunchPlan {
+    plan_for(
+        slots
+            .into_iter()
+            .enumerate()
+            .map(|(index, slot)| LaunchParameter {
+                index: index as u64,
+                name: format!("dir{index}"),
+                binding: LaunchBinding::Dir(Some(slot)),
+            })
+            .collect(),
+    )
+}
+
+fn scope_at(workdir: &std::path::Path) -> ExecutionScope {
+    ExecutionScope {
         workdir: std::fs::File::open(workdir).unwrap().into(),
         assets: None,
         args: Vec::new(),
@@ -15,7 +40,11 @@ fn open(workdir: &std::path::Path, plan: &LaunchPlan) -> Result<(), io::ErrorKin
         stdout: None,
         stderr: None,
         serving: None,
-    };
+    }
+}
+
+fn open(workdir: &std::path::Path, plan: &LaunchPlan) -> Result<(), io::ErrorKind> {
+    let scope = scope_at(workdir);
     match ExecutionGrants::open(plan, scope) {
         Ok(_) => Ok(()),
         Err(ExecutionRefusal::Startup(error)) => Err(error.kind()),
@@ -30,24 +59,7 @@ fn relative_directories_resolve_in_each_workdir() {
     let (first, second) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     std::fs::create_dir(first.path().join("seen")).unwrap();
     let slots = [format!("{READ_ONLY_DIR_PREFIX}seen"), "made".into()];
-    let plan = LaunchPlan {
-        parameters: slots
-            .into_iter()
-            .enumerate()
-            .map(|(index, slot)| LaunchParameter {
-                index: index as u64,
-                name: format!("dir{index}"),
-                binding: LaunchBinding::Dir(Some(slot)),
-            })
-            .collect(),
-        net_rules: Vec::new(),
-        unix_roots: Default::default(),
-        env_patterns: None,
-        root_limit: 1 << 20,
-        place_allowance: None,
-        accepts_place_links: false,
-        target: "test".into(),
-    };
+    let plan = directories(slots);
     assert_eq!(open(first.path(), &plan), Ok(()));
     assert!(first.path().join("made").is_dir());
     // The read-only directory exists only in the first workdir.
@@ -67,24 +79,7 @@ fn packed_directory_store_keeps_xdg_grants_in_scratch() {
     for path in [&store, &scratch, &outside] {
         std::fs::create_dir(path).unwrap();
     }
-    let plan = LaunchPlan {
-        parameters: ["live", "\0xdg-state:app"]
-            .into_iter()
-            .enumerate()
-            .map(|(index, slot)| LaunchParameter {
-                index: index as u64,
-                name: format!("dir{index}"),
-                binding: LaunchBinding::Dir(Some(slot.into())),
-            })
-            .collect(),
-        net_rules: Vec::new(),
-        unix_roots: Default::default(),
-        env_patterns: None,
-        root_limit: 1 << 20,
-        place_allowance: None,
-        accepts_place_links: false,
-        target: "test".into(),
-    };
+    let plan = directories(["live".into(), "\0xdg-state:app".into()]);
     let start = || {
         let ((front, _f), (control, _c)) =
             (UnixStream::pair().unwrap(), UnixStream::pair().unwrap());
@@ -127,41 +122,27 @@ fn serve(plan: &LaunchPlan, places: bool) -> Result<(), ExecutionRefusal> {
     let ((front, _f), (control, _c)) = (UnixStream::pair().unwrap(), UnixStream::pair().unwrap());
     let (stream, _p) = UnixStream::pair().unwrap();
     let scope = ExecutionScope {
-        workdir: std::fs::File::open(dir.path()).unwrap().into(),
-        assets: None,
-        args: Vec::new(),
-        launch: Metadata::source("test", 1, false),
-        stdout: None,
-        stderr: None,
         serving: Some(ServingScope {
             front,
             control,
             places: places.then_some(stream),
             scratch: dir.path().into(),
         }),
+        ..scope_at(dir.path())
     };
     ExecutionGrants::open(plan, scope).map(drop)
 }
 
 #[test]
 fn serving_grants_refuse_process_only_parameters_and_sockets() {
-    let mut plan = LaunchPlan {
-        parameters: vec![LaunchParameter {
-            index: 0,
-            name: "grant".into(),
-            binding: LaunchBinding::Masked {
-                kind: MaskedGrant::Handover,
-                granted: false,
-            },
-        }],
-        net_rules: vec![],
-        unix_roots: Default::default(),
-        env_patterns: None,
-        root_limit: 1 << 20,
-        place_allowance: None,
-        accepts_place_links: false,
-        target: "test".into(),
-    };
+    let mut plan = plan_for(vec![LaunchParameter {
+        index: 0,
+        name: "grant".into(),
+        binding: LaunchBinding::Masked {
+            kind: MaskedGrant::Handover,
+            granted: false,
+        },
+    }]);
     let refused = |plan: &LaunchPlan, kind: GrantKind| {
         assert!(matches!(serve(plan, false), Err(ExecutionRefusal::Kind(k)) if k == kind as u8));
     };
@@ -189,19 +170,12 @@ fn serving_grants_refuse_process_only_parameters_and_sockets() {
 /// grant has no service, and a stream the plan does not take is refused.
 #[test]
 fn a_packed_places_grant_takes_the_stream_of_its_start() {
-    let plan = |binding| LaunchPlan {
-        parameters: vec![LaunchParameter {
+    let plan = |binding| {
+        plan_for(vec![LaunchParameter {
             index: 0,
             name: "rooms".into(),
             binding,
-        }],
-        net_rules: Vec::new(),
-        unix_roots: Default::default(),
-        env_patterns: None,
-        root_limit: 1 << 20,
-        place_allowance: None,
-        accepts_place_links: false,
-        target: "test".into(),
+        }])
     };
     assert!(serve(&plan(LaunchBinding::Places), true).is_ok());
     assert!(serve(&plan(LaunchBinding::Places), false).is_err());
@@ -270,16 +244,7 @@ fn application_grants_cannot_cover_the_launcher_or_operator() {
         );
         installed
     };
-    let mut plan = LaunchPlan {
-        parameters: Vec::new(),
-        net_rules: Vec::new(),
-        unix_roots: Default::default(),
-        env_patterns: None,
-        root_limit: 1 << 20,
-        place_allowance: None,
-        accepts_place_links: false,
-        target: "test".into(),
-    };
+    let mut plan = plan_for(Vec::new());
     let dir = |path: &str| LaunchParameter {
         index: 0,
         name: "dir".into(),
@@ -330,30 +295,35 @@ fn application_grants_cannot_cover_the_launcher_or_operator() {
     );
 }
 
-#[test]
-fn management_replies_keep_their_shapes() -> std::io::Result<()> {
-    hirsel_rt_host::places::check_management_reply_shapes()
+macro_rules! places_laws {
+    ($($law:ident => $check:ident,)+) => {$(
+        #[test]
+        fn $law() -> io::Result<()> {
+            hirsel_rt_host::places::$check()
+        }
+    )+};
+}
+
+places_laws! {
+    management_replies_keep_their_shapes => check_management_reply_shapes,
+    numbered_places_answers_route_by_id_within_the_window => check_numbered_exchanges,
+    cancelled_management_withdraws_unsent_and_drains_in_flight => check_cancelled_management_withdraws_unsent_and_drains_in_flight,
+    link_answers_and_offers_carry_their_carriers => check_link_carriers,
+    link_ops_225_to_228_translate_frame_gate_and_sequence_ordinals => check_link_ops_225_to_228,
+    split_hub_tier1_carriers_cross_the_relay_and_unclaimed_ones_close => check_split_hub_tier1_relay,
+    link_send_parks_wakes_rejects_second_and_cancels_cleanly => check_link_send_parking_and_cancel,
+    link_close_both_signals_gone_and_frees_slot => check_link_close_both,
+    link_close_split_half_preserves_other_direction_and_frees_on_second_half => check_link_close_split_half,
+    link_close_is_idempotent_on_closed_and_unknown_ordinals => check_link_close_idempotent_and_unknown,
+    tier0_link_ordinary_memory_accounting_law => check_tier0_ordinary_memory_accounting,
+    tier0_link_payer_release_on_refusal_and_cancel_law => check_tier0_payer_release_on_refusal_and_cancel,
+    tier0_link_bidirectional_close_progress_and_teardown_law => check_tier0_bidirectional_close_progress_and_teardown,
 }
 
 #[test]
 #[cfg(feature = "record")]
 fn cut_surfaces_refuse_under_recording_before_send() -> std::io::Result<()> {
     hirsel_rt_host::places::check_cut_recording_refusal(crate::tape::test_taped_provider())
-}
-
-#[test]
-fn numbered_places_answers_route_by_id_within_the_window() -> std::io::Result<()> {
-    hirsel_rt_host::places::check_numbered_exchanges()
-}
-
-#[test]
-fn cancelled_management_withdraws_unsent_and_drains_in_flight() -> std::io::Result<()> {
-    hirsel_rt_host::places::check_cancelled_management_withdraws_unsent_and_drains_in_flight()
-}
-
-#[test]
-fn link_answers_and_offers_carry_their_carriers() -> std::io::Result<()> {
-    hirsel_rt_host::places::check_link_carriers()
 }
 
 #[test]
@@ -370,61 +340,15 @@ fn dropped_tier0_offer_answers_gone_immediately() -> std::io::Result<()> {
 }
 
 #[test]
-fn link_ops_225_to_228_translate_frame_gate_and_sequence_ordinals() -> std::io::Result<()> {
-    hirsel_rt_host::places::check_link_ops_225_to_228()
-}
-
-#[test]
-fn split_hub_tier1_carriers_cross_the_relay_and_unclaimed_ones_close() -> std::io::Result<()> {
-    hirsel_rt_host::places::check_split_hub_tier1_relay()
-}
-
-#[test]
-fn link_send_parks_wakes_rejects_second_and_cancels_cleanly() -> std::io::Result<()> {
-    hirsel_rt_host::places::check_link_send_parking_and_cancel()
-}
-
-#[test]
 #[cfg(feature = "record")]
 fn link_ops_225_to_228_refuse_under_recording_before_side_effect() -> std::io::Result<()> {
     hirsel_rt_host::places::check_link_ops_recording_refusal(crate::tape::test_taped_provider())
 }
 
 #[test]
-fn link_close_both_signals_gone_and_frees_slot() -> std::io::Result<()> {
-    hirsel_rt_host::places::check_link_close_both()
-}
-
-#[test]
-fn link_close_split_half_preserves_other_direction_and_frees_on_second_half() -> std::io::Result<()>
-{
-    hirsel_rt_host::places::check_link_close_split_half()
-}
-
-#[test]
-fn link_close_is_idempotent_on_closed_and_unknown_ordinals() -> std::io::Result<()> {
-    hirsel_rt_host::places::check_link_close_idempotent_and_unknown()
-}
-
-#[test]
 #[cfg(feature = "record")]
 fn link_close_is_noop_under_recording() -> std::io::Result<()> {
     hirsel_rt_host::places::check_link_close_recording_noop(crate::tape::test_taped_provider())
-}
-
-#[test]
-fn tier0_link_ordinary_memory_accounting_law() -> std::io::Result<()> {
-    hirsel_rt_host::places::check_tier0_ordinary_memory_accounting()
-}
-
-#[test]
-fn tier0_link_payer_release_on_refusal_and_cancel_law() -> std::io::Result<()> {
-    hirsel_rt_host::places::check_tier0_payer_release_on_refusal_and_cancel()
-}
-
-#[test]
-fn tier0_link_bidirectional_close_progress_and_teardown_law() -> std::io::Result<()> {
-    hirsel_rt_host::places::check_tier0_bidirectional_close_progress_and_teardown()
 }
 
 #[test]
@@ -448,28 +372,18 @@ fn accept_only_run_accepts_inbound_links_and_non_accepting_refuses() -> std::io:
         let ((front, _f), (control, _c)) =
             (UnixStream::pair().unwrap(), UnixStream::pair().unwrap());
         let plan = LaunchPlan {
-            parameters: Vec::new(),
-            net_rules: Vec::new(),
-            unix_roots: Default::default(),
-            env_patterns: None,
-            root_limit: 1 << 20,
-            place_allowance: None,
             accepts_place_links,
-            target: "test".into(),
+            ..plan_for(vec![])
         };
         let scope = ExecutionScope {
-            workdir: std::fs::File::open(dir.path()).unwrap().into(),
-            assets: None,
-            args: Vec::new(),
             launch: Metadata::source("test", 1, false).with_serving_generation(1),
-            stdout: None,
-            stderr: None,
             serving: Some(ServingScope {
                 front,
                 control,
                 places,
                 scratch: dir.path().into(),
             }),
+            ..scope_at(dir.path())
         };
         (dir, ExecutionGrants::open(&plan, scope))
     };
@@ -743,38 +657,29 @@ fn packed_starts_bind_only_their_own_typed_entry_rights() {
     use std::io::Write;
 
     let dir = tempfile::tempdir().unwrap();
-    let plan = LaunchPlan {
-        parameters: vec![
-            LaunchParameter {
-                name: "key".into(),
-                index: 0,
-                binding: LaunchBinding::Secret(Some(
-                    SecretGrant::new("key", "sealed:app", "tls_serve").unwrap(),
-                )),
-            },
-            LaunchParameter {
-                name: "environment_key".into(),
-                index: 1,
-                binding: LaunchBinding::Secret(Some(
-                    SecretGrant::new("environment_key", "env:PATH", "tls_serve").unwrap(),
-                )),
-            },
-            LaunchParameter {
-                name: "aws".into(),
-                index: 0,
-                binding: LaunchBinding::Cred(Some(
-                    CredGrant::new("aws", "sealed:app_aws", "kdf").unwrap(),
-                )),
-            },
-        ],
-        net_rules: vec![],
-        unix_roots: Default::default(),
-        env_patterns: None,
-        root_limit: 1 << 20,
-        place_allowance: None,
-        accepts_place_links: false,
-        target: "test".into(),
-    };
+    let plan = plan_for(vec![
+        LaunchParameter {
+            name: "key".into(),
+            index: 0,
+            binding: LaunchBinding::Secret(Some(
+                SecretGrant::new("key", "sealed:app", "tls_serve").unwrap(),
+            )),
+        },
+        LaunchParameter {
+            name: "environment_key".into(),
+            index: 1,
+            binding: LaunchBinding::Secret(Some(
+                SecretGrant::new("environment_key", "env:PATH", "tls_serve").unwrap(),
+            )),
+        },
+        LaunchParameter {
+            name: "aws".into(),
+            index: 0,
+            binding: LaunchBinding::Cred(Some(
+                CredGrant::new("aws", "sealed:app_aws", "kdf").unwrap(),
+            )),
+        },
+    ]);
     let start = |byte: u8, cred_index| {
         let records = [
             SecretRight {
@@ -798,15 +703,7 @@ fn packed_starts_bind_only_their_own_typed_entry_rights() {
             .write_all(&encode(&records).unwrap())
             .unwrap();
         let (entries, seat) = EntryRights::receive(reader, false).unwrap();
-        let scope = ExecutionScope {
-            workdir: std::fs::File::open(dir.path()).unwrap().into(),
-            assets: None,
-            args: vec![],
-            launch: Metadata::source("test", 1, false),
-            stdout: None,
-            stderr: None,
-            serving: None,
-        };
+        let scope = scope_at(dir.path());
         ExecutionGrants::open_serving(&plan, scope, seat, Default::default(), None, entries)
     };
     let first = start(17, 0).unwrap();
@@ -831,51 +728,42 @@ fn packed_starts_bind_only_their_own_typed_entry_rights() {
 
 #[test]
 fn packed_prepare_takes_only_its_control_once() {
-    use hirsel_rt_host::entry::ServingExecution as _;
     use hirsel_rt_host::runner_bindings::{hirsel_core_prepare_session, hirsel_core_serving_entry};
-    use hirsel_rt_kernel::run_stop::{Execution, run_contained_worker};
-    let dir = tempfile::tempdir().unwrap();
-    let plan = LaunchPlan {
-        parameters: vec![LaunchParameter {
-            index: 0,
-            name: "snapshot".into(),
-            binding: LaunchBinding::Dir(Some("snapshot".into())),
-        }],
-        net_rules: vec![],
-        unix_roots: Default::default(),
-        env_patterns: None,
-        root_limit: 1 << 20,
-        place_allowance: None,
-        accepts_place_links: false,
-        target: "test".into(),
+    use hirsel_rt_kernel::{
+        run_stop::Execution,
+        tasks::{hirsel_core_give_back_unit_root as shrink, hirsel_core_widen_unit_root as grow},
+        units::HostPool,
     };
+    use std::sync::{Arc, mpsc::SyncSender};
+    if hirsel_test_platform::process::run_isolated(
+        "host::entry_grants::tests::packed_prepare_takes_only_its_control_once",
+    ) {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let plan = plan_for(vec![LaunchParameter {
+        index: 0,
+        name: "snapshot".into(),
+        binding: LaunchBinding::Dir(Some("snapshot".into())),
+    }]);
     let (control, _peer) = UnixStream::pair().unwrap();
     let launch = Metadata::embedded(Some([1; 32]), "test", 16, false)
         .with_launch_identity(Some([2; 32]), true)
         .with_prepare([3; 16], [1; 32], Vec::new());
-    let grants = ExecutionGrants::open_prepare(
-        &plan,
-        PrepareScope {
-            args: vec![],
-            launch,
-            stdout: std::fs::File::create(dir.path().join("stdout"))
-                .unwrap()
-                .into(),
-            stderr: std::fs::File::create(dir.path().join("stderr"))
-                .unwrap()
-                .into(),
-            control,
-            places: None,
-            export: dir.path().into(),
-        },
-        Default::default(),
-    )
-    .unwrap();
-    let execution = Execution::contained();
-    assert!(grants.bind_factory(&execution).is_err());
-    execution
-        .install_serving_startup(grants.serving_startup().unwrap())
-        .unwrap();
+    let output = |name| std::fs::File::create(dir.path().join(name)).unwrap().into();
+    let input = PackScope::Prepare(Box::new(PrepareScope {
+        args: vec![],
+        launch,
+        stdout: output("stdout"),
+        stderr: output("stderr"),
+        control,
+        places: None,
+        export: dir.path().into(),
+    }));
+    let execution = Arc::new(Execution::contained());
+    let request = Box::new((input, Default::default()));
+    let mut run = hirsel_core_pack_open(&plan, &execution, request, &mut None).unwrap();
+    assert!(run.1.bind_factory(&execution).is_err());
     unsafe extern "C" fn prepare(
         ctx: *mut hirsel_rt_kernel::Context,
         _: *const hirsel_rt_kernel::process::Config,
@@ -883,14 +771,25 @@ fn packed_prepare_takes_only_its_control_once() {
     ) -> u8 {
         unsafe {
             u8::from(
-                hirsel_core_serving_entry(ctx, 4) != 0
+                grow(ctx, 1, 1 << 20).admitted != 0
+                    || grow(ctx, 1, (1 << 20) + 1).admitted != 1
+                    || shrink(ctx, 1).admitted != 1
+                    || hirsel_core_serving_entry(ctx, 4) != 0
                     || hirsel_core_prepare_session(ctx) == 0
                     || hirsel_core_prepare_session(ctx) != 0,
             )
         }
     }
-    assert_eq!(
-        unsafe { run_contained_worker(&execution, &grants.config(), prepare) },
-        Ok(0)
-    );
+    extern "C" fn ended(cell: usize, status: u16) {
+        let tx = unsafe { Box::from_raw(cell as *mut SyncSender<u16>) };
+        tx.send(status).unwrap();
+    }
+    HostPool::scope(1, 64 << 20, |pool| {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<u16>(1);
+        let cell = Box::into_raw(Box::new(tx)) as usize;
+        assert!(unsafe { hirsel_core_pack_admit(pool, &mut run, prepare, cell, ended) });
+        assert_eq!(rx.recv().unwrap(), 0);
+        hirsel_core_pack_close(run);
+    })
+    .unwrap();
 }

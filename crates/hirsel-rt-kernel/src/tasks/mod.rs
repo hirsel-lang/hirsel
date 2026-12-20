@@ -923,7 +923,8 @@ use try_join::joined;
 pub use try_join::{TryJoin, hirsel_core_try_join};
 mod widen;
 pub use widen::{
-    Resize, give_back_unit_root, hirsel_core_give_back, hirsel_core_widen, widen_unit_root,
+    Resize, give_back_unit_root, hirsel_core_give_back, hirsel_core_give_back_unit_root,
+    hirsel_core_widen, hirsel_core_widen_unit_root, widen_unit_root,
 };
 pub mod event;
 pub use event::{Event, SchedulerProvider};
