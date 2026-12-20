@@ -97,6 +97,7 @@ _TASK_FUNCTIONS = {
 
 _NETWORK_LAYOUT = [
     "hirsel-direct-network-v1 linux-lp64 live",
+    "LatestNew=(ptr,u64)",
     "AddressOutcome=(u64,IoError,u64,u8,u8,u64,u64,u16) StatOutcome=(Outcome,u64)",
     "View=(ptr,u64) Requirement=(u8,u64) SecretGrant=(View,View,View) UdpOptions=(u64,u64,u64,u64)",
     "NetRule=(u8,u8,u64,u64,u8,u8,u16,u16,ptr,u64,u8,[u8;32])",
@@ -127,6 +128,11 @@ _NETWORK_FUNCTIONS = {
     "host_udp_send": "Outcome(ctx,u64,ptr,ptr,u8,u64,u64,u64)",
     "host_udp_try_recv": "Outcome(ctx,u64,ptr,ptr,u64)",
     "hostfile_drop": "void(ctx,u64)",
+    "latest_drop": "void(ctx,ptr)",
+    "latest_handle": "ptr(ptr)",
+    "latest_new": "LatestNew(ctx,ptr,Clean)",
+    "latest_publish": "void(ctx,ptr,ptr)",
+    "latest_read": "ptr(ptr)",
     "media_drop": "void(ctx,u64)",
     "net_join": "Outcome(ctx,u64,u64,u64)",
     "net_local_addr": "AddressOutcome(ctx,u64,u64)",
@@ -176,19 +182,25 @@ _NETWORK_FUNCTIONS = {
     "tls_derive": "Outcome(ctx,u64,u64,u64,ptr,ptr,u64)",
     "tls_handshake_psk": "Outcome(ctx,u64,u64,u64,u64,ptr,ptr,u64,u64)",
     "tls_resumption_master": "Outcome(ctx,u64,ptr,u64)",
+    "try_unwrap": "bool(ptr,bool)",
 }
 
-_SIM_LAYOUT = ["hirsel-direct-sim-v1 linux-lp64 live"] + _NETWORK_LAYOUT[1:]
+_SIM_LAYOUT = [
+    "hirsel-direct-sim-v1 linux-lp64 live",
+    "ReceiveUntil=(u8,u8)",
+] + _NETWORK_LAYOUT[1:]
 
 _SIM_FUNCTIONS = {
     "call_payload": "Outcome(ctx,u64,u64,ptr,u64)",
     "call_payload_prefix": "Outcome(ctx,u64,u64,u64,ptr,u64)",
     "call_word": "Outcome(ctx,u64,u64,u64)",
+    "channel_sender": "ptr(ptr)",
     "clock_advance_to": "Outcome(ctx,u64,u64,u64)",
     "clock_advance_to_with_boot": "Outcome(ctx,u64,u64,u64,u64)",
     "clock_idle": "Outcome(ctx,u64,u64)",
     "clock_idle_armed": "Outcome(ctx,u64,u64)",
     "clock_set_wall": "Outcome(ctx,u64,u64,u64)",
+    "host_connect_unix": "Outcome(ctx,u64,ptr,ptr,u8,u64,u64,u64)",
     "host_sleep_until_wall": "Outcome(ctx,u64,u64,u64)",
     "port_fill": "Outcome(ctx,u64,u64,ptr,u64)",
     "port_next": "Outcome(ctx,u64,u64)",
@@ -196,6 +208,9 @@ _SIM_FUNCTIONS = {
     "provide_clock": "Outcome(ctx,u64,u64,u64)",
     "provide_dir": "Outcome(ctx,u64,u64)",
     "provide_net": "Outcome(ctx,u64,u64)",
+    "provide_stderr": "Outcome(ctx,u64,u64,u64)",
+    "provide_stdout": "Outcome(ctx,u64,u64,u64)",
+    "receive_until": "ReceiveUntil(ctx,ptr,ptr,u8,u64,u64,u64)",
 }
 
 _ARC_FUNCTIONS = {
@@ -210,6 +225,7 @@ def _import_startup(ctx, triple, source):
     layout = ["hirsel-direct-arc-v1 linux-lp64 unobserved"] if arc else _TASK_LAYOUT
     if ctx.attrs.variant in ("network", "sim"):
         signatures = dict(_TASK_FUNCTIONS, **_NETWORK_FUNCTIONS)
+        signatures = dict(signatures, **_ARC_FUNCTIONS)
         layout = _NETWORK_LAYOUT
         if ctx.attrs.variant == "sim":
             signatures = dict(signatures, **_SIM_FUNCTIONS)
