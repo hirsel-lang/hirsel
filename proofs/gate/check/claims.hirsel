@@ -1,0 +1,381 @@
+// Join the two published registries before any selection. Every field is
+// either compared, checked as a pin or explicitly classified as proof data.
+type Requirement {
+    id: String,
+    name: String,
+    subjects: String,
+    obligations: List[String],
+    assumptions: List[String],
+    format: String,
+    predicate: String,
+    theorem: String,
+    contract: String,
+    digest: String,
+    witness: String
+}
+
+type Registry {
+    claims: List[Requirement],
+    roots: List[String],
+    axioms: List[String],
+    checker: String,
+    version: String,
+    module: String,
+    bytes: u64,
+    digest: String
+}
+
+// parse_tree alone keeps the last value of a repeated key. Canonicalization
+// refuses duplicates at every depth and normalizes object field order.
+fn strict_doc(raw: String) -> Result[J, String] {
+    let mut canonical = string.new()
+    region r {
+        let doc = std.json.parse(r, clone(raw)) ?=> |_| "malformed claim JSON"
+        std.json.push_canonical(mut canonical, doc) ?=> |_| "duplicate key or invalid number"
+    }
+    parse_json(canonical)
+}
+
+fn shape(j: J, keys: List[String]) -> Result[(), String] {
+    let Obj(fs) = j else {
+        return Error("expected an object")
+    }
+    for k in keys {
+        if !has(j, k) {
+            return Error("missing \(k)")
+        }
+    }
+    for (k, _) in fs {
+        if !list.contains(keys, k) {
+            return Error("unclassified field \(k) requires review")
+        }
+    }
+    Ok(())
+}
+
+fn token(s: String) -> bool {
+    if !std.path.is_name(s)
+        || string.contains(s, "..")
+        || string.starts_with(s, ".")
+        || string.ends_with(s, ".") {
+        return false
+    }
+    for c in string.as_bytes(s) {
+        if !int.is_ascii_digit(c)
+            && !(c >= b'a' && c <= b'z')
+            && !(c >= b'A' && c <= b'Z')
+            && c != b'_'
+            && c != b'.' {
+            return false
+        }
+    }
+    true
+}
+
+fn hex_string(s: String, n: u64) -> bool {
+    if string.byte_len(s) != n {
+        return false
+    }
+    for c in string.as_bytes(s) {
+        if !int.is_ascii_digit(c) && !(c >= b'a' && c <= b'f') {
+            return false
+        }
+    }
+    true
+}
+
+fn required(j: J, k: String) -> Result[String, String] {
+    let s = text(j, k)
+    if string.trim(s) == "" {
+        return Error("missing or empty \(k)")
+    }
+    Ok(take s)
+}
+
+fn names(j: J, k: String, free: bool) -> Result[List[String], String] {
+    let Some(Arr(xs)) = get(j, k) else {
+        return Error("missing array \(k)")
+    }
+    let mut seen: List[String] = []
+    for x in xs {
+        let Str(s) = x else {
+            return Error("non-string in \(k)")
+        }
+        if string.trim(s) == "" || (!free && !token(s)) || list.contains(seen, s) {
+            return Error("duplicate or invalid entry in \(k)")
+        }
+        list.push(mut seen, clone(s))
+    }
+    Ok(take seen)
+}
+
+fn read_requirement(
+    id: String,
+    row: J,
+    pin: J,
+    roots: List[String],
+) -> Result[Requirement, String] {
+    shape(
+        row,
+        [
+            "name",
+            "claim_id",
+            "evidence_format",
+            "consumer",
+            "subjects",
+            "obligations",
+            "assumptions",
+        ],
+    )?
+    shape(pin, ["package", "name", "evidence_format", "subjects", "obligations", "consumers"])?
+    if text(pin, "package") != "compiler/hirsel-compiler" || text(row, "consumer") != "lean4" {
+        return Error("\(id): unsupported package or proof consumer")
+    }
+    for k in ["name", "evidence_format", "subjects", "obligations"] {
+        if render(option.unwrap(get(row, k))) != render(option.unwrap(get(pin, k))) {
+            return Error("\(id): conflicting \(k)")
+        }
+    }
+    let subjects = items(row, "subjects")
+    let mut selectors: List[String] = []
+    for subject in subjects {
+        shape(subject, ["selector", "params", "result"])?
+        let selector = required(subject, "selector")?
+        if !token(selector) || list.contains(selectors, selector) {
+            return Error("\(id): invalid or repeated selector")
+        }
+        list.push(mut selectors, take selector)
+        let _ = required(subject, "result")?
+        let Some(Arr(params)) = get(subject, "params") else {
+            return Error("missing parameter types")
+        }
+        for param in params {
+            let Str(t) = param else {
+                return Error("invalid parameter type")
+            }
+            if string.trim(t) == "" {
+                return Error("empty parameter type")
+            }
+        }
+    }
+    let obligations = names(row, "obligations", false)?
+    if list.is_empty(subjects) || list.is_empty(obligations) {
+        return Error("\(id): empty subjects or obligations")
+    }
+    let Some(consumers) = get(pin, "consumers") else {
+        return Error("missing consumers")
+    }
+    shape(consumers, ["lean4"])?
+    let Some(c) = get(consumers, "lean4") else {
+        return Error("missing Lean pin")
+    }
+    shape(
+        c,
+        [
+            "contract_module",
+            "contract_file",
+            "contract_sha256",
+            "witness_module",
+            "theorem",
+            "statement",
+        ],
+    )?
+    let statement = text(c, "statement")
+    let Some((predicate, arg)) = string.split_once(statement, " ") else {
+        return Error("malformed statement")
+    }
+    if arg != "CheckedIR.EvidenceData.bundle" || !list.contains(roots, predicate) {
+        return Error("\(id): unbound predicate or evidence")
+    }
+    let file = required(c, "contract_file")?
+    let module = required(c, "contract_module")?
+    let Some(stem) = string.strip_prefix(module, "CheckedIR.") else {
+        return Error("unknown contract module")
+    }
+    if !token(stem)
+        || file != "CheckedIR/\(stem).lean"
+        || !hex_string(text(c, "contract_sha256"), 64) {
+        return Error("\(id): invalid contract pin")
+    }
+    Ok(Requirement(
+        id: clone(id),
+        name: required(row, "name")?,
+        subjects: render(Arr(clone(subjects))),
+        obligations: take obligations,
+        assumptions: names(row, "assumptions", true)?,
+        format: required(row, "evidence_format")?,
+        predicate: string.from(predicate),
+        theorem: required(c, "theorem")?,
+        contract: clone(file),
+        digest: text(c, "contract_sha256"),
+        witness: required(c, "witness_module")?,
+    ))
+}
+
+fn registry(package: J, contracts: J) -> Result[Registry, String] {
+    shape(package, ["format", "package", "claims"])?
+    shape(contracts, ["format", "consumers", "claims"])?
+    if text(contracts, "format") != "hirsel.verify.contracts.v2"
+        || text(package, "format") != "hirsel.verify.package.v1"
+        || text(package, "package") != "compiler/hirsel-compiler" {
+        return Error("invalid claim registry or package")
+    }
+    let Some(cs) = get(contracts, "consumers") else {
+        return Error("missing consumers")
+    }
+    shape(cs, ["lean4"])?
+    let Some(lean) = get(cs, "lean4") else {
+        return Error("missing lean4")
+    }
+    shape(lean, ["toolchain", "project_dir", "allowed_axioms", "checker", "base"])?
+    let Some(checker) = get(lean, "checker") else {
+        return Error("missing checker")
+    }
+    shape(checker, ["name", "sha256"])?
+    let Some(base) = get(lean, "base") else {
+        return Error("missing shared base")
+    }
+    shape(base, ["module", "export_format", "roots", "bytes", "sha256"])?
+    let Some(Num(size_text)) = get(base, "bytes") else {
+        return Error("invalid base size")
+    }
+    if string.byte_len(size_text) > 8 {
+        return Error("base too large")
+    }
+    let Some(size) = num_at(base, "bytes") else {
+        return Error("missing base size")
+    }
+    if size == 0
+        || size > 67108864
+        || !hex_string(text(base, "sha256"), 64)
+        || !hex_string(text(checker, "sha256"), 64)
+        || text(checker, "name") != "con-leche"
+        || text(lean, "project_dir") != "proofs/checked-ir"
+        || text(base, "export_format") != "3.1.0" {
+        return Error("unsupported interpretation or malformed trust pins")
+    }
+    let roots = names(base, "roots", false)?
+    let Some(Arr(rows)) = get(package, "claims") else {
+        return Error("expected claim array")
+    }
+    if list.is_empty(roots) || !token(text(base, "module")) {
+        return Error("missing shared roots or invalid module")
+    }
+    let Some(Obj(pins)) = get(contracts, "claims") else {
+        return Error("missing contracts")
+    }
+    if list.len(pins) != list.len(rows) {
+        return Error("incomplete claim set")
+    }
+    let mut claims: List[Requirement] = []
+    let mut ids: List[String] = []
+    let mut labels: List[String] = []
+    for row in rows {
+        let id = required(row, "claim_id")?
+        let label = required(row, "name")?
+        if !token(id)
+            || !token(label)
+            || list.contains(ids, id)
+            || list.contains(labels, label)
+            || list.contains(ids, label)
+            || list.contains(labels, id) {
+            return Error("duplicate or invalid claim ID or name")
+        }
+        let Some(pin) = field(contracts, ["claims", clone(id)]) else {
+            return Error("unregistered claim \(id)")
+        }
+        let claim = read_requirement(id, row, pin, roots)?
+        if !token(claim.theorem) || !token(claim.witness) {
+            return Error("invalid theorem or witness")
+        }
+        list.push(mut claims, take claim)
+        list.push(mut labels, take label)
+        list.push(mut ids, take id)
+    }
+    Ok(Registry(
+        claims: take claims,
+        roots: take roots,
+        axioms: names(lean, "allowed_axioms", false)?,
+        checker: text(checker, "sha256"),
+        version: required(lean, "toolchain")?,
+        module: required(base, "module")?,
+        bytes: size,
+        digest: text(base, "sha256"),
+    ))
+}
+
+fn by_id(r: Registry, id: String) -> Option[Requirement] {
+    for c in r.claims {
+        if c.id == id {
+            return Some(clone(c))
+        }
+    }
+    None
+}
+
+fn addition(old: Registry, claim: Requirement) -> String {
+    for prior in old.claims {
+        if prior.name == claim.name {
+            return "replaces \(prior.id)"
+        }
+    }
+    "added"
+}
+
+fn support_changed(before: Registry, after: Registry) -> bool {
+    for root in before.roots {
+        if list.contains(after.roots, root) {
+            continue
+        }
+        let mut predicate = false
+        for c in before.claims {
+            if c.predicate == root {
+                predicate = true
+            }
+        }
+        if !predicate {
+            return true
+        }
+    }
+    false
+}
+
+fn policy_change(old: Registry, new: Registry) -> String {
+    if old.checker != new.checker || old.version != new.version || old.axioms != new.axioms {
+        return "checker or axiom policy changed"
+    }
+    if old.module != new.module {
+        return "evidence interpretation changed"
+    }
+    if support_changed(old, new) {
+        return "removed support root"
+    }
+    if support_changed(new, old) {
+        return "unclassified support root"
+    }
+    ""
+}
+
+fn requirement_change(old: Requirement, new: Requirement) -> String {
+    if old.name != new.name {
+        return "renamed claim"
+    }
+    if old.subjects != new.subjects {
+        return "subject, signature or input domain changed"
+    }
+    if old.obligations != new.obligations {
+        return "obligations changed"
+    }
+    if old.assumptions != new.assumptions {
+        return "explicit assumptions changed"
+    }
+    if old.format != new.format || old.witness != new.witness {
+        return "evidence interpretation changed"
+    }
+    if old.contract != new.contract || old.theorem != new.theorem {
+        return "consumer binding changed"
+    }
+    // A changed proof file digest must match its own blob and pass a fresh
+    // kernel recheck. It is not, on its own, a change to the statement.
+    ""
+}

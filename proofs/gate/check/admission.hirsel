@@ -1,0 +1,300 @@
+// Admission runs from a protected checker checkout. Git's "target" and
+// "candidate" cwd labels and the read-only tools grant belong to the lander.
+// Neither revision contributes code to the checker or runs a Lake project.
+const PROOF_PROJECT: String = "proofs/checked-ir"
+
+const PROOF_PACKAGE: String = "compiler/hirsel-compiler/verify.json"
+
+fn revision(expected: String, actual: String) -> Result[(), String] {
+    if !hex_string(expected, 40) || expected != actual {
+        return Error("missing or stale landing revision: expected \(expected), resolved \(actual)")
+    }
+    Ok(())
+}
+
+fn context(h: Host, base: String, head: String) -> Result[(), String] waits {
+    revision(
+        base,
+        text_of(
+            h,
+            call(
+                "git",
+                ["--no-replace-objects", "rev-parse", "--verify", "refs/heads/main^{commit}"],
+                "target",
+                "",
+            ),
+        )?,
+    )?
+    revision(
+        head,
+        text_of(
+            h,
+            call(
+                "git",
+                ["--no-replace-objects", "rev-parse", "--verify", "HEAD^{commit}"],
+                "candidate",
+                "",
+            ),
+        )?,
+    )
+}
+
+fn blob(h: Host, side: String, rev: String, file: String) -> Result[Bytes, String] waits {
+    let (
+        rc,
+        data,
+    ) = capture(
+        h,
+        call("git", ["--no-replace-objects", "cat-file", "blob", "\(rev):\(file)"], side, ""),
+    )?
+    if rc != 0 {
+        return Error("missing \(rev):\(file)")
+    }
+    Ok(take data)
+}
+
+fn pinned_registry(h: Host, side: String, rev: String) -> Result[Registry, String] waits {
+    let row = string.from_utf8(blob(h, side, rev, PROOF_PACKAGE)?)
+        ?=> |_| "invalid package encoding"
+    let pins = string.from_utf8(blob(h, side, rev, "\(PROOF_PROJECT)/contracts.json")?)
+        ?=> |_| "invalid contract encoding"
+    let r = registry(strict_doc(row)?, strict_doc(pins)?)?
+    for claim in r.claims {
+        let data = blob(h, side, rev, "\(PROOF_PROJECT)/\(claim.contract)")?
+        if std.digest.sha256_hex(data) != claim.digest {
+            return Error("\(side): \(claim.id) contract digest mismatch")
+        }
+    }
+    let tc = string.from_utf8(blob(h, side, rev, "\(PROOF_PROJECT)/lean-toolchain")?)
+        ?=> |_| "invalid toolchain encoding"
+    if string.trim(tc) != r.version {
+        return Error("\(side): toolchain pin mismatch")
+    }
+    Ok(take r)
+}
+
+fn protected_file(h: Host, file: String, limit: u64) -> Result[Bytes, String] waits {
+    let mut data: Bytes = []
+    std.file.read_bounded(h.tools, mut data, file, limit)
+        ?=> |_| "missing or oversized protected input \(file)"
+    Ok(take data)
+}
+
+fn export_pin(raw: Bytes, size: u64, digest: String) -> Result[(), String] {
+    if list.len(raw) != size || std.digest.sha256_hex(raw) != digest {
+        return Error("shared export size or SHA-256 mismatch")
+    }
+    Ok(())
+}
+
+fn kernel(h: Host, file: String) -> Result[(), String] waits {
+    let checked = launch(h, call("checker", ["--verified", clone(file)], "repo", ""))?
+    if checked.code != 0 {
+        return Error("old checker rejected \(file): \(checked.out)")
+    }
+    Ok(())
+}
+
+fn unpack(h: Host, rev: String, r: Registry, dest: String) -> Result[(), String] waits {
+    let frame = protected_file(h, "\(rev)/toolchain/verify/checked-ir/base.zst", 8388608)?
+    let mut decoder = std.zstd.try_decoder(23, r.bytes, 8388608)
+        ?=> |_| "cannot reserve shared export decoder"
+    let mut raw: Bytes = list.with_capacity(r.bytes)
+    std.zstd.decode_frame(mut decoder, mut raw, frame) ?=> |_| "invalid shared export frame"
+    export_pin(raw, r.bytes, r.digest)?
+    std.file.write(h.root, dest, raw) ?=> |_| "cannot stage verified export"
+    kernel(h, dest)
+}
+
+fn rechecked(rc: u64, reply: J, id: String, theorem: String) -> bool {
+    rc == 0
+        && text(reply, "format") == "hirsel.verify.recheck.v1"
+        && text(reply, "claim") == id
+        && text(reply, "verdict") == "proved"
+        && text(reply, "reason") == "\(theorem) checked by con-leche --verified"
+}
+
+// The image is the landing build's output, not an image chosen by a proof.
+// The offline verifier checks placement, subject bytes, literal bundle, goal
+// and axiom policy, then replays the reconstructed proof with con-leche.
+fn reprove(h: Host, work: String, head: String, claim: Requirement) -> Result[(), String] waits {
+    let dir = "\(work)/\(claim.id)"
+    make_dir(h, dir)?
+    let image = protected_file(h, "\(head)/images/\(claim.id)", 16777216)?
+    std.file.write(h.root, "\(dir)/image", image) ?=> |_| "cannot stage candidate image"
+    for file in ["evidence.json", "proof.zst"] {
+        let data = protected_file(h, "\(head)/proofs/\(claim.id)/\(file)", 8388608)?
+        std.file.write(h.root, "\(dir)/\(file)", data) ?=> |_| "cannot stage \(file)"
+    }
+    let (
+        rc,
+        data,
+    ) = capture(
+        h,
+        call(
+            "recheck",
+            [
+                "verify",
+                "--recheck",
+                clone(dir),
+                "--only",
+                clone(claim.id),
+                "--image", "\(dir)/image",
+                "--json",
+            ],
+            "repo",
+            "",
+        ),
+    )?
+    let raw = string.from_utf8(take data) ?=> |_| "invalid recheck output"
+    if !rechecked(rc, strict_doc(raw)?, claim.id, claim.theorem) {
+        return Error("recheck exited \(rc): \(raw)")
+    }
+    Ok(())
+}
+
+fn comma(xs: List[String]) -> String {
+    let mut s = string.new()
+    string.join(mut s, xs, ",")
+    take s
+}
+
+fn certificate(h: Host, work: String, head: String, id: String) -> Result[String, String] waits {
+    let src = "\(head)/proofs/\(id)/preservation.ndjson"
+    if let Error(NotFound) = std.dir.stat(h.tools, src) {
+        return Ok("-")
+    }
+    let data = protected_file(h, src, 67108864)?
+    let dest = "\(work)/\(id).ndjson"
+    std.file.write(h.root, dest, data) ?=> |_| "cannot stage implication"
+    kernel(h, dest)?
+    Ok(take dest)
+}
+
+fn decisions(
+    h: Host,
+    work: String,
+    head: String,
+    old: Registry,
+    new: Registry,
+) -> Result[bool, String] waits {
+    let mut review = false
+    let mut ids: List[String] = []
+    let mut args: List[
+        String,
+    ] = [
+        "--run",
+        "proofs/gate/check/Preservation.lean", "\(work)/old", "\(work)/new",
+        comma(old.axioms),
+        comma(old.roots),
+        comma(new.roots),
+    ]
+    let policy = policy_change(old, new)
+    if policy != "" {
+        say(h, "REVIEW \(policy)")?
+        review = true
+    }
+    for a in old.claims {
+        let Some(b) = by_id(new, a.id) else {
+            say(h, "REVIEW \(a.id) removed")?
+            review = true
+            continue
+        }
+        let change = requirement_change(a, b)
+        if change != "" {
+            say(h, "REVIEW \(a.id) \(change)")?
+            review = true
+            continue
+        }
+        if policy != "" {
+            continue
+        }
+        let cert = match certificate(h, work, head, a.id) {
+            Ok(path) => path,
+            Error(why) => {
+                say(h, "REVIEW \(a.id) invalid implication: \(why)")?
+                review = true
+                continue
+            },
+        }
+        list.push(mut ids, clone(a.id))
+        list.push(mut args, clone(a.predicate))
+        list.push(mut args, clone(b.predicate))
+        list.push(mut args, take cert)
+    }
+    for b in new.claims {
+        if option.is_none(by_id(old, b.id)) {
+            say(h, "REVIEW \(b.id) \(addition(old, b))")?
+            review = true
+        }
+    }
+    if policy != "" {
+        return Ok(false)
+    }
+    let reply = text_of(h, call("lean", args, "repo", ""))?
+    let mut at = 0u64
+    for id in ids {
+        let Some((line, next)) = string.next_line(reply, at) else {
+            return Error("missing comparison for \(id)")
+        }
+        at = next
+        if line == "unchanged" || string.starts_with(line, "preserved Preservation.preserves [") {
+            say(h, "REQUIREMENT \(id) \(line)")?
+        } else {
+            say(h, "REVIEW \(id) \(line)")?
+            review = true
+        }
+    }
+    if at < string.byte_len(reply) {
+        return Error("extra comparison output")
+    }
+    Ok(!review)
+}
+
+fn admission(h: Host, base: String, head: String, work: String) -> Result[bool, String] waits {
+    context(h, base, head)?
+    let old = pinned_registry(h, "target", base)?
+    let new = pinned_registry(h, "candidate", head)?
+    if list.is_empty(old.claims)
+        || list.is_empty(old.axioms)
+        || old.module != "CheckedIR.TypedClaim"
+        || old.version != "leanprover/lean4:v4.35.0" {
+        return Error("empty or unsupported admission basis")
+    }
+    pinned(h, "bin/con-leche", old.checker)?
+    say(h, "COMPARING \(base) -> \(head)")?
+    unpack(h, base, old, "\(work)/old")?
+    unpack(h, head, new, "\(work)/new")?
+    let preserved = match decisions(h, work, head, old, new) {
+        Ok(v) => v,
+        Error(why) => {
+            say(h, "REVIEW comparison refused: \(why)")?
+            false
+        },
+    }
+    pinned(h, "\(head)/toolchain/libexec/hirsel/con-leche", old.checker)?
+    let mut proved = true
+    for claim in new.claims {
+        match reprove(h, work, head, claim) {
+            Ok(()) => say(h, "PROVED \(claim.id) \(claim.theorem)")?,
+            Error(why) => {
+                say(h, "PROOF FAILED \(claim.id) \(why)")?
+                proved = false
+            },
+        }
+    }
+    context(h, base, head)?
+    Ok(proved && preserved)
+}
+
+fn admit(h: Host, base: String, head: String) -> Result[bool, String] waits {
+    let path = "target/proofs-gate/work"
+    make_dir(h, path)?
+    let tmp = host.open_dir(h.root, path) ?=> |_| "cannot open scratch parent"
+    let mut name = string.with_capacity(128)
+    string.push(mut name, "admit-")
+    let _ = std.dir.create_temp(tmp, mut name) ?=> |_| "cannot create admission directory"
+    let answer = admission(h, base, head, "\(path)/\(name)")
+    std.dir.remove_all(tmp, name) ?=> |_| "cannot remove admission directory"
+    take answer
+}
