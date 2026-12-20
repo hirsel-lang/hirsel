@@ -169,230 +169,424 @@ fn slot_value(
     Ok(alive)
 }
 
+// Only a function under diagnostic inspection can resume after a failed
+// statement. A new context discards provisional findings on instantiation.
+pub type Inspection {
+    enabled: bool,
+    source_only: bool,
+    unresolved: Map[u64, u64],
+    dependent: bool,
+    poisoned: Map[u32, bool],
+    after_fault: u32,
+    active: Option[u64],
+    refusals: List[(RefusedItem, Refusal)]
+}
+
+fn no_inspection() -> Inspection {
+    Inspection(
+        enabled: false,
+        source_only: false,
+        active: None,
+        dependent: false,
+        poisoned: map.new(),
+        after_fault: NONE,
+        unresolved: map.new(),
+        refusals: ir.empty_list(),
+    )
+}
+
+// Keep the original refusal and byte span even if the statement was in
+// an unused generic. A recovered module can never produce a Checked value.
+fn syntax_refusals(m: source.syntax.Module, mut c: Ctx) -> Result[(), Refusal] {
+    for (token, fault) in m.faults {
+        let Syntax(code: code, span: at) = fault else {
+            return Error(refuse(m, token, "lexical refusal"))
+        }
+        let message = source.syntax.fault_text(code)
+        let r = Refusal(
+            span: at,
+            message: ir.dup(message),
+            detail: detail(Finding(
+                rule: source.syntax.fault_rule(fault),
+                at: at,
+                message: take message,
+                declared: None,
+                required: None,
+                related: ir.empty_list(),
+            )),
+        )
+        if !c.inspection.enabled {
+            return Error(take r)
+        }
+        let mut owner = 0u64
+        for i in 0u64 .. list.len(m.functions) {
+            let f = m.functions[i]
+            if signature_only(f) {
+                continue
+            }
+            let body = source.syntax.expr_span(m, f.body)
+            if body.start <= at.start && source.lex.end(at) <= source.lex.end(body) {
+                owner = i
+                break
+            }
+        }
+        ir.push(mut c.inspection.refusals, (FunctionItem(owner), take r))
+    }
+    Ok(())
+}
+
+fn unknown_value(m: source.syntax.Module, mut c: Ctx, t: u32) -> Refusal {
+    if source.syntax.token(m, t).span.start >= c.inspection.after_fault {
+        c.inspection.dependent = true
+    }
+    refuse(m, t, "unknown name")
+}
+
+fn readable_local(m: source.syntax.Module, mut c: Ctx, local: u32, t: u32) -> Result[(), Refusal] {
+    if !ir.map_contains(c.inspection.poisoned, local) {
+        return Ok(())
+    }
+    c.inspection.dependent = true
+    Error(refuse(m, t, "poisoned binding"))
+}
+
 fn block(
     m: source.syntax.Module,
     mut c: Ctx,
+    token: u32,
     stmts: source.syntax.Range,
     tail: Option[source.syntax.ExprId],
     want: u32,
 ) -> Result[u32, Refusal] {
     let mark = list.len(c.scope.names)
     let freeze_mark = list.len(c.frozen)
+    let outer = c.inspection.after_fault
+    let mut broken = false
+    for (at, fault) in m.faults {
+        if at != token {
+            continue
+        }
+        if let Syntax(span: sp, ..) = fault {
+            broken = true
+            if sp.start < c.inspection.after_fault {
+                c.inspection.after_fault = sp.start
+            }
+        }
+    }
+    let root = match c.inspection.active {
+        Some(i) if token_of(m, m.functions[i].body) == token => Some(i),
+        _ => None,
+    }
+    let before = list.len(c.inspection.refusals)
+    let base = list.len(c.local_ty)
+    let mut skipped: List[u64] = ir.empty_list()
     let mut diverges = false
-    for i in 0u64 .. int.widen(stmts.len) {
-        let s = int.widen(stmts.start) + i
-        match m.stmts[s] {
-            Let(name: n, mutable: mutable, ty: ty, last_anchor: a, value: v) => {
-                patterns.binding_name(m, c, n)?
-                handle_annotation(m, mut c, ty)?
-                let mut last = a
-                let mut held = false
-                if let Some(tt) = ty {
-                    if last == source.syntax.NO_TOKEN { last = tt.anchor }
-                    held = tt.anchor != source.syntax.NO_TOKEN && scoped_record(m, c.unit, tt) != None
-                    if a != source.syntax.NO_TOKEN || held { slot_anchors(m, c, tt, last)? }
-                }
-                let mut view_decl = false
-                let declared = match ty {
-                    Some(tt) if tt.anchor != source.syntax.NO_TOKEN && option_view_item(m, tt) != None => {
-                        let Some(item) = option_view_item(m, tt) else { return Error(refuse(m, n, REGION_VALUE)) }
-                        let Some((name, element)) = compact_name(m, c.unit, item) else {
-                            return Error(refuse(m, tt.anchor, "region data is outside the subset"))
-                        }
-                        let Some(root) = local_of(m, c, tt.anchor) else { return Error(refuse(m, tt.anchor, "unknown anchor")) }
-                        if !borrowed_compact(c, c.local_ty[int.widen(root)]) { return Error(refuse(m, tt.anchor, REGION_VALUE)) }
-                        let t = intern(mut c, types.CompactRef(name: name, indexed: element != None, region: source.syntax.NO_TOKEN))
-                        intern(mut c, types.OptionViewOf(payload: t, tuple_views: false))
-                    }
-                    Some(tt) if tt.anchor != source.syntax.NO_TOKEN && direct_view(m, tt) => {
-                        if mutable { return Error(refuse(m, n, "cannot make a view mutable")) }
-                        let Some(_) = local_of(m, c, tt.anchor) else { return Error(refuse(m, tt.anchor, "unknown anchor")) }
-                        let Named(args: a, ..) = source.syntax.type_expr_of(m, tt) else { return Error(refuse(m, tt.anchor, REGION_VALUE)) }
-                        view_decl = true
-                        resolve_type(m, mut c, c.unit, m.type_args[low(a)])?
-                    }
-                    // A mutable scoped record can update owned fields. Its initializer still fixes the borrows.
-                    Some(tt) if tt.anchor == source.syntax.NO_TOKEN
-                        && ((!mutable && scoped_sum(m, c.unit, tt) != None) || scoped_local_record(m, c.unit, tt)) => {
-                        signature_type(m, mut c, c.unit, tt, false)?
-                    }
-                    Some(tt) if held => signature_type(m, mut c, c.unit, tt, true)?,
-                    Some(tt) if stream_args(m, c.unit, tt, "SpanBuilder") != None => span_type(m, mut c, c.unit, tt, true)?,
-                    Some(tt) => slot_type(m, mut c, c.unit, tt)?,
-                    None => types.NO_TYPE,
-                }
-                // LANG-11 supplies an expected type only for a written annotation.
-                if declared == types.NO_TYPE && untyped(m, v) {
-                    let at = source.syntax.expr_span(m, v)
-                    let floating = source.syntax.token(m, token_of(m, v)).kind == source.lex.FLOAT
-                    let message = if floating {
-                        "an unsuffixed float literal needs an expected float type"
-                    } else { "an unsuffixed number needs an expected type" }
-                    let finding = Finding(
-                        rule: "LANG-11", at: at, message: ir.dup(message),
-                        declared: None, required: None, related: ir.empty_list(),
-                    )
-                    let mut info = detail(take finding)
-                    let pos = source.lex.end(source.syntax.token(m, n).span)
-                    let options = if floating { [": f64", ": f32"] } else { [": u64", ": i64"] }
-                    for value in options {
-                        ir.push(mut info.rows[0].edits, insert_at(pos, ir.dup(value), SuggestedEdit))
-                    }
-                    return Error(Refusal(span: at, message: take message, detail: take info))
-                }
-                let outer = c.arg
-                if let Closure(scope: sc, ..) = source.syntax.expr(m, v) {
-                    if sc == source.syntax.SCOPED || types.scoped_callable(c.tys, declared) {
-                        c.arg = v.index
-                    }
-                }
-                let initializer = c.view_initializer
-                if !mutable && ty == None { c.view_initializer = v.index }
-                let got = infer_expr(m, mut c, v, declared, types.NO_TYPE)
-                c.view_initializer = initializer
-                let got = got?
-                // OWN-8: a written `View[T]` reads a holder place of `T` through its payload.
-                let through = match ty {
-                    Some(tt) => tt.anchor == source.syntax.NO_TOKEN && direct_view(m, tt) && held_fits(m, c, v, got, declared),
-                    None => false,
-                }
-                if !held_value(m, c, got, declared) && !through {
-                    if let Error(take r) = expect(m, c, v, got, declared) {
-                        // Only the annotation disagreed. Its type still binds the
-                        // name while inspection checks the rest of the block.
-                        let Some(i) = c.inspection.active else { return Error(take r) }
-                        ir.push(mut c.inspection.refusals, (FunctionItem(i), take r))
-                    }
-                }
-                c.arg = outer
-                if got == types.NEVER {
-                    // A generic payload can specialize to Never. Propagation still
-                    // binds its declared type, but cannot reach the next statement.
-                    match source.syntax.expr(m, v) {
-                        Try(..) | TryMap(..) => { diverges = true }
-                        _ => return Error(refuse(m, n, "a binding needs a value")),
-                    }
-                }
-                if let Some(tt) = ty {
-                    if held {
-                        slot_reads(m, c, tt, last, v)?
-                        freeze_written(m, mut c, tt, last, v)
-                    }
-                }
-                // A call returning a direct `View[T]` binds a view, as Rust types the local `View[T]`.
-                // `let mut` copies a plain payload into its own slot, as Rust's let_ does.
-                let copied = mutable && types.plain(m, c.tys, c.field_ty, got)
-                let projected = declared == types.NO_TYPE && !copied
-                    && (c.kind[int.widen(v.index)] == INLINE_VIEW || projected_view(m, c, v) || direct_view_fn(m, c, v))
-                if projected && n > 0 && spelled(m, n - 1, "take") {
-                    return Error(refuse(m, n, "a pattern cannot take through a view"))
-                }
-                let bound = if declared == types.NO_TYPE { got } else { declared }
-                let local = bind(mut c, n, bound, mutable && !projected && !view_decl && !through)
-                // A local literal's descriptor is known even under a wider annotation.
-                // Never infer this promise for an incoming or replaceable callback.
-                if !mutable && c.kind[int.widen(v.index)] == CLOSURE
-                    && types.callable_scope(c.tys, bound) == Some(source.syntax.SCOPED) {
-                    let lift = view c.lifted[int.widen(c.target[int.widen(v.index)])]
-                    let reads = view_captures(m, c, lift.captures, lift.writes)
-                    if reads { ir.map_insert(mut c.view_literals, local, true) }
-                }
-                c.local_view[int.widen(local)] = projected || view_decl || through
-                if projected {
-                    if let Moved(..) = source.syntax.expr(m, v) {
-                        c.kind[int.widen(v.index)] = VIEW_BINDING
-                    }
-                }
-                c.binds[s] = local
-                held_freeze(m, mut c, v, local)?
+    for s in low(stmts) .. high(stmts) {
+        let names = list.len(c.scope.names)
+        let frozen = list.len(c.frozen)
+        let prior = c.inspection.after_fault
+        let rows = list.len(c.inspection.refusals)
+        if let Error(take r) = check_statement(m, mut c, s, mut diverges) {
+            let Some(i) = root else {
+                return Error(take r)
             }
-            Eval(x) => {
-                let got = expr(m, mut c, x, types.NO_TYPE)?
-                if got == types.NEVER {
-                    diverges = true
-                } else if types.result_parts(c.tys, got) != None {
-                    // token_of(call) is the opening parenthesis, not the expression start.
-                    let start = source.syntax.expr_span(m, x).start
-                    let mut first = token_of(m, x)
-                    while first > 0 && source.syntax.token(m, first).span.start > start { first -= 1 }
-                    return Error(refuse_rule(
-                        m, first, "LANG-18",
-                        "an unused Result is discarded explicitly with `let _`",
-                    ))
-                } else if c.noalloc {
-                    cleanup_bound(m, mut c, token_of(m, x), got)?
-                }
+            if c.generic.pending {
+                return Error(take r)
             }
-            Assign(op: op, target: x, value: v, token: t) => {
-                let Some(n) = assigned(m, x) else {
-                    return Error(refuse(
-                        m,
-                        t,
-                        "assignment outside the subset: only to a local, its fields or elements",
-                    ))
-                }
-                let Some(local) = local_of(m, c, n) else {
-                    return Error(refuse(m, n, "unknown name"))
-                }
-                if !c.local_mut[int.widen(local)] {
-                    return Error(refuse(m, n, "assignment to an immutable binding"))
-                }
-                unfrozen(m, c, x)?
-                written(mut c, local)
-                let lt = expr(m, mut c, x, types.NO_TYPE)?
-                unshared(m, c, x)?
-                if c.noalloc { cleanup_bound(m, mut c, n, lt)? }
-                let float_arithmetic = types.is_float(lt)
-                    && (
-                        op == source.syntax.ADD
-                            || op == source.syntax.SUB
-                            || op == source.syntax.MUL
-                            || op == source.syntax.DIV
-                    )
-                let vector = op >= source.syntax.SHL
-                    && op <= source.syntax.BIT_OR
-                    && integer_vector(c, lt)
-                if op != source.syntax.SET
-                    && !types.is_integer(lt)
-                    && !float_arithmetic
-                    && !vector {
-                    return Error(refuse(m, t, "compound assignment needs an integer"))
-                }
-                let rhs = match types.simd_parts(c.tys, lt) {
-                    Some((lane, _)) if op == source.syntax.SHL || op == source.syntax.SHR => lane,
-                    _ => lt,
-                }
-                let outer = c.arg
-                if op == source.syntax.SET && types.scoped_callable(c.tys, lt) { c.arg = v.index }
-                let got = expr(m, mut c, v, rhs)
-                c.arg = outer
-                let got = got?
-                expect(m, c, v, got, rhs)?
-                if let Some((tt, last)) = if op == source.syntax.SET { written_slot(m, c, x) } else { None } {
-                    slot_reads(m, c, tt, last, v)?
-                }
-                if reader_borrow(m, c, x) && !(op == source.syntax.SET
-                    && (preserves_reader_anchor(m, c, x, v) || callback_field_write(m, c, x, v))) {
-                    return Error(refuse(m, token_of(m, x), "cannot replace a scoped borrow"))
-                }
-                if got == types.NEVER {
-                    diverges = true
-                }
+            if !c.inspection.dependent {
+                ir.push(mut c.inspection.refusals, (FunctionItem(i), take r))
+            }
+            c.inspection.dependent = false
+            c.inspection.after_fault = prior
+            unwind_body(mut c, frozen)
+            ir.truncate(mut c.scope.names, names)
+            ir.truncate(mut c.scope.locals, names)
+            if let Let(name: n, ..) = m.stmts[s] {
+                // Preserve shadowing. The placeholder cannot be read as a type.
+                let local = bind(mut c, n, types.UNIT, false)
+                ir.map_insert(mut c.inspection.poisoned, local, true)
+            }
+            ir.push(mut skipped, s)
+        } else if rows != list.len(c.inspection.refusals) {
+            if let Let(..) = m.stmts[s] {
+                ir.push(mut skipped, s)
             }
         }
     }
     let out = match tail {
-        Some(x) => view_expr(m, mut c, x, want)?,
-        None => if diverges {
-            types.NEVER
-        } else {
-            types.UNIT
-        },
+        Some(x) => view_expr(m, mut c, x, want),
+        None => Ok(
+            if diverges {
+                types.NEVER
+            } else {
+                types.UNIT
+            },
+        ),
     }
     ir.truncate(mut c.scope.names, mark)
     ir.truncate(mut c.scope.locals, mark)
     ir.truncate(mut c.frozen, freeze_mark)
-    Ok(out)
+    c.inspection.after_fault = outer
+    if let Some(i) = root {
+        let failed = match out {
+            Ok(_) => false,
+            Error(_) => true
+        }
+        if !c.generic.pending
+            && (
+                broken
+                    || !list.is_empty(skipped)
+                    || failed
+                    || before != list.len(c.inspection.refusals)
+            ) {
+            // Only fully typed statements participate in local flow. Never
+            // walk a poisoned callee's arguments or a failed tail.
+            let def = m.functions[i]
+            let start = base - int.widen(def.params.len)
+            let mut w = parameter_flow(m, c, i, start, list.len(c.local_ty))
+            let mut live = true
+            for s in low(stmts) .. high(stmts) {
+                if list.contains(skipped, s) {
+                    continue
+                }
+                live = match statement(m, mut c, mut w, s) {
+                    Ok(alive) => alive,
+                    Error(take r) => {
+                        ir.push(mut c.inspection.refusals, (FunctionItem(i), take r))
+                        false
+                    },
+                }
+                if !live {
+                    break
+                }
+            }
+            if live && !failed {
+                if let Some(x) = tail {
+                    if let Error(take r) = walk(m, mut c, mut w, x, false) {
+                        ir.push(mut c.inspection.refusals, (FunctionItem(i), take r))
+                    }
+                }
+            }
+            ir.truncate(mut c.frozen, freeze_mark)
+        }
+    }
+    let ty = out?
+    if broken || !list.is_empty(skipped) {
+        c.inspection.dependent = true
+        return Error(refuse(m, token, "refused block"))
+    }
+    Ok(ty)
+}
+
+fn check_statement(
+    m: source.syntax.Module,
+    mut c: Ctx,
+    s: u64,
+    mut diverges: bool,
+) -> Result[(), Refusal] {
+    match m.stmts[s] {
+        Let(name: n, mutable: mutable, ty: ty, last_anchor: a, value: v) => {
+            patterns.binding_name(m, c, n)?
+            handle_annotation(m, mut c, ty)?
+            let mut last = a
+            let mut held = false
+            if let Some(tt) = ty {
+                if last == source.syntax.NO_TOKEN { last = tt.anchor }
+                held = tt.anchor != source.syntax.NO_TOKEN && scoped_record(m, c.unit, tt) != None
+                if a != source.syntax.NO_TOKEN || held { slot_anchors(m, c, tt, last)? }
+            }
+            let mut view_decl = false
+            let declared = match ty {
+                Some(tt) if tt.anchor != source.syntax.NO_TOKEN && option_view_item(m, tt) != None => {
+                    let Some(item) = option_view_item(m, tt) else { return Error(refuse(m, n, REGION_VALUE)) }
+                    let Some((name, element)) = compact_name(m, c.unit, item) else {
+                        return Error(refuse(m, tt.anchor, "region data is outside the subset"))
+                    }
+                    let Some(root) = local_of(m, c, tt.anchor) else { return Error(refuse(m, tt.anchor, "unknown anchor")) }
+                    if !borrowed_compact(c, c.local_ty[int.widen(root)]) { return Error(refuse(m, tt.anchor, REGION_VALUE)) }
+                    let t = intern(mut c, types.CompactRef(name: name, indexed: element != None, region: source.syntax.NO_TOKEN))
+                    intern(mut c, types.OptionViewOf(payload: t, tuple_views: false))
+                }
+                Some(tt) if tt.anchor != source.syntax.NO_TOKEN && direct_view(m, tt) => {
+                    if mutable { return Error(refuse(m, n, "cannot make a view mutable")) }
+                    let Some(_) = local_of(m, c, tt.anchor) else { return Error(refuse(m, tt.anchor, "unknown anchor")) }
+                    let Named(args: a, ..) = source.syntax.type_expr_of(m, tt) else { return Error(refuse(m, tt.anchor, REGION_VALUE)) }
+                    view_decl = true
+                    resolve_type(m, mut c, c.unit, m.type_args[low(a)])?
+                }
+                // A mutable scoped record can update owned fields. Its initializer still fixes the borrows.
+                Some(tt) if tt.anchor == source.syntax.NO_TOKEN
+                    && ((!mutable && scoped_sum(m, c.unit, tt) != None) || scoped_local_record(m, c.unit, tt)) => {
+                    signature_type(m, mut c, c.unit, tt, false)?
+                }
+                Some(tt) if held => signature_type(m, mut c, c.unit, tt, true)?,
+                Some(tt) if stream_args(m, c.unit, tt, "SpanBuilder") != None => span_type(m, mut c, c.unit, tt, true)?,
+                Some(tt) => slot_type(m, mut c, c.unit, tt)?,
+                None => types.NO_TYPE,
+            }
+            // LANG-11 supplies an expected type only for a written annotation.
+            if declared == types.NO_TYPE && untyped(m, v) {
+                let at = source.syntax.expr_span(m, v)
+                let floating = source.syntax.token(m, token_of(m, v)).kind == source.lex.FLOAT
+                let message = if floating {
+                    "an unsuffixed float literal needs an expected float type"
+                } else { "an unsuffixed number needs an expected type" }
+                let finding = Finding(
+                    rule: "LANG-11", at: at, message: ir.dup(message),
+                    declared: None, required: None, related: ir.empty_list(),
+                )
+                let mut info = detail(take finding)
+                let pos = source.lex.end(source.syntax.token(m, n).span)
+                let options = if floating { [": f64", ": f32"] } else { [": u64", ": i64"] }
+                for value in options {
+                    ir.push(mut info.rows[0].edits, insert_at(pos, ir.dup(value), SuggestedEdit))
+                }
+                return Error(Refusal(span: at, message: take message, detail: take info))
+            }
+            let outer = c.arg
+            if let Closure(scope: sc, ..) = source.syntax.expr(m, v) {
+                if sc == source.syntax.SCOPED || types.scoped_callable(c.tys, declared) {
+                    c.arg = v.index
+                }
+            }
+            let initializer = c.view_initializer
+            if !mutable && ty == None { c.view_initializer = v.index }
+            let got = infer_expr(m, mut c, v, declared, types.NO_TYPE)
+            c.view_initializer = initializer
+            let got = got?
+            // OWN-8: a written `View[T]` reads a holder place of `T` through its payload.
+            let through = match ty {
+                Some(tt) => tt.anchor == source.syntax.NO_TOKEN && direct_view(m, tt) && held_fits(m, c, v, got, declared),
+                None => false,
+            }
+            if !held_value(m, c, got, declared) && !through {
+                if let Error(take r) = expect(m, c, v, got, declared) {
+                    // Only the annotation disagreed. Its type still binds the
+                    // name while inspection checks the rest of the block.
+                    let Some(i) = c.inspection.active else { return Error(take r) }
+                    ir.push(mut c.inspection.refusals, (FunctionItem(i), take r))
+                }
+            }
+            c.arg = outer
+            if got == types.NEVER {
+                // A generic payload can specialize to Never. Propagation still
+                // binds its declared type, but cannot reach the next statement.
+                match source.syntax.expr(m, v) {
+                    Try(..) | TryMap(..) => { diverges = true }
+                    _ => return Error(refuse(m, n, "a binding needs a value")),
+                }
+            }
+            if let Some(tt) = ty {
+                if held {
+                    slot_reads(m, c, tt, last, v)?
+                    freeze_written(m, mut c, tt, last, v)
+                }
+            }
+            // A call returning a direct `View[T]` binds a view, as Rust types the local `View[T]`.
+            // `let mut` copies a plain payload into its own slot, as Rust's let_ does.
+            let copied = mutable && types.plain(m, c.tys, c.field_ty, got)
+            let projected = declared == types.NO_TYPE && !copied
+                && (c.kind[int.widen(v.index)] == INLINE_VIEW || projected_view(m, c, v) || direct_view_fn(m, c, v))
+            if projected && n > 0 && spelled(m, n - 1, "take") {
+                return Error(refuse(m, n, "a pattern cannot take through a view"))
+            }
+            let bound = if declared == types.NO_TYPE { got } else { declared }
+            let local = bind(mut c, n, bound, mutable && !projected && !view_decl && !through)
+            // A local literal's descriptor is known even under a wider annotation.
+            // Never infer this promise for an incoming or replaceable callback.
+            if !mutable && c.kind[int.widen(v.index)] == CLOSURE
+                && types.callable_scope(c.tys, bound) == Some(source.syntax.SCOPED) {
+                let lift = view c.lifted[int.widen(c.target[int.widen(v.index)])]
+                let reads = view_captures(m, c, lift.captures, lift.writes)
+                if reads { ir.map_insert(mut c.view_literals, local, true) }
+            }
+            c.local_view[int.widen(local)] = projected || view_decl || through
+            if projected {
+                if let Moved(..) = source.syntax.expr(m, v) {
+                    c.kind[int.widen(v.index)] = VIEW_BINDING
+                }
+            }
+            c.binds[s] = local
+            held_freeze(m, mut c, v, local)?
+        }
+        Eval(x) => {
+            let got = expr(m, mut c, x, types.NO_TYPE)?
+            if got == types.NEVER {
+                diverges = true
+            } else if types.result_parts(c.tys, got) != None {
+                // token_of(call) is the opening parenthesis, not the expression start.
+                let start = source.syntax.expr_span(m, x).start
+                let mut first = token_of(m, x)
+                while first > 0 && source.syntax.token(m, first).span.start > start { first -= 1 }
+                return Error(refuse_rule(
+                    m, first, "LANG-18",
+                    "an unused Result is discarded explicitly with `let _`",
+                ))
+            } else if c.noalloc {
+                cleanup_bound(m, mut c, token_of(m, x), got)?
+            }
+        }
+        Assign(op: op, target: x, value: v, token: t) => {
+            let Some(n) = assigned(m, x) else {
+                return Error(refuse(
+                    m,
+                    t,
+                    "assignment outside the subset: only to a local, its fields or elements",
+                ))
+            }
+            let Some(local) = local_of(m, c, n) else {
+                return Error(unknown_value(m, mut c, n))
+            }
+            if c.inspection.enabled {
+                readable_local(m, mut c, local, n)?
+            }
+            if !c.local_mut[int.widen(local)] {
+                return Error(refuse(m, n, "assignment to an immutable binding"))
+            }
+            unfrozen(m, c, x)?
+            written(mut c, local)
+            let lt = expr(m, mut c, x, types.NO_TYPE)?
+            unshared(m, c, x)?
+            if c.noalloc { cleanup_bound(m, mut c, n, lt)? }
+            let float_arithmetic = types.is_float(lt)
+                && (
+                    op == source.syntax.ADD
+                        || op == source.syntax.SUB
+                        || op == source.syntax.MUL
+                        || op == source.syntax.DIV
+                )
+            let vector = op >= source.syntax.SHL
+                && op <= source.syntax.BIT_OR
+                && integer_vector(c, lt)
+            if op != source.syntax.SET
+                && !types.is_integer(lt)
+                && !float_arithmetic
+                && !vector {
+                return Error(refuse(m, t, "compound assignment needs an integer"))
+            }
+            let rhs = match types.simd_parts(c.tys, lt) {
+                Some((lane, _)) if op == source.syntax.SHL || op == source.syntax.SHR => lane,
+                _ => lt,
+            }
+            let outer = c.arg
+            if op == source.syntax.SET && types.scoped_callable(c.tys, lt) { c.arg = v.index }
+            let got = expr(m, mut c, v, rhs)
+            c.arg = outer
+            let got = got?
+            expect(m, c, v, got, rhs)?
+            if let Some((tt, last)) = if op == source.syntax.SET { written_slot(m, c, x) } else { None } {
+                slot_reads(m, c, tt, last, v)?
+            }
+            if reader_borrow(m, c, x) && !(op == source.syntax.SET
+                && (preserves_reader_anchor(m, c, x, v) || callback_field_write(m, c, x, v))) {
+                return Error(refuse(m, token_of(m, x), "cannot replace a scoped borrow"))
+            }
+            if got == types.NEVER {
+                diverges = true
+            }
+        }
+    }
+    Ok(())
 }
 
 fn value_site(m: source.syntax.Module, e: source.syntax.ExprId) -> source.syntax.ExprId {
