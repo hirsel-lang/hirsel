@@ -12,8 +12,7 @@ import time
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools/tests"))
 from _support.harness import identity
 from case_progress import run_case
-from fault_fixture import checked
-from store_tests import place_fixture
+from store_tests import inputs, native_fixture
 
 
 def b64(data):
@@ -37,22 +36,25 @@ def mint():
     return jwks, f'{header}.{payload}.{signature}', needles
 
 
-def no_jwt_at_rest(args, work, engine, selection, row):
-    name = 'no_jwt_at_rest'
+def build_at_rest(args, work, engine, name):
     directory = work / f'{name}-{engine}-disk'
     directory.mkdir()
     binary = work / f'{name}-{engine}'
-    package = place_fixture(work / f'{name}-{engine}-package', json.loads(selection.read_text()),
-                            'hirsel.ai/store_crash@1/runner_crash/no_jwt_at_rest')
-    command = [str(args.compiler.resolve()), 'build', *package, '--source-core',
-               '--source-std', '--backend', engine,
-               '--runtime', str(args.runtime.resolve()), '--store', str(work / f'l68-objects-{engine}'),
-               '--set', f'build.root_limit={64 * 1024 * 1024}', '--dir', str(directory), '-o', str(binary),
+    compiler = args.compiler.resolve()
+    package = native_fixture(compiler, work / f'{name}-{engine}-package',
+                             inputs(args.root.resolve(), package='store-crash'),
+                             f'hirsel.ai/store_crash@1/runner_crash/{name}')
+    command = [compiler, 'build', package, '--backend', engine, '--release',
+               '--set', f'build.root_limit={64 * 1024 * 1024}', '--dir', str(directory), '-o', binary.name,
                '--grant', 'Clock', '--grant', 'Tasks', '--grant', 'Random', '--grant', 'Telemetry',
                '--grant', 'Net=Listen 127.0.0.0/8 0-65535;Connect 127.0.0.0/8 0-65535']
-    if args.cc:
-        command += ['--cc', str(args.cc.resolve())]
-    checked(command, os.environ, engine=engine, case=f'{name}:build')
+    run_case(f'{name}:build', engine, command, cwd=work, check=True)
+    return binary, directory
+
+
+def no_jwt_at_rest(args, work, engine, row):
+    name = 'no_jwt_at_rest'
+    binary, directory = build_at_rest(args, work, engine, name)
     jwks, token, needles = mint()
     ran = run_case(name, engine, [str(binary), jwks, token], capture_output=True)
     files = [p for p in directory.rglob('*') if p.is_file()]
@@ -65,22 +67,9 @@ def no_jwt_at_rest(args, work, engine, selection, row):
                 'stderr': ran.stderr.decode('utf-8', 'replace')[-2000:]})
 
 
-def no_secret_at_rest(args, work, engine, selection, row):
+def no_secret_at_rest(args, work, engine, row):
     name = 'no_secret_at_rest'
-    directory = work / f'{name}-{engine}-disk'
-    directory.mkdir()
-    binary = work / f'{name}-{engine}'
-    package = place_fixture(work / f'{name}-{engine}-package', json.loads(selection.read_text()),
-                            'hirsel.ai/store_crash@1/runner_crash/no_secret_at_rest')
-    command = [str(args.compiler.resolve()), 'build', *package, '--source-core',
-               '--source-std', '--backend', engine,
-               '--runtime', str(args.runtime.resolve()), '--store', str(work / f'l31-objects-{engine}'),
-               '--set', f'build.root_limit={64 * 1024 * 1024}', '--dir', str(directory), '-o', str(binary),
-               '--grant', 'Clock', '--grant', 'Tasks', '--grant', 'Random', '--grant', 'Telemetry',
-               '--grant', 'Net=Listen 127.0.0.0/8 0-65535;Connect 127.0.0.0/8 0-65535']
-    if args.cc:
-        command += ['--cc', str(args.cc.resolve())]
-    checked(command, os.environ, engine=engine, case=f'{name}:build')
+    binary, directory = build_at_rest(args, work, engine, name)
     nonce = os.urandom(16)
     encoded = base64.b64encode(nonce).decode('ascii')
     ran = run_case(name, engine, [str(binary), encoded], capture_output=True, text=True)
@@ -93,7 +82,6 @@ def no_secret_at_rest(args, work, engine, selection, row):
 
 def crash_part(args, root, work, compiler, stop_cases, part):
     from store_crash_tests import run_crashes
-    from store_tests import inputs
 
     build = work / part
     build.mkdir()
@@ -317,7 +305,6 @@ def counting_cc(args, root, inputs_path, name, want=0, placement=None):
                     f'-DSOURCE_MANIFEST_DIR={json.dumps(str(work), ensure_ascii=False)}',
                     f'-DSOURCE_RUNNER_DIR={json.dumps(str((root / "core/programs/runner").resolve()), ensure_ascii=False)}',
                     *([f'-D{placement}'] if placement else []),
-                    *(['-DSHARED_VIEW_ONCE'] if name == 'shared_view_once' else []),
                     '-o', str(support)], check=True)
     wrapper = work / f'count_{name}-cc'
     wrapped = ['os_run_with_sources', 'os_run_with_units', 'spawn', 'channel_new',

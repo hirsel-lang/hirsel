@@ -148,7 +148,7 @@ def vendored_package(root, name):
     return found[0]
 
 
-def inputs(root, tests=False, package='store', with_tests=(), compiler=None):
+def inputs(root, tests=False, package='store', with_tests=(), compiler=None, *, preserve_aliases=False):
     packages = []
     for name in ('core', 'std'):
         packages.append({
@@ -186,15 +186,18 @@ def inputs(root, tests=False, package='store', with_tests=(), compiler=None):
         listed = dict(manifest['sources'])
         if with_own_tests:
             listed.update(manifest.get('tests', {}).get('sources', {}))
+        dependencies = [{'name': 'core', 'version': '1'}]
         for alias, dep in manifest['dependencies'].items():
+            dependency = {'name': dep['package'], 'version': str(dep['major'])}
             if alias != dep['package'].rsplit('/', 1)[-1]:
-                raise ValueError(f"{manifest['name']}: --inputs cannot carry alias {alias} for {dep['package']}")
+                if not preserve_aliases:
+                    raise ValueError(f"{manifest['name']}: --inputs cannot carry alias {alias} for {dep['package']}")
+                dependency['alias'] = alias
+            dependencies.append(dependency)
         packages.append({
             'package': {'name': manifest['name'], 'version': str(manifest['version'].split('.')[0])},
             'comptime': manifest['comptime'],
-            'dependencies': [{'name': 'core', 'version': '1'}] +
-                            [{'name': dep['package'], 'version': str(dep['major'])}
-                             for dep in manifest['dependencies'].values()],
+            'dependencies': dependencies,
             'sources': [{'file': str(directory / file), 'modules': module.split('.'), 'signatures': False}
                         for file, module in listed.items()],
             'toolchain': manifest['name'] in TOOLCHAIN_PACKAGES,
@@ -234,10 +237,9 @@ def split_entry(entry):
     return name, version, modules, function
 
 
-def place_fixture(work, corpus, entry, exports=None):
+def fixture_member(work, packages, entry, exports, test_limit=None, test_grants=()):
     package_name, _, modules, function = split_entry(entry)
     module = '.'.join(modules)
-    packages = corpus['packages']
     paths = {p['package']['name']: p['package']['name'].rsplit('/', 1)[-1]
              for p in packages if p['package']['name'] not in ('core', 'std')}
     libraries = work / 'libraries'
@@ -275,11 +277,14 @@ def place_fixture(work, corpus, entry, exports=None):
             if dep == 'std':
                 dependencies.append('("std", Toolchain(package: "std", major: 1, authority: []))')
             else:
-                alias = paths[dep]
+                alias = dependency.get('alias', paths[dep])
                 dependencies.append(f'("{alias}", Path(package: "{dep}", major: {major}, '
-                                    f'path: "../{alias}", authority: {authority}))')
+                                    f'path: "../{paths[dep]}", authority: {authority}))')
         fields = ''
-        if name == package_name:
+        if name == package_name and test_limit is not None:
+            grants = ', '.join(test_grants)
+            fields = f'tests: Some(Tests(sources: [], root_limit: Some({test_limit}), grants: [{grants}], runs: [])),'
+        elif name == package_name:
             if exports is None:
                 declared = hcfg.package(Path(sources[0]['file']).parent)['program']['exports']
                 exports = [(label, hcfg.option(row['module']) or 'main', row['function'])
@@ -295,7 +300,19 @@ def place_fixture(work, corpus, entry, exports=None):
             f'    sources: [{", ".join(source_rows)}],\n'
             f'    dependencies: [{", ".join(dependencies)}],\n'
             f'    {fields}\n)\n')
-    return [str(programs / paths[package_name]), '--libraries', str(libraries)]
+    return programs / paths[package_name]
+
+
+def place_fixture(work, corpus, entry, exports=None):
+    member = fixture_member(work, corpus['packages'], entry, exports)
+    return [str(member), '--libraries', str(work / 'libraries')]
+
+
+def native_fixture(compiler, work, corpus, entry, exports=None, *, test_limit=None, test_grants=()):
+    packages = [p for p in corpus['packages'] if p['package']['name'] not in ('core', 'std')]
+    member = fixture_member(work, packages, entry, exports, test_limit, test_grants)
+    run_case(f'{entry}:lock', 'direct', [compiler, 'lock', '.', '--offline'], cwd=member.parent, check=True)
+    return member.relative_to(work.parent)
 
 
 DEPENDENT_CONTROLS = ('journal_input_refused', 'holder_table_refused', 'declare_state_refused',

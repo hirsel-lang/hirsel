@@ -6,7 +6,6 @@ import os
 from pathlib import Path
 import re
 import resource
-import shlex
 import shutil
 import sys
 import tempfile
@@ -17,11 +16,11 @@ from runner_host import runner_idle_stop
 from runner_host_laws import HOST_LAWS, host_law, install_child_law
 from runner_rest import (
     ADMISSION_PART_GROUPS, ALL_PARTS, CALLS, EVAL_CALL_PARTS, EVAL_ONLY_PARTS, NATIVE_ENGINES, R1_CRASH_LAWS,
-    build_partitions, c_compiler, case_refusal, counting_cc, crash_part, front_part, no_jwt_at_rest, no_secret_at_rest,
+    build_partitions, case_refusal, counting_cc, crash_part, front_part, no_jwt_at_rest, no_secret_at_rest,
     split_subs,
 )
 from std_native import ROOT, simulation_support
-from store_tests import place_fixture, runner_inputs, runner_manifest as manifest, split_entry
+from store_tests import inputs as package_inputs, native_fixture, runner_inputs, runner_manifest as manifest, split_entry
 
 
 LAWS = ('granted_tasks_copy_steps', 'p01_call', 'p02_start_finish', 'p09_describe', 'p13_duplicate_refused', 'p15_types_roundtrip',
@@ -101,21 +100,25 @@ def hung_count(events, steps):
     return None
 
 
-def charged(args, root, work, engine, module, modes, figure, cc=None, entry=None):
+def runner_fixture(root, extra=()):
+    # Generated probes need only Runner's production graph. The in-package
+    # entries also use Runner's own test helpers, never Store's test suite.
+    corpus = package_inputs(root, package='runner', tests=not extra)
+    for path, module in extra:
+        corpus['packages'][-1]['sources'].append(dict(file=str(path), modules=[module], signatures=False))
+    return corpus
+
+
+def charged(args, root, work, engine, module, modes, figure, *, mark=None, entry=None):
     extra = () if entry else [(root / f'core/programs/runner/{module}.hirsel', module)]
-    inputs_path = manifest(root, work, module, extra=extra)
     binary = work / f'{module}_{engine}'
     charges = work / f'{module}_{engine}.json'
     definition = f"runner@1/{entry or module + '/main'}"
-    package = ['--inputs', str(inputs_path), '--entry', definition]
-    if module in ('runner_rss', 'runner_cover'):
-        package = place_fixture(work / f'{module}-{engine}-package', json.loads(inputs_path.read_text()),
-                                definition, [('replay', module, 'replay')])
-    command = [str(args.compiler.resolve()), 'build', *package, '--source-core',
-               '--source-std', '--backend', engine, '--runtime', str(args.observed.resolve()),
-               '--store', str(work / f'store-{module}-{engine}'), '--grant', 'Clock',
-               '--grant', 'Random',
-               '--logical-charge-report', str(charges), '-o', str(binary)]
+    exports = [] if entry else [('replay', module, 'replay')]
+    package = native_fixture(args.compiler.resolve(), work / f'{module}-{engine}-package',
+                             runner_fixture(root, extra), definition, exports)
+    command = [args.compiler.resolve(), 'build', package, '--backend', engine, '--grant', 'Clock',
+               '--grant', 'Random', '--logical-charge-report', charges.name, '-o', binary.name]
     if module in ('runner_rss', 'runner_cover'):
         command += ['--grant', 'Tasks', '--grant', 'Telemetry', '--grant', 'Net=Listen 127.0.0.0/8 0-65535;Connect 127.0.0.0/8 0-65535']
     if module == 'runner_rss':
@@ -124,13 +127,16 @@ def charged(args, root, work, engine, module, modes, figure, cc=None, entry=None
         command += ['--set', 'build.workers=1']
     if engine == 'direct':
         command.extend(['--release', '--set', 'build.root_limit=67108864'])
-    if cc or args.cc:
-        command += ['--cc', str(cc or args.cc.resolve())]
-    built = run_case(f'{module}:build', engine, command, capture_output=True, text=True)
+    built = run_case(f'{module}:build', engine, command, cwd=work, capture_output=True, text=True)
     if built.returncode != 0:
         return None, built.stderr[-2000:]
     figures = {}
     rss = {}
+    env = os.environ.copy()
+    if mark is None:
+        env.pop('HIRSEL_LOGICAL_CHARGE_MARK', None)
+    else:
+        env['HIRSEL_LOGICAL_CHARGE_MARK'] = mark
     for mode, label in modes:
         charges.unlink(missing_ok=True)
         command = [str(binary), mode]
@@ -138,7 +144,7 @@ def charged(args, root, work, engine, module, modes, figure, cc=None, entry=None
         if use_time:
             peak = work / f'{module}_{engine}_{label}.rss'
             command = ['/usr/bin/time', '-f', '%M', '-o', str(peak), *command]
-        run = run_case(f'{module}:{label}', engine, command, capture_output=True)
+        run = run_case(f'{module}:{label}', engine, command, cwd=work, env=env, capture_output=True)
         figures[label] = (run.returncode, figure(json.loads(charges.read_text())) if charges.exists() else None)
         if run.returncode:
             figures.setdefault('errors', {})[label] = run.stderr.decode(errors='replace')[-2000:]
@@ -166,17 +172,8 @@ def subscribed_bytes(report):
 
 def l20_retained(args, root, work, engine, modes=(('0', 'ten'), ('1', 'all')), entry=None):
     name = 'slot_image_retention' if entry else 'runner_cover'
-    cc = c_compiler(args)
-    support = work / f'{name}_mark_{engine}.o'
-    # runner_cover's client task is its one 32 MiB spawn; slot_image_retention marks from main.
-    marked = [] if entry else ['-DMARK_SPAWN_BYTES=33554432']
-    run_case(f'{name}:observer', engine, [str(cc), '-c', '-fPIC', *marked, str(root / 'core/tools/runner_mark.c'),
-                    '-I' + str(root / 'crates/hirsel-core-rt/include'), '-o', str(support)], check=True)
-    wrapper = work / f'{name}_mark_{engine}-cc'
-    wrapper.write_text('#!/bin/sh\nexec ' + shlex.quote(str(cc)) + ' "$@" '
-                       + shlex.quote(str(support)) + ' -Wl,--wrap=hirsel_core_os_run_with_sources -Wl,--wrap=hirsel_core_os_run_with_units\n')
-    wrapper.chmod(0o755)
-    figures, error = charged(args, root, work, engine, name, modes, subscribed_bytes, wrapper, entry)
+    figures, error = charged(args, root, work, engine, name, modes, subscribed_bytes,
+                             mark='main' if entry else '33554432', entry=entry)
     if figures is None:
         return None, {'build': error}
     samples = [figures[label] for _, label in modes]
@@ -527,17 +524,15 @@ def l12_native_values(args, engine, root, work, variants):
                        '    list.put_word_le(mut b, law_l12_revision())\n'
                        '    match stdout.write_bytes(out, b) { Ok(()) => Ok(()), Error(_) => Error(Exit(status: 1)) }\n'
                        '}\n')
-        m = manifest(root, work, f'l12_probe_{v[0]}', extra=[(mod, 'runner_l12')])
         exe = work / f'l12_probe_{v[0]}_{engine}'
-        cmd = [str(args.compiler.resolve()), 'build', '--inputs', str(m), '--source-core', '--source-std',
-               '--entry', 'runner@1/runner_l12/l12_probe_main', '--backend', engine,
-               '--runtime', str(args.runtime.resolve()), '--store', str(work / f'store-l12-probe-{engine}'),
-               '--grant', 'Stdout', '-o', str(exe)]
+        package = native_fixture(args.compiler.resolve(), work / f'{mod.stem}-package',
+                                 runner_fixture(root, [(mod, 'runner_l12')]),
+                                 'runner@1/runner_l12/l12_probe_main', [])
+        cmd = [args.compiler.resolve(), 'build', package, '--backend', engine,
+               '--grant', 'Stdout', '-o', exe.name]
         if engine == 'direct':
             cmd.append('--release')
-        if args.cc:
-            cmd += ['--cc', str(args.cc.resolve())]
-        built = run_case(f'l12_probe_{v[0]}', engine, cmd, capture_output=True)
+        built = run_case(f'l12_probe_{v[0]}', engine, cmd, cwd=work, capture_output=True)
         if built.returncode:
             raise RuntimeError(f'l12 probe build {v[0]} failed: {built.stderr.decode(errors="replace")[-1000:]}')
         ran = run_case(f'l12_probe_run_{v[0]}', engine, [str(exe)], capture_output=True)
@@ -552,6 +547,24 @@ def dir_for(store):
     host = Path(str(store) + '-dir')
     host.mkdir(exist_ok=True)
     return host
+
+
+def runner_laws(args, engine, work, group, extra, store, prefix):
+    compiler = args.compiler.resolve()
+    observed = group == 'shared-views'
+    grants = ('Clock', 'Random') if observed else ('Tasks',) if prefix == 'runner@1/runner_p19/' else ()
+    package = native_fixture(compiler, work / f'{group}-{engine}-package',
+                             runner_fixture(args.root.resolve(), extra), prefix,
+                             test_limit=64 * 1024 * 1024, test_grants=grants)
+    command = [compiler, 'test', package, '--all', '--backend', engine, '--release', '--json',
+               '--exact' if observed else '--filter', prefix]
+    for grant in grants:
+        command += ['--grant', grant]
+    if observed:
+        command += ['--expect-try-sends', 'runner@1/runner/shared_count_query=2']
+    result = run_case(prefix, engine, command, cwd=work, capture_output=True, text=True,
+                      env=dict(os.environ, HIRSEL_CACHE_DIR=str(store.resolve())))
+    return native_report(result)
 
 
 def native_run(args, engine, inputs_path, store, prefix, cc=None, runtime=None, output=None, use_dir=True, fault=None,
@@ -593,6 +606,10 @@ def native_run(args, engine, inputs_path, store, prefix, cc=None, runtime=None, 
         if result.returncode:
             for trace in outputs.rglob('*.stderr'):
                 print(trace.read_text(errors='replace'), file=sys.stderr, end='')
+    return native_report(result)
+
+
+def native_report(result):
     try:
         raw = json.loads(result.stdout)
         report = raw['result'] if isinstance(raw, dict) and raw.get('v') == 2 and isinstance(raw.get('result'), dict) else raw
@@ -627,9 +644,6 @@ def main():
     p.add_argument('--evaluator', type=Path)
     p.add_argument('--runtime', type=Path, default=os.environ.get('HIRSEL_CORE_RT_ARCHIVE'))
     p.add_argument('--schedule-runtime', type=Path, default=os.environ.get('HIRSEL_RUNNER_HUNG_RUNTIME'))
-    p.add_argument('--observed', type=Path,
-                   default=Path(os.environ['HIRSEL_CORE_RT_OBSERVED_ARCHIVES']) / 'x86_64-unknown-linux-gnu/libhirsel_core_rt.a'
-                   if 'HIRSEL_CORE_RT_OBSERVED_ARCHIVES' in os.environ else None)
     p.add_argument('--crash-compiler', type=Path, default=os.environ.get('HIRSEL_FAULT_TEST_COMPILER'))
     p.add_argument('--crash-runtime', type=Path, default=os.environ.get('HIRSEL_STORE_CRASH_RUNTIME'))
     p.add_argument('--cc', type=Path)
@@ -713,19 +727,21 @@ def main():
     retired = sorted(set(call_cases) - set(COUNTS) - set(PLACEMENT_OBSERVERS))
     if retired and engines != ['evaluator']:
         p.error(f'{", ".join(retired)} run natively under `hirsel test core/programs/runner`; pass --backend evaluator')
-    if part in ('rc1', 'rc1-secret', 'rc1-jwt') and (not args.compiler or not args.runtime or not natives):
-        p.error('RC1 requires a native backend, --compiler and --runtime')
+    if part in ('rc1', 'rc1-secret', 'rc1-jwt') and (not args.compiler or not natives):
+        p.error('RC1 requires a native backend and --compiler')
     rows = []
 
     def row(**r):
         rows.append(r)
-        print(' '.join(f'{k}={v}' for k, v in r.items() if k != 'result' or r.get('law') == 'l4_peak_retained'), flush=True)
+        # A later L12 probe can fail before the final failure summary.
+        show_result = r.get('law') == 'l4_peak_retained' or (r.get('law') == 'shared_view_once' and not r['passed'])
+        print(' '.join(f'{k}={v}' for k, v in r.items() if k != 'result' or show_result), flush=True)
 
     with tempfile.TemporaryDirectory(prefix='hirsel-runner-laws-', dir=os.environ.get('HIRSEL_OPERATOR_TEST_ROOT')) as tmp:
         work = Path(tmp)
         if do_r0_eval_session or do_r0_l12_fresh or part == 'shared-views':
-            inputs = manifest(root, work, 'shared-views')
             if 'evaluator' in engines and (do_r0_eval_session or part == 'shared-views'):
+                inputs = manifest(root, work, 'shared-views')
                 value, report = evaluate(evaluator, inputs, 'runner@1/runner/law_shared_view_once')
                 sites, events = report.get('event_sources', []), report.get('events', [])
                 runs = sum(e[0] == 7 and site == 'runner@1/runner/shared_count_query' for e, site in zip(events, sites))
@@ -734,12 +750,14 @@ def main():
                     result={'value': value, 'runs': runs, 'error': report.get('error')})
             if natives and (do_r0_l12_fresh or part == 'shared-views'):
                 for engine in natives:
-                    cc = counting_cc(args, root, inputs, 'shared_view_once')
-                    code, report = native_run(args, engine, inputs, work / 'shared-view-store',
-                                              'runner@1/runner/test_shared_view_once', cc, use_dir=False)
+                    definition = 'runner@1/runner/test_shared_view_once'
+                    code, report = runner_laws(args, engine, work, 'shared-views', (),
+                                               work / 'shared-view-store', definition)
                     tests = report.get('tests', [])
+                    test = tests[0] if len(tests) == 1 else {}
                     row(engine=engine, law='shared_view_once',
-                        passed=code == 0 and len(tests) == 1 and tests[0]['passed'], result=report)
+                        passed=code == 0 and test.get('definition') == definition
+                        and test.get('source') == 'executed' and test.get('passed') is True, result=report)
             if part == 'shared-views':
                 if args.report:
                     args.report.write_text(json.dumps(rows, indent=2) + '\n')
@@ -748,9 +766,10 @@ def main():
             if part in ('idle-stop', 'idle-stop-core', 'wake-report') and not natives:
                 p.error('idle-stop requires a native backend')
             if natives:
-                if not args.compiler or not args.runtime:
-                    p.error('native backends require --compiler and --runtime')
-                runner_idle_stop(args, work, natives, row, manifest(root, work, 'idle-stop'), native_run, dir_for,
+                if not args.compiler or (do_idle_core and not args.runtime):
+                    p.error('native backends require --compiler and idle-stop-core requires --runtime')
+                runner_idle_stop(args, work, natives, row, manifest(root, work, 'idle-stop') if do_idle_core else None,
+                                 native_run, dir_for,
                                  include_core=do_idle_core, include_wake=do_wake_report)
             if part in ('idle-stop', 'idle-stop-core', 'wake-report'):
                 if args.report:
@@ -786,9 +805,9 @@ def main():
         if do_r1_rc1_secret or do_r1_rc1_jwt:
             for engine in natives:
                 if do_r1_rc1_secret:
-                    no_secret_at_rest(args, work, engine, manifest(root, work, 'no_secret_at_rest', crash=True), row)
+                    no_secret_at_rest(args, work, engine, row)
                 if do_r1_rc1_jwt:
-                    no_jwt_at_rest(args, work, engine, manifest(root, work, 'no_jwt_at_rest', crash=True), row)
+                    no_jwt_at_rest(args, work, engine, row)
         if part in ('wire', 'session', 'admission', 'socket', 'rc1', 'rc1-secret', 'rc1-jwt'):
             if args.report:
                 args.report.write_text(json.dumps(rows, indent=2) + '\n')
@@ -798,7 +817,8 @@ def main():
             return int(any(not r['passed'] for r in rows))
         if (do_r1_mint or (part == 'calls' and 'granted_copied' in selected_calls)) and args.compiler is not None:
             mint_waits(args, root, work, row)
-        base = manifest(root, work, 'inputs')
+        if 'evaluator' in engines or do_r1_calls_persistent or do_r1_calls_counts or do_r1_calls_placement:
+            base = manifest(root, work, 'inputs')
         values = revisions = None
         if do_r0_eval_l12:
             values = l12_values(evaluator, root, work, 'tree')
@@ -859,11 +879,8 @@ def main():
         if need_native:
             if args.compiler is None:
                 p.error('native backends require --compiler')
-            if any((do_r0_l12, do_r0_p19, do_r1_calls_persistent,
-                    do_r1_calls_counts, do_r1_calls_placement)) and args.runtime is None:
+            if any((do_r1_calls_persistent, do_r1_calls_counts, do_r1_calls_placement)) and args.runtime is None:
                 p.error('native backends require --runtime')
-            if (do_r0_rss or do_r0_l20) and args.observed is None:
-                p.error('retention laws require --observed')
             l12_want = {'runner@1/runner_l12/test_l12_describe', 'runner@1/runner_l12/test_l12_revision'}
             groups = []
             if do_r0_l12_shared:
@@ -887,16 +904,16 @@ def main():
                 groups.append(('l12_permuted_fresh', [(permuted, 'runner_l12')], 'runner@1/runner_l12/', 'fresh', l12_want))
             for engine in natives:
                 for group, extra, prefix, store, want in groups:
-                    native = manifest(root, work, 'native_' + group, None, extra)
-                    code, report = native_run(args, engine, native, work / f'store-{engine}-{group if store == "fresh" else store}',
-                                              prefix, use_dir=False)
+                    cache = work / f'store-{engine}-{group if store == "fresh" else store}'
+                    code, report = runner_laws(args, engine, work, group, extra, cache, prefix)
                     tests = report.get('tests', [])
                     for t in tests:
-                        row(engine=engine, test=t['definition'], passed=bool(t.get('passed')), result=t)
+                        row(engine=engine, test=t['definition'],
+                            passed=t.get('source') == 'executed' and t.get('passed') is True, result=t)
                     selected = {t['definition'] for t in tests}
                     row(engine=engine, group=group, selection=f'{len(selected & want)}/{len(want)}',
-                        passed=code == 0 and selected == want,
-                        result=sorted(want ^ selected) or report.get('stderr', ''))
+                        passed=code == 0 and len(tests) == len(want) and selected == want,
+                        result=report if code else sorted(want ^ selected))
                 native_calls = [
                     n for n in selected_calls
                     if (do_r1_calls_counts and n in COUNTS)

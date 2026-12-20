@@ -15,7 +15,7 @@ import time
 from urllib.request import urlopen
 
 from case_progress import run_case
-from store_tests import inputs, place_fixture
+from store_tests import inputs, native_fixture, place_fixture
 from fault_fixture import checked
 
 
@@ -710,43 +710,38 @@ def runner_idle_stop(args, work, engines, row, base, native_run, dir_for, includ
                     passed=code == 0 and [test['definition'] for test in tests] == [definition]
                     and all(test.get('passed') for test in tests), result=report)
         if include_wake:
-            runner_wake_report(args, work, engine, row, base, store, dir_for)
+            runner_wake_report(args, work, engine, row, store, dir_for)
 
 
-def runner_wake_report(args, work, engine, row, base, store, dir_for):
+def runner_wake_report(args, work, engine, row, store, dir_for):
     child = work / f'wake-report-{engine}'
-    package = place_fixture(work / f'wake-report-{engine}-package', json.loads(base.read_text()),
-                            'runner@1/runner_calls/wake_report_main',
-                            [('replay', 'runner_calls', 'wake_report_replay')])
-    command = [str(args.compiler.resolve()), 'build', *package, '--source-core',
-               '--source-std', '--backend', engine, '--runtime', str(args.runtime.resolve()),
-               '--store', str(store),
+    compiler = args.compiler.resolve()
+    package = native_fixture(compiler, work / f'wake-report-{engine}-package',
+                             inputs(args.root.resolve(), tests=True, package='runner'),
+                             'runner@1/runner_calls/wake_report_main',
+                             [('replay', 'runner_calls', 'wake_report_replay')])
+    command = [compiler, 'build', package, '--backend', engine,
                '--set', 'build.root_limit=268435456', '--dir', str(dir_for(store)),
-               '--grant', 'Net=Listen 127.0.0.0/8 0-65535', '-o', str(child)]
+               '--grant', 'Net=Listen 127.0.0.0/8 0-65535', '-o', child.name]
     for capability in ('Clock', 'Tasks', 'Random', 'Telemetry', 'Process', 'Stderr'):
         command += ['--grant', capability]
     if engine == 'direct':
         command.append('--release')
-    if args.cc:
-        command += ['--cc', str(args.cc.resolve())]
-    result = run_case('wake-report:build', engine, command, capture_output=True, text=True)
+    result = run_case('wake-report:build', engine, command, cwd=work, capture_output=True, text=True)
     if result.returncode:
         row(engine=engine, law='wake_report', passed=False, result=result.stderr)
         return
-    platform = work / 'wake-catalog.json'
-    platform.write_text(json.dumps(inputs(args.root.resolve(), tests=True, package='platform')))
+    platform = native_fixture(compiler, work / f'wake-catalog-{engine}-package',
+                              inputs(args.root.resolve(), tests=True, package='platform', preserve_aliases=True),
+                              'platform@1/platform/arm_reported_wake', [])
     catalog = work / f'wake-catalog-{engine}'
-    command = [str(args.compiler.resolve()), 'build', '--inputs', str(platform), '--source-core',
-               '--source-std', '--backend', engine, '--runtime', str(args.runtime.resolve()),
-               '--store', str(store), '--entry', 'platform@1/platform/arm_reported_wake',
-               '--set', 'build.root_limit=268435456', '-o', str(catalog)]
+    command = [compiler, 'build', platform, '--backend', engine,
+               '--set', 'build.root_limit=268435456', '-o', catalog.name]
     for grant in ('Clock', 'Random', 'Tasks', 'Stdin'):
         command += ['--grant', grant]
     if engine == 'direct':
         command.append('--release')
-    if args.cc:
-        command += ['--cc', str(args.cc.resolve())]
-    checked(command, engine=engine, case='wake-report:catalog')
+    run_case('wake-report:catalog', engine, command, cwd=work, check=True)
     for mode, exit_code, expected in (
         ('clean', 0, [struct.pack('<II', 14, 0)]),
         ('due', 0, [struct.pack('<IIQ', 14, 1, 123456)]),

@@ -12,6 +12,7 @@ RUNNER_BASE_DATA = (
     '"core/programs/store/*.hirsel", "core/programs/claim_rule/*.hirsel", "core/programs/runner/*.hirsel", '
     '"core/programs/runner/fixtures/**", "core/programs/runner/observe/*.hirsel", "core/programs/runner/refusals/*.hirsel", '
     '"core/programs/runner/tests/*.hirsel", "core/programs/platform/*.hirsel", "core/programs/store-crash/*.hirsel", '
+    '"core/programs/fleet_topology/*.hirsel", "core/programs/fleet_topology/hirsel.hcfg", '
     '"core/programs/jwtbind/*.hirsel", "crates/hirsel-core-rt/include/**"]) + ["core/tools/runner_host_laws.py", "core/tools/store_r6.py", '
     '"core/tools/frame_vectors.py", "core/tools/runner_host.py", "core/tools/operator_fixture.py", "core/tools/runner_rest.py", '
     '"core/programs/hirsel.hcfg", "core/programs/store/hirsel.hcfg", "core/programs/claim_rule/hirsel.hcfg", "core/programs/runner/hirsel.hcfg", '
@@ -20,7 +21,7 @@ RUNNER_BASE_DATA = (
     '"core/tools/store_tests.py", "core/tools/runner_count.c", "core/tools/store_crash_tests.py", "core/tools/fault_fixture.py", '
     '"core/tools/runner_crash.c", "core/tools/store_crash.h", "core/tools/fault_fixture.h", "core/tools/case_progress.py"]'
 )
-RUNNER_R0_DATA = RUNNER_BASE_DATA + ' + ["core/programs/runner/frame-vectors.json", "core/tools/runner_mark.c"]'
+RUNNER_R0_DATA = RUNNER_BASE_DATA + ' + ["core/programs/runner/frame-vectors.json"]'
 RUNNER_PLACES_ENV = {
     "HIRSEL_CORE_RT_ARCHIVE": "//:runtime-contained-pic",
     "HIRSEL_RUNNER_TEST_INSTALL": "//:runner-places-test-install",
@@ -30,23 +31,23 @@ RUNNER_PLACES_ENV = {
 RUNNER_R0_SPLITS = (
     *(
         (f"core-runner-r0-l12-{sub}-{eng}", f"r0-l12-{sub}", (eng,), False, True, False,
-         {"HIRSEL_CORE_RT_ARCHIVE": "//:runtime-contained-pic"}, ())
+         {}, ())
         for sub in ("shared", "fresh")
         for eng in ("direct",)
     ),
     *(
         (f"core-runner-r0-p19-{sub}-direct", f"r0-p19-{sub}", ("direct",), False, True, False,
-         {"HIRSEL_CORE_RT_ARCHIVE": "//:runtime-contained-pic"}, ())
+         {}, ())
         for sub in ("shared", "fresh")
     ),
     *(
         (f"core-runner-r0-rss-{eng}", "r0-rss", (eng,), False, True, False,
-         {"HIRSEL_CORE_RT_OBSERVED_ARCHIVES": "//:hirsel-core-rt-observed-archives"}, ())
+         {}, ())
         for eng in ("direct",)
     ),
     *(
         (f"core-runner-r0-l20-{sub}-{eng}", f"r0-l20-{sub}", (eng,), False, True, False,
-         {"HIRSEL_CORE_RT_OBSERVED_ARCHIVES": "//:hirsel-core-rt-observed-archives"}, ())
+         {}, ())
         for sub in ("cover", "tail")
         for eng in ("direct",)
     ),
@@ -81,7 +82,7 @@ RUNNER_R1_SPLITS = (
     ),
     *(
         (f"core-runner-r1-wake-report-{eng}", "wake-report", (eng,), True, True, False,
-         {"HIRSEL_CORE_RT_ARCHIVE": "//:runtime-contained-pic"}, ())
+         {}, ())
         for eng in ("direct",)
     ),
     *(
@@ -92,7 +93,7 @@ RUNNER_R1_SPLITS = (
     ),
     *(
         (f"core-runner-r1-{part}-{eng}", part, (eng,), True, True, False,
-         {"HIRSEL_CORE_RT_ARCHIVE": "//:runtime-contained-pic"}, ())
+         {}, ())
         for part in ("rc1-secret", "rc1-jwt")
         for eng in ("direct",)
     ),

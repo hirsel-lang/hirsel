@@ -26,10 +26,6 @@ static int observed;
 static _Thread_local int publisher_spawn, finalizing;
 static uint64_t body_channel, marker_channel, head_channel;
 static _Thread_local uint64_t *creating_channel;
-#ifdef SHARED_VIEW_ONCE
-static uint64_t query_channel;
-static int query_runs;
-#endif
 #if defined(READY_BEFORE_ACCEPT) || defined(LAG_ADMISSION)
 static _Thread_local int place_spawn;
 static int places, publisher_live;
@@ -284,9 +280,6 @@ HirselCoreChannelNew __wrap_hirsel_core_channel_new(HirselCoreContext *ctx, uint
 #if defined(READY_BEFORE_ACCEPT) || defined(LAG_ADMISSION)
     else if (item_named(site, "status_watch")) creating_channel = &phase_channel;
 #endif
-#ifdef SHARED_VIEW_ONCE
-    else if (item_named(site, "shared_count_query")) creating_channel = &query_channel;
-#endif
     HirselCoreChannelNew out = __real_hirsel_core_channel_new(ctx, capacity, layout, site);
     creating_channel = NULL;
     return out;
@@ -362,9 +355,6 @@ static void record_event(HirselCoreEvent e) {
     }
     int marker_send = marker_channel && e.object == marker_channel;
     int retirement_send = finalizing && head_channel && e.object == head_channel;
-#ifdef SHARED_VIEW_ONCE
-    if (e.kind == HIRSEL_CORE_EVENT_TRY_SEND && query_channel && e.object == query_channel) query_runs++;
-#endif
 #if defined(READY_BEFORE_ACCEPT) || defined(LAG_ADMISSION)
     if (e.kind == HIRSEL_CORE_EVENT_SPAWN && place_spawn) {
         places++;
@@ -446,14 +436,7 @@ static uint8_t run_counted(const HirselCoreOsConfig *input, const HirselCoreSour
         : hirsel_core_run(&cfg, entry);
 #endif
     hirsel_core_os_process_free(open.process);
-#ifdef SHARED_VIEW_ONCE
-    if (status) return status;
-    if (query_runs != 2) {
-        fprintf(stderr, "shared view: expected 2 query runs, saw %d\n", query_runs);
-        return 105;
-    }
-    return 0;
-#elif defined(READY_BEFORE_ACCEPT)
+#if defined(READY_BEFORE_ACCEPT)
     if (status) return status;
     if (places != 3 || publisher_live) {
         fprintf(stderr, "ready: incomplete place cleanup (%d starts, %d live publishers)\n", places, publisher_live);
