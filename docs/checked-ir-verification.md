@@ -21,9 +21,9 @@ Useful options:
   permitted axioms, and any disproof witness.
 - `--json` — machine-readable report
   (`hirsel.verify.report.v1`).
-- `--no-cache` — force a fresh one-shot `C1 -> C2 -> C3` fixed point before the
+- `--no-cache`<!-- doc-ref: external --> — force a fresh one-shot `C1 -> C2 -> C3` fixed point before the
   resident standalone export (Lean verification is always uncached).
-- `--timeout <seconds>` — bound proof-consumer runtime (timeout returns exit `3`
+- `--timeout <seconds>`<!-- doc-ref: external --> — bound proof-consumer runtime (timeout returns exit `3`
   and `inconclusive`; prior successes are never reused).
 - `--out <new-dir>` — publish the selected claim's proof bundle (`evidence.json`,
   `proof.zst` and the build's executable as `image`). The bundle is written to a
@@ -39,13 +39,13 @@ refusal, `3` inconclusive (e.g. timeout).
 
 ### 1. Canonical Evidence (`hirsel.evidence.v2`)
 
-Resident standalone requests accept repeatable `--evidence-def <unit.name>`
+Resident standalone requests accept repeatable `--evidence-def <unit.name>`<!-- doc-ref: external -->
 selectors (max 64 selectors, max 4 MiB evidence payload; refused on one-shot CLI
 invocations). Evidence is emitted **only after** standalone lowering, code
 generation, placement into the registered shell, and shell/image verification all
 succeed:
 
-- Enabling `--evidence-def` leaves the returned ELF executable byte-identical.
+- Enabling `--evidence-def`<!-- doc-ref: external --> leaves the returned ELF executable byte-identical.
 - Any build, placement, verification, or selector failure returns a non-zero
   status with **no** `evidence` field.
 - Exported definitions carry the exact post-forwarding Direct `ir.Body` tables
@@ -159,7 +159,7 @@ development launcher first. Release toolchains do not ship them yet.
   final relocated machine instructions remains separate work.
 - **Uncached CI**: `python3 proofs/lean_check.py checked-ir` verifies the
   pinned contract digest, builds `proofs/checked-ir` uncached (`--no-cache
-  --wfail`) in a fresh temporary directory, and re-exports the typed-claim base
+  --wfail`<!-- doc-ref: external -->) in a fresh temporary directory, and re-exports the typed-claim base
   against its pin on every Linux CI run.
 
 ## Trusted Base
@@ -188,10 +188,10 @@ The next target on this same boundary is `sequence_successor` in
 `core/programs/store/store-index-build.hirsel`:
 
 1. **Evidence export — already supported without schema changes**:
-   `main.hirsel` already accepts `--evidence-def` on resident `--package`
+   `main.hirsel` already accepts `--evidence-def`<!-- doc-ref: external --> on resident `--package`
    standalone requests (`package_request`), exporting `hirsel.evidence.v2` with
    `package_sources_digest` and the placed standalone `image_sha256`. Select
-   `--evidence-def transfer.sequence_successor` on the store index package.
+   `--evidence-def transfer.sequence_successor`<!-- doc-ref: external --> on the store index package.
 2. **Signature and calling-convention detail**:
    `sequence_successor` takes 8 scalar arguments (`7 x u32, bool -> bool`),
    exceeding Direct's 6 register arguments. The lowered IR keeps 6 scalar entry
