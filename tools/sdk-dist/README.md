@@ -9,7 +9,9 @@ exports against the generated foreign header. Set `RT_BUILD` to an absolute path
 to reuse an existing [bare runtime compiler](../../compiler/hirsel-runtime-build/README.md).
 Otherwise staging builds it in the new workspace.
 
-The native test runs the SDK laws, installer and catalog checks. Cross builds
+The native test checks the SDK law report for executed passes, then runs the installer
+and catalog checks. Run `tools/sdk-dist/smoke.sh --install "$cli"` to exercise
+the signed installation and rollback cases against an existing kit. Cross builds
 need a staged target shell for each target and AArch64 binutils for Linux ARM64.
 The kit test requires QEMU user mode with openat2 support.
 
@@ -24,7 +26,7 @@ bounded() {
     "$repo/tools/host/run-consumer-bounded/run-consumer-bounded" --stats -- env \
         PATH="$PATH" HIRSEL="$HIRSEL" TMPDIR="$TMPDIR" HIRSEL_CACHE_DIR="$HIRSEL_CACHE_DIR" "$@"
 }
-bounded tools/sdk-dist/test.sh "$work/linux"
+bounded tools/sdk-dist/build.sh --test "$work/linux"
 bounded node tools/sdk-dist/release.test.mjs "$work/linux/hirsel-release"
 rt=$work/linux/source/rt-build
 bounded RT_BUILD="$rt" SDK_ARCH=arm64 tools/sdk-dist/build.sh "$work/arm"

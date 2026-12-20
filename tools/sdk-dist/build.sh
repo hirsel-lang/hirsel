@@ -29,6 +29,11 @@ if [[ ${1:-} == --candidate ]]; then
     exit
 fi
 cd "$repo"
+test_sdk=false
+if [[ ${1:-} == --test ]]; then
+    test_sdk=true
+    shift
+fi
 work=$(realpath -m "${1:?expected a fresh build directory}")
 export SDK_ARCH=${SDK_ARCH:-x86_64}
 case $SDK_ARCH in
@@ -90,4 +95,12 @@ mv hirsel-sdk-dist hirsel-release "$work/"
 if [[ $SDK_ARCH == x86_64 ]]; then
     "$HIRSEL" build install --frozen --no-debug-bundle -o hirsel-install-mirror
     mv hirsel-install-mirror "$work/"
+fi
+if "$test_sdk"; then
+    "$HIRSEL" test cli --all --grant Tasks --frozen --rerun --no-cache-write -j 2 --test-timeout 300 --json |
+        tee laws.json
+    "$bootstrap/project" sdk-laws
+    cd "$repo"
+    tools/sdk-dist/smoke.sh --install "$work/hirsel-sdk-dist"
+    HIRSEL_RELEASE_TOOL="$work/hirsel-release" python3 -B tools/toolchain-dist/fixtures/verification.py --catalog
 fi

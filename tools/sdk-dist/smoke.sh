@@ -2,13 +2,53 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 repo=$PWD
-cli=$(realpath "${1:?expected hirsel-sdk-dist}")
 hirsel=$(realpath "$(command -v "${HIRSEL:-hirsel}")")
+install_test() (
+    umask 077
+    kit=$(dirname "$cli")
+    sdk=$repo/tools/sdk-dist
+    runtimes=.
+    source=fixtures
+    if [[ -n ${2:-} ]]; then runtimes=$(realpath "$2"); source=archives; fi
+    scratch=
+    if [[ -z ${1:-} ]]; then scratch=$(mktemp -d); fi
+    cd "${1:-$scratch}"
+    test -z "$(ls -A)"
+    trap 'rm -f keys/record.der wrong/record.der; if [[ -n $scratch ]]; then rm -rf -- "$scratch"; fi' EXIT
+    (cd "$sdk" && "$hirsel" config export host-inventory-v1.hdata --json) >inventory.json
+    cp -R "$sdk/../toolchain-dist/ready" ready
+    for i in 1 2 3; do
+        clang-21 -Wall -Wextra -Werror "-DVERSION=\"1.0.$i\"" "$sdk/candidate.c" -o "candidate-$i"
+    done
+    install -m500 "$cli" sdk
+    install -m500 "$kit/hirsel-candidate" signer
+    install -m500 "$kit/hirsel-install-mirror" mirror
+    pins=()
+    for tool in "$PWD/sdk" "$kit/hirsel-release" "$PWD/signer" "$hirsel" /usr/bin/{chmod,ln,readlink,stat,env}; do
+        hash=$(sha256sum <"$tool")
+        pins+=("$tool" "${hash%% *}")
+    done
+    "$hirsel" build ready --frozen --entry local/ready_cut@1/main/install_profiles --dir . \
+        --grant "ReadOnlyDir=$runtimes" --grant Stderr -o profiles
+    ./profiles "$PWD" "$source" "${pins[@]}"
+    grant=$(cat grant)
+    "$hirsel" build ready --frozen --entry local/ready_cut@1/main/install_test --dir . --grant Tasks \
+        --grant Stderr --grant Stdout --grant "Exec=$grant" -o check
+    ./check "--hirsel-exec=$grant" "$PWD"
+)
+if [[ ${1:-} == --install ]]; then
+    shift
+    cli=$(realpath "${1:?expected hirsel-sdk-dist}")
+    shift
+    install_test "$@"
+    exit
+fi
+cli=$(realpath "${1:?expected hirsel-sdk-dist}")
 tsc=$(realpath "$(command -v "${TSC:-tsc}")")
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 node tools/sdk-dist/release.test.mjs "$(dirname "$cli")/hirsel-release"
-tools/sdk-dist/test.sh --install "$cli"
+install_test
 cp -R tools/sdk-dist/http "$work"
 cp -R tools/tests/native_compute/fixtures/digest "$work"
 git archive c72bf05a4d3160883f84764a3f956083db8460ed \
