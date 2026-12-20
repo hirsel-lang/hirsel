@@ -72,7 +72,16 @@ static Word join(Word ctx, Word task, bool failed) {
     return value;
 }
 
+static Process native(Word ctx, char *name, char *arg, char *key, char *dir, char *path, unsigned mask) {
+    Buffer prog = text(name), value = text(arg), args = {&value,1,1};
+    Buffer pair[] = {text(key),text("granted")}, env = {pair,1,1};
+    Buffer label = text(dir), sub = text(path);
+    return hirsel_core_exec_spawn(ctx,14,&prog,&args,&env,&label,&sub,
+                                  mask & 1,(mask >> 1) & 1,mask >> 2,0);
+}
+
 static Process launch(Word ctx, Word port, char *name, unsigned mask) {
+    if (port == 14) return native(ctx,"worker",name,"INPUT","work","files",mask);
     Buffer prog = text(name), empty = {0};
     return hirsel_core_exec_spawn(ctx, port, &prog, &empty, &empty, &empty, &empty,
                                   mask & 1, (mask >> 1) & 1, mask >> 2, 0);
@@ -221,59 +230,26 @@ static uint8_t served(Word ctx, Word cfg, Word out) {
     return 0;
 }
 
-// A trusted launcher supplies only the named fixture, with a pinned image,
-// empty environment, fixed cwd and a fresh helper connection per launch.
-typedef struct { Word channel, cwd; char *body; Word length, token; } Plan;
-static pid_t helpers[16], descendant;
-static unsigned count;
+extern const Word hirsel_core_os_exec_ops[3];
+static pid_t descendant;
 static Word binding[8];
-static char *put_string(char *p, const char *s, uint32_t len) {
-    memcpy(p,&len,4);
-    memcpy(p+4,s,len);
-    return p + 4 + len;
+static unsigned char encoded_binding[16384];
+
+static void load_binding(const char *file, const char *request) {
+    FILE *f = fopen(file,"rb");
+    assert(f);
+    size_t n = fread(encoded_binding,1,sizeof encoded_binding,f);
+    assert(n > 120 && feof(f) && !fclose(f));
+    binding[0] = (Word)request;
+    binding[1] = strlen((char *)binding[0]);
+    binding[2] = (Word)(encoded_binding + 32);
+    binding[3] = n - 32;
+    memcpy(binding + 4, encoded_binding, 32);
 }
 
-static Word prepare(Word *grant, Buffer **fields, Word mask, Plan *plan) {
-    assert(grant == binding && mask < 8);
-    Buffer name = *fields[0];
-    for (int i = 1; i < 5; ++i) if (fields[i]->len) return 1;
-    if (!((name.len == 4 && (!memcmp(name.data,"echo",4) || !memcmp(name.data,"exit",4)))
-          || (name.len == 5 && !memcmp(name.data,"group",5)))) return 1;
-    int pair[2];
-    assert(!socketpair(AF_UNIX,SOCK_STREAM | SOCK_CLOEXEC,0,pair));
-    pid_t pid = fork();
-    assert(pid >= 0);
-    if (!pid) {
-        assert(dup2(pair[1],3) == 3);
-        assert(fcntl(3,F_SETFD,0) == 0);
-        int null = open("/dev/null",O_RDWR);
-        for (int i = 0; i < 3; ++i) assert(dup2(null,i) == i);
-        execl("./exec-helper","exec-helper",(char *)NULL);
-        _exit(125);
-    }
-    close(pair[1]);
-    helpers[count++] = pid;
-    plan->channel = pair[0];
-    int cwd = open(".",O_DIRECTORY | O_CLOEXEC);
-    assert(cwd >= 0);
-    plan->cwd = cwd;
-    struct stat s;
-    assert(!stat("exec-worker",&s));
-    Word stamp[11] = {s.st_dev,s.st_ino,s.st_size,s.st_mtim.tv_sec,s.st_mtim.tv_nsec,
-                      s.st_ctim.tv_sec,s.st_ctim.tv_nsec};
-    plan->body = calloc(1,256);
-    char *p = put_string(plan->body,(char *)stamp,88);
-    p = put_string(p,"exec-worker",11);
-    *p = 2;
-    p = put_string(p+8,"worker",6);
-    p = put_string(p,name.data,name.len);
-    plan->length = p+8-plan->body;
-    return 0;
-}
-
-static void finish(Plan *plan) {
-    free(plan->body);
-    assert(!close(plan->cwd));
+static void no_children(void) {
+    int status;
+    assert(waitpid(-1,&status,WNOHANG) == -1 && errno == ECHILD);
 }
 
 static Word deadline(void) {
@@ -331,7 +307,33 @@ static uint8_t reader(Word ctx, Word *out, Word *arg) {
 
 static uint8_t live(Word ctx, Word cfg, Word out) {
     (void)cfg; (void)out;
-    assert(launch(ctx,14,"denied",7).outcome.error == 1 && count == 0);
+    Word request = binding[0], len = binding[1];
+    binding[0] = (Word)"exec.hcfg second";
+    assert(launch(ctx,14,"echo",7).outcome.error == 1);
+    binding[0] = (Word)"exec.hcfg worker,second";
+    binding[1] = strlen((char *)binding[0]);
+    assert(launch(ctx,14,"echo",7).outcome.error == 1);
+    binding[0] = request;
+    binding[1] = len;
+    assert(launch(ctx,14,"denied",7).outcome.error == 1);
+    assert(native(ctx,"other","echo","INPUT","work","files",7).outcome.error == 1);
+    assert(native(ctx,"worker","echo","LANG","work","files",7).outcome.error == 1);
+    assert(native(ctx,"worker","echo","INPUT","root","files",7).outcome.error == 1);
+    assert(native(ctx,"worker","echo","INPUT","work","../files",7).outcome.error == 1);
+    assert(native(ctx,"worker","echo","INPUT","work","exec-link",7).outcome.error == 1);
+    for (unsigned i = 0; i < 3; ++i) {
+        // Canonical policy pin, source pin, helper pin.
+        unsigned char *pin = i == 0 ? (unsigned char *)(binding+4)
+                                   : encoded_binding + (i == 1 ? 33 : 80);
+        *pin ^= 1;
+        assert(launch(ctx,14,"echo",7).outcome.error == 1);
+        *pin ^= 1;
+    }
+    assert(!rename("exec-worker","exec-original"));
+    assert(!link("exec-helper","exec-worker"));
+    assert(launch(ctx,14,"echo",7).outcome.error == 1);
+    assert(!rename("exec-original","exec-worker"));
+    no_children();
     Process p = launch(ctx,14,"echo",7);
     Word proc = ok(p.outcome);
     assert(hirsel_core_exec_wait(ctx,proc,1,3,deadline()+1000000,0).error == 2);
@@ -390,6 +392,20 @@ static uint8_t live(Word ctx, Word cfg, Word out) {
     return 0;
 }
 
+static uint8_t installed(Word ctx, Word cfg, Word out) {
+    (void)cfg; (void)out;
+    assert(!chmod("../exec-worker",0755));
+    assert(launch(ctx,14,"exit",0).outcome.error == 1);
+    assert(!chmod("../exec-worker",0555));
+    no_children();
+    Process p = launch(ctx,14,"exit",0);
+    Word proc = ok(p.outcome);
+    assert(!p.input && !p.output && !p.err);
+    assert(ok(hirsel_core_exec_wait(ctx,proc,0,0,0,0)) == 37);
+    hirsel_core_media_drop(ctx,proc);
+    return 0;
+}
+
 static unsigned fd_count(void) {
     DIR *d = opendir("/proc/self/fd");
     assert(d);
@@ -405,20 +421,25 @@ int main(void) {
     Word input[40] = {1048576};
     assert(!hirsel_core_os_run(input,0,served));
     Word params[] = {13,0,2,0};
-    Word ops[] = {0x31434558454c5248UL,(Word)prepare,(Word)finish};
+    assert(hirsel_core_os_exec_ops[0] == 0x31434558454c5248UL);
+    load_binding("exec.binding","exec.hcfg worker");
     input[5] = (1 << 13) | (1 << 2);
     input[7] = (Word)params;
     input[8] = 2;
     assert(hirsel_core_os_run(input,0,live) == 103);
     input[22] = (Word)binding;
     input[23] = 1;
-    input[24] = (Word)ops;
+    input[24] = (Word)hirsel_core_os_exec_ops;
+    input[5] &= ~(1UL << 13);
+    assert(hirsel_core_os_run(input,0,live) == 103);
+    input[5] |= 1UL << 13;
     assert(!hirsel_core_os_run(input,0,live));
-    for (unsigned i = 0; i < count; ++i) {
-        int status;
-        assert(waitpid(helpers[i],&status,0) == helpers[i] && status == 0);
-    }
+    no_children();
     assert(kill(descendant,0) == -1 && errno == ESRCH);
+    load_binding("installed.binding","installed.hcfg worker");
+    assert(!chdir("files"));
+    assert(!hirsel_core_os_run(input,0,installed));
+    no_children();
     assert(n == fd_count());
     puts("Exec served and helper pipes, transfer, EOF, reset, timed waits, cancellation and custody passed");
 }

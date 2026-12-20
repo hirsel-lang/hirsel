@@ -40,6 +40,9 @@ runtime_inputs() {
              hirsel-rt-kernel/platform/"${target#*-}".hirsel
              hirsel-{rt-kernel,core-rt}/platform/"${target%-*}".hirsel)
     inputs+=(hirsel-rt-sim/bare/*.hirsel)
+    if [[ $mode != embed* ]]; then
+        inputs+=(hirsel-exec-loader/*.hirsel hirsel-exec-loader/"${target%-*}"/*.hirsel)
+    fi
     local file
     for file in hirsel-core-rt/bare/*.hirsel; do
         if [[ $mode == ordinary && ${file##*/} == profiling.hirsel ]]; then continue; fi

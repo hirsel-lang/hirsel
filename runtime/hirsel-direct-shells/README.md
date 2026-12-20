@@ -4,16 +4,18 @@ On both Linux architectures, Network and Sim use the same bare Hirsel runtime. T
 [startup table](shell-abi.txt) selects 160 or 213 entries.
 The protected entry denies calls while the qualification list is empty.
 
-For an InstalledExec grant, the [compiler](../../compiler/hirsel-compiler/standalone.hirsel)
+For a host or installed Exec grant, the [compiler](../../compiler/hirsel-compiler/standalone.hirsel)
 checks the same 213 functions as Sim and an additional Exec binding.
 A separate read-only pointer immediately after the function table
-binds `hirsel_core_os_exec_ops` to the host loader. Use the ordinary Sim
+binds `hirsel_core_os_exec_ops` to the [host loader](../hirsel-exec-loader/layout.hirsel).
+The Linux build produces `exec.shell` and `exec-runtime.a` alongside the ordinary
+shells. The extra pointer and three-word object live in RELRO. Use the ordinary Sim
 shell for programs without an Exec grant.
 
 ## Linux
 
 Run from the checkout root on Linux x86-64 with GNU binutils, a C compiler,
-OpenSSL 3 development files and LLD. Set `LLD_DIR` to the directory containing
+OpenSSL 3 development files, llvm-objcopy and LLD. Set `LLD_DIR` to the directory containing
 `ld.lld` if needed. Keep the output directory relative to the checkout so
 the [native test driver](../hirsel-native-tests/README.md) can read it.
 The build wrapper bootstraps the [Hirsel builder](../hirsel-native-tests/direct_build.hirsel)
@@ -44,11 +46,12 @@ cc -Wl,-z,noexecstack,--defsym,main=hirsel_core_native_tests "$d/launcher.o" -o 
 For builds that modify the assembled sources, use the native driver
 with an existing work directory. The private fault fixtures replace
 selected functions between assembly and linking. Pass an absolute path
-to `ld.lld` when compiling all four units into `runtime.o` in one step.
+to `ld.lld` when compiling the four ordinary units into `runtime.o` and
+the Exec loader into `loader.o` in one step.
 
 ```sh
 "$d/launch" "$d/driver" "$d" components "$work" --assemble linux-x86_64
-# After compiling the modified units and combining them into runtime.o
+# Keep loader.o separate when combining the other units into runtime.o
 "$d/launch" "$d/driver" "$d" link "$work" x86_64 "${LLD_DIR:-/usr/lib/llvm-21/bin}"
 # Or build runtime.o from unmodified sources
 "$d/launch" "$d/driver" "$d" components "$work" "$out/rt-build" "${LLD_DIR:-/usr/lib/llvm-21/bin}/ld.lld" x86_64
@@ -647,6 +650,23 @@ machine words, version `0x31434558454c5248`, `prepare` and `finish`.
 The [private declarations](bare/imports.inc) describe the layouts. The
 ordinary Network and Sim export tables are unchanged.
 
+The launcher checks the exact `--hirsel-exec=FILE NAME[,NAME]` approval
+before enabling the grant. At offsets 176, 184 and 192 of `OsConfig` it
+sets the binding pointer, count 1 and table pointer. The 64-byte entry
+contains two pointer/length pairs (request and base) and 32 raw SHA-256
+bytes for the canonical policy. The request is `FILE NAME[,NAME]`.
+The base concatenates these fields without padding or terminators.
+
+1. A single `.` for a host policy or a NUL byte followed by `install:`
+   for a policy relative to the running executable's directory.
+2. The 32-byte SHA-256 of the policy source.
+3. A little-endian u32 byte length, helper path bytes and the 32-byte
+   SHA-256 of the helper. Relative paths start at the executable's directory.
+   The kit installs `runtime/<triple>/<sha256>/hirsel-exec-helper`.
+4. The [canonical policy](../../compiler/hirsel-compiler/native_process.hirsel)
+   starting with `hirsel.exec-policy.v2`, including the target and file
+   table for an installed policy.
+
 * `prepare(binding, fields, mask, plan)` receives the binding pointer,
   five borrowed buffer headers by pointer (program, args, env, dir, path),
   and a three-bit stream mask in stdin to stderr order. The loader must
@@ -660,13 +680,14 @@ ordinary Network and Sim export tables are unchanged.
   checks READY and supplies the request id and stream fields. Only byte
   zero carries rights, one cwd on send and one fd per set mask bit in
   ascending order on success.
-* Direct calls `finish(plan)` once after every successful prepare, including
-  transport and spawn failures. It releases the borrowed plan and cwd.
-  The loader must reap the private helper after disconnect. A Proc owns
-  its stream until release, so a failed session cannot affect another child.
+* Direct calls `finish(plan)` after the handshake, including failure, to
+  release the body and cwd. Only the wait token survives. After closing
+  the private stream, Direct calls `finish` with that token and four zero
+  words to reap the helper. Each Proc owns its own session.
 
-The [dispatch probe](tests/exec.c) supplies a fixture loader. Production
-launches need the trusted loader and Direct call lowering in their host.
+The [dispatch probe](tests/exec.c) uses the real loader, helper and a
+worker. Run just this probe with `"$d/launch" "$d/driver" "$out" direct-exec x86_64`.
+An optional final argument selects an existing build-host helper image.
 
 ### Places prefixes
 

@@ -40,5 +40,5 @@ struct ExecPlan { channel: u64, cwd: u64, body: u64, length: u64, token: u64 }
 // A native Proc retains a partially received exit frame across withdrawals.
 struct ExecResource {
     next: u64, key: u64, kind: u64, port: u64, target: u64, cached: u64,
-    id: u64, have: u64, wait_error: u64, frame: Inline[u64,4]
+    id: u64, have: u64, wait_error: u64, loader: u64, token: u64, frame: Inline[u64,4]
 }

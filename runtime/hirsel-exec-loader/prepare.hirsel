@@ -1,0 +1,225 @@
+const loader_domain: Inline[u64, 3] = [0x652e6c6573726968, 0x696c6f702d636578, 0x32762e7963]
+
+const loader_null: Inline[u64, 2] = [0x6c756e2f7665642f, 0x6c]
+
+const loader_name: Inline[u64, 3] = [0x652d6c6573726968, 0x706c65682d636578, 0x7265]
+
+// Policy source, executable, or recorded installation member respectively.
+@private_kernel
+fn loader_access(mode: u64, owner: u64, kind: u64) -> bool noalloc {
+    let writes = if owner == 0 {
+        18
+    } else {
+        146
+    }
+    (mode & 0xf000) == 0x8000
+        && (
+            kind == 0
+                || (kind == 2 && (mode & 146) == 0)
+                || (kind == 1 && (mode & 73) != 0 && (mode & writes) == 0)
+        )
+}
+
+@private_kernel
+fn loader_session(plan: u64, path: u64, pin: u64, buf: u64) -> bool noalloc {
+    let spec = rt.borrow_mut(LoaderPlan, plan)
+    let fd = loader_open(path, false, true)
+    let stamp = rt.stack_alloc(56, 8)
+    let sockets = rt.stack_alloc(8, 8)
+    if loader_verify(fd, pin, stamp, 1, buf) && c.hirsel_core_host_pair(sockets) == 0 {
+        let local = rt.load32(sockets)
+        let remote = rt.load32(sockets + 4)
+        if local > 2 {
+            spec.token = loader_launch(fd, remote, spec.cwd, pin, buf)
+        }
+        loader_close(remote)
+        if spec.token == 0 {
+            loader_close(local)
+        } else {
+            spec.channel = local
+        }
+    }
+    loader_close(fd)
+    spec.token != 0
+}
+
+@private_kernel
+fn loader_start(
+    plan: u64,
+    selection: u64,
+    fields: u64,
+    helper: u64,
+    pin: u64,
+    path: u64,
+) -> bool noalloc {
+    let spec = rt.borrow_mut(LoaderPlan, plan)
+    let s = rt.borrow_mut(LoaderProfile, selection)
+    let mut ok = loader_resolve(selection, s.image, s.image_path, false)
+    if ok {
+        s.image_len = rt.load32(s.image) + s.root_len
+        spec.length = loader_encode(spec.body, selection, fields)
+        let fd = loader_open(s.image_path, false, s.installed != 0)
+        ok = spec.length != 0 && loader_verify(fd, s.pin, spec.body + 4, 1, s.scratch)
+        loader_close(fd)
+    }
+    if ok {
+        spec.cwd = loader_cwd(selection, rt.load64(fields + 32), path)
+        ok = spec.cwd > 2 && spec.cwd <= 0x7fffffff && loader_session(plan, helper, pin, s.scratch)
+    }
+    ok
+}
+
+@private_kernel
+fn loader_parent(path: u64, n: u64) -> u64 noalloc {
+    let mut len = if n < 4096 {
+        n
+    } else {
+        0
+    }
+    while len != 0 && rt.load8(path + len - 1) != 47 {
+        len = len - 1
+    }
+    len
+}
+
+// request is FILE NAME[,NAME]. The base view contains the host or install
+// marker, source pin, helper path and pin, then the exact policy_encoding
+// bytes emitted by the compiler, including the optional install suffix.
+@private_kernel
+fn loader_binding(binding: u64, fields: u64, plan: u64, scratch: u64) -> bool noalloc {
+    let req = rt.load64(binding)
+    let size = rt.load64(binding + 8)
+    let base = rt.load64(binding + 16)
+    let len = rt.load64(binding + 24)
+    let selection = rt.stack_alloc(bytes[LoaderProfile], 8)
+    rt.zero(selection, bytes[LoaderProfile])
+    let s = rt.borrow_mut(LoaderProfile, selection)
+    s.scratch = scratch
+    s.root = scratch + 16384
+    s.image_path = scratch + 20480
+    let path = scratch + 24576
+    let helper = scratch + 28672
+    let mut split = size
+    while split != 0 && rt.load8(req + split - 1) != 32 {
+        split = split - 1
+    }
+    let mut ok = split > 1 && split < size && len >= 90 && loader_clean(req, size)
+    if ok {
+        let installed = rt.load64(base) == 0x6c6c6174736e6900 && rt.load8(base + 8) == 58
+        let header = if installed {
+            9
+        } else {
+            1
+        }
+        let source = base + header
+        let hn = rt.load32(source + 32)
+        let hp = source + 36
+        let pin = hp + hn
+        let data = pin + 32
+        let limit = base + len
+        ok = (installed || rt.load8(base) == 46) && hn > 0 && hn < 4096 && data + 25 <= limit
+        let mut dir = 0
+        if ok && (installed || rt.load8(hp) != 47) {
+            dir = loader_parent(s.root, loader_executable(s.root))
+            ok = dir != 0 && rt.load8(s.root) == 47
+        }
+        if ok {
+            ok = if rt.load8(hp) == 47 {
+                loader_copy(helper, 0, hp, hn)
+            } else {
+                loader_path(hp, hn)
+                    && loader_copy(helper, 0, s.root, dir)
+                    && loader_copy(helper, dir, hp, hn)
+            }
+        }
+        if ok && installed {
+            s.installed = 1
+            ok = loader_path(req, split - 1)
+                && loader_copy(path, 0, s.root, dir)
+                && loader_copy(path, dir, req, split - 1)
+            if ok {
+                s.root_len = loader_parent(path, dir + split - 1)
+                rt.copy(s.root, path, s.root_len)
+            }
+        } else if ok {
+            ok = loader_copy(path, 0, req, split - 1)
+        }
+        if ok
+            && loader_equal(data, rt.global(loader_domain), 21)
+            && loader_policy_hash(data, limit - data, binding + 32)
+            && loader_check_file(path, source, 0, installed, scratch) {
+            let r = rt.stack_alloc(bytes[LoaderReader], 8)
+            loader_reader(r, data + 21, limit - data - 21)
+            ok = loader_profiles(r, req + split, req + size, fields, selection)
+                && (!installed || loader_install(r, selection, path))
+                && loader_good(r)
+                && rt.load64(r) == limit
+                && loader_start(plan, selection, fields, helper, pin, path)
+        } else {
+            ok = false
+        }
+    }
+    ok
+}
+
+@private_kernel
+fn loader_pages() -> u64 noalloc {
+    8421376
+}
+
+@private_kernel
+fn loader_clean_plan(plan: u64) noalloc {
+    let p = rt.borrow_mut(LoaderPlan, plan)
+    loader_close(p.cwd)
+    if p.length != 0 {
+        rt.wipe(p.body, p.length)
+    }
+    let released = c.hirsel_core_host_munmap(p.body, loader_pages())
+    p.body = 0
+    p.length = 0
+    p.cwd = 0 - 1
+}
+
+@private_kernel
+pub fn hirsel_core_loader_prepare(binding: u64, fields: u64, mask: u64, plan: u64) -> u64 noalloc {
+    let mut code = 1
+    if mask <= 7
+        && binding != 0
+        && fields != 0
+        && plan != 0
+        && rt.load64(binding) != 0
+        && rt.load64(binding + 16) != 0
+        && rt.load64(rt.load64(fields + 8) + 8) <= 0xffffffff
+        && rt.load64(rt.load64(fields + 16) + 8) <= 0xffffffff {
+        let body = c.hirsel_core_host_mmap(0, loader_pages(), 3, loader_anon(), 0 - 1, 0)
+        if rt.sys_errno(body) == 0 && body != 0 {
+            rt.zero(plan, bytes[LoaderPlan])
+            rt.store64(plan + 8, 0 - 1)
+            rt.store64(plan + 16, body)
+            if loader_binding(binding, fields, plan, body + 8388608) {
+                code = 0
+            } else {
+                loader_clean_plan(plan)
+            }
+        }
+    }
+    code
+}
+
+// After the handshake, release the body and cwd. Only the private wait
+// token survives. Its second and final call follows closure of the stream.
+@private_kernel
+pub fn hirsel_core_loader_finish(plan: u64) noalloc {
+    let p = rt.borrow_mut(LoaderPlan, plan)
+    if p.body != 0 {
+        loader_clean_plan(plan)
+    } else if p.token != 0 {
+        let info = rt.stack_alloc(128, 8)
+        let mut rc = c.hirsel_core_host_reap(p.token - 1, info, 0)
+        while rc == 0 - 4 {
+            rc = c.hirsel_core_host_reap(p.token - 1, info, 0)
+        }
+        loader_retire(p.token)
+        p.token = 0
+    }
+}

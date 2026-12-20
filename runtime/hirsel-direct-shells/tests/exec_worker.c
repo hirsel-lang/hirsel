@@ -15,7 +15,11 @@ static void send_all(int fd, const char *p, size_t n) {
     }
 }
 
-int main(int argc, char **argv) {
+int main(int argc, char **argv, char **envp) {
+    assert(!strcmp(argv[0],"worker"));
+    assert(!strcmp(envp[0],"INPUT=granted") && !strcmp(envp[1],"LANG=C") && !envp[2]);
+    char cwd[4096];
+    assert(getcwd(cwd,sizeof cwd) && !strcmp(strrchr(cwd,'/'),"/files"));
     assert(argc == 2 && getsid(0) == getpid() && getpgrp() == getpid());
     for (int i = 3; i < 32; ++i) assert(fcntl(i, F_GETFD) == -1 && errno == EBADF);
     if (!strcmp(argv[1], "exit")) return 37;
