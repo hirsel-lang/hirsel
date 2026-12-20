@@ -1597,11 +1597,10 @@ Laws `certs_one_sender`, `challenge_any_host` and `key_never_clear_at_rest`
 
 ## FLT-10: A host runs a Bucket-backed Place
 
-Enrollment/join, the link helper, seat/adoption, and removal paths are implemented on `main`
-(multi-host Fleet remains in preview; see [Status](../STATUS.md)). This section specifies
-how a production host holds a Fleet Place: how the host learns which Place a group is, how
-the Place's bucket prefix and credentials reach the group's serving child, how a Place's
-prefix is erased, and how the host reaches the controller. Where it supersedes earlier
+This section specifies how a host holds a Fleet Place. It covers how the host learns
+which Place a group runs, how the Place's bucket prefix and credentials reach the group's
+serving child, how a Place's prefix is erased, and how the host reaches the controller.
+Where it supersedes earlier
 sections (FLT-4's "The host's link endpoint" and "Deploy and invite commands", FLT-9's
 "What enrollment carries", and RUNNER-SPEC §14.12), no reader of an earlier order, seed,
 catalog row or launcher frame is kept: a host or controller that meets one refuses it, and

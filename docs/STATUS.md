@@ -1,6 +1,6 @@
 # Pre-1.0 status
 
-Hirsel is pre-1.0, so disk layouts, wire protocols, and CLI schemas can break cleanly across prereleases with no compatibility shims; Store checks its format word before locking or writing, failing closed on any mismatch instead of corrupting data. Back up every Place and verify restore before upgrading across prereleases. The public package registry at [pkg.hirsel.ai](https://pkg.hirsel.ai) is a single-operator preview running at witness quorum 0 and can be wiped between prereleases.
+Hirsel is pre-1.0, so disk layouts, wire protocols, and CLI schemas can break cleanly across prereleases with no compatibility shims; Store checks its format word before locking or writing, failing closed on any mismatch instead of corrupting data. Back up every Place and verify restore before upgrading across prereleases. The public package registry at [pkg.hirsel.ai](https://pkg.hirsel.ai) is run by one operator with a witness quorum of 0 and can be wiped between prereleases.
 
 ## Current readiness
 
@@ -9,7 +9,8 @@ Hirsel is pre-1.0, so disk layouts, wire protocols, and CLI schemas can break cl
 | Language, compiler, and CLI | Linux & macOS | [Install](https://hirsel.ai/docs/install/) · [Primer](PRIMER.md) |
 | Places: Store, Runner, and SDKs | Linux qualified; macOS in qualification | [Place Store](https://hirsel.ai/docs/place-store/) · [Places](PLACES.md) |
 | Testing, simulation, and formal verification | Working; new runtime surfaces lag on tape recording | [Testing and simulation](https://hirsel.ai/docs/testing-and-simulation/) · [Verification](https://hirsel.ai/docs/verification/) |
-| Multi-host Fleet and public registry | Preview | [Fleet and scaling](https://hirsel.ai/docs/fleet-and-scaling/) · [Packages](https://hirsel.ai/docs/packages/) |
+| Fleet | Self-hosted on one or more hosts | [Fleet and scaling](https://hirsel.ai/docs/fleet-and-scaling/) |
+| Public registry | Single operator, witness quorum 0 | [Packages](https://hirsel.ai/docs/packages/) |
 | Native compute library for C and Swift | Experimental, no target qualified | [Native compute library](spec/sdk.md#native-compute-library) |
 | Windows WSL2 and iOS embed | Preview / early; native Windows not planned | [Install](https://hirsel.ai/docs/install/) · [Embed](spec/embed.md) |
 
@@ -17,5 +18,5 @@ Hirsel is pre-1.0, so disk layouts, wire protocols, and CLI schemas can break cl
 
 - Freeze the Store disk format, Runner wire protocol, and CLI JSON envelope with tested upgrade paths.
 - Complete macOS Apple Silicon qualification for Places alongside Linux x86-64 and ARM64.
-- Graduate multi-host Fleet placement and add independent witness quorum to the public package registry.
+- Qualify multi-host Fleet placement for 1.0 and add independent witnesses to the public package registry.
 - Ship the direct LLVM Wasm32 compute backend in place of the current C lowering path.

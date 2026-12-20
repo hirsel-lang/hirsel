@@ -34,7 +34,7 @@ The [`hirsel.ai/tenants@1`](/docs/spec/tenants/) package layers a complete multi
 - `TEN-7` checks `Active` membership in the Hub before routing or handling calls from a child.
 - `TEN-8` rolls a new template across tenant Places in bounded pages (`Upgrade(template, fates)`), recording per-tenant refusals without halting the rest of the rollout.
 
-Bucket-backed Fleet placement and Open Place Classes are implemented. Use an operator-approved class to admit `places.publish` and `places.upgrade` for user-authored code. Multi-host Fleet remains in preview. See the [Fleet specification](/docs/spec/fleet/#flt-10-a-host-runs-a-bucket-backed-place) and [Launch specification](/docs/spec/launch/).
+For a bucket-backed Place, use an operator-approved Open Place Class to admit `places.publish` and `places.upgrade` for user-authored code. See the [Fleet specification](/docs/spec/fleet/#flt-10-a-host-runs-a-bucket-backed-place) and [Launch specification](/docs/spec/launch/).
 
 ## Cross-Place calls, Rooms, pools, and why not 2PC
 
@@ -68,7 +68,7 @@ The child receives a separately resealed copy of the selected data with its own 
 
 ## Bare-box Fleet: found, enroll, place and drain
 
-Fleet runs Places on ordinary Linux servers or VMs you control, with no Kubernetes control plane and no cloud-vendor lock-in. Multi-host Fleet is in preview.
+Fleet is self-hosted. Start on one host or run Places across several hosts you control. The [deployment guide](/docs/deploy/) covers host requirements and setup.
 
 ### Choose the bucket before founding
 
