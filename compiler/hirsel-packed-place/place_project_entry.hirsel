@@ -15,9 +15,9 @@ fn projection() -> Projection {
                server: [0; 32], check: None, extra: [])
 }
 
-fn external_index(reached: List[Reached], native: Map[Hash, u32], name: String, key: Hash) -> Result[u32, String] {
+fn external_index(ids: Map[Hash, u32], native: Map[Hash, u32], name: String, key: Hash) -> Result[u32, String] {
     if let Some(i) = map.get(native, key) { return Ok(i) }
-    index_of(reached, name, key)
+    index_of(ids, name, key)
 }
 
 fn wrapper_name(role: u32) -> String {
@@ -27,7 +27,7 @@ fn wrapper_name(role: u32) -> String {
     "hirsel_pack_main"
 }
 
-fn wrappers(bodies: List[Admitted], mut reached: List[Reached], roots: List[Root], ids: List[(String, Hash)],
+fn wrappers(raw: List[Bytes], bodies: List[Admitted], index: Index, positions: Map[Hash, u32], mut reached: List[Reached], roots: List[Root], ids: List[(String, Hash)],
             p: Projection) -> Result[Map[Hash, u32], String] {
     let mut native: Map[Hash, u32] = map.new()
     if !p.native { return Ok(take native) }
@@ -36,9 +36,12 @@ fn wrappers(bodies: List[Admitted], mut reached: List[Reached], roots: List[Root
     let n = list.len(reached)
     for i in 0u64 .. n {
         let d = clone(reached[i].def)
-        let a = view bodies[d.body]
-        let (path, key) = instance(a.module, d.function)?
-        if reached[i].identity != key { continue }
+        let key = reached[i].identity
+        if d.flags & PACK_EXPORT_FLAG == 0 && option.is_none(map.get(roles, key)) &&
+           !(p.dedicated && (key == p.binder || key == p.server)) { continue }
+        let a = load(raw, bodies, index, d.body)?
+        let (path, original) = instance(a.module, d.function)?
+        if original != key { continue }
         let f = view a.module.functions[d.function]
         let sig = view a.module.tables.signatures[int.widen(f.signature)]
         let role = if p.dedicated && key == p.server { SERVING_FACTORY } else if let Some(r) = map.get(roles, key) { r } else { NO_DESCRIPTOR }
@@ -51,7 +54,7 @@ fn wrappers(bodies: List[Admitted], mut reached: List[Reached], roots: List[Root
             if list.len(sig.params) != count || !list.is_empty(sig.returns) { return Error("unexpected process ABI for \(path)") }
             let check = if role == PREPARE {
                 let Some(k) = p.check else { return Error("missing preflight") }
-                Some(index_of(reached, "preflight", k)?)
+                Some(index_of(positions, "preflight", k)?)
             } else { None }
             let layout = if let Some(t) = sig.dest {
                 let Some(placed) = view a.placements[int.widen(t)] else { return Error("unplaced process result") }
@@ -61,8 +64,9 @@ fn wrappers(bodies: List[Admitted], mut reached: List[Reached], roots: List[Root
         } else { continue }
         map.insert(mut native, key, int.narrow::[u64, u32](list.len(reached)))
         let id = parts("hirsel.direct.entry.v1", [wide(key)])
-        list.push(mut reached, Reached(name: take name, identity: id, def: d, graph: take graph, drops: [],
-                                       recipes: [], descriptor: [], callback: true))
+        let code = compiled(name, graph, int.narrow(list.len(reached)), true)?
+        list.push(mut reached, Reached(name: take name, identity: id, def: d, code: Some(take code),
+                                       targets: [], data: [], descriptor: []))
     }
     Ok(take native)
 }
@@ -113,8 +117,8 @@ fn place_operands(a: Admitted) -> Result[List[(String, Hash)], String] {
     Error("missing placement call")
 }
 
-fn root_annex(bundle: Bundle, bodies: List[Admitted], d: Def, mut debit: Debit) -> Result[admission.publication.Annex, String] {
-    if d.function != 0 || d.body >= list.len(bodies) { return Error("entry is not a recipe member") }
+fn root_annex(bundle: Bundle, d: Def, mut debit: Debit) -> Result[admission.publication.Annex, String] {
+    if d.function != 0 || d.body >= list.len(bundle.recipe.bodies) { return Error("entry is not a recipe member") }
     Ok(admit_serving.entry_annex(bundle, bundle.recipe.bodies[d.body].body.hash, mut debit) ?=> |f| cli.fault_text(f))
 }
 
@@ -128,14 +132,14 @@ fn add_locals(all: List[(Hash, String)], pins: Map[Hash, Pinned], skip: Hash, mu
     Ok(())
 }
 
-pkg fn from_closure(bundle: Bundle, take closure: Closure, t: Toolchain, mut d: Debit) -> Result[hirsel_mod.Image, String] {
+pkg fn from_closure(bundle: Bundle, raw: List[Bytes], take closure: Closure, t: Toolchain, mut d: Debit) -> Result[hirsel_mod.Image, String] {
     let mut p = projection()
     p.native = true
     p.grants = list.len(bundle.recipe.launch.grants)
-    p.pins = descriptor_pins(closure)?
-    let Closure(bodies: take all, addresses: take addresses, ..) = take closure
-    let mut bodies = take all
-    let (defs, named) = definitions(bodies)?
+    p.pins = descriptor_pins(raw, closure)?
+    let Closure(index: take source_index, addresses, users, adapters, ..) = take closure
+    let mut index = take source_index
+    let mut bodies: List[Admitted] = []
     let mut roots: List[Root] = []
     let mut binding: Option[hirsel_mod.Binding] = None
     let mut serve = false
@@ -143,47 +147,50 @@ pkg fn from_closure(bundle: Bundle, take closure: Closure, t: Toolchain, mut d: 
         let id = member(main.target.identity)
         let path = view main.target.identity.definition
         if option.copied(map.get(addresses, id)) != Some(main.target.address) { return Error("export address mismatch") }
-        let def = defined(defs, path, id)?
+        let def = defined(index.defs, path, id)?
         if let admission.publication.Place(links) = view main.role {
             if serve { return Error("multiple Serve roots") }
             serve = true
             for link in links {
                 if option.copied(map.get(addresses, member(link.identity))) != Some(link.address) { return Error("placement address mismatch") }
             }
-            let main_annex = root_annex(bundle, bodies, def, mut d)?
+            let main_annex = root_annex(bundle, def, mut d)?
             let Some(parameters) = view main_annex.parameters else { return Error("missing launch parameters") }
-            let ops = place_operands(bodies[def.body])?
+            let ops = place_operands(load(raw, [], index, def.body)?)?
             let mut names: List[Bytes] = []
             for (name, key) in ops {
                 let Some(pin) = map.get(p.pins, key) else { return Error("missing descriptor for \(name)") }
                 list.push(mut names, clone(pin.identity))
             }
             let s = serving_recipe(d.root, main, names, parameters)?
-            let registration = defined(defs, ops[0].0, ops[0].1)?
-            let signature = admission.publication.function_signature(bodies[registration.body].raw, bodies[registration.body].module, registration.function, mut d) ?=> |f| cli.fault_text(f)
+            let registration = defined(index.defs, ops[0].0, ops[0].1)?
+            let reg = load(raw, [], index, registration.body)?
+            let signature = admission.publication.function_signature(reg.raw, reg.module, registration.function, mut d) ?=> |f| cli.fault_text(f)
             let factory = member(links[2].identity)
             let source = view links[2].identity.definition
-            let factory_def = defined(defs, source, factory)?
-            let factory_annex = root_annex(bundle, bodies, factory_def, mut d)?
+            let factory_def = defined(index.defs, source, factory)?
+            let factory_annex = root_annex(bundle, factory_def, mut d)?
             let Some(decl) = view factory_annex.export else { return Error("missing serving declaration") }
             p.binder = member(links[3].identity)
             let adapter = "\(source)%24pack_export"
-            p.server = rooted(named, adapter)?
+            p.server = rooted(index.named, adapter)?
             list.push(mut p.extra, (clone(links[3].identity.definition), p.binder))
             list.push(mut p.extra, (take adapter, p.server))
             list.push(mut roots, Root(definition: clone(ops[0].0), identity: member(links[0].identity), signature: signature,
                                       role: ACTIVATION, waits: false, descriptor: Some(clone(s.registration))))
             list.push(mut roots, Root(definition: clone(source), identity: factory, signature: decl.adapter,
                                       role: SERVING_FACTORY, waits: decl.waiting, descriptor: Some(clone(s.factory))))
-            let found = collect_bindings(bodies, mut d)?
+            let mut exports: List[Admitted] = []
+            for i in adapters { list.push(mut exports, load(raw, [], index, i)?) }
+            let found = collect_bindings(exports, mut d)?
             binding = Some(place_binding(take found, s))
-            add_locals(local_callables(bodies), p.pins, p.server, mut roots)?
-            let private = private_callers(bodies, id, factory)?
-            let check = preflight(bodies, defs, private.prepare)?
+            add_locals(local_callables(exports), p.pins, p.server, mut roots)?
+            let private = private_callers(index, users, id, factory)?
+            let check = preflight(raw, index, private.prepare)?
             p.check = Some(check)
             list.push(mut p.extra, ("prepare preflight", check))
             for role in [CLASS_INSTALL, PREPARE] {
-                private_bodies(mut bodies, private, role, mut p.pins, mut p.refused)?
+                private_bodies(raw, mut index, mut bodies, private, role, mut p.pins, mut p.refused)?
                 let entry = if role == CLASS_INSTALL { view s.install } else { view s.prepare }
                 list.push(mut roots, Root(definition: private_name(path, role), identity: entry.member, signature: entry.signature,
                                           role: role, waits: entry.waits, descriptor: None))
@@ -192,13 +199,13 @@ pkg fn from_closure(bundle: Bundle, take closure: Closure, t: Toolchain, mut d: 
             let program = if let admission.publication.Program = view main.role { true } else { false }
             if program && serve { return Error("multiple Serve roots") }
             serve = serve || program
-            let annex = root_annex(bundle, bodies, def, mut d)?
+            let annex = root_annex(bundle, def, mut d)?
             let waits = if let Some(decl) = view annex.export { decl.waiting } else { false }
             list.push(mut roots, Root(definition: clone(path), identity: id, signature: main.signature,
                                       role: if program { PROGRAM } else { CALLABLE }, waits: waits, descriptor: None))
         }
     }
-    let mut image = project_with(bodies, roots, t, take p)?
+    let mut image = project_with(raw, bodies, index, roots, t, take p)?
     hirsel_mod.finish_bindings(mut image, option.is_some(binding), take binding)?
     Ok(take image)
 }

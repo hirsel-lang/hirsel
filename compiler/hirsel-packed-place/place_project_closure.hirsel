@@ -7,10 +7,42 @@ type Bound {
     slots: List[admission.publication.Binding],
 }
 
+// Keep recipe coordinates and bindings across the projection. The decoded
+// instructions and layout tables are temporary for one body at a time.
+type Index {
+    defs: Map[Hash, Def],
+    named: Map[String, List[Hash]],
+    slots: List[List[admission.publication.Binding]],
+    values: Map[Hash, admission.publication.ValueObject],
+    debit: Option[Debit],
+}
+
+fn empty_index() -> Index {
+    Index(defs: map.new(), named: map.new(), slots: [], values: map.new(), debit: None)
+}
+
 pkg type Closure {
-    bodies: List[Admitted],
+    index: Index,
     addresses: Map[Hash, Hash],
     builtins: Map[String, u32],
+    descriptors: List[(String, Hash, Bytes)],
+    users: Map[Hash, List[Hash]],
+    adapters: List[u64],
+}
+
+// The original decode checked the body hash and charged the recipe's edges.
+// Re-reading an immutable input has its own temporary debit, with the same
+// ceilings. Explicit roots and specialized startup bodies are already resident.
+fn load(raw: List[Bytes], bodies: List[Admitted], index: Index, i: u64) -> Result[Admitted, String] {
+    if i >= list.len(raw) { return Ok(clone(bodies[i-list.len(raw)])) }
+    let Some(base) = view index.debit else { return Error("missing recipe debit") }
+    let mut d = clone(base)
+    let data = view raw[i]
+    let mut body = admission.publication.decode_body(data, mut d) ?=> |f| cli.fault_text(f)
+    describe_packed.bind_constants(mut body, index.slots[i], index.values) ?=> |f| cli.fault_text(f)
+    let placements = admission.publication.type_placements(data, body.module, mut d) ?=> |f| cli.fault_text(f)
+    let admission.publication.DecodedBody(module: take m, ..) = take body
+    Ok(Admitted(raw: clone(data), module: take m, placements: take placements))
 }
 
 fn insert_binding(mut bindings: Map[Hash, Bound], group: Hash, ordinal: u32,
@@ -45,7 +77,9 @@ pkg fn bind_closure(c: Bundle, raw: List[Bytes], len: u64, mut d: Debit) -> Resu
         let claim = v.claim
         map.insert(mut values, claim, take v)
     }
-    let mut result = Closure(bodies: [], addresses: map.new(), builtins: map.new())
+    let mut result = Closure(index: empty_index(), addresses: map.new(), builtins: map.new(),
+                             descriptors: [], users: map.new(), adapters: [])
+    result.index.debit = Some(clone(d))
     for i in 0u64 .. list.len(raw) {
         let pair = view r.bodies[i]
         let hash = pair.body.hash
@@ -58,6 +92,7 @@ pkg fn bind_closure(c: Bundle, raw: List[Bytes], len: u64, mut d: Debit) -> Resu
             let _ = admission.publication.member(c, 1, pair.annex)?
         }
         let Some(binding) = map.get(bindings, hash) else { return Error(admission.publication.Missing(admission.publication.digest_key(hash))) }
+        let held = d.decoded
         let mut body = admission.publication.decode_body(data, mut d)?
         describe_packed.bind_constants(mut body, binding.slots, values)?
         let id = admission.publication.function_identity(data, body.module, 0)?
@@ -72,8 +107,22 @@ pkg fn bind_closure(c: Bundle, raw: List[Bytes], len: u64, mut d: Debit) -> Resu
         }
         let placements = admission.publication.type_placements(data, body.module, mut d)?
         let admission.publication.DecodedBody(module: take m, ..) = take body
-        list.push(mut result.bodies, Admitted(raw: clone(data), module: take m, placements: take placements))
+        let a = Admitted(raw: clone(data), module: take m, placements: take placements)
+        define(a.module, i, mut result.index) ?=> |why| admission.publication.Binding(take why)
+        callers(a, mut result.users) ?=> |why| admission.publication.Binding(take why)
+        descriptors(a, mut result.descriptors) ?=> |why| admission.publication.Binding(take why)
+        for f in a.module.functions {
+            if f.flags & PACK_EXPORT_FLAG != 0 && option.is_some(f.body) {
+                list.push(mut result.adapters, i)
+                break
+            }
+        }
+        list.push(mut result.index.slots, clone(binding.slots))
+        // Only the decoded table storage dies here. Member and edge charges
+        // continue accumulating over the complete recipe.
+        d.decoded = held
     }
+    result.index.values = take values
     Ok(take result)
 }
 
@@ -131,33 +180,37 @@ fn builtin_revision(id: admission.publication.Identity, version: u32) -> Hash {
     code_revision(parts("hirsel.code-builtin.v1", [take data]))
 }
 
-pkg fn descriptor_pins(c: Closure) -> Result[Map[Hash, Pinned], String] {
-    let (defs, _) = definitions(c.bodies)?
-    let mut pins: Map[Hash, Pinned] = map.new()
-    for a in c.bodies {
-        for function in a.module.functions {
-            let Some(b) = view function.body else { continue }
-            for inst in b.instructions {
-                if inst.opcode != 3 { continue }
-                let refs = view inst.operands.refs
-                let (name, key) = instance(a.module, int.widen(refs[1].id))?
-                let item = view a.module.statics[int.widen(refs[2].id)]
-                if a.raw[item.row.start] != 0 { return Error("nonliteral descriptor identity") }
-                let (_, identity) = core_direct.materialize(a.raw, a.module.tables.shapes, a.placements, item)?
-                if let Some(old) = map.get(pins, key) {
-                    if old.identity != identity { return Error("conflicting descriptor for \(name)") }
-                    continue
-                }
-                let def = defined(defs, name, key)?
-                let source = revision_source(c.bodies[def.body], def.function)?
-                let revision = if let Some(address) = map.get(c.addresses, member(source)) {
-                    code_revision(address)
-                } else if let Some(version) = map.get(c.builtins, source.definition) {
-                    builtin_revision(source, version)
-                } else { return Error("unbound revision \(source.definition) for \(name)") }
-                map.insert(mut pins, key, Pinned(identity: take identity, revision: revision))
-            }
+fn descriptors(a: Admitted, mut out: List[(String, Hash, Bytes)]) -> Result[(), String] {
+    for function in a.module.functions {
+        let Some(b) = view function.body else { continue }
+        for inst in b.instructions {
+            if inst.opcode != 3 { continue }
+            let refs = view inst.operands.refs
+            let (name, key) = instance(a.module, int.widen(refs[1].id))?
+            let item = view a.module.statics[int.widen(refs[2].id)]
+            if a.raw[item.row.start] != 0 { return Error("nonliteral descriptor identity") }
+            let (_, identity) = core_direct.materialize(a.raw, a.module.tables.shapes, a.placements, item)?
+            list.push(mut out, (take name, key, take identity))
         }
+    }
+    Ok(())
+}
+
+pkg fn descriptor_pins(raw: List[Bytes], c: Closure) -> Result[Map[Hash, Pinned], String] {
+    let mut pins: Map[Hash, Pinned] = map.new()
+    for (name, key, identity) in c.descriptors {
+        if let Some(old) = map.get(pins, key) {
+            if old.identity != identity { return Error("conflicting descriptor for \(name)") }
+            continue
+        }
+        let def = defined(c.index.defs, name, key)?
+        let source = revision_source(load(raw, [], c.index, def.body)?, def.function)?
+        let revision = if let Some(address) = map.get(c.addresses, member(source)) {
+            code_revision(address)
+        } else if let Some(version) = map.get(c.builtins, source.definition) {
+            builtin_revision(source, version)
+        } else { return Error("unbound revision \(source.definition) for \(name)") }
+        map.insert(mut pins, key, Pinned(identity: clone(identity), revision: revision))
     }
     Ok(take pins)
 }

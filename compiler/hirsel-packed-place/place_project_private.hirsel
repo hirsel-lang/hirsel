@@ -6,6 +6,7 @@ type Private {
     prepare: Hash,
     factory: Hash,
     changed: Map[Hash, bool],
+    sources: List[u64],
 }
 
 fn private_name(path: String, role: u32) -> String {
@@ -18,44 +19,52 @@ fn private_name(path: String, role: u32) -> String {
     take name
 }
 
-fn private_callers(bodies: List[Admitted], main: Hash, factory: Hash) -> Result[Private, String] {
-    let (_, named) = definitions(bodies)?
-    let install = rooted(named, INSTALL_TEST)?
-    let prepare = rooted(named, PREPARE_TEST)?
-    let mut users: Map[Hash, List[Hash]] = map.new()
-    for a in bodies {
-        let m = view a.module
-        for f in 0u64 .. list.len(m.functions) {
-            let Some(b) = view m.functions[f].body else { continue }
-            let (_, caller) = instance(m, f)?
-            for inst in b.instructions {
-                let refs = view inst.operands.refs
-                let target = if inst.opcode == 2 || inst.opcode == 3 { refs[1].id }
-                else if inst.opcode == 17 {
-                    let c = view b.calls[int.widen(refs[0].id)]
-                    if a.raw[c.row.start] != 0 { continue }
-                    c.row.refs[0].id
-                } else { continue }
-                let (_, id) = instance(m, int.widen(target))?
-                let mut callers = if let Some(take rows) = map.remove(mut users, id) { take rows } else { [] }
-                list.push(mut callers, caller)
-                map.insert(mut users, id, take callers)
-            }
+fn callers(a: Admitted, mut users: Map[Hash, List[Hash]]) -> Result[(), String] {
+    let m = view a.module
+    for f in 0u64 .. list.len(m.functions) {
+        let Some(b) = view m.functions[f].body else { continue }
+        let (_, caller) = instance(m, f)?
+        for inst in b.instructions {
+            let refs = view inst.operands.refs
+            let target = if inst.opcode == 2 || inst.opcode == 3 { refs[1].id }
+            else if inst.opcode == 17 {
+                let c = view b.calls[int.widen(refs[0].id)]
+                if a.raw[c.row.start] != 0 { continue }
+                c.row.refs[0].id
+            } else { continue }
+            let (_, id) = instance(m, int.widen(target))?
+            let mut callers = if let Some(take rows) = map.remove(mut users, id) { take rows } else { [] }
+            list.push(mut callers, caller)
+            map.insert(mut users, id, take callers)
         }
     }
+    Ok(())
+}
+
+fn private_callers(index: Index, users: Map[Hash, List[Hash]], main: Hash, factory: Hash) -> Result[Private, String] {
+    let install = rooted(index.named, INSTALL_TEST)?
+    let prepare = rooted(index.named, PREPARE_TEST)?
+    let mut sources: List[u64] = []
+    let mut seen: Map[u64, bool] = map.new()
     let mut changed: Map[Hash, bool] = map.new()
     let mut pending: List[Hash] = [main, factory, install, prepare]
     while let Some(k) = list.pop(mut pending) {
         if option.is_some(map.get(changed, k)) { continue }
         map.insert(mut changed, k, true)
+        let d = defined(index.defs, "private caller", k)?
+        if option.is_none(map.get(seen, d.body)) {
+            map.insert(mut seen, d.body, true)
+            list.push(mut sources, d.body)
+        }
         if let Some(rows) = map.get(users, k) { list.append(mut pending, rows) }
     }
-    Ok(Private(install: install, prepare: prepare, factory: factory, changed: take changed))
+    list.sort_ordered(mut sources)
+    Ok(Private(sources: take sources, install: install, prepare: prepare, factory: factory, changed: take changed))
 }
 
-fn preflight(bodies: List[Admitted], defs: Map[Hash, Def], prepare: Hash) -> Result[Hash, String] {
-    let predicate = defined(defs, PREPARE_TEST, prepare)?
-    let a = view bodies[predicate.body]
+fn preflight(raw: List[Bytes], index: Index, prepare: Hash) -> Result[Hash, String] {
+    let predicate = defined(index.defs, PREPARE_TEST, prepare)?
+    let a = load(raw, [], index, predicate.body)?
     let m = view a.module
     let Some(b) = view m.functions[predicate.function].body else { return Error("missing Prepare predicate") }
     if list.len(b.calls) != 1 { return Error("ambiguous Prepare selector") }
@@ -75,8 +84,9 @@ fn preflight(bodies: List[Admitted], defs: Map[Hash, Def], prepare: Hash) -> Res
             return Error("invalid Runner Prepare preflight")
         }
         let id = member(source)
-        let d = defined(defs, source.definition, id)?
-        let target = view bodies[d.body].module
+        let d = defined(index.defs, source.definition, id)?
+        let loaded = load(raw, [], index, d.body)?
+        let target = view loaded.module
         let sig = view target.tables.signatures[int.widen(target.functions[d.function].signature)]
         if !list.is_empty(sig.params) || sig.never || option.is_none(sig.dest) || !list.is_empty(sig.returns) {
             return Error("invalid Prepare preflight signature")
@@ -178,21 +188,15 @@ fn selected_body(mut b: admission.publication.LocalBody, raw: Bytes, ids: List[H
     Ok(())
 }
 
-fn private_bodies(mut bodies: List[Admitted], private: Private, role: u32, mut pins: Map[Hash, Pinned],
+fn private_bodies(raw: List[Bytes], mut index: Index, mut bodies: List[Admitted], private: Private, role: u32, mut pins: Map[Hash, Pinned],
                   mut refused: Map[Hash, Bytes]) -> Result[(), String] {
-    let n = list.len(bodies)
-    for i in 0u64 .. n {
+    for i in private.sources {
+        let mut a = load(raw, [], index, i)?
         let mut ids: List[Hash] = []
-        let mut needed = false
-        for f in 0u64 .. list.len(bodies[i].module.functions) {
-            let (_, id) = instance(bodies[i].module, f)?
+        for f in 0u64 .. list.len(a.module.functions) {
+            let (_, id) = instance(a.module, f)?
             list.push(mut ids, id)
-            if option.is_some(bodies[i].module.functions[f].body) && option.is_some(map.get(private.changed, id)) {
-                needed = true
-            }
         }
-        if !needed { continue }
-        let mut a = clone(bodies[i])
         let zero = list.len(a.raw)
         list.put_word_le(mut a.raw, 0u64)
         list.put_word_le(mut a.raw, 1u64)
@@ -200,7 +204,7 @@ fn private_bodies(mut bodies: List[Admitted], private: Private, role: u32, mut p
             let key = ids[f]
             if option.is_none(map.get(private.changed, key)) { continue }
             let at: u64 = int.widen(a.module.functions[f].instance)
-            let mut id = admission.publication.function_identity(bodies[i].raw, bodies[i].module, f) ?=> |_| "private identity"
+            let mut id = admission.publication.function_identity(raw[i], a.module, f) ?=> |_| "private identity"
             id.definition = private_name(id.definition, role)
             let renamed = member(id)
             a.module.tables.instances[at].identity = Some(take id)
@@ -217,6 +221,7 @@ fn private_bodies(mut bodies: List[Admitted], private: Private, role: u32, mut p
                 a.module.functions[f].body = Some(take local)
             }
         }
+        define(a.module, list.len(raw)+list.len(bodies), mut index)?
         list.push(mut bodies, take a)
     }
     Ok(())
