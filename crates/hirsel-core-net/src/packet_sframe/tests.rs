@@ -18,7 +18,7 @@ fn ratchet_overwrites_a_long_base_key_in_place() {
     let mut schedule = Sframe::<()>::import(SframeDirection::Receive, Some(&base)).unwrap();
     let retired = schedule.advance(1);
     assert!(retired.is_empty());
-    let slot = schedule.base_slot().unwrap();
+    let slot = &*schedule.base.as_ref().unwrap().bytes;
     assert_eq!(
         slot[..32],
         hex("960090c2835894f71950d616161898b8a692ab90df271dad97602c3d6b1d036a")[..]

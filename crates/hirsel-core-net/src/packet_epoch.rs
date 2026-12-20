@@ -1,6 +1,5 @@
 //! Packet key ownership for one epoch. Issued resources keep their own keys.
 use crate::{
-    ImportUse,
     packet_cipher::HeaderMask,
     packet_nonce::{Base, NonceFormat, ReceiverNonce, SenderCounter},
     packet_protection::{Algorithm, Key},
@@ -132,43 +131,6 @@ pub fn tls13_labels(format: NonceFormat) -> Option<Tls13Labels> {
 }
 
 impl<C> Epoch<C> {
-    pub fn import_traffic(
-        format: NonceFormat,
-        algorithm: AeadAlg,
-        authority: ImportUse,
-        secret: &[u8],
-    ) -> Result<Self, ImportError> {
-        Self::traffic_import(format, algorithm, authority, Some(secret))
-    }
-
-    pub fn opaque_traffic_import(
-        format: NonceFormat,
-        algorithm: AeadAlg,
-        authority: ImportUse,
-    ) -> Result<Self, ImportError> {
-        Self::traffic_import(format, algorithm, authority, None)
-    }
-
-    fn traffic_import(
-        format: NonceFormat,
-        algorithm: AeadAlg,
-        authority: ImportUse,
-        secret: Option<&[u8]>,
-    ) -> Result<Self, ImportError> {
-        let send = match authority {
-            ImportUse::TrafficSend => true,
-            ImportUse::TrafficReceive => false,
-            _ => return Err(ImportError::Denied),
-        };
-        let labels = tls13_labels(format).ok_or(ImportError::Invalid)?;
-        let keys = secret
-            .map(|secret| {
-                Tls13PacketKeys::import(labels, algorithm, secret).ok_or(ImportError::Invalid)
-            })
-            .transpose()?;
-        Ok(Self::directional(format, algorithm, send, keys))
-    }
-
     pub(super) fn directional(
         format: NonceFormat,
         algorithm: AeadAlg,

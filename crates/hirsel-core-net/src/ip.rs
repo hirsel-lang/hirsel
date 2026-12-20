@@ -47,30 +47,6 @@ impl From<Ip> for IpAddr {
     }
 }
 
-impl Ip {
-    pub const SIZE: usize = size_of::<Self>();
-
-    /// Initialized bytes at the same offsets as the native element.
-    pub fn layout_bytes(self) -> [u8; Self::SIZE] {
-        let mut bytes = [0; Self::SIZE];
-        bytes[0] = self.tag;
-        let start = std::mem::offset_of!(Self, payload);
-        match IpAddr::from(self) {
-            IpAddr::V4(address) => bytes[start..start + 4].copy_from_slice(&address.octets()),
-            IpAddr::V6(address) => {
-                for (word, slot) in address
-                    .segments()
-                    .into_iter()
-                    .zip(bytes[start..].chunks_exact_mut(2))
-                {
-                    slot.copy_from_slice(&word.to_le_bytes());
-                }
-            }
-        }
-        bytes
-    }
-}
-
 /// The byte length of one resolved address record: a family byte (0 for V4,
 /// 1 for V6) and 16 octets, a V4 address in the last four after twelve zeros.
 /// A resolve's tape delivery and a served Net's staged `Resolve` bytes are

@@ -149,11 +149,6 @@ impl<C> Sframe<C> {
         })
     }
 
-    /// Whether `bytes` is a base key length an import takes.
-    pub fn valid_length(bytes: &[u8]) -> bool {
-        (MIN_BASE..=MAX_BASE).contains(&bytes.len())
-    }
-
     pub fn direction(&self) -> SframeDirection {
         self.direction
     }
@@ -258,11 +253,6 @@ impl<C> Sframe<C> {
 
     pub(crate) fn into_ledger(self) -> impl Iterator<Item = C> {
         self.ledger.into_values()
-    }
-
-    /// The base key slot, for erasure checks (TLS-8 PC11).
-    pub fn base_slot(&self) -> Option<&[u8; MAX_BASE]> {
-        self.base.as_ref().map(|base| &*base.bytes)
     }
 }
 

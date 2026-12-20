@@ -597,18 +597,8 @@ mod tests {
         ));
         let sig = sign(SignAlg::P256, &pkcs8, b"hirsel", SigningRandom::Host, None).unwrap();
         assert_eq!(sig.len(), 64);
-        assert!(crate::verify_signature(
-            crate::SignatureAlgorithm::P256Fixed,
-            &public,
-            b"hirsel",
-            &sig
-        ));
-        assert!(!crate::verify_signature(
-            crate::SignatureAlgorithm::P256Fixed,
-            &public,
-            b"hirsel!",
-            &sig
-        ));
+        assert!(crate::verify_p256_fixed(&public, b"hirsel", &sig));
+        assert!(!crate::verify_p256_fixed(&public, b"hirsel!", &sig));
         assert_eq!(
             sign(SignAlg::Ed25519, &pkcs8, b"", SigningRandom::Host, None),
             Err(KeyFailure::Invalid)
@@ -643,42 +633,19 @@ mod tests {
                 sign_tls_server_verify(SignAlg::Ed25519, &ed_pkcs8, hash, SigningRandom::Host)
                     .unwrap();
             assert_eq!(ed_sig.len(), 64);
-            assert!(crate::verify_signature(
-                crate::SignatureAlgorithm::Ed25519,
-                &ed_pub,
-                &expected,
-                &ed_sig
-            ));
-            assert!(!crate::verify_signature(
-                crate::SignatureAlgorithm::Ed25519,
-                &ed_pub,
-                hash,
-                &ed_sig
-            ));
+            assert!(crate::verify_ed25519(&ed_pub, &expected, &ed_sig));
+            assert!(!crate::verify_ed25519(&ed_pub, hash, &ed_sig));
 
             let p256_sig =
                 sign_tls_server_verify(SignAlg::P256, &p256_pkcs8, hash, SigningRandom::Virtual)
                     .unwrap();
             assert_eq!(p256_sig.len(), 64);
-            assert!(crate::verify_signature(
-                crate::SignatureAlgorithm::P256Fixed,
-                &p256_pub,
-                &expected,
-                &p256_sig
-            ));
+            assert!(crate::verify_p256_fixed(&p256_pub, &expected, &p256_sig));
             let der = p256_fixed_to_der(p256_sig.as_slice().try_into().unwrap());
-            assert!(crate::verify_signature(
-                crate::SignatureAlgorithm::P256Der,
-                &p256_pub,
-                &expected,
-                &der
-            ));
-            assert!(!crate::verify_signature(
-                crate::SignatureAlgorithm::P256Fixed,
-                &p256_pub,
-                hash,
-                &p256_sig
-            ));
+            signature::UnparsedPublicKey::new(&signature::ECDSA_P256_SHA256_ASN1, &p256_pub)
+                .verify(&expected, &der)
+                .unwrap();
+            assert!(!crate::verify_p256_fixed(&p256_pub, hash, &p256_sig));
         }
         for bad_len in [0usize, 31, 33, 47, 49, 64] {
             let bad = vec![0u8; bad_len];

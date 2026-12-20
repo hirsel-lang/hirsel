@@ -368,18 +368,24 @@ fn dtls13_seq_beyond_48_bits() {
     use crate::{
         ImportUse,
         packet_cipher::{PacketCipher, TAG_LEN},
-        packet_epoch::{Epoch, IssueError},
+        packet_epoch::IssueError,
         packet_nonce::{CounterError, NonceFormat},
+        packet_schedule::{ImportProfile, Space},
         secret_aead::AeadAlg,
     };
 
     let algorithm = AeadAlg::Aes128Gcm;
     let format = NonceFormat::Dtls13;
     let secret: [u8; 32] = std::array::from_fn(|i| i as u8);
-    let mut send =
-        Epoch::<()>::import_traffic(format, algorithm, ImportUse::TrafficSend, &secret).unwrap();
-    let mut receive =
-        Epoch::<()>::import_traffic(format, algorithm, ImportUse::TrafficReceive, &secret).unwrap();
+    let profile = ImportProfile::Traffic(format, algorithm);
+    let mut sender = profile
+        .import::<()>(ImportUse::TrafficSend, Some(&secret))
+        .unwrap();
+    let mut receiver = profile
+        .import::<()>(ImportUse::TrafficReceive, Some(&secret))
+        .unwrap();
+    let send = sender.epoch(Space::Application).unwrap();
+    let receive = receiver.epoch(Space::Application).unwrap();
     assert_eq!(
         send.opener(|_| panic!("send policy authorizes no opener"))
             .err(),

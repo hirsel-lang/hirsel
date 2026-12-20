@@ -237,14 +237,6 @@ pub fn bound_cred_grants(
     })
 }
 
-/// Bound loader pool names across `parameters`, in Loader parameter order.
-pub fn bound_loader_pools(parameters: &[LaunchParameter]) -> impl Iterator<Item = &str> {
-    parameters.iter().filter_map(|param| match &param.binding {
-        LaunchBinding::Loader(Some(pool)) => Some(pool.as_str()),
-        _ => None,
-    })
-}
-
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct LaunchPlan {
     /// The entry's parameters in declaration order, each carrying its resolved binding.
@@ -327,11 +319,6 @@ impl LaunchPlan {
     /// Cred grant rows in Cred parameter order (`None` = unbound).
     pub fn cred_grants(&self) -> impl Iterator<Item = Option<&CredGrant>> {
         bound_cred_grants(&self.parameters)
-    }
-
-    /// Bound loader pool names in Loader parameter order.
-    pub fn loader_pools(&self) -> impl Iterator<Item = &str> {
-        bound_loader_pools(&self.parameters)
     }
 }
 

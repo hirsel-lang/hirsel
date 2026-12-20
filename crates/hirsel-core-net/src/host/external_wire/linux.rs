@@ -388,13 +388,3 @@ pub struct Assignment {
     pub held: Option<Digest>,
     pub sessions: Vec<Option<Vec<u8>>>,
 }
-
-impl Plan {
-    pub fn session_context(self, index: u32) -> Vec<u8> {
-        let mut bytes = b"HBC1/session".to_vec();
-        bytes.extend(self.transfer);
-        bytes.extend(self.manifest_id);
-        bytes.extend(index.to_le_bytes());
-        bytes
-    }
-}

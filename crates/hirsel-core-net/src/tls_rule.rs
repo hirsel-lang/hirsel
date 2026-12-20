@@ -12,10 +12,6 @@ pub enum TlsTrust {
 }
 
 impl TlsTrust {
-    pub fn parse(trust: &str) -> Option<Self> {
-        Self::parse_checked(trust).ok()
-    }
-
     pub fn parse_checked(trust: &str) -> Result<Self, String> {
         if trust == "System" {
             return Ok(Self::System);
@@ -79,10 +75,6 @@ impl TlsRule {
 
     /// A `TlsClient` rule (TLS-9): which clients `accept_verified` may
     /// verify. Its trust is always a pinned bundle; `System` is refused.
-    pub fn parse_client(text: &str) -> Option<Self> {
-        Self::parse_client_checked(text).ok()
-    }
-
     pub fn parse_client_checked(text: &str) -> Result<Self, String> {
         let rule = Self::parse_kind_checked(text, "TlsClient")?;
         if !matches!(rule.trust, TlsTrust::Roots(_)) {

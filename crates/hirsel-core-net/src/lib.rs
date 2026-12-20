@@ -430,15 +430,12 @@ mod launch_plan;
 pub use grant::{GrantRule, NetGrant, RuleView, UnixDirection, UnixRule, valid_relative_path};
 pub use launch_plan::{
     LaunchBinding, LaunchParameter, LaunchPlan, MaskedGrant, bound_cred_grants, bound_directories,
-    bound_loader_pools, bound_secret_grants, derived_grant_mask, launch_rule_rows,
+    bound_secret_grants, derived_grant_mask, launch_rule_rows,
 };
 pub mod mldsa65;
 pub use mldsa65::verify_mldsa65;
 mod signature;
-pub use signature::{
-    SignatureAlgorithm, verify_ed25519, verify_p256_asn1, verify_p256_fixed, verify_p384_asn1,
-    verify_p384_fixed, verify_rsa_pkcs1_sha256, verify_rsa_pss_sha256, verify_signature,
-};
+pub use signature::{verify_ed25519, verify_p256_fixed};
 mod split_mix;
 pub use split_mix::SplitMix64;
 pub mod argon2id;
