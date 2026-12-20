@@ -112,3 +112,120 @@ fn spelling(m: source.syntax.Module, a: source.syntax.TypeId) -> String {
         _ => string.new(),
     }
 }
+
+// PROG-6 limits the expanded type, even if its compact representation
+// shares every repeated subtree. A resource refusal has no language rule.
+const TYPE_NODES: u64 = 65536
+const TYPE_DEPTH: u64 = 256
+const LAYOUT_BYTES: u64 = 3932160
+
+fn resource_limit(m: source.syntax.Module, at: u32, message: String) -> Refusal {
+    refuse(m, at, "resource \(message)")
+}
+
+fn expansion_limit(m: source.syntax.Module, at: u32) -> Refusal {
+    resource_limit(m, at, "type expansion exceeds \(TYPE_NODES) nodes or \(TYPE_DEPTH) levels")
+}
+
+type Expansion: plain { nodes: u64, depth: u64 }
+
+fn resolve_type(m: source.syntax.Module, mut c: Ctx, unit: u32, id: source.syntax.TypeId) -> Result[u32, Refusal] {
+    let t = resolve_unbounded(m, mut c, unit, id)?
+    if int.widen(t) >= types.FIRST_COMPOSITE && exceeds_expansion(mut c, t) {
+        return Error(expansion_limit(m, type_token(m, id)))
+    }
+    Ok(t)
+}
+
+// The type interner inserts children before parents. Count each occurrence
+// but compute each row once. A tuple tail is a sibling list, not a nesting.
+fn exceeds_expansion(mut c: Ctx, t: u32) -> bool {
+    let at: u64 = int.widen(t)
+    while list.len(c.expansion) <= at {
+        let i = list.len(c.expansion)
+        let cost = expansion_of(c.tys[i], c.expansion)
+        list.push(mut c.expansion, cost)
+    }
+    c.expansion[at].nodes > TYPE_NODES || c.expansion[at].depth > TYPE_DEPTH
+}
+
+fn expansion_of(row: types.TypeRow, costs: List[Expansion]) -> Expansion {
+    let (a, b, tail) = match row {
+        types.TupleOf(head: x, rest: y) => (x, y, true),
+        types.MapOf(k: x, v: y) | types.ResultOf(ok: x, err: y) => (x, y, false),
+        types.CallableOf(result: x, params: y, ..) => (x, y, true),
+        types.Applied(args: x, ..) => (types.NO_TYPE, x, true),
+        types.ListOf(x) | types.DequeOf(x) | types.ColumnsOf(x) | types.OptionOf(x)
+            | types.BoxOf(x) | types.ArcOf(x) | types.RcOf(x) | types.CellOf(x)
+            | types.SharedOf(x) | types.SenderOf(x) | types.ReceiverOf(x) | types.CallOf(x)
+            | types.SecretOf(x) | types.ServedOf(x) | types.StaticFnOf(x) | types.CodeOf(x)
+            | types.ViewParamOf(x) | types.ClientOf(x) | types.InboxOf(x) | types.TaskOf(x)
+            | types.LatestOf(x) | types.PublisherOf(x) | types.ReaderOf(x)
+            | types.OptionViewOf(payload: x, ..) | types.InlineOf(element: x, ..)
+            | types.Stream(item: x, ..) | types.SimdOf(lane: x, ..) => (x, types.NO_TYPE, false),
+        _ => (types.NO_TYPE, types.NO_TYPE, false),
+    }
+    let mut nodes = 1u64
+    let mut depth = 1u64
+    if a != types.NO_TYPE {
+        let first = costs[int.widen(a)]
+        nodes += first.nodes
+        depth += first.depth
+    }
+    if b != types.NO_TYPE {
+        let other = costs[int.widen(b)]
+        nodes += other.nodes
+        if tail { nodes -= 1 }
+        let d = if tail { other.depth } else { other.depth + 1 }
+        if d > depth { depth = d }
+    }
+    // A row can be built speculatively before its surrounding expression
+    // receives a type. Saturate to keep even an unobserved chain bounded.
+    Expansion(nodes: if nodes > TYPE_NODES { TYPE_NODES + 1 } else { nodes }, depth: depth)
+}
+
+// Validate the by-value graph before any unbounded word count or field
+// walk. Indirect storage ends a path. Repeated fields add their full layout
+// but share its computation. The visiting mark distinguishes a cycle from
+// an acyclic declaration that merely exceeds an implementation limit.
+fn layout_words(
+    m: source.syntax.Module, c: Ctx, t: u32, at: u32, depth: u64,
+    mut layouts: Map[u32, u64],
+) -> Result[u64, Refusal] {
+    if depth > TYPE_DEPTH { return Error(expansion_limit(m, at)) }
+    if int.widen(t) < types.FIRST_COMPOSITE { return Ok(types.words(m, c.tys, c.field_ty, t)) }
+    if let Some(n) = map.get(layouts, t) {
+        if n == 0xffffffffffffffff { return Error(refuse(m, at, "type contains itself")) }
+        return Ok(n)
+    }
+    map.insert(mut layouts, t, 0xffffffffffffffffu64)
+    let limit = LAYOUT_BYTES / 8
+    let size = match c.tys[int.widen(t)] {
+        types.InlineOf(element: e, count: n) => {
+            let item = layout_words(m, c, e, at, depth + 1, mut layouts)?
+            if item > 0 && n > limit / item { limit + 1 } else { item * n }
+        }
+        types.RecordOf(_) | types.TupleOf(..) | types.SumOf(_) | types.OptionOf(_)
+            | types.OptionViewOf(..) | types.ResultOf(..) => {
+            let product = types.is_product(c.tys, t)
+            let count = if product { 1u32 } else { types.tags(m, c.tys, t) }
+            let mut most = 0u64
+            for k in 0u32 .. count {
+                let mut words = if product { 0u64 } else { 1u64 }
+                for item in types.payload(m, c.tys, c.field_ty, t, k) {
+                    words += layout_words(m, c, item, at, depth + 1, mut layouts)?
+                }
+                if words > most { most = words }
+            }
+            if let types.RecordOf(r) = c.tys[int.widen(t)] && m.records[int.widen(r)].is_resource {
+                1u64
+            } else { most }
+        }
+        _ => types.words(m, c.tys, c.field_ty, t),
+    }
+    if size > limit {
+        return Error(resource_limit(m, at, "type layout exceeds \(LAYOUT_BYTES) bytes"))
+    }
+    map.insert(mut layouts, t, size)
+    Ok(size)
+}
