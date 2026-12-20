@@ -1,12 +1,24 @@
 // A checked shape keeps the source labels, even when the target puts
 // the fields in a different order. Indices below refer to writer rows.
-type DataField =
+type DataItem: plain =
     ViewField(u32)
     | ArrayField(u8, u64)
-    | SequenceField(u8)
     | ScalarField(u8)
     | InlineField(u32)
     | HandleField(u8)
+
+// Lists nest directly in a field. Other composites, including maps,
+// are referenced by row, so a sequence depth and one leaf suffice.
+type DataEdge: plain {
+    lists: u64,
+    item: DataItem
+}
+
+type DataField: plain = Edge(DataEdge) | MapField(DataEdge, DataEdge)
+
+fn single(item: DataItem) -> DataField {
+    Edge(DataEdge(lists: 0, item: item))
+}
 
 type DataCase {
     name: String,
@@ -19,62 +31,110 @@ type DataShape {
     variant: bool,
     word: Option[u8],
     empty: bool,
-    held: Option[DataField],
+    held: bool,
 }
 
-fn sequence_shape(take name: String, k: u8) -> DataShape {
+fn checked_edge(c: check.Checked, ids: Indices, ty: u32) -> Option[DataEdge] {
+    let mut t = ty
+    let mut lists = 0u64
+    while let types.ListOf(item) = c.tys[int.widen(t)] {
+        lists += 1
+        t = item
+    }
+    let item = if t == types.CAUSES {
+        HandleField(5)
+    } else if t == types.STRING {
+        lists += 1
+        ScalarField(6)
+    } else if let Some((element, n)) = types.inline_parts(c.tys, t) {
+        let Ok(k) = tag(element) else {
+            return None
+        }
+        ArrayField(k, n)
+    } else {
+        match tag(t) {
+            Ok(s) => ScalarField(s),
+            Error(_) => InlineField(inline_layout(c, ids, t)?.row),
+        }
+    }
+    Some(DataEdge(lists: lists, item: item))
+}
+
+fn sequence_shape(take name: String, field: DataField, take label: String) -> DataShape {
     DataShape(
         name: take name,
-        cases: [DataCase(name: "", fields: [("", SequenceField(k))])],
+        cases: [DataCase(name: "", fields: [(take label, field)])],
         variant: false,
         word: None,
         empty: false,
-        held: None,
+        held: true,
     )
 }
 
 fn data_sources(m: source.syntax.Module, c: check.Checked, ids: Indices) -> Map[u32, DataShape] {
     let mut shapes: Map[u32, DataShape] = map.new()
-    let storage = DataShape(
-        name: "Inline[u64,16]",
-        cases: [DataCase(name: "", fields: [("0", ArrayField(9, 16))])],
-        variant: false,
-        word: None,
-        empty: false,
-        held: Some(ArrayField(9, 16)),
-    )
+    let storage = sequence_shape("Inline[u64,16]", single(ArrayField(9, 16)), "0")
     map.insert(mut shapes, FRAME_BYTES_ROW, take storage)
-    map.insert(mut shapes, 0u32, sequence_shape("core@1/core/List[u8]", 6))
+    map.insert(
+        mut shapes,
+        0u32,
+        sequence_shape(
+            "core@1/core/List[u8]",
+            Edge(DataEdge(lists: 1, item: ScalarField(6))),
+            "items",
+        ),
+    )
     if ids.text != check.NONE {
-        map.insert(mut shapes, ids.text, sequence_shape("core@1/core/String", 6))
+        map.insert(
+            mut shapes,
+            ids.text,
+            sequence_shape(
+                "core@1/core/String",
+                Edge(DataEdge(lists: 1, item: ScalarField(6))),
+                "bytes",
+            ),
+        )
     }
     for i in 0u64 .. list.len(c.tys) {
         let t: u32 = int.narrow(i)
         let Some(layout) = map.get(ids.fixed, t) else {
             continue
         }
-        if let Some((item, n)) = types.inline_parts(c.tys, t) {
-            if let Ok(k) = tag(item) {
-                if let Some(take name) = check.normal_type(m, c, t) {
-                    let shape = DataShape(
-                        name: take name,
-                        cases: [DataCase(name: "", fields: [("0", ArrayField(k, n))])],
-                        variant: false,
-                        word: None,
-                        empty: false,
-                        held: Some(ArrayField(k, n)),
-                    )
-                    map.insert(mut shapes, layout.row, take shape)
-                }
+        if let types.InlineOf(..) | types.ListOf(_) = c.tys[i] {
+            let Some(edge) = checked_edge(c, ids, t) else {
+                continue
             }
+            let Some(take name) = check.normal_type(m, c, t) else {
+                continue
+            }
+            let label = if edge.lists == 0 {
+                "0"
+            } else {
+                "items"
+            }
+            map.insert(mut shapes, layout.row, sequence_shape(take name, Edge(edge), take label))
             continue
         }
-        if let types.ListOf(item) = c.tys[i] {
-            if let Ok(k) = tag(item) {
-                if let Some(take name) = check.normal_type(m, c, t) {
-                    map.insert(mut shapes, layout.row, sequence_shape(take name, k))
-                }
+        if let types.MapOf(k: k, v: v) = c.tys[i] {
+            let Some(take name) = check.normal_type(m, c, t) else {
+                continue
             }
+            let Some(key) = checked_edge(c, ids, k) else {
+                continue
+            }
+            let Some(value) = checked_edge(c, ids, v) else {
+                continue
+            }
+            let entries = MapField(key, value)
+            let shape = DataShape(
+                name: take name,
+                cases: [DataCase(name: "", fields: [("entries", take entries)])],
+                variant: false,
+                word: None,
+                empty: false,
+                held: false,
+            )
+            map.insert(mut shapes, layout.row, take shape)
             continue
         }
         if task_layout(c, t) {
@@ -88,11 +148,11 @@ fn data_sources(m: source.syntax.Module, c: check.Checked, ids: Indices) -> Map[
             }
             let shape = DataShape(
                 name: take name,
-                cases: [DataCase(name: "", fields: [("handle", HandleField(handle))])],
+                cases: [DataCase(name: "", fields: [("handle", single(HandleField(handle)))])],
                 variant: false,
                 word: None,
                 empty: false,
-                held: None,
+                held: false,
             )
             map.insert(mut shapes, layout.row, take shape)
             continue
@@ -106,10 +166,10 @@ fn data_sources(m: source.syntax.Module, c: check.Checked, ids: Indices) -> Map[
             _ if t == types.UNIT || t == types.EXIT || t == types.CAPACITY => (),
             _ => continue,
         }
-        if !types.plain(m, c.tys, c.field_ty, t)
-            && !task_owner(m, c, t)
-            && !refused_input(m, c, t) {
-            continue
+        if let types.RecordOf(r) = c.tys[i] {
+            if m.records[int.widen(r)].is_scoped {
+                continue
+            }
         }
         if let Some(take shape) = checked_data(m, c, ids, t) {
             map.insert(mut shapes, layout.row, take shape)
@@ -178,14 +238,7 @@ fn checked_data(
             } else {
                 check.token_text(m, token)
             }
-            let data = if item == types.CAUSES {
-                HandleField(5)
-            } else {
-                match tag(item) {
-                    Ok(s) => ScalarField(s),
-                    Error(_) => InlineField(inline_layout(c, ids, item)?.row),
-                }
-            }
+            let data = Edge(checked_edge(c, ids, item)?)
             list.push(mut fields, (take field, take data))
         }
         list.push(mut cases, DataCase(name: take label, fields: take fields))
@@ -203,12 +256,26 @@ fn checked_data(
         variant: tags != 0,
         word: word,
         empty: t == types.UNIT,
-        held: None,
+        held: false,
     ))
 }
 
 fn data_field(mut out: Bytes, field: DataField, mut rows: Numbering, wide: bool) {
     match field {
+        Edge(x) => data_edge(mut out, x, mut rows, wide),
+        MapField(key, value) => {
+            shape_word(mut out, 13, wide)
+            data_edge(mut out, key, mut rows, wide)
+            data_edge(mut out, value, mut rows, wide)
+        },
+    }
+}
+
+fn data_edge(mut out: Bytes, edge: DataEdge, mut rows: Numbering, wide: bool) {
+    for _ in 0u64 .. edge.lists {
+        shape_word(mut out, 3, wide)
+    }
+    match edge.item {
         ViewField(row) => {
             shape_word(mut out, 11, wide)
             shape_word(mut out, 1, wide)
@@ -219,11 +286,6 @@ fn data_field(mut out: Bytes, field: DataField, mut rows: Numbering, wide: bool)
             shape_word(mut out, 0, wide)
             shape_word(mut out, int.widen(k), wide)
             list.put_word_le(mut out, n)
-        },
-        SequenceField(k) => {
-            shape_word(mut out, 3, wide)
-            shape_word(mut out, 0, wide)
-            shape_word(mut out, int.widen(k), wide)
         },
         ScalarField(k) => {
             shape_word(mut out, 0, wide)
@@ -240,10 +302,10 @@ fn data_field(mut out: Bytes, field: DataField, mut rows: Numbering, wide: bool)
     }
 }
 
-fn held_field(mut out: Bytes, held: Option[DataField], mut rows: Numbering, wide: bool) {
-    if let Some(field) = held {
+fn held_field(mut out: Bytes, shape: DataShape, mut rows: Numbering, wide: bool) {
+    if shape.held {
         list.push(mut out, 1u8)
-        data_field(mut out, field, mut rows, wide)
+        data_field(mut out, shape.cases[0].fields[0].1, mut rows, wide)
     } else {
         list.push(mut out, 0u8)
     }
@@ -252,10 +314,11 @@ fn held_field(mut out: Bytes, held: Option[DataField], mut rows: Numbering, wide
 fn data_row(shape: DataShape, mut rows: Numbering, wide: bool) -> Bytes {
     let mut out: Bytes = []
     shape_name(mut out, shape.name, wide)
-    let is_view = match shape.held {
-        Some(ViewField(_)) => true,
-        _ => false
-    }
+    let is_view = shape.held
+        && match shape.cases[0].fields[0].1 {
+            Edge(DataEdge(item: ViewField(_), ..)) => true,
+            _ => false
+        }
     shape_word(
         mut out,
         if is_view {
@@ -293,7 +356,7 @@ fn data_row(shape: DataShape, mut rows: Numbering, wide: bool) -> Bytes {
     // The compact body carries the held field before hooks. Expanded
     // closure identities place it after the grant and send flag.
     if !wide {
-        held_field(mut out, shape.held, mut rows, wide)
+        held_field(mut out, shape, mut rows, wide)
     }
     list.fill(mut out, 11, 0u8)
     list.push(
@@ -305,7 +368,7 @@ fn data_row(shape: DataShape, mut rows: Numbering, wide: bool) -> Bytes {
         },
     )
     if wide {
-        held_field(mut out, shape.held, mut rows, wide)
+        held_field(mut out, shape, mut rows, wide)
         list.fill(mut out, 3, 0u8)
     }
     take out
@@ -341,17 +404,28 @@ fn data_digest(ids: Indices, root: u32) -> Result[Inline[u8, 32], String] {
     Ok(normal_hash(b"hirsel.core-closure.v4", out))
 }
 
+fn edge_layout(ids: Indices, mut p: Plan, edge: DataEdge) -> Result[(), String] {
+    if let InlineField(child) | ViewField(child) = edge.item {
+        if option.is_none(map.get(p.shapes.ids, child)) {
+            let _ = number_row(mut p.shapes, child)
+            data_layout(ids, mut p, child)?
+        }
+    }
+    Ok(())
+}
+
 fn data_layout(ids: Indices, mut p: Plan, row: u32) -> Result[(), String] {
     let Some(shape) = map.get(ids.data, row) else {
         return Error(normal_problem(Layout(row)))
     }
     for arm in shape.cases {
         for (_, field) in arm.fields {
-            if let InlineField(child) | ViewField(child) = field {
-                if option.is_none(map.get(p.shapes.ids, child)) {
-                    let _ = number_row(mut p.shapes, child)
-                    data_layout(ids, mut p, child)?
-                }
+            match field {
+                Edge(x) => edge_layout(ids, mut p, x)?,
+                MapField(key, value) => {
+                    edge_layout(ids, mut p, key)?
+                    edge_layout(ids, mut p, value)?
+                },
             }
         }
     }
@@ -380,19 +454,10 @@ fn own_data(
             string.push(mut name, ",")
         }
         string.push(mut name, text)
-        let field = match tag(t) {
-            Ok(s) => ScalarField(s),
-            Error(_) => {
-                let Some(layout) = map.get(ids.fixed, t) else {
-                    return Error(normal_problem(Layout(t)))
-                }
-                if option.is_none(map.get(ids.data, layout.row)) {
-                    return Error(normal_problem(Layout(t)))
-                }
-                InlineField(layout.row)
-            },
+        let Some(edge) = checked_edge(c, ids, t) else {
+            return Error(normal_problem(Layout(t)))
         }
-        list.push(mut fields, ("\(k)", take field))
+        list.push(mut fields, ("\(k)", Edge(edge)))
     }
     string.push(mut name, ")")
     Ok(DataShape(
@@ -401,7 +466,7 @@ fn own_data(
         variant: false,
         word: None,
         empty: false,
-        held: None,
+        held: false,
     ))
 }
 
@@ -452,11 +517,11 @@ fn result_views(
             }
             let shape = DataShape(
                 name: "View[\(name)]",
-                cases: [DataCase(name: "", fields: [("value", ViewField(layout.row))])],
+                cases: [DataCase(name: "", fields: [("value", single(ViewField(layout.row)))])],
                 variant: false,
                 word: None,
                 empty: false,
-                held: Some(ViewField(layout.row)),
+                held: true,
             )
             let id = ids.rows
             ids.rows += 1
