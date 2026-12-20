@@ -162,31 +162,11 @@ def helper_inputs(native, sdk):
     for name in sorted(filter(None, files)):
         if (ROOT / name).is_file():
             include(name, ROOT / name)
-    receiver = has_bootstrap()
-    if receiver:
-        compiler = bootstrap_compiler().resolve(strict=True)
-        include('bootstrap', compiler)
-        libraries = os.environ.get('HIRSEL_BOOTSTRAP_LIBRARIES')
-        if not libraries:
-            package = json.loads((compiler.parent / 'hirsel-core-toolchain.json').read_text())['products']['core']
-            libraries = compiler.parent / package / 'sources/core'
-        for path in sorted(Path(libraries).rglob('*')):
-            if path.is_file():
-                include(str(path.relative_to(libraries)), path)
     if sdk:
         include('libSystem.tbd', sdk)
     record = json.loads((native / 'record.json').read_text())
     return dict(compiler=record['driver_digest'], cli=record['digest'], sources=digest.hexdigest(), cross=bool(sdk),
-                receiver=receiver)
-
-
-def bootstrap_compiler():
-    return Path(os.environ.get('HIRSEL_BOOTSTRAP') or Path.home() / '.hirsel/bin/hirsel')
-
-
-def has_bootstrap():
-    # Only the Store receiver still needs an external compiler; an explicit HIRSEL_BOOTSTRAP must exist.
-    return 'HIRSEL_BOOTSTRAP' in os.environ or bootstrap_compiler().exists()
+                receiver=False)
 
 
 def stage_desktop_helpers(state):
@@ -200,8 +180,6 @@ def stage_desktop_helpers(state):
     programs = ['hirsel-exec-helper', 'libexec/hirsel/hirsel-precompile']
     if identity['receiver']:
         programs.append('libexec/hirsel/store_retain')
-    else:
-        print(f'prepare: no {bootstrap_compiler()}; skipping the Store receiver', file=sys.stderr)
     if sdk:
         programs.append('libexec/hirsel/prof')
 

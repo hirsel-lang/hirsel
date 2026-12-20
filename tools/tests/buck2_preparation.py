@@ -322,11 +322,8 @@ class Preparation(unittest.TestCase):
         generated.write(native / 'record.json', json.dumps(dict(driver_digest='a' * 64, digest='cli')))
         generated.write(root / 'tools/native-toolchain/native.lock.json',
                         json.dumps(dict(link_kit={'libSystem-tbd': dict(sha256='sdk')})))
-        generated.write(root / 'bootstrap', 'standalone')
-        generated.write(root / 'libraries/core/source', 'core')
         generated.write(root / 'runtime/source', 'runtime')
-        env = dict(HOME=str(root), CI='true', HIRSEL_BOOTSTRAP=str(root / 'bootstrap'),
-                   HIRSEL_BOOTSTRAP_LIBRARIES=str(root / 'libraries'))
+        env = dict(HOME=str(root), CI='true')
 
         def builder(command, **kwargs):
             self.assertIs(kwargs['stdout'], sys.stderr)
@@ -334,7 +331,7 @@ class Preparation(unittest.TestCase):
             generated.write(tree / 'compiler', 'a' * 64 + '\n')
             for target in ['linux-x86_64'] + (['linux-arm64', 'darwin-arm64'] if sdk else []):
                 base = tree / target
-                for name in ['hirsel-exec-helper', 'libexec/hirsel/store_retain', 'libexec/hirsel/hirsel-precompile',
+                for name in ['hirsel-exec-helper', 'libexec/hirsel/hirsel-precompile',
                              *(['libexec/hirsel/prof'] if sdk else [])]:
                     generated.write(base / name, 'image')
                     (base / name).chmod(0o500)
@@ -352,7 +349,7 @@ class Preparation(unittest.TestCase):
                 with self.assertRaises(StopIteration):
                     prepare.main([])
             run.assert_called_once()
-            (helpers / 'linux-x86_64/libexec/hirsel/store_retain').unlink()
+            (helpers / 'linux-x86_64/libexec/hirsel/hirsel-precompile').unlink()
             self.assertEqual(prepare.main(['--native-only']), 0)
             self.assertEqual(run.call_count, 2)
             generated.write(root / 'runtime/source', 'changed')
@@ -361,12 +358,11 @@ class Preparation(unittest.TestCase):
             generated.write(state / 'libSystem.tbd', 'sdk')
             self.assertEqual(prepare.main(['--native-only']), 0)
             self.assertTrue((helpers / 'linux-arm64/libexec/hirsel/prof').is_file())
-            self.assertTrue((helpers / 'darwin-arm64/libexec/hirsel/store_retain').is_file())
+            self.assertTrue((helpers / 'darwin-arm64/libexec/hirsel/hirsel-precompile').is_file())
 
     @unittest.skipUnless(sys.platform == 'linux' and os.uname().machine == 'x86_64', 'desktop builder')
-    def test_native_prepare_without_a_bootstrap_compiler_builds_all_but_the_receiver(self):
-        # A fresh CI runner has no ~/.hirsel: the kit-built helpers still stage; only the
-        # Store receiver waits. An explicit HIRSEL_BOOTSTRAP that is missing still fails.
+    def test_native_prepare_does_not_require_bootstrap_compiler_for_helpers(self):
+        # Helper staging runs without any external HIRSEL_BOOTSTRAP compiler or ~/.hirsel tree.
         import prepare
 
         root = self.directory()
@@ -392,9 +388,6 @@ class Preparation(unittest.TestCase):
             run.assert_called_once()
             self.assertTrue(os.access(helpers / 'linux-x86_64/hirsel-exec-helper', os.X_OK))
             self.assertFalse((helpers / 'linux-x86_64/libexec/hirsel/store_retain').exists())
-            os.environ['HIRSEL_BOOTSTRAP'] = str(root / 'missing')
-            self.assertEqual(prepare.main(['--native-only']), 1)
-            run.assert_called_once()
 
     def test_old_seed_reads_protocol_in_private_source_view_only(self):
         import prepare
