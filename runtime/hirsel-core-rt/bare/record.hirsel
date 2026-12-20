@@ -1,0 +1,375 @@
+const record_key: Inline[u64,2] = [0x525f4c4553524948, 0x00000044524f4345]
+const replay_calls: u64 = 0
+struct ReplayStep { kind: u64, outcome: Outcome, deadline: u64 }
+const refused_provider: Inline[u64,6] = [0, refused_wait, refused_issue, refused_issue, refused_abort, refused_delivery]
+
+@private_kernel
+fn refused_wait(state: u64, request: u64, task: u64) -> Pair noalloc {
+    bump(state)
+    Pair(first: 0, second: 0)
+}
+
+@private_kernel
+fn refused_abort(state: u64, request: u64, task: u64, reason: u8) -> Outcome noalloc {
+    bump(state)
+    Outcome(value: 0, error: 0, written: 0, status: 2u8, kind: 0u8)
+}
+
+@private_kernel
+fn refused_issue(state: u64, request: u64, task: u64) -> ReplayStep noalloc {
+    ReplayStep(kind: 0, outcome: refused_abort(state, request, task, 0u8), deadline: 0)
+}
+
+@private_kernel
+fn refused_delivery(state: u64, request: u64, result: Outcome) -> Outcome noalloc {
+    bump(state)
+    result
+}
+
+@private_kernel
+fn transfer_bytes(fd: u64, p: u64, len: u64, writing: bool) -> bool noalloc {
+    let mut at = 0
+    let mut ok = true
+    while ok && at < len {
+        let n = if writing { hirsel_core_host_write(fd, p + at, len - at) } else { hirsel_core_host_read(fd, p + at, len - at) }
+        if n > 0 && n <= len - at { at = at + n } else { ok = rt.sys_errno(n) == 4 }
+    }
+    ok
+}
+
+@private_kernel
+fn put_varint(p: u64, value: u64) -> u64 noalloc {
+    let mut n = value
+    let mut at = p
+    while n >= 128 {
+        rt.store8(at, (n & 127) | 128)
+        n = n >> 7
+        at = at + 1
+    }
+    rt.store8(at, n)
+    at + 1
+}
+
+@private_kernel
+fn put_field(p: u64, src: u64, len: u64) -> u64 noalloc {
+    let dst = put_varint(p, len)
+    rt.copy(dst, src, len)
+    dst + len
+}
+
+@private_kernel
+fn tape_block(p: u64, end: u64, last: bool) -> u64 noalloc {
+    rt.store32(p + 16, if last { 0x42544802 } else { 0x42544800 })
+    rt.store32(p + 20, 0)
+    rt.store64(p + 24, if last { 1 } else { 0 })
+    rt.store32(p + 32, end - p - 36)
+    rt.store64(end, checksum(p, end - p))
+    end - p - 8
+}
+
+@private_kernel
+fn tape_header(p: u64, cfg: u64, identity: u64, revision: u64, build: u64) -> u64 noalloc {
+    let mut n = 0
+    while n <= 1048576 && rt.load8(identity + n) != 0 { n = n + 1 }
+    let target = rt.load64(cfg + 96)
+    if n > 1048576 || target > 1048576 - n { 0 } else {
+        rt.store16(p + 36, 36)
+        rt.store8(p + 38, 1)
+        rt.copy(p + 39, p, 16)
+        let meta = put_field(p + 55, identity, n)
+        rt.copy(meta, revision, 32)
+        rt.store32(meta + 32, 0)
+        rt.store64(meta + 36, rt.load64(cfg))
+        rt.store64(meta + 44, rt.load64(cfg + 280))
+        rt.store8(meta + 52, 0)
+        let arg = meta + 63
+        let argc = rt.load64(cfg + 16)
+        let mut next = put_varint(arg, argc)
+        let mut index = 0
+        let mut fits = true
+        while index < argc && fits {
+            let item = rt.load64(cfg + 8) + index * 16
+            let len = rt.load64(item + 8)
+            fits = len <= 1048576 && next - p + len <= 1048612 && valid_span(rt.load64(item), len)
+            if fits { next = put_field(next, rt.load64(item), len) }
+            index = index + 1
+        }
+        if !fits || next - p + target > 1048612 { 0 } else {
+            rt.zero(next, 2)
+            let launch = put_field(next + 2, rt.load64(cfg + 88), target)
+            rt.store64(launch, rt.load64(cfg))
+            rt.store64(launch + 8, 1048576)
+            rt.copy(launch + 16, build, 32)
+            let count = launch + 48 - arg
+            let dst = put_varint(meta + 53, count)
+            let mut i = 0
+            while i < count {
+                rt.store8(dst + i, rt.load8(arg + i))
+                i = i + 1
+            }
+            let end = tape_rules(dst + count, cfg, p + 1048612)
+            if end == 0 || end - p > 1048612 { 0 } else { tape_block(p, end, false) }
+        }
+    }
+}
+
+
+@private_kernel
+fn exchange_block(state: u64, end: u64, last: bool) -> bool noalloc {
+    let t = rt.borrow_mut(TapeRun, state)
+    let p = t.block
+    let size = end - p - 36
+    let mut ok = t.fault == 0 && size <= 1048576
+    if ok && t.mode != 0 {
+        rt.store32(p + 16, if last { 0x42544802 } else { 0x42544800 })
+        rt.store32(p + 20, t.stream)
+        rt.store64(p + 24, t.sequence)
+        rt.store32(p + 32, size)
+        rt.store64(end, checksum(p, size + 36))
+        let chain = [t.chain, rt.load64(end)]
+        t.chain = hirsel_core_xxh3_short(rt.ptr(chain), 16)
+        if t.mode == 1 { ok = transfer_bytes(t.fd, p + 16, size + 28, true) }
+        else {
+            ok = size + 28 <= t.end - t.next && equal(p + 16, t.next, size + 28)
+            if ok { t.next = t.next + size + 28 }
+        }
+    }
+    if ok { t.sequence = t.sequence + 1 } else if t.fault == 0 { t.fault = 1 }
+    ok
+}
+
+@private_kernel
+fn scan_blocks(state: u64) -> bool noalloc {
+    let t = rt.borrow(TapeRun, state)
+    let mut pos = t.next
+    let mut ok = true
+    let mut ended = false
+    let mut chain = 0
+    let workers = rt.load64(t.input + 280)
+    while ok && !ended && t.end - pos >= 28 {
+        let n = rt.load32(pos + 16)
+        let flags = rt.load8(pos)
+        ok = (rt.load32(pos) >> 8) == 0x425448 && (flags == 0 || flags == 2) && n <= 1048576 && n + 28 <= t.end - pos
+        if ok {
+            rt.copy(t.block + 16, pos, n + 20)
+            ok = checksum(t.block, n + 36) == rt.load64(pos + 20 + n)
+            if ok && workers != 0 {
+                if rt.load32(pos + 4) == 0 && n >= 3 && rt.load16(pos + 20) == 24 {
+                    ok = worker_prefix(pos, n, chain, workers)
+                }
+                let link = [chain, rt.load64(pos + 20 + n)]
+                chain = hirsel_core_xxh3_short(rt.ptr(link), 16)
+            }
+            ended = flags == 2 && rt.load32(pos + 4) == 0
+            pos = pos + 28 + n
+        }
+    }
+    ok && ended && pos == t.end
+}
+
+struct TapeEntry { run: fn(u64, u64, u64) -> u8 }
+
+@private_kernel
+fn enter_tape(ctx: u64, cfg: u64, out: u64) -> u8 noalloc {
+    let entry = rt.borrow(TapeEntry, cfg + 144)
+    let t = rt.borrow_mut(TapeRun, rt.load64(cfg + 152))
+    t.context = ctx
+    let root = rt.stack_alloc(bytes[Scheduled], 8)
+    if t.mode != 0 && rt.load64(t.input + 280) != 0 {
+        rt.zero(root, bytes[Scheduled])
+        rt.store64(root, rt.load64(cfg + 152))
+        rt.store64(root + 8, 1)
+        t.serial = 1
+        t.scheduled = root
+        t.root_slot = root
+    }
+    let status = entry.run(ctx, cfg, out)
+    if t.scheduled != 0 && t.scheduled != root { t.fault = 1 }
+    status
+}
+
+@private_kernel
+fn invoke_root(state: u64, sources: u64, entry: fn(u64,u64,u64) -> u8) -> u8 noalloc {
+    let t = rt.borrow_mut(TapeRun, state)
+    let input = t.input
+    let cfg = rt.stack_alloc(256, 8)
+    rt.zero(cfg, 256)
+    rt.store64(cfg, rt.load64(input))
+    let table = rt.stack_alloc(48, 8)
+    let calls = rt.stack_alloc(8, 8)
+    rt.store64(calls, 0)
+    if rt.load64(input + 64) == 0 {
+        rt.copy(table, rt.global(refused_provider), 48)
+        rt.store64(table, calls)
+    } else {
+        rt.copy(table, rt.global(record_provider), 48)
+        rt.store64(table, state)
+    }
+    rt.store64(cfg + 40, table)
+    rt.store64(cfg + 48, input)
+    rt.store64(cfg + 24, t.grant)
+    rt.store64(cfg + 32, rt.load64(input + 64))
+    let argc = rt.load64(input + 16)
+    let args = if argc == 0 { 0 } else { core_pages(argc * 24) }
+    let mut status = 103u8
+    if (argc == 0 || args != 0) && admit_grants(state) {
+        let mut i = 0
+        while i < argc {
+            rt.copy(args + 24 * i, rt.load64(input + 8) + 16 * i, 16)
+            i = i + 1
+        }
+        rt.store64(cfg, rt.load64(input) - t.charge)
+        rt.store64(cfg + 8, args)
+        rt.store64(cfg + 16, argc)
+        rt.store64(cfg + 144, rt.ptr(entry))
+        rt.store64(cfg + 152, state)
+        status = run_program(cfg, enter_tape, sources)
+        if rt.load64(calls) != 0 {
+            if t.mode == 2 { let prior = rt.atomic_fetch_add64(rt.global(replay_calls), rt.load64(calls), Relaxed) }
+            t.fault = 1
+        }
+    }
+    release(args, argc * 24)
+    status
+}
+
+@private_kernel
+fn launch_tape(input: u64, names: u64, sources: u64, pin: u64, entry: fn(u64,u64,u64) -> u8, path: u64, mode: u64, identity: u64, revision: u64, build: u64, descriptors: u64, spawns: u64) -> u8 noalloc {
+    let state = rt.stack_alloc(bytes[TapeRun], 8)
+    rt.zero(state, bytes[TapeRun])
+    let t = rt.borrow_mut(TapeRun, state)
+    t.input = input
+    t.mode = mode
+    t.descriptors = descriptors
+    t.spawns = spawns
+    let p = core_pages(1052672)
+    t.block = p
+    t.sequence = 1
+    let mut ok = p != 0 && eligible(input) && grant_names(input, names) && valid_spawns(descriptors, spawns)
+    let mut binding_bytes = 0
+    if ok {
+        let n = rt.load64(input + 64)
+        binding_bytes = n * (bytes[Binding] + 8)
+        if n != 0 {
+            t.grant = core_pages(binding_bytes)
+            t.bindings = t.grant + n * 8
+            ok = t.grant != 0
+        }
+        if mode != 0 {
+            ok = ok && (rt.load64(input + 40) & 64) == 0 && rt.load64(input + 136) == 0 && rt.load64(input + 160) == 0 && rt.load64(input + 232) == 0 &&
+                rt.load64(input + 32) <= 1 && (rt.load64(input + 32) == 0 || rt.load8(rt.load64(rt.load64(input + 24))) != 0)
+        }
+    }
+    let mut raw = 0
+    let mut len = 0
+    let mut opened = false
+    if ok && mode != 0 {
+        ok = identity != 0 && revision != 0 && build != 0 && path != 0
+        if ok && mode == 2 {
+            t.fd = core_open(path, 0)
+            opened = rt.sys_errno(t.fd) == 0
+            if opened { len = hirsel_core_host_lseek(t.fd, 0, 2) }
+            ok = opened && len >= 39 && len < 0x8000000000000000 && hirsel_core_host_lseek(t.fd, 0, 0) == 0
+            if ok {
+                raw = core_pages(len)
+                ok = raw != 0 && transfer_bytes(t.fd, raw, len, false) && hirsel_core_host_read(t.fd, p, 1) == 0
+            }
+            if ok && pin != 0 {
+                let actual = rt.stack_alloc(32, 8)
+                hash_parts(0, raw, len, actual)
+                ok = equal(actual, pin, 32)
+            }
+            if ok { rt.copy(p, raw + 23, 16) }
+        } else if ok { ok = hirsel_core_host_getrandom(p, 16, 0) == 16 }
+        if ok {
+            let n = tape_header(p, input, identity, revision, build)
+            if mode == 2 {
+                ok = n >= 39 && n <= len && equal(raw, p + 16, n)
+                if ok {
+                    t.next = raw + n
+                    t.end = raw + len
+                    ok = scan_blocks(state)
+                }
+            } else if n != 0 {
+                t.fd = core_open(path, 1)
+                opened = rt.sys_errno(t.fd) == 0
+                ok = opened && transfer_bytes(t.fd, p + 16, n, true)
+            } else { ok = false }
+        }
+    }
+    let mut status = if mode == 2 { 2u8 } else { 103u8 }
+    if ok {
+        let exit = invoke_root(state, sources, entry)
+        if mode == 0 && t.fault == 0 { status = exit }
+        else if exit <= 100u8 && t.fault == 0 {
+            rt.store32(p + 36, 10)
+            rt.store8(p + 40, 4)
+            rt.store32(p + 41, exit)
+            rt.store8(p + 45, 0)
+            if exchange_block(state, p + 46, true) {
+                if mode == 1 && hirsel_core_host_sync(t.fd) == 0 { status = exit }
+                if mode == 2 && t.next == t.end { status = 0u8 }
+            }
+        }
+        if mode == 2 && t.fault == 1 { status = 1u8 }
+    }
+    close_sockets(t.sockets)
+    if t.directory != 0 { let closed = hirsel_core_host_close(t.directory - 1) }
+    if opened && hirsel_core_host_close(t.fd) != 0 { status = if mode == 2 { 2u8 } else { 103u8 } }
+    if t.grant != 0 { drop_bindings(state) }
+    release(t.grant, binding_bytes)
+    release(t.trace, t.capacity)
+    release(raw, len)
+    release(p, 1052672)
+    status
+}
+
+@private_kernel
+pub fn hirsel_core_os_run(input: u64, names: u64, entry: fn(u64,u64,u64) -> u8) -> u8 noalloc {
+    launch_tape(input, names, 0, 0, entry, 0, 0, 0, 0, 0, 0, 0)
+}
+
+@private_kernel
+pub fn hirsel_core_os_run_recording(input: u64, names: u64, sources: u64, entry: fn(u64,u64,u64) -> u8, identity: u64, revision: u64, build: u64) -> u8 noalloc {
+    hirsel_core_os_run_recording_with_units(input, names, sources, entry, identity, revision, build, 0, 0, false)
+}
+
+@private_kernel
+pub fn hirsel_core_os_run_recording_with_units(input: u64, names: u64, sources: u64, entry: fn(u64,u64,u64) -> u8, identity: u64, revision: u64, build: u64, descriptors: u64, spawns: u64, foreign: bool) -> u8 noalloc {
+    let path = c.getenv(rt.global(record_key))
+    if foreign || !eligible(input) { 103u8 }
+    else if path == 0 { launch_tape(input, names, sources, 0, entry, 0, 0, identity, revision, build, descriptors, spawns) }
+    else {
+        let mut n = 0
+        while n < 4096 && rt.load8(path + n) != 0 { n = n + 1 }
+        let name = rt.stack_alloc(4096, 8)
+        if n == 4096 { 103u8 } else {
+            rt.copy(name, path, n + 1)
+            if c.unsetenv(rt.global(record_key)) != 0i32 { 103u8 }
+            else { launch_tape(input, names, sources, 0, entry, name, 1, identity, revision, build, descriptors, spawns) }
+        }
+    }
+}
+
+@private_kernel
+pub fn hirsel_core_os_replay(input: u64, names: u64, sources: u64, entry: fn(u64,u64,u64) -> u8, path: u64, mode: u64, identity: u64, revision: u64, build: u64, descriptors: u64, spawns: u64) -> u8 noalloc {
+    if mode != 1 { 2u8 } else { launch_tape(input, names, sources, 0, entry, path, 2, identity, revision, build, descriptors, spawns) }
+}
+
+@private_kernel
+pub fn hirsel_core_os_replay_pinned(input: u64, names: u64, sources: u64, entry: fn(u64,u64,u64) -> u8, path: u64, pin: u64, identity: u64, revision: u64, build: u64, descriptors: u64, spawns: u64) -> u8 noalloc {
+    if !valid_span(pin, 32) { 2u8 }
+    else { launch_tape(input, names, sources, pin, entry, path, 2, identity, revision, build, descriptors, spawns) }
+}
+
+@private_kernel
+pub fn hirsel_core_test_replay_provider_calls() -> u64 noalloc {
+    rt.atomic_load64(rt.global(replay_calls), Relaxed)
+}
+
+@private_kernel
+pub fn hirsel_core_os_run_sim_world(input: u64, names: u64, sources: u64, entry: fn(u64,u64,u64) -> u8, omit: u8, waits_flag: u8, foreign: u8) -> u8 noalloc {
+    if waits_flag == 0u8 && foreign == 0u8 && input != 0 && rt.load64(input + 64) == 0 {
+        hirsel_core_os_run(input, names, entry)
+    } else { 103u8 }
+}

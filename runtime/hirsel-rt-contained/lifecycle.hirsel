@@ -1,0 +1,392 @@
+pub type Stop: plain + key =
+    InvalidModule
+    | Denied
+    | MissingExport
+    | ModeMismatch
+    | Discarded
+    | Busy
+    | Capacity
+    | Cancelled
+    | Fuel
+    | Trap
+    | Bounds
+    | InvalidReply
+    | InvalidToken
+    | Exited(u32)
+    | RequestedTrap
+    | Closed
+
+pub type Event: plain + key =
+    Returned(u64)
+    | Suspended(continuation.Token, continuation.Reason)
+    | Stopped(Stop)
+
+pub type Target: plain + key = Task | PerCall | Owned(slots.Key)
+
+pub type Response: plain + key = Continue | Answer(proof.Reply)
+
+pub opaque type ContainedEngine {
+    task: u64,
+    image: proof.Descriptor,
+    code: List[List[compile.Op]],
+    pool: slots.Pool,
+    pinned: Option[slots.Key],
+    closed: bool,
+    active: bool,
+    child_ticket: Option[u64],
+    key: slots.Key,
+    frame: continuation.Frame,
+    function: u64,
+    pc: u64,
+    values: List[Word],
+}
+
+pub fn prepare(
+    task: u64,
+    take image: proof.Descriptor,
+    take code: List[List[compile.Op]],
+    grants: List[proof.Grant],
+    memory: u64,
+    stack_limit: u64,
+) -> Result[ContainedEngine, Stop] {
+    if task == 0 || list.len(code) != list.len(image.exports) || stack_limit < 672 {
+        return Error(InvalidModule)
+    }
+    if let Error(_) = proof.check(image) {
+        return Error(InvalidModule)
+    }
+    if list.len(grants) != list.len(image.imports) {
+        return Error(Denied)
+    }
+    for i in 0u64 .. list.len(grants) {
+        if let Error(_) = proof.authorize(image, task, i, grants[i]) {
+            return Error(Denied)
+        }
+    }
+    for ops in code {
+        if let Error(_) = compile.verify(ops, list.len(grants), stack_limit) {
+            return Error(InvalidModule)
+        }
+    }
+    let key = slots.Key(task: task, image: image.image, generation: image.generation, id: 0)
+    let p = slots.pool(task, image.image, memory)
+    Ok(ContainedEngine(
+        task: task,
+        image: take image,
+        code: take code,
+        pool: take p,
+        pinned: None,
+        closed: false,
+        active: false,
+        child_ticket: None,
+        key: key,
+        frame: continuation.frame(key, 0, None),
+        function: 0,
+        pc: 0,
+        values: list.new(),
+    ))
+}
+
+pub fn held(e: ContainedEngine) -> u64 {
+    slots.held(e.pool)
+}
+
+pub fn instances(e: ContainedEngine) -> u64 {
+    slots.live(e.pool)
+}
+
+pub fn remaining(e: ContainedEngine) -> Option[u64] {
+    continuation.remaining(e.frame)
+}
+
+fn fresh(mut e: ContainedEngine) -> Result[slots.Key, Stop] {
+    match slots.acquire(
+        mut e.pool,
+        slots.Linear,
+        e.image.generation,
+        e.image.minimum,
+        e.image.maximum,
+    ) {
+        Ok(k) => Ok(k),
+        Error(_) => Error(Capacity),
+    }
+}
+
+pub fn instantiate(mut e: ContainedEngine) -> Result[slots.Key, Stop] {
+    if e.closed {
+        return Error(Closed)
+    }
+    if e.active {
+        return Error(Busy)
+    }
+    if e.image.mode != proof.Owned {
+        return Error(ModeMismatch)
+    }
+    fresh(mut e)
+}
+
+pub fn drop_owned(mut e: ContainedEngine, key: slots.Key) -> Result[(), Stop] {
+    if e.active {
+        return Error(Busy)
+    }
+    if e.image.mode != proof.Owned {
+        return Error(ModeMismatch)
+    }
+    if key.task != e.task || key.generation != e.image.generation || key.image != e.image.image {
+        return Error(Discarded)
+    }
+    let _ = slots.release(mut e.pool, key)
+    Ok(())
+}
+
+fn select(mut e: ContainedEngine, target: Target) -> Result[slots.Key, Stop] {
+    match (e.image.mode, target) {
+        (proof.Task, Task) => {
+            if let Some(key) = e.pinned {
+                return Ok(key)
+            }
+            let key = fresh(mut e)?
+            e.pinned = Some(key)
+            Ok(key)
+        },
+        (proof.PerCall, PerCall) => fresh(mut e),
+        (proof.Owned, Owned(key)) => {
+            if let Error(_) = slots.size(e.pool, key) {
+                return Error(Discarded)
+            }
+            Ok(key)
+        },
+        _ => Error(ModeMismatch),
+    }
+}
+
+fn leave(mut e: ContainedEngine, discard: bool) {
+    if discard || e.image.mode == proof.PerCall {
+        assert(slots.release(mut e.pool, e.key) == Ok(()))
+        e.pinned = None
+    }
+    list.truncate(mut e.values, 0)
+    e.active = false
+}
+
+fn stop(mut e: ContainedEngine, cause: Stop) -> Event {
+    leave(mut e, true)
+    Stopped(cause)
+}
+
+pub fn close(mut e: ContainedEngine) {
+    if e.child_ticket != None {
+        e.closed = true
+        return
+    }
+    if e.active {
+        leave(mut e, true)
+    }
+    slots.close(mut e.pool)
+    e.closed = true
+    e.pinned = None
+}
+
+pub fn call(
+    mut e: ContainedEngine,
+    target: Target,
+    export_row: proof.Binding,
+    steps: Option[u64],
+    cancelled: bool,
+) -> Event {
+    if e.closed {
+        return Stopped(Closed)
+    }
+    if e.active {
+        return Stopped(Busy)
+    }
+    if cancelled {
+        return Stopped(Cancelled)
+    }
+    let Ok(index) = proof.resolve(e.image, export_row) else {
+        return Stopped(MissingExport)
+    }
+    let key = match select(mut e, target) {
+        Ok(k) => k,
+        Error(c) => return Stopped(c)
+    }
+    let nonce = continuation.nonce(e.frame)
+    e.frame = continuation.frame(key, nonce, steps)
+    e.function = index
+    e.pc = 0
+    e.key = key
+    e.active = true
+    assert(continuation.enter(mut e.frame) == Ok(()))
+    drive(mut e)
+}
+
+fn access(mut e: ContainedEngine, token: continuation.Token, at: u64, n: u64) -> Result[(), Stop] {
+    if !e.active || e.child_ticket != None {
+        return Error(InvalidToken)
+    }
+    let Ok(continuation.Callback(_, _)) = continuation.validate(e.frame, token) else {
+        return Error(InvalidToken)
+    }
+    let Ok(size) = slots.size(e.pool, e.key) else {
+        return Error(Discarded)
+    }
+    if at > size || n > size - at {
+        leave(mut e, true)
+        return Error(Bounds)
+    }
+    if let Error(_) = continuation.access(mut e.frame, token, n) {
+        leave(mut e, true)
+        return Error(Fuel)
+    }
+    Ok(())
+}
+
+pub fn read(
+    mut e: ContainedEngine,
+    token: continuation.Token,
+    at: u64,
+    n: u64,
+) -> Result[Bytes, Stop] {
+    access(mut e, token, at, n)?
+    match slots.read(e.pool, e.key, at, n) {
+        Ok(take data) => Ok(take data),
+        Error(_) => Error(Bounds)
+    }
+}
+
+pub fn write(
+    mut e: ContainedEngine,
+    token: continuation.Token,
+    at: u64,
+    data: Bytes,
+) -> Result[(), Stop] {
+    access(mut e, token, at, list.len(data))?
+    match slots.write(mut e.pool, e.key, at, data) {
+        Ok(_) => Ok(()),
+        Error(_) => Error(Bounds)
+    }
+}
+
+pub fn resume(
+    mut e: ContainedEngine,
+    token: continuation.Token,
+    response: Response,
+    shared: Option[u64],
+    cancelled: bool,
+) -> Event {
+    if !e.active || e.child_ticket != None {
+        return Stopped(InvalidToken)
+    }
+    let Ok(reason) = continuation.validate(e.frame, token) else {
+        return Stopped(InvalidToken)
+    }
+    if cancelled {
+        return stop(mut e, Cancelled)
+    }
+    match (reason, response) {
+        (continuation.Checkpoint, Continue) => (),
+        (continuation.Callback(slot, _), Answer(r)) => {
+            if let Error(_) = proof.reply(e.image.imports[slot], r) {
+                return stop(mut e, InvalidReply)
+            }
+            match r {
+                proof.Value(word) => {
+                    let result = proof.canonical(e.image.imports[slot].result, word)
+                    list.push(mut e.values, scalar(result))
+                },
+                proof.Exit(code) => return stop(mut e, Exited(code)),
+                proof.RequestedTrap => return stop(mut e, RequestedTrap),
+            }
+        },
+        _ => return stop(mut e, InvalidReply),
+    }
+    if let Error(_) = continuation.resume(mut e.frame, token, shared, false) {
+        return stop(mut e, InvalidReply)
+    }
+    drive(mut e)
+}
+
+// Dispatch an already-authorized scalar import to the trusted Linux
+// supervisor. The caller pins the corresponding executable and cgroup
+// descriptors through completion. Only the argument crosses into the guest.
+pub fn dispatch_child(
+    mut e: ContainedEngine,
+    token: continuation.Token,
+    policy: guard.Isolation,
+    timeout_ms: u64,
+) -> Result[Bytes, Stop] {
+    if e.closed {
+        return Error(Closed)
+    }
+    if e.child_ticket != None {
+        return Error(Busy)
+    }
+    let Ok(continuation.Callback(slot, word)) = continuation.validate(e.frame, token) else {
+        return Error(InvalidToken)
+    }
+    if !e.active
+        || e.image.mode != proof.PerCall
+        || policy.task != e.task
+        || policy.image != e.image.image
+        || policy.generation != e.image.generation
+        || policy.cgroup == 0
+        || policy.memory == 0
+        || policy.stack == 0
+        || policy.stack > policy.memory
+        || timeout_ms == 0
+        || timeout_ms > 0x7fffffff
+        || e.image.imports[slot].parameter != Some(proof.U64)
+        || e.image.imports[slot].result != proof.U64 {
+        return Error(Denied)
+    }
+    let ticket = slots.charge_child(mut e.pool, e.key, policy.memory) ?=> |_| Capacity
+    e.child_ticket = Some(ticket)
+    let mut request: Bytes = []
+    for value in [
+        e.task,
+        policy.image,
+        policy.generation,
+        token.nonce,
+        policy.memory,
+        policy.stack,
+        policy.cgroup,
+        timeout_ms,
+        word,
+    ] {
+        list.put_word_le(mut request, value)
+    }
+    Ok(take request)
+}
+
+// Only the supervisor can issue this completion after waitid or a failure
+// before clone. Stale completions cannot refund another call's reservation.
+pub fn finish_child(mut e: ContainedEngine, token: continuation.Token, reply: Bytes) -> Event {
+    let Some(ticket) = e.child_ticket else {
+        return Stopped(InvalidToken)
+    }
+    if !result.is_ok(continuation.validate(e.frame, token))
+        || list.len(reply) != 48
+        || list.word_le::[u64](reply, 0) != e.task
+        || list.word_le::[u64](reply, 8) != e.image.image
+        || list.word_le::[u64](reply, 16) != e.image.generation
+        || list.word_le::[u64](reply, 24) != token.nonce {
+        return Stopped(InvalidToken)
+    }
+    slots.refund_child(mut e.pool, e.key, ticket)
+    e.child_ticket = None
+    if e.closed {
+        close(mut e)
+        return Stopped(Closed)
+    }
+    let status: u64 = list.word_le(reply, 32)
+    match status {
+        0 => {
+            let word: u64 = list.word_le(reply, 40)
+            let left = remaining(e)
+            resume(mut e, token, Answer(proof.Value(word)), left, false)
+        },
+        12 => stop(mut e, Capacity),
+        110 | 125 => stop(mut e, Cancelled),
+        _ => stop(mut e, Trap),
+    }
+}

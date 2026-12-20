@@ -1,0 +1,527 @@
+// Bind the native serial provider profile to an independently supplied root
+// manifest. Nothing on the tape can mint a slot or expand its authority.
+pub type Launch: key {
+    manifest: Bytes,
+    directory: Bytes,
+    seed: u64,
+    build: u64,
+}
+
+pub type Receipt: key {
+    recording: simulation.Recording,
+    helpers: u64,
+    spent: u64,
+    disk: List[u64],
+    tcp: List[u64],
+}
+
+fn next_tag(frames: List[Frame], mut pos: u64, tag: u8) -> Result[Frame, Fault] {
+    if pos >= list.len(frames) || frames[pos].tag != tag || frames[pos].gap != 0 {
+        return Error(Mismatch(pos))
+    }
+    pos += 1
+    Ok(clone(frames[pos - 1]))
+}
+
+fn slots(h: Header, launch: Launch, frames: List[Frame], mut pos: u64) -> Result[Bytes, Fault] {
+    let roots = simulator.roots.decode(launch.manifest) ?=> |_| Corrupt
+    let mut kinds: Bytes = []
+    let mut found = false
+    for root in roots {
+        if string.as_bytes(root.name) != h.identity {
+            continue
+        }
+        found = true
+        for slot in root.slots {
+            let Grant(kind, index) = slot else {
+                continue
+            }
+            if index != 0 || !(kind <= 5 || kind == 9 || kind == 10) || list.contains(kinds, kind) {
+                return Error(Corrupt)
+            }
+            let row = next_tag(frames, mut pos, 7)?
+            if row.request[0] != kind
+                || (kind == 0 && row.request != [0, 1])
+                || ((kind == 4 || kind == 5) && row.request[1] != 0) {
+                return Error(Mismatch(pos))
+            }
+            if kind == 0 {
+                let obs = next_tag(frames, mut pos, 8)?
+                let mut expected: Bytes = [6, 3]
+                field(mut expected, launch.directory)
+                list.put_word_le(mut expected, 1u64)
+                if obs.task != 1 || obs.request != expected || list.is_empty(launch.directory) {
+                    return Error(Mismatch(pos))
+                }
+            }
+            if kind == 10 {
+                let mut offset = 1u64
+                let args = read_field(row.request, mut offset)?
+                let mut end = 0u64
+                let n = varint(h.argument, mut end)?
+                for _ in 0u64 .. n {
+                    let _ = read_field(h.argument, mut end)?
+                }
+                if args != list.slice(h.argument, 0, end) {
+                    return Error(Mismatch(pos))
+                }
+            }
+            list.push(mut kinds, kind)
+        }
+    }
+    if !found
+        || list.contains(kinds, 0) == list.is_empty(launch.directory)
+        || list.contains(kinds, 1) != (!list.is_empty(h.grants) && h.grants[0] == 1) {
+        return Error(Mismatch(0))
+    }
+    Ok(take kinds)
+}
+
+fn dispatch(
+    mut world: simulator.sim.World,
+    unit: u64,
+    kind: simulator.sim.Crossing,
+    object: u64,
+    after: simulator.sim.State,
+) -> Result[(), Fault] {
+    let point = simulator.sim.Point(kind, object: Some(object), phase: After)
+    if simulator.sim.step(mut world) != simulator.sim.Dispatch(unit)
+        || !simulator.sim.cross(mut world, unit, point, after) {
+        return Error(Mismatch(unit))
+    }
+    Ok(())
+}
+
+fn helper(
+    mut world: simulator.sim.World,
+    b: Bytes,
+    index: Index,
+    id: u64,
+    spawn: Frame,
+    joined: Frame,
+) -> Result[u64, Fault] {
+    let mut reply: Bytes = [0]
+    put(mut reply, id)
+    if id >= 0xffffffff || spawn.task == 0 || spawn.answer != reply || joined.request != [0] {
+        return Error(Mismatch(id))
+    }
+    let mut refs: List[Bytes] = []
+    let child = stream_frames(b, index, int.narrow(id), mut refs)?
+    if list.len(child.frames) != 2
+        || child.frames[0].tag != 0
+        || child.frames[1].tag != 10
+        || child.frames[1].gap != 0
+        || !list.is_empty(refs) {
+        return Error(Corrupt)
+    }
+    let entry = child.frames[0].request
+    if list.word_le::[u32](entry, 0) != 0 || list.word_le::[u64](entry, 4) != id - 1 {
+        return Error(Mismatch(id))
+    }
+    let body = join_body(entry, 12)?
+    let mut at = 0u64
+    descriptor(body, mut at)?
+    let limit = list.word_le::[u64](body, at)
+    if limit < 288 || limit > index.header.limit {
+        return Error(Corrupt)
+    }
+    at += 8
+    let mut canonical = clone(list.slice(body, 0, at))
+    let mut budget = 0u64
+    if flag(body, mut at, 1)? == 1 {
+        budget = list.word_le(body, at)
+        if budget == 0 {
+            return Error(Corrupt)
+        }
+        at += 8
+    }
+    list.append(mut canonical, list.slice(body, at, list.len(body)))
+    let flat = read_field(body, mut at)?
+    if varint(body, mut at)? != 0 || at != list.len(body) {
+        return Error(Corrupt)
+    }
+    let mut expected: Bytes = [164, 0]
+    if list.len(canonical) > 16 {
+        list.push(mut expected, 17)
+        list.put_word_le(mut expected, std.check.xxh3(canonical, 0, list.len(canonical)))
+    } else {
+        field(mut expected, canonical)
+    }
+    if expected != spawn.request {
+        return Error(Mismatch(id))
+    }
+    let end = child.frames[1].request
+    let result_body = join_body(end, 2)?
+    let mut delivery: Bytes = [4]
+    put(mut delivery, id)
+    list.push(mut delivery, end[1])
+    list.append(mut delivery, result_body)
+    list.push(mut delivery, 0)
+    if join_body(joined.answer, 0)? != delivery {
+        return Error(Mismatch(id))
+    }
+    let mut offset = 0u64
+    if end[1] == 0 {
+        if list.len(read_field(result_body, mut offset)?) != 8
+            || varint(result_body, mut offset)? != 0 {
+            return Error(Corrupt)
+        }
+    } else if end[1] == 1 {
+        let causes = positive(result_body, mut offset)?
+        for _ in 0u64 .. causes {
+            let reason = flag(result_body, mut offset, 8)?
+            let _ = fixed(result_body, mut offset, 8)?
+            if reason == 4 {
+                let message = read_field(result_body, mut offset)?
+                let capacity = varint(result_body, mut offset)?
+                if capacity != 0 && capacity < list.len(message) {
+                    return Error(Corrupt)
+                }
+            } else if reason == 6 {
+                let _ = fixed(result_body, mut offset, 16)?
+            }
+        }
+    } else {
+        return Error(Corrupt)
+    }
+    let residual = varint(result_body, mut offset)?
+    if residual > budget
+        || varint(result_body, mut offset)? != 0
+        || offset != list.len(result_body) {
+        return Error(Corrupt)
+    }
+    dispatch(mut world, 0, Spawn(id), id, Waiting)?
+    if simulator.sim.register(mut world) != id {
+        return Error(Mismatch(id))
+    }
+    if list.len(flat) >= 7 && list.word_le::[u16](flat, 4) == 1 {
+        let _ = simulator.handover.decode(flat, false) ?=> |_| Corrupt
+        dispatch(mut world, id, Handover(flat[6]), int.widen(flat[6]), Ready)?
+    }
+    dispatch(mut world, id, End(id), id, Done)?
+    if !simulator.sim.wake(mut world, 0) {
+        return Error(Mismatch(id))
+    }
+    dispatch(mut world, 0, Join(id), id, Ready)?
+    Ok(budget - residual)
+}
+
+fn provider_step(
+    mut world: simulator.sim.World,
+    kinds: Bytes,
+    grants: Bytes,
+    choice: Frame,
+    issue: Frame,
+    done: Frame,
+) -> Result[u8, Fault] {
+    let mut at = 0u64
+    if positive(choice.answer, mut at)? != issue.task || issue.task != done.task {
+        return Error(Mismatch(issue.task))
+    }
+    at = 1
+    let object = positive(issue.request, mut at)?
+    let op = issue.request[0]
+    let kind = match op {
+        1 => 0u8,
+        10 | 11 | 184 => 2u8,
+        12 => 4u8,
+        13 => 5u8,
+        18 => 3u8,
+        20 => 1u8,
+        _ => return Error(UnsupportedFrame(op)),
+    }
+    if object > list.len(kinds) || kinds[object - 1] != kind {
+        return Error(Mismatch(object))
+    }
+    let mut offset = 1u64
+    let value = varint(done.answer, mut offset)?
+    let ok = done.answer[0] == 0
+    if !ok
+        && (
+            done.answer[0] != 1
+                || value != 0
+                || octet(done.answer, mut offset)? != 5
+                || positive(done.answer, mut offset)? > 4095
+        ) {
+        return Error(Corrupt)
+    }
+    if op == 1 || op == 18 {
+        if octet(issue.request, mut at)? != 18 {
+            return Error(Corrupt)
+        }
+        let room = varint(issue.request, mut at)?
+        if room > 65536 || varint(issue.request, mut at)? != 0 {
+            return Error(Corrupt)
+        }
+        let n = if op == 18 {
+            varint(done.answer, mut offset)?
+        } else {
+            value
+        }
+        if n > room
+            || (!ok && n != 0)
+            || (op == 18 && (value != 0 || (ok && n != room) || issue.request[at] != 0))
+            || (op == 1 && issue.request[at] == 0) {
+            return Error(Corrupt)
+        }
+    } else if op == 10 || op == 11 || op == 184 {
+        if issue.request[at] != 0 {
+            return Error(Corrupt)
+        }
+    } else if op == 20 {
+        if issue.request[at] != 17 {
+            return Error(Corrupt)
+        }
+        let address = read_field(done.answer, mut offset)?
+        if ok && (value == 0 || !listen_reply(grants, address)?) {
+            return Error(Mismatch(object))
+        }
+        if !ok && !list.is_empty(address) {
+            return Error(Corrupt)
+        }
+    } else if varint(done.answer, mut offset)? != value {
+        return Error(Corrupt)
+    }
+    let point: simulator.sim.Crossing = match op {
+        1 => FsOp(object),
+        10 | 11 | 184 => ClockOp(object),
+        18 => RandomOp(object),
+        20 => NetOp(object),
+        _ => Publish(object),
+    }
+    dispatch(mut world, 0, point, object, Ready)?
+    Ok(op)
+}
+
+// One ready unit per turn. The provider plans advance only for their own
+// operations. The tape supplies the observed answers, never a live host.
+pub fn schedule(b: Bytes, expected: Header, launch: Launch) -> Result[Receipt, Fault] {
+    let profile = simulator.sim.Profile(strategy: Uniform, skew: SkewOff, deferral: 0)
+    drive_schedule(b, expected, launch, simulator.sim.start(launch.seed, profile, true))
+}
+
+pub fn replay_schedule(
+    b: Bytes,
+    expected: Header,
+    launch: Launch,
+    receipt: Receipt,
+) -> Result[(), Fault] {
+    let source = simulator.sim.parse(receipt.recording.token) ?=> |_| Corrupt
+    let SkewOff = source.mode else {
+        return Error(Mismatch(0))
+    }
+    if source.seed != launch.seed {
+        return Error(Mismatch(0))
+    }
+    let scripted = simulator.sim.replay_traced(take source, launch.build) ?=> |_| Mismatch(0)
+    let replayed = drive_schedule(b, expected, launch, take scripted)?
+    if replayed != receipt {
+        return Error(Mismatch(0))
+    }
+    Ok(())
+}
+
+fn drive_schedule(
+    b: Bytes,
+    expected: Header,
+    launch: Launch,
+    take initial: simulator.sim.World,
+) -> Result[Receipt, Fault] {
+    let index = scan(b)?
+    if index.header != expected
+        || expected.kind != 1
+        || expected.chooser != 0
+        || expected.bound != 0
+        || expected.policy != 0
+        || !index.complete {
+        return Error(Mismatch(0))
+    }
+    let mut refs: List[Bytes] = []
+    let root = stream_frames(b, index, 0, mut refs)?
+    let mut pos = 0u64
+    let kinds = slots(expected, launch, root.frames, mut pos)?
+    let mut world = take initial
+    let _ = simulator.sim.register(mut world)
+    let mut disk_plan = simulator.sim.plan(launch.seed, Disk)
+    let mut tcp_plan = simulator.sim.plan(launch.seed, Tcp)
+    let mut disk: List[u64] = []
+    let mut tcp: List[u64] = []
+    let mut helpers = 0u64
+    let mut spent = 0u64
+    while pos < list.len(root.frames) && root.frames[pos].tag != 10 {
+        if root.frames[pos].tag == 3 && list.contains(kinds, 9) {
+            let spawn = next_tag(root.frames, mut pos, 3)?
+            let joined = next_tag(root.frames, mut pos, 78)?
+            helpers += 1
+            let cost = helper(mut world, b, index, helpers, spawn, joined)?
+            if cost > int.U64_MAX - spent {
+                return Error(Corrupt)
+            }
+            spent += cost
+        } else {
+            let choice = next_tag(root.frames, mut pos, 6)?
+            let issue = next_tag(root.frames, mut pos, 1)?
+            let done = next_tag(root.frames, mut pos, 66)?
+            let op = provider_step(mut world, kinds, expected.grants, choice, issue, done)?
+            if op == 1 {
+                list.push(mut disk, std.sim.world.word(mut disk_plan))
+            }
+            if op == 20 {
+                list.push(mut tcp, std.sim.world.word(mut tcp_plan))
+            }
+        }
+    }
+    let end = next_tag(root.frames, mut pos, 10)?
+    if pos != list.len(root.frames)
+        || helpers + 1 != map.len(index.streams)
+        || !list.is_empty(refs)
+        || !map.is_empty(index.blobs)
+        || list.len(end.request) != 8
+        || !list.starts_with(end.request, [0, 0, 4])
+        || list.word_le::[u32](end.request, 3) > 100
+        || end.request[7] != 0 {
+        return Error(Corrupt)
+    }
+    let recording = simulation.capture(
+        take world,
+        launch.build,
+        simulator.sim.trace_digest,
+        simulator.sim.recording,
+        simulator.sim.encode,
+    )
+        ?=> |_| Corrupt
+    Ok(Receipt(recording: take recording, helpers, spent, disk: take disk, tcp: take tcp))
+}
+
+pub fn worker_schedule(
+    b: Bytes,
+    expected: Header,
+    launch: Launch,
+) -> Result[simulator.sim.WorkerTrace, Fault] {
+    let index = scan(b)?
+    if expected != index.header || expected.kind != 1 || expected.bound == 0 || expected.bound > 65535
+        || expected.policy != 0 || expected.chooser != 0 || map.len(index.streams) != 1 || !index.complete {
+        return Error(Mismatch(0))
+    }
+    let mut refs: List[Bytes] = []
+    let root = stream_frames(b, index, 0, mut refs)?
+    let mut pos = 0u64
+    let kinds = slots(expected, launch, root.frames, mut pos)?
+    if !list.contains(kinds, 9) {
+        return Error(Mismatch(0))
+    }
+    let mut events: List[simulator.sim.WorkerEdge] = []
+    let mut chain = 0u64
+    let mut pending = 0u64
+    let mut handle = 0u64
+    let mut operation_id = 0u64
+    let profile = simulator.sim.Profile(strategy: Uniform, skew: SkewOff, deferral: 0)
+    let mut world = simulator.sim.start(launch.seed, profile, true)
+    let _ = simulator.sim.register(mut world)
+    for loc in index.blocks {
+        let seq = loc.sequence
+        if seq == 0 {
+            continue
+        }
+        if seq > list.len(kinds) && loc.flags != 2 {
+            if pending == 0 {
+                let row = next_tag(root.frames, mut pos, 8)?
+                if !list.starts_with(row.request, [0, 6]) {
+                    return Error(Mismatch(seq))
+                }
+                let mut at = 2u64
+                let v = read_field(row.request, mut at)?
+                if list.word_le::[u64](v, 1) != expected.bound || list.word_le::[u64](v, 9) != seq
+                    || list.word_le::[u64](v, 81) != chain {
+                    return Error(Mismatch(seq))
+                }
+                let edge = simulator.sim.WorkerEdge(
+                    worker: row.task, sequence: seq, ordinal: list.word_le(v, 17),
+                    previous: list.word_le(v, 25), tag: v[0], object: list.word_le(v, 33),
+                    prior: list.word_le(v, 41), source: list.word_le(v, 49),
+                    argument: list.word_le(v, 57), expected: list.word_le(v, 65), observed: list.word_le(v, 73),
+                )
+                if edge.tag == 35 {
+                    pending = row.task
+                    handle = edge.object
+                    operation_id = edge.argument
+                }
+                list.push(mut events, edge)
+            } else {
+                let choice = next_tag(root.frames, mut pos, 6)?
+                let issue = next_tag(root.frames, mut pos, 1)?
+                let done = next_tag(root.frames, mut pos, 66)?
+                let op = provider_step(mut world, kinds, expected.grants, choice, issue, done)?
+                let mut at = 1u64
+                let obj = positive(issue.request, mut at)?
+                if issue.task != pending || int.widen::[u8, u64](op) != operation_id
+                    || int.widen::[u8, u64](kinds[obj - 1]) + 1 != handle {
+                    return Error(Mismatch(seq))
+                }
+                let tag = match op {
+                    1 => 19u8,
+                    18 => 20u8,
+                    20 => 17u8,
+                    12 | 13 => 13u8,
+                    _ => 16u8,
+                }
+                list.push(mut events, simulator.sim.WorkerEdge(
+                    worker: pending, sequence: seq, ordinal: 0, previous: 0, tag, object: obj,
+                    prior: 0, source: 0, argument: 0, expected: 0, observed: 0,
+                ))
+                pending = 0
+            }
+        }
+        let mut link: Bytes = []
+        list.put_word_le(mut link, chain)
+        list.append(mut link, list.slice(b, loc.offset + 20 + loc.size, loc.offset + 28 + loc.size))
+        chain = std.check.xxh3(link, 0, 16)
+    }
+    let end = next_tag(root.frames, mut pos, 10)?
+    if pending != 0 || pos != list.len(root.frames) || list.len(end.request) != 8
+        || !list.starts_with(end.request, [0, 0, 4]) || list.word_le::[u32](end.request, 3) > 100 || end.request[7] != 0 {
+        return Error(Corrupt)
+    }
+    Ok(simulator.sim.verify_workers(expected.bound, events) ?=> |_| Corrupt)
+}
+
+fn listen_reply(rules: Bytes, address: Bytes) -> Result[bool, Fault] {
+    if list.len(address) != 19 || address[0] > 1 || !list.starts_with(rules, [1]) {
+        return Error(Corrupt)
+    }
+    let hi: u64 = list.word_le(address, 1)
+    let lo: u64 = list.word_le(address, 9)
+    let port: u16 = list.word_le(address, 17)
+    if port == 0 || (address[0] == 0 && (hi != 0 || lo > 0xffffffff))
+        || (address[0] == 1 && ((hi == 0 && lo >> 32 == 0xffff) || hi >> 54 == 0x3fa)) {
+        return Ok(false)
+    }
+    let mut at = 1u64
+    let count = varint(rules, mut at)?
+    let mut found = false
+    for _ in 0u64 .. count {
+        let tag = octet(rules, mut at)?
+        let dir = if tag == 9 { flag(rules, mut at, 0)? } else { tag }
+        let family = octet(rules, mut at)?
+        if dir == 4 {
+            let _ = read_field(rules, mut at)?
+            let _ = read_field(rules, mut at)?
+        } else if dir == 0 || dir == 1 || dir == 6 || dir == 7 {
+            let row = fixed(rules, mut at, 21)?
+            if dir == 1 && family == address[0] && port >= list.word_le::[u16](row, 17)
+                && port <= list.word_le::[u16](row, 19) {
+                let width = if family == 0 { 32u64 } else { 128u64 }
+                let bits: u64 = int.widen(row[16])
+                if bits > width { return Error(Corrupt) }
+                let shift = width - bits
+                let h: u64 = list.word_le(row, 0)
+                let l: u64 = list.word_le(row, 8)
+                if bits == 0 || (shift >= 64 && hi >> (shift - 64) == h >> (shift - 64))
+                    || (shift < 64 && hi == h && lo >> shift == l >> shift) {
+                    found = true
+                }
+            }
+        } else { return Error(UnsupportedFrame(dir)) }
+    }
+    Ok(found && at == list.len(rules))
+}

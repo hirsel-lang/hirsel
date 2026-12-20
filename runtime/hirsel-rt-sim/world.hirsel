@@ -1,0 +1,385 @@
+pub type State: key = Ready | Running | Waiting | Idle | Sleep(u64) | Wall(u64) | Outside | Done
+
+pub type Domain: ordered + key = ClockStep | Timer | Channel | Net | Udp | Fs | Custom
+
+pub type Event: ordered + key {
+    at: u64,
+    domain: Domain,
+    object: u64,
+    seq: u64,
+}
+
+pub type Step: key =
+    Dispatch(u64)
+    | Arrival(Lane, u64)
+    | Due(u64, List[Event])
+    | WallDue(u64, List[Event])
+    | WokeIdle
+    | OutsideWait
+    | Deadlock
+    | Complete
+    | Busy(u64)
+
+type Pending {
+    step: u64,
+    tag: u64,
+}
+
+pub opaque type World {
+    seed: u64,
+    config: Profile,
+    chooser: Chooser,
+    skew: std.sim.world.Plan,
+    units: List[State],
+    current: Option[u64],
+    last: Option[u64],
+    bias: bool,
+    crossings: u64,
+    lanes: Map[Lane, Deque[Pending]],
+    events: Heap[Event],
+    live: Map[u64, Event],
+    serial: u64,
+    now: u64,
+    wall: u64,
+    target: u64,
+}
+
+fn init(seed: u64, config: Profile, take script: Source) -> World {
+    World(
+        seed,
+        config,
+        chooser: chooser(seed, config.strategy, take script),
+        skew: stream("hirsel.sim-clock-skew.v1", seed, [0, 0, 0, 0, 0, 0, 0, 0]),
+        units: [],
+        current: None,
+        last: None,
+        bias: false,
+        crossings: 0,
+        lanes: map.new(),
+        events: heap.new(),
+        live: map.new(),
+        serial: 0,
+        now: 0,
+        wall: 0,
+        target: 0,
+    )
+}
+
+pub fn start(seed: u64, config: Profile, record: bool) -> World {
+    trace_world(init(seed, config, Seeded), record)
+}
+
+fn trace_world(take w: World, record: bool) -> World {
+    let mut world = take w
+    if record {
+        world
+            .chooser
+            .record = Some(Log(
+            script: Script(choices: map.new(), skew: Some(map.new())),
+            decisions: [],
+            crossings: [],
+        ))
+    }
+    take world
+}
+
+// Keep the decisions made by the scripted scheduler so that replay can
+// independently attest its crossings against the recording.
+pub fn replay_traced(take token: Token, build: u64) -> Result[World, String] {
+    Ok(trace_world(replay(take token, build, false)?, true))
+}
+
+pub fn replay(take token: Token, build: u64, allow_drift: bool) -> Result[World, String] {
+    if token.build != build && !allow_drift {
+        return Error("simulation build mismatch")
+    }
+    let config = profile(token.seed, Some(Uniform), Some(token.mode))
+    let Token(seed, script: take script, ..) = take token
+    Ok(init(seed, config, Sparse(take script)))
+}
+
+pub fn recording(take w: World, build: u64) -> Option[Token] {
+    let World(seed, config, chooser: take c, ..) = take w
+    let Chooser(record: take record, ..) = take c
+    let Some(take log) = take record else {
+        return None
+    }
+    let Log(script: take script, ..) = take log
+    Some(Token(build, seed, mode: config.skew, script: take script))
+}
+
+pub fn register(mut w: World) -> u64 {
+    let id = list.len(w.units)
+    list.push(mut w.units, Ready)
+    id
+}
+
+pub fn now(w: World) -> u64 {
+    w.now
+}
+
+pub fn state(w: World, unit: u64) -> Option[State] {
+    option.copied(list.get(w.units, unit))
+}
+
+pub fn wake(mut w: World, unit: u64) -> bool {
+    if unit >= list.len(w.units) {
+        return false
+    }
+    match w.units[unit] {
+        Running | Ready | Done => false,
+        _ => {
+            w.units[unit] = Ready
+            true
+        },
+    }
+}
+
+fn skew_delta(mut w: World) -> u64 {
+    if let SkewOff = w.config.skew {
+        return 0
+    }
+    let mut live = 0u64
+    for s in w.units {
+        if s != Done {
+            live += 1
+        }
+    }
+    if live <= 1 {
+        return 0
+    }
+    if let Sparse(script) = w.chooser.script {
+        if let Some(rows) = script.skew {
+            return option.unwrap_or(option.copied(map.get(rows, w.crossings)), 0)
+        }
+    }
+    jitter(mut w.skew, w.config.skew)
+}
+
+pub fn cross(mut w: World, unit: u64, point: Point, after: State) -> bool {
+    if w.current != Some(unit) || after == Running {
+        return false
+    }
+    w.crossings += 1
+    w.bias = switch_bias(point.kind)
+    if let Some(mut log) = w.chooser.record {
+        record_crossing(mut log, w.crossings, unit, w.now, point)
+    }
+    w.current = None
+    w.units[unit] = match after {
+        Sleep(at) if at <= w.now => Ready,
+        Wall(at) if at <= w.wall => Ready,
+        _ => after,
+    }
+    let delta = skew_delta(mut w)
+    if delta > 0 {
+        if let Some(mut log) = w.chooser.record {
+            if let Some(mut rows) = log.script.skew {
+                map.insert(mut rows, w.crossings, delta)
+            }
+        }
+        w.target = int.saturating_add(w.now, delta)
+    }
+    true
+}
+
+pub fn enqueue(mut w: World, lane: Lane, tag: u64) {
+    let mut q = option.unwrap_or(map.remove(mut w.lanes, lane), deque.new())
+    deque.push_back(mut q, Pending(step: w.crossings, tag))
+    map.insert(mut w.lanes, lane, take q)
+}
+
+pub fn schedule(mut w: World, at: u64, domain: Domain, object: u64) -> Option[Event] {
+    if at < w.now || domain == Timer {
+        return None
+    }
+    let e = Event(at, domain, object, seq: w.serial)
+    w.serial += 1
+    map.insert(mut w.live, e.seq, e)
+    heap.push(mut w.events, e)
+    Some(e)
+}
+
+pub fn cancel(mut w: World, event: Event) -> bool {
+    if option.copied(map.get(w.live, event.seq)) != Some(event) {
+        return false
+    }
+    let _ = map.remove(mut w.live, event.seq)
+    true
+}
+
+fn next_time(mut w: World, wall: bool) -> Option[u64] {
+    let mut first: Option[u64] = None
+    if !wall {
+        loop {
+            let Some(e) = option.copied(heap.peek(w.events)) else {
+                break
+            }
+            if option.is_some(map.get(w.live, e.seq)) {
+                first = Some(e.at)
+                break
+            }
+            let _ = heap.pop(mut w.events)
+        }
+    }
+    for s in w.units {
+        let at = match s {
+            Sleep(t) if !wall => t,
+            Wall(t) if wall => t,
+            _ => continue,
+        }
+        if option.is_none(first) || at < option.unwrap(first) {
+            first = Some(at)
+        }
+    }
+    first
+}
+
+fn due(mut w: World, at: u64, wall: bool) -> Step {
+    let mut events: List[Event] = []
+    if wall {
+        w.wall = at
+    } else {
+        w.now = at
+        loop {
+            let Some(e) = option.copied(heap.peek(w.events)) else {
+                break
+            }
+            if e.at > at {
+                break
+            }
+            let event = option.unwrap(heap.pop(mut w.events))
+            if option.is_some(map.remove(mut w.live, event.seq)) {
+                list.push(mut events, event)
+            }
+        }
+    }
+    for i in 0 .. list.len(w.units) {
+        if w.units[i]
+            == (
+                if wall {
+                    Wall(at)
+                } else {
+                    Sleep(at)
+                }
+            ) {
+            w.units[i] = Ready
+            list.push(mut events, Event(at, domain: Timer, object: i, seq: 0))
+        }
+    }
+    list.sort_ordered(mut events)
+    permute(mut w.chooser, mut events)
+    if wall {
+        WallDue(at, take events)
+    } else {
+        Due(at, take events)
+    }
+}
+
+pub fn step(mut w: World) -> Step {
+    if let Some(unit) = w.current {
+        return Busy(unit)
+    }
+    if w.target > w.now {
+        if let Some(at) = next_time(mut w, false) {
+            if at <= w.target {
+                return due(mut w, at, false)
+            }
+        }
+        w.now = w.target
+    }
+    let mut moves: List[Move] = []
+    let mut idle = false
+    let mut outside = false
+    let mut waiting = false
+    for i in 0 .. list.len(w.units) {
+        match w.units[i] {
+            Ready => list.push(mut moves, Run(i)),
+            Idle => {
+                idle = true
+            },
+            Outside => {
+                outside = true
+            },
+            Waiting => {
+                waiting = true
+            },
+            _ => (),
+        }
+    }
+    let ready = list.len(moves)
+    for (lane, _) in w.lanes {
+        list.push(mut moves, Deliver(lane))
+    }
+    if !list.is_empty(moves) {
+        list.sort_ordered(mut moves)
+        let mut overdue: List[u64] = []
+        for i in ready .. list.len(moves) {
+            let Deliver(lane) = moves[i] else {
+                fail("lane ordering")
+            }
+            let q = option.unwrap(map.get(w.lanes, lane))
+            if w.crossings - option.unwrap(deque.front(q)).step >= w.config.deferral {
+                list.push(mut overdue, i)
+            }
+        }
+        let chosen = pick(mut w.chooser, moves, ready, overdue, w.last, w.bias)
+        return match chosen {
+            Run(i) => {
+                w.units[i] = Running
+                w.current = Some(i)
+                w.last = Some(i)
+                Dispatch(i)
+            },
+            Deliver(lane) => {
+                let mut q = option.unwrap(map.remove(mut w.lanes, lane))
+                let item = option.unwrap(deque.pop_front(mut q))
+                if !deque.is_empty(q) {
+                    map.insert(mut w.lanes, lane, take q)
+                }
+                Arrival(lane, item.tag)
+            },
+        }
+    }
+    if idle {
+        for i in 0 .. list.len(w.units) {
+            if w.units[i] == Idle {
+                w.units[i] = Ready
+            }
+        }
+        return WokeIdle
+    }
+    if let Some(at) = next_time(mut w, false) {
+        return due(mut w, at, false)
+    }
+    if let Some(at) = next_time(mut w, true) {
+        return due(mut w, at, true)
+    }
+    if outside {
+        OutsideWait
+    } else if waiting {
+        Deadlock
+    } else {
+        Complete
+    }
+}
+
+pub fn sleep_on(
+    mut w: World,
+    unit: u64,
+    clocks: std.sim.world.Clocks,
+    index: u64,
+    deadline: u64,
+) -> bool {
+    let after: State = match std.sim.world.reach(clocks, index, deadline) {
+        None => Waiting,
+        Some(at) => Sleep(at),
+    }
+    cross(mut w, unit, Point(kind: ClockOp(index), object: Some(index), phase: Before), after)
+}
+
+/// After the explicit prefix, use the seeded uniform chooser with its deferral guard.
+pub fn dense(seed: u64, config: Profile, take indices: List[u16]) -> World {
+    let uniform = Profile(strategy: Uniform, skew: config.skew, deferral: config.deferral)
+    init(seed, uniform, Dense(take indices))
+}

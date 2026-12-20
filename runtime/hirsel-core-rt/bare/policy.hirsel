@@ -1,0 +1,154 @@
+const use_words: Inline[u64,5] = [0x63616d, 0x796669726576, 0x66646b, 0x747365676964, 0x70617277]
+const use_bits: Inline[u64,5] = [3, 1, 128, 262144, 32]
+const use_len: Inline[u64,5] = [3, 6, 3, 6, 4]
+
+@private_kernel
+fn secret_policy(p: u64, n: u64) -> u64 noalloc {
+    let mut uses = 0
+    let mut ok = core_text(p, n)
+    let mut start = 0
+    while ok && start <= n {
+        let mut i = start
+        while i < n && rt.load8(p + i) != 32 { i = i + 1 }
+        let mut word = 0
+        while word < 40 && (rt.load64(rt.global(use_len) + word) != i - start || !equal(p + start, rt.global(use_words) + word, i - start)) {
+            word = word + 8
+        }
+        ok = word < 40
+        if ok { uses = uses | rt.load64(rt.global(use_bits) + word) }
+        start = i + 1
+    }
+    if ok { uses } else { 0 }
+}
+
+@private_kernel
+fn policy_text(p: u64, mask: u64) -> u64 noalloc {
+    let mut i = 0
+    let mut n = 0
+    let mut left = mask
+    while i < 40 {
+        let bits = rt.load64(rt.global(use_bits) + i)
+        if (left & bits) == bits {
+            if n > 0 {
+                rt.store8(p + n, 32)
+                n = n + 1
+            }
+            let size = rt.load64(rt.global(use_len) + i)
+            rt.copy(p + n, rt.global(use_words) + i, size)
+            n = n + size
+            left = left ^ bits
+        }
+        i = i + 8
+    }
+    n
+}
+
+@private_kernel
+fn mac256(material: u64, size: u64, data: u64, n: u64, out: u64) noalloc {
+    let key = rt.stack_alloc(96, 8)
+    rt.zero(key, 96)
+    if size > 64 { hash_parts(0, material, size, key) }
+    else { rt.copy(key, material, size) }
+    let mut i = 0
+    while i < 64 {
+        rt.store8(key + i, rt.load8(key + i) ^ 54)
+        i = i + 1
+    }
+    hash_parts(key, data, n, key + 64)
+    i = 0
+    while i < 64 {
+        rt.store8(key + i, rt.load8(key + i) ^ 106)
+        i = i + 1
+    }
+    hash_parts(key, key + 64, 32, out)
+    rt.wipe(key, 96)
+}
+
+@private_kernel
+fn buffer_valid(buf: u64) -> bool noalloc {
+    buf != 0 && rt.load64(buf + 8) <= 0x1fffffffffffffbf && valid_span(rt.load64(buf), rt.load64(buf + 8))
+}
+
+@private_kernel
+pub fn hirsel_core_secret_verify_hmac_sha256(ctx: u64, handle: u64, input: u64, tag: u64, site: u64) -> Outcome noalloc {
+    let state = core_state(ctx)
+    let mut result = denied()
+    if state != 0 && buffer_valid(input) && buffer_valid(tag) && rt.load64(tag + 8) == 32 {
+        acquire_tape(state)
+        let row = bound(state, handle, 11)
+        if row != 0 {
+            let b = rt.borrow(Binding, row)
+            if (b.policy & 1) != 0 {
+                let check = rt.stack_alloc(32, 8)
+                mac256(b.secret, b.length, rt.load64(input), rt.load64(input + 8), check)
+                let mut diff = 0
+                let mut i = 0
+                while i < 32 {
+                    diff = diff | (rt.load8(check + i) ^ rt.load8(rt.load64(tag) + i))
+                    i = i + 1
+                }
+                rt.wipe(check, 32)
+                result = success(if diff == 0 { 1 } else { 0 }, 0)
+            }
+        }
+        release_tape(state)
+    }
+    result
+}
+
+@private_kernel
+fn derive_bound(ctx: u64, handle: u64, prefix: u64, tail: u64, uses: u64, digest: bool) -> Outcome noalloc {
+    let state = core_state(ctx)
+    let mut result = denied()
+    if state != 0 && buffer_valid(prefix) && buffer_valid(tail) && buffer_valid(uses) {
+        acquire_tape(state)
+        let t = rt.borrow_mut(TapeRun, state)
+        let row = bound(state, handle, 11)
+        let policy = secret_policy(rt.load64(uses), rt.load64(uses + 8))
+        if row != 0 && policy != 0 && (policy & 32) == 0 && (!digest || (policy & 0x40080) == 0) {
+            let b = rt.borrow(Binding, row)
+            let a = rt.load64(prefix + 8)
+            let z = rt.load64(tail + 8)
+            let size = a + b.length + (if digest { z } else { 0 })
+            let need = if digest { 262144 } else { 128 }
+            let cost = bytes[Binding] + 41
+            if (b.policy & need) != 0 && (!digest || a + z != 0) && size + cost <= rt.load64(t.input) - t.charge {
+                let raw = core_pages(size)
+                let entry = core_pages(cost)
+                if raw != 0 && entry != 0 {
+                    let child = rt.borrow_mut(Binding, entry + 8)
+                    child.kind = 11
+                    child.handle = new_handle()
+                    child.secret = entry + 8 + bytes[Binding]
+                    child.length = 32
+                    child.policy = policy
+                    child.holders = 1
+                    rt.copy(raw, rt.load64(prefix), a)
+                    rt.copy(raw + a, b.secret, b.length)
+                    if digest {
+                        rt.copy(raw + a + b.length, rt.load64(tail), z)
+                        hash_parts(0, raw, size, child.secret)
+                    } else { mac256(raw, size, rt.load64(tail), z, child.secret) }
+                    rt.wipe(raw, size)
+                    rt.store64(entry, t.derived)
+                    t.derived = entry
+                    t.charge = t.charge + cost
+                    result = success(child.handle, 0)
+                } else { release(entry, cost) }
+                release(raw, size)
+            }
+        }
+        release_tape(state)
+    }
+    result
+}
+
+@private_kernel
+pub fn hirsel_core_secret_derive_hmac_sha256(ctx: u64, handle: u64, prefix: u64, data: u64, uses: u64, site: u64) -> Outcome noalloc {
+    derive_bound(ctx, handle, prefix, data, uses, false)
+}
+
+@private_kernel
+pub fn hirsel_core_secret_derive_digest(ctx: u64, handle: u64, alg: u32, prefix: u64, inner: u32, suffix: u64, uses: u64, site: u64) -> Outcome noalloc {
+    if alg == 1u32 && inner == 0u32 { derive_bound(ctx, handle, prefix, suffix, uses, true) } else { denied() }
+}

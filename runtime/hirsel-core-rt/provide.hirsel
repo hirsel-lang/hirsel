@@ -1,0 +1,363 @@
+pub type Vocab: plain + key =
+    NetPort
+    | DirPort
+    | ExecPort
+    | ProcessPort
+    | StdoutPort
+    | StderrPort
+    | RandomPort
+
+pub type Fault: plain + key =
+    Withdrawn
+    | Closed
+    | WrongPort
+    | InvalidCall
+    | BadReply
+    | Cancelled
+    | Full
+    | Denied
+    | TimedOut
+    | CapacityShort(u64, u64)
+
+pub opaque type Handle: plain + key {
+    owner: u64,
+    slot: u64,
+    generation: u64,
+    vocab: Vocab,
+}
+
+pub opaque type Ticket: plain + key {
+    port: Handle,
+    id: u64,
+}
+
+pub type Request: key {
+    opcode: u64,
+    words: List[u64],
+    payload: Bytes,
+    capacity: u64,
+    deadline: Option[u64],
+}
+
+pub type Response: key {
+    value: u64,
+    payload: Bytes,
+}
+
+pub type Wake: plain + key = Task(u64) | Detached(u64)
+
+type Call {
+    wake: Wake,
+    request: Request,
+    staged: Bytes,
+    held: bool,
+    outcome: Option[Result[Response, Fault]],
+}
+
+type Cell {
+    handle: Handle,
+    live: bool,
+    sealed: bool,
+    room: u64,
+    spare: u64,
+    pending: Deque[u64],
+    ids: Map[u64, bool],
+    sockets: Map[u64, SocketState],
+    notices: Deque[Released],
+}
+
+pub opaque type Cells {
+    owner: u64,
+    next: u64,
+    slots: List[Cell],
+    calls: Map[Ticket, Call],
+    ready: Deque[Wake],
+}
+
+pub fn cells(owner: u64) -> Cells {
+    Cells(owner, next: 0, slots: [], calls: map.new(), ready: deque.new())
+}
+
+fn cell(h: Handle, room: u64, spare: u64) -> Cell {
+    Cell(
+        handle: h,
+        room,
+        spare,
+        live: true,
+        sealed: false,
+        pending: deque.new(),
+        ids: map.new(),
+        sockets: map.new(),
+        notices: deque.new(),
+    )
+}
+
+pub fn open(mut c: Cells, vocab: Vocab, room: u64, spare: u64) -> Handle {
+    for slot in 0u64 .. list.len(c.slots) {
+        let old = c.slots[slot].handle
+        if !c.slots[slot].live && old.vocab == vocab && old.generation < 0xffffffffffffffff {
+            let h = Handle(owner: c.owner, slot, generation: old.generation + 1, vocab)
+            c.slots[slot] = cell(h, room, spare)
+            return h
+        }
+    }
+    let h = Handle(owner: c.owner, slot: list.len(c.slots), generation: 1, vocab)
+    list.push(mut c.slots, cell(h, room, spare))
+    h
+}
+
+pub fn live(c: Cells, h: Handle) -> bool {
+    h.owner == c.owner
+        && h.slot < list.len(c.slots)
+        && c.slots[h.slot].live
+        && c.slots[h.slot].handle == h
+}
+
+pub fn seal(mut c: Cells, h: Handle) -> Result[(), Fault] {
+    if !live(c, h) {
+        return Error(Withdrawn)
+    }
+    c.slots[h.slot].sealed = true
+    Ok(())
+}
+
+pub fn issue(mut c: Cells, h: Handle, wake: Wake, take request: Request) -> Result[Ticket, Fault] {
+    if !live(c, h) {
+        return Error(Withdrawn)
+    }
+    if c.slots[h.slot].sealed {
+        return Error(Closed)
+    }
+    if let Detached(_) = wake {
+        if h.vocab != NetPort {
+            return Error(Denied)
+        }
+    }
+    if c.next == 0xffffffffffffffff || c.slots[h.slot].room == 0 {
+        return Error(Full)
+    }
+    c.next += 1
+    let ticket = Ticket(port: h, id: c.next)
+    c.slots[h.slot].room -= 1
+    deque.push_back(mut c.slots[h.slot].pending, ticket.id)
+    map.insert(mut c.slots[h.slot].ids, ticket.id, true)
+    map.insert(
+        mut c.calls,
+        ticket,
+        Call(wake, request: take request, staged: [], held: false, outcome: None),
+    )
+    Ok(ticket)
+}
+
+pub fn next(mut c: Cells, h: Handle) -> Result[Option[Ticket], Fault] {
+    if !live(c, h) {
+        return Error(Withdrawn)
+    }
+    if notice_due(c.slots[h.slot]) {
+        return Ok(None)
+    }
+    while let Some(id) = deque.pop_front(mut c.slots[h.slot].pending) {
+        let ticket = Ticket(port: h, id)
+        let held = map.update(
+            mut c.calls,
+            ticket,
+            scoped fn(mut call: Call) -> bool {
+                if option.is_some(call.outcome) {
+                    return false
+                }
+                call.held = true
+                true
+            },
+        )
+        if held == Some(true) {
+            return Ok(Some(ticket))
+        }
+    }
+    Ok(None)
+}
+
+pub fn request(c: Cells, ticket: Ticket) -> Option[View[Request]] in c {
+    let Some(call) = map.get(c.calls, ticket) else {
+        return None
+    }
+    if !call.held || option.is_some(call.outcome) {
+        return None
+    }
+    Some(call.request)
+}
+
+pub fn word(c: Cells, ticket: Ticket, index: u64) -> u64 {
+    let Some(q) = request(c, ticket) else {
+        return 0
+    }
+    if index == 0 {
+        return q.opcode
+    }
+    if index > list.len(q.words) {
+        return 0
+    }
+    q.words[index - 1]
+}
+
+pub fn payload_prefix(
+    c: Cells,
+    ticket: Ticket,
+    max: u64,
+    mut out: Bytes,
+    room: u64,
+) -> Result[u64, Fault] {
+    let Some(q) = request(c, ticket) else {
+        return Ok(0)
+    }
+    let n = list.len(q.payload)
+    let count = if n < max {
+        n
+    } else {
+        max
+    }
+    if count > room {
+        return Error(CapacityShort(count, room))
+    }
+    list.append(mut out, list.slice(q.payload, 0, count))
+    Ok(n - count)
+}
+
+pub fn fill(mut c: Cells, h: Handle, ticket: Ticket, payload: Bytes) -> Result[u64, Fault] {
+    if ticket.port != h || !live(c, h) {
+        return Ok(0)
+    }
+    let spare = c.slots[h.slot].spare
+    let Some(
+        accepted,
+    ) = map.update(
+        mut c.calls,
+        ticket,
+        scoped fn(mut call: Call) -> Result[u64, Fault] {
+            if !call.held || option.is_some(call.outcome) {
+                return Ok(0)
+            }
+            let offered = call.request.capacity - list.len(call.staged)
+            let n = if list.len(payload) > offered {
+                offered
+            } else {
+                list.len(payload)
+            }
+            if n > spare {
+                return Error(CapacityShort(n, spare))
+            }
+            list.append(mut call.staged, list.slice(payload, 0, n))
+            Ok(n)
+        },
+    ) else {
+        return Error(InvalidCall)
+    }
+    let n = accepted?
+    c.slots[h.slot].spare -= n
+    Ok(n)
+}
+
+fn settle(mut c: Cells, ticket: Ticket, result: Result[u64, Fault]) -> Result[(), Fault] {
+    let Some(
+        wake,
+    ) = map.update(
+        mut c.calls,
+        ticket,
+        scoped fn(mut call: Call) -> Option[(Wake, u64)] {
+            if option.is_some(call.outcome) {
+                return None
+            }
+            call.held = false
+            let size = list.len(call.staged)
+            let payload = replace(mut call.staged, [])
+            call.outcome = Some(
+                match result {
+                    Ok(value) => Ok(Response(value, payload: take payload)),
+                    Error(fault) => Error(fault),
+                },
+            )
+            Some((call.wake, size))
+        },
+    ) else {
+        return Error(InvalidCall)
+    }
+    let Some((token, size)) = wake else {
+        return Error(InvalidCall)
+    }
+    if live(c, ticket.port) {
+        let i = ticket.port.slot
+        c.slots[i].spare += size
+        for k in 0u64 .. deque.len(c.slots[i].pending) {
+            if option.copied(deque.get(c.slots[i].pending, k)) == Some(ticket.id) {
+                let _ = deque.remove(mut c.slots[i].pending, k)
+                break
+            }
+        }
+    }
+    deque.push_back(mut c.ready, token)
+    Ok(())
+}
+
+pub fn reply(mut c: Cells, h: Handle, ticket: Ticket, value: u64) -> Result[(), Fault] {
+    if option.is_none(request(c, ticket)) {
+        return Error(InvalidCall)
+    }
+    if h != ticket.port || !live(c, h) {
+        settle(mut c, ticket, Error(Closed))?
+        return Error(WrongPort)
+    }
+    settle(mut c, ticket, Ok(value))
+}
+
+pub fn expire(mut c: Cells, ticket: Ticket, now: u64) -> bool {
+    {
+        let Some(call) = map.get(c.calls, ticket) else {
+            return false
+        }
+        let Some(deadline) = call.request.deadline else {
+            return false
+        }
+        if deadline > now {
+            return false
+        }
+    }
+    result.is_ok(settle(mut c, ticket, Error(TimedOut)))
+}
+
+pub fn cancel(mut c: Cells, ticket: Ticket) -> Result[(), Fault] {
+    settle(mut c, ticket, Error(Cancelled))
+}
+
+pub fn withdraw(mut c: Cells, h: Handle) -> Result[(), Fault] {
+    if !live(c, h) {
+        return Error(Withdrawn)
+    }
+    c.slots[h.slot].live = false
+    let ids = replace(mut c.slots[h.slot].ids, map.new())
+    for (id, _) in ids {
+        let _ = settle(mut c, Ticket(port: h, id), Error(Withdrawn))
+    }
+    Ok(())
+}
+
+pub fn wake(mut c: Cells) -> Option[Wake] {
+    deque.pop_front(mut c.ready)
+}
+
+pub fn collect(mut c: Cells, ticket: Ticket) -> Result[Option[Response], Fault] {
+    let Some(take call) = map.remove(mut c.calls, ticket) else {
+        return Error(InvalidCall)
+    }
+    if option.is_none(call.outcome) {
+        map.insert(mut c.calls, ticket, take call)
+        return Ok(None)
+    }
+    if live(c, ticket.port) {
+        let _ = map.remove(mut c.slots[ticket.port.slot].ids, ticket.id)
+        c.slots[ticket.port.slot].room += 1
+    }
+    let mut owned = take call
+    match option.unwrap(replace(mut owned.outcome, None)) {
+        Ok(take response) => Ok(Some(take response)),
+        Error(fault) => Error(fault),
+    }
+}

@@ -1,0 +1,202 @@
+// The entry thunk pins a Show program and its result through main_error.
+// Copy the rendered bytes before generated cleanup can release that result.
+struct Diagnostic { write: fn(u64, u64, u64) }
+
+@private_kernel
+fn diagnostic(config: u64, data: u64, n: u64) noalloc {
+    if rt.load64(config + 56) != 0 {
+        let callback = rt.borrow(Diagnostic, config + 56)
+        callback.write(rt.load64(config + 48), data, n)
+    } else {
+        let mut i = 0
+        while i < n {
+            let rc = diagnostic_write(data + i, n - i)
+            if rc > 0 && rc <= n - i { i = i + rc }
+            else if rt.sys_errno(rc) != 4 { i = n }
+        }
+    }
+}
+
+@private_kernel
+fn print_result(config: u64, out: u64, success: bool) noalloc {
+    if rt.load64(out + 8) != 0 {
+        if success && rt.load8(out) == 1 {
+            let label = rt.stack_alloc(8, 8)
+            rt.store64(label, 0x0a203a726f727265)
+            diagnostic(config, label, 7)
+            diagnostic(config, rt.load64(out + 8), rt.load64(out + 16))
+            diagnostic(config, label + 7, 1)
+        }
+        discard(rt.load64(out + 8))
+    }
+}
+
+@private_kernel
+fn append_text(buf: u64, p: u64, n: u64) noalloc {
+    let len = rt.load64(buf + 8)
+    let mut cap = rt.load64(buf + 16)
+    if n > 0x7fffffffffffffff - len { stop(102) }
+    if cap < n + len {
+        cap = if cap * 2 > n + len { cap * 2 } else { n + len }
+        let fresh = block(0, 0, cap, 8, 0)
+        rt.copy(fresh, rt.load64(buf), len)
+        discard(rt.load64(buf))
+        rt.store64(buf, fresh)
+        rt.store64(buf + 16, cap)
+    }
+    rt.copy(rt.load64(buf) + len, p, n)
+    rt.store64(buf + 8, len + n)
+}
+
+@private_kernel
+fn literal(buf: u64, word: u64, n: u64) noalloc {
+    let p = rt.stack_alloc(8, 8)
+    rt.store64(p, word)
+    append_text(buf, p, n)
+}
+
+@private_kernel
+fn digits(buf: u64, x: u64, radix: u64) noalloc {
+    let p = rt.stack_alloc(24, 8)
+    let mut i = 24
+    let mut n = x
+    while n != 0 || i == 24 {
+        let q = quotient(n, radix)
+        let d = n - q * radix
+        i = i - 1
+        rt.store8(p + i, if d < 10 { d + 48 } else { d + 87 })
+        n = q
+    }
+    append_text(buf, p + i, 24 - i)
+}
+
+@private_kernel
+fn quote_text(buf: u64, p: u64, n: u64, delimiter: u64) noalloc {
+    literal(buf, delimiter, 1)
+    let mut i = 0
+    while i < n {
+        let mut b = rt.load8(p + i)
+        if b == 194 && i + 1 < n && rt.load8(p + i + 1) < 160 {
+            i = i + 1
+            b = rt.load8(p + i)
+        } else if b >= 128 {
+            let start = i
+            i = i + 1
+            while i < n && (rt.load8(p + i) & 192) == 128 { i = i + 1 }
+            append_text(buf, p + start, i - start)
+            i = i - 1
+            b = 256
+        }
+        if b == 92 || b == delimiter { literal(buf, 92 | (b << 8), 2) }
+        else if b == 0 { literal(buf, 0x305c, 2) }
+        else if b == 10 { literal(buf, 0x6e5c, 2) }
+        else if b == 13 { literal(buf, 0x725c, 2) }
+        else if b == 9 { literal(buf, 0x745c, 2) }
+        else if b < 32 || (b >= 127 && b < 160) {
+            literal(buf, 0x7b755c, 3)
+            digits(buf, b, 16)
+            literal(buf, 125, 1)
+        } else if b < 256 { literal(buf, b, 1) }
+        i = i + 1
+    }
+    literal(buf, delimiter, 1)
+}
+
+@private_kernel
+fn show_scalar(buf: u64, kind: u64, at: u64) noalloc {
+    if kind == 0 {
+        if rt.load8(at) == 0 { literal(buf, 0x65736c6166, 5) } else { literal(buf, 0x65757274, 4) }
+    } else if kind == 1 {
+        let v = rt.load32(at)
+        let p = rt.stack_alloc(4, 4)
+        let n = utf8_scalar(p, v)
+        quote_text(buf, p, n, 39)
+    } else if kind <= 9 {
+        let width = 1 << ((kind - 2) & 3)
+        let word = packed_read(at, width)
+        let sign = 1 << ((width << 3) - 1)
+        if kind < 6 && (word & sign) != 0 {
+            literal(buf, 45, 1)
+            digits(buf, (0 - word) & ((sign << 1) - 1), 10)
+        } else { digits(buf, word, 10) }
+    } else {
+        // Preserve the exact float payload even without a dtoa formatter.
+        literal(buf, 0x7830, 2)
+        digits(buf, if kind == 10 { rt.load32(at) } else { rt.load64(at) }, 16)
+    }
+}
+
+@private_kernel
+fn after_text(p: u64) -> u64 noalloc { p + 8 + rt.load64(p) }
+
+@private_kernel
+fn after_parts(p: u64) -> u64 noalloc {
+    let mut i = rt.load64(p)
+    let mut part = p + 8
+    while i != 0 {
+        if rt.load8(part) != 0 { part = after_text(part + 1) - 1 }
+        part = part + 17
+        i = i - 1
+    }
+    part
+}
+
+@private_kernel
+fn case_table(p: u64) -> u64 noalloc {
+    if rt.load8(p) == 0 { p + 1 } else if rt.load8(p + 17) == 1 { p + 18 } else { p + 50 }
+}
+
+@private_kernel
+fn show_case(p: u64, value: u64) -> u64 noalloc {
+    let mut which = 0
+    if rt.load8(p) != 0 {
+        let width = rt.load64(p + 9)
+        which = packed_read(value + rt.load64(p + 1), width)
+        if rt.load8(p + 17) != 1 {
+            let mask = if width == 8 { 0xffffffffffffffff } else { (1 << (width * 8)) - 1 }
+            let rel = (which - rt.load64(p + 42)) & mask
+            let first = rt.load64(p + 26)
+            which = if rel <= rt.load64(p + 34) - first { first + rel } else { rt.load64(p + 18) }
+        }
+    }
+    let mut row = case_table(p) + 8
+    while which != 0 {
+        row = after_parts(after_text(row) + 1)
+        which = which - 1
+    }
+    row
+}
+
+@private_kernel
+fn next_show(p: u64) -> u64 noalloc {
+    let kind = rt.load8(p)
+    let mut next = p + 1
+    if kind == 0 { next = after_text(next) }
+    else if kind == 1 { next = next + 1 }
+    else if kind == 3 { next = next + 16 }
+    else if kind == 4 { next = next + 24 }
+    else if kind == 5 { next = next + 8 }
+    else if kind == 6 { next = after_parts(after_text(next)) }
+    else if kind == 7 {
+        next = case_table(next)
+        let mut n = rt.load64(next)
+        next = next + 8
+        while n != 0 {
+            next = after_parts(after_text(next) + 1)
+            n = n - 1
+        }
+    }
+    next
+}
+
+// An explicit frame holds either a node, a sequence iterator, or a field
+// iterator. Deeply boxed results never recurse on the native stack.
+@private_kernel
+fn show_frame(ctx: u64, prev: u64, node: u64, at: u64) -> u64 noalloc {
+    let f = block(ctx, 0, 48, 8, 0)
+    rt.store64(f, prev)
+    rt.store64(f + 8, node)
+    rt.store64(f + 16, at)
+    rt.zero(f + 24, 24)
+    f
+}

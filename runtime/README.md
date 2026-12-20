@@ -1,0 +1,236 @@
+# Native runtime assembly
+
+[build.sh](build.sh) compiles each runtime, including the [kernel](hirsel-rt-kernel),
+in one invocation of [rt-build](../compiler/hirsel-runtime-build/README.md).
+Each runtime archive contains one Hirsel-emitted `runtime.o` with CFI.
+Linux imports libc and pthread functions. Darwin uses libSystem. Both
+arm64 targets require LSE. The Linux ring and profiler assume 4 KiB pages.
+
+| Archive | Unique global definitions |
+|---|---:|
+| `libhirsel_rt_linux_x86_64.a` | 580 |
+| `libhirsel_rt_linux_arm64.a` | 580 |
+| `libhirsel_rt_darwin_arm64.a` | 578 |
+
+The build compares each sorted export list with the source declarations,
+archive index, C header and [kernel inventory](hirsel-rt-kernel/symbols.tsv).
+It checks the two Linux lists for equality, rejects duplicates and internal
+imports, and inspects the target format and unwind sections.
+
+Each kit also includes `libhirsel_pq_<target>.a`. Link it for the ten
+[SHA-3, SHAKE, ML-KEM-768 and hybrid functions](hirsel-rt-tls/native/pq.h).
+These symbols are disjoint from the runtime ABI. The companion archive has
+no imports and requires no external cryptographic library.
+
+The main runtime exports [ML-DSA-65 key generation, signing and verification](include/hirsel_rt.h).
+These implement the pure FIPS 204 interface with a context of 0–255 bytes.
+Pass disjoint buffers for the 32-byte seed, 1952-byte public key, 4032-byte
+expanded secret key and 3309-byte signature. Signing takes a separate
+32-byte random draw, or all zeros for deterministic signing. Use expanded
+keys from trusted key generation. Signing checks the short coefficient
+encoding but does not authenticate an imported secret key. The caller
+supplies randomness and erases its secret inputs and outputs.
+
+The [ACVP consumer](hirsel-rt-tls/tests/mldsa.sh) reads the external pure
+groups from the checked-in NIST fixtures. It links a bare Hirsel test
+directly to each Linux runtime and runs ARM64 under static QEMU. It also
+signs the 47-byte pack message and checks refusals. The Depot record
+verifier continues to require Ed25519. The tests establish functional
+conformance on those vectors. Side-channel review and certification are separate.
+
+## Desktop kits
+
+Use a fresh stage directory containing a prepared Linux x86-64 `hirsel`
+and its sibling `toolchain/`. Supply `linux-arm64/` and `darwin-arm64/`
+under that directory, each with its prepared `hirsel.o` and matching
+`toolchain/`. The stage owns these compiler inputs. The runtime build
+uses this checkout's emitter, runtime sources and SDK source lists.
+Set `DARWIN_TBD` to the Zig libSystem.tbd from the native toolchain lock.
+
+```sh
+set -eu
+root=$(mktemp -d)
+bash tools/self-hosting/bootstrap_zero_rust.sh "$stage" "$root/inputs" "$DARWIN_TBD"
+bash tools/self-hosting/build_3target_kits.sh "$stage" "$root" "$root/inputs"
+```
+
+The [kit builder](../tools/self-hosting/build_3target_kits.sh) links the
+ARM64 CLIs and installs each target's archive as `lib/libhirsel_core_rt.a`.
+It links the [Exec helper](hirsel-exec-helper) from that archive and
+verifies the helper's content-addressed path and the manifest digests.
+
+To run the Linux consumers, set `HIRSEL` to the development CLI.
+
+```sh
+set -eu
+out=$(mktemp -d)
+rt=$(realpath "$stage/rt-build")
+kits=$(realpath "$root/kits")
+for arch in x86_64 arm64; do
+    lib="$kits/linux-$arch/lib"
+    ln -s "$lib/libhirsel_core_rt.a" "$out/libhirsel_rt_linux_$arch.a"
+    ln -s "$lib/libhirsel_pq_linux_$arch.a" "$out/"
+done
+bash runtime/tests/parity.sh "$rt" "$out"
+bash runtime/tests/arm64_qemu.sh "$rt" "$out"
+bash runtime/hirsel-rt-tls/tests/pq.sh "$out/libhirsel_pq_linux_x86_64.a" "$HIRSEL"
+bash runtime/hirsel-rt-tls/tests/mldsa.sh "$rt" "$out"
+```
+
+## Build and run
+
+From the repository root on Linux x86-64 with the native compiler installed,
+run the following commands. The inspection tools only read the emitted code.
+
+```sh
+set -eu
+H=$HOME/.cache/hirsel/self-host/hirsel
+export HIRSEL_CACHE_DIR=$HOME/.cache/hirsel
+out=$(mktemp -d)
+(cd compiler && "$H" build hirsel-runtime-build -o rt-build && mv rt-build "$out/")
+runtime/build.sh "$out/rt-build" "$out"
+cp -R core/hosts/prof_image "$out/prof_image"
+(cd "$out/prof_image" && "$H" build . -o prof-image)
+runtime/tests/unified.sh "$out/rt-build" "$out" "$out/prof_image/prof-image"
+```
+
+The [static consumer](tests/unified.c) links the Linux x86-64 archive once
+with the OpenSSL 3 memory provider, static libssl, libcrypto and libc for
+the TLS tests. The standalone [parity suite](tests/parity.sh) links only
+the runtime, pthreads and libc. Both scripts stage the checked workspace
+and build the reader. Set `HIRSEL_LIBRARIES` to a prepared core directory and `HIRSEL` to
+select another compatible installed CLI. The live test
+requires IPv4 loopback, both reactor backends, clone3, pidfds, memfd exec,
+a user systemd manager delegating memory and pids, and self-sampling perf
+permission. There is no backend fallback. The main process exercises Exec
+clone/wait and supervises the separate [contained guest](hirsel-rt-contained/tests/guest.hirsel).
+It refuses a mismatched cgroup, receives 42, then checks ENOMEM at the
+16 MiB address-space limit and ECHILD after reap. It runs both TLS peers
+and samples its own CRC computation. The handshake callback unwinds through
+`tls_advance` and `tls_pump` in process. The script checks two CFI caller
+steps on the saved perf stack using prof-image, from `crc_reflected` through
+`hirsel_core_crc32` to `sample_crc`. The parity suite runs Linux arm64 under QEMU. Darwin arm64 is cross-inspected.
+
+[hirsel_rt.h](include/hirsel_rt.h) declares the consumer surface and includes
+the [memory provider ABI](hirsel-rt-tls/native/hirsel_tls_provider.h).
+Supply connections configured with verified roots, DNS name and ALPN.
+The [pump](hirsel-rt-tls/reactor.hirsel) owns one outstanding token per
+stream. It drains pending output, submits sends and receives, retains input
+suffixes and rejects EOF without a TLS close. Keep the stream, socket, spans
+and operation pinned through completion. Route each event to its token's
+owner. A write accepts the provider's reported prefix. The provider has no
+socket access. Link its C objects at the consumer, outside the bare archive.
+
+## Format 36 verification
+
+[pool.c](tests/pool.c) launches ordinary kernel units on four work-stealing
+threads. It records randomized arrival order, clock and random calls,
+Posted cell commits, completion and join edges, then replays in reverse
+arrival order. Twelve more units exercise queues deeper than the pool.
+Each Linux architecture replays the other's tape against a trusted SHA-256
+pin. The checked reader rebuilds the ARM tape on x86-64 and compares the
+entire file, the graph digest and the final cell.
+
+[The native consumer](tests/replay.c) records a root with Clock, Random,
+a read-only Dir, IPv4 Net Listen and Tasks. It removes the input file
+before replay. It checks the original clock value, 32 random bytes, file
+contents, assigned port, helper output and 32-byte trace. Each helper
+spawns and joins a kernel worker unit with a 25-step subgrant. The successful worker uses a provided clock cell
+and a kernel channel. The failing worker raises Division at site 91 and
+Capacity at site 92. These diagnostics
+appear once per run. Both helpers receive 8 KiB and 50 steps each, refund
+47 steps each and return the full byte reservation.
+
+The checked [reader](hirsel-core-rt/tests/reader/main.hirsel) re-encodes
+the grant-free tape and verifies the multi-unit tape against an independent
+manifest and grant policy. It drives the simulator, replays its token and
+checks the native digest. The test also rejects changed arguments, build
+metadata, grants, tasks, paths, spawn arguments and resealed invalid
+answers. See [the supported profile](hirsel-core-rt/README.md) for the
+remaining gaps in full Format 36 compatibility.
+
+[workers.c](tests/workers.c) launches four concurrent kernel contexts with
+an 8 KiB grant each. It records clock and random requests, timers, a shared
+cell, a channel ring, a handover and a contended compare-and-swap loop.
+Replay reverses the arrival delays and compares every observed sequence,
+provider result, final word and trace digest. The test changes a send and
+a receive predecessor. It checks refusal both with a repaired block checksum
+and with the entire following chain recomputed. The checked reader also
+reconstructs the final cell and digest from the HTB file.
+
+[grants.c](tests/grants.c) exercises the live launch ABI. To run the static
+checks without the cgroup, TLS and profiler suite, use the following command.
+The optional third argument is the Direct fixture described below.
+
+```sh
+runtime/tests/parity.sh "$out/rt-build" "$out"
+```
+
+## Checked laws
+
+Run `runtime/tests/workspace.sh` from the repository root for the full
+uncached suite, including the kernel in a temporary workspace.
+
+[hirsel.hcfg](hirsel.hcfg) owns both workspace locks and the contained test
+driver. Run `hirsel test --workspace runtime --locked --laws --rerun -j 2`
+with a kit containing `std.sim.world.word` and `reach`. The installed
+development CLI at 393fe697 needs its own core declarations and the updated
+world module. The following reproduces that configuration without changing
+the installed kit or reusing law results.
+
+```sh
+laws=$(mktemp -d)
+git archive 393fe697 core/core core/std | tar -x -C "$laws"
+cp core/std/sim/world.hirsel "$laws/core/std/sim/"
+"$HOME/.hirsel/bin/hirsel" test --workspace runtime --locked --laws --rerun \
+    --libraries "$laws/core" --test-cache "$laws/tests" -j 2 --test-timeout 300
+```
+
+The 190 laws cover core (60), kernel (15), contained (44), host (24),
+reactor (12), simulation (26) and TLS (9). The compiler's separate `hirsel-runtime-build` package has 25 laws.
+Exec, profiler and Darwin host are bare sources.
+The profiler's `tests/laws.hirsel` is a static test entry exercised by
+`hirsel-prof-native/tests/native.sh`, outside the checked law count.
+
+## Direct linker cutover
+
+The archive exports `hirsel_core_os_run`, `hirsel_core_host_io`,
+`hirsel_core_secret_wrap` and the aggregate-return capability entry
+`hirsel_core_host_listen(ctx, handle, family, hi, lo, port, backlog, site)`.
+The host primitives use `hirsel_core_host_sys_listen`,
+`hirsel_core_host_sys_connect` and `hirsel_core_host_clock_gettime`.
+The [header](include/hirsel_rt.h) supplies the result and callback layouts.
+
+Pass the Linux x86-64 Direct fixture as the optional fourth argument of
+[unified.sh](tests/unified.sh). The 16-import object expects a Secret
+named `kek` from `file:demo.key` with the `wrap` policy. The script runs it
+with a private synthetic source and requires exit 0. It also checks exit
+103 when the source is missing. This fixture ignores several operation
+results. The grant test separately checks exact Env values and denials,
+sealed key custody, last-holder erasure, a known HMAC-SHA256 vector, scoped
+directory operations, installed publication identity and recipe digests.
+The [wrap vectors](tests/wrap_vectors.c) exercise the archive's own
+HKDF-SHA512 and ChaCha20-Poly1305 implementation.
+
+```sh
+cc -static -pthread -Wl,-z,noexecstack program.o \
+    "$out/libhirsel_rt_linux_x86_64.a" -o program
+```
+
+Use `linux_arm64` for `aarch64-unknown-linux-gnu` and `darwin_arm64` for
+`aarch64-apple-darwin`. In the installed recipe replace the producer of
+`runtime/<triple>/<digest>/libhirsel_core_rt.a` for each supported flavour,
+recompute its digest and link identity, and retain the registered filename
+validated by [runtime_identity](../compiler/hirsel-cli-args/startup_version_core.hirsel).
+Remove the old Rust archive input entirely. Preserve the recording marker
+`hirsel_core_os_run_recording` only for recording builds.
+
+The [Direct link](../crates/hirsel-core-driver/src/native_link.rs) appends
+the selected runtime through the [component binding](../crates/hirsel-core-driver/src/native_entry/component/binding.rs).
+Installed and embedded builds require the verified data-decode component.
+The current binding reads `HDWseal1` from `entry.c.pic.o` and verifies the
+operation table, object and archive digests. Move the seal producer and reader
+together to the new member or retain that verified entry in the packaging
+step. The bare object alone lacks the seal and complete program entry ABI.
+Retire the Rust producer only after installed build, execution, recording,
+embedding and native target tests exercise the replacements.

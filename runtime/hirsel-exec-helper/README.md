@@ -1,0 +1,72 @@
+# Embedded Exec on Linux and macOS
+
+Build from the repository root with this checkout's runtime compiler and
+the ARM64 libSystem SDK stub used by the [kit builder](../../tools/self-hosting/build_3target_kits.sh).
+The helper entry is part of each unified runtime archive. The kit builder
+installs it under `runtime/<triple>/<content hash>/hirsel-exec-helper`.
+
+```sh
+set -euo pipefail
+out=$(mktemp -d)
+bash runtime/build.sh "$RT_BUILD" "$out/lib"
+bash runtime/hirsel-exec-helper/build.sh "$out/lib" "$out" "$LIBSYSTEM_TBD"
+test_client=runtime/hirsel-exec-helper/tests/native.sh
+bash "$test_client" "$RT_BUILD" "$out/linux-x86_64/hirsel-exec-helper"
+bash "$test_client" "$RT_BUILD" "$out/linux-arm64/hirsel-exec-helper" "$QEMU_AARCH64_STATIC"
+```
+
+The same x86-64 client and child fixtures exercise both Linux helpers.
+The wait failure test uses strace to inject EIO after the startup probe.
+Use static QEMU with openat2, CLONE_PIDFD, waitid, execveat and TIOCGPTPEER
+support (tested with 11.1.4). The helper requires an unprivileged user.
+The embedder starts it with stdio on /dev/null, a private Unix stream on
+descriptor 3 and default signal actions. Invalid descriptors give status 2.
+No argument or environment entry configures the helper. Child rlimits are
+inherited. The wire has no limit fields.
+
+Linux uses clone3 with CLONE_PIDFD. On ARM64 only, ENOSYS selects clone
+with the same pidfd and SIGCHLD. The helper probes confined opens,
+credentials, close_range, no-new-privileges and pidfd waits before READY.
+It runs as a subreaper, checks procfs for adopted children and sets
+PDEATHSIG on the direct child before checking its parent again.
+Darwin uses posix_spawn, a setsid and SETEXEC child for a PTY,
+and kqueue process notifications with waitid. The embedder supplies
+POSIX_SPAWN_CLOEXEC_DEFAULT. Darwin custody covers the process group.
+
+Images must be regular executables. Reject parent traversal, final symlinks,
+group or world write bits and owner write bits on non-root-owned images.
+Root-owned 0755 system tools remain usable. Relative images open beneath
+the transferred cwd. Linux executes the opened descriptor with execveat
+and CLOEXEC. A changed stamp requires a matching SHA-256 via AF_ALG and
+stable metadata across the read. Darwin spawns a private read-only
+clone after checking any supplied digest with CommonCrypto.
+
+Frames use a little-endian u32 body size followed by a byte tag and fields.
+Integers below are little-endian. A string has a u32 byte count. Each vector
+has a u64 element count. A received descriptor batch belongs to byte zero of
+the prefix. The transport limit is four. Each operation has a stricter count.
+
+| Tag | Body after tag | Rights |
+| --- | --- | --- |
+| 01 | u64 id, u8 mode, two u64 I/O words, u8 pin flag, optional 88-byte string, image string, argv and envp string vectors | one cwd |
+| 02 | u64 id, u8 signal (0 INT, 1 TERM, 2 KILL) | none |
+| 03 | u64 id to release | none |
+| 04 | u64 id to join after an exit or wait failure | none |
+| 81 / 82 | READY identity string / refusal reason string | none |
+| 83 | u64 id, u8 stdio mask | parent ends in mask order |
+| 84 / 86 / 87 | u64 id, u64 errno for spawn / wait / signal or join (zero on control success) | none |
+| 85 | u64 id, u8 signalled, u8 code or signal number | none |
+
+Stream words are three booleans. Terminal mode 2 uses u16 columns and
+rows and returns one master in bit zero. Pin bytes are seven u64 stamp
+fields (device, inode, size, mtime and ctime in seconds and nanoseconds)
+followed by 32 digest bytes. The READY test calculates the client fingerprint
+over wire, serve and client sources in order from the JOIN-capable embedder.
+The READY identity is `0.1.0-e901aa7e88edb9d3`. Change both endpoints together.
+
+The session reserves 8 MiB per incoming frame including its prefix and
+16 MiB for pointer vectors. Malformed or oversized frames end the session.
+4096 outstanding children fit in the registry. Exhaustion replies ENOMEM.
+Exit reports retain the process group leader with WNOWAIT until release.
+Release, JOIN and EOF kill the group and reap the leader. JOIN replies
+with tag 87 after cleanup. An unknown or premature JOIN ends the session.

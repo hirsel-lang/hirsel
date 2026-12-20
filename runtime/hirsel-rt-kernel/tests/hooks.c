@@ -1,0 +1,192 @@
+#define _GNU_SOURCE
+#include <assert.h>
+#include <pthread.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+typedef uintptr_t W;
+typedef uint8_t B;
+typedef uint32_t U;
+typedef struct { W readers, stacks, frames; } Backing;
+typedef B (*Body)(W, W, B *);
+extern B hirsel_core_os_run_with_sources(W *, W, W, Body);
+extern W hirsel_core_code_bind(W), hirsel_core_code_slot_new(W);
+extern bool hirsel_core_code_install(const void *);
+extern B hirsel_core_code_load(W,W,W,W,B,W*,W*,W);
+extern void hirsel_core_code_slot_drop(W), hirsel_core_code_drop(W);
+extern B hirsel_core_code_activate(W,W,W,W*);
+extern W hirsel_core_code_dispatch_begin(W,W*);
+extern void hirsel_core_code_dispatch_end(W), hirsel_core_code_identity(W,W*);
+extern W hirsel_core_ready_arm(W,bool,bool);
+extern bool hirsel_core_ready_take(W,W,bool), hirsel_core_test_hold(B);
+extern void hirsel_core_ready(W);
+extern Backing hirsel_core_test_ready_wait_backing(void);
+extern bool hirsel_core_instance_attach(W,const void *);
+extern void hirsel_core_instance_drop(W,W,W);
+extern bool hirsel_core_observers_install(const void *);
+extern void hirsel_core_prof_mark(W,W,W,W,W,W,W), hirsel_core_prof_link(W,W,W,W);
+extern void hirsel_core_prof_unit_state(W,W,W,W), hirsel_core_prof_count(W,W,W,W);
+extern void hirsel_core_telemetry_add(U,W), hirsel_core_telemetry_emit(U,W,W);
+extern void hirsel_core_telemetry_open(W), hirsel_core_telemetry_close(W,U,W,W);
+extern W hirsel_core_telemetry_cell(W,W,W), hirsel_core_telemetry_drain(W,W,W,W);
+extern void hirsel_core_law_timing_init(void), hirsel_core_observe_charge(void);
+extern W hirsel_core_peak_charge(void);
+extern const char *hirsel_core_memory_report(W*);
+extern void hirsel_core_memory_checkpoint(const char*,W);
+extern void hirsel_core_limit_exit(W);
+typedef struct { W pointer, requested, available; } Allocation;
+extern Allocation hirsel_core_limit_enter(W,W);
+
+static W image[2], refs;
+static W bind_code(W d) { return d | 1; }
+static W retain(W code) { assert(code == (W)image && refs); ++refs; return code; }
+static void release(W code) { assert(code == (W)image && refs); --refs; }
+static bool admitted(W pool) { return pool == 7 || pool == 8; }
+static bool belongs(W pool,W code) { return pool == 7 && code == (W)image; }
+static W target(void) { return 73; }
+static B load(W pool,W key,W id,W sig,B waits,W out,W word,W data) {
+    assert(pool == 7 && key && id && sig && waits && word && data);
+    if (*(B*)sig != 42) return 3;
+    image[0] = (W)target - (W)image;
+    image[1] = id;
+    *(W*)out = (W)image;
+    refs++;
+    return 0;
+}
+static void slots(void) {
+    static const W provider[] = {(W)bind_code,(W)load,(W)retain,(W)release,(W)admitted,(W)belongs};
+    W slot, other, code = 123, word = 91, token = 0, ver = 10, bytes[4], desc[4] = {0,2,0,0x6261};
+    B key[32] = {1}, sig[32] = {0};
+#define LOAD(pool) hirsel_core_code_load(pool,(W)key,(W)desc,(W)sig,1,&code,&word,(W)bytes)
+    assert(LOAD(7) == 10 && !hirsel_core_code_slot_new(7));
+    assert(hirsel_core_code_install(provider) && !hirsel_core_code_install(provider));
+    assert(LOAD(9) == 1 && LOAD(7) == 3 && code == 123 && !refs);
+    sig[0] = 42;
+    assert(!LOAD(7) && refs == 1);
+    hirsel_core_code_identity(code,bytes);
+    assert(bytes[1] == 2 && !memcmp((void*)bytes[0],"ab",2));
+    slot = hirsel_core_code_slot_new(7);
+    other = hirsel_core_code_slot_new(8);
+    assert(slot && other && !hirsel_core_code_slot_new(9));
+    assert(!hirsel_core_code_dispatch_begin(slot,&token) && !token);
+    assert(hirsel_core_code_activate(other,0,code,&ver) == 1 && ver == 10);
+    assert(!hirsel_core_code_activate(slot,0,code,&ver) && ver == 1 && refs == 2);
+    assert(hirsel_core_code_activate(slot,0,code,&ver) == 2 && ver == 1 && refs == 2);
+    W entry = hirsel_core_code_dispatch_begin(slot,&token);
+    assert(entry == (W)target && refs == 3);
+    hirsel_core_code_drop(code);
+    assert(!hirsel_core_code_activate(slot,1,hirsel_core_code_bind((W)desc),&ver) && ver == 2);
+    hirsel_core_code_slot_drop(other);
+    hirsel_core_code_slot_drop(slot);
+    assert(refs == 1 && ((W (*)(void))entry)() == 73);
+    hirsel_core_code_dispatch_end(token);
+    assert(!refs);
+}
+
+static W delivered, ended, n, counter, span, marks;
+static B logbuf[16];
+static void emit(U name,W p,W len,W time) {
+    assert(name == 4 && time && len <= sizeof logbuf - n);
+    memcpy(logbuf+n,(void*)p,len);
+    n += len;
+}
+static void start(W id,W time) { assert(time); span = id; }
+static void finish(W id,U name,W p,W len,W time) {
+    assert(id == span);
+    span = 0;
+    emit(name,p,len,time);
+}
+static void add(U id,W value) { assert(id == 2); counter += value; }
+static W drain(W region,W at,W p,W cap) {
+    if (region || at || cap < n) return 0;
+    W len = n;
+    memcpy((void*)p,logbuf,n);
+    n = 0;
+    return len;
+}
+static W cell(W region,W at,W id) { return !region && !at && id == 2 ? counter : 0; }
+static void mark(W a,W b,W c,W d,W e,W f,W g) {
+    assert(a==1 && b==2 && c==3 && d==4 && e==5 && f==6 && g==7);
+    marks = 1;
+}
+static void link_event(W a,W b,W c,W d) { assert(a==2 && b==3 && c==4 && d==5); marks |= 2; }
+static void state(W a,W b,W c,W d) { assert(a==3 && b==4 && c==5 && d==6); marks |= 4; }
+static void count(W a,W b,W c,W d) { assert(a==4 && b==5 && c==6 && d==7); marks |= 8; }
+static void observe(void) {
+    static const W sink[] = {(W)emit,(W)start,(W)finish,(W)add,(W)drain,(W)cell,(W)mark,(W)link_event,(W)state,(W)count};
+    B dst[5] = {0};
+    assert(!hirsel_core_telemetry_cell(0,0,2));
+    assert(hirsel_core_telemetry_cell(UINT64_MAX,0,1));
+    assert(hirsel_core_observers_install(sink) && !hirsel_core_observers_install(sink));
+    hirsel_core_telemetry_open(19);
+    hirsel_core_telemetry_emit(4,(W)"ab",2);
+    hirsel_core_telemetry_add(2,27);
+    hirsel_core_telemetry_close(19,4,(W)"cd",2);
+    assert(!span && hirsel_core_telemetry_cell(0,0,2)==27);
+    assert(!hirsel_core_telemetry_drain(0,0,(W)dst,3) && !dst[0]);
+    assert(hirsel_core_telemetry_drain(0,0,(W)dst,4)==4 && !strcmp((char*)dst,"abcd"));
+    hirsel_core_prof_mark(1,2,3,4,5,6,7);
+    hirsel_core_prof_link(2,3,4,5);
+    hirsel_core_prof_unit_state(3,4,5,6);
+    hirsel_core_prof_count(4,5,6,7);
+    assert(marks==15);
+}
+
+static void *send_ready(void *arg) { hirsel_core_ready((W)arg); return NULL; }
+static void notify(W ctx) {
+    pthread_t t;
+    assert(hirsel_core_test_hold(0));
+    W a = hirsel_core_ready_arm(ctx,true,false), b = hirsel_core_ready_arm(ctx,false,true);
+    Backing s = hirsel_core_test_ready_wait_backing();
+    assert(s.readers==2 && s.stacks==1 && s.frames==1);
+    assert(!pthread_create(&t,NULL,send_ready,(void*)b) && !pthread_join(t,NULL));
+    hirsel_core_ready(b);
+    hirsel_core_ready(a);
+    assert(!hirsel_core_ready_take(ctx,b,false) && hirsel_core_test_hold(2));
+    assert(!hirsel_core_ready_take(ctx,a,false) && !hirsel_core_ready_take(ctx+8,b,false));
+    assert(hirsel_core_ready_take(ctx,b,false) && !hirsel_core_ready_take(ctx,b,false));
+    hirsel_core_ready(b);
+    assert(hirsel_core_test_hold(1) && hirsel_core_ready_take(ctx,a,false));
+    assert(!hirsel_core_test_hold(2) && !hirsel_core_test_ready_wait_backing().readers);
+    W c = hirsel_core_ready_arm(ctx,false,false);
+    hirsel_core_ready(a);
+    assert(!hirsel_core_ready_take(ctx,c,false) && hirsel_core_ready_take(ctx,c,true));
+}
+static void drop_owned(W ctx,W id,W generation) {
+    assert(ctx && id==5);
+    if (generation==9) ++delivered;
+}
+static void end_instances(W ctx) { assert(ctx); ++ended; }
+static B run(W ctx,W cfg,B *out) {
+    static const W ops[] = {(W)drop_owned,(W)end_instances};
+    assert(cfg && hirsel_core_instance_attach(ctx,ops) && !hirsel_core_instance_attach(ctx,ops));
+    hirsel_core_instance_drop(ctx,5,8);
+    assert(!delivered);
+    hirsel_core_instance_drop(ctx,5,9);
+    notify(ctx);
+    assert(hirsel_core_limit_enter(ctx,128).pointer);
+    hirsel_core_observe_charge();
+    hirsel_core_memory_checkpoint("a\"b",3);
+    hirsel_core_limit_exit(ctx);
+    out[0] = 2;
+    out[1] = 23;
+    return 0;
+}
+int main(int argc,char **argv) {
+    assert(argc==2);
+    if (!strcmp(argv[1],"slots")) slots();
+    else if (!strcmp(argv[1],"observers")) observe();
+    else {
+        W input[64] = {4096}, len;
+        hirsel_core_law_timing_init();
+        assert(!getenv("HIRSEL_LAW_WORKER_REPORT") && !getenv("HIRSEL_LAW_WORKER_START_NS") && !getenv("HIRSEL_LAW_WORKER_ID"));
+        assert(hirsel_core_os_run_with_sources(input,0,0,run)==23);
+        assert(delivered==1 && ended==1 && hirsel_core_peak_charge()==416);
+        const char *json = hirsel_core_memory_report(&len);
+        assert(memmem(json,len,"\"peak_root_reserved_bytes\":416",30));
+        assert(memmem(json,len,"\"name\":\"a\\\"b\"",13));
+    }
+}

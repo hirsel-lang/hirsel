@@ -1,0 +1,349 @@
+pub type Fault: plain + key = Zero | Started | Foreign | Order | Ended | Full | Closed | Refused
+
+pub type Halt: plain + key = OutOfTime | Failed
+
+pub type Failure: plain + key {
+    stage: u64,
+    key: u64,
+    halt: Halt
+}
+
+pub type Pull[T: plain]: plain = Item(u64, u64, T) | Dropped(u64, u64) | End | Stalled
+
+pub opaque type Sink: plain + key {
+    owner: u64,
+    index: u64
+}
+
+pub opaque type Writer: plain + key {
+    owner: u64,
+    index: u64
+}
+
+type Slot[T: plain]: plain {
+    key: u64,
+    value: T,
+    following: u64
+}
+
+type Port[T: plain] {
+    cap: u64,
+    queue: Deque[Slot[T]],
+    mark: Option[u64],
+    bound: u64,
+    ended: bool,
+    dropped: bool,
+    consumed: bool,
+    gone: bool,
+}
+
+type Stage[T: plain] {
+    input: u64,
+    output: u64,
+    limit: u64,
+    prepared: Option[Result[Option[T], Halt]],
+    failure: Option[Failure],
+    live: bool,
+}
+
+pub opaque type Graph[T: plain] {
+    owner: u64,
+    room: u64,
+    started: bool,
+    ports: List[Port[T]],
+    merges: List[List[u64]],
+    stages: List[Stage[T]],
+}
+
+pub fn graph[T: plain](owner: u64, room: u64) -> Graph[T] {
+    Graph(owner, room, started: false, ports: [], merges: [], stages: [])
+}
+
+pub fn sink[T: plain](mut g: Graph[T]) -> Result[Sink, Fault] {
+    if g.started {
+        return Error(Started)
+    }
+    let index = list.len(g.merges)
+    list.push(mut g.merges, [])
+    Ok(Sink(owner: g.owner, index))
+}
+
+pub fn port[T: plain](mut g: Graph[T], to: Sink, cap: u64, size: u64) -> Result[Writer, Fault] {
+    if g.started {
+        return Error(Started)
+    }
+    if cap == 0 {
+        return Error(Zero)
+    }
+    if to.owner != g.owner || to.index >= list.len(g.merges) {
+        return Error(Foreign)
+    }
+    let Some(stride) = int.checked_add(size, 16) else {
+        return Error(Refused)
+    }
+    if g.room < 64 || cap > (g.room - 64) / stride {
+        return Error(Refused)
+    }
+    g.room -= 64 + cap * stride
+    let index = list.len(g.ports)
+    list.push(
+        mut g.ports,
+        Port(
+            cap,
+            queue: deque.new(),
+            mark: None,
+            bound: 0,
+            ended: false,
+            dropped: false,
+            consumed: false,
+            gone: false,
+        ),
+    )
+    list.push(mut g.merges[to.index], index)
+    Ok(Writer(owner: g.owner, index))
+}
+
+pub fn stage[T: plain](
+    mut g: Graph[T],
+    to: Sink,
+    cap: u64,
+    size: u64,
+    working: u64,
+    state: u64,
+    limit: u64,
+) -> Result[Sink, Fault] {
+    if g.room < 320 || working > g.room - 320 || state > g.room - 320 - working {
+        return Error(Refused)
+    }
+    let extra = 320 + working + state
+    g.room -= extra
+    let output = match port(mut g, to, cap, size) {
+        Ok(w) => w.index,
+        Error(e) => {
+            g.room += extra
+            return Error(e)
+        },
+    }
+    let input = sink(mut g)?
+    list.push(
+        mut g.stages,
+        Stage(input: input.index, output, limit, prepared: None, failure: None, live: true),
+    )
+    Ok(input)
+}
+
+fn write[T: plain](mut p: Port[T], key: u64, value: T) -> Result[(), Fault] {
+    if p.ended {
+        return Error(Ended)
+    }
+    if key < p.bound {
+        return Error(Order)
+    }
+    if deque.len(p.queue) == p.cap {
+        return Error(
+            if p.gone {
+                Closed
+            } else {
+                Full
+            },
+        )
+    }
+    deque.push_back(mut p.queue, Slot(key, value, following: key))
+    p.bound = key
+    Ok(())
+}
+
+pub fn push[T: plain](mut g: Graph[T], w: Writer, key: u64, value: T) -> Result[(), Fault] {
+    if w.owner != g.owner || w.index >= list.len(g.ports) {
+        return Error(Foreign)
+    }
+    g.started = true
+    write(mut g.ports[w.index], key, value)
+}
+
+fn mark[T: plain](mut p: Port[T], key: u64) {
+    if p.ended || key <= p.bound {
+        return
+    }
+    p.bound = key
+    if let Some(take last) = deque.pop_back(mut p.queue) {
+        deque.push_back(mut p.queue, Slot(key: last.key, value: last.value, following: key))
+    } else {
+        p.mark = Some(key)
+    }
+}
+
+pub fn advance[T: plain](mut g: Graph[T], w: Writer, key: u64) -> Result[(), Fault] {
+    if w.owner != g.owner || w.index >= list.len(g.ports) {
+        return Error(Foreign)
+    }
+    g.started = true
+    mark(mut g.ports[w.index], key)
+    Ok(())
+}
+
+pub fn end[T: plain](mut g: Graph[T], w: Writer) -> Result[(), Fault] {
+    if w.owner != g.owner || w.index >= list.len(g.ports) {
+        return Error(Foreign)
+    }
+    g.started = true
+    g.ports[w.index].ended = true
+    Ok(())
+}
+
+type Kind: plain + key = Mark | Value | Terminal | Missing
+
+type Head: plain {
+    index: u64,
+    port: u64,
+    key: u64,
+    kind: Kind
+}
+
+fn head[T: plain](g: Graph[T], sink: u64) -> Option[Head] {
+    let mut least: Option[Head] = None
+    for i in 0u64 .. list.len(g.merges[sink]) {
+        let id = g.merges[sink][i]
+        let p = g.ports[id]
+        if p.consumed {
+            continue
+        }
+        let (key, kind) = if let Some(bound) = p.mark {
+            (bound, Mark)
+        } else if let Some(slot) = deque.front(p.queue) {
+            (slot.key, Value)
+        } else {
+            (
+                p.bound,
+                if p.ended {
+                    Terminal
+                } else {
+                    Missing
+                },
+            )
+        }
+        if let Some(old) = least {
+            if old.key <= key {
+                continue
+            }
+        }
+        least = Some(Head(index: i, port: id, key, kind))
+    }
+    least
+}
+
+fn pop[T: plain](mut p: Port[T]) -> T {
+    let slot = option.unwrap(deque.pop_front(mut p.queue))
+    if slot.following != slot.key {
+        p.mark = Some(slot.following)
+    }
+    slot.value
+}
+
+pub fn pull[T: plain](mut g: Graph[T], s: Sink) -> Result[Pull[T], Fault] {
+    if s.owner != g.owner || s.index >= list.len(g.merges) {
+        return Error(Foreign)
+    }
+    g.started = true
+    while let Some(h) = head(g, s.index) {
+        match h.kind {
+            Missing => return Ok(Stalled),
+            Value => return Ok(Item(h.key, h.index, pop(mut g.ports[h.port]))),
+            Mark => {
+                g.ports[h.port].mark = None
+            },
+            Terminal => {
+                g.ports[h.port].consumed = true
+                if g.ports[h.port].dropped {
+                    return Ok(Dropped(h.index, h.key))
+                }
+            },
+        }
+    }
+    Ok(End)
+}
+
+fn close[T: plain](mut g: Graph[T], i: u64, drop_at: Option[u64]) {
+    let output = g.stages[i].output
+    if let Some(key) = drop_at {
+        g.ports[output].bound = key
+        g.ports[output].dropped = true
+    }
+    g.ports[output].ended = true
+    g.stages[i].live = false
+    for id in g.merges[g.stages[i].input] {
+        g.ports[id].gone = true
+    }
+}
+
+pub fn drive[T: plain](
+    mut g: Graph[T],
+    invoke: scoped fn(u64, u64, T) -> (Result[Option[T], Halt], u64),
+) -> Option[Failure] {
+    g.started = true
+    let mut progress = true
+    while progress {
+        progress = false
+        for i in 0u64 .. list.len(g.stages) {
+            if !g.stages[i].live {
+                continue
+            }
+            let output = g.stages[i].output
+            let Some(h) = head(g, g.stages[i].input) else {
+                close(mut g, i, None)
+                progress = true
+                continue
+            }
+            match h.kind {
+                Missing => continue,
+                Mark => {
+                    g.ports[h.port].mark = None
+                    mark(mut g.ports[output], h.key)
+                },
+                Terminal => {
+                    g.ports[h.port].consumed = true
+                    if g.ports[h.port].dropped {
+                        close(mut g, i, Some(h.key))
+                    }
+                },
+                Value => {
+                    if option.is_none(g.stages[i].prepared) {
+                        let slot = option.unwrap(deque.front(g.ports[h.port].queue))
+                        let (result, spent) = invoke(i, h.key, slot.value)
+                        g.stages[i].prepared = Some(
+                            if spent > g.stages[i].limit {
+                                Error(OutOfTime)
+                            } else {
+                                result
+                            },
+                        )
+                    }
+                    match option.unwrap(g.stages[i].prepared) {
+                        Ok(Some(v)) => {
+                            if let Error(fault) = write(mut g.ports[output], h.key, v) {
+                                if fault == Full {
+                                    continue
+                                }
+                                close(mut g, i, None)
+                            }
+                        },
+                        Ok(None) => mark(mut g.ports[output], h.key),
+                        Error(halt) => {
+                            g.stages[i].failure = Some(Failure(stage: i, key: h.key, halt))
+                            close(mut g, i, Some(h.key))
+                        },
+                    }
+                    g.stages[i].prepared = None
+                    let _ = pop(mut g.ports[h.port])
+                },
+            }
+            progress = true
+        }
+    }
+    for stage in g.stages {
+        if let Some(f) = stage.failure {
+            return Some(f)
+        }
+    }
+    None
+}

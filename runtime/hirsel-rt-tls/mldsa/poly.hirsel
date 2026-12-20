@@ -1,0 +1,197 @@
+// Canonical Fq coefficients, 256 little-endian words per polynomial.
+// 2^23 = 8191 mod q. For x < 2^47 three folds leave a value below 2q.
+@private_kernel
+fn dsa_mod(x: u64) -> u64 noalloc {
+    let a = (x & 8388607) + (x >> 23) * 8191
+    let b = (a & 8388607) + (a >> 23) * 8191
+    let reduced = (b & 8388607) + (b >> 23) * 8191 - 8380417
+    reduced + (reduced >> 63) * 8380417
+}
+
+@private_kernel
+fn dsa_roots(table: u64) noalloc {
+    let mut i = 0
+    let mut power = 1
+    while i < 256 {
+        let mut rev = 0
+        let mut j = 0
+        while j < 8 {
+            rev = 2 * rev + ((i >> j) & 1)
+            j = j + 1
+        }
+        rt.store32(table + 4 * rev, power)
+        power = dsa_mod(power * 1753)
+        i = i + 1
+    }
+}
+
+@private_kernel
+fn dsa_ntt(a: u64, roots: u64, inverse: bool) noalloc {
+    let mut k = if inverse {
+        255
+    } else {
+        1
+    }
+    let mut width = if inverse {
+        4
+    } else {
+        512
+    }
+    while width >= 4 && width <= 512 {
+        let mut start = 0
+        while start < 1024 {
+            let z = rt.load32(roots + 4 * k)
+            k = if inverse {
+                k - 1
+            } else {
+                k + 1
+            }
+            let mut j = start
+            while j < start + width {
+                let x = rt.load32(a + j)
+                let y = rt.load32(a + j + width)
+                if inverse {
+                    rt.store32(a + j, dsa_mod(x + y))
+                    rt.store32(a + j + width, dsa_mod(z * (8380417 + y - x)))
+                } else {
+                    let t = dsa_mod(z * y)
+                    rt.store32(a + j, dsa_mod(x + t))
+                    rt.store32(a + j + width, dsa_mod(8380417 + x - t))
+                }
+                j = j + 4
+            }
+            start = start + 2 * width
+        }
+        width = if inverse {
+            width << 1
+        } else {
+            width >> 1
+        }
+    }
+    if inverse {
+        let mut i = 0
+        while i < 1024 {
+            rt.store32(a + i, dsa_mod(rt.load32(a + i) * 8347681))
+            i = i + 4
+        }
+    }
+}
+
+@private_kernel
+fn dsa_pack(a: u64, bits: u64, bias: u64, dst: u64) noalloc {
+    let mut word = 0
+    let mut used = 0
+    let mut pos = 0
+    let mut i = 0
+    while i < 1024 {
+        let x = rt.load32(a + i)
+        let y = if bias == 0 {
+            x
+        } else {
+            dsa_mod(8380417 + bias - x)
+        }
+        word = word | (y << used)
+        used = used + bits
+        while used >= 8 {
+            rt.store8(dst + pos, word)
+            pos = pos + 1
+            word = word >> 8
+            used = used - 8
+        }
+        i = i + 4
+    }
+}
+
+@private_kernel
+fn dsa_unpack(src: u64, bits: u64, bias: u64, a: u64) noalloc {
+    let mut word = 0
+    let mut used = 0
+    let mut pos = 0
+    let mut i = 0
+    while i < 1024 {
+        while used < bits {
+            word = word | (rt.load8(src + pos) << used)
+            pos = pos + 1
+            used = used + 8
+        }
+        let x = word & ((1 << bits) - 1)
+        let y = if bias == 0 {
+            x
+        } else {
+            dsa_mod(8380417 + bias - x)
+        }
+        rt.store32(a + i, y)
+        word = word >> bits
+        used = used - bits
+        i = i + 4
+    }
+}
+
+@private_kernel
+fn dsa_row(rho: u64, row: u64, vec: u64, sum: u64) noalloc {
+    let seed = rt.stack_alloc(34, 8)
+    let state = rt.stack_alloc(200, 8)
+    rt.copy(seed, rho, 32)
+    rt.store8(seed + 33, row)
+    rt.zero(sum, 1024)
+    let mut j = 0
+    while j < 5 {
+        rt.store8(seed + 32, j)
+        keccak_absorb(state, 168, 31, seed, 34)
+        let mut i = 0
+        while i < 1024 {
+            keccak_f(state)
+            let mut p = 0
+            while p < 168 && i < 1024 {
+                let x = rt.load32(state + p) & 8388607
+                if x < 8380417 {
+                    let y = rt.load32(vec + 1024 * j + i)
+                    rt.store32(sum + i, dsa_mod(rt.load32(sum + i) + x * y))
+                    i = i + 4
+                }
+                p = p + 3
+            }
+        }
+        j = j + 1
+    }
+}
+
+@private_kernel
+fn dsa_challenge(sig: u64, roots: u64, cpoly: u64) noalloc {
+    let state = rt.stack_alloc(200, 8)
+    keccak_absorb(state, 136, 31, sig, 48)
+    keccak_f(state)
+    let mut signs = rt.load64(state)
+    let mut pos = 8
+    rt.zero(cpoly, 1024)
+    let mut i = 207
+    while i < 256 {
+        if pos == 136 {
+            keccak_f(state)
+            pos = 0
+        }
+        let j = rt.load8(state + pos)
+        pos = pos + 1
+        if j <= i {
+            rt.store32(cpoly + 4 * i, rt.load32(cpoly + 4 * j))
+            rt.store32(cpoly + 4 * j, 1 + (signs & 1) * 8380415)
+            signs = signs >> 1
+            i = i + 1
+        }
+    }
+    dsa_ntt(cpoly, roots, false)
+    rt.wipe(state, 200)
+}
+
+// Round to the nearest multiple of 2*gamma2, with ties rounded down.
+@private_kernel
+fn dsa_high(x: u64) -> u64 noalloc {
+    let n = x + 261887
+    let q = (n * 2099202) >> 40
+    (q + 1 - ((n - q * 523776 - 523776) >> 63)) & 15
+}
+
+@private_kernel
+fn dsa_outside(x: u64, bound: u64) -> u64 noalloc {
+    ((bound - 1 - x) >> 63) & ((x - (8380418 - bound)) >> 63)
+}

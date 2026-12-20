@@ -1,0 +1,207 @@
+pub type Function {
+    locals: u64,
+    operands: u64,
+    frame: u64,
+    native: Option[u64],
+    guarded: bool,
+    calls: List[u64],
+}
+
+pub type Refusal: plain + key =
+    InvalidEdge
+    | MissingFrame
+    | Overflow
+    | Recursion
+    | CStack
+    | EngineStack
+    | NativeStack
+    | Locals
+    | Prologue
+    | DynamicFrame
+    | MemoryGrowth
+
+pub type Depth: plain + key {
+    c: u64,
+    engine: u64,
+    native: u64
+}
+
+type Cursor: plain {
+    vertex: u64,
+    edge: u64
+}
+
+fn finish_order(graph: List[Function]) -> Result[List[u64], Refusal] {
+    let n = list.len(graph)
+    let mut seen: List[bool] = list.new()
+    list.fill(mut seen, n, false)
+    let mut order: List[u64] = list.new()
+    let mut path: List[Cursor] = list.new()
+    for root in 0u64 .. n {
+        if seen[root] {
+            continue
+        }
+        seen[root] = true
+        list.push(mut path, Cursor(vertex: root, edge: 0))
+        while !list.is_empty(path) {
+            let top = list.len(path) - 1
+            let f = path[top].vertex
+            let i = path[top].edge
+            if i == list.len(graph[f].calls) {
+                list.push(mut order, f)
+                let _ = list.pop(mut path)
+                continue
+            }
+            path[top].edge += 1
+            let next = graph[f].calls[i]
+            if next >= n {
+                return Error(InvalidEdge)
+            }
+            if !seen[next] {
+                seen[next] = true
+                list.push(mut path, Cursor(vertex: next, edge: 0))
+            }
+        }
+    }
+    Ok(take order)
+}
+
+fn components(graph: List[Function]) -> Result[(List[List[u64]], List[u64]), Refusal] {
+    let mut order = finish_order(graph)?
+    let n = list.len(graph)
+    let mut reverse: List[List[u64]] = list.new()
+    for i in 0u64 .. n {
+        list.push(mut reverse, list.new())
+    }
+    for i in 0u64 .. n {
+        for target in graph[i].calls {
+            list.push(mut reverse[target], i)
+        }
+    }
+    let mut ids: List[u64] = list.new()
+    list.fill(mut ids, n, n)
+    let mut groups: List[List[u64]] = list.new()
+    while let Some(root) = list.pop(mut order) {
+        if ids[root] != n {
+            continue
+        }
+        let id = list.len(groups)
+        let mut group: List[u64] = [root]
+        ids[root] = id
+        let mut i = 0u64
+        while i < list.len(group) {
+            let f = group[i]
+            for caller in reverse[f] {
+                if ids[caller] == n {
+                    ids[caller] = id
+                    list.push(mut group, caller)
+                }
+            }
+            i += 1
+        }
+        list.push(mut groups, take group)
+    }
+    Ok((take groups, take ids))
+}
+
+fn heaviest(mut d: Depth, other: Depth) {
+    if other.c > d.c {
+        d.c = other.c
+    }
+    if other.engine > d.engine {
+        d.engine = other.engine
+    }
+    if other.native > d.native {
+        d.native = other.native
+    }
+}
+
+pub fn bound(graph: List[Function], roots: List[u64], native_limit: u64) -> Result[Depth, Refusal] {
+    let (take groups, take ids) = components(graph)?
+    let zero = Depth(c: 0, engine: 0, native: 0)
+    let mut depths: List[Depth] = list.new()
+    let mut missing: List[bool] = list.new()
+    let mut index = list.len(groups)
+    list.fill(mut depths, index, zero)
+    list.fill(mut missing, index, false)
+    let mut guards = 0u64
+    while index != 0 {
+        index -= 1
+        let mut weight = zero
+        let mut child = zero
+        let mut cycle = false
+        let mut protected = true
+        for id in groups[index] {
+            let f = view graph[id]
+            if f.locals > 50000 {
+                return Error(Locals)
+            }
+            let slots = int.saturating_add(f.locals, f.operands)
+            let extra = int.saturating_add(672u64, int.saturating_mul(16u64, slots))
+            weight.c = int.saturating_add(weight.c, f.frame)
+            weight.engine = int.saturating_add(weight.engine, extra)
+            let frame = match f.native {
+                Some(x) => x,
+                None => {
+                    missing[index] = true
+                    0u64
+                },
+            }
+            weight.native = int.saturating_add(weight.native, int.saturating_add(frame, extra))
+            if !f.guarded {
+                protected = false
+            }
+            for callee in f.calls {
+                let other = ids[callee]
+                if other == index {
+                    cycle = true
+                } else {
+                    if missing[other] {
+                        missing[index] = true
+                    }
+                    heaviest(mut child, depths[other])
+                }
+            }
+        }
+        if cycle {
+            guards += list.len(groups[index])
+            if guards > 2 || !protected {
+                return Error(Recursion)
+            }
+            // The failing eighth entry already occupies its machine frame.
+            weight.native = int.saturating_mul(weight.native, 8)
+            weight.engine = int.saturating_mul(weight.engine, 8)
+            weight.c = int.saturating_mul(weight.c, 7)
+        }
+        depths[
+            index
+        ] = Depth(
+            c: int.saturating_add(weight.c, child.c),
+            engine: int.saturating_add(weight.engine, child.engine),
+            native: int.saturating_add(weight.native, child.native),
+        )
+    }
+    let mut result = zero
+    for root in roots {
+        if root >= list.len(graph) {
+            return Error(InvalidEdge)
+        }
+        if missing[ids[root]] {
+            return Error(MissingFrame)
+        }
+        heaviest(mut result, depths[ids[root]])
+    }
+    if result.native == 0xffffffffffffffff {
+        return Error(Overflow)
+    }
+    if result.c > 65536 {
+        return Error(CStack)
+    }
+    if result.engine > 93184 {
+        return Error(EngineStack)
+    }
+    if result.native > native_limit {
+        return Error(NativeStack)
+    }
+    Ok(result)
+}

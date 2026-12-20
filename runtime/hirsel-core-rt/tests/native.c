@@ -1,0 +1,327 @@
+#define _GNU_SOURCE
+#include <assert.h>
+#include <fcntl.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <unistd.h>
+
+#include "hirsel_rt.h"
+typedef hirsel_pair Pair;
+typedef hirsel_view View;
+typedef hirsel_buffer Buffer;
+typedef hirsel_output Output;
+typedef hirsel_outcome Outcome;
+typedef hirsel_entry Entry;
+typedef hirsel_call Call;
+typedef hirsel_block Block;
+typedef hirsel_config Config;
+typedef hirsel_transport Transport;
+typedef hirsel_step Step;
+typedef hirsel_provider Provider;
+typedef uint64_t word;
+typedef uint8_t byte;
+static int decoded;
+static void component(Call *call, word *ret) {
+    decoded++;
+    assert(call->plan.len == 1 && *call->plan.data == 42 && !call->execute);
+    assert(call->limits[8] == 999 && call->input.len == 1);
+    void *s = call->state, *p = NULL;
+    Pair refusal;
+    assert(!hirsel_data_decode_alloc(s, 8, 64, &p) && !((word)p & 63));
+    *(word *)p = 0;
+    Block root = {{p, 8}, 8, 0, 0, UINT64_MAX, 0};
+    assert(!hirsel_data_decode_block(s, &root));
+    if (*call->input.data == 0) {
+        assert(hirsel_data_decode_admit(s, UINT64_MAX, &refusal) == 1);
+        assert(refusal.a == UINT64_MAX && refusal.b < UINT64_MAX);
+        assert(hirsel_data_decode_block(s, &root) == 1);
+    } else {
+        assert(!hirsel_data_decode_admit(s, 16, &refusal));
+        *(word *)p = *call->input.data;
+        Block child = {{p, 8}, 8, 8, 0, 0, 0};
+        assert(!hirsel_data_decode_block(s, &child));
+        *(word *)p = 99;
+    }
+    hirsel_data_decode_free(s, p, 8, 64);
+    ret[0] = 0;
+    ret[1] = 3;
+}
+
+static void decode(void *ctx) {
+    word envelope[9] = {0x101574448, 0, 0, 0, 0, 8, 8, 1, 42};
+    word limits[9] = {32, 3, 5, 6, 9, 1, 2, 100, 999};
+    byte data = 77;
+    Buffer w = {(byte *)envelope, 65, 0}, in = {&data, 1, 0};
+    word *out = NULL;
+    word unguarded[64] = {0}, payer[8] = {65536};
+    unguarded[0] = (word)payer;
+    unguarded[2] = 65536;
+    assert(__hirsel_decode_bound(unguarded, &w, &in, limits, &out, 1, component) && !out && !decoded);
+    assert(!__hirsel_decode_bound(ctx, &w, &in, limits, &out, 1, component));
+    assert(*out == 77);
+    hirsel_core_free(out, 8);
+    out = NULL;
+    data = 0;
+    assert(__hirsel_decode_bound(ctx, &w, &in, limits, &out, 1, component) && !out);
+    envelope[1] = 1;
+    assert(__hirsel_decode_bound(ctx, &w, &in, limits, &out, 1, component) && !out && decoded == 2);
+}
+
+static void flow(void *ctx) {
+    word a[4] = {0}, out[4];
+    assert(!hirsel_core_flow(ctx, NULL, 0, NULL, out, 1));
+    void *g = (void *)out[1];
+    assert(g && !hirsel_core_flow(ctx, g, 1, NULL, out, 1));
+    word reader = out[1], writer[2];
+    for (int i = 0; i < 2; i++) {
+        word args[] = {reader, 1, 8, 8};
+        assert(!hirsel_core_flow(ctx, g, 3, args, out, 1) && out[0] == 0);
+        writer[i] = out[1];
+    }
+    word item = 123, dst = 0;
+    word push[] = {writer[1], 3, (word)&item, 8};
+    assert(!hirsel_core_flow(ctx, g, 4, push, out, 1) && !out[0]);
+    assert(!hirsel_core_flow(ctx, g, 4, push, out, 1) && out[0] == 4);
+    word pull[] = {reader, (word)&dst};
+    assert(!hirsel_core_flow(ctx, g, 7, pull, out, 1) && out[0] == 3 && dst == 0);
+    a[0] = writer[0]; a[1] = 4;
+    assert(!hirsel_core_flow(ctx, g, 5, a, out, 1));
+    assert(!hirsel_core_flow(ctx, g, 7, pull, out, 1) && !out[0] && out[1] == 3 && out[2] == 1 && dst == 123);
+    for (int i = 0; i < 2; i++) {
+        a[0] = writer[i];
+        assert(!hirsel_core_flow(ctx, g, 6, a, out, 1));
+    }
+    assert(!hirsel_core_flow(ctx, g, 7, pull, out, 1) && out[0] == 2);
+    assert(!hirsel_core_flow(ctx, g, 8, NULL, out, 1));
+}
+
+static unsigned transformed;
+static byte transform(word *ctx, word *code, word *state, word key, word *in, word *out, byte *present, word site) {
+    assert(ctx[2] == 50 && *code == 200 && site == 9);
+    transformed++;
+    *out = *in + (*state)++;
+    *present = key != 1;
+    return key == 4;
+}
+
+static void stage(void *ctx) {
+    word out[4], code = 200, state = 10, result = 0;
+    assert(!hirsel_core_flow(ctx, NULL, 0, NULL, out, 1));
+    void *g = (void *)out[1];
+    assert(!hirsel_core_flow(ctx,g,1,NULL,out,1));
+    word reader = out[1];
+    word op[] = {reader,1,4096,50,(word)&state,8,8,8,8,(word)&code,(word)transform};
+    assert(!hirsel_core_flow(ctx,g,2,op,out,9) && !out[0]);
+    word args[] = {out[1],1,8,8};
+    assert(!hirsel_core_flow(ctx,g,3,args,out,1) && !out[0]);
+    word item = 11, push[] = {out[1],1,(word)&item,8};
+    for (word key = 1; key <= 3; key++) {
+        push[1] = key;
+        assert(!hirsel_core_flow(ctx,g,4,push,out,1) && !out[0]);
+    }
+    push[1] = 4;
+    assert(!hirsel_core_flow(ctx,g,4,push,out,1) && out[0] == 4 && transformed == 3);
+    word pull[] = {reader,(word)&result};
+    assert(!hirsel_core_flow(ctx,g,7,pull,out,1) && !out[0] && out[1] == 2 && result == 22);
+    assert(!hirsel_core_flow(ctx,g,4,push,out,1) && !out[0] && transformed == 3);
+    assert(!hirsel_core_flow(ctx,g,7,pull,out,1) && !out[0] && out[1] == 3 && result == 23);
+    assert(!hirsel_core_flow(ctx,g,7,pull,out,1) && out[0] == 1 && out[1] == 4);
+    assert(!hirsel_core_flow(ctx,g,8,NULL,out,1) && out[0] == 1 && out[1] == 0 && out[2] == 4 && out[3] == 1);
+    assert(state == 10 && transformed == 4);
+}
+
+static byte exercise(void *ctx, word *cfg, byte *result) {
+    assert(hirsel_core_args_len(ctx, 0) == 1 && (word)hirsel_core_args_get(ctx, 0, 0) == cfg[1]);
+    assert(!hirsel_core_args_get(ctx, 0, 1));
+    word bound[8];
+    assert(hirsel_core_contain_enter(ctx, bound, 0, 2048, 50, 0).a == 2);
+    hirsel_core_contain_leave(ctx, 0x12);
+    Outcome process = hirsel_core_provide_process(ctx, 0);
+    assert(process.value && process.written && process.written != process.value);
+    assert(hirsel_core_process_trigger(ctx, process.value, 0).status == 1);
+    assert(!hirsel_core_process_trigger(ctx, process.written, 0).status);
+    Outcome port = hirsel_core_provide_dir(ctx, 256, 0);
+    assert(port.written && !hirsel_core_port_next(ctx, port.written, 0).written);
+    assert(hirsel_core_port_next(ctx, process.written, 0).status == 1);
+    Outcome clock = hirsel_core_provide_clock(ctx, 100, 7, 0);
+    assert(clock.value && !hirsel_core_clock_advance_to(ctx, clock.written, 130, 0).status);
+    assert(!hirsel_core_clock_advance_to(ctx, clock.written, 90, 0).status);
+    assert(hirsel_core_host_clock(ctx, 11, clock.value, 0, 0, 0).value == 130);
+    assert(!hirsel_core_clock_set_wall(ctx, clock.written, 3, 0).status);
+    assert(hirsel_core_host_clock(ctx, 10, clock.value, 0, 0, 0).value == 3);
+    assert(hirsel_core_contain_enter(ctx,bound,0,2048,50,0).a == 2);
+    word nested[4];
+    assert(!hirsel_core_flow(ctx,NULL,0,NULL,nested,1));
+    void *scoped = (void *)nested[1];
+    assert(!hirsel_core_flow(ctx,scoped,1,NULL,nested,1));
+    word args[] = {nested[1],1,8,8};
+    assert(!hirsel_core_flow(ctx,scoped,3,args,nested,1) && nested[0] == 0);
+    hirsel_core_contain_leave(ctx,0x12);
+    assert(!hirsel_core_flow(ctx,scoped,8,NULL,nested,1) && nested[0] == 0);
+    flow(ctx);
+    stage(ctx);
+    decode(ctx);
+    result[0] = 2;
+    result[1] = 42;
+    return 0;
+}
+
+static int closed, stopped;
+static int dial(void *state, word id, byte *token, word len) {
+    assert(state == &closed && id && len == 9 && !memcmp(token, "Bearer ab", 9));
+    return 0;
+}
+static int send_frame(void *state, word id, byte *data, word n, Output *reply, word sequence) {
+    assert(state == &closed && id && sequence == 1 && n <= reply->cap);
+    for (word i = 0; i < n; i++) reply->data[i] = data[n-1-i];
+    reply->len = n;
+    return 0;
+}
+static void hangup(void *state, word id) { assert(id); ++*(int *)state; }
+static void stop(void *state) { assert(state == &closed); stopped++; }
+static byte launch(void *ctx, word *cfg, byte *out) {
+    (void)ctx; (void)out;
+    *(Transport *)cfg[6] = (Transport){64, &closed, dial, send_frame, hangup, stop};
+    return 0;
+}
+static void embed(word *os) {
+    byte json[] = "{\"entries\":[],\"tables\":[],\"version\":2}";
+    byte digest[] = {0xb3,0x9e,0x30,0x57,0x78,0xac,0x19,0xe5,0xa1,0xa7,0x3d,0xc5,0xe6,0x60,0x1a,0x51,
+                     0x6e,0x93,0x6c,0x14,0x1b,0x84,0x0c,0xc8,0x7b,0x40,0x23,0xd6,0x15,0xd4,0xa5,0x64};
+    byte fp[32], data[16];
+    assert(!__hirsel_default_embed(NULL, os, NULL, NULL, launch, json, sizeof(json)-1, 0));
+    View manifest = hirsel_embed_v4_manifest();
+    assert(manifest.len == sizeof(json)-1 && !memcmp(manifest.data, json, manifest.len));
+    assert(!hirsel_embed_harness_manifest_fp(json, sizeof(json)-1, fp) && !memcmp(fp, digest, 32));
+    byte launched[] = " { \"version\": 2, \"tables\": [],\"launch\":{\"n\": 1}, \"entries\": [] } ";
+    assert(!hirsel_embed_harness_manifest_fp(launched,sizeof(launched)-1,fp) && !memcmp(fp,digest,32));
+    byte canonical[] = "{\"entries\":[{\"a\":true,\"z\":null}],\"tables\":[],\"version\":2}";
+    byte revision[] = "{\"version\":2,\"entries\":[{\"z\":null,\"revision\":\"foo\",\"a\":true}],\"tables\":[]}";
+    byte plain[32], projected[32];
+    assert(!hirsel_embed_harness_manifest_fp(canonical,sizeof(canonical)-1,plain));
+    assert(!hirsel_embed_harness_manifest_fp(revision,sizeof(revision)-1,projected) && !memcmp(plain,projected,32));
+    byte invalid[] = "{\"entries\":[1],\"tables\":[],\"version\":2}";
+    assert(hirsel_embed_harness_manifest_fp(invalid,sizeof(invalid)-1,projected) == -2);
+    Config cfg = {.size=sizeof(cfg), .abi=4, .fp={fp,32}, .limit=65536, .credit=128, .timeout=1000};
+    Output out = {data,sizeof(data),0};
+    word gen = 0, max, seq;
+    fp[0] ^= 1;
+    assert(hirsel_embed_v4_start(&cfg, &gen, &out) == 1 && !gen);
+    fp[0] ^= 1;
+    cfg.grants = (View){(byte *)"grant",5};
+    assert(hirsel_embed_v4_start(&cfg,&gen,&out) == 2 && !gen);
+    cfg.grants = (View){0};
+    assert(!hirsel_embed_v4_start(&cfg, &gen, &out) && gen);
+    Pair s;
+    assert(!hirsel_embed_v4_dial(gen, (View){(byte *)"ab",2}, &max, &s) && max == 64);
+    assert(!hirsel_embed_v4_send(s, (View){(byte *)"abc",3}));
+    uint32_t ready;
+    assert(!hirsel_embed_v4_wait(s, 1, 1, 0, &seq, &ready) && (ready&1) && seq == 2);
+    out.cap = 1;
+    assert(hirsel_embed_v4_recv(s, &out) == 6 && out.len == 3);
+    out.cap = sizeof(data);
+    assert(!hirsel_embed_v4_recv(s, &out) && out.len == 3 && !memcmp(data,"cba",3));
+    assert(!hirsel_embed_v4_hangup(s) && closed == 1);
+    out.cap = 0;
+    assert(hirsel_embed_v4_stop(gen, &out) == 6 && out.len == 8 && !stopped);
+    out.cap = sizeof(data);
+    assert(!hirsel_embed_v4_stop(gen, &out) && stopped && out.len == 8 && data[4] == 232 && data[5] == 3);
+    assert(hirsel_embed_v4_recv(s, &out) == 3);
+}
+
+static int runs, code = 8, refuse;
+static byte simple(void *ctx, word *cfg, byte *out) {
+    assert(ctx && cfg[0] == 65536);
+    assert(hirsel_core_args_len(ctx,0) == 1);
+    Buffer *arg = hirsel_core_args_get(ctx,0,0);
+    assert(arg && arg->len == 3 && !memcmp(arg->data,"arg",3));
+    if (refuse) {
+        Provider *provider = (Provider *)cfg[5];
+        assert(provider && !provider->wait(provider->state,NULL,0).a);
+        Step step = provider->issue(provider->state,NULL,0);
+        assert(!step.kind && step.outcome.status == 2);
+        assert(provider->resume(provider->state,NULL,0).outcome.status == 2);
+        assert(provider->abort(provider->state,NULL,0,1).status == 2);
+        assert(provider->deliver(provider->state,NULL,step.outcome).status == 2);
+    }
+    runs++;
+    out[0] = 2;
+    out[1] = code;
+    return 0;
+}
+
+static void tape(const char *path) {
+    View arg = {(byte *)"arg",3};
+    hirsel_os_config config = {.root_limit=65536, .args=&arg, .args_len=1};
+    hirsel_os_config *os = &config;
+    char identity[2049];
+    memset(identity, 'a', sizeof(identity)-1);
+    identity[sizeof(identity)-1] = 0;
+    byte revision[32] = {7}, build[32] = {42};
+    os->grant_mask = 1;
+    assert(hirsel_core_os_run_recording(os,NULL,NULL,simple,identity,revision,build) == 103 && !runs);
+    os->grant_mask = 0;
+    assert(!setenv("HIRSEL_RECORD", path, 1));
+    assert(hirsel_core_os_run_recording(os, NULL, NULL, simple, identity, revision, build) == 8);
+    assert(!getenv("HIRSEL_RECORD") && runs == 1);
+#define REPLAY() hirsel_core_os_replay(os, NULL, NULL, simple, path, 1, identity, revision, build, NULL, NULL)
+    assert(REPLAY() == 0 && runs == 2 && !hirsel_core_test_replay_provider_calls());
+    code++;
+    assert(REPLAY() == 1 && runs == 3);
+    revision[0]++;
+    assert(REPLAY() == 2 && runs == 3);
+    revision[0]--;
+    arg.len--;
+    assert(REPLAY() == 2 && runs == 3);
+    arg.len++;
+    code--;
+    refuse = 1;
+    assert(REPLAY() == 1 && runs == 4 && hirsel_core_test_replay_provider_calls() == 5);
+    int fd = open(path, O_RDWR);
+    byte head[24];
+    assert(fd >= 0 && read(fd,head,24) == 24);
+    assert(!memcmp(head,"\0HTB",4) && head[20] == 36 && head[21] == 0 && head[22] == 1);
+    byte tape_bytes[4096];
+    ssize_t size = pread(fd,tape_bytes,sizeof(tape_bytes),0);
+    int copy = open("native.htb",O_WRONLY|O_CREAT|O_TRUNC|O_NOFOLLOW,0600);
+    assert(size > 2048 && size < 4096 && copy >= 0 && write(copy,tape_bytes,size) == size && !close(copy));
+    byte bad = tape_bytes[size-1] ^ 1;
+    assert(pwrite(fd,&bad,1,size-1) == 1 && REPLAY() == 2 && runs == 4);
+    assert(pwrite(fd,tape_bytes+size-1,1,size-1) == 1);
+    assert(lseek(fd,0,SEEK_END) > 0 && write(fd,"Y",1) == 1);
+    assert(REPLAY() == 2 && runs == 4);
+    assert(!ftruncate(fd,32) && !close(fd));
+    assert(REPLAY() == 2 && runs == 4);
+    assert(!unlink(path));
+}
+
+void core_checks(void) {
+    assert(hirsel_core_prof_runtime == 1 && hirsel_core_sim_world_runtime == 1 && hirsel_core_isa_level >= 2);
+    assert(hirsel_embed_net_ops[1] && hirsel_embed_secret_ops[2] && hirsel_embed_exec_ops[0]);
+    word id = hirsel_core_dest_id();
+    assert(id && hirsel_core_dest_id() == id + 1);
+    word reactor[128] = {0};
+    assert(hirsel_core_reactor_now(reactor) > 0);
+    Buffer arg = {(byte *)"arg",3,0};
+    word cfg[32] = {65536, (word)&arg, 1}, os[64] = {65536};
+    assert(hirsel_core_run(cfg, exercise) == 42);
+    puts("process, containment, providers, flow and decode passed");
+    embed(os);
+    puts("embed passed");
+    tape("record.htb");
+    puts("record and replay passed");
+    byte *flags = mmap(NULL,4096,3,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
+    assert(flags != MAP_FAILED && !setenv("HIRSEL_COVERAGE","flags.raw",1));
+    hirsel_core_coverage_open(flags,16,NULL);
+    flags[3] = 1;
+    hirsel_core_coverage_outcome(0);
+    int fd = open("flags.raw",O_RDONLY);
+    byte header[4100];
+    assert(fd >= 0 && read(fd,header,sizeof(header)) == sizeof(header));
+    assert(!memcmp(header,"HIRSELCV",8) && header[36] == 1 && !memcmp(header+48,"NODE",4) && header[4099] == 1);
+    assert(!close(fd) && !unlink("flags.raw") && !munmap(flags,4096));
+    puts("coverage passed");
+}

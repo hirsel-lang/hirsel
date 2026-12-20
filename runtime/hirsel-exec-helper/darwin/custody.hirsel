@@ -1,0 +1,173 @@
+@private_kernel
+fn child_info(pid: u64, info: u64, options: u64) -> u64 noalloc {
+    rt.zero(info, 104)
+    let mut rc = status(c.waitid(1u32, rt.u32(pid), info, rt.i32(options | 4)))
+    while rc == 0 - 4 { rc = status(c.waitid(1u32, rt.u32(pid), info, rt.i32(options | 4))) }
+    rc
+}
+
+// The separate clone/wait ABI exposes an owned pollable descriptor. The
+// embedded server below uses one shared kqueue for all of its children.
+@private_kernel
+pub fn hirsel_core_exec_clone(buf: u64, pidfd: u64) -> u64 noalloc {
+    let q = hirsel_core_host_kqueue()
+    let mut result = q
+    if rt.sys_errno(q) == 0 {
+        let pid = status(c.fork())
+        result = pid
+        if pid > 1 && rt.sys_errno(pid) == 0 {
+            let mut rc = hirsel_core_host_watch_child(q, pid, pid)
+            if rc == 0 - 3 {
+                // Already a zombie before EV_ADD. Preserve a pollable token.
+                rc = hirsel_core_host_waker(q, pid)
+                if rc == 0 { rc = hirsel_core_host_wake(q, pid) }
+            }
+            if rc == 0 { rt.store32(pidfd, q) }
+            else {
+                let killed = hirsel_core_host_signal(pid, 9)
+                let info = rt.stack_alloc(128, 8)
+                let reaped = reap_child(pid, info)
+                result = rc
+            }
+        }
+        if result == 0 || rt.sys_errno(result) != 0 { let closed = hirsel_core_host_close(q) }
+    }
+    result
+}
+
+@private_kernel
+pub fn hirsel_core_exec_wait(fd: u64, info: u64, options: u64) -> u64 noalloc {
+    let p = rt.stack_alloc(48, 8)
+    rt.zero(p, 48)
+    rt.zero(info, 104)
+    let timeout = if (options & 1) != 0 { p + 32 } else { 0 }
+    let mut n = hirsel_core_host_kevent(fd, 0, 0, p, 1, timeout)
+    while n == 0 - 4 { n = hirsel_core_host_kevent(fd, 0, 0, p, 1, timeout) }
+    if n != 1 { n }
+    else {
+        let pid = rt.load64(p + 24)
+        let peek = (options & 0x1000020) != 0
+        let mut rc = child_info(pid, info, if peek { 32 } else { 0 })
+        if rc == 0 && peek {
+            rc = hirsel_core_host_waker(fd, pid)
+            if rc == 0 { rc = hirsel_core_host_wake(fd, pid) }
+        }
+        rc
+    }
+}
+
+@private_kernel
+pub fn hirsel_core_exec_release(slot: u64, info: u64) noalloc {
+    let pid = rt.load32(slot + 8) & 0x7fffffff
+    if pid > 1 {
+        let group = hirsel_core_host_kill(0 - pid, 9)
+        let direct = hirsel_core_host_signal(pid, 9)
+        let reaped = reap_child(pid, info)
+    }
+    rt.zero(slot, 16)
+}
+
+@private_kernel
+pub fn hirsel_core_exec_watch(p: u64) -> u64 noalloc {
+    let mut slot = p + 4096
+    let mut rc = 0
+    let info = p + 320
+    while slot < rt.load64(p + 16) && rc == 0 {
+        let pid = rt.load32(slot + 8)
+        if pid > 1 && pid <= 0x7fffffff {
+            if rt.load32(slot + 12) == 0 {
+                rc = hirsel_core_host_watch_child(rt.load64(p + 24), pid, pid)
+                if rc == 0 - 3 { rc = 0 }
+                else if rc == 0 { rt.store32(slot + 12, 1) }
+            }
+            if rc == 0 {
+                let waited = child_info(pid, info, 33)
+                if waited != 0 {
+                    rc = hirsel_core_exec_reply(p, 134, rt.load64(slot), 0 - waited)
+                    rt.store32(slot + 8, if waited == 0 - 10 { 0x80000000 } else { pid | 0x80000000 })
+                } else if rt.load32(info + 12) == pid {
+                    let signal = if rt.load32(info + 8) == 1 { 0 } else { 1 }
+                    rc = hirsel_core_exec_reply(p, 133, rt.load64(slot), signal | (rt.load32(info + 20) << 8))
+                    rt.store32(slot + 8, pid | 0x80000000)
+                } else if rt.load32(slot + 12) == 0 { rc = 1 }
+            }
+        }
+        slot = slot + 16
+    }
+    rc
+}
+
+extern fn getuid() -> u32 noalloc
+extern fn sigaction(sig: i32, action: u64, old: u64) -> i32 noalloc
+
+const exec_host: Inline[u64,9] = [
+    0x7165722063657845, 0x6f70207365726975, 0x776170735f786973, 0x632068746977206e,
+    0x2064656e69666e6f, 0x6d2820736e65706f, 0x20363220534f6361, 0x726574616c20726f, 0x29,
+]
+
+@private_kernel
+pub fn hirsel_core_exec_probe(buf: u64) -> u64 noalloc {
+    if c.getuid() == 0u32 || c.geteuid() == 0u32 || rt.load32(buf + 4) != rt.u64(c.geteuid()) {
+        1
+    } else {
+        rt.zero(buf, 16)
+        let mut rc = status(c.sigaction(20i32, buf, 0))
+        rt.store32(buf, 0x7ffefeff)
+        if rc == 0 { rc = hirsel_core_host_pthread_sigmask(1, buf, 0) }
+        if rc == 0 {
+            rt.store64(buf, 46)
+            let dir = status(c.openat(-2i32, buf, 0x1100000i32, 0u32))
+            rc = dir
+            if rt.sys_errno(dir) == 0 {
+                let child = hirsel_core_host_beneath(dir, buf, 0x100000, 0, 0, buf + 8)
+                let closed = hirsel_core_host_close(dir)
+                rc = if rt.sys_errno(child) != 0 { child } else { hirsel_core_host_close(child) }
+            }
+        }
+        rc
+    }
+}
+
+@private_kernel
+pub fn hirsel_core_exec_serve(p: u64) noalloc {
+    let q = hirsel_core_host_kqueue()
+    if rt.sys_errno(q) == 0 {
+        rt.store64(p + 24, q)
+        rt.store64(p + 16, p + 4096)
+        let rc = hirsel_core_host_change(q, 3, 0xffff, 1, 0, 0, 0)
+        let probe = if rc == 0 { hirsel_core_exec_probe(p + 512) } else { rc }
+        let mut stop = exec_greeting(p, probe, rt.global(exec_host), 65)
+        let e = p + 69632
+        while stop == 0 {
+            stop = hirsel_core_exec_watch(p)
+            if stop == 0 {
+                let n = hirsel_core_host_kevent(q, 0, 0, e, 1, 0)
+                if n == 1 && rt.load16(e + 8) == 0xffff {
+                    let result = hirsel_core_exec_receive(p)
+                    if result == 1 { stop = hirsel_core_exec_request(p) }
+                    else if result == 2 { stop = 1 }
+                } else if n != 1 && n != 0 - 4 { stop = 1 }
+            }
+        }
+        let mut slot = p + 4096
+        while slot < rt.load64(p + 16) {
+            hirsel_core_exec_release(slot, p + 320)
+            slot = slot + 16
+        }
+        let closed = hirsel_core_host_close(q)
+    } else {
+        let refused = exec_greeting(p, q, rt.global(exec_host), 65)
+    }
+}
+
+@private_kernel
+pub fn hirsel_core_exec_main() noalloc {
+    let p = hirsel_core_host_mmap(0, 25296896, 3, 0x1002, 0 - 1, 0)
+    if rt.sys_errno(p) == 0 && hirsel_core_host_orders(p + 512) == 0
+        && hirsel_core_host_fcntl(0, 1, 0) <= 1
+        && hirsel_core_host_fcntl(1, 1, 0) <= 1 && hirsel_core_host_fcntl(2, 1, 0) <= 1 {
+        hirsel_core_exec_serve(p)
+        c_void._exit(0i32)
+    }
+    c_void._exit(2i32)
+}

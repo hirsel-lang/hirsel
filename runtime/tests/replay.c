@@ -1,0 +1,269 @@
+#define _GNU_SOURCE
+#include "hirsel_rt.h"
+#include <assert.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <stddef.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+typedef uint64_t word;
+typedef uint8_t byte;
+typedef struct { word size, align, logical, clean; } Layout;
+typedef struct { word sender, receiver, available; byte status; } Channel;
+typedef struct { byte kind, status; } Transfer;
+extern Channel hirsel_core_channel_new(void *, word, Layout, word);
+extern Transfer hirsel_core_send(void *, word, void *, word);
+extern Transfer hirsel_core_receive(void *, word, void *, word);
+extern void hirsel_core_sender_drop(word);
+extern byte hirsel_core_receiver_drop(void *, word);
+extern void hirsel_core_raise_builtin(void *, byte, word);
+extern void hirsel_core_raise_capacity(void *, word, word, word);
+extern byte hirsel_core_work_steps(void *, word, word, word, word);
+extern word hirsel_core_step_remaining(void *);
+_Static_assert(offsetof(hirsel_os_config, parameters) == 56 && offsetof(hirsel_os_config, cred_grants_len) == 208 && offsetof(hirsel_os_config, cores) == 304 && sizeof(hirsel_os_config) == 312, "OsConfig ABI");
+_Static_assert(offsetof(hirsel_net_rule, bits) == 24 && offsetof(hirsel_net_rule, trust) == 48, "RuleView ABI");
+typedef struct { word code, length, revision; byte id[4]; } Descriptor;
+typedef struct { byte (*bridge)(word *, word *, void *); word adapter; Layout x, r; word crossing[10]; } Spawn;
+typedef struct { word task, requested, available; byte status; } Unit;
+typedef struct { byte kind; word causes; byte status; } Join;
+extern Unit hirsel_core_spawn_unit(void *, word, word, void *, const Spawn *, word);
+extern Join hirsel_core_join(void *, word, void *, word);
+extern byte hirsel_core_fail_causes(void *, word);
+static Descriptor descriptor = {.length=4, .id={3,'a','d','d'}};
+static unsigned runs, helpers;
+static int mismatch;
+static struct { word now, result; byte random[32], file[5], digest[32]; uint16_t port; } observed, saved;
+static byte handover[] = {11,0,0,0,1,0,8,41,0,0,0,0,0,0,0};
+
+static byte worker(word *ctx, word *output, void *input) {
+    word value = *(word *)input;
+    assert(hirsel_core_step_remaining(ctx) == 25);
+    assert(!hirsel_core_work_steps(ctx,3,0,0,90));
+    if (value == 43) {
+        hirsel_core_raise_builtin(ctx, 2, 91);
+        hirsel_core_raise_capacity(ctx, 92, 100, 19);
+        return 1;
+    }
+    hirsel_outcome cell = hirsel_core_provide_clock(ctx, value, 0, 0);
+    assert(cell.value && !hirsel_core_clock_advance_to(ctx, cell.written, value + 1, 0).status);
+    value = hirsel_core_host_clock(ctx, 11, cell.value, 0, 0, 0).value;
+    assert(value == 42);
+    Channel c = hirsel_core_channel_new(ctx, 1, (Layout){8,8,8,0}, 0);
+    assert(!c.status && c.sender && c.receiver);
+    assert(hirsel_core_send(ctx,c.sender,&value,0).kind == 1);
+    assert(hirsel_core_receive(ctx,c.receiver,output,0).kind == 1);
+    hirsel_core_sender_drop(c.sender);
+    assert(!hirsel_core_receiver_drop(ctx,c.receiver));
+    return 0;
+}
+
+static byte child(word *ctx, word *output, void *input) {
+    word value;
+    memcpy(&value, (byte *)input + 23, 8);
+    assert(*(word *)input == 17 && ((word *)input)[1] == (word)child);
+    assert(hirsel_core_step_remaining(ctx) == 50);
+    helpers++;
+    Spawn entry = {worker,0,{8,8,8,0},{8,8,8,0},{8,0,0,0,8,8,0,0,0,8}};
+    Unit unit = hirsel_core_spawn_unit(ctx,10,4096,&value,&entry,0);
+    assert(unit.task && !unit.status && hirsel_core_step_remaining(ctx) == 25);
+    Join joined = hirsel_core_join(ctx,unit.task,output,0);
+    assert(!joined.status && hirsel_core_step_remaining(ctx) == 47);
+    if (value == 43) {
+        assert(joined.kind == 1 && joined.causes);
+        return hirsel_core_fail_causes(ctx,joined.causes);
+    }
+    assert(!joined.kind && !joined.causes);
+    return 0;
+}
+
+static hirsel_outcome call(hirsel_provider *p, hirsel_request *r, word task) {
+    assert(p->wait(p->state,r,task).a == 0);
+    hirsel_step step = p->issue(p->state,r,task);
+    assert(!step.kind);
+    return p->deliver(p->state,r,step.outcome);
+}
+
+static byte root(void *ctx, word *cfg, byte *out) {
+    runs++;
+    hirsel_provider *p = (void *)cfg[5];
+    word *grants = (void *)cfg[3];
+    assert(cfg[4] == 5 && grants[0] == 3 && grants[1] == 4 && grants[2] == 1 && grants[3] == 2 && grants[4] == 10);
+    observed.now = hirsel_core_host_clock(ctx,11,grants[0],0,0,0).value;
+    assert(observed.now);
+    hirsel_buffer buf = {observed.random, 0, sizeof observed.random};
+    hirsel_outcome random = hirsel_core_host_io(ctx,18,mismatch == 1 ? grants[0] : grants[1],&buf,0,0);
+    if (mismatch == 1 || mismatch == 5) {
+        byte empty[32] = {0};
+        assert((random.error || random.status) && !buf.len && !memcmp(observed.random,empty,32));
+        return 0;
+    }
+    assert(!random.status && !random.error && buf.len == sizeof observed.random);
+    hirsel_request read = {.op=1, .handle=grants[2], .data=mismatch == 2 ? "other" : "input", .size=5, .buf=observed.file, .cap=5};
+    hirsel_outcome file = call(p, &read, 2);
+    if (mismatch == 2) {
+        assert(file.status && !read.len && !observed.file[0]);
+        return 0;
+    }
+    assert(!file.error && file.value == 5 && read.len == 5 && !memcmp(read.buf, "abcde", 5));
+    hirsel_address_outcome net = hirsel_core_host_listen(ctx, grants[3], 0, 0, mismatch == 3 ? 0x7f000002 : 0x7f000001, 0, 8, 0);
+    if (mismatch == 3) {
+        assert(net.error && !net.value && !net.port);
+        return 0;
+    }
+    assert(!net.error && !net.status && net.value && net.port && net.lo == 0x7f000001);
+    observed.port = net.port;
+    word room = **(word **)ctx;
+    word bound[8];
+    assert(hirsel_core_step_enter_at(ctx, bound, 500, 0));
+    for (word i = 0; i < 2; i++) {
+        handover[7] = mismatch == 4 ? 47 : 41 + 2*i;
+        hirsel_helper_call spawn = {&descriptor,8192,50,handover,sizeof handover};
+        hirsel_request req = {.op=164, .handle=grants[4], .data=&spawn, .size=sizeof spawn, .buf=&observed.result, .cap=8};
+        hirsel_outcome end = call(p, &req, 1);
+        assert(**(word **)ctx == room);
+        if (mismatch == 4) {
+            assert((end.error || end.status) && !req.len && !observed.result);
+            assert(hirsel_core_step_remaining(ctx) == 500);
+            hirsel_core_step_leave(ctx);
+            return 0;
+        }
+        assert(hirsel_core_step_remaining(ctx) == 500 - 3*(i+1));
+        if (!i) assert(!end.status && !end.error && end.value == 1 && req.len == 8 && observed.result == 42);
+        else assert(end.status == 1 && !req.len && observed.result == 42);
+    }
+    hirsel_core_step_leave(ctx);
+    assert(hirsel_core_trace_digest(ctx, observed.digest));
+    out[0] = 2;
+    out[1] = 42;
+    return 0;
+}
+
+static byte direct(void *ctx, word *cfg, byte *out) {
+    (void)out;
+    word *grants = (void *)cfg[3];
+    byte data[32] = {0};
+    hirsel_buffer buf = {data,0,sizeof data};
+    assert(!hirsel_core_host_io(ctx,18,grants[1],&buf,0,0).error && buf.len == 32);
+    hirsel_address_outcome net = hirsel_core_host_listen(ctx,grants[3],0,0,0x7f000001,0,8,0);
+    assert(net.port && !net.error);
+    assert(hirsel_core_secret_wrap(ctx,grants[0],grants[1],&buf,0).error == 1);
+    return 0;
+}
+
+// Change a grant or answer and recompute its XXH3, exercising checks
+// beyond transport corruption. Restore the original block on a second call.
+static void reseal(int fd, word sequence, size_t byte_offset) {
+    byte block[240];
+    assert(pread(fd,block,16,23) == 16);
+    off_t pos = 0;
+    for (;;) {
+        uint32_t stream, n;
+        word seq;
+        assert(pread(fd,block+16,20,pos) == 20);
+        memcpy(&stream,block+20,4);
+        memcpy(&seq,block+24,8);
+        memcpy(&n,block+32,4);
+        if (!stream && seq == sequence) {
+            assert(byte_offset < n && n+44 <= sizeof block);
+            assert(pread(fd,block+36,n,pos+20) == n);
+            block[36 + byte_offset] ^= 1;
+            word hash = hirsel_core_xxh3_short(block,n+36);
+            memcpy(block+36+n,&hash,8);
+            assert(pwrite(fd,block+36,n+8,pos+20) == n+8);
+            return;
+        }
+        pos += 28+n;
+    }
+}
+
+static hirsel_step wrap_issue(void *state, void *raw, word task) {
+    (void)state; (void)raw; (void)task;
+    abort();
+}
+
+static byte wrap_entry(void *ctx, word *cfg, byte *out) {
+    (void)cfg;
+    (void)out;
+    byte data[4] = {0};
+    hirsel_buffer buf = {data,0,sizeof data};
+    hirsel_outcome result = hirsel_core_secret_wrap(ctx,17,23,&buf,18);
+    assert(result.error && !buf.len);
+    return 0;
+}
+
+void replay_checks(void) {
+    hirsel_provider fixture = {.state="test",.issue=wrap_issue};
+    word custom[32] = {65536,0,0,0,0,(word)&fixture};
+    assert(!hirsel_core_run(custom,wrap_entry));
+    hirsel_requirement grants[] = {{2,0},{3,0},{0,0},{1,0},{9,0}};
+    hirsel_net_rule rules[] = {
+        {.dir=0,.family=1,.reach=1,.first=443,.last=443},
+        {.dir=1,.family=1,.lo=1,.bits=128,.last=65535},
+        {.dir=1,.lo=0x7f000001,.bits=32,.last=65535},
+    };
+    hirsel_view directory = {(byte *)".",1};
+    hirsel_os_config config = {
+        .root_limit=65536, .directories=&directory, .directories_len=1,
+        .grant_mask=(1<<1)|(1<<2)|(1<<3)|(1<<9), .parameters=grants,
+        .parameters_len=5, .net_rules=rules, .net_rules_len=3,
+    };
+    hirsel_os_config *os = &config;
+    descriptor.code = (word)child - (word)&descriptor;
+    Spawn bridge = {child,17,{31,8,31,0},{8,8,8,0},{31,0,0,16,15,8,0,0,0,8}};
+    word descriptors[] = {1,(word)&descriptor}, rows[] = {1,(word)&descriptor,(word)&bridge,0};
+    byte revision[32] = {1}, build[32] = {2};
+    assert(!hirsel_core_os_run(os,NULL,direct));
+    int fd = open("input", O_CREAT|O_EXCL|O_WRONLY,0600);
+    assert(fd >= 0 && write(fd,"abcde",5)==5 && !close(fd));
+    assert(!setenv("HIRSEL_RECORD","units.htb",1));
+#define RECORD() hirsel_core_os_run_recording_with_units(os,NULL,NULL,root,"units",revision,build,descriptors,rows,false)
+#define REPLAY() hirsel_core_os_replay(os,NULL,NULL,root,"units.htb",1,"units",revision,build,descriptors,rows)
+    grants[0].index = 1;
+    assert(RECORD() == 103 && !runs && access("units.htb",F_OK) != 0);
+    grants[0].index = 0;
+    assert(RECORD() == 42 && runs == 1 && helpers == 2);
+    saved = observed;
+    memset(&observed,0,sizeof observed);
+    assert(!unlink("input"));
+    assert(REPLAY() == 0 && runs == 2 && helpers == 4);
+    assert(!memcmp(&observed,&saved,sizeof saved));
+    assert(!hirsel_core_test_replay_provider_calls());
+    fd = open("trace.bin",O_CREAT|O_WRONLY|O_EXCL,0600);
+    assert(fd >= 0 && write(fd,saved.digest,32) == 32 && !close(fd));
+    assert(hirsel_core_os_run_sim_world(os,NULL,NULL,root,0,0,0) == 103 && runs == 2);
+    rules[2].roots[31] = 1;
+    assert(REPLAY() == 2 && runs == 2);
+    rules[2].roots[31] = 0;
+    os->cores = 2;
+    assert(REPLAY() == 2 && runs == 2);
+    os->cores = 0;
+    rules[0].last++;
+    assert(REPLAY() == 2 && runs == 2);
+    rules[0].last--;
+    os->grant_mask ^= 8;
+    assert(REPLAY() == 2 && runs == 2);
+    os->grant_mask ^= 8;
+    grants[2].kind = 2;
+    assert(REPLAY() == 2 && runs == 2);
+    grants[2].kind = 0;
+    rows[3] = 1;
+    assert(REPLAY() == 2 && runs == 2);
+    rows[3] = 0;
+    fd = open("units.htb", O_RDWR);
+    assert(fd >= 0);
+    reseal(fd,1,2);
+    assert(REPLAY() == 2 && runs == 2);
+    reseal(fd,1,2);
+    for (mismatch = 1; mismatch <= 4; mismatch++) {
+        memset(&observed,0,sizeof observed);
+        assert(REPLAY() == 1 && helpers == 4);
+    }
+    memset(&observed,0,sizeof observed);
+    reseal(fd,7,15); // random written count
+    assert(REPLAY() == 1 && helpers == 4);
+    reseal(fd,7,15);
+    assert(!close(fd) && !hirsel_core_test_replay_provider_calls());
+    puts("Format 36 passed with Clock, Random, Fs, Net, Tasks, channels, two helpers, funding, causes and matching trace");
+}

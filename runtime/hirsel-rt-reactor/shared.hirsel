@@ -1,0 +1,189 @@
+pub type Backend: plain + key = Uring | Epoll
+
+pub type Fault: plain + key = Stopped | Full | Duplicate | Stale | BadMask | Busy
+
+pub type Delivery: plain + key {
+    token: u64,
+    flags: u32,
+}
+
+type Member: plain {
+    previous: u64,
+    next: u64,
+    interest: u32,
+    flags: u32,
+    held: bool,
+    detached: bool,
+}
+
+pub opaque type Set {
+    capacity: u64,
+    members: Map[u64, Member],
+    head: u64,
+    tail: u64,
+    stopped: bool,
+}
+
+pub fn open(capacity: u64) -> Set {
+    Set(capacity: capacity, members: map.new(), head: 0, tail: 0, stopped: false)
+}
+
+pub fn add(mut q: Set, token: u64, interest: u32) -> Result[(), Fault] {
+    if q.stopped {
+        return Error(Stopped)
+    }
+    if token == 0 || interest == 0 || (interest & 35) != interest {
+        return Error(BadMask)
+    }
+    if option.is_some(map.get(q.members, token)) {
+        return Error(Duplicate)
+    }
+    if map.len(q.members) >= q.capacity {
+        return Error(Full)
+    }
+    map.insert(
+        mut q.members,
+        token,
+        Member(previous: 0, next: 0, interest: interest, flags: 0, held: false, detached: false),
+    )
+    Ok(())
+}
+
+pub fn normalize(backend: Backend, bits: u32) -> u32 {
+    if backend == Epoll {
+        return bits & 63
+    }
+    (bits & 1)
+        | ((bits & 4) >> 1)
+        | ((bits & 0x2000) >> 11)
+        | ((bits & 16) >> 1)
+        | ((bits & 8) << 1)
+        | ((bits & 2) << 4)
+}
+
+fn enqueue(mut q: Set, token: u64, mut m: Member) {
+    m.previous = q.tail
+    if q.tail == 0 {
+        q.head = token
+    } else {
+        let mut tail: Member = option.unwrap(option.copied(map.get(q.members, q.tail)))
+        tail.next = token
+        map.insert(mut q.members, q.tail, tail)
+    }
+    q.tail = token
+    map.insert(mut q.members, token, m)
+}
+
+pub fn mark(mut q: Set, token: u64, backend: Backend, bits: u32) -> Result[bool, Fault] {
+    let Some(original) = option.copied(map.get(q.members, token)) else {
+        return Error(Stale)
+    }
+    let mut m = original
+    if m.detached {
+        return Error(Stale)
+    }
+    let flags = normalize(backend, bits)
+    if (m.interest & flags) == 0
+        && (flags & 24) == 0
+        && ((flags & 4) == 0 || (m.interest & 1) == 0) {
+        return Ok(false)
+    }
+    let fresh = !m.held && m.flags == 0
+    m.flags = m.flags | flags
+    if fresh {
+        enqueue(mut q, token, mut m)
+    } else {
+        map.insert(mut q.members, token, m)
+    }
+    Ok(fresh)
+}
+
+fn unlink(mut q: Set, m: Member) {
+    if m.previous == 0 {
+        q.head = m.next
+    } else {
+        let mut prior: Member = option.unwrap(option.copied(map.get(q.members, m.previous)))
+        prior.next = m.next
+        map.insert(mut q.members, m.previous, prior)
+    }
+    if m.next == 0 {
+        q.tail = m.previous
+    } else {
+        let mut after: Member = option.unwrap(option.copied(map.get(q.members, m.next)))
+        after.previous = m.previous
+        map.insert(mut q.members, m.next, after)
+    }
+}
+
+pub fn poll(mut q: Set) -> Option[Delivery] {
+    let token = q.head
+    let Some(original) = option.copied(map.get(q.members, token)) else {
+        return None
+    }
+    let mut m = original
+    unlink(mut q, m)
+    let delivery = Delivery(token: token, flags: m.flags)
+    m.held = true
+    m.flags = 0
+    m.previous = 0
+    m.next = 0
+    map.insert(mut q.members, token, m)
+    Some(delivery)
+}
+
+pub fn finish(mut q: Set, token: u64, remaining: u32) -> Result[(), Fault] {
+    let Some(original) = option.copied(map.get(q.members, token)) else {
+        return Error(Stale)
+    }
+    let mut m = original
+    if !m.held {
+        return Error(Busy)
+    }
+    if m.detached {
+        let _ = map.remove(mut q.members, token)
+    } else {
+        m.held = false
+        m.flags = m.flags | (m.interest & remaining)
+        if m.flags != 0 {
+            enqueue(mut q, token, mut m)
+        } else {
+            map.insert(mut q.members, token, m)
+        }
+    }
+    Ok(())
+}
+
+pub fn cancel(mut q: Set, token: u64) -> Result[bool, Fault] {
+    let Some(original) = option.copied(map.get(q.members, token)) else {
+        return Error(Stale)
+    }
+    let mut m = original
+    if m.detached {
+        return Error(Stale)
+    }
+    if m.held {
+        m.detached = true
+        map.insert(mut q.members, token, m)
+        return Ok(false)
+    }
+    if m.flags != 0 {
+        unlink(mut q, m)
+    }
+    let _ = map.remove(mut q.members, token)
+    Ok(true)
+}
+
+pub fn stop(mut q: Set) {
+    q.stopped = true
+    let mut keys: List[u64] = list.new()
+    for (k, _) in q.members {
+        list.push(mut keys, k)
+    }
+    for k in keys {
+        let _ = cancel(mut q, k)
+    }
+}
+
+pub fn drained(q: Set) -> bool {
+    q.stopped && map.len(q.members) == 0
+}

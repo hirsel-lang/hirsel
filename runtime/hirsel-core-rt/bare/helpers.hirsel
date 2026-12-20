@@ -1,0 +1,281 @@
+struct HelperCall { descriptor: u64, limit: u64, steps: u64, value: u64, length: u64 }
+struct HelperBridge { run: fn(u64, u64, u64) -> u8 }
+
+@private_kernel
+fn valid_spawns(index: u64, table: u64) -> bool noalloc {
+    let mut ok = index == 0 && table == 0
+    if index != 0 && table != 0 {
+        let n = rt.load64(table)
+        let count = rt.load64(index)
+        ok = n <= count && count <= 1048576
+        let mut i = 0
+        while i < n && ok {
+            let row = table + 8 + i * 24
+            let d = rt.load64(row)
+            let mut j = 0
+            while j < count && rt.load64(index + 8 + 8 * j) != d { j = j + 1 }
+            ok = j < count && d != 0 && rt.load64(row + 8) != 0 && rt.load64(row + 16) == 0 &&
+                rt.load64(d + 8) > 0 && rt.load64(d + 8) <= 32768 && rt.load8(d + 24) == 3
+            j = 0
+            while ok && j < i {
+                let prior = rt.load64(table + 8 + j * 24)
+                ok = rt.load64(d + 8) != rt.load64(prior + 8) || !equal(d + 24, prior + 24, rt.load64(d + 8))
+                j = j + 1
+            }
+            i = i + 1
+        }
+    }
+    ok
+}
+
+@private_kernel
+fn core_utf8(data: u64, len: u64) -> bool noalloc {
+    let mut i = 0
+    let mut valid = true
+    while valid && i < len {
+        let first = rt.load8(data + i)
+        i = i + 1
+        if first >= 128 {
+            let count = if first < 224 { 1 } else if first < 240 { 2 } else { 3 }
+            valid = first >= 194 && first <= 244 && len - i >= count
+            let mut j = 0
+            while valid && j < count {
+                let b = rt.load8(data + i)
+                valid = b >= 128 && b < 192
+                if j == 0 {
+                    if first == 224 && b < 160 { valid = false }
+                    if first == 237 && b >= 160 { valid = false }
+                    if first == 240 && b < 144 { valid = false }
+                    if first == 244 && b >= 144 { valid = false }
+                }
+                i = i + 1
+                j = j + 1
+            }
+        }
+    }
+    valid
+}
+
+@private_kernel
+fn valid_handover(p: u64, n: u64) -> bool noalloc {
+    let mut ok = true
+    if n >= 7 && rt.load16(p + 4) == 1 {
+        let tag = rt.load8(p + 6)
+        ok = rt.load32(p) == n - 4
+        if tag == 2 { ok = ok && n == 39 }
+        else if tag == 3 { ok = ok && n >= 15 && core_utf8(p + 15, n - 15) }
+        else if tag == 4 || tag == 13 { ok = ok && n == 27 }
+        else if tag == 10 || tag == 17 { ok = ok && n >= 16 && core_utf8(p + 16, n - 16) }
+        else if tag == 11 { ok = ok && n == 11 }
+        else if tag == 12 { ok = ok && n == 7 }
+        else { ok = ok && n == 15 && (tag == 1 || tag == 5 || tag == 7 || tag == 8 || tag == 9 || tag == 15 || tag == 16 || tag == 18) }
+    }
+    ok
+}
+
+// Copy causes before the kernel frees their storage. END and the parent's
+// TAKE use the same bytes, including text capacity and allocation details.
+@private_kernel
+fn pack_causes(dst: u64, head: u64) -> u64 noalloc {
+    let mut p = head
+    let mut count = 0
+    while p != 0 && count <= 7000 {
+        count = count + 1
+        p = rt.load64(p + 32)
+    }
+    let mut end = put_varint(dst, count)
+    let mut ok = count > 0 && count <= 7000
+    p = head
+    while ok && p != 0 {
+        let cap = rt.load64(p + 16)
+        let tag = if cap < 0x8000000000000000 { 4 } else { cap - 0x8000000000000000 }
+        ok = tag <= 8 && end - dst <= 65000
+        rt.store8(end, tag)
+        rt.store64(end + 1, rt.load64(p + 24))
+        end = end + 9
+        if tag == 4 {
+            let n = rt.load64(p + 8)
+            ok = ok && n <= 65000 - (end - dst) && (cap == 0 || (n <= cap && cap < 0x8000000000000000)) && valid_span(rt.load64(p), n)
+            if ok { end = put_varint(put_field(end, rt.load64(p), n), cap) }
+        } else if tag == 6 {
+            rt.copy(end, p, 16)
+            end = end + 16
+        }
+        p = rt.load64(p + 32)
+    }
+    if ok && end - dst <= 65000 { end - dst } else { 0 }
+}
+
+@private_kernel
+fn helper_body(ctx: u64, cfg: u64, out: u64) -> u8 noalloc {
+    let bridge = rt.borrow(HelperBridge, rt.load64(cfg + 144))
+    let limit = rt.load64(cfg + 152)
+    let slot = rt.stack_alloc(64, 8)
+    let mut failed = 1u8
+    if limit == 0 || hirsel_core_step_enter_at(ctx, slot, limit, 0) {
+        failed = bridge.run(ctx, cfg + 168, rt.load64(cfg + 160))
+        if limit != 0 {
+            let b = rt.load64(ctx + 224)
+            rt.store64(cfg + 176, rt.load64(ctx + 16) + rt.load64(b + 8))
+            hirsel_core_step_leave(ctx)
+        }
+    }
+    let cause = rt.load64(ctx + 200)
+    if cause != 0 { rt.store64(cfg + 192, pack_causes(rt.load64(cfg + 184), cause)) }
+    failed
+}
+
+@private_kernel
+fn helper_header(state: u64, address: u64, parent: u64, index: u64, task: u64) -> bool noalloc {
+    let t = rt.borrow_mut(TapeRun, state)
+    let call = rt.borrow(HelperCall, address)
+    let d = call.descriptor
+    let p = t.block + 36
+    let body = p + 131072
+    let meta = put_field(body, d + 24, rt.load64(d + 8))
+    rt.store64(meta, call.limit)
+    let canonical = put_field(meta + 8, call.value, call.length)
+    rt.store8(canonical, 0)
+    rt.store8(p, 19)
+    let head = put_varint(p + 1, task)
+    rt.store16(head, 164)
+    let result = tape_args(head + 2, body, canonical + 1 - body)
+    rt.store8(result, 0)
+    let last = put_varint(result + 1, t.units)
+    let mut ok = exchange_block(state, last, false)
+    if ok {
+        sim_crossing(state, 1, t.units)
+        t.stream = t.units
+        t.sequence = 0
+        t.children = 0
+        rt.store32(p, parent)
+        rt.store64(p + 4, index)
+        rt.store8(meta + 8, if call.steps == 0 { 0 } else { 1 })
+        let x = if call.steps == 0 { meta + 9 } else {
+            rt.store64(meta + 9, call.steps)
+            meta + 17
+        }
+        let end = put_field(x, call.value, call.length)
+        rt.store8(end, 0)
+        let length = end + 1 - body
+        ok = exchange_block(state, put_field(put_varint(p + 12, length), body, length), false)
+        if ok && call.length >= 7 && rt.load32(call.value) == call.length - 4 && rt.load16(call.value + 4) == 1 {
+            sim_crossing(state, 34, rt.load8(call.value + 6))
+        }
+    }
+    ok
+}
+
+@private_kernel
+fn helper_end(state: u64, cfg: u64, failed: bool, parent: u64, seq: u64, index: u64) -> bool noalloc {
+    let t = rt.borrow_mut(TapeRun, state)
+    let stream = t.stream
+    let p = t.block + 36
+    let body = p + 262144
+    let mut end = body
+    if failed {
+        let n = rt.load64(cfg + 192)
+        if n == 0 { t.fault = 1 }
+        end = body + n
+    } else {
+        end = put_field(body, cfg + 168, 8)
+        rt.store8(end, 0)
+        end = end + 1
+    }
+    end = put_varint(end, rt.load64(cfg + 176))
+    rt.store8(end, 0)
+    let n = end + 1 - body
+    rt.store32(p, 10)
+    rt.store8(p + 3, if failed { 1 } else { 0 })
+    let mut ok = exchange_block(state, put_field(put_varint(p + 4, n), body, n), true)
+    sim_crossing(state, 2, stream)
+    t.stream = parent
+    t.sequence = seq
+    t.children = index + 1
+    if ok {
+        rt.store32(p, 78)
+        rt.store8(p + 131072, 4)
+        let how = put_varint(p + 131073, stream)
+        rt.store8(how, if failed { 1 } else { 0 })
+        rt.copy(how + 1, body, n)
+        rt.store8(how + 1 + n, 0)
+        let size = how + 2 + n - (p + 131072)
+        ok = exchange_block(state, put_field(put_varint(p + 3, size), p + 131072, size), false)
+        sim_crossing(state, 3, stream)
+    }
+    ok
+}
+
+@private_kernel
+fn tape_spawn(state: u64, request: u64, task: u64) -> Outcome noalloc {
+    let t = rt.borrow_mut(TapeRun, state)
+    let r = rt.borrow_mut(TapeRequest, request)
+    let ctx = t.context
+    let mut result = denied()
+    let mut ok = t.spawns != 0 && r.size == bytes[HelperCall] && r.cap - r.len >= 8 && t.units < 0xfffffffe && ctx != 0
+    if ok {
+        let call = rt.borrow(HelperCall, r.data)
+        let mut i = 0
+        while i < rt.load64(t.spawns) && rt.load64(t.spawns + 8 + 24 * i) != call.descriptor { i = i + 1 }
+        ok = i < rt.load64(t.spawns) && call.limit >= 288 && call.length <= 32000 && valid_span(call.value, call.length) && valid_handover(call.value, call.length)
+        if ok {
+            let row = rt.load64(t.spawns + 16 + 24 * i)
+            ok = rt.load64(row) != 0 && rt.load64(row + 16) == call.length + 16 && rt.load64(row + 48) == 8 &&
+                rt.load64(row + 24) == 8 && rt.load64(row + 40) == 0 && rt.load64(row + 56) == 8 && rt.load64(row + 72) == 0 &&
+                rt.load64(row + 80) == call.length + 16 && rt.load64(row + 96) == 0 && rt.load64(row + 104) == 16 &&
+                rt.load64(row + 112) == call.length && rt.load64(row + 120) == 8 && rt.load64(row + 136) == 0 &&
+                rt.load64(row + 144) == 0 && rt.load64(row + 152) == 8
+            if ok {
+                let admission = hirsel_core_limit_enter(ctx, call.limit)
+                if admission.ptr == 0 { result = capacity(call.limit, admission.available) }
+                else {
+                    let bound = rt.stack_alloc(64, 8)
+                    ok = call.steps == 0 || hirsel_core_step_enter_at(ctx, bound, call.steps, r.site)
+                    if ok {
+                        let parent = t.stream
+                        let index = t.children
+                        let seq = t.sequence + 1
+                        t.units = t.units + 1
+                        let stream = t.units
+                        ok = helper_header(state, r.data, parent, index, task)
+                        if ok {
+                            let cfg = rt.stack_alloc(256, 8)
+                            rt.zero(cfg, 256)
+                            let packed = core_pages(call.length + 16)
+                            ok = packed != 0
+                            if ok {
+                                rt.store64(cfg, call.limit)
+                                rt.store64(cfg + 144, row)
+                                rt.store64(cfg + 152, call.steps)
+                                rt.store64(cfg + 160, packed)
+                                rt.store64(cfg + 184, t.block + 36 + 262144)
+                                rt.store64(packed, rt.load64(row + 8))
+                                rt.store64(packed + 8, call.descriptor + rt.load64(call.descriptor))
+                                rt.copy(packed + 16, call.value, call.length)
+                                let failed = hirsel_core_run(cfg, helper_body) != 0u8
+                                release(packed, call.length + 16)
+                                let left = rt.load64(cfg + 176)
+                                ok = left <= call.steps && helper_end(state, cfg, failed, parent, seq, index)
+                                if ok && call.steps != 0 {
+                                    let account = rt.load64(ctx + 224)
+                                    rt.store64(ctx + 488, rt.load64(ctx + 488) + rt.load64(ctx + 16))
+                                    rt.store64(ctx + 16, 0)
+                                    rt.store64(account + 8, left)
+                                }
+                                if ok && !failed {
+                                    rt.copy(r.buf + r.len, cfg + 168, 8)
+                                    r.len = r.len + 8
+                                    result = success(stream, 8)
+                                } else { result = cancelled() }
+                            }
+                        }
+                        if call.steps != 0 { hirsel_core_step_leave(ctx) }
+                    }
+                    hirsel_core_limit_exit(ctx)
+                }
+            }
+        }
+    }
+    if !ok { t.fault = 1 }
+    result
+}

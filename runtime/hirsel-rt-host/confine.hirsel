@@ -1,0 +1,166 @@
+pub type Fault: plain + key = UnsafePath | WrongRoot | CrossMount | UntrustedTime | BadRecord
+
+pub type Resolution: plain + key = BeneathNoMagic | BeneathNoLinks | DarwinBeneath | DarwinNoLinks
+
+pub type Open: key {
+    directory: u32,
+    path: String,
+    resolution: Resolution
+}
+
+pub fn component(name: String) -> bool {
+    name != ""
+        && name != "."
+        && name != ".."
+        && !std.string.contains(name, "/")
+        && !std.string.contains(name, "\x00")
+}
+
+pub fn relative(path: String) -> bool {
+    let mut at = 0u64
+    while let Some((part, next)) = std.string.next_split(path, at, "/") {
+        if !component(part) {
+            return false
+        }
+        at = next
+    }
+    true
+}
+
+pub fn beneath(
+    t: reactor.Table,
+    root: reactor.Handle,
+    path: String,
+    os: reactor.Platform,
+    links: bool,
+) -> Result[Open, Fault] {
+    let Ok((fd, reactor.Directory)) = reactor.resolve(t, root) else {
+        return Error(WrongRoot)
+    }
+    if !relative(path) {
+        return Error(UnsafePath)
+    }
+    let how = match os {
+        reactor.Linux => if links {
+            BeneathNoMagic
+        } else {
+            BeneathNoLinks
+        },
+        reactor.Darwin => if links {
+            DarwinBeneath
+        } else {
+            DarwinNoLinks
+        },
+    }
+    Ok(Open(directory: fd, path: clone(path), resolution: how))
+}
+
+pub type Identity: plain + key {
+    mount: u64,
+    device: u64,
+    inode: u64
+}
+
+pub fn pinned(expected: Identity, actual: Identity) -> Result[(), Fault] {
+    if actual.mount != expected.mount {
+        return Error(CrossMount)
+    }
+    if actual != expected {
+        return Error(WrongRoot)
+    }
+    Ok(())
+}
+
+pub type Bounds: plain + key {
+    earliest: u64,
+    latest: u64,
+    monotonic: u64
+}
+
+pub fn advance(prior: Bounds, now: u64, observed: Option[(u64, u64)]) -> Result[Bounds, Fault] {
+    let Some((lo, hi)) = observed else {
+        return Error(UntrustedTime)
+    }
+    if prior.earliest > prior.latest || lo > hi || now < prior.monotonic {
+        return Error(UntrustedTime)
+    }
+    let delta = now - prior.monotonic
+    if delta > 0xffffffffffffffffu64 - prior.latest {
+        return Error(UntrustedTime)
+    }
+    let start = prior.earliest + delta
+    let end = prior.latest + delta
+    if hi < start || lo > end {
+        return Error(UntrustedTime)
+    }
+    Ok(Bounds(
+        earliest: if lo > start {
+            lo
+        } else {
+            start
+        },
+        latest: if hi < end {
+            hi
+        } else {
+            end
+        },
+        monotonic: now,
+    ))
+}
+
+// *at calls without openat2 resolution flags must use a pinned parent and one leaf.
+pub fn leaf(
+    t: reactor.Table,
+    parent: reactor.Handle,
+    expected: Identity,
+    actual: Identity,
+    name: String,
+) -> Result[u32, Fault] {
+    let Ok((fd, reactor.Directory)) = reactor.resolve(t, parent) else {
+        return Error(WrongRoot)
+    }
+    pinned(expected, actual)?
+    if !component(name) {
+        return Error(UnsafePath)
+    }
+    Ok(fd)
+}
+
+pub type Entry: key {
+    inode: u64,
+    name: String
+}
+
+pub fn entries(data: Bytes) -> Result[List[Entry], Fault] {
+    let mut result: List[Entry] = list.new()
+    let mut at = 0u64
+    while at < list.len(data) {
+        let room = list.len(data) - at
+        if room < 24 {
+            return Error(BadRecord)
+        }
+        let size: u16 = list.word_le(data, at + 16)
+        let n: u64 = int.widen(size)
+        if n < 24 || n > room || (n & 7) != 0 {
+            return Error(BadRecord)
+        }
+        let mut end = at + 19
+        while end < at + n && data[end] != 0 {
+            end += 1
+        }
+        if end == at + n {
+            return Error(BadRecord)
+        }
+        let Ok(take name) = string.from_utf8(clone(list.slice(data, at + 19, end))) else {
+            return Error(UnsafePath)
+        }
+        if name != "." && name != ".." {
+            if !component(name) {
+                return Error(UnsafePath)
+            }
+            list.push(mut result, Entry(inode: list.word_le(data, at), name: take name))
+        }
+        at += n
+    }
+    Ok(take result)
+}

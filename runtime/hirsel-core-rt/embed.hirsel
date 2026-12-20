@@ -1,0 +1,554 @@
+pub type Status: plain + key =
+    AbiMismatch
+    | Refused
+    | Stopped
+    | AlreadyRunning
+    | Again
+    | TooSmall(u64)
+    | TooLarge
+    | Ended
+    | Timeout
+    | Full
+    | HostMemory
+    | Protocol(u16)
+
+pub fn status_code(s: Status) -> u32 {
+    match s {
+        AbiMismatch => 1,
+        Refused => 2,
+        Stopped => 3,
+        AlreadyRunning => 4,
+        Again => 5,
+        TooSmall(_) => 6,
+        TooLarge => 7,
+        Ended | Protocol(_) => 8,
+        Timeout => 9,
+        Full => 10,
+        HostMemory => 11,
+    }
+}
+
+pub type GrantKind: plain + key =
+    Directory
+    | Network
+    | Execute
+    | SecretSource
+    | Time
+    | RandomSource
+    | Output
+    | Input
+    | Environment
+
+pub type Requirement: plain + key {
+    kind: GrantKind,
+    index: u64,
+    rights: u64,
+}
+
+pub type Grant: plain {
+    requirement: Requirement,
+    resource: host.reactor.Handle,
+}
+
+pub type Program {
+    fingerprint: Inline[u8, 32],
+    root_limit: u64,
+    requirements: List[Requirement],
+    max_frame: u64,
+}
+
+pub type Config {
+    abi: u32,
+    fingerprint: Inline[u8, 32],
+    place_bytes: u64,
+    client_bytes: u64,
+    timeout_ms: u64,
+    grants: List[Grant],
+}
+
+pub fn resolve(
+    program: Program,
+    grants: List[Grant],
+    table: host.reactor.Table,
+) -> Result[List[host.reactor.Handle], Status] {
+    if list.len(program.requirements) != list.len(grants) {
+        return Error(Refused)
+    }
+    let mut resolved: List[host.reactor.Handle] = []
+    let mut seen: Map[(GrantKind, u64), bool] = map.new()
+    for r in program.requirements {
+        let key = (r.kind, r.index)
+        if option.is_some(map.get(seen, key)) {
+            return Error(Refused)
+        }
+        map.insert(mut seen, key, true)
+        let mut found = false
+        for g in grants {
+            if g.requirement == r {
+                let Ok((_, kind)) = host.reactor.resolve(table, g.resource) else {
+                    return Error(Refused)
+                }
+                let allowed = match r.kind {
+                    Directory => kind == host.reactor.Directory,
+                    Network => kind == host.reactor.Socket || kind == host.reactor.UnixStream,
+                    Execute => kind == host.reactor.Process,
+                    Input | Output => kind == host.reactor.Pipe || kind == host.reactor.File,
+                    SecretSource => kind == host.reactor.File,
+                    Time | RandomSource | Environment => false,
+                }
+                if !allowed || found {
+                    return Error(Refused)
+                }
+                found = true
+                list.push(mut resolved, g.resource)
+            }
+        }
+        if !found {
+            return Error(Refused)
+        }
+    }
+    Ok(take resolved)
+}
+
+pub opaque type Session: plain + key {
+    generation: u64,
+    id: u64,
+}
+
+pub type Terminal: key {
+    cause: u32,
+    code: u32,
+    reason: Bytes,
+}
+
+type Pipe {
+    connected: bool,
+    sending: bool,
+    write_closed: bool,
+    seq: u64,
+    head: Option[Bytes],
+    end: Option[Terminal],
+    decoder: std.websocket.Decoder,
+}
+
+type Phase: plain + key = Offline | Starting | Running | Stopping
+
+pub opaque type Registry {
+    phase: Phase,
+    generation: u64,
+    next: u64,
+    active: u64,
+    room: u64,
+    charge: u64,
+    max: u64,
+    pipes: Map[u64, Pipe],
+    end: Option[Terminal],
+}
+
+pub fn registry() -> Registry {
+    Registry(
+        phase: Offline,
+        generation: 0,
+        next: 0,
+        active: 0,
+        room: 0,
+        charge: 0,
+        max: 0,
+        pipes: map.new(),
+        end: None,
+    )
+}
+
+pub fn pipe_charge(max_frame: u64) -> Result[u64, Status] {
+    let fixed = 64u64 + 8 * 24 + 65536 + 80 + 16384 + 14 + 125 + 139 + 8192
+    if max_frame == 0
+        || (max_frame & (max_frame - 1)) != 0
+        || max_frame > (0xffffffffffffffff - fixed) / 2 {
+        return Error(Refused)
+    }
+    Ok(fixed + max_frame * 2)
+}
+
+pub fn launch(
+    mut r: Registry,
+    program: Program,
+    config: Config,
+    table: host.reactor.Table,
+    start: scoped fn(u64, u64, List[host.reactor.Handle], u64) -> Result[(), Status],
+) -> Result[u64, Status] {
+    if config.abi != 4 || config.timeout_ms == 0 || program.fingerprint != config.fingerprint {
+        return Error(AbiMismatch)
+    }
+    if r.phase != Offline {
+        return Error(AlreadyRunning)
+    }
+    let charge = pipe_charge(program.max_frame)?
+    if charge > config.client_bytes || r.generation == 0xffffffffffffffff {
+        return Error(Refused)
+    }
+    let grants = resolve(program, config.grants, table)?
+    let budget = if program.root_limit < config.place_bytes {
+        program.root_limit
+    } else {
+        config.place_bytes
+    }
+    r.generation += 1
+    r.phase = Starting
+    if let Error(fault) = start(r.generation, budget, grants, config.timeout_ms) {
+        r.phase = Offline
+        return Error(fault)
+    }
+    r.room = config.client_bytes
+    r.charge = charge
+    r.max = program.max_frame
+    r.phase = Running
+    Ok(r.generation)
+}
+
+fn live(r: Registry, generation: u64) -> bool {
+    r.phase == Running && generation == r.generation
+}
+
+pub opaque type Admission {
+    generation: u64,
+}
+
+pub fn admit(mut r: Registry, generation: u64) -> Result[Admission, Status] {
+    if !live(r, generation) {
+        return Error(Stopped)
+    }
+    r.active += 1
+    Ok(Admission(generation))
+}
+
+pub fn leave(mut r: Registry, take guard: Admission) {
+    assert(r.generation == guard.generation && r.active > 0)
+    r.active -= 1
+}
+
+pub fn dial(
+    mut r: Registry,
+    generation: u64,
+    token: Bytes,
+    submit: scoped fn(Session, Bytes) -> bool,
+) -> Result[Session, Status] {
+    if !live(r, generation) {
+        return Error(Stopped)
+    }
+    if option.is_some(r.end) {
+        return Error(Ended)
+    }
+    if r.room < r.charge || r.next == 0xffffffffffffffff {
+        return Error(Full)
+    }
+    let s = Session(generation, id: r.next + 1)
+    if list.len(token) > 4089 {
+        return Error(TooLarge)
+    }
+    let mut credential: Bytes = []
+    if !list.is_empty(token) {
+        list.append(mut credential, b"Bearer ")
+        list.append(mut credential, token)
+    }
+    if !submit(s, credential) {
+        return Error(Stopped)
+    }
+    r.next += 1
+    r.room -= r.charge
+    map.insert(
+        mut r.pipes,
+        s.id,
+        Pipe(
+            connected: false,
+            sending: false,
+            write_closed: false,
+            seq: 1,
+            head: None,
+            end: None,
+            decoder: std.websocket.decoder(std.websocket.Client, r.max),
+        ),
+    )
+    Ok(s)
+}
+
+fn update[T](
+    mut r: Registry,
+    s: Session,
+    f: scoped fn(mut Pipe) -> Result[T, Status],
+) -> Result[T, Status] {
+    if !live(r, s.generation) {
+        return Error(Stopped)
+    }
+    if option.is_some(r.end) {
+        return Error(Ended)
+    }
+    let Some(take result) = map.update(mut r.pipes, s.id, f) else {
+        return Error(Stopped)
+    }
+    take result
+}
+
+pub fn ready(r: Registry, s: Session) -> Result[(u32, u64), Status] {
+    if !live(r, s.generation) {
+        return Error(Stopped)
+    }
+    let Some(p) = map.get(r.pipes, s.id) else {
+        return Error(Stopped)
+    }
+    let mut flags = 0u32
+    if p.connected {
+        flags += 8
+    }
+    if option.is_some(r.end) {
+        return Ok((flags + 4, p.seq + 1))
+    }
+    if option.is_some(p.head) {
+        flags += 1
+    }
+    if option.is_some(p.end) {
+        flags += 4
+    } else if !p.sending && !p.write_closed {
+        flags += 2
+    }
+    Ok((flags, p.seq))
+}
+
+pub type Wait: plain + key = Park | Ready(u32, u64) | EndReady(u32, u64) | TimedOut(u32, u64)
+
+pub fn wait(
+    r: Registry,
+    s: Session,
+    interests: u32,
+    after: u64,
+    expired: bool,
+) -> Result[Wait, Status] {
+    if interests > 15 {
+        return Error(AbiMismatch)
+    }
+    let (flags, seq) = ready(r, s)?
+    let Some(p) = map.get(r.pipes, s.id) else {
+        return Error(Stopped)
+    }
+    if (flags & 4) != 0 || (p.write_closed && (interests & 2) != 0) {
+        return Ok(EndReady(flags, seq))
+    }
+    if seq != after || (flags & interests) != 0 {
+        return Ok(Ready(flags, seq))
+    }
+    if expired {
+        Ok(TimedOut(flags, seq))
+    } else {
+        Ok(Park)
+    }
+}
+
+pub fn terminal(r: Registry, s: Session) -> Result[Terminal, Status] {
+    if !live(r, s.generation) {
+        return Error(Stopped)
+    }
+    let Some(p) = map.get(r.pipes, s.id) else {
+        return Error(Stopped)
+    }
+    if let Some(reason) = p.end {
+        return Ok(clone(reason))
+    }
+    if let Some(reason) = r.end {
+        return Ok(clone(reason))
+    }
+    Error(Again)
+}
+
+pub type Notice: plain + key = Connected | Sent | WriterClosed
+
+pub fn notify(mut r: Registry, s: Session, notice: Notice) -> Result[(), Status] {
+    update(
+        mut r,
+        s,
+        scoped fn(mut p: Pipe) -> Result[(), Status] {
+            match notice {
+                Connected => {
+                    p.connected = true
+                },
+                Sent => {
+                    p.sending = false
+                },
+                WriterClosed => {
+                    p.write_closed = true
+                },
+            }
+            p.seq += 1
+            Ok(())
+        },
+    )
+}
+
+pub fn send(
+    mut r: Registry,
+    s: Session,
+    data: Bytes,
+    mask: Inline[u8, 4],
+) -> Result[Bytes, Status] {
+    let max = r.max
+    update(
+        mut r,
+        s,
+        scoped fn(mut p: Pipe) -> Result[Bytes, Status] {
+            if option.is_some(p.end) || p.write_closed {
+                return Error(Ended)
+            }
+            if list.len(data) > max {
+                return Error(TooLarge)
+            }
+            if p.sending {
+                return Error(Again)
+            }
+            let mut out: Bytes = []
+            let mut encoder = std.websocket.client_encoder(max)
+            if let Error(
+                code,
+            ) = std.websocket.encode_client(mut encoder, mut out, true, 2, data, mask) {
+                return Error(Protocol(code))
+            }
+            p.sending = true
+            Ok(take out)
+        },
+    )
+}
+
+pub type Received = Partial | Staged | Control(std.websocket.Control) | Closed
+
+pub fn receive(
+    mut r: Registry,
+    s: Session,
+    wire: Bytes,
+    mut cursor: u64,
+) -> Result[Received, Status] {
+    update(
+        mut r,
+        s,
+        scoped fn(mut p: Pipe) -> Result[Received, Status] {
+            if option.is_some(p.end) {
+                return Error(Ended)
+            }
+            if option.is_some(p.head) {
+                return Error(Again)
+            }
+            loop {
+                match std.websocket.next(mut p.decoder, wire, mut cursor) {
+                    Need => return Ok(Partial),
+                    Message(take payload) => {
+                        p.head = Some(take payload)
+                        p.seq += 1
+                        return Ok(Staged)
+                    },
+                    Ping(take control) => return Ok(Control(take control)),
+                    Pong(_) => continue,
+                    Closed(control) => {
+                        let mut raw: Bytes = []
+                        std.websocket.control(control, mut raw)
+                        let mut code = 1005u32
+                        let mut reason: Bytes = []
+                        if list.len(raw) >= 2 {
+                            let close: u16 = list.word_be(raw, 0)
+                            code = int.widen(close)
+                            list.append(mut reason, list.slice(raw, 2, list.len(raw)))
+                        }
+                        p.end = Some(Terminal(cause: 6, code, reason: take reason))
+                        p.seq += 1
+                        return Ok(Closed)
+                    },
+                    Ended => {
+                        p.end = Some(Terminal(cause: 6, code: 0, reason: []))
+                        p.seq += 1
+                        return Ok(Closed)
+                    },
+                    Text(_) => {
+                        p.end = Some(Terminal(cause: 7, code: 1003, reason: []))
+                        p.seq += 1
+                        return Error(Protocol(1003))
+                    },
+                    Reject(code) => {
+                        p.end = Some(Terminal(cause: 7, code: int.widen(code), reason: []))
+                        p.seq += 1
+                        return Error(Protocol(code))
+                    },
+                }
+            }
+        },
+    )
+}
+
+pub fn recv(mut r: Registry, s: Session, capacity: u64) -> Result[Bytes, Status] {
+    update(
+        mut r,
+        s,
+        scoped fn(mut p: Pipe) -> Result[Bytes, Status] {
+            if let Some(head) = p.head {
+                if list.len(head) > capacity {
+                    return Error(TooSmall(list.len(head)))
+                }
+            }
+            if option.is_some(p.head) {
+                p.seq += 1
+                return Ok(option.unwrap(replace(mut p.head, None)))
+            }
+            if option.is_some(p.end) {
+                Error(Ended)
+            } else {
+                Error(Again)
+            }
+        },
+    )
+}
+
+pub fn close(mut r: Registry, s: Session) -> Result[(), Status] {
+    if !live(r, s.generation) || option.is_none(map.remove(mut r.pipes, s.id)) {
+        return Error(Stopped)
+    }
+    r.room += r.charge
+    Ok(())
+}
+
+pub fn end(mut r: Registry, generation: u64, take reason: Terminal) -> Result[(), Status] {
+    if !live(r, generation) {
+        return Error(Stopped)
+    }
+    if option.is_none(r.end) {
+        r.end = Some(take reason)
+    }
+    Ok(())
+}
+
+pub fn stop(mut r: Registry, generation: u64, capacity: u64) -> Result[Bytes, Status] {
+    if !live(r, generation) {
+        return Error(Stopped)
+    }
+    let mut out: Bytes = []
+    if let Some(reason) = r.end {
+        if capacity < list.len(reason.reason) + 8 {
+            return Error(TooSmall(list.len(reason.reason) + 8))
+        }
+        list.put_word_le(mut out, reason.cause)
+        list.put_word_le(mut out, reason.code)
+        list.append(mut out, reason.reason)
+    } else {
+        if capacity < 8 {
+            return Error(TooSmall(8))
+        }
+        list.put_word_le(mut out, 0u32)
+        list.put_word_le(mut out, 1000u32)
+    }
+    r.phase = Stopping
+    Ok(take out)
+}
+
+pub fn drained(mut r: Registry, generation: u64, shutdown: scoped fn() -> ()) -> bool {
+    if r.phase != Stopping || r.generation != generation || r.active != 0 {
+        return false
+    }
+    shutdown()
+    let mut fresh = registry()
+    fresh.generation = generation
+    r = take fresh
+    true
+}

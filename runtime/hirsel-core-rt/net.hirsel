@@ -1,0 +1,159 @@
+pub type Part: plain + key = Whole | ReadHalf | WriteHalf
+
+pub opaque type Socket: plain + key {
+    port: Handle,
+    id: u64,
+    epoch: u64,
+    part: Part,
+}
+
+type SocketState: plain {
+    epoch: u64,
+    split: bool,
+    read: bool,
+    write: bool,
+    stamps: u8,
+    notices: u8,
+}
+
+pub type Released: plain + key {
+    stamp: u64,
+    id: u64,
+    part: Part,
+}
+
+pub fn socket(mut c: Cells, h: Handle, id: u64, stamps: u8) -> Result[Socket, Fault] {
+    if !live(c, h) {
+        return Error(Withdrawn)
+    }
+    if h.vocab != NetPort || id == 0 {
+        return Error(Denied)
+    }
+    if c.slots[h.slot].sealed {
+        return Error(Closed)
+    }
+    if option.is_some(map.get(c.slots[h.slot].sockets, id)) {
+        return Error(BadReply)
+    }
+    if c.next == 0xffffffffffffffff {
+        return Error(Full)
+    }
+    c.next += 1
+    map.insert(
+        mut c.slots[h.slot].sockets,
+        id,
+        SocketState(epoch: c.next, split: false, read: true, write: true, stamps, notices: 0),
+    )
+    Ok(Socket(port: h, id, epoch: c.next, part: Whole))
+}
+
+fn state(c: Cells, s: Socket) -> Result[SocketState, Fault] {
+    if !live(c, s.port) {
+        return Error(Withdrawn)
+    }
+    let Some(row) = option.copied(map.get(c.slots[s.port.slot].sockets, s.id)) else {
+        return Error(Closed)
+    }
+    if row.epoch != s.epoch {
+        return Error(Closed)
+    }
+    let valid = match s.part {
+        Whole => !row.split && row.read && row.write,
+        ReadHalf => row.split && row.read,
+        WriteHalf => row.split && row.write,
+    }
+    if valid {
+        Ok(row)
+    } else {
+        Error(Closed)
+    }
+}
+
+pub fn stamps(c: Cells, s: Socket) -> Result[u8, Fault] {
+    let row = state(c, s)?
+    Ok(row.stamps)
+}
+
+pub fn split(mut c: Cells, s: Socket) -> Result[(Socket, Socket), Fault] {
+    let mut row = state(c, s)?
+    if s.part != Whole {
+        return Error(Denied)
+    }
+    if c.next == 0xffffffffffffffff {
+        return Error(Full)
+    }
+    c.next += 1
+    row.epoch = c.next
+    row.split = true
+    map.insert(mut c.slots[s.port.slot].sockets, s.id, row)
+    Ok((
+        Socket(port: s.port, id: s.id, epoch: row.epoch, part: ReadHalf),
+        Socket(port: s.port, id: s.id, epoch: row.epoch, part: WriteHalf),
+    ))
+}
+
+pub fn join(mut c: Cells, read: Socket, write: Socket) -> Result[Socket, Fault] {
+    if read.port != write.port
+        || read.id != write.id
+        || read.part != ReadHalf
+        || write.part != WriteHalf {
+        return Error(WrongPort)
+    }
+    let mut row = state(c, read)?
+    let _ = state(c, write)?
+    if c.next == 0xffffffffffffffff {
+        return Error(Full)
+    }
+    c.next += 1
+    row.epoch = c.next
+    row.split = false
+    map.insert(mut c.slots[read.port.slot].sockets, read.id, row)
+    Ok(Socket(port: read.port, id: read.id, epoch: row.epoch, part: Whole))
+}
+
+pub fn release(mut c: Cells, s: Socket) -> Result[bool, Fault] {
+    let mut row = state(c, s)?
+    if c.next == 0xffffffffffffffff {
+        return Error(Full)
+    }
+    c.next += 1
+    row.notices += 1
+    if s.part != WriteHalf {
+        row.read = false
+    }
+    if s.part != ReadHalf {
+        row.write = false
+    }
+    map.insert(mut c.slots[s.port.slot].sockets, s.id, row)
+    deque.push_back(
+        mut c.slots[s.port.slot].notices,
+        Released(stamp: c.next, id: s.id, part: s.part),
+    )
+    Ok(!row.read && !row.write)
+}
+
+fn notice_due(cell: Cell) -> bool {
+    let Some(first) = deque.front(cell.notices) else {
+        return false
+    }
+    let Some(call) = deque.front(cell.pending) else {
+        return true
+    }
+    first.stamp < call
+}
+
+pub fn notice(mut c: Cells, h: Handle) -> Result[Option[Released], Fault] {
+    if !live(c, h) {
+        return Error(Withdrawn)
+    }
+    if !notice_due(c.slots[h.slot]) {
+        return Ok(None)
+    }
+    let first = option.unwrap(deque.pop_front(mut c.slots[h.slot].notices))
+    let mut row = option.unwrap(map.remove(mut c.slots[h.slot].sockets, first.id))
+    row.notices -= 1
+    if row.read || row.write || row.notices > 0 {
+        map.insert(mut c.slots[h.slot].sockets, first.id, row)
+    }
+    Ok(Some(first))
+}

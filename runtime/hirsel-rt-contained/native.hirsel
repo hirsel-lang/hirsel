@@ -1,0 +1,141 @@
+pub type Rest: plain + key = Idle | Held(u64) | Retired(u32)
+
+pub type Refusal: plain + key =
+    Control
+    | Identity
+    | Isolation
+    | Exited
+    | Sequence
+    | Size
+    | Memory
+    | Cancelled
+
+pub fn rest(data: Bytes, base: u64) -> Result[Rest, Refusal] {
+    if base > list.len(data) || list.len(data) - base < 40 {
+        return Error(Control)
+    }
+    let version: u32 = list.word_le(data, base)
+    let phase: u32 = list.word_le(data, base + 4)
+    let kind: u32 = list.word_le(data, base + 24)
+    let held: u64 = list.word_le(data, base + 32)
+    if version != 2 {
+        return Error(Control)
+    }
+    for i in 8u64 .. 32 {
+        if (i < 24 || i >= 28) && data[base + i] != 0 {
+            return Error(Control)
+        }
+    }
+    if phase == 0 && kind == 0 && held == 0 {
+        return Ok(Idle)
+    }
+    if phase == 5 && kind == 0 {
+        return Ok(Held(held))
+    }
+    if phase == 4 && (kind == 0 || kind == 32 || kind == 33) && held == 0 {
+        return Ok(Retired(kind))
+    }
+    Error(Control)
+}
+
+pub type Action: plain + key = Start(u64) | Terminate(u64) | Wait(u64) | Publish | Refuse(Refusal)
+
+type Phase: plain + key = AwaitIsolation | Running | Reaping | Done
+
+pub opaque type ChildRun {
+    expected: guard.Isolation,
+    phase: Phase,
+    pidfd: u64,
+    result_cap: u64,
+    staged: Bytes,
+    cause: Option[Refusal],
+}
+
+pub fn child(expected: guard.Isolation, pidfd: u64, result_cap: u64) -> Result[ChildRun, Refusal] {
+    if pidfd == 0 || expected.task == 0 || expected.generation == 0 || expected.image == 0 {
+        return Error(Identity)
+    }
+    if expected.cgroup == 0
+        || expected.stack == 0
+        || expected.memory == 0
+        || result_cap > expected.memory {
+        return Error(Isolation)
+    }
+    Ok(ChildRun(
+        expected: expected,
+        phase: AwaitIsolation,
+        pidfd: pidfd,
+        result_cap: result_cap,
+        staged: list.new(),
+        cause: None,
+    ))
+}
+
+fn reject(mut c: ChildRun, reason: Refusal) -> Action {
+    if c.cause == None {
+        c.cause = Some(reason)
+    }
+    let n = list.len(c.staged)
+    list.fill_slice(mut c.staged, 0, n, 0)
+    list.truncate(mut c.staged, 0)
+    c.phase = Reaping
+    Terminate(c.pidfd)
+}
+
+// The parent supplies kernel observations. Child messages cannot attest isolation.
+pub fn admit(mut c: ChildRun, observed: guard.Child) -> Action {
+    if c.phase != AwaitIsolation {
+        return Refuse(Sequence)
+    }
+    if observed.pidfd != c.pidfd || !guard.isolated(c.expected, observed) {
+        return reject(mut c, Isolation)
+    }
+    c.phase = Running
+    Start(c.pidfd)
+}
+
+pub fn stage(mut c: ChildRun, pidfd: u64, generation: u64, data: Bytes) -> Action {
+    if c.phase != Running {
+        return Refuse(Sequence)
+    }
+    if c.pidfd != pidfd || generation != c.expected.generation {
+        return reject(mut c, Identity)
+    }
+    if list.len(data) > c.result_cap {
+        return reject(mut c, Size)
+    }
+    c.staged = clone(data)
+    c.phase = Reaping
+    Wait(c.pidfd)
+}
+
+pub fn cancel(mut c: ChildRun) -> Action {
+    if c.phase == Done {
+        return Refuse(Sequence)
+    }
+    reject(mut c, Cancelled)
+}
+
+pub fn reap(mut c: ChildRun, pidfd: u64, status: u32, oom: bool, mut out: Bytes) -> Action {
+    if c.phase == Done {
+        return Refuse(Sequence)
+    }
+    if pidfd != c.pidfd {
+        return Refuse(Identity)
+    }
+    let complete = c.phase == Reaping
+    if oom {
+        let _ = reject(mut c, Memory)
+    } else if !complete || status != 0 {
+        let _ = reject(mut c, Exited)
+    }
+    c.phase = Done
+    if let Some(reason) = c.cause {
+        return Refuse(reason)
+    }
+    list.append(mut out, c.staged)
+    let n = list.len(c.staged)
+    list.fill_slice(mut c.staged, 0, n, 0)
+    list.truncate(mut c.staged, 0)
+    Publish
+}

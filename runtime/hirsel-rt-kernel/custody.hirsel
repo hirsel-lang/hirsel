@@ -1,0 +1,208 @@
+pub type ResourceOrigin: plain + key {
+    image: u64,
+    recipe: u64
+}
+
+pub opaque type Boxed[T] {
+    pool: u64,
+    witness: Inline[u8, 32],
+    origin: ResourceOrigin,
+    value: T
+}
+
+pub fn hold[T](
+    pool: u64,
+    witness: Inline[u8, 32],
+    origin: ResourceOrigin,
+    take value: T,
+) -> Boxed[T] {
+    Boxed(pool: pool, witness: witness, origin: origin, value: take value)
+}
+
+pub fn held_take[T](take h: Boxed[T], pool: u64, witness: Inline[u8, 32]) -> Result[T, Boxed[T]] {
+    if h.pool != pool || h.witness != witness {
+        return Error(take h)
+    }
+    let Boxed(value: take v, ..) = take h
+    Ok(take v)
+}
+
+pub fn origin[T](h: Boxed[T]) -> ResourceOrigin {
+    h.origin
+}
+
+type Node[T] {
+    home: u64,
+    count: u64,
+    value: Option[T]
+}
+
+pub opaque type Store[T] {
+    pool: u64,
+    nodes: List[Node[T]],
+    vacant: List[u64]
+}
+
+pub opaque type Holder[T] {
+    pool: u64,
+    index: u64
+}
+
+pub opaque type Arrival[T] {
+    home: u64,
+    handle: Holder[T]
+}
+
+pub type Release[T] = Retained | Local(T) | Remote(Arrival[T])
+
+pub fn store[T](pool: u64) -> Store[T] {
+    Store(pool: pool, nodes: list.new(), vacant: list.new())
+}
+
+pub fn shared[T](mut s: Store[T], home: u64, take value: T) -> Holder[T] {
+    if let Some(slot) = list.pop(mut s.vacant) {
+        s.nodes[slot] = Node(home: home, count: 1, value: Some(take value))
+        return Holder(pool: s.pool, index: slot)
+    }
+    let i = list.len(s.nodes)
+    list.push(mut s.nodes, Node(home: home, count: 1, value: Some(take value)))
+    Holder(pool: s.pool, index: i)
+}
+
+fn index[T](s: Store[T], h: Holder[T]) -> u64 {
+    assert(s.pool == h.pool && s.nodes[h.index].count > 0)
+    h.index
+}
+
+pub fn share[T](mut s: Store[T], h: Holder[T]) -> Holder[T] {
+    let i = index(s, h)
+    s.nodes[i].count += 1
+    Holder(pool: s.pool, index: i)
+}
+
+pub fn value[T](s: Store[T], h: Holder[T]) -> View[T] in s {
+    let i = index(s, h)
+    let Some(v) = s.nodes[i].value else {
+        fail("missing payload")
+    }
+    view v
+}
+
+pub fn release[T](mut s: Store[T], take h: Holder[T], unit: u64) -> Release[T] {
+    let i = index(s, h)
+    s.nodes[i].count -= 1
+    if s.nodes[i].count != 0 {
+        return Retained
+    }
+    let home = s.nodes[i].home
+    if home != unit {
+        return Remote(Arrival(home: home, handle: take h))
+    }
+    list.push(mut s.vacant, i)
+    Local(option.unwrap(replace(mut s.nodes[i].value, None)))
+}
+
+pub fn deliver[T](mut s: Store[T], take a: Arrival[T], home: u64) -> Result[T, Arrival[T]] {
+    if s.pool != a.handle.pool || home != a.home {
+        return Error(take a)
+    }
+    let i = a.handle.index
+    assert(s.nodes[i].count == 0)
+    list.push(mut s.vacant, i)
+    Ok(option.unwrap(replace(mut s.nodes[i].value, None)))
+}
+
+pub opaque type Root[T] {
+    current: Holder[T],
+    version: u64,
+    handles: u64
+}
+
+pub fn latest[T](take h: Holder[T]) -> Root[T] {
+    Root(current: take h, version: 0, handles: 1)
+}
+
+pub fn posted[T](take h: Holder[T]) -> Root[T] {
+    Root(current: take h, version: 1, handles: 1)
+}
+
+pub fn retain[T](mut r: Root[T]) {
+    assert(r.handles != 0)
+    r.handles += 1
+}
+
+pub fn detach[T](mut r: Root[T]) -> bool {
+    r.handles -= 1
+    r.handles == 0
+}
+
+pub fn reclaim[T](take r: Root[T]) -> Holder[T] {
+    assert(r.handles == 0)
+    let Root(current: take h, ..) = take r
+    h
+}
+
+pub fn publish[T](mut r: Root[T], take next: Holder[T]) -> (u64, Holder[T]) {
+    assert(r.handles > 0 && r.current.pool == next.pool)
+    if r.version != 0 {
+        r.version += 1
+    }
+    (r.version, replace(mut r.current, take next))
+}
+
+pub fn read[T](r: Root[T], mut s: Store[T]) -> (u64, Holder[T]) {
+    assert(r.handles > 0)
+    (r.version, share(mut s, r.current))
+}
+
+pub fn read_if_newer[T](r: Root[T], mut s: Store[T], since: u64) -> Option[(u64, Holder[T])] {
+    assert(r.version != 0)
+    if r.version <= since {
+        return None
+    }
+    Some(read(r, mut s))
+}
+
+pub opaque type Slot[T] {
+    pool: u64,
+    version: u64,
+    current: Option[Holder[T]]
+}
+
+pub type Activation: plain + key = WrongPool | Stale(u64) | Full
+
+pub fn slot[T](s: Store[T]) -> Slot[T] {
+    Slot(pool: s.pool, version: 0, current: None)
+}
+
+pub fn activate[T](
+    mut s: Store[T],
+    mut target: Slot[T],
+    expected: u64,
+    code: Holder[T],
+) -> Result[(u64, Option[Holder[T]]), Activation] {
+    if code.pool != target.pool || s.pool != target.pool {
+        return Error(WrongPool)
+    }
+    if expected != target.version {
+        return Error(Stale(target.version))
+    }
+    if expected == 0xffffffffffffffff {
+        return Error(Full)
+    }
+    let next = share(mut s, code)
+    target.version += 1
+    Ok((target.version, replace(mut target.current, Some(take next))))
+}
+
+pub fn dispatch[T](mut s: Store[T], target: Slot[T]) -> Option[Holder[T]] {
+    if let Some(h) = target.current {
+        return Some(share(mut s, h))
+    }
+    None
+}
+
+pub fn retire[T](take target: Slot[T]) -> Option[Holder[T]] {
+    let Slot(current: take h, ..) = take target
+    take h
+}

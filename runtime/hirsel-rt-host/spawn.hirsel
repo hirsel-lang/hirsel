@@ -1,0 +1,185 @@
+pub type Fault: plain + key =
+    Unverified
+    | BadLayout
+    | Stale
+    | BadLimit
+    | WrongGroup
+    | WrongChild
+    | AlreadyReaped
+
+pub type Mapping: plain {
+    source: reactor.Handle,
+    target: u32
+}
+
+pub type Limits: plain + key {
+    cpu_seconds: u64,
+    data_bytes: u64,
+    open_files: u32
+}
+
+pub type Supervision: plain + key = Pidfd | IntoCgroup(u32) | ProcessFilter
+
+pub type Plan: key {
+    executable: u32,
+    cwd: u32,
+    duplicates: List[(u32, u32)],
+    source_floor: u32,
+    report_slot: u32,
+    image_slot: u32,
+    supervision: Supervision,
+    parent: u32,
+    limits: Limits,
+    new_group: bool,
+    kill_on_parent_death: bool,
+    core_bytes: u64,
+    no_dump: bool,
+}
+
+pub fn pack(
+    t: reactor.Table,
+    os: reactor.Platform,
+    executable: image.Verified,
+    id: confine.Identity,
+    cwd: reactor.Handle,
+    mappings: List[Mapping],
+    group: Option[(cgroup.Group, confine.Identity)],
+    parent: u32,
+    limits: Limits,
+    hard: Limits,
+) -> Result[Plan, Fault] {
+    let Ok(program) = image.executable(t, executable, os, id) else {
+        return Error(Unverified)
+    }
+    let Ok((directory, reactor.Directory)) = reactor.resolve(t, cwd) else {
+        return Error(Stale)
+    }
+    if limits.cpu_seconds == 0
+        || limits.cpu_seconds > hard.cpu_seconds
+        || limits.data_bytes == 0
+        || limits.data_bytes > hard.data_bytes
+        || limits.open_files > hard.open_files
+        || limits.open_files < 8
+        || limits.open_files > reactor.MAX_FD {
+        return Error(BadLimit)
+    }
+    if parent == 0 || parent > reactor.MAX_FD {
+        return Error(WrongChild)
+    }
+    let mut duplicates: List[(u32, u32)] = list.new()
+    let mut mask = 0u32
+    let mut order: Option[u32] = None
+    for m in mappings {
+        if m.target > 5 || m.target == 4 {
+            return Error(BadLayout)
+        }
+        let bit = 1u32 << m.target
+        if (mask & bit) != 0 {
+            return Error(BadLayout)
+        }
+        let Ok((fd, kind)) = reactor.resolve(t, m.source) else {
+            return Error(Stale)
+        }
+        if fd == program || kind == reactor.Directory || kind == reactor.Process {
+            return Error(BadLayout)
+        }
+        if m.target == 3 {
+            if kind != reactor.UnixStream {
+                return Error(BadLayout)
+            }
+            order = Some(fd)
+        }
+        mask = mask | bit
+        list.push(mut duplicates, (fd, m.target))
+    }
+    if (mask & 15) != 15 {
+        return Error(BadLayout)
+    }
+    for (fd, target) in duplicates {
+        if target != 3 && Some(fd) == order {
+            return Error(BadLayout)
+        }
+    }
+    let supervision = match group {
+        Some((g, actual)) => {
+            if os != reactor.Linux {
+                return Error(WrongGroup)
+            }
+            let Ok(fd) = cgroup.target(t, g, actual) else {
+                return Error(WrongGroup)
+            }
+            IntoCgroup(fd)
+        },
+        None => if os == reactor.Linux {
+            Pidfd
+        } else {
+            ProcessFilter
+        },
+    }
+    Ok(Plan(
+        executable: program,
+        cwd: directory,
+        duplicates: take duplicates,
+        source_floor: 8,
+        report_slot: 6,
+        image_slot: 7,
+        supervision: supervision,
+        parent: parent,
+        limits: limits,
+        new_group: true,
+        kill_on_parent_death: os == reactor.Linux,
+        core_bytes: 0,
+        no_dump: os == reactor.Linux,
+    ))
+}
+
+pub type Exit: plain + key = Code(u8) | Signal(u32)
+
+pub type Watch: plain + key = LinuxChild(reactor.Handle) | DarwinChild(pid: u32, birth: u64)
+
+pub opaque type Child: plain {
+    watch: Watch,
+    reaped: bool
+}
+
+pub fn track(t: reactor.Table, plan: Plan, watch: Watch) -> Result[Child, Fault] {
+    match watch {
+        LinuxChild(h) => {
+            let Ok((_, reactor.Process)) = reactor.resolve(t, h) else {
+                return Error(Stale)
+            }
+            if plan.supervision == ProcessFilter {
+                return Error(WrongChild)
+            }
+        },
+        DarwinChild(pid, ..) => {
+            if plan.supervision != ProcessFilter || pid == 0 || pid > reactor.MAX_FD {
+                return Error(WrongChild)
+            }
+        },
+    }
+    Ok(Child(watch: watch, reaped: false))
+}
+
+pub fn reap(
+    t: reactor.Table,
+    mut child: Child,
+    source: Watch,
+    status: Option[Exit],
+) -> Result[Option[Exit], Fault] {
+    if child.reaped {
+        return Error(AlreadyReaped)
+    }
+    if source != child.watch {
+        return Error(WrongChild)
+    }
+    if let LinuxChild(h) = source {
+        let Ok((_, reactor.Process)) = reactor.resolve(t, h) else {
+            return Error(Stale)
+        }
+    }
+    if option.is_some(status) {
+        child.reaped = true
+    }
+    Ok(status)
+}

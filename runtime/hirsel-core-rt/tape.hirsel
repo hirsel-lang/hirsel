@@ -1,0 +1,449 @@
+pub type Header: key {
+    identity: Bytes,
+    policy: u32,
+    limit: u64,
+    argument: Bytes,
+}
+
+pub type Coordinate: plain + key {
+    unit: u64,
+    task: u64,
+    event: u64,
+}
+
+pub type Operation: key {
+    object: u64,
+    opcode: u8,
+    args: Bytes,
+    capacity: u64,
+}
+
+pub type Point: plain + key = BeforeTurn | OperationPoint(u64) | AfterTurn
+
+pub type Action: key =
+    Issue(Operation)
+    | Complete
+    | Immediate(Operation)
+    | Wait
+    | Wake
+    | Cancel
+    | Turn(bool)
+    | Choose(u64)
+    | Grant(u64)
+    | Retire(u64)
+    | Spawn(u64)
+    | Take(Point, u64)
+    | Observe(Point, Bytes)
+    | End(u8, u64)
+
+pub type Output: key = Silent | Produced(u64, Bytes) | Chosen(u64) | Awakened(u8) | Arrival(Bytes)
+
+pub type Frame: key {
+    at: Coordinate,
+    action: Action,
+    output: Output,
+}
+
+pub type Fault: plain + key =
+    Identity
+    | Policy
+    | Limit
+    | Argument
+    | Schedule(u64)
+    | Object(u64)
+    | Arguments(u64)
+    | OperationKind(u64)
+    | Outcome(u64)
+    | CapacityMismatch(u64)
+    | Truncated(u64)
+    | Extra(u64)
+    | Corrupt(u64)
+    | Io(u64)
+    | InvalidCursor
+
+type Unit: plain {
+    event: u64,
+    pending: u64,
+    waiting: u64,
+    ended: bool,
+}
+
+type State {
+    units: Map[u64, Unit],
+    live: u64,
+    grants: Map[(u64, u64), bool],
+    pending: Map[(u64, u64), u64],
+    waiting: Map[(u64, u64), bool],
+}
+
+fn unit() -> Unit {
+    Unit(event: 0, pending: 0, waiting: 0, ended: false)
+}
+
+fn initial() -> State {
+    let mut units: Map[u64, Unit] = map.new()
+    map.insert(mut units, 0, unit())
+    State(units: take units, live: 1, grants: map.new(), pending: map.new(), waiting: map.new())
+}
+
+fn produced(output: Output, cap: u64, n: u64) -> Result[(), Fault] {
+    let Produced(_, data) = output else {
+        return Error(Corrupt(n))
+    }
+    if list.len(data) > cap {
+        return Error(CapacityMismatch(n))
+    }
+    Ok(())
+}
+
+fn apply(mut state: State, f: Frame, n: u64) -> Result[(), Fault] {
+    let id = f.at.unit
+    let Some(previous) = option.copied(map.get(state.units, id)) else {
+        return Error(Schedule(n))
+    }
+    if previous.ended || f.at.event < previous.event {
+        return Error(Schedule(n))
+    }
+    let mut u = previous
+    u.event = f.at.event
+    let task = (id, f.at.task)
+    match f.action {
+        Complete | Immediate(_) | Take(_, _) | Wake | Choose(_) => {},
+        _ => {
+            if f.output != Silent {
+                return Error(Corrupt(n))
+            }
+        },
+    }
+    match f.action {
+        Grant(object) => {
+            if option.is_some(map.get(state.grants, (id, object))) {
+                return Error(Object(n))
+            }
+            map.insert(mut state.grants, (id, object), true)
+        },
+        Retire(object) => {
+            if map.remove(mut state.grants, (id, object)) != Some(true) {
+                return Error(Object(n))
+            }
+            map.insert(mut state.grants, (id, object), false)
+        },
+        Issue(op) | Immediate(op) => {
+            if option.copied(map.get(state.grants, (id, op.object))) != Some(true) {
+                return Error(Object(n))
+            }
+            if option.is_some(map.get(state.pending, task))
+                || option.is_some(map.get(state.waiting, task)) {
+                return Error(Schedule(n))
+            }
+            if let Issue(_) = f.action {
+                map.insert(mut state.pending, task, op.capacity)
+                u.pending += 1
+            } else {
+                produced(f.output, op.capacity, n)?
+            }
+        },
+        Complete => {
+            let Some(cap) = option.copied(map.get(state.pending, task)) else {
+                return Error(Schedule(n))
+            }
+            produced(f.output, cap, n)?
+            let _ = map.remove(mut state.pending, task)
+            u.pending -= 1
+        },
+        Wait => {
+            if option.is_some(map.get(state.waiting, task)) {
+                return Error(Schedule(n))
+            }
+            map.insert(mut state.waiting, task, true)
+            u.waiting += 1
+        },
+        Wake => {
+            let Awakened(_) = f.output else {
+                return Error(Corrupt(n))
+            }
+            if option.is_none(map.remove(mut state.waiting, task)) {
+                return Error(Schedule(n))
+            }
+            u.waiting -= 1
+        },
+        Cancel => {
+            if option.is_some(map.remove(mut state.waiting, task)) {
+                u.waiting -= 1
+            }
+            if option.is_some(map.remove(mut state.pending, task)) {
+                u.pending -= 1
+            }
+        },
+        Turn(_) => {
+            if option.is_some(map.get(state.waiting, task)) {
+                return Error(Schedule(n))
+            }
+        },
+        Choose(count) => {
+            let Chosen(index) = f.output else {
+                return Error(Corrupt(n))
+            }
+            if index >= count {
+                return Error(Schedule(n))
+            }
+        },
+        Spawn(child) => {
+            if option.is_some(map.get(state.units, child)) {
+                return Error(Schedule(n))
+            }
+            map.insert(mut state.units, child, unit())
+            state.live += 1
+        },
+        Take(_, count) => {
+            let Arrival(_) = f.output else {
+                return Error(Corrupt(n))
+            }
+            if count == 0 {
+                return Error(Schedule(n))
+            }
+        },
+        Observe(_, _) => {},
+        End(_, _) => {
+            if u.pending != 0 || u.waiting != 0 || (id == 0 && state.live != 1) {
+                return Error(Schedule(n))
+            }
+            u.ended = true
+            state.live -= 1
+        },
+    }
+    map.insert(mut state.units, id, u)
+    Ok(())
+}
+
+pub opaque type Log {
+    header: Header,
+    frames: List[Frame],
+    checkpoints: List[State],
+    interval: u64,
+}
+
+pub opaque type Recorder {
+    log: Log,
+    state: State,
+    fault: Option[Fault],
+}
+
+pub fn record(take header: Header, interval: u64) -> Recorder {
+    Recorder(
+        log: Log(header: take header, frames: [], checkpoints: [initial()], interval),
+        state: initial(),
+        fault: None,
+    )
+}
+
+pub fn append(mut recorder: Recorder, take frame: Frame) -> Result[(), Fault] {
+    if let Some(fault) = recorder.fault {
+        return Error(fault)
+    }
+    let n = list.len(recorder.log.frames) + 1
+    if let Error(fault) = apply(mut recorder.state, frame, n) {
+        recorder.fault = Some(fault)
+        return Error(fault)
+    }
+    list.push(mut recorder.log.frames, take frame)
+    if recorder.log.interval != 0 && n % recorder.log.interval == 0 {
+        list.push(mut recorder.log.checkpoints, clone(recorder.state))
+    }
+    Ok(())
+}
+
+pub fn seal(take recorder: Recorder) -> Result[Log, Fault] {
+    if let Some(fault) = recorder.fault {
+        return Error(fault)
+    }
+    if recorder.state.live != 0 {
+        return Error(Truncated(list.len(recorder.log.frames) + 1))
+    }
+    let Recorder(log: take log, state: _, fault: _) = take recorder
+    Ok(take log)
+}
+
+pub fn write(
+    log: Log,
+    emit: scoped fn(Header, Frame, bool) -> Result[(), Fault],
+) -> Result[(), Fault] {
+    for i in 0u64 .. list.len(log.frames) {
+        emit(log.header, log.frames[i], i + 1 == list.len(log.frames))?
+    }
+    Ok(())
+}
+
+pub fn read(
+    take header: Header,
+    interval: u64,
+    next: scoped fn() -> Result[Option[Frame], Fault],
+) -> Result[Log, Fault] {
+    let mut recorder = record(take header, interval)
+    while let Some(take frame) = next()? {
+        append(mut recorder, take frame)?
+    }
+    seal(take recorder)
+}
+
+pub opaque type Replay {
+    log: Log,
+    cursor: u64,
+    verified: u64,
+    state: State,
+    fault: Option[Fault],
+}
+
+pub fn replay(take log: Log, expected: Header) -> Result[Replay, Fault] {
+    if log.header.identity != expected.identity {
+        return Error(Identity)
+    }
+    if log.header.policy != expected.policy {
+        return Error(Policy)
+    }
+    if log.header.limit != expected.limit {
+        return Error(Limit)
+    }
+    if log.header.argument != expected.argument {
+        return Error(Argument)
+    }
+    Ok(Replay(log: take log, cursor: 0, verified: 0, state: initial(), fault: None))
+}
+
+pub fn cursor(r: Replay) -> u64 {
+    r.cursor
+}
+
+pub fn peek(r: Replay) -> Option[View[Frame]] in r {
+    if option.is_some(r.fault) {
+        return None
+    }
+    list.get(r.log.frames, r.cursor)
+}
+
+fn compare(f: Frame, at: Coordinate, action: Action, n: u64) -> Result[(), Fault] {
+    if f.at != at {
+        return Error(Schedule(n))
+    }
+    if f.action == action {
+        return Ok(())
+    }
+    match (clone(f.action), clone(action)) {
+        (Issue(a), Issue(b)) | (Immediate(a), Immediate(b)) => {
+            if a.opcode != b.opcode {
+                return Error(OperationKind(n))
+            }
+            if a.object != b.object {
+                return Error(Object(n))
+            }
+            Error(Arguments(n))
+        },
+        (End(_, _), End(_, _)) => Error(Outcome(n)),
+        _ => Error(Schedule(n)),
+    }
+}
+
+pub fn step(mut r: Replay, at: Coordinate, action: Action) -> Result[Output, Fault] {
+    if let Some(fault) = r.fault {
+        return Error(fault)
+    }
+    let n = r.cursor + 1
+    if r.cursor >= list.len(r.log.frames) {
+        r.fault = Some(Extra(n))
+        return Error(Extra(n))
+    }
+    let f = r.log.frames[r.cursor]
+    if let Error(fault) = compare(f, at, action, n) {
+        r.fault = Some(fault)
+        return Error(fault)
+    }
+    apply(mut r.state, f, n)?
+    if r.cursor == r.verified {
+        r.verified = n
+    }
+    r.cursor = n
+    Ok(clone(f.output))
+}
+
+pub fn seek(mut r: Replay, position: u64) -> Result[(), Fault] {
+    if let Some(fault) = r.fault {
+        return Error(fault)
+    }
+    if position > list.len(r.log.frames) {
+        return Error(InvalidCursor)
+    }
+    let index = if r.log.interval == 0 {
+        0u64
+    } else {
+        position / r.log.interval
+    }
+    r.state = clone(r.log.checkpoints[index])
+    r.cursor = index * r.log.interval
+    while r.cursor < position {
+        apply(mut r.state, r.log.frames[r.cursor], r.cursor + 1)?
+        r.cursor += 1
+    }
+    Ok(())
+}
+
+pub fn finish(r: Replay) -> Result[(), Fault] {
+    if let Some(fault) = r.fault {
+        return Error(fault)
+    }
+    if r.verified != list.len(r.log.frames) {
+        return Error(Truncated(r.verified + 1))
+    }
+    if r.cursor != list.len(r.log.frames) || r.state.live != 0 {
+        return Error(Truncated(r.cursor + 1))
+    }
+    Ok(())
+}
+
+pub fn call(
+    mut recorder: Recorder,
+    at: Coordinate,
+    take operation: Operation,
+    issue: scoped fn(Operation) -> Result[ports.Response, Fault],
+) -> Result[ports.Response, Fault] {
+    if let Some(fault) = recorder.fault {
+        return Error(fault)
+    }
+    let n = list.len(recorder.log.frames) + 1
+    let Some(u) = option.copied(map.get(recorder.state.units, at.unit)) else {
+        recorder.fault = Some(Schedule(n))
+        return Error(Schedule(n))
+    }
+    let task = (at.unit, at.task)
+    if u.ended
+        || u.event > at.event
+        || option.is_some(map.get(recorder.state.pending, task))
+        || option.is_some(map.get(recorder.state.waiting, task)) {
+        recorder.fault = Some(Schedule(n))
+        return Error(Schedule(n))
+    }
+    if option.copied(map.get(recorder.state.grants, (at.unit, operation.object))) != Some(true) {
+        recorder.fault = Some(Object(n))
+        return Error(Object(n))
+    }
+    let response = match issue(operation) {
+        Ok(take row) => take row,
+        Error(fault) => {
+            recorder.fault = Some(fault)
+            return Error(fault)
+        },
+    }
+    let output = Produced(response.value, clone(response.payload))
+    append(mut recorder, Frame(at, action: Immediate(take operation), output: take output))?
+    Ok(take response)
+}
+
+pub fn deliver(
+    mut r: Replay,
+    at: Coordinate,
+    take operation: Operation,
+) -> Result[ports.Response, Fault] {
+    let Produced(value, take payload) = step(mut r, at, Immediate(take operation))? else {
+        return Error(Corrupt(r.cursor))
+    }
+    Ok(ports.Response(value, payload: take payload))
+}

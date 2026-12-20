@@ -1,0 +1,191 @@
+pub opaque type Proof {
+    message: Bytes,
+    server: Inline[u8, 32]
+}
+
+pub fn message(p: Proof) -> View[Bytes] in p noalloc {
+    list.slice(p.message, 0, list.len(p.message))
+}
+
+fn comma(b: Bytes, start: u64) -> u64 noalloc {
+    for i in start .. list.len(b) {
+        if b[i] == b',' {
+            return i
+        }
+    }
+    list.len(b)
+}
+
+fn field(b: Bytes, start: u64, end: u64, name: u8) -> bool noalloc {
+    end >= start + 2 && b[start] == name && b[start + 1] == b'='
+}
+
+fn extensions(b: Bytes, start: u64) -> bool noalloc {
+    let mut i = start
+    while i < list.len(b) {
+        let end = comma(b, i + 1)
+        if b[i] != b',' || end < i + 4 || b[i + 2] != b'=' {
+            return false
+        }
+        let ch = b[i + 1] | 32
+        if ch < b'a' || ch > b'z' || !string.is_utf8(list.slice(b, i + 3, end)) {
+            return false
+        }
+        for j in i + 3 .. end {
+            if b[j] == 0 {
+                return false
+            }
+        }
+        i = end
+    }
+    true
+}
+
+fn valid_user(name: Bytes) -> bool noalloc {
+    if !string.is_utf8(name) {
+        return false
+    }
+    for i in 0u64 .. list.len(name) {
+        if name[i] == 0 {
+            return false
+        }
+        if name[i] == b'=' {
+            if i + 3 > list.len(name) {
+                return false
+            }
+            let esc = list.slice(name, i + 1, i + 3)
+            if (esc[0] != 50 || esc[1] != 67) && (esc[0] != 51 || esc[1] != 68) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+fn salted(password: Bytes, salt: Bytes, count: u64) -> Inline[u8, 32] noalloc {
+    let seed = std.hmac.start(password)
+    let mut h = seed
+    std.hmac.add(mut h, salt, 0, list.len(salt))
+    for j in 0u64 .. 3 {
+        std.hmac.add_byte(mut h, 0)
+    }
+    std.hmac.add_byte(mut h, 1)
+    let mut u = std.hmac.finish(h)
+    let mut out = u
+    for i in 1u64 .. count {
+        h = seed
+        std.hmac.add(mut h, bytebuf.view_inline(u, 0, 32), 0, 32)
+        u = std.hmac.finish(h)
+        for j in 0u64 .. 32 {
+            out[j] ^= u[j]
+        }
+    }
+    out
+}
+
+fn sign(key: Inline[u8, 32], bare: Bytes, server: Bytes, last: Bytes) -> Inline[u8, 32] noalloc {
+    let mut h = std.hmac.start(bytebuf.view_inline(key, 0, 32))
+    std.hmac.add(mut h, bare, 0, list.len(bare))
+    std.hmac.add_byte(mut h, b',')
+    std.hmac.add(mut h, server, 0, list.len(server))
+    std.hmac.add_byte(mut h, b',')
+    std.hmac.add(mut h, last, 0, list.len(last))
+    std.hmac.finish(h)
+}
+
+/// RFC 7677, given the already prepared password and optional RFC 5929 digest.
+pub fn prove(prepared: Bytes, client: Bytes, server: Bytes, binding: Bytes) -> Option[Proof] {
+    let flag_end = comma(client, 0)
+    if flag_end + 2 > list.len(client) || client[flag_end + 1] != b',' {
+        return None
+    }
+    let flag = list.slice(client, 0, flag_end)
+    let mut bound: Bytes = []
+    list.append(mut bound, list.slice(client, 0, flag_end + 2))
+    if flag == b"p=tls-server-end-point" {
+        let n = list.len(binding)
+        if n != 32 && n != 48 && n != 64 {
+            return None
+        }
+        list.append(mut bound, binding)
+    } else if flag != b"n" && flag != b"y" {
+        return None
+    }
+    let bare = list.slice(client, flag_end + 2, list.len(client))
+    let user_end = comma(bare, 0)
+    if !field(bare, 0, user_end, b'n')
+        || !valid_user(list.slice(bare, 2, user_end))
+        || !field(bare, user_end + 1, list.len(bare), b'r') {
+        return None
+    }
+    let first = list.slice(bare, user_end + 3, list.len(bare))
+    let end = comma(server, 0)
+    if !field(server, 0, end, b'r')
+        || list.len(first) == 0
+        || end <= 2 + list.len(first)
+        || list.slice(server, 2, 2 + list.len(first)) != first {
+        return None
+    }
+    let nonce = list.slice(server, 2, end)
+    for ch in nonce {
+        if ch < 33 || ch > 126 {
+            return None
+        }
+    }
+    if end == list.len(server) {
+        return None
+    }
+    let salt_end = comma(server, end + 1)
+    if salt_end == list.len(server) || !field(server, end + 1, salt_end, b's') {
+        return None
+    }
+    let mut salt: Bytes = []
+    if !std.base64.decode(mut salt, list.slice(server, end + 3, salt_end)) || list.len(salt) == 0 {
+        return None
+    }
+    let stop = comma(server, salt_end + 1)
+    let start = salt_end + 3
+    if !field(server, salt_end + 1, stop, b'i')
+        || stop <= start
+        || stop > start + 7
+        || server[start] == b'0'
+        || !extensions(server, stop) {
+        return None
+    }
+    let mut count = 0u64
+    for i in start .. stop {
+        if server[i] < b'0' || server[i] > b'9' {
+            return None
+        }
+        count = count * 10 + int.widen(server[i] - b'0')
+    }
+    if count < 4096 || count > 1000000 {
+        return None
+    }
+    let root = salted(prepared, salt, count)
+    let ck = std.hmac.sha256(bytebuf.view_inline(root, 0, 32), b"Client Key")
+    let sk = std.hmac.sha256(bytebuf.view_inline(root, 0, 32), b"Server Key")
+    let stored = sha256.hash(bytebuf.view_inline(ck, 0, 32))
+    let mut out: Bytes = list.with_capacity(52 + (list.len(bound) + 2) / 3 * 4 + list.len(nonce))
+    list.append(mut out, b"c=")
+    std.base64.encode_bytes(mut out, bound)
+    list.append(mut out, b",r=")
+    list.append(mut out, nonce)
+    let signature = sign(sk, bare, server, out)
+    let mut proof = sign(stored, bare, server, out)
+    for j in 0u64 .. 32 {
+        proof[j] ^= ck[j]
+    }
+    list.append(mut out, b",p=")
+    std.base64.encode_bytes(mut out, bytebuf.view_inline(proof, 0, 32))
+    Some(Proof(message: take out, server: signature))
+}
+
+pub fn verify(p: Proof, final: Bytes) -> bool {
+    if list.len(final) < 46 || !field(final, 0, 46, b'v') || !extensions(final, 46) {
+        return false
+    }
+    let mut decoded: Bytes = list.with_capacity(32)
+    std.base64.decode(mut decoded, list.slice(final, 2, 46))
+        && std.hmac.equal(bytebuf.view_inline(p.server, 0, 32), decoded)
+}

@@ -1,0 +1,282 @@
+pub type Kind: plain + key = Linear | Stack
+
+pub type Key: plain + key {
+    task: u64,
+    image: u64,
+    id: u64,
+    generation: u64
+}
+
+pub type Fault: plain + key = Stale | Limit | Bounds | Overlap | Alignment | Policy
+
+type Slot {
+    kind: Kind,
+    key: Key,
+    maximum: u64,
+    ticket: u64,
+    data: Bytes,
+}
+
+pub opaque type Pool {
+    task: u64,
+    image: u64,
+    budget: guard.Budget,
+    next: u64,
+    idle_limit: u64,
+    idle_bytes: u64,
+    idle_budget: u64,
+    live: List[Slot],
+    idle: List[Slot],
+    reused: u64,
+}
+
+pub fn pool(task: u64, image: u64, limit: u64) -> Pool {
+    let n = limit / 2097152
+    Pool(
+        task: task,
+        image: image,
+        budget: guard.budget(limit),
+        next: 1,
+        idle_bytes: 0,
+        idle_budget: limit,
+        idle_limit: if n < 1024 {
+            n
+        } else {
+            1024
+        },
+        live: list.new(),
+        idle: list.new(),
+        reused: 0,
+    )
+}
+
+pub fn held(p: Pool) -> u64 {
+    guard.reserved(p.budget)
+}
+
+pub fn idle(p: Pool) -> u64 {
+    list.len(p.idle)
+}
+
+pub fn idle_bytes(p: Pool) -> u64 {
+    p.idle_bytes
+}
+
+pub fn live(p: Pool) -> u64 {
+    list.len(p.live)
+}
+
+pub fn reused(p: Pool) -> u64 {
+    p.reused
+}
+
+fn find(p: Pool, key: Key) -> Result[u64, Fault] {
+    for i in 0u64 .. list.len(p.live) {
+        if p.live[i].key == key {
+            return Ok(i)
+        }
+    }
+    Error(Stale)
+}
+
+pub fn acquire(
+    mut p: Pool,
+    kind: Kind,
+    generation: u64,
+    initial: u64,
+    maximum: u64,
+) -> Result[Key, Fault] {
+    if initial > maximum || maximum > 4294967296 || p.next == 0xffffffffffffffff {
+        return Error(Limit)
+    }
+    let key = Key(task: p.task, image: p.image, id: p.next, generation: generation)
+    let Ok(ticket) = guard.reserve(mut p.budget, guard.Guest(key.id), initial) else {
+        return Error(Limit)
+    }
+    p.next += 1
+    let mut data: Bytes = list.new()
+    let mut i = list.len(p.idle)
+    while i != 0 {
+        i -= 1
+        if p.idle[i].kind == kind && p.idle[i].maximum == maximum {
+            let last = list.len(p.idle) - 1
+            if last != i {
+                list.swap(mut p.idle, last, i)
+            }
+            let Some(take old) = list.pop(mut p.idle) else {
+                fail("slot")
+            }
+            let Slot(kind: _, key: _, maximum: _, ticket: _, data: take buf) = take old
+            data = take buf
+            p.idle_bytes -= list.capacity(data)
+            p.reused += 1
+            break
+        }
+    }
+    list.fill(mut data, initial, 0)
+    list.push(
+        mut p.live,
+        Slot(kind: kind, key: key, maximum: maximum, ticket: ticket, data: take data),
+    )
+    Ok(key)
+}
+
+pub fn grow(mut p: Pool, key: Key, extra: u64) -> Result[u64, Fault] {
+    let i = find(p, key)?
+    let old = list.len(p.live[i].data)
+    if extra > p.live[i].maximum - old {
+        return Error(Limit)
+    }
+    let ticket = p.live[i].ticket
+    if let Error(_) = guard.resize(mut p.budget, guard.Guest(key.id), ticket, old + extra) {
+        return Error(Limit)
+    }
+    list.fill(mut p.live[i].data, extra, 0)
+    Ok(old)
+}
+
+pub fn size(p: Pool, key: Key) -> Result[u64, Fault] {
+    let i = find(p, key)?
+    Ok(list.len(p.live[i].data))
+}
+
+pub fn read(p: Pool, key: Key, at: u64, n: u64) -> Result[Bytes, Fault] {
+    let i = find(p, key)?
+    let data = view p.live[i].data
+    if at > list.len(data) || n > list.len(data) - at {
+        return Error(Bounds)
+    }
+    Ok(clone(list.slice(data, at, at + n)))
+}
+
+pub fn write(mut p: Pool, key: Key, at: u64, data: Bytes) -> Result[(), Fault] {
+    let i = find(p, key)?
+    let n = list.len(p.live[i].data)
+    if at > n || list.len(data) > n - at {
+        return Error(Bounds)
+    }
+    list.copy_from_slice(mut p.live[i].data, at, data)
+    Ok(())
+}
+
+pub fn release(mut p: Pool, key: Key) -> Result[(), Fault] {
+    let i = find(p, key)?
+    let last = list.len(p.live) - 1
+    if i != last {
+        list.swap(mut p.live, i, last)
+    }
+    let Some(take row) = list.pop(mut p.live) else {
+        fail("slot")
+    }
+    let mut s = take row
+    assert(guard.release(mut p.budget, guard.Guest(key.id), s.ticket) == Ok(()))
+    let n = list.len(s.data)
+    list.fill_slice(mut s.data, 0, n, 0)
+    list.truncate(mut s.data, 0)
+    let mut count = 0u64
+    for other in p.idle {
+        if other.kind == s.kind {
+            count += 1
+        }
+    }
+    let capacity = list.capacity(s.data)
+    if count < p.idle_limit && capacity <= p.idle_budget - p.idle_bytes {
+        p.idle_bytes += capacity
+        list.push(mut p.idle, take s)
+    }
+    Ok(())
+}
+
+pub fn close(mut p: Pool) {
+    while !list.is_empty(p.live) {
+        let key = p.live[list.len(p.live) - 1].key
+        assert(release(mut p, key) == Ok(()))
+    }
+    list.truncate(mut p.idle, 0)
+    p.idle_bytes = 0
+}
+
+pub type PolicyLimits: plain {
+    start: u64,
+    end: u64,
+    alignment: u64,
+    place_inputs: bool,
+    grow: bool
+}
+
+type Span: plain {
+    start: u64,
+    end: u64,
+    input: bool
+}
+
+pub opaque type Heap {
+    policy: PolicyLimits,
+    ranges: List[Span]
+}
+
+pub fn heap(policy: PolicyLimits, base: u64, memory: u64, has_area: bool) -> Result[Heap, Fault] {
+    if policy.start == 0
+        || policy.start >= policy.end
+        || policy.end > 4294967296
+        || policy.alignment < 8
+        || (policy.alignment & (policy.alignment - 1)) != 0
+        || policy.start % policy.alignment != 0
+        || base > policy.start
+        || base > memory
+        || (policy.place_inputs && has_area) {
+        return Error(Policy)
+    }
+    Ok(Heap(policy: policy, ranges: list.new()))
+}
+
+pub fn allocate(mut h: Heap, at: u64, n: u64, memory: u64, input: bool) -> Result[(), Fault] {
+    if input && !h.policy.place_inputs {
+        return Error(Policy)
+    }
+    if at % h.policy.alignment != 0 {
+        return Error(Alignment)
+    }
+    let end = if memory < h.policy.end {
+        memory
+    } else {
+        h.policy.end
+    }
+    if at < h.policy.start || at >= 4294967296 || at > end || n > end - at {
+        return Error(Bounds)
+    }
+    if n == 0 {
+        return Ok(())
+    }
+    for r in h.ranges {
+        if (input && r.input) || (at < r.end && at + n > r.start) {
+            return Error(Overlap)
+        }
+    }
+    list.push(mut h.ranges, Span(start: at, end: at + n, input: input))
+    Ok(())
+}
+
+pub fn finish_input(mut h: Heap) {
+    for i in 0u64 .. list.len(h.ranges) {
+        if h.ranges[i].input {
+            let last = list.len(h.ranges) - 1
+            if i != last {
+                list.swap(mut h.ranges, i, last)
+            }
+            let _ = list.pop(mut h.ranges)
+            return
+        }
+    }
+}
+
+// A live child consumes headroom from the same ledger as guest buffers,
+// without allocating a second copy of its address space in the parent.
+pub fn charge_child(mut p: Pool, key: Key, limit: u64) -> Result[u64, Fault] {
+    let _ = find(p, key)?
+    Ok(guard.reserve(mut p.budget, guard.ChildProcess(key.id), limit) ?=> |_| Limit)
+}
+
+pub fn refund_child(mut p: Pool, key: Key, ticket: u64) {
+    assert(guard.release(mut p.budget, guard.ChildProcess(key.id), ticket) == Ok(()))
+}

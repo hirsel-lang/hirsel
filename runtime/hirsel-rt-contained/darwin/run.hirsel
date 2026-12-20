@@ -1,0 +1,160 @@
+// The caller owns an admitted Mach-O. Retain a private, unlinked copy.
+// Each run retains a fresh staging directory until the child is reaped.
+@private_kernel
+pub fn hirsel_core_contained_pin(source: u64, size: u64) -> u64 noalloc {
+    let path = rt.stack_alloc(32, 8)
+    let st = rt.stack_alloc(160, 8)
+    let fd = stage_image(source, path)
+    let mut result = fd
+    if rt.sys_errno(fd) == 0 {
+        result = 0 - 8
+        if size >= 64 && hirsel_core_host_fstat(fd, st) == 0 && rt.load64(st + 96) == size
+            && (rt.load16(st + 4) & 0xf000) == 0x8000 {
+            result = hirsel_core_host_fcntl(fd, 67, 8)
+        }
+        drop_image(path, fd)
+    }
+    result
+}
+
+@private_kernel
+fn limit_pair(p: u64, value: u64) noalloc {
+    rt.store64(p, value)
+    rt.store64(p + 8, value)
+}
+
+@private_kernel
+fn launch_guest(request: u64, path: u64, cwd: u64, sink: u64, tx: u64) -> u64 noalloc {
+    let s = rt.stack_alloc(208, 8)
+    let limits = s + 128
+    rt.zero(s, 208)
+    rt.store32(s, cwd)
+    rt.store64(s + 40, s + 80)
+    rt.store64(s + 48, s + 88)
+    rt.store64(s + 80, s + 96)
+    rt.store64(s + 96, 0x7473657567)
+    rt.store32(s + 64, sink)
+    rt.store32(s + 68, sink)
+    rt.store32(s + 72, sink)
+    limit_pair(limits, 60)
+    limit_pair(limits + 16, rt.load64(request + 32))
+    limit_pair(limits + 32, 16)
+    limit_pair(limits + 48, rt.load64(request + 32))
+    limit_pair(limits + 64, rt.load64(request + 40))
+    spawn_plan(s, path, limits, tx)
+}
+
+// The timer remains armed across EINTR. Prefer cancellation over timeout,
+// and timeout over a simultaneous exit. Keep PID custody through group kill.
+@private_kernel
+fn watch_guest(pid: u64, cancel: u64, millis: u64) -> u64 noalloc {
+    let q = hirsel_core_host_kqueue()
+    let mut rc = q
+    if rt.sys_errno(q) == 0 {
+        let p = rt.stack_alloc(104, 8)
+        rc = hirsel_core_host_timer(q, millis * 1000000, 2)
+        if rc == 0 && cancel != 0xffffffffffffffff {
+            rc = hirsel_core_host_change(q, cancel, 0xffff, 17, 0, 0, 3)
+        }
+        if rc == 0 {
+            rc = hirsel_core_host_watch_child(q, pid, 1)
+            if rc == 0 - 3 {
+                rc = child_info(pid, p, 33)
+                if rc == 0 && rt.load32(p + 12) != pid { rc = 0 - 10 }
+                if rc == 0 && cancel != 0xffffffffffffffff {
+                    rt.store64(p, cancel | 0x100000000)
+                    if hirsel_core_host_poll(p, 1, 0) != 0 { rc = 0 - 125 }
+                }
+            } else if rc == 0 {
+                let mut n = hirsel_core_host_wait(q, p, 3, 0)
+                while n == 0 - 4 { n = hirsel_core_host_wait(q, p, 3, 0) }
+                if n == 0 || n > 3 { rc = 0 - 5 }
+                else {
+                    let mut i = 0
+                    while i < n {
+                        let token = rt.load64(p + 12 * i + 4)
+                        if token == 3 { rc = 0 - 125 }
+                        else if token == 2 && rc == 0 { rc = 0 - 110 }
+                        i = i + 1
+                    }
+                }
+            }
+        }
+        let closed = hirsel_core_host_close(q)
+    }
+    rt.sys_errno(rc)
+}
+
+@private_kernel
+fn finish_guest(pid: u64, rx: u64, request: u64, reply: u64, cancel: u64) -> u64 noalloc {
+    let p = rt.stack_alloc(128, 8)
+    let mut error = watch_guest(pid, cancel, rt.load64(request + 56))
+    let group = hirsel_core_host_kill(0 - pid, 9)
+    if error != 0 { let killed = hirsel_core_host_signal(pid, 9) }
+    if reap_child(pid, p) != pid {
+        rt.zero(reply, 32)
+        error = 10
+    } else if error == 0 {
+        let code = rt.load32(p)
+        if (code & 127) != 0 { error = 5 }
+        else if (code >> 8) == 12 { error = 12 }
+        else if (code >> 8) != 0 { error = 8 }
+        else {
+            let mut have = 0
+            let mut eof = false
+            while have < 9 && !eof && error == 0 {
+                let n = hirsel_core_host_read(rx, p + have, 9 - have)
+                if n == 0 { eof = true }
+                else if n != 0 - 4 {
+                    if n > 9 - have { error = 71 } else { have = have + n }
+                }
+            }
+            if have == 8 && eof { rt.store64(reply + 40, rt.load64(p)) }
+            else { error = 71 }
+            rt.wipe(p, 16)
+        }
+    }
+    error
+}
+
+@private_kernel
+pub fn hirsel_core_contained_run(request: u64, reply: u64, image: u64, cwd: u64, group: u64, sink: u64, cancel: u64) noalloc {
+    rt.copy(reply, request, 32)
+    rt.store64(reply + 40, 0)
+    let mut error = 1
+    let mem = rt.load64(request + 32)
+    let stack = rt.load64(request + 40)
+    let ms = rt.load64(request + 56)
+    let pair = rt.stack_alloc(8, 8)
+    // An explicit no-cgroup request is required for the Darwin limit policy.
+    if group == 0xffffffffffffffff && rt.load64(request + 48) == 0 && image >= 8 && image <= 0x7fffffff
+        && sink >= 8 && sink <= 0x7fffffff && cwd <= 0x7fffffff && stack > 0 && stack <= mem
+        && mem < 0x7fffffffffffffff && ms > 0 && ms <= 0x7fffffff
+        && (cancel == 0xffffffffffffffff || cancel <= 0x7fffffff) {
+        error = rt.sys_errno(hirsel_core_host_pair(pair))
+        if error == 0 {
+            let rx = rt.load32(pair)
+            let tx = rt.load32(pair + 4)
+            let channel = hirsel_core_host_fcntl(tx, 67, 8)
+            let closed = hirsel_core_host_close(tx)
+            error = rt.sys_errno(channel)
+            if error == 0 {
+                let path = rt.stack_alloc(32, 8)
+                let fd = stage_image(image, path)
+                let mut pid = fd
+                if rt.sys_errno(fd) == 0 {
+                    pid = 0 - 5
+                    if hirsel_core_host_socket_send(rx, request + 64, 8, 0) == 8 {
+                        pid = launch_guest(request, path, cwd, sink, channel)
+                    }
+                }
+                let done = hirsel_core_host_close(channel)
+                error = rt.sys_errno(pid)
+                if error == 0 { error = finish_guest(pid, rx, request, reply, cancel) }
+                if rt.sys_errno(fd) == 0 { drop_image(path, fd) }
+            }
+            let released = hirsel_core_host_close(rx)
+        }
+    }
+    rt.store64(reply + 32, error)
+}

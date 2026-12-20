@@ -1,0 +1,135 @@
+pub type Token: plain + key {
+    key: slots.Key,
+    nonce: u64
+}
+
+pub type Reason: plain + key = Callback(u64, u64) | Checkpoint
+
+pub type State: plain + key = Ready | Polling | Parked(Reason) | Stopped
+
+pub type Fault: plain + key = Busy | Stale | BadTurn | Exhausted | Cancelled
+
+pub opaque type Frame {
+    key: slots.Key,
+    nonce: u64,
+    phase: State,
+    ledger: meter.Ledger,
+    left: u64,
+    interval: u64,
+}
+
+pub fn frame(key: slots.Key, nonce: u64, steps: Option[u64]) -> Frame {
+    let ledger = meter.start(steps)
+    let left = meter.armed(ledger)
+    Frame(key: key, nonce: nonce, phase: Ready, ledger: take ledger, left: left, interval: 0)
+}
+
+pub fn state(f: Frame) -> State {
+    f.phase
+}
+
+pub fn nonce(f: Frame) -> u64 {
+    f.nonce
+}
+
+pub fn remaining(f: Frame) -> Option[u64] {
+    meter.remaining(f.ledger)
+}
+
+pub fn enter(mut f: Frame) -> Result[(), Fault] {
+    if f.phase != Ready {
+        return Error(Busy)
+    }
+    f.phase = Polling
+    Ok(())
+}
+
+pub fn step(mut f: Frame) -> Result[bool, Fault] {
+    if f.phase != Polling {
+        return Error(BadTurn)
+    }
+    if f.left <= 1 {
+        let _ = meter.settle(mut f.ledger, 0, meter.Handoff)
+        f.phase = Stopped
+        return Error(Exhausted)
+    }
+    f.left -= 1
+    f.interval += 1
+    Ok(f.interval == meter.GRANULE)
+}
+
+pub fn park(mut f: Frame, reason: Reason) -> Result[Token, Fault] {
+    if f.phase != Polling || f.nonce == 0xffffffffffffffff {
+        return Error(BadTurn)
+    }
+    if let Error(_) = meter.settle(mut f.ledger, f.left, meter.Handoff) {
+        f.phase = Stopped
+        return Error(Exhausted)
+    }
+    if let Callback(_, _) = reason {
+        if let Error(_) = meter.debit(mut f.ledger, 1) {
+            f.phase = Stopped
+            return Error(Exhausted)
+        }
+    }
+    f.nonce += 1
+    f.phase = Parked(reason)
+    Ok(Token(key: f.key, nonce: f.nonce))
+}
+
+pub fn validate(f: Frame, token: Token) -> Result[Reason, Fault] {
+    if token.key != f.key || token.nonce != f.nonce {
+        return Error(Stale)
+    }
+    let Parked(reason) = f.phase else {
+        return Error(BadTurn)
+    }
+    Ok(reason)
+}
+
+pub fn access(mut f: Frame, token: Token, n: u64) -> Result[(), Fault] {
+    let Callback(_, _) = validate(f, token)? else {
+        return Error(BadTurn)
+    }
+    if let Error(_) = meter.debit(mut f.ledger, int.div_ceil(n, 16384)) {
+        f.phase = Stopped
+        return Error(Exhausted)
+    }
+    Ok(())
+}
+
+pub fn resume(
+    mut f: Frame,
+    token: Token,
+    shared: Option[u64],
+    cancelled: bool,
+) -> Result[(), Fault] {
+    let _ = validate(f, token)?
+    if cancelled {
+        f.phase = Stopped
+        return Error(Cancelled)
+    }
+    if let Error(_) = meter.resume(mut f.ledger, shared) {
+        return Error(BadTurn)
+    }
+    f.left = meter.armed(f.ledger)
+    f.interval = 0
+    f.phase = Polling
+    Ok(())
+}
+
+pub fn finish(mut f: Frame, trap: bool) -> Result[(), Fault] {
+    if f.phase != Polling {
+        return Error(BadTurn)
+    }
+    f.phase = Stopped
+    let turn = if trap {
+        meter.Trap
+    } else {
+        meter.Return
+    }
+    if let Error(_) = meter.settle(mut f.ledger, f.left, turn) {
+        return Error(Exhausted)
+    }
+    Ok(())
+}

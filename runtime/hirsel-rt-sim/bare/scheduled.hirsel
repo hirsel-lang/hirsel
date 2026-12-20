@@ -1,0 +1,199 @@
+struct Scheduled { worker: Worker, next: u64 }
+
+@private_kernel
+fn pool_width(ctx: u64) -> u64 noalloc {
+    let state = core_state(ctx)
+    let n = if state == 0 { 0 } else { rt.load64(rt.load64(state + 8) + 280) }
+    if n == 0 { 2 } else { n }
+}
+
+@private_kernel
+fn scheduled_slot(ctx: u64) -> u64 noalloc {
+    let task = if ctx == 0 { 0 } else { rt.load64(ctx + 232) }
+    if task != 0 { rt.load64(task + 168) } else {
+        let state = core_state(ctx)
+        if state == 0 { 0 } else {
+            let t = rt.borrow(TapeRun, state)
+            if t.context == ctx { t.root_slot } else { 0 }
+        }
+    }
+}
+
+// Tasks may resume on another worker. Park the continuation, never the
+// physical worker, when another task owns the next crossing.
+@private_kernel
+fn scheduled_turn(ctx: u64, slot: u64) -> bool noalloc {
+    let w = rt.borrow(Worker, slot)
+    acquire_tape(w.state)
+    let t = rt.borrow_mut(TapeRun, w.state)
+    let mut ready = t.mode != 2
+    while !ready && t.fault == 0 {
+        let id = replay_turn(w.state)
+        if id == w.id { ready = true } else {
+            let mut p = t.scheduled
+            while p != 0 && rt.load64(p + 8) != id { p = rt.load64(p + bytes[Worker]) }
+            if p == 0 || rt.load64(p + rt.offset_of(Worker, ended)) != 0 { t.fault = 1 }
+            else {
+                release_tape(w.state)
+                turn(ctx)
+                acquire_tape(w.state)
+            }
+        }
+    }
+    t.fault == 0
+}
+
+@private_kernel
+fn scheduled_spawn(ctx: u64, task: u64, budget: u64, site: u64, unit: bool) noalloc {
+    let parent = scheduled_slot(ctx)
+    if parent != 0 {
+        let state = rt.load64(parent)
+        let t = rt.borrow_mut(TapeRun, state)
+        let child = block(ctx, 0, bytes[Scheduled], 8, 0)
+        rt.zero(child, bytes[Scheduled])
+        let ready = scheduled_turn(ctx, parent)
+        t.serial = t.serial + 1
+        rt.store64(child, state)
+        rt.store64(child + 8, t.serial)
+        rt.store64(child + bytes[Worker], t.scheduled)
+        rt.store64(task + 168, child)
+        t.scheduled = child
+        if ready { let sent = worker_edge(parent, 38, t.serial, 0, if unit { 1 } else { 0 }, budget, site, budget, 0, 0) }
+        release_tape(state)
+    }
+}
+
+@private_kernel
+fn scheduled_finish(ctx: u64, status: u64) noalloc {
+    let slot = scheduled_slot(ctx)
+    if slot != 0 {
+        let w = rt.borrow_mut(Worker, slot)
+        if scheduled_turn(ctx, slot) {
+            let sent = worker_edge(slot, 39, w.id, 0, 0, status, 0, status, 0, 0)
+        }
+        w.ended = 1
+        release_tape(w.state)
+    }
+}
+
+@private_kernel
+fn scheduled_wait(ctx: u64, task: u64) noalloc {
+    let slot = scheduled_slot(ctx)
+    if slot != 0 {
+        let state = rt.load64(slot)
+        acquire_tape(state)
+        let t = rt.borrow_mut(TapeRun, state)
+        let child = rt.load64(task + 168)
+        if t.mode == 2 && t.fault == 0 && rt.load64(child + rt.offset_of(Worker, ended)) == 0 &&
+            replay_turn(state) == rt.load64(slot + 8) { t.fault = 1 }
+        release_tape(state)
+    }
+    turn(ctx)
+}
+
+@private_kernel
+fn scheduled_ready(ctx: u64, task: u64) -> bool noalloc {
+    let slot = scheduled_slot(ctx)
+    if slot == 0 { rt.atomic_load64(task + 40, Acquire) != 0 }
+    else {
+        let state = rt.load64(slot)
+        let child = rt.borrow(Worker, rt.load64(task + 168))
+        let mut done = false
+        if scheduled_turn(ctx, slot) {
+            done = child.ended != 0
+            let sent = worker_edge(slot, 41, child.id, child.previous, 0, child.ended, 0, child.ended, 0, 0)
+        }
+        release_tape(state)
+        // The completion edge precedes the final stack switch and reclamation.
+        while done && rt.atomic_load64(task + 40, Acquire) == 0 { turn(ctx) }
+        done
+    }
+}
+
+@private_kernel
+fn scheduled_consume(ctx: u64, task: u64, dropped: bool) noalloc {
+    let slot = scheduled_slot(ctx)
+    if slot != 0 {
+        let state = rt.load64(slot)
+        let child = rt.load64(task + 168)
+        let w = rt.borrow(Worker, child)
+        if scheduled_turn(ctx, slot) {
+            let sent = worker_edge(slot, 40, w.id, w.previous, w.previous, rt.load64(task + 72), if dropped { 1 } else { 0 }, rt.load64(task + 72), 0, 0)
+        }
+        let mut link = state + rt.offset_of(TapeRun, scheduled)
+        while rt.load64(link) != child { link = rt.load64(link) + bytes[Worker] }
+        rt.store64(link, rt.load64(child + bytes[Worker]))
+        release_tape(state)
+        discard(child)
+    }
+}
+
+@private_kernel
+fn scheduled_issue(ctx: u64, slot: u64, request: u64) -> Outcome noalloc {
+    let w = rt.borrow(Worker, slot)
+    let mut result = cancelled()
+    if scheduled_turn(ctx, slot) {
+        let r = rt.borrow(TapeRequest, request)
+        if worker_edge(slot, 35, r.handle, 0, 0, rt.u64(r.op), r.site, 0, 0, 0) {
+            let step = locked_issue(w.state, request, w.id)
+            result = step.outcome
+        }
+    }
+    release_tape(w.state)
+    result
+}
+
+@private_kernel
+fn scheduled_cell_edge(slot: u64, root: u64, node: u64, since: u64) -> bool noalloc {
+    let state = rt.load64(slot)
+    let t = rt.borrow_mut(TapeRun, state)
+    let data = if node == 0 { rt.load64(root + 16) } else { node }
+    let rows = rt.load64(data - 8)
+    let n = rt.load64(rows + 8 + rt.load64(rows) * 32)
+    let seq = t.sequence
+    let mut ok = false
+    if rt.load64(rows) != 0 { t.fault = 1 }
+    else {
+        let value = if n == 8 { rt.load64(data + 8) } else if n < 16 { hirsel_core_xxh3_short(data + 8, n) } else { checksum(data + 8, n) }
+        ok = worker_edge(slot, if node == 0 { 14 } else { 13 }, rt.load64(root + 32),
+            rt.load64(root + 40), 0, if node == 0 { 0 } else { value }, since, value, 0, 0)
+        if ok { rt.store64(root + 40, seq) }
+    }
+    ok
+}
+
+@private_kernel
+fn scheduled_cell_new(ctx: u64, root: u64, node: u64) noalloc {
+    rt.zero(root + 32, 16)
+    let slot = scheduled_slot(ctx)
+    if slot != 0 {
+        let state = rt.load64(slot)
+        if scheduled_turn(ctx, slot) {
+            let t = rt.borrow_mut(TapeRun, state)
+            t.cells = t.cells + 1
+            rt.store64(root + 32, t.cells)
+            let sent = scheduled_cell_edge(slot, root, node, 0)
+        }
+        release_tape(state)
+    }
+}
+
+@private_kernel
+fn scheduled_cell_lock(ctx: u64, root: u64, node: u64, since: u64) -> bool noalloc {
+    let slot = scheduled_slot(ctx)
+    if slot == 0 {
+        lock(root + 8)
+        true
+    } else {
+        let ready = scheduled_turn(ctx, slot)
+        lock(root + 8)
+        ready && scheduled_cell_edge(slot, root, node, since)
+    }
+}
+
+@private_kernel
+fn scheduled_cell_unlock(ctx: u64, root: u64) noalloc {
+    unlock(root + 8)
+    let slot = scheduled_slot(ctx)
+    if slot != 0 { release_tape(rt.load64(slot)) }
+}

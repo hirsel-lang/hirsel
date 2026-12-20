@@ -1,0 +1,325 @@
+struct Allocation { ptr: u64, requested: u64, available: u64 }
+struct Pair { first: u64, second: u64 }
+
+@private_kernel
+pub fn hirsel_core_count_overflow() noalloc { stop(73) }
+
+@private_kernel
+pub fn hirsel_core_null_walk() noalloc { stop(102) }
+
+@private_kernel
+fn lock(p: u64) noalloc {
+    while rt.atomic_cas64(p, 0, 1, Acquire) != 0 {
+        yield_worker()
+    }
+}
+
+@private_kernel
+fn unlock(p: u64) noalloc { rt.atomic_store64(p, 0, Release) }
+
+@private_kernel
+fn aligned(p: u64, a: u64) -> u64 noalloc { (p + a - 1) & (0 - a) }
+
+// A slab retains one reference for its allocating context and one for each
+// live block. A result can outlive the task that allocated it.
+@private_kernel
+fn release_slab(s: u64) noalloc {
+    if rt.atomic_fetch_sub64(s, 1, AcqRel) == 1 { unmap(s, 65536) }
+}
+
+@private_kernel
+fn small(ctx: u64) -> u64 noalloc {
+    let mut s = rt.load64(ctx + 192)
+    let mut p = 0
+    if s != 0 {
+        lock(s + 8)
+        p = rt.load64(s + 16)
+        if p != 0 {
+            rt.store64(s + 16, rt.load64(p))
+        } else if rt.load64(s + 24) < 65536 {
+            p = s + rt.load64(s + 24)
+            rt.store64(s + 24, p - s + 256)
+        }
+        unlock(s + 8)
+        if p == 0 { release_slab(s) }
+    }
+    if p == 0 {
+        s = pages(65536)
+        rt.store64(ctx + 192, s)
+        rt.store64(s, 1)
+        rt.store64(s + 24, 512)
+        p = s + 256
+    }
+    let old = rt.atomic_fetch_add64(s, 1, Relaxed)
+    rt.store64(p, s)
+    rt.store64(p + 8, 0)
+    p + 32
+}
+
+@private_kernel
+fn block(ctx: u64, payer: u64, n: u64, a: u64, charge: u64) -> u64 noalloc {
+    let mut p = 0
+    if n <= 224 && a <= 32 && ctx != 0 {
+        p = small(ctx)
+    } else {
+        if a == 0 || a > 0x4000000000000000 || n > 0x7fffffffffffffdf - a { stop(102) }
+        let size = n + a + 32
+        let base = pages(size)
+        p = aligned(base + 32, a)
+        rt.store64(p - 32, base)
+        rt.store64(p - 24, size)
+    }
+    rt.store64(p - 16, charge)
+    rt.store64(p - 8, payer)
+    p
+}
+
+@private_kernel
+fn discard(p: u64) noalloc {
+    let s = rt.load64(p - 32)
+    let flags = rt.load64(p - 24)
+    let n = flags & 0x7fffffffffffffff
+    if flags != n { rt.wipe(p, if n == 0 { 224 } else { n - (p - s) }) }
+    if n == 0 {
+        lock(s + 8)
+        rt.store64(p - 32, rt.load64(s + 16))
+        rt.store64(s + 16, p - 32)
+        unlock(s + 8)
+        release_slab(s)
+    } else { unmap(s, n) }
+}
+
+@private_kernel
+fn funded(ctx: u64, n: u64, parent: u64) -> u64 noalloc {
+    let p = pages(64)
+    rt.store64(p, n)
+    rt.store64(p + 16, ctx + 360)
+    rt.store64(p + 40, ctx)
+    rt.store64(p + 56, parent)
+    p
+}
+
+@private_kernel
+fn debit(p: u64, n: u64, overflow: bool) -> Allocation noalloc {
+    lock(p + 32)
+    let room = rt.load64(p)
+    let mut result = Allocation(ptr: p, requested: 0, available: 0)
+    if overflow || n > room || injected(rt.load64(p + 40), n) {
+        result = Allocation(ptr: 0, requested: if overflow { 0xffffffffffffffff } else { n }, available: room)
+    } else {
+        rt.store64(p, room - n)
+        rt.store64(p + 8, rt.load64(p + 8) + n)
+        let owner = rt.load64(p + 40)
+        if p == rt.load64(owner + 408) { sample_charge(owner, root_charge(owner)) }
+    }
+    unlock(p + 32)
+    result
+}
+
+// The emitter owns available and outstanding while the task is running.
+// A different task posts credit under the slot lock. Closing drains the
+// inbox before forwarding, so only outstanding charges pin a closed slot.
+@private_kernel
+fn drain_slot(p: u64) noalloc {
+    let n = rt.load64(p + 48)
+    if n > rt.load64(p + 8) { stop(102) }
+    rt.store64(p + 8, rt.load64(p + 8) - n)
+    rt.store64(p, rt.load64(p) + n)
+    rt.store64(p + 48, 0)
+}
+
+@private_kernel
+pub fn hirsel_core_refunds_drain(ctx: u64) noalloc {
+    if rt.atomic_load8(ctx + 360, Acquire) != 0 {
+        rt.atomic_store8(ctx + 360, 0, Release)
+        let mut p = rt.load64(ctx)
+        while p != 0 {
+            lock(p + 32)
+            drain_slot(p)
+            unlock(p + 32)
+            p = if p == rt.load64(ctx + 408) { 0 } else { rt.load64(p + 56) }
+        }
+    }
+}
+
+@private_kernel
+fn settle(first: u64, amount: u64, close: bool) noalloc {
+    let mut p = first
+    let mut n = amount
+    let mut closing = close
+    while p != 0 {
+        lock(p + 32)
+        let parent = rt.load64(p + 56)
+        if closing {
+            closing = false
+            drain_slot(p)
+            rt.store64(p + 24, 1)
+            n = rt.load64(p)
+            rt.store64(p, 0)
+        } else if rt.load64(p + 24) == 0 && rt.tls_get() != rt.load64(p + 40) {
+            rt.store64(p + 48, rt.load64(p + 48) + n)
+            rt.atomic_store8(rt.load64(p + 16), 1, Release)
+        } else {
+            if n > rt.load64(p + 8) { stop(102) }
+            rt.store64(p + 8, rt.load64(p + 8) - n)
+            if rt.load64(p + 24) == 0 { rt.store64(p, rt.load64(p) + n) }
+        }
+        let closed = rt.load64(p + 24) != 0
+        let dead = closed && rt.load64(p + 8) == 0
+        unlock(p + 32)
+        if dead { unmap(p, 64) }
+        p = if closed && n != 0 { parent } else { 0 }
+    }
+}
+
+@private_kernel
+pub fn hirsel_core_refund(p: u64, n: u64) noalloc {
+    if n != 0 { settle(p, n, false) }
+}
+
+@private_kernel
+pub fn hirsel_core_context_new(amount: u64) -> u64 noalloc {
+    let ctx = pages(576)
+    rt.store64(ctx, funded(ctx, amount, 0))
+    rt.store64(ctx + 344, ctx)
+    rt.store64(ctx + 520, ctx)
+    rt.store64(ctx + 408, rt.load64(ctx))
+    rt.store64(ctx + 8, ctx + 416)
+    let tag = rt.tls_get()
+    rt.store64(ctx + 368, if (tag & 1) != 0 { tag - 1 } else { 16777216 })
+    rt.store64(ctx + 16, 65536)
+    let got = entropy(ctx + 32)
+    if got != 16 { stop(102) }
+    let mut i = 64
+    while i <= 96 {
+        let key = rt.stack_alloc(16, 8)
+        let n = entropy(key)
+        if n != 16 { stop(102) }
+        rt.store64(ctx + i, rt.load64(key) ^ 0x736f6d6570736575)
+        rt.store64(ctx + i + 8, rt.load64(key + 8) ^ 0x646f72616e646f6d)
+        rt.store64(ctx + i + 16, rt.load64(key) ^ 0x6c7967656e657261)
+        rt.store64(ctx + i + 24, rt.load64(key + 8) ^ 0x7465646279746573)
+        i = i + 32
+    }
+    ctx
+}
+
+@private_kernel
+pub fn hirsel_core_task_bind(ctx: u64) noalloc { rt.tls_set(ctx) }
+
+@private_kernel
+pub fn hirsel_core_context_free(ctx: u64) noalloc {
+    retire_readers(ctx)
+    finish_instances(ctx)
+    if rt.load64(ctx + 344) == ctx { finish_foreign(ctx) }
+    flush_steps(ctx)
+    release_account(rt.load64(ctx + 224))
+    if rt.load64(ctx + 480) != 0 { discard(rt.load64(ctx + 480)) }
+    hirsel_core_glue_cut(ctx, 0)
+    if rt.load64(ctx + 328) != 0 { discard(rt.load64(ctx + 328)) }
+    if rt.load64(ctx + 304) != 0 { finish_pool(rt.load64(ctx + 248)) }
+    if rt.load64(ctx + 344) == ctx {
+        drop_providers(ctx)
+    }
+    if rt.tls_get() == ctx { rt.tls_set(0) }
+    hirsel_core_causes_drop(rt.load64(ctx + 200))
+    let slab = rt.load64(ctx + 192)
+    if slab != 0 { release_slab(slab) }
+    let p = rt.load64(ctx)
+    hirsel_core_refund(p, rt.load64(ctx + 208))
+    if rt.load64(ctx + 344) == ctx { save_report(rt.load64(ctx + 544), root_charge(ctx), rt.load64(ctx + 560)) }
+    settle(p, 0, true)
+    unmap(ctx, 576)
+}
+
+@private_kernel
+pub fn hirsel_core_task_start(ctx: u64) -> Allocation noalloc {
+    let r = debit(rt.load64(ctx), 288, false)
+    if r.ptr != 0 { rt.store64(ctx + 208, 288) }
+    if r.ptr == 0 { r } else { Allocation(ptr: ctx, requested: 0, available: 0) }
+}
+
+@private_kernel
+pub fn hirsel_core_limit_enter(ctx: u64, n: u64) -> Allocation noalloc {
+    let r = debit(rt.load64(ctx), n, false)
+    if r.ptr != 0 {
+        rt.store64(ctx, funded(ctx, n, r.ptr))
+        rt.store64(ctx + 144, rt.load64(ctx + 144) + 1)
+    }
+    if r.ptr == 0 { r } else { Allocation(ptr: ctx, requested: 0, available: 0) }
+}
+
+@private_kernel
+pub fn hirsel_core_limit_exit(ctx: u64) noalloc {
+    let p = rt.load64(ctx)
+    rt.store64(ctx, rt.load64(p + 56))
+    rt.store64(ctx + 144, rt.load64(ctx + 144) - 1)
+    settle(p, 0, true)
+}
+
+@private_kernel
+pub fn hirsel_core_alloc(ctx: u64, reserved: u64, n: u64, a: u64, charge: u64, overflow: bool, kind: u8) -> Allocation noalloc {
+    let r = debit(rt.load64(ctx), charge, overflow)
+    if r.ptr == 0 { r } else {
+        Allocation(ptr: block(ctx, r.ptr, n, a, charge), requested: 0, available: 0)
+    }
+}
+
+@private_kernel
+pub fn hirsel_core_alloc_admitted(ctx: u64, payer: u64, n: u64, a: u64, kind: u8) -> u64 noalloc {
+    block(ctx, payer, n, a, 0)
+}
+
+@private_kernel
+pub fn hirsel_core_block_payer(p: u64) -> u64 noalloc { rt.load64(p - 8) }
+
+@private_kernel
+pub fn hirsel_core_free(p: u64, charge: u64) noalloc {
+    if p != 0 {
+        hirsel_core_refund(rt.load64(p - 8), charge)
+        discard(p)
+    }
+}
+
+@private_kernel
+pub fn hirsel_core_free_box(ctx: u64, p: u64, charge: u64) noalloc { hirsel_core_free(p, charge) }
+
+@private_kernel
+pub fn hirsel_core_frame_admit(ctx: u64, charge: u64, overflow: bool) -> Allocation noalloc {
+    let p = rt.load64(ctx)
+    let n = rt.load64(p)
+    if overflow || n < charge {
+        Allocation(ptr: 0, requested: if overflow { 0xffffffffffffffff } else { charge }, available: n)
+    } else {
+        rt.store64(p, n - charge)
+        if p == rt.load64(ctx + 408) {
+            rt.store64(ctx + 568, rt.load64(ctx + 568) + charge)
+            sample_charge(ctx, root_charge(ctx))
+        }
+        Allocation(ptr: ctx, requested: 0, available: 0)
+    }
+}
+
+@private_kernel
+pub fn hirsel_core_frame_refund(ctx: u64, n: u64) noalloc {
+    let p = rt.load64(ctx)
+    if p == rt.load64(ctx + 408) { rt.store64(ctx + 568, rt.load64(ctx + 568) - n) }
+    rt.store64(p, rt.load64(p) + n)
+}
+
+@private_kernel
+pub fn hirsel_core_counted_init(p: u64, atomic: bool) noalloc { rt.atomic_store64(p, 1, Release) }
+
+@private_kernel
+pub fn hirsel_core_share(p: u64, atomic: bool) noalloc {
+    let old = rt.atomic_fetch_add64(p, 1, Relaxed)
+    if old == 0xffffffffffffffff { hirsel_core_count_overflow() }
+}
+
+@private_kernel
+pub fn hirsel_core_try_unwrap(p: u64, atomic: bool) -> bool noalloc { rt.atomic_load64(p, Acquire) == 1 }
+
+@private_kernel
+pub fn hirsel_core_arc_decrement_for_replay(p: u64) -> bool noalloc {
+    rt.atomic_fetch_sub64(p, 1, AcqRel) == 1
+}

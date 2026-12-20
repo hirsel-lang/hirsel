@@ -1,0 +1,201 @@
+#define _GNU_SOURCE
+#include "hirsel_rt.h"
+#include <assert.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#include "openat2.h"
+
+typedef uint64_t word;
+typedef uint8_t byte;
+#define VIEW(s) {(byte *)(s),sizeof(s)-1}
+#define BUFFER(s) (hirsel_buffer){(byte *)(s),sizeof(s)-1,0}
+static byte compiler[32]={1}, checker[32]={2}, other[32]={3};
+static unsigned runs;
+static int no_beneath;
+static byte unexpected(void *ctx, const void *request, void *result) {
+    (void)ctx; (void)request; (void)result;
+    abort();
+}
+const hirsel_publication_grant __hirsel_publication_grant_v1 = {
+    .grant={&hirsel_core_os_compiler_table,
+        {0x41,0xcf,0x67,0x94,0xba,0x42,0x00,0xb8,0x39,0xc5,0x35,0x31,0x55,0x5f,0x0f,0x39,0x98,0xdf,0x4c,0xbb,0x01,0xa4,0xd5,0xcb,0x0b,0x94,0xe3,0xca,0x5e,0x23,0x94,0x7d},
+        {0x84,0x98,0x3c,0x60,0xf7,0xda,0xad,0xc1,0xcb,0x86,0x98,0x62,0x1f,0x80,0x2c,0x0d,0x9f,0x9a,0x3c,0x3c,0x29,0x5c,0x81,0x07,0x48,0xfb,0x04,0x81,0x15,0xc1,0x86,0xec}},
+    .compiler_id={1},.checker_id={2},.verify=unexpected
+};
+_Static_assert(sizeof(hirsel_publication_request)==112,"publication request ABI");
+_Static_assert(sizeof(hirsel_publication_grant)==144,"installed grant ABI");
+_Static_assert(sizeof(hirsel_net_rule)==88,"network rule stride");
+
+static byte root(void *ctx, word *cfg, byte *out) {
+    (void)out;
+    runs++;
+    word *g = (void *)cfg[3];
+    assert(cfg[4] == 12);
+    assert(!setenv("DEMO","changed",1));
+    hirsel_buffer key = BUFFER("DEMO");
+    hirsel_outcome get = hirsel_core_env_get(ctx,g[0],&key,0);
+    assert(get.value && !get.error);
+    hirsel_buffer *value = (void *)get.value;
+    assert(value->len == 7 && !memcmp(value->data,"allowed",7) && !value->cap);
+    assert(hirsel_core_env_get(ctx,g[1],&key,0).error);
+    key = BUFFER("DEMO_PRIVATE");
+    assert(hirsel_core_env_get(ctx,g[0],&key,0).error == 1);
+    key = BUFFER("ABSENT");
+    get = hirsel_core_env_get(ctx,g[0],&key,0);
+    assert(!get.error && !get.value);
+    assert(hirsel_core_env_len(ctx,g[0],0).value == 1);
+    value = (void *)hirsel_core_env_name(ctx,g[0],0,0).value;
+    assert(value && value->len == 4 && !memcmp(value->data,"DEMO",4));
+    byte bytes[128] = {0};
+    hirsel_buffer buffer = {bytes,0,sizeof bytes};
+    assert(hirsel_core_secret_wrap(ctx,g[0],g[1],&buffer,0).error && !buffer.len);
+    buffer.cap=88;
+    assert(hirsel_core_secret_wrap(ctx,g[1],g[1],&buffer,0).error && !buffer.len);
+    buffer.cap=128;
+    assert(hirsel_core_secret_wrap(ctx,g[1],g[1],&buffer,0).written == 89);
+    assert(buffer.len == 89 && !memcmp(bytes,"\3\4\0\0\0wrap",9));
+    byte sealed[89];
+    memcpy(sealed,bytes,89);
+    buffer.len=0;
+    assert(hirsel_core_secret_share(ctx,g[1]) == g[1]);
+    hirsel_core_secret_drop(ctx,g[1]);
+    assert(hirsel_core_secret_wrap(ctx,g[1],g[1],&buffer,0).written == 89);
+    assert(memcmp(sealed+9,bytes+9,32) && memcmp(sealed+41,bytes+41,32));
+    buffer.len=0;
+    hirsel_core_secret_drop(ctx,g[1]);
+    assert(!hirsel_core_secret_share(ctx,g[1]));
+    assert(hirsel_core_secret_wrap(ctx,g[1],g[1],&buffer,0).error && !buffer.len);
+    static const byte expected[32] = {
+        0xb0,0x34,0x4c,0x61,0xd8,0xdb,0x38,0x53,0x5c,0xa8,0xaf,0xce,0xaf,0x0b,0xf1,0x2b,
+        0x88,0x1d,0xc2,0x00,0xc9,0x83,0x3d,0xa7,0x26,0xe9,0x37,0x6c,0x2e,0x32,0xcf,0xf7
+    };
+    hirsel_buffer message = BUFFER("Hi There");
+    assert(hirsel_core_secret_wrap(ctx,g[9],g[9],&buffer,0).error && !buffer.len);
+    assert(!hirsel_core_secret_hmac_sha256(ctx,g[9],&message,bytes,0).error && !memcmp(bytes,expected,32));
+    hirsel_buffer tag={bytes,32,0}, mac=BUFFER("mac"), wrap=BUFFER("wrap"), empty=BUFFER("");
+    assert(hirsel_core_secret_verify_hmac_sha256(ctx,g[9],&message,&tag,0).value == 1);
+    bytes[31] ^= 1;
+    assert(!hirsel_core_secret_verify_hmac_sha256(ctx,g[9],&message,&tag,0).value);
+    assert(hirsel_core_secret_hmac_sha256(ctx,g[11],&message,bytes,0).error);
+    assert(hirsel_core_secret_derive_hmac_sha256(ctx,g[9],&empty,&message,&mac,0).error);
+    assert(hirsel_core_secret_derive_hmac_sha256(ctx,g[11],&empty,&message,&wrap,0).error);
+    word child=hirsel_core_secret_derive_hmac_sha256(ctx,g[11],&empty,&message,&mac,0).value;
+    assert(child && !hirsel_core_secret_hmac_sha256(ctx,child,&message,bytes,0).error);
+    hirsel_core_secret_drop(ctx,child);
+    assert(!hirsel_core_secret_share(ctx,child));
+    child=hirsel_core_secret_derive_digest(ctx,g[11],1,&message,0,&empty,&mac,0).value;
+    assert(child && !hirsel_core_secret_hmac_sha256(ctx,child,&message,bytes,0).error);
+    hirsel_core_secret_drop(ctx,child);
+    assert(hirsel_core_host_clock(ctx,11,g[3],0,0,0).value);
+    assert(hirsel_core_host_io(ctx,18,g[3],&buffer,0,0).error && !buffer.len);
+    assert(!hirsel_core_host_io(ctx,18,g[4],&buffer,0,0).error && buffer.len == sizeof bytes);
+    assert(hirsel_core_host_listen(ctx,g[4],0,0,0x7f000001,0,8,0).error);
+    assert(hirsel_core_host_listen(ctx,g[5],0,0,0x7f000002,0,8,0).error);
+    assert(hirsel_core_host_listen(ctx,g[5],0,0,0x7f000001,0,8,0).port);
+    assert(g[6] == 10);
+    hirsel_buffer path = BUFFER("data");
+    hirsel_outcome opened = hirsel_core_host_op(ctx,0,g[2],&path,1,0);
+    if (no_beneath) {
+        assert(!opened.value && opened.error == ((38UL << 32) | 5));
+    } else {
+    assert(opened.value && !opened.error);
+    word file = opened.value;
+    hirsel_buffer write_buf = BUFFER("contents");
+    assert(hirsel_core_host_op(ctx,2,file,&write_buf,0,0).written == 8);
+    assert(!hirsel_core_host_op(ctx,3,file,NULL,0,0).error);
+    assert(hirsel_core_host_op(ctx,2,file,&write_buf,0,0).error);
+    hirsel_stat_outcome stat = hirsel_core_host_stat(ctx,46,g[2],&path,0,0);
+    assert(stat.outcome.value == 8 && stat.inode && !stat.outcome.kind);
+    assert(hirsel_core_host_op(ctx,0,g[8],&path,1,0).error);
+    file = hirsel_core_host_op(ctx,0,g[8],&path,0,0).value;
+    assert(file && hirsel_core_host_stat(ctx,47,file,NULL,0,0).inode == stat.inode);
+    buffer.len = 0;
+    assert(hirsel_core_host_op(ctx,1,file,&buffer,0,0).value == 8);
+    assert(buffer.len == 8 && !memcmp(bytes,"contents",8));
+    assert(!hirsel_core_host_op(ctx,3,file,NULL,0,0).error);
+    }
+    hirsel_buffer denied[] = {BUFFER("../outside"),BUFFER("/outside"),BUFFER("alias"),BUFFER("hard"),BUFFER("data\0suffix")};
+    for (size_t i=0;i<sizeof denied/sizeof *denied;i++) {
+        assert(hirsel_core_host_op(ctx,0,g[2],&denied[i],1,0).error);
+        assert(hirsel_core_host_stat(ctx,46,g[2],&denied[i],0,0).outcome.error);
+    }
+    hirsel_buffer source=BUFFER("source"), guest=BUFFER("guest");
+    const hirsel_publication_grant *installed=&__hirsel_publication_grant_v1;
+    hirsel_publication_grant copy=*installed;
+    byte data[49] = "HIRRECIP\0\021\0\016\0";
+    hirsel_buffer recipe = {data,sizeof data,0};
+    hirsel_publication_request request = {.kind=3,.recipe_bytes=sizeof data,.digest={
+        0xba,0xa4,0xf8,0xfa,0xa3,0x4f,0xb4,0x10,0x0a,0x04,0x8b,0x02,0xc2,0xec,0x9b,0x4c,0x50,0x15,0xfc,0x62,0xb1,0xbd,0x49,0x08,0x48,0xa0,0x1a,0xe8,0xc8,0x19,0x06,0x60}};
+#define CALL(c,i,p,a,b) (request.compiler=(c),request.input=(i),hirsel_core_publication_receive(ctx,p,a,b,&request,&recipe,0))
+    assert(CALL(g[6],g[10],installed,compiler,checker).error);
+    assert(CALL(g[7],g[6],installed,compiler,checker).error);
+    assert(CALL(g[7],g[10],&copy,compiler,checker).error);
+    assert(CALL(g[7],g[10],installed,other,checker).error);
+    assert(CALL(g[7],g[10],installed,compiler,other).error);
+    data[48] ^= 1;
+    assert(CALL(g[7],g[10],installed,compiler,checker).error);
+    data[48] ^= 1;
+    request.recipe_bytes--;
+    assert(CALL(g[7],g[10],installed,compiler,checker).error);
+    request.recipe_bytes++;
+    assert(CALL(g[7],g[10],installed,compiler,checker).value == 1);
+    assert(hirsel_core_compiler_verify_image(ctx,g[7],false,&source).value == 1);
+    assert(hirsel_core_compiler_verify_image(ctx,g[7],true,&guest).value == 1);
+    assert(hirsel_core_compiler_verify_image(ctx,g[7],false,&guest).error);
+    assert(hirsel_core_compiler_verify_image(ctx,g[6],true,&guest).error);
+    return 0;
+}
+
+int main(void) {
+    no_beneath = missing_openat2();
+    hirsel_requirement grants[] = {{7,0},{11,0},{0,0},{2,0},{3,0},{1,0},{9,0},{15,0},{0,1},{11,1},{6,0},{11,2}};
+    hirsel_view dirs[] = {VIEW("scope"),VIEW("\0ro:scope")};
+    hirsel_view secret[][3] = {{VIEW("kek"),VIEW("file:demo.key"),VIEW("wrap")},{VIEW("auth"),VIEW("file:auth.key"),VIEW("mac")},
+        {VIEW("derive"),VIEW("file:auth.key"),VIEW("verify kdf digest")}};
+    hirsel_net_rule rule = {.dir=1,.lo=0x7f000001,.bits=32,.last=65535};
+    hirsel_os_config config = {.root_limit=1048576,.directories=dirs,.directories_len=2,
+        .grant_mask=0x82ce,.parameters=grants,.parameters_len=12,.net_rules=&rule,.net_rules_len=1,
+        .secret_grants=secret,.secret_grants_len=3,
+        .env_patterns=VIEW("DEMO,ABSENT"),.compiler_ops=&__hirsel_publication_grant_v1.grant};
+    assert(!mkdir("scope",0700) && !symlink("../outside","scope/alias"));
+    byte auth[20];
+    memset(auth,0x0b,sizeof auth);
+    int source = open("auth.key",O_CREAT|O_EXCL|O_WRONLY,0600);
+    assert(source >= 0 && write(source,auth,sizeof auth) == sizeof auth && !close(source));
+    int fd = open("outside",O_CREAT|O_EXCL|O_WRONLY,0600);
+    assert(fd >= 0 && write(fd,"saved",5) == 5 && !close(fd));
+    assert(!setenv("DEMO","allowed",1) && !setenv("DEMO_PRIVATE","hidden",1) && !unsetenv("ABSENT"));
+#define REFUSED() assert(hirsel_core_os_run(&config,NULL,root) == 103 && !runs)
+    REFUSED();
+    fd = open("demo.key",O_CREAT|O_EXCL|O_RDWR,0600);
+    assert(fd >= 0);
+    REFUSED();
+    assert(!ftruncate(fd,1048577));
+    REFUSED();
+    byte sample[32];
+    for (unsigned i=0;i<32;i++) sample[i]=1+i;
+    assert(!ftruncate(fd,0) && write(fd,sample,32) == 32 && !fchmod(fd,0644));
+    REFUSED();
+    assert(!fchmod(fd,0600) && !close(fd) && !link("demo.key","scope/hard"));
+    grants[1].index = 1;
+    REFUSED();
+    grants[1].index = 0;
+    config.compiler_ops = NULL;
+    REFUSED();
+    config.compiler_ops = &__hirsel_publication_grant_v1.grant;
+    config.env_patterns = (hirsel_view)VIEW("LD_PRELOAD");
+    REFUSED();
+    config.env_patterns = (hirsel_view)VIEW("DEMO,ABSENT");
+    hirsel_view names[12] = {[1]=VIEW("wrong"),[9]=VIEW("auth"),[11]=VIEW("derive")};
+    assert(hirsel_core_os_run(&config,names,root) == 103 && !runs);
+    names[1] = (hirsel_view)VIEW("kek");
+    assert(!hirsel_core_os_run(&config,names,root) && runs == 1);
+    struct stat st;
+    assert(!stat("outside",&st) && st.st_size == 5 && !stat("demo.key",&st) && st.st_size == 32);
+    puts(no_beneath ? "Dir openat2 ENOSYS, traversal refused" : "Dir read/write/stat, symlink, hardlink and traversal refusal passed");
+    puts("Env snapshot, Secret wrap, MAC/verify/KDF/digest, last drop, publication grant identity, recipe and worker image digests passed");
+}

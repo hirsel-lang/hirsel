@@ -1,0 +1,343 @@
+
+struct WorkerGroup { count: u64, slots: u64, objects: u64, ready: u64, run: fn(u64,u64,u64,u64) -> u8, data: u64, budget: u64 }
+struct Worker { state: u64, id: u64, thread: u64, ordinal: u64, previous: u64, waiting: u64, ended: u64 }
+struct WorkerObject { next: u64, family: u64, id: u64, last: u64, value: u64, head: u64, tail: u64 }
+struct WorkerMessage { next: u64, sequence: u64, value: u64 }
+
+@private_kernel
+fn worker_object(group: u64, family: u64, id: u64) -> u64 noalloc {
+    let g = rt.borrow_mut(WorkerGroup, group)
+    let mut p = g.objects
+    while p != 0 && (rt.load64(p + 8) != family || rt.load64(p + 16) != id) { p = rt.load64(p) }
+    if p == 0 {
+        p = core_pages(bytes[WorkerObject])
+        if p != 0 {
+            let item = rt.borrow_mut(WorkerObject, p)
+            item.next = g.objects
+            item.family = family
+            item.id = id
+            g.objects = p
+        }
+    }
+    p
+}
+
+@private_kernel
+fn free_worker_objects(head: u64) noalloc {
+    let mut p = head
+    while p != 0 {
+        let item = rt.borrow(WorkerObject, p)
+        let next = item.next
+        let mut m = item.head
+        while m != 0 {
+            let after = rt.load64(m)
+            release(m, bytes[WorkerMessage])
+            m = after
+        }
+        release(p, bytes[WorkerObject])
+        p = next
+    }
+}
+
+// One observation per HTB block. The envelope sequence is the linearization
+// point. The body also binds the prior worker, object and source message.
+@private_kernel
+fn worker_edge(slot: u64, tag: u64, object: u64, prior: u64, source: u64, arg: u64, expect: u64, result: u64, frame: u64, length: u64) -> bool noalloc {
+    let w = rt.borrow_mut(Worker, slot)
+    let t = rt.borrow_mut(TapeRun, w.state)
+    let p = t.block + 36
+    rt.store16(p, 24)
+    let head = put_varint(p + 2, w.id)
+    rt.store16(head, 1536)
+    let body = put_varint(head + 2, 89 + length)
+    rt.store8(body, tag)
+    rt.store64(body + 1, rt.load64(t.input + 280))
+    rt.store64(body + 9, t.sequence)
+    rt.store64(body + 17, w.ordinal + 1)
+    rt.store64(body + 25, w.previous)
+    rt.store64(body + 33, object)
+    rt.store64(body + 41, prior)
+    rt.store64(body + 49, source)
+    rt.store64(body + 57, arg)
+    rt.store64(body + 65, expect)
+    rt.store64(body + 73, result)
+    rt.store64(body + 81, t.chain)
+    if length != 0 { rt.copy(body + 89, frame, length) }
+    let seq = t.sequence
+    if exchange_block(w.state, body + 89 + length, false) {
+        w.previous = seq
+        w.ordinal = w.ordinal + 1
+        sim_worker(w.state, w.id, tag, object)
+    }
+    t.fault == 0
+}
+
+@private_kernel
+fn worker_prefix(block: u64, n: u64, chain: u64, workers: u64) -> bool noalloc {
+    let pos = rt.stack_alloc(8, 8)
+    let end = block + 20 + n
+    rt.store64(pos, block + 22)
+    let id = tape_number(pos, end)
+    let at = rt.load64(pos)
+    let mut ok = id > 0 && at + 2 <= end && rt.load16(at) == 1536
+    if ok {
+        rt.store64(pos, at + 2)
+        let size = tape_number(pos, end)
+        let body = rt.load64(pos)
+        ok = size >= 89 && size <= 65625 && body <= end && size == end - body &&
+            rt.load64(body + 1) == workers && rt.load64(body + 9) == rt.load64(block + 8) && rt.load64(body + 81) == chain
+    }
+    ok
+}
+
+@private_kernel
+fn replay_turn(state: u64) -> u64 noalloc {
+    let t = rt.borrow(TapeRun, state)
+    let pos = rt.stack_alloc(8, 8)
+    let mut id = 0
+    if t.end - t.next >= 31 && rt.load64(t.next + 8) == t.sequence && rt.load32(t.next + 16) >= 3 && rt.load16(t.next + 20) == 24 {
+        rt.store64(pos, t.next + 22)
+        id = tape_number(pos, t.next + 20 + rt.load32(t.next + 16))
+    }
+    id
+}
+
+// Wait only for a live predecessor. An impossible receive or a missing
+// worker is a divergence, independent of how long a thread takes to run.
+@private_kernel
+fn worker_turn(slot: u64, channel: u64) -> bool noalloc {
+    let w = rt.borrow_mut(Worker, slot)
+    acquire_tape(w.state)
+    let t = rt.borrow_mut(TapeRun, w.state)
+    let g = rt.borrow(WorkerGroup, t.group)
+    let mut ready = false
+    while !ready && t.fault == 0 {
+        let id = if t.mode == 2 { replay_turn(w.state) } else { w.id }
+        if id == 0 || id > g.count { t.fault = 1 }
+        else if id != w.id {
+            let next = rt.borrow(Worker, g.slots + (id - 1) * bytes[Worker])
+            if next.ended != 0 { t.fault = 1 }
+        } else if channel == 0 { ready = true }
+        else {
+            let obj = worker_object(t.group, 6, channel)
+            if obj == 0 { t.fault = 2 }
+            else {
+                let queue = rt.borrow(WorkerObject, obj)
+                ready = queue.head != 0
+                if !ready && t.mode == 2 { t.fault = 1 }
+            }
+        }
+        if !ready && t.fault == 0 {
+            w.waiting = t.sequence
+            let mut active = false
+            let mut i = 0
+            while !active && i < g.count {
+                let other = rt.borrow(Worker, g.slots + i * bytes[Worker])
+                active = other.ended == 0 && other.waiting != t.sequence
+                i = i + 1
+            }
+            if !active { t.fault = 1 }
+            release_tape(w.state)
+            let paused = core_pause()
+            acquire_tape(w.state)
+        }
+    }
+    w.waiting = 0
+    ready && t.fault == 0
+}
+
+@private_kernel
+fn worker_timer(state: u64, deadline: u64) -> bool noalloc {
+    let mut ok = true
+    if rt.load64(state) != 2 {
+        let delay = rt.stack_alloc(16, 8)
+        let mut now = core_now()
+        while ok && now < deadline {
+            let left = deadline - now
+            rt.store64(delay, 0)
+            rt.store64(delay + 8, if left < 1000000000 { left } else { 999999999 })
+            let rc = core_sleep(delay)
+            ok = rc == 0 || rt.sys_errno(rc) == 4
+            now = core_now()
+        }
+        ok = ok && rt.sys_errno(now) == 0
+    }
+    ok
+}
+
+@private_kernel
+pub fn hirsel_core_worker_event(slot: u64, tag: u64, object: u64, arg: u64, expect: u64, frame: u64, length: u64) -> Outcome noalloc {
+    let w = rt.borrow(Worker, slot)
+    let t = rt.borrow_mut(TapeRun, w.state)
+    let valid = object != 0 && (tag == 6 || tag == 8 || tag == 13 || tag == 14 || tag == 36 || tag == 37 || tag == 34) &&
+        (if tag == 34 { length >= 7 && length <= 65536 && valid_span(frame, length) && rt.load16(frame + 4) == 1 && valid_handover(frame, length) }
+            else { length == 0 }) && (tag != 37 || worker_timer(w.state, arg))
+    let mut result = cancelled()
+    if worker_turn(slot, if valid && tag == 8 { object } else { 0 }) {
+        let family = if tag == 8 { 6 } else if tag == 14 || tag == 36 { 13 } else { tag }
+        let p = if valid { worker_object(t.group, family, object) } else { 0 }
+        if p == 0 { t.fault = 1 } else {
+            let obj = rt.borrow_mut(WorkerObject, p)
+            let seq = t.sequence
+            let mut value = arg
+            let mut source = 0
+            let mut msg = 0
+            if tag == 6 {
+                msg = core_pages(bytes[WorkerMessage])
+                if msg == 0 { t.fault = 2 }
+            } else if tag == 8 {
+                let first = rt.borrow(WorkerMessage, obj.head)
+                source = first.sequence
+                value = first.value
+            } else if tag == 14 || tag == 36 { value = obj.value }
+            if worker_edge(slot, tag, object, obj.last, source, arg, expect, value, frame, length) {
+                obj.last = seq
+                if tag == 6 {
+                    let item = rt.borrow_mut(WorkerMessage, msg)
+                    item.sequence = seq
+                    item.value = arg
+                    if obj.tail == 0 { obj.head = msg } else { rt.store64(obj.tail, msg) }
+                    obj.tail = msg
+                } else if tag == 8 {
+                    let first = obj.head
+                    obj.head = rt.load64(first)
+                    if obj.head == 0 { obj.tail = 0 }
+                    release(first, bytes[WorkerMessage])
+                } else if tag == 13 || (tag == 36 && value == expect) { obj.value = arg }
+                result = success(value, seq)
+            } else { release(msg, bytes[WorkerMessage]) }
+        }
+    }
+    release_tape(w.state)
+    result
+}
+
+@private_kernel
+fn worker_issue(slot: u64, request: u64) -> Outcome noalloc {
+    let w = rt.borrow(Worker, slot)
+    let t = rt.borrow_mut(TapeRun, w.state)
+    let mut result = cancelled()
+    if worker_turn(slot, 0) {
+        if request == 0 || rt.load8(request) == 164 { t.fault = 1 }
+        else {
+            let r = rt.borrow(TapeRequest, request)
+            if worker_edge(slot, 35, r.handle, 0, 0, rt.u64(r.op), r.site, 0, 0, 0) {
+                let step = locked_issue(w.state, request, w.id)
+                result = step.outcome
+            }
+        }
+    }
+    release_tape(w.state)
+    result
+}
+
+@private_kernel
+fn worker_provider(slot: u64, request: u64, task: u64) -> ReplayStep noalloc {
+    ReplayStep(kind: 0, outcome: worker_issue(slot, request), deadline: 0)
+}
+
+@private_kernel
+fn worker_abort(slot: u64, request: u64, task: u64, reason: u8) -> Outcome noalloc {
+    let state = rt.load64(slot)
+    acquire_tape(state)
+    let result = tape_abort(state, request, task, reason)
+    release_tape(state)
+    result
+}
+
+@private_kernel
+fn worker_resume(slot: u64, request: u64, task: u64) -> ReplayStep noalloc {
+    ReplayStep(kind: 0, outcome: worker_abort(slot, request, task, 1u8), deadline: 0)
+}
+
+@private_kernel
+fn worker_entry(ctx: u64, cfg: u64, out: u64) -> u8 noalloc {
+    let slot = rt.load64(cfg + 152)
+    let w = rt.borrow(Worker, slot)
+    let t = rt.borrow(TapeRun, w.state)
+    let g = rt.borrow(WorkerGroup, t.group)
+    g.run(slot, w.id, ctx, g.data)
+}
+
+@private_kernel
+fn run_worker(slot: u64) -> u64 noalloc {
+    let w = rt.borrow_mut(Worker, slot)
+    let t = rt.borrow_mut(TapeRun, w.state)
+    let g = rt.borrow(WorkerGroup, t.group)
+    while rt.atomic_load64(t.group + rt.offset_of(WorkerGroup, ready), Acquire) == 0 { let paused = core_pause() }
+    if rt.atomic_load64(t.group + rt.offset_of(WorkerGroup, ready), Acquire) == 1 {
+        let cfg = rt.stack_alloc(256, 8)
+        rt.copy(cfg, rt.load64(t.context + 160), 256)
+        let provider = [slot, rt.ptr(tape_wait), rt.ptr(worker_provider), rt.ptr(worker_resume), rt.ptr(worker_abort), rt.ptr(tape_deliver)]
+        rt.store64(cfg, g.budget)
+        rt.store64(cfg + 40, rt.ptr(provider))
+        rt.store64(cfg + 152, slot)
+        let status = hirsel_core_run(cfg, worker_entry)
+        if worker_turn(slot, 0) {
+            if status != 0u8 || !worker_edge(slot, 2, w.id, 0, 0, 0, 0, 0, 0, 0) { t.fault = 1 }
+        }
+        w.ended = 1
+        release_tape(w.state)
+    }
+    0
+}
+
+@private_kernel
+pub fn hirsel_core_workers(ctx: u64, tasks: u64, count: u64, budget: u64, run: fn(u64,u64,u64,u64) -> u8, data: u64) -> bool noalloc {
+    let state = core_state(ctx)
+    let mut ok = count > 0 && count <= 65535 && budget >= 288 && budget <= 0xffffffffffff && bound(state, tasks, 9) != 0 && rt.ptr(run) != 0
+    if ok {
+        let t = rt.borrow(TapeRun, state)
+        ok = t.context == ctx && count == rt.load64(t.input + 280)
+        if ok {
+            let allocation = hirsel_core_limit_enter(ctx, count * budget)
+            ok = allocation.ptr != 0
+        }
+    }
+    if ok {
+        let t = rt.borrow_mut(TapeRun, state)
+        let slots = core_pages(count * bytes[Worker])
+        let mut group = WorkerGroup(count: count, slots: slots, objects: 0, ready: 0, run: run, data: data, budget: budget)
+        let address = rt.ptr(group)
+        acquire_tape(state)
+        ok = slots != 0 && t.group == 0 && t.fault == 0
+        if ok {
+            t.group = address
+            let mut started = 0
+            while ok && started < count {
+                let slot = slots + started * bytes[Worker]
+                let w = rt.borrow_mut(Worker, slot)
+                w.state = state
+                w.id = started + 1
+                ok = worker_edge(slot, 1, w.id, 0, 0, budget, 0, budget, 0, 0) &&
+                    c.pthread_create(slot + rt.offset_of(Worker, thread), 0, run_worker, slot) == 0i32
+                if ok { started = started + 1 }
+            }
+            rt.atomic_store64(address + rt.offset_of(WorkerGroup, ready), if ok { 1 } else { 2 }, Release)
+            release_tape(state)
+            let mut i = 0
+            while i < started {
+                let w = rt.borrow(Worker, slots + i * bytes[Worker])
+                if c.pthread_join(w.thread, 0) != 0i32 { stop_process(102) }
+                i = i + 1
+            }
+            acquire_tape(state)
+            i = 0
+            while ok && t.fault == 0 && i < count {
+                let slot = slots + i * bytes[Worker]
+                let w = rt.borrow(Worker, slot)
+                ok = w.ended == 1 && worker_edge(slot, 3, w.id, w.previous, w.previous, 0, 0, 0, 0, 0)
+                i = i + 1
+            }
+            let g = rt.borrow(WorkerGroup, address)
+            free_worker_objects(g.objects)
+            t.group = 0
+        }
+        if !ok { t.fault = 1 }
+        ok = t.fault == 0
+        release_tape(state)
+        release(slots, count * bytes[Worker])
+        hirsel_core_limit_exit(ctx)
+    }
+    ok
+}

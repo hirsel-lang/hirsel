@@ -1,0 +1,199 @@
+type Word: plain {
+    lo: u64,
+    hi: u64
+}
+
+fn scalar(value: u64) -> Word {
+    Word(lo: value, hi: 0)
+}
+
+fn operand(mut e: ContainedEngine) -> Word {
+    let Some(w) = list.pop(mut e.values) else {
+        fail("verified stack")
+    }
+    w
+}
+
+fn bits(w: Word, offset: u64, width: u64) -> u64 {
+    let half = if offset < 8 {
+        w.lo
+    } else {
+        w.hi
+    }
+    let mask = 0xffffffffffffffffu64 >> (64 - 8 * width)
+    (half >> (8 * (offset % 8))) & mask
+}
+
+fn vector_add(a: Word, b: Word, width: u64, floating: bool) -> Word {
+    let mut result = scalar(0)
+    let mut i = 0u64
+    while i < 16 {
+        let x = bits(a, i, width)
+        let y = bits(b, i, width)
+        let sum = if floating {
+            float_add(x, y, width)
+        } else {
+            int.wrapping_add(x, y)
+        }
+        let lane = bits(scalar(sum), 0, width) << (8 * (i % 8))
+        if i < 8 {
+            result.lo = result.lo | lane
+        } else {
+            result.hi = result.hi | lane
+        }
+        i += width
+    }
+    result
+}
+
+fn load(e: ContainedEngine, base: u64, offset: u64, width: u64) -> Result[Word, Stop] {
+    let Ok(size) = slots.size(e.pool, e.key) else {
+        return Error(Discarded)
+    }
+    let Ok(at) = compile.address(size, base, offset, width) else {
+        return Error(Bounds)
+    }
+    let Ok(data) = slots.read(e.pool, e.key, at, width) else {
+        return Error(Bounds)
+    }
+    let mut w = scalar(0)
+    for i in 0u64 .. width {
+        let byte: u64 = int.widen(data[i]) << (8 * (i % 8))
+        if i < 8 {
+            w.lo = w.lo | byte
+        } else {
+            w.hi = w.hi | byte
+        }
+    }
+    Ok(w)
+}
+
+fn store(mut e: ContainedEngine, offset: u64, width: u64) -> Result[(), Stop] {
+    let value = operand(mut e)
+    let base = operand(mut e)
+    let Ok(size) = slots.size(e.pool, e.key) else {
+        return Error(Discarded)
+    }
+    let Ok(at) = compile.address(size, base.lo, offset, width) else {
+        return Error(Bounds)
+    }
+    let mut data: Bytes = list.new()
+    for i in 0u64 .. width {
+        list.push(mut data, int.narrow(bits(value, i, 1)))
+    }
+    if let Error(_) = slots.write(mut e.pool, e.key, at, data) {
+        return Error(Bounds)
+    }
+    Ok(())
+}
+
+fn execute(mut e: ContainedEngine, op: compile.Op) -> Result[(), Stop] {
+    let w = match op {
+        compile.Const(value) => scalar(value),
+        compile.Add => {
+            let b = operand(mut e)
+            let a = operand(mut e)
+            scalar(int.wrapping_add(a.lo, b.lo))
+        },
+        compile.Divide => {
+            let b = operand(mut e)
+            let a = operand(mut e)
+            if b.lo == 0 {
+                return Error(Trap)
+            }
+            scalar(a.lo / b.lo)
+        },
+        compile.Load(width, offset) => {
+            let base = operand(mut e)
+            load(e, base.lo, offset, compile.width(width))?
+        },
+        compile.Store(width, offset) => return store(mut e, offset, compile.width(width)),
+        compile.VLoad(offset) => {
+            let base = operand(mut e)
+            load(e, base.lo, offset, 16)?
+        },
+        compile.VStore(offset) => return store(mut e, offset, 16),
+        compile.FloatAdd(width) => {
+            let b = operand(mut e)
+            let a = operand(mut e)
+            scalar(float_add(a.lo, b.lo, compile.width(width)))
+        },
+        compile.VAdd(width) | compile.VFloatAdd(width) => {
+            let b = operand(mut e)
+            let a = operand(mut e)
+            vector_add(a, b, compile.width(width), op == compile.VFloatAdd(width))
+        },
+        compile.Extract(width, lane) => {
+            let v = operand(mut e)
+            scalar(bits(v, compile.width(width) * lane, compile.width(width)))
+        },
+        compile.Grow => {
+            let extra = operand(mut e)
+            match slots.grow(mut e.pool, e.key, extra.lo) {
+                Ok(old) => scalar(old),
+                Error(_) => scalar(0xffffffffffffffff),
+            }
+        },
+        compile.Drop => {
+            let _ = operand(mut e)
+            return Ok(())
+        },
+        _ => return Error(Trap),
+    }
+    list.push(mut e.values, w)
+    Ok(())
+}
+
+fn suspend(mut e: ContainedEngine, reason: continuation.Reason) -> Event {
+    match continuation.park(mut e.frame, reason) {
+        Ok(token) => Suspended(token, reason),
+        Error(_) => stop(mut e, Fuel),
+    }
+}
+
+fn drive(mut e: ContainedEngine) -> Event {
+    loop {
+        let Ok(due) = continuation.step(mut e.frame) else {
+            return stop(mut e, Fuel)
+        }
+        let op = e.code[e.function][e.pc]
+        e.pc += 1
+        match op {
+            compile.End => {
+                if let Error(_) = continuation.finish(mut e.frame, false) {
+                    return stop(mut e, Fuel)
+                }
+                let result = operand(mut e)
+                leave(mut e, false)
+                return Returned(proof.canonical(e.image.exports[e.function].result, result.lo))
+            },
+            compile.Import(slot) => {
+                let arg = operand(mut e)
+                let Some(lane) = e.image.imports[slot].parameter else {
+                    return stop(mut e, InvalidModule)
+                }
+                return suspend(mut e, continuation.Callback(slot, proof.canonical(lane, arg.lo)))
+            },
+            _ => {
+                if let Error(cause) = execute(mut e, op) {
+                    if let Error(_) = continuation.finish(mut e.frame, true) {
+                        return stop(mut e, Fuel)
+                    }
+                    return stop(mut e, cause)
+                }
+            },
+        }
+        if due {
+            return suspend(mut e, continuation.Checkpoint)
+        }
+    }
+}
+
+fn float_add(a: u64, b: u64, width: u64) -> u64 {
+    if width == 4 {
+        let x = float.from_bits32(int.truncate(a))
+        let y = float.from_bits32(int.truncate(b))
+        return proof.canonical(proof.F32, int.widen(float.to_bits32(x + y)))
+    }
+    proof.canonical(proof.F64, float.to_bits64(float.from_bits64(a) + float.from_bits64(b)))
+}

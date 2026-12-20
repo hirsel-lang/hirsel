@@ -1,0 +1,182 @@
+type Parcel[T] {
+    value: T,
+    cost: u64
+}
+
+type Waiter[T] {
+    ticket: u64,
+    parcel: Parcel[T]
+}
+
+pub type Sent[T] = Accepted | Full(T) | Closed(T) | Oversize(T) | Waiting(u64)
+
+pub type Received[T] = Item(T) | Empty | Disconnected | CapacityDenied(Capacity) | TimedOut
+
+pub type Settlement[T] = Delivered(u64) | Rejected(u64, T)
+
+pub opaque type Mailbox[T] {
+    queue: Deque[Parcel[T]],
+    waiting: Deque[Waiter[T]],
+    settled: Deque[Settlement[T]],
+    issued: u64,
+    senders: u64,
+    sealed: bool,
+    budget: u64,
+    remaining: u64,
+    payer: funding.Payer,
+    charge: u64
+}
+
+pub fn conn[T](
+    mut l: funding.Ledger,
+    payer: funding.Payer,
+    cap: u64,
+    stride: u64,
+    cost: u64,
+) -> Result[Mailbox[T], Capacity] {
+    assert(cap != 0)
+    let max = 0xffffffffffffffffu64
+    if cost > max - 64 || stride > (max - 64 - cost) / cap {
+        return Error(Capacity(requested: max, available: funding.room(l, payer)))
+    }
+    let charge = 64 + cap * stride + cost
+    funding.charge(mut l, payer, charge)?
+    Ok(Mailbox(
+        queue: deque.with_capacity(cap),
+        waiting: deque.new(),
+        settled: deque.new(),
+        issued: 0,
+        senders: 1,
+        sealed: false,
+        budget: cost,
+        remaining: cost,
+        payer: payer,
+        charge: charge,
+    ))
+}
+
+pub fn channel[T](
+    mut l: funding.Ledger,
+    payer: funding.Payer,
+    cap: u64,
+    stride: u64,
+) -> Result[Mailbox[T], Capacity] {
+    conn(mut l, payer, cap, stride, 0)
+}
+
+pub fn depth[T](m: Mailbox[T]) -> u64 noalloc {
+    deque.len(m.queue)
+}
+
+pub fn sender[T](mut m: Mailbox[T]) {
+    assert(m.senders > 0)
+    m.senders += 1
+}
+
+pub fn sender_drop[T](mut m: Mailbox[T]) {
+    m.senders -= 1
+}
+
+fn fits[T](m: Mailbox[T], n: u64) -> bool {
+    depth(m) < deque.capacity(m.queue) && n <= m.remaining
+}
+
+fn publish[T](mut m: Mailbox[T], take p: Parcel[T]) {
+    m.remaining -= p.cost
+    deque.push_back(mut m.queue, take p)
+}
+
+pub fn send[T](mut m: Mailbox[T], take value: T, cost: u64, wait: bool) -> Sent[T] {
+    assert(m.senders > 0)
+    if cost > m.budget {
+        return Oversize(take value)
+    }
+    if m.sealed {
+        return Closed(take value)
+    }
+    if deque.is_empty(m.waiting) && fits(m, cost) {
+        publish(mut m, Parcel(value: take value, cost: cost))
+        return Accepted
+    }
+    if !wait {
+        return Full(take value)
+    }
+    m.issued += 1
+    deque.push_back(
+        mut m.waiting,
+        Waiter(ticket: m.issued, parcel: Parcel(value: take value, cost: cost)),
+    )
+    Waiting(m.issued)
+}
+
+fn serve[T](mut m: Mailbox[T]) {
+    while !deque.is_empty(m.waiting) {
+        let n = option.unwrap(deque.front(m.waiting)).parcel.cost
+        if !fits(m, n) {
+            return
+        }
+        let w = option.unwrap(deque.pop_front(mut m.waiting))
+        deque.push_back(mut m.settled, Delivered(w.ticket))
+        let Waiter(parcel: take p, ..) = take w
+        publish(mut m, take p)
+    }
+}
+
+pub fn withdraw[T](mut m: Mailbox[T], ticket: u64) -> Option[T] {
+    for i in 0u64 .. deque.len(m.waiting) {
+        if option.unwrap(deque.get(m.waiting, i)).ticket == ticket {
+            let w = deque.remove(mut m.waiting, i)
+            serve(mut m)
+            let Waiter(parcel: Parcel(value: take v, ..), ..) = take w
+            return Some(take v)
+        }
+    }
+    None
+}
+
+pub fn settle[T](mut m: Mailbox[T]) -> Option[Settlement[T]] {
+    deque.pop_front(mut m.settled)
+}
+
+pub fn receive[T](
+    mut m: Mailbox[T],
+    mut l: funding.Ledger,
+    p: funding.Payer,
+    expired: bool,
+) -> Received[T] {
+    {
+        let Some(front) = deque.front(m.queue) else {
+            if m.senders == 0 || m.sealed {
+                return Disconnected
+            }
+            if expired {
+                return TimedOut
+            }
+            return Empty
+        }
+        if let Error(take refusal) = funding.charge(mut l, p, front.cost) {
+            return CapacityDenied(take refusal)
+        }
+    }
+    let parcel = option.unwrap(deque.pop_front(mut m.queue))
+    m.remaining += parcel.cost
+    serve(mut m)
+    let Parcel(value: take v, ..) = take parcel
+    Item(take v)
+}
+
+pub fn close[T](mut m: Mailbox[T]) {
+    m.sealed = true
+    while let Some(take w) = deque.pop_front(mut m.waiting) {
+        let Waiter(ticket, parcel: Parcel(value: take v, ..)) = take w
+        deque.push_back(mut m.settled, Rejected(ticket, take v))
+    }
+    while let Some(take p) = deque.pop_front(mut m.queue) {
+        m.remaining += p.cost
+    }
+}
+
+pub fn release[T](take m: Mailbox[T], mut l: funding.Ledger, running: u64) {
+    assert(m.senders == 0 && m.sealed && deque.is_empty(m.settled))
+    funding.refund(mut l, m.payer, running, m.charge)
+}

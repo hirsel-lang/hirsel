@@ -1,0 +1,259 @@
+pub type Lane: plain + key = I32 | U32 | I64 | U64 | F32 | F64
+
+pub type Mode: plain + key = Task | PerCall | Owned
+
+pub type Reject: plain + key =
+    Identity
+    | Shape
+    | Signature
+    | Duplicate
+    | Authority
+    | Range
+    | InvalidRequest
+    | Charge
+    | Cancelled
+
+pub type Binding: plain + key {
+    namespace: u64,
+    field: u64,
+    parameter: Option[Lane],
+    result: Lane,
+    requesting: bool,
+}
+
+pub type Descriptor {
+    image: u64,
+    generation: u64,
+    mode: Mode,
+    minimum: u64,
+    maximum: u64,
+    imports: List[Binding],
+    exports: List[Binding],
+}
+
+pub type Grant: plain + key {
+    task: u64,
+    image: u64,
+    generation: u64,
+    row: Binding
+}
+
+pub type Reply: plain + key = Value(u64) | Exit(u32) | RequestedTrap
+
+pub fn check(d: Descriptor) -> Result[(), Reject] {
+    if d.image == 0 || d.generation == 0 {
+        return Error(Identity)
+    }
+    if d.maximum > 4294967296 || d.minimum > d.maximum || list.is_empty(d.exports) {
+        return Error(Shape)
+    }
+    rows(d.imports, true)?
+    rows(d.exports, false)
+}
+
+fn rows(bindings: List[Binding], imports: bool) -> Result[(), Reject] {
+    let mut names: Map[(u64, u64), bool] = map.new()
+    for b in bindings {
+        if b.field == 0 || (b.parameter != None) != imports || (!imports && b.requesting) {
+            return Error(Signature)
+        }
+        let name = (b.namespace, b.field)
+        if let Some(_) = map.get(names, name) {
+            return Error(Duplicate)
+        }
+        map.insert(mut names, name, true)
+    }
+    Ok(())
+}
+
+pub fn resolve(d: Descriptor, export_row: Binding) -> Result[u64, Reject] {
+    for i in 0u64 .. list.len(d.exports) {
+        if d.exports[i] == export_row {
+            return Ok(i)
+        }
+    }
+    Error(Signature)
+}
+
+pub fn authorize(d: Descriptor, task: u64, slot: u64, grant: Grant) -> Result[(), Reject] {
+    if grant.task != task || grant.image != d.image || grant.generation != d.generation {
+        return Error(Authority)
+    }
+    if slot >= list.len(d.imports) || d.imports[slot] != grant.row {
+        return Error(Signature)
+    }
+    Ok(())
+}
+
+pub fn reply(row: Binding, r: Reply) -> Result[Reply, Reject] {
+    match r {
+        Value(_) => Ok(r),
+        _ => if row.requesting {
+            Ok(r)
+        } else {
+            Error(InvalidRequest)
+        },
+    }
+}
+
+pub fn canonical(lane: Lane, word: u64) -> u64 {
+    match lane {
+        I32 | U32 => word & 0xffffffff,
+        I64 | U64 => word,
+        F32 => if (word & 0x7fffffff) > 0x7f800000 {
+            0x7fc00000
+        } else {
+            word & 0xffffffff
+        },
+        F64 => if (word & 0x7fffffffffffffff) > 0x7ff0000000000000 {
+            0x7ff8000000000000
+        } else {
+            word
+        },
+    }
+}
+
+pub type Loan: plain {
+    width: u64,
+    count: u64,
+    exclusive: bool
+}
+
+pub type Layout: plain {
+    total: u64,
+    steps: u64,
+    last: u64
+}
+
+pub fn layout(loans: List[Loan], base: u64, size: u64) -> Result[Layout, Reject] {
+    let mut l = Layout(total: 0, steps: 0, last: 0)
+    if list.is_empty(loans) {
+        return Ok(l)
+    }
+    for row in loans {
+        if row.width == 0 || (row.width & (row.width - 1)) != 0 || row.width > 8 {
+            return Error(Shape)
+        }
+        if row.count > (4294967288 - l.total) / row.width {
+            return Error(Range)
+        }
+        let data = row.count * row.width
+        l.last = l.total
+        l.total += int.div_ceil(data, 8) * 8
+        l.steps += int.div_ceil(data, 16384)
+            * if row.exclusive {
+                2
+            } else {
+                1
+            }
+    }
+    if size > 4294967296
+        || base == 0
+        || base % 8 != 0
+        || base > 4294967295 - l.last
+        || base > size
+        || l.total > size - base {
+        return Error(Range)
+    }
+    Ok(l)
+}
+
+pub fn stage(memory: Bytes, bits: u64, offset: u8, length: u8, cap: u64) -> Result[Bytes, Reject] {
+    if !((offset == 0 && length == 32) || (offset == 32 && length == 0)) {
+        return Error(Shape)
+    }
+    let at = (bits >> int.widen(offset)) & 0xffffffff
+    let n = (bits >> int.widen(length)) & 0xffffffff
+    if n > cap || at > list.len(memory) || n > list.len(memory) - at {
+        return Error(Range)
+    }
+    Ok(clone(list.slice(memory, at, at + n)))
+}
+
+pub type Element: plain + key = Octet | Short | Integer | Long | Float | Double
+
+pub type Buffer {
+    element: Element,
+    exclusive: bool,
+    data: Bytes
+}
+
+fn element_size(e: Element) -> u64 {
+    match e {
+        Octet => 1,
+        Short => 2,
+        Integer | Float => 4,
+        Long | Double => 8
+    }
+}
+
+fn describe(buffers: List[Buffer], base: u64, size: u64) -> Result[Layout, Reject] {
+    let mut loans: List[Loan] = list.new()
+    for b in buffers {
+        let width = element_size(b.element)
+        if list.len(b.data) % width != 0 {
+            return Error(Shape)
+        }
+        list.push(
+            mut loans,
+            Loan(width: width, count: list.len(b.data) / width, exclusive: b.exclusive),
+        )
+    }
+    layout(loans, base, size)
+}
+
+pub fn lend(
+    mut memory: Bytes,
+    base: u64,
+    buffers: List[Buffer],
+    mut steps: meter.Ledger,
+) -> Result[(), Reject] {
+    let plan = describe(buffers, base, list.len(memory))?
+    if let Error(_) = meter.debit(mut steps, plan.steps) {
+        return Error(Charge)
+    }
+    let mut at = base
+    for b in buffers {
+        list.copy_from_slice(mut memory, at, b.data)
+        at += int.div_ceil(list.len(b.data), 8) * 8
+    }
+    Ok(())
+}
+
+pub fn publish(
+    memory: Bytes,
+    base: u64,
+    mut buffers: List[Buffer],
+    cancelled: bool,
+) -> Result[(), Reject] {
+    if cancelled {
+        return Error(Cancelled)
+    }
+    let _ = describe(buffers, base, list.len(memory))?
+    let mut at = base
+    for i in 0u64 .. list.len(buffers) {
+        let n = list.len(buffers[i].data)
+        let element = buffers[i].element
+        if buffers[i].exclusive {
+            if element == Float || element == Double {
+                let width = element_size(element)
+                let mut j = 0u64
+                while j < n {
+                    if element == Float {
+                        let raw: u32 = list.word_le(memory, at + j)
+                        let value: u32 = int.narrow(canonical(F32, int.widen(raw)))
+                        list.set_word_le(mut buffers[i].data, j, value)
+                    } else {
+                        let raw: u64 = list.word_le(memory, at + j)
+                        list.set_word_le(mut buffers[i].data, j, canonical(F64, raw))
+                    }
+                    j += width
+                }
+            } else {
+                list.copy_from_slice(mut buffers[i].data, 0, list.slice(memory, at, at + n))
+            }
+        }
+        at += int.div_ceil(n, 8) * 8
+    }
+    Ok(())
+}

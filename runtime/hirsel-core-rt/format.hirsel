@@ -1,0 +1,533 @@
+pub type Fault: plain + key =
+    Short
+    | Damaged(u64)
+    | Unsupported(u16)
+    | Corrupt
+    | Incomplete
+    | CannotPrune(u32)
+    | Mismatch(u64)
+    | UnsupportedFrame(u8)
+
+pub type Header: key {
+    kind: u8,
+    id: Bytes,
+    identity: Bytes,
+    revision: Bytes,
+    policy: u32,
+    limit: u64,
+    bound: u64,
+    chooser: u8,
+    argument: Bytes,
+    grants: Bytes,
+}
+
+pub type Block: plain + key {
+    offset: u64,
+    size: u64,
+    stream: u32,
+    sequence: u64,
+    flags: u8,
+}
+
+type Stream: plain {
+    parent: u32,
+    spawn: u64,
+    sequence: u64,
+    flags: u8,
+}
+
+pub opaque type Index {
+    header: Header,
+    blocks: List[Block],
+    streams: Map[u32, Stream],
+    blobs: Map[Bytes, Bytes],
+    complete: bool,
+}
+
+pub fn header(index: Index) -> Header {
+    clone(index.header)
+}
+
+pub fn complete(index: Index) -> bool {
+    index.complete
+}
+
+pub fn blocks(index: Index) -> List[Block] {
+    clone(index.blocks)
+}
+
+pub fn blob(index: Index, digest: Bytes) -> Option[Bytes] {
+    if let Some(data) = map.get(index.blobs, digest) {
+        return Some(clone(list.slice(data, 1, list.len(data))))
+    }
+    None
+}
+
+const BLOB: u32 = 0xffffffff
+
+const MAX: u64 = 1048576
+
+fn put(mut out: Bytes, value: u64) {
+    let mut n = value
+    while n >= 128 {
+        list.push(mut out, int.narrow((n & 127) | 128))
+        n = n >> 7
+    }
+    list.push(mut out, int.narrow(n))
+}
+
+fn octet(b: Bytes, mut at: u64) -> Result[u8, Fault] {
+    if at >= list.len(b) {
+        return Error(Short)
+    }
+    at += 1
+    Ok(b[at - 1])
+}
+
+fn varint(b: Bytes, mut at: u64) -> Result[u64, Fault] {
+    let mut n = 0u64
+    for i in 0u64 .. 10 {
+        let v = octet(b, mut at)?
+        if (i == 9 && v > 1) || (i != 0 && v == 0) {
+            return Error(Corrupt)
+        }
+        n = n | (int.widen::[u8, u64](v & 127) << (7 * i))
+        if v < 128 {
+            return Ok(n)
+        }
+    }
+    Error(Corrupt)
+}
+
+fn field(mut out: Bytes, data: Bytes) {
+    put(mut out, list.len(data))
+    list.append(mut out, data)
+}
+
+fn fixed(b: Bytes, mut at: u64, n: u64) -> Result[Bytes, Fault] {
+    if n > list.len(b) - at {
+        return Error(Short)
+    }
+    at += n
+    Ok(clone(list.slice(b, at - n, at)))
+}
+
+fn read_field(b: Bytes, mut at: u64) -> Result[Bytes, Fault] {
+    let n = varint(b, mut at)?
+    fixed(b, mut at, n)
+}
+
+fn valid(h: Header) -> bool {
+    (h.kind == 1 || h.kind == 2 && list.is_empty(h.grants))
+        && list.len(h.id) == 16
+        && list.len(h.revision) == 32
+        && (h.chooser == 0 || h.chooser == 2)
+}
+
+pub fn open_header(b: Bytes) -> Result[Header, Fault] {
+    if list.len(b) < 19 {
+        return Error(Short)
+    }
+    let version: u16 = list.word_le(b, 0)
+    if version != 36 {
+        return Error(Unsupported(version))
+    }
+    let mut at = 3u64
+    let id = fixed(b, mut at, 16)?
+    let identity = read_field(b, mut at)?
+    let revision = fixed(b, mut at, 32)?
+    let limits = fixed(b, mut at, 21)?
+    let argument = read_field(b, mut at)?
+    let grants = read_field(b, mut at)?
+    let h = Header(
+        kind: b[2],
+        id: take id,
+        identity: take identity,
+        revision: take revision,
+        policy: list.word_le(limits, 0),
+        limit: list.word_le(limits, 4),
+        bound: list.word_le(limits, 12),
+        chooser: limits[20],
+        argument: take argument,
+        grants: take grants,
+    )
+    if !valid(h) || at != list.len(b) || at > MAX {
+        return Error(Corrupt)
+    }
+    grant_rows(h.grants)?
+    Ok(take h)
+}
+
+pub fn begin(h: Header) -> Result[Bytes, Fault] {
+    if !valid(h)
+        || list.len(h.identity) > MAX
+        || list.len(h.argument) > MAX
+        || list.len(h.grants) > MAX {
+        return Error(Corrupt)
+    }
+    grant_rows(h.grants)?
+    let mut b: Bytes = [36, 0, h.kind]
+    list.append(mut b, h.id)
+    field(mut b, h.identity)
+    list.append(mut b, h.revision)
+    list.put_word_le(mut b, h.policy)
+    list.put_word_le(mut b, h.limit)
+    list.put_word_le(mut b, h.bound)
+    list.push(mut b, h.chooser)
+    field(mut b, h.argument)
+    field(mut b, h.grants)
+    block(h.id, 0, 0, 0, b)
+}
+
+fn checksum(id: Bytes, b: Bytes, lo: u64, hi: u64) -> u64 {
+    let mut state = std.check.start()
+    std.check.add(mut state, id, 0, 16)
+    std.check.add(mut state, b, lo, hi)
+    std.check.finish(state)
+}
+
+fn legal(flags: u8, len: u64) -> bool {
+    len <= MAX && (flags == 0 || flags == 2 || flags == 4 && len == 0 || flags == 8 || flags == 16)
+}
+
+pub fn block(
+    id: Bytes,
+    flags: u8,
+    stream: u32,
+    sequence: u64,
+    payload: Bytes,
+) -> Result[Bytes, Fault] {
+    if list.len(id) != 16 || !legal(flags, list.len(payload)) {
+        return Error(Corrupt)
+    }
+    let mut out: Bytes = [flags, 72, 84, 66]
+    list.put_word_le(mut out, stream)
+    list.put_word_le(mut out, sequence)
+    list.put_word_le(mut out, int.narrow::[u64, u32](list.len(payload)))
+    list.append(mut out, payload)
+    let sum = checksum(id, out, 0, list.len(out))
+    list.put_word_le(mut out, sum)
+    Ok(take out)
+}
+
+pub fn blob_payloads(kind: u8, body: Bytes) -> Result[List[Bytes], Fault] {
+    if kind > 1 {
+        return Error(Corrupt)
+    }
+    let mut state = std.sha256.start()
+    std.sha256.add_byte(mut state, kind)
+    std.sha256.add(mut state, body, 0, list.len(body))
+    let digest = std.sha256.finish(state)
+    let mut row: Bytes = [1]
+    for i in 0u64 .. 32 {
+        list.push(mut row, digest[i])
+    }
+    list.push(mut row, kind)
+    put(mut row, list.len(body))
+    let mut out: List[Bytes] = []
+    let mut at = 0u64
+    loop {
+        let n = if list.len(body) - at > 65536 {
+            65536u64
+        } else {
+            list.len(body) - at
+        }
+        field(mut row, list.slice(body, at, at + n))
+        list.push(mut out, take row)
+        at += n
+        if at == list.len(body) {
+            break
+        }
+        row = [2]
+    }
+    Ok(take out)
+}
+
+type OpenBlob {
+    digest: Bytes,
+    remaining: u64,
+    body: Bytes
+}
+
+fn chunks(b: Bytes, mut pending: OpenBlob, mut blobs: Map[Bytes, Bytes]) -> Result[(), Fault] {
+    let mut at = 0u64
+    while at < list.len(b) {
+        let tag = octet(b, mut at)?
+        if tag == 1 && pending.remaining == 0 {
+            pending.digest = fixed(b, mut at, 32)?
+            let kind = octet(b, mut at)?
+            if kind > 1 || option.is_some(map.get(blobs, pending.digest)) {
+                return Error(Corrupt)
+            }
+            pending.remaining = varint(b, mut at)?
+            pending.body = [kind]
+        } else if tag != 2 || pending.remaining == 0 {
+            return Error(Corrupt)
+        }
+        let n = varint(b, mut at)?
+        if n > 65536 || n > pending.remaining || (n == 0 && pending.remaining != 0) {
+            return Error(Corrupt)
+        }
+        let chunk = fixed(b, mut at, n)?
+        list.append(mut pending.body, chunk)
+        pending.remaining -= n
+        if pending.remaining == 0 {
+            let hash = std.sha256.hash(pending.body)
+            for i in 0u64 .. 32 {
+                if hash[i] != pending.digest[i] {
+                    return Error(Corrupt)
+                }
+            }
+            map.insert(mut blobs, clone(pending.digest), clone(pending.body))
+        }
+    }
+    Ok(())
+}
+
+pub fn scan(b: Bytes) -> Result[Index, Fault] {
+    if list.len(b) < 39 {
+        return Error(Short)
+    }
+    let id = list.slice(b, 23, 39)
+    let mut streams: Map[u32, Stream] = map.new()
+    let mut children: Map[(u32, u64), bool] = map.new()
+    let mut locations: List[Block] = []
+    let mut blobs: Map[Bytes, Bytes] = map.new()
+    let mut pending = OpenBlob(digest: [], remaining: 0, body: [])
+    let mut blob_seq = 0u64
+    let mut truncated = false
+    let mut ended = false
+    let mut at = 0u64
+    while at < list.len(b) {
+        let number = list.len(locations)
+        if ended {
+            return Error(Damaged(number))
+        }
+        if list.len(b) - at < 28 {
+            return Error(Short)
+        }
+        let flags = b[at]
+        let stream: u32 = list.word_le(b, at + 4)
+        let sequence: u64 = list.word_le(b, at + 8)
+        let size: u64 = int.widen::[u32, u64](list.word_le(b, at + 16))
+        if !legal(flags, size) || list.slice(b, at + 1, at + 4) != b"HTB" {
+            return Error(Damaged(number))
+        }
+        if size > list.len(b) - at - 28 {
+            return Error(Short)
+        }
+        let end = at + 20 + size
+        if checksum(id, b, at, end) != list.word_le::[u64](b, end) {
+            return Error(Damaged(number))
+        }
+        let payload = list.slice(b, at + 20, end)
+        if number == 0 {
+            if flags != 0 || stream != 0 || sequence != 0 || size < 19 {
+                return Error(Damaged(0))
+            }
+            map.insert(mut streams, 0, Stream(parent: 0, spawn: 0, sequence, flags))
+        } else if stream == BLOB {
+            if sequence != blob_seq || truncated || (flags != 0 && flags != 4) {
+                return Error(Damaged(number))
+            }
+            truncated = flags == 4
+            blob_seq += 1
+            chunks(payload, mut pending, mut blobs)?
+        } else if let Some(row) = option.copied(map.get(streams, stream)) {
+            if row.flags != 0
+                || sequence != row.sequence + 1
+                || (flags != 0 && flags != 2 && flags != 4) {
+                return Error(Damaged(number))
+            }
+            map.insert(
+                mut streams,
+                stream,
+                Stream(parent: row.parent, spawn: row.spawn, sequence, flags),
+            )
+            ended = stream == 0 && flags == 2
+        } else {
+            if sequence != 0 || size < 12 || (flags != 0 && flags != 8 && flags != 16) {
+                return Error(Damaged(number))
+            }
+            let parent: u32 = list.word_le(payload, 0)
+            let spawn: u64 = list.word_le(payload, 4)
+            if parent == stream || option.is_some(map.get(children, (parent, spawn))) {
+                return Error(Damaged(number))
+            }
+            if flags == 8 {
+                let mut pos = 12u64
+                let descriptor = read_field(payload, mut pos)?
+                if list.is_empty(descriptor) || descriptor[0] != 3 || pos != size {
+                    return Error(Damaged(number))
+                }
+            } else if flags == 16 && size != 12 {
+                return Error(Damaged(number))
+            }
+            map.insert(mut children, (parent, spawn), true)
+            map.insert(mut streams, stream, Stream(parent, spawn, sequence, flags))
+        }
+        list.push(mut locations, Block(offset: at, size, stream, sequence, flags))
+        at = end + 8
+    }
+    if ended && pending.remaining != 0 && !truncated {
+        return Error(Corrupt)
+    }
+    let mut complete = ended && !truncated
+    let mut checked: Map[u32, bool] = map.new()
+    for block in locations {
+        if block.sequence != 0 || block.stream == BLOB {
+            continue
+        }
+        let mut next = block.stream
+        let mut chain: List[u32] = []
+        while next != 0 && !option.is_some(map.get(checked, next)) {
+            let Some(row) = option.copied(map.get(streams, next)) else {
+                complete = false
+                break
+            }
+            if row.flags == 0 || row.flags == 4 {
+                complete = false
+            }
+            list.push(mut chain, next)
+            if list.len(chain) > map.len(streams) {
+                return Error(Corrupt)
+            }
+            next = row.parent
+        }
+        for item in chain {
+            map.insert(mut checked, item, true)
+        }
+    }
+    let h = open_header(list.slice(b, 20, 20 + locations[0].size))?
+    Ok(Index(
+        header: take h,
+        blocks: take locations,
+        streams: take streams,
+        blobs: take blobs,
+        complete,
+    ))
+}
+
+fn bytes_order(a: Bytes, b: Bytes) -> Order {
+    list.compare_bytes(a, b)
+}
+
+fn reachable(index: Index, take queue: List[Bytes]) -> Result[List[Bytes], Fault] {
+    let mut visited: Map[Bytes, bool] = map.new()
+    let mut hashes: List[Bytes] = []
+    let mut work = take queue
+    let mut i = 0u64
+    while i < list.len(work) {
+        let hash = clone(work[i])
+        i += 1
+        if option.is_some(map.get(visited, hash)) {
+            continue
+        }
+        let Some(data) = map.get(index.blobs, hash) else {
+            return Error(Corrupt)
+        }
+        map.insert(mut visited, clone(hash), true)
+        list.push(mut hashes, take hash)
+        if data[0] == 1 {
+            let mut at = 1u64
+            let _ = varint(data, mut at)?
+            owners(data, mut at)?
+            value_body(data, mut at, false, mut work)?
+            if at != list.len(data) {
+                return Error(Corrupt)
+            }
+        }
+    }
+    list.sort_stable(mut hashes, bytes_order)
+    Ok(take hashes)
+}
+
+pub fn prune(b: Bytes, unit: u32) -> Result[Bytes, Fault] {
+    let index = scan(b)?
+    if !index.complete {
+        return Error(Incomplete)
+    }
+    let Some(row) = option.copied(map.get(index.streams, unit)) else {
+        return Error(CannotPrune(unit))
+    }
+    if unit == 0 || row.flags == 8 {
+        return Error(CannotPrune(unit))
+    }
+    let mut drop_set: Map[u32, bool] = map.new()
+    map.insert(mut drop_set, unit, true)
+    compact(b, index, drop_set)
+}
+
+pub fn keep_epochs(b: Bytes, count: u64) -> Result[Bytes, Fault] {
+    let index = scan(b)?
+    if !index.complete {
+        return Error(Incomplete)
+    }
+    let mut epochs: List[Bytes] = []
+    for loc in index.blocks {
+        if loc.stream == 0 || loc.stream == BLOB || loc.sequence != 0 {
+            continue
+        }
+        let row = option.unwrap(option.copied(map.get(index.streams, loc.stream)))
+        if row.parent == 0 && row.flags == 2 {
+            let mut key: Bytes = []
+            list.put_word_be(mut key, row.spawn)
+            list.put_word_be(mut key, loc.stream)
+            list.push(mut epochs, take key)
+        }
+    }
+    list.sort_stable(mut epochs, bytes_order)
+    let mut drop_set: Map[u32, bool] = map.new()
+    if count < list.len(epochs) {
+        for i in 0u64 .. (list.len(epochs) - count) {
+            map.insert(mut drop_set, list.word_be::[u32](epochs[i], 8), true)
+        }
+    }
+    compact(b, index, drop_set)
+}
+
+fn compact(b: Bytes, index: Index, drop_set: Map[u32, bool]) -> Result[Bytes, Fault] {
+    let mut out: Bytes = []
+    let mut refs: List[Bytes] = []
+    for loc in index.blocks {
+        if loc.stream == BLOB {
+            continue
+        }
+        let mut next = loc.stream
+        while next != 0 && !option.is_some(map.get(drop_set, next)) {
+            next = option.unwrap(option.copied(map.get(index.streams, next))).parent
+        }
+        if next == 0 {
+            if loc.sequence == 0 && loc.flags == 0 {
+                let _ = stream_frames(b, index, loc.stream, mut refs)?
+            }
+            if loc.stream == 0 && loc.flags == 2 {
+                let hashes = reachable(index, take refs)?
+                let mut seq = 0u64
+                for hash in hashes {
+                    let Some(data) = map.get(index.blobs, hash) else {
+                        return Error(Corrupt)
+                    }
+                    let rows = blob_payloads(data[0], list.slice(data, 1, list.len(data)))?
+                    for payload in rows {
+                        let row_bytes = block(index.header.id, 0, BLOB, seq, payload)?
+                        list.append(mut out, row_bytes)
+                        seq += 1
+                    }
+                }
+                refs = []
+            }
+            list.append(mut out, list.slice(b, loc.offset, loc.offset + 28 + loc.size))
+        } else if loc.stream == next && loc.sequence == 0 {
+            let tombstone = block(
+                index.header.id,
+                16,
+                next,
+                0,
+                list.slice(b, loc.offset + 20, loc.offset + 32),
+            )?
+            list.append(mut out, tombstone)
+        }
+    }
+    Ok(take out)
+}

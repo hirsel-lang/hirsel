@@ -1,0 +1,484 @@
+struct Binding { kind: u64, handle: u64, fd: u64, readonly: u64, secret: u64, length: u64, inode: u64, device: u64, policy: u64, holders: u64 }
+struct Environment { next: u64, name: u64, size: u64, borrowed: u64, value: u64, length: u64, capacity: u64 }
+pub const hirsel_core_os_compiler_table: Inline[u64,2] = [hirsel_core_compiler_verify_image, hirsel_core_publication_receive]
+const recipe_domain: Inline[u64,4] = [0x722e6c6573726968, 0x722d657361656c65, 0x31762e6570696365, 0x37]
+const designation: u64 = 65536
+
+@private_kernel
+fn new_handle() -> u64 noalloc {
+    let handle = rt.atomic_fetch_add64(rt.global(designation), 1, Relaxed)
+    if handle >= 0x4000000000000000 { stop_process(102) }
+    handle
+}
+
+@private_kernel
+fn acquire_tape(state: u64) noalloc {
+    while rt.atomic_cas64(state + rt.offset_of(TapeRun, lock), 0, 1, Acquire) != 0 { let paused = core_pause() }
+}
+
+@private_kernel
+fn release_tape(state: u64) noalloc {
+    rt.atomic_store64(state + rt.offset_of(TapeRun, lock), 0, Release)
+}
+
+@private_kernel
+fn core_state(ctx: u64) -> u64 noalloc {
+    let table = core_provider(ctx)
+    if table == 0 { 0 }
+    else if rt.load64(table + 16) == rt.ptr(worker_provider) { rt.load64(rt.load64(table)) }
+    else if rt.load64(table + 16) == rt.ptr(tape_issue) { rt.load64(table) } else { 0 }
+}
+
+@private_kernel
+fn bound(state: u64, handle: u64, kind: u64) -> u64 noalloc {
+    let mut row = 0
+    if state != 0 && handle != 0 {
+        let t = rt.borrow(TapeRun, state)
+        let mut i = 0
+        while row == 0 && i < rt.load64(t.input + 64) {
+            let at = t.bindings + i * bytes[Binding]
+            let b = rt.borrow(Binding, at)
+            if b.kind == kind && b.handle == handle { row = at }
+            i = i + 1
+        }
+    }
+    if state != 0 && kind == 11 && row == 0 && handle != 0 {
+        let t = rt.borrow(TapeRun, state)
+        let mut p = t.derived
+        while p != 0 && rt.load64(p + 16) != handle { p = rt.load64(p) }
+        if p != 0 { row = p + 8 }
+    }
+    row
+}
+
+@private_kernel
+fn readonly_prefix(p: u64, n: u64) -> u64 noalloc {
+    if n > 4 && rt.load32(p) == 0x3a6f7200 { 4 } else { 0 }
+}
+
+@private_kernel
+fn dir_slot(slot: u64) -> bool noalloc {
+    let p = rt.load64(slot)
+    let n = rt.load64(slot + 8)
+    let mut ok = valid_span(p, n)
+    if ok {
+        let skip = readonly_prefix(p, n)
+        ok = core_text(p + skip, n - skip)
+    }
+    ok
+}
+
+@private_kernel
+fn secret_slot(slot: u64) -> bool noalloc {
+    let src = rt.load64(slot + 16)
+    let n = rt.load64(slot + 24)
+    let uses = rt.load64(slot + 32)
+    let len = rt.load64(slot + 40)
+    core_text(rt.load64(slot), rt.load64(slot + 8)) && n > 5 && core_text(src, n) &&
+        rt.load32(src) == 0x656c6966 && rt.load8(src + 4) == 58 && core_text(uses, len) &&
+        secret_policy(uses, len) != 0
+}
+
+@private_kernel
+fn grant_names(os: u64, names: u64) -> bool noalloc {
+    let count = rt.load64(os + 64)
+    let mut ok = names == 0 || valid_span(names, count * 16)
+    let mut i = 0
+    while ok && i < count && rt.load64(os + 136) != 0 {
+        let req = rt.load64(os + 56) + i * 16
+        if rt.load8(req) == 11 {
+            let index = rt.load64(req + 8)
+            let row = rt.load64(os + 128) + 48 * index
+            let n = rt.load64(row + 8)
+            if names != 0 {
+                let name = names + i * 16
+                ok = rt.load64(name + 8) == n && valid_span(rt.load64(name), n) && equal(rt.load64(name), rt.load64(row), n)
+            }
+            let mut j = 0
+            while ok && j < index {
+                let prior = rt.load64(os + 128) + 48 * j
+                ok = rt.load64(prior + 8) != n || !equal(rt.load64(prior), rt.load64(row), n)
+                j = j + 1
+            }
+        }
+        i = i + 1
+    }
+    ok
+}
+
+@private_kernel
+fn copy_name(dst: u64, p: u64, n: u64) noalloc {
+    rt.copy(dst, p, n)
+    rt.store8(dst + n, 0)
+}
+
+@private_kernel
+fn bind_secret(state: u64, row: u64, slot: u64) -> bool noalloc {
+    let t = rt.borrow_mut(TapeRun, state)
+    let b = rt.borrow_mut(Binding, row)
+    let name = rt.stack_alloc(4096, 8)
+    copy_name(name, rt.load64(slot + 16) + 5, rt.load64(slot + 24) - 5)
+    let fd = secret_open(name)
+    let mut ok = rt.sys_errno(fd) == 0
+    if ok {
+        let p = rt.stack_alloc(bytes[FileInfo], 8)
+        let meta = rt.borrow(FileInfo, p)
+        ok = file_info(fd, p) == 0 && (meta.mode & 0xf03f) == 0x8000 && meta.length > 0 && meta.length <= 1048576
+        if ok {
+            b.inode = meta.inode
+            b.device = meta.device
+            b.length = meta.length
+            b.policy = secret_policy(rt.load64(slot + 32), rt.load64(slot + 40))
+            b.holders = 1
+            let charge = (b.length + 39) & (0 - 8)
+            ok = charge <= rt.load64(t.input) - t.charge
+            if ok {
+                t.charge = t.charge + charge
+                b.secret = core_pages(b.length + 1)
+                ok = b.secret != 0 && transfer_bytes(fd, b.secret, b.length, false) && hirsel_core_host_read(fd, b.secret + b.length, 1) == 0
+            }
+        }
+        if hirsel_core_host_close(fd) != 0 { ok = false }
+    }
+    ok
+}
+
+@private_kernel
+fn env_key(p: u64, n: u64) -> bool noalloc {
+    let mut ok = core_text(p, n) && core_utf8(p, n)
+    let mut i = 0
+    while ok && i < n {
+        let x = rt.load8(p + i)
+        ok = x != 61 && x != 44 && x != 42
+        i = i + 1
+    }
+    ok && !(n >= 3 && rt.load16(p) == 0x444c && rt.load8(p + 2) == 95) &&
+        !(n >= 5 && rt.load32(p) == 0x444c5944 && rt.load8(p + 4) == 95) &&
+        !(n >= 7 && rt.load8(p + 6) == 95 && ((rt.load32(p) == 0x53524948 && rt.load16(p + 4) == 0x4c45) ||
+            (rt.load32(p) == 0x5453494c && rt.load16(p + 4) == 0x4e45)))
+}
+
+@private_kernel
+fn bind_environment(state: u64) -> bool noalloc {
+    let t = rt.borrow_mut(TapeRun, state)
+    let p = rt.load64(t.input + 152)
+    let n = rt.load64(t.input + 160)
+    let key = rt.stack_alloc(4096, 8)
+    let mut ok = n > 0 && n <= 1048576 && valid_span(p, n)
+    let mut start = 0
+    while ok && start <= n {
+        let mut i = start
+        while i < n && rt.load8(p + i) != 44 { i = i + 1 }
+        let size = i - start
+        ok = env_key(p + start, size)
+        let mut link = state + rt.offset_of(TapeRun, environment)
+        let mut before = false
+        while ok && rt.load64(link) != 0 && !before {
+            let prev = rt.borrow(Environment, rt.load64(link))
+            let order = hirsel_core_compare_bytes(p + start, size, prev.name, prev.size)
+            ok = order != 0i8
+            before = order < 0i8
+            if !before { link = rt.load64(link) }
+        }
+        if ok {
+            copy_name(key, p + start, size)
+            let value = c.getenv(key)
+            let mut len = 0
+            let room = rt.load64(t.input) - t.charge
+            while value != 0 && len < room && rt.load8(value + len) != 0 { len = len + 1 }
+            let cost = bytes[Environment] + size + len
+            let at = if cost <= room { core_pages(cost) } else { 0 }
+            ok = at != 0
+            if ok {
+                t.charge = t.charge + cost
+                let item = rt.borrow_mut(Environment, at)
+                item.next = rt.load64(link)
+                item.name = at + bytes[Environment]
+                item.size = size
+                rt.copy(item.name, key, size)
+                if value != 0 {
+                    item.value = item.name + size
+                    item.length = len
+                    rt.copy(item.value, value, len)
+                }
+                rt.store64(link, at)
+            }
+        }
+        start = i + 1
+    }
+    ok
+}
+
+@private_kernel
+fn bind_live(state: u64, row: u64, index: u64) -> bool noalloc {
+    let t = rt.borrow(TapeRun, state)
+    let b = rt.borrow_mut(Binding, row)
+    let os = t.input
+    let mut ok = true
+    if b.kind == 0 {
+        let slot = rt.load64(os + 24) + 16 * index
+        let p = rt.load64(slot)
+        let len = rt.load64(slot + 8)
+        let skip = readonly_prefix(p, len)
+        let name = rt.stack_alloc(4096, 8)
+        copy_name(name, p + skip, len - skip)
+        let fd = core_dir(name)
+        ok = rt.sys_errno(fd) == 0
+        if ok {
+            b.fd = fd + 1
+            b.readonly = skip
+        }
+    } else if b.kind == 1 { ok = bind_roots(state) }
+    else if b.kind == 7 { ok = bind_environment(state) }
+    else if b.kind == 11 { ok = bind_secret(state, row, rt.load64(os + 128) + 48 * index) }
+    else if b.kind == 15 {
+        let ops = rt.load64(os + 232)
+        ok = valid_span(ops, 72) && rt.load64(ops) == rt.global(hirsel_core_os_compiler_table) &&
+            nonzero_pin(ops + 8) && nonzero_pin(ops + 40)
+        b.policy = ops
+    }
+    ok
+}
+
+@private_kernel
+fn erase_secret(row: u64) noalloc {
+    let b = rt.borrow_mut(Binding, row)
+    if b.secret != 0 {
+        rt.wipe(b.secret, b.length + 1)
+        b.handle = 0
+    }
+}
+
+@private_kernel
+fn drop_bindings(state: u64) noalloc {
+    let t = rt.borrow(TapeRun, state)
+    let mut i = 0
+    while i < rt.load64(t.input + 64) {
+        let row = t.bindings + i * bytes[Binding]
+        let b = rt.borrow(Binding, row)
+        if b.fd != 0 { let closed = hirsel_core_host_close(b.fd - 1) }
+        erase_secret(row)
+        release(b.secret, b.length + 1)
+        i = i + 1
+    }
+    let mut p = t.derived
+    while p != 0 {
+        let next = rt.load64(p)
+        erase_secret(p + 8)
+        release(p, bytes[Binding] + 41)
+        p = next
+    }
+    p = t.environment
+    while p != 0 {
+        let item = rt.borrow(Environment, p)
+        let next = item.next
+        let size = bytes[Environment] + item.size + item.length
+        rt.wipe(p, size)
+        release(p, size)
+        p = next
+    }
+    p = t.files
+    while p != 0 {
+        let next = rt.load64(p)
+        if rt.load64(p + 16) != 0 { let closed = hirsel_core_host_close(rt.load64(p + 16) - 1) }
+        release(p, 24)
+        p = next
+    }
+}
+
+@private_kernel
+fn env_lookup(ctx: u64, handle: u64, key: u64, index: u64, count: bool) -> Outcome noalloc {
+    let state = core_state(ctx)
+    let mut result = denied()
+    if bound(state, handle, 7) != 0 {
+        let t = rt.borrow(TapeRun, state)
+        let mut p = t.environment
+        let mut n = 0
+        result = if key == 0 { success(0, 0) } else { Outcome(value: 0, error: 1, written: 0, status: 0u8, kind: 0u8) }
+        while p != 0 {
+            let item = rt.borrow(Environment, p)
+            if key != 0 && item.size == rt.load64(key + 8) && valid_span(rt.load64(key), item.size) && equal(item.name, rt.load64(key), item.size) {
+                if item.value == 0 { result = success(0, 0) }
+                else if core_utf8(item.value, item.length) { result = success(p + rt.offset_of(Environment, value), 0) }
+                else { result = denied() }
+            }
+            if item.value != 0 {
+                if key == 0 && index == n { result = success(p + rt.offset_of(Environment, name), 0) }
+                n = n + 1
+            }
+            p = item.next
+        }
+        if count { result = success(n, 0) }
+    }
+    result
+}
+
+@private_kernel
+pub fn hirsel_core_env_get(ctx: u64, handle: u64, name: u64, site: u64) -> Outcome noalloc {
+    if name == 0 { denied() } else { env_lookup(ctx, handle, name, 0, false) }
+}
+
+@private_kernel
+pub fn hirsel_core_env_len(ctx: u64, handle: u64, site: u64) -> Outcome noalloc {
+    env_lookup(ctx, handle, 0, 0, true)
+}
+
+@private_kernel
+pub fn hirsel_core_env_name(ctx: u64, handle: u64, index: u64, site: u64) -> Outcome noalloc {
+    env_lookup(ctx, handle, 0, index, false)
+}
+
+@private_kernel
+pub fn hirsel_core_secret_share(ctx: u64, handle: u64) -> u64 noalloc {
+    let state = core_state(ctx)
+    let mut result = 0
+    if state != 0 {
+        acquire_tape(state)
+        let row = bound(state, handle, 11)
+        if row != 0 {
+            let b = rt.borrow_mut(Binding, row)
+            if b.holders != 0xffffffffffffffff {
+                b.holders = b.holders + 1
+                result = handle
+            }
+        }
+        release_tape(state)
+    }
+    result
+}
+
+@private_kernel
+pub fn hirsel_core_secret_drop(ctx: u64, handle: u64) noalloc {
+    let state = core_state(ctx)
+    if state != 0 {
+        acquire_tape(state)
+        let row = bound(state, handle, 11)
+        if row != 0 {
+            let b = rt.borrow_mut(Binding, row)
+            b.holders = b.holders - 1
+            if b.holders == 0 { erase_secret(row) }
+        }
+        release_tape(state)
+    }
+}
+
+@private_kernel
+fn wrap_bound(state: u64, kek: u64, secret: u64, out: u64) -> Outcome noalloc {
+    let mut result = Outcome(value: 0, error: 1, written: 0, status: 0u8, kind: 0u8)
+    acquire_tape(state)
+    let a = bound(state, kek, 11)
+    let b = bound(state, secret, 11)
+    if a != 0 && b != 0 && out != 0 && rt.load64(out + 8) <= rt.load64(out + 16) &&
+        valid_span(rt.load64(out), rt.load64(out + 16)) {
+        result = seal_secret(a, b, out)
+    }
+    release_tape(state)
+    result
+}
+
+@private_kernel
+fn nonzero_pin(pin: u64) -> bool noalloc {
+    (rt.load64(pin) | rt.load64(pin + 8) | rt.load64(pin + 16) | rt.load64(pin + 24)) != 0
+}
+
+@private_kernel
+pub fn __hirsel_compiler_bound_to_v1(ctx: u64, compiler: u64, input: u64, installed: u64) -> bool noalloc {
+    let state = core_state(ctx)
+    let row = bound(state, compiler, 15)
+    row != 0 && bound(state, input, 6) != 0 && rt.load64(state) == 0 &&
+        rt.load64(row + rt.offset_of(Binding, policy)) == installed && installed != 0
+}
+
+@private_kernel
+pub fn hirsel_core_publication_receive(ctx: u64, installed: u64, owner: u64, checker: u64, request: u64, recipe: u64, site: u64) -> Outcome noalloc {
+    if !valid_span(request, 112) || !__hirsel_compiler_bound_to_v1(ctx, rt.load64(request), rt.load64(request + 8), installed) || !valid_span(installed, 144) ||
+        !valid_span(owner, 32) || !valid_span(checker, 32) || rt.load64(installed + 136) == 0 ||
+        !nonzero_pin(installed + 72) || !nonzero_pin(installed + 104) ||
+        !equal(owner, installed + 72, 32) || !equal(checker, installed + 104, 32) { denied() }
+    else if hirsel_core_check_cancel(ctx, site) != 0u8 { cancelled() }
+    else if rt.load8(request + 16) != 3 || !buffer_valid(recipe) { denied() }
+    else {
+        let p = rt.load64(recipe)
+        let n = rt.load64(recipe + 8)
+        let mut result = denied()
+        let t = rt.borrow(TapeRun, core_state(ctx))
+        if n >= 13 && n <= rt.load64(request + 56) && n + 41 <= rt.load64(t.input) - t.charge &&
+            rt.load64(p) == 0x5049434552524948 && rt.load32(p + 8) == 0x0e001100 && rt.load8(p + 12) == 0 {
+            let frame = core_pages(n + 41)
+            if frame != 0 {
+                rt.store64(frame, 25)
+                rt.copy(frame + 8, rt.global(recipe_domain), 25)
+                rt.store64(frame + 33, n)
+                rt.copy(frame + 41, p, n)
+                let digest = rt.stack_alloc(32, 8)
+                hash_parts(0, frame, n + 41, digest)
+                if equal(request + 17, digest, 32) { result = success(1, 0) }
+                release(frame, n + 41)
+            }
+        }
+        result
+    }
+}
+
+@private_kernel
+pub fn hirsel_core_compiler_verify_image(ctx: u64, compiler: u64, guest: bool, image: u64) -> Outcome noalloc {
+    let state = core_state(ctx)
+    let row = bound(state, compiler, 15)
+    let mut result = denied()
+    if row != 0 && buffer_valid(image) && rt.load64(image + 8) != 0 {
+        let ops = rt.load64(row + rt.offset_of(Binding, policy))
+        let digest = rt.stack_alloc(32, 8)
+        hash_parts(0, rt.load64(image), rt.load64(image + 8), digest)
+        if equal(digest, ops + (if guest { 40 } else { 8 }), 32) { result = success(1, 0) }
+    }
+    result
+}
+
+@private_kernel
+fn hash_parts(prefix: u64, data: u64, len: u64, out: u64) noalloc {
+    let h = rt.stack_alloc(32, 8)
+    let mut i = 0
+    while i < 8 {
+        rt.store32(h + 4 * i, rt.load64(rt.global(sha_start) + 8 * i))
+        i = i + 1
+    }
+    if prefix != 0 { hirsel_core_sha256_blocks(h, prefix, 1) }
+    hirsel_core_sha256_blocks(h, data, len >> 6)
+    let tail = rt.stack_alloc(128, 8)
+    let n = len & 63
+    let size = if n < 56 { 64 } else { 128 }
+    let bytes_total = if prefix == 0 { len } else { len + 64 }
+    rt.zero(tail, 128)
+    if n > 0 { rt.copy(tail, data + len - n, n) }
+    rt.store8(tail + n, 128)
+    rt.store32(tail + size - 8, swap(bytes_total >> 29))
+    rt.store32(tail + size - 4, swap((bytes_total << 3) & 0xffffffff))
+    hirsel_core_sha256_blocks(h, tail, size >> 6)
+    i = 0
+    while i < 8 {
+        rt.store32(out + 4 * i, swap(rt.load32(h + 4 * i)))
+        i = i + 1
+    }
+    rt.wipe(h, 32)
+    rt.wipe(tail, 128)
+}
+
+@private_kernel
+pub fn hirsel_core_secret_hmac_sha256(ctx: u64, handle: u64, input: u64, out: u64, site: u64) -> Outcome noalloc {
+    let state = core_state(ctx)
+    let mut result = denied()
+    if state != 0 && input != 0 && valid_span(out, 32) && rt.load64(input + 8) <= 0x1fffffffffffffbf &&
+        valid_span(rt.load64(input), rt.load64(input + 8)) {
+        acquire_tape(state)
+        let row = bound(state, handle, 11)
+        if row != 0 {
+            let b = rt.borrow(Binding, row)
+            if (b.policy & 2) != 0 {
+                mac256(b.secret, b.length, rt.load64(input), rt.load64(input + 8), out)
+                result = success(0, 0)
+            }
+        }
+        release_tape(state)
+    }
+    result
+}

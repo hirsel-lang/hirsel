@@ -1,0 +1,142 @@
+struct StatOutcome { outcome: Outcome, inode: u64 }
+
+@private_kernel
+fn io_error(rc: u64) -> Outcome noalloc {
+    Outcome(value: 0, error: (rt.sys_errno(rc) << 32) | 5, written: 0, status: 0u8, kind: 0u8)
+}
+
+@private_kernel
+fn safe_leaf(p: u64, n: u64) -> bool noalloc {
+    let mut ok = core_text(p, n)
+    let mut start = 0
+    while ok && start <= n {
+        let mut i = start
+        while i < n && rt.load8(p + i) != 47 { i = i + 1 }
+        ok = i != start && !(i - start == 1 && rt.load8(p + start) == 46) && !(i - start == 2 && rt.load16(p + start) == 0x2e2e)
+        start = i + 1
+    }
+    ok
+}
+
+@private_kernel
+fn protected_leaf(state: u64, info: u64) -> bool noalloc {
+    let t = rt.borrow(TapeRun, state)
+    let meta = rt.borrow(FileInfo, info)
+    let mut found = false
+    let mut i = 0
+    while !found && i < rt.load64(t.input + 64) {
+        let b = rt.borrow(Binding, t.bindings + i * bytes[Binding])
+        found = b.kind == 11 && b.inode == meta.inode && b.device == meta.device
+        i = i + 1
+    }
+    found
+}
+
+@private_kernel
+fn stat_result(p: u64, inode: u64) -> Outcome noalloc {
+    let meta = rt.borrow(FileInfo, p)
+    let kind = meta.mode & 0xf000
+    rt.store64(inode, meta.inode)
+    Outcome(value: meta.length, error: 0, written: meta.modified, status: 0u8,
+        kind: if kind == 0x8000 { 0u8 } else if kind == 0x4000 { 1u8 } else if kind == 0xa000 { 2u8 } else { 3u8 })
+}
+
+@private_kernel
+fn file_operation(state: u64, op: u8, handle: u64, operand: u64, mode: u64, inode: u64) -> Outcome noalloc {
+    let t = rt.borrow_mut(TapeRun, state)
+    let meta = rt.stack_alloc(bytes[FileInfo], 8)
+    let mut result = denied()
+    if op == 0u8 || op == 46u8 {
+        let row = bound(state, handle, 0)
+        if row != 0 && operand != 0 && mode <= 4 && safe_leaf(rt.load64(operand), rt.load64(operand + 8)) {
+            let dir = rt.borrow(Binding, row)
+            if dir.fd != 0 && (mode == 0 || dir.readonly == 0) {
+                let name = rt.stack_alloc(4096, 8)
+                copy_name(name, rt.load64(operand), rt.load64(operand + 8))
+                let how = rt.stack_alloc(32, 8)
+                let flags = leaf_flags(if op == 46u8 { 5 } else { mode })
+                let fd = hirsel_core_host_beneath(dir.fd - 1, name, flags, if mode == 0 || op == 46u8 { 0 } else { 384 }, 0, how)
+                if rt.sys_errno(fd) != 0 { result = io_error(fd) } else {
+                    let info = rt.borrow(FileInfo, meta)
+                    let mut rc = file_info(fd, meta)
+                    let mut keep = false
+                    if rc == 0 && protected_leaf(state, meta) { rc = 0 - 13 }
+                    if rc == 0 && op == 46u8 { result = stat_result(meta, inode) }
+                    else if rc == 0 && (info.mode & 0xf000) == 0x8000 {
+                        let p = core_pages(24)
+                        if p == 0 { rc = 0 - 12 }
+                        if rc == 0 && mode == 1 { rc = core_resize(fd, 0) }
+                        if rc == 0 {
+                            let token = new_handle()
+                            rt.store64(p, t.files)
+                            rt.store64(p + 8, token)
+                            rt.store64(p + 16, fd + 1)
+                            t.files = p
+                            result = success(token, 0)
+                            keep = true
+                        } else { release(p, 24) }
+                    }
+                    if !keep { let closed = hirsel_core_host_close(fd) }
+                    if rc != 0 { result = io_error(rc) }
+                }
+            }
+        }
+    } else {
+        let mut link = state + rt.offset_of(TapeRun, files)
+        while rt.load64(link) != 0 && rt.load64(rt.load64(link) + 8) != handle { link = rt.load64(link) }
+        let p = rt.load64(link)
+        if p != 0 && mode == 0 {
+            let fd = rt.load64(p + 16) - 1
+            if op == 3u8 {
+                rt.store64(link, rt.load64(p))
+                release(p, 24)
+                let rc = hirsel_core_host_close(fd)
+                result = if rc == 0 { success(0, 0) } else { io_error(rc) }
+            } else if op == 47u8 {
+                let rc = file_info(fd, meta)
+                result = if rc == 0 { stat_result(meta, inode) } else { io_error(rc) }
+            } else if operand != 0 {
+                let data = rt.load64(operand)
+                let n = rt.load64(operand + 8)
+                let cap = rt.load64(operand + 16)
+                if op == 1u8 && n <= cap && valid_span(data, cap) {
+                    let got = hirsel_core_host_read(fd, data + n, cap - n)
+                    if got <= cap - n {
+                        rt.store64(operand + 8, n + got)
+                        result = success(got, 0)
+                    } else { result = io_error(got) }
+                } else if op == 2u8 && valid_span(data, n) && (cap == 0 || n <= cap) {
+                    let sent = hirsel_core_host_write(fd, data, n)
+                    result = if sent <= n { success(sent, sent) } else { io_error(sent) }
+                }
+            }
+        }
+    }
+    result
+}
+
+@private_kernel
+pub fn hirsel_core_host_stat(ctx: u64, op: u8, handle: u64, operand: u64, mode: u8, site: u64) -> StatOutcome noalloc {
+    let state = core_state(ctx)
+    let inode = rt.stack_alloc(8, 8)
+    rt.store64(inode, 0)
+    let mut result = denied()
+    if state != 0 && rt.load64(state) == 0 && (op == 46u8 || op == 47u8) && mode == 0u8 {
+        acquire_tape(state)
+        result = file_operation(state, op, handle, operand, 0, inode)
+        release_tape(state)
+    }
+    StatOutcome(outcome: result, inode: rt.load64(inode))
+}
+
+@private_kernel
+pub fn hirsel_core_host_op(ctx: u64, op: u8, handle: u64, operand: u64, mode: u8, site: u64) -> Outcome noalloc {
+    let state = core_state(ctx)
+    let mut result = denied()
+    if state != 0 && rt.load64(state) == 0 && op <= 3u8 {
+        acquire_tape(state)
+        result = file_operation(state, op, handle, operand, rt.u64(mode), 0)
+        release_tape(state)
+    }
+    result
+}

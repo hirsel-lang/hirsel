@@ -1,0 +1,274 @@
+pub type Fault: plain + key =
+    Truncated
+    | Magic
+    | Version(u32)
+    | Digest
+    | Slot
+    | Rejected
+    | Component
+    | HostMemory
+    | Stopped
+    | Admission(u64, u64)
+    | Empty
+    | Root
+    | Align(u64)
+    | Address(u64)
+    | Orphan(u64)
+    | Parent(u64)
+    | Offset(u64)
+    | Overlap(u64)
+
+pub type Witness {
+    size: u64,
+    align: u64,
+    plan: Bytes,
+    ops: Bytes,
+}
+
+fn aligned(n: u64) -> bool {
+    n != 0 && (n & (n - 1)) == 0
+}
+
+pub fn open(data: Bytes, linked: Inline[u8, 32]) -> Result[Witness, Fault] {
+    if list.len(data) < 8 {
+        return Error(Truncated)
+    }
+    if list.slice(data, 0, 4) != [72, 68, 87, 1] {
+        return Error(Magic)
+    }
+    let version: u32 = list.word_le(data, 4)
+    if version != 1 {
+        return Error(Version(version))
+    }
+    if list.len(data) < 64 {
+        return Error(Truncated)
+    }
+    let size: u64 = list.word_le(data, 40)
+    let align: u64 = list.word_le(data, 48)
+    if size == 0 || !aligned(align) {
+        return Error(Slot)
+    }
+    let n: u64 = list.word_le(data, 56)
+    if n > list.len(data) - 64 {
+        return Error(Truncated)
+    }
+    let split = 64 + n
+    for i in 0u64 .. 32 {
+        let expected = if split == list.len(data) {
+            0u8
+        } else {
+            linked[i]
+        }
+        if data[8 + i] != expected {
+            return Error(Digest)
+        }
+    }
+    Ok(Witness(
+        size,
+        align,
+        plan: clone(list.slice(data, 64, split)),
+        ops: clone(list.slice(data, split, list.len(data))),
+    ))
+}
+
+pub type Block: key {
+    align: u64,
+    address: u64,
+    parent: Option[(u64, u64)],
+    charge: u64,
+    data: Bytes,
+}
+
+pub fn check(w: Witness, blocks: List[Block]) -> Result[(), Fault] {
+    if list.is_empty(blocks) {
+        return Error(Empty)
+    }
+    if option.is_some(blocks[0].parent)
+        || w.size != list.len(blocks[0].data)
+        || w.align != blocks[0].align {
+        return Error(Root)
+    }
+    let mut used: Map[(u64, u64), bool] = map.new()
+    for i in 0u64 .. list.len(blocks) {
+        let b = blocks[i]
+        if !aligned(b.align) {
+            return Error(Align(i))
+        }
+        if b.address != 0 {
+            return Error(Address(i))
+        }
+        if i == 0 {
+            continue
+        }
+        let Some((parent, offset)) = b.parent else {
+            return Error(Orphan(i))
+        }
+        if parent >= i {
+            return Error(Parent(i))
+        }
+        let n = list.len(blocks[parent].data)
+        if offset > n || n - offset < 8 {
+            return Error(Offset(i))
+        }
+        for at in offset .. offset + 8 {
+            if option.is_some(map.get(used, (parent, at))) {
+                return Error(Overlap(i))
+            }
+            map.insert(mut used, (parent, at), true)
+        }
+    }
+    Ok(())
+}
+
+pub type Limits: plain {
+    input: u64,
+    decoded: u64,
+    validation: u64,
+}
+
+pub opaque type Journal {
+    room: u64,
+    scratch: u64,
+    workspace: u64,
+    copies: u64,
+    allocations: Map[u64, u64],
+    blocks: List[Block],
+    refusal: Option[Fault],
+}
+
+fn poison(mut j: Journal, fault: Fault) -> bool {
+    if option.is_none(j.refusal) {
+        j.refusal = Some(fault)
+    }
+    false
+}
+
+pub fn admit(mut j: Journal, n: u64) -> bool {
+    if option.is_some(j.refusal) {
+        return false
+    }
+    let room = j.room - j.scratch
+    if n > room {
+        return poison(mut j, Admission(n, room))
+    }
+    j.scratch += n
+    true
+}
+
+pub fn alloc(mut j: Journal, id: u64, size: u64) -> bool {
+    if option.is_some(j.refusal) {
+        return false
+    }
+    if option.is_some(map.get(j.allocations, id)) {
+        return poison(mut j, Component)
+    }
+    if size > j.workspace {
+        return poison(mut j, HostMemory)
+    }
+    j.workspace -= size
+    map.insert(mut j.allocations, id, size)
+    true
+}
+
+pub fn free(mut j: Journal, id: u64, size: u64) -> bool {
+    if map.remove(mut j.allocations, id) != Some(size) {
+        return poison(mut j, Component)
+    }
+    j.workspace += size
+    true
+}
+
+pub fn block(mut j: Journal, take b: Block) -> bool {
+    if option.is_some(j.refusal) {
+        return false
+    }
+    if list.len(b.data) > j.copies {
+        return poison(mut j, HostMemory)
+    }
+    j.copies -= list.len(b.data)
+    list.push(mut j.blocks, take b)
+    true
+}
+
+pub type Product: plain {
+    steps: u64,
+    status: Result[(), Fault],
+}
+
+fn spend(mut remaining: u64, amount: u64) -> Result[(), Fault] {
+    if amount > remaining {
+        remaining = 0
+        return Error(Stopped)
+    }
+    remaining -= amount
+    Ok(())
+}
+
+pub fn decode(
+    mut ledger: kernel.funding.Ledger,
+    payer: kernel.funding.Payer,
+    mut remaining: u64,
+    envelope: Bytes,
+    linked: Inline[u8, 32],
+    input: Bytes,
+    limits: Limits,
+    component: scoped fn(Witness, Bytes, mut Journal) -> Product,
+) -> Result[List[Block], Fault] {
+    let w = open(envelope, linked)?
+    let source = if list.len(input) > limits.input {
+        0u64
+    } else {
+        list.len(input)
+    }
+    let work = int.saturating_add((list.len(w.plan) + 31) / 32 + 1, source)
+    spend(mut remaining, work)?
+    let workspace = int.saturating_add(
+        int.saturating_add(limits.input, limits.decoded),
+        int.saturating_add(limits.validation, 1048576),
+    )
+    let mut j = Journal(
+        room: kernel.funding.room(ledger, payer),
+        scratch: 0,
+        workspace,
+        copies: workspace,
+        allocations: map.new(),
+        blocks: [],
+        refusal: None,
+    )
+    let product = component(w, input, mut j)
+    spend(mut remaining, product.steps)?
+    if let Some(fault) = j.refusal {
+        return Error(fault)
+    }
+    product.status?
+    check(w, j.blocks)?
+    let mut charge = 0u64
+    for i in 1u64 .. list.len(j.blocks) {
+        let n = j.blocks[i].charge
+        let available = j.room - j.scratch - charge
+        if n > available {
+            return Error(Admission(n, available))
+        }
+        charge += n
+        let (parent, at) = option.unwrap(j.blocks[i].parent)
+        j.blocks[i].address = i
+        list.set_word_le(mut j.blocks[parent].data, at, i)
+    }
+    if let Error(c) = kernel.funding.charge(mut ledger, payer, charge) {
+        return Error(Admission(c.requested, c.available))
+    }
+    Ok(replace(mut j.blocks, []))
+}
+
+pub fn settings(
+    envelope: Bytes,
+    linked: Inline[u8, 32],
+    input: Bytes,
+    limits: Limits,
+    component: scoped fn(Witness, Bytes, mut Journal) -> Product,
+) -> Result[List[Block], Fault] {
+    let mut host = kernel.funding.new(0, 0xffffffffffffffff)
+    let payer = kernel.funding.root(host)
+    let mut budget = 0xffffffffffffffffu64
+    decode(mut host, payer, mut budget, envelope, linked, input, limits, component)
+}
