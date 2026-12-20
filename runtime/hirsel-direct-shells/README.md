@@ -27,8 +27,9 @@ shells=runtime/hirsel-direct-shells
 
 The TLS test connects a Hirsel client and server in separate processes for
 X25519 and X25519MLKEM768. It then tests both roles against the external
-[interop oracle](tests/peer/main.c). Only this oracle needs OpenSSL 3
-development files. It shares the runtime's ML-KEM implementation.
+[interop oracle](tests/peer/main.c). It shares the runtime's ML-KEM implementation.
+The dispatch test also runs a [client-certificate oracle](tests/tls_request.c).
+Only these test peers link OpenSSL 3.
 
 From a scratch copy of the checkout, run `tests/stage.sh "$out" "$cli"`
 with a current compiler to bind the Sim shell, then `tests/http.sh "$out"`
@@ -121,6 +122,56 @@ contains those veneers and the four bare Hirsel objects. The cross-link
 checks the complete export list, resolves the scoped HKDF program and
 checks both images for libSystem-only imports. Execution requires macOS.
 
+## TLS on Direct
+
+Call `hirsel_core_host_io(ctx, op, handle, operand, mode, site)`. Op 220
+takes a Net handle. Op 224 ignores the handle. Each operand below is an
+array of u64 words. A star denotes a borrowed Direct buffer descriptor
+(data, length, capacity). Lists of strings or bytes contain descriptor
+pointers. Keys are borrowed Secret designations.
+
+| Op | Mode | Operation | Operand words in order | Outcome.value | Outcome.written |
+|---|---|---|---|---|---|
+| 220 | 0 | connect | socket, name*, trust, roots*, alpn*, until, clock, deadline, profile, receipt-out, peer-out[4] | TLS socket | selection |
+| 220 | 1 | connect_presenting | same 14 words, chain*, key | TLS socket | selection |
+| 224 | 0 | hello | socket, until, clock, deadline | owning Hello | 0 |
+| 224 | 1 | server_name | hello, out* | out* | name bytes |
+| 224 | 2 | alpn_offers | hello, out* | out* | offer count |
+| 224 | 3 | accept | hello, chain*, key, alpn*, until, clock, deadline, profile, receipt-out | TLS socket | selection |
+
+`until` is 0 for Never or 1 for At(clock, deadline). Trust 0 reads
+system PEM roots and ignores roots*. Trust 1 uses only the supplied PEM
+and checks its SHA-256 pin. Selection is the one-based index in the
+caller's ALPN list, or zero for no protocol. Profile 0 leaves the receipt
+zero. Profiles 0x100 (PublicWeb1), 0x101 (BridgeHybrid1) and 0x102
+(BridgeMlKem1024) write `version | group << 16 | cipher << 32 | auth << 48`
+in word 9 on connect or word 8 on accept. Auth is 1 for System, 2 for
+Roots and 3 for the server. Client words 10 through 13 hold the four
+big-endian words of the SHA-256 digest of the leaf DER. Net errors use
+`Outcome.error`, with TLS encoded as `9 | ((failure | detail << 8) << 32)`.
+
+Connect consumes an outbound socket. Hello consumes an accepted TCP
+socket. Both views write borrowed descriptors valid until accept consumes
+the Hello or `hostfile_drop` declines it. Split the successful socket to
+use ordinary plaintext receive and send operations. Only a client with a
+verified name can send secrets. The registry retains the TLS session
+through split and join and wipes it on final drop.
+
+The live implementation speaks TLS 1.3 with AES-GCM, X25519,
+X25519MLKEM768 or ML-KEM-1024. It supports P-256/SHA-256 and Ed25519
+signatures and leaf-first DER chains. Unsupported certificate algorithms
+and unhandled critical extensions fail verification. System roots come
+from `/etc/ssl/certs/ca-certificates.crt` on Linux and `/etc/ssl/cert.pem`
+on Darwin. A presenting client must receive a CertificateRequest.
+On served Net, internal op 6 with nonzero word 5 exposes Present (tag 30).
+Word 5 is the byte count of field 4, a sequence of little-endian u32
+lengths followed by each DER certificate. Neither key material nor the
+key designation crosses the port.
+
+The capability symbols are `hirsel_core_tls_connect_live`,
+`hirsel_core_tls_connect_presenting` and `hirsel_core_tls_server`.
+All modes use the existing host_io slot.
+
 ## SharedReceive on Direct
 
 Call `hirsel_core_host_io(ctx, 221, handle, operand, mode, site)`. Mode 0
@@ -173,7 +224,7 @@ Drain reads and writable wakes through TimedOut before parking for a note.
 
 Direct uses nonblocking live TCP and Unix sockets and asynchronous served
 Net calls. Mode 19 returns Other(EINVAL) on plain and provided streams.
-The current Direct socket registry has no native TLS ciphertext slot.
+SharedReceive refuses live TLS halves before lending the underlying descriptor.
 Linux timestamps require socket options set before lending. Direct uses
 the defaults of 256 queued completions and 64 drained per socket per turn.
 

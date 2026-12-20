@@ -20,7 +20,9 @@ grep -Fq 'runtime.a(runtime.o)' dispatch.map
 echo "RFC 5869, QUIC, ML-KEM-768, TLS, grant refusals and host dispatch passed"
 cp "$here/../../../crates/hirsel-core-rt/testdata/tls/ca.pem" ca.pem
 cp "$here"/../../../core/core/tests/vectors/hse1/hse1-* .
-for probe in grants directory shared udp sign hmac cred hse1 tls_connect; do
+cp -r "$here/../../../crates/hirsel-core-rt/testdata/tls/server" .
+cc -std=c11 -O2 -Wall -Wextra -Werror "$here/tls_request.c" -lssl -lcrypto -o tls_request
+for probe in grants directory shared udp sign hmac cred hse1 tls_connect tls_live; do
     "$cc" -std=c11 -O2 -Wall -Wextra -Werror "$here/$probe.c" runtime.a -pthread -Wl,-z,noexecstack -o "$probe"
     "${runner[@]}" "./$probe"
 done

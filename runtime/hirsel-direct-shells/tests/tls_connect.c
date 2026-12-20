@@ -1,43 +1,13 @@
-#include <assert.h>
-#include <stdint.h>
-#include <stdio.h>
-#include <string.h>
-
-typedef uintptr_t Word;
-typedef uint8_t (*Entry)(Word, Word, Word);
-typedef uint8_t (*Body)(Word, Word *, Word *);
-typedef struct { Word value, error, written; uint8_t status, kind; } Outcome;
-typedef struct { Word size, align, logical, clean; } Value;
-typedef struct { Value input, result; } Layout;
-typedef struct { Word task, available; uint8_t status; } Spawn;
-typedef struct { uint8_t kind; Word causes; uint8_t status; } Join;
-typedef struct { void *data; Word len, cap; } Buffer;
-extern uint8_t hirsel_core_os_run(Word *, Word, Entry);
-extern Word hirsel_core_causes_take(Word);
-extern void hirsel_core_causes_drop(Word);
-extern Outcome hirsel_core_host_io(Word, uint8_t, Word, void *, uint8_t, Word);
-extern Outcome hirsel_core_host_connect(Word, Word, uint8_t, Word, Word, uint16_t, uint8_t, Word, Word, Word);
-extern Outcome hirsel_core_net_split(Word, Word, Word);
-extern void hirsel_core_socket_drop(Word, Word);
-extern Spawn hirsel_core_spawn(Word, Word, Word, Word *, Body, Layout, Word);
-extern Join hirsel_core_join(Word, Word, Word *, Word);
-extern Outcome hirsel_core_provide_net(Word, Word, Word);
-extern Outcome hirsel_core_provide_clock(Word, Word, Word, Word);
-extern Outcome hirsel_core_port_next(Word, Word, Word);
-extern Outcome hirsel_core_call_word(Word, Word, Word, Word);
-extern Outcome hirsel_core_call_payload(Word, Word, Word, Buffer *, Word);
-extern Outcome hirsel_core_port_fill(Word, Word, Word, Buffer *, Word);
-extern Outcome hirsel_core_port_reply(Word, Word, Word, Word, Word, Word, Word, Word, Word, Word, Word);
-
+#include "tls_api.h"
 #define TLS(code) (9 | ((Word)(code) << 32))
-enum Case { PUBLIC, HYBRID, BRIDGE, PRIVATE, PLAIN, MISMATCH, GROUP, CIPHER, AUTH, FLAGS,
+enum Case { PUBLIC, HYBRID, BRIDGE, PRIVATE, PLAIN, PRESENT, MISMATCH, GROUP, CIPHER, AUTH, FLAGS,
             SHORT, FAILED, BAD_INDEX, BAD_NAME, DUPLICATE, BAD_ROOTS, BAD_PIN, BAD_PORT,
-            BAD_HOST, WRONG_NET, NO_TLS, BAD_PROFILE, EXPIRED, END };
+            BAD_HOST, WRONG_NET, NO_TLS, BAD_PROFILE, EXPIRED, SCOPE, EMPTY_CHAIN, END };
 static const Word error[END] = {
     [MISMATCH]=TLS(11), [GROUP]=TLS(11), [CIPHER]=TLS(11), [AUTH]=TLS(11),
     [FLAGS]=TLS(11), [SHORT]=TLS(11), [FAILED]=5, [BAD_INDEX]=5,
     [BAD_NAME]=TLS(1), [DUPLICATE]=TLS(2), [BAD_ROOTS]=TLS(3), [BAD_PIN]=1,
-    [BAD_PORT]=1, [BAD_HOST]=1, [WRONG_NET]=1, [NO_TLS]=1, [BAD_PROFILE]=TLS(11), [EXPIRED]=6
+    [BAD_PORT]=1, [BAD_HOST]=1, [WRONG_NET]=1, [NO_TLS]=1, [BAD_PROFILE]=TLS(11), [EXPIRED]=6, [SCOPE]=1, [EMPTY_CHAIN]=TLS(7)
 };
 static const Word peer[4] = {UINT64_C(0xfedcba9876543210), 2, 3, UINT64_C(0x0123456789abcdef)};
 
@@ -74,7 +44,12 @@ static void field(Word ctx, Word call, Word index, char *want, Word n) {
 }
 
 static void secure(Word ctx, Word port, int i) {
-    Word call = next(ctx, port, 6);
+    Word call = next(ctx, port, i == PRESENT ? 30 : 6);
+    assert(word(ctx, call, 5) == (i == PRESENT ? 14 : 0));
+    if (i == PRESENT) {
+        field(ctx, call, 4, "\x0a\0\0\0\x30\x08\x30\0\x30\0\x03\x02\0\1", 14);
+        assert(!word(ctx, call, 7) && !word(ctx, call, 8));
+    }
     char *name = i == PUBLIC ? "127.0.0.1" : i == HYBRID ? "2001:db8::1" : "alpha.test";
     assert(word(ctx, call, 1) == 77 && word(ctx, call, 2) == strlen(name));
     assert(word(ctx, call, 3) == (i == PUBLIC ? 0 : 12));
@@ -162,10 +137,15 @@ static uint8_t exercise(Word ctx, Word cfg, Word out) {
         scope = narrow(ctx, scope, "*", 443, pin);
         if (i == WRONG_NET) scope = ok(hirsel_core_provide_net(ctx, 128, 0));
         if (i == NO_TLS) scope = ok(hirsel_core_host_io(ctx, 24, net, &(Buffer){0}, 0, 0));
-        Word request[14] = {socket, (Word)&name, trust, trust ? (Word)(i == BAD_ROOTS ? &bad : &roots) : 0,
+        Buffer cert = {"\x30\x08\x30\0\x30\0\x03\x02\0\1",10,0}, *parts[] = {&cert};
+        Buffer chain = {parts, i == EMPTY_CHAIN ? 0 : 1, 0}, material = text("local credential");
+        Buffer policy = text(i == SCOPE ? "mtls_client_id(beta.test)" : "mtls_client_id(alpha.test)");
+        Word key = ok(hirsel_core_secret_seal(ctx, &material, &policy, 0));
+        Word request[16] = {socket, (Word)&name, trust, trust ? (Word)(i == BAD_ROOTS ? &bad : &roots) : 0,
                             (Word)&offers, i != PLAIN, clock, i == EXPIRED ? 10 : 1000, profile(i),
-                            99,99,99,99,99};
-        Outcome r = hirsel_core_host_io(ctx, 220, scope, request, 0, 0);
+                            99,99,99,99,99,(Word)&chain,key};
+        Outcome r = hirsel_core_host_io(ctx, 220, scope, request, i == PRESENT || i >= SCOPE, 0);
+        hirsel_core_secret_drop(ctx, key);
         assert(!r.status && r.error == error[i]);
         if (error[i]) {
             assert(!r.value && !r.written);

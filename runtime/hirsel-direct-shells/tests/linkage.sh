@@ -21,11 +21,19 @@ inspect() {
     else
         ldd "$file" > "$file.ldd"
     fi
-    test "$(awk '/NEEDED/ {print $NF}' "$file.dynamic")" = '[libc.so.6]'
+    local needed
+    needed=$(awk '/NEEDED/ {print $NF}' "$file.dynamic")
+    if [[ $mode == aarch64 && ($file == tls_live || $file == tls_connect) ]] &&
+        grep -q ' U __stack_chk_guard@' "$file.undefined"; then
+        # The AArch64 C probes import their stack canary from the loader.
+        test "$needed" = $'[libc.so.6]\n[ld-linux-aarch64.so.1]'
+    else
+        test "$needed" = '[libc.so.6]'
+    fi
     if grep -E 'lib(crypto|ssl)\.|not found' "$file.ldd"; then exit 1; fi
-    echo "$file libc.so.6 only"
+    echo "$file ${needed//$'\n'/ }"
 }
-for file in runtime.o runtime.a dispatch.o tls.o network.shell sim.shell dispatch tls; do
+for file in runtime.o runtime.a dispatch.o tls.o network.shell sim.shell dispatch tls tls_live tls_connect; do
     inspect "$file"
 done
 if [[ $mode == native ]]; then inspect pair; fi

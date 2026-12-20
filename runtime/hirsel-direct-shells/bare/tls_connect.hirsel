@@ -14,18 +14,27 @@ fn tls_failure(code: u64) -> Outcome noalloc {
 @private_kernel
 fn tls_granted(ctx: u64, net: u64, key: u64, size: u64, port: u64, trust: u64, pin: u64) -> bool noalloc {
     let mut layer = net_layer(ctx, net)
-    let mut ok = true
-    while ok && layer != 0 {
+    let input = rt.load64(config_of(ctx) + 48)
+    let live = live_network(ctx, net)
+    let mut more = layer != 0 || live
+    let mut ok = !live || input != 0
+    while ok && more {
+        let count = if layer != 0 { rt.load64(layer + 32) } else { rt.load64(input + 80) }
+        let rows = if layer != 0 { layer + 40 } else { rt.load64(input + 72) }
         let mut i = 0
         ok = false
-        while !ok && i < rt.load64(layer + 32) {
-            let rule = layer + 40 + i * 88
+        while !ok && i < count {
+            let rule = rows + i * 88
             ok = rt.load8(rule) == 2 && rt.load16(rule + 26) <= port && port <= rt.load16(rule + 28)
                 && rt.load8(rule + 48) == trust && (trust == 0 || same(pin, rule + 49, 32))
                 && resolve_patterns(rt.load64(rule + 32), rt.load64(rule + 40), key, size)
             i = i + 1
         }
-        layer = rt.load64(layer + 24)
+        more = layer != 0
+        if more {
+            layer = rt.load64(layer + 24)
+            more = layer != 0 || live
+        }
     }
     ok
 }
@@ -75,14 +84,15 @@ fn tls_offers(list: u64, out: u64) -> u64 noalloc {
 }
 
 @private_kernel
-fn tls_handshake(ctx: u64, root: u64, id: u64, request: u64, name: u64, alpn: u64, site: u64) -> Outcome noalloc {
+fn tls_handshake(ctx: u64, root: u64, id: u64, request: u64, name: u64, alpn: u64, chain: u64, site: u64) -> Outcome noalloc {
     let t = rt.borrow(TlsConnect, request)
     let len = rt.load64(name + 8)
     let writer = new_media(ctx, 17, 16 + len)
     if writer == 0 { result(0, 13, 0) }
     else {
-        let words = [6, id, len, rt.load64(alpn + 8), 1 - t.trust, 0, t.profile, 0, 0]
-        let fields = rt.stack_alloc(32, 8)
+        let words = [6, id, len, rt.load64(alpn + 8), 1 - t.trust, rt.load64(chain + 8), t.profile, 0, 0]
+        let fields = rt.stack_alloc(40, 8)
+        rt.store64(fields + 32, chain)
         rt.store64(fields, name)
         rt.store64(fields + 8, alpn)
         rt.store64(fields + 16, 0)
@@ -109,7 +119,7 @@ fn tls_handshake(ctx: u64, root: u64, id: u64, request: u64, name: u64, alpn: u6
 }
 
 @private_kernel
-fn tls_prepare(ctx: u64, net: u64, row: u64, request: u64, site: u64) -> Outcome noalloc {
+fn tls_prepare(ctx: u64, net: u64, row: u64, request: u64, presenting: bool, site: u64) -> Outcome noalloc {
     let t = rt.borrow(TlsConnect, request)
     let key = rt.stack_alloc(256, 8)
     let text = rt.stack_alloc(256, 8)
@@ -117,35 +127,58 @@ fn tls_prepare(ctx: u64, net: u64, row: u64, request: u64, site: u64) -> Outcome
     let len = if size == 0 { 0 } else { tls_name(key, size, text) }
     let wire = rt.stack_alloc(4096, 8)
     let pin = rt.stack_alloc(32, 8)
-    let port = (rt.load64(row + 16) >> 8) - 1
+    let live = live_network(ctx, net)
+    let port = if live { rt.load64(row + 64) - 1 } else { (rt.load64(row + 16) >> 8) - 1 }
     if len == 0 { tls_failure(1) } else {
         let n = tls_offers(t.alpn, wire)
         if n > 4096 { tls_failure(2) }
         else if t.trust > 1 || (t.trust == 1 && !tls_roots(t.roots, pin)) { tls_failure(3) }
         else if !tls_granted(ctx, net, key, size, port, t.trust, pin) { denied() }
         else if t.profile != 0 && (t.profile < 0x100 || t.profile > 0x102) { tls_failure(11) }
-        else if t.until > 1 { denied() }
+        else if t.until > 1 || (live && !valid_until(ctx, rt.u8(t.until), t.clock)) { denied() }
+        else if presenting && !tls_authorized(ctx, rt.load64(request + 120), key, size) { denied() }
+        else if presenting && tls_chain_size(rt.load64(request + 112)) == 0 { tls_failure(7) }
         else {
             let name = [text, len, 0]
             let offers = [wire, n, 0]
-            tls_handshake(ctx, net_root(ctx, net), rt.load64(row + 8), request, rt.ptr(name), rt.ptr(offers), site)
+            if live { tls_client(ctx, row, request, key, size, rt.ptr(offers), presenting, site) }
+            else {
+                let chain = if presenting { rt.load64(request + 112) } else { 0 }
+                let data = if presenting { c.calloc(1, tls_chain_size(chain)) } else { 0 }
+                if presenting && data == 0 { result(0, 13, 0) }
+                else {
+                    let packed = [data, if presenting { tls_pack_chain(chain, data, true) } else { 0 }, 0]
+                    let r = tls_handshake(ctx, net_root(ctx, net), rt.load64(row + 8), request, rt.ptr(name),
+                        rt.ptr(offers), rt.ptr(packed), site)
+                    if data != 0 { c_void.free(data) }
+                    r
+                }
+            }
         }
     }
 }
 
 @private_kernel
 pub fn hirsel_core_tls_connect_profiled(ctx: u64, net: u64, request: u64, site: u64) -> Outcome noalloc {
+    hirsel_core_tls_connect_live(ctx, net, request, site)
+}
+
+@private_kernel
+fn tls_connect_dispatch(ctx: u64, net: u64, request: u64, presenting: bool, site: u64) -> Outcome noalloc {
     let socket = rt.load64(request)
     rt.zero(request + 72, 40)
     let owner = rt.stack_alloc(8, 8)
-    let row = virtual_row(ctx, socket, 2, 4, owner)
+    let live = live_network(ctx, net)
+    let row = if live { tls_row(ctx, socket, 4) } else { virtual_row(ctx, socket, 2, 4, owner) }
     let cfg = config_of(ctx)
     acquire(cfg)
     let fresh = tls_writer(cfg, socket) == 0
     release(cfg)
-    let answer = if row == 0 || (socket & 3) != 0 || !fresh || rt.load64(row + 16) >> 8 == 0
-        || rt.load64(owner) != net_root(ctx, net) { denied() }
-    else { tls_prepare(ctx, net, row, request, site) }
+    let answer = if row == 0 || (socket & 3) != 0 || !fresh { denied() }
+    else if live && (rt.load64(row + 64) == 0 || rt.load64(row + 64) > 65536 || rt.load64(row + 56) != 0) { denied() }
+    else if live && rt.load64(row + 48) != 0 { unsupported_member() }
+    else if !live && (rt.load64(row + 16) >> 8 == 0 || rt.load64(owner) != net_root(ctx, net)) { denied() }
+    else { tls_prepare(ctx, net, row, request, presenting, site) }
     if answer.error != 0 || answer.status != 0u8 { hirsel_core_socket_drop(ctx, socket) }
     answer
 }

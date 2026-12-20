@@ -1,0 +1,259 @@
+extern fn gmtime_r(seconds: u64, out: u64) -> u64 noalloc
+
+const unix_roots: Inline[u64, 5] = [0x6c73732f6374652f, 0x632f73747265632f, 0x6669747265632d61, 0x632e736574616369, 0x007472]
+const apple_roots: Inline[u64, 3] = [0x6c73732f6374652f, 0x65702e747265632f, 0x006d]
+const server_auth: Inline[u64, 2] = [0x07050501062b0806, 0x0103]
+
+@private_kernel
+fn tls_today() -> u64 noalloc {
+    let time = rt.stack_alloc(16, 8)
+    let tm = rt.stack_alloc(64, 8)
+    if c.hirsel_core_host_clock_gettime(0, time) != 0 || c.gmtime_r(time, tm) == 0 { 0 }
+    else {
+        let year = rt.load32(tm + 20) + 1900
+        let date = year * 10000 + (rt.load32(tm + 16) + 1) * 100 + rt.load32(tm + 12)
+        date * 1000000 + rt.load32(tm + 8) * 10000 + rt.load32(tm + 4) * 100 + rt.load32(tm)
+    }
+}
+
+@private_kernel
+fn tls_date(p: u64, end: u64) -> u64 noalloc {
+    let mut value = 0
+    if p < end && end - p >= 2 {
+        let n = rt.load8(p + 1)
+        let mut ok = n + 2 <= end - p && rt.load8(p + n + 1) == 90
+            && ((n == 13 && rt.load8(p) == 23) || (n == 15 && rt.load8(p) == 24))
+        if ok && n == 13 { value = if rt.load8(p + 2) >= 53 { 19 } else { 20 } }
+        let mut i = 0
+        while ok && i < n - 1 {
+            let b = rt.load8(p + 2 + i)
+            ok = b >= 48 && b <= 57
+            value = value * 10 + b - 48
+            i = i + 1
+        }
+        if !ok { value = 0 }
+    }
+    value
+}
+
+@private_kernel
+fn tls_san(p: u64, end: u64, key: u64, size: u64) -> bool noalloc {
+    let tmp = rt.stack_alloc(8, 8)
+    let candidate = rt.stack_alloc(256, 8)
+    let mut ok = der_field(p, end, 48, tmp) == end
+    let mut found = false
+    let mut i = if ok { rt.load64(tmp) } else { end }
+    while ok && i < end {
+        let tag = rt.load8(i)
+        let next = der_field(i, end, tag, tmp)
+        ok = next != 0
+        if ok {
+            let text = rt.load64(tmp)
+            let n = next - text
+            if tag == 135 {
+                ok = n == 4 || n == 16
+                found = found || (rt.load8(key) != 2 && size == n + 1 && same(text, key + 1, n))
+            } else if tag == 130 && rt.load8(key) == 2 {
+                let wild = n >= 2 && rt.load16(text) == 0x2e2a
+                let skip = if wild { 2 } else { 0 }
+                let len = resolve_name(text + skip, n - skip, candidate)
+                if len != 0 && rt.load8(candidate) == 2 {
+                    let mut at = 1
+                    if wild {
+                        while at < size && rt.load8(key + at) != 46 { at = at + 1 }
+                        at = at + 1
+                    }
+                    found = found || (at < size && size - at == len - 1 && same(key + at, candidate + 1, len - 1))
+                }
+            }
+        }
+        i = next
+    }
+    ok && found
+}
+
+@private_kernel
+fn tls_eku(p: u64, end: u64) -> bool noalloc {
+    let tmp = rt.stack_alloc(8, 8)
+    let mut ok = der_field(p, end, 48, tmp) == end
+    let mut i = if ok { rt.load64(tmp) } else { end }
+    let mut found = false
+    while ok && i < end {
+        let next = der_field(i, end, 6, 0)
+        ok = next != 0
+        found = found || (ok && matches_text(i, next - i, rt.global(server_auth), 10))
+        i = next
+    }
+    ok && found
+}
+
+@private_kernel
+fn tls_ca(p: u64, end: u64, depth: u64) -> bool noalloc {
+    let tmp = rt.stack_alloc(8, 8)
+    let mut ok = der_field(p, end, 48, tmp) == end
+    if ok {
+        let start = rt.load64(tmp)
+        if depth == 0 { ok = start == end }
+        else {
+            ok = end - start >= 3 && number(start, 3) == 0x0101ff
+            if ok && end != start + 3 {
+                ok = end - start == 6 && rt.load16(start + 3) == 0x0102 && rt.load8(start + 5) < 128
+                    && rt.load8(start + 5) >= depth - 1
+            }
+        }
+    }
+    ok
+}
+
+@private_kernel
+fn tls_constraints(at: u64, key: u64, size: u64, depth: u64) -> u64 noalloc {
+    let cert = rt.borrow(TlsCert, at)
+    let tmp = rt.stack_alloc(8, 8)
+    let end = cert.tbs + cert.size
+    let mut ok = der_field(cert.extensions, end, 163, tmp) == end && der_field(rt.load64(tmp), end, 48, tmp) == end
+    let mut i = if ok { rt.load64(tmp) } else { end }
+    let mut named = false
+    let mut seen = 0
+    while ok && i < end {
+        let next = der_field(i, end, 48, tmp)
+        let oid = rt.load64(tmp)
+        let mut data = der_field(oid, next, 6, tmp)
+        ok = data != 0 && data < next
+        if ok {
+            let critical = rt.load8(data) == 1
+            if critical {
+                ok = next - data >= 3 && number(data, 3) == 0x0101ff
+                data = data + 3
+            }
+            let id = if data - oid >= 5 && rt.load32(oid) == 0x1d550306 { rt.load8(oid + 4) } else { 0 }
+            ok = ok && der_field(data, next, 4, tmp) == next
+            let p = rt.load64(tmp)
+            if ok && (id == 15 || id == 17 || id == 19 || id == 37) {
+                ok = (seen & (1 << id)) == 0
+                seen = seen | (1 << id)
+                if id == 19 { ok = ok && tls_ca(p, next, depth) }
+                else if id == 15 {
+                    ok = ok && der_field(p, next, 3, tmp) == next && next - rt.load64(tmp) >= 2
+                        && rt.load8(rt.load64(tmp)) < 8
+                        && (rt.load8(rt.load64(tmp) + 1) & (if depth == 0 { 128 } else { 4 })) != 0
+                } else if id == 37 { ok = ok && tls_eku(p, next) }
+                else if depth == 0 { named = tls_san(p, next, key, size) }
+            } else if critical || id == 30 { ok = false }
+        }
+        i = next
+    }
+    if !ok || (depth > 0 && (seen & (1 << 19)) == 0) { 4 }
+    else if depth == 0 && !named { 1 }
+    else { 0 }
+}
+
+@private_kernel
+fn tls_check_cert(at: u64, key: u64, size: u64, depth: u64) -> u64 noalloc {
+    let cert = rt.borrow(TlsCert, at)
+    let start = tls_date(cert.dates, cert.dates_end)
+    let stop = if start == 0 { 0 } else { cert.dates + 2 + rt.load8(cert.dates + 1) }
+    let last = if stop == 0 { 0 } else { tls_date(stop, cert.dates_end) }
+    let today = tls_today()
+    if today == 0 || last == 0 || stop + 2 + rt.load8(stop + 1) != cert.dates_end { 4 }
+    else if today < start { 3 }
+    else if today > last { 2 }
+    else { tls_constraints(at, key, size, depth) }
+}
+
+@private_kernel
+fn tls_signed_by(child: u64, issuer: u64) -> bool noalloc {
+    let a = rt.borrow(TlsCert, child)
+    let b = rt.borrow(TlsCert, issuer)
+    a.algorithm == b.scheme && matches_text(a.issuer, a.issuer_len, b.subject, b.subject_len)
+        && tls_verify(a.algorithm, b.public, a.tbs, a.size, a.signature, a.sig_len)
+}
+
+@private_kernel
+fn tls_anchor(child: u64, der: u64, size: u64) noalloc {
+    let a = rt.borrow_mut(TlsCert, child)
+    let at = rt.stack_alloc(bytes[TlsCert], 8)
+    if a.trusted != 1 && tls_parse_cert(der, size, at) {
+        let b = rt.borrow(TlsCert, at)
+        if matches_text(a.issuer, a.issuer_len, b.subject, b.subject_len) {
+            if tls_constraints(at, 0, 0, a.depth + 1) == 0 && tls_signed_by(child, at) { a.trusted = 1 }
+            else { a.trusted = 2 }
+        }
+    }
+}
+
+@private_kernel
+fn tls_bundle(child: u64, pem: u64, n: u64) -> bool noalloc {
+    let der = c.calloc(1, n)
+    let ok = der != 0 && pem_roots(pem, n, der, child)
+    if der != 0 { c_void.free(der) }
+    ok
+}
+
+@private_kernel
+fn tls_system(child: u64) -> bool noalloc {
+    let fd = c.open(if apple() { rt.global(apple_roots) } else { rt.global(unix_roots) }, 0i32)
+    let mut ok = false
+    if fd >= 0i32 {
+        let pem = c.calloc(1, 4194304)
+        if pem != 0 {
+            let mut used = 0
+            let mut more = true
+            while more && used < 4194304 {
+                let rc = c.hirsel_core_host_read(rt.u64(fd), pem + used, 4194304 - used)
+                more = rc != 0 && rt.sys_errno(rc) == 0
+                if more { used = used + rc }
+                else if rc == 0 { ok = tls_bundle(child, pem, used) }
+            }
+            c_void.free(pem)
+        }
+        let closed = c.hirsel_core_host_close(rt.u64(fd))
+    }
+    ok
+}
+
+@private_kernel
+fn tls_validate(io: u64, request: u64, key: u64, size: u64, leaf: u64, digest: u64) -> bool noalloc {
+    let a = rt.borrow(TlsIo, io)
+    let s = rt.borrow(TlsStream, a.stream)
+    let t = rt.borrow(TlsConnect, request)
+    let p = s.message
+    let end = p + s.size
+    let mut ok = s.size > 4 && number(p, 4) == s.size - 4
+    let mut i = p + 4
+    let mut depth = 0
+    let mut last = leaf
+    let first = rt.stack_alloc(bytes[TlsCert], 8)
+    let second = rt.stack_alloc(bytes[TlsCert], 8)
+    let mut detail = 4
+    while ok && i < end {
+        ok = end - i >= 5 && depth < 8
+        if ok {
+            let n = number(i, 3)
+            let at = if depth == 0 { leaf } else if (depth & 1) == 1 { first } else { second }
+            ok = n <= end - i - 5 && tls_parse_cert(i + 3, n, at)
+            if ok {
+                let cert = rt.borrow_mut(TlsCert, at)
+                cert.depth = depth
+                detail = tls_check_cert(at, key, size, depth)
+                ok = detail == 0
+                if ok {
+                    detail = 4
+                    ok = if depth == 0 { hash_bytes(32, i + 3, n, digest) } else { tls_signed_by(last, at) }
+                }
+                last = at
+                let ext = number(i + 3 + n, 2)
+                ok = ok && ext <= end - i - n - 5
+                i = i + n + 5 + ext
+                depth = depth + 1
+            }
+        }
+    }
+    if ok {
+        let loaded = if t.trust == 0 { tls_system(last) }
+            else { tls_bundle(last, rt.load64(t.roots), rt.load64(t.roots + 8)) }
+        let cert = rt.borrow(TlsCert, last)
+        ok = loaded && cert.trusted == 1
+        detail = if cert.trusted == 2 { 4 } else { 0 }
+    }
+    ok || tls_error(io, detail << 8)
+}

@@ -1,0 +1,233 @@
+const mtls_prefix: Inline[u64, 2] = [0x696c635f736c746d, 0x2864695f746e65]
+const client_verify: Inline[u64, 5] = [0x2c332e3120534c54, 0x20746e65696c6320, 0x6369666974726543, 0x6669726556657461, 0x79]
+const ec_algo: Inline[u64, 3] = [0xce48862a07061330, 0x48862a080601023d, 0x0701033dce]
+const ed_algo: Inline[u64, 1] = [0x70652b03060530]
+const ec_signature: Inline[u64, 2] = [0xce48862a08060a30, 0x0203043d]
+
+struct TlsCert {
+    tbs: u64, size: u64, issuer: u64, issuer_len: u64, subject: u64, subject_len: u64,
+    public: u64, scheme: u64, algorithm: u64, signature: u64, sig_len: u64,
+    dates: u64, dates_end: u64, extensions: u64, trusted: u64, depth: u64
+}
+
+@private_kernel
+fn tls_patterns(p: u64, n: u64, key: u64, size: u64) -> bool noalloc {
+    let mut ok = resolve_patterns(p, n, key, size)
+    let mut i = 0
+    while ok && i < n {
+        if rt.load8(p + i) == 42 { ok = i + 1 < n && rt.load8(p + i + 1) == 46 }
+        i = i + 1
+    }
+    ok
+}
+
+@private_kernel
+fn mtls_policy(p: u64, n: u64, key: u64, size: u64) -> bool noalloc {
+    n > 16 && same(p, rt.global(mtls_prefix), 15) && rt.load8(p + n - 1) == 41
+        && tls_patterns(p + 15, n - 16, key, size)
+}
+
+@private_kernel
+fn tls_authorized(ctx: u64, secret: u64, name: u64, size: u64) -> bool noalloc {
+    let cfg = config_of(ctx)
+    acquire(cfg)
+    let h = secret_at(cfg, secret)
+    let ok = h != 0 && (if name != 0 { mtls_policy(h + 56, rt.load64(h + 48), name, size) }
+        else { has_use(h, rt.global(serve_use), 9) || signing_policy(0, h + 56, rt.load64(h + 48), true)
+            || signing_policy(1, h + 56, rt.load64(h + 48), true) })
+    release(cfg)
+    ok
+}
+
+@private_kernel
+fn tls_chain_size(chain: u64) -> u64 noalloc {
+    let mut i = 0
+    let mut size = 0
+    let count = if chain == 0 { 0 } else { rt.load64(chain + 8) }
+    let mut ok = count > 0 && count <= 8
+    while ok && i < count {
+        let cert = rt.load64(rt.load64(chain) + i * 8)
+        let n = rt.load64(cert + 8)
+        ok = n != 0 && n <= 65535 && size + n + 5 <= 65531
+        size = size + 5 + n
+        i = i + 1
+    }
+    if ok { size } else { 0 }
+}
+
+@private_kernel
+fn tls_pack_chain(chain: u64, out: u64, served: bool) -> u64 noalloc {
+    let mut i = 0
+    let mut p = out
+    while i < rt.load64(chain + 8) {
+        let cert = rt.load64(rt.load64(chain) + i * 8)
+        let n = rt.load64(cert + 8)
+        if served {
+            rt.store32(p, n)
+            rt.copy(p + 4, rt.load64(cert), n)
+            p = p + 4 + n
+        } else {
+            big_endian(p, 3, n)
+            rt.copy(p + 3, rt.load64(cert), n)
+            rt.store16(p + 3 + n, 0)
+            p = p + 5 + n
+        }
+        i = i + 1
+    }
+    p - out
+}
+
+@private_kernel
+fn tls_parse_cert(p: u64, n: u64, at: u64) -> bool noalloc {
+    rt.zero(at, bytes[TlsCert])
+    let cert = rt.borrow_mut(TlsCert, at)
+    let tmp = rt.stack_alloc(8, 8)
+    let end = p + n
+    let mut ok = root_certificate(p, n) && der_field(p, end, 48, tmp) == end
+    if ok {
+        cert.tbs = rt.load64(tmp)
+        let stop = der_field(cert.tbs, end, 48, tmp)
+        cert.size = stop - cert.tbs
+        let version = rt.load64(tmp)
+        let serial = der_field(version, stop, 160, 0)
+        let alg = der_field(serial, stop, 2, 0)
+        cert.issuer = der_field(alg, stop, 48, 0)
+        cert.dates = der_field(cert.issuer, stop, 48, 0)
+        cert.issuer_len = cert.dates - cert.issuer
+        cert.subject = der_field(cert.dates, stop, 48, tmp)
+        cert.dates = rt.load64(tmp)
+        cert.dates_end = cert.subject
+        let spki = der_field(cert.subject, stop, 48, 0)
+        cert.subject_len = spki - cert.subject
+        cert.extensions = der_field(spki, stop, 48, tmp)
+        let id = rt.load64(tmp)
+        let bit = der_field(id, cert.extensions, 48, 0)
+        let sig = der_field(stop, end, 48, 0)
+        ok = serial != 0 && bit != 0 && der_field(bit, cert.extensions, 3, tmp) == cert.extensions
+            && rt.load64(tmp) < cert.extensions && rt.load8(rt.load64(tmp)) == 0
+            && matches_text(alg, cert.issuer - alg, stop, sig - stop)
+        if ok {
+            cert.public = rt.load64(tmp) + 1
+            if matches_text(id, bit - id, rt.global(ec_algo), 21) && cert.extensions - cert.public == 65
+                && rt.load8(cert.public) == 4 { cert.scheme = 0x403 }
+            else if matches_text(id, bit - id, rt.global(ed_algo), 7) && cert.extensions - cert.public == 32 { cert.scheme = 0x807 }
+            if matches_text(alg, cert.issuer - alg, rt.global(ec_signature), 12) { cert.algorithm = 0x403 }
+            else if matches_text(alg, cert.issuer - alg, rt.global(ed_algo), 7) { cert.algorithm = 0x807 }
+            ok = cert.scheme != 0 && der_field(sig, end, 3, tmp) == end && rt.load64(tmp) < end && rt.load8(rt.load64(tmp)) == 0
+            cert.signature = rt.load64(tmp) + 1
+            cert.sig_len = end - cert.signature
+        }
+    }
+    ok
+}
+
+@private_kernel
+fn tls_scalar(ctx: u64, chain: u64, secret: u64, out: u64) -> u64 noalloc {
+    let leaf = rt.load64(rt.load64(chain))
+    let parsed = rt.stack_alloc(bytes[TlsCert], 8)
+    let cert = rt.borrow(TlsCert, parsed)
+    let mut scheme = 0
+    if tls_parse_cert(rt.load64(leaf), rt.load64(leaf + 8), parsed) {
+        let cfg = config_of(ctx)
+        acquire(cfg)
+        let key = secret_at(cfg, secret)
+        let ok = key != 0 && load_signer(if cert.scheme == 0x403 { 1 } else { 0 }, material(key), rt.load64(key + 24), out)
+        release(cfg)
+        if ok {
+            let public = rt.stack_alloc(65, 8)
+            if cert.scheme == 0x403 {
+                p256_public(out, public)
+                if equal_tag(public, cert.public, 65) { scheme = cert.scheme }
+            } else if ed_public(out, public) && equal_tag(public, cert.public, 32) { scheme = cert.scheme }
+        }
+    }
+    scheme
+}
+
+@private_kernel
+fn tls_integer(p: u64, end: u64, out: u64) -> u64 noalloc {
+    let body = rt.stack_alloc(8, 8)
+    let next = der_field(p, end, 2, body)
+    let mut ok = next != 0 && rt.load64(body) < next
+    if ok {
+        let mut b = rt.load64(body)
+        ok = rt.load8(b) < 128
+        if rt.load8(b) == 0 {
+            b = b + 1
+            ok = b < next && rt.load8(b) >= 128
+        }
+        ok = ok && next - b <= 32
+        if ok {
+            rt.zero(out, 32)
+            rt.copy(out + 32 - (next - b), b, next - b)
+        }
+    }
+    if ok { next } else { 0 }
+}
+
+@private_kernel
+fn tls_verify(scheme: u64, key: u64, p: u64, n: u64, sig: u64, len: u64) -> bool noalloc {
+    let body = rt.stack_alloc(8, 8)
+    let raw = rt.stack_alloc(64, 8)
+    let end = sig + len
+    if scheme == 0x807 { len == 64 && hirsel_core_ed_verify(key, p, n, sig) == 1 }
+    else { scheme == 0x403 && der_field(sig, end, 48, body) == end
+        && tls_integer(tls_integer(rt.load64(body), end, raw), end, raw + 32) == end
+        && hirsel_core_p256_verify(key, p, n, raw) == 1 }
+}
+
+@private_kernel
+fn tls_encode_integer(raw: u64, out: u64) -> u64 noalloc {
+    let mut i = 0
+    while i < 31 && rt.load8(raw + i) == 0 { i = i + 1 }
+    let pad = rt.load8(raw + i) >> 7
+    rt.store8(out, 2)
+    rt.store8(out + 1, 32 - i + pad)
+    rt.store8(out + 2, 0)
+    rt.copy(out + 2 + pad, raw + i, 32 - i)
+    out + 34 - i + pad
+}
+
+@private_kernel
+fn tls_verify_context(stream: u64, server: bool, out: u64) -> bool noalloc {
+    let s = rt.borrow(TlsStream, stream)
+    let mut i = 0
+    while i < 64 {
+        rt.store64(out + i, 0x2020202020202020)
+        i = i + 8
+    }
+    rt.copy(out + 64, if server { rt.global(verify_prefix) } else { rt.global(client_verify) }, 33)
+    rt.store8(out + 97, 0)
+    hash_bytes(digest_size(s.suite), s.transcript, s.used, out + 98)
+}
+
+@private_kernel
+fn tls_present(io: u64, chain: u64, scheme: u64, scalar: u64) -> bool noalloc {
+    let a = rt.borrow(TlsIo, io)
+    let s = rt.borrow(TlsStream, a.stream)
+    let p = s.transcript + s.used + 4
+    let n = tls_chain_size(chain)
+    let mut ok = s.used + 8 + n + 80 <= 262144
+    if ok {
+        big_endian(p, 4, n)
+        if n != 0 { let wrote = tls_pack_chain(chain, p + 4, false) }
+        ok = tls_emit(io, 11, true, n + 4)
+    }
+    if ok && scheme != 0 {
+        let context = rt.stack_alloc(152, 8)
+        let len = 98 + digest_size(s.suite)
+        let sig = s.transcript + s.used + 8
+        ok = tls_verify_context(a.stream, s.server != 0, context)
+        let mut width = 64
+        if ok && scheme == 0x403 {
+            let raw = rt.stack_alloc(64, 8)
+            p256_sign(scalar, context, len, raw, true)
+            width = tls_encode_integer(raw + 32, tls_encode_integer(raw, sig + 2)) - sig
+            rt.store8(sig, 48)
+            rt.store8(sig + 1, width - 2)
+        } else if ok { ok = ed_sign(scalar, context, len, sig) }
+        tls_extension(sig - 4, scheme, width)
+        ok = ok && tls_emit(io, 15, true, width + 4)
+    }
+    ok
+}

@@ -1,0 +1,266 @@
+@private_kernel
+fn tls_pull(io: u64, encrypted: bool, out: u64, n: u64) -> bool noalloc {
+    let a = rt.borrow(TlsIo, io)
+    let s = rt.borrow_mut(TlsStream, a.stream)
+    let mut i = 0
+    let mut ok = true
+    while ok && i < n {
+        if s.left == 0 { ok = tls_read_record(io, encrypted) == 22 && s.left > 0 }
+        if ok {
+            let len = if n - i < s.left { n - i } else { s.left }
+            rt.copy(out + i, s.start, len)
+            s.start = s.start + len
+            s.left = s.left - len
+            i = i + len
+        }
+    }
+    ok
+}
+
+@private_kernel
+fn tls_read_message(io: u64, encrypted: bool) -> u64 noalloc {
+    let a = rt.borrow(TlsIo, io)
+    let s = rt.borrow_mut(TlsStream, a.stream)
+    let p = s.transcript + s.used
+    let mut tag = 0
+    if s.used <= 262140 && tls_pull(io, encrypted, p, 4) {
+        let n = number(p + 1, 3)
+        if n <= 262140 - s.used && tls_pull(io, encrypted, p + 4, n) {
+            s.message = p + 4
+            s.size = n
+            s.used = s.used + 4 + n
+            tag = rt.load8(p)
+        }
+    }
+    tag
+}
+
+@private_kernel
+fn tls_emit(io: u64, tag: u64, encrypted: bool, n: u64) -> bool noalloc {
+    let a = rt.borrow(TlsIo, io)
+    let s = rt.borrow_mut(TlsStream, a.stream)
+    let p = s.transcript + s.used
+    rt.store8(p, tag)
+    big_endian(p + 1, 3, n)
+    s.used = s.used + 4 + n
+    tls_write(io, 22, encrypted, p, 4 + n)
+}
+
+@private_kernel
+fn tls_keys(stream: u64, master: u64, application: bool, used: u64) -> bool noalloc {
+    let s = rt.borrow(TlsStream, stream)
+    let n = digest_size(s.suite)
+    let digest = rt.stack_alloc(48, 8)
+    let read = stream + rt.offset_of(TlsStream, read_key)
+    let write = stream + rt.offset_of(TlsStream, write_key)
+    let client = if s.server == 0 { write } else { read }
+    let server = if s.server == 0 { read } else { write }
+    let cl = if application { rt.global(c_ap) } else { rt.global(c_hs) }
+    let sv = if application { rt.global(s_ap) } else { rt.global(s_hs) }
+    hash_bytes(n, s.transcript, used, digest)
+        && expand_label(2, n, master, cl, 12, digest, n, client, n)
+        && expand_label(2, n, master, sv, 12, digest, n, server, n)
+        && tls_record_key(s.suite, read) && tls_record_key(s.suite, write)
+}
+
+@private_kernel
+fn tls_schedule(stream: u64, ikm: u64, master: u64) -> bool noalloc {
+    let s = rt.borrow(TlsStream, stream)
+    let n = digest_size(s.suite)
+    let tmp = rt.stack_alloc(144, 8)
+    rt.zero(tmp, 48)
+    let ok = s.left == 0 && extract_key(n, tmp, tmp, n, tmp + 48)
+        && next_secret(2, n, tmp + 48, ikm, if s.group == 0x11ec { 64 } else { 32 }, tmp + 96)
+        && tls_keys(stream, tmp + 96, false, s.used)
+        && next_secret(2, n, tmp + 96, tmp, n, master)
+    rt.wipe(tmp, 144)
+    ok
+}
+
+@private_kernel
+fn tls_finished(io: u64, send: bool) -> bool noalloc {
+    let a = rt.borrow(TlsIo, io)
+    let s = rt.borrow(TlsStream, a.stream)
+    let key = a.stream + (if send { rt.offset_of(TlsStream, write_key) } else { rt.offset_of(TlsStream, read_key) })
+    let n = digest_size(s.suite)
+    let tmp = rt.stack_alloc(144, 8)
+    let mut ok = expand_label(2, n, key, rt.global(finished_label), 8, 0, 0, tmp, n)
+        && hash_bytes(n, s.transcript, s.used, tmp + 48)
+        && hmac(n, tmp, n, tmp + 48, n, tmp + 96)
+    if ok && send {
+        ok = s.used + 4 + n <= 262144
+        if ok {
+            rt.copy(s.transcript + s.used + 4, tmp + 96, n)
+            ok = tls_emit(io, 20, true, n)
+        }
+    } else if ok {
+        ok = tls_read_message(io, true) == 20 && s.left == 0 && s.size == n && equal_tag(tmp + 96, s.message, n)
+    }
+    rt.wipe(tmp, 144)
+    ok
+}
+
+@private_kernel
+fn tls_group(profile: u64) -> u64 noalloc {
+    if profile == 0x101 { 0x11ec } else if profile == 0x102 { 0x202 } else { 29 }
+}
+
+@private_kernel
+fn tls_receipt(stream: u64, auth: u64) -> u64 noalloc {
+    let s = rt.borrow(TlsStream, stream)
+    0x304 | (s.group << 16) | ((0x1301 + s.suite) << 32) | (auth << 48)
+}
+
+@private_kernel
+fn tls_extension(p: u64, kind: u64, n: u64) noalloc {
+    big_endian(p, 2, kind)
+    big_endian(p + 2, 2, n)
+}
+
+// The returned pointer includes the extension's two-byte length.
+@private_kernel
+fn tls_extensions(p: u64, end: u64, table: u64) -> bool noalloc {
+    rt.zero(table, 512)
+    let seen = rt.stack_alloc(8192, 8)
+    rt.zero(seen, 8192)
+    let mut ok = p <= end && end - p >= 2 && number(p, 2) == end - p - 2
+    let mut i = p + 2
+    while ok && i < end {
+        ok = end - i >= 4
+        if ok {
+            let tag = number(i, 2)
+            let n = number(i + 2, 2)
+            let at = seen + (tag >> 3)
+            let mask = 1 << (tag & 7)
+            ok = n <= end - i - 4 && (rt.load8(at) & mask) == 0
+            rt.store8(at, rt.load8(at) | mask)
+            if tag < 64 { rt.store64(table + tag * 8, i + 2) }
+            i = i + 4 + n
+        }
+    }
+    ok
+}
+
+@private_kernel
+fn tls_contains(p: u64, n: u64, value: u64) -> bool noalloc {
+    let mut i = 0
+    while i + 2 <= n && number(p + i, 2) != value { i = i + 2 }
+    (n & 1) == 0 && i < n
+}
+
+@private_kernel
+fn tls_vector_has(ext: u64, scheme: u64) -> bool noalloc {
+    ext != 0 && number(ext, 2) >= 4 && number(ext + 2, 2) == number(ext, 2) - 2
+        && tls_contains(ext + 4, number(ext + 2, 2), scheme)
+}
+
+@private_kernel
+fn tls_alpn_index(p: u64, n: u64, offered: u64, len: u64) -> u64 noalloc {
+    let mut i = 0
+    let mut index = 0
+    let mut chosen = 0
+    while i < n && chosen == 0 {
+        let width = rt.load8(p + i)
+        index = index + 1
+        if width == len && same(p + i + 1, offered, len) { chosen = index }
+        i = i + width + 1
+    }
+    chosen
+}
+
+@private_kernel
+fn tls_client_hello(io: u64, offers: u64, state: u64) -> bool noalloc {
+    let a = rt.borrow(TlsIo, io)
+    let s = rt.borrow(TlsStream, a.stream)
+    let p = s.transcript + 4
+    rt.store16(p, 0x0303)
+    let seed = rt.stack_alloc(96, 8)
+    let mut ok = draw(p + 2, 32) && draw(seed, 96)
+    rt.store8(p + 34, 0)
+    let mut q = p + 35
+    let public = s.group == 29
+    big_endian(q, 2, if public { 4 } else { 2 })
+    big_endian(q + 2, 2, 0x1302)
+    q = q + 4
+    if public {
+        big_endian(q, 2, 0x1301)
+        q = q + 2
+    }
+    rt.store16(q, 1)
+    let extensions = q + 2
+    q = q + 4
+    if s.name_len != 0 {
+        tls_extension(q, 0, 5 + s.name_len)
+        big_endian(q + 4, 2, 3 + s.name_len)
+        rt.store8(q + 6, 0)
+        big_endian(q + 7, 2, s.name_len)
+        rt.copy(q + 9, a.stream + rt.offset_of(TlsStream, name), s.name_len)
+        q = q + 9 + s.name_len
+    }
+    let len = rt.load64(offers + 8)
+    if len != 0 {
+        tls_extension(q, 16, 2 + len)
+        big_endian(q + 4, 2, len)
+        rt.copy(q + 6, rt.load64(offers), len)
+        q = q + 6 + len
+    }
+    tls_extension(q, 43, 3)
+    big_endian(q + 4, 3, 0x020304)
+    tls_extension(q + 7, 13, 6)
+    big_endian(q + 11, 6, 0x000404030807)
+    tls_extension(q + 17, 10, 4)
+    big_endian(q + 21, 2, 2)
+    big_endian(q + 23, 2, s.group)
+    q = q + 25
+    let n = if public { 32 } else if s.group == 0x11ec { 1216 } else { 1568 }
+    tls_extension(q, 51, n + 6)
+    big_endian(q + 4, 2, n + 4)
+    tls_extension(q + 6, s.group, n)
+    if ok {
+        if public {
+            rt.copy(state, seed, 32)
+            hirsel_core_x25519_public(state, q + 10)
+        } else if s.group == 0x11ec {
+            hirsel_core_hybrid_offer(seed, q + 10, state)
+        } else { c_void.hirsel_core_mlkem1024_keygen(seed, q + 10, state) }
+        big_endian(extensions, 2, q + 8 + n - extensions)
+        ok = tls_emit(io, 1, false, q + 10 + n - p)
+    }
+    rt.wipe(seed, 96)
+    ok
+}
+
+@private_kernel
+fn tls_server_reply(io: u64, state: u64, master: u64) -> bool noalloc {
+    let a = rt.borrow(TlsIo, io)
+    let s = rt.borrow_mut(TlsStream, a.stream)
+    let table = rt.stack_alloc(512, 8)
+    let ikm = rt.stack_alloc(64, 8)
+    let mut ok = tls_read_message(io, false) == 2 && s.size >= 40
+    if ok {
+        let p = s.message
+        let suite = number(p + 35, 2)
+        ok = rt.load16(p) == 0x0303 && rt.load8(p + 34) == 0 && rt.load8(p + 37) == 0
+            && tls_extensions(p + 38, p + s.size, table)
+        if ok {
+            let version = rt.load64(table + 344)
+            let share = rt.load64(table + 408)
+            ok = version != 0 && number(version, 2) == 2 && number(version + 2, 2) == 0x0304 && share != 0 && number(share, 2) >= 4
+                && number(share + 4, 2) == number(share, 2) - 4 && s.size == 50 + number(share, 2)
+            if ok && (number(share + 2, 2) != s.group || (suite != 0x1302 && !(suite == 0x1301 && s.group == 29))) {
+                ok = tls_error(io, 11)
+            }
+            if ok {
+                s.suite = suite - 0x1301
+                let n = number(share + 4, 2)
+                let peer = share + 6
+                ok = if s.group == 29 { n == 32 && hirsel_core_x25519(state, peer, ikm) != 0 }
+                    else if s.group == 0x11ec { hirsel_core_hybrid_finish(state, peer, n, ikm) == 1 }
+                    else { n == 1568 && c.hirsel_core_mlkem1024_decaps(state, peer, ikm) == 1 }
+                ok = ok && tls_schedule(a.stream, ikm, master)
+            }
+        }
+    }
+    rt.wipe(ikm, 64)
+    ok
+}
