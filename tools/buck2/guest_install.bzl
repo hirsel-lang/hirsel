@@ -34,14 +34,14 @@ def _worker(ctx, sources, target, cross):
     ctx.actions.run(
         cmd_args("/bin/sh", "-ec", SCRATCH_SH +
                  'cli="$PWD/$1"; bin="$PWD/$2"; manifest="$PWD/$3"; providers="$PWD/$4"; ' +
-                 'target="$5"; receipt="$PWD/$6"; shell="$PWD/${8:-}"; cd "$7"; ' +
-                 'python3 -B tools/self-hosting/guest_install.py stage "$target" "$scratch/worker" "$manifest" "$providers"; ' +
+                 'target="$5"; receipt="$PWD/$6"; hirsel="$PWD/$8"; shell="$PWD/${9:-}"; cd "$7"; ' +
+                 'python3 -B tools/self-hosting/guest_install.py stage "$target" "$scratch/worker" "$manifest" "$providers" "$hirsel"; ' +
                  build +
                  'sha256sum "$bin" "$manifest" "$providers" > "$scratch/digests"; ' +
                  'echo "$target" > "$receipt"; cut -d" " -f1 "$scratch/digests" >> "$receipt"', "sh",
                  cross if cross else ctx.attrs.hirsel[RunInfo],
                  worker.as_output(), manifest.as_output(), providers.as_output(),
-                 target, captured.as_output(), sources,
+                 target, captured.as_output(), sources, ctx.attrs.hirsel[RunInfo],
                  [ctx.attrs.arm_shell[DefaultInfo].default_outputs[0]] if cross else []),
         env = {"HIRSEL_JOBS": "1", "HIRSEL_NO_RESIDENT": "1"},
         category = "guest_worker",

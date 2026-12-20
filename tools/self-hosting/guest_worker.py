@@ -73,10 +73,13 @@ def package_inputs(directory, *, workspace_root=False):
     return tuple(rows)
 
 
+GUEST_DEPS = ("hirsel-source", "hirsel-unicode-text", "hirsel-guest-eval", "hirsel-registry-check")
+
+
 def workspace_inputs(workspace):
     rows = [(Path(name), "workspace", (workspace / name).read_bytes())
             for name in ("hirsel.hcfg", "hirsel.test.lock")]
-    for package in ("hirsel-source", "hirsel-unicode-text", "hirsel-guest-eval", "hirsel-registry-check"):
+    for package in GUEST_DEPS:
         rows.extend((package / path, unit, data)
                     for path, unit, data in package_inputs(workspace / package))
     return tuple(rows)
@@ -102,7 +105,7 @@ def worker_identity(producer, sources, workspace, standard, core):
     return digest.digest()
 
 
-def stage_reference(root, compiler=PACKAGE, *, target):
+def stage_reference(root, compiler=PACKAGE, *, target, hirsel):
     """Use the compiler's existing test dependencies without granting the reader program."""
     if target not in WORKER_TARGETS:
         raise Refused(f"unsupported guest worker target: {target}")
@@ -118,7 +121,7 @@ def stage_reference(root, compiler=PACKAGE, *, target):
     if not providers:
         raise Refused("missing core provider sources")
     # Project the existing evaluation dependency and the compiler's stream
-    # grants together. The test lock already resolves these exact edges.
+    # grants together. Other members can have unrelated test-only edges.
     text = (compiler / "hirsel.hcfg").read_text()
     program = text[text.index("    program: Some("):]
     deps = hcfg_list(text, "dependencies")
@@ -138,8 +141,6 @@ def stage_reference(root, compiler=PACKAGE, *, target):
     shutil.copytree(compiler.parent, root, ignore=shutil.ignore_patterns(compiler.name))
     if workspace_inputs(root) != workspace:
         raise Refused("staged guest workspace differs from captured inputs")
-    lock = (root / "hirsel.test.lock").read_bytes()
-    (root / "hirsel.lock").write_bytes(lock.replace(b"// hirsel.test.lock:", b"// hirsel.lock:", 1))
     package = root / compiler.name
     producer.write_package(package)
     for path, _, data in sources:
@@ -205,6 +206,7 @@ def stage_reference(root, compiler=PACKAGE, *, target):
     laws = ("    tests: Some(Tests(\n        sources: [\n" + "\n".join(tests)
             + "\n        ],\n        grants: [],\n        runs: [],\n    )),\n")
     (package / "hirsel.hcfg").write_text(header + "\n" + build + laws + program)
+    subprocess.run([hirsel.absolute(), "lock", "--offline"], cwd=root, check=True)
     return identity
 
 
@@ -241,8 +243,10 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("root", type=Path)
     parser.add_argument("--target", required=True, choices=WORKER_TARGETS)
-    parser.add_argument("--test", type=Path, metavar="HIRSEL", help="run the staged worker laws")
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--hirsel", type=Path)
+    mode.add_argument("--test", type=Path, metavar="HIRSEL", help="run the staged worker laws")
     args = parser.parse_args()
-    stage_reference(args.root, target=args.target)
+    stage_reference(args.root, target=args.target, hirsel=args.test or args.hirsel)
     if args.test:
         run_laws(args.root, args.test)

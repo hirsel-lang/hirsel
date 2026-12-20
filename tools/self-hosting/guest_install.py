@@ -58,11 +58,11 @@ def cross(root, compiler, shell, output):
     output.chmod(0o755)
 
 
-def stage(target, root, manifest, providers):
-    guest_worker.stage_reference(root, target=target)
+def stage(target, root, manifest, providers, hirsel):
+    guest_worker.stage_reference(root, target=target, hirsel=hirsel)
     sources = [(Path(name), "workspace", (root / name).read_bytes())
                for name in ("hirsel.hcfg", "hirsel.lock")]
-    for member in ("hirsel-source", "hirsel-unicode-text", "hirsel-guest-eval", "hirsel-compiler"):
+    for member in (*guest_worker.GUEST_DEPS, "hirsel-compiler"):
         sources.extend((Path(member) / path, module, data)
                        for path, module, data in guest_worker.package_inputs(root / member))
     manifest.write_bytes(inventory(sources))
@@ -108,7 +108,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(required=True)
     for action, fields in [(driver, ("root",)), (cross, ("root", "compiler", "shell", "output")),
-                           (stage, ("root", "manifest", "providers")),
+                           (stage, ("root", "manifest", "providers", "hirsel")),
                            (verify, ("reader", "worker", "manifest", "providers", "captured", "output")),
                            (pin, ("worker", "manifest", "providers", "output"))]:
         command = commands.add_parser(action.__name__)
