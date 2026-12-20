@@ -31,5 +31,5 @@ pub use admit::{
 };
 pub use custody::{CustodyError, Designation, ExecutionId, Live, ProviderGrant, ProviderTable};
 pub use launch::{LaunchCell, LaunchOutcome, Pins, RootControl, StopRoute, Woke, run_launch};
-pub use phase::{NOT_STARTED_STATUS, NotStarted, SelectError, Selection, acquire};
+pub use phase::{NotStarted, SelectError, Selection, acquire};
 pub use seat::{Backing, Seat, StoreId, StoreOpener, StoreRefusal, StoreRequest, open_store};

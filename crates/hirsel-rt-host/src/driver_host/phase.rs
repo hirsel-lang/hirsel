@@ -8,9 +8,6 @@
 use super::admit::{Admitted, InputClass};
 use hirsel_core_layout::driver_abi::inventory::{Call, Entry, GrantSlot};
 
-/// PROG-3: the entry did not start because a declared input was unavailable.
-pub const NOT_STARTED_STATUS: u8 = 103;
-
 /// Why the host refused to select an operation.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SelectError {
@@ -122,7 +119,7 @@ pub struct NotStarted {
 
 /// Acquire the selection's inputs in slot order. `source` returns `None` for an
 /// absent source; every value acquired before it is dropped and the start
-/// reports [`NOT_STARTED_STATUS`].
+/// reports status 103.
 pub fn acquire<V>(
     selection: &Selection<'_>,
     mut source: impl FnMut(&GrantSlot, &InputClass) -> Option<V>,
@@ -133,7 +130,7 @@ pub fn acquire<V>(
             Some(value) => values.push(value),
             None => {
                 return Err(NotStarted {
-                    status: NOT_STARTED_STATUS,
+                    status: hirsel_rt_kernel::process::NOT_STARTED,
                     parameter: slot.name.clone(),
                 });
             }

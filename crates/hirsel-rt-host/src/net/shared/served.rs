@@ -209,7 +209,6 @@ impl Served {
                     effective_out: ptr::null_mut(),
                     info_out: ptr::null_mut(),
                     rx_stamp_out: ptr::null_mut(),
-                    tx_stamp_out: ptr::null_mut(),
                 },
                 rx_stamp: RxStampAbi::encode(None),
                 request: Request {

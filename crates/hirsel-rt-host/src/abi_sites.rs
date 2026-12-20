@@ -32,8 +32,6 @@ pub unsafe extern "C" fn hirsel_core_os_process_set_sources(
     unsafe { (*process).sources = sources };
 }
 
-pub use crate::entry::hirsel_core_os_run_with_sources;
-
 /// Format a source site as `logical-name:line:column`, or `None` when unbound.
 /// # Safety
 /// Same borrowed table contract as `set_sources`.

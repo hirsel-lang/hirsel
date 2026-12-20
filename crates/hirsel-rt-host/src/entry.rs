@@ -11,8 +11,7 @@ pub use defaults::{hirsel_core_os_process_new, hirsel_core_os_run, run_with_prob
 #[path = "entry_fixture.rs"]
 pub mod fixture;
 pub use config::{
-    LoaderGrants, OsConfig, SocketActivation, hirsel_core_entry_grant,
-    hirsel_core_entry_grants_present,
+    OsConfig, SocketActivation, hirsel_core_entry_grant, hirsel_core_entry_grants_present,
 };
 pub use hirsel_core_ids::launch::GrantKind;
 #[path = "entry_grants.rs"]
@@ -105,7 +104,6 @@ pub unsafe extern "C" fn hirsel_core_capability_handle(
     // SAFETY: the caller supplies the live context and grant.
     unsafe { capability_provider_and_handle(context, handle).1 }
 }
-pub use crate::host_ops::hirsel_core_stream_is_terminal;
 
 /// Operations required by a live Process grant. The generated launcher names
 /// this table only when main can receive Process.
@@ -210,8 +208,6 @@ unsafe extern "C" {
     fn hirsel_core_run(config: *const Config, entry: Entry) -> u8;
 }
 
-#[cfg(feature = "testing")]
-pub use launch_options::hirsel_core_test_set_launch;
 pub use launch_options::{ServingStartup, launch_with};
 
 /// An OS launch's run: the registered test launch, else `hirsel_core_run`.

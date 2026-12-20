@@ -23,7 +23,6 @@ pub use own::{hirsel_core_place_enter, hirsel_core_place_leave};
 pub(crate) struct Runner {
     pub(crate) startup: std::sync::OnceLock<std::sync::Arc<ServingStartup>>,
     factory: std::sync::OnceLock<FactoryEntry>,
-    install: std::sync::OnceLock<ClassInstall>,
     prepare_fields: std::sync::OnceLock<Box<[u8]>>,
     generations: leases::Generations,
     adopted: std::sync::OnceLock<Box<adopted::Directory>>,
@@ -202,6 +201,14 @@ pub unsafe extern "C" fn hirsel_core_prepare_session(context: *mut Context) -> u
         .unwrap_or_else(|_| hirsel_rt_kernel::run_stop::stop_static(b"HostHandles"))
 }
 
+fn field_view(fields: &[u8]) -> hirsel_rt_kernel::provider::Buffer {
+    hirsel_rt_kernel::provider::Buffer {
+        data: fields.as_ptr().cast_mut(),
+        len: fields.len(),
+        capacity: 0,
+    }
+}
+
 /// # Safety
 /// The active worker pins the context and owns the fresh view carrier.
 #[unsafe(no_mangle)]
@@ -212,13 +219,8 @@ pub unsafe extern "C" fn hirsel_core_serving_fields(
 ) {
     let fields =
         unsafe { serving_input(context, entry) }.map_or(&[][..], |s| s.take_serving_fields());
-    unsafe {
-        *output = hirsel_rt_kernel::provider::Buffer {
-            data: fields.as_ptr().cast_mut(),
-            len: fields.len(),
-            capacity: 0,
-        }
-    }
+    // SAFETY: the caller supplied a fresh carrier for a borrowed view.
+    unsafe { output.write(field_view(fields)) };
 }
 
 /// Set the private fields before the one-shot Prepare entry runs.
@@ -247,123 +249,29 @@ pub unsafe extern "C" fn hirsel_core_prepare_fields(
         .and_then(|runner| runner.prepare_fields.get())
         .map_or(&[][..], Box::as_ref);
     // SAFETY: the caller supplied a fresh carrier for a borrowed view.
-    unsafe {
-        output.write(hirsel_rt_kernel::provider::Buffer {
-            data: fields.as_ptr().cast_mut(),
-            len: fields.len(),
-            capacity: 0,
-        });
-    }
+    unsafe { output.write(field_view(fields)) };
 }
 
-/// Candidate and predecessor facts supplied by the supervisor of one cold Install.
-pub struct ClassInstallInput {
-    pub digest: ContentHash,
-    pub factory_revision: ContentHash,
-    pub target: String,
-    pub allowance: u64,
-    pub store_id: (u64, u64),
-    pub claim: Vec<u8>,
-    pub retention: Vec<u8>,
-    pub predecessor_activation: u64,
-    pub predecessor_binding: ContentHash,
-    pub candidate_binding: ContentHash,
-}
-
-/// The view remains live until this Execution retires. Only its owner harvests the answer.
-pub struct ClassInstall {
-    fields: Box<[u8]>,
-    reply_max: usize,
-    reply: std::sync::OnceLock<Box<[u8]>>,
-    invalid_reply: std::sync::atomic::AtomicBool,
-}
-
-impl ClassInstall {
-    pub fn bind(
-        execution: &Execution,
-        input: ClassInstallInput,
-        reply_max: usize,
-    ) -> io::Result<&Self> {
-        use hirsel_core_ids::launch::Metadata;
-        let mut fields =
-            Metadata::embedded(Some(input.digest.0), &input.target, input.allowance, false)
-                .with_launch_identity(Some(input.factory_revision.0), true)
-                .with_store_id(Some(input.store_id))
-                .with_move_envelope(input.claim)
-                .with_retention(input.retention)
-                .serving_fields();
-        fields.extend_from_slice(&input.predecessor_activation.to_le_bytes());
-        for binding in [input.predecessor_binding, input.candidate_binding] {
-            fields.extend_from_slice(&32u32.to_le_bytes());
-            fields.extend_from_slice(&binding.0);
-        }
-        let slot = &runner(execution).install;
-        slot.set(Self {
-            fields: fields.into_boxed_slice(),
-            reply_max,
-            reply: Default::default(),
-            invalid_reply: false.into(),
-        })
-        .map_err(|_| io::ErrorKind::AlreadyExists)?;
-        #[expect(clippy::expect_used, reason = "set succeeded just above")]
-        let installed = slot.get().expect("installed above");
-        Ok(installed)
-    }
-
-    /// The supervisor reads this after all Units retire. A second or oversized
-    /// write invalidates the first answer as well.
-    pub fn answer(&self) -> Option<&[u8]> {
-        (!self
-            .invalid_reply
-            .load(std::sync::atomic::Ordering::Acquire))
-        .then(|| self.reply.get().map(Box::as_ref))
-        .flatten()
-    }
-}
-
+/// This host has no class installation session. The Runner borrows an empty view.
 /// # Safety
-/// The checked Runner lends its live context and a fresh view carrier.
+/// The caller supplies writable storage for a fresh view carrier.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn hirsel_core_class_install_fields(
-    context: *const Context,
+    _context: *const Context,
     output: *mut hirsel_rt_kernel::provider::Buffer,
 ) {
-    let fields = owner(unsafe { &*context })
-        .and_then(installed)
-        .and_then(|runner| runner.install.get())
-        .map_or(&[][..], |install| &install.fields);
-    unsafe {
-        output.write(hirsel_rt_kernel::provider::Buffer {
-            data: fields.as_ptr().cast_mut(),
-            len: fields.len(),
-            capacity: 0,
-        });
-    }
+    // SAFETY: the caller supplied a fresh carrier for a borrowed view.
+    unsafe { output.write(field_view(&[])) };
 }
 
+/// No class installation session can receive the reply.
 /// # Safety
 /// The checked Runner lends its live context and an immutable Bytes value for this call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn hirsel_core_class_install_reply(
-    context: *const Context,
-    reply: *const hirsel_rt_kernel::provider::Buffer,
+    _context: *const Context,
+    _reply: *const hirsel_rt_kernel::provider::Buffer,
 ) -> bool {
-    let Some(install) = owner(unsafe { &*context })
-        .and_then(installed)
-        .and_then(|runner| runner.install.get())
-    else {
-        return false;
-    };
-    let reply = unsafe { &*reply };
-    if reply.len != 0 && reply.len <= install.reply_max && install.reply.get().is_none() {
-        let bytes = unsafe { std::slice::from_raw_parts(reply.data, reply.len) };
-        if install.reply.set(bytes.into()).is_ok() {
-            return true;
-        }
-    }
-    install
-        .invalid_reply
-        .store(true, std::sync::atomic::Ordering::Release);
     false
 }
 

@@ -2,8 +2,7 @@
 use super::*;
 use hirsel_core_net::tcp_options::{
     OPTION_UNSUPPORTED, RECORDING_UNSUPPORTED, RxStampAbi, SocketCeiling, TcpEffectiveOptionsAbi,
-    TcpInfoAbi, TcpOptionUpdate, TcpOptionsAbi, TxStampAbi, validate_tcp_option_update,
-    validate_tcp_options,
+    TcpInfoAbi, TcpOptionUpdate, TcpOptionsAbi, validate_tcp_option_update, validate_tcp_options,
 };
 
 /// Extension request for TCP options/info/timestamp calls on served ports.
@@ -22,7 +21,6 @@ pub struct TcpOptionRequest {
     pub effective_out: *mut TcpEffectiveOptionsAbi,
     pub info_out: *mut TcpInfoAbi,
     pub rx_stamp_out: *mut RxStampAbi,
-    pub tx_stamp_out: *mut TxStampAbi,
 }
 
 #[inline]
@@ -355,7 +353,6 @@ unsafe fn open_with_provider(
             effective_out: ptr::null_mut(),
             info_out: ptr::null_mut(),
             rx_stamp_out: ptr::null_mut(),
-            tx_stamp_out: ptr::null_mut(),
         };
         let mut request = Request {
             operation: op,
@@ -474,7 +471,6 @@ unsafe fn served_socket_op(
             effective_out,
             info_out,
             rx_stamp_out,
-            tx_stamp_out: ptr::null_mut(),
         };
         let mut request = Request {
             operation: op,

@@ -55,8 +55,6 @@ pub mod resolver;
 pub(crate) mod tcp_options;
 pub(crate) mod tcp_stamps;
 pub mod trust;
-#[cfg(target_os = "linux")]
-pub use linux::file::register_file_buffers;
 
 pub(crate) const TIED_FILE_WRITES: bool = cfg!(target_os = "linux");
 
