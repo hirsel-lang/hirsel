@@ -1,83 +1,13 @@
 use crate::Action;
 use crate::requests::*;
 
-#[derive(Clone, Copy, Debug)]
-pub(crate) enum ReadContract {
-    Retirement,
-    Restore,
-    Help,
-    Version,
-    Upgrade,
-    ToolchainRead,
-    ToolchainSetup,
-    PackageEdit,
-    Deploy,
-    Decision,
-    Inspect,
-    Operation,
-    TapeCapture,
-    TapeExport,
-    TapePrune,
-    TapeVerify,
-    Workloads,
-    Node,
-    Workload,
-    Lifecycle,
-    TelemetryTail,
-    DevStream,
-    DevControl,
-    DevWait,
-    DevStop,
-    Rehearsal,
-    Execute,
-    Check,
-    Eval,
-    Fix,
-    Build,
-    Test,
-    RegistryRead,
-    RegistrySubmit,
-    RegistryKeygen,
-    Discovery,
-    DocsRead,
-    DocsDump,
-    ConfigExport,
-    DataCheck,
-    LockInspect,
-    CacheRead,
-    CacheWrite,
-    VendorRead,
-    Audit,
-    SecretRead,
-    FrontEdit,
-    OperatorKeys,
-    OperatorRevoke,
-    QuotaRead,
-    QuotaWrite,
-    ProfQuery,
-    CoverageRead,
-    InspectInterface,
-    ProductBuild,
-    EnvRead,
-    ExplainRead,
-    SdkSchema,
-    DevTraceStream,
-    StoreRead,
-    StoreExport,
-    StoreCustody,
-    FleetDev,
-    FleetRead,
-    FleetSubmit,
-    FleetSim,
-}
-
 #[derive(Debug)]
 pub struct CommandSpec {
     pub name: &'static str,
     pub(super) usage: &'static str,
     pub(super) first_day: bool,
     pub(super) description: &'static str,
-    pub(crate) contract: Option<ReadContract>,
+    pub(crate) contract: hirsel_envelope::ContractMode,
     pub exits: crate::Exits,
     pub(super) schema: &'static dyn CommandSchema,
 }
@@ -88,47 +18,15 @@ pub struct Request<T> {
     pub options: Vec<T>,
     pub positional: Option<String>,
     pub arguments: Vec<String>,
-    pub typed: Vec<(T, Vec<String>)>,
+    pub option_words: Vec<String>,
 }
 
 impl<T> Request<T> {
-    pub fn rerun(&self) -> CommandLine {
-        let mut head = vec!["hirsel".to_owned()];
-        head.extend(self.command.name.split(' ').map(str::to_owned));
-        head.extend(self.positional.iter().chain(&self.arguments).cloned());
-        CommandLine {
-            head,
-            options: self.typed.iter().map(|(_, words)| words.clone()).collect(),
-        }
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CommandLine {
-    head: Vec<String>,
-    options: Vec<Vec<String>>,
-}
-
-impl CommandLine {
-    /// `--flag` drops every `--flag`; `--flag=PREFIX` drops values starting with `PREFIX`.
-    pub fn argv(&self, drop: &[&str], add: &[String]) -> Vec<String> {
-        let dropped = |words: &[String]| {
-            drop.iter().any(|name| match name.split_once('=') {
-                Some((flag, prefix)) => {
-                    words[0] == flag && words.get(1).is_some_and(|value| value.starts_with(prefix))
-                }
-                None => words[0] == *name,
-            })
-        };
-        let mut argv = self.head.clone();
-        argv.extend(
-            self.options
-                .iter()
-                .filter(|words| !dropped(words))
-                .flatten()
-                .cloned(),
-        );
-        argv.extend(add.iter().cloned());
+    pub fn rerun(&self) -> Vec<String> {
+        let mut argv = vec!["hirsel".to_owned()];
+        argv.extend(self.command.name.split(' ').map(str::to_owned));
+        argv.extend(self.positional.iter().chain(&self.arguments).cloned());
+        argv.extend_from_slice(&self.option_words);
         argv
     }
 }
@@ -237,8 +135,7 @@ impl Value {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Multiplicity {
     Once,
     Repeatable,
@@ -249,11 +146,7 @@ pub(super) enum Multiplicity {
 pub enum ParseError {
     UnknownCommand(String),
     Arguments(String),
-    Duplicate {
-        option: &'static str,
-        positional: Option<String>,
-        wait: bool,
-    },
+    Duplicate { option: &'static str },
 }
 
 impl ParseError {
@@ -312,8 +205,6 @@ pub(super) trait CommandSchema: std::fmt::Debug + Sync {
     ) -> Result<Action, ParseError>;
 
     fn positionals(&self) -> Positionals;
-
-    fn describe(&self) -> serde_json::Value;
 
     fn write_help(&self, out: &mut String);
 }

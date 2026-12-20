@@ -1,6 +1,5 @@
 use super::*;
 use crate::launcher::spawn::layout::Dev;
-use hirsel_launch::places::Harness;
 use ingress::{Ingress, Notice, WAKE_WAITERS};
 use session::{HostCommand, PlaceReady, write_frame};
 use std::sync::{Arc, Mutex};
@@ -282,7 +281,6 @@ fn spawn_child(
     role: Role,
     stdout: RawFd,
     timing: DevTiming,
-    places: Option<&Harness>,
 ) -> io::Result<DevChild> {
     prepare_environment(&mut command);
     command.env("HIRSEL_HOST_PID", std::process::id().to_string());
@@ -296,14 +294,6 @@ fn spawn_child(
     services.require_unhosted_places()?;
     services.designate(&mut command)?;
     let ceiling = services.resolver;
-    if let (Some(grants), Some(places)) = (&services.places, places) {
-        let target = hirsel_core_ids::launch::FIRST_INHERITED_FD;
-        slots.push((
-            above_launch_slots(places.stream(grants.seed)?.as_raw_fd())?,
-            Dev::Places,
-        ));
-        command.env(hirsel_core_ids::launch::PLACES_ENV, target.to_string());
-    }
     match role {
         Role::Plain(listener) => {
             slots.push((above_launch_slots(listener.as_raw_fd())?, Dev::Listener));
@@ -427,7 +417,6 @@ pub fn start_plain(
     workdir: &Path,
     listener: &TcpListener,
     timing: DevTiming,
-    places: Option<&Harness>,
 ) -> io::Result<DevChild> {
     spawn_child(
         command,
@@ -435,7 +424,6 @@ pub fn start_plain(
         Role::Plain(listener),
         libc::STDERR_FILENO,
         timing,
-        places,
     )
 }
 
@@ -447,7 +435,6 @@ pub fn open(
     store_fd: RawFd,
     validate: impl FnOnce(&PlaceReady) -> Result<(), Box<dyn std::error::Error>>,
     timing: DevTiming,
-    places: Option<&Harness>,
     telemetry: Option<dev_telemetry::Session>,
     stopped: impl Fn() -> bool,
 ) -> io::Result<Open> {
@@ -469,7 +456,6 @@ pub fn open(
         Role::Serving(scratch, store_fd, telemetry),
         libc::STDERR_FILENO,
         timing,
-        places,
     )?;
     let deadline = Instant::now() + timing.ready;
     while !stopped() && Instant::now() < deadline {

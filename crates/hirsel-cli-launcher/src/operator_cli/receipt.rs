@@ -1,5 +1,5 @@
+use crate::finite::Failure;
 use crate::launcher::session::Wire;
-use hirsel_cli_output::Failure;
 use hirsel_core_ids::hex;
 use serde::Serialize;
 use sha2::{Digest, Sha256};

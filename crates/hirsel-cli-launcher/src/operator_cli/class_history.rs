@@ -1,7 +1,7 @@
 use super::{context, helper_output, installed, store_process};
+use crate::finite::{Effect, Envelope, Failure, NextAction, RefusalCode};
 use crate::operator::{Answer, Ask};
 use hirsel_cli_args::{FleetOption as O, Request};
-use hirsel_cli_output::{Effect, Envelope, Failure, NextAction, RefusalCode};
 use hirsel_core_ids::hex;
 use serde_json::json;
 use std::{fs::File, io::Read, path::Path};
@@ -11,7 +11,7 @@ pub fn run(req: Request<O>) -> i32 {
     if let Err(mut failure) = submit(&req, &mut env) {
         if env.outcome.effect == Effect::Possible {
             failure.next.push(NextAction::Argv {
-                argv: req.rerun().argv(&[], &[]),
+                argv: req.rerun(),
                 method: Some(req.command.name.into()),
                 summary: Some("retry the identical request against the same Fleet".into()),
             });
@@ -189,11 +189,14 @@ mod tests {
                     }
                 }
                 let hirsel_cli_args::Action::Invoke(hirsel_cli_args::Invocation::Fleet(req)) =
-                    hirsel_cli_args::parse(args.into_iter().map(str::to_owned)).unwrap()
+                    hirsel_cli_args::parse(args.iter().copied().map(str::to_owned)).unwrap()
                 else {
                     panic!("expected Fleet command")
                 };
+                args.insert(0, "hirsel");
+                assert_eq!(req.rerun(), args);
                 let mut env = helper_output::envelope(req.command.name);
+                assert_eq!(env.contract, hirsel_envelope::ContractMode::Submit);
                 let error = submit(&req, &mut env).unwrap_err();
                 assert_eq!(error.field(), Some(&flag[2..]));
                 assert_eq!(error.exit_code(), 2);

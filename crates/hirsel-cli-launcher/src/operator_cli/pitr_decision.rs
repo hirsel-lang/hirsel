@@ -101,7 +101,7 @@ pub(super) fn once<T: Serialize + DeserializeOwned + PartialEq>(
     }
 }
 fn observe(path: &Path, plan: &StorePlan, env: &mut Envelope) -> Result<bool, Failure> {
-    use hirsel_cli_output::Effect;
+    use crate::finite::Effect;
     plan.held(env);
     if let Some(approved) = read::<bool>(&path.with_extension("decision.json"))? {
         if approved {
@@ -181,9 +181,9 @@ struct HostPlan {
 struct RestoreReply {
     target: Option<serde_json::Value>,
     operation: Option<serde_json::Value>,
-    outcome: hirsel_cli_output::Outcome,
+    outcome: crate::finite::Outcome,
     result: Option<serde_json::Value>,
-    next: Vec<hirsel_cli_output::NextAction>,
+    next: Vec<crate::finite::NextAction>,
     held: serde_json::Value,
 }
 
@@ -238,8 +238,8 @@ pub fn host_exchange(
     }
     for action in &mut next {
         match action {
-            hirsel_cli_output::NextAction::OpDecide { argv, .. }
-            | hirsel_cli_output::NextAction::Argv { argv, .. } => {
+            crate::finite::NextAction::OpDecide { argv, .. }
+            | crate::finite::NextAction::Argv { argv, .. } => {
                 argv.push("--context".into());
                 argv.push(context.to_owned());
             }
@@ -375,10 +375,8 @@ fn host_reply(state: &Path, operations: &Path, ask: Ask) -> Result<RestoreReply,
 
 pub fn restore_refusal(failure: &Failure) -> Class {
     match failure.refusal.exit_class {
-        hirsel_cli_output::ExitClass::Invalid | hirsel_cli_output::ExitClass::NeedsFlag => {
-            Class::Invalid
-        }
-        hirsel_cli_output::ExitClass::Blocked => Class::Busy,
+        crate::finite::ExitClass::Invalid | crate::finite::ExitClass::NeedsFlag => Class::Invalid,
+        crate::finite::ExitClass::Blocked => Class::Busy,
         _ => Class::Store,
     }
 }

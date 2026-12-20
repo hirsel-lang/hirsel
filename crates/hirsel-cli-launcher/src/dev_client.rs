@@ -1,5 +1,5 @@
+use crate::finite::{Envelope, Failure, RefusalCode};
 use crate::launcher::session::{DeskBoundary, DeskTarget};
-use hirsel_cli_output::{Envelope, Failure, RefusalCode};
 use hirsel_envelope::StreamKind;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};

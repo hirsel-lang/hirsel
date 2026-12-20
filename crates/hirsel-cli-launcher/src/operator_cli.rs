@@ -1,7 +1,7 @@
+use crate::finite;
 use crate::launcher::session::Wire;
 use crate::operator::{self, Answer, Ask, Class};
 use hirsel_cli_args::{CompilerOption, HostOption, LauncherOption, ReplayExport, Request};
-use hirsel_cli_output as finite;
 use hirsel_code_admission::code_store::CodeStore;
 use hirsel_code_admission::parse_root;
 use hirsel_core_ids::ContentHash;
@@ -17,7 +17,7 @@ pub mod config;
 pub mod context;
 pub(crate) mod control_bucket;
 
-pub fn secret_state(selected: Option<&str>) -> Result<PathBuf, hirsel_cli_output::Failure> {
+pub fn secret_state(selected: Option<&str>) -> Result<PathBuf, crate::finite::Failure> {
     Ok(context::Target::resolve(selected)?.state()?.to_owned())
 }
 #[path = "tape_desk.rs"]
@@ -88,7 +88,7 @@ pub fn host(
             options,
             positional: None,
             arguments: Vec::new(),
-            typed: Vec::new(),
+            option_words: Vec::new(),
         },
     )
 }
@@ -262,11 +262,11 @@ impl Replay {
 }
 
 pub fn replay(invocation: Request<CompilerOption>) -> Result<i32, Error> {
-    use hirsel_cli_output::{Envelope, Failure};
+    use crate::finite::{Envelope, Failure};
     use serde_json::json;
     let machine = invocation.options.contains(&CompilerOption::Json);
     let mut env = Envelope::read("tape replay");
-    env.contract = hirsel_cli_output::ContractMode::Execute;
+    env.contract = crate::finite::ContractMode::Execute;
     let action = || -> Result<(), Failure> {
         let Replay {
             state,
@@ -280,28 +280,22 @@ pub fn replay(invocation: Request<CompilerOption>) -> Result<i32, Error> {
         let state =
             state.ok_or_else(|| Failure::input("state", "select the host's state directory"))?;
         let (tape_id, digest) = crate::tape_cli::run_route(&tape).map_err(|e| {
-            Failure::negative(
-                hirsel_cli_output::RefusalCode::TapeUnreadable,
-                &e.to_string(),
-            )
+            Failure::negative(crate::finite::RefusalCode::TapeUnreadable, &e.to_string())
         })?;
         let gone = || {
             Failure::negative(
-                hirsel_cli_output::RefusalCode::ImageGone,
+                crate::finite::RefusalCode::ImageGone,
                 "the recording's retained image is unavailable",
             )
         };
         let assembly = match resolve_pin(&state, tape_id).map_err(|e| {
-            Failure::blocked(
-                hirsel_cli_output::RefusalCode::PinUnavailable,
-                &e.to_string(),
-            )
+            Failure::blocked(crate::finite::RefusalCode::PinUnavailable, &e.to_string())
         })? {
             Pin::Found(assembly) => assembly,
             Pin::Gone => return Err(gone()),
             Pin::Unavailable(why) => {
                 return Err(Failure::blocked(
-                    hirsel_cli_output::RefusalCode::PinUnavailable,
+                    crate::finite::RefusalCode::PinUnavailable,
                     &why,
                 ));
             }
@@ -359,11 +353,11 @@ pub fn replay(invocation: Request<CompilerOption>) -> Result<i32, Error> {
         env.set_result(json!({"assembly":assembly.to_string(),"guest":{"exit":status.code(),"signal":status.signal()}}));
         if !status.success() {
             return Err(Failure::negative(
-                hirsel_cli_output::RefusalCode::ReplayRefused,
+                crate::finite::RefusalCode::ReplayRefused,
                 "the pinned image did not seal the replay",
             ));
         }
-        env.set_outcome("Sealed", hirsel_cli_output::Effect::None);
+        env.set_outcome("Sealed", crate::finite::Effect::None);
         Ok(())
     };
     if let Err(error) = action() {

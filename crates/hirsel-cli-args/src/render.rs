@@ -1,8 +1,5 @@
-use hirsel_envelope::{
-    ContractMode, DiagnosticKind, Envelope, ExitClass, RefusalCode, RetryPolicy, StreamRecord,
-};
+use hirsel_envelope::{Envelope, StreamRecord};
 use serde::Serialize;
-use serde_json::json;
 use std::ffi::OsStr;
 
 pub fn emit_json<R: Serialize>(envelope: &mut Envelope<R>) -> i32 {
@@ -85,44 +82,4 @@ pub fn detect_json_invocation<T: AsRef<OsStr>>(args: &[T]) -> Option<(String, bo
         .unwrap_or_else(|| "hirsel".to_owned());
     let stream = is_stream_command(&command);
     Some((command, stream))
-}
-
-pub fn emit_startup_failure<T: AsRef<OsStr>>(
-    args: &[T],
-    code: RefusalCode,
-    exit_class: ExitClass,
-    kind: DiagnosticKind,
-    message: impl Into<String>,
-    field: Option<String>,
-) -> Option<i32> {
-    let (command, stream) = detect_json_invocation(args)?;
-    let mut contract = crate::default_contract(&command);
-    if contract == ContractMode::Submit
-        && args
-            .iter()
-            .map(AsRef::as_ref)
-            .take_while(|arg| *arg != "--")
-            .any(|arg| arg == "--dry-run" || arg == "--plan")
-    {
-        contract = ContractMode::Plan;
-    }
-    let mut env: Envelope<()> = Envelope::ok(command.clone(), contract, None);
-    let (exit_class, retry) =
-        if crate::exits::is_registry(&command) && exit_class == ExitClass::Blocked {
-            (
-                ExitClass::Transient,
-                RetryPolicy::After { after_seconds: 1 },
-            )
-        } else if exit_class == ExitClass::Blocked {
-            (exit_class, RetryPolicy::Read)
-        } else {
-            (exit_class, RetryPolicy::None)
-        };
-    env.fail_simple(code, exit_class, kind, message, retry, field);
-    let exit = if stream {
-        emit_stream_end(json!({"command": command}), &mut env)
-    } else {
-        emit_json(&mut env)
-    };
-    Some(exit)
 }

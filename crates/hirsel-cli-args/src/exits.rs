@@ -39,10 +39,6 @@ impl Exits {
         codes.dedup();
         codes
     }
-
-    pub fn forwards(&self) -> bool {
-        self.forwards
-    }
 }
 
 pub fn is_registry(command: &str) -> bool {

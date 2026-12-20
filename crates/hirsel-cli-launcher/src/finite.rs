@@ -1,9 +1,8 @@
-use hirsel_cli_args::{self as cli, HelpOption, ParseError, Request};
+use hirsel_cli_args as cli;
 pub use hirsel_envelope::{
     ContractMode, Diagnostic, DiagnosticKind, DiagnosticSeverity, Effect, ExitClass, NextAction,
-    Outcome, Refusal, RefusalCode, RepairFact, RetryPolicy, SCHEMA_VERSION,
+    Outcome, Refusal, RefusalCode, RetryPolicy,
 };
-use serde::Serialize;
 use serde_json::{Value, json};
 use std::borrow::Cow;
 use std::fmt::{Display, Write};
@@ -14,14 +13,6 @@ pub struct Failure {
     pub diagnostics: Vec<Diagnostic>,
     pub next: Vec<NextAction>,
     pub exit_override: Option<i32>,
-    pub rerun: Option<Rerun>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Rerun {
-    pub drop: Vec<&'static str>,
-    pub add: Vec<String>,
-    pub summary: &'static str,
 }
 
 impl std::fmt::Debug for Failure {
@@ -39,30 +30,6 @@ impl Display for Failure {
 impl std::error::Error for Failure {}
 
 impl Failure {
-    pub fn budget(
-        field: &str,
-        message: impl Display,
-        knob: Option<&str>,
-        amount: u128,
-        limit: u64,
-        unit: &str,
-    ) -> Self {
-        let mut failure = Self::new(
-            RefusalCode::Full,
-            ExitClass::Invalid,
-            message,
-            RetryPolicy::None,
-            Some(field.to_owned()),
-        );
-        failure.diagnostics[0].repair = Some(RepairFact::BudgetExceeded {
-            knob: knob.map(str::to_owned),
-            amount: Some(amount.into()),
-            limit,
-            unit: unit.to_owned(),
-        });
-        failure
-    }
-
     pub fn new(
         code: RefusalCode,
         exit_class: ExitClass,
@@ -77,7 +44,6 @@ impl Failure {
             diagnostics: vec![diag],
             next: Vec::new(),
             exit_override: None,
-            rerun: None,
         }
     }
 
@@ -93,34 +59,7 @@ impl Failure {
             diagnostics,
             next: Vec::new(),
             exit_override: None,
-            rerun: None,
         }
-    }
-
-    pub fn with_next(mut self, next: Vec<NextAction>) -> Self {
-        self.next = next;
-        self
-    }
-
-    pub fn with_rerun(mut self, drop: &[&'static str], add: Vec<String>) -> Self {
-        self.rerun = Some(Rerun {
-            drop: drop.to_vec(),
-            add,
-            summary: "rerun with consent",
-        });
-        self
-    }
-
-    pub fn with_edits(mut self, edits: Vec<NextAction>) -> Self {
-        if !edits.is_empty() {
-            self.next.extend(edits);
-            self.rerun = Some(Rerun {
-                drop: Vec::new(),
-                add: Vec::new(),
-                summary: "rerun after the edit",
-            });
-        }
-        self
     }
 
     pub fn with_exit(mut self, exit: i32) -> Self {
@@ -128,6 +67,7 @@ impl Failure {
         self
     }
 
+    #[cfg(test)]
     pub fn field(&self) -> Option<&str> {
         self.refusal.field.as_deref()
     }
@@ -145,38 +85,6 @@ impl Failure {
             RetryPolicy::None,
             Some(field.to_owned()),
         )
-    }
-
-    pub fn unsupported_version(detail: impl Display) -> Self {
-        Self::new(
-            RefusalCode::UnsupportedEnvelopeVersion,
-            ExitClass::Invalid,
-            detail,
-            RetryPolicy::None,
-            Some("v".to_owned()),
-        )
-    }
-
-    pub fn compiler_resource(detail: &str) -> Self {
-        Self::new(
-            RefusalCode::CompilerResourceRefused,
-            ExitClass::Invalid,
-            detail,
-            RetryPolicy::None,
-            None,
-        )
-    }
-
-    pub fn without_detail(mut self) -> Self {
-        let redacted = Refusal::redacted(
-            self.refusal.code,
-            self.refusal.exit_class,
-            "lifecycle observation did not complete",
-            self.refusal.retry,
-        );
-        self.diagnostics = vec![Diagnostic::from_refusal(&redacted)];
-        self.refusal = redacted;
-        self
     }
 
     pub fn context(detail: impl Display) -> Self {
@@ -197,10 +105,6 @@ impl Failure {
         Self::new(code, ExitClass::Negative, detail, RetryPolicy::None, None)
     }
 
-    pub fn needs_flag(code: RefusalCode, detail: &str) -> Self {
-        Self::new(code, ExitClass::NeedsFlag, detail, RetryPolicy::None, None)
-    }
-
     pub fn blocked(code: RefusalCode, detail: &str) -> Self {
         Self::new(code, ExitClass::Blocked, detail, RetryPolicy::Read, None)
     }
@@ -213,24 +117,6 @@ impl Failure {
             RetryPolicy::None,
             None,
         )
-    }
-
-    pub fn recipe_not_local(detail: impl Display) -> Self {
-        Self::new(
-            RefusalCode::RecipeNotLocal,
-            ExitClass::Invalid,
-            detail,
-            RetryPolicy::None,
-            Some("code-store".to_owned()),
-        )
-    }
-
-    pub fn is_recipe_not_local(&self) -> bool {
-        self.refusal.code == RefusalCode::RecipeNotLocal
-    }
-
-    pub fn needs_decision(&self) -> bool {
-        self.refusal.code == RefusalCode::DecisionInputRequired
     }
 
     pub fn disconnected() -> Self {
@@ -281,28 +167,10 @@ pub fn next_op_decide(operation: impl Into<String>, plan_digest: Option<String>)
     }
 }
 
-pub fn next_op_get(operation: impl Into<String>) -> NextAction {
-    let operation = operation.into();
-    NextAction::Argv {
-        argv: vec!["hirsel".into(), "op".into(), "get".into(), operation],
-        method: Some("op get".into()),
-        summary: None,
-    }
-}
-
-pub fn next_command(command: &str) -> NextAction {
-    NextAction::Argv {
-        argv: command.split_whitespace().map(str::to_owned).collect(),
-        method: None,
-        summary: None,
-    }
-}
-
 #[derive(Clone, Debug)]
 pub struct Envelope {
     pub inner: hirsel_envelope::Envelope<Value>,
     pub text: Vec<String>,
-    pub rerun: Option<cli::CommandLine>,
 }
 
 impl Deref for Envelope {
@@ -318,18 +186,11 @@ impl DerefMut for Envelope {
     }
 }
 
-impl Serialize for Envelope {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        self.inner.serialize(serializer)
-    }
-}
-
 impl Envelope {
     pub fn read(command: impl Into<Cow<'static, str>>) -> Self {
         Self {
             inner: hirsel_envelope::Envelope::read(command),
             text: Vec::new(),
-            rerun: None,
         }
     }
 
@@ -338,29 +199,14 @@ impl Envelope {
         self.inner
             .fail_with_exit(exit, failure.refusal, failure.diagnostics);
         self.inner.next.extend(failure.next);
-        if let (Some(rerun), Some(line)) = (failure.rerun, &self.rerun) {
-            self.inner.next.push(NextAction::Argv {
-                argv: line.argv(&rerun.drop, &rerun.add),
-                method: None,
-                summary: Some(rerun.summary.to_owned()),
-            });
-        }
     }
 
     pub fn set_target(&mut self, value: Value) {
         self.inner.target = if value.is_null() { None } else { Some(value) };
     }
 
-    pub fn target_mut(&mut self) -> &mut Value {
-        self.inner.target.get_or_insert_with(|| json!({}))
-    }
-
     pub fn set_operation(&mut self, value: Value) {
         self.inner.operation = if value.is_null() { None } else { Some(value) };
-    }
-
-    pub fn operation_mut(&mut self) -> &mut Value {
-        self.inner.operation.get_or_insert_with(|| json!({}))
     }
 
     pub fn set_result(&mut self, value: Value) {
@@ -381,32 +227,21 @@ impl Envelope {
     }
 
     pub fn render(&mut self, machine: bool) -> i32 {
-        self.render_output(machine, false)
-    }
-
-    pub fn render_usage_error(&mut self, machine: bool) -> i32 {
-        self.render_output(machine, true)
-    }
-
-    fn render_output(&mut self, machine: bool, usage_error: bool) -> i32 {
-        self.inner.normalize();
         if machine {
             return cli::render::emit_json(&mut self.inner);
         }
+        self.inner.normalize();
         cli::exits::admit(&self.inner.command, self.inner.exit);
-        if let Some(error) = &self.inner.error {
-            if !matches!(error.exit_class, ExitClass::NeedsFlag) {
-                eprintln!("hirsel: {}: {}", error.code, error.message);
-            }
-            if usage_error {
-                return self.inner.exit;
-            }
+        if let Some(error) = &self.inner.error
+            && error.exit_class != ExitClass::NeedsFlag
+        {
+            eprintln!("hirsel: {}: {}", error.code, error.message);
         }
-        print!("{}", self.human());
+        hirsel_guard::output::write(false, format_args!("{}", self.human()));
         self.inner.exit
     }
 
-    pub fn human(&self) -> String {
+    fn human(&self) -> String {
         let mut out = String::new();
         let kind = &self.inner.outcome.kind;
         let effect = self.inner.outcome.effect.as_str();
@@ -443,12 +278,7 @@ impl Envelope {
                 }
             }
         }
-        if result["action"].is_string() && result["plan_digest"].is_string() {
-            write_package_plan(&mut out, &result["plan"]);
-            for key in ["committed", "pending", "plan_digest"] {
-                write_field(&mut out, key, &result[key]);
-            }
-        } else if let Some(fields) = result.as_object() {
+        if let Some(fields) = result.as_object() {
             for (name, value) in fields {
                 write_field(&mut out, name, value);
             }
@@ -502,7 +332,7 @@ impl Envelope {
     }
 }
 
-pub fn shell_words(argv: &[String]) -> String {
+fn shell_words(argv: &[String]) -> String {
     let words: Vec<String> = argv
         .iter()
         .map(|word| {
@@ -579,191 +409,5 @@ fn write_field(out: &mut String, name: &str, value: &Value) {
                 writeln!(out, "  {display}").unwrap();
             }
         }
-    }
-}
-
-fn write_package_plan(out: &mut String, plan: &Value) {
-    if let Some(packages) = plan["exports"].as_object() {
-        for (package, exports) in packages {
-            let Some(changes) = exports.as_object().filter(|changes| !changes.is_empty()) else {
-                continue;
-            };
-            writeln!(out, "{} exports", terminal_text(package)).unwrap();
-            for (path, change) in changes {
-                for (field, sign) in [("before", '-'), ("after", '+')] {
-                    if let Some(signature) = leaf(&change[field]) {
-                        writeln!(out, "  {sign} {}  {signature}", terminal_text(path)).unwrap();
-                    }
-                }
-            }
-        }
-    }
-    if let Some(packages) = plan["authority"].as_object() {
-        for (package, authority) in packages {
-            let after = leaf(&authority["after"]).unwrap_or_else(|| "unknown".into());
-            let before = leaf(&authority["before"]);
-            let verdict = match before {
-                Some(before) if before != after => format!("{before} -> {after}"),
-                _ => after,
-            };
-            writeln!(out, "{} authority {verdict}", terminal_text(package)).unwrap();
-        }
-    }
-}
-
-pub fn invalid(name: &str, detail: String, json: bool) -> i32 {
-    let mut envelope = Envelope::read(name.to_owned());
-    envelope.fail(Failure::input("arguments", detail));
-    envelope.render(json)
-}
-
-pub fn invalid_parse(name: &str, error: ParseError, json: bool) -> i32 {
-    let mut env = Envelope::read(name.to_owned());
-    env.contract = cli::default_contract(name);
-    let failure = match error {
-        ParseError::UnknownCommand(command) => {
-            let (detail, suggestion) = unknown_command(&command);
-            let mut f = Failure::input("arguments", detail);
-            if let (Some(diag), Some(suggestion)) = (f.diagnostics.first_mut(), suggestion) {
-                diag.repair = Some(RepairFact::UnknownCommand {
-                    written: command,
-                    suggestion: Some(suggestion.to_owned()),
-                });
-            }
-            env.fail(f);
-            return env.render_usage_error(json);
-        }
-        ParseError::Arguments(detail) => Failure::input("arguments", detail),
-        ParseError::Duplicate {
-            option,
-            positional,
-            wait,
-        } => {
-            let store = positional.is_some_and(|s| s.starts_with("store/"));
-            env.contract = match name {
-                "op get" | "op decide" if wait => ContractMode::Wait,
-                "deploy" | "rollback" | "op decide" => ContractMode::Submit,
-                "host retire" => ContractMode::Plan,
-                _ => ContractMode::Read,
-            };
-            match name {
-                "op get" if store => {
-                    Failure::input("options", "a store operation takes --json or --wait")
-                }
-                "op get" => Failure::input(
-                    option.trim_start_matches('-'),
-                    format!("{option} given twice"),
-                ),
-                "op decide" if store => {
-                    Failure::input("options", "unexpected or duplicate store decision option")
-                }
-                "store restore" => Failure::input("arguments", "duplicate or unrelated option"),
-                _ => Failure::input("arguments", "duplicate option"),
-            }
-        }
-    };
-    env.fail(failure);
-    if json && cli::render::is_stream_command(name) {
-        return cli::render::emit_stream_end(json!({"command": name}), &mut env.inner);
-    }
-    env.render(json)
-}
-
-fn unknown_command(name: &str) -> (String, Option<&'static str>) {
-    use hirsel_envelope::spelling_distance;
-
-    let qualified = name.contains(' ');
-    let limit = (name.chars().count() / 3).max(1);
-    let nearest = cli::COMMANDS
-        .iter()
-        .map(|command| {
-            let spelling = if qualified {
-                command.name
-            } else {
-                command.name.rsplit(' ').next().unwrap_or(command.name)
-            };
-            (
-                spelling_distance(spelling, name),
-                command.name.contains(' '),
-                command.name,
-            )
-        })
-        .min()
-        .filter(|&(distance, _, _)| distance <= limit);
-    let mut detail = format!("unknown command `{name}`");
-    let suggestion = nearest.map(|(_, _, command)| {
-        use std::fmt::Write as _;
-        write!(detail, ". Did you mean `hirsel {command}`?").unwrap();
-        command
-    });
-    (detail, suggestion)
-}
-
-pub fn help(request: Request<HelpOption>) -> i32 {
-    let path = request
-        .positional
-        .into_iter()
-        .chain(request.arguments)
-        .collect::<Vec<_>>()
-        .join(" ");
-    let machine = request.options.contains(&HelpOption::Json);
-    let target = if path.is_empty() {
-        None
-    } else {
-        match cli::named(&path) {
-            Ok(cmd) => Some(cmd),
-            Err(_) => return invalid_parse("help", ParseError::UnknownCommand(path), machine),
-        }
-    };
-    schema_help(target, machine)
-}
-
-pub fn schema_help(target: Option<&cli::CommandSpec>, machine: bool) -> i32 {
-    if !machine {
-        print!("{}", cli::help(target));
-        return 0;
-    }
-    let mut envelope = Envelope::read("help");
-    let result = match target {
-        Some(cmd) => {
-            let mut described = cli::describe(cmd);
-            described["$defs"] = hirsel_envelope::schema::shared_defs();
-            described
-        }
-        None => json!({
-            "commands": cli::COMMANDS.iter().map(cli::describe).collect::<Vec<_>>(),
-            "defs": hirsel_envelope::schema::shared_defs(),
-        }),
-    };
-    envelope.set_result(result);
-    envelope.render(true)
-}
-
-pub fn located_edit(source: &[u8], edit: hirsel_envelope::Edit) -> hirsel_envelope::Edit {
-    let at = |offset: u32| {
-        let before = &source[..(offset as usize).min(source.len())];
-        let line = before.iter().filter(|b| **b == b'\n').count() + 1;
-        let start = before
-            .iter()
-            .rposition(|b| *b == b'\n')
-            .map_or(0, |i| i + 1);
-        (
-            line,
-            String::from_utf8_lossy(&before[start..]).chars().count() + 1,
-        )
-    };
-    let (line, column) = at(edit.span.start);
-    let (end_line, end_column) = at(edit.span.end);
-    let old = source
-        .get(edit.span.start as usize..edit.span.end as usize)
-        .map(|old| String::from_utf8_lossy(old).into_owned())
-        .unwrap_or_default();
-    hirsel_envelope::Edit {
-        line: Some(line),
-        column: Some(column),
-        end_line: Some(end_line),
-        end_column: Some(end_column),
-        old,
-        ..edit
     }
 }

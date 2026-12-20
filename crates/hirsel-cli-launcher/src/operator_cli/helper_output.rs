@@ -1,6 +1,4 @@
-use hirsel_cli_output::{
-    ContractMode, Effect, Envelope, ExitClass, Failure, RefusalCode, RetryPolicy,
-};
+use crate::finite::{ContractMode, Effect, Envelope, ExitClass, Failure, RefusalCode, RetryPolicy};
 use serde_json::{Value, json};
 use std::{
     fs::File,

@@ -8,14 +8,14 @@ fn replay_guest_exit_and_first_diagnostic_survive_the_envelope() {
             'replay: Damaged at block 18446744073709551615' 'replay: sealed: 3 of 17 units; opaque: 0; pruned: 14' >&2
         exit 23
     "#]);
-    let mut env = hirsel_cli_output::Envelope::read("tape replay");
+    let mut env = crate::finite::Envelope::read("tape replay");
     env.result_mut()["source"] = json!("recorded");
     super::verdict::execute(&mut command, None, None, None, false, &mut env).unwrap();
     assert_eq!(env.exit, 23);
     assert_eq!(env.outcome.kind, "Truncated");
     assert_eq!(
         env.error.as_ref().unwrap().code,
-        hirsel_cli_output::RefusalCode::ReplayRefused
+        crate::finite::RefusalCode::ReplayRefused
     );
     assert_eq!(
         env.result_ref(),
@@ -51,7 +51,7 @@ fn replay_guest_build_check_overrides_a_successful_exit() {
             "replay",
             line,
         ]);
-        let mut env = hirsel_cli_output::Envelope::read("tape replay");
+        let mut env = crate::finite::Envelope::read("tape replay");
         super::verdict::execute(&mut command, None, None, None, true, &mut env).unwrap();
         assert_eq!(env.exit, exit);
         assert_eq!(env.result_ref()["verdict"], verdict);

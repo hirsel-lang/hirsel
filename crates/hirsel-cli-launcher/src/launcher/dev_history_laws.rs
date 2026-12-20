@@ -346,7 +346,6 @@ os._exit(23)
                 |_| Ok(()),
                 timing,
                 None,
-                None,
                 || false,
             )
         };

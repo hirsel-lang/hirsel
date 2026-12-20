@@ -467,7 +467,7 @@ pub fn repeat_backup(target: &File, custody: &Path) -> Result<Option<i32>, Error
     let Some(report) = answer(&output.stdout, |r| r.option(Reader::string))? else {
         return Ok(None);
     };
-    print!("{report}");
+    hirsel_guard::output::write(false, format_args!("{report}"));
     Ok(Some(0))
 }
 

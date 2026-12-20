@@ -1,7 +1,7 @@
 use super::{Observer, PIN_WAIT, pairing, transport};
+use crate::finite::Failure;
 use crate::launcher::session::Wire;
 use crate::operator::{self, Answer, Ask, Connection};
-use hirsel_cli_output::Failure;
 use hirsel_core_ids::hex;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;

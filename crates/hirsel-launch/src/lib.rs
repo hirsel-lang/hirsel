@@ -10,15 +10,13 @@ use std::{
     process::{Command, ExitStatus},
 };
 
-pub mod places;
 #[path = "host/process_memory.rs"]
 mod process_memory;
 pub use process_memory::process_resident_bytes;
 pub mod resolver;
 mod signals;
 
-pub const ELF_SECTION: &str = ".hirsel_launch";
-pub const MACHO_SEGMENT_SECTION: &str = "__TEXT,__hirsel_launch";
+const ELF_SECTION: &str = ".hirsel_launch";
 const MACHO_SECTION: &str = "__hirsel_launch";
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
@@ -96,7 +94,7 @@ impl Services {
         })
     }
 
-    pub fn compiler_worker(&self) -> io::Result<Option<std::path::PathBuf>> {
+    fn compiler_worker(&self) -> io::Result<Option<std::path::PathBuf>> {
         self.compiler
             .then(hirsel_host_tools::compiler_executable)
             .transpose()
@@ -146,7 +144,7 @@ impl Services {
     }
 }
 
-pub fn is_executable(executable: &std::fs::File) -> bool {
+fn is_executable(executable: &std::fs::File) -> bool {
     place_word(executable).is_some()
 }
 
@@ -256,10 +254,6 @@ pub fn execute(command: &mut Command, image: &Path) -> io::Result<ExitStatus> {
 
 pub fn execute_file(command: &mut Command, image: &std::fs::File) -> io::Result<ExitStatus> {
     read_services(image)?.direct(command)?;
-    signals::status(command)
-}
-
-pub fn status(command: &mut Command) -> io::Result<ExitStatus> {
     signals::status(command)
 }
 

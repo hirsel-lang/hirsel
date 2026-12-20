@@ -816,11 +816,10 @@ fn default_route() -> h::EdgePolicy {
 #[test]
 fn a_document_refusal_names_the_line_and_column_not_the_report() {
     crate::install_settings_validator();
-    let failure = hirsel_cli_output::input::decode::<hirsel_config_schema::pkg_v1::Package>(
-        "pkg_v1.Package(\n  nmae: \"x\",\n)\n".as_bytes(),
-    )
-    .unwrap_err();
-    let message = &failure.refusal.message;
+    let bytes = b"pkg_v1.Package(\n  nmae: \"x\",\n)\n";
+    let message = h::Package::read(bytes, Default::default())
+        .unwrap_err()
+        .render(None, bytes);
     assert!(
         message.starts_with("line 2, column 3: unknown field `nmae`"),
         "{message}"

@@ -127,7 +127,6 @@ exec sleep 30",
             |report| report.check_registration(Some(version), Some(id), allowance, binding),
             timing,
             None,
-            None,
             || false,
         )
         .unwrap();

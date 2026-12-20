@@ -1,6 +1,6 @@
 use crate::dev_client::{self, CONTROL_POLL};
+use crate::finite::Failure;
 use crate::operator_cli::wait::Wait;
-use hirsel_cli_output::Failure;
 use hirsel_core_ids::{hex, launch::TELEMETRY_SINK_ENV};
 use hirsel_rt_kernel::telemetry::{self, Config, Mapping, Record};
 use serde::{Deserialize, Serialize};
@@ -755,9 +755,9 @@ pub fn observe(project: &Path, follow: bool, json: bool) -> Result<(), Failure> 
 }
 
 fn write_trace_end(subject: Value, follow: bool, session: &str, through: u64) -> io::Result<()> {
-    let mut env = hirsel_cli_output::Envelope::read("dev trace");
+    let mut env = crate::finite::Envelope::read("dev trace");
     if follow {
-        env.contract = hirsel_cli_output::ContractMode::Wait;
+        env.contract = crate::finite::ContractMode::Wait;
     }
     env.set_result(json!({"session": session, "through": through.to_string()}));
     env.inner.normalize();

@@ -158,7 +158,6 @@ fn declared_front_admission() {
             |_| Ok(()),
             timing,
             None,
-            None,
             || false,
         )
         .unwrap()

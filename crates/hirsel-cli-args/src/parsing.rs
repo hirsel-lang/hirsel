@@ -1,4 +1,4 @@
-use super::help_text::{children, describe_options, find, is_help};
+use super::help_text::{children, find, is_help};
 use super::{
     Argument, CommandSchema, CommandSpec, Invocation, Kind, Multiplicity, ParseError, Positionals,
     Request, Schema,
@@ -23,12 +23,11 @@ impl<T: Clone + std::fmt::Debug + Sync> CommandSchema for Schema<T> {
             options: Vec::new(),
             positional: None,
             arguments: Vec::new(),
-            typed: Vec::new(),
+            option_words: Vec::new(),
         };
         let mut arguments = arguments.peekable();
         let mut once_seen = std::collections::HashSet::new();
         let mut duplicate = None;
-        let mut saw_wait = false;
         while let Some(argument) = arguments.next() {
             if argument == "--" && matches!(self.positionals, Positionals::Tail) {
                 request.arguments.extend(arguments);
@@ -126,17 +125,16 @@ impl<T: Clone + std::fmt::Debug + Sync> CommandSchema for Schema<T> {
                     }
                 };
                 let canonical = option.flag.names[0];
-                saw_wait |= matches!(option.kind, Kind::OptionalWait(..));
                 if option.multiplicity == Multiplicity::Once
                     && !once_seen.insert(canonical)
                     && (duplicate.is_none() || name == "op get" && canonical == "--context")
                 {
-                    duplicate = Some((canonical, saw_wait));
+                    duplicate = Some(canonical);
                 }
                 // Consumers fold last-value options in order, which also validates
                 // overridden values and preserves precedence across related flags.
                 if name != "login" {
-                    request.typed.push((value.clone(), words));
+                    request.option_words.extend(words);
                 }
                 request.options.push(value);
             } else if request.positional.is_none()
@@ -167,37 +165,14 @@ impl<T: Clone + std::fmt::Debug + Sync> CommandSchema for Schema<T> {
                 }
             }
         }
-        if let Some((option, wait_before_duplicate)) = duplicate {
-            return Err(ParseError::Duplicate {
-                option,
-                positional: request.positional,
-                wait: if name == "op get" {
-                    saw_wait
-                } else {
-                    wait_before_duplicate
-                },
-            });
+        if let Some(option) = duplicate {
+            return Err(ParseError::Duplicate { option });
         }
         Ok(Action::Invoke((self.wrap)(request)))
     }
 
     fn positionals(&self) -> Positionals {
         self.positionals
-    }
-
-    fn describe(&self) -> serde_json::Value {
-        use serde_json::json;
-        let operands = match self.positionals {
-            Positionals::Namespace => "namespace",
-            Positionals::Operation => "host/CATALOG/REQUEST, store/ATTEMPT or @RECEIPT.json",
-            Positionals::None => "none",
-            Positionals::One => "one",
-            Positionals::Pair => "pair",
-            Positionals::OneOrPair => "one_or_pair",
-            Positionals::Many => "many",
-            Positionals::Tail => "guest_tail",
-        };
-        json!({"options": describe_options(self.options), "operands": operands})
     }
 
     fn write_help(&self, out: &mut String) {
@@ -281,15 +256,6 @@ fn select(
         command = child;
     }
     command
-}
-
-pub fn command_path(args: &[String]) -> &str {
-    match args.split_first() {
-        Some((name, rest)) => find(name)
-            .map(|command| select(command, &mut rest.iter().cloned().peekable()).name)
-            .unwrap_or(name),
-        None => "help",
-    }
 }
 
 /// A launcher may acquire a compiler only when the command's guest boundary

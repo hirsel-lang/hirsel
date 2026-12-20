@@ -308,7 +308,7 @@ fn dev_start_drops_inherited_recording_and_launch_rights() {
         .env("HIRSEL_LAW_UNLISTED", "secret")
         .env("LISTEN_FDNAMES", "front")
         .env("HIRSEL_NETWORK_SETTINGS", "/n");
-    let mut child = super::dev::start_plain(command, work, &listener, timing, None).unwrap();
+    let mut child = super::dev::start_plain(command, work, &listener, timing).unwrap();
     let end = Instant::now() + Duration::from_secs(10);
     while child.exited().unwrap().is_none() {
         assert!(Instant::now() < end, "dev child did not exit");
@@ -366,7 +366,7 @@ print $out "$ENV{PWD} $ENV{'A.B'}";
         .env("A.B", "1");
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let timing = crate::launch_settings::DevTiming::resolve(&mut Default::default(), None).unwrap();
-    let mut child = super::dev::start_plain(command, &work, &listener, timing, None).unwrap();
+    let mut child = super::dev::start_plain(command, &work, &listener, timing).unwrap();
     let end = Instant::now() + Duration::from_secs(30);
     while child.exited().unwrap().is_none() {
         assert!(Instant::now() < end, "dev slab did not exit");

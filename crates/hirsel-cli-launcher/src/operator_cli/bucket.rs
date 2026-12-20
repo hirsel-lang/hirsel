@@ -150,7 +150,7 @@ pub(super) fn credentials(role: &str, number: u32) -> Result<SecretRight, Failur
     use std::os::unix::ffi::OsStringExt;
     let missing = |field: &str| {
         Failure::blocked(
-            hirsel_cli_output::RefusalCode::CredentialsRequired,
+            crate::finite::RefusalCode::CredentialsRequired,
             &format!("missing {role}_{field}"),
         )
     };
@@ -186,7 +186,7 @@ pub(super) fn credentials(role: &str, number: u32) -> Result<SecretRight, Failur
             .is_some_and(|at| u128::from(at) > now.as_nanos())
         {
             return Err(Failure::blocked(
-                hirsel_cli_output::RefusalCode::CredentialsRequired,
+                crate::finite::RefusalCode::CredentialsRequired,
                 &format!("invalid or past {role}_SESSION_EXPIRATION"),
             ));
         }
@@ -195,7 +195,7 @@ pub(super) fn credentials(role: &str, number: u32) -> Result<SecretRight, Failur
     let document = secret_rights::credential_document(&access, &secret, &token, &expiration)
         .ok_or_else(|| {
             Failure::blocked(
-                hirsel_cli_output::RefusalCode::CredentialsRequired,
+                crate::finite::RefusalCode::CredentialsRequired,
                 &format!("{role} credentials hold a quote, backslash, control or non-ASCII byte"),
             )
         })?;
@@ -213,10 +213,9 @@ fn answer(mut cmd: std::process::Command, rights: Vec<SecretRight>) -> Result<Ve
     if !reply.status.success() {
         let detail = String::from_utf8_lossy(&reply.stderr);
         return Err(match reply.status.code() {
-            Some(75 | 103) => Failure::blocked(
-                hirsel_cli_output::RefusalCode::ObjectStoreUnavailable,
-                &detail,
-            ),
+            Some(75 | 103) => {
+                Failure::blocked(crate::finite::RefusalCode::ObjectStoreUnavailable, &detail)
+            }
             Some(2) => Failure::input("object store", detail),
             _ => Failure::authority(crate::operator::Class::Store, detail.into_owned()),
         });
@@ -346,7 +345,7 @@ impl PlaceSourceProfile {
         let tmp = tempfile::tempdir().map_err(Failure::io)?;
         let scratch = File::open(tmp.path()).map_err(Failure::io)?;
         let cmd = store_process::command("bucket_tool", to, &scratch).map_err(|e| {
-            Failure::blocked(hirsel_cli_output::RefusalCode::Unavailable, &e.to_string())
+            Failure::blocked(crate::finite::RefusalCode::Unavailable, &e.to_string())
         })?;
         self.answer_directory(cmd, verb, args)
     }
@@ -510,7 +509,7 @@ impl Destination {
         let scratch = File::open(tmp.path()).map_err(Failure::io)?;
         let backup = source.unwrap_or(&scratch);
         let cmd = store_process::command("bucket_tool", backup, &scratch).map_err(|e| {
-            Failure::blocked(hirsel_cli_output::RefusalCode::Unavailable, &e.to_string())
+            Failure::blocked(crate::finite::RefusalCode::Unavailable, &e.to_string())
         })?;
         self.answer_with(cmd, place, verb, args)
     }
@@ -595,11 +594,8 @@ impl BucketPlan {
         env.set_target(json!({"kind":"bucket","destination":self.destination.location}));
         env.set_operation(json!({"kind":"store","id":id,"request_id":self.attempt}));
         env.set_result(json!({"plan_digest":digest,"source":source_val,"destination":self.destination,"attempt":self.attempt,"point":self.point}));
-        env.next = vec![hirsel_cli_output::next_op_decide(
-            id,
-            Some(digest.to_owned()),
-        )];
-        env.set_outcome("AwaitDecision", hirsel_cli_output::Effect::None);
+        env.next = vec![crate::finite::next_op_decide(id, Some(digest.to_owned()))];
+        env.set_outcome("AwaitDecision", crate::finite::Effect::None);
     }
 
     pub(super) fn observe(&self) -> Result<Option<Value>, Failure> {

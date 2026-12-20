@@ -1,4 +1,4 @@
-use hirsel_cli_output::Failure;
+use crate::finite::Failure;
 use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -87,7 +87,7 @@ impl Wait {
     pub fn restart(&self) -> Result<(), Failure> {
         if INTERRUPTED.load(Ordering::Relaxed) {
             return Err(Failure::blocked(
-                hirsel_cli_output::RefusalCode::Interrupted,
+                crate::finite::RefusalCode::Interrupted,
                 "observer detached",
             ));
         }
@@ -100,7 +100,7 @@ impl Wait {
     pub fn remaining(&self) -> Result<Duration, Failure> {
         if INTERRUPTED.load(Ordering::Relaxed) {
             return Err(Failure::blocked(
-                hirsel_cli_output::RefusalCode::Interrupted,
+                crate::finite::RefusalCode::Interrupted,
                 "observer detached",
             ));
         }
@@ -110,7 +110,7 @@ impl Wait {
                 .filter(|d| !d.is_zero())
                 .ok_or_else(|| {
                     Failure::blocked(
-                        hirsel_cli_output::RefusalCode::Deadline,
+                        crate::finite::RefusalCode::Deadline,
                         "wait deadline reached",
                     )
                 }),

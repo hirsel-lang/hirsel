@@ -1,8 +1,10 @@
 #![cfg_attr(not(test), deny(clippy::disallowed_methods))]
 #![cfg_attr(test, allow(clippy::disallowed_methods))]
 
-#[macro_use]
-extern crate hirsel_cli_output;
+#[macro_use(println, eprintln)]
+extern crate hirsel_guard;
+
+mod finite;
 
 mod checked_file;
 mod child_env;
