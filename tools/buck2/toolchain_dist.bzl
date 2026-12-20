@@ -883,7 +883,6 @@ def hirsel_store_retain(name, hirsel, receiver, sources, direct_sources, **kwarg
             "//:runtime-base-pic",
             "root//tools/buck2/native-toolchain:kit",
             "//:hirsel-precompile-bin-hirsel-precompile",
-            "//:compiler-identity",
             "//:hirsel-read-source" + suffix + "[pin]",
             "//:hirsel-guest-check[pin]",
         ]

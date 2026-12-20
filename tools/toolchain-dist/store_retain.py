@@ -71,7 +71,16 @@ def closure(objects):
     return root, tail[-33:-1], frame
 
 
-def assemble_receiver(objects, release, compiler, packed, runtime, kit, engine, identity, source, guest):
+def compiler_identity(compiler):
+    for line in subprocess.check_output([compiler, '--version'], text=True).splitlines():
+        if line.startswith('compiler '):
+            value = bytes.fromhex(line.split()[1])
+            if len(value) == 32 and any(value):
+                return value
+    raise ValueError(f'missing compiler identity in {compiler} --version')
+
+
+def assemble_receiver(objects, release, compiler, packed, runtime, kit, engine, source, guest):
     # std.codec cli.DedicatedRequest. Publication is a link-only entry mode.
     def sized(raw):
         return struct.pack('<I', len(raw)) + raw
@@ -83,7 +92,7 @@ def assemble_receiver(objects, release, compiler, packed, runtime, kit, engine, 
         return value
 
     root, policy, frame = closure(objects)
-    owner = pin(identity)
+    owner = compiler_identity(compiler)
     limits = struct.pack('<7Q', 16 << 20, 196608, 2 << 30, 2 << 30, 65536, 4194304, 512)
     # Direct, Debug, Executable, no optional sizing or instrumentation.
     options = sized(TARGET.encode()) + struct.pack('<III3?III', 0, 0, 0, False, False, False, 0, 0, 0)
@@ -104,7 +113,7 @@ def assemble_receiver(objects, release, compiler, packed, runtime, kit, engine, 
     return image
 
 
-def direct(work, release, output, sources, compiler, product, packed, runtime, kit, engine, identity, source, guest):
+def direct(work, release, output, sources, compiler, product, packed, runtime, kit, engine, source, guest):
     from link_exec_helper import main as link
     store_root = store_tool_root(hcfg.product(product, compiler))
     stage_receiver(sources, work / 'programs')
@@ -130,7 +139,7 @@ def direct(work, release, output, sources, compiler, product, packed, runtime, k
                     *(arg for grant in grants for arg in ('--grant', grant))],
                    cwd=output, check=True, stdout=subprocess.DEVNULL)
     obj = work / 'receiver.o'
-    obj.write_bytes(assemble_receiver(objects, release, compiler, packed, runtime, kit, engine, identity, source, guest))
+    obj.write_bytes(assemble_receiver(objects, release, compiler, packed, runtime, kit, engine, source, guest))
     link(kit, TARGET, runtime, output / 'store_retain', [obj], decode_component=True)
 
 
