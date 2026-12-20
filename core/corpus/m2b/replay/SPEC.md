@@ -63,8 +63,8 @@ the same figures. Value `requested × 100000 + available`. Catches: a refused al
 treated as a divergence or dropped from the outcome.
 
 ## identity = 1
-`code.identity(code.describe(double))` compared with PROG-9's own example bytes for this
-function: `\x03app@1/main/double(core@1/core/List[u8])->core@1/core/Result[core@1/core/List[u8],core@1/core/Capacity]`.
+`code.identity(code.describe(double))` must equal the PROG-9 encoding of the staged function
+`\x03local%2Fapp@1/main/double(core@1/core/List[u8])->core@1/core/Result[core@1/core/List[u8],core@1/core/Capacity]`.
 Catches: an encoder that writes the default `view` mode or spaces around `->` and after
 `,` (the front end did before core-form-883's encoder; the case gave 0).
 
