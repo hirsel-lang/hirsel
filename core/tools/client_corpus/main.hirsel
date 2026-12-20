@@ -1,0 +1,401 @@
+// Regenerates the client conformance corpus from Runner sessions checked against Store, and
+// replays it into the generated TypeScript client or the source-only Swift port. Run from the
+// checkout root; core/tools/client_corpus/README.md has the Exec policy and each command:
+//
+//   hirsel run core/tools/client_corpus --offline --grant Stdout --grant Stderr \
+//       --grant "Exec=POLICY hirsel[,sdk-dist,node]" --dir . -- --root "$PWD" [--check] [--node ...]
+//
+// The probe is a staged @test the pinned CLI runs, so the run launches only pinned images.
+
+fn generate(h: Host, o: Options, playout_only: bool) -> Result[Bytes, String] waits {
+    let ws = "\(o.work)/corpus"
+    let input = probe_input(
+        read_bytes(h, "\(RUNNER_TESTS)/client-room-playout.json")?,
+        read_bytes(h, "\(RUNNER_TESTS)/client-room-full.json")?,
+    )
+    let sources: List[(String, String)] = list.new()
+    let files: List[(String, String)] = [("corpus_probe.hirsel", probe(input, playout_only))]
+    let tests: List[
+        (String, String),
+    ] = [
+        ("tests/client_room_playout.hirsel", "room_client"),
+        ("corpus_probe.hirsel", "corpus_probe"),
+    ]
+    let grants: List[String] = ["Tasks", "Telemetry", "Stdout"]
+    let extra = Extra(
+        with_tests: !playout_only,
+        sources: sources,
+        files: files,
+        probe: tests,
+        grants: grants,
+        root_limit: 1342177280,
+        program: None,
+    )
+    stage(h, o, ws, extra)?
+    let mut args: List[
+        String,
+    ] = [
+        "test",
+        "runner",
+        "--all",
+        "--backend",
+        "direct",
+        "--exact",
+        "runner@1/corpus_probe/emit",
+        "--no-cache",
+        "--offline",
+        "--package-store",
+        clone(o.store),
+        "--test-outputs",
+        "outs",
+        "--grant",
+        "Tasks",
+        "--grant",
+        "Telemetry",
+        "--grant",
+        "Stdout",
+    ]
+    if let Some(r) = o.runtime {
+        list.push(mut args, "--runtime")
+        list.push(mut args, clone(r))
+    }
+    let ran = run(h, "hirsel", args, list.new(), ws)?
+    if ran.code != 0 {
+        let out = string.trim(std.utf8.lossy(ran.out))
+        let err = string.trim(std.utf8.lossy(ran.err))
+        return Error("the corpus probe failed (exit \(ran.code))\n\(out)\n\(err)")
+    }
+    read_bytes(h, "\(ws)/outs/runner@1/corpus_probe/emit.stdout")
+}
+
+fn node(h: Host, o: Options, corpus: Bytes) -> Result[(String, String), String] waits {
+    let dir = "\(o.work)/node"
+    clear_dir(h, dir)?
+    make_dir(h, dir)?
+    let none: List[(String, String)] = list.new()
+    let _ = succeed(h, "sdk-dist", ["sdk", "ts-protocol", "--output", "protocol"], none, dir)?
+    let _ = succeed(h, "sdk-dist", ["sdk", "client", "client"], none, dir)?
+    for name in names(h, "\(dir)/protocol")? {
+        if !shipped(name) {
+            continue
+        }
+        let shipped_bytes = read_bytes(h, "\(dir)/client/protocol/\(name)")?
+        if shipped_bytes != read_bytes(h, "\(dir)/protocol/\(name)")? {
+            return Error("\(dir)/client/protocol/\(name) differs from hirsel sdk ts-protocol")
+        }
+    }
+    write_bytes(h, "\(dir)/corpus.json", corpus)?
+    let abs = "\(o.root)/\(dir)"
+    let program = node_program("\(abs)/protocol/frame.js", "\(o.root)/\(RUNNER_TESTS)/client.mjs")?
+    let mut args: List[
+        String,
+    ] = ["--input-type=module", "--eval", program, "\(abs)/corpus.json", "\(abs)/client"]
+    for c in o.controls {
+        list.push(mut args, clone(c))
+    }
+    let ran = run(h, "node", args, none, dir)?
+    stdout.write(h.out, std.utf8.lossy(ran.out)) ?=> |_| "cannot write stdout"
+    stderr.write(h.err, std.utf8.lossy(ran.err)) ?=> |_| "cannot write stderr"
+    if ran.code != 0 {
+        return Error("the Node corpus replay exited \(ran.code)")
+    }
+    let package = json.parse_json(read_text(h, "\(dir)/protocol/package.json")?)
+        ?=> |_| "\(dir)/protocol/package.json is not JSON"
+    let Some(declared) = json.str_at(package, "clientContractDigest") else {
+        return Error("\(dir)/protocol/package.json has no clientContractDigest")
+    }
+    let computed = contract_digest(
+        read_bytes(h, SPEC)?,
+        read_bytes(h, FRAME_SCHEMA)?,
+        read_bytes(h, "\(dir)/protocol/step-schema.json")?,
+        corpus,
+    )
+    Ok((declared, computed))
+}
+
+const SWIFT_SOURCES: String =
+    "client_corpus_swift.swift Corpus.swift client_corpus_peer.swift Peer.swift client_room_playout.swift RoomPlayout.swift client_corpus_feature.swift Feature.swift client_tap_swift.swift Tap.swift client_local_reads.swift LocalReads.swift"
+
+/// Swift resolves the consumer graph by absolute paths. Every package must lie in the consumer
+/// and none may hold a binary target.
+fn inspect(
+    h: Host,
+    consumer: String,
+    abs: String,
+    dependency: json.J,
+    mut packages: List[String],
+) -> Result[(), String] waits {
+    let Some(path) = json.str_at(dependency, "path") else {
+        return Error("Swift dependency graph entry has no path")
+    }
+    if path != abs && !string.starts_with(path, "\(abs)/") {
+        return Error("Swift consumer resolved an external package at \(path)")
+    }
+    if !list.contains(packages, path) {
+        let rel = match string.strip_prefix(path, "\(abs)/") {
+            Some(r) => "\(consumer)/\(r)",
+            None => clone(consumer),
+        }
+        let none: List[(String, String)] = list.new()
+        let dumped = succeed(h, "swift", ["package", "dump-package"], none, rel)?
+        let manifest = json.parse_json(std.utf8.lossy(dumped))
+            ?=> |_| "dump-package of \(path) is not JSON"
+        for target in option.unwrap_or(json.items(manifest, "targets"), list.new()) {
+            if json.str_at(target, "type") == Some("binary") {
+                return Error("Swift consumer resolved a binary target at \(path)")
+            }
+        }
+        list.push(mut packages, clone(path))
+    }
+    for child in option.unwrap_or(json.items(dependency, "dependencies"), list.new()) {
+        inspect(h, consumer, abs, child, mut packages)?
+    }
+    Ok(())
+}
+
+fn checkout_files(h: Host, o: Options, bin: String) -> Result[List[(String, Bytes)], String] waits {
+    let Some(rel) = string.strip_prefix(bin, "\(o.root)/") else {
+        return Error("Swift built products outside the checkout at \(bin)")
+    }
+    files_below(h, string.from(rel))
+}
+
+/// Phase one on macOS: stage and build the Place, generate both bindings, check the Swift
+/// package graph, build the plain and Tap consumers and scan their products. It writes the
+/// three images phase two runs, for the README to pin.
+fn swift_build(h: Host, o: Options) -> Result[(), String] waits {
+    let dir = "\(o.work)/swift"
+    clear_dir(h, dir)?
+    make_dir(h, dir)?
+    let abs = "\(o.root)/\(dir)"
+    let sources: List[
+        (String, String),
+    ] = [
+        ("tests/client_corpus_swift_place.hirsel", "runner"),
+        ("fixtures/ingress.hirsel", "ingress_fixture"),
+    ]
+    let extra = Extra(
+        with_tests: false,
+        sources: sources,
+        files: list.new(),
+        probe: list.new(),
+        grants: list.new(),
+        root_limit: 0,
+        program: Some(("runner", "swift_corpus_main")),
+    )
+    stage(h, o, "\(dir)/ws", extra)?
+    let mut build: List[
+        String,
+    ] = [
+        "build",
+        "runner",
+        "--offline",
+        "--package-store",
+        clone(o.store),
+        "--backend",
+        "direct",
+        "--dir",
+        clone(abs),
+        "--set",
+        "build.root_limit=268435456",
+        "--set",
+        "place.n_place=1048576",
+        "-o", "\(abs)/place",
+    ]
+    let grants: List[
+        String,
+    ] = [
+        "Clock",
+        "Random",
+        "Telemetry",
+        "Tasks",
+        "Stdin",
+        "Stdout",
+        "Net=Listen 127.0.0.1/32 0-65535",
+    ]
+    for g in grants {
+        list.push(mut build, "--grant")
+        list.push(mut build, clone(g))
+    }
+    if let Some(r) = o.runtime {
+        list.push(mut build, "--runtime")
+        list.push(mut build, clone(r))
+    }
+    let none: List[(String, String)] = list.new()
+    let _ = succeed(h, "hirsel", build, none, "\(dir)/ws")?
+    let bindings: List[String] = ["RemotePlace", "SecondPlace"]
+    for name in bindings {
+        let args: List[
+            String,
+        ] = [
+            "sdk",
+            "swift-remote",
+            "place",
+            "--set",
+            "place.n_place=1048576",
+            "-o", "consumer/\(name)",
+        ]
+        let _ = succeed(h, "hirsel", args, none, dir)?
+    }
+    let _ = succeed(h, "hirsel", ["sdk", "ts-protocol", "--output", "protocol"], none, dir)?
+    let consumer = "\(dir)/consumer"
+    let mut kernels: List[String] = list.new()
+    for name in names(h, consumer)? {
+        if string.starts_with(name, "hirsel-client-") {
+            list.push(mut kernels, clone(name))
+        }
+    }
+    if list.len(kernels) != 1 {
+        return Error(
+            "expected one hirsel-client-* kernel in \(consumer), found \(list.len(kernels))",
+        )
+    }
+    let kernel = clone(kernels[0])
+    let mut words: List[String] = list.new()
+    let mut at = 0u64
+    while let Some((w, next)) = string.next_split(SWIFT_SOURCES, at, " ") {
+        at = next
+        list.push(mut words, string.from(w))
+    }
+    let mut i = 0u64
+    while i + 1 < list.len(words) {
+        let data = read_bytes(h, "\(RUNNER_TESTS)/\(words[i])")?
+        write_bytes(h, "\(consumer)/Sources/Corpus/\(words[i + 1])", data)?
+        i += 2
+    }
+    write_text(h, "\(consumer)/Package.swift", package_swift(kernel))?
+    let version = succeed(h, "swift", ["--version"], none, consumer)?
+    say(h, string.from(string.trim(std.utf8.lossy(version))))?
+    let shown = succeed(
+        h,
+        "swift",
+        ["package", "show-dependencies", "--format", "json"],
+        none,
+        consumer,
+    )?
+    let graph = json.parse_json(std.utf8.lossy(shown)) ?=> |_| "show-dependencies is not JSON"
+    let consumer_abs = "\(o.root)/\(consumer)"
+    let mut packages: List[String] = list.new()
+    inspect(h, consumer, consumer_abs, graph, mut packages)?
+    let mut expected: List[
+        String,
+    ] = [
+        clone(
+            consumer_abs,
+        ), "\(consumer_abs)/RemotePlace", "\(consumer_abs)/SecondPlace", "\(consumer_abs)/\(kernel)",
+    ]
+    let order = scoped fn(a: String, b: String) -> Order {
+        list.compare_bytes(string.as_bytes(a), string.as_bytes(b))
+    }
+    std.list.sort(mut packages, order)
+    std.list.sort(mut expected, order)
+    if packages != expected {
+        let mut s = string.new()
+        string.join(mut s, packages, ", ")
+        return Error("Unexpected Swift consumer graph: \(s)")
+    }
+    say(h, "Swift resolved package graph has one shared source kernel and zero binary targets")?
+    say(h, std.utf8.lossy(shown))?
+    let mut bins: List[String] = list.new()
+    let mut products: List[List[(String, Bytes)]] = list.new()
+    let variants: List[(String, String)] = [(".build", "0"), (".build-tap", "1")]
+    for (scratch, tap) in variants {
+        let env: List[(String, String)] = [("HIRSEL_TAP", clone(tap))]
+        let base: List[String] = ["build", "-j", "2", "--scratch-path", clone(scratch)]
+        let mut product = clone(base)
+        list.push(mut product, "--product")
+        list.push(mut product, "Corpus")
+        let _ = succeed(h, "swift", product, env, consumer)?
+        let mut show = clone(base)
+        list.push(mut show, "--show-bin-path")
+        let bin = string
+            .from(string.trim(std.utf8.lossy(succeed(h, "swift", show, env, consumer)?)))
+        list.push(mut products, checkout_files(h, o, bin)?)
+        list.push(mut bins, take bin)
+    }
+    check_artifacts(products[0], products[1], swift_tap(), "Swift build products")
+        ?=> |e| "client_erasure: \(e)"
+    say(
+        h, "Swift erasure scan: \(list.len(products[0])) plain build products hold no Tap symbol; \(list.len(products[1])) Tap products hold each",
+    )?
+    let pins = "place \(abs)/place\ncorpus \(bins[0])/Corpus\ncorpus-tap \(bins[1])/Corpus\n"
+    write_text(h, "\(dir)/images.txt", pins)?
+    say(h, "Swift consumers built; pin the images in \(dir)/images.txt and run --swift replay")
+}
+
+/// Phase two: replay the corpus from each consumer image against a fresh pinned Place.
+fn swift_replay(h: Host, o: Options) -> Result[(), String] waits {
+    let dir = "\(o.work)/swift"
+    let corpus = read_bytes(h, CORPUS)?
+    let expected = contract_digest(
+        read_bytes(h, SPEC)?,
+        read_bytes(h, FRAME_SCHEMA)?,
+        read_bytes(h, "\(dir)/protocol/step-schema.json")?,
+        corpus,
+    )
+    let args: List[
+        String,
+    ] = [
+        "\(o.root)/\(CORPUS)",
+        clone(expected), "\(o.root)/tools/sdk-bindings/client/tests/local-reads.json",
+    ]
+    let runs: List[(String, String)] = [("plain", "corpus"), ("Tap", "corpus-tap")]
+    for (label, image) in runs {
+        let status = against_place(h, "place", dir, image, args, "\(dir)/consumer")?
+        if status != 0 {
+            return Error("Swift corpus Runner exited with \(status) for the \(label) build")
+        }
+    }
+    say(h, "PASS Swift plain and Tap corpus replays")
+}
+
+fn run_tool(h: Host, words: List[String]) -> Result[(), String] waits {
+    let o = options(words)?
+    match o.consumer {
+        SwiftBuild => return swift_build(h, o),
+        SwiftReplay => return swift_replay(h, o),
+        Playout => {
+            let _ = generate(h, o, true)?
+            return say(h, "PASS native room_playout and room_full")
+        },
+        _ => (),
+    }
+    let current = generate(h, o, false)?
+    let is_node = match o.consumer {
+        Node => true,
+        _ => false,
+    }
+    let digests = if is_node {
+        Some(node(h, o, current)?)
+    } else {
+        None
+    }
+    match corpus_verdict(o.check, current, read_if_present(h, CORPUS))? {
+        Write => write_bytes(h, CORPUS, current)?,
+        Fresh => (),
+    }
+    if let Some((declared, computed)) = digests {
+        if let Some(message) = digest_verdict(o.check, declared, computed)? {
+            say(h, message)?
+        }
+    }
+    Ok(())
+}
+
+pub fn main(argv: Args, out: Stdout, err: Stderr, x: Exec, root: Dir) -> Result[(), Exit] waits {
+    let mut words: List[String] = list.new()
+    for i in 0u64 .. args.len(argv) {
+        let Some(w) = args.get(argv, i) else {
+            break
+        }
+        list.push(mut words, clone(w))
+    }
+    let h = Host(root: root, out: out, err: err, programs: x)
+    match run_tool(h, words) {
+        Ok(()) => Ok(()),
+        Error(msg) => {
+            stderr.write(err, "client_corpus: \(msg)\n") ?=> |_| Exit(status: 74)
+            Error(Exit(status: 1))
+        },
+    }
+}

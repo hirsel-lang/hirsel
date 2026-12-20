@@ -1,0 +1,221 @@
+// Stages Runner and the members its path dependencies reach as a scratch workspace in the
+// checkout. Published dependencies resolve from the package store (core/vendor), so nothing is
+// decoded here. Only the Runner member carries extra sources, a probe test or a program.
+
+/// The checked config at `dir`/hirsel.hcfg, as `hirsel config export` prints its value.
+fn exported(h: Host, dir: String) -> Result[json.J, String] waits {
+    let out = succeed(
+        h,
+        "hirsel",
+        ["config", "export", "./hirsel.hcfg", "--json"],
+        list.new(),
+        dir,
+    )?
+    let doc = json.parse_json(std.utf8.lossy(out)) ?=> |_| "config export of \(dir) is not JSON"
+    let Some(result) = json.get(doc, "result") else {
+        return Error("config export failed for \(dir)/hirsel.hcfg")
+    }
+    if json.str_at(result, "root") != Some("pkg_v1.Package") {
+        return Error("\(dir)/hirsel.hcfg is not a pkg_v1.Package")
+    }
+    let Some(value) = json.get(result, "value") else {
+        return Error("config export of \(dir)/hirsel.hcfg has no value")
+    }
+    Ok(value)
+}
+
+type Member {
+    dir: String,
+    name: String,
+    version: String,
+    sources: List[(String, String)],
+    dependencies: List[String],
+    test_sources: List[(String, String)],
+    test_dependencies: List[String],
+    reaches: List[String],
+}
+
+fn sources_of(rows: List[json.J]) -> Result[List[(String, String)], String] {
+    let mut out: List[(String, String)] = list.new()
+    for row in rows {
+        list.push(mut out, source(row)?)
+    }
+    Ok(out)
+}
+
+fn dependencies_of(
+    dir: String,
+    rows: List[json.J],
+    mut reaches: List[String],
+) -> Result[List[String], String] {
+    let mut out: List[String] = list.new()
+    for row in rows {
+        let (text, path) = dependency(row)?
+        if let Some(p) = path {
+            list.push(mut reaches, join(dir, p)?)
+        }
+        list.push(mut out, take text)
+    }
+    Ok(out)
+}
+
+fn member(h: Host, dir: String, with_tests: bool) -> Result[Member, String] waits {
+    let value = exported(h, dir)?
+    let (
+        Some(name),
+        Some(version),
+    ) = (json.str_at(value, "name"), json.str_at(value, "version")) else {
+        return Error("\(dir)/hirsel.hcfg has no name or version")
+    }
+    let Some(rows) = json.items(value, "sources") else {
+        return Error("\(dir)/hirsel.hcfg has no sources")
+    }
+    let Some(deps) = json.items(value, "dependencies") else {
+        return Error("\(dir)/hirsel.hcfg has no dependencies")
+    }
+    let mut reaches: List[String] = list.new()
+    let dependencies = dependencies_of(dir, deps, mut reaches)?
+    let mut test_sources: List[(String, String)] = list.new()
+    let mut test_dependencies: List[String] = list.new()
+    if with_tests {
+        let Some(tests) = json.get(value, "tests") else {
+            return Error("\(dir)/hirsel.hcfg has no tests field")
+        }
+        let Some(fields) = json.items(tests, "fields") else {
+            return Error("\(dir)/hirsel.hcfg tests are malformed")
+        }
+        if list.len(fields) == 1 {
+            let t = clone(fields[0])
+            let Some(rows) = json.items(t, "sources") else {
+                return Error("\(dir)/hirsel.hcfg tests have no sources")
+            }
+            test_sources = sources_of(rows)?
+            if let Some(d) = json.get(t, "dependencies") {
+                let Some(inner) = json.items(d, "fields") else {
+                    return Error("\(dir)/hirsel.hcfg test dependencies are malformed")
+                }
+                if list.len(inner) == 1 {
+                    let json.Arr(rows) = clone(inner[0]) else {
+                        return Error("\(dir)/hirsel.hcfg test dependencies are not a list")
+                    }
+                    test_dependencies = dependencies_of(dir, rows, mut reaches)?
+                }
+            }
+        }
+    }
+    Ok(Member(
+        dir: clone(dir),
+        name: take name,
+        version: take version,
+        sources: sources_of(rows)?,
+        dependencies: take dependencies,
+        test_sources: take test_sources,
+        test_dependencies: take test_dependencies,
+        reaches: take reaches,
+    ))
+}
+
+/// What the Runner member gains in the staged workspace.
+pub type Extra {
+    with_tests: bool,
+    sources: List[(String, String)],
+    files: List[(String, String)],
+    probe: List[(String, String)],
+    grants: List[String],
+    root_limit: u64,
+    program: Option[(String, String)],
+}
+
+fn copy_sources(
+    h: Host,
+    from: String,
+    to: String,
+    rows: List[(String, String)],
+) -> Result[(), String] waits {
+    for (file, _) in rows {
+        write_bytes(h, "\(to)/\(file)", read_bytes(h, "\(from)/\(file)")?)?
+    }
+    Ok(())
+}
+
+/// Writes the workspace at `ws` and locks it against the package store.
+pub fn stage(h: Host, o: Options, ws: String, extra: Extra) -> Result[(), String] waits {
+    clear_dir(h, ws)?
+    make_dir(h, ws)?
+    let runner = "core/programs/runner"
+    let mut pending: List[String] = [clone(runner)]
+    let mut seen: List[String] = list.new()
+    let mut members: List[String] = list.new()
+    while list.len(pending) != 0 {
+        let dir = option.unwrap(list.pop(mut pending))
+        if list.contains(seen, dir) {
+            continue
+        }
+        list.push(mut seen, clone(dir))
+        let root = dir == runner
+        let m = member(h, dir, root && extra.with_tests)?
+        let short_name = short(m.name)
+        if list.contains(members, short_name) {
+            return Error("two staged packages are named \(short_name)")
+        }
+        list.push(mut members, clone(short_name))
+        let to = "\(ws)/\(short_name)"
+        copy_sources(h, dir, to, m.sources)?
+        let mut sources = clone(m.sources)
+        let mut probe: Option[Probe] = None
+        let mut program: Option[(String, String)] = None
+        if root {
+            copy_sources(h, dir, to, extra.sources)?
+            for row in extra.sources {
+                list.push(mut sources, clone(row))
+            }
+            for (file, text) in extra.files {
+                write_text(h, "\(to)/\(file)", text)?
+            }
+            if list.len(extra.probe) != 0 {
+                copy_sources(h, dir, to, m.test_sources)?
+                let mut tests = clone(m.test_sources)
+                for (file, module) in extra.probe {
+                    let mut written = false
+                    for (f, _) in extra.files {
+                        if f == file {
+                            written = true
+                        }
+                    }
+                    if !written {
+                        let row: List[(String, String)] = [(clone(file), clone(module))]
+                        copy_sources(h, dir, to, row)?
+                    }
+                    list.push(mut tests, (clone(file), clone(module)))
+                }
+                probe = Some(Probe(
+                    dependencies: clone(m.test_dependencies),
+                    sources: take tests,
+                    grants: clone(extra.grants),
+                    root_limit: extra.root_limit,
+                ))
+            }
+            program = clone(extra.program)
+        }
+        let text = manifest(m.name, m.version, sources, m.dependencies, probe, program)?
+        write_text(h, "\(to)/hirsel.hcfg", text)?
+        for next in m.reaches {
+            list.push(mut pending, clone(next))
+        }
+    }
+    std.list.sort(
+        mut members,
+        scoped fn(a: String, b: String) -> Order {
+            list.compare_bytes(string.as_bytes(a), string.as_bytes(b))
+        },
+    )
+    write_text(h, "\(ws)/hirsel.hcfg", workspace(members)?)?
+    let _ = succeed(
+        h,
+        "hirsel",
+        ["lock", "--offline", "--package-store", clone(o.store)],
+        list.new(),
+        ws,
+    )?
+    Ok(())
+}

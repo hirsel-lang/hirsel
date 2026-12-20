@@ -3,8 +3,8 @@
 
 The canonical standalone One Million Checkboxes showcase lives at
 https://github.com/hirsel-lang/checkboxes. Benchmark runners (`bench/awfy/`,
-`bench/multicore/`, `bench/perf-canary/`) and `core/tools/sdk_events.py` load
-the build, SDK generation, and launch helpers from this file."""
+`bench/multicore/`, `bench/perf-canary/`) load the build, SDK generation, and
+launch helpers from this file."""
 import argparse
 import json
 import os

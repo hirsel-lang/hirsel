@@ -160,10 +160,6 @@ Set `TYPE_ROOTS` if the Node typings do not sit next to TypeScript. Set
 ```bash
 bounded env TSC="$TSC" tools/sdk-dist/smoke.sh "$cli"
 bounded tools/sdk-dist/frames.sh "$cli"
-bounded env HIRSEL_CONFIG_EXPORTER="$HIRSEL_CONFIG_EXPORTER" \
-    tools/sdk-dist/corpus.sh "$cli" --node "$(command -v node)" --control all
-bounded env HIRSEL_CONFIG_EXPORTER="$HIRSEL_CONFIG_EXPORTER" \
-    tools/sdk-dist/corpus.sh "$cli" --rust "$(rustup which rustc)" --frames 240 --frame-seconds 1
 ```
 
 The smoke check builds an HTTP Place, compiles its generated declarations
@@ -189,20 +185,16 @@ including direct and SSE `Forbidden`, durable key reuse, committed outcomes,
 and WebSocket 4403 `ConnectDenied`. Runner then decodes and checks the exact
 bytes of 10,000 JavaScript frames against its native sequence.
 
-The corpus helper stages the installed compiler's exact core sources from
-its build commit for private cursor admission. Runner, Store, std, fixtures,
-and the SDK data come from this checkout. The scratch root has no crates
-directory. With a matching compiler and source tree the direct cutover is
+The corpus check is `core/tools/client_corpus`; its README writes the Exec
+policy that pins `$cli` as `sdk-dist` next to the compiler and Node:
 
 ```bash
-python3 -B core/tools/client_corpus.py --compiler "$HIRSEL" --sdk-dist "$cli" --check --node "$(command -v node)" --control all
-python3 -B core/tools/client_corpus.py --compiler "$HIRSEL" --sdk-dist "$cli" --check --rust "$(rustup which rustc)" --frames 240 --frame-seconds 1
+hirsel run core/tools/client_corpus --offline --grant Stdout --grant Stderr \
+    --grant "Exec=target/client-corpus/exec.hcfg hirsel,sdk-dist,node" --dir . -- \
+    --root "$PWD" --check --node --control all
 ```
 
-The Rust check compares all published sources with the maintained customer
-byte literals, checks the package graph, lints and content address, then
-compiles two generated consumers and runs plain and Tap transport, refusal
-and erasure checks. The Node path runs the generated runtime with the
-regenerated Runner corpus. It uses loss and retry to exercise client-owned
+It regenerates the Runner corpus, requires the checked-in copy to match, and
+runs the generated runtime with it. It uses loss and retry to exercise client-owned
 positions. The controls introduce individual faults in the generated JavaScript
 and require the replay to reject each one.

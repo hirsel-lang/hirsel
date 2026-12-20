@@ -1,0 +1,557 @@
+// The pure rules of the client corpus check: options, the contract digest, the corpus and digest
+// verdicts, the erasure scan, and the generated texts (staged manifests, probe, Node program).
+
+pub const CORPUS: String = "core/programs/runner/tests/client-corpus.json"
+
+pub const SPEC: String = "docs/spec/CLIENT-SPEC.md"
+
+pub const FRAME_SCHEMA: String = "core/programs/runner/frame-schema.bin"
+
+pub const RUNNER_TESTS: String = "core/programs/runner/tests"
+
+pub const CONTRACT_TAG: String = "hirsel.client.contract.v1"
+
+/// Tap-only strings: the positive Tap build must hold every one and the plain build none.
+pub fn swift_tap() -> List[String] {
+    let needles: List[
+        String,
+    ] = ["hirsel.tap.v1", "hirsel.repro.v1", "TapRecorder", "installTap", "tapHook"]
+    needles
+}
+
+const USAGE: String =
+    "usage: client_corpus --root ABS [--work DIR] [--package-store DIR] [--runtime ARCHIVE] [--check] [--node [--control NAME].. | --room-playout | --swift build|replay]"
+
+pub type Consumer = Generate | Playout | Node | SwiftBuild | SwiftReplay
+
+pub type Options {
+    root: String,
+    work: String,
+    store: String,
+    runtime: Option[String],
+    consumer: Consumer,
+    controls: List[String],
+    check: bool,
+}
+
+fn checkout_relative(p: String, what: String) -> Result[String, String] {
+    if p == "" || string.starts_with(p, "/") || string.contains(p, "..") {
+        return Error("\(what) must be a path inside the checkout: \(p)")
+    }
+    Ok(clone(p))
+}
+
+/// Parses the command line. Every refusal names the rule it breaks.
+pub fn options(words: List[String]) -> Result[Options, String] {
+    let mut root = string.new()
+    let mut work = "target/client-corpus"
+    let mut store: Option[String] = None
+    let mut runtime: Option[String] = None
+    let mut chosen: List[Consumer] = list.new()
+    let mut controls: List[String] = list.new()
+    let mut check = false
+    let n = list.len(words)
+    let mut i = 0u64
+    while i < n {
+        let w = clone(words[i])
+        i = i + 1
+        if w == "--check" {
+            check = true
+            continue
+        }
+        if w == "--node" {
+            list.push(mut chosen, Node)
+            continue
+        }
+        if w == "--room-playout" {
+            list.push(mut chosen, Playout)
+            continue
+        }
+        if w == "--rust" || w == "--frames" || w == "--frame-seconds" {
+            return Error(
+                "\(w): the Rust consumer is retired; it checked customer packages against the root Cargo.toml, which the repository no longer has",
+            )
+        }
+        let valued: List[
+            String,
+        ] = ["--root", "--work", "--package-store", "--runtime", "--control", "--swift"]
+        if !list.contains(valued, w) {
+            return Error("unknown argument \(w)\n\(USAGE)")
+        }
+        if i >= n {
+            return Error("\(w) needs a value\n\(USAGE)")
+        }
+        let v = clone(words[i])
+        i = i + 1
+        if w == "--root" {
+            root = v
+        } else if w == "--work" {
+            work = checkout_relative(v, "--work")?
+        } else if w == "--package-store" {
+            store = Some(v)
+        } else if w == "--runtime" {
+            runtime = Some(v)
+        } else if w == "--control" {
+            list.push(mut controls, take v)
+        } else if w == "--swift" {
+            if v == "build" {
+                list.push(mut chosen, SwiftBuild)
+            } else if v == "replay" {
+                list.push(mut chosen, SwiftReplay)
+            } else {
+                return Error("--swift takes build or replay, not \(v)")
+            }
+        }
+    }
+    if !string.starts_with(root, "/") {
+        return Error("--root must be the absolute checkout path\n\(USAGE)")
+    }
+    if list.len(chosen) > 1 {
+        return Error("select a single corpus consumer")
+    }
+    let consumer = if list.len(chosen) == 1 {
+        clone(chosen[0])
+    } else {
+        Generate
+    }
+    let (node, writes) = match consumer {
+        Node => (true, true),
+        Generate => (false, true),
+        _ => (false, false),
+    }
+    if list.len(controls) != 0 && !node {
+        return Error("--control runs a mutation control in the Node replay and requires --node")
+    }
+    if check && !writes {
+        return Error(
+            "--check compares the regenerated corpus, which --room-playout and --swift do not write",
+        )
+    }
+    let store_dir = match store {
+        Some(s) => clone(s),
+        None => "\(root)/core/vendor",
+    }
+    Ok(Options(
+        root: take root,
+        work: take work,
+        store: take store_dir,
+        runtime: take runtime,
+        consumer: consumer,
+        controls: take controls,
+        check: check,
+    ))
+}
+
+fn fold(mut whole: std.sha256.Sha256, part: Bytes) {
+    let d = std.sha256.hash(part)
+    for i in 0u64 .. 32u64 {
+        std.sha256.add_byte(mut whole, d[i])
+    }
+}
+
+/// SHA-256 of the contract tag, then of each part's SHA-256 in order: CLIENT-SPEC.md,
+/// frame-schema.bin, the step schema and the corpus.
+pub fn contract_digest(
+    spec: Bytes,
+    frame_schema: Bytes,
+    step_schema: Bytes,
+    corpus: Bytes,
+) -> String {
+    let mut whole = std.sha256.start()
+    let tag = string.as_bytes(CONTRACT_TAG)
+    std.sha256.add(mut whole, tag, 0, list.len(tag))
+    fold(mut whole, spec)
+    fold(mut whole, frame_schema)
+    fold(mut whole, step_schema)
+    fold(mut whole, corpus)
+    std.sha256.hex_of(std.sha256.finish(whole))
+}
+
+pub type Verdict = Write | Fresh
+
+/// What to do with the regenerated corpus: write it, or under --check accept it only when the
+/// checked-in file holds exactly these bytes.
+pub fn corpus_verdict(
+    check: bool,
+    current: Bytes,
+    existing: Option[Bytes],
+) -> Result[Verdict, String] {
+    if !check {
+        return Ok(Write)
+    }
+    match existing {
+        Some(old) => if old == current {
+            return Ok(Fresh)
+        },
+        None => (),
+    }
+    Error("client-corpus.json is stale. Regenerate it with core/tools/client_corpus.")
+}
+
+/// The generated protocol's declared contract digest against its inputs' digest. A mismatch
+/// fails --check and is otherwise reported.
+pub fn digest_verdict(
+    check: bool,
+    declared: String,
+    computed: String,
+) -> Result[Option[String], String] {
+    if declared == computed {
+        return Ok(None)
+    }
+    let message = "clientContractDigest is \(declared) and its inputs hash to \(computed)."
+    if check {
+        return Error(message)
+    }
+    Ok(Some(message))
+}
+
+fn holds(hay: Bytes, needle: Bytes) -> bool {
+    let m = list.len(needle)
+    let n = list.len(hay)
+    if m == 0 {
+        return true
+    }
+    if m > n {
+        return false
+    }
+    let first = needle[0]
+    for at in 0u64 .. n - m + 1 {
+        if hay[at] != first {
+            continue
+        }
+        let mut k = 1u64
+        while k < m && hay[at + k] == needle[k] {
+            k += 1
+        }
+        if k == m {
+            return true
+        }
+    }
+    false
+}
+
+/// For each needle found in some file, in needle order: the needle and the files that hold it,
+/// in bytewise path order.
+pub fn hits(files: List[(String, Bytes)], needles: List[String]) -> List[(String, List[String])] {
+    let mut sorted = clone(files)
+    std.list.sort(
+        mut sorted,
+        scoped fn(a: (String, Bytes), b: (String, Bytes)) -> Order {
+            list.compare_bytes(string.as_bytes(a.0), string.as_bytes(b.0))
+        },
+    )
+    let mut out: List[(String, List[String])] = list.new()
+    for needle in needles {
+        let mut holders: List[String] = list.new()
+        for (path, data) in sorted {
+            if holds(data, string.as_bytes(needle)) {
+                list.push(mut holders, clone(path))
+            }
+        }
+        if list.len(holders) != 0 {
+            list.push(mut out, (clone(needle), take holders))
+        }
+    }
+    out
+}
+
+/// The erasure check over two build products: every needle in the Tap product, so the scan can
+/// detect something, and none in the plain product.
+pub fn check_artifacts(
+    plain: List[(String, Bytes)],
+    tap: List[(String, Bytes)],
+    needles: List[String],
+    what: String,
+) -> Result[(), String] {
+    let found = hits(tap, needles)
+    let mut missing: List[String] = list.new()
+    for needle in needles {
+        let mut seen = false
+        for (n, _) in found {
+            if n == needle {
+                seen = true
+            }
+        }
+        if !seen {
+            list.push(mut missing, clone(needle))
+        }
+    }
+    if list.len(missing) != 0 {
+        let mut s = string.new()
+        string.join(mut s, missing, ", ")
+        return Error(
+            "\(what): the positive Tap artifact lacks \(s); the erasure check would detect nothing",
+        )
+    }
+    let leaked = hits(plain, needles)
+    if list.len(leaked) != 0 {
+        let mut rows: List[String] = list.new()
+        for (needle, holders) in leaked {
+            let mut s = string.new()
+            string.join(mut s, holders, ", ")
+            list.push(mut rows, "\(needle) in \(s)")
+        }
+        let mut s = string.new()
+        string.join(mut s, rows, "; ")
+        return Error("\(what): the plain artifact contains recording machinery: \(s)")
+    }
+    Ok(())
+}
+
+/// `dir` joined with a relative dependency path, with `.` and `..` components resolved.
+pub fn join(dir: String, rel: String) -> Result[String, String] {
+    let mut parts: List[String] = list.new()
+    let mut whole = clone(dir)
+    string.push(mut whole, "/")
+    string.push(mut whole, rel)
+    let mut at = 0u64
+    while let Some((part, next)) = string.next_split(whole, at, "/") {
+        at = next
+        if part == "" || part == "." {
+            continue
+        }
+        if part == ".." {
+            if list.len(parts) == 0 {
+                return Error("\(rel) leaves the checkout from \(dir)")
+            }
+            let _ = list.pop(mut parts)
+            continue
+        }
+        list.push(mut parts, string.from(part))
+    }
+    let mut s = string.new()
+    string.join(mut s, parts, "/")
+    Ok(s)
+}
+
+/// The workspace member directory of a package: the last segment of its name.
+pub fn short(name: String) -> String {
+    match string.rsplit_once(name, "/") {
+        Some((_, last)) => string.from(last),
+        None => clone(name),
+    }
+}
+
+fn safe(s: String) -> bool {
+    for c in string.as_bytes(s) {
+        let ok = (c >= b'a' && c <= b'z')
+            || (c >= b'A' && c <= b'Z')
+            || (c >= b'0' && c <= b'9')
+            || c == b'/'
+            || c == b'.'
+            || c == b'_'
+            || c == b'-'
+            || c == b'+'
+            || c == b'@'
+            || c == b':'
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+/// A string literal for a generated HCFG manifest or JavaScript module. Only names and paths
+/// built from a conservative alphabet are quoted, so no escape can be needed.
+pub fn quoted(s: String) -> Result[String, String] {
+    if !safe(s) {
+        return Error("refusing to quote '\(s)': use a path of letters, digits and /._-+@:")
+    }
+    Ok("\"\(s)\"")
+}
+
+fn case_name(j: json.J, what: String) -> Result[String, String] {
+    let Some(tag) = json.str_at(j, "case") else {
+        return Error("\(what) is not a constructor")
+    }
+    let Some(fields) = json.items(j, "fields") else {
+        return Error("\(what) \(tag) has named fields")
+    }
+    if list.len(fields) != 0 {
+        return Error("\(what) \(tag) has fields")
+    }
+    Ok(tag)
+}
+
+fn authority(fields: json.J, what: String) -> Result[String, String] {
+    let Some(rows) = json.items(fields, "authority") else {
+        return Error("\(what) has no authority")
+    }
+    let mut kinds: List[String] = list.new()
+    for row in rows {
+        list.push(mut kinds, case_name(row, "\(what) authority")?)
+    }
+    let mut s = string.new()
+    string.join(mut s, kinds, ", ")
+    Ok("[\(s)]")
+}
+
+/// One staged dependency row from `config export`. A path dependency points at its sibling
+/// member; a published one resolves from the package store; std comes with the toolchain.
+pub fn dependency(row: json.J) -> Result[(String, Option[String]), String] {
+    let json.Arr(pair) = row else {
+        return Error("a dependency row is not a pair")
+    }
+    if list.len(pair) != 2 {
+        return Error("a dependency row is not a pair")
+    }
+    let json.Str(alias) = pair[0] else {
+        return Error("a dependency alias is not a string")
+    }
+    let d = clone(pair[1])
+    let Some(tag) = json.str_at(d, "case") else {
+        return Error("dependency \(alias) has no kind")
+    }
+    let Some(f) = json.get(d, "fields") else {
+        return Error("dependency \(alias) has no fields")
+    }
+    let (Some(package), Some(major)) = (json.str_at(f, "package"), json.int_at(f, "major")) else {
+        return Error("dependency \(alias) has no package or major")
+    }
+    let rights = authority(f, "dependency \(alias)")?
+    let head = "(\(quoted(alias)?), "
+    if tag == "Toolchain" {
+        return Ok((
+            "\(head)Toolchain(package: \(quoted(package)?), major: \(major), authority: \(rights)))",
+            None,
+        ))
+    }
+    if tag == "Published" {
+        let Some(root) = json.str_at(f, "root") else {
+            return Error("dependency \(alias) has no root")
+        }
+        let Some(locator) = json.get(f, "locator") else {
+            return Error("dependency \(alias) has no locator")
+        }
+        let locator = case_name(locator, "dependency \(alias) locator")?
+        return Ok((
+            "\(head)Published(package: \(quoted(package)?), major: \(major), root: \(quoted(root)?), locator: \(locator), authority: \(rights)))",
+            None,
+        ))
+    }
+    if tag == "Path" {
+        let Some(path) = json.str_at(f, "path") else {
+            return Error("dependency \(alias) has no path")
+        }
+        let sibling = "../\(short(package))"
+        return Ok((
+            "\(head)Path(package: \(quoted(package)?), major: \(major), path: \(quoted(sibling)?), authority: \(rights)))",
+            Some(path),
+        ))
+    }
+    Error("dependency \(alias) is a \(tag) dependency, which the staged workspace cannot place")
+}
+
+/// A `(file, module)` source row from `config export`.
+pub fn source(row: json.J) -> Result[(String, String), String] {
+    let json.Arr(pair) = row else {
+        return Error("a source row is not a pair")
+    }
+    if list.len(pair) != 2 {
+        return Error("a source row is not a pair")
+    }
+    let (json.Str(file), json.Str(module)) = (clone(pair[0]), clone(pair[1])) else {
+        return Error("a source row is not two strings")
+    }
+    Ok((file, module))
+}
+
+fn rows(sources: List[(String, String)]) -> Result[String, String] {
+    let mut items: List[String] = list.new()
+    for (file, module) in sources {
+        list.push(mut items, "(\(quoted(file)?), \(quoted(module)?))")
+    }
+    let mut s = string.new()
+    string.join(mut s, items, ", ")
+    Ok("[\(s)]")
+}
+
+/// The staged probe: a test, so the pinned CLI can run it and capture its stdout.
+pub type Probe {
+    dependencies: List[String],
+    sources: List[(String, String)],
+    grants: List[String],
+    root_limit: u64,
+}
+
+/// A staged member manifest. Only the probe member has tests or a program.
+pub fn manifest(
+    name: String,
+    version: String,
+    sources: List[(String, String)],
+    dependencies: List[String],
+    probe: Option[Probe],
+    program: Option[(String, String)],
+) -> Result[String, String] {
+    let mut deps = string.new()
+    string.join(mut deps, dependencies, ", ")
+    let mut text = "pkg_v1.Package(name: \(quoted(name)?), version: \(quoted(version)?), charge: ChargeV1, sources: \(rows(sources)?), dependencies: [\(deps)]"
+    if let Some(p) = probe {
+        let mut td = string.new()
+        string.join(mut td, p.dependencies, ", ")
+        let mut grants = string.new()
+        string.join(mut grants, p.grants, ", ")
+        string.push(
+            mut text, ", tests: Some(Tests(dependencies: Some([\(td)]), sources: \(rows(p.sources)?), grants: [\(grants)], root_limit: Some(\(p.root_limit)), runs: []))",
+        )
+    }
+    if let Some((module, function)) = program {
+        string.push(
+            mut text, ", program: Some(Program(module: Some(\(quoted(module)?)), function: Some(\(quoted(function)?)), exports: Some([])))",
+        )
+    }
+    string.push(mut text, ")\n")
+    Ok(text)
+}
+
+pub fn workspace(members: List[String]) -> Result[String, String] {
+    let mut quoted_members: List[String] = list.new()
+    for m in members {
+        list.push(mut quoted_members, quoted(m)?)
+    }
+    let mut s = string.new()
+    string.join(mut s, quoted_members, ", ")
+    Ok("pkg_v1.Workspace(members: [\(s)])\n")
+}
+
+/// The probe test: replay the shared Room playout traces, then print the corpus. `input` is the
+/// JSON document Python's probe read from stdin, embedded as hex.
+pub fn probe(input: Bytes, playout_only: bool) -> String {
+    let output = if playout_only {
+        "\"\""
+    } else {
+        "runner_calls.client_corpus(tasks, telemetry)"
+    }
+    let hex = std.hex.encode(input)
+    "@test\nfn emit(tasks: Tasks, telemetry: Telemetry, out: Stdout) -> Result[(), ()] waits {\n    let raw = std.hex.decode_string(\"\(hex)\") ?=> |_| ()\n    room_client.replay_room(take raw)\n    stdout.write(out, \(output)) ?=> |_| ()\n    Ok(())\n}\n"
+}
+
+/// The probe's input: both Room traces in one document.
+pub fn probe_input(playout: Bytes, full: Bytes) -> Bytes {
+    let mut out: Bytes = list.new()
+    list.append(mut out, string.as_bytes("{\"playout\": "))
+    list.append(mut out, playout)
+    list.append(mut out, string.as_bytes(", \"full\": "))
+    list.append(mut out, full)
+    list.append(mut out, string.as_bytes("}"))
+    out
+}
+
+/// The Node module that replays the corpus through the generated client.
+pub fn node_program(frame_js: String, client_mjs: String) -> Result[String, String] {
+    let frame = quoted("file://\(frame_js)")?
+    let laws = quoted("file://\(client_mjs)")?
+    Ok(
+        "import {Frame} from \(frame);import {corpusLaws} from \(laws);await corpusLaws(Frame,process.argv[1],process.argv.slice(3),process.argv[2]);",
+    )
+}
+
+/// A protocol artifact the generated client must ship byte for byte.
+pub fn shipped(name: String) -> bool {
+    string.ends_with(name, ".js") || string.ends_with(name, ".d.ts")
+}
+
+/// The Swift consumer package. Tap builds add the Tap product and define HIRSEL_TAP.
+pub fn package_swift(kernel: String) -> String {
+    "// swift-tools-version: 6.0\nimport PackageDescription\nlet tap = Context.environment[\"HIRSEL_TAP\"] == \"1\"\nlet tapProducts: [Target.Dependency] = tap ? [.product(name: \"HirselTap\", package: \"\(kernel)\")] : []\nlet tapSettings: [SwiftSetting] = tap ? [.define(\"HIRSEL_TAP\")] : []\nlet package = Package(\n    name: \"SwiftCorpus\", platforms: [.macOS(.v14)],\n    dependencies: [.package(path: \"RemotePlace\"), .package(path: \"SecondPlace\"),\n                   .package(path: \"\(kernel)\")],\n    targets: [.executableTarget(name: \"Corpus\", dependencies: [\n        \"RemotePlace\", \"SecondPlace\",\n        .product(name: \"HirselCore\", package: \"\(kernel)\"),\n        .product(name: \"HirselLive\", package: \"\(kernel)\"),\n        .product(name: \"HirselObservable\", package: \"\(kernel)\")\n    ] + tapProducts, swiftSettings: tapSettings)]\n)\n"
+}
