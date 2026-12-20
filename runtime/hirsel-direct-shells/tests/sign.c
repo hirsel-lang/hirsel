@@ -370,9 +370,27 @@ static uint8_t provided(Word ctx, Word cfg, Word result) {
     return 0;
 }
 
+static void server_identity(Word ctx) {
+    unsigned char doc[48], point[32], signature[64], content[130] = {0};
+    hex(doc, "302e020100300506032b657004220420"
+             "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60");
+    hex(point, "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a");
+    Buffer input = {doc, sizeof doc, sizeof doc}, policy = TEXT("tls_serve sign(ed25519)");
+    Word key = ok(hirsel_core_secret_seal(ctx, &input, &policy, 0));
+    assert(key && !memcmp(doc, (unsigned char[48]){0}, sizeof doc));
+    check_public(ctx, key, 0, point);
+    memset(content, ' ', 64);
+    memcpy(content + 64, "TLS 1.3, server CertificateVerify", 34);
+    Buffer hash = {content + 98, 32, 0}, out = {signature, 0, sizeof signature};
+    assert(ok(hirsel_core_secret_sign_tls_server_verify(ctx, key, 0, 4, &hash, &out, 0)) == 64);
+    assert(out.len == 64 && hirsel_core_ed_verify(point, content, sizeof content, signature));
+    hirsel_core_secret_drop(ctx, key);
+}
+
 static uint8_t live(Word ctx, Word cfg, Word result) {
     (void)cfg;
     (void)result;
+    server_identity(ctx);
     generated(ctx, 4, 1);
     return 0;
 }
