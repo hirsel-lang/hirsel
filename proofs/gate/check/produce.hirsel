@@ -5,6 +5,15 @@ type SourceBlob {
     oid: String,
 }
 
+const COMPILER_PACKAGE: String = "compiler/hirsel-compiler"
+
+fn is_vendor_rel(relative: String) -> bool {
+    string.byte_len(relative) == 65
+        && string.slice(relative, 2, 3) == "/"
+        && hex_string(string.from(string.slice(relative, 0, 2)), 2)
+        && hex_string(string.from(string.slice(relative, 3, 65)), 62)
+}
+
 fn sources(tree: String, prefix: String) -> Result[List[SourceBlob], String] {
     let mut files: List[SourceBlob] = []
     let mut at = 0u64
@@ -19,14 +28,21 @@ fn sources(tree: String, prefix: String) -> Result[List[SourceBlob], String] {
         if !std.path.is_valid(relative) {
             return Error("invalid tree path")
         }
-        if prefix == "compiler" {
-            if !string.ends_with(relative, ".hirsel")
-                && !string.ends_with(relative, ".hdata")
-                && relative != "hirsel.lock" {
+        if prefix == "\(PROOF_PROJECT)/CheckedIR" {
+            if !string.ends_with(relative, ".lean") || relative == "EvidenceData.lean" {
                 continue
             }
-        } else if !string.ends_with(relative, ".lean") || relative == "EvidenceData.lean" {
-            continue
+        } else if prefix == "core/vendor" {
+            if !is_vendor_rel(string.from(relative)) {
+                continue
+            }
+        } else {
+            if !string.ends_with(relative, ".hirsel")
+                && !string.ends_with(relative, ".hdata")
+                && relative != "hirsel.lock"
+                && !string.ends_with(relative, "/hirsel.lock") {
+                continue
+            }
         }
         let Some(oid) = string.strip_prefix(meta, "100644 blob ") else {
             return Error("not a regular source: \(path)")
@@ -259,6 +275,135 @@ fn evidence_module(raw: String, digest: String, size: u64) -> Result[String, Str
     )
 }
 
+type PackageBuild {
+    package: String,
+    dest: String,
+    digest: String,
+    image: Bytes,
+}
+
+fn find_package_build(builds: List[PackageBuild], pkg: String) -> Result[PackageBuild, String] {
+    for b in builds {
+        if b.package == pkg {
+            return Ok(clone(b))
+        }
+    }
+    Error("missing independent build for package \(pkg)")
+}
+
+fn committed_workspace_prefix(
+    h: Host,
+    side: String,
+    rev: String,
+    pkg: String,
+) -> Result[String, String] waits {
+    let mut ws = clone(pkg)
+    while let Some((parent, _)) = string.rsplit_once(ws, "/") {
+        ws = string.from(parent)
+        if let Ok(blobs) = committed(h, side, rev, ["\(ws)/hirsel.hdata"]) {
+            if let Ok(manifest) = string.from_utf8(clone(blobs[0])) {
+                if string.contains(manifest, "pkg_v1.Workspace(") {
+                    return Ok(take ws)
+                }
+            }
+        }
+    }
+    Ok(clone(pkg))
+}
+
+fn has_committed_tree(
+    h: Host,
+    side: String,
+    rev: String,
+    prefix: String,
+) -> Result[bool, String] waits {
+    let tree = text_of(
+        h,
+        call(
+            "git",
+            [
+                "--no-replace-objects",
+                "ls-tree",
+                "-r",
+                "--full-tree",
+                clone(rev),
+                "--",
+                clone(prefix),
+            ],
+            side,
+            "",
+        ),
+    )?
+    Ok(string.trim(tree) != "")
+}
+
+fn build_package_images(
+    h: Host,
+    work: String,
+    head: String,
+    r: Registry,
+) -> Result[List[PackageBuild], String] waits {
+    let pkgs = claim_packages(r)
+    let mut snapshotted: List[String] = []
+    let mut builds: List[PackageBuild] = []
+    for idx in 0u64 .. list.len(pkgs) {
+        let pkg = clone(pkgs[idx])
+        let dest = "\(work)/build-\(idx)"
+        let digest = if pkg == COMPILER_PACKAGE {
+            if !list.contains(snapshotted, "compiler") {
+                snapshot(h, "candidate", head, "compiler", "\(work)/compiler")?
+                list.push(mut snapshotted, "compiler")
+            }
+            text_of(
+                h,
+                call(
+                    "recheck",
+                    ["verify", "--build-compiler", "\(work)/compiler", "--out", clone(dest)],
+                    "repo",
+                    "",
+                ),
+            )?
+        } else {
+            let ws_prefix = committed_workspace_prefix(h, "candidate", head, pkg)?
+            if !list.contains(snapshotted, ws_prefix) {
+                snapshot(h, "candidate", head, ws_prefix, "\(work)/snapshot/\(ws_prefix)")?
+                list.push(mut snapshotted, clone(ws_prefix))
+            }
+            if !list.contains(snapshotted, "core/vendor")
+                && has_committed_tree(h, "candidate", head, "core/vendor")? {
+                snapshot(h, "candidate", head, "core/vendor", "\(work)/snapshot/core/vendor")?
+                list.push(mut snapshotted, "core/vendor")
+            }
+            text_of(
+                h,
+                call(
+                    "recheck",
+                    ["verify", "--build-package", "\(work)/snapshot/\(pkg)", "--out", clone(dest)],
+                    "repo",
+                    "",
+                ),
+            )?
+        }
+        let mut image: Bytes = []
+        std.file.read_bounded(h.root, mut image, "\(dest)/image", 16777216)
+            ?=> |_| "missing independent image for \(pkg)"
+        if list.len(image) < 64 || digest != std.digest.sha256_hex(image) {
+            return Error("independent image digest mismatch for \(pkg)")
+        }
+        say(h, "BUILT \(head) \(pkg) \(list.len(image)) bytes \(digest)")?
+        list.push(
+            mut builds,
+            PackageBuild(
+                package: take pkg,
+                dest: take dest,
+                digest: take digest,
+                image: take image,
+            ),
+        )
+    }
+    Ok(take builds)
+}
+
 fn build_proofs(h: Host, work: String, base: String, head: String) -> Result[bool, String] waits {
     context(h, base, head)?
     let old = pinned_registry(h, "target", base)?
@@ -272,32 +417,16 @@ fn build_proofs(h: Host, work: String, base: String, head: String) -> Result[boo
     }
     pinned(h, "bin/con-leche", old.checker)?
     pinned(h, "\(head)/toolchain/libexec/hirsel/con-leche", old.checker)?
-    snapshot(h, "candidate", head, "compiler", "\(work)/compiler")?
-    let dest = "\(work)/build"
-    let digest = text_of(
-        h,
-        call(
-            "recheck",
-            ["verify", "--build-compiler", "\(work)/compiler", "--out", clone(dest)],
-            "repo",
-            "",
-        ),
-    )?
-    let mut image: Bytes = []
-    std.file.read_bounded(h.root, mut image, "\(dest)/image", 16777216)
-        ?=> |_| "missing compiler image"
-    if list.len(image) < 64 || digest != std.digest.sha256_hex(image) {
-        return Error("independent image digest mismatch")
-    }
-    say(h, "BUILT \(head) \(list.len(image)) bytes \(digest)")?
+    let builds = build_package_images(h, work, head, r)?
     let old_dir = "\(work)/reference"
     project(h, "target", base, old_dir)?
     let raw = prove_export(h, old_dir, old, old.module, "")?
     stage_base(h, base, old, raw)?
     for c in r.claims {
+        let b = find_package_build(builds, c.package)?
         let dir = "\(work)/project-\(c.id)"
-        let data = read_text(h, "\(dest)/\(c.id).json")?
-        let source = evidence_module(data, digest, list.len(image))?
+        let data = read_text(h, "\(b.dest)/\(c.id).json")?
+        let source = evidence_module(data, b.digest, list.len(b.image))?
         project(h, "candidate", head, dir)?
         write_text(h, "\(dir)/CheckedIR/evidence.json", data)?
         write_text(h, "\(dir)/CheckedIR/EvidenceData.lean", source)?
@@ -311,11 +440,11 @@ fn build_proofs(h: Host, work: String, base: String, head: String) -> Result[boo
         let export = prove_export(h, dir, r, name, c.theorem)?
         stage_base(h, head, r, list.slice(export, 0, r.bytes))?
         let frame = compressed(list.slice(export, r.bytes, list.len(export)))?
-        let proof = "\(dest)/\(c.id)"
+        let proof = "\(b.dest)/\(c.id)"
         make_dir(h, proof)?
         write_text(h, "\(proof)/evidence.json", data)?
         std.file.write(h.root, "\(proof)/proof.zst", frame) ?=> |_| "cannot write proof"
-        match offline_image(h, proof, c, "\(dest)/image")? {
+        match offline_image(h, proof, c, "\(b.dest)/image")? {
             Verified => (),
             ProofFailed(why) | InvalidInput(why) | CheckerUnavailable(why) => {
                 return Error("recheck failed for \(c.id): \(why)")
@@ -327,13 +456,14 @@ fn build_proofs(h: Host, work: String, base: String, head: String) -> Result[boo
     std.dir.create_dir(h.tools, "\(head)/images") ?=> |_| "images must be a fresh directory"
     std.dir.create_dir(h.tools, "\(head)/proofs") ?=> |_| "proofs must be a fresh directory"
     for c in r.claims {
-        std.file.write(h.tools, "\(head)/images/\(c.id)", image)
+        let b = find_package_build(builds, c.package)?
+        std.file.write(h.tools, "\(head)/images/\(c.id)", b.image)
             ?=> |_| "cannot stage independent image"
         let dir = "\(head)/proofs/\(c.id)"
         std.dir.create_dir(h.tools, dir) ?=> |_| "cannot create \(dir)"
         for file in ["evidence.json", "proof.zst"] {
             let mut raw: Bytes = []
-            std.file.read_bounded(h.root, mut raw, "\(dest)/\(c.id)/\(file)", 8388608)
+            std.file.read_bounded(h.root, mut raw, "\(b.dest)/\(c.id)/\(file)", 8388608)
                 ?=> |_| "cannot read \(file)"
             std.file.write(h.tools, "\(dir)/\(file)", raw) ?=> |_| "cannot stage \(file)"
         }

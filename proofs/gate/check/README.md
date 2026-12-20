@@ -110,11 +110,20 @@ hirsel run proofs/gate/check --grant Stdout --grant Stderr \
   lean produce --base "$base" --candidate "$head"
 ```
 
-The producer reads regular blobs at the exact commits. The protected
+The producer reads regular blobs at the exact commits and discovers every
+verified package `<pkg>/verify.json` referenced by `proofs/checked-ir/contracts.json`.
+For `compiler/hirsel-compiler`, the protected
 `hirsel verify --build-compiler COMPILER_DIR --out NEW_DIR` builds an
-ordinary image in memory, then requires byte equality for every installed
-claim on the same sources. It writes `image` and `<claim-id>.json` and
-prints the ordinary image's SHA-256. It never runs the candidate image.
+ordinary compiler image in memory and requires byte equality across every
+installed compiler claim on the same sources. For any other registered
+workspace package (such as `core/programs/store`),
+`hirsel verify --build-package PKG_DIR --out NEW_DIR` captures the workspace
+package (plus `core/vendor` and the pinned `tasks-shell` when required),
+builds one standalone image in memory across all installed selectors for that
+package, verifies provenance and TOCTOU source stability, and projects one
+`<claim-id>.json` per installed claim bound to that placed image. Both write
+`image` and `<claim-id>.json` and print the image's SHA-256. Neither runs
+the candidate image.
 
 Each Lean project runs in a separate sandbox with private scratch space,
 the trusted Lake configuration, read-only system and Lean tools and no

@@ -72,10 +72,11 @@ fn recheck(
 }
 
 pub fn installed_registry() -> Result[verification.Registry, String] {
-    verification.registry(
-        verification.strict_doc(package_claims())?,
-        verification.strict_doc(contract_pins())?,
-    )
+    let packages = match verification.strict_doc(package_claims())? {
+        Arr(docs) => take docs,
+        doc => [take doc],
+    }
+    verification.registry(packages, verification.strict_doc(contract_pins())?)
 }
 
 fn installed_verify(
@@ -280,30 +281,567 @@ pub fn replay_bound(
     Ok(take detail)
 }
 
-fn build_evidence(d: Dir, compiler: String, dest: String) -> Result[String, String] waits {
-    let registry = installed_registry()?
-    if list.is_empty(registry.claims) {
-        return Error("empty claim registry")
+const COMPILER_PACKAGE_ID: String = "compiler/hirsel-compiler"
+
+const MAX_PACKAGE_CAPTURE_BYTES: u64 = 134217728
+
+const MAX_PACKAGE_SOURCE_BYTES: u64 = 4194304
+
+const MAX_PACKAGE_VENDOR_BYTES: u64 = 33554432
+
+fn join_rel(a: String, b: String) -> String {
+    if string.is_empty(a) {
+        return clone(b)
     }
+    if string.is_empty(b) {
+        return clone(a)
+    }
+    "\(a)/\(b)"
+}
+
+fn is_hex64(s: String) -> bool {
+    if string.byte_len(s) != 64 {
+        return false
+    }
+    for c in string.as_bytes(s) {
+        if !int.is_ascii_digit(c) && !(c >= b'a' && c <= b'f') {
+            return false
+        }
+    }
+    true
+}
+
+fn safe_workspace_rel(rel: String) -> bool {
+    if string.is_empty(rel)
+        || string.starts_with(rel, "@")
+        || string.starts_with(rel, "/")
+        || !std.path.is_valid(rel) {
+        return false
+    }
+    let raw = string.as_bytes(rel)
+    let n = list.len(raw)
+    let mut start = 0u64
+    for i in 0u64 .. n + 1 {
+        if i == n || raw[i] == b'/' {
+            let seg = string.slice(rel, start, i)
+            if string.byte_len(seg) == 0 || seg == ".." {
+                return false
+            }
+            start = i + 1
+        }
+    }
+    true
+}
+
+fn upsert_capture(mut entries: List[(String, Bytes)], take key: String, take val: Bytes) {
+    for i in 0u64 .. list.len(entries) {
+        if entries[i].0 == key {
+            entries[i].1 = take val
+            return
+        }
+    }
+    list.push(mut entries, (take key, take val))
+}
+
+fn resolve_registered_package(
+    registry: verification.Registry,
+    dir: String,
+) -> Result[(String, String), String] {
+    let pkgs = verification.claim_packages(registry)
+    for pkg in pkgs {
+        if pkg == dir {
+            return Ok((clone(pkg), ""))
+        }
+    }
+    let mut best_pkg = string.new()
+    let mut best_len = 0u64
+    for pkg in pkgs {
+        let suffix = "/\(pkg)"
+        if string.ends_with(dir, suffix) && string.byte_len(pkg) > best_len {
+            best_len = string.byte_len(pkg)
+            best_pkg = clone(pkg)
+        }
+    }
+    if best_len == 0 {
+        return Error("no installed claims for package `\(dir)`")
+    }
+    let prefix_len = string.byte_len(dir) - best_len - 1
+    let root = string.from(string.slice(dir, 0, prefix_len))
+    Ok((take best_pkg, take root))
+}
+
+fn locate_workspace_member(
+    d: Dir,
+    repo_root: String,
+    pkg_id: String,
+) -> Result[(String, String), String] waits {
+    let mut ws_rel = clone(pkg_id)
+    let mut member = string.new()
+    while let Some((parent, tail)) = string.rsplit_once(ws_rel, "/") {
+        member = if string.is_empty(member) {
+            string.from(tail)
+        } else {
+            "\(tail)/\(member)"
+        }
+        ws_rel = string.from(parent)
+        let manifest_path = join_rel(repo_root, "\(ws_rel)/hirsel.hdata")
+        if let Ok(
+            raw,
+        ) = self_host.read_regular_bounded(d, manifest_path, MAX_PACKAGE_SOURCE_BYTES) {
+            if let Ok(Some(members)) = check.root_workspace_members(raw) {
+                if list.contains(members, member) {
+                    return Ok((join_rel(repo_root, ws_rel), take member))
+                }
+            }
+        }
+    }
+    let root_manifest = join_rel(repo_root, "hirsel.hdata")
+    if let Ok(raw) = self_host.read_regular_bounded(d, root_manifest, MAX_PACKAGE_SOURCE_BYTES) {
+        if let Ok(Some(members)) = check.root_workspace_members(raw) {
+            if list.contains(members, pkg_id) {
+                return Ok((clone(repo_root), clone(pkg_id)))
+            }
+        }
+    }
+    let pkg_dir = join_rel(repo_root, pkg_id)
+    let pkg_manifest = self_host.read_regular_bounded(
+        d, "\(pkg_dir)/hirsel.hdata",
+        MAX_PACKAGE_SOURCE_BYTES,
+    )?
+    match check.root_workspace_members(pkg_manifest) {
+        Ok(None) => Ok((take pkg_dir, ".")),
+        Ok(Some(_)) => Error("`\(pkg_dir)/hirsel.hdata` is a workspace manifest, not a package"),
+        Error(why) => Error("invalid manifest in `\(pkg_dir)`: \(why)"),
+    }
+}
+
+fn capture_workspace_package(
+    d: Dir,
+    workspace: String,
+    member: String,
+    vendor_dir: String,
+) -> Result[(Bytes, bool), String] waits {
+    let mut files: List[(String, Bytes)] = []
+    let root_hdata = self_host.read_regular_bounded(
+        d,
+        join_rel(workspace, "hirsel.hdata"),
+        MAX_PACKAGE_SOURCE_BYTES,
+    )?
+    upsert_capture(mut files, "hirsel.hdata", take root_hdata)
+    let mut issue: Option[check.ManifestIssue] = None
+    let raw0 = self_host.frame_capture(files)
+    let plan1 = check.capture_located(raw0, member, false, true, true, false, false, mut issue)
+        ?=> |why| "\(member) capture-paths round 1 failed: \(why)"
+    if list.is_empty(plan1.paths) {
+        let lock_path = join_rel(workspace, "hirsel.lock")
+        if let Ok(_) = std.dir.stat(d, clone(lock_path)) {
+            let lock_data = self_host.read_regular_bounded(d, lock_path, MAX_PACKAGE_SOURCE_BYTES)?
+            upsert_capture(mut files, "hirsel.lock", take lock_data)
+        }
+    }
+    for rel in plan1.paths {
+        if !safe_workspace_rel(rel) {
+            return Error("\(member) plans a path outside its workspace: \(rel)")
+        }
+        let data = self_host.read_regular_bounded(
+            d,
+            join_rel(workspace, rel),
+            MAX_PACKAGE_SOURCE_BYTES,
+        )?
+        upsert_capture(mut files, clone(rel), take data)
+    }
+    let raw1 = self_host.frame_capture(files)
+    if list.len(raw1) > MAX_PACKAGE_CAPTURE_BYTES {
+        return Error("\(member) capture exceeds \(MAX_PACKAGE_CAPTURE_BYTES) bytes")
+    }
+    let plan2 = check.capture_located(raw1, member, false, true, true, false, true, mut issue)
+        ?=> |why| "\(member) capture-paths round 2 failed: \(why)"
+    for rel in plan2.paths {
+        if string.starts_with(rel, "@archive/") || string.starts_with(rel, "@toolchain/") {
+            return Error(
+                "\(member) plans `\(rel)`; verification captures only workspace and store inputs",
+            )
+        }
+        if let Some(key) = string.strip_prefix(rel, "@store/") {
+            let key_str = string.from(key)
+            if !is_hex64(key_str) {
+                return Error("\(member) plans invalid store entry: \(rel)")
+            }
+            let shard = string.slice(key_str, 0, 2)
+            let rest = string.slice(key_str, 2, 64)
+            let data = self_host.read_regular_bounded(
+                d, "\(vendor_dir)/\(shard)/\(rest)",
+                MAX_PACKAGE_VENDOR_BYTES,
+            )?
+            upsert_capture(mut files, clone(rel), take data)
+            continue
+        }
+        if !safe_workspace_rel(rel) {
+            return Error("\(member) plans a path outside its workspace: \(rel)")
+        }
+        let data = self_host.read_regular_bounded(
+            d,
+            join_rel(workspace, rel),
+            MAX_PACKAGE_SOURCE_BYTES,
+        )?
+        upsert_capture(mut files, clone(rel), take data)
+    }
+    let capture = self_host.frame_capture(files)
+    if list.len(capture) > MAX_PACKAGE_CAPTURE_BYTES {
+        return Error("\(member) capture exceeds \(MAX_PACKAGE_CAPTURE_BYTES) bytes")
+    }
+    Ok((take capture, plan2.standard))
+}
+
+fn package_sources_sha_hex(member: String, std_bytes: Bytes, capture: Bytes) -> String {
+    let mbytes = string.as_bytes(member)
+    let mlen = list.len(mbytes)
+    let mut buf: Bytes = list.with_capacity(4 + mlen + 64)
+    list.push(mut buf, int.truncate(mlen))
+    list.push(mut buf, int.truncate(mlen >> 8u64))
+    list.push(mut buf, int.truncate(mlen >> 16u64))
+    list.push(mut buf, int.truncate(mlen >> 24u64))
+    list.append(mut buf, mbytes)
+    list.append(mut buf, standalone.sha256_bytes(std_bytes))
+    list.append(mut buf, standalone.sha256_bytes(capture))
+    hex(standalone.sha256_bytes(buf))
+}
+
+fn is_valid_package_elf(data: Bytes) -> bool {
+    let n = list.len(data)
+    n >= 64
+        && n <= MAX_IMAGE_BYTES
+        && data[0] == 127u8
+        && data[1] == b'E'
+        && data[2] == b'L'
+        && data[3] == b'F'
+        && data[4] == 2u8
+        && data[5] == 1u8
+        && data[18] == 0x3Eu8
+        && data[19] == 0x00u8
+}
+
+fn reply_error_text(reply: driver_call.Reply) -> String {
+    if !string.is_empty(reply.meta) {
+        return clone(reply.meta)
+    }
+    match string.from_utf8(clone(reply.body)) {
+        Ok(take s) => take s,
+        Error(_) => "non-utf8 compiler error",
+    }
+}
+
+fn run_package_standalone(
+    mut rs: driver_call.ResidentSession,
+    member: String,
+    capture: Bytes,
+    capture_sha: String,
+    uses_std: bool,
+    std_bytes: Bytes,
+    std_sha: String,
+    shell: Bytes,
+    desc_hex: String,
+    selectors: List[String],
+) -> driver_call.Reply {
+    let total = list.len(shell) + list.len(std_bytes) + list.len(capture)
+    let mut payload: Bytes = list.with_capacity(total)
+    list.append(mut payload, shell)
+    if uses_std {
+        list.append(mut payload, std_bytes)
+    }
+    list.append(mut payload, capture)
+    let mut header = "request standalone \(total) --package \(member) \(capture_sha)"
+    if uses_std {
+        string.push(mut header, " --std \(list.len(std_bytes)) \(std_sha)")
+    }
+    string.push(mut header, " --shell \(list.len(shell)) --descriptor \(desc_hex)")
+    for selector in selectors {
+        string.push(mut header, " --evidence-def \(selector)")
+    }
+    driver_call.handle_request(mut rs, header, take payload)
+}
+
+fn collect_unique_selectors(groups: List[List[String]]) -> Result[List[String], String] {
+    let mut all: List[String] = []
+    for group in groups {
+        for sel in group {
+            if !list.contains(all, sel) {
+                list.push(mut all, clone(sel))
+            }
+        }
+    }
+    if list.is_empty(all) {
+        return Error("no evidence selectors for package")
+    }
+    if list.len(all) > 64 {
+        return Error("too many installed evidence selectors for package")
+    }
+    Ok(take all)
+}
+
+fn extract_package_evidence_groups(
+    meta: String,
+    expected_image_sha: String,
+    expected_image_bytes: u64,
+    expected_shell_sha: String,
+    expected_desc_sha: String,
+    expected_sources_sha: String,
+    groups: List[List[String]],
+) -> Result[List[String], String] {
+    let mut docs: List[String] = []
+    region r {
+        let doc = std.json.parse(r, clone(meta)) ?=> |_| "invalid resident reply"
+        let evidence = std.json.object_field(doc, "evidence") ?=> |_| "missing resident evidence"
+        let fmt = std.json.text_field(evidence, "format") ?=> |_| "missing evidence format"
+        let backend = std.json.text_field(evidence, "backend") ?=> |_| "missing evidence backend"
+        if fmt != "hirsel.evidence.v2" || backend != "direct" {
+            return Error("unexpected evidence format or backend")
+        }
+        let build = std.json.object_field(evidence, "build") ?=> |_| "missing evidence build"
+        let mode = std.json.text_field(build, "mode") ?=> |_| "missing evidence mode"
+        let img_sha = std.json.text_field(build, "image_sha256")
+            ?=> |_| "missing evidence image_sha256"
+        let shell_sha = std.json.text_field(build, "shell_sha256")
+            ?=> |_| "missing evidence shell_sha256"
+        let desc_sha = std.json.text_field(build, "shell_descriptor_sha256")
+            ?=> |_| "missing evidence shell_descriptor_sha256"
+        let src_sha = std.json.text_field(build, "sources_sha256")
+            ?=> |_| "missing evidence sources_sha256"
+        let img_bytes = std.json.u64_field(build, "image_bytes")
+            ?=> |_| "missing evidence image_bytes"
+        if mode != "standalone"
+            || img_sha != expected_image_sha
+            || img_bytes != expected_image_bytes
+            || shell_sha != expected_shell_sha
+            || desc_sha != expected_desc_sha
+            || src_sha != expected_sources_sha {
+            return Error("package evidence provenance mismatch")
+        }
+        let defs = std.json.array_field(evidence, "definitions")
+            ?=> |_| "missing evidence definitions"
+        let n = option.unwrap(std.json.array_len(defs))
+        let mut def_selectors: List[String] = []
+        for i in 0u64 .. n {
+            let Some(row) = std.json.array_get(defs, i) else {
+                return Error("missing evidence definition")
+            }
+            let sel = std.json.text_field(row, "selector") ?=> |_| "missing definition selector"
+            if list.contains(def_selectors, sel) {
+                return Error("duplicate evidence definition `\(sel)`")
+            }
+            list.push(mut def_selectors, clone(sel))
+        }
+        let Obj(ev_fields) = evidence else {
+            return Error("resident evidence is not an object")
+        }
+        for group in groups {
+            let mut raw = "{"
+            let mut first_field = true
+            for m in ev_fields {
+                if !first_field {
+                    string.push(mut raw, ",")
+                }
+                first_field = false
+                let key = string.from(text.as_string(m.key))
+                std.json.push_quoted(mut raw, clone(key))
+                string.push(mut raw, ":")
+                if key != "definitions" {
+                    std.json.push_json(mut raw, m.value)
+                    continue
+                }
+                string.push(mut raw, "[")
+                for gi in 0u64 .. list.len(group) {
+                    if gi > 0 {
+                        string.push(mut raw, ",")
+                    }
+                    let want = view group[gi]
+                    let mut matched = false
+                    for di in 0u64 .. n {
+                        if def_selectors[di] == want {
+                            let Some(row) = std.json.array_get(defs, di) else {
+                                return Error("missing evidence definition")
+                            }
+                            std.json.push_json(mut raw, row)
+                            matched = true
+                            break
+                        }
+                    }
+                    if !matched {
+                        return Error("evidence missing requested subject `\(want)`")
+                    }
+                }
+                string.push(mut raw, "]")
+            }
+            string.push(mut raw, "}")
+            list.push(mut docs, take raw)
+        }
+    }
+    Ok(take docs)
+}
+
+fn package_evidence(
+    d: Dir,
+    launcher: prepared_run.Launcher,
+    repo_root: String,
+    pkg_id: String,
+    groups: List[List[String]],
+) -> Result[(Bytes, List[String]), String] waits {
+    let all_selectors = collect_unique_selectors(groups)?
+    let (workspace, pkg_member) = locate_workspace_member(d, repo_root, pkg_id)?
+    let vendor_dir = join_rel(repo_root, "core/vendor")
+    let (capture, uses_std) = capture_workspace_package(d, workspace, pkg_member, vendor_dir)?
+    let std_bytes: Bytes = if uses_std {
+        prepared_run.embedded_standard()
+    } else {
+        []
+    }
+    let capture_sha = hex(standalone.sha256_bytes(capture))
+    let std_sha = if uses_std {
+        hex(standalone.sha256_bytes(std_bytes))
+    } else {
+        ""
+    }
+    let mut shell = prepared_run.embedded_shell()
+    let verified = standalone.read_shell(member.X86_64Linux, shell) ?=> |f| standalone.fault_text(f)
+    let mut desc_hex = hex(verified.descriptor_digest)
+    let mut rs = driver_call.resident_session()
+    let mut reply = run_package_standalone(
+        mut rs,
+        pkg_member,
+        capture,
+        capture_sha,
+        uses_std,
+        std_bytes,
+        std_sha,
+        shell,
+        desc_hex,
+        all_selectors,
+    )
+    if reply.status != 0 {
+        let err_msg = reply_error_text(reply)
+        if string.contains(err_msg, "shell section .hirsel_task_abi") {
+            let (
+                take live_shell,
+                take live_desc,
+            ) = prepared_run.load_tasks_shell(launcher)
+                ?=> |_| "package `\(pkg_id)` requires a staged tasks-shell"
+            shell = take live_shell
+            desc_hex = hex(live_desc)
+            rs = driver_call.resident_session()
+            reply = run_package_standalone(
+                mut rs,
+                pkg_member,
+                capture,
+                capture_sha,
+                uses_std,
+                std_bytes,
+                std_sha,
+                shell,
+                desc_hex,
+                all_selectors,
+            )
+        }
+    }
+    if reply.status != 0 {
+        return Error("resident package evidence failed for `\(pkg_id)`: \(reply_error_text(reply))")
+    }
+    let image = clone(reply.body)
+    if !is_valid_package_elf(image) {
+        return Error(
+            "package `\(pkg_id)` output is not a valid ELF within \(MAX_IMAGE_BYTES) bytes",
+        )
+    }
+    let image_sha = hex(standalone.sha256_bytes(image))
+    let shell_sha = hex(standalone.sha256_bytes(shell))
+    let sources_sha = package_sources_sha_hex(pkg_member, std_bytes, capture)
+    let docs = extract_package_evidence_groups(
+        reply.meta,
+        image_sha,
+        list.len(image),
+        shell_sha,
+        desc_hex,
+        sources_sha,
+        groups,
+    )?
+    let (capture2, uses_std2) = capture_workspace_package(d, workspace, pkg_member, vendor_dir)?
+    if capture2 != capture || uses_std2 != uses_std {
+        return Error("package sources changed during evidence generation")
+    }
+    Ok((take image, take docs))
+}
+
+fn select_package_claims(
+    registry: verification.Registry,
+    pkg_id: String,
+) -> Result[(List[verification.Requirement], List[List[String]]), String] {
+    let mut selected: List[verification.Requirement] = []
     let mut groups: List[List[String]] = []
     for claim in registry.claims {
+        if claim.package != pkg_id {
+            continue
+        }
         let checked = verification.select_claim(registry, claim.id)?
         list.push(mut groups, verification.selectors(checked))
+        list.push(mut selected, take checked)
     }
-    let (take image, take docs) = self_host.compiler_evidence(d, compiler, groups)?
+    if list.is_empty(selected) {
+        return Error("no installed claims for package `\(pkg_id)`")
+    }
+    Ok((take selected, take groups))
+}
+
+fn write_evidence_bundle(
+    d: Dir,
+    dest: String,
+    image: Bytes,
+    selected: List[verification.Requirement],
+    docs: List[String],
+) -> Result[String, String] waits {
     std.dir.create_dir(d, dest) ?=> |_| "evidence output must be a new directory"
     let output = host.open_dir(d, dest) ?=> |_| "cannot open evidence output"
-    std.file.write(output, "image", image) ?=> |_| "cannot publish compiler image"
+    std.file.write(output, "image", image) ?=> |_| "cannot publish independent image"
     for i in 0u64 .. list.len(docs) {
-        let id = registry.claims[i].id
+        let id = selected[i].id
         std.file.write(output, "\(id).json", string.as_bytes(docs[i]))
             ?=> |_| "cannot write evidence for \(id)"
     }
     Ok(hex(standalone.sha256_bytes(image)))
 }
 
-fn prepare_evidence(d: Dir, compiler: String, dest: String) -> render.Output waits {
-    match build_evidence(d, compiler, dest) {
+fn build_evidence(
+    d: Dir,
+    launcher: prepared_run.Launcher,
+    package_mode: bool,
+    src: String,
+    dest: String,
+) -> Result[String, String] waits {
+    let registry = installed_registry()?
+    if list.is_empty(registry.claims) {
+        return Error("empty claim registry")
+    }
+    if !package_mode {
+        let (selected, groups) = select_package_claims(registry, COMPILER_PACKAGE_ID)?
+        let (take image, take docs) = self_host.compiler_evidence(d, src, groups)?
+        return write_evidence_bundle(d, dest, image, selected, docs)
+    }
+    let (pkg_id, repo_root) = resolve_registered_package(registry, src)?
+    let (selected, groups) = select_package_claims(registry, pkg_id)?
+    let (take image, take docs) = if pkg_id == COMPILER_PACKAGE_ID {
+        self_host.compiler_evidence(d, join_rel(repo_root, "compiler"), groups)?
+    } else {
+        package_evidence(d, launcher, repo_root, pkg_id, groups)?
+    }
+    write_evidence_bundle(d, dest, image, selected, docs)
+}
+
+fn prepare_evidence(
+    d: Dir,
+    launcher: prepared_run.Launcher,
+    package_mode: bool,
+    src: String,
+    dest: String,
+) -> render.Output waits {
+    match build_evidence(d, launcher, package_mode, src, dest) {
         Ok(digest) => render.Output(status: 0, out: "\(digest)\n", err: ""),
         Error(why) => render.Output(status: 1, out: "", err: "hirsel: verify: \(why)\n"),
     }
