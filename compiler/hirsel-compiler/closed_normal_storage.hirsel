@@ -289,6 +289,33 @@ fn cell_payload_row(c: check.Checked, ids: Indices, item: u32) -> u32 {
     scalar_row(ids, item)
 }
 
+fn cell_price(m: source.syntax.Module, c: check.Checked, item: u32) -> Result[(u64, u64), Issue] {
+    let Some(logical) = types.logical_size(m, c.tys, c.field_ty, item) else {
+        return Error(Layout(item))
+    }
+    let Some(price) = int.checked_add(logical, 7u64) else {
+        return Error(Layout(item))
+    }
+    Ok((logical, price & ~7u64))
+}
+
+fn cell_node(mut w: Writer, holder: u32, node_ty: u32, consume: bool) -> u32 {
+    let field = pointer_field(mut w, 2, holder, 0, node_ty)
+    let ptr = pointer(mut w, node_ty)
+    op(mut w, 12)
+    id(mut w, ptr)
+    id(mut w, field)
+    byte(
+        mut w,
+        if consume {
+            1u8
+        } else {
+            0u8
+        },
+    )
+    ptr
+}
+
 fn cell_call(
     m: source.syntax.Module,
     c: check.Checked,
@@ -299,7 +326,9 @@ fn cell_call(
     output: u32,
 ) -> Result[u32, Issue] {
     let sig = view c.signatures[int.widen(target)]
-    let make = check.spelled(m, m.functions[int.widen(target)].name, "new")
+    let name = m.functions[int.widen(target)].name
+    let make = check.spelled(m, name, "new")
+    let consume = check.spelled(m, name, "into_inner")
     let t = if make {
         sig.result
     } else {
@@ -314,7 +343,52 @@ fn cell_call(
     }
     let row = cell_payload_row(c, ids, item)
     let layout = declared(c, ids, item)
-    let first = operand(m, c, ids, mut w, m.args[check.low(args)].value)?
+    let mark = list.len(w.owned_text)
+    let input = m.args[check.low(args)].value
+    let first = if !make && c.kind[int.widen(input.index)] == check.FUNCTION {
+        let v = expression(m, c, ids, mut w, input)?
+        bind_row(mut w.owned_rows, v, holder.row)
+        list.push(mut w.owned_text, v)
+        declared_place(mut w, 1, v, holder.row)
+    } else {
+        operand(m, c, ids, mut w, input)?
+    }
+    if args.len == 3 {
+        // Evaluate both remaining arguments before entering the callback.
+        // Its first argument is the mutable payload, never the holder.
+        let arg = m.args[check.low(args) + 1].value
+        let function = m.args[check.low(args) + 2].value
+        if !types.plain(m, c.tys, c.field_ty, sig.params[1]) {
+            return Error(Layout(sig.params[1]))
+        }
+        let value = expression(m, c, ids, mut w, arg)?
+        let (kind, callee, signature) = callback_target(m, c, ids, mut w, sig.params[2], function)?
+        step(mut w)
+        let node = cell_node(mut w, first, node_ty, false)
+        let payload = declared_place(mut w, 1, node, row)
+        let pointer = if option.is_some(layout) {
+            address_of(mut w, payload, row)
+        } else {
+            let at = field_place(c, ids, mut w, payload, 0, 0, item)?
+            address_of(mut w, at, pointee(c, ids, item)?)
+        }
+        let call_sig = view ids.callables[int.widen(signature - ids.direct)].1
+        let result = prepared_call(
+            m,
+            c,
+            ids,
+            mut w,
+            kind,
+            callee,
+            signature,
+            call_sig,
+            source.syntax.Range(start: args.start, len: 2),
+            [pointer, value],
+            output,
+        )?
+        release_text(mut w, mark)
+        return Ok(result)
+    }
     let replacement = if make {
         first
     } else if args.len == 2 {
@@ -329,26 +403,18 @@ fn cell_call(
         if slot == check.NONE {
             slot = declared_slot(mut w, holder.row, holder.size)
         }
-        let Some(logical) = types.logical_size(m, c.tys, c.field_ty, item) else {
-            return Error(Layout(item))
-        }
+        let (logical, price) = cell_price(m, c, item)?
         let size = if let Some(shape) = layout {
             shape.size
         } else {
             logical
         }
-        let Some(price) = int.checked_add(logical, 7u64) else {
-            return Error(Layout(item))
-        }
-        allocate_node(mut w, node_ty, row, size, price & ~7u64, true)?
+        allocate_node(mut w, node_ty, row, size, price, true)?
     } else {
-        let field = pointer_field(mut w, 2, first, 0, node_ty)
-        let ptr = pointer(mut w, node_ty)
-        op(mut w, 12)
-        id(mut w, ptr)
-        id(mut w, field)
-        byte(mut w, 0)
-        ptr
+        if consume && c.kind[int.widen(input.index)] == check.LOCAL {
+            clear_move_flag(mut w, c.target[int.widen(input.index)])
+        }
+        cell_node(mut w, first, node_ty, consume)
     }
     let payload = declared_place(mut w, 1, node, row)
     if let Some(shape) = layout {
@@ -376,6 +442,16 @@ fn cell_call(
         let field = pointer_field(mut w, 2, slot, 0, node_ty)
         write(mut w, field, node)
         return Ok(address_of(mut w, slot, holder.row))
+    }
+    if consume {
+        let (_, price) = cell_price(m, c, item)?
+        let charge = literal(mut w, types.U64, price)?
+        op(mut w, 20)
+        id(mut w, node)
+        id(mut w, charge)
+        list.truncate(mut w.owned_text, mark)
+    } else {
+        release_text(mut w, mark)
     }
     Ok(result)
 }
