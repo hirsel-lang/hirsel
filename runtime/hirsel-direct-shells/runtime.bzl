@@ -6,6 +6,7 @@ def _runtime_impl(ctx):
     sources = ctx.actions.copied_dir("runtime", {f.short_path: f for f in ctx.attrs.sources})
     builder = ctx.attrs._builder[DefaultInfo].default_outputs[0]
     kit = ctx.attrs._kit[DefaultInfo].default_outputs[0]
+    tls = ctx.attrs._tls[DefaultInfo].default_outputs[0]
     objects = {}
     views = {}
     for arch in ["x86_64", "aarch64"]:
@@ -13,8 +14,8 @@ def _runtime_impl(ctx):
         ctx.actions.run(
             cmd_args(
                 "/bin/bash", "-c", "set -eu; " + SCRATCH_SH +
-                'bash "$1/components.sh" "$scratch" "$2" "$3/ld.lld" "$4"; cp "$scratch/runtime.o" "$5"',
-                "bash", sources, builder, kit, arch, obj.as_output(),
+                'bash "$1/components.sh" "$scratch" "$2" "$3/ld.lld" "$4" "$5"; cp "$scratch/runtime.o" "$6"',
+                "bash", sources, builder, kit, arch, tls, obj.as_output(),
             ),
             category = "direct_runtime",
             identifier = arch,
@@ -28,6 +29,7 @@ direct_runtime = rule(
     attrs = {
         "sources": attrs.list(attrs.source()),
         "_builder": attrs.configured_dep(default = ("root//:hirsel-runtime-build", "root//tools/buck2:checked")),
+        "_tls": attrs.dep(default = "root//runtime/hirsel-rt-tls:direct-signing"),
         "_kit": attrs.dep(default = "root//tools/buck2/native-toolchain:kit"),
     },
 )

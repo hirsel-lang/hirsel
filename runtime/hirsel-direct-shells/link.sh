@@ -49,6 +49,7 @@ for kind in network sim; do
     readelf -WlSr "$prefix.shell" > "$prefix.elf"
     nm -g --defined-only "$prefix.shell" | awk '$2=="T" {print $3}' | sort > "$prefix.linked"
     sort -cu "$prefix.linked"
+    grep -Fxq hirsel_core_secret_sign_key_from_seed "$prefix.linked"
     status=0
     "${runner[@]}" "$prefix.shell" || status=$?
     test "$status" = 103

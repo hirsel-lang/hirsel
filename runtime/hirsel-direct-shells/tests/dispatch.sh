@@ -22,6 +22,8 @@ cp "$here/../../../crates/hirsel-core-rt/testdata/tls/ca.pem" ca.pem
 cp "$here"/../../../core/core/tests/vectors/hse1/hse1-* .
 cp -r "$here/../../../crates/hirsel-core-rt/testdata/tls/server" .
 cc -std=c11 -O2 -Wall -Wextra -Werror "$here/tls_request.c" -lssl -lcrypto -o tls_request
+jq -er '.testGroups[0] | .privateSeed + .publicKey + .tests[0].sig' \
+    "$here/../../../core/core/tests/vectors/mldsa65/mldsa_65_sign_seed_test.json" | xxd -r -p > mldsa.vector
 for probe in grants directory shared udp sign hmac cred hse1 tls_connect tls_live; do
     "$cc" -std=c11 -O2 -Wall -Wextra -Werror "$here/$probe.c" runtime.a -pthread -Wl,-z,noexecstack -o "$probe"
     "${runner[@]}" "./$probe"

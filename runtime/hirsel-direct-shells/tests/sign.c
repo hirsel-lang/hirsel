@@ -12,6 +12,9 @@ extern Outcome hirsel_core_provide_random(Word, Word, Word);
 extern Outcome hirsel_core_provide_random_tape(Word, Buffer *, Word);
 extern Outcome hirsel_core_provide_dir(Word, Word, Word);
 extern Outcome hirsel_core_host_io(Word, uint8_t, Word, void *, uint8_t, Word);
+typedef struct { Word ptr, requested, available; } Allocation;
+extern Allocation hirsel_core_limit_enter(Word, Word);
+extern void hirsel_core_limit_exit(Word);
 extern Outcome hirsel_core_secret_sign_key(Word, Word, Word, Buffer *, Buffer *, Word);
 extern Outcome hirsel_core_secret_sign(Word, Word, Word, Word, Buffer *, Buffer *, Word);
 extern Outcome hirsel_core_secret_sign_tls_server_verify(Word, Word, Word, Word, Buffer *, Buffer *, Word);
@@ -43,12 +46,12 @@ static Outcome public_key(Word ctx, Word key, Word alg, Buffer *out) {
 }
 
 static void check_public(Word ctx, Word key, Word alg, const unsigned char *expected) {
-    unsigned char bytes[66], before[66];
+    unsigned char bytes[1953], before[1953];
     memset(bytes, 0x5a, sizeof bytes);
     memcpy(before, bytes, sizeof bytes);
-    Word n = alg ? 65 : 32;
+    Word n = alg == 3 ? 1952 : alg ? 65 : 32;
     Buffer out = {bytes, 1, n};
-    assert(public_key(ctx, key, alg ^ 1, &out).error == 1);
+    assert(public_key(ctx, key, alg == 3 ? 0 : alg ^ 1, &out).error == 1);
     assert(public_key(ctx, key, 2, &out).error == 1);
     assert(public_key(ctx, 0, alg, &out).error == 1);
     Outcome r = public_key(ctx, key, alg, &out);
@@ -60,9 +63,118 @@ static void check_public(Word ctx, Word key, Word alg, const unsigned char *expe
     assert(out.len == n + 1 && bytes[0] == 0x5a && !memcmp(bytes + 1, expected, n));
 }
 
+static Outcome from_seed(Word ctx, Word alg, Word seed, Buffer *uses, Buffer *pub) {
+    Word args[] = {alg, (Word)uses, (Word)pub};
+    return hirsel_core_host_io(ctx, 225, seed, args, 0, 0);
+}
+
+static void capacity(Outcome r, Word requested, Word available) {
+    assert(!r.status && !r.kind && r.error == 4 && r.value == requested && r.written == available);
+}
+
+static void refused(Outcome r, Word tag) {
+    assert(!r.status && !r.kind && r.error == tag && !r.value && !r.written);
+}
+
+static void seeded_ed(Word ctx, Word rng, Buffer *msg, const char *seed_hex,
+                      const char *public_hex, const char *signature_hex) {
+    Buffer policy = TEXT("seed(ed25519)"), both = TEXT("sign(ed25519) tls_serve");
+    Buffer bad = TEXT("sign(ed25519) mac"), rsa = TEXT("sign(rs256)"), dsa = TEXT("sign(mldsa65)");
+    unsigned char raw[32], point[33] = {42}, sig[64], expected[64];
+    Buffer input = {raw, 32, 32}, pub = {point, 1, 32}, out = {sig, 0, 64};
+    hex(raw, seed_hex);
+    Word seed = ok(hirsel_core_secret_seal(ctx, &input, &policy, 0));
+    assert(seed && !memcmp(raw, (unsigned char[32]){0}, 32));
+    refused(hirsel_core_secret_sign(ctx, seed, 0, rng, msg, &out, 0), 1);
+    refused(public_key(ctx, seed, 0, &pub), 1);
+    refused(from_seed(ctx, 1, seed, &p256, &pub), 2);
+    refused(from_seed(ctx, 2, seed, &rsa, &pub), 2);
+    refused(from_seed(ctx, 3, seed, &dsa, &pub), 1);
+    refused(from_seed(ctx, 0, seed, &bad, &pub), 2);
+    refused(from_seed(ctx, 0, seed, &policy, &pub), 2);
+    refused(from_seed(ctx, 0, seed, &dsa, &pub), 2);
+    refused(hirsel_core_host_io(ctx, 225, seed, NULL, 0, 0), 2);
+    capacity(from_seed(ctx, 0, seed, &ed, &pub), 32, 31);
+    pub.cap++;
+    assert(hirsel_core_limit_enter(ctx, 79).ptr);
+    capacity(from_seed(ctx, 0, seed, &ed, &pub), 80, 79);
+    hirsel_core_limit_exit(ctx);
+    input.len = 31;
+    Word short_seed = ok(hirsel_core_secret_seal(ctx, &input, &policy, 0));
+    refused(from_seed(ctx, 0, short_seed, &ed, &pub), 2);
+    hirsel_core_secret_drop(ctx, short_seed);
+    assert(!out.len && pub.len == 1 && !memcmp(point, (unsigned char[33]){42}, 33));
+
+    Word key = ok(from_seed(ctx, 0, seed, &ed, &pub));
+    hex(expected, public_hex);
+    assert(key && key != seed && pub.len == 33 && point[0] == 42 && !memcmp(point + 1, expected, 32));
+    pub.len = 1;
+    memset(point + 1, 0, 32);
+    Word dual = ok(from_seed(ctx, 0, seed, &both, &pub));
+    assert(dual && dual != key && pub.len == 33 && !memcmp(point + 1, expected, 32));
+    hirsel_core_secret_drop(ctx, seed);
+    pub.len = 1;
+    check_public(ctx, key, 0, expected);
+    refused(from_seed(ctx, 0, seed, &ed, &pub), 1);
+    refused(from_seed(ctx, 0, key, &ed, &pub), 1);
+    refused(hirsel_core_secret_sign(ctx, key, 3, rng, msg, &out, 0), 1);
+    Buffer hash = {point + 1, 32, 0};
+    refused(hirsel_core_secret_sign_tls_server_verify(ctx, key, 0, rng, &hash, &out, 0), 1);
+    assert(pub.len == 1 && !out.len);
+    assert(ok(hirsel_core_secret_sign_tls_server_verify(ctx, dual, 0, rng, &hash, &out, 0)) == 64);
+    hirsel_core_secret_drop(ctx, dual);
+    out.len = 0;
+    assert(ok(hirsel_core_secret_sign(ctx, key, 0, rng, msg, &out, 0)) == 64);
+    hex(expected, signature_hex);
+    assert(out.len == 64 && !memcmp(sig, expected, 64));
+    hirsel_core_secret_drop(ctx, key);
+}
+
+static void seeded_dsa(Word ctx) {
+    unsigned char vector[32 + 1952 + 3309], point[1953] = {42}, sig[3310] = {99}, zeros[32] = {0};
+    FILE *f = fopen("mldsa.vector", "rb");
+    assert(f && fread(vector, 1, sizeof vector, f) == sizeof vector && fgetc(f) == EOF);
+    fclose(f);
+    Buffer policy = TEXT("seed(mldsa65)"), uses = TEXT("sign(mldsa65)"), msg = TEXT("Hello world");
+    Buffer input = {vector, 32, 0}, pub = {point, 1, 1952}, out = {sig, 1, 3309}, tape = {zeros, 32, 0};
+    Word rng = ok(hirsel_core_provide_random_tape(ctx, &tape, 0));
+    Word seed = ok(hirsel_core_secret_seal(ctx, &input, &policy, 0));
+    capacity(from_seed(ctx, 3, seed, &uses, &pub), 1952, 1951);
+    pub.cap++;
+    assert(hirsel_core_limit_enter(ctx, 87).ptr);
+    capacity(from_seed(ctx, 3, seed, &uses, &pub), 88, 87);
+    hirsel_core_limit_exit(ctx);
+    assert(pub.len == 1 && !memcmp(point, (unsigned char[1953]){42}, 1953));
+    Word key = ok(from_seed(ctx, 3, seed, &uses, &pub));
+    assert(key && pub.len == 1953 && point[0] == 42 && !memcmp(point + 1, vector + 32, 1952));
+    check_public(ctx, key, 3, vector + 32);
+    capacity(hirsel_core_secret_sign(ctx, key, 3, rng, &msg, &out, 0), 3309, 3308);
+    assert(out.len == 1 && sig[0] == 99);
+    out.cap++;
+    assert(ok(hirsel_core_secret_sign(ctx, key, 3, rng, &msg, &out, 0)) == 3309);
+    assert(out.len == 3310 && sig[0] == 99 && !memcmp(sig + 1, vector + 32 + 1952, 3309));
+    hirsel_core_secret_drop(ctx, key);
+
+    // Direct seal creates visible seeds. Model a host-supplied opaque seed in this single-task fixture.
+    Word *cfg = (Word *)((Word *)ctx)[20];
+    Word *record = (Word *)cfg[11];
+    assert(record[1] == seed && !record[5]);
+    record[5] = 1;
+    pub.len = 1;
+    Word opaque = ok(from_seed(ctx, 3, seed, &uses, &pub));
+    hirsel_core_secret_drop(ctx, seed);
+    rng = ok(hirsel_core_provide_random_tape(ctx, &tape, 0));
+    out.len = 1;
+    memset(sig + 1, 0, 3309);
+    refused(hirsel_core_secret_sign(ctx, opaque, 3, rng, &msg, &out, 0), 1);
+    assert(out.len == 1 && !memcmp(sig, (unsigned char[3310]){99}, 3310));
+    hirsel_core_secret_drop(ctx, opaque);
+}
+
 static void vector(Word ctx, Word alg, Buffer *uses, Buffer *msg, const char *seed,
                    const char *public_hex, const char *signature_hex) {
     unsigned char entropy[96] = {0}, point[66] = {42}, sig[65] = {99}, expected[65];
+    if (!alg) seeded_ed(ctx, ok(hirsel_core_provide_random(ctx, 9, 0)), msg, seed, public_hex, signature_hex);
     Word n = alg ? 65 : 32;
     Word skip = alg ? 64 : 0;
     // P-256 rejects 0 and n, then takes the published scalar.
@@ -195,6 +307,7 @@ static uint8_t provided(Word ctx, Word cfg, Word result) {
              "7903fe1008b8bc99a41ae9e95628bc64f2f1b20c2d7e9f5177a3c294d4462299");
     generated(ctx, rng, 1);
     generated(ctx, rng, 0);
+    seeded_dsa(ctx);
     ok(hirsel_core_host_io(ctx, 18, rng, &a, 0, 0));
     for (int i = 0; i < 3; i++) ok(hirsel_core_host_io(ctx, 18, control, &b, 0, 0));
     assert(!memcmp(bytes, reference, 32));
@@ -228,5 +341,5 @@ int main(void) {
     input[7] = (Word)params;
     input[8] = 1;
     assert(!hirsel_core_os_run(input, 0, live));
-    puts("P-256 and Ed25519 live/provided signing, public key extraction, RFC vectors, TLS and refusals passed");
+    puts("P-256, Ed25519 and ML-DSA-65 signing, public key extraction, seed vectors, TLS, opacity and refusals passed");
 }

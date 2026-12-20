@@ -286,8 +286,9 @@ mutable `[data, len, capacity]` byte buffer. The global ELF function
 `hirsel_core_secret_public_key(ctx, key, alg, out, site)` marks op 227
 support. Neither op 226 nor op 227 adds an import slot.
 
-Success appends the Ed25519 public key (alg 0, 32 bytes) or uncompressed
-P-256 point (alg 1, 65 bytes) and returns the appended length in `value`.
+Success appends the Ed25519 public key (alg 0, 32 bytes), uncompressed
+P-256 point (alg 1, 65 bytes) or ML-DSA-65 public key (alg 3, 1952 bytes)
+and returns the appended length in `value`.
 Other fields are zero. No Random is required. The operation checks, in order,
 the matching signing permission (error 1 Denied), the PKCS#8 document
 (error 2 Invalid), and spare room (error 4 Capacity, with requested bytes
@@ -331,3 +332,25 @@ Status and kind are zero except for cancellation at issue (status 1).
 Only success appends both public fields, without growing either buffer.
 The fetched `kdf` Secret charges 32 bytes independent of key length.
 Release it with `hirsel_core_secret_drop`.
+
+## Signing keys from sealed seeds
+
+Call `hirsel_core_host_io(ctx, 225, seed, operand, 0, site)`. The operand
+points to three native u64 words `[alg, uses*, public*]`. Each pointer
+addresses a buffer header `[data, len, capacity]`. The global ELF function
+`hirsel_core_secret_sign_key_from_seed(ctx, alg, seed, uses, public, site)`
+marks support without adding a shell import.
+
+| alg | 32-byte seed policy | child policy | public bytes | child charge |
+|---:|---|---|---:|---:|
+| 0 | `seed(ed25519)` | `sign(ed25519)`, optionally with `tls_serve` | 32 | 80 |
+| 3 | `seed(mldsa65)` | `sign(mldsa65)` | 1952 | 88 |
+
+Success appends the public key and returns a fresh Secret handle in
+`value`. The child inherits the seed's opacity. Both handles can be
+dropped independently with `hirsel_core_secret_drop`. A missing or
+mismatched seed returns Denied (1). Unsupported algorithms, invalid
+child policies and incorrect seed lengths return Invalid (2). Capacity
+(4) reports required and available bytes in `value` and `written` for
+either public room or child admission. Cancellation sets status 1.
+Failures leave the public buffer unchanged.
