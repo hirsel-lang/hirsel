@@ -191,6 +191,7 @@ def stage_hirsel(
                 cmd[0] = str(target / "hirsel")
             shell_dir = Path(staging.enter_context(tempfile.TemporaryDirectory(dir=root, prefix=".prof-shell-")))
             build = subprocess.run(["bash", "tools/prof/build.sh", cmd[0], str(shell_dir.relative_to(root))], cwd=root,
+                                   env=dict(os.environ, PATH=os.environ.get("PATH") or os.defpath),
                                    capture_output=True, text=True)
             if build.returncode:
                 raise Refused(f"profiler shell build failed: {build.stderr.strip()}")
