@@ -338,7 +338,7 @@ impl Contract {
             w.u32(0);
             w.u64(id);
             w.bytes(
-                &hirsel_sdk::Describe::read(&holder.ready.describe)
+                &crate::launcher::place_description::Describe::read(&holder.ready.describe)
                     .unwrap()
                     .digest,
             );
@@ -455,7 +455,8 @@ fn consult_issuer(
 // Copy both schemas from the live Describe, including the query's result
 // descriptor. The issuer, never the incoming Wants, chooses the export set.
 fn authorized(holder: &Holder) -> Vec<Vec<u8>> {
-    let description = hirsel_sdk::Describe::read(&holder.ready.describe).unwrap();
+    let description =
+        crate::launcher::place_description::Describe::read(&holder.ready.describe).unwrap();
     let mut r = Reader::new(&holder.ready.describe);
     let _ = r.fixed::<8>().unwrap();
     assert_eq!(r.bytes().unwrap(), description.digest);
@@ -479,8 +480,8 @@ fn authorized(holder: &Holder) -> Vec<Vec<u8>> {
         assert_eq!(recovery, u32::from(i == 0));
         if recovery == 1 {
             assert!(matches!(
-                entry.recovery(),
-                Some(hirsel_sdk::Recovery::Unrecovered)
+                entry.recovery,
+                Some(crate::launcher::place_description::Recovery::Unrecovered)
             ));
             assert_eq!(r.u32().unwrap(), 1);
         }
@@ -490,11 +491,11 @@ fn authorized(holder: &Holder) -> Vec<Vec<u8>> {
         if reads == 1 {
             assert_eq!(r.u32().unwrap(), 0);
         }
-        assert_eq!(r.u64().unwrap(), entry.args_fp());
-        assert_eq!(r.u64().unwrap(), entry.result_fp());
+        assert_eq!(r.u64().unwrap(), entry.args_fp);
+        assert_eq!(r.u64().unwrap(), entry.result_fp);
         assert_eq!(r.bytes().unwrap(), entry.revision);
-        export.u64(entry.args_fp());
-        export.u64(entry.result_fp());
+        export.u64(entry.args_fp);
+        export.u64(entry.result_fp);
         export.bytes(&entry.revision);
         export.u32(recovery);
         if recovery == 1 {
@@ -534,7 +535,7 @@ fn deliver(
 ) -> Vec<u8> {
     let mut d = Writer::default();
     // The Front names the deployment its Welcome selected: the Describe digest.
-    let deployment = hirsel_sdk::Describe::read(&holder.ready.describe)
+    let deployment = crate::launcher::place_description::Describe::read(&holder.ready.describe)
         .unwrap()
         .digest;
     d.u64(holder.generation);
@@ -603,7 +604,8 @@ impl<'a> Link<'a> {
         owner: u64,
         seq: u64,
     ) -> Self {
-        let description = hirsel_sdk::Describe::read(&h.ready.describe).unwrap();
+        let description =
+            crate::launcher::place_description::Describe::read(&h.ready.describe).unwrap();
         let entry = &description.exported[0];
         let exports = authorized(h);
         let contract = Contract::install(
@@ -716,8 +718,8 @@ impl<'a> Link<'a> {
         slots.u32(0);
         slots.u32(1);
         slots.bytes(&entry.identity);
-        slots.u64(entry.args_fp());
-        slots.u64(entry.result_fp());
+        slots.u64(entry.args_fp);
+        slots.u64(entry.result_fp);
         slots.u32(1);
         slots.u32(1);
         slots.u32(1);

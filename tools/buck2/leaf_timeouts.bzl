@@ -170,7 +170,6 @@ LEAF_TIMEOUTS_S = {
     "hirsel-rt-reactor-unittest-file-ring.reactor.uring.file.tests.idle_file_ring_drop_flushes_cq_overflow": 600,
     "hirsel-rt-reactor-unittest-shard-1": 600,
     "hirsel-rt-reactor-unittest-user-scope.reactor.tests.iowait_tests.an_idle_reactor_blocked_in_a_cq_wait_is_not_iowait": 600,
-    "hirsel-sdk-unittest": 600,
     "hirsel-starter-module-direct": 1888,
     "hirsel-tape-format-unittest": 600,
     "hirsel-test-tool-profile": 600,

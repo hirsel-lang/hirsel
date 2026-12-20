@@ -6,7 +6,7 @@ import {bindDynamic, Client, decodeDescribe, type EventTransport, type Subscript
 import {MemoryStorage} from '../../client/memory.js';
 import {Malformed, values} from '../../client/protocol/codec.js';
 
-// src/tests/describe_wire.rs writes these bytes and checks them with Describe::read.
+// The launcher’s browser_describe_golden law writes these bytes and checks them with Describe::read.
 const golden = Buffer.from(readFileSync(new URL('./describe.hex', import.meta.url), 'utf8').trim(), 'hex');
 const max = (1n << 64n) - 1n;
 const {u32, u64, bytes, string} = values;

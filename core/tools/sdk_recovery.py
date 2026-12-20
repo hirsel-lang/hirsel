@@ -46,7 +46,7 @@ def dev_reload(compiler, node, tests, browser=None, platform_host=None, *, start
     sys.path.insert(0, str(ROOT / 'tools/tests'))
     from wire_process import stop_process
 
-    with tempfile.TemporaryDirectory(prefix='hirsel-sdk-reload-') as tmp:
+    with tempfile.TemporaryDirectory(prefix='hirsel-bindings-reload-') as tmp:
         work = Path(tmp)
         place = work / 'board'
         place.mkdir()
@@ -134,7 +134,7 @@ def main():
         return
     if args.runtime is None:
         parser.error('pass --runtime or set HIRSEL_CORE_RT_ARCHIVE')
-    with tempfile.TemporaryDirectory(prefix='hirsel-sdk-recovery-') as tmp:
+    with tempfile.TemporaryDirectory(prefix='hirsel-bindings-recovery-') as tmp:
         work = Path(tmp)
         corpus = source_manifest(ROOT, 'runner', ['runner'], tests / 'client_recovery_place.hirsel')
         corpus['packages'][-1]['sources'].append(

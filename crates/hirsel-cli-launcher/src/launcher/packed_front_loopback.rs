@@ -100,11 +100,31 @@ pub(super) fn serve(root: &Path, image_root: &Path, stores: Stores, birth: &[u8]
             .unwrap();
     }
     assert_eq!(a.ready.describe, b.ready.describe);
-    hirsel_sdk::write(
-        &hirsel_sdk::Describe::read(&a.ready.describe).unwrap(),
-        &root.join("birth"),
-    )
-    .unwrap();
+    let description =
+        crate::launcher::place_description::Describe::read(&a.ready.describe).unwrap();
+    let sdk = std::env::var_os("HIRSEL_SDK_DIST")
+        .map(|path| fs::canonicalize(path).expect("HIRSEL_SDK_DIST"))
+        .unwrap_or_else(|| PathBuf::from("hirsel-sdk-dist"));
+    let input = root.join("describe.bin");
+    fs::write(&input, &a.ready.describe).unwrap();
+    let generated = std::process::Command::new(sdk)
+        .current_dir(&root)
+        .args([
+            "sdk",
+            "generate",
+            "ts",
+            "describe.bin",
+            &description.n_place.to_string(),
+            "birth",
+        ])
+        .output()
+        .expect("run hirsel-sdk-dist for the browser fixture");
+    fs::remove_file(input).unwrap();
+    assert!(
+        generated.status.success(),
+        "{}",
+        String::from_utf8_lossy(&generated.stderr)
+    );
     let port = addr.port();
     // Route the browser's TCP connection to this listener while preserving
     // the canonical birth authority checked by both Edge and Wire.

@@ -3,10 +3,6 @@
 REVIEWED_HTTP1 = {"HIRSEL_REVIEWED_HTTP1": "//tools/decoder-fuzz:http1"}
 
 TEST_FILES_ENV = {
-    "hirsel-sdk-unittest": {
-        "HIRSEL_SDK_NODE": "//tools/buck2:sdk-node[bin/node]",
-        "HIRSEL_SDK_TYPESCRIPT": "//tools/buck2:sdk-typescript",
-    },
     "hirsel-cli-launcher-unittest": {
         "HIRSEL_NATIVE_CLI_DIR": "toolchains//:hirsel-native",
         "HIRSEL_DEV_FAULT_RUNTIME": "//:runtime-fault-pic",
@@ -63,7 +59,6 @@ DOC_REGISTRY = "docs/gated-documents.txt"
 
 
 TEST_DATA = {
-    "hirsel-sdk-unittest": ["crates/hirsel-sdk/client/protocol/**"],
     "hirsel-core-ir-unittest": ["proofs/core-ir/OwnSoundness/ProgFixture.lean"],
     "hirsel-cli-launcher-unittest": [ "core/vendor/**", "core/programs/platform/*.hirsel", "core/programs/platform/hirsel.hcfg",
         # The workspace the live handover law links platform's test closure from: loading it

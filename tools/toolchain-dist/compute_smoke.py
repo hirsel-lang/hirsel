@@ -935,7 +935,7 @@ def check_sizes(compiler, work):
                                    cwd=scratch, env=env, check=True)
                     if wasm.read_bytes() != (sdk / 'compute.wasm').read_bytes():
                         raise ValueError('installed build and sdk ts emitted different compute bytes')
-                    ceiling = int((ROOT / 'crates/hirsel-sdk/src/compute_loader_bytes').read_text())
+                    ceiling = int((ROOT / 'tools/sdk-compute/compute_loader_bytes').read_text())
                     loader_size = sum((sdk / file).stat().st_size for file in ('index.js', 'codec.js'))
                     if loader_size >= ceiling:
                         raise SizeRefusal(f'scalar compute loader and codec are {loader_size} bytes, ceiling {ceiling}')

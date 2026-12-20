@@ -1890,7 +1890,7 @@ connects from the bundler's port directly to the dev address is refused. There i
 **Proposed single-package SDK option.** `--sdk DIR`<!-- doc-ref: planned --> and `hirsel sdk ts` publish through one procedure, which
 defends DIR's parent against an externally supplied directory holding user files:
 
-1. **Lock.** Take a publisher `flock` on `<parent>/.<name>.hirsel-sdk.lock`, held to the end.
+1. **Lock.** Take a publisher `flock` on `<parent>/.<name>.sdk.lock`, held to the end.
 2. **Stage.** Render into `<parent>/.<name>.next-<pid>` on the same filesystem and fsync every
    file, the stage and the parent. A stage left by a dead publisher is removed under the lock.
 3. **Validate.** DIR must be absent, empty, or owned: a real directory (not a symlink) whose

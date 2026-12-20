@@ -294,6 +294,38 @@ class Preparation(unittest.TestCase):
                 self.assertEqual(helper.read_bytes(), binary.read_bytes())
                 self.assertEqual(helper.stat().st_mode & 0o777, 0o500)
 
+    def test_old_seed_reads_protocol_in_private_source_view_only(self):
+        import prepare
+        from tools.compiler_cycle import cache
+
+        root = self.directory()
+        for path in ('compiler', 'core', 'crates/hirsel-config-schema', 'crates/hirsel-client/src',
+                     'docs', 'proofs/checked-ir', 'tools/self-hosting', 'tools/native-toolchain',
+                     'tools/compiler_cycle/hirsel-build-cache'):
+            generated.write(root / path / 'input', path)
+        protocol = Path('crates/old-bindings/client/protocol/codec.d.ts')
+        generated.write(root / 'tools/sdk-bindings/client/protocol/codec.d.ts', 'declarations')
+        calls = []
+
+        def stage(command, cwd, **kwargs):
+            self.assertFalse((root / 'crates/old-bindings').exists())
+            calls.append(cwd)
+            if len(calls) == 1:
+                return prepare.subprocess.CompletedProcess(command, 1, '', f'missing file: {protocol}\n')
+            if len(calls) == 2:
+                self.assertNotEqual(cwd, root)
+                self.assertEqual((cwd / protocol).read_text(), 'declarations')
+                self.assertEqual((cwd / 'compiler/input').read_text(), 'compiler')
+            else:
+                self.assertEqual(cwd, root)
+                self.assertEqual(command[0], str(calls[1] / 'bootstrap/hirsel'))
+            return prepare.subprocess.CompletedProcess(command, 0, '{}')
+
+        with patch.object(cache.subprocess, 'run', side_effect=stage):
+            cache.stage_hirsel(root / 'out', root=root, seed=root / 'seed')
+        self.assertEqual(len(calls), 3)
+        self.assertFalse(calls[1].exists())
+
     def test_native_cli_passes_materialized_tasks_shell_and_checks_the_native_record(self):
         import prepare
         from tools.compiler_cycle import cache

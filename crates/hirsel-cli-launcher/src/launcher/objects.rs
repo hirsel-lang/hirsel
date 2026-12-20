@@ -271,7 +271,7 @@ impl Records {
     }
 
     pub(crate) fn put_description(&self, record: &AssemblyRecord, bytes: &[u8]) -> io::Result<()> {
-        let description = hirsel_sdk::Describe::read(bytes)
+        let description = crate::launcher::place_description::Describe::read(bytes)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.to_string()))?;
         if !record.packed
             || description.digest != record.digest.0
@@ -290,7 +290,10 @@ impl Records {
         )
     }
 
-    pub fn read_module_description(module: &Path, n_place: u64) -> Option<hirsel_sdk::Describe> {
+    pub fn read_module_description(
+        module: &Path,
+        n_place: u64,
+    ) -> Option<crate::launcher::place_description::Describe> {
         let abs = std::path::absolute(module).ok()?;
         let module_dir = abs
             .parent()
@@ -310,7 +313,7 @@ impl Records {
         if bytes.len() as u64 > n_place {
             return None;
         }
-        let description = hirsel_sdk::Describe::read(&bytes).ok()?;
+        let description = crate::launcher::place_description::Describe::read(&bytes).ok()?;
         if description.n_place != n_place || description.digest != record.digest.0 {
             return None;
         }

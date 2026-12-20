@@ -53,7 +53,7 @@ def main():
                         default=Path.home() / '.local/share/hirsel-browser/current/chrome')
     args = parser.parse_args()
     compiler = args.compiler.resolve()
-    with tempfile.TemporaryDirectory(prefix='hirsel-sdk-events-') as directory:
+    with tempfile.TemporaryDirectory(prefix='hirsel-bindings-events-') as directory:
         work = Path(directory)
         missing_compute_kit(compiler, work)
         with socket.socket() as listener:

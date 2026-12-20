@@ -259,12 +259,12 @@ fn asset(path: Bytes) -> Option[assets.SiteAsset] {
     let image = records.open_image(record.digest).unwrap();
     assert_eq!(image.metadata().unwrap().len(), len);
     assert!((1..=limit).contains(&len));
-    let description = hirsel_sdk::Describe::read(&describe).unwrap();
+    let description = crate::launcher::place_description::Describe::read(&describe).unwrap();
     assert_eq!(description.digest, record.digest.0);
     assert_eq!(description.exported.len(), 1);
     assert!(matches!(
-        description.exported[0].kind(),
-        hirsel_sdk::EntryKind::Query
+        description.exported[0].kind,
+        crate::launcher::place_description::EntryKind::Query
     ));
     eprintln!(
         "dedicated Place place={place:?} bytes={len} elapsed={:?}",

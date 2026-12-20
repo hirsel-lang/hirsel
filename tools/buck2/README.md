@@ -331,7 +331,7 @@ commands, profile provenance, interleaved measurements and the declined BOLT tri
 export CARGO_BUILD_JOBS=4 HIRSEL_JOBS=4 RUST_TEST_THREADS=4
 .buck2/bin/buck2 build //:hirsel-repro --show-full-output  # installed host CLI with std
 .buck2/bin/buck2 test //:hirsel-pkg-unittest       # one crate's unit tests
-tools/test-filter //:hirsel-sdk-unittest -- tests::sdk_compute_loader_fits_release_ceiling --exact
+hirsel test --all tools/sdk-compute --backend direct --exact hirsel.ai/sdk_compute@1/loader/scalar_compute_loader_fits_release_ceiling --test-timeout 300 -j 2
 .buck2/bin/buck2 test //:hirsel-core-rt-unittest-openat2   # bodies that need the host's openat2, on this host
 tools/affected                                    # every target the change can affect
 python3 tools/buck2/fmt.py                       # format changed Rust
@@ -377,7 +377,7 @@ together. Pass both executable paths to the board producer.
 
 ```sh
 prefix="$(.buck2/bin/buck2 build //:board-served-install --show-full-simple-output)"
-python3 crates/hirsel-sdk/client/tests/board/produce.py \
+python3 core/tools/sdk_board.py \
   --hirsel "$prefix/hirsel" --platform-host "$prefix/libexec/hirsel/platform_main" \
   --node-modules "$node_modules" --observed "$observed"
 ```

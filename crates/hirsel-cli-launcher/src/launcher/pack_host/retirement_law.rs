@@ -536,7 +536,8 @@ fn switch(work: &Path) {
                     panic!("Runner did not stage switch {switch}: {staged:?}");
                 };
                 assert_eq!(installed, activation + 1);
-                let describe = hirsel_sdk::Describe::read(&describe).unwrap();
+                let describe =
+                    crate::launcher::place_description::Describe::read(&describe).unwrap();
                 assert_eq!(describe.digest, release.digest);
                 assert_eq!(describe.revision, release.revision);
                 order(&mut host, runtime, Order::Publish(child.clone()), &[]);

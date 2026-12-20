@@ -1,7 +1,7 @@
 /**
  * @import {Codec} from './protocol/codec.js'
  */
-// The binary layout, including nested schema and result frames, follows hirsel-sdk's
+// The binary layout, including nested schema and result frames, follows the launcher's
 // Describe::read. Each frame has its own end, even when the next field is also a blob.
 import { Malformed, makeCodec, stableSpan } from './protocol/codec.js';
 /**

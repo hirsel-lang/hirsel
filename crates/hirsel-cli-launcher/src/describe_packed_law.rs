@@ -125,7 +125,8 @@ fn packed_describe_uses_the_grant_free_entry_and_reaps_early_exit() {
             let describe_bytes = result.unwrap();
             let module_bytes = fs::read(&module).unwrap();
             let digest = hirsel_mod::digest(&module_bytes);
-            let description = hirsel_sdk::Describe::read(&describe_bytes).unwrap();
+            let description =
+                crate::launcher::place_description::Describe::read(&describe_bytes).unwrap();
             assert_eq!(description.digest, digest.0);
             assert_eq!(description.n_place, N_PLACE);
             assert_eq!(description.exported.len(), 1);
@@ -172,15 +173,16 @@ fn packed_describe_uses_the_grant_free_entry_and_reaps_early_exit() {
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped());
             let preview = run_bounded(preview, N_PLACE, Duration::from_secs(10)).unwrap();
-            let mut reader = hirsel_sdk::Reader::new(&preview);
-            let tag = reader.byte().unwrap();
+            let mut reader = crate::launcher::session::Reader::new(&preview);
+            let tag = reader.u8().unwrap();
             assert_eq!(
                 tag,
                 0,
                 "Preview refused: {:?}",
-                hirsel_sdk::place_error(&preview)
+                crate::launcher::place_description::place_error(&preview)
             );
-            let candidate = hirsel_sdk::Describe::read_from(&mut reader).unwrap();
+            let candidate =
+                crate::launcher::place_description::Describe::read_from(&mut reader).unwrap();
             assert_eq!(candidate.digest, digest.0);
             assert_eq!(candidate.revision, description.revision);
             assert_eq!(candidate.n_place, N_PLACE);
@@ -189,8 +191,8 @@ fn packed_describe_uses_the_grant_free_entry_and_reaps_early_exit() {
                 description.exported[0].identity
             );
             assert_eq!(reader.bytes().unwrap().len(), 32);
-            assert_eq!(reader.count().unwrap(), 0, "no old entries to answer");
-            reader.done().unwrap();
+            assert_eq!(reader.u32().unwrap(), 0, "no old entries to answer");
+            assert!(reader.finished());
             verify_packed_launch_and_cached_describe(
                 work.path(),
                 &code,

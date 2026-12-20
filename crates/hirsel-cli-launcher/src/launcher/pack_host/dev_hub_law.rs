@@ -338,7 +338,8 @@ fn fixed_hub_uses_a_live_authorized_seed_and_publishes_the_new_handler() {
             let HostReply::Opened(ready) = opened else {
                 panic!("{opened:?}")
             };
-            let before = hirsel_sdk::Describe::read(&ready.describe).unwrap();
+            let before =
+                crate::launcher::place_description::Describe::read(&ready.describe).unwrap();
             let send = |stream: &mut UnixStream, cmd: HostCommand| {
                 write_message(stream, &cmd.encode(), &[]).unwrap()
             };
@@ -485,7 +486,7 @@ fn fixed_hub_uses_a_live_authorized_seed_and_publishes_the_new_handler() {
             };
             // Opening creates the missing class row in a separate Store commit.
             assert_eq!(installed, ready.version + 2);
-            let after = hirsel_sdk::Describe::read(&describe).unwrap();
+            let after = crate::launcher::place_description::Describe::read(&describe).unwrap();
             assert_eq!(after.digest, b.digest);
             assert_eq!(after.revision, revision);
             assert_eq!(before.host_entries[0].entry, after.host_entries[0].entry);

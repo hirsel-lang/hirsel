@@ -13,7 +13,7 @@ use serde_json::Value;
 
 hirsel_guard::install!();
 
-const CORPUS: &str = include_str!("../../hirsel-sdk/client/tests/local-reads.json");
+const CORPUS: &str = include_str!("../../../tools/sdk-bindings/client/tests/local-reads.json");
 
 const CARDS: Slot<u64, u64, access::Keyed> = Slot::new(0);
 const COMMENTS: Slot<u64, u64, access::Opaque> = Slot::new(1);

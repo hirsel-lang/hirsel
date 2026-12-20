@@ -1,7 +1,7 @@
 // A `BoardTransport` whose installations connect to a served `board.hirsel` Place over `hirsel.17`. Each
 // installation is the same real `Client` glue as `Loopback` (`real-client.ts`), on its own crash-durable
 // `NodeStorage` directory, with the generated bindings' codecs and a credential the dev issuer signs.
-// `produce.py` serves the Place and names it in `BOARD_PLACE`; every transport restores the Place's empty
+// `sdk_board.py` serves the Place and names it in `BOARD_PLACE`; every transport restores the Place's empty
 // checkpoint, then seeds it as `owner`.
 //
 // The only glue between the client and the Place is `Relay`, which forwards frames unchanged unless a law
@@ -37,7 +37,7 @@ const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
 const ISSUER = 2;
 const QUIET_MS = 150, QUIET_LIMIT_MS = 20000;
 
-/** Where `produce.py` serves the Place: the kit's `hirsel`, the package, its WebSocket and the generated bindings. */
+/** Where `sdk_board.py` serves the Place: the kit's `hirsel`, the package, its WebSocket and the generated bindings. */
 export interface Served { readonly hirsel: string; readonly board: string; readonly url: string; readonly sdk: string; readonly state: string }
 export function served(): Served | undefined {
   const raw = process.env.BOARD_PLACE;

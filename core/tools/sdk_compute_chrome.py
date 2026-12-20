@@ -14,7 +14,7 @@ from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[2] / 'tools/sdk-compute/compute-worker'
 BROWSER = Path.home() / ".local/share/hirsel-browser/current"
 
 

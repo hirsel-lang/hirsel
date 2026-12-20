@@ -19,7 +19,7 @@ import tempfile
 import time
 from pathlib import Path
 
-BOARD = Path(__file__).resolve().parent
+BOARD = Path(__file__).resolve().parents[2] / 'tools/sdk-bindings/client/tests/board'
 CLIENT = BOARD.parents[1]
 LISTEN = re.compile(r'hirsel dev listen service=public address=(\S+) place=board')
 KEY = '''const {generateKeyPairSync} = require('node:crypto');
@@ -185,7 +185,7 @@ def main():
     if not a.node_modules:
         p.error('--node-modules is required')
     if os.environ.get('BOARD_MODE', 'served') != 'served':
-        p.error('produce.py requires BOARD_MODE=served')
+        p.error('sdk_board.py requires BOARD_MODE=served')
     if not a.observed and (not a.limits or a.traces or a.playwright):
         p.error('supply --observed for the board suite or --limits alone for receive limits')
     if a.prepared and a.sdk:

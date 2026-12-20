@@ -34,6 +34,7 @@ pub mod objects;
 mod operator_remote;
 pub mod pack_host;
 mod package_staging;
+pub(crate) mod place_description;
 pub mod place_dir;
 mod places;
 mod ready;

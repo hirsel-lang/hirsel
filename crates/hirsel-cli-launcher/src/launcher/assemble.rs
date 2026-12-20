@@ -665,7 +665,8 @@ fn describe_template(
         bounded::truncate_diagnostic(&mut detail, diagnostics_bytes);
         return Err(Failure::Invalid(detail));
     }
-    let description = hirsel_sdk::Describe::read(&got.stdout).map_err(|why| failed(&why))?;
+    let description = crate::launcher::place_description::Describe::read(&got.stdout)
+        .map_err(|why| failed(&why))?;
     if description.digest != digest.0
         || description.n_place != n_place
         || description.target != target

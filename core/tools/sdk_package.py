@@ -11,7 +11,7 @@ import tempfile
 
 
 SELECTOR = 'sdk.client:packed_consumer'
-CLIENT = Path('crates/hirsel-sdk/client')
+CLIENT = Path('tools/sdk-bindings/client')
 COUNT_CONTRACT = CLIENT / 'tests/packed-counts.json'
 
 
@@ -135,7 +135,7 @@ def prepare(root, compiler, runtime, node_dist, tool_tarballs, work, *, env=None
 
 def check(root, compiler, runtime, node_dist, tool_tarballs, *, packed_stdout=None, env=None, store=None):
     tmpdir = None if env is None else env.get('TMPDIR')
-    with tempfile.TemporaryDirectory(prefix='hirsel-sdk-', dir=tmpdir) as directory:
+    with tempfile.TemporaryDirectory(prefix='hirsel-bindings-', dir=tmpdir) as directory:
         work = Path(directory)
         node = node_dist / 'bin/node'
         node_env = node_environment(env)

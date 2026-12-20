@@ -541,7 +541,7 @@ def run(root, compiler, runtime, contracts, engines, output, owners, cc=None, ti
     profiles = {}
     evaluator_meters = {}
     typescript_override = typescript
-    typescript = typescript or root / 'crates/hirsel-sdk/src/sdk_codec.js'
+    typescript = typescript or root / 'tools/sdk-bindings/sdk_codec.js'
     frame_codegen = typescript_override is None and any(c.package == 'runner' and c.call.startswith('ts_frame_') for c in contracts)
     if frame_codegen and evaluator is None and (compiler is None or runtime is None):
         raise ValueError('Frame codec laws require --compiler/--runtime or --evaluator to derive runner.Frame')
@@ -672,7 +672,7 @@ def run(root, compiler, runtime, contracts, engines, output, owners, cc=None, ti
                     program = (f'import * as c from {json.dumps(module.resolve().as_uri())};'
                                f'import {{{law}}} from {json.dumps(partner_module.as_uri())};')
                     if frame:
-                        program += f'import * as frame from {json.dumps((root / "crates/hirsel-sdk/client/protocol/frame.js").as_uri())};'
+                        program += f'import * as frame from {json.dumps((root / "tools/sdk-bindings/client/protocol/frame.js").as_uri())};'
                         program += f'import * as entries from {json.dumps(module.with_name("entries.js").resolve().as_uri())};'
                     arguments = 'c'
                     if frame:

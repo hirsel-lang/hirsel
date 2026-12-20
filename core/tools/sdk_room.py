@@ -39,7 +39,7 @@ def main():
     compiler = args.compiler.resolve()
     runtime = Path(os.environ['HIRSEL_CORE_RT_ARCHIVE']).resolve()
     tests = ROOT / 'core/programs/runner/tests'
-    with tempfile.TemporaryDirectory(prefix='hirsel-sdk-room-') as directory:
+    with tempfile.TemporaryDirectory(prefix='hirsel-bindings-room-') as directory:
         work = Path(directory)
         manifest = inputs(ROOT, tests=True, package='runner')
         manifest['packages'][-1]['sources'].append({

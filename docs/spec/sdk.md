@@ -128,7 +128,7 @@ subscription's image with the same rules, and `image.scope(&binding.slots, &argu
 an `ImageScope` that implements `Scope`. Its reads return `Read::Known` or `Read::NeedsData`, and
 a key or row that does not round-trip through the slot's codec is a `CodecError`. The Rust and
 Swift scopes, and the TypeScript `ReadScope`, answer the shared corpus in
-`crates/hirsel-sdk/client/tests/local-reads.json` alike.
+`tools/sdk-bindings/client/tests/local-reads.json` alike.
 
 The Rust profile is session-memory and Live. `Open` refuses `CrashDurable` with
 `CapabilityUnavailable`. The built-in transport is a `ws://` WebSocket. A host that needs TLS or

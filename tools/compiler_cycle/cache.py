@@ -11,6 +11,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import re
 import shutil
 import stat
 import struct
@@ -138,6 +139,19 @@ def find_hirsel_seed(root: Path = ROOT, *, checkout_native: bool = True) -> Path
     raise Refused("no standalone self-hosting hirsel seed found (set HIRSEL_BIN or install ~/.cache/hirsel/self-host/hirsel)")
 
 
+def _bootstrap_protocol_layout(root: Path, source: Path, protocol: str, seed: Path, tasks_shell: bytes | None):
+    # Older seeds read the protocol from a Cargo member. Stage a compiler that
+    # understands this checkout in a private view, outside the crates/* glob.
+    for path in ("compiler", "core", "crates/hirsel-config-schema", "crates/hirsel-client/src",
+                 "docs", "proofs/checked-ir", "tools/self-hosting", "tools/native-toolchain",
+                 "tools/compiler_cycle/hirsel-build-cache"):
+        shutil.copytree(root / path, source / path, symlinks=True, copy_function=os.link,
+                        ignore=shutil.ignore_patterns("target", "node_modules", "__pycache__"))
+    shutil.copytree(root / "tools/sdk-bindings/client/protocol", source / protocol, symlinks=True)
+    stage_hirsel(source / "bootstrap", root=source, refresh_units=False, tasks_shell=tasks_shell, seed=seed)
+    return source / "bootstrap/hirsel"
+
+
 def stage_hirsel(
     dest: Path | None = None,
     *,
@@ -166,6 +180,14 @@ def stage_hirsel(
             local.write_bytes(tasks_shell)
             cmd.extend(["--tasks-shell", str(local.relative_to(root))])
         proc = subprocess.run(cmd, cwd=root, capture_output=True, text=True)
+        if proc.returncode and (root / "tools/sdk-bindings/client/protocol/codec.d.ts").is_file():
+            missing = re.search(r"missing file: (crates/[a-z0-9-]+/client/protocol)/codec\.d\.ts$", proc.stderr.strip())
+            if missing:
+                work = staging.enter_context(tempfile.TemporaryDirectory(dir=root, prefix=".protocol-seed-"))
+                cmd[0] = str(_bootstrap_protocol_layout(root, Path(work), missing[1], seed, tasks_shell))
+                # Re-read the actual checkout with the new compiler and check
+                # its normal snapshot, cache and Tasks shell receipts.
+                proc = subprocess.run(cmd, cwd=root, capture_output=True, text=True)
     if proc.returncode != 0:
         raise Refused(f"hirsel self-host stage failed ({proc.returncode}): {proc.stderr.strip()}")
     doc = json.loads(proc.stdout)

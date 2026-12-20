@@ -115,7 +115,9 @@ mod tests {
             assert_eq!(installed, version);
             assert_ne!(bytes, previous);
             assert_eq!(bytes, candidate);
-            let (decoded, _) = hirsel_sdk::Describe::read_with_identity(&bytes).unwrap();
+            let decoded = crate::launcher::place_description::Describe::read(&bytes).unwrap();
+            assert_eq!(decoded.digest.len(), 32);
+            assert_eq!(decoded.revision.len(), 32);
             assert_eq!(
                 decoded
                     .host_entries

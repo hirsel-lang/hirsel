@@ -99,7 +99,8 @@ pub(super) fn decode(bytes: &[u8]) -> io::Result<Recovery> {
 }
 
 fn image(bytes: &[u8]) -> io::Result<ContentHash> {
-    let description = hirsel_sdk::Describe::read(bytes).map_err(|e| invalid(&e.to_string()))?;
+    let description = crate::launcher::place_description::Describe::read(bytes)
+        .map_err(|e| invalid(&e.to_string()))?;
     description
         .digest
         .try_into()
