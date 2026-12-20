@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import struct
 import sys
 import tarfile
@@ -382,12 +383,10 @@ def stage_seed_cli(archive: Path, pin: dict, variable: str, *, scratch: Path, ro
         if (sys.platform, os.uname().machine) == ("linux", "x86_64"):
             tasks = (seed.parent / "toolchain/tasks-shell").read_bytes()
         try:
-            cache.stage_hirsel(destination, root=root, refresh_units=False, tasks_shell=tasks, seed=seed)
-        except Refused as exc:
-            # The seed's Tasks shell lags once HEAD bumps a shell export; stage without it, as stage_native_cli does.
-            if tasks is None or "invalid --tasks-shell: standalone.read_shell refused" not in str(exc):
-                raise
-            cache.stage_hirsel(destination, root=root, refresh_units=False, tasks_shell=None, seed=seed)
+            cache.stage_tasks_kit(destination, root=root, tasks_shell=tasks, seed=seed)
+        except Refused:
+            shutil.rmtree(destination, ignore_errors=True)
+            raise
         staged = destination / "hirsel"
         if not staged.is_file() or not os.access(staged, os.X_OK) or not (destination / "toolchain/launcher-shell").is_file():
             raise Refused(f"incomplete native CLI stage in {destination}")

@@ -224,6 +224,31 @@ def stage_hirsel(
     return doc
 
 
+def build_tasks_shell(cli: Path, root: Path = ROOT) -> bytes:
+    """Link the Linux x86-64 Sim shell for this checkout's Tasks ABI with `cli`."""
+    with tempfile.TemporaryDirectory(prefix="tasks-shell-") as work:
+        proc = subprocess.run(["bash", str(root / "runtime/hirsel-direct-shells/build.sh"), work, str(cli)],
+                              cwd=root, capture_output=True, text=True)
+        if proc.returncode:
+            raise Refused(f"Tasks shell build failed: {proc.stderr.strip()}")
+        return _read_regular_nofollow(Path(work) / "sim.shell", max_bytes=64 << 20)
+
+
+def stage_tasks_kit(dest: Path, *, root: Path = ROOT, tasks_shell: bytes | None, seed: Path | None = None) -> dict:
+    """Stage `dest` with `tasks_shell`, relinking it when this checkout's Tasks ABI refuses it.
+
+    Seeds and cached kits carry the shell of the ABI they were built at; a slot bump at HEAD refuses it."""
+    try:
+        return stage_hirsel(dest, root=root, refresh_units=False, tasks_shell=tasks_shell, seed=seed)
+    except Refused as exc:
+        if tasks_shell is None or "invalid --tasks-shell: standalone.read_shell refused" not in str(exc):
+            raise
+    (dest / "toolchain/tasks-shell").unlink(missing_ok=True)
+    stage_hirsel(dest, root=root, refresh_units=False, seed=seed)
+    shell = build_tasks_shell(dest / "hirsel", root)
+    return stage_hirsel(dest, root=root, refresh_units=False, tasks_shell=shell, seed=dest / "hirsel")
+
+
 def ensure_staged_hirsel(dest: Path | None = None, *, root: Path = ROOT, refresh_units: bool = True) -> Path:
     target = staged_hirsel_dir(root) if dest is None else dest
     stage_hirsel(target, root=root, refresh_units=refresh_units)
@@ -473,19 +498,10 @@ def stage_native_cli(root: Path = ROOT) -> Path | None:
         except Refused:
             hirsel = None
         if hirsel is not None:
-            try:
+            if os.environ.get("HIRSEL_TARGET_SHELL_X86_64"):
                 stage_hirsel(dest, root=root, refresh_units=False, tasks_shell=shell)
-            except Refused as exc:
-                # A cached tasks-shell from an older bootstrap seed can lag a HEAD export bump;
-                # drop it and restage without a stale shell, while keeping explicit env shells strict.
-                if (
-                    shell is None
-                    or os.environ.get("HIRSEL_TARGET_SHELL_X86_64")
-                    or "invalid --tasks-shell: standalone.read_shell refused" not in str(exc)
-                ):
-                    raise
-                (dest / "toolchain/tasks-shell").unlink(missing_ok=True)
-                stage_hirsel(dest, root=root, refresh_units=False, tasks_shell=None)
+            else:
+                stage_tasks_kit(dest, root=root, tasks_shell=shell)
             return dest
     if not dest.exists():
         return None

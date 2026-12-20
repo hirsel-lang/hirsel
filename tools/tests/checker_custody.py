@@ -1,8 +1,10 @@
 """Static private Linux entry exercised by the compiler-cycle laws."""
 
 import array
+import atexit
 import os
 from pathlib import Path
+import shutil
 import socket
 import struct
 import subprocess
@@ -11,8 +13,38 @@ import tempfile
 from tools.compiler_cycle import session
 
 
+ROOT = Path(__file__).resolve().parents[2]
+_LAWS = {
+    "HIRSEL_CHECKER_ENTRY": (["tools/self-hosting/checker-x86_64.s", "tools/tests/checker-probe-x86_64.s"],
+                             ["-nostdlib", "-static", "-I{include}"]),
+    "HIRSEL_CHECKER_FILES": (["tools/self-hosting/checker-files-x86_64.s", "tools/tests/checker-files.c"],
+                             ["-Wall", "-Werror", "-O2"]),
+    "HIRSEL_GENERATION_PLATFORM": (["tools/self-hosting/checker-files-x86_64.s", "tools/self-hosting/generation-x86_64.s",
+                                    "tools/tests/generation-platform.c"], ["-Wall", "-Werror", "-O2"]),
+}
+_built: dict[str, Path] = {}
+
+
+def law_image(variable: str) -> Path:
+    """The Buck-built probe named by `variable`, or the same probe linked here from its checked-in sources."""
+    if supplied := os.environ.get(variable):
+        return Path(supplied).resolve(strict=True)
+    if variable not in _built:
+        work = Path(tempfile.mkdtemp(prefix="checker-law-"))
+        atexit.register(shutil.rmtree, work, ignore_errors=True)
+        (work / "receive_right.inc").write_bytes(
+            (ROOT / "crates/hirsel-core-layout/src/stack/receive_right.inc").read_bytes())
+        sources, flags = _LAWS[variable]
+        clang = os.path.join(os.environ.get("LLD_DIR", "/usr/lib/llvm-21/bin"), "clang")
+        subprocess.run([clang, "-fuse-ld=lld", *(flag.format(include=work) for flag in flags), "-Wl,-z,noexecstack",
+                        *(str(ROOT / source) for source in [*sources, "tools/self-hosting/checker-stat-x86_64.s"]),
+                        "-o", str(work / "probe")], check=True)
+        _built[variable] = work / "probe"
+    return _built[variable]
+
+
 def entry() -> Path:
-    return Path(os.environ["HIRSEL_CHECKER_ENTRY"]).resolve(strict=True)
+    return law_image("HIRSEL_CHECKER_ENTRY")
 
 
 def refusals(test):

@@ -458,7 +458,7 @@ class Preparation(unittest.TestCase):
                 with self.subTest(staged=staged), self.assertRaisesRegex(cache.Refused, 'staged Tasks shell'):
                     cache.stage_native_cli(root)
 
-    def test_native_cli_drops_stale_cached_tasks_shell_but_rejects_explicit_env_shell(self):
+    def test_native_cli_relinks_a_stale_cached_tasks_shell_but_rejects_explicit_env_shell(self):
         import prepare
         from tools.compiler_cycle import cache
 
@@ -471,20 +471,30 @@ class Preparation(unittest.TestCase):
         seen = []
 
         def stage(command, **kwargs):
-            seen.append('--tasks-shell' in command)
-            if '--tasks-shell' in command:
+            if command[0] == 'bash':
+                seen.append(('link', command[3]))
+                Path(command[2], 'sim.shell').write_bytes(b'sim213')
+                return prepare.subprocess.CompletedProcess(command, 0, '', '')
+            shell = (root / command[command.index('--tasks-shell') + 1]).read_bytes() if '--tasks-shell' in command else None
+            seen.append(('stage', command[0], shell))
+            if shell == b'old-sim177':
                 return prepare.subprocess.CompletedProcess(
                     command, 1, '', 'hirsel self-host: invalid --tasks-shell: standalone.read_shell refused\n')
+            if shell is not None:
+                generated.write(dest / 'toolchain/tasks-shell', shell.decode())
+                generated.write(dest / 'record.json', json.dumps(dict(tasks_shell_digest=hashlib.sha256(shell).hexdigest())))
             return prepare.subprocess.CompletedProcess(command, 0, '{}')
 
+        seed = str(root / 'hirsel')
         with patch.dict(os.environ, {}, clear=True), \
                 patch.object(cache.sys, 'platform', 'linux'), \
                 patch.object(cache.platform, 'machine', return_value='x86_64'), \
                 patch.object(cache, 'find_hirsel_seed', return_value=root / 'hirsel'), \
                 patch.object(cache.subprocess, 'run', side_effect=stage):
             self.assertEqual(cache.stage_native_cli(root), dest)
-            self.assertEqual(seen, [True, False])
-            self.assertFalse((dest / 'toolchain/tasks-shell').exists())
+            self.assertEqual(seen, [('stage', seed, b'old-sim177'), ('stage', seed, None),
+                                    ('link', str(dest / 'hirsel')), ('stage', str(dest / 'hirsel'), b'sim213')])
+            self.assertEqual((dest / 'toolchain/tasks-shell').read_bytes(), b'sim213')
 
         explicit = self.directory() / 'hirsel-target-shell'
         explicit.write_bytes(b'old-sim177')

@@ -6,10 +6,11 @@ import subprocess
 import tempfile
 
 from tools.compiler_cycle import session
+from tools.tests.checker_custody import law_image
 
 
 def reads_only_the_running_image(test):
-    image = Path(os.environ["HIRSEL_GENERATION_PLATFORM"]).resolve(strict=True).read_bytes()
+    image = law_image("HIRSEL_GENERATION_PLATFORM").read_bytes()
     marker = b"HIRSEL-REL-TAG\0\x01"
     test.assertEqual(image.count(marker), 1)
     at = image.index(marker) + len(marker)
@@ -42,7 +43,7 @@ def reads_only_the_running_image(test):
 
 
 def inherits_only_the_held_lease(test):
-    image = Path(os.environ["HIRSEL_GENERATION_PLATFORM"]).resolve(strict=True)
+    image = law_image("HIRSEL_GENERATION_PLATFORM")
     with tempfile.TemporaryDirectory() as tmp:
         home = Path(tmp)
         (home / "lease").touch(mode=0o644)

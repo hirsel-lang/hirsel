@@ -822,7 +822,7 @@ class ProducerCycleTest(unittest.TestCase):
             fcntl.flock(observer, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
     def test_private_checker_files_refuse_aliases_and_replacement(self):
-        image = Path(os.environ["HIRSEL_CHECKER_FILES"]).resolve(strict=True)
+        image = checker_custody.law_image("HIRSEL_CHECKER_FILES")
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             (root / "mounted").mkdir(mode=0o700)
