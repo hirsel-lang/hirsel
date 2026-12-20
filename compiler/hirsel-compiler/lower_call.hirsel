@@ -518,7 +518,11 @@ fn direct_args(
     let mut values: List[List[ir.ValueId]] = ir.empty_list()
     let mut places: List[Place] = ir.empty_list()
     let mut indirect: List[bool] = ir.empty_list()
-    if !argument_values(m, c, mut l, args, function, mut values, mut places, mut indirect)? || l.cur == None {
+    let sig = match function {
+        Some(target) => Some(named_signature(m, c, target, args)?),
+        None => None,
+    }
+    if !argument_values(m, c, mut l, args, sig, mut values, mut places, mut indirect)? || l.cur == None {
         return Ok(())
     }
     if let Some(target) = function {
@@ -531,43 +535,55 @@ fn direct_args(
     Ok(())
 }
 
+fn named_signature(
+    m: source.syntax.Module,
+    c: check.Checked,
+    target: u64,
+    args: source.syntax.Range,
+) -> Result[check.Signature, String] {
+    if list.len(c.signatures[target].params) != int.widen(args.len) {
+        let name = check.token_text(m, m.functions[target].name)
+        return Error(ir.cat2("direct argument count does not match the signature of ", name))
+    }
+    Ok(clone(c.signatures[target]))
+}
+
 /// Each argument's words, or the place a `mut` or copied argument passes by
 /// address, evaluated in order and committed; false when a place is missing.
+/// Named and callable-value calls both pass the callee's signature, so a holder
+/// argument reaches either callee in its parameter's payload layout.
 fn argument_values(
     m: source.syntax.Module,
     c: check.Checked,
     mut l: Lower,
     args: source.syntax.Range,
-    function: Option[u64],
+    sig: Option[check.Signature],
     mut values: List[List[ir.ValueId]],
     mut places: List[Place],
     mut indirect: List[bool],
 ) -> Result[bool, String] {
     let mut pending: List[u64] = ir.empty_list()
-    let target = match function { Some(i) => i, None => 0u64 }
-    if function != None && list.len(c.signatures[target].params) != int.widen(args.len) {
-        let name = check.token_text(m, m.functions[target].name)
-        return Error(ir.cat2("direct argument count does not match the signature of ", name))
-    }
+    let typed = option.is_some(sig)
     for i in 0u64 .. int.widen(args.len) {
         let a = m.args[int.widen(args.start) + i]
-        if function != None && a.mode == source.syntax.PLAIN && holder_read(c, type_at(c, a.value), c.signatures[target].params[i]) {
-            let payload = c.signatures[target].params[i]
+        let (want, mode) = match sig {
+            Some(s) => (s.params[i], s.modes[i]),
+            None => (types.NO_TYPE, source.syntax.PLAIN),
+        }
+        if typed && a.mode == source.syntax.PLAIN && holder_read(c, type_at(c, a.value), want) {
             let got = type_at(c, a.value)
-            if c.signatures[target].modes[i] != source.syntax.PLAIN { return Error(holder_error(m, a.value)) }
+            if mode != source.syntax.PLAIN { return Error(holder_error(m, a.value)) }
             // OWN-8: keep the holder live and pass only the checked payload
             // words by loan. Never pass the count or consume a field.
             let holder = sub(m, c, mut l, a.value)?
             if l.cur == None { break }
-            let Some(borrowed) = held_words(m, c, mut l, got, holder, payload) else { return Error(holder_error(m, a.value)) }
+            let Some(borrowed) = held_words(m, c, mut l, got, holder, want) else { return Error(holder_error(m, a.value)) }
             ir.push(mut values, take borrowed)
             ir.push(mut indirect, false)
             ir.push(mut places, Place(local: 0, at: None, offset: 0, byte: false))
             continue
         }
-        if function != None
-            && a.mode == source.syntax.PLAIN
-            && c.signatures[target].modes[i] != source.syntax.TAKE {
+        if typed && a.mode == source.syntax.PLAIN && mode != source.syntax.TAKE {
             if let Some(snapshot) = argument_copy(m, c, mut l, a.value) {
                 ir.push(mut indirect, true)
                 ir.push(mut values, ir.empty_list())
@@ -582,15 +598,15 @@ fn argument_values(
             }
             let mut p = base
             let got = type_at(c, a.value)
-            if function != None && holder_read(c, got, c.signatures[target].params[i]) {
+            if typed && holder_read(c, got, want) {
                 let slot = spot(mut l, base, 0)
                 let ptr = load(mut l, slot)
-                p = boxed_place(m, c, mut l, a.value, base.local, ptr, got, c.signatures[target].params[i])?
+                p = boxed_place(m, c, mut l, a.value, base.local, ptr, got, want)?
             }
             ir.push(mut values, ir.empty_list())
             ir.push(mut places, p)
         } else {
-            let taken = function != None && c.signatures[target].modes[i] == source.syntax.TAKE
+            let taken = typed && mode == source.syntax.TAKE
             let v = input_value(m, c, mut l, mut pending, a.value, taken, i + 1 == int.widen(args.len))?
             if l.cur == None { break }
             ir.push(mut values, take v)
@@ -799,26 +815,9 @@ fn call_value(
     let mut homes: List[Place] = ir.empty_list()
     let mut writes: List[bool] = ir.empty_list()
     let modes = types.callable_modes(c.tys, ft)
-    let mut pending: List[u64] = ir.empty_list()
-    for i in check.low(args) .. check.high(args) {
-        let a = m.args[i]
-        if a.mode == source.syntax.MUT {
-            let Some(p) = place(m, c, mut l, a.value)? else {
-                return Ok(None)
-            }
-            ir.push(mut values, ir.empty_list())
-            ir.push(mut homes, p)
-        } else {
-            let taken = modes[i - check.low(args)] == source.syntax.TAKE
-            let v = input_value(m, c, mut l, mut pending, a.value, taken, i + 1 == check.high(args))?
-            if l.cur == None { break }
-            ir.push(mut values, take v)
-            ir.push(mut homes, Place(local: 0, at: None, offset: 0, byte: false))
-        }
-        ir.push(mut writes, a.mode == source.syntax.MUT)
-    }
-    commit_arguments(m, c, mut l, pending)
-    if l.cur == None {
+    let Some((params, _)) = types.callable_parts(c.tys, ft) else { return Error("missing callable signature") }
+    let sig = check.Signature(params: params, modes: clone(modes), result: ty)
+    if !argument_values(m, c, mut l, args, Some(sig), mut values, mut homes, mut writes)? || l.cur == None {
         return Ok(None)
     }
     if slot {
