@@ -1,32 +1,130 @@
+pub type RecipeImage: key {
+    target: String,
+    image: Bytes,
+    linked: bool,
+}
+
+fn policy_base(
+    g: admission.publication.Grant,
+    target: String,
+    take data: Bytes,
+) -> Result[Bytes, String] {
+    let Some(pin) = g.policy else {
+        return Error("missing recipe Exec policy")
+    }
+    let names = exec_request(g)
+    if let Ok(hash) = hcompiler.native.host_policy_digest(clone(data), names) {
+        if hash == hash_bytes(pin) {
+            return Ok(b".")
+        }
+    }
+    if hcompiler.check.valid_installed_dir(g.values[0]) && g.values[0] != "." {
+        if let Ok(hash) = hcompiler.native.installed_policy_digest(take data, names, target) {
+            if hash == hash_bytes(pin) {
+                return Ok(b"\x00install:")
+            }
+        }
+    }
+    Error("recipe Exec policy digest mismatch")
+}
+
 pub fn assemble_recipe(
     root: Inline[u8, 32],
     take raw: Bytes,
     read: scoped fn(u8, Inline[u8, 32], u64) -> Result[Bytes, String] waits,
     limits: admission.publication.Limits,
-) -> Result[(String, Bytes), String] waits {
+    policy: scoped fn(String) -> Result[Bytes, String] waits,
+    shell: scoped fn(String) -> Result[Option[Bytes], String] waits,
+) -> Result[RecipeImage, String] waits {
     let mut d = admission.publication.debit(limits, root)
     let candidate = admission.publication.read_loose_recipe(take raw, read, mut d)
         ?=> |e| admission_error_text(e)
-    let entry = admission.publication.reached_program(candidate, mut d)
-        ?=> |e| admission_error_text(e)
     let r = view candidate.recipe
-    if r.launch.backend != 0 || !list.is_empty(r.values) || option.is_some(r.launch.sizing) {
-        return Error("recipe requires runtime linkage")
+    if r.launch.backend != 0
+        || option.is_some(r.launch.sizing)
+        || !list.is_empty(r.prepared)
+        || !list.is_empty(r.archives)
+        || !list.is_empty(r.foreign_modules) {
+        return Error("unsupported Direct recipe inputs")
     }
-    let target = match entry.target {
+    let main = view r.exports[find_serve_export(r) ?=> |e| error_text(e)]
+    let program = if let admission.publication.Program = view main.role {
+        let _ = admission.publication.reached_program(candidate, mut d)
+            ?=> |e| admission_error_text(e)
+        true
+    } else {
+        let none = scoped fn(
+            _: String,
+            _: String,
+            _: u64,
+            _: u64,
+        ) -> Result[Bytes, compiler.PreparedIndexError] waits {
+            Error(PreparedDigest)
+        }
+        let _ = admission.publication.reached_serving(candidate, none, mut d)
+            ?=> |e| admission_error_text(e)
+        false
+    }
+    let triple = clone(r.launch.target)
+    let target = match triple {
         "x86_64-unknown-linux-gnu" => hcompiler.member.X86_64Linux,
         "aarch64-unknown-linux-gnu" => hcompiler.member.Aarch64Linux,
         "aarch64-apple-darwin" => hcompiler.member.Aarch64Darwin,
         _ => return Error("unsupported Direct recipe target"),
     }
     let objects = objects_from_candidate(candidate, mut d) ?=> |e| error_text(e)
-    let (
-        _,
-        _,
-        _,
-        take image,
-    ) = link_program(root, r, objects, Serve, limits, target) ?=> |e| error_text(e)
-    Ok((clone(entry.target), take image))
+    if program && list.is_empty(r.launch.grants) && list.is_empty(r.values) {
+        match link_program(root, r, objects, Serve, limits, target) {
+            Ok(
+                (_, _, _, take image),
+            ) => return Ok(RecipeImage(
+                target: take triple,
+                image: take image,
+                linked: target != hcompiler.member.Aarch64Darwin,
+            )),
+            Error(RuntimeRequired)
+                | Error(CoreTranslateFailed(..))
+                | Error(UnsupportedConstruct(_)) => {},
+            Error(e) => return Error(error_text(e)),
+        }
+    }
+    let mut bases: List[Bytes] = []
+    for g in r.launch.grants {
+        if g.kind == 13 {
+            if list.len(g.values) < 2 {
+                return Error("missing recipe Exec policy")
+            }
+            let raw = policy(g.values[0])?
+            list.push(mut bases, policy_base(g, triple, take raw)?)
+        }
+        if g.kind == 15 {
+            return Error("Compiler requires an installed publication binding")
+        }
+    }
+    let opts = StartupOptions(
+        mode: Serve,
+        allowance: None,
+        source: None,
+        guest: None,
+        compiler_id: [0; 32],
+        exec_bases: take bases,
+    )
+    let proc_entry = runtime_process(candidate, take objects, false, mut d) ?=> |e| error_text(e)
+    let (take obj, start, entry) = process_object(r.launch, proc_entry, opts) ?=> |e| error_text(e)
+    if program
+        && target != hcompiler.member.Aarch64Darwin
+        && !start.units
+        && list.is_empty(opts.exec_bases) {
+        if let Some(take raw) = shell(triple)? {
+            if let Some(take image) = shell_image(raw, target, obj, start, entry, r.launch)? {
+                return Ok(RecipeImage(target: take triple, image: take image, linked: true))
+            }
+        }
+    }
+    let mut o = take obj
+    finish_object(mut o, start, entry, None)
+    let image = emit_object(o) ?=> |e| error_text(e)
+    Ok(RecipeImage(target: take triple, image: take image, linked: false))
 }
 
 fn arm_function(

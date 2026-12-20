@@ -33,7 +33,16 @@ fn assemble_from_store(
     p: hcompiler.release.Publication,
     root: Inline[u8, 32],
     corrupt: Option[u8],
-) -> Result[(String, Bytes), String] waits {
+) -> Result[assemble_dedicated.RecipeImage, String] waits {
+    assemble_with_policy(p, root, corrupt, None)
+}
+
+fn assemble_with_policy(
+    p: hcompiler.release.Publication,
+    root: Inline[u8, 32],
+    corrupt: Option[u8],
+    input: Option[Bytes],
+) -> Result[assemble_dedicated.RecipeImage, String] waits {
     let read = scoped fn(kind: u8, hash: Inline[u8, 32], size: u64) -> Result[Bytes, String] waits {
         assert(root == p.root)
         for obj in p.objects {
@@ -50,7 +59,24 @@ fn assemble_from_store(
     }
     for obj in p.objects {
         if obj.kind == 3 && obj.digest == p.root {
-            return assemble_dedicated.assemble_recipe(root, clone(obj.data), read, program_limits())
+            let policy = scoped fn(path: String) -> Result[Bytes, String] waits {
+                let Some(data) = view input else {
+                    fail("unexpected policy read")
+                }
+                assert(path == "exec.hcfg")
+                Ok(clone(data))
+            }
+            let shell = scoped fn(_: String) -> Result[Option[Bytes], String] waits {
+                Ok(None)
+            }
+            return assemble_dedicated.assemble_recipe(
+                root,
+                clone(obj.data),
+                read,
+                program_limits(),
+                policy,
+                shell,
+            )
         }
     }
     fail("publication lacks a recipe")
@@ -64,11 +90,15 @@ fn source_core_release_assembles_native_targets() waits {
         "aarch64-apple-darwin",
     ] {
         let p = loose_program(target)
-        let (actual, take image) = match assemble_from_store(p, p.root, None) {
+        let assemble_dedicated.RecipeImage(
+            target: actual,
+            image: take image,
+            linked: linked,
+        ) = match assemble_from_store(p, p.root, None) {
             Ok(take output) => take output,
             Error(take why) => fail(take why),
         }
-        assert(actual == target)
+        assert(actual == target && linked == (target != "aarch64-apple-darwin"))
         if target == "aarch64-apple-darwin" {
             assert(list.word_le::[u32](image, 0) == 0xfeedfacf)
             assert(list.word_le::[u32](image, 4) == 0x0100000c)
@@ -99,4 +129,165 @@ fn source_core_release_rejects_wrong_root_body_and_annex() waits {
     assert(assemble_from_store(p, [0; 32], None) == Error("content hash mismatch"))
     assert(assemble_from_store(p, p.root, Some(0)) == Error("content hash mismatch"))
     assert(assemble_from_store(p, p.root, Some(1)) == Error("content hash mismatch"))
+}
+
+fn runtime_recipe(
+    target: String,
+    source: String,
+    take grants: List[hcompiler.release.Grant],
+) -> Bytes waits {
+    let groups = source_normalized(source, 0)
+    let launch = hcompiler.release.Launch(
+        target: clone(target),
+        root_limit: 67108864,
+        n_place: 1,
+        unit: true,
+        exit_status: false,
+        grants: take grants,
+    )
+    let p = match hcompiler.release.from_normalized(take groups, 0, [], [], take launch) {
+        Ok(take p) => take p,
+        Error(take why) => fail(take why),
+    }
+    let result = match assemble_from_store(p, p.root, None) {
+        Ok(take output) => take output,
+        Error(take why) => fail(take why),
+    }
+    assert(result.target == target && !result.linked)
+    clone(result.image)
+}
+
+@test
+fn source_core_release_runtime_bytes_and_grants() waits {
+    for target in [
+        "x86_64-unknown-linux-gnu",
+        "aarch64-unknown-linux-gnu",
+        "aarch64-apple-darwin",
+    ] {
+        let data = runtime_recipe(
+            target,
+            "fn main(tasks: Tasks) waits {\n    let mut buffer: Bytes = list.new()\n    list.push(mut buffer, 7u8)\n    if buffer[0] == 7 { task.check_cancel() }\n}\n",
+            [hcompiler.release.Parameter(kind: 9, values: ["Tasks"])],
+        )
+        if target == "aarch64-apple-darwin" {
+            assert(list.word_le::[u32](data, 0) == 0xfeedfacf && list.word_le::[u32](data, 12) == 1)
+        } else {
+            assert(list.word_le::[u16](data, 16) == 1)
+            assert(
+                list.word_le::[u16](data, 18)
+                    == if target == "x86_64-unknown-linux-gnu" {
+                        62
+                    } else {
+                        183
+                    },
+            )
+        }
+        for name in [
+            "hirsel_core_grow_cold",
+            "hirsel_core_check_cancel",
+            "hirsel_core_free_value",
+            "hirsel_core_release_static_bytes",
+            "hirsel_core_os_run_with_sources",
+        ] {
+            if !recipe_import(data, name) {
+                fail("missing import \(name)")
+            }
+        }
+        assert(
+            recipe_import(data, "hirsel_core_init_isa") == (target == "x86_64-unknown-linux-gnu"),
+        )
+    }
+}
+
+fn recipe_import(data: Bytes, name: String) -> bool {
+    let needle = string.as_bytes(name)
+    for i in 0u64 .. list.len(data) - list.len(needle) {
+        if data[i] == b'h'
+            && list.slice(data, i, i + list.len(needle)) == needle
+            && data[i + list.len(needle)] == 0 {
+            return true
+        }
+    }
+    false
+}
+
+@test
+fn source_core_release_runtime_exec_policy_is_bound_to_the_image() waits {
+    let groups = source_normalized("fn main(e: Exec) {}\n", 0)
+    let policy =
+        b"exec_v1.Policy(profiles: [(\"tool\", Profile(image: \"/usr/bin/true\", sha256: \"0101010101010101010101010101010101010101010101010101010101010101\", argv0: \"true\", args: [[]], env: [], dirs: [(\"work\", \"/tmp\")]))])"
+    let grant = hcompiler.release.HostExec(
+        path: "exec.hcfg",
+        profiles: "tool",
+        policy: clone(policy),
+    )
+    let launch = hcompiler.release.Launch(
+        target: "x86_64-unknown-linux-gnu",
+        root_limit: 67108864,
+        n_place: 1,
+        unit: true,
+        exit_status: false,
+        grants: [take grant],
+    )
+    let p = match hcompiler.release.from_normalized(take groups, 0, [], [], take launch) {
+        Ok(take p) => take p,
+        Error(take why) => fail(take why),
+    }
+    let built = match assemble_with_policy(p, p.root, None, Some(clone(policy))) {
+        Ok(take output) => take output,
+        Error(take why) => fail(take why),
+    }
+    assert(!built.linked && recipe_import(built.image, "hirsel_core_os_exec_ops"))
+    let mut wrong = take policy
+    for i in 1u64 .. list.len(wrong) {
+        if wrong[i] == b'1' && wrong[i - 1] == b'0' {
+            wrong[i] = b'2'
+            break
+        }
+    }
+    assert(
+        assemble_with_policy(p, p.root, None, Some(take wrong))
+            == Error("recipe Exec policy digest mismatch"),
+    )
+}
+
+@test
+fn source_core_release_runtime_text_and_scalar_lists() waits {
+    for target in [
+        "x86_64-unknown-linux-gnu",
+        "aarch64-unknown-linux-gnu",
+        "aarch64-apple-darwin",
+    ] {
+        let data = runtime_recipe(
+            target,
+            #|fn main(out: Stdout, clock: Clock, d: Dir, t: Tasks) waits {
+            #|    let mut xs: List[u32] = list.new()
+            #|    list.push(mut xs, 7u32)
+            #|    let text = "café"
+            #|    if string.byte_len(text) == 5 && xs[0] == 7 {
+            #|        let wall = host.wall_ms(clock)
+            #|        host.sleep_until_wall(clock, wall)
+            #|        task.check_cancel()
+            #|    }
+            #|}
+            #|
+            ,
+            [
+                hcompiler.release.Parameter(kind: 4, values: ["Stdout"]),
+                hcompiler.release.Parameter(kind: 2, values: ["Clock"]),
+                hcompiler.release.Parameter(kind: 0, values: ["."]),
+                hcompiler.release.Parameter(kind: 9, values: ["Tasks"]),
+            ],
+        )
+        for name in [
+            "hirsel_core_static_string",
+            "hirsel_core_grow_cold",
+            "hirsel_core_os_directory_ops",
+            "hirsel_core_check_cancel",
+        ] {
+            if !recipe_import(data, name) {
+                fail("missing import \(name)")
+            }
+        }
+    }
 }
