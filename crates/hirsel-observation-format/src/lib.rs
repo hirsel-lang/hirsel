@@ -1,7 +1,6 @@
 #[cfg(test)]
 hirsel_guard::install!();
 
-pub mod debug_bundle;
 pub mod outcome;
 
 pub const MAGIC: [u8; 8] = *b"HIRSOBS5";

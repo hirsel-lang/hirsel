@@ -11,9 +11,7 @@ mod durability;
 mod wire;
 pub use durability::{Barrier, Identity};
 mod fixture;
-pub use fixture::{
-    FIXTURE_FLAG, Fixture, arm_test_fixture, attach_test_fixture, test_fixture_armed,
-};
+pub use fixture::{FIXTURE_FLAG, Fixture};
 pub use wire::Wire;
 
 const VERSION: [u8; 4] = *b"HFL1";
@@ -277,96 +275,33 @@ pub struct Armed {
 
 pub struct Controller {
     socket: UnixStream,
-    plan: Plan,
 }
 
 impl Controller {
-    pub fn spawn(
-        plan: Plan,
-        timeout: Duration,
-        command: impl FnOnce(RawFd) -> Command,
-    ) -> io::Result<(Self, std::process::Child)> {
-        let (socket, peer) = UnixStream::pair()?;
-        socket.set_read_timeout(Some(timeout))?;
-        socket.set_write_timeout(Some(timeout))?;
-        plan.send(&socket)?;
-        let destination = peer.as_raw_fd();
-        let child = Self::spawn_peer(peer, destination, command)?;
-        Ok((Self { socket, plan }, child))
-    }
-
     pub fn probe_release_installer(
         plan: Plan,
         scope: InstallScope,
         timeout: Duration,
-        command: Command,
+        mut command: Command,
     ) -> io::Result<(Self, std::process::Child)> {
         let (mut socket, peer) = UnixStream::pair()?;
         socket.set_read_timeout(Some(timeout))?;
         socket.set_write_timeout(Some(timeout))?;
         scope.delegate(plan, &mut socket)?;
-        let child = Self::spawn_peer(peer, INSTALL_FD, |_| command)?;
-        Ok((Self { socket, plan }, child))
-    }
-
-    fn spawn_peer(
-        peer: UnixStream,
-        destination: RawFd,
-        command: impl FnOnce(RawFd) -> Command,
-    ) -> io::Result<std::process::Child> {
         let fd = peer.as_raw_fd();
-        let mut command = command(destination);
         // SAFETY: the child owns the forked copy. fcntl is safe between fork and exec.
         unsafe {
             command.pre_exec(move || {
-                if fd != destination && libc::dup2(fd, destination) < 0 {
+                if fd != INSTALL_FD && libc::dup2(fd, INSTALL_FD) < 0 {
                     return Err(io::Error::last_os_error());
                 }
-                if libc::fcntl(destination, libc::F_SETFD, 0) < 0 {
+                if libc::fcntl(INSTALL_FD, libc::F_SETFD, 0) < 0 {
                     return Err(io::Error::last_os_error());
                 }
                 Ok(())
             });
         }
-        command.spawn()
-    }
-
-    pub fn receipt(&self) -> io::Result<Option<InstallScope>> {
-        self.acknowledge()?;
-        self.reached()
-    }
-
-    pub fn acknowledge(&self) -> io::Result<()> {
-        let mut byte = [0; 1];
-        (&self.socket).read_exact(&mut byte)?;
-        if byte != [0] {
-            return Err(invalid());
-        }
-        Ok(())
-    }
-
-    pub fn reached(&self) -> io::Result<Option<InstallScope>> {
-        let mut bytes = [0; 2];
-        (&self.socket).read_exact(&mut bytes)?;
-        let role = self.plan.point.role();
-        if bytes != [1, role as u8] || Plan::receive(&self.socket)? != self.plan {
-            return Err(invalid());
-        }
-        (role == Role::Installer)
-            .then(|| InstallScope::receive(&self.socket))
-            .transpose()
-    }
-
-    /// Let a subject paused at its point continue.
-    pub fn resume(&self) -> io::Result<()> {
-        (&self.socket).write_all(&[0])
-    }
-
-    pub fn finished(&self) -> io::Result<()> {
-        match (&self.socket).read(&mut [0])? {
-            0 => Ok(()),
-            _ => Err(invalid()),
-        }
+        Ok((Self { socket }, command.spawn()?))
     }
 
     pub fn refused(&self) -> io::Result<()> {
@@ -434,8 +369,7 @@ impl Armed {
         std::thread::Builder::new()
             .name("hirsel-fault-controller".into())
             .spawn(move || {
-                // Both subjects have a fixed launch plan. Any new message,
-                // read failure or EOF means controller custody is lost.
+                // Any message, read failure or EOF means controller custody is lost.
                 let _ = peer.read_exact(&mut [0]);
                 std::process::exit(122);
             })?;

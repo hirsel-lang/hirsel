@@ -793,4 +793,4 @@ mod parsing;
 pub use parsing::{Action, parse};
 
 mod values;
-pub use values::{catalog_id, operation_id, store_request_id, wait_duration};
+pub use values::{catalog_id, store_request_id};

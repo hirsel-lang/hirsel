@@ -15,7 +15,7 @@ pub struct Exits {
 }
 
 impl Exits {
-    pub fn codes(&self) -> Vec<i32> {
+    fn allows(&self, code: i32) -> bool {
         let base: &[ExitClass] = match self.base {
             Base::Finite => &[
                 ExitClass::Ok,
@@ -34,10 +34,7 @@ impl Exits {
                 ExitClass::Pending,
             ],
         };
-        let mut codes: Vec<i32> = base.iter().chain(self.more).map(|e| e.code()).collect();
-        codes.sort_unstable();
-        codes.dedup();
-        codes
+        self.forwards || base.iter().chain(self.more).any(|exit| exit.code() == code)
     }
 }
 
@@ -51,7 +48,7 @@ pub fn admit(command: &str, code: i32) {
     const PANICKED: i32 = 101;
     let declared = code == PANICKED
         || match crate::help_text::find(command) {
-            Some(spec) => spec.exits.forwards || spec.exits.codes().contains(&code),
+            Some(spec) => spec.exits.allows(code),
             None => code == ExitClass::Invalid.code(),
         };
     assert!(

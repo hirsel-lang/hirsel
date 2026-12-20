@@ -95,7 +95,7 @@ impl<T: Clone + std::fmt::Debug + Sync> CommandSchema for Schema<T> {
                         words = vec![argument.clone()];
                         let limit = argument
                             .split_once('=')
-                            .map(|(_, value)| crate::wait_duration(value))
+                            .map(|(_, value)| crate::values::wait_duration(value))
                             .transpose()?;
                         parse(limit)
                     }
@@ -161,7 +161,7 @@ impl<T: Clone + std::fmt::Debug + Sync> CommandSchema for Schema<T> {
                 }
                 Some(op) if op.starts_with('@') && op.len() > 1 => {}
                 _ => {
-                    crate::operation_id(positional)?;
+                    crate::values::validate_operation_id(positional)?;
                 }
             }
         }

@@ -1,7 +1,7 @@
 use hirsel_core_ids::hex;
 use std::time::Duration;
 
-pub fn wait_duration(text: &str) -> Result<Duration, String> {
+pub(super) fn wait_duration(text: &str) -> Result<Duration, String> {
     let (digits, scale) = [("ms", 1u64), ("s", 1000), ("m", 60_000), ("h", 3_600_000)]
         .into_iter()
         .find_map(|(suffix, scale)| text.strip_suffix(suffix).map(|v| (v, scale)))
@@ -17,22 +17,17 @@ pub fn wait_duration(text: &str) -> Result<Duration, String> {
     Ok(Duration::from_millis(ms))
 }
 
-pub fn operation_id(value: Option<&str>) -> Result<(u128, [u8; 16]), String> {
-    let invalid = || "expected host/CATALOG/REQUEST with two 32-digit hexadecimal IDs".to_owned();
-    let mut fields = value.ok_or_else(invalid)?.split('/');
-    if fields.next() != Some("host") {
-        return Err(invalid());
+pub(super) fn validate_operation_id(value: Option<&str>) -> Result<(), String> {
+    let valid = |id: &str| id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit());
+    if let Some((catalog, request)) = value
+        .and_then(|op| op.strip_prefix("host/"))
+        .and_then(|ids| ids.split_once('/'))
+        && valid(catalog)
+        && valid(request)
+    {
+        return Ok(());
     }
-    let catalog = catalog_id(fields.next().unwrap_or_default()).ok_or_else(invalid)?;
-    let request = fields
-        .next()
-        .and_then(hex::decode)
-        .and_then(|d| d.try_into().ok())
-        .ok_or_else(invalid)?;
-    if fields.next().is_some() {
-        return Err(invalid());
-    }
-    Ok((catalog, request))
+    Err("expected host/CATALOG/REQUEST with two 32-digit hexadecimal IDs".into())
 }
 
 pub fn catalog_id(text: &str) -> Option<u128> {

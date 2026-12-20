@@ -441,7 +441,6 @@ pub enum LauncherOption {
 pub enum DeployOption {
     AppAlias(String),
     AppRoot(String),
-    Instance(String),
     PackageStore(String),
     MemberRecipe(String),
     SourceDir(String),
@@ -878,8 +877,6 @@ pub enum CompilerOption {
     NoCacheWrite,
     TestOutputs(String),
     RebindDir(String),
-    AppImageAsset(String),
-    AppImageCeiling(String),
     TestExact(String),
     TestJobs(String),
     TestTimeout(String),

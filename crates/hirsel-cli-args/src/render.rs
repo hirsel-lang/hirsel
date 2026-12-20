@@ -12,13 +12,6 @@ pub fn emit_json<R: Serialize>(envelope: &mut Envelope<R>) -> i32 {
     envelope.exit
 }
 
-pub fn emit_stream_record(record: &StreamRecord) {
-    println!(
-        "{}",
-        serde_json::to_string(record).expect("CLI stream record serializes")
-    );
-}
-
 pub fn emit_stream_end<R: Serialize>(
     subject: serde_json::Value,
     envelope: &mut Envelope<R>,
@@ -26,13 +19,12 @@ pub fn emit_stream_end<R: Serialize>(
     let records = StreamRecord::terminal(subject, envelope);
     crate::exits::admit(&envelope.command, envelope.exit);
     for record in records {
-        emit_stream_record(&record);
+        println!(
+            "{}",
+            serde_json::to_string(&record).expect("CLI stream record serializes")
+        );
     }
     envelope.exit
-}
-
-pub fn is_stream_command(command: &str) -> bool {
-    matches!(command, "dev" | "logs" | "dev trace" | "tail")
 }
 
 pub fn detect_json_invocation<T: AsRef<OsStr>>(args: &[T]) -> Option<(String, bool)> {
@@ -80,6 +72,6 @@ pub fn detect_json_invocation<T: AsRef<OsStr>>(args: &[T]) -> Option<(String, bo
         .map(str::to_owned)
         .or_else(|| words.first().map(|w| (*w).to_owned()))
         .unwrap_or_else(|| "hirsel".to_owned());
-    let stream = is_stream_command(&command);
+    let stream = matches!(command.as_str(), "dev" | "logs" | "dev trace" | "tail");
     Some((command, stream))
 }

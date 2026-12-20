@@ -1,5 +1,5 @@
-use super::{Armed, Controller, Point, Role, invalid};
-use std::io::{self, Read, Write};
+use super::{Armed, Point, Role, invalid};
+use std::io::{self, Write};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Identity {
@@ -44,43 +44,5 @@ impl Armed {
             18
         };
         (&self.socket).write_all(&bytes[..len])
-    }
-}
-
-impl Controller {
-    pub fn package_barriers(&self) -> io::Result<Vec<Barrier>> {
-        if self.plan.point != Point::PackageLock {
-            return Err(invalid());
-        }
-        let mut socket = &self.socket;
-        let mut tag = [0];
-        socket.read_exact(&mut tag)?;
-        if tag != [0] {
-            return Err(invalid());
-        }
-        let identity = || -> io::Result<Identity> {
-            Ok(Identity {
-                device: super::read_u64(&self.socket)?,
-                inode: super::read_u64(&self.socket)?,
-            })
-        };
-        let mut barriers = Vec::new();
-        while socket.read(&mut tag)? != 0 {
-            let mut role = [0];
-            socket.read_exact(&mut role)?;
-            if barriers.len() == 2 || role != [Role::PackageLock as u8] {
-                return Err(invalid());
-            }
-            let descriptor = identity()?;
-            barriers.push(match tag[0] {
-                1 => Barrier::File(descriptor),
-                2 | 3 => Barrier::Directory {
-                    directory: descriptor,
-                    entry: (tag == [3]).then(identity).transpose()?,
-                },
-                _ => return Err(invalid()),
-            });
-        }
-        Ok(barriers)
     }
 }
