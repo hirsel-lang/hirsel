@@ -208,7 +208,41 @@ fn process_call(mut l: Lower, vs: List[ir.ValueId], op: u32, count: u64) -> List
         else if op == check.UNIX_CONNECT { "unix_connect" }
         else if op == check.SHUTDOWN_WRITE { "unix_shutdown_write" }
         else { "pipe_recv" }
-    let _ = runtime(mut l, name, [input, output], 0, false)
+    if l.program.tasks && (op == check.RECV || op == check.SEND) {
+        // The raw pipe helpers poll an absolute monotonic deadline. Never
+        // park the scheduler indefinitely on an Exec descriptor. Only
+        // retry our own slice timeout, preserving caller timeouts and
+        // successful partial transfers. Give cancellation an unwind edge.
+        let retry = block(mut l, 0)
+        let done = block(mut l, 0)
+        let site = task_site(mut l)
+        let timed = constant(mut l, 1)
+        let timeout = constant(mut l, 5)
+        let quantum = constant(mut l, 1000000)
+        jump(mut l, retry, [])
+        l.cur = Some(retry)
+        let _ = runtime(mut l, "task_direct_yield", [zero], 0, false)
+        let _ = runtime(mut l, "task_check_cancel", [site], 0, true)
+        let now = one(runtime(mut l, "mono_ns", [], 1, true))
+        let until = wrap(mut l, ir.Add, now, quantum)
+        let earlier = compare(mut l, ir.Lt, types.U64, vs[5], until)
+        let caller = wrap(mut l, ir.BitAnd, vs[3], earlier)
+        let deadline = select(mut l, caller, vs[5], until)
+        store_word(mut l, input, 3, timed)
+        store_word(mut l, input, 5, deadline)
+        store_word(mut l, output, 0, zero)
+        let _ = runtime(mut l, name, [input, output], 0, false)
+        let failed = read_word(mut l, output, 0)
+        let error = read_word(mut l, output, 1)
+        let expired = compare(mut l, ir.Eq, types.U64, error, timeout)
+        let slice = compare(mut l, ir.Eq, types.U64, caller, zero)
+        let again = wrap(mut l, ir.BitAnd, expired, slice)
+        let wait = wrap(mut l, ir.BitAnd, again, failed)
+        branch(mut l, wait, retry, done)
+        l.cur = Some(done)
+    } else {
+        let _ = runtime(mut l, name, [input, output], 0, false)
+    }
     read_words(mut l, output, 0, count)
 }
 
@@ -543,4 +577,108 @@ fn provided_clock(
     store_word(mut l, state, 0, cell)
     store_word(mut l, state, 1, id)
     Ok(Some([id, id]))
+}
+
+fn bind_exec(
+    m: source.syntax.Module, c: check.Checked, mut l: Lower, stack: ir.ValueId,
+    g: (u32, u64, bool, bool), approval: bool,
+) -> ir.ValueId {
+    let binding = if l.program.static_shift == 0 { constant(mut l, g.1) } else { static_addr(mut l, g.1 - check.STATIC) }
+    let invalid = block(mut l, 0)
+    let profile = if g.3 {
+        if approval {
+            let argc = read_word(mut l, stack, 0)
+            let two = constant(mut l, 2)
+            let present = compare(mut l, ir.Ge, types.U64, argc, two)
+            let approve = block(mut l, 0)
+            branch(mut l, present, approve, invalid)
+            l.cur = Some(approve)
+            let arg = read_word(mut l, stack, 2)
+            let required = read_word(mut l, binding, 0)
+            let given = c_string(mut l, arg)
+            let expected = c_string(mut l, required)
+            let same = same_list(mut l, given, expected, 1)
+            let inspect = block(mut l, 0)
+            branch(mut l, same, inspect, invalid)
+            l.cur = Some(inspect)
+        }
+        let path = read_word(mut l, binding, 1)
+        let pin = read_word(mut l, binding, 2)
+        let valid = verified_file(mut l, path, pin, None, "exec_policy", false)
+        let bind = block(mut l, 0)
+        branch(mut l, valid, bind, invalid)
+        l.cur = Some(bind)
+        one(runtime(mut l, "exec_bind", [binding], 1, false))
+    } else { binding }
+    let _ = runtime(mut l, "exec_init", [profile], 0, false)
+    let valid = verify_profiles(mut l, profile, g.3)
+    let allowed = block(mut l, 0)
+    branch(mut l, valid, allowed, invalid)
+    l.cur = Some(invalid)
+    let error = constant(mut l, 1)
+    let status = constant(mut l, 103)
+    ret(m, c, mut l, [error, status])
+    l.cur = Some(allowed)
+    profile
+}
+
+// Resolve only records frozen into the test image by the installed launcher.
+fn installed_index(
+    m: source.syntax.Module, c: check.Checked, mut l: Lower, e: source.syntax.ExprId, args: source.syntax.Range,
+) -> Result[Values, String] {
+    let Some((_, records)) = view c.test_indexes else { return refuse(m, e, "missing installed Compiler grant") }
+    let (vs, _) = call_args(m, c, mut l, args, check.LIBRARY_CALL, c.target[int.widen(e.index)])?
+    if l.cur == None { return Ok(None) }
+    let n = words(m, c, type_at(c, e))
+    let join = block(mut l, n)
+    let missing = block(mut l, 0)
+    let lookup = block(mut l, 0)
+    let zero = constant(mut l, 0)
+    let error = constant(mut l, 1)
+    let owner = read_word(mut l, vs[0], 0)
+    let matches = same_list(mut l, vs[1], owner, 1)
+    branch(mut l, matches, lookup, missing)
+    l.cur = Some(lookup)
+    for i in 0u64 .. list.len(records) {
+        let start: u32 = int.narrow(1 + i * 3)
+        let target = read_word(mut l, vs[0], start)
+        let digest = read_word(mut l, vs[0], start + 1)
+        let a = same_list(mut l, vs[2], target, 1)
+        let b = same_list(mut l, vs[3], digest, 1)
+        let hit = wrap(mut l, ir.BitAnd, a, b)
+        let found = block(mut l, 0)
+        let next = block(mut l, 0)
+        branch(mut l, hit, found, next)
+        l.cur = Some(found)
+        let data = read_word(mut l, vs[0], start + 2)
+        let size = read_word(mut l, data, 1)
+        let total = wrap(mut l, ir.Add, vs[4], size)
+        let overflow = compare(mut l, ir.Lt, types.U64, total, size)
+        let large = compare(mut l, ir.Gt, types.U64, total, vs[5])
+        let denied = wrap(mut l, ir.BitOr, large, overflow)
+        let limit = block(mut l, 0)
+        let fetch = block(mut l, 0)
+        branch(mut l, denied, limit, fetch)
+        l.cur = Some(limit)
+        let max = constant(mut l, 18446744073709551615)
+        let mut refusal: List[ir.ValueId] = [error, constant(mut l, 3), select(mut l, overflow, max, total), vs[5]]
+        zeros(mut l, n - 4, mut refusal)
+        jump(mut l, join, take refusal)
+        l.cur = Some(fetch)
+        let out = one(runtime(mut l, "list_new", [], 1, true))
+        let dst = reserve(mut l, out, packed_list(1), size)
+        let src = read_word(mut l, data, 0)
+        let _ = runtime(mut l, "move_bytes", [dst, src, size], 0, false)
+        let mut success: List[ir.ValueId] = [zero, out]
+        zeros(mut l, n - 2, mut success)
+        jump(mut l, join, take success)
+        l.cur = Some(next)
+    }
+    jump(mut l, missing, [])
+    l.cur = Some(missing)
+    let mut absent: List[ir.ValueId] = [error]
+    zeros(mut l, n - 1, mut absent)
+    jump(mut l, join, take absent)
+    l.cur = Some(join)
+    Ok(Some(params_of(l, join)))
 }

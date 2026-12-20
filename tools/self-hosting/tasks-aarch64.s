@@ -334,9 +334,8 @@
     mov x20, #0x400000
     sub x20, x20, #4096
     sub x21, x20, x9
-    and x22, x21, #-65536
-    mov x23, #0x400000
-    sub x23, x23, x22
+    mov x22, #0x100000
+    mov x23, #0x300000
     mov x0, x22
     mov x1, x23
     mov x2, #3
@@ -358,17 +357,23 @@
     and x19, x19, #-8
     b .Ltheaders
 .Ltprotect:
-    mov x9, #0x400000
+    ldr x10, .Ltpool
+    mov x11, x22
+    cbz x10, 2f
+1:  ldr x9, [x19], #8
+    str x9, [x11], #8
+    subs x10, x10, #8
+    b.ne 1b
+2:  mov x9, #0x400000
     sub x9, x9, #4096
     str x24, [x9]
-    sub x1, x23, #4096
-    cbz x1, .Ltskip_mprot
     mov x0, x22
+    mov x1, x23
     mov x2, #1
     mov x8, #226
     svc #0
     cbnz x0, .Ltrefused
-.Ltskip_mprot:
+    ldr x25, .Ltlimit
     sub sp, sp, #384
     mov x9, sp
     mov x10, #24
@@ -376,8 +381,8 @@
     stp xzr, xzr, [x9], #16
     subs x10, x10, #1
     b.ne .Ltzero
-    mov x9, #67108864
-    str x9, [sp]
+    cbz x25, .Ltscoped
+    str x25, [sp]
     mov x9, #512
     str x9, [sp, #40]
     mov x9, #1
@@ -393,6 +398,12 @@
     add x1, sp, #336
     add x2, sp, #352
     adr x3, .Ltroot
+    b .Ltrun
+.Ltscoped:
+    mov x0, x22
+    add x1, x22, #320
+    adr x2, .Ltroot
+.Ltrun:
     IMPORT
     and w0, w0, #255
     b .Ltexit
@@ -404,9 +415,11 @@
     brk #0
 .Ltroot:
     ENTER_TASK
+    ldr x9, .Ltlimit
+    cbz x9, 1f
     ldr x10, [x1, #24]
     ldr x1, [x10]
-    mov x9, #0x400000
+1:  mov x9, #0x400000
     sub x9, x9, #4096
     ldr x0, [x9]
     str x2, [sp, #-16]!
@@ -420,6 +433,9 @@
 .Ltend:
     FINISH
     LEAVE_TASK
+
+.Ltpool: .quad 0
+.Ltlimit: .quad 0
 
 .section .text.task_stack_check
     mov x9, sp

@@ -112,17 +112,15 @@
     str x13, [x11], #8
     subs x10, x10, #8
     b.ne 1b
-    mov x11, x9
-2:  cmp x11, x12
-    b.hs .Lseed
-    ldr x13, [x11]
+    // Relocate only the pointer fields recorded by the grant encoder.
+    ldr x10, [x19], #8
+    cbz x10, .Lseed
+2:  ldr x11, [x19], #8
+    ldr x13, [x9, x11]
     add x13, x13, x9
-    str x13, [x11]
-    ldr x14, [x11, #8]
-    add x14, x14, #32               // 24-byte header + NUL + 7-byte pad
-    and x14, x14, #-8
-    add x11, x11, x14
-    b 2b
+    str x13, [x9, x11]
+    subs x10, x10, #1
+    b.ne 2b
 .Lseed:
     tbz x20, #1, .Lseal
     load_state x0

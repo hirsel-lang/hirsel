@@ -1,0 +1,194 @@
+struct Reply { value: u64, fault: u64 }
+
+@private_kernel
+fn scalar(v: u64) -> Reply noalloc { Reply(value: v, fault: 0) }
+
+@private_kernel
+fn failed(v: u64) -> bool noalloc { v >= 0xfffffffffffff001 }
+
+@private_kernel
+fn result(out: u64, a: u64, b: u64, detail: u64) -> Reply noalloc {
+    rt.store64(out, a)
+    rt.store64(out + 8, b)
+    rt.store64(out + 16, detail)
+    scalar(0)
+}
+
+@private_kernel
+fn error(out: u64, rc: u64) -> Reply noalloc { result(out, 1, 3, 0 - rc) }
+
+@private_kernel
+fn checked(fd: u64) -> u64 noalloc {
+    if failed(fd) || fd < 3 { refuse() }
+    fd
+}
+
+@private_kernel
+pub fn hirsel_core_exec_init(profiles: u64) -> Reply noalloc {
+    prepare()
+    let mut row = rt.load64(profiles)
+    let end = row + 56 * rt.load64(profiles + 8)
+    while row < end {
+        let dirs = rt.load64(row + 48)
+        let mut d = rt.load64(dirs)
+        let stop = d + 16 * rt.load64(dirs + 8)
+        while d < stop {
+            if !directory(rt.load64(d + 8)) { refuse() }
+            d = d + 16
+        }
+        row = row + 56
+    }
+    scalar(0)
+}
+
+@private_kernel
+pub fn hirsel_core_exec_bind(binding: u64) -> Reply noalloc {
+    let source = rt.load64(binding + 24)
+    let size = rt.load64(binding + 32)
+    let base = allocate(size)
+    if failed(base) { refuse() }
+    let count = rt.load64(source + 8)
+    let mut src = rt.load64(source)
+    let mut dst = base + 24
+    let end = dst + 56 * count
+    let mut dirs = end
+    rt.store64(base, dst)
+    rt.store64(base + 8, count)
+    while dst < end {
+        rt.copy(dst, src, 48)
+        rt.store64(dst + 8, checked(open_path(rt.load64(src + 8), false)))
+        rt.store64(dst + 48, dirs)
+        let names = rt.load64(src + 48)
+        let n = rt.load64(names + 8)
+        let mut d = rt.load64(names)
+        rt.store64(dirs, dirs + 24)
+        rt.store64(dirs + 8, n)
+        dirs = dirs + 24
+        let stop = d + 16 * n
+        while d < stop {
+            rt.store64(dirs, rt.load64(d))
+            rt.store64(dirs + 8, checked(open_path(rt.load64(d + 8), true)))
+            dirs = dirs + 16
+            d = d + 16
+        }
+        src = src + 56
+        dst = dst + 56
+    }
+    if dirs != base + size || !protect(base, size) { refuse() }
+    scalar(base)
+}
+
+@private_kernel
+pub fn hirsel_core_exec_policy(header: u64, path: u64) -> Reply noalloc {
+    let fd = open_path(path, false)
+    if failed(fd) { scalar(0) } else {
+        let ok = map_file(header, fd)
+        close_fd(fd)
+        scalar(ok)
+    }
+}
+
+@private_kernel
+pub fn hirsel_core_exec_image(header: u64, fd: u64) -> Reply noalloc {
+    scalar(map_file(header, fd))
+}
+
+@private_kernel
+pub fn hirsel_core_exec_unmap(header: u64) -> Reply noalloc {
+    unmap(rt.load64(header), rt.load64(header + 8))
+    scalar(0)
+}
+
+@private_kernel
+fn vector(p: u64, strings: u64) -> u64 noalloc {
+    let mut src = rt.load64(strings)
+    let end = src + 8 * rt.load64(strings + 8)
+    let mut dst = p
+    while src < end {
+        rt.store64(dst, rt.load64(rt.load64(src)))
+        dst = dst + 8
+        src = src + 8
+    }
+    rt.store64(dst, 0)
+    dst + 8
+}
+
+// The first three slots belong to the child, the other three to the caller.
+@private_kernel
+fn streams(input: u64, fds: u64) -> u64 noalloc {
+    let name = rt.stack_alloc(16, 8)
+    rt.store64(name, 0x6c756e2f7665642f)
+    rt.store64(name + 8, 108)
+    let pair = rt.stack_alloc(8, 8)
+    let mut i = 0
+    let mut rc = 0
+    while i < 3 && rc == 0 {
+        let slot = fds + 8 * i
+        if rt.load64(input + 32 + 8 * i) == 0 {
+            let fd = null_fd(name)
+            if failed(fd) { rc = fd } else { rt.store64(slot, fd) }
+        } else {
+            rc = make_pipe(pair)
+            if rc == 0 {
+                let read = rt.load32(pair)
+                let write = rt.load32(pair + 4)
+                rt.store64(slot, if i == 0 { read } else { write })
+                let owned = if i == 0 { write } else { read }
+                rt.store64(slot + 24, owned)
+                rc = nonblocking(owned)
+            }
+        }
+        i = i + 1
+    }
+    rc
+}
+
+@private_kernel
+pub fn hirsel_core_exec_spawn(input: u64, out: u64) -> Reply noalloc {
+    let args = rt.load64(input + 16)
+    let env = rt.load64(input + 24)
+    let size = 8 * (2 + rt.load64(args + 8) + rt.load64(env + 8))
+    let argv = allocate(size)
+    if failed(argv) { error(out, argv) } else {
+        let envp = vector(argv, args)
+        let end = vector(envp, env)
+        let fds = rt.stack_alloc(48, 8)
+        rt.zero(fds, 48)
+        let rc = streams(input, fds)
+        let child = if failed(rc) { rc } else {
+            start(rt.load64(input), rt.load64(input + 8), argv, envp, fds)
+        }
+        unmap(argv, size)
+        let mut i = 0
+        while i < 6 {
+            let fd = rt.load64(fds + 8 * i)
+            if fd != 0 {
+                if i < 3 || failed(child) { close_fd(fd) } else {
+                    rt.store64(out + 24 + 16 * (i - 3), 1)
+                    rt.store64(out + 32 + 16 * (i - 3), fd)
+                }
+            }
+            i = i + 1
+        }
+        if failed(child) { error(out, child) } else { result(out, 0, 0, child) }
+    }
+}
+
+@private_kernel
+pub fn hirsel_core_exec_signal(input: u64, out: u64) -> Reply noalloc {
+    let tag = rt.load64(input + 8)
+    let sig = if tag == 0 { 2 } else if tag == 1 { 15 } else { 9 }
+    let rc = signal_group(rt.load32(input), sig)
+    if rc == 0 || rc == 0 - 3 { scalar(0) } else { error(out, rc) }
+}
+
+@private_kernel
+pub fn hirsel_core_exec_drop(proc: u64) -> Reply noalloc {
+    let pid = proc & 0xffffffff
+    if pid > 1 {
+        let rc = signal_group(pid, 9)
+        reap(pid)
+        release_handle(proc >> 32)
+    }
+    scalar(0)
+}
