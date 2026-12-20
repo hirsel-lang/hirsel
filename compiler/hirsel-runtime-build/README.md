@@ -2,8 +2,10 @@
 
 `hirsel-runtime-build` compiles trusted runtime sources into an x86-64 ELF
 object or SysV archive by default (`--target=linux-x86_64`). Select
-`--target=linux-arm64` for AArch64 ELF or `--target=darwin-arm64` for a Mach-O
-object or BSD archive. Each archive contains one deterministic `runtime.o`.
+`--target=linux-arm64` for AArch64 ELF. For arm64 Mach-O objects and BSD
+archives, select `--target=darwin-arm64` for macOS, `--target=ios-arm64` for
+iOS devices or `--target=ios-sim-arm64` for iOS Simulator. All three target
+version 26.0. Each archive contains one deterministic `runtime.o`.
 The compiler and machine-code emitter are Hirsel. Only the ABI tests use a C
 compiler. There is no implicit allocator, entry point, task shell or unwinder.
 
