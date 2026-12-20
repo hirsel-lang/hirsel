@@ -14,6 +14,7 @@ extern void hirsel_core_hostfile_drop(Word, Word);
 extern Word hirsel_core_entry_grant(Word, uint8_t, Word);
 extern Outcome hirsel_core_host_op(Word, uint8_t, Word, Buffer *, uint8_t, Word);
 extern Outcome hirsel_core_secret_hmac_sha256(Word, Word, Buffer *, unsigned char *, Word);
+extern Outcome hirsel_core_secret_derive_hkdf_sha256(Word, Word, Buffer *, Buffer *, Word, Buffer *, Word);
 extern Outcome hirsel_core_secret_sign(Word, Word, Word, Word, Buffer *, Buffer *, Word);
 extern Outcome hirsel_core_secret_sign_tls_server_verify(Word, Word, Word, Word, Buffer *, Buffer *, Word);
 
@@ -26,7 +27,7 @@ static Word ok(Outcome r) {
 
 static Buffer text(char *s) { return (Buffer){s, strlen(s), 0}; }
 
-enum { SERVER, BEARER, MAC, SIGNER, SECRET_COUNT };
+enum { SERVER, BEARER, MAC, SIGNER, KDF, SECRET_COUNT };
 static Word handles[SECRET_COUNT];
 
 static void denied(Outcome r) {
@@ -45,7 +46,7 @@ static void check_bindings(Word ctx, Word cfg) {
     memset(untouched, 0xa5, sizeof untouched);
     memcpy(bytes, untouched, sizeof bytes);
     Buffer out = {bytes, 0, sizeof bytes}, hash = {digest, sizeof digest, 0};
-    Buffer data = text("Hi There"), empty = {0};
+    Buffer data = text("Hi There"), empty = {0}, mac = text("mac");
     Word rng = hirsel_core_entry_grant(cfg, 3, 0);
     assert(rng && !hirsel_core_entry_grant(cfg, 11, SECRET_COUNT));
     for (int i = 0; i < SECRET_COUNT; ++i) {
@@ -55,6 +56,7 @@ static void check_bindings(Word ctx, Word cfg) {
         Outcome raw = hirsel_core_host_op(ctx, 1, id, &out, 0, 0);
         assert(!raw.status && raw.error == 4 && !raw.value && !raw.written);
         if (i != MAC) denied(hirsel_core_secret_hmac_sha256(ctx, id, &data, bytes, 0));
+        if (i != KDF) denied(hirsel_core_secret_derive_hkdf_sha256(ctx, id, &empty, &empty, 32, &mac, 0));
         if (i != SIGNER) denied(hirsel_core_secret_sign(ctx, id, 0, rng, &empty, &out, 0));
         if (i != SERVER) denied(hirsel_core_secret_sign_tls_server_verify(ctx, id, 0, rng, &hash, &out, 0));
         assert(!out.len && !memcmp(bytes, untouched, sizeof bytes));
@@ -68,6 +70,12 @@ static void check_bindings(Word ctx, Word cfg) {
                   "5fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b");
     assert(ok(hirsel_core_secret_sign(ctx, handles[SIGNER], 0, rng, &empty, &out, 0)) == 64);
     assert(out.len == 64 && !memcmp(bytes, expected, 64));
+    // The same file bound as kdf can derive a MAC key but cannot sign.
+    Word child = ok(hirsel_core_secret_derive_hkdf_sha256(ctx, handles[KDF], &empty, &empty, 32, &mac, 0));
+    ok(hirsel_core_secret_hmac_sha256(ctx, child, &data, bytes, 0));
+    hex(expected, "fe5965b9bf0b0d2026cd5084a08f03a345b5c1d8734a5dddacde2c0efd2bbadd");
+    assert(!memcmp(bytes, expected, 32));
+    hirsel_core_secret_drop(ctx, child);
 }
 
 static void send_bearer(Word ctx, Word w) {
@@ -325,6 +333,8 @@ static void bad_bindings(Word *input, View *names, Binding *rows) {
         {saved.name, VIEW("file:"), saved.policy},
         {saved.name, VIEW("file:signer.key\0extra"), saved.policy},
         {saved.name, VIEW("file:missing.key"), saved.policy},
+        {saved.name, VIEW("env:ROOT"), VIEW("kdf")},
+        {saved.name, saved.source, VIEW("kdf mac")},
         {saved.name, saved.source, {NULL, 3}},
         {saved.name, saved.source, VIEW("")},
         {saved.name, saved.source, VIEW("tls_send")},
@@ -339,7 +349,7 @@ static void bad_bindings(Word *input, View *names, Binding *rows) {
 }
 
 int main(void) {
-    Word grants[] = {9,0, 11,0, 1,0, 11,0, 3,0, 11,0, 11,0}, rules[3][11] = {
+    Word grants[] = {9,0, 11,0, 1,0, 11,0, 3,0, 11,0, 11,0, 11,0}, rules[3][11] = {
         {0,0,0x7f000001,32 | (1UL<<16) | (65535UL<<32)},
         {1,0,0x7f000001,32 | (1UL<<16) | (65535UL<<32)},
         {2,0,0,(1UL<<16) | (65535UL<<32),(Word)"*.test",6,1}
@@ -348,12 +358,13 @@ int main(void) {
                            0xb7,0xd9,0xbd,0xde,0xa1,0x71,0x12,0x05,0x55,0x71,0xe7,0x14,0xf6,0xdc,0x7b,0x4e};
     memcpy((char *)rules[2]+49, pin, sizeof pin);
     View names[] = {VIEW("tasks"), VIEW("server"), VIEW("net"), VIEW("bearer"),
-                    VIEW("rng"), VIEW("mac"), VIEW("signer")};
+                    VIEW("rng"), VIEW("mac"), VIEW("signer"), VIEW("root")};
     Binding rows[] = {
         {VIEW("server"), VIEW("file:server/alpha-ed25519.p8"), VIEW("tls_serve")},
         {VIEW("bearer"), VIEW("file:bearer.key"), VIEW("tls_send(alpha.test)")},
         {VIEW("mac"), VIEW("file:mac.key"), VIEW("mac")},
-        {VIEW("signer"), VIEW("file:signer.key"), VIEW("sign(ed25519)")}
+        {VIEW("signer"), VIEW("file:signer.key"), VIEW("sign(ed25519)")},
+        {VIEW("root"), VIEW("file:signer.key"), VIEW("kdf")}
     };
     unsigned char mac[20], signer[48];
     memset(mac, 0x0b, sizeof mac);
