@@ -13,8 +13,8 @@
 
 ## Implementation-defined cases
 
-`generate.py` turns the upstream bytes into the tables used by the Hirsel law.
-It makes these choices for the `i_` inputs:
+The native vector tests read the upstream bytes directly. They make the
+following choices for the `i_` inputs.
 
 - Both negative exponents that underflow and all three integers outside the
   64-bit integer range parse. `json.hirsel` documents finite f64 admission
