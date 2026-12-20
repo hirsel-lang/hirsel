@@ -24,7 +24,7 @@ tiers() {
         done
         echo '])'
     } > target/tiers/exec.hcfg)
-    hirsel run tools/ci/tiers --grant Stdout --grant Stderr --grant "Exec=target/tiers/exec.hcfg gh,git" --dir . -- "$@"
+    hirsel run tools/ci/tiers --grant Stdout --grant Stderr --grant Tasks --grant "Exec=target/tiers/exec.hcfg gh,git" --dir . -- "$@"
 }
 
 tiers tested "$GITHUB_REPOSITORY" "$(git rev-parse HEAD)"

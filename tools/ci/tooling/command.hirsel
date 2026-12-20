@@ -1,0 +1,159 @@
+pub type Command {
+    program: String,
+    args: List[String],
+    env: List[(String, String)],
+    dir: String,
+    path: String,
+}
+
+pub type Limits {
+    stdout: u64,
+    stderr: u64,
+}
+
+pub fn new(program: String, dir: String, args: List[String]) -> Command {
+    Command(program: clone(program), dir: clone(dir), path: "", args: clone(args), env: [])
+}
+
+pub fn launch(cmd: Command) -> Launch {
+    let mut args: List[Bytes] = []
+    for arg in cmd.args {
+        list.push(mut args, clone(string.as_bytes(arg)))
+    }
+    let mut env: List[(String, Bytes)] = []
+    for (key, value) in cmd.env {
+        list.push(mut env, (clone(key), clone(string.as_bytes(value))))
+    }
+    Launch(
+        program: clone(cmd.program),
+        args: take args,
+        env: take env,
+        dir: clone(cmd.dir),
+        path: clone(cmd.path),
+        io: Streams(stdin: Discard, stdout: Piped, stderr: Piped),
+    )
+}
+
+type Reader: send {
+    pipe: ReadHalf,
+    limit: u64,
+    until: Until,
+}
+
+// A full prefix still needs an EOF probe, even at a zero limit. Drain any
+// excess so that a writer cannot block while finishing the other stream.
+fn drain(take work: Reader) -> Result[std.exec.Capture, NetError] waits {
+    let Reader(pipe: take half, limit, until) = take work
+    let mut pipe = take half
+    let mut data: Bytes = list.with_capacity(limit)
+    let mut buf: Bytes = list.with_capacity(8192)
+    let mut clipped = false
+    while true {
+        let n = host.recv_bounded(mut pipe, mut buf, 8192, until)?
+        if n == 0 {
+            break
+        }
+        let retained = order.min(n, limit - list.len(data))
+        list.append(mut data, list.slice(buf, 0, retained))
+        if retained < n {
+            clipped = true
+        }
+        list.clear(mut buf)
+    }
+    Ok(std.exec.Capture(data: take data, truncated: clipped))
+}
+
+/// Capture a command whose writers close both streams on completion. The native
+/// scheduler yields on pipe I/O but can block in wait, so join the reader first.
+/// Limits retain a prefix and report truncation.
+/// Deadlines are absolute and apply to both reads and the wait.
+pub fn capture(
+    tasks: Tasks,
+    programs: Exec,
+    cmd: Command,
+    limits: Limits,
+    until: Until,
+) -> Result[std.exec.Output, std.exec.OutputError] waits {
+    let spawned = exec.spawn(programs, launch(cmd)) ?=> |e| Process(e)
+    let Spawned(take child, _, Some(take out), Some(take err)) = take spawned else {
+        return Error(Process(Denied))
+    }
+    let mut proc = take child
+    let budget = int.saturating_add(limits.stderr, 16384)
+    let reader = task.spawn(
+        tasks,
+        bytes budget,
+        Reader(pipe: take err, limit: limits.stderr, until: until),
+        drain,
+    )
+    let stdout = drain(Reader(pipe: take out, limit: limits.stdout, until: until)) ?=> |e| Stdout(e)
+    let stderr = match task.join(take reader) {
+        Ok(Ok(take data)) => take data,
+        Ok(Error(e)) => return Error(Stderr(e)),
+        Error(take e) => return Error(Worker(take e)),
+    }
+    let status = exec.wait(mut proc, until) ?=> |e| Process(e)
+    Ok(std.exec.Output(termination: status, stdout: take stdout, stderr: take stderr))
+}
+
+pub type Text {
+    code: u64,
+    out: String,
+    err: String,
+}
+
+pub fn status(t: Termination) -> u64 {
+    match t {
+        Exited(n) => int.widen(n),
+        Signalled(n) => 256u64 + int.widen(n),
+    }
+}
+
+pub fn complete(program: String, output: std.exec.Output) -> Result[(), String] {
+    if output.stdout.truncated {
+        return Error("\(program): truncated stdout")
+    }
+    if output.stderr.truncated {
+        return Error("\(program): truncated stderr")
+    }
+    Ok(())
+}
+
+pub fn text(program: String, take output: std.exec.Output) -> Result[Text, String] {
+    complete(program, output)?
+    let std.exec.Output(termination: t, stdout: take out, stderr: take err) = take output
+    let std.exec.Capture(data: take data, ..) = take out
+    let s = string.from_utf8(take data) ?=> |_| "\(program): invalid UTF-8 on stdout"
+    Ok(Text(code: status(t), out: take s, err: string.lossy_utf8(err.data)))
+}
+
+fn describe(program: String, e: std.exec.OutputError) -> String {
+    match e {
+        Process(Denied) => "\(program): launch denied",
+        Process(TimedOut) | Stdout(TimedOut) | Stderr(TimedOut) => "\(program): timed out",
+        Process(Other(n)) => "\(program): process error \(n)",
+        Process(_) => "\(program): aborted",
+        Stdout(_) => "\(program): cannot read stdout",
+        Stderr(_) => "\(program): cannot read stderr",
+        Worker(_) => "\(program): reader task failed",
+    }
+}
+
+pub fn run(
+    tasks: Tasks,
+    programs: Exec,
+    cmd: Command,
+    limits: Limits,
+    until: Until,
+) -> Result[Text, String] waits {
+    let result = capture(tasks, programs, cmd, limits, until) ?=> |e| describe(cmd.program, e)
+    text(cmd.program, take result)
+}
+
+pub fn success(program: String, take reply: Text) -> Result[String, String] {
+    if reply.code != 0 {
+        return Error("\(program) exited \(reply.code): \(string.trim(reply.err))")
+    }
+    let Text(out: take out, ..) = take reply
+    Ok(take out)
+}
