@@ -1,0 +1,341 @@
+fn rows_required() -> List[String] {
+    ["focused", "safety", "integration", "migrations", "performance", "independent"]
+}
+
+const HOSTS: String =
+    "\"hosts_done\":{\"x86\":{\"finished_at\":1700000025},\"arm\":{\"finished_at\":1700000030}}"
+
+fn verdict(version: String, id: String, omit: String) -> String {
+    let config = if string.contains(version, "-") {
+        "linux"
+    } else {
+        "linux-pgo"
+    }
+    let identity = "\"commit\":\"\(id)\",\"configuration\":\"\(config)\",\"scope\":\"fixture compiler and SDK\""
+    let mut rows: List[String] = []
+    for key in rows_required() {
+        if key == omit {
+            continue
+        }
+        let result = if key == "migrations" {
+            "\"result\":\"unaffected\",\"reason\":\"SDK ABI and package format unchanged\""
+        } else {
+            "\"result\":\"passed\",\"expected\":3,\"executed\":3"
+        }
+        let hash = std.sha256.hex(string.as_bytes(key))
+        list.push(
+            mut rows, "\"\(key)\":{\(identity),\(result),\"finished_at\":1700000000,\"expires_at\":4000000000,\"evidence_sha256\":\"\(hash)\"}",
+        )
+    }
+    let mut body = "{\(identity),\"tag\":\"\(version)\",\"owner\":\"Verification\",\"result\":\"approved\",\"holds\":\"cleared\",\"decided_at\":1700000010,\"expires_at\":4000000000,\"rows\":{"
+    std.string.join(mut body, rows, ",")
+    string.push(mut body, "}}")
+    take body
+}
+
+fn record(g: Gate, version: String, id: String) -> Result[(), String] waits {
+    put(g, "decision.json", verdict(version, id, ""))?
+    cut(g, ["record-decision", clone(version), "--commit", clone(id)], "")?
+    expect(
+        g, "\(STATE)/\(version)/ready.json",
+        "/verification/rows/migrations/result",
+        "unaffected",
+    )
+}
+
+fn missing(
+    g: Gate,
+    version: String,
+    id: String,
+    command: List[String],
+) -> Result[(), String] waits {
+    let path = "\(STATE)/\(version)/ready.json"
+    let saved = text(g, path)?
+    let Some(prefix) = std.string.strip_suffix(std.string.trim_ascii(saved), "}") else {
+        return Error("invalid ready")
+    }
+    for key in rows_required() {
+        let proof = verdict(version, id, key)
+        put(g, path, "\(prefix),\"verification\":\(proof)}")?
+        cut(g, command, "all six")?
+        absent(g, "\(STATE)/\(version)/record.json")?
+    }
+    put(g, path, saved)
+}
+
+fn promote(g: Gate, version: String, why: String) -> Result[(), String] waits {
+    cut(g, ["promote", clone(version), "--key", "key"], why)
+}
+
+fn approval(g: Gate) -> Result[(), String] waits {
+    let id = setup(g)?
+    let version = tag(id)
+    let base = "\(STATE)/\(version)"
+    services(g, HOSTS)?
+    prepare(g, id, "")?
+    cut(g, ["probe", clone(version)], "")?
+    let ready = text(g, "\(base)/ready.json")?
+    check(!string.contains(ready, "verification"), "probe issued an approval")?
+    let canary: List[String] = ["canary", "--commit", clone(id), "--key", "key"]
+    cut(g, canary, "missing Verification")?
+    missing(
+        g,
+        version,
+        id,
+        ["promote", clone(version), "--key", "key", "--bootstrap-format-cutover"],
+    )?
+    check(text(g, "calls")? == "build \(id)\ngate\nmeasure False\n", "published before clearance")?
+    record(g, version, id)?
+    cut(g, canary, "")?
+    let calls = text(g, "calls")?
+    check(
+        occurrences(calls, "build ") == 1
+            && occurrences(calls, "catalog publish ") == 1
+            && occurrences(calls, "measure True") == 1
+            && !string.contains(calls, "dispatch "), "wrong promotion \(calls)",
+    )?
+    promote(g, version, "")?
+    check(text(g, "calls")? == calls, "duplicate promotion")?
+    record(g, "v1.2.3", id)?
+    let _ = control(g, ["stable", "v1.2.3", clone(id)])?
+    let _ = service(
+        g,
+        "controller",
+        ["stable", "v1.2.3", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"],
+        "wrong candidate",
+    )?
+    Ok(())
+}
+
+fn occurrences(body: String, word: String) -> u64 {
+    let mut offset = 0u64
+    let mut total = 0u64
+    while let Some(i) = std.string.find(body, offset, word) {
+        total += 1
+        offset = i + string.byte_len(word)
+    }
+    total
+}
+
+fn retry(g: Gate) -> Result[(), String] waits {
+    let id = setup(g)?
+    let version = tag(id)
+    let base = "\(STATE)/\(version)"
+    prepare(g, id, "")?
+    record(g, version, id)?
+    let sums = text(g, "\(base)/release/SHA256SUMS")?
+    put(g, "\(base)/release/SHA256SUMS", "changed")?
+    promote(g, version, "inventory changed")?
+    absent(g, "\(base)/record.json")?
+    check(text(g, "calls")? == "build \(id)\ngate\n", "signed changed inventory")?
+    put(g, "\(base)/release/SHA256SUMS", sums)?
+    services(g, "\"interrupt_install\":true")?
+    promote(g, version, "interrupted install")?
+    services(g, "\"now\":1700000024,\(HOSTS)")?
+    let _ = control(g, ["parallel", clone(version)])?
+    let calls = text(g, "calls")?
+    check(
+        occurrences(calls, "catalog publish ") == 1
+            && occurrences(calls, "measure True") == 2, "incorrect resume \(calls)",
+    )?
+    let path = "\(base)/promotion.json"
+    expect(g, path, "/received_at", "1700000020")?
+    expect(g, path, "/request_to_install_seconds", "10")?
+    let next = commit(g, "change", "new head")?
+    prepare(g, next, "")?
+    record(g, tag(next), next)?
+    let _ = control(g, ["locked", tag(next)])?
+    expect(g, "\(STATE)/\(tag(next))/promotion.json", "/request_to_install_seconds", "6")
+}
+
+fn pre(g: Gate) -> Result[String, String] waits {
+    let id = setup(g)?
+    let _ = git(g, ["branch", "release/0.4.5", clone(id)])?
+    Ok(take id)
+}
+
+fn prerelease(g: Gate) -> Result[(), String] waits {
+    let id = pre(g)?
+    let _ = commit(g, "later", "after the release branch")?
+    let cmd: List[String] = ["pre", clone(PRE), "--commit", clone(id)]
+    put(g, "reject-gate", "")?
+    cut(g, cmd, "non-zero exit status")?
+    check(git(g, ["tag", "--list", clone(PRE)])? == "", "tagged failed gate")?
+    host.remove(g.work, "reject-gate") ?=> |_| "cannot open gate"
+    services(g, "\"hosts\":[{\"host\":\"x86_64-unknown-linux-gnu\",\"sha256\":\"archive\"}]")?
+    cut(g, cmd, "missing Verification")?
+    expect(g, "\(STATE)/\(PRE)/ready.json", "/gates/release_gates", "passed")?
+    missing(g, PRE, id, cmd)?
+    check(git(g, ["tag", "--list", clone(PRE)])? == "", "tagged without approval")?
+    record(g, PRE, id)?
+    services(g, "\"daemon\":true")?
+    cut(g, cmd, "")?
+    services(g, "")?
+    check(git(g, ["rev-parse", "\(PRE)^{}"])? == id, "tag points elsewhere")?
+    let before = text(g, "calls")?
+    check(
+        before
+            == "build \(id)\ngate\nbuild \(id)\ngate\ndispatch release.yml \(PRE) --push-tag\n", "gate order: \(before)",
+    )?
+    cut(g, ["stage-assets", clone(PRE)], "stranger refused")?
+    promote(g, PRE, "stranger refused")?
+    let failed = text(g, "calls")?
+    check(
+        occurrences(failed, "stranger-cold-start \(PRE) --candidate \(STATE)/\(PRE)/candidate") == 2
+            && !string.contains(failed, "gh api")
+            && !string.contains(failed, "catalog ")
+            && !string.contains(failed, "measure "),
+        "failed stranger reached publication",
+    )?
+    let published = metadata(g, false, true)?
+    services(g, "\(HOSTS),\"github\":[[[\(published)]]]")?
+    cut(g, ["promote", clone(PRE), "--key", "key", "--bootstrap-format-cutover"], "")?
+    let calls = text(g, "calls")?
+    check(
+        occurrences(calls, "stranger-cold-start") == 2
+            && occurrences(calls, "gh api") == 1
+            && string.contains(calls, "catalog stage \(PRE)")
+            && string.contains(calls, "catalog promote \(PRE)")
+            && string.ends_with(
+                calls,
+                "dispatch refresh.yml main -R hirsel-lang/homebrew-tap\nmeasure True\n",
+            ), "wrong cutover effects: \(calls)",
+    )?
+    expect(
+        g, "\(STATE)/\(PRE)/promotion.json",
+        "/stranger_gate",
+        "deferred: --bootstrap-format-cutover",
+    )?
+    promote(g, PRE, "")?
+    check(text(g, "calls")? == calls, "duplicate tap dispatch")
+}
+
+fn staged(g: Gate) -> Result[String, String] waits {
+    let id = pre(g)?
+    cut(g, ["pre", clone(PRE), "--commit", clone(id)], "missing Verification")?
+    let _ = git(g, ["tag", "-a", clone(PRE), "-m", clone(PRE)])?
+    Ok(take id)
+}
+
+fn darwin(g: Gate) -> Result[(), String] waits {
+    let id = staged(g)?
+    let _ = service(g, "controller", ["darwin", clone(PRE)], "exact qualified Darwin")?
+    let name = "hirsel-\(PRE)-aarch64-apple-darwin.tar.gz"
+    let hash = std.sha256.hex(b"Darwin archive")
+    let sums = "\(hash)  \(name)\n"
+    put(g, "mac/\(name)", "Darwin archive")?
+    put(g, "mac/SHA256SUMS-macos", sums)?
+    let digest = std.sha256.hex(string.as_bytes(sums))
+    put(
+        g,
+        "receipt.json", "{\"tag\":\"\(PRE)\",\"commit\":\"\(id)\",\"run\":8,\"sums_sha256\":\"\(digest)\",\"hosts\":[{\"host\":\"aarch64-apple-darwin\",\"name\":\"\(name)\",\"sha256\":\"\(hash)\",\"assets\":[]}]}",
+    )?
+    cut(g, ["stage-darwin", clone(PRE), "8"], "")?
+    let calls = text(g, "calls")?
+    cut(g, ["stage-darwin", clone(PRE), "8"], "")?
+    cut(g, ["stage-darwin", clone(PRE), "9"], "another workflow run")?
+    check(text(g, "calls")? == calls, "replaced Darwin receipt")?
+    let payload = control(g, ["darwin", clone(PRE)])?
+    let linux = text(g, "\(STATE)/\(PRE)/release/SHA256SUMS")?
+    let all = "\(linux)\(sums)"
+    check(
+        field(payload, "/sums_sha256")? == std.sha256.hex(string.as_bytes(all))
+            && field(payload, "/hosts/0/sha256")? == hash,
+        "incorrect combined payload",
+    )
+}
+
+fn metadata(g: Gate, is_draft: bool, complete: bool) -> Result[String, String] waits {
+    let base = "\(STATE)/\(PRE)/release"
+    let digest = std.sha256.hex(read(g, "\(base)/SHA256SUMS")?)
+    let mut assets: List[String] = []
+    for name in ["kit.tar.gz", "SHA256SUMS"] {
+        if !complete && name == "SHA256SUMS" {
+            continue
+        }
+        let data = read(g, "\(base)/\(name)")?
+        list.push(
+            mut assets, "{\"name\":\"\(name)\",\"state\":\"uploaded\",\"size\":\(list.len(data)),\"digest\":\"sha256:\(std.sha256.hex(data))\"}",
+        )
+    }
+    let mut body = "{\"id\":19,\"tag_name\":\"\(PRE)\",\"draft\":\(is_draft),\"prerelease\":true,\"published_at\":\"2026-12-04T10:00:00Z\",\"html_url\":\"fixture\",\"body\":\"Release notes\\n\\n<!-- hirsel-candidate-sha256 \(digest) -->\\n\",\"assets\":["
+    std.string.join(mut body, assets, ",")
+    string.push(mut body, "]}")
+    Ok(take body)
+}
+
+fn draft(g: Gate, resume: bool) -> Result[(), String] waits {
+    let id = staged(g)?
+    let base = "\(STATE)/\(PRE)"
+    let endpoint = "repos/hirsel-lang/hirsel/releases"
+    let upload = "gh api --method POST https://uploads.github.com/\(endpoint)/19/assets"
+    let partial = metadata(g, true, false)?
+    let full = metadata(g, true, true)?
+    if !resume {
+        let Some((header, _)) = std.string.split_once(partial, "\"assets\":[") else {
+            return Error("missing assets")
+        }
+        services(g, "\"github\":[[[]],\(header)\"assets\":[]},\(full)]")?
+        let reply = control(g, ["stage", clone(PRE)])?
+        check(field(reply, "/0/draft")? == "true", "draft not created")?
+        for name in ["SHA256SUMS", "kit.tar.gz"] {
+            let data = read(g, "\(base)/release/\(name)")?
+            check(
+                field(reply, "/1/\(name)/0")? == "\(list.len(data))"
+                    && field(reply, "/1/\(name)/1")?
+                        == std.sha256.hex(data), "wrong staged inventory for \(name)",
+            )?
+        }
+        let calls = text(g, "calls")?
+        check(
+            occurrences(calls, "gh api --paginate --slurp \(endpoint)") == 1
+                && string.contains(
+                    calls, "--method POST \(endpoint) -f tag_name=\(PRE) -f target_commitish=\(id) -F draft=true -F prerelease=true -f make_latest=false -F body=@\(base)/github-notes.md",
+                )
+                && occurrences(calls, upload) == 2, "unexpected draft requests: \(calls)",
+        )?
+        for name in ["SHA256SUMS", "kit.tar.gz"] {
+            check(
+                string.contains(
+                    calls, "name=\(name) --input \(base)/release/\(name)",
+                ), "missing upload \(name)",
+            )?
+        }
+        let digest = std.sha256.hex(read(g, "\(base)/release/SHA256SUMS")?)
+        return check(
+            text(g, "\(base)/github-notes.md")?
+                == "Release notes\n\n<!-- hirsel-candidate-sha256 \(digest) -->\n",
+            "notes mismatch",
+        )
+    }
+    services(g, "\"disconnect\":true,\"github\":[[[\(partial)]]]")?
+    let _ = service(g, "controller", ["stage", clone(PRE)], "connection lost")?
+    services(g, "\"github\":[[[\(full)]]]")?
+    let _ = control(g, ["stage", clone(PRE)])?
+    host.remove(g.work, "\(base)/ready.json") ?=> |_| "cannot remove proof"
+    let _ = service(g, "controller", ["publish", clone(PRE)], "missing release evidence")?
+    let proof = verdict(PRE, id, "")
+    put(g, "\(base)/ready.json", "{\"verification\":\(proof)}")?
+    let _ = run(g, "chmod", ["660", "\(base)/ready.json"], 0)?
+    let _ = service(g, "controller", ["publish", clone(PRE)], "release evidence must be private")?
+    let _ = run(g, "chmod", ["600", "\(base)/ready.json"], 0)?
+    let released = metadata(g, false, true)?
+    services(g, "\"github\":[[[\(full)]],\(released)]")?
+    let stamp = control(g, ["publish", clone(PRE)])?
+    check(stamp == "1796378400", "incorrect publication instant \(stamp)")?
+    services(g, "\"github\":[[[\(released)]]]")?
+    check(control(g, ["publish", clone(PRE)])? == stamp, "publication time changed")?
+    put(g, "\(base)/release/kit.tar.gz", "changed")?
+    let _ = service(g, "controller", ["publish", clone(PRE)], "changed release asset")?
+    let calls = text(g, "calls")?
+    check(
+        occurrences(calls, upload) == 1
+            && occurrences(
+                calls, "gh api --method PATCH \(endpoint)/19 -F draft=false -f make_latest=false",
+            )
+                == 1
+            && string.contains(
+                calls, "name=SHA256SUMS --input \(base)/release/SHA256SUMS",
+            ), "publication repeated: \(calls)",
+    )
+}

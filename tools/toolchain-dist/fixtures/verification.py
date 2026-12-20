@@ -1,4 +1,4 @@
-"""Synthetic owner decisions for local release tests."""
+"""Run the Hirsel release cases against the Python controller with local services."""
 import hashlib
 import time
 
@@ -12,3 +12,245 @@ def decision(tag, commit):
             for name in ("focused", "safety", "integration", "migrations", "performance", "independent")}
     return dict(identity, tag=tag, owner="Verification", result="approved", holds="cleared",
                 decided_at=now, expires_at=now + 300, rows=rows)
+
+
+def run_driver():
+    import os
+    import shutil
+    import tempfile
+
+    compiler = os.environ.get('HIRSEL_BIN') or os.environ['HIRSEL']
+    with tempfile.TemporaryDirectory() as raw:
+        scratch = Path(raw).resolve()
+        work = scratch / 'work'
+        work.mkdir()
+        shutil.copytree(DIST / 'ready', scratch / 'ready')
+        profiles = []
+        env = dict(PATH='/usr/bin:/bin', HOME=str(work), TMPDIR=str(work), GIT_CONFIG_NOSYSTEM='1')
+        for role in ('AUTHOR', 'COMMITTER'):
+            env[f'GIT_{role}_NAME'] = 'Fixture'
+            env[f'GIT_{role}_EMAIL'] = 'fixture@example.invalid'
+        bindings = ','.join(f'("{k}",Fixed({json.dumps(v)}))' for k, v in env.items())
+        commands = {
+            'fixture': f'[[Lit("-I"),Lit("-B"),Lit({json.dumps(str(SCRIPT))}),Rest]]',
+            'git': '[[Lit("-C"),Lit("origin"),Rest]]',
+            'tar': '[[Lit("-xzf"),Lit("three"),Lit("-C"),Lit("unsealed")]]',
+            'chmod': '[[Lit("755"),Any],[Lit("660"),Any],[Lit("600"),Any]]',
+            'ln': '[[Lit("-s"),Lit("ld.lld"),Lit("prefix/bin/ld")]]',
+        }
+        for name, arguments in commands.items():
+            tool = sys.executable if name == 'fixture' else shutil.which(name)
+            path = Path(tool).resolve(strict=True)
+            with path.open('rb') as stream:
+                digest = hashlib.file_digest(stream, 'sha256').hexdigest()
+            profiles.append(f'("{name}",Profile(image:{json.dumps(str(path))},sha256:"{digest}",'
+                            f'argv0:{json.dumps(str(path))},args:{arguments},env:[{bindings}],'
+                            f'dirs:[("work",{json.dumps(str(work))})]))')
+        (scratch / 'exec.hcfg').write_text('exec_v1.Policy(profiles:[' + ','.join(profiles) + '])\n')
+        grant = 'exec.hcfg ' + ','.join(commands)
+        subprocess.run([compiler, 'build', 'ready', '--frozen', '--grant', 'Tasks', '--grant', 'Stderr',
+                        '--grant', 'Stdout', '--grant', 'Exec=' + grant, '--dir', work, '-o', 'check'],
+                       cwd=scratch, check=True)
+        return subprocess.call([scratch / 'check', '--hirsel-exec=' + grant, SCRIPT, *sys.argv[2:]], cwd=scratch)
+
+
+def controller(op, args):
+    """Expose the release controller with all external services confined to the fixture."""
+    import os
+    import io
+    import shutil
+    from concurrent.futures import ThreadPoolExecutor
+    import release_prepare as preparation
+    import release_publish as publisher
+    import release_queue as queue
+    from release_failure import remember
+    from release_record import sha
+
+    root = Path.cwd()
+    repo = root / 'origin'
+    state = root / 'state'
+    os.environ.update(HIRSEL_RELEASE_STATE=str(state), HIRSEL_RELEASE_TMPDIR=str(root))
+    q = queue.Queue(state, repo)
+    cut = runpy.run_path(str(DIST / 'cut'))
+    cut['main'].__globals__['ROOT'] = repo
+    settings = queue.read_json(root / 'services.json') or {}
+    queue.QUALIFICATION = q.git('rev-list', '--max-parents=0', 'HEAD')
+    time.time = lambda: settings.get('now', 1700000020)
+    publisher.rolling_channels = lambda *_: settings.get('channels', {'pre': 'v0.4.4-pre'})
+
+    def log(*words):
+        with open('calls', 'a') as calls:
+            print(*(str(w).replace(str(root) + '/', '') for w in words), file=calls)
+
+    def build(q, directory, request, **kwargs):
+        log('build', request['commit'])
+        fault = settings.get('build')
+        if fault == 'interrupt':
+            raise KeyboardInterrupt
+        if fault == 'failure':
+            remember(directory / 'failure-gates.json', repo, request['commit'], 'build',
+                     'stale call', ['compiler/front.hirsel'])
+            raise ValueError('stale call')
+        checkout = preparation.checkout_at(q, 'checkout-x86-64', request['commit'])
+        gates = preparation.gates(directory, request, checkout)
+        release = directory / 'release'
+        release.mkdir()
+        asset = release / 'kit.tar.gz'
+        asset.write_bytes(b'fixture')
+        sums = release / 'SHA256SUMS'
+        sums.write_text(f'{sha(asset)}  {asset.name}\n')
+        candidate = dict(tag=request['tag'], commit=request['commit'], sums_sha256=sha(sums),
+                         hosts=settings.get('hosts', []), published_at=1)
+        candidate['class'] = request['kind']
+        (directory / 'candidate').mkdir()
+        queue.write_json(directory / 'candidate/candidate.json', candidate)
+        return dict(candidate=candidate, gates=gates)
+
+    def measure(*args, public):
+        log('measure', public)
+        if settings.get('interrupt_install'):
+            raise ValueError('interrupted install')
+        return settings['hosts_done']
+
+    def invoke(command, *args, **kwargs):
+        tool = Path(command).name
+        log(tool, *args)
+        if tool == 'stranger-cold-start':
+            raise ValueError('stranger refused')
+        if tool == 'sign-release' and args[0] == 'prepare-macos':
+            shutil.copytree('mac', args[-1])
+            return subprocess.CompletedProcess(args, 0, Path('receipt.json').read_text())
+        if tool == 'sign-release' and args[0] == 'canary':
+            args[-1].write_bytes(b'envelope')
+        elif args[0] == 'sign-record':
+            kwargs['stdout'].write(b'envelope')
+        elif args[0] == 'inspect-record':
+            record = queue.read_json(args[-1].parent / 'candidate/candidate.json')
+            return subprocess.CompletedProcess(args, 0, json.dumps(dict(record=record)))
+        elif tool == 'gh':
+            if '--input' in args:
+                if settings.get('disconnect'):
+                    raise ValueError('connection lost')
+                return
+            return subprocess.CompletedProcess(args, 0, json.dumps(settings['github'].pop(0)))
+        else:
+            raise ValueError(f'unexpected release service {tool} {args}')
+
+    preparation.build_candidate = build
+    publisher.measure_hosts = measure
+    publisher.invoke = invoke
+    publisher.catalog = lambda directory, *words: log('catalog', *words)
+    if op == 'cut':
+        sys.argv = ['cut', '--state-dir', str(state), *args]
+        if args[0] == 'record-decision':
+            sys.stdin = io.StringIO(Path('decision.json').read_text())
+        if settings.get('daemon'):
+            import fcntl
+            os.mkfifo('hold')
+            with os.fdopen(os.open('hold', os.O_RDWR), 'wb'), (state / 'build.lock').open('a') as lock:
+                cut['main']()
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return
+        return cut['main']()
+    if op == 'stable':
+        proof = queue.read_json(q.candidates / args[0] / 'ready.json')['verification']
+        subprocess.run([sys.executable, '-B', DIST / 'release_decision.py'], check=True,
+                       env=dict(os.environ, GITHUB_REF_NAME=args[0], GITHUB_SHA=args[1],
+                                RELEASE_DECISION=json.dumps(proof)))
+        return
+    if op == 'tag':
+        return q.rolling_tag(args[0], time.time(), queue.channel_floor(json.loads(args[1])))
+    if op == 'ready':
+        return q.ready_canary(args[0], time.time(), *args[1:])[1]['commit']
+    directory, request = q.get(args[0])
+    if op == 'parallel':
+        with ThreadPoolExecutor(2) as pool:
+            jobs = [pool.submit(cut['promote'], q, directory, request, root / 'key', time.time()) for _ in range(2)]
+            for job in jobs:
+                job.result()
+        return
+    if op == 'locked':
+        with ThreadPoolExecutor(1) as pool, q.lock('build'):
+            pool.submit(cut['promote'], q, directory, request, root / 'key', time.time(),
+                        prepare_missing=True).result(timeout=5)
+        return
+    ready = dict(candidate=queue.read_json(directory / 'candidate/candidate.json'))
+    if op == 'darwin':
+        cut['require_darwin'](directory, request, ready)
+        return publisher.prerelease_payload(directory, ready)
+    if op == 'stage':
+        return publisher.github_stage(q, directory, request, ready)
+    if op == 'publish':
+        return publisher.github_publish(q, directory, request, ready)
+    raise ValueError(op)
+
+
+def archive(op, args):
+    import gzip
+    import tarfile
+    import archive_members as members
+    import linux_cut
+    pack = runpy.run_path(str(DIST / 'pack-release'))
+    prefix = Path('prefix')
+    if op == 'digest':
+        return hashlib.sha256(Path(args[0]).read_bytes()).hexdigest()
+    if op == 'mode':
+        return Path(args[0]).stat().st_mode & 0o777
+    if op == 'qualify':
+        root = Path.cwd()
+        linux_cut.qualify(DIST.parents[1], linux_cut.TARGETS, args[0], args[1], root, root / 'release',
+                          rolling=True, asset_digests={args[2]: args[3]})
+    elif op == 'chunks':
+        with open(args[0], 'rb') as stream:
+            return hashlib.sha256(b''.join(members.final_chunks(stream))).hexdigest()
+    elif op == 'compare':
+        return runpy.run_path(str(DIST / 'check-repro'))['compare_release'](Path(args[0]), prefix, Path(args[1]))
+    elif op == 'contents':
+        with tarfile.open(args[0], 'r|gz') as stream:
+            return [[m.name, hashlib.sha256(stream.extractfile(m).read()).hexdigest() if m.isfile()
+                     else m.linkname, m.mode] for m in stream]
+    elif op == 'pack':
+        return members.pack(prefix, Path(args[0]), Path('cache') if len(args) > 1 else None, 'x86')
+    elif op == 'limit':
+        return pack['MAX_HOST_ARCHIVE_BYTES']
+    elif op == 'size':
+        return pack['verify_archive_size'](Path(args[0]), args[1], limit=int(args[2]))
+    elif op == 'asset':
+        name, kind, target, cache, limit, *expanded = args
+        if expanded:
+            members.MAX_HOST_EXPANDED_BYTES = int(expanded[0])
+        pack['pack_asset'](prefix, Path(name), pack[kind], target, archive_cache=Path('cache') if cache else None,
+                           limit=int(limit))
+        return len(gzip.decompress(Path(name).read_bytes()))
+    elif op == 'docs':
+        pack['verify_docs_sidecar'](prefix, json.loads(args[0]), args[1], require_signed=True,
+                                    verifier=Path(args[2]) if len(args) > 2 else None)
+    else:
+        raise ValueError(op)
+
+
+if __name__ == '__main__':
+    import json
+    from pathlib import Path
+    import runpy
+    import subprocess
+    import sys
+
+    SCRIPT = Path(__file__).resolve()
+    DIST = SCRIPT.parents[1]
+    if len(sys.argv) == 1 or sys.argv[1] == '--case':
+        if len(sys.argv) > 1 and (len(sys.argv) != 3 or not sys.argv[2]):
+            sys.exit('usage: verification.py [--case NAME[,NAME...]]')
+        sys.exit(run_driver())
+    sys.path.insert(0, str(DIST))
+    try:
+        group, op, *args = sys.argv[1:]
+        from contextlib import redirect_stdout
+        with redirect_stdout(sys.stderr):
+            result = {'archive': archive, 'controller': controller}[group](op, args)
+        if result is not None:
+            print(json.dumps(result, separators=(',', ':')))
+    except KeyboardInterrupt:
+        sys.exit(130)
+    except (ValueError, subprocess.CalledProcessError) as error:
+        sys.exit(str(error))

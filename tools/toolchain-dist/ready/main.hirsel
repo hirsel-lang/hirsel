@@ -1,0 +1,248 @@
+type Gate {
+    tasks: Tasks,
+    cli: Exec,
+    script: String,
+    path: String,
+    work: Dir,
+    out: Stdout
+}
+
+fn check(ok: bool, why: String) -> Result[(), String] {
+    if !ok {
+        return Error(clone(why))
+    }
+    Ok(())
+}
+
+fn write(g: Gate, path: String, data: Bytes) -> Result[(), String] waits {
+    if let Some(parent) = std.path.parent(path) {
+        let _ = std.dir.create_dir_all(g.work, parent) ?=> |_| "cannot create \(parent)"
+    }
+    std.file.write(g.work, path, data) ?=> |_| "cannot write \(path)"
+    Ok(())
+}
+
+fn put(g: Gate, path: String, body: String) -> Result[(), String] waits {
+    write(g, path, string.as_bytes(body))
+}
+
+fn read(g: Gate, path: String) -> Result[Bytes, String] waits {
+    let mut data: Bytes = []
+    std.file.read(g.work, mut data, path) ?=> |_| "cannot read \(path)"
+    Ok(take data)
+}
+
+fn text(g: Gate, path: String) -> Result[String, String] waits {
+    Ok(string.from_utf8(read(g, path)?) ?=> |_| "invalid text \(path)")
+}
+
+fn absent(g: Gate, path: String) -> Result[(), String] waits {
+    let Error(NotFound) = host.stat(g.work, path) else {
+        return Error("unexpected \(path)")
+    }
+    Ok(())
+}
+
+fn executable(g: Gate, path: String, body: String) -> Result[(), String] waits {
+    put(g, path, body)?
+    let _ = run(g, "chmod", ["755", clone(path)], 0)?
+    Ok(())
+}
+
+fn run(g: Gate, tool: String, words: List[String], code: u8) -> Result[String, String] waits {
+    let mut argv: List[Bytes] = []
+    if tool == "fixture" {
+        for word in ["-I", "-B", clone(g.script)] {
+            list.push(mut argv, clone(string.as_bytes(word)))
+        }
+    }
+    for word in words {
+        list.push(mut argv, clone(string.as_bytes(word)))
+    }
+    let launch = Launch(
+        program: clone(tool),
+        args: take argv,
+        env: [],
+        dir: "work",
+        path: clone(g.path),
+        io: Streams(stdin: Discard, stdout: Piped, stderr: Piped),
+    )
+    let res = std.exec.output(g.tasks, g.cli, launch, bytes 1048576, bytes 65536, Never)
+        ?=> |_| "cannot run \(tool)"
+    let Exited(status) = res.termination else {
+        return Error("\(tool) was signalled")
+    }
+    let out = string.lossy_utf8(res.stdout.data)
+    let err = string.lossy_utf8(res.stderr.data)
+    if status != code || res.stdout.truncated || res.stderr.truncated {
+        let mut line = ""
+        std.string.join(mut line, words, " ")
+        return Error("\(tool) \(line) expected \(code), got \(status): \(out) \(err)")
+    }
+    if code == 0 {
+        Ok(clone(std.string.trim_ascii(out)))
+    } else {
+        Ok(take err)
+    }
+}
+
+fn service(
+    g: Gate,
+    group: String,
+    words: List[String],
+    why: String,
+) -> Result[String, String] waits {
+    let mut cmd: List[String] = [clone(group)]
+    for w in words {
+        list.push(mut cmd, clone(w))
+    }
+    let status: u8 = match why {
+        "" => 0,
+        "interrupt" => 130,
+        _ => 1
+    }
+    let value = run(g, "fixture", cmd, status)?
+    if status == 1 && !string.contains(value, why) {
+        return Error("expected \(why), got \(value)")
+    }
+    Ok(take value)
+}
+
+fn control(g: Gate, words: List[String]) -> Result[String, String] waits {
+    service(g, "controller", words, "")
+}
+
+fn cut(g: Gate, words: List[String], why: String) -> Result[(), String] waits {
+    let mut cmd: List[String] = ["cut"]
+    for word in words {
+        list.push(mut cmd, clone(word))
+    }
+    let _ = service(g, "controller", cmd, why)?
+    Ok(())
+}
+
+fn git(g: Gate, words: List[String]) -> Result[String, String] waits {
+    let mut cmd: List[String] = ["-C", "origin"]
+    for word in words {
+        list.push(mut cmd, clone(word))
+    }
+    run(g, "git", cmd, 0)
+}
+
+fn quoted(value: String) -> String {
+    let mut body = ""
+    std.json.push_quoted(mut body, value)
+    take body
+}
+
+fn field(raw: String, path: String) -> Result[String, String] {
+    region r {
+        let doc = std.json.parse(r, clone(raw)) ?=> |_| "invalid JSON: \(raw)"
+        let Some(v) = std.json.pointer(doc, path) else {
+            return Error("missing \(path) in \(raw)")
+        }
+        if let Some(s) = std.json.as_text(v) {
+            return Ok(clone(s))
+        }
+        if let Some(n) = std.json.as_u64(v) {
+            return Ok("\(n)")
+        }
+        if let Some(b) = std.json.as_bool(v) {
+            return Ok("\(b)")
+        }
+        Error("expected scalar at \(path)")
+    }
+}
+
+fn expect(g: Gate, path: String, key: String, value: String) -> Result[(), String] waits {
+    let found = field(text(g, path)?, key)?
+    check(found == value, "\(path) \(key) expected \(value), got \(found)")
+}
+
+fn cases(g: Gate, selected: String) -> Result[(), String] waits {
+    let mut ran = 0u64
+    let mut errors = ""
+    for name in [
+        "requests",
+        "warm",
+        "cooldown",
+        "floors",
+        "approval",
+        "retry",
+        "prerelease",
+        "darwin",
+        "draft",
+        "resume",
+        "fragments",
+        "objects",
+        "limits",
+        "docs",
+    ] {
+        if selected != "" && !string.contains(",\(selected),", ",\(name),") {
+            continue
+        }
+        ran += 1
+        let d = std.dir.create_dir_all(g.work, name) ?=> |_| "cannot open \(name)"
+        let test = Gate(
+            tasks: g.tasks,
+            cli: g.cli,
+            script: clone(g.script),
+            path: clone(name),
+            work: d,
+            out: g.out,
+        )
+        let result = match name {
+            "requests" => requests(test),
+            "warm" => warm(test),
+            "cooldown" => cooldown(test),
+            "floors" => floors(test),
+            "approval" => approval(test),
+            "retry" => retry(test),
+            "prerelease" => prerelease(test),
+            "darwin" => darwin(test),
+            "draft" => draft(test, false),
+            "resume" => draft(test, true),
+            "fragments" => fragments(test),
+            "objects" => objects(test),
+            "limits" => limits(test),
+            _ => docs(test),
+        }
+        if let Error(why) = result {
+            string.push(mut errors, "\(name): \(why)\n")
+            continue
+        }
+        stdout.write(g.out, "pass ready_cut/\(name)\n") ?=> |_| "cannot write result"
+    }
+    if errors != "" {
+        return Error(take errors)
+    }
+    check(
+        ran > 0
+            && (
+                selected == "" || ran == occurrences(selected, ",") + 1
+            ), "unknown or repeated release case: \(selected)",
+    )
+}
+
+pub fn main(
+    a: Args,
+    t: Tasks,
+    cli: Exec,
+    work: Dir,
+    out: Stdout,
+    err: Stderr,
+) -> Result[(), Exit] waits {
+    let Some(script) = args.get(a, 0) else {
+        return Error(Exit(status: 2))
+    }
+    let g = Gate(tasks: t, cli: cli, script: clone(script), path: "", work: work, out: out)
+    let selected = match args.get(a, 1) {
+        Some(name) => clone(name),
+        None => ""
+    }
+    if let Error(why) = cases(g, selected) {
+        let _ = stderr.write_line(err, why)
+        return Error(Exit(status: 1))
+    }
+    Ok(())
+}

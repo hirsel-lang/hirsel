@@ -1,0 +1,148 @@
+const PRE: String = "v0.4.5-pre"
+
+const STATE: String = "state/candidates"
+
+const READER: String = "compiler/hirsel-read-source/content.hirsel"
+
+fn commit(g: Gate, path: String, data: String) -> Result[String, String] waits {
+    put(g, "origin/\(path)", data)?
+    let _ = git(g, ["add", "."])?
+    let _ = git(g, ["commit", "--quiet", "-m", clone(path)])?
+    git(g, ["rev-parse", "HEAD"])
+}
+
+fn setup(g: Gate) -> Result[String, String] waits {
+    host.mkdir(g.work, "origin") ?=> |_| "cannot create origin"
+    let _ = git(g, ["init", "--quiet", "-b", "main"])?
+    let _ = git(g, ["remote", "add", "origin", "."])?
+    put(g, "origin/docs/spec/package-minimum-base", "0.4.4\n")?
+    put(
+        g, "origin/\(READER)",
+        "pub const ENCODING_FIRST_READER: Release = Release(major: 0, minor: 4, patch: 4)\n",
+    )?
+    for path in [
+        "toolchain-dist/release_record.py",
+        "toolchain-dist/archive_members.py",
+        "sdk-dist/build.sh",
+        "distribution/stage/main.hirsel",
+        "sdk-dist/candidate.hcfg",
+    ] {
+        put(g, "origin/tools/\(path)", "fixture")?
+    }
+    executable(
+        g,
+        "origin/tools/toolchain-dist/release-gates",
+        "#!/bin/sh\nset -eu\necho gate >> \"$HIRSEL_RELEASE_TMPDIR/calls\"\ntest ! -f \"$HIRSEL_RELEASE_TMPDIR/reject-gate\"\n",
+    )?
+    executable(
+        g,
+        "origin/tools/ci-dispatch",
+        "#!/bin/sh\nset -eu\necho dispatch \"$@\" >> \"$HIRSEL_RELEASE_TMPDIR/calls\"\nif test \"$1\" = release.yml; then\n git tag -a \"$2\" -m \"$2\"\n if test -p \"$HIRSEL_RELEASE_TMPDIR/hold\"; then exec 3<\"$HIRSEL_RELEASE_TMPDIR/hold\"; cat <&3 >/dev/null 2>&1 & fi\nfi\n",
+    )?
+    let _ = commit(g, "docs/releases/\(PRE).md", "Release notes\n")?
+    let first = commit(g, "tools/sdk-dist/candidate.hirsel", "signer")?
+    let _ = git(g, ["tag", "v0.4.4-pre"])?
+    put(g, "key", "")?
+    put(g, "calls", "")?
+    Ok(take first)
+}
+
+fn tag(commit_id: String) -> String {
+    "v0.4.5-canary.20231114221340.g\(string.slice(commit_id,0,7))"
+}
+
+fn services(g: Gate, config: String) -> Result[(), String] waits {
+    put(g, "services.json", "{\(config)}")
+}
+
+fn prepare(g: Gate, id: String, why: String) -> Result[(), String] waits {
+    cut(g, ["prepare", clone(id), tag(id)], why)
+}
+
+fn requests(g: Gate) -> Result[(), String] waits {
+    let id = setup(g)?
+    let old = git(g, ["rev-parse", "HEAD^"])?
+    prepare(g, old, "predates the Hirsel candidate signer")?
+    absent(g, "\(STATE)/\(tag(old))")?
+    let base = "\(STATE)/\(tag(id))"
+    services(g, "\"build\":\"interrupt\"")?
+    prepare(g, id, "interrupt")?
+    let request = text(g, "\(base)/request.json")?
+    check(field(request, "/commit")? == id, "interrupted request lost identity")?
+    prepare(g, id, "interrupt")?
+    check(text(g, "\(base)/request.json")? == request, "interrupted request changed")?
+    check(text(g, "calls")? == "build \(id)\nbuild \(id)\n", "wrong retry count")?
+    absent(g, "\(base)/ready.json")?
+    cut(g, ["prepare", clone(string.slice(id, 0, 10)), tag(id)], "full source commit")?
+    let _ = git(g, ["checkout", "--quiet", "-b", "outside"])?
+    let outside = commit(g, "outside", "not on main")?
+    prepare(g, outside, "origin ancestry")?
+    services(g, "\"build\":\"failure\"")?
+    prepare(g, id, "stale call")?
+    expect(g, "\(base)/preparation.json", "/result", "failed")?
+    absent(g, "\(base)/ready.json")?
+    services(g, "")?
+    prepare(g, id, "")?
+    check(text(g, "\(base)/request.json")? == request, "failed request changed")?
+    expect(g, "\(base)/preparation.json", "/result", "ready")
+}
+
+fn warm(g: Gate) -> Result[(), String] waits {
+    let first = setup(g)?
+    services(g, "\"build\":\"interrupt\"")?
+    cut(g, ["warm"], "interrupt")?
+    let skipped = commit(g, "pending", "obsolete")?
+    let last = commit(g, "pending", "current")?
+    services(g, "")?
+    cut(g, ["warm"], "")?
+    check(
+        text(g, "calls")? == "build \(first)\nbuild \(first)\ngate\nbuild \(last)\ngate\n",
+        "failed to coalesce",
+    )?
+    absent(g, "\(STATE)/\(tag(skipped))")?
+    check(control(g, ["ready", clone(last)])? == quoted(last), "wrong ready head")?
+    check(
+        control(g, ["ready", clone(last), clone(first)])? == quoted(first),
+        "lost prior candidate",
+    )
+}
+
+fn cooldown(g: Gate) -> Result[(), String] waits {
+    let _ = setup(g)?
+    let first = commit(g, "compiler/front.hirsel", "broken")?
+    services(g, "\"build\":\"failure\"")?
+    cut(g, ["warm"], "stale call")?
+    let unchanged = commit(g, "docs/help.md", "unrelated")?
+    services(g, "")?
+    cut(g, ["warm"], "")?
+    absent(g, "\(STATE)/\(tag(unchanged))")?
+    let fixed = commit(g, "compiler/front.hirsel", "fixed")?
+    cut(g, ["warm"], "")?
+    check(text(g, "calls")? == "build \(first)\nbuild \(fixed)\ngate\n", "incorrect input cooldown")
+}
+
+fn floors(g: Gate) -> Result[(), String] waits {
+    let id = setup(g)?
+    prepare(g, id, "")?
+    services(
+        g,
+        "\"channels\":{\"pre\":\"v0.4.14-pre\",\"nightly\":\"v0.4.17-nightly.20261204090000.g0123456\"}",
+    )?
+    cut(g, ["canary", "--commit", clone(id), "--key", "key"], "missing Verification")?
+    let name = "v0.4.17-canary.20231114221340.g\(string.slice(id,0,7))"
+    expect(g, "\(STATE)/\(name)/request.json", "/commit", id)?
+    let newer = commit(
+        g,
+        READER,
+        "pub const ENCODING_FIRST_READER: Release = Release(major: 0, minor: 6, patch: 0)\n",
+    )?
+    for (pre, version) in [("v0.5.2-pre", "0.6.0"), ("v0.6.4", "0.6.5")] {
+        let actual = control(g, ["tag", clone(newer), "{\"pre\":\"\(pre)\"}"])?
+        check(string.starts_with(actual, "\"v\(version)-canary."), "unexpected floor \(actual)")?
+    }
+    cut(
+        g,
+        ["prepare", clone(newer), "v0.5.3-canary.20231114221340.g\(string.slice(newer,0,7))"],
+        "distribution floor",
+    )
+}

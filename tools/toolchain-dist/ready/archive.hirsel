@@ -1,0 +1,255 @@
+const X86: String = "x86_64-unknown-linux-gnu"
+
+const ARM: String = "aarch64-unknown-linux-gnu"
+
+fn archive(g: Gate, words: List[String]) -> Result[String, String] waits {
+    service(g, "archive", words, "")
+}
+
+fn fragments(g: Gate) -> Result[(), String] waits {
+    let version = "v1.2.3-canary.20231114221320.g0000000"
+    let name = "hirsel-\(version)-\(X86).tar.gz"
+    put(g, "release/\(name)", "changed")?
+    let _ = service(
+        g,
+        "archive",
+        [
+            "qualify",
+            clone(version),
+            "0000000000000000000000000000000000000000",
+            clone(name),
+            std.sha256.hex(b"before"),
+        ], "\(name) differs from SHA256SUMS",
+    )?
+    absent(g, "qualified.json")?
+    let mut tool = ""
+    for _i in 0u64 .. 10000 {
+        string.push(mut tool, "tool")
+    }
+    executable(g, "prefix/bin/ld.lld", tool)?
+    let _ = run(g, "ln", ["-s", "ld.lld", "prefix/bin/ld"], 0)?
+    put(g, "prefix/hirsel-build.json", "first")?
+    let first = archive(g, ["pack", "one", "cache"])?
+    let reused = archive(g, ["pack", "two", "cache"])?
+    let compressed = field(first, "/compressed_bytes")?
+    check(
+        compressed != "0"
+            && field(reused, "/compressed_bytes")? == "0"
+            && field(reused, "/reused_bytes")? == compressed,
+        "did not reuse cached fragment",
+    )?
+    check(read(g, "one")? == read(g, "two")?, "same inputs changed wire bytes")?
+    put(g, "prefix/hirsel-build.json", "second")?
+    check(
+        archive(g, ["pack", "three", "cache"])? == reused && read(g, "one")? != read(g, "three")?,
+        "wrong cache invalidation",
+    )?
+    let entries = archive(g, ["contents", "three"])?
+    region r {
+        let doc = std.json.parse(r, clone(entries)) ?=> |_| "invalid archive inventory"
+        check(std.json.array_len(doc) == Some(5), "missing or duplicate archive members")?
+    }
+    let names: List[String] = [".", "./bin", "./bin/ld", "./bin/ld.lld", "./hirsel-build.json"]
+    let digests: List[
+        String,
+    ] = ["", "", "ld.lld", std.sha256.hex(string.as_bytes(tool)), std.sha256.hex(b"second")]
+    for i in 0u64 .. list.len(names) {
+        check(
+            field(entries, "/\(i)/0")? == names[i]
+                && field(entries, "/\(i)/1")? == digests[i], "wrong tar member \(i)",
+        )?
+    }
+    host.mkdir(g.work, "unsealed") ?=> |_| "cannot create extraction directory"
+    let _ = run(g, "tar", ["-xzf", "three", "-C", "unsealed"], 0)?
+    check(
+        archive(g, ["digest", "unsealed/bin/ld"])? == quoted(digests[3])
+            && text(g, "unsealed/bin/ld.lld")? == tool
+            && text(g, "unsealed/hirsel-build.json")? == "second",
+        "system tar lost payload",
+    )?
+    let mode = archive(g, ["mode", "prefix/bin/ld.lld"])?
+    check(
+        mode == "493"
+            && archive(g, ["mode", "unsealed/bin/ld.lld"])? == mode
+            && field(entries, "/3/2")? == mode,
+        "executable mode changed",
+    )?
+    let _ = archive(g, ["pack", "two"])?
+    check(archive(g, ["compare", "three", "two"])? == "true", "uncached repack changed")?
+    let mut bytes_out = read(g, "two")?
+    bytes_out[4] = 1
+    write(g, "two", bytes_out)?
+    check(
+        archive(g, ["contents", "two"])? == entries
+            && archive(g, ["compare", "three", "two"])? == "false"
+            && archive(g, ["compare", "one", "one"])? == "false",
+        "repro ignored wire or member change",
+    )?
+    let mut cache: List[std.dir.Entry] = []
+    std.dir.list(g.work, mut cache, Some("cache")) ?=> |_| "cannot list cache"
+    let mut changed = 0u64
+    for part in cache {
+        if string.ends_with(part.name, ".deflate") {
+            put(g, "cache/\(part.name)", "changed")?
+            changed += 1
+        }
+    }
+    check(changed == 1, "wrong cached fragment inventory")?
+    let _ = service(g, "archive", ["pack", "three", "cache"], "has changed")?
+    Ok(())
+}
+
+fn block(seed: String) -> Bytes {
+    let mut data: Bytes = list.with_capacity(8193)
+    for i in 0u64 .. 256 {
+        let hash = std.sha256.hash(string.as_bytes("\(seed):\(i)"))
+        for j in 0u64 .. 32 {
+            list.push(mut data, hash[j])
+        }
+    }
+    take data
+}
+
+fn objects(g: Gate) -> Result[(), String] waits {
+    put(g, "prefix/hirsel", "compiler")?
+    let a = std.sha256.hex(b"a")
+    let b = std.sha256.hex(b"b")
+    for path in ["images/\(a)/packs/g0/\(b).hpack", "platform/\(b)-\(a).hpack"] {
+        write(g, "prefix/core-packages/\(path)", block(path))?
+    }
+    for i in 0u64 .. 32 {
+        let mut data = block("\(i)")
+        list.push(mut data, 0)
+        for variant in 0u64 .. 2 {
+            data[8192] = int.narrow(variant)
+            let mut raw: Bytes = []
+            list.fill(mut raw, 31, 0)
+            list.push(mut raw, int.narrow(variant * 32 + i))
+            write(g, "prefix/core-packages/prepared/objects/bodies/\(std.hex.encode(raw))", data)?
+        }
+    }
+    for cache in ["", "cache"] {
+        let _ = archive(g, ["asset", "kit", "ASSET", clone(X86), clone(cache), "327680"])?
+        check(archive(g, ["compare", "kit", "kit"])? == "true", "related objects changed")?
+        let entries = archive(g, ["contents", "kit"])?
+        region r {
+            let doc = std.json.parse(r, take entries) ?=> |_| "invalid object inventory"
+            let mut seen: Map[String, bool] = map.new()
+            for i in 0u64 .. option.unwrap(std.json.array_len(doc)) {
+                let row = option.unwrap(std.json.array_get(doc, i))
+                let name = option
+                    .unwrap(std.json.as_text(option.unwrap(std.json.array_get(row, 0))))
+                check(option.is_none(map.get(seen, name)), "duplicate object \(name)")?
+                map.insert(mut seen, clone(name), true)
+            }
+        }
+    }
+    Ok(())
+}
+
+fn limits(g: Gate) -> Result[(), String] waits {
+    let mut tail: Bytes = []
+    list.fill(mut tail, 1023, 0)
+    for i in 0u64 .. 2 {
+        write(g, "truncated", tail)?
+        let _ = service(g, "archive", ["chunks", "truncated"], "canonical TAR end marker")?
+        list.push(mut tail, 1)
+    }
+    let mut raw: Bytes = []
+    list.fill(mut raw, 1048064, 1)
+    list.fill(mut raw, 1024, 0)
+    write(g, "complete", raw)?
+    check(
+        archive(g, ["chunks", "complete"])? == quoted(std.sha256.hex(raw)),
+        "lost canonical end marker",
+    )?
+    check(archive(g, ["limit"])? == "2147483648", "host limit changed")?
+    write(g, "prefix/bin/tool", block("tool"))?
+    for (target, cache) in [(clone(X86), "cache"), (clone(ARM), "")] {
+        let name = "hirsel-v0.6.0-pre-\(target).tar.gz"
+        let expanded: u64 = int.parse(
+            archive(g, ["asset", clone(name), "ASSET", clone(target), clone(cache), "1048576"])?,
+        )
+            ?=> |_| "missing expanded size"
+        let size = list.len(read(g, name)?)
+        let _ = service(
+            g,
+            "archive",
+            [
+                "asset",
+                "oversized",
+                "ASSET",
+                clone(target),
+                clone(cache),
+                "1048576", "\(expanded-1)",
+            ],
+            "expanded host archive",
+        )?
+        check(
+            archive(g, ["size", clone(name), clone(target), "\(size)"])? == "\(size)",
+            "exact size refused",
+        )?
+        let _ = service(
+            g,
+            "archive",
+            [
+                "asset",
+                clone(name),
+                "ASSET",
+                clone(target),
+                clone(cache), "\(size-1)",
+            ], "\(target): \(name) is \(size) bytes, exceeding the \(size-1) byte archive limit (+1 bytes)",
+        )?
+    }
+    let _ = archive(g, ["asset", "fixture", "FIXTURE_ASSET", clone(X86), "", "1"])?
+    check(list.len(read(g, "fixture")?) > 1, "fixture asset not written")
+}
+
+fn blob(path: String, body: Bytes) -> String {
+    "{\"path\":\"\(path)\",\"compressed_bytes\":\(list.len(body)),\"sha256\":\"\(std.sha256.hex(body))\"}"
+}
+
+fn docs(g: Gate) -> Result[(), String] waits {
+    let root = "prefix/share/hirsel/docs"
+    let compiler = std.sha256.hex(b"compiler")
+    let commit_id = std.sha256.hex(b"commit")
+    let version = "v0.4.6-pre"
+    let base = "\"hirsel_sha256\":\"\(compiler)\",\"commit\":\"\(commit_id)\""
+    let _ = service(
+        g,
+        "archive",
+        ["docs", "{\(base)}", clone(version)],
+        "missing signed docs manifest",
+    )?
+    let index = blob("index.zst", b"zstd-index")
+    let section = blob("sections/intro.zst", b"zstd-section")
+    let payload = "{\"schema\":1,\"tag\":\"\(version)\",\"commit\":\"\(commit_id)\",\"compiler_sha256\":\"\(compiler)\",\"index\":\(index),\"sections\":[{\"id\":\"intro\",\"blob\":\(section)}]}"
+    let envelope = "{\"payload\":\"\(std.base64.encode_string(string.as_bytes(payload)))\"}"
+    let build = "{\(base),\"docs_manifest_sha256\":\"\(std.sha256.hex(string.as_bytes(envelope)))\"}"
+    put(g, "\(root)/manifest.v1", envelope)?
+    put(g, "\(root)/sections/intro.zst", "zstd-section")?
+    let _ = service(g, "archive", ["docs", clone(build), clone(version)], "missing docs index")?
+    put(g, "\(root)/index.zst", "zstd-index")?
+    let _ = service(
+        g,
+        "archive",
+        ["docs", "{\(base),\"docs_manifest_sha256\":\"\(compiler)\"}", clone(version)],
+        "differs from hirsel-build",
+    )?
+    executable(g, "reject", "#!/bin/sh\nexit 6\n")?
+    let _ = service(
+        g,
+        "archive",
+        ["docs", clone(build), clone(version), "reject"],
+        "exit status 6",
+    )?
+    executable(g, "accept", "#!/bin/sh\nprintf '%s\\n' \"$@\" > seen\n")?
+    let _ = archive(g, ["docs", clone(build), clone(version), "accept"])?
+    let seen = text(g, "seen")?
+    check(
+        string.starts_with(seen, "verify-docs\n")
+            && string.ends_with(
+                seen, "\n\(version)\n\(compiler)\n\(root)/manifest.v1\n",
+            ), "wrong docs verification arguments \(seen)",
+    )
+}

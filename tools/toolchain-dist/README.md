@@ -219,7 +219,17 @@ counts. Only `migrations` can instead use `result` of `unaffected` with a
 `reason` in place of counts. Cite the scoped compatibility assessment explaining
 why no consumer needs a change. Reuse valid results for matching inputs. Refresh
 only affected evidence and record the revised decision if its scope changes.
-The [local fixture](test_ready_cut.py) exercises recording, refusal and reuse.
+
+The [Hirsel release cases](ready) exercise recording, refusal, reuse and
+publication recovery in disposable Git repositories. The [fixture host](fixtures/verification.py)
+pins the local tools and replaces signing, uploads and workflow dispatch with
+local services. Run the cases from the repository root with `HIRSEL_BIN` set
+to the absolute path of the native compiler.
+
+```sh
+python3 -B tools/toolchain-dist/fixtures/verification.py
+python3 -B tools/toolchain-dist/fixtures/verification.py --case approval,resume
+```
 
 ### Channel qualification
 
