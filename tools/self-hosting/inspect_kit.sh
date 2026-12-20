@@ -50,7 +50,11 @@ file hirsel
 images=(hirsel "$lib" "$pq" toolchain/launcher-shell)
 helpers=(runtime/*/*/hirsel-exec-helper)
 test "${#helpers[@]}" = 1
-for image in "${helpers[@]}" libexec/hirsel/{store_retain,hirsel-precompile,prof}; do
+helpers+=(libexec/hirsel/{hirsel-precompile,prof})
+# The Direct Store receiver links like the other Direct programs: Mach-O against
+# libSystem, Linux as a libc-only PIE checked with the dynamic images below.
+if [[ $target == darwin-* ]]; then helpers+=(libexec/hirsel/store_retain); fi
+for image in "${helpers[@]}"; do
     test -x "$image"
     llvm-objdump -h "$image" | grep -F "file format $format"
     if [[ $target == darwin-* ]]; then
@@ -86,8 +90,12 @@ if [[ $target == darwin-* ]]; then
     cmp toolchain/descriptor toolchain/empty-shell.descriptor
     test "$(sha256sum toolchain/shell | cut -d' ' -f1)" = "$(cat toolchain/descriptor)"
 else
-    dynamic=(toolchain/shell toolchain/empty-shell)
+    test -x libexec/hirsel/store_retain
+    dynamic=(toolchain/shell toolchain/empty-shell libexec/hirsel/store_retain)
     if [[ $target == linux-x86_64 ]]; then
+        # The host Tasks shell the kit's Direct builds and the receiver build use.
+        test -s toolchain/tasks-shell
+        dynamic+=(toolchain/tasks-shell)
         for image in toolchain/lsp/hirsel-lsp toolchain/libexec/hirsel/*; do
             test -x "$image"
             dynamic+=("$image")
@@ -99,6 +107,7 @@ else
         test "$(readelf -Wd "$image" | awk '/NEEDED/ {print $NF}')" = '[libc.so.6]'
         test "$(readelf -Wd "$image" | grep -c TEXTREL || true)" = 0
     done
+    readelf -Whl libexec/hirsel/store_retain | awk '/Type:/ {pie=$2=="DYN"} /INTERP/ {interp=1} END {exit !pie || !interp}'
     for image in hirsel toolchain/launcher-shell; do
         llvm-objdump -h "$image" | grep -F "file format $format"
         readelf -Whl "$image" | awk '/Type:/ {execfile=$2=="EXEC"}
@@ -119,7 +128,7 @@ find . -type f -exec file -N --mime-type {} + |
     sort | diff -u <(printf '%s\n' "${images[@]}" | sort) -
 for image in "${images[@]}"; do
     opts=()
-    if [[ $image == toolchain/* && $image != toolchain/launcher-shell ]]; then opts=(-D); fi
+    if [[ $target == linux-* && " ${dynamic[*]} " == *" $image "* ]]; then opts=(-D); fi
     imports=$(llvm-nm "${opts[@]}" -u -j "$image" | sed '/^$/d; /:$/d')
     if [[ $image == "$lib" ]]; then
         imports=$(comm -23 <(printf '%s\n' "$imports" | sort -u) <(printf '%s\n' "$exports"))

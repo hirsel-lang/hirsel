@@ -5,7 +5,7 @@ export LC_ALL=C TZ=UTC
 umask 077
 work=$(realpath "${1:?pass stage work directory}")
 install=$(realpath "${2:?pass stage installation}")
-inputs=$(realpath "${3:?pass source lists and SDK directory}")
+inputs=$(realpath "${3:?pass the bootstrap_zero_rust.sh inputs with downloads}")
 cd "$(dirname "$0")/../.."
 src=runtime/kit
 launcher=runtime/hirsel-launcher-shell
@@ -14,7 +14,8 @@ mkdir "$out"
 cp -R "$src/kit_manifest" "$work/"
 (cd "$work" && ./hirsel build kit_manifest --frozen -o manifest)
 # LLVM 21 predates the arm64e.x1 platform spelling in the pinned Zig SDK.
-sed -zE 's/,[[:space:]]+arm64e\.x1-mac(os|catalyst)//g' "$inputs/libSystem.tbd" >"$work/sdk.tbd"
+tbd=$(jq -er '.link_kit["libSystem-tbd"].sha256' tools/native-toolchain/native.lock.json)
+sed -zE 's/,[[:space:]]+arm64e\.x1-mac(os|catalyst)//g' "$inputs/downloads/$tbd" >"$work/sdk.tbd"
 test "$(sha256sum "$work/sdk.tbd" | cut -d' ' -f1)" = 910a756d049a6a6b5750c7301e1d5a5925aa051ed6718dd44af1e8592500ca91
 for target in linux-x86_64 linux-arm64 darwin-arm64; do
     dest=$out/$target
@@ -49,7 +50,7 @@ for target in linux-x86_64 linux-arm64 darwin-arm64; do
     fi
     chmod 500 "$dest/hirsel"
     if [[ $target == linux-x86_64 ]]; then
-        bash tools/self-hosting/build_helpers.sh "$dest" "$work" "$work/sdk.tbd" "$work/helpers"
+        bash tools/self-hosting/build_helpers.sh "$dest" "$work" "$inputs/downloads" "$work/helpers"
     fi
     helper=$(cd "$work" && ./manifest helper-path "$target")
     install -D -m500 "$work/helpers/$target/hirsel-exec-helper" "$out/$helper"

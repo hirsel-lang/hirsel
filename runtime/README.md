@@ -158,12 +158,13 @@ and its sibling `toolchain/`. Supply `linux-arm64/` and `darwin-arm64/`
 under that directory, each with its prepared `hirsel.o` and matching
 `toolchain/`. The stage owns these compiler inputs. The runtime build
 uses this checkout's emitter, runtime sources and SDK source lists.
-Set `DARWIN_TBD` to the Zig libSystem.tbd from the native toolchain lock.
+Set `DOWNLOADS` to a directory holding the pinned Zig libSystem.tbd and static
+`ld.lld` under their SHA-256 names, such as `~/.cache/hirsel/native-kit/downloads`.
 
 ```sh
 set -eu
 root=$(mktemp -d)
-bash tools/self-hosting/bootstrap_zero_rust.sh "$stage" "$root/inputs" "$DARWIN_TBD"
+bash tools/self-hosting/bootstrap_zero_rust.sh "$stage" "$root/inputs" "$DOWNLOADS"
 bash tools/self-hosting/build_3target_kits.sh "$stage" "$root" "$root/inputs"
 ```
 

@@ -44,7 +44,8 @@ existing directory with a mismatched receipt or kit digest causes a refusal.
 Each bundle ships `hirsel-exec-helper` for the desktop targets of its runtime
 archives. The same native build supplies the Store receiver and the bounded
 Wasm precompiler for each host. The three-target kit builder packages these
-helpers directly. The macOS host links against `libSystem.tbd`.
+helpers directly. The receiver is a Direct build with each target's Sim shell.
+The macOS host links against `libSystem.tbd`.
 
 For an embedded launch, read `exec_helper` from `hirsel env --json --target TARGET`
 and pass the absolute path in `hirsel_embed_config.exec_helper`. If a macOS

@@ -58,15 +58,26 @@ if [[ ${1:-} == --cross ]]; then
     exit
 fi
 stage=$(realpath "${1:?pass a prepared stage with hirsel and toolchain}")
-inputs=$(realpath -m "${2:?pass a new source list directory}")
-source "$root/runtime/inputs.sh"
-desktop_targets "$3"
+lists=$(realpath -m "${2:?pass a new source list directory}")
+# Without the pinned downloads directory only Linux x86-64 is built.
+downloads=${3:-}
+if [[ -n $downloads ]]; then downloads=$(realpath "$downloads"); fi
 cd "$root"
-mkdir "$inputs"
-if [[ -n $sdk ]]; then cp "$sdk" "$inputs/libSystem.tbd"; fi
-git ls-files -z -- core/core core/std ':!core/core/tests' ':!core/std/tests' >"$inputs/core.list"
+mkdir "$lists"
+sdk=
+if [[ -n $downloads ]]; then
+    # Carry the Zig libSystem.tbd and the static ld.lld for the kit and helper builds.
+    tbd=$(jq -er '.link_kit["libSystem-tbd"].sha256' tools/native-toolchain/native.lock.json)
+    lld=$(awk '$1 == "static_lld" {print $2}' tools/native-toolchain/llvm-23.lock)
+    mkdir "$lists/downloads"
+    cp --reflink=auto "$downloads/$tbd" "$downloads/$lld" "$lists/downloads/"
+    sdk=$lists/downloads/$tbd
+fi
+source "$root/runtime/inputs.sh"
+desktop_targets "$sdk"
+git ls-files -z -- core/core core/std ':!core/core/tests' ':!core/std/tests' >"$lists/core.list"
 git ls-files -z -- compiler/{hirsel-source,hirsel-unicode-text,hirsel-compiler,hirsel-guest-eval,hirsel-registry-check} |
-    grep -zE '(\.hirsel|\.hcfg|/LICENSE|/NOTICES.md)$' >"$inputs/compiler.list"
+    grep -zE '(\.hirsel|\.hcfg|/LICENSE|/NOTICES.md)$' >"$lists/compiler.list"
 mkdir "$stage/builder"
 cp -R compiler/{hirsel-runtime-build,hirsel-macho-input,hirsel-source,hirsel-unicode-text} "$stage/builder/"
 (
