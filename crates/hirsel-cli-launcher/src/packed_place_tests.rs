@@ -1,7 +1,207 @@
 use super::*;
+use hirsel_client::codec::encode;
+use hirsel_code_admission::code_store::CodeStore;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+
+hirsel_client::wire! {
+    enum Backend {
+        0 => Direct,
+        1 => Cranelift,
+        2 => Llvm,
+    }
+}
+
+hirsel_client::wire! {
+    enum CodegenProfile {
+        0 => Debug,
+        1 => Size,
+        2 => Release,
+    }
+}
+
+hirsel_client::wire! {
+    enum OutputKind {
+        0 => Executable,
+        1 => Module,
+        2 => StaticLibrary,
+    }
+}
+
+hirsel_client::wire! {
+    enum EntryMode {
+        0 => Serve,
+        1 => PackedInstall,
+    }
+}
+
+hirsel_client::wire! {
+    struct StdSideKeys {
+        key: Hash32,
+        lent_key: Option<Hash32>,
+    }
+}
+
+hirsel_client::wire! {
+    struct ToolchainInputs {
+        compiler_identity: Hash32,
+        runtime_digest: Hash32,
+        linked_runtime_digest: Hash32,
+        link_identity: Hash32,
+        toolchain_image: Hash32,
+        environment_digest: Hash32,
+        engine_library_digest: Hash32,
+        target_cpu: String,
+        llvm_features: String,
+    }
+}
+
+hirsel_client::wire! {
+    struct DedicatedOptions {
+        target: String,
+        backend: Backend,
+        codegen: CodegenProfile,
+        output_kind: OutputKind,
+        recording: bool,
+        profiling: bool,
+        debug_lines: bool,
+        place_allowance: Option<u64>,
+        stack_reserve: Option<u64>,
+        instance_limit: Option<u64>,
+        exec_grant_bases: Vec<Vec<u8>>,
+        replay: Option<Vec<u8>>,
+        logical_charge_report: Option<Vec<u8>>,
+        source_pin: Option<Hash32>,
+        guest_pin: Option<Hash32>,
+        has_foreign_grants: bool,
+        llvm_facts_disabled: bool,
+        llvm_printed_oracle: bool,
+        coverage_scope: Option<Vec<u8>>,
+        test_admission: bool,
+        store_teardown: bool,
+        capture: bool,
+        sim_world: bool,
+        entry_mode: EntryMode,
+        toolchain: ToolchainInputs,
+        std_side: Option<StdSideKeys>,
+    }
+}
+
+fn sample_options() -> DedicatedOptions {
+    DedicatedOptions {
+        target: "x86_64-unknown-linux-gnu".into(),
+        backend: Backend::Direct,
+        codegen: CodegenProfile::Debug,
+        output_kind: OutputKind::Executable,
+        recording: false,
+        profiling: false,
+        debug_lines: false,
+        place_allowance: None,
+        stack_reserve: None,
+        instance_limit: None,
+        exec_grant_bases: Vec::new(),
+        replay: None,
+        logical_charge_report: None,
+        source_pin: None,
+        guest_pin: None,
+        has_foreign_grants: false,
+        llvm_facts_disabled: false,
+        llvm_printed_oracle: false,
+        coverage_scope: None,
+        test_admission: false,
+        store_teardown: false,
+        capture: false,
+        sim_world: false,
+        entry_mode: EntryMode::Serve,
+        toolchain: sample_toolchain(),
+        std_side: None,
+    }
+}
+
+hirsel_client::wire! {
+    struct DedicatedKey {
+        recipe_root: Hash32,
+        emitter: Hash32,
+        image: Hash32,
+        codegen: Hash32,
+        toolchain_fingerprint: Hash32,
+        link_closure: Hash32,
+        recording: bool,
+        packed_install: bool,
+        digest: Hash32,
+    }
+}
+
+hirsel_client::wire! {
+    struct AssembledExecutable {
+        key: DedicatedKey,
+        entry_function: u32,
+        function_count: u64,
+        code_bytes: u64,
+        image: Vec<u8>,
+        image_digest: Hash32,
+    }
+}
+
+hirsel_client::wire! {
+    struct DedicatedRequest {
+        root: Hash32,
+        frame: Vec<u8>,
+        limits: Limits,
+        options: DedicatedOptions,
+    }
+}
+
+hirsel_client::wire! {
+    enum DedicatedReply {
+        0 => Executable(executable: AssembledExecutable),
+        1 => Unexecutable(why: String),
+    }
+}
+
+/// Verify an `AssembledExecutable` returned by `hirsel-packed-place assemble-dedicated`, write
+/// the executable into `staging_dir/image` with mode `0o755`, and build its `AssemblyRecord`.
+fn stage_assembled_executable(
+    staging_dir: &Path,
+    recipe_len: u64,
+    decoded_bytes: u64,
+    executable: &AssembledExecutable,
+) -> io::Result<(PathBuf, AssemblyRecord)> {
+    use hirsel_core_ids::sha256::Sha256Writer;
+    use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
+
+    let mut hasher = Sha256Writer::default();
+    hasher.write_all(&executable.image)?;
+    let actual_digest = ContentHash(hasher.finish());
+    if actual_digest != ContentHash::from(executable.image_digest) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "assembled executable digest mismatch",
+        ));
+    }
+    let path = staging_dir.join("image");
+    std::fs::write(&path, &executable.image)?;
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))?;
+    let record = AssemblyRecord::with_digest(
+        ObjectRef {
+            hash: executable.key.recipe_root.into(),
+            len: recipe_len,
+        },
+        executable.key.toolchain_fingerprint.into(),
+        executable.key.link_closure.into(),
+        decoded_bytes,
+        actual_digest,
+        executable.key.recording,
+    );
+    Ok((path, record))
+}
+
+fn assemble_dedicated(request: &DedicatedRequest) -> Result<DedicatedReply, String> {
+    let output = crate::packed_place("assemble-dedicated", encode(request).unwrap())?;
+    decode(&output).map_err(|e| format!("decode assemble-dedicated reply: {e}"))
+}
 
 fn sample_limits() -> Limits {
     Limits {
@@ -53,7 +253,7 @@ fn packed_and_dedicated_wire_types_roundtrip_and_match_tags() {
             definition: "local%2Fapp@1/main/quad".into(),
             identity: Hash32([0x02; 32]),
             signature: Hash32([0x22; 32]),
-            role: ROLE_CALLABLE,
+            role: hirsel_mod::EntryRole::Callable as u32,
         }],
     };
     let bytes = encode(&packed_req).unwrap();
@@ -69,13 +269,13 @@ fn packed_and_dedicated_wire_types_roundtrip_and_match_tags() {
     assert_eq!(&proved_bytes[..4], &2u32.to_le_bytes());
     assert_eq!(decode::<PackedReply>(&proved_bytes).unwrap(), proved);
 
-    assert_eq!(ROLE_CALLABLE, 0);
-    assert_eq!(ROLE_ACTIVATION, 1);
-    assert_eq!(ROLE_LOCAL_CALLABLE, 2);
-    assert_eq!(ROLE_PROGRAM, 3);
-    assert_eq!(ROLE_SERVING_FACTORY, 4);
-    assert_eq!(ROLE_CLASS_INSTALL, 5);
-    assert_eq!(ROLE_PREPARE, 6);
+    assert_eq!(hirsel_mod::EntryRole::Callable as u32, 0);
+    assert_eq!(hirsel_mod::EntryRole::Activation as u32, 1);
+    assert_eq!(hirsel_mod::EntryRole::LocalCallable as u32, 2);
+    assert_eq!(hirsel_mod::EntryRole::Program as u32, 3);
+    assert_eq!(hirsel_mod::EntryRole::ServingFactory as u32, 4);
+    assert_eq!(hirsel_mod::EntryRole::ClassInstall as u32, 5);
+    assert_eq!(hirsel_mod::EntryRole::Prepare as u32, 6);
 
     let framed = encode_packed_request_with_frame(&packed_req, Some(b"HIRSCLOS\x01")).unwrap();
     let mut reader = Reader::new(&framed, false);
@@ -91,13 +291,7 @@ fn packed_and_dedicated_wire_types_roundtrip_and_match_tags() {
         root: Hash32([0xaa; 32]),
         frame: b"HIRSCLOS\x01".to_vec(),
         limits: sample_limits(),
-        options: DedicatedOptions::development(
-            "x86_64-unknown-linux-gnu".into(),
-            Backend::Direct,
-            false,
-            OutputKind::Executable,
-            sample_toolchain(),
-        ),
+        options: sample_options(),
     };
     let ded_bytes = encode(&ded_req).unwrap();
     assert_eq!(decode::<DedicatedRequest>(&ded_bytes).unwrap(), ded_req);
@@ -215,10 +409,10 @@ fn live_binary_roundtrips_assemble_packed_and_assemble_dedicated() {
             definition: "local%2Fapp@1/main/entry".into(),
             identity: Hash32([0x02; 32]),
             signature: Hash32([0x22; 32]),
-            role: ROLE_CALLABLE,
+            role: hirsel_mod::EntryRole::Callable as u32,
         }],
     };
-    let packed_reply = assemble_packed(&packed_req).unwrap();
+    let packed_reply = assemble_packed_with_frame(&packed_req, None, false).unwrap();
     match packed_reply {
         PackedReply::Unassembled(toolchain, why) => {
             assert_eq!(toolchain, Hash32([0x0b; 32]));
@@ -235,13 +429,7 @@ fn live_binary_roundtrips_assemble_packed_and_assemble_dedicated() {
         root: Hash32([0xaa; 32]),
         frame: b"00000000".to_vec(),
         limits: sample_limits(),
-        options: DedicatedOptions::development(
-            "x86_64-unknown-linux-gnu".into(),
-            Backend::Direct,
-            false,
-            OutputKind::Executable,
-            sample_toolchain(),
-        ),
+        options: sample_options(),
     };
     let ded_reply = assemble_dedicated(&ded_req).unwrap();
     match ded_reply {
@@ -346,8 +534,8 @@ b0:
     let root_ref = store.put(ObjectKind::Recipe, &recipe_bytes).unwrap();
     let admission_limits = limits::control_limits();
 
-    // 1. Live `assemble-packed` through `bodies_from_store` + `verify_packed_reply`.
-    let bodies = bodies_from_store(&store, &recipe, &admission_limits).unwrap();
+    let open = |kind, hash| store.open(kind, hash);
+    let bodies = bodies_with(&open, &recipe, &admission_limits).unwrap();
     assert_eq!(bodies.len(), 1);
     let toolchain = ContentHash([0x5a; 32]);
     let compiler = ContentHash([0x6b; 32]);
@@ -365,10 +553,10 @@ b0:
             definition: identity.definition.definition_identity(),
             identity: identity.digest().into(),
             signature: signature.into(),
-            role: ROLE_CALLABLE,
+            role: hirsel_mod::EntryRole::Callable as u32,
         }],
     };
-    let reply = assemble_packed(&packed_req).unwrap();
+    let reply = assemble_packed_with_frame(&packed_req, None, false).unwrap();
     let (record, hmod) = verify_packed_reply(
         root_ref.hash,
         root_ref.len,
@@ -382,25 +570,22 @@ b0:
     assert_eq!(record.recipe, root_ref.hash);
     assert_eq!(hirsel_mod::digest(&hmod), record.digest);
 
-    let offline_reply = assemble_packed_offline(&packed_req).unwrap();
+    let offline_reply = assemble_packed_with_frame(&packed_req, None, true).unwrap();
     assert_eq!(offline_reply, PackedReply::Proved(toolchain.into()));
 
-    // 2. Live `assemble-dedicated` through `closure_bundle_from_store` + `stage_assembled_executable`
-    //    and execute the emitted x86-64 ELF64 binary.
-    let (_decoded_recipe, recipe_len, frame) =
-        closure_bundle_from_store(&store, root_ref.hash, &admission_limits).unwrap();
-    assert_eq!(recipe_len, root_ref.len);
+    let frame = closure_bundle_with(
+        &open,
+        root_ref.hash,
+        &recipe_bytes,
+        &recipe,
+        &admission_limits,
+    )
+    .unwrap();
     let ded_req = DedicatedRequest {
         root: root_ref.hash.into(),
         frame,
         limits: Limits::from(&admission_limits),
-        options: DedicatedOptions::development(
-            "x86_64-unknown-linux-gnu".into(),
-            Backend::Direct,
-            false,
-            OutputKind::Executable,
-            sample_toolchain(),
-        ),
+        options: sample_options(),
     };
     let ded_reply = assemble_dedicated(&ded_req).unwrap();
     let DedicatedReply::Executable(executable) = ded_reply else {
@@ -410,7 +595,7 @@ b0:
     assert_eq!(executable.function_count, 1);
     let staging = tempfile::tempdir().unwrap();
     let (image_path, exec_record) =
-        stage_assembled_executable(staging.path(), recipe_len, 4096, &executable).unwrap();
+        stage_assembled_executable(staging.path(), root_ref.len, 4096, &executable).unwrap();
     assert!(!exec_record.packed);
     assert_eq!(exec_record.recipe, root_ref.hash);
     assert_eq!(exec_record.digest, executable.image_digest.into());

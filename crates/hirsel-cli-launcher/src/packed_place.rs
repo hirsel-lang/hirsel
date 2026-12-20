@@ -1,41 +1,19 @@
 //! Typed `std.codec` wire framing for `libexec/hirsel/hirsel-packed-place`.
-//!
-//! Field orders and variant tags match `compiler/hirsel-packed-place/cli.hirsel`,
-//! `assemble_dedicated.hirsel`, and `assemble_dedicated_key.hirsel`.
-use hirsel_client::codec::{CodecError, Reader, Wire, Writer, decode, encode};
+use hirsel_client::codec::{CodecError, Reader, Wire, Writer, decode};
 use hirsel_code_admission::{
-    AdmissionLimits, AssemblyRecord, ObjectKey, ObjectKind,
-    code_store::{CodeStore, Object},
-    installation::Installed as AdmissionInstalled,
-    limits, listing, packed, packed_build_key,
+    AdmissionLimits, AssemblyRecord, ObjectKey, ObjectKind, code_store::Object,
+    installation::Installed as AdmissionInstalled, limits, listing, packed, packed_build_key,
     publication::bundle_key,
 };
 use hirsel_core_driver::{
     NativeStop,
     code_admission::{ReleaseLease, RuntimeRelease},
 };
-use hirsel_core_ids::{CompilerIdentity, ContentHash, launch::GrantKind, sha256::Sha256Writer};
+use hirsel_core_ids::{CompilerIdentity, ContentHash, launch::GrantKind};
 use hirsel_core_ir::release_recipe::{ObjectRef, Recipe, Role, Serve};
 use hirsel_pkg::publication_closure::{Key, write_bundle_prefix, write_member_prefix};
 use std::collections::BTreeMap;
-use std::io::{self, Read, Write};
-use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
-
-/// `hirsel_mod::EntryRole::Callable` (`place_project.CALLABLE`)
-pub const ROLE_CALLABLE: u32 = hirsel_mod::EntryRole::Callable as u32;
-/// `hirsel_mod::EntryRole::Activation`
-pub const ROLE_ACTIVATION: u32 = hirsel_mod::EntryRole::Activation as u32;
-/// `hirsel_mod::EntryRole::LocalCallable`
-pub const ROLE_LOCAL_CALLABLE: u32 = hirsel_mod::EntryRole::LocalCallable as u32;
-/// `hirsel_mod::EntryRole::Program` (`place_project.PROGRAM`)
-pub const ROLE_PROGRAM: u32 = hirsel_mod::EntryRole::Program as u32;
-/// `hirsel_mod::EntryRole::ServingFactory`
-pub const ROLE_SERVING_FACTORY: u32 = hirsel_mod::EntryRole::ServingFactory as u32;
-/// `hirsel_mod::EntryRole::ClassInstall`
-pub const ROLE_CLASS_INSTALL: u32 = hirsel_mod::EntryRole::ClassInstall as u32;
-/// `hirsel_mod::EntryRole::Prepare`
-pub const ROLE_PREPARE: u32 = hirsel_mod::EntryRole::Prepare as u32;
+use std::io::{self, Read};
 
 /// `Inline[u8, 32]` in `std.codec`: 32 raw bytes with no length prefix.
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -141,199 +119,6 @@ hirsel_client::wire! {
     }
 }
 
-hirsel_client::wire! {
-    enum Backend {
-        0 => Direct,
-        1 => Cranelift,
-        2 => Llvm,
-    }
-}
-
-impl From<hirsel_core_ir::release_recipe::Backend> for Backend {
-    fn from(backend: hirsel_core_ir::release_recipe::Backend) -> Self {
-        match backend {
-            hirsel_core_ir::release_recipe::Backend::Cranelift => Self::Cranelift,
-            hirsel_core_ir::release_recipe::Backend::Llvm => Self::Llvm,
-        }
-    }
-}
-
-hirsel_client::wire! {
-    enum CodegenProfile {
-        0 => Debug,
-        1 => Size,
-        2 => Release,
-    }
-}
-
-impl CodegenProfile {
-    pub const fn native_default(backend: &Backend) -> Self {
-        match backend {
-            Backend::Llvm => Self::Release,
-            Backend::Direct | Backend::Cranelift => Self::Debug,
-        }
-    }
-}
-
-hirsel_client::wire! {
-    enum OutputKind {
-        0 => Executable,
-        1 => Module,
-        2 => StaticLibrary,
-    }
-}
-
-hirsel_client::wire! {
-    enum EntryMode {
-        0 => Serve,
-        1 => PackedInstall,
-    }
-}
-
-hirsel_client::wire! {
-    struct StdSideKeys {
-        key: Hash32,
-        lent_key: Option<Hash32>,
-    }
-}
-
-hirsel_client::wire! {
-    struct ToolchainInputs {
-        compiler_identity: Hash32,
-        runtime_digest: Hash32,
-        linked_runtime_digest: Hash32,
-        link_identity: Hash32,
-        toolchain_image: Hash32,
-        environment_digest: Hash32,
-        engine_library_digest: Hash32,
-        target_cpu: String,
-        llvm_features: String,
-    }
-}
-
-hirsel_client::wire! {
-    struct DedicatedOptions {
-        target: String,
-        backend: Backend,
-        codegen: CodegenProfile,
-        output_kind: OutputKind,
-        recording: bool,
-        profiling: bool,
-        debug_lines: bool,
-        place_allowance: Option<u64>,
-        stack_reserve: Option<u64>,
-        instance_limit: Option<u64>,
-        exec_grant_bases: Vec<Vec<u8>>,
-        replay: Option<Vec<u8>>,
-        logical_charge_report: Option<Vec<u8>>,
-        source_pin: Option<Hash32>,
-        guest_pin: Option<Hash32>,
-        has_foreign_grants: bool,
-        llvm_facts_disabled: bool,
-        llvm_printed_oracle: bool,
-        coverage_scope: Option<Vec<u8>>,
-        test_admission: bool,
-        store_teardown: bool,
-        capture: bool,
-        sim_world: bool,
-        entry_mode: EntryMode,
-        toolchain: ToolchainInputs,
-        std_side: Option<StdSideKeys>,
-    }
-}
-
-impl DedicatedOptions {
-    /// Mirrors `assemble_dedicated_key.development_options` and launcher `NativeOptions::development`.
-    pub fn development(
-        target: String,
-        backend: Backend,
-        recording: bool,
-        output_kind: OutputKind,
-        toolchain: ToolchainInputs,
-    ) -> Self {
-        let codegen = CodegenProfile::native_default(&backend);
-        Self {
-            target,
-            backend,
-            codegen,
-            output_kind,
-            recording,
-            profiling: false,
-            debug_lines: false,
-            place_allowance: None,
-            stack_reserve: None,
-            instance_limit: None,
-            exec_grant_bases: Vec::new(),
-            replay: None,
-            logical_charge_report: None,
-            source_pin: None,
-            guest_pin: None,
-            has_foreign_grants: false,
-            llvm_facts_disabled: false,
-            llvm_printed_oracle: false,
-            coverage_scope: None,
-            test_admission: false,
-            store_teardown: false,
-            capture: false,
-            sim_world: false,
-            entry_mode: EntryMode::Serve,
-            toolchain,
-            std_side: None,
-        }
-    }
-}
-
-hirsel_client::wire! {
-    struct DedicatedKey {
-        recipe_root: Hash32,
-        emitter: Hash32,
-        image: Hash32,
-        codegen: Hash32,
-        toolchain_fingerprint: Hash32,
-        link_closure: Hash32,
-        recording: bool,
-        packed_install: bool,
-        digest: Hash32,
-    }
-}
-
-hirsel_client::wire! {
-    struct AssembledExecutable {
-        key: DedicatedKey,
-        entry_function: u32,
-        function_count: u64,
-        code_bytes: u64,
-        image: Vec<u8>,
-        image_digest: Hash32,
-    }
-}
-
-hirsel_client::wire! {
-    struct DedicatedRequest {
-        root: Hash32,
-        frame: Vec<u8>,
-        limits: Limits,
-        options: DedicatedOptions,
-    }
-}
-
-hirsel_client::wire! {
-    enum DedicatedReply {
-        0 => Executable(executable: AssembledExecutable),
-        1 => Unexecutable(why: String),
-    }
-}
-
-pub fn assemble_packed(request: &PackedRequest) -> Result<PackedReply, String> {
-    assemble_packed_with(request, crate::packed_place)
-}
-
-pub fn assemble_packed_offline(request: &PackedRequest) -> Result<PackedReply, String> {
-    assemble_packed_with(request, |verb, input| {
-        crate::packed_place_with(verb, &["--offline-pack7"], input)
-    })
-}
-
 /// Encode a `PackedRequest` with an optional trailing `std.codec` `Bytes` payload carrying the
 /// canonical `HIRSCLOS` closure bundle for `request.recipe`.
 pub fn encode_packed_request_with_frame(
@@ -361,28 +146,6 @@ pub fn assemble_packed_with_frame(
     let extra: &[&str] = if offline { &["--offline-pack7"] } else { &[] };
     let output = crate::packed_place_with("assemble-packed", extra, input)?;
     decode(&output).map_err(|e| format!("decode assemble-packed reply: {e}"))
-}
-
-pub fn assemble_dedicated(request: &DedicatedRequest) -> Result<DedicatedReply, String> {
-    assemble_dedicated_with(request, crate::packed_place)
-}
-
-pub fn assemble_packed_with(
-    request: &PackedRequest,
-    run: impl FnOnce(&'static str, Vec<u8>) -> Result<Vec<u8>, String>,
-) -> Result<PackedReply, String> {
-    let input = encode(request).map_err(|e| format!("encode assemble-packed request: {e}"))?;
-    let output = run("assemble-packed", input)?;
-    decode(&output).map_err(|e| format!("decode assemble-packed reply: {e}"))
-}
-
-pub fn assemble_dedicated_with(
-    request: &DedicatedRequest,
-    run: impl FnOnce(&'static str, Vec<u8>) -> Result<Vec<u8>, String>,
-) -> Result<DedicatedReply, String> {
-    let input = encode(request).map_err(|e| format!("encode assemble-dedicated request: {e}"))?;
-    let output = run("assemble-dedicated", input)?;
-    decode(&output).map_err(|e| format!("decode assemble-dedicated reply: {e}"))
 }
 
 /// Encode a canonical `HIRSCLOS` closure bundle for `root`, with members sorted by `(kind, digest)`.
@@ -538,48 +301,6 @@ fn closure_bundle_with(
     encode_closure_bundle(root, members)
 }
 
-/// Build a canonical `HIRSCLOS` closure bundle for an already-decoded recipe in `code`.
-pub fn closure_bundle_for_recipe(
-    code: &CodeStore,
-    root: ContentHash,
-    recipe_bytes: &[u8],
-    recipe: &Recipe,
-    limits: &AdmissionLimits,
-) -> io::Result<Vec<u8>> {
-    closure_bundle_with(&|k, h| code.open(k, h), root, recipe_bytes, recipe, limits)
-}
-
-/// Read `root` and its entire listed closure from `code` into a canonical `HIRSCLOS` bundle.
-pub fn closure_bundle_from_store(
-    code: &CodeStore,
-    root: ContentHash,
-    limits: &AdmissionLimits,
-) -> io::Result<(Recipe, u64, Vec<u8>)> {
-    let max = limits.recipe_bytes as u64;
-    let mut recipe_bytes = Vec::new();
-    code.open(ObjectKind::Recipe, root)?
-        .take(max.saturating_add(1))
-        .read_to_end(&mut recipe_bytes)?;
-    if recipe_bytes.len() as u64 > max {
-        return Err(io::Error::new(
-            io::ErrorKind::OutOfMemory,
-            "recipe exceeds recipe_bytes limit",
-        ));
-    }
-    if Recipe::hash(&recipe_bytes) != root {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "recipe hash mismatch",
-        ));
-    }
-    let budget = limits::budget(limits, None);
-    let recipe = Recipe::decode(&recipe_bytes, &budget.debit())
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-    let len = recipe_bytes.len() as u64;
-    let frame = closure_bundle_for_recipe(code, root, &recipe_bytes, &recipe, limits)?;
-    Ok((recipe, len, frame))
-}
-
 fn bodies_with(
     open: &impl Fn(ObjectKind, ContentHash) -> io::Result<Object>,
     recipe: &Recipe,
@@ -629,15 +350,6 @@ fn bodies_with(
         bodies.push(raw);
     }
     Ok(bodies)
-}
-
-/// Read all encoded Core IR bodies referenced by `recipe` from `code`, unpacking any zstd packs.
-pub fn bodies_from_store(
-    code: &CodeStore,
-    recipe: &Recipe,
-    limits: &AdmissionLimits,
-) -> io::Result<Vec<Vec<u8>>> {
-    bodies_with(&|k, h| code.open(k, h), recipe, limits)
 }
 
 /// Build an `assemble-packed` request and its canonical `HIRSCLOS` closure bundle
@@ -800,40 +512,6 @@ pub fn verify_packed_reply(
         return Err("packed assembly record mismatch".into());
     }
     Ok((record, hmod))
-}
-
-/// Verify an `AssembledExecutable` returned by `hirsel-packed-place assemble-dedicated`, write
-/// the executable into `staging_dir/image` with mode `0o755`, and build its `AssemblyRecord`.
-pub fn stage_assembled_executable(
-    staging_dir: &Path,
-    recipe_len: u64,
-    decoded_bytes: u64,
-    executable: &AssembledExecutable,
-) -> io::Result<(PathBuf, AssemblyRecord)> {
-    let mut hasher = Sha256Writer::default();
-    hasher.write_all(&executable.image)?;
-    let actual_digest = ContentHash(hasher.finish());
-    if actual_digest != ContentHash::from(executable.image_digest) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "assembled executable digest mismatch",
-        ));
-    }
-    let path = staging_dir.join("image");
-    std::fs::write(&path, &executable.image)?;
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))?;
-    let record = AssemblyRecord::with_digest(
-        ObjectRef {
-            hash: executable.key.recipe_root.into(),
-            len: recipe_len,
-        },
-        executable.key.toolchain_fingerprint.into(),
-        executable.key.link_closure.into(),
-        decoded_bytes,
-        actual_digest,
-        executable.key.recording,
-    );
-    Ok((path, record))
 }
 
 #[cfg(test)]

@@ -286,3 +286,142 @@ fn revoked_queue_drains_superseded_replies_without_settling() -> Result[(), ()] 
     assert(list.len(pending(s)) == 2)
     Ok(())
 }
+
+@test
+fn queue_refusals_and_returned_errors_survive_until_acknowledged() -> Result[(), ()] {
+    for fault in 0 .. 3u64 {
+        let mut s = routes()
+        let stream = claim_orders(mut s)
+        let expected: wire.FateOutcome = match fault {
+            0 => LocalRefusal("HistoryUnavailable"),
+            1 => Runner(Refused(RequestMismatch), 11),
+            _ => Runner(Returned(b"\x01\x00\x00\x00E"), 11),
+        }
+        if fault == 0 {
+            assert(apply(mut s, Received(2, QueueReady(stream, 1, HistoryMissing))) == quiet())
+        } else {
+            if fault == 2 {
+                assert(apply(mut s, queued(32, 3)) == quiet())
+            }
+            let _ = apply(mut s, Received(2, QueueReady(stream, 1, Owned(7, None, None))))
+            if fault == 1 {
+                let row = reply(0, RetryNumbered(Refused(RequestMismatch)))
+                assert(apply(mut s, answers([take row])) == effect(8, Hangup))
+            } else {
+                let bad = reply(0, Decided(Returned(b"\x01\x00\x00\x00E")))
+                let ok = reply(1, Decided(Returned(b"\x00\x00\x00\x00A")))
+                let _ = apply(mut s, answers([take bad, take ok]))
+            }
+        }
+        let Batch(unit) = next_unit(mut s) else {
+            fail("missing queue results")
+        }
+        assert(unit.fates[0] == wire.Fate(intent: [31], outcome: clone(expected)))
+        if fault == 2 {
+            assert(list.len(unit.fates) == 2 && unit.fates[1].intent == [32])
+        }
+        let held = pending(s)
+        assert(list.len(held) == 1 && held[0].intent == [31] && held[0].arguments == [31])
+        assert(held[0].phase == Retained(take expected))
+        if fault == 1 {
+            assert(next_unit(mut s) == Ended(wire.PublishedEnd(reason: Fenced, fates: list.new())))
+        } else {
+            assert(phase(s) == Active)
+            assert(apply(mut s, Host(Acknowledge([31]))) == quiet() && list.is_empty(pending(s)))
+            assert(apply(mut s, Host(Acknowledge([31]))).refusal == Some(Malformed))
+            assert(apply(mut s, Host(Acknowledge([32]))).refusal == Some(Malformed))
+        }
+    }
+    Ok(())
+}
+
+@test
+fn queue_once_heads_advance_independently_only_after_publication() -> Result[(), ()] {
+    let mut s = routes()
+    assert(apply(mut s, queued(41, 5)) == effect(5, Clock))
+    let first = apply(mut s, Completed(5, Time(123)))
+    let Send(QueueResume(a)) = first.effects[0].request else {
+        fail("missing first claim")
+    }
+    assert(apply(mut s, queued(42, 5)) == quiet())
+    assert(apply(mut s, Host(Call([43], route(5), [43], Some(1000), b"other"))) == quiet())
+    let sent = apply(mut s, Received(2, QueueReady(a.stream, 1, Owned(7, None, None))))
+    assert(list.len(sent.effects) == 2 && sent.effects[0].request == Clock)
+    let Send(Call(items, _)) = sent.effects[1].request else {
+        fail("missing first head")
+    }
+    let OnceStart(1, head) = items[0] else {
+        fail("wrong first route")
+    }
+    assert(list.len(items) == 1 && head.handle == 7 && head.position == 0 && head.arg == [41])
+    let second = apply(mut s, Completed(sent.effects[0].operation, Time(123)))
+    let Send(QueueResume(b)) = second.effects[0].request else {
+        fail("missing second claim")
+    }
+    assert(a.stream != b.stream && a.binding.token != b.binding.token)
+    let other = apply(mut s, Received(2, QueueReady(b.stream, 1, Owned(8, None, None))))
+    let Send(Call(starts, _)) = other.effects[0].request else {
+        fail("missing other head")
+    }
+    let OnceStart(1, item) = starts[0] else {
+        fail("wrong second route")
+    }
+    assert(list.len(starts) == 1 && item.handle == 8 && item.position == 1 && item.arg == [43])
+    let row = reply(0, OnceDecided(Returned(b"\x00\x00\x00\x00")))
+    assert(apply(mut s, answers([take row])) == quiet())
+    let tick = apply(mut s, Host(Pull(config().hard)))
+    let Some(Page(page)) = view tick.pull else {
+        fail("missing first result")
+    }
+    let Batch(unit) = view page.unit else {
+        fail("missing batch")
+    }
+    assert(list.len(unit.fates) == 1 && unit.fates[0].intent == [41])
+    let Send(Call(next, _)) = tick.effects[0].request else {
+        fail("missing next head")
+    }
+    let OnceStart(1, last) = next[0] else {
+        fail("wrong next route")
+    }
+    assert(list.len(next) == 1 && last.handle == 7 && last.position == 2 && last.arg == [42])
+    Ok(())
+}
+
+@test
+fn queue_lost_once_head_is_unknown_before_the_next_start() -> Result[(), ()] {
+    let mut s = routes()
+    assert(apply(mut s, queued(41, 5)) == effect(5, Clock))
+    let first = apply(mut s, Completed(5, Time(123)))
+    let Send(QueueResume(a)) = first.effects[0].request else {
+        fail("missing claim")
+    }
+    assert(apply(mut s, queued(42, 5)) == quiet())
+    let _ = apply(mut s, Received(2, QueueReady(a.stream, 1, Owned(7, None, None))))
+    assert(pending(s)[0].phase == Sent(0))
+    assert(apply(mut s, Lost(2, 1006)) == quiet())
+    let Gap(_) = next_unit(mut s) else {
+        fail("missing disconnect")
+    }
+    assert(apply(mut s, Host(Reconnect)) == effect(8, Credential))
+    assert(apply(mut s, Completed(8, Credential(None))) == effect(9, Connect))
+    let _ = apply(mut s, Completed(9, Done))
+    let resumed = ready(mut s, 9)
+    let Send(QueueResume(b)) = resumed.effects[0].request else {
+        fail("missing reclaim")
+    }
+    assert(a.stream == b.stream && a.binding == b.binding && b.epoch == 2 && !b.genesis)
+    assert(apply(mut s, Received(9, QueueReady(b.stream, 2, Owned(8, None, None)))) == quiet())
+    let tick = apply(mut s, Host(Pull(config().hard)))
+    let fate = wire.Fate(intent: [41], outcome: LocallyUnknown)
+    let batch = wire.PublishedBatch(version: None, groups: list.new(), fates: [take fate])
+    assert(tick.pull == Some(Page(wire.Page(id: 2, unit: Batch(take batch)))))
+    let Send(Call(items, _)) = tick.effects[0].request else {
+        fail("missing second head")
+    }
+    let OnceStart(1, item) = items[0] else {
+        fail("wrong route")
+    }
+    assert(list.len(items) == 1 && item.epoch == 2 && item.arg == [42])
+    assert(pending(s)[0].phase == Retained(LocallyUnknown))
+    Ok(())
+}

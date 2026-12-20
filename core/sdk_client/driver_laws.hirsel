@@ -251,3 +251,211 @@ fn malformed_message_ends_only_its_attempt() -> Result[(), ()] {
     }
     Ok(())
 }
+
+fn accepted(_value: Bytes) -> bool {
+    true
+}
+
+fn outgoing(mut d: Driver) -> wire.Frame {
+    let Some(Write(id, take data)) = action(mut d, 0, 1000) else {
+        fail("missing frame")
+    }
+    completed(mut d, id, 0)
+    result.unwrap(std.codec.decode(std.codec.of(), data))
+}
+
+fn receive_frame(mut d: Driver, frame: wire.Frame) {
+    let mut data: Bytes = list.new()
+    result.unwrap(std.codec.encode(std.codec.of(), mut data, frame))
+    receive(mut d, 2, data, 0)
+}
+
+fn credit(calls: u64) -> wire.CallCredit {
+    wire.CallCredit(calls, byte_count: 1048576, share_calls: 0, share_bytes: 0)
+}
+
+fn scripted(want: wire.Want, take role: kernel.EntryRole, room: u64, offer: u32) -> Driver {
+    let entry = kernel.EntryValidation(
+        want: clone(want),
+        arguments: accepted,
+        result: accepted,
+        slots: list.new(),
+        role: take role,
+    )
+    let mut d = new(
+        kernel.PlaceConfiguration(digest: b"", target: "test", allowance: 1, entries: [take entry]),
+        13,
+    )
+    let config = wire.Open(
+        required: [SessionMemory, Live],
+        hard: wire.Budget(bytes: room + 4096, work: 1024),
+        reserve: wire.Budget(bytes: 4096, work: 64),
+    )
+    assert(submit(mut d, Open(take config), 0) == None)
+    assert(action(mut d, 0, 1000) == Some(Dial(2, None)))
+    connected(mut d, 2, 0)
+    let window = wire.WindowWant(calls: 1, byte_count: 262144, head_bytes: 0)
+    assert(outgoing(mut d) == Hello([clone(want)], window, None, offer))
+    receive_frame(
+        mut d,
+        Welcome(
+            wire.Caller(issuer: 2, subject: [1]),
+            2,
+            credit(1),
+            61440,
+            65536,
+            b"",
+            "test",
+            1,
+            123456,
+            10000,
+            wire.StoreId(hi: 7, lo: 9),
+            3,
+            wire.QueueLimits(item_bytes: 262144, positions: 64, retained_bytes: 65536),
+        ),
+    )
+    assert(action(mut d, 0, 1000) == None)
+    receive_frame(mut d, Placed(Ready(3)))
+    assert(kernel.phase(state(d)) == Active)
+    take d
+}
+
+@test
+fn queue_full_waits_then_refills_the_funded_prefix() -> Result[(), ()] {
+    let want = wire.Want(identity: [3], args_fp: 1, result_fp: 2, recovery: Some(Recovered))
+    let mut d = scripted(want, kernel.Compute, 61440, 61392)
+    for i in 1 .. 4u64 {
+        let id: u8 = int.narrow(i)
+        assert(submit(mut d, Call([id], clone(want), [id], Some(1000), b"q"), 0) == None)
+    }
+    let QueueResume(first) = outgoing(mut d) else {
+        fail("missing claim")
+    }
+    assert(first.epoch == 1 && first.history == wire.StoreId(hi: 7, lo: 9) && first.branch == 3)
+    receive_frame(mut d, QueueReady(first.stream, 1, QueueFull))
+    assert(action(mut d, 0, 1000) == None && wait_us(d, 0, 50000) == 25000)
+    wake(mut d, 24999)
+    assert(action(mut d, 24999, 1024) == None)
+    wake(mut d, 25000)
+    let QueueResume(again) = outgoing(mut d) else {
+        fail("missing second claim")
+    }
+    assert(again.epoch == 2 && again.stream == first.stream && again.binding == first.binding)
+    receive_frame(mut d, QueueReady(first.stream, 2, Owned(7, None, None)))
+    let Call(items, _) = outgoing(mut d) else {
+        fail("missing first call")
+    }
+    let NumberedStart(1, item) = items[0] else {
+        fail("wrong route")
+    }
+    assert(list.len(items) == 1 && item.position == 0 && item.arg == [1])
+    let demand = wire.WindowWant(calls: 3, byte_count: 213, head_bytes: 71)
+    assert(outgoing(mut d) == Window(2, demand, 1, 71, list.new()))
+    assert(action(mut d, 25000, 1025) == None)
+    receive_frame(mut d, Credit(2, credit(3)))
+    let Call(rest, _) = outgoing(mut d) else {
+        fail("missing refill")
+    }
+    assert(list.len(rest) == 2)
+    for i in 0 .. 2u64 {
+        let NumberedStart(1, entry) = rest[i] else {
+            fail("wrong refill route")
+        }
+        assert(entry.position == i + 1 && entry.arg == [int.narrow(i + 2)])
+    }
+    Ok(())
+}
+
+fn record_session(room: u64, offer: u32) -> Driver {
+    let want = wire.Want(identity: [7], args_fp: 1, result_fp: 2, recovery: None)
+    let mut d = scripted(want, kernel.Query, room, offer)
+    assert(submit(mut d, Subscribe(101, take want, b""), 0) == None)
+    assert(outgoing(mut d) == Subscribe(1, 3, b"", None, None, None))
+    take d
+}
+
+fn image_record(size: u64, id: u32) -> Bytes {
+    let group: wire.Group = Complete(id, std.list.filled(size - 68, 42u8), list.new(), list.new())
+    let frame: wire.Frame = Batch(
+        1,
+        Holder,
+        0,
+        [take group],
+        list.new(),
+        list.new(),
+        list.new(),
+        None,
+        None,
+    )
+    let mut data: Bytes = list.new()
+    result.unwrap(std.codec.encode(std.codec.of(), mut data, frame))
+    assert(list.len(data) == size)
+    take data
+}
+
+fn read_record(mut d: Driver) -> wire.Publication {
+    let Page(page) = pull(mut d, wire.Budget(bytes: 1000000, work: 1024), 0) else {
+        fail("missing record")
+    }
+    assert(submit(mut d, Release(page.id), 0) == None)
+    clone(page.unit)
+}
+
+fn check_record(mut d: Driver, size: u64, accepted: bool) {
+    let unit = read_record(mut d)
+    if accepted {
+        let Batch(batch) = unit else {
+            fail("missing image")
+        }
+        let Complete(101, value, _, _) = batch.groups[0] else {
+            fail("wrong subscription")
+        }
+        assert(list.len(batch.groups) == 1 && list.len(value) == size - 68)
+        assert(kernel.phase(state(d)) == Active)
+    } else {
+        assert(unit == Ended(wire.PublishedEnd(reason: Malformed, fates: list.new())))
+        assert(kernel.phase(state(d)) == Terminated)
+    }
+}
+
+@test
+fn record_offer_limits_whole_and_queued_repair_images() -> Result[(), ()] {
+    for (room, offer) in [(61440u64, 61392u64), (307200u64, 307008u64)] {
+        for size in (offer - 1) .. (offer + 2) {
+            let data = image_record(size, 1)
+            let mut d = record_session(room, int.narrow(offer))
+            receive(mut d, 2, image_record(256, 1), 0)
+            check_record(mut d, 256, true)
+            let mut offset = 0u64
+            let mut queued = 0u64
+            while offset < size {
+                let stop = order.min(offset + 41224, size)
+                let piece: wire.Frame = Piece(
+                    3,
+                    int.narrow(size),
+                    int.narrow(offset),
+                    clone(list.slice(data, offset, stop)),
+                )
+                queued += result.unwrap(std.codec.encoded_len(std.codec.of(), piece))
+                receive_frame(mut d, piece)
+                if size > offer {
+                    break
+                }
+                offset = stop
+                if offset < size {
+                    assert(pull(mut d, wire.Budget(bytes: room, work: 100), 0) == Empty)
+                }
+            }
+            if size == offer {
+                assert(queued == room)
+            }
+            check_record(mut d, size, size <= offer)
+        }
+    }
+    for size in 61391 .. 61394u64 {
+        let mut d = record_session(61440, 61392)
+        receive(mut d, 2, image_record(size, 1), 0)
+        check_record(mut d, size, size <= 61392)
+    }
+    Ok(())
+}
