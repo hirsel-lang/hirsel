@@ -1,37 +1,23 @@
 #!/usr/bin/env python3
-"""Build an isolated distribution bundle, optionally from pinned PGO and BOLT profiles.
+"""Build an isolated distribution bundle.
 
-    tools/toolchain-dist/build --train-profile DIR [--llvm-profdata /path/to/llvm-profdata]
-    tools/toolchain-dist/build --output /tmp/dist [--pgo DIR/<sha256>.profdata [--bolt DIR/<sha256>.fdata] | --thin-lto]
+    tools/toolchain-dist/build --output /tmp/dist
     tools/toolchain-dist/build --host aarch64-apple-darwin --output /tmp/dist --runtime-archives DIR [--work DIR]
-    tools/toolchain-dist/build --check-link generate|off --local
 
 A bundle build requires RELEASE_TAG. For an unpublished build, set
-RELEASE_TAG=v0.0.0-local. Stamping happens after the cached build and profile
-use, before the bundle inventory and digests are recorded. The tag never enters
-a compiler build action.
-
-Training counts differ from run to run, so a release never trains: it takes a
-PGO profile and a BOLT profile, each trained once and named by its SHA-256, and
-refuses one whose bytes do not match its name. `--train-profile` writes both;
-the BOLT profile is trained on the PGO-use compiler built from the PGO profile
-beside it, the only binary it is valid for. The aarch64 Linux compiler is not
-BOLTed, so there it writes and takes only the PGO profile. An unprofiled Linux bundle uses the pinned
-glibc 2.28 sysroot on Kiln. On an x86_64 release host, Buck cross-builds the
+RELEASE_TAG=v0.0.0-local. Stamping happens after the cached build, before the
+bundle inventory and digests are recorded. The tag never enters a compiler
+build action. A Linux bundle uses the pinned glibc 2.28 sysroot on Kiln. On an x86_64 release host, Buck cross-builds the
 release std, toolchain packages, `store_retain`, and helpers with the native
 compiler and links C and Rust on Kiln. Bundle assembly runs the x86_64 builder
 compiler over the AArch64 prefix, packing the AArch64 platform, and
 skips the local witness so the foreign target compiler is never executed on the
-build host. Profiled releases use
-`--local` on a clean runner in the pinned glibc 2.28 image. `--host aarch64-apple-darwin` builds on an Apple Silicon Mac with Cargo
-and packages runtime archives from a Linux bundle (`hcfg.py export-runtimes`). Training
-uses one tools/capped command at a time. Keep output and work outside the
-repository; profiles are never committed.
+build host. Releases use `--local` on a clean runner in the pinned glibc 2.28 image. `--host aarch64-apple-darwin` builds on an Apple Silicon Mac with Cargo
+and packages runtime archives from a Linux bundle (`hcfg.py export-runtimes`).
+Keep output and work outside the repository.
 """
 import argparse
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
-import fcntl
 import hashlib
 import json
 import os
@@ -41,7 +27,6 @@ import re
 import shutil
 import socket
 import subprocess
-import sys
 import tempfile
 import time
 
@@ -52,14 +37,11 @@ from hcfg import host_target, inventory_at, release_product
 HOST_INVENTORY = 'hirsel-host.json'
 ROOT = Path(__file__).resolve().parents[2]
 BUCK = ROOT / '.buck2/bin/buck2'
-PROFILE = Path(__file__).with_name('profile.profdata')
-BOLT_COMPILER = Path(__file__).with_name('hirsel.bolt')
 COMPILER_TARGET = '//:hirsel-native'
 COMPUTE_KIT_TARGET = '//:wasm32-compute-kit'
 PRODUCT = release_product()
 HOST_TARGET = host_target(PRODUCT['hosts'])
 RUNTIME_TARGET = f"//:desktop-runtime-archives[{HOST_TARGET.split('-')[0]}]"
-COMPILER_BOLT = HOST_TARGET != 'aarch64-unknown-linux-gnu'
 
 
 def glibc_floor(target=HOST_TARGET):
@@ -187,8 +169,7 @@ def check_shared_libraries(prefix, elfs, target):
 def check_glibc_elfs(elfs, required, *, target=HOST_TARGET):
     """Refuse any of `elfs` ((name, path) pairs) that the floor glibc's loader would
     not start, and any `required` name that is missing. The one named `hirsel` also
-    may not require std's pidfd functions. tools/toolchain-dist/link-probe runs this
-    on a probe linked as the compiler is."""
+    may not require std's pidfd functions."""
     floor = glibc_floor(target)
     ceiling = (*map(int, floor.split('.')), 0)
     seen = set()
@@ -320,66 +301,19 @@ def check_cpu_baseline(elfs, *, target=HOST_TARGET):
     print(f'dist: x86-64-v2 baseline passed for {len(executables)} executables', flush=True)
 
 
-def build_targets(mode, options, *targets, bolt='off'):
-    done = subprocess.run([str(BUCK), 'build',
-                           *options, '-c', 'hirsel.dist_pgo=' + mode, '-c', 'hirsel.dist_bolt=' + bolt,
-                           *targets, '--show-json-output'],
+def build_targets(options, *targets):
+    done = subprocess.run([str(BUCK), 'build', *options, *targets, '--show-json-output'],
                           cwd=ROOT, stdout=subprocess.PIPE, text=True, check=True)
     outputs = json.loads(done.stdout)
     return [ROOT / outputs['root' + target] for target in targets]
 
 
-def bolt(command, mode, options, work, *arguments):
-    """Link the compiler for BOLT, keep that input as `work/bolt/hirsel` and run
-    `bolt.py command INPUT RUNTIME *arguments`."""
-    compiler, runtime = build_targets(mode, options, COMPILER_TARGET, RUNTIME_TARGET, bolt='link')
-    kept = work / 'bolt'
-    if kept.exists():
-        raise SystemExit(f'{kept} exists: use a fresh work directory')
-    kept.mkdir(parents=True)
-    shutil.copyfile(compiler, kept / 'hirsel')
-    # A BOLT profile is valid only for this binary: training and every build
-    # from that profile print the same digest.
-    print(f'dist: BOLT input sha256 {sha256(kept / "hirsel")}', flush=True)
-    jobs = min(4, len(os.sched_getaffinity(0)))
-    subprocess.run([ROOT / 'tools/capped', sys.executable, ROOT / 'tools/native-toolchain/bolt.py',
-                    command, compiler, runtime, *arguments], cwd=ROOT, check=True,
-                   env=dict(os.environ, HIRSEL_JOBS=str(jobs), HIRSEL_MEMORY_LIMIT='8G'))
-
-
-def check_link(mode, options, work, bolted):
-    """Run the compiler's link gates right after its first link, before training or
-    packing: link it as `mode` does (with BOLT's relocations where it is BOLTed),
-    check it against the glibc floor and, where it is BOLTed, have llvm-bolt
-    instrument it. BOLT refuses a binary it cannot rewrite while reading it, so one
-    instrumented function shows that."""
-    (compiler,) = build_targets(mode, options, COMPILER_TARGET, bolt='link' if bolted else 'off')
-    check_glibc_elfs([('hirsel', compiler)], {'hirsel'})
-    if bolted:
-        work.mkdir(parents=True, exist_ok=True)
-        instrumented = work / 'link-check-instrumented'
-        subprocess.run([os.environ.get('LLVM_BOLT', 'llvm-bolt'), '-thread-count=1', '-relocs', compiler,
-                        '-instrument', '-funcs=main', '-o', instrumented], check=True)
-        instrumented.unlink()
-        print(f'dist: llvm-bolt accepts the {HOST_TARGET} compiler link', flush=True)
-    print(f'dist: {HOST_TARGET} compiler link gates passed', flush=True)
-
-
-def build(mode, output, options, work, *, fdata=None, linux_only=False):
+def build(output, options, *, linux_only=False):
     # //:hirsel-toolchain-dist already builds //:wasm32-compute-kit through
     # //:hirsel-toolchain-base; install that verified kit directly instead of
     # downloading and unpacking LLVM source a second time.
     label = '//:hirsel-toolchain-linux-dist' if linux_only else '//:hirsel-toolchain-dist'
-    targets = (label, COMPUTE_KIT_TARGET)
-    if fdata is not None:
-        try:
-            bolt('compiler', mode, options, work, BOLT_COMPILER, '--fdata', fdata)
-            shutil.copyfile(BOLT_COMPILER, work / 'bolt/hirsel.bolt')
-            bundle, compute_kit = build_targets(mode, options, *targets, bolt='use')
-        finally:
-            BOLT_COMPILER.unlink(missing_ok=True)
-    else:
-        bundle, compute_kit = build_targets(mode, options, *targets)
+    bundle, compute_kit = build_targets(options, label, COMPUTE_KIT_TARGET)
     shutil.copytree(bundle, output, dirs_exist_ok=True)
     shutil.copytree(compute_kit, output / 'compute')
 
@@ -569,80 +503,6 @@ def accept_fresh(passed, prefix, targets):
     print('dist: fresh-root acceptance passed', flush=True)
 
 
-def pinned_profile(path, suffix):
-    """The profile's bytes must hash to its name, `<sha256><suffix>`."""
-    stem = path.name.removesuffix(suffix)
-    if not re.fullmatch(r'[0-9a-f]{64}', stem) or path.suffix != suffix:
-        raise SystemExit(f'{path}: a pinned profile is named <sha256>{suffix}')
-    if (actual := sha256(path)) != stem:
-        raise SystemExit(f'{path}: bytes hash to {actual}, not the pinned {stem}')
-    return path
-
-
-def pin(path, output, suffix):
-    pinned = output / (sha256(path) + suffix)
-    shutil.copyfile(path, pinned)
-    print(pinned, flush=True)
-
-
-def build_training_prefix(output, options, work, jobs):
-    """Install only the host compiler, core, and std needed by tools/toolchain-dist/train."""
-    compiler, runtime, kit = build_targets(
-        'generate', options, COMPILER_TARGET, RUNTIME_TARGET, '//tools/buck2/native-toolchain:kit')
-    scratch = work / 'train-install'
-    if scratch.exists():
-        shutil.rmtree(scratch)
-    scratch.mkdir(parents=True)
-    # Keep profile counters from prefix setup out of the training raw directory and checkout.
-    install_env = dict(os.environ, TMPDIR=str(scratch), XDG_CACHE_HOME=str(scratch / 'cache'),
-                       XDG_STATE_HOME=str(scratch / 'state'),
-                       HIRSEL_JOBS=str(jobs), HIRSEL_MEMORY_LIMIT='6G',
-                       LLVM_PROFILE_FILE=str(scratch / 'install-%m-%p.profraw'))
-    output.mkdir(parents=True, exist_ok=True)
-    try:
-        subprocess.run([compiler, 'core-product', '--install', output],
-                       cwd=ROOT, env=install_env, stdout=subprocess.DEVNULL, check=True)
-        subprocess.run([compiler, 'std-product', '--install', output,
-                        '--link-kit', kit, '--target', HOST_TARGET, '--runtime', runtime],
-                       cwd=ROOT, env=install_env, stdout=subprocess.DEVNULL, check=True)
-    finally:
-        shutil.rmtree(scratch, ignore_errors=True)
-
-
-def train(output, work, options, cpu, profdata, jobs):
-    """Train both profiles once: write `output/<sha256>.profdata`, then build the
-    PGO-use compiler from it, train BOLT on that binary and write
-    `output/<sha256>.fdata`, on a host whose compiler is BOLTed."""
-    if profdata is None:
-        profdata = subprocess.check_output([str(ROOT / 'tools/toolchain-dist/profile-tools')], text=True).strip()
-    work.mkdir(parents=True, exist_ok=True)
-    instrumented = work / 'instrumented'
-    raw = work / 'raw'
-    if raw.exists():
-        raise SystemExit(f'{raw} exists: use a fresh work directory to avoid stale profiles')
-    build_training_prefix(instrumented, options, work, jobs)
-    subprocess.run([str(ROOT / 'tools/toolchain-dist/train'), '--toolchain', str(instrumented),
-                    '--work', str(work / 'corpus'), '--raw', str(raw), '--cpu', str(cpu)], cwd=ROOT, check=True)
-    profiles = sorted(raw.glob('*.profraw'))
-    if not profiles or any(p.stat().st_size == 0 for p in profiles):
-        raise SystemExit('training left an empty or missing raw profile')
-    merged = work / 'merged.profdata'
-    subprocess.run([str(ROOT / 'tools/capped'), profdata, 'merge',
-                    '-o', str(merged), *map(str, profiles)],
-                   env=dict(os.environ, HIRSEL_JOBS='1'), check=True)
-    subprocess.run([profdata, 'show', str(merged)], check=True)
-    output.mkdir(parents=True, exist_ok=True)
-    pin(merged, output, '.profdata')
-    shutil.copyfile(merged, PROFILE)
-    if not COMPILER_BOLT:
-        print(f'dist: no BOLT profile on {HOST_TARGET}: BOLT cannot keep the Cortex-A53 '
-              'erratum 843419 workaround', flush=True)
-        return
-    fdata = work / 'merged.fdata'
-    bolt('compiler-profile', 'use', options, work, fdata)
-    pin(fdata, output, '.fdata')
-
-
 def builder_compiler(options):
     """The x86_64 builder compiler a cross bundle's AArch64 std was prebuilt with
     (toolchain_dist.bzl `_arm_cross_dep`): the build host runs it over the
@@ -651,7 +511,7 @@ def builder_compiler(options):
     this one's equals the shipped compiler's; only its libLLVM file differs."""
     # `options` opens with the target platform main chose for the bundle.
     builder = ['--target-platforms', '//tools/buck2:dist-floor-' + HOST_TARGET.split('-')[0], *options[2:]]
-    (compiler,) = build_targets('off', builder, COMPILER_TARGET)
+    (compiler,) = build_targets(builder, COMPILER_TARGET)
     return compiler
 
 
@@ -720,7 +580,7 @@ def stamp(images, compiler, tag, *, darwin):
         copy.replace(compiler)
 
 
-def manifest(output, release_tag, mode, fdata, *, images, darwin_llvm=None, target=HOST_TARGET, builder=None, thin=False,
+def manifest(output, release_tag, *, images, darwin_llvm=None, target=HOST_TARGET, builder=None,
              linux_only=False, docs_signing_key=None, docs_trust_root=None, docs_trust_keys=None, platform_seals=None):
     """Stamp the prefix and complete its record. A cross bundle (`target` other
     than the host) passes `builder`, the host compiler that produces its docs and
@@ -773,8 +633,6 @@ def manifest(output, release_tag, mode, fdata, *, images, darwin_llvm=None, targ
                   embedded_version=version,
                   commit=commit,
                   patch_sha256=hashlib.sha256(command('git', 'diff', 'HEAD').encode()).hexdigest(),
-                  profile='dist', pgo=mode, lto='thin' if thin else 'fat', codegen_units=1,
-                  training='hirsel new project: check, Cranelift, LLVM' if darwin_llvm is None else None,
                   generation_lease=1,
                   hirsel_sha256=files['hirsel'],
                   compute_kit=subtree('compute/'),
@@ -784,19 +642,7 @@ def manifest(output, release_tag, mode, fdata, *, images, darwin_llvm=None, targ
         record['docs_manifest_sha256'] = digest(docs_manifest)
     if linux_only:
         record['linux_only'] = True
-    if mode == 'use':
-        record['profdata_sha256'] = digest(output / 'hirsel.profdata')
-    record['fdata_sha256'] = digest(fdata) if fdata else None
     build_record.write_text(json.dumps(record, indent=2) + '\n')
-
-
-@contextmanager
-def profile_lock():
-    # serialize pipeline writers in this checkout; each lane has its own file.
-    lock = ROOT / '.buck2/dist-pgo.lock'
-    with lock.open('w') as handle:
-        fcntl.flock(handle, fcntl.LOCK_EX)
-        yield
 
 
 def main():
@@ -804,15 +650,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     action = parser.add_mutually_exclusive_group(required=True)
     action.add_argument('--output', type=Path)
-    action.add_argument('--train-profile', type=Path, metavar='DIR',
-                        help='train once and write DIR/<sha256>.profdata for --pgo')
     action.add_argument('--check-fresh', type=Path, metavar='PREFIX',
                         help='check the glibc floor, the x86-64-v2 baseline and fresh-machine behavior (requires readelf and bwrap)')
     action.add_argument('--check-glibc', type=Path, metavar='PREFIX',
                         help='check the glibc floor and the x86-64-v2 baseline on an existing bundle (requires readelf)')
-    action.add_argument('--check-link', choices=['generate', 'off'], metavar='MODE',
-                        help="link the compiler as PGO mode MODE (generate or off) does and run the release's "
-                             'glibc and BOLT gates on it, before any training or packing')
     parser.add_argument('--check-worker', type=Path, metavar='WORKER', action='append', default=[],
                         help='also check a worker against the Linux glibc floor (repeatable)')
     parser.add_argument('--host', choices=[darwin_host.TARGET],
@@ -820,22 +661,13 @@ def main():
     parser.add_argument('--runtime-archives', type=Path, metavar='DIR',
                         help='for a Darwin build, use archives exported on Linux with hcfg.py export-runtimes')
     parser.add_argument('--work', type=Path)
-    parser.add_argument('--pgo', type=Path, metavar='PROFILE',
-                        help='use this pinned profile, named <sha256>.profdata (from --train-profile)')
-    parser.add_argument('--bolt', type=Path, metavar='FDATA',
-                        help='rewrite the compiler with llvm-bolt from this pinned profile, named <sha256>.fdata '
-                             '(from --train-profile, beside the --pgo profile)')
-    parser.add_argument('--cpu', type=int, default=8)
     parser.add_argument('--local', action='store_true', help='build locally without the remote action cache')
     parser.add_argument('--linux-only', action='store_true', help='assemble only Linux targets for a release')
     parser.add_argument('--linux-target', choices=[target for target, row in PRODUCT['hosts'].items()
                                                    if row['platform'].startswith('Linux-')],
                         help='Linux archive host triple (default: native host)')
     parser.add_argument('--num-threads', type=int, help='Buck2 execution threads')
-    parser.add_argument('--thin-lto', action='store_true',
-                        help='link the compiler with ThinLTO instead of fat LTO (the unprofiled hourly canary)')
-    parser.add_argument('--buck-report', type=Path, help='write the Buck2 report for an unprofiled Linux bundle')
-    parser.add_argument('--llvm-profdata', help='llvm-profdata matching the pinned rustc, for --train-profile')
+    parser.add_argument('--buck-report', type=Path, help='write the Buck2 report for a Linux bundle')
     parser.add_argument('--platform-seals', type=Path,
                         help='public platform pack signatures from the release being reproduced')
     parser.add_argument('--docs-signing-key', type=Path,
@@ -863,32 +695,18 @@ def main():
     target = args.linux_target or HOST_TARGET
     if args.linux_target and args.local and target != HOST_TARGET:
         parser.error('--local requires the native Linux host')
-    if not args.local and (args.train_profile or args.pgo or args.check_link == 'generate'):
-        parser.error('profiled Linux builds require --local in the pinned release image')
-    if (args.bolt or args.pgo) and args.output is None:
-        parser.error('--bolt and --pgo require --output')
-    if args.bolt and not args.pgo:
-        parser.error('--bolt requires --pgo: a BOLT profile is trained on the PGO-use compiler')
-    if args.bolt and not COMPILER_BOLT:
-        parser.error(f'the {HOST_TARGET} compiler is not BOLTed: BOLT cannot keep the Cortex-A53 '
-                     'erratum 843419 workaround its link applies')
-    if args.thin_lto and (args.pgo or args.train_profile or args.output is None):
-        parser.error('--thin-lto builds an unprofiled --output bundle; profiled releases link fat')
-    if args.buck_report is not None and (args.output is None or args.host or args.pgo):
-        parser.error('--buck-report requires an unprofiled Linux --output bundle')
-    if args.llvm_profdata and args.train_profile is None:
-        parser.error('--llvm-profdata requires --train-profile')
+    if args.buck_report is not None and (args.output is None or args.host):
+        parser.error('--buck-report requires a Linux --output bundle')
     if args.runtime_archives is not None and (args.host is None or args.output is None):
         parser.error('--runtime-archives requires --host and --output')
     release_tag = os.environ.get('RELEASE_TAG', '').strip()
     if args.output is not None and not release_tag.removeprefix('v').strip():
         parser.error('set RELEASE_TAG to the release tag or an explicit unpublished tag such as v0.0.0-local')
-    if args.output is not None or args.train_profile is not None or args.check_link is not None:
+    if args.output is not None:
         if args.local and args.host is None and (refusal := floor_link_host()):
             parser.error(refusal)
     if args.host is not None:
-        if (args.pgo or args.bolt or args.local or args.linux_target or args.linux_only or args.num_threads or args.train_profile
-                or args.thin_lto or args.check_glibc or args.check_link):
+        if args.local or args.linux_target or args.linux_only or args.num_threads or args.check_glibc:
             parser.error('--host takes --output with --runtime-archives, or --check-fresh, and optionally --work')
         def accept(passed, prefix):
             accept_fresh(passed, prefix, {darwin_host.TARGET})
@@ -909,7 +727,7 @@ def main():
         work = args.work.resolve() if args.work else output.with_name(output.name + '-work')
         images = release_images(work)
         llvm = darwin_host.build(output, work, archives, images)
-        manifest(output, release_tag, 'off', None, images=images, darwin_llvm=llvm, target=darwin_host.TARGET, **docs_opts)
+        manifest(output, release_tag, images=images, darwin_llvm=llvm, target=darwin_host.TARGET, **docs_opts)
         darwin_host.check(output, images, FRESH_SEQUENCE, accept, relocation_witness)
         return
     if args.check_glibc is not None or args.check_fresh is not None:
@@ -921,57 +739,31 @@ def main():
         if args.check_fresh is not None:
             fresh_witness(prefix, linux_only=args.linux_only)
         return
-    profile = pinned_profile(args.pgo.resolve(), '.profdata') if args.pgo else None
-    fdata = pinned_profile(args.bolt.resolve(), '.fdata') if args.bolt else None
-    if args.check_link is not None:
-        work = (args.work or Path(tempfile.mkdtemp(prefix='hirsel-check-link-'))).resolve()
-    else:
-        output = (args.output or args.train_profile).resolve()
-        if args.output is not None and output.exists():
-            parser.error('output already exists; use a fresh directory')
-        if output.is_relative_to(ROOT):
-            parser.error('output must be outside the checkout')
-        work = args.work.resolve() if args.work else output.with_name(output.name + '-work')
+    output = args.output.resolve()
+    if output.exists():
+        parser.error('output already exists; use a fresh directory')
+    if output.is_relative_to(ROOT):
+        parser.error('output must be outside the checkout')
+    work = args.work.resolve() if args.work else output.with_name(output.name + '-work')
     prepare = ['python3', 'tools/buck2/prepare.py']
     platform = 'dist' if args.local else 'dist-floor-' + target.split('-')[0]
     options = ['--target-platforms', '//tools/buck2:' + platform]
     if args.local:
         prepare.append('--local')
         options.append('--no-remote-cache')
-    if args.thin_lto:
-        options.extend(['-c', 'hirsel.dist_lto=thin'])
     if args.num_threads is not None:
         options.extend(['--num-threads', str(args.num_threads)])
     if args.buck_report is not None:
         options.extend(['--build-report', str(args.buck_report.resolve())])
-    bundle_jobs = 1
-    if args.local and args.num_threads and args.num_threads > 1:
-        bundle_jobs = min(args.num_threads, len(os.sched_getaffinity(0)))
     subprocess.run(prepare, cwd=ROOT, check=True)
-    if args.check_link is not None:
-        check_link(args.check_link, options, work, args.local and COMPILER_BOLT)
-        return
-    if args.train_profile is not None:
-        with profile_lock():
-            train(output, work, options, args.cpu, args.llvm_profdata, bundle_jobs)
-        return
     # The receiver binds the same release core as the compiler stamped by manifest().
     options.extend(['-c', 'hirsel.dist_version=' + release_tag.removeprefix('v').split('-')[0].split('+')[0]])
     images = release_images(work)
-    if profile is None:
-        build('off', output, options, work, linux_only=args.linux_only)
-        builder = builder_compiler(options) if target != HOST_TARGET else None
-        manifest(output, release_tag, 'off', None, images=images, target=target, builder=builder, thin=args.thin_lto,
-                 linux_only=args.linux_only, **docs_opts)
-        witness(output, target)
-        return
-    with profile_lock():
-        shutil.copyfile(profile, PROFILE)
-        build('use', output, options, work, fdata=fdata, linux_only=args.linux_only)
-        shutil.copyfile(profile, output / 'hirsel.profdata')
-        manifest(output, release_tag, 'use', fdata, images=images, linux_only=args.linux_only, **docs_opts)
-        witness(output, target)
-
+    build(output, options, linux_only=args.linux_only)
+    builder = builder_compiler(options) if target != HOST_TARGET else None
+    manifest(output, release_tag, images=images, target=target, builder=builder,
+             linux_only=args.linux_only, **docs_opts)
+    witness(output, target)
 
 if __name__ == '__main__':
     main()

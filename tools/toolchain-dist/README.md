@@ -69,33 +69,6 @@ and pass the absolute path in `hirsel_embed_config.exec_helper`. If a macOS
 app uses App Sandbox, copy the helper into the app as nested code, sign it with
 the App Sandbox inherit entitlement, and pass the path of that copy.
 
-The `//tools/buck2:dist` platform and Cargo `--profile dist` use fat LTO and
-one codegen unit. The hourly canary builds with `build --thin-lto`
-(`hirsel.dist_lto=thin`) and links ThinLTO instead; profiled releases stay fat. The CLI already uses mimalloc v3 (`mimalloc 0.1.52`,
-`libmimalloc-sys 0.1.49`, Buck2's v3/static.c fixup). Developer dev/release,
-test tools, build scripts, proc macros and native runtime profiles stay unchanged.
-No target CPU, panic policy or hot/cold linker grouping is changed.
-
-PGO instruments Rust code, including third-party Rust libraries. The C mimalloc
-fixup stays unchanged. Both passes use the same dist platform, resource requests,
-fat LTO, strip setting and crate metadata: Buck2's `_metadata` keys symbols by
-target and configuration hash. `hirsel.dist_pgo=generate|use` changes action
-flags and inputs, not that platform. `profile.profdata` is a declared, ignored
-Buck2 source, so its content participates in remote action keys. A checkout lock
-serializes profile writers. Do not edit the tree between PGO passes.
-
-Training counts differ from run to run (about 0.02%, from the compiler's own
-scheduling), so two builds that each train produce different compilers. A
-release therefore never trains. `build --train-profile DIR` instruments, trains
-and merges once and writes `DIR/<sha256>.profdata`; `build --pgo
-DIR/<sha256>.profdata` takes that file as a pinned input and refuses one whose
-bytes do not hash to its name. `--pgo` without a profile is refused: a build
-that trains cannot be reproduced, so it is not offered.
-
-Training checks the retained native hello source and builds it with Cranelift and LLVM. Each command uses tools/capped and must return zero with a nonempty `.profraw`. The default CPU is 8; timing cores 12-15 and 28-31 are refused. The program cache is disabled. The matching profile tools come from the pinned Rust llvm-tools archive. `--llvm-profdata` can select an installed matching tool.
-
-The PGO pipeline retains the existing tsrs training structure: instrument, run ordinary source commands, require nonempty profiles, merge, and rebuild with matching symbol metadata.
-
 Set `RELEASE_TAG` for bundle builds. Use an explicit unpublished tag, such as
 `v0.0.0-local`, for local builds. The final bundle writes the tag into
 the compiler's reserved version slot and records the same version in
@@ -121,60 +94,9 @@ GitHub Actions candidate workflows (`release.yml`, `_dist-pipeline.yml`,
 `release-macos.yml`) hold no signing key by design and therefore require no new CI
 secret.
 
-An unprofiled Linux bundle links on Kiln against the pinned glibc 2.28
-sysroot. The profiled build and training use `--local` inside the pinned
-manylinux_2_28 image, where the system glibc is 2.28. Source
-`linux-release-setup.sh` inside that image before running either command.
-
-`tools/toolchain-dist/build --pgo DIR/<sha256>.profdata --bolt DIR/<sha256>.fdata`
-rewrites the PGO-use compiler with the same BOLT options and release workloads
-as the engine library, from a pinned BOLT profile. BOLT's training counts
-differ from run to run like PGO's (about 0.008%), so, as with PGO, a release
-never trains: `--train-profile DIR` writes the BOLT profile beside the PGO one,
-trained on the PGO-use compiler that profile builds, and `--bolt` refuses bytes
-that do not hash to the name. A BOLT profile is valid only for the exact binary
-it was trained on, so `--bolt` requires `--pgo` and the two must come from one
-`--train-profile` run at the same source. Training and every build print `dist: BOLT input sha256`; the
-digests match when the profile fits. `hirsel-build.json` records
-`profdata_sha256` and `fdata_sha256`. Install the pinned tools with
-`tools/native-toolchain/install --bolt-tools DIR` and put `DIR/bin` on PATH.
-The bundle builds its installed package products after the rewrite, using the
-resulting compiler and its build ID. Training instruments the compiler in
-16 MiB address groups and merges the profiles. The compiler's DWARF is
-decompressed for the rewrite and compressed again for the distribution. The
-work directory (`--work`, default `OUTPUT-work`) keeps `bolt/hirsel` (BOLT's input) and
-`bolt/hirsel.bolt` (its output). Before the rewrite is kept, BOLT's input and
-output each build every M1 program, which the profile never sees (it trains on
-the release std and cold LangArena only); the build fails unless each program's
-`.text` is byte-identical, and both sides' user CPU time is printed, ungated.
-The nightly board builds with `DIST_BOLT=off`, so it never measures this
-compiler; the benchmarks page in the separate hirsel-site repository says so. The
-compiler is rewritten with `--bolt-info=0`: BOLT's note records its command line, which names temporary
-directories. Given one input and one profile, the rewrite is byte-identical.
-
-The aarch64 Linux compiler is not BOLTed. rustc's `aarch64-unknown-linux-gnu`
-target links every executable with `--fix-cortex-a53-843419`, which patches
-erratum-prone ADRP sequences at their linked addresses; BOLT moves that code and
-cannot keep the workaround, and Cortex-A53 hosts (Raspberry Pi 3 and many boards)
-are supported. There `--train-profile` writes only the PGO profile, `--bolt` is
-refused, and `hirsel-build.json` records no `fdata_sha256`.
-
-The ARM64 link gates run first. `build-linux` starts with `build --check-link
-generate` (Nightly: `off`), which links the compiler as the job's first build does,
-then runs the glibc gate on it and, on a host whose compiler is BOLTed, `llvm-bolt -instrument`. Before any of that,
-`tools/ci-dispatch` runs `link-probe/check` on the dispatching machine: Buck2
-cross-links a small `std::process` program for `//tools/buck2:dist-aarch64`
-with the compiler's dist link flags and the floor sysroot, runs the same glibc
-gate, and, when the ARM64 compiler is BOLTed, the pinned ARM64 llvm-bolt in the
-release image under qemu. The probe carries one Cortex-A53 erratum 843419 site,
-so a link that applies the workaround always shows the veneer BOLT refuses.
-
-After Buck preparation, run `tools/toolchain-dist/link-probe/check --floor` to
-link the probe on Kiln with the `dist-floor-x86_64` and `dist-floor-aarch64`
-platforms. They use the pinned Debian glibc 2.28 sysroots, GCC startup and
-runtime objects, libstdc++ 8 libraries, and the pinned LLD. The LLVM bridge uses
-the existing pinned libstdc++ 13 headers against those sysroots. The ARM64 link
-also takes the outlined atomic routines from the pinned Arm GNU toolchain.
+A `--local` Linux bundle builds inside the pinned manylinux_2_28 image, where
+the system glibc is 2.28. Source `linux-release-setup.sh` inside that image
+first. Without `--local` it links on Kiln against the pinned glibc 2.28 sysroot.
 
 ### Release decision
 
@@ -233,10 +155,10 @@ python3 -B tools/toolchain-dist/fixtures/verification.py --case approval,resume
 The stable release workflow starts with a fast `plan` job for the version,
 host matrix, notices, installer and compute size gates. It runs the full Linux
 suite and calls `_dist-pipeline.yml` for the Linux build, assembly and smoke.
-Nightly calls the same workflow with profiles off. Stable Linux builds run
+Nightly calls the same workflow. Stable Linux builds run
 in the pinned manylinux image on clean GitHub runners. Release validation
 verifies the published archive checksum before the stable reproducibility
-build with the published profiles.
+build.
 
 The signing host cuts a prerelease with
 `tools/toolchain-dist/cut pre TAG --commit SHA --key KEY`. SHA must be the head
@@ -455,9 +377,8 @@ under `env -i` (PATH holding only the prefix, `/usr/bin` and `/bin`), then build
 the relocation program on both backends and checks every program it built.
 
 `tools/toolchain-dist/check-repro --tag TAG --archive hirsel-TAG-x86_64-unknown-linux-gnu.tar.gz
---pgo <sha256>.profdata --bolt <sha256>.fdata --output DIR` rebuilds the tag in a
-fresh local checkout with separate Buck2 state, from the release's own pinned
-profiles, and keeps the bundle under `DIR/rebuilt`. It compares every archive
+--output DIR` rebuilds the tag in a fresh local checkout and keeps the bundle
+under `DIR/rebuilt`. It compares every archive
 member with the rebuild: paths, kinds, permission bits, link targets and bytes,
 reporting the first differing byte offset in each changed file, starting at zero.
 The tag's own packer stages the fixture pair and produces a fresh host archive

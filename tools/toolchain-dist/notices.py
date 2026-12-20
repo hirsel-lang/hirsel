@@ -33,8 +33,8 @@ SOURCES = Path(__file__).with_name('notice-sources.json')
 LICENSE_NAME = re.compile(r'^(licen[cs]e|copying|copyright|notice)([._-].*)?$', re.I)
 NOTICES = 'NOTICES.md'
 NATIVE_SKIP = {'test', 'tests', 'unittests', 'docs', 'utils'}
-# Written only by a PGO-use build, or when the signed offline docs sidecar is bundled.
-OPTIONAL_ENTRIES = {'hirsel.profdata', 'share'}
+# Written only when the signed offline docs sidecar is bundled.
+OPTIONAL_ENTRIES = {'share'}
 
 
 class NoticeRefusal(ValueError):
@@ -405,7 +405,7 @@ def collect_darwin(bundle, llvm_tree):
     sources, llvm = notice_sources(TARGET)
     files = sources['files']
     del files['libexec/hirsel/.hirsel-debug/*.debug']
-    del files['link/kit/*-linux-gnu/*'], files['link/kit/aarch64-apple-ios*/*.tbd'], files['hirsel.profdata']
+    del files['link/kit/*-linux-gnu/*'], files['link/kit/aarch64-apple-ios*/*.tbd']
     files['bin/ld.lld'] = dict(native='darwin_llvm', contents='the Mach-O linker')
     for path in ('bin/llvm-ar', 'bin/llvm-objcopy'):
         if (llvm_tree / path).is_file():

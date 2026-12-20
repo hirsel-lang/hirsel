@@ -1,16 +1,5 @@
 #!/usr/bin/env python3
-"""Instrument, train and optimize the release compiler or its libLLVM with BOLT.
-
-The compiler is trained and rewritten in separate steps: `compiler-profile`
-writes the merged profile, and `compiler` rewrites from a given profile. A
-release rewrites from a pinned profile, because training counts differ from
-run to run; the profile is valid only for the exact binary it was trained on.
-
-A BOLTed compiler must emit what its input emits on programs its profile never saw:
-every M1 program, outside WORKLOADS. Both compilers build each as a release executable
-and every .text section must be byte-identical; the builds' total user CPU time on each
-side is printed, not gated.
-"""
+"""Instrument, train and optimize the compiler's engine libLLVM with BOLT."""
 
 import argparse
 from collections import Counter
@@ -23,15 +12,12 @@ import shutil
 import subprocess
 import tempfile
 
-from engine_llvm import CC, ENGINE, ROOT, TARGET, TREE, arena, m1_programs, shadow, shadow_engine, shadow_environment
+from engine_llvm import CC, TARGET, arena, shadow, shadow_engine, shadow_environment
 
-LLVM = ROOT / TREE / ENGINE
-OBJCOPY = CC.with_name('llvm-objcopy')
 # BOLT keeps the disassembled functions and their instrumentation tables in
 # memory. Profile 16 MiB of code at a time under the 8 GiB cap.
 INSTRUMENTATION_SHARD_BYTES = 16 << 20
 WORKLOADS = {'release std', 'cold LangArena'}
-HELD_OUT = 'M1'
 # rustc src/tools/opt-dist/src/bolt.rs, on x86-64.
 OPTIMIZE = [
     '-reorder-blocks=ext-tsp', '-reorder-functions=cdsort',
@@ -82,32 +68,6 @@ def train(compiler, runtime, work, profile):
     return recorded
 
 
-def held_out(compilers, runtime, work):
-    """Build the HELD_OUT programs with each compiler; fail unless their .text sections are identical."""
-    text, seconds = {}, {}
-    for side, compiler in compilers.items():
-        folder = work / f'held-out-{side}'
-        folder.mkdir()
-        exe = shadow(LLVM.parent, compiler, folder / 'shadow')
-        env = shadow_environment(exe) | dict(XDG_CACHE_HOME=str(folder / 'cache'),
-                                            XDG_STATE_HOME=str(folder / 'state'), XDG_DATA_HOME=str(folder / 'data'))
-        package = publish_std(exe, folder, env)
-        before = resource.getrusage(resource.RUSAGE_CHILDREN).ru_utime
-        text[side] = {}
-        for tag, arguments in m1_programs(folder):
-            run(release(exe, runtime, package, arguments, folder, tag + '-store', tag), folder, env)
-            section = folder / f'{tag}.text'
-            run([OBJCOPY, f'--dump-section=.text={section}', folder / tag, folder / f'{tag}.copy'], folder)
-            text[side][tag] = section.read_bytes()
-        seconds[side] = resource.getrusage(resource.RUSAGE_CHILDREN).ru_utime - before
-        shutil.rmtree(folder)
-    print(f"bolt: held-out {HELD_OUT} build user CPU {seconds['input']:.2f} s input, "
-          f"{seconds['bolt']:.2f} s BOLTed", flush=True)
-    if differing := sorted(tag for tag in text['input'] if text['input'][tag] != text['bolt'][tag]):
-        raise RuntimeError(f'the BOLTed compiler emits different .text on held-out {", ".join(differing)}')
-    return seconds
-
-
 def instrumentation_shards(source, work):
     """Partition defined function symbols by address so aliases stay together."""
     symbols = subprocess.check_output(
@@ -138,10 +98,8 @@ def instrumentation_shards(source, work):
         yield batch, [f'-funcs-file-no-regex={selection}']
 
 
-def optimize(kind, compiler, library, runtime, output, *, data=None, profile_only=False):
-    """Rewrite `library` (or, for the compiler, `compiler`) into `output`. Train
-    a profile unless `data` gives one; with `profile_only`, write the merged
-    profile to `output` instead of rewriting."""
+def optimize(compiler, library, runtime, output):
+    """Train a profile of `library` on WORKLOADS and rewrite it into `output`."""
     # LangArena opens more files than Docker's default soft descriptor limit.
     _, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
     resource.setrlimit(resource.RLIMIT_NOFILE, (hard, hard))
@@ -150,38 +108,24 @@ def optimize(kind, compiler, library, runtime, output, *, data=None, profile_onl
     tool = [bolt, '-thread-count=1', '-relocs']
     with tempfile.TemporaryDirectory(prefix='hirsel-bolt-') as scratch:
         work = Path(scratch)
-        source = compiler if kind == 'compiler' else library
-        if kind == 'compiler' and not profile_only:
-            # BOLT updates DWARF addresses in uncompressed sections.
-            source = work / 'hirsel'
-            run([OBJCOPY, '--decompress-debug-sections', compiler, source], work)
-        profile = data if data is not None else profile_of(kind, compiler, library, runtime, source, tool, work)
-        if profile_only:
-            shutil.copyfile(profile, output)
-            return
+        profile = profile_of(compiler, library, runtime, tool, work)
         with tempfile.TemporaryDirectory(prefix='.bolt-', dir=output.parent) as staging:
             candidate = Path(staging) / output.name
-            # BOLT's note records its command line, whose paths are temporary
-            # directories; the shipped compiler must not depend on them.
-            note = ['--bolt-info=0'] if kind == 'compiler' else []
-            run([*tool, source, '-data', profile, *OPTIMIZE, *note, '-o', candidate], work)
-            if kind == 'compiler':
-                run([OBJCOPY, '--compress-debug-sections=zlib', candidate], work)
-                held_out({'input': compiler, 'bolt': candidate}, runtime, work)
+            run([*tool, library, '-data', profile, *OPTIMIZE, '-o', candidate], work)
             candidate.replace(output)
 
 
-def profile_of(kind, compiler, library, runtime, source, tool, work):
-    """Instrument `source`, train it on WORKLOADS and return the merged profile in `work`."""
+def profile_of(compiler, library, runtime, tool, work):
+    """Instrument `library`, train it on WORKLOADS and return the merged profile in `work`."""
     merge = os.environ.get('MERGE_FDATA', 'merge-fdata')
     instrumented = shadow(library.parent, compiler, work / 'shadow')
-    target = instrumented if kind == 'compiler' else shadow_engine(instrumented)
+    target = shadow_engine(instrumented)
     staged = target.with_name('instrumented')
     recorded = set()
-    for batch, selection in instrumentation_shards(source, work):
-        print(f'bolt: instrumenting {kind} function group {batch.name}', flush=True)
+    for batch, selection in instrumentation_shards(library, work):
+        print(f'bolt: instrumenting engine function group {batch.name}', flush=True)
         profile = batch / 'prof.fdata'
-        run([*tool, source, '-instrument', *selection, f'-instrumentation-binpath={target}',
+        run([*tool, library, '-instrument', *selection, f'-instrumentation-binpath={target}',
              f'-instrumentation-file={profile}', '-instrumentation-file-append-pid', '-o', staged], work)
         staged.replace(target)
         recorded.update(train(instrumented, runtime, batch / 'training', profile))
@@ -207,26 +151,12 @@ def main():
     engine.add_argument('library', type=Path)
     engine.add_argument('output', type=Path)
     engine.add_argument('--artifacts', type=Path, required=True)
-    profile = commands.add_parser('compiler-profile', help='train the compiler and write its merged profile')
-    profile.add_argument('compiler', type=Path)
-    profile.add_argument('runtime', type=Path)
-    profile.add_argument('output', type=Path)
-    compiler = commands.add_parser('compiler', help='rewrite the compiler from a profile compiler-profile wrote')
-    compiler.add_argument('compiler', type=Path)
-    compiler.add_argument('runtime', type=Path)
-    compiler.add_argument('output', type=Path)
-    compiler.add_argument('--fdata', type=Path, required=True)
     args = parser.parse_args()
     if platform.machine() == 'aarch64':
         parser.error('ARM64 links preserve the Cortex-A53 erratum 843419 workaround without BOLT')
-    if args.command == 'engine':
-        artifacts = json.loads(args.artifacts.read_text())
-        optimize('engine', Path(artifacts['compiler']).resolve(), args.library.resolve(),
-                 Path(artifacts['runtime']).resolve(), args.output.absolute())
-    else:
-        optimize('compiler', args.compiler.resolve(), LLVM, args.runtime.resolve(), args.output.absolute(),
-                 data=args.fdata.resolve() if args.command == 'compiler' else None,
-                 profile_only=args.command == 'compiler-profile')
+    artifacts = json.loads(args.artifacts.read_text())
+    optimize(Path(artifacts['compiler']).resolve(), args.library.resolve(),
+             Path(artifacts['runtime']).resolve(), args.output.absolute())
 
 
 if __name__ == '__main__':

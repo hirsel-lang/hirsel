@@ -69,7 +69,6 @@ Code Hirsel adapts into its own sources is listed in [licenses/NOTICES.md](licen
 | `bin/llvm-ar` | the static library archiver | native component `bootstrap_llvm`, below |
 | `bin/llvm-objcopy` | the static library symbol rewriter | native component `bootstrap_llvm`, below |
 | `compute/*` | the freestanding WebAssembly compute runtime archive and its surface | LLVM licenses under `compute/` |
-| `hirsel.profdata` | the profile a PGO build of the compiler used (PGO builds only) | Hirsel |
 | `share/hirsel/docs/*` | the signed offline documentation and symbol index sidecar | Hirsel |
 | `lib/libLLVM.so.23.1` | the compiler's LLVM library (tools/native-toolchain/build-libllvm) | native component `engine_llvm`, below |
 
@@ -470,10 +469,6 @@ LLVM compiler-rt and libunwind 23.1.5. The locked LLVM source archive supplies t
    "contents": "the freestanding WebAssembly compute runtime archive and its surface",
    "notice_dir": "compute",
    "path": "compute/*"
-  },
-  {
-   "contents": "the profile a PGO build of the compiler used (PGO builds only)",
-   "path": "hirsel.profdata"
   },
   {
    "contents": "the signed offline documentation and symbol index sidecar",

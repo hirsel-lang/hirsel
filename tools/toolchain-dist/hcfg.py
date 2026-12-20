@@ -86,15 +86,6 @@ def installer(hosts, tag, release):
                  template=(DIST / 'install.sh.in').read_text())
 
 
-def manifest(path):
-    import tarfile
-    with tarfile.open(path, 'r|gz') as archive:
-        for member in archive:
-            if member.name == './hirsel-build.json' and member.isfile():
-                return json.load(archive.extractfile(member))
-    raise ValueError(f'{path} has no build manifest')
-
-
 def main():
     import argparse
     parser = argparse.ArgumentParser(description=__doc__)
@@ -102,11 +93,11 @@ def main():
     sub.add_parser('test')
     for op in ('matrix', 'linux-matrix', 'target'):
         sub.add_parser(op)
-    for op in ('asset', 'fixture-asset', 'llvm-path', 'llvm-engine', 'profiles', 'assets', 'installer'):
+    for op in ('asset', 'fixture-asset', 'llvm-path', 'llvm-engine', 'assets', 'installer'):
         cmd = sub.add_parser(op)
         if not op.startswith('llvm-'):
             cmd.add_argument('tag')
-        if op in ('installer', 'profiles'):
+        if op == 'installer':
             cmd.add_argument('release', type=Path)
         if op in ('installer', 'assets'):
             group = cmd.add_mutually_exclusive_group()
@@ -136,14 +127,6 @@ def main():
             print(f'{args.target}: all {count} runtime archives match byte for byte')
     elif op in ('matrix', 'linux-matrix'):
         print(json.dumps(query(op, hosts=hosts)))
-    elif op == 'profiles':
-        linux = [k for k, row in hosts.items() if row['platform'].startswith('Linux-')]
-        if args.target and args.target not in linux:
-            parser.error('unknown Linux target')
-        records = [manifest(args.release / f'hirsel-{args.tag}-{t}.tar.gz')
-                   for t in ([args.target] if args.target else linux)]
-        for name in query(op, records=records):
-            print(name)
     elif op == 'target':
         print(host_target(hosts))
     elif op in ('installer', 'assets'):

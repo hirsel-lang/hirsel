@@ -55,10 +55,10 @@ def build_host(checkout, target, tag, work, release, *, invoke, rolling=False, a
             build_options.extend(['--docs-trust-root', trust_root])
         if trust_keys is not None:
             build_options.extend(['--docs-trust-keys', trust_keys])
-    invoke(TOOLS / 'build', '--linux-target', target, '--linux-only', '--thin-lto', '--output', prefix,
+    invoke(TOOLS / 'build', '--linux-target', target, '--linux-only', '--output', prefix,
            '--buck-report', work / 'bundle-buck.json', *build_options, env=environment)
     built = invoke(BUCK, 'build', '--target-platforms', f'//tools/buck2:dist-floor-{arch}',
-                   '-c', 'hirsel.dist_lto=thin', '--show-full-json-output',
+                   '--show-full-json-output',
                    '--build-report', work / 'helpers-buck.json', *HELPERS,
                    stdout=subprocess.PIPE, text=True)
     outputs = json.loads(built.stdout)

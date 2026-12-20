@@ -137,7 +137,7 @@ class BuildRecordTest(unittest.TestCase):
                       patch.object(build.subprocess, 'check_output', side_effect=['a' * 40, '']),
                       patch.object(build, 'inventory_at', return_value={}),
                       patch.object(build.notices, 'collect', side_effect=collect)):
-                    build.manifest(output, 'v0.0.0-local', 'off', None, images=self.images, linux_only=True,
+                    build.manifest(output, 'v0.0.0-local', images=self.images, linux_only=True,
                                    target=target,
                                    builder=builder,
                                    docs_signing_key=output / 'signing-key' if signed_docs else None)
@@ -204,12 +204,12 @@ class BuildRecordTest(unittest.TestCase):
             env['RELEASE_TAG'] = 'v0.0.0-local'
             manifest_calls = []
 
-            def fake_build(mode, out, options, work, *, linux_only=False):
+            def fake_build(out, options, *, linux_only=False):
                 out.mkdir(parents=True)
                 (out / 'hirsel').write_bytes(b'aarch64 elf')
 
-            def fake_manifest(out, release_tag, mode, fdata, **kwargs):
-                manifest_calls.append((out, release_tag, mode, fdata, kwargs))
+            def fake_manifest(out, release_tag, **kwargs):
+                manifest_calls.append((out, release_tag, kwargs))
 
             argv = ['build', '--linux-target', 'aarch64-unknown-linux-gnu', '--linux-only', '--output', str(output)]
             with (patch.dict(sys.modules, {'darwin_host': SimpleNamespace(TARGET='aarch64-apple-darwin')}),
@@ -229,8 +229,8 @@ class BuildRecordTest(unittest.TestCase):
             self.assertEqual(mock_run.call_args.args[0], ['python3', 'tools/buck2/prepare.py'])
             mock_builder.assert_called_once()
             self.assertEqual(len(manifest_calls), 1)
-            out, tag, mode, fdata, kwargs = manifest_calls[0]
-            self.assertEqual((out, tag, mode, fdata), (output.resolve(), 'v0.0.0-local', 'off', None))
+            out, tag, kwargs = manifest_calls[0]
+            self.assertEqual((out, tag), (output.resolve(), 'v0.0.0-local'))
             self.assertEqual(kwargs['target'], 'aarch64-unknown-linux-gnu')
             self.assertEqual(kwargs['builder'], builder_bin)
             self.assertTrue(kwargs['linux_only'])
