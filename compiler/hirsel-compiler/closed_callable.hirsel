@@ -41,6 +41,9 @@ type Indices {
     storage: u32,
     sequence_items: Map[u32, Fixed],
     storage_tags: Map[u32, u8],
+    // A list of declared elements: its storage row, and that row's element layout.
+    owned_items: Map[u32, Fixed],
+    storage_layouts: Map[u32, u32],
     release: u32,
     work: u32,
     work_codes: Map[u32, bool],
@@ -104,14 +107,81 @@ fn held_place(c: check.Checked, x: source.syntax.ExprId) -> bool {
     types.held(c.tys, c.types[int.widen(x.index)]) != types.NO_TYPE
 }
 
+// A plain or scoped callable can sit in an option, a list or a field, or
+// come from code.callable, with no literal or parameter of its own type.
+// It still needs its ABI before code rows are fixed.
+fn nested_signatures(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut ids: Indices,
+    mut seen: Map[u32, bool],
+    t: u32,
+    depth: u64,
+) -> Result[(), Issue] {
+    if depth > 64
+        || int.widen(t) < types.FIRST_COMPOSITE
+        || int.widen(t) >= list.len(c.tys)
+        || option.is_some(ir.map_get(seen, t)) {
+        return Ok(())
+    }
+    ir.map_insert(mut seen, t, true)
+    if types.callable_scope(c.tys, t) == Some(source.syntax.PLAIN) || environment_callable(c, t) {
+        if option.is_none(row_for(ids.signatures, t)) {
+            scope_signature(c, mut ids, t)?
+            let Some(number) = row_for(ids.signatures, t) else {
+                return Error(Layout(t))
+            }
+            ir.push(mut ids.field_callbacks, number)
+        }
+        // A parameter may hold a callable field, as a codec Sink does.
+        if let Some((params, result)) = types.callable_parts(c.tys, t) {
+            for p in params {
+                nested_signatures(m, c, mut ids, mut seen, p, depth + 1)?
+            }
+            nested_signatures(m, c, mut ids, mut seen, result, depth + 1)?
+        }
+        return Ok(())
+    }
+    if let types.StaticFnOf(ft) = c.tys[int.widen(t)] {
+        return nested_signatures(m, c, mut ids, mut seen, ft, depth + 1)
+    }
+    if let Some((item, _)) = types.inline_parts(c.tys, t) {
+        return nested_signatures(m, c, mut ids, mut seen, item, depth + 1)
+    }
+    match c.tys[int.widen(t)] {
+        types.ListOf(x) | types.OptionViewOf(payload: x, ..) => {
+            nested_signatures(m, c, mut ids, mut seen, x, depth + 1)
+        },
+        types.MapOf(k: k, v: v) => {
+            nested_signatures(m, c, mut ids, mut seen, k, depth + 1)?
+            nested_signatures(m, c, mut ids, mut seen, v, depth + 1)
+        },
+        types.RecordOf(_) | types.SumOf(_) | types.TupleOf(..) | types.OptionOf(_) | types.ResultOf(..) => {
+            let tags = types.tags(m, c.tys, t)
+            for arm in 0u32 .. if tags == 0 { 1u32 } else { tags } {
+                for f in layout_fields(m, c, t, arm) {
+                    nested_signatures(m, c, mut ids, mut seen, f, depth + 1)?
+                }
+            }
+            Ok(())
+        },
+        _ => Ok(()),
+    }
+}
+
 fn check_holder_reads(
     m: source.syntax.Module,
     c: check.Checked,
     site: u64,
     args: source.syntax.Range,
+    normal: bool,
 ) -> Result[(), Issue] {
     let kind = c.kind[site]
     if kind == check.RECORD || kind == check.CORE_RECORD {
+        return Ok(())
+    }
+    // A normal body clones or lends a shared payload in place.
+    if normal && kind == check.HANDLE_CALL && check.payload_clone(m, ir.narrow(site)) {
         return Ok(())
     }
     for k in check.low(args) .. check.high(args) {
@@ -136,11 +206,14 @@ fn check_holder_reads(
             }
             continue
         }
+        let param = if kind == check.FUNCTION {
+            c.signatures[int.widen(c.target[site])].params[k - check.low(args)]
+        } else {
+            types.NO_TYPE
+        }
         if held_place(c, a.value)
-            && (
-                kind != check.FUNCTION
-                    || c.signatures[int.widen(c.target[site])].params[k - check.low(args)] != t
-            ) {
+            && param != t
+            && !(normal && param != types.NO_TYPE && param == held_payload(c, t)) {
             return Error(Expression(a.value.index))
         }
     }
@@ -153,6 +226,7 @@ fn indices(
     graph: pack_export.GuestGraph,
     paths: List[String],
     emission: Emission,
+    seeds: List[u32],
 ) -> Result[Indices, Issue] {
     let compact = emission == CompactImage
     let hook = emission == HookImage
@@ -194,6 +268,8 @@ fn indices(
         storage: check.NONE,
         sequence_items: map.new(),
         storage_tags: map.new(),
+        owned_items: map.new(),
+        storage_layouts: map.new(),
         release: check.NONE,
         work: check.NONE,
         work_codes: map.new(),
@@ -213,7 +289,7 @@ fn indices(
         extra: ir.empty_list(),
         field_callbacks: ir.empty_list(),
     )
-    index_graph(m, c, graph, paths, mut ids)?
+    index_graph(m, c, graph, paths, seeds, mut ids)?
     Ok(take ids)
 }
 
@@ -222,6 +298,7 @@ fn index_graph(
     c: check.Checked,
     graph: pack_export.GuestGraph,
     paths: List[String],
+    seeds: List[u32],
     mut ids: Indices,
 ) -> Result[(), Issue] {
     let n = ids.direct
@@ -277,6 +354,28 @@ fn index_graph(
         }
         if environment_callable(c, sig.result) {
             scope_signature(c, mut ids, sig.result)?
+        }
+    }
+    if ids.normal {
+        let mut seen: Map[u32, bool] = map.new()
+        for k in 0u64 .. list.len(graph.members) {
+            let i: u64 = int.widen(graph.members[k])
+            let sig = view c.signatures[i]
+            for t in sig.params {
+                nested_signatures(m, c, mut ids, mut seen, t, 0)?
+            }
+            nested_signatures(m, c, mut ids, mut seen, sig.result, 0)?
+            if let Some(args) = map.get(c.function_args, graph.members[k]) {
+                for t in args {
+                    nested_signatures(m, c, mut ids, mut seen, t, 0)?
+                }
+            }
+            for j in graph.starts[k] .. int.widen::[u32, u64](m.functions[i].body.index) + 1 {
+                nested_signatures(m, c, mut ids, mut seen, c.types[j], 0)?
+            }
+        }
+        for t in seeds {
+            nested_signatures(m, c, mut ids, mut seen, t, 0)?
         }
     }
     // A field may only be read, with no adapter in this graph. Reserve
@@ -356,7 +455,7 @@ fn index_graph(
                             && c.kind[j] == check.HANDLE_TAKE
                             && (latest_op(m, f) == Some(10u8) || latest_op(m, f) == Some(12u8))
                     ) {
-                        check_holder_reads(m, c, j, args)?
+                        check_holder_reads(m, c, j, args, ids.normal)?
                     }
                 },
                 Field(
@@ -365,7 +464,7 @@ fn index_graph(
                 ) if (c.kind[j] == check.FIELD || c.kind[j] == check.VIEW_FIELD)
                     && held_place(c, b)
                     && !(
-                        ids.normal && arc_type(c, c.types[int.widen(b.index)])
+                        ids.normal && held_payload(c, c.types[int.widen(b.index)]) != types.NO_TYPE
                     ) => return Error(Expression(ir.narrow(j))),
                 Index(base: b, ..) if held_place(c, b) => return Error(Expression(ir.narrow(j))),
                 If(condition: x, ..) if held_place(c, x) => return Error(Expression(x.index)),
@@ -394,7 +493,10 @@ fn index_graph(
                 _ => {},
             }
             byte_uses(m, c, mut ids.byte_uses, j, ids.normal)
-            if ids.hook && c.kind[j] == check.CLONE && c.types[j] == types.STRING {
+            // A normal clone copies each String of the value into fresh storage.
+            if (ids.hook || ids.normal && !types.plain(m, c.tys, c.field_ty, c.types[j]))
+                && c.kind[j] == check.CLONE
+                && (ids.normal || c.types[j] == types.STRING) {
                 if ids.storage == check.NONE {
                     storage_layout(mut ids)
                 }
