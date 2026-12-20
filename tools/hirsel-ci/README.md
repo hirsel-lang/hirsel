@@ -139,8 +139,12 @@ hirsel_ci lint
   the rest. Package lint, check and test use these locations. Formatting
   uses tracked source paths and the staged module for pack-host.
 * A trusted runner supplies `.hirsel-ci-inputs` for the tested revision.
-  It contains the generated `diag_data.hirsel` from the core diagnostic
-  generator, `place_sdk/` from `hirsel sdk hirsel` on the fleet holder,
+  It contains `diag_data.hirsel`, `lock_witness_data.hirsel` and
+  `settings_data.hirsel` from `compiler/hirsel-cli-args/` and
+  `rule_links.hirsel` from `compiler/hirsel-lsp/` after running
+  `hirsel self-host gen-units --write` in a provisioning checkout.
+  Staging installs these in a copy of the compiler workspace.
+  Also supply `place_sdk/` from `hirsel sdk hirsel` on the fleet holder,
   and the package store below. Extract the authenticated public Iroh tree
   to `iroh@ab7914950b8872321db61673ec9646013595ea3f/` there. The native client
   and witness share that revision and resolve typed QUIC from `core/vendor`.
