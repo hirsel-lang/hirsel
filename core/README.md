@@ -17,11 +17,12 @@ observable output and small hand check. `inputs/` and `EXPECTED/` are committed 
 Cleanup events appear before the final `failure=` line. Resources close exactly once.
 No depth limit, typed count-limit error, copy-on-write or shared mutex is part of M1.
 
-`tools/reference.py` is an independent Python oracle. It uses Python's JSON decoder,
-OrderedDict, complete BFS paths, value arrays and byte-origin sets rather than the Rust
-storage implementations. Running it without flags verifies the committed inputs and
-expected outputs. `--write` deliberately changes those files; it never runs Rust or
-Hirsel. Each SPEC states the derivation of every input and expected file by case family.
+The committed inputs and expected outputs came from an independent Python oracle that
+used Python's JSON decoder, OrderedDict, complete BFS paths, value arrays and byte-origin
+sets rather than the Rust storage implementations, and never ran Rust or Hirsel. That
+oracle and its Rust output verifier left the tree with the Rust toolchain; the expected
+files are now frozen. Each SPEC states the derivation of every input and expected file by
+case family.
 Checksums are unsigned sums of UTF-8 output bytes, without modulo reduction. They are
 known-answer checks, not collision-resistant integrity checks. Small cases also show
 full values, paths or pretty output. Arithmetic is checked in both Rust profiles;
@@ -36,21 +37,6 @@ persistent map uses Arc; text uses task-local Rc. No counted storage is used in 
 other idiomatic payloads. A named Capacity injection occurs before the named allocation
 or commit. It models portable admission, not a host allocator OOM or a guess at future
 canonical byte charges. Ordinary Rust allocation exhaustion remains environmental.
-
-[Stage the verified workspace](twins/README.md) first. Use its absolute path
-in `TWINS` and the pinned toolchain for both profiles.
-
-```sh
-cargo +1.99.0 build --manifest-path "$TWINS/Cargo.toml" --locked --offline --workspace --all-targets --target x86_64-unknown-linux-gnu --target-dir /tmp/core-twins
-python3 core/tools/reference.py
-python3 core/tools/verify.py --target-dir /tmp/core-twins
-cargo +1.99.0 build --manifest-path "$TWINS/Cargo.toml" --locked --offline --workspace --all-targets --release --target x86_64-unknown-linux-gnu --target-dir /tmp/core-twins
-python3 core/tools/verify.py --target-dir /tmp/core-twins --profile release
-```
-
-The CI workflow runs these output comparisons in both profiles and the named
-exact-reservation JSON test. It does not count empty Rust unit-test harnesses as evidence. `MEASURE.md` defines the ratio protocol and the
-committed Rust numbers.
 
 To run the new-source acceptance gate once:
 
@@ -77,9 +63,8 @@ the same liveness observations. Every DERIVATION includes both representations'
 charges and the independent small expected output.
 
 JSON's `capacity` case selects the idiomatic preorder site; `capacity-blob`
-selects the matched document reservation. Optional case `layouts` are honored by
-`tools/verify.py`, retaining sixteen JSON comparisons. `tools/reference.py --only json`
-verifies that family without running unrelated oracles. The matched Rust publication
+selects the matched document reservation. Optional case `layouts` limit a case to the
+named layouts, retaining sixteen JSON comparisons. The matched Rust publication
 test additionally requires an exact reservation and no blob growth during writing.
 The prior recorded JSON Rust measurements predate the sizing pass and need a refresh
 before a runtime comparison; this source lane reports no new performance numbers.
