@@ -3,8 +3,10 @@
 // restoration: acquisition is capped at 1,030 s from the start and must end before the
 // pre-armed systemd restore watchdog fires at 1,100 s, leaving the 85 s restore reserve.
 // The exclusive box lock is held across the window. The watchdog is armed and ownership
-// persisted before admission changes. Any failure after the drain request restores the
-// owned change; a failed restore quarantines the host and blocks later windows. Privileged
+// persisted before admission changes. The window drains each of the host's executor units in
+// order, recording a unit before its drain is requested, so any failure after the first drain
+// request (including a refused or timed-out drain of a later unit) restores every requested
+// unit in reverse order; a failed restore quarantines the host and blocks later windows. Privileged
 // actions go through the operator-installed lease service's fixed actions (exec profiles
 // on the box), never sudo from a child.
 
@@ -52,6 +54,12 @@ pub type Owner: key {
 pub type Lease: key {
     id: String,
     host: String,
+    /// The executor units this window drains, in drain order.
+    units: List[String],
+    /// The units whose drain was requested, in request order; each is restored.
+    requested: List[String],
+    /// The units whose drain the executor acknowledged, in order.
+    drained: List[String],
     owner: Option[Owner],
     /// Monotonic seconds when the drain was first requested; None before.
     started: Option[u64],
@@ -78,7 +86,8 @@ pub type Event: key =
     | LockHeld
     | Probe(Observed)
     | WatchdogArmed
-    | DrainSet
+    | DrainSet(String)
+    | DrainRefused(String, String)
     | Poll(Observed)
     | MeasureDone(bool)
     | RestoreDone(Observed)
@@ -92,12 +101,22 @@ pub type Action: key =
     | RequestDrain(String)
     | Wait(u64)
     | Measure(u64)
-    | Restore(String)
+    | Restore(List[String])
     | Alert(String)
     | Stop
 
-pub fn begin(id: String, host: String) -> Lease {
-    Lease(id: clone(id), host: clone(host), owner: None, started: None, phase: Ready, outcome: None)
+pub fn begin(id: String, host: String, units: List[String]) -> Lease {
+    Lease(
+        id: clone(id),
+        host: clone(host),
+        units: clone(units),
+        requested: list.new(),
+        drained: list.new(),
+        owner: None,
+        started: None,
+        phase: Ready,
+        outcome: None,
+    )
 }
 
 pub fn phase_text(p: Phase) -> String {
@@ -154,10 +173,20 @@ pub fn acquisition_left(started: u64, now: u64) -> u64 {
 fn restore(mut l: Lease, why: String) -> Action {
     l.outcome = Some(clone(why))
     l.phase = Restoring
-    match l.owner {
-        Some(o) => Restore(clone(o.worker)),
-        None => Restore(string.new()),
+    let mut back: List[String] = list.new()
+    let n = list.len(l.requested)
+    for i in 0u64 .. n {
+        list.push(mut back, clone(l.requested[n - 1u64 - i]))
     }
+    Restore(take back)
+}
+
+/// Records the next unit as requested before asking for its drain, so a restore covers it
+/// even when the request never answers.
+fn drain_next(mut l: Lease) -> Action {
+    let u = clone(l.units[list.len(l.requested)])
+    list.push(mut l.requested, clone(u))
+    RequestDrain(take u)
 }
 
 /// The next action after event `ev` at monotonic second `now`. Only an armed lease that
@@ -188,18 +217,35 @@ pub fn step(mut l: Lease, ev: Event, now: u64) -> Action {
             ArmWatchdog(WATCHDOG_S)
         },
         (Armed, WatchdogArmed) => {
+            if l.owner == None {
+                l.phase = Failed(string.from("armed without an owner"))
+                return Stop
+            }
+            if list.is_empty(l.units) {
+                l.phase = Failed(string.from("no executor unit to drain"))
+                return Stop
+            }
             l.started = Some(now)
             l.phase = Draining
-            match l.owner {
-                Some(o) => RequestDrain(clone(o.worker)),
-                None => {
-                    l.phase = Failed(string.from("armed without an owner"))
-                    Stop
-                },
+            drain_next(mut l)
+        },
+        (Draining, DrainSet(u)) => {
+            let n = list.len(l.requested)
+            if list.len(l.drained) == n || l.requested[n - 1u64] != u {
+                return restore(mut l, "unexpected drain acknowledgement for \(u)")
+            }
+            list.push(mut l.drained, clone(u))
+            if n < list.len(l.units) {
+                drain_next(mut l)
+            } else {
+                Wait(POLL_S)
             }
         },
-        (Draining, DrainSet) => Wait(POLL_S),
+        (Draining, DrainRefused(u, why)) => restore(mut l, "drain of \(u) failed: \(why)"),
         (Draining, Poll(x)) => {
+            if list.len(l.drained) < list.len(l.units) {
+                return restore(mut l, string.from("polled before every unit drained"))
+            }
             let Some(o) = clone(l.owner) else {
                 return restore(mut l, string.from("lost the owner record"))
             }
