@@ -21,12 +21,13 @@ pub type TestOptions {
     compare: Option[String],
     workspace: bool,
     listed: bool,
-    profile: List[String],
+    target: String,
+    release: bool,
+    engine: String,
     cache: Option[String],
     write: bool,
     rerun: bool,
-    seed: Option[u64],
-    rounds: u64,
+    runs: evaluator.remote_test_client_plan.Runs,
     location: String,
     link_only: bool,
     explain: bool,
@@ -515,10 +516,12 @@ fn listing(commands: List[table.Command], request: parse.Request) -> Option[Goal
         evaluator.remote_test_client_plan.Affected(clone(since)?)
     }
     let mut options = TestOptions(
-        scope: take scope, compare: take since, workspace: false, listed: false, profile: [],
-        cache: None, write: true, rerun: false, seed: None, rounds: 1, location: "",
+        scope: take scope, compare: take since, workspace: false, listed: false,
+        target: "x86_64-unknown-linux-gnu", release: false, engine: "direct",
+        cache: None, write: true, rerun: false, runs: evaluator.remote_test_client_plan.Once, location: "",
         link_only: false, explain: false, failed: false, package_store: None,
     )
+    let mut seed: Option[u64] = None
     let mut sim = false
     let mut base: Option[u64] = None
     let mut seeds: Option[u64] = None
@@ -541,7 +544,7 @@ fn listing(commands: List[table.Command], request: parse.Request) -> Option[Goal
         if flag == "--seed" || flag == "--seed-base" || flag == "--seeds" {
             let Some(value) = option.value else { return None }
             if let Some(n) = test_number(value) {
-                if flag == "--seed" { options.seed = Some(n) }
+                if flag == "--seed" { seed = Some(n) }
                 if flag == "--seed-base" { base = Some(n) }
                 if flag == "--seeds" { seeds = Some(n) }
             } else { invalid = Some("\(flag) requires an unsigned integer") }
@@ -609,10 +612,11 @@ fn listing(commands: List[table.Command], request: parse.Request) -> Option[Goal
             continue
         }
         if flag == "--release" || flag == "--target" || flag == "--backend" || flag == "--runtime" {
-            list.push(mut options.profile, clone(flag))
+            if flag == "--release" { options.release = true }
             list.push(mut repro, clone(flag))
             if let Some(value) = view option.value {
-                list.push(mut options.profile, clone(value))
+                if flag == "--target" { options.target = clone(value) }
+                if flag == "--backend" { options.engine = clone(value) }
                 list.push(mut repro, clone(value))
             }
             continue
@@ -626,17 +630,14 @@ fn listing(commands: List[table.Command], request: parse.Request) -> Option[Goal
             list.push(mut exact, clone(value))
         }
     }
-    if options.failed && (sim || options.seed != None || seeds != None || base != None) {
-        invalid = Some("--failed cannot be combined with simulation")
-    }
-    if options.seed != None && (base != None || seeds != None) || base != None && seeds == None
-        || seeds != None && !sim {
-        invalid = Some("expected --sim --seeds N [--seed-base K] or --seed S")
-    }
-    if sim && options.seed == None { options.seed = Some(option.unwrap_or(base, 0u64)) }
-    options.rounds = option.unwrap_or(seeds, 1u64)
-    if options.rounds == 0 || options.rounds - 1 > 18446744073709551615u64 - option.unwrap_or(options.seed, 0u64) {
-        invalid = Some("invalid seed range")
+    match evaluator.remote_test_client_plan.schedule(sim, seed, base, seeds) {
+        Error(take why) => { invalid = Some(take why) },
+        Ok(runs) => {
+            if options.failed && runs != evaluator.remote_test_client_plan.Once {
+                invalid = Some("--failed cannot be combined with simulation")
+            }
+            options.runs = runs
+        },
     }
     options.listed = listed
     if let Some(msg) = view invalid {
@@ -1388,7 +1389,7 @@ fn checked_graph(
     }
     let mut runs: List[FrozenTests] = []
     let mut rows: List[evaluator.remote_test_client_plan.Member] = []
-    let mut revisions: List[(String, String)] = [(if opts.workspace { "workspace" } else { "package" }, clone(launch))]
+    let mut revisions: List[(String, String)] = [(if opts.workspace { "workspace" } else { "package" }, "")]
     for key in fixtures { list.push(mut revisions, ("fixture", clone(key))) }
     for name in dirs {
         let mut diagnostic: Option[diagnostic.Diagnostic] = None
@@ -1410,8 +1411,8 @@ fn checked_graph(
             if current.capture != run.capture || run.location != "\(dev):\(ino)" { return Error(TestProblem(1, "workspace changed during test planning")) }
         }
     }
-    Ok((evaluator.remote_test_client_plan.Graph(revision: evaluator.remote_test_client_plan.digest(take revisions),
-        launch: if list.is_empty(fixtures) { clone(launch) } else { "" }, members: take rows), take runs))
+    let source = evaluator.remote_test_client_plan.digest(take revisions)
+    Ok((evaluator.remote_test_client_plan.checked_graph(source, launch, list.is_empty(fixtures), take rows), take runs))
 }
 
 fn freeze_tests(
@@ -1497,14 +1498,26 @@ pub fn member_label(row: evaluator.remote_test_client_plan.MemberSelection) -> S
     if row.declared == 0 { "no_test_suite" } else { "not_selected" }
 }
 
-fn listed_tests(names: List[String], seed: String, linked: bool) -> String {
+fn listed_tests(names: List[String], runs: evaluator.remote_test_client_plan.Runs, linked: bool, json: bool) -> String {
     let extra = if linked { ",\"linked\":true" } else { "" }
-    let mut out = "["
-    for i in 0u64 .. list.len(names) {
-        if i > 0 { string.push(mut out, ",") }
-        string.push(mut out, "{\"definition\":\(json_quoted(names[i])),\"seed\":\(seed)\(extra)}")
+    let mut out = if json { "[" } else { "" }
+    if !list.is_empty(names) {
+        for round in 0u64 .. evaluator.remote_test_client_plan.rounds(runs) {
+            let seed = evaluator.remote_test_client_plan.round_seed(runs, round)
+            let label = match seed { Some(n) => "\(n)", None => "null" }
+            for i in 0u64 .. list.len(names) {
+                if json {
+                    if i > 0 || round > 0 { string.push(mut out, ",") }
+                    string.push(mut out, "{\"definition\":\(json_quoted(names[i])),\"seed\":\(label)\(extra)}")
+                } else if seed == None {
+                    string.push(mut out, "\(names[i])\n")
+                } else {
+                    string.push(mut out, "\(names[i]) (seed \(label))\n")
+                }
+            }
+        }
     }
-    string.push(mut out, "]")
+    if json { string.push(mut out, "]") }
     take out
 }
 
@@ -1512,19 +1525,20 @@ pub fn describe_selection(delta: evaluator.remote_test_client_plan.Comparison, o
     let scope = if opts.scope == evaluator.remote_test_client_plan.All { "all" } else { "affected" }
     let complete = if delta.complete { "true" } else { "false" }
     let base = match view delta.base { Some(s) => json_quoted(s), None => "null" }
-    let seed = match opts.seed { Some(n) => "\(n)", None => "null" }
+    let rounds = evaluator.remote_test_client_plan.rounds(opts.runs)
+    let seed = match evaluator.remote_test_client_plan.round_seed(opts.runs, 0) { Some(n) => "\(n)", None => "null" }
     let mode = if opts.listed { "list" } else if opts.link_only { "link" } else if opts.explain { "explain" } else { "run" }
     let mut out = ""
     if json {
         let kind = if opts.listed { "Listed" } else if list.is_empty(delta.selected) { "ZeroSelected" } else { "Observed" }
         let contract = if opts.listed || opts.explain { "read" } else { "execute" }
-        string.push(mut out, "{\"v\":2,\"command\":\"test\",\"contract\":\"\(contract)\",\"exit\":0,\"exit_class\":\"ok\",\"outcome\":{\"kind\":\"\(kind)\",\"effect\":\"none\"},\"result\":{\"mode\":\"\(mode)\",\"scope\":\"\(scope)\",\"base\":\(base),\"head\":\"\(delta.head)\",\"complete\":\(complete),\"requested\":\(selection_strings(delta.requested)),\"uncovered\":\(selection_strings(delta.uncovered)),\"rounds\":\(opts.rounds),\"tests\":\(listed_tests(delta.selected, seed, opts.link_only))")
+        string.push(mut out, "{\"v\":2,\"command\":\"test\",\"contract\":\"\(contract)\",\"exit\":0,\"exit_class\":\"ok\",\"outcome\":{\"kind\":\"\(kind)\",\"effect\":\"none\"},\"result\":{\"mode\":\"\(mode)\",\"scope\":\"\(scope)\",\"base\":\(base),\"head\":\"\(delta.head)\",\"complete\":\(complete),\"requested\":\(selection_strings(delta.requested)),\"uncovered\":\(selection_strings(delta.uncovered)),\"rounds\":\(rounds),\"tests\":\(listed_tests(delta.selected, opts.runs, opts.link_only, true))")
         if opts.workspace {
             string.push(mut out, ",\"members\":[")
             for i in 0u64 .. list.len(delta.members) {
                 let row = view delta.members[i]
                 if i > 0 { string.push(mut out, ",") }
-                string.push(mut out, "{\"member\":\(json_quoted(row.directory)),\"tests\":\(listed_tests(row.selected, seed, opts.link_only))")
+                string.push(mut out, "{\"member\":\(json_quoted(row.directory)),\"tests\":\(listed_tests(row.selected, opts.runs, opts.link_only, true))")
                 if list.is_empty(row.selected) {
                     string.push(mut out, ",\"status\":\"skipped\",\"reason\":\"\(member_label(row))\"}")
                 } else { string.push(mut out, ",\"status\":\"listed\"}") }
@@ -1540,10 +1554,10 @@ pub fn describe_selection(delta: evaluator.remote_test_client_plan.Comparison, o
         }
         string.push(mut out, "]},\"diagnostics\":[],\"error\":null,\"next\":[]}\n")
     } else if opts.listed {
-        for name in delta.selected { string.push(mut out, "\(name)\n") }
+        out = listed_tests(delta.selected, opts.runs, false, false)
         if !delta.complete { string.push(mut out, "impact incomplete\n") }
     } else {
-        string.push(mut out, "plan \(delta.head) scope \(scope) base \(base) complete \(complete) seed \(seed) rounds \(opts.rounds)\n")
+        string.push(mut out, "plan \(delta.head) scope \(scope) base \(base) complete \(complete) seed \(seed) rounds \(rounds)\n")
         string.push(mut out, "requested \(selection_strings(delta.requested))\n")
         for row in delta.decisions {
             let state = if row.selected { "selected" } else { "excluded" }
