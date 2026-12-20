@@ -14,8 +14,9 @@ if [[ ${1:-} == --reader ]]; then
     # against that ABI once, then use the reader on the unmodified checkout.
     cd "$root"
     git archive "$(git rev-parse --verify --end-of-options "$rev^{commit}")" | tar -xf - -C "$scratch"
-    cp tools/self-hosting/prepared_{self_host_stage,self_host_helpers,launcher_bind,build_cache}.hirsel \
+    cp tools/self-hosting/prepared_{self_host_stage,self_host_gen,self_host_helpers,launcher_bind,build_cache}.hirsel \
         "$scratch/tools/self-hosting/"
+    cp compiler/hirsel-cli-args/startup_version_core.hirsel "$scratch/compiler/hirsel-cli-args/"
     (cd "$scratch" && "$seed" self-host stage --no-refresh-units --out target/reader)
     mv -T "$scratch/target/reader" "$out"
     exit

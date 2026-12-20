@@ -12,6 +12,7 @@ fixture custody, parallel `-j 8` / `--test-timeout` SIGKILL scheduling, `issued_
 and `lsp_dev_laws.verify_lsp`) called by `dev_entry_laws.py` and `compiler_laws.py`.
 """
 
+import argparse
 import hashlib
 import json
 import os
@@ -31,7 +32,7 @@ if str(HERE) not in sys.path:
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 import cli_dev_loop
-from tools.compiler_cycle.cache import ensure_staged_hirsel, staged_hirsel, staged_hirsel_dir
+from tools.compiler_cycle.cache import ensure_staged_hirsel, staged_hirsel
 import lsp_dev_laws
 
 _ACTIVE_HIRSEL: Path | None = None
@@ -179,8 +180,16 @@ def verify_live_build_and_recipe() -> None:
 
         rc, out, err = _run(["build", "--recipe", root_hash, "--code-store", "cs", "-o", "from_recipe", "--json"], clean)
         assert rc == 0 and err == "", (rc, out, err)
-        assert_envelope(json.loads(out), command="build", contract="execute", exit_code=0)
-        assert subprocess.run([str(clean / "from_recipe")], cwd=clean, env={}).returncode == 0
+        assembled = json.loads(out)
+        assert_envelope(assembled, command="build", contract="execute", exit_code=0)
+        recipe = clean / "from_recipe"
+        if (_hirsel_path().parent / "toolchain/tasks-shell").is_file():
+            assert assembled["result"]["native"]["linked"] is True, assembled
+            assert subprocess.run([recipe], cwd=clean, env={}).returncode == 0
+        else:
+            # Without a live runtime the packed recipe emits a relocatable ELF.
+            assert assembled["result"]["native"]["linked"] is False, assembled
+            assert recipe.read_bytes()[:18] == b"\x7fELF\x02\x01\x01" + bytes(9) + b"\x01\x00"
 
         for args, needle in (
             (["build", ".", "--runtime", "main.hirsel", "--json"], "does not match the pinned native Direct target shell"),
@@ -310,20 +319,20 @@ def verify_live_test_fixtures_and_parallel(*, require_repo_wasm_laws: bool = Fal
     if require_repo_wasm_laws:
         assert has_repo_wasm, f"missing {repo_wasm_laws / 'box.wasm'}"
 
-    staged_rec = json.loads((staged_hirsel_dir() / "record.json").read_text())
+    staged_rec = json.loads((_hirsel_path().parent / "record.json").read_text())
     if staged_rec.get("tasks_shell_digest"):
         verify_test_directory_grants(scoped=True)
         verify_test_network_grants()
     if has_repo_wasm:
         rc, out, err = _run(["test", "--all", "hirsel-code-admission", "--list", "--json", "--fixture",
                              f"wasm_laws={repo_wasm_laws}"], compiler)
-        assert rc == 0 and err == "" and len(json.loads(out)["result"]["tests"]) == 37, (rc, out, err)
+        assert rc == 0 and err == "" and len(json.loads(out)["result"]["tests"]) == 70, (rc, out, err)
         if staged_rec.get("tasks_shell_digest"):
-            rc, out, err = _run(["test", "--all", "hirsel-code-admission", "--json", "--rerun",
+            rc, out, err = _run(["test", "--all", "hirsel-code-admission", "--json", "--rerun", "--grant", "Tasks",
                                  "--fixture", f"wasm_laws={repo_wasm_laws}"], compiler)
-            assert rc == 0 and err == "" and json.loads(out)["result"]["summary"]["passed"] == 37, (rc, out, err)
+            assert rc == 0 and err == "" and json.loads(out)["result"]["summary"]["passed"] == 70, (rc, out, err)
         else:
-            rc, out, err = _run(["test", "--all", "hirsel-code-admission", "--exact",
+            rc, out, err = _run(["test", "--all", "hirsel-code-admission", "--grant", "Tasks", "--exact",
                                  "local/hirsel_code_admission@0/publication/pinned_box",
                                  "--json", "--rerun", "--fixture", f"wasm_laws={repo_wasm_laws}"], compiler)
             assert rc == 70 and err == "", (rc, out, err)
@@ -408,12 +417,17 @@ def verify_live_test_fixtures_and_parallel(*, require_repo_wasm_laws: bool = Fal
     if require_repo_wasm_laws:
         assert has_issued, "missing issued_admission repo inputs"
     if has_issued:
-        proc = subprocess.run(
-            [sys.executable, "-B", "-m", "tools.tests.issued_admission", str(_hirsel_path()), "--json"],
-            cwd=ROOT, capture_output=True, text=True,
-        )
-        assert proc.returncode == 0 and proc.stderr == "", (proc.returncode, proc.stdout, proc.stderr)
-        doc = json.loads(proc.stdout)
+        from tools.tests.issued_admission import stage_admission
+
+        # Exact selection rejects fixtures unused by the selected definition.
+        with tempfile.TemporaryDirectory(prefix="issued-admission-") as tmp:
+            workspace = Path(tmp)
+            package = stage_admission(workspace)
+            rc, out, err = _run(["test", "--all", package.name, "--rerun", "--json", "--exact",
+                                 "local/hirsel_code_admission@0/net_host/admission_checks_the_issued_root_before_activation"],
+                                workspace)
+            assert rc == 0 and not err, (rc, out, err)
+        doc = json.loads(out)
         assert_envelope(doc, command="test", contract="execute", exit_code=0)
         assert doc["result"]["passed"] is True and doc["result"]["summary"]["passed"] == 1, doc
 
@@ -566,6 +580,7 @@ def verify_live_check_watch() -> None:
         ("generic instance", lambda f: f.write_text(generic), 2, 2),
         ("forty more bodies", lambda f: f.write_text(many), 42, 40),
     ]
+    count_errors = []
     with tempfile.TemporaryDirectory() as tmp:
         for layout in ("package", "member"):
             for opts in ([], ["--offline"]):
@@ -609,9 +624,11 @@ def verify_live_check_watch() -> None:
                         assert rc == want["exit"] and _watch_verdict(got) == _watch_verdict(want), (layout, opts, name, got, want)
                         checked = lambda doc: doc["result"]["rechecked"] if isinstance(doc["result"], dict) else 0
                         assert checked(want) == one_shot, (layout, opts, name, want)
-                        assert checked(got) == session, (layout, opts, name, got)
+                        if checked(got) != session:
+                            count_errors.append((layout, opts, name, session, checked(got)))
                 finally:
                     watch.close()
+    assert not count_errors, ("watch rechecked (expected, actual)", count_errors)
 
 
 def verify_all(
@@ -628,16 +645,20 @@ def verify_all(
         verify_compiler_workspace(workspace_member)
         verify_live_build_and_recipe()
         verify_live_test_fixtures_and_parallel(require_repo_wasm_laws=require_repo_wasm_laws)
-        verify_live_check_watch()
         lsp_dev_laws.verify_lsp(resolved)
+        verify_live_check_watch()
     finally:
         _ACTIVE_HIRSEL = prior
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("member", nargs="?", default="hirsel-cli-args")
+    parser.add_argument("--hirsel", type=Path, help="test an existing stage without rebuilding it")
+    args = parser.parse_args()
     verify_all(
-        sys.argv[1] if len(sys.argv) > 1 else "hirsel-cli-args",
+        args.member,
         require_repo_wasm_laws=True,
-        hirsel=ensure_staged_hirsel(),
+        hirsel=args.hirsel or ensure_staged_hirsel(),
     )
     print("check_build_json_laws passed")

@@ -17,6 +17,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import ctypes
 from hashlib import sha256
 import json
 import os
@@ -212,6 +213,13 @@ class UnixServer:
 
 
 def bwrap_base(binary: Path, runtime_dir: Path, extra_binds: list[str] | None = None, *, chdir: str = "/tmp") -> list[str]:
+    # Each call is synchronous. Collect orphaned namespace helpers from
+    # earlier calls before they exhaust the bounded runner's process limit.
+    try:
+        while os.waitpid(-1, os.WNOHANG)[0]:
+            pass
+    except ChildProcessError:
+        pass
     cmd = [
         str(BWRAP),
         "--unshare-all",
@@ -384,7 +392,7 @@ def check_six_commands(run_fn, runtime_dir: Path, sock_leaf: str, label: str, *,
         env = assert_envelope_ok(res, "dev restore", "Restored")
         assert env["result"]["name"] == "snap1", env
         res_txt = run_fn(["dev restore", "snap1"])
-        assert res_txt.returncode == 0 and b"dev restore Restored (effect committed, exit 0)" in res_txt.stdout
+        assert res_txt.returncode == 0 and b"dev restore Restored (effect committed, exit 0)" in res_txt.stdout, res_txt
         assert srv.requests() == [
             (b"checkpoint snap1", True),
             (b"restore snap1", True),
@@ -649,6 +657,9 @@ def main() -> None:
     parser.add_argument("--compiler", type=Path, default=None, help="reuse an existing compiled Hirsel driver")
     args = parser.parse_args()
 
+    # Linux PR_SET_CHILD_SUBREAPER makes orphaned bwrap helpers ours.
+    if ctypes.CDLL(None, use_errno=True).prctl(36, 1, 0, 0, 0) != 0:
+        raise OSError(ctypes.get_errno(), "cannot adopt sandbox descendants")
     shell_info = ensure_empty_shell()
     shell_path: Path = shell_info["shell"]
     receipt = shell_info["receipt"]

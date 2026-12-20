@@ -21,7 +21,8 @@ sys.path.insert(0, str(HERE))
 
 from package_capture import capture
 from package_shell_laws import FILES
-from tools.compiler_cycle import development, seed, session
+from tools.compiler_cycle import development, session
+from tools.compiler_cycle.cache import NativeBuildCache
 
 
 def check_no_launch_tokens():
@@ -70,11 +71,9 @@ def main():
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp)
         loaded = development.open_development(work)
-        _, units = seed.read_sources(ROOT / "compiler")
         driver = work / "driver"
-        result = session.fresh_layout(loaded["path"], loaded["kit"], units, driver,
-                                       expected_sha256=development.SEED)
-        assert result["rc"] == 0, result["stderr"]
+        with NativeBuildCache.open() as cache:
+            session.cached_driver(cache, ROOT / "compiler", driver)
         probe(driver, loaded["kit"], work)
 
 

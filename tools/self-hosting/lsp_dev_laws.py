@@ -8,6 +8,7 @@ installed-source path resolution with empty env, and missing/tampered/mode/
 hardlink/symlink/swap refusals with zero unintended execution.
 """
 
+import argparse
 from hashlib import sha256
 import json
 import os
@@ -233,8 +234,11 @@ def run_editor_session(
 
 
 def verify_lsp(hirsel: Path | None = None, staged: Path | None = None) -> None:
-    staged = staged_hirsel_dir() if staged is None else staged
-    hirsel = (staged / "hirsel") if hirsel is None else Path(hirsel)
+    if hirsel is None:
+        hirsel = (staged if staged is not None else staged_hirsel_dir()) / "hirsel"
+    hirsel = Path(hirsel).resolve()
+    if staged is None:
+        staged = hirsel.parent
     clean_env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "LC_ALL": "C"}
     with tempfile.TemporaryDirectory(prefix="lsp-dev-laws-") as tmp:
         base = Path(tmp)
@@ -446,5 +450,7 @@ def verify_lsp(hirsel: Path | None = None, staged: Path | None = None) -> None:
 
 
 if __name__ == "__main__":
-    verify_lsp(ensure_staged_hirsel())
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--hirsel", type=Path, help="test an existing stage without rebuilding it")
+    verify_lsp(parser.parse_args().hirsel or ensure_staged_hirsel())
     print("lsp_dev_laws passed")

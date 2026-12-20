@@ -18,7 +18,7 @@ ROOT = HERE.parents[1]
 sys.path[:0] = [str(HERE), str(ROOT)]
 import check_build_json_laws
 import cli_dev_loop
-from tools.compiler_cycle.cache import stage_hirsel, staged_hirsel, staged_hirsel_dir
+from tools.compiler_cycle.cache import _native_tasks_shell, stage_hirsel, staged_hirsel, staged_hirsel_dir
 from tools.compiler_cycle.errors import Refused
 
 # A tuple of std.json readers matches in place under the frozen std@1, as under the projected std.json.
@@ -306,8 +306,9 @@ def check_version_and_generation(staged: Path, invoke, project: Path) -> None:
 
 def main():
     staged = staged_hirsel_dir()
-    first = stage_hirsel()
-    again = stage_hirsel()
+    shell = _native_tasks_shell(ROOT, staged)
+    first = stage_hirsel(tasks_shell=shell)
+    again = stage_hirsel(tasks_shell=shell)
     assert again["hit"] and again["digest"] == first["digest"], (first, again)
     print("staged", first["digest"], "restaged from the authenticated native cache", flush=True)
 
@@ -361,9 +362,12 @@ def main():
         ws_bare = invoke("check")
         assert ws_bare[0] == 0 and b"== app\n" in ws_bare[1] and b"== lib\n" in ws_bare[1], ws_bare
         assert invoke("check", ".") == ws_bare
-        for bad in (("build",), ("build", "."), ("test", "--all", "--list"), ("test", "--all", ".", "--list"), ("run", ".")):
+        for bad in (("build",), ("build", "."), ("run", ".")):
             st, out, err = invoke(*bad)
             assert st == 1 and out == b"" and b"missing selected member" in err, (bad, st, out, err)
+        for path in ((), (".",)):
+            result = invoke("test", "--all", *path, "--list")
+            assert result == (1, b"", b"hirsel: workspace root requires --workspace or a member directory\n"), result
         for esc in (("check", ".."), ("build", "../app"), ("test", "--all", "/tmp", "--list"), ("check", "a/../app")):
             st, out, err = invoke(*esc)
             assert st == 1 and out == b"" and b"escapes the workspace" in err, (esc, st, out, err)
@@ -436,12 +440,12 @@ def main():
         st, out, err = solo_invoke("check", "wrong")
         assert st == 1 and out == b"" and b"missing selected member" in err, (st, out, err)
 
-        shell = staged / "toolchain/shell"
-        saved = shell.read_bytes()
-        shell.chmod(0o600)
-        with changed(shell, saved + b"!"):
-            assert invoke("run", "app") == (1, b"", b"hirsel: the launcher refused app\n")
-        shell.chmod(0o400)
+        # Ordinary programs use the embedded shell, even without an installation.
+        standalone = Path(tmp) / "standalone/hirsel"
+        standalone.parent.mkdir()
+        shutil.copy2(staged / "hirsel", standalone)
+        ran = subprocess.run([standalone, "run", "app"], cwd=project, env={}, capture_output=True)
+        assert (ran.returncode, ran.stdout, ran.stderr) == (41, b"", b""), ran
         assert invoke("run", "app") == (41, b"", b"")
 
         # Filesystem, directory walk, symlink escape, chmod, foreign-manifest and atomic refusal
@@ -708,14 +712,14 @@ def main():
     assert lsp_listed[0] in (0, 1) and lsp_listed[2] == b"" and b"rule_links.hirsel" not in lsp_listed[1], lsp_listed
     assert json.loads(lsp_listed[1])["command"] == "test", lsp_listed
     assert checkout("explain", "index") == (0, (ROOT / "docs/index.md").read_bytes(), b"")
-    check_build_json_laws.verify_all("hirsel-cli-args", require_repo_wasm_laws=True)
 
     # Native Hirsel @test laws for hirsel-cli-args (help, explain, fmt, lock inspect, new --place,
     # --show-settings, serve settings, dispatch), plus a live CLI smoke check of `config export`
     # on real checkout manifests.
     for member, minimum in (("hirsel-cli-args", 65),):
-        st, out, err = checkout("test", "--all", member, "--json")
-        assert st == 0 and err == b"", (member, st, out[:200], err[:200])
+        st, out, err = checkout("test", "--all", member, "--json", "--rerun", "-j", "2",
+                                "--test-timeout", "300", "--grant", "Fs", "--grant", "Tasks")
+        assert st == 0 and err == b"", (member, st, out[:1024], err[:512])
         doc = json.loads(out)
         assert doc["result"]["passed"] is True and len(doc["result"]["tests"]) >= minimum, (member, doc)
         assert all(row["source"] == "executed" and row["passed"] is True for row in doc["result"]["tests"])
@@ -736,6 +740,7 @@ def main():
     assert checkout("check", "hirsel-read-source") == accepted
     assert not any(writes.rglob("*")), sorted(writes.rglob("*"))
     writes.rmdir()
+    check_build_json_laws.verify_all("hirsel-cli-args", require_repo_wasm_laws=True)
     print("standalone native hirsel served a clean project and the checkout with its own outputs and no object writes")
 
 

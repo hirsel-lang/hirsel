@@ -102,10 +102,11 @@ def publication_component(cache, name, units, grants, limit, dest, deps=()):
 
 def publication_driver_law():
     from tools.compiler_cycle.cache import NativeBuildCache
+    from tools.compiler_cycle.seed import package_units
 
     repo = Path(__file__).resolve().parents[2]
     units = [
-        ("source.lex", repo / "compiler/hirsel-source/lex.hirsel"),
+        *(("source." + unit, path) for path, unit in package_units(repo / "compiler/hirsel-source")),
         *archive_units(repo),
         ("publish_driver", repo / "tools/self-hosting/cli_publish_driver.hirsel"),
         ("main", repo / "tools/self-hosting/cli_publish_driver_laws.hirsel"),

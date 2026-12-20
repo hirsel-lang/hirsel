@@ -1,4 +1,5 @@
 """Private Linux x86-64 custody laws on freshly emitted Direct members."""
+import argparse
 from hashlib import sha256
 import json
 import re
@@ -15,8 +16,8 @@ sys.path.insert(0, str(ROOT))
 import cli_dev_loop
 from package_capture import capture
 from package_shell_laws import FILES
-from tools.compiler_cycle import development, session
-from tools.compiler_cycle.cache import stage_hirsel, staged_hirsel_dir
+from tools.compiler_cycle import session
+from tools.compiler_cycle.cache import _native_tasks_shell, stage_hirsel, staged_hirsel
 
 
 def check_contract_refusals(driver, kit):
@@ -116,13 +117,24 @@ def exercise(work):
     assert re.search(rb"pass executed local/app@1/laws/pass_answer \([0-9]+\.[0-9]{3} ms\)", out)
     code, out, err = invoke("test", "--all", "app", "--filter", "pass", "--filter", "absent")
     assert code == 2 and not out and b"absent" in err
-    shell = work / "toolchain/shell"
+    # The ordinary shell is embedded. Tasks loads a separately pinned file.
+    cli_dev_loop.write(workspace, {
+        "app/hirsel.hcfg": files["app/hirsel.hcfg"].replace(b"grants: Some([])", b"grants: Some([Tasks])")
+            .replace(b"grants: []", b"grants: [Tasks]"),
+        "app/entry.hirsel": b"pub fn run(t: Tasks) -> Result[(), Exit] waits { let _ = t\n    Error(Exit(status: value())) }\n",
+        "app/tests/laws.hirsel": b"@test\nfn pass_answer(t: Tasks) waits { let _ = t }\n",
+    })
+    task_test = ("test", "--all", "app", "--exact", names[2], "--grant", "Tasks", "--rerun", "--json")
+    assert invoke("run", "app") == (41, b"", b"")
+    code, out, err = invoke(*task_test)
+    assert code == 0 and not err and json.loads(out)["result"]["summary"]["passed"] == 1, (code, out, err)
+    shell = work / "toolchain/tasks-shell"
     saved = shell.read_bytes()
     shell.chmod(0o600)
     shell.write_bytes(saved + b"!")
     shell.chmod(0o400)
     assert invoke("run", "app") == (1, b"", b"hirsel: the launcher refused app\n")
-    code, out, err = invoke("test", "--all", "app", "--exact", names[2], "--json")
+    code, out, err = invoke(*task_test)
     assert code == 1 and not err, (code, out, err)
     tampered_doc = json.loads(out)
     assert tampered_doc["exit"] == 1 and tampered_doc["exit_class"] == "negative"
@@ -133,6 +145,7 @@ def exercise(work):
     shell.write_bytes(saved)
     shell.chmod(0o400)
     assert invoke("run", "app") == (41, b"", b"")
+    cli_dev_loop.write(workspace, files)
 
     # Stable typed native-lowering CompileFailed preserves placed reason and exit 70 in text and JSON, then recovers.
     cli_dev_loop.write(workspace, {
@@ -212,15 +225,22 @@ def bootstrap_both_ways(hirsel, work):
 
 
 def main():
-    built = stage_hirsel(refresh_units=False)
-    print("private launcher", built["digest"], "hit" if built["hit"] else "built")
-    staged = staged_hirsel_dir()
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--hirsel", type=Path, help="staged hirsel with a pinned Tasks shell")
+    supplied = parser.parse_args().hirsel
+    hirsel = supplied.resolve() if supplied else staged_hirsel()
+    if not supplied:
+        shell = _native_tasks_shell(ROOT, hirsel.parent)
+        if not shell:
+            parser.error("set HIRSEL_TARGET_SHELL_X86_64 or supply --hirsel with a pinned Tasks shell")
+        stage_hirsel(refresh_units=False, tasks_shell=shell)
+    staged = hirsel.parent
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp)
         shutil.copytree(staged / "toolchain", work / "toolchain")
-        shutil.copy2(staged / "hirsel", work / "hirsel")
-        driver = bootstrap_both_ways(staged / "hirsel", work)
-        kit = ((work / "toolchain/shell").read_bytes(), development.DESCRIPTOR)
+        shutil.copy2(hirsel, work / "hirsel")
+        driver = bootstrap_both_ways(hirsel, work)
+        kit = ((work / "toolchain/shell").read_bytes(), (work / "toolchain/descriptor").read_text())
         check_contract_refusals(driver, kit)
         emit(driver, kit, work)
         probe(work)
