@@ -766,6 +766,10 @@
     mov x21, #0x100000000
     cbz x20, .Ldo_rights
     mov x21, #0x200000000
+    cmp x20, #2
+    b.ne .Lnot_append
+    orr x21, x21, #0x400000000
+.Lnot_append:
     cmp x20, #4
     b.ne .Ldo_rights
     orr x21, x21, #0x100000000
@@ -2038,4 +2042,60 @@
 
 .section .text.zero_extension,"ax"
     mov x0, #0
+    finish
+
+.section .text.file_zero_at,"ax"
+    tbz x0, #33, .Lzero_denied
+    tbnz x0, #34, .Lzero_denied
+    adds x9, x1, x2
+    b.cs .Lzero_range
+    b.mi .Lzero_range
+    mov w19, w0
+    mov x0, #0
+    cbz x2, .Lzero_done
+    mov x20, x1
+    mov x21, x2
+    stp x29, x30, [sp, #-16]!
+    sub sp, sp, #4096
+    mov x1, sp
+    mov x9, #256
+.Lzero_fill:
+    stp xzr, xzr, [x1], #16
+    subs x9, x9, #1
+    b.ne .Lzero_fill
+    mov x22, #4096
+.Lzero_more:
+    mov w0, w19
+    mov x1, sp
+    cmp x21, x22
+    csel x2, x21, x22, lo
+    mov x3, x20
+    bl pwrite
+    tbnz x0, #63, .Lzero_error
+    cbz x0, .Lzero_short
+    add x20, x20, x0
+    subs x21, x21, x0
+    b.ne .Lzero_more
+    mov x0, #0
+.Lzero_release:
+    add sp, sp, #4096
+    ldp x29, x30, [sp], #16
+.Lzero_done:
+    finish
+.Lzero_error:
+    bl __error
+    ldr w0, [x0]
+    cmp w0, #4
+    b.eq .Lzero_more
+    normalize_errno
+    neg x0, x0
+    b .Lzero_release
+.Lzero_short:
+    mov x0, #-5
+    b .Lzero_release
+.Lzero_range:
+    mov x0, #-27
+    finish
+.Lzero_denied:
+    mov x0, #-13
     finish

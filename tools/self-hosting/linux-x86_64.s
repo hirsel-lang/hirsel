@@ -140,6 +140,11 @@
     test r8, r8
     jz .Lrights
     mov rdx, 0x200000000
+    cmp r8, 2
+    jne .Lnot_append
+    mov rdx, 0x600000000
+    jmp .Lrights
+.Lnot_append:
     cmp r8, 4
     jne .Lrights
     mov rdx, 0x300000000
@@ -4039,4 +4044,60 @@
     xor eax, eax
 .Lze_done:
     leave
+    finish
+
+# Bits 33 and 34 are writable and append. Linux pwrite honours O_APPEND.
+.section .text.file_zero_at,"ax"
+    mov rax, 0x600000000
+    and rax, rdi
+    mov rcx, 0x200000000
+    cmp rax, rcx
+    jne .Lzero_denied
+    mov r10, rsi
+    add rsi, rdx
+    jc .Lzero_range
+    js .Lzero_range
+    xor eax, eax
+    test rdx, rdx
+    jz .Lzero_done
+    mov edi, edi
+    mov r8, rdx
+    sub rsp, 4096
+    mov rsi, rsp
+    mov ecx, 512
+.Lzero_fill:
+    mov [rsi], rax
+    add rsi, 8
+    sub rcx, 1
+    jnz .Lzero_fill
+    mov rsi, rsp
+.Lzero_more:
+    mov edx, 4096
+    cmp r8, rdx
+    jae .Lzero_issue
+    mov rdx, r8
+.Lzero_issue:
+    mov eax, 18
+    syscall
+    cmp rax, -4
+    je .Lzero_issue
+    test rax, rax
+    js .Lzero_release
+    jz .Lzero_short
+    add r10, rax
+    sub r8, rax
+    jnz .Lzero_more
+    xor eax, eax
+.Lzero_release:
+    add rsp, 4096
+.Lzero_done:
+    finish
+.Lzero_short:
+    mov rax, -5
+    jmp .Lzero_release
+.Lzero_range:
+    mov rax, -27
+    finish
+.Lzero_denied:
+    mov rax, -13
     finish
