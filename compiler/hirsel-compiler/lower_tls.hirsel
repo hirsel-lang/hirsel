@@ -1,0 +1,144 @@
+// Direct TLS through host_io. Op 220 runs a client handshake: mode 0 over
+// the socket alone, mode 1 also presenting a chain and a borrowed key.
+// Op 224 is the server role: 0 hello, 1 server name, 2 ALPN offers, 3 accept.
+// Each task name is a separate shell capability so an older shell is
+// refused at compile time.
+const TLS_CLIENT: u64 = 220
+const TLS_SERVER: u64 = 224
+
+fn tls_io(mut l: Lower, task: String, op: u64, mode: u64, handle: ir.ValueId, data: ir.ValueId, site: ir.ValueId) -> ir.ValueId {
+    let code = constant(mut l, op)
+    let selected = constant(mut l, mode)
+    provider_outcome(mut l, task, [code, handle, data, selected], site)
+}
+
+// The checked argument words of each `tls_` call reach here in parameter
+// order, after the socket or Hello has been committed to the host.
+fn live_tls(mut l: Lower, op: String, inputs: List[ir.ValueId], site: ir.ValueId, n: u64) -> Result[List[ir.ValueId], String] {
+    let zero = constant(mut l, 0)
+    if op == "tls_hello" {
+        // [socket, until, clock, deadline]. The Hello owns the socket.
+        let data = scratch_words(mut l, 4)
+        store_words(mut l, data, 0, inputs)
+        let out = tls_io(mut l, "host_tls_server", TLS_SERVER, 0, zero, data, site)
+        return Ok(live_net_result(mut l, out, n, false, true))
+    }
+    if op == "tls_server_name" || op == "tls_alpn_offers" {
+        // [hello, out*]. The host fills the view header {data, len, 0} at out*;
+        // its bytes live as long as the Hello.
+        let header = scratch_words(mut l, 3)
+        let data = scratch_words(mut l, 2)
+        store_words(mut l, data, 0, [inputs[0], header])
+        let mode: u64 = if op == "tls_server_name" { 1 } else { 2 }
+        let _ = tls_io(mut l, "host_tls_server", TLS_SERVER, mode, zero, data, site)
+        return Ok([header])
+    }
+    let profiled = string.ends_with(op, "_profiled")
+    if string.starts_with(op, "tls_accept") {
+        // [hello, chain*, key, alpn*, until, clock, deadline, profile, receipt-out]
+        let until: u64 = if profiled { 5 } else { 4 }
+        if list.len(inputs) != until + 3 { return Error("unexpected TLS accept operands") }
+        let profile = if profiled { Some(inputs[4]) } else { None }
+        let code = profile_word(mut l, profile)
+        let data = scratch_words(mut l, 9)
+        store_words(mut l, data, 0, [inputs[0], inputs[1], inputs[2], inputs[3],
+            inputs[until], inputs[until + 1], inputs[until + 2], code, zero])
+        let out = tls_io(mut l, "host_tls_server", TLS_SERVER, 3, zero, data, site)
+        return tls_stream(mut l, out, data, 8, None, profile, site, n)
+    }
+    // [socket, name*, trust, roots*, alpn*, until, clock, deadline, profile,
+    // receipt-out, peer-out x4] and, when presenting, [chain*, key].
+    let presenting = string.starts_with(op, "tls_connect_presenting")
+    let alpn: u64 = if presenting { 7 } else { 5 }
+    let until = if profiled { alpn + 2 } else { alpn + 1 }
+    if list.len(inputs) != until + 3 { return Error("unexpected TLS connect operands") }
+    let profile = if profiled { Some(inputs[alpn + 1]) } else { None }
+    let code = profile_word(mut l, profile)
+    let roots = select(mut l, inputs[3], inputs[4], zero)
+    let mut request: List[ir.ValueId] = [inputs[1], inputs[2], inputs[3], roots, inputs[alpn],
+        inputs[until], inputs[until + 1], inputs[until + 2], code, zero, zero, zero, zero, zero]
+    if presenting {
+        list.push(mut request, inputs[5])
+        list.push(mut request, inputs[6])
+    }
+    let data = scratch_words(mut l, list.len(request))
+    store_words(mut l, data, 0, take request)
+    let task = if op == "host_tls_connect_profiled" {
+        "host_tls_connect_profiled"
+    } else if presenting {
+        "host_tls_connect_presenting"
+    } else {
+        "host_tls_connect_live"
+    }
+    let out = tls_io(mut l, task, TLS_CLIENT, if presenting { 1 } else { 0 }, inputs[0], data, site)
+    tls_stream(mut l, out, data, 9, Some(10), profile, site, n)
+}
+
+// TlsProfile codes are 0x100 + tag. An unprofiled handshake sends 0.
+fn profile_word(mut l: Lower, profile: Option[ir.ValueId]) -> ir.ValueId {
+    let Some(tag) = profile else { return constant(mut l, 0) }
+    let base = constant(mut l, 0x0100)
+    wrap(mut l, ir.Add, base, tag)
+}
+
+// Splits the TLS socket and decodes the receipt word: version bits 0-15,
+// group 16-31, cipher 32-47, authentication 48-55 (1 system PKIX, 2 private
+// PKIX, 3 no peer certificate), resumed bit 56 and early data bit 57.
+// Written is the selected ALPN index + 1. A server has no peer words.
+fn tls_stream(
+    mut l: Lower, out: ir.ValueId, data: ir.ValueId, receipt_at: u32, peer_at: Option[u64],
+    profile: Option[ir.ValueId], site: ir.ValueId, n: u64,
+) -> Result[List[ir.ValueId], String] {
+    let width: u64 = if profile != None { 18 } else if peer_at != None { 9 } else { 5 }
+    if width > n { return Error("unexpected TLS stream result") }
+    let zero = constant(mut l, 0)
+    let one_v = constant(mut l, 1)
+    let tag = live_error(mut l, out)
+    let failed = compare(mut l, ir.Ne, types.U64, tag, zero)
+    let error = block(mut l, 0)
+    let ok = block(mut l, 0)
+    let done = block(mut l, n)
+    branch(mut l, failed, error, ok)
+    l.cur = Some(error)
+    let bad = live_net_failure(mut l, out, tag, n)
+    jump(mut l, done, take bad)
+    l.cur = Some(ok)
+    let socket = read_word(mut l, out, 0)
+    let selected = read_word(mut l, out, 2)
+    let halves = provider_outcome(mut l, "net_split", [socket], site)
+    let reader = read_word(mut l, halves, 0)
+    let writer = read_word(mut l, halves, 2)
+    let protocol = compare(mut l, ir.Ne, types.U64, selected, zero)
+    let index = wrap(mut l, ir.Sub, selected, protocol)
+    let mut peer_words: List[ir.ValueId] = []
+    if let Some(at) = peer_at { peer_words = read_words(mut l, data, at, 4) }
+    let mut good: List[ir.ValueId] = [zero, reader, writer]
+    if let Some(code) = profile {
+        let receipt = read_word(mut l, data, receipt_at)
+        let version = live_bits(mut l, receipt, 0, 65535)
+        let group = live_bits(mut l, receipt, 16, 65535)
+        let has_group = compare(mut l, ir.Ne, types.U64, group, zero)
+        let cipher = live_bits(mut l, receipt, 32, 65535)
+        let auth = live_bits(mut l, receipt, 48, 255)
+        let two = constant(mut l, 2)
+        let three = constant(mut l, 3)
+        let system = compare(mut l, ir.Eq, types.U64, auth, one_v)
+        let private = compare(mut l, ir.Eq, types.U64, auth, two)
+        let other = select(mut l, private, one_v, two)
+        let authentication = select(mut l, system, zero, other)
+        let peer = compare(mut l, ir.Ne, types.U64, auth, three)
+        list.append(mut good, [code, version, has_group, group, cipher, authentication, protocol, index, peer])
+        for i in 0u64 .. 4 {
+            list.push(mut good, if peer_at == None { zero } else { select(mut l, peer, peer_words[i], zero) })
+        }
+        list.push(mut good, live_bits(mut l, receipt, 56, 1))
+        list.push(mut good, live_bits(mut l, receipt, 57, 1))
+    } else {
+        list.append(mut good, [protocol, index])
+        list.append(mut good, take peer_words)
+    }
+    zeros(mut l, n - width, mut good)
+    jump(mut l, done, take good)
+    l.cur = Some(done)
+    Ok(params_of(l, done))
+}

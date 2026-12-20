@@ -1132,6 +1132,19 @@ fn rn_crypto_call(mut vm: RnVm, b: ir.Body, r: ir.Range, args: List[u64]) -> boo
         rn_profiled_connect(mut vm, args[0], args[1])
         return true
     }
+    if ir.spelled(b, r, "task_host_tls_connect_live") || ir.spelled(b, r, "task_host_tls_connect_presenting") {
+        rn_live_connect(mut vm, args[0], args[1], ir.spelled(b, r, "task_host_tls_connect_presenting"))
+        return true
+    }
+    if ir.spelled(b, r, "task_host_tls_server") {
+        rn_tls_server(mut vm, args[0], args[1])
+        return true
+    }
+    if ir.spelled(b, r, "task_hostfile_drop") {
+        assert(args == [60u64])
+        list.push(mut vm.out, 9)
+        return true
+    }
     if ir.spelled(b, r, "task_net_split") {
         assert(rn_load(vm, args[0]) == 80)
         list.push(mut vm.out, 2)
@@ -1335,6 +1348,172 @@ fn direct_credential_fetch_preserves_deadlines_and_decodes_provider_outcomes() -
         }
         assert(ran == Some([]) && vm.out == [223u8])
         for i in 0u64 .. 5 { assert(rn_load(vm, result + 8 * i) == expected[handle][i]) }
+    }
+    Ok(())
+}
+
+// Op 220 on a live socket: mode 0 sends 14 words, mode 1 appends the chain and key.
+// Net 1 dials with ALPN 1 selected, net 2 presents and gets a private PKIX peer
+// with early data, and net 3 fails with an alert (Tls failure 3, detail 7).
+fn rn_live_connect(mut vm: RnVm, input: u64, out: u64, presenting: bool) {
+    assert(rn_load(vm, input) == 220 && rn_load(vm, input + 24) == if presenting { 1 } else { 0 })
+    let net = rn_load(vm, input + 8)
+    let data = rn_load(vm, input + 16)
+    list.push(mut vm.out, if presenting { 5 } else { 4 })
+    let request: List[u64] = if presenting {
+        [40, 100, 1, 200, 300, 1, 400, 500, 0x0102, 0, 0, 0, 0, 0, 600, 700]
+    } else {
+        [40, 100, 0, 0, 300, 1, 400, 500, 0, 0, 0, 0, 0, 0]
+    }
+    for i in 0u64 .. list.len(request) { assert(rn_load(vm, data + 8 * i) == request[i]) }
+    if net == 3 {
+        rn_store(mut vm, out + 8, 9 | ((3 | (7 << 8)) << 32))
+        return
+    }
+    rn_store(mut vm, out, 80)
+    for i in 0u64 .. 4 { rn_store(mut vm, data + 80 + 8 * i, if net == 1 { 11 } else { 21 } + i) }
+    if net == 1 {
+        rn_store(mut vm, out + 16, 2)
+    } else {
+        // TLS 1.3, X25519MLKEM768, TLS_AES_128_GCM_SHA256, private PKIX, early data.
+        rn_store(mut vm, data + 72, 0x0304 | (0x11ec << 16) | (0x1301 << 32) | (2 << 48) | (1 << 57))
+    }
+}
+
+// Op 224: socket 41 is cancelled after its hello. The views are a 12-byte
+// name and 3 offers. Accept selects the first ALPN without a client certificate.
+fn rn_tls_server(mut vm: RnVm, input: u64, out: u64) {
+    assert(rn_load(vm, input) == 224 && rn_load(vm, input + 8) == 0)
+    let mode = rn_load(vm, input + 24)
+    let data = rn_load(vm, input + 16)
+    if mode == 0 {
+        let socket = rn_load(vm, data)
+        assert(socket == 40 || socket == 41)
+        for i in 1u64 .. 4 { assert(rn_load(vm, data + 8 * i) == [1u64, 400, 500][i - 1]) }
+        list.push(mut vm.out, 6)
+        rn_store(mut vm, out, 60)
+        vm.cancel = socket == 41
+        return
+    }
+    if mode == 1 || mode == 2 {
+        // Runtime d3bc0282: fill the caller's {data, len, 0} header at out* and return out*.
+        let header = rn_load(vm, data + 8)
+        let len: u64 = if mode == 1 { 12 } else { 3 }
+        assert(rn_load(vm, data) == 60 && header != 0)
+        rn_store(mut vm, header, 900)
+        rn_store(mut vm, header + 8, len)
+        rn_store(mut vm, header + 16, 0)
+        rn_store(mut vm, out, header)
+        rn_store(mut vm, out + 16, len)
+        list.push(mut vm.out, 7)
+        return
+    }
+    assert(mode == 3)
+    let code = rn_load(vm, data + 56)
+    assert(code == 0 || code == 0x0102)
+    let request: List[u64] = [60, 600, 700, 300, 1, 400, 500, code, 0]
+    for i in 0u64 .. list.len(request) { assert(rn_load(vm, data + 8 * i) == request[i]) }
+    list.push(mut vm.out, 8)
+    rn_store(mut vm, out, 80)
+    if code != 0 {
+        rn_store(mut vm, out + 16, 1)
+        rn_store(mut vm, data + 64, 0x0304 | (0x1302 << 32) | (3 << 48))
+    }
+}
+
+@test
+fn direct_live_tls_follows_the_host_contract_for_clients_and_servers() -> Result[(), ()] {
+    let source =
+        #|type Options { name: String, trust: Trust, alpn: List[String], profile: tls.TlsProfile, until: Until }
+        #|fn dial(n: Net, take s: Socket, o: Options) -> Result[(ReadHalf, WriteHalf, Handshake), NetError] waits {
+        #|    tls.connect(n, take s, o.name, o.trust, o.alpn, o.until)
+        #|}
+        #|fn present(n: Net, take s: Socket, o: Options, chain: List[Bytes], key: Secret[Bytes])
+        #|    -> Result[(ReadHalf, WriteHalf, tls.PeerEvidence), NetError] waits {
+        #|    tls.connect_presenting_profiled(n, take s, o.name, o.trust, chain, key, o.alpn, o.profile, o.until)
+        #|}
+        #|fn offered(take s: Socket, o: Options) -> Result[u64, NetError] waits {
+        #|    let h = tls.hello(take s, o.until)?
+        #|    Ok(string.byte_len(tls.server_name(h)) + 100 * list.len(tls.alpn_offers(h)))
+        #|}
+        #|fn serve(take s: Socket, o: Options, chain: List[Bytes], key: Secret[Bytes])
+        #|    -> Result[(ReadHalf, WriteHalf, tls.PeerEvidence), NetError] waits {
+        #|    let h = tls.hello(take s, o.until)?
+        #|    tls.accept_profiled(take h, chain, key, o.alpn, o.profile, o.until)
+        #|}
+        #|fn plain(take s: Socket, o: Options, chain: List[Bytes], key: Secret[Bytes])
+        #|    -> Result[(ReadHalf, WriteHalf, Option[u64]), NetError] waits {
+        #|    let h = tls.hello(take s, o.until)?
+        #|    tls.accept(take h, chain, key, o.alpn, o.until)
+        #|}
+        #|fn open(n: Net) -> Socket waits {
+        #|    result.unwrap(host.connect(n, Addr(ip: V4(127, 0, 0, 1), port: 443), Never))
+        #|}
+        #|@test
+        #|fn live(n: Net) waits {
+        #|    let o = Options(name: "example.test", trust: System, alpn: ["http/1.1"], profile: PublicWeb1, until: Never)
+        #|    let key = result.unwrap(secret.seal(b"k", "tls"))
+        #|    let chain: List[Bytes] = [b"c"]
+        #|    drop(dial(n, take open(n), o))
+        #|    drop(present(n, take open(n), o, chain, key))
+        #|    drop(offered(take open(n), o))
+        #|    drop(serve(take open(n), o, chain, key))
+        #|    drop(plain(take open(n), o, chain, key))
+        #|}
+        #|
+    let grant = "Net(Connect(cidr: \"127.0.0.1/32\", first_port: 1, last_port: 65535))"
+    let cap = cbp_fixture_ws_capture(grant, "", source)
+    let input = check.member_test_input(cap, "app", b"") ?=> |_| ()
+    let mut next = check.source_reads(false)
+    let mut m = check.read_member(input, 1048576, check.source_reads(false), mut next) ?=> |_| ()
+    let entry = check.prepare_selected_tests(input, mut m, ["local/app@1/laws/live"], []) ?=> |_| ()
+    let c = match check.check_entry(mut m, Some(take entry)) {
+        Ok(take checked) => take checked,
+        Error(r) => fail(r.message),
+    }
+    let mut session = native.session()
+    let net: List[native.Grant] = [option.unwrap(native.grant("Net=Connect 127.0.0.1/32 1-65535"))]
+    if let Error(why) = native.shell_target(mut session, m, c, net, member.X86_64Linux, false) { fail(why) }
+    let Some(link) = native.checked_link(session) else { fail("missing live link") }
+    for op in ["task_host_tls_connect_live", "task_host_tls_connect_presenting", "task_host_tls_server"] {
+        assert(native.needs_task_op(link, op))
+    }
+    assert(!native.needs_task_op(link, "task_host_tls_connect_profiled"))
+    let graph = match native.bodies(m, c) {
+        Ok(take bodies) => take bodies,
+        Error(why) => fail(why),
+    }
+    // (function, net or socket, options, extra words, result words, host calls)
+    let runs: List[(String, u64, List[u64], List[u64], List[u64], List[u8])] = [
+        ("dial", 1, [100, 0, 0, 300, 0, 1, 400, 500], [40], [0, 81, 82, 1, 1, 11, 12, 13, 14], [4, 2]),
+        ("present", 2, [100, 1, 200, 300, 2, 1, 400, 500], [40, 600, 700],
+            [0, 81, 82, 2, 0x0304, 1, 0x11ec, 0x1301, 1, 0, 0, 1, 21, 22, 23, 24, 0, 1], [5, 2]),
+        ("present", 3, [100, 1, 200, 300, 2, 1, 400, 500], [40, 600, 700], [1, 8, 3, 7], [5]),
+        ("offered", 40, [100, 0, 0, 300, 2, 1, 400, 500], [], [0, 312], [6, 7, 7, 9]),
+        ("serve", 40, [100, 0, 0, 300, 2, 1, 400, 500], [600, 700],
+            [0, 81, 82, 2, 0x0304, 0, 0, 0x1302, 2, 1, 0, 0, 0, 0, 0, 0, 0, 0], [6, 8, 2]),
+        ("plain", 40, [100, 0, 0, 300, 2, 1, 400, 500], [600, 700], [0, 81, 82, 0, 0], [6, 8, 2]),
+        ("serve", 41, [100, 0, 0, 300, 2, 1, 400, 500], [600, 700], [], [6, 9]),
+    ]
+    for (name, first, fields, extra, expected, calls) in runs {
+        let mut vm = rn_vm()
+        let result = rn_alloc(mut vm, 18 * 8)
+        let opts = rn_alloc(mut vm, 8 * 8)
+        for i in 0u64 .. list.len(fields) { rn_store(mut vm, opts + 8 * i, fields[i]) }
+        let mut args: List[u64] = [result, opts, first]
+        list.append(mut args, extra)
+        let mut f = list.len(m.functions)
+        for i in 0u64 .. list.len(m.functions) {
+            if check.spelled(m, m.functions[i].name, name) { f = i }
+        }
+        let ran = rn_body(mut vm, graph, f, args)
+        assert(vm.out == calls)
+        if list.is_empty(expected) {
+            assert(ran == None)
+            continue
+        }
+        assert(ran == Some([]))
+        for i in 0u64 .. list.len(expected) { assert(rn_load(vm, result + 8 * i) == expected[i]) }
     }
     Ok(())
 }
