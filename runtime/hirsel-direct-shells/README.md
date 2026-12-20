@@ -84,21 +84,19 @@ Twenty laws use simulated I/O. The TCP FIN and duplex cases use live loopback.
 
 ## Cross-building executables on Linux x86-64
 
-Use a prepared host CLI with a current host Tasks shell. For a Linux
-arm64 Sim shell, derive the **descriptor** with the guest builder. The
-descriptor covers the ELF image, ABI and layout. A file hash alone will
-fail. From the checkout, with absolute paths for the kit and inputs:
+Use a prepared host CLI with a current host Tasks shell. The Linux arm64
+builder runs the compiler's `shell-descriptor` command on the Sim shell.
+Its descriptor covers the ELF image, ABI and layout. Install the shell
+and descriptor from the same build into a private copy of the kit.
 
 ```sh
 cli=$kit/hirsel
-python3 -B tools/self-hosting/guest_install.py driver "$out/guest/compiler"
-(cd "$out/guest" && "$cli" lock compiler/hirsel-compiler --offline &&
-    "$cli" build compiler/hirsel-compiler --frozen -o builder)
+linux_arm=target/direct-aarch64
+"$shells/build.sh" "$linux_arm" "$cli" aarch64
 arm=$kit/toolchain/targets/aarch64-unknown-linux-gnu
 mkdir -p "$arm"
-install -m400 "$linux_arm64_sim" "$arm/tasks-shell"
-"$out/guest/builder" < "$arm/tasks-shell" | xxd -p -c32 > "$arm/descriptor"
-chmod 400 "$arm/descriptor"
+install -m400 "$linux_arm/sim.shell" "$arm/tasks-shell"
+install -m400 "$linux_arm/sim.shell.descriptor" "$arm/descriptor"
 ```
 
 For Darwin use the [Darwin ARM64 build](#darwin-arm64) below, the original Zig stub
@@ -115,7 +113,7 @@ the Sim archive, both import stubs and the verified Linux linker.
 
 `--runtime FILE` selects a regular shell file. An installed target descriptor
 must match it. Without an installed descriptor, an unregistered Linux cross
-shell needs the guest builder's hex digest in `FILE.descriptor`. Darwin
+shell needs the compiler's hex digest in `FILE.descriptor`. Darwin
 checks the complete slot object against its built-in inventory and still
 uses the installed link inputs. Host execution and recipe pins are unchanged.
 
@@ -167,15 +165,15 @@ linux_arm=target/direct-aarch64
 
 ## Darwin ARM64
 
-Use the native builder from the Linux build above, a current Hirsel compiler
-and an absolute path to an arm64 macOS 26 libSystem text stub. The cross-link
+Use the native builder from the Linux build above, the kit CLI and an
+absolute path to an arm64 macOS 26 libSystem text stub. The cross-link
 needs LLVM tools and `ld64.lld-21`. The [Darwin builder](../hirsel-native-tests/direct_darwin.hirsel)
-runs the same checks as `darwin-link` in the output directory.
+uses the kit CLI to build the checkout's compiler in its temporary directory.
+It runs the same checks as `darwin-link` in the output directory.
 
 ```sh
-(cd compiler && "$cli" build hirsel-compiler -o shell-compiler)
 mkdir -p "$out/mac"
-"$d/launch" "$d/driver" "$out/mac" darwin "$sdk" "$out/rt-build" compiler/shell-compiler
+"$d/launch" "$d/driver" "$out/mac" darwin "$sdk" "$out/rt-build" "$cli"
 ```
 
 The compiler emits one Mach-O branch and relocation per slot. Each archive

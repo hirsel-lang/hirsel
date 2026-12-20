@@ -41,15 +41,11 @@ cp -R "$kit/hirsel" "$kit/toolchain" "$xkit/"
 declare -A shells=([linux-x86_64]=$xkit/toolchain/tasks-shell)
 if [[ -n $sdk ]]; then
     shell_dir=runtime/hirsel-direct-shells
-    # The guest driver prints a shell's descriptor and otherwise runs the compiler.
-    python3 -B tools/self-hosting/guest_install.py driver "$scratch/guest"
-    (cd "$scratch/guest" && "$kit/hirsel" lock . --offline && "$kit/hirsel" build hirsel-compiler --frozen -o builder)
-    guest=$scratch/guest/builder
     bash "$shell_dir/build.sh" "$scratch/arm" "$kit/hirsel" aarch64
     arm=$xkit/toolchain/targets/aarch64-unknown-linux-gnu
     mkdir -p "$arm"
     install -m400 "$scratch/arm/sim.shell" "$arm/tasks-shell"
-    "$guest" <"$arm/tasks-shell" | xxd -p -c32 >"$arm/descriptor"
+    install -m400 "$scratch/arm/sim.shell.descriptor" "$arm/descriptor"
     test "$(wc -c <"$arm/descriptor")" = 65
     # hirsel build writes its output inside the checkout.
     tests=$(mktemp -d native-tests-XXXXXXXX.tmp)
@@ -58,7 +54,7 @@ if [[ -n $sdk ]]; then
     "$work/rt-build" --runtime-build --emit=obj runtime/hirsel-native-tests/launcher.hirsel >"$tests/launcher.o"
     cc -Wl,-z,noexecstack,--defsym,main=hirsel_core_native_tests "$tests/launcher.o" -o "$tests/launch"
     "$kit/hirsel" build runtime/hirsel-native-tests --frozen -o "$tests/driver"
-    "$tests/launch" "$tests/driver" "$tests/mac" darwin "$sdk" "$work/rt-build" "$guest"
+    "$tests/launch" "$tests/driver" "$tests/mac" darwin "$sdk" "$work/rt-build" "$kit/hirsel"
     bash "$shell_dir/stage-darwin.sh" "$xkit" "$tests/mac" "$zig" "$lld"
     shells[linux-arm64]=$arm/tasks-shell
     shells[darwin-arm64]=$xkit/toolchain/targets/aarch64-apple-darwin/tasks-shell
