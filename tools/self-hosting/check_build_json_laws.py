@@ -787,6 +787,40 @@ def verify_library_root() -> None:
         assert rc == 1 and needle in err, (rc, out, err)
 
 
+def verify_run_grants() -> None:
+    """A served run grants its program the named streams, workspace directories and Exec policy, nothing outside."""
+    with tempfile.TemporaryDirectory(prefix="check-run-grants-") as tmp:
+        app = Path(tmp) / "app"
+        _write_pkg(app, (
+            "pub fn main(argv: Args, out: Stdout, err: Stderr, d: Dir) -> Result[(), Exit] waits {\n"
+            "    let mut f = result.unwrap(host.open(d, \"note.txt\", Read))\n"
+            "    let mut data: Bytes = list.with_capacity(16)\n"
+            "    let n = result.unwrap(host.read(mut f, mut data))\n"
+            "    let _ = stdout.write_line(out, \"\\(args.len(argv)) \\(n)\")\n"
+            "    Ok(())\n"
+            "}\n"
+        ))
+        (app / "note.txt").write_text("hello")
+        rc, out, err = _run(["run", ".", "--dir", ".", "--grant", "Stdout", "--grant", "Stderr", "--", "x", "y"], app)
+        assert (rc, out) == (0, "2 5\n"), (rc, out, err)
+        for escape in ("..", "/"):
+            rc, out, err = _run(["run", ".", "--dir", escape, "--grant", "Stdout", "--grant", "Stderr"], app)
+            assert rc != 0 and out == "", (escape, rc, out, err)
+
+        tool = Path(shutil.which("true")).resolve()
+        digest = hashlib.sha256(tool.read_bytes()).hexdigest()
+        (app / "exec.hcfg").write_text(
+            f'exec_v1.Policy(profiles: [("t", Profile(image: "{tool}", sha256: "{digest}", argv0: "true", '
+            f'args: [[Rest]], env: [], dirs: [("w", "{app}")]))])\n')
+        (app / "main.hirsel").write_text(
+            "pub fn main(out: Stdout, e: Exec) -> Result[(), Exit] waits {\n"
+            "    let _ = stdout.write_line(out, \"started\")\n"
+            "    Ok(())\n"
+            "}\n")
+        rc, out, err = _run(["run", ".", "--grant", "Stdout", "--grant", "Exec=exec.hcfg t"], app)
+        assert rc == 0 and out.endswith("started\n"), (rc, out, err)
+
+
 def verify_all(
     workspace_member: str = "hirsel-source",
     *,
@@ -802,6 +836,7 @@ def verify_all(
         verify_request_store_and_workspace()
         verify_live_build_and_recipe()
         verify_library_root()
+        verify_run_grants()
         verify_live_test_fixtures_and_parallel(require_repo_wasm_laws=require_repo_wasm_laws)
         lsp_dev_laws.verify_lsp(resolved)
         verify_live_check_watch()
