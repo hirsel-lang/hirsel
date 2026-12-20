@@ -26,9 +26,8 @@ directly to either destination width with ties to even. It computes
 remainder with an unbounded truncating quotient and compares exact
 squares at the rounding boundary for sqrt. For the named mathematical
 constants it rounds both endpoints of a decimal enclosure. The cases use
-fixed seeds 3733 and 3765 for the exponent spread. `generate.py` embeds
-the checked-in words without calling the oracle. The existing decimal and
-ln/pow data use the same generator as before.
+fixed seeds 3733 and 3765 for the exponent spread. The native vector tests read the
+checked-in words, decimal cases and ln/pow data directly at run time.
 
 | Case family | Rows per width | Input source and transformation |
 |---|---:|---|
