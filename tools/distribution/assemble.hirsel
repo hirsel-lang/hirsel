@@ -290,3 +290,113 @@ pub fn assemble_at(
     let tree = verified_host(root, host_name, commit_id, limits, base, access)?
     compress(tree, limits)
 }
+
+pub type Artifact: send {
+    size: u64,
+    sha256: Inline[u8, 32]
+}
+
+fn transfer[S](
+    mut source: S,
+    read_chunk: scoped fn(mut S, mut Bytes) -> Result[(), String] waits,
+    limit: u64,
+    mut target: Option[HostFile],
+) -> Result[Artifact, String] waits {
+    let mut buffer: Bytes = list.with_capacity(65536)
+    let mut hash = std.sha256.start()
+    let mut size = 0u64
+    loop {
+        list.clear(mut buffer)
+        read_chunk(mut source, mut buffer)?
+        let n = list.len(buffer)
+        if n == 0 {
+            break
+        }
+        if n > limit - size {
+            return Error("artifact exceeds size limit")
+        }
+        std.sha256.add(mut hash, buffer, 0, n)
+        if let Some(mut file) = target {
+            host.write(mut file, buffer) ?=> |_| "cannot write staged artifact"
+        }
+        size += n
+    }
+    Ok(Artifact(size: size, sha256: std.sha256.finish(hash)))
+}
+
+pub fn read_file_chunk(mut source: HostFile, mut buffer: Bytes) -> Result[(), String] waits {
+    let _ = host.read(mut source, mut buffer) ?=> |_| "cannot read artifact"
+    Ok(())
+}
+
+/// Hashes from the current file position through EOF with 64 KiB of scratch.
+pub fn fingerprint(mut file: HostFile, limit: u64) -> Result[Artifact, String] waits {
+    let mut target: Option[HostFile] = None
+    transfer(mut file, read_file_chunk, limit, mut target)
+}
+
+pub type PublishError = NotPublished(String) | PublishedUnsynced(IoError)
+
+fn stage_verified[S](
+    take file: HostFile,
+    expected: Artifact,
+    mut source: S,
+    read_chunk: scoped fn(mut S, mut Bytes) -> Result[(), String] waits,
+) -> Result[(), String] waits {
+    let mut target = Some(take file)
+    let actual = transfer(mut source, read_chunk, expected.size, mut target)?
+    if actual.size != expected.size {
+        return Error("truncated artifact")
+    }
+    if actual.sha256 != expected.sha256 {
+        return Error("artifact checksum mismatch")
+    }
+    let Some(take handle) = take target else {
+        fail("missing staged artifact")
+    }
+    let mut out = take handle
+    host.sync(mut out) ?=> |_| "cannot sync staged artifact"
+    host.close(take out) ?=> |_| "cannot close staged artifact"
+    Ok(())
+}
+
+/// The reader appends one chunk to an empty 64 KiB buffer, leaving it empty only
+/// at EOF. The destination is a single name. A refused transfer never replaces it.
+/// PublishedUnsynced means the verified file is visible but durability is unknown.
+pub fn publish_verified[S](
+    dir: Dir,
+    name: String,
+    expected: Artifact,
+    mut source: S,
+    read_chunk: scoped fn(mut S, mut Bytes) -> Result[(), String] waits,
+) -> Result[(), PublishError] waits {
+    if !std.path.is_name(name) {
+        return Error(NotPublished("invalid artifact name"))
+    }
+    let mut tmp = string.with_capacity(32 + host.TEMP_NAME_SPARE_BYTES)
+    string.push(
+        mut tmp,
+        if string.starts_with(name, ".artifact-0") {
+            ".artifact-1"
+        } else {
+            ".artifact-0"
+        },
+    )
+    let file = std.file.create_temp(dir, mut tmp) ?=> |_| NotPublished("cannot stage artifact")
+    let staged = stage_verified(take file, expected, mut source, read_chunk)
+    let renamed = match take staged {
+        Ok(()) => match host.rename(dir, tmp, name) {
+            Ok(()) => Ok(()),
+            Error(_) => Error("cannot publish artifact"),
+        },
+        Error(take why) => Error(take why),
+    }
+    if let Error(take why) = take renamed {
+        let _ = host.remove(dir, tmp)
+        return Error(NotPublished(take why))
+    }
+    match host.sync_dir(dir) {
+        Ok(()) => Ok(()),
+        Error(e) => Error(PublishedUnsynced(e)),
+    }
+}
