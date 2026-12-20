@@ -1,0 +1,219 @@
+// The compiler runs one synchronous root on the boot thread. It may keep at
+// most one outstanding unit per loan. Workers receive only their own context.
+const boot_thread: u64 = 0
+
+const active_units: u64 = 0
+
+@private_kernel
+fn helper_denied() -> Reply noalloc {
+    Reply(value: 0, fault: 13)
+}
+
+@private_kernel
+fn main_unit() -> bool noalloc {
+    let owner = rt.load64(rt.global(boot_thread))
+    owner == 0 || owner == c.pthread_self()
+}
+
+@private_kernel
+fn unit_slot(ctx: u64, task: u64) -> u64 noalloc {
+    let mut slot = 0
+    if main_unit() {
+        let scope = rt.load64(rt.global(active_units))
+        if scope != 0 && ctx == rt.load64(scope) {
+            let mut p = scope + 8
+            while slot == 0 && p < scope + 264 {
+                if rt.load64(p) == task {
+                    slot = p
+                }
+                p = p + 8
+            }
+        }
+    }
+    slot
+}
+
+@private_kernel
+fn launch_spawn(
+    ctx: u64,
+    tasks: u64,
+    cores: u64,
+    n: u64,
+    input: u64,
+    entry: u64,
+    site: u64,
+) -> LaunchSpawn noalloc {
+    let slot = unit_slot(ctx, 0)
+    if slot == 0 {
+        LaunchSpawn(task: 0, requested: 1, available: 0, status: 0u8)
+    } else {
+        let r = c.hirsel_core_spawn_unit_on(ctx, tasks, cores, n, input, entry, site)
+        rt.store64(slot, r.task)
+        r
+    }
+}
+
+@private_kernel
+fn launch_join(ctx: u64, task: u64, dest: u64, site: u64) -> LaunchJoin noalloc {
+    let slot = unit_slot(ctx, task)
+    if slot == 0 || task == 0 {
+        LaunchJoin(kind: 0u8, causes: 0, status: 1u8)
+    } else {
+        let r = c.hirsel_core_join(ctx, task, dest, site)
+        if r.status == 0u8 {
+            rt.store64(slot, 0)
+        }
+        r
+    }
+}
+
+@private_kernel
+fn launch_try(ctx: u64, task: u64, dest: u64) -> LaunchTry noalloc {
+    let slot = unit_slot(ctx, task)
+    if slot == 0 || task == 0 {
+        LaunchTry(kind: 1, causes: 0)
+    } else {
+        let r = c.hirsel_core_try_join(ctx, task, dest)
+        if r.kind != 3 {
+            rt.store64(slot, 0)
+        }
+        r
+    }
+}
+
+@private_kernel
+fn launch_cancel(ctx: u64, task: u64) noalloc {
+    if task != 0 && unit_slot(ctx, task) != 0 {
+        c_void.hirsel_core_cancel(ctx, task)
+    }
+}
+
+@private_kernel
+fn launch_drop(ctx: u64, task: u64) -> u8 noalloc {
+    let slot = unit_slot(ctx, task)
+    if slot == 0 || task == 0 {
+        1u8
+    } else {
+        rt.store64(slot, 0)
+        c.hirsel_core_task_drop(ctx, task)
+    }
+}
+
+// Signal all surviving tasks before waiting for any of them. A completed
+// unit may own a result whose cleanup must still run on an early root exit.
+@private_kernel
+fn drain_units(ctx: u64, scope: u64) noalloc {
+    let mut p = scope + 8
+    while p < scope + 264 {
+        if rt.load64(p) != 0 {
+            c_void.hirsel_core_cancel(ctx, rt.load64(p))
+        }
+        p = p + 8
+    }
+    p = scope + 8
+    while p < scope + 264 {
+        if rt.load64(p) != 0 {
+            let dropped = c.hirsel_core_task_drop(ctx, rt.load64(p))
+        }
+        p = p + 8
+    }
+}
+
+@private_kernel
+fn launcher_root(ctx: u64, cfg: u64, out: u64) -> u8 noalloc {
+    let os = rt.load64(cfg + 48)
+    let root = rt.borrow(LaunchRoot, os + 312)
+    let ops = rt.stack_alloc(96, 8)
+    rt.store64(ops, rt.ptr(launch_spawn))
+    rt.store64(ops + 8, rt.ptr(launch_join))
+    rt.store64(ops + 16, rt.ptr(launch_try))
+    rt.store64(ops + 24, rt.ptr(launch_cancel))
+    rt.store64(ops + 32, rt.ptr(launch_drop))
+    rt.store64(ops + 40, rt.ptr(hirsel_core_check_cancel))
+    rt.store64(ops + 48, rt.ptr(hirsel_core_cores_available))
+    rt.store64(ops + 56, rt.ptr(hirsel_core_cores_split))
+    rt.store64(ops + 64, rt.ptr(hirsel_core_cores_drop))
+    rt.store64(ops + 72, rt.ptr(hirsel_core_raise_builtin))
+    rt.store64(ops + 80, rt.ptr(hirsel_core_cause_value))
+    rt.store64(ops + 88, rt.ptr(hirsel_core_causes_drop))
+
+    // Same four words as a kernel Cores loan: references, room, parent, live.
+    let grant = c.hirsel_core_alloc(ctx, 0, 32, 8, 64, false, 0u8)
+    if grant.ptr == 0 {
+        1u8
+    } else {
+        rt.store64(grant.ptr, 1)
+        rt.store64(grant.ptr + 8, rt.load64(os + 280))
+        rt.store64(grant.ptr + 16, 0)
+        rt.store64(grant.ptr + 24, 1)
+        let scope = rt.stack_alloc(264, 8)
+        rt.zero(scope, 264)
+        rt.store64(scope, ctx)
+        rt.store64(rt.global(active_units), scope)
+        let status = root.run(
+            ctx,
+            rt.load64(rt.load64(cfg + 24)),
+            grant.ptr,
+            rt.load64(os + 320),
+            ops,
+        )
+        rt.store64(scope, 0)
+        drain_units(ctx, scope)
+        c_void.hirsel_core_cores_drop(ctx, grant.ptr)
+        rt.store64(rt.global(active_units), 0)
+        rt.store8(os + 328, rt.u64(status))
+        0u8
+    }
+}
+
+@private_kernel
+pub fn hirsel_core_launcher_units(limit: u64, width: u64, root: u64, data: u64) -> u8 noalloc {
+    let cpus = hirsel_core_test_parallelism()
+    if !main_unit()
+        || rt.load64(rt.global(boot_thread)) == 0
+        || rt.load64(rt.global(active_units)) != 0
+        || root == 0
+        || width > cpus.value
+        || limit < 352 {
+        103u8
+    } else {
+        // hirsel_os_config followed by the callback, data and exit status.
+        // Grant only Tasks (9). The kernel obtains pool_width from workers.
+        let os = rt.stack_alloc(336, 8)
+        let requirement = rt.stack_alloc(16, 8)
+        rt.store64(requirement, 9)
+        rt.store64(requirement + 8, 0)
+        rt.zero(os, 336)
+        rt.store64(os, limit)
+        rt.store64(os + 40, 512)
+        rt.store64(os + 56, requirement)
+        rt.store64(os + 64, 1)
+        rt.store64(
+            os + 280,
+            if width == 0 {
+                cpus.value
+            } else {
+                width
+            },
+        )
+        rt.store64(os + 312, root)
+        rt.store64(os + 320, data)
+        let rc = c.hirsel_core_os_run(os, 0, launcher_root)
+        if rc == 0u8 {
+            rt.u8(rt.load8(os + 328))
+        } else {
+            rc
+        }
+    }
+}
+
+// HIRSEL_UNITS_V01. Discovery never executes data from the request buffer.
+const units_v1: Inline[u64, 2] = [0x555f4c4553524948, 0x3130565f5354494e]
+
+@private_kernel
+fn describe_units(out: u64, data: u64) -> Reply noalloc {
+    let cpus = hirsel_core_test_parallelism()
+    rt.store64(data + 16, cpus.value)
+    rt.store64(data + 24, rt.ptr(hirsel_core_launcher_units))
+    io(out, 32)
+}

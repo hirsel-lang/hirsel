@@ -12,5 +12,6 @@ if [[ $t == linux-arm64 ]]; then cc=aarch64-linux-gnu-gcc; fi
 cat "$out/imports" tests/slots.hirsel |
     "$builder" --runtime-build --target="$t" --emit=obj >"$out/$t.laws.o"
 test "$(llvm-nm -u "$out/$t.laws.o" | wc -l)" = 31
-"$cc" -std=gnu17 -Wall -Wextra -Werror -static -DHARNESS tests/consumer.c entry.S \
-    "$out/host/$t.o" "$out/host/$t.host.o" "$out/host/$t.hybrid.o" "$out/$t.laws.o" "$@" -o "$out/$t.consumer"
+"$cc" -std=gnu17 -Wall -Wextra -Werror -static -DHARNESS tests/consumer.c tests/units.c entry.S \
+    "$out/host/$t.o" "$out/host/$t.host.o" "$out/host/$t.hybrid.o" "$out/$t.laws.o" \
+    "$out/host/$t.runtime.a" "$@" -o "$out/$t.consumer"

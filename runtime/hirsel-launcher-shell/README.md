@@ -30,7 +30,72 @@ The slots use the Direct ABI from `tools/self-hosting/prepared_link.hirsel`.
 Each function returns two machine words for the scalar value and fault.
 Aggregate results use an explicit output address first. Mutable operands
 precede ordinary operands. The boot call runs once before the Direct entry.
-Only the private single-threaded launcher may access the view and lease tables.
+Boot records the main pthread. The shell's file, view, lease, startup and
+process slots reject helper calls with scalar zero and fault 13 before
+touching their operands. A helper cannot rebind the boot thread.
+
+## Compiler compute units
+
+The private ABI03 table still has 35 slots. Pass a 32-byte mutable buffer
+starting with the 16 ASCII bytes `HIRSEL_UNITS_V01` to `startup_image`
+(zero-based slot 26). On `Ok(32)`, read two little-endian u64 words at
+offsets 16 and 24. They hold the worker count (slot 11, 1–32) and the
+address of `hirsel_core_launcher_units`. Discovery only writes the reply.
+
+Use the platform C ABI below. Unmarked words and addresses are u64.
+
+```text
+run(limit, width, root, data) -> u8
+root(ctx, tasks, cores, data, ops) -> u8
+bridge(child_ctx, result_ptr, input_ptr) -> u8
+```
+
+Call `run` synchronously on the boot thread. Width zero selects the detected
+count. A larger width than detected, a null root, a nested or off-thread
+call, or a limit below 352 bytes returns 103. The root costs 288 bytes plus
+64 for the borrowed root Cores handle. The launcher grants only Tasks to
+the kernel root, sets the kernel pool width and lends that many cores.
+The pool starts on first spawn. The root returns its byte status through
+`run` on normal completion. Runtime setup or execution faults propagate
+the kernel status.
+
+The `ops` vector holds these function pointers in order for this run.
+Struct returns follow the target C ABI, including natural padding.
+
+| Index | Call | Return |
+|---|---|---|
+| 0 | `spawn_unit_on(ctx,tasks,cores,n,input_ptr,entry_ptr,site)` | `{task,requested,available,status:u8}` |
+| 1 | `join(ctx,task,dest,site)` | `{kind:u8,causes,status:u8}` |
+| 2 | `try_join(ctx,task,dest)` | `{kind,causes}` |
+| 3 | `cancel(ctx,task)` | void |
+| 4 | `task_drop(ctx,task)` | u8 |
+| 5 | `check_cancel(child_ctx,site)` | u8 |
+| 6 | `cores_available(cores)` | u32 |
+| 7 | `cores_split(ctx,cores,n:u32)` | `{ptr,requested,available}` |
+| 8 | `cores_drop(ctx,split_handle)` | void |
+| 9 | `raise_builtin(child_ctx,kind:u8,site)` | void |
+| 10 | `cause_value(cell)` | address of `{data,length,capacity,site}` |
+| 11 | `causes_drop(head)` | void |
+
+Use the kernel's 160-byte unit entry. Words 0–1 hold the bridge address
+and adapter. Input and result layouts at byte offsets 16 and 48 each hold
+`{size,align,logical,clean}`. Input and result crossing descriptors start
+at 80 and 120. For flat values use `{size,0,0,0,0}` and adapter zero.
+Spawn borrows one core and charges `n + 288 + result.logical`. A capacity
+refusal has task and status zero and leaves the input and loan intact.
+
+Keep task handles, Cores and I/O in the root. Drop every split handle and
+owned cause chain there. The launcher owns the root Cores handle. Helpers
+compute on transferred inputs, store their result and return zero, or
+return nonzero after raising a cause or observing cancellation. Long work
+must check cancellation cooperatively. Join kinds 0, 1 and 2 mean success,
+failure and cancellation. A pending try-join (3) or interrupted join
+(nonzero status) retains the task. Consumption returns its core. Before
+`run` returns the launcher cancels all remaining tasks, drops their results
+and joins the pool. [The ABI consumer](tests/units.c) exercises this with
+two simultaneous workers and a [Hirsel compute body](tests/slots.hirsel).
+
+## Startup and report output
 
 The private `startup_image` slot returns the image path length. An 8192-byte
 buffer also gets the cache root on page two. A 12288-byte buffer adds three
@@ -48,9 +113,9 @@ checks the line framing and appends it with one write. Success returns the
 record byte count including the newline and excluding the 24-byte prefix.
 Missing sinks, invalid framing and short writes return an I/O error.
 
-An archive-backed launcher takes a fourth argument to `build.sh` on Linux
-x86-64, the absolute path of the unified runtime archive. The shell
-then uses the archive's byte comparator and static system startup.
+The optional fourth argument to `build.sh` supplies the target's unified
+runtime archive. Without it, the standalone build emits a scheduled
+runtime archive alongside the shell. Linux uses static system startup.
 `headers.ld` leaves space before the first ELF note for the binder's
 two additional program headers. The [kit inspection](../../tools/self-hosting/inspect_kit.sh)
 checks the launcher table in the final CLI against the linked symbols.
