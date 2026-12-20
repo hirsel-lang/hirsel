@@ -51,4 +51,15 @@ node js/consumer.mjs
 "$cli" sdk generate rust describe.bin 16777216 rust/remote_place
 test -s rust/remote_place/src/lib.rs
 test -s rust/hirsel-client-*/src/tap.rs
+# Change corpus.edge's handler signature and regenerate into a fresh destination.
+# Generating it again reuses the tree; the older destination is refused unchanged.
+cp http/edge_next.hirsel http/edge.hirsel
+"$hirsel" build http --set place.n_place=16777216 -o place
+./place --hirsel-n-place=16777216 --hirsel-describe > next.bin
+"$cli" sdk generate js next.bin 16777216 next/api
+"$cli" sdk generate js next.bin 16777216 next/api
+if "$cli" sdk generate js next.bin 16777216 js/api; then exit 1; fi
+diff -r ts/api js/api
+cp http/signature.mjs next/
+node next/signature.mjs
 echo 'PASS TS, JS and offline Rust outputs'

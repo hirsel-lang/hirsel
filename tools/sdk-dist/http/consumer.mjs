@@ -1,8 +1,11 @@
 import assert from 'node:assert/strict'
+import {spawnSync} from 'node:child_process'
 import {httpBindings, bindDirectHttp, bindHttp} from './api/http.js'
 import {subscribeHttp} from './client/http-subscribe.js'
 import {httpVerdict, sendHttp} from './client/delivery.js'
 import {Args0, Result0} from './api/codec.js'
+import {stub} from './api/entries.js'
+import {entryKey} from './client/credit.js'
 
 const input = {count: 7n, note:{tag:'None'}, pair:[9007199254740993n,'a'], data:[{tag:'None'},Uint8Array.of(1,2)]}
 const expected = {limit:7, pair:[-5n,{tag:'Some',value:7n}]}
@@ -35,4 +38,25 @@ for (const match of [true,false]) {
     assert.deepEqual(httpVerdict(attempt,attempt.refusal),match ? {tag:'Refused',refusal:{tag:'NotAllowed'}} : {tag:'Forbidden'})
     assert.deepEqual(httpVerdict({...attempt,committed:true,applicationError:true},attempt.refusal),{tag:'Committed'})
 }
-console.log('PASS HTTP tuple, defaults, codec, 403 marker scope, direct and SSE')
+// corpus.edge keeps its keyword, escaped and nested names, and the generated
+// key reaches its handler through the Place's runner dispatch.
+const edge = stub.find(entry => entry.key === 'corpus.edge/async')
+assert.deepEqual(edge.module, ['corpus', 'edge'])
+const answer = (want, args) => {
+    const hex = bytes => Buffer.from(bytes).toString('hex')
+    const run = spawnSync('./place', {input: `${hex(entryKey(want))} ${hex(args)}`})
+    assert.equal(run.status, 0, String(run.stderr))
+    return String(run.stdout).trim()
+}
+for (const self of [{tag:'None'}, {tag:'Some',value:{tag:'Ab'}}, {tag:'Some',value:{tag:'ab',value:3}},
+    {tag:'Some',value:{tag:'Self_',value:'s'}}]) {
+    const fields = {type:41n, match:'m', self, h_74797065:5, Fn:[1,65535]}
+    const reply = answer(edge.want, edge.args.encode(fields))
+    assert.match(reply, /^returned [0-9a-f]*$/)
+    assert.deepEqual(edge.result.decode(Buffer.from(reply.slice(9), 'hex')), {...fields, type:42n, match:'m!'})
+}
+const empty = edge.args.encode({type:0n, match:'', self:{tag:'None'}, h_74797065:0, Fn:[]})
+// A caller generated before a signature change carries other fingerprints.
+assert.equal(answer({...edge.want, args_fp:edge.want.args_fp ^ 1n}, empty), 'refused NoEntry')
+assert.equal(answer(edge.want, empty.subarray(0, 4)), 'refused Malformed')
+console.log('PASS HTTP tuple, defaults, codec, 403 marker scope, direct, SSE and edge names')

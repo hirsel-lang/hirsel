@@ -166,6 +166,15 @@ The smoke check builds an HTTP Place, compiles its generated declarations
 under strict TypeScript and exercises tuple JSON, defaults, direct calls,
 403 refusal markers and subscriptions. It covers tuple cases and
 optional HTTP input while keeping result and binary types strict.
+The Place's `corpus.edge` entry carries keyword fields, the reserved `h_`
+prefix, a nested module path and a type named like one the native SDK
+declares. Without `--hirsel-describe` the Place answers one call through
+the runner's dispatch, so the consumer calls the actual handler with
+generated keys and codecs and checks the reply and the `NoEntry` and
+`Malformed` refusals. The check then changes the handler's signature and
+regenerates into a fresh destination. The new caller works, the old caller
+is refused, the identical tree is reused and the old destination is refused
+unchanged.
 It installs three signed synthetic releases, executes a relative link,
 rejects a fourth candidate with the wrong version, checks stale activation
 and tampering, rolls back and collects.
