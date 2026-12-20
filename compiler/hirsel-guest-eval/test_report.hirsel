@@ -1388,6 +1388,7 @@ pub fn worker(input: Bytes) -> Bytes {
 }
 
 pub type TestResult {
+    models: List[ModelRow],
     witnessed: Option[List[(String, u64)]],
     refusal: Option[List[String]],
     cached: bool,
@@ -1530,24 +1531,25 @@ fn push_opt_json(mut out: String, value: Option[String]) {
 
 pub fn encode_pass(row: TestResult) -> Result[Bytes, ()] {
     if !succeeded(row) || !list.is_empty(row.stdout) || !list.is_empty(row.stderr) { return Ok(b"failed") }
-    let codec: std.codec.Codec[(u64, Option[List[(String, u64)]])] = std.codec.of()
+    let codec: std.codec.Codec[(u64, Option[List[(String, u64)]], List[ModelRow])] = std.codec.of()
     let mut body: Bytes = []
-    std.codec.encode(codec, mut body, (row.elapsed_ns, clone(row.witnessed))) ?=> |_| ()
+    std.codec.encode(codec, mut body, (row.elapsed_ns, clone(row.witnessed), clone(row.models))) ?=> |_| ()
     Ok(take body)
 }
 
 pub fn restore_pass(name: String, data: Bytes, laws: bool) -> Result[Option[TestResult], ()] {
     if data == b"failed" { return Ok(None) }
-    let codec: std.codec.Codec[(u64, Option[List[(String, u64)]])] = std.codec.of()
-    let (elapsed, take witnessed) = std.codec.decode(codec, data) ?=> |_| ()
+    let codec: std.codec.Codec[(u64, Option[List[(String, u64)]], List[ModelRow])] = std.codec.of()
+    let (elapsed, take witnessed, take models) = std.codec.decode(codec, data) ?=> |_| ()
     if laws != option.is_some(witnessed) { return Error(()) }
-    Ok(Some(TestResult(witnessed: take witnessed, name: clone(name), cached: true, refusal: None,
+    for row in models { if !laws || !valid_model(row) { return Error(()) } }
+    Ok(Some(TestResult(models: take models, witnessed: take witnessed, name: clone(name), cached: true, refusal: None,
         seed: None, status: Exited(0), elapsed_ns: elapsed, stdout: [], stderr: [], timed_out: false,
         cause: None, detail: None, site: None)))
 }
 
 pub fn not_run(name: String, seed: Option[u64]) -> TestResult {
-    TestResult(witnessed: None, name: clone(name), cached: false, refusal: None, seed: seed,
+    TestResult(models: [], witnessed: None, name: clone(name), cached: false, refusal: None, seed: seed,
         status: Exited(0), elapsed_ns: 0, stdout: [], stderr: [], timed_out: false,
         cause: Some("not_run"), detail: None, site: None)
 }
@@ -1579,7 +1581,8 @@ pub fn output_stem(row: TestResult) -> Option[String] {
 }
 
 fn native_text(mut out: String, row: TestResult, ok: bool, command: String, saved: Option[String]) {
-    let label = instance(row.name, row.seed)
+    let mut label = instance(row.name, row.seed)
+    if !list.is_empty(row.models) { string.push(mut label, " \(weakest(row.models))") }
     if row.cause == Some("not_run") {
         string.push(mut out, "not run \(label): --fail-fast after an earlier failure\n")
         return
@@ -1603,40 +1606,152 @@ fn native_text(mut out: String, row: TestResult, ok: bool, command: String, save
         string.push(mut out, "  repro: \(command)\n")
     }
     if let Some(labels) = view row.witnessed {
+        for model in row.models { model_text(mut out, model) }
         for (label, count) in labels { string.push(mut out, "  witnessed \(quoted(label)) \(count)\n") }
-        if list.is_empty(labels) { string.push(mut out, "  no witness observed\n") }
+        if list.is_empty(labels) && list.is_empty(row.models) { string.push(mut out, "  no witness observed\n") }
     }
 }
 
-pub fn observe_laws(mut row: TestResult) {
-    let data = replace(mut row.stdout, [])
-    if list.len(data) >= 8 && list.word_le::[u64](data, 0) == 18446744073709551615u64 {
-        if let Ok(take labels) = read_witnesses(clone(list.slice(data, 8, list.len(data)))) {
-            row.witnessed = Some(take labels)
-            return
+pub type ModelRow: codec {
+    callee: String, site: String, strength: String, numbers: List[u64],
+    bound: String, witnessed: List[(String, u64)],
+}
+
+type ModelSite { engine: u64, depth: u64, states: u64, name: String }
+
+fn valid_model(row: ModelRow) -> bool {
+    let n = list.len(row.numbers)
+    let bounded = row.strength == "to depth" || row.strength == "incomplete"
+    if bounded != (row.bound != "") { return false }
+    if row.callee == "model.check" || row.callee == "model.explore" {
+        if row.strength == "closed" { return n == 3 }
+        if row.strength == "to depth" { return n == 1 }
+        return row.strength == "failed" && n == 2 && row.numbers[1] <= 3 && list.is_empty(row.witnessed)
+    }
+    if row.callee != "model.conforms" && row.callee != "model.conforms_check" { return false }
+    if !list.is_empty(row.witnessed) { return false }
+    if row.strength == "diverged" { return n == 2 && row.numbers[1] <= 1 }
+    n == 1 && (row.strength == "incomplete" || row.strength == "conforms")
+}
+
+fn model_order(a: ModelRow, b: ModelRow) -> Order {
+    if a.callee != b.callee { return order.compare(a.callee, b.callee) }
+    order.compare(a.site, b.site)
+}
+
+fn strength_rank(s: String) -> u64 {
+    if s == "failed" || s == "diverged" { return 0 }
+    if s == "to depth" || s == "incomplete" { return 1 }
+    2
+}
+
+fn weaker(a: ModelRow, b: ModelRow) -> bool {
+    let x = strength_rank(a.strength)
+    let y = strength_rank(b.strength)
+    if x != y { return x < y }
+    if a.numbers != b.numbers { return order.compare(a.numbers, b.numbers) == Less }
+    if a.bound != b.bound { return order.compare(a.bound, b.bound) == Less }
+    order.compare(a.witnessed, b.witnessed) == Less
+}
+
+fn weakest(rows: List[ModelRow]) -> String {
+    if list.is_empty(rows) { return "none" }
+    let mut at = 0u64
+    for i in 1u64 .. list.len(rows) { if strength_rank(rows[i].strength) < strength_rank(rows[at].strength) { at = i } }
+    clone(rows[at].strength)
+}
+
+fn observation_word(mut c: std.cursor.Cursor) -> Result[u64, ()] {
+    Ok(std.cursor.take_le::[u64](mut c) ?=> |_| ())
+}
+
+fn observation_text(mut c: std.cursor.Cursor, size: u64) -> Result[String, ()] {
+    let raw = std.cursor.take_bytes(mut c, size) ?=> |_| ()
+    let Some(s) = string.view_utf8(raw) else { return Error(()) }
+    Ok(clone(s))
+}
+
+fn read_model(mut c: std.cursor.Cursor, site: ModelSite) -> Result[ModelRow, ()] {
+    let tag = observation_word(mut c)?
+    if tag > 2 { return Error(()) }
+    let a = observation_word(mut c)?
+    let b = observation_word(mut c)?
+    let calls = ["model.explore", "model.check", "model.conforms", "model.conforms_check"]
+    let mut row = ModelRow(callee: clone(calls[site.engine - 1]), site: clone(site.name), strength: "",
+        numbers: [], bound: "", witnessed: [])
+    let mut limit: Option[u64] = None
+    if site.engine >= 3 {
+        row.numbers = [a]
+        if tag == 0 && b == 0 { row.strength = "conforms" }
+        else if tag == 1 && b <= 1 { row.strength = "diverged"; list.push(mut row.numbers, b) }
+        else if tag == 2 { row.strength = "incomplete"; limit = Some(b) }
+        else { return Error(()) }
+    } else if tag == 2 {
+        if b > 3 { return Error(()) }
+        row.strength = "failed"
+        row.numbers = [a, b]
+    } else {
+        let depth = observation_word(mut c)?
+        let which = observation_word(mut c)?
+        if tag == 0 {
+            if which != 0 { return Error(()) }
+            row.strength = "closed"
+            row.numbers = [a, b, depth]
+        } else {
+            row.strength = "to depth"
+            row.numbers = [depth]
+            limit = Some(which)
+        }
+        let n = observation_word(mut c)?
+        if n > std.cursor.remaining(c) / 16 { return Error(()) }
+        for _ in 0u64 .. n {
+            let hits = observation_word(mut c)?
+            let size = observation_word(mut c)?
+            let label = observation_text(mut c, size)?
+            list.push(mut row.witnessed, (take label, hits))
         }
     }
-    if succeeded(row) {
-        row.cause = Some("unobserved")
-        row.detail = Some("missing or malformed Direct law observations")
+    if let Some(i) = limit {
+        if i > 1 { return Error(()) }
+        row.bound = if i == 0 { "depth=\(site.depth)" } else { "states=\(site.states)" }
     }
+    Ok(take row)
 }
 
-pub fn read_witnesses(take data: Bytes) -> Result[List[(String, u64)], ()] {
-    let mut at = 0u64
+fn observations(data: Bytes, laws: bool) -> Result[(List[(String, u64)], List[ModelRow]), ()] {
+    let mut c = std.cursor.new(data)
+    if laws && observation_word(mut c)? != 18446744073709551615u64 { return Error(()) }
     let mut index: Map[String, u64] = map.new()
     let mut rows: List[(String, u64)] = []
-    while at < list.len(data) {
-        if list.len(data) - at < 8 {
-            return Error(())
+    let mut stack: List[ModelSite] = []
+    let mut models: List[ModelRow] = []
+    let mut sites: Map[(String, String), u64] = map.new()
+    while std.cursor.remaining(c) != 0 {
+        let len = observation_word(mut c)?
+        if laws && len == 18446744073709551614u64 {
+            let engine = observation_word(mut c)?
+            if engine < 1 || engine > 4 { return Error(()) }
+            let depth = observation_word(mut c)?
+            let states = observation_word(mut c)?
+            let size = observation_word(mut c)?
+            let name = observation_text(mut c, size)?
+            list.push(mut stack, ModelSite(engine, depth, states, name: take name))
+            continue
         }
-        let len = list.word_le::[u64](data, at)
-        at += 8
-        if len > list.len(data) - at {
-            return Error(())
+        if laws && len == 18446744073709551613u64 {
+            let Some(take site) = list.pop(mut stack) else { return Error(()) }
+            let row = read_model(mut c, site)?
+            if !list.is_empty(stack) { continue }
+            let key = (clone(row.callee), clone(row.site))
+            if let Some(i) = option.copied(map.get(sites, key)) {
+                if weaker(row, models[i]) { models[i] = take row }
+            } else {
+                map.insert(mut sites, take key, list.len(models))
+                list.push(mut models, take row)
+            }
+            continue
         }
-        let label = string.from_utf8(clone(list.slice(data, at, at + len))) ?=> |_| ()
-        at += len
+        let label = observation_text(mut c, len)?
         if let Some(i) = option.copied(map.get(index, label)) {
             rows[i].1 += 1
         } else {
@@ -1644,7 +1759,59 @@ pub fn read_witnesses(take data: Bytes) -> Result[List[(String, u64)], ()] {
             list.push(mut rows, (take label, 1))
         }
     }
+    if !list.is_empty(stack) { return Error(()) }
+    list.sort_stable(mut models, model_order)
+    Ok((take rows, take models))
+}
+
+pub fn observe_laws(mut row: TestResult) {
+    let data = replace(mut row.stdout, [])
+    if let Ok((take labels, take models)) = observations(data, true) {
+        row.witnessed = Some(take labels)
+        row.models = take models
+    } else if succeeded(row) {
+        row.cause = Some("unobserved")
+        row.detail = Some("missing or malformed Direct law observations")
+    }
+}
+
+pub fn read_witnesses(take data: Bytes) -> Result[List[(String, u64)], ()] {
+    let (take rows, _) = observations(data, false)?
     Ok(take rows)
+}
+
+fn model_per_build(row: ModelRow) -> bool { row.strength == "failed" && row.numbers[1] == 3 }
+
+fn model_text(mut out: String, row: ModelRow) {
+    let site = if let Some((_, name)) = std.string.rsplit_once(row.site, "/") { clone(name) } else { clone(row.site) }
+    string.push(mut out, "  \(row.callee)  \(site)  \(row.strength)")
+    let ns = view row.numbers
+    if row.strength == "closed" { string.push(mut out, " (\(ns[0]), \(ns[1]), \(ns[2]))") }
+    else if row.strength == "failed" {
+        let kinds = ["Violated", "Stuck", "Unwitnessed", "Handler"]
+        string.push(mut out, " (\(kinds[ns[1]]))")
+    } else if row.strength == "to depth" { string.push(mut out, " \(ns[0]) (\(row.bound))") }
+    else if row.strength == "incomplete" { string.push(mut out, " (\(ns[0]); \(row.bound))") }
+    else { string.push(mut out, " (\(ns[0]))") }
+    if model_per_build(row) { string.push(mut out, " (per build)") }
+    for (name, hits) in row.witnessed { string.push(mut out, "; witnessed \(name) \(hits)") }
+    string.push(mut out, "\n")
+}
+
+fn model_json(mut out: String, row: ModelRow) {
+    let bound = if row.bound == "" { "null" } else { quoted(row.bound) }
+    let per = if model_per_build(row) { "true" } else { "false" }
+    string.push(mut out, "{\"callee\":\(quoted(row.callee)),\"site\":\(quoted(row.site)),\"class\":\(quoted(row.strength)),\"numbers\":[")
+    for i in 0u64 .. list.len(row.numbers) {
+        if i > 0 { string.push(mut out, ",") }
+        string.push(mut out, "\(row.numbers[i])")
+    }
+    string.push(mut out, "],\"bound\":\(bound),\"per_build\":\(per),\"witnessed\":{")
+    for i in 0u64 .. list.len(row.witnessed) {
+        if i > 0 { string.push(mut out, ",") }
+        string.push(mut out, "\(quoted(row.witnessed[i].0)):\(row.witnessed[i].1)")
+    }
+    string.push(mut out, "}}")
 }
 
 fn native_json(mut out: String, row: TestResult, ok: bool, command: String, saved: Option[String]) {
@@ -1659,8 +1826,13 @@ fn native_json(mut out: String, row: TestResult, ok: bool, command: String, save
         return
     }
     if let Some(labels) = view row.witnessed {
-        string.push(mut out, ",\"law_strength\":\"none\",\"laws\":[")
+        string.push(mut out, ",\"law_strength\":\(quoted(weakest(row.models))),\"laws\":[")
+        for i in 0u64 .. list.len(row.models) {
+            if i != 0 { string.push(mut out, ",") }
+            model_json(mut out, row.models[i])
+        }
         if !list.is_empty(labels) {
+            if !list.is_empty(row.models) { string.push(mut out, ",") }
             string.push(mut out, "{\"callee\":\"sometimes\",\"witnessed\":{")
             for i in 0u64 .. list.len(labels) {
                 if i != 0 { string.push(mut out, ",") }
