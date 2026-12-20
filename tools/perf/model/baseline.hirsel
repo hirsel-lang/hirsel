@@ -1,0 +1,364 @@
+// Two baselines kept apart: how a toolchain builds, and how what it built runs. A build row
+// never carries runtime numbers and a runtime row never carries build numbers; comparisons
+// across the two are refused.
+
+// ---- attribution ----------------------------------------------------------------------
+
+/// The cache state a build started from.
+pub type Cache: key = Cold | Warm | Hit
+
+/// Where a row came from. An archived row counts only once a fresh build reproduced its
+/// artifact digest; `reproduced` is that fresh digest.
+pub type Origin: key = Live | Archived(Option[String])
+
+/// Everything pinned on every row. `requested` is the engine the build asked for;
+/// `producer` is the engine the artifact's own evidence names, never inferred from a
+/// profile or flag. `None` means unattributed.
+pub type Attribution: key {
+    source: String,
+    target: String,
+    inputs: String,
+    cpu: String,
+    machine: String,
+    cache: Cache,
+    requested: String,
+    producer: Option[String],
+    artifact: String,
+    origin: Origin
+}
+
+pub type AttributionError: key =
+    BadSource
+    | BadInputs
+    | BadArtifact
+    | Missing(String)
+    | ProducerDiffers(String, String)
+
+/// The pins a row must carry before it is recorded at all. An unattributed producer is
+/// allowed here; it is refused only where a backend comparison needs it.
+pub fn check_attribution(a: Attribution) -> Result[(), AttributionError] {
+    if !wire.is_hex(a.source, 40u64) {
+        return Error(BadSource)
+    }
+    if !digest(a.inputs) {
+        return Error(BadInputs)
+    }
+    if !digest(a.artifact) {
+        return Error(BadArtifact)
+    }
+    for (
+        name,
+        v,
+    ) in [
+        ("target", clone(a.target)),
+        ("cpu", clone(a.cpu)),
+        ("machine", clone(a.machine)),
+        ("requested", clone(a.requested)),
+    ] {
+        if string.byte_len(v) == 0u64 {
+            return Error(Missing(clone(name)))
+        }
+    }
+    match a.producer {
+        Some(p) => if p != a.requested {
+            Error(ProducerDiffers(clone(a.requested), clone(p)))
+        } else {
+            Ok(())
+        },
+        None => Ok(()),
+    }
+}
+
+fn digest(s: String) -> bool {
+    string.byte_len(s) == 71u64
+        && string.slice(s, 0u64, 7u64) == "sha256:"
+        && wire.is_hex(string.slice(s, 7u64, 71u64), 64u64)
+}
+
+// ---- build baseline -------------------------------------------------------------------
+
+pub type Step: key = SelfBuild | ColdApp | WarmEdit | CacheHit
+
+pub type BuildRow: key {
+    at: Attribution,
+    step: Step,
+    wall_ns: u64,
+    peak_rss_bytes: u64,
+    installed_bytes: u64,
+    executable_bytes: u64,
+    compiled: u64,
+    reused: u64
+}
+
+pub type BuildError: key =
+    Pins(AttributionError)
+    | CacheDiffers(Step, Cache)
+    | Zero(String)
+    | ExecutableOverInstalled(u64, u64)
+    | CacheUnproven(Cache, u64, u64)
+
+/// Whether the build's own unit counts show the cache state it claims: a cold build reuses
+/// nothing, a warm edit reuses some units and compiles some, and a hit compiles nothing.
+pub fn cache_shown(c: Cache, compiled: u64, reused: u64) -> bool {
+    match c {
+        Cold => reused == 0u64 && compiled > 0u64,
+        Warm => reused > 0u64 && compiled > 0u64,
+        Hit => reused > 0u64 && compiled == 0u64,
+    }
+}
+
+/// The cache state each step must start from.
+pub fn step_cache(s: Step) -> Cache {
+    match s {
+        SelfBuild => Cold,
+        ColdApp => Cold,
+        WarmEdit => Warm,
+        CacheHit => Hit,
+    }
+}
+
+pub fn check_build(r: BuildRow) -> Result[(), BuildError] {
+    match check_attribution(r.at) {
+        Error(e) => return Error(Pins(e)),
+        Ok(()) => (),
+    }
+    if step_cache(r.step) != r.at.cache {
+        return Error(CacheDiffers(r.step, r.at.cache))
+    }
+    if !cache_shown(r.at.cache, r.compiled, r.reused) {
+        return Error(CacheUnproven(r.at.cache, r.compiled, r.reused))
+    }
+    for (
+        name,
+        v,
+    ) in [
+        ("wall_ns", r.wall_ns),
+        ("peak_rss_bytes", r.peak_rss_bytes),
+        ("installed_bytes", r.installed_bytes),
+        ("executable_bytes", r.executable_bytes),
+    ] {
+        if v == 0u64 {
+            return Error(Zero(clone(name)))
+        }
+    }
+    if r.executable_bytes > r.installed_bytes {
+        return Error(ExecutableOverInstalled(r.executable_bytes, r.installed_bytes))
+    }
+    Ok(())
+}
+
+// ---- runtime baseline -----------------------------------------------------------------
+
+/// One timed run of a workload.
+pub type Run: key {
+    wall_ns: u64,
+    cycles: u64,
+    instructions: u64
+}
+
+/// A runtime capture is a strict protocol: the answer is checked once, before any run is
+/// timed. A run reported before the check, or after a wrong answer, is refused.
+pub type Capture: key = Unchecked(String) | Checked(List[Run]) | Wrong(String, String)
+
+pub type CaptureError: key = TimedBeforeAnswer | TimedAfterWrongAnswer | AnsweredTwice
+
+pub fn start(want: String) -> Capture {
+    Unchecked(clone(want))
+}
+
+pub fn answer(c: Capture, got: String) -> Result[Capture, CaptureError] {
+    match c {
+        Unchecked(want) => if want == got {
+            Ok(Checked([]))
+        } else {
+            Ok(Wrong(clone(want), clone(got)))
+        },
+        _ => Error(AnsweredTwice),
+    }
+}
+
+pub fn timed(c: Capture, r: Run) -> Result[Capture, CaptureError] {
+    match c {
+        Unchecked(_) => Error(TimedBeforeAnswer),
+        Wrong(_, _) => Error(TimedAfterWrongAnswer),
+        Checked(runs) => {
+            let mut out = clone(runs)
+            list.push(mut out, r)
+            Ok(Checked(out))
+        },
+    }
+}
+
+/// The median of one series, its median absolute deviation, the deviation in parts per
+/// million of the median, and the indices of runs more than three deviations from the
+/// median. Outliers are what to profile.
+pub type Spread: key {
+    median: u64,
+    mad: u64,
+    ppm: u64,
+    outliers: List[u64]
+}
+
+pub fn spread(xs: List[u64]) -> Result[Spread, verdict.RunsError] {
+    let m = verdict.median_runs(xs)?
+    let mut dev: List[u64] = list.new()
+    for x in xs {
+        list.push(mut dev, distance(x, m))
+    }
+    let mad = sorted_middle(dev)
+    let ppm = if m == 0u64 {
+        0u64
+    } else {
+        mad * 1000000u64 / m
+    }
+    let mut outliers: List[u64] = list.new()
+    let mut i = 0u64
+    for x in xs {
+        if distance(x, m) > 3u64 * mad {
+            list.push(mut outliers, i)
+        }
+        i = i + 1u64
+    }
+    Ok(Spread(median: m, mad: mad, ppm: ppm, outliers: outliers))
+}
+
+fn distance(a: u64, b: u64) -> u64 {
+    if a > b {
+        a - b
+    } else {
+        b - a
+    }
+}
+
+fn sorted_middle(xs: List[u64]) -> u64 {
+    let mut s = clone(xs)
+    list.sort_ordered(mut s)
+    s[list.len(s) / 2u64]
+}
+
+pub type RuntimeRow: key {
+    at: Attribution,
+    workload: String,
+    answer: String,
+    wall: Spread,
+    cycles: Spread,
+    instructions: Spread
+}
+
+fn series(xs: List[u64]) -> Result[Spread, RuntimeError] {
+    match spread(xs) {
+        Ok(s) => Ok(s),
+        Error(e) => Error(Runs(e)),
+    }
+}
+
+pub type RuntimeError: key = NotChecked | Runs(verdict.RunsError) | RunPins(AttributionError)
+
+/// Closes a checked capture into a row. Only a capture whose answer matched has runs.
+pub fn runtime_row(
+    at: Attribution,
+    workload: String,
+    want: String,
+    c: Capture,
+) -> Result[RuntimeRow, RuntimeError] {
+    match check_attribution(at) {
+        Error(e) => return Error(RunPins(e)),
+        Ok(()) => (),
+    }
+    let Checked(runs) = c else {
+        return Error(NotChecked)
+    }
+    let mut wall: List[u64] = list.new()
+    let mut cyc: List[u64] = list.new()
+    let mut ins: List[u64] = list.new()
+    for r in runs {
+        list.push(mut wall, r.wall_ns)
+        list.push(mut cyc, r.cycles)
+        list.push(mut ins, r.instructions)
+    }
+    let w = series(wall)?
+    let cy = series(cyc)?
+    let i = series(ins)?
+    Ok(RuntimeRow(
+        at: clone(at),
+        workload: clone(workload),
+        answer: clone(want),
+        wall: w,
+        cycles: cy,
+        instructions: i,
+    ))
+}
+
+// ---- comparison -----------------------------------------------------------------------
+
+pub type Row: key = Build(BuildRow) | Runtime(RuntimeRow)
+
+pub type CompareError: key =
+    MixedBaselines
+    | Unattributed(String)
+    | SameProducer(String)
+    | Differs(String)
+    | ArchivedUnreproduced(String)
+    | Retired(String)
+    | StepDiffers
+    | WorkloadDiffers
+
+/// A backend comparison between two rows. Both must name their producer from evidence,
+/// the producers must differ, and every other pin must match. Archived rows count only when
+/// reproduced; a live row from a retired toolchain is refused rather than revived.
+pub fn compare(base: Row, head: Row, retired: List[String]) -> Result[(), CompareError] {
+    let (a, b) = match (base, head) {
+        (Build(x), Build(y)) => {
+            if x.step != y.step {
+                return Error(StepDiffers)
+            }
+            (clone(x.at), clone(y.at))
+        },
+        (Runtime(x), Runtime(y)) => {
+            if x.workload != y.workload || x.answer != y.answer {
+                return Error(WorkloadDiffers)
+            }
+            (clone(x.at), clone(y.at))
+        },
+        _ => return Error(MixedBaselines),
+    }
+    let pa = admitted(a, retired)?
+    let pb = admitted(b, retired)?
+    if pa == pb {
+        return Error(SameProducer(pa))
+    }
+    for (
+        name,
+        x,
+        y,
+    ) in [
+        ("source", clone(a.source), clone(b.source)),
+        ("target", clone(a.target), clone(b.target)),
+        ("inputs", clone(a.inputs), clone(b.inputs)),
+        ("cpu", clone(a.cpu), clone(b.cpu)),
+        ("machine", clone(a.machine), clone(b.machine)),
+    ] {
+        if x != y {
+            return Error(Differs(clone(name)))
+        }
+    }
+    if a.cache != b.cache {
+        return Error(Differs("cache"))
+    }
+    Ok(())
+}
+
+fn admitted(a: Attribution, retired: List[String]) -> Result[String, CompareError] {
+    let Some(p) = a.producer else {
+        return Error(Unattributed(clone(a.requested)))
+    }
+    match a.origin {
+        Live => if list.contains(retired, p) {
+            return Error(Retired(clone(p)))
+        },
+        Archived(r) => if r != Some(clone(a.artifact)) {
+            return Error(ArchivedUnreproduced(clone(p)))
+        },
+    }
+    Ok(clone(p))
+}
