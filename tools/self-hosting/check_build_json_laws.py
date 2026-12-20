@@ -310,6 +310,73 @@ fn b_service(parent: Dir, clock: Clock, r: Random, tasks: Tasks, n: Net) waits {
         assert (sandbox / "done").is_dir()
 
 
+def verify_mixed_test_providers() -> None:
+    with tempfile.TemporaryDirectory(prefix="mixed-providers-") as tmp:
+        ws = Path(tmp)
+        files = cli_dev_loop.workspace()
+        files["app/hirsel.hcfg"] = files["app/hirsel.hcfg"].replace(
+            b'grants: []', b'grants: [ReadOnlyDir("sandbox"), Clock, Random, Tasks]')
+        files["app/tests/laws.hirsel"] = b'''
+fn serve(take port: Served[DirOp]) waits {
+    let mut s = take port
+    let Some(take sub) = provide.next(mut s) else { fail("missing subdirectory") }
+    let OpenDir(dir: 0, ..) = provide.dir_op(sub) else { fail("wrong root") }
+    result.unwrap(provide.reply(mut s, take sub, provide.dir_reply(Dir(42))))
+    let Some(take open) = provide.next(mut s) else { fail("missing open") }
+    let Open(dir: 42, mode: Read, ..) = provide.dir_op(open) else { fail("wrong open") }
+    result.unwrap(provide.reply(mut s, take open, provide.dir_reply(File(7))))
+    let Some(take read) = provide.next(mut s) else { fail("missing read") }
+    let Read(file: 7, ..) = provide.dir_op(read) else { fail("wrong file") }
+    result.unwrap(provide.reply(mut s, take read, provide.dir_reply(Failed(Other(55)))))
+    let Some(take drop) = provide.next(mut s) else { fail("missing release") }
+    let Released(id: 7) = provide.dir_op(drop) else { fail("wrong release") }
+}
+fn read_first(d: Dir) -> Result[u64, IoError] waits {
+    let mut f = host.open(d, "same", Read)?
+    let mut b: Bytes = list.with_capacity(8)
+    host.read(mut f, mut b)
+}
+fn draw(r: Random) -> Bytes waits {
+    let mut b: Bytes = list.with_capacity(8)
+    host.random(r, mut b)
+    take b
+}
+fn now(c: Clock) -> u64 { host.wall_ms(c) }
+@test
+fn mixed(root: Dir, live: Clock, r: Random, tasks: Tasks) waits {
+    let (d, take port) = provide.dir(bytes 4096)
+    let worker = task.spawn(tasks, bytes 65536, take port, serve)
+    assert(result.unwrap(read_first(root)) == 4)
+    let Error(Denied) = host.restrict(root, []) else { fail("raw descriptor became a view") }
+    let child = result.unwrap(host.open_dir(host.read_only(d), "child"))
+    let leaf = result.unwrap(host.restrict(child, []))
+    let Error(Denied) = host.mkdir(leaf, "forbidden") else { fail("lost read-only rights") }
+    let Error(Other(55)) = read_first(leaf) else { fail("wrong provider") }
+    result.unwrap(task.join(take worker))
+    assert(result.unwrap(read_first(root)) == 4)
+    let (v, _hand) = provide.clock(0, 7)
+    assert(now(v) == 7 && now(live) > 7)
+    let seeded = draw(provide.random(31))
+    assert(list.len(draw(r)) == 8 && draw(provide.random(31)) == seeded)
+}
+'''
+        cli_dev_loop.write(ws, files)
+        (ws / "sandbox").mkdir()
+        (ws / "sandbox/same").write_bytes(b"disk")
+        args = ["test", "app", "--all", "--no-cache", "--json"]
+        for grant in ["Clock", "Random", "Tasks"]:
+            args += ["--grant", grant]
+        # The constructor cannot satisfy the live parameter's approval.
+        rc, out, err = _run(args, ws)
+        doc = json.loads(out)
+        assert rc == 1 and not err and doc["result"] is None, (rc, out, err)
+        assert doc["error"]["message"] == "missing --grant Fs", doc
+        rc, out, err = _run([*args, "--grant", "Fs"], ws)
+        doc = json.loads(out)
+        assert rc == 0 and not err and doc["result"]["summary"]["passed"] == 1, (rc, out, err)
+        assert doc["result"]["tests"][0]["source"] == "executed"
+
+
 def verify_live_test_fixtures_and_parallel(*, require_repo_wasm_laws: bool = False) -> None:
     verify_test_run_groups()
     verify_test_directory_grants(scoped=False)
@@ -323,6 +390,7 @@ def verify_live_test_fixtures_and_parallel(*, require_repo_wasm_laws: bool = Fal
     if staged_rec.get("tasks_shell_digest"):
         verify_test_directory_grants(scoped=True)
         verify_test_network_grants()
+        verify_mixed_test_providers()
     if has_repo_wasm:
         rc, out, err = _run(["test", "--all", "hirsel-code-admission", "--list", "--json", "--fixture",
                              f"wasm_laws={repo_wasm_laws}"], compiler)

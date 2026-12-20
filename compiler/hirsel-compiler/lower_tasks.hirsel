@@ -15,12 +15,7 @@ fn hostable_test(c: check.Checked, row: u32) -> bool {
 
 // A seeded Random always names a cell in the scheduler's provider registry.
 fn needs_scheduler(c: check.Checked, testing: bool) -> bool {
-    if testing { return c.served.scheduler || c.served.dir || c.served.random }
-    if c.served.scheduler || constructs_granted_resource(c) { return true }
-    for i in 0u64 .. list.len(c.kind) {
-        if c.kind[i] == check.LIBRARY_CALL && c.target[i] == types.RANDOM { return true }
-    }
-    false
+    c.served.scheduler || c.served.dir || c.served.random || !testing && constructs_granted_resource(c)
 }
 
 // A grant is a prepaid runtime obligation. It needs a Context even when
@@ -62,18 +57,21 @@ pub fn configured_launch(c: check.Checked) -> bool {
     c.charge_report != None || c.single_worker || c.try_sends != None
 }
 
-// Narrowing, derivation and JWS need the provider's table for the entire run,
-// including seal, share and drop. This adds no entry grant. A reachable
-// sleep needs the same launcher only when it can use an entry Clock.
-pub fn provider_scope(c: check.Checked) -> bool {
-    if c.served.key_ops { return true }
-    if !c.served.sleep { return false }
+fn entry_takes(c: check.Checked, ty: u32) -> bool {
     let Some(entry) = c.entry else { return false }
-    if list.contains(c.signatures[int.widen(entry)].params, types.CLOCK) { return true }
+    if list.contains(c.signatures[int.widen(entry)].params, ty) { return true }
     for (row, _) in c.test_dispatch {
-        if list.contains(c.signatures[int.widen(row)].params, types.CLOCK) { return true }
+        if list.contains(c.signatures[int.widen(row)].params, ty) { return true }
     }
     false
+}
+
+// A shared operation must receive registry designations for both the
+// live and provided handle. Unreachable constructors keep the raw ABI.
+pub fn provider_scope(c: check.Checked) -> bool {
+    // Narrowing, derivation and JWS share the table for seal, share and drop.
+    c.served.key_ops || (c.served.sleep || c.served.clock) && entry_takes(c, types.CLOCK)
+        || c.served.random && entry_takes(c, types.RANDOM)
 }
 
 pub fn scoped_root(c: check.Checked) -> bool {
@@ -962,13 +960,11 @@ fn try_task_or_channel_call(m: source.syntax.Module, c: check.Checked, mut l: Lo
         }
     }
     if let Some(op) = provider_operation(m, e, l.program.task_clock || l.program.network_run) {
-        // Only a constructor reached by the emitter can introduce a
-        // designation incompatible with the raw grant.
+        // Never emit a constructor without its matching dispatch mode.
         if op == "provide_dir" && !l.program.served_dir
             || op == "provide_clock" && !l.program.task_clock
             || op == "provide_random" && !l.program.task_random {
-            let at = source.syntax.token(m, check.token_of(m, e)).span.start
-            return Error("@\(at): \(callee_text(m, e))cannot mix live and provided handles of the same kind")
+            return Error("provider missing from selected calls")
         }
         return Ok(Some(provider_call(m, c, mut l, args, op, ty)?))
     }
@@ -1524,6 +1520,10 @@ fn provider_call(
         }
         provider_capacity(mut l, value, site, requested, written)
         if op == "provide_random" { return Ok(Some([value])) }
+        if op == "provide_dir" && l.program.mixed_dir {
+            let tag = constant(mut l, PROVIDER_DIR)
+            return Ok(Some([wrap(mut l, ir.BitOr, value, tag), written]))
+        }
         return Ok(Some([value, written]))
     }
     if op == "port_next" || op == "clock_idle" || op == "clock_idle_armed" {
@@ -1589,6 +1589,77 @@ fn served_restrict(mut l: Lower, dir: ir.ValueId, rights: ir.ValueId) -> List[ir
     jump(mut l, done, result)
     l.cur = Some(done)
     params_of(l, done)
+}
+
+// Descriptors (including read-only rights) and local listing pointers fit
+// below bit 61. Mark registry roots there. The runtime keeps bit 62 for
+// read-only views and bit 63 for nested directories, files and listings.
+const PROVIDER_DIR: u64 = 0x2000000000000000
+
+fn directory_branch(mut l: Lower, handle: ir.ValueId) -> u32 {
+    let tag = constant(mut l, PROVIDER_DIR)
+    let provided = compare(mut l, ir.Ge, types.U64, handle, tag)
+    let port = block(mut l, 0)
+    let local = block(mut l, 0)
+    branch(mut l, provided, port, local)
+    l.cur = Some(port)
+    local
+}
+
+fn directory_call(
+    m: source.syntax.Module, c: check.Checked, mut l: Lower, args: source.syntax.Range,
+    op: u32, ty: u32, handle: u32, take vs: List[ir.ValueId],
+) -> Result[Values, String] {
+    if op == check.READ_ONLY {
+        let mask = constant(mut l, 0x4000000000000000)
+        let rights = if l.program.mixed_dir {
+            let tag = constant(mut l, PROVIDER_DIR)
+            let provided = compare(mut l, ir.Ge, types.U64, vs[0], tag)
+            let local = constant(mut l, READ_ONLY_DIR)
+            select(mut l, provided, mask, local)
+        } else { mask }
+        return Ok(Some([wrap(mut l, ir.BitOr, vs[0], rights)]))
+    }
+    let local = if l.program.mixed_dir {
+        Some(directory_branch(mut l, vs[0]))
+    } else { None }
+    // A moved file still belongs to the caller if the step check fails.
+    let mut pending: List[u64] = []
+    if op == check.CLOSE { hold_argument(m, c, mut l, vs, handle, mut pending) }
+    task_tick(mut l)
+    commit_arguments(m, c, mut l, pending)
+    let mut inputs = clone(vs)
+    if handle == types.DIR && local != None {
+        // A nested key is opaque, including any lower bits of its ID.
+        let zero = constant(mut l, 0)
+        let nested = compare(mut l, ir.Lt, types.I64, vs[0], zero)
+        let mask = constant(mut l, 0xdfffffffffffffff)
+        let root = wrap(mut l, ir.BitAnd, vs[0], mask)
+        inputs[0] = select(mut l, nested, vs[0], root)
+    }
+    let served = match served_directory(mut l, op, inputs) {
+        Ok(take result) => take result,
+        Error(why) => return refuse(m, m.args[check.low(args)].value, clone(why)),
+    }
+    let Some(host) = local else { return Ok(served) }
+    let done = block(mut l, words(m, c, ty))
+    jump(mut l, done, option.unwrap(served))
+    l.cur = Some(host)
+    // Raw descriptors cannot supply registry-only views or entry rights.
+    if op >= check.OPEN_REGULAR && op <= check.DIR_RESTRICT {
+        let one = constant(mut l, 1)
+        let zero = constant(mut l, 0)
+        if op == check.CREATE_EXECUTABLE {
+            jump(mut l, done, [one, zero, one, zero])
+        } else {
+            jump(mut l, done, [one, one, zero])
+        }
+    } else {
+        let raw = local_host_call(m, c, mut l, args, op, ty, take vs)?
+        jump(mut l, done, option.unwrap(raw))
+    }
+    l.cur = Some(done)
+    return Ok(Some(params_of(l, done)))
 }
 
 // Directory providers return registry designations for directories, files and listings.
@@ -1683,18 +1754,13 @@ fn served_io_result(mut l: Lower, out: ir.ValueId, op: u32) -> List[ir.ValueId] 
         let value = if op == check.CREATE_EXECUTABLE { read_word(mut l, out, 0) } else { zero }
         return [failed, select(mut l, failed, written, value), variant, detail]
     }
-    let value = read_word(mut l, out, 0)
+    let raw = read_word(mut l, out, 0)
+    // Restriction returns a new view address, even for a nested directory.
+    let value = if op == check.DIR_RESTRICT && l.program.mixed_dir {
+        let marker = constant(mut l, PROVIDER_DIR)
+        wrap(mut l, ir.BitOr, raw, marker)
+    } else { raw }
     [failed, select(mut l, failed, variant, value), detail]
-}
-
-// A raw grant fixes dispatch for the whole program. Scoped Clock and
-// Random grants already use the scheduler registry, unlike directory fds.
-fn bind_live_handles(c: check.Checked, row: u32, mut p: Program) {
-    for ty in view c.signatures[int.widen(row)].params {
-        if ty == types.DIR { p.served_dir = false }
-        if !p.network_run && ty == types.CLOCK { p.task_clock = false }
-        if !p.network_run && ty == types.RANDOM { p.task_random = false }
-    }
 }
 
 // A served write always goes to the checked designation, never an OS fd.
