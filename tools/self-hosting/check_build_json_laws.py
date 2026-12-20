@@ -257,6 +257,50 @@ def verify_test_directory_grants(*, scoped: bool) -> None:
         assert (sandbox / "created").is_dir() and not (ws / "created").exists()
 
 
+def verify_test_network_grants() -> None:
+    with tempfile.TemporaryDirectory(prefix="test-network-") as tmp:
+        ws = Path(tmp)
+        files = cli_dev_loop.workspace()
+        files["app/hirsel.hcfg"] = files["app/hirsel.hcfg"].replace(
+            b'grants: []',
+            b'grants: [Dir("sandbox"), Clock, Random, Tasks, '
+            b'Net(Listen(cidr: "127.0.0.1/32", first_port: 0, last_port: 65535))]')
+        files["app/tests/laws.hirsel"] = b'''
+fn sample(r: Random, n: Net) waits {
+    let mut raw: Bytes = list.with_capacity(8)
+    host.random(r, mut raw)
+    assert(list.len(raw) == 8)
+    let (take site, addr) = result.unwrap(host.listen(n, Addr(ip: V4(127, 0, 0, 1), port: 0), 4))
+    assert(addr.port != 0)
+}
+@test
+fn a_client(r: Random, tasks: Tasks, n: Net) waits { sample(r, n) }
+@test
+fn b_service(parent: Dir, clock: Clock, r: Random, tasks: Tasks, n: Net) waits {
+    sample(r, n)
+    result.unwrap(host.mkdir(parent, "done"))
+}
+'''
+        cli_dev_loop.write(ws, files)
+        sandbox = ws / "sandbox"
+        sandbox.mkdir()
+        args = ["test", "app", "--all", "--no-cache", "--json", "--grant", "Clock", "--grant", "Tasks", "--grant", "Fs"]
+        rule = "Net=Listen 127.0.0.1/32 0-65535"
+        for extra, reason in [
+            (["--grant", rule], "missing --grant Random"),
+            (["--grant", "Random", "--grant", "Net=Listen 127.0.0.2/32 0-65535"], "missing --grant Net"),
+        ]:
+            rc, out, err = _run([*args, *extra], ws)
+            doc = json.loads(out)
+            assert rc == 1 and not err and doc["result"] is None, (rc, out, err)
+            assert doc["error"]["message"] == reason and not list(sandbox.iterdir()), doc
+        rc, out, err = _run([*args, "--grant", "Random", "--grant", rule], ws)
+        doc = json.loads(out)
+        assert rc == 0 and not err and doc["result"]["summary"]["passed"] == 2, (rc, out, err)
+        assert all(row["source"] == "executed" for row in doc["result"]["tests"]), doc
+        assert (sandbox / "done").is_dir()
+
+
 def verify_live_test_fixtures_and_parallel(*, require_repo_wasm_laws: bool = False) -> None:
     verify_test_run_groups()
     verify_test_directory_grants(scoped=False)
@@ -269,6 +313,7 @@ def verify_live_test_fixtures_and_parallel(*, require_repo_wasm_laws: bool = Fal
     staged_rec = json.loads((staged_hirsel_dir() / "record.json").read_text())
     if staged_rec.get("tasks_shell_digest"):
         verify_test_directory_grants(scoped=True)
+        verify_test_network_grants()
     if has_repo_wasm:
         rc, out, err = _run(["test", "--all", "hirsel-code-admission", "--list", "--json", "--fixture",
                              f"wasm_laws={repo_wasm_laws}"], compiler)
