@@ -96,9 +96,22 @@ fn prepare_release(
     rollout: Option[ClassSelection],
     control: Option[runner.StoreControl],
 ) -> Result[List[launcher.Request], Refused] waits {
-    let (required, held) = match request {
-        Some((d, _)) => (deploy_required_entries(h, d)?, deploy_held(h, d)?),
-        None => (list.new(), runner.fate.none()),
+    let (
+        required,
+        held,
+        repair,
+    ): (List[launcher.RequiredEntry], places.Fates, Option[Bytes]) = match request {
+        Some((d, _)) => (deploy_required_entries(h, d)?, deploy_held(h, d)?, None),
+        None => match current_repair(h, name)? {
+            Some(
+                r,
+            ) => (
+                list.new(),
+                option.unwrap_or(clone(r.approval), runner.fate.none()),
+                Some(digest_of(plan_bytes(r))),
+            ),
+            None => (list.new(), runner.fate.none(), None),
+        },
     }
     let shown = operator.Preview(
         grants: clone(grants),
@@ -187,7 +200,7 @@ fn prepare_release(
                 (option.is_some(control), wakes, now_s),
                 store.copy_env(assets),
                 (store.copy_env(stream_plan), stream_due),
-                (store.copy_env(target_recipe), store.copy_env(called)),
+                (store.copy_env(target_recipe), store.copy_env(called), store.copy_env(repair)),
             ),
             fn(
                 mut tx,
@@ -237,6 +250,9 @@ fn prepare_release(
                     if let Some(limit) = call_env.8.memory {
                         if revision.root_limit > limit
                             || call_env.8.class_root_limit > limit - revision.root_limit {
+                            if controlled {
+                                return Error(Denied("Refused(Memory)"))
+                            }
                             outcome = Failed("Refused(Memory)", AttemptOnly(attempt))
                             starts = false
                         }
@@ -245,6 +261,7 @@ fn prepare_release(
                 let row = DeployRow(
                     request: take operator_request,
                     class_rollout: clone(call_env.2),
+                    repair: clone(call_env.15.2),
                     assembly: clone(call_env.1),
                     recipe: clone(call_env.15.0),
                     image: clone(call_env.4),
@@ -608,6 +625,8 @@ fn prep_finish(mut h: Host, name: String, take p: Prep) waits {
         let t = view h.t
         let shown = view p.preview
         let holding = p.holding
+        let id = store.identity(h.db)
+        let catalog = operator.CatalogStore(hi: id.hi, lo: id.lo)
         store.run(
             mut h.db,
             None,
@@ -619,6 +638,7 @@ fn prep_finish(mut h: Host, name: String, take p: Prep) waits {
                 store.copy_env(t),
                 store.copy_env(shown),
                 store.copy_env(holding),
+                store.copy_env(catalog),
             ),
             fn(mut tx, call_env) -> Result[(), Refused] {
                 let Some(found_d) = st(store.fetch(tx, call_env.4.deploys, call_env.0))? else {
@@ -639,6 +659,14 @@ fn prep_finish(mut h: Host, name: String, take p: Prep) waits {
                         hold_prepared(mut tx, call_env.4, request, d.preview)?
                         return st(store.put(mut tx, call_env.4.deploys, call_env.0, d))
                     }
+                    note_repair(
+                        mut tx,
+                        call_env.4,
+                        call_env.7,
+                        call_env.0,
+                        d,
+                        Some(clone(d.preview)),
+                    )?
                 }
                 put_deploy(mut tx, call_env.4, call_env.0, d, call_env.1)
             },
@@ -680,7 +708,8 @@ fn prep_description(
     match old_entries(said) {
         Ok((take entries, take exported, take old_binding)) => {
             if p.control {
-                if !control_target_held(h, name, p.assembly) {
+                if !control_target_held(h, name, p.assembly)
+                    && !repair_control(h, name, p.assembly) {
                     prep_fail_as(
                         mut h,
                         name,
@@ -692,12 +721,19 @@ fn prep_description(
                     )
                     return
                 }
-                let Some(recorded) = view g.open_binding else {
-                    prep_fail(mut h, name, take p, "missing recorded OLD binding", true, mut out)
-                    return
+                let matches = if repair_control(h, name, p.assembly) {
+                    old_binding.identity == g.class_binding
+                        && old_binding.n_place == g.class_n_place
+                } else {
+                    match view g.open_binding {
+                        Some(
+                            recorded,
+                        ) => old_binding.identity == recorded.identity
+                            && old_binding.n_place == recorded.n_place,
+                        None => false,
+                    }
                 }
-                if old_binding.identity != recorded.identity
-                    || old_binding.n_place != recorded.n_place {
+                if !matches {
                     prep_fail(
                         mut h,
                         name,
@@ -931,7 +967,13 @@ fn prepare_reported(
             }
             take settled
         } else {
-            list.new()
+            match repair_inventory(h, name) {
+                Ok(take inventory) => take inventory,
+                Error(e) => {
+                    prep_fail(mut h, name, take p, refused_text(e), true, mut out)
+                    return
+                },
+            }
         }
         p.stage = Importing(head)
         list.push(
@@ -1059,7 +1101,9 @@ fn prep_placed(
                     );
                     return
                 }
-                if q.control && !control_target_held(h, name, q.assembly) {
+                if q.control
+                    && !control_target_held(h, name, q.assembly)
+                    && !repair_control(h, name, q.assembly) {
                     prep_fail_as(
                         mut h,
                         name,
@@ -1408,8 +1452,17 @@ fn prep_pending(
             prep_fail(mut h, name, take p, "the class approved another template", true, mut out)
             return
         }
-        if migration_needs_decision(p.preview.migration) {
-            prep_fail(mut h, name, take p, "migration requires an operator decision", true, mut out)
+        if repair_needs_decision(h, name, deploying.repair, p.preview) {
+            let mut held_prep = take p
+            held_prep.holding = true
+            prep_fail(
+                mut h,
+                name,
+                take held_prep,
+                "migration requires an operator decision",
+                true,
+                mut out,
+            )
             return
         }
     }

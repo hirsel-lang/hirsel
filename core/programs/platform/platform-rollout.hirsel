@@ -70,6 +70,7 @@ fn class_first_start(
     g.assembly = clone(built.assembly)
     g.class_root_limit = built.selection.root_limit
     g.class_binding = clone(built.selection.binding)
+    g.class_n_place = built.n_place
     g.class_has_seed = built.selection.has_seed
     g.class_called = clone(built.selection.called)
     g.memory = c.memory
@@ -175,6 +176,9 @@ fn roll_class_child(
         return
     }
     if let Ok(Some(_)) = class_failure(h, name, built.selection.revision) {
+        if repair_allowed(h, name) {
+            let _ = start_repair(mut h, name, mut out)
+        }
         return
     }
     if option.is_none(operator.core_overlap(g.core_allowances, c.ceiling.cores)) {
@@ -409,6 +413,10 @@ fn start_cold_class_install(
         return Error(Busy(0u64))
     }
     if option.is_some(class_failure(h, name, built.selection.revision)?) {
+        if !dirty && repair_allowed(h, name) {
+            start_repair(mut h, name, mut out)?
+            return Ok(true)
+        }
         return Error(Denied("the approved class template failed to install"))
     }
     if let Some(d) = view previous {
@@ -464,6 +472,7 @@ fn start_cold_class_install(
                 let d = DeployRow(
                     request: None,
                     class_rollout: Some(clone(env.2.selection)),
+                    repair: None,
                     assembly: clone(env.2.assembly),
                     recipe: None,
                     image: clone(env.2.digest),
@@ -557,6 +566,12 @@ fn cold_class_reply(
     now: Now,
     mut out: List[launcher.Request],
 ) waits {
+    let inspect = match reply {
+        PlaceInstallRefused(InstallMigration) | PlaceInstallRefused(InstallUnsettled) => true,
+        _ => false,
+    }
+    let id = store.identity(h.db)
+    let catalog = operator.CatalogStore(hi: id.hi, lo: id.lo)
     let (version, failure): (Option[u64], String) = match reply {
         PlaceInstalled(at, false) => (Some(at), string.new()),
         PlaceInstallRefused(why) => (None, class_install_refusal(why)),
@@ -567,7 +582,15 @@ fn cold_class_reply(
         store.run(
             mut h.db,
             None,
-            (store.copy_env(t), store.copy_env(g), gen, version, store.copy_env(failure)),
+            (
+                store.copy_env(t),
+                store.copy_env(g),
+                gen,
+                version,
+                store.copy_env(failure),
+                inspect,
+                store.copy_env(catalog),
+            ),
             fn(mut tx, env) -> Result[bool, Refused] {
                 let name = view env.1.name
                 let Some(group) = st(store.fetch(tx, env.0.groups, name))? else {
@@ -599,6 +622,9 @@ fn cold_class_reply(
                     d.outcome = ColdInstalled(outcome_attempt(d.outcome), at)
                     let _ = install_new(mut tx, env.0, name, take group, take d)?
                 } else {
+                    if env.5 {
+                        note_repair(mut tx, env.0, env.6, name, d, None)?
+                    }
                     d.outcome = Failed(string.from(env.4), AttemptOnly(outcome_attempt(d.outcome)))
                     put_deploy(mut tx, env.0, name, d, InvalidClass)?
                 }
@@ -651,5 +677,323 @@ fn class_install_refusal(why: runner.InstallRefusal) -> String {
         InstallWrongVersion(at) => "the Store refused the reported activation \(at:d)",
         InstallPredecessor(_) => "the Store has a different predecessor",
         InstallUnsettled => "held runs require an operator decision",
+    }
+}
+
+type ChildRepair: codec + send {
+    target: operator.RolloutTarget,
+    preview: Option[operator.Preview],
+    approval: Option[places.Fates],
+    principal: Option[OperatorIdentity],
+}
+
+fn repair_target(
+    catalog: operator.CatalogStore,
+    hub: GroupRow,
+    id: ClassId,
+    line: ClassRow,
+    child: String,
+    group: GroupRow,
+) -> Result[operator.RolloutTarget, Refused] {
+    let Pinned(recipe) = view line.code else {
+        return Error(Denied("independent publication"))
+    }
+    let Some(built) = view line.image else {
+        return Error(Unknown)
+    }
+    let Some((hi, lo)) = group.store_id else {
+        return Error(Missing("child Store"))
+    }
+    if option.is_some(line.pending)
+        || option.is_some(line.ending)
+        || option.is_some(group.class_template)
+        || option.is_some(group.retiring)
+        || option.is_some(hub.retiring)
+        || option.is_some(group.recovery)
+        || list.len(group.class_binding) != 32
+        || group.activation == 0
+        || (group.assembly == built.assembly && group.core_allowances == line.ceiling.cores) {
+        return Error(Denied("no current pinned rollout"))
+    }
+    Ok(operator.RolloutTarget(
+        catalog,
+        hub: clone(id.hub),
+        hub_birth: hub.incarnation,
+        param: clone(id.param),
+        class_birth: line.incarnation,
+        revision: built.selection.revision,
+        child: clone(child),
+        birth: group.incarnation,
+        store: operator.CatalogStore(hi, lo),
+        activation: group.activation,
+        predecessor: clone(group.assembly),
+        prior_binding: clone(group.class_binding),
+        assembly: clone(built.assembly),
+        image: clone(built.digest),
+        recipe: clone(recipe),
+        policy: digest_of(plan_bytes((
+            clone(built.selection),
+            built.n_place,
+            clone(built.target),
+            group.class_n_place,
+            group.class_root_limit,
+            installed_policy(child, group),
+            clone(line.ceiling),
+            clone(line.memory),
+            clone(line.net_allowances),
+            start_claim(group),
+        ))),
+    ))
+}
+
+fn current_repair_target(h: Host, child: String) -> Result[operator.RolloutTarget, Refused] waits {
+    let group = group_row(h, child)? ?=> |_| Unknown
+    let Some(id) = view group.class else {
+        return Error(Unknown)
+    }
+    let hub = group_row(h, id.hub)? ?=> |_| Unknown
+    let line = class_record(h, id)? ?=> |_| Unknown
+    let catalog = store.identity(h.db)
+    repair_target(
+        operator.CatalogStore(hi: catalog.hi, lo: catalog.lo),
+        hub,
+        id,
+        line,
+        child,
+        group,
+    )
+}
+
+fn note_repair(
+    mut tx: store.Tx,
+    t: Tables,
+    catalog: operator.CatalogStore,
+    child: String,
+    row: DeployRow,
+    take preview: Option[operator.Preview],
+) -> Result[(), Refused] {
+    let Some(selection) = view row.class_rollout else {
+        return Ok(())
+    }
+    let group = st(store.fetch(tx, t.groups, child))? ?=> |_| Unknown
+    let Some(id) = view group.class else {
+        return Ok(())
+    }
+    let hub = st(store.fetch(tx, t.groups, id.hub))? ?=> |_| Unknown
+    let line = st(store.fetch(tx, t.classes, id))? ?=> |_| Unknown
+    let Ok(target) = repair_target(catalog, hub, id, line, child, group) else {
+        return Ok(())
+    }
+    if !class_revision_eq(selection.revision, target.revision)
+        || row.assembly != target.assembly
+        || row.old_assembly != group.assembly {
+        return Ok(())
+    }
+    st(store.put(
+        mut tx,
+        t.child_repairs,
+        child,
+        ChildRepair(target: take target, preview: take preview, approval: None, principal: None),
+    ))
+}
+
+fn current_repair(h: Host, name: String) -> Result[Option[ChildRepair], Refused] waits {
+    let rd = st(store.reader(h.db))?
+    let Some(take repair) = st(store.get(rd, store.snapshot(h.db), h.t.child_repairs, name))? else {
+        return Ok(None)
+    }
+    let target = match current_repair_target(h, name) {
+        Ok(take value) => take value,
+        Error(Store(take e)) => return Error(Store(take e)),
+        Error(_) => return Ok(None),
+    }
+    if plan_bytes(target) != plan_bytes(repair.target) {
+        return Ok(None)
+    }
+    Ok(Some(take repair))
+}
+
+fn repair_shown(repair: ChildRepair) -> Result[operator.RolloutReview, Refused] {
+    let Some(preview) = view repair.preview else {
+        return Error(Busy(0))
+    }
+    Ok(operator.RolloutReview(
+        target: clone(repair.target),
+        preview: clone(preview),
+        digest: digest_of(plan_bytes((clone(repair.target), clone(preview)))),
+        approved: option.is_some(repair.approval),
+    ))
+}
+
+fn repair_allowed(h: Host, name: String) -> bool waits {
+    match current_repair(h, name) {
+        Ok(Some(r)) => option.is_some(r.approval),
+        _ => false,
+    }
+}
+
+fn repair_control(h: Host, name: String, assembly: Bytes) -> bool waits {
+    let Ok(Some(d)) = class_deploy_row(h, name) else {
+        return false
+    }
+    if option.is_some(d.request)
+        || d.assembly != assembly
+        || !class_targets(h, name, clone(d.class_rollout)) {
+        return false
+    }
+    match current_repair(h, name) {
+        Ok(Some(repair)) => repair.target.assembly == assembly,
+        _ => false,
+    }
+}
+
+fn start_repair(
+    mut h: Host,
+    name: String,
+    mut out: List[launcher.Request],
+) -> Result[(), Refused] waits {
+    let g = group_row(h, name)? ?=> |_| Unknown
+    let Some(id) = view g.class else {
+        return Error(Unknown)
+    }
+    let class = class_record(h, id)? ?=> |_| Unknown
+    let Some(built) = view class.image else {
+        return Error(Unknown)
+    }
+    let Pinned(root) = view class.code else {
+        return Error(Unknown)
+    }
+    let v = vol_read(h, name)
+    if option.is_some(v.control) || option.is_some(v.class_install) || place_drop_owed(h, name)? {
+        return Error(Busy(0))
+    }
+    let control: Option[runner.StoreControl] = match view v.run {
+        Some(run) => {
+            let Ready(_) = run.phase else {
+                return Error(Busy(run.gen))
+            }
+            if option.is_none(operator.core_overlap(g.core_allowances, class.ceiling.cores)) {
+                return Error(Denied("the approved class requires a cold install"))
+            }
+            None
+        },
+        None => Some(control_selection(g, None, Some(clone(root)))?),
+    }
+    let requests = prepare_release(
+        mut h,
+        name,
+        None,
+        built.assembly,
+        Some(clone(root)),
+        built.digest,
+        built.target,
+        built.n_place,
+        built.selection.root_limit,
+        None,
+        launcher.no_grants(),
+        list.new(),
+        false,
+        None,
+        None,
+        None,
+        Some(clone(built.selection)),
+        take control,
+    )?
+    for take q in take requests {
+        list.push(mut out, take q)
+    }
+    Ok(())
+}
+
+fn review_child(
+    mut h: Host,
+    name: String,
+    mut out: List[launcher.Request],
+) -> Result[operator.Answer, Refused] waits {
+    let repair = current_repair(h, name)? ?=> |_| Unknown
+    if option.is_none(repair.preview) {
+        start_repair(mut h, name, mut out)?
+        return Ok(RolloutInspectingAnswer(clone(repair.target)))
+    }
+    Ok(RolloutReviewAnswer(repair_shown(repair)?))
+}
+
+fn approve_child(
+    mut h: Host,
+    principal: OperatorIdentity,
+    name: String,
+    decision: Bytes,
+    choices: places.Fates,
+    mut out: List[launcher.Request],
+) -> Result[operator.Answer, DeploymentError] waits {
+    let active = current_repair(h, name) ?=> |e| DeploymentStore(take e)
+    let mut repair = active ?=> |_| release_changed()
+    let review = repair_shown(repair) ?=> |e| DeploymentStore(take e)
+    if decision != review.digest || !exact_fates(review.preview.triggers, choices) {
+        return Error(release_changed())
+    }
+    if let Some(prior) = view repair.approval {
+        if plan_bytes(prior) != plan_bytes(choices) {
+            return Error(release_changed())
+        }
+    } else {
+        repair.approval = Some(clone(choices))
+        repair.principal = Some(clone(principal))
+        let made = store.run(
+            mut h.db,
+            None,
+            (store.copy_env(h.t.child_repairs), store.copy_env(name), store.copy_env(repair)),
+            fn(mut tx, e) -> Result[(), Refused] {
+                st(store.put(mut tx, e.0, e.1, clone(e.2)))
+            },
+        )
+        decided_route_neutral(mut h, take made) ?=> |e| DeploymentStore(take e)
+        synced(mut h) ?=> |e| DeploymentStore(take e)
+    }
+    if option.is_some(run_gen(h, name)) && option.is_none(vol_read(h, name).prep) {
+        start_repair(mut h, name, mut out) ?=> |e| DeploymentStore(take e)
+    }
+    Ok(RolloutReviewAnswer(repair_shown(repair) ?=> |e| DeploymentStore(take e)))
+}
+
+fn repair_inventory(h: Host, name: String) -> Result[List[runner.TriggerScanRow], Refused] waits {
+    let mut shown: List[runner.TriggerScanRow] = list.new()
+    if let Some(repair) = current_repair(h, name)? {
+        if let Some(preview) = view repair.preview {
+            for row in preview.triggers.rows {
+                if let Held = row.class {
+                    list.push(mut shown, clone(row))
+                }
+            }
+        }
+    }
+    Ok(take shown)
+}
+
+fn repair_needs_decision(
+    h: Host,
+    name: String,
+    expected: Option[Bytes],
+    preview: operator.Preview,
+) -> bool waits {
+    match current_repair(h, name) {
+        Error(_) => true,
+        Ok(None) => option.is_some(expected) || migration_needs_decision(preview.migration),
+        Ok(Some(repair)) => {
+            let Some(prior) = view repair.preview else {
+                return true
+            }
+            if expected != Some(digest_of(plan_bytes(repair)))
+                || option.is_none(repair.approval)
+                || plan_bytes(prior.entries) != plan_bytes(preview.entries)
+                || plan_bytes(prior.sizing) != plan_bytes(preview.sizing)
+                || triggers_changed(prior.triggers, repair.approval, preview.triggers) {
+                return true
+            }
+            if option.is_none(prior.migration) {
+                return migration_needs_decision(preview.migration)
+            }
+            plan_bytes(prior.migration) != plan_bytes(preview.migration)
+        },
     }
 }
