@@ -6113,8 +6113,8 @@ unchanged: the header waits in the launcher-held backlog with the connection, an
   a short length, a TLV overrunning the length, and a length over `header_max` are each closed.
   A silent trusted peer is closed at `header_ms`. *Oracle:* `proxy-protocol.txt` §2.2's byte
   layout, by hand.
-- **`tls_front_stream`** (A4, in `tools/tests/ingress_front.py`, with the ingress as the
-  front under test). It catches an ingress that routes by anything but SNI, forwards a
+- **`tls_front_stream`** (A4, with the ingress as the front under test; unharnessed until the
+  Hirsel ingress gate lands). It catches an ingress that routes by anything but SNI, forwards a
   stream name without the header, or leaks one name's traffic to the other's listener.
   `openssl s_client -connect 127.0.0.1:443 -servername stream.test` with no `-alpn`
   reaches the stream listener. The listener's `Header.source` equals the `s_client`
@@ -6124,8 +6124,7 @@ unchanged: the header waits in the launcher-held backlog with the connection, an
   direct connection to the stream listener from a non-loopback address is closed. Closing
   `s_client` ends the program's stream. *Oracle:* OpenSSL's own client and the kernel's
   view of its socket, not Hirsel's decoder.
-- **`edge_feed_follows_catalog`** (A8, cases of `tools/tests/ingress_front.py` beside
-  `tls_front_stream`, on a launcher, a catalog host and an ingress as started in
+- **`edge_feed_follows_catalog`** (A8, beside `tls_front_stream` and unharnessed with it, on a launcher, a catalog host and an ingress as started in
   production). It catches an ingress that is never told a route, keeps a route whose row
   is gone, applies an older table over a newer one, or comes back from a restart with no
   routes. A `front` row written through the operator socket makes `openssl s_client
@@ -6140,8 +6139,8 @@ unchanged: the header waits in the launcher-held backlog with the connection, an
   wakes the default group, and a non-Place target that reaches a Place. The match table
   joins `core/programs/runner/runner-front-route-law.hirsel`: for `*.w.test` held by one
   group and `x.w.test` by another, `a.w.test` gives the first, `x.w.test` the second, and
-  `w.test` and `a.b.w.test` give none. *Oracle:* RFC 6125 §6.4.3, by hand. The served case
-  joins `tools/tests/ingress_front.py`: with the default group cold, `-servername
+  `w.test` and `a.b.w.test` give none. *Oracle:* RFC 6125 §6.4.3, by hand. The served case,
+  unharnessed until the Hirsel ingress gate lands: with the default group cold, `-servername
   a.w.test` and a request for `/place/<key>/…` is answered by the Place registered under
   the key while the default group's listener receives no connection, and a request for
   `/` on the same name is answered by the default group. *Oracle:* each program's own
