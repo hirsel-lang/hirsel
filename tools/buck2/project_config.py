@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Materialize content-addressed Hirsel config projections on the RE pool.
+"""Materialize content-addressed Hirsel config projections with the native exporter.
 
 prepare.py regenerates a projections file only when its stamp
 (`.buck2/projection-stamp.json`) no longer matches: the stamp binds each
@@ -19,7 +19,7 @@ sys.path.insert(0, str(ROOT / 'tools'))
 from check_boundaries import hcfg, package_manifests
 from check_file_lengths import git_paths, snapshot
 
-PROJECTIONS = hcfg.PROJECTIONS
+PROJECTIONS = hcfg.default_projection_path()
 STAMP = Path('.buck2/projection-stamp.json')
 
 
@@ -69,13 +69,9 @@ class Stamp:
 
 def main():
     argparse.ArgumentParser(description=__doc__).parse_args()
-    import prepare
-
     destination = hcfg.projection_path()
-    status = prepare.main([], projection_output=destination)
-    if status == 0:
-        print(destination)
-    return status
+    hcfg.refresh(destination)
+    print(destination)
 
 
 if __name__ == '__main__':

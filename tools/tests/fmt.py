@@ -686,8 +686,8 @@ sys.stdout.buffer.write(data.replace(b'( ', b'('))
         pinned = self.root / 'pinned.json'
         pinned.write_bytes(raw)
         digest = hashlib.sha256(raw).hexdigest()
-        # A prepared Buck projection that disagrees must never be consulted.
-        self.write(format_cases.hcfg.PROJECTIONS, '{}')
+        other = self.write('other.json', '{}')
+        self.enterContext(patch.dict(os.environ, HIRSEL_CONFIG_PROJECTIONS=str(other)))
         paths = ['core/programs/ffi_laws/hirsel.hcfg', 'core/programs/ffi_laws/native.hirsel',
                  'core/core/int.hirsel', 'core/front/cases/bad.hirsel']
         data = {paths[0]: manifest.read_bytes(), paths[1]: b'pub fn f()\n', paths[2]: b'pub fn g()\n',

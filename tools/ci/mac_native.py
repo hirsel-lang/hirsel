@@ -29,6 +29,7 @@ from mac_cargo_fixtures import (
     PROJECTIONS_ENV,
     RUST_RULES,
     discover_mapped_srcs,
+    hcfg,
     stage_built_mapped_srcs,
     staged_cargo_fixtures,
 )
@@ -454,7 +455,7 @@ def export_mapped_srcs(destination, *, rules_path=RUST_RULES):
     mapped[DATA_DECODE_COMPONENT_REL] = DATA_DECODE_COMPONENT_TARGET
     built = buck_outputs(*dict.fromkeys(mapped.values()))
     stage_built_mapped_srcs(destination, mapped, built, root=ROOT)
-    projections = ROOT / CONFIG_PROJECTIONS
+    projections = hcfg.projection_path(ROOT)
     if projections.is_file() and projections.stat().st_size > 0:
         dest_proj = destination / CONFIG_PROJECTIONS
         dest_proj.parent.mkdir(parents=True, exist_ok=True)
@@ -470,7 +471,7 @@ def export_driver_inputs(destination, part, release_runtimes=None):
         destination.mkdir(parents=True)
         shutil.copytree(ROOT / built["root//:place-starter-packages"], destination / "place-packages")
         stage_built_mapped_srcs(destination / "mapped-srcs", mapped, built, root=ROOT)
-        projections = ROOT / CONFIG_PROJECTIONS
+        projections = hcfg.projection_path(ROOT)
         if projections.is_file() and projections.stat().st_size > 0:
             dest_proj = destination / "mapped-srcs" / CONFIG_PROJECTIONS
             dest_proj.parent.mkdir(parents=True, exist_ok=True)

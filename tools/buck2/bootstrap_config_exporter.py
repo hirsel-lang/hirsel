@@ -188,7 +188,7 @@ def main():
     if args.projections:
         import project_config
 
-        output = ROOT / project_config.PROJECTIONS
+        output = project_config.PROJECTIONS
         write_projections(output, prepare_exporter())
         print(output)
     else:

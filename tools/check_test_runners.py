@@ -8,7 +8,6 @@ with retained Buck event logs to check fresh ignored-body evidence for HEAD.
 import argparse
 import ast
 from collections import defaultdict
-from contextlib import contextmanager
 from dataclasses import dataclass
 import hashlib
 import json
@@ -17,7 +16,6 @@ from pathlib import Path
 import re
 import subprocess
 import sys
-import tempfile
 import tomllib
 
 
@@ -572,56 +570,23 @@ def generator_root_rules(root):
     return list(buck_rules_text('\n'.join(out), filename='<generated-root-BUCK>'))
 
 
-@contextmanager
-def ensure_projections(root):
-    """Use existing projections or HIRSEL_CONFIG_EXPORTER; fall back to the native staged exporter."""
-    if os.environ.get('HIRSEL_CONFIG_EXPORTER') or hcfg.projection_path(root).is_file():
-        yield
-        return
-    if root.resolve() != ROOT.resolve():
-        yield
-        return
-    if str(root) not in sys.path:
-        sys.path.insert(0, str(root))
-    from tools.compiler_cycle.cache import project_config_corpus, stage_config_export
-    from tools.compiler_cycle.errors import Refused
-    try:
-        info = stage_config_export(root)
-    except Refused:
-        yield
-        return
-    previous = os.environ.get('HIRSEL_CONFIG_PROJECTIONS')
-    with tempfile.TemporaryDirectory(prefix='hirsel-test-runners-proj-') as tmp:
-        projections = Path(tmp) / 'projections.json'
-        project_config_corpus(Path(info['exporter']), projections, root=root)
-        os.environ['HIRSEL_CONFIG_PROJECTIONS'] = str(projections)
-        try:
-            yield
-        finally:
-            if previous is None:
-                os.environ.pop('HIRSEL_CONFIG_PROJECTIONS', None)
-            else:
-                os.environ['HIRSEL_CONFIG_PROJECTIONS'] = previous
-
-
 def problems(root, registrations=None):
     files = workspace_files(root)
-    with ensure_projections(root):
-        if (root / 'BUCK').is_file():
-            rules = list(buck_rules(root / 'BUCK'))
-        else:
-            rules = cargo_hirsel_tests(root) + generator_root_rules(root)
-        for path in sorted(files):
-            if path.name == 'BUCK' and path != root / 'BUCK':
-                rules.extend(buck_rules(path))
-        suite = development_suite(root)
-        runners = python_runners(root, rules) | {(root / name).resolve() for name in suite}
-        findings = [f'{path.relative_to(root)} (Python tests without a runner)'
-                    for path in sorted(files - runners) if path.suffix == '.py' and python_tests(path)]
-        findings += [f'{DEVELOPMENT_SUITE}: SUITE names missing {name}'
-                     for name in suite if root / name not in files]
-        findings.extend(rust_problems(root, files, rules, registrations))
-        findings.extend(hirsel_problems(root, files))
+    if (root / 'BUCK').is_file():
+        rules = list(buck_rules(root / 'BUCK'))
+    else:
+        rules = cargo_hirsel_tests(root) + generator_root_rules(root)
+    for path in sorted(files):
+        if path.name == 'BUCK' and path != root / 'BUCK':
+            rules.extend(buck_rules(path))
+    suite = development_suite(root)
+    runners = python_runners(root, rules) | {(root / name).resolve() for name in suite}
+    findings = [f'{path.relative_to(root)} (Python tests without a runner)'
+                for path in sorted(files - runners) if path.suffix == '.py' and python_tests(path)]
+    findings += [f'{DEVELOPMENT_SUITE}: SUITE names missing {name}'
+                 for name in suite if root / name not in files]
+    findings.extend(rust_problems(root, files, rules, registrations))
+    findings.extend(hirsel_problems(root, files))
     return sorted(findings)
 
 

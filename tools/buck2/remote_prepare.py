@@ -220,6 +220,9 @@ def install_sync(root, output, observations):
         raise ValueError('missing or corrupt RE inventory stamp')
     for part, entry in parts.items():
         reads = entry['reads']
+        if generated.PROJECTION_INPUT in reads['files']:
+            local = project_config.hcfg.default_projection_path(root)
+            reads['files'][str(local)] = reads['files'].pop(generated.PROJECTION_INPUT)
         if not reads['sources'].keys() <= reads['files'].keys():
             raise ValueError(f'RE inventory contains an unbound source observation: {part}')
         for name in reads['files'].keys() & observations.keys():

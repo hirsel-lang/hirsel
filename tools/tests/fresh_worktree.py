@@ -10,6 +10,9 @@ import unittest
 
 REPO = Path(__file__).resolve().parents[2]
 
+sys.path.insert(0, str(REPO))
+from tools.lib import hcfg  # noqa: E402
+
 TARGET = '//:hirsel-core-ids'
 
 
@@ -58,6 +61,26 @@ class FreshWorktree(unittest.TestCase):
         result = self.script(name, *arguments, env=env)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
+    def test_native_projections_are_private_to_each_worktree(self):
+        cache = hcfg.default_projection_path(self.tree)
+        self.addCleanup(cache.unlink, missing_ok=True)
+        self.assertNotEqual(cache, hcfg.default_projection_path(REPO))
+        self.assertFalse(cache.is_relative_to(self.tree))
+        env = os.environ.copy()
+        for key in ('CI', 'HIRSEL_CONFIG_EXPORTER', 'HIRSEL_CONFIG_PROJECTIONS'):
+            env.pop(key, None)
+        check = """from tools.lib import hcfg
+from pathlib import Path
+manifest = Path('core/std/hirsel.hcfg')
+assert hcfg.projected(manifest)['value']['name'] == 'std'
+manifest.write_bytes(manifest.read_bytes() + b'\\n')
+assert hcfg.projected(manifest)['value']['name'] == 'std'
+"""
+        self.assertFalse(cache.exists())
+        subprocess.run([sys.executable, '-B', '-c', check], cwd=self.tree, env=env, check=True)
+        self.assertTrue(cache.is_file())
+        self.assertFalse((self.tree / '.buck2').exists())
+
     def test_prepare_makes_a_fresh_tree_build_and_the_wrapper_restores_missing_inputs(self):
         if compiler := os.environ.get('HIRSEL_BIN'):
             output = self.tree / 'target/hirsel-runtime-build'
@@ -78,7 +101,8 @@ class FreshWorktree(unittest.TestCase):
         # run first) must not keep a remote-execution client with no engine.
         self.must_run('bootstrap_client.py', '--client-only')
         self.buck2('uquery', TARGET)
-        projections = self.tree / '.buck2/config-projections.json'
+        projections = hcfg.default_projection_path(self.tree)
+        self.addCleanup(projections.unlink, missing_ok=True)
         self.assertFalse(projections.exists())
         exporter = Path(self.temp.name) / 'exporter'
         started = exporter.with_suffix('.started')

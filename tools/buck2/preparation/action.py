@@ -85,8 +85,9 @@ def sync(output, source, registry, rust, cargo, request, projected, *tools):
         import apple_records
         import generated
 
-        (root / '.buck2').mkdir(exist_ok=True)
-        shutil.copyfile(projected, root / '.buck2/config-projections.json')
+        local = root / generated.PROJECTION_INPUT
+        shutil.copyfile(projected, local)
+        env['HIRSEL_CONFIG_PROJECTIONS'] = str(local)
         subprocess.run([sys.executable, str(root / 'tools/buck2/sync.py'), *job['arguments']],
                        cwd=root, env=env, check=True)
         read = {name for part in generated.load(root).values() for name in part['reads']['files']}

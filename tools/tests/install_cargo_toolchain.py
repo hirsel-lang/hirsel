@@ -175,9 +175,7 @@ class InstallCargoToolchainDarwin(unittest.TestCase):
             env['PATH'] = f'{fake_bin}{os.pathsep}{env.get("PATH", os.defpath)}'
             env['HIRSEL_BIN'] = str(tmp / 'hirsel-wrapper')
             env['TMPDIR'] = str(tmp)
-            env['HIRSEL_CONFIG_PROJECTIONS'] = env.get('HIRSEL_CONFIG_PROJECTIONS') or str(
-                ROOT / '.buck2/config-projections.json'
-            )
+            env['HIRSEL_CONFIG_PROJECTIONS'] = str(hcfg.projection_path(ROOT))
 
             result = subprocess.run(
                 ['bash', str(ROOT / 'tools/install-cargo-toolchain.sh'), '--prefix', str(prefix)],

@@ -37,9 +37,9 @@ class CargoFixturesTest(unittest.TestCase):
         self.assertNotIn("tools/decoder-fuzz/host_target.rs", discovered)
         self.assertIn("tools/toolchain-dist/release-trust/keys.json", all_mapped)
         self.assertIn("tools/decoder-fuzz/host_target.rs", all_mapped)
-        self.assertEqual(mac_native.CONFIG_PROJECTIONS, Path(".buck2/config-projections.json"))
+        self.assertEqual(mac_native.CONFIG_PROJECTIONS, Path(".hirsel/config-projections.json"))
 
-    def test_stages_mapped_srcs_and_projections_into_checkout_and_cleans_up(self):
+    def test_stages_mapped_srcs_and_uses_artifact_projection_in_place(self):
         discovered = mac_native.discover_mapped_srcs()
         with tempfile.TemporaryDirectory() as scratch:
             root = Path(scratch)
@@ -70,8 +70,10 @@ class CargoFixturesTest(unittest.TestCase):
                 staged_decode = checkout / mac_native.DATA_DECODE_COMPONENT_REL
                 self.assertEqual(staged_decode.read_bytes(), b"!<arch>\ndecode-component\n")
                 self.assertEqual(stage_env[mac_native.DATA_DECODE_COMPONENT_ENV], str(staged_decode.resolve()))
-                self.assertEqual((checkout / mac_native.CONFIG_PROJECTIONS).read_text(), '{"ok":true}\n')
+                self.assertEqual(stage_env[mac_native.PROJECTIONS_ENV], str(proj.resolve()))
+                self.assertFalse((checkout / mac_native.CONFIG_PROJECTIONS).exists())
 
+            self.assertNotIn(mac_native.PROJECTIONS_ENV, stage_env)
             self.assertNotIn(mac_native.DATA_DECODE_COMPONENT_ENV, stage_env)
             self.assertEqual(preexisting.read_text(), "preexisting")
             for rel_path in discovered:

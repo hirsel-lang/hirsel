@@ -1,5 +1,6 @@
 """Verify Mac CI workflow Darwin input wiring and driver input staging."""
 
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -72,7 +73,7 @@ def _assert_mapped_srcs_transport(
     artifact_subdir: str,
     stage_subdir: str,
 ):
-    """Verify a mapped_srcs upload/download pair preserves .buck2/config-projections.json."""
+    """Verify a mapped_srcs upload/download pair preserves .hirsel/config-projections.json."""
     jobs = workflow_data["jobs"]
     prod_step = _find_named_step(jobs[producer_job], producer_step)
     upload_step = _find_upload_step(jobs[producer_job], artifact_name)
@@ -87,7 +88,7 @@ def _assert_mapped_srcs_transport(
         raise AssertionError(
             f"{producer_job}/{artifact_name} uploads raw mapped-srcs via actions/upload-artifact@v4 "
             "without include-hidden-files: true or mapped-srcs.tar wrapping; "
-            ".buck2/config-projections.json would be silently dropped"
+            ".hirsel/config-projections.json would be silently dropped"
         )
 
     with tempfile.TemporaryDirectory() as scratch:
@@ -101,8 +102,8 @@ def _assert_mapped_srcs_transport(
         linux_artifact.mkdir(parents=True, exist_ok=True)
         (linux_stage / "crates/hirsel-a").mkdir(parents=True, exist_ok=True)
         (linux_stage / "crates/hirsel-a/a.ir").write_text("ir-payload\n", encoding="utf-8")
-        (linux_stage / ".buck2").mkdir(parents=True, exist_ok=True)
-        (linux_stage / ".buck2/config-projections.json").write_text('{"ok":true}\n', encoding="utf-8")
+        (linux_stage / ".hirsel").mkdir(parents=True, exist_ok=True)
+        (linux_stage / ".hirsel/config-projections.json").write_text('{"ok":true}\n', encoding="utf-8")
         # Unrelated hidden file in the broader artifact dir must not leak when using default upload-artifact@v4.
         (linux_artifact / ".unrelated-hidden").write_text("do-not-leak\n", encoding="utf-8")
 
@@ -135,11 +136,11 @@ def _assert_mapped_srcs_transport(
             )
 
         regular = mac_mapped / "crates/hirsel-a/a.ir"
-        projections = mac_mapped / ".buck2/config-projections.json"
+        projections = mac_mapped / ".hirsel/config-projections.json"
         if not regular.is_file() or regular.read_text(encoding="utf-8") != "ir-payload\n":
             raise AssertionError(f"Regular mapped_srcs file missing after {artifact_name} transfer")
         if not projections.is_file() or projections.read_text(encoding="utf-8") != '{"ok":true}\n':
-            raise AssertionError(f".buck2/config-projections.json missing after {artifact_name} transfer")
+            raise AssertionError(f".hirsel/config-projections.json missing after {artifact_name} transfer")
         if not include_hidden and (mac_artifact / ".unrelated-hidden").exists():
             raise AssertionError(f"Unrelated hidden file leaked through {artifact_name}")
 
@@ -151,8 +152,11 @@ class DriverInputsExportTest(unittest.TestCase):
             (root / "buck-out/place-packages").mkdir(parents=True)
             (root / "buck-out/place-packages/core.hpkg").write_text("pkg")
             (root / "buck-out/mapped.ir").write_text("ir")
-            (root / ".buck2").mkdir(parents=True)
-            (root / ".buck2/config-projections.json").write_text('{"ok":true}\n')
+            self.enterContext(patch.dict(os.environ, HOME=scratch))
+            os.environ.pop(mac_native.PROJECTIONS_ENV, None)
+            projection = mac_native.hcfg.projection_path(root)
+            projection.parent.mkdir(parents=True)
+            projection.write_text('{"ok":true}\n')
             (root / "buck-out/kit").mkdir(parents=True)
             (root / "buck-out/kit/manifest.json").write_text("{}\n")
             (root / "buck-out/libhirsel_data_decode_component.a").write_text("decode-darwin")
@@ -178,7 +182,7 @@ class DriverInputsExportTest(unittest.TestCase):
             buck_pkg.assert_called_once_with("root//:place-starter-packages", "root//:a-package")
             self.assertEqual((pkg_dest / "place-packages/core.hpkg").read_text(), "pkg")
             self.assertEqual((pkg_dest / "mapped-srcs/crates/hirsel-a/a.ir").read_text(), "ir")
-            self.assertEqual((pkg_dest / "mapped-srcs/.buck2/config-projections.json").read_text(), '{"ok":true}\n')
+            self.assertEqual((pkg_dest / "mapped-srcs/.hirsel/config-projections.json").read_text(), '{"ok":true}\n')
 
             with (patch.object(mac_native, "ROOT", root),
                   patch.object(mac_native, "buck_outputs", return_value=runtime_outputs) as buck_rt):
@@ -359,17 +363,17 @@ class MacCiWorkflowTest(unittest.TestCase):
         )
 
     def test_raw_mapped_srcs_upload_without_hidden_or_tar_is_rejected(self):
-        # Confirm actions/upload-artifact@v4 default drops .buck2/config-projections.json on a raw directory.
+        # Confirm actions/upload-artifact@v4 default drops .hirsel/config-projections.json on a raw directory.
         with tempfile.TemporaryDirectory() as scratch:
             src = Path(scratch) / "src"
             dst = Path(scratch) / "dst"
             (src / "mapped-srcs/crates/hirsel-a").mkdir(parents=True)
             (src / "mapped-srcs/crates/hirsel-a/a.ir").write_text("ir\n", encoding="utf-8")
-            (src / "mapped-srcs/.buck2").mkdir(parents=True)
-            (src / "mapped-srcs/.buck2/config-projections.json").write_text('{"ok":true}\n', encoding="utf-8")
+            (src / "mapped-srcs/.hirsel").mkdir(parents=True)
+            (src / "mapped-srcs/.hirsel/config-projections.json").write_text('{"ok":true}\n', encoding="utf-8")
             _simulate_upload_artifact(src, dst, include_hidden_files=False)
             self.assertTrue((dst / "mapped-srcs/crates/hirsel-a/a.ir").is_file())
-            self.assertFalse((dst / "mapped-srcs/.buck2/config-projections.json").exists())
+            self.assertFalse((dst / "mapped-srcs/.hirsel/config-projections.json").exists())
 
         broken_workflow = {
             "jobs": {

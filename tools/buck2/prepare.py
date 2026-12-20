@@ -351,7 +351,7 @@ def configure(state, lock_fd, local_execution, projection_output):
     if local.read_bytes() != before or prelude_replaced:
         subprocess.run([executable, 'kill'], cwd=ROOT, capture_output=True)
 
-    destination = ROOT / project_config.PROJECTIONS if full else projection_output
+    destination = project_config.PROJECTIONS if full else projection_output
     if full:
         rust_replaced = bootstrap.prepare_tool('bootstrap_rust_toolchain.py', lock_fd, env)
         bootstrap.prepare_tool('bootstrap_reindeer.py', lock_fd, env)
@@ -395,7 +395,7 @@ def refresh_projections(*, offline=False):
     """Called under the preparation lock, only for the default prepared checkout."""
     if any(os.environ.get(key) for key in ('CI', 'HIRSEL_CONFIG_PROJECTIONS')):
         return
-    destination = ROOT / project_config.PROJECTIONS
+    destination = project_config.PROJECTIONS
     if not (ROOT / project_config.STAMP).is_file():
         return
     local = ROOT / '.buckconfig.local'

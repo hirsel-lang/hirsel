@@ -92,6 +92,22 @@ class Preparation(unittest.TestCase):
                 self.assertEqual(reads['sources'][RUST], generated.scan(body).signature())
                 self.assertEqual((second / RUST).read_text(), body)
 
+    def test_remote_projection_is_bound_to_the_local_cache(self):
+        checkout = self.checkout()
+        archive, observations = self.request(checkout)
+        output = self.worker(archive)
+        parts = generated.load(output)
+        for part in parts.values():
+            part['reads']['files'][generated.PROJECTION_INPUT] = generated.digest(b'{}')
+        generated.save(output, parts)
+        with patch.dict(os.environ, HOME=str(self.directory())):
+            local = remote.project_config.hcfg.default_projection_path(checkout)
+            generated.write(local, '{}')
+            remote.install_sync(checkout, output, observations)
+            self.assertTrue(generated.current(checkout))
+            local.unlink()
+            self.assertFalse(generated.current(checkout))
+
     def test_archive_changes_with_raw_inputs_inventory_and_names(self):
         root = self.checkout()
         original = self.request(root)[0].read_bytes()

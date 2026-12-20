@@ -26,12 +26,17 @@ def write_projections(root, packages):
             'tests': {'case': 'Some', 'fields': [{'sources': tests}]} if tests else {'case': 'None'},
         }}
         records[key] = {'status': 0, 'stdout': json.dumps(data), 'stderr': ''}
-    output = root / hcfg.PROJECTIONS
-    output.parent.mkdir(exist_ok=True)
+    output = hcfg.projection_path(root)
+    output.parent.mkdir(parents=True, exist_ok=True)
     output.write_text(json.dumps(records))
 
 
 class ProductionBoundaries(unittest.TestCase):
+    def setUp(self):
+        home = self.enterContext(tempfile.TemporaryDirectory())
+        self.enterContext(patch.dict(os.environ, HOME=home))
+        os.environ.pop('HIRSEL_CONFIG_PROJECTIONS', None)
+
     def test_hook_refuses_without_a_projection(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -52,7 +57,7 @@ class ProductionBoundaries(unittest.TestCase):
             exporter = root / 'exporter'
             exporter.write_text('#!/bin/sh\ntouch exporter-started\nexit 97\n')
             exporter.chmod(0o755)
-            env = dict(os.environ, HIRSEL_CONFIG_EXPORTER=str(exporter))
+            env = dict(os.environ, CI='1', HIRSEL_CONFIG_EXPORTER=str(exporter))
             env.pop('HIRSEL_CONFIG_PROJECTIONS', None)
 
             def run_hook():
@@ -66,7 +71,7 @@ class ProductionBoundaries(unittest.TestCase):
             subprocess.run(['git', 'add', 'core/programs'], cwd=root, check=True)
             hook = run_hook()
             self.assertEqual(hook.returncode, 1, hook.stderr)
-            self.assertIn('.buck2/config-projections.json: cannot read', hook.stderr)
+            self.assertIn(f'{hcfg.projection_path(root)}: cannot read', hook.stderr)
             self.assertIn('Run `python3 tools/buck2/project_config.py`.', hook.stderr)
             self.assertNotIn('hirsel.hcfg', hook.stderr)
 
@@ -80,7 +85,7 @@ class ProductionBoundaries(unittest.TestCase):
             subprocess.run(['git', 'add', 'core/programs'], cwd=root, check=True)
             hook = run_hook()
             self.assertEqual(hook.returncode, 1, hook.stderr)
-            self.assertIn('.buck2/config-projections.json: stale config projections', hook.stderr)
+            self.assertIn(f'{hcfg.projection_path(root)}: stale config projections', hook.stderr)
             self.assertNotIn('hirsel.hcfg', hook.stderr)
             self.assertIn('Run `python3 tools/buck2/project_config.py`.', hook.stderr)
 

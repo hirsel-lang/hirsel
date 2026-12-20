@@ -188,7 +188,8 @@ Hosted Linux CI runs all three commands with `--full-tree`. The Buck gates
 include the Apple checks, Darwin archive import law, static-PIE openat2 suite
 and release archive builds in that mode.
 
-`prepare.py` writes `.buck2/config-projections.json`. The source checks read the
+`prepare.py` and the native exporter share `~/.cache/hirsel/config-projections/<checkout>.json`,
+keyed by a hash of the resolved checkout path. The source checks read the
 worktree manifest bytes and the hook reads the exact bytes in the Git index.
 When that file is missing or lacks the bytes being read, `tools/lib/hcfg.py`
 regenerates it once with the native config exporter, so a fresh worktree needs

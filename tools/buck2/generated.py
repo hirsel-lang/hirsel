@@ -36,6 +36,7 @@ PARTS = {
 }
 BUILD_INPUTS = tuple(sorted(path for outputs in PARTS.values() for path in outputs))
 STAMP = '.buck2/sync-stamp.json'
+PROJECTION_INPUT = 'config-projections.json'
 
 
 CHANGED = 'changed during generation'

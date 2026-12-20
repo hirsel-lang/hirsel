@@ -10,8 +10,11 @@ import subprocess
 import sys
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT))
+from tools.lib import hcfg
+
 RUST_RULES = ROOT / "tools/buck2/rust_rules.bzl"
-CONFIG_PROJECTIONS = Path(".buck2/config-projections.json")
+CONFIG_PROJECTIONS = Path(".hirsel/config-projections.json")
 MAPPED_SRCS_ENV = "HIRSEL_MAC_MAPPED_SRCS"
 PROJECTIONS_ENV = "HIRSEL_CONFIG_PROJECTIONS"
 DATA_DECODE_COMPONENT_REL = "crates/hirsel-core-rt/libhirsel_data_decode_component.a"
@@ -309,29 +312,24 @@ def stage_built_mapped_srcs(destination, mapped_srcs, built_outputs, *, root=ROO
         shutil.copyfile(source, dest)
 
 
-def _ensure_config_projections(checkout, source_dir, env, created):
+def _config_projections(checkout, source_dir, env):
     if override := env.get(PROJECTIONS_ENV):
         path = Path(override)
         if not _nonempty_file(path):
             raise SystemExit(f"Missing config projections at {PROJECTIONS_ENV}={path}")
-        return
-    dest = checkout / CONFIG_PROJECTIONS
-    if _nonempty_file(dest):
-        return
+        return path
     if source_dir is not None and _nonempty_file(source_dir / CONFIG_PROJECTIONS):
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(source_dir / CONFIG_PROJECTIONS, dest)
-        created.append(dest)
-        return
-    exporter = checkout / "tools/buck2/bootstrap_config_exporter.py"
-    if exporter.is_file():
-        subprocess.run([sys.executable, str(exporter), "--projections"], cwd=checkout, env=env, check=True)
-        if _nonempty_file(dest):
-            created.append(dest)
-            return
+        return source_dir / CONFIG_PROJECTIONS
+    dest = hcfg.default_projection_path(checkout)
+    if not _nonempty_file(dest):
+        exporter = checkout / "tools/buck2/project_config.py"
+        if exporter.is_file():
+            subprocess.run([sys.executable, str(exporter)], cwd=checkout, env=env, check=True)
+    if _nonempty_file(dest):
+        return dest
     raise SystemExit(
         f"Missing config projections at {dest}; run "
-        "`python3 tools/buck2/bootstrap_config_exporter.py --projections` or stage "
+        "`python3 tools/buck2/project_config.py` or stage "
         f"{CONFIG_PROJECTIONS} under {MAPPED_SRCS_ENV}."
     )
 
@@ -358,8 +356,10 @@ def staged_cargo_fixtures(checkout=ROOT, *, mapped_srcs_dir=None, rules_path=Non
     decode_override = active_env.get(DATA_DECODE_COMPONENT_ENV)
     saved_decode_env = None
     mutated_decode_env = False
+    projections = _config_projections(checkout, source_dir, active_env)
+    prior = active_env.get(PROJECTIONS_ENV)
     try:
-        _ensure_config_projections(checkout, source_dir, active_env, created)
+        active_env[PROJECTIONS_ENV] = str(projections.resolve())
         if decode_override:
             _resolve_decode_component_override(decode_override)
         if source_dir is not None:
@@ -445,6 +445,10 @@ def staged_cargo_fixtures(checkout=ROOT, *, mapped_srcs_dir=None, rules_path=Non
                 mutated_decode_env = True
         yield required
     finally:
+        if prior is None:
+            active_env.pop(PROJECTIONS_ENV, None)
+        else:
+            active_env[PROJECTIONS_ENV] = prior
         if mutated_decode_env and env is not None:
             if saved_decode_env is None:
                 env.pop(DATA_DECODE_COMPONENT_ENV, None)
