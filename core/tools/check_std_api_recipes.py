@@ -113,19 +113,13 @@ def write_consumer(work, found):
     return package
 
 
-def run(command, cwd):
-    return subprocess.run(command, cwd=cwd, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-
-
 def compile_recipes(compiler, work, found):
     package = write_consumer(work, found)
-    checked = run(
-        [compiler, "check", str(package), "--libraries", str(ROOT / "core"), "--source-std"],
-        cwd=work,
-    )
-    if checked.returncode:
-        output = checked.stdout + checked.stderr
-        raise ValueError("std API consumer recipes do not check:\n" + output.strip())
+    for command in ("lock", "check"):
+        result = subprocess.run([compiler, command, "."], cwd=package, text=True, capture_output=True)
+        if result.returncode:
+            output = result.stdout + result.stderr
+            raise ValueError(f"std API consumer recipes do not {command}:\n" + output.strip())
 
 
 def main():
