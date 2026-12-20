@@ -1,0 +1,198 @@
+const TRACE: String =
+    "released\nsettled\npublished\nreleased\nsettled\ndiscarded\nsettled\npublished\nunpin\nresolver delivery passed\n"
+
+fn changed(source: String, from: String, to: String) -> Result[String, String] {
+    let Some((before, after)) = string.split_once(source, from) else {
+        return Error("missing \(from)")
+    }
+    if string.contains(after, from) {
+        return Error("ambiguous \(from)")
+    }
+    Ok("\(before)\(to)\(after)")
+}
+
+fn delivery(
+    g: Gate,
+    source: String,
+    expected: String,
+    site: String,
+    column: u64,
+) -> Result[(), String] waits {
+    write(g, "delivery/resolver_host.hirsel", string.as_bytes(source))?
+    let (out, err) = run(
+        g,
+        ["run", "delivery", "--frozen", "--backend", "direct"],
+        if site == "" {
+            0
+        } else {
+            101
+        },
+    )?
+    let mut diagnostic = string.new()
+    if site != "" {
+        let mut line = 1u64
+        let mut at = 0u64
+        while let Some((row, next)) = std.string.next_line(source, at) {
+            if row == site {
+                diagnostic = "Fail at resolver_host.hirsel:\(line):\(column)\n"
+                break
+            }
+            line += 1
+            at = next
+        }
+        if diagnostic == "" {
+            return Error("missing fault site")
+        }
+    }
+    if out != expected || err != diagnostic {
+        return Error("expected \(expected) \(diagnostic), got \(out) \(err)")
+    }
+    Ok(())
+}
+
+fn resolver(g: Gate) -> Result[(), String] waits {
+    std.dir.create_dir(g.work, "delivery") ?=> |_| "expected fresh work directory"
+    let manifest =
+        #|pkg_v1.Package(name: "local/resolver_delivery", version: "1.0.0", min_hirsel: "0.6.0", charge: ChargeV1, sources: [("resolver_host.hirsel", "resolver_host")], dependencies: [("std", Toolchain(package: "std", major: 1, authority: []))], program: Some(Program(module: Some("resolver_host"), grants: Some([Stdout]))))
+    write(g, "delivery/hirsel.hcfg", string.as_bytes(manifest))?
+    let mut source = string.new()
+    for path in [
+        "core/hosts/resolver/worker",
+        "core/hosts/resolver_startup/completion",
+        "tools/self-hosting/resolver_delivery",
+        "tools/self-hosting/resolver_worker",
+        "tools/self-hosting/resolver_worker_laws",
+        "tools/self-hosting/resolver_delivery_laws",
+    ] {
+        string.push(mut source, read(g.root, "\(path).hirsel")?)
+        string.push(mut source, "\n")
+    }
+    write(g, "delivery/resolver_host.hirsel", string.as_bytes(source))?
+    let _ = run(g, ["lock", "delivery", "--offline"], 0)?
+    delivery(g, source, TRACE, "", 0)?
+    delivery(g, source, TRACE, "", 0)?
+    let release = "        result.unwrap(stdout.write(meter.out, \"released\\n\"))"
+    let fault = "            fail(\"row failure\")"
+    let broken = changed(
+        source,
+        release, "\(release)\n        if name == \"Relative.\" {\n\(fault)\n        }",
+    )?
+    delivery(g, broken, "released\nsettled\nfaulted\n", fault, 13)?
+    let wrong = changed(source, "begin_outside(owner, 77,", "begin_outside(owner, 78,")?
+    delivery(g, wrong, "", "    assert(owner == 41 && token == 77)", 5)?
+    delivery(g, source, TRACE, "", 0)?
+    consumers(g)
+}
+
+const DISCONNECT: String = "disconnect_drops_the_pending_right_before_another_frame"
+
+fn report(text: String, expected: u64, fault: String) -> Result[(), String] {
+    region r {
+        let doc = std.json.parse(r, text) ?=> |_| "invalid resolver report"
+        let body = std.json.object_field(doc, "result") ?=> |_| "resolver did not execute"
+        let rows = std.json.array_field(body, "tests") ?=> |_| "missing test rows"
+        if std.json.array_len(rows) != Some(expected) {
+            return Error("wrong number of resolver tests")
+        }
+        let mut names: List[String] = []
+        for i in 0u64 .. expected {
+            let Some(row) = std.json.array_get(rows, i) else {
+                return Error("missing resolver row")
+            }
+            let name = std.json.text_field(row, "definition") ?=> |_| "missing resolver name"
+            if !string.starts_with(name, "local/resolver_host@1/resolver_host/")
+                || list.contains(names, name)
+                || std.json.text_field(row, "source") != Ok("executed")
+                || std.json.bool_field(row, "timed_out") != Ok(false)
+                || std.json.bool_field(row, "passed") != Ok(fault == "")
+                || std.json.u64_field(row, "status")
+                    != Ok(
+                        if fault == "" {
+                            0u64
+                        } else {
+                            101u64
+                        },
+                    )
+                || std.json.text_field(row, "stdout") != Ok("")
+                || std.json.text_field(row, "stderr") != Ok(clone(fault)) {
+                return Error("unexpected resolver verdict \(name)")
+            }
+            if fault != "" && name != "local/resolver_host@1/resolver_host/\(DISCONNECT)" {
+                return Error("wrong fault case")
+            }
+            list.push(mut names, clone(name))
+        }
+        Ok(())
+    }
+}
+
+fn probe(g: Gate, fault: String) -> Result[(), String] waits {
+    let (text, _) = run(
+        g,
+        [
+            "test",
+            "resolver",
+            "--all",
+            "--filter",
+            if fault == "" {
+                "/resolver_host/"
+            } else {
+                DISCONNECT
+            },
+            "--frozen",
+            "--backend",
+            "direct",
+            "--rerun",
+            "--no-cache-write",
+            "-j",
+            "2",
+            "--test-timeout",
+            "30",
+            "--json",
+        ],
+        if fault == "" {
+            0
+        } else {
+            1
+        },
+    )?
+    report(
+        text,
+        if fault == "" {
+            18
+        } else {
+            1
+        },
+        fault,
+    )
+}
+
+fn consumers(g: Gate) -> Result[(), String] waits {
+    std.dir.create_dir(g.work, "resolver") ?=> |_| "expected fresh resolver package"
+    let mut files: List[std.dir.Entry] = []
+    std.dir.list(g.root, mut files, Some("core/hosts/resolver")) ?=> |_| "cannot list resolver"
+    for file in files {
+        if string.ends_with(file.name, ".hirsel") || file.name == "hirsel.hcfg" {
+            let text = read(g.root, "core/hosts/resolver/\(file.name)")?
+            write(g, "resolver/\(file.name)", string.as_bytes(text))?
+        }
+    }
+    let _ = run(g, ["lock", "resolver", "--offline"], 0)?
+    probe(g, "")?
+    let path = "resolver/stream_laws.hirsel"
+    let source = read(g.work, path)?
+    let wrong = changed(source, "Ok((2, \"reply\"))", "Ok((3, \"reply\"))")?
+    write(g, path, string.as_bytes(wrong))?
+    let mut line = 1u64
+    let mut at = 0u64
+    while let Some((row, next)) = std.string.next_line(source, at) {
+        if row == "    assert(frame.reply == \"reply\" && frame.service == 2)" {
+            probe(g, "Fail at stream_laws.hirsel:\(line):5\n")?
+            write(g, path, string.as_bytes(source))?
+            return probe(g, "")
+        }
+        line += 1
+        at = next
+    }
+    Error("missing reply tag assertion")
+}
