@@ -145,7 +145,7 @@ pub fn digest_bytes(data: Bytes) -> Inline[u32, 8] {
 // without requesting an instance or recording an inspected refusal, existing
 // declarations, field types, and function signatures stay valid.
 type HeaderCache {
-    type_ids: Map[String, u32],
+    type_slots: List[u32],
     declarations: Map[(u32, String), TypeDecl],
     scoped_sums: List[u32],
     field_ty: List[u32],
@@ -195,7 +195,7 @@ fn refill[T: plain](mut xs: List[T], n: u64, x: T) {
 
 fn no_headers() -> HeaderCache {
     HeaderCache(
-        type_ids: map.new(), declarations: map.new(), scoped_sums: ir.empty_list(),
+        type_slots: ir.empty_list(), declarations: map.new(), scoped_sums: ir.empty_list(),
         field_ty: ir.empty_list(), signatures: ir.empty_list(),
         records: 0, sums: 0, fields: 0, functions: 0, entry: None, has_compact: false, settled: false,
         spare: no_node_tables(), function_names: ir.empty_list(),
@@ -204,7 +204,7 @@ fn no_headers() -> HeaderCache {
 
 fn save_headers(mut headers: HeaderCache, mut c: Ctx) {
     headers.function_names = replace(mut c.function_names, ir.empty_list())
-    headers.type_ids = replace(mut c.type_ids, map.new())
+    headers.type_slots = replace(mut c.type_slots, ir.empty_list())
     headers.spare = NodeTables(
         types: replace(mut c.types, ir.empty_list()), kind: replace(mut c.kind, ir.empty_list()),
         target: replace(mut c.target, ir.empty_list()), constant: replace(mut c.constant, ir.empty_list()),
@@ -222,6 +222,96 @@ fn save_headers(mut headers: HeaderCache, mut c: Ctx) {
         ir.truncate(mut c.signatures, headers.functions)
         headers.signatures = replace(mut c.signatures, ir.empty_list())
     }
+}
+
+fn rehash_types(tys: List[types.TypeRow], mut slots: List[u32], cap: u64) {
+    refill(mut slots, cap, 0u32)
+    let mask = cap - 1
+    for i in types.FIRST_COMPOSITE .. list.len(tys) {
+        let h: u64 = int.widen(types.row_hash(tys[i]))
+        let mut pos = h & mask
+        while slots[pos] != 0 { pos = (pos + 1) & mask }
+        slots[pos] = int.narrow(i + 1)
+    }
+}
+
+fn intern_type(mut c: Ctx, row: types.TypeRow) -> u32 {
+    let mut cap = list.len(c.type_slots)
+    let count = list.len(c.tys) - types.FIRST_COMPOSITE
+    if cap == 0 || (count + 1) * 10 >= cap * 7 {
+        let mut next = if cap == 0 { 64u64 } else { cap * 2 }
+        while (count + 1) * 10 >= next * 7 { next *= 2 }
+        rehash_types(c.tys, mut c.type_slots, next)
+        cap = next
+    }
+    let mask = cap - 1
+    let h: u64 = int.widen(types.row_hash(row))
+    let mut pos = h & mask
+    while c.type_slots[pos] != 0 {
+        let id = c.type_slots[pos] - 1
+        if c.tys[int.widen(id)] == row { return id }
+        pos = (pos + 1) & mask
+    }
+    let id: u32 = int.narrow(list.len(c.tys))
+    ir.push(mut c.tys, row)
+    c.type_slots[pos] = id + 1
+    id
+}
+
+const BIT_SEND: u32 = 1u32
+const BIT_SHAREABLE: u32 = 2u32
+const BIT_CROSS: u32 = 4u32
+const BIT_KEY: u32 = 8u32
+const BIT_ORDERED: u32 = 16u32
+const BIT_INERT: u32 = 32u32
+const BIT_NOALLOC_DROP: u32 = 64u32
+const BIT_CODEC: u32 = 128u32
+const BIT_PLAIN: u32 = 256u32
+const BIT_PACKED: u32 = 512u32
+const BIT_STREAMABLE: u32 = 1024u32
+const BIT_FLOAT: u32 = 2048u32
+const BIT_INTEGER: u32 = 4096u32
+
+fn bound_bit(b: String) -> u32 {
+    let bs = string.as_bytes(b)
+    if list.is_empty(bs) { return 0u32 }
+    match bs[0] {
+        b's' => if b == "send" { BIT_SEND }
+            else if b == "shareable" { BIT_SHAREABLE }
+            else if b == "streamable" { BIT_STREAMABLE } else { 0u32 },
+        b'c' => if b == "cross" { BIT_CROSS }
+            else if b == "codec" { BIT_CODEC } else { 0u32 },
+        b'k' => if b == "key" { BIT_KEY } else { 0u32 },
+        b'o' => if b == "ordered" { BIT_ORDERED } else { 0u32 },
+        b'i' => if b == "inert" { BIT_INERT }
+            else if b == "integer" { BIT_INTEGER } else { 0u32 },
+        b'n' => if b == "noalloc_drop" { BIT_NOALLOC_DROP } else { 0u32 },
+        b'p' => if b == "plain" { BIT_PLAIN }
+            else if b == "packed" { BIT_PACKED } else { 0u32 },
+        b'f' => if b == "float" { BIT_FLOAT } else { 0u32 },
+        _ => 0u32,
+    }
+}
+
+fn bound_cache_set(mut c: Ctx, idx: u64, bit: u32, ok: bool) {
+    while list.len(c.bound_known) <= idx {
+        ir.push(mut c.bound_known, 0u32)
+        ir.push(mut c.bound_value, 0u32)
+    }
+    c.bound_known[idx] = c.bound_known[idx] | bit
+    if ok { c.bound_value[idx] = c.bound_value[idx] | bit }
+}
+
+fn is_plain_cached(m: source.syntax.Module, mut c: Ctx, t: u32) -> bool {
+    let idx: u64 = int.widen(t)
+    if idx < types.FIRST_COMPOSITE { return types.plain(m, c.tys, c.field_ty, t) }
+    let cacheable = !c.declaring && !c.generic.schema
+    if cacheable && idx < list.len(c.bound_known) && (c.bound_known[idx] & BIT_PLAIN) != 0 {
+        return (c.bound_value[idx] & BIT_PLAIN) != 0
+    }
+    let ok = types.plain(m, c.tys, c.field_ty, t)
+    if cacheable { bound_cache_set(mut c, idx, BIT_PLAIN, ok) }
+    ok
 }
 
 // Collect body node indices in `walk_expr` order without passing `Ctx`,
