@@ -2,7 +2,7 @@
 
 Refreshes `core/vendor` from the in-tree package pins (see `docs/spec/packages.md`):
 
-```
+```text
 toolchain_pins                      rewrite core/vendor
 toolchain_pins --check              write nothing; fail naming each entry core/vendor would change
 toolchain_pins --add PACKAGE SOURCE...

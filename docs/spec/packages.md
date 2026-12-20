@@ -520,11 +520,14 @@ binding that declares no `git` source or the `git` source a vendored record name
 toolchain is built, and an in-tree package checked, with no network. A binding whose `rev`
 was edited without its `root` has no record, so `hirsel lock` fetches the new commit and
 refuses unless it packs to the pinned root (GIT-12); `--offline` refuses it as absent.
-The `core/tools/toolchain_pins` program, run with `--add PACKAGE SOURCE`, binds a pin in that
+The `core/tools/toolchain_pins` program, run as
+`hirsel run core/tools/toolchain_pins -- --add PACKAGE SOURCE` (its README names the grants),
+binds a pin in that
 member's directory under `core/programs` with `hirsel add` (section 12), records it with
 `hirsel lock`, and rewrites `core/vendor` from every in-tree pin with `hirsel vendor` and,
 after `hirsel fetch --locked` verifies each of those workspaces, the records their locks name; run
-without a package and source, it only rewrites the store, and with `--check` it writes nothing
+without a package and source, it only rewrites the store, and run as
+`hirsel run core/tools/toolchain_pins -- --check` it writes nothing
 and names each entry the rewrite would change. The toolchain's
 `std@1` source inventory maps each package-relative file to a module. Multiple
 files can name the same module. `std@1` binds only `core@1`. An ordinary package
