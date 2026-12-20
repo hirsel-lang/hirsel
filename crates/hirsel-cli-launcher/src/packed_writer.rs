@@ -1,12 +1,14 @@
 use crate::fd_message::{read_bounded, write_message};
+use crate::toolchain::NativeStop;
 use crate::toolchain::packed_place;
 use hirsel_code_admission::AdmissionLimits;
-use hirsel_code_admission::NativeSemantics;
 use hirsel_code_admission::code_store::CodeStore;
-use hirsel_code_admission::{exchange::ControlConnection, exchange::send_release_until};
-use hirsel_core_driver::{
-    NativeStop, code_admission::AdmissionStore, code_admission::Verdicts, installation::Installed,
+use hirsel_code_admission::{
+    BodyVerdicts as Verdicts,
+    installation::Installed,
+    receive::{AdmissionStore, HostPolicy},
 };
+use hirsel_code_admission::{exchange::ControlConnection, exchange::send_release_until};
 use hirsel_core_ids::{
     CompilerIdentity, ContentHash,
     encoding::{encode_fixed, read_fixed},
@@ -475,21 +477,20 @@ impl Compiler {
             .ok_or_else(|| invalid("invalid compiler deadline"))?;
         let limits = request.limits();
         let mut connection = ControlConnection::local(stream);
-        let admitted = self
-            .store
-            .admit_for_runtime(
-                &mut connection,
-                &limits,
-                deadline,
-                &NativeSemantics,
-                false,
-                None,
-                None,
-                Some(request.root),
-                None,
-                &self.passes,
-            )
-            .map_err(io::Error::other)?;
+        let admitted = crate::launcher::runtime_release::receive(
+            &self.store,
+            &mut connection,
+            &limits,
+            deadline,
+            self.identity,
+            HostPolicy {
+                attested: Some(request.root),
+                ..HostPolicy::NONE
+            },
+            None,
+            &self.passes,
+        )
+        .map_err(io::Error::other)?;
         let mut stream = connection.into_stream()?;
         let (release, lease) = admitted.into_parts();
         let launch = &release.recipe().launch;
@@ -502,7 +503,7 @@ impl Compiler {
             Flavour::PLAIN,
         )
         .map_err(io::Error::other)?;
-        if !packed_place::is_packed_serving_release(&release).map_err(io::Error::other)? {
+        if !release.is_packed() {
             stream.set_write_timeout(Some(remaining(deadline)?))?;
             return write_message(&mut stream, &encode_fixed(&Reply::Unsupported)?, &[]);
         }
@@ -596,8 +597,8 @@ impl Compiler {
 pub(crate) fn send_lease(
     stream: &mut UnixStream,
     store: &CodeStore,
-    release: &hirsel_core_driver::code_admission::RuntimeRelease,
-    lease: &hirsel_core_driver::code_admission::ReleaseLease<'_>,
+    release: &crate::launcher::runtime_release::RuntimeRelease,
+    lease: &hirsel_code_admission::receive::ReleaseLease<'_>,
     limits: &AdmissionLimits,
     deadline: Instant,
 ) -> Result<(), hirsel_code_admission::AdmissionError> {

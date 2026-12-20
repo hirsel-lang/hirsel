@@ -1,4 +1,5 @@
 use super::{beside_publication, cached_assembly};
+use crate::fixtures::limits;
 use crate::launcher::{
     Admission, Launcher,
     Lifecycle::Leader,
@@ -8,7 +9,6 @@ use crate::launcher::{
     stores::Stores,
 };
 use hirsel_code_admission::AssemblyRecord;
-use hirsel_core_driver::test_fixtures::admission::limits;
 use hirsel_core_ids::ContentHash;
 use std::{fs, time::Duration};
 
@@ -88,7 +88,7 @@ fn publication_image_refusal_reports_stage_and_exact_lengths() {
 fn cached_assembly_survives_collection_until_it_can_be_reserved() {
     let dir = tempfile::tempdir().unwrap();
     let state = dir.path();
-    let compiler = hirsel_compiler_id::IDENTITY;
+    let compiler = crate::fixtures::identity_for_test();
     let stores = Stores::open(compiler, state, Duration::from_secs(86400)).unwrap();
     let records = stores.records();
     let admission = Admission::open(
@@ -185,7 +185,7 @@ fn post_link_executable_commit_streams_phase_samples_and_publishes_without_heap_
 
     let dir = tempfile::tempdir().unwrap();
     let state = dir.path();
-    let compiler = hirsel_compiler_id::IDENTITY;
+    let compiler = crate::fixtures::identity_for_test();
     let stores = Stores::open(compiler, state, Duration::from_secs(86400)).unwrap();
     let records = stores.records();
     let admission = Admission::open(
@@ -218,36 +218,35 @@ fn post_link_executable_commit_streams_phase_samples_and_publishes_without_heap_
         false,
     );
 
-    let (committed, samples) = hirsel_core_driver::testing::assembly_memory::collect(|| {
-        let probe = hirsel_core_driver::assembly_memory::Probe::enabled().unwrap();
-        commit_assembled_executable(
-            &admission,
-            &record,
-            &staged,
-            Instant::now() + Duration::from_secs(300),
-            &|phase, bytes| probe.sample(phase, 0, bytes),
-            || Ok(Default::default()),
-            || {},
-            |record, hub_image, description| {
-                Ok(Note::Assembled {
-                    id: 1,
-                    attempt: crate::launcher::laws::attempt(1),
-                    recovered: None,
-                    hub_image,
-                    description,
-                    key: record.identity.0,
-                    digest: record.digest.0.to_vec(),
-                    fetch: 0,
-                    assembly: 0,
-                    work: Default::default(),
-                    publish: None,
-                })
-            },
-        )
-    });
+    let samples = std::cell::RefCell::new(Vec::new());
+    let committed = commit_assembled_executable(
+        &admission,
+        &record,
+        &staged,
+        Instant::now() + Duration::from_secs(300),
+        &|phase, bytes| samples.borrow_mut().push((phase, bytes)),
+        || Ok(Default::default()),
+        || {},
+        |record, hub_image, description| {
+            Ok(Note::Assembled {
+                id: 1,
+                attempt: crate::launcher::laws::attempt(1),
+                recovered: None,
+                hub_image,
+                description,
+                key: record.identity.0,
+                digest: record.digest.0.to_vec(),
+                fetch: 0,
+                assembly: 0,
+                work: Default::default(),
+                publish: None,
+            })
+        },
+    );
+    let samples = samples.into_inner();
     let (note, _guard) = committed.unwrap();
     assert!(matches!(note, Note::Assembled { .. }));
-    let phases: Vec<&str> = samples.iter().map(|s| s.phase).collect();
+    let phases: Vec<&str> = samples.iter().map(|s| s.0).collect();
     assert_eq!(
         phases,
         vec![
@@ -260,7 +259,7 @@ fn post_link_executable_commit_streams_phase_samples_and_publishes_without_heap_
         ]
     );
     for sample in &samples {
-        assert_eq!(sample.decoded_body_bytes_retained, payload.len() as u64);
+        assert_eq!(sample.1, payload.len() as u64);
     }
     records.open_image(record.digest).unwrap();
 }

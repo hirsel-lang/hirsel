@@ -1,9 +1,45 @@
-use hirsel_code_admission::installation::{Installed as AdmissionInstalled, registration_paths};
-use hirsel_core_driver::{
-    NativeStop,
-    installation::{self, Installed, MissingInstalledLinkInput},
-    native::Link,
+use hirsel_code_admission::installation::{
+    self, Installed, Link, MissingInstalledLinkInput, registration_paths,
 };
+#[path = "installed_link.rs"]
+mod installed_link_kit;
+#[cfg(all(test, hirsel_fault_laws))]
+pub(crate) use installed_link_kit::runtime_identity;
+pub(crate) use installed_link_kit::{LinkRecipe, dedicated_toolchain, link_closure};
+#[derive(Debug)]
+pub(crate) enum NativeStop {
+    Input(io::Error),
+    Entry(String),
+    Module(String),
+    Pack7 {
+        row: u32,
+        symbol: &'static str,
+        class: &'static str,
+    },
+}
+impl std::fmt::Display for NativeStop {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Input(e) => write!(f, "{e}"),
+            Self::Entry(e) | Self::Module(e) => f.write_str(e),
+            Self::Pack7 { row, symbol, class } => write!(
+                f,
+                "PACK-7: serving pool refuses import row {row} ({symbol}, class {class})"
+            ),
+        }
+    }
+}
+impl std::error::Error for NativeStop {}
+impl From<io::Error> for NativeStop {
+    fn from(e: io::Error) -> Self {
+        Self::Input(e)
+    }
+}
+impl From<hirsel_code_admission::AdmissionError> for NativeStop {
+    fn from(e: hirsel_code_admission::AdmissionError) -> Self {
+        Self::Entry(e.to_string())
+    }
+}
 use hirsel_core_ids::{encoding, launch::TestSweep};
 use hirsel_core_layout::Target;
 use hirsel_distribution::{Identity, Install};
@@ -66,10 +102,7 @@ impl Refusal<'_> {
     }
 }
 
-fn observe_install(
-    executable: &Path,
-    installed: Option<&AdmissionInstalled>,
-) -> io::Result<Install> {
+fn observe_install(executable: &Path, installed: Option<&Installed>) -> io::Result<Install> {
     let metadata = hirsel_host_tools::compiler_executable_metadata(executable)?;
     Ok(Install::observe(
         &Identity {
@@ -86,7 +119,7 @@ fn observe_install(
 fn no_supplier(package: &hirsel_pkg::package_content::Id) -> String {
     let compiler = hirsel_host_tools::compiler_executable().ok();
     let executable = compiler.as_deref();
-    let installed = executable.and_then(|path| AdmissionInstalled::discover(path).ok().flatten());
+    let installed = executable.and_then(|path| Installed::discover(path).ok().flatten());
     let prefixes = match &installed {
         Some(found) => vec![found.root.display().to_string()],
         None => executable
@@ -201,42 +234,8 @@ pub(crate) fn require_target_installation(
     let installed = require_installation(&executable, request, "").map_err(text)?;
     installed_runtime(&installed, target, flavour).map_err(text)?;
     installed_link(&installed, target).map_err(text)?;
-    installed
-        .check_registered_runtime(target, flavour)
-        .map_err(text)?;
+    installed_link_kit::check_runtime(&installed, target, flavour).map_err(text)?;
     Ok(installed)
-}
-
-pub(crate) fn dedicated_toolchain(
-    identity: hirsel_core_ids::CompilerIdentity,
-    installed: &Installed,
-    target: &str,
-    flavour: Flavour,
-) -> Result<
-    (
-        PathBuf,
-        hirsel_core_driver::native::LinkRecipe,
-        packed_place::ToolchainInputs,
-    ),
-    String,
-> {
-    let text = |e: io::Error| e.to_string();
-    let runtime = installed_runtime(installed, target, flavour).map_err(text)?;
-    let link = installed_link(installed, target).map_err(text)?;
-    let (tools, recipe) =
-        hirsel_core_driver::native::toolchain(&link, target, &runtime).map_err(text)?;
-    let inputs = packed_place::ToolchainInputs {
-        compiler_identity: identity.0.into(),
-        runtime_digest: tools.runtime_digest().into(),
-        linked_runtime_digest: tools.runtime_digest().into(),
-        link_identity: recipe.identity().into(),
-        toolchain_image: tools.image.into(),
-        environment_digest: tools.environment_digest().into(),
-        engine_library_digest: [0u8; 32].into(),
-        target_cpu: String::new(),
-        llvm_features: String::new(),
-    };
-    Ok((runtime, recipe, inputs))
 }
 
 #[path = "offline_preflight.rs"]
@@ -391,7 +390,7 @@ fn present(path: &Path, missing: impl FnOnce() -> String) -> io::Result<()> {
     }
 }
 
-pub fn installed_link(installed: &AdmissionInstalled, target: &str) -> io::Result<Link> {
+pub fn installed_link(installed: &Installed, target: &str) -> io::Result<Link> {
     let recipe = installed.link(target).ok_or_else(|| {
         io::Error::other(
             Refusal::NoInstalledLink(target, installed.root.display().to_string()).render(),
@@ -434,7 +433,8 @@ pub(crate) fn check_registered_runtime(recording: bool) -> io::Result<()> {
     let Some(installed) = Installed::discover(&executable)? else {
         return Ok(());
     };
-    installed.check_registered_runtime(
+    installed_link_kit::check_runtime(
+        &installed,
         hirsel_code::TARGET.triple(),
         Flavour {
             record: recording,
@@ -444,7 +444,7 @@ pub(crate) fn check_registered_runtime(recording: bool) -> io::Result<()> {
 }
 
 pub fn installed_runtime(
-    installed: &AdmissionInstalled,
+    installed: &Installed,
     target: &str,
     flavour: Flavour,
 ) -> io::Result<PathBuf> {

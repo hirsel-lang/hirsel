@@ -193,10 +193,24 @@ pub(super) fn assemble<'a>(
     use hirsel_code_admission::serving_executor::ServingExecutor;
 
     let recording = approvals.recording;
-    let memory = hirsel_core_driver::assembly_memory::Probe::enabled();
+    let trace = std::env::var_os("HIRSEL_TRACE_ASSEMBLY_MEMORY").is_some_and(|s| s == "1");
     let sample = |phase: &'static str, bytes: u64| {
-        if let Some(probe) = &memory {
-            probe.sample(phase, 0, bytes);
+        if trace {
+            let stats = crate::host::assembly_memory_stats();
+            let pss = |key: &str| {
+                stats
+                    .lines()
+                    .find_map(|s| s.strip_prefix(key))?
+                    .split_whitespace()
+                    .next()?
+                    .parse::<u64>()
+                    .ok()?
+                    .checked_mul(1024)
+            };
+            eprintln!(
+                "hirsel-assembly-memory {}",
+                serde_json::json!({"phase":phase,"pid":std::process::id(),"active_partitions":0,"decoded_body_bytes_retained":bytes,"pss_anon_bytes":pss("Pss_Anon:"),"pss_file_bytes":pss("Pss_File:"),"vm_data_bytes":hirsel_guard::data_used()})
+            );
         }
     };
 
@@ -360,9 +374,8 @@ pub(super) fn assemble<'a>(
             }
             drop(guard.take());
             describe_template(
-                verified
-                    .describe_view(&lease, &record, &file)
-                    .map_err(native_assembly_failure)?,
+                Some(&file),
+                verified.recipe(),
                 ad,
                 &record,
                 approvals,
@@ -409,13 +422,10 @@ pub(super) fn assemble<'a>(
     );
     dedicated_options.place_allowance = verified.serves_place().then_some(launch_allowance);
     let (toolchain, link_closure) =
-        crate::toolchain::packed_place::dedicated_cache_key(&dedicated_options);
-    let executable = (hub.is_some() || describe)
-        .then(|| verified.describe_executable(&lease))
-        .transpose()
-        .map_err(native_assembly_failure)?;
+        crate::toolchain::packed_place::dedicated_cache_key(&dedicated_options)
+            .map_err(Failure::Unassembled)?;
     let inspect = |image: &Path, record: &AssemblyRecord| {
-        let Some(bind) = executable else {
+        if hub.is_none() && !describe {
             return Ok(Inspected::default());
         };
         let len = image.metadata().map_err(|why| unassembled(&why))?.len();
@@ -423,7 +433,8 @@ pub(super) fn assemble<'a>(
             check_image_bytes(executor, len, hub.image_bytes, io::stderr())?;
         }
         describe_template(
-            bind(record.digest),
+            None,
+            verified.recipe(),
             ad,
             record,
             approvals,
@@ -439,8 +450,13 @@ pub(super) fn assemble<'a>(
     };
     publish_locked()?;
     within_deadline()?;
-    let audit = hirsel_core_driver::foreign_archive::late_load::selected(verified.recipe())
-        .map_err(|e| unassembled(&e))?;
+    let check_closure = |record: &AssemblyRecord| {
+        super::super::runtime_release::late_load(
+            verified.recipe(),
+            Some((ad.identity.reviewed_x86_closure(), record.link_closure)),
+        )
+        .map_err(Failure::Unassembled)
+    };
     if let Some((record, guard)) = cached_assembly(&ad.publish, || {
         ad.records
             .find_cached(root, toolchain, link_closure, recording, false)
@@ -448,11 +464,7 @@ pub(super) fn assemble<'a>(
     .map_err(|e| unassembled(&e))?
     {
         check(&record)?;
-        if let Some(audit) = audit {
-            audit
-                .require_p3(ad.identity, record.link_closure)
-                .map_err(|e| unassembled(&e))?;
-        }
+        check_closure(&record)?;
         within_deadline()?;
         let inspected = inspect(&ad.records.image_path(record.digest), &record)?;
         return Ok((inspected.commit(ad, &record, note)?, guard));
@@ -508,11 +520,7 @@ pub(super) fn assemble<'a>(
     };
     within_deadline()?;
     check(&record)?;
-    if let Some(audit) = audit {
-        audit
-            .require_p3(ad.identity, record.link_closure)
-            .map_err(|e| unassembled(&e))?;
-    }
+    check_closure(&record)?;
     commit_assembled_executable(
         ad,
         &record,
@@ -530,7 +538,8 @@ pub(super) fn assemble<'a>(
     reason = "packed Describe inspection context"
 )]
 fn describe_template(
-    mut view: hirsel_core_driver::native::recipe_build::DescribeView,
+    module: Option<&File>,
+    recipe: &Recipe,
     ad: &Admission,
     record: &AssemblyRecord,
     approvals: &Approvals,
@@ -569,17 +578,42 @@ fn describe_template(
         inspection_binding(ad, record, target, approvals, hub).map_err(|why| failed(&why))?;
     let prepared = ad
         .records
-        .preparation(record.identity, binding, view.member_limit())
+        .preparation(record.identity, binding, ad.limits.members)
         .map_err(|why| failed(&why))?;
-    let expected = if let Some((expected, members)) = prepared {
-        view.preload(&members).map_err(|why| failed(&why))?;
-        Some(expected)
-    } else {
-        None
+    let entry = recipe
+        .serve()
+        .ok_or_else(|| failed(&"missing Serve entry"))?
+        .identity
+        .digest()
+        .0;
+    let expected = match prepared {
+        Some((pin, members)) if members.first() == Some(&entry) => Some(pin),
+        Some(_) => return Err(failed(&"prepared Describe entry mismatch")),
+        None => None,
     };
     let mut command = crate::child_env::command(pack_host, crate::child_env::Kind::Inspection);
-    command.current_dir(scratch);
-    let inspection = crate::describe::Inspection::new(&mut command, root, digest, decoded_bytes)
+    let kind = if module.is_some() {
+        "packed"
+    } else {
+        "dedicated"
+    };
+    command
+        .current_dir(scratch)
+        .arg("--describe-admitted")
+        .arg(std::path::absolute(ad.state.join("code")).map_err(|why| failed(&why))?)
+        .arg(root.to_string())
+        .arg(record.recipe_len.to_string())
+        .arg(decoded_bytes.to_string())
+        .arg(format!("{kind}:{digest}"))
+        .arg(n_place.to_string());
+    let input = module
+        .map(|file| {
+            use std::io::Seek;
+            let mut f = file.try_clone()?;
+            f.rewind()?;
+            Ok::<_, io::Error>(f)
+        })
+        .transpose()
         .map_err(|why| failed(&why))?;
     let left = deadline.saturating_duration_since(Instant::now());
     let limits = hub.map_or_else(
@@ -597,21 +631,17 @@ fn describe_template(
     );
     let overhead = if hub.is_some() { 76 } else { 112 };
     let answer_cap = n_place.min(super::super::session::MAX_FRAME as u64 - overhead) as usize;
-    let (result, served) = inspection
-        .run(&mut view, checkpoint, move |input| {
-            bounded::run(
-                &mut command,
-                Some(input),
-                PublishChild::Describe,
-                limits,
-                cancel,
-                deadline,
-                Some(answer_cap),
-                diagnostics_bytes,
-                "describe template",
-            )
-        })
-        .map_err(|why| failed(&why))?;
+    let result = bounded::run(
+        &mut command,
+        input,
+        PublishChild::Describe,
+        limits,
+        cancel,
+        deadline,
+        Some(answer_cap),
+        diagnostics_bytes,
+        "describe template",
+    );
     let got = result.ok_or_else(|| {
         if hub.is_some() {
             Failure::GateLost("describe was cancelled".into())
@@ -629,7 +659,6 @@ fn describe_template(
         bounded::truncate_diagnostic(&mut detail, diagnostics_bytes);
         return Err(Failure::Invalid(detail));
     }
-    served.map_err(|why| failed(&why))?;
     let description = hirsel_sdk::Describe::read(&got.stdout).map_err(|why| failed(&why))?;
     if description.digest != digest.0
         || description.n_place != n_place
@@ -644,9 +673,7 @@ fn describe_template(
         return Err(Failure::Invalid("prepared Describe result mismatch".into()));
     }
     checkpoint().map_err(|why| failed(&why))?;
-    let preparation = expected
-        .is_none()
-        .then(|| (binding, result, view.into_member_order()));
+    let preparation = expected.is_none().then(|| (binding, result, vec![entry]));
     let (hub_image, description) = if hub.is_some() {
         (Some((image_bytes, record.recipe_len, got.stdout)), None)
     } else {

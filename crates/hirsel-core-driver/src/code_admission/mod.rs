@@ -6,13 +6,12 @@ pub use dev_frames::DevFrames;
 pub(crate) use hirsel_code_admission::engine;
 pub(crate) mod packed;
 mod prepared;
+pub use hirsel_code_admission::limits;
 use hirsel_code_admission::{
     BodySummary, VerifyCore, bind_module_constants, prepared::PreparedEvidence,
 };
 use prepared::HostInstallation;
 pub use prepared::{admit_local, admit_local_installed, admit_local_serving};
-pub mod incident;
-pub use hirsel_code_admission::limits;
 mod types;
 pub(crate) use hirsel_code_admission::SlotContract;
 pub use hirsel_code_admission::{

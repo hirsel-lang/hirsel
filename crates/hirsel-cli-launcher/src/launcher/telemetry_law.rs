@@ -24,7 +24,7 @@ fn telemetry_exit_64_reaches_the_operator_socket() {
     };
     rig.launcher
         .supervise_telemetry(
-            hirsel_compiler_id::IDENTITY,
+            crate::fixtures::identity_for_test(),
             Some(&settings),
             work.join("image-0"),
             state.clone(),
@@ -58,7 +58,7 @@ fn telemetry_exit_64_reaches_the_operator_socket() {
     super::bootstrap::configure_host(
         &mut args,
         policy,
-        hirsel_compiler_id::IDENTITY,
+        crate::fixtures::identity_for_test(),
         bounds,
         None,
         None,

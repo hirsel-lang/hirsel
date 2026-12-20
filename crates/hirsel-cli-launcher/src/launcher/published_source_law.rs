@@ -220,7 +220,7 @@ fn publication_cli_names_the_refused_pin_and_boundary() {
         .join(std::env::var_os("HIRSEL_DEV_TEST_DRIVER").unwrap())
         .canonicalize()
         .unwrap();
-    let identity = hirsel_compiler_id::IDENTITY;
+    let identity = crate::fixtures::identity_for_test();
     let stores = Stores::open(identity, dir.path(), Duration::from_secs(86400)).unwrap();
     let ad = Admission::open(
         identity,

@@ -39,9 +39,6 @@ fn main() {
             }
             return;
         }
-        if first == "--describe-admitted" {
-            std::process::exit(hirsel_cli::inspect_admitted_place(rest));
-        }
         if first == "--prepare" {
             let _generation = generation_lease().unwrap_or_else(|error| {
                 eprintln!("hirsel pack host: {error}");
@@ -50,8 +47,12 @@ fn main() {
             let status = hirsel_cli::run_packed_prepare(hirsel_compiler_id::IDENTITY, rest);
             std::process::exit(status);
         }
-        if first == "--describe" || first == "--preview" {
-            let status = hirsel_cli::inspect_packed_place(rest, first == "--preview");
+        if first == "--describe" || first == "--preview" || first == "--describe-admitted" {
+            let status = hirsel_cli::inspect_packed_place(
+                rest,
+                first == "--preview",
+                first == "--describe-admitted",
+            );
             std::process::exit(status);
         }
     }

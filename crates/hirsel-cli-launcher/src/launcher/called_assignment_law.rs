@@ -125,7 +125,8 @@ exec dd bs=1 count=8 <&4 >/dev/null 2>&1"#]);
             accepts_place_links: false,
             target: "x86_64-unknown-linux-gnu".into(),
         };
-        let places = hirsel_core_driver::native_entry::launch_config::services(&plan)
+        let places = crate::launch_config::services(&plan)
+            .unwrap()
             .places
             .unwrap();
         if matches!(binding, LaunchBinding::ChildCall(_)) {

@@ -33,13 +33,13 @@ fn run_source_admit(
     let state = dir.path().join("state");
     fs::create_dir_all(&state).unwrap();
     let stores = Stores::open(
-        hirsel_compiler_id::IDENTITY,
+        crate::fixtures::identity_for_test(),
         &state,
         Duration::from_secs(86400),
     )
     .unwrap();
     let admission = super::super::Admission::open(
-        hirsel_compiler_id::IDENTITY,
+        crate::fixtures::identity_for_test(),
         &state,
         stores.records(),
         super::super::limits(),
@@ -894,13 +894,13 @@ fn addressless_bind_opens_no_listener_and_listener_arrival_preserves_inflight_ad
         let state = dir.path().join("state");
         fs::create_dir_all(&state).unwrap();
         let stores = Stores::open(
-            hirsel_compiler_id::IDENTITY,
+            crate::fixtures::identity_for_test(),
             &state,
             Duration::from_secs(86400),
         )
         .unwrap();
         let admission = super::super::Admission::open(
-            hirsel_compiler_id::IDENTITY,
+            crate::fixtures::identity_for_test(),
             &state,
             stores.records(),
             super::super::limits(),

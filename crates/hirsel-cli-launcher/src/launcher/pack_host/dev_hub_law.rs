@@ -1,7 +1,8 @@
+use super::packed_place::projection::Startup;
 use super::*;
 use crate::launcher::session::{ClassBound, FrontCall, HubTicket, Serve, ServingRoom};
 use hirsel_code_admission::dev_config::{EntryFact, HostDirection, StartupPlan};
-use hirsel_core_driver::native::recipe_build::dev_config::Startup;
+use hirsel_code_admission::parse_root;
 use sha2::{Digest, Sha256};
 
 // A Catalog-issued incoming call from the class "items". Its source slot is
@@ -120,7 +121,7 @@ fn fixed_hub_uses_a_live_authorized_seed_and_publishes_the_new_handler() {
     .unwrap();
     let dir = artifacts.path();
     let sources = fixture_sources(dir);
-    let compiler = hirsel_compiler_id::IDENTITY;
+    let compiler = crate::fixtures::identity_for_test();
     // The local compiler store holds the checked cursor receipt for each
     // published recipe. The exchangeable code store never grants this right.
     let compiler_store = std::env::var_os("HIRSEL_CACHE_DIR")
@@ -131,8 +132,8 @@ fn fixed_hub_uses_a_live_authorized_seed_and_publishes_the_new_handler() {
         group: crate::launcher::laws::group(),
         role: Role::Serving(1),
     };
-    let mut frames = hirsel_core_driver::code_admission::DevFrames::default();
-    let mut build = |name: &str, body: &str| {
+
+    let build = |name: &str, body: &str| {
         let code = dir.join(name);
         let module = dir.join(format!("{name}.mod"));
         fs::write(sources.join("main.hirsel"), body).unwrap();
@@ -170,23 +171,17 @@ fn fixed_hub_uses_a_live_authorized_seed_and_publishes_the_new_handler() {
         assert!(recipes.next().is_none());
         let hash = parse_root(name.to_str().unwrap()).unwrap();
         let root = listed(&code, hash);
-        let (release, plan) =
-            admit_packed(compiler, &code, root, decoded_bytes, Some(&mut frames)).unwrap();
-        let revision = release
-            .serving_recipe()
-            .unwrap()
-            .unwrap()
-            .factory
-            .revision
-            .0;
-        let n_place = release.recipe().launch.n_place;
+        let release = admit_packed(&code, root, decoded_bytes).unwrap();
+        let revision = release.serving.unwrap().factory.revision.0;
+        let n_place = release.n_place;
+        let plan = release.plan;
         let digest = hirsel_mod::digest(&fs::read(&module).unwrap()).0;
         (
             Stage {
                 dev_pause_ms: Some(10000),
                 generation: [0; 32],
                 child: child.clone(),
-                code,
+                code: code.clone(),
                 root,
                 decoded_bytes,
                 module,
@@ -195,7 +190,9 @@ fn fixed_hub_uses_a_live_authorized_seed_and_publishes_the_new_handler() {
             },
             revision,
             plan.target,
-            release.checked_startup(Some(&mut frames)).unwrap().unwrap(),
+            super::admitted::packed_serving(&code, root, decoded_bytes, |s| s.startup(None))
+                .unwrap()
+                .unwrap(),
         )
     };
     let source = include_str!("../../testdata/dev_hub/main.hirsel");
@@ -236,12 +233,7 @@ fn fixed_hub_uses_a_live_authorized_seed_and_publishes_the_new_handler() {
         let group = fs::File::open(&store).unwrap();
         let stderr = std::io::stderr();
         ContainedWorker::scope(move |runtime| {
-            let Installed {
-                plan,
-                image,
-                source,
-                ..
-            } = host
+            let Installed { image, source, .. } = host
                 .install(
                     &a.code,
                     a.root,
@@ -251,7 +243,7 @@ fn fixed_hub_uses_a_live_authorized_seed_and_publishes_the_new_handler() {
                 )
                 .unwrap();
             let started = std::time::Instant::now();
-            let startup = candidate::supplier::startup(source, &image, &plan).unwrap();
+            let startup = candidate::supplier::startup(source, &image).unwrap();
             assert!(started.elapsed() < Duration::from_secs(10));
             for field in 0..5 {
                 let mut pin = first.binding;
@@ -264,14 +256,10 @@ fn fixed_hub_uses_a_live_authorized_seed_and_publishes_the_new_handler() {
                 };
                 wrong.0[0] ^= 1;
                 assert!(
-                    Startup::read_packed(
-                        &hirsel_code_admission::code_store::CodeStore::new(&a.code),
-                        a.root,
-                        decoded_bytes,
-                        compiler,
-                        &plan,
-                        pin,
-                    )
+                    super::admitted::packed_serving(&a.code, a.root, decoded_bytes, |s| {
+                        let p = s.recipes()?;
+                        s.startup(Some((&p.wire, pin)))
+                    })
                     .is_err()
                 );
             }
@@ -407,7 +395,7 @@ fn fixed_hub_uses_a_live_authorized_seed_and_publishes_the_new_handler() {
                 .unwrap();
             let held = &host.places[&child];
             let issuer = held.dev.as_ref().unwrap();
-            let admitted = candidate::supplier::startup(source, &candidate, &next).unwrap();
+            let admitted = candidate::supplier::startup(source, &candidate).unwrap();
             assert_eq!(admitted.binding, second.binding);
             assert_eq!(admitted.plan, second.plan);
             for bad in 0..11 {

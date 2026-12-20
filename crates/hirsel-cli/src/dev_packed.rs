@@ -36,11 +36,10 @@ impl Admission {
         identity: hirsel_core_ids::CompilerIdentity,
         code: PathBuf,
         root: ContentHash,
-        frames: Option<&mut hirsel_core_driver::code_admission::DevFrames>,
         inputs: &super::driver::DriverInputs,
     ) -> Self {
         if driver_release(&code, root).is_none() {
-            return Self::Place(DevAdmission::check(identity, code, root, frames).map(Box::new));
+            return Self::Place(DevAdmission::check(identity, code, root).map(Box::new));
         }
         let admitted = DevDriverAdmission::check(&code, root, &inputs.authority());
         Self::Driver(admitted.map(Box::new).map_err(super::driver::refusal))
@@ -453,12 +452,10 @@ pub(super) fn class_slots(
 
 impl<'a> Supervisor<'a> {
     pub(super) fn admit_module(&self, root: ContentHash) -> Admission {
-        let mut frames = self.admission.borrow_mut();
         Admission::check(
             self.options.compiler,
             self.directory.code(),
             root,
-            (!self.options.no_reload).then_some(&mut *frames),
             &self.options.driver,
         )
     }

@@ -404,7 +404,7 @@ fn run_compiler_request(
                 explicit_runtime,
                 true,
             )?;
-            (archive, toolchain::link(cc, installed.as_ref(), &target)?)
+            (archive, toolchain::link(cc, installed.as_deref(), &target)?)
         } else {
             (PathBuf::new(), Link::Driver(PathBuf::new()))
         };

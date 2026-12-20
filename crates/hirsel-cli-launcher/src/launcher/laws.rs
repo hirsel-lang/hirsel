@@ -289,11 +289,12 @@ fn launch_identity_is_the_verified_image() {
 
     let dir = tempfile::tempdir().unwrap();
     let work = dir.path();
-    let options = hirsel_core_driver::test_fixtures::native_options(
-        hirsel_compiler_id::IDENTITY,
-        hirsel_core_driver::native::Backend::Cranelift,
-        work,
-    );
+    let cc = std::path::PathBuf::from(std::env::var_os("LLVM_SYS_231_PREFIX").unwrap())
+        .join("bin/clang");
+    let runtime = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .join(std::env::var_os("HIRSEL_CORE_RT_ARCHIVE").unwrap());
+    let output = work.join("program");
     let source = work.join("launch-identity.c");
     fs::write(
         &source,
@@ -330,17 +331,14 @@ int main(int argc, char **argv) {
     )
     .unwrap();
     let include = Path::new(env!("CARGO_MANIFEST_DIR")).join("../hirsel-core-rt/include");
-    let hirsel_core_driver::native::Link::Driver(cc) = &options.link else {
-        unreachable!()
-    };
     let result = Command::new(cc)
         .arg("-I")
         .arg(include)
         .arg(source)
-        .arg(&options.runtime)
+        .arg(&runtime)
         .args(crate::host::fixtures::RUNTIME_LIBRARIES)
         .arg("-o")
-        .arg(&options.output)
+        .arg(&output)
         .output()
         .unwrap();
     assert!(
@@ -348,13 +346,13 @@ int main(int argc, char **argv) {
         "{}",
         String::from_utf8_lossy(&result.stderr)
     );
-    let bytes = fs::read(&options.output).unwrap();
+    let bytes = fs::read(&output).unwrap();
     let rustls::SupportedCipherSuite::Tls13(suite) = TLS13_AES_128_GCM_SHA256 else {
         unreachable!();
     };
     let expected = suite.common.hash_provider.hash(&bytes);
     let digest = ContentHash(expected.as_ref().try_into().unwrap());
-    let standalone = Command::new(&options.output).output().unwrap();
+    let standalone = Command::new(&output).output().unwrap();
     assert!(standalone.status.success(), "{standalone:?}");
     assert_eq!(standalone.stdout, digest.0);
 
@@ -383,7 +381,7 @@ int main(int argc, char **argv) {
         values: vec![],
         launch: release_recipe::Launch {
             backend: release_recipe::Backend::Cranelift,
-            target: options.target,
+            target: hirsel_code::TARGET.triple().to_owned(),
             root_limit: 1 << 20,
             n_place: 1 << 16,
             unit: false,
@@ -397,7 +395,7 @@ int main(int argc, char **argv) {
         .put(ObjectKind::Recipe, &recipe.encode())
         .unwrap();
     let toolchain = ContentHash([0; 32]);
-    let record = hirsel_core_driver::native::recipe_build::assembly_record(
+    let record = crate::fixtures::assembly_record(
         recipe,
         toolchain,
         ContentHash::default(),
@@ -420,7 +418,7 @@ int main(int argc, char **argv) {
     let launcher = Launcher::new(&state, Leader, || {
         Ok(SwapImage {
             stores: Stores::open(
-                hirsel_compiler_id::IDENTITY,
+                crate::fixtures::identity_for_test(),
                 &state,
                 std::time::Duration::from_secs(86400),
             )?,
@@ -711,9 +709,9 @@ include!("../host/linux/cgroup_law.rs");
 
 #[test]
 fn session_admission() {
+    use crate::fixtures::{Fixture, limits};
     use hirsel_code_admission::ObjectKind;
     use hirsel_code_admission::code_store::CodeStore;
-    use hirsel_core_driver::test_fixtures::admission::{Fixture, limits};
     use std::sync::Arc;
     if !super::admit::test_installation::in_installed_harness("launcher::laws::session_admission") {
         return;
@@ -725,7 +723,7 @@ fn session_admission() {
     fs::create_dir_all(&records).unwrap();
     let records = Arc::new(super::objects::Records::open(&records).unwrap());
     let admission = super::Admission::open(
-        hirsel_compiler_id::IDENTITY,
+        crate::fixtures::identity_for_test(),
         &state,
         records,
         limits(),

@@ -21,7 +21,7 @@ pub fn run_packed_prepare(compiler: hirsel_core_ids::CompilerIdentity, args: &[O
     }
 }
 
-fn prepare(compiler: hirsel_core_ids::CompilerIdentity, args: &[OsString]) -> Result<u8, Error> {
+fn prepare(_compiler: hirsel_core_ids::CompilerIdentity, args: &[OsString]) -> Result<u8, Error> {
     let [
         code,
         root,
@@ -77,9 +77,10 @@ fn prepare(compiler: hirsel_core_ids::CompilerIdentity, args: &[OsString]) -> Re
     let export = Path::new(export);
     let export_arg = export.to_str().ok_or("invalid Prepare export path")?;
 
-    let (release, plan) = admit_packed(compiler, Path::new(code), root, decoded_bytes, None)?;
-    let prepare_recipe = release.prepare_recipe()?.ok_or("the release is no Place")?;
-    if allowance != release.recipe().launch.n_place {
+    let release = admit_packed(Path::new(code), root, decoded_bytes)?;
+    let plan = release.plan;
+    let prepare_recipe = release.prepare.ok_or("the release is no Place")?;
+    if allowance != release.n_place {
         return Err("Prepare allowance differs from admitted recipe".into());
     }
     let bytes = std::fs::read(module)?;
@@ -88,7 +89,7 @@ fn prepare(compiler: hirsel_core_ids::CompilerIdentity, args: &[OsString]) -> Re
     let prepared = installer
         .install_prepare(&prepare_recipe, &bytes, ContentHash(digest))
         .map_err(|refusal| format!("install Prepare: {refusal:?}"))?;
-    drop((bytes, release));
+    drop(bytes);
     let pool = hirsel_pack::loader_handle(installer.loader()).ok_or("unregistered Prepare pool")?;
     let execution = Arc::new(Execution::in_pool(pool).ok_or("unregistered Prepare execution")?);
 

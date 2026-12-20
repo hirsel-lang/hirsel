@@ -1,13 +1,11 @@
-use super::{
-    CodeStore, ContentHash, File, ObjectRef, PathBuf, admit_packed, dev_pack_service_refusal,
-};
+use super::{CodeStore, ContentHash, File, ObjectRef, PathBuf, dev_pack_service_refusal};
 use crate::driver_release::{
     AdmittedDriver, Approval, DriverAuthority, DriverRefusal, Installation, ServedRoots,
 };
 use crate::launcher::{Artifact, Image, PackedRelease, sealed};
 use hirsel_code_admission::ObjectKind;
 use hirsel_code_admission::limits;
-use hirsel_core_driver::code_admission::DevFrames;
+
 use hirsel_core_ids::CompilerIdentity;
 use hirsel_core_layout::driver_abi::release::{DRIVER_RELEASE_RECIPE_MAGIC, DriverReleaseRecipe};
 use std::io::Read;
@@ -56,10 +54,9 @@ pub struct DevAdmission {
 
 impl DevAdmission {
     pub fn check(
-        identity: CompilerIdentity,
+        _identity: CompilerIdentity,
         code: PathBuf,
         hash: ContentHash,
-        mut frames: Option<&mut DevFrames>,
     ) -> Result<Self, String> {
         let object = CodeStore::new(&code)
             .open(ObjectKind::Recipe, hash)
@@ -73,21 +70,19 @@ impl DevAdmission {
             return Err(DRIVER_RELEASE_HOLD.into());
         }
         let decoded_bytes = limits::control_limits().decoded_bytes as u64;
-        let (release, plan) =
-            admit_packed(identity, &code, root, decoded_bytes, frames.as_deref_mut())
-                .map_err(|error| error.to_string())?;
-        let services = hirsel_core_driver::native_entry::launch_config::services(&plan);
+        let release = super::admitted::packed_serving(&code, root, decoded_bytes, |s| {
+            let p = s.recipes()?;
+            s.startup(None)?;
+            Ok(p)
+        })
+        .map_err(|e| e.to_string())?;
+        let services = crate::launch_config::services(&release.plan)?;
         if let Some(why) = dev_pack_service_refusal(&services) {
             return Err(why.into());
         }
-        let recipe = release
-            .serving_recipe()
-            .map_err(|e| e.to_string())?
-            .ok_or("the release is no Place")?;
-        let n_place = release.recipe().launch.n_place;
-        let sealed = sealed::Entry::packed_recipe(&release.recipe().launch.grants)
-            .map_err(|e| e.to_string())?;
-        release.checked_startup(frames).map_err(|e| e.to_string())?;
+        let recipe = release.serving.ok_or("the release is no Place")?;
+        let n_place = release.n_place;
+        let sealed = sealed::Entry::packed_recipe(&release.grants).map_err(|e| e.to_string())?;
         Ok(Self {
             code,
             root,
@@ -96,7 +91,7 @@ impl DevAdmission {
             services,
             sealed,
             recipe,
-            target: plan.target,
+            target: release.plan.target,
         })
     }
 }

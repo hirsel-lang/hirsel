@@ -370,9 +370,9 @@ pub fn run_packed_writer(
             hirsel_code_admission::limits::control_limits().object_bytes,
         )?,
         passes: if session_cache {
-            Verdicts::private_session(identity)
+            Verdicts::private_session()
         } else {
-            Verdicts::new(identity)
+            Verdicts::default()
         },
         cas,
     });

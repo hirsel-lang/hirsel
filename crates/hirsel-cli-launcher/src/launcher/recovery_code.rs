@@ -136,11 +136,11 @@ mod tests {
         recovery::{Release, retained},
     };
     use crate::operator::RestoreCode;
-    use hirsel_code_admission::NativeSemantics;
+
+    use crate::fixtures::{Fixture, limits};
     use hirsel_code_admission::code_store::CodeStore;
     use hirsel_code_admission::exchange::ControlConnection;
-    use hirsel_core_driver::test_fixtures::admission::{Fixture, limits};
-    use hirsel_core_driver::{code_admission::AdmissionStore, code_admission::Verdicts};
+    use hirsel_code_admission::receive::{AdmissionStore, HostPolicy};
 
     #[test]
     fn restored_release_fetches_needed_code_when_assembly_was_collected() {
@@ -214,17 +214,18 @@ mod tests {
                 let fetch =
                     scope.spawn(move || relay(&mut client, source, root, &limits, deadline));
                 let mut connection = ControlConnection::local(server);
-                let admitted = store.admit_for_runtime(
+                let admitted = crate::launcher::runtime_release::receive(
+                    &store,
                     &mut connection,
                     &limits,
                     deadline,
-                    &NativeSemantics,
-                    false,
+                    crate::fixtures::identity_for_test(),
+                    HostPolicy {
+                        attested: Some(root),
+                        ..HostPolicy::NONE
+                    },
                     None,
-                    None,
-                    Some(root),
-                    None,
-                    &Verdicts::new(hirsel_compiler_id::IDENTITY),
+                    &Default::default(),
                 );
                 drop(connection);
                 let fetched = fetch.join().unwrap();

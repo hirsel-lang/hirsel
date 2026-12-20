@@ -92,22 +92,24 @@ impl Stores {
         let recipe = record
             .read_recipe(&self.code)
             .map_err(|e| format!("recipe: {e}"))?;
-        hirsel_core_driver::foreign_archive::late_load::require_stored_p3(
-            self.compiler,
+        super::runtime_release::late_load(
             &recipe,
-            record.link_closure,
-        )
-        .map_err(|error| error.to_string())?;
+            Some((self.compiler.reviewed_x86_closure(), record.link_closure)),
+        )?;
         if record.packed {
             let module = self
                 .records
                 .open_module_named(record.identity, record.digest)
                 .map_err(|e| format!("module: {e}"))?;
-            let services = hirsel_core_driver::native::recipe_build::read_serve_services(
-                &self.code,
-                &recipe,
+            let root = hirsel_core_ir::release_recipe::ObjectRef {
+                hash: record.recipe,
+                len: record.recipe_len,
+            };
+            let services = super::pack_host::admitted::packed_serving(
+                &self.code_root,
+                root,
                 record.decoded_bytes,
-                self.compiler,
+                |s| crate::launch_config::services(&s.admit()?.plan),
             )
             .map_err(|error| format!("packed launch config: {error}"))?;
             return Ok(Image {
@@ -344,12 +346,12 @@ fn resolver_ceiling(recipe: &hirsel_core_ir::release_recipe::Recipe) -> Ceiling 
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
+    use crate::fixtures::Fixture;
     use crate::launcher::objects::{
         AssembledArtifact, encode_test_describe, take_write_record_sync_dir_calls,
     };
     use crate::launcher::session::PlaceReady;
     use hirsel_code_admission::AssemblyRecord;
-    use hirsel_core_driver::test_fixtures::admission::Fixture;
     use std::sync::atomic::Ordering;
     use std::time::Duration;
 
@@ -423,8 +425,12 @@ pub(super) mod tests {
     #[test]
     fn stores_resolve_caches_by_assembly_and_invalidates_on_collect() {
         let dir = tempfile::tempdir().unwrap();
-        let stores =
-            Stores::open(hirsel_compiler_id::IDENTITY, dir.path(), Duration::ZERO).unwrap();
+        let stores = Stores::open(
+            crate::fixtures::identity_for_test(),
+            dir.path(),
+            Duration::ZERO,
+        )
+        .unwrap();
         let (first, _) = publish_packed_fixture(&stores, 0xaa);
         let (second, _) = publish_packed_fixture(&stores, 0xbb);
 
@@ -468,8 +474,12 @@ pub(super) mod tests {
     #[test]
     fn stores_remember_description_memoizes_and_still_refuses_tamper() {
         let dir = tempfile::tempdir().unwrap();
-        let stores =
-            Stores::open(hirsel_compiler_id::IDENTITY, dir.path(), Duration::ZERO).unwrap();
+        let stores = Stores::open(
+            crate::fixtures::identity_for_test(),
+            dir.path(),
+            Duration::ZERO,
+        )
+        .unwrap();
         let (record, _) = publish_packed_fixture(&stores, 0xcc);
 
         let describe = encode_test_describe(record.digest.0, 1 << 16);

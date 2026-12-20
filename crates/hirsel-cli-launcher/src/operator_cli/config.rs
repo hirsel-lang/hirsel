@@ -24,7 +24,7 @@ fn cores(grants: &[G]) -> Option<crate::operator::CoreAllowances> {
 }
 
 fn ceiling(grants: Vec<G>) -> Result<ClassCeiling, Error> {
-    use hirsel_core_driver::native::recipe_grants::net_rule;
+    use crate::launch_config::net_rule;
     use hirsel_core_ids::launch::GrantKind as Kind;
     use hirsel_pkg::grant::GRANT_NAMES;
 
@@ -58,7 +58,7 @@ fn ceiling(grants: Vec<G>) -> Result<ClassCeiling, Error> {
         push(Kind::Net, None, vec![format!("UnixRoot {label} {path}")]);
     }
     for rule in grants.net_rules {
-        push(Kind::Net, None, vec![net_rule(&rule)]);
+        push(Kind::Net, None, vec![net_rule(&rule)?]);
     }
     if let Some(env) = grants.env {
         push(Kind::Env, None, vec![env.text()]);

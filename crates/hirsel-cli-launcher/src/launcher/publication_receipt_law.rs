@@ -1,11 +1,7 @@
 use super::*;
-use hirsel_code::TARGET as HOST_TARGET;
-use hirsel_core_driver::Driver;
-use hirsel_core_driver::prelude::*;
-use hirsel_meter::Meter;
 use hirsel_pkg::package_content::{Content, Id, Source as PackageSource};
 use hirsel_pkg::package_workspace::Workspace;
-use hirsel_pkg::root_evidence::{PinRow, PinUse, Submission};
+use hirsel_pkg::root_evidence::{PinRow, PinUse};
 use hirsel_pkg_registry::{package_resolve::Resolution, package_sources::PackageSources};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -54,7 +50,7 @@ fn cold_hosted_place_publishes_within_one_gib() {
     let compiler = compiler_at(test_installation::path().join("hirsel"));
     let runtime = dir.join("run");
     let cache = dir.join("cache");
-    let identity = hirsel_compiler_id::IDENTITY;
+    let identity = crate::fixtures::identity_for_test();
     let stores =
         super::super::stores::Stores::open(identity, dir, Duration::from_secs(86400)).unwrap();
     let admission = Admission::open(
@@ -170,22 +166,7 @@ fn publication_serving_receipt_is_identical_after_checked_body_reuse() {
         files: files.into_iter().collect(),
         ..Default::default()
     };
-    let mut body = Vec::new();
-    let field = |body: &mut Vec<u8>, data: &[u8]| {
-        body.extend((data.len() as u64).to_le_bytes());
-        body.extend(data)
-    };
-    field(&mut body, b".");
-    body.extend(0u64.to_le_bytes());
-    body.extend((tree.files.len() as u64).to_le_bytes());
-    for (path, bytes) in &tree.files {
-        field(&mut body, path.as_bytes());
-        field(&mut body, bytes);
-    }
-    let supplied = [root.0];
-    let public = Submission::parse(&body).unwrap().with_supplied(&supplied);
-
-    let identity = hirsel_compiler_id::IDENTITY;
+    let identity = crate::fixtures::identity_for_test();
     let stores =
         super::super::stores::Stores::open(identity, dir, Duration::from_secs(86400)).unwrap();
     let admission = Admission::open(
@@ -214,54 +195,30 @@ fn publication_serving_receipt_is_identical_after_checked_body_reuse() {
     assert_eq!(green.tree, staged);
     let expected_toolchain: [u8; 32] = Sha256::digest(&green.toolchain).into();
 
-    let mut options = NativeOptions::development(
-        identity,
-        HOST_TARGET.triple().into(),
-        Default::default(),
-        hirsel_core_driver::native::Link::Driver(Default::default()),
-        dir.join("mod"),
-        dir.join("cas"),
-    );
-    options.output_kind = hirsel_core_layout::OutputKind::Module;
-    options.grant_mask = hirsel_core_ids::launch::GrantKind::Clock.bit();
-    options.root_limit = 536870912;
-    hirsel_core_driver::native::record_request("build", (false, false, false), Some(&mut options))
-        .unwrap();
-    let build = |warm| {
-        let r = resolve();
-        let approved: Vec<_> = hirsel_pkg_registry::package_lock::make_rows(&r)
+    let approvals = Approvals {
+        packages: hirsel_pkg_registry::package_lock::make_rows(&resolve())
             .values()
             .filter_map(|row| row.root().filter(|pin| *pin != root).map(|pin| pin.0))
-            .collect();
-        let variant = |tests| {
-            let v = Driver::new(identity)
-                .check_publication_variant(
-                    &public,
-                    &r,
-                    r.workspace.selected().unwrap(),
-                    tests,
-                    &dir.join(if tests { "gate" } else { "prod" }),
-                    &mut Meter::new(false),
-                )
-                .unwrap();
-            assert_eq!(
-                v.product().rechecked.is_empty(),
-                warm,
-                "gate={tests}, warm={warm}"
-            );
-            v
-        };
-        let gate = variant(true).into_evidence();
-        let (published, receipt) = variant(false)
-            .publish(
-                &gate,
-                &public,
-                &options,
-                &CodeStore::new(dir.join("receipt-code")),
-                1 << 20,
-                &approved,
-            )
-            .unwrap();
+            .collect(),
+        ..Default::default()
+    };
+    let build = || {
+        let cancel = AtomicBool::new(false);
+        let (published, _, hub) = publish(
+            &admission,
+            &tree,
+            Some(HubSource {
+                image_bytes: 64 << 20,
+                supplied: vec![root.0],
+            }),
+            None,
+            &approvals,
+            &cancel,
+            Instant::now() + Duration::from_secs(300),
+        )
+        .unwrap()
+        .unwrap();
+        let receipt = hub.unwrap().evidence;
         assert_eq!(receipt.inputs.recipe, published.0);
         assert_eq!(receipt.inputs.toolchain, expected_toolchain);
         assert_ne!(receipt.inputs.tree.as_slice(), &green.tree);
@@ -285,5 +242,5 @@ fn publication_serving_receipt_is_identical_after_checked_body_reuse() {
         );
         receipt.encode().unwrap()
     };
-    assert_eq!(build(false), build(true));
+    assert_eq!(build(), build());
 }

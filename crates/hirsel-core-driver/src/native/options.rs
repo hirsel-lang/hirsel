@@ -16,25 +16,7 @@ pub(crate) fn image_slot_key(
     }
 }
 
-/// Where a native link's link editor and its argv come from.
-#[derive(Clone, Debug)]
-pub enum Link {
-    /// Capture the link recipe through this C driver (`--cc`, or the pinned
-    /// LLVM's clang for a compiler that is not installed).
-    Driver(PathBuf),
-    /// The recipe an installation bundled: its own `bin/ld.lld`
-    /// and its link kit. No C driver runs.
-    Installed(PathBuf),
-}
-impl Link {
-    #[cfg(any(test, feature = "native-test-fixtures"))]
-    pub fn driver(&self) -> &Path {
-        match self {
-            Link::Driver(driver) => driver,
-            Link::Installed(_) => panic!("tests link through a C driver"),
-        }
-    }
-}
+pub use hirsel_code_admission::installation::Link;
 /// Replay configuration for the launcher-only `hirsel replay` / `test --replay` path.
 #[derive(Clone, Debug, Serialize)]
 pub struct ReplayPlan {

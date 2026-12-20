@@ -351,7 +351,7 @@ fn telemetry_unit_gets_derived_grants_and_each_serving_childs_region() {
         );
         rig.launcher
             .supervise_telemetry(
-                hirsel_compiler_id::IDENTITY,
+                crate::fixtures::identity_for_test(),
                 settings.as_ref(),
                 compiler,
                 work.clone(),

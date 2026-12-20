@@ -55,11 +55,7 @@ mod place_objects;
 mod place_revisions;
 #[cfg(unix)]
 pub use place_image::ServingInput;
-pub use place_image::{
-    DescribeProduct, DescribeReader, DescribeReads, DescribeView, EvaluatorPlace,
-    PackedLaunchProof, ServingExecutor, StreamReader, dev_config, evaluate_packed_describe,
-    packed_module, read_packed_launch, read_serve_bindings, read_serve_services,
-};
+pub use place_image::{EvaluatorPlace, ServingExecutor, dev_config, packed_module};
 pub use place_members::PlaceLink;
 #[path = "release_placement.rs"]
 pub(crate) mod placement;

@@ -334,3 +334,19 @@ pub(crate) fn set_software_timestamping_flags(socket: &std::net::TcpStream, flag
         panic!("SO_TIMESTAMPING unsupported on {socket:?}");
     }
 }
+
+#[cfg(target_os = "macos")]
+pub(crate) const INSTALLED_LINKER_LIBRARY: Option<&str> = Some(hirsel_bundled::DARWIN_LLVM_LIBRARY);
+#[cfg(not(target_os = "macos"))]
+pub(crate) const INSTALLED_LINKER_LIBRARY: Option<&str> = None;
+
+pub(crate) fn assembly_memory_stats() -> String {
+    #[cfg(target_os = "linux")]
+    {
+        std::fs::read_to_string("/proc/self/smaps_rollup").unwrap_or_default()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        String::new()
+    }
+}

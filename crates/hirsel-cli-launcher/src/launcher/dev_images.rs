@@ -16,9 +16,9 @@ impl Image {
         digest: hirsel_core_ids::ContentHash,
     ) -> Result<(Self, hirsel_mod::ServingRecipe, String), Box<dyn std::error::Error>> {
         use hirsel_code_admission::ObjectKind;
+        use hirsel_code_admission::code_store::CodeStore;
         use hirsel_code_admission::limits;
-        use hirsel_code_admission::{code_store::CodeStore, read_listed_recipe};
-        use hirsel_core_driver::native::recipe_build::read_packed_launch;
+
         let (header, actual) = hirsel_mod::named(&File::open(&module)?)
             .map_err(|error| format!("module: {error:?}"))?;
         if actual != digest || header.compiler != compiler.0 {
@@ -30,14 +30,17 @@ impl Image {
             len: store.open(ObjectKind::Recipe, header.coreir)?.len(),
         };
         let decoded_bytes = limits::control_limits().decoded_bytes as u64;
-        let (serving, plan) = read_packed_launch(&store, root, decoded_bytes, compiler)?;
-        let services = hirsel_core_driver::native_entry::launch_config::services(&plan);
+        let p = super::pack_host::admit_packed(&code, root, decoded_bytes)
+            .map_err(|error| error as Box<dyn std::error::Error>)?;
+        let serving = p.serving.ok_or("the release is no Place")?;
+        let plan = p.plan;
+        let services = crate::launch_config::services(&plan)?;
         if let Some(why) = super::pack_host::dev_pack_service_refusal(&services) {
             return Err(why.into());
         }
-        let recipe = read_listed_recipe(&store, root, decoded_bytes)?;
+
         let image = Self {
-            sealed: super::sealed::Entry::packed_recipe(&recipe.launch.grants)?,
+            sealed: super::sealed::Entry::packed_recipe(&p.grants)?,
             artifact: Artifact::Packed(super::PackedRelease {
                 code,
                 root,
@@ -48,7 +51,7 @@ impl Image {
             digest: digest.0,
             assembly: digest.0,
             recipe: Some(root.hash.0),
-            n_place: recipe.launch.n_place,
+            n_place: p.n_place,
             place: true,
             recording: false,
             prefix: Vec::new(),
@@ -222,7 +225,7 @@ mod tests {
             compiler_args: vec!["--hirsel-compiler-set=host.registry.check.wall_ms=1".into()],
         };
         let mut launcher =
-            Launcher::package_dev(hirsel_compiler_id::IDENTITY, state, policy).unwrap();
+            Launcher::package_dev(crate::fixtures::identity_for_test(), state, policy).unwrap();
         launcher
             .supervisor
             .supervise_dev_pack_host("/bin/false".into(), state.into());
@@ -298,10 +301,10 @@ mod tests {
 
     #[test]
     fn dev_child_cannot_supply_compiler_policy_or_gain_a_designation() {
+        use crate::fixtures::Fixture;
         use crate::launcher::objects::AssembledArtifact;
         use hirsel_code_admission::ObjectKind;
         use hirsel_code_admission::code_store::CodeStore;
-        use hirsel_core_driver::test_fixtures::admission::Fixture;
         use hirsel_core_ids::ContentHash;
 
         let dir = tempfile::tempdir().unwrap();
@@ -310,7 +313,7 @@ mod tests {
             .put(ObjectKind::Recipe, &Fixture::leaf().recipe.encode())
             .unwrap();
         let bytes = std::fs::read("/bin/sh").unwrap();
-        let record = hirsel_core_driver::native::recipe_build::assembly_record(
+        let record = crate::fixtures::assembly_record(
             recipe,
             ContentHash::default(),
             ContentHash::default(),

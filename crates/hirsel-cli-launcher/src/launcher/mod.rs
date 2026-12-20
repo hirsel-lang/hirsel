@@ -39,6 +39,7 @@ mod places;
 mod ready;
 mod reaping;
 mod recovery;
+pub(crate) mod runtime_release;
 pub(crate) use reaping::{wait_pid, wait_pid_until};
 mod fork_claim;
 mod fork_job;

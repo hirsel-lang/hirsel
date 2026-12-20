@@ -2,62 +2,14 @@ use super::*;
 use std::io::{Read, Write};
 
 #[doc(hidden)]
-pub fn inspect_admitted_place(args: &[std::ffi::OsString]) -> i32 {
-    let result = (|| -> Result<_, Error> {
-        use std::os::fd::AsFd;
-        let [root, digest, bytes, extra @ ..] = args else {
-            return Err("expected an admitted Describe view and its assembly binding".into());
-        };
-        let hash =
-            |hex: &std::ffi::OsStr| hirsel_code_admission::parse_root(hex.to_str().unwrap_or(""));
-        let (root, digest) = (hash(root)?, hash(digest)?);
-        use hirsel_core_driver::native::recipe_build::{StreamReader, evaluate_packed_describe};
-        let max_frame = bytes.to_str().unwrap_or("").parse::<u64>()?;
-        let mut socket = UnixStream::from(io::stdin().as_fd().try_clone_to_owned()?);
-        let limit = crate::packed_writer::process_memory_limit().unwrap_or(u64::MAX);
-        let preview = match extra {
-            [] => None,
-            [len] => {
-                let len = len.to_str().unwrap_or("").parse::<u64>()?;
-                if len > limit {
-                    return Err(io::Error::from_raw_os_error(libc::EFBIG).into());
-                }
-                let mut input = Vec::new();
-                (&mut socket).take(len).read_to_end(&mut input)?;
-                if input.len() as u64 != len {
-                    return Err(io::Error::from(io::ErrorKind::UnexpectedEof).into());
-                }
-                Some(input)
-            }
-            _ => return Err("invalid inspection arguments".into()),
-        };
-        let mut reader = StreamReader::new(socket, max_frame.min(limit));
-        if let Some(output) = crate::describe::trace_output() {
-            reader.trace_to(output);
-        }
-        let header = reader.header()?;
-        Ok(evaluate_packed_describe(
-            &header,
-            root,
-            digest,
-            preview,
-            &mut reader,
-        )?)
-    })();
-    print_result(
-        result,
-        "--describe-admitted",
-        if args.len() == 4 {
-            "Preview"
-        } else {
-            "Describe"
-        },
-    )
-}
-
-#[doc(hidden)]
-pub fn inspect_packed_place(args: &[std::ffi::OsString], preview: bool) -> i32 {
-    let flag = if preview { "--preview" } else { "--describe" };
+pub fn inspect_packed_place(args: &[std::ffi::OsString], preview: bool, admitted: bool) -> i32 {
+    let flag = if admitted {
+        "--describe-admitted"
+    } else if preview {
+        "--preview"
+    } else {
+        "--describe"
+    };
     let [code, root, recipe_len, decoded_bytes, module, n_place] = args else {
         eprintln!(
             "hirsel pack host {flag} requires <code> <root> <recipe_len> <decoded_bytes> <module> <n_place>"
@@ -99,45 +51,11 @@ pub fn inspect_packed_place(args: &[std::ffi::OsString], preview: bool) -> i32 {
         &PathBuf::from(module),
         n_place,
         preview,
+        admitted,
     ) {
         Ok(status) => status,
         Err(why) => {
             eprintln!("hirsel pack host {flag}: {why}");
-            70
-        }
-    }
-}
-
-fn print_result(
-    result: Result<hirsel_core_driver::test_eval::Evaluated, Error>,
-    flag: &str,
-    answer: &str,
-) -> i32 {
-    match result {
-        Ok(result) => {
-            let _ = hirsel_guard::output::stderr().write_all(&result.stderr);
-            if !matches!(result.status, 0 | 2) || result.stdout.is_empty() {
-                eprintln!(
-                    "hirsel pack host {flag}: Serve exited with status {} before emitting {answer}",
-                    result.status,
-                );
-                return if matches!(result.status, 0 | 2) {
-                    70
-                } else {
-                    result.status
-                };
-            }
-            if let Err(error) = hirsel_guard::output::stdout()
-                .write_all(&result.stdout)
-                .and_then(|()| hirsel_guard::output::stdout().flush())
-            {
-                eprintln!("hirsel pack host {flag}: {error}");
-                return 70;
-            }
-            result.status
-        }
-        Err(error) => {
-            eprintln!("hirsel pack host {flag}: {error}");
             70
         }
     }
@@ -150,10 +68,36 @@ fn inspect_packed_inner(
     module: &std::path::Path,
     n_place: u64,
     preview: bool,
+    admitted: bool,
 ) -> Result<i32, Error> {
-    let image = std::fs::read(module)?;
-    let (_, digest) = hirsel_mod::named(&std::fs::File::open(module)?)
-        .map_err(|refused| format!("module: {refused:?}"))?;
+    let (image, digest, executable) = if admitted {
+        let (mode, hex) = module
+            .to_str()
+            .and_then(|s| s.split_once(':'))
+            .ok_or("missing assembly binding")?;
+        let digest = hirsel_code_admission::parse_root(hex)?;
+        match mode {
+            "dedicated" => (Vec::new(), digest, true),
+            "packed" => {
+                let mut bytes = Vec::new();
+                let cap = crate::packed_writer::process_memory_limit()
+                    .unwrap_or(hirsel_guard::DEFAULT_LIMIT);
+                io::stdin()
+                    .take(cap.saturating_add(1))
+                    .read_to_end(&mut bytes)?;
+                if bytes.len() as u64 > cap {
+                    return Err(io::Error::from_raw_os_error(libc::EFBIG).into());
+                }
+                (bytes, digest, false)
+            }
+            _ => return Err("unknown assembly kind".into()),
+        }
+    } else {
+        let image = std::fs::read(module)?;
+        let (_, digest) = hirsel_mod::named(&std::fs::File::open(module)?)
+            .map_err(|refused| format!("module: {refused:?}"))?;
+        (image, digest, false)
+    };
     let input = if preview {
         let mut input = Vec::new();
         io::stdin()
@@ -167,7 +111,10 @@ fn inspect_packed_inner(
     } else {
         None
     };
-    let result = super::admitted::packed_serving(code, root, decoded_bytes, |serving| {
+    let result = super::admitted::serving(code, root, decoded_bytes, !executable, |serving| {
+        if executable {
+            return serving.describe_executable(digest, n_place);
+        }
         serving.describe(&image, digest, n_place, input.as_deref())
     })?;
     hirsel_guard::output::stderr().write_all(&result.stderr)?;

@@ -61,8 +61,8 @@ use hirsel_test_platform::openat2_required;
 pub use hirsel_cli_launcher::run_packed_writer;
 #[doc(hidden)]
 pub use launcher::pack_host::WorkspaceSettings as PackWorkspace;
+pub use launcher::pack_host::inspect_packed_place;
 pub use launcher::pack_host::run_worker as serve_packed_places;
-pub use launcher::pack_host::{inspect_admitted_place, inspect_packed_place};
 #[doc(hidden)]
 pub use launcher::pack_host::{parse_retired_code_bytes, run_packed_prepare};
 
@@ -110,7 +110,7 @@ impl InstalledHelper {
 /// The installed helper `name`. In a managed generation it is admitted only as
 /// the open executable descriptor its authenticated inventory records.
 pub(crate) fn installed_helper(
-    installed: &hirsel_core_driver::installation::Installed,
+    installed: &hirsel_code_admission::installation::Installed,
     name: &str,
     input: &str,
 ) -> std::io::Result<InstalledHelper> {

@@ -7,11 +7,9 @@ use hirsel_code_admission::AdmissionError;
 use hirsel_code_admission::AdmissionLimits;
 use hirsel_code_admission::AssemblyRecord;
 use hirsel_code_admission::Limit;
-use hirsel_core_driver::{
-    code_admission::incident::check_record, code_admission::incident::recipe_limits,
-    code_admission::incident::recording_image, code_admission::incident::recording_limits,
-    code_admission::incident::verify, code_admission::publication_bundle_limit as frame_limit,
-};
+#[path = "incident_verify.rs"]
+mod verification;
+use hirsel_code_admission::publication::frame_limit;
 use hirsel_core_ids::ContentHash;
 use std::{
     fs::{self, File},
@@ -20,6 +18,7 @@ use std::{
     path::Path,
     process::Stdio,
 };
+use verification::{check_record, recipe_limits, recording_image, recording_limits, verify};
 type Error = Box<dyn std::error::Error>;
 #[derive(Clone, Debug)]
 pub struct RetainedIncident {

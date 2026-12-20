@@ -174,7 +174,7 @@ fn s1_assembly_cache_key_and_artifact_separation_law() {
 
     let exe_plain = b"fake-dedicated-elf-plain";
     let exe_rec = b"fake-dedicated-elf-recording";
-    let ded_plain = hirsel_core_driver::native::recipe_build::assembly_record(
+    let ded_plain = crate::fixtures::assembly_record(
         recipe,
         toolchain_a,
         link_a,
@@ -182,14 +182,8 @@ fn s1_assembly_cache_key_and_artifact_separation_law() {
         exe_plain,
         false,
     );
-    let ded_rec = hirsel_core_driver::native::recipe_build::assembly_record(
-        recipe,
-        toolchain_a,
-        link_a,
-        decoded_limit,
-        exe_rec,
-        true,
-    );
+    let ded_rec =
+        crate::fixtures::assembly_record(recipe, toolchain_a, link_a, decoded_limit, exe_rec, true);
     assert!(!ded_plain.packed && !ded_plain.recording);
     assert!(!ded_rec.packed && ded_rec.recording);
     assert_ne!(ded_plain.identity, ded_rec.identity);
@@ -379,8 +373,9 @@ fn check_release_boundary(
     record: &AssemblyRecord,
     law_runtime: &Path,
 ) {
+    use crate::fixtures::check_static_pie;
     use hirsel_code::TARGET as HOST_TARGET;
-    use hirsel_core_driver::{installation::Installed, test_fixtures::check_static_pie};
+    use hirsel_code_admission::installation::Installed;
     use hirsel_pkg::installed::registration::Flavour;
     use hirsel_test_platform::fault::{
         Action, Controller, INSTALL_FLAG, InstallScope, Plan, Point,
@@ -391,12 +386,25 @@ fn check_release_boundary(
     let installed = Installed::at(install).unwrap().unwrap();
     let release_runtime =
         crate::toolchain::installed_runtime(&installed, target, Flavour::PLAIN).unwrap();
-    let link = crate::toolchain::installed_link(&installed, target).unwrap();
-    let identity = |runtime| {
-        hirsel_core_driver::test_fixtures::link_closure_identity(&link, target, runtime).unwrap()
-    };
-    assert_eq!(record.link_closure, identity(&release_runtime));
-    assert_ne!(record.link_closure, identity(law_runtime));
+    let (_, _, mut inputs) = crate::toolchain::dedicated_toolchain(
+        crate::fixtures::identity_for_test(),
+        &installed,
+        target,
+        Flavour::PLAIN,
+    )
+    .unwrap();
+    assert_eq!(
+        record.link_closure,
+        crate::toolchain::link_closure(&inputs).unwrap()
+    );
+    assert_ne!(release_runtime, law_runtime);
+    inputs.linked_runtime_digest = crate::toolchain::runtime_identity(law_runtime)
+        .unwrap()
+        .into();
+    assert_ne!(
+        record.link_closure,
+        crate::toolchain::link_closure(&inputs).unwrap()
+    );
 
     let law = app.join("law-client");
     let release = records.image_path(record.digest);
@@ -453,7 +461,7 @@ fn check_registered_archive_substitution(
     use hirsel_code::TARGET as HOST_TARGET;
     use hirsel_code_admission::ObjectKind;
     use hirsel_code_admission::code_store::CodeStore;
-    use hirsel_core_driver::installation::Installed;
+    use hirsel_code_admission::installation::Installed;
     use hirsel_pkg::installed::registration::Flavour;
     use std::os::unix::fs::symlink;
 

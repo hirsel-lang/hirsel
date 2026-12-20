@@ -458,13 +458,13 @@ fn source_rig(
 ) -> Rig<super::stores::Stores> {
     use super::stores::Stores;
     let stores = Stores::open(
-        hirsel_compiler_id::IDENTITY,
+        crate::fixtures::identity_for_test(),
         state,
         std::time::Duration::from_secs(86400),
     )
     .unwrap();
     let admission = super::Admission::open(
-        hirsel_compiler_id::IDENTITY,
+        crate::fixtures::identity_for_test(),
         state,
         stores.records(),
         super::limits(),
@@ -695,7 +695,7 @@ fn law_gate_denies_authority_and_reads_the_verdict() {
         }
         .encode()
     };
-    let toolchain = hirsel_compiler_id::IDENTITY.0;
+    let toolchain = crate::fixtures::identity_for_test().0;
     let mut rig = source_rig(dir, &state, compiler.clone());
     let mut next = 0;
     let mut run = |rig: &mut Rig<Stores>, input, approvals| {

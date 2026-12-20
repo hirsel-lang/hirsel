@@ -157,9 +157,12 @@ fn packed_replacement_routes_only_the_accepted_open_and_published_activation() {
     let history = History::new(8192, observer.clone()).unwrap();
     let base = history.budget().used();
     let dir = tempfile::tempdir().unwrap();
-    let mut launcher =
-        Launcher::package_dev(hirsel_compiler_id::IDENTITY, dir.path(), Default::default())
-            .unwrap();
+    let mut launcher = Launcher::package_dev(
+        crate::fixtures::identity_for_test(),
+        dir.path(),
+        Default::default(),
+    )
+    .unwrap();
     launcher.dev = Some(CatalogLink::default());
     let child = Child {
         group: Group {

@@ -315,7 +315,7 @@ fn offline_bound_is_positive_only_and_never_a_submission_verdict() {
     };
     let clean = build("clean", "Ok(value + 1u64)");
     let live = build("live", "Ok(value + list.len(runner.secret_rights()))");
-    let compiler = hirsel_compiler_id::IDENTITY;
+    let compiler = crate::fixtures::identity_for_test();
     let mut offline = crate::toolchain::OfflinePreflight::new(compiler);
     trace::begin();
     let check = |audit: &mut crate::toolchain::OfflinePreflight, (root, launch): &(_, _)| {

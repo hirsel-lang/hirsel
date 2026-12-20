@@ -2,7 +2,9 @@
 //!
 //! Field orders and variant tags match `compiler/hirsel-packed-place/cli.hirsel`,
 //! `assemble_dedicated.hirsel`, and `assemble_dedicated_key.hirsel`.
+use crate::{launcher::runtime_release::RuntimeRelease, toolchain::NativeStop};
 use hirsel_client::codec::{CodecError, Reader, Wire, Writer, decode, encode};
+use hirsel_code_admission::receive::ReleaseLease;
 use hirsel_code_admission::{
     AdmissionLimits, AssemblyRecord, ObjectKey, ObjectKind,
     code_store::{CodeStore, Object},
@@ -10,11 +12,7 @@ use hirsel_code_admission::{
     limits, listing, packed, packed_build_key,
     publication::bundle_key,
 };
-use hirsel_core_driver::{
-    NativeStop,
-    code_admission::{ReleaseLease, RuntimeRelease},
-};
-use hirsel_core_ids::{CompilerIdentity, ContentHash, launch::GrantKind, sha256::Sha256Writer};
+use hirsel_core_ids::{CompilerIdentity, ContentHash, sha256::Sha256Writer};
 use hirsel_core_ir::release_recipe::{ObjectRef, Recipe, Role, Serve};
 use hirsel_pkg::publication_closure::{Key, write_bundle_prefix, write_member_prefix};
 use std::collections::BTreeMap;
@@ -397,51 +395,6 @@ pub(crate) fn packed_toolchain(
     ))
 }
 
-/// Whether `release` serves as a packed Place module (matching `ServingExecutor::Packed`).
-pub(crate) fn is_packed_serving_release(release: &RuntimeRelease) -> Result<bool, String> {
-    if !release.serves_place() || release.recipe().has_foreign() {
-        return Ok(false);
-    }
-    if !hirsel_core_layout::Target::from_triple(&release.recipe().launch.target)
-        .is_some_and(|t| t.admits(hirsel_core_layout::OutputKind::Module).is_ok())
-    {
-        return Ok(false);
-    }
-    for binding in release.entry_bindings()? {
-        let dedicated = if binding.kind == GrantKind::Cores {
-            binding
-                .values
-                .first()
-                .and_then(|v| v.parse::<u32>().ok())
-                .unwrap_or(0)
-        } else {
-            0
-        };
-        if binding.kind.process_parameter(dedicated) {
-            return Ok(false);
-        }
-        if binding.kind == GrantKind::Net && !binding.values.is_empty() {
-            let grant = hirsel_core_net::NetGrant::parse(&binding.values)?;
-            if !grant.roots.is_empty() && GrantKind::Net.process_socket("UnixRoot") {
-                return Ok(false);
-            }
-            for rule in &grant.rules {
-                let word = match rule {
-                    hirsel_core_net::GrantRule::Address(r) => r.direction().word(),
-                    hirsel_core_net::GrantRule::Unix(r) => r.direction.word(),
-                    hirsel_core_net::GrantRule::Tls(_)
-                    | hirsel_core_net::GrantRule::TlsClient(_)
-                    | hirsel_core_net::GrantRule::Resolve(_) => continue,
-                };
-                if GrantKind::Net.process_socket(word) {
-                    return Ok(false);
-                }
-            }
-        }
-    }
-    Ok(true)
-}
-
 fn read_exact_with(
     open: &impl Fn(ObjectKind, ContentHash) -> io::Result<Object>,
     kind: ObjectKind,
@@ -461,7 +414,7 @@ fn read_exact_with(
     Ok(bytes)
 }
 
-fn closure_bundle_with(
+pub(crate) fn closure_bundle_with(
     open: &impl Fn(ObjectKind, ContentHash) -> io::Result<Object>,
     root: ContentHash,
     recipe_bytes: &[u8],

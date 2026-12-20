@@ -1,6 +1,8 @@
 //! The launcher's serving and Describe client of `libexec/hirsel/hirsel-packed-place`
 //! (compiler/hirsel-packed-place/cli.hirsel), framed with the std codec types
 //! of `crate::toolchain::packed_place`.
+#[path = "projection.rs"]
+pub(crate) mod projection;
 use crate::toolchain::packed_place::{Hash32, Limits, encode_closure_bundle};
 use hirsel_client::codec::{CodecError, Reader, Wire, decode, encode};
 use hirsel_code_admission::code_store::CodeStore;
@@ -35,9 +37,16 @@ pub(in crate::launcher) fn recipe_frame(
             .read_to_end(&mut bytes)?;
         Ok(bytes)
     };
-    let recipe = read(ObjectKind::Recipe, root, limits.recipe_bytes as u64 + 1)?;
+    let recipe = read(
+        ObjectKind::Recipe,
+        root,
+        (limits.recipe_bytes as u64).saturating_add(1),
+    )?;
     let decoded =
         hirsel_code_admission::publication::decode_bundle_recipe(root, &recipe, limits, &held)?;
+    if recipe.len() != limits.recipe_bytes {
+        return Err(AdmissionError::Binding("packed recipe length mismatch"));
+    }
     let mut members = vec![(ObjectKind::Recipe, root, recipe)];
     for (key, entry) in listed_objects(root, &decoded, limits, &held)? {
         let bytes = read(key.kind, key.hash, entry.len)?;
@@ -243,7 +252,7 @@ pub(in crate::launcher) struct Approved {
 
 /// The serving request of one release. Each exchange grows its installed
 /// records and verdicts until the tool needs no more.
-pub(in crate::launcher) struct Serving<'a> {
+pub(crate) struct Serving<'a> {
     request: ServingRequest,
     /// The toolchain root whose prepared host libraries the recipe may name.
     installation: Option<&'a Path>,
@@ -366,10 +375,6 @@ impl<'a> Serving<'a> {
 
     /// The launch plan, archive audits and Exec requests of the release held
     /// to `policy` (`admit-serving` with its host policy suffix).
-    #[expect(
-        dead_code,
-        reason = "admit_work admits through it once assembly no longer takes a RuntimeRelease"
-    )]
     pub(in crate::launcher) fn approve(&mut self, policy: Policy<'a>) -> Result<Approved, String> {
         self.policy = Some(policy);
         self.proof = None;
@@ -416,8 +421,25 @@ impl<'a> Serving<'a> {
     /// The Describe output of the packed release run from its installed
     /// assembly `image` (`describe-packed`), or its Preview of `preview`
     /// (`describe-packed --preview`).
-    pub(in crate::launcher) fn describe(
+    pub(crate) fn describe(
         &mut self,
+        image: &[u8],
+        digest: ContentHash,
+        n_place: u64,
+        preview: Option<&[u8]>,
+    ) -> Result<Evaluated, String> {
+        self.inspect("describe-packed", image, digest, n_place, preview)
+    }
+    pub(super) fn describe_executable(
+        &mut self,
+        digest: ContentHash,
+        n_place: u64,
+    ) -> Result<Evaluated, String> {
+        self.inspect("describe-executable", &[], digest, n_place, None)
+    }
+    fn inspect(
+        &mut self,
+        verb: &'static str,
         image: &[u8],
         digest: ContentHash,
         n_place: u64,
@@ -429,7 +451,7 @@ impl<'a> Serving<'a> {
             &[]
         };
         self.exchange(
-            "describe-packed",
+            verb,
             args,
             |serving| {
                 let mut input = encode(&DescribeRequest {

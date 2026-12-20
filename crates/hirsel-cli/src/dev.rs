@@ -213,7 +213,6 @@ struct Supervisor<'a> {
     telemetry: telemetry::Session,
     link: Option<SocketAddr>,
     places: std::cell::OnceCell<hirsel_launch::places::Harness>,
-    admission: std::cell::RefCell<hirsel_core_driver::code_admission::DevFrames>,
     superseded: Option<([Option<u64>; 3], u64)>,
     attempt: Option<cycle::Attempt>,
     history: Option<history::History>,
@@ -384,7 +383,7 @@ impl<'a> Supervisor<'a> {
     pub(super) fn finish_build_cycle(&mut self) {
         if self.options.no_reload {
             self.stop_compiler();
-            *self.admission.borrow_mut() = Default::default();
+
             hirsel_core_driver::working_sets::release_unused_pages();
             #[cfg(target_env = "gnu")]
             // SAFETY: glibc `malloc_trim(0)` returns free heap arenas to the OS and takes no pointers.
@@ -922,7 +921,7 @@ fn serve_place(
         link: link_address,
         sdk: sdk_outputs::Outputs::new(options.sdk.len(), current),
         places: std::cell::OnceCell::new(),
-        admission: Default::default(),
+
         superseded: None,
         attempt: None,
         history,

@@ -3,10 +3,10 @@ use super::cli::open_admission;
 use super::session::{Approvals, Attempt, Event, Failure, Group, Input, Request};
 use super::stores::Stores;
 use super::{Launcher, Lifecycle};
+use crate::fixtures::Fixture;
 use crate::launch_settings::{ADMISSION_OBJECT, Assignments, HostPolicy};
 use hirsel_code_admission::limits::control_limits;
 use hirsel_config_schema::{Config, Limits, host_v1};
-use hirsel_core_driver::test_fixtures::admission::Fixture;
 use hirsel_core_ir::release_recipe::Recipe;
 use std::fs;
 use std::time::{Duration, Instant};
@@ -44,13 +44,13 @@ fn open_launcher_from_hcfg(host_hcfg: Option<&str>) -> (tempfile::TempDir, Launc
     .unwrap();
     let object_bytes = envelope.object_bytes;
     let stores = Stores::open(
-        hirsel_compiler_id::IDENTITY,
+        crate::fixtures::identity_for_test(),
         &state,
         Duration::from_secs(60),
     )
     .unwrap();
     let admission = open_admission(
-        hirsel_compiler_id::IDENTITY,
+        crate::fixtures::identity_for_test(),
         &state,
         stores.records(),
         envelope,

@@ -1,7 +1,3 @@
-#[path = "inspection.rs"]
-mod inspection;
-pub(crate) use inspection::{Inspection, trace_output};
-
 use std::{
     fmt,
     io::{self, Read},

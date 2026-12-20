@@ -1,9 +1,7 @@
-use super::super::{
-    AdmissionError, NativeStop, VerifiedRelease, activation, bind_module, runtime, wire,
-};
+use super::super::{AdmissionError, NativeStop, VerifiedRelease, activation, bind_module, wire};
 use super::{DevProvider, StartupPlan, Supply, verify_config_digest};
 use crate::code_admission::{BodySource, DevFrames, ExportClosure, limits};
-use hirsel_core_ids::{CompilerIdentity, ContentHash};
+use hirsel_core_ids::ContentHash;
 use hirsel_core_ir::{Arg, Callee, FuncId, Identity, Inst, Module, Param, PlaceTy};
 use std::sync::Arc;
 
@@ -364,101 +362,4 @@ fn checked_supply(
         return Err(invalid("missing dev supply"));
     };
     Supply::checked(module, *row, plan).ok_or_else(|| invalid("unsupported dev supply layout"))
-}
-
-impl Startup {
-    /// Recover the proof from the exact recipe already admitted by the dev supervisor.
-    /// The caller must install that recipe's module and verify its assembly digest.
-    pub fn read_packed(
-        code: &hirsel_code_admission::code_store::CodeStore,
-        listed: wire::ObjectRef,
-        decoded_bytes: u64,
-        compiler: CompilerIdentity,
-        plan: &hirsel_core_net::LaunchPlan,
-        expected: hirsel_mod::DevBinding,
-    ) -> Result<Self, String> {
-        runtime::PackedLaunchProof::read(code, listed, decoded_bytes, compiler)?
-            .into_startup(plan, expected)
-    }
-
-    pub(in super::super) fn from_packed(
-        recipe: &wire::Recipe,
-        root: &runtime::StoredMember,
-        decoded_bytes: u64,
-        expected: hirsel_mod::DevBinding,
-        load: impl Fn(ContentHash, &Identity) -> Result<runtime::StoredMember, String>,
-    ) -> Result<Self, String> {
-        let main = recipe.serve().ok_or("missing Serve root")?;
-        let wire::Role::Serve(wire::Serve::Place(place)) = &main.role else {
-            return Err("missing Place activation".into());
-        };
-        let toolchain = |p: &_| recipe.toolchain.binary_search(p).is_ok();
-        let budget = limits::listed_budget(decoded_bytes);
-        let debit = budget.debit();
-        let [_, _, config, _] =
-            crate::placement::from_root(&root.body.module, FuncId(0), toolchain, &debit)
-                .map_err(|e| e.to_string())?
-                .ok_or("missing startup descriptor")?;
-        let configure = root
-            .body
-            .identity(config.source, &debit)
-            .map_err(|e| e.to_string())?;
-        let literal = load(root.address(config.source)?, &configure)?;
-        let (plan, digest) =
-            frozen_plan(&literal.body.module, Some(expected.config)).map_err(|e| e.to_string())?;
-        if matches!(plan, StartupPlan::NoService) {
-            return Err("NoService cannot supply a serving root".into());
-        }
-        let active = load(place.activation.address, &place.activation.identity)?;
-        let module = &active.body.module;
-        let function = &module.functions[0];
-        let table = module.signatures[function.signature.index()]
-            .dest
-            .ok_or("missing activation table")?;
-        let mut refs = function
-            .body
-            .as_ref()
-            .ok_or("missing activation body")?
-            .insts
-            .iter()
-            .filter_map(|inst| {
-                let Inst::FunctionRef { function, .. } = *inst else {
-                    return None;
-                };
-                let path = &module.instances[module.functions[function.index()].instance.index()]
-                    .definition
-                    .0;
-                (path.package.is_toolchain_runner(toolchain(&path.package))
-                    && path.modules == ["runner"]
-                    && path
-                        .name
-                        .split_once("$pack_export")
-                        .is_some_and(|(source, _)| source == "bound_dev_handoff"))
-                .then_some(function)
-            });
-        let adapter = refs.next().ok_or("missing bound development constructor")?;
-        if refs.next().is_some() {
-            return Err("ambiguous development constructor".into());
-        }
-        let identity = active
-            .body
-            .identity(adapter, &debit)
-            .map_err(|e| e.to_string())?;
-        let constructor = load(active.address(adapter)?, &identity)?;
-        let module = &constructor.body.module;
-        let mut found = None;
-        activation::collect_dev_constructor(module, toolchain, &mut found)
-            .map_err(|e| e.to_string())?;
-        let dev = found.ok_or("missing development constructor")?;
-        let binding = dev.into_binding(digest);
-        if binding != expected || dev.table != active.body.module.closure(table).hash {
-            return Err("image and admitted development constructor differ".into());
-        }
-        let supply = checked_supply(module, dev, &plan).map_err(|e| e.to_string())?;
-        Ok(Self {
-            binding,
-            plan,
-            supply,
-        })
-    }
 }

@@ -55,7 +55,7 @@ pub(super) fn rebind(
         explicit_runtime,
         true,
     )?;
-    options.link = toolchain::link(cc, installed, target)?;
+    options.link = toolchain::link(cc, installed.map(|i| &**i), target)?;
     options.registered_runtime_digest = match installed {
         Some(installed) if !explicit_runtime && !sim_runtime_override => {
             installed.registered_runtime_digest(target, flavour)?

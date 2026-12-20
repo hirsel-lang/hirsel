@@ -18,7 +18,7 @@ pub(super) fn summary(
     crate::launcher::sealed::Entry::check_recipe(&recipe.launch.grants)
         .map_err(|why| Failure::Denied(why.to_string()))?;
     let mut summary = Summary {
-        bindings: rel.entry_bindings().map_err(Failure::Invalid)?,
+        bindings: rel.bindings.clone(),
         root_limit: recipe.launch.root_limit,
         target: recipe.launch.target.clone(),
         n_place: recipe.launch.n_place,

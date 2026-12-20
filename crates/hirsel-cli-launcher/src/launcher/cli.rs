@@ -477,7 +477,7 @@ pub(super) fn open_admission(
 ) -> io::Result<Admission> {
     let staging = envelope.object_bytes;
     let mut opened = Admission::open(compiler, state, records, envelope, staging, policy)?;
-    if let Some(installation) = hirsel_core_driver::installation::Installed::discover(
+    if let Some(installation) = hirsel_code_admission::installation::Installed::discover(
         &hirsel_host_tools::compiler_executable()?,
     )? {
         opened.writer = Some(crate::packed_writer::Writer::start(
@@ -868,7 +868,7 @@ mod tests {
         else {
             panic!("expected launcher invocation");
         };
-        let message = run(hirsel_compiler_id::IDENTITY, request)
+        let message = run(crate::fixtures::identity_for_test(), request)
             .unwrap_err()
             .to_string();
         assert!(
@@ -910,7 +910,7 @@ mod tests {
             panic!("expected launcher invocation");
         };
 
-        let error = run(hirsel_compiler_id::IDENTITY, request).unwrap_err();
+        let error = run(crate::fixtures::identity_for_test(), request).unwrap_err();
         let message = error.to_string();
         let expected_kek = state.join("sealed").join("values").join("edge.1");
         assert!(

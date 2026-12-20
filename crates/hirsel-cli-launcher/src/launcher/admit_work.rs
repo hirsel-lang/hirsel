@@ -61,15 +61,18 @@ pub(super) fn work(
                 }
             })
         });
-        let mut admitted = ad.store.admit_for_runtime(
+        let mut admitted = super::super::runtime_release::receive(
+            &ad.store,
             &mut connection,
             &ad.limits,
             deadline,
-            &NativeSemantics,
-            approvals.recording,
-            Some(&foreign),
-            Some((&exec, policy_dir(&directory))),
-            attested,
+            ad.identity,
+            hirsel_code_admission::receive::HostPolicy {
+                recording: approvals.recording,
+                approved_foreign: Some(&foreign),
+                approved_exec: Some((&exec, policy_dir(&directory))),
+                attested,
+            },
             restored.and_then(Release::retained_link),
             &ad.passes,
         );
@@ -114,19 +117,18 @@ pub(super) fn work(
         let recipe = admitted.release().recipe();
         let root = admitted.release().root();
         use hirsel_code_admission::serving_executor::ServingExecutor;
-        let options = NativeOptions::development(
-            ad.identity,
-            recipe.launch.target.clone(),
-            PathBuf::new(),
-            hirsel_core_driver::native::Link::Driver(PathBuf::new()),
-            PathBuf::new(),
-            PathBuf::new(),
-        );
-        let (plan, executor) = match admitted.release().serving_plan(&options) {
-            Ok(pair) => pair,
-            Err(why) => return fail(Failure::Invalid(crate::toolchain::diagnostic(&why))),
+        let Some(approved) = &admitted.release().approved else {
+            return fail(Failure::Invalid("missing serving approval".into()));
         };
-        if let Err(why) = ad.protected.check_plan(&plan, &directory.1) {
+        let plan = &approved.admitted.plan;
+        let executor = hirsel_code_admission::serving_executor::serving_executor(
+            admitted.release().serves_place(),
+            plan,
+        );
+        if matches!(executor, ServingExecutor::Packed) != admitted.release().is_packed() {
+            return fail(Failure::Invalid("inconsistent serving executor".into()));
+        }
+        if let Err(why) = ad.protected.check_plan(plan, &directory.1) {
             return fail(Failure::Denied(why.to_string()));
         }
         let executor = match assemble::approved_executor(approvals, executor) {
@@ -160,15 +162,10 @@ pub(super) fn work(
             return fail(why);
         }
         let mut display = deploy_foreign_lines(recipe, root);
-        for audit in admitted.release().foreign_audits() {
-            match serde_json::to_string(audit) {
-                Ok(row) => {
-                    display.push_str("FFI-3 ");
-                    display.push_str(&row);
-                    display.push('\n');
-                }
-                Err(error) => return fail(Failure::Invalid(error.to_string())),
-            }
+        for audit in &approved.audits {
+            display.push_str("FFI-3 ");
+            display.push_str(audit);
+            display.push('\n');
         }
         display.push_str(&admitted.exec_lines);
         if Instant::now() >= deadline {

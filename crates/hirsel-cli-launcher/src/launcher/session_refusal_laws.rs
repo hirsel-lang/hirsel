@@ -2,10 +2,9 @@ use super::super::*;
 use super::hex;
 use hirsel_code_admission::AdmissionError;
 use hirsel_code_admission::AdmissionLimits;
-use hirsel_code_admission::NativeSemantics;
 use hirsel_code_admission::exchange::ControlConnection;
 use hirsel_code_admission::limits::control_limits;
-use hirsel_core_driver::code_admission::AdmissionStore;
+use hirsel_code_admission::receive::AdmissionStore;
 use hirsel_core_ids::{CompilerIdentity, ContentHash, DefPath};
 use hirsel_core_ir::{
     Identity,
@@ -67,15 +66,18 @@ fn pre_a1_runner_child_is_refused_before_serving() {
         ..control_limits()
     };
     let mut control = ControlConnection::local(receiver);
-    let refused = store
-        .admit(
-            CompilerIdentity::new(ContentHash([0xbb; 32])),
-            &mut control,
-            &limits,
-            &NativeSemantics,
-        )
-        .err()
-        .expect("a recipe naming another toolchain's prepared record must be refused");
+    let refused = crate::launcher::runtime_release::receive(
+        &store,
+        &mut control,
+        &limits,
+        std::time::Instant::now() + limits.timeout.unwrap(),
+        CompilerIdentity::new(ContentHash([0xbb; 32])),
+        hirsel_code_admission::receive::HostPolicy::NONE,
+        None,
+        &Default::default(),
+    )
+    .err()
+    .expect("a recipe naming another toolchain's prepared record must be refused");
     assert!(
         matches!(refused, AdmissionError::Binding("prepared library digest")),
         "unexpected admission error: {refused:?}"

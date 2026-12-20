@@ -403,7 +403,7 @@ b0:
         panic!("expected Executable reply, got {ded_reply:?}");
     };
     assert_eq!(
-        dedicated_cache_key(&ded_req.options),
+        dedicated_cache_key(&ded_req.options).unwrap(),
         (
             executable.key.toolchain_fingerprint.into(),
             executable.key.link_closure.into(),

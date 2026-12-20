@@ -54,11 +54,7 @@ pub(super) fn starter() -> (Policy, Startup, LaunchPlan) {
         hub: None,
         call: None,
     }));
-    let module = hirsel_core_ir::text::parse(r#"core v1
-type t0 = own "ServeInputs" send { web: cap, clock: cap, errors: cap }
-type t1 = own "Option[ServeInputs]" send | None { } | Some { 0: t0 }
-type t2 = own "DevSupply[ServeInputs]" send { handle: u64, arm: u64, bytes_max: u64, steps: u64, inputs: t1 }
-"#).unwrap();
+
     let binding = hirsel_mod::DevBinding {
         config: ContentHash([1; 32]),
         constructor: ContentHash([2; 32]),
@@ -68,7 +64,11 @@ type t2 = own "DevSupply[ServeInputs]" send { handle: u64, arm: u64, bytes_max: 
     };
     let startup = Startup {
         binding,
-        supply: Supply::checked(&module, hirsel_core_ir::TypeId(2), &plan).unwrap(),
+        supply: Supply::fixture(
+            [GrantKind::Dir, GrantKind::Clock, GrantKind::Stderr]
+                .map(SupplyInput::Grant)
+                .into(),
+        ),
         plan,
     };
     let policy = Policy {
@@ -323,17 +323,10 @@ pub(super) fn unit_wire() -> Startup {
         yes,
         no,
     };
-    let module = hirsel_core_ir::text::parse(
-        r#"core v1
-type t0 = own "()" send { }
-type t1 = own "Option[()]" send | None { } | Some { 0: t0 }
-type t2 = own "DevSupply[()]" send { handle: u64, arm: u64, bytes_max: u64, steps: u64, inputs: t1 }
-"#,
-    )
-    .unwrap();
+
     Startup {
         binding: starter.binding,
-        supply: Supply::checked(&module, hirsel_core_ir::TypeId(2), &plan).unwrap(),
+        supply: Supply::fixture(vec![]),
         plan,
     }
 }

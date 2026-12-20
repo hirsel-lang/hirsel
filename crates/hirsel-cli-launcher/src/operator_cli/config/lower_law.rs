@@ -51,7 +51,7 @@ fn lower(root: &Path, settings: &[&str]) -> Result<Declaration, String> {
     static STORE: OnceLock<tempfile::TempDir> = OnceLock::new();
     let store = STORE.get_or_init(|| tempfile::tempdir().unwrap());
     let (evaluator, mut plan) = open_release(
-        hirsel_compiler_id::IDENTITY,
+        crate::fixtures::identity_for_test(),
         store.path(),
         root,
         false,
@@ -78,9 +78,15 @@ fn release_checks_the_selected_store_before_standalone_fallback() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     let open = |packages| {
-        open_release(hirsel_compiler_id::IDENTITY, root, root, true, packages)
-            .err()
-            .expect("invalid store or standalone --package-store")
+        open_release(
+            crate::fixtures::identity_for_test(),
+            root,
+            root,
+            true,
+            packages,
+        )
+        .err()
+        .expect("invalid store or standalone --package-store")
     };
     assert_eq!(
         open(None).to_string(),
@@ -149,10 +155,15 @@ fn manifest_only_ceiling_uses_the_revalidated_bytes() {
         .replace(r#"[("main.hirsel", "main")]"#, "[]");
     fs::write(&path, &reviewed).unwrap();
     let store = tempfile::tempdir().unwrap();
-    let (evaluator, mut plan) =
-        open_release(hirsel_compiler_id::IDENTITY, store.path(), root, true, None)
-            .unwrap()
-            .unwrap();
+    let (evaluator, mut plan) = open_release(
+        crate::fixtures::identity_for_test(),
+        store.path(),
+        root,
+        true,
+        None,
+    )
+    .unwrap()
+    .unwrap();
     settle(&mut plan).unwrap();
     let capture = evaluator.revalidate(&plan).unwrap();
     let ceiling = |capture| {
@@ -243,21 +254,12 @@ fn classes_project(pinned: bool) -> tempfile::TempDir {
 }
 
 fn dev_lines(root: &Path) -> Result<Vec<crate::operator::ClassLine>, String> {
-    use hirsel_core_driver::app::{Command, Discovery, Evaluator, Selection, discover};
     crate::install_settings_validator();
-    let store = tempfile::tempdir().unwrap();
-    let Discovery::Composition(capture) = discover(root, Path::new(".")).unwrap() else {
-        panic!("no composition");
-    };
-    let mut evaluator = Evaluator::new(hirsel_compiler_id::IDENTITY, store.path()).unwrap();
-    let selection = Selection {
-        command: Command::Dev,
-        ..Default::default()
-    };
-    let plan = evaluator
-        .check(&capture, &selection)
-        .map_err(|d| d.to_string())?;
-    let capture = evaluator.revalidate(&plan).map_err(|d| d.to_string())?;
+    let (inputs, plan) =
+        super::open_release(crate::fixtures::identity_for_test(), root, root, true, None)
+            .map_err(|why| why.to_string())?
+            .ok_or("no composition")?;
+    let capture = inputs.revalidate(&plan).map_err(|why| why.to_string())?;
     super::dev_class_lines(&plan, &capture, "hub", &Default::default()).map_err(|e| e.to_string())
 }
 
@@ -336,7 +338,7 @@ fn dev_class_lines_are_the_release_lines() {
     );
     let store = tempfile::tempdir().unwrap();
     let (_, review) = open_release(
-        hirsel_compiler_id::IDENTITY,
+        crate::fixtures::identity_for_test(),
         store.path(),
         p.path(),
         true,

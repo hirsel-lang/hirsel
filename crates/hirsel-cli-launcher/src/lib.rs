@@ -6,6 +6,8 @@ extern crate hirsel_cli_output;
 
 mod checked_file;
 mod child_env;
+#[cfg(test)]
+mod fixtures;
 mod packed_writer;
 pub use child_env::compiler_command;
 #[doc(hidden)]
@@ -17,6 +19,7 @@ pub mod driver_release;
 pub mod fd_message;
 pub mod host;
 pub mod incident;
+mod launch_config;
 pub mod launch_settings;
 pub mod launcher;
 pub mod native_kit;

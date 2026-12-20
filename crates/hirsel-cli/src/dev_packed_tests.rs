@@ -165,7 +165,6 @@ fn admit_under(code: &std::path::Path, bytes: &[u8], inputs: &DriverInputs) -> S
         CompilerIdentity::new(ContentHash::default()),
         code.to_owned(),
         root.hash,
-        None,
         inputs,
     )
     .serving()
@@ -271,7 +270,6 @@ fn a_driver_release_is_admitted_only_under_its_provider_record_and_approval() {
         CompilerIdentity::new(ContentHash::default()),
         code.to_owned(),
         root.hash,
-        None,
     );
     assert!(place.is_err_and(|why| why.contains("operator's approval")));
 }

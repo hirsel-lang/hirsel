@@ -725,25 +725,18 @@ fn publication_waits_for_matching_live_but_owner_release_waits_for_retired() {
 #[test]
 fn checked_open_binds_the_exact_child_and_image_and_settles_on_the_guest_clock() {
     use super::super::dev_control::{AckFrame, COMMAND_BYTES, CommandFrame, ControlChannel};
+    use super::super::packed_place::projection::{Startup, Supply};
     use hirsel_code_admission::dev_config::{MintFact, StartupPlan};
-    use hirsel_core_driver::native::recipe_build::dev_config::{Startup, Supply};
     use std::io::{Read, Write};
     use std::os::unix::net::UnixStream;
-    let module = hirsel_core_ir::text::parse(
-        r#"core v1
-type t0 = own "()" send { }
-type t1 = own "Option[()]" send | None { } | Some { 0: t0 }
-type t2 = own "DevSupply[()]" send { handle: u64, arm: u64, bytes_max: u64, steps: u64, inputs: t1 }
-"#,
-    )
-    .unwrap();
+
     let mut bytes = vec![0; 64];
     bytes[0] = 1;
     bytes[4..12].copy_from_slice(&4096u64.to_le_bytes());
     bytes[12] = 4;
     let startup_plan = StartupPlan::decode(&bytes).unwrap();
     let mut startup = Startup {
-        supply: Supply::checked(&module, hirsel_core_ir::TypeId(2), &startup_plan).unwrap(),
+        supply: Supply::fixture(vec![]),
         plan: startup_plan,
         binding: hirsel_mod::DevBinding {
             config: A,

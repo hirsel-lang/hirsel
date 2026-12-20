@@ -145,7 +145,9 @@ pub(crate) fn assemble_dedicated_from_admitted(
 
 /// Deterministic `(toolchain_fingerprint, link_closure)` cache key for `options`,
 /// matching `compiler/hirsel-packed-place/assemble_dedicated_key.hirsel`.
-pub(crate) fn dedicated_cache_key(options: &DedicatedOptions) -> (ContentHash, ContentHash) {
+pub(crate) fn dedicated_cache_key(
+    options: &DedicatedOptions,
+) -> Result<(ContentHash, ContentHash), String> {
     fn put_bool(out: &mut Vec<u8>, v: bool) {
         out.push(u8::from(v));
     }
@@ -302,14 +304,10 @@ pub(crate) fn dedicated_cache_key(options: &DedicatedOptions) -> (ContentHash, C
     put_opt_bytes(&mut fp_buf, options.logical_charge_report.as_deref());
     let fingerprint = ContentHash::of_parts("hirsel.assembly-environment.v5", [&fp_buf[..]]);
 
-    let link_closure = ContentHash::of_parts(
-        "hirsel.foreign-link-closure.v1",
-        [
-            options.toolchain.link_identity.0.as_slice(),
-            options.toolchain.linked_runtime_digest.0.as_slice(),
-        ],
-    );
-    (fingerprint, link_closure)
+    Ok((
+        fingerprint,
+        crate::toolchain::link_closure(&options.toolchain)?,
+    ))
 }
 
 /// Verify an `AssembledExecutable` returned by `hirsel-packed-place assemble-dedicated`, write
@@ -354,7 +352,7 @@ pub(crate) fn link_assembled_object(
     recipe_len: u64,
     decoded_bytes: u64,
     executable: &AssembledExecutable,
-    link_recipe: &hirsel_core_driver::native::LinkRecipe,
+    link_recipe: &crate::toolchain::LinkRecipe,
     runtime: &Path,
 ) -> Result<(PathBuf, AssemblyRecord), NativeStop> {
     let mut hasher = Sha256Writer::default();
@@ -368,15 +366,7 @@ pub(crate) fn link_assembled_object(
     let object_path = staging_dir.join("dedicated.o");
     std::fs::write(&object_path, &executable.image)?;
     let exe_path = staging_dir.join("image");
-    hirsel_core_driver::native::direct_link(
-        link_recipe,
-        &[object_path, runtime.to_path_buf()],
-        None,
-        &exe_path,
-        false,
-        false,
-        false,
-    )?;
+    link_recipe.link(&object_path, runtime, &exe_path)?;
     let mut exe_file = std::fs::File::open(&exe_path)?;
     let mut exe_hasher = Sha256Writer::default();
     io::copy(&mut exe_file, &mut exe_hasher)?;

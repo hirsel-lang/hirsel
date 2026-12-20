@@ -16,22 +16,13 @@ use class_install::serving_recipe_from_root;
 pub(super) use class_install::{Helpers, PreflightMemo};
 #[path = "place_image/runtime.rs"]
 mod runtime;
-use runtime::launch_plan;
-pub use runtime::{
-    PackedLaunchProof, read_packed_launch, read_serve_bindings, read_serve_services,
-};
-#[path = "place_image/describe.rs"]
-mod describe;
 pub use hirsel_code_admission::serving_executor::ServingExecutor;
 use hirsel_code_admission::serving_executor::serving_executor;
-#[path = "place_image/dev_config.rs"]
-pub mod dev_config;
-pub use describe::{
-    DescribeProduct, DescribeReader, DescribeReads, DescribeView, StreamReader,
-    evaluate_packed_describe,
-};
+use runtime::launch_plan;
 #[path = "place_image/build_identity.rs"]
 mod build_identity;
+#[path = "place_image/dev_config.rs"]
+pub mod dev_config;
 #[path = "place_image/roots.rs"]
 mod roots;
 use roots::read_roots;

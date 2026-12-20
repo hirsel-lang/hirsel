@@ -1,4 +1,5 @@
 use super::*;
+use crate::fixtures::{Fixture, limits};
 use crate::launcher::{
     Admission, admit,
     admitting::Admissions,
@@ -8,7 +9,6 @@ use crate::launcher::{
 };
 use hirsel_code_admission::ObjectKind;
 use hirsel_code_admission::code_store::CodeStore;
-use hirsel_core_driver::test_fixtures::admission::{Fixture, limits};
 use std::sync::Arc;
 
 fn await_events(
@@ -36,7 +36,7 @@ fn approved_publication_uses_the_held_closure() {
     let records = Arc::new(Records::open(&objects).unwrap());
     let poll = Readiness::new().unwrap();
     let ad = Admission::open(
-        hirsel_compiler_id::IDENTITY,
+        crate::fixtures::identity_for_test(),
         dir.path(),
         records,
         limits(),

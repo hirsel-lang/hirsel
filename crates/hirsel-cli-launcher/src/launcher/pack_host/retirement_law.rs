@@ -206,15 +206,9 @@ fn release(work: &Path, name: &str) -> Release {
             .len(),
     };
     let decoded_limit = hirsel_code_admission::limits::control_limits().decoded_bytes as u64;
-    let (release, plan) = admit_packed(
-        hirsel_compiler_id::IDENTITY,
-        &code,
-        root,
-        decoded_limit,
-        None,
-    )
-    .unwrap();
-    let recipe = release.serving_recipe().unwrap().unwrap();
+    let release = admit_packed(&code, root, decoded_limit).unwrap();
+    let plan = release.plan;
+    let recipe = release.serving.unwrap();
     let bytes = fs::read(&module).unwrap();
     let image = hirsel_mod::Module::parse(&bytes).unwrap();
     Release {
@@ -372,7 +366,7 @@ fn switch(work: &Path) {
     HostPool::scope(2, POOL_BYTES, move |pool| {
         let installer = start_installer(limit).unwrap();
         let mut host = Host {
-            compiler: hirsel_compiler_id::IDENTITY,
+            compiler: crate::fixtures::identity_for_test(),
             pool,
             workspace: super::WorkspacePool::new(super::WorkspaceSettings::DEFAULT),
             installer,

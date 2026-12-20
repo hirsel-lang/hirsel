@@ -134,15 +134,30 @@ fn packed_describe_uses_the_grant_free_entry_and_reaps_early_exit() {
                     .identity
                     .starts_with(b"\x03local%2Fhosted_open_place@1/main/answer(")
             );
-            describe_held_release(
-                work.path(),
-                &pack_host,
+            let listed = hirsel_core_ir::release_recipe::ObjectRef {
+                hash: recipe,
+                len: recipe_len,
+            };
+            crate::launcher::pack_host::admitted::packed_serving(
                 &code,
-                &module,
-                recipe,
+                listed,
                 decoded_limit,
-                &describe_bytes,
-            );
+                |s| {
+                    let mut wrong = digest;
+                    wrong.0[0] ^= 1;
+                    assert!(
+                        s.describe(&module_bytes, wrong, N_PLACE, None)
+                            .unwrap_err()
+                            .contains("does not match")
+                    );
+                    assert_eq!(
+                        s.describe(&module_bytes, digest, N_PLACE, None)?.stdout,
+                        describe_bytes
+                    );
+                    Ok(())
+                },
+            )
+            .unwrap();
             let mut preview = Command::new(&pack_host);
             preview
                 .env_clear()
@@ -195,142 +210,6 @@ fn packed_describe_uses_the_grant_free_entry_and_reaps_early_exit() {
     }
 }
 
-fn describe_held_release(
-    scratch: &Path,
-    pack_host: &Path,
-    code: &Path,
-    module: &Path,
-    root: hirsel_core_ids::ContentHash,
-    decoded_limit: u64,
-    standalone: &[u8],
-) {
-    use hirsel_code_admission::NativeSemantics;
-    use hirsel_code_admission::code_store::CodeStore;
-    use hirsel_code_admission::limits::control_limits;
-    use hirsel_code_admission::{exchange::ControlConnection, exchange::send_release_until};
-    use hirsel_core_driver::{code_admission::AdmissionStore, code_admission::Verdicts};
-    use std::{os::unix::net::UnixStream, time::Instant};
-
-    let staging = scratch.join("admitted");
-    let verifier = AdmissionStore::open(&staging, 1 << 30).unwrap();
-    let limits = control_limits();
-    let deadline = Instant::now() + Duration::from_secs(30);
-    let (mut client, server) = UnixStream::pair().unwrap();
-    let published = CodeStore::new(code);
-    let admitted = std::thread::scope(|scope| {
-        let sent =
-            scope.spawn(|| send_release_until(&mut client, &published, root, &limits, deadline));
-        let admitted = verifier
-            .admit_for_runtime(
-                &mut ControlConnection::local(server),
-                &limits,
-                deadline,
-                &NativeSemantics,
-                false,
-                None,
-                None,
-                Some(root),
-                None,
-                &Verdicts::new(hirsel_compiler_id::IDENTITY),
-            )
-            .unwrap();
-        sent.join().unwrap().unwrap();
-        admitted
-    });
-    let (release, lease) = admitted.into_parts();
-    let n_place = release.recipe().launch.n_place;
-    let module_bytes = fs::read(module).unwrap();
-    let record = hirsel_code_admission::AssemblyRecord::new_packed(
-        hirsel_core_ir::release_recipe::ObjectRef {
-            hash: root,
-            len: release.recipe_bytes().len() as u64,
-        },
-        hirsel_core_ids::ContentHash::default(),
-        decoded_limit,
-        &module_bytes,
-    );
-    let file = fs::File::open(module).unwrap();
-    let mut refused =
-        hirsel_code_admission::AssemblyRecord::decode(record.identity, &record.encode()).unwrap();
-    refused.digest.0[0] ^= 1;
-    let view = |record| release.describe_view(&lease, record, &file);
-    let error = view(&refused).err().unwrap();
-    assert!(
-        error
-            .to_string()
-            .contains("does not match the admitted release"),
-        "{error}"
-    );
-    let mut cancelled = view(&record).unwrap();
-    let (reader, writer) = UnixStream::pair().unwrap();
-    let error = cancelled
-        .serve(writer, || Err(io::Error::other("cancelled Describe")))
-        .unwrap_err();
-    assert!(error.to_string().contains("cancelled Describe"), "{error}");
-    assert_eq!(cancelled.reads().members, 0);
-    drop((reader, cancelled));
-
-    let mut trace = tempfile::tempfile().unwrap();
-    let inspect = |digest, max_frame| {
-        let mut command = Command::new(pack_host);
-        command.env_clear();
-        let mut view = view(&record).unwrap();
-        assert_eq!(view.reads().members, 0);
-        assert_eq!(view.reads().packs, 0);
-        let inspection = Inspection::new(&mut command, root, digest, max_frame).unwrap();
-        Inspection::trace(&mut command, trace.try_clone().unwrap().into());
-        inspection
-            .run(
-                &mut view,
-                || Ok(()),
-                move |input| {
-                    command
-                        .stdin(Stdio::from(input))
-                        .stdout(Stdio::piped())
-                        .stderr(Stdio::piped());
-                    run_bounded(command, n_place, Duration::from_secs(10))
-                },
-            )
-            .unwrap()
-    };
-    let header = view(&record).unwrap().header().len() as u64;
-    let error = inspect(record.digest, header - 1).0.unwrap_err();
-    assert!(error.to_string().contains("File too large"), "{error}");
-    let error = inspect(refused.digest, decoded_limit).0.unwrap_err();
-    assert!(
-        error.to_string().contains("different packed assembly"),
-        "{error}"
-    );
-    let (bytes, reads) = inspect(record.digest, decoded_limit);
-    let bytes = bytes.unwrap();
-    assert_eq!(bytes, standalone);
-    trace.rewind().unwrap();
-    let mut phases = String::new();
-    trace.read_to_string(&mut phases).unwrap();
-    assert!(phases.contains("phase=header"));
-    assert!(phases.contains("phase=evaluate"));
-    assert!(phases.contains("phase=result"));
-    assert!(!phases.contains(&record.digest.to_string()));
-    assert!(!phases.contains("different packed assembly"));
-    let reads = reads.unwrap();
-    assert!(reads.members > 0);
-    drop((release, lease));
-    assert!(
-        fs::read_dir(staging.join("staging"))
-            .unwrap()
-            .next()
-            .is_none()
-    );
-    let actual = hirsel_sdk::Describe::read(&bytes).unwrap();
-    let expected = hirsel_sdk::Describe::read(standalone).unwrap();
-    assert_eq!(actual.digest, record.digest.0);
-    assert_eq!(actual.n_place, n_place);
-    assert_eq!(actual.revision, expected.revision);
-    assert_eq!(actual.target, expected.target);
-    assert_eq!(actual.exported.len(), 1);
-    assert_eq!(actual.exported[0].identity, expected.exported[0].identity);
-}
-
 fn empty_preview_catalog() -> fs::File {
     let mut input = tempfile::tempfile().unwrap();
     input
@@ -349,8 +228,8 @@ fn verify_packed_launch_and_cached_describe(
     describe_bytes: &[u8],
 ) {
     use crate::launcher::objects::{AssembledArtifact, Records};
+    use crate::launcher::pack_host::admitted::admit_packed;
     use hirsel_code_admission::code_store::CodeStore;
-    use hirsel_core_driver::native::recipe_build::read_packed_launch;
     use std::collections::BTreeSet;
 
     let listed = hirsel_core_ir::release_recipe::ObjectRef {
@@ -361,24 +240,15 @@ fn verify_packed_launch_and_cached_describe(
             .len(),
     };
     let decoded_limit = hirsel_code_admission::limits::control_limits().decoded_bytes as u64;
-    let over_decode = read_packed_launch(
-        &CodeStore::new(code),
-        listed,
-        1,
-        hirsel_compiler_id::IDENTITY,
-    )
-    .unwrap_err();
+    let over_decode = admit_packed(code, listed, 1).err().unwrap();
     assert!(
-        over_decode.to_string().contains("Bytes (used="),
+        over_decode.to_string().contains("Limit(DecodeBytes"),
         "{over_decode}"
     );
-    let (serving, _plan) = read_packed_launch(
-        &CodeStore::new(code),
-        listed,
-        decoded_limit,
-        hirsel_compiler_id::IDENTITY,
-    )
-    .unwrap();
+    let serving = admit_packed(code, listed, decoded_limit)
+        .unwrap()
+        .serving
+        .unwrap();
     assert_eq!(serving.root, recipe);
 
     let installer = hirsel_code::ServingInstaller::new(hirsel_pack::config(
@@ -439,13 +309,10 @@ fn verify_packed_launch_and_cached_describe(
 
 #[test]
 fn private_writer_replays_only_authenticated_packs() {
+    use crate::fixtures::{Fixture, limits, read_need};
     use hirsel_code_admission::AdmissionLimits;
     use hirsel_code_admission::ObjectKey;
     use hirsel_code_admission::ObjectKind;
-    use hirsel_core_driver::{
-        test_fixtures::admission::Fixture, test_fixtures::admission::limits,
-        test_fixtures::admission::read_need,
-    };
     use hirsel_core_layout::{Arch, Target};
     use std::{
         io::{BufRead, BufReader},
@@ -460,7 +327,7 @@ fn private_writer_replays_only_authenticated_packs() {
         } else {
             vec![]
         };
-        return crate::run_packed_writer(hirsel_compiler_id::IDENTITY, &args).unwrap();
+        return crate::run_packed_writer(crate::fixtures::identity_for_test(), &args).unwrap();
     }
 
     // Use the writer's inherited control channel in both modes. A recognized

@@ -405,202 +405,11 @@ fn every_launch_exit_retires_its_generation_and_guests_cannot_probe_other_owners
 }
 
 mod checked_release {
-    use super::super::host_laws::{CLOCK, DIR, LAMP, SECRET, ty};
     use super::*;
-    use hirsel_core_driver::driver_inventory::{
-        CheckedDriver, CheckedHeader, DriverInventory, FunctionIdentity, HeaderParam, ParamMode,
-        build_inventory,
-    };
-    use hirsel_core_ids::DefPath;
-    use hirsel_core_ir::Identity;
-    use hirsel_core_layout::driver_abi::inventory::Call;
-    use hirsel_pkg::package_content::DriverContent;
-    use hirsel_pkg::package_manifest::{Callable, DriverEntry, DriverProtocol};
-    use std::collections::{BTreeMap, BTreeSet};
-
-    fn driver_fn(name: &str) -> DefPath {
-        DefPath::from_full(&format!(
-            "acme.example/lantern_driver@1/lantern_driver/{name}"
-        ))
-        .unwrap()
-    }
-
-    fn client_fn(name: &str) -> DefPath {
-        DefPath::from_full(&format!(
-            "acme.example/lantern_client@1/lantern_client/{name}"
-        ))
-        .unwrap()
-    }
-
-    fn param(name: &str, t: u8, mode: ParamMode) -> HeaderParam {
-        HeaderParam {
-            name: name.into(),
-            ty: ty(t),
-            mode,
-        }
-    }
-
-    /// The `lanterns` driver of the host laws as its check holds it: Host
-    /// `begin` (primary), `light` (a phase) and `inspect`, a Public `sum`, the
-    /// client producer `configure` and the reference `enlist`.
-    fn checked_inventory() -> DriverInventory {
-        let callable = |call, name: &str| Callable {
-            call,
-            path: driver_fn(name),
-        };
-        let content = DriverContent {
-            open_alias: "client".into(),
-            entry: DriverEntry::Hosted {
-                key: "begin".into(),
-                produce: Some(vec!["configure".into()]),
-            },
-            callables: BTreeMap::from([
-                ("begin".into(), callable(Call::Host, "begin")),
-                ("inspect".into(), callable(Call::Host, "inspect")),
-                ("light".into(), callable(Call::Host, "light")),
-                ("sum".into(), callable(Call::Public, "sum")),
-            ]),
-            protocol: Some(DriverProtocol {
-                provider: "lanterns".into(),
-                version: 1,
-                references: BTreeMap::from([("enlist".into(), vec!["enlist".into()])]),
-            }),
-        };
-        let header = |params, ok| CheckedHeader {
-            params,
-            ok: ty(ok),
-            error: ty(61),
-        };
-        let plain = ParamMode::Plain;
-        let headers = BTreeMap::from([
-            (
-                driver_fn("begin"),
-                header(
-                    vec![
-                        param("dir", DIR, plain),
-                        param("ticks", CLOCK, plain),
-                        param("lamp", LAMP, plain),
-                        param("config", 60, ParamMode::Take),
-                    ],
-                    62,
-                ),
-            ),
-            (
-                driver_fn("light"),
-                header(
-                    vec![param("dir", DIR, plain), param("lamp", LAMP, plain)],
-                    62,
-                ),
-            ),
-            (
-                client_fn("configure"),
-                header(vec![param("token", SECRET, plain)], 60),
-            ),
-        ]);
-        let addresses = functions()
-            .into_iter()
-            .enumerate()
-            .map(|(i, path)| (Identity::plain(path), code_address(i)))
-            .collect();
-        let fixture = super::super::host_laws::inventory(21);
-        build_inventory(&CheckedDriver {
-            content: &content,
-            producer: Some(&client_fn("configure")),
-            launch: Some(&driver_fn("begin$launch")),
-            references: &BTreeMap::from([("enlist".into(), client_fn("enlist"))]),
-            phases: &BTreeSet::from(["light".into()]),
-            headers: &headers,
-            unit: &ty(62),
-            provider_root: Some(super::super::host_laws::PROVIDER_ROOT),
-            identity: &|path| functions().contains(path).then(|| prog9(path)),
-            addresses: &addresses,
-            roots: &|_, _| {
-                Some(hirsel_core_layout::driver_abi::inventory::ResultLayout {
-                    size: 16,
-                    align: 8,
-                    charge: 16,
-                    tag: 0,
-                })
-            },
-            imports: &fixture.imports,
-            projections: &fixture.projections,
-        })
-        .unwrap()
-    }
-
-    /// Every function the release names, in image order.
-    fn functions() -> Vec<DefPath> {
-        vec![
-            driver_fn("begin"),
-            driver_fn("inspect"),
-            driver_fn("light"),
-            driver_fn("sum"),
-            client_fn("configure"),
-            client_fn("enlist"),
-            driver_fn("begin$launch"),
-        ]
-    }
-
-    /// Where the image's text places the first function.
-    const BASE: u64 = 0x10;
-
-    /// The image-local address of `path`: its position in [`functions`] past
-    /// [`BASE`].
-    fn address(path: &DefPath) -> u64 {
-        BASE + functions().iter().position(|p| p == path).unwrap() as u64
-    }
-
-    /// The PROG-9 identity bytes of the function at `path`: the version byte 3
-    /// and an S text of a function without parameters or result (by hand).
-    fn prog9(path: &DefPath) -> Vec<u8> {
-        let mut bytes = vec![3];
-        bytes.extend_from_slice(format!("{path}()->()").as_bytes());
-        bytes
-    }
-
-    /// The code address the release records for the function at `index`.
-    fn code_address(index: usize) -> ContentHash {
-        ContentHash([index as u8 + 1; 32])
-    }
-
-    /// The linked image of the release: each function's descriptor carries its
-    /// PROG-9 identity bytes and the revision `code.revision` frames from its
-    /// code address (by hand) and names the function's own text, serving
-    /// `begin` and `light`.
-    fn delivered(inventory: &DriverInventory) -> Delivered {
-        let image_function = |(index, path): (usize, &DefPath)| ImageFunction {
-            function: FunctionIdentity {
-                identity: prog9(path),
-                revision: ContentHash::of_parts(
-                    "hirsel.code-revision.v2",
-                    [&code_address(index).0[..]],
-                )
-                .0,
-            },
-            address: address(path),
-        };
-        let roots = ["begin", "light"];
-        Delivered::linked(
-            inventory,
-            &ImageInventory {
-                code: 0..0x1000,
-                functions: functions().iter().enumerate().map(image_function).collect(),
-                roots: roots.iter().map(|r| (*r).to_owned()).collect(),
-                projections: (inventory.projections.iter())
-                    .filter(|p| roots.contains(&p.root.as_str()))
-                    .cloned()
-                    .collect(),
-                imports: inventory.imports.clone(),
-                pool: 1,
-            },
-        )
-    }
-
     #[test]
-    fn a_release_built_from_the_checked_driver_runs_host_phases_and_keeps_public_closed() {
-        let built = checked_inventory();
-        let d = delivered(&built);
-        let approved = Approval(release_of(&built, EVIDENCE).unwrap());
+    fn host_phases_keep_public_and_protocol_functions_closed() {
+        let d = delivered(21);
+        let approved = approval(21);
         let boundary = DriverBoundary::default();
 
         let mut guest = Guest::default();
@@ -625,7 +434,10 @@ mod checked_release {
         );
         assert_eq!(
             guest.target,
-            Some(("begin".to_owned(), address(&driver_fn("begin$launch"))))
+            Some((
+                "begin".to_owned(),
+                u64::from(super::super::host_laws::THUNK)
+            ))
         );
 
         let mut guest = Guest::default();

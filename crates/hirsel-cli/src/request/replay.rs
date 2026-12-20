@@ -107,7 +107,7 @@ pub(super) fn run(compiler: CompilerIdentity, request: Request<Opt>) -> Result<i
         explicit,
         true,
     )?;
-    let link = toolchain::link(cc, installed.as_ref(), host)?;
+    let link = toolchain::link(cc, installed.as_deref(), host)?;
     let mut options = NativeOptions::development(
         compiler,
         std::mem::take(&mut recipe_target),

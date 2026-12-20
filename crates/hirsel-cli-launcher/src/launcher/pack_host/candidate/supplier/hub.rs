@@ -181,11 +181,7 @@ fn hub_seed_requires_the_catalog_schema_and_cannot_supply_wire() {
         slots: vec![4],
     });
     fixed.validate().unwrap();
-    let module = hirsel_core_ir::text::parse(r#"core v1
-type t0 = own "Option[u64]" send | None { } | Some { 0: u64 }
-type t1 = own "DevSupply[u64]" send { handle: u64, arm: u64, bytes_max: u64, steps: u64, inputs: t0 }
-"#).unwrap();
-    startup.supply = Supply::checked(&module, hirsel_core_ir::TypeId(1), &startup.plan).unwrap();
+    startup.supply = Supply::fixture(vec![super::SupplyInput::Word]);
     let mut policy = unit_policy();
     assert!(policy.check(&startup, &launch, 4096).is_none());
     policy.profile = Profile::Hub(Some(Grants {

@@ -1,11 +1,13 @@
-//! A retained incident has the recipe's exact closure and the three pinned recording objects.
-use super::bundle::{bundle_key, read_members, verify_recipe_members};
-use super::{AdmissionError, AdmissionLimits, Limit, LimitContext, NativeSemantics, ObjectKind};
-use crate::{AssemblyRecord, ContentHash};
-use hirsel_core_ids::CompilerIdentity;
+use hirsel_code_admission::publication::{
+    bundle_key, check_bundle_inventory, decode_bundle_recipe, load_member, read_members,
+};
+use hirsel_code_admission::{
+    AdmissionError, AdmissionLimits, AssemblyRecord, Limit, LimitContext, NativeSemantics,
+    ObjectKind, prepared,
+};
+use hirsel_core_ids::{CompilerIdentity, ContentHash};
 use hirsel_pkg::publication_closure::Key;
 use hirsel_tape_format::{Index, ReadError, Stop, TapeKind};
-
 const INCIDENT: u8 = 7;
 const ASSEMBLY: u8 = 8;
 const IMAGE: u8 = 9;
@@ -61,7 +63,7 @@ fn recording(
     // Each positioned read can add at most one index row and its parent-walk bookkeeping.
     // The tape reader keeps one block buffer during the scan.
     let scratch = decoded.scratch();
-    super::charge_rows::<u8>(
+    hirsel_code_admission::charge_rows::<u8>(
         &scratch,
         tape.len().min(hirsel_tape_format::MAX_LEN)
             + hirsel_tape_format::BLOCK_HEAD
@@ -70,7 +72,7 @@ fn recording(
     let (index, header) = Index::open(|offset, out: &mut [u8]| {
         let bytes = tape.get(offset as usize..).unwrap_or_default();
         if !bytes.is_empty() {
-            super::charge_rows::<usize>(&scratch, 32)?;
+            hirsel_code_admission::charge_rows::<usize>(&scratch, 32)?;
         }
         let len = out.len().min(bytes.len());
         out[..len].copy_from_slice(&bytes[..len]);
@@ -111,7 +113,7 @@ pub fn check_record(
     if recorded_image != record.digest {
         return Err(AdmissionError::Binding("recording build differs"));
     }
-    super::check_hash(sha256(image), record.digest)
+    hirsel_code_admission::check_hash(sha256(image), record.digest)
 }
 
 pub struct VerifiedIncident<'a> {
@@ -126,7 +128,7 @@ pub fn verify<'a>(
     bundle: &'a [u8],
     limits: &AdmissionLimits,
 ) -> Result<VerifiedIncident<'a>, AdmissionError> {
-    let budget = super::budget(limits, None);
+    let budget = hirsel_code_admission::limits::budget(limits, None);
     let held = budget.debit();
     let root_key = key(INCIDENT, incident);
     let (root, mut entries) = read_members(
@@ -143,7 +145,7 @@ pub fn verify<'a>(
         .ok()
         .filter(|_| root.len() == 64)
         .ok_or(AdmissionError::Malformed("incident root length"))?;
-    super::check_hash(identity(root), incident)?;
+    hirsel_code_admission::check_hash(identity(root), incident)?;
     let assembly_key = key(ASSEMBLY, ContentHash(assembly_key));
     let tape_key = key(TAPE, ContentHash(tape_key));
     let mut take = |key: Key| {
@@ -173,23 +175,36 @@ pub fn verify<'a>(
         limits,
         [root.len(), assembly_bytes.len(), image.len(), tape.len()],
     )?;
-    super::check_hash(sha256(tape), ContentHash(tape_key.digest))?;
+    hirsel_code_admission::check_hash(sha256(tape), ContentHash(tape_key.digest))?;
     let (_, recorded_image) = recording(tape, &held)?;
     check_record(&assembly, recorded_image, image)?;
-    let verified = verify_recipe_members(
-        compiler,
+    let recipe = decode_bundle_recipe(assembly.recipe, recipe, &limits, &held)?;
+    let listing = check_bundle_inventory(assembly.recipe, &recipe, &entries, &limits, &held)?;
+    let libraries = prepared::resolve_publication(compiler, &recipe, &held)?;
+    prepared::check_used(&recipe, &libraries, &held)?;
+    hirsel_code_admission::verify_release(
         assembly.recipe,
-        recipe,
-        &entries,
-        &limits,
-        &NativeSemantics,
+        &recipe,
+        listing.keys().copied(),
         &held,
-        false,
+        &NativeSemantics,
+        hirsel_code_admission::VerifyCore::Admission,
+        (!libraries.is_empty()).then_some(prepared::PreparedEvidence(&libraries)),
+        |kind, obj, _| load_member(&entries, kind, obj),
+        |d, load| {
+            hirsel_code_admission::verify_archives(
+                assembly.recipe,
+                &recipe,
+                d,
+                crate::launcher::runtime_release::compile_contained,
+                load,
+            )
+        },
     )?;
-    if verified.recipe().launch.target != crate::host::HOST_TARGET.triple() {
+    if recipe.launch.target != hirsel_code::TARGET.triple() {
         return Err(AdmissionError::Unsupported("incident image target"));
     }
-    if let Some(reason) = hirsel_code_admission::foreign_recording_refusal(verified.recipe()) {
+    if let Some(reason) = hirsel_code_admission::foreign_recording_refusal(&recipe) {
         return Err(AdmissionError::RecordingForeign(reason));
     }
     Ok(VerifiedIncident {
@@ -203,7 +218,7 @@ pub fn recording_image(
     tape: &[u8],
     limits: &AdmissionLimits,
 ) -> Result<([u8; 16], ContentHash), AdmissionError> {
-    let budget = super::budget(limits, None);
+    let budget = hirsel_code_admission::limits::budget(limits, None);
     recording(tape, &budget.debit())
 }
 

@@ -1,4 +1,4 @@
-mod admitted;
+pub(crate) mod admitted;
 mod candidate;
 mod dev_control;
 pub mod front;
@@ -7,8 +7,8 @@ mod front_law;
 pub use admitted::dev_pack_service_refusal;
 mod describe;
 mod notices;
-pub(in crate::launcher) mod packed_place;
-pub use describe::{inspect_admitted_place, inspect_packed_place};
+pub(crate) mod packed_place;
+pub use describe::inspect_packed_place;
 use notices::Board;
 #[cfg(test)]
 use notices::NoticesStalled;
@@ -32,11 +32,8 @@ use super::session::{Child, Launch, Mode, Reader, Status, Wire, Writer, malforme
 use crate::fd_message::read_message;
 #[cfg(test)]
 use crate::fd_message::write_message;
-use hirsel_code_admission::NativeSemantics;
 use hirsel_code_admission::code_store::CodeStore;
 use hirsel_code_admission::limits::local_admission_limits;
-use hirsel_code_admission::serving_executor::ServingExecutor;
-use hirsel_core_driver::{code_admission::VerifiedRelease, code_admission::admit_local_serving};
 use hirsel_core_ids::ContentHash;
 use hirsel_core_ir::release_recipe::ObjectRef;
 use hirsel_core_net::LaunchPlan;
@@ -358,7 +355,7 @@ impl Host<'_> {
             if start.launch.recording.is_some() {
                 return Err("recording cannot open development control".into());
             }
-            Some(candidate::supplier::startup(source, &image, &plan)?)
+            Some(candidate::supplier::startup(source, &image)?)
         } else {
             drop(source);
             None
@@ -585,8 +582,7 @@ impl Host<'_> {
                 let deadline = began
                     .checked_add(std::time::Duration::from_millis(ms))
                     .ok_or(Unstaged::Busy)?;
-                let startup =
-                    candidate::supplier::startup(source, &image, &plan).map_err(failed)?;
+                let startup = candidate::supplier::startup(source, &image).map_err(failed)?;
                 if std::time::Instant::now() >= deadline {
                     return Err(Unstaged::Busy);
                 }

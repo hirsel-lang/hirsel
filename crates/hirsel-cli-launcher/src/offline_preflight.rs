@@ -3,10 +3,12 @@
 use super::{Flavour, NativeStop, packed_place, require_target_installation, template_pack7};
 use crate::packed_writer;
 use hirsel_code_admission::AdmissionLimits;
-use hirsel_code_admission::NativeSemantics;
 use hirsel_code_admission::code_store::CodeStore;
+use hirsel_code_admission::{
+    BodyVerdicts as Verdicts,
+    receive::{AdmissionStore, HostPolicy},
+};
 use hirsel_code_admission::{exchange::ControlConnection, exchange::send_release_until};
-use hirsel_core_driver::{code_admission::AdmissionStore, code_admission::Verdicts};
 use hirsel_core_ids::{CompilerIdentity, ContentHash};
 use hirsel_core_ir::release_recipe::{Backend, Launch};
 use hirsel_meter::trace;
@@ -31,7 +33,7 @@ impl OfflinePreflight {
         Self {
             identity,
             exact: Default::default(),
-            passes: Verdicts::private_session(identity),
+            passes: Verdicts::private_session(),
             verdicts: Default::default(),
         }
     }
@@ -103,15 +105,16 @@ impl OfflinePreflight {
         let admitted = std::thread::scope(|scope| {
             let sender =
                 scope.spawn(move || send_release_until(&mut client, store, root, limits, until));
-            let received = receiver.admit_for_runtime(
+            let received = crate::launcher::runtime_release::receive(
+                &receiver,
                 &mut ControlConnection::local(server),
                 &control,
                 until,
-                &NativeSemantics,
-                false,
-                None,
-                None,
-                Some(root),
+                self.identity,
+                HostPolicy {
+                    attested: Some(root),
+                    ..HostPolicy::NONE
+                },
                 None,
                 &self.passes,
             );
@@ -122,7 +125,7 @@ impl OfflinePreflight {
         if release.recipe().launch != *launch {
             return Ok(self.exact(store, root, launch, limits));
         }
-        if !packed_place::is_packed_serving_release(&release).map_err(NativeStop::Entry)? {
+        if !release.is_packed() {
             return Ok(Ok(false));
         }
         let toolchain = packed_place::packed_toolchain(self.identity, &launch.target, &installed)

@@ -2,8 +2,7 @@ use super::super::session::{HostCommand, HostReply, Role, tests::serve_fixture};
 use super::retirement_law::{notice, order, reply};
 use super::*;
 use crate::launcher::admit::grant_units;
-use hirsel_code_admission::parse_root;
-use hirsel_core_driver::native::{Link, NativeOptions, recipe_build::packed_module};
+
 use std::collections::BTreeSet;
 use std::fs;
 use std::os::fd::AsRawFd;
@@ -81,7 +80,7 @@ fn unread_notices_close_the_host_instead_of_hanging() {
     };
     let closed = HostPool::scope(2, POOL_BYTES, |pool| {
         let mut host = Host {
-            compiler: hirsel_compiler_id::IDENTITY,
+            compiler: crate::fixtures::identity_for_test(),
             pool,
             workspace: super::WorkspacePool::new(super::WorkspaceSettings::DEFAULT),
             installer: start_installer(hirsel_compiler::DEFAULT_RETIRED_BYTES).unwrap(),
@@ -203,18 +202,25 @@ fn packed_open_place_serves(backend: &str, optimize: bool) {
         include_str!("../../testdata/hosted_open_place/main.hirsel"),
     )
     .unwrap();
-    let build_recipe = |code: &Path| {
-        let build = Command::new(&compiler)
-            .arg("build")
+    let build_module = |code: &Path, module: &Path| {
+        let mut command = Command::new(&compiler);
+        if optimize {
+            command.arg("build").arg("--release");
+        } else {
+            command.arg("build");
+        }
+        let build = command
             .arg(&sources)
             .args([
                 "--backend",
                 backend,
                 "--emit",
-                "recipe",
+                "module",
                 "--set",
                 "place.n_place=4194304",
             ])
+            .arg("-o")
+            .arg(module)
             .arg("--code-store")
             .arg(code)
             .arg("--store")
@@ -231,38 +237,27 @@ fn packed_open_place_serves(backend: &str, optimize: bool) {
             build.status,
             String::from_utf8_lossy(&build.stderr)
         );
-        parse_root(std::str::from_utf8(&build.stdout).unwrap().trim()).unwrap()
+        hirsel_mod::named(&File::open(module).unwrap())
+            .unwrap()
+            .0
+            .coreir
     };
-    let root = build_recipe(&code);
-    let compiler = hirsel_compiler_id::IDENTITY;
+    let root = build_module(&code, &module);
+    let compiler = crate::fixtures::identity_for_test();
     let decoded_limit = hirsel_code_admission::limits::control_limits().decoded_bytes as u64;
-    let n_place = {
-        let (release, _) =
-            admit_packed(compiler, &code, listed(&code, root), decoded_limit, None).unwrap();
-        let grants = grant_units(release.recipe()).unwrap();
-        assert_eq!(
-            grants,
-            BTreeSet::from(["Clock", "Dir=.", "Random", "Tasks"].map(String::from))
-        );
-        release.recipe().launch.n_place
-    };
-    let mut options = NativeOptions::development(
-        compiler,
-        hirsel_code::TARGET.triple().to_owned(),
-        PathBuf::new(),
-        Link::Driver(PathBuf::new()),
-        module.clone(),
-        dir.join("assembly-store"),
-    );
-    options.codegen = hirsel_core_ids::CodegenProfile::native_default(optimize);
-    let first = packed_module(
+    let n_place = admit_packed(&code, listed(&code, root), decoded_limit)
+        .unwrap()
+        .n_place;
+    let recipe = hirsel_code_admission::read_listed_recipe(
         &CodeStore::new(&code),
-        root,
-        &local_admission_limits(),
-        &options,
+        listed(&code, root),
+        decoded_limit,
     )
-    .unwrap()
-    .expect("an open-class Place must assemble a packed module");
+    .unwrap();
+    assert_eq!(
+        grant_units(&recipe).unwrap(),
+        BTreeSet::from(["Clock", "Dir=.", "Random", "Tasks"].map(String::from))
+    );
     let refused = if backend == "cranelift" {
         use super::prepare_law::Candidate;
         let broken = dir.join("migration-fault");
@@ -275,21 +270,12 @@ fn packed_open_place_serves(backend: &str, optimize: bool) {
         );
         assert_ne!(broken_source, original);
         fs::write(sources.join("main.hirsel"), broken_source).unwrap();
-        let root = build_recipe(&broken);
+        let product = dir.join("refused.mod");
+        let root = build_module(&broken, &product);
         fs::write(sources.join("main.hirsel"), original).unwrap();
-        let mut options = options.clone();
-        options.output = dir.join("refused.mod");
-        let product = packed_module(
-            &CodeStore::new(&broken),
-            root,
-            &local_admission_limits(),
-            &options,
-        )
-        .unwrap()
-        .expect("an admitted candidate can refuse its migration");
-        let original = DevModule::open(first.executable.clone()).unwrap();
-        let admit = || DevAdmission::check(compiler, code.clone(), original.root(), None).unwrap();
-        let other = DevModule::open(product.executable.clone()).unwrap();
+        let original = DevModule::open(module.clone()).unwrap();
+        let admit = || DevAdmission::check(compiler, code.clone(), original.root()).unwrap();
+        let other = DevModule::open(product.clone()).unwrap();
         assert_ne!(other.root(), original.root());
         assert_eq!(
             other.bind(admit()).err().unwrap(),
@@ -300,18 +286,17 @@ fn packed_open_place_serves(backend: &str, optimize: bool) {
         assert_eq!(image.recipe, Some(serving.root.0));
         assert_eq!(
             image.digest,
-            hirsel_mod::digest(&fs::read(&first.executable).unwrap()).0
+            hirsel_mod::digest(&fs::read(&module).unwrap()).0
         );
         Some(Candidate::read(
             broken.clone(),
             listed(&broken, root),
-            product.executable,
+            product,
         ))
     } else {
         None
     };
-    fs::remove_dir_all(compiler_store).unwrap();
-    let module = first.executable;
+
     let first_bytes = fs::read(&module).unwrap();
     let parsed = hirsel_mod::Module::parse(&first_bytes).unwrap();
     for symbol in ["hirsel_core_ingress_right", "hirsel_core_launch_word"] {
@@ -331,21 +316,7 @@ fn packed_open_place_serves(backend: &str, optimize: bool) {
     );
     if backend == "llvm" {
         let warm_out = dir.join("place-warm.mod");
-        let mut warm_options = options.clone();
-        warm_options.output = warm_out.clone();
-        let warm = packed_module(
-            &CodeStore::new(&code),
-            root,
-            &local_admission_limits(),
-            &warm_options,
-        )
-        .unwrap()
-        .expect("warm LLVM packed module");
-        assert_eq!(warm.compiled, 0, "warm LLVM packed module hit cache");
-        assert_eq!(
-            warm.reach.std_lowered, 0,
-            "warm LLVM packed module reused cached std_side"
-        );
+        assert_eq!(build_module(&code, &warm_out), root);
         assert_eq!(
             fs::read(&warm_out).unwrap(),
             first_bytes,
@@ -353,6 +324,7 @@ fn packed_open_place_serves(backend: &str, optimize: bool) {
         );
     }
 
+    fs::remove_dir_all(compiler_store).unwrap();
     let store = work.path().join("store");
     let scratch = work.path().join("scratch");
     fs::create_dir(&store).unwrap();

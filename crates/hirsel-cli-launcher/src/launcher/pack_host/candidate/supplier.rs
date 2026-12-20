@@ -1,10 +1,10 @@
 mod bind;
 mod hub;
+use super::super::packed_place::projection::{Startup, Supply, SupplyInput};
 use super::super::{HeadCheckout, PackedImage, admitted::StartupSource};
 use super::*;
 use bind::Bind;
 use hirsel_code_admission::dev_config::DevProvider;
-use hirsel_core_driver::native::recipe_build::dev_config::{Startup, Supply, SupplyInput};
 use hirsel_rt_host::runner_bindings::{candidate::Supplier, no_entry};
 use hirsel_rt_kernel::Context;
 use hub::Grants;
@@ -193,25 +193,12 @@ struct Local {
 pub(in super::super) fn startup(
     source: StartupSource<'_>,
     image: &PackedImage,
-    plan: &LaunchPlan,
 ) -> Result<Startup, Error> {
     let (expected, _) = image.dev_constructor().ok_or(NO_SUPPLIER)?;
-    Ok(match source {
-        StartupSource::Loaded(proof) => proof.into_startup(plan, expected)?,
-        StartupSource::Cached {
-            compiler,
-            code,
-            root,
-            decoded_bytes,
-        } => Startup::read_packed(
-            &hirsel_code_admission::code_store::CodeStore::new(code),
-            root,
-            decoded_bytes,
-            compiler,
-            plan,
-            expected,
-        )?,
-    })
+    super::super::admitted::packed_serving(source.code, source.root, source.decoded_bytes, |s| {
+        s.startup(Some((&source.wire, expected)))
+    })?
+    .ok_or_else(|| NO_SUPPLIER.into())
 }
 
 #[derive(Clone)]

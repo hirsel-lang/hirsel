@@ -1,6 +1,6 @@
 use super::Error;
+use super::packed_place::projection::Projection;
 use hirsel_code_admission::code_store::CodeStore;
-use hirsel_core_driver::native::recipe_build::PackedLaunchProof;
 use hirsel_core_ids::{CompilerIdentity, ContentHash};
 use hirsel_core_ir::release_recipe::ObjectRef;
 use hirsel_core_net::LaunchPlan;
@@ -20,18 +20,14 @@ struct AdmittedKey {
 pub(super) struct AdmittedPacked {
     pub(super) plan: LaunchPlan,
     pub(super) recipe: hirsel_mod::ServingRecipe,
+    wire: Vec<u8>,
 }
 
-// Only the install that read the listed inputs may reuse them. A cache hit
-// still checks the current store when asked for development authority.
-pub(super) enum StartupSource<'a> {
-    Loaded(Box<PackedLaunchProof>),
-    Cached {
-        compiler: CompilerIdentity,
-        code: &'a Path,
-        root: ObjectRef,
-        decoded_bytes: u64,
-    },
+pub(super) struct StartupSource<'a> {
+    pub code: &'a Path,
+    pub root: ObjectRef,
+    pub decoded_bytes: u64,
+    pub wire: Vec<u8>,
 }
 
 pub(super) struct Installed<'a> {
@@ -50,53 +46,51 @@ pub(super) struct AdmittedCache {
 impl AdmittedCache {
     pub(super) fn get_or_load<'a>(
         &mut self,
-        compiler: CompilerIdentity,
+        _compiler: CompilerIdentity,
         code: &'a Path,
         root: ObjectRef,
         decoded_bytes: u64,
     ) -> Result<(&AdmittedPacked, StartupSource<'a>), Error> {
-        let (admitted, proof) = self.get_or_load_with(code, root, decoded_bytes, || {
-            let proof =
-                PackedLaunchProof::read(&CodeStore::new(code), root, decoded_bytes, compiler)?;
-            let (recipe, plan) = proof.launch()?;
-            Ok((AdmittedPacked { plan, recipe }, Box::new(proof)))
+        let admitted = self.get_or_load_with(code, root, decoded_bytes, || {
+            let p = admit_packed(code, root, decoded_bytes)?;
+            Ok(AdmittedPacked {
+                plan: p.plan,
+                recipe: p.serving.ok_or("the release is no Place")?,
+                wire: p.wire,
+            })
         })?;
-        let source = match proof {
-            Some(proof) => StartupSource::Loaded(proof),
-            None => StartupSource::Cached {
-                compiler,
+        Ok((
+            admitted,
+            StartupSource {
                 code,
                 root,
                 decoded_bytes,
+                wire: admitted.wire.clone(),
             },
-        };
-        Ok((admitted, source))
+        ))
     }
 
-    fn get_or_load_with<P>(
+    fn get_or_load_with(
         &mut self,
         code: &Path,
         root: ObjectRef,
         decoded_bytes: u64,
-        load: impl FnOnce() -> Result<(AdmittedPacked, P), Error>,
-    ) -> Result<(&AdmittedPacked, Option<P>), Error> {
+        load: impl FnOnce() -> Result<AdmittedPacked, Error>,
+    ) -> Result<&AdmittedPacked, Error> {
         let key = AdmittedKey {
             code: code.to_owned(),
             root: root.hash,
             root_len: root.len,
             decoded_bytes,
         };
-        let proof = if self.entries.contains_key(&key) {
-            None
-        } else {
-            let (loaded, proof) = load()?;
+        if !self.entries.contains_key(&key) {
+            let loaded = load()?;
             if self.entries.len() >= ADMITTED_CACHE_LIMIT {
                 self.entries.clear();
             }
             self.entries.insert(key.clone(), loaded);
-            Some(proof)
-        };
-        Ok((self.entries.get(&key).expect("admitted above"), proof))
+        }
+        Ok(self.entries.get(&key).expect("admitted above"))
     }
 }
 
@@ -162,6 +156,7 @@ mod tests {
             waits: false,
         };
         AdmittedPacked {
+            wire: vec![],
             plan: LaunchPlan {
                 parameters: Vec::new(),
                 net_rules: Vec::new(),
@@ -282,17 +277,12 @@ mod tests {
 
         let fetch =
             |cache: &mut AdmittedCache, loads: &mut usize, root: ObjectRef, decoded: u64| {
-                let before = *loads;
-                let (admitted, proof) = cache
+                let admitted = cache
                     .get_or_load_with(code, root, decoded, || {
                         *loads += 1;
-                        Ok((fake_admitted(root.hash), Box::new(*loads)))
+                        Ok(fake_admitted(root.hash))
                     })
                     .unwrap();
-                assert_eq!(
-                    proof.as_deref().copied(),
-                    (*loads != before).then_some(*loads)
-                );
                 admitted.recipe.root
             };
 
@@ -318,7 +308,7 @@ mod tests {
         );
         assert_eq!(loads, 4);
 
-        let err = cache.get_or_load_with::<()>(code, root_a, 1, || Err("over decode bound".into()));
+        let err = cache.get_or_load_with(code, root_a, 1, || Err("over decode bound".into()));
         assert!(err.is_err());
         assert_eq!(fetch(&mut cache, &mut loads, root_a, 1024), root_a.hash);
         assert_eq!(loads, 4);
@@ -352,15 +342,25 @@ fn admission_limits(
 }
 
 /// Runs `serve` on the Hirsel serving request for the packed release under `root`.
-pub(in crate::launcher) fn packed_serving<R>(
+pub(crate) fn packed_serving<R>(
     code: &Path,
     root: ObjectRef,
     decoded_bytes: u64,
     serve: impl FnOnce(&mut super::packed_place::Serving<'_>) -> Result<R, String>,
 ) -> Result<R, Error> {
+    serving(code, root, decoded_bytes, true, serve)
+}
+pub(super) fn serving<R>(
+    code: &Path,
+    root: ObjectRef,
+    decoded_bytes: u64,
+    packed: bool,
+    serve: impl FnOnce(&mut super::packed_place::Serving<'_>) -> Result<R, String>,
+) -> Result<R, Error> {
     let limits = admission_limits(root, decoded_bytes)?;
-    let (frame, limits) =
-        super::packed_place::recipe_frame(&CodeStore::new(code), root.hash, &limits)?;
+
+    let store = CodeStore::new(code);
+    let (frame, limits) = super::packed_place::recipe_frame(&store, root.hash, &limits)?;
     let installation = hirsel_code_admission::installation::Installed::discover(
         &hirsel_host_tools::compiler_executable()?,
     )?;
@@ -368,26 +368,16 @@ pub(in crate::launcher) fn packed_serving<R>(
         frame,
         root.hash,
         &limits,
-        true,
+        packed,
         installation.as_ref().map(|i| i.root.as_path()),
     );
     Ok(serve(&mut serving)?)
 }
 
-pub(in crate::launcher) fn admit_packed(
-    compiler: hirsel_core_ids::CompilerIdentity,
-    code: &std::path::Path,
+pub(crate) fn admit_packed(
+    code: &Path,
     root: ObjectRef,
     decoded_bytes: u64,
-    frames: Option<&mut hirsel_core_driver::code_admission::DevFrames>,
-) -> Result<(super::VerifiedRelease, LaunchPlan), Error> {
-    use super::{NativeSemantics, admit_local_serving};
-    let store = CodeStore::new(code);
-    let limits = admission_limits(root, decoded_bytes)?;
-    let release = match frames {
-        Some(frames) => frames.admit_serving(compiler, &store, root.hash, &limits)?,
-        None => admit_local_serving(compiler, &store, root.hash, &limits, &NativeSemantics)?,
-    };
-    let admitted = packed_serving(code, root, decoded_bytes, |serving| serving.admit())?;
-    Ok((release, admitted.plan))
+) -> Result<Projection, Error> {
+    packed_serving(code, root, decoded_bytes, |s| s.recipes())
 }

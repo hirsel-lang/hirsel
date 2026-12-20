@@ -830,7 +830,7 @@ fn packed_front_cut_preserves_sibling_and_requires_durable_hub_policy() {
     fs::create_dir_all(state.join("catalog")).unwrap();
     let images = || {
         Stores::open(
-            hirsel_compiler_id::IDENTITY,
+            crate::fixtures::identity_for_test(),
             &state,
             Duration::from_secs(60),
         )

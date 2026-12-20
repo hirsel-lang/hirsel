@@ -358,8 +358,6 @@ pub mod recipe_grants {
     use serde::{Serialize, de::DeserializeOwned};
     use std::collections::BTreeSet;
 
-    pub use hirsel_code_admission::recipe_grants::EntryBinding;
-
     fn eval<T: DeserializeOwned>(request: &impl Serialize) -> T {
         type Program = dyn Fn(Vec<u8>) -> Result<Vec<u8>, String>;
         thread_local! {
@@ -392,43 +390,6 @@ pub mod recipe_grants {
 
     pub(super) fn directory_grant(slot: &str) -> String {
         eval(&(0u8, slot))
-    }
-
-    pub(super) fn entry_bindings(
-        recipe: &Recipe,
-        parameters: &[EntryParameter],
-    ) -> Result<Vec<EntryBinding>, String> {
-        let grants: Vec<(u32, u8, &[String], bool, bool)> = recipe
-            .launch
-            .grants
-            .iter()
-            .map(|g| {
-                (
-                    g.ordinal,
-                    g.kind as u8,
-                    g.values.as_slice(),
-                    g.policy.is_some(),
-                    g.archive.is_some(),
-                )
-            })
-            .collect();
-        let selected: Result<Vec<u64>, String> = eval(&(1u8, grants, param_rows(parameters)));
-        Ok(selected?
-            .into_iter()
-            .map(|slot| {
-                let i = slot as usize;
-                let g = &recipe.launch.grants[i];
-                let p = &parameters[i];
-                EntryBinding {
-                    kind: g.kind,
-                    slot: g.ordinal,
-                    param: p.name.clone(),
-                    values: g.values.clone(),
-                    policy: g.policy,
-                    hub: p.hub.clone(),
-                }
-            })
-            .collect())
     }
 
     pub fn grant_units(recipe: &Recipe) -> BTreeSet<String> {

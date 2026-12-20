@@ -287,31 +287,7 @@ struct InstalledRecipe {
     system: BTreeMap<String, String>,
     archive_tools: std::collections::BTreeMap<String, ContentHash>,
 }
-/// A missing file or operand in the installed native link kit.
-#[derive(Debug)]
-pub struct MissingInstalledLinkInput(pub String);
-
-impl std::fmt::Display for MissingInstalledLinkInput {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-impl std::error::Error for MissingInstalledLinkInput {}
-
-impl MissingInstalledLinkInput {
-    fn at(path: &Path) -> io::Error {
-        Self::error(format!(
-            "the installed link input {} is missing",
-            path.display()
-        ))
-    }
-
-    fn error(message: String) -> io::Error {
-        io::Error::new(io::ErrorKind::NotFound, Self(message))
-    }
-}
-
+pub use hirsel_code_admission::installation::MissingInstalledLinkInput;
 fn kit_path(path: &str) -> io::Result<&Path> {
     let path = Path::new(path);
     if path.as_os_str().is_empty()

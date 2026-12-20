@@ -72,10 +72,10 @@ fn a_failed_sweep_is_reported_and_ends_its_fence() {
 #[test]
 fn code_collection_keeps_reached_reserved_and_freshly_published_objects() {
     use super::stores::Stores;
+    use crate::fixtures::{Fixture, limits};
     use hirsel_code_admission::ObjectKey;
     use hirsel_code_admission::ObjectKind;
     use hirsel_code_admission::code_store::CodeStore;
-    use hirsel_core_driver::test_fixtures::admission::{Fixture, limits};
     use hirsel_core_ids::{ContentHash, DefPath};
     use hirsel_core_ir::Identity;
     use hirsel_core_ir::release_recipe::{Backend, BodyRef, Launch, Recipe};
@@ -83,7 +83,7 @@ fn code_collection_keeps_reached_reserved_and_freshly_published_objects() {
     let dir = tempfile::tempdir().unwrap();
     let state = dir.path();
     let stores = Stores::open(
-        hirsel_compiler_id::IDENTITY,
+        crate::fixtures::identity_for_test(),
         state,
         std::time::Duration::from_secs(86400),
     )
@@ -132,7 +132,7 @@ fn code_collection_keeps_reached_reserved_and_freshly_published_objects() {
     );
     let dropped = put(ObjectKind::Recipe, &recipe(vec![], vec![]).encode());
     let assemble = |recipe: hirsel_core_ir::release_recipe::ObjectRef, image: &[u8]| {
-        let record = hirsel_core_driver::native::recipe_build::assembly_record(
+        let record = crate::fixtures::assembly_record(
             recipe,
             ContentHash([0; 32]),
             ContentHash::default(),
@@ -168,7 +168,7 @@ fn code_collection_keeps_reached_reserved_and_freshly_published_objects() {
         hash: reserved.hash,
     };
     let admission = super::Admission::open(
-        hirsel_compiler_id::IDENTITY,
+        crate::fixtures::identity_for_test(),
         state,
         stores.records(),
         limits(),
@@ -268,7 +268,8 @@ fn collection_allows_only_the_adjacent_bind_and_joins_before_session_replacement
 
     let dir = tempfile::tempdir().unwrap();
     let state = super::private_dir(dir.path().join("state")).unwrap();
-    let stores = Stores::open(hirsel_compiler_id::IDENTITY, &state, Duration::ZERO).unwrap();
+    let stores =
+        Stores::open(crate::fixtures::identity_for_test(), &state, Duration::ZERO).unwrap();
     let records = stores.records();
     let put = |bytes: &[u8]| {
         let record = AssemblyRecord::new_packed(
