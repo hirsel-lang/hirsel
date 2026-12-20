@@ -1,4 +1,4 @@
-"""Build the native chaos fixtures from this checkout, including the real Store under test."""
+"""Build the signed Bucket fixture and controller with a Store-capable driver."""
 import argparse
 import json
 import shutil
@@ -38,38 +38,21 @@ def main():
     p.add_argument('--target')
     p.add_argument('--runtime', type=Path)
     p.add_argument('--cc')
-    mode = p.add_mutually_exclusive_group()
-    mode.add_argument('--retention', action='store_true')
-    mode.add_argument('--bucket', action='store_true')
+    p.add_argument('--bucket', action='store_true', required=True)
     args = p.parse_args()
-    if args.bucket:
-        build_oracle(args.hirsel, args.output.resolve().parent, args.target)
-    corpus = inputs(ROOT, tests=args.retention)
-    if args.retention:
-        source, entry = 'retention', 'chaos_retention'
-        grants = ('Clock', 'Random', 'Tasks', 'Stdout')
-        dir_grant = True
-    elif args.bucket:
-        source, entry = 'bucket_fixture', 'chaos_bucket_main'
-        provider = ROOT / 'core/programs/local_bucket/provider_lincheck.hirsel'
-        corpus['packages'][-1]['sources'].append(dict(file=str(provider), modules=['store'], signatures=False))
-        grants = ('Clock', 'Random', 'Tasks', 'Stdout', 'Stdin',
-                  'Secret:root=env:AWS_SECRET_ACCESS_KEY kdf', BUCKET_NET)
-        dir_grant = False
-    else:
-        source, entry = 'fixture', 'chaos_main'
-        grants = ('Clock', 'Random', 'Tasks', 'Stdout', 'Stdin')
-        dir_grant = True
-    corpus['packages'][-1]['sources'].append(dict(file=str(HERE / (source + '.hirsel')),
-                                                  modules=['store'], signatures=False))
+    build_oracle(args.hirsel, args.output.resolve().parent, args.target)
+    corpus = inputs(ROOT)
+    provider = ROOT / 'core/programs/local_bucket/provider_lincheck.hirsel'
+    for source in (provider, HERE / 'bucket_fixture.hirsel'):
+        corpus['packages'][-1]['sources'].append(dict(file=str(source), modules=['store'], signatures=False))
+    grants = ('Clock', 'Random', 'Tasks', 'Stdout', 'Stdin',
+              'Secret:root=env:AWS_SECRET_ACCESS_KEY kdf', BUCKET_NET)
     with tempfile.TemporaryDirectory() as tmp:
         manifest = Path(tmp) / 'inputs.json'
         manifest.write_text(json.dumps(corpus))
-        cmd = [args.hirsel, 'build', '--inputs', manifest, '--entry', 'store@1/store/' + entry,
+        cmd = [args.hirsel, 'build', '--inputs', manifest, '--entry', 'store@1/store/chaos_bucket_main',
                '--source-core', '--source-std', '--set', 'build.root_limit=1073741824',
                '--set', 'build.workers=2', '-o', args.output]
-        if dir_grant:
-            cmd.extend(['--dir', '.'])
         for grant in grants:
             cmd.extend(['--grant', grant])
         if args.runtime:

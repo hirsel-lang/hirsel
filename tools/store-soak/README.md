@@ -17,11 +17,19 @@ mkdir -p "$BIN" "$RUN_PARENT"
 
 The last command creates a fresh `positive/` directory and must exit 1 with the private-memory slope diagnostic. Verify the six samples and rejection with the monitor. The supervisor repeats this check before starting a run.
 
-Build the workload with a Store-capable driver, the checkout's glibc runtime and its C linker driver. Set `BUNDLE` to an installed Hirsel distribution containing the launcher and Store helpers.
+Use Bash to stage the checkout's Store and the Place in a fresh workspace. Build the workload with a Store-capable LLVM driver, the checkout's glibc runtime and its C linker driver. Set `BUNDLE` to an installed Hirsel distribution containing the launcher and Store helpers.
 
 ```sh
 (cd "$RUN_PARENT" && "$BIN/soak" proof positive)
-python3 tools/store-soak/build.py "$DRIVER" "$RUNTIME" "$BIN/soak-place" --cc "$CC"
+set -e
+mkdir -p target
+work=$(mktemp -d target/soak-place.XXXXXXXX)
+"$HIRSEL" run tools/store-chaos/stage --frozen -- soak "$work" >"$work/args"
+mapfile -t args <"$work/args"
+"$HIRSEL" lock "$work/src" --offline --package-store core/vendor
+"$DRIVER" build "$work/src/store" --frozen --package-store core/vendor --backend llvm \
+  --runtime "$RUNTIME" --cc "$CC" "${args[@]}" -o "$work/soak-place"
+mv "$work/soak-place" "$BIN/soak-place"
 ```
 
 Mount a private 128 MiB tmpfs for Place B and leave Place A and the evidence on a different device. Use a fresh run path. Run under a user systemd service with a delegated memory controller so each Place has its own cgroup with a 2 GiB limit and no swap.

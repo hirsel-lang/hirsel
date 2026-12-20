@@ -1,0 +1,175 @@
+type Fixture {
+    entry: String,
+    file: String,
+    grants: List[String],
+    limit_bytes: u64,
+}
+
+fn fixture(mode: String) -> Result[Fixture, String] {
+    match mode {
+        "disk"
+            | "apfs" => Ok(Fixture(
+            entry: "chaos_main",
+            file: "tools/store-chaos/fixture.hirsel",
+            grants: ["--dir", ".", "--grant", "Stdin", "--set", "build.workers=1"],
+            limit_bytes: 1073741824,
+        )),
+        "retention" => Ok(Fixture(
+            entry: "chaos_retention",
+            file: "tools/store-chaos/retention.hirsel",
+            grants: ["--dir", "."],
+            limit_bytes: 1073741824,
+        )),
+        "soak" => Ok(Fixture(
+            entry: "soak_place",
+            file: "tools/store-soak/place.hirsel",
+            grants: ["--dir", "/proc/self/cwd", "--grant", "Stdin"],
+            limit_bytes: 2147483648,
+        )),
+        _ => Error("expected disk, apfs, retention or soak"),
+    }
+}
+
+fn build_args(f: Fixture) -> String {
+    let mut args = "--grant\nClock\n--grant\nRandom\n--grant\nTasks\n--grant\nStdout\n"
+    for arg in f.grants {
+        string.push(mut args, "\(arg)\n")
+    }
+    take args
+}
+
+fn split(raw: String, marker: String) -> Result[(String, String), String] {
+    let Some((before, after)) = string.split_once(raw, marker) else {
+        return Error("missing Store manifest field \(marker)")
+    }
+    if string.contains(after, marker) {
+        return Error("ambiguous Store manifest field \(marker)")
+    }
+    Ok((string.from(before), string.from(after)))
+}
+
+fn manifest(raw: String, f: Fixture) -> Result[String, String] {
+    let (library, tests) = split(raw, "\n    program: Some(Program(module: Some(\"main\"))),\n")?
+    let (header, listed) = split(library, "\n    sources: [\n")?
+    let mut result = "\(header)\n    sources: [\n"
+    if f.entry == "chaos_retention" {
+        let (_, suite) = split(tests, "\n        sources: [\n")?
+        let Some((sources, _)) = string.split_once(suite, "\n        ],") else {
+            return Error("missing retention test sources")
+        }
+        string.push(mut result, "\(sources)\n")
+    }
+    string.push(mut result, "(\"\(std.path.name(f.file))\", \"store\"),\n")
+    string.push(
+        mut result, "\(listed)program: Some(Program(module: Some(\"store\"), function: Some(\"\(f.entry)\"))),\n",
+    )
+    string.push(mut result, "build: Some(Build(root_limit: Some(\(f.limit_bytes)))),\n)\n")
+    Ok(take result)
+}
+
+fn load(d: Dir, path: String) -> Result[String, String] waits {
+    let mut raw = string.new()
+    std.file.read_string(d, mut raw, path) ?=> |_| "cannot read \(path)"
+    Ok(take raw)
+}
+
+fn durability(symbols: String, errors: String) -> Result[(), String] {
+    let mut at = 0u64
+    while let Some((line, next)) = string.next_line(errors, at) {
+        at = next
+        if line != "" && !string.ends_with(line, ": no symbols") {
+            return Error("llvm-nm: \(line)")
+        }
+    }
+    at = 0
+    while let Some((line, next)) = string.next_line(symbols, at) {
+        at = next
+        for symbol in ["_fsync", "_fdatasync"] {
+            if line == symbol
+                || string.ends_with(line, " \(symbol)")
+                || string.ends_with(line, "\t\(symbol)") {
+                return Error("Darwin durability requires fcntl(F_FULLFSYNC): \(line)")
+            }
+        }
+    }
+    Ok(())
+}
+
+fn darwin_pin(raw: String) -> Result[String, String] {
+    region r {
+        let doc = std.json.parse(r, raw) ?=> |_| "invalid native lock"
+        let Some(pin) = std.json.pointer(doc, "/link_kit/libSystem-tbd") else {
+            return Error("missing libSystem.tbd pin")
+        }
+        let url = std.json.text_field(pin, "url") ?=> |_| "missing libSystem.tbd URL"
+        let sha = std.json.text_field(pin, "sha256") ?=> |_| "missing libSystem.tbd digest"
+        if !string.starts_with(url, "https://")
+            || string.contains(url, "\n")
+            || string.contains(url, "\r")
+            || string.contains(url, " ")
+            || string.contains(url, "\t")
+            || !result.is_ok(std.hex.decode_fixed32(sha)) {
+            return Error("invalid libSystem.tbd pin")
+        }
+        return Ok("\(sha) \(url)\n")
+    }
+}
+
+fn stage(repo: Dir, work: Dir, mode: String) -> Result[String, String] waits {
+    let f = fixture(mode)?
+    if mode == "apfs" {
+        durability(load(work, "symbols")?, load(work, "symbols.err")?)?
+    }
+    std.dir.create_dir(work, "src") ?=> |_| "need a fresh fixture workspace"
+    let out = std.dir.narrow(work, "src") ?=> |_| "cannot open workspace"
+    let mut buf: Bytes = list.with_capacity(65536)
+    let limits = std.dir.CopyLimits(entries: 65536, bytes: 536870912)
+    for name in ["store", "claim_rule"] {
+        let from = std.dir.narrow(repo, "core/programs/\(name)") ?=> |_| "missing \(name)"
+        let dest = std.dir.create_dir_all(out, name) ?=> |_| "cannot create \(name)"
+        let _ = std.dir.copy_tree(from, dest, limits, mut buf) ?=> |_| "cannot copy \(name)"
+    }
+    let body = manifest(load(out, "store/hirsel.hcfg")?, f)?
+    let raw = load(repo, f.file)?
+    let mut file = std.file.open(out, "store/\(std.path.name(f.file))", CreateNew)
+        ?=> |_| "cannot stage \(f.file)"
+    host.write(mut file, string.as_bytes(raw)) ?=> |_| "cannot write \(f.file)"
+    host.close(take file) ?=> |_| "cannot close \(f.file)"
+    std.file.write(out, "store/hirsel.hcfg", string.as_bytes(body))
+        ?=> |_| "cannot stage Store manifest"
+    std.file.write(out, "hirsel.hcfg", b"pkg_v1.Workspace(members: [\"store\", \"claim_rule\"])\n")
+        ?=> |_| "cannot write workspace"
+    Ok(build_args(f))
+}
+
+fn command(repo: Dir, argv: Args) -> Result[String, String] waits {
+    if args.len(argv) == 1 && args.get(argv, 0) == Some("darwin-pin") {
+        return darwin_pin(load(repo, "tools/native-toolchain/native.lock.json")?)
+    }
+    if args.len(argv) != 2 {
+        return Error("usage: stage MODE WORK_DIRECTORY | stage darwin-pin")
+    }
+    let mode = option.unwrap(args.get(argv, 0))
+    let work = option.unwrap(args.get(argv, 1))
+    let dir = std.dir.narrow(repo, work) ?=> |_| "expected an existing relative work directory"
+    stage(repo, dir, mode)
+}
+
+pub fn main(
+    argv: Args,
+    _input: Stdin,
+    repo: Dir,
+    err: Stderr,
+    out: Stdout,
+) -> Result[(), Exit] waits {
+    match command(repo, argv) {
+        Ok(value) => {
+            stdout.write(out, value) ?=> |_| Exit(status: 74)
+            Ok(())
+        },
+        Error(why) => {
+            let _ = stderr.write_line(err, why)
+            Error(Exit(status: 1))
+        },
+    }
+}

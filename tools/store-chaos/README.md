@@ -7,6 +7,7 @@ HIRSEL="$HOME/.cache/hirsel/self-host/hirsel"
 mkdir -p target
 "$HIRSEL" build tools/store-chaos --frozen --backend direct --no-debug-bundle -o target/store-chaos
 "$HIRSEL" test tools/store-chaos --frozen --backend direct --all --grant Fs --grant Stdout -j 2
+"$HIRSEL" test tools/store-chaos/stage --frozen --backend direct --all --grant Fs --grant Stdin --grant Stdout -j 2
 python3 -B tools/store-chaos/test_harness.py
 ```
 
@@ -16,7 +17,7 @@ The relay test needs Go on `PATH` or the prebuilt test identity helper in `HIRSE
 
 After building the controller, run `bash tools/store-chaos/minio.sh` for signed controls or add `--case put_lost_reply` to check only the dropped conditional PUT reply. The host needs Docker, Go, curl and boto3. It creates a disposable TLS endpoint on loopback, uses fresh local credentials and checks that the run prefix is empty after cleanup.
 
-To include Store histories, add `--bucket-fixture PATH` and set `HIRSEL` to the launcher. Keep the matching controller beside the fixture. Select `--case lincheck` for the two-client conditional write sample. With credentials for the development bucket, `python3 -B tools/store-chaos/relay.py --tigris --bucket-fixture PATH --case lincheck` samples one endpoint and prefix. It makes no claim across regions. Tigris runs only clean controls.
+Build the signed fixture with `python3 -B tools/store-chaos/build.py --bucket "$DRIVER" "$BIN/bucket"` using a driver that supports the environment-backed Secret grant and explicit Store inputs. To include Store histories, add `--bucket-fixture PATH` and set `HIRSEL` to the launcher. Keep the matching controller beside the fixture. Select `--case lincheck` for the two-client conditional write sample. With credentials for the development bucket, `python3 -B tools/store-chaos/relay.py --tigris --bucket-fixture PATH --case lincheck` samples one endpoint and prefix. It makes no claim across regions. Tigris runs only clean controls.
 
 The native controller selects the operations, checks each relay observation and compares recovered transactions with its synced history. The host runs the independent signed client, handles the loopback HTTP and TCP relay, and starts the fixture through `hirsel launcher run`.
 
@@ -27,6 +28,22 @@ The working directory is the evidence directory. The controller runs `base FILE 
 Use `branch NEW_FILE SOURCE_FILE` for independent crash images. Both `verify FILE` and `observe FILE` read a fixture dump on standard input and return the checked counts and state digest as JSON. Only `observe` appends a successful open. Its order and the absence of earlier operations bind all later recoveries on that branch.
 
 ## Disk fixtures
+
+Build from the checkout root with `HIRSEL_BIN="$HIRSEL" bash tools/store-chaos/private_faults.sh linux-x86_64 "$OUTPUT"`. Use a fresh output directory. The other targets are `linux-arm64` and `darwin-arm64`. The host builds the private runtime and the native staging tool creates an isolated Store workspace. Darwin staging checks undefined references in every archive member before linking.
+
+For a regular Directory fixture without fault injection, use `mode=disk` in the following Bash commands. Select `retention` for the native retention trace. Run that executable in a fresh directory to record the workload on standard output.
+
+```bash
+set -e
+mkdir -p target
+mode=retention
+work=$(mktemp -d target/store-fixture.XXXXXXXX)
+"$HIRSEL" run tools/store-chaos/stage --frozen -- "$mode" "$work" >"$work/args"
+mapfile -t args <"$work/args"
+"$HIRSEL" lock "$work/src" --offline --package-store core/vendor
+"$HIRSEL" build "$work/src/store" --frozen --package-store core/vendor --backend direct \
+  --no-debug-bundle "${args[@]}" -o "$work/fixture"
+```
 
 Linux and APFS launch `store-chaos disk-peer` in the fixture directory. The checker hashes the fixture, emits the 64-byte HFD1 plan and reads the private fixture socket on standard input. It checks the handshake and pairs each completion with its issue before reporting it. On APFS, each manifest rename must follow a successful full sync on the same inode.
 
