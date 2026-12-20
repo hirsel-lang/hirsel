@@ -12,6 +12,9 @@ pub mod spawn;
 pub mod spawn;
 pub mod wsl_storage;
 
+// Direct emits the publication grant only for this host ABI.
+pub(crate) const DIRECT_STORE_RETAIN: bool = cfg!(all(target_os = "linux", target_arch = "x86_64"));
+
 #[cfg(all(test, target_os = "linux"))]
 #[path = "linux/mod.rs"]
 pub mod fixtures;

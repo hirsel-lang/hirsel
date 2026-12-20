@@ -833,7 +833,6 @@ def run_driver(source, inputs, shard=0, shards=1):
                HIRSEL_REQUEST_TEST_HARNESS=str(source / "cli"),
                HIRSEL_PACK_HOST_TEST_HELPER=str(source / "pack_host"),
                HIRSEL_CORE_RT_SCRIPTED_RECORD_ARCHIVE=str(scripted_record),
-               HIRSEL_STORE_RETAIN=str((source / "store-retain").resolve(strict=True)),
                HIRSEL_PLACE_TEST_NODE=node,
                HIRSEL_TEST_SUPERVISOR=str((source / "supervisor").resolve(strict=True)),
                HIRSEL_PLACE_TEST_HOST=str((source / "platform-host").resolve(strict=True)),

@@ -51,7 +51,11 @@ pub fn desk_command_for(helper: &Path, source: &File) -> io::Result<Command> {
 }
 
 pub(crate) fn retain_command(helper: &Path, store: &File) -> io::Result<Command> {
-    with_descriptors(helper, [store])
+    let mut command = with_descriptors(helper, [store])?;
+    if crate::host::DIRECT_STORE_RETAIN {
+        command.arg("--hirsel-exec=store-precompile.hcfg hirsel-precompile");
+    }
+    Ok(command)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

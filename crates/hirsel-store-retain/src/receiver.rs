@@ -26,27 +26,22 @@ use std::sync::atomic::{AtomicPtr, Ordering};
 
 use layout::Layout;
 
-pub type Adapter =
-    unsafe extern "C" fn(*mut Context, *mut u8, u64, u64, u64, u64, u64, bool, *const u8) -> u8;
-
-struct Invocation<'a> {
+struct Invocation {
     admitted: AdmittedPublication,
     room: u64,
     create: bool,
-    adapter: Adapter,
-    layout: &'a Layout,
     hold: Option<[u8; 24]>,
 }
 
 // The helper has exactly one launch. The process pins the pointer through the
 // root task (and its parked frames) and joins before reading the hold.
-static RUN: AtomicPtr<Invocation<'static>> = AtomicPtr::new(ptr::null_mut());
+static RUN: AtomicPtr<Invocation> = AtomicPtr::new(ptr::null_mut());
 
 /// # Safety
 /// Only call at single-threaded process startup. The adapter and layout must
 /// come from the same checked host link for the fixed Store retain signature.
 /// The owner transfers the inherited Store directory descriptor at this call.
-pub unsafe fn run(args: &[&str], adapter: Adapter, layout: &'static Layout) -> i32 {
+pub unsafe fn run(args: &[&str]) -> i32 {
     let Some(request) = Request::parse(args) else {
         diagnostic("invalid Store retain launch arguments");
         return 64;
@@ -67,10 +62,10 @@ pub unsafe fn run(args: &[&str], adapter: Adapter, layout: &'static Layout) -> i
         admitted,
         room: request.room,
         create: request.create,
-        adapter,
-        layout,
         hold: None,
     };
+    // SAFETY: the layout is immutable and linked with the adapter.
+    let layout = unsafe { &super::hirsel_store_retain_layout };
     let directories = [view(hirsel_core_ids::launch::INHERITED_SLOT)];
     use GrantKind::{Clock, Dir, Random, Tasks};
     let requirements = [Dir, Clock, Random, Tasks].map(|kind| Requirement {
@@ -130,7 +125,8 @@ unsafe extern "C" fn enter(
 ) -> u8 {
     // SAFETY: run pins Invocation, and the runtime enters only one root.
     let invocation = unsafe { &mut *RUN.load(Ordering::Acquire) };
-    let layout = invocation.layout;
+    // SAFETY: the same static layout as in run.
+    let layout = unsafe { &super::hirsel_store_retain_layout };
     let mut heap = Heap {
         context,
         blocks: Vec::new(),
@@ -163,7 +159,7 @@ unsafe extern "C" fn enter(
         let clock = hirsel_core_entry_grant(config, GrantKind::Clock as u8, 0);
         let random = hirsel_core_entry_grant(config, GrantKind::Random as u8, 0);
         let tasks = hirsel_core_entry_grant(config, GrantKind::Tasks as u8, 0);
-        (invocation.adapter)(
+        super::hirsel_store_retain_adapter(
             context,
             result_place.as_ptr(),
             dir,

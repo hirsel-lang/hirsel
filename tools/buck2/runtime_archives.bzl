@@ -137,7 +137,7 @@ def hirsel_pic_staticlib(name, library, fault_laws = False, fixture = None, fixt
     _pic_staticlib(name = name, library = ":" + configured,
                    fixture = fixture, visibility = ["PUBLIC"])
 
-def hirsel_core_runtime_archives(name, library, archive_name, role, shipped = True, embed = False, host_bundle = False, darwin_program = None, linux_dwarf = False, profiling = False, fault_laws = False, fixture = None):
+def hirsel_core_runtime_archives(name, library, archive_name, role, shipped = True, embed = False, host_bundle = False, darwin_program = None, arm64_only = False, linux_dwarf = False, profiling = False, fault_laws = False, fixture = None):
     """The Core runtime, in its own archive namespace on every runtime target.
 
     `role` is "program" for a runtime included in Hirsel executables or embed
@@ -156,6 +156,8 @@ def hirsel_core_runtime_archives(name, library, archive_name, role, shipped = Tr
     if (role == "host") != (darwin_program != None):
         fail("a host runtime archive, and only one, names its darwin_program: " + name)
     platforms = EMBED_RUNTIME_TARGETS if embed else RUNTIME_TARGETS
+    if arm64_only:
+        platforms = {triple: platform for triple, platform in platforms.items() if triple.startswith("aarch64-")}
     if fault_laws:
         if shipped or host_bundle or embed:
             fail("fault law archives are private program fixtures")

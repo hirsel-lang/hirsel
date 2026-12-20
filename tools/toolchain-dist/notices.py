@@ -53,6 +53,8 @@ def notice_sources(target=None):
     llvm = product['hosts'][target]['llvm_library']
     files = sources['files']
     files[llvm] = files.pop('@llvm_library@')
+    if target != 'x86_64-unknown-linux-gnu':
+        del files['libexec/hirsel/hirsel-precompile'], files['libexec/hirsel/store-precompile.hcfg']
     if host := sources['host_overrides'].get(target):
         sources['notice_record'] = host['notice_record']
         sources['host_runtimes'].update(host['host_runtimes'])

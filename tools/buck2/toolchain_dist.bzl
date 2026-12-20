@@ -724,7 +724,8 @@ def _toolchain_bundle_impl(ctx):
                  'chmod u+w "$root" "$root/hirsel"; mkdir -p "$root/libexec/hirsel"; chmod u+w "$root/libexec/hirsel"; ' +
                  'objcopy="$3"; retain="$4"; prof="$5"; host="$6"; pack="$7"; reader="$8"; shift 8; pin="$1"; guest="$2"; plans="$3"; os_worker="$4"; shift 4; ' +
                  'for helper in "$@"; do cp -R "$helper/." "$root/libexec/hirsel/"; done; ' +
-                 'cp "$retain" "$root/libexec/hirsel/store_retain"; cp "$prof" "$root/libexec/hirsel/prof"; ' +
+                 'if [ -d "$retain" ]; then cp -R "$retain/." "$root/libexec/hirsel/"; chmod 0555 "$root/libexec/hirsel/hirsel-precompile"; ' +
+                 'else cp "$retain" "$root/libexec/hirsel/store_retain"; fi; cp "$prof" "$root/libexec/hirsel/prof"; ' +
                  'cp "$pack" "$root/libexec/hirsel/pack_host"; cp "$reader" "$root/libexec/hirsel/hirsel-read-source"; cp "$pin" "$root/libexec/hirsel/"; cp -R "$guest/." "$root/libexec/hirsel/"; cp -R "$plans/." "$root/libexec/hirsel/"; cp -R "$os_worker/." "$root/libexec/hirsel/"; ' +
                  # The native CLI and its companion toolchain/ beside it, as `hirsel-native` reads them.
                  'if [ -n "${NATIVE_CLI:-}" ]; then cp "$NATIVE_CLI/hirsel-native" "$root/libexec/hirsel/hirsel-native"; ' +
@@ -817,6 +818,20 @@ def hirsel_toolchain_bundle(name, base, toolchain_packages, **kwargs):
     )
 
 def _store_retain_impl(ctx):
+    if ctx.attrs.direct:
+        sources = ctx.actions.copied_dir("retain-sources", {s.short_path: s for s in ctx.attrs.sources})
+        output = ctx.actions.declare_output("receiver", dir = True)
+        ctx.actions.run(
+            cmd_args("/bin/sh", "-c", SCRATCH_SH + 'script="$1"; shift; exec python3 "$script" direct "$scratch" "$@"', "sh",
+                     ctx.attrs._retain, ctx.attrs.version, output.as_output(), sources, ctx.attrs.hirsel[DefaultInfo].default_outputs[0],
+                     ctx.attrs._product, [dep[DefaultInfo].default_outputs[0] for dep in ctx.attrs.direct],
+                     hidden = [ctx.attrs._config_exporter, ctx.attrs._hcfg, ctx.attrs._link, ctx.attrs._programs] +
+                              ctx.attrs._hcfg_lib + ctx.attrs.llvm_libraries[DefaultInfo].default_outputs),
+            env = {"HIRSEL_MEMORY_LIMIT": PRODUCT_MEMORY_LIMIT, "HIRSEL_JOBS": "1", "HIRSEL_NO_RESIDENT": "1",
+                   "HIRSEL_CONFIG_EXPORTER": cmd_args(ctx.attrs._config_exporter)},
+            category = "store_retain_direct",
+        )
+        return [DefaultInfo(default_output = output)]
     runner = _bundle_runtime(ctx, ctx.attrs.receiver, "store-retain-main.a", "host")
     libraries = ctx.actions.symlinked_dir("retain-sources", {
         source.short_path.removeprefix("core/"): source
@@ -841,7 +856,9 @@ _store_retain = rule(
     impl = _store_retain_impl,
     attrs = {
         "hirsel": attrs.one_of(attrs.configured_dep(), attrs.dep()),
-        "receiver": attrs.dep(providers = [MergedLinkInfo, RustLinkInfo]),
+        "receiver": attrs.option(attrs.dep(providers = [MergedLinkInfo, RustLinkInfo])),
+        "direct": attrs.list(attrs.dep()),
+        "version": attrs.string(),
         "sources": attrs.list(attrs.source()),
         "target": attrs.option(attrs.string(), default = None),
         "_config_exporter": attrs.source(default = "root//:config-exporter"),
@@ -858,13 +875,33 @@ _store_retain = rule(
     },
 )
 
-def hirsel_store_retain(hirsel, **kwargs):
-    _store_retain(hirsel = _arm_cross_dep(hirsel), llvm_libraries = _arm_cross_dep("toolchains//:llvm-libraries"),
-                  target = _arm_cross_value("aarch64-unknown-linux-gnu"), **kwargs)
+def hirsel_store_retain(name, hirsel, receiver, sources, direct_sources, **kwargs):
+    x86 = BUCK_HOST == "x86_64-unknown-linux-gnu"
+    for suffix in ["", "-dist"]:
+        direct = [
+            "//:hirsel-packed-place",
+            "//:runtime-base-pic",
+            "root//tools/buck2/native-toolchain:kit",
+            "//:hirsel-precompile-bin-hirsel-precompile",
+            "//:compiler-identity",
+            "//:hirsel-read-source" + suffix + "[pin]",
+            "//:hirsel-guest-check[pin]",
+        ]
+        _store_retain(
+            name = name + suffix,
+            hirsel = _arm_cross_dep(hirsel),
+            llvm_libraries = _arm_cross_dep("toolchains//:llvm-libraries"),
+            target = _arm_cross_value("aarch64-unknown-linux-gnu"),
+            sources = _arm_cross_value(sources, direct_sources) if x86 else sources,
+            receiver = _arm_cross_value(receiver) if x86 else receiver,
+            direct = _arm_cross_value([], direct) if x86 else [],
+            version = read_root_config("hirsel", "dist_version", "0.0.0") if suffix else "0.0.0",
+            **kwargs
+        )
     _store_retain_darwin_program(
-        name = kwargs["name"] + "-darwin-program",
+        name = name + "-darwin-program",
         hirsel = hirsel,
-        sources = kwargs["sources"],
+        sources = sources,
         runtime = "//:hirsel-core-rt-archives[" + APPLE_TARGETS["macos"]["triple"] + "]",
         decode = "//:hirsel-data-decode-component[" + APPLE_TARGETS["macos"]["triple"] + "]",
     )

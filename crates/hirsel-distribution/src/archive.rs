@@ -259,7 +259,7 @@ fn unpack(file: &mut File, root: OwnedFd, limits: ArchiveLimits) -> Result<Vec<M
                     Mode::from_bits_truncate(0o600),
                 )
                 .map_err(member_error)?;
-                let sha256 = extract_file(&mut entry, File::from(fd), size, executable)?;
+                let sha256 = extract_file(&mut entry, File::from(fd), size, mode)?;
                 MemberKind::File {
                     executable,
                     sha256,
@@ -380,12 +380,7 @@ fn finish_tar(mut source: impl Read, position: &Cell<u64>) -> Result<()> {
     Ok(())
 }
 
-fn extract_file(
-    mut entry: impl Read,
-    mut file: File,
-    size: u64,
-    executable: u32,
-) -> Result<Digest> {
+fn extract_file(mut entry: impl Read, mut file: File, size: u64, mode: u32) -> Result<Digest> {
     let mut buffer = [0; 64 * 1024];
     let mut hash = Sha256::new();
     let mut bytes = 0;
@@ -402,9 +397,10 @@ fn extract_file(
     if bytes != size {
         return Err(Failure::integrity("truncated archive member"));
     }
+    // Installed Exec images must stay read-only. Strip privileged and shared write bits.
     fchmod(
         &file,
-        Mode::from_raw_mode((0o644 | executable) as rustix::fs::RawMode),
+        Mode::from_raw_mode((0o444 | (mode & 0o311)) as rustix::fs::RawMode),
     )
     .map_err(member_error)?;
     Ok(Digest::finish(hash))

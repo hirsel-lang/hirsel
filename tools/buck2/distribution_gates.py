@@ -361,8 +361,14 @@ def distribution_gates(out, call, Raw, reads, slots):
         for package in ("claim_rule", "platform", "runner", "store") for ext in ("hirsel", "hcfg")
     ]
     retain_sources = Raw(f'glob({retain_patterns!r}, exclude = ["core/std/tests/**"])')
+    direct_patterns = retain_patterns + ["core/vendor/**"] + [
+        f"compiler/{package}/**/{pattern}"
+        for package in ("hirsel-code-admission", "hirsel-read-source", "hirsel-source")
+        for pattern in ("*.hirsel", "hirsel.hcfg")
+    ]
+    direct_sources = Raw(f'glob({direct_patterns!r}, exclude = ["core/std/tests/**"])')
     out.append("\n" + call("hirsel_store_retain", name="store-retain", hirsel="//:hirsel-cli-bin-hirsel",
-                            receiver="//:hirsel-store-retain", sources=retain_sources, visibility=["PUBLIC"]))
+                            receiver="//:hirsel-store-retain", sources=retain_sources, direct_sources=direct_sources, visibility=["PUBLIC"]))
     libraries = ["core/core/**/*.hirsel", "core/std/**/*.hirsel", "core/std/hirsel.hcfg"]
     release_sources = libraries + ["compiler/hirsel-release-zstd/component.hirsel", "compiler/hirsel-release-zstd/hirsel.hcfg"]
     out.append("\n" + call("hirsel_release_zstd_component", name="hirsel-release-zstd-component",
@@ -435,7 +441,7 @@ def distribution_gates(out, call, Raw, reads, slots):
         out.append("\n" + call("hirsel_toolchain_bundle", name=name, base=f"//:{name}-base",
                                 helpers=f"//:{helpers}",
                                 pack_host="//:hirsel-cli-bin-hirsel-pack-host",
-                                retain_helper="//:store-retain",
+                                retain_helper="//:store-retain-dist" if name.endswith("-dist") else "//:store-retain",
                                 prof_helper="//:hirsel-prof-bin-hirsel-prof",
                                 toolchain_packages="//:toolchain-packages",
                                 visibility=["PUBLIC"]))

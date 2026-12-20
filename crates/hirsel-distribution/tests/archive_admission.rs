@@ -81,7 +81,7 @@ fn archive_admission() {
         let long_path = format!("long/{}", "x".repeat(110));
         let mut header = Header::new_gnu();
         header.set_size(1);
-        header.set_mode(0o644);
+        header.set_mode(0o555);
         builder
             .append_data(&mut header, &long_path, Cursor::new(b"x"))
             .unwrap();
@@ -122,19 +122,11 @@ fn archive_admission() {
         b"synthetic darwin-cc"
     );
     assert_eq!(fs::read(stage.join("pax/long-file")).unwrap(), b"pax");
-    assert_eq!(
-        fs::read(stage.join("long").join("x".repeat(110))).unwrap(),
-        b"x"
-    );
-    assert_eq!(
-        kit.join("darwin-cc")
-            .metadata()
-            .unwrap()
-            .permissions()
-            .mode()
-            & 0o7777,
-        0o755
-    );
+    let long = stage.join("long").join("x".repeat(110));
+    assert_eq!(fs::read(&long).unwrap(), b"x");
+    let mode = |path: &std::path::Path| path.metadata().unwrap().permissions().mode() & 0o7777;
+    assert_eq!(mode(&long), 0o555);
+    assert_eq!(mode(&kit.join("darwin-cc")), 0o755);
     assert!(inventory.iter().any(|member| matches!(member.kind,
         MemberKind::File { executable: 0o111, sha256, .. } if sha256 == Digest::of(b"synthetic darwin-cc"))));
 

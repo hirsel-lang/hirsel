@@ -84,6 +84,12 @@ def _link(archive, path, target):
     archive.addfile(link)
 
 
+def store_companions(target):
+    if target == "x86_64-unknown-linux-gnu":
+        return {"libexec/hirsel/hirsel-precompile": 0o555, "libexec/hirsel/store-precompile.hcfg": 0o644}
+    return {}
+
+
 def fixture_host(product, target):
     helper = f"runtime/{target}/fixture/hirsel-exec-helper"
     link = f"link/{target}.json"
@@ -97,6 +103,7 @@ def fixture_host(product, target):
     registration = dict(runtimes=rows, exec_helpers={target: helper}, links={target: link})
     files = {path: 0o755 if kind == "Executable" else 0o644
              for role in product["host_payload"].values() for path, kind in role.items()}
+    files.update(store_companions(target))
     files.update({row["path"]: 0o644 for row in rows})
     files.update({helper: 0o755, link: 0o644, kit: 0o644, product["hosts"][target]["llvm_library"]: 0o644})
     return host_inventory(product, target, files, registration, recipe), registration, files, recipe

@@ -1,3 +1,4 @@
+#![cfg(target_arch = "aarch64")]
 #![no_main]
 
 use hirsel_code_admission::publication::layout::Layout;
@@ -44,10 +45,6 @@ unsafe extern "C" fn main(argc: i32, argv: *const *const c_char) -> i32 {
     unsafe {
         // sigpipe-no-rust-startup: this C `main` skips Rust startup, which would ignore SIGPIPE.
         libc::signal(libc::SIGPIPE, libc::SIG_IGN);
-        receiver::run(
-            &args,
-            hirsel_store_retain_adapter,
-            &hirsel_store_retain_layout,
-        )
+        receiver::run(&args)
     }
 }

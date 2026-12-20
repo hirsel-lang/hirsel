@@ -17,6 +17,9 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'tools/toolchain-dist'))
 
 
+from fixtures.synthetic_releases import store_companions
+
+
 class HostProduct(unittest.TestCase):
     def test_synthetic_archives_conform_to_the_release_signer(self):
         from fixtures.synthetic_releases import write_release
@@ -109,12 +112,18 @@ class HostProduct(unittest.TestCase):
                                      embedded=embedded, path=f'runtime/{target}/{slot}.a'))
                 registration = dict(links={target: link}, exec_helpers={target: helper}, runtimes=rows)
                 files = {path: 0o755 for paths in product['host_payload'].values() for path in paths}
+                files.update(store_companions(target))
                 files.update({row['path']: 0o644 for row in rows})
                 kit_file = f'link/kit/{target}/crt1.o'
                 files.update({link: 0o644, helper: 0o755, kit_file: 0o644,
                               product['hosts'][target]['llvm_library']: 0o644})
                 link_record = dict(target=target, args=[kit_file], native_foreign=None, system={})
                 manifest = host_inventory(product, target, files, registration, link_record)
+                for companion in store_companions(target):
+                    missing = files.copy()
+                    del missing[companion]
+                    with self.assertRaisesRegex(ValueError, 'missing'):
+                        host_inventory(product, target, missing, registration, link_record)
                 pack = 'libexec/hirsel/pack_host'
                 self.assertEqual(manifest['roles']['serving-pack'], [pack])
                 self.assertIn(helper, manifest['roles']['assembly'])
@@ -544,6 +553,7 @@ class HostProduct(unittest.TestCase):
                            for obs, rec, emb in (runtime_flavour(cfg),)]
                 reg = dict(links={target: link}, exec_helpers={target: helper}, runtimes=rt_rows)
                 files = {p: 0o755 for paths in product['host_payload'].values() for p in paths}
+                files.update(store_companions(target))
                 files.update({r['path']: 0o644 for r in rt_rows})
                 kit_file = f'link/kit/{target}/crt1.o'
                 files.update({link: 0o644, helper: 0o755, kit_file: 0o644,
@@ -586,6 +596,7 @@ class HostProduct(unittest.TestCase):
                        for obs, rec, emb in (runtime_flavour(cfg),)]
             reg = dict(links={target: link}, exec_helpers={target: helper}, runtimes=rt_rows)
             base_files = {p: 0o755 for paths in product['host_payload'].values() for p in paths}
+            base_files.update(store_companions(target))
             base_files.update({r['path']: 0o644 for r in rt_rows})
             kit_file = f'link/kit/{target}/crt1.o'
             base_files.update({link: 0o644, helper: 0o755, kit_file: 0o644,
@@ -739,6 +750,7 @@ class HostProduct(unittest.TestCase):
                        for obs, rec, emb in (runtime_flavour(cfg),)]
             reg = dict(links={target: link}, exec_helpers={target: helper}, runtimes=rt_rows)
             base_files = {p: 0o755 for paths in product['host_payload'].values() for p in paths}
+            base_files.update(store_companions(target))
             base_files.update({r['path']: 0o644 for r in rt_rows})
             kit_file = f'link/kit/{target}/crt1.o'
             base_files.update({link: 0o644, helper: 0o755, kit_file: 0o644,

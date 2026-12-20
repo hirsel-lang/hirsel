@@ -99,7 +99,7 @@ def static_archive_rule(name: str, attrs: dict, runtime_deps, fixture_deps, slot
         host = name == "hirsel-store-retain"
         return call("hirsel_core_runtime_archives", name=f"{name}-archives",
                     library=f"//:{name}", archive_name=archive, role="host" if host else "program",
-                    darwin_program="//:store-retain-darwin-program" if host else None)
+                    darwin_program="//:store-retain-darwin-program" if host else None, arm64_only=host)
     # The embed slot uses the host allocator.
     rules = []
     # Test-only variants: allocation counting, and the embed slot with the Apple gate's

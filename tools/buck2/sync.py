@@ -507,7 +507,7 @@ def first_party(meta: dict, resolution: Resolution) -> str:
         def test_attrs(binary: str, src: pathlib.Path) -> dict:
             sdk_manifest = binary == "hirsel-cli-test-sdk_manifest"
             files_env = ({
-                              "HIRSEL_CORE_RT_ARCHIVE": "//:runtime-contained-pic", "HIRSEL_STORE_RETAIN": "//:store-retain",
+                              "HIRSEL_CORE_RT_ARCHIVE": "//:runtime-contained-pic",
                               "HIRSEL_CORE_RT_BASE_ARCHIVE": "//:runtime-base-pic",
                               "HIRSEL_DEV_TEST_DRIVER": "//:hirsel-cli-bin-hirsel",
                               "HIRSEL_CORE_RT_RECORD_ARCHIVE": "//:runtime-record-pic",
