@@ -324,12 +324,92 @@ fn normal_locals(
     Ok(take table)
 }
 
+// The wire identity is independent of the body-local shape numbers.
+// The sort suffix orders dictionaries lexically before argument hashes.
+type NormalInstance {
+    wire: Bytes,
+    rows: List[u32],
+    suffix: Bytes
+}
+
+fn normal_instance(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    graph: pack_export.GuestGraph,
+    n: u32,
+    name: String,
+) -> Result[NormalInstance, String] {
+    let mut wire: Bytes = []
+    normal_text(mut wire, name)
+    let mut rows: List[u32] = []
+    let mut dictionaries: List[String] = []
+    if let Some(template) = map.get(ids.templates, n) {
+        let params = m.functions[int.widen(template)].generics
+        let Some(args) = map.get(c.function_args, graph.members[int.widen(n)]) else {
+            return Error("missing checked CoreIR type arguments")
+        }
+        if list.len(args) != int.widen::[u32, u64](params.len) {
+            return Error("wrong CoreIR type argument count")
+        }
+        for j in 0u64 .. list.len(args) {
+            let g = m.generics[check.low(params) + j]
+            let t = if g.is_region {
+                types.UNIT
+            } else {
+                args[j]
+            }
+            let row = if let Some(layout) = declared(c, ids, t) {
+                layout.row
+            } else {
+                scalar_row(ids, t)
+            }
+            let Some(shape) = map.get(ids.data, row) else {
+                return Error(normal_problem(Layout(t)))
+            }
+            check.normal_dictionaries(m, g, shape.name, mut dictionaries)?
+            list.push(mut rows, row)
+        }
+    }
+    let mut suffix: Bytes = []
+    bytebuf.append_uleb(mut wire, list.len(dictionaries))
+    for dict in dictionaries {
+        normal_text(mut wire, dict)
+        list.push(mut suffix, 1u8)
+        for b in string.as_bytes(dict) {
+            list.append(mut suffix, [1u8, b])
+        }
+        list.push(mut suffix, 0u8)
+    }
+    list.push(mut suffix, 0u8)
+    bytebuf.append_uleb(mut wire, list.len(rows))
+    for row in rows {
+        let digest = data_digest(ids, row)?
+        list.append(mut wire, inline.as_list(digest))
+        list.append(mut suffix, inline.as_list(digest))
+    }
+    Ok(NormalInstance(wire: take wire, rows: take rows, suffix: take suffix))
+}
+
+fn instance_shapes(
+    c: check.Checked,
+    ids: Indices,
+    mut p: Plan,
+    instance: NormalInstance,
+) -> Result[(), String] {
+    for row in instance.rows {
+        let _ = normal_shape(c, ids, mut p, row, false)?
+    }
+    Ok(())
+}
+
 fn normal_member(
     m: source.syntax.Module,
     c: check.Checked,
     graph: pack_export.GuestGraph,
     ids: Indices,
     names: List[String],
+    instances: List[NormalInstance],
     n: u32,
 ) -> Result[Normalized, String] {
     let function = normal_function(m, graph, n)
@@ -357,6 +437,7 @@ fn normal_member(
     )
     let blocks = plan_blocks(w, mut p)?
     let _ = number_row(mut p.functions, n)
+    instance_shapes(c, ids, mut p, instances[int.widen(n)])?
     let _ = member_signature(c, ids, graph, mut p, n)?
     let expanded = if n < ids.direct {
         normal_signature(c, ids, c.signatures[int.widen(function)], mut p, true, check.NONE, n)?
@@ -399,6 +480,7 @@ fn normal_member(
     let functions = clone(p.functions.order)
     for k in functions {
         if k != n {
+            instance_shapes(c, ids, mut p, instances[int.widen(k)])?
             let _ = member_signature(c, ids, graph, mut p, k)?
             list.push(mut slots, normal_function(m, graph, k))
         }
@@ -433,8 +515,15 @@ fn normal_member(
     }
     bytebuf.append_uleb(mut out, list.len(p.functions.order))
     for k in p.functions.order {
-        normal_text(mut out, names[int.widen(k)])
-        list.append(mut out, [0u8, 0, 0])
+        let instance = view instances[int.widen(k)]
+        list.append(mut out, instance.wire)
+        bytebuf.append_uleb(mut out, list.len(instance.rows))
+        for row in instance.rows {
+            let Some(id) = map.get(p.shapes.ids, row) else {
+                return Error("missing CoreIR argument layout")
+            }
+            index_v14(mut out, id)
+        }
     }
     bytebuf.append_uleb(mut out, list.len(p.functions.order))
     for j in 0u64 .. list.len(p.functions.order) {
@@ -472,7 +561,15 @@ fn member_groups(
 ) -> Result[List[List[Normalized]], String] {
     let mut rows: List[Option[Normalized]] = []
     let mut callers: List[List[u32]] = []
-    for _ in names {
+    let mut instances: List[NormalInstance] = []
+    let mut seen: Map[Bytes, bool] = map.new()
+    for name in names {
+        let instance = normal_instance(m, c, ids, graph, int.narrow(list.len(instances)), name)?
+        if option.is_some(map.get(seen, instance.wire)) {
+            return Error("duplicate CoreIR instance")
+        }
+        map.insert(mut seen, clone(instance.wire), true)
+        list.push(mut instances, take instance)
         list.push(mut rows, None)
         list.push(mut callers, list.new())
     }
@@ -487,7 +584,7 @@ fn member_groups(
         if option.is_some(rows[i]) {
             continue
         }
-        let row = normal_member(m, c, graph, ids, names, id)?
+        let row = normal_member(m, c, graph, ids, names, instances, id)?
         list.push(mut pending, (id, true))
         let mut j = list.len(row.slots)
         while j > 0 {
@@ -519,7 +616,13 @@ fn member_groups(
                     || int.widen(b.function) >= list.len(m.functions) {
                     return order.compare(a.definition, b.definition)
                 }
-                check.by_definition(m, a.function, b.function)
+                let cmp = check.by_definition(m, a.function, b.function)
+                if cmp != Equal {
+                    return cmp
+                }
+                let x = normal_number(ids, a.function)
+                let y = normal_number(ids, b.function)
+                list.compare_bytes(instances[int.widen(x)].suffix, instances[int.widen(y)].suffix)
             },
         )
         list.push(mut groups, take members)
@@ -552,7 +655,7 @@ pub fn normalized(
     }
     ids.data = data_sources(m, c, ids)
     result_views(m, c, graph, mut ids)?
-    task_scalars(m, c, mut ids)?
+    scalar_shapes(m, c, mut ids)?
     for id in graph.lifted {
         let literal = view c.lifted[int.widen(id)]
         if !owned_callable(c, literal.ty) || list.is_empty(literal.captures) {
@@ -566,16 +669,8 @@ pub fn normalized(
         map.insert(mut ids.data, frame.payload.row, take payload)
     }
     let mut names: List[String] = []
-    let mut seen: Map[String, bool] = map.new()
     for k in 0u64 .. list.len(graph.members) {
-        if option.is_some(map.get(ids.templates, int.narrow::[u64, u32](k))) {
-            return Error("unsupported CoreIR generic instance")
-        }
         let name = check.normal_definition(m, graph.members[k])?
-        if option.is_some(map.get(seen, name)) {
-            return Error("duplicate CoreIR definition")
-        }
-        map.insert(mut seen, clone(name), true)
         list.push(mut names, take name)
     }
     for (target, ty) in graph.adapters {
