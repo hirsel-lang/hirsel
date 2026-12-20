@@ -1,0 +1,223 @@
+fn fixture(mode: String, hours: u64) -> Run {
+    let mut run = empty_run()
+    run.mode = clone(mode)
+    run.identity = "{\"host\":\"linux\"}"
+    run.fds = "{\"A\":{},\"B\":{}}"
+    run.complete = true
+    run.count = hours + 1
+    run.hours = hours
+    for hour in 3u64 .. hours + 1 {
+        list.push(
+            mut run.points,
+            Point(
+                seconds: float.from_int(3600 * hour),
+                values: [10000.0, 20000.0, 32.0, 1.25, 4.0, 8192.0],
+            ),
+        )
+    }
+    take run
+}
+
+@test
+fn control_envelopes_reject_drift_identity_and_missing_hours() {
+    let mut control = fixture("control", 24)
+    let frozen = result.unwrap(freeze(control))
+    let mut run = fixture("measured", 72)
+    assert(evaluate(run, frozen, true) == Ok(()))
+    run.points[10].values[5] = 8193.0
+    assert(evaluate(run, frozen, true) == Error("N4 Store resident exact equality failed"))
+    run.points[10].values[5] = 8192.0
+    run.identity = "{}"
+    assert(
+        evaluate(run, frozen, false)
+            == Error("N4 measurement profile differs from the frozen control"),
+    )
+    run.identity = clone(control.identity)
+    run.hours = 71
+    assert(evaluate(run, frozen, true) == Error("N4 missing measured hours"))
+    run.hours = 72
+    for i in 0u64 .. 70 {
+        run.points[i].values[0] = 10000.0 + float.from_int(i) * 50.0
+    }
+    assert(evaluate(run, frozen, true) == Ok(()))
+    list.truncate(mut run.points, 4)
+    for i in 0u64 .. 4 {
+        run.points[i].values[0] = 10000.0 + float.from_int(i) * 200.0
+    }
+    assert(evaluate(run, frozen, false) == Error("N4 private_pss_bytes slope exceeded"))
+    for i in 0u64 .. 22 {
+        control.points[i].values[5] = 8192.0 + float.from_int(i) * 512.0
+    }
+    assert(freeze(control) == Error("N4 Store resident control drifts"))
+    for i in 0u64 .. 22 {
+        control.points[i].values[5] = 8192.0 + float.from_int(i % 2) * 512.0
+    }
+    let noisy = result.unwrap(freeze(control))
+    assert(string.contains(noisy, "\"class\":\"zero-slope\""))
+    for i in 0u64 .. 4 {
+        run.points[i].values[0] = 10000.0
+        run.points[i].values[5] = 8192.0 - float.from_int(i) * 512.0
+    }
+    assert(evaluate(run, noisy, false) == Error("N4 Store resident slope exceeded"))
+}
+
+@test
+fn seeded_slope_and_kernel_counters_are_independent() {
+    let fields = result
+        .unwrap(memory(
+        "Pss: 71 kB\nRss: 81 kB\nPss_Anon: 41 kB\nPrivate_Clean: 3 kB\nPrivate_Dirty: 27 kB\nPrivate_Hugetlb: 9 kB\n",
+    ))
+    assert(
+        fields
+            == "\"pss_bytes\":72704,\"rss_bytes\":82944,\"private_pss_bytes\":41984,\"private_rss_bytes\":39936",
+    )
+    assert(kib("Rss: 7 MB\n", "Rss") == Error("unexpected smaps_rollup unit"))
+    let mut points: List[Point] = []
+    for i in 0u64 .. 6 {
+        let n: f64 = float.from_int(i)
+        list.push(mut points, Point(seconds: n * 3600.0, values: [n * MIB, n * 2.0 * MIB]))
+    }
+    assert(
+        leak(points)
+            == Ok(Some(
+                "N4 private-memory slope exceeded 1.000 MiB/h: private_pss_bytes=1.000 MiB/h, private_rss_bytes=2.000 MiB/h",
+            )),
+    )
+    for i in 0u64 .. 6 {
+        points[i].values[1] = 0.0
+    }
+    assert(leak(points) == Ok(None))
+    region r {
+        let forged = result
+            .unwrap(std.json.parse(
+            r,
+            "{\"kind\":\"positive_rejected\",\"diagnostic\":\"rejected\"}",
+        ))
+        assert(positive_row(mut points, forged, 7) == Error("N4 positive control slopes passed"))
+    }
+}
+
+fn place(id: u64, fd: u64, pins: u64) -> String {
+    "{\"pid\":\(id),\"device\":\(id),\"cgroup\":\"group-\(id)\",\"store_id\":\"\(id)\",\"fds\":{\"pipe\":\(fd)},\"closed_fds\":[],\"start_tick\":42,\"cgroup_events\":{\"oom_kill\":0},\"pins\":\(pins),\"leases\":0,\"open_snapshots\":0,\"retired_packs\":0,\"debris\":0,\"m_files\":0,\"resident_bytes\":8192,\"vmas\":10,\"p99_ms\":4,\"private_pss_bytes\":32,\"private_rss_bytes\":64,\"space_amplification\":1}"
+}
+
+fn sample_row(a: String, b: String, at: u64) -> String {
+    "{\"kind\":\"sample\",\"elapsed_s\":\(at),\"hour\":0,\"places\":{\"A\":\(a),\"B\":\(b)},\"events\":[{\"event\":\"sigkill\"},{\"event\":\"enospc\"}]}"
+}
+
+const AT: String = "2026-01-01T00:00:00.000Z"
+
+const START: String =
+    "{\"kind\":\"start\",\"identity\":{},\"profile\":{\"mode\":\"dry\",\"required_events\":{\"sigkill\":1,\"enospc\":1}}}"
+
+const COMPLETE: String = "{\"kind\":\"complete\"}"
+
+fn receive(mut run: Run, raw: String) -> Result[(), String] {
+    region r {
+        let row = std.json.parse(r, raw) ?=> |_| "invalid JSON"
+        observe(mut run, row, true)?
+    }
+    Ok(())
+}
+
+@test
+fn exact_checks_cover_both_places_and_crash_counts() {
+    let a = place(1, 1, 0)
+    let b = place(2, 1, 0)
+    let mut run = empty_run()
+    result.unwrap(receive(mut run, START))
+    assert(
+        receive(mut run, COMPLETE)
+            == Error("N4 expected 1 sigkill and 1 enospc events, observed 0 and 0"),
+    )
+    assert(
+        receive(mut run, sample_row(a, a, 0))
+            == Error("N4 Places share a process, cgroup, volume or Store ID"),
+    )
+    assert(
+        receive(mut run, sample_row(a, place(2, 1, 1), 0))
+            == Error("N4 Place B quiescent resources: pins"),
+    )
+    result.unwrap(receive(mut run, sample_row(a, b, 0)))
+    assert(receive(mut run, sample_row(a, b, 0)) == Error("N4 sample times are out of order"))
+    assert(receive(mut run, sample_row(place(3, 1, 0), b, 1)) == Error("N4 Place A restarted"))
+    assert(receive(mut run, sample_row(a, place(2, 2, 0), 1)) == Error("N4 descriptors changed"))
+    result.unwrap(receive(mut run, COMPLETE))
+}
+
+@test
+fn linked_receipts_require_completion_and_reject_substitution(root: Dir) waits {
+    let mut name = string.with_capacity(host.TEMP_NAME_SPARE_BYTES)
+    let d = result.unwrap(std.dir.create_temp(root, mut name))
+    let mut b = book()
+    let _ = result.unwrap(emit(d, AT, mut b, START))
+    let _ = result.unwrap(emit(d, AT, mut b, sample_row(place(1, 1, 0), place(2, 1, 0), 1)))
+    let mut run = empty_run()
+    assert(audit(d, "check", false, mut run) == Error("N4 run has no completion receipt"))
+    run = empty_run()
+    assert(audit(d, "check", true, mut run) == Ok("N4 check: 1 healthy samples"))
+    let _ = result.unwrap(emit(d, AT, mut b, COMPLETE))
+    run = empty_run()
+    assert(audit(d, "check", false, mut run) == Ok("N4 check: 1 healthy samples"))
+    assert(save(d, "envelope", "{}") == Ok(()))
+    assert(save(d, "envelope", "changed") == Error("freeze requires a fresh envelope path"))
+    assert(load(d, "envelope") == Ok("{}\n"))
+    let prior = result.unwrap(load(d, filename(1)))
+    result.unwrap(std.file.replace(d, filename(2), string.as_bytes(prior)))
+    run = empty_run()
+    assert(audit(d, "chain", false, mut run) == Error("receipt chain failed at 00000002.json"))
+    result.unwrap(std.dir.remove_all(root, name))
+}
+
+@test
+fn history_rejects_bad_ack_and_distinguishes_both_recovery_outcomes(root: Dir) waits {
+    let mut name = string.with_capacity(host.TEMP_NAME_SPARE_BYTES)
+    let d = result.unwrap(std.dir.create_temp(root, mut name))
+    let _ = result.unwrap(fresh(d, "evidence"))
+    let mut s = Session(run: empty_run(), receipts: book(), frozen: "", a: history(), b: history())
+    let begin = "{\"kind\":\"begin\",\"name\":\"A\"}"
+    assert(handle(d, d, AT, mut s, begin) == Ok("1"))
+    assert(
+        handle(d, d, AT, mut s, "{\"kind\":\"ack\",\"name\":\"A\",\"op\":1,\"chain\":2}")
+            == Error("durable acknowledgement has a different commit chain"),
+    )
+    assert(handle(d, d, AT, mut s, begin) == Error("previous operation is unresolved"))
+    let empty =
+        "{\"kind\":\"verify\",\"name\":\"A\",\"state\":{\"last\":0,\"chain\":0,\"rows\":{},\"blobs\":{},\"events\":{}}}"
+    let lost = result.unwrap(handle(d, d, AT, mut s, empty))
+    assert(string.contains(lost, "\"recovered_unacknowledged\":false"))
+    assert(handle(d, d, AT, mut s, begin) == Ok("2"))
+    let recovered = result
+        .unwrap(handle(
+        d,
+        d,
+        AT,
+        mut s,
+        "{\"kind\":\"verify\",\"name\":\"A\",\"state\":{\"last\":2,\"chain\":2,\"rows\":{\"2\":7},\"blobs\":{\"2\":\"48651e4eedb76f55fbfb22cdfec66638450821f3d22d4d4d751fc6eff11e2ecd\"},\"events\":{\"0\":2}}}",
+    ))
+    assert(string.contains(recovered, "\"recovered_unacknowledged\":true"))
+    if let Ok(_) = handle(d, d, AT, mut s, empty) {
+        fail("lost a recovered write")
+    }
+    let log = result.unwrap(load(d, "evidence/A-history.jsonl"))
+    assert(string.contains(log, "\"kind\":\"lost_unacknowledged\""))
+    assert(string.contains(log, "\"kind\":\"recovered\""))
+    assert(!string.contains(log, "durable_ack"))
+    result.unwrap(std.dir.remove_all(root, name))
+}
+
+@test
+fn bounded_history_matches_the_commit_and_trim_vector() {
+    let mut h = history()
+    for i in 1u64 .. 82 {
+        h.sent = i
+        if i != 40 {
+            advance(mut h)
+        }
+    }
+    assert(h.chain == 15610041479950262521)
+    assert(
+        std.sha256.hex(string.as_bytes(state(h)))
+            == "129788115b75277b7d9db9048896dd8fab8367a3fc422e78e3b1ed1fff4ffe0b",
+    )
+}

@@ -1,15 +1,28 @@
 # Linux Store soak
 
-Build a native Store workload against the same checkout's glibc runtime. Use an installed Hirsel distribution for the operator commands, which need its Store helpers.
+Build the monitor and seeded leak control from the repository root. Set `BIN` and `RUN_PARENT` to absolute directories. The monitor resolves receipt directories and envelope files relative to its working directory. Only the seeded control needs access to its own Linux process counters.
 
 ```sh
-python3 tools/buck2/prepare.py
-.buck2/bin/buck2 build -j 6 --show-output //:hirsel-cli-bin-hirsel //:runtime-pic //:hirsel-toolchain
-python3 tools/store-soak/build.py "$DRIVER" "$RUNTIME" "$BIN/soak-place" --cc tools/buck2/toolchains/llvm-files/bin/hirsel-clang
-python3 tools/store-soak/gates.py positive "$RUN_PARENT/positive"
+HIRSEL="$HOME/.cache/hirsel/self-host/hirsel"
+mkdir -p "$BIN" "$RUN_PARENT"
+"$HIRSEL" test tools/store-soak --frozen --all --backend direct --grant Fs -j 2
+"$HIRSEL" build tools/store-soak --frozen --backend direct --no-debug-bundle \
+  --entry local/store_soak@1/main/soak --grant Stdin --grant Stdout --grant Stderr \
+  --grant Clock --dir . -o "$BIN/soak"
+"$HIRSEL" build tools/store-soak --frozen --backend direct --no-debug-bundle \
+  --entry local/store_soak@1/main/seed --grant Clock --dir . \
+  --grant ReadOnlyDir=/proc/self --grant Stderr -o "$BIN/soak-positive"
+(cd "$RUN_PARENT" && "$BIN/soak-positive")
 ```
 
-The last command must exit 1 with the private-memory slope diagnostic. The supervisor independently checks its receipt chain and recomputes the rejection before it starts any run.
+The last command creates a fresh `positive/` directory and must exit 1 with the private-memory slope diagnostic. Verify the six samples and rejection with the monitor. The supervisor repeats this check before starting a run.
+
+Build the workload with a Store-capable driver, the checkout's glibc runtime and its C linker driver. Set `BUNDLE` to an installed Hirsel distribution containing the launcher and Store helpers.
+
+```sh
+(cd "$RUN_PARENT" && "$BIN/soak" proof positive)
+python3 tools/store-soak/build.py "$DRIVER" "$RUNTIME" "$BIN/soak-place" --cc "$CC"
+```
 
 Mount a private 128 MiB tmpfs for Place B and leave Place A and the evidence on a different device. Use a fresh run path. Run under a user systemd service with a delegated memory controller so each Place has its own cgroup with a 2 GiB limit and no swap.
 
@@ -19,16 +32,16 @@ sudo mount -t tmpfs -o size=128m,mode=0700,uid="$(id -u)",gid="$(id -g)",nosuid,
 systemd-run --user --unit=hirsel-store-soak-dry --wait --pipe --collect \
   -p Delegate=yes --working-directory="$PWD" \
   python3 "$PWD/tools/store-soak/supervise.py" dry --revision "$(git rev-parse HEAD)" \
-  --run "$RUN_PARENT/dry" --pressure-volume "$PRESSURE" \
+  --run "$RUN_PARENT/dry" --pressure-volume "$PRESSURE" --soak "$BIN/soak" \
   --place "$BIN/soak-place" --hirsel "$BUNDLE/hirsel" --positive "$RUN_PARENT/positive"
-python3 tools/store-soak/gates.py check "$RUN_PARENT/dry/receipts"
+(cd "$RUN_PARENT" && "$BIN/soak" check dry/receipts)
 ```
 
 The dry run takes about two minutes after warm-up. It runs a crash with one unacknowledged operation in flight and natural ENOSPC during a checkpoint. Change the crash offset with `--dry-crash`. Preserve each fault copy and both external acknowledgement ledgers under the run's `evidence/` directory. Use a fresh mount or empty Place B directory for the next run.
 
-Use `control` with a new run directory and remove `--wait --pipe` to run 24 hours independently of SSH. The detached unit emits its logs through `journalctl --user -u UNIT`. Run `sync_receipts.py USER@HOST:/absolute/run/receipts LOCAL_DIRECTORY` on the receiving host to copy atomic receipt files every 30 seconds. `gates.py check --live RECEIPTS` verifies the current prefix.
+Use `control` with a new run directory and remove `--wait --pipe` to run 24 hours independently of SSH. The detached unit emits its logs through `journalctl --user -u UNIT`. On the receiving host, copy atomic receipts every 30 seconds with `python3 tools/store-soak/sync_receipts.py --soak "$BIN/soak" USER@HOST:/absolute/run/receipts control/receipts`. Run `"$BIN/soak" check --live control/receipts` to verify the current prefix.
 
-After 24 hours, freeze a complete control with `gates.py freeze RECEIPTS ENVELOPES.json`. Use `measured --envelopes ENVELOPES.json` to start a 72-hour run with the same executable, host and workload. Compare complete measured receipts with `gates.py evaluate RECEIPTS ENVELOPES.json`. Each full day includes two-hourly Place B crashes, isolated pressure at hour 12 and a sample every hour.
+After 24 hours, run `"$BIN/soak" freeze control/receipts envelopes.json` from the run parent. Use `measured --envelopes "$RUN_PARENT/envelopes.json"` to start a 72-hour run with the same executable, host and workload. Compare complete measured receipts with `"$BIN/soak" evaluate measured/receipts envelopes.json` from the run parent. Each full day includes two-hourly Place B crashes, isolated pressure at hour 12 and a sample every hour.
 
 The corresponding Store contents are checked against a separately maintained model, including the commit chain, bounded logical rows, SHA-256 of observed blob bytes, and trimmed events. At each quiescent point the sampler uses Linux anonymous PSS and private clean, dirty and huge-page RSS from `smaps_rollup`. It records the full PSS and RSS alongside them. Allocated Store bytes exclude preserved copies. The limit on Store resident charge is 768 MiB. The declared absolute runtime ceilings are 2 GiB private PSS and RSS, 4,096 VMAs, 128× allocated-to-logical Store bytes and 1,000 ms rolling p99. Frozen noisy limits come from hours 3 through 24. The memory slope ceiling is 1 MiB/h. Exact checks run at each post-drain sample.
 

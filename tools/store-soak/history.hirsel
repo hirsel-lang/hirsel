@@ -1,0 +1,166 @@
+type History {
+    sent: u64,
+    pending: bool,
+    last: u64,
+    chain: u64,
+    next_event: u64,
+    acked: u64,
+    rows: List[u64],
+    blobs: List[String],
+    events: List[u64]
+}
+
+fn history() -> History {
+    let mut rows: List[u64] = []
+    let mut blobs: List[String] = []
+    let mut events: List[u64] = []
+    list.fill(mut rows, 64, 0)
+    list.fill(mut events, 32, 0)
+    for i in 0u64 .. 8 {
+        list.push(mut blobs, "")
+    }
+    History(
+        sent: 0,
+        pending: false,
+        last: 0,
+        chain: 0,
+        next_event: 0,
+        acked: 0,
+        rows: take rows,
+        blobs: take blobs,
+        events: take events,
+    )
+}
+
+fn advance(mut h: History) {
+    let op = h.sent
+    h.last = op
+    h.chain = int.wrapping_add(int.wrapping_mul(h.chain, 1099511628211), op)
+    h.rows[op % 64] = op * 3 + 1
+    if op % 4 == 0 {
+        h.rows[(op + 17) % 64] = 0
+    }
+    let mut payload: Bytes = list.with_capacity(12288)
+    for i in 0u64 .. 12288 {
+        list.push(mut payload, int.narrow((op + i * 17) % 251))
+    }
+    h.blobs[op % 8] = std.sha256.hex(payload)
+    h.events[h.next_event % 32] = op
+    h.next_event += 1
+    h.pending = false
+}
+
+fn member(mut out: String, k: u64, value: String) {
+    if !string.ends_with(out, "{") {
+        string.push(mut out, ",")
+    }
+    string.push(mut out, "\"\(k)\":\(value)")
+}
+
+fn state(h: History) -> String {
+    let mut s = "{\"blobs\":{"
+    for i in 0u64 .. 8 {
+        if h.blobs[i] != "" {
+            member(mut s, i, std.json.quote(h.blobs[i]))
+        }
+    }
+    string.push(mut s, "},\"chain\":\(h.chain),\"events\":{")
+    for i in int.saturating_sub(h.next_event, 32) .. h.next_event {
+        member(mut s, i, "\(h.events[i%32])")
+    }
+    string.push(mut s, "},\"last\":\(h.last),\"rows\":{")
+    for i in 0u64 .. 64 {
+        if h.rows[i] != 0 {
+            member(mut s, i, "\(h.rows[i])")
+        }
+    }
+    string.push(mut s, "}}")
+    take s
+}
+
+fn ledger(
+    d: Dir,
+    at: String,
+    name: String,
+    kind: String,
+    op: u64,
+    extra: String,
+) -> Result[(), String] waits {
+    let line = "{\"at\":\"\(at)\"\(extra),\"kind\":\"\(kind)\",\"op\":\(op)}\n"
+    let mut f = host.open(d, "evidence/\(name)-history.jsonl", Append) ?=> |_| "cannot open history"
+    host.write(mut f, string.as_bytes(line)) ?=> |_| "cannot append history"
+    host.sync(mut f) ?=> |_| "cannot sync history"
+    host.close(take f) ?=> |_| "cannot close history"
+    Ok(())
+}
+
+fn record(
+    d: Dir,
+    at: String,
+    mut h: History,
+    row: std.json.Json,
+    kind: String,
+    name: String,
+) -> Result[String, String] waits {
+    if kind == "begin" {
+        if h.pending {
+            return Error("previous operation is unresolved")
+        }
+        ledger(d, at, name, "send", h.sent + 1, "")?
+        h.sent += 1
+        h.pending = true
+        return Ok("\(h.sent)")
+    }
+    if kind == "ack" {
+        if !h.pending || integer(row, "op")? != h.sent {
+            return Error("unexpected operation")
+        }
+        let chain = integer(row, "chain")?
+        if int.wrapping_add(int.wrapping_mul(h.chain, 1099511628211), h.sent) != chain {
+            return Error("durable acknowledgement has a different commit chain")
+        }
+        ledger(d, at, name, "durable_ack", h.sent, ",\"chain\":\(chain)")?
+        advance(mut h)
+        h.acked += 1
+        return Ok("null")
+    }
+    let actual = field(row, "state")?
+    let pending = h.pending
+    let recovered = pending && integer(actual, "last")? == h.sent
+    let mut candidate = clone(h)
+    if recovered {
+        advance(mut candidate)
+    }
+    let expected = state(candidate)
+    let mut found = string.new()
+    let mut want = string.new()
+    encode(mut found, actual, false)?
+    region r {
+        let doc = std.json.parse(r, expected) ?=> |_| "invalid model"
+        encode(mut want, doc, false)?
+    }
+    if want != found {
+        return Error(
+            "history mismatch after \(h.acked) durable acks: expected last op \(candidate.last), observed \(integer(actual,"last")?)",
+        )
+    }
+    if pending {
+        let event = if recovered {
+            "recovered"
+        } else {
+            "lost_unacknowledged"
+        }
+        ledger(d, at, name, event, h.sent, "")?
+        h = take candidate
+        h.pending = false
+    }
+    let digest = std.sha256.hex(string.as_bytes(expected))
+    let flag = if recovered {
+        "true"
+    } else {
+        "false"
+    }
+    Ok(
+        "{\"last_op\":\(h.last),\"acked\":\(h.acked),\"state_sha256\":\"\(digest)\",\"acked_loss\":0,\"recovered_unacknowledged\":\(flag)}",
+    )
+}

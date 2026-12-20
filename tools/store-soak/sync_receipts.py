@@ -5,13 +5,12 @@ from pathlib import Path
 import subprocess
 import time
 
-from observe import receipts
-
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("source", help="SSH host and absolute remote receipts directory")
     parser.add_argument("destination", type=Path)
+    parser.add_argument("--soak", type=Path, required=True)
     args = parser.parse_args()
     args.destination.mkdir(parents=True, exist_ok=True)
     while True:
@@ -23,8 +22,9 @@ def main():
         if transfer.returncode != 0:
             raise SystemExit(f"receipt sync failed with rsync exit {transfer.returncode}")
         if any(args.destination.glob("*.json")):
-            rows = receipts(args.destination)
-            if rows[-1]["kind"] in {"failed", "complete"}:
+            kind = subprocess.check_output([args.soak.resolve(), "chain", "."],
+                                           cwd=args.destination, text=True).strip()
+            if kind in {"failed", "complete"}:
                 return
         time.sleep(30)
 

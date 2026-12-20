@@ -1,0 +1,186 @@
+type Session {
+    run: Run,
+    receipts: Book,
+    frozen: String,
+    a: History,
+    b: History
+}
+
+fn evaluate(run: Run, raw: String, complete: bool) -> Result[(), String] {
+    region r {
+        let frozen = std.json.parse(r, raw) ?=> |_| "invalid envelopes"
+        measured(run, frozen, complete)?
+    }
+    Ok(())
+}
+
+fn handle(
+    root: Dir,
+    d: Dir,
+    at: String,
+    mut s: Session,
+    raw: String,
+) -> Result[String, String] waits {
+    region r {
+        let row = std.json.parse(r, raw) ?=> |_| "invalid supervisor command"
+        let kind = label(row, "kind")?
+        if kind == "configure" {
+            if s.run.mode != "" || s.frozen != "" {
+                return Error("late configuration")
+            }
+            s.frozen = object(row, "envelopes")?
+            return Ok("null")
+        }
+        if kind == "memory" {
+            return Ok("{\(memory(label(row,"smaps")?)?)}")
+        }
+        if kind == "begin" || kind == "ack" || kind == "verify" {
+            let name = label(row, "name")?
+            if name == "A" {
+                return record(root, at, mut s.a, row, kind, name)
+            }
+            if name == "B" {
+                return record(root, at, mut s.b, row, kind, name)
+            }
+            return Error("unknown Place")
+        }
+        if kind != "failed" {
+            let before = list.len(s.run.points)
+            observe(mut s.run, row, true)?
+            if (s.run.mode == "measured") != (s.frozen != "") {
+                return Error("measured mode requires frozen envelopes")
+            }
+            if s.run.complete && s.run.count == 0 {
+                return Error("N4 run contains no samples")
+            }
+            if s.frozen != ""
+                && (s.run.count <= 1 || list.len(s.run.points) != before || s.run.complete) {
+                evaluate(s.run, s.frozen, s.run.complete)?
+            }
+        } else {
+            s.run.complete = true
+        }
+    }
+    Ok(std.json.quote(emit(d, at, mut s.receipts, raw)?))
+}
+
+fn monitor(root: Dir, c: Clock, input: Stdin, out: Stdout) -> Result[String, String] waits {
+    let d = fresh(root, "receipts")?
+    let mut s = Session(run: empty_run(), receipts: book(), frozen: "", a: history(), b: history())
+    let mut pending: Bytes = []
+    loop {
+        if let Some(end) = list.find_byte(pending, 0, list.len(pending), 10) {
+            let line = string.from_utf8(clone(list.slice(pending, 0, end)))
+                ?=> |_| "non-UTF8 supervisor command"
+            pending = clone(list.slice(pending, end + 1, list.len(pending)))
+            let answer = match handle(root, d, now(c), mut s, line) {
+                Ok(take reply) => take reply,
+                Error(take why) => {
+                    let _ = emit(
+                        d,
+                        now(c),
+                        mut s.receipts, "{\"kind\":\"failed\",\"error\":\(std.json.quote(why))}",
+                    )?
+                    return Error(take why)
+                },
+            }
+            stdout.write(out, "\(answer)\n") ?=> |_| "supervisor channel closed"
+            if s.run.complete {
+                return Ok("")
+            }
+        } else {
+            list.reserve(mut pending, 65536)
+            if (stdin.read(input, mut pending, Never) ?=> |_| "cannot read supervisor") == 0 {
+                return Error("supervisor closed before completion")
+            }
+        }
+    }
+    Error("unreachable")
+}
+
+fn save(root: Dir, path: String, raw: String) -> Result[(), String] waits {
+    let d = if let Some(parent) = std.path.parent(path) {
+        folder(root, parent)?
+    } else {
+        root
+    }
+    let name = std.path.name(path)
+    let Error(NotFound) = host.stat(d, name) else {
+        return Error("freeze requires a fresh envelope path")
+    }
+    std.file.replace(d, name, string.as_bytes("\(raw)\n")) ?=> |_| "cannot commit envelopes"
+    Ok(())
+}
+
+fn command(
+    root: Dir,
+    c: Clock,
+    input: Stdin,
+    out: Stdout,
+    a: List[String],
+    live: bool,
+) -> Result[String, String] waits {
+    if list.len(a) == 1 && a[0] == "monitor" && !live {
+        return monitor(root, c, input, out)
+    }
+    if list.len(a) < 2 {
+        return Error("expected proof, check, freeze, evaluate or chain and a receipt directory")
+    }
+    let cmd = view a[0]
+    if live && cmd != "check" && cmd != "evaluate" {
+        return Error("only check and evaluate allow --live")
+    }
+    if (list.len(a) == 2 && list.contains(["chain", "proof", "check"], cmd))
+        || (list.len(a) == 3 && (cmd == "freeze" || cmd == "evaluate")) {
+        let mut run = empty_run()
+        let result = audit(folder(root, a[1])?, cmd, live, mut run)?
+        if cmd == "freeze" {
+            save(root, a[2], freeze(run)?)?
+        }
+        if cmd == "evaluate" {
+            evaluate(run, load(root, a[2])?, !live)?
+        }
+        return Ok(take result)
+    }
+    Error("invalid command or missing envelope path")
+}
+
+pub fn soak(
+    argv: Args,
+    input: Stdin,
+    out: Stdout,
+    err: Stderr,
+    c: Clock,
+    root: Dir,
+) -> Result[(), Exit] waits {
+    let (a, live) = arguments(argv)
+    match command(root, c, input, out, a, live) {
+        Ok(msg) => {
+            if msg != "" {
+                stdout.write(out, "\(msg)\n") ?=> |_| Exit(status: 74)
+            }
+            Ok(())
+        },
+        Error(why) => {
+            let _ = stderr.write(err, "\(why)\n")
+            Error(Exit(status: 1))
+        },
+    }
+}
+
+fn arguments(argv: Args) -> (List[String], bool) {
+    let mut words: List[String] = []
+    let mut live = false
+    for i in 0u64 .. args.len(argv) {
+        let Some(w) = args.get(argv, i) else {
+            break
+        }
+        let word = string.from(w)
+        if word == "--live" {
+            live = true
+        } else {
+            list.push(mut words, take word)
+        }
+    }
+    (take words, live)
+}

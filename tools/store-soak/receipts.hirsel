@@ -1,0 +1,219 @@
+fn field(row: std.json.Json, k: String) -> Result[View[std.json.Json], String] in row {
+    let Some(v) = std.json.field(row, k) else {
+        return Error("missing \(k)")
+    }
+    Ok(v)
+}
+
+fn integer(row: std.json.Json, k: String) -> Result[u64, String] {
+    Ok(std.json.u64_field(row, k) ?=> |_| "invalid \(k)")
+}
+
+fn label(row: std.json.Json, k: String) -> Result[String, String] {
+    Ok(std.json.text_field(row, k) ?=> |_| "invalid \(k)")
+}
+
+fn number(row: std.json.Json, k: String) -> Result[f64, String] {
+    let n = std.json.f64_field(row, k) ?=> |_| "invalid \(k)"
+    if !float.is_finite(n) {
+        return Error("nonfinite \(k)")
+    }
+    Ok(n)
+}
+
+fn decimal(n: f64) -> String {
+    let mut s = string.new()
+    std.float.push_json_f64(mut s, n)
+    take s
+}
+
+// Keep integer spellings intact, including commit chains above 2^53.
+fn encode(mut out: String, x: std.json.Json, unsigned: bool) -> Result[(), String] {
+    match x {
+        Obj(ms) => {
+            let mut keys: List[String] = []
+            for m in ms {
+                list.push(mut keys, clone(text.as_string(m.key)))
+            }
+            list.sort_ordered(mut keys)
+            string.push(mut out, "{")
+            let mut first = true
+            for i in 0u64 .. list.len(keys) {
+                let key = view keys[i]
+                if i != 0 && key == keys[i - 1] {
+                    return Error("duplicate JSON field \(key)")
+                }
+                if unsigned && key == "sha256" {
+                    continue
+                }
+                if !first {
+                    string.push(mut out, ",")
+                }
+                first = false
+                std.json.push_quoted(mut out, key)
+                string.push(mut out, ":")
+                encode(mut out, field(x, key)?, false)?
+            }
+            string.push(mut out, "}")
+        },
+        Arr(xs) => {
+            string.push(mut out, "[")
+            let mut first = true
+            for v in xs {
+                if !first {
+                    string.push(mut out, ",")
+                }
+                first = false
+                encode(mut out, v, false)?
+            }
+            string.push(mut out, "]")
+        },
+        _ => std.json.push_json(mut out, x),
+    }
+    Ok(())
+}
+
+fn object(row: std.json.Json, k: String) -> Result[String, String] {
+    let v = std.json.object_field(row, k) ?=> |_| "invalid \(k)"
+    let mut s = string.new()
+    encode(mut s, v, false)?
+    Ok(take s)
+}
+
+type Book {
+    seq: u64,
+    last: String
+}
+
+fn book() -> Book {
+    Book(seq: 0, last: "")
+}
+
+fn filename(seq: u64) -> String {
+    let n = "\(seq)"
+    let mut name = string.new()
+    if string.byte_len(n) < 8 {
+        string.push_repeat(mut name, "0", 8 - string.byte_len(n))
+    }
+    "\(name)\(n).json"
+}
+
+fn now(c: Clock) -> String {
+    let mut s = string.new()
+    result
+        .unwrap(std.time.push_rfc3339(
+        mut s,
+        option.unwrap(std.time.from_unix_ms(host.wall_ms(c))),
+        0,
+        3,
+    ))
+    take s
+}
+
+fn emit(d: Dir, at: String, mut b: Book, raw: String) -> Result[String, String] waits {
+    let n = b.seq + 1
+    let prev = if b.seq == 0 {
+        "null"
+    } else {
+        std.json.quote(b.last)
+    }
+    let body = string.slice(raw, 1, string.byte_len(raw))
+    let source = "{\"at\":\"\(at)\",\"seq\":\(n),\"previous_sha256\":\(prev),\(body)"
+    let mut line = string.new()
+    region r {
+        let row = std.json.parse(r, source) ?=> |_| "invalid receipt"
+        if option.is_some(std.json.field(row, "sha256")) {
+            return Error("reserved receipt field")
+        }
+        encode(mut line, row, false)?
+    }
+    let digest = std.sha256.hex(string.as_bytes(line))
+    string.truncate(mut line, string.byte_len(line) - 1)
+    string.push(mut line, ",\"sha256\":\"\(digest)\"}\n")
+    std.file.replace(d, filename(n), string.as_bytes(line)) ?=> |_| "cannot commit receipt \(n)"
+    b.seq = n
+    b.last = clone(digest)
+    Ok(take digest)
+}
+
+fn verify(mut b: Book, row: std.json.Json) -> Result[(), String] {
+    let mut s = string.new()
+    encode(mut s, row, true)?
+    let sum = std.sha256.hex(string.as_bytes(s))
+    let prev = field(row, "previous_sha256")?
+    let linked = match prev {
+        Null => b.seq == 0,
+        Str(value) => b.seq > 0 && text.as_string(value) == b.last,
+        _ => false,
+    }
+    if !linked || integer(row, "seq")? != b.seq + 1 || label(row, "sha256")? != sum {
+        return Error("receipt chain failed at \(filename(b.seq+1))")
+    }
+    b.seq += 1
+    b.last = take sum
+    Ok(())
+}
+
+fn load(d: Dir, path: String) -> Result[String, String] waits {
+    let mut raw = string.new()
+    std.file.read_string(d, mut raw, path) ?=> |_| "cannot read \(path)"
+    Ok(take raw)
+}
+
+fn folder(d: Dir, path: String) -> Result[Dir, String] waits {
+    if path == "." {
+        return Ok(d)
+    }
+    Ok(std.dir.narrow(d, path) ?=> |_| "cannot open directory \(path)")
+}
+
+fn fresh(d: Dir, path: String) -> Result[Dir, String] waits {
+    std.dir.create_dir(d, path) ?=> |_| "expected fresh directory \(path)"
+    folder(d, path)
+}
+
+fn audit(d: Dir, cmd: String, live: bool, mut run: Run) -> Result[String, String] waits {
+    let mut entries: List[std.dir.Entry] = []
+    std.dir.list(d, mut entries, None) ?=> |_| "cannot list receipts"
+    let mut b = book()
+    let mut kind = string.new()
+    let mut points: List[Point] = []
+    for entry in entries {
+        if !string.ends_with(entry.name, ".json") {
+            continue
+        }
+        if filename(b.seq + 1) != entry.name {
+            return Error("receipt chain failed at \(entry.name)")
+        }
+        let raw = load(d, entry.name)?
+        region r {
+            let row = std.json.parse(r, raw) ?=> |_| "invalid \(entry.name)"
+            verify(mut b, row)?
+            kind = label(row, "kind")?
+            if cmd == "proof" {
+                positive_row(mut points, row, b.seq)?
+            } else if cmd != "chain" {
+                observe(mut run, row, cmd == "evaluate" || cmd == "freeze")?
+            }
+        }
+    }
+    if b.seq == 0 {
+        return Error("no receipts")
+    }
+    if cmd == "chain" {
+        return Ok(take kind)
+    }
+    if cmd == "proof" {
+        if b.seq != 7 {
+            return Error("N4 positive control proof is incomplete")
+        }
+        return Ok(clone(b.last))
+    }
+    if !live && !run.complete {
+        return Error("N4 run has no completion receipt")
+    }
+    if run.count == 0 {
+        return Error("N4 run contains no samples")
+    }
+    Ok("N4 \(cmd): \(run.count) healthy samples")
+}

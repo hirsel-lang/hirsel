@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Run two native glibc Places under a delegated systemd user service."""
 import argparse
-from collections import deque
+from collections import Counter, deque
 from datetime import datetime, timedelta, timezone
 import errno
 from hashlib import file_digest
@@ -13,12 +13,10 @@ import re
 import select
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import time
-
-from gates import check_positive, exact, measured
-from observe import History, Receipts, resources, utc_now, wait_until
 
 MIB = 1024**2
 HOUR = 3600
@@ -29,6 +27,62 @@ MEASURE_FIELDS = (
     "logical_bytes", "resident_bytes", "pins", "open_snapshots", "export_leases",
     "scrub_leases", "prev_first", "first_live", "tail",
 )
+
+
+def request(monitor, kind, **fields):
+    monitor.stdin.write(json.dumps(dict(kind=kind, **fields), allow_nan=False) + "\n")
+    monitor.stdin.flush()
+    reply = monitor.stdout.readline()
+    if not reply:
+        raise RuntimeError(f"Store monitor stopped during {kind}, exit {monitor.wait(timeout=IO_DEADLINE)}")
+    value = json.loads(reply)
+    if kind in ("start", "sample", "complete", "failed"):
+        print(f"{kind} {value}", flush=True)
+    return value
+
+
+def descriptors(proc, store):
+    counts = Counter()
+    closed = []
+    for fd in (proc / "fd").iterdir():
+        target = fd.readlink().as_posix()
+        if target.endswith(" (deleted)"):
+            closed.append(target)
+        if target.startswith(("socket:[", "pipe:[", "anon_inode:")):
+            kind = target.split(":", 1)[0]
+            if kind == "anon_inode":
+                kind = target
+        else:
+            mode = fd.stat().st_mode
+            if stat.S_ISDIR(mode):
+                kind = "directory"
+            elif stat.S_ISCHR(mode):
+                kind = "character"
+            elif target.startswith(str(store) + "/"):
+                kind = "store:" + Path(target).name.split("-")[0].removesuffix(" (deleted)")
+            else:
+                kind = "file"
+        counts[kind] += 1
+    return dict(counts), sorted(closed)
+
+
+def resources(pid, group, store, monitor):
+    proc = Path(f"/proc/{pid}")
+    # Field 22 of /proc/PID/stat, after the command in parentheses.
+    start_tick = int((proc / "stat").read_text().rsplit(")", 1)[1].split()[19])
+    with (proc / "maps").open() as maps:
+        vmas = sum(1 for _ in maps)
+    fds, closed = descriptors(proc, store)
+    uptime = float(Path("/proc/uptime").read_text().split()[0])
+    events = (group / "memory.events").read_text().splitlines()
+    memory = request(monitor, "memory", smaps=(proc / "smaps_rollup").read_text())
+    return dict(memory, pid=pid, start_tick=start_tick,
+                uptime_s=round(uptime - start_tick / os.sysconf("SC_CLK_TCK"), 3),
+                vmas=vmas, fds=fds, closed_fds=closed,
+                cgroup=str(group.relative_to("/sys/fs/cgroup")),
+                cgroup_bytes=int((group / "memory.current").read_text()),
+                cgroup_peak_bytes=int((group / "memory.peak").read_text()),
+                cgroup_events={name: int(n) for name, n in map(str.split, events)})
 
 
 def child_groups():
@@ -68,14 +122,14 @@ def fill_until_enospc(path):
 
 
 class Place:
-    def __init__(self, name, executable, launcher, group, store, evidence):
+    def __init__(self, name, executable, launcher, group, store, evidence, monitor):
         self.name = name
         self.executable = executable
         self.launcher = launcher
         self.group = group
         self.store = store
         self.evidence = evidence
-        self.history = History(evidence / f"{name}-history.jsonl")
+        self.monitor = monitor
         self.latencies = deque()
         self.process = None
         self.pid = None
@@ -131,7 +185,7 @@ class Place:
         self.process.stdin.flush()
 
     def write(self, crash=False):
-        op = self.history.begin()
+        op = request(self.monitor, "begin", name=self.name)
         start = time.monotonic()
         self.send(1, op.to_bytes(8, "little"))
         self.expect(f"INFLIGHT {op}")
@@ -142,7 +196,7 @@ class Place:
         end = time.monotonic()
         if tag != "ACK" or int(op_ack) != op:
             raise ValueError(f"Place {self.name} invalid ACK for {op}: {tag} {op_ack}")
-        self.history.acknowledge(op, int(chain))
+        request(self.monitor, "ack", name=self.name, op=op, chain=int(chain))
         self.latencies.append((end, (end - start) * 1000))
         return op
 
@@ -151,7 +205,7 @@ class Place:
         tag, op, chain = self.read().split()
         if tag != "META":
             raise ValueError(f"Place {self.name} missing META")
-        result = History.state(int(op), int(chain), {}, {}, {})
+        result = dict(last=int(op), chain=int(chain), rows={}, blobs={}, events={})
         categories = {"ROW": "rows", "BLOB": "blobs", "EVENT": "events"}
         while (line := self.read()) != "END":
             tag, key, value = line.split()
@@ -159,7 +213,7 @@ class Place:
             if int(key) in category:
                 raise ValueError(f"Place {self.name} repeated {tag} {key}")
             category[int(key)] = value if tag == "BLOB" else int(value)
-        return self.history.verify(result)
+        return request(self.monitor, "verify", name=self.name, state=result)
 
     def cycle(self):
         if self.name == "A":
@@ -199,7 +253,7 @@ class Place:
             raise ValueError(f"Place {self.name} has no acknowledgements for p99")
         times = sorted(latency for _, latency in self.latencies)
         return dict(
-            resources(self.pid, self.group, self.store), **fields,
+            resources(self.pid, self.group, self.store, self.monitor), **fields,
             store_id=self.store_id, device=self.store.stat().st_dev, allocated_bytes=allocated,
             space_amplification=allocated / max(fields["logical_bytes"], 1),
             retired_packs=sum(f"p-{seq}" in names for seq in retired),
@@ -321,7 +375,7 @@ def profile(mode, interval, crash_at):
     }
 
 
-def run(args, book, groups):
+def run(args, monitor, groups, proof):
     profile_spec = profile(args.mode, args.dry_interval, args.dry_crash)
     scratch = args.run / "evidence"
     scratch.mkdir()
@@ -335,8 +389,8 @@ def run(args, book, groups):
     capacity = os.statvfs(args.pressure_volume)
     if not 32 * MIB <= capacity.f_blocks * capacity.f_frsize <= 256 * MIB:
         raise ValueError("Place B pressure volume must be between 32 and 256 MiB")
-    a = Place("A", args.place, args.hirsel, groups["A"], store_a, scratch)
-    b = Place("B", args.place, args.hirsel, groups["B"], store_b, scratch)
+    a = Place("A", args.place, args.hirsel, groups["A"], store_a, scratch, monitor)
+    b = Place("B", args.place, args.hirsel, groups["B"], store_b, scratch, monitor)
     try:
         a.open()
         b.open()
@@ -351,12 +405,9 @@ def run(args, book, groups):
                     "driver": args.revision, "host": os.uname().nodename, "kernel": os.uname().release,
                     "glibc": os.confstr("CS_GNU_LIBC_VERSION"), "volume_bytes": capacity.f_blocks * capacity.f_frsize,
                     "write_s": profile_spec["write_s"], "interval_s": profile_spec["interval_s"]}
-        book.emit("start", profile=profile_spec, identity=identity, place_a=a.pid,
-                  place_b=b.pid, supervisor=os.getpid(), positive_proof=check_positive(args.positive),
+        request(monitor, "start", profile=profile_spec, identity=identity, place_a=a.pid,
+                  place_b=b.pid, supervisor=os.getpid(), positive_proof=proof,
                   completion_eta=(wall_start + timedelta(seconds=profile_spec["duration_s"])).isoformat())
-        frozen = json.loads(args.envelopes.read_text()) if args.envelopes else None
-        samples = []
-        baseline = None
         next_write = started
         timeline = sorted({*range(0, profile_spec["duration_s"] + 1, profile_spec["interval_s"]),
                            profile_spec["duration_s"], *(offset for name in ("crash_s", "pressure_s", "hourly_s")
@@ -364,7 +415,7 @@ def run(args, book, groups):
         for offset in timeline:
             deadline = started + offset
             while time.monotonic() < deadline:
-                wait_until(min(deadline, next_write))
+                time.sleep(max(0, min(deadline, next_write) - time.monotonic()))
                 if time.monotonic() >= deadline:
                     break
                 a.write()
@@ -380,17 +431,9 @@ def run(args, book, groups):
             state_a = a.state()
             state_b = b.state()
             places = {"A": a.measure(), "B": b.measure()}
-            exact(places, baseline)
-            if baseline is None:
-                baseline = {name: result["fds"] for name, result in places.items()}
-            row = book.emit("sample", elapsed_s=time.monotonic() - started, scheduled_s=offset,
-                            hour=offset // HOUR if offset in profile_spec["hourly_s"] else 0,
-                            places=places, witness={"A": state_a, "B": state_b}, events=events)
-            if frozen is not None:
-                samples.append(row)
-                measured({"identity": identity}, samples, frozen)
-        if frozen is not None:
-            measured({"identity": identity}, samples, frozen, complete=True)
+            request(monitor, "sample", elapsed_s=time.monotonic() - started, scheduled_s=offset,
+                    hour=offset // HOUR if offset in profile_spec["hourly_s"] else 0,
+                    places=places, witness={"A": state_a, "B": state_b}, events=events)
     except Exception as failure:
         for place in (b, a):
             try:
@@ -403,7 +446,7 @@ def run(args, book, groups):
             b.reap(expected=0)
         finally:
             a.reap(expected=0)
-    book.emit("complete", finished=utc_now())
+    request(monitor, "complete", finished=datetime.now(timezone.utc).isoformat(timespec="milliseconds"))
 
 
 def main():
@@ -414,7 +457,7 @@ def main():
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("mode", choices=("dry", "control", "measured"))
-    for name in ("run", "pressure-volume", "place", "hirsel", "positive"):
+    for name in ("run", "pressure-volume", "place", "hirsel", "positive", "soak"):
         parser.add_argument("--" + name, type=Path, required=True)
     parser.add_argument("--envelopes", type=Path)
     parser.add_argument("--revision", required=True)
@@ -425,18 +468,30 @@ def main():
         parser.error("measured mode requires --envelopes")
     if args.mode == "dry" and (not 5 <= args.dry_interval <= 60 or not 10 <= args.dry_crash <= 110):
         parser.error("dry interval must be 5–60s and dry crash must be within 10–110s")
-    for name in ("run", "pressure_volume", "place", "hirsel", "positive"):
+    for name in ("run", "pressure_volume", "place", "hirsel", "positive", "soak"):
         setattr(args, name, getattr(args, name).resolve())
+    proof = subprocess.check_output([args.soak, "proof", "."], cwd=args.positive, text=True).strip()
+    print(f"seeded leak rejected: {proof}", flush=True)
     args.run.mkdir()
-    proof = check_positive(args.positive)
-    book = Receipts(args.run / "receipts")
+    # Move the parent out of the delegated cgroup before starting its monitor.
     try:
         groups = child_groups()
-        print(f"seeded leak rejected: {proof}", flush=True)
-        run(args, book, groups)
     except Exception as error:
-        book.emit("failed", error=str(error))
+        subprocess.run([args.soak, "monitor"], cwd=args.run, check=True, text=True,
+                       input=json.dumps(dict(kind="failed", error=str(error))) + "\n")
         raise
+    with subprocess.Popen([args.soak, "monitor"], cwd=args.run, text=True,
+                          stdin=subprocess.PIPE, stdout=subprocess.PIPE) as monitor:
+        try:
+            if args.envelopes:
+                request(monitor, "configure", envelopes=json.loads(args.envelopes.read_text()))
+            run(args, monitor, groups, proof)
+        except Exception as error:
+            if monitor.returncode is None:
+                request(monitor, "failed", error=str(error))
+            raise
+    if monitor.returncode:
+        raise RuntimeError(f"Store monitor exited {monitor.returncode}")
 
 
 if __name__ == "__main__":
