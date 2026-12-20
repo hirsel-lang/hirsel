@@ -49,7 +49,9 @@ fn br_reserved(b: Bytes, from: u64) -> u64 {
     let mut at = from + 4
     let mut total = 0u64
     while true {
-        if br_at(b, at, [0x41, 0xBB]) && br_at(b, at + 6, page_step) && br_at(b, at + 13, probe)
+        if br_at(b, at, [0x41, 0xBB])
+            && br_at(b, at + 6, page_step)
+            && br_at(b, at + 13, probe)
             && br_at(b, at + 21, [0x49, 0x83, 0xEB, 0x01, 0x0F, 0x85]) {
             let pages = sd_word(b, at + 2, 4)
             // The branch lands back on the page step.
@@ -82,7 +84,9 @@ fn br_compile(mut s: native.Session) -> Result[(Bytes, source.syntax.Module, che
     let pin = st_pin_for(read, None, 67108864)
     let raw: Bytes = clone(string.as_bytes(BR_SOURCE))
     let end = list.len(raw)
-    let Ok(take read_m) = check.read_units(take raw, ["std.float", "guest"], [0, end], 1048576) else {
+    let Ok(
+        take read_m,
+    ) = check.read_units(take raw, ["std.float", "guest"], [0, end], 1048576) else {
         return Error(())
     }
     let mut m = take read_m
@@ -95,7 +99,7 @@ fn br_compile(mut s: native.Session) -> Result[(Bytes, source.syntax.Module, che
     Ok((take image, take m, take c))
 }
 
-fn br_frame(census: List[(String, u64)], name: String) -> Option[u64] {
+fn br_frame(census: List[(String, u64, String)], name: String) -> Option[u64] {
     for row in census {
         if row.0 == name {
             return Some(row.1)
@@ -111,7 +115,9 @@ fn br_frame(census: List[(String, u64)], name: String) -> Option[u64] {
 fn frame_census_reports_the_frame_each_placed_prologue_reserves() -> Result[(), ()] {
     let mut s = native.session()
     let (image, m, c) = br_compile(mut s)?
-    let census = standalone.frame_census(m, c, s)
+    let Ok(census) = standalone.frame_census(m, c, s, image, true) else {
+        return Error(())
+    }
     let Some(link) = native.checked_link(s) else {
         return Error(())
     }
@@ -119,21 +125,45 @@ fn frame_census_reports_the_frame_each_placed_prologue_reserves() -> Result[(), 
     let Some((_, off, size)) = sd_section(image, ".text.hirsel") else {
         return Error(())
     }
+    let Ok(plain) = standalone.frame_census(m, c, s, [], false) else {
+        return Error(())
+    }
+    assert(list.len(plain) == list.len(census))
     let mut read_back = 0u64
+    let mut observed: List[String] = []
     for i in 0u64 .. list.len(census) {
         let row = view census[i]
+        assert(plain[i].0 == row.0 && plain[i].1 == row.1 && plain[i].2 == "")
         if i > 0 {
             assert(census[i - 1].1 >= row.1)
         }
+        let mut matched = false
         for f in d.functions {
-            if row.0 == f.name || string.ends_with(row.0, ".\(f.name)") {
+            let range_matches = string.contains(
+                row.2, "\"file_offset\":\(off + f.start),\"code_bytes\":\(f.len),",
+            )
+            if range_matches || row.0 == f.name || string.ends_with(row.0, ".\(f.name)") {
                 assert(f.start + f.len <= size)
                 assert(br_reserved(image, off + f.start) == row.1)
                 read_back += 1
             }
+            if range_matches {
+                assert(string.contains(row.2, "\"abi\":[1"))
+                assert(br_at(image, off + f.start + 1, [0x48, 0x89, 0xE5]))
+                matched = true
+            }
+        }
+        if !string.is_empty(row.2) || string.starts_with(row.0, "guest.") {
+            if !matched {
+                fail("missing placed range for \(row.0) \(row.2)")
+            }
+            list.push(mut observed, clone(row.0))
         }
     }
     assert(read_back >= 4)
+    for name in ["guest.unrolled", "guest.looped", "guest.spilled"] {
+        assert(list.contains(observed, name))
+    }
     let Some(unrolled) = br_frame(census, "guest.unrolled") else {
         return Error(())
     }
@@ -166,7 +196,9 @@ fn br_spans_are(got: List[(String, u64)], want: List[(String, u64)]) -> bool {
 @test
 fn reported_phases_partition_the_compile_and_skip_unmeasured_bounds() -> Result[(), ()] {
     let measured = native.phase_spans(100, 150, 400, native.Marks(lowered: 700, encoded: 760), 1000)
-    let all: List[(String, u64)] = [("parse", 50), ("check", 250), ("lower", 300), ("codegen", 60), ("link", 240)]
+    let all: List[
+        (String, u64),
+    ] = [("parse", 50), ("check", 250), ("lower", 300), ("codegen", 60), ("link", 240)]
     assert(br_spans_are(measured, all))
     let mut sum = 0u64
     for row in measured {
@@ -178,5 +210,165 @@ fn reported_phases_partition_the_compile_and_skip_unmeasured_bounds() -> Result[
     assert(br_spans_are(resident, front))
     let unbound = native.phase_spans(0, 0, 0, native.unmarked(), 0)
     assert(list.is_empty(unbound))
+    Ok(())
+}
+
+@test
+fn frame_census_distinguishes_spill_homes_from_locals_and_status() -> Result[(), ()] {
+    for n in [59u64, 1030u64] {
+        let mut text = "graph v1\nvalues \(n)\nb0:\n"
+        for k in 0u64 .. 30 {
+            string.push(mut text, "  v\(k) = const \(k + 1)\n")
+        }
+        let mut prev = 0u64
+        for k in 1u64 .. 30 {
+            string.push(mut text, "  v\(k + 29) = add v\(prev), v\(k) fail b1\n")
+            prev = k + 29
+        }
+        string.push(mut text, "  return v58\nb1:\n  propagate\n")
+        let m = compiled(text, 0, 0)
+        let Ok(t) = evidence.traffic(load(text), m, m.bytes, 0) else {
+            return Error(())
+        }
+        assert(list.len(t.spill_displacements) >= 21)
+        assert(list.len(t.spills) >= 21 && list.len(t.reloads) >= 21)
+        for (sites, op) in [(clone(t.spills), 0x89u8), (clone(t.reloads), 0x8Bu8)] {
+            let mut short = false
+            let mut long = false
+            for at in sites {
+                assert(m.bytes[at + 1] == op && m.bytes[at + 2] & 7 == 5)
+                let size = if m.bytes[at + 2] >> 6 == 1 {
+                    1u64
+                } else {
+                    4u64
+                }
+                let disp = sd_signed(sd_word(m.bytes, at + 3, size), size * 8)
+                assert(disp <= -32 && disp % 8 == 0)
+                if size == 1 {
+                    short = true
+                } else {
+                    long = true
+                }
+            }
+            assert(short && long)
+        }
+        assert(list.len(t.frame_loads) == 1)
+        assert(br_at(m.bytes, t.frame_loads[0], [0x48, 0x8B, 0x55, 0xE8]))
+    }
+    let text =
+        "graph v1\nvalues 2\naddr a0 = s0\naddr a1 = s0\nb0(v0):\n  address a0\n  store a0, v0\n  address a1\n  v1 = read a1\n  return v1\n"
+    let m = compiled(text, 0, 0)
+    let Ok(t) = evidence.traffic(load(text), m, m.bytes, 0) else {
+        return Error(())
+    }
+    assert(list.is_empty(t.spills) && list.is_empty(t.reloads) && list.is_empty(t.redundant))
+    assert(br_at(m.bytes, t.frame_stores[0], [0x48, 0x89, 0x5D, 0xE0]))
+    assert(br_at(m.bytes, t.frame_loads[0], [0x4C, 0x8B, 0x65, 0xE0]))
+    assert(br_at(m.bytes, t.abi[1], [0x48, 0x89, 0xFB]))
+    assert(br_at(m.bytes, t.abi[2], [0x4C, 0x89, 0xE0, 0x31, 0xD2, 0xC9]))
+    Ok(())
+}
+
+@test
+fn frame_census_marks_the_narrow_transfer_and_extension() -> Result[(), ()] {
+    for (w, signed, off, _, _) in lane_rows() {
+        let text = lane_body(w, signed, off, true)
+        let m = compiled(text, 0, 0)
+        let Ok(t) = evidence.traffic(load(text), m, m.bytes, 0) else {
+            return Error(())
+        }
+        assert(list.len(t.width) == 2)
+        let store = t.width[0]
+        if w == 2 {
+            assert(m.bytes[store] == 0x66)
+        }
+        assert(
+            m.bytes[
+                store
+                    + (
+                        if w == 2 {
+                            2u64
+                        } else {
+                            1u64
+                        }
+                    )
+            ]
+                == (
+                    if w == 1 {
+                        0x88u8
+                    } else {
+                        0x89u8
+                    }
+                ),
+        )
+        let read = t.width[1] + 1
+        if w == 4 {
+            assert(
+                m.bytes[read]
+                    == (
+                        if signed {
+                            0x63u8
+                        } else {
+                            0x8Bu8
+                        }
+                    ),
+            )
+        } else {
+            assert(m.bytes[read] == 0x0F)
+            assert(
+                m.bytes[read + 1]
+                    == 0xB6u8
+                        + (w - 1)
+                        + (
+                            if signed {
+                                8u8
+                            } else {
+                                0u8
+                            }
+                        ),
+            )
+        }
+    }
+    Ok(())
+}
+
+fn br_move(d: u8, s: u8) -> machine.Op {
+    machine.Move(dst: machine.Reg(d), src: machine.Reg(s))
+}
+
+@test
+fn frame_census_requires_register_equality_and_preserves_call_moves() -> Result[(), ()] {
+    let b = load(callee())
+    let mut p = plan_of(b)
+    p.blocks[1]
+        .ops = [
+        br_move(machine.R12, machine.RBX),
+        br_move(machine.R13, machine.RBX),
+        br_move(machine.R12, machine.R13),
+        machine.Imm(dst: machine.R13, bits: 7),
+        br_move(machine.R12, machine.R13),
+        br_move(machine.RDI, machine.R12),
+        machine.Call(member.Function(1)),
+        br_move(machine.R12, machine.R13),
+        machine.Ret,
+    ]
+    let m = encoded(p, 0, 0)
+    let Ok(t) = evidence.traffic(b, m, m.bytes, 0) else {
+        return Error(())
+    }
+    assert(list.len(t.redundant) == 1)
+    assert(br_at(
+        m.bytes,
+        t.redundant[0] - 6,
+        [0x49, 0x89, 0xDC, 0x49, 0x89, 0xDD, 0x4D, 0x89, 0xEC],
+    ))
+    let call = m.exec.calls[0]
+    assert(t.abi[2] == call - 3 && br_at(m.bytes, call - 3, [0x4C, 0x89, 0xE7, 0xE8]))
+    assert(t.copies[2] == call - 6 && t.copies[3] == call + 5)
+    let mut altered = clone(m.bytes)
+    altered[call - 1] = 0xE6
+    let Error(_) = evidence.traffic(b, m, altered, 0) else {
+        return Error(())
+    }
     Ok(())
 }

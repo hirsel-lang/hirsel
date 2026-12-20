@@ -1,0 +1,308 @@
+// File offsets for the sampled image are file_offset + the instruction offsets below.
+// Only a full word at an allocator home is a spill. Capture words precede status,
+// and explicit slots and outgoing arguments follow the colored spill region.
+pkg type Traffic {
+    spill_displacements: List[u64],
+    spills: List[u64],
+    reloads: List[u64],
+    frame_stores: List[u64],
+    frame_loads: List[u64],
+    abi: List[u64],
+    width: List[u64],
+    copies: List[u64],
+    redundant: List[u64],
+}
+
+fn spill_displacement(code: Bytes, at: u64, mode: u8) -> u64 {
+    if mode == 1 && code[at] >= 128 {
+        return 256 - int.widen(code[at])
+    }
+    if mode == 2 {
+        let d = ir.word_le::[i32](code, at)
+        if d < 0 {
+            return int.widen(int.unsigned_abs(d))
+        }
+    }
+    0
+}
+
+fn transfer_word(op: u64) -> bool {
+    op == 0x89 || op == 0x8B
+}
+
+fn arguments_or_return(code: Bytes, insns: List[direct_check.Insn]) -> Map[u64, bool] {
+    let mut sites: Map[u64, bool] = map.new()
+    let mut args = false
+    let mut results = false
+    let mut k = list.len(insns)
+    while k > 0 {
+        k -= 1
+        let i = insns[k]
+        let op = i.opcode
+        if transfer_word(op) && (args || results) {
+            ir.map_insert(mut sites, i.at, args)
+            continue
+        }
+        if args && (op == 0x56 || op == 0x57) {
+            continue
+        }
+        args = op == 0xE8 || op == 0xFF15 || (op == 0xFF && code[i.at + 1] == 0xD0)
+        results = op == 0x31
+            && code[i.at + 1] == 0xD2
+            && k + 1 < list.len(insns)
+            && insns[k + 1].opcode == 0xC9
+    }
+    take sites
+}
+
+fn abi_register(args: bool, r: u8) -> bool {
+    if !args {
+        return r == machine.RAX || r == machine.R11
+    }
+    for k in 0u64 .. machine.ARGS {
+        if machine.arg_reg(k) == r {
+            return true
+        }
+    }
+    r == machine.RAX
+}
+
+fn traffic_targets(insns: List[direct_check.Insn]) -> Map[u64, bool] {
+    let mut targets: Map[u64, bool] = map.new()
+    for i in insns {
+        if let Some(delta) = i.rel && i.opcode != 0xE8 && i.opcode != 0x8D {
+            let end: i64 = ir.narrow(i.at + i.len)
+            if end + delta >= 0 {
+                ir.map_insert(mut targets, ir.narrow(end + delta), true)
+            }
+        }
+    }
+    take targets
+}
+
+fn frame_transfer(
+    mut t: Traffic,
+    code: Bytes,
+    i: direct_check.Insn,
+    mod_at: u64,
+    rex: u8,
+    homes: Map[u64, bool],
+) {
+    let m = code[mod_at]
+    let mode = m >> 6
+    let base = m & 7
+    if rex & 1 != 0 {
+        return
+    }
+    let mut spill = false
+    if base == 5 && mode != 0 {
+        spill = ir.map_get(homes, spill_displacement(code, mod_at + 1, mode)) != None
+    } else if base != 4
+        || !(code[mod_at + 1] & 7 == 4 || (mode != 0 && code[mod_at + 1] & 7 == 5)) {
+        return
+    }
+    if i.opcode == 0x89 {
+        if spill {
+            ir.push(mut t.spills, i.at)
+        } else {
+            ir.push(mut t.frame_stores, i.at)
+        }
+    } else {
+        if spill {
+            ir.push(mut t.reloads, i.at)
+        } else {
+            ir.push(mut t.frame_loads, i.at)
+        }
+    }
+}
+
+pkg fn traffic(
+    b: ir.Body,
+    item: member.Member,
+    image: Bytes,
+    start: u64,
+) -> Result[Traffic, String] {
+    let Some(cs) = member.code_section(item) else {
+        return Error("missing code section")
+    }
+    let sec = item.sections[cs]
+    if start > list.len(image) || sec.len > list.len(image) - start {
+        return Error("code outside image")
+    }
+    let code = ir.slice_list(item.bytes, sec.start, sec.start + sec.len)
+    let Ok(insns) = direct_check.decode(code) else {
+        return Error("cannot decode member")
+    }
+    if list.len(insns) != list.len(item.exec.insns) {
+        return Error("instruction count mismatch")
+    }
+    let Ok((plan, h, _)) = direct.selection(b) else {
+        return Error("missing allocation")
+    }
+    if h.frame != item.exec.frame || h.status != item.exec.status {
+        return Error("allocation mismatch")
+    }
+    let mut t = Traffic(
+        spill_displacements: [],
+        spills: [],
+        reloads: [],
+        frame_stores: [],
+        frame_loads: [],
+        abi: [],
+        width: [],
+        copies: [],
+        redundant: [],
+    )
+    let mut homes: Map[u64, bool] = map.new()
+    for loc in h.locs {
+        if let machine.Slot(off) = loc && off > h.status && ir.map_get(homes, off + 8) == None {
+            ir.map_insert(mut homes, off + 8, true)
+            ir.push(mut t.spill_displacements, off + 8)
+        }
+    }
+    let mut bindings = 0u64
+    for op in view plan.blocks[0].ops {
+        if let machine.Move(..) = op {
+            bindings += 1
+        }
+    }
+    let targets = traffic_targets(insns)
+    let outgoing = arguments_or_return(code, insns)
+    let mut tags: Inline[u64, 16] = [0; 16]
+    let mut reset = true
+    let mut returned = false
+    let mut call = 0u64
+    for k in 0u64 .. list.len(insns) {
+        let i = insns[k]
+        if i.at != item.exec.insns[k] {
+            return Error("instruction boundary mismatch")
+        }
+        let op = i.opcode
+        let join = ir.map_get(targets, i.at) != None
+        if join {
+            returned = false
+        }
+        if call < list.len(item.exec.calls) && item.exec.calls[call] == i.at {
+            returned = true
+            call += 1
+        } else if op != 0x85
+            && op != 0x75
+            && op != 0x0F85
+            && op != 0x5E
+            && op != 0x5F
+            && !transfer_word(op) {
+            returned = false
+        }
+        let narrow = op == 0x88
+            || op == 0x63
+            || op == 0x0FB6
+            || op == 0x0FB7
+            || op == 0x0FBE
+            || op == 0x0FBF
+        let bank = op == 0x0F6E || op == 0x0F7E
+        if !narrow && !bank && !transfer_word(op) {
+            reset = true
+            continue
+        }
+        // Decode before relocation (slot calls are unbound). No MOV has a fixup.
+        for j in i.at .. i.at + i.len {
+            if image[start + j] != code[j] {
+                return Error("placed move differs from member")
+            }
+        }
+        if bank {
+            ir.push(mut t.copies, i.at)
+            reset = true
+            continue
+        }
+        let rex = code[i.at]
+        if narrow || rex < 0x48 || rex > 0x4F {
+            ir.push(mut t.width, i.at)
+            reset = true
+            continue
+        }
+        if reset || join {
+            for r in 0u64 .. 16 {
+                tags[r] = r
+            }
+            reset = false
+        }
+        let m = code[i.at + 2]
+        let reg = ((m >> 3) & 7) + ((rex & 4) << 1)
+        let rm = (m & 7) + ((rex & 1) << 3)
+        let setup = i.at == 1 && m == 0xE5 && rex == 0x48 && op == 0x89
+        let entry = !setup && bindings > 0
+        if entry {
+            bindings -= 1
+        }
+        if m < 0xC0 {
+            frame_transfer(mut t, code, i, i.at + 2, rex, homes)
+            if op == 0x8B {
+                tags[int.widen(reg)] = 16 + i.at
+            }
+            continue
+        }
+        let dst = if op == 0x89 {
+            rm
+        } else {
+            reg
+        }
+        let src = if op == 0x89 {
+            reg
+        } else {
+            rm
+        }
+        let fixed = match ir.map_get(outgoing, i.at) {
+            Some(args) => abi_register(args, dst),
+            None => false,
+        }
+        // Equality survives only a straight-line run of full-word moves. All
+        // other register copies remain unproven, including cross-bank transfers.
+        let tag = tags[int.widen(src)]
+        if setup
+            || entry
+            || fixed
+            || (returned && (src == machine.RAX || src == machine.R11 || src == machine.RDX)) {
+            ir.push(mut t.abi, i.at)
+        } else if tags[int.widen(dst)] == tag {
+            ir.push(mut t.redundant, i.at)
+        } else {
+            ir.push(mut t.copies, i.at)
+        }
+        tags[int.widen(dst)] = tag
+    }
+    Ok(take t)
+}
+
+pkg fn traffic_json(
+    b: ir.Body,
+    item: member.Member,
+    image: Bytes,
+    start: u64,
+    size: u64,
+) -> Result[String, String] {
+    let t = traffic(b, item, image, start)?
+    let mut out = ir.empty_text()
+    push_kv_u64(mut out, ",\"traffic\":{\"file_offset\":", start)
+    push_kv_u64(mut out, ",\"code_bytes\":", size)
+    ir.put_text(mut out, ",\"spill_displacements\":")
+    push_u64_list(mut out, t.spill_displacements)
+    ir.put_text(mut out, ",\"spills\":")
+    push_u64_list(mut out, t.spills)
+    ir.put_text(mut out, ",\"reloads\":")
+    push_u64_list(mut out, t.reloads)
+    ir.put_text(mut out, ",\"frame_stores\":")
+    push_u64_list(mut out, t.frame_stores)
+    ir.put_text(mut out, ",\"frame_loads\":")
+    push_u64_list(mut out, t.frame_loads)
+    ir.put_text(mut out, ",\"abi\":")
+    push_u64_list(mut out, t.abi)
+    ir.put_text(mut out, ",\"width\":")
+    push_u64_list(mut out, t.width)
+    ir.put_text(mut out, ",\"copies\":")
+    push_u64_list(mut out, t.copies)
+    ir.put_text(mut out, ",\"redundant\":")
+    push_u64_list(mut out, t.redundant)
+    ir.put_text(mut out, "}")
+    Ok(take out)
+}
