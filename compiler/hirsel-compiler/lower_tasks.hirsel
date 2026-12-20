@@ -607,6 +607,309 @@ fn channel_receive_call(m: source.syntax.Module, c: check.Checked, mut l: Lower,
     Ok(Some(params_of(l, done)))
 }
 
+// A connection stores Direct's words plus inline headers for the kernel's
+// Cross rows. A guard skips every owner belonging to an inactive sum arm.
+type ConnRow { slot: u64, offset: u64, kind: u64, physical: u64, logical: u64 }
+type ConnLayout { size: u64, rows: List[ConnRow] }
+
+fn connection_rows(
+    m: source.syntax.Module, c: check.Checked, t: u32, at: u64, mut plan: ConnLayout,
+) -> bool {
+    if types.plain(m, c.tys, c.field_ty, t) { return true }
+    if let Some(el) = list_element(c, t) {
+        if !types.plain(m, c.tys, c.field_ty, el) { return false }
+        let Ok(layout) = list_layout(m, c, el) else { return false }
+        list.push(mut plan.rows, ConnRow(slot: at, offset: plan.size, kind: 0, physical: layout.stride, logical: layout.logical))
+        plan.size += 3
+        return true
+    }
+    let kind = match c.tys[int.widen(t)] {
+        types.ClientOf(_) => 1u64,
+        types.SharedOf(_) => 3u64,
+        _ => 0u64,
+    }
+    if kind != 0 {
+        list.push(mut plan.rows, ConnRow(slot: at, offset: at, kind: kind, physical: 0, logical: 0))
+        return true
+    }
+    if let Some((el, count)) = types.inline_parts(c.tys, t) {
+        let n = words(m, c, el)
+        for i in 0u64 .. count {
+            if !connection_rows(m, c, el, at + i * n, mut plan) { return false }
+        }
+        return true
+    }
+    let product = types.is_product(c.tys, t)
+    let tags = if product { 1u32 } else { types.tags(m, c.tys, t) }
+    if tags == 0 { return false }
+    let base = plan.size
+    let mut largest = base
+    for k in 0u32 .. tags {
+        plan.size = base
+        let parts = types.payload(m, c.tys, c.field_ty, t, k)
+        if !types.parts_own(m, c.tys, c.field_ty, parts, 0) { continue }
+        let start = list.len(plan.rows)
+        let mut next = at
+        if !product {
+            list.push(mut plan.rows, ConnRow(slot: at, offset: at, kind: 16 | (8 << 8), physical: int.widen(k), logical: 1))
+            next += 1
+        }
+        for field in parts {
+            if !connection_rows(m, c, field, next, mut plan) { return false }
+            next += words(m, c, field)
+        }
+        if plan.size > largest { largest = plan.size }
+        if !product {
+            let skip = list.len(plan.rows) - start - 1
+            plan.rows[start].kind = plan.rows[start].kind | (skip << 16)
+        }
+    }
+    plan.size = largest
+    true
+}
+
+fn connection_descriptor(mut l: Lower, plan: ConnLayout) -> ir.ValueId {
+    let count = list.len(plan.rows)
+    let desc = scratch_words(mut l, 3 + 4 * count)
+    let size = constant(mut l, plan.size * 8)
+    let delta = constant(mut l, 24)
+    let rows = wrap(mut l, ir.Add, desc, delta)
+    let n = constant(mut l, count)
+    store_words(mut l, desc, 0, [size, rows, n])
+    for i in 0u64 .. count {
+        let row = plan.rows[i]
+        let off = constant(mut l, row.offset * 8)
+        let kind = constant(mut l, row.kind)
+        let stride = constant(mut l, row.physical)
+        let logical = constant(mut l, row.logical)
+        store_words(mut l, rows, 4 * i, [off, kind, stride, logical])
+    }
+    desc
+}
+
+type ConnStep: key = PackItem | ReleaseHeaders | UnpackItem
+
+fn connection_headers(
+    mut l: Lower, rows: List[ConnRow], start: u64, end: u64, buf: ir.ValueId, data: List[ir.ValueId], step: ConnStep,
+) {
+    let mut i = start
+    while i < end {
+        let row = rows[i]
+        i += 1
+        if (row.kind & 16) != 0 {
+            let key = constant(mut l, row.physical)
+            let live = compare(mut l, ir.Eq, types.U64, data[row.slot], key)
+            let yes = block(mut l, 0)
+            let done = block(mut l, 0)
+            branch(mut l, live, yes, done)
+            l.cur = Some(yes)
+            let next = i + (row.kind >> 16)
+            connection_headers(mut l, rows, i, next, buf, data, step)
+            jump(mut l, done, [])
+            l.cur = Some(done)
+            i = next
+        } else if row.kind == 0 {
+            let zero = constant(mut l, 0)
+            let slot: u32 = int.narrow(row.slot)
+            if step == UnpackItem {
+                let header = one(runtime(mut l, "list_new", [], 1, true))
+                let seq = read_words(mut l, buf, row.offset, 3)
+                let width = constant(mut l, row.logical)
+                let raw = wrap(mut l, ir.Mul, seq[2], width)
+                let pad = constant(mut l, 7)
+                let mask = constant(mut l, 0xfffffffffffffff8)
+                let padded = wrap(mut l, ir.Add, raw, pad)
+                let cost = wrap(mut l, ir.BitAnd, padded, mask)
+                store_words(mut l, header, 0, [seq[0], seq[1], seq[2], cost])
+                store_word(mut l, buf, slot, header)
+            } else {
+                let header = data[row.slot]
+                let fixed = fixed_buffer(mut l, header)
+                if step == PackItem {
+                    let seq = read_words(mut l, header, 0, 3)
+                    let cap = select(mut l, fixed, zero, seq[2])
+                    store_words(mut l, buf, row.offset, [seq[0], seq[1], cap])
+                    store_word(mut l, buf, slot, zero)
+                } else {
+                    let free = block(mut l, 0)
+                    let done = block(mut l, 0)
+                    branch(mut l, fixed, done, free)
+                    l.cur = Some(free)
+                    store_word(mut l, header, 0, zero)
+                    let _ = runtime(mut l, "free_list", [header], 0, false)
+                    jump(mut l, done, [])
+                    l.cur = Some(done)
+                }
+            }
+        }
+    }
+}
+
+fn task_connection_new(
+    m: source.syntax.Module, c: check.Checked, mut l: Lower, e: source.syntax.ExprId,
+    args: source.syntax.Range, item: u32, plan: ConnLayout,
+) -> Result[Values, String] {
+    let Some(size) = types.logical_size(m, c.tys, c.field_ty, item) else {
+        return refuse(m, e, "unknown connection payload charge")
+    }
+    let cap = one(sub(m, c, mut l, m.args[check.low(args)].value)?)
+    let room = one(sub(m, c, mut l, m.args[check.low(args) + 1].value)?)
+    if l.cur == None { return Ok(None) }
+    let desc = connection_descriptor(mut l, plan)
+    let width = constant(mut l, size)
+    let site = task_site(mut l)
+    let out = scratch_words(mut l, 4)
+    task_tick(mut l)
+    let _ = runtime(mut l, "task_conn_new", [out, cap, room, desc, width, site], 0, true)
+    let client = read_word(mut l, out, 0)
+    let inbox = read_word(mut l, out, 1)
+    let available = read_word(mut l, out, 2)
+    let ok = block(mut l, 0)
+    let no = block(mut l, 0)
+    let done = block(mut l, 3)
+    branch(mut l, client, ok, no)
+    l.cur = Some(ok)
+    let zero = constant(mut l, 0)
+    jump(mut l, done, [zero, client, inbox])
+    l.cur = Some(no)
+    let one_v = constant(mut l, 1)
+    let base = constant(mut l, 64)
+    let slots = saturating(mut l, source.syntax.MUL, types.U64, cap, width)
+    let fixed = saturating(mut l, source.syntax.ADD, types.U64, base, slots)
+    let requested = saturating(mut l, source.syntax.ADD, types.U64, fixed, room)
+    jump(mut l, done, [one_v, requested, available])
+    l.cur = Some(done)
+    Ok(Some(params_of(l, done)))
+}
+
+fn task_connection_send(
+    m: source.syntax.Module, c: check.Checked, mut l: Lower, args: source.syntax.Range,
+    ty: u32, item: u32, plan: ConnLayout, poll: bool,
+) -> Result[Values, String] {
+    let first = check.low(args)
+    let client = one(sub(m, c, mut l, m.args[first].value)?)
+    let Some(take data) = value_at(m, c, mut l, m.args[first + 1].value, MOVE)? else { return Ok(None) }
+    if l.cur == None { return Ok(None) }
+    let depth = list.len(l.scope)
+    hold_temp(m, c, mut l, data, item)
+    let buf = scratch_words(mut l, plan.size + 1)
+    let mut packed = clone(data)
+    zeros(mut l, plan.size - list.len(data), mut packed)
+    store_words(mut l, buf, 0, packed)
+    if plan.size > list.len(data) {
+        connection_headers(mut l, plan.rows, 0, list.len(plan.rows), buf, data, PackItem)
+    }
+    let site = task_site(mut l)
+    let wait = constant(mut l, if poll { 0u64 } else { 1u64 })
+    if !poll { task_tick(mut l) }
+    let code = one(runtime(mut l, "task_conn_send", [client, buf, site, wait], 1, true))
+    if list.len(l.scope) > depth { let _ = pop_hold(m, c, mut l) }
+    let done = block(mut l, words(m, c, ty))
+    let error = block(mut l, 0)
+    let ok = block(mut l, 0)
+    branch(mut l, code, error, ok)
+    l.cur = Some(error)
+    let closed = constant(mut l, 1)
+    let tag = if poll { compare(mut l, ir.Eq, types.U64, code, closed) } else { constant(mut l, 0) }
+    let mut returned: List[ir.ValueId] = [tag]
+    list.append(mut returned, data)
+    let bad = variant_value(m, c, mut l, ty, 1, returned)
+    jump(mut l, done, bad)
+    l.cur = Some(ok)
+    if plan.size > list.len(data) {
+        connection_headers(mut l, plan.rows, 0, list.len(plan.rows), buf, data, ReleaseHeaders)
+    }
+    let good = variant_value(m, c, mut l, ty, 0, [])
+    jump(mut l, done, good)
+    l.cur = Some(done)
+    Ok(Some(params_of(l, done)))
+}
+
+fn task_connection_receive(
+    m: source.syntax.Module, c: check.Checked, mut l: Lower, args: source.syntax.Range,
+    ty: u32, item: u32, plan: ConnLayout, poll: bool,
+) -> Result[Values, String] {
+    let first = check.low(args)
+    let inbox = one(sub(m, c, mut l, m.args[first].value)?)
+    if l.cur == None { return Ok(None) }
+    let buf = scratch_words(mut l, plan.size + 1)
+    let site = task_site(mut l)
+    let timed = args.len == 2
+    let got = if timed {
+        let until = sub(m, c, mut l, m.args[first + 1].value)?
+        if l.cur == None { return Ok(None) }
+        let inputs = scratch_words(mut l, 6)
+        store_words(mut l, inputs, 0, [inbox, buf, until[0], until[1], until[2], site])
+        task_tick(mut l)
+        runtime(mut l, "task_conn_receive_until", [inputs], 2, true)
+    } else {
+        let wait = constant(mut l, if poll { 0u64 } else { 1u64 })
+        if !poll { task_tick(mut l) }
+        runtime(mut l, "task_conn_receive", [inbox, buf, site, wait], 2, true)
+    }
+    let mask = constant(mut l, 255)
+    let code = wrap(mut l, ir.BitAnd, got[0], mask)
+    let done = block(mut l, words(m, c, ty))
+    let error = block(mut l, 0)
+    let ok = block(mut l, 0)
+    branch(mut l, code, error, ok)
+    l.cur = Some(error)
+    // The kernel numbers Closed, Capacity and Empty as 1, 2 and 3.
+    let tag = if poll || timed {
+        let empty = constant(mut l, 3)
+        let zero = constant(mut l, 0)
+        let is_empty = compare(mut l, ir.Eq, types.U64, code, empty)
+        select(mut l, is_empty, zero, code)
+    } else {
+        let one_v = constant(mut l, 1)
+        wrap(mut l, ir.Sub, code, one_v)
+    }
+    let shift = constant(mut l, 16)
+    let requested = binary_op(mut l, ir.Shr, types.U64, got[0], shift)
+    let bad = variant_value(m, c, mut l, ty, 1, [tag, requested, got[1]])
+    jump(mut l, done, bad)
+    l.cur = Some(ok)
+    let n = words(m, c, item)
+    if plan.size > n {
+        let data = read_words(mut l, buf, 0, n)
+        connection_headers(mut l, plan.rows, 0, list.len(plan.rows), buf, data, UnpackItem)
+    }
+    let data = read_words(mut l, buf, 0, n)
+    let good = variant_value(m, c, mut l, ty, 0, data)
+    jump(mut l, done, good)
+    l.cur = Some(done)
+    Ok(Some(params_of(l, done)))
+}
+
+fn task_connection(
+    m: source.syntax.Module, c: check.Checked, mut l: Lower, e: source.syntax.ExprId,
+    args: source.syntax.Range, ty: u32, name: String,
+) -> Result[Values, String] {
+    let first = m.args[check.low(args)].value
+    if name == "client" {
+        let client = sub(m, c, mut l, first)?
+        if l.cur == None { return Ok(None) }
+        return Ok(Some(runtime(mut l, "task_conn_client", take client, 1, false)))
+    }
+    let handle = if name == "new" {
+        let Some((ok, _)) = result_parts(c, ty) else { return refuse(m, e, "expected connection result") }
+        types.items(c.tys, ok)[0]
+    } else { type_at(c, first) }
+    let item = match c.tys[int.widen(handle)] {
+        types.ClientOf(t) | types.InboxOf(t) => t,
+        _ => return refuse(m, e, "expected connection handle"),
+    }
+    let mut plan = ConnLayout(size: words(m, c, item), rows: [])
+    if !connection_rows(m, c, item, 0, mut plan) {
+        return refuse(m, e, "conn.\(name): unsupported Cross layout for \(types.type_text(m, c.tys, item))")
+    }
+    if name == "new" { return task_connection_new(m, c, mut l, e, args, item, plan) }
+    if name == "send" || name == "try_send" {
+        return task_connection_send(m, c, mut l, args, ty, item, plan, name == "try_send")
+    }
+    task_connection_receive(m, c, mut l, args, ty, item, plan, name == "try_receive")
+}
+
 fn try_task_or_channel_call(m: source.syntax.Module, c: check.Checked, mut l: Lower, e: source.syntax.ExprId, args: source.syntax.Range, ty: u32) -> Result[Option[Values], String] {
     if l.program.network_run && (c.kind[int.widen(e.index)] == check.LIBRARY_CALL || c.kind[int.widen(e.index)] == check.HANDLE_TAKE) {
         if let Some((op, arity)) = media_operation(m, e) {
@@ -626,6 +929,9 @@ fn try_task_or_channel_call(m: source.syntax.Module, c: check.Checked, mut l: Lo
     }
     let Some((t, n)) = check.handle_call_target(m, e.index) else { return Ok(None) }
     let name = check.token_text(m, n)
+    if check.spelled(m, t, "conn") {
+        return Ok(Some(task_connection(m, c, mut l, e, args, ty, name)?))
+    }
     // A served designation uses the same scheduler operations as an OS
     // grant. Its launch remains a Tasks test without a Net parameter.
     if c.served.net {

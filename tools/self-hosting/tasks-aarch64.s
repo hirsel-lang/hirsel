@@ -410,6 +410,48 @@
     ldp x30, x19, [sp], #16
     RETURN
 
+.section .text.task_client_drop
+    cbz x0, .Lclient_empty
+    CONTEXT
+    CALL
+.Lclient_empty:
+    RETURN
+
+.section .text.task_conn_new
+    stp x30, x0, [sp, #-16]!
+    mov x8, x0
+    mov x0, x28
+    IMPORT
+    ldp x30, x9, [sp], #16
+    ldrb w1, [x9, #24]
+    STATUS
+
+.section .text.task_conn_send
+    mov x4, x3
+    THREE
+    CALL
+    lsr w1, w0, #8
+    and w0, w0, #255
+    STATUS
+
+.section .text.task_conn_receive
+    mov x4, x3
+    THREE
+    CALL
+    mov x2, x1
+    lsr x1, x0, #8
+    STATUS
+
+.section .text.task_conn_receive_until
+    ldp x1, x2, [x0]
+    ldp x3, x4, [x0, #16]
+    ldp x5, x6, [x0, #32]
+    mov x0, x28
+    CALL
+    mov x2, x1
+    lsr x1, x0, #8
+    STATUS
+
 .section .text.task_channel_new
     stp x30, x19, [sp, #-48]!
     mov x19, x3

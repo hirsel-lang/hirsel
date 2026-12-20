@@ -405,6 +405,82 @@
     xor edx, edx
     ret
 
+.section .text.task_client_drop
+    test rdi, rdi
+    je .Lclient_empty
+    mov rsi, rdi
+    mov rdi, r14
+    VOID_CALL
+.Lclient_empty:
+    xor edx, edx
+    ret
+
+.section .text.task_conn_new
+    sub rsp, 24
+    mov [rsp], r9
+    mov [rsp+8], rdi
+    mov r9, r8
+    mov r8, rcx
+    mov rcx, rdx
+    mov rdx, rsi
+    mov rsi, r14
+    IMPORT
+    mov rdi, [rsp+8]
+    movzx edx, BYTE PTR [rdi+24]
+    add rsp, 24
+    test edx, edx
+    je .Lconn_new_done
+    mov edx, 255
+.Lconn_new_done:
+    ret
+
+.macro CONN_TRANSFER
+    sub rsp, 8
+    mov r8, rcx
+    mov rcx, rdx
+    mov rdx, rsi
+    mov rsi, rdi
+    mov rdi, r14
+    IMPORT
+    add rsp, 8
+.endm
+
+.macro CONN_STATUS
+    mov edx, eax
+    shr edx, 8
+    and edx, 255
+    test edx, edx
+    je .Lconn_ok\@
+    mov edx, 255
+.Lconn_ok\@:
+    ret
+.endm
+
+.section .text.task_conn_send
+    CONN_TRANSFER
+    movzx eax, ax
+    CONN_STATUS
+
+.section .text.task_conn_receive
+    CONN_TRANSFER
+    mov r11, rdx
+    CONN_STATUS
+
+.section .text.task_conn_receive_until
+    sub rsp, 8
+    mov rax, [rdi+40]
+    mov [rsp], rax
+    mov rsi, [rdi]
+    mov rdx, [rdi+8]
+    mov rcx, [rdi+16]
+    mov r8, [rdi+24]
+    mov r9, [rdi+32]
+    mov rdi, r14
+    IMPORT
+    add rsp, 8
+    mov r11, rdx
+    CONN_STATUS
+
 .section .text.task_channel_new
     # Direct (cap, &Value, site, out_ptr). SysV sret, ctx, cap, site; Value on stack.
     sub rsp, 72
