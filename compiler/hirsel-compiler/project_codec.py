@@ -8,7 +8,7 @@ import sys
 
 HERE = Path(__file__).resolve().parent
 STD = HERE.parents[1] / "core/std"
-SCALARS = "unit bool u8 u16 u32 u64 i8 i16 i32 i64".split()
+SCALARS = "unit bool u8 u16 u32 u64 i8 i16 i32 i64 f32 f64".split()
 
 
 def emit(target, text, script):
@@ -77,7 +77,8 @@ def main():
             wire += declarations("codec", f"put_{scalar}")
         sinks += declarations("codec_sink", "unit" if scalar == "unit" else f"write_{scalar}")
         rule = scalar.upper() + "_RULE"
-        schema += declarations("codec-schema", f"{rule} KEY_{rule} schema_{scalar}")
+        key = "" if scalar in ("f32", "f64") else f"KEY_{rule}"
+        schema += declarations("codec-schema", f"{rule} {key} schema_{scalar}")
     wire += declarations("codec", """
         is_empty least emit_with zero_width room of_string describe_string
         of_bytes storage_checked size_bytes validate_bytes take_bytes take_bytes_view describe_bytes
