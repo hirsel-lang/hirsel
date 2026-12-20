@@ -130,6 +130,13 @@ fn ops_resolve_published(
     store_dir_opt: Option[Dir],
     include_tests: bool,
 ) -> Result[ResolvedPublished, String] waits {
+    resolve_from_pool(d, ws, store_dir_opt, include_tests, map.new())
+}
+
+fn resolve_from_pool(
+    d: Dir, ws: DepWorkspace, store_dir_opt: Option[Dir], include_tests: bool,
+    take initial: Map[String, pkg_archive.DecodedContent],
+) -> Result[ResolvedPublished, String] waits {
     let mut toolchain_table: Map[String, List[ToolchainLockBinding]] = map.new()
     for entry in toolchain_lock_packages() {
         map.insert(mut toolchain_table, clone(entry.id), clone(entry.bindings))
@@ -138,7 +145,7 @@ fn ops_resolve_published(
     for entry in toolchain_lock_vendored() {
         map.insert(mut vendored, clone(entry.root), clone(entry))
     }
-    let mut pool: Map[String, pkg_archive.DecodedContent] = map.new()
+    let mut pool = take initial
     let mut pool_roots: List[Inline[u8, 32]] = list.new()
     let mut row_by_id: Map[String, pkg_archive.ParsedLockRow] = map.new()
     let mut row_ids: List[String] = list.new()
@@ -487,6 +494,14 @@ fn ops_install_pool_to_rel_store(
     Ok(())
 }
 
+fn missing_cache_root() -> render.Output {
+    render.Output(
+        status: 2u8,
+        out: "",
+        err: "hirsel: package store needs an absolute HIRSEL_CACHE_DIR, XDG_CACHE_HOME or HOME, or pass --package-store DIR\n",
+    )
+}
+
 fn ops_run_lock_or_fetch(
     d: Dir,
     commands: List[table.Command],
@@ -535,7 +550,21 @@ fn ops_run_lock_or_fetch(
             Error(why) if dep_edit_core.allow_absent_store(path, why, is_fetch) => Ok(None),
             Error(_) => Error("cannot open package store \(path)"),
         },
-        None => dep_open_store(None),
+        None => match driver_call.open_default_store() {
+            Ok(dir) => Ok(Some(dir)),
+            Error(Other(22)) => {
+                for member in ws.members {
+                    for dep in member.deps {
+                        if dep.kind == DEP_KIND_PUBLISHED { return missing_cache_root() }
+                    }
+                    for dep in member.test_deps {
+                        if dep.kind == DEP_KIND_PUBLISHED { return missing_cache_root() }
+                    }
+                }
+                Ok(None)
+            },
+            Error(_) => Ok(None),
+        },
     }
     let store_dir_opt = match store {
         Ok(s) => s,
@@ -1865,4 +1894,48 @@ pub fn serve_update(
         }
     }
     render.Output(status: 0u8, out: take out, err: "")
+}
+
+// Construct a publication lock from the selected production closure only.
+// Parse the supplied manifests directly. Workspace discovery would allow
+// an absent archive member to fall through to a file in the caller's cwd.
+pub fn publication_lock(
+    d: Dir, manifests: List[(String, Bytes)], libraries: Map[String, (Inline[u8, 32], Bytes)],
+) -> Result[Bytes, String] waits {
+    let mut ws = DepWorkspace(
+        root_bytes: [], declared: list.len(manifests), is_workspace: true, has_root_package: false,
+        root_rel: "", root_manifest_rel: "hirsel.hcfg", selected_idx: None, workspace_deps: [],
+        members: [], by_id: map.new(), by_dir: map.new(),
+    )
+    for (sel, raw) in manifests {
+        let dir = if sel == "." { "" } else { clone(sel) }
+        let doc = source.hcfg.read(clone(raw), dep_hcfg_limits()) ?=> |_| "invalid publication manifest"
+        let mut node = source.hcfg.root()
+        if dep_manifest_root_kind(doc) == 2u8 {
+            let Ok(Some(rp)) = source.hcfg.field(doc, node, "root_package") else { return Error("missing root_package") }
+            let Some(inner) = dep_cfg_some(doc, rp) else { return Error("missing root_package") }
+            node = inner
+        }
+        let mut member = dep_parse_member(doc, node, dir, dep_join_rel(dir, "hirsel.hcfg"), [], "", false)?
+        for i in 0u64 .. list.len(member.deps) {
+            if member.deps[i].kind == DEP_KIND_PUBLISHED {
+                member.deps[i].locator_kind = "store"
+            }
+        }
+        let idx = list.len(ws.members)
+        map.insert(mut ws.by_dir, clone(dir), idx)
+        map.insert(mut ws.by_id, clone(member.id), idx)
+        list.push(mut ws.members, take member)
+    }
+    let mut pool: Map[String, pkg_archive.DecodedContent] = map.new()
+    for (hex, item) in libraries {
+        let content = pkg_archive.decode_store_entry_bytes(clone(item.1), item.0)?
+        map.insert(mut pool, clone(hex), take content)
+    }
+    let mut resolved = resolve_from_pool(d, ws, None, false, take pool)?
+    for i in 0u64 .. list.len(resolved.rows) {
+        resolved.rows[i].source_kind = "store"
+    }
+    let (data, _, _) = dep_build_lock_bytes(ws, resolved.rows, "hirsel.lock", false)?
+    Ok(take data)
 }

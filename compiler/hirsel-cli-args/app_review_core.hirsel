@@ -1574,3 +1574,306 @@ pub fn decode_reply(raw: Bytes) -> Result[WireReply, String] {
 pub fn describe_schema_json() -> String {
     "{\"protocol\":\"HIRAPPRV\",\"version\":1,\"transport\":\"stdin/stdout binary\",\"ops\":[{\"id\":1,\"name\":\"review\",\"input\":[\"archive:bytes\",\"selection:{command:u8,members:[text],attached:[(text,text,u8)],disconnected:bool,offline:bool}\",\"pin:Option[hash32]\",\"expected:Option[ReleaseStatement]\",\"bindings:SiteBindings\"],\"ok\":[\"root:hash32\",\"declarations:hash32\",\"release:Option[ReleaseStatement]\",\"permissions:json_bytes\",\"publications:json_bytes\",\"plan:CheckedPlan_json_bytes\",\"plan_digest:text\",\"unresolved:[text]\",\"prefix:Option[text]\"]},{\"id\":2,\"name\":\"revalidate\",\"input\":[\"plan:CheckedPlan_json_bytes\",\"archive:Option[bytes]\"],\"ok\":[\"capture_digest:text\",\"manifests:[(selector:text,manifest:bytes)]\"]},{\"id\":3,\"name\":\"check_app_recipe\",\"input\":[\"plan:CheckedPlan_json_bytes\",\"key:text\",\"recipe:bytes\",\"archive:Option[bytes]\"],\"ok\":[]},{\"id\":4,\"name\":\"publication_input\",\"input\":[\"capture:bytes\",\"plan:CheckedPlan_json_bytes\",\"hub:text\",\"param:text\"],\"ok\":[\"publication_input:bytes\"]},{\"id\":5,\"name\":\"pack_dir\",\"input\":[\"workspace:text\",\"locked:bool\",\"store:Option[text]\"],\"ok\":[\"archive:bytes\",\"root:hash32\",\"declarations:hash32\"]}],\"err\":[\"category:APP-DISCOVERY|APP-CHECK|APP-STALE\",\"message:text\",\"key:text\",\"slot:text\",\"sites:[(source,line,column,start,end)]\"]}"
 }
+
+// Inspect only literal declarations and direct Runner registrations. Never
+// execute an entry, registration callback or app_permissions from an archive.
+fn perm_token(m: source.syntax.Module, token: u32) -> String {
+    let span = source.syntax.token(m, token).span
+    result.unwrap(string.from_utf8(clone(list.slice(m.source, int.widen(span.start), source.lex.end(span)))))
+}
+
+fn perm_path(m: source.syntax.Module, e: source.syntax.ExprId) -> String {
+    match source.syntax.expr(m, e) {
+        Name(token: n) => perm_token(m, n),
+        Field(base: b, name: n) => "\(perm_path(m, b)).\(perm_token(m, n))",
+        _ => "",
+    }
+}
+
+fn perm_call(m: source.syntax.Module, e: source.syntax.ExprId) -> Result[(String, source.syntax.Range), String] {
+    let source.syntax.Call(callee: f, args: a, ..) = source.syntax.expr(m, e) else {
+        return Error("expected static permission call")
+    }
+    Ok((perm_path(m, f), a))
+}
+
+fn perm_arg(m: source.syntax.Module, a: source.syntax.Range, i: u32) -> Result[source.syntax.ExprId, String] {
+    if i >= a.len { return Error("missing permission argument") }
+    Ok(m.args[int.widen(a.start + i)].value)
+}
+
+fn perm_unwrap(m: source.syntax.Module, e: source.syntax.ExprId, expected: String) -> Result[source.syntax.ExprId, String] {
+    let (path, a) = perm_call(m, e)?
+    if path != expected || a.len != 1 { return Error("expected \(expected)") }
+    perm_arg(m, a, 0)
+}
+
+fn perm_operation(m: source.syntax.Module, e: source.syntax.ExprId) -> Result[String, String] {
+    let op = if let source.syntax.Call(..) = source.syntax.expr(m, e) {
+        perm_unwrap(m, e, "code.describe")?
+    } else { e }
+    let source.syntax.Name(token: n) = source.syntax.expr(m, op) else {
+        return Error("expected local permission operation")
+    }
+    Ok(perm_token(m, n))
+}
+
+fn perm_function(m: source.syntax.Module, unit: u32, name: String) -> Result[source.syntax.Function, String] {
+    let mut found: Option[source.syntax.Function] = None
+    for f in m.functions {
+        if f.unit == unit && perm_token(m, f.name) == name {
+            if option.is_some(found) { return Error("ambiguous permission operation") }
+            found = Some(clone(f))
+        }
+    }
+    let Some(f) = found else { return Error("missing permission function \(name)") }
+    Ok(clone(f))
+}
+
+fn perm_registration(m: source.syntax.Module, entry: source.syntax.Function) -> Result[String, String] {
+    let source.syntax.Block(stmts: stmts, tail: Some(tail), ..) = source.syntax.expr(m, entry.body) else {
+        return Error("missing Runner launch")
+    }
+    if stmts.len != 0 { return Error("expected direct Runner launch") }
+    // A launch_factory let-else is a match on the fallible launch.
+    if let source.syntax.Match(subject: x, ..) = source.syntax.expr(m, tail) {
+        let source.syntax.Try(value: v, ..) = source.syntax.expr(m, x) else { return Error("missing Runner launch") }
+        let (path, args) = perm_call(m, v)?
+        if path != "runner.launch_factory" || args.len != 5 { return Error("missing Runner launch") }
+        return perm_operation(m, perm_arg(m, args, 1)?)
+    }
+    let (path, args) = perm_call(m, tail)?
+    if path != "runner.launch_server" || args.len != 5 { return Error("missing Runner launch") }
+    perm_operation(m, perm_arg(m, args, 2)?)
+}
+
+fn perm_exports(m: source.syntax.Module, entry: source.syntax.Function) -> Result[Map[String, (u8, Option[u8])], String] {
+    let f = perm_function(m, entry.unit, perm_registration(m, entry)?)?
+    let source.syntax.Block(stmts: stmts, tail: Some(last), ..) = source.syntax.expr(m, f.body) else {
+        return Error("expected Runner registration")
+    }
+    if f.params.len != 1 || f.generics.len != 0 || f.waits {
+        return Error("expected Runner registration")
+    }
+    let reg = m.params[int.widen(f.params.start)]
+    let source.syntax.Qualified(module: q, name: n, ..) = source.syntax.type_expr_of(m, reg.ty) else {
+        return Error("expected Runner registration")
+    }
+    if reg.mode != source.syntax.MUT || perm_token(m, q) != "runner" || perm_token(m, n) != "Registry" {
+        return Error("expected Runner registration")
+    }
+    let mut exports: Map[String, (u8, Option[u8])] = map.new()
+    for i in 0u32 .. stmts.len + 1 {
+        let mut e = last
+        if i < stmts.len {
+            let source.syntax.Eval(x) = m.stmts[int.widen(stmts.start + i)] else {
+                return Error("expected direct Runner registrations")
+            }
+            if let source.syntax.Try(value: v, ..) = source.syntax.expr(m, x) {
+                e = v
+            } else {
+                let (name, _) = perm_call(m, x)?
+                if name == "runner.use_trigger_tables" { continue }
+                return Error("expected direct Runner registrations")
+            }
+        }
+        let (call, a) = perm_call(m, e)?
+        if perm_path(m, perm_arg(m, a, 0)?) != perm_token(m, reg.name) || m.args[int.widen(a.start)].mode != source.syntax.MUT {
+            return Error("expected direct Runner registrations")
+        }
+        let contract: (u8, Option[u8]) = match call {
+            "runner.compute" => (0, None),
+            "runner.transact_recovered" => (1, Some(0)),
+            "runner.transact_unrecovered" => (1, Some(1)),
+            "runner.transact_participating" => (1, Some(2)),
+            "runner.query" | "runner.query_as" | "runner.query_with_reads" | "runner.query_as_with_reads" => {
+                let (slots, inputs) = perm_call(m, perm_arg(m, a, 2)?)?
+                if slots != "runner.slots" || inputs.len != 0 { return Error("unresolved query slot schemas") }
+                (2, None)
+            },
+            "runner.granted" | "runner.granted_attempt" => (3, None),
+            "runner.on_permission" | "runner.register_attempt" => continue,
+            _ => return Error("unresolved Runner registration \(call)"),
+        }
+        let name = perm_operation(m, perm_arg(m, a, 1)?)?
+        if map.contains(exports, name) { return Error("ambiguous permission operation") }
+        let _ = perm_function(m, f.unit, name)?
+        map.insert(mut exports, take name, contract)
+    }
+    Ok(take exports)
+}
+
+fn perm_field(fields: Map[String, source.syntax.ExprId], key: String) -> Result[source.syntax.ExprId, String] {
+    let Some(x) = map.get(fields, key) else { return Error("missing permission \(key)") }
+    Ok(x)
+}
+
+fn perm_string(m: source.syntax.Module, fields: Map[String, source.syntax.ExprId], key: String) -> Result[String, String] {
+    let source.syntax.Literal(token: n) = source.syntax.expr(m, perm_field(fields, key)?) else {
+        return Error("expected literal permission text")
+    }
+    let t = source.syntax.token(m, n)
+    let mut out: Bytes = []
+    if t.kind != source.lex.STRING || !source.lex.decode(m.source, t, mut out, 1024) {
+        return Error("invalid permission text")
+    }
+    Ok(string.from_utf8(take out) ?=> |_| "invalid permission text")
+}
+
+fn perm_number(m: source.syntax.Module, fields: Map[String, source.syntax.ExprId], key: String) -> Result[u64, String] {
+    let source.syntax.Literal(token: n) = source.syntax.expr(m, perm_field(fields, key)?) else {
+        return Error("expected decimal permission value")
+    }
+    let s = perm_token(m, n)
+    if let Some(raw) = string.strip_suffix(s, "u64") { return parse_u64_strict(raw) }
+    parse_u64_strict(s)
+}
+
+fn perm_name(s: String) -> bool {
+    let b = string.as_bytes(s)
+    if list.is_empty(b) || list.len(b) > 64 { return false }
+    for i in 0u64 .. list.len(b) {
+        let c = b[i]
+        if !is_ascii_lower(c) && !is_ascii_digit(c) && (i == 0 || (c != b'_' && c != b'-' && c != b'.')) {
+            return false
+        }
+    }
+    true
+}
+
+fn perm_offer(
+    m: source.syntax.Module, e: source.syntax.ExprId, owner: String, entry: source.syntax.Function,
+    exports: Map[String, (u8, Option[u8])], member: String, interfaces: List[String],
+) -> Result[PermissionOfferRow, String] {
+    let (path, args) = perm_call(m, e)?
+    if path != "runner.PermissionOffer" || args.len != 11 { return Error("invalid PermissionOffer") }
+    let mut fields: Map[String, source.syntax.ExprId] = map.new()
+    for i in 0u32 .. args.len {
+        let arg = m.args[int.widen(args.start + i)]
+        if arg.label == source.syntax.NO_TOKEN { return Error("missing permission label") }
+        let label = perm_token(m, arg.label)
+        if map.contains(fields, label) { return Error("duplicate permission field") }
+        map.insert(mut fields, take label, arg.value)
+    }
+    let inner = perm_unwrap(m, perm_field(fields, "identity")?, "clone")?
+    let name = perm_operation(m, perm_unwrap(m, inner, "code.identity")?)?
+    let Some(contract) = map.get(exports, name) else {
+        return Error("\(name) not registered by the selected Place")
+    }
+    let kind: u8 = match perm_path(m, perm_field(fields, "kind")?) {
+        "runner.Compute" => 0, "runner.Transact" => 1, "runner.Query" => 2, "runner.Granted" => 3,
+        _ => return Error("invalid permission kind"),
+    }
+    let mode = perm_field(fields, "recovery")?
+    let recovery: Option[u8] = if perm_path(m, mode) == "None" { None } else {
+        match perm_path(m, perm_unwrap(m, mode, "Some")?) {
+            "runner.Recovered" => Some(0), "runner.Unrecovered" => Some(1),
+            "runner.Participating" => Some(2), _ => return Error("invalid permission recovery"),
+        }
+    }
+    let reply_max = perm_number(m, fields, "reply_max")?
+    // Runner v1 registers these operations with DEFAULT_REPLY_MAX.
+    if contract.0 != kind || contract.1 != recovery || reply_max != 8192 {
+        return Error("permission contract differs from registration for \(name)")
+    }
+    let f = perm_function(m, entry.unit, name)?
+    let (args_fp, result_fp) = perm_schemas(m, f, kind)?
+    if args_fp != perm_number(m, fields, "args_fp")? || result_fp != perm_number(m, fields, "result_fp")? {
+        return Error("permission codec mismatch for \(name), expected \(args_fp) and \(result_fp)")
+    }
+    let key = perm_string(m, fields, "key")?
+    let interface = perm_string(m, fields, "interface")?
+    if perm_string(m, fields, "member")? != member || !perm_name(key) || !perm_name(interface)
+        || !plan_list_contains(interfaces, interface) {
+        return Error("invalid permission member, interface or key for \(member)")
+    }
+    let identity = perm_identity(m, f, owner)?
+    let args_max = perm_number(m, fields, "args_max")?
+    let review = perm_string(m, fields, "review")?
+    if args_max == 0 || args_max > 262144 || list.len(identity) > 1024
+        || string.is_empty(string.trim(review)) || string.byte_len(review) > 512 {
+        return Error("invalid permission \(key)")
+    }
+    for b in string.as_bytes(review) {
+        if b < 32 || b == 127 { return Error("invalid permission \(key)") }
+    }
+    Ok(PermissionOfferRow(
+        key: take key, member: clone(member), interface: take interface, identity: take identity,
+        kind: kind, recovery: recovery, args_fp: args_fp, result_fp: result_fp,
+        args_max: args_max, reply_max: reply_max, review: take review,
+    ))
+}
+
+pub fn permission_rows(
+    package: String, entry: String, sources: List[(String, Bytes)], member: String,
+    interfaces: List[String], published: bool,
+) -> Result[List[PermissionOfferRow], String] {
+    let mut names: List[String] = []
+    let mut owners: List[source.syntax.Owner] = []
+    let mut ends: List[u64] = []
+    let mut raw: Bytes = []
+    let mut candidate = published
+    for (unit, data) in sources {
+        if let Some(s) = string.view_utf8(data) {
+            candidate = candidate || std.string.contains(s, "app_permissions")
+        }
+        list.push(mut names, clone(unit))
+        list.push(mut owners, source.syntax.Owner(package: 0, module: [clone(unit)]))
+        list.append(mut raw, data)
+        list.push(mut ends, list.len(raw))
+    }
+    if !candidate { return Ok([]) }
+    let packages: List[source.syntax.Package] = [source.syntax.Package(id: clone(package), root: "", aliases: [])]
+    let m = source.syntax.read_units(take raw, names, owners, ends, take packages, 67108864)
+        ?=> |_| "permission source rejected"
+    let mut decl: Option[source.syntax.Function] = None
+    let mut selected: Option[source.syntax.Function] = None
+    for f in m.functions {
+        let name = perm_token(m, f.name)
+        let unit = view m.units[int.widen(f.unit)].name
+        if name == "app_permissions" {
+            if option.is_some(decl) || f.params.len != 0 || f.generics.len != 0 || f.waits || f.test {
+                return Error("expected one static app_permissions declaration")
+            }
+            decl = Some(clone(f))
+        }
+        if entry == "\(unit).\(name)" && f.visibility == source.syntax.PUBLIC {
+            if option.is_some(selected) { return Error("ambiguous Place entry") }
+            selected = Some(clone(f))
+        }
+    }
+    if option.is_none(decl) && !published { return Ok([]) }
+    let Some(main) = selected else { return Error("missing Place entry") }
+    let exports = perm_exports(m, main)?
+    if published && map.len(exports) == 0 { return Error("publication requires a checked Runner operation") }
+    let Some(f) = decl else { return Ok([]) }
+    if f.unit != main.unit || !perm_name(member) { return Error("invalid permission member \(member)") }
+    let Some(ret) = f.result else { return Error("missing permission result") }
+    let source.syntax.Named(name: ty, args: types) = source.syntax.type_expr_of(m, ret) else {
+        return Error("expected List[runner.PermissionOffer]")
+    }
+    if perm_token(m, ty) != "List" || types.len != 1 { return Error("expected List[runner.PermissionOffer]") }
+    let source.syntax.Qualified(module: q, name: n, ..) = source.syntax.type_expr_of(m, m.type_args[int.widen(types.start)]) else {
+        return Error("expected runner.PermissionOffer")
+    }
+    if perm_token(m, q) != "runner" || perm_token(m, n) != "PermissionOffer" { return Error("expected runner.PermissionOffer") }
+    let source.syntax.Block(stmts: ss, tail: Some(x), ..) = source.syntax.expr(m, f.body) else {
+        return Error("expected static app_permissions declaration")
+    }
+    let source.syntax.Elements(items: items, ..) = source.syntax.expr(m, x) else {
+        return Error("expected static permission array")
+    }
+    if ss.len != 0 || items.len > 64 { return Error("expected at most 64 static permission offers") }
+    let mut rows: List[PermissionOfferRow] = []
+    let mut previous: Bytes = []
+    for i in 0u32 .. items.len {
+        let offer = perm_offer(m, perm_arg(m, items, i)?, package, main, exports, member, interfaces)?
+        let mut key = encode_string_item(offer.key)
+        put_text(mut key, offer.interface)
+        put_bytes(mut key, offer.identity)
+        if list.compare_bytes(previous, key) != Less { return Error("duplicate or unordered permission \(offer.key)") }
+        previous = take key
+        list.push(mut rows, take offer)
+    }
+    Ok(take rows)
+}

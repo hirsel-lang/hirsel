@@ -1251,81 +1251,119 @@ pub fn check_review_release_match(
     Ok(None)
 }
 
-pub fn build_review_publications(
-    rows: List[PlanFactJson],
-    class_fronts: List[Option[PlanClassFront]],
-    class_ceilings: Map[String, List[String]],
-    effective_grants: Map[String, List[String]],
-    files_map: Map[String, Bytes],
-) -> Result[Bytes, String] {
-    let mut pub_rows: List[PublicationRow] = list.new()
-    for r in rows {
-        if r.kind != 30u8 {
-            continue
-        }
-        if !string.is_empty(r.value) {
-            return Error("publication requires the package entry")
-        }
-        let mut class_idx: Option[u64] = None
-        for ci in 0u64 .. list.len(rows) {
-            let cr = view rows[ci]
-            if cr.kind == 14u8 && cr.key == r.key && cr.slot == r.slot {
-                class_idx = Some(ci)
-            }
-        }
-        let Some(ci) = class_idx else {
-            return Error("missing publication class")
-        }
-        let cls = view rows[ci]
-        let Some(cp) = cls.class_policy else {
-            return Error("missing publication policy")
-        }
-        let ceiling_grants = match map.get(class_ceilings, cls.peer) {
-            Some(g) => clone(g),
-            None => list.new(),
-        }
-        let pub_grants = match map.get(effective_grants, r.peer) {
-            Some(g) => clone(g),
-            None => list.new(),
-        }
-        let mut aplaces: List[(String, String)] = list.new()
-        for pr in rows {
-            if pr.kind == 20u8 && pr.key == r.peer {
-                list.push(mut aplaces, (clone(pr.slot), clone(pr.value)))
-            }
-        }
-        let (
-            payload,
-            pub_assets,
-        ) = build_pub_tree_and_assets(files_map, take aplaces, clone(r.selector), pub_grants)
-        let tree_h = publication_tree_hash(payload)
-        let gen_h = compute_assets_generation(pub_assets, cp.asset_bytes)?
-        let front_json = if ci < list.len(class_fronts) {
-            match class_fronts[ci] {
-                Some(cf) => Some(class_front_json(cf)),
-                None => None,
-            }
-        } else {
-            None
-        }
-        list.push(
-            mut pub_rows,
-            PublicationRow(
-                hub: clone(r.key),
-                param: clone(r.slot),
-                count: cls.publications,
-                package: clone(cls.selector),
-                grants: take ceiling_grants,
-                policy_json: class_policy_json(cp),
-                front_json: take front_json,
-                tree: tree_h,
-                assets: gen_h,
-                member_key: clone(r.peer),
-                permissions: list.new(),
-            ),
-        )
+pub type DistributionMetadata {
+    permissions: List[(String, List[PermissionOfferRow])],
+    publications: List[PublicationRow],
+    inputs: Map[String, PublicationInputData],
+}
+
+pub fn add_publication(
+    mut meta: DistributionMetadata, child: PlanFactJson, cls: PlanFactJson,
+    front: Option[PlanClassFront], ceiling: List[String],
+) -> Result[(), String] {
+    if !string.is_empty(child.value) { return Error("publication requires the package entry") }
+    if cls.required { return Error("publication requires a Published class") }
+    let Some(cp) = cls.class_policy else { return Error("missing publication policy") }
+    let Some(input) = map.get(meta.inputs, child.peer) else { return Error("missing publication source") }
+    let mut offers: List[PermissionOfferRow] = []
+    for (name, rows) in meta.permissions {
+        if name == child.peer { offers = clone(rows) }
     }
-    Ok(encode_publications_json(pub_rows))
+    let row = PublicationRow(
+        hub: clone(child.key), param: clone(child.slot), member_key: clone(child.peer),
+        count: cls.publications, package: clone(cls.selector), grants: clone(ceiling),
+        policy_json: class_policy_json(cp),
+        front_json: match front { Some(cf) => Some(class_front_json(cf)), None => None },
+        tree: publication_tree_hash(input.payload),
+        assets: compute_assets_generation(input.assets, cp.asset_bytes)?,
+        permissions: take offers,
+    )
+    let key = publication_record_bytes(row)
+    let mut at = list.len(meta.publications)
+    list.push(mut meta.publications, take row)
+    while at > 0 {
+        let prev = clone(meta.publications[at - 1])
+        if prev.hub == child.key && prev.param == child.slot { return Error("conflicting destination") }
+        if list.compare_bytes(publication_record_bytes(prev), key) == Less { break }
+        list.swap(mut meta.publications, at, at - 1)
+        at -= 1
+    }
+    Ok(())
+}
+
+pub fn publication_input_json(meta: DistributionMetadata, member: String) -> Result[String, String] {
+    let mut selected: Option[u64] = None
+    for i in 0u64 .. list.len(meta.publications) {
+        if meta.publications[i].member_key == member {
+            if option.is_some(selected) { return Error("ambiguous publication member") }
+            selected = Some(i)
+        }
+    }
+    let Some(i) = selected else { return Error("no publication for the selected member") }
+    let row = view meta.publications[i]
+    let Some(input) = map.get(meta.inputs, member) else { return Error("missing publication source") }
+    let generation = match row.assets {
+        Some(g) => json_quote(hex_digest(g)), None => "null",
+    }
+    let mut out = "{\"hub\":\(json_quote(row.hub)),\"param\":\(json_quote(row.param)),\"member\":\(json_quote(member)),\"payload\":\"\(std.hex.encode(input.payload))\",\"tree\":\"\(hex_digest(row.tree))\",\"asset_generation\":\(generation),\"assets\":{"
+    for j in 0u64 .. list.len(input.assets) {
+        let root = view input.assets[j]
+        if j != 0 { string.push(mut out, ",") }
+        string.push(mut out, "\(json_quote(root.name)):{")
+        for k in 0u64 .. list.len(root.files) {
+            if k != 0 { string.push(mut out, ",") }
+            let (path, data) = view root.files[k]
+            string.push(mut out, "\(json_quote(path)):\"\(std.hex.encode(data))\"")
+        }
+        string.push(mut out, "}")
+    }
+    string.push(mut out, "}}")
+    Ok(take out)
+}
+
+fn put_bool(mut out: Bytes, value: bool) {
+    put_uleb(mut out, if value { 1u64 } else { 0u64 })
+}
+
+pub fn encode_class(mut out: Bytes, policy: Option[PlanClassPolicy], front: Option[PlanClassFront]) {
+    put_bool(mut out, option.is_some(policy))
+    let Some(cp) = policy else { return }
+    put_uleb(mut out, cp.children)
+    put_uleb(mut out, cp.memory)
+    put_uleb(mut out, int.widen(cp.retire))
+    put_uleb(mut out, int.widen(cp.room))
+    put_bool(mut out, cp.fork)
+    put_uleb(mut out, cp.asset_bytes)
+    put_bool(mut out, option.is_some(cp.origin_suffix))
+    if let Some(origin) = cp.origin_suffix { put_text(mut out, origin) }
+    put_bool(mut out, option.is_some(cp.net_allowances))
+    if let Some(a) = cp.net_allowances {
+        put_uleb(mut out, a.tcp_kernel_bytes)
+        put_uleb(mut out, a.udp_kernel_bytes)
+        put_uleb(mut out, a.busy_poll_us)
+        put_bool(mut out, a.hw_timestamps)
+    }
+    put_bool(mut out, option.is_some(cp.delegation))
+    if let Some(d) = cp.delegation {
+        let mut rights: List[Bytes] = []
+        for r in d.rights { list.push(mut rights, [r]) }
+        put_sorted(mut out, mut rights)
+        put_uleb(mut out, d.depth)
+        put_uleb(mut out, d.births)
+        put_uleb(mut out, d.retained_bytes)
+        put_uleb(mut out, d.templates)
+        put_uleb(mut out, d.builds)
+    }
+    let Some(f) = front else { put_uleb(mut out, 0); return }
+    put_uleb(mut out, int.widen(f.kind))
+    put_text(mut out, f.surface)
+    put_text(mut out, f.path)
+    let mut origins: List[Bytes] = []
+    for origin in f.origins { list.push(mut origins, encode_string_item(origin)) }
+    put_sorted(mut out, mut origins)
+    put_bool(mut out, f.wake)
+    put_bool(mut out, option.is_none(f.admission_hub))
+    if let Some(hub) = f.admission_hub { put_text(mut out, hub) }
 }
 
 pub fn find_recipe_owner_fact(summary: CheckedPlanSummary, key: String) -> Option[PlanFactSummary] {
