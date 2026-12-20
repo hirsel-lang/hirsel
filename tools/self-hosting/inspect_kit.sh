@@ -48,7 +48,9 @@ slots() {
 
 file hirsel
 images=(hirsel "$lib" "$pq" toolchain/launcher-shell)
-for image in libexec/hirsel/{store_retain,hirsel-precompile,prof}; do
+helpers=(runtime/*/*/hirsel-exec-helper)
+test "${#helpers[@]}" = 1
+for image in "${helpers[@]}" libexec/hirsel/{store_retain,hirsel-precompile,prof}; do
     test -x "$image"
     llvm-objdump -h "$image" | grep -F "file format $format"
     if [[ $target == darwin-* ]]; then
@@ -75,14 +77,24 @@ if [[ $target == darwin-* ]]; then
     test "$(awk '$1=="cmd" {cmd=$2} $1=="name" {print cmd, $2}' <<<"$headers")" = \
         $'LC_LOAD_DYLINKER /usr/lib/dyld\nLC_LOAD_DYLIB /usr/lib/libSystem.B.dylib'
     llvm-nm -uj libexec/hirsel/prof | grep -Fx _thread_get_state
+    llvm-objdump -h toolchain/launcher-shell | grep -F "file format $format"
+    llvm-objdump --macho --private-headers toolchain/launcher-shell |
+        awk '$1=="name" && $2!="/usr/lib/dyld" && $2!="/usr/lib/libSystem.B.dylib" {exit 1}'
     slots hirsel hirsel 0x100000000
     slots toolchain/launcher-shell toolchain/launcher-shell 0x100000000
     cmp toolchain/shell toolchain/empty-shell
     cmp toolchain/descriptor toolchain/empty-shell.descriptor
     test "$(sha256sum toolchain/shell | cut -d' ' -f1)" = "$(cat toolchain/descriptor)"
 else
-    images+=(toolchain/shell toolchain/empty-shell)
-    for image in toolchain/shell toolchain/empty-shell; do
+    dynamic=(toolchain/shell toolchain/empty-shell)
+    if [[ $target == linux-x86_64 ]]; then
+        for image in toolchain/lsp/hirsel-lsp toolchain/libexec/hirsel/*; do
+            test -x "$image"
+            dynamic+=("$image")
+        done
+    fi
+    images+=("${dynamic[@]}")
+    for image in "${dynamic[@]}"; do
         llvm-objdump -h "$image" | grep -F "file format $format"
         test "$(readelf -Wd "$image" | awk '/NEEDED/ {print $NF}')" = '[libc.so.6]'
         test "$(readelf -Wd "$image" | grep -c TEXTREL || true)" = 0
@@ -101,14 +113,18 @@ else
         slots hirsel hirsel 0x800000
     fi
 fi
+# Refuse any native payload that did not go through the target checks above.
+find . -type f -exec file -N --mime-type {} + |
+    sed -nE 's#^\./(.*): +application/x-(executable|pie-executable|sharedlib|object|archive|mach-binary)$#\1#p' |
+    sort | diff -u <(printf '%s\n' "${images[@]}" | sort) -
 for image in "${images[@]}"; do
     opts=()
-    if [[ $image == toolchain/shell || $image == toolchain/empty-shell ]]; then opts=(-D); fi
+    if [[ $image == toolchain/* && $image != toolchain/launcher-shell ]]; then opts=(-D); fi
     imports=$(llvm-nm "${opts[@]}" -u -j "$image" | sed '/^$/d; /:$/d')
     if grep -E '^_?hirsel_' <<<"$imports"; then exit 1; fi
     echo "$image $(grep -c . <<<"$imports" || true) imports, 0 unresolved Hirsel symbols"
     # Also scan stripped images and static archives for embedded linkage markers.
-    markers='lib(crypto|ssl|curl|sqlite3|pqclean)\.(a|so|dylib)|__rust_|rust_eh_personality|core::panicking|_ZN.*17h[0-9a-f]{16}E|\.rlib\b|/rustc/|^_?(OPENSSL_|EVP_|SSL_|CRYPTO_|HMAC_|PQCLEAN_|curl_easy_|sqlite3_)'
+    markers='lib(crypto|ssl|curl|sqlite3|pqclean)\.(a|so|dylib)|__rust_|rust_eh_personality|core::panicking|_ZN.*17h[0-9a-f]{16}E|\.rlib([^a-zA-Z0-9_]|$)|/rustc/|^_?(OPENSSL_|EVP_|SSL_|CRYPTO_|HMAC_|PQCLEAN_|curl_|sqlite3_)'
     strings -a "$image" | markers="$markers" awk '$0 ~ ENVIRON["markers"] {print; bad=1} END {exit bad}'
 done
-echo "$target $count unique runtime exports, no Rust or OpenSSL linkage markers"
+echo "$target $count unique runtime exports, ${#images[@]} images, no Rust, OpenSSL, libcurl, PQClean C or SQLite linkage markers"

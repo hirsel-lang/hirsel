@@ -33,7 +33,8 @@ for target in linux-x86_64 linux-arm64 darwin-arm64; do
             "$work/hirsel" lock .
         )
     else
-        cp -R "$work/$target/toolchain/." "$t/"
+        # Cross staging also built host-only LSP and development executables.
+        install -m400 "$work/$target/toolchain/"{shell,descriptor,empty-shell,empty-shell.descriptor,*.capture,*.sha256} "$t/"
         bash tools/self-hosting/link-prepared-arm64.sh "$target" "$work/$target" \
             "$work/rt-build" "$work" "$work/sdk.tbd"
         install -m500 "$work/$target/hirsel" "$dest/hirsel"
@@ -43,6 +44,9 @@ for target in linux-x86_64 linux-arm64 darwin-arm64; do
     tar --null -T "$inputs/core.list" -cf - | tar --strip-components=1 -xf - -C "$t"
     find "$t" -type d -exec chmod 700 {} +
     find "$t" -type f -exec chmod 400 {} +
+    if [[ $target == linux-x86_64 ]]; then
+        chmod 500 "$t/lsp/hirsel-lsp" "$t/libexec/hirsel/"*
+    fi
     chmod 500 "$dest/hirsel"
     if [[ $target == linux-x86_64 ]]; then
         bash tools/self-hosting/build_helpers.sh "$dest" "$work" "$work/sdk.tbd" "$work/helpers"
