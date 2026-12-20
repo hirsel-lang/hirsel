@@ -9,6 +9,7 @@ use std::collections::BTreeMap;
 use std::io::Read;
 use std::net::SocketAddr;
 use std::os::unix::net::UnixListener;
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -68,120 +69,6 @@ fn ports_parse_variants_and_reject_invalid() {
             "accepted invalid --ports {bad:?}"
         );
     }
-}
-
-#[test]
-fn runner_profile_flag_requires_runner_installation() {
-    use hirsel_cli_args::{Action, Invocation, UpOption, parse};
-    let args = [
-        "up",
-        "--role",
-        "runner",
-        "--runner-profile",
-        "limits.hcfg",
-        "--units",
-        "/srv/test-units",
-    ]
-    .map(str::to_owned);
-    let Action::Invoke(Invocation::Up(request)) = parse(args).unwrap() else {
-        panic!("expected up")
-    };
-    let config = UpConfig::parse(&request.options).unwrap();
-    assert_eq!(config.runner_profile, Some(PathBuf::from("limits.hcfg")));
-    assert_eq!(config.units, PathBuf::from("/srv/test-units"));
-    let profile = UpOption::RunnerProfile("limits.hcfg".into());
-    assert!(UpConfig::parse(&[profile.clone()]).is_err());
-    assert!(
-        UpConfig::parse(&[
-            profile,
-            UpOption::HostRole("runner".into()),
-            UpOption::Join("hj2_AgAAAAE".into())
-        ])
-        .is_err()
-    );
-}
-
-#[test]
-fn up_config_defaults_and_exclusions() {
-    use hirsel_cli_args::UpOption;
-
-    let join = |text: &str| UpConfig::parse(&[UpOption::Join(text.into())]);
-    assert_eq!(
-        join("hj2_AgAAAAE").unwrap().join.as_deref(),
-        Some("hj2_AgAAAAE")
-    );
-    for invalid in ["hj1_AgAAAAE", "hj2_AQAAAAE", "hj2_AgAAAA", "hj2_!"] {
-        assert_eq!(
-            join(invalid).err().unwrap().to_string(),
-            "invalid Fleet join token"
-        );
-    }
-
-    let default = UpConfig::parse(&[]).unwrap();
-    assert_eq!(default.state, PathBuf::from(STATE));
-    assert_eq!(default.units, PathBuf::from(DEFAULT_UNITS));
-    assert_eq!(default.ports, Ports::DEFAULT);
-    assert_eq!(default.fleet_listen, None);
-    assert!(default.invitation.is_none());
-    assert!(!default.runner);
-
-    let custom = UpConfig::parse(&[
-        UpOption::HostState("/var/lib/cenote".into()),
-        UpOption::UpUnits("/tmp/systemd-units".into()),
-        UpOption::UpPorts("8080".into()),
-        UpOption::UpFleetListen("10.0.0.1:7443".into()),
-        UpOption::Invitation("invite".into()),
-    ])
-    .unwrap();
-    assert_eq!(custom.state, PathBuf::from("/var/lib/cenote"));
-    assert_eq!(custom.units, PathBuf::from("/tmp/systemd-units"));
-    assert_eq!(
-        custom.ports,
-        Ports {
-            http: 8080,
-            https: None,
-            quic: None
-        }
-    );
-    assert_eq!(
-        custom.fleet_listen,
-        Some("10.0.0.1:7443".parse::<SocketAddr>().unwrap())
-    );
-    assert_eq!(custom.invitation, Some(PathBuf::from("invite")));
-
-    assert!(
-        UpConfig::parse(&[
-            UpOption::HostRole("runner".into()),
-            UpOption::Join("hj2_AgAAAAE".into()),
-        ])
-        .is_err()
-    );
-    assert!(
-        UpConfig::parse(&[
-            UpOption::HostRole("runner".into()),
-            UpOption::Invitation("invite".into()),
-        ])
-        .is_err()
-    );
-    assert!(
-        UpConfig::parse(&[
-            UpOption::HostRole("runner".into()),
-            UpOption::UpPorts("8080".into()),
-        ])
-        .is_err()
-    );
-    assert!(
-        UpConfig::parse(&[
-            UpOption::Join("hj2_AgAAAAE".into()),
-            UpOption::UpFleetListen("127.0.0.1:7443".into()),
-        ])
-        .is_err()
-    );
-    assert!(UpConfig::parse(&[UpOption::HostState("relative/dir".into())]).is_err());
-    assert!(UpConfig::parse(&[UpOption::HostState("/var/lib/../etc".into())]).is_err());
-    assert!(UpConfig::parse(&[UpOption::HostState("/".into())]).is_err());
-    assert!(UpConfig::parse(&[UpOption::UpUnits("relative/units".into())]).is_err());
-    assert!(UpConfig::parse(&[UpOption::UpFleetListen("not-an-addr".into())]).is_err());
 }
 
 #[test]

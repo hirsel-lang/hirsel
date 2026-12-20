@@ -1,7 +1,6 @@
 use super::{PIN_WAIT, pairing, transport};
 use crate::finite::Failure;
-use crate::launcher::session::Wire;
-use crate::operator::{self, Answer, Ask, Connection};
+use crate::operator;
 use hirsel_core_ids::hex;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -30,16 +29,6 @@ struct Pin {
 struct Contexts {
     active: Option<String>,
     entries: BTreeMap<String, Pin>,
-}
-
-#[derive(Serialize)]
-pub struct Target {
-    #[serde(flatten)]
-    pin: Pin,
-    source: PathBuf,
-    context: Option<String>,
-    #[serde(skip)]
-    bounds: std::cell::OnceCell<operator::Bounds>,
 }
 
 pub(super) fn trusted_path(path: &Path, uid: u32) -> Result<(), Failure> {
@@ -238,79 +227,40 @@ fn save(dir: &Path, name: String, pin: Pin) -> Result<(), Failure> {
     staged.keep().map(drop).map_err(|e| Failure::io(e.error))
 }
 
-pub fn login(req: hirsel_cli_args::Request<hirsel_cli_args::LoginOption>) -> Result<(), Failure> {
-    use hirsel_cli_args::LoginOption::*;
-    if matches!(req.options.as_slice(), [Invitation(_)]) {
-        pairing::require_live().map_err(Failure::io)?;
-    }
-    let target = req
-        .positional
-        .ok_or_else(|| Failure::input("host", "name the host or local state directory"))?;
+pub fn login(target: &str, invitation: &Path) -> Result<(), Failure> {
+    pairing::require_live().map_err(Failure::io)?;
     let dir = configuration()?;
     private_home(&dir)?;
-    let mut consumed = None;
-    let (name, authority, endpoint) = match req.options.as_slice() {
-        [LocalOperator] => {
-            let state = std::path::absolute(&target).map_err(Failure::io)?;
-            let mut conn = local(&state)?;
-            let authority = identify(&mut conn)?;
-            ("local".into(), authority, Endpoint::Local { state })
-        }
-        [Invitation(path)] => {
-            crate::host::disable_pairing_core_dumps().map_err(Failure::io)?;
-            let key = identity(&dir).map_err(Failure::io)?;
-            let path = std::path::absolute(path).map_err(Failure::io)?;
-            let (invitation, file) = pairing::Invitation::open(&path).map_err(Failure::io)?;
-            consumed = Some((path, file));
-            let identity = pairing_identity(&dir).map_err(Failure::io)?;
-            let paired =
-                pairing::connect(&target, invitation, &identity, &key).map_err(Failure::io)?;
-            let pin = hex::encode(&paired.host_key);
-            let endpoint = Endpoint::Host {
-                addr: target.clone(),
-                pin,
-            };
-            (target, paired.catalog, endpoint)
-        }
-        _ => {
-            return Err(Failure::input(
-                "invitation",
-                "use login HOST --invitation FILE or login STATE --local",
-            ));
-        }
-    };
+    crate::host::disable_pairing_core_dumps().map_err(Failure::io)?;
+    let key = identity(&dir).map_err(Failure::io)?;
+    let path = std::path::absolute(invitation).map_err(Failure::io)?;
+    let (invitation, file) = pairing::Invitation::open(&path).map_err(Failure::io)?;
+    let identity = pairing_identity(&dir).map_err(Failure::io)?;
+    let paired = pairing::connect(target, invitation, &identity, &key).map_err(Failure::io)?;
     save(
         &dir,
-        name,
+        target.to_owned(),
         Pin {
-            endpoint,
-            authority: format!("{authority:032x}"),
+            endpoint: Endpoint::Host {
+                addr: target.to_owned(),
+                pin: hex::encode(&paired.host_key),
+            },
+            authority: format!("{:032x}", paired.catalog),
         },
     )?;
-    if let Some((path, file)) = consumed {
-        pairing::remove_consumed_file(&path, file).map_err(Failure::io)?;
-    }
-    Ok(())
+    pairing::remove_consumed_file(&path, file).map_err(Failure::io)
 }
 
-pub fn pair(req: hirsel_cli_args::Request<hirsel_cli_args::HostPairOption>) -> Result<(), Failure> {
+pub fn pair(path: &Path) -> Result<(), Failure> {
     pairing::require_live().map_err(Failure::io)?;
-    let path = req
-        .positional
-        .ok_or_else(|| Failure::input("file", "host pair requires FILE"))?;
-    let name = req
-        .options
-        .first()
-        .map(|hirsel_cli_args::HostPairOption::Context(name)| name.as_str());
-    let target = Target::resolve(name)?;
-    let state = target.state()?;
-    let socket = local_socket(state, pairing::LOCAL_SOCKET)?;
+    let state = active_local_state()?;
+    let socket = local_socket(&state, pairing::LOCAL_SOCKET)?;
     socket
         .set_read_timeout(Some(PIN_WAIT))
         .map_err(Failure::io)?;
     crate::host::disable_pairing_core_dumps().map_err(Failure::io)?;
     pairing::Invitation::read(socket)
-        .and_then(|invite| invite.save(Path::new(&path)))
+        .and_then(|invite| invite.save(path))
         .map_err(Failure::io)
 }
 
@@ -352,158 +302,40 @@ fn local_socket(state: &Path, leaf: &str) -> Result<std::os::unix::net::UnixStre
     Ok(socket)
 }
 
-fn local(state: &Path) -> Result<Connection, Failure> {
-    let socket = local_socket(state, hirsel_pkg::bundled::OPERATOR_SOCKET)?;
-    let (_, policy) = crate::launcher::admit::read_envelope(state).map_err(Failure::io)?;
-    let conn = Connection::stream(socket, policy.reply_bytes);
-    conn.set_read_timeout(Some(PIN_WAIT)).map_err(Failure::io)?;
-    Ok(conn)
-}
-
-fn identify(conn: &mut Connection) -> Result<u128, Failure> {
-    conn.send(&Ask::Identify).map_err(Failure::io)?;
-    match conn.recv().map_err(Failure::io)? {
-        Some(Answer::Catalog(hi, lo)) => Ok(u128::from(hi) << 64 | u128::from(lo)),
-        Some(Answer::Error(class, detail)) => Err(Failure::authority(class, detail)),
-        Some(_) => Err(Failure::damaged("unexpected catalog handshake")),
-        None => Err(Failure::disconnected()),
-    }
-}
-
-impl Target {
-    pub fn authority(&self) -> Result<u128, Failure> {
-        hirsel_cli_args::catalog_id(&self.pin.authority)
-            .ok_or_else(|| Failure::context("invalid catalog identity"))
-    }
-
-    pub fn state(&self) -> Result<&Path, Failure> {
-        let Endpoint::Local { state } = &self.pin.endpoint else {
-            return Err(Failure::context(
-                "this operation requires access to the host's local files",
-            ));
-        };
-        trusted_path(state, operator::operator_uid())?;
-        operator::check_state(state).map_err(Failure::context)?;
-        Ok(state)
-    }
-
-    pub fn resolve(selected: Option<&str>) -> Result<Self, Failure> {
-        let path = selected.map(Path::new).filter(|path| path.is_absolute());
-        let source = match path {
-            Some(path) => path.to_owned(),
-            None => configuration()?.join("contexts.json"),
-        };
-        trusted_path(&source, operator::operator_uid())?;
-        let mut contexts: Contexts = match read_private(&source) {
-            Ok(file) => {
-                let bytes = hirsel_config_schema::read_bounded(file).map_err(Failure::context)?;
-                serde_json::from_slice(&bytes).map_err(Failure::context)?
-            }
-            Err(err) if err.kind() == io::ErrorKind::NotFound && path.is_none() => {
-                if let Some(detail) = missing_context_hint(
-                    &source,
-                    operator::operator_uid(),
-                    Path::new(crate::launcher::up::STATE),
-                    Path::new(crate::launcher::up::KEY_CONFIG),
-                ) {
-                    return Err(Failure::context(detail));
-                }
-                return Err(Failure::context(err));
-            }
-            Err(err) => return Err(Failure::context(err)),
-        };
-        let name = selected
-            .filter(|_| path.is_none())
-            .map(str::to_owned)
-            .or(contexts.active)
-            .ok_or_else(|| Failure::context("no active host context"))?;
-        let pin = contexts
-            .entries
-            .remove(&name)
-            .ok_or_else(|| Failure::context("unknown host context"))?;
-        Ok(Self {
-            pin,
-            source,
-            context: Some(name),
-            bounds: Default::default(),
-        })
-    }
-
-    pub fn exchange(&self, authority: u128, request: &Ask) -> Result<Answer, Failure> {
-        let mut conn = self.open(authority)?;
-        self.send(&mut conn, authority, request)?;
-        conn.recv()
-            .map_err(Failure::io)?
-            .ok_or_else(Failure::disconnected)
-    }
-
-    fn send(&self, conn: &mut Connection, authority: u128, request: &Ask) -> Result<(), Failure> {
-        conn.send(&Ask::Pinned(
-            (authority >> 64) as u64,
-            authority as u64,
-            request.encode(),
-        ))
-        .map_err(Failure::io)
-    }
-
-    fn open(&self, authority: u128) -> Result<Connection, Failure> {
-        if matches!(self.pin.endpoint, Endpoint::Host { .. }) {
-            let bounds = self.bounds(authority)?;
-            let mut conn = self.open_identified(authority)?;
-            conn.limit_replies(bounds.reply_bytes);
-            Ok(conn)
-        } else {
-            self.open_identified(authority)
+fn active_local_state() -> Result<PathBuf, Failure> {
+    let source = configuration()?.join("contexts.json");
+    trusted_path(&source, operator::operator_uid())?;
+    let mut contexts: Contexts = match read_private(&source) {
+        Ok(file) => {
+            let bytes = hirsel_config_schema::read_bounded(file).map_err(Failure::context)?;
+            serde_json::from_slice(&bytes).map_err(Failure::context)?
         }
-    }
-
-    fn open_identified(&self, authority: u128) -> Result<Connection, Failure> {
-        if self.authority()? != authority {
-            return Err(Failure::context(
-                "operation and context must pin the same catalog",
-            ));
-        }
-        let mut conn = match &self.pin.endpoint {
-            Endpoint::Local { state } => local(state)?,
-            Endpoint::Host { addr, pin } => {
-                let pin = hex::decode(pin)
-                    .and_then(|bytes| bytes.try_into().ok())
-                    .ok_or_else(|| Failure::context("invalid host Ed25519 pin"))?;
-                let key = identity(&configuration()?).map_err(Failure::io)?;
-                transport::connect(addr, pin, key).map_err(Failure::io)?
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            if let Some(detail) = missing_context_hint(
+                &source,
+                operator::operator_uid(),
+                Path::new(crate::launcher::up::STATE),
+                Path::new(crate::launcher::up::KEY_CONFIG),
+            ) {
+                return Err(Failure::context(detail));
             }
-        };
-        conn.set_read_timeout(Some(PIN_WAIT)).map_err(Failure::io)?;
-        if identify(&mut conn)? != authority {
-            return Err(Failure::context("catalog identity changed"));
+            return Err(Failure::context(err));
         }
-        Ok(conn)
-    }
-
-    fn bounds(&self, authority: u128) -> Result<operator::Bounds, Failure> {
-        if let Some(bounds) = self.bounds.get() {
-            return Ok(bounds.clone());
-        }
-        let bounds = match &self.pin.endpoint {
-            Endpoint::Local { state } => {
-                let (limits, policy) =
-                    crate::launcher::admit::read_envelope(state).map_err(Failure::io)?;
-                super::bounds::to_wire(&limits, policy, state).map_err(Failure::io)?
-            }
-            Endpoint::Host { .. } => {
-                let mut conn = self.open_identified(authority)?;
-                self.send(&mut conn, authority, &Ask::Bounds)?;
-                match conn.recv().map_err(Failure::io)? {
-                    Some(Answer::Bounds(bounds)) => bounds,
-                    Some(Answer::Error(c, detail)) => return Err(Failure::authority(c, detail)),
-                    _ => return Err(Failure::damaged("expected operator bounds")),
-                }
-            }
-        };
-        bounds.validate().map_err(Failure::damaged)?;
-        let _ = self.bounds.set(bounds.clone());
-        Ok(bounds)
-    }
+        Err(err) => return Err(Failure::context(err)),
+    };
+    let name = contexts
+        .active
+        .ok_or_else(|| Failure::context("no active host context"))?;
+    let pin = contexts
+        .entries
+        .remove(&name)
+        .ok_or_else(|| Failure::context("unknown host context"))?;
+    let Endpoint::Local { state } = pin.endpoint else {
+        return Err(Failure::context(
+            "this operation requires access to the host's local files",
+        ));
+    };
+    Ok(state)
 }
 
 #[cfg(test)]

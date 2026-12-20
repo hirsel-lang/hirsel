@@ -39,15 +39,10 @@ pub(super) struct Export {
     out: PathBuf,
     since: Option<Cursor>,
     scope: Vec<String>,
-    json: bool,
 }
 
 impl Export {
-    pub(super) fn new(
-        options: ExportOptions,
-        mut scope: Vec<String>,
-        json: bool,
-    ) -> Result<Self, Error> {
+    pub(super) fn new(options: ExportOptions, mut scope: Vec<String>) -> Result<Self, Error> {
         let format = options.format.ok_or("store export requires --format")?;
         if !matches!(format.as_str(), "jsonl" | "csv" | "parquet") {
             return Err("store export --format requires jsonl, csv or parquet".into());
@@ -90,7 +85,6 @@ impl Export {
             out,
             since,
             scope,
-            json,
         })
     }
 
@@ -183,17 +177,7 @@ impl Sink {
             return Err("the Store export ended before manifest.json".into());
         }
         self.close()?;
-        let manifest = if self.export.json {
-            Some(super::super::helper_output::document(&mut File::open(
-                self.stage.path().join(MANIFEST),
-            )?)?)
-        } else {
-            None
-        };
         hirsel_host_tools::durable_publish_new(self.stage.path(), &self.export.out)?;
-        if let Some(result) = manifest {
-            return Ok(super::super::helper_output::exported(result));
-        }
         println!("{}", self.export.out.join(MANIFEST).display());
         Ok(0)
     }
@@ -251,7 +235,6 @@ mod tests {
                     since: None,
                 },
                 vec![],
-                false,
             )
             .is_err()
         );
@@ -263,7 +246,6 @@ mod tests {
                     since: None,
                 },
                 vec![],
-                false,
             )
             .is_err()
         );
@@ -275,7 +257,6 @@ mod tests {
                     since: None,
                 },
                 vec![],
-                false,
             )
             .is_err()
         );
@@ -287,7 +268,6 @@ mod tests {
                 since: Some(manifest_path.to_string_lossy().into_owned()),
             },
             vec![],
-            true,
         )
         .unwrap();
         assert!(inherited.incremental());
@@ -312,7 +292,6 @@ mod tests {
                     since: Some(manifest_path.to_string_lossy().into_owned()),
                 },
                 vec!["orders".into(), "users".into(), "orders".into()],
-                false,
             )
             .is_ok()
         );
@@ -324,7 +303,6 @@ mod tests {
                     since: Some(manifest_path.to_string_lossy().into_owned()),
                 },
                 vec!["orders".into()],
-                false,
             )
             .is_err()
         );
@@ -341,7 +319,6 @@ mod tests {
                 since: None,
             },
             vec![],
-            false,
         )
         .unwrap();
         let mut sink = Sink::new(export).unwrap();
@@ -366,7 +343,6 @@ mod tests {
                 since: None,
             },
             vec![],
-            false,
         )
         .unwrap();
         assert!(Sink::new(again).is_err());
@@ -379,7 +355,6 @@ mod tests {
                 since: None,
             },
             vec![],
-            false,
         )
         .unwrap();
         let mut failed_sink = Sink::new(failed).unwrap();

@@ -447,44 +447,28 @@ mod tests {
     #[test]
     fn pairing_recording_refuses_before_creating_keys_or_sockets() {
         if std::env::var_os("PAIRING_RECORD_TEST").is_some() {
-            use hirsel_cli_args::{Action, Invocation, parse};
-            let Action::Invoke(Invocation::Login(login)) =
-                parse(["login", "127.0.0.1:1", "--invitation", "missing"].map(String::from))
-                    .unwrap()
-            else {
-                panic!()
-            };
-            let Action::Invoke(Invocation::HostPair(pair)) =
-                parse(["host", "pair", "invite"].map(String::from)).unwrap()
-            else {
-                panic!()
-            };
             let refusal = "operator pairing is unavailable during recording or replay";
-            assert_eq!(context::login(login).unwrap_err().to_string(), refusal);
-            assert_eq!(context::pair(pair).unwrap_err().to_string(), refusal);
-            let state = operator_test_root();
-            let Action::Invoke(Invocation::Launcher(request)) = parse(
-                [
-                    "dev",
-                    "launcher",
-                    "--state",
-                    "unused",
-                    "--control",
-                    "unused",
-                    "--set",
-                    "host.operator_listen=127.0.0.1:0",
-                ]
-                .map(String::from),
-            )
-            .unwrap() else {
-                panic!()
-            };
-            let compiler =
-                hirsel_core_ids::CompilerIdentity::new(hirsel_core_ids::ContentHash([0; 32]));
             assert_eq!(
-                super::super::cli::run(compiler, request)
+                context::login("127.0.0.1:1", Path::new("missing"))
                     .unwrap_err()
                     .to_string(),
+                refusal
+            );
+            assert_eq!(
+                context::pair(Path::new("invite")).unwrap_err().to_string(),
+                refusal
+            );
+            let state = operator_test_root();
+            assert_eq!(
+                super::super::cli::run_dev(
+                    state.path().join("state"),
+                    state.path().join("control"),
+                    None,
+                    None,
+                    &["host.operator_listen=127.0.0.1:0"],
+                )
+                .unwrap_err()
+                .to_string(),
                 refusal
             );
             let poll = Readiness::new().unwrap();

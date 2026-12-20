@@ -45,17 +45,3 @@ impl Enrollment {
         }
     }
 }
-
-#[cfg(test)]
-pub(super) fn check_version(token: &str) -> Result<(), Error> {
-    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-
-    let current = token
-        .strip_prefix("hj2_")
-        .and_then(|body| URL_SAFE_NO_PAD.decode(body).ok())
-        .is_some_and(|body| body.starts_with(&2u32.to_le_bytes()) && body.len() > 4);
-    if !current {
-        return Err("invalid Fleet join token".into());
-    }
-    Ok(())
-}

@@ -11,36 +11,18 @@ use super::{Launcher, private_dir};
 
 use crate::launch_settings as settings;
 
-pub(super) fn run(
-    compiler: hirsel_core_ids::CompilerIdentity,
-    invocation: hirsel_cli_args::Request<hirsel_cli_args::LauncherOption>,
+pub(super) fn run_dev(
+    state_arg: PathBuf,
+    control: PathBuf,
+    mut operator: Option<PathBuf>,
+    settings_file: Option<&Path>,
+    assignments: &[&str],
 ) -> Result<std::convert::Infallible, Box<dyn std::error::Error>> {
-    use hirsel_cli_args::LauncherOption as Opt;
-    let service = invocation.command.name == "host run";
-    let development = invocation.command.name == "dev launcher";
-    let (mut control, mut state, mut settings_file) = (None, None, None);
-    let (mut operator, mut platform_host) = (None, None);
-    let mut joined = false;
-    let mut external_controller = false;
-    let mut wake_phases = false;
-    let mut ports = None;
     let mut settings = settings::Assignments::default();
-    for option in invocation.options {
-        match option {
-            Opt::Joined => joined = true,
-            Opt::ExternalController => external_controller = true,
-            Opt::UpPorts(value) => ports = Some(super::up::Ports::parse(&value)?),
-            Opt::Control(value) => control = Some(PathBuf::from(value)),
-            Opt::SettingsFile(value) => settings_file = Some(PathBuf::from(value)),
-            Opt::HostState(value) => state = Some(PathBuf::from(value)),
-            Opt::OperatorListen(value) => operator = Some(PathBuf::from(value)),
-            Opt::PlatformHost(value) => platform_host = Some(PathBuf::from(value)),
-            Opt::Setting(value) => settings.insert(&value)?,
-            Opt::WakePhases => wake_phases = true,
-        }
+    for assignment in assignments {
+        settings.insert(assignment)?;
     }
     let mut file = settings_file
-        .as_deref()
         .map(hirsel_config_schema::read_file::<hirsel_config_schema::host_v1::Host>)
         .transpose()?;
     let remote_operator = settings::merge(
@@ -55,16 +37,10 @@ pub(super) fn run(
         crate::operator_cli::pairing::require_live()?;
     }
     hirsel_rt_kernel::wake_phases::enable_from_env();
-    if wake_phases {
-        hirsel_rt_kernel::wake_phases::enable(None);
-    }
-    let state_arg = state.ok_or("--state DIR is required")?;
-    let control = control.ok_or("--control SOCKET is required")?;
-    let expected_ports = (!development).then(|| ports.unwrap_or(super::up::Ports::DEFAULT));
     let super::activation::Activated {
         edge,
         operator: mut activated_operator,
-    } = super::activation::open(expected_ports, service)?;
+    } = super::activation::open()?;
     if operator.is_none() && activated_operator.is_none() && edge.is_some() {
         operator = Some(state_arg.join(hirsel_pkg::bundled::OPERATOR_SOCKET));
     }
@@ -73,11 +49,6 @@ pub(super) fn run(
         &mut settings,
         file.as_ref().and_then(|host| host.admission.as_ref()),
     )?;
-    let lifecycle = if development {
-        Lifecycle::Leader
-    } else {
-        Lifecycle::Managed
-    };
     let policy = if production {
         settings::HostPolicy::resolve(&mut settings, file.as_ref())?
     } else {
@@ -98,9 +69,7 @@ pub(super) fn run(
         )?
         .unwrap_or(hirsel_config_schema::host_v1::DEFAULT_IDLE_MS);
         settings::duration(settings::IDLE, idle_ms)?;
-        Some((operator, platform_host, max_places, idle_ms))
-    } else if platform_host.is_some() {
-        return Err("--platform-host requires --operator-listen or LISTEN_FDS".into());
+        Some((operator, max_places, idle_ms))
     } else {
         None
     };
@@ -126,21 +95,6 @@ pub(super) fn run(
             .and_then(|host| host.fleet.as_mut())
             .and_then(|fleet| fleet.listen.take()),
     )?;
-    let enrollment = joined
-        .then(|| super::joining::Enrollment::read(&state_arg))
-        .transpose()?;
-    let fleet_listen = if let Some(enrollment) = &enrollment {
-        let pinned = enrollment.listen.to_string();
-        if fleet_listen
-            .as_ref()
-            .is_some_and(|listen| listen != &pinned)
-        {
-            return Err("host.fleet.listen differs from the enrolled address".into());
-        }
-        Some(pinned)
-    } else {
-        fleet_listen
-    };
     if let Some(listen) = &fleet_listen {
         if bootstrap_spec.is_none() {
             return Err(format!(
@@ -153,18 +107,8 @@ pub(super) fn run(
             .parse::<std::net::SocketAddr>()
             .map_err(|_| format!("{}: expects IP:PORT", settings::FLEET_LISTEN))?;
     }
-    let controller_listen = if service {
-        settings::merge(
-            "host.control_listen",
-            settings.take("host.control_listen"),
-            file.as_mut().and_then(|f| f.control_listen.take()),
-        )?
-    } else if development {
-        settings.take("host.control_listen")
-    } else {
-        None
-    };
-    if development && let Some(listen) = &controller_listen {
+    let controller_listen = settings.take("host.control_listen");
+    if let Some(listen) = &controller_listen {
         if !matches!(bootstrap_spec, Some((Some(_), ..))) {
             return Err(
                 "a dev Fleet founder requires --operator-listen STATE/operator.sock".into(),
@@ -177,11 +121,9 @@ pub(super) fn run(
             );
         }
     }
-    let external_bucket = (service || (development && controller_listen.is_some()))
-        && !joined
+    let external_bucket = controller_listen.is_some()
         && (crate::operator_cli::control_bucket::Bootstrap::read(&state_arg)?.is_some()
             || crate::operator_cli::control_bucket::configured()?.is_some());
-    let installed_bucket = enrollment.is_some() || external_bucket;
     let configured_bucket = settings::merge(
         settings::BUCKET_CRED,
         settings.take(settings::BUCKET_CRED),
@@ -190,16 +132,13 @@ pub(super) fn run(
             .map(|bucket| bucket.cred),
     )?;
     let bucket = if bootstrap_spec.is_some() {
-        super::seat::Credentials::resolve(configured_bucket, installed_bucket, &state_arg)?
-    } else if configured_bucket.is_some() || installed_bucket {
+        super::seat::Credentials::resolve(configured_bucket, external_bucket, &state_arg)?
+    } else if configured_bucket.is_some() || external_bucket {
         return Err("host.bucket requires --operator-listen or LISTEN_FDS".into());
     } else {
         None
     };
-    let single_box = (service || (development && controller_listen.is_some()))
-        && !joined
-        && !external_controller;
-    let local_profile = if single_box && !external_bucket {
+    let local_profile = if controller_listen.is_some() && !external_bucket {
         if bucket.is_some() {
             return Err("host.bucket.cred requires external Fleet bucket coordinates".into());
         }
@@ -226,7 +165,7 @@ pub(super) fn run(
         if specified_journal.is_some() {
             return Err("local_bucket supplies the host journal plan".into());
         }
-        let (_, _, max_places, _) = bootstrap_spec.as_ref().ok_or("no single-box Catalog")?;
+        let (_, max_places, _) = bootstrap_spec.as_ref().ok_or("no single-box Catalog")?;
         Some(super::journal::Config::local(*max_places)?)
     } else {
         if specified_journal.is_some() && bucket.is_none() {
@@ -279,19 +218,19 @@ pub(super) fn run(
             _ => None,
         },
     };
-    if development
-        && local_profile.is_some()
+    if local_profile.is_some()
         && operator_endpoint
             .as_ref()
             .is_none_or(|path| *path != state.join(hirsel_pkg::bundled::OPERATOR_SOCKET))
     {
         return Err("a dev Fleet founder requires --operator-listen STATE/operator.sock".into());
     }
+    let compiler = crate::fixtures::identity_for_test();
     let mut admission = None;
     let mut launcher = Launcher::new_with(
         &state,
         operator_endpoint.as_deref(),
-        lifecycle,
+        Lifecycle::Leader,
         || {
             let mut stores = Stores::open(
                 compiler,
@@ -314,13 +253,7 @@ pub(super) fn run(
             )?);
             Ok(stores)
         },
-        |state| {
-            let root = super::cgroup::delegated(state)?;
-            if service {
-                preflight_child(state, &root)?;
-            }
-            Ok(root)
-        },
+        super::cgroup::delegated,
     )?;
     let cores = file.as_ref().and_then(|host| host.cores.as_ref());
     launcher.supervisor.cores = super::cores_settings::Leases::new(cores)?;
@@ -345,15 +278,15 @@ pub(super) fn run(
             &state,
         )?);
     }
-    if let Some((operator, program, max_places, idle_ms)) = bootstrap_spec {
+    if let Some((operator, max_places, idle_ms)) = bootstrap_spec {
         let bounds = bounds.expect("platform host has operator bounds");
         let name = control
             .file_name()
             .filter(|_| control.parent().and_then(|p| p.canonicalize().ok()) == Some(state.clone()))
             .ok_or("--control must name a socket directly in --state")?;
-        let Some(program) = super::embedded_host::PlatformHost::resolve(program.as_deref())? else {
+        let Some(program) = super::embedded_host::PlatformHost::resolve(None)? else {
             eprintln!("hirsel launcher: the executable has no embedded platform host");
-            std::process::exit(hirsel_cli_args::Exit::NoPlatformHost.code());
+            std::process::exit(hirsel_host_tools::envelope::ExitClass::NoPlatformHost.code());
         };
         if let super::embedded_host::PlatformHost::Program(path) = &program
             && !path.is_file()
@@ -362,7 +295,7 @@ pub(super) fn run(
                 "hirsel launcher: the installation has no platform host at {}",
                 path.display()
             );
-            std::process::exit(hirsel_cli_args::Exit::NoPlatformHost.code());
+            std::process::exit(hirsel_host_tools::envelope::ExitClass::NoPlatformHost.code());
         }
         launcher.supervise_telemetry(
             compiler,
@@ -371,15 +304,13 @@ pub(super) fn run(
             state.clone(),
         )?;
         launcher.supervise_ingress(program.clone(), state.clone(), edge, keks, waiters)?;
-        match crate::operator_cli::installed("pack_host") {
-            Ok(pack_host) => launcher.supervise_pack_host(
+        if let Ok(pack_host) = crate::operator_cli::installed("pack_host") {
+            launcher.supervise_pack_host(
                 pack_host,
                 policy.place_workspace,
                 max_places,
                 state.clone(),
-            ),
-            Err(_) if development => {}
-            Err(error) => return Err(error),
+            );
         }
         let (operator_name, operator_listener) = match (operator, activated_operator.take()) {
             (Some(path), Some(listener)) => {
@@ -448,16 +379,11 @@ pub(super) fn run(
                 fleet_listen: fleet_listen.as_deref(),
                 fleet_region: fleet_region.as_deref(),
                 streamed,
-                mode: if development {
-                    bootstrap::CatalogMode::Development
-                } else {
-                    bootstrap::CatalogMode::Service
-                },
+                mode: bootstrap::CatalogMode::Development,
             },
         )?;
     }
-    if single_box {
-        let listen = controller_listen.as_deref().unwrap_or("127.0.0.1:7443");
+    if let Some(listen) = controller_listen.as_deref() {
         launcher.start_founder(&state, listen)?;
     }
     loop {
@@ -851,29 +777,18 @@ mod tests {
     fn dev_launcher_local_founder_refuses_an_object_cache() {
         let dir = tempfile::tempdir().unwrap();
         let state = dir.path().join("state");
-        let action = hirsel_cli_args::parse([
-            "dev".to_owned(),
-            "launcher".to_owned(),
-            "--state".to_owned(),
-            state.display().to_string(),
-            "--control".to_owned(),
-            state.join("launcher.sock").display().to_string(),
-            "--operator-listen".to_owned(),
-            state.join("operator.sock").display().to_string(),
-            "--set".to_owned(),
-            "host.control_listen=127.0.0.1:7443".to_owned(),
-            "--set".to_owned(),
-            "host.objects_cache_bytes=1".to_owned(),
-        ])
-        .unwrap();
-        let hirsel_cli_args::Action::Invoke(hirsel_cli_args::Invocation::Launcher(request)) =
-            action
-        else {
-            panic!("expected launcher invocation");
-        };
-        let message = run(crate::fixtures::identity_for_test(), request)
-            .unwrap_err()
-            .to_string();
+        let message = run_dev(
+            state.clone(),
+            state.join("launcher.sock"),
+            Some(state.join("operator.sock")),
+            None,
+            &[
+                "host.control_listen=127.0.0.1:7443",
+                "host.objects_cache_bytes=1",
+            ],
+        )
+        .unwrap_err()
+        .to_string();
         assert!(
             message.contains("objects-cache=0 invariant violated"),
             "{message}"
@@ -894,26 +809,14 @@ mod tests {
         )
         .unwrap();
 
-        let action = hirsel_cli_args::parse([
-            "dev".to_owned(),
-            "launcher".to_owned(),
-            "--state".to_owned(),
-            state.display().to_string(),
-            "--control".to_owned(),
-            control.display().to_string(),
-            "--operator-listen".to_owned(),
-            operator.display().to_string(),
-            "--settings".to_owned(),
-            settings_file.display().to_string(),
-        ])
-        .unwrap();
-        let hirsel_cli_args::Action::Invoke(hirsel_cli_args::Invocation::Launcher(request)) =
-            action
-        else {
-            panic!("expected launcher invocation");
-        };
-
-        let error = run(crate::fixtures::identity_for_test(), request).unwrap_err();
+        let error = run_dev(
+            state.clone(),
+            control.clone(),
+            Some(operator.clone()),
+            Some(&settings_file),
+            &[],
+        )
+        .unwrap_err();
         let message = error.to_string();
         let expected_kek = state.join("sealed").join("values").join("edge.1");
         assert!(

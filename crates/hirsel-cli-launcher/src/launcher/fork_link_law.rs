@@ -42,13 +42,7 @@ fn fork_dispatch_unsupported_before_any_offer() {
     let vault = crate::sealed_store::Vault::at(&state);
     vault.init([7u8; 32]).unwrap();
     if case != "missing" {
-        let written = crate::operator_cli::store_process::custody_init(
-            &state,
-            "deploy-a",
-            "acme",
-            &[],
-            false,
-        );
+        let written = crate::operator_cli::store_process::custody_init(&state, "deploy-a", "acme");
         assert_eq!(written.unwrap(), 0);
     }
     let mut launcher = Launcher::new(&state, Leader, || Ok(images(&root, &[SLEEP]))).unwrap();

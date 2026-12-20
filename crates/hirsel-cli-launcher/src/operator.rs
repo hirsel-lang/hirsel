@@ -1,7 +1,6 @@
 use crate::launcher::session::{
     Attempt, Grants, Group, Reader, Wire, Writer, get_object_key, malformed, put_object_key,
 };
-use crate::operator_cli::transport::ClientRelay;
 use hirsel_code_admission::ObjectKey;
 use std::io::{self, Read, Write};
 use std::os::unix::fs::MetadataExt;
@@ -399,7 +398,6 @@ impl Wire for Vec<Needed> {
 pub struct Connection {
     reply_bytes: u64,
     stream: UnixStream,
-    _relay: Option<ClientRelay>,
 }
 
 pub fn operator_uid() -> u32 {
@@ -542,20 +540,7 @@ impl Connection {
         Self {
             stream,
             reply_bytes,
-            _relay: None,
         }
-    }
-
-    pub(crate) fn remote(stream: UnixStream, relay: ClientRelay) -> Self {
-        Self {
-            stream,
-            reply_bytes: MAX_FRAME as u64,
-            _relay: Some(relay),
-        }
-    }
-
-    pub(crate) fn limit_replies(&mut self, bytes: u64) {
-        self.reply_bytes = bytes;
     }
 
     pub fn set_read_timeout(&self, timeout: Option<std::time::Duration>) -> io::Result<()> {

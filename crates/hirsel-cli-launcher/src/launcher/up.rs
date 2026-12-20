@@ -9,15 +9,13 @@ use std::{
         fs::{FileTypeExt, MetadataExt, PermissionsExt},
         net::UnixStream,
     },
-    path::{Component, Path, PathBuf},
+    path::{Component, Path},
     time::{Duration, Instant},
 };
 
 type Error = Box<dyn std::error::Error>;
 pub const STATE: &str = "/var/lib/hirsel";
 pub(crate) const KEY_CONFIG: &str = "/var/lib/hirsel-credentials";
-#[cfg(test)]
-pub(crate) const DEFAULT_UNITS: &str = "/etc/systemd/system";
 #[cfg(test)]
 pub(crate) const FLEET_CONTROL_UNIT: &str = "hirsel-fleet-control.service";
 #[cfg(test)]
@@ -115,108 +113,6 @@ impl Ports {
         }
         result
     }
-}
-
-#[cfg(test)]
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct UpConfig {
-    state: PathBuf,
-    units: PathBuf,
-    ports: Ports,
-    fleet_listen: Option<SocketAddr>,
-    invitation: Option<PathBuf>,
-    join: Option<String>,
-    runner: bool,
-    runner_profile: Option<PathBuf>,
-}
-
-#[cfg(test)]
-impl UpConfig {
-    fn parse(options: &[hirsel_cli_args::UpOption]) -> Result<Self, Error> {
-        use hirsel_cli_args::UpOption;
-        let mut state: Option<PathBuf> = None;
-        let mut units: Option<PathBuf> = None;
-        let mut ports: Option<Ports> = None;
-        let mut fleet_listen: Option<SocketAddr> = None;
-        let mut invitation = None;
-        let mut join: Option<String> = None;
-        let mut runner = false;
-        let mut runner_profile = None;
-
-        for option in options {
-            match option {
-                UpOption::HostState(dir) => {
-                    state = Some(validate_abs_dir(dir, "--state", true)?);
-                }
-                UpOption::UpUnits(dir) => {
-                    units = Some(validate_abs_dir(dir, "--units", false)?);
-                }
-                UpOption::UpPorts(spec) => {
-                    ports = Some(Ports::parse(spec)?);
-                }
-                UpOption::UpFleetListen(addr) => {
-                    let parsed: SocketAddr =
-                        addr.parse().map_err(|_| "--fleet-listen expects IP:PORT")?;
-                    fleet_listen = Some(parsed);
-                }
-                UpOption::Invitation(path) => invitation = Some(PathBuf::from(path)),
-                UpOption::Join(token) => {
-                    super::joining::check_version(token)?;
-                    join = Some(token.clone());
-                }
-                UpOption::HostRole(role) if role == "runner" => runner = true,
-                UpOption::HostRole(_) => return Err("unknown host role (expected runner)".into()),
-                UpOption::RunnerProfile(path) => runner_profile = Some(PathBuf::from(path)),
-            }
-        }
-
-        if runner_profile.is_some() && (!runner || join.is_some()) {
-            return Err(
-                "--runner-profile requires --role runner and cannot be used with --join".into(),
-            );
-        }
-        if runner {
-            if join.is_some() {
-                return Err("--role runner and --join cannot be combined".into());
-            }
-            if state.is_some() || ports.is_some() || fleet_listen.is_some() || invitation.is_some()
-            {
-                return Err(
-                    "--role runner cannot be combined with --state, --ports, --fleet-listen or --invitation"
-                        .into(),
-                );
-            }
-        }
-        if join.is_some() && fleet_listen.is_some() {
-            return Err("--join and --fleet-listen cannot be combined".into());
-        }
-
-        Ok(Self {
-            state: state.unwrap_or_else(|| PathBuf::from(STATE)),
-            units: units.unwrap_or_else(|| PathBuf::from(DEFAULT_UNITS)),
-            ports: ports.unwrap_or(Ports::DEFAULT),
-            fleet_listen,
-            invitation,
-            join,
-            runner,
-            runner_profile,
-        })
-    }
-}
-
-#[cfg(test)]
-fn validate_abs_dir(raw: &str, flag: &str, reject_root: bool) -> Result<PathBuf, Error> {
-    if !raw.starts_with('/') || raw.chars().any(|c| c.is_control()) {
-        return Err(format!("{flag} requires an absolute path without control characters").into());
-    }
-    let path = PathBuf::from(raw);
-    if path.components().any(|c| c == Component::ParentDir) {
-        return Err(format!("{flag} must not contain '..'").into());
-    }
-    if reject_root && path == Path::new("/") {
-        return Err(format!("{flag} cannot be /").into());
-    }
-    Ok(path)
 }
 
 #[cfg(test)]

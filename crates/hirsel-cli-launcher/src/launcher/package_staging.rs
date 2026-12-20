@@ -1,6 +1,5 @@
 use super::assets::need_events;
 use super::session::{Attempt, Event};
-use bytes::Bytes;
 use hirsel_pkg::package_content::{CONTENT_LIMIT, Content, Root};
 use hirsel_pkg::package_store::{Entry, PackageStore};
 use std::collections::{BTreeSet, HashMap, VecDeque};
@@ -138,7 +137,7 @@ impl Pending {
             if Root::of(&self.bytes) != root {
                 return Err(format!("staged bytes do not match package root {root}"));
             }
-            let bytes = Bytes::from(std::mem::take(&mut self.bytes));
+            let bytes = std::mem::take(&mut self.bytes).into();
             Content::decode_as(&bytes, false)?;
             store
                 .install_entry(root, &bytes)

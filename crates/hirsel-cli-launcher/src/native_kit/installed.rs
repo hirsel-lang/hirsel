@@ -172,7 +172,7 @@ fn write(
     };
     present(staged.path(), request, &row)?;
     registration.native_kits.push(row);
-    fs::rename(staged.path(), request.directory(root))?;
+    hirsel_host_tools::durable_publish(staged.path(), &request.directory(root))?;
     registration.write(root)
 }
 

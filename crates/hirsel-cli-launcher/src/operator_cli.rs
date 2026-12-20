@@ -6,15 +6,9 @@ use std::time::Duration;
 pub mod bounds;
 pub mod bucket;
 #[cfg(test)]
-mod class_history;
-#[cfg(test)]
 pub mod config;
 pub mod context;
 pub(crate) mod control_bucket;
-#[cfg(test)]
-mod execution;
-#[cfg(test)]
-mod helper_output;
 pub mod operators;
 pub(crate) mod pairing;
 pub mod pitr;

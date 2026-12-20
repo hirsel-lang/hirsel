@@ -833,6 +833,7 @@ fn law_gate_denies_authority_and_reads_the_verdict() {
 
 #[test]
 fn source_links_only_its_groups_package_roots() {
+    crate::install_settings_validator();
     let root = |byte: u8| format!("sha256:{}", format!("{byte:02x}").repeat(32));
     let lock = |pinned: &str| {
         format!(
@@ -869,10 +870,11 @@ fn source_links_only_its_groups_package_roots() {
     let allowed =
         |tree: &Tree, packages: &[[u8; 32]]| super::admit::lock_roots_allowed(tree, packages);
     let pinned = tree(&lock(&root(0xab)));
+    let refused = allowed(&pinned, &[[0xcd; 32]]);
     assert!(
-        matches!(allowed(&pinned, &[[0xcd; 32]]), Err(Failure::Invalid(text))
+        matches!(&refused, Err(Failure::Invalid(text))
             if text.contains("fixture.test/json@1") && text.contains(&root(0xab))),
-        "a root outside the group's list was linked"
+        "expected an unlisted package root refusal, got {refused:?}"
     );
     assert_eq!(allowed(&pinned, &[[0xcd; 32], [0xab; 32]]), Ok(()));
     let unpinned =

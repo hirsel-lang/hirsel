@@ -6,9 +6,7 @@ use crate::sealed_store::{
 };
 use hirsel_core_ids::launch::FIRST_INHERITED_FD;
 use hirsel_core_net::secret_rights::{self, BUCKET_TOOL_CRED, ENTRY_SECRET, SecretRight};
-use hirsel_host_tools::envelope::{
-    ContractMode, DiagnosticKind, Effect, Envelope, ExitClass, Outcome, RetryPolicy,
-};
+use hirsel_host_tools::envelope::ExitClass;
 use std::{
     fs::{DirBuilder, File, OpenOptions},
     io::{self, Read, Write},
@@ -40,14 +38,6 @@ pub fn command(
 
 pub(crate) fn command_for(helper: &Path, source: &File, destination: &File) -> io::Result<Command> {
     with_descriptors(helper, [source, destination])
-}
-
-#[cfg(test)]
-pub(super) fn desk_command(source: &File) -> Result<Command, Error> {
-    Ok(with_descriptors(
-        &super::installed("store_desk")?,
-        [source],
-    )?)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -510,21 +500,12 @@ pub(crate) fn run_bucket_open(
     Ok(output.stdout)
 }
 
-/// Runs custody-init or custody-recipient in store_tool, generating the keys it asks for
-/// in the vault, and shows the text line or envelope result it answers.
-fn custody_write(
-    command_name: &'static str,
-    custody: &Path,
-    args: &[String],
-    json_out: bool,
-) -> Result<i32, Error> {
+pub fn custody_init(custody: &Path, deployment: &str, tenant: &str) -> Result<i32, Error> {
     let root = custody_root(custody)?;
     let mut cmd = command("store_tool", &root, &root)?;
-    let mode = if json_out { "json" } else { "text" };
-    cmd.arg(&args[0])
+    cmd.arg("custody-init")
         .arg(shown(custody))
-        .arg(mode)
-        .args(&args[1..]);
+        .args(["text", deployment, tenant]);
     cmd.stdin(Stdio::piped()).stdout(Stdio::piped());
     let mut child = cmd.spawn()?;
     drop(cmd);
@@ -559,17 +540,19 @@ fn custody_write(
         _ => Err(malformed("custody step")),
     });
     match outcome {
-        Ok(Ok(written)) if !json_out => {
+        Ok(Ok(written)) => {
             println!("{written}");
             Ok(0)
         }
-        Ok(Ok(written)) => {
-            let result: serde_json::Value = serde_json::from_str(&written)?;
-            let mut envelope = Envelope::ok(command_name, ContractMode::Execute, Some(result));
-            envelope.outcome = Outcome::new("Written", Effect::Committed);
-            Ok(hirsel_cli_args::render::emit_json(&mut envelope))
+        Ok(Err((field, message))) => {
+            eprintln!("hirsel store: {message}");
+            Ok(if field.is_some() {
+                ExitClass::Invalid
+            } else {
+                ExitClass::Negative
+            }
+            .code())
         }
-        Ok(Err((field, message))) => Ok(custody_refusal(command_name, json_out, field, message)),
         Err(_) => Ok(status_code(status)),
     }
 }
@@ -585,44 +568,4 @@ fn vault_keys(custody: &Path, checkpoint: bool, epoch: u64) -> Result<Vec<u8>, E
     publics.option(&signer, |w, signer| w.bytes(signer));
     publics.bytes(&vault.make_store_backup_opener(epoch)?);
     Ok(publics.0)
-}
-
-fn custody_refusal(
-    command_name: &'static str,
-    json_out: bool,
-    field: Option<String>,
-    message: String,
-) -> i32 {
-    let (code, class, kind) = if field.is_some() {
-        (
-            RefusalCode::InvalidInput,
-            ExitClass::Invalid,
-            DiagnosticKind::Input,
-        )
-    } else {
-        (
-            RefusalCode::Conflict,
-            ExitClass::Negative,
-            DiagnosticKind::Refusal,
-        )
-    };
-    if !json_out {
-        eprintln!("hirsel store: {message}");
-        return class.code();
-    }
-    let mut envelope: Envelope = Envelope::ok(command_name, ContractMode::Execute, None);
-    envelope.fail_simple(code, class, kind, message, RetryPolicy::None, field);
-    hirsel_cli_args::render::emit_json(&mut envelope)
-}
-
-pub fn custody_init(
-    custody: &Path,
-    deployment: &str,
-    tenant: &str,
-    extra_recipients: &[String],
-    json_out: bool,
-) -> Result<i32, Error> {
-    let mut args = vec!["custody-init".into(), deployment.into(), tenant.into()];
-    args.extend_from_slice(extra_recipients);
-    custody_write("store custody-init", custody, &args, json_out)
 }

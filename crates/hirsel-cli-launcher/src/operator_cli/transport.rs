@@ -1,91 +1,9 @@
-use crate::operator;
 use std::io;
-use std::os::unix::net::UnixStream;
-use std::thread::JoinHandle;
 use std::time::Duration;
 use tokio::io::AsyncWriteExt;
-use tokio::sync::oneshot;
 
 pub mod tls;
 pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
-
-pub(crate) struct ClientRelay {
-    stop: Option<oneshot::Sender<()>>,
-    thread: Option<JoinHandle<()>>,
-}
-
-impl Drop for ClientRelay {
-    fn drop(&mut self) {
-        if let Some(stop) = self.stop.take() {
-            let _ = stop.send(());
-        }
-        if let Some(thread) = self.thread.take() {
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "joined in drop: resuming the panic mid-unwind would abort, and the panic hook already reported it"
-            )]
-            let _ = thread.join();
-        }
-    }
-}
-
-pub(super) fn connect(
-    host: &str,
-    pin: [u8; 32],
-    identity: tls::Identity,
-) -> io::Result<operator::Connection> {
-    let (client, remote) = UnixStream::pair()?;
-    remote.set_nonblocking(true)?;
-    let (ready, connected) = std::sync::mpsc::sync_channel(1);
-    let (stop, mut stopped) = oneshot::channel();
-    let host = host.to_owned();
-    let thread = std::thread::Builder::new()
-        .name("hirsel-operator".into())
-        .spawn(move || {
-            let runtime = match tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-            {
-                Ok(runtime) => runtime,
-                Err(e) => {
-                    let _ = ready.send(Err(e));
-                    return;
-                }
-            };
-            runtime.block_on(async {
-                let result = tokio::select! {
-                    result = open(&host, pin, &identity, tls::ALPN) => result,
-                    _ = &mut stopped => return,
-                };
-                let (endpoint, conn, send, recv, _) = match result {
-                    Ok(exchange) => exchange,
-                    Err(e) => {
-                        let _ = ready.send(Err(e));
-                        return;
-                    }
-                };
-                if ready.send(Ok(())).is_ok() {
-                    if let Ok(local) = tokio::net::UnixStream::from_std(remote) {
-                        tokio::select! {
-                            () = relay(local, send, recv) => (),
-                            _ = &mut stopped => (),
-                        }
-                    }
-                }
-                conn.close(0u32.into(), b"");
-                // Keep the endpoint running long enough to send the close before the CLI exits.
-                let _ = tokio::time::timeout(CONNECT_TIMEOUT, endpoint.wait_idle()).await;
-            });
-        })?;
-    connected.recv().map_err(|_| io::ErrorKind::BrokenPipe)??;
-    Ok(operator::Connection::remote(
-        client,
-        ClientRelay {
-            stop: Some(stop),
-            thread: Some(thread),
-        },
-    ))
-}
 
 pub(super) async fn open(
     host: &str,

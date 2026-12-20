@@ -42,8 +42,8 @@ impl From<hirsel_code_admission::AdmissionError> for NativeStop {
 }
 use hirsel_core_ids::encoding;
 use hirsel_core_layout::Target;
+use hirsel_pkg::installed::PackageRefusal;
 use hirsel_pkg::installed::registration::{Flavour, Observation, check_runtime_slot};
-use hirsel_pkg::installed::{PackageRefusal, version as installed_version};
 use serde::Serialize;
 use std::error::Error;
 use std::io;
@@ -110,19 +110,7 @@ fn no_supplier(package: &hirsel_pkg::package_content::Id) -> String {
             .filter_map(|path| path.parent().map(|prefix| prefix.display().to_string()))
             .collect(),
     };
-    let digest = installed.as_ref().and_then(|found| {
-        let path = executable?;
-        let metadata = hirsel_host_tools::compiler_executable_metadata(path).ok()?;
-        hirsel_distribution::installed_archive(
-            path,
-            &metadata,
-            &found.root,
-            installed_version().ok()?,
-            hirsel_pack::TARGET.triple(),
-        )
-        .map(|digest| digest.to_string())
-    });
-    Refusal::NoSupplier(package.to_string(), prefixes, digest).render()
+    Refusal::NoSupplier(package.to_string(), prefixes, None).render()
 }
 
 fn no_registration(request: &str, executable: Option<&Path>, alternative: &str) -> String {

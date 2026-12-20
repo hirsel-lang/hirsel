@@ -15,25 +15,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::Path;
 
-pub fn native_cli() -> io::Result<Native> {
-    let exe = hirsel_host_tools::compiler_executable()?;
-    let name = "hirsel-native";
-    if let Some(installed) = hirsel_code_admission::installation::Installed::discover(&exe)? {
-        let helper = hirsel_distribution::startup::generation_helper(&installed.root, name)
-            .map_err(|why| io::Error::other(format!("{name}: {}", why.detail)))?;
-        if let Some(helper) = helper {
-            let (path, file) = helper.into_parts();
-            return Ok(Native {
-                path,
-                executable: Some(file),
-            });
-        }
-        let path = crate::toolchain::installed_input(installed.libexec(name), name)?;
-        return Ok(Native {
-            path,
-            executable: None,
-        });
-    }
+fn native_cli() -> io::Result<Native> {
     let path = std::env::var_os("HIRSEL_NATIVE_CLI").map(std::path::PathBuf::from);
     let path = path.or_else(|| {
         let root = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../.."));
@@ -42,12 +24,7 @@ pub fn native_cli() -> io::Result<Native> {
     });
     let path = path
         .filter(|p| p.is_absolute() && p.is_file())
-        .ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::NotFound,
-                "hirsel-native is not installed or staged",
-            )
-        })?;
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "hirsel-native is not staged"))?;
     Ok(Native {
         path,
         executable: None,

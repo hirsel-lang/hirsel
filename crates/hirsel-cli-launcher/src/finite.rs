@@ -49,11 +49,6 @@ impl Failure {
     }
 
     #[cfg(test)]
-    pub fn field(&self) -> Option<&str> {
-        self.refusal.field.as_deref()
-    }
-
-    #[cfg(test)]
     pub fn exit_code(&self) -> i32 {
         self.exit_override
             .unwrap_or_else(|| self.refusal.exit_class.code())
@@ -89,10 +84,6 @@ impl Failure {
 
     pub fn blocked(code: RefusalCode, detail: &str) -> Self {
         Self::new(code, ExitClass::Blocked, detail, RetryPolicy::Read, None)
-    }
-
-    pub fn disconnected() -> Self {
-        Self::blocked(RefusalCode::Unavailable, "host disconnected")
     }
 
     pub fn io(error: std::io::Error) -> Self {
