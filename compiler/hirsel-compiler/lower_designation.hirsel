@@ -30,3 +30,214 @@ fn narrowed_places(mut l: Lower, out: ir.ValueId, site: ir.ValueId) -> ir.ValueI
     l.cur = Some(good)
     value
 }
+
+const PLACE_LINK_IO: u64 = 240
+
+fn close_place_link(mut l: Lower, link: ir.ValueId, mask: u64, site: ir.ValueId) {
+    let halves = constant(mut l, mask)
+    let _ = tls_io(mut l, "place_link_io", PLACE_LINK_IO, 2, link, halves, site)
+}
+
+fn place_link_status(
+    mut l: Lower,
+    mode: u64,
+    handle: ir.ValueId,
+    data: ir.ValueId,
+    site: ir.ValueId,
+) -> ir.ValueId {
+    let out = tls_io(mut l, "place_link_io", PLACE_LINK_IO, mode, handle, data, site)
+    let error = live_error(mut l, out)
+    let status = read_word(mut l, out, 0)
+    let available = read_word(mut l, out, 2)
+    let capacity = constant(mut l, 2)
+    let admitted = compare(mut l, ir.Ne, types.U64, error, capacity)
+    provider_capacity(mut l, admitted, site, status, available)
+    let unavailable = constant(mut l, 5)
+    select(mut l, error, unavailable, status)
+}
+
+fn place_link_error(mut l: Lower, status: ir.ValueId, mode: u64) -> ir.ValueId {
+    let mut tag = constant(mut l, 6)
+    for (
+        code,
+        variant,
+    ) in [(3u64, 1u64), (4u64, 0u64), (10u64, 2u64), (20u64, 3u64), (21u64, 4u64)] {
+        if code == 20 && mode == 3 || code == 21 && mode >= 3 {
+            continue
+        }
+        let expected = constant(mut l, code)
+        let same = compare(mut l, ir.Eq, types.U64, status, expected)
+        let result = constant(mut l, variant)
+        tag = select(mut l, same, result, tag)
+    }
+    tag
+}
+
+fn place_link_call(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    op: String,
+    inputs: List[ir.ValueId],
+    site: ir.ValueId,
+) -> List[ir.ValueId] {
+    let zero = constant(mut l, 0)
+    let err = constant(mut l, 1)
+    if op == "places_send_out" {
+        let status = place_link_status(mut l, 0, inputs[0], inputs[1], site)
+        let failed = compare(mut l, ir.Ne, types.U64, status, zero)
+        let tag = place_link_error(mut l, status, 0)
+        return [failed, select(mut l, failed, tag, zero)]
+    }
+    let open = op == "places_wire"
+    let mode: u64 = if open {
+        4
+    } else if op == "places_accept" {
+        3
+    } else {
+        1
+    }
+    let width: u64 = if open {
+        3
+    } else if mode == 3 {
+        6
+    } else {
+        2
+    }
+    let join = block(mut l, width)
+    let target = if open {
+        let len = read_word(mut l, inputs[2], 1)
+        let birth = constant(mut l, 41)
+        let valid = compare(mut l, ir.Eq, types.U64, len, birth)
+        let prepare = block(mut l, 0)
+        let denied = block(mut l, 0)
+        branch(mut l, valid, prepare, denied)
+        l.cur = Some(denied)
+        jump(mut l, join, [err, zero, zero])
+        l.cur = Some(prepare)
+        let data = scratch_words(mut l, 6)
+        let src = read_word(mut l, inputs[2], 0)
+        let _ = runtime3(mut l, "move_bytes", data, src, birth, 0, false)
+        let policy = address(mut l, ir.ValueBase(data), [ir.Byte(birth)])
+        emit(mut l, ir.Store(address: policy, value: inputs[4]))
+        let size = constant(mut l, 42)
+        local_slice(mut l, data, size)
+    } else {
+        zero
+    }
+    let buf = one(runtime0(mut l, "list_new", 1, true))
+    ir.push(mut l.scope, Backing(ptr: buf, header: true))
+    let operand = if open {
+        let args = scratch_words(mut l, 5)
+        store_words(mut l, args, 0, [inputs[1], target, inputs[3], inputs[5], buf])
+        args
+    } else if mode == 3 {
+        let args = scratch_words(mut l, 2)
+        store_words(mut l, args, 0, [inputs[1], buf])
+        args
+    } else {
+        buf
+    }
+    let status = place_link_status(mut l, mode, inputs[0], operand, site)
+    let _ = pop_hold(m, c, mut l)
+    let refused = block(mut l, 0)
+    let success = block(mut l, 0)
+    branch(mut l, status, refused, success)
+    l.cur = Some(refused)
+    let _ = runtime1(mut l, "free_list", buf, 0, false)
+    let tag = place_link_error(mut l, status, mode)
+    if open {
+        let public = compare(mut l, ir.Eq, types.U64, status, err)
+        let failed = select(mut l, public, zero, err)
+        let variant = select(mut l, public, err, tag)
+        jump(mut l, join, [failed, variant, zero])
+    } else if mode == 3 {
+        jump(mut l, join, [err, tag, zero, zero, zero, zero])
+    } else {
+        jump(mut l, join, [err, tag])
+    }
+    l.cur = Some(success)
+    if mode == 1 {
+        jump(mut l, join, [zero, buf])
+    } else {
+        place_link_reply(mut l, open, buf, site, join)
+    }
+    l.cur = Some(join)
+    params_of(l, join)
+}
+
+fn place_link_reply(mut l: Lower, open: bool, buf: ir.ValueId, site: ir.ValueId, join: u32) {
+    let zero = constant(mut l, 0)
+    let one_v = constant(mut l, 1)
+    let len = read_word(mut l, buf, 1)
+    let data = read_word(mut l, buf, 0)
+    let eight = constant(mut l, 8)
+    let present = compare(mut l, ir.Ge, types.U64, len, eight)
+    let inspect = block(mut l, 0)
+    let malformed = block(mut l, 0)
+    let ready = block(mut l, 0)
+    branch(mut l, present, inspect, malformed)
+    l.cur = Some(inspect)
+    let link = read_word(mut l, data, 0)
+    branch(mut l, link, ready, malformed)
+    l.cur = Some(ready)
+    if open {
+        let _ = runtime1(mut l, "free_list", buf, 0, false)
+        jump(mut l, join, [zero, zero, link])
+    } else {
+        let stamped = block(mut l, 0)
+        let close = block(mut l, 0)
+        let header = constant(mut l, 18)
+        let complete = compare(mut l, ir.Ge, types.U64, len, header)
+        branch(mut l, complete, stamped, close)
+        l.cur = Some(stamped)
+        let kind_at = address(mut l, ir.ValueBase(data), [ir.Byte(eight)])
+        let kind = load(mut l, kind_at)
+        let nine = constant(mut l, 9)
+        let registration_at = wrap(mut l, ir.Add, data, nine)
+        let registration = read_word(mut l, registration_at, 0)
+        let source_at = constant(mut l, 17)
+        let slot = address(mut l, ir.ValueBase(data), [ir.Byte(source_at)])
+        let source = load(mut l, slot)
+        let host = constant(mut l, 2)
+        let valid_kind = compare(mut l, ir.Le, types.U64, kind, one_v)
+        let valid_source = compare(mut l, ir.Le, types.U64, source, host)
+        let valid = wrap(mut l, ir.BitAnd, valid_kind, valid_source)
+        let peer = block(mut l, 0)
+        branch(mut l, valid, peer, close)
+        l.cur = Some(peer)
+        let child = compare(mut l, ir.Eq, types.U64, source, one_v)
+        let birth = block(mut l, 0)
+        let plain = block(mut l, 0)
+        branch(mut l, child, birth, plain)
+        l.cur = Some(plain)
+        let _ = runtime1(mut l, "free_list", buf, 0, false)
+        jump(mut l, join, [zero, link, kind, registration, source, zero])
+        l.cur = Some(birth)
+        let size = constant(mut l, 59)
+        let enough = compare(mut l, ir.Ge, types.U64, len, size)
+        let decode = block(mut l, 0)
+        branch(mut l, enough, decode, close)
+        l.cur = Some(decode)
+        let text = wrap(mut l, ir.Add, data, header)
+        let count = constant(mut l, 41)
+        let _ = runtime3(mut l, "move_bytes", data, text, count, 0, false)
+        store_word(mut l, buf, 1, count)
+        let utf8 = one(runtime1(mut l, "utf8_valid", buf, 1, false))
+        let accepted = block(mut l, 0)
+        branch(mut l, utf8, accepted, close)
+        l.cur = Some(accepted)
+        jump(mut l, join, [zero, link, kind, registration, source, buf])
+        l.cur = Some(close)
+        close_place_link(mut l, link, 3, site)
+        jump0(mut l, malformed)
+    }
+    l.cur = Some(malformed)
+    let bad = constant(mut l, 5)
+    let _ = runtime1(mut l, "free_list", buf, 0, false)
+    if open {
+        jump(mut l, join, [one_v, bad, zero])
+    } else {
+        jump(mut l, join, [one_v, bad, zero, zero, zero, zero])
+    }
+}

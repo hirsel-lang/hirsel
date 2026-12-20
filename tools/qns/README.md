@@ -72,8 +72,8 @@ target/qns/qns-gate "--hirsel-exec=target/qns/exec.hcfg hirsel,endpoint,identity
 ```
 
 Approve every profile the gate was built with in `--hirsel-exec`, and keep each profile's
-`sha256` current. A missing approval or a stale hash stops the gate at startup with exit 103 and
-no message.
+`sha256` current. A missing approval or a stale hash stops the gate at startup with exit 103.
+If an executable changed, stderr names the profile whose SHA-256 pin no longer matches.
 
 The gate runs on one thread and polls every live child pipe in 20 ms slices. A child that
 fills one pipe never stalls while the gate reads another.
