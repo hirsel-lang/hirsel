@@ -79,7 +79,7 @@ The gate spawns these external programs through an Exec policy, one profile each
 | `tshark` | tshark >= 4.5 | `--version` and `-n -r` trace reads |
 | `editcap` | editcap | `--version`; the runner injects trace secrets with it |
 | `runner` | the runner venv's Python, by real path, argv0 `python` with the venv first on `PATH` | `run.py` only |
-| `h3spec` | h3spec 0.1.15 | `--debug` first; CA paths come from the gate |
+| `h3spec` | h3spec 0.1.15 | `--debug` first; CA paths come from the gate; `LANG=C.UTF-8` so results carry the `✔`/`✘` marks the gate reads |
 
 The CLI writes build outputs only beneath its working directory, so the work directory must lie
 inside the checkout. Use `target/qns/work`, which is ignored by git.
