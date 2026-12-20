@@ -1,0 +1,864 @@
+// A typed provider call must keep its designation all the way to the
+// scheduler. In particular a virtual Clock must never become an OS read.
+fn provider_operation(
+    m: source.syntax.Module,
+    e: source.syntax.ExprId,
+    task_clock: bool,
+) -> Option[String] {
+    let source.syntax.Call(callee: f, ..) = source.syntax.expr(m, e) else {
+        return None
+    }
+    let source.syntax.Field(name: n, ..) = source.syntax.expr(m, f) else {
+        return None
+    }
+    let op = check.token_text(m, n)
+    if check.listed(" within send_out recv_in split accept wire ", op)
+        && library_member(m, e, "places", op) {
+        return Some(ir.cat2("places_", op))
+    }
+    if library_member(m, e, "provide", op) {
+        if check.listed(" dir_op dir_reply exec_op exec_reply ", op) {
+            return Some(op)
+        }
+        if check.listed(" dir clock random random_tape process net exec stdout stderr ", op) {
+            return Some(ir.cat2("provide_", op))
+        }
+        if op == "fill_packets" {
+            return Some("udp_fill_packets")
+        }
+        if op == "next" || op == "reply" || op == "fill" {
+            return Some(ir.cat2("port_", op))
+        }
+        if op == "secret" {
+            return Some("call_secret_io")
+        }
+        if op == "payload" || op == "payload_prefix" || op == "word" {
+            return Some(ir.cat2("call_", op))
+        }
+    }
+    if library_member(m, e, "process", "trigger") {
+        return Some("process_trigger")
+    }
+    if library_member(m, e, "clock", op)
+        && check.listed(" idle idle_armed advance_to advance_to_with_boot set_wall ", op) {
+        return Some(ir.cat2("clock_", op))
+    }
+    // A Tasks library may wait on an optional Clock even when its caller supplies None.
+    // provider_scope already registers any entry Clock that can reach this wait.
+    if library_member(m, e, "host", op)
+        && (
+            op == "sleep_until"
+                || task_clock && check.listed(" mono_ns boot_ns wall_ms sleep_until_wall ", op)
+        ) {
+        return Some(ir.cat2("host_", op))
+    }
+    None
+}
+
+fn provider_outcome(
+    mut l: Lower,
+    op: String,
+    args: List[ir.ValueId],
+    site: ir.ValueId,
+) -> ir.ValueId {
+    let input = scratch_words(mut l, list.len(args) + 1)
+    store_words(mut l, input, 0, args)
+    store_word(mut l, input, ir.narrow(list.len(args)), site)
+    let width: u64 = if op == "host_accept"
+        || op == "host_listen"
+        || op == "net_local_addr"
+        || op == "net_peer_addr" {
+        7
+    } else if op == "host_stat" {
+        5
+    } else {
+        4
+    }
+    let out = scratch_words(mut l, width)
+    let _ = runtime2(mut l, ir.cat2("task_", op), input, out, 0, true)
+    out
+}
+
+// Ip has a family byte, padding and a native-endian payload. The shell
+// packs rows 18 bytes apart, so a word load need not be aligned.
+fn resolve_row(mut l: Lower, src: ir.ValueId, dst: ir.ValueId) {
+    let tag = byte_at(mut l, src)
+    let family = load(mut l, tag)
+    let mut octets: List[ir.ValueId] = ir.empty_list()
+    for i in 2u64 .. 18 {
+        let offset = constant(mut l, i)
+        let at = address(mut l, ir.ValueBase(src), [ir.Byte(offset)])
+        ir.push(mut octets, load(mut l, at))
+    }
+    let zero = constant(mut l, 0)
+    let mut row: List[ir.ValueId] = [family]
+    for i in 0u64 .. 8 {
+        let v4 = if i < 4 {
+            octets[i]
+        } else {
+            zero
+        }
+        let v6 = live_pack(mut l, octets[2 * i], octets[2 * i + 1], 8)
+        ir.push(mut row, select(mut l, family, v6, v4))
+    }
+    store_words(mut l, dst, 0, row)
+}
+
+fn provider_capacity(
+    mut l: Lower,
+    ok: ir.ValueId,
+    site: ir.ValueId,
+    requested: ir.ValueId,
+    available: ir.ValueId,
+) {
+    let good = block(mut l, 0)
+    let bad = block(mut l, 0)
+    branch(mut l, ok, good, bad)
+    l.cur = Some(bad)
+    let _ = runtime3(mut l, "task_raise_capacity", site, requested, available, 0, true)
+    close(mut l, ir.Unreachable)
+    l.cur = Some(good)
+}
+
+// host_io operation 221 numbers its modes in this order.
+fn shared_mode(name: String) -> Option[u64] {
+    if !ir.starts_with(name, "shared_") {
+        return None
+    }
+    let names: List[
+        String,
+    ] = [
+        "shared_receive",
+        "shared_add",
+        "shared_add_credit",
+        "shared_credit",
+        "shared_remove",
+        "shared_detach_reader",
+        "shared_take",
+        "shared_hints",
+        "shared_take_selected",
+        "shared_take_stamped",
+        "shared_add_writer",
+        "shared_remove_writer",
+        "shared_abort_writer",
+        "shared_detach_writer",
+        "shared_send",
+        "shared_send_stamped",
+        "shared_tx_stamp",
+        "shared_tx_stamps_dropped",
+        "shared_info",
+        "shared_commit",
+        "shared_writable",
+        "shared_watch",
+        "shared_reserve",
+        "shared_forget",
+    ]
+    for mode in 0u64 .. list.len(names) {
+        if names[mode] == name {
+            return Some(mode)
+        }
+    }
+    None
+}
+
+fn tcp_info_option(
+    mut l: Lower,
+    mut fields: List[ir.ValueId],
+    flags: ir.ValueId,
+    bit: u64,
+    value: ir.ValueId,
+) {
+    let present = live_bits(mut l, flags, bit, 1)
+    let zero = constant(mut l, 0)
+    ir.extend(mut fields, [present, select(mut l, present, value, zero)])
+}
+
+fn shared_tcp_info(mut l: Lower, data: ir.ValueId) -> List[ir.ValueId] {
+    let raw = read_words(mut l, data, 0, 13)
+    let flags = raw[0]
+    let state = live_bits(mut l, flags, 0, 255)
+    let rtt = live_bits(mut l, raw[1], 0, 0xffffffff)
+    let variance = live_bits(mut l, raw[1], 32, 0xffffffff)
+    let mut fields: List[ir.ValueId] = [state, rtt, variance]
+    let minimum = live_bits(mut l, raw[2], 0, 0xffffffff)
+    tcp_info_option(mut l, mut fields, flags, 8, minimum)
+    let mss = live_bits(mut l, raw[2], 32, 0xffffffff)
+    let window = live_bits(mut l, raw[3], 0, 0xffffffff)
+    let threshold = live_bits(mut l, raw[3], 32, 0xffffffff)
+    ir.extend(mut fields, [mss, window, threshold, raw[4]])
+    let reorder = live_bits(mut l, raw[5], 0, 0xffffffff)
+    let lost = live_bits(mut l, raw[5], 32, 0xffffffff)
+    tcp_info_option(mut l, mut fields, flags, 9, reorder)
+    tcp_info_option(mut l, mut fields, flags, 10, lost)
+    for i in 6u64 .. 12 {
+        tcp_info_option(mut l, mut fields, flags, i + 5, raw[i])
+    }
+    let limited = live_bits(mut l, flags, 18, 1)
+    let unsent = live_bits(mut l, raw[12], 0, 0xffffffff)
+    let peer = live_bits(mut l, raw[12], 32, 0xffffffff)
+    tcp_info_option(mut l, mut fields, flags, 17, limited)
+    tcp_info_option(mut l, mut fields, flags, 19, unsent)
+    tcp_info_option(mut l, mut fields, flags, 20, peer)
+    take fields
+}
+
+fn shared_receive_call(
+    mut l: Lower,
+    mode: u64,
+    inputs: List[ir.ValueId],
+    site: ir.ValueId,
+    n: u64,
+) -> List[ir.ValueId] {
+    let zero = constant(mut l, 0)
+    let count = list.len(inputs) - 1
+    let size: u64 = if mode == 9 {
+        2
+    } else if mode == 16 {
+        3
+    } else if mode == 18 {
+        13
+    } else {
+        0
+    }
+    let data = if size == 0 {
+        zero
+    } else {
+        scratch_words(mut l, size)
+    }
+    let operand = if count == 0 && size == 0 {
+        zero
+    } else {
+        let ptr = scratch_words(
+            mut l,
+            if size == 0 {
+                count
+            } else {
+                count + 1
+            },
+        )
+        store_words(mut l, ptr, 0, ir.slice_list(inputs, 1, list.len(inputs)))
+        if size != 0 {
+            store_word(mut l, ptr, ir.narrow(count), data)
+        }
+        ptr
+    }
+    let op = constant(mut l, 221)
+    let subop = constant(mut l, mode)
+    let out = provider_outcome(mut l, "host_io", [op, inputs[0], operand, subop], site)
+    if mode == 17 {
+        return [read_word(mut l, out, 0)]
+    }
+    let join = net_success(mut l, out, n)
+    let mut good: List[ir.ValueId] = [zero]
+    if mode == 0 || mode == 5 || mode == 13 || mode == 14 {
+        ir.push(mut good, read_word(mut l, out, 0))
+    } else if mode == 8 {
+        ir.push(mut good, read_word(mut l, out, 2))
+    } else if mode == 6 || mode == 7 || mode == 9 || mode == 15 || mode == 20 {
+        ir.push(mut good, read_word(mut l, out, 0))
+        ir.push(mut good, read_word(mut l, out, 2))
+        if mode == 9 {
+            let flags = read_word(mut l, data, 0)
+            let present = live_bits(mut l, flags, 0, 255)
+            let domain = live_bits(mut l, flags, 8, 255)
+            let quality = live_bits(mut l, flags, 16, 255)
+            let ns = read_word(mut l, data, 1)
+            ir.extend(mut good, [present, domain, quality, ns])
+        }
+    } else if mode == 16 {
+        let key = read_word(mut l, data, 0)
+        let flags = read_word(mut l, data, 1)
+        let seq = live_bits(mut l, flags, 0, 0xffffffff)
+        let stage = live_bits(mut l, flags, 32, 255)
+        let domain = live_bits(mut l, flags, 40, 255)
+        let ns = read_word(mut l, data, 2)
+        ir.extend(mut good, [key, seq, stage, domain, ns])
+    } else if mode == 18 {
+        ir.extend(mut good, shared_tcp_info(mut l, data))
+    }
+    let pad = n - list.len(good)
+    zeros(mut l, pad, mut good)
+    jump(mut l, join, take good)
+    l.cur = Some(join)
+    params_of(l, join)
+}
+
+fn provider_call(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    args: source.syntax.Range,
+    op: String,
+    ty: u32,
+) -> Result[Values, String] {
+    let first = check.low(args)
+    if op == "places_split" {
+        let Some(link) = value_at(m, c, mut l, m.args[first].value, MOVE)? else {
+            return Ok(None)
+        }
+        return pair_result(link[0], link[0])
+    }
+    if op == "provide_random_tape" {
+        return random_tape_call(m, c, mut l, m.args[first].value)
+    }
+    let mut inputs: List[ir.ValueId] = ir.empty_list()
+    let mut pending: List[u64] = ir.empty_list()
+    for i in first .. check.high(args) {
+        let x = m.args[i].value
+        if op == "udp_fill_packets" && i == first + 2 {
+            let Some(packets) = udp_staged_packets(m, c, mut l, x)? else {
+                return Ok(None)
+            }
+            ir.push(mut inputs, packets)
+        } else if (
+            op == "port_reply"
+                || op == "host_tls_connect_profiled"
+                || op == "shared_add"
+                || op == "shared_add_credit"
+                || op == "shared_add_writer"
+                || ir.starts_with(op, "tls_connect")
+        )
+            && i == first + 1
+            || (op == "scram_verify" || op == "tls_hello" || ir.starts_with(op, "tls_accept"))
+                && i == first
+            || op == "net_split"
+            || op == "net_join" {
+            // Evaluation of the reply and the step check may still fail.
+            // Commit the call or socket only when the runtime takes responsibility.
+            let Some(v) = value_at(m, c, mut l, x, MOVE)? else {
+                return Ok(None)
+            }
+            ir.push(mut inputs, one(v))
+            hold_argument(m, c, mut l, v, type_at(c, x), mut pending)
+        } else {
+            let v = sub(m, c, mut l, x)?
+            if l.cur == None {
+                return Ok(None)
+            }
+            ir.extend(mut inputs, v)
+        }
+    }
+    let stream = op == "provide_stdout" || op == "provide_stderr"
+    if stream {
+        // A terminal is marked with bit 32 above cols | rows << 16.
+        let packed = live_pack(mut l, inputs[2], inputs[3], 16)
+        let flag = constant(mut l, 4294967296)
+        let marked = wrap(mut l, ir.BitOr, packed, flag)
+        let zero = constant(mut l, 0)
+        let size = select(mut l, inputs[1], marked, zero)
+        inputs = [inputs[0], size]
+    }
+    if op == "host_listen" || op == "host_connect" {
+        let mut wire: List[ir.ValueId] = [inputs[0]]
+        ir.extend(mut wire, live_address(mut l, ir.slice_list(inputs, 1, 11)))
+        ir.extend(mut wire, ir.slice_list(inputs, 11, list.len(inputs)))
+        inputs = take wire
+    }
+    if op == "exec_reply" {
+        return Ok(Some(exec_reply_words(mut l, inputs)))
+    }
+    if op == "dir_reply" {
+        // The wire uses one-based IoError tags, including the nested WriteError.
+        let step = constant(mut l, 1)
+        let write = constant(mut l, 2)
+        let created = constant(mut l, 12)
+        let failed = compare(mut l, ir.Eq, types.U64, inputs[0], step)
+        let partial = compare(mut l, ir.Eq, types.U64, inputs[0], write)
+        let create = compare(mut l, ir.Eq, types.U64, inputs[0], created)
+        let error = wrap(mut l, ir.BitOr, failed, create)
+        let w0 = wrap(mut l, ir.Add, inputs[1], error)
+        let w1 = wrap(mut l, ir.Add, inputs[2], partial)
+        let zero = constant(mut l, 0)
+        return Ok(Some([inputs[0], w0, w1, inputs[3], inputs[4], zero, zero]))
+    }
+    let site = task_site(mut l)
+    if op == "exec_op" {
+        return Ok(Some(exec_call_words(mut l, inputs[0], site)))
+    }
+    if op == "dir_op" {
+        let mut fields: List[ir.ValueId] = ir.empty_list()
+        for i in 0u64 .. 4 {
+            let index = constant(mut l, i)
+            let raw = provider_outcome(mut l, "call_word", [inputs[0], index], site)
+            ir.push(mut fields, read_word(mut l, raw, 0))
+        }
+        return Ok(Some(take fields))
+    }
+    task_tick(mut l)
+    let zero = constant(mut l, 0)
+    if op == "host_mono_ns" || op == "host_wall_ms" || op == "host_boot_ns" {
+        let code = constant(
+            mut l,
+            if op == "host_mono_ns" {
+                11
+            } else if op == "host_wall_ms" {
+                10
+            } else {
+                184
+            },
+        )
+        let out = provider_outcome(mut l, "host_clock", [code, inputs[0], zero, zero], site)
+        return single_result(read_word(mut l, out, 0))
+    }
+    commit_arguments(m, c, mut l, pending)
+    if op != "places_within" && ir.starts_with(op, "places_") {
+        return Ok(Some(place_link_call(m, c, mut l, op, inputs, site)))
+    }
+    if let Some(mode) = shared_mode(op) {
+        return Ok(Some(shared_receive_call(mut l, mode, inputs, site, words(m, c, ty))))
+    }
+    if op == "provide_process" || op == "process_trigger" {
+        return Ok(Some(process_provider(mut l, inputs, site)))
+    }
+    if op == "call_secret_io" {
+        let out = tls_io(mut l, op, 244, 0, inputs[0], inputs[1], site)
+        return single_result(read_word(mut l, out, 0))
+    }
+    if op == "cred_fetch" {
+        return Ok(Some(credential_fetch(mut l, inputs, site)))
+    }
+    if op == "host_resolve" {
+        let out = net_recv_outcome(mut l, inputs, Some(site))
+        return Ok(Some(live_net_result(mut l, out, words(m, c, ty), false, true)))
+    }
+    if ir.starts_with(op, "scram_") {
+        return Ok(Some(scram_call(mut l, op, inputs, site)?))
+    }
+    if op == "host_tls_connect_profiled" || ir.starts_with(op, "tls_") {
+        return Ok(Some(live_tls(mut l, op, inputs, site, words(m, c, ty))?))
+    }
+    if op == "host_listen_unix" {
+        // UnixListen (107) borrows both strings through the host_io carrier.
+        let data = scratch_words(mut l, 3)
+        store_words(mut l, data, 0, ir.slice_list(inputs, 1, 4))
+        let listen = constant(mut l, 107)
+        let out = provider_outcome(mut l, op, [listen, inputs[0], data, zero], site)
+        return Ok(Some(live_net_result(mut l, out, words(m, c, ty), false, true)))
+    }
+    if (op == "host_recv_bounded" || op == "host_send_pair")
+        && l.program.network_run
+        && entry_takes(c, types.EXEC)
+        && !registry_exec(c) {
+        return Ok(Some(scoped_half_io(mut l, op, take inputs, site, words(m, c, ty))))
+    }
+    let out = designation_outcome(mut l, op, inputs, site)
+    if op == "places_within" {
+        return single_result(narrowed_places(mut l, out, site))
+    }
+    if op == "net_local_addr" || op == "net_peer_addr" {
+        return Ok(Some(live_net_result(mut l, out, words(m, c, ty), true, false)))
+    }
+    let value = read_word(mut l, out, 0)
+    let written = read_word(mut l, out, 2)
+    if op == "host_send_secret" {
+        // TLS-5. The host checks the marks and the designations before
+        // delivery. Its written word records possible spend on failure.
+        let mut result = live_net_result(mut l, out, words(m, c, ty) - 1, false, false)
+        ir.push(mut result, written)
+        return Ok(Some(take result))
+    }
+    if op == "net_split" {
+        return pair_result(value, written)
+    }
+    if op == "net_join" {
+        // A refused join gives both halves back to the caller.
+        let Some((_, err)) = result_parts(c, ty) else {
+            return Error("expected socket join result")
+        }
+        let tag = live_error(mut l, out)
+        let failed = compare(mut l, ir.Ne, types.U64, tag, zero)
+        let bad = block(mut l, 0)
+        let ok = block(mut l, 0)
+        let done = block(mut l, words(m, c, ty))
+        branch(mut l, failed, bad, ok)
+        l.cur = Some(bad)
+        let halves = variant_value(m, c, mut l, err, 0, [value, written])
+        let unjoined = variant_value(m, c, mut l, ty, 1, halves)
+        jump(mut l, done, unjoined)
+        l.cur = Some(ok)
+        let joined = variant_value(m, c, mut l, ty, 0, [value])
+        jump(mut l, done, joined)
+        l.cur = Some(done)
+        return Ok(Some(params_of(l, done)))
+    }
+    if (c.served.net || l.program.network_run)
+        && check.listed(
+            " host_listen host_connect host_connect_unix host_accept host_accept_unix host_recv_ready host_recv_bounded host_send_pair ",
+            op,
+        ) {
+        let addr = op == "host_listen" || op == "host_accept"
+        return Ok(Some(live_net_result(mut l, out, words(m, c, ty), addr, op != "host_recv_ready")))
+    }
+    if stream
+        || op == "provide_exec"
+        || op == "provide_net"
+        || op == "provide_dir"
+        || op == "provide_clock"
+        || op == "provide_random" {
+        let cell = constant(mut l, 32)
+        let requested = if op == "provide_clock" || op == "provide_random" {
+            cell
+        } else {
+            let total = wrap(mut l, ir.Add, inputs[0], cell)
+            let overflow = compare(mut l, ir.Lt, types.U64, total, cell)
+            let max = constant(mut l, 18446744073709551615)
+            select(mut l, overflow, max, total)
+        }
+        provider_capacity(mut l, value, site, requested, written)
+        if op == "provide_random" {
+            return single_result(value)
+        }
+        if op == "provide_dir" && l.program.mixed_dir {
+            let tag = constant(mut l, PROVIDER_DIR)
+            return pair_result(wrap(mut l, ir.BitOr, value, tag), written)
+        }
+        return pair_result(value, written)
+    }
+    if op == "port_next" || op == "clock_idle" || op == "clock_idle_armed" {
+        let some = compare(mut l, ir.Ne, types.U64, written, zero)
+        return pair_result(some, value)
+    }
+    if op == "port_fill" || op == "udp_fill_packets" || op == "port_reply" {
+        let err = read_word(mut l, out, 1)
+        let mask = constant(mut l, 255)
+        let tag = wrap(mut l, ir.BitAnd, err, mask)
+        let ok = compare(mut l, ir.Eq, types.U64, tag, zero)
+        provider_capacity(mut l, ok, site, value, written)
+        if op == "port_reply" {
+            let withdrawn = compare(mut l, ir.Ne, types.U64, value, zero)
+            let mut answer: List[ir.ValueId] = [withdrawn]
+            zeros(mut l, words(m, c, ty) - 1, mut answer)
+            return Ok(Some(take answer))
+        }
+    }
+    if ty == types.UNIT {
+        return Ok(Some(ir.empty_list()))
+    }
+    single_result(value)
+}
+
+// DirRight tags are bit positions in the shell's subset byte. Reject a
+// repeated right before issuing the request, just like a malformed grant.
+fn served_restrict(mut l: Lower, dir: ir.ValueId, rights: ir.ValueId) -> List[ir.ValueId] {
+    let zero = constant(mut l, 0)
+    let one = constant(mut l, 1)
+    let data = read_word(mut l, rights, 0)
+    let count = read_word(mut l, rights, 1)
+    let head = block(mut l, 2)
+    let check_right = block(mut l, 0)
+    let add = block(mut l, 0)
+    let denied = block(mut l, 0)
+    let issue = block(mut l, 0)
+    let done = block(mut l, 3)
+    jump2(mut l, head, zero, zero)
+    l.cur = Some(head)
+    let args = params_of(l, head)
+    let more = compare(mut l, ir.Lt, types.U64, args[0], count)
+    branch(mut l, more, check_right, issue)
+    l.cur = Some(check_right)
+    let stride = constant(mut l, 8)
+    let offset = wrap(mut l, ir.Mul, args[0], stride)
+    let item = wrap(mut l, ir.Add, data, offset)
+    let tag = read_word(mut l, item, 0)
+    let bit = binary_op(mut l, ir.Shl, types.U64, one, tag)
+    let prior = wrap(mut l, ir.BitAnd, args[1], bit)
+    let duplicate = compare(mut l, ir.Ne, types.U64, prior, zero)
+    branch(mut l, duplicate, denied, add)
+    l.cur = Some(add)
+    let next = wrap(mut l, ir.Add, args[0], one)
+    let subset = wrap(mut l, ir.BitOr, args[1], bit)
+    jump2(mut l, head, next, subset)
+    l.cur = Some(denied)
+    jump(mut l, done, [one, one, zero])
+    l.cur = Some(issue)
+    let site = task_site(mut l)
+    let out = provider_outcome(mut l, "host_dir_restrict", [dir, args[1]], site)
+    let result = served_io_result(mut l, out, check.DIR_RESTRICT)
+    jump(mut l, done, result)
+    l.cur = Some(done)
+    params_of(l, done)
+}
+
+// Descriptors (including read-only rights) and local listing pointers fit
+// below bit 61. Mark registry roots there. The runtime keeps bit 62 for
+// read-only views and bit 63 for nested directories, files and listings.
+const PROVIDER_DIR: u64 = 0x2000000000000000
+
+fn directory_branch(mut l: Lower, handle: ir.ValueId) -> u32 {
+    let tag = constant(mut l, PROVIDER_DIR)
+    let provided = compare(mut l, ir.Ge, types.U64, handle, tag)
+    let port = block(mut l, 0)
+    let local = block(mut l, 0)
+    branch(mut l, provided, port, local)
+    l.cur = Some(port)
+    local
+}
+
+fn directory_call(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    args: source.syntax.Range,
+    op: u32,
+    ty: u32,
+    handle: u32,
+    take vs: List[ir.ValueId],
+) -> Result[Values, String] {
+    if op == check.READ_ONLY {
+        let mask = constant(mut l, 0x4000000000000000)
+        let rights = if l.program.mixed_dir {
+            let tag = constant(mut l, PROVIDER_DIR)
+            let provided = compare(mut l, ir.Ge, types.U64, vs[0], tag)
+            let local = constant(mut l, READ_ONLY_DIR)
+            select(mut l, provided, mask, local)
+        } else {
+            mask
+        }
+        return single_result(wrap(mut l, ir.BitOr, vs[0], rights))
+    }
+    let local = if l.program.mixed_dir {
+        Some(directory_branch(mut l, vs[0]))
+    } else {
+        None
+    }
+    // A moved file still belongs to the caller if the step check fails.
+    let mut pending: List[u64] = ir.empty_list()
+    if op == check.CLOSE {
+        hold_argument(m, c, mut l, vs, handle, mut pending)
+    }
+    task_tick(mut l)
+    commit_arguments(m, c, mut l, pending)
+    let mut inputs = ir.dup(vs)
+    if handle == types.DIR && local != None {
+        // A nested key is opaque, including any lower bits of its ID.
+        let zero = constant(mut l, 0)
+        let nested = compare(mut l, ir.Lt, types.I64, vs[0], zero)
+        let mask = constant(mut l, 0xdfffffffffffffff)
+        let root = wrap(mut l, ir.BitAnd, vs[0], mask)
+        inputs[0] = select(mut l, nested, vs[0], root)
+    }
+    let served = match served_directory(mut l, op, inputs, c.fault_runtime) {
+        Ok(take result) => take result,
+        Error(why) => return refuse(m, check.arg(m, args, 0).value, ir.dup(why)),
+    }
+    let Some(host) = local else {
+        return Ok(served)
+    }
+    let done = block(mut l, words(m, c, ty))
+    jump(mut l, done, option.unwrap(served))
+    l.cur = Some(host)
+    // Raw descriptors cannot supply registry-only views or entry rights.
+    if op >= check.OPEN_REGULAR && op <= check.DIR_RESTRICT {
+        let one = constant(mut l, 1)
+        let zero = constant(mut l, 0)
+        if op == check.CREATE_EXECUTABLE {
+            jump(mut l, done, [one, zero, one, zero])
+        } else {
+            jump(mut l, done, [one, one, zero])
+        }
+    } else {
+        let raw = local_host_call(m, c, mut l, args, op, ty, take vs)?
+        jump(mut l, done, option.unwrap(raw))
+    }
+    l.cur = Some(done)
+    return Ok(Some(params_of(l, done)))
+}
+
+// Directory providers return registry designations for directories, files and listings.
+// They must stay with that provider through explicit close and implicit cleanup.
+fn served_directory(
+    mut l: Lower,
+    op: u32,
+    values: List[ir.ValueId],
+    fault_runtime: bool,
+) -> Result[Values, String] {
+    if op == check.DIR_RESTRICT {
+        return Ok(Some(served_restrict(mut l, values[0], values[1])))
+    }
+    let code: u64 = if op == check.OPEN {
+        0
+    } else if op == check.READ {
+        1
+    } else if op == check.WRITE {
+        2
+    } else if op == check.CLOSE {
+        3
+    } else if op == check.TRY_LOCK {
+        4
+    } else if op == check.UNLOCK {
+        5
+    } else if op == check.MKDIR {
+        6
+    } else if op == check.MKDTEMP {
+        7
+    } else if op == check.REMOVE {
+        8
+    } else if op == check.REMOVE_TREE {
+        9
+    } else if op == check.RENAME {
+        14
+    } else if op == check.SYNC {
+        16
+    } else if op == check.SYNC_DIR {
+        17
+    } else if op == check.READ_AT {
+        37
+    } else if op == check.WRITE_AT {
+        38
+    } else if op == check.OPEN_DIR {
+        43
+    } else if op == check.ENTRIES {
+        44
+    } else if op == check.NEXT_ENTRIES {
+        45
+    } else if op == check.STAT {
+        46
+    } else if op == check.STAT_FILE {
+        47
+    } else if op == check.OPEN_REGULAR {
+        81
+    } else if op == check.CLASSIFY_EXECUTABLE {
+        82
+    } else if op == check.READ_LINK {
+        83
+    } else if op == check.CREATE_EXECUTABLE {
+        84
+    } else if op == check.CREATE_LINK {
+        85
+    } else if op == check.MKSTEMP {
+        119
+    } else if op == check.ZERO_EXTENSION {
+        124
+    } else if op == check.TRY_LOCK_SHARED {
+        172
+    } else if op == check.ZERO_AT {
+        173
+    } else if op == check.RENAME_DIR {
+        214
+    } else if op == check.DIR_WINDOWS_BACKED {
+        215
+    } else {
+        return Error("unsupported served directory operation")
+    }
+    let site = task_site(mut l)
+    let zero = constant(mut l, 0)
+    let operation = constant(mut l, code)
+    if op == check.MKSTEMP || op == check.MKDTEMP || op == check.NEXT_ENTRIES {
+        let used = read_word(mut l, values[1], 1)
+        let cap = read_word(mut l, values[1], 2)
+        let spare = wrap(mut l, ir.Sub, cap, used)
+        let needed = constant(
+            mut l,
+            if op == check.NEXT_ENTRIES {
+                1026
+            } else {
+                32
+            },
+        )
+        let fits = compare(mut l, ir.Le, types.U64, needed, spare)
+        inline_bounds(mut l, fits)
+    }
+    let arg = if list.len(values) > 1 {
+        values[1]
+    } else {
+        zero
+    }
+    let out = if op == check.STAT || op == check.STAT_FILE {
+        provider_outcome(mut l, "host_stat", [operation, values[0], arg, zero], site)
+    } else if op == check.RENAME
+        || op == check.RENAME_DIR
+        || op == check.READ_AT
+        || op == check.WRITE_AT
+        || op == check.ZERO_AT
+        || (op >= check.OPEN_REGULAR && op <= check.CREATE_LINK) {
+        let data = if list.len(values) > 2 {
+            values[2]
+        } else {
+            zero
+        }
+        let call = if fault_runtime && (op == check.READ_AT || op == check.WRITE_AT) {
+            "host_at"
+        } else {
+            "host_dir_entry"
+        }
+        provider_outcome(mut l, call, [operation, values[0], arg, data], site)
+    } else {
+        // Entries(None) has a null operand. Some("") remains a supplied path.
+        let operand = if op == check.ENTRIES {
+            select(mut l, values[1], values[2], zero)
+        } else {
+            arg
+        }
+        let mode = if op == check.OPEN {
+            values[2]
+        } else {
+            zero
+        }
+        provider_outcome(mut l, "host_op", [operation, values[0], operand, mode], site)
+    }
+    Ok(Some(served_io_result(mut l, out, op)))
+}
+
+// The one-based IoError occupies the low byte, with Other's code at offset 12.
+// A WriteError carries the partial count on failure, even for executable creation.
+fn served_io_result(mut l: Lower, out: ir.ValueId, op: u32) -> List[ir.ValueId] {
+    let zero = constant(mut l, 0)
+    let error = read_word(mut l, out, 1)
+    let tag = live_bits(mut l, error, 0, 255)
+    let failed = compare(mut l, ir.Ne, types.U64, tag, zero)
+    let variant = wrap(mut l, ir.Sub, tag, failed)
+    let shift = constant(mut l, 32)
+    let detail = binary_op(mut l, ir.Shr, types.U64, error, shift)
+    if op == check.STAT || op == check.STAT_FILE {
+        // StatOutcome extends Outcome with an inode. Kind follows the status byte.
+        let flags = read_word(mut l, out, 3)
+        let kind = live_bits(mut l, flags, 8, 255)
+        let size = read_word(mut l, out, 0)
+        let modified = read_word(mut l, out, 2)
+        let inode = read_word(mut l, out, 4)
+        return [
+            failed,
+            select(mut l, failed, variant, kind),
+            select(mut l, failed, detail, size),
+            select(mut l, failed, zero, modified),
+            select(mut l, failed, zero, inode),
+        ]
+    }
+    if op == check.WRITE || op == check.WRITE_AT || op == check.CREATE_EXECUTABLE {
+        let written = read_word(mut l, out, 2)
+        let value = if op == check.CREATE_EXECUTABLE {
+            read_word(mut l, out, 0)
+        } else {
+            zero
+        }
+        return [failed, select(mut l, failed, written, value), variant, detail]
+    }
+    let raw = read_word(mut l, out, 0)
+    // Restriction returns a new view address, even for a nested directory.
+    let value = if op == check.DIR_RESTRICT && l.program.mixed_dir {
+        let marker = constant(mut l, PROVIDER_DIR)
+        wrap(mut l, ir.BitOr, raw, marker)
+    } else {
+        raw
+    }
+    [failed, select(mut l, failed, variant, value), detail]
+}
+
+// A served write always goes to the checked designation, never an OS fd.
+// HostOp Stdout and Stderr are 12 and 13. IoError has a one-based tag
+// and a u32 code at offset 12 in Outcome.
+fn served_write(mut l: Lower, handle: ir.ValueId, data: ir.ValueId, fd: u32) -> List[ir.ValueId] {
+    let op = constant(
+        mut l,
+        if fd == 1 {
+            12
+        } else {
+            13
+        },
+    )
+    let zero = constant(mut l, 0)
+    let site = task_site(mut l)
+    task_tick(mut l)
+    let out = provider_outcome(mut l, "host_io", [op, handle, data, zero], site)
+    served_io_result(mut l, out, check.WRITE)
+}
