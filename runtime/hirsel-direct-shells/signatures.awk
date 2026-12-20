@@ -4,7 +4,7 @@ function carrier(s) {
     if (s == "Value") return "ValueLayout"
     if (s == "Layout") return "TaskLayout"
     if (s == "Entry" || s == "Body") return "fn(u64,u64,u64)->u8"
-    if (s ~ /^(Catch|SharedNew|TryJoin|LatestNew|IsolateEnter)$/) return "Pair"
+    if (s ~ /^(Catch|Growth|StaticFrozen|SharedNew|TryJoin|LatestNew|IsolateEnter)$/) return "Pair"
     if (s == "IsolateCatch") return "Catch"
     if (s == "ChannelNew") return "Channel"
     if (s == "ReceiveUntil") return "Transfer"

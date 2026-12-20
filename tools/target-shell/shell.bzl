@@ -9,7 +9,7 @@ kit binds its `TargetShellDescriptor` digest, which
 
 # C signatures and aggregate fields in declaration order, using each target's
 # normal LP64 psABI. ctx is Context*, ptr is a pointer, and the callback types
-# are function pointers. Only the Exec variant adds a data import.
+# are function pointers. Only the Exec variants add a data import.
 # Pin the names and this inventory together in native_kit/shell/image.rs.
 _TASK_LAYOUT = [
     "hirsel-direct-tasks-v2 linux-lp64 live",
@@ -188,6 +188,7 @@ _NETWORK_FUNCTIONS = {
 
 _SIM_LAYOUT = [
     "hirsel-direct-sim-v1 linux-lp64 live",
+    "Growth=(ptr,u64) StaticFrozen=(ptr,u64)",
     "ReceiveUntil=(u8,u8)",
     "SharedNew=(ptr,u64) Cross=(u64,ptr,u64,u64,u64)",
 ] + _NETWORK_LAYOUT[1:]
@@ -205,6 +206,7 @@ _SIM_FUNCTIONS = {
     "dest_id": "u64()",
     "finalizer_begin": "void(ctx,ptr)",
     "finalizer_end": "void(ctx,ptr)",
+    "grow_cold": "Growth(ctx,ptr,u64,u64,u64,u64,u64,u64,u64,bool,u8)",
     "host_accept_unix": "Outcome(ctx,u64,u8,u64,u64,u64)",
     "host_connect_unix": "Outcome(ctx,u64,ptr,ptr,u8,u64,u64,u64)",
     "host_send_secret": "Outcome(ctx,u64,ptr,ptr,ptr,u8,u64,u64,u64)",
@@ -219,11 +221,13 @@ _SIM_FUNCTIONS = {
     "provide_stderr": "Outcome(ctx,u64,u64,u64)",
     "provide_stdout": "Outcome(ctx,u64,u64,u64)",
     "receive_until": "ReceiveUntil(ctx,ptr,ptr,u8,u64,u64,u64)",
+    "release_static_bytes": "void(u64)",
     "resource_alloc": "Allocation(ctx,u64,u64,u64,u64)",
     "resource_free": "void(ptr,u64)",
     "shared_new": "SharedNew(ctx,ptr,ptr,u64)",
     "shared_release": "void(ctx,ptr)",
     "shared_share": "ptr(ptr)",
+    "static_string": "StaticFrozen(ptr,u64)",
 }
 
 _ARC_FUNCTIONS = {
@@ -236,11 +240,12 @@ def _import_startup(ctx, triple, source):
     arc = ctx.attrs.variant == "arc"
     signatures = _ARC_FUNCTIONS if arc else _TASK_FUNCTIONS
     layout = ["hirsel-direct-arc-v1 linux-lp64 unobserved"] if arc else _TASK_LAYOUT
-    if ctx.attrs.variant in ("network", "sim"):
+    sim = ctx.attrs.variant in ("sim", "sim-exec")
+    if sim or ctx.attrs.variant == "network":
         signatures = dict(_TASK_FUNCTIONS, **_NETWORK_FUNCTIONS)
         signatures = dict(signatures, **_ARC_FUNCTIONS)
         layout = _NETWORK_LAYOUT
-        if ctx.attrs.variant == "sim":
+        if sim:
             signatures = dict(signatures, **_SIM_FUNCTIONS)
             layout = _SIM_LAYOUT
     functions = sorted(signatures)
@@ -261,7 +266,7 @@ def _import_startup(ctx, triple, source):
         '.section .hirsel_task_abi,"R",%progbits',
         "\n".join(['.ascii "' + line + '\\n"' for line in abi]),
     ]
-    if ctx.attrs.variant == "exec":
+    if ctx.attrs.variant in ("exec", "sim-exec"):
         lines.extend([
             '.section .data.rel.ro.hirsel_exec_binding,"awR",%progbits',
             ".p2align 3",
@@ -297,7 +302,7 @@ def _target_shells_impl(ctx):
         # on MAXPAGESIZE. The two must meet even on a 64 KiB Linux target.
         options = ["-z", "common-page-size=65536"] if triple == "aarch64-unknown-linux-gnu" else []
         direct = ctx.attrs.variant in ("network", "sim")
-        link_flags = ["--decode-component"] if ctx.attrs.variant in ("live", "exec") else []
+        link_flags = ["--decode-component"] if ctx.attrs.variant in ("live", "exec", "sim-exec") else []
         args = cmd_args("python3", ctx.attrs._link)
         if direct:
             args.add(kit, triple, "-", shell.as_output(), startup, runtime, ctx.attrs.direct_layout, "-z", "now", "-z", "relro")
@@ -315,7 +320,7 @@ def _target_shells_impl(ctx):
 hirsel_target_shells = rule(
     impl = _target_shells_impl,
     attrs = {
-        "variant": attrs.enum(["base", "live", "exec", "network", "sim", "arc"]),
+        "variant": attrs.enum(["base", "live", "exec", "network", "sim", "sim-exec", "arc"]),
         "startup": attrs.dict(attrs.string(), attrs.source()),
         "runtimes": attrs.dict(attrs.string(), attrs.dep()),
         "layout": attrs.source(),

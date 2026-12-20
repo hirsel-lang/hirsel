@@ -1,8 +1,14 @@
 # Direct shells
 
-Network and Sim use the same bare Hirsel runtime. The startup table in
-`tools/target-shell/shell.bzl` selects 148 or 178 entries. The protected
-entry denies calls while the qualification list is empty.
+On both Linux architectures, Network and Sim use the same bare Hirsel runtime. The
+startup table in `tools/target-shell/shell.bzl` selects 148 or 182 entries.
+The protected entry denies calls while the qualification list is empty.
+
+For an InstalledExec grant, `//tools/target-shell:sim-exec-shells` links the
+host runtime on both Linux architectures. It uses the same 182 functions
+as Sim. A separate read-only pointer immediately after the function table
+binds `hirsel_core_os_exec_ops` to the host loader. Use the ordinary Sim
+shell for programs without an Exec grant.
 
 ## Linux
 
