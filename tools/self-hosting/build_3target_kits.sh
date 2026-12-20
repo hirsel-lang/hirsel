@@ -66,7 +66,7 @@ for target in linux-x86_64 linux-arm64 darwin-arm64; do
         # Release inventory uses prefix/libexec. Never overwrite staged pins
         # with different bytes, or use hardlinks (the launcher checks nlink).
         mkdir -p "$t/libexec/hirsel"
-        for name in "${serving_helpers[@]}"; do
+        for name in "${linux_helpers[@]}"; do
             image=$work/helpers/$target/libexec/hirsel/$name
             if [[ -e $t/libexec/hirsel/$name ]]; then
                 cmp "$image" "$t/libexec/hirsel/$name"

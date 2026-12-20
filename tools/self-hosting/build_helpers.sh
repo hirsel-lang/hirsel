@@ -79,10 +79,14 @@ build_serving() {
         cc=aarch64-linux-gnu-gcc
     fi
     mkdir "$dir"
-    "$work/rt-build" --runtime-build --emit=obj --target="$target" \
-        runtime/hirsel-serving-linux/*.hirsel runtime/hirsel-rt-host/native/linux_amd64.hirsel \
-        runtime/hirsel-rt-tls/bare/sha256.hirsel >"$dir/host.o"
+    local -a common=(runtime/hirsel-serving-linux/*.hirsel runtime/hirsel-rt-host/native/linux_amd64.hirsel
+        runtime/hirsel-rt-tls/bare/sha256.hirsel)
+    "$work/rt-build" --runtime-build --emit=obj --target="$target" "${common[@]}" >"$dir/host.o"
     "$cc" -pie -Wl,-z,noexecstack,--defsym,main=hirsel_core_serving_main "$dir/host.o" -o "$dir/host-run"
+    "$work/rt-build" --runtime-build --emit=obj --target="$target" "${common[@]}" \
+        runtime/hirsel-executor-supervisor/*.hirsel >"$dir/executor.o"
+    "$cc" -pie -Wl,-z,noexecstack,--defsym,main=hirsel_core_executor_supervisor \
+        "$dir/executor.o" -o "$dir/executor-supervisor"
     "$xkit/hirsel" build tools/serving-units --frozen --target "$triple" \
         --runtime "${shells[$target]}" --dir . --grant Stderr -o "$dir/host-units"
     for name in "${serving_programs[@]}"; do
@@ -97,13 +101,13 @@ build_serving() {
             --runtime "${shells[$target]}" --package-store core/vendor -o "$dir/$name"
     done
     (cd "$dir" && "$inspector" --inspect "$target")
-    for name in "${serving_helpers[@]}"; do
+    for name in "${linux_helpers[@]}"; do
         image=$dir/$name
         test -x "$image"
         readelf -Whl "$image" | awk '/Type:/ {pie=$2=="DYN"} /INTERP/ {interp=1} END {exit !pie || !interp}'
         test "$(readelf -Wd "$image" | awk '/NEEDED/ {print $NF}')" = '[libc.so.6]'
     done
-    for name in "${serving_helpers[@]}"; do
+    for name in "${linux_helpers[@]}"; do
         install -m500 "$dir/$name" "$out/$target/libexec/hirsel/$name"
     done
 }

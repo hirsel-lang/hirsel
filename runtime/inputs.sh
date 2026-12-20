@@ -58,3 +58,4 @@ runtime_inputs() {
 serving_programs=(platform_main supervisor fleet_control fleet_ask fleet_link fleet_redeem
                   fleet_dev fleet_sim fleet_janitor local_bucket)
 serving_helpers=(host-run host-units "${serving_programs[@]}")
+linux_helpers=("${serving_helpers[@]}" executor-supervisor)
