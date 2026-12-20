@@ -1,0 +1,263 @@
+workflow_v1.Workflow(
+    name: "Release",
+    on: Triggers(
+        push: Some(Push(tags: Some(["v*", "!v[0-9]+.[0-9]+.[0-9]+-*"]))),
+        workflow_dispatch: Some(Dispatch()),
+    ),
+    permissions: [(Contents, Read)],
+    concurrency: Unbounded,
+    env: Some([("HIRSEL_SEED_LINUX_X86_64", "${{ vars.HIRSEL_SEED_LINUX_X86_64 }}")]),
+    jobs: [
+        (
+            "plan",
+            Job(
+                work: Steps(
+                    runs_on: Ubuntu2404,
+                    outputs: Some([
+                        ("version", "${{ steps.version.outputs.version }}"),
+                        ("linux", "${{ steps.hosts.outputs.linux }}"),
+                        ("smoke", "${{ steps.hosts.outputs.smoke }}"),
+                    ]),
+                    steps: [
+                        Step(
+                            action: Uses(
+                                uses: "actions/checkout@11d5960a326750d5838078e36cf38b85af677262",
+                                with: [("persist-credentials", "false")],
+                            ),
+                        ),
+                        Step(
+                            name: Some("Choose the version"),
+                            id: Some("version"),
+                            shell: Some("bash"),
+                            action: Run(
+                                run: [
+                                    "if [[ \"$GITHUB_REF_TYPE\" == tag ]]; then",
+                                    "  version=$GITHUB_REF_NAME",
+                                    "  python3 tools/toolchain-dist/release_version.py \"$version\"",
+                                    "  [[ \"${version%%+*}\" != *-* ]]",
+                                    "elif [[ \"$GITHUB_REF_NAME\" =~ ^release/([0-9]+\\.[0-9]+\\.[0-9]+)$ ]]; then",
+                                    "  version=v${BASH_REMATCH[1]}-dispatch.$GITHUB_RUN_ID",
+                                    "else",
+                                    "  version=v$(python3 tools/toolchain-dist/release_version.py --floor)-dispatch.$GITHUB_RUN_ID",
+                                    "fi",
+                                    "[[ \"$version\" =~ ^v[0-9]+\\.[0-9]+\\.[0-9]+(-[A-Za-z0-9.-]+)?(\\+[A-Za-z0-9.-]+)?$ ]]",
+                                    "# Every tagged release publishes its written notes; there is no fallback.",
+                                    "if [[ \"$GITHUB_REF_TYPE\" == tag && ! -s \"docs/releases/$version.md\" ]]; then",
+                                    "  echo \"::error::docs/releases/$version.md is missing or empty; write the release notes before tagging.\"",
+                                    "  exit 1",
+                                    "fi",
+                                    "echo \"version=$version\" >> \"$GITHUB_OUTPUT\"",
+                                ],
+                            ),
+                        ),
+                        Step(
+                            name: Some("Check the plan runner has disk for the compute build"),
+                            action: Run(
+                                run: [
+                                    "df -h \"$RUNNER_TEMP\"",
+                                    "available=$(df -kP \"$RUNNER_TEMP\" | awk 'NR == 2 { print $4 }')",
+                                    "if (( available < 12 * 1024 * 1024 )); then",
+                                    "  echo \"::error::Release planning needs 12 GiB free on the runner.\"",
+                                    "  exit 1",
+                                    "fi",
+                                ],
+                            ),
+                        ),
+                        Step(
+                            name: Some("Prepare the product config exporter"),
+                            action: Run(
+                                run: [
+                                    "tools/compiler-cycle native",
+                                    "HIRSEL_CONFIG_EXPORTER=\"$(tools/compiler-cycle config-exporter)\"",
+                                    "echo \"HIRSEL_CONFIG_EXPORTER=$HIRSEL_CONFIG_EXPORTER\" >> \"$GITHUB_ENV\"",
+                                ],
+                            ),
+                        ),
+                        Step(
+                            name: Some("Check release notices, installer and compute sizes"),
+                            env: Some([("RELEASE_TAG", "${{ steps.version.outputs.version }}")]),
+                            action: Run(
+                                run: [
+                                    "tools/toolchain-dist/release-gates --local --work \"$RUNNER_TEMP\" --tag \"$RELEASE_TAG\"",
+                                ],
+                            ),
+                        ),
+                        Step(
+                            name: Some("Resolve host targets and runners"),
+                            id: Some("hosts"),
+                            action: Run(
+                                run: [
+                                    "python3 - <<'PY' >> \"$GITHUB_OUTPUT\"",
+                                    "import json, subprocess",
+                                    "linux = json.loads(subprocess.check_output(['python3', 'tools/toolchain-dist/hcfg.py', 'linux-matrix']))",
+                                    "smoke = [{'runner': row['runner'], 'target': row['target'], 'image': image}",
+                                    "         for row in linux['include']",
+                                    "         for image in ('ubuntu:22.04', 'debian:bookworm-slim', 'ubuntu:24.04', 'debian:trixie-slim')]",
+                                    "print('linux=' + json.dumps(linux))",
+                                    "print('smoke=' + json.dumps({'include': smoke}))",
+                                    "PY",
+                                ],
+                            ),
+                        ),
+                    ],
+                ),
+            ),
+        ),
+        (
+            "test-linux",
+            Job(
+                needs: Some(["plan"]),
+                permissions: Some([(Contents, Read), (Statuses, Write)]),
+                work: Reuse(
+                    uses: "./.github/workflows/linux-ci.yml",
+                    with: [("release_cut", "true")],
+                ),
+            ),
+        ),
+        (
+            "test-full",
+            Job(
+                needs: Some(["plan"]),
+                permissions: Some([(Contents, Read), (Statuses, Write)]),
+                work: Reuse(uses: "./.github/workflows/linux-full.yml", with: [("strict", "true")]),
+            ),
+        ),
+        (
+            "dist",
+            Job(
+                needs: Some(["plan"]),
+                work: Reuse(
+                    uses: "./.github/workflows/_dist-pipeline.yml",
+                    with: [
+                        ("version", "${{ needs.plan.outputs.version }}"),
+                        ("linux", "${{ needs.plan.outputs.linux }}"),
+                        ("smoke", "${{ needs.plan.outputs.smoke }}"),
+                    ],
+                ),
+            ),
+        ),
+        (
+            "publish",
+            Job(
+                needs: Some(["plan", "test-linux", "test-full", "dist"]),
+                if: Some("github.ref_type == 'tag' && github.event_name == 'push'"),
+                permissions: Some([(Contents, Write), (IdToken, Write), (Attestations, Write)]),
+                work: Steps(
+                    runs_on: Ubuntu2404,
+                    outputs: Some([("tag", "${{ steps.release.outputs.tag }}")]),
+                    steps: [
+                        Step(
+                            action: Uses(
+                                uses: "actions/checkout@11d5960a326750d5838078e36cf38b85af677262",
+                                with: [("persist-credentials", "false")],
+                            ),
+                        ),
+                        Step(
+                            action: Uses(
+                                uses: "actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093",
+                                with: [
+                                    ("pattern", "release-*-linux-gnu"),
+                                    ("merge-multiple", "true"),
+                                    ("path", "${{ runner.temp }}/release"),
+                                ],
+                            ),
+                        ),
+                        Step(
+                            action: Uses(
+                                uses: "actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093",
+                                with: [
+                                    ("name", "release-bootstrap"),
+                                    ("path", "${{ runner.temp }}/release"),
+                                ],
+                            ),
+                        ),
+                        Step(
+                            name: Some("Prepare the product config exporter"),
+                            action: Run(
+                                run: [
+                                    "tools/compiler-cycle native",
+                                    "HIRSEL_CONFIG_EXPORTER=\"$(tools/compiler-cycle config-exporter)\"",
+                                    "echo \"HIRSEL_CONFIG_EXPORTER=$HIRSEL_CONFIG_EXPORTER\" >> \"$GITHUB_ENV\"",
+                                ],
+                            ),
+                        ),
+                        Step(
+                            name: Some("Attest every sealed release asset, including SHA256SUMS"),
+                            action: Uses(
+                                uses: "actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a",
+                                with: [("subject-path", "${{ runner.temp }}/release/*")],
+                            ),
+                        ),
+                        Step(
+                            name: Some("Publish the tagged release"),
+                            id: Some("release"),
+                            shell: Some("bash"),
+                            working_directory: Some("${{ runner.temp }}/release"),
+                            env: Some([
+                                ("GH_TOKEN", "${{ github.token }}"),
+                                ("GH_REPO", "${{ github.repository }}"),
+                                ("RELEASE_TAG", "${{ needs.plan.outputs.version }}"),
+                                ("RELEASE_DECISION", "${{ vars.HIRSEL_RELEASE_DECISION }}"),
+                            ]),
+                            action: Run(
+                                run: [
+                                    "manifest=$(\"$GITHUB_WORKSPACE/tools/toolchain-dist/release-assets\" \"$RELEASE_TAG\" --linux)",
+                                    "mapfile -t assets <<< \"$manifest\"",
+                                    "python3 \"$GITHUB_WORKSPACE/tools/toolchain-dist/release_decision.py\"",
+                                    "gh release create \"$RELEASE_TAG\" --verify-tag \\",
+                                    "  --notes-file \"$GITHUB_WORKSPACE/docs/releases/$RELEASE_TAG.md\" -- \"${assets[@]}\"",
+                                    "echo \"tag=$RELEASE_TAG\" >> \"$GITHUB_OUTPUT\"",
+                                ],
+                            ),
+                        ),
+                    ],
+                ),
+            ),
+        ),
+        (
+            "validate",
+            Job(
+                needs: Some(["publish"]),
+                work: Reuse(
+                    uses: "./.github/workflows/release-validate.yml",
+                    with: [("tag", "${{ needs.publish.outputs.tag }}"), ("candidate", "true")],
+                ),
+            ),
+        ),
+        (
+            "qualification",
+            Job(
+                needs: Some(["publish", "validate"]),
+                permissions: Some([(Contents, Read), (IdToken, Write), (Attestations, Write)]),
+                work: Steps(
+                    runs_on: Ubuntu2404,
+                    steps: [
+                        Step(
+                            action: Uses(
+                                uses: "actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093",
+                                with: [
+                                    (
+                                        "name",
+                                        "qualified-${{ needs.publish.outputs.tag }}-attempt-${{ github.run_attempt }}",
+                                    ),
+                                    ("path", "${{ runner.temp }}/release-qualification"),
+                                ],
+                            ),
+                        ),
+                        Step(
+                            action: Uses(
+                                uses: "actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a",
+                                with: [
+                                    (
+                                        "subject-path",
+                                        "${{ runner.temp }}/release-qualification/qualified.json",
+                                    ),
+                                ],
+                            ),
+                        ),
+                    ],
+                ),
+            ),
+        ),
+    ],
+)

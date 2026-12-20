@@ -1,0 +1,410 @@
+workflow_v1.Workflow(
+    name: "Formal proofs",
+    on: Triggers(
+        workflow_dispatch: Some(Dispatch(
+            inputs: Some([
+                (
+                    "tier",
+                    Input(
+                        description: Some("M runs the areas changed since base; N runs every cell"),
+                        type: ChoiceInput,
+                        default: Some(Text("N")),
+                        options: Some(["N", "M"]),
+                    ),
+                ),
+                (
+                    "base",
+                    Input(
+                        description: Some(
+                            "Run only the areas changed since this commit; empty runs every cell",
+                        ),
+                        type: StringInput,
+                        default: Some(Text("")),
+                    ),
+                ),
+            ]),
+        )),
+        workflow_call: Some(Call(
+            inputs: Some([
+                ("tier", Input(required: true, type: StringInput)),
+                ("base", Input(type: StringInput, default: Some(Text("")))),
+            ]),
+            outputs: Some([
+                (
+                    "gates",
+                    Output(
+                        description: Some("tla-<cell> to its outcome"),
+                        value: "${{ jobs.verdict.outputs.gates }}",
+                    ),
+                ),
+            ]),
+        )),
+    ),
+    permissions: [(Contents, Read)],
+    concurrency: Unbounded,
+    jobs: [
+        (
+            "plan",
+            Job(
+                name: Some("Plan the proof cells"),
+                work: Steps(
+                    runs_on: UbuntuLatest,
+                    timeout_minutes: Some("20"),
+                    defaults: Some(Defaults(shell: Some("bash"))),
+                    env: Some([
+                        ("FORMAL_TOOLS", "${{ github.workspace }}/.formal/tools"),
+                        ("VEIL_DIR", "${{ github.workspace }}/.formal/veil"),
+                    ]),
+                    outputs: Some([("cells", "${{ steps.plan.outputs.cells }}")]),
+                    steps: [
+                        Step(
+                            action: Uses(
+                                uses: "actions/checkout@11d5960a326750d5838078e36cf38b85af677262",
+                                with: [("fetch-depth", "0"), ("persist-credentials", "false")],
+                            ),
+                        ),
+                        Step(
+                            name: Some("Install host dependencies"),
+                            action: Run(
+                                run: ["sudo apt-get update", "sudo apt-get install -y lld zstd"],
+                            ),
+                        ),
+                        Step(
+                            name: Some("Stage the native Hirsel compiler"),
+                            action: Run(
+                                run: [
+                                    "echo \"HIRSEL_BIN=$(tools/compiler-cycle native)\" >> \"$GITHUB_ENV\"",
+                                ],
+                            ),
+                        ),
+                        Step(
+                            name: Some("Check the proof gate laws"),
+                            action: Run(
+                                run: [
+                                    "\"$HIRSEL_BIN\" test proofs/gate --all",
+                                    "\"$HIRSEL_BIN\" test proofs/gate/check --all",
+                                ],
+                            ),
+                        ),
+                        Step(
+                            name: Some("Approve the proof tools"),
+                            action: Run(
+                                run: [
+                                    "mkdir -p target/proofs-gate \"$FORMAL_TOOLS\" \"$VEIL_DIR\"",
+                                    "names=()",
+                                    "{",
+                                    "  echo 'exec_v1.Policy(profiles: ['",
+                                    "  for tool in java lake git; do",
+                                    "    path=$(command -v \"$tool\") || continue",
+                                    "    image=$(realpath \"$path\")",
+                                    "    digest=$(sha256sum \"$image\" | cut -d' ' -f1)",
+                                    "    echo \"    (\\\"$tool\\\", Profile(image: \\\"$image\\\", sha256: \\\"$digest\\\", argv0: \\\"$tool\\\", args: [[Rest]], env: [(\\\"PATH\\\", Fixed(\\\"$HOME/.elan/bin:/usr/bin:/bin\\\")), (\\\"HOME\\\", Fixed(\\\"$HOME\\\")), (\\\"TRACE_FILE\\\", Caller)], dirs: [(\\\"repo\\\", \\\"$PWD\\\"), (\\\"veil\\\", \\\"$VEIL_DIR\\\")])),\"",
+                                    "    names+=(\"$tool\")",
+                                    "  done",
+                                    "  echo '])'",
+                                    "} > target/proofs-gate/exec.hcfg",
+                                    "echo \"PROOFS_EXEC=target/proofs-gate/exec.hcfg $(IFS=,; echo \"${names[*]}\")\" >> \"$GITHUB_ENV\"",
+                                ],
+                            ),
+                        ),
+                        Step(
+                            name: Some("Plan cells with changed inputs"),
+                            id: Some("plan"),
+                            env: Some([
+                                ("BASE", "${{ inputs.base }}"),
+                                ("TIER", "${{ inputs.tier }}"),
+                            ]),
+                            action: Run(
+                                run: [
+                                    "inputs=target/proofs-gate",
+                                    "mkdir -p \"$inputs\"",
+                                    "for area in store runner fleet; do",
+                                    "  \"$HIRSEL_BIN\" run proofs/gate/check --grant Stdout --grant Stderr --grant \"Exec=$PROOFS_EXEC\" --dir . --dir .formal/tools -- --root \"$PWD\" --tools \"$FORMAL_TOOLS\" \"$area\" --list > \"$inputs/$area.list\"",
+                                    "done",
+                                    "if [[ \"$TIER\" == M && -n \"$BASE\" ]]; then",
+                                    "  git diff --no-renames --name-only -z \"$BASE\" HEAD > \"$inputs/changed\"",
+                                    "  for area in store runner; do",
+                                    "    git diff --no-ext-diff --unified=0 \"$BASE\" HEAD -- \"proofs/$area/mutants.txt\" > \"$inputs/$area.mutants\"",
+                                    "  done",
+                                    "fi",
+                                    "cells=$(\"$HIRSEL_BIN\" run proofs/gate -- plan --tier \"$TIER\" \"$inputs\")",
+                                    "echo \"cells=$cells\" >> \"$GITHUB_OUTPUT\"",
+                                    "jq -r '\"Planned \\(length) cell(s): \\(map(.cell) | join(\", \"))\"' <<< \"$cells\" >> \"$GITHUB_STEP_SUMMARY\"",
+                                ],
+                            ),
+                        ),
+                    ],
+                ),
+            ),
+        ),
+        (
+            "tla",
+            Job(
+                name: Some("${{ matrix.cell }}"),
+                needs: Some(["plan"]),
+                if: Some("${{ needs.plan.outputs.cells != '[]' }}"),
+                strategy: Some(Strategy(
+                    fail_fast: Some(false),
+                    matrix: Axes([
+                        ("include", AxisExpr("${{ fromJSON(needs.plan.outputs.cells) }}")),
+                    ]),
+                )),
+                work: Steps(
+                    runs_on: UbuntuLatest,
+                    timeout_minutes: Some("${{ matrix.timeout }}"),
+                    defaults: Some(Defaults(shell: Some("bash"))),
+                    env: Some([
+                        ("FORMAL_TOOLS", "${{ github.workspace }}/.formal/tools"),
+                        ("VEIL_DIR", "${{ github.workspace }}/.formal/veil"),
+                        ("ELAN_VERSION", "4.2.4"),
+                        (
+                            "ELAN_SHA256",
+                            "42b94d4244e8353142c456ec0e4ca6528fd898a6c604d4059f494e706e431f63",
+                        ),
+                    ]),
+                    steps: [
+                        Step(
+                            action: Uses(
+                                uses: "actions/checkout@11d5960a326750d5838078e36cf38b85af677262",
+                                with: [("persist-credentials", "false")],
+                            ),
+                        ),
+                        Step(
+                            name: Some("Install host dependencies"),
+                            action: Run(
+                                run: ["sudo apt-get update", "sudo apt-get install -y lld zstd"],
+                            ),
+                        ),
+                        Step(
+                            name: Some("Stage the native Hirsel compiler"),
+                            action: Run(
+                                run: [
+                                    "echo \"HIRSEL_BIN=$(tools/compiler-cycle native)\" >> \"$GITHUB_ENV\"",
+                                ],
+                            ),
+                        ),
+                        Step(
+                            name: Some("Cache the pinned TLC jars"),
+                            if: Some("${{ matrix.tools != 'none' }}"),
+                            action: Uses(
+                                uses: "actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830",
+                                with: [
+                                    ("path", "${{ env.FORMAL_TOOLS }}/*.jar"),
+                                    (
+                                        "key",
+                                        "formal-tools-v2-${{ hashFiles('proofs/gate/check/host.hirsel') }}",
+                                    ),
+                                ],
+                            ),
+                        ),
+                        Step(
+                            name: Some("Fetch the pinned TLC and CommunityModules jars"),
+                            if: Some("${{ matrix.tools != 'none' }}"),
+                            env: Some([
+                                (
+                                    "VSIX_URL",
+                                    "https://open-vsx.org/api/tlaplus/vscode-ide/2026.12.31944/file/tlaplus.vscode-ide-2026.12.31944.vsix",
+                                ),
+                                ("VSIX_SIZE", "18583255"),
+                                (
+                                    "VSIX_SHA256",
+                                    "815687776582ef36657d17b93bde5d5ac7975e28c7b867cc036f6815e9fa9702",
+                                ),
+                                (
+                                    "COMMUNITY_URL",
+                                    "https://github.com/tlaplus/CommunityModules/releases/download/202611191749/CommunityModules-deps.jar",
+                                ),
+                            ]),
+                            action: Run(
+                                run: [
+                                    "mkdir -p \"$FORMAL_TOOLS\"",
+                                    "if [[ ! -f \"$FORMAL_TOOLS/tla2tools-1.8.0.jar\" ]]; then",
+                                    "  curl --proto '=https' --tlsv1.2 -sSfL --max-filesize 67108864 -o \"$RUNNER_TEMP/tlc.vsix\" \"$VSIX_URL\"",
+                                    "  [[ $(stat -c %s \"$RUNNER_TEMP/tlc.vsix\") == \"$VSIX_SIZE\" ]]",
+                                    "  echo \"$VSIX_SHA256  $RUNNER_TEMP/tlc.vsix\" | sha256sum --check",
+                                    "  unzip -p \"$RUNNER_TEMP/tlc.vsix\" extension/tools/tla2tools.jar > \"$FORMAL_TOOLS/tla2tools-1.8.0.jar\"",
+                                    "fi",
+                                    "if [[ ! -f \"$FORMAL_TOOLS/CommunityModules-deps.jar\" ]]; then",
+                                    "  curl --proto '=https' --tlsv1.2 -sSfL --max-filesize 67108864 -o \"$FORMAL_TOOLS/CommunityModules-deps.jar\" \"$COMMUNITY_URL\"",
+                                    "fi",
+                                ],
+                            ),
+                        ),
+                        Step(
+                            name: Some("Cache the Lean toolchain and the Veil build"),
+                            if: Some("${{ matrix.tools == 'veil' }}"),
+                            action: Uses(
+                                uses: "actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830",
+                                with: [
+                                    ("path", "~/.elan\n${{ env.VEIL_DIR }}\n"),
+                                    (
+                                        "key",
+                                        "formal-veil-v2-elan-${{ env.ELAN_VERSION }}-${{ hashFiles('proofs/gate/check/host.hirsel') }}",
+                                    ),
+                                ],
+                            ),
+                        ),
+                        Step(
+                            name: Some("Install elan and clone the pinned Veil"),
+                            if: Some("${{ matrix.tools == 'veil' }}"),
+                            action: Run(
+                                run: [
+                                    "sudo apt-get update",
+                                    "sudo apt-get install -y clang libc++-dev",
+                                    "if [[ ! -x \"$HOME/.elan/bin/elan\" ]]; then",
+                                    "  curl --proto '=https' --tlsv1.2 -sSfL -o \"$RUNNER_TEMP/elan.tar.gz\" \\",
+                                    "    \"https://github.com/leanprover/elan/releases/download/v$ELAN_VERSION/elan-x86_64-unknown-linux-gnu.tar.gz\"",
+                                    "  echo \"$ELAN_SHA256  $RUNNER_TEMP/elan.tar.gz\" | sha256sum --check",
+                                    "  tar -xzf \"$RUNNER_TEMP/elan.tar.gz\" -C \"$RUNNER_TEMP\"",
+                                    "  \"$RUNNER_TEMP/elan-init\" -y --default-toolchain none --no-modify-path",
+                                    "fi",
+                                    "echo \"$HOME/.elan/bin\" >> \"$GITHUB_PATH\"",
+                                    "if [[ ! -d \"$VEIL_DIR/.git\" ]]; then",
+                                    "  git clone --filter=blob:none --no-checkout https://github.com/verse-lab/veil \"$VEIL_DIR\"",
+                                    "  git -C \"$VEIL_DIR\" checkout --detach \"$(sed -n 's/^pub const VEIL_REV: String = \"\\([0-9a-f]*\\)\"$/\\1/p' proofs/gate/check/host.hirsel)\"",
+                                    "fi",
+                                ],
+                            ),
+                        ),
+                        Step(
+                            name: Some("Approve the proof tools"),
+                            action: Run(
+                                run: [
+                                    "mkdir -p target/proofs-gate \"$FORMAL_TOOLS\" \"$VEIL_DIR\"",
+                                    "names=()",
+                                    "{",
+                                    "  echo 'exec_v1.Policy(profiles: ['",
+                                    "  for tool in java lake git; do",
+                                    "    path=$(command -v \"$tool\") || continue",
+                                    "    image=$(realpath \"$path\")",
+                                    "    digest=$(sha256sum \"$image\" | cut -d' ' -f1)",
+                                    "    echo \"    (\\\"$tool\\\", Profile(image: \\\"$image\\\", sha256: \\\"$digest\\\", argv0: \\\"$tool\\\", args: [[Rest]], env: [(\\\"PATH\\\", Fixed(\\\"$HOME/.elan/bin:/usr/bin:/bin\\\")), (\\\"HOME\\\", Fixed(\\\"$HOME\\\")), (\\\"TRACE_FILE\\\", Caller)], dirs: [(\\\"repo\\\", \\\"$PWD\\\"), (\\\"veil\\\", \\\"$VEIL_DIR\\\")])),\"",
+                                    "    names+=(\"$tool\")",
+                                    "  done",
+                                    "  echo '])'",
+                                    "} > target/proofs-gate/exec.hcfg",
+                                    "echo \"PROOFS_EXEC=target/proofs-gate/exec.hcfg $(IFS=,; echo \"${names[*]}\")\" >> \"$GITHUB_ENV\"",
+                                ],
+                            ),
+                        ),
+                        Step(
+                            name: Some("Run the ${{ matrix.cell }} checks"),
+                            env: Some([
+                                ("AREA", "${{ matrix.area }}"),
+                                ("MODULE", "${{ matrix.module }}"),
+                                ("CELL", "${{ matrix.cell }}"),
+                            ]),
+                            action: Run(
+                                run: [
+                                    "report=target/proofs-gate/report",
+                                    "mkdir -p \"$report\"",
+                                    "started=$SECONDS",
+                                    "code=0",
+                                    "\"$HIRSEL_BIN\" run proofs/gate/check --grant Stdout --grant Stderr --grant \"Exec=$PROOFS_EXEC\" --dir . --dir .formal/tools -- --root \"$PWD\" --tools \"$FORMAL_TOOLS\" \"$AREA\" --module \"$MODULE\" 2>&1 | tee \"$report/$CELL.log\" || code=$?",
+                                    "echo \"$code $((SECONDS - started))\" > \"$report/$CELL.status\"",
+                                    "exit \"$code\"",
+                                ],
+                            ),
+                        ),
+                        Step(
+                            name: Some("Keep the cell's report"),
+                            if: Some("${{ !cancelled() }}"),
+                            action: Uses(
+                                uses: "actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02",
+                                with: [
+                                    ("name", "proofs-tla-${{ matrix.cell }}"),
+                                    ("path", "target/proofs-gate/report/"),
+                                    ("if-no-files-found", "ignore"),
+                                    ("retention-days", "30"),
+                                ],
+                            ),
+                        ),
+                    ],
+                ),
+            ),
+        ),
+        (
+            "verdict",
+            Job(
+                name: Some("proofs-tla verdict"),
+                needs: Some(["plan", "tla"]),
+                if: Some("${{ always() }}"),
+                work: Steps(
+                    runs_on: UbuntuLatest,
+                    timeout_minutes: Some("20"),
+                    defaults: Some(Defaults(shell: Some("bash"))),
+                    outputs: Some([("gates", "${{ steps.gates.outputs.gates }}")]),
+                    steps: [
+                        Step(
+                            action: Uses(
+                                uses: "actions/checkout@11d5960a326750d5838078e36cf38b85af677262",
+                                with: [("persist-credentials", "false")],
+                            ),
+                        ),
+                        Step(
+                            name: Some("Install host dependencies"),
+                            if: Some("${{ needs.plan.result == 'success' }}"),
+                            action: Run(
+                                run: ["sudo apt-get update", "sudo apt-get install -y lld zstd"],
+                            ),
+                        ),
+                        Step(
+                            name: Some("Stage the native Hirsel compiler"),
+                            if: Some("${{ needs.plan.result == 'success' }}"),
+                            action: Run(
+                                run: [
+                                    "echo \"HIRSEL_BIN=$(tools/compiler-cycle native)\" >> \"$GITHUB_ENV\"",
+                                ],
+                            ),
+                        ),
+                        Step(
+                            name: Some("Fetch the cell reports"),
+                            if: Some(
+                                "${{ needs.plan.outputs.cells != '[]' && needs.plan.outputs.cells != '' }}",
+                            ),
+                            action: Uses(
+                                uses: "actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093",
+                                with: [
+                                    ("pattern", "proofs-tla-*"),
+                                    ("path", "target/proofs-gate/reports"),
+                                    ("merge-multiple", "true"),
+                                ],
+                            ),
+                        ),
+                        Step(
+                            name: Some("Record each cell's outcome"),
+                            id: Some("gates"),
+                            env: Some([
+                                ("CELLS", "${{ needs.plan.outputs.cells }}"),
+                                ("PLAN_RESULT", "${{ needs.plan.result }}"),
+                            ]),
+                            action: Run(
+                                run: [
+                                    "if [[ \"$PLAN_RESULT\" != success ]]; then",
+                                    "  echo 'gates={\"tla-plan\": \"failure\"}' >> \"$GITHUB_OUTPUT\"",
+                                    "  echo \"The proof plan failed; see the plan job.\" >> \"$GITHUB_STEP_SUMMARY\"",
+                                    "  exit 0",
+                                    "fi",
+                                    "reports=target/proofs-gate/reports",
+                                    "mkdir -p \"$reports\"",
+                                    "printf '%s' \"$CELLS\" > target/proofs-gate/plan.json",
+                                    "\"$HIRSEL_BIN\" run proofs/gate -- summary target/proofs-gate/plan.json \"$reports\" >> \"$GITHUB_STEP_SUMMARY\"",
+                                    "echo \"gates=$(\"$HIRSEL_BIN\" run proofs/gate -- gates target/proofs-gate/plan.json \"$reports\")\" >> \"$GITHUB_OUTPUT\"",
+                                ],
+                            ),
+                        ),
+                        Step(
+                            name: Some("Fail on any red cell"),
+                            env: Some([("GATES", "${{ steps.gates.outputs.gates }}")]),
+                            action: Run(
+                                run: [
+                                    "jq -e 'all(.[]; . == \"success\")' <<< \"$GATES\" > /dev/null",
+                                ],
+                            ),
+                        ),
+                    ],
+                ),
+            ),
+        ),
+    ],
+)

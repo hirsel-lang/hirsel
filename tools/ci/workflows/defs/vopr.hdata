@@ -1,0 +1,252 @@
+workflow_v1.Workflow(
+    name: "VOPR nightly",
+    on: Triggers(
+        schedule: Some(["15 1 * * *"]),
+        workflow_dispatch: Some(Dispatch(
+            inputs: Some([
+                (
+                    "laws",
+                    Input(
+                        description: Some(
+                            "Space-separated law definitions for a focused night; empty runs the full inventory",
+                        ),
+                        type: StringInput,
+                        default: Some(Text("")),
+                    ),
+                ),
+            ]),
+        )),
+    ),
+    permissions: [(Contents, Read)],
+    concurrency: Grouped(Concurrency(group: "vopr-nightly", cancel_in_progress: No)),
+    jobs: [
+        (
+            "build",
+            Job(
+                name: Some("Build the compiler and runtimes"),
+                work: Steps(
+                    runs_on: UbuntuLatest,
+                    timeout_minutes: Some("150"),
+                    defaults: Some(Defaults(shell: Some("bash"))),
+                    outputs: Some([("night", "${{ steps.night.outputs.night }}")]),
+                    steps: [
+                        Step(
+                            name: Some("Name the night"),
+                            id: Some("night"),
+                            env: Some([("RUN_ID", "${{ github.run_id }}")]),
+                            action: Run(
+                                run: [
+                                    "echo \"night=$(date -u +%Y-%m-%dT%H%M%SZ)-$(printf '%06x' $(( RUN_ID % 16777216 )))\" >> \"$GITHUB_OUTPUT\"",
+                                ],
+                            ),
+                        ),
+                        Step(
+                            action: Uses(
+                                uses: "actions/checkout@11d5960a326750d5838078e36cf38b85af677262",
+                                with: [("persist-credentials", "false")],
+                            ),
+                        ),
+                        Step(
+                            name: Some("Install host dependencies"),
+                            action: Run(
+                                run: [
+                                    "sudo apt-get update",
+                                    "sudo apt-get install -y bubblewrap lld llvm python3-venv strace zstd",
+                                ],
+                            ),
+                        ),
+                        Step(
+                            name: Some("Free the runner disk"),
+                            action: Run(run: ["tools/toolchain-dist/free-runner-disk"]),
+                        ),
+                        Step(
+                            name: Some(
+                                "Stage the native kit, config exporter and private W2 crash runtime for the shards",
+                            ),
+                            action: Run(
+                                run: [
+                                    "tools/nightly-vopr.sh build \"$RUNNER_TEMP/built\"",
+                                    "tar -C \"$RUNNER_TEMP/built\" --zstd -cf \"$RUNNER_TEMP/built.tar.zst\" .",
+                                ],
+                            ),
+                        ),
+                        Step(
+                            name: Some("Keep the build log"),
+                            if: Some("${{ always() }}"),
+                            action: Uses(
+                                uses: "actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02",
+                                with: [
+                                    ("name", "vopr-build-log"),
+                                    ("path", "${{ runner.temp }}/built/build.log"),
+                                    ("if-no-files-found", "ignore"),
+                                    ("retention-days", "30"),
+                                ],
+                            ),
+                        ),
+                        Step(
+                            name: Some("Hand the build to the shards"),
+                            action: Uses(
+                                uses: "actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02",
+                                with: [
+                                    ("name", "vopr-built"),
+                                    ("path", "${{ runner.temp }}/built.tar.zst"),
+                                    ("compression-level", "0"),
+                                    ("retention-days", "1"),
+                                ],
+                            ),
+                        ),
+                    ],
+                ),
+            ),
+        ),
+        (
+            "shards",
+            Job(
+                name: Some("VOPR shard ${{ matrix.shard }}/8"),
+                needs: Some(["build"]),
+                strategy: Some(Strategy(
+                    fail_fast: Some(false),
+                    matrix: Axes([("shard", Values(["0", "1", "2", "3", "4", "5", "6", "7"]))]),
+                )),
+                work: Steps(
+                    runs_on: UbuntuLatest,
+                    timeout_minutes: Some("180"),
+                    defaults: Some(Defaults(shell: Some("bash"))),
+                    steps: [
+                        Step(
+                            action: Uses(
+                                uses: "actions/checkout@11d5960a326750d5838078e36cf38b85af677262",
+                                with: [("persist-credentials", "false")],
+                            ),
+                        ),
+                        Step(
+                            name: Some("Install host dependencies"),
+                            action: Run(
+                                run: [
+                                    "sudo apt-get update",
+                                    "sudo apt-get install -y bubblewrap lld python3-venv strace zstd",
+                                ],
+                            ),
+                        ),
+                        Step(
+                            name: Some("Free the runner disk"),
+                            action: Run(run: ["tools/toolchain-dist/free-runner-disk"]),
+                        ),
+                        Step(
+                            action: Uses(
+                                uses: "actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093",
+                                with: [("name", "vopr-built"), ("path", "${{ runner.temp }}")],
+                            ),
+                        ),
+                        Step(
+                            name: Some("Prepare, replay earlier reds and sweep the shard's laws"),
+                            env: Some([
+                                ("GH_TOKEN", "${{ github.token }}"),
+                                ("GH_REPO", "${{ github.repository }}"),
+                                ("NIGHT", "${{ needs.build.outputs.night }}"),
+                                ("SHARD", "${{ matrix.shard }}"),
+                                ("BLOCK", "${{ github.run_number }}"),
+                                ("LAWS", "${{ inputs.laws }}"),
+                            ]),
+                            action: Run(
+                                run: [
+                                    "mkdir \"$RUNNER_TEMP/built\"",
+                                    "tar -C \"$RUNNER_TEMP/built\" --zstd -xf \"$RUNNER_TEMP/built.tar.zst\"",
+                                    "focus=()",
+                                    "for law in $LAWS; do",
+                                    "  focus+=(--law \"$law\")",
+                                    "done",
+                                    "tools/nightly-vopr.sh shard \"$RUNNER_TEMP/nights/$NIGHT\" \"$SHARD\" 8 \"$BLOCK\" \"$RUNNER_TEMP/built\" \"${focus[@]}\"",
+                                ],
+                            ),
+                        ),
+                        Step(
+                            name: Some("Keep the shard's evidence"),
+                            if: Some("${{ !cancelled() }}"),
+                            action: Uses(
+                                uses: "actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02",
+                                with: [
+                                    ("name", "vopr-shard-${{ matrix.shard }}"),
+                                    (
+                                        "path",
+                                        "${{ runner.temp }}/nights/${{ needs.build.outputs.night }}",
+                                    ),
+                                    ("if-no-files-found", "ignore"),
+                                    ("retention-days", "2"),
+                                ],
+                            ),
+                        ),
+                    ],
+                ),
+            ),
+        ),
+        (
+            "verdict",
+            Job(
+                name: Some("Join the shards and publish the night"),
+                needs: Some(["build", "shards"]),
+                if: Some("${{ !cancelled() }}"),
+                permissions: Some([(Contents, Write)]),
+                work: Steps(
+                    runs_on: UbuntuLatest,
+                    timeout_minutes: Some("30"),
+                    defaults: Some(Defaults(shell: Some("bash"))),
+                    steps: [
+                        Step(
+                            action: Uses(
+                                uses: "actions/checkout@11d5960a326750d5838078e36cf38b85af677262",
+                                with: [("persist-credentials", "false")],
+                            ),
+                        ),
+                        Step(
+                            action: Uses(
+                                uses: "actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093",
+                                with: [
+                                    ("pattern", "vopr-{shard-*,build-log}"),
+                                    ("path", "${{ runner.temp }}/downloads"),
+                                ],
+                            ),
+                        ),
+                        Step(
+                            name: Some(
+                                "Write the night's receipt and keep its state on the nightly-vopr release",
+                            ),
+                            env: Some([
+                                ("GH_TOKEN", "${{ github.token }}"),
+                                ("GH_REPO", "${{ github.repository }}"),
+                                ("NIGHT", "${{ needs.build.outputs.night }}"),
+                                ("BUILD_RESULT", "${{ needs.build.result }}"),
+                                ("REF", "${{ github.ref }}"),
+                            ]),
+                            action: Run(
+                                run: [
+                                    "# A run on another branch reports but leaves main's state alone.",
+                                    "publish=()",
+                                    "[[ $REF != refs/heads/main ]] || publish=(--publish)",
+                                    "tools/nightly-vopr.sh verdict \"$RUNNER_TEMP/nights/$NIGHT\" 8 \"$RUNNER_TEMP/downloads\" \"$BUILD_RESULT\" \\",
+                                    "  \"${publish[@]}\"",
+                                ],
+                            ),
+                        ),
+                        Step(
+                            name: Some("Keep the night's seed ledger and failure groups"),
+                            if: Some("${{ always() }}"),
+                            action: Uses(
+                                uses: "actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02",
+                                with: [
+                                    ("name", "vopr-night"),
+                                    (
+                                        "path",
+                                        "${{ runner.temp }}/nights/${{ needs.build.outputs.night }}\n${{ runner.temp }}/nights/receipts.ndjson\n",
+                                    ),
+                                    ("if-no-files-found", "ignore"),
+                                    ("retention-days", "90"),
+                                ],
+                            ),
+                        ),
+                    ],
+                ),
+            ),
+        ),
+    ],
+)

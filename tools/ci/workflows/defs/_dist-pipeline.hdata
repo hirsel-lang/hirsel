@@ -1,0 +1,383 @@
+workflow_v1.Workflow(
+    name: "Distribution pipeline",
+    on: Triggers(
+        workflow_call: Some(Call(
+            inputs: Some([
+                ("version", Input(required: true, type: StringInput)),
+                ("linux", Input(required: true, type: StringInput)),
+                ("smoke", Input(required: true, type: StringInput)),
+                ("nightly", Input(type: BooleanInput, default: Some(Bool(false)))),
+            ]),
+        )),
+    ),
+    permissions: [(Contents, Read)],
+    concurrency: Unbounded,
+    env: Some([
+        ("HIRSEL_SEED_LINUX_X86_64", "${{ vars.HIRSEL_SEED_LINUX_X86_64 }}"),
+        ("HIRSEL_SEED_LINUX_AARCH64", "${{ vars.HIRSEL_SEED_LINUX_AARCH64 }}"),
+        (
+            "DOCKER_OPTIONS",
+            "--rm --cpus 4 --memory 14g --memory-swap 14g --cap-add SYS_ADMIN --security-opt seccomp=unconfined --security-opt apparmor=unconfined --security-opt systempaths=unconfined -w /src -e RELEASE_TAG",
+        ),
+    ]),
+    jobs: [
+        (
+            "build-linux",
+            Job(
+                strategy: Some(Strategy(
+                    fail_fast: Some(false),
+                    matrix: MatrixExpr("${{ fromJSON(inputs.linux) }}"),
+                )),
+                work: Steps(
+                    runs_on: Expr("${{ matrix.runner }}"),
+                    env: Some([
+                        ("RELEASE_TAG", "${{ inputs.version }}"),
+                        ("LINUX_TARGET", "${{ matrix.target }}"),
+                        ("IMAGE", "${{ matrix.image }}"),
+                    ]),
+                    steps: [
+                        Step(
+                            action: Uses(
+                                uses: "actions/checkout@11d5960a326750d5838078e36cf38b85af677262",
+                                with: [("persist-credentials", "false")],
+                            ),
+                        ),
+                        Step(
+                            name: Some("Free runner disk and pull manylinux image"),
+                            action: Run(run: ["tools/toolchain-dist/free-runner-disk \"$IMAGE\""]),
+                        ),
+                        Step(
+                            name: Some("Cache Linux pinned toolchains and bootstrap inputs"),
+                            action: Uses(
+                                uses: "actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830",
+                                with: [
+                                    ("path", "${{ runner.temp }}/ci-cache/xdg/hirsel/llvm-source"),
+                                    (
+                                        "key",
+                                        "linux-release-tools-v2-${{ matrix.target }}-${{ hashFiles('tools/native-toolchain/native.lock.json', 'tools/native-toolchain/llvm-23.lock') }}",
+                                    ),
+                                    (
+                                        "restore-keys",
+                                        "linux-release-tools-v2-${{ matrix.target }}-\n",
+                                    ),
+                                ],
+                            ),
+                        ),
+                        Step(
+                            name: Some("Build and qualify the Linux distribution"),
+                            action: Run(
+                                run: [
+                                    "mkdir -p \"$RUNNER_TEMP/release\" \"$RUNNER_TEMP/qualify\" \"$RUNNER_TEMP/ci-cache/xdg/hirsel/llvm-source\"",
+                                    "# shellcheck disable=SC2086 # DOCKER_OPTIONS is a word list.",
+                                    "docker run $DOCKER_OPTIONS \\",
+                                    "  -v \"$GITHUB_WORKSPACE:/src\" \\",
+                                    "  -v \"$RUNNER_TEMP/release:/release\" \\",
+                                    "  -v \"$RUNNER_TEMP/qualify:/qualify\" \\",
+                                    "  -v \"$RUNNER_TEMP/ci-cache:/cache\" \\",
+                                    "  -e HIRSEL_SEED_LINUX_X86_64 -e HIRSEL_SEED_LINUX_AARCH64 -e LINUX_TARGET -e \"HOST_UID=$(id -u)\" -e \"HOST_GID=$(id -g)\" \\",
+                                    "  \"$IMAGE\" bash -euxo pipefail -c '",
+                                    "    trap '\"'\"'chown -R \"$HOST_UID:$HOST_GID\" /cache /release /qualify 2>/dev/null || true'\"'\"' EXIT",
+                                    "    export XDG_CACHE_HOME=/cache/xdg",
+                                    "    . tools/toolchain-dist/linux-release-setup.sh",
+                                    "    tools/toolchain-dist/build --local --num-threads 4 --linux-only --output /tmp/hirsel-prefix",
+                                    "    tools/toolchain-dist/pack-release --prefix /tmp/hirsel-prefix \\",
+                                    "      --release \"$RELEASE_TAG\" --output /release",
+                                    "    if [[ \"$LINUX_TARGET\" == x86_64-unknown-linux-gnu ]]; then",
+                                    "      HIRSEL=/tmp/hirsel-prefix/hirsel tools/sdk-dist/build.sh --candidate /qualify/hirsel-candidate",
+                                    "    fi",
+                                    "    readelf -W -d -V /tmp/hirsel-prefix/hirsel /tmp/hirsel-prefix/libexec/hirsel/fleet_sim",
+                                    "    python3 tools/toolchain-dist/build --linux-only --check-fresh /tmp/hirsel-prefix",
+                                    "  '",
+                                ],
+                            ),
+                        ),
+                        Step(
+                            action: Uses(
+                                uses: "actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02",
+                                with: [
+                                    ("name", "release-${{ matrix.target }}"),
+                                    ("path", "${{ runner.temp }}/release"),
+                                    ("compression-level", "0"),
+                                    ("if-no-files-found", "error"),
+                                ],
+                            ),
+                        ),
+                        Step(
+                            action: Uses(
+                                uses: "actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02",
+                                with: [
+                                    ("name", "qualify-${{ matrix.target }}"),
+                                    ("path", "${{ runner.temp }}/qualify/"),
+                                    ("if-no-files-found", "error"),
+                                ],
+                            ),
+                        ),
+                    ],
+                ),
+            ),
+        ),
+        (
+            "assemble",
+            Job(
+                needs: Some(["build-linux"]),
+                work: Steps(
+                    runs_on: Ubuntu2404,
+                    steps: [
+                        Step(
+                            action: Uses(
+                                uses: "actions/checkout@11d5960a326750d5838078e36cf38b85af677262",
+                                with: [("persist-credentials", "false")],
+                            ),
+                        ),
+                        Step(
+                            action: Uses(
+                                uses: "actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093",
+                                with: [
+                                    ("pattern", "release-*-linux-gnu"),
+                                    ("merge-multiple", "true"),
+                                    ("path", "${{ runner.temp }}/release"),
+                                ],
+                            ),
+                        ),
+                        Step(
+                            action: Uses(
+                                uses: "actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093",
+                                with: [
+                                    ("name", "qualify-x86_64-unknown-linux-gnu"),
+                                    ("path", "${{ runner.temp }}/qualify"),
+                                ],
+                            ),
+                        ),
+                        Step(
+                            name: Some("Seal the release inventory"),
+                            env: Some([
+                                ("RELEASE_TAG", "${{ inputs.version }}"),
+                                ("NIGHTLY", "${{ inputs.nightly }}"),
+                            ]),
+                            action: Run(
+                                run: [
+                                    "tools/compiler-cycle native",
+                                    "HIRSEL_CONFIG_EXPORTER=\"$(tools/compiler-cycle config-exporter)\"",
+                                    "export HIRSEL_CONFIG_EXPORTER",
+                                    "cd \"$RUNNER_TEMP/release\"",
+                                    "tools=\"$GITHUB_WORKSPACE/tools/toolchain-dist\"",
+                                    "if [[ \"$NIGHTLY\" == true ]]; then",
+                                    "  rm -f -- hirsel-fixtures-*",
+                                    "  sha256sum -- hirsel-\"$RELEASE_TAG\"-*.tar.gz hirsel-install-* hirsel-launcher-* > SHA256SUMS",
+                                    "else",
+                                    "  python3 \"$tools/hcfg.py\" installer \"$RELEASE_TAG\" \"$PWD\" --linux > install.sh",
+                                    "  \"$tools/release-assets\" \"$RELEASE_TAG\" --linux",
+                                    "fi",
+                                    "chmod +x \"$RUNNER_TEMP/qualify/hirsel-candidate\"",
+                                    "python3 \"$tools/candidate\" build --host x86_64-unknown-linux-gnu --host aarch64-unknown-linux-gnu \"$RELEASE_TAG\" \"$GITHUB_SHA\" \"$PWD\" \\",
+                                    "  \"$RUNNER_TEMP/qualify/hirsel-candidate\" \"$RUNNER_TEMP/candidate\"",
+                                ],
+                            ),
+                        ),
+                        Step(
+                            if: Some("${{ !inputs.nightly }}"),
+                            action: Uses(
+                                uses: "actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02",
+                                with: [
+                                    ("name", "release-bootstrap"),
+                                    (
+                                        "path",
+                                        "${{ runner.temp }}/release/install.sh\n${{ runner.temp }}/release/SHA256SUMS\n",
+                                    ),
+                                    ("if-no-files-found", "error"),
+                                ],
+                            ),
+                        ),
+                        Step(
+                            if: Some("inputs.nightly"),
+                            action: Uses(
+                                uses: "actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02",
+                                with: [
+                                    ("name", "inventory-${{ inputs.version }}"),
+                                    ("path", "${{ runner.temp }}/release"),
+                                    ("compression-level", "0"),
+                                    ("if-no-files-found", "error"),
+                                ],
+                            ),
+                        ),
+                        Step(
+                            action: Uses(
+                                uses: "actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02",
+                                with: [
+                                    ("name", "release-candidate"),
+                                    ("path", "${{ runner.temp }}/candidate"),
+                                    ("if-no-files-found", "error"),
+                                ],
+                            ),
+                        ),
+                    ],
+                ),
+            ),
+        ),
+        (
+            "smoke",
+            Job(
+                needs: Some(["build-linux", "assemble"]),
+                strategy: Some(Strategy(
+                    fail_fast: Some(false),
+                    matrix: MatrixExpr("${{ fromJSON(inputs.smoke) }}"),
+                )),
+                work: Steps(
+                    runs_on: Expr("${{ matrix.runner }}"),
+                    steps: [
+                        Step(
+                            action: Uses(
+                                uses: "actions/checkout@11d5960a326750d5838078e36cf38b85af677262",
+                                with: [("persist-credentials", "false")],
+                            ),
+                        ),
+                        Step(
+                            if: Some("inputs.nightly"),
+                            action: Uses(
+                                uses: "actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093",
+                                with: [
+                                    ("name", "inventory-${{ inputs.version }}"),
+                                    ("path", "${{ runner.temp }}/release"),
+                                ],
+                            ),
+                        ),
+                        Step(
+                            if: Some("${{ !inputs.nightly }}"),
+                            action: Uses(
+                                uses: "actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093",
+                                with: [
+                                    ("name", "release-${{ matrix.target }}"),
+                                    ("path", "${{ runner.temp }}/release"),
+                                ],
+                            ),
+                        ),
+                        Step(
+                            if: Some("${{ !inputs.nightly }}"),
+                            action: Uses(
+                                uses: "actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093",
+                                with: [
+                                    ("name", "release-bootstrap"),
+                                    ("path", "${{ runner.temp }}/release"),
+                                ],
+                            ),
+                        ),
+                        Step(
+                            action: Uses(
+                                uses: "actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093",
+                                with: [
+                                    ("name", "release-candidate"),
+                                    ("path", "${{ runner.temp }}/candidate"),
+                                ],
+                            ),
+                        ),
+                        Step(
+                            action: Uses(
+                                uses: "actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093",
+                                with: [
+                                    ("name", "qualify-${{ matrix.target }}"),
+                                    ("path", "${{ runner.temp }}/qualify"),
+                                ],
+                            ),
+                        ),
+                        Step(
+                            name: Some("Prepare the product config exporter"),
+                            action: Run(
+                                run: [
+                                    "tools/compiler-cycle native",
+                                    "HIRSEL_CONFIG_EXPORTER=\"$(tools/compiler-cycle config-exporter)\"",
+                                    "echo \"HIRSEL_CONFIG_EXPORTER=$HIRSEL_CONFIG_EXPORTER\" >> \"$GITHUB_ENV\"",
+                                ],
+                            ),
+                        ),
+                        Step(
+                            if: Some("inputs.nightly && matrix.image == 'ubuntu:24.04'"),
+                            action: Uses(
+                                uses: "actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093",
+                                with: [
+                                    ("name", "release-candidate"),
+                                    ("path", "${{ runner.temp }}/validate-candidate"),
+                                ],
+                            ),
+                        ),
+                        Step(
+                            name: Some(
+                                "Install the candidate natively and record the Linux receipt",
+                            ),
+                            if: Some("inputs.nightly && matrix.image == 'ubuntu:24.04'"),
+                            env: Some([
+                                ("TARGET", "${{ matrix.target }}"),
+                                ("RELEASE_TAG", "${{ inputs.version }}"),
+                            ]),
+                            action: Run(
+                                run: [
+                                    "chmod +x \"$RUNNER_TEMP/qualify/fault-worker\"",
+                                    "export HOME=\"$RUNNER_TEMP/install-home\"",
+                                    "mkdir \"$HOME\" \"$RUNNER_TEMP/receipt\"",
+                                    "export HIRSEL_CANDIDATE=\"$RUNNER_TEMP/validate-candidate\"",
+                                    "export HIRSEL_QUALIFIER=\"$RUNNER_TEMP/qualify/fault-worker\"",
+                                    "export HIRSEL_RELEASE_DIR=\"$RUNNER_TEMP/release\"",
+                                    "export HIRSEL_VALIDATION_RECEIPT=\"$RUNNER_TEMP/receipt/receipt-${TARGET}.json\"",
+                                    "test \"$(dash tools/toolchain-dist/validate-install \"$RELEASE_TAG\")\" = \"$RELEASE_TAG\"",
+                                ],
+                            ),
+                        ),
+                        Step(
+                            if: Some("inputs.nightly && matrix.image == 'ubuntu:24.04'"),
+                            action: Uses(
+                                uses: "actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02",
+                                with: [
+                                    ("name", "receipt-${{ matrix.target }}"),
+                                    (
+                                        "path",
+                                        "${{ runner.temp }}/receipt/receipt-${{ matrix.target }}.json",
+                                    ),
+                                    ("if-no-files-found", "error"),
+                                ],
+                            ),
+                        ),
+                        Step(
+                            name: Some("Exercise the installer on ${{ matrix.image }}"),
+                            env: Some([
+                                ("HIRSEL_VERSION", "${{ inputs.version }}"),
+                                ("IMAGE", "${{ matrix.image }}"),
+                                ("TARGET", "${{ matrix.target }}"),
+                            ]),
+                            action: Run(
+                                run: [
+                                    "python3 tools/toolchain-dist/candidate stage \"$TARGET\" \"$RUNNER_TEMP/release\" \\",
+                                    "  \"$RUNNER_TEMP/qualify/fault-worker\" \"$RUNNER_TEMP/candidate\"",
+                                    "# The executable writer uses unshare(CLONE_FILES), which Docker's default filter denies.",
+                                    "docker run --rm --cpus 4 --memory 8g --memory-swap 8g \\",
+                                    "  --security-opt seccomp=unconfined \\",
+                                    "  -v \"$RUNNER_TEMP/candidate:/candidate:ro\" \\",
+                                    "  -v \"$GITHUB_WORKSPACE/tools/toolchain-dist/smoke:/smoke:ro\" \\",
+                                    "  -e HIRSEL_VERSION -e HIRSEL_CANDIDATE=/candidate \\",
+                                    "  -e HIRSEL_DOWNLOAD_BASE=file:///candidate/release \"$IMAGE\" dash -ec '",
+                                    "    packages=$(dpkg-query -W -f=\"\\${Package} \\${Status}\\n\")",
+                                    "    if printf \"%s\\n\" \"$packages\" | grep -E \"^(libc6-dev|libgcc-[0-9]+-dev) install ok installed$\"; then",
+                                    "      exit 1",
+                                    "    fi",
+                                    "    dash /candidate/release/install.sh --no-modify-path",
+                                    "    cd /tmp",
+                                    "    dash /smoke \"$HIRSEL_VERSION\"",
+                                    "  '",
+                                ],
+                            ),
+                        ),
+                        Step(
+                            name: Some("Exercise the native Linux install flow"),
+                            if: Some("${{ !inputs.nightly && matrix.image == 'ubuntu:24.04' }}"),
+                            env: Some([("RELEASE_TAG", "${{ inputs.version }}")]),
+                            action: Run(
+                                run: [
+                                    "tools/toolchain-dist/check-installer --qualify \"$RELEASE_TAG\" \"$RUNNER_TEMP/release\" \\",
+                                    "  \"$RUNNER_TEMP/candidate\"",
+                                ],
+                            ),
+                        ),
+                    ],
+                ),
+            ),
+        ),
+    ],
+)
