@@ -1,0 +1,122 @@
+// Linux SO_TIMESTAMPING. Darwin sockets and ordinary sockets carry no
+// timestamp flags. Use the existing fd policy, never enable options here.
+@private_kernel
+fn shared_stamp_flags(fd: u64) -> u64 noalloc {
+    let tmp = rt.stack_alloc(16, 8)
+    rt.store64(tmp, 4)
+    if !apple() && c.hirsel_core_host_getsockopt(fd, 1, 37, tmp + 8, tmp) == 0 {
+        rt.load32(tmp + 8)
+    } else { 0 }
+}
+
+@private_kernel
+fn stamp_time(p: u64) -> u64 noalloc {
+    rt.load64(p) * 1000000000 + rt.load64(p + 8)
+}
+
+// Find SCM_TIMESTAMPING and (for TX) the matching sock_extended_err.
+// Control messages are padded to a native word on both Linux targets.
+@private_kernel
+fn stamp_message(msg: u64, tx: bool, out: u64) -> bool noalloc {
+    let mut p = rt.load64(msg + 32)
+    let end = p + rt.load64(msg + 40)
+    let mut times = 0
+    let mut err = 0
+    while p + 16 <= end {
+        let n = rt.load64(p)
+        if n < 16 || n > end - p { p = end } else {
+            let level = rt.load32(p + 8)
+            let kind = rt.load32(p + 12)
+            if level == 1 && (kind == 37 || kind == 65) && n >= 64 { times = p + 16 }
+            if ((level == 0 && kind == 11) || (level == 41 && kind == 25))
+                && n >= 32 && rt.load8(p + 20) == 4 { err = p + 16 }
+            p = p + ((n + 7) & 0xfffffffffffffff8)
+        }
+    }
+    if times == 0 || (tx && err == 0) { false } else {
+        let hw = stamp_time(times + 32)
+        let ns = if hw != 0 { hw } else { stamp_time(times) }
+        let domain = if hw != 0 { 1 } else { 0 }
+        if tx {
+            let stage = rt.load32(err + 8)
+            let tag = if stage == 1 { 0 } else if stage == 2 { 3 } else { 1 + domain }
+            rt.store64(out, rt.load32(err + 12) | (tag << 32) | (domain << 40))
+        } else { rt.store64(out, 1 | (domain << 8)) }
+        rt.store64(out + 8, ns)
+        ns != 0
+    }
+}
+
+@private_kernel
+fn stamp_recv(fd: u64, dst: u64, n: u64, tx: bool, out: u64) -> u64 noalloc {
+    let msg = rt.stack_alloc(336, 8)
+    datagram_header(msg, 0, 0, dst, n)
+    rt.store64(msg + 32, msg + 80)
+    rt.store64(msg + 40, 256)
+    let rc = c.hirsel_core_host_recvmsg(fd, msg, if tx { 0x2040 } else { 64 })
+    if rt.sys_errno(rc) != 0 || (!tx && rc == 0) { rc }
+    else if stamp_message(msg, tx, out) { if tx { 1 } else { rc } }
+    else if tx { 0 } else {
+        rt.store64(out, 0x20001)
+        rt.store64(out + 8, 0)
+        rc
+    }
+}
+
+@private_kernel
+fn drain_stamps(ctx: u64, p: u64, at: u64) noalloc {
+    let s = rt.borrow_mut(ReceiveSet, p)
+    let m = rt.borrow(Member, at)
+    let tmp = rt.stack_alloc(24, 8)
+    let mut i = 0
+    while i < 64 {
+        let n = stamp_recv(m.fd, tmp + 16, 1, true, tmp)
+        if rt.sys_errno(n) != 0 { i = 64 }
+        else if n == 1 {
+            if s.count == 256 { s.dropped = s.dropped + 1 } else {
+                let item = shared_storage(ctx, 32)
+                rt.store64(item + 8, m.key)
+                rt.copy(item + 16, tmp, 16)
+                if s.last == 0 { s.stamps = item } else { rt.store64(s.last, item) }
+                s.last = item
+                s.count = s.count + 1
+            }
+        }
+        i = i + 1
+    }
+}
+
+@private_kernel
+fn forget_stamps(p: u64, key: u64) noalloc {
+    let s = rt.borrow_mut(ReceiveSet, p)
+    let mut link = p + rt.offset_of(ReceiveSet, stamps)
+    s.last = 0
+    while rt.load64(link) != 0 {
+        let item = rt.load64(link)
+        if rt.load64(item + 8) == key {
+            rt.store64(link, rt.load64(item))
+            c_void.hirsel_core_free(item, 0)
+            s.count = s.count - 1
+        } else {
+            s.last = item
+            link = item
+        }
+    }
+}
+
+@private_kernel
+fn shared_stamp(ctx: u64, p: u64, mode: u64, args: u64) -> Outcome noalloc {
+    let s = rt.borrow_mut(ReceiveSet, p)
+    let observed = shared_refresh(ctx, p)
+    if mode == 17 { result(s.dropped, 0, 0) }
+    else if s.stamps == 0 { shared_empty(p) }
+    else {
+        let item = s.stamps
+        rt.copy(rt.load64(args), item + 8, 24)
+        s.stamps = rt.load64(item)
+        if s.stamps == 0 { s.last = 0 }
+        s.count = s.count - 1
+        c_void.hirsel_core_free(item, 0)
+        result(0, 0, 0)
+    }
+}

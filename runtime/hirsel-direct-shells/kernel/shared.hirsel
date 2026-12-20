@@ -1,0 +1,118 @@
+struct RoomWait { next: u64, channel: u64, unit: u64, room: u64, state: u64, watch: u64 }
+
+@private_kernel
+pub fn hirsel_core_shared_note(channel: u64, note: u64) -> bool noalloc {
+    let data = [note]
+    try_send(channel, rt.ptr(data)) == 0u8
+}
+
+// Only the owning unit can use or clean an inbox. A watch is weak so it
+// cannot keep the last client alive.
+@private_kernel
+fn unwatch(p: u64) noalloc {
+    let old = rt.load64(p + 96)
+    if old != 0 {
+        rt.store64(old + rt.offset_of(RoomWait, channel), 0)
+        rt.store64(p + 96, 0)
+    }
+}
+
+@private_kernel
+fn enqueue_room(p: u64, at: u64) noalloc {
+    let mut link = p + 104
+    while rt.load64(link) != 0 { link = rt.load64(link) }
+    rt.store64(link, at)
+    rt.store64(at + rt.offset_of(RoomWait, state), 1)
+}
+
+// The connection lock covers both admission and reservation consumption.
+// A stack ticket names a waiting send. Only a delivered reservation (3)
+// can be consumed by a different ticket in the same unit.
+@private_kernel
+fn send_order(ctx: u64, p: u64, ticket: u64, cost: u64) -> bool noalloc {
+    let at = rt.load64(p + 104)
+    if at == 0 { true } else {
+        let w = rt.borrow_mut(RoomWait, at)
+        let allowed = at == ticket || (w.state == 3 && w.unit == rt.load64(ctx + 520) && cost <= w.room)
+        if allowed {
+            rt.store64(p + 104, w.next)
+            w.state = 0
+            if at != ticket {
+                // A consumed reservation must no longer keep the last client alive.
+                w.channel = 0
+                release_channel(p)
+            }
+        }
+        allowed
+    }
+}
+
+@private_kernel
+pub fn hirsel_core_shared_local(ctx: u64, op: u64, arg: u64, room: u64) -> u64 noalloc {
+    if op == 21 || op == 22 {
+        let at = block(ctx, 0, bytes[RoomWait], 8, 0)
+        rt.zero(at, bytes[RoomWait])
+        let w = rt.borrow_mut(RoomWait, at)
+        w.channel = arg
+        w.unit = rt.load64(ctx + 520)
+        lock(arg + 64)
+        if op == 21 {
+            unwatch(arg)
+            w.watch = 1
+            rt.store64(arg + 96, at)
+            if hirsel_core_channel_depth(arg) != 0 { w.state = 1 }
+        } else {
+            hirsel_core_share(arg, true)
+            w.room = if room < rt.load64(arg + 88) { room } else { rt.load64(arg + 88) }
+            enqueue_room(arg, at)
+        }
+        unlock(arg + 64)
+        at
+    } else {
+        let w = rt.borrow_mut(RoomWait, arg)
+        let p = w.channel
+        let mut ready = if p == 0 { 2 } else { 0 }
+        if p != 0 {
+            lock(p + 64)
+            if op == 23 {
+                if w.watch != 0 { unwatch(p) } else { unlink_request(p + 104, arg) }
+            } else if w.watch != 0 {
+                if w.state == 1 || rt.atomic_load64(p, Acquire) == 1 { ready = 1 }
+            } else {
+                if w.state == 1 && (rt.load64(p + 8) == 0 || (rt.load64(p + 104) == arg
+                    && hirsel_core_channel_depth(p) < rt.load64(p + 16) && w.room <= rt.load64(p + 80))) {
+                    w.state = 2
+                }
+                if w.state == 2 {
+                    ready = 1
+                    if op == 20 { w.state = 3 }
+                }
+            }
+            unlock(p + 64)
+        }
+        if op == 23 {
+            if p != 0 && w.watch == 0 { release_channel(p) }
+            discard(arg)
+        }
+        ready
+    }
+}
+
+// Like serve_request, but the member owns the row across scheduler turns.
+// A held, withdrawn call keeps only its immutable words until the server
+// consumes it. The caller releases all payload and staging storage.
+@private_kernel
+pub fn hirsel_core_shared_request(ctx: u64, port: u64, at: u64, withdraw: bool) -> bool noalloc {
+    let row = rt.borrow_mut(RequestRow, at)
+    if !withdraw {
+        append_request(port, at)
+        progress(ctx)
+        false
+    } else if row.id == 0 {
+        unlink_request(port + rt.offset_of(Cell, pending), at)
+        false
+    } else {
+        rt.zero(at + 88, bytes[RequestRow] - 88)
+        true
+    }
+}

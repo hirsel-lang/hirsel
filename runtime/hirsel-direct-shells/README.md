@@ -83,3 +83,59 @@ The compiler emits one Mach-O branch and relocation per slot. Each archive
 contains those veneers and the four bare Hirsel objects. The cross-link
 checks the complete export list, resolves the scoped HKDF program and
 checks both images for libSystem-only imports. Execution requires macOS.
+
+## SharedReceive on Direct
+
+Call `hirsel_core_host_io(ctx, 221, handle, operand, mode, site)`. Mode 0
+takes a borrowed `Sender[u64]` channel as the handle. All other modes take
+the returned set id. The standalone marker `hirsel_core_host_shared_receive`
+has the same result as mode 0 and takes `(ctx, channel, note, site)`.
+The existing shell table needs only `host_io`.
+
+The operand points to the listed consecutive native u64 words, or is null
+for an empty row. A star means one pointer word. Buffers and lists use
+`{data, len, capacity}`, counted in elements. Success has zero status,
+kind and error. The last two columns give the other `Outcome` fields.
+
+| Mode | Operation | Operand words | value | written |
+|---:|---|---|---|---|
+| 0 | shared_receive | note | set | 0 |
+| 1 | shared_add | half, key | 0 | 0 |
+| 2 | shared_add_credit | half, key, credit | 0 | 0 |
+| 3 | shared_credit | key, credit | 0 | 0 |
+| 4 | shared_remove | key | 0 | 0 |
+| 5 | shared_detach_reader | key, residual* | half | 0 |
+| 6 | shared_take | buf* | key | bytes |
+| 7 | shared_hints | keys* | keys appended | more (0 or 1) |
+| 8 | shared_take_selected | key, buf* | key | bytes |
+| 9 | shared_take_stamped | buf*, rx* | key | bytes |
+| 10 | shared_add_writer | half, key | 0 | 0 |
+| 11 | shared_remove_writer | key | 0 | 0 |
+| 12 | shared_abort_writer | key | 0 | 0 |
+| 13 | shared_detach_writer | key | half | 0 |
+| 14 | shared_send | key, prefix*, tail* | bytes | 0 |
+| 15 | shared_send_stamped | key, prefix*, tail* | bytes | u32 sequence |
+| 16 | shared_tx_stamp | tx* | 0 | 0 |
+| 17 | shared_tx_stamps_dropped | | count | 0 |
+| 18 | shared_info | key, info* | 0 | 0 |
+| 19 | shared_commit | key, prefix*, tail* | 0 | 0 |
+| 20 | shared_writable | | key | committed bytes |
+| 21 | shared_watch | inbox, key | 0 | 0 |
+| 22 | shared_reserve | client, room, key | 0 | 0 |
+| 23 | shared_forget | key | 0 | 0 |
+| 24 | drop | | 0 | 0 |
+
+Use mode 24 or `hirsel_core_socket_drop(ctx, set)` once. The set owns its
+own sender and consumes every added half, including on refusal. Only modes
+5 and 13 return ownership. Modes 6, 8 and 9 append bytes. Mode 7 appends
+u64 keys. The output pointers for rx, tx and info address the 2, 3 and 13
+u64 words of `RxStampAbi`, `TxStampAbi` and `TcpInfoAbi` respectively.
+An absent RX stamp is two zero words. The standard Net error word uses 6
+for TimedOut, 14 for NoSpace, 5 for Reset and `8 | (code << 32)` for Other.
+Drain reads and writable wakes through TimedOut before parking for a note.
+
+Direct uses nonblocking live TCP and Unix sockets and asynchronous served
+Net calls. Mode 19 returns Other(EINVAL) on plain and provided streams.
+The current Direct socket registry has no native TLS ciphertext slot.
+Linux timestamps require socket options set before lending. Direct uses
+the defaults of 256 queued completions and 64 drained per socket per turn.

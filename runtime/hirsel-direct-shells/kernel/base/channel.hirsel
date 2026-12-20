@@ -20,16 +20,16 @@ fn product_overflows(a: u64, b: u64, base: u64) -> bool noalloc {
 }
 
 @private_kernel
-fn channel(ctx: u64, capacity: u64, size: u64, logical: u64, clean: u64, room: u64, site: u64) -> Channel noalloc {
+fn channel(ctx: u64, capacity: u64, size: u64, logical: u64, clean: u64, room: u64, header: u64, site: u64) -> Channel noalloc {
     if capacity == 0 {
         hirsel_core_raise_builtin(ctx, 1u8, site)
         Channel(sender: 0, receiver: 0, available: 0, status: 1u8)
     } else {
-        let overflow = product_overflows(capacity, logical, 64 + room) || product_overflows(capacity, size, 96)
-        let r = hirsel_core_alloc(ctx, 0, 96 + capacity * size, 16, 64 + room + capacity * logical, overflow, 0u8)
+        let overflow = product_overflows(capacity, logical, 64 + room) || product_overflows(capacity, size, header)
+        let r = hirsel_core_alloc(ctx, 0, header + capacity * size, 16, 64 + room + capacity * logical, overflow, 0u8)
         let p = r.ptr
         if p != 0 {
-            rt.zero(p, 96)
+            rt.zero(p, header)
             rt.store64(p, 2)
             rt.store64(p + 8, 1)
             rt.store64(p + 16, capacity)
@@ -42,7 +42,7 @@ fn channel(ctx: u64, capacity: u64, size: u64, logical: u64, clean: u64, room: u
 
 @private_kernel
 pub fn hirsel_core_channel_new(ctx: u64, capacity: u64, item: ValueLayout, site: u64) -> Channel noalloc {
-    let r = channel(ctx, capacity, item.size, item.logical, item.clean, 0, site)
+    let r = channel(ctx, capacity, item.size, item.logical, item.clean, 0, 96, site)
     let obs = rt.load64(ctx + 560)
     // Plain channels have no connection budget. Bind the counter to
     // this allocation so handle reuse cannot inherit an earlier match.
@@ -78,7 +78,7 @@ pub fn hirsel_core_sender_drop(p: u64) noalloc { release_channel(p) }
 fn ring_step(p: u64, offset: u64) -> u64 noalloc {
     let i = rt.load64(p + offset)
     rt.store64(p + offset, if i + 1 == rt.load64(p + 16) { 0 } else { i + 1 })
-    p + 96 + rt.load64(p + 24) * i
+    p + (if rt.load64(p + 72) == 0 { 96 } else { 112 }) + rt.load64(p + 24) * i
 }
 
 @private_kernel
@@ -125,6 +125,7 @@ pub fn hirsel_core_try_receive(p: u64, dest: u64) -> u8 noalloc {
 pub fn hirsel_core_receiver_drop(ctx: u64, p: u64) -> u8 noalloc {
     lock(p + 64)
     rt.store64(p + 8, 0)
+    if rt.load64(p + 72) != 0 { unwatch(p) }
     unlock(p + 64)
     while hirsel_core_channel_depth(p) > 0 {
         let data = ring_step(p, 56)
@@ -201,7 +202,7 @@ pub fn hirsel_core_conn_new(ctx: u64, cap: u64, room: u64, cross: u64, logical: 
     if cap > 0x3fffff || room > 0xffffffffff || product_overflows(cap, logical, 64 + room) {
         Channel(sender: 0, receiver: 0, available: 0, status: 0u8)
     } else {
-        let r = channel(ctx, cap, rt.load64(cross) + 8, logical, 0, room, site)
+        let r = channel(ctx, cap, rt.load64(cross) + 8, logical, 0, room, 112, site)
         if r.sender != 0 {
             rt.store64(r.sender + 72, rows_for(ctx, cross))
             rt.store64(r.sender + 80, room)
@@ -224,6 +225,8 @@ pub fn hirsel_core_inbox_drop(ctx: u64, p: u64) -> u8 noalloc { hirsel_core_rece
 pub fn hirsel_core_conn_send(ctx: u64, p: u64, data: u64, site: u64, wait: bool) -> Transfer noalloc {
     let rows = rt.load64(p + 72)
     let cost = content_charge(rows, data)
+    let ticket = rt.stack_alloc(bytes[RoomWait], 8)
+    rt.zero(ticket, bytes[RoomWait])
     let mut status = 0u8
     let mut kind = 2u8
     let mut waiting = true
@@ -234,20 +237,29 @@ pub fn hirsel_core_conn_send(ctx: u64, p: u64, data: u64, site: u64, wait: bool)
             let n = hirsel_core_channel_depth(p)
             if rt.load64(p + 8) == 0 { kind = 1u8 }
             else if cost > rt.load64(p + 88) { status = 1u8 }
-            else if n < rt.load64(p + 16) && cost <= rt.load64(p + 80) {
+            else if n < rt.load64(p + 16) && cost <= rt.load64(p + 80) && send_order(ctx, p, ticket, cost) {
                 let item = ring_step(p, 48)
                 rt.store64(item, cost)
                 pack_item(ctx, rows, data, item + 8, rt.load64(p + 24) - 8)
                 rt.store64(p + 80, rt.load64(p + 80) - cost)
                 rt.atomic_store64(p + 40, n + 1, Release)
-    progress(rt.tls_get())
+                progress(ctx)
+                let watch = rt.load64(p + 96)
+                if watch != 0 { rt.store64(watch + rt.offset_of(RoomWait, state), 1) }
                 kind = 0u8
+            } else if wait && rt.load64(ticket + rt.offset_of(RoomWait, state)) == 0 {
+                enqueue_room(p, ticket)
             }
             unlock(p + 64)
             if status != 0u8 { hirsel_core_raise_builtin(ctx, 1u8, site) }
         }
         waiting = wait && kind == 2u8 && status == 0u8
         if waiting { turn(ctx) }
+    }
+    if rt.load64(ticket + rt.offset_of(RoomWait, state)) != 0 {
+        lock(p + 64)
+        unlink_request(p + 104, ticket)
+        unlock(p + 64)
     }
     Transfer(kind: if status == 0u8 { kind } else { 0u8 }, status: status)
 }
@@ -271,7 +283,7 @@ fn receive_item(ctx: u64, p: u64, data: u64, site: u64, wait: bool, timed: bool,
             lock(p + 64)
             let n = hirsel_core_channel_depth(p)
             if n != 0 {
-                let cost = rt.load64(p + 96 + rt.load64(p + 56) * rt.load64(p + 24))
+                let cost = rt.load64(p + 112 + rt.load64(p + 56) * rt.load64(p + 24))
                 let admission = if cost == 0 { Allocation(ptr: rt.load64(ctx), requested: 0, available: 0) } else { debit(rt.load64(ctx), cost, false) }
                 if admission.ptr == 0 {
                     r = Pair(first: 2 | (cost << 16), second: admission.available)

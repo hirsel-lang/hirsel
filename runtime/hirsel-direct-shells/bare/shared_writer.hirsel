@@ -1,0 +1,86 @@
+@private_kernel
+fn shared_tcp(ctx: u64, at: u64) -> bool noalloc {
+    let m = rt.borrow(Member, at)
+    if m.port != 0 {
+        let cfg = config_of(ctx)
+        acquire(cfg)
+        let plain = tls_writer(cfg, m.half - m.kind) == 0
+        release(cfg)
+        plain
+    } else {
+        let addr = rt.stack_alloc(40, 8)
+        rt.store64(addr + 32, 32)
+        c.hirsel_core_host_getsockname(m.fd, addr, addr + 32) == 0
+            && (if apple() { rt.load8(addr + 1) } else { rt.load16(addr) }) != 1
+    }
+}
+
+@private_kernel
+fn shared_residual(ctx: u64, at: u64, buf: u64, site: u64) -> bool noalloc {
+    let m = rt.borrow(Member, at)
+    let used = rt.load64(buf + 8)
+    let cap = rt.load64(buf + 16)
+    let n = used + m.left
+    let mut ok = true
+    if n > cap {
+        let charge = (n + 7) & 0xfffffffffffffff8
+        let r = c.hirsel_core_grow_small_bytes(ctx, buf, n, charge, used, (cap + 7) & 0xfffffffffffffff8)
+        if r.first == 0 {
+            c_void.hirsel_core_raise_capacity(ctx, site, charge, r.second)
+            ok = false
+        }
+    }
+    if ok {
+        rt.copy(rt.load64(buf) + used, m.data + m.start, m.left)
+        rt.store64(buf + 8, n)
+    }
+    ok
+}
+
+@private_kernel
+fn shared_remove(ctx: u64, p: u64, slot: u64, mode: u64, args: u64, site: u64) -> Outcome noalloc {
+    let at = rt.load64(slot)
+    let m = rt.borrow(Member, at)
+    let detach = mode == 5 || mode == 13
+    if (detach || mode == 12) && (!shared_tcp(ctx, at) || (mode == 12 && m.port != 0)) { unsupported_member() }
+    else if mode == 13 && m.committed != 0 { result(0, 6, 0) }
+    else if mode == 5 && m.left != 0 && !shared_residual(ctx, at, rt.load64(args + 8), site) { cancelled() }
+    else {
+        let error = if mode == 5 && m.ended != 0 && m.error == 0 { 5 }
+            else if mode == 4 || detach { m.error } else { 0 }
+        let keep = detach && error == 0
+        let half = if keep { m.half } else { 0 }
+        shared_release_member(ctx, p, slot, keep)
+        result(half, error, 0)
+    }
+}
+
+@private_kernel
+fn shared_write(ctx: u64, at: u64, mode: u64, prefix: u64, tail: u64) -> Outcome noalloc {
+    let m = rt.borrow_mut(Member, at)
+    if mode == 15 && !shared_tcp(ctx, at) { unsupported_member() }
+    else if mode == 19 || (mode == 15 && (m.flags & 0x303) == 0) { net_error(22) }
+    else if m.error != 0 { result(0, m.error, 0) }
+    else if m.port != 0 { shared_served_send(ctx, at, prefix, tail) }
+    else if rt.load64(prefix + 8) == 0 && rt.load64(tail + 8) == 0 { result(0, 0, 0) }
+    else {
+        let msg = rt.stack_alloc(112, 8)
+        datagram_header(msg, 0, 0, rt.load64(prefix), rt.load64(prefix + 8))
+        rt.store32(msg + 24, 2)
+        rt.store64(msg + 72, rt.load64(tail))
+        rt.store64(msg + 80, rt.load64(tail + 8))
+        let n = c.hirsel_core_host_sendmsg(m.fd, msg, if apple() { 0x80080 } else { 64 })
+        if shared_again(n) {
+            m.blocked = 1
+            if m.ready == 0 && shared_ready(m.fd, 4) { m.ready = c.hirsel_core_dest_id() }
+            result(0, 6, 0)
+        } else if rt.sys_errno(n) != 0 {
+            let failure = net_error(rt.sys_errno(n))
+            m.error = failure.error
+            failure
+        } else {
+            m.stamp = (m.stamp + n) & 0xffffffff
+            result(n, 0, if mode == 15 { (m.stamp - 1) & 0xffffffff } else { 0 })
+        }
+    }
+}
