@@ -1956,7 +1956,7 @@ location without source text or paths. An install refusal reports its typed reas
 | an option dev does not take | `unsupported dev option` |
 
 **Laws** (the dev/add design's slices S1-S5; cases in the package-directory harness of
-`crates/hirsel-driver-tests/tests/native_laws/test_run_native.rs`<!-- doc-ref: historical --> unless named):
+`archive/rust-reference:crates/hirsel-driver-tests/tests/native_laws/test_run_native.rs`<!-- doc-ref: historical --> unless named):
 
 - data written in one session is read in the next (the store is not recreated);
 - changed code installs and unchanged code reopens, by the typed replies (`PlaceInstalled(v)`

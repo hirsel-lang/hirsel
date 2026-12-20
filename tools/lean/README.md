@@ -16,7 +16,7 @@ function and the functions of its file it calls, up to the prelude bindings. It 
 excluded operations, types with no Lean type, and calls with no Lean binding. Extraction's
 report lists them the same way. A probe with no refusals extracts.
 
-Pass the built `hirsel` and runtime archive (`//:desktop-runtime-archives[x86_64]`) to the opt-in suite.
+Pass a built `hirsel` and its x86-64 runtime archive to the opt-in suite.
 
 ```sh
 python3 -I -B tools/lean/check.py --hirsel PATH --runtime PATH
@@ -24,7 +24,7 @@ python3 -I -B tools/lean/check.py --hirsel PATH --runtime PATH
 
 The suite uses the Lean and Lake version in `lean-toolchain`, the same as `proofs/core-ir`, and
 `lakefile.toml` turns every warning into an error. `Statements.lean` restates the full type of each
-headline theorem below and proves it by the theorem, so a weakened or removed theorem fails the build. `.github/workflows/lean-extract.yml` runs it on the built `hirsel` and runtime archive: in Linux CI when an extracted source, the extractor or these proofs change since TESTED, and in Linux full every night regardless. It generates the Lean
+headline theorem below and proves it by the theorem, so a weakened or removed theorem fails the build. No workflow runs the suite. It generates the Lean
 definitions in scratch space under `~/.cache/hirsel/lean` by default. Use `--scratch`
 to choose another directory outside the checkout. The suite requires Lean, Lake,
 and native build output for all three comparisons.

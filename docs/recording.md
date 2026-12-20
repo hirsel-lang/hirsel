@@ -1624,7 +1624,7 @@ recording size both offline and live without breaking replay or offline consiste
 
 The reader admits the current format under the [replay admission rules](#replay).
 
-The layouts below use the encodings in `crates/hirsel-tape-format`: `u8`, `u16`,
+The layouts below use the encodings in `runtime/hirsel-core-rt/format.hirsel`: `u8`, `u16`,
 `u32` and `u64` are little-endian fixed-width integers; `varint` is canonical unsigned LEB128
 (at most 10 bytes, no overlong final `0x00`, a 10th byte of at most 1); `bytes` is a `varint`
 length followed by that many bytes. A field that breaks its layout, a tag outside its table,
@@ -2120,7 +2120,7 @@ the unit ledger trace for take order were retired with the Rust runtime.
 
 ## Format
 
-A recording file is a **tape** owned by `crates/hirsel-tape-format`. The current tape layout
+A recording file is a **tape** owned by the `format36` module of `runtime/hirsel-core-rt`. The current tape layout
 includes per-stream blocks, terminal flags on stream grants, SCRAM frames
 ([SCRAM-SHA-256](spec/tls.md#tls-6-scram-sha-256)), canonical `Secret` grant policies
 ([secrets](spec/tls.md#tls-5-secrets)), `SEND_SECRET` designation lists, `Cred` grant and

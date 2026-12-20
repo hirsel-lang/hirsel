@@ -18,7 +18,7 @@ To run just the editor suite, write the ignored `lsp-kit.hcfg` here. Pin the
 candidate kit's `hirsel` by SHA-256. Use the scratch package directory as
 `work` (an empty directory also works for the open buffers alone).
 
-```
+```hcfg
 exec_v1.Policy(profiles: [("hirsel", Profile(
     image: "/abs/kit/hirsel",
     sha256: "<sha256 of that file>",

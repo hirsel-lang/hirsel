@@ -15,7 +15,7 @@ Runners can supply `HIRSEL` (the executable), `RT_BUILD` and `LIBSYSTEM_TBD`
 as absolute paths instead. Without them, [build.sh](build.sh) stages
 the CLI with `tools/compiler-cycle native` (Linux x86-64 only) and builds
 `rt-build` from `compiler/hirsel-runtime-build`, so a standard Linux x86-64
-runner needs no installed toolchain and no Buck2 or Cargo. The build installs
+runner needs no installed toolchain. The build installs
 a read-only executable copy of the runtime builder beside the target
 directories for the Exec policy.
 

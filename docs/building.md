@@ -54,7 +54,7 @@ Add [`hirsel.ai/cli`](https://github.com/hirsel-lang/cli),
 [`hirsel.ai/certs`](https://github.com/hirsel-lang/certs), and
 [`hirsel.ai/mcp`](https://github.com/hirsel-lang/mcp) as package dependencies.
 
-See section 2 of [Packages](spec/packages.md). `buck2 build //:hirsel-toolchain` packs
+See section 2 of [Packages](spec/packages.md). The toolchain build packs
 each one from its directory under `core/programs/`, binding its dependencies by major.
 
 `hirsel version` shows the local installation and `hirsel version --json`

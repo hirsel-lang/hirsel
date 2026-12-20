@@ -14,8 +14,7 @@ https://github.com/hirsel-lang/hirsel/releases/tag/toolchain-llvm-23.1.5.
   X86, AArch64 and WebAssembly targets, and clang and ld.lld versions. Link and execute `fixtures/version.c` with the
   pinned tools.
 
-- `fixtures/`: `version.c` for `check`; `smoke.ll`, `smoke_harness.c` and `smoke.expected`,
-  the FFI smoke that `crates/hirsel-llvm/tests/it/native.rs` compiles, links and runs.
+- `fixtures/`: `version.c` for `check`.
 
 - `build-static-lld DIR`, `lld-ports.patch`: build the toolchain image's
   `bin/ld.lld` (the lock's `static_lld` record). See below.
@@ -35,8 +34,8 @@ installed libLLVM dylib also contributes to the Compute toolchain identity.
 To stage the Compute inputs in a prefix that already contains the native
 linker, run `tools/native-toolchain/build-compute-kit LLVM_PREFIX PREFIX WORK`,
 where LLVM_PREFIX holds the pinned clang that builds the runtime. The kit is the
-same on every host. Buck2 builds the runtime from the locked LLVM
-source and checks the installed kit with `test-wasm32-compute-dx`.
+same on every host. It builds and audits the runtime from the locked LLVM
+source.
 
 ## Static ld.lld
 
@@ -54,9 +53,8 @@ identity hashes it by content like every other recipe file.
 To rebuild it, run `build-static-lld DIR` in the manylinux_2_28 x86-64 image
 with its GCC Toolset and glibc-static installed. Upload `DIR/ld.lld` to the
 `asset_pool` release under the printed asset name, then replace the
-`static_lld` record in `llvm-23.lock`. `tools/buck2/bootstrap_llvm.py` fetches that
-asset, verifies its SHA-256 and size, and places it as `bin/ld.lld`. Nothing rebuilds
-it per land.
+`static_lld` record in `llvm-23.lock`. Its consumers verify that asset's SHA-256 and
+size before placing it as `bin/ld.lld`. Nothing rebuilds it per land.
 
 On AArch64 run the producer in the native manylinux_2_28 container. It uses the
 compiler and static PIE startup files from the same Arm GNU archive, pinned in
@@ -180,12 +178,10 @@ installer can copy `bin/ld.lld` and `lib/libLLVM.23.1.dylib` from this prefix
 into an installation unchanged. The build is a plain Release (no profile, LTO
 or BOLT) whose minos is the link kit's `DARWIN_FLOOR`; it checks each Mach-O's
 loaded libraries (libSystem, libc++ and libz only), search paths, minos and ad
-hoc signature, and that no build path is left in ld.lld or the dylib. On a Mac,
-`tools/buck2/bootstrap_llvm.py` materializes this archive as the tree that
-`.cargo/config.toml` names as `LLVM_SYS_231_PREFIX`. The same bootstrap
-adds clang, its resource directory and `ld64.lld` from the upstream LLVM
-macOS arm64 release pinned as `darwin_clang`. C-driver links use the macOS
-SDK for system headers and libraries.
+hoc signature, and that no build path is left in ld.lld or the dylib. A Mac build
+pairs this archive with clang, its resource directory and `ld64.lld` from the
+upstream LLVM macOS arm64 release pinned as `darwin_clang`. C-driver links use
+the macOS SDK for system headers and libraries.
 
 ## Publishing LLVM build inputs
 
@@ -194,18 +190,12 @@ Create each `toolchain-llvm-*` release from its existing tag with
 pinned assets to that release. The tag keeps its direct download URLs, while
 GitHub excludes the release from its latest-release endpoint.
 
-## Pool execution inputs
+## Additional native inputs
 
-`BUCK` downloads the locked LLVM bootstrap archive and static linker,
-Arm GNU 14.3.Rel1 (including its Linux sysroot), Debian's static AArch64 qemu
-Ubuntu's Valgrind 3.22.0 with a matching libc 2.39 loader and debug symbols,
-and Ubuntu noble's git 2.43, which links the pool image's libc, zlib and pcre2;
-the test launcher puts it first on PATH with its exec path and templates.
-`native.lock.json` pins the additional archives by SHA-256 and byte size.
-`python3 tools/buck2/sync.py` generates `pins.bzl` from these locks.
-The pool unpacks the archives and resolves symlinks before Buck2 hashes the
-output directories. Execution uses read-only action inputs inside the pool's
-networkless sandbox, with its private `/tmp`.
+`native.lock.json` pins Arm GNU 14.3.Rel1 (including its Linux sysroot), Debian's
+static AArch64 qemu, Ubuntu's Valgrind 3.22.0 with a matching libc 2.39 loader and
+debug symbols, Ubuntu noble's git 2.43 and the link kit inputs, each by SHA-256 and
+byte size.
 
 The release named by `asset_pool` in `llvm-23.lock` retains the Debian and Ubuntu
 packages used by qemu, Valgrind and the link kit. When updating a distro pin,

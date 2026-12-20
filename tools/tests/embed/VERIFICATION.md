@@ -107,7 +107,7 @@ so the OS sandbox cannot be what refuses:
      `outside/`'s file.
 
    On the kernel path, `ENOTCAPABLE` maps to `EXDEV` and then to `Denied`
-   (`crates/hirsel-rt-host/src/host/darwin/path.rs`).
+   (`runtime/hirsel-rt-host-darwin/native/descriptors.hirsel`).
 5. `outside/`'s file is unchanged afterwards.
 
 The three public-boundary `Denied` assertions of the macOS law (a literal `..` parent
