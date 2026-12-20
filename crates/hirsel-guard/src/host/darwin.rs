@@ -1,7 +1,6 @@
 //! Darwin ignores `RLIMIT_DATA`, so the limit lives in a single `mimalloc` arena.
 //! Also patches `mimalloc`'s v10 zone `reinit_lock` before the first allocation,
 //! otherwise libmalloc segfaults in forked children before `exec`.
-use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 #[cfg(test)]
@@ -113,12 +112,6 @@ pub(crate) fn set_limit(requested: u64) {
 pub(crate) fn limit() -> Option<u64> {
     Some(LIMIT.load(Ordering::Acquire)).filter(|&limit| limit != 0)
 }
-
-pub(crate) fn lift_for_sanitizer(_command: &mut Command) {}
-
-pub(crate) const CHILD_LIMIT: bool = false;
-
-pub(crate) fn limit_toolchain(_command: &mut Command, _limit: Option<u64>) {}
 
 pub(crate) fn data_used() -> Option<u64> {
     None

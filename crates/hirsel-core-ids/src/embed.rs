@@ -91,7 +91,7 @@ hirsel_bytes hirsel_embed_v4_manifest(void);
 "#;
 
 /// Strips top-level `launch` and entry `revision`, keeping `version`, `tables`, and `entries` as compact sorted JSON with trailing `\n`.
-pub fn binding_projection(manifest_json: &[u8]) -> Result<Vec<u8>, String> {
+fn binding_projection(manifest_json: &[u8]) -> Result<Vec<u8>, String> {
     let text =
         std::str::from_utf8(manifest_json).map_err(|_| "manifest is not UTF-8".to_owned())?;
     let mut root = parse_json(text)?;

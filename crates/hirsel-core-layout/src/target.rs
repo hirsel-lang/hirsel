@@ -7,11 +7,8 @@ pub struct AppleRecord {
     pub macho_minos: u32,
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash, serde::Serialize)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub enum OutputKind {
-    #[default]
-    Executable,
-    StaticLibrary,
     Module,
 }
 
@@ -114,18 +111,11 @@ impl Target {
             .find(|target| target.triple() == triple)
     }
 
-    pub fn admits(self, output: OutputKind) -> Result<(), &'static str> {
-        match (self, output) {
-            (_, OutputKind::StaticLibrary)
-            | (
-                Self::X86_64Linux | Self::Aarch64Linux | Self::Aarch64Darwin,
-                OutputKind::Executable | OutputKind::Module,
-            ) => Ok(()),
-            (Self::Aarch64Ios | Self::Aarch64IosSim, OutputKind::Module) => {
+    pub fn admits(self, OutputKind::Module: OutputKind) -> Result<(), &'static str> {
+        match self {
+            Self::X86_64Linux | Self::Aarch64Linux | Self::Aarch64Darwin => Ok(()),
+            Self::Aarch64Ios | Self::Aarch64IosSim => {
                 Err("iOS requires prelinked images (docs/spec/packing.md PACK-5)")
-            }
-            (Self::Aarch64Ios | Self::Aarch64IosSim, OutputKind::Executable) => {
-                Err("iOS executables require an Xcode-signed app bundle (docs/spec/embed.md)")
             }
         }
     }
@@ -170,13 +160,6 @@ impl Target {
         match self.os() {
             Os::Linux => ObjectFormat::Elf,
             Os::Macos | Os::Ios => ObjectFormat::MachO,
-        }
-    }
-
-    pub const fn symbol_prefix(self) -> &'static str {
-        match self.object_format() {
-            ObjectFormat::Elf => "",
-            ObjectFormat::MachO => "_",
         }
     }
 

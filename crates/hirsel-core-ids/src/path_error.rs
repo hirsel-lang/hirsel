@@ -4,7 +4,7 @@ use std::{
 };
 
 #[derive(Debug)]
-pub struct PathError {
+struct PathError {
     path: PathBuf,
     source: io::Error,
 }

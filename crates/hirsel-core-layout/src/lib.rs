@@ -60,7 +60,6 @@ pub use shape::{
 mod tests;
 
 pub const FRAME_LIST_BYTES: u64 = 128;
-pub const COMPUTE_WIRE_BYTES_DEFAULT: u32 = 1024 * 1024;
 pub const COMPUTE_WIRE_BYTES_MAX: u32 = 1024 * 1024 * 1024;
 pub const FRAME_LIST_LINK_BYTES: u64 = 24;
 

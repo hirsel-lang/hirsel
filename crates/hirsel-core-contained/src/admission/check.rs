@@ -235,28 +235,22 @@ pub fn admit_with<'a, B: Bindings>(
             super::boundaries::lower(bytes, private, exported.is_none().then_some(names.memory))
         })
         .transpose()?;
-    let Some(Reached {
+    if let Some(Reached {
         exports: reached,
         loans,
     }) = reached(state)?
-    else {
-        return Ok(CheckedModule {
-            private,
-            lowered,
-            bytes,
-            imports,
-        });
-    };
-    for entry in &reached {
-        check_type(&entry.symbol, &entry.params, &entry.results, &entry.site)?;
-    }
-    if loans && !boundaries.allocator.is_some_and(|a| a.place_inputs) {
-        if names.loans.is_empty() {
-            return Err(format!(
-                "{module} has loan parameters but no declared allocator"
-            ));
+    {
+        for entry in &reached {
+            check_type(&entry.symbol, &entry.params, &entry.results, &entry.site)?;
         }
-        check_type(names.loans, &[ValType::I32], &[ValType::I32], "FFI-12")?;
+        if loans && !boundaries.allocator.is_some_and(|a| a.place_inputs) {
+            if names.loans.is_empty() {
+                return Err(format!(
+                    "{module} has loan parameters but no declared allocator"
+                ));
+            }
+            check_type(names.loans, &[ValType::I32], &[ValType::I32], "FFI-12")?;
+        }
     }
     Ok(CheckedModule {
         private,

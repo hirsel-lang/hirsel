@@ -1,63 +1,9 @@
-//! Request output capture and non-blocking standard streams: waits out `EAGAIN`
-//! without changing shared descriptor flags, and exits quietly on `EPIPE` unless
-//! [`refuse_closed_streams`] is enabled for a long-lived resident.
-use std::cell::RefCell;
+//! Wait out EAGAIN without changing shared descriptor flags and exit quietly on EPIPE.
 use std::io::{self, Write};
 use std::os::fd::{AsFd, AsRawFd};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
-
-static REFUSE_CLOSED: AtomicBool = AtomicBool::new(false);
-
-pub fn refuse_closed_streams() {
-    REFUSE_CLOSED.store(true, Ordering::Relaxed);
-}
 
 const STDOUT_CLOSED: i32 = 0;
 const STDERR_CLOSED: i32 = 128 + libc::SIGPIPE;
-
-#[derive(Default)]
-pub struct Captured {
-    pub out: Vec<u8>,
-    pub err: Vec<u8>,
-}
-
-pub(crate) type Sink = Arc<Mutex<Captured>>;
-
-thread_local! {
-    static SINK: RefCell<Option<Sink>> = const { RefCell::new(None) };
-}
-
-pub fn capture<T>(run: impl FnOnce() -> T) -> (std::thread::Result<T>, Captured) {
-    let sink = Sink::default();
-    let ran = within(Some(Arc::clone(&sink)), || {
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(run))
-    });
-    let captured = Arc::into_inner(sink)
-        .expect("the capture's workers have ended")
-        .into_inner()
-        .unwrap_or_else(PoisonError::into_inner);
-    (ran, captured)
-}
-
-pub fn capturing() -> bool {
-    SINK.with_borrow(Option::is_some)
-}
-
-pub(crate) fn sink() -> Option<Sink> {
-    SINK.with_borrow(Clone::clone)
-}
-
-pub(crate) fn within<T>(sink: Option<Sink>, run: impl FnOnce() -> T) -> T {
-    struct Restore(Option<Sink>);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            SINK.set(self.0.take());
-        }
-    }
-    let _restore = Restore(SINK.replace(sink));
-    run()
-}
 
 pub struct Patient<W>(W, i32);
 
@@ -89,10 +35,7 @@ impl<W: Write + AsFd> Patient<W> {
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                     writable(self.0.as_fd())?
                 }
-                Err(error)
-                    if error.kind() == io::ErrorKind::BrokenPipe
-                        && !REFUSE_CLOSED.load(Ordering::Relaxed) =>
-                {
+                Err(error) if error.kind() == io::ErrorKind::BrokenPipe => {
                     // SAFETY: _exit ends the process without touching its state.
                     unsafe { libc::_exit(self.1) }
                 }
@@ -131,35 +74,17 @@ fn writable(fd: std::os::fd::BorrowedFd<'_>) -> io::Result<()> {
 }
 
 pub fn write(error: bool, text: std::fmt::Arguments<'_>) {
-    let Some(sink) = sink() else {
-        let written = if error {
-            stderr().lock().write_fmt(text)
-        } else {
-            stdout().lock().write_fmt(text)
-        };
-        if let Err(failure) = written {
-            let stream = if error { "stderr" } else { "stdout" };
-            panic!("failed printing to {stream}: {failure}");
-        }
-        return;
-    };
-    let mut captured = sink.lock().unwrap_or_else(PoisonError::into_inner);
-    let stream = if error {
-        &mut captured.err
+    let written = if error {
+        stderr().lock().write_fmt(text)
     } else {
-        &mut captured.out
+        stdout().lock().write_fmt(text)
     };
-    stream.write_fmt(text).expect("a Vec takes every write");
+    if let Err(failure) = written {
+        let stream = if error { "stderr" } else { "stdout" };
+        panic!("failed printing to {stream}: {failure}");
+    }
 }
 
-// Crates that import these with `#[macro_use(...)] extern crate hirsel_guard;` route
-// those prints through `write` in place of `std`'s macros.
-#[macro_export]
-macro_rules! eprint {
-    ($($arg:tt)*) => {
-        $crate::output::write(true, format_args!($($arg)*))
-    };
-}
 #[macro_export]
 macro_rules! eprintln {
     () => {

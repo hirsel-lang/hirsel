@@ -43,7 +43,7 @@ fn exhaustion_child() {
         return;
     }
     if std::env::var_os("HIRSEL_GUARD_TEST_OWNER").is_some() {
-        let owner = admission::Owner::new(admission::OwnerKind::SessionTypes);
+        let owner = admission::Owner::new(admission::OwnerKind::Ledger);
         let budget = admission::host_budget().0;
         let _held = budget.reserve(budget.free()).unwrap();
         let _scope = owner.enter();
@@ -90,7 +90,7 @@ fn process_owner_denial_refuses_before_allocation_and_publication() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!(output.status.code(), Some(EXIT_STATUS), "{stderr}");
     assert!(
-        stderr.contains("process query allowance exhausted; owner session type interner"),
+        stderr.contains("process query allowance exhausted; owner ledger backing"),
         "{stderr}"
     );
     assert!(
@@ -127,11 +127,7 @@ fn an_allocation_or_free_inside_a_section_ends_a_debug_build() {
             &[("HIRSEL_GUARD_TEST_SECTION", call)],
         );
         let stderr = String::from_utf8_lossy(&output.stderr);
-        assert_eq!(
-            output.status.code(),
-            Some(SECTION_STATUS),
-            "{call}: {stderr}"
-        );
+        assert_eq!(output.status.code(), Some(FAULT_STATUS), "{call}: {stderr}");
         assert!(
             stderr.contains("hirsel: 64 bytes allocated or freed inside a Free recorder section"),
             "{call}: {stderr}"
@@ -268,42 +264,6 @@ fn pool_stack_child() {
 }
 
 #[test]
-fn an_os_enomem_under_the_limit_ends_the_process_with_the_message() {
-    let output = child("tests::os_enomem_child", &[("HIRSEL_MEMORY_LIMIT", "64M")]);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert_eq!(output.status.code(), Some(EXIT_STATUS), "{stderr}");
-    assert!(
-        stderr.contains(
-            "hirsel: memory limit 64M reached (HIRSEL_MEMORY_LIMIT); host failed to allocate (ENOMEM)"
-        ),
-        "{stderr}"
-    );
-    assert!(
-        stderr.contains("while preparing workspace tests for ./packages/control"),
-        "{stderr}"
-    );
-    assert!(!String::from_utf8_lossy(&output.stdout).contains("enomem returned"));
-}
-
-#[test]
-fn os_enomem_child() {
-    if std::env::var_os(CHILD).is_none() {
-        return;
-    }
-    exit_on_os_exhausted(&std::io::Error::new(
-        std::io::ErrorKind::OutOfMemory,
-        "synthetic limit",
-    ));
-    let _context = process_memory_context(format_args!(
-        "preparing workspace tests for ./packages/control"
-    ));
-    std::thread::spawn(|| exit_on_os_exhausted(&std::io::Error::from_raw_os_error(libc::ENOMEM)))
-        .join()
-        .unwrap();
-    println!("enomem returned");
-}
-
-#[test]
 fn child_processes_inherit_the_limit_and_cannot_raise_it() {
     let output = child(
         "tests::inheritance_child",
@@ -321,7 +281,6 @@ fn child_processes_inherit_the_limit_and_cannot_raise_it() {
     }
     assert!(stdout.contains("shell soft 98304\n"), "{stdout}");
     assert!(stdout.contains("guarded soft 100663296\n"), "{stdout}");
-    assert!(stdout.contains("sanitized soft equals hard\n"), "{stdout}");
 }
 
 #[test]
@@ -341,13 +300,6 @@ fn inheritance_child() {
     print!("{}", String::from_utf8_lossy(&shell.stdout));
     let guarded = child("tests::soft_limit_child", &[("HIRSEL_MEMORY_LIMIT", "8G")]);
     print!("{}", String::from_utf8_lossy(&guarded.stdout));
-    let lifted = sanitized(Command::new("/bin/sh").args([
-        "-c",
-        "[ \"$(ulimit -S -d)\" = \"$(ulimit -H -d)\" ] && echo sanitized soft equals hard",
-    ]))
-    .output()
-    .unwrap();
-    print!("{}", String::from_utf8_lossy(&lifted.stdout));
 }
 
 #[test]
@@ -360,42 +312,30 @@ fn soft_limit_child() {
 }
 
 #[test]
-fn growing_workers_join_in_order_and_return_the_first_error() {
+fn workers_join_in_order_and_return_the_first_error() {
     use std::sync::Barrier;
     let pool = Pool {
         threads: 3,
         stack: JOB_STACK,
     };
     let together = Barrier::new(3);
-    let values = in_order_growing(
-        pool,
-        1,
-        (0..5).collect(),
-        |i| i < 2,
-        |i| {
-            if i >= 2 {
-                together.wait();
-            }
-            Ok::<_, std::io::Error>(i)
-        },
-    )
+    let values = in_order_on(pool, (0..5).collect(), |i| {
+        if i >= 2 {
+            together.wait();
+        }
+        Ok::<_, std::io::Error>(i)
+    })
     .unwrap();
     assert_eq!(values, [0, 1, 2, 3, 4]);
 
     let together = Barrier::new(2);
-    let error = in_order_growing(
-        pool,
-        1,
-        (0..3).collect(),
-        |i| i == 0,
-        |i| {
-            if i == 0 {
-                return Ok(());
-            }
-            together.wait();
-            Err(std::io::Error::other(i.to_string()))
-        },
-    )
+    let error = in_order_on(pool, (0..3).collect(), |i| {
+        if i == 0 {
+            return Ok(());
+        }
+        together.wait();
+        Err(std::io::Error::other(i.to_string()))
+    })
     .unwrap_err();
     assert_eq!(error.to_string(), "1");
 }

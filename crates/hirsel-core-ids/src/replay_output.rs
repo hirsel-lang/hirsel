@@ -16,14 +16,6 @@ impl Default for Limits {
 }
 
 impl Limits {
-    pub fn request(self) -> String {
-        if self == Self::default() {
-            "1".into()
-        } else {
-            format!("limits-v1:{}:{}", self.bytes, self.files)
-        }
-    }
-
     pub fn from_request(request: &str) -> Option<Self> {
         if request == "1" {
             return Some(Self::default());

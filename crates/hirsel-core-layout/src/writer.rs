@@ -115,7 +115,7 @@ pub enum Reservation {
     Bounds,
 }
 
-pub fn reserved_end(used: u64, capacity: u64, count: u64) -> Option<u64> {
+fn reserved_end(used: u64, capacity: u64, count: u64) -> Option<u64> {
     used.checked_add(count).filter(|end| *end <= capacity)
 }
 

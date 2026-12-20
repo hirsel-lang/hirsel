@@ -1,5 +1,3 @@
-use std::process::Command;
-
 #[cfg(test)]
 pub(crate) const KERNEL_LIMIT: bool = true;
 
@@ -42,38 +40,6 @@ pub(crate) fn set_limit(requested: u64) {
 pub(crate) fn limit() -> Option<u64> {
     let soft = data_limit().rlim_cur;
     (soft != libc::RLIM_INFINITY).then_some(soft)
-}
-
-pub(crate) fn lift_for_sanitizer(command: &mut Command) {
-    use std::os::unix::process::CommandExt;
-    // SAFETY: getrlimit and setrlimit are async-signal-safe system calls.
-    unsafe {
-        command.pre_exec(|| {
-            let mut current = data_limit();
-            current.rlim_cur = current.rlim_max;
-            if libc::setrlimit(libc::RLIMIT_DATA, &current) != 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            Ok(())
-        });
-    }
-}
-
-pub(crate) const CHILD_LIMIT: bool = true;
-
-pub(crate) fn limit_toolchain(command: &mut Command, limit: Option<u64>) {
-    use std::os::unix::process::CommandExt;
-    let mut data = data_limit();
-    data.rlim_cur = limit.map_or(data.rlim_max, |limit| limit.min(data.rlim_max));
-    // SAFETY: setrlimit is an async-signal-safe system call reading one record.
-    unsafe {
-        command.pre_exec(move || {
-            if libc::setrlimit(libc::RLIMIT_DATA, &data) != 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            Ok(())
-        });
-    }
 }
 
 pub(crate) fn data_used() -> Option<u64> {

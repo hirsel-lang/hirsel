@@ -16,7 +16,7 @@ impl Metadata {
         meta
     }
 
-    pub fn is_embedded(&self) -> bool {
+    pub(super) fn is_embedded(&self) -> bool {
         self.embed_input_bytes.is_some()
     }
 }

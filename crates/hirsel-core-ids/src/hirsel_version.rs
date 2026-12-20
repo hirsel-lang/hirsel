@@ -53,7 +53,7 @@ pub struct HirselVersion {
     core: Core,
 }
 
-pub const UNRELEASED: &str = "0.0.0-dev";
+const UNRELEASED: &str = "0.0.0-dev";
 
 impl HirselVersion {
     pub fn from_release(release: Option<&str>) -> Option<Self> {
@@ -91,7 +91,7 @@ impl HirselVersion {
         self.core
     }
 
-    pub fn is_local(&self) -> bool {
+    fn is_local(&self) -> bool {
         self.core == Core::LOCAL
     }
 

@@ -1,32 +1,6 @@
-use crate::ContentHash;
 use serde::{Deserialize, Serialize};
 
 pub const WORKER: &str = "__build-module";
-
-pub const PUBLICATION_WORKER: &str = "__restore-publication-module";
-pub const PUBLICATION_UNSUPPORTED_EXIT: i32 = 2;
-
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-pub struct PublishRequest {
-    pub recipe: ContentHash,
-    pub name: String,
-    pub address: ContentHash,
-    pub signature: ContentHash,
-}
-
-impl PublishRequest {
-    pub fn module_root(&self) -> ContentHash {
-        ContentHash::of_parts(
-            "hirsel.publication-entry-module.v1",
-            [
-                self.recipe.0.as_slice(),
-                self.name.as_bytes(),
-                self.address.0.as_slice(),
-                self.signature.0.as_slice(),
-            ],
-        )
-    }
-}
 
 #[derive(Debug, Deserialize, Serialize)]
 pub enum ModuleBuild {

@@ -1,114 +1,17 @@
 //! Global allocator guard enforcing `HIRSEL_MEMORY_LIMIT` (Linux `RLIMIT_DATA`,
 //! Darwin `mimalloc` arena) and debug-build allocation traps inside recorder sections.
 
-// This crate's prints wait out a full standard stream (`output`).
-macro_rules! eprintln {
-    ($($arg:tt)*) => {
-        crate::output::write(true, format_args!("{}\n", format_args!($($arg)*)))
-    };
-}
-
 pub mod admission;
 mod host;
 pub mod output;
 mod thread;
-mod worker;
-pub use worker::{with_job_share, with_one_job};
-
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicU8, Ordering};
-
-thread_local! {
-    static MEMORY_CONTEXT: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
-    /// Whether this thread has used MEMORY_CONTEXT. The refusal path runs with no memory
-    /// left, so it reads a context only if the context was used before: the first use of
-    /// MEMORY_CONTEXT registers its destructor, and on Darwin that registration allocates
-    /// (dyld's addTermFunc) and faults on a failed allocation. This flag has no destructor.
-    static MEMORY_CONTEXT_USED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-static PROCESS_CONTEXT: std::sync::Mutex<Line> = std::sync::Mutex::new(Line::new());
-/// Whether PROCESS_CONTEXT has been locked. Its first lock allocates on Darwin (std boxes the
-/// pthread mutex), so the refusal path locks it only once this is set, as MEMORY_CONTEXT_USED.
-static PROCESS_CONTEXT_USED: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-
-/// Where a refusal that exits with [`EXIT_STATUS`] reports itself before the process ends:
-/// a stream socket and the bytes to send on it. A process that serves another's request
-/// (the resident compiler) sets it, so the requester learns the limit stopped the request
-/// from a structured answer rather than from a closed connection.
-static LIMIT_NOTICE: std::sync::Mutex<Option<(i32, &'static [u8])>> = std::sync::Mutex::new(None);
-/// Whether LIMIT_NOTICE has been locked, as PROCESS_CONTEXT_USED.
-static LIMIT_NOTICE_USED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// Sends `notice` on the stream socket `fd` when a memory refusal ends this process, until
-/// it is replaced or cleared with `None`. The caller keeps `fd` open while it is set.
-pub fn notify_limit(to: Option<(std::os::fd::RawFd, &'static [u8])>) {
-    let mut notice = LIMIT_NOTICE
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner());
-    LIMIT_NOTICE_USED.store(true, Ordering::Release);
-    *notice = to;
-}
-
-fn send_limit_notice() {
-    if !LIMIT_NOTICE_USED.load(Ordering::Acquire) {
-        return;
-    }
-    let Ok(notice) = LIMIT_NOTICE.try_lock() else {
-        return;
-    };
-    let Some((fd, mut bytes)) = *notice else {
-        return;
-    };
-    while !bytes.is_empty() {
-        // SAFETY: send reads `bytes`, which is 'static, from a descriptor the setter keeps open.
-        let n = unsafe { libc::send(fd, bytes.as_ptr().cast(), bytes.len(), libc::MSG_NOSIGNAL) };
-        if n <= 0 {
-            break;
-        }
-        bytes = &bytes[n as usize..];
-    }
-}
-
-pub fn with_memory_context<R>(doing: String, work: impl FnOnce() -> R) -> R {
-    struct Restore(String);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            MEMORY_CONTEXT.with(|context| {
-                context.replace(std::mem::take(&mut self.0));
-            });
-        }
-    }
-    let _restore = Restore(MEMORY_CONTEXT.with(|context| context.replace(doing)));
-    MEMORY_CONTEXT_USED.set(true);
-    work()
-}
-
-pub fn process_memory_context(doing: std::fmt::Arguments<'_>) -> ProcessMemoryContext {
-    use std::fmt::Write;
-    let mut label = Line::new();
-    let _ = label.write_fmt(doing);
-    ProcessMemoryContext(swap_process_context(label))
-}
-pub struct ProcessMemoryContext(Line);
-impl Drop for ProcessMemoryContext {
-    fn drop(&mut self) {
-        swap_process_context(std::mem::replace(&mut self.0, Line::new()));
-    }
-}
-fn swap_process_context(doing: Line) -> Line {
-    let mut context = PROCESS_CONTEXT
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner());
-    PROCESS_CONTEXT_USED.store(true, Ordering::Release);
-    std::mem::replace(&mut context, doing)
-}
 
 pub const DEFAULT_LIMIT: u64 = 4 << 30;
 pub const EXIT_STATUS: i32 = 71;
 const USAGE_STATUS: i32 = 2;
-pub const SECTION_STATUS: i32 = 70;
-pub const ORACLE_STATUS: i32 = 70;
+const FAULT_STATUS: i32 = 70;
 
 #[inline]
 pub fn section(open: bool) {
@@ -118,34 +21,11 @@ pub fn section(open: bool) {
     let _ = open;
 }
 
-#[cfg(debug_assertions)]
-thread_local! {
-    static ARMED: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
-}
-
-#[doc(hidden)]
-pub fn simulated_sections<T>(f: impl FnOnce() -> T) -> T {
-    #[cfg(debug_assertions)]
-    struct Rearm(bool);
-    #[cfg(debug_assertions)]
-    impl Drop for Rearm {
-        fn drop(&mut self) {
-            ARMED.set(self.0);
-        }
-    }
-    #[cfg(debug_assertions)]
-    let _rearm = Rearm(ARMED.replace(false));
-    f()
-}
-
 #[inline]
 fn trap_section(word: u32, size: usize) {
     // A recorder fault panics inside its section; the panic's own allocations are its report.
     #[cfg(debug_assertions)]
-    if thread::sections_open(word)
-        && ARMED.try_with(std::cell::Cell::get).unwrap_or(true)
-        && !std::thread::panicking()
-    {
+    if thread::sections_open(word) && !std::thread::panicking() {
         trapped(size);
     }
     #[cfg(not(debug_assertions))]
@@ -161,7 +41,7 @@ fn trapped(size: usize) -> ! {
     line.text(b"hirsel: ")
         .number(size as u64)
         .text(b" bytes allocated or freed inside a Free recorder section; sections write only room reserved before them (debug-build trap)\n")
-        .exit(SECTION_STATUS)
+        .exit(FAULT_STATUS)
 }
 
 #[macro_export]
@@ -332,72 +212,23 @@ pub fn parse_limit(text: &[u8]) -> Option<u64> {
     count.checked_mul(unit)
 }
 
-/// Lifts the soft data limit to hard in the child because ASan maps terabytes of shadow space.
-pub fn sanitized(command: &mut std::process::Command) -> &mut std::process::Command {
-    host::lift_for_sanitizer(command);
-    command
+thread_local! {
+    static SHARE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-pub fn toolchain(command: &mut std::process::Command) -> &mut std::process::Command {
-    use std::os::unix::process::CommandExt;
-    host::limit_toolchain(command, toolchain_limit());
-    let mut core = libc::rlimit {
-        rlim_cur: libc::RLIM_INFINITY,
-        rlim_max: libc::RLIM_INFINITY,
-    };
-    // SAFETY: getrlimit writes one record.
-    unsafe { libc::getrlimit(libc::RLIMIT_CORE, &mut core) };
-    core.rlim_cur = 0;
-    // SAFETY: setrlimit is an async-signal-safe system call reading one record.
-    unsafe {
-        command.pre_exec(move || {
-            if libc::setrlimit(libc::RLIMIT_CORE, &core) != 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            Ok(())
-        });
-    }
-    command
-}
-
-pub fn toolchain_limit() -> Option<u64> {
-    if host::CHILD_LIMIT { limit() } else { None }
-}
-
-pub fn toolchain_exhausted(tool: &str, stderr: &[u8]) -> Option<String> {
-    let limit = toolchain_limit()?;
-    let stderr = String::from_utf8_lossy(stderr);
-    let thread =
-        stderr.contains("std::system_error") && stderr.contains("Resource temporarily unavailable");
-    if !thread && !stderr.contains("out of memory") && !stderr.contains("std::bad_alloc") {
-        return None;
-    }
-    let mut line = Line::new();
-    line.text(b"memory limit ")
-        .size(limit)
-        .text(b" reached (HIRSEL_MEMORY_LIMIT); ")
-        .text(tool.as_bytes())
-        .text(if thread {
-            b" could not start a thread".as_slice()
-        } else {
-            b" ran out of memory".as_slice()
-        });
-    Some(String::from_utf8_lossy(&line.bytes[..line.len]).into_owned())
-}
-
-pub fn process_jobs() -> usize {
+fn process_jobs() -> usize {
     let available = std::thread::available_parallelism().map_or(1, |n| n.get());
     match std::env::var("HIRSEL_JOBS") {
         Err(std::env::VarError::NotPresent) => available,
         Ok(text) => match text.parse::<usize>() {
             Ok(jobs) if jobs > 0 => jobs.min(available),
             _ => {
-                eprintln!("hirsel: HIRSEL_JOBS={text} is not a positive count of workers");
+                crate::eprintln!("hirsel: HIRSEL_JOBS={text} is not a positive count of workers");
                 std::process::exit(USAGE_STATUS);
             }
         },
         Err(std::env::VarError::NotUnicode(_)) => {
-            eprintln!("hirsel: HIRSEL_JOBS is not a positive count of workers");
+            crate::eprintln!("hirsel: HIRSEL_JOBS is not a positive count of workers");
             std::process::exit(USAGE_STATUS);
         }
     }
@@ -405,21 +236,10 @@ pub fn process_jobs() -> usize {
 
 pub fn jobs() -> usize {
     let process = process_jobs();
-    worker::share().map_or(process, |share| share.min(process))
-}
-
-pub fn in_order<T: Send, R: Send, E: Send + From<std::io::Error>>(
-    tasks: Vec<T>,
-    run: impl Fn(T) -> Result<R, E> + Sync,
-) -> Result<Vec<R>, E> {
-    in_order_on(
-        Pool {
-            threads: jobs(),
-            stack: JOB_STACK,
-        },
-        tasks,
-        run,
-    )
+    match SHARE.get() {
+        0 => process,
+        share => share.min(process),
+    }
 }
 
 pub const JOB_STACK: usize = 8 << 20;
@@ -435,19 +255,6 @@ pub fn in_order_on<T: Send, R: Send, E: Send + From<std::io::Error>>(
     tasks: Vec<T>,
     run: impl Fn(T) -> Result<R, E> + Sync,
 ) -> Result<Vec<R>, E> {
-    in_order_growing(pool, pool.threads, tasks, |_| false, run)
-}
-
-/// Like [`in_order_on`], but start only `initial` workers. After a successful
-/// task, `grow` receives its index and may release one more worker, up to the
-/// pool's width. A waiting worker consumes no stack until its budget is free.
-pub fn in_order_growing<T: Send, R: Send, E: Send + From<std::io::Error>>(
-    pool: Pool,
-    initial: usize,
-    tasks: Vec<T>,
-    grow: impl Fn(usize) -> bool + Sync,
-    run: impl Fn(T) -> Result<R, E> + Sync,
-) -> Result<Vec<R>, E> {
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
     let count = tasks.len();
@@ -459,41 +266,39 @@ pub fn in_order_growing<T: Send, R: Send, E: Send + From<std::io::Error>>(
     let results: Vec<Mutex<Option<Result<R, E>>>> = (0..count).map(|_| Mutex::new(None)).collect();
     let next = AtomicUsize::new(0);
     let failed = AtomicUsize::new(usize::MAX);
-    let inherited = worker::Inherited::here(threads);
-    let initial = initial.clamp(1, threads);
-    let started = AtomicUsize::new(initial);
-    let work = |start: &dyn Fn() -> std::io::Result<()>| {
-        inherited.enter(|| {
-            loop {
-                let i = next.fetch_add(1, Ordering::Relaxed);
-                if i >= count || i > failed.load(Ordering::Acquire) {
-                    return;
-                }
-                let task = tasks[i]
-                    .lock()
-                    .unwrap()
-                    .take()
-                    .expect("each task runs once");
-                let mut result = run(task);
-                if initial < threads
-                    && result.is_ok()
-                    && grow(i)
-                    && started.fetch_add(1, Ordering::Relaxed) < threads
-                    && next.load(Ordering::Relaxed) < count
-                    && let Err(error) = start()
-                {
-                    result = Err(error.into());
-                }
-                if result.is_err() {
-                    failed.fetch_min(i, Ordering::AcqRel);
-                }
-                *results[i].lock().unwrap() = Some(result);
+    let share = (jobs() / threads).max(1);
+    let work = || {
+        SHARE.set(share);
+        loop {
+            let i = next.fetch_add(1, Ordering::Relaxed);
+            if i >= count || i > failed.load(Ordering::Acquire) {
+                return;
             }
-        })
+            let task = tasks[i]
+                .lock()
+                .unwrap()
+                .take()
+                .expect("each task runs once");
+            let result = run(task);
+            if result.is_err() {
+                failed.fetch_min(i, Ordering::AcqRel);
+            }
+            *results[i].lock().unwrap() = Some(result);
+        }
     };
     std::thread::scope(|scope| {
-        let workers = (0..initial)
-            .map(|_| worker::start(scope, pool.stack, &work))
+        let workers = (0..threads)
+            .map(|_| {
+                std::thread::Builder::new()
+                    .name("hirsel-job".into())
+                    .stack_size(pool.stack)
+                    .spawn_scoped(scope, &work)
+                    .inspect_err(|error| {
+                        if spawn_hit_limit(pool.stack, error) {
+                            exhausted(pool.stack);
+                        }
+                    })
+            })
             .collect::<std::io::Result<Vec<_>>>()?;
         for worker in workers {
             if let Err(panic) = worker.join() {
@@ -517,12 +322,6 @@ pub fn in_order_growing<T: Send, R: Send, E: Send + From<std::io::Error>>(
 struct Line {
     bytes: [u8; 512],
     len: usize,
-}
-impl std::fmt::Write for Line {
-    fn write_str(&mut self, s: &str) -> std::fmt::Result {
-        self.text(s.as_bytes());
-        Ok(())
-    }
 }
 impl Line {
     const fn new() -> Self {
@@ -607,28 +406,17 @@ pub fn spawn_failed(stack: usize, error: std::io::Error) -> ! {
 }
 
 #[cold]
-fn owner_exhausted(owner: admission::OwnerKind, bytes: usize) -> ! {
-    let budget = admission::host_budget().0;
-    let refusal = budget.owner_refusal();
+fn owner_exhausted(bytes: usize) -> ! {
+    let report = admission::host_budget().0.report();
     let mut line = Line::new();
-    line.text(b"hirsel: process query allowance exhausted; owner ")
-        .text(owner.name().as_bytes())
-        .text(b" requests ")
+    line.text(b"hirsel: process query allowance exhausted; owner ledger backing requests ")
         .number(bytes as u64)
         .text(b" bytes with ")
-        .number(refusal.reserved)
+        .number(report.reserved)
         .text(b" of ")
-        .number(refusal.limit)
+        .number(report.limit)
         .text(b" reserved; retained growth was refused\n");
     line.emit();
-    budget_table(budget);
-    send_limit_notice();
-    Line::new().exit(EXIT_STATUS)
-}
-
-#[cold]
-fn budget_table(budget: &admission::ProcessBudget) {
-    let report = budget.report();
     Line::new()
         .text(b"hirsel: budget peak ")
         .number(report.peak)
@@ -636,18 +424,13 @@ fn budget_table(budget: &admission::ProcessBudget) {
         .number(report.largest)
         .text(b" (named owner ")
         .number(report.owner_largest)
-        .text(b")")
+        .text(b")\n")
+        .emit();
+    Line::new()
+        .text(b"hirsel: budget owner ledger backing ")
+        .number(report.peak_owned)
         .text(b"\n")
         .emit();
-    for kind in admission::OwnerKind::ALL {
-        Line::new()
-            .text(b"hirsel: budget owner ")
-            .text(kind.name().as_bytes())
-            .text(b" ")
-            .number(report.peak_owners[kind as usize])
-            .text(b"\n")
-            .emit();
-    }
     admission::sites::each(1 << 20, |site, at_peak, own| {
         Line::new()
             .text(b"hirsel: budget site ")
@@ -661,6 +444,7 @@ fn budget_table(budget: &admission::ProcessBudget) {
             .text(b"\n")
             .emit();
     });
+    Line::new().exit(EXIT_STATUS)
 }
 
 #[cold]
@@ -670,35 +454,11 @@ fn oracle_failed(address: usize) -> ! {
         .text(b"hirsel: guard oracle: the owner table records block ")
         .number(address as u64)
         .text(b" that its presence bucket reports absent\n")
-        .exit(ORACLE_STATUS)
+        .exit(FAULT_STATUS)
 }
 
 #[cold]
 fn exhausted(size: usize) -> ! {
-    limit_reached(|line| {
-        line.text(b"allocating ")
-            .number(size as u64)
-            .text(b" more bytes failed");
-    })
-}
-
-#[cold]
-pub fn foreign_exhausted(library: &[u8], reason: &[u8]) -> ! {
-    limit_reached(|line| {
-        line.text(library)
-            .text(b" failed to allocate (")
-            .text(reason)
-            .text(b")");
-    })
-}
-
-pub fn exit_on_os_exhausted(error: &std::io::Error) {
-    if error.raw_os_error() == Some(libc::ENOMEM) && limit().is_some() {
-        foreign_exhausted(b"host", b"ENOMEM");
-    }
-}
-
-fn limit_reached(failed: impl FnOnce(&mut Line)) -> ! {
     let mut line = Line::new();
     line.text(b"hirsel: memory limit ");
     match host::limit() {
@@ -706,39 +466,19 @@ fn limit_reached(failed: impl FnOnce(&mut Line)) -> ! {
         None => line.text(b"unlimited"),
     };
     line.text(b" reached (HIRSEL_MEMORY_LIMIT); ");
-    failed(&mut line);
+    line.text(b"allocating ")
+        .number(size as u64)
+        .text(b" more bytes failed");
     if let Some(kib) = host::resident_peak_kib() {
         line.text(b" with a resident peak of ")
             .number(kib >> 10)
             .text(b"M");
-    }
-    let mut named = false;
-    if MEMORY_CONTEXT_USED
-        .try_with(std::cell::Cell::get)
-        .unwrap_or(false)
-    {
-        let _ = MEMORY_CONTEXT.try_with(|context| {
-            if let Ok(doing) = context.try_borrow()
-                && !doing.is_empty()
-            {
-                line.text(b" while ").text(doing.as_bytes());
-                named = true;
-            }
-        });
-    }
-    if !named
-        && PROCESS_CONTEXT_USED.load(Ordering::Acquire)
-        && let Ok(doing) = PROCESS_CONTEXT.try_lock()
-        && doing.len != 0
-    {
-        line.text(b" while ").text(&doing.bytes[..doing.len]);
     }
     line.text(
         b". Under Buck2 the limit is the test's measured reservation \
               (tools/buck2/test_sizes.bzl); report the program that grew rather than raising it.\n",
     )
     .emit();
-    send_limit_notice();
     Line::new().exit(EXIT_STATUS)
 }
 

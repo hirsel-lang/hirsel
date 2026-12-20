@@ -1,20 +1,20 @@
 use super::GrantKind;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum IsolationRule {
+enum IsolationRule {
     PositiveCores,
     Network,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Isolation {
+enum Isolation {
     Shareable,
     ProcessOnly(GrantKind),
     Conditional(IsolationRule),
 }
 
 impl GrantKind {
-    pub const fn isolation(self) -> Isolation {
+    const fn isolation(self) -> Isolation {
         use {GrantKind::*, Isolation::*, IsolationRule::*};
         let kind = self;
         include!(concat!(env!("OUT_DIR"), "/isolation.rs"))

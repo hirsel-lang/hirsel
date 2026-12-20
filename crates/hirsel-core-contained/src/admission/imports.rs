@@ -31,8 +31,6 @@ impl Lanes {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ImportRow<T> {
-    pub namespace: String,
-    pub field: String,
     pub lanes: Lanes,
     pub target: T,
 }
@@ -115,18 +113,13 @@ pub(crate) fn walk<B: Bindings>(
             return Err(refuse(format!(
                 "its target takes {}, but the target of ({:?}, {:?}) takes {}",
                 takes(&lanes.state),
-                first.namespace,
-                first.field,
+                imports[0].module,
+                imports[0].name,
                 takes(&first.lanes.state),
             )));
         }
         bindings.check(&target).map_err(&refuse)?;
-        rows.push(ImportRow {
-            namespace: import.module.to_owned(),
-            field: import.name.to_owned(),
-            lanes,
-            target,
-        });
+        rows.push(ImportRow { lanes, target });
     }
     if let Some(unused) = bindings
         .namespaces()

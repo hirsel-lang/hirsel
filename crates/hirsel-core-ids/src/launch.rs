@@ -91,7 +91,6 @@ pub use installed::{
     read_only_grant_display,
 };
 mod isolation;
-pub use isolation::{Isolation, IsolationRule};
 
 impl GrantKind {
     pub const MASKED: [Self; 12] = [

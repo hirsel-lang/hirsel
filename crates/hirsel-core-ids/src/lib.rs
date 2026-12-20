@@ -127,8 +127,6 @@ pub mod hirsel_version;
 pub mod host_op;
 pub mod jcs;
 pub mod launch;
-#[cfg(unix)]
-pub mod law_report;
 pub mod module_build;
 #[allow(non_upper_case_globals)]
 pub mod native_import;

@@ -1,6 +1,5 @@
 use super::{OwnerKind, host_budget};
 use std::{
-    alloc::Layout,
     cell::RefCell,
     collections::HashMap,
     sync::{
@@ -20,24 +19,17 @@ pub(crate) fn oracle(on: bool) {
 pub(crate) fn oracle_on() -> bool {
     ORACLE.load(Ordering::Relaxed)
 }
-struct Account {
-    kind: OwnerKind,
-    bytes: AtomicU64,
-}
 #[derive(Clone)]
-pub struct Owner(Arc<Account>);
+pub struct Owner(Arc<AtomicU64>);
 impl Owner {
-    pub fn new(kind: OwnerKind) -> Self {
+    pub fn new(OwnerKind::Ledger: OwnerKind) -> Self {
         host_budget();
         assert!(
             INSTALLED.load(Ordering::Relaxed),
             "canonical owner admission requires the guarded allocator"
         );
         let _scope = Scope::enter(State::Ledger);
-        Self(Arc::new(Account {
-            kind,
-            bytes: AtomicU64::new(0),
-        }))
+        Self(Arc::new(AtomicU64::new(0)))
     }
     pub fn enter(&self) -> OwnerScope {
         OwnerScope {
@@ -45,47 +37,7 @@ impl Owner {
         }
     }
     pub fn bytes(&self) -> u64 {
-        self.0.bytes.load(Ordering::Relaxed)
-    }
-    pub fn owns(&self, address: usize, bytes: usize) -> bool {
-        if bytes == 0 {
-            return true;
-        }
-        let _scope = Scope::enter(State::Metadata);
-        blocks()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&address)
-            .is_some_and(|record| {
-                record.bytes == bytes
-                    && matches!(&record.owner, Tag::Owner(owner) if Arc::ptr_eq(owner, &self.0))
-            })
-    }
-    pub fn adopt(&self, address: usize, bytes: usize) {
-        if bytes == 0 {
-            return;
-        }
-        let _scope = Scope::enter(State::Metadata);
-        let mut blocks = blocks().lock().unwrap_or_else(|e| e.into_inner());
-        if blocks.contains_key(&address) {
-            return;
-        }
-        let record = Record {
-            owner: Tag::Owner(self.0.clone()),
-            bytes,
-        };
-        record.owner.reserve(bytes);
-        raise(address);
-        blocks.insert(address, record);
-    }
-    pub fn adopt_arc<T: ?Sized>(&self, value: &T) {
-        let (layout, offset) = Layout::new::<[usize; 2]>()
-            .extend(Layout::for_value(value))
-            .expect("existing Arc layout");
-        self.adopt(
-            value as *const T as *const () as usize - offset,
-            layout.pad_to_align().size(),
-        );
+        self.0.load(Ordering::Relaxed)
     }
 }
 pub struct OwnerScope {
@@ -94,7 +46,7 @@ pub struct OwnerScope {
 #[derive(Clone)]
 enum State {
     None,
-    Owner(Arc<Account>),
+    Owner(Arc<AtomicU64>),
     Ledger,
     Metadata,
 }
@@ -137,7 +89,7 @@ impl Scope {
                     _thread: std::marker::PhantomData,
                 }
             }
-            Err(_) => crate::owner_exhausted(OwnerKind::Ledger, 0),
+            Err(_) => crate::owner_exhausted(0),
         }
     }
 }
@@ -153,29 +105,23 @@ impl Drop for Scope {
 }
 #[derive(Clone)]
 enum Tag {
-    Owner(Arc<Account>),
+    Owner(Arc<AtomicU64>),
     Ledger,
 }
 impl Tag {
-    fn kind(&self) -> OwnerKind {
-        match self {
-            Self::Owner(owner) => owner.kind,
-            Self::Ledger => OwnerKind::Ledger,
-        }
-    }
     fn reserve(&self, bytes: usize) {
         if bytes == 0 {
             return;
         }
         let admitted = {
             let _uncharged = Uncharged::enter();
-            host_budget().0.retain_owner(self.kind(), bytes as u64)
+            host_budget().0.retain_owner(bytes as u64)
         };
         if !admitted {
-            crate::owner_exhausted(self.kind(), bytes);
+            crate::owner_exhausted(bytes);
         }
         if let Self::Owner(owner) = self {
-            owner.bytes.fetch_add(bytes as u64, Ordering::Relaxed);
+            owner.fetch_add(bytes as u64, Ordering::Relaxed);
         }
     }
     fn release(&self, bytes: usize) {
@@ -183,11 +129,11 @@ impl Tag {
             return;
         }
         if let Self::Owner(owner) = self {
-            let before = owner.bytes.fetch_sub(bytes as u64, Ordering::Relaxed);
+            let before = owner.fetch_sub(bytes as u64, Ordering::Relaxed);
             assert!(before >= bytes as u64, "live allocation owns its charge");
         }
         let _uncharged = Uncharged::enter();
-        host_budget().0.release_owner(self.kind(), bytes as u64);
+        host_budget().0.release_owner(bytes as u64);
     }
 }
 /// The ledger's own locks run unscoped. On Apple hosts a std `Mutex` or
@@ -352,36 +298,15 @@ mod tests {
     use super::*;
     #[test]
     fn retained_allocation_releases_its_original_owner_on_another_thread() {
-        let owner = Owner::new(OwnerKind::SessionTypes);
-        let block = {
+        let owner = Owner::new(OwnerKind::Ledger);
+        let mut block = {
             let _scope = owner.enter();
-            std::hint::black_box(Box::new([7u8; 4096]))
+            std::hint::black_box(vec![7u8; 4096])
         };
         assert_eq!(owner.bytes(), 4096);
+        block.resize(8192, 9);
+        assert_eq!(owner.bytes(), block.capacity() as u64);
         std::thread::spawn(move || drop(block)).join().unwrap();
-        assert_eq!(owner.bytes(), 0);
-    }
-    #[test]
-    fn adoption_and_reallocation_preserve_one_charge_until_the_last_alias() {
-        let owner = Owner::new(OwnerKind::SessionTypes);
-        let mut bytes = Vec::<u64>::with_capacity(16);
-        owner.adopt(bytes.as_ptr() as usize, bytes.capacity() * size_of::<u64>());
-        owner.adopt(bytes.as_ptr() as usize, bytes.capacity() * size_of::<u64>());
-        assert_eq!(owner.bytes(), 16 * size_of::<u64>() as u64);
-        bytes.resize(128, 9);
-        assert_eq!(owner.bytes(), (bytes.capacity() * size_of::<u64>()) as u64);
-        drop(bytes);
-        assert_eq!(owner.bytes(), 0);
-        let shared = Arc::new([1u64; 64]);
-        owner.adopt_arc(&*shared);
-        let charged = owner.bytes();
-        assert!(charged >= size_of_val(&*shared) as u64);
-        let alias = shared.clone();
-        owner.adopt_arc(&*alias);
-        assert_eq!(owner.bytes(), charged);
-        drop(shared);
-        assert_eq!(owner.bytes(), charged);
-        drop(alias);
         assert_eq!(owner.bytes(), 0);
     }
 }

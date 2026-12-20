@@ -2,8 +2,6 @@ pub use hirsel_data::Report;
 pub mod dirs;
 pub mod install_layout;
 pub mod launch;
-mod vector;
-pub use vector::vector_static_package;
 
 pub use hirsel_core_layout::COMPUTE_WIRE_BYTES_MAX;
 use hirsel_data::{Descriptor, quote};
@@ -45,22 +43,6 @@ include!(concat!(env!("OUT_DIR"), "/schemas.rs"));
 
 impl Eq for pkg_v1::EdgePolicy {}
 
-impl pkg_v1::Compute {
-    pub fn omitted() -> Self {
-        let types = <pkg_v1::Package as Config>::schema().types();
-        let hirsel_data::Body::Record(fields) =
-            &types.iter().find(|t| t.name == "Compute").unwrap().body
-        else {
-            unreachable!()
-        };
-        let defaults = fields
-            .iter()
-            .map(|f| (f.name.clone(), f.default.clone().unwrap()))
-            .collect();
-        Self::project(&Value::Object(defaults)).unwrap()
-    }
-}
-
 #[cfg(test)]
 mod tests;
 
@@ -71,20 +53,6 @@ pub fn read_bounded(input: impl std::io::Read) -> std::io::Result<Vec<u8>> {
         .take(Limits::default().input_bytes as u64 + 1)
         .read_to_end(&mut bytes)?;
     Ok(bytes)
-}
-
-impl pkg_v1::Package {
-    pub fn comptime_envelope(&self) -> hirsel_core_ids::ComptimeEnvelope {
-        self.comptime
-            .as_ref()
-            .map(|c| hirsel_core_ids::ComptimeEnvelope {
-                steps: c.steps,
-                bytes: c.bytes,
-                activations: c.activations,
-                package_steps: c.package_steps,
-            })
-            .unwrap_or_default()
-    }
 }
 
 pub fn std_sources(root: &std::path::Path) -> std::io::Result<Vec<(String, String)>> {

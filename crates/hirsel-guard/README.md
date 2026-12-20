@@ -15,10 +15,7 @@ workspace crate.
   or `T` (`4G`, `512M`), the syntax systemd's `MemoryMax` and `tools/capped` read;
   default 4 GiB. A malformed value exits 2 before any work. The limit never rises
   above one the process inherited, and child processes, native executables
-  included, inherit it. The hard limit stays as inherited: `sanitized(command)`
-  lifts the soft limit in that child alone, for an executable built with
-  AddressSanitizer, which maps terabytes of shadow address space at startup that
-  any data limit refuses. The run's cgroup or pool reservation still bounds it.
+  included, inherit it. The hard limit stays as inherited.
 - An allocation the limit refuses ends the process at once: `hirsel: memory limit
   4G reached (HIRSEL_MEMORY_LIMIT); allocating N more bytes failed with a resident
   peak of RM. ...` on stderr, exit status 71 (`EXIT_STATUS`). The resident peak
@@ -35,18 +32,11 @@ workspace crate.
   returns that thread's share: the starting thread's `jobs()` split evenly
   between the pool's threads, at least one each, so a pool started inside a
   pool's task does not take every CPU again.
-- `in_order(tasks, run)` runs `run` over `tasks` on up to `jobs()` threads, each
-  on the main thread's 8 MiB stack, and returns the results in task order, or the
-  first failure in task order, as one thread would. `in_order_on(Pool { threads,
-  stack }, ..)` sets the width and each thread's stack itself (`JOB_STACK` is
-  the 8 MiB one).
-- `output::capture(run)` runs `run` with the thread's prints held and returns
-  them, its standard output and standard error apart, with `run`'s result or its
-  panic. The pool threads it starts print into the same capture. A crate whose
-  prints belong to a request shadows `print!`, `println!`, `eprint!` and
-  `eprintln!` at its root with macros over `output::write`, which prints into the
-  thread's capture, or to the process's streams when there is none.
-  `hirsel build --workspace` captures each member's request this way.
+- `in_order_on(Pool { threads, stack }, tasks, run)` runs tasks with the
+  requested width and stack size. It returns results or the first failure
+  in task order.
+- `output::write` waits for non-blocking standard streams to become writable
+  and exits quietly on a broken pipe.
 
 Under Buck2 the test rule (`tools/buck2/defs.bzl`) sets `HIRSEL_MEMORY_LIMIT` to
 the run's grant, twice the binary's measured `memory_kb` (the pool kills a run past

@@ -200,13 +200,6 @@ fn launch_defaults_satisfy_their_bounds() {
 
 #[test]
 fn compute_wire_bytes_defaults_and_bounds() {
-    let omitted = pkg_v1::Compute::omitted();
-    assert_eq!(
-        omitted.wire_bytes,
-        hirsel_core_layout::COMPUTE_WIRE_BYTES_DEFAULT
-    );
-    assert_eq!(omitted.wire_bytes, 1_048_576);
-
     let read = |compute: &str| {
         let doc = format!(
             r#"pkg_v1.Package(name: "local/wire", version: "1.0.0", min_hirsel: "0.4.4", charge: ChargeV1, sources: [], dependencies: []{compute})"#
