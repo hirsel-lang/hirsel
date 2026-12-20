@@ -18,6 +18,8 @@ extern Spawn hirsel_core_spawn(Word, Word, Word, Word *, Body, Layout, Word);
 extern Join hirsel_core_join(Word, Word, Word *, Word);
 extern void hirsel_core_cancel(Word, Word);
 extern void hirsel_core_causes_drop(Word);
+extern Outcome hirsel_core_served_cell(Word, Word, Word, Word);
+extern Outcome hirsel_core_host_dir_restrict(Word, Word, uint8_t, Word);
 extern Outcome hirsel_core_provide_dir(Word, Word, Word);
 extern Outcome hirsel_core_host_op(Word, uint8_t, Word, Buffer *, uint8_t, Word);
 extern StatOutcome hirsel_core_host_stat(Word, uint8_t, Word, Buffer *, uint8_t, Word);
@@ -196,6 +198,182 @@ static void rejected(Word ctx, Buffer *target) {
     hirsel_core_hostfile_drop(ctx, port.written);
 }
 
+static uint8_t views_server(Word ctx, Word *result, Word *input) {
+    Word port = *input;
+    Word call = request(ctx, port, 1, 0, 3, 0);
+    field(ctx, call, 1, "sub");
+    reply(ctx, port, call, 7, 61, 0, 0);
+    call = request(ctx, port, 2, 61, 3, 32);
+    field(ctx, call, 1, "tmp");
+    fill(ctx, port, call, "A7", 2, 2);
+    reply(ctx, port, call, 7, 62, 0, 0);
+    call = request(ctx, port, 0, 62, 3, 3);
+    field(ctx, call, 1, "app");
+    reply(ctx, port, call, 6, 63, 0, 0);
+    reply(ctx, port, request(ctx, port, 16, 63, 0, 0), 4, 0, 0, 0);
+    reply(ctx, port, request(ctx, port, 23, 63, 0, 0), 4, 7, 0, 0);
+    reply(ctx, port, request(ctx, port, 17, 63, 0, 0), 0, 0, 0, 0);
+    call = request(ctx, port, 14, 63, 0, 0);
+    assert(!ok(hirsel_core_port_reply(ctx, port, call, 5, 0, 123, UINT64_MAX, 4294967297UL, 0, 0, 0)));
+    reply(ctx, port, request(ctx, port, 18, 63, 0, 0), 0, 0, 0, 0);
+    call = request(ctx, port, 25, 61, 5, 3);
+    field(ctx, call, 1, "tmpA7");
+    field(ctx, call, 2, "bin");
+    reply(ctx, port, call, 0, 0, 0, 0);
+    call = request(ctx, port, 27, 62, 3, 0);
+    field(ctx, call, 1, "app");
+    reply(ctx, port, call, 6, 63, 0, 0);
+    reply(ctx, port, request(ctx, port, 28, 63, 0, 0), 11, 1, 0, 0);
+    reply(ctx, port, request(ctx, port, 20, 63, 0, 0), 0, 0, 0, 0);
+    call = request(ctx, port, 29, 62, 3, 3);
+    field(ctx, call, 1, "app");
+    field(ctx, call, 2, "");
+    fill(ctx, port, call, "../x", 4, 0);
+    reply(ctx, port, call, 1, 6, 0, 0);
+    call = request(ctx, port, 29, 62, 3, 4);
+    fill(ctx, port, call, "..", 2, 2);
+    fill(ctx, port, call, "/x", 2, 2);
+    reply(ctx, port, call, 3, 4, 0, 0);
+    call = request(ctx, port, 30, 62, 3, 0);
+    field(ctx, call, 1, "app");
+    reply(ctx, port, call, 12, 5, 28, 0);
+    reply(ctx, port, request(ctx, port, 30, 62, 3, 0), 6, 64, 0, 0);
+    reply(ctx, port, request(ctx, port, 18, 64, 0, 0), 0, 0, 0, 0);
+    call = request(ctx, port, 31, 62, 3, 4);
+    field(ctx, call, 1, "app");
+    field(ctx, call, 2, "../x");
+    reply(ctx, port, call, 0, 0, 0, 0);
+    reply(ctx, port, request(ctx, port, 1, 62, 3, 0), 7, 65, 0, 0);
+    reply(ctx, port, request(ctx, port, 27, 65, 3, 0), 6, 66, 0, 0);
+    reply(ctx, port, request(ctx, port, 18, 66, 0, 0), 0, 0, 0, 0);
+    reply(ctx, port, request(ctx, port, 20, 65, 0, 0), 0, 0, 0, 0);
+    reply(ctx, port, request(ctx, port, 20, 62, 0, 0), 0, 0, 0, 0);
+    reply(ctx, port, request(ctx, port, 20, 61, 0, 0), 0, 0, 0, 0);
+    *result = 1;
+    return 0;
+}
+
+static void denied(Outcome r) {
+    assert(!r.status && r.error == 2 && !r.value && !r.written);
+}
+
+static void views(Word ctx) {
+    Buffer sub = {"sub", 3, 0}, app = {"app", 3, 0}, bin = {"bin", 3, 0};
+    Buffer bad = {"a/b", 3, 0}, target = {"../x", 4, 0}, nul = {"a\0b", 3, 0};
+    char name[35] = "tmp", bytes[5] = "!";
+    Buffer tmp = {name, 3, sizeof name}, buf = {bytes, 1, 4};
+    Word plain = ok(hirsel_core_provide_dir(ctx, 32, 0));
+    Word none = ok(hirsel_core_host_dir_restrict(ctx, plain, 0, 0));
+    assert(none && none != plain);
+    denied(hirsel_core_host_dir_restrict(ctx, plain, 1, 0));
+    denied(hirsel_core_host_dir_entry(ctx, 83, none, &app, &buf, 0));
+    hirsel_core_hostfile_drop(ctx, plain);
+    denied(hirsel_core_host_dir_restrict(ctx, none, 0, 0));
+
+    Word root = ok(hirsel_core_served_cell(ctx, 5, 160, 15));
+    Word task = spawn(ctx, root, views_server);
+    Word dir = ok(hirsel_core_host_op(ctx, 43, root, &sub, 0, 0));
+    Word temp = ok(hirsel_core_host_op(ctx, 7, dir, &tmp, 0, 0));
+    assert(dir && dir != 61 && temp && temp != 62 && dir != temp);
+    assert(tmp.len == 5 && !memcmp(name, "tmpA7", 5));
+    Word file = ok(hirsel_core_host_op(ctx, 0, temp, &app, 3, 0));
+    assert(file && file != 63);
+    denied(hirsel_core_host_dir_restrict(ctx, file, 0, 0));
+    denied(hirsel_core_host_dir_entry(ctx, 82, file, NULL, NULL, 0));
+    assert(!ok(hirsel_core_host_op(ctx, 4, file, NULL, 0, 0)));
+    assert(ok(hirsel_core_host_op(ctx, 172, file, NULL, 0, 0)) == 1);
+    ok(hirsel_core_host_op(ctx, 5, file, NULL, 0, 0));
+    StatOutcome stat = hirsel_core_host_stat(ctx, 47, file, NULL, 0, 0);
+    assert(ok(stat.outcome) == 123 && !stat.outcome.kind);
+    assert(stat.outcome.written == UINT64_MAX && stat.inode == 4294967297UL);
+    ok(hirsel_core_host_op(ctx, 3, file, NULL, 0, 0));
+    assert(hirsel_core_host_stat(ctx, 47, file, NULL, 0, 0).outcome.error == 4);
+    denied(hirsel_core_host_dir_entry(ctx, 214, dir | (1UL << 62), &tmp, &bin, 0));
+    ok(hirsel_core_host_dir_entry(ctx, 214, dir, &tmp, &bin, 0));
+
+    Word view = ok(hirsel_core_host_dir_restrict(ctx, temp, 3, 0));
+    Word links = ok(hirsel_core_host_dir_restrict(ctx, view, 1, 0));
+    assert(view != temp && links != view);
+    denied(hirsel_core_host_dir_restrict(ctx, links, 2, 0));
+    denied(hirsel_core_host_dir_restrict(ctx, temp, 16, 0));
+    denied(hirsel_core_host_dir_entry(ctx, 81, view, &bad, NULL, 0));
+    denied(hirsel_core_host_dir_entry(ctx, 84, view, &app, NULL, 0));
+    denied(hirsel_core_host_dir_entry(ctx, 85, view, &app, &target, 0));
+    Word regular = ok(hirsel_core_host_dir_entry(ctx, 81, view, &app, NULL, 0));
+    assert(regular && regular != file && regular != 63);
+    denied(hirsel_core_host_op(ctx, 2, regular, &app, 0, 0));
+    assert(ok(hirsel_core_host_dir_entry(ctx, 82, regular, NULL, NULL, 0)) == 1);
+    hirsel_core_hostfile_drop(ctx, regular);
+    assert(hirsel_core_host_dir_entry(ctx, 83, links, &app, &buf, 0).error == 6);
+    assert(buf.len == 1 && bytes[1] == 0);
+    buf.cap = sizeof bytes;
+    assert(ok(hirsel_core_host_dir_entry(ctx, 83, links, &app, &buf, 0)) == 4);
+    assert(buf.len == 5 && !memcmp(bytes, "!../x", 5));
+    Outcome failed = hirsel_core_host_dir_entry(ctx, 84, temp, &app, NULL, 0);
+    assert(!failed.status && failed.error == (5 | (28UL << 32)) && failed.written == 1 && !failed.value);
+    Word created = ok(hirsel_core_host_dir_entry(ctx, 84, temp, &app, NULL, 0));
+    denied(hirsel_core_host_dir_entry(ctx, 82, created, NULL, NULL, 0));
+    ok(hirsel_core_host_op(ctx, 3, created, NULL, 0, 0));
+    denied(hirsel_core_host_dir_entry(ctx, 85, temp, &app, &nul, 0));
+    ok(hirsel_core_host_dir_entry(ctx, 85, temp, &app, &target, 0));
+
+    Word ro = ok(hirsel_core_host_dir_restrict(ctx, links | (1UL << 62), 1, 0));
+    Word child = ok(hirsel_core_host_op(ctx, 43, ro, &sub, 0, 0));
+    assert((ro & child & (1UL << 62)) != 0);
+    denied(hirsel_core_host_dir_restrict(ctx, child, 2, 0));
+    denied(hirsel_core_host_op(ctx, 0, child, &app, 3, 0));
+    Word other = ok(hirsel_core_host_dir_entry(ctx, 81, child, &app, NULL, 0));
+    denied(hirsel_core_host_dir_entry(ctx, 82, other, NULL, NULL, 0));
+    ok(hirsel_core_host_op(ctx, 3, other, NULL, 0, 0));
+    hirsel_core_hostfile_drop(ctx, child);
+    hirsel_core_hostfile_drop(ctx, temp);
+    denied(hirsel_core_host_dir_restrict(ctx, view, 0, 0));
+    hirsel_core_hostfile_drop(ctx, dir);
+    Word value = 0;
+    Join j = hirsel_core_join(ctx, task, &value, 1);
+    assert(!j.status && !j.kind && value == 1);
+    hirsel_core_hostfile_drop(ctx, root);
+}
+
+static uint8_t invalid_link(Word ctx, Word *result, Word *input) {
+    (void)result;
+    Word call = request(ctx, *input, 29, 0, 3, 4);
+    fill(ctx, *input, call, "x\0y", 3, 3);
+    Outcome r = hirsel_core_port_reply(ctx, *input, call, 3, 3, 0, 0, 0, 0, 0, 0);
+    assert(r.status == 1);
+    return r.status;
+}
+
+static uint8_t short_temp(Word ctx, Word *result, Word *input) {
+    (void)result;
+    char bytes[32] = "!";
+    Buffer buf = {bytes, 1, sizeof bytes};
+    Outcome r = hirsel_core_host_op(ctx, 7, *input, &buf, 0, 19);
+    assert(r.status == 1 && buf.len == 1 && bytes[1] == 0);
+    return r.status;
+}
+
+static void rejected_views(Word ctx) {
+    Word port = ok(hirsel_core_served_cell(ctx, 5, 64, 1));
+    Word task = spawn(ctx, port, invalid_link);
+    char bytes[5] = "!";
+    Buffer app = {"app", 3, 0}, buf = {bytes, 1, sizeof bytes};
+    Outcome r = hirsel_core_host_dir_entry(ctx, 83, port, &app, &buf, 0);
+    assert(!r.status && r.error == 4 && !r.value && !r.written);
+    assert(buf.len == 1 && !memcmp(bytes, "!\0\0\0", 5));
+    Word value = 0;
+    Join j = hirsel_core_join(ctx, task, &value, 1);
+    assert(!j.status && j.kind == 1 && j.causes);
+    hirsel_core_causes_drop(j.causes);
+    task = spawn(ctx, port, short_temp);
+    j = hirsel_core_join(ctx, task, &value, 1);
+    assert(!j.status && j.kind == 1 && j.causes);
+    Word *cause = (Word *)j.causes;
+    assert(cause[2] == (1UL << 63) + 1 && cause[3] == 19);
+    hirsel_core_causes_drop(j.causes);
+    hirsel_core_hostfile_drop(ctx, port);
+}
+
 static uint8_t run(Word ctx, Word cfg, Word out) {
     (void)cfg;
     (void)out;
@@ -252,6 +430,8 @@ static uint8_t run(Word ctx, Word cfg, Word out) {
     Join j = hirsel_core_join(ctx, task, &value, 1);
     assert(!j.status && !j.kind && value == 1);
     cancelled_stat(ctx, dir);
+    views(ctx);
+    rejected_views(ctx);
     hirsel_core_hostfile_drop(ctx, dir);
     for (fault = 0; fault <= 4; fault++) rejected(ctx, &target);
     return 0;
@@ -261,5 +441,5 @@ int main(void) {
     Word params[] = {9, 0};
     Word input[40] = {1048576, [5] = 1UL << 9, [7] = (Word)params, [8] = 1};
     assert(!hirsel_core_os_run(input, 0, run));
-    puts("Served Dir fields, file lifecycle, fills, rename, stat, listing, release and errors passed");
+    puts("Served Dir views, nested handles, locks, links, fills, rename, stat, listing, release and errors passed");
 }
