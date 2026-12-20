@@ -5,12 +5,8 @@ pub mod abi_layout;
 mod apple_records;
 pub mod charge;
 pub mod component;
-pub mod compute_rt;
-#[cfg(test)]
-mod contained_ledger;
 #[doc(hidden)]
 pub mod contained_witness;
-mod continuation;
 pub mod cross;
 pub mod driver_abi;
 pub mod event;
@@ -20,7 +16,6 @@ pub mod isa;
 pub mod law;
 pub mod map_hash;
 pub mod map_index;
-mod pieces;
 mod recipe;
 mod shape;
 pub mod show;
@@ -31,13 +26,8 @@ pub mod storage;
 mod target;
 pub mod writer;
 
-pub use continuation::{Frames, Point, frames, spare_words};
-pub use foreign::{foreign_cleanup, foreign_kind, next_foreign_handle};
-pub use pieces::{LEAF_PIECES, holed_pieces, leaf_pieces};
-pub use target::{
-    AppleRecord, Arch, BuildTarget, CAbi, CExtension, ContextArgument, ObjectFormat, Os,
-    OutputKind, Target, c_extension,
-};
+pub use foreign::{foreign_kind, next_foreign_handle};
+pub use target::{AppleRecord, Arch, BuildTarget, ObjectFormat, Os, OutputKind, Target};
 
 pub fn intern_shape<K: Eq + std::hash::Hash, S: std::hash::BuildHasher>(
     shapes: &mut Vec<Row>,
@@ -56,13 +46,10 @@ pub fn intern_shape<K: Eq + std::hash::Hash, S: std::hash::BuildHasher>(
     }
 }
 
+use recipe::Pos;
 pub use recipe::{
-    CField, CLOSURE_CARRIER, CaseOps, Cleanup, Compact, CompactSet, ComputeError, DropRecipe,
-    Encoding, FieldDrop, Fixed, Layout, LayoutError, MapEntry, Niche, POINTER, PhysicalLayout, Pos,
-    Recipe, RecipeRow, RecipeScratch, SEQ_CARRIER, Size, Tag, case_of, case_word, cleanup_class,
-    column_strides, columns, compact_extent, compact_starts, compute, compute_budgeted, extend,
-    field_niche, field_size, held_size, map_entry, read_case, storage_free, tag_width, terminal,
-    word,
+    Cleanup, ComputeError, Encoding, Fixed, Layout, LayoutError, POINTER, PhysicalLayout, Recipe,
+    RecipeRow, Size, Tag, case_of, cleanup_class, columns, compute, compute_budgeted, field_size,
 };
 pub use shape::{
     Body, Carried, Case, Field, FieldTy, FuncRef, Handle, PtRef, RefMap, RefVisit, Repr, Row,
@@ -83,7 +70,7 @@ pub const FROZEN_STATIC_UNCHARGED: u64 = 1;
 /// Loaded String literal capacity tag; bit 63 stays clear for variant niches while odd heap capacities stay exact.
 pub const STRING_LITERAL_TAG: u64 = (1 << 62) | 1;
 
-pub const STRING_LITERAL_TAG_MASK: u64 = (1 << 63) | STRING_LITERAL_TAG;
+const STRING_LITERAL_TAG_MASK: u64 = (1 << 63) | STRING_LITERAL_TAG;
 
 pub const fn is_string_literal_capacity(capacity: u64) -> bool {
     capacity & STRING_LITERAL_TAG_MASK == STRING_LITERAL_TAG

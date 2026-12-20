@@ -12,15 +12,13 @@ enum Word {
 struct Feature {
     word: Word,
     bit: u32,
-    llvm: Option<&'static str>,
     cranelift: Option<&'static str>,
 }
 
-const fn cpu(word: Word, bit: u32, llvm: &'static str) -> Feature {
+const fn cpu(word: Word, bit: u32) -> Feature {
     Feature {
         word,
         bit,
-        llvm: Some(llvm),
         cranelift: None,
     }
 }
@@ -35,48 +33,36 @@ impl Feature {
 use Word::*;
 
 const BASE: &[Feature] = &[
-    cpu(BasicD, 0, "x87"),
-    cpu(BasicD, 8, "cx8"),
-    cpu(BasicD, 15, "cmov"),
-    cpu(BasicD, 23, "mmx"),
+    cpu(BasicD, 0),
+    cpu(BasicD, 8),
+    cpu(BasicD, 15),
+    cpu(BasicD, 23),
     // Linux x86-64 already runs with CR4.OSFXSR. CPUID also advertises FXSR.
-    cpu(BasicD, 24, "fxsr"),
-    cpu(BasicD, 25, "sse"),
-    cpu(BasicD, 26, "sse2"),
-    Feature {
-        word: ExtendedD,
-        bit: 11,
-        llvm: None,
-        cranelift: None,
-    },
+    cpu(BasicD, 24),
+    cpu(BasicD, 25),
+    cpu(BasicD, 26),
+    cpu(ExtendedD, 11),
 ];
 const SSE4: &[Feature] = &[
-    cpu(BasicC, 0, "sse3").with_cranelift("has_sse3"),
-    cpu(BasicC, 9, "ssse3").with_cranelift("has_ssse3"),
-    cpu(BasicC, 13, "cx16").with_cranelift("has_cmpxchg16b"),
-    cpu(BasicC, 19, "sse4.1").with_cranelift("has_sse41"),
-    cpu(BasicC, 20, "sse4.2").with_cranelift("has_sse42"),
-    // LLVM tracks CRC32 separately, but SSE4.2's CPUID bit covers the instruction.
-    cpu(BasicC, 20, "crc32"),
-    cpu(BasicC, 23, "popcnt").with_cranelift("has_popcnt"),
-    cpu(ExtendedC, 0, "sahf"),
+    cpu(BasicC, 0).with_cranelift("has_sse3"),
+    cpu(BasicC, 9).with_cranelift("has_ssse3"),
+    cpu(BasicC, 13).with_cranelift("has_cmpxchg16b"),
+    cpu(BasicC, 19).with_cranelift("has_sse41"),
+    cpu(BasicC, 20).with_cranelift("has_sse42"),
+    cpu(BasicC, 23).with_cranelift("has_popcnt"),
+    cpu(ExtendedC, 0),
 ];
 const AVX2: &[Feature] = &[
-    cpu(BasicC, 12, "fma"),
-    cpu(BasicC, 22, "movbe"),
-    cpu(BasicC, 26, "xsave"),
-    cpu(BasicC, 28, "avx"),
-    cpu(BasicC, 29, "f16c"),
-    cpu(ExtendedC, 5, "lzcnt"),
-    cpu(FeaturesB, 3, "bmi"),
-    cpu(FeaturesB, 5, "avx2"),
-    cpu(FeaturesB, 8, "bmi2"),
-    Feature {
-        word: AvxState,
-        bit: 0,
-        llvm: None,
-        cranelift: None,
-    },
+    cpu(BasicC, 12),
+    cpu(BasicC, 22),
+    cpu(BasicC, 26),
+    cpu(BasicC, 28),
+    cpu(BasicC, 29),
+    cpu(ExtendedC, 5),
+    cpu(FeaturesB, 3),
+    cpu(FeaturesB, 5),
+    cpu(FeaturesB, 8),
+    cpu(AvxState, 0),
 ];
 
 #[derive(Clone, Copy, Debug)]
@@ -86,7 +72,7 @@ pub struct Level {
     features: &'static [&'static [Feature]],
 }
 
-pub const X86_64_LEVELS: &[Level] = &[
+const X86_64_LEVELS: &[Level] = &[
     Level {
         number: 2,
         name: "x86-64-v2",
@@ -104,22 +90,6 @@ pub const X86_64_BASE: Level = X86_64_LEVELS[0];
 impl Level {
     fn features(self) -> impl Iterator<Item = Feature> {
         self.features.iter().flat_map(|group| group.iter().copied())
-    }
-
-    pub fn llvm_features(self) -> String {
-        let mut flags = String::new();
-        for name in self.features().filter_map(|feature| feature.llvm) {
-            if !flags.is_empty() {
-                flags.push(',');
-            }
-            flags.push('+');
-            flags.push_str(name);
-        }
-        flags
-    }
-
-    pub fn llvm_function_features(self) -> String {
-        format!("{},+reserve-r15", self.llvm_features())
     }
 
     pub fn cranelift_features(self) -> impl Iterator<Item = &'static str> {
@@ -208,23 +178,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn x86_64_detection_and_emission_share_psabi_levels() {
-        let expected = [
-            "cmov crc32 cx16 cx8 fxsr mmx popcnt sahf sse sse2 sse3 sse4.1 sse4.2 ssse3 x87",
-            "avx avx2 bmi bmi2 cmov crc32 cx16 cx8 f16c fma fxsr lzcnt mmx movbe popcnt sahf sse sse2 sse3 sse4.1 sse4.2 ssse3 x87 xsave",
-        ];
+    fn x86_64_detection_requires_each_psabi_feature() {
         let ids: Vec<_> = X86_64_LEVELS.iter().map(|row| row.number).collect();
         assert_eq!(ids, [2, 3]);
-        assert_eq!(X86_64_LEVELS.len(), expected.len());
-        for (level, expected) in X86_64_LEVELS.iter().zip(expected) {
-            let flags = level.llvm_features();
-            let mut flags: Vec<_> = flags
-                .split(',')
-                .map(|flag| flag.strip_prefix('+').unwrap())
-                .collect();
-            flags.sort_unstable();
-            assert_eq!(flags.join(" "), expected);
-
+        for level in X86_64_LEVELS {
             let full = || Registers {
                 basic_c: u32::MAX,
                 basic_d: u32::MAX,

@@ -6,7 +6,8 @@ use crate::{Encoding, PhysicalLayout, Scalar};
 use std::ffi::c_void;
 
 pub const DETAIL_BYTES: usize = 256;
-pub const ASSERT_DETAIL_BYTES: usize = DETAIL_BYTES - 1;
+#[cfg(feature = "abort-renderer")]
+const ASSERT_DETAIL_BYTES: usize = DETAIL_BYTES - 1;
 
 #[derive(Clone, Copy, Debug)]
 pub struct AbortDetail {
@@ -66,29 +67,13 @@ unsafe extern "C" fn read<M: Memory>(ctx: *const c_void, at: u64, into: *mut u8,
     unsafe { (&*ctx.cast::<M>()).read(at, std::slice::from_raw_parts_mut(into, len as usize)) };
 }
 
-/// Render an encoded [`Show::abort_program`] into prepaid storage.
-///
-/// # Safety
-/// `program` must be the program for the live, valid value at `value`. All
-/// addresses implied by the program and the value's carriers must be readable
-/// through `memory`.
-#[cfg(feature = "abort-renderer")]
-pub unsafe fn render_abort<M: Memory>(
-    detail: &mut AbortDetail,
-    program: &[u8],
-    value: u64,
-    memory: &M,
-) {
-    // SAFETY: detail owns the output array, and the caller supplies the live operand.
-    detail.len = unsafe { render_abort_into(&raw mut detail.bytes, program, value, memory) } as u16;
-}
-
 /// Render into an array that may be uninitialized. Returns the length of the
 /// initialized UTF-8 prefix.
 ///
 /// # Safety
 /// The caller must own exclusive writable access to the whole output array.
-/// The program and value must meet the requirements of [`render_abort`].
+/// `program` must describe the live value at `value`. All addresses implied
+/// by the program and the value's carriers must be readable through `memory`.
 #[cfg(feature = "abort-renderer")]
 pub unsafe fn render_abort_into<M: Memory>(
     bytes: *mut [u8; DETAIL_BYTES],
@@ -109,12 +94,12 @@ pub unsafe fn render_abort_into<M: Memory>(
 }
 
 /// Render a failed `assert(l OP r)`'s detail (PROG-3) from both operands of one
-/// [`Show::operand`] program into `ASSERT_DETAIL_BYTES` of `bytes`. `op` numbers
+/// display program into `ASSERT_DETAIL_BYTES` of `bytes`. `op` numbers
 /// `== != < <= > >=` from 0. Returns the length of the initialized UTF-8 prefix.
 ///
 /// # Safety
 /// The caller owns at least `ASSERT_DETAIL_BYTES` writable bytes at `bytes`, and
-/// both operands meet the requirements of [`render_abort`] for `program`.
+/// both operands meet the requirements of [`render_abort_into`] for `program`.
 #[cfg(feature = "abort-renderer")]
 pub unsafe fn render_assert_into<M: Memory>(
     bytes: *mut u8,
@@ -136,24 +121,6 @@ pub unsafe fn render_assert_into<M: Memory>(
             read::<M>,
         ) as usize
     }
-}
-
-/// [`render_assert_into`] into a detail.
-///
-/// # Safety
-/// As for [`render_assert_into`].
-#[cfg(feature = "abort-renderer")]
-pub unsafe fn render_assert<M: Memory>(
-    detail: &mut AbortDetail,
-    program: &[u8],
-    operands: [u64; 2],
-    op: u8,
-    memory: &M,
-) {
-    // SAFETY: detail owns the output array, and the caller supplies the live operands.
-    detail.len =
-        unsafe { render_assert_into(detail.bytes.as_mut_ptr(), program, operands, op, memory) }
-            as u16;
 }
 
 impl Show {

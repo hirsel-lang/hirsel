@@ -36,23 +36,6 @@ fn size(recipes: &[RecipeRow], field: &FieldTy, w: Width) -> Option<Size> {
     })
 }
 
-pub fn lookup_table(
-    rows: &[crate::Row],
-    recipes: &[RecipeRow],
-    output: crate::TypeRef,
-) -> Option<Vec<u8>> {
-    let [field] = rows.get(output.index())?.fields(Some(1))? else {
-        return None;
-    };
-    let FieldTy::View(payload) = &field.ty else {
-        return None;
-    };
-    let FieldTy::Locator(target) = &**payload else {
-        return None;
-    };
-    table(recipes, target)
-}
-
 pub fn table(recipes: &[RecipeRow], element: &FieldTy) -> Option<Vec<u8>> {
     let mut words = vec![0; 3];
     for w in Width::ALL {
@@ -186,18 +169,6 @@ pub fn skip(
     };
     walk.field(walk.entry(choice)?)?;
     Some(walk.at)
-}
-
-pub fn close_table(
-    rows: &[crate::Row],
-    recipes: &[RecipeRow],
-    row: crate::TypeRef,
-) -> Option<Vec<u8>> {
-    match super::clone::locator_target(rows, row)? {
-        FieldTy::SeqSpan(_) => Some(u64::MAX.to_le_bytes().to_vec()),
-        FieldTy::IndexedSpan(e) => table(recipes, e),
-        _ => None,
-    }
 }
 
 pub fn plain_stride(

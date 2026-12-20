@@ -25,20 +25,6 @@ fn a_one_payload_variant_takes_its_payloads_size_and_keeps_its_charge() {
     assert_eq!(sizes, vec![8, 24, 16, 2, 8, 40]);
     assert_eq!(r[0].logical_size, Some(16));
     assert_eq!(fixed(&r[5]).offsets[0], vec![0, 8, 16, 24, 32]);
-    let wasm = BuildTarget::Wasm32
-        .physical_layout()
-        .recipes(&shapes)
-        .unwrap();
-    assert_eq!(
-        wasm.iter().map(|r| fixed(r).size).collect::<Vec<_>>(),
-        [4, 24, 16, 2, 4, 32]
-    );
-    assert_eq!(fixed(&wasm[0]).tag.unwrap().width, 4);
-    assert_eq!(fixed(&wasm[1]).tag.unwrap().offset, 16);
-    assert_eq!(fixed(&wasm[5]).offsets[0], [0, 8, 24, 28, 16]);
-    for (native, wasm) in r.iter().zip(wasm) {
-        assert_eq!(native.logical_size, wasm.logical_size);
-    }
 }
 
 #[test]

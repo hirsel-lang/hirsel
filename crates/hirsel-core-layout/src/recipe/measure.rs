@@ -54,13 +54,12 @@ pub(super) fn logical_size(
 }
 
 pub(super) fn measure<'r>(
-    physical: PhysicalLayout,
     shapes: &[Row],
     holder: Repr,
     ty: &FieldTy,
     get: &dyn Fn(TypeRef) -> &'r Recipe,
 ) -> Result<(u64, u64, u64), MeasureError> {
-    let pointer = physical.pointer_bytes();
+    let pointer = POINTER;
     let stable = holder == Repr::Region;
     Ok(match ty {
         FieldTy::Scalar(s) => (s.size(), s.size(), s.size()),
@@ -92,7 +91,7 @@ pub(super) fn measure<'r>(
                     "an inline array holds plain or own values (SEM-9)",
                 ));
             }
-            let (size, align, logical) = measure(physical, shapes, holder, e, get)?;
+            let (size, align, logical) = measure(shapes, holder, e, get)?;
             let logical = logical
                 .checked_mul(*n)
                 .ok_or_else(|| MeasureError::LogicalRange(u128::from(logical) * u128::from(*n)))?;
@@ -167,7 +166,7 @@ pub(super) fn measure<'r>(
         FieldTy::View(t) => match **t {
             FieldTy::Ptr(_) => (pointer, pointer, 8),
             FieldTy::Inline(c) if matches!(shapes[c.index()].repr, Repr::Compact(_)) => (32, 8, 16),
-            _ => measure(physical, shapes, Repr::Own, t, get)?,
+            _ => measure(shapes, Repr::Own, t, get)?,
         },
         FieldTy::Handle(Handle::Capability) => (8, 8, 8),
         _ if stable => {

@@ -18,12 +18,6 @@ pub struct RecordPlan {
 }
 
 impl RecordPlan {
-    pub fn encode(self) -> u64 {
-        debug_assert!(self.case < (1 << 24));
-        debug_assert!(self.fields < (1 << 24));
-        u64::from(self.is_variant) | (self.tag_width << 8) | (self.case << 16) | (self.fields << 40)
-    }
-
     pub fn decode(word: u64) -> Self {
         Self {
             is_variant: (word & 255) != 0,
@@ -282,7 +276,7 @@ fn word_at(table: &[u8], index: usize) -> Option<u64> {
     Some(u64::from_le_bytes(bytes))
 }
 
-pub fn run_plain(
+fn run_plain(
     table: &[u8],
     mut pc: usize,
     src_base: u64,

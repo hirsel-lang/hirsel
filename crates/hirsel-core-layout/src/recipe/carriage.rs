@@ -52,7 +52,7 @@ pub(super) fn carries(shapes: &[Row], shape: &Shape) -> bool {
 }
 
 /// Single scalar word a fixed own/region variant occupies, if any (fieldless direct tag or one-field niche).
-pub fn word(shapes: &[Row], shape: &Shape) -> Option<Scalar> {
+fn word(shapes: &[Row], shape: &Shape) -> Option<Scalar> {
     spare_word(shapes, shape).map(|(s, _)| s)
 }
 

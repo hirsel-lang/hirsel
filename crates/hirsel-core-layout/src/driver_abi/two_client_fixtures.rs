@@ -10,9 +10,8 @@ use crate::driver_abi::inventory::{
 };
 use crate::driver_abi::{
     DriverAbiError, ExtendedDeclarations, HandleError, HandleTable, OperationParam,
-    OperationSignature, PROVIDER_POLICY_MAX, PackageEncoding, PackageExtensionFacts, ParamMode,
-    ProviderAbi, ProviderBinding, ProviderGrantRequest, ProviderInputDecl, ProviderOperationDecl,
-    ProviderProtocolDecl,
+    OperationSignature, PackageEncoding, PackageExtensionFacts, ParamMode, ProviderAbi,
+    ProviderBinding, ProviderInputDecl, ProviderOperationDecl, ProviderProtocolDecl,
 };
 use hirsel_core_ids::field_bounds::{BoundEndpoint, FieldBoundDecl};
 
@@ -426,32 +425,6 @@ fn independent_provider_declarations_round_trip_canonically() {
     reversed.provider_inputs.reverse();
     reversed.provider_operations.reverse();
     assert_eq!(reversed.canonical().unwrap().encode(), bytes);
-
-    // Valid bounded grant requests for Named and Singleton inputs pass ABI validation.
-    let channel_req = ProviderGrantRequest {
-        provider: "widget_provider".into(),
-        input: "channel".into(),
-        parameter: "channel".into(),
-        policy: b"mode=append".to_vec(),
-    };
-    let quota_req = ProviderGrantRequest {
-        provider: "widget_provider".into(),
-        input: "quota".into(),
-        parameter: "quota".into(),
-        policy: b"limit=64".to_vec(),
-    };
-    assert_eq!(channel_req.validate(), Ok(()));
-    assert_eq!(quota_req.validate(), Ok(()));
-
-    // Oversized policy payload (> PROVIDER_POLICY_MAX) is refused by real ABI validation.
-    let oversized = ProviderGrantRequest {
-        policy: vec![0xaa; PROVIDER_POLICY_MAX + 1],
-        ..channel_req
-    };
-    assert!(matches!(
-        oversized.validate(),
-        Err(DriverAbiError::Invalid(_))
-    ));
 }
 
 #[test]

@@ -18,27 +18,34 @@ pub fn compute_budgeted<E>(
         + 16;
     let base = shapes.len().checked_mul(per_shape).unwrap_or(usize::MAX);
     charge(base).map_err(ComputeError::Budget)?;
-    let mut recipes = Vec::new();
-    let mut scratch = RecipeScratch::default();
-    let mut budget_error: Option<E> = None;
-    let result = scratch.extend_with(shapes, &mut recipes, |_, make| {
-        if let Err(err) = charge(size_of::<Recipe>()) {
-            budget_error = Some(err);
-            return Err(LayoutError::Cycle { ty: String::new() });
-        }
-        let r = make()?;
-        let extra = recipe_heap_bytes(&r);
-        if let Err(err) = charge(extra) {
-            budget_error = Some(err);
-            return Err(LayoutError::Cycle { ty: String::new() });
-        }
-        Ok(RecipeRow::new(r))
-    });
-    if let Some(err) = budget_error {
-        return Err(ComputeError::Budget(err));
+    let mut state = vec![State::Todo; shapes.len()];
+    let mut order = Vec::with_capacity(shapes.len());
+    let mut stack = Vec::new();
+    for i in 0..shapes.len() {
+        visit(
+            shapes,
+            TypeRef(i as u32),
+            &mut state,
+            &mut order,
+            &mut stack,
+        )
+        .map_err(ComputeError::Layout)?;
     }
-    result.map_err(ComputeError::Layout)?;
-    Ok(recipes)
+    let mut out = Computed {
+        rows: vec![None; shapes.len()],
+        effects: Default::default(),
+    };
+    for t in order {
+        charge(size_of::<Recipe>()).map_err(ComputeError::Budget)?;
+        let row = recipe(shapes, t, &out).map_err(ComputeError::Layout)?;
+        charge(recipe_heap_bytes(&row)).map_err(ComputeError::Budget)?;
+        out.rows[t.index()] = Some(RecipeRow::new(row));
+    }
+    Ok(out
+        .rows
+        .into_iter()
+        .map(|row| row.expect("visited"))
+        .collect())
 }
 
 fn recipe_heap_bytes(recipe: &Recipe) -> usize {

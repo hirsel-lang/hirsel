@@ -83,15 +83,6 @@ impl HeaderParam {
     }
 }
 
-/// The checked header of a PROG-3 function returning `Result[ok, error]`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct FunctionHeader {
-    pub function: FunctionIdentity,
-    pub params: Vec<HeaderParam>,
-    pub ok: ClosedType,
-    pub error: ClosedType,
-}
-
 /// Who may invoke an export.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Call {

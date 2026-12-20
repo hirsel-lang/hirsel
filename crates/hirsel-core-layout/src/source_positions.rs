@@ -2,21 +2,15 @@
 pub const TAG: u8 = 0xff;
 pub const POINTS_TAG: u8 = 0xfe;
 pub const SOURCE_ROW_BYTES: usize = 72;
-pub const DIGEST_OFFSET: usize = 40;
-pub const TABLE_SYMBOL: &str = "hirsel_core_logical_source_table_v1";
+const DIGEST_OFFSET: usize = 40;
 pub const ELF_SECTION: &str = ".rodata.hirsel_sites";
-pub const MACHO_SECTION: &str = "__hirsel_sites";
 pub const LINKED_TABLE: usize = usize::MAX;
-pub const LINKED_TABLE_SYMBOL: &str = "hirsel_core_linked_source_table_v2";
 
 // Require the runtime decoder, not a schema-only copy of this crate.
 #[cfg(feature = "abort-renderer")]
 #[unsafe(export_name = "hirsel_core_linked_source_table_v2")]
 pub static LINKED_DECODER: u8 = TAG;
 
-pub const LINKED_TABLE_START: &str = "__hirsel_linked_source_points";
-pub const LINKED_POINT_PREFIX: &str = ".hirsel.site_point.";
-pub const LINKED_FILE_SECTION: &str = ".hirsel.site_file";
 pub const LINKED_HEADER_BYTES: usize = 24;
 pub const LINKED_TAG: u64 = u64::MAX - 1;
 /// Linked site words stay below 2^31 so codegen emits 32-bit sign-extended immediates; 0 means no site.
@@ -28,16 +22,6 @@ pub fn linked_table_len(header: &[u8; LINKED_HEADER_BYTES]) -> Option<usize> {
         return None;
     }
     usize::try_from(u64::from_le_bytes(header[8..16].try_into().unwrap())).ok()
-}
-
-/// Each live file starts with zero and a relative file reference. Point
-/// records are independently collected, so each uses its own absolute site.
-pub fn linked_point(site: u64, line: u32, column: u32) -> Vec<u8> {
-    let mut bytes = Vec::new();
-    for word in [site, u64::from(line), u64::from(column)] {
-        push_uleb(&mut bytes, word);
-    }
-    bytes
 }
 
 pub fn linked_position(bytes: &[u8], site: u64) -> Option<(&str, u32, u32)> {
@@ -115,49 +99,6 @@ pub fn position(markers: &[u8], offset: usize) -> (usize, usize) {
 const POINTS_PER_BLOCK: u32 = 64;
 const BLOCK_ROW_BYTES: usize = size_of::<u32>() + size_of::<u64>();
 const INLINE_COLUMNS: u64 = 64;
-
-pub fn encode_points(points: &[(u32, (u32, u32))]) -> Vec<u8> {
-    let blocks = points.chunk_by(|a, b| a.0 / POINTS_PER_BLOCK == b.0 / POINTS_PER_BLOCK);
-    let count = blocks.clone().count();
-    let header = 1 + size_of::<u32>();
-    let directory = count * BLOCK_ROW_BYTES;
-    let mut output = vec![0; header + directory];
-    output[0] = POINTS_TAG;
-    output[1..header].copy_from_slice(&(count as u32).to_le_bytes());
-    for (row, points) in blocks.enumerate() {
-        let block = points[0].0 / POINTS_PER_BLOCK;
-        let offset = (output.len() - 1) as u64;
-        let slot = header + row * BLOCK_ROW_BYTES;
-        output[slot..slot + 4].copy_from_slice(&block.to_le_bytes());
-        output[slot + 4..slot + BLOCK_ROW_BYTES].copy_from_slice(&offset.to_le_bytes());
-        let mask = points.iter().fold(0u64, |mask, (ordinal, _)| {
-            mask | (1 << (ordinal % POINTS_PER_BLOCK))
-        });
-        output.extend_from_slice(&mask.to_le_bytes());
-        let (mut last_line, mut last_column) = (0, 0);
-        for &(_, (line, column)) in points {
-            let lines = u64::from(line - last_line);
-            let column_value = u64::from(column);
-            if lines == 0 {
-                let delta = u64::from(column - last_column);
-                if (1..INLINE_COLUMNS).contains(&delta) {
-                    output.push(delta as u8);
-                } else {
-                    output.push(0);
-                    push_uleb(&mut output, delta << 1);
-                }
-            } else if lines <= 3 && (1..=INLINE_COLUMNS).contains(&column_value) {
-                output.push((lines * INLINE_COLUMNS + column_value - 1) as u8);
-            } else {
-                output.push(0);
-                push_uleb(&mut output, (lines << 1) | 1);
-                push_uleb(&mut output, column_value);
-            }
-            (last_line, last_column) = (line, column);
-        }
-    }
-    output
-}
 
 pub fn point_position(points: &[u8], ordinal: usize) -> Option<(usize, usize)> {
     let ordinal = u32::try_from(ordinal).ok()?;
@@ -249,7 +190,7 @@ pub fn encode_source_table(rows: &[(&str, u64, &[u8], [u8; 32])]) -> Vec<u8> {
     out
 }
 
-pub fn encode_source_rows(rows: &[(&str, u64, &[u8], [u8; 32])]) -> Vec<u8> {
+fn encode_source_rows(rows: &[(&str, u64, &[u8], [u8; 32])]) -> Vec<u8> {
     let mut body = vec![0u8; SOURCE_ROW_BYTES * rows.len()];
     for (index, &(path, start, positions, digest)) in rows.iter().enumerate() {
         let row = SOURCE_ROW_BYTES * index;
@@ -264,11 +205,6 @@ pub fn encode_source_rows(rows: &[(&str, u64, &[u8], [u8; 32])]) -> Vec<u8> {
         }
     }
     body
-}
-
-pub fn replace_source_digest(table: &mut [u8], index: usize, digest: [u8; 32]) {
-    let row = 8 + SOURCE_ROW_BYTES * index;
-    table[row + DIGEST_OFFSET..row + SOURCE_ROW_BYTES].copy_from_slice(&digest);
 }
 
 pub fn validate_source_table(bytes: &[u8]) -> Result<(usize, &[u8]), &'static str> {
@@ -384,6 +320,58 @@ fn validate_points(points: &[u8]) -> Result<(), &'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn encode_points(points: &[(u32, (u32, u32))]) -> Vec<u8> {
+        let blocks = points.chunk_by(|a, b| a.0 / POINTS_PER_BLOCK == b.0 / POINTS_PER_BLOCK);
+        let count = blocks.clone().count();
+        let header = 1 + size_of::<u32>();
+        let directory = count * BLOCK_ROW_BYTES;
+        let mut output = vec![0; header + directory];
+        output[0] = POINTS_TAG;
+        output[1..header].copy_from_slice(&(count as u32).to_le_bytes());
+        for (row, points) in blocks.enumerate() {
+            let block = points[0].0 / POINTS_PER_BLOCK;
+            let offset = (output.len() - 1) as u64;
+            let slot = header + row * BLOCK_ROW_BYTES;
+            output[slot..slot + 4].copy_from_slice(&block.to_le_bytes());
+            output[slot + 4..slot + BLOCK_ROW_BYTES].copy_from_slice(&offset.to_le_bytes());
+            let mask = points.iter().fold(0u64, |mask, (ordinal, _)| {
+                mask | (1 << (ordinal % POINTS_PER_BLOCK))
+            });
+            output.extend_from_slice(&mask.to_le_bytes());
+            let (mut last_line, mut last_column) = (0, 0);
+            for &(_, (line, column)) in points {
+                let lines = u64::from(line - last_line);
+                let column_value = u64::from(column);
+                if lines == 0 {
+                    let delta = u64::from(column - last_column);
+                    if (1..INLINE_COLUMNS).contains(&delta) {
+                        output.push(delta as u8);
+                    } else {
+                        output.push(0);
+                        push_uleb(&mut output, delta << 1);
+                    }
+                } else if lines <= 3 && (1..=INLINE_COLUMNS).contains(&column_value) {
+                    output.push((lines * INLINE_COLUMNS + column_value - 1) as u8);
+                } else {
+                    output.push(0);
+                    push_uleb(&mut output, (lines << 1) | 1);
+                    push_uleb(&mut output, column_value);
+                }
+                (last_line, last_column) = (line, column);
+            }
+        }
+        output
+    }
+
+    /// Each live file starts with zero and a relative file reference. Point
+    /// records are independently collected, so each uses its own absolute site.
+    fn linked_point(site: u64, line: u32, column: u32) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        for word in [site, u64::from(line), u64::from(column)] {
+            push_uleb(&mut bytes, word);
+        }
+        bytes
+    }
 
     #[test]
     fn advances_by_scalars_and_resets_after_lf() {

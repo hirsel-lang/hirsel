@@ -60,55 +60,6 @@ fn u(s: Scalar) -> FieldTy {
     FieldTy::Scalar(s)
 }
 #[test]
-fn map_group_masks_match_byte_loop() {
-    use map_index::{
-        DELETED, EMPTY, GROUP_WIDTH, match_mask, match_swar, vacant_mask, vacant_swar,
-    };
-    fn oracle(group: &[u8; GROUP_WIDTH], predicate: impl Fn(u8) -> bool) -> u16 {
-        let mut mask = 0;
-        for (lane, &byte) in group.iter().enumerate() {
-            if predicate(byte) {
-                mask |= 1 << lane;
-            }
-        }
-        mask
-    }
-
-    fn check(group: &[u8; GROUP_WIDTH], tag: u8) {
-        let matches = oracle(group, |byte| byte == tag);
-        assert_eq!(match_swar(group, tag), matches);
-        assert_eq!(match_mask(group, tag), matches);
-        let vacancies = oracle(group, |byte| byte & 0x80 != 0);
-        assert_eq!(vacant_swar(group), vacancies);
-        assert_eq!(vacant_mask(group), vacancies);
-    }
-
-    for tag in 0..=u8::MAX {
-        check(&[tag; GROUP_WIDTH], tag);
-        check(&[EMPTY; GROUP_WIDTH], tag);
-        check(&[DELETED; GROUP_WIDTH], tag);
-        let bytes = [
-            tag,
-            tag.wrapping_add(1),
-            tag.wrapping_sub(1),
-            DELETED,
-            EMPTY,
-        ];
-        let mut group = std::array::from_fn(|i| bytes[i % bytes.len()]);
-        check(&group, tag);
-        group.reverse();
-        check(&group, tag);
-        for lane in 0..GROUP_WIDTH {
-            for byte in 0..=u8::MAX {
-                group[lane] = byte;
-                check(&group, tag);
-            }
-            group[lane] = bytes[(GROUP_WIDTH - 1 - lane) % bytes.len()];
-        }
-    }
-}
-
-#[test]
 fn own_record_aligns_natively_and_charges_logically() {
     let r = compute(&[record(
         "R",
@@ -126,7 +77,6 @@ fn own_record_aligns_natively_and_charges_logically() {
         (vec![10, 0, 8], 16, 8)
     );
     assert_eq!(r[0].logical_size, Some(11));
-    assert_eq!(charge::boxed(11), Some(16));
     assert!(r[0].plain && r[0].drop.is_none());
 }
 
@@ -196,6 +146,29 @@ fn by_value_cycles_are_refused_and_collections_break_them() {
         vec![(1, 24), (0, 0)]
     );
     assert_eq!(fixed(&r[0]).size, 48);
+}
+
+#[test]
+fn budget_refusal_stops_before_publishing_dependent_recipes() {
+    let rows = [
+        record(
+            "Outer",
+            Repr::Own,
+            vec![field("inner", FieldTy::Inline(TypeRef(1)))],
+        ),
+        record("Inner", Repr::Own, vec![field("n", u(Scalar::U64))]),
+    ];
+    for limit in 0..5 {
+        let mut calls = 0;
+        let result = compute_budgeted(&rows, |_| {
+            calls += 1;
+            if calls > limit { Err(calls) } else { Ok(()) }
+        });
+        assert_eq!(result, Err(ComputeError::Budget(limit + 1)));
+        assert_eq!(calls, limit + 1);
+    }
+    let recipes = compute(&rows).unwrap();
+    assert_eq!(fixed(&recipes[0]).size, 8);
 }
 
 #[test]
@@ -300,6 +273,14 @@ fn le(bytes: &[u8], at: u64, n: u64) -> u64 {
         .fold(0u64, |acc, b| (acc << 8) | u64::from(*b))
 }
 
+fn compact_end(recipes: &[RecipeRow], row: u32, bytes: &[u8]) -> u64 {
+    let plan = writer::extent::table(recipes, &FieldTy::Inline(TypeRef(row))).unwrap();
+    writer::extent::skip(&plan, 4, 0, bytes.len() as u64, |at, n| {
+        le(bytes, at, n as u64)
+    })
+    .unwrap()
+}
+
 #[test]
 fn compact_record_walks_variable_fields_by_their_stored_lengths() {
     let entry = record(
@@ -315,7 +296,7 @@ fn compact_record_walks_variable_fields_by_their_stored_lengths() {
     let Layout::Compact(set) = &r[0].layout else {
         panic!()
     };
-    let c = set.declared();
+    let c = set.at(set.declared);
     assert_eq!(c.fields[0][0].pos, Pos::At(0));
     assert_eq!(c.fields[0][1].pos, Pos::At(8));
     assert_eq!(c.fields[0][2].pos, Pos::After { field: 1, plus: 0 });
@@ -325,13 +306,7 @@ fn compact_record_walks_variable_fields_by_their_stored_lengths() {
     b.extend([2, 0, 0, 0, 11, 0, 0, 0]);
     b.extend([2, 0, 0, 0, b'a', b'b']);
     b.extend([1, 0, 0, 0, b'c']);
-    let rw = |at| le(&b, at, 4);
-    let rt = |at, n| le(&b, at, n);
-    assert_eq!(compact_extent(&r, TypeRef(0), Width::U32, 0, &rw, &rt), 34);
-    assert_eq!(
-        compact_starts(&r, c, &c.fields[0], 0, &rw, &rt),
-        vec![0, 8, 15]
-    );
+    assert_eq!(compact_end(&r, 0, &b), 34);
 }
 
 #[test]
@@ -354,16 +329,11 @@ fn plain_elements_are_packed_and_only_packed_types_are_elements() {
     let Layout::Compact(set) = &r[1].layout else {
         panic!()
     };
-    let c = set.declared();
+    let c = set.at(set.declared);
     let mut b = vec![2, 0, 0, 0, 1, 0, 9, 2, 0, 8];
     b.extend([1, 0, 0, 0, 3, 0, 0, 0, 7, 0, 6]);
-    let rw = |at| le(&b, at, 4);
-    let rt = |at, n| le(&b, at, n);
-    assert_eq!(compact_extent(&r, TypeRef(1), Width::U32, 0, &rw, &rt), 21);
-    assert_eq!(
-        compact_starts(&r, c, &c.fields[0], 0, &rw, &rt),
-        vec![0, 10]
-    );
+    assert_eq!(c.fields[0][0].size, Size::FixedSpan { stride: 3 });
+    assert_eq!(compact_end(&r, 1, &b), 21);
     let refused = |elem: FieldTy, extra: Row| {
         let s = record("S", Repr::Compact(Width::U32), vec![field("xs", elem)]);
         assert!(matches!(
@@ -404,12 +374,7 @@ fn compact_variant_occupies_its_active_case_only() {
             9,
         ),
     ] {
-        let rw = |at| le(bytes, at, 4);
-        let rt = |at, n| le(bytes, at, n);
-        assert_eq!(
-            compact_extent(&r, TypeRef(0), Width::U32, 0, &rw, &rt),
-            extent
-        );
+        assert_eq!(compact_end(&r, 0, bytes), extent);
     }
 }
 
@@ -430,9 +395,7 @@ fn inline_compact_values_use_the_holders_width() {
     );
     let r = compute(&[name, row]).unwrap();
     let b = [2u8, 0, 0, 0, b'h', b'i', 7];
-    let rw = |at| le(&b, at, 4);
-    let rt = |at, n| le(&b, at, n);
-    assert_eq!(compact_extent(&r, TypeRef(1), Width::U32, 0, &rw, &rt), 7);
+    assert_eq!(compact_end(&r, 1, &b), 7);
 }
 
 #[test]
@@ -598,17 +561,10 @@ fn inline_arrays_hold_n_elements_without_a_block() {
 #[test]
 fn map_entries_share_the_own_tuple_layout() {
     let s = || FieldTy::Seq(Box::new(u(Scalar::U8)));
-    let e = |k, v| map_entry(&[], &[], &k, &v);
-    let want = |stride, meta, key, value| MapEntry {
-        stride,
-        align: 8,
-        meta,
-        key,
-        value,
-    };
-    assert_eq!(e(u(Scalar::U8), u(Scalar::U64)), want(24, 0, 16, 8));
-    assert_eq!(e(s(), u(Scalar::U16)), want(40, 24, 0, 32));
-    assert_eq!(e(u(Scalar::U16), u(Scalar::U8)), want(16, 0, 8, 10));
+    let e = |k, v| recipe::map_stride(&[], &[], &k, &v);
+    assert_eq!(e(u(Scalar::U8), u(Scalar::U64)), 24);
+    assert_eq!(e(s(), u(Scalar::U16)), 40);
+    assert_eq!(e(u(Scalar::U16), u(Scalar::U8)), 16);
 }
 
 #[test]
@@ -626,164 +582,33 @@ fn recursive_sequences_end_layout_dependencies() {
             vec![("Null", vec![]), ("Arr", vec![field("items", sequence)])],
         )])
         .unwrap();
+        let plan = writer::extent::table(&recipes, &FieldTy::Inline(TypeRef(0))).unwrap();
         for (width, word, sequential, indexed_size) in [
             (Width::U16, 2, 12, 18),
             (Width::U32, 4, 20, 32),
             (Width::U64, 8, 36, 60),
         ] {
             let bytes = if indexed { 3 + 3 * word } else { 3 + 2 * word };
-            let read = |offset| match offset {
+            let read = |offset, _| match offset {
+                0 => 1,
                 1 => 2,
                 n if n == 1 + word => bytes,
                 _ => panic!("unexpected header offset {offset}"),
             };
-            let extent = compact_extent(&recipes, TypeRef(0), width, 0, &read, &|_, _| 1);
-            assert_eq!(extent, if indexed { indexed_size } else { sequential });
+            let extent = writer::extent::skip(&plan, width.bytes(), 0, u64::MAX, read);
             assert_eq!(
-                compact_extent(
-                    &recipes,
-                    TypeRef(0),
-                    width,
-                    0,
-                    &|_| panic!("Null has no header"),
-                    &|_, _| 0
-                ),
-                1
+                extent,
+                Some(if indexed { indexed_size } else { sequential })
+            );
+            assert_eq!(
+                writer::extent::skip(&plan, width.bytes(), 0, 1, |off, _| {
+                    assert_eq!(off, 0);
+                    0
+                }),
+                Some(1)
             );
         }
     }
-}
-
-#[test]
-fn appended_layouts_keep_prefix_dependencies_and_refuse_atomically() {
-    let mut shapes = vec![record("Word", Repr::Own, vec![field("n", u(Scalar::U64))])];
-    let mut recipes = compute(&shapes).unwrap();
-    shapes.push(record(
-        "Pair",
-        Repr::Own,
-        vec![
-            field("word", FieldTy::Inline(TypeRef(0))),
-            field("byte", u(Scalar::U8)),
-        ],
-    ));
-    extend(&shapes, &mut recipes).unwrap();
-    assert_eq!(fixed(&recipes[1]).size, 16);
-    assert_eq!(fixed(&recipes[1]).offsets, vec![vec![0, 8]]);
-    assert_eq!(recipes[1].logical_size, Some(9));
-    shapes.push(variant(
-        "J",
-        Repr::Compact(Width::U32),
-        vec![
-            ("Null", vec![]),
-            (
-                "Arr",
-                vec![field(
-                    "items",
-                    FieldTy::SeqSpan(Box::new(FieldTy::Inline(TypeRef(2)))),
-                )],
-            ),
-        ],
-    ));
-    extend(&shapes, &mut recipes).unwrap();
-    assert_eq!(
-        compact_extent(
-            &recipes,
-            TypeRef(2),
-            Width::U32,
-            0,
-            &|_| panic!("Null has no sequence header"),
-            &|_, _| 0
-        ),
-        1
-    );
-    let before = recipes.clone();
-    shapes.push(record(
-        "Cycle",
-        Repr::Own,
-        vec![field("self", FieldTy::Inline(TypeRef(3)))],
-    ));
-    assert_eq!(
-        extend(&shapes, &mut recipes),
-        Err(LayoutError::Cycle { ty: "Cycle".into() })
-    );
-    assert_eq!(recipes, before);
-    shapes.pop();
-    shapes.push(record("Short", Repr::Own, vec![field("n", u(Scalar::U16))]));
-    extend(&shapes, &mut recipes).unwrap();
-    assert_eq!(fixed(&recipes[3]).size, 2);
-    assert_eq!(recipes, compute(&shapes).unwrap());
-}
-
-#[test]
-fn appended_layout_visit_state_is_linear_and_retry_resets_the_suffix() {
-    let mut scratch = RecipeScratch::default();
-    let mut shapes = Vec::new();
-    let mut recipes = Vec::new();
-    for n in 0..1024 {
-        shapes.push(record(
-            &format!("T{n}"),
-            Repr::Own,
-            vec![field("n", u(Scalar::U64))],
-        ));
-        scratch.extend(&shapes, &mut recipes).unwrap();
-    }
-    assert_eq!(scratch.initialized_rows, 1024);
-    assert_eq!(recipes, compute(&shapes).unwrap());
-    let before = recipes.clone();
-    shapes.push(record(
-        "Forward",
-        Repr::Own,
-        vec![field("next", FieldTy::Inline(TypeRef(1025)))],
-    ));
-    shapes.push(record(
-        "Cycle",
-        Repr::Own,
-        vec![field("self", FieldTy::Inline(TypeRef(1025)))],
-    ));
-    assert_eq!(
-        scratch.extend(&shapes, &mut recipes),
-        Err(LayoutError::Cycle { ty: "Cycle".into() })
-    );
-    assert_eq!(recipes, before);
-    shapes[1025] = record(
-        "Prefix",
-        Repr::Own,
-        vec![field("first", FieldTy::Inline(TypeRef(0)))],
-    );
-    scratch.extend(&shapes, &mut recipes).unwrap();
-    assert_eq!(recipes, compute(&shapes).unwrap());
-    assert_eq!(scratch.initialized_rows, 1028);
-
-    let first = shapes.len();
-    let key = TypeRef(0);
-    let local_box = || FieldTy::Box(key);
-    shapes.push(record(
-        "Order",
-        Repr::Own,
-        vec![
-            field("a", local_box()),
-            field("b", FieldTy::Seq(Box::new(u(Scalar::U8)))),
-        ],
-    ));
-    let mut invalid = record("Invalid", Repr::Own, vec![field("n", u(Scalar::U64))]);
-    Row::make_mut(&mut invalid).carried = Carried::Nothing;
-    shapes.push(invalid);
-    assert_eq!(
-        scratch.extend(&shapes, &mut recipes),
-        Err(LayoutError::Carried {
-            ty: "Invalid".into()
-        })
-    );
-    assert_eq!(recipes.len(), first);
-    shapes.pop();
-    shapes[first] = record(
-        "Order",
-        Repr::Own,
-        vec![field("a", local_box()), field("b", local_box())],
-    );
-    scratch.extend(&shapes, &mut recipes).unwrap();
-    let steps = &recipes[first].drop.as_ref().unwrap().fields[0];
-    assert_eq!([steps[0].field, steps[1].field], [0, 1]);
 }
 
 #[test]
@@ -941,7 +766,7 @@ fn option(name: &str, payload: FieldTy) -> Row {
 mod payload_layout;
 
 #[test]
-fn niche_words_round_trip_through_read_case_and_case_word() {
+fn niche_words_select_the_correct_case_at_payload_boundaries() {
     let shapes = [
         option("Option[bool]", u(Scalar::Bool)),
         option("Option[Option[bool]]", FieldTy::Inline(TypeRef(0))),
@@ -952,25 +777,25 @@ fn niche_words_round_trip_through_read_case_and_case_word() {
     let tag = |i: usize| fixed(&r[i]).tag.unwrap();
     let (inner, outer) = (tag(0), tag(1));
     assert_eq!((fixed(&r[1]).size, outer.offset, outer.width), (1, 0, 1));
-    assert_eq!(
-        (case_word(&inner, 0), case_word(&inner, 1)),
-        (Some(2), None)
-    );
-    assert_eq!(
-        (case_word(&outer, 0), case_word(&outer, 1)),
-        (Some(3), None)
-    );
+    let none = |start| Encoding::Niche {
+        dataful: 1,
+        first: 0,
+        last: 0,
+        start,
+    };
+    assert_eq!(inner.encoding, none(2));
+    assert_eq!(outer.encoding, none(3));
     assert_eq!([3, 2, 0, 1].map(|w| case_of(&outer, w)), [0, 1, 1, 1]);
     assert_eq!([2, 0, 1].map(|w| case_of(&inner, w)), [0, 1, 1]);
     let string = tag(2);
     assert_eq!((string.offset, string.width), (16, 8));
-    assert_eq!(case_word(&string, 0), Some(1 << 63));
+    assert_eq!(string.encoding, none(1 << 63));
     assert_eq!(
         [1 << 63, u64::MAX, 0, 7].map(|w| case_of(&string, w)),
         [0, 1, 1, 1]
     );
     let char_tag = tag(3);
-    assert_eq!(case_word(&char_tag, 0), Some(0x11_0000));
+    assert_eq!(char_tag.encoding, none(0x11_0000));
     assert_eq!(
         [0x11_0000, 0x10_FFFF].map(|w| case_of(&char_tag, w)),
         [0, 1]
@@ -1028,94 +853,14 @@ fn several_dataful_cases_share_one_niche_without_touching_it() {
                 "case {case}"
             );
         }
-        let word = case_word(&tag, case as u32).unwrap();
+        let word = (1_u64 << 63) + case as u64;
         assert_eq!(case_of(&tag, word), case as u32);
     }
-    assert_eq!(case_word(&tag, 3), None);
+    assert_eq!(case_of(&tag, (1 << 63) + 3), 3);
     assert_eq!(case_of(&tag, 5), 3);
     let plain = fixed(&r[1]);
     assert_eq!(plain.size, 24);
     assert_eq!(plain.tag.unwrap().encoding, Encoding::Direct);
-}
-
-#[test]
-fn suspended_frames_avoid_live_words_and_unfinished_arrays() {
-    use crate::{Point, frames};
-    let string = || FieldTy::Seq(Box::new(u(Scalar::U8)));
-    let node = || FieldTy::Box(TypeRef(0));
-    let tree = || FieldTy::Box(TypeRef(1));
-    let shapes = [
-        variant(
-            "Node",
-            Repr::Own,
-            vec![
-                ("Number", vec![field("n", u(Scalar::I64))]),
-                ("Variable", vec![field("name", string())]),
-                (
-                    "Binary",
-                    vec![
-                        field("op", u(Scalar::U8)),
-                        field("l", node()),
-                        field("r", node()),
-                    ],
-                ),
-                (
-                    "Assignment",
-                    vec![field("name", string()), field("v", node())],
-                ),
-            ],
-        ),
-        variant(
-            "Tree",
-            Repr::Own,
-            vec![("Leaf", vec![]), ("Fork", vec![field("kid", tree())])],
-        ),
-        record(
-            "Pair",
-            Repr::Own,
-            vec![
-                field("pad", u(Scalar::U64)),
-                field("l", tree()),
-                field("r", tree()),
-            ],
-        ),
-        record(
-            "Holder",
-            Repr::Own,
-            vec![field(
-                "xs",
-                FieldTy::Array(Box::new(FieldTy::Inline(TypeRef(2))), 2),
-            )],
-        ),
-    ];
-    let r = compute(&shapes).unwrap();
-    let at = |cursor, a, b, index, last| Point {
-        cursor,
-        a,
-        b,
-        index,
-        last,
-    };
-    let f = frames(&shapes, &r, TypeRef(0));
-    assert_eq!(
-        f.points,
-        [
-            at(1, 8, 16, None, false),
-            at(2, 0, 8, None, true),
-            at(1, 0, 16, None, false)
-        ]
-    );
-    assert_eq!((f.spares, f.native_bytes(32)), (0, 32));
-    let f = frames(&shapes, &r, TypeRef(3));
-    assert_eq!(fixed(&r[3]).size, 48);
-    assert_eq!(
-        f.points,
-        [
-            at(1, 48, 56, Some(64), false),
-            at(2, 48, 56, Some(64), false)
-        ]
-    );
-    assert_eq!(f.native_bytes(48), 72);
 }
 
 #[test]
@@ -1205,15 +950,21 @@ fn field_order_moves_an_own_niche_and_keeps_compact_order() {
     );
     let option = fixed(&r[1]);
     let tag = option.tag.unwrap();
+    assert_eq!((option.size, tag.offset, tag.width), (24, 18, 1));
     assert_eq!(
-        (option.size, tag.offset, tag.width, case_word(&tag, 0)),
-        (24, 18, 1, Some(2))
+        tag.encoding,
+        Encoding::Niche {
+            dataful: 1,
+            first: 0,
+            last: 0,
+            start: 2
+        }
     );
     assert_eq!([0, 1, 2].map(|word| case_of(&tag, word)), [1, 1, 0]);
     let Layout::Compact(compact) = &r[2].layout else {
         panic!("compact record")
     };
-    let compact = compact.declared();
+    let compact = compact.at(compact.declared);
     assert_eq!(compact.fixed_extent, Some(19));
     assert_eq!(
         compact.fields[0].iter().map(|f| f.pos).collect::<Vec<_>>(),
@@ -1244,8 +995,15 @@ fn own_payload_moves_its_niche_carrier_to_keep_the_smaller_variant() {
     assert_eq!(payload.offsets, [vec![8, 0], vec![0]]);
     let tag = payload.tag.unwrap();
     assert_eq!((tag.offset, tag.width), (24, 8));
-    assert_eq!(case_word(&tag, 0), None);
-    assert_eq!(case_word(&tag, 1), Some(1 << 63));
+    assert_eq!(
+        tag.encoding,
+        Encoding::Niche {
+            dataful: 0,
+            first: 1,
+            last: 1,
+            start: 1 << 63
+        }
+    );
     assert_eq!(case_of(&tag, 0), 0);
     assert_eq!(case_of(&tag, 1 << 63), 1);
     assert_eq!(r[0].logical_size, Some(40));

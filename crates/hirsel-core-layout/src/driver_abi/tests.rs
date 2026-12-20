@@ -299,19 +299,6 @@ fn extended_declarations_refuse_declaration_errors() {
 }
 
 #[test]
-fn provider_grant_policy_is_bounded() {
-    let mut request = ProviderGrantRequest {
-        provider: "slots".into(),
-        input: "slot".into(),
-        parameter: "slot".into(),
-        policy: vec![0; PROVIDER_POLICY_MAX],
-    };
-    assert_eq!(request.validate(), Ok(()));
-    request.policy.push(0);
-    assert!(request.validate().is_err());
-}
-
-#[test]
 fn minimal_process_inventory_has_the_hand_derived_encoding() {
     let inventory = DriverInventory {
         entry: Entry::Process,

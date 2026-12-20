@@ -1,32 +1,10 @@
 use crate::apple_records::{IOS, IOS_SIMULATOR, MACOS};
 
 pub struct AppleRecord {
-    pub family: &'static str,
     pub triple: &'static str,
-    pub floor: &'static str,
     pub macho_platform: u32,
-    pub platform_version_name: &'static str,
-    pub llvm_os: &'static str,
-    pub llvm_environment: &'static str,
-    pub deployment_env: &'static str,
-    pub swiftpm_platform: &'static str,
-    pub xcframework_slice: &'static str,
     pub cpu: &'static str,
-    pub cranelift_features: &'static [&'static str],
-    pub llvm_triple: &'static str,
-    pub cranelift_triple: &'static str,
     pub macho_minos: u32,
-}
-
-impl AppleRecord {
-    pub const fn platform_version_args(&self) -> [&'static str; 4] {
-        [
-            "-platform_version",
-            self.platform_version_name,
-            self.floor,
-            self.floor,
-        ]
-    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash, serde::Serialize)]
@@ -35,19 +13,6 @@ pub enum OutputKind {
     Executable,
     StaticLibrary,
     Module,
-}
-
-impl std::str::FromStr for OutputKind {
-    type Err = &'static str;
-
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        match value {
-            "exe" => Ok(Self::Executable),
-            "staticlib" => Ok(Self::StaticLibrary),
-            "module" => Ok(Self::Module),
-            _ => Err("--emit expects exe, staticlib or module"),
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Ord, PartialOrd)]
@@ -65,12 +30,6 @@ pub enum BuildTarget {
     Wasm32,
 }
 
-impl From<Target> for BuildTarget {
-    fn from(target: Target) -> Self {
-        Self::Native(target)
-    }
-}
-
 impl BuildTarget {
     pub const ALL: [Self; 6] = [
         Self::Native(Target::X86_64Linux),
@@ -81,53 +40,10 @@ impl BuildTarget {
         Self::Wasm32,
     ];
 
-    pub fn from_cli(spelling: &str) -> Option<Self> {
-        if spelling == "wasm32" || spelling == Self::Wasm32.triple() {
-            Some(Self::Wasm32)
-        } else {
-            Target::from_triple(spelling).map(Self::Native)
-        }
-    }
-
-    pub const fn index(self) -> usize {
-        match self {
-            Self::Native(target) => target.index(),
-            Self::Wasm32 => Target::ALL.len(),
-        }
-    }
-
     pub const fn triple(self) -> &'static str {
         match self {
             Self::Native(target) => target.triple(),
             Self::Wasm32 => "wasm32-unknown-unknown",
-        }
-    }
-
-    pub const fn llvm_triple(self) -> &'static str {
-        match self {
-            Self::Native(target) => target.llvm_triple(),
-            Self::Wasm32 => "wasm32-unknown-unknown",
-        }
-    }
-
-    pub const fn cpu(self) -> &'static str {
-        match self {
-            Self::Native(target) => target.cpu(),
-            Self::Wasm32 => "mvp",
-        }
-    }
-
-    pub fn llvm_features(self) -> String {
-        match self {
-            Self::Native(target) => target.llvm_features(),
-            Self::Wasm32 => "+sign-ext,+bulk-memory,+nontrapping-fptoint,+simd128".into(),
-        }
-    }
-
-    pub const fn physical_layout(self) -> crate::PhysicalLayout {
-        match self {
-            Self::Native(_) => crate::PhysicalLayout::Native64,
-            Self::Wasm32 => crate::PhysicalLayout::Wasm32,
         }
     }
 
@@ -233,20 +149,6 @@ impl Target {
         }
     }
 
-    pub const fn llvm_triple(self) -> &'static str {
-        match self.apple() {
-            Some(apple) => apple.llvm_triple,
-            None => self.triple(),
-        }
-    }
-
-    pub const fn cranelift_triple(self) -> &'static str {
-        match self.apple() {
-            Some(apple) => apple.cranelift_triple,
-            None => self.triple(),
-        }
-    }
-
     pub const fn arch(self) -> Arch {
         match self {
             Self::X86_64Linux => Arch::X86_64,
@@ -278,16 +180,6 @@ impl Target {
         }
     }
 
-    pub const fn page_log2(self) -> u8 {
-        match self {
-            Self::X86_64Linux | Self::Aarch64Linux => 12,
-            Self::Aarch64Darwin | Self::Aarch64Ios | Self::Aarch64IosSim => 14,
-        }
-    }
-
-    /// Keep LLVM's generic tuning. The named x86-64-v2 model splits unaligned
-    /// AVX2 accesses in v3 functions even though their features allow them.
-    /// The Apple CPU model implies the baseline LLVM features for the floor.
     pub const fn cpu(self) -> &'static str {
         match self {
             Self::X86_64Linux => "x86-64",
@@ -296,92 +188,5 @@ impl Target {
             Self::Aarch64Ios => IOS.cpu,
             Self::Aarch64IosSim => IOS_SIMULATOR.cpu,
         }
-    }
-
-    pub const fn context_register(self) -> &'static str {
-        match self.arch() {
-            Arch::X86_64 => "r15",
-            Arch::Aarch64 => "x21",
-        }
-    }
-
-    pub fn llvm_features(self) -> String {
-        match self {
-            Self::X86_64Linux => crate::isa::X86_64_BASE.llvm_function_features(),
-            Self::Aarch64Linux => "+reserve-x21".into(),
-            // LLVM 23's AArch64CodeLayoutOpt enables pair alignment in a
-            // process-wide option when the first subtarget opts in. Even a
-            // whole image must opt out, or later split parts can align to 64.
-            Self::Aarch64Darwin | Self::Aarch64Ios | Self::Aarch64IosSim => {
-                "+reserve-x21,-align-cmp-csel-pairs".into()
-            }
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum CAbi {
-    /// System V x86-64 as clang implements it: the producer of a bool, 8-bit or
-    /// 16-bit argument or result extends it to 32 bits; bits 32..63 are unset.
-    SysV64,
-    /// AAPCS64 (Linux): bits above the type width are unspecified, so the
-    /// consumer extends.
-    Aapcs64,
-    /// Apple's arm64 convention: like `SysV64`, the caller extends arguments
-    /// and the callee extends results to 32 bits.
-    DarwinPcs,
-}
-
-/// The hidden context is the first declared C parameter. LLVM and Cranelift
-/// put a special struct-return operand before the declared parameters. On Arm
-/// that operand occupies x8 independently of the integer argument registers.
-#[derive(Clone, Copy, Debug)]
-pub struct ContextArgument {
-    pub operand: usize,
-    pub register: &'static str,
-}
-
-impl CAbi {
-    pub const fn context_argument(self, indirect_result: bool) -> ContextArgument {
-        ContextArgument {
-            operand: indirect_result as usize,
-            register: match (self, indirect_result) {
-                (Self::SysV64, false) => "rdi",
-                (Self::SysV64, true) => "rsi",
-                (Self::Aapcs64 | Self::DarwinPcs, _) => "x0",
-            },
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum CExtension {
-    None,
-    Zero,
-    Sign,
-}
-
-impl Target {
-    pub const fn c_abi(self) -> CAbi {
-        match self {
-            Self::X86_64Linux => CAbi::SysV64,
-            Self::Aarch64Linux => CAbi::Aapcs64,
-            Self::Aarch64Darwin | Self::Aarch64Ios | Self::Aarch64IosSim => CAbi::DarwinPcs,
-        }
-    }
-}
-
-pub fn c_extension(abi: CAbi, ty: crate::Ty) -> CExtension {
-    use crate::Scalar as S;
-    let crate::Ty::Scalar(scalar) = ty else {
-        return CExtension::None;
-    };
-    match abi {
-        CAbi::Aapcs64 => CExtension::None,
-        CAbi::SysV64 | CAbi::DarwinPcs => match scalar {
-            S::Bool | S::U8 | S::U16 => CExtension::Zero,
-            S::I8 | S::I16 => CExtension::Sign,
-            S::Char | S::I32 | S::I64 | S::U32 | S::U64 | S::F32 | S::F64 => CExtension::None,
-        },
     }
 }

@@ -1,7 +1,6 @@
 use super::*;
 
 pub(super) fn best_niche<'r>(
-    physical: PhysicalLayout,
     shapes: &[Row],
     fields: &[Field],
     offsets: &[u64],
@@ -9,7 +8,7 @@ pub(super) fn best_niche<'r>(
 ) -> Option<(usize, Niche)> {
     let mut best: Option<(usize, Niche)> = None;
     for (i, (f, &at)) in fields.iter().zip(offsets).enumerate() {
-        if let Some(n) = field_niche(physical, shapes, &f.ty, get) {
+        if let Some(n) = field_niche(shapes, &f.ty, get) {
             let n = Niche {
                 offset: at + n.offset,
                 ..n
@@ -29,8 +28,7 @@ pub(super) fn best_niche<'r>(
 /// Spare bit patterns for fixed-layout fields: null for Box/Rc/Arc/RegionRef,
 /// capacity `2^63..=2^64-2` for Seq/Map (2^64-1 is ZST list; data ptr may be null),
 /// `2..=255` for bool, `0x110000..=u32::MAX` for char.
-pub fn field_niche<'r>(
-    physical: PhysicalLayout,
+fn field_niche<'r>(
     shapes: &[Row],
     ty: &FieldTy,
     get: &dyn Fn(TypeRef) -> &'r Recipe,
@@ -45,10 +43,10 @@ pub fn field_niche<'r>(
     };
     match ty {
         FieldTy::Box(_) | FieldTy::Rc(_) | FieldTy::Arc(_) | FieldTy::Shared(_) => {
-            n(0, physical.pointer_bytes(), 0, 1)
+            n(0, POINTER, 0, 1)
         }
         FieldTy::RegionRef(t) if !matches!(shapes[t.index()].repr, Repr::Compact(_)) => {
-            n(0, physical.pointer_bytes(), 0, 1)
+            n(0, POINTER, 0, 1)
         }
         FieldTy::Seq(_) | FieldTy::Columns(_) | FieldTy::Map(..) | FieldTy::FrozenBytes => {
             n(16, 8, 1 << 63, (1 << 63) - 1)
@@ -60,7 +58,7 @@ pub fn field_niche<'r>(
             (_, Layout::Fixed(l)) => l.niche,
             (_, Layout::Compact(_)) => None,
         },
-        FieldTy::Array(e, count) if *count > 0 => field_niche(physical, shapes, e, get),
+        FieldTy::Array(e, count) if *count > 0 => field_niche(shapes, e, get),
         _ => None,
     }
 }
@@ -71,7 +69,7 @@ pub(super) fn niche_layout(
     rows: &[&[Field]],
     measured: &[Vec<(u64, u64, u64)>],
     shape: &Shape,
-    out: &Computed<'_>,
+    out: &Computed,
 ) -> Result<Option<(Vec<Vec<u64>>, u64, Tag, Option<Niche>)>, LayoutError> {
     let get = |t: TypeRef| done(out, t);
     let dataful: Vec<usize> = (0..rows.len())
@@ -89,7 +87,7 @@ pub(super) fn niche_layout(
         return Ok(None);
     }
     let (row, end) = place_row(shape, rows[d], &measured[d], 0)?;
-    let Some((_, niche)) = best_niche(out.physical, shapes, rows[d], &row, &get) else {
+    let Some((_, niche)) = best_niche(shapes, rows[d], &row, &get) else {
         return Ok(None);
     };
     let first = if d == 0 { 1 } else { 0 };
@@ -136,7 +134,7 @@ fn several_dataful(
     rows: &[&[Field]],
     measured: &[Vec<(u64, u64, u64)>],
     shape: &Shape,
-    out: &Computed<'_>,
+    out: &Computed,
     dataful: &[usize],
 ) -> Result<Option<(Vec<Vec<u64>>, u64, Tag, Option<Niche>)>, LayoutError> {
     if dataful.len() < 2 {
@@ -170,7 +168,7 @@ fn several_dataful(
         .checked_add(end)
         .and_then(|end| checked_align_up(end, tagged_align));
     let order = &orders[d];
-    let Some((carrier, niche)) = best_niche(out.physical, shapes, rows[d], &ordinary, &get) else {
+    let Some((carrier, niche)) = best_niche(shapes, rows[d], &ordinary, &get) else {
         return Ok(None);
     };
     let relative = niche.offset - ordinary[carrier];
@@ -203,9 +201,7 @@ fn several_dataful(
                 ..niche
             }
         } else {
-            best_niche(out.physical, shapes, rows[d], &row, &get)
-                .unwrap()
-                .1
+            best_niche(shapes, rows[d], &row, &get).unwrap().1
         };
         if niche.count < used {
             continue;

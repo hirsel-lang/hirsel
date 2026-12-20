@@ -25,9 +25,3 @@ impl ZeroSizes {
         }
     }
 }
-
-impl ZeroSizes {
-    pub(super) fn truncate(&mut self, len: usize) {
-        self.0.retain(|row, _| row.index() < len);
-    }
-}

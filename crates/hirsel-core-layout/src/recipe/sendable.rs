@@ -4,7 +4,7 @@ use super::*;
 #[derive(Default)]
 pub(super) struct Sendable {
     /// 0 unknown, 1 send, 2 not, 3 on path.
-    pub(super) rows: Vec<u8>,
+    rows: Vec<u8>,
 }
 
 impl Sendable {

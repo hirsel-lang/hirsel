@@ -18,13 +18,8 @@ pub const OS_CONFIG_EXEC_BINDINGS: i32 = 176;
 pub const OS_CONFIG_EXEC_BINDINGS_LEN: i32 = 184;
 pub const OS_CONFIG_EXEC_OPS: i32 = 192;
 pub const OS_CONFIG_ENV_PATTERNS: i32 = 152;
-pub const OS_CONFIG_ENV_PATTERNS_LEN: i32 = 160;
 pub const OS_CONFIG_ENV_OPS: i32 = 168;
 pub const OS_CONFIG_SECRET_OPS: i32 = 144;
-pub const OS_CONFIG_SECRET_GRANTS: i32 = 128;
-pub const OS_CONFIG_SECRET_GRANTS_LEN: i32 = 136;
-pub const OS_CONFIG_NET_RULES: i32 = 72;
-pub const OS_CONFIG_NET_RULES_LEN: i32 = 80;
 pub const OS_CONFIG_ROOT_LIMIT: i32 = 0;
 pub const OS_CONFIG_ARGS: i32 = 8;
 pub const OS_CONFIG_ARGS_LEN: i32 = 16;
@@ -35,7 +30,6 @@ pub const OS_CONFIG_STREAMS: i32 = 48;
 pub const OS_CONFIG_PARAMETERS: i32 = 56;
 pub const OS_CONFIG_PARAMETERS_LEN: i32 = 64;
 pub const OS_CONFIG_TARGET: i32 = 88;
-pub const OS_CONFIG_TARGET_LEN: i32 = 96;
 pub const OS_CONFIG_DIRECTORY_OPS: i32 = 104;
 pub const OS_CONFIG_PROCESS_OPS: i32 = 112;
 pub const OS_CONFIG_SOCKET_ACTIVATION: i32 = 120;
@@ -89,8 +83,6 @@ pub const CONTAINED_ARG_HANDLE: u8 = 12;
 pub const CONTAINED_RESULT_UNIT: u8 = 0;
 pub const CONTAINED_RESULT_I32: u8 = 1;
 pub const CONTAINED_RESULT_I64: u8 = 2;
-pub const CONTAINED_RESULT_F32: u8 = 3;
-pub const CONTAINED_RESULT_F64: u8 = 4;
 pub const CONTAINED_RESULT_NEW: u8 = 5;
 /// Address slots hold relocated 64-bit target pointers; never serialized in recipes.
 pub mod contained_v4 {
@@ -160,17 +152,6 @@ pub mod contained_v4 {
     pub const MODULE_MEMORY_LEN: usize = 72;
     pub const MODULE_INITIALIZE: u32 = 80;
     pub const MODULE_INITIALIZE_LEN: usize = 88;
-    pub const ALLOCATOR_MODULE_BYTES: usize = 144;
-    pub const HEAP_BASE: u32 = 96;
-    pub const HEAP_BASE_LEN: usize = 104;
-    pub const HEAP_END: usize = 112;
-    pub const HEAP_START: usize = 120;
-    pub const HEAP_ALIGNMENT: usize = 124;
-    pub const HEAP_STATE_BYTES: usize = 128;
-    pub const HEAP_SLOT: usize = 132;
-    pub const HEAP_PLACE_INPUTS: usize = 136;
-    pub const HEAP_GROW: usize = 137;
-    pub const REQUEST_GROW: u8 = 3;
 
     pub const MODE_TASK: u8 = 0;
     pub const MODE_PER_CALL: u8 = 1;
@@ -190,11 +171,6 @@ pub mod contained_v4 {
     pub const CALL_NEW: u32 = 48;
     pub const CALL_RESULT: usize = 56;
     pub const CALL_RELEASE: usize = 57;
-    pub const RESULT_BYTES: u8 = 6;
-    pub const BYTE_CALL_BYTES: usize = 72;
-    pub const CALL_MAX_BYTES: usize = 64;
-    pub const CALL_OFFSET_SHIFT: usize = 68;
-    pub const CALL_LENGTH_SHIFT: usize = 69;
 
     pub const IMPORT_ROW_BYTES: usize = 64;
     pub const IMPORT_MOD_PTR: u32 = 0;
@@ -216,12 +192,8 @@ pub mod contained_v4 {
     pub const LANE_F32: u8 = 5;
     pub const LANE_F64: u8 = 6;
 
-    pub const CALL_SYMBOL: &str = "hirsel_core_contained_call_v4";
-    pub const INSTANTIATE_SYMBOL: &str = "hirsel_core_contained_instantiate_v4";
-    pub const DROP_SYMBOL: &str = "hirsel_core_contained_drop_v4";
     pub const VERSION: u8 = 4;
     pub const REQUEST_EXIT: u8 = 0;
-    pub const REQUEST_TRAP: u8 = 1;
     pub const UNREACHABLE: u8 = 0;
     pub const MEMORY_OUT_OF_BOUNDS: u8 = 1;
     pub const TABLE_OUT_OF_BOUNDS: u8 = 2;
@@ -296,15 +268,6 @@ pub mod contained_v4 {
                 Self::U64 => crate::Scalar::U64,
                 Self::F32 => crate::Scalar::F32,
                 Self::F64 => crate::Scalar::F64,
-            }
-        }
-
-        pub const fn core(self) -> &'static str {
-            match self {
-                Self::I32 | Self::U32 => "i32",
-                Self::I64 | Self::U64 => "i64",
-                Self::F32 => "f32",
-                Self::F64 => "f64",
             }
         }
     }
@@ -411,11 +374,7 @@ pub const REGION_END: usize = 8;
 pub const REGION_ENTRY: usize = 16;
 pub const REGION_PAYER: usize = 24;
 pub const REGION_CHARGE: usize = 32;
-pub const REGION_SIZE: usize = 40;
-pub const REGION_ALIGNMENT: usize = 48;
 pub const REGION_OCCUPIED: usize = 56;
-pub const REGION_STRIDE: usize = 64;
-pub const NODE_COUNT: usize = 0;
 pub const NODE_PAYLOAD: usize = 8;
 pub const GRAPH_PREFIX_BYTES: usize = 40;
 pub const RESOURCE_PREFIX_BYTES: usize = 8;
@@ -425,14 +384,8 @@ pub const NATIVE_RESOURCE: u8 = 2;
 pub const NATIVE_SPLIT_BYTES: u8 = 3;
 pub const NATIVE_PRIVATE_BYTES: u8 = 4;
 pub const SPLIT_BYTES_PREFIX: usize = 24;
-pub const FIXED_DESCRIPTOR_RECIPE: usize = 0;
-pub const FIXED_DESCRIPTOR_CHARGE: usize = 8;
-pub const FIXED_DESCRIPTOR_PAYLOAD_OFFSET: usize = 16;
 pub const FIXED_DESCRIPTOR_BYTES: usize = 24;
-pub const FIXED_POINT_BACK: usize = 0;
-pub const FIXED_POINT_CURSOR: usize = 8;
 pub const FIXED_POINT_A: usize = 16;
-pub const FIXED_POINT_B: usize = 24;
 pub const FIXED_POINT_INDEX: usize = 32;
 pub const FIXED_POINT_BYTES: usize = 40;
 pub const FIXED_POINT_NO_INDEX: u64 = u64::MAX;
@@ -478,5 +431,3 @@ pub const fn cause_kind(word: u64) -> u8 {
 pub const GROW_CALL_MIN_PAYLOAD_BYTES: u64 = 2048;
 
 pub const GROW_SLAB_MAX_PAYLOAD_BYTES: u64 = 64;
-
-pub const SPARSE_ZERO_MIN_BYTES: u64 = 32 << 10;

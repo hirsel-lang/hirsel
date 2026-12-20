@@ -3,55 +3,22 @@
 use crate::target::AppleRecord;
 
 pub(super) const MACOS: AppleRecord = AppleRecord {
-    family: "macos",
     triple: "aarch64-apple-darwin",
-    floor: "26.0",
     macho_platform: 1,
-    platform_version_name: "macos",
-    llvm_os: "macos",
-    deployment_env: "MACOSX_DEPLOYMENT_TARGET",
-    swiftpm_platform: "macOS",
-    xcframework_slice: "macos-arm64",
-    llvm_environment: "",
     cpu: "apple-m1",
-    cranelift_features: &["has_lse", "has_fp16", "has_dotprod"],
-    llvm_triple: "arm64-apple-macos26.0",
-    cranelift_triple: "arm64-apple-macosx26.0",
     macho_minos: 1703936,
 };
 
 pub(super) const IOS: AppleRecord = AppleRecord {
-    family: "ios",
     triple: "aarch64-apple-ios",
-    floor: "26.0",
     macho_platform: 2,
-    platform_version_name: "ios",
-    llvm_os: "ios",
-    deployment_env: "IPHONEOS_DEPLOYMENT_TARGET",
-    swiftpm_platform: "iOS",
-    xcframework_slice: "ios-arm64",
-    llvm_environment: "",
     cpu: "apple-a12",
-    cranelift_features: &["has_lse", "has_fp16"],
-    llvm_triple: "arm64-apple-ios26.0",
-    cranelift_triple: "arm64-apple-ios26.0",
     macho_minos: 1703936,
 };
 
 pub(super) const IOS_SIMULATOR: AppleRecord = AppleRecord {
-    family: "ios",
     triple: "aarch64-apple-ios-sim",
-    floor: "26.0",
     macho_platform: 7,
-    platform_version_name: "ios-simulator",
-    llvm_os: "ios",
-    llvm_environment: "simulator",
-    deployment_env: "IPHONEOS_DEPLOYMENT_TARGET",
-    swiftpm_platform: "iOS",
-    xcframework_slice: "ios-arm64-simulator",
     cpu: "apple-a12",
-    cranelift_features: &["has_lse", "has_fp16"],
-    llvm_triple: "arm64-apple-ios26.0-simulator",
-    cranelift_triple: "arm64-apple-ios26.0-sim",
     macho_minos: 1703936,
 };

@@ -2,7 +2,6 @@ use std::cmp::Reverse;
 mod carriage;
 mod zero_sizes;
 use carriage::carries;
-pub use carriage::word;
 use zero_sizes::ZeroSizes;
 
 use crate::shape::{
@@ -10,32 +9,17 @@ use crate::shape::{
 };
 
 pub const POINTER: u64 = 8;
-pub const SEQ_CARRIER: u64 = 24;
-pub const CLOSURE_CARRIER: u64 = 16;
+const SEQ_CARRIER: u64 = 24;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum PhysicalLayout {
     #[default]
     Native64,
-    Wasm32,
 }
 
 impl PhysicalLayout {
     pub const fn pointer_bytes(self) -> u64 {
-        match self {
-            Self::Native64 => 8,
-            Self::Wasm32 => 4,
-        }
-    }
-
-    pub fn recipes(self, shapes: &[Row]) -> Result<Vec<RecipeRow>, LayoutError> {
-        let mut rows = Vec::new();
-        RecipeScratch {
-            physical: self,
-            ..Default::default()
-        }
-        .extend(shapes, &mut rows)?;
-        Ok(rows)
+        POINTER
     }
 
     pub fn held_size(
@@ -45,7 +29,7 @@ impl PhysicalLayout {
         holder: Repr,
         ty: &FieldTy,
     ) -> (u64, u64, u64) {
-        measure(self, shapes, holder, ty, &|t| &recipes[t.index()]).expect("an accepted field type")
+        measure(shapes, holder, ty, &|t| &recipes[t.index()]).expect("an accepted field type")
     }
 }
 
@@ -59,55 +43,6 @@ pub struct Recipe {
 }
 
 pub type RecipeRow = std::sync::Arc<Recipe>;
-
-impl Recipe {
-    pub fn names_row(&self) -> bool {
-        let compact = match &self.layout {
-            Layout::Compact(set) => set
-                .at
-                .iter()
-                .flat_map(|c| c.fields.iter().flatten())
-                .any(|field| matches!(field.size, Size::Inline(_))),
-            Layout::Fixed(_) => false,
-        };
-        compact
-            || self
-                .drop
-                .as_ref()
-                .is_some_and(|drop| drop.fields.iter().flatten().any(|f| f.ty.names_row()))
-    }
-    pub fn map_refs(&mut self, mut map: impl FnMut(TypeRef) -> TypeRef) {
-        if let Layout::Compact(set) = &mut self.layout {
-            for field in set
-                .at
-                .iter_mut()
-                .flat_map(|c| c.fields.iter_mut().flatten())
-            {
-                if let Size::Inline(row) = &mut field.size {
-                    *row = map(*row);
-                }
-            }
-        }
-        if let Some(drop) = &mut self.drop {
-            struct OnlyRows<F>(F);
-            impl<F: FnMut(TypeRef) -> TypeRef> crate::RefMap for OnlyRows<F> {
-                fn ty(&mut self, ty: TypeRef) -> TypeRef {
-                    (self.0)(ty)
-                }
-                fn sig(&mut self, sig: crate::SigRef) -> crate::SigRef {
-                    sig
-                }
-                fn pointee(&mut self, pt: crate::PtRef) -> crate::PtRef {
-                    pt
-                }
-            }
-            let mut mapper = OnlyRows(map);
-            for field in drop.fields.iter_mut().flatten() {
-                field.ty.map_refs(&mut mapper);
-            }
-        }
-    }
-}
 
 #[derive(Clone, Debug, Eq, PartialEq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum Layout {
@@ -124,9 +59,6 @@ pub struct CompactSet {
 impl CompactSet {
     pub fn at(&self, w: Width) -> &Compact {
         &self.at[w.index()]
-    }
-    pub fn declared(&self) -> &Compact {
-        self.at(self.declared)
     }
 }
 
@@ -157,80 +89,25 @@ pub struct Niche {
     pub count: u64,
 }
 
-pub trait CaseOps {
-    type V: Copy;
-    fn constant(&mut self, n: u64) -> Self::V;
-    fn add(&mut self, a: Self::V, b: Self::V) -> Self::V;
-    fn sub(&mut self, a: Self::V, b: Self::V) -> Self::V;
-    fn and(&mut self, a: Self::V, b: Self::V) -> Self::V;
-    fn below(&mut self, a: Self::V, b: Self::V) -> Self::V;
-    fn select(&mut self, c: Self::V, yes: Self::V, no: Self::V) -> Self::V;
-}
-
-pub fn read_case<O: CaseOps>(tag: &Tag, o: &mut O, word: O::V) -> O::V {
-    match tag.encoding {
-        Encoding::Direct => word,
-        Encoding::Niche {
-            dataful,
-            first,
-            last,
-            start,
-        } => {
-            let s = o.constant(start);
-            let mut rel = o.sub(word, s);
-            if tag.width < 8 {
-                let mask = o.constant((1u64 << (8 * tag.width)) - 1);
-                rel = o.and(rel, mask);
-            }
-            let k = o.constant(u64::from(last - first) + 1);
-            let empty = o.below(rel, k);
-            let f = o.constant(u64::from(first));
-            let case = o.add(rel, f);
-            let d = o.constant(u64::from(dataful));
-            o.select(empty, case, d)
-        }
-    }
-}
-
-pub fn case_word(tag: &Tag, case: u32) -> Option<u64> {
-    match tag.encoding {
-        Encoding::Direct => Some(u64::from(case)),
-        Encoding::Niche { dataful, .. } if case == dataful => None,
-        Encoding::Niche { first, start, .. } => {
-            let word = start.wrapping_add(u64::from(case - first));
-            Some(if tag.width < 8 {
-                word & ((1u64 << (8 * tag.width)) - 1)
-            } else {
-                word
-            })
-        }
-    }
-}
-
 pub fn case_of(tag: &Tag, word: u64) -> u32 {
-    struct Words;
-    impl CaseOps for Words {
-        type V = u64;
-        fn constant(&mut self, n: u64) -> u64 {
-            n
-        }
-        fn add(&mut self, a: u64, b: u64) -> u64 {
-            a.wrapping_add(b)
-        }
-        fn sub(&mut self, a: u64, b: u64) -> u64 {
-            a.wrapping_sub(b)
-        }
-        fn and(&mut self, a: u64, b: u64) -> u64 {
-            a & b
-        }
-        fn below(&mut self, a: u64, b: u64) -> u64 {
-            u64::from(a < b)
-        }
-        fn select(&mut self, c: u64, yes: u64, no: u64) -> u64 {
-            if c != 0 { yes } else { no }
-        }
+    let Encoding::Niche {
+        dataful,
+        first,
+        last,
+        start,
+    } = tag.encoding
+    else {
+        return word as u32;
+    };
+    let mut relative = word.wrapping_sub(start);
+    if tag.width < 8 {
+        relative &= (1u64 << (8 * tag.width)) - 1;
     }
-    read_case(tag, &mut Words, word) as u32
+    if relative <= u64::from(last - first) {
+        first + relative as u32
+    } else {
+        dataful
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Hash, serde::Serialize, serde::Deserialize)]
@@ -319,7 +196,7 @@ pub enum LayoutError {
     },
 }
 
-pub fn tag_width(cases: usize) -> u64 {
+fn tag_width(cases: usize) -> u64 {
     if cases <= 1 << 8 {
         1
     } else if cases <= 1 << 16 {
@@ -344,120 +221,16 @@ fn align_up(n: u64, a: u64) -> u64 {
 mod budget;
 pub use budget::{ComputeError, compute_budgeted};
 pub fn compute(shapes: &[Row]) -> Result<Vec<RecipeRow>, LayoutError> {
-    PhysicalLayout::Native64.recipes(shapes)
+    match compute_budgeted(shapes, |_| Ok::<_, std::convert::Infallible>(())) {
+        Ok(rows) => Ok(rows),
+        Err(ComputeError::Layout(error)) => Err(error),
+        Err(ComputeError::Budget(never)) => match never {},
+    }
 }
-/// Extends an unchanged prefix of `shapes`; leaves existing recipes intact on error.
-pub fn extend(shapes: &[Row], recipes: &mut Vec<RecipeRow>) -> Result<(), LayoutError> {
-    RecipeScratch::default().extend(shapes, recipes)
-}
-#[derive(Default)]
-pub struct RecipeScratch {
-    physical: PhysicalLayout,
-    state: Vec<State>,
-    order: Vec<TypeRef>,
-    stack: Vec<TypeRef>,
-    suffix: Vec<Option<RecipeRow>>,
+
+struct Computed {
+    rows: Vec<Option<RecipeRow>>,
     effects: std::cell::RefCell<Effects>,
-    #[cfg(test)]
-    pub(crate) initialized_rows: usize,
-}
-impl RecipeScratch {
-    pub fn clear(&mut self) {
-        self.state.clear();
-        self.order.clear();
-        self.stack.clear();
-        self.suffix.clear();
-        self.effects.get_mut().truncate(0);
-        #[cfg(test)]
-        {
-            self.initialized_rows = 0;
-        }
-    }
-
-    pub fn extend(
-        &mut self,
-        shapes: &[Row],
-        recipes: &mut Vec<RecipeRow>,
-    ) -> Result<(), LayoutError> {
-        self.extend_with(shapes, recipes, |_, make| make().map(RecipeRow::new))
-    }
-
-    pub fn extend_with(
-        &mut self,
-        shapes: &[Row],
-        recipes: &mut Vec<RecipeRow>,
-        mut resolve: impl FnMut(
-            TypeRef,
-            &dyn Fn() -> Result<Recipe, LayoutError>,
-        ) -> Result<RecipeRow, LayoutError>,
-    ) -> Result<(), LayoutError> {
-        let prefix = recipes.len();
-        let appended = shapes.len() - prefix;
-        self.state.clear();
-        self.state.resize(appended, State::Todo);
-        #[cfg(test)]
-        {
-            self.initialized_rows += self.state.len();
-        }
-        self.suffix.clear();
-        if let [shape] = &shapes[prefix..]
-            && inline_deps(shape).all(|dep| dep.index() < prefix)
-        {
-            let mut pending = [None];
-            let out = Computed {
-                physical: self.physical,
-                prefix: recipes,
-                suffix: &mut pending,
-                effects: &self.effects,
-            };
-            let row = TypeRef(prefix as u32);
-            match resolve(row, &|| recipe(shapes, row, &out)) {
-                Ok(recipe) => recipes.push(recipe),
-                Err(error) => {
-                    self.effects.get_mut().truncate(prefix);
-                    return Err(error);
-                }
-            }
-            return Ok(());
-        }
-        self.order.clear();
-        self.stack.clear();
-        for i in prefix..shapes.len() {
-            visit(
-                shapes,
-                TypeRef(i as u32),
-                prefix,
-                &mut self.state,
-                &mut self.order,
-                &mut self.stack,
-            )?;
-        }
-        self.suffix.resize_with(appended, || None);
-        let out = Computed {
-            physical: self.physical,
-            prefix: recipes,
-            suffix: &mut self.suffix,
-            effects: &self.effects,
-        };
-        for &t in &self.order {
-            match resolve(t, &|| recipe(shapes, t, &out)) {
-                Ok(recipe) => out.suffix[t.index() - prefix] = Some(recipe),
-                Err(error) => {
-                    out.effects.borrow_mut().truncate(prefix);
-                    return Err(error);
-                }
-            }
-        }
-        recipes.extend(self.suffix.drain(..).map(|r| r.expect("visited")));
-        Ok(())
-    }
-}
-
-struct Computed<'a> {
-    physical: PhysicalLayout,
-    prefix: &'a [RecipeRow],
-    suffix: &'a mut [Option<RecipeRow>],
-    effects: &'a std::cell::RefCell<Effects>,
 }
 
 #[derive(Default)]
@@ -471,12 +244,6 @@ struct Effects {
 }
 
 impl Effects {
-    fn truncate(&mut self, len: usize) {
-        self.rows.truncate(len);
-        self.send.rows.truncate(len);
-        self.zero.truncate(len);
-    }
-
     fn effectful(&mut self, shapes: &[Row], root: TypeRef) -> bool {
         let Effects {
             rows,
@@ -553,16 +320,6 @@ impl Effects {
 mod sendable;
 use sendable::{Sendable, owned_rows};
 
-impl Computed<'_> {
-    fn get(&self, t: TypeRef) -> Option<&Recipe> {
-        if t.index() < self.prefix.len() {
-            Some(&*self.prefix[t.index()])
-        } else {
-            self.suffix[t.index() - self.prefix.len()].as_deref()
-        }
-    }
-}
-
 #[derive(Clone, Copy, PartialEq)]
 enum State {
     Todo,
@@ -573,23 +330,22 @@ enum State {
 fn visit(
     shapes: &[Row],
     root: TypeRef,
-    prefix: usize,
     state: &mut [State],
     order: &mut Vec<TypeRef>,
     stack: &mut Vec<TypeRef>,
 ) -> Result<(), LayoutError> {
     stack.push(root);
     while let Some(&t) = stack.last() {
-        match state[t.index() - prefix] {
+        match state[t.index()] {
             State::Done => {
                 stack.pop();
             }
             State::Visiting | State::Todo => {
-                state[t.index() - prefix] = State::Visiting;
-                let pending = inline_deps(&shapes[t.index()])
-                    .find(|d| d.index() >= prefix && state[d.index() - prefix] != State::Done);
+                state[t.index()] = State::Visiting;
+                let pending =
+                    inline_deps(&shapes[t.index()]).find(|d| state[d.index()] != State::Done);
                 if let Some(d) = pending {
-                    if state[d.index() - prefix] == State::Visiting {
+                    if state[d.index()] == State::Visiting {
                         return Err(LayoutError::Cycle {
                             ty: shapes[t.index()].name.clone(),
                         });
@@ -598,7 +354,7 @@ fn visit(
                     continue;
                 }
                 order.push(t);
-                state[t.index() - prefix] = State::Done;
+                state[t.index()] = State::Done;
                 stack.pop();
             }
         }
@@ -616,11 +372,13 @@ fn cases(shape: &Shape) -> Vec<&[Field]> {
     }
 }
 
-fn done<'a>(out: &'a Computed<'_>, t: TypeRef) -> &'a Recipe {
-    out.get(t).expect("inline dependency computed first")
+fn done(out: &Computed, t: TypeRef) -> &Recipe {
+    out.rows[t.index()]
+        .as_deref()
+        .expect("inline dependency computed first")
 }
 
-fn recipe(shapes: &[Row], this: TypeRef, out: &Computed<'_>) -> Result<Recipe, LayoutError> {
+fn recipe(shapes: &[Row], this: TypeRef, out: &Computed) -> Result<Recipe, LayoutError> {
     let shape = &shapes[this.index()];
     let refused = || LayoutError::Carried {
         ty: shape.name.clone(),
@@ -705,14 +463,14 @@ fn place_row(
 }
 
 mod niche;
-pub use niche::field_niche;
+
 use niche::{best_niche, niche_layout};
 
 fn fixed(
     shapes: &[Row],
     shape: &Shape,
     this: TypeRef,
-    out: &Computed<'_>,
+    out: &Computed,
 ) -> Result<Recipe, LayoutError> {
     let rows = cases(shape);
     let variant = matches!(shape.body, Body::Variant(_));
@@ -721,10 +479,7 @@ fn fixed(
     for row in &rows {
         let mut m = Vec::with_capacity(row.len());
         for f in row.iter() {
-            m.push(
-                measure(out.physical, shapes, shape.repr, &f.ty, &get)
-                    .map_err(|error| error.at(shape, f))?,
-            );
+            m.push(measure(shapes, shape.repr, &f.ty, &get).map_err(|error| error.at(shape, f))?);
         }
         measured.push(m);
     }
@@ -759,7 +514,6 @@ fn fixed(
                 })
             }
             None => best_niche(
-                out.physical,
                 shapes,
                 rows.first().copied().unwrap_or(&[]),
                 offsets.first().map_or(&[][..], |o| &o[..]),
@@ -800,23 +554,11 @@ fn fixed(
     })
 }
 
-mod map_entry;
-pub use map_entry::{MapEntry, map_entry};
-
 mod measure;
 use measure::{logical_size, measure};
 
 pub fn field_size(shapes: &[Row], recipes: &[RecipeRow], ty: &FieldTy) -> (u64, u64, u64) {
-    held_size(shapes, recipes, Repr::Own, ty)
-}
-
-pub fn held_size(
-    shapes: &[Row],
-    recipes: &[RecipeRow],
-    holder: Repr,
-    ty: &FieldTy,
-) -> (u64, u64, u64) {
-    PhysicalLayout::Native64.held_size(shapes, recipes, holder, ty)
+    PhysicalLayout::Native64.held_size(shapes, recipes, Repr::Own, ty)
 }
 
 pub fn columns<'s>(shapes: &'s [Row], row: &'s FieldTy) -> Vec<&'s FieldTy> {
@@ -829,18 +571,7 @@ pub fn columns<'s>(shapes: &'s [Row], row: &'s FieldTy) -> Vec<&'s FieldTy> {
     vec![row]
 }
 
-pub fn column_strides(shapes: &[Row], recipes: &[RecipeRow], row: &FieldTy) -> Vec<(FieldTy, u64)> {
-    columns(shapes, row)
-        .into_iter()
-        .map(|c| (c.clone(), field_size(shapes, recipes, c).0))
-        .collect()
-}
-
-pub fn storage_free(shapes: &[Row], ty: &FieldTy) -> bool {
-    matches!(ty, FieldTy::Seq(e) | FieldTy::Columns(e) if ZeroSizes::default().field(shapes, e))
-}
-
-fn needs_drop(shapes: &[Row], ty: &FieldTy, out: &Computed<'_>) -> bool {
+fn needs_drop(shapes: &[Row], ty: &FieldTy, out: &Computed) -> bool {
     drops(
         shapes,
         ty,
@@ -855,10 +586,6 @@ pub enum Cleanup {
     Fixed,
     Dynamic,
     Resource,
-}
-
-pub fn terminal(shapes: &[Row], recipes: &[RecipeRow], edge: &FieldTy) -> bool {
-    cleanup_class(shapes, recipes, edge) == Some(Cleanup::Terminal)
 }
 
 pub fn cleanup_class(shapes: &[Row], recipes: &[RecipeRow], edge: &FieldTy) -> Option<Cleanup> {
@@ -919,7 +646,7 @@ fn drop_recipe(
     shape: &Shape,
     rows: &[&[Field]],
     offsets: &[Vec<u64>],
-    out: &Computed<'_>,
+    out: &Computed,
     this: TypeRef,
 ) -> Option<DropRecipe> {
     let any = shape.repr == Repr::Resource || shape.finalizer.is_some();
@@ -961,7 +688,7 @@ fn compact(
     shapes: &[Row],
     shape: &Shape,
     declared: Width,
-    out: &Computed<'_>,
+    out: &Computed,
 ) -> Result<Recipe, LayoutError> {
     let rows = cases(shape);
     if matches!(shape.body, Body::Record(ref f) if f.is_empty()) {
@@ -1075,7 +802,7 @@ fn compact_size(
     ty: &FieldTy,
     w: Width,
     element: bool,
-    out: &Computed<'_>,
+    out: &Computed,
 ) -> Result<Size, LayoutError> {
     Ok(match ty {
         FieldTy::Scalar(s) => Size::Fixed(s.size()),
@@ -1113,7 +840,7 @@ fn compact_size(
         FieldTy::Inline(t)
             if element
                 && matches!(shapes[t.index()].repr, Repr::Compact(_))
-                && out.get(*t).is_none() =>
+                && out.rows[t.index()].is_none() =>
         {
             Size::Inline(*t)
         }
@@ -1165,6 +892,42 @@ fn compact_size(
     })
 }
 
-mod compact_walk;
-use compact_walk::packed_plain;
-pub use compact_walk::{compact_extent, compact_starts};
+fn packed_plain(shapes: &[Row], t: TypeRef) -> Result<Option<u64>, ()> {
+    let shape = &shapes[t.index()];
+    let Body::Record(fields) = &shape.body else {
+        return Ok(None);
+    };
+    if shape.repr != Repr::Own || fields.is_empty() {
+        return Ok(None);
+    }
+    let mut size = 0u64;
+    for field in fields {
+        let bytes = match &field.ty {
+            FieldTy::Scalar(x) => Some(x.size()),
+            FieldTy::Inline(t) => packed_plain(shapes, *t)?,
+            _ => None,
+        };
+        let Some(bytes) = bytes else {
+            return Ok(None);
+        };
+        size = size.checked_add(bytes).ok_or(())?;
+    }
+    Ok(Some(size))
+}
+
+pub(crate) fn map_stride(
+    shapes: &[Row],
+    recipes: &[RecipeRow],
+    key: &FieldTy,
+    value: &FieldTy,
+) -> u64 {
+    let measured = [
+        (8, 8, 8),
+        field_size(shapes, recipes, key),
+        field_size(shapes, recipes, value),
+    ];
+    let align = measured.iter().map(|&(_, align, _)| align).max().unwrap();
+    let (_, end) = place_in_order(&measured, &field_order(Repr::Own, &measured), 0)
+        .expect("an accepted map entry");
+    align_up(end, align)
+}

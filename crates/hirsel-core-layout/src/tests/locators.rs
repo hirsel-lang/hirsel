@@ -35,7 +35,7 @@ fn compact_references_use_typed_locator_fields() {
 }
 
 #[test]
-fn locator_places_and_their_enclosing_rows_keep_their_abi_on_each_target() {
+fn locator_places_and_their_enclosing_rows_keep_their_abi() {
     let locator = FieldTy::Locator(Box::new(FieldTy::Text));
     let option = variant(
         "Option",
@@ -64,17 +64,15 @@ fn locator_places_and_their_enclosing_rows_keep_their_abi_on_each_target() {
         ],
     );
     let shapes = [option, region, index];
-    for target in BuildTarget::ALL {
-        let recipes = target.physical_layout().recipes(&shapes).unwrap();
-        let layout = |i: usize| {
-            let r = &recipes[i];
-            (fixed(r).size, fixed(r).align, r.logical_size)
-        };
-        assert_eq!(layout(0), (40, 8, Some(24)), "{target:?}");
-        assert_eq!(layout(1), (32, 8, Some(16)), "{target:?}");
-        assert_eq!(layout(2), (64, 8, Some(32)), "{target:?}");
-        assert_eq!(fixed(&recipes[2]).offsets[0], [0, 32]);
-    }
+    let recipes = compute(&shapes).unwrap();
+    let layout = |i: usize| {
+        let r = &recipes[i];
+        (fixed(r).size, fixed(r).align, r.logical_size)
+    };
+    assert_eq!(layout(0), (40, 8, Some(24)));
+    assert_eq!(layout(1), (32, 8, Some(16)));
+    assert_eq!(layout(2), (64, 8, Some(32)));
+    assert_eq!(fixed(&recipes[2]).offsets[0], [0, 32]);
 }
 
 #[test]

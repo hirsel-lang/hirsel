@@ -58,10 +58,8 @@ class AppleRecords:
         for name, row in self.rows.items():
             constant = name.upper().replace("-", "_")
             rust.extend(("", f"pub(super) const {constant}: AppleRecord = AppleRecord {{"))
-            for field, value in row.items():
-                literal = json.dumps(value, ensure_ascii=False)
-                if isinstance(value, list):
-                    literal = "&" + literal
+            for field in ("triple", "macho_platform", "cpu", "macho_minos"):
+                literal = json.dumps(row[field], ensure_ascii=False)
                 rust.append(f"    {field}: {literal},")
             rust.append("};")
         starlark = json.dumps(self.rows, indent=4, ensure_ascii=False)

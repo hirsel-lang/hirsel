@@ -313,36 +313,6 @@ impl ProviderInputDecl {
     }
 }
 
-/// The largest canonical policy payload a grant request carries.
-pub const PROVIDER_POLICY_MAX: usize = 64 * 1024;
-
-/// `Provider(provider, input, parameter, policy)` in `Program.grants`. The
-/// provider is a closed dependency alias; the policy is validated against the
-/// provider's pinned schema by the provider, and bounded here.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct ProviderGrantRequest {
-    pub provider: String,
-    pub input: String,
-    pub parameter: String,
-    pub policy: Vec<u8>,
-}
-
-impl ProviderGrantRequest {
-    pub fn validate(&self) -> Result<(), DriverAbiError> {
-        nonempty(&self.provider, "grant provider")?;
-        nonempty(&self.input, "grant provider input")?;
-        nonempty(&self.parameter, "grant parameter")?;
-        if self.policy.len() > PROVIDER_POLICY_MAX {
-            return Err(invalid(format!(
-                "grant policy for {} is {} bytes, over {PROVIDER_POLICY_MAX}",
-                self.parameter,
-                self.policy.len()
-            )));
-        }
-        Ok(())
-    }
-}
-
 /// How a parameter is passed: plainly, as `mut`, or as a final owned `take`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ParamMode {
@@ -386,12 +356,6 @@ pub struct OperationSignature {
     pub generics: Vec<String>,
     pub params: Vec<OperationParam>,
     pub result: String,
-}
-
-impl OperationSignature {
-    pub fn is_closed(&self) -> bool {
-        self.generics.is_empty()
-    }
 }
 
 /// `provider_operations` row: a typed import bound to a declaration in the

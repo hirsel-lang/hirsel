@@ -70,40 +70,25 @@ fn stored_vectors_match_inline_arrays_in_every_holder() {
             field_size(&[], &[], &arr_ty),
             "list stride differs for {v:?}"
         );
-        assert_eq!(
-            column_strides(&sv, &rv, &vec_ty)
-                .into_iter()
-                .map(|(_, s)| s)
-                .collect::<Vec<_>>(),
-            column_strides(&sa, &ra, &arr_ty)
-                .into_iter()
-                .map(|(_, s)| s)
-                .collect::<Vec<_>>(),
-            "single column stride differs for {v:?}"
-        );
-        assert_eq!(
-            column_strides(&sv, &rv, &FieldTy::Inline(TypeRef(0)))
-                .into_iter()
-                .map(|(_, s)| s)
-                .collect::<Vec<_>>(),
-            column_strides(&sa, &ra, &FieldTy::Inline(TypeRef(0)))
-                .into_iter()
-                .map(|(_, s)| s)
-                .collect::<Vec<_>>(),
-            "record column strides differ for {v:?}"
-        );
+        let storage = |shapes: &[Row], recipes: &[RecipeRow], ty: &FieldTy| {
+            storage::StorageBytes::of(
+                PhysicalLayout::Native64,
+                shapes,
+                recipes,
+                &FieldTy::Columns(Box::new(ty.clone())),
+            )
+            .unwrap()
+        };
+        assert_eq!(storage(&sv, &rv, &vec_ty), storage(&sa, &ra, &arr_ty));
+        let row = FieldTy::Inline(TypeRef(0));
+        assert_eq!(storage(&sv, &rv, &row), storage(&sa, &ra, &row));
         for key in [u(Scalar::U64), u(Scalar::U8)] {
             assert_eq!(
-                map_entry(&[], &[], &key, &vec_ty),
-                map_entry(&[], &[], &key, &arr_ty),
+                recipe::map_stride(&[], &[], &key, &vec_ty),
+                recipe::map_stride(&[], &[], &key, &arr_ty),
                 "map entry differs for {v:?} with key {key:?}"
             );
         }
-        assert_eq!(
-            cross::owners(&sv, &rv, TypeRef(0)),
-            cross::owners(&sa, &ra, TypeRef(0)),
-            "cross owners differ for {v:?}"
-        );
         let bad = record("C", Repr::Compact(Width::U32), vec![field("v", vec_ty)]);
         assert!(matches!(compute(&[bad]), Err(LayoutError::Field { .. })));
     }

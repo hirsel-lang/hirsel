@@ -1,10 +1,9 @@
 use crate::{Scalar, Tag, case_of};
 
 mod abort;
-mod placed;
-pub use abort::{ASSERT_DETAIL_BYTES, AbortDetail, DETAIL_BYTES};
+pub use abort::{AbortDetail, DETAIL_BYTES};
 #[cfg(feature = "abort-renderer")]
-pub use abort::{render_abort, render_abort_into, render_assert, render_assert_into};
+pub use abort::{render_abort_into, render_assert_into};
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum Hint {
@@ -23,29 +22,12 @@ impl Hint {
             Self::Element(Box::new(hint))
         }
     }
-
-    pub fn element_hint(&self) -> &Self {
-        match self {
-            Self::Element(hint) => hint,
-            _ => &Self::Layout,
-        }
-    }
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct Presentation {
     pub value: Hint,
     pub fields: Vec<Hint>,
-}
-
-impl Presentation {
-    pub fn fields(&mut self, fields: Vec<Hint>) {
-        self.fields = if fields.iter().all(|hint| *hint == Hint::Layout) {
-            Vec::new()
-        } else {
-            fields
-        };
-    }
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -99,7 +81,7 @@ pub trait Memory {
     fn read(&self, at: u64, out: &mut [u8]);
 }
 
-pub fn located_text(memory: &impl Memory, descriptor: u64) -> Option<String> {
+fn located_text(memory: &impl Memory, descriptor: u64) -> Option<String> {
     let word = |offset| {
         let mut bytes = [0; 8];
         memory.read(descriptor.checked_add(offset)?, &mut bytes);
@@ -192,84 +174,6 @@ impl Show {
             }
         }
         out
-    }
-
-    pub fn encode(&self) -> Vec<u8> {
-        let mut w = Vec::new();
-        put(&mut w, u64::from(self.root));
-        put(&mut w, self.offset);
-        put(&mut w, self.nodes.len() as u64);
-        for node in &self.nodes {
-            match node {
-                Node::Text(text) => {
-                    w.push(0);
-                    text_put(&mut w, text);
-                }
-                Node::Scalar(s) => {
-                    w.push(1);
-                    w.push(Scalar::ALL.iter().position(|x| x == s).unwrap() as u8);
-                }
-                Node::Str => w.push(2),
-                Node::List { element, stride } => {
-                    w.push(3);
-                    put(&mut w, u64::from(*element));
-                    put(&mut w, *stride);
-                }
-                Node::Array {
-                    element,
-                    stride,
-                    count,
-                } => {
-                    w.push(4);
-                    put(&mut w, u64::from(*element));
-                    put(&mut w, *stride);
-                    put(&mut w, *count);
-                }
-                Node::Boxed(inner) => {
-                    w.push(5);
-                    put(&mut w, u64::from(*inner));
-                }
-                Node::Located => w.push(8),
-                Node::Record { name, parts } => {
-                    w.push(6);
-                    text_put(&mut w, name);
-                    parts_put(&mut w, parts);
-                }
-                Node::Variant { tag, cases } => {
-                    w.push(7);
-                    match tag {
-                        None => w.push(0),
-                        Some(tag) => {
-                            w.push(1);
-                            put(&mut w, tag.offset);
-                            put(&mut w, tag.width);
-                            match tag.encoding {
-                                crate::Encoding::Direct => w.push(1),
-                                crate::Encoding::Niche {
-                                    dataful,
-                                    first,
-                                    last,
-                                    start,
-                                } => {
-                                    w.push(2);
-                                    put(&mut w, u64::from(dataful));
-                                    put(&mut w, u64::from(first));
-                                    put(&mut w, u64::from(last));
-                                    put(&mut w, start);
-                                }
-                            }
-                        }
-                    }
-                    put(&mut w, cases.len() as u64);
-                    for case in cases {
-                        text_put(&mut w, &case.name);
-                        w.push(u8::from(case.parens));
-                        parts_put(&mut w, &case.parts);
-                    }
-                }
-            }
-        }
-        w
     }
 
     pub fn decode(bytes: &[u8]) -> Option<Show> {
@@ -413,28 +317,6 @@ fn quote(text: &str, delimiter: char, out: &mut String) {
         }
     }
     out.push(delimiter);
-}
-
-fn put(w: &mut Vec<u8>, n: u64) {
-    w.extend_from_slice(&n.to_le_bytes());
-}
-fn text_put(w: &mut Vec<u8>, text: &str) {
-    put(w, text.len() as u64);
-    w.extend_from_slice(text.as_bytes());
-}
-fn parts_put(w: &mut Vec<u8>, parts: &[Part]) {
-    put(w, parts.len() as u64);
-    for part in parts {
-        match &part.label {
-            Some(label) => {
-                w.push(1);
-                text_put(w, label);
-            }
-            None => w.push(0),
-        }
-        put(w, part.offset);
-        put(w, u64::from(part.node));
-    }
 }
 
 struct Reader<'a>(&'a [u8]);
