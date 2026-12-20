@@ -1,0 +1,554 @@
+// Debug metadata for a placed image: a GNU build ID note, x86-64 frame
+// descriptions for the standard frame and function-granular DWARF. The body
+// IR keeps no statement spans, so each function maps to its declaration line.
+
+const DEBUG_COMP_DIR: String = "/hirsel-source"
+
+const BUILD_ID_LEN: u64 = 20
+
+// A function at `start .. start + len` of the text, declared at `line` of
+// `files[file - 1]`. File and line 0 name no source position.
+pub type DebugFunction: key {
+    name: String,
+    file: u64,
+    line: u64,
+    start: u64,
+    len: u64
+}
+
+pub type ImageDebug {
+    files: List[String],
+    functions: List[DebugFunction]
+}
+
+// The relocated note segment: the shell's own notes, then the build ID note.
+type BuildNote {
+    region: ByteRange,
+    note: u64,
+    id_at: u64,
+    program: Option[u64]
+}
+
+fn gnu_note_header() -> Bytes {
+    [4u8, 0, 0, 0, 20, 0, 0, 0, 3, 0, 0, 0, 0x47, 0x4E, 0x55, 0]
+}
+
+// The shell's note segment, when it has exactly one that a 4-aligned copy keeps.
+fn shell_note(shell: Shell, total: u64) -> Option[u64] {
+    let mut found: Option[u64] = None
+    for i in 0u64 .. list.len(shell.programs) {
+        let p = shell.programs[i]
+        if p.kind != PT_NOTE {
+            continue
+        }
+        let Some(end) = int.checked_add(p.offset, p.file_size) else {
+            return None
+        }
+        if found != None || p.align > 4 || end > total || p.file_size != p.memory_size {
+            return None
+        }
+        found = Some(i)
+    }
+    found
+}
+
+fn put_build_note(shell: Shell, shell_bytes: Bytes, mut out: Bytes) -> BuildNote {
+    let program = shell_note(shell, list.len(shell_bytes))
+    pad_zero(mut out, 8)
+    let start = list.len(out)
+    if let Some(i) = program {
+        let p = shell.programs[i]
+        list.append(mut out, list.slice(shell_bytes, p.offset, p.offset + p.file_size))
+        pad_zero(mut out, 4)
+    }
+    let note = list.len(out)
+    list.append(mut out, gnu_note_header())
+    let id_at = list.len(out)
+    list.fill(mut out, BUILD_ID_LEN, 0u8)
+    BuildNote(
+        region: ByteRange(start: start, len: list.len(out) - start),
+        note: note,
+        id_at: id_at,
+        program: program,
+    )
+}
+
+// The relocated note segment holds the shell's notes unchanged, zero padding
+// and one GNU build ID note.
+fn build_note_ok(shell_bytes: Bytes, old: ProgramHeader, filled: Bytes, cur: ProgramHeader) -> bool {
+    let Some(kept) = page_ceil(old.file_size, 4) else {
+        return false
+    }
+    let Some(want) = int.checked_add(kept, 16 + BUILD_ID_LEN) else {
+        return false
+    }
+    if cur.file_size != want || cur.offset > list.len(filled) || list.len(filled) - cur.offset < want {
+        return false
+    }
+    if !bytes_eq_at(shell_bytes, old.offset, filled, cur.offset, old.file_size) {
+        return false
+    }
+    for i in old.file_size .. kept {
+        if filled[cur.offset + i] != 0 {
+            return false
+        }
+    }
+    bytes_eq_at(filled, cur.offset + kept, gnu_note_header(), 0, 16)
+}
+
+// The build ID is the leading bytes of the SHA-256 of the image with the ID zeroed.
+fn stamp_build_id(mut out: Bytes, id_at: u64) {
+    let digest = sha256_bytes(out)
+    list.copy_from_slice(mut out, id_at, list.slice(digest, 0, BUILD_ID_LEN))
+}
+
+fn put_uleb(mut out: Bytes, value: u64) {
+    let mut left = value
+    while left >= 128 {
+        list.push(mut out, int.truncate((left & 127) | 128))
+        left >>= 7
+    }
+    list.push(mut out, int.truncate(left))
+}
+
+fn put_sleb(mut out: Bytes, value: i64) {
+    let mut byte: u8 = int.truncate(value & 127)
+    let mut rest = value >> 7
+    while (rest != 0 || byte & 64 != 0) && (rest != -1 || byte & 64 == 0) {
+        list.push(mut out, byte | 128)
+        byte = int.truncate(rest & 127)
+        rest >>= 7
+    }
+    list.push(mut out, byte)
+}
+
+fn put_cstr(mut out: Bytes, s: String) {
+    list.append(mut out, string.as_bytes(s))
+    list.push(mut out, 0u8)
+}
+
+fn advance_loc(mut out: Bytes, delta: u64) {
+    if delta < 64 {
+        list.push(mut out, int.truncate(0x40 | delta))
+    } else if delta < 256 {
+        list.push(mut out, 0x02u8)
+        list.push(mut out, int.truncate(delta))
+    } else if delta < 65536 {
+        list.push(mut out, 0x03u8)
+        let d: u16 = int.truncate(delta)
+        list.put_word_le(mut out, d)
+    } else {
+        list.push(mut out, 0x04u8)
+        let d: u32 = int.truncate(delta)
+        list.put_word_le(mut out, d)
+    }
+}
+
+// The call frame program of a body that opens with `push rbp; mov rbp, rsp` and
+// leaves only through `leave; ret`. Any other shape gets no frame description.
+fn x86_frame_program(code: Bytes, e: member.Exec) -> Option[Bytes] {
+    let n = list.len(code)
+    let ins = view e.insns
+    if e.entry != 0 || n < 4 || list.len(ins) < 2 || ins[0] != 0 || ins[1] != 1
+        || code[0] != 0x55 || code[1] != 0x48 || code[2] != 0x89 || code[3] != 0xE5 {
+        return None
+    }
+    // CFA rsp+16 with rbp saved at CFA-16 after the push, then CFA rbp+16.
+    let mut prog: Bytes = [0x41u8, 0x0E, 0x10, 0x86, 0x02, 0x43, 0x0D, 0x06]
+    let mut loc = 4u64
+    for i in 0u64 .. list.len(ins) {
+        let at = ins[i]
+        if at >= n || (i > 0 && at <= ins[i - 1]) {
+            return None
+        }
+        if code[at] == 0xC9 {
+            if at < loc || i + 1 >= list.len(ins) || ins[i + 1] != at + 1 || at + 1 >= n
+                || code[at + 1] != 0xC3 {
+                return None
+            }
+            advance_loc(mut prog, at + 1 - loc)
+            list.append(mut prog, [0x0Au8, 0x0C, 0x07, 0x08, 0xC6])
+            loc = at + 1
+            if at + 2 < n {
+                list.push(mut prog, 0x41u8)
+                list.push(mut prog, 0x0Bu8)
+                loc = at + 2
+            }
+        } else if code[at] == 0xC3 && (i == 0 || ins[i - 1] + 1 != at || code[at - 1] != 0xC9) {
+            return None
+        }
+    }
+    Some(take prog)
+}
+
+fn frame_fdes(link: layout.Link, prefix_len: u64) -> List[UnwindFde] {
+    let mut out: List[UnwindFde] = []
+    for k in 0u64 .. list.len(link.members) {
+        let mem = view link.members[k]
+        let Some(cs) = member.code_section(mem) else {
+            continue
+        }
+        let sec = mem.sections[cs]
+        let mut whole = 0u64
+        for d in mem.defs {
+            if d.role == member.Code && d.section == cs && d.offset == 0 && d.extent == sec.len {
+                whole += 1
+            }
+        }
+        if whole != 1 || sec.len == 0 {
+            continue
+        }
+        let code = list.slice(mem.bytes, sec.start, sec.start + sec.len)
+        if let Some(take p) = x86_frame_program(code, mem.exec) {
+            list.push(
+                mut out,
+                UnwindFde(pc_offset: prefix_len + link.starts[k] + sec.start, code_len: sec.len, program: take p),
+            )
+        }
+    }
+    take out
+}
+
+// The name and source offset of the definition of `sym`.
+fn def_origin(
+    m: source.syntax.Module,
+    c: check.Checked,
+    s: native.Session,
+    runtime: List[String],
+    sym: member.Symbol,
+) -> (String, Option[u32]) {
+    match sym {
+        member.Runtime(id) => {
+            let at: u64 = int.widen(id)
+            let first: u64 = int.widen(direct.FIRST_RUNTIME)
+            if at >= first && at - first < list.len(runtime) {
+                return (clone(runtime[at - first]), None)
+            }
+            if id == native.START {
+                return ("{start}", None)
+            }
+            ("{runtime#\(id)}", None)
+        }
+        member.Function(id) => {
+            let Some(slot) = option.copied(map.get(s.inputs.index, id)) else {
+                return ("{fn#\(id)}", None)
+            }
+            let i: u64 = int.widen(id)
+            match native.input_definition(s.inputs.rows[slot]) {
+                native.Named(name: n, ..) => {
+                    let at = if i < list.len(m.functions) {
+                        Some(source.syntax.token(m, m.functions[i].name).span.start)
+                    } else {
+                        None
+                    }
+                    (clone(n), at)
+                }
+                native.Lifted(k) => {
+                    let at = if k < list.len(c.lifted) {
+                        Some(source.syntax.token(m, c.lifted[k].token).span.start)
+                    } else {
+                        None
+                    }
+                    ("{closure#\(k)}", at)
+                }
+                native.Helper(action: a, ..) => ("{helper#\(a)}", None),
+                native.EntryWrapper => ("{entry}", None),
+            }
+        }
+        _ => ("", None),
+    }
+}
+
+fn sort_functions(mut fs: List[DebugFunction]) {
+    for i in 1u64 .. list.len(fs) {
+        let cur = clone(fs[i])
+        let mut j = i
+        while j > 0 && fs[j - 1].start > cur.start {
+            let prev = clone(fs[j - 1])
+            fs[j] = take prev
+            j -= 1
+        }
+        fs[j] = take cur
+    }
+}
+
+pub fn debug_info(
+    m: source.syntax.Module,
+    c: check.Checked,
+    s: native.Session,
+    link: layout.Link,
+    prefix_len: u64,
+) -> ImageDebug {
+    let runtime = direct.runtime_names()
+    let mut files: List[String] = []
+    let mut file_ids: Map[String, u64] = map.new()
+    let mut lines: List[List[u32]] = []
+    let mut functions: List[DebugFunction] = []
+    // Libraries the compiler carries as text follow the program's units, and
+    // derived text joins as a later unit under an earlier unit's name; neither
+    // has lines in a file of that name.
+    let supplied: u64 = int.widen(check.program_units(m))
+    let mut first: Map[String, u64] = map.new()
+    let mut generated: List[bool] = []
+    for u in 0u64 .. list.len(m.units) {
+        let seen = map.get(first, m.units[u].name) != None
+        if !seen {
+            map.insert(mut first, clone(m.units[u].name), u)
+        }
+        list.push(mut generated, seen || u >= supplied)
+    }
+    for k in 0u64 .. list.len(link.members) {
+        let mem = view link.members[k]
+        for d in mem.defs {
+            if d.role != member.Code || d.extent == 0 {
+                continue
+            }
+            let (take name, origin) = def_origin(m, c, s, runtime, d.symbol)
+            let at = match origin {
+                Some(offset) if !generated[check.source_file(m, offset)] => Some(offset),
+                _ => None,
+            }
+            let mut file = 0u64
+            let mut line = 0u64
+            if let Some(offset) = at {
+                let (take path, row, _) = check.source_position(m, mut lines, offset)
+                let known = option.copied(map.get(file_ids, path))
+                file = match known {
+                    Some(id) => id,
+                    None => {
+                        list.push(mut files, clone(path))
+                        map.insert(mut file_ids, take path, list.len(files))
+                        list.len(files)
+                    }
+                }
+                line = row
+            }
+            list.push(
+                mut functions,
+                DebugFunction(
+                    name: take name,
+                    file: file,
+                    line: line,
+                    start: prefix_len + link.starts[k] + mem.sections[d.section].start + d.offset,
+                    len: d.extent,
+                ),
+            )
+        }
+    }
+    sort_functions(mut functions)
+    ImageDebug(files: take files, functions: take functions)
+}
+
+fn put_unit_length(mut out: Bytes, at: u64) {
+    let len: u32 = int.truncate(list.len(out) - at - 4)
+    set_u32_le(mut out, at, len)
+}
+
+fn debug_line(d: ImageDebug, text: u64, text_len: u64) -> Bytes {
+    let mut out: Bytes = []
+    list.put_word_le(mut out, 0u32)
+    list.put_word_le(mut out, 4u16)
+    list.put_word_le(mut out, 0u32)
+    let header = list.len(out)
+    // Minimum instruction length 1, one operation per instruction, is_stmt,
+    // line base -5, line range 14 and opcode base 13.
+    list.append(mut out, [1u8, 1, 1, 0xFB, 14, 13, 0, 1, 1, 1, 1, 0, 0, 0, 1, 0, 0, 1, 0])
+    for f in d.files {
+        put_cstr(mut out, f)
+        list.append(mut out, [0u8, 0, 0])
+    }
+    list.push(mut out, 0u8)
+    let header_len: u32 = int.truncate(list.len(out) - header)
+    set_u32_le(mut out, header - 4, header_len)
+    list.append(mut out, [0u8, 9, 2])
+    list.put_word_le(mut out, text)
+    let mut pc = 0u64
+    let mut file = 1u64
+    let mut line = 1u64
+    for f in d.functions {
+        if f.start > pc {
+            list.push(mut out, 2u8)
+            put_uleb(mut out, f.start - pc)
+            pc = f.start
+        }
+        if f.file != 0 && f.file != file {
+            list.push(mut out, 4u8)
+            put_uleb(mut out, f.file)
+            file = f.file
+        }
+        let want = if f.file == 0 { 0u64 } else { f.line }
+        if want != line {
+            let wide: i64 = int.narrow(want)
+            let was: i64 = int.narrow(line)
+            list.push(mut out, 3u8)
+            put_sleb(mut out, wide - was)
+            line = want
+        }
+        list.push(mut out, 1u8)
+    }
+    if text_len > pc {
+        list.push(mut out, 2u8)
+        put_uleb(mut out, text_len - pc)
+    }
+    list.append(mut out, [0u8, 1, 1])
+    put_unit_length(mut out, 0)
+    take out
+}
+
+// DWARF 4 with 32-bit offsets: one compile unit over the whole text, one
+// subprogram per function and a line row at each function start.
+fn dwarf_sections(d: ImageDebug, text: u64, text_len: u64) -> List[(String, Bytes)] {
+    // 1: compile_unit with children, producer, name and comp_dir strings,
+    // stmt_list, low_pc and a data8 length. 2: subprogram with a strp name,
+    // low_pc, a data4 length and udata declaration file and line.
+    let abbrev: Bytes = [
+        1u8, 0x11, 1, 0x25, 0x08, 0x03, 0x08, 0x1B, 0x08, 0x10, 0x17, 0x11, 0x01, 0x12, 0x07, 0, 0,
+        2, 0x2E, 0, 0x03, 0x0E, 0x11, 0x01, 0x12, 0x06, 0x3A, 0x0F, 0x3B, 0x0F, 0, 0,
+        0,
+    ]
+    let mut strs: Bytes = []
+    let mut str_at: Map[String, u32] = map.new()
+    let mut info: Bytes = []
+    list.put_word_le(mut info, 0u32)
+    list.put_word_le(mut info, 4u16)
+    list.put_word_le(mut info, 0u32)
+    list.push(mut info, 8u8)
+    list.push(mut info, 1u8)
+    put_cstr(mut info, "Hirsel")
+    put_cstr(mut info, "Hirsel")
+    put_cstr(mut info, DEBUG_COMP_DIR)
+    list.put_word_le(mut info, 0u32)
+    list.put_word_le(mut info, text)
+    list.put_word_le(mut info, text_len)
+    for f in d.functions {
+        let known = option.copied(map.get(str_at, f.name))
+        let at = match known {
+            Some(v) => v,
+            None => {
+                let v: u32 = int.truncate(list.len(strs))
+                put_cstr(mut strs, f.name)
+                map.insert(mut str_at, clone(f.name), v)
+                v
+            }
+        }
+        let len: u32 = int.truncate(f.len)
+        list.push(mut info, 2u8)
+        list.put_word_le(mut info, at)
+        list.put_word_le(mut info, text + f.start)
+        list.put_word_le(mut info, len)
+        put_uleb(mut info, f.file)
+        put_uleb(mut info, f.line)
+    }
+    list.push(mut info, 0u8)
+    put_unit_length(mut info, 0)
+    [
+        (".debug_abbrev", take abbrev),
+        (".debug_info", take info),
+        (".debug_line", debug_line(d, text, text_len)),
+        (".debug_str", take strs),
+    ]
+}
+
+// Name the build ID note and append the DWARF sections after the image.
+fn append_debug(
+    mut out: Bytes,
+    mut shstr: Bytes,
+    mut sections: List[SectionHeader],
+    d: ImageDebug,
+    note: Option[BuildNote],
+    text: u64,
+    text_len: u64,
+) -> Result[(), Fault] {
+    if let Some(bn) = view note {
+        let nm = add_string(mut shstr, ".note.gnu.build-id")?
+        list.push(
+            mut sections,
+            SectionHeader(
+                name: nm,
+                kind: SHT_NOTE,
+                flags: SHF_ALLOC,
+                address: bn.note,
+                offset: bn.note,
+                size: 16 + BUILD_ID_LEN,
+                link: 0,
+                info: 0,
+                align: 4,
+                entry_size: 0,
+            ),
+        )
+    }
+    for (name, data) in dwarf_sections(d, text, text_len) {
+        let at = list.len(out)
+        list.append(mut out, data)
+        let nm = add_string(mut shstr, name)?
+        list.push(
+            mut sections,
+            SectionHeader(
+                name: nm,
+                kind: SHT_PROGBITS,
+                flags: 0,
+                address: 0,
+                offset: at,
+                size: list.len(data),
+                link: 0,
+                info: 0,
+                align: 1,
+                entry_size: 0,
+            ),
+        )
+    }
+    Ok(())
+}
+
+// SourceFile views are relative to the directory. Share one marker stream
+// per file while rebinding each member to its current position after repair.
+fn task_sources(m: source.syntax.Module, c: check.Checked, s: native.Session, mut data: Bytes) {
+    let mut ids: List[u64] = []
+    for i in 0u64 .. list.len(c.signatures) {
+        if map.get(s.inputs.index, int.narrow(i)) != None { list.push(mut ids, i) }
+    }
+    list.put_word_le(mut data, list.len(ids))
+    let mut rows: Bytes = []
+    let mut views: Bytes = []
+    let mut files: Map[u64, (u64, u64, u64, u64, Bytes)] = map.new()
+    let mut lines: List[List[u32]] = []
+    for i in ids {
+        let body = if i < list.len(m.functions) { m.functions[i].body } else { c.lifted[i - list.len(m.functions)].body }
+        let offset: u64 = int.widen(source.syntax.expr_span(m, body).start)
+        let mut unit = 0u64
+        while unit + 1 < list.len(m.units) && m.units[unit + 1].start <= offset { unit += 1 }
+        let u = view m.units[unit]
+        if option.is_none(map.get(files, unit)) {
+            let at = 72 * list.len(ids) + list.len(views)
+            let label = check.source_site(m, mut lines, int.narrow(u.start))
+            let n = string.byte_len(label) - 4
+            list.append(mut views, list.slice(string.as_bytes(label), 0, n))
+            let first = list.len(views)
+            list.push(mut views, 0xFFu8)
+            let mut last = u.start
+            for j in u.start .. u.start + u.len {
+                let b = m.source[j]
+                if b == 10 || b & 0xC0 == 0x80 {
+                    let mut marker = 2 * (j + 1 - last) + if b == 10 { 1u64 } else { 0u64 }
+                    while marker >= 128 {
+                        list.push(mut views, int.truncate(marker) | 0x80u8)
+                        marker = marker >> 7
+                    }
+                    list.push(mut views, int.truncate(marker))
+                    last = j + 1
+                }
+            }
+            let digest = sha256_bytes(list.slice(m.source, u.start, u.start + u.len))
+            map.insert(mut files, unit, (at, n, at + n, list.len(views) - first, take digest))
+        }
+        let Some(row) = map.get(files, unit) else { fail("missing source row") }
+        list.put_word_le(mut rows, row.0)
+        list.put_word_le(mut rows, row.1)
+        list.put_word_le(mut rows, row.2)
+        list.put_word_le(mut rows, row.3)
+        list.put_word_le(mut rows, lower.task_base(i) + 1 - (offset - u.start))
+        list.append(mut rows, row.4)
+    }
+    list.append(mut data, rows)
+    list.append(mut data, views)
+}

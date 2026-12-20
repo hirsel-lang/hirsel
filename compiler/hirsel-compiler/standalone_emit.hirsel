@@ -258,14 +258,18 @@ fn write_unwind(
         let Some(range32): Option[u32] = int.try_narrow(fde.code_len) else {
             return Error(UnwindInvalid)
         }
-        list.put_word_le(mut out, 20u32)
+        // Length, CIE pointer, pc, range and an empty augmentation, then the
+        // program padded with DW_CFA_nop to an eight-byte frame.
+        let Some(len32): Option[u32] = int.try_narrow((17 + list.len(fde.program) + 7) / 8 * 8 - 4) else {
+            return Error(UnwindInvalid)
+        }
+        list.put_word_le(mut out, len32)
         list.put_word_le(mut out, cie_ptr32)
         put_i32_delta(mut out, pc, frame_at + 8)?
         list.put_word_le(mut out, range32)
         list.push(mut out, 0u8)
-        for _ in 0u64 .. 7 {
-            list.push(mut out, 0u8)
-        }
+        list.append(mut out, fde.program)
+        pad_zero(mut out, 8)
         list.push(mut merged, (pc, frame_at))
     }
     list.put_word_le(mut out, 0u32)
@@ -325,7 +329,7 @@ pub fn lay_out(
     if shell.exec_binding != None {
         return Error(ExecClosed)
     }
-    place(shell_bytes, shell, pin, prog, link)
+    place(shell_bytes, shell, pin, prog, link, None)
 }
 
 // The object word and Compiler launch grant table have no caller-selected site
@@ -444,6 +448,7 @@ fn place(
     pin: Pin,
     prog: Program,
     link: layout.Link,
+    debug: Option[ImageDebug],
 ) -> Result[Bytes, Fault] {
     check_member_origin(pin, link.members)?
     if list.len(link.members) == 0 {
@@ -489,7 +494,7 @@ fn place(
 
     let need_rela = prefix.rows > 0
     let need_unwind = list.len(prog.unwind) > 0
-    let need_ro = need_rela || need_unwind
+    let need_ro = need_rela || need_unwind || option.is_some(debug)
     let appended_loads: u64 = if need_ro {
         2
     } else {
@@ -727,6 +732,7 @@ fn place(
     let mut rela_moved: Option[ByteRange] = None
     let mut unwind_data: Option[ByteRange] = None
     let mut unwind_hdr: Option[ByteRange] = None
+    let mut note: Option[BuildNote] = None
     let mut ro_start = 0u64
     let mut meta_end = 0u64
     if need_ro {
@@ -770,6 +776,9 @@ fn place(
             unwind_data = Some(ud)
             unwind_hdr = Some(uh)
         }
+        if option.is_some(debug) {
+            note = Some(put_build_note(shell, shell_bytes, mut out))
+        }
         meta_end = list.len(out)
         if meta_end > reach {
             return Error(GeometryOverflow)
@@ -809,6 +818,15 @@ fn place(
                 p.physical = uh.start
                 p.file_size = uh.len
                 p.memory_size = uh.len
+                programs[i] = p
+            }
+        } else if let Some(bn) = view note {
+            if bn.program == Some(i) {
+                p.offset = bn.region.start
+                p.address = bn.region.start
+                p.physical = bn.region.start
+                p.file_size = bn.region.len
+                p.memory_size = bn.region.len
                 programs[i] = p
             }
         }
@@ -991,6 +1009,10 @@ fn place(
         )
     }
 
+    if let Some(d) = view debug {
+        append_debug(mut out, mut shstr, mut sections, d, note, t, text_len)?
+    }
+
     let shstr_at = list.len(out)
     list.append(mut out, shstr)
     let mut s_shstr = sections[shell.shstrndx]
@@ -1015,6 +1037,9 @@ fn place(
     set_u16_le(mut out, 56, phnum16)
     set_u16_le(mut out, 60, shnum16)
 
+    if let Some(bn) = view note {
+        stamp_build_id(mut out, bn.id_at)
+    }
     if list.len(out) > pin.output_limit {
         return Error(OutputLimit)
     }
@@ -1270,6 +1295,12 @@ fn verify_image(
                 relro_growth = cur.memory_size - old.memory_size
                 true
             }
+        } else if old.kind == PT_NOTE && cur != old {
+            same_shape
+                && cur.file_size == cur.memory_size
+                && cur.physical == cur.address
+                && find_load_offset(appended, 2, cur.address, cur.file_size) == Some(cur.offset)
+                && build_note_ok(shell_bytes, old, filled, cur)
         } else if old.kind == PT_GNU_EH_FRAME && cur != old {
             eh_hdr = Some(cur)
             same_shape
@@ -1801,6 +1832,11 @@ pub fn compile_standalone(
     if let Some((take sp, take gp)) = take comp_pins {
         list.push(mut data_relocs, RelCompilerOps(source_pin: take sp, guest_pin: take gp))
     }
+    let Some(link) = native.checked_link(s) else {
+        return Error(CompileFailed(reason: "missing native image"))
+    }
+    let debug = debug_info(m, c, s, link, list.len(prefix))
+    let unwind = if arm { [] } else { frame_fdes(link, list.len(prefix)) }
     let prog = Program(
         entry: member.Runtime(native.START),
         prefix: take prefix,
@@ -1812,14 +1848,11 @@ pub fn compile_standalone(
         data_align: 8,
         data_relocs: take data_relocs,
         relro_growth: growth,
-        unwind: [],
+        unwind: take unwind,
         named_data: [],
         notes: [],
     )
-    match native.checked_link(s) {
-        Some(link) => place(shell_bytes, shell, pin, prog, link),
-        None => Error(CompileFailed(reason: "missing native image")),
-    }
+    place(shell_bytes, shell, pin, prog, link, Some(take debug))
 }
 
 /// A deterministic one-line diagnostic for a refused standalone layout.
@@ -1871,57 +1904,4 @@ pub fn fault_text(f: Fault) -> String {
         VerifyTruncated => "verify: truncated",
         CompileFailed(reason: r) => clone(r),
     }
-}
-
-// SourceFile views are relative to the directory. Share one marker stream
-// per file while rebinding each member to its current position after repair.
-fn task_sources(m: source.syntax.Module, c: check.Checked, s: native.Session, mut data: Bytes) {
-    let mut ids: List[u64] = []
-    for i in 0u64 .. list.len(c.signatures) {
-        if map.get(s.inputs.index, int.narrow(i)) != None { list.push(mut ids, i) }
-    }
-    list.put_word_le(mut data, list.len(ids))
-    let mut rows: Bytes = []
-    let mut views: Bytes = []
-    let mut files: Map[u64, (u64, u64, u64, u64, Bytes)] = map.new()
-    let mut lines: List[List[u32]] = []
-    for i in ids {
-        let body = if i < list.len(m.functions) { m.functions[i].body } else { c.lifted[i - list.len(m.functions)].body }
-        let offset: u64 = int.widen(source.syntax.expr_span(m, body).start)
-        let mut unit = 0u64
-        while unit + 1 < list.len(m.units) && m.units[unit + 1].start <= offset { unit += 1 }
-        let u = view m.units[unit]
-        if option.is_none(map.get(files, unit)) {
-            let at = 72 * list.len(ids) + list.len(views)
-            let label = check.source_site(m, mut lines, int.narrow(u.start))
-            let n = string.byte_len(label) - 4
-            list.append(mut views, list.slice(string.as_bytes(label), 0, n))
-            let first = list.len(views)
-            list.push(mut views, 0xFFu8)
-            let mut last = u.start
-            for j in u.start .. u.start + u.len {
-                let b = m.source[j]
-                if b == 10 || b & 0xC0 == 0x80 {
-                    let mut marker = 2 * (j + 1 - last) + if b == 10 { 1u64 } else { 0u64 }
-                    while marker >= 128 {
-                        list.push(mut views, int.truncate(marker) | 0x80u8)
-                        marker = marker >> 7
-                    }
-                    list.push(mut views, int.truncate(marker))
-                    last = j + 1
-                }
-            }
-            let digest = sha256_bytes(list.slice(m.source, u.start, u.start + u.len))
-            map.insert(mut files, unit, (at, n, at + n, list.len(views) - first, take digest))
-        }
-        let Some(row) = map.get(files, unit) else { fail("missing source row") }
-        list.put_word_le(mut rows, row.0)
-        list.put_word_le(mut rows, row.1)
-        list.put_word_le(mut rows, row.2)
-        list.put_word_le(mut rows, row.3)
-        list.put_word_le(mut rows, lower.task_base(i) + 1 - (offset - u.start))
-        list.append(mut rows, row.4)
-    }
-    list.append(mut data, rows)
-    list.append(mut data, views)
 }
