@@ -1,0 +1,714 @@
+// STORE-SPEC v2.5 pack model: pack naming, unnamed-pack cleanup and the one-NODE oversized pack
+// (sections 3.4 and 3.5; the oversized-node and unnamed-pack cases are in Store history v2.5).
+//
+// File system. Directory operations (link, rename, remove) are pending until `sync_dir`. A power cut
+// keeps ANY SUBSET of the pending directory operations, applied in their order; an operation whose
+// source is gone is skipped. That is weaker than the test provider's all-or-nothing restart, and it is
+// the partial persistence 1010 named. File data not yet `sync`ed reads torn after a power cut. A
+// process crash leaves all data and pending directory operations visible to the next opener.
+//
+// Protocol under test:
+//   cut:  for each pack seq in [next_pack, next_pack + m): write p-seq.tmp (Write truncates), sync,
+//         rename p-seq.tmp -> p-seq (replacing any file of that name); then sync_dir once; then
+//         MANIFEST.tmp, sync, rename -> MANIFEST, sync_dir; then remove the retired packs (no sync).
+//   open: read MANIFEST and sync_dir (O1); remove MANIFEST.tmp; for x = next_pack, ... remove p-x and
+//         p-x.tmp, stopping at the first x where both are NotFound; remove the retired packs. Then
+//         load exactly the packs MANIFEST lists.
+// Packing rule (gap 1): a NODE goes into the open pack unless that would take the pack past
+// PACK_BYTES and the pack already holds a NODE; then the pack closes first.
+//
+// Scenario: the genesis manifest lists p-1. Cuts A (one oversized NODE among four), B and C run in
+// turn. Up to CRASHES power cuts (any subset of pending directory operations) or process crashes
+// strike at every step of every cut and of every open's cleanup; each crash ends the running cut or
+// cleanup, the store opens, cleans up, and runs the next cut.
+//
+// Laws, judged at every open (the oracle is the rule text, not this store code):
+//   M   MANIFEST is never lost or torn (the genesis manifest is synced and dir-synced).
+//   P1  every pack the manifest lists exists and holds exactly the content its cut wrote;
+//   P2  the loaded packs are exactly the manifest's (nothing adopted from an unlisted pack);
+//   P3  every p-* file the manifest neither lists nor retires has seq >= next_pack (leftovers sit
+//       only where a later cut rewrites before listing);
+//   P4  (gap 1) every pack is at most max(PACK_BYTES, HEADER + its largest NODE).
+// Mutants (each must be caught, by the law named in packs_laws.hirsel):
+//   AdoptByProbe  open loads every p-x it finds from 1 upward, not the manifest's list
+//   SkipExisting  a cut that finds p-seq already present lists it without rewriting it
+//   NoDirSync     the cut omits the sync_dir between the pack renames and MANIFEST
+//   StartBelow    a cut starts at next_pack - 1, overwriting a listed pack before MANIFEST moves
+//   CloseAfter    the pack closes after the NODE that passes PACK_BYTES, not before it
+//   NoOpenSync    recovery removes files before syncing the selected MANIFEST's directory entry
+
+pub const HEADER: u64 = 72u64
+
+pub const PACK_BYTES: u64 = 100u64
+
+pub const CRASHES: u64 = 2u64
+
+// Cut generations: genesis, then cuts A, B and C.
+pub const GENESIS: u64 = 0u64
+
+pub const LAST_CUT: u64 = 3u64
+
+pub type Mutant: key =
+    Rules
+    | AdoptByProbe
+    | SkipExisting
+    | NoDirSync
+    | StartBelow
+    | CloseAfter
+    | NoOpenSync
+
+pub type Name: key = PackFile(u64) | PackTmp(u64) | ManifestFile | ManifestTmp
+
+// A NODE frame: (id, bytes).
+pub type Node = (u64, u64)
+
+pub type Pack: key {
+    gen: u64,
+    k: u64,
+    nodes: List[Node]
+}
+
+pub type Manifest: key {
+    gen: u64,
+    packs: List[(u64, Pack)],
+    next_pack: u64,
+    retired: List[u64]
+}
+
+pub type Content: key = PackData(Pack) | ManifestData(Manifest) | Torn
+
+pub type DirOp: key = Link(Name, u64) | Moved(Name, Name) | Unlinked(Name)
+
+// Directory entries name -> inode; `data[inode]` is (content, synced).
+pub type Fs: key {
+    durable: List[(Name, u64)],
+    pending: List[DirOp],
+    data: List[(Content, bool)]
+}
+
+pub type Op: key =
+    Write(Name, Content)
+    | SyncFile(Name)
+    | Rename(Name, Name)
+    | Remove(Name)
+    | SyncDir
+
+pub type Stage: key = Cutting(u64) | Opened | Cleaning | Done
+
+pub type Store: key {
+    mutant: Mutant,
+    fs: Fs,
+    stage: Stage,
+    next: u64,
+    program: List[Op],
+    pc: u64,
+    crashes: u64
+}
+
+pub type Move: key = Step | PowerCut(u64) | ProcessCrash
+
+pub fn nodes_of(gen: u64) -> List[Node] {
+    if gen == 1 {
+        [
+            (11u64, 40u64),
+            (12u64, 40u64),
+            (13u64, 250u64),
+            (14u64, 30u64),
+        ] // 13 alone exceeds PACK_BYTES
+    } else if gen == 2 {
+        [(21u64, 30u64)]
+    } else {
+        [(31u64, 20u64), (32u64, 60u64), (33u64, 60u64)] // CloseAfter would make a 152-byte pack
+    }
+}
+
+pub fn packs_of(nodes: List[Node], mutant: Mutant) -> List[List[Node]] {
+    let mut packs: List[List[Node]] = list.new()
+    let mut cur: List[Node] = list.new()
+    let mut size = HEADER
+    for node in nodes {
+        let n = node.1
+        if mutant == CloseAfter {
+            list.push(mut cur, node)
+            size += n
+            if size >= PACK_BYTES {
+                list.push(mut packs, take cur)
+                cur = list.new()
+                size = HEADER
+            }
+            continue
+        }
+        if list.len(cur) > 0 && size + n > PACK_BYTES {
+            list.push(mut packs, take cur)
+            cur = list.new()
+            size = HEADER
+        }
+        list.push(mut cur, node)
+        size += n
+    }
+    if list.len(cur) > 0 {
+        list.push(mut packs, take cur)
+    }
+    packs
+}
+
+fn rank(name: Name) -> u64 {
+    match name {
+        ManifestFile => 0,
+        ManifestTmp => 1,
+        PackFile(s) => 4 * s + 2,
+        PackTmp(s) => 4 * s + 3,
+    }
+}
+
+fn lookup(d: List[(Name, u64)], name: Name) -> Option[u64] {
+    for (n, i) in d {
+        if n == name {
+            return Some(i)
+        }
+    }
+    None
+}
+
+fn unlink(mut d: List[(Name, u64)], name: Name) {
+    for at in 0 .. list.len(d) {
+        if d[at].0 == name {
+            let _ = list.remove(mut d, at)
+            return
+        }
+    }
+}
+
+// Entries stay sorted by rank, so one directory has one representation.
+fn link(mut d: List[(Name, u64)], name: Name, inode: u64) {
+    unlink(mut d, name)
+    let mut at = 0u64
+    while at < list.len(d) && rank(d[at].0) < rank(name) {
+        at += 1
+    }
+    list.insert(mut d, at, (name, inode))
+}
+
+fn apply_op(mut d: List[(Name, u64)], op: DirOp) {
+    match op {
+        Link(name, inode) => link(mut d, name, inode),
+        Moved(a, b) => {
+            match lookup(d, a) {
+                Some(inode) => {
+                    unlink(mut d, a)
+                    link(mut d, b, inode)
+                },
+                None => (),
+            }
+        },
+        Unlinked(name) => unlink(mut d, name),
+    }
+}
+
+pub fn live(fs: Fs) -> List[(Name, u64)] {
+    let mut d = clone(fs.durable)
+    for op in fs.pending {
+        apply_op(mut d, op)
+    }
+    d
+}
+
+pub fn read(fs: Fs, name: Name) -> Option[Content] {
+    match lookup(live(fs), name) {
+        Some(inode) => Some(clone(fs.data[inode].0)),
+        None => None,
+    }
+}
+
+fn exists(fs: Fs, name: Name) -> bool {
+    lookup(live(fs), name) != None
+}
+
+pub fn manifest(fs: Fs) -> Option[Manifest] {
+    match read(fs, ManifestFile) {
+        Some(ManifestData(m)) => Some(m),
+        _ => None,
+    }
+}
+
+const UNSEEN: u64 = 18446744073709551615u64
+
+fn renumber(mut seen: List[u64], mut data: List[(Content, bool)], fs: Fs, inode: u64) -> u64 {
+    if seen[inode] == UNSEEN {
+        list.push(mut data, clone(fs.data[inode]))
+        seen[inode] = list.len(data) - 1
+    }
+    seen[inode]
+}
+
+// The same store with only its reachable inodes, numbered in directory order, so stores that differ
+// only in dropped files or inode history are one state.
+fn compact(fs: Fs) -> Fs {
+    let mut seen = list.filled(list.len(fs.data), UNSEEN)
+    let mut data: List[(Content, bool)] = list.new()
+    let mut durable: List[(Name, u64)] = list.new()
+    for (name, inode) in fs.durable {
+        let i = renumber(mut seen, mut data, fs, inode)
+        list.push(mut durable, (name, i))
+    }
+    let mut pending: List[DirOp] = list.new()
+    for op in fs.pending {
+        match op {
+            Link(name, inode) => {
+                let i = renumber(mut seen, mut data, fs, inode)
+                list.push(mut pending, Link(name, i))
+            },
+            _ => list.push(mut pending, clone(op)),
+        }
+    }
+    Fs(durable: take durable, pending: take pending, data: take data)
+}
+
+fn run_op(mut fs: Fs, op: Op) {
+    one_op(mut fs, op)
+    let c = compact(fs)
+    fs = c
+}
+
+fn one_op(mut fs: Fs, op: Op) {
+    match op {
+        Write(name, content) => {
+            list.push(mut fs.data, (clone(content), false))
+            let inode = list.len(fs.data) - 1
+            list.push(mut fs.pending, Link(name, inode))
+        },
+        SyncFile(name) => {
+            let Some(inode) = lookup(live(fs), name) else {
+                fail("packs model: sync of a missing file")
+            }
+            fs.data[inode].1 = true
+        },
+        Rename(a, b) => {
+            if exists(fs, a) {
+                list.push(mut fs.pending, Moved(a, b))
+            }
+        },
+        Remove(name) => {
+            if exists(fs, name) {
+                list.push(mut fs.pending, Unlinked(name))
+            }
+        },
+        SyncDir => {
+            fs.durable = live(fs)
+            fs.pending = list.new()
+        },
+    }
+}
+
+// A power cut keeping the pending directory operations whose bit is set in `mask`.
+pub fn power_cut(fs: Fs, mask: u64) -> Fs {
+    let mut d = clone(fs.durable)
+    for k in 0 .. list.len(fs.pending) {
+        if mask >> k & 1 == 1 {
+            apply_op(mut d, fs.pending[k])
+        }
+    }
+    let mut data: List[(Content, bool)] = list.new()
+    for (content, synced) in fs.data {
+        if synced {
+            list.push(mut data, (clone(content), true))
+        } else {
+            list.push(mut data, (Torn, false))
+        }
+    }
+    compact(Fs(durable: take d, pending: list.new(), data: take data))
+}
+
+fn set_pack(mut packs: List[(u64, Pack)], seq: u64, take pack: Pack) {
+    let mut at = 0u64
+    while at < list.len(packs) && packs[at].0 < seq {
+        at += 1
+    }
+    if at < list.len(packs) && packs[at].0 == seq {
+        packs[at] = (seq, take pack)
+    } else {
+        list.insert(mut packs, at, (seq, take pack))
+    }
+}
+
+fn listed(m: Manifest, seq: u64) -> Option[Pack] {
+    for (s, pack) in m.packs {
+        if s == seq {
+            return Some(clone(pack))
+        }
+    }
+    None
+}
+
+// The host operations of cut `gen` from the store `fs`, in order.
+pub fn cut_program(fs: Fs, gen: u64, mutant: Mutant) -> List[Op] {
+    let Some(m) = manifest(fs) else {
+        return list.new()
+    }
+    let start = if mutant == StartBelow {
+        m.next_pack - 1
+    } else {
+        m.next_pack
+    }
+    let packs = packs_of(nodes_of(gen), mutant)
+    let mut ops: List[Op] = list.new()
+    let mut keep: List[(u64, Pack)] = if gen != 1 {
+        clone(m.packs)
+    } else {
+        list.new()
+    }
+    for k in 0 .. list.len(packs) {
+        let seq = start + k
+        let pack = Pack(gen: gen, k: k, nodes: clone(packs[k]))
+        if !(mutant == SkipExisting && exists(fs, PackFile(seq))) {
+            list.push(mut ops, Write(PackTmp(seq), PackData(clone(pack))))
+            list.push(mut ops, SyncFile(PackTmp(seq)))
+            list.push(mut ops, Rename(PackTmp(seq), PackFile(seq)))
+        }
+        set_pack(mut keep, seq, take pack)
+    }
+    if mutant != NoDirSync {
+        list.push(mut ops, SyncDir)
+    }
+    let mut retired: List[u64] = list.new()
+    for (s, _) in m.packs {
+        let mut kept = false
+        for (t, _) in keep {
+            kept = kept || t == s
+        }
+        if !kept {
+            list.push(mut retired, s)
+        }
+    }
+    let next_pack = start + list.len(packs)
+    let newm = Manifest(gen: gen, packs: take keep, next_pack: next_pack, retired: clone(retired))
+    list.push(mut ops, Write(ManifestTmp, ManifestData(newm)))
+    list.push(mut ops, SyncFile(ManifestTmp))
+    list.push(mut ops, Rename(ManifestTmp, ManifestFile))
+    list.push(mut ops, SyncDir)
+    for s in retired {
+        list.push(mut ops, Remove(PackFile(s)))
+    }
+    ops
+}
+
+// The host operations of an open's cleanup, from the store it opened.
+pub fn cleanup_program(fs: Fs, mutant: Mutant) -> List[Op] {
+    let Some(m) = manifest(fs) else {
+        return list.new()
+    }
+    let mut ops: List[Op] = list.new()
+    if mutant != NoOpenSync {
+        list.push(mut ops, SyncDir)
+    }
+    list.push(mut ops, Remove(ManifestTmp))
+    let mut x = m.next_pack
+    while exists(fs, PackFile(x)) || exists(fs, PackTmp(x)) {
+        list.push(mut ops, Remove(PackFile(x)))
+        list.push(mut ops, Remove(PackTmp(x)))
+        x += 1
+    }
+    for s in m.retired {
+        list.push(mut ops, Remove(PackFile(s)))
+    }
+    if mutant == NoOpenSync {
+        list.push(mut ops, SyncDir)
+    }
+    ops
+}
+
+pub fn genesis() -> Fs {
+    let pack = Pack(gen: GENESIS, k: 0, nodes: [(1u64, 20u64)])
+    let mut packs: List[(u64, Pack)] = list.new()
+    list.push(mut packs, (1u64, clone(pack)))
+    let m = Manifest(gen: GENESIS, packs: take packs, next_pack: 2, retired: list.new())
+    Fs(
+        durable: [(ManifestFile, 1u64), (PackFile(1), 0u64)],
+        pending: list.new(),
+        data: [(PackData(pack), true), (ManifestData(m), true)],
+    )
+}
+
+pub fn initial(mutant: Mutant) -> Store {
+    let fs = genesis()
+    let program = cut_program(fs, 1, mutant)
+    Store(mutant: mutant, fs: fs, stage: Cutting(1), next: 2, program: program, pc: 0, crashes: 0)
+}
+
+// The packs an open loads.
+pub fn loaded(fs: Fs, mutant: Mutant) -> List[(u64, Option[Content])] {
+    let mut out: List[(u64, Option[Content])] = list.new()
+    let Some(m) = manifest(fs) else {
+        return out
+    }
+    if mutant == AdoptByProbe {
+        let mut x = 1u64
+        let mut miss = 0u64
+        while miss < 8 {
+            let c = read(fs, PackFile(x))
+            if c != None {
+                list.push(mut out, (x, c))
+                miss = 0
+            } else {
+                miss += 1
+            }
+            x += 1
+        }
+        return out
+    }
+    for (s, _) in m.packs {
+        list.push(mut out, (s, read(fs, PackFile(s))))
+    }
+    out
+}
+
+// The store after a crash: it opens, and the crashed cut is over.
+fn reopened(s: Store, take fs: Fs) -> Store {
+    let next = match s.stage {
+        Cutting(gen) => gen + 1,
+        _ => s.next,
+    }
+    Store(
+        mutant: s.mutant,
+        fs: fs,
+        stage: Opened,
+        next: next,
+        program: list.new(),
+        pc: 0,
+        crashes: s.crashes + 1,
+    )
+}
+
+fn advance(s: Store) -> Store {
+    let mut n = clone(s)
+    if s.pc < list.len(s.program) {
+        run_op(mut n.fs, s.program[s.pc])
+        n.pc = s.pc + 1
+        return n
+    }
+    n.pc = 0
+    match s.stage {
+        Cutting(gen) => {
+            n.stage = Opened
+            n.next = gen + 1
+            n.program = list.new()
+        },
+        Opened => {
+            n.stage = Cleaning
+            n.program = cleanup_program(s.fs, s.mutant)
+        },
+        Cleaning => {
+            if s.next > LAST_CUT {
+                n.stage = Done
+                n.program = list.new()
+            } else {
+                n.stage = Cutting(s.next)
+                n.program = cut_program(s.fs, s.next, s.mutant)
+            }
+        },
+        Done => (),
+    }
+    n
+}
+
+pub fn moves(s: Store, mut out: List[Move]) {
+    if s.stage == Done || manifest(s.fs) == None {
+        return
+    }
+    list.push(mut out, Step)
+    if s.crashes < CRASHES {
+        list.push(mut out, ProcessCrash)
+        for mask in 0 .. 1u64 << list.len(s.fs.pending) {
+            list.push(mut out, PowerCut(mask))
+        }
+    }
+}
+
+pub fn step(s: Store, m: Move) -> Store {
+    match m {
+        Step => advance(s),
+        PowerCut(mask) => reopened(s, power_cut(s.fs, mask)),
+        ProcessCrash => reopened(s, clone(s.fs)),
+    }
+}
+
+fn show(m: Move, mut out: String) {
+    match m {
+        Step => string.push(mut out, "step"),
+        PowerCut(mask) => string.push(mut out, "power_cut\(mask)"),
+        ProcessCrash => string.push(mut out, "process_crash"),
+    }
+}
+
+fn law_m(prev: Store, m: Move, s: Store) -> bool {
+    manifest(s.fs) != None
+}
+
+fn opened(s: Store) -> Option[Manifest] {
+    if s.stage != Opened {
+        return None
+    }
+    manifest(s.fs)
+}
+
+fn law_p1(prev: Store, m: Move, s: Store) -> bool {
+    let Some(man) = opened(s) else {
+        return true
+    }
+    let got = loaded(s.fs, s.mutant)
+    for (seq, want) in man.packs {
+        let mut ok = false
+        for (t, c) in got {
+            ok = ok || (t == seq && c == Some(PackData(clone(want))))
+        }
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+fn law_p2(prev: Store, m: Move, s: Store) -> bool {
+    let Some(man) = opened(s) else {
+        return true
+    }
+    let got = loaded(s.fs, s.mutant)
+    if list.len(got) != list.len(man.packs) {
+        return false
+    }
+    for (t, _) in got {
+        if listed(man, t) == None {
+            return false
+        }
+    }
+    true
+}
+
+fn law_p3(prev: Store, m: Move, s: Store) -> bool {
+    let Some(man) = opened(s) else {
+        return true
+    }
+    for (name, _) in live(s.fs) {
+        match name {
+            PackFile(seq) => {
+                if listed(man, seq) == None
+                    && !list.contains(man.retired, seq)
+                    && seq < man.next_pack {
+                    return false
+                }
+            },
+            _ => (),
+        }
+    }
+    true
+}
+
+fn law_p4(prev: Store, m: Move, s: Store) -> bool {
+    let Some(man) = opened(s) else {
+        return true
+    }
+    for (_, pack) in man.packs {
+        let mut size = HEADER
+        let mut largest = 0u64
+        for (_, n) in pack.nodes {
+            size += n
+            if n > largest {
+                largest = n
+            }
+        }
+        let cap = if PACK_BYTES > HEADER + largest {
+            PACK_BYTES
+        } else {
+            HEADER + largest
+        }
+        if size > cap {
+            return false
+        }
+    }
+    true
+}
+
+fn finished(s: Store) -> bool {
+    true
+}
+
+// Witnesses that the laws are not vacuous.
+fn oversized_node_listed_alone(s: Store) -> bool {
+    let Some(man) = opened(s) else {
+        return false
+    }
+    for (_, pack) in man.packs {
+        if list.len(pack.nodes) == 1 && pack.nodes[0].1 > PACK_BYTES {
+            return true
+        }
+    }
+    false
+}
+
+fn leftover_at_or_above_next_pack(s: Store) -> bool {
+    let Some(man) = opened(s) else {
+        return false
+    }
+    for (name, _) in live(s.fs) {
+        match name {
+            PackFile(seq) => {
+                if listed(man, seq) == None && seq >= man.next_pack {
+                    return true
+                }
+            },
+            _ => (),
+        }
+    }
+    false
+}
+
+fn cut_c_listed_after_crashes(s: Store) -> bool {
+    match opened(s) {
+        Some(man) => man.gen == LAST_CUT && s.crashes == CRASHES,
+        None => false,
+    }
+}
+
+pub fn packs_model(mutant: Mutant) -> std.model.Model[Store, Move] {
+    let mut init: List[Store] = list.new()
+    list.push(mut init, initial(mutant))
+    let mut always: List[std.model.Always[Store, Move]] = list.new()
+    list.push(mut always, std.model.Always(label: string.from("M"), holds: law_m))
+    list.push(mut always, std.model.Always(label: string.from("P1"), holds: law_p1))
+    list.push(mut always, std.model.Always(label: string.from("P2"), holds: law_p2))
+    list.push(mut always, std.model.Always(label: string.from("P3"), holds: law_p3))
+    list.push(mut always, std.model.Always(label: string.from("P4"), holds: law_p4))
+    let mut sometimes: List[std.model.Sometimes[Store]] = list.new()
+    list.push(
+        mut sometimes,
+        std.model.Sometimes(
+            label: string.from("oversized_node_listed_alone"),
+            holds: oversized_node_listed_alone,
+        ),
+    )
+    list.push(
+        mut sometimes,
+        std.model.Sometimes(
+            label: string.from("leftover_at_or_above_next_pack"),
+            holds: leftover_at_or_above_next_pack,
+        ),
+    )
+    list.push(
+        mut sometimes,
+        std.model.Sometimes(
+            label: string.from("cut_c_listed_after_crashes"),
+            holds: cut_c_listed_after_crashes,
+        ),
+    )
+    std.model.Model(
+        init: take init,
+        start: Step,
+        actions: moves,
+        step: step,
+        done: finished,
+        always: take always,
+        sometimes: take sometimes,
+        sometimes_step: list.new(),
+        show: show,
+    )
+}

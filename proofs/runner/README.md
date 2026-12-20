@@ -60,7 +60,7 @@ reopen all occur within the bound.
 Two streams of two positions, six sends, one crash: 724,931 distinct states. The model has no
 request digest, deadline or session: `RequestMismatch`, `Abandoned` and per-session spans are
 outside it and stay with the laws (RUNNER-SPEC §8, L61 and `runner_owner_laws`). The durable
-format and recovery are STORE-SPEC §3.4's and are `proofs/store/python/model_v2.py`'s job, whose
+format and recovery are STORE-SPEC §3.4's and are `proofs/store/models/journal.hirsel`'s job, whose
 `commit` and `group` families take a commit made during a write and sealed at its completion.
 
 ## Gate trace

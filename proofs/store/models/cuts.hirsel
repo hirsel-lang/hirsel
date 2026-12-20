@@ -1,0 +1,801 @@
+// The scenarios, their crash cuts and the damage, activation and install controls of model v2.
+
+pub type Family: key =
+    FGenesis
+    | FCommit
+    | FGroup
+    | FCheckpoint
+    | FCompaction
+    | FPin
+    | FFork
+    | FSchema
+    | FOpen
+
+pub fn families() -> List[Family] {
+    [FGenesis, FCommit, FGroup, FCheckpoint, FCompaction, FPin, FFork, FSchema, FOpen]
+}
+
+pub type Scenario: key {
+    store: Store,
+    steps: List[Step]
+}
+
+fn based(mutant: Mutant, idle: bool) -> Store {
+    let mut s = new_store(mutant)
+    run_steps(mut s, genesis_steps())
+    commit(mut s, "x", 1)
+    run_group(mut s, idle)
+    s
+}
+
+// The spec's primitive steps for one family, each a crash cut, after the family's set-up.
+pub fn scenario(family: Family, mutant: Mutant, compact_checkpoint: bool) -> Scenario {
+    let mut s = new_store(mutant)
+    if family != FGenesis {
+        run_steps(mut s, genesis_steps())
+        commit(mut s, "base", 1)
+        run_group(mut s, true)
+    }
+    let mut steps: List[Step] = list.new()
+    match family {
+        FGenesis => {
+            steps = genesis_steps()
+        },
+        FCommit => {
+            commit(mut s, "k", 2)
+            let fr = clone(s.buf)
+            list.clear(mut s.buf)
+            let sealed = list.len(s.history) - 1
+            let half = list.len(fr) / 2
+            list.push(mut steps, step("before write", Nop))
+            list.push(
+                mut steps,
+                step("during write", Append(Seg(1), clone(list.slice(fr, 0, half)))),
+            )
+            list.push(mut steps, step("run ahead during write", Commit(string.from("r"), 3)))
+            list.push(
+                mut steps,
+                step(
+                    "after write before sync",
+                    Append(Seg(1), clone(list.slice(fr, half, list.len(fr)))),
+                ),
+            )
+            list.push(mut steps, step("after sync before ack", Sync(Seg(1))))
+            list.push(mut steps, step("after ack", AckAt(sealed)))
+            // The run-ahead commit seals at the ack, then END.
+            extend(mut steps, group_steps(mutant, true))
+        },
+        FGroup => {
+            commit(mut s, "a", 2)
+            commit(mut s, "b", 3)
+            // Busy: no END between the two groups.
+            let first = group_steps(mutant, false)
+            list.push(mut steps, step("first handoff", Nop))
+            list.push(mut steps, clone(first[0]))
+            let mut ahead = step("run ahead during write", Commit(string.from("c"), 4))
+            list.push(mut ahead.ops, Commit(string.from("d"), 5))
+            list.push(mut steps, take ahead)
+            list.push(mut steps, clone(first[1]))
+            list.push(mut steps, clone(first[2]))
+            list.push(mut steps, step("seal at write completion", Nop))
+            extend(mut steps, group_steps(mutant, true))
+        },
+        FCheckpoint => {
+            // A commit still in the old segment's group.
+            commit(mut s, "c", 2)
+            run_group(mut s, false)
+            if compact_checkpoint {
+                // A listed pack for the next cut to retire.
+                run_checkpoint(mut s, NoChange, false, None)
+            }
+            let cp = checkpoint_steps(mutant, NoChange, compact_checkpoint, None)
+            let post = group_steps(mutant, true)
+            // A commit lands in the new segment mid-checkpoint.
+            for i in 0u64 .. 6 {
+                list.push(mut steps, clone(cp[i]))
+            }
+            list.push(mut steps, step("post-cut commit", Commit(string.from("after"), 99)))
+            for i in 6u64 .. list.len(cp) {
+                list.push(mut steps, clone(cp[i]))
+            }
+            extend(mut steps, post)
+        },
+        FCompaction => {
+            // Pack 1, later retired.
+            run_checkpoint(mut s, NoChange, false, None)
+            commit(mut s, "c", 9)
+            run_group(mut s, true)
+            steps = checkpoint_steps(mutant, NoChange, true, None)
+        },
+        FPin => {
+            steps = checkpoint_steps(mutant, Pin, false, None)
+        },
+        FFork => {
+            steps = checkpoint_steps(mutant, Fork, false, None)
+        },
+        FSchema => {
+            steps = checkpoint_steps(mutant, Schema, false, None)
+        },
+        FOpen => {
+            let torn = commit_frame(2, "torn", 0)
+            let Some(j1) = read(s.fs, Seg(1)) else {
+                fail(string.from("no j-1"))
+            }
+            let valid = list.len(j1)
+            // Torn bytes reached the disk.
+            append(mut s.fs, Seg(1), clone(list.slice(torn, 0, list.len(torn) - 3)))
+            sync(mut s.fs, Seg(1))
+            list.push(mut steps, step("lock", Nop))
+            list.push(mut steps, step("manifest read", Nop))
+            list.push(mut steps, step("open dir sync", SyncDir))
+            list.push(mut steps, step("leftovers", Nop))
+            list.push(mut steps, step("pack read", Nop))
+            list.push(mut steps, step("journal read", Nop))
+            list.push(mut steps, step("apply", Nop))
+            list.push(mut steps, step("rotate header write", OpenRotate(valid)))
+            let hdr = list.len(header(2u32, 2, valid))
+            list.push(mut steps, step("rotate end write", Write(SegEnd(2), end_file(2, hdr))))
+            let mut rsync = step("rotate sync", Sync(Seg(2)))
+            list.push(mut rsync.ops, Sync(SegEnd(2)))
+            list.push(mut steps, take rsync)
+            list.push(mut steps, step("rotate dir sync", SyncDir))
+            list.push(mut steps, step("task start", Nop))
+            // X is version 2: the torn version 2 is dropped.
+            commit(mut s, "X", 5)
+            let fr = clone(s.buf)
+            list.clear(mut s.buf)
+            list.push(mut steps, step("commit X write", Append(Seg(2), fr)))
+            list.push(mut steps, step("commit X sync", Sync(Seg(2))))
+            list.push(mut steps, step("commit X ack", AckLatest))
+        },
+    }
+    Scenario(store: take s, steps: take steps)
+}
+
+pub fn family_name(f: Family) -> String {
+    match f {
+        FGenesis => string.from("genesis"),
+        FCommit => string.from("commit"),
+        FGroup => string.from("group"),
+        FCheckpoint => string.from("checkpoint"),
+        FCompaction => string.from("compaction"),
+        FPin => string.from("pin"),
+        FFork => string.from("fork"),
+        FSchema => string.from("schema"),
+        FOpen => string.from("open"),
+    }
+}
+
+// Cut i: run the family's steps through i, cut power, reopen. The reopened state must be one the
+// spec allows there: an acknowledged state or a later commit boundary. Before the manifest is
+// durable there is no store.
+fn check_cut(family: Family, mutant: Mutant, i: u64) -> Option[String] {
+    let mut sc = scenario(family, mutant, false)
+    let count = list.len(sc.steps)
+    for j in 0u64 .. i + 1 {
+        for op in sc.steps[j].ops {
+            exec(mut sc.store, op)
+        }
+    }
+    crash(mut sc.store.fs, list.new())
+    let got = recover(sc.store.fs, Some(1u32), mutant)
+    if family == FGenesis && got == NotFound && (sc.store.gen == 0 || i + 1 < count) {
+        return None
+    }
+    match got {
+        Opened(r) => {
+            for k in sc.store.durable_index .. list.len(sc.store.history) {
+                if sc.store.history[k] == r {
+                    return None
+                }
+            }
+        },
+        _ => (),
+    }
+    Some(string.from(
+        "\(family_name(family)) cut after '\(sc.steps[i].name)' recovered \(describe(got))",
+    ))
+}
+
+// Every crash cut of every family; the failures.
+pub fn cut_failures(mutant: Mutant) -> List[String] {
+    let mut out: List[String] = list.new()
+    for family in families() {
+        let count = list.len(scenario(family, mutant, false).steps)
+        for i in 0u64 .. count {
+            match check_cut(family, mutant, i) {
+                Some(why) => list.push(mut out, take why),
+                None => (),
+            }
+        }
+    }
+    out
+}
+
+fn path_name(p: Path) -> String {
+    match p {
+        Seg(n) => string.from("j-\(n)"),
+        SegEnd(n) => string.from("j-\(n).end"),
+        Pack(n) => string.from("p-\(n)"),
+        PackTmp(n) => string.from("p-\(n).tmp"),
+        Manifest => string.from("MANIFEST"),
+        ManifestTmp => string.from("MANIFEST.tmp"),
+    }
+}
+
+// A compacting checkpoint whose process crashes right after the MANIFEST rename. The reopen syncs
+// the directory, then removes the retired files, and power is cut with each subset of those
+// removals persisted. Every cut must reopen to the acknowledged state. The failures, with what they
+// recovered.
+pub fn reopen_failures(mutant: Mutant) -> List[(String, Recovery)] {
+    let mut sc = scenario(FCheckpoint, mutant, true)
+    for st in sc.steps {
+        for op in st.ops {
+            exec(mut sc.store, op)
+        }
+        if st.name == "manifest rename" {
+            break
+        }
+    }
+    // The process and its tasks are gone; the live file system stays as it was.
+    let expected = clone(sc.store.history[sc.store.durable_index])
+    let mut fs = clone(sc.store.fs)
+    let Some(m) = read(fs, Manifest) else {
+        fail(string.from("no manifest"))
+    }
+    let fr = match frames_of(m) {
+        Some(fr) => fr,
+        None => fail(string.from("the manifest does not parse")),
+    }
+    let mut cleanup: List[Path] = list.new()
+    for f in fr {
+        match f {
+            PManifest(man) => {
+                for p in man.retired {
+                    list.push(mut cleanup, Pack(p))
+                }
+                for seg in man.prev_first .. man.first_live {
+                    list.push(mut cleanup, Seg(seg))
+                    list.push(mut cleanup, SegEnd(seg))
+                }
+            },
+            _ => (),
+        }
+    }
+    // The cut must leave something to clean up, or this checks nothing.
+    assert(list.len(cleanup) > 2)
+    for p in cleanup {
+        assert(read(fs, p) != None)
+    }
+    if mutant != NoOpenSync {
+        sync_dir(mut fs)
+    }
+    let mut out: List[(String, Recovery)] = list.new()
+    for n in 0u64 .. list.len(cleanup) + 1 {
+        for mask in 0u64 .. (1u64 << int.narrow(n)) {
+            let mut cut = clone(fs)
+            let mut kept: List[Path] = list.new()
+            let mut names = string.new()
+            for i in 0u64 .. n {
+                remove(mut cut, cleanup[i])
+                if (mask & (1u64 << int.narrow(i))) != 0 {
+                    list.push(mut kept, cleanup[i])
+                    string.push(mut names, " ")
+                    string.push(mut names, path_name(cleanup[i]))
+                }
+            }
+            crash(mut cut, kept)
+            let got = recover(cut, Some(1u32), mutant)
+            if got != Opened(clone(expected)) {
+                list.push(
+                    mut out,
+                    (string.from("cleanup@\(n), persisted removals [\(names) ]"), got),
+                )
+            }
+        }
+    }
+    out
+}
+
+fn frames_of(m: Bytes) -> Option[List[Parsed]] {
+    match parse(m, None, false, Some(1u32)) {
+        Ok((fr, _)) => Some(fr),
+        Error(_) => None,
+    }
+}
+
+// ---- damage: each case's verdict is the spec's (§3.4)
+
+pub type Expect: key = IsCorrupt | IsUnsupported | AtVersion(u64) | AnyOpen
+
+fn judge(name: String, got: Recovery, want: Expect, mut out: List[String]) {
+    let ok = match (got, want) {
+        (Corrupt(_), IsCorrupt) => true,
+        (Unsupported(_), IsUnsupported) => true,
+        (Opened(s), AtVersion(v)) => s.ver == v,
+        (Opened(_), AnyOpen) => true,
+        _ => false,
+    }
+    if !ok {
+        list.push(mut out, string.from("\(name): got \(describe(got))"))
+    }
+}
+
+pub fn damage_failures(mutant: Mutant) -> List[String] {
+    let mut out: List[String] = list.new()
+    let hdr = list.len(header(2u32, 1, 0))
+    // D1: flip in the synced last frame (idle END written).
+    let mut s = based(mutant, true)
+    let n = list.len(s.fs.inodes[0].synced)
+    flip(mut s.fs, Seg(1), n - 1)
+    crash(mut s.fs, list.new())
+    judge("D1 flip in synced last frame", recover(s.fs, Some(1u32), mutant), IsCorrupt, mut out)
+    // D2: a short last frame is the torn tail.
+    s = based(mutant, true)
+    commit(mut s, "y", 2)
+    let b = clone(s.buf)
+    append(mut s.fs, Seg(1), clone(list.slice(b, 0, list.len(b) - 4)))
+    sync(mut s.fs, Seg(1))
+    crash(mut s.fs, list.new())
+    judge("D2 short last frame (torn)", recover(s.fs, Some(1u32), mutant), AtVersion(1), mut out)
+    // D3: a full-length frame whose payload sectors are zero, above END, is the torn tail.
+    s = based(mutant, true)
+    commit(mut s, "y", 2)
+    let fr = clone(s.buf)
+    let mut zeroed: Bytes = clone(list.slice(fr, 0, 12))
+    for _ in 12u64 .. list.len(fr) {
+        list.push(mut zeroed, 0u8)
+    }
+    append(mut s.fs, Seg(1), zeroed)
+    sync(mut s.fs, Seg(1))
+    crash(mut s.fs, list.new())
+    judge(
+        "D3 payload zeroed above END (torn sectors)",
+        recover(s.fs, Some(1u32), mutant),
+        AtVersion(1),
+        mut out,
+    )
+    // D4: a flip in a middle segment's frame (the manifest still names j-1 after the rotation).
+    s = based(mutant, true)
+    commit(mut s, "m", 2)
+    run_group(mut s, true)
+    let cp = checkpoint_steps(mutant, NoChange, false, None)
+    for i in 0u64 .. 6 {
+        for op in cp[i].ops {
+            exec(mut s, op)
+        }
+    }
+    flip(mut s.fs, Seg(1), hdr + 14)
+    crash(mut s.fs, list.new())
+    judge(
+        "D4 flip in a middle segment frame",
+        recover(s.fs, Some(1u32), mutant),
+        IsCorrupt,
+        mut out,
+    )
+    // D5: a flip in the END file only loses detection.
+    s = based(mutant, true)
+    let Some(e) = read(s.fs, SegEnd(1)) else {
+        fail(string.from("no END"))
+    }
+    flip(mut s.fs, SegEnd(1), list.len(e) - 2)
+    crash(mut s.fs, list.new())
+    judge("D5 flip in the END file", recover(s.fs, Some(1u32), mutant), AtVersion(1), mut out)
+    // D6: a flip in a synced frame END does not cover yet (busy window; the stated residual).
+    s = based(mutant, false)
+    let Some(j) = read(s.fs, Seg(1)) else {
+        fail(string.from("no j-1"))
+    }
+    flip(mut s.fs, Seg(1), list.len(j) - 1)
+    crash(mut s.fs, list.new())
+    judge(
+        "D6 flip not yet covered by END",
+        recover(s.fs, Some(1u32), mutant),
+        AtVersion(0),
+        mut out,
+    )
+    // D7: synced bytes truncated below END.
+    s = based(mutant, true)
+    let Some(j) = read(s.fs, Seg(1)) else {
+        fail(string.from("no j-1"))
+    }
+    let short: Bytes = clone(list.slice(j, 0, list.len(j) - 3))
+    write(mut s.fs, Seg(1), short)
+    sync(mut s.fs, Seg(1))
+    crash(mut s.fs, list.new())
+    judge(
+        "D7 synced bytes truncated below END",
+        recover(s.fs, Some(1u32), mutant),
+        IsCorrupt,
+        mut out,
+    )
+    // D8-D10: unknown kinds below END.
+    for (
+        must,
+        size,
+        want,
+        name,
+    ) in [
+        (false, 100u64, AnyOpen, "D8 unknown MUST=0 kind, 100 bytes, skipped"),
+        (false, UNKNOWN_LIMIT + 1, IsCorrupt, "D9 unknown MUST=0 kind over 64 KiB below END"),
+        (true, 10u64, IsUnsupported, "D10 unknown MUST=1 kind"),
+    ] {
+        s = new_store(mutant)
+        run_steps(mut s, genesis_steps())
+        let mut z: Bytes = list.new()
+        for _ in 0u64 .. size {
+            list.push(mut z, 122u8)
+        }
+        append(mut s.fs, Seg(1), frame(512u16, z, must))
+        commit(mut s, "x", 1)
+        run_group(mut s, true)
+        crash(mut s.fs, list.new())
+        judge(name, recover(s.fs, Some(1u32), mutant), want, mut out)
+    }
+    // D11: a flip in a pack.
+    s = based(mutant, true)
+    run_checkpoint(mut s, NoChange, false, None)
+    let Some(p) = read(s.fs, Pack(1)) else {
+        fail(string.from("no p-1"))
+    }
+    flip(mut s.fs, Pack(1), list.len(p) - 2)
+    crash(mut s.fs, list.new())
+    judge("D11 flip in a pack", recover(s.fs, Some(1u32), mutant), IsCorrupt, mut out)
+    // D12: a flip in MANIFEST.
+    s = based(mutant, true)
+    let Some(m) = read(s.fs, Manifest) else {
+        fail(string.from("no MANIFEST"))
+    }
+    flip(mut s.fs, Manifest, list.len(m) - 2)
+    crash(mut s.fs, list.new())
+    judge("D12 flip in MANIFEST", recover(s.fs, Some(1u32), mutant), IsCorrupt, mut out)
+    // L10: torn tail, reopen with rotation, a new commit X made durable, crash: X is present.
+    s = based(mutant, true)
+    commit(mut s, "torn", 2)
+    let b = clone(s.buf)
+    list.clear(mut s.buf)
+    append(mut s.fs, Seg(1), clone(list.slice(b, 0, list.len(b) - 4)))
+    sync(mut s.fs, Seg(1))
+    crash(mut s.fs, list.new())
+    let Some(j) = read(s.fs, Seg(1)) else {
+        fail(string.from("no j-1"))
+    }
+    let valid = list.len(j) - (list.len(b) - 4)
+    write(mut s.fs, Seg(2), header(2u32, 2, valid))
+    write(mut s.fs, SegEnd(2), end_file(2, list.len(header(2u32, 2, valid))))
+    sync(mut s.fs, Seg(2))
+    sync(mut s.fs, SegEnd(2))
+    sync_dir(mut s.fs)
+    append(mut s.fs, Seg(2), commit_frame(2, "X", 7))
+    sync(mut s.fs, Seg(2))
+    crash(mut s.fs, list.new())
+    let got = recover(s.fs, Some(1u32), mutant)
+    let has_x = match got {
+        Opened(r) => get(r.state.main, "X") == Some(7u64),
+        _ => false,
+    }
+    if !has_x {
+        list.push(
+            mut out,
+            string.from("L10 torn tail, reopen, commit X durable, crash: got \(describe(got))"),
+        )
+    }
+    out
+}
+
+// ---- activation: the first install must recover one complete generation
+
+fn activation_fixture(mutant: Mutant, legacy: bool) -> Store {
+    let mut s = new_store(mutant)
+    if legacy {
+        let mut releases: List[(u64, String)] = list.new()
+        list.push(mut releases, (1u64, string.from("old")))
+        s
+            .state
+            .activation = Some(Activation(
+            current: string.from("old"),
+            previous: None,
+            releases: take releases,
+        ))
+        s.ver = 1
+    }
+    reset_history(mut s)
+    run_steps(mut s, genesis_steps())
+    s
+}
+
+// The manifest rename is cut twice: before and after its directory entry is durable.
+fn rename_cuts(name: String) -> List[bool] {
+    let mut out: List[bool] = list.new()
+    list.push(mut out, false)
+    if name == "manifest rename" {
+        list.push(mut out, true)
+    }
+    out
+}
+
+fn is_after(name: String) -> bool {
+    name == "manifest dir sync" || name == "retired removal" || name == "checkpoint ack"
+}
+
+pub fn activation_failures(mutant: Mutant) -> List[String] {
+    let mut out: List[String] = list.new()
+    for legacy in [false, true] {
+        let mut s = activation_fixture(mutant, legacy)
+        let expected_old = snap(s)
+        // The new generation, by hand: one version later, schema 2, the fence, the new release.
+        let mut expected_new = clone(expected_old)
+        expected_new.ver = expected_old.ver + 1
+        expected_new.fence = Some(1u32)
+        expected_new.state.schema = 2
+        let mut releases: List[(u64, String)] = list.new()
+        if legacy {
+            list.push(mut releases, (1u64, string.from("old")))
+            list.push(mut releases, (2u64, string.from("new")))
+        } else {
+            list.push(mut releases, (1u64, string.from("new")))
+        }
+        let previous = if legacy {
+            Some(string.from("old"))
+        } else {
+            None
+        }
+        expected_new
+            .state
+            .activation = Some(Activation(
+            current: string.from("new"),
+            previous: previous,
+            releases: take releases,
+        ))
+        let fence = if mutant == SplitAm2 {
+            None
+        } else {
+            Some((1u32, mutant != FenceOptional))
+        }
+        let steps = checkpoint_steps(mutant, Release(string.from("new")), true, fence)
+        for st in steps {
+            for op in st.ops {
+                exec(mut s, op)
+            }
+            let renames = rename_cuts(st.name)
+            for durable_rename in renames {
+                let mut cut = clone(s.fs)
+                if durable_rename {
+                    sync_dir(mut cut)
+                }
+                crash(mut cut, list.new())
+                let got = recover(cut, Some(1u32), mutant)
+                let before = got == Opened(clone(expected_old))
+                    && !is_after(st.name)
+                    && !durable_rename
+                let after = got == Opened(clone(expected_new))
+                // A reader without fence support opens the old generation, or refuses the new one.
+                let older = recover(cut, None, mutant)
+                let ok = (before && older == Opened(clone(expected_old)))
+                    || (after && older == Unsupported(K_FENCE))
+                if !ok {
+                    list.push(
+                        mut out,
+                        string.from(
+                            "legacy=\(legacy), \(st.name), durable rename=\(durable_rename) recovered \(describe(got))",
+                        ),
+                    )
+                }
+            }
+        }
+    }
+    out
+}
+
+// A probe with an older activation version must leave the release alone.
+pub fn probe_keeps_release(mutant: Mutant) -> bool {
+    let mut s = activation_fixture(mutant, false)
+    run_checkpoint(mut s, Release(string.from("new")), false, Some((1u32, true)))
+    let before = recover(s.fs, Some(1u32), mutant)
+    if mutant == OpenWritesActivation {
+        run_checkpoint(mut s, Release(string.from("old")), false, Some((1u32, true)))
+    }
+    crash(mut s.fs, list.new())
+    recover(s.fs, Some(1u32), mutant) == before
+}
+
+// A level-1 reader refuses a level-2 fence.
+pub fn refuses_fence_level_two(mutant: Mutant) -> bool {
+    let mut s = activation_fixture(mutant, false)
+    run_checkpoint(mut s, Release(string.from("new")), false, Some((2u32, true)))
+    let supported = if mutant == NoLevelCheck {
+        2u32
+    } else {
+        1u32
+    }
+    recover(s.fs, Some(supported), mutant) == Unsupported(K_FENCE)
+}
+
+// ---- install: one cut per install, staged off to the side and published only at its ack
+
+fn kv(a: String, x: u64, b: String, y: u64) -> List[(String, u64)] {
+    let mut out: List[(String, u64)] = list.new()
+    put(mut out, a, x)
+    put(mut out, b, y)
+    out
+}
+
+pub fn install_recovery_failures(mutant: Mutant) -> List[String] {
+    let mut s = activation_fixture(mutant, false)
+    s.ver = 7
+    s.state.main = kv("A", 5, "B", 10)
+    s.state.catalog = kv("A", 2, "B", 3)
+    s.state.next_table = 4
+    s.state.next_node = 12
+    let mut releases: List[(u64, String)] = list.new()
+    list.push(mut releases, (1u64, string.from("old")))
+    s
+        .state
+        .activation = Some(Activation(
+        current: string.from("old"),
+        previous: None,
+        releases: take releases,
+    ))
+    reset_history(mut s)
+    run_steps(mut s, manifest_steps(1, Some((1u32, true))))
+    let mut old = snap(s)
+    old.fence = Some(1u32)
+    // The installed generation, by hand.
+    let mut expected = clone(old)
+    expected.ver = 8
+    expected.state.main = kv("A", 105, "B", 210)
+    let mut catalog = kv("A", 4, "B", 5)
+    put(mut catalog, "C", 6)
+    expected.state.catalog = take catalog
+    expected.state.next_table = 7
+    expected.state.next_node = 22
+    let mut new_releases: List[(u64, String)] = list.new()
+    list.push(mut new_releases, (1u64, string.from("old")))
+    list.push(mut new_releases, (8u64, string.from("new")))
+    expected
+        .state
+        .activation = Some(Activation(
+        current: string.from("new"),
+        previous: Some(string.from("old")),
+        releases: take new_releases,
+    ))
+    let mut staged = clone(expected)
+    if mutant == CutWithoutAdvancedCounters {
+        staged.state.next_table = 4
+        staged.state.next_node = 12
+    }
+    if mutant == GraftParentsInsideBlock {
+        staged.state.next_node = 21
+    }
+    if mutant == TableOnSchemaAppends {
+        staged.ver += 1
+    }
+    if mutant == ActivationFromCutover {
+        let Some(mut a) = clone(staged.state.activation) else {
+            fail(string.from("no activation"))
+        }
+        a.current = string.from("third")
+        staged.state.activation = Some(take a)
+    }
+    if mutant == PerOperationCuts {
+        put(mut staged.state.catalog, "B", 3)
+    }
+    let installed_in_memory = if mutant == PublishBeforeAck {
+        clone(staged)
+    } else {
+        clone(old)
+    }
+    let mut steps: List[Step] = list.new()
+    for name in ["lease", "export", "prepare", "import", "settle", "validate"] {
+        list.push(mut steps, step(name, Nop))
+    }
+    extend(mut steps, checkpoint_steps(mutant, Install(staged), true, Some((1u32, true))))
+    let mut out: List[String] = list.new()
+    for st in steps {
+        for op in st.ops {
+            exec(mut s, op)
+        }
+        let renames = rename_cuts(st.name)
+        for keep_rename in renames {
+            let mut cut = clone(s.fs)
+            if keep_rename {
+                sync_dir(mut cut)
+            }
+            crash(mut cut, list.new())
+            let observed = recover(cut, Some(1u32), mutant)
+            let committed = keep_rename || is_after(st.name)
+            let desired = if committed {
+                clone(expected)
+            } else {
+                clone(old)
+            }
+            if observed != Opened(desired) {
+                list.push(mut out, string.from("\(st.name): recovered"))
+            }
+            if !committed && installed_in_memory != old {
+                list.push(mut out, string.from("\(st.name): published before ack"))
+            }
+        }
+    }
+    out
+}
+
+pub type Answer: key = Import | Drift | FullNew | Installed
+
+pub type Request: key {
+    attempt: u64,
+    digest: String,
+    live_version: u64,
+    live_next: u64,
+    offered: List[(String, u64)],
+    pack_bytes: u64,
+    budget: u64
+}
+
+// The install request's checks against the prepared base: attempt 9, digest "prepared B", journal
+// version 7, next table 4, and the prepared inventory.
+fn answer(mutant: Mutant, r: Request) -> Answer {
+    let mut inventory = kv("new table", 2, "new empty index", 0)
+    put(mut inventory, "dropped table", 0)
+    let same_request = r.attempt == 9 && r.digest == "prepared B"
+    if (!same_request && mutant != BaseFenceOnly) || r.offered != inventory {
+        return Import
+    }
+    if (r.live_version != 7 && mutant != NoV4Version) || r.live_next != 4 {
+        return Drift
+    }
+    if r.pack_bytes > r.budget && mutant != NoC4 {
+        return FullNew
+    }
+    Installed
+}
+
+fn request(
+    digest: String,
+    live_version: u64,
+    offered: List[(String, u64)],
+    pack_bytes: u64,
+) -> Request {
+    Request(
+        attempt: 9,
+        digest: string.from(digest),
+        live_version: live_version,
+        live_next: 4,
+        offered: clone(offered),
+        pack_bytes: pack_bytes,
+        budget: 2,
+    )
+}
+
+pub fn install_request_failures(mutant: Mutant) -> List[String] {
+    let mut inventory = kv("new table", 2, "new empty index", 0)
+    put(mut inventory, "dropped table", 0)
+    let omitted = kv("new table", 2, "dropped table", 0)
+    let cases = [
+        ("same base different candidate", request("prepared C", 7, inventory, 2), Import),
+        ("omitted empty index", request("prepared B", 7, omitted, 2), Import),
+        ("journal drift", request("prepared B", 8, inventory, 2), Drift),
+        ("schema drift without allocating ids", request("prepared B", 8, inventory, 2), Drift),
+        ("largest pack exceeds limit", request("prepared B", 7, inventory, 3), FullNew),
+        ("current candidate exactly fits", request("prepared B", 7, inventory, 2), Installed),
+    ]
+    let mut out: List[String] = list.new()
+    for (name, r, want) in cases {
+        if answer(mutant, r) != want {
+            list.push(mut out, string.from(name))
+        }
+    }
+    // After a schema cut, its acknowledged row is only in the new manifest and pack. Refreshing the
+    // journal from the export's version cannot get it.
+    let latest = kv("updated", 13, "acknowledged schema row", 41)
+    let mut retry: List[(String, u64)] = list.new()
+    if mutant == JournalOnlyRefresh {
+        put(mut retry, "updated", 13)
+    } else {
+        retry = clone(latest)
+    }
+    if retry != latest {
+        list.push(mut out, string.from("drift retry"))
+    }
+    out
+}

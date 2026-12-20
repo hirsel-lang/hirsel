@@ -35,8 +35,6 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
 AREAS = ("store", "runner", "fleet")
 SHARED = {"proofs/formal_tools.py", "proofs/cells.py", "tools/lib/verdict.py", ".github/workflows/formal-proofs.yml"}
-# The tools a cell installs besides Java and the TLC jars.
-TOOLS = {"python": "none"}
 # Cells only tier N runs, and their job timeout in minutes (others take TIMEOUT).
 # The timeout grows rather than shrinking model bounds.
 NIGHTLY = {"store-StoreRetention-deep": 360, "store-StoreStreamPark-deep": 240}
@@ -69,7 +67,7 @@ def cells():
         if not modules:
             raise SystemExit(f"proofs/{area}/check_proofs.py --list names no check")
         out += [{"cell": f"{area}-{module}", "area": area, "module": module, "tools":
-                 "veil" if area == "fleet" and fleet_lean(module) else TOOLS.get(module, "tlc"),
+                 "veil" if area == "fleet" and fleet_lean(module) else "tlc",
                  "timeout": NIGHTLY.get(f"{area}-{module}", TIMEOUT)} for module in modules]
     return out
 
@@ -123,8 +121,6 @@ def selected(cell, changed, mutants):
     if changed & SHARED or f"{prefix}check_proofs.py" in changed or (area, name) in mutants:
         return True
     inputs = [path.removeprefix(prefix) for path in changed if path.startswith(prefix)]
-    if name == "python":
-        return any(path.startswith("python/") for path in inputs)
     if area == "fleet" and (files := fleet_lean(name)):
         return ("proofs/lean_check.py" in changed or any(path in inputs for path in files)
                 or (name != "Veil" and "FleetAudit.lean" in inputs))

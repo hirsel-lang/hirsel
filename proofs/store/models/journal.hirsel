@@ -1,0 +1,1081 @@
+// STORE-SPEC v2 crash model (§3.3–§3.6, §3.9): the journal, checkpoint and damage cuts.
+//
+// Every scenario is a list of named primitive steps; a cut named X crashes right after step X and
+// must reopen to a state the spec allows at that cut (an oracle, not "reopen passed"). The rules:
+//   * the journal task writes a segment END file (HEADER + END(d)) after a group's sync when its
+//     queue is empty; recovery refuses any bad frame below the durable end d as Corrupt and treats a
+//     bad frame at or above d in the last segment as the torn tail;
+//   * the seal is clocked by write completion (§3.3): a commit made during a write runs ahead and
+//     seals when that write completes, and an acknowledgement covers the sealed commits only;
+//   * unknown frames: MUST=0 payload limit 64 KiB, MUST=1 refuses Unsupported;
+//   * packs are named in the manifest and must exist and decode, or the open is Corrupt;
+//   * a FENCE frame in the manifest refuses Unsupported on a reader whose level is lower.
+// The power cut keeps synced bytes and synced directory entries (W2's loss model): a directory
+// entry names an inode, so a rename that was not dir-synced reopens under its old name.
+//
+// Frame: kind u16, flags u16 (bit 0 MUST), payload length u32, CRC-32C of head and payload, payload.
+// Payloads are little-endian fields. NODE and MANIFEST name a snapshot by its index in the file
+// system's snapshot table; the CRC covers the index, so damage to it is still detected.
+
+pub type Mutant: key =
+    Rules
+    | AckBeforeSync // M1: the group acknowledges before its sync
+    | RenameBeforePackDirSync // M2: the manifest rename is durable before the pack's rename
+    | NoEnd // M3: the v1 rule: no END bound, a last-segment bad frame is torn
+    | RemoveBeforeRename // M4: retired files removed (and dir synced) before the manifest rename
+    | NoOpenSync // reopen cleans up without first syncing the renamed manifest
+    | SplitAm2 // the fence arrives in a later, separately durable checkpoint
+    | FenceOptional // the fence frame is MUST=0
+    | NoLevelCheck // a level-1 reader accepts a level-2 fence
+    | OpenWritesActivation // a probe with an older image writes the activation
+    | CutWithoutAdvancedCounters
+    | GraftParentsInsideBlock
+    | TableOnSchemaAppends
+    | ActivationFromCutover
+    | PerOperationCuts
+    | PublishBeforeAck
+    | BaseFenceOnly
+    | NoV4Version
+    | NoC4
+    | JournalOnlyRefresh
+
+pub const UNKNOWN_LIMIT: u64 = 65536u64
+
+const KNOWN_LIMIT: u64 = 16777280u64
+
+pub const K_HEADER: u16 = 1u16
+
+pub const K_COMMIT: u16 = 17u16
+
+pub const K_END: u16 = 18u16
+
+pub const K_NODE: u16 = 32u16
+
+pub const K_MANIFEST: u16 = 48u16
+
+pub const K_FENCE: u16 = 112u16
+
+pub type Path: key = Seg(u64) | SegEnd(u64) | Pack(u64) | PackTmp(u64) | Manifest | ManifestTmp
+
+pub type Activation: key {
+    current: String,
+    previous: Option[String],
+    releases: List[(u64, String)]
+}
+
+pub type State: key {
+    main: List[(String, u64)],
+    pins: List[(String, u64)],
+    branches: List[(String, u64)],
+    schema: u64,
+    activation: Option[Activation],
+    catalog: List[(String, u64)],
+    next_table: u64,
+    next_node: u64
+}
+
+pub type Snap: key {
+    state: State,
+    ver: u64,
+    fence: Option[u32]
+}
+
+pub type File: key {
+    data: Bytes,
+    synced: Bytes
+}
+
+pub type Fs: key {
+    inodes: List[File],
+    names: List[(Path, u64)],
+    durable: List[(Path, u64)],
+    snaps: List[Snap]
+}
+
+pub type Recovery: key = NotFound | Opened(Snap) | Corrupt(String) | Unsupported(u16)
+
+pub type Change: key = NoChange | Pin | Fork | Schema | Release(String) | Install(Snap)
+
+pub type Op: key =
+    Nop
+    | Write(Path, Bytes)
+    | Append(Path, Bytes)
+    | Sync(Path)
+    | SyncDir
+    | Rename(Path, Path)
+    | Commit(String, u64)
+    | GroupWrite
+    | SegSync
+    | GroupAck
+    | EndWrite
+    | EndSync
+    | AckAt(u64)
+    | AckLatest
+    | ManifestWrite(u64, Option[(u32, bool)])
+    | CpSegWrite
+    | CpSegSync
+    | CpEndWrite
+    | CpEndSync
+    | CpRotate(Change)
+    | PackWrite
+    | PackSync
+    | PackRename
+    | CpManifestWrite(bool, Option[(u32, bool)])
+    | CpRemovals
+    | CpAck
+    | OpenRotate(u64)
+
+pub type Step: key {
+    name: String,
+    ops: List[Op]
+}
+
+pub type Cp: key {
+    old: u64,
+    hdr: u64,
+    cut: Option[Snap],
+    pack: u64,
+    packs: List[u64],
+    retired: List[u64]
+}
+
+pub type Store: key {
+    mutant: Mutant,
+    fs: Fs,
+    state: State,
+    ver: u64,
+    seg: u64,
+    gen: u64,
+    pack: u64,
+    buf: Bytes,
+    history: List[Snap],
+    durable_index: u64,
+    packs_live: List[u64],
+    sealed: u64,
+    cp: Cp
+}
+
+// ---- keyed lists (insertion order; every comparison builds both sides in the same order)
+
+pub fn put(mut kv: List[(String, u64)], k: String, v: u64) {
+    let mut at: Option[u64] = None
+    let mut i = 0u64
+    for (key, _) in kv {
+        if key == k {
+            at = Some(i)
+        }
+        i += 1
+    }
+    match at {
+        Some(j) => {
+            kv[j] = (clone(k), v)
+        },
+        None => list.push(mut kv, (clone(k), v)),
+    }
+}
+
+pub fn get(kv: List[(String, u64)], k: String) -> Option[u64] {
+    for (key, v) in kv {
+        if key == k {
+            return Some(v)
+        }
+    }
+    None
+}
+
+// ---- the file system
+
+fn lookup(names: List[(Path, u64)], p: Path) -> Option[u64] {
+    for (n, i) in names {
+        if n == p {
+            return Some(i)
+        }
+    }
+    None
+}
+
+fn without(names: List[(Path, u64)], p: Path) -> List[(Path, u64)] {
+    let mut out: List[(Path, u64)] = list.new()
+    for (n, i) in names {
+        if n != p {
+            list.push(mut out, (clone(n), i))
+        }
+    }
+    out
+}
+
+pub fn empty_fs() -> Fs {
+    Fs(inodes: list.new(), names: list.new(), durable: list.new(), snaps: list.new())
+}
+
+fn inode(mut fs: Fs, p: Path) -> u64 {
+    match lookup(fs.names, p) {
+        Some(i) => i,
+        None => {
+            list.push(mut fs.inodes, File(data: list.new(), synced: list.new()))
+            let i = list.len(fs.inodes) - 1
+            list.push(mut fs.names, (clone(p), i))
+            i
+        },
+    }
+}
+
+// open(Write) truncates.
+pub fn write(mut fs: Fs, p: Path, d: Bytes) {
+    let i = inode(mut fs, p)
+    fs.inodes[i].data = clone(d)
+}
+
+pub fn append(mut fs: Fs, p: Path, d: Bytes) {
+    let i = inode(mut fs, p)
+    let mut x = clone(fs.inodes[i].data)
+    list.append(mut x, d)
+    fs.inodes[i].data = take x
+}
+
+pub fn sync(mut fs: Fs, p: Path) {
+    let i = inode(mut fs, p)
+    let d = clone(fs.inodes[i].data)
+    fs.inodes[i].synced = take d
+}
+
+pub fn sync_dir(mut fs: Fs) {
+    let d = clone(fs.names)
+    fs.durable = take d
+}
+
+pub fn rename(mut fs: Fs, a: Path, b: Path) {
+    let Some(i) = lookup(fs.names, a) else {
+        fail(string.from("rename of a missing file"))
+    }
+    let mut rest = without(without(fs.names, a), b)
+    list.push(mut rest, (clone(b), i))
+    fs.names = take rest
+}
+
+pub fn remove(mut fs: Fs, p: Path) {
+    let rest = without(fs.names, p)
+    fs.names = take rest
+}
+
+// Power cut: the synced directory entries survive, less any removal that reached the disk, and
+// each surviving inode keeps its synced bytes.
+pub fn crash(mut fs: Fs, persisted_removals: List[Path]) {
+    let mut d = clone(fs.durable)
+    for p in persisted_removals {
+        d = without(d, p)
+    }
+    for (_, i) in d {
+        let synced = clone(fs.inodes[i].synced)
+        fs.inodes[i].data = take synced
+    }
+    fs.durable = clone(d)
+    fs.names = take d
+}
+
+pub fn read(fs: Fs, p: Path) -> Option[Bytes] {
+    match lookup(fs.names, p) {
+        Some(i) => Some(clone(fs.inodes[i].data)),
+        None => None,
+    }
+}
+
+// Flips the low bit of byte `at` in both the live and synced bytes, as a bad sector would.
+pub fn flip(mut fs: Fs, p: Path, at: u64) {
+    let Some(i) = lookup(fs.names, p) else {
+        fail(string.from("flip of a missing file"))
+    }
+    let mut b = clone(fs.inodes[i].synced)
+    b[at] = b[at] ^ 1u8
+    fs.inodes[i].synced = clone(b)
+    fs.inodes[i].data = take b
+}
+
+fn register(mut fs: Fs, snap: Snap) -> u32 {
+    list.push(mut fs.snaps, clone(snap))
+    int.narrow(list.len(fs.snaps) - 1)
+}
+
+// ---- frames
+
+pub fn frame(kind: u16, payload: Bytes, must: bool) -> Bytes {
+    let mut out: Bytes = list.new()
+    list.put_word_le(mut out, kind)
+    list.put_word_le(
+        mut out,
+        if must {
+            1u16
+        } else {
+            0u16
+        },
+    )
+    let n: u32 = int.narrow(list.len(payload))
+    list.put_word_le(mut out, n)
+    let crc = crc32c.update(crc32c.update(0u32, out), payload)
+    list.put_word_le(mut out, crc)
+    list.append(mut out, payload)
+    out
+}
+
+pub fn header(role: u32, seq: u64, prev_end: u64) -> Bytes {
+    let mut p: Bytes = list.new()
+    list.append(mut p, b"HIRSTORE")
+    list.put_word_le(mut p, 1u32)
+    list.put_word_le(mut p, role)
+    list.put_word_le(mut p, seq)
+    list.put_word_le(mut p, prev_end)
+    frame(K_HEADER, p, true)
+}
+
+pub fn end_file(seq: u64, d: u64) -> Bytes {
+    let mut out = header(4u32, seq, 0)
+    let mut p: Bytes = list.new()
+    list.put_word_le(mut p, d)
+    list.append(mut out, frame(K_END, p, true))
+    out
+}
+
+pub fn commit_frame(v: u64, k: String, val: u64) -> Bytes {
+    let mut p: Bytes = list.new()
+    list.put_word_le(mut p, 0u32) // branch 0
+    list.put_word_le(mut p, v)
+    list.put_word_le(mut p, val)
+    let n: u32 = int.narrow(string.byte_len(k))
+    list.put_word_le(mut p, n)
+    list.append(mut p, string.as_bytes(k))
+    frame(K_COMMIT, p, true)
+}
+
+fn u64s(mut p: Bytes, xs: List[u64]) {
+    let n: u32 = int.narrow(list.len(xs))
+    list.put_word_le(mut p, n)
+    for x in xs {
+        list.put_word_le(mut p, x)
+    }
+}
+
+pub type Man: key {
+    first_live: u64,
+    prev_first: u64,
+    packs: List[u64],
+    retired: List[u64],
+    snap: u64
+}
+
+pub type Parsed: key =
+    PHeader(u64)
+    | PCommit(u64, String, u64)
+    | PEnd(u64)
+    | PNode
+    | PManifest(Man)
+    | PFence(u32)
+
+fn known(kind: u16) -> bool {
+    kind == K_HEADER || kind == K_COMMIT || kind == K_END || kind == K_NODE || kind == K_MANIFEST
+}
+
+fn word64(b: Bytes, at: u64) -> Result[u64, Recovery] {
+    if at + 8 > list.len(b) {
+        return Error(Corrupt(string.from("short payload field")))
+    }
+    Ok(list.word_le(b, at))
+}
+
+fn word32(b: Bytes, at: u64) -> Result[u64, Recovery] {
+    if at + 4 > list.len(b) {
+        return Error(Corrupt(string.from("short payload field")))
+    }
+    let x: u32 = list.word_le(b, at)
+    Ok(int.widen(x))
+}
+
+fn read_u64s(b: Bytes, from: u64, mut out: List[u64]) -> Result[u64, Recovery] {
+    let mut at = from
+    let n = word32(b, at)?
+    at += 4
+    for _ in 0u64 .. n {
+        list.push(mut out, word64(b, at)?)
+        at += 8
+    }
+    Ok(at)
+}
+
+fn decode(kind: u16, b: Bytes) -> Result[Parsed, Recovery] {
+    if kind == K_HEADER {
+        return Ok(PHeader(word64(b, 24)?))
+    }
+    if kind == K_COMMIT {
+        let v = word64(b, 4)?
+        let val = word64(b, 12)?
+        let n = word32(b, 20)?
+        if 24 + n > list.len(b) {
+            return Error(Corrupt(string.from("short key")))
+        }
+        let raw: Bytes = clone(list.slice(b, 24, 24 + n))
+        let k = match string.from_utf8(take raw) {
+            Ok(k) => k,
+            Error(_) => return Error(Corrupt(string.from("key"))),
+        }
+        return Ok(PCommit(v, take k, val))
+    }
+    if kind == K_END {
+        return Ok(PEnd(word64(b, 0)?))
+    }
+    if kind == K_NODE {
+        let _ = word32(b, 0)?
+        return Ok(PNode)
+    }
+    let first_live = word64(b, 8)?
+    let prev_first = word64(b, 16)?
+    let snap = word32(b, 32)?
+    let mut packs: List[u64] = list.new()
+    let at = read_u64s(b, 36, mut packs)?
+    let mut retired: List[u64] = list.new()
+    let _ = read_u64s(b, at, mut retired)?
+    Ok(PManifest(Man(
+        first_live: first_live,
+        prev_first: prev_first,
+        packs: take packs,
+        retired: take retired,
+        snap: snap,
+    )))
+}
+
+// Returns the frames and the valid end. Below `durable_end` (or anywhere when `tail_ok` is false) a
+// bad frame is Corrupt; at or above it, it is the torn tail.
+pub fn parse(
+    raw: Bytes,
+    durable_end: Option[u64],
+    tail_ok: bool,
+    fence_support: Option[u32],
+) -> Result[(List[Parsed], u64), Recovery] {
+    let len = list.len(raw)
+    let mut out: List[Parsed] = list.new()
+    let mut fence: Option[u32] = None
+    let mut p = 0u64
+    while p < len {
+        let tail = tail_ok
+            && match durable_end {
+                Some(d) => p >= d,
+                None => true,
+            }
+        if p + 12 > len {
+            if tail {
+                break
+            }
+            return Error(Corrupt(string.from("short head@\(p)")))
+        }
+        let kind: u16 = list.word_le(raw, p)
+        let flags: u16 = list.word_le(raw, p + 2)
+        let n32: u32 = list.word_le(raw, p + 4)
+        let crc: u32 = list.word_le(raw, p + 8)
+        let n: u64 = int.widen(n32)
+        let limit = if known(kind) {
+            KNOWN_LIMIT
+        } else {
+            UNKNOWN_LIMIT
+        }
+        if kind == 0u16 || (flags & 65534u16) != 0u16 || n > limit {
+            if tail {
+                break
+            }
+            return Error(Corrupt(string.from("head@\(p)")))
+        }
+        if p + 12 + n > len {
+            if tail {
+                break
+            }
+            return Error(Corrupt(string.from("short payload@\(p)")))
+        }
+        let payload = list.slice(raw, p + 12, p + 12 + n)
+        if crc32c.update(crc32c.update(0u32, list.slice(raw, p, p + 8)), payload) != crc {
+            if tail {
+                break
+            }
+            return Error(Corrupt(string.from("crc@\(p)")))
+        }
+        if kind == K_FENCE && fence_support != None {
+            if n != 4 || flags != 1u16 || fence != None {
+                return Error(Corrupt(string.from("malformed fence")))
+            }
+            let level: u32 = list.word_le(payload, 0)
+            if level == 0u32 {
+                return Error(Corrupt(string.from("zero fence")))
+            }
+            if Some(level) > fence_support {
+                return Error(Unsupported(kind))
+            }
+            fence = Some(level)
+            list.push(mut out, PFence(level))
+        } else if !known(kind) {
+            if (flags & 1u16) != 0u16 {
+                return Error(Unsupported(kind))
+            }
+        } else {
+            list.push(mut out, decode(kind, payload)?)
+        }
+        p += 12 + n
+    }
+    match durable_end {
+        Some(d) => {
+            if p < d {
+                return Error(Corrupt(string.from("synced bytes missing below \(d)")))
+            }
+        },
+        None => (),
+    }
+    Ok((take out, p))
+}
+
+fn frames(
+    raw: Bytes,
+    durable_end: Option[u64],
+    tail_ok: bool,
+    fence_support: Option[u32],
+) -> Result[List[Parsed], Recovery] {
+    let (fr, _) = parse(raw, durable_end, tail_ok, fence_support)?
+    Ok(fr)
+}
+
+// The durable end d named by a segment's END file. A torn or damaged END file only loses detection.
+fn durable_end(fs: Fs, n: u64, rule: Mutant) -> Result[Option[u64], Recovery] {
+    if rule == NoEnd {
+        return Ok(None)
+    }
+    let Some(e) = read(fs, SegEnd(n)) else {
+        return Ok(None)
+    }
+    match parse(e, None, false, None) {
+        Ok((fr, _)) => {
+            for f in fr {
+                match f {
+                    PEnd(d) => return Ok(Some(d)),
+                    _ => (),
+                }
+            }
+            Ok(None)
+        },
+        Error(Corrupt(_)) => Ok(None),
+        Error(other) => Error(other),
+    }
+}
+
+// §3.4 v2.
+pub fn recover(fs: Fs, fence_support: Option[u32], rule: Mutant) -> Recovery {
+    match recover_inner(fs, fence_support, rule) {
+        Ok(snap) => Opened(snap),
+        Error(r) => r,
+    }
+}
+
+fn recover_inner(fs: Fs, fence_support: Option[u32], rule: Mutant) -> Result[Snap, Recovery] {
+    let Some(m) = read(fs, Manifest) else {
+        return Error(NotFound)
+    }
+    let mut man: Option[Man] = None
+    let mut level: Option[u32] = None
+    for f in frames(m, None, false, fence_support)? {
+        match f {
+            PManifest(x) => {
+                if man == None {
+                    man = Some(clone(x))
+                }
+            },
+            PFence(l) => {
+                if level == None {
+                    level = Some(l)
+                }
+            },
+            _ => (),
+        }
+    }
+    let Some(man) = man else {
+        return Error(Corrupt(string.from("no manifest frame")))
+    }
+    for p in man.packs {
+        let Some(raw) = read(fs, Pack(p)) else {
+            return Error(Corrupt(string.from("pack p-\(p) named but missing")))
+        }
+        let _ = frames(raw, None, false, None)?
+    }
+    if man.snap >= list.len(fs.snaps) {
+        return Error(Corrupt(string.from("snapshot index")))
+    }
+    let mut state = clone(fs.snaps[man.snap].state)
+    let mut ver = fs.snaps[man.snap].ver
+    let mut segs: List[u64] = list.new()
+    let mut n = man.first_live
+    while read(fs, Seg(n)) != None {
+        list.push(mut segs, n)
+        n += 1
+    }
+    // A last segment whose header is bad is a crash during creation: treat it as absent.
+    if list.len(segs) > 0 {
+        let last = segs[list.len(segs) - 1]
+        let Some(raw) = read(fs, Seg(last)) else {
+            fail(string.from("segment vanished"))
+        }
+        let hdr = frames(raw, None, true, None)?
+        let headed = match list.get(hdr, 0) {
+            Some(PHeader(_)) => true,
+            _ => false,
+        }
+        if !headed {
+            let _ = list.pop(mut segs)
+        }
+    }
+    let count = list.len(segs)
+    for i in 0u64 .. count {
+        let Some(raw) = read(fs, Seg(segs[i])) else {
+            fail(string.from("segment vanished"))
+        }
+        let fr = if i + 1 < count {
+            // A middle segment: the next header's prev_end is its durable end.
+            let Some(next) = read(fs, Seg(segs[i + 1])) else {
+                fail(string.from("segment vanished"))
+            }
+            let nxt = frames(next, None, true, None)?
+            let end = match list.get(nxt, 0) {
+                Some(PHeader(e)) => e,
+                _ => return Error(Corrupt(string.from("j-\(segs[i + 1]) has no header"))),
+            }
+            if list.len(raw) < end {
+                return Error(Corrupt(string.from("j-\(segs[i]) shorter than prev_end")))
+            }
+            frames(list.slice(raw, 0, end), None, false, None)?
+        } else {
+            // The last segment: the END file bounds the torn tail.
+            let d = durable_end(fs, segs[i], rule)?
+            frames(raw, d, true, None)?
+        }
+        for f in fr {
+            match f {
+                PCommit(v, k, val) => {
+                    if v != ver + 1 {
+                        return Error(Corrupt(string.from("gap at \(v)")))
+                    }
+                    put(mut state.main, k, val)
+                    ver = v
+                },
+                _ => (),
+            }
+        }
+    }
+    Ok(Snap(state: take state, ver: ver, fence: level))
+}
+
+pub fn describe(r: Recovery) -> String {
+    match r {
+        NotFound => string.from("NotFound"),
+        Opened(s) => string.from("ok at version \(s.ver)"),
+        Corrupt(why) => string.from("Corrupt (\(why))"),
+        Unsupported(kind) => string.from("Unsupported(\(kind))"),
+    }
+}
+
+// ---- the writer, journal and checkpoint task, as primitive steps
+
+pub fn new_state() -> State {
+    let mut branches: List[(String, u64)] = list.new()
+    list.push(mut branches, (string.from("0"), 0u64))
+    State(
+        main: list.new(),
+        pins: list.new(),
+        branches: take branches,
+        schema: 1,
+        activation: None,
+        catalog: list.new(),
+        next_table: 0,
+        next_node: 0,
+    )
+}
+
+pub fn snap(s: Store) -> Snap {
+    Snap(state: clone(s.state), ver: s.ver, fence: None)
+}
+
+pub fn new_store(mutant: Mutant) -> Store {
+    let mut s = Store(
+        mutant: mutant,
+        fs: empty_fs(),
+        state: new_state(),
+        ver: 0,
+        seg: 1,
+        gen: 0,
+        pack: 0,
+        buf: list.new(),
+        history: list.new(),
+        durable_index: 0,
+        packs_live: list.new(),
+        sealed: 0,
+        cp: Cp(old: 0, hdr: 0, cut: None, pack: 0, packs: list.new(), retired: list.new()),
+    )
+    reset_history(mut s)
+    s
+}
+
+// The history is every state a commit boundary produced, in order; it starts at the current one.
+pub fn reset_history(mut s: Store) {
+    let now = snap(s)
+    let mut h: List[Snap] = list.new()
+    list.push(mut h, take now)
+    s.history = take h
+}
+
+pub fn step(name: String, take op: Op) -> Step {
+    let mut ops: List[Op] = list.new()
+    list.push(mut ops, take op)
+    Step(name: string.from(name), ops: take ops)
+}
+
+pub fn extend(mut xs: List[Step], ys: List[Step]) {
+    for y in ys {
+        list.push(mut xs, clone(y))
+    }
+}
+
+pub fn genesis_steps() -> List[Step] {
+    let mut out: List[Step] = list.new()
+    list.push(mut out, step("seg write", Write(Seg(1), header(2u32, 1, 0))))
+    list.push(mut out, step("seg sync", Sync(Seg(1))))
+    list.push(
+        mut out,
+        step("end write", Write(SegEnd(1), end_file(1, list.len(header(2u32, 1, 0))))),
+    )
+    list.push(mut out, step("end sync", Sync(SegEnd(1))))
+    list.push(mut out, step("dir sync", SyncDir))
+    extend(mut out, manifest_steps(1, None))
+    out
+}
+
+pub fn manifest_steps(first_live: u64, fence: Option[(u32, bool)]) -> List[Step] {
+    let mut out: List[Step] = list.new()
+    list.push(mut out, step("manifest tmp write", ManifestWrite(first_live, fence)))
+    list.push(mut out, step("manifest sync", Sync(ManifestTmp)))
+    list.push(mut out, step("manifest rename", Rename(ManifestTmp, Manifest)))
+    list.push(mut out, step("manifest dir sync", SyncDir))
+    out
+}
+
+// One group: the journal task writes the sealed commits, syncs, acks; END when the queue is empty.
+pub fn group_steps(mutant: Mutant, idle: bool) -> List[Step] {
+    let mut out: List[Step] = list.new()
+    list.push(mut out, step("group write", GroupWrite))
+    if mutant == AckBeforeSync {
+        list.push(mut out, step("group ack", GroupAck))
+        list.push(mut out, step("group sync", SegSync))
+    } else {
+        list.push(mut out, step("group sync", SegSync))
+        list.push(mut out, step("group ack", GroupAck))
+    }
+    if idle {
+        list.push(mut out, step("end write", EndWrite))
+        list.push(mut out, step("end sync", EndSync))
+    }
+    out
+}
+
+// A checkpoint cut: rotate, pack, manifest, removals (§3.5, §3.6).
+pub fn checkpoint_steps(
+    mutant: Mutant,
+    change: Change,
+    compact: bool,
+    fence: Option[(u32, bool)],
+) -> List[Step] {
+    let mut out: List[Step] = list.new()
+    list.push(mut out, step("segment header write", CpSegWrite))
+    list.push(mut out, step("segment sync", CpSegSync))
+    list.push(mut out, step("segment end write", CpEndWrite))
+    list.push(mut out, step("segment end sync", CpEndSync))
+    list.push(mut out, step("segment dir sync", SyncDir))
+    list.push(mut out, step("rotate", CpRotate(clone(change))))
+    list.push(mut out, step("pack tmp write", PackWrite))
+    list.push(mut out, step("pack sync", PackSync))
+    if mutant != RenameBeforePackDirSync {
+        list.push(mut out, step("pack rename", PackRename))
+        list.push(mut out, step("pack dir sync", SyncDir))
+    }
+    list.push(mut out, step("manifest tmp write", CpManifestWrite(compact, fence)))
+    list.push(mut out, step("manifest sync", Sync(ManifestTmp)))
+    if mutant == RemoveBeforeRename {
+        list.push(mut out, step("retired removal", CpRemovals))
+        list.push(mut out, step("removal dir sync", SyncDir))
+    }
+    list.push(mut out, step("manifest rename", Rename(ManifestTmp, Manifest)))
+    list.push(mut out, step("manifest dir sync", SyncDir))
+    if mutant == RenameBeforePackDirSync {
+        list.push(mut out, step("pack rename", PackRename))
+        list.push(mut out, step("pack dir sync", SyncDir))
+    }
+    if mutant != RemoveBeforeRename {
+        list.push(mut out, step("retired removal", CpRemovals))
+    }
+    list.push(mut out, step("checkpoint ack", CpAck))
+    out
+}
+
+// The writer publishes a commit; it joins the next group.
+pub fn commit(mut s: Store, k: String, val: u64) {
+    s.ver += 1
+    put(mut s.state.main, k, val)
+    let now = snap(s)
+    list.push(mut s.history, take now)
+    let f = commit_frame(s.ver, k, val)
+    list.append(mut s.buf, f)
+}
+
+fn change_state(mut s: Store, change: Change) {
+    match change {
+        NoChange => (),
+        Pin => {
+            let v = s.ver
+            put(mut s.state.pins, "p", v)
+        },
+        Fork => {
+            let v = s.ver
+            put(mut s.state.branches, "1", v)
+        },
+        Schema => {
+            s.state.schema = 2
+        },
+        Release(image) => {
+            s.ver += 1
+            let ver = s.ver
+            let previous = clone(s.state.activation)
+            let mut releases: List[(u64, String)] = list.new()
+            let mut prior: Option[String] = None
+            match previous {
+                Some(a) => {
+                    releases = clone(a.releases)
+                    prior = Some(clone(a.current))
+                },
+                None => (),
+            }
+            list.push(mut releases, (ver, clone(image)))
+            s.state.schema = 2
+            s
+                .state
+                .activation = Some(Activation(
+                current: clone(image),
+                previous: prior,
+                releases: take releases,
+            ))
+        },
+        Install(staged) => {
+            s.ver = staged.ver
+            s.state = clone(staged.state)
+        },
+    }
+}
+
+fn manifest(
+    mut s: Store,
+    first_live: u64,
+    prev_first: u64,
+    packs: List[u64],
+    retired: List[u64],
+    cut: Snap,
+    fence: Option[(u32, bool)],
+) {
+    s.gen += 1
+    let index = register(mut s.fs, cut)
+    let mut p: Bytes = list.new()
+    list.put_word_le(mut p, s.gen)
+    list.put_word_le(mut p, first_live)
+    list.put_word_le(mut p, prev_first)
+    list.put_word_le(mut p, s.pack + 1)
+    list.put_word_le(mut p, index)
+    u64s(mut p, packs)
+    u64s(mut p, retired)
+    let mut out = header(1u32, s.gen, 0)
+    list.append(mut out, frame(K_MANIFEST, p, true))
+    match fence {
+        Some((level, must)) => {
+            let mut f: Bytes = list.new()
+            list.put_word_le(mut f, level)
+            list.append(mut out, frame(K_FENCE, f, must))
+        },
+        None => (),
+    }
+    write(mut s.fs, ManifestTmp, out)
+}
+
+pub fn exec(mut s: Store, op: Op) {
+    match op {
+        Nop => (),
+        Write(p, d) => write(mut s.fs, p, d),
+        Append(p, d) => append(mut s.fs, p, d),
+        Sync(p) => sync(mut s.fs, p),
+        SyncDir => sync_dir(mut s.fs),
+        Rename(a, b) => rename(mut s.fs, a, b),
+        Commit(k, v) => commit(mut s, k, v),
+        GroupWrite => {
+            s.sealed = list.len(s.history) - 1
+            let b = clone(s.buf)
+            let seg = s.seg
+            append(mut s.fs, Seg(seg), b)
+            list.clear(mut s.buf)
+        },
+        SegSync => {
+            let seg = s.seg
+            sync(mut s.fs, Seg(seg))
+        },
+        GroupAck => {
+            s.durable_index = s.sealed
+        },
+        EndWrite => {
+            let seg = s.seg
+            let Some(raw) = read(s.fs, Seg(seg)) else {
+                fail(string.from("END for a missing segment"))
+            }
+            let e = end_file(seg, list.len(raw))
+            write(mut s.fs, SegEnd(seg), e)
+        },
+        EndSync => {
+            let seg = s.seg
+            sync(mut s.fs, SegEnd(seg))
+        },
+        AckAt(i) => {
+            s.durable_index = i
+        },
+        AckLatest => {
+            s.durable_index = list.len(s.history) - 1
+        },
+        ManifestWrite(first_live, fence) => {
+            let cut = snap(s)
+            let none: List[u64] = list.new()
+            manifest(mut s, first_live, first_live, none, none, cut, fence)
+        },
+        CpSegWrite => {
+            let old = s.seg
+            let Some(raw) = read(s.fs, Seg(old)) else {
+                fail(string.from("rotation of a missing segment"))
+            }
+            let h = header(2u32, old + 1, list.len(raw))
+            s
+                .cp = Cp(
+                old: old,
+                hdr: list.len(h),
+                cut: None,
+                pack: 0,
+                packs: list.new(),
+                retired: list.new(),
+            )
+            write(mut s.fs, Seg(old + 1), h)
+        },
+        CpSegSync => {
+            let new = s.cp.old + 1
+            sync(mut s.fs, Seg(new))
+        },
+        CpEndWrite => {
+            let new = s.cp.old + 1
+            let e = end_file(new, s.cp.hdr)
+            write(mut s.fs, SegEnd(new), e)
+        },
+        CpEndSync => {
+            let new = s.cp.old + 1
+            sync(mut s.fs, SegEnd(new))
+        },
+        CpRotate(change) => {
+            s.seg = s.cp.old + 1
+            if change != NoChange {
+                change_state(mut s, change)
+                let now = snap(s)
+                list.push(mut s.history, take now)
+            }
+            // §3.5: the Cut carries the roots as of the rotation.
+            s.cp.cut = Some(snap(s))
+        },
+        PackWrite => {
+            s.pack += 1
+            let p = s.pack
+            s.cp.pack = p
+            let Some(cut) = clone(s.cp.cut) else {
+                fail(string.from("pack before rotation"))
+            }
+            let index = register(mut s.fs, cut)
+            let mut node: Bytes = list.new()
+            list.put_word_le(mut node, index)
+            let mut out = header(3u32, p, 0)
+            list.append(mut out, frame(K_NODE, node, true))
+            write(mut s.fs, PackTmp(p), out)
+        },
+        PackSync => {
+            let p = s.cp.pack
+            sync(mut s.fs, PackTmp(p))
+        },
+        PackRename => {
+            let p = s.cp.pack
+            rename(mut s.fs, PackTmp(p), Pack(p))
+        },
+        CpManifestWrite(compact, fence) => {
+            let mut packs: List[u64] = list.new()
+            let mut retired: List[u64] = list.new()
+            if compact {
+                retired = clone(s.packs_live)
+            } else {
+                packs = clone(s.packs_live)
+            }
+            list.push(mut packs, s.cp.pack)
+            s.cp.packs = clone(packs)
+            s.cp.retired = clone(retired)
+            let old = s.cp.old
+            let Some(cut) = clone(s.cp.cut) else {
+                fail(string.from("manifest before rotation"))
+            }
+            manifest(mut s, old + 1, old, packs, retired, cut, fence)
+        },
+        CpRemovals => {
+            let old = s.cp.old
+            let retired = clone(s.cp.retired)
+            for p in retired {
+                remove(mut s.fs, Pack(p))
+            }
+            remove(mut s.fs, Seg(old))
+            remove(mut s.fs, SegEnd(old))
+        },
+        CpAck => {
+            // The cut's version is durable; later commits are durable only through their own groups.
+            let Some(cut) = clone(s.cp.cut) else {
+                fail(string.from("ack before rotation"))
+            }
+            let mut at: Option[u64] = None
+            let mut i = 0u64
+            for h in s.history {
+                if at == None && h == cut {
+                    at = Some(i)
+                }
+                i += 1
+            }
+            let Some(j) = at else {
+                fail(string.from("the cut is no history state"))
+            }
+            if j > s.durable_index {
+                s.durable_index = j
+            }
+            s.packs_live = clone(s.cp.packs)
+        },
+        OpenRotate(valid) => {
+            write(mut s.fs, Seg(2), header(2u32, 2, valid))
+            s.seg = 2
+        },
+    }
+}
+
+pub fn run_steps(mut s: Store, steps: List[Step]) {
+    for st in steps {
+        for op in st.ops {
+            exec(mut s, op)
+        }
+    }
+}
+
+pub fn run_group(mut s: Store, idle: bool) {
+    let m = s.mutant
+    run_steps(mut s, group_steps(m, idle))
+}
+
+pub fn run_checkpoint(mut s: Store, change: Change, compact: bool, fence: Option[(u32, bool)]) {
+    let m = s.mutant
+    run_steps(mut s, checkpoint_steps(m, change, compact, fence))
+}

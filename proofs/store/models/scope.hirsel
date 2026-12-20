@@ -1,0 +1,562 @@
+// STORE-SPEC v2.21 scope model: section 1.4 key scopes under the S5 rulings AE4 (a)-(e).
+//
+// The store side (`impl_*`) works as sections 1.4 and 1.3 say the store does: an entry is (table,
+// lo bytes, hi bytes, access) with bounds encoded as section 1.3 encodes a span (Included(k) high is
+// Key(k) || 0x00, Excluded(k) low is Key(k) || 0x00, Unbounded is the table's prefix ends), and every
+// check is a byte compare of encoded bounds. The oracle (`rule_*`) never compares bytes: it reads
+// each bound by its meaning over the keys it names, and the ruling text at key level.
+//
+// Key domain: two tables t (0) and u (1); keys are every byte string of length 0, 1 or 2 over
+// {0, 1, 2} (13 per table), so Key(k) || 0x00 is itself a key and byte coverage equals key coverage:
+// every byte gap between entries holds a key, so the model cannot see (b)'s gap case (no key of K in
+// the gap, yet OutOfScope); STORE-SPEC L14 holds that as a hand case. Bounds name length-1 keys.
+// Table t has one index, J(k) = sum(k) mod 3, rows ordered by (J, primary key).
+//
+// Laws, each checked exhaustively over every scope of at most two entries:
+//   a  fetch, put and delete of (table, k) succeed exactly when an entry covers k (put and delete:
+//      a ReadWrite one).
+//   b  range(table, lo, hi) is OutOfScope, with no row read, exactly when some key of the span is
+//      not covered; otherwise it reads every row of the span. Adjacent entries together cover a span.
+//   c  lookup on t's index is OutOfScope up front, no row read, exactly when the scope has no entry
+//      for t; then next_indexed returns rows in (J, key) order until the first row whose primary key
+//      is not covered, which is OutOfScope and returns nothing.
+//   d  union(a, b) covers exactly the keys either covers, and a key is ReadWrite iff some entry of a
+//      or b that covers it is ReadWrite.
+//   e  narrow(outer, inner) is accepted exactly when every inner entry's keys lie within one outer
+//      entry's keys with equal or greater access. Soundness: an accepted narrow never gives a key
+//      more access than outer does. Narrows sound at key level but refused by (e) (the two-entry
+//      cover case) are counted.
+// Mutants (each must be caught, by the law named in scope_laws.hirsel):
+//   RangeLazy            range checks rows as it reads them, not the span up front
+//   RangeOneEntry        range needs the whole span inside one entry
+//   LookupNoUpfront      lookup with no entry for t still starts and refuses only at the first row
+//   LookupSkips          next_indexed skips an uncovered row instead of stopping with OutOfScope
+//   IndexExempt          next_indexed returns a row whose primary key is not covered
+//   PutReadonly          a put on a key covered only ReadOnly is admitted
+//   UnionLastWins        union takes b's access where both cover a key
+//   UnionHull            union replaces two entries of one table by their hull
+//   NarrowIgnoresAccess  narrow checks only containment (and is unsound)
+//   NarrowUnion          narrow accepts an inner entry covered by the union of outer entries
+
+pub const TABLES: u64 = 2u64
+
+// Access levels; 0 in an access result means no entry covers the key.
+pub const RO: u64 = 1u64
+
+pub const RW: u64 = 2u64
+
+pub type Mutant: key =
+    Rules
+    | RangeLazy
+    | RangeOneEntry
+    | LookupNoUpfront
+    | LookupSkips
+    | IndexExempt
+    | PutReadonly
+    | UnionLastWins
+    | UnionHull
+    | NarrowIgnoresAccess
+    | NarrowUnion
+
+pub type Bound: key = Unbounded | Included(u8) | Excluded(u8)
+
+pub type Entry: key {
+    table: u64,
+    lo: Bound,
+    hi: Bound,
+    level: u64
+}
+
+// A key of the domain, by its bytes.
+pub type Key = List[u8]
+
+pub type Outcome: key = Read | OutOfScope | OutOfScopeAtRow
+
+// What a range or lookup returns, with the rows it read, as indices into `keys()`.
+pub type Reading: key {
+    outcome: Outcome,
+    rows: List[u64]
+}
+
+pub type Union: key = Merged(List[Entry]) | LastWins(List[Entry], List[Entry])
+
+// Every key, in byte order.
+pub fn keys() -> List[Key] {
+    let mut out: List[Key] = list.new()
+    list.push(mut out, list.new())
+    for a in 0u8 .. 3u8 {
+        list.push(mut out, [a])
+        for b in 0u8 .. 3u8 {
+            list.push(mut out, [a, b])
+        }
+    }
+    out
+}
+
+pub fn bounds() -> List[Bound] {
+    let mut out: List[Bound] = list.new()
+    list.push(mut out, Unbounded)
+    for a in 0u8 .. 3u8 {
+        list.push(mut out, Included(a))
+        list.push(mut out, Excluded(a))
+    }
+    out
+}
+
+// Table t's index rows, as key indices in (J, key) order.
+pub fn index_rows(ks: List[Key]) -> List[u64] {
+    let mut out: List[u64] = list.new()
+    for j in 0u64 .. 3u64 {
+        for i in 0 .. list.len(ks) {
+            let mut sum = 0u64
+            for byte in ks[i] {
+                let b: u64 = int.widen(byte)
+                sum += b
+            }
+            if sum % 3 == j {
+                list.push(mut out, i)
+            }
+        }
+    }
+    out
+}
+
+// The oracle. A bound names key x = [x]; k >= [x] and k > [x] are read off k's bytes by meaning.
+fn at_least(k: Key, x: u8) -> bool {
+    list.len(k) > 0 && k[0] >= x
+}
+
+fn past(k: Key, x: u8) -> bool {
+    list.len(k) > 0 && (k[0] > x || (k[0] == x && list.len(k) == 2))
+}
+
+pub fn names(lo: Bound, hi: Bound, k: Key) -> bool {
+    let above = match lo {
+        Unbounded => true,
+        Included(x) => at_least(k, x),
+        Excluded(x) => past(k, x),
+    }
+    let below = match hi {
+        Unbounded => true,
+        Included(x) => !past(k, x),
+        Excluded(x) => !at_least(k, x),
+    }
+    above && below
+}
+
+// The keys a bound pair names, as a bit set over key indices.
+pub fn keyset(ks: List[Key], lo: Bound, hi: Bound) -> u64 {
+    let mut set = 0u64
+    for i in 0 .. list.len(ks) {
+        if names(lo, hi, ks[i]) {
+            set |= 1u64 << i
+        }
+    }
+    set
+}
+
+pub fn rule_access(scope: List[Entry], table: u64, k: Key) -> u64 {
+    let mut level = 0u64
+    for e in scope {
+        if e.table == table && names(e.lo, e.hi, k) && e.level > level {
+            level = e.level
+        }
+    }
+    level
+}
+
+pub fn rule_point(scope: List[Entry], table: u64, k: Key, write: bool) -> bool {
+    let level = rule_access(scope, table, k)
+    level != 0 && (level == RW || !write)
+}
+
+pub fn rule_range(ks: List[Key], scope: List[Entry], table: u64, lo: Bound, hi: Bound) -> Reading {
+    let mut span: List[u64] = list.new()
+    for i in 0 .. list.len(ks) {
+        if names(lo, hi, ks[i]) {
+            if rule_access(scope, table, ks[i]) == 0 {
+                return Reading(outcome: OutOfScope, rows: list.new())
+            }
+            list.push(mut span, i)
+        }
+    }
+    Reading(outcome: Read, rows: take span)
+}
+
+fn has_t(scope: List[Entry]) -> bool {
+    for e in scope {
+        if e.table == 0 {
+            return true
+        }
+    }
+    false
+}
+
+pub fn rule_lookup(ks: List[Key], rows: List[u64], scope: List[Entry]) -> Reading {
+    if !has_t(scope) {
+        return Reading(outcome: OutOfScope, rows: list.new())
+    }
+    let mut out: List[u64] = list.new()
+    for i in rows {
+        if rule_access(scope, 0, ks[i]) == 0 {
+            return Reading(outcome: OutOfScopeAtRow, rows: take out)
+        }
+        list.push(mut out, i)
+    }
+    Reading(outcome: Read, rows: take out)
+}
+
+pub fn rule_union_access(a: List[Entry], b: List[Entry], table: u64, k: Key) -> u64 {
+    std.order.max(rule_access(a, table, k), rule_access(b, table, k))
+}
+
+pub fn rule_narrow(ks: List[Key], outer: List[Entry], inner: List[Entry]) -> bool {
+    for i in inner {
+        let want = keyset(ks, i.lo, i.hi)
+        let mut within = false
+        for o in outer {
+            if o.table == i.table && want & keyset(ks, o.lo, o.hi) == want && o.level >= i.level {
+                within = true
+            }
+        }
+        if !within {
+            return false
+        }
+    }
+    true
+}
+
+// The store side: encoded bounds and byte compares only.
+fn enc_lo(b: Bound) -> Key {
+    match b {
+        Unbounded => list.new(),
+        Included(x) => [x],
+        Excluded(x) => [x, 0u8],
+    }
+}
+
+fn enc_hi(b: Bound) -> Key {
+    match b {
+        Unbounded => [255u8],
+        Included(x) => [x, 0u8],
+        Excluded(x) => [x],
+    }
+}
+
+fn covers(scope: List[Entry], table: u64, k: Key) -> u64 {
+    let mut level = 0u64
+    for e in scope {
+        if e.table == table && enc_lo(e.lo) <= k && k < enc_hi(e.hi) && e.level > level {
+            level = e.level
+        }
+    }
+    level
+}
+
+pub fn impl_point(m: Mutant, scope: List[Entry], table: u64, k: Key, write: bool) -> bool {
+    let level = covers(scope, table, k)
+    if write && m == PutReadonly {
+        return level != 0
+    }
+    level != 0 && (level == RW || !write)
+}
+
+// Is the byte span [lo, hi) inside the union of the table's entries? A sweep over merged intervals.
+fn span_covered(m: Mutant, scope: List[Entry], table: u64, lo: Key, hi: Key) -> bool {
+    let mut ivs: List[(Key, Key)] = list.new()
+    for e in scope {
+        if e.table == table {
+            list.push(mut ivs, (enc_lo(e.lo), enc_hi(e.hi)))
+        }
+    }
+    list.sort(
+        mut ivs,
+        fn(x: (Key, Key), y: (Key, Key)) -> Order {
+            order.compare(x, y)
+        },
+    )
+    if m == RangeOneEntry {
+        for (a, b) in ivs {
+            if a <= lo && hi <= b {
+                return true
+            }
+        }
+        return false
+    }
+    let mut at = clone(lo)
+    for (a, b) in ivs {
+        if a > at {
+            break
+        }
+        if b > at {
+            at = clone(b)
+        }
+        if at >= hi {
+            return true
+        }
+    }
+    at >= hi
+}
+
+pub fn impl_range(
+    m: Mutant,
+    ks: List[Key],
+    scope: List[Entry],
+    table: u64,
+    lo: Bound,
+    hi: Bound,
+) -> Reading {
+    let slo = enc_lo(lo)
+    let shi = enc_hi(hi)
+    let mut rows: List[u64] = list.new()
+    for i in 0 .. list.len(ks) {
+        if slo <= ks[i] && ks[i] < shi {
+            list.push(mut rows, i)
+        }
+    }
+    if m == RangeLazy {
+        let mut read: List[u64] = list.new()
+        for i in rows {
+            list.push(mut read, i)
+            if covers(scope, table, ks[i]) == 0 {
+                return Reading(outcome: OutOfScope, rows: take read)
+            }
+        }
+        return Reading(outcome: Read, rows: take read)
+    }
+    if slo >= shi || span_covered(m, scope, table, slo, shi) {
+        return Reading(outcome: Read, rows: take rows)
+    }
+    Reading(outcome: OutOfScope, rows: list.new())
+}
+
+pub fn impl_lookup(m: Mutant, ks: List[Key], rows: List[u64], scope: List[Entry]) -> Reading {
+    if m != LookupNoUpfront && !has_t(scope) {
+        return Reading(outcome: OutOfScope, rows: list.new())
+    }
+    let mut out: List[u64] = list.new()
+    for i in rows {
+        // next_indexed, one call per row
+        if covers(scope, 0, ks[i]) == 0 {
+            if m == LookupSkips {
+                continue
+            }
+            if m != IndexExempt {
+                return Reading(outcome: OutOfScopeAtRow, rows: take out)
+            }
+        }
+        list.push(mut out, i)
+    }
+    if m == LookupNoUpfront && !has_t(scope) {
+        return Reading(outcome: OutOfScopeAtRow, rows: take out)
+    }
+    Reading(outcome: Read, rows: take out)
+}
+
+pub fn impl_union(m: Mutant, a: List[Entry], b: List[Entry]) -> Union {
+    if m == UnionLastWins {
+        return LastWins(clone(a), clone(b))
+    }
+    let mut ents = clone(a)
+    for e in b {
+        list.push(mut ents, e)
+    }
+    if m == UnionHull {
+        for table in 0 .. TABLES {
+            let mut mine: List[Entry] = list.new()
+            let mut rest: List[Entry] = list.new()
+            for e in ents {
+                if e.table == table {
+                    list.push(mut mine, e)
+                } else {
+                    list.push(mut rest, e)
+                }
+            }
+            if list.len(mine) == 2 {
+                let x = mine[0]
+                let y = mine[1]
+                let lo = if enc_lo(y.lo) < enc_lo(x.lo) {
+                    y.lo
+                } else {
+                    x.lo
+                }
+                let hi = if enc_hi(y.hi) > enc_hi(x.hi) {
+                    y.hi
+                } else {
+                    x.hi
+                }
+                list.push(
+                    mut rest,
+                    Entry(table: table, lo: lo, hi: hi, level: std.order.max(x.level, y.level)),
+                )
+                ents = take rest
+            }
+        }
+    }
+    Merged(take ents)
+}
+
+pub fn impl_union_access(u: Union, table: u64, k: Key) -> u64 {
+    match u {
+        Merged(ents) => covers(ents, table, k),
+        LastWins(a, b) => {
+            let x = covers(b, table, k)
+            if x != 0 {
+                x
+            } else {
+                covers(a, table, k)
+            }
+        },
+    }
+}
+
+pub fn impl_narrow(m: Mutant, ks: List[Key], outer: List[Entry], inner: List[Entry]) -> bool {
+    for i in inner {
+        let ilo = enc_lo(i.lo)
+        let ihi = enc_hi(i.hi)
+        if m == NarrowUnion {
+            for k in ks {
+                if ilo <= k && k < ihi {
+                    let level = covers(outer, i.table, k)
+                    if level == 0 || level < i.level {
+                        return false
+                    }
+                }
+            }
+            continue
+        }
+        let mut ok = false
+        for o in outer {
+            if o.table == i.table
+                && enc_lo(o.lo) <= ilo
+                && ihi <= enc_hi(o.hi)
+                && (m == NarrowIgnoresAccess || o.level >= i.level) {
+                ok = true
+            }
+        }
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+// Every nonempty entry, one per distinct (table, keys, access).
+pub fn entries(ks: List[Key]) -> List[Entry] {
+    let mut out: List[Entry] = list.new()
+    let mut seen: List[(u64, u64, u64)] = list.new()
+    let bs = bounds()
+    for table in 0 .. TABLES {
+        for lo in bs {
+            for hi in bs {
+                for level in [RO, RW] {
+                    let set = keyset(ks, lo, hi)
+                    if set != 0 && !list.contains(seen, (table, set, level)) {
+                        list.push(mut seen, (table, set, level))
+                        list.push(mut out, Entry(table: table, lo: lo, hi: hi, level: level))
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+// Every scope of one entry, then every scope of two.
+pub fn scopes(es: List[Entry]) -> List[List[Entry]] {
+    let mut out: List[List[Entry]] = list.new()
+    for e in es {
+        list.push(mut out, [e])
+    }
+    for i in 0 .. list.len(es) {
+        for j in i + 1 .. list.len(es) {
+            list.push(mut out, [es[i], es[j]])
+        }
+    }
+    out
+}
+
+pub type Broke: key {
+    law: String,
+    at: String
+}
+
+fn broke(law: String, at: String) -> Result[u64, Broke] {
+    Error(Broke(law: clone(law), at: clone(at)))
+}
+
+// Every law over every scope; Ok carries the count of sound narrows (e) refuses.
+pub fn check(m: Mutant) -> Result[u64, Broke] {
+    let ks = keys()
+    let rows = index_rows(ks)
+    let es = entries(ks)
+    let all = scopes(es)
+    let bs = bounds()
+    for n in 0 .. list.len(all) {
+        let s = all[n]
+        for table in 0 .. TABLES {
+            for i in 0 .. list.len(ks) {
+                for write in [false, true] {
+                    if impl_point(m, s, table, ks[i], write) != rule_point(s, table, ks[i], write) {
+                        return broke(string.from("a"), "scope \(n) table \(table) key \(i)")
+                    }
+                }
+            }
+            for lo in bs {
+                for hi in bs {
+                    if impl_range(m, ks, s, table, lo, hi) != rule_range(ks, s, table, lo, hi) {
+                        return broke(string.from("b"), "scope \(n) table \(table)")
+                    }
+                }
+            }
+        }
+        if impl_lookup(m, ks, rows, s) != rule_lookup(ks, rows, s) {
+            return broke(string.from("c"), "scope \(n)")
+        }
+    }
+    for a in es {
+        for b in es {
+            let u = impl_union(m, [a], [b])
+            for table in 0 .. TABLES {
+                for i in 0 .. list.len(ks) {
+                    if impl_union_access(u, table, ks[i])
+                        != rule_union_access([a], [b], table, ks[i]) {
+                        return broke(string.from("d"), "table \(table) key \(i)")
+                    }
+                }
+            }
+        }
+    }
+    let mut refused = 0u64
+    for n in 0 .. list.len(all) {
+        let outer = all[n]
+        let limit = if list.len(outer) == 2 {
+            list.len(es)
+        } else {
+            list.len(all)
+        }
+        for j in 0 .. limit {
+            let inner = all[j]
+            let got = impl_narrow(m, ks, outer, inner)
+            let want = rule_narrow(ks, outer, inner)
+            let mut sound = true
+            for table in 0 .. TABLES {
+                for k in ks {
+                    if rule_access(outer, table, k) < rule_access(inner, table, k) {
+                        sound = false
+                    }
+                }
+            }
+            if got && !sound {
+                return broke(string.from("e"), "unsound narrow \(j) within \(n)")
+            }
+            if got != want {
+                return broke(string.from("e"), "narrow \(j) within \(n)")
+            }
+            if sound && !want {
+                refused += 1
+            }
+        }
+    }
+    Ok(refused)
+}

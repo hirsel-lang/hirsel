@@ -20,8 +20,7 @@ Checks, in order:
      horizon", §12.3 "Retiring a Place with a window"): a window against scoped
      Fleet time beside `retain`, lengthened and shortened, and a removal whose
      erase waits for the end of every window.
-  6. The Python crash and stream models STORE-SPEC §3.9 cites (python/).
-  7. Retention traces (TraceStoreRetention.tla, seconds): the crash sim's
+  6. Retention traces (TraceStoreRetention.tla, seconds): the crash sim's
      trace (traces/retention-trace-green.ndjson, or --trace FILE) conforms to
      StoreRetention; the hand-edited F1 trace (a cut that retires P while its
      queue still names P) is refused at its offending cut, and the
@@ -42,7 +41,6 @@ import json
 import os
 from pathlib import Path
 import re
-import subprocess
 import sys
 import tempfile
 import time
@@ -292,11 +290,6 @@ COVERS = [
     ("NoErase", "horizon_retire"), ("NoSupersededReceipt", "horizon_retire"),
     ("NoRetiredRestore", "horizon_retire"), ("NoRetiredWindow", "horizon_retire"),
 ]
-
-PYTHON_MODELS = [
-    "model_v2.py", "model_v25_packs.py", "model_v29_refusal.py", "model_v221_scope.py",
-]
-
 
 def write_cfg(path, module, rules, mutant, bounds, invariants, track, properties=(), extra=None, spec=None):
     spec = spec or {"direct": "DirectSpec", "bucket_cycle": "CycleSpec"}.get(bounds, "Spec")
@@ -734,7 +727,6 @@ def main():
     ap.add_argument("--save-traces", action="store_true", help="write known-hole counterexamples to traces/")
     ap.add_argument("--deep", action="store_true",
                     help="also run the deep baselines (alone: --module StoreRetention-deep, StoreStreamPark-deep)")
-    ap.add_argument("--skip-python", action="store_true", help="skip the §3.9 Python models")
     source = ap.add_mutually_exclusive_group()
     source.add_argument("--trace", help="archived NDJSON to replay for the selected trace module")
     source.add_argument("--trace-from-tests", metavar="JSON", help="fresh hirsel test --json report for the trace law")
@@ -822,20 +814,6 @@ def main():
             if not closed:
                 failures.append(f"disable/{action}")
                 print(trace_text(out), file=sys.stderr)
-
-    if not args.skip_python:
-        print("== STORE-SPEC §3.9 Python models", flush=True)
-        for f in PYTHON_MODELS:
-            if not checks.want("python", f"python/{f}"):
-                continue
-            t0 = time.monotonic()
-            res = subprocess.run([sys.executable, "-I", f], cwd=HERE / "python", capture_output=True, text=True)
-            secs = time.monotonic() - t0
-            tail = (res.stdout.strip().splitlines() or [""])[0]
-            print(f"  {'PASS' if res.returncode == 0 else 'FAIL'}  {f} ({secs:.1f}s): {tail[:100]}", flush=True)
-            if res.returncode != 0:
-                failures.append(f)
-                print(res.stdout[-4000:] + res.stderr[-4000:], file=sys.stderr)
 
     return checks.finish(failures, started)
 

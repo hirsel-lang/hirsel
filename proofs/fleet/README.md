@@ -183,13 +183,18 @@ python3 proofs/fleet/check_proofs.py --module Veil
 
 For the five Fleet laws with captured standard output, reproduce the input
 rows from the directory passed to `hirsel test --all --test-outputs` and compare
-them with the replay inputs.
+them with the replay inputs. [observations](observations/observations.hirsel)
+projects one law's stdout, given its seed, and refuses a record it cannot read
+rather than completing it. Its laws pin one record of each kind to its row here.
 
 ```sh
-rows=$(mktemp -d)
-python3 proofs/fleet/project_observations.py "$outputs" "$rows"
-for row in "$rows"/*.ndjson; do
-    diff -u "proofs/fleet/traces/$(basename "$row")" "$row" || exit 1
+for capture in "topology_sim/fleet_renewal_under_repeated_stalls renewals 31" \
+    "topology_sim/fleet_control_stalls control-stall 32" "laws/disruption_transit_history transit 33" \
+    "fleet_control/fleet_latch_and_outbox_survive_election takeover 34" \
+    "laws/fleet_recovery_fences_the_source tenure 35"; do
+    set -- $capture
+    (cd proofs/fleet/observations && hirsel run . -- "$3") < "$outputs/hirsel.ai/fleet@1/$1.stdout" |
+        diff -u "proofs/fleet/traces/$2.ndjson" - || exit 1
 done
 ```
 

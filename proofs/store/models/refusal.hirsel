@@ -1,0 +1,824 @@
+// STORE-SPEC v2.9 refusal model: a checkpoint cut refused with Capacity part way, then retried
+// (STORE-HISTORY v2.9, Q1).
+//
+// The on-disk node graph is fixed: genesis root r0 -> (l1, l2) in p-1; commit c1 replaces l1 by l3
+// (r1), c2 replaces l2 by l4 (r2), c3 replaces l3 by l5 (r3). The checkpoint task keeps a per-node
+// table: node -> (pack seq, size, reference count). A cut (section 3.5) is Write (new nodes, children
+// first, into packs from the manifest's next_pack; each p-seq.tmp written, synced, renamed), Count
+// (increment the children of new nodes and the new root; decrement the old root and cascade zeros),
+// Compact (retire packs with no live node), Publish (sync_dir, MANIFEST.tmp, sync, rename, sync_dir)
+// and Remove (retired packs, no sync). Every step that allocates is a refusal point: each pack
+// buffer, each node record, each count update (a path copy of the persistent table), the manifest.
+//
+// The rule under test (v2.9, Q1):
+//   (a) a cut allocates only before its MANIFEST rename;
+//   (b) a cut works on a new version of the table and the task installs it only after the
+//       MANIFEST's sync_dir; a refusal drops that version;
+//   (c) a refused cut changes no durable state: its packs are leftovers at seq >= next_pack (H2),
+//       and the next cut starts from the manifest's next_pack again;
+//   (d) the task stays alive, acks Refused(g, c), and the next cut retries from the current roots.
+// File system: a crash keeps any subset of the pending directory operations; unsynced data is lost.
+//
+// Scenario: cut X takes r2 and may be refused at any of its refusal points, or run to the end; a
+// crash may cut right after it. Then cut Y takes r3 and runs to the end, a crash may cut after any of
+// its steps, and the store opens.
+//
+// Laws (the oracle is the rule text and the node graph, not the cut code):
+//   P0  the MANIFEST survives every crash.
+//   P1  every listed pack exists and holds what its cut wrote.
+//   P3  an unlisted, unretired p-file has seq >= next_pack.
+//   P5  every node reachable from the manifest's root is in a listed pack.
+//   P6  after each cut, refused or completed, the task's table equals the table rebuilt from the
+//       manifest (each reachable node's pack, size and in-degree, +1 for the root).
+//   L   the task outlives a refusal, and cut Y then completes with a manifest naming r3.
+// Mutants (each must be caught, by the law named in refusal_laws.hirsel):
+//   InplaceCounts      the cut updates the live table in place, so a refusal leaves partial work
+//   AdvanceNextPack    the task keeps its own next_pack and advances it past a refused cut's packs
+//   AllocAfterPublish  a refusal can happen after the MANIFEST rename and drops the new table
+//   RefusalEndsTask    the task ends on a refusal, as it does on an IoError
+
+pub const PACK_BYTES: u64 = 60u64
+
+pub const NODES: u64 = 9u64
+
+pub const R0: u64 = 0u64
+
+pub const L1: u64 = 1u64
+
+pub const L2: u64 = 2u64
+
+pub const L3: u64 = 3u64
+
+pub const R1: u64 = 4u64
+
+pub const L4: u64 = 5u64
+
+pub const R2: u64 = 6u64
+
+pub const L5: u64 = 7u64
+
+pub const R3: u64 = 8u64
+
+pub type Mutant: key = Rules | InplaceCounts | AdvanceNextPack | AllocAfterPublish | RefusalEndsTask
+
+pub fn size(n: u64) -> u64 {
+    if n == R0 || n == R1 || n == R2 || n == R3 {
+        20
+    } else {
+        30
+    }
+}
+
+pub fn kids(n: u64) -> List[u64] {
+    let mut out: List[u64] = list.new()
+    if n == R0 {
+        list.push(mut out, L1)
+        list.push(mut out, L2)
+    } else if n == R1 {
+        list.push(mut out, L3)
+        list.push(mut out, L2)
+    } else if n == R2 {
+        list.push(mut out, L3)
+        list.push(mut out, L4)
+    } else if n == R3 {
+        list.push(mut out, L5)
+        list.push(mut out, L4)
+    }
+    out
+}
+
+pub type Gen: key = G | X | Y
+
+pub type Pack: key {
+    gen: Gen,
+    k: u64,
+    nodes: List[u64]
+}
+
+pub type Manifest: key {
+    gen: Gen,
+    root: u64,
+    packs: List[(u64, Pack)],
+    next_pack: u64,
+    retired: List[u64]
+}
+
+pub type Content: key = PackC(Pack) | ManifestC(Manifest) | Torn
+
+pub type Name: key = PackTmp(u64) | PackFile(u64) | ManifestTmp | ManifestFile
+
+pub type Dir: key = Link(Name, u64) | Move(Name, Name) | Unlink(Name)
+
+// `durable` maps a name to an inode, an index into `data`; `data` holds (content, synced).
+pub type Fs: key {
+    durable: List[(Name, u64)],
+    pending: List[Dir],
+    data: List[(Content, bool)]
+}
+
+pub type Rec: key {
+    seq: Option[u64],
+    size: u64,
+    count: i64
+}
+
+pub type Table = List[Option[Rec]]
+
+pub type Event: key = Quiet | Checkpointed(Gen) | Refused(Gen)
+
+// One step of a cut. `Alloc` is a refusal point; `Install` installs the cut's table version and sets
+// the task's own next_pack (only AdvanceNextPack keeps one).
+pub type Op: key =
+    Alloc
+    | Write(Name, Content)
+    | SyncFile(Name)
+    | Rename(Name, Name)
+    | Remove(Name)
+    | SyncDir
+    | Put(u64, Rec)
+    | Bump(u64, i64)
+    | Drop(u64)
+    | SetNext(Option[u64])
+    | Install(Option[u64])
+    | Done(Gen)
+
+pub type Phase: key = XRun | XEnd | YRun | Opened | Crashed | Lost
+
+pub type Store: key {
+    mutant: Mutant,
+    phase: Phase,
+    fs: Fs,
+    table: Table,
+    work: Table,
+    alive: bool,
+    next: Option[u64],
+    plan: List[Op],
+    pc: u64,
+    last: Event,
+    refused: bool
+}
+
+pub type Step: key = Next | Refuse | Crash(u64) | StartY | Open
+
+// ---- File system ----
+
+fn lookup(d: List[(Name, u64)], name: Name) -> Option[u64] {
+    for (n, i) in d {
+        if n == name {
+            return Some(i)
+        }
+    }
+    None
+}
+
+fn without(d: List[(Name, u64)], name: Name) -> List[(Name, u64)] {
+    let mut out: List[(Name, u64)] = list.new()
+    for (n, i) in d {
+        if n != name {
+            list.push(mut out, (clone(n), i))
+        }
+    }
+    out
+}
+
+fn apply_dir(d: List[(Name, u64)], op: Dir) -> List[(Name, u64)] {
+    match op {
+        Link(name, i) => {
+            let mut out = without(d, name)
+            list.push(mut out, (name, i))
+            out
+        },
+        Move(a, b) => {
+            match lookup(d, a) {
+                Some(i) => {
+                    let mut out = without(without(d, a), b)
+                    list.push(mut out, (b, i))
+                    out
+                },
+                None => clone(d),
+            }
+        },
+        Unlink(name) => without(d, name),
+    }
+}
+
+pub fn live(fs: Fs) -> List[(Name, u64)] {
+    let mut d = clone(fs.durable)
+    for op in fs.pending {
+        d = apply_dir(d, op)
+    }
+    d
+}
+
+pub fn read(fs: Fs, name: Name) -> Option[Content] {
+    match lookup(live(fs), name) {
+        Some(i) => Some(clone(fs.data[i].0)),
+        None => None,
+    }
+}
+
+fn manifest(fs: Fs) -> Option[Manifest] {
+    match read(fs, ManifestFile) {
+        Some(ManifestC(m)) => Some(m),
+        _ => None,
+    }
+}
+
+fn fs_write(mut fs: Fs, name: Name, content: Content) {
+    let i = list.len(fs.data)
+    list.push(mut fs.data, (clone(content), false))
+    list.push(mut fs.pending, Link(name, i))
+}
+
+fn fs_sync(mut fs: Fs, name: Name) {
+    match lookup(live(fs), name) {
+        Some(i) => {
+            let content = clone(fs.data[i].0)
+            fs.data[i] = (content, true)
+        },
+        None => fail("refusal model: sync of a missing file"),
+    }
+}
+
+fn fs_sync_dir(mut fs: Fs) {
+    fs.durable = live(fs)
+    fs.pending = list.new()
+}
+
+// The crash that keeps the pending directory operations whose bit is set in `mask`.
+pub fn crashed(fs: Fs, mask: u64) -> Fs {
+    let mut d = clone(fs.durable)
+    let mut bit = 1u64
+    for op in fs.pending {
+        if mask / bit % 2 == 1 {
+            d = apply_dir(d, op)
+        }
+        bit = bit * 2
+    }
+    let mut data: List[(Content, bool)] = list.new()
+    for (content, synced) in fs.data {
+        if synced {
+            list.push(mut data, (clone(content), true))
+        } else {
+            list.push(mut data, (Torn, false))
+        }
+    }
+    Fs(durable: take d, pending: list.new(), data: take data)
+}
+
+// ---- The node graph and the table it implies ----
+
+pub fn reachable(root: u64) -> List[u64] {
+    let mut out: List[u64] = list.new()
+    let mut st: List[u64] = list.new()
+    list.push(mut st, root)
+    while let Some(n) = list.pop(mut st) {
+        if !list.contains(out, n) {
+            list.push(mut out, n)
+            for c in kids(n) {
+                list.push(mut st, c)
+            }
+        }
+    }
+    out
+}
+
+fn children_first(n: u64, t: Table, mut out: List[u64]) {
+    if t[n] != None || list.contains(out, n) {
+        return
+    }
+    for c in kids(n) {
+        children_first(c, t, mut out)
+    }
+    list.push(mut out, n)
+}
+
+// The table rebuilt from the manifest: each reachable node's listed pack, size and in-degree, +1
+// for the root.
+pub fn table_of(fs: Fs) -> Table {
+    let mut t: Table = list.new()
+    for _ in 0 .. NODES {
+        list.push(mut t, None)
+    }
+    let Some(m) = manifest(fs) else {
+        return t
+    }
+    let nodes = reachable(m.root)
+    for n in nodes {
+        let mut seq: Option[u64] = None
+        for (s, pack) in m.packs {
+            if list.contains(pack.nodes, n) {
+                seq = Some(s)
+            }
+        }
+        t[n] = Some(Rec(seq: seq, size: size(n), count: 0))
+    }
+    for n in nodes {
+        for c in kids(n) {
+            let _ = bump(mut t, c, 1)
+        }
+    }
+    let _ = bump(mut t, m.root, 1)
+    t
+}
+
+fn bump(mut t: Table, n: u64, d: i64) -> bool {
+    match clone(t[n]) {
+        Some(r) => {
+            t[n] = Some(Rec(seq: r.seq, size: r.size, count: r.count + d))
+            true
+        },
+        None => false,
+    }
+}
+
+// ---- The cut ----
+
+fn alloc_bump(mut t: Table, mut ops: List[Op], n: u64, d: i64) -> bool {
+    list.push(mut ops, Alloc)
+    list.push(mut ops, Bump(n, d))
+    bump(mut t, n, d)
+}
+
+// The steps of one cut from the task's table and the current manifest. None: a count update or
+// removal names a node the table has no record of (the table disagrees with the manifest).
+pub fn plan(
+    t0: Table,
+    m: Manifest,
+    gen: Gen,
+    root: u64,
+    mutant: Mutant,
+    next: Option[u64],
+) -> Option[List[Op]] {
+    let mut t = clone(t0)
+    let mut ops: List[Op] = list.new()
+    let mut start = m.next_pack
+    if mutant == AdvanceNextPack {
+        match next {
+            Some(n) => {
+                start = n
+            },
+            None => (),
+        }
+    }
+    // 1. Write
+    let mut fresh: List[u64] = list.new()
+    children_first(root, t, mut fresh)
+    let mut packs: List[List[u64]] = list.new()
+    let mut cur: List[u64] = list.new()
+    let mut used = 0u64
+    for n in fresh {
+        if list.len(cur) > 0 && used + size(n) > PACK_BYTES {
+            list.push(mut packs, take cur)
+            cur = list.new()
+            used = 0
+        }
+        list.push(mut cur, n)
+        used = used + size(n)
+    }
+    if list.len(cur) > 0 {
+        list.push(mut packs, take cur)
+    }
+    let mut listed: List[(u64, Pack)] = list.new()
+    let mut k = 0u64
+    for pk in packs {
+        let seq = start + k
+        if mutant == AdvanceNextPack {
+            list.push(mut ops, SetNext(Some(seq + 1)))
+        }
+        list.push(mut ops, Alloc) // the pack buffer
+        for n in pk {
+            list.push(mut ops, Alloc) // the node's record
+            let r = Rec(seq: Some(seq), size: size(n), count: 0)
+            t[n] = Some(r)
+            list.push(mut ops, Put(n, r))
+        }
+        let content = Pack(gen: gen, k: k, nodes: clone(pk))
+        list.push(mut ops, Write(PackTmp(seq), PackC(clone(content))))
+        list.push(mut ops, SyncFile(PackTmp(seq)))
+        list.push(mut ops, Rename(PackTmp(seq), PackFile(seq)))
+        list.push(mut listed, (seq, content))
+        k += 1
+    }
+    // 2. Count
+    for n in fresh {
+        for c in kids(n) {
+            if !alloc_bump(mut t, mut ops, c, 1) {
+                return None
+            }
+        }
+    }
+    if !alloc_bump(mut t, mut ops, root, 1) {
+        return None
+    }
+    let mut dead: List[u64] = list.new()
+    let mut st: List[u64] = list.new()
+    list.push(mut st, m.root)
+    while let Some(n) = list.pop(mut st) {
+        if !alloc_bump(mut t, mut ops, n, -1) {
+            return None
+        }
+        let Some(r) = clone(t[n]) else {
+            return None
+        }
+        if r.count == 0 {
+            list.push(mut dead, n)
+            for c in kids(n) {
+                list.push(mut st, c)
+            }
+        }
+    }
+    for n in dead {
+        if t[n] == None {
+            return None
+        }
+        list.push(mut ops, Alloc)
+        list.push(mut ops, Drop(n))
+        t[n] = None
+    }
+    // 3. Compact: retire the packs with no live node.
+    let mut all: List[(u64, Pack)] = list.new()
+    for (s, p) in m.packs {
+        if lookup_pack(listed, s) == None {
+            list.push(mut all, (s, clone(p)))
+        }
+    }
+    for (s, p) in listed {
+        list.push(mut all, (s, clone(p)))
+    }
+    let mut keep: List[(u64, Pack)] = list.new()
+    let mut retired: List[u64] = list.new()
+    for (s, p) in all {
+        let mut alive = false
+        for r in t {
+            match r {
+                Some(rec) => {
+                    if rec.seq == Some(s) {
+                        alive = true
+                    }
+                },
+                None => (),
+            }
+        }
+        if alive {
+            list.push(mut keep, (s, clone(p)))
+        } else {
+            list.push(mut retired, s)
+        }
+    }
+    list.push(mut ops, Alloc) // the manifest buffer and the removal names
+    // 4. Publish
+    let next_pack = start + list.len(packs)
+    let newm = Manifest(
+        gen: gen,
+        root: root,
+        packs: take keep,
+        next_pack: next_pack,
+        retired: clone(retired),
+    )
+    list.push(mut ops, SyncDir)
+    list.push(mut ops, Write(ManifestTmp, ManifestC(newm)))
+    list.push(mut ops, SyncFile(ManifestTmp))
+    list.push(mut ops, Rename(ManifestTmp, ManifestFile))
+    list.push(mut ops, SyncDir)
+    if mutant == AllocAfterPublish {
+        list.push(mut ops, Alloc) // a removal name built only now
+    }
+    if mutant == AdvanceNextPack {
+        list.push(mut ops, Install(Some(next_pack)))
+    } else {
+        list.push(mut ops, Install(None))
+    }
+    // 5. Remove
+    for s in retired {
+        list.push(mut ops, Remove(PackFile(s)))
+    }
+    list.push(mut ops, Done(gen))
+    Some(ops)
+}
+
+fn lookup_pack(packs: List[(u64, Pack)], seq: u64) -> Option[Pack] {
+    for (s, p) in packs {
+        if s == seq {
+            return Some(clone(p))
+        }
+    }
+    None
+}
+
+// ---- The model ----
+
+pub fn genesis() -> Fs {
+    let mut fs = Fs(durable: list.new(), pending: list.new(), data: list.new())
+    let mut nodes: List[u64] = list.new()
+    list.push(mut nodes, L1)
+    list.push(mut nodes, L2)
+    list.push(mut nodes, R0)
+    let pack = Pack(gen: G, k: 0, nodes: take nodes)
+    fs_write(mut fs, PackFile(1), PackC(clone(pack)))
+    fs_sync(mut fs, PackFile(1))
+    let mut packs: List[(u64, Pack)] = list.new()
+    list.push(mut packs, (1u64, pack))
+    let m = Manifest(gen: G, root: R0, packs: take packs, next_pack: 2, retired: list.new())
+    fs_write(mut fs, ManifestFile, ManifestC(m))
+    fs_sync(mut fs, ManifestFile)
+    fs_sync_dir(mut fs)
+    fs
+}
+
+pub fn initial(mutant: Mutant) -> Store {
+    let fs = genesis()
+    let table = table_of(fs)
+    let Some(m) = manifest(fs) else {
+        fail("refusal model: genesis has no manifest")
+    }
+    let Some(ops) = plan(table, m, X, R2, mutant, None) else {
+        fail("refusal model: cut X has no plan")
+    }
+    Store(
+        mutant: mutant,
+        phase: XRun,
+        fs: fs,
+        table: clone(table),
+        work: table,
+        alive: true,
+        next: None,
+        plan: ops,
+        pc: 0,
+        last: Quiet,
+        refused: false,
+    )
+}
+
+fn exec(mut s: Store, op: Op) {
+    match op {
+        Alloc => (),
+        Write(name, content) => fs_write(mut s.fs, name, content),
+        SyncFile(name) => fs_sync(mut s.fs, name),
+        Rename(a, b) => {
+            if lookup(live(s.fs), a) != None {
+                list.push(mut s.fs.pending, Move(a, b))
+            }
+        },
+        Remove(name) => {
+            if lookup(live(s.fs), name) != None {
+                list.push(mut s.fs.pending, Unlink(name))
+            }
+        },
+        SyncDir => fs_sync_dir(mut s.fs),
+        Put(n, r) => {
+            s.work[n] = Some(r)
+        },
+        Bump(n, d) => {
+            let _ = bump(mut s.work, n, d)
+        },
+        Drop(n) => {
+            s.work[n] = None
+        },
+        SetNext(n) => {
+            s.next = n
+        },
+        Install(n) => {
+            s.table = clone(s.work)
+            s.next = n
+        },
+        Done(gen) => {
+            s.last = Checkpointed(gen)
+        },
+    }
+}
+
+fn running(s: Store) -> bool {
+    s.phase == XRun || s.phase == YRun
+}
+
+pub fn moves(s: Store, mut out: List[Step]) {
+    if running(s) && s.pc < list.len(s.plan) {
+        list.push(mut out, Next)
+        if s.phase == XRun && s.plan[s.pc] == Alloc {
+            list.push(mut out, Refuse)
+        }
+    }
+    if s.phase == XEnd {
+        list.push(mut out, StartY)
+    }
+    if s.phase == YRun && s.pc == list.len(s.plan) {
+        list.push(mut out, Open)
+    }
+    if s.phase == XEnd || s.phase == YRun {
+        let mut masks = 1u64
+        for _ in s.fs.pending {
+            masks = masks * 2
+        }
+        for mask in 0u64 .. masks {
+            list.push(mut out, Crash(mask))
+        }
+    }
+}
+
+pub fn step(s: Store, m: Step) -> Store {
+    let mut n = clone(s)
+    match m {
+        Next => {
+            let op = clone(s.plan[s.pc])
+            exec(mut n, op)
+            n.pc = s.pc + 1
+            if n.phase == XRun && n.pc == list.len(n.plan) {
+                n.phase = XEnd
+            }
+        },
+        Refuse => {
+            n.last = Refused(X)
+            n.refused = true
+            if s.mutant == InplaceCounts {
+                n.table = clone(s.work)
+            }
+            if s.mutant == RefusalEndsTask {
+                n.alive = false
+            }
+            n.phase = XEnd
+        },
+        Crash(mask) => {
+            n.fs = crashed(s.fs, mask)
+            n.phase = Crashed
+            n.plan = list.new()
+            n.pc = 0
+        },
+        StartY => {
+            let Some(mf) = manifest(s.fs) else {
+                fail("refusal model: no manifest after cut X")
+            }
+            match plan(s.table, mf, Y, R3, s.mutant, s.next) {
+                Some(ops) => {
+                    n.plan = ops
+                    n.pc = 0
+                    n.work = clone(s.table)
+                    n.phase = YRun
+                },
+                None => {
+                    n.phase = Lost
+                },
+            }
+        },
+        Open => {
+            fs_sync_dir(mut n.fs)
+            n.phase = Opened
+        },
+    }
+    n
+}
+
+fn show(m: Step, mut out: String) {
+    match m {
+        Next => string.push(mut out, "next"),
+        Refuse => string.push(mut out, "refuse"),
+        Crash(mask) => string.push(mut out, "crash\(mask)"),
+        StartY => string.push(mut out, "cut_y"),
+        Open => string.push(mut out, "open"),
+    }
+}
+
+// ---- Laws ----
+
+fn opens(s: Store) -> bool {
+    s.phase == Crashed || s.phase == Opened
+}
+
+fn law_p0(prev: Store, m: Step, s: Store) -> bool {
+    !opens(s) || manifest(s.fs) != None
+}
+
+fn law_p1(prev: Store, m: Step, s: Store) -> bool {
+    if !opens(s) {
+        return true
+    }
+    let Some(mf) = manifest(s.fs) else {
+        return true
+    }
+    for (seq, want) in mf.packs {
+        if read(s.fs, PackFile(seq)) != Some(PackC(clone(want))) {
+            return false
+        }
+    }
+    true
+}
+
+fn law_p3(prev: Store, m: Step, s: Store) -> bool {
+    if !opens(s) {
+        return true
+    }
+    let Some(mf) = manifest(s.fs) else {
+        return true
+    }
+    for (name, _) in live(s.fs) {
+        match name {
+            PackFile(seq) => {
+                if lookup_pack(mf.packs, seq) == None
+                    && !list.contains(mf.retired, seq)
+                    && seq < mf.next_pack {
+                    return false
+                }
+            },
+            _ => (),
+        }
+    }
+    true
+}
+
+fn law_p5(prev: Store, m: Step, s: Store) -> bool {
+    if !opens(s) {
+        return true
+    }
+    let Some(mf) = manifest(s.fs) else {
+        return true
+    }
+    for n in reachable(mf.root) {
+        let mut found = false
+        for (_, pack) in mf.packs {
+            if list.contains(pack.nodes, n) {
+                found = true
+            }
+        }
+        if !found {
+            return false
+        }
+    }
+    true
+}
+
+fn law_p6(prev: Store, m: Step, s: Store) -> bool {
+    if s.phase == Lost {
+        return false
+    }
+    if s.phase == XEnd || s.phase == Opened {
+        return s.table == table_of(s.fs)
+    }
+    true
+}
+
+fn law_l(prev: Store, m: Step, s: Store) -> bool {
+    if s.phase == XEnd {
+        return s.alive
+    }
+    if s.phase == Opened {
+        let Some(mf) = manifest(s.fs) else {
+            return false
+        }
+        return s.last == Checkpointed(Y) && mf.root == R3
+    }
+    true
+}
+
+fn finished(s: Store) -> bool {
+    s.phase == Crashed || s.phase == Opened || s.phase == Lost
+}
+
+// Witnesses that the laws are not vacuous.
+fn refused_cut_retried(s: Store) -> bool {
+    s.phase == Opened && s.refused
+}
+
+fn crash_recovers_new_root(s: Store) -> bool {
+    if s.phase != Crashed {
+        return false
+    }
+    match manifest(s.fs) {
+        Some(mf) => mf.root == R3,
+        None => false,
+    }
+}
+
+pub fn refusal_model(mutant: Mutant) -> std.model.Model[Store, Step] {
+    let mut init: List[Store] = list.new()
+    list.push(mut init, initial(mutant))
+    let mut always: List[std.model.Always[Store, Step]] = list.new()
+    list.push(mut always, std.model.Always(label: string.from("P0"), holds: law_p0))
+    list.push(mut always, std.model.Always(label: string.from("P1"), holds: law_p1))
+    list.push(mut always, std.model.Always(label: string.from("P3"), holds: law_p3))
+    list.push(mut always, std.model.Always(label: string.from("P5"), holds: law_p5))
+    list.push(mut always, std.model.Always(label: string.from("P6"), holds: law_p6))
+    list.push(mut always, std.model.Always(label: string.from("L"), holds: law_l))
+    let mut sometimes: List[std.model.Sometimes[Store]] = list.new()
+    list.push(
+        mut sometimes,
+        std.model.Sometimes(label: string.from("refused_cut_retried"), holds: refused_cut_retried),
+    )
+    list.push(
+        mut sometimes,
+        std.model.Sometimes(
+            label: string.from("crash_recovers_new_root"),
+            holds: crash_recovers_new_root,
+        ),
+    )
+    std.model.Model(
+        init: take init,
+        start: Next,
+        actions: moves,
+        step: step,
+        done: finished,
+        always: take always,
+        sometimes: take sometimes,
+        sometimes_step: list.new(),
+        show: show,
+    )
+}

@@ -1,13 +1,13 @@
 # Store retention models
 
 Model-checked specifications of Hirsel Store retention (`core/programs/store/STORE-SPEC.md`), and
-the Python crash and stream models STORE-SPEC §3.9 cites. They are opt-in, not part of pre-push:
+the executable models STORE-SPEC §3.9 cites (`models/`, Hirsel laws). The TLC checks are opt-in, not part of pre-push:
 
 ```sh
 python3 proofs/store/check_proofs.py                # everything, about 17 minutes on 8 workers
 python3 proofs/store/check_proofs.py --save-traces  # also rewrite traces/ from the known holes
 python3 proofs/store/check_proofs.py --deep         # also the fork and export-lease baselines (the fork bound runs about 25 min)
-python3 proofs/store/check_proofs.py --skip-python  # TLC only
+(cd proofs/store/models && hirsel test . --all)       # the §3.9 models, about 25 s
 python3 proofs/store/check_proofs.py --trace-only   # retention traces alone
 ```
 
@@ -47,9 +47,8 @@ implementation lane starts.
 | `TraceStoreForkJournal.tla` | Trace validation of the crash sim's fork trace against `StoreForkJournal` (below). |
 | `mutants.txt` | The seeded one-rule mutants and the invariant that must catch each. |
 | `traces/` | TLC counterexamples for the v2.157 holes and the two park wake checks that read too little (`park-wake-*.txt`), written by `--save-traces`, and `idle-predicts-drain-f1.txt`, review 3177 F1's broken idle reading. `retention-trace-green.ndjson` is the crash sim's retention trace; `retention-trace-f1.ndjson` is the same trace hand-edited into F1's behaviour. `fork-trace-green.ndjson` is the crash sim's fork trace. |
-| `python/` | The §3.9 executable models: `model_v2.py` (journal, checkpoint and damage cuts), `model_v25_packs.py`, `model_v29_refusal.py`, `model_v221_scope.py`, and `model-v2-mutants.txt` (the record of the hand-edited M1–M4 runs §3.9 cites). Each exits non-zero on a failed cut or a surviving mutant. |
-| `models/` | Hirsel `std.model` ports run by `hirsel test`: `streams.hirsel` is the v2.21 streams model (S5–S8, AE1–AE3; laws A–G over every crash cut, plus law H, the in-doubt retry). `laws.hirsel` checks the rules close and that each one-rule mutant breaks its named law. |
-| `check_proofs.py` | Runs the retention traces, the baselines, the known holes, the mutants and the Python models. A check passes only on its expected outcome: "No error has been found", or `Invariant <name> is violated` for the named invariant. |
+| `models/` | The §3.9 executable models, Hirsel laws run by `hirsel test`. `journal.hirsel` and `cuts.hirsel`: journal, checkpoint, damage, activation and install cuts, with mutants M1–M4. `packs.hirsel`: v2.5 pack naming and crash cleanup. `refusal.hirsel`: v2.9 refused cut. `streams.hirsel`: v2.21 streams (laws A–H). `scope.hirsel`: v2.21 key scopes, AE4 (a)–(e). Each `*_laws.hirsel` checks that the rules hold and that each one-rule mutant breaks its named law. |
+| `check_proofs.py` | Runs the retention traces, the baselines, the known holes and the mutants. A check passes only on its expected outcome: "No error has been found", or `Invariant <name> is violated` for the named invariant. |
 
 ## Rules under check
 
@@ -148,7 +147,7 @@ witnesses still hold, but their state counts predate it.
 | `StoreHorizon` mutants and witnesses | 14 of 14 caught, each in under 25 s, and 9 of 9 reached, each in under 3 s |
 | Mutants | 74 of 74 caught (21 `StoreRetention` including the four in-place mutants above, 14 `StoreHorizon`, 8 each `StoreStreamPark` and `StoreInPlace`, 5 `StoreBucketFollower`, 4 each `StoreCatchUp`, `StoreDirectPack` and `StoreFollowerCapture`, 2 each `StoreDirectReplay`, `StoreForkJournal` and `StoreJanitor`), each in under 5 s (`StoreHorizon`'s in under 25 s); `idle_predicts_drain` is the broken idle-drain reading (`traces/idle-predicts-drain-f1.txt`) |
 | Reachability witnesses | 69 of 69 reached with `Track = TRUE`, each in under 8 s: 13 on `StoreStreamPark`, 9 on `StoreHorizon`, 11 on `retention_fork`, 4 on `retention_inplace` / `retention_inplace_tend` above, 3 on `retention_build` (a build cut's probe moves U, the graft leaves a pin frame out, a holder-free cut drops an orphan pin), 2 on `retention_tail` (an image-only pack retires under a live capture, and its file goes after expiry), 3 on `tend`, 1 on `retention_fork_crash` and 5 on `fork_journal` (above), and the replay, bucket, follower-capture and direct pack witnesses |
-| Python models (§3.9) | 7 of 7 pass; `model_v221_scope.py` takes about 28 s |
+| §3.9 models (`models/`) | 37 of 37 laws pass, about 25 s |
 | Whole default run | 2,020 s on 2026-11-30 (shared host; the two retention baselines are most of it). Hosted CI splits it into one cell per module |
 
 **The Tiered-idle hole (v2157).** A plain cut writes pack P1 with two frames. Overwrite the second row, then capture Snapshot S.
@@ -203,7 +202,7 @@ STORE-SPEC §12.11.16 says that an idle stop of an attached Place parks it (clos
 
 `StoreHorizon.tla` models STORE-SPEC §12.6 "The reclaim horizon", §12.3 "Retiring a Place with a
 window" and §15.3 "A retired Place as a source". Run it alone:
-`TLC_WORKERS=2 python3 proofs/store/check_proofs.py --module StoreHorizon --skip-python`.
+`TLC_WORKERS=2 python3 proofs/store/check_proofs.py --module StoreHorizon`.
 
 **What it models.** Fleet's clock and its policy revisions; two holders with one claim; a cut that
 may install the next revision, record a scoped time, date the row of the base it supersedes, select
@@ -320,7 +319,7 @@ This is a bounded protocol trace. L62, L66, L68 and L70 specify the correspondin
 - **Holders.** One pin name stands for every pin of a Snapshot (the import pin and `ImportPin` follow the same promotion and probe rules), and one live-head fork of main stands for the fork rows (its child's head is frozen at the fork). `StoreRetention` publishes a fork at the cut that creates it; the journaled interval before that cut is `StoreForkJournal`'s, and the fork trace checks the two together. One Snapshot at a time. Optional holders include the export lease (`WithExport`) and the hot build's owner-3 `build` pin (`WithBuild`, above).
 - **Accounting.** `live` and the deadlists are advisory (D-ZL-1). The model keeps `live` and retires only by a finished probe or a Tiered-idle cut, so the mutant that retires on zero live shows why. Lineage cells are holder cells of main's chain, one per frame (`k` the holder watermark, the pack, the stamp), filed, dropped and relocated as §13.6 says; origin cells, `m` keys and byte counts are abstracted (a frame's stamp stands for its `m`). Fork ghost rows are abstracted: `unfork` removes the row with the child's head. Recount probes, `repair_cuts` and `compact_ratio` arithmetic are abstracted: any listed pack without a cursor may be selected at any cut.
 - **Reachability witnesses.** `ev` records what the last cut did. Baselines keep only the tag `IdleProgress` reads, so it adds no states. `check_proofs.py` reruns with `Track = TRUE` and requires TLC to violate each `No…` witness in the module, so each new behaviour (an idle retirement, of an unselected pack, of a pack with a cursor, of a pack with cells; an idle generation with a holder and cells; a dropped idle step; the drain emptying the queue at a non-idle cut; a skipped drain; `unfork` queueing roots; a filed and a moved cell) occurs.
-- **Cuts are atomic.** A cut is one action in §13.6a's order. A crash inside a cut is the state before the MANIFEST rename (§3.6), which equals no cut. The pre-rename durability steps are `python/model_v2.py`'s and `model_v29_refusal.py`'s job.
+- **Cuts are atomic.** A cut is one action in §13.6a's order. A crash inside a cut is the state before the MANIFEST rename (§3.6), which equals no cut. The pre-rename durability steps are `models/journal.hirsel`'s and `models/refusal.hirsel`'s job.
 - **Catch-up.** One row and one Many index, with priors reduced to "present" and "absent". A demotion and a build chunk are the only steps. Rounds apply everything not yet shipped. The pause, ROUND and PREPARED files, `apply_round`'s kept import and the account checks are abstracted. The child's install is checked as a state predicate whenever it is caught up.
 - **Stream and park.** `StoreStreamPark` reads the register and the head atomically with the decision taken on them, except a batch create, a claim's steps and a wake's steps ("Idle park" above).
 - **Janitor.** One stream and one Place. Elections, TERM, XINDEX and the forced settle are abstracted; a crash forgets the head summary and pins are rebuilt from durable state.
