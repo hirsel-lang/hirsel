@@ -242,6 +242,7 @@ pub fn app_applies_options(commands: List[table.Command], request: parse.Request
     for opt in request.options {
         let flag = view commands[request.command].options[opt.option].names[0]
         if flag == "--workspace"
+            || flag == "--inputs"
             || flag == "--recipe"
             || flag == "--std"
             || flag == "--core"
@@ -909,6 +910,7 @@ pub type Report: key {
 }
 
 pub type PackageBuild {
+    inputs: Option[String],
     target: Option[String],
     runtime: Option[String],
     charge_report: Option[String],
@@ -1001,6 +1003,7 @@ pub fn package_build(
     workspace_options(commands, request)?
     let mut recording: Option[bool] = None
     let mut build = PackageBuild(
+        inputs: None,
         target: None,
         runtime: None,
         charge_report: None,
@@ -1043,7 +1046,11 @@ pub fn package_build(
         let Some(value) = opt.value else {
             return Error("unsupported build option \(flag)")
         }
-        if flag == "--target" {
+        if flag == "--inputs" {
+            if build.inputs != None { return Error("duplicate --inputs") }
+            if string.is_empty(value) || has_nul(value) { return Error("--inputs requires a manifest file") }
+            build.inputs = Some(clone(value))
+        } else if flag == "--target" {
             if build.target != None { return Error("duplicate --target") }
             build.target = Some(clone(value))
         } else if flag == "--cc" {
@@ -1115,6 +1122,12 @@ pub fn package_build(
     }
     if recording == Some(true) {
         return Error("build.recording=true requires a recording-capable Direct target shell")
+    }
+    if build.inputs != None {
+        if request.positional != None || build.package_store != None || build.libraries != None {
+            return Error("--inputs cannot be combined with a package, --package-store or --libraries")
+        }
+        if build.entry == None { return Error("--inputs requires --entry") }
     }
     if let Some(path) = view build.charge_report {
         if normalize_rel(build.output) == Some(clone(path)) { return Error("report and executable paths coincide") }
@@ -1679,4 +1692,82 @@ pub fn evaluate_compiler_arm_flags(
     }
 
     Some(Proceed(runtime_path: take runtime_path))
+}
+
+pub type CorpusSource {
+    path: String,
+    modules: List[String],
+    signatures: bool,
+    package_path: Option[String],
+}
+
+pub type CorpusPackage {
+    id: String,
+    dependencies: List[(String, String)],
+    sources: List[CorpusSource],
+}
+
+fn corpus_id(item: std.json.Json) -> Result[(String, String), String] {
+    let name = std.json.text_field(item, "name") ?=> |_| "expected package name"
+    let version = std.json.text_field(item, "version") ?=> |_| "expected package version"
+    if string.is_empty(name) || has_nul(name) || list.contains(string.as_bytes(name), b'@')
+        || string.is_empty(version) { return Error("invalid package identity") }
+    for ch in string.as_bytes(version) {
+        if ch < b'0' || ch > b'9' { return Error("expected a major version") }
+    }
+    let id = "\(name)@\(version)"
+    Ok((take name, take id))
+}
+
+pub fn corpus_packages(raw: Bytes) -> Result[List[CorpusPackage], String] {
+    let Some(input) = string.view_utf8(raw) else { return Error("expected a UTF-8 CorpusManifest") }
+    let mut result: List[CorpusPackage] = []
+    let mut seen: Map[String, bool] = map.new()
+    region r {
+        let doc = std.json.parse(r, input) ?=> |_| "invalid CorpusManifest JSON"
+        let Some(core) = std.json.field(doc, "core") else { return Error("missing core identity") }
+        if corpus_id(core)? != ("core", "core@1") { return Error("expected core@1") }
+        let Some(Arr(rows)) = std.json.field(doc, "packages") else { return Error("expected packages") }
+        for row in rows {
+            let Some(pkg) = std.json.field(row, "package") else { return Error("missing package") }
+            let (name, take id) = corpus_id(pkg)?
+            if (name == "core" || name == "std") && id != "\(name)@1" { return Error("unsupported \(id)") }
+            if map.contains(seen, id) { return Error("duplicate package \(id)") }
+            map.insert(mut seen, clone(id), true)
+            let mut deps: List[(String, String)] = []
+            let Some(Arr(edges)) = std.json.field(row, "dependencies") else { return Error("expected dependencies") }
+            for edge in edges {
+                let (take alias, take key) = corpus_id(edge)?
+                for dep in deps {
+                    if dep.0 == alias { return Error("duplicate dependency \(alias)") }
+                }
+                list.push(mut deps, (take alias, take key))
+            }
+            let Some(Arr(files)) = std.json.field(row, "sources") else { return Error("expected sources") }
+            let mut sources: List[CorpusSource] = []
+            for file in files {
+                let path = std.json.text_field(file, "file") ?=> |_| "expected source file"
+                let package_path = std.json.opt_text_field(file, "package_path") ?=> |_| "invalid package_path"
+                let signatures = std.json.bool_field(file, "signatures") ?=> |_| "expected signatures flag"
+                if signatures && name != "core" && name != "std" { return Error("untrusted signature source") }
+                let Some(Arr(parts)) = std.json.field(file, "modules") else { return Error("expected modules") }
+                let mut modules: List[String] = []
+                for part in parts {
+                    let Some(word) = std.json.as_text(part) else { return Error("expected module component") }
+                    if string.is_empty(word) || list.contains(string.as_bytes(word), b'/') { return Error("invalid module") }
+                    list.push(mut modules, clone(word))
+                }
+                if list.is_empty(modules) || string.is_empty(path) || has_nul(path) { return Error("invalid source") }
+                list.push(mut sources, CorpusSource(path: take path, modules: take modules, signatures: signatures,
+                    package_path: take package_path))
+            }
+            list.push(mut result, CorpusPackage(id: take id, dependencies: take deps, sources: take sources))
+        }
+    }
+    for row in result {
+        for dep in row.dependencies {
+            if !map.contains(seen, dep.1) { return Error("missing dependency \(dep.1)") }
+        }
+    }
+    Ok(take result)
 }
