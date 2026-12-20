@@ -24,6 +24,8 @@ typedef Triple (*Crowded)(Receiver *, Context *, Reply,
 typedef Pair (*Words)(word, word, word, word, word, word, word, word, word, word);
 typedef Four (*Reals)(double, double, double, double, double, double, double, double, double, double);
 typedef Four (*Spill)(double, double, double, double, double, double, double, Singles, double, word);
+typedef Pair (*Straddled)(word, word, word, word, word, Pair, word, uint32_t, uint16_t, uint8_t);
+typedef Triple (*Exhausted)(word, word, word, word, word, word, word, Pair, word, Triple);
 
 extern Pair hirsel_core_reply(Receiver *, Context *, word);
 extern Triple hirsel_core_crowded(Receiver *, Context *, Crowded,
@@ -37,6 +39,9 @@ extern Four hirsel_core_quads(Four (*)(Four, double, Four, double), Four, double
 extern Singles hirsel_core_singles(Singles (*)(Singles), Singles);
 extern Four hirsel_core_spill(Spill, double, double, double, double, double, double, double,
                               Singles, double, word);
+extern Pair hirsel_core_straddle(Straddled, word, word, word, word, Pair, word,
+                                 uint32_t, uint16_t, uint8_t);
+extern Triple hirsel_core_exhaust(Exhausted, word, word, word, word, word, word, Pair, word, Triple);
 
 #define BEFORE UINT64_C(0xabcdef0123456789)
 #define AFTER UINT64_C(0x1020304050607080)
@@ -100,6 +105,26 @@ static Four spill(double a, double b, double c, double d, double e, double f, do
     return (Four){a, g, p.b, tail};
 }
 
+#define NARROW32 UINT32_C(0xf00dcafe)
+#define NARROW16 UINT16_C(0xbeef)
+#define NARROW8 UINT8_C(0xa5)
+
+static Pair straddled(word tag, word d, word c, word b, word a, Pair p, word tail,
+                      uint32_t x, uint16_t y, uint8_t z) {
+    assert(tag == AFTER && a == 21 && b == 22 && c == 23 && d == 24);
+    assert(p.first == 26 && p.second == 25 && tail == 1027);
+    assert(x == NARROW32 && y == NARROW16 && z == NARROW8);
+    return (Pair){p.first + tail, x ^ y ^ z};
+}
+
+static Triple exhausted(word tag, word f, word e, word d, word c, word b, word a,
+                        Pair p, word tail, Triple t) {
+    assert(tag == BEFORE && a == 31 && b == 32 && c == 33 && d == 34 && e == 35 && f == 36);
+    assert(p.first == 38 && p.second == 37 && tail == 1039);
+    assert(t.first == 42 && t.second == 41 && t.third == 40);
+    return (Triple){t.first + p.first, tail, a + f};
+}
+
 static void matrix(void) {
     GUARDED(Receiver, self);
     GUARDED(Context, ctx);
@@ -138,6 +163,17 @@ static void matrix(void) {
     q.value = hirsel_core_spill(spill, 1, 2, 3, 4, 5, 6, 7, (Singles){1, 2, 3}, 8.5, AFTER);
     CHECK(q);
     assert(q.value.a == 8.5 && q.value.b == 7 && q.value.d == 1 && q.value.e == 2);
+    pair.value = hirsel_core_straddle(straddled, 21, 22, 23, 24, (Pair){25, 26}, 27,
+                                      NARROW32, NARROW16, NARROW8);
+    CHECK(pair);
+    assert(pair.value.first == (NARROW32 ^ NARROW16 ^ NARROW8) && pair.value.second == 1053);
+    GUARDED(Triple, t);
+    t.value = (Triple){40, 41, 42};
+    r.value = hirsel_core_exhaust(exhausted, 31, 32, 33, 34, 35, 36, (Pair){37, 38}, 39, t.value);
+    CHECK(r);
+    CHECK(t);
+    assert(t.value.first == 40 && t.value.second == 41 && t.value.third == 42);
+    assert(r.value.first == 67 && r.value.second == 80 && r.value.third == 1039);
 }
 
 #ifdef ABI_MATRIX_ONLY
