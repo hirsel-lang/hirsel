@@ -58,15 +58,9 @@ extractor and its prelude against Hirsel:
   position with and without the frame for base lengths 112, 120 and 257. The proof
   rejects both omitting the frame length and skipping its first byte. Object
   transport and retries stay outside the proof.
-- **Sequence rewrites.** The independent model in `SequenceProofs.lean` checks a
-  proposed rewrite of one sequence line. The extracted
-  `store@1/transfer/sequence_successor` accepts exactly when this model publishes
-  the proposed successor. The input supplies a matched predecessor
-  with a normalized origin, the first fresh ID, and the target schema count.
-  Every accepted nonempty chain advances the row ID while retaining the original
-  line and its one distinct allocator ID. A refused step prevents publication of
-  the whole chain, including any later suffix. Catalog matching, exclusive
-  ownership across lines, Cell contents and installation are outside this model.
+- **Sequence rewrites.** The compiled `transfer.sequence_successor` is proved
+  against the `CheckedIR.Sequence` model in `proofs/checked-ir` (claim
+  `hirsel.claim.store.sequence_successor.v1`).
 
 ## Same-key evolution
 

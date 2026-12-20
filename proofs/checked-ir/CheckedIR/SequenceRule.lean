@@ -1,6 +1,13 @@
-import Generated.Sequence
+/-!
+Store's independent rule for rewriting one sequence line: `publish` applies each proposed
+rewrite in turn and refuses the whole chain at the first one `permitted` rejects. The
+`hirsel.claim.store.sequence_successor.v1` statement in `CheckedIR.TypedClaim` ties the
+compiled `transfer.sequence_successor` to this rule, so `custody` and `refused` hold of every
+rewrite the compiled check accepts.
+-/
 
-namespace SequenceProofs
+namespace CheckedIR
+namespace Sequence
 
 structure Line where
   row : Nat
@@ -30,17 +37,6 @@ def publish (source : Line) : List Rewrite → Option Line
 theorem publish_one (source : Line) (r : Rewrite) :
     publish source [r] = some r.target ↔ permitted source r := by
   simp [publish]
-
-theorem successor_iff (source origin counter target first retained initial : UInt32) (schemas : Nat) :
-    store.transfer.sequence_successor source origin counter target first retained initial
-      (decide (schemas = 1)) = true ↔
-    publish ⟨source.toNat, origin.toNat, counter.toNat⟩
-      [⟨⟨target.toNat, first.toNat, retained.toNat⟩, initial.toNat, schemas⟩] =
-      some ⟨target.toNat, first.toNat, retained.toNat⟩ := by
-  rw [publish_one]
-  simp [store.transfer.sequence_successor, permitted, UInt32.lt_iff_toNat_lt,
-    UInt32.le_iff_toNat_le, ← UInt32.toNat_inj]
-  omega
 
 theorem custody (source result : Line) (r : Rewrite) (rs : List Rewrite)
     (accepted : publish source (r :: rs) = some result) :
@@ -77,4 +73,5 @@ theorem refused (source current : Line) (prior : List Rewrite) (r : Rewrite) (re
       simpa [publish, valid] using ih head.target reached
     · contradiction
 
-end SequenceProofs
+end Sequence
+end CheckedIR

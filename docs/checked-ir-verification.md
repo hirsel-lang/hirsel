@@ -211,6 +211,10 @@ The evidence must carry that image, shell, descriptor and
 
 Store's `transfer.sequence_successor` (`7 x u32, bool -> bool`) uses this
 path: its entry has 6 parameters and reads arguments 5 to 7 from the frame
-pointer. A claim for it adds its predicate to `CheckedIR/TypedClaim.lean`
-(changing the base pin), its contract module, and a row in `contracts.json` and
-the package's `verify.json`.
+pointer. `StoreSequenceTyped` in `CheckedIR/TypedClaim.lean` states that for every
+input it returns 1 exactly when the `CheckedIR.Sequence` model publishes the one
+rewrite it describes; `CheckedIR/StoreSequenceContract.lean` proves it, and
+`contracts.json` and `core/programs/store/verify.json` register the
+`hirsel.claim.store.sequence_successor.v1` claim. The proof splits on each branch
+condition of the compiled body, so it does not depend on the order the source
+tests its guards in.

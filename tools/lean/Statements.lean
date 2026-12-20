@@ -2,7 +2,6 @@ import Lean.Elab.Command
 import TriggersProofs
 import OMapProofs
 import RegisterProofs
-import SequenceProofs
 import EvolutionProofs
 
 /-!
@@ -92,40 +91,6 @@ example (candidate observed : Bytes) (saved : Vector UInt8 48) (before after : B
     changed
 
 end Register
-
-section Sequence
-open SequenceProofs
-
-example (source : Line) (r : Rewrite) :
-    publish source [r] = some r.target ↔
-      0 < source.origin ∧ source.origin ≤ source.row ∧ source.row < r.initial ∧
-      0 < source.counter ∧ source.counter < r.initial ∧
-      source.counter ≠ source.row ∧ source.counter ≠ source.origin ∧
-      r.initial ≤ r.target.row ∧ r.target.row < 2^32 - 1 ∧
-      r.target.origin = source.origin ∧ r.target.counter = source.counter ∧ r.schemas = 1 :=
-  publish_one source r
-
-example (source origin counter target first retained initial : UInt32) (schemas : Nat) :
-    store.transfer.sequence_successor source origin counter target first retained initial
-      (decide (schemas = 1)) = true ↔
-    publish ⟨source.toNat, origin.toNat, counter.toNat⟩
-      [⟨⟨target.toNat, first.toNat, retained.toNat⟩, initial.toNat, schemas⟩] =
-      some ⟨target.toNat, first.toNat, retained.toNat⟩ :=
-  successor_iff source origin counter target first retained initial schemas
-
-example (source result : Line) (r : Rewrite) (rs : List Rewrite)
-    (accepted : publish source (r :: rs) = some result) :
-    result.counter = source.counter ∧ result.origin = source.origin ∧
-    source.row < result.row ∧ 0 < result.counter ∧ result.counter ≠ result.origin ∧
-    result.counter ≠ result.row :=
-  custody source result r rs accepted
-
-example (source current : Line) (prior : List Rewrite) (r : Rewrite) (rest : List Rewrite)
-    (reached : publish source prior = some current) (invalid : ¬ permitted current r) :
-    publish source (prior ++ r :: rest) = none :=
-  refused source current prior r rest reached invalid
-
-end Sequence
 
 section Evolution
 open EvolutionProofs

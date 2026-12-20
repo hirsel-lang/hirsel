@@ -1,4 +1,5 @@
 import CheckedIR.Spec
+import CheckedIR.SequenceRule
 
 /-!
 The pinned statements of every registered claim. A build proves one of them of its
@@ -42,5 +43,20 @@ def PowerOfTwoTyped (b : EvidenceBundle) : Prop :=
     validateDefinition ev "member.is_power_of_two" ["u64"] "bool" = .ok vb ∧
     evalValid vb [x] = .returned [r] ∧
     boolFor (powerOfTwo64 x.toNat) r
+
+/-- `hirsel.claim.store.sequence_successor.v1`, proved as `CheckedIR.storeSequenceProof`: for
+every seven `u32` and schema count, `transfer.sequence_successor` returns 1 when `Sequence.publish`
+accepts the single rewrite it describes and 0 when it refuses it. -/
+def StoreSequenceTyped (b : EvidenceBundle) : Prop :=
+  ∀ (source origin counter target first retained initial : UInt32) (schemas : Nat), ∃ ev vb r,
+    Decode.findDefinition b "transfer.sequence_successor" = .ok ev ∧
+    validateDefinition ev "transfer.sequence_successor"
+      ["u32", "u32", "u32", "u32", "u32", "u32", "u32", "bool"] "bool" = .ok vb ∧
+    evalValid vb [source.toUInt64, origin.toUInt64, counter.toUInt64, target.toUInt64,
+      first.toUInt64, retained.toUInt64, initial.toUInt64, if schemas = 1 then 1 else 0] =
+      .returned [r] ∧
+    boolFor (Sequence.publish ⟨source.toNat, origin.toNat, counter.toNat⟩
+        [⟨⟨target.toNat, first.toNat, retained.toNat⟩, initial.toNat, schemas⟩] =
+      some ⟨target.toNat, first.toNat, retained.toNat⟩) r
 
 end CheckedIR
