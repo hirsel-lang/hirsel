@@ -79,3 +79,12 @@ size overflow, and exact output at one instruction per byte.
 ```sh
 HIRSEL_MAX_JOBS=2 hirsel test proofs/git/replay --all -j 2 --test-timeout 300 --grant Tasks --filter local/git_replay@0/publication/
 ```
+
+The subtree law runs in the workspace package on temporary directories.
+It records directory and file entries before a batch of edits, then compares
+their modes and IDs in the overlay and after reopening each persisted tree.
+The watched and pruned sibling names share a non-UTF-8 byte prefix.
+
+```sh
+HIRSEL_MAX_JOBS=2 hirsel test compiler/hirsel-git-workspace --all -j 2 --test-timeout 300 --grant Fs --exact hirsel.ai/git_workspace@1/workspace/untouched_subtree_ids
+```
