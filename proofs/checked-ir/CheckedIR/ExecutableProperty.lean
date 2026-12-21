@@ -815,6 +815,89 @@ theorem treeSatisfiesRule_sound_bool {tS tR : Sym.Tree} {args : List UInt64}
     | inr h1 => exact Or.inr (UInt64.toNat_inj.mp h1)
   exact ⟨res, hs, hbool, hr⟩
 
+def isReturnedWord (v : UInt64) : Outcome → Bool
+  | .returned [b] => b == v
+  | _ => false
+
+theorem isReturnedWord_sound {v : UInt64} {o : Outcome} (h : isReturnedWord v o = true) :
+    o = .returned [v] := by
+  cases o with
+  | returned xs =>
+    cases xs with
+    | nil => cases h
+    | cons b tl =>
+      cases tl with
+      | nil =>
+        simp only [isReturnedWord, beq_iff_eq] at h
+        subst h; rfl
+      | cons _ _ => cases h
+  | failed _ => cases h
+  | outOfFuel => cases h
+  | unreachable => cases h
+  | unsupported => cases h
+
+/-- Decidable check that subject tree `tS` and reference tree `tR` both return the same single
+word at `args`, and that it lies in `resBound` (`0` = unbounded `u64`). -/
+def treeAgrees (tS tR : Sym.Tree) (resBound : Nat) (args : List UInt64) : Bool :=
+  match tS.denote args with
+  | .returned [res] =>
+    let okRes := if resBound == 0 then true else decide (res.toNat < resBound)
+    okRes && isReturnedWord res (tR.denote args)
+  | _ => false
+
+theorem treeAgrees_sound {tS tR : Sym.Tree} {bound : Nat} {args : List UInt64}
+    (h : treeAgrees tS tR bound args = true) :
+    ∃ res : UInt64,
+      tS.denote args = .returned [res] ∧
+      (bound ≠ 0 → res.toNat < bound) ∧
+      tR.denote args = .returned [res] := by
+  unfold treeAgrees at h
+  cases hs : tS.denote args with
+  | returned xs =>
+    rw [hs] at h
+    cases xs with
+    | nil => cases h
+    | cons res tl =>
+      cases tl with
+      | nil =>
+        refine ⟨res, rfl, ?_, ?_⟩
+        · intro hb
+          have hbeq : (bound == 0) = false := beq_false_of_ne hb
+          simp only [hbeq, Bool.false_eq_true, ↓reduceIte, Bool.and_eq_true,
+            decide_eq_true_eq] at h
+          exact h.1
+        · simp only [Bool.and_eq_true] at h
+          exact isReturnedWord_sound h.2
+      | cons _ _ => cases h
+  | failed _ => rw [hs] at h; cases h
+  | outOfFuel => rw [hs] at h; cases h
+  | unreachable => rw [hs] at h; cases h
+  | unsupported => rw [hs] at h; cases h
+
+theorem treeAgrees_sound_u64 {tS tR : Sym.Tree} {args : List UInt64}
+    (h : treeAgrees tS tR 0 args = true) :
+    ∃ res : UInt64, tS.denote args = .returned [res] ∧ tR.denote args = .returned [res] := by
+  obtain ⟨res, hs, _, hr⟩ := treeAgrees_sound h
+  exact ⟨res, hs, hr⟩
+
+theorem treeAgrees_sound_bound {tS tR : Sym.Tree} {bound : Nat} {args : List UInt64}
+    (hbne : bound ≠ 0) (h : treeAgrees tS tR bound args = true) :
+    ∃ res : UInt64,
+      tS.denote args = .returned [res] ∧ res.toNat < bound ∧ tR.denote args = .returned [res] := by
+  obtain ⟨res, hs, hb, hr⟩ := treeAgrees_sound h
+  exact ⟨res, hs, hb hbne, hr⟩
+
+theorem treeAgrees_sound_bool {tS tR : Sym.Tree} {args : List UInt64}
+    (h : treeAgrees tS tR 2 args = true) :
+    ∃ res : UInt64,
+      tS.denote args = .returned [res] ∧ (res = 0 ∨ res = 1) ∧ tR.denote args = .returned [res] := by
+  obtain ⟨res, hs, hlt, hr⟩ := treeAgrees_sound_bound (by decide) h
+  have hcases : res.toNat = 0 ∨ res.toNat = 1 := by omega
+  refine ⟨res, hs, ?_, hr⟩
+  cases hcases with
+  | inl h0 => exact Or.inl (UInt64.toNat_inj.mp h0)
+  | inr h1 => exact Or.inr (UInt64.toNat_inj.mp h1)
+
 /-- Exhaustive kernel-checked enumerator over `[0 .. bound)` for 1-parameter finite domains (`u8`/`bool`). -/
 def allRange (bound : Nat) (p : UInt64 → Bool) : Bool :=
   (List.range bound).all fun i => p (UInt64.ofNat i)
@@ -939,6 +1022,60 @@ elab "prop_finite_total_2 " hR:ident b0:num b1:num x0:ident r0:ident : tactic =>
       have hr0Bound : ($r0 : UInt64).toNat < $b1 := by
         first | assumption | (apply ExecutableProperty.bool_toNat_lt_two; assumption)
       exact ExecutableProperty.treeReturnsBool_sound (ExecutableProperty.allRange2_sound hFinR hx0Bound hr0Bound))))
+
+/-- Closes `∃ res, tS = .returned [res] ∧ [dom(res) ∧] evalValid vbR args = .returned [res]`
+from a kernel-decided agreement fact `hAgree : treeAgrees tS tR resBound args = true`. -/
+private def closeFromAgreement (hR : Ident) (args : Array Term) (rb : Nat) : TacticM Unit := do
+  if rb == 0 then
+    evalTactic (← `(tactic| (
+      obtain ⟨res, hResS, hResR⟩ := ExecutableProperty.treeAgrees_sound_u64 hAgree
+      refine ⟨res, hResS, ?_⟩
+      rw [$hR:ident [$args,*] rfl]
+      exact hResR)))
+  else if rb == 2 then
+    evalTactic (← `(tactic| (
+      obtain ⟨res, hResS, hResDom, hResR⟩ := ExecutableProperty.treeAgrees_sound_bool hAgree
+      refine ⟨res, hResS, hResDom, ?_⟩
+      rw [$hR:ident [$args,*] rfl]
+      exact hResR)))
+  else
+    evalTactic (← `(tactic| (
+      obtain ⟨res, hResS, hResDom, hResR⟩ := ExecutableProperty.treeAgrees_sound_bound (by decide) hAgree
+      refine ⟨res, hResS, hResDom, ?_⟩
+      rw [$hR:ident [$args,*] rfl]
+      exact hResR)))
+
+/-- Stage 3 (finite-domain kernel decision) for a 1-parameter `u8`/`bool` equivalence obligation. -/
+elab "prop_finite_equiv_1 " hS:ident hR:ident b0:num resBound:num x0:ident : tactic =>
+  withMainContext do
+    let stS ← Term.exprToSyntax (← extractNormalizedTree hS)
+    let stR ← Term.exprToSyntax (← extractNormalizedTree hR)
+    evalTactic (← `(tactic| (
+      have hFin : ExecutableProperty.allRange $b0
+          (fun a0 => ExecutableProperty.treeAgrees $stS $stR $resBound [a0]) = true := by
+        decide +kernel
+      have hx0Bound : ($x0 : UInt64).toNat < $b0 := by
+        first | assumption | (apply ExecutableProperty.bool_toNat_lt_two; assumption)
+      have hAgree := ExecutableProperty.allRange_sound hFin hx0Bound)))
+    closeFromAgreement hR #[⟨x0.raw⟩] resBound.getNat
+
+/-- Stage 3 (finite-domain kernel decision) for a 2-parameter `u8`/`bool` equivalence obligation
+(`b0 * b1 ≤ 512`). -/
+elab "prop_finite_equiv_2 " hS:ident hR:ident b0:num b1:num resBound:num x0:ident x1:ident :
+    tactic =>
+  withMainContext do
+    let stS ← Term.exprToSyntax (← extractNormalizedTree hS)
+    let stR ← Term.exprToSyntax (← extractNormalizedTree hR)
+    evalTactic (← `(tactic| (
+      have hFin : ExecutableProperty.allRange2 $b0 $b1
+          (fun a0 a1 => ExecutableProperty.treeAgrees $stS $stR $resBound [a0, a1]) = true := by
+        decide +kernel
+      have hx0Bound : ($x0 : UInt64).toNat < $b0 := by
+        first | assumption | (apply ExecutableProperty.bool_toNat_lt_two; assumption)
+      have hx1Bound : ($x1 : UInt64).toNat < $b1 := by
+        first | assumption | (apply ExecutableProperty.bool_toNat_lt_two; assumption)
+      have hAgree := ExecutableProperty.allRange2_sound hFin hx0Bound hx1Bound)))
+    closeFromAgreement hR #[⟨x0.raw⟩, ⟨x1.raw⟩] resBound.getNat
 
 /-! ## Generic checked witness finder -/
 
