@@ -193,7 +193,7 @@ fn flags_dead(ops: List[machine.Op], after: u64) -> bool {
         match ops[k] {
             machine.Select(..) | machine.Branch(..) => return false,
             machine.Cmp(..) | machine.CmpKey(..) | machine.Test(..)
-                | machine.Arith(..) | machine.Wide(..) | machine.Shift(..)
+                | machine.Arith(..) | machine.Wide(..) | machine.Shift(..) | machine.Float(..)
                 | machine.Charge | machine.StepOut(..) | machine.Call(..) | machine.Invoke | machine.Site(..)
                 | machine.TaskSite(..) | machine.KeepStatus
                 | machine.Jump(..) | machine.Ret | machine.Trap => return true,
@@ -220,7 +220,7 @@ fn r10_after(held: Option[u64], o: machine.Op, frame: Option[u64], status: u64) 
                     | machine.Field(..) | machine.Lea(..) | machine.Cmp(..) | machine.CmpKey(..)
                     | machine.Test(..) | machine.Charge | machine.Branch(..) | machine.Wide(..) => true,
                 machine.Move(dst: machine.Reg(d), ..) | machine.Imm(dst: d, ..)
-                    | machine.Arith(dst: d, ..) | machine.Shift(dst: d, ..)
+                    | machine.Arith(dst: d, ..) | machine.Shift(dst: d, ..) | machine.Float(dst: d, ..)
                     | machine.Select(dst: d, ..) | machine.Load(dst: d)
                     | machine.LoadNarrow(dst: d, ..) => d != r10,
                 machine.Move(dst: machine.Slot(off), ..) => off != h,
@@ -275,6 +275,7 @@ fn op_max_bytes(o: machine.Op) -> u64 {
         machine.SymbolAddress(_) => 7,
         machine.StepOut(..) => 88,
         machine.Wide(..) | machine.Jump(..) => 5,
+        machine.Float(..) => 40,
         machine.Shift(..) | machine.Cmp(..) | machine.Test(..) => 3,
         machine.Branch(..) => 6,
         machine.TaskEntry(..) => 256,
@@ -342,6 +343,166 @@ fn callback_bytes(mut a: Asm, code: Bytes) -> Result[(), EncodeFault] {
     }
     for b in code { byte(mut a, b)? }
     Ok(())
+}
+
+// movd or movq between general register `r` and xmm `x`: 0x6E into xmm, 0x7E out.
+fn xmm_move(mut a: Asm, opcode: u8, wide: bool, x: u8, r: u8) -> Result[(), EncodeFault] {
+    start(mut a)
+    byte(mut a, 0x66)?
+    if wide || r >= 8 { byte(mut a, rex(wide, 0, r))? }
+    byte(mut a, 0x0F)?
+    byte(mut a, opcode)?
+    byte(mut a, modrm(3, x, r))
+}
+
+// A scalar SSE operation from xmm `y` into xmm `x`, prefixed for double or single.
+fn scalar(mut a: Asm, double: bool, opcode: u8, x: u8, y: u8) -> Result[(), EncodeFault] {
+    start(mut a)
+    byte(mut a, if double { 0xF2 } else { 0xF3 })?
+    byte(mut a, 0x0F)?
+    byte(mut a, opcode)?
+    byte(mut a, modrm(3, x, y))
+}
+
+fn convert(mut a: Asm, wide: bool, r: u8) -> Result[(), EncodeFault] {
+    start(mut a)
+    byte(mut a, if wide { 0xF2 } else { 0xF3 })?
+    byte(mut a, rex(true, 0, r))?
+    byte(mut a, 0x0F)?
+    byte(mut a, 0x2A)?
+    byte(mut a, modrm(3, 0, r))
+}
+
+// Flags from comparing xmm `x` with xmm `y`, unordered setting ZF, PF and CF.
+fn ucomis(mut a: Asm, wide: bool, x: u8, y: u8) -> Result[(), EncodeFault] {
+    start(mut a)
+    if wide { byte(mut a, 0x66)? }
+    byte(mut a, 0x0F)?
+    byte(mut a, 0x2E)?
+    byte(mut a, modrm(3, x, y))
+}
+
+// A forward short jump whose displacement `land` fills in.
+fn skip(mut a: Asm, opcode: u8) -> Result[u64, EncodeFault] {
+    start(mut a)
+    byte(mut a, opcode)?
+    byte(mut a, 0)?
+    Ok(list.len(a.bytes) - 1)
+}
+
+fn land(mut a: Asm, field: u64) {
+    a.bytes[field] = ir.narrow(list.len(a.bytes) - field - 1)
+}
+
+fn mov_imm(mut a: Asm, wide: bool, d: u8, bits: u64) -> Result[(), EncodeFault] {
+    start(mut a)
+    if wide || d >= 8 { byte(mut a, rex(wide, 0, d))? }
+    byte(mut a, 0xB8 + (d & 7))?
+    if wide { le64(mut a, bits) } else { le32(mut a, int.truncate(bits)) }
+}
+
+// The float runtime operation of the same name, through xmm0 and xmm1: both operands
+// enter the xmm registers before `d` changes, and a NaN result leaves as the quiet
+// NaN with clear sign and payload.
+fn float_insns(
+    mut a: Asm,
+    op: machine.FloatOp,
+    wide: bool,
+    d: u8,
+    l: u8,
+    r: u8,
+) -> Result[(), EncodeFault] {
+    if op == machine.FFromI64 {
+        convert(mut a, wide, l)?
+        return xmm_move(mut a, 0x7E, wide, 0, d)
+    }
+    if op == machine.FFromU64 {
+        reg_op(mut a, 0x85, l, l)?
+        let big = skip(mut a, 0x78)?
+        convert(mut a, wide, l)?
+        let done = skip(mut a, 0xEB)?
+        land(mut a, big)
+        if d != l { reg_op(mut a, 0x89, l, d)? }
+        start(mut a)
+        byte(mut a, rex(true, 0, d))?
+        byte(mut a, 0xD1)?
+        byte(mut a, modrm(3, 5, d))?
+        let even = skip(mut a, 0x73)?
+        start(mut a)
+        byte(mut a, rex(true, 0, d))?
+        byte(mut a, 0x83)?
+        byte(mut a, modrm(3, 1, d))?
+        byte(mut a, 1)?
+        land(mut a, even)
+        convert(mut a, wide, d)?
+        scalar(mut a, wide, 0x58, 0, 0)?
+        land(mut a, done)
+        return xmm_move(mut a, 0x7E, wide, 0, d)
+    }
+    xmm_move(mut a, 0x6E, wide, 0, l)?
+    let y: u8 = if r == l { 0 } else { 1 }
+    if machine.float_operands(op) == 2 && y == 1 {
+        xmm_move(mut a, 0x6E, wide, 1, r)?
+    }
+    if op == machine.FEq || op == machine.FLt || op == machine.FLe {
+        start(mut a)
+        if d >= 8 { byte(mut a, rex(false, d, d))? }
+        byte(mut a, 0x31)?
+        byte(mut a, modrm(3, d, d))?
+        let mut fields: List[u64] = ir.empty_list()
+        if op == machine.FEq {
+            ucomis(mut a, wide, 0, y)?
+            ir.push(mut fields, skip(mut a, 0x7A)?)
+            ir.push(mut fields, skip(mut a, 0x75)?)
+        } else {
+            ucomis(mut a, wide, y, 0)?
+            ir.push(mut fields, skip(mut a, if op == machine.FLt { 0x76 } else { 0x72 })?)
+        }
+        mov_imm(mut a, false, d, 1)?
+        for f in fields { land(mut a, f) }
+        return Ok(())
+    }
+    let mut out = wide
+    match op {
+        machine.FAdd => scalar(mut a, wide, 0x58, 0, y)?,
+        machine.FSub => scalar(mut a, wide, 0x5C, 0, y)?,
+        machine.FMul => scalar(mut a, wide, 0x59, 0, y)?,
+        machine.FDiv => scalar(mut a, wide, 0x5E, 0, y)?,
+        machine.FSqrt => scalar(mut a, wide, 0x51, 0, 0)?,
+        machine.FWiden => {
+            scalar(mut a, false, 0x5A, 0, 0)?
+            out = true
+        }
+        machine.FNarrow => {
+            scalar(mut a, true, 0x5A, 0, 0)?
+            out = false
+        }
+        _ => {}
+    }
+    xmm_move(mut a, 0x7E, out, 0, d)?
+    ucomis(mut a, out, 0, 0)?
+    let ordered = skip(mut a, 0x7B)?
+    mov_imm(mut a, out, d, if out { 0x7ff8000000000000 } else { 0x7fc00000 })?
+    land(mut a, ordered)
+    Ok(())
+}
+
+// The bytes of one float operation and its instruction starts.
+pkg fn float_code(op: machine.FloatOp, wide: bool, d: u8, l: u8, r: u8) -> (Bytes, List[u64]) {
+    let mut a = Asm(
+        bytes: ir.empty_list(),
+        insns: ir.empty_list(),
+        fixups: ir.empty_list(),
+        data: ir.empty_list(),
+        sites: map.new(),
+        records: ir.empty_list(),
+        refs: ir.empty_list(),
+        calls: ir.empty_list(),
+        returns: ir.empty_list(),
+        fails: ir.empty_list(),
+    )
+    let _ = float_insns(mut a, op, wide, d, l, r)
+    (clone(a.bytes), clone(a.insns))
 }
 
 fn sub_rsp(mut a: Asm, amount: u32) -> Result[(), EncodeFault] {
@@ -602,6 +763,7 @@ fn op(mut a: Asm, p: machine.Plan, at: At, o: machine.Op) -> Result[(), EncodeFa
             }
             byte(mut a, modrm(3, ext, d))?
         }
+        machine.Float(op: fo, wide: w, dst: d, left: l, right: r) => float_insns(mut a, fo, w, d, l, r)?,
         machine.Field(..) => return Error(Shape(block: at.block, op: at.op)),
         machine.Cmp(left: l, right: r) => reg_op(mut a, 0x39, r, l)?,
         machine.CmpKey(key: key) => {
@@ -973,6 +1135,7 @@ fn reg_effect(p: machine.Plan, ops: List[machine.Op], j: u64) -> (u64, u64) {
         machine.Arith(dst: d, src: s, ..) => (reg_bit(d) | reg_bit(s), reg_bit(d)),
         machine.Wide(..) => (rax | rdx | r10, rax | rdx),
         machine.Shift(dst: d, ..) => (reg_bit(d) | reg_bit(machine.RCX), reg_bit(d)),
+        machine.Float(dst: d, left: l, right: r, ..) => (reg_bit(l) | reg_bit(r), reg_bit(d)),
         machine.Cmp(left: l, right: r) => (reg_bit(l) | reg_bit(r), 0),
         machine.CmpKey(..) => (rax, 0),
         machine.Test(r) => (reg_bit(r), 0),

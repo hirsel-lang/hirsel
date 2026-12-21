@@ -1,0 +1,498 @@
+// Direct x86-64 performs float runtime operations inline with SSE2. Each encoded operation
+// runs here on a model of the instructions it uses, written from the Intel manual: a NaN
+// operand propagates quieted, the first source winning, and an invalid operation gives
+// the negative default NaN, so only the encoder's own canonicalisation can match the
+// runtime helpers, whose results the host computes.
+
+type XfCpu {
+    regs: List[u64],
+    xmm: List[u64],
+    zf: bool,
+    pf: bool,
+    cf: bool,
+    sf: bool
+}
+
+fn xf_indefinite(d: bool) -> u64 {
+    if d {
+        0xFFF8000000000000
+    } else {
+        0xFFC00000
+    }
+}
+
+fn xf_low(d: bool, v: u64) -> u64 {
+    if d {
+        v
+    } else {
+        v & LOW32
+    }
+}
+
+// The low lane after a scalar write: a single keeps bits 32..63 of the lane.
+fn xf_lane(d: bool, old: u64, v: u64) -> u64 {
+    if d {
+        v
+    } else {
+        (old & 0xFFFFFFFF00000000) | (v & LOW32)
+    }
+}
+
+// addsd/ss, subsd/ss, mulsd/ss, divsd/ss and sqrtsd/ss on lanes `a` and `b`.
+fn xf_arith(d: bool, opcode: u64, a: u64, b: u64) -> u64 {
+    if opcode != 0x51 && fp_nan(d, a) {
+        return a | fp_quiet_bit(d)
+    }
+    if fp_nan(d, b) {
+        return b | fp_quiet_bit(d)
+    }
+    let r = if d {
+        let x = float.from_bits64(a)
+        let y = float.from_bits64(b)
+        let v = if opcode == 0x58 {
+            x + y
+        } else if opcode == 0x5C {
+            x - y
+        } else if opcode == 0x59 {
+            x * y
+        } else if opcode == 0x5E {
+            x / y
+        } else {
+            float.sqrt(y)
+        }
+        float.to_bits64(v)
+    } else {
+        let x = fp_f32(a)
+        let y = fp_f32(b)
+        let v = if opcode == 0x58 {
+            x + y
+        } else if opcode == 0x5C {
+            x - y
+        } else if opcode == 0x59 {
+            x * y
+        } else if opcode == 0x5E {
+            x / y
+        } else {
+            float.sqrt(y)
+        }
+        fp_bits32(v)
+    }
+    if fp_nan(d, r) {
+        xf_indefinite(d)
+    } else {
+        r
+    }
+}
+
+fn xf_parity(v: u64) -> bool {
+    let mut ones = 0u64
+    for i in 0u64 .. 8 {
+        ones += (v >> ir.narrow(i)) & 1
+    }
+    ones % 2 == 0
+}
+
+fn xf_flags(mut c: XfCpu, wide: bool, v: u64) {
+    let top = if wide {
+        v >> 63
+    } else {
+        (v >> 31) & 1
+    }
+    c.zf = xf_low(wide, v) == 0
+    c.sf = top == 1
+    c.pf = xf_parity(v & 0xFF)
+    c.cf = false
+}
+
+fn xf_byte(code: Bytes, at: u64) -> u64 {
+    if at >= list.len(code) {
+        fail("ran past the operation at \(at)")
+    }
+    int.widen(code[at])
+}
+
+fn xf_le(code: Bytes, at: u64, n: u64) -> u64 {
+    let mut v = 0u64
+    for i in 0u64 .. n {
+        v |= xf_byte(code, at + i) << ir.narrow(8 * i)
+    }
+    v
+}
+
+fn xf_run(code: Bytes, regs: List[u64]) -> XfCpu {
+    let mut c = XfCpu(
+        regs: clone(regs),
+        xmm: [0x5A5A5A5A5A5A5A5Au64, 0xA5A5A5A5A5A5A5A5],
+        zf: false,
+        pf: false,
+        cf: false,
+        sf: false,
+    )
+    let mut pc = 0u64
+    let mut steps = 0u64
+    while pc < list.len(code) {
+        steps += 1
+        if steps > 64 {
+            fail("the operation does not terminate")
+        }
+        let mut legacy = 0u64
+        let mut b = xf_byte(code, pc)
+        if b == 0x66 || b == 0xF2 || b == 0xF3 {
+            legacy = b
+            pc += 1
+            b = xf_byte(code, pc)
+        }
+        let mut w = false
+        let mut rx = 0u64
+        let mut bx = 0u64
+        if b >= 0x40 && b <= 0x4F {
+            w = b & 8 != 0
+            rx = (b >> 2) & 1
+            bx = b & 1
+            pc += 1
+            b = xf_byte(code, pc)
+        }
+        if b == 0x0F {
+            let op = xf_byte(code, pc + 1)
+            let m = xf_byte(code, pc + 2)
+            if m >> 6 != 3 {
+                fail("memory operand at \(pc)")
+            }
+            let reg = ((m >> 3) & 7) | (rx << 3)
+            let rm = (m & 7) | (bx << 3)
+            pc += 3
+            if op == 0x6E && legacy == 0x66 {
+                c.xmm[reg] = xf_low(w, c.regs[rm])
+            } else if op == 0x7E && legacy == 0x66 {
+                c.regs[rm] = xf_low(w, c.xmm[reg])
+            } else if op == 0x2E && (legacy == 0x66 || legacy == 0) {
+                let d = legacy == 0x66
+                let x = xf_low(d, c.xmm[reg])
+                let y = xf_low(d, c.xmm[rm])
+                let unordered = fp_nan(d, x) || fp_nan(d, y)
+                let less = !unordered && float.lt(fp_wide(d, x), fp_wide(d, y))
+                let equal = !unordered && float.eq(fp_wide(d, x), fp_wide(d, y))
+                c.zf = unordered || equal
+                c.pf = unordered
+                c.cf = unordered || less
+                c.sf = false
+            } else if legacy == 0xF2 || legacy == 0xF3 {
+                let d = legacy == 0xF2
+                let old = c.xmm[reg]
+                if op == 0x2A && w {
+                    let s = signed_of(c.regs[rm])
+                    let v = if d {
+                        let f: f64 = float.from_int(s)
+                        float.to_bits64(f)
+                    } else {
+                        let f: f32 = float.from_int(s)
+                        fp_bits32(f)
+                    }
+                    c.xmm[reg] = xf_lane(d, old, v)
+                } else if op == 0x5A {
+                    c.xmm[reg] = xf_lane(!d, old, fp_convert(!d, xf_low(d, c.xmm[rm])))
+                } else if op == 0x51 || op == 0x58 || op == 0x59 || op == 0x5C || op == 0x5E {
+                    let v = xf_arith(d, op, xf_low(d, old), xf_low(d, c.xmm[rm]))
+                    c.xmm[reg] = xf_lane(d, old, v)
+                } else {
+                    fail("unmodelled scalar 0F \(op)")
+                }
+            } else {
+                fail("unmodelled 0F \(op)")
+            }
+        } else if b == 0x31 || b == 0x85 || b == 0x89 || b == 0xD1 || b == 0x83 {
+            let m = xf_byte(code, pc + 1)
+            if m >> 6 != 3 {
+                fail("memory operand at \(pc)")
+            }
+            let reg = ((m >> 3) & 7) | (rx << 3)
+            let rm = (m & 7) | (bx << 3)
+            pc += 2
+            if b == 0x31 {
+                let v = xf_low(w, c.regs[rm] ^ c.regs[reg])
+                c.regs[rm] = v
+                xf_flags(mut c, w, v)
+            } else if b == 0x85 {
+                xf_flags(mut c, w, c.regs[rm] & c.regs[reg])
+            } else if b == 0x89 {
+                c.regs[rm] = xf_low(w, c.regs[reg])
+            } else if b == 0xD1 && reg & 7 == 5 && w {
+                let v = c.regs[rm]
+                c.regs[rm] = v >> 1
+                xf_flags(mut c, w, v >> 1)
+                c.cf = v & 1 == 1
+            } else if b == 0x83 && reg & 7 == 1 && w {
+                let imm = xf_byte(code, pc)
+                pc += 1
+                let ext = if imm >= 0x80 {
+                    imm | 0xFFFFFFFFFFFFFF00
+                } else {
+                    imm
+                }
+                let v = c.regs[rm] | ext
+                c.regs[rm] = v
+                xf_flags(mut c, w, v)
+            } else {
+                fail("unmodelled group \(b) /\(reg & 7)")
+            }
+        } else if b >= 0xB8 && b <= 0xBF {
+            let r = (b & 7) | (bx << 3)
+            let n = if w {
+                8u64
+            } else {
+                4
+            }
+            c.regs[r] = xf_le(code, pc + 1, n)
+            pc += 1 + n
+        } else if (b >= 0x70 && b <= 0x7F) || b == 0xEB {
+            let rel = xf_byte(code, pc + 1)
+            pc += 2
+            let taken = if b == 0xEB {
+                true
+            } else {
+                let cc = b & 0xF
+                let t = if cc / 2 == 1 {
+                    c.cf
+                } else if cc / 2 == 2 {
+                    c.zf
+                } else if cc / 2 == 3 {
+                    c.cf || c.zf
+                } else if cc / 2 == 4 {
+                    c.sf
+                } else if cc / 2 == 5 {
+                    c.pf
+                } else {
+                    fail("unmodelled condition \(b)")
+                }
+                t != (cc % 2 == 1)
+            }
+            if taken {
+                pc = if rel < 0x80 {
+                    pc + rel
+                } else {
+                    pc + rel - 0x100
+                }
+            }
+        } else {
+            fail("unmodelled byte \(b) at \(pc)")
+        }
+    }
+    if pc != list.len(code) {
+        fail("jumped past the end to \(pc)")
+    }
+    c
+}
+
+// What the runtime helper of each operation returns.
+fn xf_want(op: machine.FloatOp, wide: bool, a: u64, b: u64) -> u64 {
+    let k = match op {
+        machine.FAdd => 0u64,
+        machine.FSub => 1,
+        machine.FMul => 2,
+        machine.FDiv => 3,
+        machine.FEq => 4,
+        machine.FLt => 5,
+        machine.FLe => 6,
+        _ => 7,
+    }
+    if k < 7 {
+        return if wide {
+            host_binary64(k, a, b)
+        } else {
+            host_binary32(k, a & LOW32, b & LOW32)
+        }
+    }
+    match op {
+        machine.FSqrt => if wide {
+            host_unary64(0, a)
+        } else {
+            host_unary32(0, a & LOW32)
+        },
+        machine.FCanonical => if wide {
+            host_unary64(6, a)
+        } else {
+            host_unary32(6, a & LOW32)
+        },
+        machine.FFromI64 => if wide {
+            let f: f64 = float.from_int(signed_of(a))
+            float.to_bits64(f)
+        } else {
+            let f: f32 = float.from_int(signed_of(a))
+            fp_bits32(f)
+        },
+        machine.FFromU64 => if wide {
+            let f: f64 = float.from_int(a)
+            float.to_bits64(f)
+        } else {
+            let f: f32 = float.from_int(a)
+            fp_bits32(f)
+        },
+        machine.FWiden => host_canonical64(float.widen(host_single(a & LOW32))),
+        _ => host_canonical32(float.narrow(float.from_bits64(a))),
+    }
+}
+
+// The registers an operation may name: the scratch R10 and others on both sides of the
+// REX boundary.
+fn xf_triples() -> List[(u8, u8, u8)] {
+    let names = [machine.RAX, machine.RDX, machine.RDI, machine.R8, machine.R10, machine.R15]
+    let mut out: List[(u8, u8, u8)] = list.new()
+    for d in names {
+        for l in names {
+            for r in names {
+                list.push(mut out, (d, l, r))
+            }
+        }
+    }
+    out
+}
+
+fn xf_check(name: String, op: machine.FloatOp, wide: bool, t: (u8, u8, u8), a: u64, b: u64) {
+    let (d, l, given) = t
+    let r = if machine.float_operands(op) == 1 {
+        l
+    } else {
+        given
+    }
+    let y = if r == l {
+        a
+    } else {
+        b
+    }
+    let (code, starts) = x86_64.float_code(op, wide, d, l, r)
+    let Ok(insns) = direct_check.decode(code) else {
+        fail("the decoder refuses \(name) wide \(wide)")
+    }
+    assert(list.len(insns) == list.len(starts))
+    for k in 0u64 .. list.len(insns) {
+        assert(insns[k].at == starts[k])
+    }
+    let mut regs: List[u64] = list.new()
+    for i in 0u64 .. 16 {
+        list.push(mut regs, 0x3C3C000000000000u64 + i * 0x10001)
+    }
+    regs[int.widen(l)] = a
+    regs[int.widen(r)] = y
+    let c = xf_run(code, regs)
+    let want = xf_want(op, wide, a, y)
+    let got = c.regs[int.widen(d)]
+    if got != want {
+        fail(
+            "\(name) wide \(wide) into \(d) from \(l), \(r) on (\(a), \(y)) gave \(got), not \(want)",
+        )
+    }
+    for i in 0u64 .. 16 {
+        if i != int.widen(d) && c.regs[i] != regs[i] {
+            fail("\(name) wide \(wide) changed register \(i)")
+        }
+    }
+}
+
+// The lane's upper half is not the operand's: a single arrives with junk above it.
+fn xf_inputs(op: machine.FloatOp, wide: bool) -> List[u64] {
+    if op == machine.FFromI64 || op == machine.FFromU64 {
+        // Edges of each signedness, ties a double or a single must break by the bits a
+        // halving shift drops, and values that round.
+        return [
+            0u64,
+            1,
+            ALL,
+            MIN,
+            MAX,
+            minus(3),
+            9007199254740993,
+            16777217,
+            0xFFFFFFFFFFFFF801,
+            0x8000000000000401,
+            0x8000008000000001,
+            0x8000000000000C00,
+            0xFFFFFFFFFFFFFBFF,
+        ]
+    }
+    let source_wide = wide && op != machine.FWiden
+    if source_wide {
+        let mut ds = doubles()
+        list.append(
+            mut ds,
+            [0xFFF0000000000001u64, 0x3FF0000010000000, 0x47EFFFFFF0000000, 0x36A0000000000000],
+        )
+        return ds
+    }
+    let mut out: List[u64] = list.new()
+    for s in singles() {
+        list.push(mut out, s | 0x9E00000000000000)
+    }
+    list.push(mut out, 0xFF800001)
+    out
+}
+
+@test
+fn direct_x86_inline_float_operations_match_the_runtime_helpers_in_every_register() -> Result[
+    (),
+    (),
+] {
+    let ops = [
+        (machine.FAdd, "add"),
+        (machine.FSub, "sub"),
+        (machine.FMul, "mul"),
+        (machine.FDiv, "div"),
+        (machine.FSqrt, "sqrt"),
+        (machine.FEq, "eq"),
+        (machine.FLt, "lt"),
+        (machine.FLe, "le"),
+        (machine.FCanonical, "canonical"),
+        (machine.FFromI64, "from_i64"),
+        (machine.FFromU64, "from_u64"),
+        (machine.FWiden, "widen"),
+        (machine.FNarrow, "narrow"),
+    ]
+    let triples = xf_triples()
+    let mut n = 0u64
+    for (op, name) in ops {
+        for wide in [false, true] {
+            if (op == machine.FWiden && wide) || (op == machine.FNarrow && !wide) {
+                continue
+            }
+            let xs = xf_inputs(op, wide)
+            for a in xs {
+                for b in xs {
+                    xf_check(name, op, wide, triples[n % list.len(triples)], a, b)
+                    n += 1
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+const XF_KERNEL: String =
+    #|fn xf_less(a: f64, b: f64) -> f64 {
+    #|    a - b
+    #|}
+
+// Subtraction is not symmetric, so a plan whose float operation reads its operands in
+// the other order computes the wrong value, and the checker must refuse it.
+@test
+fn direct_x86_plan_check_refuses_float_operands_out_of_order() -> Result[(), ()] {
+    let bodies = cost_bodies(XF_KERNEL)
+    let b = bodies[0]
+    let p = match direct.select(b) {
+        Ok(take p) => p,
+        Error(_) => fail("x86 selection refused the kernel"),
+    }
+    assert(direct_check.plan(b, p) == Ok(()))
+    let mut found = false
+    for i in 0u64 .. list.len(p.blocks) {
+        for j in 0u64 .. list.len(p.blocks[i].ops) {
+            if let machine.Float(op: op, wide: w, dst: d, left: l, right: r) = p.blocks[i].ops[j] {
+                assert(op == machine.FSub && w && l != r)
+                let mut q = clone(p)
+                q.blocks[i].ops[j] = machine.Float(op: op, wide: w, dst: d, left: r, right: l)
+                assert(direct_check.plan(b, q) != Ok(()))
+                found = true
+            }
+        }
+    }
+    assert(found)
+    Ok(())
+}
