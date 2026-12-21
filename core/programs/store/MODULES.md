@@ -1,73 +1,61 @@
-# Hirsel Store Module Architecture (`store@1`, v3.2)
+# Hirsel Store Module Architecture (`store@1`)
 
-The module split is complete. This document records the declaration placement,
-state ownership and dependency order used for that split. The
-[Store spec](STORE-SPEC.md) defines the Store contract. During the split each
-change kept the module graph acyclic and preserved existing public definition
-identities.
+This document states the module rules of the Store (§§1–3.2) and records the
+declaration placement, state ownership and dependency order of the split that
+produced its modules (§§3.3–10). File counts, line numbers and landing steps in
+the record describe the tree at that time. The [Store spec](STORE-SPEC.md)
+defines the Store contract.
 
 ---
 
 ## 1. Summary
 
-`core/programs/store/hirsel.hdata` lists **127** production sources:
-- 125 are in module `"store"`;
-- `store-health-types.hirsel` is in `"status"`;
-- `main.hirsel` is in `"main"`.
+`core/programs/store/hirsel.hdata` assigns each production source to one module. Module `"store"` is the root: it holds the public operations, the opaque handles (`Db`, `Tx`, `Reader`, `ReadOnly`, `SharedCapture`), the coordinators that need a live `Db`, and the public data. The other modules each own one subsystem's state and the operations over it.
 
-Together they hold 3,020 top-level declarations. 573 of these are public: 570 in `"store"` (two of them the aliases `Health` and `StreamLatch`), 2 in `"status"` and 1 in `"main"`. Any subsystem can reach any other subsystem's private fields. `Db` (39 fields) and `DiskState` (34 fields) interleave Directory and Object state. `store.hirsel` (4,806 lines) mixes leaf types, codecs, holders, catalog, Directory I/O, transactions and transfer.
-
-The v3 end state:
-
-- **Public identity is untouched (§2).** Every public declaration in `"store"` and `"status"` stays declared in its module with its current header for the whole cutover. This covers types, functions and constants. Lower modules hold internal representations and never name a root type. Root public functions become adapters over those representations. No aliases are added. v2's Tier C aliases are deleted from the plan.
-- **19 modules, 14 layers, acyclic at declaration level at every landing (§3).** v3's per-file owners were acyclic only by layer name: a body-level scan finds 441 upward or same-layer references, 110 references to root-held privates and 47 to root public functions in the code v3 moved (L1 alone: 100 upward references from 51 declarations). v3.1 replaces them with a computed placement (§3.5). In it, every moved declaration references only its own module, lower layers, `status`, public types (R2) and A-split bodies, and lands no earlier than everything it references. The write-path owners are fixed inputs to that placement. The rules are:
-  - public compound results stay at the root;
-  - functions that need a live `Db` stay at the root (rule R3);
-  - lower modules receive neutral inputs.
-- **`Db`** drops to 13 fields and **`DiskState`** to 8 (§4). `ObjectWriterState` keeps all 22 of its existing fields, including `cache` (§4.5).
+- **One declaration per fact (§2).** Each public type is declared once, at the address consumers use. Lower modules name the root's data directly. There is no internal copy of `Error`, of its payloads or of an identity.
+- **Visibility is enforced (§3.1).** Operations between modules are `pkg`. A consumer reaches a lower module only through its few `pub` declarations.
+- **Dependencies go down (§3.2).** The root's data sits below every module and the root's operations sit above them.
+- **State has one owner (§4).** `Db` and `DiskState` compose the subsystem states. `ObjectWriterState` owns the object writer's fields, including `cache`.
 - **Recovery and capture keep their real branches (§5.3).** Live capture keeps three fence outcomes. Offline backup keeps the `LOCK` it acquired, moved into `PreparedCapture`. Writer recovery keeps its incomplete-segment case.
 - **Claimant (§6).** A `HoldGuard` resource, admitted with its cleanup storage before the Hold PUT, owns the prospective token until the H request is irrevocably handed to the object lane or the hold is abandoned. On cancellation its finalizer issues the Abandon at the stream root. Only a strictly higher register incarnation releases a token without Abandon and enters the no-hold scan. Settle reports are bound to the store id and validated before any change; a negative report never unholds. A settle record is retired whenever its directive can no longer arrive (replacement, closed send, slot reap or reuse), so a later register GET can reissue it.
-- **Claim authorization and empty commits (§8).** Both changes preceded the module split.
 
 ---
 
-## 2. Public Identity Contract (Findings 1 and 3)
+## 2. Public Declarations and Root Data
 
-### 2.1 Why nothing public may move
+### 2.1 Definition identity
 
-Under `PROG-9` (`docs/spec/programs.md:252-299`), `code.identity(code.describe(f))` is `0x03` followed by `D A S`. Every type path in the generic arguments `A` and the header `S` is the definition identity of the nominal type, taken after alias expansion (`docs/spec/programs.md:277`). An application may describe any function whose arguments satisfy Runner's bounds. For example, `fn q(tx: store.Tx, h: H, take a: store.StreamId) -> Result[runner.Answer[()], Capacity]` passes `runner-query.hirsel:138-155`. The same holds for a nested argument such as `List[store.ExportStamp]` and for a generic instantiation at any public store type. Moving any of those declarations changes the key, even if a root alias spells the old name. A public function's own definition identity (`store@1/store/<name>`) appears wherever a client describes it. Hirsel has no re-export that preserves identity (`PROG-1`, `LANG-7`).
+Under `PROG-9` (`docs/spec/programs.md`), `code.identity(code.describe(f))` is `0x03` followed by `D A S`. Every type path in the generic arguments `A` and the header `S` is the definition identity of the nominal type, taken after alias expansion. An application may describe any function whose arguments satisfy Runner's bounds. For example, `fn q(tx: store.Tx, h: H, take a: store.StreamId) -> Result[runner.Answer[()], Capacity]` is a query. Moving or renaming a type that such a function names changes the key, and an alias under the old name does not preserve it. Hirsel has no re-export that preserves identity (`PROG-1`, `LANG-7`). A definition's identity is its module path and name, not its file.
 
 ### 2.2 Rules
 
-- **R1 — Root keeps every public declaration.**
-  - Every `pub` declaration of module `"store"` stays declared in `"store"` for the whole cutover, with its current header. That is 570 declarations: 212 nominal types, 2 aliases, 344 functions and 12 constants.
-  - This includes `StreamId`, `StreamKey`, `ExportStamp`, `KeyedPolicy`, `KeyedCallRecord`, `ScrubRound`, `ScrubHistory`, `IndexState`, `IndexDrift`, `IndexReport`, `Attention`, `RowSchemas`, `PreparedTarget`, `CallRecord`, `DeclaredCollection`, `Binding`, `Generation`, `Image`, `Pass`, `Merge`, `Projection`, `Retain`, `Reclaim*`, `StoreLimits`, `StoreId`, `Caller`, `HostStreamId`, `StreamRefusal`, `TieredRefusal`, `EndpointRefusal`, `Position`, `Options` and every other public type.
-  - `Health` and `StreamLatch` stay in `"status"`. Their existing root aliases stay as they are.
-  - The full per-file list is §3.4, and `store.hirsel`'s list is §7.1.
-  - A file that holds public declarations is split **by declaration**. The public declarations move to a root file named `store-api-<stem>.hirsel` in `"store"`. The private declarations keep the original file name, and the file is reassigned to the owning module. A definition's identity is its module path and name, not its file, so this move changes no identity.
-- **R2 — Lower modules never name a root type.**
-  - Each lower module defines the internal representation it needs. Examples:
-    - `types.Failure` for `Error`, with variant payloads `types.FaultRep`, `types.CapacityRep` and so on;
-    - `txn.TxState` behind `Tx`;
-    - `read.ReaderState` behind `Reader`;
-    - `capture.SharedState` behind `SharedCapture`.
-  - The root converts at the boundary.
-  - The public `Error` keeps its exact variants and its root payload types (`Fault`, `StoreCapacity`, `Limit`, `Position`, `EndpointRefusal`, `HostStreamId`, `StreamRefusal`, `TieredRefusal`, `StreamLatch`, `StoreLimits`). v2's claim that `Error` may carry `types.*` payloads is withdrawn. Clients match on those payloads and pass them back to root operations.
-  - Public compound results (`Outcome`, `Done`, `Undone`, `Page`, `Resume`, `ServeError`, `Served`, `Pending`, `Parked`, `Exported`, `Recorded` and the rest) stay at the root. They are built there from internal outcomes.
+- **R1 — A public declaration has one natural address.**
+  - Operations, handles and the data that crosses the whole API are declared in `"store"`: `Error` and its payloads, `Health`, `JournalStop`, `OwedCause`, `Position`, `StoreLimits`, `Caller`, `StreamId`, `StreamKey`, `StoreId`, `HolderId`, `AttemptId`, `Claim`, `Origin` and the rest.
+  - Data that belongs to one public namespace is declared there, such as `store.host_stream.Id`, `store.place_manifest` and `store.backup`.
+  - A file that holds both public and internal declarations is split by declaration. The public ones go to a root file named `store-api-<stem>.hirsel`.
+- **R2 — Lower modules name the root's data and nothing else of it.**
+  - The root's data is a transparent type of module `"store"` whose payloads, at every depth, are independent data: numbers, text, bytes, collections of data and other transparent data types. A lower module may name such a type, construct it and match on it.
+  - A lower module never names a root function, constant, handle, capability or state, directly or through an alias or a nested payload. Operations on state belong to its owner, and the root calls down into them.
+  - The types that lower modules use are in files that hold only types: `store-errors.hirsel`, `store-identity.hirsel` and `store-data.hirsel`.
+  - `tools/ci/store_layers` checks this rule over the production sources in ordinary CI.
+  - A lower module declares its own type only when the fact differs from the public one. `transfer.PreparedBase`, the base in an AP1b frame, omits the export generation that the root's value carries. `txn.TxState` behind `Tx`, `read.ReaderState` behind `Reader` and `capture.SharedState` behind `SharedCapture` are the private state of opaque handles.
+  - Public compound results that carry a handle (`Outcome`, `Page`, `Served`, `Pending`, `Parked` and the like) are built at the root from internal outcomes.
 - **R3 — Live-`Db` orchestration stays at the root.**
-  - A private function whose header takes `Db`, `DiskState` or `Preparation` stays in `"store"` at its file's landing. The exception is a function that its step row (§10) rewrites over named neutral inputs.
-  - The signature scan behind this rule is the "Root-held" column of §3.4.
+  - A function whose header takes `Db`, `DiskState` or `Preparation` is in `"store"`, unless it is rewritten over named neutral inputs.
   - A function whose header takes `Tx`, `Declare` or another root handle moves down only after it is rewritten over that handle's internal state (`txn.TxState`, `catalog.DeclareState` and so on). It stays at the root if it invokes a root-typed callback.
-- **R4 — Public contracts, not only names, are preserved.**
-  - `Reader` stays `pub opaque resource type Reader: send` with its finalizer (`store-read.hirsel:16`). Its constructor stays fallible (`Error(Full(Allocation))`), and the reader grant stays inside it: `{ inner: read.ReaderState }`, where `ReaderState` owns the `ReaderPool` grant.
-  - `ReadOnly` stays `pub opaque type ReadOnly: shareable + send` (`store-read.hirsel:759`).
+- **R4 — Public contracts of handles.**
+  - `Reader` is `pub opaque resource type Reader: send` with its finalizer. Its constructor is fallible (`Error(Full(Allocation))`), and the reader grant stays inside it: `{ inner: read.ReaderState }`, where `ReaderState` owns the `ReaderPool` grant.
+  - `ReadOnly` is `pub opaque type ReadOnly: shareable + send`.
   - `SharedCapture` keeps `shareable + send + cross` and its capture identity.
   - `RowView` keeps its `in row` anchors.
   - `range`, `fetch_bytes` and the other public functions with anchored results keep their `in tx` / `in row` results at the root.
-  - The `Fold` wrapper invokes the application's `StaticFn[fn(mut Tx, E, mut FoldPage[K, V]) -> Result[(), A]]` (`store-projector.hirsel:108-113`) with the exact root `Tx`, `FoldPage`, `Merge` and `Limits` values; `next_change` turns the page's changes into `Delta`s. Maintenance owns the walker and the pure fold bookkeeping, and gives the root driver neutral delta material, which the root turns into `Delta`/`Merge` before the call.
+  - The `Fold` wrapper invokes the application's `StaticFn[fn(mut Tx, E, mut FoldPage[K, V]) -> Result[(), A]]` with the exact root `Tx`, `FoldPage`, `Merge` and `Limits` values; `next_change` turns the page's changes into `Delta`s. Maintenance owns the walker and the pure fold bookkeeping, and gives the root driver neutral delta material, which the root turns into `Delta`/`Merge` before the call.
+- **R5 — An identity is one nominal type.**
+  - `StoreId`, `HolderId`, `AttemptId`, `host_stream.Id`, `StreamId` and the package's `format.LaneToken` are distinct. A pair of words has a meaning only inside a codec.
+  - `Claim(epoch, holder)` is the one claim type. `Origin(epoch, attempt, proof)` carries its older permit only in the `Continue` and `Adopt` proofs.
+  - The `ORIGIN` frame codec alone flattens the proof and spells an absent permit as zeros. Raw holder and attempt bytes are checked for length where they enter.
 
 ```hirsel unbuilt
-// Root wrappers keep the declared kind, bounds and finalizer; only fields change.
 pub opaque resource type Reader: send { inner: read.ReaderState } drop(owned_reader) {}
 pub opaque type ReadOnly: shareable + send { inner: read.ReadOnlyState }
 pub opaque scoped type Tx { inner: txn.TxState[Read], info: CallInfo }
@@ -96,17 +84,18 @@ The fingerprints in items 2 and 3 are computed from the codecs at the pre-L1 tip
 ### 3.1 Naming and visibility
 
 - No module name equals a lowercase `pub` function or constant in `"store"` (`LANG-7`), or a `core`/`std` module.
-- `PROG-2` has no package-private level. Any `pub` declaration in a lower module is reachable by a dependent as `store.<module>.X` (`LANG-7`, e.g. `store.wal.append`).
-- Inter-module operations are therefore `pub` functions over internal state. Each invariant-bearing state type is `pub opaque` in its owning module, so its fields and constructors stay hidden (`PROG-2`).
-- Constructors that would forge an internal state are not exported. O4 (§9.2) checks this with named refusal diagnostics.
+- A declaration that only the Store's own modules use is `pkg` (`PROG-2`). One that only its module uses is unmarked. A lower module marks a declaration `pub` only when a consumer names it as `store.<module>.X`.
+- A public signature, and the fields of a public transparent type, name only public types.
+- An invariant-bearing state type that another module holds is `opaque` in its owning module, so its fields and constructors stay hidden there.
+- `refusals/package-internals.hirsel` holds the consumer side of this rule and `refusals/swapped-ids.hirsel` that of R5.
 
 ### 3.2 Layers
 
-Every edge goes to a lower layer, except `types -> status` within Layer 0. No lower module names a declaration of `"store"` (R2). The layer list alone does not make a plan acyclic; §3.5 holds the declaration-level placement that does.
+The root's data (R2) and `host_stream.Id` are below every layer. Every operation and state edge goes to a lower layer. §3.5 holds the declaration-level placement of the split.
 
 ```text
-Layer 0:   status   types        (health/stream status; internal leaf reps: Failure, FaultRep, CapacityRep, limits checks)
-Layer 1:   format                (frame/journal/stream/XINDEX/tiered codecs over internal reps)
+Layer 0:   types                 (limits checks, the owed-cause classifier, identity draws)
+Layer 1:   format                (frame/journal/stream/XINDEX/tiered codecs)
 Layer 2:   pages                 (PageTree, PageRoots, HolderTable, DataRows, pure appliers over resolved roots)
 Layer 3:   catalog   manifest    (pure SchemaPlan + handle states; pack/manifest/location/scrub data over neutral inputs)
 Layer 4:   indexes   pager       (registry + pure planning; tiered pager, cache, park records)
@@ -115,9 +104,9 @@ Layer 6:   capture   history     (live/locked capture + SharedState; objects@1 h
 Layer 7:   host_stream           (claim with HoldGuard, register lane, holds, service, settle over a session view)
 Layer 8:   object_writer         (ObjectWriterState, object queue, slot relay from L9, reclaim, levels, followers)
 Layer 9:   read                  (ReaderState, ReadOnlyState, cursors, changes, visitors over neutral inputs)
-Layer 10:  txn                   (TxState, PendingRep, accounting, call streams, commit drafting over passed limits)
+Layer 10:  txn                   (TxState, accounting, call streams, commit drafting over passed limits)
 Layer 11:  transfer  maintenance (copy/lease/import state; walkers, pure fold work, expiry)
-Layer 12:  store                 (all 570 public declarations, Db/DiskState, coordinators, R3 orchestration, adapters)
+Layer 12:  store                 (public operations and handles, Db/DiskState, coordinators, R3 orchestration, adapters)
 Layer 13:  main
 ```
 
@@ -125,7 +114,7 @@ Layer 13:  main
 
 | Conflict | Source | v3 division |
 |---|---|---|
-| Public results vs Layer 0 | `ServeError`/`Served` carry root `Pending`; `Served.Parked` carries `Parked`; `Page.next: Option[Resume]` (`store.hirsel:393,403,852,863`, `store-mux.hirsel:30`) | All stay at the root (R1). `txn` returns `txn.Outcome`/`txn.PendingRep`; the root wraps them. |
+| Public results vs lower layers | `ServeError`/`Served` carry root `Pending`; `Served.Parked` carries `Parked`; `Page.next: Option[Resume]` (`store.hirsel:393,403,852,863`, `store-mux.hirsel:30`) | All stay at the root (R1). The root builds them from `txn` results. |
 | `keyed_time(db)` in format | `store-stream-key.hirsel:57` reads the clock and main head | `keyed_time` is public and stays at the root. `format` takes the private `parse_stream_key` only. |
 | `pages.read_tail` | takes root `Tx`, a projector declaration and a typed table (`store-tail.hirsel:93`). `ProposedMain` carries `HistoryActivation` (`store.hirsel:143`, `store-object-cut.hirsel:22`) | `read_tail`, `key_codec` and `Tail` are public and stay at the root. `pages` keeps `TailBase`/`TailBases` and functions over resolved roots. `ProposedMain` stays at the root (§7.2). |
 | `catalog` vs registrations | `Declare.projectors`/`StagedMigration.projectors` hold `DeclaredProjector`; `SchemaPlan.bindings` holds `IndexRegistration` (`store-declare.hirsel:12-27`, `store-migration.hirsel:40-55`, `store-activation.hirsel:1-10`) | Root `Declare`/`StagedMigration` own live registrations next to `inner: catalog.DeclareState`. `catalog` produces a pure `catalog.SchemaPlan` (collections, ids, fences), a new type built by the L3 rewrite. The root pairs it with registrations. The root migration `SchemaPlan` holds the opaque `indexes.IndexBindings`. L13 moves `StepOp` and the deferred queues to `transfer`. The full plan stays at the root with its nominal `StoreId` and `Evolution`. The pure part of `keep_schema` works on `catalog.SchemaPlan` in `catalog`. |
@@ -150,7 +139,7 @@ Rules for reading the table:
 - **Root-held** lists private functions whose headers take `Db`, `DiskState` or `Preparation`. They stay at the root under R3 unless the step row names their neutral inputs.
 - The `store.hirsel` row is expanded in §7.
 - **v3.1:** this table and §7.2 give each file's default owner. §3.5 overrides them declaration by declaration; where they disagree, §3.5 wins.
-- The "Root-held" column is a header-signature scan (`inventory_table.py`: single-line `fn` headers naming `Db`, `DiskState` or `Preparation`; no store header wraps). A body-level use of a root type in a moved function is handled by the R2 rewrite performed when it moved, not by this column.
+- The "Root-held" column is a header-signature scan (`inventory_table.py`: single-line `fn` headers naming `Db`, `DiskState` or `Preparation`; no store header wraps). A body-level use of a root type in a moved function is handled by the rewrite over neutral inputs performed when it moved, not by this column.
 
 | # | File | Decls (pub/priv) | Private declarations go to | Public declarations kept in `"store"` (root adapters) | Root-held Db-bound privates (R3) | Other private exceptions |
 |---|---|---|---|---|---|---|
@@ -222,7 +211,7 @@ Rules for reading the table:
 | 66 | `store-cut-retirement.hirsel` | 0/1 | `manifest` (L4) | — | — | — |
 | 67 | `store-history.hirsel` | 0/31 | `history` (L7) | — | — | — |
 | 68 | `store-stream-frames.hirsel` | 0/54 | `format` (L1) | — | — | — |
-| 69 | `store-stream-types.hirsel` | 6/0 | `store` (unchanged) | `HostStreamId`, `StreamField`, `StreamRefusal`, `StreamLatch`, `stream_refusal_text`, `stream_latch_text` | — | — |
+| 69 | `store-stream-types.hirsel` | 6/0 | `store` (unchanged) | `StreamField`, `StreamRefusal`, `StreamLatch`, `stream_refusal_text`, `stream_latch_text` | — | — |
 | 70 | `store-stream-service.hirsel` | 0/32 | `host_stream` (L8) | — | — | — |
 | 71 | `store-stream-slot.hirsel` | 12/32 | `host_stream` (L8) | `Batching`, `StreamLimits`, `StreamPlan`, `StreamRoot`, `JournalSlot`, `JournalService`, `stream_service_bytes`, `journal_service`, `journal_slot`, `streamed`, `stream_reader`, `close_journal_service` | — | `slot_relay` → store (L8), object_writer (L9), `SlotRelayInput` → store (L8), object_writer (L9) |
 | 72 | `store-stream-task.hirsel` | 0/31 | `host_stream` (L8) | — | — | — |
@@ -256,7 +245,7 @@ Rules for reading the table:
 | 100 | `store-levels.hirsel` | 6/3 | `object_writer` (L9) | `Level`, `levels`, `level`, `durable_at`, `Position`, `position` | `store_level_name`, `weak_covered`, `durable_weak` | — |
 | 101 | `store-health.hirsel` | 3/10 | `object_writer` (L9) | `Health`, `health`, `on_unhealthy` | `journal_owed_state` | — |
 | 102 | `store-attention.hirsel` | 9/6 | `store` (unchanged) | `Accounts`, `accounts`, `IndexDrift`, `IndexReport`, `Attention`, `attention`, `attention_mark`, `Duty`, `Owed` | — | — |
-| 103 | `store-health-types.hirsel` | 3/0 | `status` (unchanged) | `Health`, `StreamLatch`, `OwedCause` | — | — |
+| 103 | `store-errors.hirsel` | – | `store` | `Error`, its payloads, `Health`, `StreamLatch`, `OwedCause` (declarations only) | — | — |
 | 104 | `store-followers.hirsel` | 13/30 | `object_writer` (L9) | `Authority`, `log_authority`, `Followers`, `followers`, `Follower`, `follower`, `follower_branch`, `snapshot_follower`, `applied`, `catch_up`, `fresh`, `at_least`, `follower_floor` | — | — |
 | 105 | `store-follower-service.hirsel` | 7/17 | `object_writer` (L9) | `FollowerService`, `FollowerOwner`, `FollowerSlot`, `follower_service`, `follower_owner`, `close_follower_service`, `follower_slot` | — | — |
 | 106 | `store-object-follower.hirsel` | 5/10 | `object_writer` (L9) | `object_authority`, `sim_authority`, `Claim`, `HeadView`, `follower_head` | — | — |
@@ -306,7 +295,7 @@ from those file owners and the fixed owners below until no owner changes:
 - **P2 push-up.** A declaration that still references a higher layer moves to the module of that reference. It moves to the root instead when it references the root, a root handle, or a root public function that cannot be split. Root handles are `Db`, `DiskState`, `Preparation` and `Migration`, plus `Tx`, `Declare`, `StagedMigration`, `Reader` and `ReadOnly` outside their owning module.
 - **A-split.** A root public function or constant named from a lower module keeps its public declaration at the root (R1), as an adapter over an internal body in the lowest using module, if that body's references allow it.
 - **Landing.** Each declaration lands at the latest of its module's step and the landings of everything it references.
-- **Check.** No moved declaration references a higher layer or a different module of its own layer, and none lands before something it references. Public types named below are R2 rewrites and are not edges. A function name used as a value (a callback, a `?=>` handler or a spawned task) counts as a reference.
+- **Check.** No moved declaration references a higher layer or a different module of its own layer, and none lands before something it references. Public types named below are not edges. A function name used as a value (a callback, a `?=>` handler or a spawned task) counts as a reference.
 
 Result at `3f6679cc`: 0 violations. 395 private declarations change owner, 265 to another module and 130 to the root, and 15 public declarations are A-split. No declaration lands later than its module's step, so no temporary root adapter is needed, and the owner below is each declaration's **final** owner. Every step is therefore landable alone, in order. In particular, L1 (`types`, `format`) references only `status`, `types`, `format`, `core` and `std`.
 
@@ -352,9 +341,9 @@ Owner changes from §3.4/§7.2 (every other private declaration keeps its §3.4/
 
 **L7 capture boundary.** The root keeps the public operator records and callbacks, and the Cold walk closure (`check_blob`, `check_page`, `check_roots`, `check_reachable`). `PreparedCapture` holds the opaque `capture.PreparedState`. A locked preparation consumes the file obtained for its own directory and keeps it through verification and copy. `last_complete_scrub_round` keeps its public scrub types at the root. The two operator limits land in `maintenance` with L7b.
 
-**L6 journal boundary.** `walk_directory_graph` and its validation callers stay at the root, preserving the Cold walk and its shared stamp map. The Cold reachable-edge walk (`walk_cold_reachable`, `check_cold_pack_index_row`, `check_listed_tiered_present`) is owned by `pager` (3398), the lowest module that holds both the manifest readers and `checked_tiered_index`; the root callers pass `types.StoreKey` and convert the `types.Failure` it returns. `scrub_next` and `durable_latch_error` stay with their public root types. The Directory-only `JournalWorker`, `journal_loop`, and `journal_worker` use the split queue and land in L6.
+**L6 journal boundary.** `walk_directory_graph` and its validation callers stay at the root, preserving the Cold walk and its shared stamp map. The Cold reachable-edge walk (`walk_cold_reachable`, `check_cold_pack_index_row`, `check_listed_tiered_present`) is owned by `pager` (3398), the lowest module that holds both the manifest readers and `checked_tiered_index`; the root callers pass `format.LaneToken` and convert the `store.Error` it returns. `scrub_next` and `durable_latch_error` stay with their public root types. The Directory-only `JournalWorker`, `journal_loop`, and `journal_worker` use the split queue and land in L6.
 
-**L3 catalog boundary.** Keep declarations that require public root types in `store`. This includes `index_payload_readers`, `readers`, `RowDecoder`, `PageRows`, `row_value`, `index_decoder`, `typed_bound`, `index_bound`, `byte_cursor`, `index_revision`, `copied_state`, `catalog_positions`, `declare_projector_name` and `complete_declaration`. Catalog operations use `types.Failure` per R2. Internal records use their neutral L1 field types where available. `catalog.DeclarationBase.store` is `types.StoreKey`. The root passes plain capture fields to `catalog.follower_base`.
+**L3 catalog boundary.** Keep declarations that require public root types in `store`. This includes `index_payload_readers`, `readers`, `RowDecoder`, `PageRows`, `row_value`, `index_decoder`, `typed_bound`, `index_bound`, `byte_cursor`, `index_revision`, `copied_state`, `catalog_positions`, `declare_projector_name` and `complete_declaration`. Catalog operations use `store.Error` per R2. Internal records use their neutral L1 field types where available. `catalog.DeclarationBase.store` is `format.LaneToken`. The root passes plain capture fields to `catalog.follower_base`.
 
 A-split public functions and constants (the public declaration stays at the root as an adapter; its body moves to the named module and lands with it):
 
@@ -451,7 +440,7 @@ L2 adds the root-owned follower list described in §3.5. Replacing or deleting a
 | 10 | `parked` | `ParkQueue` | `pager.PagerState` | Entries strictly ascending by `id < next_id`; at most one in-flight writer demand; cleared on close/poison. |
 | 11 | `writer_pin_bytes` | `u64` | `pager.PagerState` | Effective policy copied from `Options.writer_pin_bytes` at open (works on memory opens too). |
 | 12 | `indexes` | `IndexRegistry` | `indexes.IndexOwner` | Maps `(table, index, schema)` to extractors and `LogRetention`; installed through owner methods on both `seal` (`store-declare.hirsel:681-686`) and `install_activation` (`store-activation.hirsel:221`). |
-| 13 | `drift` | `List[IndexDrift]` | `indexes.IndexOwner` as `List[indexes.DriftRep]` | At most one entry per `(table, index)`; demotes drifted index before subsequent writes (`§I.3`). The root builds public `IndexDrift` from it. |
+| 13 | `drift` | `List[IndexDrift]` | `indexes.IndexOwner` | At most one entry per `(table, index)`; demotes drifted index before subsequent writes (`§I.3`). |
 | 14 | `heads` | `List[Head]` | `pages.HolderTable` | **Authoritative** live branch list: slot `0` is `main` (`id == 0`), slots `1..` ascending by `id`. Mutating `heads` (including keyed-root updates on commit, `store-commit.hirsel:239-240`) updates `record_bytes` and `branch_names` atomically inside `HolderTable`. |
 | 15 | `branch_names` | `Map[String, u32]` | `pages.HolderTable` | **Derived view** of `heads[1..]`: exact bijection refreshed atomically inside `HolderTable` on every branch add/remove. |
 | 16 | `pins` | `List[Pin]` | `pages.HolderTable` | **Authoritative** active pin list (application, projector, import); unique names per owner class. |
@@ -521,7 +510,7 @@ L2 adds the root-owned follower list described in §3.5. Replacing or deleting a
 |---|---|---|---|---|
 | 1 | `workers` | `Option[s3.Workers]` | `ObjectWriterState` | Upload worker pool. |
 | 2 | `tasks` | `Tasks` | **Consolidated into `DiskState.tasks`** | The same capability; it is not duplicated. |
-| 3 | `health` | `Latest[Health]` | `ObjectWriterState` | Holds root `Health` from `"status"`, which the lower module may name. |
+| 3 | `health` | `Latest[Health]` | `ObjectWriterState` | Holds the root's `Health` (R2). |
 | 4 | `owed` | `Latest[JournalOwed]` | `ObjectWriterState` | Reclaim and HeadPoll owed work (STORE-SPEC §1.16). |
 | 5 | `unhealthy` | `Option[Receiver[()]]` | `ObjectWriterState` | Handed out once by `on_unhealthy`. |
 | 6 | `export_lifetime` | `Option[Sender[()]]` | `ObjectWriterState` | Cleared by `forget_import` through an owner operation. |
@@ -533,8 +522,8 @@ L2 adds the root-owned follower list described in §3.5. Replacing or deleting a
 | 12 | `pair` | `HistoryPair` | `ObjectWriterState` | |
 | 13 | `recovered` | `HistoryRef` | `ObjectWriterState` | |
 | 14 | `entries` | `u64` | `ObjectWriterState` | |
-| 15 | `failed` | `Option[Error]` | `ObjectWriterState` as `Option[types.Failure]` | The root maps it to `Error` at the boundary (R2). It coexists with `poison`. |
-| 16 | `stream` | `Option[HostStreamId]` | `ObjectWriterState` as an internal stream-id rep | `HostStreamId` stays public at the root. |
+| 15 | `failed` | `Option[Error]` | `ObjectWriterState` | It coexists with `poison`. |
+| 16 | `stream` | `Option[host_stream.Id]` | `ObjectWriterState` | — |
 | 17 | `attached` | `bool` | `ObjectWriterState` | Can be `attached && stream == None`, which still forces an open-time cut. |
 | 18 | `has_sealed` | `bool` | `ObjectWriterState` | |
 | 19 | `drop_attach_on_cut` | `bool` | `ObjectWriterState` | |
@@ -550,7 +539,7 @@ Fields moved from `DiskState`/`Db` into the object arm are additions, not part o
 
 The root is the only foreground coordinator.
 
-1. **Draft:** `txn` stages the transaction and returns its outcome. On drift, the root records it in `indexes.IndexOwner` (as an internal `DriftRep`), bumps `attention_seq` and returns `Failed(Drift)`.
+1. **Draft:** `txn` stages the transaction and returns its outcome. On drift, the root records it in `indexes.IndexOwner`, bumps `attention_seq` and returns `Failed(Drift)`.
 2. **Empty-commit skip:**
    - On Directory, there is zero I/O and no increment.
    - On Bucket or host-stream, the root runs a fresh head check even when the ticket is covered. A changed head or a lost claim returns `Fenced`.
@@ -656,7 +645,7 @@ pub opaque resource type HoldGuard grant bytes HOLD_CLEANUP_GRANT {
     client: s3.Client,          // the claim's client
     lane: StreamLane,                   // S/reg state and ETag
     buffers: TailBuffers,
-    token: types.StoreKey,              // minted before the Hold PUT
+    token: format.LaneToken,              // minted before the Hold PUT
     against: u64,                       // register incarnation the Hold was issued against
     cleanup: AbandonScratch,            // register key at the stream root, body and register buffers
     cleanup_ms: u64
@@ -666,22 +655,22 @@ pub opaque resource type HoldGuard grant bytes HOLD_CLEANUP_GRANT {
 }
 
 // Admits the guard and its cleanup before any Hold I/O. A refusal issues no Hold.
-pub fn hold_begin(take client: s3.Client, take lane: StreamLane, take buffers: TailBuffers, token: types.StoreKey, against: u64, cleanup_ms: u64) -> Result[HoldGuard, (s3.Client, StreamLane, TailBuffers, types.Failure)]
+pub fn hold_begin(take client: s3.Client, take lane: StreamLane, take buffers: TailBuffers, token: format.LaneToken, against: u64, cleanup_ms: u64) -> Result[HoldGuard, (s3.Client, StreamLane, TailBuffers, store.Error)]
 pub fn hold_issue(mut guard: HoldGuard, deadline: u64) -> HoldIssue waits
 pub fn hold_reconcile(mut guard: HoldGuard, deadline: u64) -> HoldIssue waits
 pub fn hold_abandon(take guard: HoldGuard, deadline: u64) -> (s3.Client, StreamLane, TailBuffers, AbandonResult) waits
-pub type HoldIssue = Held(rev_hold: u64) | Superseded(inc: u64) | Refused(types.Failure) | Unknown(types.Failure)
-pub type AbandonResult = Abandoned | AbandonFailed(types.Failure)
+pub type HoldIssue = Held(rev_hold: u64) | Superseded(inc: u64) | Refused(store.Error) | Unknown(store.Error)
+pub type AbandonResult = Abandoned | AbandonFailed(store.Error)
 
 // Private to host_stream: only the claim transitions below may disarm a guard.
 fn hold_release(take guard: HoldGuard, proof: Released) -> (s3.Client, StreamLane, TailBuffers)
 fn hold_handoff(take armed: Armed, precondition: s3.Precondition, take candidate: Bytes, deadline: u64) -> Handoff waits
-type Released = Superseded(inc: u64) | Refused(types.Failure)
+type Released = Superseded(inc: u64) | Refused(store.Error)
 type Armed = Guarded(HoldGuard) | Unguarded(s3.Client, StreamLane, TailBuffers)
-type Handoff = Issued(Disarmed, s3.PendingStore) | NotIssued(Armed, Bytes, types.Failure)
+type Handoff = Issued(Disarmed, s3.PendingStore) | NotIssued(Armed, Bytes, store.Error)
 // The guard's parts after the lane owns H. `hold` keeps the token and its cleanup scratch for the
 // one post-handoff abandon, which runs only on a confirmed Conflict.
-type Disarmed { client: s3.Client, lane: StreamLane, buffers: TailBuffers, hold: Option[(types.StoreKey, AbandonScratch)] }
+type Disarmed { client: s3.Client, lane: StreamLane, buffers: TailBuffers, hold: Option[(format.LaneToken, AbandonScratch)] }
 fn hold_conflict_abandon(mut d: Disarmed, deadline: u64) -> AbandonResult waits
 ```
 
@@ -721,11 +710,11 @@ pub type ClaimPhase[T] =
   | HIssued(disarmed: Disarmed, pending: s3.PendingStore, attach_next: format.Attach, claimed: history.HistoryHead, authority: Bytes, replay: pager.JournalReplay, admitted: T)
   | HeadPublished(register: history.HistoryRegister, authority: Bytes, replay: pager.JournalReplay, admitted: T)
   | Claimed
-  | FailedPreH(types.Failure, Option[AbandonResult])
-  | HAmbiguous(hold: Option[types.StoreKey], err: types.Failure)
-  | FailedPostH(types.Failure)
+  | FailedPreH(store.Error, Option[AbandonResult])
+  | HAmbiguous(hold: Option[format.LaneToken], err: store.Error)
+  | FailedPostH(store.Error)
 
-pub type ClaimStep[T] = Continue | ConflictRestart | ConflictLost(history.HistoryPair) | AmbiguousH(types.Failure) | ClaimPublishFailed(types.Failure) | Done(ClaimedPlace[T])
+pub type ClaimStep[T] = Continue | ConflictRestart | ConflictLost(history.HistoryPair) | AmbiguousH(store.Error) | ClaimPublishFailed(store.Error) | Done(ClaimedPlace[T])
 ```
 
 `ReadyToBuild` holds `Armed`: `Guarded` on the hold path and `Unguarded` on the no-hold path (entered only from `Superseded`), so both paths reach the same handoff and neither needs a separately constructed commit value. Candidate construction (including `ORIGIN`) runs in `ReadyToBuild` while the guard is armed; a failure there abandons. `FailedPreH` carries `None` when the guard was released by `Refused` and so needed no Abandon.
@@ -789,7 +778,7 @@ Within `"store"` they may be distributed across `store.hirsel`, `store-api-types
 | tests (store_law_schema.hirsel, [tests.sources] "store") | 4 | `bucket`, `OldAccount`, `NewAccount`, `upgrade` |
 
 Notes:
-- A private declaration that names a root type is rewritten over the internal representation (R2) before it moves. For example, `JournalCommit` carries a `format.CallRecordRep` and the root keeps public `CallRecord`.
+- A private declaration that names a root handle is rewritten over that handle's internal state (R2, R3) before it moves.
 - `call_info` builds the public `CallInfo`, so it stays at the root.
 - `ProposedMain` carries `HistoryActivation`, so it stays at the root and `pages` gets resolved roots.
 - Only the four test-only helpers move to `store_law_schema.hirsel` (`[tests.sources]`, module `"store"`). Public `law_call_reserve` (called by `runner-call-outcomes.hirsel:614`) is production code, so the helpers it reaches stay in production at the root; the `boundaries` gate's allow-list entry stays.
@@ -832,9 +821,9 @@ Notes:
 | **O2 — claimant** | `bucket_stream_claim_laws.hirsel:52-85,106-135` (Q4 and the L90 histories); `bucket_stream_unhold_laws.hirsel:412-422,531-563` (L90-X deaths) | Each case follows the original token at the real register key, with the claim client on a nonempty Place prefix. **(a) [3048]** Candidate-build failure after the final head check; count **all attempted** head PUTs. **Red:** an attempted H PUT, or no Abandon for the token. **(b) [L8]** Explicit pre-H abort through the guard. **Red:** no Abandon. **(c) [L8]** Ambiguous Hold that did install: the sim installs the row (the fixture's register read shows the token) and answers uncertainly; reconciliation then fails until the claim deadline. **Red:** the token is never abandoned and the row survives until rule (a). **(d) [L8]** Same-incarnation absence (3115 #1): the sim answers the Hold uncertainly, the reconcile GET shows the same incarnation without the token, then the delayed Hold lands. A second variant answers the Hold with a full register. **Red:** any TERM or H PUT attempted by this claimant. **(e) [L8]** Conflict restart within one open: H answers `Conflict`, the claim restarts. **Red:** no Abandon for the first token, or the restart does not reuse `granted`. **(f) [L8]** Cancellation before the handoff: the claim task is cancelled during a Place-head read (and, separately, while the H send waits on a full lane). **Red:** no finalizer Abandon for the token, an Abandon at any key other than the stream-root register key, an H PUT, or the token still present after cleanup. **(g) [L8]** Cancellation after the lane accepted H (the sim holds the accepted PUT). **Red:** any Abandon for that token. **(h) [L8]** `hold_begin` refused by a limit that cannot hold the cleanup scratch. **Red:** a Hold PUT is attempted. The existing L90-X histories gain only these assertions. | 3048 (a), L8 (a–h) |
 | **O3 — paused worker** | `object_journal_laws.hirsel:107-130`; `bucket_stream_exit_laws.hirsel:108-124` | Drive a real settle on the handed-over session, three outcomes: **(i) resumed** (applied or not applied): the session is handed back and a later commit is acknowledged; **(ii) fenced**: the losing ticket gets `Fenced`, the earlier covered ticket keeps its ack, and the cutoff/fence verdict is as §5.2 specifies (no later ack is required); **(iii) cancelled**: the waiting task is cancelled, the worker returns its session and exits on the closed `resuming` channel (`store-object-writer.hirsel:419-433`, `store-object-journal.hirsel:498-508`), and joining the worker task returns. **Red:** no later ack in (i), a wrong verdict or a lost covered ack in (ii), a join that never returns in (iii). Termination is shown by the join, not by a health signal, which the worker emits only on `Error`. Prefix and uncovered-ticket assertions stay with their current owners (`bucket_stream_unhold_laws.hirsel:125-127`, `bucket_stream_janitor_laws.hirsel:386`). | L8, L9 |
 | **O5 — settle validity** | `bucket_stream_service_laws`; white-box cases in a `host_stream` test file for forged reports | **(a)** Full answers channel: the journal worker is busy, the relay blocks, a rule-(a) `SlotSettle` stays unsent and a later poll overwrites it. **Red:** no fresh settle with a new id after the next register GET, so the dead claimant's row is never settled. **(b)** The late report for the overwritten id arrives. **Red:** any change to the cursor or holds. **(c)** The slot is reaped, and separately reallocated, while its settle is unsent. **Red:** the `(store, epoch)` never gets another settle. **(d)** A negative `ReportSettled`. **Red:** any token unheld. **(e)** A `ReportFenced` or `ReportDetached` for store A at epoch `e` delivered to a slot now holding store B at epoch `e`. **Red:** B fenced or cleared. | L8 |
-| **O4 — boundary** | `tools/ci/store_checks/controls.hirsel` refusal controls (`look_put_refused`, `look_info_refused`, `index_rows_escape_refused`, `index_rows_write_refused`, `completion_unreachable`, `view_tx_write_refused`); the literal format corpus | Check the precise diagnostic multiset per file, including all three opaque projections in `look_info_refused`. The current checker diagnoses nonmutable arguments with `OWN-7`, live views with `OWN-10`, scoped escapes with `OWN-20`, and private constructors with `PROG-2`. Each step that introduces an internal state adds one control that constructs that state from a dependent package (e.g. `store.txn.TxState(..)` at L12, `store.read.ReaderState(..)` at L11, `store.capture.SharedState(..)` at L7). **Red:** the control compiles, or the diagnostic is not `PROG-2` "… is private or opaque". L11 also adds a `RowView` escape control (`OWN-21`). | L1–L14 at each new state type |
+| **O4 — boundary** | `tools/ci/store_checks/controls.hirsel` refusal controls (`look_put_refused`, `look_info_refused`, `index_rows_escape_refused`, `index_rows_write_refused`, `completion_unreachable`, `view_tx_write_refused`); the literal format corpus | Check the precise diagnostic multiset per file, including all three opaque projections in `look_info_refused`. The current checker diagnoses nonmutable arguments with `OWN-7`, live views with `OWN-10`, scoped escapes with `OWN-20`, and private constructors with `PROG-2`. `refusals/package-internals.hirsel` names the internal states and operations from a dependent package (e.g. `store.txn.TxState`, `store.read.ReaderState`). **Red:** a name resolves, or the diagnostic is not `PROG-2` at that name. L11 also adds a `RowView` escape control (`OWN-21`). | L1–L14 at each new state type |
 
-**Root surface gate.** L1's first commit added a root surface check, which printed the full public contract of every `pub` declaration of modules `"store"` and `"status"`, sorted by name: kind and capability bounds, generic parameters and bounds, every parameter with its mode and type, the result with its anchors, `waits`, the finalizer and its grant, and the fields and variants of every non-opaque public type. Opaque types contribute their kind, bounds and finalizer only; their private backing is ignored, and so are file and line. Each step runs it before and after; the outputs must be byte-identical. v3's `inventory.py` comparison printed only file, module, kind, visibility, name and line, so a changed parameter or public field passed it.
+**Root surface gate.** L1's first commit added a root surface check, which printed the full public contract of every `pub` declaration of module `"store"`, sorted by name: kind and capability bounds, generic parameters and bounds, every parameter with its mode and type, the result with its anchors, `waits`, the finalizer and its grant, and the fields and variants of every non-opaque public type. Opaque types contribute their kind, bounds and finalizer only; their private backing is ignored, and so are file and line. Each step runs it before and after; the outputs must be byte-identical. v3's `inventory.py` comparison printed only file, module, kind, visibility, name and line, so a changed parameter or public field passed it.
 
 **Placement gate.** L1's first commit also added a placement check. It read each declaration's module from the tree's real `hirsel.hdata` file assignments (the module column of `inventory.py`). It then compared that module with the committed placement inventory for every declaration whose landing is at or before the current step. It failed on any mismatch, unless the declaration is listed in the step's recorded lower-owner moves (§3.5). The build's own module-dependency check remains the acyclicity oracle; this gate checked declaration placement against §3.5 on the way. Both gates were retired once the split completed.
 
@@ -861,7 +850,6 @@ Each step of the split:
   - Private codec declarations go to `format`: `store-stream-frames.hirsel`, `store-tiered-frames.hirsel`, `parse_stream_key`, the wire half of `store-keyed-journal.hirsel`, the pure writer in `store-commit-wire.hirsel`, and `XIndex`/`XIndexEntry`/`stream_xindex_*`.
   - The §7.2 `types` and `format` rows move.
 - **Stays.** `StreamId`, `StreamKey`, `keyed_time`, `caller_key`, `stream_key_bytes`, `stream_record_matches`, `ServeError`, `Served`, `Page`, `Resume`, `Done`, `Options` and every other public declaration stay. `store-stream-types.hirsel` stays whole at the root. No status move.
-- **New internal reps.** `types.Failure`, `types.FaultRep`, `types.CapacityRep`, `types.LimitsRep`, `types.StoreKey`, `format.CallRecordRep`. The root conversion functions are total `take` moves.
 - **v3.1.** L1 depends only on `status`, `types`, `format`, `core` and `std`. `stored_prior`, `DataOrder`, `DataOp`, `StagedValue`, `staged_bytes`, `word_be`, `CLAIMS`, `round8` and the other §3.5 "into `format`" declarations come down with it. `DataRows`, `data_row` and `data_order` stay with `pages` (L2). The frame writers that need ordering or page rows (`encode_frame`, `encode_staged`, `encode_data_ops`, `ordered_row`) land with `pager` at L5. `decode_keyed_edits`, which calls the L12 claim parser, stays at the root. `holders_tiered` and `tiered_collections` (over `Roots`) land with `pages`. `stream_record_matches`, `SUBJECT_MAX`, `CLAIM_DONE_MAX`, `FRAME_LIMIT`, `VALUE_LIMIT` and `default_limits` stay public at the root as adapters over bodies in `format`/`types` (A-split).
 - **Laws.** `store_format14_laws` and the corpus, `store_size_laws`, `store_journal_laws`, `bucket_stream_laws`; O1 (adds the §2.4 keys as the initial identity fixture); O4.
 
@@ -934,7 +922,7 @@ Each step of the split:
 - **Move.** `store-index-registry.hirsel` registry, catalog-record codec and pure planning privates, and `store-aggregate.hirsel` pure privates.
 - **Stays.** `registered_index`, `probe_index_keys`, `apply_edit(s)`, `put_impl`, `delete_impl`, `plan_delete`, `apply_delete_plan`, `bound_indexes`, `preflight_index_edits`, `edit_stamp_cost`, `write_stamp_cost`, `append_index_remove`, `drift_stop`, `plan_index_put`, `plan_aggregate_edit` (Tx-bound) and the Tx-reading part of `totals` stay with `Tx` at the root until L12. Public `IndexState`, `Aggregate`, `aggregate` and `totals` stay at the root.
 - **Boundary ruling (3284).** `SchemaPlan` and `keep_schema` stay at the root (§3.3). The catalog description, evolution plan and handle builders stay with their public result types. The declared and aggregate extractors and their binding adapters stay with `Table` and its row readers. The owner registers their neutral callbacks.
-- **State.** `indexes: indexes.IndexOwner` (registry and `DriftRep` list) with owner install operations. Public `IndexState` and `IndexDrift` are built at the root from it.
+- **State.** `indexes: indexes.IndexOwner` (registry and `IndexDrift` list) with owner install operations. Public `IndexState` is built at the root from it.
 - **Laws.** `store_lookup_laws`, `store_index_crash_laws`, `store_put_laws_2`; O1; O4.
 
 ### L11 — `read`

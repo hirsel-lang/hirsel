@@ -192,11 +192,11 @@ fn open_directory_horizon_replay(
     d: Dir,
     c: Clock,
     input: Opening,
-) -> Result[(types.StoreKey, pager.JournalReplay), Error] waits {
+) -> Result[(StoreId, pager.JournalReplay), Error] waits {
     capture_read_only_replay(
         d,
         c,
-        scoped fn(id: StoreId, limits: types.LimitsRep, quota: u64) -> Result[(u64, u64), Error] {
+        scoped fn(id: StoreId, limits: StoreLimits, quota: u64) -> Result[(u64, u64), Error] {
             let plan = bind_recorded_directory(input, id, limits, quota)?
             Ok((plan.resident_limit, plan.lock_poll_ns))
         },
@@ -245,11 +245,11 @@ pub fn inspect_directory_horizon(d: Dir, c: Clock) -> Result[HorizonReport, Erro
             )
         }
     }
-    let inner = failure_result_from_rep(read.read_only_state(store_rep, replay, None, d))?
+    let inner = read.read_only_state(store_rep, replay, None, d)?
     let ro = ReadOnly(inner: take inner)
     let holds = read_only_publication_holds(ro)?
     Ok(HorizonReport(
-        store: store_key_from_rep(store_rep),
+        store: store_rep,
         head: head_version,
         retired: false,
         now_ms: host.wall_ms(c),
@@ -303,11 +303,63 @@ fn inspect_bucket_versioning(
     Ok(VersionedBounded(days))
 }
 
-fn claim_from_history_pair(pair: history.HistoryPair) -> Claim {
-    let mut holder: Bytes = list.with_capacity(16)
-    list.put_word_le(mut holder, pair.holder.hi)
-    list.put_word_le(mut holder, pair.holder.lo)
-    Claim(epoch: pair.epoch, holder: take holder)
+fn serving_manifest(
+    mut client: s3.Client,
+    raw: Bytes,
+    op_ms: u64,
+) -> Result[(history.HistoryHead, manifest.PageManifest), Error] waits {
+    let (take captured, _) = history.history_decode_head_attach(raw)?
+    history.history_check_namespace(captured, client)?
+    let head = captured.head
+    let (
+        take mark,
+        _,
+    ) = history.history_checkpoint(mut client, head, s3.deadline_after_ms(client, op_ms))?
+    let loaded = history.history_read_manifest(
+        mut client,
+        head.store,
+        mark,
+        head.checkpoint.seq,
+        s3.deadline_after_ms(client, op_ms),
+    )?
+    Ok((head, take loaded))
+}
+
+/// The HORIZON policy and activation recipes that a serving Bucket Place's
+/// checkpoint retains (STORE-SPEC §12.6 "Selection").
+pub type ServingHorizon: shareable + send {
+    policy: HorizonPolicyInfo,
+    current: manifest.ActivationCode,
+    codes: List[manifest.ActivationCode],
+    /// The activation of the newest retained base.
+    retained: Option[u64]
+}
+
+/// Read a serving Bucket Place's retained recovery policy, or `None` when it has
+/// none. Reads objects by name and writes nothing.
+pub fn read_serving_horizon(
+    mut client: s3.Client,
+    op_ms: u64,
+) -> Result[Option[ServingHorizon], Error] waits {
+    let mut raw = manifest.disk_read_buffer(history.HISTORY_HEAD_ROOM)?
+    match history.history_fetch_head(mut client, mut raw, s3.deadline_after_ms(client, op_ms)) {
+        Ok(_) => (),
+        Error(NotFound) => return Error(NotFound),
+        Error(take problem) => return Error(Remote(take problem)),
+    }
+    let (_, take loaded) = serving_manifest(mut client, raw, op_ms)?
+    let Some(record) = view loaded.horizon else {
+        return Ok(None)
+    }
+    Ok(Some(ServingHorizon(
+        policy: horizon_policy_info(record),
+        current: clone(record.current),
+        codes: clone(record.codes),
+        retained: match list.last(record.tail) {
+            Some(row) => Some(row.activation),
+            None => None,
+        },
+    )))
 }
 
 /// Read-only inspection of a Bucket Place (serving or tombstoned): bucket
@@ -334,15 +386,11 @@ pub fn inspect_bucket_horizon(
         Error(NotFound) => return Error(NotFound),
         Error(take problem) => return Error(Remote(take problem)),
     }
-    if let Some(
-        tomb,
-    ) = failure_result_from_rep(history.history_decode_place_tombstone(raw, client))? {
-        let store_id = store_key_from_rep(tomb.store)
-        let pair = claim_from_history_pair(tomb.pair)
+    if let Some(tomb) = history.history_decode_place_tombstone(raw, client)? {
+        let store_id = tomb.store
+        let pair = tomb.pair
         let key = retirement_receipt_key(pair)?
-        let mut receipt_raw = failure_result_from_rep(manifest.disk_read_buffer(
-            manifest.RETIRED_OBJECT_LIMIT,
-        ))?
+        let mut receipt_raw = manifest.disk_read_buffer(manifest.RETIRED_OBJECT_LIMIT)?
         let retirement = match history.history_fetch(
             mut client,
             clone(key),
@@ -381,10 +429,8 @@ pub fn inspect_bucket_horizon(
                 ))
             },
             Error(Remote(NotFound)) => None,
-            Error(
-                Remote(TooLarge),
-            ) => return Error(failure_from_rep(format.disk_fault(key, 0, Malformed))),
-            Error(take problem) => return Error(failure_from_rep(take problem)),
+            Error(Remote(TooLarge)) => return Error(format.disk_fault(key, 0, Malformed)),
+            Error(take problem) => return Error(take problem),
         }
         return Ok(HorizonReport(
             store: store_id,
@@ -402,24 +448,7 @@ pub fn inspect_bucket_horizon(
             state_inspected: false,
         ))
     }
-    let (take captured, _) = failure_result_from_rep(history.history_decode_head_attach(raw))?
-    failure_result_from_rep(history.history_check_namespace(captured, client))?
-    let head = captured.head
-    let (
-        take mark,
-        _,
-    ) = failure_result_from_rep(history.history_checkpoint(
-        mut client,
-        head,
-        s3.deadline_after_ms(client, op_ms),
-    ))?
-    let loaded = failure_result_from_rep(history.history_read_manifest(
-        mut client,
-        head.store,
-        mark,
-        head.checkpoint.seq,
-        s3.deadline_after_ms(client, op_ms),
-    ))?
+    let (head, take loaded) = serving_manifest(mut client, raw, op_ms)?
     let policy = match view loaded.horizon {
         Some(rec) => Some(horizon_policy_info(rec)),
         None => None,
@@ -455,7 +484,7 @@ pub fn inspect_bucket_horizon(
         }
     }
     Ok(HorizonReport(
-        store: store_key_from_rep(head.store),
+        store: head.store,
         head: head_version,
         retired: false,
         now_ms: host.wall_ms(c),

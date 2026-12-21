@@ -26,15 +26,15 @@ pub fn slot_checkpoint_signer(take authority: Authority) -> Authority {
 /// for Store `id`, the slot's bound Store. Only a key signer signs.
 pub fn sign_slot_manifest(
     sign: CheckpointSign,
-    id: types.StoreKey,
+    id: StoreId,
     ask: host_stream.SignAsk,
     r: Random,
-) -> Result[Bytes, types.Failure] {
+) -> Result[Bytes, Error] {
     let KeySign(key) = sign else {
         return Error(ValidationFailed("checkpoint signer"))
     }
     let signed = manifest.key_sign_place(key, id, ask.generation, ask.epoch, ask.digest, r)?
-    let codec: std.codec.Codec[format.SignedPlaceManifest] = std.codec.of()
+    let codec: std.codec.Codec[place_manifest.SignedPlaceManifest] = std.codec.of()
     let mut body: Bytes = list.new()
     std.codec.encode(codec, mut body, signed) ?=> |_| Limit(Value)
     Ok(take body)
@@ -101,26 +101,13 @@ pub fn sim_authority(
     ))
 }
 
-pub type Claim: codec + key + shareable + cross {
-    epoch: u64,
-    holder: Bytes
-}
-
 pub type ClaimClass: codec + key + shareable + cross = Permit | Continue | Adopt
 
 pub type ClaimAuth: codec + key + shareable + cross {
     expect: Option[Claim],
     expect_progress: Option[u64],
-    attempt: Bytes,
+    attempt: AttemptId,
     class: ClaimClass
-}
-
-pub type Origin: codec + key + shareable + cross {
-    epoch: u64,
-    attempt: Bytes,
-    class: ClaimClass,
-    permit_epoch: u64,
-    permit_attempt: Bytes
 }
 
 pub type HeadSettlement: codec + key + shareable + cross = HeadOpen | HeadWon(u64) | HeadDead(Claim)
@@ -134,64 +121,28 @@ pub type HeadView {
     origin: Option[Origin]
 }
 
-fn claim_from_pair(pair: history.HistoryPair) -> Result[Claim, Error] {
-    disk_allocation(
-        scoped fn() -> Result[Claim, Error] {
-            let mut owner: Bytes = list.with_capacity(16)
-            list.put_word_le(mut owner, pair.holder.hi)
-            list.put_word_le(mut owner, pair.holder.lo)
-            Ok(Claim(epoch: pair.epoch, holder: take owner))
-        },
-    )
-}
-
-fn origin_from_history(o: history.HistoryOrigin) -> Result[Origin, Error] {
-    let epoch = history.history_origin_epoch(o)
-    let raw_attempt = history.history_origin_attempt(o)
-    let (class, permit_epoch, raw_permit_attempt) = match history.history_origin_proof(o) {
-        history.Permit => (Permit, epoch, raw_attempt),
-        history.Continue(None) => (Continue, 0u64, [0u8; 16]),
-        history.Continue(Some(prior)) => (Continue, prior.epoch, prior.attempt),
-        history.Adopt(None) => (Adopt, 0u64, [0u8; 16]),
-        history.Adopt(Some(prior)) => (Adopt, prior.epoch, prior.attempt),
-    }
-    disk_allocation(
-        scoped fn() -> Result[Origin, Error] {
-            let mut attempt: Bytes = list.with_capacity(16)
-            let _ = bytebuf.append_inline(mut attempt, raw_attempt, 0, 16)
-            let mut permit_attempt: Bytes = list.with_capacity(16)
-            let _ = bytebuf.append_inline(mut permit_attempt, raw_permit_attempt, 0, 16)
-            Ok(Origin(
-                epoch,
-                attempt: take attempt,
-                class,
-                permit_epoch,
-                permit_attempt: take permit_attempt,
-            ))
-        },
-    )
-}
-
 fn history_head_view(current: history.HistoryHead) -> Result[HeadView, Error] {
-    let claim = claim_from_pair(current.pair)?
-    let origin = match current.origin {
-        Some(o) => Some(origin_from_history(o)?),
-        None => None,
-    }
     disk_allocation(
         scoped fn() -> Result[HeadView, Error] {
             let mut opaque_binding: Bytes = list.with_capacity(32)
             let _ = bytebuf.append_inline(mut opaque_binding, current.binding, 0, 32)
             Ok(HeadView(
-                store: store_key_from_rep(current.store),
+                store: current.store,
                 activation: current.activation,
                 binding: take opaque_binding,
-                claim: clone(claim),
+                claim: current.pair,
                 progress: current.entry.seq,
-                origin: clone(origin),
+                origin: head_origin(current),
             ))
         },
     )
+}
+
+fn head_origin(head: history.HistoryHead) -> Option[Origin] {
+    match head.origin {
+        Some(o) => Some(history.history_origin(o)),
+        None => None,
+    }
 }
 
 pub fn follower_head(f: Follower) -> Result[HeadView, Error] {
@@ -199,6 +150,12 @@ pub fn follower_head(f: Follower) -> Result[HeadView, Error] {
         return Error(Missing("head"))
     }
     history_head_view(record.current)
+}
+
+/// Decode the serving `head` object of a Bucket Store.
+pub fn head_from_bytes(raw: Bytes) -> Result[HeadView, Error] {
+    let (take captured, _) = history.history_decode_head_attach(raw)?
+    history_head_view(captured.head)
 }
 
 // One-GET read-only head inspection for move/claim settlement (STORE-SPEC
@@ -220,7 +177,7 @@ pub type StreamHeadObservation {
     store: StoreId,
     claim: Claim,
     origin: Option[Origin],
-    live_sid: Option[(u64, u64)]
+    live_sid: Option[host_stream.Id]
 }
 
 pub fn observe_stream_head(
@@ -231,14 +188,10 @@ pub fn observe_stream_head(
     let Some((take head, live_sid)) = checked_open_head(mut client, expect, op_ms)? else {
         return Ok(None)
     }
-    let origin = match head.origin {
-        Some(o) => Some(origin_from_history(o)?),
-        None => None,
-    }
     Ok(Some(StreamHeadObservation(
-        store: store_key_from_rep(head.store),
-        claim: claim_from_pair(head.pair)?,
-        origin: take origin,
+        store: head.store,
+        claim: head.pair,
+        origin: head_origin(head),
         live_sid,
     )))
 }
@@ -247,27 +200,22 @@ fn checked_open_head(
     mut client: s3.Client,
     expect: Option[StoreId],
     op_ms: u64,
-) -> Result[Option[(history.HistoryHead, Option[(u64, u64)])], Error] waits {
+) -> Result[Option[(history.HistoryHead, Option[host_stream.Id])], Error] waits {
     let deadline = s3.deadline_after_ms(client, op_ms)
-    let mut scratch = failure_result_from_rep(manifest.disk_read_buffer(history.HISTORY_HEAD_ROOM))?
+    let mut scratch = manifest.disk_read_buffer(history.HISTORY_HEAD_ROOM)?
     match history.history_fetch_head_bytes(mut client, "head", mut scratch, deadline) {
         Ok(_) => (),
         Error(Remote(NotFound)) => return Ok(None),
-        Error(take problem) => return Error(failure_from_rep(take problem)),
+        Error(take problem) => return Error(take problem),
     }
-    let expected = optional_store_key_to_rep(expect)
-    if let Some(
-        removed,
-    ) = failure_result_from_rep(history.history_decode_place_tombstone(scratch, client))? {
-        failure_result_from_rep(manifest.check_expected_store(expected, removed.store))?
+    let expected = expect
+    if let Some(removed) = history.history_decode_place_tombstone(scratch, client)? {
+        manifest.check_expected_store(expected, removed.store)?
         return Error(PlaceRemoved)
     }
-    let (
-        take capture,
-        take attach,
-    ) = failure_result_from_rep(history.history_decode_head_attach(scratch))?
-    failure_result_from_rep(manifest.check_expected_store(expected, capture.head.store))?
-    failure_result_from_rep(history.history_check_namespace(capture, client))?
+    let (take capture, take attach) = history.history_decode_head_attach(scratch)?
+    manifest.check_expected_store(expected, capture.head.store)?
+    history.history_check_namespace(capture, client)?
     Ok(Some((capture.head, format.attach_live_sid(attach))))
 }
 
@@ -275,7 +223,7 @@ fn checked_open_head(
 // from one fresh GET of `store`'s head through the caller's trusted client.
 // `predecessor` is the pair the Permit named and `attempt` its unique id.
 // Open: the head still names `predecessor`, so the H may yet apply and the
-// permit stays outstanding. Won(e): `ORIGIN.permit_attempt` is `attempt` and
+// permit stays outstanding. Won(e): the head's effective permit is `attempt` and
 // the permit installed exactly `predecessor.epoch + 1`, a receipt that
 // survives the winner's later Continue/Adopt claims; it describes a
 // historical claim and confers no present writer authority. Dead names the
@@ -285,7 +233,7 @@ pub fn settle_permit(
     mut client: s3.Client,
     store: StoreId,
     predecessor: Claim,
-    attempt: Bytes,
+    attempt: AttemptId,
     op_ms: u64,
 ) -> Result[HeadSettlement, Error] waits {
     let Some((take head, _)) = checked_open_head(mut client, Some(store), op_ms)? else {
@@ -294,45 +242,25 @@ pub fn settle_permit(
     history_settle(head, predecessor, attempt)
 }
 
-fn claim_holder_matches(holder: types.StoreKey, bytes_in: Bytes) -> bool {
-    list.len(bytes_in) == 16
-        && format.read_le(bytes_in, 0, 8) == holder.hi
-        && format.read_le(bytes_in, 8, 8) == holder.lo
-}
-
-fn attempt_bytes_match(bytes_in: Bytes, raw: Inline[u8, 16]) -> bool {
-    if list.len(bytes_in) != 16 {
-        return false
-    }
-    for i in 0u64 .. 16 {
-        if bytes_in[i] != raw[i] {
-            return false
-        }
-    }
-    true
-}
-
 fn history_settle(
     head: history.HistoryHead,
     predecessor: Claim,
-    attempt: Bytes,
+    attempt: AttemptId,
 ) -> Result[HeadSettlement, Error] {
-    if head.pair.epoch == predecessor.epoch
-        && claim_holder_matches(head.pair.holder, predecessor.holder) {
+    if head.pair == predecessor {
         return Ok(HeadOpen)
     }
     if head.pair.epoch <= predecessor.epoch {
-        return Error(failure_from_rep(format.disk_fault("head", 72, Regressed)))
+        return Error(format.disk_fault("head", 72, Regressed))
     }
     if let Some(o) = head.origin {
         if let Some(effective) = history.history_origin_effective_permit(o) {
-            if effective.epoch == predecessor.epoch + 1
-                && attempt_bytes_match(attempt, effective.attempt) {
+            if effective.epoch == predecessor.epoch + 1 && effective.attempt == attempt {
                 return Ok(HeadWon(effective.epoch))
             }
         }
     }
-    Ok(HeadDead(claim_from_pair(head.pair)?))
+    Ok(HeadDead(head.pair))
 }
 
 fn object_follow_replay(
@@ -346,14 +274,8 @@ fn object_follow_replay(
             fail("object follower missing remote head")
         }
         if latest.checkpoint.seq <= old.current.entry.seq {
-            let initial = failure_result_from_rep(host_stream.resume_follow_state(
-                old_capture.state,
-                old,
-            ))?
-            failure_result_from_rep(catalog.over_ceiling(
-                failure_result_from_rep(journal.journal_account(initial))?,
-                ceiling,
-            ))?
+            let initial = host_stream.resume_follow_state(old_capture.state, old)?
+            catalog.over_ceiling(journal.journal_account(initial)?, ceiling)?
             return history_rebase_suffix(
                 mut source,
                 latest,
@@ -413,7 +335,7 @@ fn object_follow_capture(
                 if let Ok(Some(newer)) = view selected {
                     if newer.state.tips[0].head < old.state.tips[0].head {
                         return Error(Behind(Position(
-                            store: store_key_from_rep(old.store),
+                            store: old.store,
                             branch: 0,
                             version: old.state.tips[0].head,
                         )))
@@ -440,28 +362,21 @@ fn object_follow_capture_attempt(
             Ok(list.with_capacity(history.HISTORY_HEAD_ROOM))
         },
     )?
-    let fetched = failure_result_from_rep(object_writer.object_follow_head(
-        mut source,
-        previous,
-        mut scratch,
-    ))?
+    let fetched = object_writer.object_follow_head(mut source, previous, mut scratch)?
     let Some((take head_capture, tag)) = take fetched else {
         return Ok(None)
     }
     let latest = head_capture.head
-    failure_result_from_rep(manifest.check_expected_store(
-        optional_store_key_to_rep(expected),
-        latest.store,
-    ))?
+    manifest.check_expected_store(expected, latest.store)?
     let old_charge = if let Some(old_capture) = previous {
         let Some(old) = view old_capture.remote else {
             fail("object follower missing remote head")
         }
         if latest.checkpoint.seq <= old.current.entry.seq {
-            failure_result_from_rep(history.observe_follow_head(mut source, latest))?
+            history.observe_follow_head(mut source, latest)?
         }
         if latest.floor < old.current.floor || latest.entry.seq < old.current.entry.seq {
-            return Error(failure_from_rep(format.disk_fault("head", 72, Order)))
+            return Error(format.disk_fault("head", 72, Order))
         }
         if history.history_ref_matches(latest.entry, old.current.entry) {
             return disk_allocation(
@@ -501,7 +416,7 @@ fn object_follow_capture_attempt(
             available: ceiling,
         )))),
         Error(HistoryMissing(take file, missing_seq)) => {
-            let witness = failure_result_from_rep(history.history_witness(
+            let witness = history.history_witness(
                 mut source.client,
                 latest,
                 None,
@@ -509,13 +424,13 @@ fn object_follow_capture_attempt(
                 missing_seq,
                 mut scratch,
                 source.deadline,
-            ))?
+            )?
             if let HistoryEvicted(newer) = witness {
                 return Error(Reclaimed(newer.head.floor))
             }
             if let Some(old_capture) = previous {
                 return Error(Behind(Position(
-                    store: store_key_from_rep(old_capture.store),
+                    store: old_capture.store,
                     branch: 0,
                     version: old_capture.state.tips[0].head,
                 )))
@@ -524,7 +439,7 @@ fn object_follow_capture_attempt(
         },
         Error(take problem) => return Error(take problem),
     }
-    let resident = failure_result_from_rep(journal.journal_account(replay))?
+    let resident = journal.journal_account(replay)?
     let pager.JournalReplay(state: take built, next_node, tiered, limits, ..) = take replay
     let remote = host_stream.ObjectFollowHead(
         current: latest,
@@ -537,13 +452,13 @@ fn object_follow_capture_attempt(
         live_next_seq: 0,
     )
     Ok(Some(
-        failure_result_from_rep(object_writer.follow_capture(
-            store_key_to_rep(store_key_from_rep(latest.store)),
+        object_writer.follow_capture(
+            latest.store,
             take built,
             resident,
             Some(remote),
             source.replay_domain,
-            failure_result_from_rep(catalog.stamp_after(next_node))?,
-        ))?,
+            catalog.stamp_after(next_node)?,
+        )?,
     ))
 }

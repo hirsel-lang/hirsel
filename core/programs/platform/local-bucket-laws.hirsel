@@ -137,7 +137,7 @@ fn run_local_bucket_law(
             max_parked: Some(64u32),
         )
         Some(store.StreamPlan(
-            sid: store.HostStreamId(hi: 7u64, lo: 11u64),
+            sid: store.host_stream.Id(hi: 7u64, lo: 11u64),
             prefix: string.from("streams"),
             batching: store.Batching(max_wait_ms: Some(0u64), max_batch_bytes: Some(16781392u64)),
             stream: take limits,
@@ -251,29 +251,30 @@ fn run_local_bucket_law(
         "bucket",
         15000,
     )
-    let mut client = result
-        .unwrap(local.bucket_root_client(tasks, net, clock, random, reader, lanes))
-    let due = s3.deadline_after_ms(client, 15000)
-    let mut raw: Bytes = list.with_capacity(store.history.HISTORY_HEAD_ROOM)
-    let _ = result.unwrap(store.history.history_fetch_head(mut client, mut raw, due))
-    let head = result.unwrap(store.history.history_decode_head(raw)).head
-    let (mark, _) = result.unwrap(store.history.history_checkpoint(mut client, head, due))
-    let base = result
-        .unwrap(store.history.history_read_manifest(
-        mut client,
-        head.store,
-        mark,
-        head.checkpoint.seq,
-        due,
-    ))
-    let Some(sig) = view base.checkpoint_sig else {
-        fail("local.create produced an unsigned checkpoint")
+    for tenant in [b"local-tenant", b"other-tenant"] {
+        let place = result
+            .unwrap(local.bucket_root_client(tasks, net, clock, random, reader, lanes))
+        let code = result.unwrap(local.bucket_root_client(tasks, net, clock, random, reader, lanes))
+        let mut source: store.RestoreSource = Place(store.PlaceSource(
+            place: take place,
+            code: take code,
+            pool: None,
+            checkpoint: store.CheckpointVerify(
+                signer: clone(signer),
+                deployment: b"local-deployment",
+                tenant: clone(tenant),
+            ),
+            op_ms: 15000,
+        ))
+        // A local Place keeps no horizon. Planning refuses that only after it
+        // verifies the checkpoint signature against this scope.
+        match store.plan_restore(mut source, Latest) {
+            Error(Store(Missing("horizon"))) => assert(tenant == b"local-tenant"),
+            Error(Backup(Unsigned)) => assert(tenant == b"other-tenant"),
+            _ => fail("the created checkpoint signature was not checked against its scope"),
+        }
+        drop(take source)
     }
-    assert(sig.record.manifest_digest == base.manifest_body_digest)
-    assert(sig.record.store_hi == head.store.hi && sig.record.store_lo == head.store.lo)
-    assert(store.format.place_manifest_verified(sig, signer, b"local-deployment", b"local-tenant"))
-    assert(!store.format.place_manifest_verified(sig, signer, b"local-deployment", b"other-tenant"))
-    drop(take client)
     let wanted = kept_keys()
     let first = match local.route(door, id) {
         Ok(take lease) => take lease,
@@ -480,7 +481,7 @@ fn test_local_bucket_janitor_frees_cut_place(
         max_parked: Some(64u32),
     )
     let plan = store.StreamPlan(
-        sid: store.HostStreamId(hi: 7u64, lo: 13u64),
+        sid: store.host_stream.Id(hi: 7u64, lo: 13u64),
         prefix: string.from("streams"),
         batching: store.Batching(max_wait_ms: Some(0u64), max_batch_bytes: Some(16781392u64)),
         stream: take limits,
@@ -1615,13 +1616,8 @@ fn owner_law_install(
     Ok(take identity)
 }
 
-fn continue_claim(epoch: u64, holder: Bytes, attempt: Bytes) -> Bytes {
-    let auth = store.ClaimAuth(
-        expect: Some(store.Claim(epoch: epoch, holder: clone(holder))),
-        expect_progress: None,
-        attempt: clone(attempt),
-        class: Continue,
-    )
+fn continue_claim(claim: store.Claim, attempt: store.AttemptId) -> Bytes {
+    let auth = store.ClaimAuth(expect: Some(claim), expect_progress: None, attempt, class: Continue)
     let codec: std.codec.Codec[store.ClaimAuth] = std.codec.of()
     let mut raw: Bytes = list.new()
     let _ = std.codec.encode(codec, mut raw, auth)
@@ -1648,20 +1644,15 @@ fn owner_law_control(
     )
 }
 
-fn deposed_by(refusal: runner.HostReply, epoch: u64, holder: Bytes, attempt: Bytes) -> bool {
+fn deposed_by(refusal: runner.HostReply, claim: store.Claim, attempt: store.AttemptId) -> bool {
     match refusal {
         PlaceDeposed(
-            e,
-            h,
+            by,
             Some(origin),
-        ) => e == epoch
-            && h == holder
-            && origin.epoch == epoch
+        ) => by == claim
+            && origin.epoch == claim.epoch
             && origin.attempt == attempt
-            && match origin.class {
-                Continue => true,
-                _ => false,
-            },
+            && store.proof_class(origin.proof) == Continue,
         _ => false,
     }
 }
@@ -1677,7 +1668,7 @@ fn run_owner_claim_law(
     let seed_auth = store.ClaimAuth(
         expect: None,
         expect_progress: None,
-        attempt: fill(16u64, 1u8),
+        attempt: store.AttemptId(lo: 1, hi: 2),
         class: Adopt,
     )
     let Ok(
@@ -1689,9 +1680,7 @@ fn run_owner_claim_law(
     let Ok(binding) = owner_law_install(mut seeded, tasks, 1u64, 1048576u64) else {
         return Error("12: activation 1 was not installed")
     }
-    let Ok(
-        store.Claim(epoch: start_epoch, holder: take start_holder),
-    ) = store.claim_of(seeded) else {
+    let Ok(start) = store.claim_of(seeded) else {
         return Error("12: the seeded Store has no claim")
     }
     let id = store.identity(seeded)
@@ -1699,10 +1688,10 @@ fn run_owner_claim_law(
         return Error("12: the seeded Store did not close")
     }
     let store_id = (id.hi, id.lo)
-    let a1 = fill(16u64, 0xa1u8)
+    let a1 = store.AttemptId(lo: 0xa1, hi: 0xa2)
     let mut owner = match runner.open_group_store(
         owner_law_backing(net, endpoint, key),
-        owner_law_control(store_id, binding, continue_claim(start_epoch, start_holder, a1)),
+        owner_law_control(store_id, binding, continue_claim(start, a1)),
         tasks,
         clock,
         random,
@@ -1710,16 +1699,16 @@ fn run_owner_claim_law(
         Ok(take db) => take db,
         Error(_) => return Error("12: the owner's seated open under the row's claim was refused"),
     }
-    let Ok(store.Claim(epoch: held_epoch, holder: take held_holder)) = store.claim_of(owner) else {
+    let Ok(held) = store.claim_of(owner) else {
         return Error("12: the owner holds no claim")
     }
-    if held_epoch <= start_epoch {
+    if held.epoch <= start.epoch {
         return Error("12: the owner opened without claiming the head")
     }
     let before = list_bucket_keys(net, tasks, clock, random, endpoint, secret.share(key))
     match runner.open_group_store(
         owner_law_backing(net, endpoint, key),
-        owner_law_control(store_id, binding, continue_claim(start_epoch, start_holder, a1)),
+        owner_law_control(store_id, binding, continue_claim(start, a1)),
         tasks,
         clock,
         random,
@@ -1728,7 +1717,7 @@ fn run_owner_claim_law(
             let _ = store.close(take stray)
             return Error("12: a second open under a spent claim opened the Store")
         },
-        Error((take answer, _)) => if !deposed_by(answer, held_epoch, held_holder, a1) {
+        Error((take answer, _)) => if !deposed_by(answer, held, a1) {
             return Error("12: the second open was not refused PlaceDeposed with the owner's head")
         },
     }
@@ -1745,7 +1734,7 @@ fn run_owner_claim_law(
     }
     match runner.open_group_store(
         owner_law_backing(net, endpoint, key),
-        owner_law_control(store_id, binding, continue_claim(start_epoch, start_holder, a1)),
+        owner_law_control(store_id, binding, continue_claim(start, a1)),
         tasks,
         clock,
         random,
@@ -1754,14 +1743,14 @@ fn run_owner_claim_law(
             let _ = store.close(take stray)
             return Error("12: a stale pair opened the Store after the owner's commit")
         },
-        Error((take answer, _)) => if !deposed_by(answer, held_epoch, held_holder, a1) {
+        Error((take answer, _)) => if !deposed_by(answer, held, a1) {
             return Error("12: a stale open after the commit did not report the owner's ORIGIN")
         },
     }
     let next = store.ClaimAuth(
-        expect: Some(store.Claim(epoch: held_epoch, holder: clone(held_holder))),
+        expect: Some(held),
         expect_progress: None,
-        attempt: fill(16u64, 0xa2u8),
+        attempt: store.AttemptId(lo: 0xa3, hi: 0xa4),
         class: Continue,
     )
     let Ok(

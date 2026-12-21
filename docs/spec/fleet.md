@@ -33,9 +33,9 @@ candidates, attached-stream janitors and explicit repairs) carries a `ClaimAuth`
 in `store.Opening.claim_auth` (STORE-SPEC §12.3 "ClaimAuth"):
 
 ```text
-pub type Claim: codec + key + shareable + cross { epoch: u64, holder: Bytes }   // holder: 16 bytes
+pub type Claim: codec + key + shareable + cross { epoch: u64, holder: HolderId }   // holder: { hi: u64, lo: u64 }
 pub type ClaimClass: codec + key + shareable + cross = Permit | Continue | Adopt
-pub type ClaimAuth: codec + key + shareable + cross { expect: Option[Claim], expect_progress: Option[u64], attempt: Bytes, class: ClaimClass }   // attempt: 16 bytes
+pub type ClaimAuth: codec + key + shareable + cross { expect: Option[Claim], expect_progress: Option[u64], attempt: AttemptId, class: ClaimClass }   // attempt: { lo: u64, hi: u64 }
 ```
 
 - **Checked before any write.** The store checks `expect` against the head's `(epoch, holder)`
@@ -63,9 +63,9 @@ The claim's head replace (`H`) writes a 49-byte `ORIGIN` frame (kind `0x00E0`, `
 atomically with the new `(epoch, holder)` pair. It is part of Store Format 11.
 
 ```text
-pub type Origin: codec + key + shareable + cross {
-    epoch: u64, attempt: Bytes, class: ClaimClass, permit_epoch: u64, permit_attempt: Bytes
-}
+pub type PriorPermit: codec + key + shareable + cross { epoch: u64, attempt: AttemptId }
+pub type OriginProof: codec + key + shareable + cross = Permit | Continue(Option[PriorPermit]) | Adopt(Option[PriorPermit])
+pub type Origin: codec + key + shareable + cross { epoch: u64, attempt: AttemptId, proof: OriginProof }
 ```
 
 Wire payload layout (49 bytes, little-endian):
@@ -103,7 +103,7 @@ namespace, and writes nothing:
 
 ```text
 pub type HeadSettlement: codec + key + shareable + cross = HeadOpen | HeadWon(u64) | HeadDead(Claim)
-pub fn settle_permit(mut client: s3.Client, store: StoreId, predecessor: Claim, attempt: Bytes, op_ms: u64) -> Result[HeadSettlement, Error] waits
+pub fn settle_permit(mut client: s3.Client, store: StoreId, predecessor: Claim, attempt: AttemptId, op_ms: u64) -> Result[HeadSettlement, Error] waits
 ```
 
 | Fresh head read | Settlement | Controller action |
@@ -186,7 +186,7 @@ pub fn place_head(mut client: s3.Client, expect: Option[store.StoreId], op_ms: u
 ### Deposed end cause
 
 Runner adds one end cause, `Deposed(store.Claim, Option[store.Origin])`, answered to the host
-as `PlaceDeposed(epoch, holder, origin)`. Only an open refused `Superseded(actual, origin, progress)` ends
+as `PlaceDeposed(claim, origin)`. Only an open refused `Superseded(actual, origin, progress)` ends
 `Deposed(actual, origin)`, because only it names the successor. A running writer's `Fenced(e)`
 names no holder and stays an ordinary error; the host's next launch with the same auth is
 refused `Superseded` before any write and ends `Deposed`. On `PlaceDeposed` the platform
@@ -210,7 +210,7 @@ group presents it and nothing else:
   expected one (`GroupRow.moved`);
 - otherwise `Continue(expect = the recorded pair, attempt = a)`, where `a` is 16 bytes the
   host draws from `Random` in the transaction that records the pair (`GroupRow.store_claim`,
-  `GroupRow.claim_attempt`). Every start over that pair carries the same `a`, as every start
+  a `RecordedClaim`). Every start over that pair carries the same `a`, as every start
   under one permit carries the permit's attempt. Holders stay fresh per physical open, so two
   starts with one attempt never write equal head bytes.
 
@@ -252,14 +252,14 @@ counter. Two hosts that each run group `a` at incarnation 1 count the same gener
 derived attempts would be equal on both.
 
 **The rule.** When a start that presented claim `c` reports
-`PlaceDeposed(epoch, holder, Some(origin))`, the host adopts the pair only when both hold:
+`PlaceDeposed(claim, Some(origin))`, the host adopts the pair only when both hold:
 
-- `origin.class == c.class`;
+- the class of `origin.proof` is `c.class`;
 - `origin.attempt == c.attempt`.
 
 The Store ID was already checked by the open (`o.expect`, RUNNER-SPEC §14.5), and a head of
 another Store is `Foreign`, never `Superseded`. To adopt, one host transaction rechecks the
-group's incarnation and that the row's claim is still `c`, records `(epoch, holder)` as the
+group's incarnation and that the row's claim is still `c`, records `claim` as the
 group's pair for that start's generation, draws a fresh attempt for it, and clears a `Permit`
 the pair is past. The start's end then launches the next generation at once under
 `Continue(expect = (epoch, holder))`. The refused start is not counted unsuccessful
@@ -2231,7 +2231,7 @@ The removal consumes P permanently.
   Place and its stream roots. Before the catalog can give a seated writer or janitor
   access to a stream for P, it needs a controller-signed grant for P, the assigned
   node and incarnation, assignment generation, and exact stream root and
-  `HostStreamId`. The controller commits the grant before releasing it; a host-requested
+  `host_stream.Id`. The controller commits the grant before releasing it; a host-requested
   Place's first grant commits in the transaction that issues the Place. It
   checks the Place's complete grant history and refuses a different root or
   mixed historical roots. One inventory entry per (P, node, incarnation,

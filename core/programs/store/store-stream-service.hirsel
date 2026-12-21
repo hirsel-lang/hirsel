@@ -9,7 +9,7 @@ const STREAM_REG_ATTEMPTS: u64 = 8
 
 // Every stream object sits under `s-<sid>/` in the stream root, the prefix of
 // the client the lane holds (§12.11.1).
-pub fn stream_dir(sid: types.HostStreamIdRep) -> String {
+pkg fn stream_dir(sid: Id) -> String {
     let mut dir = string.with_capacity(36)
     string.push(mut dir, "s-")
     string.push_uint(mut dir, sid.hi, 16, 16, '0')
@@ -18,7 +18,7 @@ pub fn stream_dir(sid: types.HostStreamIdRep) -> String {
     take dir
 }
 
-pub fn stream_key(dir: String, name: String) -> String {
+pkg fn stream_key(dir: String, name: String) -> String {
     let mut key = string.with_capacity(string.byte_len(dir) + string.byte_len(name))
     string.push(mut key, dir)
     string.push(mut key, name)
@@ -28,7 +28,7 @@ pub fn stream_key(dir: String, name: String) -> String {
 // One Place's frames in a created batch whose ack is not yet decided.
 type PendingSlice: send {
     seq: u64,
-    store: types.StoreKey,
+    store: store.StoreId,
     epoch: u64
 }
 
@@ -36,7 +36,7 @@ type PendingSlice: send {
 // outstanding (§12.11.4).
 type SliceDecision: send {
     seq: u64,
-    store: types.StoreKey,
+    store: store.StoreId,
     epoch: u64,
     acked: bool
 }
@@ -46,13 +46,13 @@ type SliceDecision: send {
 // wrote. `pending` are the slices of created batches not yet decided, and
 // `stalled` the (store, epoch) pairs a register row stalls. A latched lane
 // writes nothing more (§12.11.10).
-pub type StreamLane {
+pkg type StreamLane {
     dir: String,
-    sid: types.HostStreamIdRep,
+    sid: Id,
     authority_kind: u8,
     max_rows: u64,
     inc: u64,
-    holder: types.StoreKey,
+    holder: store.HolderId,
     seq: u64,
     reg: format.StreamRegister,
     tag: s3.ETag,
@@ -60,26 +60,31 @@ pub type StreamLane {
     compare: Bytes,
     pending: List[PendingSlice],
     stalled: List[PendingSlice],
-    latched: Option[status.StreamLatch],
+    latched: Option[store.StreamLatch],
     fence: Option[FenceProbe]
 }
 
 // A won election's terminal-fence probe of `old_inc` (§12.11.7 step 4): every
 // seq in `[start, present]` exists and `absent`, once seen, did not. It stays
 // with the lane until TERM lands, so a retried election resumes it.
-pub type FenceProbe: send {
+pkg type FenceProbe: send {
     old_inc: u64,
     start: u64,
     present: u64,
     absent: Option[u64]
 }
 
-pub fn stream_lane(
-    sid: types.HostStreamIdRep,
+/// A lane that reads batches and takes no hold in the register.
+pkg fn stream_reader_lane(sid: Id, authority_kind: u8) -> Result[StreamLane, store.Error] {
+    stream_lane(sid, authority_kind, 2, store.HolderId(hi: 0, lo: 0))
+}
+
+pkg fn stream_lane(
+    sid: Id,
     authority_kind: u8,
     max_rows: u64,
-    holder: types.StoreKey,
-) -> Result[StreamLane, types.Failure] {
+    holder: store.HolderId,
+) -> Result[StreamLane, store.Error] {
     let room = format.REG_LIMIT + 88 + format.BINDING_BYTES
     let body: Bytes = types.capacity(
         bound bytes (room + 64) {
@@ -95,7 +100,7 @@ pub fn stream_lane(
         rev: 0,
         sid: sid,
         inc: 0,
-        holder: types.StoreKey(hi: 0, lo: 0),
+        holder: store.HolderId(hi: 0, lo: 0),
         collecting: false,
         low_inc: 0,
         low_seq: 0,
@@ -126,25 +131,25 @@ pub fn stream_lane(
     ))
 }
 
-fn stream_latch(mut lane: StreamLane, cause: status.StreamLatch) -> types.Failure {
+fn stream_latch(mut lane: StreamLane, cause: store.StreamLatch) -> store.Error {
     lane.latched = Some(cause)
     Latched(cause)
 }
 
-fn stream_latched(lane: StreamLane) -> Result[(), types.Failure] {
+fn stream_latched(lane: StreamLane) -> Result[(), store.Error] {
     match lane.latched {
         Some(cause) => Error(Latched(cause)),
         None => Ok(()),
     }
 }
 
-pub fn stream_reg_fetch_once(
+pkg fn stream_reg_fetch_once(
     mut client: s3.Client,
     dir: String,
-    sid: types.HostStreamIdRep,
+    sid: Id,
     max_rows: u64,
     deadline: u64,
-) -> Result[format.StreamRegister, types.Failure] waits {
+) -> Result[format.StreamRegister, store.Error] waits {
     let key = types.capacity(
         bound bytes format.round8(string.byte_len(dir) + 3) {
             stream_key(dir, "reg")
@@ -174,7 +179,7 @@ pub fn stream_reg_fetch_once(
     manifest.stream_register_decode(raw, sid, 0)
 }
 
-fn stream_stalled(lane: StreamLane, store: types.StoreKey, epoch: u64) -> bool {
+fn stream_stalled(lane: StreamLane, store: store.StoreId, epoch: u64) -> bool {
     for p in lane.stalled {
         if types.same(p.store.hi, p.store.lo, store.hi, store.lo) && p.epoch == epoch {
             return true
@@ -185,11 +190,11 @@ fn stream_stalled(lane: StreamLane, store: types.StoreKey, epoch: u64) -> bool {
 
 // An unconditional GET of `reg` (§12.11.3 rule 2). A 404 after creation is
 // `Corrupt(Absent)`; a body below the rev already seen is `Regressed`.
-pub fn stream_reg_read(
+pkg fn stream_reg_read(
     mut lane: StreamLane,
     mut client: s3.Client,
     deadline: u64,
-) -> Result[(), types.Failure] waits {
+) -> Result[(), store.Error] waits {
     let key = types.capacity(
         bound bytes format.round8(string.byte_len(lane.dir) + 3) {
             stream_key(lane.dir, "reg")
@@ -223,19 +228,19 @@ pub fn stream_reg_read(
 // `ClearEpoch` removes every row for (store, epoch < observed_epoch) (rule c).
 // `ClearDetached` removes every row for (store, epoch <= observed_epoch) once
 // the head at observed_epoch no longer names (S, inc) as live (rule f).
-pub type RegIntent: send =
+pkg type RegIntent: send =
     Hold(format.RegRow, u64)
-    | Abandon(types.StoreKey)
-    | Unhold(List[types.StoreKey])
-    | ClearEpoch(types.StoreKey, u64)
-    | ClearDetached(types.StoreKey, u64)
-    | Checkpoint(u64, u64, format.RegIndex, Option[types.StoreKey])
+    | Abandon(format.LaneToken)
+    | Unhold(List[format.LaneToken])
+    | ClearEpoch(store.StoreId, u64)
+    | ClearDetached(store.StoreId, u64)
+    | Checkpoint(u64, u64, format.RegIndex, Option[store.StoreId])
 
 // `Moved`: the register's incarnation rose past the one a hold was taken
 // against, so no row was written and the claim takes the no-hold rule.
-pub type RegWrite = Written | Moved
+pkg type RegWrite = Written | Moved
 
-pub fn stream_hold_rev(reg: format.StreamRegister, token: types.StoreKey) -> Option[u64] {
+pkg fn stream_hold_rev(reg: format.StreamRegister, token: format.LaneToken) -> Option[u64] {
     for row in reg.rows {
         if types.same(row.token.hi, row.token.lo, token.hi, token.lo) {
             return Some(row.rev_hold)
@@ -244,7 +249,7 @@ pub fn stream_hold_rev(reg: format.StreamRegister, token: types.StoreKey) -> Opt
     None
 }
 
-fn stream_token_in(tokens: List[types.StoreKey], token: types.StoreKey) -> bool {
+fn stream_token_in(tokens: List[format.LaneToken], token: format.LaneToken) -> bool {
     for t in tokens {
         if types.same(t.hi, t.lo, token.hi, token.lo) {
             return true
@@ -319,9 +324,9 @@ fn stream_intent_apply(
     intent: RegIntent,
     base: format.StreamRegister,
     max_rows: u64,
-) -> Result[format.StreamRegister, types.Failure] {
+) -> Result[format.StreamRegister, store.Error] {
     let mut built = manifest.disk_allocation(
-        scoped fn() -> Result[format.StreamRegister, types.Failure] {
+        scoped fn() -> Result[format.StreamRegister, store.Error] {
             Ok(clone(base))
         },
     )?
@@ -427,18 +432,18 @@ fn stream_intent_moved(intent: RegIntent, reg: format.StreamRegister, inc: u64) 
     }
 }
 
-pub fn stream_reg_write(
+pkg fn stream_reg_write(
     mut lane: StreamLane,
     mut client: s3.Client,
     intent: RegIntent,
     deadline: u64,
-) -> Result[RegWrite, types.Failure] waits {
+) -> Result[RegWrite, store.Error] waits {
     let result = stream_reg_write_if(
         mut lane,
         mut client,
         intent,
         deadline,
-        scoped fn(mut c: s3.Client) -> Result[bool, types.Failure] {
+        scoped fn(mut c: s3.Client) -> Result[bool, store.Error] {
             Ok(true)
         },
     )?
@@ -450,8 +455,8 @@ fn stream_reg_write_if(
     mut client: s3.Client,
     intent: RegIntent,
     deadline: u64,
-    authorize: scoped fn(mut s3.Client) -> Result[bool, types.Failure] waits,
-) -> Result[Option[RegWrite], types.Failure] waits {
+    authorize: scoped fn(mut s3.Client) -> Result[bool, store.Error] waits,
+) -> Result[Option[RegWrite], store.Error] waits {
     stream_latched(lane)?
     if stream_intent_moved(intent, lane.reg, lane.inc) {
         return Ok(Some(Moved))
@@ -529,13 +534,13 @@ fn stream_reg_write_if(
 fn stream_fence_incarnation(
     mut client: s3.Client,
     dir: String,
-    sid: types.HostStreamIdRep,
+    sid: Id,
     authority_kind: u8,
     mut probe: FenceProbe,
     mut body: Bytes,
     mut compare: Bytes,
     deadline: u64,
-) -> Result[u64, types.Failure] waits {
+) -> Result[u64, store.Error] waits {
     let old_inc = probe.old_inc
     let mut name = string.with_capacity(48)
     let mut term = 0u64
@@ -637,7 +642,7 @@ fn stream_elect_with_check(
     collecting: bool,
     trigger: Option[CollectingTrigger],
     deadline: u64,
-) -> Result[StreamElection, types.Failure] waits {
+) -> Result[StreamElection, store.Error] waits {
     if let Some(_) = lane.fence {
         return stream_elect_resume(mut lane, mut client, deadline)
     }
@@ -645,7 +650,7 @@ fn stream_elect_with_check(
     let reg = stream_key(lane.dir, "reg")
     match stream_reg_read(mut lane, mut client, deadline) {
         Ok(()) => (),
-        Error(Corrupt(types.FaultRep(why: Absent, ..))) => {
+        Error(Corrupt(store.Fault(why: Absent, ..))) => {
             if collecting {
                 return Ok(ElectionSkipped)
             }
@@ -662,7 +667,7 @@ fn stream_elect_with_check(
                 rev: 1,
                 sid: lane.sid,
                 inc: 0,
-                holder: types.StoreKey(hi: 0, lo: 0),
+                holder: store.HolderId(hi: 0, lo: 0),
                 collecting: false,
                 low_inc: 0,
                 low_seq: 0,
@@ -704,7 +709,7 @@ fn stream_elect_with_check(
             break
         }
         let mut elected = manifest.disk_allocation(
-            scoped fn() -> Result[format.StreamRegister, types.Failure] {
+            scoped fn() -> Result[format.StreamRegister, store.Error] {
                 Ok(clone(lane.reg))
             },
         )?
@@ -777,7 +782,7 @@ fn stream_elect_fence(
     mut lane: StreamLane,
     mut client: s3.Client,
     deadline: u64,
-) -> Result[StreamElection, types.Failure] waits {
+) -> Result[StreamElection, store.Error] waits {
     let Some(pending) = replace(mut lane.fence, None) else {
         return Ok(Elected(None))
     }
@@ -807,7 +812,7 @@ fn stream_elect_resume(
     mut lane: StreamLane,
     mut client: s3.Client,
     deadline: u64,
-) -> Result[StreamElection, types.Failure] waits {
+) -> Result[StreamElection, store.Error] waits {
     stream_reg_read(mut lane, mut client, deadline)?
     if lane.reg.inc != lane.inc || lane.reg.holder != lane.holder {
         lane.fence = None
@@ -838,11 +843,11 @@ fn stream_fence_progressed(before: Option[(u64, u64)], after: Option[(u64, u64)]
 
 // Service start (§12.11.7): elects, and resumes a won election's fence probe
 // with a fresh `op_ms` for as long as each attempt narrows its bracket.
-pub fn stream_start_elect(
+pkg fn stream_start_elect(
     mut lane: StreamLane,
     mut client: s3.Client,
     op_ms: u64,
-) -> Result[Option[u64], types.Failure] waits {
+) -> Result[Option[u64], store.Error] waits {
     loop forever {
         let before = stream_fence_bracket(lane)
         let outcome = stream_elect(mut lane, mut client, false, s3.deadline_after_ms(client, op_ms))
@@ -859,18 +864,18 @@ fn stream_elect(
     mut client: s3.Client,
     collecting: bool,
     deadline: u64,
-) -> Result[Option[u64], types.Failure] waits {
+) -> Result[Option[u64], store.Error] waits {
     match stream_elect_with_check(mut lane, mut client, collecting, None, deadline)? {
         Elected(term) => Ok(term),
         ElectionSkipped => Ok(None),
     }
 }
 
-pub fn stream_start_fresh(
+pkg fn stream_start_fresh(
     mut lane: StreamLane,
     mut client: s3.Client,
     deadline: u64,
-) -> Result[(), types.Failure] waits {
+) -> Result[(), store.Error] waits {
     let _ = stream_elect(mut lane, mut client, false, deadline)?
     Ok(())
 }
@@ -885,7 +890,7 @@ fn stream_batch_put(
     mut client: s3.Client,
     slices: List[format.BatchSlice],
     deadline: u64,
-) -> Result[(), types.Failure] waits {
+) -> Result[(), store.Error] waits {
     let size = format.stream_batch_size(slices) + format.BINDING_BYTES
     types.capacity(list.try_reserve(mut lane.body, size))?
     types.capacity(list.try_reserve(mut lane.compare, size))?
@@ -935,8 +940,8 @@ type AckDecision = Ack | Stall | Superseded
 fn stream_ack_rule(
     reg: format.StreamRegister,
     inc: u64,
-    holder: types.StoreKey,
-    store: types.StoreKey,
+    holder: store.HolderId,
+    store: store.StoreId,
     epoch: u64,
 ) -> AckDecision {
     if reg.inc != inc || !types.same(reg.holder.hi, reg.holder.lo, holder.hi, holder.lo) {
@@ -959,7 +964,7 @@ fn stream_decide(
     mut client: s3.Client,
     mut decided: List[SliceDecision],
     deadline: u64,
-) -> Result[(), types.Failure] waits {
+) -> Result[(), store.Error] waits {
     match stream_reg_read(mut lane, mut client, deadline) {
         Ok(()) => (),
         Error(Corrupt(take fault)) => {
@@ -994,11 +999,11 @@ fn stream_decide(
 
 // Decides the slices a failed read left pending. The next cycle may create a
 // batch only once this has succeeded, so every earlier batch is decided.
-pub fn stream_decide_pending(
+pkg fn stream_decide_pending(
     mut lane: StreamLane,
     mut client: s3.Client,
     deadline: u64,
-) -> Result[List[SliceDecision], types.Failure] waits {
+) -> Result[List[SliceDecision], store.Error] waits {
     stream_latched(lane)?
     let mut decided: List[SliceDecision] = list.new()
     stream_decide(mut lane, mut client, mut decided, deadline)?
@@ -1010,12 +1015,12 @@ pub fn stream_decide_pending(
 // ack rule. `slices` hold no stalled Place (`stream_stalled`). On a failed
 // read the error returns and the slices stay pending for
 // `stream_decide_pending`.
-pub fn stream_cycle(
+pkg fn stream_cycle(
     mut lane: StreamLane,
     mut client: s3.Client,
     slices: List[format.BatchSlice],
     deadline: u64,
-) -> Result[List[SliceDecision], types.Failure] waits {
+) -> Result[List[SliceDecision], store.Error] waits {
     stream_latched(lane)?
     types.capacity(list.try_reserve(mut lane.pending, list.len(slices)))?
     stream_batch_put(mut lane, mut client, slices, deadline)?

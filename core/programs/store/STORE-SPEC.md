@@ -195,7 +195,7 @@ pub type Error: shareable + cross =
     | NotReady(String)             // a read of an index whose record is not Public (index name) (§1.2 "Index states")
     | Drift(String)                // a remove found its index entry absent on a row the index covers; the index is demoted (index name) (§1.2)
     | LimitsDiffer(StoreLimits)
-    | Attached(Option[HostStreamId]) // a non-streamed opener found ATTACH; the value is `live`'s sid, or None under direct service (§12.11)
+    | Attached(Option[host_stream.Id]) // a non-streamed opener found ATTACH; the value is `live`'s sid, or None under direct service (§12.11)
     | Stream(StreamRefusal)        // a host stream configuration refusal (§12.11)
     | Latched(StreamLatch)         // the Place's host stream latched (§12.11.10)
     | UnsupportedDescribeVersion(u32, u32)
@@ -212,7 +212,7 @@ pub type Why: shareable + cross = Checksum | Truncated | Flags | Kind(u64) | Hea
 
 There is **no `Cancelled` case.** A cancellation is a failure that `isolate` does not catch, so it never reaches a caller as a value (C5, §3.7).
 
-**Refusal text.** `refusal_text(e)` is the one line `hirsel store` prints for a refusal. It writes the variant with every payload in constructor form, for example `Missing("steps")`, `Limit(Value)` or `Superseded(Claim(epoch: 4, holder: ab), None, 7)`, then `: ` and what the refusal means. Where this spec names a remedy, the line gives it: `Missing("steps")` says to pass `Some(n)` as steps, and `Limit(Value)` names `store.limits.value`. `Full` is `full_refusal`'s line. `Endpoint`, `Tiered`, `Stream`, `Latched` and `NewStore` add `endpoint_refusal_text`, `tiered_refusal_text`, `stream_refusal_text`, `stream_latch_text` and `new_store_text`. `Remote(e)` holds `s3.error_text(e)`, which shows an S3 status by its code and the reply's `<Code>` and renders nothing else from the reply body. `refusal_name(e)` keeps the bare variant name (law `refusal_text_renders_the_issue_cases`).
+**Refusal text.** `refusal_text(e)` is the one line `hirsel store` prints for a refusal. It writes the variant with every payload in constructor form, for example `Missing("steps")`, `Limit(Value)` or `Superseded(Claim(epoch: 4, holder: ab00000000000000cd00000000000000), None, 7)`, then `: ` and what the refusal means. Where this spec names a remedy, the line gives it: `Missing("steps")` says to pass `Some(n)` as steps, and `Limit(Value)` names `store.limits.value`. `Full` is `full_refusal`'s line. `Endpoint`, `Tiered`, `Stream`, `Latched` and `NewStore` add `endpoint_refusal_text`, `tiered_refusal_text`, `stream_refusal_text`, `stream_latch_text` and `new_store_text`. `Remote(e)` holds `s3.error_text(e)`, which shows an S3 status by its code and the reply's `<Code>` and renders nothing else from the reply body. `refusal_name(e)` keeps the bare variant name (law `refusal_text_renders_the_issue_cases`).
 
 ```hirsel signatures store/store
 pub fn refusal_text(e: Error) -> String
@@ -1231,7 +1231,7 @@ Each law identifies its independent oracle, counterexample and harness. Partial 
 pub type Duty: codec + shareable + send =
     Reclaim | Cut | HeadPoll | IndexBuild | Expiry | Retention | Scrub | Projector(String)
     | StreamRetire | StreamCheckpoint | StreamRegister | StreamSettle(StoreId)
-pub type OwedCause = status.OwedCause  // Permanent | Transient | Capacity | Corrupt | Refused
+pub type OwedCause: codec + shareable + send = Permanent | Transient | Capacity | Corrupt | Refused
 pub type Owed: codec + shareable + send { duty: Duty, cause: OwedCause }
 pub fn attention(db: Db) -> Result[Attention, Error]
 pub fn attention_mark(db: Db) -> (u64, u64)
@@ -2193,8 +2193,8 @@ Reserved kinds follow §2.7's unknown-kind rules. A known kind found in a file o
 **AP1b. Preparation metadata (kind 0x0081).** The 0x0081 payload is the codec encoding (`core/std/api/codec.md`: an integer at its width, little-endian; `Bytes` a u32 count then the bytes; a record its fields in order) of one `PreparedMeta`:
 
 ```text
-PreparedMeta   { base: ExportStamp, target: PreparedTarget, next_table: u32, changes: u64, ranges: u64, plan_digest: Bytes }
-ExportStamp    { attempt: Bytes, store_hi: u64, store_lo: u64, opened: u64, branch: u32, head: u64,
+PreparedMeta   { base: PreparedBase, target: PreparedTarget, next_table: u32, changes: u64, ranges: u64, plan_digest: Bytes }
+PreparedBase   { attempt: Bytes, store_hi: u64, store_lo: u64, opened: u64, branch: u32, head: u64,
                  next_table: u32, activation: u64, binding: Bytes, recipe: Bytes, terminal: u64,
                  end: u64 }
 PreparedTarget { describe: Bytes, release: Bytes, digest: Bytes, resident_limit: u64,
@@ -2208,7 +2208,7 @@ The field offsets use d = |describe|.
 
 The plan digest names the original export base across catch-up rounds. The
 PREPARED file digest binds it. The payload is 324 + d + q bytes, with 156 bytes
-for ExportStamp, 112 + d + q for the target and 56 for the tail.
+for PreparedBase, 112 + d + q for the target and 56 for the tail.
 - **Writer.** `prepare` stores NEW's effective options, the values NEW's open will use with every default filled in, never the caller's raw settings. It encodes the metadata into one buffer before it opens PREPARED and compares that buffer's actual length, not a formula, with the kind limit 1,048,832. Longer is `Scratch(Limit(Value))`, the built writer's mapping, and no PREPARED is created. With the fixed 324 bytes and `limits` `None`, the longest `describe` that fits is 1,048,508 bytes.
 - **Reader.** The import reads the frame head, refuses a payload length n over 1,048,832 before it reads the payload (§2.7), decodes one `PreparedMeta` that consumes exactly n bytes (bytes left over, or a field that ends early, are `ImportMalformed`), and checks the built field rules above. It does not range-check the four target values itself. They are checked by T10's step 1, exactly as NEW's open would check them.
 - **Binding.** Install's T10 checks, its AP21 run, the cut that emits NEW's layout and the account check use exactly these four decoded values (§11.1 T10).
@@ -3214,7 +3214,7 @@ pub fn shared_resident_bytes(cap: SharedCapture) -> u64
 - **Unit-local readers and capture identity.** Each `SharedCapture` carries a fresh `Unique` `capture_id` (`MEM-18`, `cross + key`). `share_capture(cap)` calls `shared.share` (O(1), 0 copies, 0 admissions, 0 crossing content charge). Inside any unit, `shared_read_only(cap)` returns a unit-local `ReadOnly` in O(1) over the shared backing with zero I/O and zero page copies; `read_only_table` / `declare_read_only`, `read_only_reader`, `read_only_snapshot`, `get`, `count_at`, `scan`, `scan_reverse`, `find`, `next`, `scan_page`, `scan_next`, `look`, and the §13.4 scoped leaf visitors all operate directly on `SharedBacking`. A `Reader` from one `SharedCapture` refuses snapshots of any other `SharedCapture`, `Db`, or `Follower` with `Foreign`, and `Db`'s `fork`, `pin`, and cross-domain `changes` refuse a `SharedCapture` snapshot with `Foreign` (`L20`, `L23`).
 - **Lifetime, retention, and `MEM` byte accounting.** The unit that calls `open_shared` or `follower_share` is the **home** unit (`CONC-15`): 100% of `SharedBacking`'s logical charge (`shared_backing_bytes(cap)`, derived from `bytes[T]` and `charge.*` under `MEM-33`, covering the outer `Shared` node, index `List`s, `SlabNode` tree, and every `Shared[Bytes]` slab) is admitted once from home's current limit (`MEM-21`, `MEM-24`) and remains charged to home (or to a home helper's owner after `task.join`, `CONC-15`, `MEM-20`) until the last `SharedCapture`, `ReadOnly`, `Snapshot`, `Rows`, or `SpanRows` referencing it is dropped in any unit. Each reader unit pays on its own limit only for its small unit-local handles (`Reader` block, bound `Table`/`Index` schema readers, and active scan stack). `Reader` holds only `(store, capture_id)` and does not retain `SharedBacking`. `open_shared` releases its shared terminal segment `flock` and closes every `HostFile` before returning, so live readers hold zero fds, zero locks, and zero disk pins and never block checkpoints or compaction.
 - **Crash, cancellation, retirement, and replay.** Cancellation during `open_shared` unwinds at the active `CONC-7` wait, closing all `HostFile`s (releasing any shared fence) and refunding all partial allocations (`FAIL-8`, `MEM-23`). Dropping or faulting a reader unit mechanically decrements `Shared` refcounts (`FAIL-13`) without affecting sibling units; when the last holder drops in a remote unit, `SharedRelease` returns the charge to home (`CONC-15`). A process `SIGKILL` leaves no on-disk lock or reader-slot state to recover. Crossing a `SharedCapture` across units follows `CONC-15`'s `Shared` holder arrival replay (uncharged stand-in node when home's layout is registered, `FOREIGN_SHARED` refusal on isolated foreign-unit replay with nested owners).
-- **Module ownership (`core/programs/store/MODULES.md` v3).** Every public declaration here stays declared in module `"store"` (`PROG-9` identity, MODULES §2): `SharedCapture` (with `shareable + send + cross`), `open_shared`, `share_capture`, `shared_version`, `shared_backing_bytes`, `shared_resident_bytes`, `shared_read_only`, `follower_share`, and `TieredRefusal` with its `Shared` arm. There are no re-exports or aliases; the root declarations are adapters over internal state. The internal representations live lower: `capture.SharedState` (backing and slab packing, Layer 6, L7), the follower tip material in `object_writer` (Layer 8, L9), and the shared reader backend in `read` (Layer 9, L11). Zero new module edges and zero fields added to `Db` or `DiskState`.
+- **Module ownership (`core/programs/store/MODULES.md` v3).** Every public declaration here is declared in module `"store"` (MODULES §2): `SharedCapture` (with `shareable + send + cross`), `open_shared`, `share_capture`, `shared_version`, `shared_backing_bytes`, `shared_resident_bytes`, `shared_read_only`, `follower_share`, and `TieredRefusal` with its `Shared` arm. There are no re-exports or aliases; the root declarations are adapters over internal state. The internal representations live lower: `capture.SharedState` (backing and slab packing, Layer 6, L7), the follower tip material in `object_writer` (Layer 8, L9), and the shared reader backend in `read` (Layer 9, L11). Zero new module edges and zero fields added to `Db` or `DiskState`.
 - **Followers (`§12.5`).** `follower_share(f, b)` freezes branch `b` of `f`'s current durable published capture (matching `snapshot_follower`'s `Foreign`/`Gone`/`Unseen` errors, and refusing stores with any Tiered collection as `Tiered(Shared)`) synchronously on the caller's task and limit — zero I/O, zero replay, and zero effect on the follower worker's grant `N` or `follower_starter_bytes()` (`L85`). Previously issued `SharedCapture`s remain immutable and readable across subsequent `catch_up`, `fresh`, `re-base`, and `FollowerService` close.
 
 ## 12. Authorities, the claim fence, levels and followers
@@ -3278,7 +3278,7 @@ HEAD records the store identity (in its HEADER), the current `activation` and th
 - objects@1 only: if the live client fails §12.2's transport check ("Which endpoints the store accepts"), the result is `Endpoint(Insecure)` or `Endpoint(Unproven)`.
 - sim@1 only: a client that is not a `s3.sim` client is `Endpoint(NotSimulator)`. A `SimLevels` outside §12.2's AUTHORITY ranges (more than 15 weak names, or a name of 0 or over 64 bytes) is `Limit(Name)`, and a name given twice, the strongest included, is `Exists(name)`. Both are refused before any request.
 
-- A head that carries ATTACH (§12.11.2), opened through an Authority that `streamed` did not return, is `Attached(live)`: the live stream's `HostStreamId`, or `None` under direct service. A read-only open, scrub or verify gets the same unless its Authority came from `stream_reader`. A follower also accepts a streamed writer Authority, including one returned by a refused open. It retains the slot and reads through its object link (§12.11.9).
+- A head that carries ATTACH (§12.11.2), opened through an Authority that `streamed` did not return, is `Attached(live)`: the live stream's `host_stream.Id`, or `None` under direct service. A read-only open, scrub or verify gets the same unless its Authority came from `stream_reader`. A follower also accepts a streamed writer Authority, including one returned by a refused open. It retains the slot and reads through its object link (§12.11.9).
 
 None of these is retried by `open`'s claim loop, and none writes a byte.
 
@@ -3504,22 +3504,24 @@ Progress is conditional, and stated as such. An attempt succeeds when its replac
 **ClaimAuth.** Every writer open of an existing objects@1 store, standalone or attached, names the claim it means to replace:
 
 ```hirsel signatures store/store
-pub type Claim: codec + key + shareable + cross { epoch: u64, holder: Bytes }                 // the head pair; holder is 16 bytes
+pub type HolderId: codec + key + shareable + cross { hi: u64, lo: u64 }                       // one opened writer
+pub type AttemptId: codec + key + shareable + cross { lo: u64, hi: u64 }                      // one attempt to claim
+pub type Claim: codec + key + shareable + cross { epoch: u64, holder: HolderId }              // the head pair
 pub type ClaimClass: codec + key + shareable + cross = Permit | Continue | Adopt
-pub type ClaimAuth: codec + key + shareable + cross { expect: Option[Claim], expect_progress: Option[u64], attempt: Bytes, class: ClaimClass }   // opening.claim_auth
+pub type ClaimAuth: codec + key + shareable + cross { expect: Option[Claim], expect_progress: Option[u64], attempt: AttemptId, class: ClaimClass }   // opening.claim_auth
 ```
 
 `history_check_claim_auth` checks it on every iteration of the claim loop, after §12.1's store, namespace, authority and level checks and before any write: before the H replace, an activation install, `slot_attach` or any §12.11 `Held` row. The attached claim (§12.11.5) runs the same check before its hold.
-- `claim_auth = None`, an `attempt` that is not 16 bytes, or an `expect` with epoch 0 or a holder that is not 16 bytes is `Missing("claim_auth")`. There is no default.
-- `expect = Some(pair)`: the head's (epoch, holder) must equal the pair byte for byte, else `Superseded(actual, origin, progress)` with the pair, ORIGIN and entry sequence decoded from the same head bytes (ORIGIN is `None` only at a genesis head, O1). With `expect_progress = None`, the incumbent's advances keep matching as long as its pair stays the same.
+- `claim_auth = None`, or an `expect` with epoch 0, is `Missing("claim_auth")`. There is no default. A holder or an attempt that arrives as raw bytes is checked to be exactly 16 where it is decoded.
+- `expect = Some(pair)`: the head's (epoch, holder) must equal the pair, else `Superseded(actual, origin, progress)` with the pair, ORIGIN and entry sequence decoded from the same head bytes (ORIGIN is `None` only at a genesis head, O1). With `expect_progress = None`, the incumbent's advances keep matching as long as its pair stays the same.
 - `expect = None` is accepted only with class `Adopt` and `expect_progress = None`, else `Missing("claim_auth")`. Adopt is a local operator action on a namespace no Fleet manages (fleet.md); no move envelope may carry it (RUNNER-SPEC §14.6). An Adopt is pinned to the first pair it admits: the open's later iterations check against that pair.
 - Genesis takes `claim_auth` only with both expectations set to `None` (any other is `NotFound`); the genesis head is epoch 1 and carries no ORIGIN.
 - **`Superseded(actual)` before `Attached` and `Lost`.** Whenever a claim, standalone or attached, finds the head claimed away from its pair (step 4's final GET, a witness GET, a Q5 GET that establishes the replace lost, or the attached-path re-check before it would return `Attached`), it returns `Superseded(actual, origin, progress)` from the validated successor's head. A caller that holds the attempt of its own earlier claim can so tell that claim from another claimant's (fleet.md FLT-2 "Own-claim recovery"); the Store itself adopts nothing and writes nothing on this path. The successor is validated as the same Store at this namespace; a head that does not decode, or names another Store, stays `Lost`.
 - **Progress-conditioned claim.** With `expect_progress = Some(p)`, an existing standalone Bucket may be claimed only while its head still matches the expected pair and has entry sequence `p`. A stale sequence returns `Superseded(actual, origin, progress)` before any write, even if the pair still matches. Every recovery witness GET checks both expectations before reading the new head's checkpoint or rebasing. The final GET must return the admitted head bytes, and the replace uses that GET's exact ETag. If either the final GET or the Q5 mismatch witness finds different bytes for this Store, the result is `Superseded`. Q5 still recognizes the claimant's exact replacement bytes as an applied write.
 - **Streamed opens.** A Host Stream can acknowledge a commit without changing the Place's head (§12.11.4). The head's entry sequence cannot be used to condition a streamed open. A streamed opener checks the pair and expected progress first, then refuses matching progress with `Conflict("claim_progress")` before `slot_attach` or a `Held` write. A standalone opener meeting an attached head checks both expectations before returning `Attached`.
-- `holder` stays a fresh random 16 bytes per physical open. `attempt` is written only into ORIGIN and is never the holder: two claimants whose holders came from one attempt would write byte-identical H bodies, and the Q5 rule's byte-equality resolution would give both the claim.
+- `holder` stays a fresh random `HolderId` per physical open. `attempt` is written only into ORIGIN and is never the holder: two claimants whose holders came from one attempt would write byte-identical H bodies, and the Q5 rule's byte-equality resolution would give both the claim.
 
-**ORIGIN (kind 0x00E0, MUST, 49 bytes).** Every claimed head records how its epoch was won: `epoch ‖ attempt ‖ class ‖ permit_epoch ‖ permit_attempt`. A claim at e + 1 writes `ORIGIN{e + 1, attempt, class}`. A Permit sets the permit fields to itself; Continue and Adopt inherit them from the prior ORIGIN (zero after genesis), so the winning Permit's attempt survives its winner's later Continue claims. Every same-epoch head write (advance, cut, settle, close-settle, direct service, activation install) re-encodes the captured head, so ORIGIN is copied byte for byte. Decoding:
+**ORIGIN (kind 0x00E0, MUST, 49 bytes).** Every claimed head records how its epoch was won: `epoch ‖ attempt ‖ class ‖ permit_epoch ‖ permit_attempt`. A claim at e + 1 writes `ORIGIN{e + 1, attempt, class}`. A Permit sets the permit fields to itself; Continue and Adopt inherit them from the prior ORIGIN (zero after genesis), so the winning Permit's attempt survives its winner's later Continue claims. In memory this is `Origin { epoch, attempt, proof }`: `Permit` carries nothing more, and `Continue` and `Adopt` carry the prior Permit or `None`. The frame codec alone turns `None` into zeros and back. An attempt is written `lo ‖ hi` and a holder `hi ‖ lo`, each word little-endian. Every same-epoch head write (advance, cut, settle, close-settle, direct service, activation install) re-encodes the captured head, so ORIGIN is copied byte for byte. Decoding:
 - **O1.** ORIGIN is present exactly when HEAD's epoch is at least 2.
 - **O2.** Its flags are MUST and its payload is exactly 49 bytes.
 - **O3.** `ORIGIN.epoch` equals HEAD's epoch.
@@ -3647,11 +3649,13 @@ A removal that waits for its windows returns `Retained { until_ms }` at the tomb
 **HeadView and Permit settlement.**
 
 ```hirsel signatures store/store
-pub type Origin: codec + key + shareable + cross { epoch: u64, attempt: Bytes, class: ClaimClass, permit_epoch: u64, permit_attempt: Bytes }
+pub type PriorPermit: codec + key + shareable + cross { epoch: u64, attempt: AttemptId }
+pub type OriginProof: codec + key + shareable + cross = Permit | Continue(Option[PriorPermit]) | Adopt(Option[PriorPermit])
+pub type Origin: codec + key + shareable + cross { epoch: u64, attempt: AttemptId, proof: OriginProof }
 pub type HeadView { store: StoreId, activation: u64, binding: Bytes, claim: Claim, progress: u64, origin: Option[Origin] }
 pub type HeadSettlement: codec + key + shareable + cross = HeadOpen | HeadWon(u64) | HeadDead(Claim)
 pub fn head_view(mut client: s3.Client, expect: Option[StoreId], op_ms: u64) -> Result[HeadView, Error] waits
-pub fn settle_permit(mut client: s3.Client, store: StoreId, predecessor: Claim, attempt: Bytes, op_ms: u64) -> Result[HeadSettlement, Error] waits
+pub fn settle_permit(mut client: s3.Client, store: StoreId, predecessor: Claim, attempt: AttemptId, op_ms: u64) -> Result[HeadSettlement, Error] waits
 pub fn follower_head(f: Follower) -> Result[HeadView, Error]
 ```
 
@@ -3660,7 +3664,7 @@ pub fn follower_head(f: Follower) -> Result[HeadView, Error]
 - `settle_permit` settles an outstanding Fleet Permit from one **fresh** GET of `store`'s head through the caller's trusted client; it never settles from a cached or caller-supplied view. Against `predecessor` (the pair the Permit named) and `attempt` (the Permit's unique id):
   - the head's pair equals `predecessor`: `HeadOpen`; the H may yet apply and the permit stays outstanding;
   - the head's epoch is at most `predecessor.epoch` (a regressed or sideways head): `Corrupt(Fault(Regressed))`, and nothing is closed;
-  - ORIGIN's `permit_epoch = predecessor.epoch + 1` and `permit_attempt = attempt`: `HeadWon(permit_epoch)`; the Permit installed exactly the next epoch, possibly followed by the winner's own Continue claims;
+  - the newest Permit ORIGIN records (its own for `Permit`, else the prior one) has epoch `predecessor.epoch + 1` and the attempt `attempt`: `HeadWon` with that epoch; the Permit installed exactly the next epoch, possibly followed by the winner's own Continue claims;
   - otherwise `HeadDead(actual pair)`.
 - A foreign Store or another namespace is an error and closes nothing. `HeadWon` describes a historical claim and confers no present writer authority: the winner restarts with `Continue(expect = the current pair)`. Attempt uniqueness, and acting only once on a settlement (fleet.md F1), are the caller's.
 
@@ -3776,7 +3780,7 @@ pub fn snapshot_follower(f: Follower, b: Branch) -> Result[Snapshot, Error]     
 pub fn fresh_snapshot(mut db: Db, deadline_ns: u64) -> Result[Snapshot, Error] waits   // the holder's fresh read
 pub type Position: codec + shareable + cross { store: StoreId, branch: u32, version: u64 }
 pub fn position(mut db: Db, receipt: Ticket) -> Result[Position, Error] waits
-pub type Claim: codec + key + shareable + cross { epoch: u64, holder: Bytes }                                         // holder: the head's 16 bytes
+pub type Claim: codec + key + shareable + cross { epoch: u64, holder: HolderId }                                      // the head pair
 pub type HeadView { store: StoreId, activation: u64, binding: Bytes, claim: Claim, progress: u64, origin: Option[Origin] }
 pub fn follower_head(f: Follower) -> Result[HeadView, Error]                         // the head the published state was loaded from
 pub fn claim_of(db: Db) -> Result[Claim, Error]                                      // this open's pair (objects@1, sim@1)
@@ -4199,9 +4203,8 @@ pub type StreamSettings: cross {
     max_slots: Option[u32], max_pins: Option[u32], hold_ms: Option[u64], idle_poll_ms: Option[u64],
     index_every: Option[u64], pin_ttl_s: Option[u64], slot_bytes: Option[u64],
     max_parked: Option[u32] }
-pub type HostStreamId: shareable + cross { hi: u64, lo: u64 }   // a stream's 16-byte id; never a Place's StoreId
 pub type StreamPool: cross { lanes: Option[u64], reserve: Option[u64] }
-pub type StreamPlan: cross { sid: HostStreamId, prefix: String, batching: Batching, stream: StreamSettings, pool: StreamPool }
+pub type StreamPlan: cross { sid: host_stream.Id, prefix: String, batching: Batching, stream: StreamSettings, pool: StreamPool }
 pub opaque type JournalService                                   // not send: holds the service task's handle
 pub opaque type JournalSlot: cross                               // one Place's data connection client and its slot number
 pub type StreamRoot: cross { prefix: String }
@@ -4220,8 +4223,8 @@ pub type JanitorAsk = host_stream.JanitorAsk                     // one ask of t
 pub type JanitorClose = JanitorClosed | JanitorCleaned
 pub fn journal_janitor_asks(mut s: JournalService) -> Result[List[host_stream.JanitorAsk], Error] waits   // drains the asks raised since the last call
 pub fn janitor_ask_prefix(ask: JanitorAsk) -> String             // the key prefix of the Place the ask names
-pub fn janitor_ask_claim(ask: JanitorAsk) -> Result[Claim, Error]   // the head pair the ask was raised over
-pub fn janitor_close(tasks: Tasks, mut service: JournalService, c: Clock, r: Random, input: Opening, take attempt: Bytes, ask: JanitorAsk) -> Result[JanitorClose, Error] waits
+pub fn janitor_ask_claim(ask: JanitorAsk) -> Claim                  // the head pair the ask was raised over
+pub fn janitor_close(tasks: Tasks, mut service: JournalService, c: Clock, r: Random, input: Opening, attempt: AttemptId, ask: JanitorAsk) -> Result[JanitorClose, Error] waits
 pub fn journal_observe_head(tasks: Tasks, mut service: JournalService, clock: Clock, random: Random, place: String, expect: Option[StoreId]) -> Result[Option[StreamHeadObservation], Error] waits
 ```
 
@@ -4253,10 +4256,10 @@ pub type StreamLinks: shareable + send {
 ```hirsel signatures store/store
 pub type StreamField: shareable + cross = MaxBatchBytes | MaxSlots | MaxPins | HoldMs | IdlePollMs | IndexEvery | SlotBytes | MaxWaitMs | PinTtlS | PoolLanes | PoolReserve
 pub type StreamRefusal: shareable + cross = WeakLevels | Overlap | Bound(StreamField)
-pub type StreamLatch = status.StreamLatch   // Superseded | Batch | Register | Unreachable
+pub type StreamLatch: codec + shareable + cross = Superseded | Batch | Register | Unreachable
 ```
 
-`Error` gains `Attached(Option[HostStreamId])`, `Stream(StreamRefusal)` and `Latched(StreamLatch)` (§1.1). `Attached` is a non-streamed opener that found ATTACH; its value is `live`'s sid, or None under direct service. `Latched` is the Place's host stream latching (§12.11.10). `Why` gains `Regressed`: a register body with a lower rev than one already seen.
+`host_stream.Id { hi: u64, lo: u64 }` is a stream's 16-byte id and never a Place's `StoreId`. `Error` gains `Attached(Option[host_stream.Id])`, `Stream(StreamRefusal)` and `Latched(StreamLatch)` (§1.1). `Attached` is a non-streamed opener that found ATTACH; its value is `live`'s sid, or None under direct service. `Latched` is the Place's host stream latching (§12.11.10). `Why` gains `Regressed`: a register body with a lower rev than one already seen.
 
 #### 12.11.2 Objects and frames
 
@@ -5230,7 +5233,7 @@ pub fn row_decode[K, V](row: RowView[K, V]) -> Result[V, Error]
 - **Borrow scope (no escape).** `RowView[K, V]` is a `scoped type` (`OWN-22`) passed to a `scoped fn` (`OWN-21`). Under `OWN-19`–`OWN-21`, `visit` may capture outer caller accumulators `mut`, but neither `row` nor any `View[Bytes] in row` from `row_key_parts`, `row_bytes`, or `row_current_payload` can be stored in an outer slot, held in a collection/own/resource value, captured by an owning closure, sent, or returned in `Result[Visit, E]`.
 - **Ordering and lazy decode/projection.** Bounds `(lo, hi)` use the exact byte bounds of `scan`/`range`, visiting rows in strictly ascending (`visit_scan`, `visit_range`) or strictly descending (`visit_scan_reverse`, `visit_range_reverse`) encoded key order via a tight intra-leaf slot loop (inline cells borrow leaf bytes; BLOB cells borrow blob bytes directly). `row_key_parts` borrows `(prefix, suffix)` with 0 copies; `row_key_into` appends into caller-owned scratch; `row_key` decodes `K` on demand (reusing one scan-local `Cell[Bytes]` scratch when `prefix > 0`, `MEM-29`, with no per-row allocation to assemble the key). `row_bytes` validates schema tag `== current` and exact `u32` length framing (matching `take_bytes` errors) and returns a zero-copy `View[Bytes] in row`. `row_current_payload` returns `Ok(Some(view))` only when the 2-byte schema tag equals `readers.current`, `Ok(None)` when the row uses an older evolved schema (caller falls back to `row_decode`, preserving `D1`/`L17`), and `Error(Stale(t.id))` on an unknown tag (`L34`).
 - **Early stop, mid-scan error, and failure.** Pre-visit store errors return outer `Error(...)` with 0 visits and 0 `Tx` reads recorded. Inside `visit`, `Ok(Stop)` terminates immediately with 0 further rows or leaves touched and returns `Ok(Ok(()))`. Returning `Error(e)` terminates immediately, cleans up scan scratch, returns `Ok(Error(e))`, and leaves `Reader`, `Snapshot`, and `Table` clean and reusable (no sticky fault; caller's earlier `mut` capture updates stand). Runtime failures (`fail`, `Capacity`, `OutOfTime`) are not caught by `visit_scan`; they propagate via `FAIL-8`/`MEM-30`, refunding all scan scratch and releasing handle freezes. On `Tx`, `visit_range` / `visit_range_reverse` record the exact same prefix read spans as `next_in` (`L15`, `L26`): up to and including the row that returned `Stop` or `Error(e)` (never a tail gap past an early stop), and the remaining tail gap on exhaustion. Read observations own their encoded span endpoints as `next_in` does.
-- **Module ownership.** Every public declaration here stays declared in module `"store"` (`PROG-9` identity, MODULES §2): `Visit`, `RowView[K, V]` (with its `in row` anchors), `visit_scan`, `visit_scan_reverse`, `row_*`, `visit_range`, `visit_range_reverse`, and `TieredRefusal` with its `Scan` arm. There are no re-exports or aliases; the root declarations are adapters. The internal walk lives lower: the leaf visitor in `read` (Layer 9, L11, using `page_layout.visit_leaves`), the shared leaf loop in `capture` (Layer 6, L7), and the Tx range driver over `txn.TxState` in `txn` (Layer 10, L12). Zero new module edges and zero fields added to `Db` or `DiskState`.
+- **Module ownership.** Every public declaration here is declared in module `"store"` (MODULES §2): `Visit`, `RowView[K, V]` (with its `in row` anchors), `visit_scan`, `visit_scan_reverse`, `row_*`, `visit_range`, `visit_range_reverse`, and `TieredRefusal` with its `Scan` arm. There are no re-exports or aliases; the root declarations are adapters. The internal walk lives lower: the leaf visitor in `read` (Layer 9, L11, using `page_layout.visit_leaves`), the shared leaf loop in `capture` (Layer 6, L7), and the Tx range driver over `txn.TxState` in `txn` (Layer 10, L12). Zero new module edges and zero fields added to `Db` or `DiskState`.
 
 **Advisory table-only split points.** `split_points(r, s, t, lo, hi, max_parts)` returns at most `max_parts - 1` strictly increasing, canonical primary keys strictly inside `(lo, hi)` so callers can partition one immutable table scan across local `SharedCapture` units (`L92` + `L93` `visit_scan`) or Tiered `scan` workers without exposing physical page pointers or shortened branch separators:
 - **Exact half-open tiling.** The caller retains the outer bounds `lo` and `hi`. Each pivot `p` is exclusive on its left partition and inclusive on its right: `[lo, Excluded(p0)), [Included(p0), Excluded(p1)), ..., [Included(pk), hi]`. Every pivot is materialized from a leaf's slot-0 key and decoded with `t`'s key codec (never a shortened branch separator).

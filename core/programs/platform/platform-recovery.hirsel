@@ -106,7 +106,7 @@ fn record_store(
     ready: runner.PlaceReady,
     authoritative: bool,
     gen: u64,
-    claim: Option[(u64, Bytes)],
+    claim: Option[store.Claim],
     accepting_restore: bool,
 ) -> Result[(), Refused] waits {
     let fresh = fresh_claim_attempt(h)
@@ -164,22 +164,22 @@ fn record_store(
                 let mut g = found
                 g.store_id = Some((call_env.3.store_hi, call_env.3.store_lo))
                 if let Some(pair) = call_env.6 {
-                    let newest = match g.store_claim {
-                        Some((stored_gen, _)) => stored_gen <= call_env.5,
-                        None => true
+                    let (newest, attempt) = match g.store_claim {
+                        Some(prior) => (
+                            prior.gen <= call_env.5,
+                            if prior.claim == pair {
+                                prior.attempt
+                            } else {
+                                call_env.8
+                            },
+                        ),
+                        None => (true, call_env.8),
                     }
                     if newest {
-                        let changed = match g.store_claim {
-                            Some((_, prior)) => prior != pair,
-                            None => true,
-                        }
-                        g.store_claim = Some((call_env.5, clone(pair)))
-                        if changed {
-                            g.claim_attempt = clone(call_env.8)
-                        }
+                        g.store_claim = Some(RecordedClaim(gen: call_env.5, claim: pair, attempt))
                     }
                     if let Some(expected) = permit_epoch(g.moved) {
-                        if pair.0 > expected {
+                        if pair.epoch > expected {
                             g.moved = list.new()
                         }
                     }
@@ -294,31 +294,20 @@ fn read_place(raw: Bytes) -> Option[runner.PlaceRead] {
     }
 }
 
-fn opened_claim(ready: runner.PlaceReady) -> Option[(u64, Bytes)] {
-    let Some(take read) = read_place(ready.read) else {
-        return None
-    }
-    let runner.PlaceRead(claim: take claim, ..) = take read
-    match take claim {
-        Some(runner.PlaceClaim(epoch, holder: take holder, ..)) => Some((epoch, take holder)),
-        None => None,
-    }
+fn opened_claim(ready: runner.PlaceReady) -> Option[store.Claim] {
+    let read = read_place(ready.read)?
+    let held = read.claim?
+    Some(held.claim)
 }
 
-fn deposed_text(epoch: u64, holder: Bytes) -> String {
-    let mut out = string.from("Deposed at epoch ")
-    string.push_uint(mut out, epoch, 10u32, 1u64, '0')
-    if list.len(holder) != 0u64 {
-        string.push(mut out, " holder ")
-        string.push(mut out, "\(holder:x)")
-    }
-    take out
+fn deposed_text(by: store.Claim) -> String {
+    "Deposed at epoch \(by.epoch) holder \(store.holder_text(by.holder))"
 }
 
-fn park_deposed(mut h: Host, name: String, epoch: u64, holder: Bytes) {
+fn park_deposed(mut h: Host, name: String, by: store.Claim) {
     let mut v = vol_read(h, name)
-    let why = deposed_text(epoch, holder)
-    v.deposed = Some((epoch, clone(holder)))
+    let why = deposed_text(by)
+    v.deposed = Some(by)
     v.cause = Some(clone(why))
     v.last = take why
     v.failing = true
@@ -369,8 +358,7 @@ fn place_deposed_for(
     name: String,
     incarnation: u64,
     role: launcher.Role,
-    epoch: u64,
-    holder: Bytes,
+    by: store.Claim,
     origin: Option[store.Origin],
 ) -> bool waits {
     let gen = match role {
@@ -386,18 +374,18 @@ fn place_deposed_for(
             _ => true,
         }
         if foreign {
-            park_deposed(mut h, name, epoch, holder)
+            park_deposed(mut h, name, by)
         } else {
             let mut w = vol_read(h, name)
-            w.cause = Some(deposed_text(epoch, holder))
+            w.cause = Some(deposed_text(by))
             vol_put(mut h, name, take w)
         }
         return false
     }
-    if adopt_own_claim(mut h, name, incarnation, gen, epoch, holder, origin) {
+    if adopt_own_claim(mut h, name, incarnation, gen, by, origin) {
         return true
     }
-    park_deposed(mut h, name, epoch, holder)
+    park_deposed(mut h, name, by)
     false
 }
 
@@ -406,11 +394,10 @@ fn place_deposed(
     name: String,
     incarnation: u64,
     gen: u64,
-    epoch: u64,
-    holder: Bytes,
+    by: store.Claim,
     origin: Option[store.Origin],
 ) -> bool waits {
-    place_deposed_for(mut h, name, incarnation, Serving(gen), epoch, holder, origin)
+    place_deposed_for(mut h, name, incarnation, Serving(gen), by, origin)
 }
 
 fn end_deposed(mut h: Host, name: String, take v: Vol) {
@@ -429,31 +416,31 @@ fn abort_class(why: String) -> operator.Class {
     }
 }
 
-fn has_new_claim(g: GroupRow, gen: u64, incoming: Option[(u64, Bytes)]) -> bool {
+fn has_new_claim(g: GroupRow, gen: u64, incoming: Option[store.Claim]) -> bool {
     match incoming {
         Some(pair) => match g.store_claim {
-            Some((old_gen, old)) => gen > old_gen || (gen == old_gen && old != pair),
+            Some(old) => gen > old.gen || (gen == old.gen && old.claim != pair),
             None => true,
         },
         None => false,
     }
 }
 
-fn claim_for_generation(g: GroupRow, gen: u64) -> Option[(u64, Bytes)] {
+fn claim_for_generation(g: GroupRow, gen: u64) -> Option[store.Claim] {
     match g.store_claim {
-        Some((stored_gen, pair)) if stored_gen == gen => Some(clone(pair)),
+        Some(recorded) if recorded.gen == gen => Some(recorded.claim),
         _ => None,
     }
 }
 
-fn absence_is_final(opened: bool, read: runner.PlaceRead, old_claim: Option[(u64, Bytes)]) -> bool {
+fn absence_is_final(opened: bool, read: runner.PlaceRead, old_claim: Option[store.Claim]) -> bool {
     if opened || read.witness_present {
         return true
     }
     match read.claim {
         None => true,
-        Some(runner.PlaceClaim(epoch, holder, ..)) => match old_claim {
-            Some(old) => old.0 != epoch || old.1 != holder,
+        Some(held) => match old_claim {
+            Some(old) => old != held.claim,
             None => false,
         },
     }
@@ -1097,12 +1084,8 @@ fn cut_or_run_placed(
                         cut.opened = true
                         set_cut(mut h, name, Some(take cut))
                     },
-                    PlaceDeposed(
-                        epoch,
-                        holder,
-                        origin,
-                    ) => if gen == cut.candidate || gen == cut.old {
-                        list.push(mut cut.deposed, (gen, epoch, clone(holder), clone(origin)))
+                    PlaceDeposed(by, origin) => if gen == cut.candidate || gen == cut.old {
+                        list.push(mut cut.deposed, (gen, by, clone(origin)))
                         set_cut(mut h, name, Some(take cut))
                     },
                     _ => (),
@@ -1117,25 +1100,9 @@ fn cut_or_run_placed(
                             finish_ended_cut(mut h, name, take cut, now, mut out)
                         }
                     },
-                    PlaceDeposed(epoch, holder, origin) => {
-                        let _ = place_deposed(
-                            mut h,
-                            name,
-                            g.incarnation,
-                            gen,
-                            epoch,
-                            holder,
-                            origin,
-                        )
-                        abort_cut(
-                            mut h,
-                            name,
-                            g,
-                            take cut,
-                            deposed_text(epoch, holder),
-                            now,
-                            mut out,
-                        )
+                    PlaceDeposed(by, origin) => {
+                        let _ = place_deposed(mut h, name, g.incarnation, gen, by, origin)
+                        abort_cut(mut h, name, g, take cut, deposed_text(by), now, mut out)
                     },
                     _ => (),
                 }
@@ -1144,25 +1111,9 @@ fn cut_or_run_placed(
                     PlaceRefused(
                         why,
                     ) if !cut.held => abort_cut(mut h, name, g, take cut, why, now, mut out),
-                    PlaceDeposed(epoch, holder, origin) => {
-                        let _ = place_deposed(
-                            mut h,
-                            name,
-                            g.incarnation,
-                            gen,
-                            epoch,
-                            holder,
-                            origin,
-                        )
-                        abort_cut(
-                            mut h,
-                            name,
-                            g,
-                            take cut,
-                            deposed_text(epoch, holder),
-                            now,
-                            mut out,
-                        )
+                    PlaceDeposed(by, origin) => {
+                        let _ = place_deposed(mut h, name, g.incarnation, gen, by, origin)
+                        abort_cut(mut h, name, g, take cut, deposed_text(by), now, mut out)
                     },
                     _ => (),
                 }
@@ -1252,8 +1203,8 @@ fn cut_or_run_placed(
                         v.cause = Some(string.from(why))
                         vol_put(mut h, name, take v)
                     },
-                    PlaceDeposed(epoch, holder, origin) => {
-                        if place_deposed(mut h, name, g.incarnation, gen, epoch, holder, origin) {
+                    PlaceDeposed(by, origin) => {
+                        if place_deposed(mut h, name, g.incarnation, gen, by, origin) {
                             let mut v = vol_read(h, name)
                             v.reprobe = true
                             vol_put(mut h, name, take v)

@@ -1,9 +1,9 @@
 type JournalData: codec + send =
-    Bind(u64, u64, u64, String)
+    Bind(store.StoreId, u64, String)
     | Frame(u64, u64)
-    | Lease(u64, u64, u64, u64, u64, String)
+    | Lease(store.StoreId, store.Claim, String)
     | Admit(bool)
-    | Sign(u64, u64, u64, u64, Inline[u8, 48])
+    | Sign(store.StoreId, u64, u64, Inline[u8, 48])
 
 type JournalDecision: codec + send =
     Acked(store.journal.SlotAck)
@@ -91,7 +91,7 @@ fn journal_read[T](mut r: ReadHalf, co: std.codec.Codec[T], maximum: u64) -> Opt
 }
 
 type SlotBinding: send {
-    store: store.types.StoreKey,
+    store: store.StoreId,
     epoch: u64,
     inc: u64
 }
@@ -103,7 +103,7 @@ type SlotSigner: send {
 
 type ReceiveFrames: send {
     local_slot: store.host_stream.ServiceSlotHandle,
-    id: store.types.StoreKey,
+    id: store.StoreId,
     prefix: String,
     maximum: u64,
     input: ReadHalf,
@@ -115,7 +115,7 @@ type ReceiveFrames: send {
 }
 
 fn sign_answer(
-    id: store.types.StoreKey,
+    id: store.StoreId,
     signer: SlotSigner,
     ask: store.host_stream.SignAsk,
 ) -> store.host_stream.SignAnswer {
@@ -133,7 +133,7 @@ fn sign_answer(
 
 fn relay_frames(
     local_slot: store.host_stream.ServiceSlotHandle,
-    id: store.types.StoreKey,
+    id: store.StoreId,
     signer: SlotSigner,
     mut r: ReadHalf,
     mut answers: WriteHalf,
@@ -158,13 +158,8 @@ fn relay_frames(
                     break
                 }
             },
-            Some(Sign(hi, lo, generation, epoch, digest)) => {
-                let ask = store.host_stream.SignAsk(
-                    store: store.types.StoreKey(hi, lo),
-                    generation,
-                    epoch,
-                    digest,
-                )
+            Some(Sign(place, generation, epoch, digest)) => {
+                let ask = store.host_stream.SignAsk(store: place, generation, epoch, digest)
                 let answer = sign_answer(id, signer, ask)
                 if !journal_write(
                     mut answers,
@@ -184,9 +179,8 @@ type WakeEnd = WakeAdmitted | WakeRefused | WakeEnded
 
 fn relay_wake(
     local_slot: store.host_stream.ServiceSlotHandle,
-    id: store.types.StoreKey,
-    epoch: u64,
-    holder: store.types.StoreKey,
+    id: store.StoreId,
+    claim: store.Claim,
     prefix: String,
     mut r: ReadHalf,
     co: std.codec.Codec[JournalData],
@@ -195,7 +189,7 @@ fn relay_wake(
 ) -> WakeEnd waits {
     let Ok(
         (take replies, take acks),
-    ) = store.host_stream.transfer_lease(local_slot, id, epoch, holder, prefix) else {
+    ) = store.host_stream.transfer_lease(local_slot, id, claim, prefix) else {
         return WakeEnded
     }
     let Ok(take reply) = conn.receive(replies) else {
@@ -233,7 +227,7 @@ fn relay_wake(
             return WakeRefused
         },
     }
-    if let Error(_) = channel.try_send(binding, SlotBinding(store: id, epoch, inc)) {
+    if let Error(_) = channel.try_send(binding, SlotBinding(store: id, epoch: claim.epoch, inc)) {
         return WakeEnded
     }
     if let Error(_) = channel.send(ready, FeedAnswer(WireAdmitted)) {
@@ -263,17 +257,13 @@ fn receive_frames(take work: ReceiveFrames) waits {
     let co: std.codec.Codec[JournalData] = std.codec.of()
     let mut opening = journal_read(mut r, co, SLOT_HEADER_BYTES)
     loop forever {
-        let (hi, lo, epoch, holder_hi, holder_lo, same) = match view opening {
+        let claim = match view opening {
             Some(
-                Lease(hi, lo, epoch, holder_hi, holder_lo, asked),
-            ) => (hi, lo, epoch, holder_hi, holder_lo, prefix == asked),
+                Lease(place, claim, asked),
+            ) if claim.epoch != 0 && place == id && asked == prefix => claim,
             _ => break,
         }
-        if epoch == 0 || id.hi != hi || id.lo != lo || !same {
-            break
-        }
-        let holder = store.types.StoreKey(hi: holder_hi, lo: holder_lo)
-        match relay_wake(local_slot, id, epoch, holder, prefix, mut r, co, ready, binding) {
+        match relay_wake(local_slot, id, claim, prefix, mut r, co, ready, binding) {
             WakeAdmitted => {
                 relay_frames(local_slot, id, signer, mut r, mut answers, co, maximum)
                 break
@@ -284,12 +274,12 @@ fn receive_frames(take work: ReceiveFrames) waits {
             WakeEnded => break,
         }
     }
-    let Some(Bind(hi, lo, epoch, asked)) = take opening else {
+    let Some(Bind(place, epoch, asked)) = take opening else {
         // try_send-drop-ok: requester-owned ack; failure means it gave up
         let _ = channel.try_send(done, ())
         return
     }
-    if epoch != 0 && id.hi == hi && id.lo == lo && prefix == asked {
+    if epoch != 0 && place == id && prefix == asked {
         if let Ok(take acks) = store.host_stream.transfer_attach(local_slot, id, epoch, prefix) {
             if let Ok(take first) = conn.receive(acks) {
                 let started = match first {
@@ -448,7 +438,7 @@ pub fn export_journal_slot(take work: ExportSlot) waits {
         admission: take admission,
     ) = take work
     let local_slot = store.transfer_slot(take local)
-    let key = store.types.StoreKey(hi: id.hi, lo: id.lo)
+    let key = store.StoreId(hi: id.hi, lo: id.lo)
     let genesis_store = if genesis {
         Some(key)
     } else {
@@ -476,7 +466,7 @@ pub fn export_journal_slot(take work: ExportSlot) waits {
         local_slot: store.host_stream.share_slot(local_slot),
         id: key,
         prefix: take prefix,
-        maximum: grant.max_batch_bytes - store.format.stream_batch_overhead(1),
+        maximum: store.host_stream.single_frame_room(grant.max_batch_bytes),
         input: take data,
         answers: take unused,
         signer: SlotSigner(sign: take sign, random),
@@ -560,7 +550,7 @@ fn write_sign(
     journal_write(
         mut w,
         co,
-        Sign(ask.store.hi, ask.store.lo, ask.generation, ask.epoch, ask.digest),
+        Sign(ask.store, ask.generation, ask.epoch, ask.digest),
         SLOT_HEADER_BYTES,
     )
 }
@@ -588,7 +578,12 @@ fn send_frames(take work: SendFrames) waits {
                 if let Error(_) = channel.send(routes, RouteAcks(take client)) {
                     return
                 }
-                if !journal_write(mut w, co, Bind(hi, lo, epoch, take prefix), SLOT_HEADER_BYTES) {
+                if !journal_write(
+                    mut w,
+                    co,
+                    Bind(store.StoreId(hi, lo), epoch, take prefix),
+                    SLOT_HEADER_BYTES,
+                ) {
                     return
                 }
             },
@@ -596,18 +591,8 @@ fn send_frames(take work: SendFrames) waits {
                 if let Error(_) = channel.send(routes, RouteLease(take client, take reply)) {
                     return
                 }
-                let store.host_stream.SlotLeaseAsk(
-                    store: id,
-                    epoch,
-                    holder,
-                    prefix: take prefix,
-                ) = take ask
-                if !journal_write(
-                    mut w,
-                    co,
-                    Lease(id.hi, id.lo, epoch, holder.hi, holder.lo, take prefix),
-                    SLOT_HEADER_BYTES,
-                ) {
+                let store.host_stream.SlotLeaseAsk(store: id, claim, prefix: take prefix) = take ask
+                if !journal_write(mut w, co, Lease(id, claim, take prefix), SLOT_HEADER_BYTES) {
                     return
                 }
             },

@@ -12,18 +12,18 @@ type StreamServiceInput: send {
     plan: ServicePlan,
     dir: String,
     authority_kind: u8,
-    holder: types.StoreKey,
+    holder: store.HolderId,
     op_ms: u64,
     control: Receiver[ServiceControl],
     rings: Inbox[u32],
-    ready: Sender[Result[(), types.Failure]],
+    ready: Sender[Result[(), store.Error]],
     tasks: Tasks,
     bell: Client[u32]
 }
 
 type StreamServiceEnd: send {
     requests: s3.Requests,
-    result: Result[(), types.Failure]
+    result: Result[(), store.Error]
 }
 
 // One attached Place on a slot: its (store, epoch), whether it was fenced,
@@ -34,7 +34,7 @@ type StreamServiceEnd: send {
 // slot's inbox is read while X is stalled, fenced or the stream latched, for
 // the only message the wake sends before admission is `SlotAdmit`.
 type SlotPlace {
-    store: types.StoreKey,
+    store: store.StoreId,
     epoch: u64,
     fenced: bool,
     leased: bool,
@@ -85,7 +85,7 @@ type ServiceSlot {
 // among those frames (kept per batch seq for cutoff verdicts).
 type StallTicket {
     slot: u64,
-    store: types.StoreKey,
+    store: store.StoreId,
     epoch: u64,
     batch_seq: u64,
     through: u64
@@ -93,9 +93,9 @@ type StallTicket {
 
 // First-observation monotonic timestamp of a Held row (§12.11.6 rule a).
 type ObservedRow {
-    store: types.StoreKey,
+    store: store.StoreId,
     epoch: u64,
-    token: types.StoreKey,
+    token: format.LaneToken,
     first_seen_ns: u64
 }
 
@@ -104,25 +104,24 @@ type ObservedRow {
 type ActiveSettle {
     id: u64,
     slot: u64,
-    store: types.StoreKey,
+    store: store.StoreId,
     epoch: u64,
-    tokens: List[types.StoreKey]
+    tokens: List[format.LaneToken]
 }
 
 // Next stall head-poll deadline (`hold_ms / 4`) for a stalled Place.
 type StallPoll {
     slot: u64,
-    store: types.StoreKey,
+    store: store.StoreId,
     epoch: u64,
     next_poll_ns: u64
 }
 
-// A park entry (§12.11.16): the Place, its pair (epoch, holder) and the tag of
+// A park entry (§12.11.16): the Place, its claim and the tag of
 // the head the park left. It lives only in this incarnation's memory.
 type ParkEntry {
-    store: types.StoreKey,
-    epoch: u64,
-    holder: types.StoreKey,
+    store: store.StoreId,
+    claim: store.Claim,
     tag: s3.ETag
 }
 
@@ -173,8 +172,8 @@ type StreamService {
     // slice's last ticket sequence, in `lane.pending` order.
     waiting: List[(u64, u64)],
     tickets: List[StallTicket],
-    prefixes: Map[types.StoreKey, String],
-    removed: Map[types.StoreKey, bool],
+    prefixes: Map[store.StoreId, String],
+    removed: Map[store.StoreId, bool],
     observed_rows: List[ObservedRow],
     active_settles: List[ActiveSettle],
     stall_polls: List[StallPoll],
@@ -221,7 +220,7 @@ fn stream_service_task(take input: StreamServiceInput) -> StreamServiceEnd waits
     ) {
         Ok(take made) => take made,
         Error(take e) => {
-            let problem: types.Failure = Remote(take e)
+            let problem: store.Error = Remote(take e)
             let _ = channel.send(ready, Error(clone(problem)))
             let (take returned, _) = s3.split(take client)
             return StreamServiceEnd(requests: take returned, result: Error(take problem))
@@ -248,7 +247,7 @@ fn stream_service_task(take input: StreamServiceInput) -> StreamServiceEnd waits
         },
     }
     let now = host.mono_ns(clock)
-    let mut prefixes: Map[types.StoreKey, String] = map.new()
+    let mut prefixes: Map[store.StoreId, String] = map.new()
     let mut gc = stream_gc_new()
     if let Some(term) = fenced_term {
         let old_inc = lane.inc - 1
@@ -315,7 +314,7 @@ fn stream_service_task(take input: StreamServiceInput) -> StreamServiceEnd waits
     StreamServiceEnd(requests: take returned, result: take result)
 }
 
-fn stream_service_loop(mut s: StreamService) -> Result[(), types.Failure] waits {
+fn stream_service_loop(mut s: StreamService) -> Result[(), store.Error] waits {
     loop forever {
         match conn.receive(s.rings) {
             Ok(_) => (),
@@ -330,7 +329,7 @@ fn stream_service_loop(mut s: StreamService) -> Result[(), types.Failure] waits 
 
 // One wake: control, reports, polls, then batches until no slot has a frame.
 // False once the service is stopped.
-fn stream_service_wake(mut s: StreamService) -> Result[bool, types.Failure] waits {
+fn stream_service_wake(mut s: StreamService) -> Result[bool, store.Error] waits {
     stream_sync_links(mut s)
     stream_flush_acks(mut s)
     stream_drain_rings(s)
@@ -366,7 +365,7 @@ fn stream_drain_rings(s: StreamService) {
     while let Ok(_) = conn.try_receive(s.rings) forever {}
 }
 
-fn stream_service_control(mut s: StreamService) -> Result[bool, types.Failure] waits {
+fn stream_service_control(mut s: StreamService) -> Result[bool, store.Error] waits {
     loop forever {
         match channel.try_receive(s.control) {
             Ok(NewSlot(take place, take pool, take object, take answers)) => {
@@ -399,7 +398,7 @@ fn stream_service_control(mut s: StreamService) -> Result[bool, types.Failure] w
                 stream_sync_link(mut s.janitor_link, mut s.pool, s.pool_control, PollLink)
                 let outcome: Result[
                     Client[s3.LinkCall],
-                    types.Failure,
+                    store.Error,
                 ] = if !stream_link_detached(s.janitor_link) {
                     Error(Full(Slots(Capacity(requested: 1, available: 0))))
                 } else {
@@ -478,8 +477,8 @@ fn stream_service_control(mut s: StreamService) -> Result[bool, types.Failure] w
             },
             Ok(MissingPrefixes(take answers)) => {
                 let found = manifest.disk_allocation(
-                    scoped fn() -> Result[List[types.StoreKey], types.Failure] {
-                        let mut missing: List[types.StoreKey] = list.new()
+                    scoped fn() -> Result[List[store.StoreId], store.Error] {
+                        let mut missing: List[store.StoreId] = list.new()
                         for pin in s.gc.pins {
                             if string.byte_len(pin.prefix) == 0
                                 && !map.contains(s.prefixes, pin.store) {
@@ -494,14 +493,14 @@ fn stream_service_control(mut s: StreamService) -> Result[bool, types.Failure] w
             Ok(SettleOwed(store, wanted)) => stream_gc_owe_settle(mut s.gc, store, wanted),
             Ok(JournalOwed(take answers)) => {
                 let owed = manifest.disk_allocation(
-                    scoped fn() -> Result[StreamOwed, types.Failure] {
+                    scoped fn() -> Result[StreamOwed, store.Error] {
                         Ok(clone(s.gc.owed))
                     },
                 )
                 let _ = channel.send(answers, take owed)
             },
             Ok(ResolvePrefix(store, take prefix, take answers)) => {
-                let mut result: Result[(), types.Failure] = Ok(())
+                let mut result: Result[(), store.Error] = Ok(())
                 for pin in s.gc.pins {
                     if pin.store == store
                         && string.byte_len(pin.prefix) == 0
@@ -538,7 +537,7 @@ fn stream_new_slot(
     reserved: bool,
     take place: String,
     take pool: Option[String],
-) -> Result[SlotLanes, types.Failure] {
+) -> Result[SlotLanes, store.Error] {
     if !reserved {
         let pins_limit: u64 = int.widen(s.plan.limits.max_pins)
         let max_ordinary_pins = pins_limit - 1
@@ -761,7 +760,7 @@ fn stream_entry_of(batch: List[BatchEntry], slot: u64) -> Option[u64] {
 fn stream_gather(
     mut s: StreamService,
     mut batch: List[BatchEntry],
-) -> Result[(), types.Failure] waits {
+) -> Result[(), store.Error] waits {
     for i in 0 .. list.len(s.slots) {
         if let Some(place) = s.slots[i].place {
             if !place.leased
@@ -802,7 +801,7 @@ fn stream_gather(
                     // attachment starts with its own STREAM_SLOT_STEPS.
                     let _ = stream_slot_reports(mut s, i)?
                     s.slots[i].asked = 0
-                    let store = types.StoreKey(hi, lo)
+                    let store = store.StoreId(hi, lo)
                     if map.contains(s.removed, store) {
                         // try_send-drop-ok: requester-owned reply; failure means it gave up
                         let _ = conn.try_send(answers, SlotLatched(Superseded))
@@ -839,18 +838,18 @@ fn stream_gather(
                         let _ = conn.try_send(reply, NoPark(take answers))
                         continue
                     }
-                    let Some(tag) = stream_take_park(mut s, ask.store, ask.epoch, ask.holder) else {
+                    let Some(tag) = stream_take_park(mut s, ask.store, ask.claim) else {
                         // try_send-drop-ok: requester-owned reply; failure means it gave up
                         let _ = conn.try_send(reply, NoPark(take answers))
                         continue
                     }
-                    let SlotLeaseAsk(store, epoch, prefix: take place_prefix, ..) = take ask
+                    let SlotLeaseAsk(store, claim, prefix: take place_prefix) = take ask
                     let _ = map.try_reserve(mut s.prefixes, 1)
                     map.insert(mut s.prefixes, store, take place_prefix)
                     s.slots[i]
                         .place = Some(SlotPlace(
                         store,
-                        epoch,
+                        epoch: claim.epoch,
                         fenced: false,
                         leased: true,
                         settled_from: 0,
@@ -949,9 +948,8 @@ fn stream_gather(
 // ago when the register holds `max_parked`. An older entry of the Place goes.
 fn stream_record_park(
     mut s: StreamService,
-    store: types.StoreKey,
-    epoch: u64,
-    holder: types.StoreKey,
+    store: store.StoreId,
+    claim: store.Claim,
     tag: s3.ETag,
 ) {
     let _ = stream_take_park_any(mut s, store)
@@ -962,22 +960,21 @@ fn stream_record_park(
     if list.len(s.parked) >= room {
         let _ = list.remove(mut s.parked, 0)
     }
-    list.push(mut s.parked, ParkEntry(store, epoch, holder, tag))
+    list.push(mut s.parked, ParkEntry(store, claim, tag))
 }
 
-// Removes and returns the tag of the Place's entry over (epoch, holder): the
+// Removes and returns the tag of the Place's entry over `claim`: the
 // lease (§12.11.16 step 1). Each entry is taken once.
 fn stream_take_park(
     mut s: StreamService,
-    store: types.StoreKey,
-    epoch: u64,
-    holder: types.StoreKey,
+    store: store.StoreId,
+    claim: store.Claim,
 ) -> Option[s3.ETag] {
     for i in 0 .. list.len(s.parked) {
         let e = s.parked[i]
         if e.store == store {
             let _ = list.remove(mut s.parked, i)
-            if e.epoch == epoch && e.holder == holder {
+            if e.claim == claim {
                 return Some(e.tag)
             }
             return None
@@ -986,7 +983,7 @@ fn stream_take_park(
     None
 }
 
-fn stream_take_park_any(mut s: StreamService, store: types.StoreKey) -> bool {
+fn stream_take_park_any(mut s: StreamService, store: store.StoreId) -> bool {
     for i in 0 .. list.len(s.parked) {
         if s.parked[i].store == store {
             let _ = list.remove(mut s.parked, i)
@@ -996,7 +993,7 @@ fn stream_take_park_any(mut s: StreamService, store: types.StoreKey) -> bool {
     false
 }
 
-fn stream_store_in(batch: List[BatchEntry], store: types.StoreKey) -> bool {
+fn stream_store_in(batch: List[BatchEntry], store: store.StoreId) -> bool {
     for e in batch {
         if types.same(e.slice.store.hi, e.slice.store.lo, store.hi, store.lo) {
             return true
@@ -1014,7 +1011,7 @@ fn stream_take_frame(
     width: u64,
     sequence: u64,
     take first: Bytes,
-) -> Result[(), types.Failure] waits {
+) -> Result[(), store.Error] waits {
     let at = list.len(filling.slice.octets)
     types.capacity(list.try_reserve(mut filling.slice.octets, width + format.BINDING_BYTES))?
     list.append(mut filling.slice.octets, first)
@@ -1049,7 +1046,7 @@ fn stream_take_frame(
 fn stream_service_batch(
     mut s: StreamService,
     take batch: List[BatchEntry],
-) -> Result[(), types.Failure] waits {
+) -> Result[(), store.Error] waits {
     let mut ordered = take batch
     list.sort(
         mut ordered,
@@ -1140,7 +1137,7 @@ fn stream_service_decided(mut s: StreamService, decided: List[SliceDecision]) {
 fn stream_ticket_stall(
     mut s: StreamService,
     slot: u64,
-    store: types.StoreKey,
+    store: store.StoreId,
     epoch: u64,
     batch_seq: u64,
     through: u64,
@@ -1161,7 +1158,7 @@ fn stream_ticket_stall(
 }
 
 // Finds the active non-fenced slot serving (store, epoch).
-fn stream_serving_slot(s: StreamService, store: types.StoreKey, epoch: u64) -> Option[u64] {
+fn stream_serving_slot(s: StreamService, store: store.StoreId, epoch: u64) -> Option[u64] {
     for i in 0 .. list.len(s.slots) {
         if let Some(place) = s.slots[i].place {
             if !place.fenced
@@ -1251,7 +1248,7 @@ fn stream_serve_object(
     slot: u64,
     take input: ReadHalf,
     take output: WriteHalf,
-) -> Result[(), types.Failure] {
+) -> Result[(), store.Error] {
     let terms = stream_link_terms(
         s.slots[slot].link_place,
         s.link_root,
@@ -1360,20 +1357,14 @@ fn stream_end_slot_link(mut s: StreamService, slot: u64) {
 // end at the first of their worker's socket EOF, `FORK_LINK_MS` after the
 // service admits them (its own monotonic clock; never extended), the Catalog
 // connection closing (`end_fork_links`) or the helper restarting.
-pub const FORK_LINKS: u64 = 2
+pkg const FORK_LINKS: u64 = 2
 
-pub const FORK_LINK_MS: u64 = 900000
+pkg const FORK_LINK_MS: u64 = 900000
 
 // A transfer's names and terms, charged to the service's fixed part.
-pub const FORK_TERMS_BYTES: u64 = 1048576
+pkg const FORK_TERMS_BYTES: u64 = 1048576
 
 const FORK_NAME_BYTES: u64 = 1024
-
-// Who a fork transfer serves: a point reader or a founder's plan of a source
-// Place, or a founder of a reserved child Place.
-pub type ForkRoleRep: cross = RepRead(u64) | RepPlan(u64) | RepFound(u64) | RepCutPlan
-
-pub type ForkLinkRefusalRep: cross = RepMalformed | RepOverlap | RepLive | RepTooLarge | RepPool
 
 type ForkTransfer {
     writer_place: Option[u64],
@@ -1447,26 +1438,26 @@ fn fork_sorted_keys(take names: List[String]) -> Option[List[String]] {
 pub fn fork_link_terms(
     home: String,
     stream_root: String,
-    role: ForkRoleRep,
+    role: store.ForkRole,
     take names: List[String],
     take pool_names: List[String],
     take pool: Option[String],
     take cut: Option[(String, List[String])],
-) -> Result[(s3.LinkTerms, Option[s3.LinkTerms]), ForkLinkRefusalRep] {
+) -> Result[(s3.LinkTerms, Option[s3.LinkTerms]), store.ForkLinkRefusal] {
     let (place, found) = match role {
-        RepRead(n) | RepPlan(n) if n != 0 => (Some(n), false),
-        RepFound(n) if n != 0 => (Some(n), true),
-        RepCutPlan => (None, false),
-        _ => return Error(RepMalformed),
+        RoleRead(n) | RolePlan(n) if n != 0 => (Some(n), false),
+        RoleFound(n) if n != 0 => (Some(n), true),
+        RoleCutPlan => (None, false),
+        _ => return Error(ForkMalformed),
     }
     let pooled = list.len(pool_names) != 0
     if option.is_none(place) != option.is_some(cut)
         || list.len(names) == 0
         || (pooled && (!found || option.is_none(pool))) {
-        return Error(RepMalformed)
+        return Error(ForkMalformed)
     }
     let Some(count) = int.checked_add(list.len(names), list.len(pool_names)) else {
-        return Error(RepTooLarge)
+        return Error(ForkTooLarge)
     }
     let cut_count = match view cut {
         None => 0u64,
@@ -1475,7 +1466,7 @@ pub fn fork_link_terms(
                 || list.len(leaves) == 0
                 || root == ""
                 || !string.ends_with(root, "/") {
-                return Error(RepMalformed)
+                return Error(ForkMalformed)
             }
             for i in 0 .. list.len(leaves) {
                 let name = leaves[i]
@@ -1489,20 +1480,20 @@ pub fn fork_link_terms(
                             )
                                 != Less
                     ) {
-                    return Error(RepMalformed)
+                    return Error(ForkMalformed)
                 }
             }
             list.len(leaves)
         },
     }
     if count > s3.LINK_KEYS_MAX || cut_count > s3.LINK_KEYS_MAX - count {
-        return Error(RepTooLarge)
+        return Error(ForkTooLarge)
     }
     let Some(take keys) = fork_sorted_keys(take names) else {
-        return Error(RepMalformed)
+        return Error(ForkMalformed)
     }
     let Some(take pool_keys) = fork_sorted_keys(take pool_names) else {
-        return Error(RepMalformed)
+        return Error(ForkMalformed)
     }
     // Canonical names are at most 1,024 bytes and number at most LINK_KEYS_MAX.
     let mut named_bytes = 0u64
@@ -1518,7 +1509,7 @@ pub fn fork_link_terms(
         }
     }
     if named_bytes > FORK_TERMS_BYTES {
-        return Error(RepTooLarge)
+        return Error(ForkTooLarge)
     }
     let (place_root, staged) = match take cut {
         Some((take root, take leaves)) => (take root, take leaves),
@@ -1533,16 +1524,16 @@ pub fn fork_link_terms(
     if stream_overlaps(place_root, stream_root)
         || stream_overlaps(place_root, code_root)
         || (!found && stream_overlaps(code_root, stream_root)) {
-        return Error(RepOverlap)
+        return Error(ForkOverlap)
     }
     if let Some(root) = view pool {
         if string.byte_len(root) == 0 || !string.ends_with(root, "/") {
-            return Error(RepMalformed)
+            return Error(ForkMalformed)
         }
         if stream_overlaps(root, stream_root)
             || stream_overlaps(root, place_root)
             || stream_overlaps(root, code_root) {
-            return Error(RepOverlap)
+            return Error(ForkOverlap)
         }
     }
     let reads = fork_ops([S3Fetch, S3FetchRange, S3FetchChanged, S3Head])
@@ -1618,7 +1609,7 @@ pub fn fork_link_terms(
     }
     match charged {
         Some(total) if total <= FORK_TERMS_BYTES => Ok((take place_terms, take code_terms)),
-        _ => Error(RepTooLarge),
+        _ => Error(ForkTooLarge),
     }
 }
 
@@ -1626,27 +1617,27 @@ pub fn fork_link_terms(
 // root over the Place prefix of a live slot is refused `Live`.
 fn stream_serve_fork(
     mut s: StreamService,
-    role: ForkRoleRep,
+    role: store.ForkRole,
     take names: List[String],
     take pool_names: List[String],
     take pool: Option[String],
     take cut: Option[(String, List[String])],
     take place: Socket,
     take code: Option[Socket],
-) -> Result[(), ForkLinkRefusalRep] {
+) -> Result[(), store.ForkLinkRefusal] {
     let found = match role {
-        RepFound(_) => true,
+        RoleFound(_) => true,
         _ => false,
     }
     if found == option.is_some(code) {
-        return Error(RepMalformed)
+        return Error(ForkMalformed)
     }
     stream_sync_links(mut s)
     if option.is_some(s.fork) {
-        return Error(RepPool)
+        return Error(ForkPool)
     }
     let writer_place = match role {
-        RepFound(n) => Some(n),
+        RoleFound(n) => Some(n),
         _ => None
     }
     let (
@@ -1665,7 +1656,7 @@ fn stream_serve_fork(
         let root = view place_terms.grants[0].root
         for slot in s.slots {
             if !stream_slot_unused(slot) && stream_overlaps(slot.link_place, root) {
-                return Error(RepLive)
+                return Error(ForkLive)
             }
         }
     }
@@ -1681,7 +1672,7 @@ fn stream_serve_fork(
         take place_out,
     ) {
         Ok(link) => link,
-        Error(_) => return Error(RepPool),
+        Error(_) => return Error(ForkPool),
     }
     let mut transfer = ForkTransfer(
         writer_place,
@@ -1714,7 +1705,7 @@ fn stream_serve_fork(
     if served {
         Ok(())
     } else {
-        Error(RepPool)
+        Error(ForkPool)
     }
 }
 
