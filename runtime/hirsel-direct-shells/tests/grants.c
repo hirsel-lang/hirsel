@@ -474,9 +474,7 @@ static uint8_t read_secret(Word ctx, Word *result, Word *input) {
     return 0;
 }
 
-static uint8_t cancel_secret(Word ctx, Word cfg, Word out) {
-    (void)cfg;
-    (void)out;
+static void cancelled_prompt(Word ctx, bool yield_before_cancel) {
     struct termios saved = {0}, quiet = {0}, restored = {0};
     assert(!tcgetattr(0, &saved) && (saved.c_lflag & ECHO));
     Word task = spawn(ctx, read_secret, 0);
@@ -485,12 +483,20 @@ static uint8_t cancel_secret(Word ctx, Word cfg, Word out) {
     assert(hirsel_core_host_io(ctx, 182, 7, (Word)uses, 0, 0).error == 2);
     Word normal = spawn(ctx, one_byte, 3);
     assert(write(feed, "private", 7) == 7);
-    assert(hirsel_core_direct_yield(ctx));
+    // Cancel with input either still pending in the pty or already readable.
+    if (yield_before_cancel) assert(hirsel_core_direct_yield(ctx));
     hirsel_core_cancel(ctx, task);
     assert(completed(ctx, task) == 7);
     assert(!tcgetattr(0, &restored) && !memcmp(&saved, &restored, sizeof saved));
     assert(write(feed, "z\n", 2) == 2);
     assert(completed(ctx, normal) == 'z');
+}
+
+static uint8_t cancel_secret(Word ctx, Word cfg, Word out) {
+    (void)cfg;
+    (void)out;
+    cancelled_prompt(ctx, true);
+    cancelled_prompt(ctx, false);
     return 0;
 }
 

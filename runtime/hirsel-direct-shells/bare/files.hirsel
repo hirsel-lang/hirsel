@@ -4,11 +4,19 @@ const read_link: Inline[u64, 2] = [0x6e696c5f64616572, 0x617461645f6b]
 // classify_executable
 const classify: Inline[u64, 3] = [0x7966697373616c63, 0x617475636578655f, 0x656c62]
 
-// create_executable
-const create_exec: Inline[u64, 3] = [0x655f657461657263, 0x6c62617475636578, 0x65]
+// DIR_RIGHT_VIEW_INSPECT is local to the descriptor registry. The low
+// two bits select read_link_data and classify_executable independently.
+// Restricting to the empty set drops inspection but never read-only (16).
+@private_kernel
+fn view_inspect() -> u64 noalloc {
+    32
+}
 
-// create_link
-const create_link: Inline[u64, 2] = [0x6c5f657461657263, 0x6b6e69]
+@private_kernel
+fn can_inspect(bits: u64, right: u64) -> bool noalloc {
+    let required = view_inspect() | 16 | right
+    (bits & required) == required
+}
 
 @private_kernel
 fn file_error(rc: u64) -> Outcome noalloc {
@@ -56,10 +64,6 @@ fn file_right(p: u64, n: u64) -> u64 noalloc {
         1
     } else if matches_text(p, n, rt.global(classify), 19) {
         2
-    } else if matches_text(p, n, rt.global(create_exec), 17) {
-        4
-    } else if matches_text(p, n, rt.global(create_link), 11) {
-        8
     } else {
         0
     }
@@ -79,11 +83,9 @@ fn launch_directory(cfg: u64, input: u64, index: u64) -> u64 noalloc {
             start = 4
             rights = 16
         } else if ok && n >= 10 && rt.load32(p) == 0x65697600 && rt.load16(p + 4) == 0x3a77 {
-            let mode = rt.load16(p + 6)
-            ok = (mode == 0x6f72 || mode == 0x7772) && rt.load8(p + 8) == 58
-            if mode == 0x6f72 {
-                rights = 16
-            }
+            // Only the explicit NUL-prefixed view:ro: slot can mint inspection.
+            ok = rt.load16(p + 6) == 0x6f72 && rt.load8(p + 8) == 58
+            rights = 16
             start = 9
             let mut end = false
             while ok && !end && start < n {
@@ -97,7 +99,10 @@ fn launch_directory(cfg: u64, input: u64, index: u64) -> u64 noalloc {
                 rights = rights | bit
                 start = i + 1
             }
-            ok = ok && end && (rights & 28) < 20
+            ok = ok && end
+            if (rights & 3) != 0 {
+                rights = rights | view_inspect()
+            }
         }
         if ok && start < n && n - start < 4096 && no_nul(p + start, n - start) {
             let path = rt.stack_alloc(4096, 8)
@@ -124,7 +129,7 @@ fn file_ref(cfg: u64, id: u64, kind: u64) -> u64 noalloc {
 fn dir_bits(dir: u64, id: u64) -> u64 noalloc {
     let bits = rt.load64(dir + 8)
     if (id & 0x4000000000000000) != 0 {
-        (bits & 3) | 16
+        (bits & (view_inspect() | 3)) | 16
     } else {
         bits
     }
@@ -140,7 +145,12 @@ pub fn hirsel_core_host_dir_restrict(ctx: u64, id: u64, subset: u8, site: u64) -
     } else if bits >= 16 || (dir_bits(p, id) & bits) != bits {
         result(0, 2, 0)
     } else {
-        file_record(cfg, duplicate_directory(rt.load64(p)), 15, bits | (dir_bits(p, id) & 16))
+        let keep = if bits == 0 {
+            16
+        } else {
+            16 | view_inspect()
+        }
+        file_record(cfg, duplicate_directory(rt.load64(p)), 15, bits | (dir_bits(p, id) & keep))
     }
 }
 
@@ -151,14 +161,24 @@ fn component_name(name: u64, path: u64) -> bool noalloc {
         let n = rt.load64(name + 8)
         let src = rt.load64(name)
         ok = n > 0
-            && n <= (if path == 0 { 1023 } else { 255 })
+            && src != 0
+            && n
+                <= (
+                    if path == 0 {
+                        1023
+                    } else {
+                        255
+                    }
+                )
             && !(n == 1 && rt.load8(src) == 46)
             && !(n == 2 && rt.load16(src) == 0x2e2e)
         let mut i = 0
         while ok && i < n {
             let b = rt.load8(src + i)
             ok = b != 0 && b != 47
-            if path != 0 { rt.store8(path + i, b) }
+            if path != 0 {
+                rt.store8(path + i, b)
+            }
             i = i + 1
         }
         if ok && path != 0 {
@@ -255,16 +275,13 @@ pub fn hirsel_core_host_dir_entry(
         let file = file_ref(cfg, id, 16)
         if file == 0 {
             answer = dir_request(ctx, op, id, 0, 0, 0u8, site)
-        } else if (rt.load64(file + 8) & 2) != 0 && c.hirsel_core_host_fstat(rt.load64(file), buf) == 0 {
-            answer = result(
-                if (stat_mode(buf) & 73) != 0 {
-                    1
-                } else {
-                    0
-                },
-                0,
-                0,
-            )
+        } else if can_inspect(rt.load64(file + 8), 2) {
+            let rc = c.hirsel_core_host_fstat(rt.load64(file), buf)
+            if rc != 0 {
+                answer = file_error(rc)
+            } else {
+                answer = result((stat_mode(buf) >> 6) & 1, 0, 0)
+            }
         }
     } else if dir == 0 && component_name(name, 0) {
         if ((op == 81u8 || op == 84u8) && data == 0)
@@ -276,30 +293,16 @@ pub fn hirsel_core_host_dir_entry(
         let bits = dir_bits(dir, id)
         if op == 81u8 && data == 0 {
             answer = regular(ctx, id, name, 0u8, false, op, site)
-        } else if op == 84u8 && data == 0 {
-            answer = regular(ctx, id, name, 3u8, true, op, site)
-        } else if op == 83u8 && data != 0 && (bits & 1) != 0 {
+        } else if op == 83u8 && data != 0 && can_inspect(bits, 1) {
             let n = c.hirsel_core_host_readlinkat(rt.load64(dir), path, buf, 4096)
             if rt.sys_errno(n) != 0 {
                 answer = file_error(n)
-            } else if n > spare(data) {
+            } else if n > link_limit() || n > spare(data) {
                 answer = result(0, 6, 0)
             } else {
                 rt.copy(tail_ptr(data), buf, n)
                 advance(data, n)
                 answer = result(n, 0, 0)
-            }
-        } else if op == 85u8 && data != 0 && (bits & 8) != 0 {
-            let n = rt.load64(data + 8)
-            if n > 0 && n < 4096 && no_nul(rt.load64(data), n) {
-                rt.copy(buf, rt.load64(data), n)
-                rt.store8(buf + n, 0)
-                let rc = c.hirsel_core_host_symlinkat(buf, rt.load64(dir), path)
-                answer = if rc == 0 {
-                    result(0, 0, 0)
-                } else {
-                    file_error(rc)
-                }
             }
         }
     }
@@ -315,17 +318,23 @@ pub fn hirsel_core_host_at(
     buf: u64,
     site: u64,
 ) -> Outcome noalloc {
-    if c.hirsel_core_poll_cancel(ctx, site) != 0u8 { cancelled() }
-    else if op != 37u8 && op != 38u8 { result(0, 2, 0) }
-    else { positioned(ctx, op, id, offset, buf, site) }
+    if c.hirsel_core_poll_cancel(ctx, site) != 0u8 {
+        cancelled()
+    } else if op != 37u8 && op != 38u8 {
+        result(0, 2, 0)
+    } else {
+        positioned(ctx, op, id, offset, buf, site)
+    }
 }
 
 @private_kernel
 fn positioned(ctx: u64, op: u8, id: u64, at: u64, data: u64, site: u64) -> Outcome noalloc {
     let file = file_ref(config_of(ctx), id, 16)
-    if op != 173u8 && data == 0 { result(0, 2, 0) }
-    else if op == 37u8 && spare(data) == 0 { result(0, 6, 0) }
-    else if op == 38u8 && at + rt.load64(data + 8) < at {
+    if op != 173u8 && data == 0 {
+        result(0, 2, 0)
+    } else if op == 37u8 && spare(data) == 0 {
+        result(0, 6, 0)
+    } else if op == 38u8 && at + rt.load64(data + 8) < at {
         c_void.hirsel_core_raise_builtin(ctx, 1u8, site)
         cancelled()
     } else if file == 0 {
@@ -334,27 +343,47 @@ fn positioned(ctx: u64, op: u8, id: u64, at: u64, data: u64, site: u64) -> Outco
         let mode = rt.load64(file + 8) >> 8
         let fd = rt.load64(file)
         if op == 37u8 {
-            if mode != 0 && mode != 4 { result(0, 2, 0) }
-            else if at > 0x7fffffffffffffff { result(0, 0, 0) }
-            else {
-                let rc = if c.hirsel_core_test_io_probe(ctx, rt.u64(op), site) { 0 - 5 } else { c.hirsel_core_host_pread(fd, tail_ptr(data), spare(data), at) }
-                if rt.sys_errno(rc) != 0 { file_error(rc) } else {
+            if mode != 0 && mode != 4 {
+                result(0, 2, 0)
+            } else if at > 0x7fffffffffffffff {
+                result(0, 0, 0)
+            } else {
+                let rc = if c.hirsel_core_test_io_probe(ctx, rt.u64(op), site) {
+                    0 - 5
+                } else {
+                    c.hirsel_core_host_pread(fd, tail_ptr(data), spare(data), at)
+                }
+                if rt.sys_errno(rc) != 0 {
+                    file_error(rc)
+                } else {
                     advance(data, rc)
                     result(rc, 0, 0)
                 }
             }
-        } else if mode == 0 || mode == 2 { result(0, 2, 0) }
-        else if mode == 6 && !direct_aligned(op, at, data) { file_error(0 - 22) }
-        else if op == 173u8 && (at > 0x7fffffffffffffff || data > 0x7fffffffffffffff - at) {
+        } else if mode == 0 || mode == 2 {
+            result(0, 2, 0)
+        } else if mode == 6 && !direct_aligned(op, at, data) {
+            file_error(0 - 22)
+        } else if op == 173u8 && (at > 0x7fffffffffffffff || data > 0x7fffffffffffffff - at) {
             file_error(0 - 27)
         } else if c.hirsel_core_test_io_probe(ctx, rt.u64(op), site) {
             result(0, 0x500000005, 0)
         } else {
             let zero = op == 173u8
-            let n = if zero { data } else { rt.load64(data + 8) }
+            let n = if zero {
+                data
+            } else {
+                rt.load64(data + 8)
+            }
             // A Direct handle may need its zero source aligned to the block.
-            let source = if zero { ((rt.stack_alloc(8192, 8) + 4095) >> 12) << 12 } else { rt.load64(data) }
-            if zero { rt.zero(source, 4096) }
+            let source = if zero {
+                ((rt.stack_alloc(8192, 8) + 4095) >> 12) << 12
+            } else {
+                rt.load64(data)
+            }
+            if zero {
+                rt.zero(source, 4096)
+            }
             write_positioned(fd, at, source, n, zero, mode)
         }
     }
@@ -366,30 +395,68 @@ fn write_positioned(fd: u64, at: u64, data: u64, n: u64, zero: bool, mode: u64) 
     let mut done = 0
     let mut error = 0
     while done < n && error == 0 {
-        let src = if zero { data } else { data + done }
-        let count = if zero && n - done > 4096 { 4096 } else { n - done }
-        let rc = if at + done > 0x7fffffffffffffff { 0 - 27 }
-            else { c.hirsel_core_host_pwrite(fd, src, count, at + done) }
-        if rc == 0 { error = file_error(0 - 5).error }
-        else if rt.sys_errno(rc) == 0 {
+        let src = if zero {
+            data
+        } else {
+            data + done
+        }
+        let count = if zero && n - done > 4096 {
+            4096
+        } else {
+            n - done
+        }
+        let rc = if at + done > 0x7fffffffffffffff {
+            0 - 27
+        } else {
+            c.hirsel_core_host_pwrite(fd, src, count, at + done)
+        }
+        if rc == 0 {
+            error = file_error(0 - 5).error
+        } else if rt.sys_errno(rc) == 0 {
             done = done + rc
             // A short Direct write must leave the rest aligned to resume.
-            if direct && done < n && (done & 4095) != 0 { error = file_error(0 - 5).error }
+            if direct && done < n && (done & 4095) != 0 {
+                error = file_error(0 - 5).error
+            }
+        } else if rt.sys_errno(rc) != 4 && !(direct && rt.sys_errno(rc) == 11) {
+            error = file_error(rc).error
         }
-        else if rt.sys_errno(rc) != 4 && !(direct && rt.sys_errno(rc) == 11) { error = file_error(rc).error }
     }
     // A Durable or Direct write completes once its bytes are durable. If the
     // flush fails, no byte is known durable.
-    let synced = if (mode == 5 || direct) && done != 0 { durable_sync(fd) } else { 0 }
-    if rt.sys_errno(synced) != 0 { result(0, file_error(synced).error, 0) }
-    else { result(0, error, if zero { 0 } else { done }) }
+    let synced = if (mode == 5 || direct) && done != 0 {
+        durable_sync(fd)
+    } else {
+        0
+    }
+    if rt.sys_errno(synced) != 0 {
+        result(0, file_error(synced).error, 0)
+    } else {
+        result(
+            0,
+            error,
+            if zero {
+                0
+            } else {
+                done
+            },
+        )
+    }
 }
 
 // Direct writes and zero fills take a block-aligned offset, length and source.
 @private_kernel
 fn direct_aligned(op: u8, at: u64, data: u64) -> bool noalloc {
-    let n = if op == 173u8 { data } else { rt.load64(data + 8) }
-    let source = if op == 173u8 { 0 } else { rt.load64(data) }
+    let n = if op == 173u8 {
+        data
+    } else {
+        rt.load64(data + 8)
+    }
+    let source = if op == 173u8 {
+        0
+    } else {
+        rt.load64(data)
+    }
     ((at | n | source) & 4095) == 0
 }
 
@@ -402,7 +469,15 @@ pub fn hirsel_core_host_stat(
     mode: u8,
     site: u64,
 ) -> StatOutcome noalloc {
-    let record = file_ref(config_of(ctx), id, if op == 47u8 { 16 } else { 15 })
+    let record = file_ref(
+        config_of(ctx),
+        id,
+        if op == 47u8 {
+            16
+        } else {
+            15
+        },
+    )
     if record == 0 && (op == 46u8 || (op == 47u8 && name == 0)) {
         dir_operation(ctx, op, id, name, 0, mode, site)
     } else {
@@ -418,9 +493,17 @@ fn local_stat(ctx: u64, op: u8, record: u64, name: u64, site: u64) -> StatOutcom
     let mut inode = 0
     let mut answer = result(0, 2, 0)
     if op == 47u8 && record != 0 {
-        rc = if c.hirsel_core_test_io_probe(ctx, 47, site) { 0 - 5 } else { c.hirsel_core_host_fstat(rt.load64(record), buf) }
+        rc = if c.hirsel_core_test_io_probe(ctx, 47, site) {
+            0 - 5
+        } else {
+            c.hirsel_core_host_fstat(rt.load64(record), buf)
+        }
     } else if op == 46u8 && record != 0 && component_name(name, path) {
-        rc = if c.hirsel_core_test_io_probe(ctx, 46, site) { 0 - 5 } else { leaf_info(rt.load64(record), path, buf) }
+        rc = if c.hirsel_core_test_io_probe(ctx, 46, site) {
+            0 - 5
+        } else {
+            leaf_info(rt.load64(record), path, buf)
+        }
     }
     if rc == 0 {
         let kind = stat_mode(buf) & 0xf000
@@ -446,6 +529,40 @@ fn local_stat(ctx: u64, op: u8, record: u64, name: u64, site: u64) -> StatOutcom
     StatOutcome(outcome: answer, inode: inode)
 }
 
+// Local descendants stay in the same run registry. Keep the effective
+// rights of this particular designation, including any prior restriction.
+@private_kernel
+fn child_directory(ctx: u64, id: u64, dir: u64, name: u64, site: u64) -> Outcome noalloc {
+    let path = rt.stack_alloc(4096, 8)
+    if c.hirsel_core_poll_cancel(ctx, site) != 0u8 {
+        cancelled()
+    } else if name == 0
+        || rt.load64(name) == 0
+        || rt.load64(name + 8) >= 4096
+        || !listing_path(name) {
+        result(0, 2, 0)
+    } else if c.hirsel_core_test_io_probe(ctx, 43, site) {
+        result(0, 0x500000005, 0)
+    } else {
+        let n = rt.load64(name + 8)
+        rt.copy(path, rt.load64(name), n)
+        rt.store8(path + n, 0)
+        let fd = c.hirsel_core_host_beneath(
+            rt.load64(dir),
+            path,
+            rt.u64(directory_flags()),
+            0,
+            0,
+            rt.stack_alloc(24, 8),
+        )
+        if rt.sys_errno(fd) == 20 {
+            result(0, 2, 0)
+        } else {
+            file_record(config_of(ctx), fd, 15, dir_bits(dir, id))
+        }
+    }
+}
+
 @private_kernel
 pub fn hirsel_core_host_op(
     ctx: u64,
@@ -455,7 +572,14 @@ pub fn hirsel_core_host_op(
     mode: u8,
     site: u64,
 ) -> Outcome noalloc {
-    if op == 0u8 && file_ref(config_of(ctx), id, 15) != 0 {
+    let dir = if op == 0u8 || op == 43u8 {
+        file_ref(config_of(ctx), id, 15)
+    } else {
+        0
+    }
+    if dir != 0 && op == 43u8 {
+        child_directory(ctx, id, dir, buf, site)
+    } else if dir != 0 {
         regular(ctx, id, buf, mode, false, op, site)
     } else if op == 3u8 && id >> 63 == 0 {
         let p = detach(config_of(ctx), id, 16)

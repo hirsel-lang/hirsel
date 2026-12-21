@@ -28,6 +28,27 @@ memory gaps before relying on release totals. The other row counts are
 `incompatible` and `empty`. `envelope_bytes`, `commits` and `refusals`
 are separate from payload counts. Ordinary shells omit these probes.
 
+## Read-only directory inspection
+
+A kind 0 directory slot carries a byte pointer and length. The explicit
+`ReadOnlyDirView` spelling is `\0view:ro:read_link_data,classify_executable:PATH`,
+with one leading NUL byte. Either right may be omitted. The registry sets
+read-only (16), `DIR_RIGHT_VIEW_INSPECT` (32) and the selected low bits.
+Plain paths and `\0ro:PATH` have no inspection rights. Writable views,
+create rights, unknown names and repeated rights refuse launch.
+
+| `host_dir_entry` op | Required bit | Handle | Name and data | Success value |
+| --- | --- | --- | --- | --- |
+| 82 | 2 | HostFile | Both null | 1 if the open file has owner execute permission (0100), otherwise 0 |
+| 83 | 1 | Dir | Single component and mutable output buffer | Byte count appended from the link itself |
+
+Both operations require bit 32 and return `Denied` without the selected
+right. A short output buffer gives `NoSpace` without modifying the buffer.
+Child directories and files inherit the opening view. `host_dir_restrict`
+accepts only a subset of the low rights. An empty subset drops inspection
+and preserves read-only access. The original view and open files keep their
+own rights.
+
 ## Scheduler operations
 
 The Direct launcher binds one kind 23 parameter for `Cores=N` with mask bit 23

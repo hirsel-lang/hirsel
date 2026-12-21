@@ -728,7 +728,90 @@ static uint8_t run(Word ctx, Word cfg, Word out) {
     return 0;
 }
 
+static uint8_t inspect(Word ctx, Word cfg, Word out) {
+    (void)out;
+    Buffer sub = {"sub", 3, 0}, app = {"app", 3, 0}, link = {"link", 4, 0};
+    char bytes[6] = "!";
+    Buffer buf = {bytes, 1, sizeof bytes};
+    for (unsigned i = 0; i < 2; ++i) {
+        Word plain = hirsel_core_entry_grant(cfg, 0, i);
+        denied(hirsel_core_host_dir_restrict(ctx, plain, 1, 0));
+        Word child = ok(hirsel_core_host_op(ctx, 43, plain, &sub, 0, 0));
+        Word f = ok(hirsel_core_host_dir_entry(ctx, 81, child, &app, NULL, 0));
+        denied(hirsel_core_host_dir_entry(ctx, 82, f, NULL, NULL, 0));
+        denied(hirsel_core_host_dir_entry(ctx, 83, child, &link, &buf, 0));
+        ok(hirsel_core_host_op(ctx, 3, f, NULL, 0, 0));
+    }
+    Word view = hirsel_core_entry_grant(cfg, 0, 2);
+    Word root = ok(hirsel_core_host_dir_restrict(ctx, view | (1UL << 62), 3, 0));
+    Word dir = ok(hirsel_core_host_op(ctx, 43, root, &sub, 0, 0));
+    Word file = ok(hirsel_core_host_dir_entry(ctx, 81, dir, &app, NULL, 0));
+    assert(ok(hirsel_core_host_dir_entry(ctx, 82, file, NULL, NULL, 0)) == 1);
+    assert(!chmod("sub/app", 0611));
+    assert(ok(hirsel_core_host_dir_entry(ctx, 82, file, NULL, NULL, 0)) == 0);
+    assert(!chmod("sub/app", 0700));
+    denied(file_at(ctx, 38, file, 0, (Word)&buf));
+    ok(hirsel_core_host_op(ctx, 3, file, NULL, 0, 0));
+    for (uint8_t mode = 1; mode <= 6; ++mode)
+        denied(hirsel_core_host_op(ctx, 0, dir, &app, mode, 0));
+    denied(hirsel_core_host_dir_entry(ctx, 84, dir, &app, NULL, 0));
+    denied(hirsel_core_host_dir_entry(ctx, 85, dir, &app, &link, 0));
+    denied(hirsel_core_host_dir_restrict(ctx, dir, 4, 0));
+    denied(hirsel_core_host_dir_restrict(ctx, dir, 32, 0));
+    denied(hirsel_core_host_op(ctx, 43, dir, &link, 0, 0));
+    Buffer bad[] = {{"..", 2, 0}, {".", 1, 0}, {"a/b", 3, 0}, {"a\0b", 3, 0}, {"", 0, 0}};
+    for (unsigned i = 0; i < sizeof bad / sizeof *bad; ++i)
+        denied(hirsel_core_host_dir_entry(ctx, 83, dir, &bad[i], &buf, 0));
+    Word classify = ok(hirsel_core_host_dir_restrict(ctx, dir, 2, 0));
+    denied(hirsel_core_host_dir_entry(ctx, 83, classify, &link, &buf, 0));
+    file = ok(hirsel_core_host_op(ctx, 0, classify, &app, 0, 0));
+    assert(ok(hirsel_core_host_dir_entry(ctx, 82, file, NULL, NULL, 0)) == 1);
+    ok(hirsel_core_host_op(ctx, 3, file, NULL, 0, 0));
+    Word links = hirsel_core_entry_grant(cfg, 0, 3);
+    links = ok(hirsel_core_host_op(ctx, 43, links, &sub, 0, 0));
+    file = ok(hirsel_core_host_dir_entry(ctx, 81, links, &app, NULL, 0));
+    denied(hirsel_core_host_dir_entry(ctx, 82, file, NULL, NULL, 0));
+    ok(hirsel_core_host_op(ctx, 3, file, NULL, 0, 0));
+    Word none = ok(hirsel_core_host_dir_restrict(ctx, links, 0, 0));
+    denied(hirsel_core_host_dir_restrict(ctx, none, 1, 0));
+    denied(hirsel_core_host_dir_entry(ctx, 83, none, &link, &buf, 0));
+    denied(hirsel_core_host_op(ctx, 0, none, &app, 3, 0));
+    buf.cap = 5;
+    assert(hirsel_core_host_dir_entry(ctx, 83, links, &link, &buf, 0).error == 6);
+    assert(buf.len == 1 && !memcmp(bytes, "!\0\0\0\0", 6));
+    buf.cap = sizeof bytes;
+    assert(ok(hirsel_core_host_dir_entry(ctx, 83, links, &link, &buf, 0)) == 5);
+    assert(buf.len == 6 && !memcmp(bytes, "!../x\xff", 6));
+    return 0;
+}
+
+static void launch_views(void) {
+    char tmp[] = "inspection-XXXXXX";
+    assert(mkdtemp(tmp) && !chdir(tmp) && !mkdir("sub", 0700));
+    FILE *f = fopen("sub/app", "wx");
+    assert(f && !fclose(f) && !chmod("sub/app", 0700) && !symlink("../x\xff", "sub/link"));
+    Word params[] = {0, 0, 0, 1, 0, 2, 0, 3};
+#define SLOT(s) (Word)(s), sizeof(s) - 1
+    Word dirs[] = {SLOT("."), SLOT("\0ro:."), SLOT("\0view:ro:read_link_data,classify_executable:."),
+                   SLOT("\0view:ro:read_link_data:.")};
+    Word input[40] = {1048576, [3] = (Word)dirs, [4] = 4, [7] = (Word)params, [8] = 4};
+    assert(!hirsel_core_os_run(input, 0, inspect));
+    Word invalid[][2] = {{SLOT("\0view:rw:read_link_data:.")}, {SLOT("\0view:rw::.")},
+                         {SLOT("\0view:ro:create_link:.")}, {SLOT("\0view:ro:create_executable:.")},
+                         {SLOT("\0view:ro:read_link_data,read_link_data:.")},
+                         {SLOT("\0view:ro:unknown:.")}, {SLOT("\0view:ro:read_link_data:.\0x")}};
+#undef SLOT
+    for (unsigned i = 0; i < sizeof invalid / sizeof *invalid; ++i) {
+        input[3] = (Word)invalid[i];
+        input[4] = input[8] = 1;
+        assert(hirsel_core_os_run(input, 0, inspect) == 103);
+    }
+    assert(!unlink("sub/app") && !unlink("sub/link") && !rmdir("sub"));
+    assert(!chdir("..") && !rmdir(tmp));
+}
+
 int main(void) {
+    launch_views();
     Word params[] = {9, 0, 0, 0, 0, 1}, dirs[] = {(Word)"/dev/shm", 8, (Word)".", 1};
     Word input[40] = {1048576, [3] = (Word)dirs, [4] = 2, [5] = 1UL << 9, [7] = (Word)params, [8] = 3};
     assert(!hirsel_core_os_run(input, 0, run));
