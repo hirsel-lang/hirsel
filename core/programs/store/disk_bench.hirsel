@@ -886,6 +886,72 @@ fn disk_relief_commit(mut db: Db, t: Table[u64, Bytes], round: u64, batch: u64) 
     committed.ticket
 }
 
+fn disk_relief_build_rounds(commits: u64, batch: u64) -> List[List[(u64, Bytes)]] {
+    let mut rounds: List[List[(u64, Bytes)]] = list.with_capacity(commits)
+    for round in 0u64 .. commits {
+        let start = round * batch
+        let version = round + 1
+        let mut rows: List[(u64, Bytes)] = list.with_capacity(batch)
+        for j in 0u64 .. batch {
+            let k = (start + j) % DISK_RELIEF_ROWS
+            list.push(mut rows, (k, disk_relief_value(k, version)))
+        }
+        list.push(mut rounds, take rows)
+    }
+    take rounds
+}
+
+fn disk_relief_commit_prebuilt(
+    mut db: Db,
+    t: Table[u64, Bytes],
+    take rows: List[(u64, Bytes)],
+) -> Ticket waits {
+    let done = result
+        .unwrap(run(
+        mut db,
+        None,
+        (copy_env(t), take rows),
+        fn(mut tx, call_env) -> Result[(), Error] {
+            for (k, v) in call_env.1 {
+                put(mut tx, call_env.0, k, v)?
+            }
+            Ok(())
+        },
+    ))
+    let Committed(take committed) = take done else {
+        fail("BL15R prebuilt commit")
+    }
+    committed.ticket
+}
+
+fn disk_bench_bl15_gen_only(
+    c: Clock,
+    out: Stdout,
+    commits: u64,
+    batch: u64,
+) -> Result[(), Exit] waits {
+    let started = host.mono_ns(c)
+    let mut digest = 0u64
+    let mut total_rows = 0u64
+    for round in 0u64 .. commits {
+        let start = round * batch
+        let version = round + 1
+        for j in 0u64 .. batch {
+            let k = (start + j) % DISK_RELIEF_ROWS
+            let v = disk_relief_value(k, version)
+            digest = disk_relief_digest_step(digest, k, v)
+            total_rows += 1
+        }
+    }
+    let elapsed = host.mono_ns(c) - started
+    result.unwrap(stdout.write(out, "DONE \(commits) \(elapsed)\n"))
+    result
+        .unwrap(stdout.write(
+        out, "GEN_ONLY commits=\(commits) batch=\(batch) rows=\(total_rows) digest=\(digest)\n",
+    ))
+    Ok(())
+}
+
 fn disk_relief_expected_round(k: u64, commits: u64, batch: u64) -> u64 {
     let total = commits * batch
     if k >= total {
@@ -958,14 +1024,20 @@ fn disk_bench_bl15_relief(
     group: u64,
     batch: u64,
     gate_name: String,
+    input_mode: String,
 ) -> Result[(), Exit] waits {
     if (arm != "cross" && arm != "control" && arm != "tend")
+        || (input_mode != "prebuilt" && input_mode != "generate" && input_mode != "gen-only")
         || commits == 0
         || group == 0
         || batch == 0
         || batch > DISK_RELIEF_ROWS {
         return Error(Exit(status: 7))
     }
+    if input_mode == "gen-only" {
+        return disk_bench_bl15_gen_only(c, out, commits, batch)
+    }
+    let prebuilt = input_mode == "prebuilt"
     let mut name = string.with_capacity(64)
     string.push(mut name, "store-relief-")
     let child = result.unwrap(host.mkdtemp(d, mut name))
@@ -995,6 +1067,11 @@ fn disk_bench_bl15_relief(
     }
     let head_before = snapshot(db).head
     let expected_digest = disk_relief_expected_digest(commits, batch)
+    let mut prebuilt_rounds: List[List[(u64, Bytes)]] = if prebuilt {
+        disk_relief_build_rounds(commits, batch)
+    } else {
+        list.new()
+    }
     let mut gate: Option[HostFile] = if gate_name == "-" {
         None
     } else {
@@ -1034,7 +1111,12 @@ fn disk_bench_bl15_relief(
     let started = host.mono_ns(c)
     for round in 0u64 .. commits {
         let t0 = host.mono_ns(c)
-        let ticket = disk_relief_commit(mut db, t, round, batch)
+        let ticket = if prebuilt {
+            let round_rows = replace(mut prebuilt_rounds[round], list.new())
+            disk_relief_commit_prebuilt(mut db, t, take round_rows)
+        } else {
+            disk_relief_commit(mut db, t, round, batch)
+        }
         list.push(mut commit_lats, host.mono_ns(c) - t0)
         last_ticket = Some(ticket)
         unreleased = true
@@ -1140,7 +1222,7 @@ fn disk_bench_bl15_relief(
     }
     result
         .unwrap(stdout.write(
-        out, "CONFIG arm=\(arm) commits=\(commits) group=\(group) batch=\(batch) value_bytes=\(DISK_RELIEF_VALUE_BYTES) rows=\(DISK_RELIEF_ROWS) checkpoint_bytes=\(eff_checkpoint) journal_limit=\(eff_journal_limit) high_water=\(high_water)\n",
+        out, "CONFIG arm=\(arm) input=\(input_mode) commits=\(commits) group=\(group) batch=\(batch) value_bytes=\(DISK_RELIEF_VALUE_BYTES) rows=\(DISK_RELIEF_ROWS) checkpoint_bytes=\(eff_checkpoint) journal_limit=\(eff_journal_limit) high_water=\(high_water)\n",
     ))
     result
         .unwrap(stdout.write(
@@ -1907,7 +1989,23 @@ fn disk_bench_body(
             Some(s) => string.from(s),
             None => string.from("-"),
         }
-        return disk_bench_bl15_relief(d, c, r, tasks, out, arm, commits, group, batch, gate_name)
+        let input_mode = match args.get(argv, 6) {
+            Some(s) => string.from(s),
+            None => string.from("prebuilt"),
+        }
+        return disk_bench_bl15_relief(
+            d,
+            c,
+            r,
+            tasks,
+            out,
+            arm,
+            commits,
+            group,
+            batch,
+            gate_name,
+            input_mode,
+        )
     }
     if mode == "BL15R-SWEEP" {
         let arm = option.unwrap(args.get(argv, 1))
