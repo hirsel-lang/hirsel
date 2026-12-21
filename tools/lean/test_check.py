@@ -54,7 +54,7 @@ class LeanVerdict(unittest.TestCase):
                     '--scratch', str(root / 'scratch')]
             with (patch.object(check, 'HERE', here), patch.object(check, 'ROOT', root / 'repo'),
                   patch.object(check.sys, 'argv', argv), patch.object(check.shutil, 'which', side_effect=lambda name: name),
-                  patch.object(check.store_tests, 'inputs', return_value=inputs),
+                  patch.object(check, 'program_inputs', return_value=inputs),
                   patch.object(check.subprocess, 'run', side_effect=invoke),
                   patch.object(check, 'verify_fleet_probes'),
                   patch.object(check, 'verify_extractions') as extract,

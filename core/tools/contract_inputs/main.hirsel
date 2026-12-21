@@ -1,0 +1,173 @@
+fn read(d: Dir, path: String) -> Result[Bytes, String] waits {
+    let mut raw: Bytes = []
+    std.file.read(d, mut raw, path) ?=> |_| "cannot read \(path)"
+    Ok(take raw)
+}
+
+fn inputs(
+    core: Dir,
+    kit: Dir,
+    member: String,
+    tests: bool,
+) -> Result[hcompiler.check.MemberInput, String] waits {
+    let mut data: Bytes = []
+    workspace_analysis.workspace.record_capture_file(
+        mut data,
+        "hirsel.hdata",
+        read(core, "programs/hirsel.hdata")?,
+    )
+    let mut issue: Option[hcompiler.check.ManifestIssue] = None
+    for sources in [false, true] {
+        let plan = hcompiler.check.capture_located(
+            data,
+            member,
+            tests,
+            true,
+            true,
+            false,
+            sources,
+            mut issue,
+        )?
+        for path in plan.paths {
+            let file = if let Some(hex) = string.strip_prefix(path, "@store/") {
+                "vendor/\(string.slice(hex, 0, 2))/\(string.slice(hex, 2, 64))"
+            } else {
+                "programs/\(path)"
+            }
+            workspace_analysis.workspace.record_capture_file(mut data, path, read(core, file)?)
+        }
+    }
+    let standard = read(kit, "std@1.capture")?
+    if tests {
+        hcompiler.check.member_test_list_input(data, member, standard)
+    } else {
+        hcompiler.check.member_check_input(data, member, standard)
+    }
+}
+
+fn identity(mut b: std.json.Builder, id: String, alias: String) -> Result[(), String] {
+    let Some((name, version)) = string.rsplit_once(id, "@") else {
+        return Error("invalid package \(id)")
+    }
+    std.json.begin_object(mut b)
+    std.json.builder_field_str(mut b, "name", name)
+    std.json.builder_field_str(mut b, "version", version)
+    if !string.is_empty(alias) && alias != name {
+        std.json.builder_field_str(mut b, "alias", alias)
+    }
+    std.json.end_object(mut b)
+    Ok(())
+}
+
+fn packages(
+    input: hcompiler.check.MemberInput,
+    work: Dir,
+    programs: String,
+    scratch: String,
+) -> Result[String, String] waits {
+    let mut b = std.json.builder()
+    std.json.begin_array(mut b)
+    let selected: u64 = int.widen(input.selected)
+    for i in hcompiler.check.member_order(input.packages, selected)? {
+        let p = view input.packages[i]
+        std.json.begin_object(mut b)
+        std.json.builder_key(mut b, "package")
+        identity(mut b, p.id, "")?
+        std.json.builder_field_bool(mut b, "toolchain", p.id == "runner@1" || p.id == "store@1")
+        let limits = input.comptime[i]
+        std.json.builder_key(mut b, "comptime")
+        std.json.begin_object(mut b)
+        std.json.builder_field_u64(mut b, "steps", limits.steps)
+        std.json.builder_field_u64(mut b, "bytes", limits.bytes)
+        std.json.builder_field_u64(mut b, "activations", int.widen(limits.activations))
+        std.json.builder_field_u64(mut b, "package_steps", limits.package_steps)
+        std.json.end_object(mut b)
+        std.json.builder_key(mut b, "dependencies")
+        std.json.begin_array(mut b)
+        identity(mut b, "core@1", "")?
+        for edge in p.aliases {
+            if edge.package == hcompiler.check.STD_PACKAGE {
+                identity(mut b, "std@1", edge.alias)?
+            } else {
+                identity(mut b, input.packages[int.widen(edge.package)].id, edge.alias)?
+            }
+        }
+        std.json.end_array(mut b)
+        std.json.builder_key(mut b, "sources")
+        std.json.begin_array(mut b)
+        for unit in input.units {
+            if int.widen(unit.package) != i {
+                continue
+            }
+            let file = if string.starts_with(unit.name, "\(p.id)/") {
+                let path = "published/\(unit.name)"
+                let _ = std.dir.create_dir_all(work, option.unwrap(std.path.parent(path)))
+                    ?=> |_| "cannot create parent of \(path)"
+                std.file.write(
+                    work,
+                    path,
+                    list.slice(input.text, unit.start, unit.start + unit.len),
+                )
+                    ?=> |_| "cannot write \(path)"
+                "\(scratch)/\(path)"
+            } else {
+                "\(programs)/\(unit.name)"
+            }
+            std.json.begin_object(mut b)
+            std.json.builder_field_str(mut b, "file", file)
+            std.json.builder_field_bool(mut b, "signatures", false)
+            std.json.builder_key(mut b, "modules")
+            std.json.begin_array(mut b)
+            for part in unit.module {
+                std.json.builder_string(mut b, part)
+            }
+            std.json.end_array(mut b)
+            std.json.end_object(mut b)
+        }
+        std.json.end_array(mut b)
+        std.json.end_object(mut b)
+        if i == selected {
+            break
+        }
+    }
+    std.json.end_array(mut b)
+    Ok(std.json.finish_builder(take b))
+}
+
+pub fn main(
+    argv: Args,
+    core: Dir,
+    kit: Dir,
+    work: Dir,
+    out: Stdout,
+    err: Stderr,
+) -> Result[(), Exit] waits {
+    if args.len(argv) != 3 {
+        return Error(Exit(status: 2))
+    }
+    let member = option.unwrap(args.get(argv, 0))
+    let programs = option.unwrap(args.get(argv, 1))
+    let scratch = option.unwrap(args.get(argv, 2))
+    let input = inputs(core, kit, member, member == "fleet_kernel")
+        ?=> |why| {
+            let _ = stderr.write_line(err, why)
+            Exit(status: 1)
+        }
+    let text = packages(input, work, programs, scratch)
+        ?=> |why| {
+            let _ = stderr.write_line(err, why)
+            Exit(status: 1)
+        }
+    stdout.write_line(out, text) ?=> |_| Exit(status: 1)
+    Ok(())
+}
+
+@test
+fn scoped_dependency_retains_the_binding_and_major() -> Result[(), String] {
+    let mut b = std.json.builder()
+    identity(mut b, "hirsel.ai/aws_sigv4@1", "aws_sigv4")?
+    std.test.eq_str(
+        std.json.finish_builder(take b),
+        r#"{"name":"hirsel.ai/aws_sigv4","version":"1","alias":"aws_sigv4"}"#,
+    )
+}

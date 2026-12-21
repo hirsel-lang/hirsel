@@ -4,23 +4,33 @@ import argparse
 import json
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
+
+from contract_exec import lock_runner, runner_workspace
 
 ROOT = Path(__file__).resolve().parents[2]
 FIXTURE = "tape_replay_fixture.hirsel"
 
 
 def prepare(compiler, work, *, events=False):
-    from store_tests import inputs, native_fixture
-
-    manifest = inputs(ROOT, package="runner", tests=events, compiler=compiler,
-                      with_tests=("store",) if events else ())
-    if not events:
-        manifest["packages"][-1]["sources"].append({
-            "file": str(ROOT / "core/tools" / FIXTURE), "modules": ["runner"], "signatures": False})
-    entry = "runner_event_witness" if events else "witness_fixture"
-    return native_fixture(compiler, work / "fixture", manifest, f"runner@1/runner/{entry}", [])
+    runner = runner_workspace(ROOT, compiler, work)
+    path = runner / "hirsel.hdata"
+    production, tests = path.read_text().split("    tests: Some(Tests(", 1)
+    if events:
+        dependencies, sources = tests.split("        sources: [", 1)
+        extra = sources.split("\n        ],", 1)[0]
+        bindings = dependencies.split("dependencies: Some([", 1)[1].split("\n        ]),", 1)[0]
+        production = production.replace("    dependencies: [", "    dependencies: [" + bindings, 1)
+        entry = "runner_event_witness"
+    else:
+        shutil.copyfile(ROOT / "core/tools" / FIXTURE, runner / FIXTURE)
+        extra = f'("{FIXTURE}", "runner"),'
+        entry = "witness_fixture"
+    production = production.replace("    sources: [", "    sources: [" + extra, 1)
+    path.write_text(production + f'    program: Some(Program(module: Some("runner"), function: Some("{entry}"))),\n)\n')
+    return runner.relative_to(work), lock_runner(ROOT, compiler, runner)
 
 
 def replay(compiler, package, inputs, tape, work, *, diagnose=False):
@@ -45,9 +55,9 @@ def replay(compiler, package, inputs, tape, work, *, diagnose=False):
 
 
 def check(compiler, runtime, work):
-    package = prepare(compiler, work)
+    package, flags = prepare(compiler, work)
     tape = work / "call.tape"
-    inputs = ["--runtime", runtime, "--set", "build.root_limit=1073741824"]
+    inputs = [*flags, "--runtime", runtime, "--set", "build.root_limit=1073741824"]
     recorded = subprocess.run([
         compiler, "run", package, *inputs, "--backend", "direct", "--record", tape,
         "--grant", "Clock", "--grant", "Random", "--grant", "Stdout",
@@ -67,9 +77,9 @@ def check(compiler, runtime, work):
 
 
 def runner_events(compiler, runtime, work):
-    package = prepare(compiler, work, events=True)
+    package, flags = prepare(compiler, work, events=True)
     candidate = work / package / "runner-event-publication-law.hirsel"
-    inputs = ["--runtime", runtime, "--set", "build.root_limit=1073741824"]
+    inputs = [*flags, "--runtime", runtime, "--set", "build.root_limit=1073741824"]
     original = candidate.read_text()
     command = [compiler, "run", package, *inputs, "--backend", "direct", "--grant", "Stdout",
                "--grant", "Stderr", "--grant", "Tasks"]

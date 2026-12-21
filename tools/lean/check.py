@@ -16,7 +16,7 @@ import time
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 sys.path[:0] = [str(ROOT), str(ROOT / 'core/tools')]
-import store_tests  # noqa: E402
+from contract_exec import program_inputs  # noqa: E402
 from tools.lib.verdict import Verdict, file_hash, key  # noqa: E402
 
 TARGETS = {
@@ -343,9 +343,13 @@ def main():
     if scratch.is_relative_to(ROOT):
         parser.error('Lean scratch must be outside the repository')
     scratch.mkdir(parents=True, exist_ok=True)
-    fleet = store_tests.inputs(ROOT, tests=True, package='fleet_kernel')
     with tempfile.TemporaryDirectory(dir=scratch) as directory:
-        verify_fleet_probes(args.hirsel, Path(directory), fleet)
+        verify(parser, args, Path(directory))
+
+
+def verify(parser, args, scratch):
+    fleet = program_inputs(ROOT, args.hirsel, 'fleet_kernel', scratch)
+    verify_fleet_probes(args.hirsel, scratch, fleet)
     if args.probe_fleet:
         return
     lake, lean = shutil.which('lake'), shutil.which('lean')
@@ -360,7 +364,7 @@ def main():
             check_fleet_register(args.hirsel, fleet, work, lean_project(work, sources), lake)
         return
     versions = [run(tool, '--version', directory=HERE).stdout for tool in (lean, lake, shutil.which('elan')) if tool]
-    inputs = store_tests.inputs(ROOT, package='runner')
+    inputs = program_inputs(ROOT, args.hirsel, 'runner', scratch)
     digest = verification_key(args.hirsel, args.runtime, (inputs, fleet), versions, sources)
     verdict = Verdict(args.hirsel, 'tool:lean-v1', digest)
     outcome = verdict.get()

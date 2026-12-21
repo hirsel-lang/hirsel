@@ -23,7 +23,7 @@ from pinned_workspace import stage as external_workspace
 
 import scratch_owner
 import std_native
-from store_tests import runner_inputs as runner_package_inputs
+from contract_exec import lock_runner, runner_workspace
 
 # The deliberate odd-seed failure and its clean replay; core/tools/vopr/groups.hirsel holds the
 # nightly's copy of this oracle.
@@ -140,6 +140,27 @@ def seeded_package_inventory(probes=None, external=None):
     return inventory
 
 
+def runner_laws():
+    directory = ROOT / 'core/programs/runner'
+    manifest = hdata.package(directory)
+    sources = manifest['sources'] | manifest['tests']['sources']
+    if sources.get('runner_calls.hirsel') != 'runner_calls':
+        raise ValueError('missing runner_calls.hirsel in the runner_calls module')
+    source = '\n'.join((directory / path).read_text() for path, module in sources.items() if module == 'runner_calls')
+    runner = {}
+    for name in RUNNER_CALLS:
+        law = f'runner@1/runner_calls/law_{name}'
+        signature = re.search(rf'^pub fn law_{name}\(([^)]*)\)\s*->\s*bool(?:\s+waits)?\s*\{{', source, re.M)
+        if signature is None:
+            raise ValueError(f'{law}: missing Runner call signature')
+        types = [pair.split(':')[1].strip() for pair in signature[1].split(',') if pair.strip()]
+        if 'Net' in types:
+            if unknown := set(types) - RUNNER_ARGUMENTS.keys():
+                raise ValueError(f'{law}: unsupported campaign grants: {", ".join(sorted(unknown))}')
+            runner[law] = types
+    return runner
+
+
 def selected_laws(skips=None, probes=None, external=None):
     laws = {}
     direct = set()
@@ -157,20 +178,7 @@ def selected_laws(skips=None, probes=None, external=None):
     if DIRECT - direct:
         raise ValueError('a direct simulation law is missing from the contract inventory')
 
-    sources = runner_package_inputs(ROOT)['packages'][-1]['sources']
-    source = '\n'.join(Path(row['file']).read_text() for row in sources if row['modules'] == ['runner_calls'])
-    runner = {}
-    for name in RUNNER_CALLS:
-        law = f'runner@1/runner_calls/law_{name}'
-        signature = re.search(rf'^pub fn law_{name}\(([^)]*)\)\s*->\s*bool(?:\s+waits)?\s*\{{', source, re.M)
-        if signature is None:
-            raise ValueError(f'{law}: missing Runner call signature')
-        types = [pair.split(':')[1].strip() for pair in signature[1].split(',') if pair.strip()]
-        if 'Net' in types:
-            if unknown := set(types) - RUNNER_ARGUMENTS.keys():
-                raise ValueError(f'{law}: unsupported campaign grants: {", ".join(sorted(unknown))}')
-            runner[law] = types
-    laws['runner-adapters'] = runner
+    laws['runner-adapters'] = runner_laws()
     for package, seeded in seeded_package_inventory(probes, external).items():
         if package in laws:
             raise ValueError(f'{package} needs one campaign preparation mode')
@@ -284,17 +292,10 @@ def runner_batches(group):
     return batches
 
 
-def runner_inputs(group, work, queue_bytes=None):
-    inputs = runner_package_inputs(ROOT)
-    sources = inputs['packages'][-1]['sources']
-    rows = [
-        row for row in sources
-        if row['modules'] == ['runner_calls'] and Path(row['file']).name == 'runner_calls.hirsel'
-    ]
-    if len(rows) != 1:
-        raise ValueError(f'expected one runner_calls.hirsel source row, found {len(rows)}')
-    row = rows[0]
-    source = Path(row['file']).read_text() + std_native.simulation_support('std.sim', queue_bytes=queue_bytes)
+def runner_package(compiler, group, work, queue_bytes=None):
+    runner = runner_workspace(ROOT, compiler, work)
+    path = runner / 'runner_calls.hirsel'
+    source = path.read_text() + std_native.simulation_support('std.sim', queue_bytes=queue_bytes)
     entries = {}
     for law, types in group.items():
         name = law.rsplit('/', 1)[-1]
@@ -304,10 +305,8 @@ def runner_inputs(group, work, queue_bytes=None):
         parameters = ('trace_sink: Telemetry',) if 'Telemetry' in types else ()
         source += network_adapter(test, 'std.sim', call, 'true', window, parameters)
         entries[law] = f'runner@1/runner_calls/{test}'
-    path = work / 'runner_calls.hirsel'
     path.write_text(source)
-    row['file'] = str(path)
-    return inputs, entries
+    return [str(runner.relative_to(work)), *lock_runner(ROOT, compiler, runner)], entries
 
 
 def output_name(definition):
@@ -450,8 +449,9 @@ def _prepare(compiler, work, kind, group, jobs, seeds, build, runtime, recording
     reports.mkdir(parents=True, exist_ok=True)
     prefix = '' if not attempt else f'retry-{attempt}-'
     base = [str(compiler), 'test', '--all', '--release', '--backend', 'direct', '-j', str(jobs), '--seed', '0',
-            '--test-timeout', str(SEED_TIMEOUT_SECONDS),
-            '--store', str(objects), '--json']
+            '--test-timeout', str(SEED_TIMEOUT_SECONDS), '--json']
+    if kind != 'runner-adapters':
+        base.extend(['--store', str(objects)])
     normal = ['--runtime', str(runtime)] if runtime else []
     recording = ['--laws', *(['--runtime', str(recording_runtime)] if recording_runtime else [])]
     errors = {}
@@ -479,20 +479,21 @@ def _prepare(compiler, work, kind, group, jobs, seeds, build, runtime, recording
     else:
         source_laws = {}
         if kind == 'runner-adapters':
-            inputs, entries = runner_inputs(group, scratch, queue_bytes)
+            package, entries = runner_package(compiler, group, scratch, queue_bytes)
+            base.extend([*package, '--sim', '--grant', 'Env'])
             if any('Telemetry' in types for types in group.values()):
                 base.extend(['--grant', 'Telemetry'])
         else:
             contracts = group if kind == 'contracts' else {}
             inputs, entries = contract_inputs(contracts, scratch, source_laws)
-        if kind == 'canary':
-            add_canary(inputs, entries, scratch)
-        manifest = scratch / 'inputs.json'
-        manifest.write_text(json.dumps(inputs))
+            if kind == 'canary':
+                add_canary(inputs, entries, scratch)
+            manifest = scratch / 'inputs.json'
+            manifest.write_text(json.dumps(inputs))
+            base.extend(['--inputs', str(manifest), '--source-core', '--source-std', '--grant', f'Env={SEED}'])
         limits = {case.root_limit for case in group.values()} if kind == 'contracts' else {root_limit}
         limit, = limits
-        base.extend(['--inputs', str(manifest), '--source-core', '--source-std',
-                     '--set', f'tests.root_limit={limit}', '--grant', 'Tasks', '--grant', f'Env={SEED}'])
+        base.extend(['--set', f'tests.root_limit={limit}', '--grant', 'Tasks'])
         print(f'Preparing {len(entries)} {kind} laws', flush=True)
         for leg, launch in (('bin', normal), ('recording', recording)):
             report = reports / f'{prefix}prepare-{leg}.json'

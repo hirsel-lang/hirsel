@@ -3,6 +3,7 @@ import contextlib
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -87,15 +88,59 @@ class Evaluator:
         self.errors.close()
 
 
-def source_manifest(root, package, modules, source, *, replace=False):
+def runner_workspace(root, compiler, work):
+    from tools.lib import hdata
+
+    programs = root / 'core/programs'
+    members = hdata.path_closure({'runner': programs / 'runner'}, programs, compiler, include_tests=True)
+    workspace = work / 'fixture'
+    workspace.mkdir(parents=True)
+    hdata.workspace(workspace, members)
+    for name, directory in members.items():
+        shutil.copytree(directory, workspace / name, ignore=shutil.ignore_patterns('node_modules', 'target'))
+    return workspace / 'runner'
+
+
+def lock_runner(root, compiler, runner):
+    store = ['--package-store', str(root / 'core/vendor')]
+    subprocess.run([compiler, 'lock', '.', '--offline', *store], cwd=runner.parent, check=True)
+    return ['--frozen', *store]
+
+
+def program_inputs(root, compiler, package, work):
+    from tools.lib import hdata
+
+    core = root / 'core'
+    work = work.resolve()
+    with tempfile.TemporaryDirectory(dir=work) as directory:
+        stage = Path(directory)
+        shutil.copytree(core / 'tools/contract_inputs', stage / 'contract_inputs')
+        subprocess.run([compiler, 'build', 'contract_inputs', '--frozen',
+                        '--grant', 'Stdout', '--grant', 'Stderr', '--dir', core,
+                        '--dir', compiler.parent / 'toolchain', '--dir', work, '-o', 'inputs'],
+                       cwd=stage, check=True)
+        members = json.loads(subprocess.check_output(
+            [stage / 'inputs', package, core / 'programs', work], cwd=stage))
+    packages = library_packages(root, compiler)
+    packages[1]['comptime'] = hdata.package(core / 'std', compiler)['comptime']
+    return {'core': packages[0]['package'], 'packages': [*packages, *members]}
+
+
+def library_packages(root, compiler=None):
     core = {'name': 'core', 'version': '1'}
     std = {'name': 'std', 'version': '1'}
-    packages = [
+    return [
         {'package': core, 'sources': library_sources(root / 'core/core', True), 'dependencies': []},
-        {'package': std, 'sources': library_sources(root / 'core/std', False), 'dependencies': [core]}]
+        {'package': std, 'sources': library_sources(root / 'core/std', False, compiler=compiler), 'dependencies': [core]}]
+
+
+def source_manifest(root, package, modules, source, *, replace=False):
     if package == 'runner':
-        from store_tests import inputs
-        packages = inputs(root, package='runner')['packages']
+        from tools.compiler_cycle.cache import find_hirsel_seed
+
+        packages = program_inputs(root, find_hirsel_seed(root), package, source.parent)['packages']
+    else:
+        packages = library_packages(root)
     files = next(p['sources'] for p in packages if p['package']['name'] == package)
     if replace:
         physical = '/'.join(modules) + '.hirsel'
@@ -104,7 +149,7 @@ def source_manifest(root, package, modules, source, *, replace=False):
         original.update(file=str(source), signatures=package == 'core')
     else:
         files.append({'file': str(source), 'modules': modules, 'signatures': False})
-    return {'core': core, 'packages': packages}
+    return {'core': packages[0]['package'], 'packages': packages}
 
 
 def command_envelope(result, command):
