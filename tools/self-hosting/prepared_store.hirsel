@@ -789,8 +789,741 @@ fn serve_tool(
     helper_output(name, take ran)
 }
 
+type CustodyStep =
+    KeysWanted(bool, u64)
+    | RecordWritten(String)
+    | StepRefused(Option[String], String)
+
+fn malformed(name: String) -> render.Output {
+    store_err(name, Class(Refused()), "refused", "the Store helper gave a malformed answer")
+}
+
+fn helper_answer(
+    name: String,
+    take ran: Result[(u8, Bytes, Bytes), String],
+) -> Result[Bytes, render.Output] {
+    match ran {
+        Ok((status, out, err)) => if status == 0 {
+            Ok(clone(out))
+        } else {
+            Error(render.Output(status, out: "", err: string.lossy_utf8(err)))
+        },
+        Error(why) => Error(helper_output(name, Error(clone(why)))),
+    }
+}
+
+fn ended(name: String, raw: Bytes, at: u64) -> Result[(), render.Output] {
+    if at == list.len(raw) {
+        Ok(())
+    } else {
+        Error(malformed(name))
+    }
+}
+
+fn answer_bytes(name: String, raw: Bytes) -> Result[Bytes, render.Output] {
+    let mut at = 0u64
+    let got = std.codec.take_bytes(raw, mut at)
+    let found = got ?=> |_| malformed(name)
+    ended(name, raw, at)?
+    Ok(found)
+}
+
+fn answer_line(name: String, raw: Bytes) -> Result[Option[String], render.Output] {
+    let mut at = 0u64
+    let got: Result[
+        Option[String],
+        std.codec.DecodeError,
+    ] = match std.codec.take_tag(raw, mut at, 2) {
+        Ok(0) => Ok(None),
+        Ok(_) => match std.codec.take_string(raw, mut at) {
+            Ok(take line) => Ok(Some(take line)),
+            Error(e) => Error(e),
+        },
+        Error(e) => Error(e),
+    }
+    let found = got ?=> |_| malformed(name)
+    ended(name, raw, at)?
+    Ok(found)
+}
+
+fn answer_stamp(name: String, raw: Bytes) -> Result[(u64, u64), render.Output] {
+    let mut at = 0u64
+    let read = scoped fn() -> Result[(u64, u64), std.codec.DecodeError] {
+        let hi = std.codec.take_u64(raw, mut at)?
+        let lo = std.codec.take_u64(raw, mut at)?
+        let _ = std.codec.take_u64(raw, mut at)?
+        Ok((hi, lo))
+    }
+    let got = read()
+    let found = got ?=> |_| malformed(name)
+    ended(name, raw, at)?
+    Ok(found)
+}
+
+fn answer_open(name: String, raw: Bytes) -> Result[(u64, Bytes), render.Output] {
+    let mut at = 0u64
+    let read = scoped fn() -> Result[(u64, Bytes), std.codec.DecodeError] {
+        let epoch = std.codec.take_u64(raw, mut at)?
+        let config = std.codec.take_bytes(raw, mut at)?
+        Ok((epoch, take config))
+    }
+    let got = read()
+    let found = got ?=> |_| malformed(name)
+    ended(name, raw, at)?
+    Ok(found)
+}
+
+fn step_of(frame: Bytes) -> Result[CustodyStep, std.codec.DecodeError] {
+    let mut at = 0u64
+    let tag = std.codec.take_tag(frame, mut at, 3)?
+    let step = if tag == 0 {
+        let checkpoint = std.codec.take_bool(frame, mut at)?
+        KeysWanted(checkpoint, std.codec.take_u64(frame, mut at)?)
+    } else if tag == 1 {
+        RecordWritten(std.codec.take_string(frame, mut at)?)
+    } else {
+        let field: Option[String] = if std.codec.take_tag(frame, mut at, 2)? == 0 {
+            None
+        } else {
+            Some(std.codec.take_string(frame, mut at)?)
+        }
+        StepRefused(take field, std.codec.take_string(frame, mut at)?)
+    }
+    if at != list.len(frame) {
+        return Error(Trailing(at))
+    }
+    Ok(take step)
+}
+
+fn scratch(d: Dir, prefix: String) -> Result[String, String] waits {
+    let mut temp = string.with_capacity(32 + host.TEMP_NAME_SPARE_BYTES)
+    string.push(mut temp, prefix)
+    match host.mkdtemp(d, mut temp) {
+        Ok(_) => Ok(take temp),
+        Error(e) => Error("cannot create a private directory: \(io_message(e))"),
+    }
+}
+
+fn custody_root(
+    d: Dir,
+    all: List[(String, Option[String])],
+    state: bool,
+) -> Result[(String, String), String] waits {
+    let custody = value(all, "--custody")
+    let host_state = value(all, "--state")
+    let given = match (custody, host_state) {
+        (Some(c), None) => clone(c),
+        (None, Some(s)) => if state {
+            clone(s)
+        } else {
+            return Error("--custody is required")
+        },
+        _ => return Error("give exactly one of --custody and --state"),
+    }
+    let rel = store_dir(d, clone(given))?
+    Ok((take given, take rel))
+}
+
+fn json_result(command: table.Command, applied: bool, result: String) -> render.Output {
+    let outcome = if applied {
+        "{\"kind\":\"Applied\",\"effect\":\"committed\"}"
+    } else {
+        "{\"kind\":\"Observed\",\"effect\":\"none\"}"
+    }
+    let contract = render.mode(command)
+    render.Output(
+        status: 0,
+        out: "{\"v\":2,\"command\":\"\(command.name)\",\"contract\":\"\(contract)\",\"exit\":0,\"exit_class\":\"ok\",\"outcome\":\(outcome),\"result\":\(std.string.trim(result)),\"diagnostics\":[],\"error\":null,\"next\":[]}\n",
+        err: "",
+    )
+}
+
+fn custody_steps(name: String, raw: Bytes) -> Result[List[CustodyStep], render.Output] {
+    let mut steps: List[CustodyStep] = []
+    let mut at = 0u64
+    while at < list.len(raw) {
+        let frame = std.codec.take_bytes(raw, mut at) ?=> |_| malformed(name)
+        list.push(mut steps, step_of(frame) ?=> |_| malformed(name))
+    }
+    Ok(take steps)
+}
+
+fn custody_refusal(name: String, field: Option[String], message: String) -> render.Output {
+    match field {
+        Some(_) => invalid(name, clone(message)),
+        None => store_err(name, Class(Negative()), "custody_conflict", clone(message)),
+    }
+}
+
+fn custody_publics(
+    d: Dir,
+    launcher: prepared_run.Launcher,
+    name: String,
+    display: String,
+    root: String,
+    checkpoint: bool,
+    epoch: u64,
+) -> Result[(Option[Bytes], Bytes), render.Output] waits {
+    let work = scratch(d, ".hirsel-custody-") ?=> |why| invalid(name, why)
+    let derive = scoped fn() -> Result[(Option[Bytes], Bytes), render.Output] waits {
+        let rooms = ["\(work)/from", "\(work)/to", "\(work)/staging"]
+        for room in rooms {
+            if let Error(e) = std.dir.create_dir(d, clone(room)) {
+                return Error(invalid(name, "cannot create a private directory: \(io_message(e))"))
+            }
+        }
+        let mut signer: Option[Bytes] = None
+        if checkpoint {
+            let ran = generation_platform.run_custody(
+                launcher,
+                Checkpoint,
+                [clone(rooms[0]), clone(rooms[1]), clone(root)],
+                ["public", clone(display)],
+                b"",
+            )
+            signer = Some(answer_bytes(name, helper_answer(name, take ran)?)?)
+        }
+        let ran = generation_platform.run_custody(
+            launcher,
+            Opener(epoch: epoch),
+            [clone(rooms[0]), clone(rooms[1]), clone(root), clone(rooms[2])],
+            ["recipient"],
+            string.as_bytes(display),
+        )
+        let opener = answer_bytes(name, helper_answer(name, take ran)?)?
+        Ok((take signer, take opener))
+    }
+    let derived = derive()
+    let _ = host.remove_tree(d, work)
+    take derived
+}
+
+fn serve_custody(
+    d: Dir,
+    launcher: prepared_run.Launcher,
+    commands: List[table.Command],
+    request: parse.Request,
+) -> render.Output waits {
+    let command = view commands[request.command]
+    let name = clone(command.name)
+    let initial = name == "store custody-init"
+    let all = given(commands, request)
+    let (display, root) = match custody_root(d, all, true) {
+        Ok(take found) => take found,
+        Error(why) => return invalid(name, why),
+    }
+    let json = option.is_some(value(all, "--json"))
+    let mut argv: List[String] = [
+        if initial {
+            "custody-init"
+        } else {
+            "custody-recipient"
+        },
+        clone(display),
+        if json {
+            "json"
+        } else {
+            "text"
+        },
+    ]
+    if initial {
+        let Some(deployment) = value(all, "--deployment") else {
+            return invalid(name, "usage: hirsel \(command.usage)")
+        }
+        let Some(tenant) = value(all, "--tenant") else {
+            return invalid(name, "usage: hirsel \(command.usage)")
+        }
+        list.push(mut argv, clone(deployment))
+        list.push(mut argv, clone(tenant))
+    } else {
+        list.push(
+            mut argv,
+            match value(all, "--epoch") {
+                Some(n) => clone(n),
+                None => "-",
+            },
+        )
+    }
+    for (flag, v) in all {
+        if flag == "--recipient" {
+            if let Some(hex) = v {
+                list.push(mut argv, clone(hex))
+            }
+        }
+    }
+    let first = prepared_run.run_store_helper(
+        launcher,
+        "store_tool",
+        [clone(root), clone(root)],
+        argv,
+        b"",
+    )
+    let (status, out, err) = match first {
+        Ok(take ran) => take ran,
+        Error(why) => return helper_output(name, Error(clone(why))),
+    }
+    let steps = match custody_steps(name, out) {
+        Ok(take found) => take found,
+        Error(output) => return output,
+    }
+    if list.is_empty(steps) {
+        return render.Output(status, out: "", err: string.lossy_utf8(err))
+    }
+    let (checkpoint, epoch) = match steps[0] {
+        KeysWanted(c, e) => (c, e),
+        StepRefused(field, message) => return custody_refusal(name, clone(field), clone(message)),
+        RecordWritten(_) => return malformed(name),
+    }
+    if checkpoint {
+        let _ = generation_platform.create_custody(clone(root), Checkpoint)
+    }
+    let _ = generation_platform.create_custody(clone(root), Opener(epoch: epoch))
+    let publics = match custody_publics(d, launcher, name, display, root, checkpoint, epoch) {
+        Ok(take found) => take found,
+        Error(output) => return output,
+    }
+    let (signer, opener) = publics
+    let mut input: Bytes = list.new()
+    match signer {
+        Some(public) => {
+            std.codec.put_tag(mut input, 1)
+            if let Error(_) = std.codec.put_bytes(mut input, public) {
+                return malformed(name)
+            }
+        },
+        None => std.codec.put_tag(mut input, 0),
+    }
+    if let Error(_) = std.codec.put_bytes(mut input, opener) {
+        return malformed(name)
+    }
+    let second = prepared_run.run_store_helper(
+        launcher,
+        "store_tool",
+        [clone(root), clone(root)],
+        argv,
+        input,
+    )
+    let (status, out, err) = match second {
+        Ok(take ran) => take ran,
+        Error(why) => return helper_output(name, Error(clone(why))),
+    }
+    let steps = match custody_steps(name, out) {
+        Ok(take found) => take found,
+        Error(output) => return output,
+    }
+    for one in steps {
+        match one {
+            RecordWritten(line) => return if json {
+                json_result(command, true, line)
+            } else {
+                render.Output(status: 0, out: "\(line)\n", err: "")
+            },
+            StepRefused(
+                field,
+                message,
+            ) => return custody_refusal(name, clone(field), clone(message)),
+            KeysWanted(_, _) => {},
+        }
+    }
+    render.Output(status, out: "", err: string.lossy_utf8(err))
+}
+
+fn backup_sealed(
+    d: Dir,
+    launcher: prepared_run.Launcher,
+    name: String,
+    store: String,
+    target: String,
+    root: String,
+    display: String,
+) -> render.Output waits {
+    let repeat = prepared_run.run_store_helper(
+        launcher,
+        "store_tool",
+        [clone(target), clone(root)],
+        ["repeat-backup", clone(display)],
+        b"",
+    )
+    let raw = match helper_answer(name, take repeat) {
+        Ok(take found) => take found,
+        Error(output) => return output,
+    }
+    let repeated = match answer_line(name, raw) {
+        Ok(take found) => take found,
+        Error(output) => return output,
+    }
+    if let Some(line) = repeated {
+        return render.Output(status: 0, out: clone(line), err: "")
+    }
+    let capture = match scratch(d, ".hirsel-backup-") {
+        Ok(take made) => take made,
+        Error(why) => return invalid(name, why),
+    }
+    let seal = scoped fn() -> render.Output waits {
+        let ran = prepared_run.run_store_helper(
+            launcher,
+            "store_tool",
+            [clone(store), clone(capture)],
+            ["backup"],
+            b"",
+        )
+        let raw = match helper_answer(name, take ran) {
+            Ok(take found) => take found,
+            Error(output) => return output,
+        }
+        let (hi, lo) = match answer_stamp(name, raw) {
+            Ok(found) => found,
+            Error(output) => return output,
+        }
+        let ran = generation_platform.run_custody(
+            launcher,
+            Checkpoint,
+            [clone(capture), clone(target), clone(root)],
+            ["\(hi:016x)\(lo:016x)", clone(display)],
+            b"",
+        )
+        helper_output(name, take ran)
+    }
+    let sealed = seal()
+    let _ = host.remove_tree(d, capture)
+    take sealed
+}
+
+fn serve_backup(
+    d: Dir,
+    launcher: prepared_run.Launcher,
+    commands: List[table.Command],
+    request: parse.Request,
+) -> render.Output waits {
+    let name = clone(commands[request.command].name)
+    let usage = "usage: hirsel \(commands[request.command].usage)"
+    let Some(source) = request.positional else {
+        return invalid(name, usage)
+    }
+    if list.len(request.arguments) != 1 {
+        return invalid(name, usage)
+    }
+    let given_target = clone(request.arguments[0])
+    let (display, root) = match custody_root(d, given(commands, request), false) {
+        Ok(take found) => take found,
+        Error(why) => return invalid(name, why),
+    }
+    let store = match store_dir(d, source) {
+        Ok(take rel) => take rel,
+        Error(why) => return invalid(name, why),
+    }
+    let target = match relative(clone(given_target)) {
+        Ok(take rel) => take rel,
+        Error(why) => return invalid(name, why),
+    }
+    let mut created = false
+    match host.open_dir(d, clone(target)) {
+        Ok(_) => {},
+        Error(NotFound) => {
+            if let Error(e) = std.dir.create_dir(d, clone(target)) {
+                return invalid(name, "\(given_target): \(io_message(e))")
+            }
+            created = true
+        },
+        Error(e) => return invalid(name, "\(given_target): \(io_message(e))"),
+    }
+    let output = backup_sealed(d, launcher, name, store, clone(target), root, display)
+    if output.status != 0 && created {
+        let _ = host.remove_tree(d, target)
+    }
+    output
+}
+
+fn opened(
+    launcher: prepared_run.Launcher,
+    name: String,
+    display: String,
+    root: String,
+    source: String,
+    pointer: Option[String],
+) -> Result[(u64, Bytes), render.Output] waits {
+    let mut argv: List[String] = ["resolve-open", clone(display)]
+    if let Some(p) = pointer {
+        list.push(mut argv, clone(p))
+    }
+    let ran = prepared_run.run_store_helper(
+        launcher,
+        "store_tool",
+        [clone(source), clone(root)],
+        argv,
+        b"",
+    )
+    let raw = helper_answer(name, take ran)?
+    answer_open(name, raw)
+}
+
+fn serve_repair_from(
+    d: Dir,
+    launcher: prepared_run.Launcher,
+    commands: List[table.Command],
+    request: parse.Request,
+) -> render.Output waits {
+    let name = clone(commands[request.command].name)
+    let usage = "usage: hirsel \(commands[request.command].usage)"
+    let all = given(commands, request)
+    let (Some(dir), Some(from)) = (clone(request.positional), value(all, "--from")) else {
+        return invalid(name, usage)
+    }
+    if !list.is_empty(request.arguments) {
+        return invalid(name, usage)
+    }
+    let (display, root) = match custody_root(d, all, false) {
+        Ok(take found) => take found,
+        Error(why) => return invalid(name, why),
+    }
+    let store = match store_dir(d, dir) {
+        Ok(take rel) => take rel,
+        Error(why) => return invalid(name, why),
+    }
+    let source = match store_dir(d, from) {
+        Ok(take rel) => take rel,
+        Error(why) => return invalid(name, why),
+    }
+    let (
+        epoch,
+        config,
+    ) = match opened(launcher, name, display, clone(root), clone(source), value(all, "--pointer")) {
+        Ok(take found) => take found,
+        Error(output) => return output,
+    }
+    let staging = match scratch(d, ".hirsel-staging-") {
+        Ok(take made) => take made,
+        Error(why) => return invalid(name, why),
+    }
+    let ran = generation_platform.run_custody(
+        launcher,
+        Opener(epoch: epoch),
+        [source, store, root, clone(staging)],
+        ["repair"],
+        config,
+    )
+    let _ = host.remove_tree(d, staging)
+    helper_output(name, take ran)
+}
+
+fn selector_words(given: String) -> Result[List[String], String] {
+    let bad = "--target takes latest, version:BRANCH,V, at:BRANCH,MS or boundary:TOKEN"
+    if given == "latest" {
+        return Ok(["latest"])
+    }
+    let Some((kind, rest)) = std.string.split_once(given, ":") else {
+        return Error(bad)
+    }
+    if kind == "boundary" && string.byte_len(rest) > 0 {
+        return Ok(["boundary", string.from(rest)])
+    }
+    if kind != "version" && kind != "at" {
+        return Error(bad)
+    }
+    let Some((branch, n)) = std.string.split_once(rest, ",") else {
+        return Error(bad)
+    }
+    let number = if branch == "main" {
+        "0"
+    } else {
+        let Ok(b) = int.parse_uint(branch, 10u32) else {
+            return Error(bad)
+        }
+        "\(b)"
+    }
+    let Ok(count) = int.parse_uint(n, 10u32) else {
+        return Error(
+            if kind == "at" {
+                "--target at: takes milliseconds since the epoch; RFC 3339 instants are not served yet"
+            } else {
+                bad
+            },
+        )
+    }
+    Ok([string.from(kind), take number, "\(count)"])
+}
+
+fn json_text(line: String, key: String) -> Option[String] {
+    let pattern = "\"\(key)\":\""
+    let Some(at) = std.string.find(line, 0, pattern) else {
+        return None
+    }
+    let start = at + string.byte_len(pattern)
+    let Some(end) = std.string.find(line, start, "\"") else {
+        return None
+    }
+    match string.from_utf8(clone(list.slice(string.as_bytes(line), start, end))) {
+        Ok(take text) => Some(take text),
+        Error(_) => None,
+    }
+}
+
+fn restore_point(
+    random: Random,
+    launcher: prepared_run.Launcher,
+    command: table.Command,
+    planned: List[String],
+    publish: Option[List[String]],
+    selector: List[String],
+    epoch: u64,
+    config: Bytes,
+    json: bool,
+) -> render.Output waits {
+    let name = clone(command.name)
+    let mut argv: List[String] = ["plan-backup"]
+    for word in selector {
+        list.push(mut argv, clone(word))
+    }
+    let ran = generation_platform.run_custody(
+        launcher,
+        Opener(epoch: epoch),
+        planned,
+        argv,
+        clone(config),
+    )
+    let raw = match helper_answer(name, take ran) {
+        Ok(take found) => take found,
+        Error(output) => return output,
+    }
+    let line = string.lossy_utf8(raw)
+    if let Some(sources) = publish {
+        let (
+            Some(branch),
+            Some(token),
+        ) = (json_text(line, "branch"), json_text(line, "boundary")) else {
+            return malformed(name)
+        }
+        let mut attempt: Bytes = list.with_capacity(16)
+        host.random(random, mut attempt)
+        let ran = generation_platform.run_custody(
+            launcher,
+            Opener(epoch: epoch),
+            sources,
+            ["publish-backup", "selected", take branch, take token, "\(attempt:x)"],
+            config,
+        )
+        let raw = match helper_answer(name, take ran) {
+            Ok(take found) => take found,
+            Error(output) => return output,
+        }
+        let published = string.lossy_utf8(raw)
+        return if json {
+            json_result(command, true, published)
+        } else {
+            render.Output(status: 0, out: take published, err: "")
+        }
+    }
+    if json {
+        json_result(command, false, line)
+    } else {
+        render.Output(status: 0, out: take line, err: "")
+    }
+}
+
+fn serve_restore(
+    d: Dir,
+    random: Random,
+    launcher: prepared_run.Launcher,
+    commands: List[table.Command],
+    request: parse.Request,
+) -> render.Output waits {
+    let command = view commands[request.command]
+    let name = clone(command.name)
+    let usage = "usage: hirsel \(command.usage)"
+    let all = given(commands, request)
+    if option.is_some(value(all, "--context")) {
+        return render.unserved("store restore --context")
+    }
+    let (
+        Some(from),
+        Some(target),
+        Some(to),
+    ) = (value(all, "--from"), value(all, "--target"), value(all, "--to")) else {
+        return invalid(name, usage)
+    }
+    if string.starts_with(from, "@") {
+        return render.unserved("store restore from a Bucket Place profile")
+    }
+    let selector = match selector_words(target) {
+        Ok(take words) => take words,
+        Error(why) => return invalid(name, why),
+    }
+    let (display, root) = match custody_root(d, all, false) {
+        Ok(take found) => take found,
+        Error(why) => return invalid(name, why),
+    }
+    let source = match store_dir(d, clone(from)) {
+        Ok(take rel) => take rel,
+        Error(why) => return invalid(name, why),
+    }
+    let dest = match relative(clone(to)) {
+        Ok(take rel) => take rel,
+        Error(why) => return invalid(name, why),
+    }
+    let (
+        epoch,
+        config,
+    ) = match opened(launcher, name, display, clone(root), clone(source), value(all, "--pointer")) {
+        Ok(take found) => take found,
+        Error(output) => return output,
+    }
+    let plan = option.is_some(value(all, "--plan"))
+    let mut created = false
+    if !plan {
+        match host.open_dir(d, clone(dest)) {
+            Ok(_) => {},
+            Error(NotFound) => {
+                if let Error(e) = std.dir.create_dir(d, clone(dest)) {
+                    return invalid(name, "\(to): \(io_message(e))")
+                }
+                created = true
+            },
+            Error(e) => return invalid(name, "\(to): \(io_message(e))"),
+        }
+    }
+    let output = match scratch(d, ".hirsel-restore-") {
+        Ok(take work) => {
+            let rooms = ["\(work)/plan", "\(work)/stage", "\(work)/publish"]
+            let mut made: Option[String] = None
+            for room in rooms {
+                if let Error(e) = std.dir.create_dir(d, clone(room)) {
+                    made = Some("cannot create a private directory: \(io_message(e))")
+                    break
+                }
+            }
+            let output = if let Some(why) = made {
+                invalid(name, why)
+            } else {
+                restore_point(
+                    random,
+                    launcher,
+                    command,
+                    [clone(source), clone(rooms[0]), clone(root), clone(rooms[1])],
+                    if plan {
+                        None
+                    } else {
+                        Some([clone(source), clone(dest), clone(root), clone(rooms[2])])
+                    },
+                    selector,
+                    epoch,
+                    config,
+                    option.is_some(value(all, "--json")),
+                )
+            }
+            let _ = host.remove_tree(d, work)
+            output
+        },
+        Error(why) => invalid(name, why),
+    }
+    if created && output.status != 0 {
+        let _ = host.remove_tree(d, dest)
+    }
+    output
+}
+
 pub fn serve(
     d: Dir,
+    random: Random,
     launcher: prepared_run.Launcher,
     commands: List[table.Command],
     request: parse.Request,
@@ -819,6 +1552,22 @@ pub fn serve(
     }
     if name == "store scrub" || name == "store verify" {
         return serve_tool(d, launcher, commands, request)
+    }
+    if name == "store custody-init" || name == "store custody-recipient" {
+        return serve_custody(d, launcher, commands, request)
+    }
+    if name == "store backup" {
+        if parse.has_option(commands, request, "--state")
+            || parse.has_option(commands, request, "--group") {
+            return render.unserved("store backup --state")
+        }
+        return serve_backup(d, launcher, commands, request)
+    }
+    if name == "store repair" {
+        return serve_repair_from(d, launcher, commands, request)
+    }
+    if name == "store restore" {
+        return serve_restore(d, random, launcher, commands, request)
     }
     render.unserved(name)
 }
