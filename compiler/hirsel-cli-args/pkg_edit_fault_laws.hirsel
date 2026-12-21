@@ -1,11 +1,17 @@
-// A served Dir that forwards to a simulated disk until a rename onto the armed
-// name is refused. From then on every rename fails with EIO and every remove is
-// denied, so the edit's own temp cleanup and each restoration fail.
+// A served Dir that forwards to a simulated disk and injects one fault at the
+// armed name. RefuseRename: a rename onto it fails with EIO, and from then on every
+// rename fails and every remove is denied, so the edit's own temp cleanup and each
+// restoration fail. RefuseOpen: opening it for writing is denied. TearWrite: the
+// first write through a handle opened on it stores half the bytes and fails with
+// EIO.
+
+type Fault: key = RefuseRename | RefuseOpen | TearWrite
 
 type Forward: send {
     backing: Dir,
     port: core.Served[DirOp],
     armed: String,
+    fault: Fault,
 }
 
 fn name_of(call: Call[DirOp], at: u64, len: u64) -> String {
@@ -51,10 +57,11 @@ fn opened(
 }
 
 fn forward(take job: Forward) -> Option[String] waits {
-    let Forward(backing, port: take p, armed: target) = take job
+    let Forward(backing, port: take p, armed: target, fault) = take job
     let mut s = take p
     let mut problem: Option[String] = None
     let mut refusing = false
+    let mut tear: Option[u64] = None
     let mut files: Map[u64, HostFile] = map.new()
     let mut next = 1u64
     while let Some(take call) = provide.next(mut s) forever {
@@ -64,12 +71,21 @@ fn forward(take job: Forward) -> Option[String] waits {
                 Ok(st) => Stat(st),
                 Error(e) => Failed(e),
             },
-            Open(
-                dir,
-                path,
-                mode,
-            ) if dir
-                == 0 => opened(host.open(backing, name_of(c, 1, path), mode), mut files, mut next),
+            Open(dir, path, mode) if dir == 0 => {
+                let name = name_of(c, 1, path)
+                let writes = match mode {
+                    Read => false,
+                    _ => true,
+                }
+                if writes && name == target && fault == RefuseOpen {
+                    Failed(Denied)
+                } else {
+                    if writes && name == target && fault == TearWrite && !refusing {
+                        tear = Some(next)
+                    }
+                    opened(host.open(backing, name, mode), mut files, mut next)
+                }
+            },
             Mkstemp(dir, prefix, room) if dir == 0 => {
                 let mut name = string.with_capacity(prefix + room)
                 string.push(mut name, name_of(c, 1, prefix))
@@ -108,9 +124,19 @@ fn forward(take job: Forward) -> Option[String] waits {
                     let mut f = take f
                     let mut data: Bytes = list.with_capacity(len)
                     provide.payload(c, 1, mut data)
-                    let r: DirReply = match host.write(mut f, data) {
-                        Ok(()) => Done,
-                        Error(e) => WriteFailed(e),
+                    let r: DirReply = if tear == Some(id) {
+                        tear = None
+                        refusing = true
+                        let half = len / 2
+                        match host.write(mut f, list.slice(data, 0, half)) {
+                            Ok(()) => WriteFailed(WriteError(written: half, error: Other(5))),
+                            Error(e) => WriteFailed(e),
+                        }
+                    } else {
+                        match host.write(mut f, data) {
+                            Ok(()) => Done,
+                            Error(e) => WriteFailed(e),
+                        }
                     }
                     map.insert(mut files, id, take f)
                     r
@@ -138,14 +164,14 @@ fn forward(take job: Forward) -> Option[String] waits {
             },
             Rename(dir, from, to) if dir == 0 => {
                 let target_name = name_of(c, 2, to)
-                if refusing || target_name == target {
+                if fault == RefuseRename && (refusing || target_name == target) {
                     refusing = true
                     Failed(Other(5))
                 } else {
                     done(host.rename(backing, name_of(c, 1, from), target_name))
                 }
             },
-            Remove(dir, path) if dir == 0 => if refusing {
+            Remove(dir, path) if dir == 0 => if refusing && fault == RefuseRename {
                 Failed(Denied)
             } else {
                 done(host.remove(backing, name_of(c, 1, path)))
@@ -188,7 +214,7 @@ fn partial_edit_keeps_its_cause_and_both_failed_restorations(
     let server = task.spawn(
         tasks,
         bytes 4194304,
-        Forward(backing: backing, port: take port, armed: "c"),
+        Forward(backing: backing, port: take port, armed: "c", fault: RefuseRename),
         forward,
     )
     let edits: List[
@@ -231,5 +257,87 @@ fn partial_edit_keeps_its_cause_and_both_failed_restorations(
     drop(take backing)
     let _ = task.join(take disk)
     drop(take hand)
+    Ok(())
+}
+
+const A0: String = "fn  a()  {}\n"
+
+const B0: String = "fn  b()  {}\n"
+
+fn bytes_of(s: String) -> Bytes {
+    clone(string.as_bytes(s))
+}
+
+// fmt over a.hirsel then b.hirsel with one fault at b. Returns what rewrite
+// reported and both files as the disk holds them afterwards.
+fn fmt_with_fault(
+    tasks: Tasks,
+    fault: Fault,
+) -> (Result[(), render.Output], Option[Bytes], Option[Bytes]) waits {
+    let (clock, take hand) = provide.clock(0, 0)
+    let (
+        backing,
+        take disk,
+    ) = std.sim.fs.mount(tasks, clock, std.sim.fs.new(), 65536, bytes 4194304)
+    result.unwrap(std.file.write(backing, "a.hirsel", bytes_of(A0)))
+    result.unwrap(std.file.write(backing, "b.hirsel", bytes_of(B0)))
+    let (served, port) = provide.dir(bytes 65536)
+    let server = task.spawn(
+        tasks,
+        bytes 4194304,
+        Forward(backing: backing, port: take port, armed: "b.hirsel", fault: fault),
+        forward,
+    )
+    let prepared: List[
+        files.Prepared,
+    ] = [
+        files.Prepared(
+            given: "a.hirsel",
+            path: "a.hirsel",
+            before: bytes_of(A0),
+            text: b"fn a() {}\n",
+        ),
+        files.Prepared(
+            given: "b.hirsel",
+            path: "b.hirsel",
+            before: bytes_of(B0),
+            text: b"fn b() {}\n",
+        ),
+    ]
+    let reported = files.rewrite(served, prepared)
+    let a = read_back(backing, "a.hirsel")
+    let b = read_back(backing, "b.hirsel")
+    drop(take served)
+    match task.join(take server) {
+        Ok(None) => {},
+        Ok(Some(problem)) => fail(problem),
+        Error(Failed(causes)) => fail(std.task.causes_text(causes)),
+        Error(_) => fail("the forwarding Dir was cancelled"),
+    }
+    drop(take backing)
+    let _ = task.join(take disk)
+    drop(take hand)
+    (reported, a, b)
+}
+
+// b refuses writes, or its write tears half way. Either way fmt reports b's
+// cause and both files keep the bytes they had.
+@test
+fn fmt_rewrites_every_file_or_none(tasks: Tasks) -> Result[(), String] waits {
+    for (
+        fault,
+        cause,
+    ) in [(RefuseOpen, "Permission denied (os error 13)"), (TearWrite, "os error 5")] {
+        let (reported, a, b) = fmt_with_fault(tasks, fault)
+        let Error(out) = reported else {
+            fail("a refused write reported success")
+        }
+        assert(out.status == 2 && out.err == "hirsel: b.hirsel: \(cause)\n")
+        for (name, kept, was) in [("a.hirsel", a, A0), ("b.hirsel", b, B0)] {
+            if kept != Some(bytes_of(was)) {
+                fail("\(cause): \(name) did not keep its bytes")
+            }
+        }
+    }
     Ok(())
 }
