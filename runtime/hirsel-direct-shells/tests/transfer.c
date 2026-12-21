@@ -134,17 +134,21 @@ static uint8_t crossing(Word ctx, Word config, Word out) {
     UnitSpawn r = hirsel_core_spawn_unit_on(ctx, 10, cores, N-1, buf, &helper, 0);
     assert(!r.task && !r.status && r.requested == N && r.available == N-1);
     assert(available(ctx) == balance && hirsel_core_cores_available(cores) == 1);
-    for (int i = 0; i < 2; ++i) {
-        r = i ? hirsel_core_spawn_unit_on(ctx, 10, cores, N, buf, &helper, 0)
-              : hirsel_core_spawn_unit(ctx, 10, N, buf, &helper, 0);
+    enum { handoffs = 64 };
+    for (int i = 0; i < handoffs; ++i) {
+        r = i == handoffs / 2 ? hirsel_core_spawn_unit_on(ctx, 10, cores, N, buf, &helper, 0)
+                              : hirsel_core_spawn_unit(ctx, 10, N, buf, &helper, 0);
         join_value(ctx, r, buf);
         assert(buf[0] == original && buf[1] == N && buf[2] == N);
+        assert(((uint8_t *)buf[0])[99] == (uint8_t)(99 * 31 + i + 1));
+        hirsel_core_refunds_drain(ctx);
+        assert(available(ctx) == balance);
         assert(hirsel_core_cores_available(cores) == 1);
     }
     for (Word i = 0; i < N; ++i) {
         uint8_t want = (uint8_t)(i * 31);
         if (i == 31) want ^= 0xee;
-        if (i == 99) want += 2;
+        if (i == 99) want += handoffs;
         assert(((uint8_t *)buf[0])[i] == want);
     }
     hirsel_core_free_value(ctx, buf[0], N);

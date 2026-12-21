@@ -148,7 +148,7 @@ fn dedicated_main(t: u64) -> u64 noalloc {
         }
         run_one(q)
     }
-    finish_unit(t)
+    finish_unit(t, 0)
     0
 }
 
@@ -388,6 +388,11 @@ fn wake_waiting(w: u64, t: u64) noalloc {
 
 @private_kernel
 fn notify_unit(ctx: u64) noalloc {
+    notify_from(ctx, 0)
+}
+
+@private_kernel
+fn notify_from(ctx: u64, returning: u64) noalloc {
     let unit = rt.load64(ctx + 520)
     let task = rt.load64(unit + 232)
     let pool = rt.atomic_load64(rt.load64(ctx + 344) + 248, Acquire)
@@ -401,13 +406,18 @@ fn notify_unit(ctx: u64) noalloc {
             lock(w)
             retry = rt.atomic_load64(task + 192, Acquire) != claim
             let parked = !retry && (claim & (1 << 19)) != 0
+            // The completing worker goes straight back to this queue.
+            // A sole joiner needs no competing wake on another core.
+            let local = w == returning
+                && rt.load64(w + rt.offset_of(Worker, ready)) == 0
+                && rt.load64(w + rt.offset_of(Worker, injected)) == 0
             if parked {
                 wake_waiting(w, task)
             } else if !retry && (claim & (1 << 17)) != 0 {
                 rt.atomic_store64(task + 192, claim | (1 << 18), Release)
             }
             unlock(w)
-            if parked {
+            if parked && !local {
                 notify_pool(pool)
             }
         }
@@ -514,11 +524,11 @@ fn next_unit(w: u64, worker: u64, wake: u64) -> u64 noalloc {
 // finishing child takes that loan (1) before publishing completion and
 // releases it (2) after the wake. Cancellation can withdraw it first.
 @private_kernel
-fn finish_unit(t: u64) noalloc {
+fn finish_unit(t: u64, returning: u64) noalloc {
     let waiter = rt.atomic_exchange64(t + 216, 1, AcqRel)
     complete_task(t)
     if waiter != 0 {
-        notify_unit(waiter)
+        notify_from(waiter, returning)
         rt.atomic_store64(t + 216, 2, Release)
     }
 }
@@ -544,7 +554,7 @@ fn run_unit(w: u64, t: u64) noalloc {
         suspend_unit(w, t)
     } else {
         let root = rt.load64(ctx + 344) == ctx
-        finish_unit(t)
+        finish_unit(t, w)
         if root {
             notify_workers(a.pool + 8)
         }
@@ -564,13 +574,35 @@ fn find_unit(w: u64, pool: u64, index: u64, wake: u64) -> u64 noalloc {
 }
 
 @private_kernel
+fn ready_after_wake(pool: u64) -> bool noalloc {
+    // A cold worker can steal the continuation while the publisher is
+    // switching stacks. Let the active worker claim a short handoff first.
+    // Bound the delay even if the publisher blocks outside the runtime.
+    let count = rt.load64(pool + 24)
+    let map = ready_map(pool)
+    let mut bits = rt.atomic_load64(map, Acquire)
+    if bits != 0 && count <= 64 && (rt.atomic_load64(pool + 32, Acquire) >> 1) + 1 == count {
+        let start = host_nanos(1)
+        while bits != 0 && (bits & (bits - 1)) == 0 && host_nanos(1) - start < 8000 {
+            bits = rt.atomic_load64(map, Acquire)
+        }
+    }
+    bits != 0
+}
+
+@private_kernel
 fn worker_main(w: u64) -> u64 noalloc {
     let a = rt.borrow(Worker, w)
     let pool = a.pool
     let wake = rt.stack_alloc(8, 8)
+    let mut active = false
     while rt.atomic_load64(pool + 16, Acquire) == 0 {
         rt.store64(wake, 0xffffffffffffffff)
-        let mut t = find_unit(w, pool, a.index, wake)
+        let mut t = if active {
+            find_unit(w, pool, a.index, wake)
+        } else {
+            next_unit(w, a.index, wake)
+        }
         if t == 0 {
             // Sample before registering so even a wake before the
             // wait syscall obliges a worker to retire the reservation.
@@ -580,7 +612,9 @@ fn worker_main(w: u64) -> u64 noalloc {
                 && rt.atomic_load64(pool + 16, Acquire) == 0 {
                 park_until(pool + 12, ticket, rt.load64(wake))
             }
-            t = find_unit(w, pool, a.index, wake)
+            if rt.load64(wake) != 0xffffffffffffffff || ready_after_wake(pool) {
+                t = find_unit(w, pool, a.index, wake)
+            }
             // Retire before checking for more work. A racing post
             // either gets a fresh wake or is covered by this check.
             let old = rt.atomic_fetch_sub64(pool + 32, 2, SeqCst)
@@ -591,7 +625,8 @@ fn worker_main(w: u64) -> u64 noalloc {
                 }
             }
         }
-        if t != 0 {
+        active = t != 0
+        if active {
             run_unit(w, t)
         }
     }
