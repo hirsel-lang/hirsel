@@ -101,7 +101,7 @@ def find_hirsel_seed(root: Path = ROOT) -> Path:
 
 def stage_hirsel(target: Path, *, root: Path, seed: Path, tasks_shell: bytes | None = None,
                  launcher_shell: bytes | None = None, exec_runtime: tuple[bytes, bytes] | None = None,
-                 place_client: bytes | None = None) -> None:
+                 place_client: bytes | None = None, prof_shell: bytes | None = None) -> None:
     out_rel = str(target.resolve().relative_to(root.resolve()))
     cmd = [str(seed), "self-host", "stage", "--out", out_rel, "--no-refresh-units"]
     with ExitStack() as staging:
@@ -120,31 +120,16 @@ def stage_hirsel(target: Path, *, root: Path, seed: Path, tasks_shell: bytes | N
             cmd.extend(["--exec-shell", local(exec_runtime[0]), local(exec_runtime[1])])
         if place_client is not None:
             cmd.extend(["--place-client", local(place_client)])
-
-        profiler = (target == native_cli_dir(root) and (root / "runtime/tests/driver/prof.hirsel").is_file()
-                    and sys.platform == "linux" and platform.machine() == "x86_64")
-        if profiler:
-            shell_dir = Path(staging.enter_context(tempfile.TemporaryDirectory(dir=root, prefix=".prof-shell-")))
-            out = shell_dir.relative_to(root)
-            rt_build = str(out / "rt-build")
-            steps = (
-                [str(seed), "build", "compiler/hirsel-runtime-build", "--frozen", "-o", rt_build],
-                ["bash", "runtime/build.sh", "--prof", rt_build, "shell", str(out)],
-            )
-            for step in steps:
-                build = subprocess.run(step, cwd=root, env=dict(os.environ, HIRSEL=str(seed)),
-                                       capture_output=True, text=True)
-                if build.returncode:
-                    raise Refused(f"profiler shell build failed: {build.stderr.strip()}")
-            cmd.extend(["--prof-shell", str(shell_dir.relative_to(root) / "prof-shell")])
+        if prof_shell is not None:
+            cmd.extend(["--prof-shell", local(prof_shell)])
         proc = subprocess.run(cmd, cwd=root, capture_output=True, text=True)
     if proc.returncode != 0:
         raise Refused(f"hirsel self-host stage failed ({proc.returncode}): {proc.stderr.strip()}")
-    if profiler:
+    if prof_shell is not None:
         record = json.loads(_read_regular_nofollow(target / "record.json"))
         image = _read_regular_nofollow(target / "toolchain/libexec/hirsel/prof", max_bytes=64 << 20)
-        if record.get("prof_digest") != sha256_bytes(image):
-            raise Refused("staged profiler does not match record.json")
+        if record.get("prof_digest") != sha256_bytes(image) or _profiler_shell(image) != prof_shell:
+            raise Refused("staged profiler does not match the requested shell and record.json")
     if tasks_shell is not None:
         digest = sha256_bytes(tasks_shell)
         record = json.loads(_read_regular_nofollow(target / "record.json"))
@@ -273,6 +258,33 @@ def build_place_client(cli: Path, root: Path = ROOT) -> tuple[bytes, bool]:
         return data, False
 
 
+def build_prof_shell(cli: Path, root: Path = ROOT) -> bytes:
+    """Link the Linux x86-64 profiler launcher from this checkout's tools/prof with `cli`."""
+    (root / "target").mkdir(exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=root / "target", prefix=".prof-shell-") as work:
+        out = Path(work).relative_to(root)
+        rt_build = str(out / "rt-build")
+        steps = (
+            [str(cli), "build", "compiler/hirsel-runtime-build", "--frozen", "-o", rt_build],
+            ["bash", "runtime/build.sh", "--prof", rt_build, "shell", str(out)],
+        )
+        for step in steps:
+            proc = subprocess.run(step, cwd=root, env=dict(os.environ, HIRSEL=str(cli)), capture_output=True, text=True)
+            if proc.returncode:
+                raise Refused(f"profiler shell build failed: {proc.stderr.strip()}")
+        return _read_regular_nofollow(Path(work) / "prof-shell", max_bytes=64 << 20)
+
+
+def _profiler_shell(image: bytes) -> bytes | None:
+    """The launcher shell of a staged profiler: the image ends with its checked package and that length."""
+    if len(image) < 8:
+        return None
+    (n,) = struct.unpack("<Q", image[-8:])
+    if n > len(image) - 8:
+        return None
+    return image[:len(image) - 8 - n]
+
+
 def build_launcher_shell(cli: Path, root: Path = ROOT) -> bytes:
     """Link the Linux x86-64 launcher shell from this checkout's runtime with `cli`."""
     (root / "target").mkdir(exist_ok=True)
@@ -325,17 +337,19 @@ def _recorded_shell_inputs(dest: Path) -> dict | None:
 
 
 def _shell_record(inputs: str, launcher_shell: bytes, tasks_shell: bytes,
-                  exec_runtime: tuple[bytes, bytes] | None) -> dict:
+                  exec_runtime: tuple[bytes, bytes] | None, prof_shell: bytes | None) -> dict:
     record = {"inputs": inputs, "launcher_shell_digest": sha256_bytes(launcher_shell),
               "tasks_shell_digest": sha256_bytes(tasks_shell)}
     if exec_runtime is not None:
         record["exec_shell_digest"] = sha256_bytes(exec_runtime[0])
         record["exec_helper_digest"] = sha256_bytes(exec_runtime[1])
+    if prof_shell is not None:
+        record["prof_shell_digest"] = sha256_bytes(prof_shell)
     return record
 
 
-def _linked_shells(dest: Path, inputs: str) -> tuple[bytes, bytes, tuple[bytes, bytes] | None] | None:
-    """The launcher, Tasks and Exec shells `dest` holds when it records them as linked from `inputs`."""
+def _linked_shells(dest: Path, inputs: str) -> tuple[bytes, bytes, tuple[bytes, bytes] | None, bytes] | None:
+    """The launcher, Tasks, Exec and profiler shells `dest` holds when it records them as linked from `inputs`."""
     recorded = _recorded_shell_inputs(dest)
     if recorded is None or recorded.get("inputs") != inputs:
         return None
@@ -343,11 +357,12 @@ def _linked_shells(dest: Path, inputs: str) -> tuple[bytes, bytes, tuple[bytes, 
         launcher = _read_regular_nofollow(dest / "toolchain/launcher-shell", max_bytes=64 << 20)
         tasks = _read_regular_nofollow(dest / "toolchain/tasks-shell", max_bytes=64 << 20)
         exec_runtime = _staged_exec_runtime(dest)
+        prof = _profiler_shell(_read_regular_nofollow(dest / "toolchain/libexec/hirsel/prof", max_bytes=64 << 20))
     except Refused:
         return None
-    if _shell_record(inputs, launcher, tasks, exec_runtime) != recorded:
+    if prof is None or _shell_record(inputs, launcher, tasks, exec_runtime, prof) != recorded:
         return None
-    return launcher, tasks, exec_runtime
+    return launcher, tasks, exec_runtime, prof
 
 
 def stage_shell_kit(dest: Path, *, root: Path = ROOT, seed: Path) -> None:
@@ -356,6 +371,7 @@ def stage_shell_kit(dest: Path, *, root: Path = ROOT, seed: Path) -> None:
     On Linux x86-64 the launcher, Tasks and Exec shells and the Exec helper are linked with the staged CLI
     and recorded beside the kit, which reuses them while its record matches this checkout's shell sources.
     The CLI staged with those shells then builds the pinned Place client, and a last restage adds it.
+    The profiler shell is linked there too, and every restage stages and pins the profiler with it.
     Other hosts link the Tasks shell and keep the seed's launcher."""
     inputs = shell_inputs_fingerprint(root)
     linux_x86 = sys.platform == "linux" and platform.machine() == "x86_64"
@@ -365,10 +381,10 @@ def stage_shell_kit(dest: Path, *, root: Path = ROOT, seed: Path) -> None:
     cli = dest / "hirsel"
     shells = None
     if linked is not None:
-        launcher, tasks, exec_runtime = linked
+        launcher, tasks, exec_runtime, prof = linked
         try:
             stage_hirsel(dest, root=root, tasks_shell=tasks, launcher_shell=launcher,
-                         exec_runtime=exec_runtime, seed=cli)
+                         exec_runtime=exec_runtime, prof_shell=prof, seed=cli)
             shells = linked
         except Refused as exc:
             if "invalid --tasks-shell: standalone.read_shell refused" not in str(exc):
@@ -380,20 +396,21 @@ def stage_shell_kit(dest: Path, *, root: Path = ROOT, seed: Path) -> None:
         if linux_x86:
             launcher = build_launcher_shell(cli, root)
             tasks, exec_runtime = build_direct_shells(cli, root)
+            prof = build_prof_shell(cli, root)
         else:
-            launcher, exec_runtime = None, None
+            launcher, exec_runtime, prof = None, None, None
             tasks = build_tasks_shell(cli, root)
         stage_hirsel(dest, root=root, tasks_shell=tasks, launcher_shell=launcher, exec_runtime=exec_runtime,
-                     seed=cli)
+                     prof_shell=prof, seed=cli)
         staged = _read_regular_nofollow(dest / "toolchain/launcher-shell", max_bytes=64 << 20)
-        atomic_write_bytes(dest / SHELL_INPUTS, canonical_json(_shell_record(inputs, staged, tasks, exec_runtime)),
-                           mode=0o400)
-        shells = (launcher, tasks, exec_runtime)
+        atomic_write_bytes(dest / SHELL_INPUTS,
+                           canonical_json(_shell_record(inputs, staged, tasks, exec_runtime, prof)), mode=0o400)
+        shells = (launcher, tasks, exec_runtime, prof)
     if linux_x86:
         # Reused from the user cache while the CLI and the generated client workspace are unchanged.
-        launcher, tasks, exec_runtime = shells
+        launcher, tasks, exec_runtime, prof = shells
         stage_hirsel(dest, root=root, tasks_shell=tasks, launcher_shell=launcher, exec_runtime=exec_runtime,
-                     place_client=build_place_client(cli, root)[0], seed=cli)
+                     prof_shell=prof, place_client=build_place_client(cli, root)[0], seed=cli)
 
 
 def stage_config_export() -> Path:
