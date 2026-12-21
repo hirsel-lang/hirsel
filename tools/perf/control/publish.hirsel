@@ -81,23 +81,50 @@ pub type Service: key {
     units: List[board.health.Unit]
 }
 
-fn eligible_of(c: ledger.history.Cell) -> board.board.Eligible {
-    let (baseline, verdict) = match c.comparison {
-        Some(k) => (clone(k.baseline), clone(k.verdict)),
-        None => (None, string.from("unscored")),
+fn verdict_text(s: series.Standing) -> String {
+    match s {
+        Held => string.from("held"),
+        Improved => string.from("improved"),
+        Regressed => string.from("regressed"),
+        Ungated(why) => "ungated: \(why)",
+        Unscored(why) => "unscored: \(why)",
+    }
+}
+
+/// A series' displayed point: the median of its samples at the displayed commit, judged
+/// against the same series at the base its night judged it against (nightly.judged_against),
+/// exactly as the CLI and the night judge it. The base itself has nothing to judge against.
+fn eligible_of(
+    rows: List[model.catalog.Row],
+    admissions: Map[String, ledger.fold.Admitted],
+    base: Map[String, series.Point],
+    p: series.Point,
+) -> board.board.Eligible {
+    let c = clone(p.newest)
+    let (baseline, verdict): (Option[String], String) = match map.get(base, p.series) {
+        Some(b) => (series.median(b.values), verdict_text(series.judge(rows, admissions, b, p))),
+        None => (None, string.from("unscored: no base cell in this series")),
     }
     let measured = match c.measured_at {
         Some(m) => secs(m),
         None => 0u64,
     }
+    let n = list.len(p.values)
     board.board.Eligible(
-        value: clone(c.value),
-        unit: clone(c.unit),
-        commit: clone(c.commit),
+        value: match series.median(p.values) {
+            Some(m) => m,
+            None => clone(c.value),
+        },
+        unit: clone(p.unit),
+        commit: clone(p.commit),
         attempt: clone(c.attempt),
         measured_at: measured,
-        support: 1u64,
-        denominator: string.from("1 sample"),
+        support: n,
+        denominator: if n == 1u64 {
+            string.from("1 sample")
+        } else {
+            "\(n) samples, median"
+        },
         baseline: baseline,
         verdict: verdict,
         culprit: None,
@@ -128,7 +155,18 @@ fn pending_for(s: ledger.fold.State, row: model.catalog.Row) -> List[String] {
 /// Every declared perf row and metric, grouped by route in catalog order, with its last
 /// eligible value, newest attempt and pending work. A row without data still appears.
 pub fn families(s: ledger.fold.State, rows: List[model.catalog.Row]) -> List[board.board.FamilyIn] {
-    let cells = ledger.history.display_cells(s)
+    let points = series.shown(s)
+    // Each displayed commit is judged against the base its night judged it against.
+    let mut bases: Map[String, Map[String, series.Point]] = map.new()
+    for pt in points {
+        if !map.contains(bases, pt.commit) {
+            let b = match nightly.judged_against(s, pt.commit) {
+                Some(b) => series.at(s, b),
+                None => map.new(),
+            }
+            map.insert(mut bases, clone(pt.commit), take b)
+        }
+    }
     let mut order_of: List[String] = list.new()
     let mut fams: Map[String, List[board.board.RowIn]] = map.new()
     for row in rows {
@@ -159,26 +197,48 @@ pub fn families(s: ledger.fold.State, rows: List[model.catalog.Row]) -> List[boa
                 list.new()
             },
         }
+        // One line per comparable series of the metric: two hosts of the class, or two
+        // methods, never share a line. A metric with no series still appears.
         for m in row.metrics {
-            let mut eligible: Option[board.board.Eligible] = None
-            for c in cells {
-                if c.suite == row.route && c.row == row.id && c.metric == m.name {
-                    eligible = Some(eligible_of(c))
+            let mut lines: List[(Option[String], Option[board.board.Eligible])] = list.new()
+            for pt in points {
+                if pt.newest.suite == row.route && pt.row == row.id && pt.metric == m.name {
+                    list.push(
+                        mut lines,
+                        (
+                            Some("host \(pt.host_id) method \(pt.method)"),
+                            Some(eligible_of(
+                                rows,
+                                s.admissions,
+                                match map.get(bases, pt.commit) {
+                                    Some(b) => clone(b),
+                                    None => map.new(),
+                                },
+                                pt,
+                            )),
+                        ),
+                    )
                 }
             }
-            list.push(
-                mut out,
-                board.board.RowIn(
-                    id: clone(row.id),
-                    metric: clone(m.name),
-                    host_class: clone(row.host_class),
-                    target: None,
-                    eligible: take eligible,
-                    latest: clone(latest),
-                    pending: clone(pending),
-                    disabled: clone(disabled),
-                ),
-            )
+            if list.is_empty(lines) {
+                list.push(mut lines, (None, None))
+            }
+            for (label, eligible) in lines {
+                list.push(
+                    mut out,
+                    board.board.RowIn(
+                        id: clone(row.id),
+                        metric: clone(m.name),
+                        host_class: clone(row.host_class),
+                        series: clone(label),
+                        target: None,
+                        eligible: clone(eligible),
+                        latest: clone(latest),
+                        pending: clone(pending),
+                        disabled: clone(disabled),
+                    ),
+                )
+            }
         }
         map.insert(mut fams, clone(row.route), take out)
     }
@@ -246,11 +306,33 @@ pub fn input(
             }
         }
     }
-    let mut nightly = 0u64
+    let mut night_at = 0u64
     for (_, n) in s.nights {
         let at = n.day * 86400u64
-        if at > nightly {
-            nightly = at
+        if at > night_at {
+            night_at = at
+        }
+    }
+    // A flight's record is written from the 18:30 window on its day; the newest one names
+    // tonight's failure.
+    let mut failed_night: Option[String] = None
+    let mut newest_day: Option[u64] = None
+    for (_, n) in s.nightly {
+        let at = n.day * 86400u64 + nightly.START_S
+        if at > night_at {
+            night_at = at
+        }
+        let newer = match newest_day {
+            Some(d) => n.day > d,
+            None => true,
+        }
+        if newer {
+            newest_day = Some(n.day)
+            failed_night = if n.state == nightly.FAILED {
+                Some("night \(n.day) failed at head \(n.head) against base \(n.base): \(n.reason)")
+            } else {
+                None
+            }
         }
     }
     let mut unresolved: List[board.health.Alert] = list.new()
@@ -289,11 +371,12 @@ pub fn input(
             } else {
                 None
             },
-            nightly: if nightly > 0u64 {
-                Some(nightly)
+            nightly: if night_at > 0u64 {
+                Some(night_at)
             } else {
                 None
             },
+            failed_night: failed_night,
             last_valid: if newest > 0u64 {
                 Some(newest)
             } else {

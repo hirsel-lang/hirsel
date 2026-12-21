@@ -79,8 +79,8 @@ fn record(mut s: ledger.fold.State, commit: String, run: commands.StoreRun) -> R
     Ok(())
 }
 
-fn standings(ds: List[commands.Delta]) -> List[commands.Standing] {
-    let mut out: List[commands.Standing] = list.new()
+fn standings(ds: List[control.series.Delta]) -> List[control.series.Standing] {
+    let mut out: List[control.series.Standing] = list.new()
     for d in ds {
         list.push(mut out, clone(d.standing))
     }
@@ -99,7 +99,7 @@ fn verified_store_runs_at_two_revisions_compare_in_history() -> Result[(), Strin
         return Error(string.from("each revision should hold one cell per Store counter"))
     }
     // Cells sort by series key; for one row and method, "cycles" precedes "instructions".
-    let got = standings(commands.diff(registry.rows(), base, head))
+    let got = standings(control.series.diff(registry.rows(), map.new(), base, head))
     if got != [Held, Regressed] {
         return Error(string.from("cycles should hold and instructions regress"))
     }
@@ -174,15 +174,8 @@ fn cell(
     )
 }
 
-fn cells(cs: List[ledger.history.Cell]) -> Map[String, ledger.history.Cell] {
-    let mut out: Map[String, ledger.history.Cell] = map.new()
-    for c in cs {
-        map.insert(
-            mut out, "\(c.row)/\(c.metric) \(c.contract) \(c.host_id) \(c.engine) \(c.arm)",
-            clone(c),
-        )
-    }
-    out
+fn cells(cs: List[ledger.history.Cell]) -> Map[String, control.series.Point] {
+    control.series.points(cs)
 }
 
 fn one(
@@ -191,9 +184,10 @@ fn one(
     unit: String,
     base: String,
     head: String,
-) -> Result[commands.Standing, String] {
-    let ds = commands.diff(
+) -> Result[control.series.Standing, String] {
+    let ds = control.series.diff(
         registry.rows(),
+        map.new(),
         cells([cell(row, metric, unit, base, "m", "h", "hirsel", "")]),
         cells([cell(row, metric, unit, head, "m", "h", "hirsel", "")]),
     )
@@ -205,7 +199,7 @@ fn one(
 
 @test
 fn a_series_regresses_only_against_its_own_direction() -> Result[(), String] {
-    let cases: List[(String, String, String, String, String, commands.Standing)] = [
+    let cases: List[(String, String, String, String, String, control.series.Standing)] = [
         // Throughput: up is better, down past the gate is worse, and decimals compare exactly.
         (TPS, "tps", "ratio", "1000.0", "1100.25", Improved),
         (TPS, "tps", "ratio", "1000", "990.5", Regressed),
@@ -249,7 +243,12 @@ fn cells_of_different_series_are_unscored_never_paired() -> Result[(), String] {
         cell(ROW, "instructions", "count", "900", "m", "h", "hirsel", "control"),
     ]
     for h in heads {
-        let got = standings(commands.diff(registry.rows(), cells([clone(base)]), cells([clone(h)])))
+        let got = standings(control.series.diff(
+            registry.rows(),
+            map.new(),
+            cells([clone(base)]),
+            cells([clone(h)]),
+        ))
         if got
             != [
                 Unscored(string.from("no base cell in this series")),
@@ -656,6 +655,303 @@ fn hostcal_samples_come_only_from_the_host_that_pins_their_hardware() -> Result[
         }
     }
     Ok(())
+}
+
+fn arm(method: String, instructions: u64, cycles: u64, ns: u64) -> commands.Verified {
+    commands.Verified(
+        row: EMPTY_ROW,
+        method: clone(method),
+        metrics: [
+            runners.decl.whole("instructions", instructions),
+            runners.decl.whole("cycles", cycles),
+            runners.decl.whole("region_ns", ns),
+        ],
+        evidence: "ev",
+    )
+}
+
+fn window(a: commands.Verified, b: commands.Verified) -> commands.Attempted {
+    commands.Attempted(row: EMPTY_ROW, arms: [("a", clone(a)), ("b", clone(b))])
+}
+
+fn windows(mut s: ledger.fold.State, at: u64, ws: List[commands.Attempted]) -> Result[(), String] {
+    let rs = commands.window_records(s, "cat-1", registry.rows(), A, "box-1", at, ws)?
+    for r in rs {
+        ledger.fold.apply(mut s, r) ?=> |e| "\(r[0u64]): \(ledger.fold.error_text(e))"
+    }
+    Ok(())
+}
+
+fn bound(s: ledger.fold.State, metric: String) -> Option[(u64, Option[u64])] {
+    match map.get(s.admissions, control.qualify.series(EMPTY_ROW, metric)) {
+        Some(a) => Some((a.spread_ppm, a.bound_ppm)),
+        None => None,
+    }
+}
+
+@test
+fn qualification_admits_three_sealed_windows_of_one_build_and_never_an_older_one() -> Result[
+    (),
+    String,
+] {
+    let mut s = ledger.fold.empty()
+    // Arm b runs 1000 ppm more instructions, 5000 ppm more cycles and 12000 ppm more region
+    // time than arm a. Spread is twice the worst error: 2000 fits the 5000 ppm instruction
+    // rung; 10000 and 24000 both fit the smallest (30000 ppm) ratio rung.
+    let a = arm("m1", 1000000u64, 2000000u64, 500000u64)
+    let b = arm("m1", 1001000u64, 2010000u64, 506000u64)
+    windows(mut s, 1766000000u64, [window(a, b), window(a, b), window(a, b)])?
+    let at = control.publish.stamp(1766000100u64)
+    let got = commands.admissions(s, registry.rows(), [EMPTY_ROW], at)
+    if got.missed != 0u64 {
+        return Error("three sealed windows were not admitted:\n\(got.text)")
+    }
+    for r in got.records {
+        ledger.fold.apply(mut s, r) ?=> |e| ledger.fold.error_text(e)
+    }
+    assert(bound(s, "instructions") == Some((2000u64, Some(5000u64))))
+    assert(bound(s, "cycles") == Some((10000u64, Some(30000u64))))
+    assert(bound(s, "region_ns") == Some((24000u64, Some(30000u64))))
+    // A window of a new build is the current method: the older build's windows never make
+    // up its three, so every series is refused and nothing is recorded.
+    let c = arm("m2", 1000000u64, 2000000u64, 500000u64)
+    windows(mut s, 1766000200u64, [window(c, c)])?
+    let stale = commands.admissions(s, registry.rows(), [EMPTY_ROW], at)
+    assert(stale.missed == 3u64)
+    assert(list.is_empty(stale.records))
+    // A window needs both arms of one build.
+    let partial: List[
+        commands.Attempted,
+    ] = [commands.Attempted(row: EMPTY_ROW, arms: [("a", clone(c))])]
+    let mixed: List[commands.Attempted] = [window(a, c)]
+    for ws in [partial, mixed] {
+        if let Ok(
+            _,
+        ) = commands.window_records(s, "cat-1", registry.rows(), A, "box-1", 1766000300u64, ws) {
+            return Error(string.from("a window without both arms of one build was recorded"))
+        }
+    }
+    Ok(())
+}
+
+fn flight() -> control.nightly.Flight {
+    control.nightly.Flight(
+        day: 20000u64,
+        base: A,
+        head: B,
+        rebase: false,
+        prep_left: 0u64,
+        lease_left: 0u64,
+        end_left: 0u64,
+        rows: [EMPTY_ROW],
+    )
+}
+
+fn tonight(
+    base: Map[String, control.series.Point],
+    head: Map[String, control.series.Point],
+) -> control.series.Counts {
+    let (
+        c,
+        _,
+    ) = control.series.count(registry.rows(), map.new(), [EMPTY_ROW], [EMPTY_ROW], base, head)
+    c
+}
+
+@test
+fn a_night_counts_only_its_declared_series_against_their_own_base() -> Result[(), String] {
+    let base = cells([
+        cell(EMPTY_ROW, "instructions", "count", "1000", "m", "h", "hirsel", ""),
+        cell(EMPTY_ROW, "cycles", "count", "2000", "m", "h", "hirsel", ""),
+        cell(EMPTY_ROW, "region_ns", "ns", "500", "m", "h", "hirsel", ""),
+        cell(ROW, "instructions", "count", "1000", "m", "h", "hirsel", ""),
+    ])
+    // 1006 against 1000 is past the 0.5% bound; the Store row regressed too, but it is not
+    // in tonight's declared set.
+    let head = cells([
+        cell(EMPTY_ROW, "instructions", "count", "1006", "m", "h", "hirsel", ""),
+        cell(EMPTY_ROW, "cycles", "count", "2000", "m", "h", "hirsel", ""),
+        cell(EMPTY_ROW, "region_ns", "ns", "500", "m", "h", "hirsel", ""),
+        cell(ROW, "instructions", "count", "2000", "m", "h", "hirsel", ""),
+    ])
+    let c = tonight(base, head)
+    assert(
+        (c.declared, c.executed, c.valid, c.comparable, c.gated) == (3u64, 3u64, 3u64, 3u64, 3u64),
+    )
+    assert(c.regressed == ["hostcal/controls/empty/instructions"])
+    assert(control.nightly.close(flight(), c, None)[2u64] == control.nightly.COMPLETE)
+    // Another host of the same class, or another method: valid but comparable to nothing.
+    // Two declared metrics have no sample at all, so the night fails rather than passing on
+    // the one it has.
+    for (m, h) in [("m", "h2"), ("m2", "h")] {
+        let other = tonight(
+            base,
+            cells([cell(EMPTY_ROW, "instructions", "count", "1000", m, h, "hirsel", "")]),
+        )
+        assert((other.valid, other.comparable, other.gated) == (1u64, 0u64, 0u64))
+        assert(
+            other.missing == ["hostcal/controls/empty/cycles", "hostcal/controls/empty/region_ns"],
+        )
+        if control.nightly.close(flight(), other, None)[2u64] != control.nightly.FAILED {
+            return Error(string.from("an incomplete night without a comparison closed"))
+        }
+    }
+    let empty = tonight(base, map.new())
+    assert((empty.executed, empty.valid) == (3u64, 0u64))
+    if control.nightly.close(flight(), empty, None)[2u64] != control.nightly.FAILED {
+        return Error(string.from("an empty night closed"))
+    }
+    Ok(())
+}
+
+fn admitted(method: String, bound: Option[u64]) -> Map[String, ledger.fold.Admitted] {
+    let mut out: Map[String, ledger.fold.Admitted] = map.new()
+    let k = control.qualify.series(EMPTY_ROW, "cycles")
+    map.insert(
+        mut out,
+        clone(k),
+        ledger.fold.Admitted(
+            series: k,
+            method: clone(method),
+            spread_ppm: 20000u64,
+            bound_ppm: bound,
+            at: "2026-01-01T00:00:00Z",
+            attempts: ["w1", "w2", "w3"],
+        ),
+    )
+    out
+}
+
+fn samples(values: List[String]) -> Map[String, control.series.Point] {
+    let mut cs: List[ledger.history.Cell] = list.new()
+    for v in values {
+        list.push(mut cs, cell(EMPTY_ROW, "cycles", "count", v, "m", "h", "hirsel", ""))
+    }
+    cells(cs)
+}
+
+@test
+fn a_series_is_judged_on_its_median_against_its_own_admitted_bound() -> Result[(), String] {
+    let base = samples(["1000", "1000", "1000"])
+    let cases: List[(Map[String, ledger.fold.Admitted], List[String], control.series.Standing)] = [
+        // One outlier among three samples: the median 1001 holds under the 0.5% default.
+        (map.new(), ["5000", "1000", "1001"], Held),
+        // A sustained slowdown moves the median (1011) past the default bound.
+        (map.new(), ["1012", "1010", "1011"], Regressed),
+        // Admitted at 30000 ppm under this method: 1020 holds and 1031 regresses.
+        (admitted("m", Some(30000u64)), ["1020", "1020", "1020"], Held),
+        (admitted("m", Some(30000u64)), ["1031", "1031", "1031"], Regressed),
+        // Qualification found the series too noisy: comparable, never gated.
+        (
+            admitted("m", None),
+            ["1031", "1031", "1031"],
+            Ungated(string.from("unqualified: A/A spread 20000 ppm")),
+        ),
+        // An admission under another method never widens or silences this series.
+        (admitted("m0", None), ["1012", "1010", "1011"], Regressed),
+    ]
+    let mut i = 0u64
+    for (gates, head, want) in cases {
+        let ds = control.series.diff(registry.rows(), gates, base, samples(head))
+        if list.len(ds) != 1u64 || ds[0u64].standing != want || ds[0u64].support != (3u64, 3u64) {
+            return Error("median case \(i) differs")
+        }
+        i += 1u64
+    }
+    Ok(())
+}
+
+fn published(
+    mut s: ledger.fold.State,
+    commit: String,
+    host_id: String,
+    at: u64,
+    v: commands.Verified,
+) -> Result[(), String] {
+    let rs = commands.records(
+        "run",
+        ledger.fold.ORDINARY,
+        s,
+        "cat-1",
+        registry.rows(),
+        commit,
+        host_id,
+        at,
+        [commands.Attempted(row: EMPTY_ROW, arms: [("", clone(v))])],
+    )?
+    for r in rs {
+        ledger.fold.apply(mut s, r) ?=> |e| "\(r[0u64]): \(ledger.fold.error_text(e))"
+    }
+    Ok(())
+}
+
+@test
+fn the_board_shows_each_series_with_the_verdict_the_cli_gives_it() -> Result[(), String] {
+    let mut s = ledger.fold.empty()
+    published(mut s, A, "box-1", 1766000000u64, arm("m", 1000u64, 2000u64, 500u64))?
+    ledger.fold.apply(mut s, control.nightly.record(20000u64, control.nightly.REBASED, A, A, ""))
+        ?=> |e| ledger.fold.error_text(e)
+    // The head on box-1 runs 1% more instructions; another host of the same class measured
+    // the head too, and has no base of its own.
+    published(mut s, B, "box-1", 1766000100u64, arm("m", 1010u64, 2000u64, 500u64))?
+    published(mut s, B, "box-2", 1766000200u64, arm("m", 1000u64, 2000u64, 500u64))?
+    let cli = control.series.diff(
+        registry.rows(),
+        map.new(),
+        commands.cells_at(s, A),
+        commands.cells_at(s, B),
+    )
+    let mut want: List[(Option[String], String)] = list.new()
+    for d in cli {
+        if d.name == "\(EMPTY_ROW)/instructions" && d.head != None {
+            let v = match d.standing {
+                Regressed => string.from("regressed"),
+                Unscored(why) => "unscored: \(why)",
+                _ => string.from("other"),
+            }
+            list.push(mut want, (clone(d.head), v))
+        }
+    }
+    let by = fn(a: (Option[String], String), b: (Option[String], String)) -> Order {
+        order.compare(a.1, b.1)
+    }
+    list.sort(mut want, by)
+    assert(
+        want
+            == [
+                (Some("1010"), "regressed"),
+                (Some("1000"), "unscored: no base cell in this series"),
+            ],
+    )
+    assert(shown(s)? == want)
+    // The night that measured the regression closes and BASE advances to its head; the board
+    // still judges that head against the base its night judged it against.
+    ledger.fold.apply(mut s, control.nightly.record(20001u64, control.nightly.COMPLETE, A, B, ""))
+        ?=> |e| ledger.fold.error_text(e)
+    assert(control.nightly.base(s) == Some(string.from(B)))
+    assert(shown(s)? == want)
+    Ok(())
+}
+
+fn shown(s: ledger.fold.State) -> Result[List[(Option[String], String)], String] {
+    let mut got: List[(Option[String], String)] = list.new()
+    for f in control.publish.families(s, registry.rows()) {
+        for r in f.rows {
+            if r.id == EMPTY_ROW && r.metric == "instructions" {
+                let Some(e) = r.eligible else {
+                    return Error(string.from("a published series is missing from the board"))
+                }
+                list.push(mut got, (Some(clone(e.value)), clone(e.verdict)))
+            }
+        }
+    }
+    list.sort(
+        mut got,
+        fn(a: (Option[String], String), b: (Option[String], String)) -> Order {
+            order.compare(a.1, b.1)
+        },
+    )
+    Ok(got)
 }
 
 fn read_records_for(row: String, run: commands.StoreRun) -> Result[List[List[String]], String] {

@@ -1,0 +1,441 @@
+// Comparable series: the one identity and judgement the CLI comparison, the nightly
+// scorecard and the board share. Cells join one series only when row, metric, method, host,
+// engine and arm all match (ledger.history.series_key). A point is every accepted sample of
+// a series at one commit, judged on its median, so one outlier among three samples cannot
+// move it. A series is gated by its admitted A/A bound when qualification admitted its
+// method, by the default 0.5% bound when it was never qualified, and not at all when
+// qualification found it too noisy: such a series is comparable but never gates.
+
+/// The bound of a series never qualified under its method, in ppm: the `200 * head > 201 *
+/// base` gate.
+pub const DEFAULT_BOUND_PPM: u64 = 5000
+
+pub type Point: key {
+    series: String,
+    row: String,
+    metric: String,
+    method: String,
+    host_id: String,
+    unit: String,
+    commit: String,
+    /// Every accepted sample's value, in ledger order.
+    values: List[String],
+    /// The best-ranked sample.
+    newest: ledger.history.Cell
+}
+
+/// Groups cells into one point per series and commit.
+pub fn points(cells: List[ledger.history.Cell]) -> Map[String, Point] {
+    let mut out: Map[String, Point] = map.new()
+    for c in cells {
+        let k = ledger.history.series_key(c)
+        let p = match map.get(out, k) {
+            Some(found) => {
+                let mut p = clone(found)
+                list.push(mut p.values, clone(c.value))
+                if ledger.history.above(
+                    c.generation,
+                    c.order,
+                    p.newest.generation,
+                    p.newest.order,
+                ) {
+                    p.newest = clone(c)
+                }
+                p
+            },
+            None => Point(
+                series: clone(k),
+                row: clone(c.row),
+                metric: clone(c.metric),
+                method: clone(c.contract),
+                host_id: clone(c.host_id),
+                unit: clone(c.unit),
+                commit: clone(c.commit),
+                values: [clone(c.value)],
+                newest: clone(c),
+            ),
+        }
+        map.insert(mut out, take k, take p)
+    }
+    out
+}
+
+/// Every series' point at one commit, over all its accepted samples.
+pub fn at(s: ledger.fold.State, commit: String) -> Map[String, Point] {
+    let mut cells: List[ledger.history.Cell] = list.new()
+    for c in ledger.history.accepted(s) {
+        if c.commit == commit {
+            list.push(mut cells, clone(c))
+        }
+    }
+    points(cells)
+}
+
+/// The board's point per series: every current-epoch sample at the commit of the series'
+/// best-ranked displayed value.
+pub fn shown(s: ledger.fold.State) -> List[Point] {
+    let current = ledger.history.current_cells(s)
+    let mut out: List[Point] = list.new()
+    for best in ledger.history.display_cells(s) {
+        let k = ledger.history.series_key(best)
+        let mut same: List[ledger.history.Cell] = list.new()
+        for c in current {
+            if c.commit == best.commit && ledger.history.series_key(c) == k {
+                list.push(mut same, clone(c))
+            }
+        }
+        for (_, p) in points(same) {
+            let mut p = clone(p)
+            p.newest = clone(best)
+            list.push(mut out, take p)
+        }
+    }
+    out
+}
+
+/// An exact non-negative decimal as (digits, places), e.g. "12.50" is (1250, 2).
+fn decimal(v: String) -> Option[(u64, u64)] {
+    let mut n = 0u64
+    let mut places = 0u64
+    let mut point = false
+    let mut digits = 0u64
+    for b in string.as_bytes(v) {
+        if b == 46u8 && !point {
+            point = true
+            continue
+        }
+        if b < 48u8 || b > 57u8 {
+            return None
+        }
+        let Some(m) = int.checked_mul(n, 10u64) else {
+            return None
+        }
+        let Some(x) = int.checked_add(m, int.widen(b - 48u8)) else {
+            return None
+        }
+        n = x
+        digits += 1u64
+        if point {
+            places += 1u64
+        }
+    }
+    if digits == 0u64 {
+        return None
+    }
+    Some((n, places))
+}
+
+fn scaled(n: u64, by: u64) -> Option[u64] {
+    let mut x = n
+    for _ in 0u64 .. by {
+        x = int.checked_mul(x, 10u64)?
+    }
+    Some(x)
+}
+
+/// Both values at one scale, or None when either is not an exact decimal in range.
+fn aligned(a: String, b: String) -> Option[(u64, u64)] {
+    let (x, px) = decimal(a)?
+    let (y, py) = decimal(b)?
+    let p = order.max(px, py)
+    Some((scaled(x, p - px)?, scaled(y, p - py)?))
+}
+
+/// The lower median of exact decimals, as written; None when any value is not one.
+pub fn median(values: List[String]) -> Option[String] {
+    if list.is_empty(values) {
+        return None
+    }
+    let mut places = 0u64
+    for v in values {
+        let (_, p) = decimal(v)?
+        places = order.max(places, p)
+    }
+    let mut keyed: List[(u64, String)] = list.new()
+    for v in values {
+        let (n, p) = decimal(v)?
+        list.push(mut keyed, (scaled(n, places - p)?, clone(v)))
+    }
+    list.sort(
+        mut keyed,
+        fn(a: (u64, String), b: (u64, String)) -> Order {
+            order.compare(a.0, b.0)
+        },
+    )
+    Some(clone(keyed[(list.len(keyed) - 1u64) / 2u64].1))
+}
+
+/// How a head point stands against the base point of its series. A point with no partner in
+/// the same series, or one that cannot be compared, is unscored with the reason; a compared
+/// series whose qualification found it too noisy is ungated. Neither is dropped.
+pub type Standing: key = Held | Improved | Regressed | Ungated(String) | Unscored(String)
+
+pub type Delta: key {
+    series: String,
+    /// The series' row and metric, `row/metric`.
+    name: String,
+    base: Option[String],
+    head: Option[String],
+    /// Samples behind each side's median.
+    support: (u64, u64),
+    unit: String,
+    standing: Standing
+}
+
+fn declared(
+    rows: List[model.catalog.Row],
+    row: String,
+    metric: String,
+) -> Option[model.wire.MetricDecl] {
+    for r in rows {
+        if r.id == row {
+            return model.wire.find_decl(r.metrics, metric)
+        }
+    }
+    None
+}
+
+/// The series' gate in ppm: its admitted bound under the same method, the default when
+/// it was never qualified under it, or why an unqualified admission leaves it ungated.
+pub fn gate(admissions: Map[String, ledger.fold.Admitted], p: Point) -> Result[u64, String] {
+    match map.get(admissions, qualify.series(p.row, p.metric)) {
+        Some(a) => if a.method == p.method {
+            match a.bound_ppm {
+                Some(b) => Ok(b),
+                None => Error("unqualified: A/A spread \(a.spread_ppm) ppm"),
+            }
+        } else {
+            Ok(DEFAULT_BOUND_PPM)
+        },
+        None => Ok(DEFAULT_BOUND_PPM),
+    }
+}
+
+/// Head against base by the metric's direction and the series' bound: a cost that grows past
+/// `head > base * (1 + bound)` regresses; a rate regresses when it falls past the mirror.
+pub fn judge(
+    rows: List[model.catalog.Row],
+    admissions: Map[String, ledger.fold.Admitted],
+    b: Point,
+    h: Point,
+) -> Standing {
+    let Some(d) = declared(rows, h.row, h.metric) else {
+        return Unscored("\(h.row) declares no metric \(h.metric)")
+    }
+    if b.unit != h.unit {
+        return Unscored("unit \(b.unit) became \(h.unit)")
+    }
+    let (Some(bm), Some(hm)) = (median(b.values), median(h.values)) else {
+        return Unscored(string.from("a value is not an exact decimal in range"))
+    }
+    let Some((x, y)) = aligned(bm, hm) else {
+        return Unscored(string.from("a value is not an exact decimal in range"))
+    }
+    let bound = match gate(admissions, h) {
+        Ok(ppm) => ppm,
+        Error(why) => return Ungated(why),
+    }
+    let wide = int.saturating_add(model.policy.PPM, bound)
+    let up = int.mul_wide(model.policy.PPM, y) > int.mul_wide(wide, x)
+    let down = int.mul_wide(wide, y) < int.mul_wide(model.policy.PPM, x)
+    let (worse, better) = match d.direction {
+        Cost => (up, down),
+        Rate => (down, up),
+    }
+    if worse {
+        Regressed
+    } else if better {
+        Improved
+    } else {
+        Held
+    }
+}
+
+fn shown_median(p: Point) -> String {
+    match median(p.values) {
+        Some(m) => m,
+        None => clone(p.newest.value),
+    }
+}
+
+/// Every series of either commit: matched series are judged, the rest are unscored.
+pub fn diff(
+    rows: List[model.catalog.Row],
+    admissions: Map[String, ledger.fold.Admitted],
+    base: Map[String, Point],
+    head: Map[String, Point],
+) -> List[Delta] {
+    let mut out: List[Delta] = list.new()
+    for (k, h) in head {
+        let (b, n, standing) = match map.get(base, k) {
+            Some(b) => (Some(shown_median(b)), list.len(b.values), judge(rows, admissions, b, h)),
+            None => (None, 0u64, Unscored(string.from("no base cell in this series"))),
+        }
+        list.push(
+            mut out,
+            Delta(
+                series: clone(k),
+                name: "\(h.row)/\(h.metric)",
+                base: b,
+                head: Some(shown_median(h)),
+                support: (n, list.len(h.values)),
+                unit: clone(h.unit),
+                standing: standing,
+            ),
+        )
+    }
+    for (k, b) in base {
+        if !map.contains(head, k) {
+            list.push(
+                mut out,
+                Delta(
+                    series: clone(k),
+                    name: "\(b.row)/\(b.metric)",
+                    base: Some(shown_median(b)),
+                    head: None,
+                    support: (list.len(b.values), 0u64),
+                    unit: clone(b.unit),
+                    standing: Unscored(string.from("no head cell in this series")),
+                ),
+            )
+        }
+    }
+    list.sort(
+        mut out,
+        fn(a: Delta, b: Delta) -> Order {
+            order.compare(a.series, b.series)
+        },
+    )
+    out
+}
+
+/// What a measurement established over a declared set of rows, counted per declared
+/// `row/metric` independently: executed (its row was attempted), valid (an accepted sample
+/// exists), comparable (a valid series has a base point in the same series) and gated
+/// (a comparable series was judged against its bound). Missing names the declared metrics
+/// with no valid sample; regressed names the gated ones that regressed.
+pub type Counts: key {
+    declared: u64,
+    executed: u64,
+    valid: u64,
+    comparable: u64,
+    gated: u64,
+    missing: List[String],
+    regressed: List[String]
+}
+
+pub fn counts_text(c: Counts) -> String {
+    "declared \(c.declared), executed \(c.executed), valid \(c.valid), comparable \(c.comparable), gated \(c.gated)"
+}
+
+/// Counts over `declared` rows: `executed` names the rows that were attempted. Points of
+/// rows outside the declared set never count.
+pub fn count(
+    rows: List[model.catalog.Row],
+    admissions: Map[String, ledger.fold.Admitted],
+    declared_rows: List[String],
+    executed_rows: List[String],
+    base: Map[String, Point],
+    head: Map[String, Point],
+) -> (Counts, List[Delta]) {
+    let mut b: Map[String, Point] = map.new()
+    for (k, p) in base {
+        if list.contains(declared_rows, p.row) {
+            map.insert(mut b, clone(k), clone(p))
+        }
+    }
+    let mut h: Map[String, Point] = map.new()
+    for (k, p) in head {
+        if list.contains(declared_rows, p.row) {
+            map.insert(mut h, clone(k), clone(p))
+        }
+    }
+    let ds = diff(rows, admissions, b, h)
+    let mut c = Counts(
+        declared: 0u64,
+        executed: 0u64,
+        valid: 0u64,
+        comparable: 0u64,
+        gated: 0u64,
+        missing: list.new(),
+        regressed: list.new(),
+    )
+    for r in rows {
+        if !list.contains(declared_rows, r.id) {
+            continue
+        }
+        for m in r.metrics {
+            let name = "\(r.id)/\(m.name)"
+            c.declared += 1u64
+            if list.contains(executed_rows, r.id) {
+                c.executed += 1u64
+            }
+            let mut valid = false
+            let mut comparable = false
+            let mut gated = false
+            let mut regressed = false
+            for dl in ds {
+                if dl.name != name || dl.head == None {
+                    continue
+                }
+                valid = true
+                match dl.standing {
+                    Unscored(_) => (),
+                    Ungated(_) => {
+                        comparable = true
+                    },
+                    Regressed => {
+                        comparable = true
+                        gated = true
+                        regressed = true
+                    },
+                    _ => {
+                        comparable = true
+                        gated = true
+                    },
+                }
+            }
+            if valid {
+                c.valid += 1u64
+            } else {
+                list.push(mut c.missing, clone(name))
+            }
+            if comparable {
+                c.comparable += 1u64
+            }
+            if gated {
+                c.gated += 1u64
+            }
+            if regressed {
+                list.push(mut c.regressed, take name)
+            }
+        }
+    }
+    (c, ds)
+}
+
+/// The declared rows with an attempt at `commit` on their own route, shard and host class.
+pub fn executed(
+    s: ledger.fold.State,
+    rows: List[model.catalog.Row],
+    declared_rows: List[String],
+    commit: String,
+) -> List[String] {
+    let mut out: List[String] = list.new()
+    for r in rows {
+        if !list.contains(declared_rows, r.id) {
+            continue
+        }
+        for (_, a) in s.attempts {
+            if a.commit == commit
+                && a.purpose == ledger.fold.ORDINARY
+                && a.suite == r.route
+                && a.shard == r.shard
+                && a.host_class == r.host_class {
+                list.push(mut out, clone(r.id))
+                break
+            }
+        }
+    }
+    out
+}
