@@ -7,7 +7,7 @@ there. Keep the archive and shared storage roots outside this grant.
 
 Both entries take the following positional arguments.
 
-```
+```text
 LISTEN_IP TLS_NAME SIGNER_HEX WORK_BYTES CACHE_CHILD RAM_BYTES DISK_BYTES
 ```
 

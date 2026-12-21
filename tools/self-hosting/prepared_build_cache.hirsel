@@ -581,13 +581,12 @@ pub fn cache_open(
         return Error("cache path must be a clean relative path inside Dir=.: \(cache_rel_raw)")
     }
     let count = list.len(parts)
-    let cache_rel = join_parts(parts, count)
     let parent_rel = join_parts(parts, count - 1)
     let leaf = clone(parts[count - 1])
-    let lock_rel = if string.is_empty(parent_rel) {
-        "\(leaf).lock"
+    let sibling = if string.is_empty(parent_rel) {
+        clone(leaf)
     } else {
-        "\(parent_rel)/\(leaf).lock"
+        "\(parent_rel)/\(leaf)"
     }
     let key_rel = match key_rel_opt {
         Some(custom) => {
@@ -596,130 +595,141 @@ pub fn cache_open(
             }
             join_parts(kparts, list.len(kparts))
         },
-        None => if string.is_empty(parent_rel) {
-            "\(leaf).key"
-        } else {
-            "\(parent_rel)/\(leaf).key"
-        },
+        None => "\(sibling).key",
+    }
+    let mut cache = BuildCache(
+        workspace: d,
+        cache_rel: join_parts(parts, count),
+        lock_rel: "\(sibling).lock",
+        key_rel: take key_rel,
+        master: [],
+        capacity: 0,
+        display: "",
+    )
+    if open_ready(mut cache) {
+        return Ok(take cache)
     }
     if create && !string.is_empty(parent_rel) {
-        let _ = ensure_dir_all(d, clone(parent_rel))?
+        let _ = ensure_dir_all(d, parent_rel)?
     }
-    let lock_file = acquire_lock(d, clone(lock_rel), create)?
-    let master = match load_or_create_key(d, launcher, clone(key_rel), create) {
-        Ok(take key) => take key,
-        Error(take why) => {
-            release_lock(take lock_file)
-            return Error(take why)
-        },
+    let lock_file = acquire_lock(d, clone(cache.lock_rel), create)?
+    let setup = setup_locked(mut cache, launcher, create)
+    release_lock(take lock_file)
+    // Old packs are unreachable once renamed, so delete them without the lock.
+    if let Some((cache_dir, name)) = setup? {
+        let _ = std.dir.remove_all(cache_dir, name)
     }
+    Ok(take cache)
+}
 
+// A formatted cache with its key and pack directories opens without the lock.
+fn open_ready(mut cache: BuildCache) -> bool waits {
+    let d = cache.workspace
+    let Ok(Stat(kind: File, size: 32, ..)) = host.stat(d, clone(cache.key_rel)) else {
+        return false
+    }
+    let Ok(take master) = read_regular_bounded(d, clone(cache.key_rel), 32) else {
+        return false
+    }
+    let format = "\(cache.cache_rel)/FORMAT"
+    let Ok(fmt) = read_regular_bounded(d, format, root_state.FORMAT_BOUND) else {
+        return false
+    }
+    let root_state.Current(capacity) = root_state.parse_format(fmt) else {
+        return false
+    }
+    for sub in [CONTENT_PACKS, HISTORY_PACKS, "tmp"] {
+        let Ok(Stat(kind: Directory, ..)) = host.stat(d, "\(cache.cache_rel)/\(sub)") else {
+            return false
+        }
+    }
+    if list.len(master) != 32 {
+        return false
+    }
+    cache.master = take master
+    cache.capacity = capacity
+    true
+}
+
+const CONTENT_PACKS: String = "packs/g1"
+
+const HISTORY_PACKS: String = "packs/history"
+
+// The direct history index and its objects, rewritten only under the cache lock.
+pub fn history_rel(cache: BuildCache) -> String {
+    "\(cache.cache_rel)/\(HISTORY_PACKS)"
+}
+
+// Creates the sharded content and history directories. The first open that
+// creates them renames the flat generation aside for deletion.
+fn retire_flat_packs(cache_dir: Dir, packs_dir: Dir) -> Result[Option[String], String] waits {
+    let fresh = match host.stat(packs_dir, "g1") {
+        Ok(Stat(kind: Directory, ..)) => false,
+        Error(NotFound) => true,
+        _ => return Error("expected cache subdirectory `g1`"),
+    }
+    let mut retired: Option[String] = None
+    if fresh {
+        if let Ok(Stat(kind: Directory, ..)) = host.stat(packs_dir, "g0") {
+            let name = "tmp/retired-g0"
+            match std.dir.remove_all(cache_dir, name) {
+                Ok(()) | Error(NotFound) => {},
+                Error(_) => return Error("cannot clear \(name)"),
+            }
+            host.rename_dir(cache_dir, "packs/g0", name) ?=> |_| "cannot retire cache packs/g0"
+            retired = Some(name)
+        }
+    }
+    let _ = ensure_subdir(packs_dir, "history", true)?
+    let _ = ensure_subdir(packs_dir, "g1", true)?
+    Ok(take retired)
+}
+
+fn setup_locked(
+    mut cache: BuildCache,
+    launcher: prepared_run.Launcher,
+    create: bool,
+) -> Result[Option[(Dir, String)], String] waits {
+    let d = cache.workspace
+    let cache_rel = clone(cache.cache_rel)
+    cache.master = load_or_create_key(d, launcher, clone(cache.key_rel), create)?
     let cache_dir = match host.stat(d, clone(cache_rel)) {
-        Ok(Stat(kind: Directory, ..)) => match host.open_dir(d, clone(cache_rel)) {
-            Ok(sub) => sub,
-            Error(_) => {
-                release_lock(take lock_file)
-                return Error("cannot open cache root: \(cache_rel)")
-            },
-        },
-        Ok(_) => {
-            release_lock(take lock_file)
-            return Error("cache root is not a directory: \(cache_rel)")
-        },
-        Error(NotFound) => {
-            if !create {
-                release_lock(take lock_file)
-                return Error("missing cache root: \(cache_rel)")
-            }
-            match ensure_dir_all(d, clone(cache_rel)) {
-                Ok(sub) => sub,
-                Error(msg) => {
-                    release_lock(take lock_file)
-                    return Error(take msg)
-                },
-            }
-        },
-        Error(_) => {
-            release_lock(take lock_file)
-            return Error("cannot stat cache root: \(cache_rel)")
-        },
+        Ok(
+            Stat(kind: Directory, ..),
+        ) => host.open_dir(d, clone(cache_rel)) ?=> |_| "cannot open cache root: \(cache_rel)",
+        Ok(_) => return Error("cache root is not a directory: \(cache_rel)"),
+        Error(NotFound) if create => ensure_dir_all(d, clone(cache_rel))?,
+        Error(NotFound) => return Error("missing cache root: \(cache_rel)"),
+        Error(_) => return Error("cannot stat cache root: \(cache_rel)"),
     }
-
     let capacity = match host.stat(cache_dir, "FORMAT") {
         Ok(Stat(kind: File, ..)) => {
-            let fmt_raw = match read_regular_bounded(cache_dir, "FORMAT", root_state.FORMAT_BOUND) {
-                Ok(take data) => take data,
-                Error(msg) => {
-                    release_lock(take lock_file)
-                    return Error(take msg)
-                },
+            let raw = read_regular_bounded(cache_dir, "FORMAT", root_state.FORMAT_BOUND)?
+            let root_state.Current(cap) = root_state.parse_format(raw) else {
+                return Error("unsupported or malformed cache FORMAT (expected format 3)")
             }
-            match root_state.parse_format(fmt_raw) {
-                root_state.Current(cap) => cap,
-                _ => {
-                    release_lock(take lock_file)
-                    return Error("unsupported or malformed cache FORMAT (expected format 3)")
-                },
-            }
+            cap
         },
-        Ok(_) => {
-            release_lock(take lock_file)
-            return Error("cache FORMAT is not a regular file")
-        },
-        Error(NotFound) => {
-            if !create {
-                release_lock(take lock_file)
-                return Error("missing cache FORMAT in \(cache_rel)")
-            }
-            match dir_is_empty(cache_dir) {
-                Ok(true) => {},
-                Ok(false) => {
-                    release_lock(take lock_file)
-                    return Error("refusing to claim non-empty unformatted directory: \(cache_rel)")
-                },
-                Error(msg) => {
-                    release_lock(take lock_file)
-                    return Error(take msg)
-                },
+        Ok(_) => return Error("cache FORMAT is not a regular file"),
+        Error(NotFound) if create => {
+            if !dir_is_empty(cache_dir)? {
+                return Error("refusing to claim non-empty unformatted directory: \(cache_rel)")
             }
             let fmt = root_state.format_bytes(root_state.DEFAULT_CAPACITY)
-            if let Error(_) = std.file.replace(cache_dir, "FORMAT", fmt) {
-                release_lock(take lock_file)
-                return Error("cannot write cache FORMAT in \(cache_rel)")
-            }
+            std.file.replace(cache_dir, "FORMAT", fmt)
+                ?=> |_| "cannot write cache FORMAT in \(cache_rel)"
             root_state.DEFAULT_CAPACITY
         },
-        Error(_) => {
-            release_lock(take lock_file)
-            return Error("cannot stat cache FORMAT")
-        },
+        Error(NotFound) => return Error("missing cache FORMAT in \(cache_rel)"),
+        Error(_) => return Error("cannot stat cache FORMAT"),
     }
-
-    if let Error(msg) = ensure_subdir(cache_dir, "tmp", create) {
-        release_lock(take lock_file)
-        return Error(take msg)
+    cache.capacity = capacity
+    let _ = ensure_subdir(cache_dir, "tmp", create)?
+    let packs_dir = ensure_subdir(cache_dir, "packs", create)?
+    let Some(name) = retire_flat_packs(cache_dir, packs_dir)? else {
+        return Ok(None)
     }
-    let packs_dir = match ensure_subdir(cache_dir, "packs", create) {
-        Ok(sub) => sub,
-        Error(msg) => {
-            release_lock(take lock_file)
-            return Error(take msg)
-        },
-    }
-    if let Error(msg) = ensure_subdir(packs_dir, "g0", create) {
-        release_lock(take lock_file)
-        return Error(take msg)
-    }
-    release_lock(take lock_file)
-    Ok(BuildCache(
-        workspace: d,
-        cache_rel: take cache_rel,
-        lock_rel: take lock_rel,
-        key_rel: take key_rel,
-        master: take master,
-        capacity: capacity,
-        display: "",
-    ))
+    Ok(Some((cache_dir, take name)))
 }
 
 pub fn cache_open_default(
@@ -753,10 +763,33 @@ fn user_cache_open(
     Ok(take cache)
 }
 
-fn pack_filename(key: Bytes) -> String {
+// Content packs shard 256 ways by the first byte of their key.
+fn pack_rel(cache: BuildCache, key: Bytes) -> (String, String) {
     let hex = hex_encode(key)
-    let prefix = clone(string.slice(hex, 0, 32))
-    "\(prefix).hpack"
+    let shard = "\(cache.cache_rel)/\(CONTENT_PACKS)/\(string.slice(hex, 0, 2))"
+    (take shard, "\(string.slice(hex, 0, 32)).hpack")
+}
+
+// Packs are content-addressed and authenticated on read, so a crash may lose
+// one but never exposes a torn pack: write a temporary file and rename it.
+pub fn publish_unsynced(dir: Dir, name: String, data: Bytes) -> Result[(), String] waits {
+    let mut tmp = string.with_capacity(13 + host.TEMP_NAME_SPARE_BYTES)
+    string.push(mut tmp, ".hirsel-tmp-0")
+    let mut f = std.file.create_temp(dir, mut tmp) ?=> |_| "cannot create a cache temporary"
+    let written = match host.write(mut f, data) {
+        Ok(_) => host.close(take f),
+        Error(e) => {
+            let _ = host.close(take f)
+            Error(e.error)
+        },
+    }
+    if let Ok(()) = written {
+        if let Ok(()) = host.rename(dir, clone(tmp), clone(name)) {
+            return Ok(())
+        }
+    }
+    let _ = host.remove(dir, tmp)
+    Error("cannot publish cache pack \(name)")
 }
 
 pub fn cache_lookup(
@@ -821,49 +854,27 @@ fn lookup_pack(
     if list.len(scope) != 32 || list.len(key) != 32 {
         return Error("scope and key must be 32 bytes")
     }
-    let name = pack_filename(key)
-    let pack_rel = "\(cache.cache_rel)/packs/g0/\(name)"
-    let lock_file = acquire_lock(cache.workspace, clone(cache.lock_rel), false)?
-    let found = match host.stat(cache.workspace, clone(pack_rel)) {
-        Error(NotFound) => {
-            release_lock(take lock_file)
-            return Ok(None)
+    let (shard, name) = pack_rel(cache, key)
+    let path = "\(shard)/\(name)"
+    let max = cache_auth.MAX_PACK_BYTES
+    let found = match read_regular_bounded(cache.workspace, clone(path), max) {
+        Ok(take r) => match cache_auth.open_sealed_record(cache.master, scope, key, take r, max) {
+            Ok(take body) => Some((take body, "\(cache.display)\(path)")),
+            Error(_) if repair => None,
+            Error(msg) => return Error(take msg),
         },
-        Ok(Stat(kind: File, ..)) => {
-            let raw = match read_regular_bounded(
-                cache.workspace,
-                clone(pack_rel),
-                cache_auth.MAX_PACK_BYTES,
-            ) {
-                Ok(take data) => take data,
-                Error(msg) => {
-                    release_lock(take lock_file)
-                    return Error(take msg)
-                },
-            }
-            cache_auth.open_sealed_record(
-                cache.master,
-                scope,
-                key,
-                take raw,
-                cache_auth.MAX_PACK_BYTES,
-            )
-        },
-        Ok(_) => {
-            release_lock(take lock_file)
-            return Error("cache pack is not a regular file: \(pack_rel)")
-        },
-        Error(_) => {
-            release_lock(take lock_file)
-            return Error("cannot stat cache pack: \(pack_rel)")
+        Error(msg) => match host.stat(cache.workspace, clone(path)) {
+            Error(NotFound) => None,
+            _ => return Error(take msg),
         },
     }
-    release_lock(take lock_file)
-    match take found {
-        Ok(take body) => Ok(Some((take body, "\(cache.display)\(pack_rel)"))),
-        Error(_) if repair => Ok(None),
-        Error(msg) => Error(take msg),
+    let mark = if option.is_none(found) {
+        b"m"
+    } else {
+        b"h"
     }
+    prepared_run.tally(cache.workspace, clone(cache.cache_rel), mark)
+    Ok(take found)
 }
 
 pub fn cache_store(
@@ -876,23 +887,11 @@ pub fn cache_store(
         return Error("scope and key must be 32 bytes")
     }
     let sealed = cache_auth.seal_record(cache.master, scope, key, body, cache_auth.MAX_PACK_BYTES)?
-    let name = pack_filename(key)
-    let gen_rel = "\(cache.cache_rel)/packs/g0"
-    let pack_rel = "\(gen_rel)/\(name)"
-    let lock_file = acquire_lock(cache.workspace, clone(cache.lock_rel), true)?
-    let gen_dir = match host.open_dir(cache.workspace, clone(gen_rel)) {
-        Ok(sub) => sub,
-        Error(_) => {
-            release_lock(take lock_file)
-            return Error("cannot open cache pack dir: \(gen_rel)")
-        },
-    }
-    let written = std.file.replace(gen_dir, clone(name), sealed)
-    release_lock(take lock_file)
-    match written {
-        Ok(()) => Ok("\(cache.display)\(pack_rel)"),
-        Error(_) => Error("cannot store cache pack: \(cache.display)\(pack_rel)"),
-    }
+    let (shard, name) = pack_rel(cache, key)
+    let path = "\(cache.display)\(shard)/\(name)"
+    let dir = ensure_dir_all(cache.workspace, shard) ?=> |_| "cannot store cache pack: \(path)"
+    publish_unsynced(dir, name, sealed) ?=> |_| "cannot store cache pack: \(path)"
+    Ok(take path)
 }
 
 fn valid_launcher_image(triple: String, data: Bytes) -> bool {
