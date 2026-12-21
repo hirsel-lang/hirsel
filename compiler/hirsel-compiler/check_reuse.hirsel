@@ -1,6 +1,7 @@
 const HISTORY_LIMIT: u64 = 8
 
 pub type Session {
+    recording: Recording,
     entries: List[CachedBody],
     index: Map[String, u64],
     revision: u64,
@@ -11,6 +12,7 @@ pub type Session {
 
 pub fn session() -> Session {
     Session(
+        recording: no_recording(),
         entries: ir.empty_list(),
         index: map.new(),
         revision: 0,
@@ -1575,9 +1577,35 @@ fn round_with_session(
     let mut body_diags: List[BodyDiagnosis] = ir.empty_list()
     let mut live_names: List[String] = ir.empty_list()
     let mut captures: List[PendingCapture] = ir.empty_list()
-    let mut checked_count = 0u64; let mut reused_count = 0u64; let mut par_done = false; let mut par_moves_done = false
+    let mut checked_count = 0u64;
+    let mut reused_count = 0u64;
+    let mut par_done = false;
+    let mut par_moves_done = false
     if one_shot && stable {
-        if let Some(md) = check_bodies_parallel(m, mut c, entry, complete, inspect, mut settled, mut local_base, mut skip_moves, mut checked_count)? { par_done = true; par_moves_done = md }
+        if let Some(
+            md,
+        ) = check_bodies_recorded(
+            mut s.recording,
+            m,
+            mut c,
+            entry,
+            complete,
+            inspect,
+            mut settled,
+            mut local_base,
+            mut skip_moves,
+            mut checked_count,
+        )? {
+            par_done = true;
+            par_moves_done = md
+        }
+    }
+    let serial = one_shot && stable && !par_done
+    let mut saved = strand()
+    let input = if serial {
+        checkpoint_round(c, complete, settled, 1, mut s.recording)
+    } else {
+        RoundInput(limit: 0, key: [0; 8], strands: [])
     }
     for i in 0u64 .. (if par_done { 0u64 } else { list.len(m.functions) }) {
         let f = m.functions[i]
@@ -1591,10 +1619,27 @@ fn round_with_session(
         if inspect && option.is_some(ir.map_get(c.inspection.unresolved, i)) { ir.push(mut skip_moves, true); continue }
         if one_shot {
             c.unit = f.unit
-            let good = inspect_body(m, mut c, i, entry)?
+            let (
+                good,
+                reused,
+            ) = inspect_saved(
+                m,
+                mut c,
+                i,
+                entry,
+                complete,
+                input,
+                s.recording.changed,
+                0,
+                mut saved,
+            )?
             settled[i] = !c.generic.pending
             ir.push(mut skip_moves, !good)
-            checked_count += 1
+            if reused {
+                reused_count += 1
+            } else {
+                checked_count += 1
+            }
             continue
         }
         let mut key = compute_body_key(m, c, mut rev_idx, i, entry, mut work)
@@ -1697,7 +1742,12 @@ fn round_with_session(
             ),
         )
     }
+    if serial && s.recording.enabled {
+        let Strand(saved: take data, ..) = take saved
+        end_checkpoint_round(mut s.recording, input.key, [take data])
+    }
     if complete && !requested(c) {
+        replay_moves(mut s.recording, mut skip_moves)
         if !par_moves_done && !check_moves_parallel(m, mut c, local_base, skip_moves, inspect)? {
         for i in 0u64 .. list.len(m.functions) {
             if (m.functions[i].generics.len == 0 || m.functions[i].codec_value)
@@ -1775,38 +1825,11 @@ pub fn check_session_entry_counted(
     }
 }
 
-fn run_refusals(
-    mut s: Session, mut m: source.syntax.Module, selected: Option[MemberEntry],
-    purpose: CheckPurpose, all: bool, mut rechecked: u64,
-) -> Result[(Checked, RevisionDiagnosis), List[Refusal]] {
-    match session_product_counted(mut s, mut m, selected, purpose, mut rechecked) {
-        Ok((Accepted(take checked), take diag)) => Ok((take checked, take diag)),
-        Ok((Rejected(refusals: take rows, ..), _)) => {
-            let mut found: List[Refusal] = ir.empty_list()
-            for (_, r) in rows {
-                ir.push(mut found, ir.dup(r))
-                if !all { break }
-            }
-            Error(take found)
-        },
-        Error(take r) => Error([take r]),
-    }
-}
-
 /// A diagnostic check (`all`) reports every independent refusal; otherwise the first.
 pub fn check_session_refusals_counted(
     mut s: Session, mut m: source.syntax.Module, selected: Option[MemberEntry], all: bool, mut rechecked: u64,
 ) -> Result[(Checked, RevisionDiagnosis), List[Refusal]] {
     run_refusals(mut s, mut m, selected, if all { InspectAll } else { FailFast }, all, mut rechecked)
-}
-
-/// One-shot diagnostic (`all`) or fail-fast check without populating a resident session.
-pub fn check_refusals_counted(
-    mut m: source.syntax.Module, selected: Option[MemberEntry], all: bool, mut rechecked: u64,
-) -> Result[Checked, List[Refusal]] {
-    let mut s = session()
-    let (take checked, _) = run_refusals(mut s, mut m, selected, if all { RefusalCase } else { OneShotFailFast }, all, mut rechecked)?
-    Ok(take checked)
 }
 
 pkg fn session_product(
@@ -1967,29 +1990,4 @@ fn anchor_param_index(m: source.syntax.Module, f: source.syntax.Function, anchor
         }
     }
     NONE - 1
-}
-
-fn inspect_body(m: source.syntax.Module, mut c: Ctx, i: u64, entry: Option[u32]) -> Result[bool, Refusal] {
-    let inspect = c.inspection.enabled
-    let before = list.len(c.inspection.refusals)
-    if inspect { c.inspection.active = Some(i) }
-    if let Error(take r) = check_function_body(m, mut c, i, entry) {
-        // A missing instance can leave a provisional Never in this body.
-        // Retry it after materialization, collecting independent requests now.
-        if c.generic.pending {
-            c.inspection.active = None
-            c.inspection.dependent = false
-            abandon_body(mut c)
-            return Ok(false)
-        }
-        if !inspect { return Error(take r) }
-        if !c.inspection.dependent { ir.push(mut c.inspection.refusals, (FunctionItem(i), take r)) }
-    }
-    c.inspection.active = None
-    if c.inspection.dependent || before != list.len(c.inspection.refusals) {
-        c.inspection.dependent = false
-        abandon_body(mut c)
-        return Ok(false)
-    }
-    Ok(true)
 }

@@ -793,7 +793,48 @@ fn input_refusal(root: String, why: String) -> PackageOutcome {
 // Bind a single last successful revision to this workspace and toolchain.
 // The source root deliberately changes on an edit. Per-body proofs, not
 // this locator, decide which checker rows and native members can be used.
-type Revision = (List[check.CachedBody], native.Members)
+type Revision = (List[check.CachedBody], native.Members, String)
+
+// Keep the larger checker record off the exact-hit path. Its single slot
+// must match the source root in the authenticated member revision.
+fn checker_slot(identity: Bytes) -> (Bytes, Bytes) {
+    let scope = standalone.sha256_bytes(b"hirsel.build.checker.v1")
+    let mut key = clone(scope)
+    list.append(mut key, identity)
+    (take scope, standalone.sha256_bytes(key))
+}
+
+fn read_checker(
+    store: self_host.BuildCache,
+    identity: Bytes,
+    root: String,
+) -> check.Checkpoint waits {
+    let (scope, key) = checker_slot(identity)
+    if let Ok(Some((take data, _))) = self_host.cache_lookup(store, scope, key) {
+        let codec: std.codec.Codec[(String, check.Checkpoint)] = std.codec.of()
+        if let Ok((saved, take rows)) = std.codec.decode(codec, data) {
+            if saved == root {
+                return take rows
+            }
+        }
+    }
+    check.no_checkpoint()
+}
+
+fn write_checker(
+    store: self_host.BuildCache,
+    identity: Bytes,
+    root: String,
+    take rows: check.Checkpoint,
+) -> Result[(), String] waits {
+    let (scope, key) = checker_slot(identity)
+    let codec: std.codec.Codec[(String, check.Checkpoint)] = std.codec.of()
+    let mut data: Bytes = []
+    if let Ok(()) = std.codec.encode(codec, mut data, (clone(root), take rows)) {
+        let _ = self_host.cache_store(store, scope, key, data)?
+    }
+    Ok(())
+}
 
 fn member_store(cache: WatchCheckCache) -> Option[View[self_host.BuildCache]] in cache {
     if let Some(db) = view cache.code_store {
@@ -922,6 +963,12 @@ fn compile_input(
     }
     let mut previous: native.Members = map.new()
     let mut rows: List[check.CachedBody] = []
+    let mut checkpoint = check.no_checkpoint()
+    let record = release
+        && instance_limit == None
+        && !tests
+        && list.is_empty(input.foreign)
+        && option.is_some(view revision)
     let mut exact: Option[Bytes] = None
     if let Some((scope, identity)) = view revision {
         if let Some(store) = member_store(cache) {
@@ -973,7 +1020,12 @@ fn compile_input(
                         }
                     }
                     let codec: std.codec.Codec[Revision] = std.codec.of()
-                    if let Ok((take bodies, take members)) = std.codec.decode_at(codec, data, at) {
+                    if let Ok(
+                        (take bodies, take members, saved_root),
+                    ) = std.codec.decode_at(codec, data, at) {
+                        if record && !string.is_empty(saved_root) {
+                            checkpoint = read_checker(store, identity, saved_root)
+                        }
                         rows = take bodies
                         previous = take members
                     }
@@ -1052,9 +1104,6 @@ fn compile_input(
             return input_refusal(root_hex, why)
         }
     }
-    // A replayed checker body can discover generic instances earlier than a
-    // fresh check, moving literals and numeric symbols. Release builds always
-    // discover in source order and reuse only the resulting Direct members.
     let outcome: Result[check.Checked, List[check.Refusal]] = if release && instance_limit != None {
         // Instance admission walks checked body edges. Keep them for this
         // request without resuming a prior checker or retaining its session.
@@ -1069,6 +1118,8 @@ fn compile_input(
             Ok((take checked, _)) => Ok(take checked),
             Error(take refusals) => Error(take refusals),
         }
+    } else if record && list.is_empty(m.faults) {
+        check.check_checkpoint_counted(mut checkpoint, mut m, Some(entry), mut counts.rechecked)
     } else if release || !list.is_empty(m.faults) || !cache.persist && revision == None {
         check.check_refusals_counted(mut m, Some(entry), checking, mut counts.rechecked)
     } else {
@@ -1388,7 +1439,16 @@ fn compile_input(
                     let latest = list.len(cache.sessions) - 1
                     replace(mut cache.sessions[latest].entries, [])
                 }
-                let record = (take bodies, native.checkpoint(code))
+                let keep = record && !list.is_empty(checkpoint.rounds)
+                let record = (
+                    take bodies,
+                    native.checkpoint(code),
+                    if keep {
+                        clone(root_hex)
+                    } else {
+                        ""
+                    },
+                )
                 let mut encoded = std.codec.encode(header, mut data, artifact)
                 if result.is_ok(encoded) {
                     encoded = std.codec.encode(codec, mut data, record)
@@ -1403,10 +1463,22 @@ fn compile_input(
                 }
                 if !release {
                     let latest = list.len(cache.sessions) - 1
-                    let (take saved, _) = take record
+                    let (take saved, _, _) = take record
                     cache.sessions[latest].entries = take saved
                 }
                 if let Some(store) = member_store(cache) {
+                    if keep {
+                        if let Error(
+                            why,
+                        ) = write_checker(
+                            store,
+                            identity,
+                            root_hex,
+                            take checkpoint,
+                        ) && option.is_some(view cache.code_store) {
+                            return Failed(65, "hirsel: --code-store: \(why)")
+                        }
+                    }
                     let saved = match encoded {
                         Ok(()) => self_host.cache_store(store, scope, identity, data),
                         Error(_) => Error("cannot encode native checkpoint"),
