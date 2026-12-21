@@ -4,6 +4,31 @@ fn notify_workers(signal: u64) noalloc {
     wake_workers(signal)
 }
 
+// Bit 0 of a dispatcher ticket says someone may be parked on it. Setting
+// it on the ticket they read makes their wait and this check one race, so
+// a notify with no waiter stays out of the kernel.
+@private_kernel
+fn notify_parked(signal: u64) noalloc {
+    let mut ticket = rt.atomic_load32(signal, Relaxed)
+    let mut prior = rt.atomic_cas32(signal, ticket, ((ticket | 1) + 1) & 0xffffffff, AcqRel)
+    while prior != ticket {
+        ticket = prior
+        prior = rt.atomic_cas32(signal, ticket, ((ticket | 1) + 1) & 0xffffffff, AcqRel)
+    }
+    if (ticket & 1) != 0 {
+        wake_workers(signal)
+    }
+}
+
+@private_kernel
+fn park_dispatcher(signal: u64, ticket: u64, at: u64) noalloc {
+    let marked = ticket | 1
+    let prior = rt.atomic_cas32(signal, ticket, marked, AcqRel)
+    if prior == ticket || prior == marked {
+        park_until(signal, marked, at)
+    }
+}
+
 // Main and dedicated dispatchers wait on +8. Only interchangeable pool
 // workers wait on +12, so one runnable unit can wake exactly one of them.
 @private_kernel
@@ -20,7 +45,7 @@ fn wait_signal(ctx: u64) -> u64 noalloc {
 @private_kernel
 fn notify_dispatchers(ctx: u64) noalloc {
     let signal = wait_signal(ctx)
-    notify_workers(signal)
+    notify_parked(signal)
     if signal != rt.load64(ctx + 344) + 180 {
         let pool = signal - 8
         lock(pool + 40)
@@ -121,7 +146,7 @@ fn suspend_wait(ctx: u64, at: u64, target: u64) noalloc {
             || (target != 0 && rt.atomic_load64(target + 40, Acquire) != 0) {
             turn(ctx)
         } else {
-            park_until(signal, ticket, deadline)
+            park_dispatcher(signal, ticket, deadline)
             if rt.load64(queue(ctx)) != 0 {
                 turn(ctx)
             }
@@ -146,7 +171,7 @@ fn dedicated_main(t: u64) -> u64 noalloc {
         let ticket = rt.atomic_load32(signal, Acquire)
         let at = idle_deadline(q, 0xffffffffffffffff)
         if at != 0 {
-            park_until(signal, ticket, at)
+            park_dispatcher(signal, ticket, at)
         }
         let ran = run_one(q)
     }
@@ -403,7 +428,7 @@ fn notify_from(ctx: u64, returning: u64) noalloc {
     let task = rt.load64(unit + 232)
     let pool = rt.atomic_load64(rt.load64(ctx + 344) + 248, Acquire)
     if pool == 0 || task == 0 || rt.load64(task + 112) != 0 {
-        notify_workers(wait_signal(ctx))
+        notify_parked(wait_signal(ctx))
     } else {
         let mut retry = true
         while retry {
@@ -566,7 +591,7 @@ fn run_unit(w: u64, t: u64) noalloc {
         let root = rt.load64(ctx + 344) == ctx
         finish_unit(t, w)
         if root {
-            notify_workers(a.pool + 8)
+            notify_parked(a.pool + 8)
         }
     }
 }
@@ -603,7 +628,11 @@ fn ready_after_wake(pool: u64) -> bool noalloc {
             && (rt.atomic_load64(pool + 32, Acquire) >> 1) + 1 == count
             && (spins < 16 || host_nanos(1) - start < 8000) {
             bits = rt.atomic_load64(map, Acquire)
-            spins = if spins < 16 { spins + 1 } else { 0 }
+            spins = if spins < 16 {
+                spins + 1
+            } else {
+                0
+            }
         }
     }
     bits != 0
@@ -673,8 +702,10 @@ fn worker_main(w: u64) -> u64 noalloc {
                 }
                 rt.atomic_store64(pool + 56, 0, SeqCst)
                 if t == 0
-                    && (rt.atomic_load64(own_ready, SeqCst) != 0
-                        || rt.atomic_load64(own_injected, SeqCst) != 0) {
+                    && (
+                        rt.atomic_load64(own_ready, SeqCst) != 0
+                            || rt.atomic_load64(own_injected, SeqCst) != 0
+                    ) {
                     t = next_unit(w, a.index, wake)
                 }
                 if rt.atomic_load64(map, SeqCst) != 0 {
