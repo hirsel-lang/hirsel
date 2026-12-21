@@ -1937,7 +1937,45 @@ pub fn disk_bench_main(
     let u = DiskBenchUnit(d: d, c: c, r: r, tasks: tasks, out: out, argv: argv)
     let h = result
         .unwrap(task.spawn_unit(tasks, bytes 1073741824 - 1048576, take u, disk_bench_unit))
-    result.unwrap(task.join(take h))
+    match task.join(take h) {
+        Ok(res) => res,
+        Error(Failed(take causes)) => {
+            for cause in causes {
+                match cause.kind {
+                    Fail(msg) => {
+                        let _ = stdout.write(out, "FAULT Fail: \(msg)\n")
+                    },
+                    Capacity(room) => {
+                        let _ = stdout.write(
+                            out,
+                            "FAULT Capacity: \(room.requested)/\(room.available) site=\(core.site_word(cause.site))\n",
+                        )
+                    },
+                    _ => {
+                        let kind = match cause.kind {
+                            Overflow => "Overflow",
+                            Bounds => "Bounds",
+                            Division => "Division",
+                            Unwrap => "Unwrap",
+                            Cancelled => "Cancelled",
+                            OutOfTime(_) => "OutOfTime",
+                            Stack => "Stack",
+                            _ => "Other",
+                        }
+                        let _ = stdout.write(
+                            out,
+                            "FAULT \(kind) site=\(core.site_word(cause.site))\n",
+                        )
+                    },
+                }
+            }
+            Error(Exit(status: 1))
+        },
+        Error(_) => {
+            let _ = stdout.write(out, "FAULT Cancelled\n")
+            Error(Exit(status: 1))
+        },
+    }
 }
 
 fn disk_bench_body(
@@ -2049,6 +2087,66 @@ fn disk_bench_body(
     }
     if mode == "R4" || mode == "R5" {
         return disk_bench_journal(d, c, r, tasks, out, mode)
+    }
+    if mode == "TIER-CUT-ATTR" {
+        let shape = option.unwrap(args.get(argv, 1))
+        let dataset = option.unwrap(args.get(argv, 2))
+        let compress_arg = option.unwrap(args.get(argv, 3))
+        return disk_bench_tier_cut_attr(
+            d,
+            c,
+            r,
+            tasks,
+            out,
+            shape,
+            dataset,
+            compress_arg == "on",
+        )
+    }
+    if mode == "TIER-DESC-ATTR" {
+        let Some(p_arg) = args.get(argv, 1) else {
+            fail("tier desc missing arg 1 (packs)")
+        }
+        let Some(t_arg) = args.get(argv, 2) else {
+            fail("tier desc missing arg 2 (tiles_per_pack)")
+        }
+        let Some(desc_mode) = args.get(argv, 3) else {
+            fail("tier desc missing arg 3 (mode)")
+        }
+        let packs: u64 = result.unwrap(int.parse(p_arg))
+        let tiles_per_pack: u64 = result.unwrap(int.parse(t_arg))
+        return disk_bench_tier_desc_attr(d, c, out, packs, tiles_per_pack, desc_mode)
+    }
+    if mode == "TIER-REPLAY" {
+        let Some(shape) = args.get(argv, 1) else {
+            fail("tier replay missing arg 1 (shape)")
+        }
+        let Some(dataset) = args.get(argv, 2) else {
+            fail("tier replay missing arg 2 (dataset)")
+        }
+        let Some(pb_arg) = args.get(argv, 3) else {
+            fail("tier replay missing arg 3 (pack_bytes)")
+        }
+        let Some(policy) = args.get(argv, 4) else {
+            fail("tier replay missing arg 4 (policy)")
+        }
+        let pack_bytes: u64 = result.unwrap(int.parse(pb_arg))
+        let sample_bytes: u64 = match args.get(argv, 5) {
+            Some(s) => result.unwrap(int.parse(s)),
+            None => 65536u64,
+        }
+        return disk_bench_tier_replay(
+            d,
+            c,
+            r,
+            tasks,
+            out,
+            shape,
+            dataset,
+            pack_bytes,
+            policy,
+            sample_bytes,
+        )
     }
     let indexed = option.unwrap(args.get(argv, 1)) == "1"
     let migrating = mode == "migrate"
@@ -2410,4 +2508,1075 @@ fn disk_bench_sized_verify(
         fail("disk bench sized extra row")
     }
     digest
+}
+
+fn tier_study_shape_params(shape: String) -> (u64, u64, u64) {
+    if shape == "blob" {
+        (512u64, 16384u64, 64u64)
+    } else if shape == "page" {
+        (8192u64, 512u64, 2048u64)
+    } else if shape == "page-large" {
+        (4096u64, 960u64, 1024u64)
+    } else {
+        fail("unknown tier study shape \(shape)")
+    }
+}
+
+fn tier_study_fill_compressible(mut out: Bytes, key: u64, width: u64) {
+    let mut seq = 0u64
+    while list.len(out) < width limit width {
+        let template = "{\"tenant\":\"acct-0042\",\"region\":\"eu-central-1\",\"status\":\"active\",\"kind\":\"event\",\"seq\":00000000,\"payload\":\"steady-structured-record\"}"
+        let remaining = width - list.len(out)
+        let tbytes = string.as_bytes(template)
+        let take_n = order.min(remaining, list.len(tbytes))
+        list.append(mut out, list.slice(tbytes, 0u64, take_n))
+        let base = list.len(out) - take_n
+        if take_n >= 16u64 {
+            let tag = int.wrapping_add(key, seq * 13u64)
+            let d0: u8 = int.truncate(48u64 + (tag % 10u64))
+            let d1: u8 = int.truncate(48u64 + ((tag / 10u64) % 10u64))
+            let _ = list.set(mut out, base + 15u64, d0)
+            let _ = list.set(mut out, base + 14u64, d1)
+        }
+        seq += 1u64
+    }
+}
+
+fn tier_study_fill_random(mut out: Bytes, key: u64, width: u64) {
+    let mut state = splitmix64(int.wrapping_add(
+        int.wrapping_mul(key, 11400714819323198485u64),
+        0x9e3779b97f4a7c15u64,
+    ))
+    let words = width / 8u64
+    for _ in 0u64 .. words {
+        state = splitmix64(int.wrapping_add(state, 0x9e3779b97f4a7c15u64))
+        list.put_word_le(mut out, state)
+    }
+    let tail = width % 8u64
+    if tail != 0u64 {
+        state = splitmix64(int.wrapping_add(state, 0x9e3779b97f4a7c15u64))
+        for j in 0u64 .. tail {
+            let byte: u8 = int.truncate(state >> (j * 8u64))
+            list.push(mut out, byte)
+        }
+    }
+}
+
+fn tier_study_value(
+    shape: String,
+    dataset: String,
+    key: u64,
+    total_rows: u64,
+    width: u64,
+    rows_per_pack: u64,
+) -> Bytes {
+    let mut out: Bytes = list.with_capacity(width)
+    if dataset == "half-random-frame" {
+        let half = width / 2u64
+        tier_study_fill_random(mut out, key, half)
+        tier_study_fill_compressible(mut out, key, width)
+        return take out
+    }
+    let compressible = if dataset == "compressible" {
+        true
+    } else if dataset == "random" {
+        false
+    } else if dataset == "mixed-comp-then-rand" {
+        key < total_rows / 2u64
+    } else if dataset == "mixed-rand-then-comp" {
+        key >= total_rows / 2u64
+    } else if dataset == "midpack-comp-to-rand" {
+        (key % rows_per_pack) < (rows_per_pack / 4u64)
+    } else if dataset == "midpack-rand-to-comp" {
+        (key % rows_per_pack) >= (rows_per_pack / 4u64)
+    } else if dataset == "alternating" {
+        if shape == "blob" {
+            key % 2u64 == 0u64
+        } else {
+            (key / 16u64) % 2u64 == 0u64
+        }
+    } else {
+        fail("unknown tier study dataset \(dataset)")
+    }
+    if compressible {
+        tier_study_fill_compressible(mut out, key, width)
+    } else {
+        tier_study_fill_random(mut out, key, width)
+    }
+    take out
+}
+
+fn tier_study_populate(
+    mut db: Db,
+    c: Clock,
+    rows: Table[u64, Bytes],
+    shape: String,
+    dataset: String,
+    total_rows: u64,
+    width: u64,
+    rows_per_pack: u64,
+) -> List[u64] waits {
+    let batch = 64u64
+    let mut commit_lat: List[u64] = list.with_capacity((total_rows + batch - 1u64) / batch)
+    let mut start = 0u64
+    while start < total_rows limit total_rows {
+        let end = order.min(total_rows, start + batch)
+        let t0 = host.mono_ns(c)
+        let Committed(
+            _,
+        ) = result
+            .unwrap(run(
+            mut db,
+            Some(67108864u64),
+            copy_env((clone(rows), clone(shape), clone(dataset), start, end, total_rows, width, rows_per_pack)),
+            fn(
+                mut tx: Tx,
+                env: (Table[u64, Bytes], String, String, u64, u64, u64, u64, u64),
+            ) -> Result[(), Error] {
+                for k in env.3 .. env.4 {
+                    put(mut tx, env.0, k, tier_study_value(env.1, env.2, k, env.5, env.6, env.7))?
+                }
+                Ok(())
+            },
+        )) else {
+            fail("tier study populate commit")
+        }
+        list.push(mut commit_lat, host.mono_ns(c) - t0)
+        start = end
+    }
+    take commit_lat
+}
+
+fn tier_study_opening(create: bool, pack_bytes: u64) -> Opening {
+    let mut settings = default_settings()
+    settings.resident_limit = tiered_minimum(default_settings())
+    settings.checkpoint_bytes = Some(33554432u64)
+    settings.journal_limit = Some(67108864u64)
+    settings.pack_bytes = Some(pack_bytes)
+    settings.create = Some(create)
+    writer_opening(Directory, 2147483648u64, settings)
+}
+
+fn disk_bench_tier_cut_attr(
+    d: Dir,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+    out: Stdout,
+    shape: String,
+    dataset: String,
+    compress: bool,
+) -> Result[(), Exit] waits {
+    let (total_rows, width, rows_per_pack) = tier_study_shape_params(shape)
+    let child = disk_test_directory(d)
+    let mut db = match open(tasks, child, c, r, tier_study_opening(true, 1048576u64)) {
+        Ok(take opened) => take opened,
+        Error(_) => fail("tier cut attr open"),
+    }
+    result.unwrap(law_table(mut db, "rows", std.codec.key_u64(), std.codec.of_bytes()))
+    let rows = result.unwrap(table(mut db, "rows", std.codec.key_u64(), std.codec.of_bytes()))
+    match set_residency(mut db, rows.id, Tiered(compress: compress)) {
+        Ok(()) => (),
+        Error(_) => fail("tier cut attr residency"),
+    }
+    let commit_lat = tier_study_populate(
+        mut db,
+        c,
+        rows,
+        shape,
+        dataset,
+        total_rows,
+        width,
+        rows_per_pack,
+    )
+    let first_pack = disk_bench_next_pack(child)
+    let cut_t0 = host.mono_ns(c)
+    let ticket = match checkpoint(mut db) {
+        Ok(take t) => take t,
+        Error(_) => fail("tier cut attr checkpoint"),
+    }
+    result.unwrap(durable(mut db, ticket))
+    let cut_ns = host.mono_ns(c) - cut_t0
+    let end_pack = disk_bench_next_pack(child)
+    let mut pack_wire = 0u64
+    let mut pack_count = 0u64
+    for seq in first_pack .. end_pack {
+        let path = result.unwrap(manifest.paged_pack_path(seq))
+        if let Ok(info) = host.stat(child, path) {
+            pack_wire += info.size
+            pack_count += 1u64
+        }
+    }
+    let logical_total = total_rows * width
+    result.unwrap(close(take db))
+    let mut reopened = match open(tasks, child, c, r, tier_study_opening(false, 1048576u64)) {
+        Ok(take opened) => take opened,
+        Error(_) => fail("tier cut attr reopen"),
+    }
+    let snap = snapshot(reopened)
+    let ro_rows = result
+        .unwrap(table(mut reopened, "rows", std.codec.key_u64(), std.codec.of_bytes()))
+    let rd = result.unwrap(reader(reopened))
+    for k in 0u64 .. total_rows {
+        let got = result.unwrap(get(rd, snap, ro_rows, k))
+        if got != Some(tier_study_value(shape, dataset, k, total_rows, width, rows_per_pack)) {
+            fail("tier cut attr row mismatch at \(k)")
+        }
+    }
+    drop(take rd)
+    result.unwrap(close(take reopened))
+    disk_stall_line(out, "COMMIT_LAT", take commit_lat)
+    result
+        .unwrap(stdout.write(
+        out, "TIER_CUT_ATTR shape=\(shape) dataset=\(dataset) compress=\(compress) rows=\(total_rows) logical_bytes=\(logical_total) cut_ns=\(cut_ns) packs=\(pack_count) pack_wire_bytes=\(pack_wire) verified=1\n",
+    ))
+    Ok(())
+}
+
+fn disk_bench_tier_desc_attr(
+    d: Dir,
+    c: Clock,
+    out: Stdout,
+    packs: u64,
+    tiles_per_pack: u64,
+    mode: String,
+) -> Result[(), Exit] waits {
+    let child = disk_test_directory(d)
+    let pack_len = tiles_per_pack * pager.TIERED_GET_MIN
+    let cap_bytes = order.max(
+        268435456u64,
+        (packs * tiles_per_pack + 32u64) * pager.PACK_CACHE_SLOT_STRIDE,
+    )
+    let Some(take opened_index) = pager.pack_cache_open_index(Some(pager.ObjectsCache(
+        dir: child,
+        capacity_bytes: cap_bytes,
+        warmup_budget_bytes: 0u64,
+    ))) else {
+        fail("tier desc attr open index failed cap=\(cap_bytes)")
+    }
+    let mut index = take opened_index
+    let mut payload: Bytes = list.with_capacity(pack_len)
+    tier_study_fill_random(mut payload, 77u64, pack_len)
+    let digest = std.check.xxh3(payload, 0u64, pack_len)
+    let mut begin_ns = 0u64
+    let mut add_ns = 0u64
+    let mut commit_ns = 0u64
+    let mut write_ns = 0u64
+    let mut read_ns = 0u64
+    let mut discard_ns = 0u64
+    if mode == "tile" {
+        let t0 = host.mono_ns(c)
+        for p in 0u64 .. packs {
+            let item = pages.HistoryRef(seq: p + 1u64, epoch: 1u64, len: pack_len, digest: digest)
+            pager.pack_cache_write_pack(mut index, item, payload)
+        }
+        write_ns = host.mono_ns(c) - t0
+    } else if mode == "stage" {
+        let chunk = 65536u64
+        for p in 0u64 .. packs {
+            let item = pages.HistoryRef(seq: p + 1u64, epoch: 1u64, len: pack_len, digest: digest)
+            let tb = host.mono_ns(c)
+            let Some(take started_stage) = pager.pack_cache_stage_begin(mut index, item) else {
+                fail("tier desc attr stage begin failed at pack \(p)")
+            }
+            let mut stage = take started_stage
+            begin_ns += host.mono_ns(c) - tb
+            let ta = host.mono_ns(c)
+            let mut off = 0u64
+            while off < pack_len limit pack_len {
+                let hi = order.min(pack_len, off + chunk)
+                if !pager.pack_cache_stage_add(mut index, mut stage, list.slice(payload, off, hi)) {
+                    fail("tier desc attr stage add failed")
+                }
+                off = hi
+            }
+            add_ns += host.mono_ns(c) - ta
+            let tc = host.mono_ns(c)
+            pager.pack_cache_stage_commit(mut index, take stage)
+            commit_ns += host.mono_ns(c) - tc
+        }
+    } else {
+        fail("unknown tier desc mode \(mode)")
+    }
+    let tr = host.mono_ns(c)
+    for p in 0u64 .. packs {
+        let item = pages.HistoryRef(seq: p + 1u64, epoch: 1u64, len: pack_len, digest: digest)
+        let Some(read_back) = pager.pack_cache_read_range(mut index, item, 0u64, 4096u64) else {
+            fail("tier desc attr read miss at pack \(p)")
+        }
+        if read_back != list.slice(payload, 0u64, 4096u64) {
+            fail("tier desc attr read mismatch at pack \(p)")
+        }
+    }
+    read_ns = host.mono_ns(c) - tr
+    let td = host.mono_ns(c)
+    for p in 0u64 .. packs {
+        let item = pages.HistoryRef(seq: p + 1u64, epoch: 1u64, len: pack_len, digest: digest)
+        pager.pack_cache_discard_pack(mut index, item)
+    }
+    discard_ns = host.mono_ns(c) - td
+    let total_tiles = packs * tiles_per_pack
+    let total_payload_bytes = packs * pack_len
+    let total_desc_bytes = total_tiles * 48u64
+    let stage_total = begin_ns + add_ns + commit_ns
+    let desc_share_permille = if stage_total != 0u64 {
+        (commit_ns * 1000u64) / stage_total
+    } else {
+        0u64
+    }
+    result
+        .unwrap(stdout.write(
+        out, "TIER_DESC_ATTR mode=\(mode) packs=\(packs) tiles_per_pack=\(tiles_per_pack) total_tiles=\(total_tiles) payload_bytes=\(total_payload_bytes) desc_bytes=\(total_desc_bytes) write_ns=\(write_ns) begin_ns=\(begin_ns) add_ns=\(add_ns) commit_ns=\(commit_ns) stage_total_ns=\(stage_total) desc_share_permille=\(desc_share_permille) read_ns=\(read_ns) discard_ns=\(discard_ns) verified=1\n",
+    ))
+    Ok(())
+}
+
+fn tier_study_screen_1024(logical: Bytes) -> bool noalloc {
+    let len = list.len(logical)
+    if len < 1024u64 {
+        return false
+    }
+    let mut seen: Inline[u64, 4] = [0u64; 4]
+    let mut distinct = 0u64
+    let byte_step = len / 512u64
+    let mut pos = 0u64
+    for _ in 0u64 .. 512u64 {
+        let b: u64 = int.widen(logical[pos])
+        let word = b >> 6
+        let bit = 1u64 << (b & 63u64)
+        let prev = seen[word]
+        if (prev & bit) == 0u64 {
+            seen[word] = prev | bit
+            distinct += 1u64
+        }
+        pos += byte_step
+    }
+    if distinct < 200u64 {
+        return false
+    }
+    let mut table: Inline[u32, 256] = [0u32; 256]
+    let mut occupied: Inline[u64, 4] = [0u64; 4]
+    let mut matches = 0u64
+    let word_step = (len - 4u64) / 256u64
+    let mut wpos = 0u64
+    for _ in 0u64 .. 256u64 {
+        let w: u32 = list.word_le(logical, wpos)
+        let h: u64 = int.widen(int.wrapping_mul(w, 2654435761u32) >> 24)
+        let ow = h >> 6
+        let ob = 1u64 << (h & 63u64)
+        if (occupied[ow] & ob) != 0u64 && table[h] == w {
+            matches += 1u64
+            if matches > 4u64 {
+                return false
+            }
+        } else {
+            occupied[ow] = occupied[ow] | ob
+            table[h] = w
+        }
+        wpos += word_step
+    }
+    true
+}
+
+type TierReplayStats {
+    frames_total: u64,
+    eligible_frames: u64,
+    attempts: u64,
+    kept: u64,
+    rejected: u64,
+    skipped: u64,
+    sample_attempts: u64,
+    sample_logical: u64,
+    logical_bytes: u64,
+    wire_bytes: u64,
+    raw_oracle_wire: u64,
+    encode_ns: u64,
+    screen_ns: u64,
+    sample_ns: u64,
+    encoder_allocated: bool
+}
+
+type TierPackSampler {
+    sample_bytes: u64,
+    sampled_logical: u64,
+    sampled_wire: u64,
+    decided: bool,
+    compress_rest: bool
+}
+
+fn tier_pack_sampler_reset(mut s: TierPackSampler) {
+    s.sampled_logical = 0u64
+    s.sampled_wire = 0u64
+    s.decided = false
+    s.compress_rest = true
+}
+
+fn tier_replay_encode_one(
+    c: Clock,
+    policy: String,
+    mut zstd: pager.TieredEncoder,
+    mut sampler: TierPackSampler,
+    mut stats: TierReplayStats,
+    compress_allowed: bool,
+    logical: Bytes,
+) -> Result[(Option[Bytes], bool), types.Failure] {
+    let len = list.len(logical)
+    if !compress_allowed || policy == "raw-disabled" || len == 0u64
+        || len > page_layout.ZSTD1_LOGICAL_MAX {
+        return Ok((None, false))
+    }
+    stats.eligible_frames += 1u64
+    let mut skipped_by_pack_off = false
+    let mut is_sample = false
+    if policy == "p2-commit-screen" {
+        let ts = host.mono_ns(c)
+        let skip = manifest.commit_zstd1_likely_incompressible(logical)
+        stats.screen_ns += host.mono_ns(c) - ts
+        if skip {
+            stats.skipped += 1u64
+            return Ok((None, false))
+        }
+    } else if policy == "p2-screen-1024" {
+        let ts = host.mono_ns(c)
+        let skip = tier_study_screen_1024(logical)
+        stats.screen_ns += host.mono_ns(c) - ts
+        if skip {
+            stats.skipped += 1u64
+            return Ok((None, false))
+        }
+    } else if policy == "p3-pack-sample" {
+        if sampler.decided {
+            if !sampler.compress_rest {
+                stats.skipped += 1u64
+                skipped_by_pack_off = true
+                return Ok((None, skipped_by_pack_off))
+            }
+        } else {
+            is_sample = true
+        }
+    } else if policy != "p1-zstd1-all" {
+        fail("unknown tier replay policy \(policy)")
+    }
+    let limit = pager.zstd1_wire_limit(len)
+    list.clear(mut zstd.out)
+    types.capacity(list.try_reserve(mut zstd.out, limit))?
+    let mut encoder = match replace(mut zstd.encoder, None) {
+        Some(take built) => take built,
+        None => {
+            stats.encoder_allocated = true
+            types.capacity(std.zstd.try_encoder(
+                pager.zstd1_profile(),
+                page_layout.ZSTD1_LOGICAL_MAX,
+            ))?
+        },
+    }
+    let te = host.mono_ns(c)
+    let fit = std.zstd.encode_bounded(mut encoder, mut zstd.out, logical, limit)
+    let dt = host.mono_ns(c) - te
+    zstd.encoder = Some(take encoder)
+    stats.attempts += 1u64
+    stats.encode_ns += dt
+    if is_sample {
+        stats.sample_attempts += 1u64
+        stats.sample_logical += len
+        stats.sample_ns += dt
+    }
+    let kept_out: Option[Bytes] = match fit {
+        Over => {
+            stats.rejected += 1u64
+            None
+        },
+        Fit => {
+            stats.kept += 1u64
+            Some(types.copied(zstd.out)?)
+        },
+    }
+    if is_sample {
+        let wire_used = match view kept_out {
+            Some(enc) => list.len(enc),
+            None => len,
+        }
+        sampler.sampled_logical += len
+        sampler.sampled_wire += wire_used
+        if sampler.sampled_logical >= sampler.sample_bytes {
+            sampler.decided = true
+            sampler.compress_rest = sampler.sampled_wire * 100u64 <= sampler.sampled_logical * 90u64
+        }
+    }
+    Ok((take kept_out, false))
+}
+
+fn tier_replay_plan_frame(
+    c: Clock,
+    policy: String,
+    item: pager.TieredEmitFrame,
+    mut scratch: Bytes,
+    mut zstd: pager.TieredEncoder,
+    mut sampler: TierPackSampler,
+    mut stats: TierReplayStats,
+    emitted: Map[u64, page_layout.LocatedFrame],
+) -> Result[(pager.PlannedTieredFrame, bool), types.Failure] {
+    let logical: u32 = int.truncate(item.frame.size)
+    let (kind, flags, checksum, wire, skipped_by_pack): (u16, u16, u64, pager.TieredWire, bool) = match view item.frame.body {
+        BlobBody(body) => {
+            let checksum = std.check.xxh3(body, 0u64, list.len(body))
+            let (take kept, skipped_pack) = tier_replay_encode_one(
+                c,
+                policy,
+                mut zstd,
+                mut sampler,
+                mut stats,
+                item.compress,
+                body,
+            )?
+            match take kept {
+                Some(take encoded) => (0x0022u16, 3u16, checksum, Encoded(take encoded), skipped_pack),
+                None => (0x0022u16, 1u16, checksum, RawValue(arc.share(body)), skipped_pack),
+            }
+        },
+        PageBody(page) => {
+            list.clear(mut scratch)
+            types.capacity(list.try_reserve(mut scratch, item.frame.size))?
+            let checksum = manifest.emit_located_page(
+                mut scratch,
+                page,
+                item.frame.size,
+                item.frame.stamp,
+                scoped fn(stamp: u64) -> page_layout.LocatedFrame {
+                    match map.get(emitted, stamp) {
+                        Some(loc) => loc,
+                        None => fail("tier replay missing emitted child stamp \(stamp)"),
+                    }
+                },
+            )?
+            let (take kept, skipped_pack) = tier_replay_encode_one(
+                c,
+                policy,
+                mut zstd,
+                mut sampler,
+                mut stats,
+                item.compress,
+                scratch,
+            )?
+            match take kept {
+                Some(take encoded) => (0x0021u16, 3u16, checksum, Encoded(take encoded), skipped_pack),
+                None => (0x0021u16, 1u16, checksum, Encoded(types.copied(scratch)?), skipped_pack),
+            }
+        },
+    }
+    let planned = pager.PlannedTieredFrame(
+        kind: kind,
+        flags: flags,
+        collection: item.collection,
+        key: types.copied(item.key)?,
+        stamp: item.frame.stamp,
+        logical: logical,
+        checksum: checksum,
+        wire: take wire,
+    )
+    Ok((take planned, skipped_by_pack))
+}
+
+fn tier_replay_close_pack(
+    class: u8,
+    mut seq: u64,
+    mut payload: u64,
+    mut open: List[pager.PlannedTieredFrame],
+    mut packs: List[pager.TieredCutPack],
+    mut sampler: TierPackSampler,
+) -> Result[(), types.Failure] {
+    let total = list.len(open)
+    if total == 0u64 {
+        return Ok(())
+    }
+    let index_at = 72u64 + 16u64 * total + payload
+    let mut room = 0u64
+    let mut index_bytes = 0u64
+    for slot in 0u64 .. total {
+        let key = view open[slot].key
+        let width = manifest.PACK_INDEX_ROW + list.len(key)
+        if room == 0u64 || width > format.PACK_INDEX_LIMIT - room {
+            room = manifest.PACK_INDEX_PREFIX + width
+            index_bytes += 16u64 + room
+        } else {
+            room += width
+            let common = page_layout.common_prefix(open[slot - 1u64].key, key)
+            index_bytes += width - common
+        }
+    }
+    let pack = pages.PagePack(
+        class: class,
+        frames: int.truncate(total),
+        live: payload,
+        payload_bytes: index_at + index_bytes,
+        index: index_at,
+    )
+    types.capacity(list.try_reserve(mut packs, 1u64))?
+    list.push(
+        mut packs,
+        pager.TieredCutPack(seq: seq, pack: pack, frames: replace(mut open, list.new())),
+    )
+    seq = catalog.stamp_after(seq)?
+    payload = 0u64
+    tier_pack_sampler_reset(mut sampler)
+    Ok(())
+}
+
+type TierReplayRun {
+    packs: List[pager.TieredCutPack],
+    emitted: Map[u64, page_layout.LocatedFrame],
+    stats: TierReplayStats,
+    cut_ns: u64
+}
+
+fn tier_replay_run_all(
+    c: Clock,
+    policy: String,
+    sample_bytes: u64,
+    cap: u64,
+    blobs: List[pager.TieredEmitFrame],
+    page_frames: List[pager.TieredEmitFrame],
+    quantum_units: u64,
+    on_quantum: scoped fn(u64) waits,
+) -> Result[TierReplayRun, types.Failure] waits {
+    let t0 = host.mono_ns(c)
+    let mut stats = TierReplayStats(
+        frames_total: 0u64,
+        eligible_frames: 0u64,
+        attempts: 0u64,
+        kept: 0u64,
+        rejected: 0u64,
+        skipped: 0u64,
+        sample_attempts: 0u64,
+        sample_logical: 0u64,
+        logical_bytes: 0u64,
+        wire_bytes: 0u64,
+        raw_oracle_wire: 0u64,
+        encode_ns: 0u64,
+        screen_ns: 0u64,
+        sample_ns: 0u64,
+        encoder_allocated: false,
+    )
+    let mut emitted: Map[u64, page_layout.LocatedFrame] = map.new()
+    let mut packs: List[pager.TieredCutPack] = list.new()
+    let mut scratch: Bytes = list.new()
+    let mut zstd = pager.tiered_encoder()
+    let mut seq = 1u64
+    let mut q_spent = 0u64
+    let mut q_t0 = host.mono_ns(c)
+    for phase in 0u64 .. 2u64 {
+        let class: u8 = if phase == 0u64 {
+            4u8
+        } else {
+            3u8
+        }
+        let run_frames = if phase == 0u64 {
+            blobs
+        } else {
+            page_frames
+        }
+        let mut open: List[pager.PlannedTieredFrame] = list.new()
+        let mut extent = 72u64
+        let mut index_room = 0u64
+        let mut payload = 0u64
+        let mut sampler = TierPackSampler(
+            sample_bytes: sample_bytes,
+            sampled_logical: 0u64,
+            sampled_wire: 0u64,
+            decided: false,
+            compress_rest: true,
+        )
+        for idx in 0u64 .. list.len(run_frames) {
+            let item = view run_frames[idx]
+            let (take initial_planned, skipped_by_pack) = tier_replay_plan_frame(
+                c,
+                policy,
+                item,
+                mut scratch,
+                mut zstd,
+                mut sampler,
+                mut stats,
+                emitted,
+            )?
+            let mut planned = take initial_planned
+            let mut width = pager.planned_wire_len(planned)
+            let key_width = list.len(planned.key)
+            let (following, room) = pager.tiered_frame_extent(extent, index_room, width, key_width)?
+            let (next_extent, next_room) = if list.len(open) != 0u64
+                && (following > cap || list.len(open) == 4294967295u64) {
+                tier_replay_close_pack(class, mut seq, mut payload, mut open, mut packs, mut sampler)?
+                // If this boundary frame was skipped only because the prior pack
+                // disabled compression, evaluate it fresh as the new pack's first sample.
+                if skipped_by_pack && policy == "p3-pack-sample" {
+                    stats.skipped -= 1u64
+                    stats.eligible_frames -= 1u64
+                    let (take replanned, _) = tier_replay_plan_frame(
+                        c,
+                        policy,
+                        item,
+                        mut scratch,
+                        mut zstd,
+                        mut sampler,
+                        mut stats,
+                        emitted,
+                    )?
+                    planned = take replanned
+                    width = pager.planned_wire_len(planned)
+                }
+                pager.tiered_frame_extent(72u64, 0u64, width, key_width)?
+            } else {
+                (following, room)
+            }
+            let offset = 72u64 + 16u64 * list.len(open) + payload
+            types.capacity(map.try_reserve(mut emitted, 1u64))?
+            types.capacity(list.try_reserve(mut open, 1u64))?
+            map.insert(
+                mut emitted,
+                item.stamp_in_image,
+                page_layout.LocatedFrame(
+                    pack: seq,
+                    offset: offset,
+                    logical: planned.logical,
+                    wire: int.truncate(width),
+                    checksum: planned.checksum,
+                    stamp: planned.stamp,
+                ),
+            )
+            let logical_u64: u64 = int.widen(planned.logical)
+            let payload_logical = if planned.kind == 0x0022u16 {
+                logical_u64 - 8u64
+            } else {
+                logical_u64
+            }
+            stats.frames_total += 1u64
+            stats.logical_bytes += payload_logical
+            stats.raw_oracle_wire += logical_u64
+            stats.wire_bytes += width
+            list.push(mut open, take planned)
+            extent = next_extent
+            index_room = next_room
+            payload += width
+            q_spent += 1u64
+            if quantum_units != 0u64 && q_spent >= quantum_units {
+                let q_dt = host.mono_ns(c) - q_t0
+                on_quantum(q_dt)
+                q_spent = 0u64
+                q_t0 = host.mono_ns(c)
+            }
+        }
+        tier_replay_close_pack(class, mut seq, mut payload, mut open, mut packs, mut sampler)?
+    }
+    if quantum_units != 0u64 && q_spent != 0u64 {
+        on_quantum(host.mono_ns(c) - q_t0)
+    }
+    let cut_ns = host.mono_ns(c) - t0
+    Ok(TierReplayRun(
+        packs: take packs,
+        emitted: take emitted,
+        stats: stats,
+        cut_ns: cut_ns,
+    ))
+}
+
+fn tier_replay_verify_packs(
+    packs: List[pager.TieredCutPack],
+    expect_raw_only: bool,
+) -> (u64, u64, u64) {
+    let mut zstd_slot = manifest.zstd_slot()
+    let mut decoded: Bytes = list.new()
+    let mut digest = 0xcbf29ce484222325u64
+    let mut retained_wire = 0u64
+    let mut alloc_wire = 0u64
+    for pack in packs {
+        for frame in pack.frames {
+            let logical_u64: u64 = int.widen(frame.logical)
+            let payload_logical = if frame.kind == 0x0022u16 {
+                logical_u64 - 8u64
+            } else {
+                logical_u64
+            }
+            if expect_raw_only && frame.flags != 1u16 {
+                fail("tier replay raw-disabled produced compressed frame flags=\(frame.flags)")
+            }
+            match frame.wire {
+                RawValue(body) => {
+                    if frame.flags != 1u16 || list.len(body) != payload_logical {
+                        fail("tier replay raw blob frame invariant broken")
+                    }
+                    let chk = std.check.xxh3(body, 0u64, list.len(body))
+                    if chk != frame.checksum {
+                        fail("tier replay raw blob checksum mismatch")
+                    }
+                    retained_wire += list.len(body)
+                    digest = int.wrapping_mul(digest ^ chk, 1099511628211u64)
+                },
+                Encoded(raw_wire) => {
+                    retained_wire += list.len(raw_wire)
+                    alloc_wire += list.len(raw_wire)
+                    if frame.flags == 3u16 {
+                        if list.len(raw_wire) * 100u64 > payload_logical * 90u64 {
+                            fail("tier replay zstd1 keep rule violated")
+                        }
+                        list.clear(mut decoded)
+                        if let Error(_) = failure_result_from_rep(manifest.decode_zstd1(
+                            "replay",
+                            0u64,
+                            mut zstd_slot,
+                            raw_wire,
+                            payload_logical,
+                            mut decoded,
+                        )) {
+                            fail("tier replay decode_zstd1 failed")
+                        }
+                        if list.len(decoded) != payload_logical {
+                            fail("tier replay decoded length mismatch")
+                        }
+                        let chk = std.check.xxh3(decoded, 0u64, payload_logical)
+                        if chk != frame.checksum {
+                            fail("tier replay decoded checksum mismatch")
+                        }
+                        digest = int.wrapping_mul(digest ^ chk, 1099511628211u64)
+                    } else if frame.flags == 1u16 {
+                        if list.len(raw_wire) != payload_logical {
+                            fail("tier replay raw page length mismatch")
+                        }
+                        let chk = std.check.xxh3(raw_wire, 0u64, payload_logical)
+                        if chk != frame.checksum {
+                            fail("tier replay raw page checksum mismatch")
+                        }
+                        digest = int.wrapping_mul(digest ^ chk, 1099511628211u64)
+                    } else {
+                        fail("tier replay unexpected flags \(frame.flags)")
+                    }
+                },
+            }
+            digest = int.wrapping_mul(digest ^ frame.stamp, 1099511628211u64)
+        }
+    }
+    (digest, retained_wire, alloc_wire)
+}
+
+type TierCapProbeArg: send {
+    c: Clock,
+    policy: String,
+    sample_bytes: u64,
+    pack_bytes: u64,
+    blobs: Arc[List[pager.TieredEmitFrame]],
+    page_frames: Arc[List[pager.TieredEmitFrame]]
+}
+
+fn tier_replay_cap_probe_worker(take arg: TierCapProbeArg) -> bool waits {
+    match tier_replay_run_all(
+        arg.c,
+        arg.policy,
+        arg.sample_bytes,
+        arg.pack_bytes,
+        arg.blobs,
+        arg.page_frames,
+        0u64,
+        scoped fn(_dt: u64) waits {},
+    ) {
+        Ok(_) => true,
+        Error(_) => false,
+    }
+}
+
+fn tier_replay_probe_refusal(
+    tasks: Tasks,
+    budget: u64,
+    c: Clock,
+    policy: String,
+    sample_bytes: u64,
+    pack_bytes: u64,
+    blobs: Arc[List[pager.TieredEmitFrame]],
+    page_frames: Arc[List[pager.TieredEmitFrame]],
+) -> u64 waits {
+    let arg = TierCapProbeArg(
+        c,
+        policy: clone(policy),
+        sample_bytes,
+        pack_bytes,
+        blobs: arc.share(blobs),
+        page_frames: arc.share(page_frames),
+    )
+    let h = task.spawn(tasks, bytes budget, take arg, tier_replay_cap_probe_worker)
+    match task.join(take h) {
+        Ok(true) => 0u64,
+        _ => 1u64,
+    }
+}
+
+fn disk_bench_tier_replay(
+    d: Dir,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+    out: Stdout,
+    shape: String,
+    dataset: String,
+    pack_bytes: u64,
+    policy: String,
+    sample_bytes: u64,
+) -> Result[(), Exit] waits {
+    let (total_rows, width, rows_per_pack) = tier_study_shape_params(shape)
+    let child = disk_test_directory(d)
+    let mut db = match open(tasks, child, c, r, tier_study_opening(true, pack_bytes)) {
+        Ok(take opened) => take opened,
+        Error(_) => fail("tier replay open"),
+    }
+    let (rows, fg) = match law_pair(
+        mut db,
+        "rows",
+        std.codec.key_u64(),
+        std.codec.of_bytes(),
+        "fg",
+        std.codec.key_u64(),
+        std.codec.of_bytes(),
+    ) {
+        Ok((take a, take b)) => (take a, take b),
+        Error(_) => fail("tier replay law_pair"),
+    }
+    let table_compress = policy != "raw-disabled"
+    match set_residency(mut db, rows.id, Tiered(compress: table_compress)) {
+        Ok(()) => (),
+        Error(_) => fail("tier replay set_residency"),
+    }
+    let _ = tier_study_populate(
+        mut db,
+        c,
+        rows,
+        shape,
+        dataset,
+        total_rows,
+        width,
+        rows_per_pack,
+    )
+    let mut roots: List[pages.Roots] = list.new()
+    list.push(mut roots, pages.share_roots(pages.holder_heads(db.holders)[0u64].roots))
+    let pager.TieredCutFrames(
+        pages: take page_frames,
+        blobs: take blob_frames,
+        ..,
+    ) = match failure_result_from_rep(pager.tiered_cut_frames(roots)) {
+        Ok(take f) => take f,
+        Error(_) => fail("tier replay capture frames failed"),
+    }
+    let blobs_arc = arc.new(take blob_frames)
+    let pages_arc = arc.new(take page_frames)
+
+    // Pure offline cut replay over the exact captured TieredCutFrames.
+    let replay_out = match failure_result_from_rep(tier_replay_run_all(
+        c,
+        policy,
+        sample_bytes,
+        pack_bytes,
+        blobs_arc,
+        pages_arc,
+        0u64,
+        scoped fn(_dt: u64) waits {},
+    )) {
+        Ok(take r_out) => take r_out,
+        Error(_) => fail("tier replay run_all failed"),
+    }
+    let tv = host.mono_ns(c)
+    let (digest, retained_wire, alloc_wire) = tier_replay_verify_packs(
+        replay_out.packs,
+        policy == "raw-disabled",
+    )
+    let verify_ns = host.mono_ns(c) - tv
+
+    // Quantum-paced backpressured writer latency + total drain time.
+    let mut writer_lat: List[u64] = list.new()
+    let mut fg_seq = 0u64
+    let drain_t0 = host.mono_ns(c)
+    let _ = match failure_result_from_rep(tier_replay_run_all(
+        c,
+        policy,
+        sample_bytes,
+        pack_bytes,
+        blobs_arc,
+        pages_arc,
+        16u64,
+        scoped fn(q_dt: u64) waits {
+            let ct0 = host.mono_ns(c)
+            let outcome = match run(
+                mut db,
+                Some(1048576u64),
+                copy_env((clone(fg), fg_seq)),
+                fn(mut tx: Tx, env: (Table[u64, Bytes], u64)) -> Result[(), Error] {
+                    let mut v: Bytes = list.with_capacity(64u64)
+                    list.fill(mut v, 64u64, 0x41u8)
+                    put(mut tx, env.0, env.1 % 64u64, take v)
+                },
+            ) {
+                Ok(take o) => take o,
+                Error(_) => fail("tier replay fg run error"),
+            }
+            let Committed(_) = take outcome else {
+                fail("tier replay fg commit")
+            }
+            let c_dt = host.mono_ns(c) - ct0
+            list.push(mut writer_lat, q_dt + c_dt)
+            fg_seq += 1u64
+        },
+    )) {
+        Ok(take r2) => take r2,
+        Error(_) => fail("tier replay quantum run failed"),
+    }
+    let drain_ns = host.mono_ns(c) - drain_t0
+
+    // Capacity refusal probes (isolated in bounded tasks so both fallible
+    // try_reserve/try_encoder refusals and hard byte-cap faults report cleanly):
+    // (1) tight_enc: 786 KiB bound (< cut_zstd's 1,074,732 B encoder).
+    let cap_refusal_tight_enc = tier_replay_probe_refusal(
+        tasks,
+        786432u64,
+        c,
+        policy,
+        sample_bytes,
+        pack_bytes,
+        blobs_arc,
+        pages_arc,
+    )
+    // (2) tight_wire: cut_zstd + 55% of raw oracle wire bytes + 512 KiB overhead.
+    let tight_wire_budget = pager.zstd1_cut_bytes()
+        + (replay_out.stats.raw_oracle_wire * 55u64) / 100u64
+        + 524288u64
+    let cap_refusal_tight_wire = tier_replay_probe_refusal(
+        tasks,
+        tight_wire_budget,
+        c,
+        policy,
+        sample_bytes,
+        pack_bytes,
+        blobs_arc,
+        pages_arc,
+    )
+
+    let encoder_alloc_bytes = if replay_out.stats.encoder_allocated {
+        pager.zstd1_cut_bytes()
+    } else {
+        0u64
+    }
+    let saved_bytes = int.saturating_sub(
+        replay_out.stats.raw_oracle_wire,
+        replay_out.stats.wire_bytes,
+    )
+    let raw_ok: u64 = if policy == "raw-disabled" {
+        if replay_out.stats.attempts == 0u64
+            && replay_out.stats.wire_bytes == replay_out.stats.raw_oracle_wire {
+            1u64
+        } else {
+            0u64
+        }
+    } else {
+        1u64
+    }
+    disk_stall_line(out, "WRITER_LAT", take writer_lat)
+    result
+        .unwrap(stdout.write(
+        out, "TIER_REPLAY shape=\(shape) dataset=\(dataset) pack_bytes=\(pack_bytes) policy=\(policy) sample_bytes=\(sample_bytes) frames=\(replay_out.stats.frames_total) eligible=\(replay_out.stats.eligible_frames) pages=\(list.len(pages_arc)) blobs=\(list.len(blobs_arc)) packs=\(list.len(replay_out.packs)) attempts=\(replay_out.stats.attempts) kept=\(replay_out.stats.kept) rejected=\(replay_out.stats.rejected) skipped=\(replay_out.stats.skipped) sample_attempts=\(replay_out.stats.sample_attempts) sample_logical=\(replay_out.stats.sample_logical) logical_bytes=\(replay_out.stats.logical_bytes) raw_wire_bytes=\(replay_out.stats.raw_oracle_wire) wire_bytes=\(replay_out.stats.wire_bytes) saved_bytes=\(saved_bytes) cut_ns=\(replay_out.cut_ns) encode_ns=\(replay_out.stats.encode_ns) screen_ns=\(replay_out.stats.screen_ns) sample_ns=\(replay_out.stats.sample_ns) drain_ns=\(drain_ns) verify_ns=\(verify_ns) encoder_alloc_bytes=\(encoder_alloc_bytes) retained_wire_bytes=\(retained_wire) alloc_wire_bytes=\(alloc_wire) cap_refusal_tight_enc=\(cap_refusal_tight_enc) cap_refusal_tight_wire=\(cap_refusal_tight_wire) oracle_digest=\(digest) raw_ok=\(raw_ok) decoded_ok=1\n",
+    ))
+    result.unwrap(close(take db))
+    Ok(())
 }
