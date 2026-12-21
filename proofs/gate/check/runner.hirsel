@@ -1,12 +1,13 @@
 // The Runner models (proofs/runner, opt-in, not pre-push). Checks, in order:
 //   1. Gate traces (TraceRunnerGate.tla): the head's own steps, printed by
 //      test_runner_gate_trace, must each be a RunnerGate action, and the trace a head mutant in
-//      mutants.txt printed must be refused. `--trace-only` runs just these; `--trace-from-tests`
+//      mutants.txt printed must be refused. The cut group traces replay owner and member events.
+//      `--trace-only` limits the selected modules to traces. `--trace-from-tests`
 //      takes the trace from a `hirsel test --json` report.
 //   2. Baselines: RunnerGate.tla under RUNNER-SPEC H1-H4 and V2-V4 with the completion-clocked
 //      seal, and RunnerCredit.tla under §3.1 "Call credit", every invariant, and OldestServed
 //      under fairness on the one-item bound; RetrySpec checks digests at release, FenceSpec
-//      checks accounting and progress.
+//      checks accounting and progress. RunnerCutGroup checks snapshots, fences and recovery.
 //   3. Mutants: every line of mutants.txt must be caught by its named invariant or temporal
 //      property.
 //   4. Reachability witnesses: each behaviour the group loop adds (a join released with its
@@ -72,6 +73,9 @@ fn gate() -> List[(String, String)] {
 }
 
 fn runner_bounds(name: String) -> Result[List[(String, String)], String] {
+    if name == "cut" {
+        return Ok(list.new())
+    }
     if name == "gate" {
         return Ok(gate())
     }
@@ -160,6 +164,20 @@ fn runner_baselines() -> List[(String, String, String, List[String])] {
     let gate = runner_invariants("RunnerGate")
     let credit = runner_invariants("RunnerCredit")
     [
+        (
+            "cut",
+            "RunnerCutGroup",
+            "Spec",
+            [
+                "SingleOpen",
+                "Watermarks",
+                "Recovery",
+                "CleanAbandon",
+                "AtomicCAS",
+                "NestedEpoch",
+                "CausalCut",
+            ],
+        ),
         ("gate", "RunnerGate", "Spec", clone(gate)),
         ("retry", "RunnerGate", "RetrySpec", with_all(["DigestAtRelease"], gate)),
         ("credit", "RunnerCredit", "Spec", clone(credit)),
@@ -178,6 +196,10 @@ fn runner_baselines() -> List[(String, String, String, List[String])] {
 
 fn runner_covers() -> List[(String, String, String)] {
     [
+        ("NoNestedInstall", "RunnerCutGroup", "cut"),
+        ("NoForcedCut", "RunnerCutGroup", "cut"),
+        ("NoFullFence", "RunnerCutGroup", "cut"),
+        ("NoRecovery", "RunnerCutGroup", "cut"),
         ("NoJoinReleased", "RunnerGate", "gate"),
         ("NoCommitlessHeld", "RunnerGate", "gate"),
         ("NoSplitGroup", "RunnerGate", "gate"),
@@ -260,7 +282,14 @@ fn runner_tlc(
             list.push(mut properties, clone(c))
         }
     }
-    write_text(h, cfg, runner_cfg(spec, runner_bounds(bounds)?, mutant, checks, properties))?
+    let config = runner_cfg(spec, runner_bounds(bounds)?, mutant, checks, properties)
+    if module == "RunnerCutGroup"
+        && mutant == "none"
+        && !witness
+        && config != read_text(h, "\(RUNNER_DIR)/RunnerCutGroup.cfg")? {
+        return Error("RunnerCutGroup.cfg differs from the baseline")
+    }
+    write_text(h, cfg, config)?
     let mut e = tlc.pass()
     if let Some(v) = violation {
         e.violation = Some(clone(v))
@@ -612,6 +641,44 @@ fn gate_traces(h: Host, a: Area, mut c: Checks, green: String) -> Result[(), Str
     Ok(())
 }
 
+// No silent branching here. Every observed row advances once, plus one
+// internal seal before install. Require a complete replay to exactly that depth.
+fn cut_trace(h: Host, a: Area, name: String, path: String) -> Result[bool, String] waits {
+    let rows = load_rows(h, path)?
+    let mut expect = tlc.pass()
+    let extra = if text(rows[list.len(rows) - 1], "kind") == "stale_clear" {
+        1u64
+    } else {
+        2u64
+    }
+    expect.depths = Some([list.len(rows) + extra])
+    let (
+        ran,
+        outcome,
+    ) = run_tlc(
+        h,
+        a.cp,
+        Tlc(
+            dir: RUNNER_DIR,
+            model: "TraceRunnerCutGroup",
+            cfg: "\(RUNNER_DIR)/TraceRunnerCutGroup.cfg",
+            meta: "\(a.tmp)/meta-cut-\(name)",
+            workers: 1,
+            heap: "1g",
+            trace: Some(clone(path)),
+            expect: take expect,
+        ),
+    )?
+    let ok = option.is_some(outcome)
+    say(
+        h, "  \(if ok { "PASS" } else { "FAIL" })  \(base_name(path)): \(list.len(rows)) rows, \(tlc.stats(ran.out))",
+    )?
+    if !ok {
+        warn(h, ran.out)?
+    }
+    Ok(ok)
+}
+
 pub fn runner_checks(h: Host, o: Options) -> Result[bool, String] waits {
     let mut c = checks(h, o)
     let cp = if o.list {
@@ -625,7 +692,7 @@ pub fn runner_checks(h: Host, o: Options) -> Result[bool, String] waits {
         None => 4,
     }
     let a = Area(cp: cp, tmp: clone(tmp), workers: workers)
-    if o.trace_only || want(h, mut c, "RunnerGate", "traces")? {
+    if want(h, mut c, "RunnerGate", "traces")? {
         let green = if let Some(report) = o.trace_from_tests {
             fresh_trace(h, report, RUNNER_TRACE_TEST, "\(tmp)/runner-gate-trace-run.ndjson", false)?
         } else if let Some(t) = o.trace {
@@ -635,8 +702,40 @@ pub fn runner_checks(h: Host, o: Options) -> Result[bool, String] waits {
         }
         gate_traces(h, a, mut c, green)?
     }
+    let custom = o.module == Some("RunnerCutGroup") && option.is_some(o.trace)
+    let schedules: List[String] = if custom {
+        ["input"]
+    } else {
+        ["green", "force", "recovery"]
+    }
+    for name in schedules {
+        if !want(h, mut c, "RunnerCutGroup", "traces/\(name)")? {
+            continue
+        }
+        let path = if custom {
+            option.unwrap(clone(o.trace))
+        } else {
+            "\(RUNNER_DIR)/traces/runner-cut-group-trace-\(name).ndjson"
+        }
+        // Unqualified --trace-from-tests remains the nightly head report.
+        if o.module == Some("RunnerCutGroup") {
+            if let Some(report) = o.trace_from_tests {
+                let fresh = fresh_trace(
+                    h,
+                    report, "runner@1/runner/cut_group_trace_\(name)", "\(tmp)/cut-\(name).ndjson",
+                    true,
+                )?
+                if read_text(h, fresh)? != read_text(h, path)? {
+                    return Error("\(path) differs from fresh runner output")
+                }
+            }
+        }
+        if !cut_trace(h, a, name, path)? {
+            fail(mut c, "cut/\(name)")
+        }
+    }
     if o.trace_only {
-        return summary(h, c)
+        return finish(h, mut c)
     }
     say(h, "== baselines (every invariant holds)")?
     for (name, module, spec, laws) in runner_baselines() {

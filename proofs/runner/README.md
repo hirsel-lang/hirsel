@@ -2,7 +2,7 @@
 
 Model-checked specifications of the Runner head's output gate over group commit
 (`core/programs/runner/RUNNER-SPEC.md` H1–H4, V2–V4, §3.1 "Head work"; STORE-SPEC §3.3) and of the
-call-credit controller (§3.1 "Call credit"). They are opt-in, not part of pre-push:
+call-credit controller (§3.1 "Call credit") and multi-store snapshot protocol. They are opt-in, not part of pre-push:
 
 ```sh
 proofs_check runner   # about 8 minutes on 8 workers; proofs/gate/check/README.md defines proofs_check
@@ -10,7 +10,7 @@ proofs_check runner   # about 8 minutes on 8 workers; proofs/gate/check/README.m
 
 TLC is the TLA+ `tla2tools.jar` built from tlaplus 5073dc59 plus `CommunityModules-deps.jar` under `~/.local/opt/fleet-formal`
 (or `$FORMAL_TOOLS`), as for `proofs/store`; nothing is vendored here. `proofs/gate/check/host.hirsel`
-pins both by sha256 (`formal-proofs.yml` fetches them). `--module RunnerGate` or `--module RunnerCredit`
+pins both by sha256 (`formal-proofs.yml` fetches them). `--module RunnerGate`, `--module RunnerCredit` or `--module RunnerCutGroup`
 runs one module's checks. Linux CI runs each `proofs-tla` cell (`proofs/gate`) when its verification
 inputs change since the tested base; Linux full runs all cells nightly.
 
@@ -168,3 +168,88 @@ Gaps in §3.1 and where the model follows the code:
   withdrawals.
 - Not modelled: per-connection σ (one Sig for all), fixed pool and session charges, the reply-max
   refund, epochs and reconnect, the head inbox and Store admission, and multi-item Calls.
+
+## Multi-store snapshots
+
+The `runner-RunnerCutGroup` cell checks the Chandy–Lamport protocol in
+`runner-cut-group.hirsel`, `runner-cut-member.hirsel` and `runner-cut-slot.hirsel`.
+Run the cell locally from the checkout root with the helper in
+`proofs/gate/check/README.md` and the Lean version pinned by the repository.
+
+```sh
+mkdir -p target/proofs-gate
+hirsel test core/programs/runner --package-store core/vendor --frozen --all -j 2 \
+  --filter /cut_group_trace_ --grant Random --grant Stdout --rerun --json > target/proofs-gate/cut.json
+proofs_check runner --module RunnerCutGroup --workers 2 --trace-from-tests target/proofs-gate/cut.json
+lean +"$(cat tools/lean/lean-toolchain)" proofs/runner/CutGroupConservation.lean
+```
+
+### TLC bounds and safety
+
+`RunnerCutGroup.tla` explores two projections from empty state. One races five
+owner IDs at counters 1 and 2 through a member with four non-evicting slots.
+A foreign marker can raise a fence while another wave is active. A higher
+counter from the same owner can supersede an unfinished wave. The other
+projection follows a seven-token transfer on one ordered link, two owner
+attempts, a competing root and an optional intermediate hub. A child borrows
+the parent's entire epoch. A receiver can cut by request, marker or stamped
+delivery. The marker cannot overtake the pre-cut prefix.
+
+| Check | Failure it detects |
+|---|---|
+| `CausalCut` | A post-cut delivery leaks into the snapshot, or the two balances and channel log lose or duplicate the transfer. |
+| `SingleOpen`, `Watermarks` | Two waves record at a member or hub, a fifth owner displaces a slot, or a remembered counter regresses or reopens. |
+| `AtomicCAS`, `NestedEpoch` | An install lacks a seal, a stale clear loses a successor, or a sealed child belongs to another epoch. |
+| `Recovery`, `CleanAbandon` | The next counter rewinds, a volatile timer outlives its wave, an acknowledged recovery leaves that member recording, or an abandoned wave installs. |
+
+An owner crash may occur in either phase. `Clear` and `Abandon` can occur
+separately, including a lost notification. `RecoverOwner` models a successful
+clear and notification together. Member restart discards open work and its
+timer, retaining the durable fences. Deadlines are nondeterministic expiry
+events. The model assumes atomic durable Store transactions and abstracts
+away the clock value, transport bytes, roster digest, resource limits and
+resolution retries. These are safety checks, with no fairness or eventual
+completion claim.
+
+The baseline closes at 64,950 generated and 17,222 distinct states. The checker
+requires each of the eleven cut mutants in `mutants.txt` to violate its named
+invariant. Four witnesses reach a nested installation with an in-flight debit,
+a forced cut followed by install, refusal of a fifth owner, and an installation
+after recovery of a sealed predecessor.
+
+### Implementation observations
+
+`runner-cut-group-trace-law.hirsel` uses Memory Stores and the runner law's
+version resolver. The exchange tests run `cut_group_with` and read back installed
+rows, member snapshots and channel logs. The recovery test opens a real owner
+row, invokes `cut_owner_recover` and tries a stale CAS. It simulates interruption
+at the API boundary. No process or disk crash is injected.
+
+| Trace suffix | Observations | Rows | TLC states |
+|---|---|---:|---:|
+| `green` | A debit arrives after the receiver cut and before the marker. The installed snapshot holds 93 + 50 + 7. | 8 | 10 |
+| `force` | The stamp forces the snapshot before delivery. The live receiver holds 57, the snapshot holds 50 and the log is empty. | 6 | 8 |
+| `recovery` | A rival is busy, the abandoned counter stays fenced and its clear fails against counter 2. | 7 | 8 |
+
+`TraceRunnerCutGroup.tla` requires each row to enable a matching transition.
+The unobserved seal adds one step before install. The checker also requires a
+closed search at the full replay depth. CI compares freshly executed output
+byte for byte with the three committed NDJSON files. For an individual capture
+use `proofs_check runner --module RunnerCutGroup --trace-only --trace PATH`.
+
+### Lean induction
+
+`CutGroupConservation.lean` checks arbitrary finite histories. On each FIFO
+link, `prefixAccounting` partitions the sent prefix into the receiver snapshot,
+the ordered log and the pending suffix. At closure `causalCut` removes the
+empty suffix. Equality of message lists preserves identity, order and
+multiplicity. `oneEpoch` and `nestedCut` lift the check through arbitrary hub
+trees. Given a roster containing each of K leaves once and the local debit
+and credit rule, `conservation` sums every inbound log exactly once.
+
+For arbitrary natural counters and owner IDs, `fourSlots`, `singleOpen`,
+`competingRoot`, `monotone`, `fenced` and `restartFence` cover admission,
+competing stamps and any number of restarts. These results concern admitted
+waves. They do not relax the implementation's 64-leaf or depth-four limits.
+Lean prints dependencies and rejects local axioms or theorem dependencies
+outside `propext`, `Classical.choice` and `Quot.sound`.
