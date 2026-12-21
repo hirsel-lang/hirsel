@@ -108,18 +108,20 @@ the checker, models or fixtures.
 for every registered claim. Give it the resident standalone compiler's
 `evidence.json` and independently placed `image` under each claim name
 in the second directory grant. Keep the exact bytes from each request.
-For example, the input tree for the compiler claims is
+For the registered compiler and Store claims the input tree is
 
 ```text
 inputs/liveness.bitmap/{evidence.json,image}
 inputs/member.power_of_two/{evidence.json,image}
+inputs/store.sequence_successor/{evidence.json,image}
 ```
 
 Use the `lake` profile above and pin the trusted offline verifier as
 `recheck` with the same `repo` directory. Install its pinned shared base
 and checker as described below. The test can run outside Git with just
-the checker package, `proofs/checked-ir`, `compiler/hirsel-compiler/verify.json`,
-the two input pairs and the installed tools.
+the checker package, `proofs/checked-ir`, the `verify.json` files from
+`compiler/hirsel-compiler` and `core/programs/store`, the three input pairs
+and the installed tools.
 
 ```bash
 hirsel run proofs/gate/check --frozen --grant Stdout --grant Stderr \
@@ -129,10 +131,55 @@ hirsel run proofs/gate/check --frozen --grant Stdout --grant Stderr \
 
 The test builds the contract against its own evidence, checks the exact
 shared export prefix and stages only the compressed proof suffix. It
-requires a verified theorem on the original image and the image mismatch
-diagnostic on a same-length copy with one changed byte. A missing checker
-cannot satisfy either assertion. Generated guard variants exercise the
+requires a verified theorem on the original image, then twice rejects a
+same-length image with one changed byte and a missing evidence file. It
+rechecks the original pair after restoring the scratch file. A missing checker
+cannot satisfy these assertions. Generated guard variants exercise the
 checked evaluator separately and never enter a submitted proof bundle.
+
+### What passed at 65 names?
+
+Run `lean evidence` above. The [bitmap example](evidence.hirsel) prints each
+diagnostic as a line and a `hirsel.verify.explain.v1` document from the same
+assessment. For the small controls alone, run
+`hirsel test proofs/gate/check --all --filter bitmap_boundaries --rerun -j 2`.
+
+The [claim](../../../compiler/hirsel-compiler/verify.json) covers
+[`words_for` and `tail_mask`](../../../compiler/hirsel-compiler/liveness.hirsel).
+The [rule](../../checked-ir/CheckedIR/TypedClaim.lean) requires the mask's
+second argument to be the minimum word count for the first, with at least
+one word even for zero names. Passing an arbitrary row length falls outside
+that guarantee.
+
+* **Concrete run.** The [native law](../../../compiler/hirsel-compiler/tests/evidence_laws.hirsel)
+  calls both functions at 0, 64 and 65 names. Run it with
+  `hirsel test compiler/hirsel-compiler --libraries core --all --grant Fs --exact local/hirsel_compiler@0/laws/bitmap_row_boundary --rerun -j 2`.
+  At 65 it gets two words and a last-word mask of 1. The separate scalar
+  replay agrees on those values. Matching every sampled input still leaves
+  the universal claim inconclusive.
+* **Search.** Start at 63 and add a name up to 65. Depth 2 leaves 65
+  unexpanded. The depth budget ran out. Depth 3 closes the same graph with
+  empty coverage for three words. Both are inconclusive for the full claim,
+  for different reasons. A cyclic scalar fixture instead yields `unsupported`.
+* **Counterexample.** The one-word fixture agrees through 64, then returns
+  1 at 65 where 2 is required. This refutes the fixture alone. Neither
+  negative fixture enters the proof.
+
+Inspect the exact image and proof left by the gate with the installed verifier.
+
+```bash
+d=target/proofs-gate/work/checked-ir/hirsel.claim.liveness.bitmap.v2
+hirsel verify --recheck "$d" --only liveness.bitmap --image "$d/image" --explain --json
+```
+
+`provenance` checks the binding to the separately supplied image. Compare
+the image SHA-256 in `checked_dependencies` with `sha256sum "$d/image"`.
+`CheckedIR.fileProof` covers `termination`, `words_for_spec`, `tail_mask_spec`
+and `liveness_bitmap_composed` together. The rows share the placement and
+direct x86-64 code generation assumptions and the Lean kernel policy
+(`propext`, `Classical.choice`, `Quot.sound`). Repeated dependencies describe
+the combined check. With `facts_used` null, the checker attributes no minimal
+set of facts to any individual row.
 
 ## Producing a candidate
 

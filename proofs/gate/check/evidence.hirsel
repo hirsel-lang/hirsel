@@ -63,11 +63,186 @@ fn evidence_test(
     let Verified = offline(h, dir, c, "image")? else {
         return Error("original image did not verify for \(c.id)")
     }
-    let ProofFailed(why) = offline(h, dir, c, "stale")? else {
-        return Error("expected a stale image rejection for \(c.id)")
+    if c.id == "hirsel.claim.liveness.bitmap.v2" {
+        let doc = parse_json(read_text(h, "\(dir)/evidence.json")?)?
+        for a in bitmap_examples(c, items(doc, "definitions"))? {
+            let (line, explanation) = bitmap_views(c, r, a)
+            say(h, line)?
+            say(h, render(explanation))?
+        }
     }
-    if why != "the image is not the one the evidence names" {
-        return Error("wrong stale image rejection for \(c.id): \(why)")
+    let path = "\(dir)/evidence.json"
+    let raw = read_text(h, path)?
+    for _ in 0 .. 2u64 {
+        let ProofFailed(why) = offline(h, dir, c, "stale")? else {
+            return Error("expected a stale image rejection for \(c.id)")
+        }
+        if why != "the image is not the one the evidence names" {
+            return Error("wrong stale image rejection for \(c.id): \(why)")
+        }
+        std.file.remove(h.root, path) ?=> |_| "cannot omit scratch evidence"
+        let missing = offline(h, dir, c, "image")
+        write_text(h, path, raw)?
+        let InvalidInput(reason) = missing? else {
+            return Error("expected missing evidence refusal for \(c.id)")
+        }
+        if !string.starts_with(reason, "cannot read evidence ") {
+            return Error("wrong missing evidence refusal for \(c.id): \(reason)")
+        }
     }
-    say(h, "PASS \(c.id) pinned export, offline proof and stale image rejection")
+    let Verified = offline(h, dir, c, "image")? else {
+        return Error("restored evidence did not verify for \(c.id)")
+    }
+    say(
+        h, "PASS \(c.id) verified, rejected stale image and missing evidence twice, verified restored inputs",
+    )
+}
+
+fn scalar_fixture(mask: bool, insts: String, result_id: u64, cycle: bool) -> Result[J, String] {
+    let p =
+        "{\"type\":{\"kind\":\"int\",\"name\":\"u64\",\"width\":64,\"signed\":false,\"words\":1},\"mode\":\"plain\",\"words\":1,\"by_address\":false}"
+    let params = if mask {
+        "\(p),\(p)"
+    } else {
+        clone(p)
+    }
+    let arity = if mask {
+        2u64
+    } else {
+        1u64
+    }
+    let name = if mask {
+        "tail_mask"
+    } else {
+        "words_for"
+    }
+    let Arr(ops) = parse_json(insts)? else {
+        return Error("bad fixture")
+    }
+    let mut origins: List[J] = []
+    for _ in ops {
+        list.push(mut origins, Obj([("site", num(1))]))
+    }
+    let term = if cycle {
+        "{\"kind\":\"jump\",\"edge\":0}"
+    } else {
+        "{\"kind\":\"return\",\"values\":{\"start\":2,\"len\":1}}"
+    }
+    parse_json(
+        "{\"selector\":\"liveness.\(name)\",\"definition\":{\"unit\":\"liveness\",\"name\":\"\(name)\"},\"signature\":{\"waits\":false,\"entry_params\":\(arity),\"params\":[\(params)],\"result\":{\"type\":{\"kind\":\"int\",\"name\":\"u64\",\"width\":64,\"signed\":false,\"words\":1},\"words\":1,\"known_constants\":[]}},\"body\":{\"values\":9,\"pool\":[0,1,\(result_id)],\"insts\":\(insts),\"origins\":\(render(Arr(take origins))),\"sites\":[\"scalar.hirsel:4:5\"],\"raises\":[0,0],\"addresses\":[],\"steps\":[],\"calls\":[],\"args\":[],\"arms\":[],\"edges\":[{\"target\":0,\"args\":{\"start\":0,\"len\":\(arity)}}],\"blocks\":[{\"params\":{\"start\":0,\"len\":\(arity)},\"insts\":{\"start\":0,\"len\":\(list.len(ops))},\"term\":\(term)},{\"params\":{\"start\":0,\"len\":0},\"insts\":{\"start\":0,\"len\":0},\"term\":{\"kind\":\"propagate\"}}]}}",
+    )
+}
+
+fn bitmap_frontier(depth: u64) -> Result[Assessment, String] {
+    let model: std.model.Model[
+        u64,
+        u64,
+    ] = std.model.Model(
+        init: [63],
+        start: 63,
+        actions: fn(n: u64, mut out: List[u64]) {
+            if n < 65 {
+                list.push(mut out, n + 1)
+            }
+        },
+        step: fn(_n: u64, next: u64) -> u64 {
+            next
+        },
+        done: fn(n: u64) -> bool {
+            n == 65
+        },
+        always: [],
+        sometimes: [
+            std.model.Sometimes(
+                label: "three words",
+                holds: fn(n: u64) -> bool {
+                    let (_, w) = replay_target("words_for_spec", n)
+                    w == 3
+                },
+            ),
+        ],
+        sometimes_step: [],
+        show: fn(n: u64, mut out: String) {
+            string.push(mut out, "\(n)")
+        },
+    )
+    let bounds = std.model.Bounds(depth: depth, states: 4, step_steps: 10000, step_bytes: 65536)
+    match std.model.explore(model, bounds, Counts) {
+        ToDepth(stats, Depth, path) => {
+            let n = 63 + list.len(path.choices)
+            Ok(assessment(
+                Inconclusive, "depth budget exhausted at \(stats.depth), frontier open at n=\(n)",
+            ))
+        },
+        Failed(f) => {
+            let Unwitnessed(label) = std.model.kind(f) else {
+                return Error("unexpected bitmap model failure")
+            }
+            Ok(assessment(Inconclusive, "empty coverage for \(label) over 63..65 inclusive"))
+        },
+        _ => Error("unexpected bitmap frontier"),
+    }
+}
+
+fn bitmap_views(c: Requirement, r: Registry, a: Assessment) -> (String, J) {
+    ("\(c.id) \(verdict_name(a.verdict)) — \(a.reason)", explain(c, r, a))
+}
+
+fn bitmap_examples(c: Requirement, defs: List[J]) -> Result[List[Assessment], String] {
+    let mut actual = replay(c, defs)?
+    let Inconclusive = actual.verdict else {
+        return Error("expected matching scalar replay")
+    }
+    if list.len(actual.observations) != 2 {
+        return Error("missing bitmap replay")
+    }
+    for o in actual.observations {
+        if list.len(o.samples) != list.len(boundary_inputs(false)) {
+            return Error("incomplete bitmap replay")
+        }
+    }
+    let words = clone(actual.observations[0].samples[5])
+    let mask = clone(actual.observations[1].samples[5])
+    if nums_at(words, "inputs") != [65u64]
+        || num_at(words, "observed") != Some(2)
+        || nums_at(mask, "inputs") != [65u64, 2]
+        || num_at(mask, "observed") != Some(1) {
+        return Error("wrong bitmap boundary result")
+    }
+    actual
+        .reason =
+        "words_for(65) returned 2 and tail_mask(65, 2) returned 1. Matching samples prove no universal goal."
+    let mut examples: List[Assessment] = [take actual]
+    for a in bitmap_controls(c, defs[1])? {
+        list.push(mut examples, clone(a))
+    }
+    Ok(take examples)
+}
+
+fn bitmap_controls(c: Requirement, mask: J) -> Result[List[Assessment], String] {
+    let mut examples: List[Assessment] = [bitmap_frontier(2)?, bitmap_frontier(3)?]
+    let constant = scalar_fixture(
+        false,
+        "[{\"kind\":\"const\",\"result\":1,\"bits\":1}]",
+        1,
+        false,
+    )?
+    let mut wrong = replay(c, [take constant, clone(mask)])?
+    let Counterexample = wrong.verdict else {
+        return Error("constant row escaped replay")
+    }
+    let last = list.len(wrong.observations[0].samples) - 1
+    let bad = clone(wrong.observations[0].samples[last])
+    let Some(want) = num_at(bad, "expected") else {
+        return Error("missing expected count")
+    }
+    let Some(got) = num_at(bad, "observed") else {
+        return Error("missing observed count")
+    }
+    let inputs = nums_at(bad, "inputs")
+    wrong.reason = "constant fixture words_for(\(inputs[0])) returned \(got), expected \(want)"
+    list.push(mut examples, take wrong)
+    let cycle = scalar_fixture(false, "[]", 0, true)?
+    list.push(mut examples, replay(c, [take cycle, clone(mask)])?)
+    Ok(take examples)
 }
