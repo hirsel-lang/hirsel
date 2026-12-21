@@ -492,15 +492,8 @@ fn burst_loop(
                     }
                 }
             } else if distance == 1 {
-                let v: Simd[u8, 16] = simd.splat(out[src])
-                list.set_lanes(mut out, pos, v)
-                if length > 16 {
-                    let mut i: u64 = 16
-                    while i < length {
-                        list.set_lanes(mut out, pos + i, v)
-                        i += 16
-                    }
-                }
+                let byte = out[src]
+                list.fill_slice(mut out, pos, length, byte)
             } else if distance == 2 {
                 let p: u16 = list.word_le(out, src)
                 let v16: Simd[u16, 8] = simd.splat(p)
@@ -668,7 +661,10 @@ fn burst_loop(
         let contig = pos - contig_start
         if distance <= contig {
             let src = pos - distance
-            if distance >= length {
+            if distance == 1 {
+                let byte = out[src]
+                list.fill_slice(mut out, pos, length, byte)
+            } else if distance >= length {
                 list.copy_within(mut out, src, pos, length)
             } else {
                 for i in 0 .. length {
@@ -766,52 +762,52 @@ fn sum_i32x8(v: Simd[i32, 8]) -> u64 noalloc {
 }
 
 fn adler(mut a: u32, mut b: u32, out: Bytes, lo: u64, hi: u64) noalloc {
-    let mut start = lo
-    let mask_lo: Simd[u16, 16] = simd.splat(255u16)
-    let ones: Simd[i16, 16] = simd.splat(1i16)
-    let w_even: Simd[i16, 16] = simd.from(ADLER_EVEN)
-    let w_odd: Simd[i16, 16] = simd.from(ADLER_ODD)
+    let mut at = lo
     let mut a64: u64 = int.widen(a)
     let mut b64: u64 = int.widen(b)
-    while start < hi {
-        let chunk = order.min(hi - start, 5536)
-        let blocks = chunk / 32
-        if blocks > 0 {
-            let mut va: Simd[i32, 8] = simd.splat(0i32)
-            let mut vba: Simd[i32, 8] = simd.splat(0i32)
-            let mut vb: Simd[i32, 8] = simd.splat(0i32)
-            let mut p = start
-            let vec_end = start + blocks * 32
-            while p < vec_end {
-                let raw: Simd[u8, 32] = list.lanes(out, p)
-                let u16s: Simd[u16, 16] = simd.cast(raw)
-                let even: Simd[i16, 16] = simd.cast(u16s & mask_lo)
-                let odd: Simd[i16, 16] = simd.cast(u16s >> 8)
-                let chunk_a = simd.madd_i16(simd.wrapping_add(even, odd), ones)
-                let wb = simd.wrapping_add(simd.madd_i16(even, w_even), simd.madd_i16(odd, w_odd))
-                vba = simd.wrapping_add(vba, va)
-                va = simd.wrapping_add(va, chunk_a)
-                vb = simd.wrapping_add(vb, wb)
-                p += 32
-            }
-            let sum_a = sum_i32x8(va)
-            let sum_ba = sum_i32x8(vba)
-            let sum_b = sum_i32x8(vb)
-            b64 = b64 + a64 * (blocks * 32) + sum_ba * 32 + sum_b
-            a64 = a64 + sum_a
-            start = vec_end
+    while hi - at >= 32 {
+        // Each 16-bit column holds at most 128 * 255. Adjacent columns
+        // fit in u16 together, so no carry can cross a packed boundary.
+        let n = order.min((hi - at) / 32, 128) * 32
+        let end = at + n
+        let mask: Simd[u64, 4] = simd.splat(0x00ff00ff00ff00ff)
+        let pairs: Simd[u64, 4] = simd.splat(0x0000ffff0000ffff)
+        let mut even: Simd[u64, 4] = simd.splat(0)
+        let mut odd: Simd[u64, 4] = simd.splat(0)
+        let mut prior: Simd[u64, 4] = simd.splat(0)
+        while at < end {
+            let raw: Simd[u8, 32] = list.lanes(out, at)
+            let word: Simd[u64, 4] = simd.cast(raw)
+            let columns = simd.wrapping_add(even, odd)
+            prior = simd.wrapping_add(
+                prior,
+                simd.wrapping_add(columns & pairs, (columns >> 16) & pairs),
+            )
+            even = simd.wrapping_add(even, word & mask)
+            odd = simd.wrapping_add(odd, (word >> 8) & mask)
+            at += 32
         }
-        let end = start + (chunk - blocks * 32)
-        for i in start .. end {
-            a64 += int.widen(out[i])
-            b64 += a64
-        }
-        a64 = a64 % 65521
-        b64 = b64 % 65521
-        start = end
+        let columns = simd.wrapping_add(even, odd)
+        let total: Simd[
+            i32,
+            8,
+        ] = simd.cast(simd.wrapping_add(columns & pairs, (columns >> 16) & pairs))
+        let even16: Simd[i16, 16] = simd.cast(even)
+        let odd16: Simd[i16, 16] = simd.cast(odd)
+        let weighted = simd.wrapping_add(
+            simd.madd_i16(even16, simd.from(ADLER_EVEN)),
+            simd.madd_i16(odd16, simd.from(ADLER_ODD)),
+        )
+        let previous: Simd[i32, 8] = simd.cast(prior)
+        b64 = (b64 + a64 * n + sum_i32x8(simd.wrapping_add(previous << 5, weighted))) % 65521
+        a64 = (a64 + sum_i32x8(total)) % 65521
     }
-    a = int.narrow(a64)
-    b = int.narrow(b64)
+    for i in at .. hi {
+        a64 += int.widen(out[i])
+        b64 += a64
+    }
+    a = int.narrow(a64 % 65521)
+    b = int.narrow(b64 % 65521)
 }
 
 // Tight zero-spill hash-chain matcher for at (with at + 4 <= end and first > floor).
