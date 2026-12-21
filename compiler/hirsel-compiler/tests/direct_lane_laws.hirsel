@@ -2162,3 +2162,256 @@ fn direct_lanes_and_set_lanes_fuse_16_byte_transfers_and_match_scalar() {
         #|
     assert(rn_gave(rt_src, 42, ""))
 }
+
+@test
+fn direct_u8_fill_uses_word_stores_and_matches_scalar_every_length() {
+    let fill_within_src =
+        #|fn f(mut b: Bytes, n: u64, v: u8) -> bool noalloc {
+        #|    list.fill_within(mut b, n, v)
+        #|}
+        #|
+    let fill_slice_src =
+        #|fn f(mut b: Bytes, at: u64, n: u64, v: u8) noalloc {
+        #|    list.fill_slice(mut b, at, n, v)
+        #|}
+        #|
+    for src in [fill_within_src, clone(fill_slice_src)] {
+        let bodies = cost_bodies(src)
+        let b = view bodies[0]
+        let mut saw8 = false
+        let mut saw4 = false
+        let mut saw2 = false
+        let mut saw1 = false
+        for step in b.steps {
+            if let ir.Lane(offset: 0, width: w, signed: false) = step {
+                if w == 8 { saw8 = true }
+                if w == 4 { saw4 = true }
+                if w == 2 { saw2 = true }
+                if w == 1 { saw1 = true }
+            }
+        }
+        assert(saw8 && saw4 && saw2 && saw1)
+        let _ = x86_native_member(src, false)
+        let ap = arm_plan_of(b)
+        assert(direct_check.arm_plan(b, ap) == Ok(()))
+        let Ok(_) = direct_aarch64.encode(ap, 0, 0) else {
+            fail("aarch64 u8 fill encoding refused")
+        }
+    }
+    // fill_slice should only reference list_at once (for range_within, never inside a byte loop).
+    let fs_bodies = cost_bodies(fill_slice_src)
+    let mut fs_list_at = 0u64
+    for call in fs_bodies[0].calls {
+        if let ir.Runtime(r) = call.callee && ir.spelled(fs_bodies[0], r, "list_at") {
+            fs_list_at += 1
+        }
+    }
+    assert(fs_list_at == 1)
+
+    // Oracle parity in rn_vm across every length 0..64, aligned/unaligned start offsets,
+    // multiple byte values, guard bytes before/after, list.fill, list.fill_within, and list.fill_slice.
+    let parity_src =
+        #|fn main() -> u64 {
+        #|    let vals: List[u8] = [0x00, 0x01, 0x7F, 0x80, 0xA5, 0xFF]
+        #|    for n in 0u64 .. 65 {
+        #|        let v = vals[n % 6]
+        #|        // list.fill with prefix offset 0..8
+        #|        let pre = n % 9
+        #|        let mut a: Bytes = list.with_capacity(pre + n + 8)
+        #|        for i in 0u64 .. pre {
+        #|            list.push(mut a, 0x3C)
+        #|        }
+        #|        list.fill(mut a, n, v)
+        #|        list.push(mut a, 0x5A)
+        #|        if list.len(a) != pre + n + 1 { return 1 }
+        #|        for i in 0u64 .. pre {
+        #|            if a[i] != 0x3C { return 2 }
+        #|        }
+        #|        for i in 0u64 .. n {
+        #|            if a[pre + i] != v { return 3 }
+        #|        }
+        #|        if a[pre + n] != 0x5A { return 4 }
+        #|
+        #|        // list.fill_within exact fit and overflow rejection
+        #|        let mut w: Bytes = list.with_capacity(pre + n)
+        #|        for i in 0u64 .. pre {
+        #|            list.push(mut w, 0x69)
+        #|        }
+        #|        if !list.fill_within(mut w, n, v) { return 5 }
+        #|        if list.fill_within(mut w, 1, 0x11) { return 6 }
+        #|        if list.len(w) != pre + n { return 7 }
+        #|        for i in 0u64 .. pre {
+        #|            if w[i] != 0x69 { return 8 }
+        #|        }
+        #|        for i in 0u64 .. n {
+        #|            if w[pre + i] != v { return 9 }
+        #|        }
+        #|
+        #|        // list.fill_slice surrounded by guard bytes at offsets 0..8
+        #|        let total = 8 + n + 8
+        #|        let mut s: Bytes = list.new()
+        #|        list.fill(mut s, total, 0xC3)
+        #|        let at = n % 8
+        #|        list.fill_slice(mut s, at, n, v)
+        #|        for i in 0u64 .. total {
+        #|            let want = if i >= at && i < at + n { v } else { 0xC3 }
+        #|            if s[i] != want { return 10 }
+        #|        }
+        #|    }
+        #|    42
+        #|}
+        #|
+    assert(rn_gave(parity_src, 42, ""))
+
+    // Machine-code parity on AArch64 for list.fill_slice zero-length no-write and bounds traps.
+    let arm_fs =
+        #|fn f(mut b: Bytes, at: u64, n: u64, v: u8) -> u64 noalloc {
+        #|    list.fill_slice(mut b, at, n, v)
+        #|    list.len(b)
+        #|}
+        #|
+    let link = source_link(arm_fs)
+    let entry = link.starts[1]
+    for (len, at) in [(0u64, 0u64), (16, 0), (16, 7), (16, 16)] {
+        let mut page: Bytes = list.new()
+        list.fill(mut page, len, 0xAA)
+        let ptr = native.STATE - len
+        let ran = execute_on(
+            link.image,
+            [HEAP + 8, ptr, len, len],
+            page,
+            entry,
+            [HEAP, at, 0, 0xA5],
+            1000,
+            512,
+        )
+        let x = returned(take ran)
+        assert(x[0] == len && x[1] == 0)
+    }
+    for (len, at, n) in [
+        (0u64, 0u64, 1u64),
+        (0, 1, 0),
+        (16, 17, 0),
+        (16, 10, 7),
+        (16, int.U64_MAX, 1),
+        (16, 1, int.U64_MAX),
+    ] {
+        let mut page: Bytes = list.new()
+        list.fill(mut page, len, 0xAA)
+        let ptr = native.STATE - len
+        let ran = execute_on(
+            link.image,
+            [HEAP + 8, ptr, len, len],
+            page,
+            entry,
+            [HEAP, at, n, 0x55],
+            1000,
+            512,
+        )
+        assert(ran == Trapped(pc: link.starts[2]))
+    }
+}
+
+@test
+fn direct_word_loads_and_stores_use_single_width_access_and_match_scalar() {
+    for w in [1u8, 2, 4, 8] {
+        for prefix in ["u", "i"] {
+            for order in ["le", "be"] {
+                let t = "\(prefix)\(w * 8)"
+                let set_src =
+                    "fn f(mut b: Bytes, at: u64, x: \(t)) noalloc {\n    list.set_word_\(order)(mut b, at, x)\n}\n"
+                let bodies = cost_bodies(set_src)
+                let b = view bodies[0]
+                let mut lanes = 0u64
+                for step in b.steps {
+                    match step {
+                        ir.Lane(offset: 0, width: width, signed: false) => {
+                            assert(width == w)
+                            lanes += 1
+                        }
+                        ir.Byte(_) => fail("byte assembly in word store"),
+                        _ => (),
+                    }
+                }
+                assert(lanes == 1)
+                let mut list_at_calls = 0u64
+                for call in b.calls {
+                    if let ir.Runtime(r) = call.callee && ir.spelled(b, r, "list_at") {
+                        list_at_calls += 1
+                    }
+                }
+                assert(list_at_calls == 1)
+                let plan = plan_of(b)
+                assert(direct_check.plan(b, plan) == Ok(()))
+                let mut narrow = 0u64
+                for block in plan.blocks {
+                    for op in block.ops {
+                        if let machine.StoreNarrow(width: width, ..) = op {
+                            assert(width == w)
+                            narrow += 1
+                        }
+                    }
+                }
+                assert(w == 8 && narrow == 0 || w < 8 && narrow == 1)
+                let _ = encoded(plan, 0, 0)
+                let ap = arm_plan_of(b)
+                assert(direct_check.arm_plan(b, ap) == Ok(()))
+                let Ok(_) = direct_aarch64.encode(ap, 0, 0) else {
+                    fail("aarch64 word store encoding refused")
+                }
+            }
+        }
+    }
+
+    // Round-trip LE/BE word loads and stores (set_word_* and put_word_*) across offsets 0..64.
+    let rt_src =
+        #|fn main() -> u64 {
+        #|    let mut b: Bytes = list.new()
+        #|    list.fill(mut b, 64, 0xEE)
+        #|    for at in 0u64 .. 56 {
+        #|        let v16: u16 = int.narrow(0x8100 + at * 37)
+        #|        let v32: u32 = int.narrow(0x91827300 + at * 131)
+        #|        let v64: u64 = 0x8070605040302000 + at * 997
+        #|        list.set_word_le(mut b, at, v16)
+        #|        if list.word_le::[u16](b, at) != v16 { return 1 }
+        #|        if b[at] != int.narrow(v16 & 255) || b[at + 1] != int.narrow(v16 >> 8) { return 2 }
+        #|        list.set_word_be(mut b, at, v16)
+        #|        if list.word_be::[u16](b, at) != v16 { return 3 }
+        #|        if b[at] != int.narrow(v16 >> 8) || b[at + 1] != int.narrow(v16 & 255) { return 4 }
+        #|        list.set_word_le(mut b, at, v32)
+        #|        if list.word_le::[u32](b, at) != v32 { return 5 }
+        #|        list.set_word_be(mut b, at, v32)
+        #|        if list.word_be::[u32](b, at) != v32 { return 6 }
+        #|        list.set_word_le(mut b, at, v64)
+        #|        if list.word_le::[u64](b, at) != v64 { return 7 }
+        #|        list.set_word_be(mut b, at, v64)
+        #|        if list.word_be::[u64](b, at) != v64 { return 8 }
+        #|        let s16: i16 = -12345
+        #|        let s32: i32 = -123456789
+        #|        list.set_word_le(mut b, at, s16)
+        #|        if list.word_le::[i16](b, at) != s16 { return 9 }
+        #|        list.set_word_be(mut b, at, s16)
+        #|        if list.word_be::[i16](b, at) != s16 { return 10 }
+        #|        list.set_word_le(mut b, at, s32)
+        #|        if list.word_le::[i32](b, at) != s32 { return 11 }
+        #|        list.set_word_be(mut b, at, s32)
+        #|        if list.word_be::[i32](b, at) != s32 { return 12 }
+        #|    }
+        #|    let mut out: Bytes = list.new()
+        #|    list.put_word_le(mut out, 0x1234u16)
+        #|    list.put_word_be(mut out, 0x1234u16)
+        #|    list.put_word_le(mut out, 0x11223344u32)
+        #|    list.put_word_be(mut out, 0x11223344u32)
+        #|    list.put_word_le(mut out, 0x0102030405060708u64)
+        #|    list.put_word_be(mut out, 0x0102030405060708u64)
+        #|    if list.word_le::[u16](out, 0) != 0x1234 { return 13 }
+        #|    if list.word_be::[u16](out, 2) != 0x1234 { return 14 }
+        #|    if list.word_le::[u32](out, 4) != 0x11223344 { return 15 }
+        #|    if list.word_be::[u32](out, 8) != 0x11223344 { return 16 }
+        #|    if list.word_le::[u64](out, 12) != 0x0102030405060708 { return 17 }
+        #|    if list.word_be::[u64](out, 20) != 0x0102030405060708 { return 18 }
+        #|    42
+        #|}
+        #|
+    assert(rn_gave(rt_src, 42, ""))
+}
