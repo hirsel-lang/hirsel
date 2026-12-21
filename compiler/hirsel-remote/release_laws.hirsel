@@ -488,36 +488,199 @@ fn release_checkpoint_requires_source_authority_for_each_demanded_page(
     Ok(())
 }
 
+pkg fn loopback_trust(public: Bytes, authority: String) -> ReleaseTrust {
+    let mut trust = fixture_authority(public)
+    trust.origin = "https://\(authority)"
+    take trust
+}
+
+fn example_snapshot(
+    trust: ReleaseTrust,
+) -> Result[(Bytes, cli.compiler_flags_core.ReleaseQuery), String] {
+    let commands = cli.table.table()
+    let (request, build) = fixture_options(commands, ["build", ".", "--release", "--locked"], b"")?
+    let capture = fixture_capture("[]", "pub fn main() {}\n")
+    let Some(
+        take query,
+    ) = cli.compiler_flags_core.release_query(
+        commands,
+        request,
+        build,
+        ".",
+        capture,
+        b"",
+        4096,
+        compiler.check.portable_release,
+    )? else {
+        return Error("ineligible fixture")
+    }
+    let options = release_options(ReleaseOptions(
+        entry: clone(build.entry),
+        grants: clone(build.grants),
+        root_limit: build.root_limit,
+        member: ".",
+        page: build.native.page,
+        flags: [("--release", None), ("--locked", None)],
+    ))?
+    let mut raw = snapshot_manifest(trust, 4096, options, capture)?
+    list.append(mut raw, options)
+    list.append(mut raw, capture)
+    Ok((take raw, take query))
+}
+
+fn example_frame(
+    raw: Bytes,
+    trust: ReleaseTrust,
+    query: cli.compiler_flags_core.ReleaseQuery,
+) -> Result[Bytes, String] {
+    let done = release_result(raw, trust, query, b"", fixture_image(), b"dependencies", b"layout")?
+    let mut frame = b"HIRPUB\x01\x01"
+    list.put_word_le(mut frame, list.len(raw))
+    list.put_word_le(mut frame, list.len(done))
+    list.append(mut frame, raw)
+    list.append(mut frame, done)
+    Ok(take frame)
+}
+
+@test
+fn snapshot_requires_exact_pins_sizes_and_content(random: Random) -> Result[(), String] {
+    let mut public: Bytes = list.with_capacity(32)
+    let _ = secret.sign_key(Ed25519, random, "sign(ed25519)", mut public) ?=> |_| "no key"
+    let trust = fixture_authority(public)
+    let (take owned, q) = example_snapshot(trust)?
+    let mut raw = take owned
+    let split = check_snapshot(raw, trust, 4096)?
+    assert(result.is_err(check_snapshot(raw, trust, 4095)))
+    let _ = example_frame(raw, trust, q)?
+    for i in [0u64, 7, 8, 40, 72, 111, 112, 120, 152, 160, 192, split, list.len(raw) - 1] {
+        raw[i] ^= 1
+        assert(result.is_err(check_snapshot(raw, trust, 4096)))
+        raw[i] ^= 1
+    }
+    assert(result.is_err(release_result(raw, trust, q, b"different", fixture_image(), [], [])))
+    assert(result.is_err(release_result(raw, trust, q, b"", b"HIRPART\x01", [], [])))
+    list.push(mut raw, 0)
+    assert(result.is_err(check_snapshot(raw, trust, 4096)))
+    Ok(())
+}
+
 pkg fn exercise_release(
     s: client.Session,
     random: Random,
     key: Secret[Bytes],
     public: Bytes,
 ) -> Result[(), String] waits {
-    let mut trust = fixture_authority(public)
-    let q = (digest(b"driver"), digest(b"plan"), digest(b"tree"), 4096u64)
-    let wrong = release_action(trust, q)?
+    let trust = loopback_trust(public, s.peer.authority)
+    let (raw, q) = example_snapshot(trust)?
+    let action = release_action(trust, q)?
+    let wrong = release_action(fixture_authority(public), q)?
     let Error(reason) = lookup_release(s, wrong) else {
         return Error("sent an action to the wrong origin")
     }
     assert(reason == "unexpected release origin")
-    trust.origin = "https://\(s.peer.authority)"
-    let action = release_action(trust, q)?
-    let image = fixture_image()
-    let binary = object_name(action, 0, digest(image))
-    upload(s, random, key, std.hex.encode(binary), clone(binary), image)?
-    upload(
+    let split = check_snapshot(raw, trust, 4096)?
+    let options = list.slice(raw, MANIFEST_SIZE, split)
+    let capture = list.slice(raw, split, list.len(raw))
+    let mut foreign = clone(trust)
+    let mut other: Bytes = list.with_capacity(32)
+    let other_key = secret.sign_key(Ed25519, random, "sign(ed25519)", mut other)
+        ?=> |_| "no second key"
+    foreign.builder.identity = std.hex.encode(other)
+    let Error(
+        client.Invalid(_),
+    ) = client.release_attempt(s, random, foreign, 4096, options, capture) else {
+        return Error("wrong builder accepted before upload")
+    }
+    for _i in 0u64 .. 2 {
+        client.release_attempt(s, random, trust, 4096, options, capture)
+            ?=> |why| match why {
+                Invalid(reason) | Unavailable(reason) => clone(reason),
+            }
+    }
+    let frame = example_frame(raw, trust, q)?
+    let token = secret.seal(b"source-token", "tls_send(edge.test)") ?=> |_| "source token"
+    let private = private_session(s, token, trust.audience)?
+    assert(result.is_err(publish_release(s, None, random, other_key, trust, frame)))
+    assert(result.is_err(publish_release(s, None, random, key, trust, frame)))
+    let mut bad = clone(frame)
+    bad[24 + list.len(raw) + 8] ^= 1
+    assert(result.is_err(publish_release(s, None, random, key, trust, bad)))
+    publish_release(s, Some(private_session(s, token, trust.audience)?), random, key, trust, frame)?
+    assert(result
+        .is_err(publish_release(
         s,
+        Some(private_session(s, token, trust.audience)?),
         random,
         key,
-        std.hex.encode(action.name),
-        clone(action.name),
-        manifest_for(action, image, []),
+        trust,
+        bad,
+    )))
+    let fresh = client.Session(
+        net: s.net,
+        clock: s.clock,
+        limit: s.limit,
+        deadline: s.deadline,
+        peer: client.Endpoint(
+            address: s.peer.address,
+            authority: clone(s.peer.authority),
+            name: clone(s.peer.name),
+            trust: clone(s.peer.trust),
+            token: secret.share(s.peer.token),
+            source_audience: None,
+        ),
+    )
+    let commands = cli.table.table()
+    let (_, build) = fixture_options(commands, ["build", ".", "--release", "--locked"], b"")?
+    let hit = cli.compiler_flags_core.prepare_release(
+        build,
+        None,
+        scoped fn() -> Result[Option[cli.compiler_flags_core.ReleaseQuery], String] {
+            Ok(Some(clone(q)))
+        },
+        scoped fn(
+            query: cli.compiler_flags_core.ReleaseQuery,
+            _path: String,
+        ) -> Result[Option[Release], String] waits {
+            lookup_release(fresh, release_action(trust, query)?)
+        },
+        scoped fn(_path: String, _image: Bytes) -> Result[Release, String] waits {
+            fail("unexpected local hit")
+        },
+        scoped fn() -> Result[Release, String] waits {
+            fail("prepared a signed Depot hit")
+        },
     )?
-    let Some(hit) = lookup_release(s, action)? else {
-        return Error("missing signed executable")
+    assert(hit.image == fixture_image())
+    let Some(ref) = view hit.checkpoint else {
+        return Error("missing private index")
     }
-    assert(hit.image == image)
+    let name = object_name(action, 1, ref.hash)
+    let path = client.catalog_path(public, std.hex.encode(name))?
+    let binary = private_session(s, s.peer.token, trust.audience)?
+    let wrong_scope = private_session(s, token, digest(b"foreign"))?
+    assert(client.request(binary, "GET", path, [], [])?.status == 401)
+    assert(client.request(wrong_scope, "GET", path, [], [])?.status == 401)
+    assert(client.request(s, "GET", path, [], [])?.status == 404)
+    let listing = client.request(private, "GET", path, [], [])?
+    let Some(info) = packs.verify(listing.body, public, true) else {
+        return Error("missing private listing")
+    }
+    let pack_path = "/m/p/\(info.listings[0].digest)"
+    assert(client.request(s, "GET", pack_path, [("range", "bytes=24-30")], [])?.status == 404)
+    let allow = scoped fn() -> Result[Option[Bytes], String] waits {
+        Ok(Some(clone(trust.audience)))
+    }
+    let read = scoped fn(
+        name: Bytes,
+        size: u64,
+    ) -> Result[Option[depot.pack_index.Record], String] waits {
+        private_record(private, action, name, size)
+    }
+    let Some(pages) = page_index(action, hit, allow, read)? else {
+        return Error("checkpoint not available")
+    }
+    assert(read_page(action, pages, Dependencies, allow, read)? == Some(b"dependencies"))
+    assert(read_page(action, pages, LinkState, allow, read)? == Some(b"layout"))
     let changed = release_action(
         trust,
         (digest(b"driver"), digest(b"plan"), digest(b"edit"), 4096),

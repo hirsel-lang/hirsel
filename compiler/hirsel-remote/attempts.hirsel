@@ -186,3 +186,199 @@ pub fn supervisor(
     }
     Ok((list.word_le(prefix, 0), list.word_le(prefix, 2), take data))
 }
+
+pub const RELEASE_ROUTE: String = "/v1/release-attempts/"
+
+pub const RELEASE_TYPE: String = "application/vnd.hirsel.snapshot.v1"
+
+pub fn release_claims(trust: fleet.ReleaseTrust, limit: u64) -> List[(String, String)] {
+    let mut fields = claims(trust.builder)
+    list.push(mut fields, ("hirsel-limit", "\(limit)"))
+    list.push(mut fields, ("hirsel-policy", std.hex.encode(trust.policy)))
+    list.push(mut fields, ("hirsel-audience", std.hex.encode(trust.audience)))
+    list.push(mut fields, ("hirsel-depot", clone(trust.origin)))
+    take fields
+}
+
+fn release_route(
+    trust: fleet.ReleaseTrust,
+    ceiling: u64,
+    req: wire.Request,
+    n: u64,
+) -> Result[(String, String, u64), u16] {
+    let Some(rest) = string.strip_prefix(req.path, RELEASE_ROUTE) else {
+        return Error(404)
+    }
+    let (id, op) = if let Some((id, suffix)) = string.split_once(rest, "/") {
+        if suffix == "admission" && req.method == "GET" {
+            (clone(id), "probe")
+        } else if suffix == "manifest" && req.method == "PUT" {
+            (clone(id), "manifest")
+        } else {
+            return Error(404)
+        }
+    } else {
+        (
+            clone(rest),
+            match req.method {
+                "PUT" => "put",
+                "GET" => "get",
+                "DELETE" => "delete",
+                _ => return Error(405),
+            },
+        )
+    }
+    if !wire.hex(id, 32) {
+        return Error(404)
+    }
+    let Some(text) = map.get(req.fields, "hirsel-limit") else {
+        return Error(412)
+    }
+    let limit = int.parse::[u64](text) ?=> |_| 412u16
+    if limit == 0 || limit > ceiling || limit > fleet.MAX_RECORD {
+        return Error(413)
+    }
+    for (name, value) in release_claims(trust, limit) {
+        if map.get(req.fields, name) != Some(view value) {
+            return Error(412)
+        }
+    }
+    if req.method == "PUT" {
+        let expected = RELEASE_TYPE
+        if map.get(req.fields, "content-type") != Some(view expected) {
+            return Error(415)
+        }
+        if n < fleet.MANIFEST_SIZE
+            || n > limit
+            || n > fleet.SNAPSHOT_LIMIT
+            || op == "manifest" && n != fleet.MANIFEST_SIZE {
+            return Error(413)
+        }
+    } else if n != 0 {
+        return Error(400)
+    }
+    Ok((take id, take op, limit))
+}
+
+pub fn release_admit(
+    trust: fleet.ReleaseTrust,
+    ceiling: u64,
+    req: wire.Request,
+    n: u64,
+) -> Result[(), u16] {
+    let _ = release_route(trust, ceiling, req, n)?
+    Ok(())
+}
+
+// The last accepted snapshot belongs to this authenticated executor scope.
+// A concurrent replacement can cause an explicit conflict, never substitution.
+pub opaque type SnapshotCache {
+    raw: Bytes,
+}
+
+pub fn empty_snapshot() -> SnapshotCache {
+    SnapshotCache(raw: [])
+}
+
+fn missing(cache: SnapshotCache, manifest: Bytes) -> u8 {
+    if list.len(cache.raw) < fleet.MANIFEST_SIZE
+        || list.slice(cache.raw, 0, 112) != list.slice(manifest, 0, 112) {
+        return 3
+    }
+    let mut mask = 0u8
+    if list.slice(cache.raw, 112, 152) != list.slice(manifest, 112, 152) {
+        mask |= 1
+    }
+    if list.slice(cache.raw, 152, 192) != list.slice(manifest, 152, 192) {
+        mask |= 2
+    }
+    mask
+}
+
+fn reconstruct(cache: SnapshotCache, req: wire.Request, a: u64, b: u64) -> Result[Bytes, u16] {
+    let mask: u8 = match map.get(req.fields, "hirsel-blobs") {
+        Some("0") => 0,
+        Some("1") => 1,
+        Some("2") => 2,
+        Some("3") => 3,
+        _ => return Error(400),
+    }
+    let head = fleet.MANIFEST_SIZE
+    let manifest = list.slice(req.body, 0, head)
+    let required = missing(cache, manifest)
+    if required & mask != required {
+        return Error(409)
+    }
+    let split = head
+        + if mask & 1 != 0 {
+            a
+        } else {
+            0
+        }
+    let end = split
+        + if mask & 2 != 0 {
+            b
+        } else {
+            0
+        }
+    if list.len(req.body) != end {
+        return Error(400)
+    }
+    let mut raw = clone(manifest)
+    if mask & 1 != 0 {
+        list.append(mut raw, list.slice(req.body, head, split))
+    } else {
+        list.append(mut raw, list.slice(cache.raw, head, head + a))
+    }
+    if mask & 2 != 0 {
+        list.append(mut raw, list.slice(req.body, split, end))
+    } else {
+        let n = list.len(cache.raw)
+        list.append(mut raw, list.slice(cache.raw, n - b, n))
+    }
+    Ok(take raw)
+}
+
+pub fn release_dispatch(
+    mut cache: SnapshotCache,
+    trust: fleet.ReleaseTrust,
+    limit: u64,
+    req: wire.Request,
+    relay: scoped fn(Bytes, Bytes) -> Result[(u16, u64, Bytes), u16] waits,
+) -> Result[wire.Reply, u16] waits {
+    let (id, op, bound) = release_route(trust, limit, req, list.len(req.body))?
+    let mut body: Bytes = []
+    if req.method == "PUT" {
+        let manifest = list.slice(req.body, 0, fleet.MANIFEST_SIZE)
+        if list.word_le::[u64](manifest, 104) != bound {
+            return Error(412)
+        }
+        let (a, b) = fleet.snapshot_sizes(manifest, trust, limit) ?=> |_| 413u16
+        if op == "manifest" {
+            return Ok(wire.Reply(status: 200, headers: [], body: [missing(cache, manifest)]))
+        }
+        body = reconstruct(cache, req, a, b)?
+        let _ = fleet.check_snapshot(body, trust, limit) ?=> |_| 422u16
+    }
+    let line = "r1build \(op) \(id) \(list.len(body))\n"
+    let (status, ms, take data) = relay(string.as_bytes(line), body)?
+    if status >= 400 && status <= 599 {
+        return Error(status)
+    }
+    if !list.is_empty(data) {
+        return Error(502)
+    }
+    if status == 202 && ms > 0 && ms <= 1800000 && (op == "put" || op == "get") {
+        if op == "put" {
+            cache.raw = take body
+        }
+        return Ok(wire.Reply(status, headers: [("Hirsel-Custody-Remaining-Ms", "\(ms)")], body: []))
+    }
+    if status == 204 && op == "probe" {
+        return Ok(wire.Reply(status, headers: [("Hirsel-Snapshot", "1")], body: []))
+    }
+    if status == 204 && op == "delete" || status == 200 && op == "get" {
+        return Ok(wire.reply(status))
+    }
+    Error(502)
+}

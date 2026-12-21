@@ -86,6 +86,69 @@ receive 429 until the slot is free. Never-admitted IDs return 404. Cancelled,
 expired and previous-process attempts return 503. Keep the durable ID files
 across restarts. Restart fences the old cgroup and removes the old result.
 
+## Complete executable protocol
+
+Run the frontend and supervisor with role `r1build` and the same argument
+order as `build`. Use a worker that implements `HIRSNAP` v1 and the
+`local/hirsel_depot_publisher@0/main/release` publisher. Each frontend serves
+one authenticated source audience. Configure `release.origin` as the exact
+HTTPS Depot origin and `release.policy` and `release.audience` as lowercase
+hexadecimal SHA-256 values. The client and publisher derive that origin
+from the Depot endpoint and use the same policy and audience files.
+The publisher checks its installed compiler and role. Its signing key must
+correspond to the configured builder public key. It signs cache records only.
+
+Use `client.release_attempt` on the approved HTTPS build session. Every
+request under `/v1/release-attempts/<32 lowercase hex digits>` carries
+`attempts.release_claims` (compiler, target, builder, limit, policy, audience
+and Depot origin) and the executor bearer credential.
+
+1. GET `/admission` checks the claims and sends `r1build probe <id> 0` to
+   the supervisor. Require 204 and `Hirsel-Snapshot: 1` before sending data.
+2. PUT `/manifest` with `application/vnd.hirsel.snapshot.v1`. The response
+   is a single byte. Bit 0 requests options and bit 1 requests the capture.
+3. PUT the attempt itself with the same media type, decimal `Hirsel-Blobs`
+   mask, manifest and requested bytes in bit order. The frontend retains
+   only the last accepted snapshot in memory. An omitted object that has
+   since been evicted returns 409. The frontend verifies sizes and digests
+   before handing the complete snapshot to the supervisor.
+4. Use the existing 202 custody, GET status and DELETE cancellation contract
+   with the `r1build` prefix. Up to 32 simultaneous waiter IDs may share one
+   byte-identical sealed request and its original deadline. Only the last
+   DELETE cancels the job. A successful GET has an empty body. Read the
+   signed executable using `fleet.lookup_release` at the Depot.
+
+All lengths are little-endian u64. Hashes are raw SHA-256. The 192-byte
+`fleet.snapshot_manifest` contains `HIRSNAP\x01`, compiler, audience, policy,
+output bound, then size and hash pairs for options and capture. The complete
+snapshot includes both blobs and fits in 32 MiB and the configured bound.
+`fleet.release_options` encodes the effective entry, grants, root limit,
+logical member, page size and ordered action flags in at most 1 MiB.
+The second blob is the logical capture. Never open a client path.
+`fleet.check_snapshot` returns the capture offset. Decode options between
+byte 192 and that offset, validate the capture with the installed compiler
+and recompute the release query against the installed tools and standard
+library. The worker has no signing credentials.
+
+`fleet.release_result` emits `HIRDONE\x01`, the full snapshot hash, checked
+plan digest, standard library hash, three sizes and the executable, optional
+dependency page and optional link page. The full result fits the requested
+bound (at most 128 MiB). The supervisor seals both files and prefixes the
+ordinary two-length publication with `HIRPUB\x01\x01`. The publisher recomputes
+the action from the snapshot and checked result. It writes the private pages
+and their `HIRPAGE` v1 index, then the executable, then the signed 120-byte
+`HIRREL` v1 manifest. The manifest catalog is the commit point.
+
+For checkpoints use Depot entry `main_private` or `s3_private`. Provision
+the additional source bearer only to principals entitled to the inputs,
+with MAC authority on the server and TLS send authority on the publisher
+and authorized readers. It must differ from the executable-cache bearer.
+`fleet.private_session` sends this credential and `Hirsel-Source-Audience`.
+The Depot authenticates both on each catalog and pack request, including
+ranges, and stores private objects under an audience-specific prefix.
+Use `fleet.private_record` with `page_index` and `read_page`, checking current
+source entitlement at each read.
+
 ## Native laws
 
 Use the runtime compiler from the kit build. Run the tests from an empty

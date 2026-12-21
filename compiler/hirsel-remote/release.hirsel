@@ -305,3 +305,365 @@ pub fn install_release(
     }
     save_exe(destination, release.image)
 }
+
+// HIRSNAP v1 carries exactly two objects. The first is the canonical
+// release_query preimage before the capture and standard library hashes.
+// The worker supplies the installed standard library and toolchain itself.
+pub const SNAPSHOT_LIMIT: u64 = 33554432
+
+pub const MANIFEST_SIZE: u64 = 192
+
+const OPTIONS_DOMAIN: String = "hirsel.release.executable.v1"
+
+pub type ReleaseOptions {
+    entry: Option[String],
+    grants: List[String],
+    root_limit: Option[u64],
+    member: String,
+    page: u64,
+    flags: List[(String, Option[String])],
+}
+
+fn put_text(mut raw: Bytes, value: String) {
+    list.put_word_le(mut raw, string.byte_len(value))
+    list.append(mut raw, string.as_bytes(value))
+}
+
+fn get_text(raw: Bytes, mut pos: u64) -> Result[String, String] {
+    if list.len(raw) - pos < 8 {
+        return Error("missing release option length")
+    }
+    let n: u64 = list.word_le(raw, pos)
+    pos += 8
+    if n > list.len(raw) - pos {
+        return Error("truncated release option")
+    }
+    let Some(value) = string.view_utf8(list.slice(raw, pos, pos + n)) else {
+        return Error("invalid release option")
+    }
+    pos += n
+    Ok(clone(value))
+}
+
+pub fn release_options(o: ReleaseOptions) -> Result[Bytes, String] {
+    let mut raw = clone(string.as_bytes(OPTIONS_DOMAIN))
+    let effective: std.codec.Codec[(Option[String], List[String], Option[u64])] = std.codec.of()
+    std.codec.encode(effective, mut raw, (clone(o.entry), clone(o.grants), o.root_limit))
+        ?=> |_| "cannot bind release options"
+    put_text(mut raw, o.member)
+    list.put_word_le(mut raw, o.page)
+    for (flag, value) in o.flags {
+        put_text(mut raw, flag)
+        if let Some(text) = value {
+            list.push(mut raw, 1)
+            put_text(mut raw, text)
+        } else {
+            list.push(mut raw, 0)
+        }
+    }
+    Ok(take raw)
+}
+
+pub fn decode_options(raw: Bytes) -> Result[ReleaseOptions, String] {
+    let mut pos = string.byte_len(OPTIONS_DOMAIN)
+    if list.len(raw) < pos
+        || list.len(raw) > 1048576
+        || list.slice(raw, 0, pos) != string.as_bytes(OPTIONS_DOMAIN) {
+        return Error("invalid release options")
+    }
+    let effective: std.codec.Codec[(Option[String], List[String], Option[u64])] = std.codec.of()
+    let (
+        take entry,
+        take grants,
+        root_limit,
+    ) = std.codec.take_with(raw, mut pos, effective) ?=> |_| "invalid effective release options"
+    for g in grants {
+        if !list.contains(["Clock", "Random", "Stdin", "Stdout", "Stderr", "Args", "Tasks"], g) {
+            return Error("unsupported release grant")
+        }
+    }
+    let member = get_text(raw, mut pos)?
+    if (member != "." && !std.path.is_valid(member)) || list.len(raw) - pos < 8 {
+        return Error("invalid release member")
+    }
+    let page: u64 = list.word_le(raw, pos)
+    pos += 8
+    let mut flags: List[(String, Option[String])] = []
+    let mut release = false
+    while pos < list.len(raw) {
+        let flag = get_text(raw, mut pos)?
+        if pos == list.len(raw)
+            || !list.contains(
+                ["--release", "--target", "--backend", "--locked", "--entry", "--grant", "--set"],
+                flag,
+            ) {
+            return Error("unsupported release option")
+        }
+        let has = raw[pos]
+        pos += 1
+        if has > 1 || (has == 0) != (flag == "--release" || flag == "--locked") {
+            return Error("invalid option argument")
+        }
+        release = release || flag == "--release"
+        let value = if has == 1 {
+            Some(get_text(raw, mut pos)?)
+        } else {
+            None
+        }
+        list.push(mut flags, (take flag, take value))
+    }
+    let options = ReleaseOptions(
+        entry: take entry,
+        grants: take grants,
+        root_limit,
+        member: take member,
+        page,
+        flags: take flags,
+    )
+    if !release || release_options(options)? != raw {
+        return Error("noncanonical release request")
+    }
+    Ok(take options)
+}
+
+fn append_ref(mut raw: Bytes, payload: Bytes) {
+    if list.is_empty(payload) {
+        list.fill(mut raw, 40, 0u8)
+    } else {
+        list.put_word_le(mut raw, list.len(payload))
+        list.append(mut raw, digest(payload))
+    }
+}
+
+pub fn snapshot_manifest(
+    trust: ReleaseTrust,
+    limit: u64,
+    options: Bytes,
+    capture: Bytes,
+) -> Result[Bytes, String] {
+    let mut raw = b"HIRSNAP\x01"
+    let compiler = std.hex.decode_string(trust.builder.compiler) ?=> |_| "invalid compiler identity"
+    list.append(mut raw, compiler)
+    list.append(mut raw, trust.audience)
+    list.append(mut raw, trust.policy)
+    list.put_word_le(mut raw, limit)
+    append_ref(mut raw, options)
+    append_ref(mut raw, capture)
+    let _ = snapshot_sizes(raw, trust, MAX_RECORD)?
+    let _ = decode_options(options)?
+    Ok(take raw)
+}
+
+pub fn snapshot_sizes(raw: Bytes, trust: ReleaseTrust, ceiling: u64) -> Result[(u64, u64), String] {
+    if list.len(raw) != MANIFEST_SIZE
+        || list.slice(raw, 0, 8) != b"HIRSNAP\x01"
+        || std.hex.encode(list.slice(raw, 8, 40)) != trust.builder.compiler
+        || list.slice(raw, 40, 72) != trust.audience
+        || list.slice(raw, 72, 104) != trust.policy
+        || trust.builder.role != attempts.Build
+        || trust.builder.target != "x86_64-unknown-linux-gnu" {
+        return Error("wrong snapshot authority")
+    }
+    let limit: u64 = list.word_le(raw, 104)
+    let a: u64 = list.word_le(raw, 112)
+    let b: u64 = list.word_le(raw, 152)
+    if limit > ceiling
+        || limit > MAX_RECORD
+        || a == 0
+        || a > 1048576
+        || b == 0
+        || b > SNAPSHOT_LIMIT
+        || MANIFEST_SIZE + a + b > order.min(limit, SNAPSHOT_LIMIT) {
+        return Error("snapshot exceeds transfer limit")
+    }
+    Ok((a, b))
+}
+
+pub fn check_snapshot(raw: Bytes, trust: ReleaseTrust, ceiling: u64) -> Result[u64, String] {
+    if list.len(raw) < MANIFEST_SIZE {
+        return Error("missing snapshot")
+    }
+    let (a, b) = snapshot_sizes(list.slice(raw, 0, MANIFEST_SIZE), trust, ceiling)?
+    let split = MANIFEST_SIZE + a
+    if list.len(raw) != split + b
+        || digest(list.slice(raw, MANIFEST_SIZE, split)) != list.slice(raw, 120, 152)
+        || digest(list.slice(raw, split, split + b)) != list.slice(raw, 160, 192) {
+        return Error("invalid snapshot object")
+    }
+    let _ = decode_options(list.slice(raw, MANIFEST_SIZE, split))?
+    Ok(split)
+}
+
+fn input_digest(raw: Bytes, split: u64, standard_hash: Bytes) -> Bytes {
+    let mut key = clone(list.slice(raw, MANIFEST_SIZE, split))
+    list.append(mut key, digest(list.slice(raw, split, list.len(raw))))
+    list.append(mut key, standard_hash)
+    digest(key)
+}
+
+// Called by the pinned worker with the query rederived from its checked build.
+pub fn release_result(
+    raw: Bytes,
+    trust: ReleaseTrust,
+    query: (Bytes, Bytes, Bytes, u64),
+    standard: Bytes,
+    image: Bytes,
+    dependencies: Bytes,
+    link: Bytes,
+) -> Result[Bytes, String] {
+    let split = check_snapshot(raw, trust, MAX_RECORD)?
+    let (compiler, plan, inputs, limit) = view query
+    let std_hash = digest(standard)
+    if compiler != list.slice(raw, 8, 40)
+        || list.len(plan) != 32
+        || limit != list.word_le::[u64](raw, 104)
+        || input_digest(raw, split, std_hash) != inputs
+        || !linux_executable(image)
+        || 128 + list.len(image) + list.len(dependencies) + list.len(link) > limit {
+        return Error("inconsistent checked release")
+    }
+    let mut out = b"HIRDONE\x01"
+    list.append(mut out, digest(raw))
+    list.append(mut out, plan)
+    list.append(mut out, std_hash)
+    for part in [list.len(image), list.len(dependencies), list.len(link)] {
+        list.put_word_le(mut out, part)
+    }
+    list.append(mut out, image)
+    list.append(mut out, dependencies)
+    list.append(mut out, link)
+    Ok(take out)
+}
+
+pub fn private_session(
+    s: client.Session,
+    source: Secret[Bytes],
+    audience: Bytes,
+) -> Result[client.Session, String] {
+    if list.len(audience) != 32 || s.peer.source_audience != None {
+        return Error("invalid private session")
+    }
+    let peer = client.Endpoint(
+        address: s.peer.address,
+        authority: clone(s.peer.authority),
+        name: clone(s.peer.name),
+        trust: clone(s.peer.trust),
+        token: secret.share(source),
+        source_audience: Some(std.hex.encode(audience)),
+    )
+    Ok(client.Session(
+        peer: take peer,
+        net: s.net,
+        clock: s.clock,
+        limit: s.limit,
+        deadline: s.deadline,
+    ))
+}
+
+pub fn private_record(
+    s: client.Session,
+    action: ReleaseAction,
+    name: Bytes,
+    size: u64,
+) -> Result[Option[depot.pack_index.Record], String] waits {
+    if action.origin != "https://\(s.peer.authority)"
+        || s.peer.source_audience != Some(std.hex.encode(action.audience)) {
+        return Error("source access required")
+    }
+    client.lookup_record(s, action.signer, std.hex.encode(name), name, size)
+}
+
+fn publish_object(
+    s: client.Session,
+    r: Random,
+    key: Secret[Bytes],
+    action: ReleaseAction,
+    kind: u8,
+    payload: Bytes,
+) -> Result[(), String] waits {
+    if list.is_empty(payload) {
+        return Ok(())
+    }
+    let name = object_name(action, kind, digest(payload))
+    let scope = std.hex.encode(name)
+    upload(s, r, key, scope, take name, payload)
+}
+
+// Only the sealed supervisor pair supplies the checked plan and standard
+// library identities. Rebuild the input key from the verified snapshot.
+pub fn publish_release(
+    s: client.Session,
+    private: Option[client.Session],
+    r: Random,
+    key: Secret[Bytes],
+    trust: ReleaseTrust,
+    frame: Bytes,
+) -> Result[(), String] waits {
+    if list.len(frame) < 24
+        || list.slice(frame, 0, 8) != b"HIRPUB\x01\x01"
+        || s.peer.source_audience != None
+        || trust.origin != "https://\(s.peer.authority)" {
+        return Error("invalid release publication")
+    }
+    let n: u64 = list.word_le(frame, 8)
+    let m: u64 = list.word_le(frame, 16)
+    if n > SNAPSHOT_LIMIT || m < 128 || m > MAX_RECORD || 24 + n + m != list.len(frame) {
+        return Error("invalid release publication lengths")
+    }
+    let raw = list.slice(frame, 24, 24 + n)
+    let split = check_snapshot(raw, trust, s.limit)?
+    let limit: u64 = list.word_le(raw, 104)
+    let result_data = list.slice(frame, 24 + n, list.len(frame))
+    if m > limit
+        || list.slice(result_data, 0, 8) != b"HIRDONE\x01"
+        || list.slice(result_data, 8, 40) != digest(raw) {
+        return Error("wrong checked release result")
+    }
+    let image_size: u64 = list.word_le(result_data, 104)
+    let dep_size: u64 = list.word_le(result_data, 112)
+    let link_size: u64 = list.word_le(result_data, 120)
+    if image_size > m
+        || dep_size > m
+        || link_size > m
+        || 128 + image_size + dep_size + link_size != m {
+        return Error("invalid release object sizes")
+    }
+    let image = list.slice(result_data, 128, 128 + image_size)
+    if !linux_executable(image) {
+        return Error("invalid release executable")
+    }
+    let mut public: Bytes = list.with_capacity(32)
+    let _ = secret.public_key(key, Ed25519, mut public) ?=> |_| "invalid signing key"
+    if std.hex.encode(public) != trust.builder.identity {
+        return Error("wrong release builder")
+    }
+    let inputs = input_digest(raw, split, list.slice(result_data, 72, 104))
+    let action = release_action(
+        trust,
+        (clone(list.slice(raw, 8, 40)), clone(list.slice(result_data, 40, 72)), take inputs, limit),
+    )?
+    let mut index: Bytes = []
+    if dep_size + link_size > 0 {
+        let Some(priv) = view private else {
+            return Error("source access required")
+        }
+        if priv.peer.authority != s.peer.authority
+            || priv.peer.source_audience != Some(std.hex.encode(action.audience)) {
+            return Error("wrong checkpoint audience")
+        }
+        let dep = list.slice(result_data, 128 + image_size, 128 + image_size + dep_size)
+        let link = list.slice(result_data, 128 + image_size + dep_size, m)
+        index = b"HIRPAGE\x01"
+        append_ref(mut index, dep)
+        append_ref(mut index, link)
+        publish_object(priv, r, key, action, 2, dep)?
+        publish_object(priv, r, key, action, 3, link)?
+        publish_object(priv, r, key, action, 1, index)?
+    }
+    publish_object(s, r, key, action, 0, image)?
+    let mut manifest = b"HIRREL\x01\x01"
+    list.append(mut manifest, action.name)
+    append_ref(mut manifest, image)
+    append_ref(mut manifest, index)
+    upload(s, r, key, std.hex.encode(action.name), clone(action.name), manifest)
+}

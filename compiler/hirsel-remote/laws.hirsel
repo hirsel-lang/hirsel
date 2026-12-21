@@ -161,6 +161,7 @@ fn roundtrip(
     )
         ?=> |_| "cannot bind token"
     let peer = client.Endpoint(
+        source_audience: None,
         address,
         authority: "edge.test:\(address.port)",
         name: "edge.test",
@@ -373,6 +374,7 @@ fn workflow(site: Site, r: Random, key: Secret[Bytes], pack: Bytes) -> Result[()
     let mut listener = take owned
     let token = result.unwrap(secret.seal(b"test-bearer", "tls_send(edge.test)"))
     let peer = client.Endpoint(
+        source_audience: None,
         address,
         authority: "edge.test:\(address.port)",
         name: "edge.test",
@@ -381,24 +383,84 @@ fn workflow(site: Site, r: Random, key: Secret[Bytes], pack: Bytes) -> Result[()
     )
     let deadline = std.clock.deadline_after_ms(host.mono_ns(site.clock), 15000)
     let s = client.Session(net: site.n, clock: site.clock, peer: take peer, limit: 4096, deadline)
+    let trust = fleet.loopback_trust(site.public, s.peer.authority)
+    let source = wire.with_source(
+        site.access,
+        result.unwrap(secret.seal(b"source-token", "mac")),
+        trust.audience,
+    )?
+    let mut cache = attempts.empty_snapshot()
     let work = Workflow(s: take s, r, key: secret.share(key), signer: clone(site.public))
     let job = task.spawn(site.tasks, bytes 33554432, take work, exercise)
     let until = At(site.clock, deadline)
-    for i in 0u64 .. 32 {
+    for i in 0u64 .. 66 {
         let (
             take socket,
             _,
         ) = host.accept(mut listener, until) ?=> |_| "workflow stalled at request \(i)"
-        if i < 12 || i >= 19 {
+        if i >= 19 && i < 30 {
             wire.serve_one(
                 take socket,
                 site.tls,
                 site.access,
                 4096,
                 site.clock,
+                scoped fn(req: wire.Request, len: u64) -> Result[(), u16] {
+                    if i == 19 {
+                        assert(
+                            req.method == "GET"
+                                && len == 0
+                                && string.ends_with(req.path, "/admission"),
+                        )
+                    }
+                    attempts.release_admit(trust, 4096, req, len)
+                },
+                scoped fn(req: wire.Request) -> Result[wire.Reply, u16] waits {
+                    if i == 22 {
+                        assert(map.get(req.fields, "hirsel-blobs") == Some("3"))
+                    }
+                    if i == 27 {
+                        assert(
+                            map.get(req.fields, "hirsel-blobs") == Some("0")
+                                && list.len(req.body) == fleet.MANIFEST_SIZE,
+                        )
+                    }
+                    attempts.release_dispatch(
+                        mut cache,
+                        trust,
+                        4096,
+                        req,
+                        scoped fn(
+                            head: Bytes,
+                            data: Bytes,
+                        ) -> Result[(u16, u64, Bytes), u16] waits {
+                            let Some(line) = string.view_utf8(head) else {
+                                return Error(400)
+                            }
+                            if string.starts_with(line, "r1build probe ")
+                                || string.starts_with(line, "r1build delete ") {
+                                return Ok((204, 0, []))
+                            }
+                            if string.starts_with(line, "r1build put ") {
+                                let _ = fleet.check_snapshot(data, trust, 4096) ?=> |_| 422u16
+                                return Ok((202, 30000, []))
+                            }
+                            assert(string.starts_with(line, "r1build get "))
+                            Ok((200, 0, []))
+                        },
+                    )
+                },
+            )?
+        } else if i < 12 || i >= 30 {
+            wire.serve_one(
+                take socket,
+                site.tls,
+                source,
+                4096,
+                site.clock,
                 store.admit,
                 scoped fn(req: wire.Request) -> Result[wire.Reply, u16] waits {
-                    if i >= 25 {
+                    if i >= 45 {
                         assert(req.method == "GET" && list.is_empty(req.body))
                     }
                     store.handle(site.d, site.public, 4096, req)
@@ -524,4 +586,106 @@ fn depot_progress_renews_a_bounded_phase_after_dispatch() {
         fail("unbounded transfer")
     }
     assert(third == 187000000099)
+}
+
+@test
+fn release_transfer_rechecks_scope_and_only_reuses_verified_blobs(
+    r: Random,
+) -> Result[(), String] waits {
+    let mut public: Bytes = list.with_capacity(32)
+    let _ = secret.sign_key(Ed25519, r, "sign(ed25519)", mut public) ?=> |_| "no signing key"
+    let trust = fleet.loopback_trust(public, "edge.test")
+    let mut cache = attempts.empty_snapshot()
+    let path = "/v1/release-attempts/00112233445566778899001122334455"
+    let claims = attempts.release_claims(trust, 4096)
+    let probe = request("GET", "\(path)/admission", [], claims)
+    let Error(413) = attempts.release_admit(trust, 4095, probe, 0) else {
+        fail("exceeded configured bound")
+    }
+    let mut other = clone(trust)
+    other.audience[0] ^= 1
+    for verb in ["GET", "DELETE", "PUT"] {
+        let Error(
+            412,
+        ) = attempts.release_admit(other, 4096, request(verb, path, [], claims), 0) else {
+            fail("foreign waiter")
+        }
+    }
+    let mut fields = clone(claims)
+    list.push(mut fields, ("content-type", attempts.RELEASE_TYPE))
+    let mut options = fleet.ReleaseOptions(
+        entry: None,
+        grants: [],
+        root_limit: None,
+        member: ".",
+        page: 4096,
+        flags: [("--release", None)],
+    )
+    let first = fleet.release_options(options)?
+    options.member = "other"
+    let second = fleet.release_options(options)?
+    let mut prior: Bytes = []
+    for mask in [3u8, 2, 1, 0] {
+        let opts = if mask == 1 || mask == 0 {
+            clone(second)
+        } else {
+            clone(first)
+        }
+        let capture = if mask == 3 {
+            b"original"
+        } else {
+            b"edited capture"
+        }
+        let manifest = fleet.snapshot_manifest(trust, 4096, opts, capture)?
+        let denied = scoped fn(_: Bytes, _: Bytes) -> Result[(u16, u64, Bytes), u16] waits {
+            fail("relayed unverified data")
+        }
+        let query = request("PUT", "\(path)/manifest", clone(manifest), fields)
+        let reply = attempts.release_dispatch(mut cache, trust, 4096, query, denied)
+            ?=> |_| "manifest refused"
+        assert(reply.body == [mask])
+        let mut headers = clone(fields)
+        list.push(mut headers, ("hirsel-blobs", "\(mask)"))
+        let mut body = clone(manifest)
+        if mask & 1 != 0 {
+            list.append(mut body, opts)
+        }
+        if mask & 2 != 0 {
+            list.append(mut body, capture)
+        }
+        if mask != 0 {
+            let mut damaged = clone(body)
+            damaged[fleet.MANIFEST_SIZE] ^= 1
+            let bad = request("PUT", path, take damaged, headers)
+            let Error(422) = attempts.release_dispatch(mut cache, trust, 4096, bad, denied) else {
+                fail("accepted corrupt upload")
+            }
+        }
+        let submit = request("PUT", path, take body, headers)
+        let mut expected = take manifest
+        list.append(mut expected, opts)
+        list.append(mut expected, capture)
+        let reply = attempts.release_dispatch(
+            mut cache,
+            trust,
+            4096,
+            submit,
+            scoped fn(_: Bytes, raw: Bytes) -> Result[(u16, u64, Bytes), u16] waits {
+                assert(raw == expected)
+                Ok((202, 1000, []))
+            },
+        )
+            ?=> |_| "upload refused"
+        assert(reply.status == 202)
+        if mask == 2 {
+            let mut stale = clone(fields)
+            list.push(mut stale, ("hirsel-blobs", "0"))
+            let old = request("PUT", path, clone(prior), stale)
+            let Error(409) = attempts.release_dispatch(mut cache, trust, 4096, old, denied) else {
+                fail("substituted evicted capture")
+            }
+        }
+        prior = clone(query.body)
+    }
+    Ok(())
 }
