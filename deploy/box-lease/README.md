@@ -16,7 +16,7 @@ handles one request per run:
 
 - A measure request must name this box and its class (from
   `/var/lib/hirsel-perf-lease/box`: `host NAME`, `class CLASS`, `pmu hybrid`
-  or `pmu portable`), the Store family and the uploaded kit's manifest digest
+  or `pmu portable`), the Store or AWFY family and the uploaded kit's manifest digest
   and commit. Before taking the lock the service copies the upload into
   `kits/DIGEST`, checks every file against the manifest, makes the images
   read-only executables and removes older kits. A bad request or kit is
@@ -31,7 +31,7 @@ handles one request per run:
 - It measures only when the unit is inactive, `kiln.slice/kiln-executor.slice`
   has no live job cgroup, load1 is below 1, and the unit's activation
   timestamp has not changed.
-- In a measure window each row runs once as `hirsel-perf-measure@LEASE-N`, a
+- In a measure window each Store row runs once as `hirsel-perf-measure@LEASE-N`, a
   oneshot unit that runs `perf stat` over the kit image as
   `hirsel-perf-lease`, pinned to CPU 4 in the box's `hirsel_perf.slice`
   reservation (`system.slice` excludes that CPU), with `CAP_PERFMON` as its only
@@ -41,6 +41,11 @@ handles one request per run:
   `counts` and `report` go back in one `ok:` frame with its sha256 and length,
   followed by the restore record; the controller ingests them as
   `run store --evidence` does.
+- An AWFY row runs as several such units, one per step: an input the harness must
+  refuse, the counted run (`cpuinfo`, `stdout`, `counts`), and the same run under
+  GNU time for its own peak RSS (`time`). `awfy/size/original-14` runs all 14
+  workloads and, once each verifies, `/usr/bin/strip` (`verified`,
+  `stripped_bytes`). Every row returns the harness's sha256 as `image`.
 - The window ends when it is measured, when the entry process ends, on the
   1,100 s `RuntimeMaxSec` watchdog, or on a crash. In every case
   `ExecStopPost` restarts the drained units in reverse order and checks that

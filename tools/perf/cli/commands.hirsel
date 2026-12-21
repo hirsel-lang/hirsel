@@ -880,7 +880,7 @@ fn measured(
     reply: String,
 ) -> Result[u64, Fail] waits {
     let (ev, _) = control.measure.parse_reply(clone(r), reply) ?=> |why| Producer(why)
-    if r.family != "store" {
+    if r.family != "store" && r.family != "awfy" {
         return Error(Invalid("\(r.host) returned \(r.family) evidence, which has no ingestion"))
     }
     let at = "evidence/\(r.lease)"
@@ -963,10 +963,29 @@ const KIT_WAIT_S: u64 = 120u64
 /// How long a measure window may take: the entry's wait plus a minute.
 const WINDOW_WAIT_S: u64 = 1305u64
 
+/// Why no box window measures `row`, or None when one does.
+fn no_window(row: String) -> Option[String] {
+    let plan: Result[(), String] = match family_of(row) {
+        "store" => match box_run(row) {
+            Ok(_) => Ok(()),
+            Error(why) => Error(why),
+        },
+        "awfy" => match runners.awfy.box_run(row, "") {
+            Ok(_) => Ok(()),
+            Error(why) => Error(why),
+        },
+        other => Error("\(other) rows have no box runner"),
+    }
+    match plan {
+        Ok(()) => None,
+        Error(why) => Some(clone(why)),
+    }
+}
+
 /// Sends each (host class, kit family) group to one enabled remote host of that class, pinned
-/// to the kit staged for the commit, and records the evidence a released window returns. A
-/// group with no such host or no staged kit, a host that does not answer, or a box that does
-/// not return verified evidence fails the flight with its reason; BASE does not advance.
+/// to the kit staged for the commit, and records the evidence a released window returns. One
+/// group's failure leaves the others to run; the flight fails with every group's reason and
+/// with the rows no box measures, so BASE does not advance.
 fn fly(
     env: Env,
     d: control.plan.Deployment,
@@ -985,61 +1004,83 @@ fn fly(
     } else {
         clone(f.head)
     }
+    let mut failures: List[String] = list.new()
     for (class, family, rows) in need {
-        let mut sent = false
-        for h in d.hosts {
-            if sent || !h.decl.enabled || h.decl.class != class {
-                continue
+        let mut runs: List[String] = list.new()
+        let mut without = 0u64
+        let mut first = string.new()
+        for id in rows {
+            match no_window(id) {
+                None => list.push(mut runs, clone(id)),
+                Some(why) => {
+                    if without == 0u64 {
+                        first = why
+                    }
+                    without += 1u64
+                },
             }
-            let Some(remote) = h.remote else {
-                return Some("\(h.decl.id) has no remote transport for timed windows")
-            }
-            let at = "kits/\(sha)/\(family)"
-            if let Error(e) = stage(env, family, sha, at) {
-                return Some("cannot stage \(at): \(fail_text(e))")
-            }
-            let Ok(dir) = std.dir.narrow(env.data, at) else {
-                return Some("no staged \(family) kit at \(at)/\(host.bundle.MANIFEST_NAME)")
-            }
-            let manifest = match need_text(
-                dir,
-                host.bundle.MANIFEST_NAME,
-                host.bundle.MANIFEST_BYTES_MAX,
-            ) {
-                Ok(t) => t,
-                Error(e) => return Some(fail_text(e)),
-            }
-            let r = control.measure.Request(
-                lease: "\(f.day)-\(h.decl.id)-\(env.now)",
-                host: clone(h.decl.id),
-                class: clone(class),
-                family: clone(family),
-                kit: std.sha256.hex(string.as_bytes(manifest)),
-                commit: clone(sha),
-                rows: clone(rows),
-            )
-            let receiver = control.measure.Box(host: clone(h.decl.id), class: clone(h.decl.class))
-            if let Error(why) = check_transfer(dir, r, receiver, manifest) {
-                return Some("\(at): \(why)")
-            }
-            if let Error(why) = upload(env, remote, dir, clone(r.kit), clone(manifest)) {
-                return Some("\(h.decl.id): \(why)")
-            }
-            let body = string.into_bytes(control.measure.request_text(clone(r)))
-            let reply = match ask_box(env, remote, "receive", body, WINDOW_WAIT_S) {
-                Ok(x) => x,
-                Error(why) => return Some("\(h.decl.id): \(why)"),
-            }
-            if let Error(e) = measured(env, d, clone(p.hash), r, reply) {
-                return Some(fail_text(e))
-            }
-            sent = true
         }
-        if !sent {
-            return Some("no enabled \(class) host in the deployment")
+        if without > 0u64 {
+            list.push(mut failures, "\(without) \(family) rows on \(class) not run: \(first)")
+        }
+        if list.is_empty(runs) {
+            continue
+        }
+        if let Error(why) = fly_group(env, d, p, f.day, sha, class, family, runs) {
+            list.push(mut failures, "\(family) on \(class): \(why)")
         }
     }
-    None
+    if list.is_empty(failures) {
+        return None
+    }
+    let mut why = string.new()
+    string.join(mut why, failures, "; ")
+    Some(why)
+}
+
+/// One group's window on the first enabled host of its class.
+fn fly_group(
+    env: Env,
+    d: control.plan.Deployment,
+    p: control.plan.Plan,
+    day: u64,
+    sha: String,
+    class: String,
+    family: String,
+    rows: List[String],
+) -> Result[(), String] waits {
+    for h in d.hosts {
+        if !h.decl.enabled || h.decl.class != class {
+            continue
+        }
+        let Some(remote) = h.remote else {
+            return Error("\(h.decl.id) has no remote transport for timed windows")
+        }
+        let at = "kits/\(sha)/\(family)"
+        stage(env, family, sha, at) ?=> |e| "cannot stage \(at): \(fail_text(e))"
+        let dir = std.dir.narrow(env.data, at)
+            ?=> |_| "no staged \(family) kit at \(at)/\(host.bundle.MANIFEST_NAME)"
+        let manifest = need_text(dir, host.bundle.MANIFEST_NAME, host.bundle.MANIFEST_BYTES_MAX)
+            ?=> |e| fail_text(e)
+        let r = control.measure.Request(
+            lease: "\(day)-\(h.decl.id)-\(family)-\(env.now)",
+            host: clone(h.decl.id),
+            class: clone(class),
+            family: clone(family),
+            kit: std.sha256.hex(string.as_bytes(manifest)),
+            commit: clone(sha),
+            rows: clone(rows),
+        )
+        let receiver = control.measure.Box(host: clone(h.decl.id), class: clone(h.decl.class))
+        check_transfer(dir, r, receiver, manifest) ?=> |why| "\(at): \(why)"
+        upload(env, remote, dir, clone(r.kit), clone(manifest)) ?=> |why| "\(h.decl.id): \(why)"
+        let body = string.into_bytes(control.measure.request_text(clone(r)))
+        let reply = ask_box(env, remote, "receive", body, WINDOW_WAIT_S)
+            ?=> |why| "\(h.decl.id): \(why)"
+        let _ = measured(env, d, clone(p.hash), r, reply) ?=> |e| fail_text(e)
+        return Ok(())
+    }
+    Error("no enabled \(class) host in the deployment")
 }
 
 /// Stages kits/SHA/FAMILY once: detaches the checkout at sha, builds the family's kit in a
@@ -1714,6 +1755,10 @@ fn build_kit(
             "built \(image) and build.json, pair with the pinned Rust image in the synthetic driver",
         )
     }
+    if k.family == "awfy" {
+        put(dir, runners.awfy.RAP_FILE, rap_document(env)?)?
+        return Ok("built \(image) and \(runners.awfy.RAP_FILE)")
+    }
     if !k.corpora {
         return Ok("built \(image) (release, no debug lines)")
     }
@@ -1721,6 +1766,33 @@ fn build_kit(
     Ok(
         "built \(image) (release, no debug lines), cases.json and \(n) corpus files; no SOTA arm, so the board's check and measure need a control image beside it",
     )
+}
+
+/// The bare upstream clone the AWFY reference document comes from.
+pub const UPSTREAM_AWFY: String = "upstream/awfy"
+
+pub fn awfy_fetch() -> List[String] {
+    ["fetch", "--quiet", "--depth", "1", runners.awfy.AWFY_URL, runners.awfy.AWFY_PIN]
+}
+
+pub fn awfy_show() -> List[String] {
+    ["show", "\(runners.awfy.AWFY_PIN):\(runners.awfy.RAP_SOURCE)"]
+}
+
+/// Json's reference document, from upstream's pinned commit. The commit id names its bytes, so
+/// one already fetched needs no network.
+fn rap_document(env: Env) -> Result[String, Fail] waits {
+    if let Error(_) = std.dir.stat(env.data, "\(UPSTREAM_AWFY)/HEAD") {
+        let _ = exec(env, GIT, ["init", "--quiet", "--bare", UPSTREAM_AWFY], "", 60u64)?
+    }
+    let source = match exec(env, GIT, awfy_show(), UPSTREAM_AWFY, 60u64) {
+        Ok(s) => s,
+        Error(_) => {
+            let _ = exec(env, GIT, awfy_fetch(), UPSTREAM_AWFY, 300u64)?
+            exec(env, GIT, awfy_show(), UPSTREAM_AWFY, 60u64)?
+        },
+    }
+    Ok(runners.awfy.rap_document(source) ?=> |why| Producer(why))
 }
 
 pub fn kit(
@@ -2676,21 +2748,6 @@ fn verify_hardware(
     Ok(())
 }
 
-fn parse_pmu_ic(counts: String) -> Result[(u64, u64), String] {
-    let cs = host.counters.parse_either(counts, ["instructions:u", "cycles:u"])
-        ?=> |e| "counters: \(host.counters.count_error_text(e))"
-    let (
-        Some(ins),
-        Some(cyc),
-    ) = (host.counters.value_of(cs, "instructions"), host.counters.value_of(cs, "cycles")) else {
-        return Error(string.from("counters lack instructions or cycles"))
-    }
-    if ins == 0u64 || cyc == 0u64 {
-        return Error(string.from("a runtime counter read zero"))
-    }
-    Ok((ins, cyc))
-}
-
 fn parse_positive_u64(text: String, what: String) -> Result[u64, String] {
     let trimmed = string.trim(text)
     match int.parse_uint(trimmed, 10) {
@@ -2699,129 +2756,143 @@ fn parse_positive_u64(text: String, what: String) -> Result[u64, String] {
     }
 }
 
-fn verify_awfy_local(
+/// What one AWFY row's run left behind: the size row's verified workloads and stripped bytes,
+/// or a workload's cpuinfo, stdout, perf counts and, except for a startup row, GNU time report.
+pub type AwfyProof: key =
+    AwfySize(String, String)
+    | AwfyTimes(String, String, String, Option[String])
+
+pub type AwfyRun: key {
+    row: String,
+    image: String,
+    proof: AwfyProof
+}
+
+fn awfy_metrics(
     d: control.plan.Deployment,
-    dir: Dir,
-    id: String,
-    commit: String,
     host_id: String,
-) -> Result[Verified, Fail] waits {
-    let Some(r) = declared_row(registry.rows(), id) else {
-        return Error(Invalid("\(id) is not a declared row"))
-    }
-    let image = string.from(string.trim(need_text(dir, "image", 256u64)?))
-    if !model.wire.is_hex(image, 64u64) {
-        return Error(Invalid("\(id): image is not a sha256"))
-    }
-    if id == "awfy/size/original-14" {
-        let verified_raw = need_text(dir, "verified", 65536u64)?
-        let mut names: List[String] = list.new()
-        let mut at = 0u64
-        while let Some((line, next)) = string.next_line(verified_raw, at) {
-            at = next
-            let w = string.trim(line)
-            if !string.is_empty(w) {
-                list.push(mut names, string.from(w))
+    x: AwfyRun,
+) -> Result[(String, String, List[model.wire.Metric]), String] {
+    match x.proof {
+        AwfySize(verified, stripped) => {
+            let mut names: List[String] = list.new()
+            let mut at = 0u64
+            while let Some((line, next)) = string.next_line(verified, at) {
+                at = next
+                let w = string.trim(line)
+                if !string.is_empty(w) {
+                    list.push(mut names, string.from(w))
+                }
             }
-        }
-        runners.awfy.verify_size_set(names) ?=> |why| Invalid("\(id): \(why)")
-        let bytes_raw = need_text(dir, "stripped_bytes", 128u64)?
-        let stripped = parse_positive_u64(bytes_raw, "stripped_bytes")
-            ?=> |why| Invalid("\(id): \(why)")
-        let m = model.identity.Method(
-            workload: clone(id),
-            corpus: "awfy",
-            metrics: clone(r.metrics),
-            oracle: "original-14-verified",
-            timing: "stripped-elf-size",
-            build: "direct-release",
-            pins: [
-                model.wire.Pin(name: "awfy", value: runners.awfy.AWFY_PIN),
-                model.wire.Pin(name: "image", value: clone(image)),
-            ],
-        )
-        return Ok(Verified(
-            row: clone(id),
-            engine: string.from("hirsel"),
-            method: method_of(id, m, commit) ?=> |why| Invalid(why),
-            metrics: [runners.decl.whole("stripped_bytes", stripped)],
-            evidence: std
-                .sha256
-                .hex(string.as_bytes("\(image)\u{1f}\(verified_raw)\u{1f}\(bytes_raw)")),
-        ))
-    }
-    let cpuinfo = need_text(dir, "cpuinfo", 4194304u64)?
-    verify_hardware(d, host_id, cpuinfo) ?=> |why| Invalid("\(id): \(why)")
-    let stdout = need_text(dir, "stdout", 1048576u64)?
-    if !string.contains(stdout, "verified\n") {
-        return Error(Invalid("\(id): harness stdout did not confirm verified"))
-    }
-    if string.starts_with(id, "awfy/startup/") || string.starts_with(id, "pool/startup/") {
-        let ns_raw = need_text(dir, "startup_ns", 128u64)?
-        let ns = parse_positive_u64(ns_raw, "startup_ns") ?=> |why| Invalid("\(id): \(why)")
-        let m = model.identity.Method(
-            workload: clone(id),
-            corpus: "awfy",
-            metrics: clone(r.metrics),
-            oracle: "awfy-verified",
-            timing: "monotonic-startup",
-            build: "direct-release",
-            pins: [
-                model.wire.Pin(name: "awfy", value: runners.awfy.AWFY_PIN),
-                model.wire.Pin(name: "image", value: clone(image)),
-            ],
-        )
-        return Ok(Verified(
-            row: clone(id),
-            engine: string.from("hirsel"),
-            method: method_of(id, m, commit) ?=> |why| Invalid(why),
-            metrics: [runners.decl.whole("startup_ns", ns)],
-            evidence: std
-                .sha256
-                .hex(string.as_bytes("\(image)\u{1f}\(stdout)\u{1f}\(ns_raw)\u{1f}\(cpuinfo)")),
-        ))
-    }
-    let counts = need_text(dir, "counts", 1048576u64)?
-    let (ins, cyc) = parse_pmu_ic(counts) ?=> |why| Invalid("\(id): \(why)")
-    let time_raw = need_text(dir, "time", 4096u64)?
-    let rss = match host.resources.parse_rss(time_raw) {
-        Ok(x) => if x.note == Plain && x.bytes > 0u64 {
-            x.bytes
-        } else {
-            return Error(Invalid("\(id): time reported non-clean exit or zero RSS"))
+            runners.awfy.verify_size_set(names)?
+            let n = parse_positive_u64(stripped, "stripped_bytes")?
+            Ok((
+                "original-14-verified",
+                "stripped-elf-size",
+                [runners.decl.whole("stripped_bytes", n)],
+            ))
         },
-        Error(_) => return Error(Invalid("\(id): time holds no peak RSS")),
+        AwfyTimes(cpuinfo, stdout, counts, time) => {
+            verify_hardware(d, host_id, cpuinfo)?
+            if !string.starts_with(stdout, "verified\n") {
+                return Error(string.from("harness stdout did not confirm verified"))
+            }
+            let cs = host.counters.parse_either(counts, runners.awfy.events())
+                ?=> |e| "counters: \(host.counters.count_error_text(e))"
+            let (ins, cyc, wall) = (cs[0u64].value, cs[1u64].value, cs[2u64].value)
+            if ins == 0u64 || cyc == 0u64 || wall == 0u64 {
+                return Error(string.from("a runtime counter read zero"))
+            }
+            let Some(t) = time else {
+                return Ok((
+                    "awfy-verified",
+                    "perf-duration",
+                    [runners.decl.whole("startup_ns", wall)],
+                ))
+            }
+            let rss = match host.resources.parse_rss(t) {
+                Ok(r) => if r.note == Plain && r.bytes > 0u64 {
+                    r.bytes
+                } else {
+                    return Error(string.from("time reported non-clean exit or zero RSS"))
+                },
+                Error(_) => return Error(string.from("time holds no peak RSS")),
+            }
+            Ok((
+                "awfy-verified",
+                "pmu+perf-duration",
+                [
+                    runners.decl.whole("instructions", ins),
+                    runners.decl.whole("cycles", cyc),
+                    runners.decl.whole("wall_ns", wall),
+                    runners.decl.whole("peak_rss_bytes", rss),
+                ],
+            ))
+        },
     }
-    let wall_raw = need_text(dir, "wall_ns", 128u64)?
-    let wall_ns = parse_positive_u64(wall_raw, "wall_ns") ?=> |why| Invalid("\(id): \(why)")
+}
+
+/// One AWFY or pool run, verified. The image identifies the evidence, never the method: it
+/// changes with every commit, and two commits must stay comparable.
+pub fn verify_awfy(
+    d: control.plan.Deployment,
+    host_id: String,
+    x: AwfyRun,
+    commit: String,
+) -> Result[Verified, String] {
+    let Some(r) = declared_row(registry.rows(), x.row) else {
+        return Error("\(x.row) is not a declared row")
+    }
+    if !model.wire.is_hex(x.image, 64u64) {
+        return Error("\(x.row): image is not a sha256")
+    }
+    let (oracle, timing, metrics) = awfy_metrics(d, host_id, x) ?=> |why| "\(x.row): \(why)"
     let m = model.identity.Method(
-        workload: clone(id),
+        workload: clone(x.row),
         corpus: "awfy",
         metrics: clone(r.metrics),
-        oracle: "awfy-verified",
-        timing: "pmu+monotonic",
+        oracle: oracle,
+        timing: timing,
         build: "direct-release",
-        pins: [
-            model.wire.Pin(name: "awfy", value: runners.awfy.AWFY_PIN),
-            model.wire.Pin(name: "image", value: clone(image)),
-        ],
+        pins: [model.wire.Pin(name: "awfy", value: runners.awfy.AWFY_PIN)],
     )
+    let raw = match x.proof {
+        AwfySize(verified, stripped) => "\(verified)\u{1f}\(stripped)",
+        AwfyTimes(
+            cpuinfo,
+            stdout,
+            counts,
+            time,
+        ) => "\(counts)\u{1f}\(stdout)\u{1f}\(shown(time))\u{1f}\(cpuinfo)",
+    }
     Ok(Verified(
-        row: clone(id),
+        row: clone(x.row),
         engine: string.from("hirsel"),
-        method: method_of(id, m, commit) ?=> |why| Invalid(why),
-        metrics: [
-            runners.decl.whole("instructions", ins),
-            runners.decl.whole("cycles", cyc),
-            runners.decl.whole("wall_ns", wall_ns),
-            runners.decl.whole("peak_rss_bytes", rss),
-        ],
-        evidence: std
-            .sha256
-            .hex(string.as_bytes(
-            "\(image)\u{1f}\(counts)\u{1f}\(stdout)\u{1f}\(time_raw)\u{1f}\(wall_raw)\u{1f}\(cpuinfo)",
-        )),
+        method: method_of(x.row, m, commit)?,
+        metrics: metrics,
+        evidence: std.sha256.hex(string.as_bytes("\(x.image)\u{1f}\(raw)")),
     ))
+}
+
+fn awfy_run(dir: Dir, id: String) -> Result[AwfyRun, Fail] waits {
+    let image = string.from(string.trim(need_text(dir, "image", 256u64)?))
+    let proof: AwfyProof = if id == "awfy/size/original-14" {
+        AwfySize(need_text(dir, "verified", 65536u64)?, need_text(dir, "stripped_bytes", 128u64)?)
+    } else {
+        let startup = string.starts_with(id, "awfy/startup/")
+            || string.starts_with(id, "pool/startup/")
+        AwfyTimes(
+            need_text(dir, "cpuinfo", 4194304u64)?,
+            need_text(dir, "stdout", 1048576u64)?,
+            need_text(dir, "counts", 1048576u64)?,
+            if startup {
+                None
+            } else {
+                Some(need_text(dir, "time", 4096u64)?)
+            },
+        )
+    }
+    Ok(AwfyRun(row: clone(id), image: image, proof: proof))
 }
 
 fn compile_meta_u64(doc: std.json.Json, key: String) -> Result[u64, String] {
@@ -3256,7 +3327,8 @@ fn local_run(
         return Ok(observed(obs[0u64], commit) ?=> |why| Invalid("\(label): \(why)"))
     }
     if family == "awfy" || family == "pool" {
-        return verify_awfy_local(d, dir, id, commit, host_id)
+        let x = awfy_run(dir, id)?
+        return Ok(verify_awfy(d, host_id, x, commit) ?=> |why| Invalid("\(label): \(why)"))
     }
     if family == "compile" {
         return verify_compile_local(d, dir, id, commit, host_id)

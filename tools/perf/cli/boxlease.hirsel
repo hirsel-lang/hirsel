@@ -14,12 +14,13 @@
 // verifies each is active and quarantines the box when one is not. The lock file is opened
 // read-only: this service never creates, renames or unlinks it.
 //
-// A `measure` request names a lease, the box, the kit digest and commit, and Store rows. Before
+// A `measure` request names a lease, the box, the kit digest and commit, and Store or AWFY rows. Before
 // it takes the lock the service admits the request against the box identity file and copies the
 // kit the entry uploaded into its own kits/DIGEST, verified against the pinned manifest and made
-// read-only. In the window each row runs as one hirsel-perf-measure@ instance: a system unit
-// that gives perf CAP_PERFMON from outside the Exec helper, pinned to the measure CPU. Each row's
-// folder (workload, response.json, counts, report) goes back in one hashed `ok:` frame.
+// read-only. In the window each row runs as hirsel-perf-measure@ instances: system units that
+// give perf CAP_PERFMON from outside the Exec helper, pinned to the measure CPU. An AWFY row also
+// runs an input its harness must refuse, so a harness that verifies anything measures nothing.
+// Each row's folder goes back in one hashed `ok:` frame.
 
 pub const BOX_LOCK: String = "box.lock"
 
@@ -344,7 +345,12 @@ pub fn identity_field(text: String, key: String) -> Result[String, String] {
 /// The perf event list for a row on this box's PMU.
 pub fn row_events(row: String, hybrid: bool) -> Result[String, String] {
     let mut out = string.new()
-    for e in suites.sr.perf_events(row)? {
+    let events = if string.starts_with(row, "awfy/") {
+        runners.awfy.events()
+    } else {
+        suites.sr.perf_events(row)?
+    }
+    for e in events {
         if !string.is_empty(out) {
             string.push(mut out, ",")
         }
@@ -478,10 +484,32 @@ fn staged_kit(
     Ok(at)
 }
 
-fn env_file(image: String, events: String, argv: List[String]) -> String {
+/// The unit's environment file. systemd splits ARGS into words again, so a word outside the
+/// plain set is double-quoted with backslash escapes, inside a single-quoted literal value.
+fn env_file(image: String, events: String, argv: List[String]) -> Result[String, String] {
     let mut args = string.new()
-    std.string.join(mut args, argv, " ")
-    "IMAGE=\(image)\nEVENTS=\(events)\nARGS=\(args)\n"
+    for a in argv {
+        if string.contains(a, "'") || string.contains(a, "\n") {
+            return Error(string.from("a run argument holds a quote or a newline"))
+        }
+        if !string.is_empty(args) {
+            string.push(mut args, " ")
+        }
+        let mut plain = !string.is_empty(a)
+        for c in string.as_bytes(a) {
+            plain = plain && c > 32u8 && c != b'"' && c != 92u8
+        }
+        if plain {
+            string.push(mut args, a)
+            continue
+        }
+        let mut slashed = string.new()
+        string.push_replaced(mut slashed, a, "\\", "\\\\")
+        string.push(mut args, "\"")
+        string.push_replaced(mut args, slashed, "\"", "\\\"")
+        string.push(mut args, "\"")
+    }
+    Ok("IMAGE=\(image)\nEVENTS=\(events)\nARGS='\(args)'\n")
 }
 
 fn has_line(b: Box, p: String, word: String) -> bool waits {
@@ -536,6 +564,162 @@ fn outputs(d: Dir) -> Result[(), String] waits {
     Ok(())
 }
 
+/// Starts a row's prepared unit and waits for it: None when it exited 0, else why not.
+fn run_unit(b: Box, d: Dir, unit: String, deadline: u64) -> Result[Option[String], String] waits {
+    let now = seconds(b)
+    if deadline <= now {
+        return Error("the window's acquisition time ran out before \(unit)")
+    }
+    let (code, out) = ctl(b, ["start", clone(unit)], order.min(deadline - now, ROW_RUN_S))?
+    if code == 0u8 {
+        return Ok(None)
+    }
+    let why = match text(d, "stderr") {
+        Ok(t) => string.from(string.trim(t)),
+        Error(_) => string.new(),
+    }
+    Ok(Some("systemctl start \(unit) exited \(code): \(out) \(why)"))
+}
+
+/// One step of an AWFY row: `image` with `argv` under perf, as its own unit instance in a
+/// fresh folder, whose path comes back with why the step did not exit 0.
+fn awfy_step(
+    b: Box,
+    instance: String,
+    image: String,
+    events: String,
+    argv: List[String],
+    deadline: u64,
+) -> Result[(String, Option[String]), String] waits {
+    let dir = "\(RUNS)/\(instance)"
+    gone(std.dir.remove_all(b.state, dir), "remove \(dir)")?
+    let d = std.dir.create_dir_all(b.state, dir) ?=> |e| io("create \(dir)", e)
+    outputs(d)?
+    std.file.write(d, "env", string.into_bytes(env_file(image, events, argv)?))
+        ?=> |e| io("write the run env", e)
+    let failed = run_unit(b, d, measure_unit(instance), deadline)?
+    Ok((dir, failed))
+}
+
+fn verifies(report: String) -> bool {
+    string.starts_with(report, "verified\n")
+}
+
+/// One AWFY row's run. A workload row first runs an input the harness must refuse, then the
+/// counted run, then the same run under GNU time alone, whose peak RSS is the harness's and not
+/// perf's. The size row strips the harness only after every original workload verifies on it.
+fn run_awfy(
+    b: Box,
+    kit: String,
+    instance: String,
+    row: String,
+    hybrid: bool,
+    deadline: u64,
+) -> Result[List[(String, String)], String] waits {
+    let Some(k) = registry.kit("awfy") else {
+        return Error(string.from("missing AWFY recipe"))
+    }
+    let rap = text(b.state, "\(kit)/\(runners.awfy.RAP_FILE)")?
+    let plan = runners.awfy.box_run(row, rap)?
+    let events = row_events(row, hybrid)?
+    let m = host.bundle.parse_manifest(text(b.state, "\(kit)/\(host.bundle.MANIFEST_NAME)")?)
+        ?=> |e| host.bundle.manifest_error_text(e)
+    let mut digest = string.new()
+    for f in m.files {
+        if f.path == k.image {
+            digest = clone(f.sha256)
+        }
+    }
+    let harness = "\(STATE_ROOT)/\(kit)/\(k.image)"
+    let mut files: List[(String, String)] = [("image", "\(digest)\n")]
+    match plan {
+        Stripped => {
+            let mut verified = string.new()
+            for name in runners.awfy.original14() {
+                let Some(argv) = runners.awfy.reference_argv(name, rap) else {
+                    return Error("\(name) has no reference input")
+                }
+                let (
+                    dir,
+                    failed,
+                ) = awfy_step(
+                    b, "\(instance)-\(name)",
+                    clone(harness),
+                    clone(events),
+                    argv,
+                    deadline,
+                )?
+                if let Some(why) = failed {
+                    return Error("\(name): \(why)")
+                }
+                if !verifies(text(b.state, "\(dir)/report")?) {
+                    return Error("\(name) did not verify")
+                }
+                string.push(mut verified, "\(name)\n")
+            }
+            let strip: List[String] = ["--strip-all", "-R", ".comment", "-o", "stripped", harness]
+            let (
+                dir,
+                failed,
+            ) = awfy_step(b, "\(instance)-strip", "/usr/bin/strip", events, strip, deadline)?
+            if let Some(why) = failed {
+                return Error(clone(why))
+            }
+            let st = std.dir.stat(b.state, "\(dir)/stripped")
+                ?=> |e| io("stat the stripped harness", e)
+            list.push(mut files, ("verified", verified))
+            list.push(mut files, ("stripped_bytes", "\(st.size)\n"))
+        },
+        Timed(name, argv) => {
+            let (
+                control,
+                refused,
+            ) = awfy_step(
+                b, "\(instance)-control",
+                clone(harness),
+                clone(events),
+                runners.awfy.refused_argv(name),
+                deadline,
+            )?
+            let said = text(b.state, "\(control)/report")?
+            if refused == None
+                || string.contains(said, "verified")
+                || !string.contains(said, "Command exited with non-zero status 1\n") {
+                return Error("the harness did not refuse a wrong \(name) input")
+            }
+            let (
+                timed,
+                failed,
+            ) = awfy_step(
+                b, "\(instance)-timed",
+                clone(harness),
+                clone(events),
+                clone(argv),
+                deadline,
+            )?
+            if let Some(why) = failed {
+                return Error(clone(why))
+            }
+            let mut under: List[String] = ["-f", "%M", "-o", "rss", clone(harness)]
+            for a in argv {
+                list.push(mut under, clone(a))
+            }
+            let (
+                rss,
+                failed_rss,
+            ) = awfy_step(b, "\(instance)-rss", "/usr/bin/time", events, under, deadline)?
+            if let Some(why) = failed_rss {
+                return Error(clone(why))
+            }
+            list.push(mut files, ("cpuinfo", long_text(b.proc, "cpuinfo")?))
+            list.push(mut files, ("stdout", text(b.state, "\(timed)/report")?))
+            list.push(mut files, ("counts", text(b.state, "\(timed)/counts")?))
+            list.push(mut files, ("time", text(b.state, "\(rss)/rss")?))
+        },
+    }
+    Ok(files)
+}
+
 /// One row's run in the window: its unit runs perf over the kit image on the measure CPU with
 /// CAP_PERFMON, and its folder is the evidence `nightly --evidence` takes for that row.
 fn run_row(
@@ -547,9 +731,13 @@ fn run_row(
     hybrid: bool,
     deadline: u64,
 ) -> Result[control.measure.RowFiles, String] waits {
+    let instance = "\(lease)-\(n)"
+    if string.starts_with(row, "awfy/") {
+        let files = run_awfy(b, kit, instance, row, hybrid, deadline) ?=> |why| "\(row): \(why)"
+        return Ok(control.measure.RowFiles(row: clone(row), files: files))
+    }
     let plan = commands.box_run(row)?
     let events = row_events(row, hybrid)?
-    let instance = "\(lease)-\(n)"
     let unit = measure_unit(instance)
     let dir = "\(RUNS)/\(instance)"
     gone(std.dir.remove_all(b.state, dir), "remove \(dir)")?
@@ -562,28 +750,15 @@ fn run_row(
     let image = "\(STATE_ROOT)/\(kit)/\(plan.image)"
     if let Some(load) = plan.load {
         outputs(d)?
-        std.file.write(d, "env", string.into_bytes(env_file(clone(image), clone(events), load)))
+        std.file.write(d, "env", string.into_bytes(env_file(clone(image), clone(events), load)?))
             ?=> |e| io("write the load env", e)
         crash_load(b, clone(unit), clone(dir), deadline)?
     }
     outputs(d)?
-    std.file.write(d, "env", string.into_bytes(env_file(image, events, clone(plan.argv))))
+    std.file.write(d, "env", string.into_bytes(env_file(image, events, clone(plan.argv))?))
         ?=> |e| io("write the run env", e)
-    let left = if deadline > seconds(b) {
-        deadline - seconds(b)
-    } else {
-        0u64
-    }
-    if left == 0u64 {
-        return Error("the window's acquisition time ran out before \(row)")
-    }
-    let (code, out) = ctl(b, ["start", clone(unit)], order.min(left, ROW_RUN_S))?
-    if code != 0u8 {
-        let why = match text(d, "stderr") {
-            Ok(t) => string.from(string.trim(t)),
-            Error(_) => string.new(),
-        }
-        return Error("\(row): systemctl start \(unit) exited \(code): \(out) \(why)")
+    if let Some(why) = run_unit(b, d, unit, deadline)? {
+        return Error("\(row): \(why)")
     }
     let response = text(b.state, "\(kit)/\(plan.image).response.json")?
     let files: List[
@@ -646,8 +821,8 @@ fn ask(b: Box, id: String, raw: String) -> Result[Ask, String] waits {
     if r.lease != id {
         return Error("request \(id) names lease \(r.lease)")
     }
-    if r.family != "store" {
-        return Error("this box runs Store kits only, not \(r.family)")
+    if r.family != "store" && r.family != "awfy" {
+        return Error("this box runs Store and AWFY kits only, not \(r.family)")
     }
     let who = text(b.state, IDENTITY)?
     let me = control.measure.Box(
