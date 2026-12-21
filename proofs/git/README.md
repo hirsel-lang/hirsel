@@ -66,9 +66,11 @@ A disabled operation keeps its place in the trace and omits its effect.
 
 Run the schedules on isolated `std.sim.fs` mounts with a Tasks grant.
 The loose SHA-1 and SHA-256 fixtures contain a commit, tree and blob per
-proposal. The publication laws issue host operations directly and check the ref,
-lock and exact object bytes on the reopened mount. The Git reader resolves
-the proposal and verifies the commit, tree, file mode and blob. The delta laws
+proposal. The laws call `git_core.repository.write` and `publish`, recording
+the rename and directory sync on an uninterrupted mount. They stop fresh
+mounts at those boundaries and check the recovered ref, lock, commits, tree
+entries and blob contents through the Git reader. Recovery covers retry,
+conflict, orphaned locks and another power loss after `Already`. The delta laws
 read both inputs from the mount and call `git_core.delta.apply`. They check every
 truncation of two encodings of the same copy, the last legal source byte,
 size overflow, and exact output at one instruction per byte.

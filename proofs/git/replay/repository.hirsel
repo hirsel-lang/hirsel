@@ -1,41 +1,10 @@
-type Loose {
-    id: String,
-    path: String,
-    compressed: Bytes,
-}
+const REF: String = "refs/proposals/topic"
 
 type Snapshot {
-    blob: Loose,
-    tree: Loose,
-    commit: Loose,
-}
-
-fn object(wide: bool, kind: String, data: Bytes) -> Loose {
-    let mut raw = string.into_bytes("\(kind) \(list.len(data))\0")
-    list.append(mut raw, data)
-    let id = if wide {
-        std.sha256.hex(raw)
-    } else {
-        std.sha1.hex(raw)
-    }
-    let path = "objects/\(string.slice(id, 0, 2))/\(string.slice(id, 2, string.byte_len(id)))"
-    let mut compressed: Bytes = []
-    std.flate.encode(mut compressed, Zlib, raw, option.unwrap(std.flate.checked_level(6)))
-    Loose(take id, take path, take compressed)
-}
-
-fn snapshot(wide: bool, content: Bytes) -> Snapshot {
-    let blob = object(wide, "blob", content)
-    let mut entries: Bytes = b"100644 note\0"
-    list.append(mut entries, result.unwrap(std.hex.decode_string(blob.id)))
-    let tree = object(wide, "tree", entries)
-    let who = "Writer <writer@example.org> 1000000000 +0000"
-    let commit = object(
-        wide,
-        "commit",
-        string.as_bytes("tree \(tree.id)\nauthor \(who)\ncommitter \(who)\n\nedit\n"),
-    )
-    Snapshot(take blob, take tree, take commit)
+    blob: git_core.object.Id,
+    tree: git_core.object.Id,
+    commit: git_core.object.Id,
+    content: Bytes,
 }
 
 fn stored(d: Dir, path: String) -> Bytes waits {
@@ -52,38 +21,68 @@ fn persist(d: Dir, path: String, data: Bytes) waits {
     result.unwrap(host.sync_dir(d))
 }
 
-fn save(repo: Dir, s: Snapshot) waits {
-    for o in [clone(s.blob), clone(s.tree), clone(s.commit)] {
-        let dir = result
-            .unwrap(std.dir.create_dir_all(repo, option.unwrap(std.path.parent(o.path))))
-        persist(dir, std.path.name(o.path), o.compressed)
-    }
-    result.unwrap(host.sync_dir(result.unwrap(host.open_dir(repo, "objects"))))
-    result.unwrap(host.sync_dir(repo))
-}
-
-fn intact(repo: Dir, s: Snapshot) waits {
-    assert(stored(repo, s.commit.path) == s.commit.compressed)
-    assert(stored(repo, s.tree.path) == s.tree.compressed)
-    assert(stored(repo, s.blob.path) == s.blob.compressed)
+fn save(repo: git_core.repository.Repository, content: Bytes) -> Snapshot waits {
+    let format = git_core.repository.format(repo)
+    let blob = result.unwrap(git_core.repository.write(repo, Blob, content))
+    let entries: List[
+        git_core.tree.Entry,
+    ] = [
+        git_core.tree.Entry(mode: Executable, name: b"run", id: clone(blob)),
+        git_core.tree.Entry(mode: File, name: b"note", id: clone(blob)),
+    ]
+    let body = result.unwrap(git_core.tree.encode(format, entries))
+    let mut expected: Bytes = b"100644 note\0"
+    list.append(mut expected, git_core.object.raw_id(blob))
+    list.append(mut expected, b"100755 run\0")
+    list.append(mut expected, git_core.object.raw_id(blob))
+    assert(body == expected)
+    let tree = result.unwrap(git_core.repository.write(repo, Tree, body))
+    let who = "Writer <writer@example.org> 1000000000 +0000"
+    let text = "tree \(git_core.object.hex(tree))\nauthor \(who)\ncommitter \(who)\n\nedit\n"
+    let commit = result.unwrap(git_core.repository.write(repo, Commit, string.as_bytes(text)))
+    Snapshot(take blob, take tree, take commit, content: clone(content))
 }
 
 fn line(s: Snapshot) -> Bytes {
-    string.into_bytes("\(s.commit.id)\n")
+    string.into_bytes("\(git_core.object.hex(s.commit))\n")
 }
 
-fn setup(repo: Dir, wide: bool, base: Snapshot) -> Dir waits {
-    let refs = result.unwrap(std.dir.create_dir_all(repo, "refs/proposals"))
-    result.unwrap(host.sync_dir(result.unwrap(host.open_dir(repo, "refs"))))
-    persist(repo, "HEAD", b"ref: refs/heads/main\n")
+fn setup(d: Dir, wide: bool) -> (git_core.repository.Repository, Snapshot) waits {
+    let refs = result.unwrap(std.dir.create_dir_all(d, "refs/proposals"))
+    result.unwrap(host.sync_dir(result.unwrap(host.open_dir(d, "refs"))))
+    result.unwrap(host.mkdir(d, "objects"))
+    persist(d, "HEAD", b"ref: refs/heads/main\n")
     if wide {
         persist(
-            repo,
+            d,
             "config",
             b"[core]\nrepositoryFormatVersion = 1\n[extensions]\nobjectFormat = sha256\n",
         )
     }
-    save(repo, base)
+    let repo = result.unwrap(git_core.repository.open(d, d))
+    assert((git_core.repository.format(repo) == Sha256) == wide)
+    let base = save(repo, b"before")
     persist(refs, "topic", line(base))
-    refs
+    (take repo, take base)
+}
+
+fn intact(mut repo: git_core.repository.Repository, name: String, want: Snapshot) waits {
+    let revision = result.unwrap(git_core.repository.revision(mut repo, name))
+    assert(revision.id == want.commit && revision.tree == want.tree)
+    for (name, mode) in [(b"note", git_core.tree.File), (b"run", git_core.tree.Executable)] {
+        let path = option.unwrap(git_core.object.path(name))
+        let entry = option
+            .unwrap(result.unwrap(git_core.repository.lookup(mut repo, revision.tree, path)))
+        assert(entry.mode == mode && entry.id == want.blob)
+    }
+    let blob = result.unwrap(git_core.repository.read(mut repo, want.blob))
+    assert(blob.kind == Blob && blob.body == want.content)
+}
+
+fn published(d: Dir, want: Snapshot, other: Snapshot) waits {
+    let mut repo = result.unwrap(git_core.repository.open(d, d))
+    assert(stored(d, REF) == line(want))
+    assert(result.unwrap(git_core.repository.direct(repo, REF)) == Some(clone(want.commit)))
+    intact(mut repo, REF, want)
+    intact(mut repo, git_core.object.hex(other.commit), other)
 }
