@@ -141,7 +141,8 @@ fn response_head(conn: std.http_client.Connection) -> Result[(u16, Map[String, S
         if name == "etag"
             || name == "content-range"
             || name == "hirsel-custody-remaining-ms"
-            || name == "hirsel-snapshot" {
+            || name == "hirsel-result"
+            || name == "hirsel-blobs" {
             if map.contains(reply, name) {
                 return Error("duplicate field")
             }
@@ -155,6 +156,7 @@ fn response_head(conn: std.http_client.Connection) -> Result[(u16, Map[String, S
 }
 
 pub type Session: send {
+    slots: List[Slot],
     net: Net,
     clock: Clock,
     peer: Endpoint,
@@ -375,137 +377,4 @@ fn rejected(status: u16) -> Refusal {
     } else {
         Invalid("attempt refused (HTTP \(status))")
     }
-}
-
-fn poll(
-    s: Session,
-    path: String,
-    accepted: Response,
-    role: attempts.Role,
-    fields: List[(String, String)],
-) -> Result[Bytes, Refusal] waits {
-    let Some(value) = map.get(accepted.fields, "hirsel-custody-remaining-ms") else {
-        return Error(Invalid("missing attempt custody"))
-    }
-    let ms = int.parse_decimal_span(string.as_bytes(value), 0, string.byte_len(value), int.U64_MAX)
-        ?=> |_| Invalid("invalid attempt custody")
-    let deadline = order.min(s.deadline, std.clock.deadline_after_ms(host.mono_ns(s.clock), ms))
-    let mut pause = 50u64
-    loop {
-        if host.mono_ns(s.clock) >= deadline {
-            return Error(Unavailable("attempt custody expired"))
-        }
-        let answer = exchange(s.net, s.clock, s.peer, "GET", path, fields, [], s.limit, deadline)
-            ?=> |why| Unavailable(clone(why))
-        if answer.status == 200 {
-            if role == Build && !list.is_empty(answer.body) {
-                return Error(Invalid("unexpected builder output"))
-            }
-            let Response(body: take data, ..) = take answer
-            return Ok(take data)
-        }
-        if answer.status != 202 {
-            return Error(rejected(answer.status))
-        }
-        let wake = order.min(deadline, std.clock.deadline_after_ms(host.mono_ns(s.clock), pause))
-        host.wait_until(s.clock, wake) ?=> |_| Unavailable("attempt interrupted")
-        pause = order.min(1000u64, pause * 2)
-    }
-}
-
-pub fn attempt(
-    s: Session,
-    random: Random,
-    worker: attempts.Worker,
-    payload: Bytes,
-) -> Result[Bytes, Refusal] waits {
-    let size = list.len(payload)
-    if size > s.limit
-        || size == 0
-        || size > attempts.input_limit(worker.role)
-        || worker.role == Test && size < 4 {
-        return Error(Invalid("invalid attempt size"))
-    }
-    let mut nonce: Bytes = list.with_capacity(16)
-    host.random(random, mut nonce)
-    let id = std.hex.encode(list.slice(nonce, 0, 16))
-    let path = "\(attempts.route(worker.role))\(id)"
-    let mut fields = attempts.claims(worker)
-    if worker.role == Build {
-        let answer = request(s, "GET", "\(path)/admission", fields, [])
-            ?=> |why| Unavailable(clone(why))
-        if answer.status != 204 {
-            return Error(rejected(answer.status))
-        }
-    }
-    list.push(mut fields, ("content-type", attempts.media(worker.role)))
-    let accepted = request(s, "PUT", path, fields, payload)
-    if let Ok(resp) = accepted && resp.status != 202 {
-        return Error(rejected(resp.status))
-    }
-    let result = match accepted {
-        Error(why) => Error(Unavailable(clone(why))),
-        Ok(resp) => poll(s, path, resp, worker.role, []),
-    }
-    let cancel = std.clock.deadline_after_ms(host.mono_ns(s.clock), 3000)
-    let _ = exchange(s.net, s.clock, s.peer, "DELETE", path, [], [], 4096, cancel)
-    take result
-}
-
-pub fn release_attempt(
-    s: Session,
-    random: Random,
-    trust: fleet.ReleaseTrust,
-    limit: u64,
-    options: Bytes,
-    capture: Bytes,
-) -> Result[(), Refusal] waits {
-    let manifest = fleet.snapshot_manifest(trust, limit, options, capture)
-        ?=> |why| Invalid(clone(why))
-    if limit > s.limit
-        || !wire.hex(trust.builder.identity, 64)
-        || !string.starts_with(trust.origin, "https://") {
-        return Error(Invalid("invalid release authority"))
-    }
-    let mut nonce: Bytes = list.with_capacity(16)
-    host.random(random, mut nonce)
-    let path = "\(attempts.RELEASE_ROUTE)\(std.hex.encode(list.slice(nonce,0,16)))"
-    let claims = attempts.release_claims(trust, limit)
-    let probe = request(s, "GET", "\(path)/admission", claims, []) ?=> |why| Unavailable(clone(why))
-    if probe.status != 204
-        || !list.is_empty(probe.body)
-        || map.get(probe.fields, "hirsel-snapshot") != Some("1") {
-        return Error(rejected(probe.status))
-    }
-    let mut fields = clone(claims)
-    list.push(mut fields, ("content-type", attempts.RELEASE_TYPE))
-    let needed = request(s, "PUT", "\(path)/manifest", fields, manifest)
-        ?=> |why| Unavailable(clone(why))
-    if needed.status != 200 {
-        return Error(rejected(needed.status))
-    }
-    if list.len(needed.body) != 1 || needed.body[0] > 3 {
-        return Error(Invalid("invalid missing blob set"))
-    }
-    let mask = needed.body[0]
-    list.push(mut fields, ("hirsel-blobs", "\(mask)"))
-    let mut upload = take manifest
-    if mask & 1 != 0 {
-        list.append(mut upload, options)
-    }
-    if mask & 2 != 0 {
-        list.append(mut upload, capture)
-    }
-    let accepted = request(s, "PUT", path, fields, upload)
-    if let Ok(resp) = accepted && resp.status != 202 {
-        return Error(rejected(resp.status))
-    }
-    let result = match accepted {
-        Error(why) => Error(Unavailable(clone(why))),
-        Ok(resp) => poll(s, path, resp, attempts.Build, claims),
-    }
-    let cancel = std.clock.deadline_after_ms(host.mono_ns(s.clock), 3000)
-    let _ = exchange(s.net, s.clock, s.peer, "DELETE", path, claims, [], 4096, cancel)
-    let _ = result?
-    Ok(())
 }

@@ -37,7 +37,7 @@ pub fn media(role: Role) -> String {
     }
 }
 
-pub fn claims(w: Worker) -> List[(String, String)] {
+fn identity(w: Worker) -> List[(String, String)] {
     [
         ("hirsel-compiler", clone(w.compiler)),
         ("hirsel-target", clone(w.target)),
@@ -45,54 +45,162 @@ pub fn claims(w: Worker) -> List[(String, String)] {
     ]
 }
 
-type Action = Probe | Relay(String, String)
-
-fn action(w: Worker, req: wire.Request, length: u64) -> Result[Action, u16] {
-    let Some(rest) = string.strip_prefix(req.path, route(w.role)) else {
-        return Error(404)
-    }
-    let probe = string.ends_with(rest, "/admission")
-    let id = if let Some(prefix) = string.strip_suffix(rest, "/admission") {
-        clone(prefix)
+pub fn claims(w: Worker) -> List[(String, String)] {
+    let mut fields = identity(w)
+    let limit = if w.role == Build {
+        BUILD_LIMIT
     } else {
-        clone(rest)
+        67108864u64
     }
-    if !wire.hex(id, 32) || probe && (req.method != "GET" || w.role != Build) {
+    list.push(mut fields, ("hirsel-limit", "\(limit)"))
+    take fields
+}
+
+fn scoped_digest(
+    expected: List[(String, String)],
+    role: String,
+    size: u64,
+    hash: String,
+) -> String {
+    let mut scope = "hirsel.action.v1/\(role)/\(size)/\(hash)"
+    for (name, value) in expected {
+        string.push(mut scope, "/\(name)/\(string.byte_len(value)):\(value)")
+    }
+    std.sha256.hex(string.as_bytes(scope))
+}
+
+pkg fn identify(
+    mut fields: List[(String, String)],
+    role: String,
+    caller: String,
+    size: u64,
+    hash: String,
+) -> String {
+    let digest = scoped_digest(fields, role, size, hash)
+    list.push(mut fields, ("hirsel-role", clone(role)))
+    list.push(mut fields, ("hirsel-caller", clone(caller)))
+    list.push(mut fields, ("hirsel-size", "\(size)"))
+    list.push(mut fields, ("hirsel-action", clone(digest)))
+    take digest
+}
+
+fn operation(req: wire.Request, prefix: String, n: u64) -> Result[(String, String), u16] {
+    let Some(rest) = string.strip_prefix(req.path, prefix) else {
         return Error(404)
     }
-    if req.method != "PUT" && length != 0 {
+    let (id, op) = if let Some((id, suffix)) = string.split_once(rest, "/") {
+        if req.method != "GET" {
+            return Error(405)
+        }
+        (
+            clone(id),
+            match suffix {
+                "admission" => "probe",
+                "offer" => "offer",
+                "check" => "check",
+                _ => return Error(404),
+            },
+        )
+    } else {
+        (
+            clone(rest),
+            match req.method {
+                "PUT" => "put",
+                "GET" => "get",
+                "DELETE" => "delete",
+                _ => return Error(405),
+            },
+        )
+    }
+    if !wire.hex(id, 32) {
+        return Error(404)
+    }
+    if req.method != "PUT" && n != 0 {
         return Error(400)
     }
-    if probe || req.method == "PUT" {
-        for (name, value) in claims(w) {
-            if map.get(req.fields, name) != Some(view value) {
-                return Error(412)
-            }
+    Ok((take id, take op))
+}
+
+type Admission {
+    role: String,
+    op: String,
+    id: String,
+    key: Bytes,
+    digest: String,
+    manifest: Bytes,
+}
+
+fn binding(
+    req: wire.Request,
+    role: String,
+    id: String,
+    op: String,
+    expected: List[(String, String)],
+    size: u64,
+    take manifest: Bytes,
+) -> Result[Admission, u16] {
+    let Some(digest) = map.get(req.fields, "hirsel-action") else {
+        return Error(412)
+    }
+    let Some(caller) = map.get(req.fields, "hirsel-caller") else {
+        return Error(412)
+    }
+    let Some(principal) = map.get(req.fields, "hirsel-principal") else {
+        return Error(412)
+    }
+    let length = "\(size)"
+    if !wire.hex(digest, 64)
+        || !wire.hex(caller, 32)
+        || !wire.hex(principal, 64)
+        || map.get(req.fields, "hirsel-role") != Some(view role)
+        || map.get(req.fields, "hirsel-size") != Some(view length) {
+        return Error(412)
+    }
+    let scope = "hirsel.reservation.v1/\(principal)/\(scoped_digest(expected, role, size, digest))"
+    for (name, value) in expected {
+        if map.get(req.fields, name) != Some(view value) {
+            return Error(412)
         }
     }
-    if probe {
-        return Ok(Probe)
+    let hash = std.sha256.hash(string.as_bytes(scope))
+    let owner = std.sha256.hex(string.as_bytes("\(scope)/\(caller)/\(id)"))
+    Ok(Admission(
+        role: clone(role),
+        op: clone(op),
+        id: clone(string.slice(owner, 0, 32)),
+        key: clone(bytebuf.view_inline(hash, 0, 32)),
+        digest: clone(digest),
+        manifest: take manifest,
+    ))
+}
+
+fn action(w: Worker, req: wire.Request, length: u64) -> Result[Admission, u16] {
+    let (id, op) = operation(req, route(w.role), length)?
+    let role = if w.role == Build {
+        "build"
+    } else {
+        "test"
     }
-    let verb = if req.method == "PUT" {
+    let Some(count) = map.get(req.fields, "hirsel-size") else {
+        return Error(412)
+    }
+    let size = int.parse::[u64](count) ?=> |_| 413u16
+    if size == 0
+        || size > input_limit(w.role)
+        || length > input_limit(w.role)
+        || w.role == Test && size < 4 {
+        return Error(413)
+    }
+    if op == "put" {
         let expected = media(w.role)
         if map.get(req.fields, "content-type") != Some(view expected) {
             return Error(415)
         }
-        if length == 0 {
-            return Error(400)
-        }
-        if length > input_limit(w.role) || w.role == Test && length < 4 {
+        if length != size {
             return Error(413)
         }
-        "put"
-    } else if req.method == "GET" {
-        "get"
-    } else if req.method == "DELETE" {
-        "delete"
-    } else {
-        return Error(405)
     }
-    Ok(Relay(take verb, take id))
+    binding(req, role, id, op, claims(w), size, [])
 }
 
 pub fn admit(w: Worker, req: wire.Request, length: u64) -> Result[(), u16] {
@@ -105,35 +213,65 @@ pub fn dispatch(
     req: wire.Request,
     relay: scoped fn(Bytes, Bytes) -> Result[(u16, u64, Bytes), u16] waits,
 ) -> Result[wire.Reply, u16] waits {
-    let n = list.len(req.body)
-    let Relay(verb, id) = action(w, req, n)? else {
-        return Ok(wire.reply(204))
+    let a = action(w, req, list.len(req.body))?
+    if a.op == "put"
+        && scoped_digest(claims(w), a.role, list.len(req.body), std.sha256.hex(req.body))
+            != a.digest {
+        return Error(422)
     }
-    let role = if w.role == Build {
-        "build"
+    forward(a, req, req.body, 0, relay)
+}
+
+pkg fn evidence(path: String, caller: String, digest: String, body: Bytes) -> String {
+    std
+        .sha256
+        .hex(string.as_bytes(
+        "hirsel.delivery.v1/\(path)/\(caller)/\(digest)/\(std.sha256.hex(body))",
+    ))
+}
+
+fn forward(
+    a: Admission,
+    req: wire.Request,
+    body: Bytes,
+    mask: u8,
+    relay: scoped fn(Bytes, Bytes) -> Result[(u16, u64, Bytes), u16] waits,
+) -> Result[wire.Reply, u16] waits {
+    let admission = a.op == "probe" || a.op == "offer"
+    let n = if admission {
+        32u64
     } else {
-        "test"
+        list.len(body)
     }
-    let header = "\(role) \(verb) \(id) \(n)\n"
-    let (status, ms, take body) = relay(string.as_bytes(header), req.body)?
-    if status < 200 || status >= 300 && status < 400 || status > 599 {
+    let line = "\(a.role) \(a.op) \(a.id) \(n)\n"
+    let (status, ms, take data) = if admission {
+        relay(string.as_bytes(line), a.key)?
+    } else {
+        relay(string.as_bytes(line), body)?
+    }
+    if status >= 400 && status <= 599 {
+        return Error(status)
+    }
+    if !list.is_empty(data) && !(status == 200 && a.op == "get" && a.role == "test") {
         return Error(502)
     }
     let mut r = wire.reply(status)
-    if status == 202 {
-        if ms == 0 || !list.is_empty(body) || verb == "delete" {
+    if status == 202 && (admission || a.op == "put" || a.op == "get")
+        || status == 204 && admission {
+        if ms == 0 || ms > 1800000 || status == 204 && ms > 60000 {
             return Error(502)
         }
         list.push(mut r.headers, ("Hirsel-Custody-Remaining-Ms", "\(ms)"))
-    } else if status < 300 {
-        if verb == "put"
-            || verb == "get" && status != 200
-            || verb == "delete" && status != 204
-            || (verb == "delete" || w.role == Build) && !list.is_empty(body) {
-            return Error(502)
+        if admission && a.role == "r1build" {
+            list.push(mut r.headers, ("Hirsel-Blobs", "\(mask)"))
         }
+    } else if status == 200 && a.op == "get" {
+        let caller = option.unwrap(map.get(req.fields, "hirsel-caller"))
+        list.push(mut r.headers, ("Hirsel-Result", evidence(req.path, caller, a.digest, data)))
+        r.body = take data
+    } else if status != 204 || a.op != "delete" && a.op != "check" {
+        return Error(502)
     }
-    r.body = take body
     Ok(take r)
 }
 
@@ -192,7 +330,7 @@ pub const RELEASE_ROUTE: String = "/v1/release-attempts/"
 pub const RELEASE_TYPE: String = "application/vnd.hirsel.snapshot.v1"
 
 pub fn release_claims(trust: fleet.ReleaseTrust, limit: u64) -> List[(String, String)] {
-    let mut fields = claims(trust.builder)
+    let mut fields = identity(trust.builder)
     list.push(mut fields, ("hirsel-limit", "\(limit)"))
     list.push(mut fields, ("hirsel-policy", std.hex.encode(trust.policy)))
     list.push(mut fields, ("hirsel-audience", std.hex.encode(trust.audience)))
@@ -205,32 +343,8 @@ fn release_route(
     ceiling: u64,
     req: wire.Request,
     n: u64,
-) -> Result[(String, String, u64), u16] {
-    let Some(rest) = string.strip_prefix(req.path, RELEASE_ROUTE) else {
-        return Error(404)
-    }
-    let (id, op) = if let Some((id, suffix)) = string.split_once(rest, "/") {
-        if suffix == "admission" && req.method == "GET" {
-            (clone(id), "probe")
-        } else if suffix == "manifest" && req.method == "PUT" {
-            (clone(id), "manifest")
-        } else {
-            return Error(404)
-        }
-    } else {
-        (
-            clone(rest),
-            match req.method {
-                "PUT" => "put",
-                "GET" => "get",
-                "DELETE" => "delete",
-                _ => return Error(405),
-            },
-        )
-    }
-    if !wire.hex(id, 32) {
-        return Error(404)
-    }
+) -> Result[Admission, u16] {
+    let (id, op) = operation(req, RELEASE_ROUTE, n)?
     let Some(text) = map.get(req.fields, "hirsel-limit") else {
         return Error(412)
     }
@@ -238,26 +352,38 @@ fn release_route(
     if limit == 0 || limit > ceiling || limit > fleet.MAX_RECORD {
         return Error(413)
     }
-    for (name, value) in release_claims(trust, limit) {
+    let expected = release_claims(trust, limit)
+    for (name, value) in expected {
         if map.get(req.fields, name) != Some(view value) {
             return Error(412)
         }
     }
-    if req.method == "PUT" {
-        let expected = RELEASE_TYPE
-        if map.get(req.fields, "content-type") != Some(view expected) {
+    let Some(raw) = map.get(req.fields, "hirsel-manifest") else {
+        return Error(412)
+    }
+    if !wire.hex(raw, fleet.MANIFEST_SIZE * 2) {
+        return Error(412)
+    }
+    let manifest = std.hex.decode_string(raw) ?=> |_| 412u16
+    if list.word_le::[u64](manifest, 104) != limit {
+        return Error(412)
+    }
+    let (a, b) = fleet.snapshot_sizes(manifest, trust, limit) ?=> |_| 413u16
+    let size = fleet.MANIFEST_SIZE + a + b
+    if op == "put" {
+        let mime = RELEASE_TYPE
+        if map.get(req.fields, "content-type") != Some(view mime) {
             return Error(415)
         }
-        if n < fleet.MANIFEST_SIZE
-            || n > limit
-            || n > fleet.SNAPSHOT_LIMIT
-            || op == "manifest" && n != fleet.MANIFEST_SIZE {
+        if n < fleet.MANIFEST_SIZE || n > size {
             return Error(413)
         }
-    } else if n != 0 {
-        return Error(400)
     }
-    Ok((take id, take op, limit))
+    let hash = scoped_digest(expected, "r1build", size, std.sha256.hex(manifest))
+    if map.get(req.fields, "hirsel-action") != Some(view hash) {
+        return Error(412)
+    }
+    binding(req, "r1build", id, op, expected, size, take manifest)
 }
 
 pub fn release_admit(
@@ -346,39 +472,24 @@ pub fn release_dispatch(
     req: wire.Request,
     relay: scoped fn(Bytes, Bytes) -> Result[(u16, u64, Bytes), u16] waits,
 ) -> Result[wire.Reply, u16] waits {
-    let (id, op, bound) = release_route(trust, limit, req, list.len(req.body))?
+    let a = release_route(trust, limit, req, list.len(req.body))?
+    let mask = missing(cache, a.manifest)
     let mut body: Bytes = []
-    if req.method == "PUT" {
-        let manifest = list.slice(req.body, 0, fleet.MANIFEST_SIZE)
-        if list.word_le::[u64](manifest, 104) != bound {
-            return Error(412)
+    if a.op == "put" {
+        if list.slice(req.body, 0, fleet.MANIFEST_SIZE) != a.manifest {
+            return Error(409)
         }
-        let (a, b) = fleet.snapshot_sizes(manifest, trust, limit) ?=> |_| 413u16
-        if op == "manifest" {
-            return Ok(wire.Reply(status: 200, headers: [], body: [missing(cache, manifest)]))
-        }
-        body = reconstruct(cache, req, a, b)?
+        body = reconstruct(
+            cache,
+            req,
+            list.word_le(a.manifest, 112),
+            list.word_le(a.manifest, 152),
+        )?
         let _ = fleet.check_snapshot(body, trust, limit) ?=> |_| 422u16
     }
-    let line = "r1build \(op) \(id) \(list.len(body))\n"
-    let (status, ms, take data) = relay(string.as_bytes(line), body)?
-    if status >= 400 && status <= 599 {
-        return Error(status)
+    let reply = forward(a, req, body, mask, relay)?
+    if a.op == "put" && reply.status == 202 {
+        cache.raw = take body
     }
-    if !list.is_empty(data) {
-        return Error(502)
-    }
-    if status == 202 && ms > 0 && ms <= 1800000 && (op == "put" || op == "get") {
-        if op == "put" {
-            cache.raw = take body
-        }
-        return Ok(wire.Reply(status, headers: [("Hirsel-Custody-Remaining-Ms", "\(ms)")], body: []))
-    }
-    if status == 204 && op == "probe" {
-        return Ok(wire.Reply(status, headers: [("Hirsel-Snapshot", "1")], body: []))
-    }
-    if status == 204 && op == "delete" || status == 200 && op == "get" {
-        return Ok(wire.reply(status))
-    }
-    Error(502)
+    Ok(take reply)
 }

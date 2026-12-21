@@ -79,16 +79,26 @@ The Exec request is one ASCII line followed by exactly the declared raw bytes
 and EOF. Use one space between fields and LF after the count.
 
 ```text
-<build|test> <put|get|delete> <32 lowercase hex digits> <decimal count>
+<build|test|r1build> <offer|probe|check|put|get|delete> <32 lowercase hex digits> <decimal count>
 ```
 
-GET and DELETE require zero bytes. Build PUT and worker output accept 1 through 134,217,728
+CHECK, GET and DELETE require zero bytes. OFFER and PROBE take the 32-byte scoped
+action key. Build PUT and worker output accept 1 through 134,217,728
 bytes each. Test PUT accepts 4 through 35,651,588 bytes. The response is a
 little-endian u16 HTTP status, u64 remaining custody milliseconds, u64 byte
 count and the indicated body. The frontend authenticates and admits requests
 before Exec. Use unique IDs across the host's trust domain.
 
-A PUT reserves the ID durably for one attempt and returns 202. An identical
+OFFER reports availability without reserving anything. PROBE reserves the
+ID durably and returns 204 with up to 60 seconds to upload. A matching build
+already in custody returns 202 and attaches the new waiter without upload.
+Tests never share executions. The frontend derives the ID from the authenticated
+principal, scoped action, random caller capability and attempt ID. CHECK
+requires live custody before the frontend reads the upload. A restart loses
+all grants and retains consumed IDs. Only the supervisor generation holding
+the reservation may start the worker.
+
+PUT verifies ownership again and starts one attempt with status 202. An identical
 PUT during custody returns 202 with the original deadline. A different body
 returns 409. GET returns 202 while busy, 200 after publication (empty for
 build, result bytes for test), or 422 with a fixed diagnostic. DELETE returns
@@ -97,6 +107,32 @@ commit already underway may finish with admission closed. Other submissions
 receive 429 until the slot is free. Never-admitted IDs return 404. Cancelled,
 expired and previous-process attempts return 503. Keep the durable ID files
 across restarts. Restart fences the old cgroup and removes the old result.
+
+## Selecting a worker
+
+A trusted client kit can specify one numeric socket address in `build.addr`
+or `test.addr`, or list one worker per line in the corresponding file.
+
+```text
+ADDRESS QUEUE_MS BYTES_PER_MS EXECUTION_MS RETURN_MS MAX_INPUT_BYTES POLICY
+```
+
+All workers use the same authorized port, TLS name, roots, bearer and signer.
+Supply measured bandwidth and predicted times. Reserve a worker for small
+jobs by setting a lower input ceiling. Policies are `ready`, `warm`, `leased`
+(excluded), or `isolated-approved=ACTION_SHA256`. Use the last form only
+after authorizing that exact scoped action for isolated execution, including
+capacity, cost and source access. Excluded workers receive no requests.
+
+For explicit remote execution the client asks eligible workers for GET
+`/offer` with the role, compiler, target, builder, input size, output limit,
+action digest and caller capability. Existing operations take priority.
+Otherwise the client minimizes queue time plus missing bytes divided by
+bandwidth plus execution and return time, preferring warmth on ties.
+A refused reservation may yield to another offer before upload. After a
+lost reply the client queries the original worker and ID. It never resends
+the job. GET binds the delivered result to that caller, attempt and action.
+DELETE detaches the caller, cancelling work only when the last waiter leaves.
 
 ## Complete executable protocol
 
@@ -115,16 +151,17 @@ request under `/v1/release-attempts/<32 lowercase hex digits>` carries
 `attempts.release_claims` (compiler, target, builder, limit, policy, audience
 and Depot origin) and the executor bearer credential.
 
-1. GET `/admission` checks the claims and sends `r1build probe <id> 0` to
-   the supervisor. Require 204 and `Hirsel-Snapshot: 1` before sending data.
-2. PUT `/manifest` with `application/vnd.hirsel.snapshot.v1`. The response
-   is a single byte. Bit 0 requests options and bit 1 requests the capture.
-3. PUT the attempt itself with the same media type, decimal `Hirsel-Blobs`
+1. Send the hex manifest as `Hirsel-Manifest` with the scoped action and
+   size headers. GET `/admission` checks the claims and asks the supervisor
+   for custody. A 202 attaches to a matching operation. A 204 grants a
+   reservation with `Hirsel-Custody-Remaining-Ms` and `Hirsel-Blobs`.
+   Bit 0 requests options and bit 1 requests the capture.
+2. PUT the attempt with `application/vnd.hirsel.snapshot.v1`, decimal `Hirsel-Blobs`
    mask, manifest and requested bytes in bit order. The frontend retains
    only the last accepted snapshot in memory. An omitted object that has
    since been evicted returns 409. The frontend verifies sizes and digests
    before handing the complete snapshot to the supervisor.
-4. Use the existing 202 custody, GET status and DELETE cancellation contract
+3. Use the existing 202 custody, GET status and DELETE cancellation contract
    with the `r1build` prefix. Up to 32 simultaneous waiter IDs may share one
    byte-identical sealed request and its original deadline. Only the last
    DELETE cancels the job. A successful GET has an empty body. Read the

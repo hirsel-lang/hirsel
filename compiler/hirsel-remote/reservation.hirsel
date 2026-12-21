@@ -1,0 +1,496 @@
+pub opaque type Slot: send {
+    address: Addr,
+    queue: u64,
+    bandwidth: u64,
+    execution: u64,
+    delivery: u64,
+    capacity: u64,
+    policy: String,
+}
+
+pkg fn workers(config: String) -> Result[(Addr, List[Slot]), String] {
+    if let Ok(address) = std.net.parse_addr(config) {
+        return Ok((address, []))
+    }
+    let mut slots: List[Slot] = []
+    let mut at = 0u64
+    while let Some((line, next)) = string.next_line(config, at) {
+        at = next
+        let mut fields: List[String] = []
+        let mut offset = 0u64
+        while let Some((field, end)) = string.next_split(line, offset, " ") {
+            list.push(mut fields, clone(field))
+            offset = end
+        }
+        if list.len(fields) != 7 {
+            return Error("invalid worker estimate")
+        }
+        let address = std.net.parse_addr(fields[0]) ?=> |_| "invalid worker address"
+        for slot in slots {
+            if address.port != slot.address.port || address == slot.address {
+                return Error("workers must use distinct addresses on one authorized port")
+            }
+        }
+        let mut costs: List[u64] = []
+        for i in 1u64 .. 6 {
+            let cost = int.parse::[u64](fields[i]) ?=> |_| "invalid worker estimate"
+            if cost > 4294967295 || (i == 2 || i == 5) && cost == 0 {
+                return Error("invalid worker bound")
+            }
+            list.push(mut costs, cost)
+        }
+        let policy = fields[6]
+        if policy != "ready" && policy != "warm" && policy != "leased" {
+            let Some(approval) = string.strip_prefix(policy, "isolated-approved=") else {
+                return Error("invalid worker policy")
+            }
+            if !wire.hex(approval, 64) {
+                return Error("invalid isolated action approval")
+            }
+        }
+        list.push(
+            mut slots,
+            Slot(
+                address,
+                queue: costs[0],
+                bandwidth: costs[1],
+                execution: costs[2],
+                delivery: costs[3],
+                capacity: costs[4],
+                policy: clone(policy),
+            ),
+        )
+    }
+    if list.is_empty(slots) {
+        return Error("missing worker")
+    }
+    let primary = slots[0].address
+    Ok((primary, take slots))
+}
+
+type Pool {
+    slots: List[Slot],
+    primary: Addr,
+    clock: Clock,
+    deadline: u64,
+}
+
+type Offer {
+    address: Addr,
+    shared: bool,
+    cost: u64,
+    warm: bool,
+}
+
+fn earlier(a: Offer, b: Offer) -> Order {
+    if a.shared != b.shared {
+        return order.compare(b.shared, a.shared)
+    }
+    if a.cost != b.cost {
+        return order.compare(a.cost, b.cost)
+    }
+    order.compare(b.warm, a.warm)
+}
+
+fn blobs(reply: Response, release: bool) -> Result[u8, Refusal] {
+    if !release {
+        return Ok(1)
+    }
+    match map.get(reply.fields, "hirsel-blobs") {
+        Some("0") => Ok(0),
+        Some("1") => Ok(1),
+        Some("2") => Ok(2),
+        Some("3") => Ok(3),
+        _ => Error(Invalid("invalid missing blob set")),
+    }
+}
+
+fn custody(reply: Response) -> Result[u64, Refusal] {
+    let Some(value) = map.get(reply.fields, "hirsel-custody-remaining-ms") else {
+        return Error(Invalid("missing attempt custody"))
+    }
+    let ms = int.parse_decimal_span(string.as_bytes(value), 0, string.byte_len(value), 1800000)
+        ?=> |_| Invalid("invalid attempt custody")
+    if ms == 0 || reply.status == 204 && ms > 60000 {
+        return Error(Invalid("invalid attempt custody"))
+    }
+    Ok(ms)
+}
+
+type Job {
+    path: String,
+    caller: String,
+    digest: String,
+    claims: List[(String, String)],
+    media: String,
+    role: attempts.Role,
+}
+
+fn ranked(
+    s: Pool,
+    job: Job,
+    size: u64,
+    first: u64,
+    second: u64,
+    send: scoped fn(
+        Addr,
+        String,
+        String,
+        List[(String, String)],
+        Bytes,
+        u64,
+    ) -> Result[Response, String] waits,
+) -> Result[List[Offer], Refusal] waits {
+    if list.is_empty(s.slots) {
+        return Ok([Offer(address: s.primary, shared: false, cost: 0, warm: false)])
+    }
+    let mut choices: List[Offer] = []
+    let mut refusal = 0u16
+    for slot in s.slots {
+        if size > slot.capacity
+            || slot.policy == "leased"
+            || slot.policy != "ready"
+                && slot.policy != "warm"
+                && slot.policy != "isolated-approved=\(job.digest)" {
+            continue
+        }
+        let until = order.min(s.deadline, std.clock.deadline_after_ms(host.mono_ns(s.clock), 3000))
+        let Ok(reply) = send(slot.address, "GET", "\(job.path)/offer", job.claims, [], until) else {
+            refusal = 503
+            continue
+        }
+        if reply.status != 204 && reply.status != 202 {
+            if refusal == 0 || reply.status == 429 || reply.status >= 502 && reply.status <= 504 {
+                refusal = reply.status
+            }
+            continue
+        }
+        let mask = blobs(reply, second != 0)?
+        let missing = if mask & 1 != 0 {
+            first
+        } else {
+            0u64
+        }
+        let needed = missing
+            + if mask & 2 != 0 {
+                second
+            } else {
+                0u64
+            }
+        let shared = reply.status == 202
+        let cost = if shared {
+            slot.delivery
+        } else {
+            slot.queue
+                + (needed + slot.bandwidth - 1) / slot.bandwidth
+                + slot.execution
+                + slot.delivery
+        }
+        list.push(
+            mut choices,
+            Offer(
+                address: slot.address,
+                shared,
+                cost,
+                warm: needed < first + second || slot.policy == "warm",
+            ),
+        )
+    }
+    if list.is_empty(choices) {
+        return Error(rejected(
+            if refusal == 0 {
+                429u16
+            } else {
+                refusal
+            },
+        ))
+    }
+    list.sort_stable(mut choices, earlier)
+    Ok(take choices)
+}
+
+fn execute(
+    s: Pool,
+    job: Job,
+    address: Addr,
+    grant: Response,
+    started: u64,
+    manifest: Bytes,
+    first: Bytes,
+    second: Bytes,
+    send: scoped fn(
+        Addr,
+        String,
+        String,
+        List[(String, String)],
+        Bytes,
+        u64,
+    ) -> Result[Response, String] waits,
+) -> Result[Bytes, Refusal] waits {
+    let ms = custody(grant)?
+    let mut deadline = order.min(s.deadline, std.clock.deadline_after_ms(started, ms))
+    let mut uncertain = false
+    if grant.status == 204 {
+        let mask = blobs(grant, !list.is_empty(manifest))?
+        let mut fields = clone(job.claims)
+        list.push(mut fields, ("content-type", clone(job.media)))
+        let mut upload: Bytes = []
+        if !list.is_empty(manifest) {
+            list.push(mut fields, ("hirsel-blobs", "\(mask)"))
+            list.append(mut upload, manifest)
+            if mask & 1 != 0 {
+                list.append(mut upload, first)
+            }
+            if mask & 2 != 0 {
+                list.append(mut upload, second)
+            }
+        }
+        if host.mono_ns(s.clock) >= deadline {
+            return Error(Unavailable("worker reservation expired"))
+        }
+        let accepted = if list.is_empty(manifest) {
+            send(address, "PUT", job.path, fields, first, deadline)
+        } else {
+            send(address, "PUT", job.path, fields, upload, deadline)
+        }
+        deadline = s.deadline
+        if let Ok(reply) = accepted {
+            if reply.status != 202 {
+                return Error(rejected(reply.status))
+            }
+            deadline = order.min(
+                deadline,
+                std.clock.deadline_after_ms(host.mono_ns(s.clock), custody(reply)?),
+            )
+        } else {
+            uncertain = true
+        }
+    }
+    wait_for_result(s, job, address, deadline, uncertain, send)
+}
+
+fn wait_for_result(
+    s: Pool,
+    job: Job,
+    address: Addr,
+    until: u64,
+    uncertain: bool,
+    send: scoped fn(
+        Addr,
+        String,
+        String,
+        List[(String, String)],
+        Bytes,
+        u64,
+    ) -> Result[Response, String] waits,
+) -> Result[Bytes, Refusal] waits {
+    let mut deadline = until
+    let mut pause = 50u64
+    loop {
+        if host.mono_ns(s.clock) >= deadline {
+            return Error(Unavailable("attempt custody expired"))
+        }
+        let answer = send(address, "GET", job.path, job.claims, [], deadline)
+            ?=> |why| Unavailable(clone(why))
+        if answer.status == 200 {
+            let expected = attempts.evidence(job.path, job.caller, job.digest, answer.body)
+            if map.get(answer.fields, "hirsel-result") != Some(view expected)
+                || job.role == Build && !list.is_empty(answer.body) {
+                return Error(Invalid("unexpected attempt result"))
+            }
+            let Response(body: take data, ..) = take answer
+            return Ok(take data)
+        }
+        if uncertain && answer.status == 404 {
+            return Error(Unavailable("attempt acceptance unknown"))
+        }
+        if answer.status != 202 {
+            return Error(rejected(answer.status))
+        }
+        deadline = order.min(
+            deadline,
+            std.clock.deadline_after_ms(host.mono_ns(s.clock), custody(answer)?),
+        )
+        let wake = order.min(deadline, std.clock.deadline_after_ms(host.mono_ns(s.clock), pause))
+        host.wait_until(s.clock, wake) ?=> |_| Unavailable("attempt interrupted")
+        pause = order.min(1000u64, pause * 2)
+    }
+}
+
+fn submit(
+    s: Pool,
+    job: Job,
+    manifest: Bytes,
+    first: Bytes,
+    second: Bytes,
+    send: scoped fn(
+        Addr,
+        String,
+        String,
+        List[(String, String)],
+        Bytes,
+        u64,
+    ) -> Result[Response, String] waits,
+) -> Result[Bytes, Refusal] waits {
+    let size = list.len(manifest) + list.len(first) + list.len(second)
+    let choices = ranked(s, job, size, list.len(first), list.len(second), send)?
+    let mut refusal = 412u16
+    for slot in choices {
+        let started = host.mono_ns(s.clock)
+        let grant = send(slot.address, "GET", "\(job.path)/admission", job.claims, [], s.deadline)
+        if let Ok(reply) = grant && reply.status != 204 && reply.status != 202 {
+            if reply.status == 429 {
+                refusal = 429
+                continue
+            }
+            if reply.status == 412 {
+                continue
+            }
+            return Error(rejected(reply.status))
+        }
+        let result = match grant {
+            Error(_) => wait_for_result(s, job, slot.address, s.deadline, true, send),
+            Ok(
+                reply,
+            ) => execute(s, job, slot.address, reply, started, manifest, first, second, send),
+        }
+        let cancel = std.clock.deadline_after_ms(host.mono_ns(s.clock), 3000)
+        let _ = send(slot.address, "DELETE", job.path, job.claims, [], cancel)
+        return take result
+    }
+    Error(rejected(refusal))
+}
+
+fn run(
+    s: Session,
+    random: Random,
+    worker: attempts.Worker,
+    take claims: List[(String, String)],
+    manifest: Bytes,
+    first: Bytes,
+    second: Bytes,
+) -> Result[Bytes, Refusal] waits {
+    let mut nonce: Bytes = list.with_capacity(32)
+    host.random(random, mut nonce)
+    let caller = std.hex.encode(list.slice(nonce, 16, 32))
+    let id = std.hex.encode(list.slice(nonce, 0, 16))
+    let release = !list.is_empty(manifest)
+    let role = if release {
+        "r1build"
+    } else if worker.role == Build {
+        "build"
+    } else {
+        "test"
+    }
+    let route = if release {
+        attempts.RELEASE_ROUTE
+    } else {
+        attempts.route(worker.role)
+    }
+    let media = if release {
+        attempts.RELEASE_TYPE
+    } else {
+        attempts.media(worker.role)
+    }
+    let hash = if release {
+        std.sha256.hex(manifest)
+    } else {
+        std.sha256.hex(first)
+    }
+    let mut fields = take claims
+    let digest = attempts.identify(
+        mut fields,
+        role,
+        caller,
+        list.len(manifest) + list.len(first) + list.len(second),
+        hash,
+    )
+    if release {
+        list.push(mut fields, ("hirsel-manifest", std.hex.encode(manifest)))
+    }
+    let job = Job(
+        path: "\(route)\(id)",
+        caller: take caller,
+        digest: take digest,
+        claims: take fields,
+        media: take media,
+        role: worker.role,
+    )
+    submit(
+        Pool(slots: clone(s.slots), primary: s.peer.address, clock: s.clock, deadline: s.deadline),
+        job,
+        manifest,
+        first,
+        second,
+        scoped fn(
+            address: Addr,
+            method: String,
+            path: String,
+            headers: List[(String, String)],
+            data: Bytes,
+            deadline: u64,
+        ) -> Result[Response, String] waits {
+            let request = request_for(s.peer, method, path, headers, list.len(data))
+            let limit = if method == "GET" && path == job.path {
+                s.limit
+            } else {
+                4096u64
+            }
+            send_https(
+                s.net,
+                s.clock,
+                address,
+                s.peer.authority,
+                s.peer.name,
+                s.peer.trust,
+                request,
+                data,
+                limit,
+                deadline,
+            )
+        },
+    )
+}
+
+pub fn attempt(
+    s: Session,
+    random: Random,
+    worker: attempts.Worker,
+    payload: Bytes,
+) -> Result[Bytes, Refusal] waits {
+    let size = list.len(payload)
+    if size > s.limit
+        || size == 0
+        || size > attempts.input_limit(worker.role)
+        || worker.role == Test && size < 4 {
+        return Error(Invalid("invalid attempt size"))
+    }
+    run(s, random, worker, attempts.claims(worker), [], payload, [])
+}
+
+pub fn release_attempt(
+    s: Session,
+    random: Random,
+    trust: fleet.ReleaseTrust,
+    limit: u64,
+    options: Bytes,
+    capture: Bytes,
+) -> Result[(), Refusal] waits {
+    let manifest = fleet.snapshot_manifest(trust, limit, options, capture)
+        ?=> |why| Invalid(clone(why))
+    if limit > s.limit
+        || !wire.hex(trust.builder.identity, 64)
+        || !string.starts_with(trust.origin, "https://") {
+        return Error(Invalid("invalid release authority"))
+    }
+    let _ = run(
+        s,
+        random,
+        trust.builder,
+        attempts.release_claims(trust, limit),
+        manifest,
+        options,
+        capture,
+    )?
+    Ok(())
+}
