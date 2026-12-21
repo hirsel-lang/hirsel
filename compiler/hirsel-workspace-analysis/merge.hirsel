@@ -1,0 +1,1406 @@
+// Semantic merge analysis over checked base, left, right and merged workspaces.
+// Callers open the four workspaces and invoke this explicitly; checking never runs it.
+
+pub type MergeSide: key = BaseSide | LeftSide | RightSide | MergedSide
+
+pub type MergeSite: key {
+    side: MergeSide,
+    path: String,
+    start: u64,
+    end: u64,
+    line: u64,
+    column: u64,
+    text: String
+}
+
+pub type MergeConflictKind: key =
+    CapturedBinding
+    | DeleteEdit
+    | CompetingRename
+    | ChangedCall
+    | ContractChange
+    | AuthorityChange
+    | MergedCheckFailure
+    | UnattributedText
+
+pub type MergeConflict: key {
+    kind: MergeConflictKind,
+    symbol: String,
+    explanation: String,
+    sites: List[MergeSite],
+    intended: Option[MergeSite],
+    actual: Option[MergeSite]
+}
+
+pub type DefChange: key =
+    DefUnchanged
+    | DefEdited(signature: bool, body: bool)
+    | DefRenamed(String)
+    | DefDeleted
+    | DefAdded
+    | DefAbsent
+
+pub type DefDelta: key {
+    symbol: String,
+    left: DefChange,
+    right: DefChange
+}
+
+pub type MergeStatus: key = MergeClean | MergeConflicts | MergeCancelled | MergeUnchecked(String)
+
+pub type MergeReport: key {
+    status: MergeStatus,
+    conflicts: List[MergeConflict],
+    interactions: List[MergeConflict],
+    changes: List[DefDelta],
+    impact: List[String],
+    tests: List[String],
+    references: u64,
+    unattributed: u64,
+    checker: WorkStats
+}
+
+type Bound: key {
+    path: String,
+    start: u64,
+    end: u64,
+    name: String,
+    decl_path: String,
+    decl_start: u64,
+    decl_end: u64,
+    kind: SymbolKind,
+    identity: String,
+    owner: String,
+    local_let: bool
+}
+
+type DefFact: key {
+    identity: String,
+    name: String,
+    path: String,
+    start: u64,
+    end: u64,
+    signature: Bytes,
+    body: Bytes,
+    test: bool,
+    unit_module: String,
+    unit_result: bool
+}
+
+type Facts {
+    bound: List[Bound],
+    at: Map[String, u64],
+    defs: List[DefFact],
+    def_at: Map[String, u64],
+    files: Map[String, Bytes],
+    edges: Map[String, List[String]]
+}
+
+type Capture: key {
+    reference: Bound,
+    intended: Option[(String, u64)],
+    other: MergeSide
+}
+
+pub opaque type MergeAnalysis {
+    report: MergeReport,
+    captures: List[Capture],
+    merged: Facts
+}
+
+pub fn merge_report_of(a: MergeAnalysis) -> View[MergeReport] in a {
+    view a.report
+}
+
+/// A site path as the workspace shows it: the root member's files carry no member prefix.
+pub fn shown_path(path: String) -> String {
+    match strip_prefix_dir(path, ROOT_MEMBER) {
+        Some(take rel) => take rel,
+        None => clone(path),
+    }
+}
+
+fn at_key(path: String, start: u64) -> String {
+    "\(path)\u{0}\(start)"
+}
+
+fn side_name(s: MergeSide) -> String {
+    match s {
+        BaseSide => "base",
+        LeftSide => "left",
+        RightSide => "right",
+        MergedSide => "merged",
+    }
+}
+
+fn snapshot_file(ws: Workspace, path: String) -> Option[Bytes] {
+    if list.len(ws.snapshot.members) == 1 && ws.snapshot.members[0].directory == ROOT_MEMBER {
+        let rel = match strip_prefix_dir(path, ROOT_MEMBER) {
+            Some(take inner) => inner,
+            None => return None,
+        }
+        return find_member_file(ws.snapshot.members[0].files, rel)
+    }
+    for m in ws.snapshot.members {
+        if let Some(inner) = strip_prefix_dir(path, m.directory) {
+            if let Some(take b) = find_member_file(m.files, inner) {
+                return Some(take b)
+            }
+        }
+    }
+    None
+}
+
+fn unit_of(m: source.syntax.Module, raw: u64) -> Option[u64] {
+    let mut lo = 0u64
+    let mut hi = list.len(m.units)
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if m.units[mid].start <= raw {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    if lo == 0 {
+        return None
+    }
+    let u = view m.units[lo - 1]
+    if raw < u.start + u.len {
+        Some(lo - 1)
+    } else {
+        None
+    }
+}
+
+fn units_sorted(m: source.syntax.Module) -> bool {
+    for i in 1u64 .. list.len(m.units) {
+        if m.units[i].start < m.units[i - 1].start {
+            return false
+        }
+    }
+    true
+}
+
+fn slice_bytes(src: Bytes, lo: u64, hi: u64) -> Bytes {
+    if lo >= hi || hi > list.len(src) {
+        return list.new()
+    }
+    clone(list.slice(src, lo, hi))
+}
+
+fn module_path_of(m: source.syntax.Module, unit: u32) -> String {
+    let u = view m.units[int.widen(unit)]
+    let mut out = string.new()
+    for seg in u.module {
+        if !string.is_empty(out) {
+            string.push(mut out, ".")
+        }
+        string.push(mut out, seg)
+    }
+    take out
+}
+
+// Declarations of every local of a checked module, by local id: params, lets and pattern binds.
+fn local_tokens(m: source.syntax.Module, chk: hcompiler.check.Checked) -> Map[u32, (u32, u64)] {
+    let mut out: Map[u32, (u32, u64)] = map.new()
+    for fi in 0u64 .. list.len(chk.local_base) {
+        if fi >= list.len(m.functions) {
+            break
+        }
+        let base: u64 = int.widen(chk.local_base[fi])
+        let ps = m.functions[fi].params
+        for k in 0u64 .. int.widen(ps.len) {
+            map.insert(mut out, int.narrow(base + k), (m.params[range_lo(ps) + k].name, fi))
+        }
+    }
+    for si in 0u64 .. list.len(chk.binds) {
+        let lid = chk.binds[si]
+        if lid == hcompiler.check.NONE {
+            continue
+        }
+        if let Let(name: n, ..) = m.stmts[si] {
+            if option.is_none(map.get(out, lid)) {
+                map.insert(mut out, lid, (n, 0xffffffffffffffffu64))
+            }
+        }
+    }
+    for pi in 0u64 .. list.len(chk.pat_kind) {
+        if chk.pat_kind[pi] == hcompiler.patterns.P_BIND {
+            let lid = chk.pat_target[pi]
+            if let Bind(name: n, ..) = m.patterns[pi] {
+                if option.is_none(map.get(out, lid)) {
+                    map.insert(mut out, lid, (n, 0xffffffffffffffffu64))
+                }
+            }
+        }
+    }
+    take out
+}
+
+// Compiler-made declarations name no source token; their facts are skipped.
+fn has_token(m: source.syntax.Module, t: u32) -> bool {
+    int.widen(t) < list.len(m.tokens)
+}
+
+fn field_records(m: source.syntax.Module) -> Map[u64, u64] {
+    let mut out: Map[u64, u64] = map.new()
+    for ri in 0u64 .. list.len(m.records) {
+        for k in range_lo(m.records[ri].fields) .. range_hi(m.records[ri].fields) {
+            map.insert(mut out, k, ri)
+        }
+    }
+    take out
+}
+
+// The declaration token, kind and identity an expression resolves to.
+fn bind_target(
+    m: source.syntax.Module,
+    chk: hcompiler.check.Checked,
+    locals: Map[u32, (u32, u64)],
+    fields: Map[u64, u64],
+    owner: String,
+    ei: u64,
+) -> Option[(u32, SymbolKind, String, bool)] {
+    if ei >= list.len(chk.kind) {
+        return None
+    }
+    let k = chk.kind[ei]
+    let t = chk.target[ei]
+    let idx: u64 = int.widen(t)
+    if k == hcompiler.check.LOCAL {
+        let (tok, param_of) = option.copied(map.get(locals, t))?
+        let name = tok_text_sym(m, tok)
+        let is_param = param_of != 0xffffffffffffffffu64
+        let id = if is_param {
+            "\(fn_identity(m, param_of))#\(name)"
+        } else {
+            "\(owner)#\(name)"
+        }
+        return Some((tok, LocalSymbol, take id, !is_param))
+    }
+    if k == hcompiler.check.FUNCTION || k == hcompiler.check.FUNCTION_VALUE {
+        if idx >= list.len(m.functions) {
+            return None
+        }
+        return Some((m.functions[idx].name, FnSymbol, fn_identity(m, idx), false))
+    }
+    if k == hcompiler.check.CONSTANT {
+        if idx >= list.len(m.constants) {
+            return None
+        }
+        return Some((m.constants[idx].name, ConstSymbol, const_identity(m, idx), false))
+    }
+    if k == hcompiler.check.RECORD {
+        if idx >= list.len(m.records) {
+            return None
+        }
+        return Some((m.records[idx].name, RecordSymbol, record_identity(m, idx), false))
+    }
+    if k == hcompiler.check.FIELD {
+        if idx >= list.len(m.fields) {
+            return None
+        }
+        let ri = option.unwrap_or(option.copied(map.get(fields, idx)), list.len(m.records))
+        return Some((m.fields[idx].name, FieldSymbol, field_identity(m, ri, idx), false))
+    }
+    None
+}
+
+fn unit_rel(
+    m: source.syntax.Module,
+    is_single_root: bool,
+    kept: Map[u64, String],
+    raw: u64,
+) -> Option[(String, u64)] {
+    let ui = unit_of(m, raw)?
+    let path = clone(map.get(kept, ui)?)
+    Some((take path, raw - m.units[ui].start))
+}
+
+fn record_fn_bindings(
+    m: source.syntax.Module,
+    chk: hcompiler.check.Checked,
+    is_single_root: bool,
+    kept: Map[u64, String],
+    locals: Map[u32, (u32, u64)],
+    fields: Map[u64, u64],
+    fi: u64,
+    owner: String,
+    mut facts: Facts,
+) {
+    let f = view m.functions[fi]
+    if f.body.index == source.syntax.NO_BODY {
+        return
+    }
+    let mut exprs: List[u64] = list.new()
+    let mut listed = false
+    if fi < list.len(chk.body_nodes) {
+        if let Some(nodes) = view chk.body_nodes[fi] {
+            listed = true
+            for e in nodes.exprs {
+                list.push(mut exprs, int.widen(e))
+            }
+        }
+    }
+    if !listed {
+        let bsp = source.syntax.expr_span(m, f.body)
+        let bs: u64 = int.widen(bsp.start)
+        let be = bs + int.widen(bsp.len)
+        for ei in 0u64 .. source.syntax.expr_count(m) {
+            let sp = source.syntax.expr_span(m, source.syntax.ExprId(index: int.narrow(ei)))
+            let es: u64 = int.widen(sp.start)
+            if es >= bs && es + int.widen(sp.len) <= be {
+                list.push(mut exprs, ei)
+            }
+        }
+    }
+    for ei in exprs {
+        let Some(t) = expr_name_token(m, source.syntax.ExprId(index: int.narrow(ei))) else {
+            continue
+        }
+        let Some(
+            (dtok, kind, take identity, local_let),
+        ) = bind_target(m, chk, locals, fields, owner, ei) else {
+            continue
+        }
+        if !has_token(m, dtok) || !has_token(m, t) {
+            continue
+        }
+        let (rs, re) = tok_span_sym(m, t)
+        let Some((take path, start)) = unit_rel(m, is_single_root, kept, rs) else {
+            continue
+        }
+        let key = at_key(path, start)
+        if option.is_some(map.get(facts.at, key)) {
+            continue
+        }
+        let (ds, de) = tok_span_sym(m, dtok)
+        let (decl_path, decl_start) = match unit_rel(m, is_single_root, kept, ds) {
+            Some(take pair) => take pair,
+            None => (clone(identity), 0u64),
+        }
+        map.insert(mut facts.at, take key, list.len(facts.bound))
+        list.push(
+            mut facts.bound,
+            Bound(
+                path: take path,
+                start: start,
+                end: start + (re - rs),
+                name: tok_text_sym(m, t),
+                decl_path: take decl_path,
+                decl_start: decl_start,
+                decl_end: decl_start + (de - ds),
+                kind: kind,
+                identity: take identity,
+                owner: clone(owner),
+                local_let: local_let,
+            ),
+        )
+    }
+}
+
+fn record_fn_def(
+    m: source.syntax.Module,
+    is_single_root: bool,
+    kept: Map[u64, String],
+    fi: u64,
+    owner: String,
+    mut facts: Facts,
+) {
+    let f = view m.functions[fi]
+    if option.is_some(map.get(facts.def_at, owner)) {
+        return
+    }
+    let (ns, ne) = tok_span_sym(m, f.name)
+    let Some((take path, start)) = unit_rel(m, is_single_root, kept, ns) else {
+        return
+    }
+    let (bs, be) = if f.body.index == source.syntax.NO_BODY {
+        (ne, ne)
+    } else {
+        let sp = source.syntax.expr_span(m, f.body)
+        (int.widen(sp.start), int.widen(sp.start) + int.widen(sp.len))
+    }
+    map.insert(mut facts.def_at, clone(owner), list.len(facts.defs))
+    list.push(
+        mut facts.defs,
+        DefFact(
+            identity: clone(owner),
+            name: tok_text_sym(m, f.name),
+            path: take path,
+            start: start,
+            end: start + (be - ns),
+            signature: slice_bytes(m.source, ne, bs),
+            body: slice_bytes(m.source, bs, be),
+            test: f.test,
+            unit_module: module_path_of(m, f.unit),
+            unit_result: option.is_some(view f.result),
+        ),
+    )
+}
+
+fn collect_facts(ws: Workspace) -> Facts {
+    let mut facts = Facts(
+        bound: list.new(),
+        at: map.new(),
+        defs: list.new(),
+        def_at: map.new(),
+        files: map.new(),
+        edges: map.new(),
+    )
+    for item in ws.cached {
+        let (Some(m), Some(chk)) = (view item.module, view item.checked) else {
+            continue
+        }
+        if !units_sorted(m) {
+            continue
+        }
+        let mut kept: Map[u64, String] = map.new()
+        for ui in 0u64 .. list.len(m.units) {
+            let path = snapshot_unit_path(m.units[ui].name, item.is_single_root)
+            if let Some(take data) = snapshot_file(ws, path) {
+                if option.is_none(map.get(facts.files, path)) {
+                    map.insert(mut facts.files, clone(path), take data)
+                }
+                map.insert(mut kept, ui, take path)
+            }
+        }
+        let locals = local_tokens(m, chk)
+        let fields = field_records(m)
+        for fi in 0u64 .. list.len(m.functions) {
+            let f = view m.functions[fi]
+            if !has_token(m, f.name) {
+                continue
+            }
+            let ns: u64 = int.widen(source.syntax.token(m, f.name).span.start)
+            let Some(ui) = unit_of(m, ns) else {
+                continue
+            }
+            if option.is_none(map.get(kept, ui)) {
+                continue
+            }
+            let owner = fn_identity(m, fi)
+            record_fn_def(m, item.is_single_root, kept, fi, owner, mut facts)
+            record_fn_bindings(
+                m,
+                chk,
+                item.is_single_root,
+                kept,
+                locals,
+                fields,
+                fi,
+                owner,
+                mut facts,
+            )
+            collect_edges_for_fn(m, chk, fi, owner, mut facts.edges)
+        }
+    }
+    take facts
+}
+
+// Line alignment: matched lines as (a_offset, b_offset, length), ascending in both texts.
+fn line_starts(b: Bytes) -> List[u64] {
+    let mut out: List[u64] = [0u64]
+    for i in 0u64 .. list.len(b) {
+        if b[i] == 10u8 {
+            list.push(mut out, i + 1)
+        }
+    }
+    if list.len(b) > 0 && b[list.len(b) - 1] != 10u8 {
+        list.push(mut out, list.len(b))
+    }
+    take out
+}
+
+fn line_ids(b: Bytes, starts: List[u64], mut ids: Map[Bytes, u64]) -> List[u64] {
+    let mut out: List[u64] = list.new()
+    for i in 0u64 .. list.len(starts) - 1 {
+        let line = clone(list.slice(b, starts[i], starts[i + 1]))
+        let next = map.len(ids)
+        let id = match option.copied(map.get(ids, line)) {
+            Some(v) => v,
+            None => {
+                map.insert(mut ids, clone(line), next)
+                next
+            },
+        }
+        list.push(mut out, id)
+    }
+    take out
+}
+
+const DP_CELLS: u64 = 4000000
+
+fn match_middle(
+    ia: List[u64],
+    ib: List[u64],
+    a0: u64,
+    a1: u64,
+    b0: u64,
+    b1: u64,
+    mut out: List[(u64, u64)],
+) {
+    let rows = a1 - a0
+    let cols = b1 - b0
+    if rows == 0 || cols == 0 {
+        return
+    }
+    if rows * cols <= DP_CELLS {
+        let w = cols + 1
+        let mut dp: List[u32] = list.with_capacity((rows + 1) * w)
+        for _ in 0u64 .. (rows + 1) * w {
+            list.push(mut dp, 0u32)
+        }
+        let mut i = rows
+        while i > 0 {
+            i -= 1
+            let mut j = cols
+            while j > 0 {
+                j -= 1
+                let v = if ia[a0 + i] == ib[b0 + j] {
+                    dp[(i + 1) * w + j + 1] + 1u32
+                } else if dp[(i + 1) * w + j] >= dp[i * w + j + 1] {
+                    dp[(i + 1) * w + j]
+                } else {
+                    dp[i * w + j + 1]
+                }
+                dp[i * w + j] = v
+            }
+        }
+        let mut i2 = 0u64
+        let mut j2 = 0u64
+        while i2 < rows && j2 < cols {
+            if ia[a0 + i2] == ib[b0 + j2] {
+                list.push(mut out, (a0 + i2, b0 + j2))
+                i2 += 1
+                j2 += 1
+            } else if dp[(i2 + 1) * w + j2] >= dp[i2 * w + j2 + 1] {
+                i2 += 1
+            } else {
+                j2 += 1
+            }
+        }
+        return
+    }
+    // Too large for a table: keep lines unique on both sides, in order.
+    let mut count_a: Map[u64, u64] = map.new()
+    let mut count_b: Map[u64, (u64, u64)] = map.new()
+    for i in a0 .. a1 {
+        let n = option.unwrap_or(option.copied(map.get(count_a, ia[i])), 0u64)
+        map.insert(mut count_a, ia[i], n + 1)
+    }
+    for j in b0 .. b1 {
+        let (n, _) = option.unwrap_or(option.copied(map.get(count_b, ib[j])), (0u64, 0u64))
+        map.insert(mut count_b, ib[j], (n + 1, j))
+    }
+    let mut last = b0
+    let mut first = true
+    for i in a0 .. a1 {
+        if option.copied(map.get(count_a, ia[i])) != Some(1u64) {
+            continue
+        }
+        let Some((n, j)) = option.copied(map.get(count_b, ia[i])) else {
+            continue
+        }
+        if n == 1 && (first || j > last) {
+            list.push(mut out, (i, j))
+            last = j
+            first = false
+        }
+    }
+}
+
+fn align(a: Bytes, b: Bytes) -> List[(u64, u64, u64)] {
+    let sa = line_starts(a)
+    let sb = line_starts(b)
+    let mut ids: Map[Bytes, u64] = map.new()
+    let ia = line_ids(a, sa, mut ids)
+    let ib = line_ids(b, sb, mut ids)
+    let na = list.len(ia)
+    let nb = list.len(ib)
+    let mut p = 0u64
+    while p < na && p < nb && ia[p] == ib[p] {
+        p += 1
+    }
+    let mut s = 0u64
+    while s < na - p && s < nb - p && ia[na - 1 - s] == ib[nb - 1 - s] {
+        s += 1
+    }
+    let mut pairs: List[(u64, u64)] = list.new()
+    for i in 0u64 .. p {
+        list.push(mut pairs, (i, i))
+    }
+    match_middle(ia, ib, p, na - s, p, nb - s, mut pairs)
+    for k in 0u64 .. s {
+        list.push(mut pairs, (na - s + k, nb - s + k))
+    }
+    let mut out: List[(u64, u64, u64)] = list.new()
+    for (i, j) in pairs {
+        list.push(mut out, (sa[i], sb[j], sa[i + 1] - sa[i]))
+    }
+    take out
+}
+
+// Maps an offset through matched lines; `forward` maps a to b, otherwise b to a.
+fn map_offset(pairs: List[(u64, u64, u64)], off: u64, forward: bool) -> Option[u64] {
+    let mut lo = 0u64
+    let mut hi = list.len(pairs)
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let from = if forward {
+            pairs[mid].0
+        } else {
+            pairs[mid].1
+        }
+        if from <= off {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    if lo == 0 {
+        return None
+    }
+    let (a, b, len) = pairs[lo - 1]
+    let (from, to) = if forward {
+        (a, b)
+    } else {
+        (b, a)
+    }
+    if off < from + len {
+        Some(to + (off - from))
+    } else {
+        None
+    }
+}
+
+type Aligner {
+    cache: Map[String, List[(u64, u64, u64)]]
+}
+
+// Aligns each (direction, path) once; lookups read the cached table in place.
+fn carry(mut al: Aligner, tag: String, x: Facts, y: Facts, path: String, off: u64) -> Option[u64] {
+    let key = "\(tag)\u{0}\(path)"
+    if option.is_none(map.get(al.cache, key)) {
+        let a = map.get(x.files, path)?
+        let b = map.get(y.files, path)?
+        map.insert(mut al.cache, clone(key), align(a, b))
+    }
+    let pairs = map.get(al.cache, key)?
+    map_offset(pairs, off, true)
+}
+
+fn binding_at(f: Facts, path: String, off: u64, name: String) -> Option[Bound] {
+    let i = option.copied(map.get(f.at, at_key(path, off)))?
+    let b = view f.bound[i]
+    if b.name != name {
+        return None
+    }
+    Some(clone(b))
+}
+
+// Whether two bindings in different versions name the same declaration.
+fn same_decl(mut al: Aligner, tag: String, x: Facts, bx: Bound, y: Facts, by: Bound) -> bool {
+    if bx.kind != by.kind {
+        return false
+    }
+    if bx.decl_path == by.decl_path {
+        if let Some(mapped) = carry(mut al, tag, x, y, bx.decl_path, bx.decl_start) {
+            return mapped == by.decl_start
+        }
+    }
+    bx.identity == by.identity
+}
+
+fn site_in(f: Facts, side: MergeSide, path: String, start: u64, end: u64) -> MergeSite {
+    let (line, column, text) = match map.get(f.files, path) {
+        Some(src) => {
+            let (l, c) = line_col_1based(src, start)
+            let starts = line_starts(src)
+            let mut text = string.new()
+            if l > 0 && l < list.len(starts) {
+                let lo = starts[l - 1]
+                let mut hi = starts[l]
+                if hi > lo && src[hi - 1] == 10u8 {
+                    hi -= 1
+                }
+                text = string.lossy_utf8_range(src, lo, hi)
+            }
+            (l, c, take text)
+        },
+        None => (0u64, 0u64, string.new()),
+    }
+    MergeSite(
+        side: side,
+        path: clone(path),
+        start: start,
+        end: end,
+        line: line,
+        column: column,
+        text: take text,
+    )
+}
+
+fn decl_site(f: Facts, side: MergeSide, b: Bound) -> MergeSite {
+    site_in(f, side, b.decl_path, b.decl_start, b.decl_end)
+}
+
+fn authored(mut al: Aligner, tag_sb: String, s: Facts, sb: Bound, base: Facts) -> bool {
+    let Some(bo) = carry(mut al, "\(tag_sb)/ref", s, base, sb.path, sb.start) else {
+        return true
+    }
+    let Some(bb) = binding_at(base, sb.path, bo, sb.name) else {
+        return true
+    }
+    !same_decl(mut al, "\(tag_sb)/decl", s, sb, base, bb)
+}
+
+// Checks one merged reference against side `s` (the other parent is `o`); false when
+// the reference's line does not come from `s`.
+fn check_side(
+    base: Facts,
+    s: Facts,
+    o: Facts,
+    merged: Facts,
+    side: MergeSide,
+    other: MergeSide,
+    r: Bound,
+    mut al: Aligner,
+    mut conflicts: List[MergeConflict],
+    mut captures: List[Capture],
+) -> bool {
+    let tag = side_name(side)
+    let Some(so) = carry(mut al, "m>\(tag)", merged, s, r.path, r.start) else {
+        return false
+    }
+    let Some(sb) = binding_at(s, r.path, so, r.name) else {
+        return true
+    }
+    if !authored(mut al, "\(tag)>b", s, sb, base) {
+        return true
+    }
+    if same_decl(mut al, "\(tag)>m", s, sb, merged, r) {
+        return true
+    }
+    let intended_m = match carry(mut al, "\(tag)>m", s, merged, sb.decl_path, sb.decl_start) {
+        Some(o) => Some((clone(sb.decl_path), o)),
+        None => None,
+    }
+    let actual_site = decl_site(merged, MergedSide, r)
+    let intended_site = decl_site(s, side, sb)
+    let mut sites: List[
+        MergeSite,
+    ] = [
+        site_in(merged, MergedSide, r.path, r.start, r.end),
+        site_in(s, side, sb.path, sb.start, sb.end),
+    ]
+    if let Some(oo) = carry(mut al, "m>\(side_name(other))", merged, o, r.decl_path, r.decl_start) {
+        list.push(mut sites, site_in(o, other, r.decl_path, oo, oo + (r.decl_end - r.decl_start)))
+    }
+    list.push(
+        mut conflicts,
+        MergeConflict(
+            kind: CapturedBinding,
+            symbol: clone(r.identity),
+            explanation: "`\(r.name)` at \(shown_path(r.path)):\(actual_site_line(merged, r)) was written on the \(tag) side to mean \(shown_path(intended_site.path)):\(intended_site.line) (\(sb.identity)); in the merged result it resolves to \(shown_path(actual_site.path)):\(actual_site.line) (\(r.identity)), a declaration from the \(side_name(other)) side",
+            sites: take sites,
+            intended: Some(take intended_site),
+            actual: Some(take actual_site),
+        ),
+    )
+    list.push(mut captures, Capture(reference: clone(r), intended: take intended_m, other: other))
+    true
+}
+
+fn check_bindings(
+    base: Facts,
+    left: Facts,
+    right: Facts,
+    merged: Facts,
+    mut al: Aligner,
+    mut conflicts: List[MergeConflict],
+    mut captures: List[Capture],
+    cancel: scoped fn() -> bool,
+) -> Option[(u64, u64)] {
+    let mut refs = 0u64
+    let mut unattributed = 0u64
+    for r in merged.bound {
+        if refs % 4096 == 0 && cancel() {
+            return None
+        }
+        refs += 1
+        let in_left = check_side(
+            base,
+            left,
+            right,
+            merged,
+            LeftSide,
+            RightSide,
+            r,
+            mut al,
+            mut conflicts,
+            mut captures,
+        )
+        let in_right = check_side(
+            base,
+            right,
+            left,
+            merged,
+            RightSide,
+            LeftSide,
+            r,
+            mut al,
+            mut conflicts,
+            mut captures,
+        )
+        let seen = in_left || in_right
+        if !seen {
+            if option.is_none(carry(mut al, "m>b", merged, base, r.path, r.start)) {
+                unattributed += 1
+            }
+        }
+    }
+    Some((refs, unattributed))
+}
+
+fn actual_site_line(f: Facts, b: Bound) -> u64 {
+    match map.get(f.files, b.path) {
+        Some(src) => line_col_1based(src, b.start).0,
+        None => 0,
+    }
+}
+
+fn classify(base: Facts, d: DefFact, side: Facts) -> DefChange {
+    if let Some(i) = option.copied(map.get(side.def_at, d.identity)) {
+        let s = view side.defs[i]
+        let sig = s.signature != d.signature
+        let body = s.body != d.body
+        if !sig && !body {
+            return DefUnchanged
+        }
+        return DefEdited(signature: sig, body: body)
+    }
+    let mut found: Option[String] = None
+    let mut count = 0u64
+    for s in side.defs {
+        if option.is_some(map.get(base.def_at, s.identity)) {
+            continue
+        }
+        if s.signature == d.signature && s.body == d.body {
+            found = Some(clone(s.identity))
+            count += 1
+        }
+    }
+    if count == 1 {
+        if let Some(take to) = take found {
+            return DefRenamed(take to)
+        }
+    }
+    DefDeleted
+}
+
+fn change_text(c: DefChange) -> String {
+    match c {
+        DefUnchanged => "unchanged",
+        DefEdited(signature: true, ..) => "changed its signature",
+        DefEdited(..) => "changed its body",
+        DefRenamed(to) => "renamed or moved it to \(to)",
+        DefDeleted => "deleted it",
+        DefAdded => "added it",
+        DefAbsent => "does not have it",
+    }
+}
+
+fn def_site(f: Facts, side: MergeSide, id: String) -> Option[MergeSite] {
+    let i = option.copied(map.get(f.def_at, id))?
+    let d = view f.defs[i]
+    Some(site_in(f, side, d.path, d.start, d.start + string.byte_len(d.name)))
+}
+
+fn def_changes(
+    base: Facts,
+    left: Facts,
+    right: Facts,
+    mut conflicts: List[MergeConflict],
+) -> List[DefDelta] {
+    let mut out: List[DefDelta] = list.new()
+    let mut targets: Map[String, bool] = map.new()
+    for d in base.defs {
+        let l = classify(base, d, left)
+        let r = classify(base, d, right)
+        if let DefRenamed(to) = view l {
+            map.insert(mut targets, clone(to), true)
+        }
+        if let DefRenamed(to) = view r {
+            map.insert(mut targets, clone(to), true)
+        }
+        let lost_l = match view l {
+            DefRenamed(_) => true,
+            DefDeleted => true,
+            _ => false
+        }
+        let lost_r = match view r {
+            DefRenamed(_) => true,
+            DefDeleted => true,
+            _ => false
+        }
+        let edit_l = match view l {
+            DefEdited(..) => true,
+            _ => false
+        }
+        let edit_r = match view r {
+            DefEdited(..) => true,
+            _ => false
+        }
+        let mut sites: List[MergeSite] = list.new()
+        if let Some(take s) = def_site(base, BaseSide, d.identity) {
+            list.push(mut sites, take s)
+        }
+        if let (DefRenamed(a), DefRenamed(b)) = (view l, view r) {
+            if a != b {
+                if let Some(take s) = def_site(left, LeftSide, a) {
+                    list.push(mut sites, take s)
+                }
+                if let Some(take s) = def_site(right, RightSide, b) {
+                    list.push(mut sites, take s)
+                }
+                list.push(
+                    mut conflicts,
+                    MergeConflict(
+                        kind: CompetingRename,
+                        symbol: clone(d.identity),
+                        explanation: "left renamed or moved `\(d.identity)` to \(a); right renamed or moved it to \(b)",
+                        sites: take sites,
+                        intended: None,
+                        actual: None,
+                    ),
+                )
+            }
+        } else if (lost_l && edit_r) || (lost_r && edit_l) {
+            if let Some(take s) = def_site(left, LeftSide, d.identity) {
+                list.push(mut sites, take s)
+            }
+            if let Some(take s) = def_site(right, RightSide, d.identity) {
+                list.push(mut sites, take s)
+            }
+            list.push(
+                mut conflicts,
+                MergeConflict(
+                    kind: DeleteEdit,
+                    symbol: clone(d.identity),
+                    explanation: "left \(change_text(clone(l))) `\(d.identity)`; right \(change_text(clone(r)))",
+                    sites: take sites,
+                    intended: None,
+                    actual: None,
+                ),
+            )
+        }
+        if l != DefUnchanged || r != DefUnchanged {
+            list.push(mut out, DefDelta(symbol: clone(d.identity), left: take l, right: take r))
+        }
+    }
+    for pass in 0u64 .. 2 {
+        let s = if pass == 0 {
+            view left
+        } else {
+            view right
+        }
+        for d in s.defs {
+            if option.is_some(map.get(base.def_at, d.identity))
+                || option.is_some(map.get(targets, d.identity)) {
+                continue
+            }
+            let mut dup = false
+            for e in out {
+                if e.symbol == d.identity {
+                    dup = true
+                }
+            }
+            if dup {
+                continue
+            }
+            let in_left = option.is_some(map.get(left.def_at, d.identity))
+            let in_right = option.is_some(map.get(right.def_at, d.identity))
+            list.push(
+                mut out,
+                DefDelta(
+                    symbol: clone(d.identity),
+                    left: if in_left {
+                        DefAdded
+                    } else {
+                        DefAbsent
+                    },
+                    right: if in_right {
+                        DefAdded
+                    } else {
+                        DefAbsent
+                    },
+                ),
+            )
+        }
+    }
+    take out
+}
+
+fn change_of(changes: List[DefDelta], id: String, left: bool) -> Option[DefChange] {
+    for c in changes {
+        if c.symbol == id {
+            return Some(
+                if left {
+                    clone(c.left)
+                } else {
+                    clone(c.right)
+                },
+            )
+        }
+    }
+    None
+}
+
+fn changed_calls(
+    base: Facts,
+    left: Facts,
+    right: Facts,
+    merged: Facts,
+    changes: List[DefDelta],
+    mut al: Aligner,
+    mut conflicts: List[MergeConflict],
+    mut interactions: List[MergeConflict],
+) {
+    let mut reported: Map[String, bool] = map.new()
+    for pass in 0u64 .. 2 {
+        let (t, side, other, tag) = if pass == 0 {
+            (view left, LeftSide, RightSide, "left")
+        } else {
+            (view right, RightSide, LeftSide, "right")
+        }
+        for b in t.bound {
+            if b.kind != FnSymbol {
+                continue
+            }
+            let Some(
+                DefEdited(signature: sig, ..),
+            ) = change_of(changes, b.identity, pass == 1) else {
+                continue
+            }
+            if option.is_none(carry(mut al, "\(tag)>m", t, merged, b.path, b.start)) {
+                continue
+            }
+            if !authored(mut al, "\(tag)>b", t, b, base) {
+                continue
+            }
+            let key = "\(tag)\u{0}\(b.identity)"
+            if option.is_some(map.get(reported, key)) {
+                continue
+            }
+            map.insert(mut reported, take key, true)
+            let o = if pass == 0 {
+                view right
+            } else {
+                view left
+            }
+            let mut sites: List[MergeSite] = [site_in(t, side, b.path, b.start, b.end)]
+            if let Some(take s) = def_site(o, other, b.identity) {
+                list.push(mut sites, take s)
+            }
+            let found = MergeConflict(
+                kind: if sig {
+                    ContractChange
+                } else {
+                    ChangedCall
+                },
+                symbol: clone(b.identity),
+                explanation: if sig {
+                    "the \(side_name(side)) side adds a use of `\(b.identity)`, whose signature the \(side_name(other)) side changed"
+                } else {
+                    "the \(side_name(side)) side adds a call to `\(b.identity)`, whose body the \(side_name(other)) side changed; the new call runs the changed body"
+                },
+                sites: take sites,
+                intended: None,
+                actual: None,
+            )
+            if sig {
+                list.push(mut conflicts, take found)
+            } else {
+                list.push(mut interactions, take found)
+            }
+        }
+    }
+}
+
+fn impact_of(merged: Facts, changes: List[DefDelta]) -> List[String] {
+    let mut seen: Map[String, bool] = map.new()
+    let mut queue: List[String] = list.new()
+    for c in changes {
+        let id = match view c.left {
+            DefRenamed(to) => clone(to),
+            _ => clone(c.symbol),
+        }
+        let rid = match view c.right {
+            DefRenamed(to) => clone(to),
+            _ => clone(c.symbol),
+        }
+        let cands: List[String] = [take id, take rid]
+        for cand in cands {
+            if option.is_none(map.get(seen, cand)) && option.is_some(map.get(merged.def_at, cand)) {
+                map.insert(mut seen, clone(cand), true)
+                list.push(mut queue, clone(cand))
+            }
+        }
+    }
+    let mut head = 0u64
+    while head < list.len(queue) {
+        let cur = clone(queue[head])
+        head += 1
+        if let Some(callers) = map.get(merged.edges, cur) {
+            for c in callers {
+                if option.is_none(map.get(seen, c)) {
+                    map.insert(mut seen, clone(c), true)
+                    list.push(mut queue, clone(c))
+                }
+            }
+        }
+    }
+    list.sort_ordered(mut queue)
+    take queue
+}
+
+fn push_parts(mut out: String, parts: List[String]) {
+    string.push(mut out, "|")
+    for item in parts {
+        string.push(mut out, item)
+        string.push(mut out, ",")
+    }
+}
+
+fn authority_key(ws: Workspace, id: String) -> String {
+    let res = authority(ws, id)
+    let Some(a) = view res.authority else {
+        return "none"
+    }
+    let verdict = match a.verdict {
+        AuthorityPure => "pure",
+        AuthorityConditional => "conditional",
+        AuthorityKinds => "kinds",
+        AuthorityUnknown => "unknown",
+    }
+    let mut out = string.from(verdict)
+    push_parts(mut out, a.takes)
+    push_parts(mut out, a.returns)
+    push_parts(mut out, a.kinds)
+    push_parts(mut out, a.operations)
+    push_parts(mut out, a.provided)
+    take out
+}
+
+fn authority_changes(
+    left_ws: Workspace,
+    right_ws: Workspace,
+    merged_ws: Workspace,
+    left: Facts,
+    right: Facts,
+    merged: Facts,
+    impact: List[String],
+    mut conflicts: List[MergeConflict],
+) {
+    for id in impact {
+        if option.is_none(map.get(left.def_at, id)) || option.is_none(map.get(right.def_at, id)) {
+            continue
+        }
+        let m = authority_key(merged_ws, id)
+        let l = authority_key(left_ws, id)
+        let r = authority_key(right_ws, id)
+        if m == l || m == r {
+            continue
+        }
+        let mut sites: List[MergeSite] = list.new()
+        if let Some(take s) = def_site(merged, MergedSide, id) {
+            list.push(mut sites, take s)
+        }
+        list.push(
+            mut conflicts,
+            MergeConflict(
+                kind: AuthorityChange,
+                symbol: clone(id),
+                explanation: "the merged `\(id)` has authority [\(m)], which neither parent has (left [\(l)], right [\(r)])",
+                sites: take sites,
+                intended: None,
+                actual: None,
+            ),
+        )
+    }
+}
+
+fn check_failures(merged_ws: Workspace, merged: Facts, mut conflicts: List[MergeConflict]) -> bool {
+    let mut failed = false
+    for member in merged_ws.cached {
+        for row in member.diagnostics.rows {
+            failed = true
+            let mut sites: List[MergeSite] = list.new()
+            if let Some(p) = view row.primary {
+                list.push(mut sites, site_in(merged, MergedSide, p.path, p.start, p.end))
+            }
+            list.push(
+                mut conflicts,
+                MergeConflict(
+                    kind: MergedCheckFailure,
+                    symbol: clone(row.rule),
+                    explanation: "the merged result does not check: \(row.at.file):\(row.at.line): \(row.message)",
+                    sites: take sites,
+                    intended: None,
+                    actual: None,
+                ),
+            )
+        }
+    }
+    failed
+}
+
+fn parent_unchecked(ws: Workspace, side: MergeSide) -> Option[String] {
+    for member in ws.cached {
+        for row in member.diagnostics.rows {
+            return Some(
+                "the \(side_name(side)) version does not check: \(row.at.file):\(row.at.line): \(row.message)",
+            )
+        }
+        if option.is_none(view member.checked) {
+            return Some(
+                "the \(side_name(side)) version of \(member.directory) has no checked result",
+            )
+        }
+    }
+    None
+}
+
+fn empty_report(status: MergeStatus) -> MergeReport {
+    MergeReport(
+        status: clone(status),
+        conflicts: list.new(),
+        interactions: list.new(),
+        changes: list.new(),
+        impact: list.new(),
+        tests: list.new(),
+        references: 0,
+        unattributed: 0,
+        checker: WorkStats(body_checks: 0, body_hits: 0),
+    )
+}
+
+fn empty_facts() -> Facts {
+    Facts(
+        bound: list.new(),
+        at: map.new(),
+        defs: list.new(),
+        def_at: map.new(),
+        files: map.new(),
+        edges: map.new(),
+    )
+}
+
+fn stopped(status: MergeStatus) -> MergeAnalysis {
+    MergeAnalysis(report: empty_report(status), captures: list.new(), merged: empty_facts())
+}
+
+// Compares checked base, left, right and the proposed merged result. A clean
+// report says no binding, rename, call, contract or authority interaction was
+// found; it is not a claim that the merge preserves behaviour.
+pub fn analyse_merge(
+    base_ws: Workspace,
+    left_ws: Workspace,
+    right_ws: Workspace,
+    merged_ws: Workspace,
+    cancel: scoped fn() -> bool,
+) -> MergeAnalysis {
+    if let Some(take why) = parent_unchecked(base_ws, BaseSide) {
+        return stopped(MergeUnchecked(take why))
+    }
+    if let Some(take why) = parent_unchecked(left_ws, LeftSide) {
+        return stopped(MergeUnchecked(take why))
+    }
+    if let Some(take why) = parent_unchecked(right_ws, RightSide) {
+        return stopped(MergeUnchecked(take why))
+    }
+    if cancel() {
+        return stopped(MergeCancelled)
+    }
+    let base = collect_facts(base_ws)
+    let left = collect_facts(left_ws)
+    if cancel() {
+        return stopped(MergeCancelled)
+    }
+    let right = collect_facts(right_ws)
+    let merged = collect_facts(merged_ws)
+    if cancel() {
+        return stopped(MergeCancelled)
+    }
+    let mut conflicts: List[MergeConflict] = list.new()
+    let mut captures: List[Capture] = list.new()
+    let failed = check_failures(merged_ws, merged, mut conflicts)
+    let mut al = Aligner(cache: map.new())
+    let Some(
+        (refs, unattributed),
+    ) = check_bindings(
+        base,
+        left,
+        right,
+        merged,
+        mut al,
+        mut conflicts,
+        mut captures,
+        cancel,
+    ) else {
+        return stopped(MergeCancelled)
+    }
+    if unattributed > 0 {
+        list.push(
+            mut conflicts,
+            MergeConflict(
+                kind: UnattributedText,
+                symbol: "",
+                explanation: "\(unattributed) merged references sit on lines that match neither parent nor the base; their bindings were not verified",
+                sites: list.new(),
+                intended: None,
+                actual: None,
+            ),
+        )
+    }
+    let changes = def_changes(base, left, right, mut conflicts)
+    let mut interactions: List[MergeConflict] = list.new()
+    changed_calls(base, left, right, merged, changes, mut al, mut conflicts, mut interactions)
+    if cancel() {
+        return stopped(MergeCancelled)
+    }
+    let impact = impact_of(merged, changes)
+    authority_changes(left_ws, right_ws, merged_ws, left, right, merged, impact, mut conflicts)
+    let mut tests: List[String] = list.new()
+    for d in merged.defs {
+        if !d.test {
+            continue
+        }
+        if failed || unattributed > 0 || list.contains(impact, d.identity) {
+            list.push(mut tests, clone(d.identity))
+        }
+    }
+    list.sort_ordered(mut tests)
+    let status = if list.is_empty(conflicts) {
+        MergeClean
+    } else {
+        MergeConflicts
+    }
+    MergeAnalysis(
+        report: MergeReport(
+            status: status,
+            conflicts: take conflicts,
+            interactions: take interactions,
+            changes: take changes,
+            impact: take impact,
+            tests: take tests,
+            references: refs,
+            unattributed: unattributed,
+            checker: work_stats(merged_ws),
+        ),
+        captures: take captures,
+        merged: take merged,
+    )
+}

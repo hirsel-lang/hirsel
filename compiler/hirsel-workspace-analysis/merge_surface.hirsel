@@ -1,0 +1,408 @@
+// The one merge pass every surface runs: analysis, a repair plan, its validation,
+// and the shared JSON and text renderings. Surfaces only read inputs and, when the
+// caller explicitly asks, publish the files `publishable` returns.
+
+pub type MergeRun: key {
+    report: MergeReport,
+    plan: RepairPlan,
+    validation: Option[RepairValidation]
+}
+
+pub type MergePublish: key = PublishPreview | PublishApplied(List[String]) | PublishRefused(String)
+
+pub fn run_merge(
+    base: Workspace,
+    left: Workspace,
+    right: Workspace,
+    merged: Workspace,
+    cancel: scoped fn() -> bool,
+) -> MergeRun {
+    let a = analyse_merge(base, left, right, merged, cancel)
+    let plan = plan_repair(a)
+    let validation = match view plan {
+        RepairReady(..) => Some(validate_repair(base, left, right, merged, a, plan, cancel)),
+        _ => None,
+    }
+    MergeRun(report: clone(a.report), plan: take plan, validation: take validation)
+}
+
+// The files a surface may write. Only a validated repair has any; every other
+// outcome leaves the files untouched and says why.
+pub fn publishable(run: MergeRun) -> Result[List[RepairFile], String] {
+    if run.report.status == MergeCancelled {
+        return Error("the merge check was cancelled")
+    }
+    match view run.plan {
+        RepairUnneeded => return Error("there is nothing to repair"),
+        RepairRefused(why) => return Error("no mechanical repair: \(why)"),
+        RepairReady(..) => (),
+    }
+    let Some(v) = view run.validation else {
+        return Error("the repair was not validated")
+    }
+    match view v.outcome {
+        RepairValidated => Ok(clone(v.files)),
+        RepairRejected(why) => Error("the repair failed validation: \(why)"),
+        RepairStopped => Error("validation was cancelled"),
+    }
+}
+
+// The path of a repaired file relative to the merged workspace root.
+pub fn repair_file_path(f: RepairFile) -> String {
+    if f.directory == ROOT_MEMBER || f.directory == "." {
+        clone(f.path)
+    } else {
+        "\(f.directory)/\(f.path)"
+    }
+}
+
+fn side_word(s: MergeSide) -> String {
+    match s {
+        BaseSide => "base",
+        LeftSide => "left",
+        RightSide => "right",
+        MergedSide => "merged",
+    }
+}
+
+fn kind_word(k: MergeConflictKind) -> String {
+    match k {
+        CapturedBinding => "captured_binding",
+        DeleteEdit => "delete_edit",
+        CompetingRename => "competing_rename",
+        ChangedCall => "changed_call",
+        ContractChange => "contract_change",
+        AuthorityChange => "authority_change",
+        MergedCheckFailure => "check_failure",
+        UnattributedText => "unattributed_text",
+    }
+}
+
+fn change_word(c: DefChange) -> String {
+    match c {
+        DefUnchanged => "unchanged",
+        DefEdited(signature: true, body: true) => "signature_and_body",
+        DefEdited(signature: true, ..) => "signature",
+        DefEdited(..) => "body",
+        DefRenamed(_) => "renamed",
+        DefDeleted => "deleted",
+        DefAdded => "added",
+        DefAbsent => "absent",
+    }
+}
+
+fn verdict_word(v: TestVerdict) -> (String, String) {
+    match v {
+        TestPassed => ("passed", ""),
+        TestFailed(why) => ("failed", clone(why)),
+        TestNotRun(why) => ("not_run", clone(why)),
+    }
+}
+
+fn push_key(mut out: String, first: bool, key: String) {
+    if !first {
+        string.push(mut out, ",")
+    }
+    std.json.push_quoted(mut out, key)
+    string.push(mut out, ":")
+}
+
+fn push_str_field(mut out: String, first: bool, key: String, value: String) {
+    push_key(mut out, first, key)
+    std.json.push_quoted(mut out, value)
+}
+
+fn push_num_field(mut out: String, first: bool, key: String, value: u64) {
+    push_key(mut out, first, key)
+    string.push(mut out, "\(value)")
+}
+
+fn push_strings(mut out: String, items: List[String]) {
+    string.push(mut out, "[")
+    let mut first = true
+    for s in items {
+        if !first {
+            string.push(mut out, ",")
+        }
+        first = false
+        std.json.push_quoted(mut out, s)
+    }
+    string.push(mut out, "]")
+}
+
+fn push_site(mut out: String, s: MergeSite) {
+    string.push(mut out, "{")
+    push_str_field(mut out, true, "side", side_word(s.side))
+    push_str_field(mut out, false, "path", shown_path(s.path))
+    push_num_field(mut out, false, "line", s.line)
+    push_num_field(mut out, false, "column", s.column)
+    push_num_field(mut out, false, "start", s.start)
+    push_num_field(mut out, false, "end", s.end)
+    push_str_field(mut out, false, "text", s.text)
+    string.push(mut out, "}")
+}
+
+fn push_opt_site(mut out: String, s: Option[MergeSite]) {
+    match view s {
+        Some(site) => push_site(mut out, site),
+        None => string.push(mut out, "null"),
+    }
+}
+
+fn push_conflicts(mut out: String, items: List[MergeConflict]) {
+    string.push(mut out, "[")
+    let mut first = true
+    for c in items {
+        if !first {
+            string.push(mut out, ",")
+        }
+        first = false
+        string.push(mut out, "{")
+        push_str_field(mut out, true, "kind", kind_word(c.kind))
+        push_str_field(mut out, false, "symbol", c.symbol)
+        push_str_field(mut out, false, "explanation", c.explanation)
+        push_key(mut out, false, "sites")
+        string.push(mut out, "[")
+        let mut sf = true
+        for s in c.sites {
+            if !sf {
+                string.push(mut out, ",")
+            }
+            sf = false
+            push_site(mut out, s)
+        }
+        string.push(mut out, "]")
+        push_key(mut out, false, "intended")
+        push_opt_site(mut out, c.intended)
+        push_key(mut out, false, "actual")
+        push_opt_site(mut out, c.actual)
+        string.push(mut out, "}")
+    }
+    string.push(mut out, "]")
+}
+
+fn status_parts(s: MergeStatus) -> (String, String) {
+    match s {
+        MergeClean => ("clean", ""),
+        MergeConflicts => ("conflicts", ""),
+        MergeCancelled => ("cancelled", ""),
+        MergeUnchecked(why) => ("unchecked", clone(why)),
+    }
+}
+
+fn push_plan(mut out: String, plan: RepairPlan) {
+    string.push(mut out, "{")
+    match view plan {
+        RepairReady(edits: edits, explanation: why) => {
+            push_str_field(mut out, true, "status", "ready")
+            push_str_field(mut out, false, "explanation", why)
+            push_key(mut out, false, "edits")
+            string.push(mut out, "[")
+            let mut first = true
+            for e in edits {
+                if !first {
+                    string.push(mut out, ",")
+                }
+                first = false
+                string.push(mut out, "{")
+                push_str_field(mut out, true, "path", e.path)
+                push_num_field(mut out, false, "start", e.start)
+                push_num_field(mut out, false, "end", e.end)
+                push_str_field(mut out, false, "text", e.text)
+                string.push(mut out, "}")
+            }
+            string.push(mut out, "]")
+        },
+        RepairUnneeded => push_str_field(mut out, true, "status", "unneeded"),
+        RepairRefused(why) => {
+            push_str_field(mut out, true, "status", "refused")
+            push_str_field(mut out, false, "reason", why)
+        },
+    }
+    string.push(mut out, "}")
+}
+
+fn push_validation(mut out: String, v: Option[RepairValidation]) {
+    let Some(val) = view v else {
+        string.push(mut out, "null")
+        return
+    }
+    string.push(mut out, "{")
+    match view val.outcome {
+        RepairValidated => push_str_field(mut out, true, "outcome", "validated"),
+        RepairRejected(why) => {
+            push_str_field(mut out, true, "outcome", "rejected")
+            push_str_field(mut out, false, "reason", why)
+        },
+        RepairStopped => push_str_field(mut out, true, "outcome", "stopped"),
+    }
+    let mut paths: List[String] = list.new()
+    for f in val.files {
+        list.push(mut paths, repair_file_path(f))
+    }
+    push_key(mut out, false, "files")
+    push_strings(mut out, paths)
+    push_key(mut out, false, "tests")
+    string.push(mut out, "[")
+    let mut first = true
+    for t in val.tests {
+        if !first {
+            string.push(mut out, ",")
+        }
+        first = false
+        let (mv, mwhy) = verdict_word(t.merged)
+        let (rv, rwhy) = verdict_word(t.repaired)
+        string.push(mut out, "{")
+        push_str_field(mut out, true, "name", t.name)
+        push_str_field(mut out, false, "merged", mv)
+        push_str_field(mut out, false, "merged_detail", mwhy)
+        push_str_field(mut out, false, "repaired", rv)
+        push_str_field(mut out, false, "repaired_detail", rwhy)
+        string.push(mut out, "}")
+    }
+    string.push(mut out, "]")
+    push_key(mut out, false, "remaining")
+    push_conflicts(mut out, val.remaining)
+    string.push(mut out, "}")
+}
+
+fn push_publish(mut out: String, p: MergePublish) {
+    string.push(mut out, "{")
+    match view p {
+        PublishPreview => push_str_field(mut out, true, "state", "preview"),
+        PublishApplied(files) => {
+            push_str_field(mut out, true, "state", "applied")
+            push_key(mut out, false, "files")
+            push_strings(mut out, files)
+        },
+        PublishRefused(why) => {
+            push_str_field(mut out, true, "state", "refused")
+            push_str_field(mut out, false, "reason", why)
+        },
+    }
+    string.push(mut out, "}")
+}
+
+// One JSON object for every surface; `checker_reuse` reports work the checker
+// skipped and says nothing about behaviour.
+pub fn merge_json(run: MergeRun, publish: MergePublish) -> String {
+    let r = view run.report
+    let (status, reason) = status_parts(r.status)
+    let mut out = "{"
+    push_str_field(mut out, true, "status", status)
+    push_str_field(mut out, false, "reason", reason)
+    push_key(mut out, false, "conflicts")
+    push_conflicts(mut out, r.conflicts)
+    push_key(mut out, false, "interactions")
+    push_conflicts(mut out, r.interactions)
+    push_key(mut out, false, "changes")
+    string.push(mut out, "[")
+    let mut first = true
+    for d in r.changes {
+        if !first {
+            string.push(mut out, ",")
+        }
+        first = false
+        string.push(mut out, "{")
+        push_str_field(mut out, true, "symbol", d.symbol)
+        push_str_field(mut out, false, "left", change_word(d.left))
+        push_str_field(mut out, false, "right", change_word(d.right))
+        string.push(mut out, "}")
+    }
+    string.push(mut out, "]")
+    push_key(mut out, false, "impact")
+    push_strings(mut out, r.impact)
+    push_key(mut out, false, "tests")
+    push_strings(mut out, r.tests)
+    push_num_field(mut out, false, "references", r.references)
+    push_num_field(mut out, false, "unattributed", r.unattributed)
+    push_key(mut out, false, "checker_reuse")
+    string.push(mut out, "{")
+    push_num_field(mut out, true, "body_checks", r.checker.body_checks)
+    push_num_field(mut out, false, "body_hits", r.checker.body_hits)
+    string.push(mut out, "}")
+    push_key(mut out, false, "repair")
+    push_plan(mut out, run.plan)
+    push_key(mut out, false, "validation")
+    push_validation(mut out, run.validation)
+    push_key(mut out, false, "publish")
+    push_publish(mut out, publish)
+    string.push(mut out, "}")
+    take out
+}
+
+fn counted(n: u64, one: String, many: String) -> String {
+    if n == 1 {
+        "1 \(one)"
+    } else {
+        "\(n) \(many)"
+    }
+}
+
+fn text_site(mut out: String, label: String, s: MergeSite) {
+    let mut side = side_word(s.side)
+    while list.len(string.as_bytes(side)) < 6 {
+        string.push(mut side, " ")
+    }
+    string.push(
+        mut out, "    \(label) \(side) \(shown_path(s.path)):\(s.line):\(s.column)  \(string.trim(s.text))\n",
+    )
+}
+
+fn text_conflicts(mut out: String, heading: String, items: List[MergeConflict]) {
+    for c in items {
+        string.push(mut out, "\(heading) \(kind_word(c.kind)) \(c.symbol)\n  \(c.explanation)\n")
+        for s in c.sites {
+            text_site(mut out, "at      ", s)
+        }
+        if let Some(s) = view c.intended {
+            text_site(mut out, "intended", s)
+        }
+        if let Some(s) = view c.actual {
+            text_site(mut out, "actual  ", s)
+        }
+    }
+}
+
+pub fn merge_text(run: MergeRun, publish: MergePublish) -> String {
+    let r = view run.report
+    let (status, reason) = status_parts(r.status)
+    let mut out = "merge: \(status), \(counted(list.len(r.conflicts), "conflict", "conflicts")), \(counted(list.len(r.interactions), "interaction", "interactions"))"
+    if !string.is_empty(reason) {
+        string.push(mut out, ": \(reason)")
+    }
+    string.push(mut out, "\n")
+    text_conflicts(mut out, "conflict", r.conflicts)
+    text_conflicts(mut out, "interaction", r.interactions)
+    string.push(
+        mut out, "impact: \(counted(list.len(r.impact), "definition", "definitions")) may behave differently; \(counted(list.len(r.tests), "test reaches", "tests reach")) them\n",
+    )
+    match view run.plan {
+        RepairReady(explanation: why, ..) => string.push(mut out, "repair: \(why)\n"),
+        RepairUnneeded => (),
+        RepairRefused(why) => string.push(mut out, "repair: none: \(why)\n"),
+    }
+    if let Some(v) = view run.validation {
+        match view v.outcome {
+            RepairValidated => string.push(
+                mut out, "validation: passed (\(counted(list.len(v.tests), "test", "tests")))\n",
+            ),
+            RepairRejected(why) => string.push(mut out, "validation: rejected: \(why)\n"),
+            RepairStopped => string.push(mut out, "validation: cancelled\n"),
+        }
+    }
+    match view publish {
+        PublishPreview => if let Ok(files) = publishable(run) {
+            string.push(
+                mut out, "preview only: rerun with --apply to write \(counted(list.len(files), "file", "files"))\n",
+            )
+        },
+        PublishApplied(
+            files,
+        ) => string.push(
+            mut out, "applied: \(counted(list.len(files), "file", "files")) written\n",
+        ),
+        PublishRefused(why) => string.push(mut out, "not applied: \(why); no file was changed\n"),
+    }
+    take out
+}

@@ -74,3 +74,34 @@ in a clone of [hirsel-lang/editors](https://github.com/hirsel-lang/editors).
 Zed builds the extension and fetches the pinned Tree-sitter parsers. Open a
 `.hirsel` or `.hdata` file to start the server.
 [Zed adapter](https://github.com/hirsel-lang/editors/tree/main/zed)
+
+## Semantic merge check
+
+After a merge, an editor can ask the language server what a textual merge can not see. The
+check runs even when Git merged cleanly. Send the custom request `hirsel/merge` with
+`textDocument` (any file of the merged project), the `base`, `left` and `right` directories
+(relative to the project, or absolute inside the workspace; check them out with
+`git worktree add`) and an optional `apply` Boolean. The open project, including unsaved
+buffers, is the merged result.
+
+The reply's `report` lists conflicts. Each one names its sites, the binding each side intended
+and the binding the merge produced. It covers:
+
+- a reference captured by a local the other side renamed or added;
+- a definition one side deleted and the other edited;
+- competing renames or moves;
+- changed signatures, authority and contracts;
+- merged code that no longer checks;
+- text from neither parent.
+
+Calls into a definition the other side changed only in its body are listed as `interactions`.
+`checker_reuse` measures checker work only. The report never claims that two definitions behave
+the same because their hashes match.
+
+When every conflict has one mechanical repair, the server checks the repaired tree in
+isolation. The intended bindings must hold, authority must not change, no new conflict may
+appear, and the tests that reach a changed definition must pass. Repaired text that comes from
+neither parent widens this to every test. The request only previews the repair. With
+`apply: true`, a validated repair comes back as `edit`, a versioned workspace edit the editor
+applies. The edit is withheld when a file changed since it was read, or when the repair is
+generated, ambiguous, failed or cancelled. `$/cancelRequest` stops the check.

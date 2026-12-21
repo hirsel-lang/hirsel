@@ -1,0 +1,583 @@
+// Merge repair: a previewed edit, validated on an isolated in-memory copy before any surface writes it.
+
+pub type RepairEdit: key {
+    path: String,
+    start: u64,
+    end: u64,
+    text: String
+}
+
+pub type RepairPlan: key =
+    RepairReady(edits: List[RepairEdit], explanation: String)
+    | RepairUnneeded
+    | RepairRefused(String)
+
+pub type TestVerdict: key = TestPassed | TestFailed(String) | TestNotRun(String)
+
+pub type TestRun: key {
+    name: String,
+    merged: TestVerdict,
+    repaired: TestVerdict
+}
+
+pub type RepairFile: key {
+    directory: String,
+    path: String,
+    before: Bytes,
+    after: Bytes
+}
+
+pub type RepairOutcome: key = RepairValidated | RepairRejected(String) | RepairStopped
+
+pub type RepairValidation: key {
+    outcome: RepairOutcome,
+    files: List[RepairFile],
+    tests: List[TestRun],
+    remaining: List[MergeConflict]
+}
+
+const EVAL_STEPS: u64 = 50000000
+
+const EVAL_BYTES: u64 = 67108864
+
+fn kind_name(k: MergeConflictKind) -> String {
+    match k {
+        CapturedBinding => "captured binding",
+        DeleteEdit => "delete/edit",
+        CompetingRename => "competing rename",
+        ChangedCall => "changed call",
+        ContractChange => "contract change",
+        AuthorityChange => "authority change",
+        MergedCheckFailure => "check failure",
+        UnattributedText => "unattributed text",
+    }
+}
+
+fn is_ident_byte(b: u8) -> bool {
+    (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') || (b >= b'0' && b <= b'9') || b == b'_'
+}
+
+fn mentions_word(text: Bytes, word: String) -> bool {
+    let w = string.as_bytes(word)
+    let n = list.len(w)
+    if n == 0 || n > list.len(text) {
+        return false
+    }
+    for i in 0u64 .. list.len(text) - n + 1 {
+        let mut same = true
+        for j in 0u64 .. n {
+            if text[i + j] != w[j] {
+                same = false
+                break
+            }
+        }
+        if !same {
+            continue
+        }
+        let before = i == 0 || !is_ident_byte(text[i - 1])
+        let after = i + n == list.len(text) || !is_ident_byte(text[i + n])
+        if before && after {
+            return true
+        }
+    }
+    false
+}
+
+fn fresh_name(merged: Facts, owner: String, name: String) -> Option[String] {
+    let i = option.copied(map.get(merged.def_at, owner))?
+    let d = view merged.defs[i]
+    let mut text = clone(d.signature)
+    list.append(mut text, d.body)
+    for k in 2u64 .. 100 {
+        let cand = "\(name)_\(k)"
+        if mentions_word(text, cand) || option.is_some(map.get(merged.def_at, cand)) {
+            continue
+        }
+        let mut clash = false
+        for other in merged.defs {
+            if other.name == cand {
+                clash = true
+                break
+            }
+        }
+        if !clash {
+            return Some(take cand)
+        }
+    }
+    None
+}
+
+// Proposes the one mechanical repair: renaming a merged local that captures
+// references written on the other side to mean an outer declaration.
+// A file whose header marks it as generator output.
+fn generated_source(src: Bytes) -> bool {
+    let n = if list.len(src) < 512 {
+        list.len(src)
+    } else {
+        512
+    }
+    let head = string.lossy_utf8_range(src, 0, n)
+    std.string.contains(head, "@generated") || std.string.contains(head, "DO NOT EDIT")
+}
+
+pub fn plan_repair(a: MergeAnalysis) -> RepairPlan {
+    match view a.report.status {
+        MergeUnchecked(why) => return RepairRefused(clone(why)),
+        MergeCancelled => return RepairRefused("the analysis was cancelled"),
+        MergeClean => return RepairUnneeded,
+        MergeConflicts => (),
+    }
+    for c in a.report.conflicts {
+        if c.kind != CapturedBinding {
+            return RepairRefused(
+                "the \(kind_name(c.kind)) conflict on `\(c.symbol)` needs a human decision: \(c.explanation)",
+            )
+        }
+    }
+    let mut captured: Map[String, bool] = map.new()
+    let mut groups: List[(String, u64, String, String, u64)] = list.new()
+    for cap in a.captures {
+        let r = view cap.reference
+        if !r.local_let {
+            return RepairRefused(
+                "`\(r.name)` resolves to a parameter or definition; renaming it would change a contract",
+            )
+        }
+        let Some((take ip, io)) = clone(cap.intended) else {
+            return RepairRefused(
+                "the declaration `\(r.name)` was meant to reach has no counterpart in the merged result",
+            )
+        }
+        if ip == r.decl_path && io == r.decl_start {
+            return RepairRefused("`\(r.name)` has no distinct intended declaration")
+        }
+        map.insert(mut captured, at_key(r.path, r.start), true)
+        let mut dup = false
+        for g in groups {
+            if g.0 == r.decl_path && g.1 == r.decl_start {
+                dup = true
+            }
+        }
+        if !dup {
+            list.push(
+                mut groups,
+                (clone(r.decl_path), r.decl_start, clone(r.name), clone(r.owner), r.decl_end),
+            )
+        }
+    }
+    if list.is_empty(groups) {
+        return RepairRefused("no captured binding has a mechanical repair")
+    }
+    let mut edits: List[RepairEdit] = list.new()
+    let mut explanation = string.new()
+    for (path, start, name, owner, end) in groups {
+        let Some(take next) = fresh_name(a.merged, owner, name) else {
+            return RepairRefused("no unused name is available for `\(name)` in \(owner)")
+        }
+        list.push(
+            mut edits,
+            RepairEdit(path: clone(path), start: start, end: end, text: clone(next)),
+        )
+        for b in a.merged.bound {
+            if b.decl_path == path
+                && b.decl_start == start
+                && option.is_none(map.get(captured, at_key(b.path, b.start))) {
+                list.push(
+                    mut edits,
+                    RepairEdit(path: clone(b.path), start: b.start, end: b.end, text: clone(next)),
+                )
+            }
+        }
+        let line = match map.get(a.merged.files, path) {
+            Some(src) => line_col_1based(src, start).0,
+            None => 0,
+        }
+        if !string.is_empty(explanation) {
+            string.push(mut explanation, "; ")
+        }
+        string.push(
+            mut explanation, "rename the local `\(name)` declared at \(shown_path(path)):\(line) to `\(next)` so references written to mean an outer `\(name)` reach it again",
+        )
+    }
+    for e in edits {
+        if let Some(src) = map.get(a.merged.files, e.path) {
+            if generated_source(src) {
+                return RepairRefused(
+                    "\(shown_path(e.path)) is generated; regenerate it instead of editing it",
+                )
+            }
+        }
+    }
+    list.sort_stable(
+        mut edits,
+        scoped fn(x: RepairEdit, y: RepairEdit) -> Order {
+            if x.path != y.path {
+                order.compare(x.path, y.path)
+            } else {
+                order.compare(x.start, y.start)
+            }
+        },
+    )
+    for i in 1u64 .. list.len(edits) {
+        if edits[i].path == edits[i - 1].path && edits[i].start < edits[i - 1].end {
+            return RepairRefused("the repair edits overlap; the repair is ambiguous")
+        }
+    }
+    RepairReady(edits: take edits, explanation: take explanation)
+}
+
+fn member_path(snap: WorkspaceSnapshot, path: String) -> Option[(String, String)] {
+    if list.len(snap.members) == 1 && snap.members[0].directory == ROOT_MEMBER {
+        let rel = strip_prefix_dir(path, ROOT_MEMBER)?
+        return Some((clone(ROOT_MEMBER), take rel))
+    }
+    for m in snap.members {
+        if let Some(take inner) = strip_prefix_dir(path, m.directory) {
+            return Some((clone(m.directory), take inner))
+        }
+    }
+    None
+}
+
+fn put_file(mut snap: WorkspaceSnapshot, directory: String, rel: String, data: Bytes) -> bool {
+    for i in 0u64 .. list.len(snap.members) {
+        if snap.members[i].directory != directory {
+            continue
+        }
+        for j in 0u64 .. list.len(snap.members[i].files) {
+            if snap.members[i].files[j].path == rel {
+                snap.members[i].files[j].content = clone(data)
+                return true
+            }
+        }
+    }
+    false
+}
+
+// Applies edits to a copy of the merged snapshot; the merged workspace is not changed.
+pub fn repaired_snapshot(
+    merged: Workspace,
+    edits: List[RepairEdit],
+) -> Result[(WorkspaceSnapshot, List[RepairFile]), String] {
+    let mut snap = clone(merged.snapshot)
+    let mut files: List[RepairFile] = list.new()
+    let mut paths: List[String] = list.new()
+    for e in edits {
+        if !list.contains(paths, e.path) {
+            list.push(mut paths, clone(e.path))
+        }
+    }
+    for path in paths {
+        let Some((take dir, take rel)) = member_path(snap, path) else {
+            return Error("\(path) is not a workspace file")
+        }
+        let Some(take before) = snapshot_file(merged, path) else {
+            return Error("\(path) is not a workspace file")
+        }
+        let mut after: Bytes = list.new()
+        let mut at = 0u64
+        for e in edits {
+            if e.path != path {
+                continue
+            }
+            if e.start < at || e.end > list.len(before) || e.start > e.end {
+                return Error("repair edit outside \(path)")
+            }
+            list.append(mut after, list.slice(before, at, e.start))
+            list.append(mut after, string.as_bytes(e.text))
+            at = e.end
+        }
+        list.append(mut after, list.slice(before, at, list.len(before)))
+        if !put_file(mut snap, dir, rel, after) {
+            return Error("\(path) is not a workspace file")
+        }
+        list.push(
+            mut files,
+            RepairFile(directory: take dir, path: take rel, before: take before, after: take after),
+        )
+    }
+    Ok((take snap, take files))
+}
+
+fn failure_text(c: CachedMember) -> String {
+    for row in c.diagnostics.rows {
+        return clone(row.message)
+    }
+    "no checked input"
+}
+
+fn issue_text(issue: hcompiler.pure_eval.Issue) -> String {
+    match issue {
+        Input(why) => clone(why),
+        Admission(why) => clone(why),
+        Syntax(..) => "the expression does not parse",
+        Rejected(reason: r, ..) => "the expression does not check: \(r.message)",
+    }
+}
+
+// Evaluates `expr` in `directory` of `snap`, using `ws` only for its std and published inputs.
+// An error is (ran, reason): `ran` is true when evaluation started and stopped.
+fn evaluate_in(
+    ws: Workspace,
+    snap: WorkspaceSnapshot,
+    directory: String,
+    expr: String,
+) -> Result[(String, String), (bool, String)] {
+    for item in ws.cached {
+        if item.directory != directory {
+            continue
+        }
+        let Some(args) = view item.capture else {
+            return Error((false, "\(directory) has no checked input"))
+        }
+        let (
+            _,
+            take input,
+        ) = match member_input(
+            ws,
+            snap,
+            item.directory,
+            args.capture_dir,
+            item.is_single_root,
+            args.root_manifest,
+            args.lock,
+            args.test_lock,
+        ) {
+            Ok(take pair) => take pair,
+            Error(
+                failed,
+            ) => return Error((false, "cannot capture \(directory): \(failure_text(failed))")),
+        }
+        let standard: Bytes = match view ws.std_capture {
+            Ok(raw) => clone(raw),
+            Error(_) => list.new(),
+        }
+        let code = match hcompiler.pure_eval.prepare(
+            expr,
+            false,
+            Some(take input),
+            standard,
+            MAX_SOURCE_BYTES,
+        ) {
+            Ok(take c) => take c,
+            Error(issue) => return Error((false, issue_text(issue))),
+        }
+        let run = match evaluator.hook_ops.evaluate_expression(take code, EVAL_STEPS, EVAL_BYTES) {
+            Ok(take r) => take r,
+            Error(take why) => return Error((false, take why)),
+        }
+        return match view run.outcome {
+            Ok(encoded) => match evaluator.hook_ops.expression_value(encoded) {
+                Some(take pair) => Ok(take pair),
+                None => Error((false, "the result could not be decoded")),
+            },
+            Error(_) => {
+                let mut why = "stopped"
+                for c in run.causes {
+                    string.push(mut why, ": ")
+                    string.push(mut why, c)
+                }
+                Error((true, take why))
+            },
+        }
+    }
+    Error((false, "unknown member \(directory)"))
+}
+
+// Evaluates a pure expression against a checked member; returns its printed value.
+pub fn evaluate(ws: Workspace, directory: String, expr: String) -> Result[String, String] {
+    match evaluate_in(ws, ws.snapshot, directory, expr) {
+        Ok((take value, _)) => Ok(take value),
+        Error((_, take why)) => Error(take why),
+    }
+}
+
+const PROBE: String = "__merge_probe"
+
+// Runs one argument-free test in-process on an isolated copy that adds a public probe beside it.
+fn run_test(ws: Workspace, facts: Facts, name: String) -> TestVerdict {
+    let Some(i) = option.copied(map.get(facts.def_at, name)) else {
+        return TestNotRun("\(name) is not a test in this version")
+    }
+    let d = view facts.defs[i]
+    let sig = view d.signature
+    if list.len(sig) < 2 || sig[0] != b'(' || sig[1] != b')' {
+        return TestNotRun("\(name) takes arguments and is run by `hirsel test`")
+    }
+    let Some((take dir, take rel)) = member_path(ws.snapshot, d.path) else {
+        return TestNotRun("\(d.path) is not a workspace file")
+    }
+    let Some(take source_text) = snapshot_file(ws, d.path) else {
+        return TestNotRun("\(d.path) is not a workspace file")
+    }
+    // Only a test may name a test, so the probe runs a non-test copy of its body.
+    let call = if d.unit_result {
+        "    match \(PROBE)_body() {\n        Ok(_) => true,\n        Error(_) => false,\n    }\n"
+    } else {
+        "    \(PROBE)_body()\n    true\n"
+    }
+    let mut data = clone(source_text)
+    list.append(mut data, string.as_bytes("\n\nfn \(PROBE)_body"))
+    list.append(mut data, clone(d.signature))
+    list.append(mut data, clone(d.body))
+    list.append(mut data, string.as_bytes("\n\npub fn \(PROBE)() -> bool {\n\(call)}\n"))
+    let mut scratch = clone(ws.snapshot)
+    if !put_file(mut scratch, dir, rel, data) {
+        return TestNotRun("\(d.path) is not a workspace file")
+    }
+    match evaluate_in(ws, scratch, dir, "\(d.unit_module).\(PROBE)()") {
+        Ok((value, _)) => if value == "true" {
+            TestPassed
+        } else {
+            TestFailed("returned an error")
+        },
+        Error((true, why)) => TestFailed(clone(why)),
+        Error((false, why)) => TestNotRun(clone(why)),
+    }
+}
+
+fn rejected(
+    why: String,
+    files: List[RepairFile],
+    tests: List[TestRun],
+    remaining: List[MergeConflict],
+) -> RepairValidation {
+    RepairValidation(
+        outcome: RepairRejected(clone(why)),
+        files: clone(files),
+        tests: clone(tests),
+        remaining: clone(remaining),
+    )
+}
+
+fn stop_validation() -> RepairValidation {
+    RepairValidation(
+        outcome: RepairStopped,
+        files: list.new(),
+        tests: list.new(),
+        remaining: list.new(),
+    )
+}
+
+// Validates a planned repair on a fresh in-memory workspace: it must check, leave
+// no merge conflict against the same parents, keep authority, and pass every test
+// the merge can reach. Only a RepairValidated result may be written by a surface.
+pub fn validate_repair(
+    base: Workspace,
+    left: Workspace,
+    right: Workspace,
+    merged: Workspace,
+    a: MergeAnalysis,
+    plan: RepairPlan,
+    cancel: scoped fn() -> bool,
+) -> RepairValidation {
+    let none_files: List[RepairFile] = list.new()
+    let none_tests: List[TestRun] = list.new()
+    let none_left: List[MergeConflict] = list.new()
+    let RepairReady(edits: edits, ..) = view plan else {
+        return rejected("there is no repair to validate", none_files, none_tests, none_left)
+    }
+    let (take snap, take files) = match repaired_snapshot(merged, edits) {
+        Ok(take pair) => take pair,
+        Error(take why) => return rejected(why, none_files, none_tests, none_left),
+    }
+    if cancel() {
+        return stop_validation()
+    }
+    let mut fresh = new()
+    fresh.std_capture = clone(merged.std_capture)
+    fresh.toolchains = clone(merged.toolchains)
+    fresh.published = clone(merged.published)
+    open(mut fresh, take snap)
+    for member in fresh.cached {
+        for row in member.diagnostics.rows {
+            return rejected(
+                "the repaired result does not check: \(row.at.file):\(row.at.line): \(row.message)",
+                files,
+                none_tests,
+                none_left,
+            )
+        }
+    }
+    let again = analyse_merge(base, left, right, fresh, cancel)
+    if again.report.status == MergeCancelled {
+        return stop_validation()
+    }
+    // The plan only runs on merges whose text is fully attributed, so unattributed
+    // text here is the repair's own; it widens the tests below to all of them.
+    let mut remaining: List[MergeConflict] = list.new()
+    for c in again.report.conflicts {
+        if c.kind != UnattributedText {
+            list.push(mut remaining, clone(c))
+        }
+    }
+    if !list.is_empty(remaining) {
+        return rejected(
+            "the repair leaves \(list.len(remaining)) merge conflicts",
+            files,
+            none_tests,
+            remaining,
+        )
+    }
+    for id in again.report.impact {
+        if option.is_none(map.get(a.merged.def_at, id)) {
+            continue
+        }
+        if authority_key(fresh, id) != authority_key(merged, id) {
+            return rejected(
+                "the repair changes the authority of `\(id)`",
+                files,
+                none_tests,
+                none_left,
+            )
+        }
+    }
+    let mut names = clone(a.report.tests)
+    for t in again.report.tests {
+        if !list.contains(names, t) {
+            list.push(mut names, clone(t))
+        }
+    }
+    list.sort_ordered(mut names)
+    let mut tests: List[TestRun] = list.new()
+    for name in names {
+        if cancel() {
+            return stop_validation()
+        }
+        list.push(
+            mut tests,
+            TestRun(
+                name: clone(name),
+                merged: run_test(merged, a.merged, name),
+                repaired: run_test(fresh, again.merged, name),
+            ),
+        )
+    }
+    for t in tests {
+        match view t.repaired {
+            TestPassed => (),
+            TestFailed(
+                why,
+            ) => return rejected(
+                "\(t.name) fails on the repaired result: \(why)",
+                files,
+                tests,
+                none_left,
+            ),
+            TestNotRun(
+                why,
+            ) => return rejected(
+                "\(t.name) could not run in isolation: \(why); run `hirsel test` and repair by hand",
+                files,
+                tests,
+                none_left,
+            ),
+        }
+    }
+    RepairValidation(
+        outcome: RepairValidated,
+        files: take files,
+        tests: take tests,
+        remaining: list.new(),
+    )
+}

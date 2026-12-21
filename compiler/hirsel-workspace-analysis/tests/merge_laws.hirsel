@@ -1,0 +1,480 @@
+// Semantic merge laws: each case is a base/left/right/merged quartet whose merged
+// text is what `git merge-file` produces (or a hand resolution where noted), with
+// expected values derived by hand from the source.
+
+fn fixture_manifest() -> Bytes {
+    b"pkg_v1.Package(name: \"local/fixture\", version: \"0.1.0\", min_hirsel: \"0.6.0\", charge: ChargeV1, sources: [(\"main.hirsel\", \"main\")], dependencies: [], tests: Some(Tests(sources: [(\"laws.hirsel\", \"laws\")], root_limit: None, grants: [], runs: [])))\n"
+}
+
+fn opened(main: String, laws: String) -> workspace.Workspace {
+    let snap = workspace.WorkspaceSnapshot(
+        members: [
+            workspace.WorkspaceMember(
+                directory: clone(workspace.ROOT_MEMBER),
+                files: [
+                    workspace.WorkspaceFile(path: "hirsel.hdata", content: fixture_manifest()),
+                    workspace.WorkspaceFile(
+                        path: "main.hirsel",
+                        content: string.into_bytes(clone(main)),
+                    ),
+                    workspace.WorkspaceFile(
+                        path: "laws.hirsel",
+                        content: string.into_bytes(clone(laws)),
+                    ),
+                ],
+            ),
+        ],
+        root_manifest: None,
+        root_lock: None,
+        root_test_lock: None,
+        include_tests: true,
+    )
+    let mut ws = workspace.new()
+    workspace.open(mut ws, take snap)
+    ws
+}
+
+fn value(ws: workspace.Workspace, expr: String) -> String {
+    match workspace.evaluate(ws, workspace.ROOT_MEMBER, expr) {
+        Ok(take v) => v,
+        Error(take why) => "error: \(why)",
+    }
+}
+
+type Quartet {
+    base: workspace.Workspace,
+    left: workspace.Workspace,
+    right: workspace.Workspace,
+    merged: workspace.Workspace
+}
+
+fn quartet(
+    base: String,
+    left: String,
+    right: String,
+    merged: String,
+    base_laws: String,
+    left_laws: String,
+    right_laws: String,
+    merged_laws: String,
+) -> Quartet {
+    Quartet(
+        base: opened(base, base_laws),
+        left: opened(left, left_laws),
+        right: opened(right, right_laws),
+        merged: opened(merged, merged_laws),
+    )
+}
+
+fn analysed(q: Quartet) -> workspace.MergeAnalysis {
+    workspace.analyse_merge(
+        q.base,
+        q.left,
+        q.right,
+        q.merged,
+        scoped fn() -> bool {
+            false
+        },
+    )
+}
+
+fn kinds(a: workspace.MergeAnalysis) -> List[workspace.MergeConflictKind] {
+    let mut out: List[workspace.MergeConflictKind] = list.new()
+    let report = workspace.merge_report_of(a)
+    for c in report.conflicts {
+        list.push(mut out, clone(c.kind))
+    }
+    for c in report.interactions {
+        list.push(mut out, clone(c.kind))
+    }
+    take out
+}
+
+const CHARGE_BASE: String =
+    "pub fn charge(price: u64, rate: u64) -> u64 {\n    let fee = rate\n    let extra = 1u64\n    let subtotal = price + extra\n    let total = subtotal + fee\n    total\n}\n"
+
+const CHARGE_LEFT: String =
+    "pub fn charge(price: u64, rate: u64) -> u64 {\n    let fee = rate\n    let rate = 1u64\n    let subtotal = price + rate\n    let total = subtotal + fee\n    total\n}\n"
+
+const CHARGE_RIGHT: String =
+    "pub fn charge(price: u64, rate: u64) -> u64 {\n    let fee = rate\n    let extra = 1u64\n    let subtotal = price + extra\n    let total = subtotal + fee\n    total + rate\n}\n"
+
+const CHARGE_MERGED: String =
+    "pub fn charge(price: u64, rate: u64) -> u64 {\n    let fee = rate\n    let rate = 1u64\n    let subtotal = price + rate\n    let total = subtotal + fee\n    total + rate\n}\n"
+
+const LAWS_BASE: String =
+    "@test\nfn charge_is_positive() -> Result[(), ()] {\n    assert(main.charge(1u64, 0u64) > 0u64)\n    Ok(())\n}\n"
+
+const LAWS_RIGHT: String =
+    "@test\nfn charge_is_positive() -> Result[(), ()] {\n    assert(main.charge(1u64, 0u64) > 0u64)\n    Ok(())\n}\n\n@test\nfn charge_counts_rate_twice() -> Result[(), ()] {\n    assert(main.charge(100u64, 10u64) == 121u64)\n    Ok(())\n}\n"
+
+// The left rename `extra -> rate` shadows the parameter the right side's new
+// `total + rate` meant. Git merges cleanly; the merged charge(100, 10) is 112.
+@test
+fn renamed_local_captures_the_other_sides_reference_and_repair_restores_it() -> Result[(), ()] {
+    let q = quartet(
+        CHARGE_BASE,
+        CHARGE_LEFT,
+        CHARGE_RIGHT,
+        CHARGE_MERGED,
+        LAWS_BASE,
+        LAWS_BASE,
+        LAWS_RIGHT,
+        LAWS_RIGHT,
+    )
+    let call = "main.charge(100u64, 10u64)"
+    assert(value(q.base, call) == "111")
+    assert(value(q.left, call) == "111")
+    assert(value(q.right, call) == "121")
+    assert(value(q.merged, call) == "112")
+
+    let a = analysed(q)
+    let report = workspace.merge_report_of(a)
+    assert(report.status == workspace.MergeConflicts)
+    assert(kinds(a) == [workspace.CapturedBinding, workspace.ChangedCall])
+    let c = view report.conflicts[0]
+    let Some(actual) = view c.actual else {
+        return Error(())
+    }
+    let Some(intended) = view c.intended else {
+        return Error(())
+    }
+    // The merged `rate` on line 6 reaches left's local on line 3; right meant the parameter on line 1.
+    assert(c.sites[0].line == 6 && c.sites[0].side == workspace.MergedSide)
+    assert(actual.line == 3 && actual.text == "    let rate = 1u64")
+    assert(intended.line == 1 && intended.side == workspace.RightSide)
+    assert(list.contains(report.tests, "local/fixture@0/laws/charge_counts_rate_twice"))
+
+    let plan = workspace.plan_repair(a)
+    let workspace.RepairReady(edits: edits, ..) = view plan else {
+        return Error(())
+    }
+    // The local's declaration and left's own use are renamed; right's reference is left alone.
+    assert(list.len(edits) == 2)
+    let v = workspace.validate_repair(
+        q.base,
+        q.left,
+        q.right,
+        q.merged,
+        a,
+        plan,
+        scoped fn() -> bool {
+            false
+        },
+    )
+    assert(v.outcome == workspace.RepairValidated)
+    assert(list.len(v.files) == 1 && v.files[0].path == "main.hirsel")
+    let mut ran = false
+    for t in v.tests {
+        if t.name == "local/fixture@0/laws/charge_counts_rate_twice" {
+            ran = true
+            assert(t.repaired == workspace.TestPassed)
+            assert(t.merged != workspace.TestPassed)
+        }
+    }
+    assert(ran)
+    let repaired = match string.from_utf8(clone(v.files[0].after)) {
+        Ok(take s) => s,
+        Error(_) => return Error(())
+    }
+    assert(value(opened(repaired, LAWS_RIGHT), call) == "121")
+    // The shared pipeline publishes exactly the validated file.
+    let Ok(
+        writes,
+    ) = workspace
+        .publishable(workspace.run_merge(
+        q.base,
+        q.left,
+        q.right,
+        q.merged,
+        scoped fn() -> bool {
+            false
+        },
+    )) else {
+        return Error(())
+    }
+    assert(
+        list.len(writes) == 1
+            && workspace.repair_file_path(writes[0]) == "main.hirsel"
+            && writes[0].after == v.files[0].after,
+    )
+    // The merged workspace itself is unchanged by planning and validation.
+    assert(value(q.merged, call) == "112")
+    Ok(())
+}
+
+type CleanCase {
+    label: String,
+    base: String,
+    left: String,
+    right: String,
+    merged: String
+}
+
+// Merges that change no reference's meaning report nothing.
+@test
+fn independent_and_self_consistent_edits_report_no_conflict() -> Result[(), ()] {
+    let cases: List[
+        CleanCase,
+    ] = [
+        CleanCase(
+            label: "edits to different functions",
+            base: "pub fn a(x: u64) -> u64 {\n    x + 1u64\n}\n\npub fn b(x: u64) -> u64 {\n    x * 2u64\n}\n",
+            left: "pub fn a(x: u64) -> u64 {\n    x + 2u64\n}\n\npub fn b(x: u64) -> u64 {\n    x * 2u64\n}\n",
+            right: "pub fn a(x: u64) -> u64 {\n    x + 1u64\n}\n\npub fn b(x: u64) -> u64 {\n    x * 3u64\n}\n",
+            merged: "pub fn a(x: u64) -> u64 {\n    x + 2u64\n}\n\npub fn b(x: u64) -> u64 {\n    x * 3u64\n}\n",
+        ),
+        CleanCase(
+            label: "one side shadows and uses its own local; the other edits elsewhere",
+            base: "pub fn f(rate: u64) -> u64 {\n    let extra = 1u64\n    rate + extra\n}\n\npub fn g() -> u64 {\n    1u64\n}\n",
+            left: "pub fn f(rate: u64) -> u64 {\n    let rate = rate + 1u64\n    rate\n}\n\npub fn g() -> u64 {\n    1u64\n}\n",
+            right: "pub fn f(rate: u64) -> u64 {\n    let extra = 1u64\n    rate + extra\n}\n\npub fn g() -> u64 {\n    2u64\n}\n",
+            merged: "pub fn f(rate: u64) -> u64 {\n    let rate = rate + 1u64\n    rate\n}\n\npub fn g() -> u64 {\n    2u64\n}\n",
+        ),
+        CleanCase(
+            label: "both sides make the same rename",
+            base: "fn helper() -> u64 {\n    1u64\n}\n\npub fn f() -> u64 {\n    helper()\n}\n",
+            left: "fn assist() -> u64 {\n    1u64\n}\n\npub fn f() -> u64 {\n    assist()\n}\n",
+            right: "fn assist() -> u64 {\n    1u64\n}\n\npub fn f() -> u64 {\n    assist()\n}\n",
+            merged: "fn assist() -> u64 {\n    1u64\n}\n\npub fn f() -> u64 {\n    assist()\n}\n",
+        ),
+    ]
+    for c in cases {
+        let q = quartet(c.base, c.left, c.right, c.merged, "", "", "", "")
+        let a = analysed(q)
+        if workspace.merge_report_of(a).status != workspace.MergeClean {
+            fail("\(c.label): expected a clean report")
+        }
+        assert(workspace.plan_repair(a) == workspace.RepairUnneeded)
+    }
+    Ok(())
+}
+
+type ConflictCase {
+    label: String,
+    base: String,
+    left: String,
+    right: String,
+    merged: String,
+    want: workspace.MergeConflictKind
+}
+
+// Each seeded conflict is found, and none has a mechanical repair.
+@test
+fn seeded_conflicts_are_found_and_refuse_mechanical_repair() -> Result[(), ()] {
+    let cases: List[
+        ConflictCase,
+    ] = [
+        ConflictCase(
+            label: "competing renames",
+            base: "fn helper() -> u64 {\n    1u64\n}\n\npub fn f() -> u64 {\n    helper()\n}\n",
+            left: "fn assist() -> u64 {\n    1u64\n}\n\npub fn f() -> u64 {\n    assist()\n}\n",
+            right: "fn aid() -> u64 {\n    1u64\n}\n\npub fn f() -> u64 {\n    aid()\n}\n",
+            // Hand resolution that keeps both names.
+            merged: "fn assist() -> u64 {\n    1u64\n}\n\nfn aid() -> u64 {\n    1u64\n}\n\npub fn f() -> u64 {\n    assist() + aid()\n}\n",
+            want: workspace.CompetingRename,
+        ),
+        ConflictCase(
+            label: "delete against edit",
+            base: "fn helper() -> u64 {\n    1u64\n}\n\npub fn f() -> u64 {\n    2u64\n}\n",
+            left: "pub fn f() -> u64 {\n    2u64\n}\n",
+            right: "fn helper() -> u64 {\n    5u64\n}\n\npub fn f() -> u64 {\n    2u64\n}\n",
+            merged: "pub fn f() -> u64 {\n    2u64\n}\n",
+            want: workspace.DeleteEdit,
+        ),
+        ConflictCase(
+            label: "new call into a changed body",
+            base: "fn fee(x: u64) -> u64 {\n    x\n}\n\npub fn a() -> u64 {\n    1u64\n}\n\npub fn b() -> u64 {\n    2u64\n}\n",
+            left: "fn fee(x: u64) -> u64 {\n    x * 100u64\n}\n\npub fn a() -> u64 {\n    1u64\n}\n\npub fn b() -> u64 {\n    2u64\n}\n",
+            right: "fn fee(x: u64) -> u64 {\n    x\n}\n\npub fn a() -> u64 {\n    1u64\n}\n\npub fn b() -> u64 {\n    fee(2u64)\n}\n",
+            merged: "fn fee(x: u64) -> u64 {\n    x * 100u64\n}\n\npub fn a() -> u64 {\n    1u64\n}\n\npub fn b() -> u64 {\n    fee(2u64)\n}\n",
+            want: workspace.ChangedCall,
+        ),
+        ConflictCase(
+            label: "new call against a changed signature",
+            base: "fn fee(x: u64) -> u64 {\n    x\n}\n\npub fn a() -> u64 {\n    fee(1u64)\n}\n\npub fn b() -> u64 {\n    2u64\n}\n",
+            left: "fn fee(x: u64, y: u64) -> u64 {\n    x + y\n}\n\npub fn a() -> u64 {\n    fee(1u64, 0u64)\n}\n\npub fn b() -> u64 {\n    2u64\n}\n",
+            right: "fn fee(x: u64) -> u64 {\n    x\n}\n\npub fn a() -> u64 {\n    fee(1u64)\n}\n\npub fn b() -> u64 {\n    fee(2u64)\n}\n",
+            merged: "fn fee(x: u64, y: u64) -> u64 {\n    x + y\n}\n\npub fn a() -> u64 {\n    fee(1u64, 0u64)\n}\n\npub fn b() -> u64 {\n    fee(2u64)\n}\n",
+            want: workspace.ContractChange,
+        ),
+        ConflictCase(
+            label: "a parameter rename captures a constant",
+            base: "const RATE: u64 = 7u64\n\npub fn f(r: u64) -> u64 {\n    let x = r\n    let y = 1u64\n    x + y\n}\n",
+            left: "const RATE: u64 = 7u64\n\npub fn f(RATE: u64) -> u64 {\n    let x = RATE\n    let y = 1u64\n    x + y\n}\n",
+            right: "const RATE: u64 = 7u64\n\npub fn f(r: u64) -> u64 {\n    let x = r\n    let y = 1u64\n    x + y + RATE\n}\n",
+            merged: "const RATE: u64 = 7u64\n\npub fn f(RATE: u64) -> u64 {\n    let x = RATE\n    let y = 1u64\n    x + y + RATE\n}\n",
+            want: workspace.CapturedBinding,
+        ),
+    ]
+    for c in cases {
+        let q = quartet(c.base, c.left, c.right, c.merged, "", "", "", "")
+        let a = analysed(q)
+        let got = kinds(a)
+        if !list.contains(got, c.want) {
+            fail("\(c.label): the seeded conflict was missed")
+        }
+        if let workspace.RepairReady(..) = workspace.plan_repair(a) {
+            fail("\(c.label): a conflict needing a human decision was offered a repair")
+        }
+        if let Ok(
+            _,
+        ) = workspace
+            .publishable(workspace.run_merge(
+            q.base,
+            q.left,
+            q.right,
+            q.merged,
+            scoped fn() -> bool {
+                false
+            },
+        )) {
+            fail("\(c.label): an unrepaired conflict would publish files")
+        }
+    }
+    Ok(())
+}
+
+// A capture inside generator output is reported but never edited.
+@test
+fn generated_files_are_reported_but_never_repaired() -> Result[(), ()] {
+    let header = "// @generated by the fee table tool\n"
+    let q = quartet(
+        "\(header)\(CHARGE_BASE)", "\(header)\(CHARGE_LEFT)", "\(header)\(CHARGE_RIGHT)", "\(header)\(CHARGE_MERGED)",
+        LAWS_BASE,
+        LAWS_BASE,
+        LAWS_RIGHT,
+        LAWS_RIGHT,
+    )
+    let a = analysed(q)
+    assert(list.contains(kinds(a), workspace.CapturedBinding))
+    let workspace.RepairRefused(why) = workspace.plan_repair(a) else {
+        return Error(())
+    }
+    assert(std.string.contains(why, "generated"))
+    let Error(
+        _,
+    ) = workspace
+        .publishable(workspace.run_merge(
+        q.base,
+        q.left,
+        q.right,
+        q.merged,
+        scoped fn() -> bool {
+            false
+        },
+    )) else {
+        return Error(())
+    }
+    Ok(())
+}
+
+// A capture by a local whose repair breaks the left side's own expectation is
+// rejected by validation: the two sides disagree on charge(100, 10).
+@test
+fn validation_rejects_a_repair_whose_tests_fail() -> Result[(), ()] {
+    let left_laws =
+        "@test\nfn charge_is_positive() -> Result[(), ()] {\n    assert(main.charge(1u64, 0u64) > 0u64)\n    Ok(())\n}\n\n@test\nfn charge_keeps_one_fee() -> Result[(), ()] {\n    assert(main.charge(100u64, 10u64) == 111u64)\n    Ok(())\n}\n"
+    let merged_laws =
+        "@test\nfn charge_is_positive() -> Result[(), ()] {\n    assert(main.charge(1u64, 0u64) > 0u64)\n    Ok(())\n}\n\n@test\nfn charge_keeps_one_fee() -> Result[(), ()] {\n    assert(main.charge(100u64, 10u64) == 111u64)\n    Ok(())\n}\n\n@test\nfn charge_counts_rate_twice() -> Result[(), ()] {\n    assert(main.charge(100u64, 10u64) == 121u64)\n    Ok(())\n}\n"
+    let q = quartet(
+        CHARGE_BASE,
+        CHARGE_LEFT,
+        CHARGE_RIGHT,
+        CHARGE_MERGED,
+        LAWS_BASE,
+        left_laws,
+        LAWS_RIGHT,
+        merged_laws,
+    )
+    let a = analysed(q)
+    let plan = workspace.plan_repair(a)
+    let workspace.RepairReady(..) = view plan else {
+        return Error(())
+    }
+    let v = workspace.validate_repair(
+        q.base,
+        q.left,
+        q.right,
+        q.merged,
+        a,
+        plan,
+        scoped fn() -> bool {
+            false
+        },
+    )
+    let workspace.RepairRejected(why) = view v.outcome else {
+        return Error(())
+    }
+    assert(std.string.contains(why, "charge_keeps_one_fee"))
+    let Error(
+        _,
+    ) = workspace
+        .publishable(workspace.run_merge(
+        q.base,
+        q.left,
+        q.right,
+        q.merged,
+        scoped fn() -> bool {
+            false
+        },
+    )) else {
+        return Error(())
+    }
+    Ok(())
+}
+
+// Cancellation stops analysis and validation without a result to write.
+@test
+fn cancellation_stops_analysis_and_validation() -> Result[(), ()] {
+    let q = quartet(
+        CHARGE_BASE,
+        CHARGE_LEFT,
+        CHARGE_RIGHT,
+        CHARGE_MERGED,
+        LAWS_BASE,
+        LAWS_BASE,
+        LAWS_RIGHT,
+        LAWS_RIGHT,
+    )
+    let stopped = workspace.analyse_merge(
+        q.base,
+        q.left,
+        q.right,
+        q.merged,
+        scoped fn() -> bool {
+            true
+        },
+    )
+    assert(workspace.merge_report_of(stopped).status == workspace.MergeCancelled)
+    assert(workspace.plan_repair(stopped) != workspace.RepairUnneeded)
+    let a = analysed(q)
+    let plan = workspace.plan_repair(a)
+    let v = workspace.validate_repair(
+        q.base,
+        q.left,
+        q.right,
+        q.merged,
+        a,
+        plan,
+        scoped fn() -> bool {
+            true
+        },
+    )
+    assert(v.outcome == workspace.RepairStopped && list.is_empty(v.files))
+    let Error(
+        _,
+    ) = workspace
+        .publishable(workspace.run_merge(
+        q.base,
+        q.left,
+        q.right,
+        q.merged,
+        scoped fn() -> bool {
+            true
+        },
+    )) else {
+        return Error(())
+    }
+    Ok(())
+}

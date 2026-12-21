@@ -1,0 +1,387 @@
+// The merge surfaces of hirsel-lsp: the editor's `hirsel/merge` request and the
+// one-shot mode behind `hirsel merge`. Both run analysis.workspace.run_merge and
+// render with its JSON and text. Files change only through `merge_write`, and only
+// for a validated repair whose inputs are still the bytes that were checked.
+
+// A fixed absolute stand-in for Dir(".") in the one-shot mode, which has no editor
+// paths to locate the real one.
+const MERGE_ROOT: String = "/__hirsel_merge__"
+
+const MERGE_USAGE: String = "usage: hirsel-lsp STD merge BASE LEFT RIGHT MERGED APPLY JSON"
+
+fn merge_segments(path: String) -> List[String] {
+    let b = string.as_bytes(path)
+    let mut out: List[String] = list.new()
+    let mut start = 0u64
+    for i in 0u64 .. list.len(b) {
+        if b[i] == b'/' {
+            list.push(mut out, clone(string.slice(path, start, i)))
+            start = i + 1
+        }
+    }
+    list.push(mut out, clone(string.slice(path, start, list.len(b))))
+    take out
+}
+
+// Messages name trees as the user gave them, not under the one-shot root.
+fn merge_unrooted(why: String) -> String {
+    let prefix = "\(MERGE_ROOT)/"
+    let mut out = string.new()
+    let mut at = 0u64
+    let n = list.len(string.as_bytes(why))
+    loop {
+        match std.string.find(why, at, prefix) {
+            Some(i) => {
+                string.push(mut out, string.slice(why, at, i))
+                at = i + list.len(string.as_bytes(prefix))
+            },
+            None => {
+                string.push(mut out, string.slice(why, at, n))
+                return out
+            },
+        }
+    }
+}
+
+fn merge_dir_ok(rel: String) -> bool {
+    if string.is_empty(rel) || string.starts_with(rel, "/") {
+        return false
+    }
+    for part in merge_segments(rel) {
+        if part == ".." {
+            return false
+        }
+    }
+    true
+}
+
+// Opens one tree for analysis without an editor provider, so it is checked once.
+fn merge_open(
+    root: Dir,
+    cwd: String,
+    abs: String,
+    label: String,
+    standard: Result[Bytes, String],
+) -> Result[analysis.workspace.Workspace, String] waits {
+    if abs != cwd {
+        let Some(rel) = strip_prefix(abs, cwd) else {
+            return Error("\(label) is outside the workspace")
+        }
+        if !exists(root, rel) {
+            return Error("\(label) does not exist")
+        }
+    }
+    let mut scratch = initial()
+    scratch.cwd = Some(clone(cwd))
+    let mut p = new_project(clone(abs), false)
+    let Some(take inputs) = project_inputs(root, mut scratch, mut p) else {
+        if let Some(why) = view p.problem {
+            return Error("\(label): \(why)")
+        }
+        for (_, why) in p.manifest_problems {
+            return Error("\(label): \(why)")
+        }
+        return Error("\(label) is not a Hirsel workspace")
+    }
+    Ok(workspace.analysis_workspace_of(
+        inputs.files,
+        standard,
+        inputs.published,
+        inputs.root_manifest,
+        inputs.root_lock,
+        inputs.root_test_lock,
+    ))
+}
+
+fn merge_disk_path(merged: String, f: analysis.workspace.RepairFile) -> String {
+    diagnostics.join_path(merged, analysis.workspace.repair_file_path(f))
+}
+
+fn replace_rel(root: Dir, rel: String, data: Bytes) -> Result[(), String] waits {
+    let parts = merge_segments(rel)
+    let n = list.len(parts)
+    let mut parent = root
+    if n > 1 {
+        let mut dir_rel = clone(parts[0])
+        for i in 1u64 .. n - 1 {
+            dir_rel = diagnostics.join_path(dir_rel, parts[i])
+        }
+        parent = match std.dir.narrow(root, dir_rel) {
+            Ok(d) => d,
+            Error(_) => return Error("cannot open the directory of \(rel)"),
+        }
+    }
+    match std.file.replace(parent, clone(parts[n - 1]), data) {
+        Ok(()) => Ok(()),
+        Error(_) => Error("cannot replace \(rel)"),
+    }
+}
+
+// Publishes a validated repair: every file must still hold the bytes that were
+// checked, and a failed write restores the files already written.
+fn merge_write(
+    root: Dir,
+    merged: String,
+    files: List[analysis.workspace.RepairFile],
+) -> analysis.workspace.MergePublish waits {
+    let mut paths: List[String] = list.new()
+    for f in files {
+        let rel = merge_disk_path(merged, f)
+        let Some(now) = read_optional_file(root, rel) else {
+            return analysis.workspace.PublishRefused("\(rel) can no longer be read")
+        }
+        if now != f.before {
+            return analysis.workspace.PublishRefused("\(rel) changed after it was checked")
+        }
+        list.push(mut paths, take rel)
+    }
+    for i in 0u64 .. list.len(files) {
+        if let Error(why) = replace_rel(root, paths[i], files[i].after) {
+            let mut j = i
+            while j > 0 {
+                j -= 1
+                let _ = replace_rel(root, paths[j], files[j].before)
+            }
+            return analysis.workspace.PublishRefused(
+                "\(why); the files already written were restored",
+            )
+        }
+    }
+    analysis.workspace.PublishApplied(take paths)
+}
+
+fn merge_refusal(out: Stdout, err: Stderr, json: bool, why: String) -> Result[u8, String] waits {
+    if json {
+        let mut text = "{\"status\":\"refused\",\"reason\":"
+        std.json.push_quoted(mut text, why)
+        string.push(mut text, "}\n")
+        let _ = stdout.write(out, text)
+    } else {
+        let _ = stderr.write_line(err, "hirsel: merge: \(why)")
+    }
+    Ok(3u8)
+}
+
+fn merge_status_code(
+    run: analysis.workspace.MergeRun,
+    publish: analysis.workspace.MergePublish,
+) -> u8 {
+    match view publish {
+        PublishApplied(_) => return 0u8,
+        PublishRefused(_) => return 3u8,
+        PublishPreview => (),
+    }
+    match view run.report.status {
+        MergeClean => 0u8,
+        MergeConflicts => 1u8,
+        MergeCancelled => 130u8,
+        MergeUnchecked(_) => 3u8,
+    }
+}
+
+// The one-shot mode: argv is `STD merge BASE LEFT RIGHT MERGED APPLY JSON`, with
+// directories relative to Dir(".") and APPLY and JSON as 0 or 1.
+fn merge_main(
+    argv: Args,
+    out: Stdout,
+    err: Stderr,
+    root: Dir,
+    standard: Result[Bytes, String],
+) -> Result[u8, String] waits {
+    if args.len(argv) != 8 {
+        return Error(MERGE_USAGE)
+    }
+    let mut words: List[String] = list.new()
+    for i in 2u64 .. 8 {
+        match args.get(argv, i) {
+            Some(w) => list.push(mut words, clone(w)),
+            None => return Error(MERGE_USAGE),
+        }
+    }
+    let apply = words[4] == "1"
+    let json = words[5] == "1"
+    let labels = ["base", "left", "right", "merged"]
+    let mut trees: List[analysis.workspace.Workspace] = list.new()
+    for i in 0u64 .. 4 {
+        let dir = view words[i]
+        if !merge_dir_ok(dir) {
+            return merge_refusal(
+                out,
+                err,
+                json, "the \(labels[i]) directory must be relative to the workspace and stay inside it: \(dir)",
+            )
+        }
+        let abs = if dir == "." {
+            MERGE_ROOT
+        } else {
+            diagnostics.join_path(MERGE_ROOT, dir)
+        }
+        match merge_open(root, MERGE_ROOT, abs, "\(labels[i]) \(dir)", standard) {
+            Ok(take ws) => list.push(mut trees, take ws),
+            Error(take why) => return merge_refusal(out, err, json, merge_unrooted(why)),
+        }
+    }
+    let run = analysis.workspace.run_merge(
+        trees[0],
+        trees[1],
+        trees[2],
+        trees[3],
+        scoped fn() -> bool {
+            false
+        },
+    )
+    let publish = if !apply {
+        analysis.workspace.PublishPreview
+    } else {
+        match analysis.workspace.publishable(run) {
+            Ok(take files) => merge_write(root, words[3], files),
+            Error(take why) => analysis.workspace.PublishRefused(merge_unrooted(why)),
+        }
+    }
+    let text = if json {
+        "\(analysis.workspace.merge_json(run, publish))\n"
+    } else {
+        analysis.workspace.merge_text(run, publish)
+    }
+    stdout.write(out, text) ?=> |_| "stdout write failed"
+    Ok(merge_status_code(run, publish))
+}
+
+fn merge_param_dir(pv: std.json.Json, name: String, project: String) -> Result[String, String] {
+    let Some(v) = jfield(pv, name) else {
+        return Error("hirsel/merge needs `\(name)`")
+    }
+    let Some(dir) = jstr(v) else {
+        return Error("`\(name)` must be a directory path")
+    }
+    for part in merge_segments(dir) {
+        if part == ".." {
+            return Error("`\(name)` must not contain `..`")
+        }
+    }
+    if string.starts_with(dir, "/") {
+        return Ok(take dir)
+    }
+    Ok(diagnostics.join_path(project, dir))
+}
+
+// A versioned whole-file edit per repaired file; an editor rejects it if the
+// document moved on. Files not open in the editor must still match the disk.
+fn merge_edit_json(
+    root: Dir,
+    st: State,
+    cwd: String,
+    project: String,
+    files: List[analysis.workspace.RepairFile],
+) -> Result[String, String] waits {
+    let mut out = "{\"documentChanges\":["
+    let mut first = true
+    for f in files {
+        let abs = diagnostics.join_path(project, analysis.workspace.repair_file_path(f))
+        let (uri, version, end) = match find_doc(st.docs, abs) {
+            Some(i) => {
+                let d = view st.docs[i]
+                if d.text != f.before {
+                    return Error("\(abs) changed after it was checked")
+                }
+                (
+                    clone(d.uri), "\(d.version)",
+                    text.byte_to_position(d.text, d.lines, list.len(d.text), st.encoding),
+                )
+            },
+            None => {
+                let Some(rel) = strip_prefix(abs, cwd) else {
+                    return Error("\(abs) is outside the workspace")
+                }
+                let Some(now) = read_optional_file(root, rel) else {
+                    return Error("\(abs) can no longer be read")
+                }
+                if now != f.before {
+                    return Error("\(abs) changed after it was checked")
+                }
+                let lines = text.compute_lines(f.before)
+                (
+                    text.file_uri(abs),
+                    "null",
+                    text.byte_to_position(f.before, lines, list.len(f.before), st.encoding),
+                )
+            },
+        }
+        if !first {
+            string.push(mut out, ",")
+        }
+        first = false
+        string.push(mut out, "{\"textDocument\":{\"uri\":")
+        std.json.push_quoted(mut out, uri)
+        string.push(
+            mut out, ",\"version\":\(version)},\"edits\":[{\"range\":{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":\(end.0),\"character\":\(end.1)}},\"newText\":",
+        )
+        std.json.push_quoted(mut out, string.lossy_utf8_range(f.after, 0, list.len(f.after)))
+        string.push(mut out, "}]}")
+    }
+    string.push(mut out, "]}")
+    Ok(take out)
+}
+
+// `hirsel/merge {textDocument, base, left, right, apply?}`: the open project is the
+// merged result, live buffers included. With `apply`, a validated repair comes
+// back as `edit` for the editor to apply; otherwise `edit` is null.
+fn merge_request(
+    root: Dir,
+    pv: std.json.Json,
+    st: State,
+    pidx: Option[u64],
+    cancel: scoped fn() -> bool,
+) -> Result[String, (i64, String)] waits {
+    let Some(i) = pidx else {
+        return Error((-32602, "hirsel/merge needs a textDocument in a Hirsel project"))
+    }
+    let p = view st.projects[i]
+    if p.detached || !p.opened {
+        return Error((-32602, "hirsel/merge needs an opened Hirsel project"))
+    }
+    let Some(cwd) = view st.cwd else {
+        return Error((-32602, "the workspace root is not known yet"))
+    }
+    let mut trees: List[analysis.workspace.Workspace] = list.new()
+    for name in ["base", "left", "right"] {
+        let abs = match merge_param_dir(pv, name, p.path) {
+            Ok(take a) => a,
+            Error(take why) => return Error((-32602, take why)),
+        }
+        match merge_open(root, cwd, abs, "\(name) \(abs)", st.standard) {
+            Ok(take ws) => list.push(mut trees, take ws),
+            Error(take why) => return Error((-32602, take why)),
+        }
+    }
+    let merged = workspace.to_analysis_workspace(p.prov)
+    let run = analysis.workspace.run_merge(trees[0], trees[1], trees[2], merged, cancel)
+    if run.report.status == analysis.workspace.MergeCancelled {
+        return Error((-32800, "Request cancelled"))
+    }
+    let apply = match jfield(pv, "apply") {
+        Some(v) => match view v {
+            True => true,
+            _ => false,
+        },
+        None => false,
+    }
+    let (publish, edit) = if !apply {
+        (analysis.workspace.PublishPreview, "null")
+    } else {
+        match analysis.workspace.publishable(run) {
+            Ok(take files) => match merge_edit_json(root, st, cwd, p.path, files) {
+                Ok(take e) => {
+                    let mut paths: List[String] = list.new()
+                    for f in files {
+                        list.push(mut paths, analysis.workspace.repair_file_path(f))
+                    }
+                    (analysis.workspace.PublishApplied(take paths), take e)
+                },
+                Error(take why) => (analysis.workspace.PublishRefused(take why), "null"),
+            },
+            Error(take why) => (analysis.workspace.PublishRefused(take why), "null"),
+        }
+    }
+    Ok("{\"report\":\(analysis.workspace.merge_json(run, publish)),\"edit\":\(edit)}")
+}
