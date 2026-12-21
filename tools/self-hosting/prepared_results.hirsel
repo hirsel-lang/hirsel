@@ -248,6 +248,182 @@ fn test_argv(
     Ok(take argv)
 }
 
+fn sim_controls(opts: driver.TestOptions, seed: Option[u64]) -> Result[List[String], ExecError] {
+    let Some(plan) = view opts.controls.sim else {
+        return Ok([])
+    }
+    Ok(test_controls.sim_env(plan, seed) ?=> |_| Denied)
+}
+
+fn refused_row(name: String, why: String) -> evaluator.test_report.TestResult {
+    let mut row = checked_case(name, [])
+    row.refusal = None
+    row.status = Exited(1u8)
+    row.cause = Some("refused")
+    row.detail = Some(clone(why))
+    take row
+}
+
+// A replay token names the build it was recorded for, and the runner does not
+// yet keep the test image's digest to compare against.
+fn replay_refusal(p: Prepared) -> Option[String] {
+    let Tests(_, _, opts) = view p.invocation else {
+        return None
+    }
+    let Some(sim) = view opts.controls.sim else {
+        return None
+    }
+    let Some(_) = view sim.replay else {
+        return None
+    }
+    if opts.controls.drift {
+        return None
+    }
+    Some(
+        "--sim-replay cannot check the token's build against this test image yet; pass --allow-build-drift to replay it unchecked",
+    )
+}
+
+fn launch_once(
+    p: Prepared,
+    names: List[String],
+    index: u64,
+    seed: Option[u64],
+    controls: List[String],
+    mut progress: Progress,
+    id: u64,
+) -> Result[evaluator.test_report.TestResult, ExecError] waits {
+    let argv = test_control_args(test_argv(p, names, index, seed)?, controls)?
+    let (take proc, take slot) = spawn_test(p, index, names[index], argv, mut progress, id)?
+    let mut child = take proc
+    let status = exec.wait(mut child, Never)?
+    finish_active(take slot, status, sample_time(), false, 0, mut progress, id)
+}
+
+// One sweep launch in a fresh private directory under the workspace, which
+// holds only the child's report and is removed after the child exits.
+fn sweep_run(
+    p: Prepared,
+    kind: test_controls.Sweep,
+    names: List[String],
+    index: u64,
+    seed: Option[u64],
+    ordinal: u64,
+    mut progress: Progress,
+    id: u64,
+) -> Result[
+    (evaluator.test_report.TestResult, Result[test_controls.Report, String]),
+    ExecError,
+] waits {
+    let mut name = string.with_capacity(13 + host.TEMP_NAME_SPARE_BYTES)
+    string.push(mut name, ".hirsel-test-")
+    let dir = std.dir.create_temp(p.workspace, mut name) ?=> |_| Other(5)
+    let controls = test_controls.sweep_env(kind, "\(name)/report", ordinal)
+    let launched = launch_once(p, names, index, seed, controls, mut progress, id)
+    let mut data: Bytes = list.new()
+    let report = match std.file.read(dir, mut data, "report") {
+        Ok(()) => test_controls.decode_report(kind, take data),
+        Error(_) => Error("the test child published no --fail-each report"),
+    }
+    std.dir.remove_all(p.workspace, name) ?=> |_| Other(5)
+    Ok((launched?, report))
+}
+
+fn swept(
+    take row: evaluator.test_report.TestResult,
+    why: String,
+) -> evaluator.test_report.TestResult {
+    let mut out = take row
+    if evaluator.test_report.succeeded(out) {
+        out.status = Exited(1u8)
+    }
+    out.cause = Some("fail_each")
+    out.detail = Some(clone(why))
+    take out
+}
+
+// Record the baseline at ordinal 0, then refuse each recorded event once and
+// stop at the lowest failing ordinal.
+fn sweep_test(
+    p: Prepared,
+    kind: test_controls.Sweep,
+    names: List[String],
+    index: u64,
+    seed: Option[u64],
+    mut progress: Progress,
+    id: u64,
+) -> Result[evaluator.test_report.TestResult, ExecError] waits {
+    let (take row, take recorded) = sweep_run(p, kind, names, index, seed, 0, mut progress, id)?
+    if !evaluator.test_report.succeeded(row) {
+        return Ok(take row)
+    }
+    let baseline = match take recorded {
+        Ok(take report) => take report,
+        Error(take why) => return Ok(swept(take row, why)),
+    }
+    let count = match test_controls.sweep_ordinals(baseline) {
+        Ok(n) => n,
+        Error(take why) => return Ok(swept(take row, why)),
+    }
+    let mut quiet = Progress(stopped: false, pid: 0, next: 1, failed: false)
+    for ordinal in 1u64 .. count + 1 {
+        let (
+            take run,
+            take report,
+        ) = sweep_run(p, kind, names, index, seed, ordinal, mut quiet, id)?
+        let passed = evaluator.test_report.succeeded(run)
+        let verdict = match take report {
+            Ok(
+                take refused,
+            ) => test_controls.step_text(
+                kind,
+                ordinal,
+                test_controls.sweep_step(baseline, ordinal, refused),
+                passed,
+            ),
+            Error(
+                take why,
+            ) => Some("--fail-each \(test_controls.sweep_name(kind)) #\(ordinal): \(why)"),
+        }
+        if let Some(take why) = take verdict {
+            return Ok(swept(take run, why))
+        }
+    }
+    Ok(take row)
+}
+
+// Sweeps launch one child at a time and bypass the pass cache.
+fn sweep_suite(
+    p: Prepared,
+    opts: driver.TestOptions,
+    kind: test_controls.Sweep,
+    mut progress: Progress,
+    seed: Option[u64],
+    names: List[String],
+    watching: bool,
+    cancel: scoped fn() -> bool waits,
+) -> Result[Option[List[evaluator.test_report.TestResult]], ExecError] waits {
+    let mut rows: List[evaluator.test_report.TestResult] = list.new()
+    if list.is_empty(names) {
+        return Ok(Some(take rows))
+    }
+    let first = schedule(mut progress, names, seed)?
+    for index in 0u64 .. list.len(names) {
+        if watching && cancel() {
+            return Ok(None)
+        }
+        if progress.stopped {
+            event(mut progress, first + index, "not_run")?
+            list.push(mut rows, evaluator.test_report.not_run(names[index], seed))
+            continue
+        }
+        let mut row = sweep_test(p, kind, names, index, seed, mut progress, first + index)?
+        observed(mut row, opts, mut progress)
+        list.push(mut rows, take row)
+    }
+    Ok(Some(take rows))
+}
+
 pub type Progress {
     stopped: bool,
     pid: u64,
@@ -388,7 +564,10 @@ fn dispatch_suite(
                     continue
                 }
             }
-            let argv = test_argv(p, names, idx, seed)?
+            let argv = test_control_args(
+                test_argv(p, names, idx, seed)?,
+                sim_controls(opts, seed)?,
+            )?
             let (
                 take proc,
                 take item,
@@ -522,6 +701,9 @@ pub fn run_tests(
     let Tests(names, _, _) = view p.invocation else {
         return Ok(Program(execute(p, p.argv)?))
     }
+    if let Some(take why) = replay_refusal(p) {
+        return Ok(Suite(replay_rows(p, why)))
+    }
     let never = scoped fn() -> bool waits {
         false
     }
@@ -542,10 +724,23 @@ pub fn run_tests_watching(
     let Tests(names, _, _) = view p.invocation else {
         return Ok(Some(Program(execute(p, p.argv)?)))
     }
+    if let Some(take why) = replay_refusal(p) {
+        return Ok(Some(Suite(replay_rows(p, why))))
+    }
     match run_suite_inner(p, names, mut progress, jobs, timeout_secs, true, cancel)? {
         Some(take rows) => Ok(Some(Suite(take rows))),
         None => Ok(None),
     }
+}
+
+fn replay_rows(p: Prepared, why: String) -> List[evaluator.test_report.TestResult] {
+    let mut rows: List[evaluator.test_report.TestResult] = list.new()
+    if let Tests(names, _, _) = view p.invocation {
+        for name in names {
+            list.push(mut rows, refused_row(name, why))
+        }
+    }
+    take rows
 }
 
 pub fn run(take p: Prepared, stdio: Stdio) -> Result[Outcome, ExecError] waits {
@@ -821,23 +1016,31 @@ fn run_suite_inner(
         if watching && cancel() {
             return Ok(None)
         }
-        let Some(
-            mut results,
-        ) = dispatch_suite(
-            p,
-            opts,
-            mut progress,
-            seed,
-            names,
-            jobs,
-            timeout_secs,
-            watching,
-            cancel,
-        )? else {
+        let dispatched = if let Some(kind) = view opts.controls.sweep {
+            sweep_suite(p, opts, kind, mut progress, seed, names, watching, cancel)?
+        } else {
+            dispatch_suite(
+                p,
+                opts,
+                mut progress,
+                seed,
+                names,
+                jobs,
+                timeout_secs,
+                watching,
+                cancel,
+            )?
+        }
+        let Some(mut results) = take dispatched else {
             return Ok(None)
         }
+        let sweeping = if let Some(_) = view opts.controls.sweep {
+            true
+        } else {
+            false
+        }
         if let Some(store) = view p.store {
-            if seed == None {
+            if seed == None && !sweeping {
                 remember_results(store, results, timeout_secs)?
             }
         }
