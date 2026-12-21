@@ -155,26 +155,31 @@ pub fn load_decls() -> List[model.wire.MetricDecl] {
     ]
 }
 
-/// What a scheduled-generator row adds: each measured offer's end as a share of the offers
-/// (unsent at a saturated generator queue, failed, answered after the window) and each
-/// interval's p99 taken per reply (time to send, then service), and the drain past the window.
-/// Older generators report neither service nor drain.
+/// Why requests were lost, as shares of the measured offers: never sent by the client, sent
+/// but never answered, and answered too late.
+pub fn loss_decls() -> List[model.wire.MetricDecl] {
+    [table.share("queue_drop_rate"), table.share("failure_rate"), table.share("late_reply_rate")]
+}
+
+/// What only a scheduled-generator row adds: each interval's p99 taken per reply (time to
+/// send, then service), and the drain past the window. Older generators report neither
+/// service nor drain.
 pub fn offer_decls() -> List[model.wire.MetricDecl] {
     let mut drain = runners.decl.optional(runners.decl.wall_ns("drain_ns"))
     drain.zero = true
     [
-        table.share("queue_drop_rate"),
-        table.share("failure_rate"),
-        table.share("late_reply_rate"),
         runners.decl.wall_ns("send_p99_ns"),
         runners.decl.optional(runners.decl.wall_ns("service_p99_ns")),
         take drain,
     ]
 }
 
-/// The metrics a load row reports: every row's, and a scheduled row's offer accounting.
+/// The metrics a load row reports: every row's, and a scheduled row's intervals.
 pub fn row_decls(l: LoadRow) -> List[model.wire.MetricDecl] {
     let mut out = load_decls()
+    for d in loss_decls() {
+        list.push(mut out, clone(d))
+    }
     match l.client {
         Scheduled(_) => {
             for d in offer_decls() {
@@ -263,12 +268,15 @@ pub fn rows() -> List[model.catalog.Row] {
 }
 
 /// The latency evidence a client reports. Netload and the Place client list every
-/// post-warmup latency and count late sends; the scheduled generator keeps a histogram and
-/// reports its p99 and its p99 send lag.
+/// post-warmup latency, count late sends and split the dropped requests into those never sent,
+/// those answered past their deadline and the rest, never answered; the scheduled generator
+/// keeps a histogram and reports its p99 and its p99 send lag.
 pub type Tail: key = Exact(ExactTail) | Summary(SummaryTail)
 
 pub type ExactTail: key {
     late_sends: u64,
+    unsent: u64,
+    late_replied: u64,
     latencies_ns: List[u64]
 }
 
@@ -454,7 +462,12 @@ fn exact_outcome(doc: std.json.Json) -> Result[Outcome, String] {
         mismatched: count(doc, "mismatched")?,
         dropped: count(doc, "dropped")?,
         delivered_bytes: count(doc, "delivered_bytes")?,
-        tail: Exact(ExactTail(late_sends: count(doc, "late_sends")?, latencies_ns: latencies)),
+        tail: Exact(ExactTail(
+            late_sends: count(doc, "late_sends")?,
+            unsent: count(doc, "unsent")?,
+            late_replied: count(doc, "late_replied")?,
+            latencies_ns: latencies,
+        )),
         offer: None,
     ))
 }
@@ -556,18 +569,19 @@ pub fn reconcile(o: Offer) -> Result[(), String] {
     Ok(())
 }
 
+fn loss_metrics(n: u64, unsent: u64, failed: u64, late: u64) -> List[model.wire.Metric] {
+    [
+        runners.decl.dec("queue_drop_rate", runners.decl.fraction(unsent, n, 6u64)),
+        runners.decl.dec("failure_rate", runners.decl.fraction(failed, n, 6u64)),
+        runners.decl.dec("late_reply_rate", runners.decl.fraction(late, n, 6u64)),
+    ]
+}
+
 /// The offer metrics of a reconciled account: each end's share of the scheduled offers, the
 /// p99 time to send and of service, and the drain.
 fn offer_metrics(o: Offer) -> List[model.wire.Metric] {
-    let n = o.scheduled
-    let mut out: List[
-        model.wire.Metric,
-    ] = [
-        runners.decl.dec("queue_drop_rate", runners.decl.fraction(o.unsent, n, 6u64)),
-        runners.decl.dec("failure_rate", runners.decl.fraction(o.failed, n, 6u64)),
-        runners.decl.dec("late_reply_rate", runners.decl.fraction(o.after_window, n, 6u64)),
-        runners.decl.whole("send_p99_ns", o.send_p99_ns),
-    ]
+    let mut out = loss_metrics(o.scheduled, o.unsent, o.failed, o.after_window)
+    list.push(mut out, runners.decl.whole("send_p99_ns", o.send_p99_ns))
     if let Some(s) = o.service_p99_ns {
         list.push(mut out, runners.decl.whole("service_p99_ns", s))
     }
@@ -689,6 +703,11 @@ pub fn verify_load(row: String, run: LoadRun) -> Result[List[model.wire.Metric],
             if e.late_sends * 1000u64 > o.sent * MAX_LATE_PERMILLE {
                 return Error("the client issued \(e.late_sends) of \(o.sent) requests late")
             }
+            if e.unsent + e.late_replied > o.dropped {
+                return Error(
+                    "\(e.unsent) unsent and \(e.late_replied) answered late exceed \(o.dropped) dropped",
+                )
+            }
             if list.len(e.latencies_ns) != o.matched {
                 return Error("\(list.len(e.latencies_ns)) latencies for \(o.matched) replies")
             }
@@ -754,10 +773,17 @@ pub fn verify_load(row: String, run: LoadRun) -> Result[List[model.wire.Metric],
             runners.decl.fraction(t.client_calls, t.total_replied, 3u64),
         ),
     ]
-    if let Some(offer) = o.offer {
-        for m in offer_metrics(offer) {
-            list.push(mut out, clone(m))
-        }
+    let split = match o.tail {
+        Exact(
+            e,
+        ) => loss_metrics(o.sent, e.unsent, o.dropped - e.unsent - e.late_replied, e.late_replied),
+        Summary(_) => match o.offer {
+            Some(offer) => offer_metrics(offer),
+            None => list.new(),
+        },
+    }
+    for m in split {
+        list.push(mut out, clone(m))
     }
     model.wire.check_metrics(row_decls(l), out) ?=> |e| runners.decl.schema_text(e)
     Ok(out)
