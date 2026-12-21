@@ -372,19 +372,24 @@ static void cross_unit_dir(Word ctx) {
     Word server_task = spawn(ctx, dir.written, stat_server);
     Word value = 0;
     assert(!stat_client(ctx, &value, &dir.value));
-    Word task = helper(ctx, dir.value, stat_client);
-    Join j = hirsel_core_join(ctx, task, &value, 1);
-    assert(!j.kind && !j.status && value == 1);
-    assert(!stat_client(ctx, &value, &dir.value));
+    // Completing a unit makes its joiner runnable, even if the server is
+    // already checking for quiescence on the joiner's dispatcher.
+    const Word rounds = 128;
+    for (Word i = 0; i < rounds; ++i) {
+        Word client = helper(ctx, dir.value, stat_client);
+        Join joined = hirsel_core_join(ctx, client, &value, 1);
+        assert(!joined.kind && !joined.status && value == 1);
+        assert(!stat_client(ctx, &value, &dir.value));
+    }
 
     // An open but blocked connection in a live unit is an internal wait.
     // The server must see quiescence before we drop the last client.
     Word cross[5] = {8};
     Channel c = hirsel_core_conn_new(ctx, 1, 0, cross, 8, 0);
     assert(c.sender && c.receiver && !c.status);
-    task = helper(ctx, c.receiver, blocked_client);
-    j = hirsel_core_join(ctx, server_task, &value, 1);
-    assert(!j.kind && !j.status && value == 3);
+    Word task = helper(ctx, c.receiver, blocked_client);
+    Join j = hirsel_core_join(ctx, server_task, &value, 1);
+    assert(!j.kind && !j.status && value == 1 + 2 * rounds);
     Buffer path = {"x", 1, 0};
     StatOutcome closed = hirsel_core_host_stat(ctx, 46, dir.value, &path, 0, 0);
     assert(!closed.outcome.status && closed.outcome.error == 4);
