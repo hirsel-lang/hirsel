@@ -162,6 +162,7 @@ pub fn prepare(
     take request: Request,
     take fixtures: List[HeldFixture],
     mut progress: Progress,
+    timeout: Option[u64],
 ) -> Result[Prepared, PrepareError] waits {
     let mut argv: List[Bytes] = [argument(request.member) ?=> prepare_exec]
     match view request.invocation {
@@ -189,7 +190,25 @@ pub fn prepare(
     let mut reusable = false
     if let Tests(_, _, opts) = view request.invocation {
         reusable = opts.runs == evaluator.remote_test_client_plan.Once && opts.try_sends == None
-        store = test_store(launcher, opts, opts.write && !opts.link_only)?
+        if let Some(mut found) = test_store(launcher, opts, opts.write && !opts.link_only)? {
+            found
+                .image = evaluator
+                .remote_test_client_plan
+                .digest([
+                ("launch", launch_identity(launcher, opts, None)),
+                ("capture", hex_lower(standalone.sha256_bytes(request.capture))),
+                ("member", clone(request.member)),
+            ])
+            store = Some(take found)
+        }
+    }
+    let known = if let Some(found) = view store {
+        reusable && answered(found, request, timeout)
+    } else {
+        false
+    }
+    if known {
+        return answer_cached(launcher, take request, take fixtures, take store)
     }
     let (
         streams,
@@ -207,16 +226,6 @@ pub fn prepare(
             && list.is_empty(fixtures)
             && list.is_empty(rights)
             && !list.is_empty(emitted)
-        if let Tests(_, _, opts) = view request.invocation {
-            cache
-                .image = evaluator
-                .remote_test_client_plan
-                .digest([
-                ("launch", launch_identity(launcher, opts, None)),
-                ("capture", hex_lower(capture)),
-                ("member", clone(request.member)),
-            ])
-        }
         store = Some(take cache)
     }
     let mut images: List[HostFile] = list.new()
@@ -255,6 +264,43 @@ pub fn prepare(
         rights: take rights,
         image: take digest,
         twin,
+    ) {
+        Ok(take held) => Ok(take held),
+        Error(_) => Error(Failed(Other(12))),
+    }
+}
+
+// Every selected test already passed for this image: no emit, link, seal or start.
+fn answer_cached(
+    launcher: Launcher,
+    take request: Request,
+    take fixtures: List[HeldFixture],
+    take store: Option[TestStore],
+) -> Result[Prepared, PrepareError] waits {
+    let mut store = take store
+    if let Some(mut found) = replace(mut store, None) {
+        found.eligible = true
+        store = Some(take found)
+    }
+    let capture = standalone.sha256_bytes(request.capture)
+    let argv: List[Bytes] = [argument(request.member) ?=> prepare_exec]
+    let Request(invocation: take invocation, ..) = take request
+    match Prepared(
+        compiler: clone(launcher.compiler),
+        capture: take capture,
+        streams: 0,
+        invocation: take invocation,
+        workspace: launcher.workspace,
+        argv: take argv,
+        images: [],
+        cases: None,
+        store: take store,
+        device: 0,
+        inode: 0,
+        fixtures: take fixtures,
+        rights: [],
+        image: [],
+        twin: (0u64, 0u64),
     ) {
         Ok(take held) => Ok(take held),
         Error(_) => Error(Failed(Other(12))),
@@ -1394,101 +1440,6 @@ pub fn run_prof(
     )
 }
 
-pub fn prefix(home: Dir) -> Result[String, String] waits {
-    let mut out: Bytes = list.with_capacity(4096)
-    if release_file(mut out, home, b"", 0, b"", 0) != 1 {
-        return Error("unsafe manager permissions")
-    }
-    Ok(string.from_utf8(take out) ?=> |_| "invalid manager path")
-}
-
-pub fn probe(stage: Dir, scratch: Dir, image: Bytes, report: bool) -> Result[String, String] waits {
-    let mut out: Bytes = list.with_capacity(65537)
-    if release_probe(mut out, stage, scratch, image, report) != 1 {
-        return Error("cannot probe candidate")
-    }
-    Ok(string.from_utf8(take out) ?=> |_| "invalid candidate output")
-}
-
-pub fn publish_archive(d: Dir, name: String, data: Bytes) -> Result[(), String] waits {
-    let mut out: Bytes = []
-    match release_file(mut out, d, string.as_bytes(name), 5, data, 0) {
-        1 => Ok(()),
-        2 => Error("archive already exists"),
-        _ => Error("cannot publish archive"),
-    }
-}
-
-pub fn access_file(
-    root: Dir,
-    path: String,
-    op: dist.archive.FileOp,
-    data: Bytes,
-    installed: bool,
-) -> Result[dist.archive.FileInfo, String] waits {
-    let dir = match std.path.parent(path) {
-        Some(p) => host.open_dir(root, p) ?=> |_| "cannot open parent of \(path)",
-        None => root,
-    }
-    let leaf = string.as_bytes(std.path.name(path))
-    let mut out: Bytes = list.with_capacity(4096)
-    match op {
-        WriteProgram | WriteAlias => {
-            let code = if let WriteProgram = op {
-                4u64
-            } else {
-                3u64
-            }
-            if release_file(mut out, dir, leaf, code, data, 0) != 1 {
-                return Error("cannot publish \(path)")
-            }
-            Ok(Written)
-        },
-        FileMode(inode) => {
-            let result = release_file(mut out, dir, leaf, 2, data, inode)
-            if result == 0 {
-                return Error("changed release member")
-            }
-            let mode = result - 1
-            let executable = mode & 73 != 0
-            if installed && executable && mode != 320 {
-                return Error("changed executable permissions")
-            }
-            Ok(Mode(executable))
-        },
-        LinkTarget => {
-            if release_file(mut out, dir, leaf, 1, data, 0) != 1 {
-                return Error("cannot read link \(path)")
-            }
-            Ok(Alias(string.from_utf8(take out) ?=> |_| "invalid release link"))
-        },
-    }
-}
-
-pub fn stage_current(home: Dir, target: String) -> Result[(), String] waits {
-    let mut out: Bytes = []
-    if release_file(mut out, home, b"current", 6, string.as_bytes(target), 0) != 1 {
-        return Error("occupied manager path or cannot prepare current")
-    }
-    Ok(())
-}
-
-pub fn finish_current(home: Dir, publish: bool) -> Result[(), String] waits {
-    let mut out: Bytes = []
-    let op = if publish {
-        7u64
-    } else {
-        8u64
-    }
-    if release_file(mut out, home, b"current", op, b"", 0) != 1 {
-        if publish {
-            return Error("cannot publish current")
-        }
-        return Error("cannot discard pending current")
-    }
-    Ok(())
-}
-
 fn executor_args(launcher: Launcher, profile: String) -> Result[List[String], PrepareError] waits {
     if standalone.sha256_bytes(string.as_bytes(profile)) != remote_pin(2)? {
         return Error(Refused)
@@ -1888,7 +1839,7 @@ fn write_record(
         data,
         cache_auth.MAX_PACK_BYTES,
     )?
-    self_host.publish_unsynced(dir, clone(name), sealed)
+    publish_unsynced(dir, clone(name), sealed)
 }
 
 fn sweep_objects(dir: Dir, live: Map[String, bool]) -> Result[(), String] waits {
@@ -1917,4 +1868,102 @@ fn same_revision(a: Revision, b: Revision) -> bool {
         (None, None) => a.root == b.root,
         _ => false,
     }
+}
+
+// Packs are content-addressed and authenticated on read, so a crash may lose
+// one but never exposes a torn pack: write a temporary file and rename it.
+pub fn publish_unsynced(dir: Dir, name: String, data: Bytes) -> Result[(), String] waits {
+    let mut tmp = string.with_capacity(13 + host.TEMP_NAME_SPARE_BYTES)
+    string.push(mut tmp, ".hirsel-tmp-0")
+    let mut f = std.file.create_temp(dir, mut tmp) ?=> |_| "cannot create a cache temporary"
+    let written = match host.write(mut f, data) {
+        Ok(_) => host.close(take f),
+        Error(e) => {
+            let _ = host.close(take f)
+            Error(e.error)
+        },
+    }
+    if let Ok(()) = written {
+        if let Ok(()) = host.rename(dir, clone(tmp), clone(name)) {
+            return Ok(())
+        }
+    }
+    let _ = host.remove(dir, tmp)
+    Error("cannot publish cache pack \(name)")
+}
+
+// Passes are keyed by the portable image identity alone, never by where the package lives,
+// so identical sources in any directory share them; failure history stays per location.
+fn pass_scope() -> Bytes {
+    standalone.sha256_bytes(string.as_bytes("hirsel.test.pass.v2"))
+}
+
+fn pass_key(store: TestStore, name: String, timeout: Option[u64]) -> Bytes {
+    let timeout = option.unwrap_or(timeout, 0u64)
+    standalone.sha256_bytes(string.as_bytes("\(store.image)/\(timeout)/\(name)"))
+}
+
+// Whether every selected test has a recorded pass for this image, so the run can be
+// answered before anything is emitted. A pass is recorded only for an eligible image.
+fn answered(store: TestStore, request: Request, timeout: Option[u64]) -> bool waits {
+    let Tests(names, fx_names, opts) = view request.invocation else {
+        return false
+    }
+    if store.rerun
+        || request.include_cases
+        || list.is_empty(names)
+        || !list.is_empty(fx_names)
+        || opts.runs != evaluator.remote_test_client_plan.Once
+        || opts.try_sends != None
+        || opts.link_only
+        || opts.run_coverage
+        || option.is_some(opts.controls.sweep)
+        || option.is_some(opts.controls.reactor)
+        || option.is_some(opts.controls.sim) {
+        return false
+    }
+    for name in names {
+        if !self_host.cache_peek(store.cache, pass_scope(), pass_key(store, name, timeout)) {
+            return false
+        }
+    }
+    true
+}
+
+fn cached_pass(
+    store: TestStore,
+    name: String,
+    laws: bool,
+    timeout: Option[u64],
+) -> Result[Option[evaluator.test_report.TestResult], ExecError] waits {
+    if !store.eligible || store.rerun {
+        return Ok(None)
+    }
+    let prior = self_host.cache_lookup(store.cache, pass_scope(), pass_key(store, name, timeout))
+        ?=> |_| Other(5)
+    let Some((body, _)) = prior else {
+        return Ok(None)
+    }
+    Ok(evaluator.test_report.restore_pass(name, body, laws) ?=> |_| Other(5))
+}
+
+fn remember_passes(
+    store: TestStore,
+    results: List[evaluator.test_report.TestResult],
+    timeout: Option[u64],
+) -> Result[(), ExecError] waits {
+    if !store.write {
+        return Ok(())
+    }
+    for row in results {
+        if row.cause == Some("not_run") {
+            continue
+        }
+        if store.eligible && !row.cached {
+            let body = evaluator.test_report.encode_pass(row) ?=> |_| Other(5)
+            let key = pass_key(store, row.name, timeout)
+            let _ = self_host.cache_store(store.cache, pass_scope(), key, body) ?=> |_| Other(5)
+        }
+    }
+    Ok(())
 }
