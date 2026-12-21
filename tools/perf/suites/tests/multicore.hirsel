@@ -141,6 +141,7 @@ fn arm(task_ns: u64, wall_ns: u64, allowed: String) -> multicore.Arm {
         image: "0000000000000000000000000000000000000000000000000000000000000001",
         time: "2048\n",
         gomaxprocs: None,
+        outcomes: None,
     )
 }
 
@@ -166,14 +167,7 @@ fn at(row: String) -> multicore.Cell {
 fn evidence_from_other_hardware_or_beyond_its_mask_is_refused() -> Result[(), String] {
     let info = sixteen()
     let c = at(multicore.row_of("quick", "independent256", 0u64, 8u64))
-    let o = multicore.verify(
-        c,
-        pin(info),
-        info,
-        "hirsel",
-        arm(4000000u64, 1000000u64, "0-7\n"),
-        None,
-    )?
+    let o = multicore.verify(c, pin(info), info, "hirsel", arm(4000000u64, 1000000u64, "0-7\n"))?
     // 4 ms of CPU, 1 ms of wall, a 0.5 ms kernel interval: at most 0.5 ms of CPU falls outside
     // it, so at least 3.5 ms is inside: 7 CPUs busy, though the whole process shows only 4.
     if o.window_milli != 7000u64 {
@@ -182,13 +176,13 @@ fn evidence_from_other_hardware_or_beyond_its_mask_is_refused() -> Result[(), St
     // The same host's hardware re-pinned: another CPU model behind the same id.
     let other = pin(cpuinfo([(0u64, 0u64)], "Other CPU"))
     refused(
-        multicore.verify(c, other, info, "hirsel", arm(4000000u64, 1000000u64, "0-7\n"), None),
+        multicore.verify(c, other, info, "hirsel", arm(4000000u64, 1000000u64, "0-7\n")),
         "stale hardware",
         "a stale hardware pin",
     )?
     // Nine CPUs of time per wall second on an eight-CPU mask: the mask did not hold.
     refused(
-        multicore.verify(c, pin(info), info, "hirsel", arm(9000000u64, 1000000u64, "0-7\n"), None),
+        multicore.verify(c, pin(info), info, "hirsel", arm(9000000u64, 1000000u64, "0-7\n")),
         "did not hold",
         "CPU time beyond the mask",
     )
@@ -359,7 +353,8 @@ fn latency_percentiles_are_nearest_rank_and_p999_needs_ten_thousand_successes() 
         let info = sixteen()
         let mut x = arm(8000000u64, 1000000u64, "0-7\n")
         x.stdout = "\(n) 0\n"
-        let o = multicore.verify(c, pin(info), info, "hirsel", x, Some(text))?
+        x.outcomes = Some(clone(text))
+        let o = multicore.verify(c, pin(info), info, "hirsel", x)?
         let mut has = false
         for m in o.metrics {
             has = has || m.name == "p999_ns"
@@ -369,4 +364,91 @@ fn latency_percentiles_are_nearest_rank_and_p999_needs_ten_thousand_successes() 
         }
     }
     Ok(())
+}
+
+fn max_ns(os: List[multicore.Observed], engine: String) -> Option[u64] {
+    for o in os {
+        if o.engine == engine {
+            for m in o.metrics {
+                if m.name == "max_ns" {
+                    if let Int(v) = m.value {
+                        return Some(v)
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// A service arm serving four requests under the trace `o`.
+fn served(o: String) -> multicore.Arm {
+    let mut x = arm(8000000u64, 1000000u64, "0-7\n")
+    x.stdout = string.from("4 0\n")
+    x.outcomes = Some(clone(o))
+    x
+}
+
+fn service_run(c: multicore.Cell, info: String, h: String, g: String) -> multicore.Run {
+    let mut go = served(g)
+    go.gomaxprocs = Some(string.from("8\n"))
+    multicore.Run(row: clone(c.row), cpuinfo: clone(info), hirsel: served(h), go: Some(go))
+}
+
+/// Each arm of a service cell is checked against its own generator's outcomes: the Go arm's
+/// load is not the Hirsel arm's, so a fault in either trace refuses that arm by name, and each
+/// arm's service metrics come from its own trace.
+@test
+fn each_service_arm_is_checked_against_its_own_outcomes() -> Result[(), String] {
+    let info = sixteen()
+    let mut c = option
+        .unwrap(multicore.cell(multicore.row_of("service", "sockets64", 640u64, 8u64)))
+    // Two senders of two requests each.
+    c.case.count = 2u64
+    c.case.lanes = 2u64
+    let head = "deadline-ns 100\nsender 1 2\nsender 2 2\n"
+    let quick = trace(
+        head,
+        [
+            (1u64, 1u64, "on_time", "50"),
+            (2u64, 2u64, "on_time", "60"),
+            (3u64, 1u64, "on_time", "70"),
+            (4u64, 2u64, "on_time", "80"),
+        ],
+    )
+    let slow = trace(
+        head,
+        [
+            (1u64, 1u64, "on_time", "50"),
+            (2u64, 2u64, "late", "150"),
+            (3u64, 1u64, "on_time", "70"),
+            (4u64, 2u64, "late", "180"),
+        ],
+    )
+    // Request 4 never accounted: three outcomes for four offered.
+    let short = trace(
+        head,
+        [
+            (1u64, 1u64, "on_time", "50"),
+            (2u64, 2u64, "on_time", "60"),
+            (3u64, 1u64, "on_time", "70"),
+        ],
+    )
+    let os = multicore.verify_run(c, pin(info), service_run(c, info, quick, slow))?
+    if (max_ns(os, "hirsel"), max_ns(os, "go")) != (Some(80u64), Some(180u64)) {
+        return Error(string.from("an arm's latencies did not come from its own outcomes"))
+    }
+    refused(
+        multicore.verify_run(c, pin(info), service_run(c, info, quick, short)),
+        "go: outcomes",
+        "a short Go trace",
+    )?
+    match multicore.verify_run(c, pin(info), service_run(c, info, short, quick)) {
+        Ok(_) => Error(string.from("a short Hirsel trace was accepted")),
+        Error(e) => if string.contains(e, "go:") || !string.contains(e, "outcomes for 4 offered") {
+            Error("a short Hirsel trace was refused as \(e)")
+        } else {
+            Ok(())
+        },
+    }
 }

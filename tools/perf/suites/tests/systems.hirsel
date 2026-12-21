@@ -64,3 +64,226 @@ fn place_rows_require_the_live_client_at_both_loads() -> Result[(), String] {
     assert(list.len(ids) == 4)
     Ok(())
 }
+
+/// One pair-runner CSV line: mode, op, suite, arm, bytes, iters, sample, then wall and client
+/// CPU nanoseconds, client instructions per unit, server CPU nanoseconds and instructions,
+/// client and server cycles, dispatch and the two allocation fields, as the runner prints them.
+fn pair_line(
+    head: (String, String, String, String, u64, u64, u64),
+    wall: u64,
+    cpu: u64,
+    ins: String,
+    server: (u64, String, String),
+    cycles: String,
+    tail: (String, String, String),
+) -> String {
+    let (mode, op, suite, arm, size, iters, sample) = head
+    let tls = op == "handshake" || op == "get" || op == "put"
+    let protocol = if tls {
+        "TLS1.3"
+    } else {
+        "na"
+    }
+    let handshakes = if tls {
+        1u64
+    } else {
+        0u64
+    }
+    let (server_cpu, server_ins, server_cycles) = server
+    let (dispatch, ca, sa) = tail
+    "\(mode),\(op),\(suite),\(arm),\(size),\(iters),\(sample),\(protocol),\(wall),\(cpu),\(ins),\(handshakes),\(server_cpu),\(server_ins),\(cycles),\(server_cycles),\(dispatch),\(ca),\(sa)\n"
+}
+
+fn zstd_line(
+    mode: String,
+    arm: String,
+    iters: u64,
+    sample: u64,
+    wall: u64,
+    cpu: u64,
+    ins: String,
+    cycles: String,
+    alloc: String,
+) -> String {
+    pair_line(
+        (clone(mode), "zstd", "none", clone(arm), 65536u64, iters, sample),
+        wall,
+        cpu,
+        clone(ins),
+        (0u64, "0.000000", "0.000000"),
+        clone(cycles),
+        (
+            "native-default",
+            clone(alloc),
+            if mode == "alloc" {
+                // The runner meters no server for a primitive: its count stays 0.
+                string.from("0")
+            } else {
+                string.from("na")
+            },
+        ),
+    )
+}
+
+fn has(ms: List[model.wire.Metric], m: model.wire.Metric) -> Result[(), String] {
+    if !list.contains(ms, m) {
+        return Error("\(m.name) is not the hand-derived value")
+    }
+    Ok(())
+}
+
+fn refused_pair(
+    r: Result[List[model.wire.Metric], String],
+    needle: String,
+    what: String,
+) -> Result[(), String] {
+    match r {
+        Ok(_) => Error("\(what) was accepted"),
+        Error(e) => if !string.contains(e, needle) {
+            Error("\(what) was refused for the wrong reason: \(e)")
+        } else {
+            Ok(())
+        },
+    }
+}
+
+/// Each arm's metrics are the median over its own samples: throughput is payload x iterations
+/// over the client wall, CPU per operation divides by the iterations, and allocations come only
+/// from the counting pass. Expected values are hand-derived from the lines below.
+@test
+fn a_pair_receipt_gives_each_arm_the_median_of_its_own_samples() -> Result[(), String] {
+    let mut time = "\(pair.HEADER)\n"
+    for (
+        arm,
+        sample,
+        wall,
+        cpu,
+        ins,
+    ) in [
+        ("direct", 1u64, 20000000u64, 19840000u64, "9.400000"),
+        ("libzstd", 1u64, 1700000u64, 1600000u64, "0.700000"),
+        ("libzstd", 2u64, 1600000u64, 1590000u64, "0.710000"),
+        ("direct", 2u64, 21000000u64, 20160000u64, "9.600000"),
+        ("direct", 3u64, 19000000u64, 20000000u64, "9.500000"),
+        ("libzstd", 3u64, 1650000u64, 1610000u64, "0.690000"),
+    ] {
+        string.push(
+            mut time,
+            zstd_line("time", arm, 32u64, sample, wall, cpu, ins, "4.000000", "na"),
+        )
+    }
+    let alloc = "\(pair.HEADER)\n\(zstd_line("alloc", "direct", 1u64, 1u64, 700000u64, 650000u64, "9.000000", "4.000000", "3"))\(zstd_line("alloc", "libzstd", 1u64, 1u64, 60000u64, 50000u64, "0.700000", "0.300000", "5"))"
+    let ms = pair.verify("systems/zstd/decode", time, alloc)?
+    // 65536 x 32 bytes over the 20 ms median wall; over 1.65 ms for the peer.
+    has(ms, runners.decl.dec("direct_bytes_per_s", "104857600.000"))?
+    has(ms, runners.decl.dec("libzstd_bytes_per_s", "1271001212.121"))?
+    // Median client CPU 20 ms over 32 decodes; 1.60 ms over 32.
+    has(ms, runners.decl.whole("direct_client_cpu_ns_per_op", 625000u64))?
+    has(ms, runners.decl.whole("libzstd_client_cpu_ns_per_op", 50000u64))?
+    has(ms, runners.decl.dec("direct_client_instructions_per_byte", "9.500000"))?
+    has(ms, runners.decl.dec("libzstd_client_instructions_per_byte", "0.700000"))?
+    has(ms, runners.decl.whole("direct_client_allocations", 3u64))?
+    has(ms, runners.decl.whole("libzstd_client_allocations", 5u64))?
+    // A handshake row's unit is the handshake: one handshake in a 50 ms wall is 20 per second.
+    let hs = fn(mode: String, arm: String, alloc: String) -> String {
+        pair_line(
+            (clone(mode), "handshake", "TLS_AES_128_GCM_SHA256", clone(arm), 0u64, 1u64, 1u64),
+            50000000u64,
+            49000000u64,
+            "1000.000000",
+            (500000u64, "900.000000", "800.000000"),
+            "700.000000",
+            ("openssl-software", clone(alloc), clone(alloc)),
+        )
+    }
+    let tls = pair.verify(
+        "systems/tls/software/aes128-gcm/handshake", "\(pair.HEADER)\n\(hs("time", "direct", "na"))\(hs("time", "openssl", "na"))", "\(pair.HEADER)\n\(hs("alloc", "direct", "6"))\(hs("alloc", "openssl", "52"))",
+    )?
+    has(tls, runners.decl.dec("openssl_handshakes_per_s", "20.000"))?
+    has(tls, runners.decl.whole("direct_server_cpu_ns_per_op", 500000u64))?
+    has(tls, runners.decl.whole("openssl_server_allocations", 52u64))
+}
+
+/// A receipt is recorded only under the row it measured: another cipher, payload, dispatch
+/// class, mode or arm, or a partial sample set, refuses the whole receipt.
+@test
+fn a_pair_receipt_of_another_case_or_a_partial_set_is_refused() -> Result[(), String] {
+    let row = "systems/tls/software/aes128-gcm/seal/1200"
+    let seal = fn(suite: String, size: u64, arm: String, sample: u64, dispatch: String) -> String {
+        pair_line(
+            ("time", "seal", clone(suite), clone(arm), size, 128u64, sample),
+            3000000u64,
+            2900000u64,
+            "20.000000",
+            (0u64, "0.000000", "0.000000"),
+            "10.000000",
+            (clone(dispatch), "na", "na"),
+        )
+    }
+    let alloc = fn(arm: String) -> String {
+        pair_line(
+            ("alloc", "seal", "TLS_AES_128_GCM_SHA256", clone(arm), 1200u64, 1u64, 1u64),
+            30000u64,
+            29000u64,
+            "20.000000",
+            (0u64, "0.000000", "0.000000"),
+            "10.000000",
+            ("openssl-software", "1", "0"),
+        )
+    }
+    let a = "\(pair.HEADER)\n\(alloc("direct"))\(alloc("openssl"))"
+    let ok = "TLS_AES_128_GCM_SHA256"
+    let both = fn(suite: String, size: u64, dispatch: String) -> String {
+        "\(pair.HEADER)\n\(seal(suite, size, "direct", 1u64, dispatch))\(seal(suite, size, "openssl", 1u64, dispatch))"
+    }
+    let _ = pair.verify(row, both(ok, 1200u64, "openssl-software"), a)?
+    refused_pair(
+        pair.verify(row, both("TLS_AES_256_GCM_SHA384", 1200u64, "openssl-software"), a),
+        "not seal TLS_AES_128_GCM_SHA256",
+        "an AES-256 run under the AES-128 row",
+    )?
+    refused_pair(
+        pair.verify(row, both(ok, 16384u64, "openssl-software"), a),
+        "not 1200",
+        "a 16 KiB run under the 1200-byte row",
+    )?
+    refused_pair(
+        pair.verify(row, both(ok, 1200u64, "native-default"), a),
+        "dispatch native-default",
+        "a native-dispatch run under a software row",
+    )?
+    refused_pair(
+        pair.verify(
+            row,
+            both(ok, 1200u64, "openssl-software"),
+            both(ok, 1200u64, "openssl-software"),
+        ),
+        "a time line in the alloc receipt",
+        "a timing receipt as the allocation pass",
+    )?
+    refused_pair(
+        pair.verify(
+            row, "\(pair.HEADER)\n\(seal(ok, 1200u64, "direct", 1u64, "openssl-software"))\(seal(ok, 1200u64, "ring", 1u64, "openssl-software"))",
+            a,
+        ),
+        "neither direct nor openssl",
+        "a ring arm under an OpenSSL row",
+    )?
+    refused_pair(
+        pair.verify(
+            row, "\(pair.HEADER)\n\(seal(ok, 1200u64, "direct", 1u64, "openssl-software"))\(seal(ok, 1200u64, "direct", 2u64, "openssl-software"))\(seal(ok, 1200u64, "openssl", 1u64, "openssl-software"))\(seal(ok, 1200u64, "openssl", 2u64, "openssl-software"))",
+            a,
+        ),
+        "partial",
+        "an even, partial sample set",
+    )?
+    refused_pair(
+        pair.verify(
+            "systems/tls/software/aes128-gcm/seal",
+            both(ok, 1200u64, "openssl-software"),
+            a,
+        ),
+        "not a live pair row",
+        "a seal row without a payload",
+    )
+}
