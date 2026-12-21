@@ -1,0 +1,209 @@
+pub const ROUTE: String = "suites/runtime"
+
+pub const TRANSFERS: u64 = 4096
+
+pub const ROUNDS: u64 = 256
+
+pub const LAUNCHES: u64 = 101
+
+pub fn rows() -> List[model.catalog.Row] {
+    let mut specs: List[table.Spec] = list.new()
+    for id in [
+        "runtime/handoff/single",
+        "runtime/handoff/contended",
+        "runtime/wake/same",
+        "runtime/wake/cross",
+        "runtime/timer/idle",
+        "runtime/timer/loaded",
+        "runtime/alloc/region",
+        "runtime/alloc/refill",
+        "runtime/alloc/local",
+        "runtime/alloc/foreign",
+        "runtime/startup/lazy",
+        "runtime/startup/width",
+        "runtime/startup/pages",
+    ] {
+        let metrics: List[
+            model.wire.MetricDecl,
+        ] = [
+            runners.decl.wall_ns("p50_ns"),
+            runners.decl.wall_ns("p99_ns"),
+            runners.decl.wall_ns("wall_ns"),
+            runners.decl.wall_ns("cpu_ns"),
+            runners.decl.tally("minor_faults"),
+            runners.decl.tally("major_faults"),
+            runners.decl.instructions(),
+            runners.decl.cycles(),
+        ]
+        list.push(mut specs, table.spec(id, "i9", ["pmu", "reserved-cores"], 300u64, take metrics))
+    }
+    let mut out = table.rows(ROUTE, Nightly, "runtime", specs)
+    for i in 0u64 .. list.len(out) {
+        out[i].disposition = ReceiptOnly
+    }
+    out
+}
+
+pub type Run: key {
+    report: String,
+    counts: String,
+    pin: String
+}
+
+pub fn launches(row: String) -> u64 {
+    if string.starts_with(row, "runtime/startup/") || string.starts_with(row, "runtime/wake/") {
+        LAUNCHES
+    } else {
+        1u64
+    }
+}
+
+fn number(s: String) -> Result[u64, String] {
+    let n: Result[u64, ParseError] = int.parse(s)
+    Ok(n ?=> |_| "expected a count, got \(s)")
+}
+
+fn fields(s: String, sep: String) -> List[String] {
+    let mut parts: List[String] = list.new()
+    let mut at = 0u64
+    while let Some((part, next)) = string.next_split(s, at, sep) {
+        list.push(mut parts, string.from(part))
+        at = next
+    }
+    parts
+}
+
+fn affinity(s: String, label: String) -> Result[u64, String] {
+    let Some((_, cpus)) = string.split_once(s, label) else {
+        return Error("missing \(label)")
+    }
+    let Some(ids) = host.machine.parse_cpulist("\(cpus)\n") else {
+        return Error("bad affinity list")
+    }
+    if list.len(ids) != 1 {
+        return Error("worker not pinned")
+    }
+    Ok(ids[0])
+}
+
+fn tails(row: String, run: Run, duration: u64) -> Result[(u64, u64), String] {
+    if string.starts_with(row, "runtime/startup/") {
+        let pages = if row == "runtime/startup/pages" {
+            256u64
+        } else {
+            1u64
+        }
+        if run.report != "WORK pages \(pages) sum \(pages * 7u64)\n" {
+            return Error("wrong first-work checksum")
+        }
+        return Ok((duration, duration))
+    }
+    let lines = fields(string.trim(run.report), "\n")
+    if list.len(lines) < 2 {
+        return Error("missing completion")
+    }
+    let done = fields(lines[0], " ")
+    if list.len(done) != 3 || done[0] != "DONE" {
+        return Error("missing DONE")
+    }
+    let elapsed = number(done[2])?
+    if elapsed == 0 || elapsed > duration {
+        return Error("completion outside process interval")
+    }
+    if string.starts_with(row, "runtime/wake/") {
+        let pins = fields(string.trim(run.pin), "\n")
+        if list.len(pins) != 2
+            || list.len(lines) != 2
+            || done[1] != "1"
+            || lines[1] != "WORK \(row) 358438400" {
+            return Error("missing worker placement or join result")
+        }
+        let before = affinity(pins[0], "current affinity list: ")?
+        let after = affinity(pins[1], "new affinity list: ")?
+        if (row == "runtime/wake/same") != (before == after) {
+            return Error("wrong worker placement")
+        }
+        return Ok((elapsed, elapsed))
+    }
+    let n = if string.starts_with(row, "runtime/handoff/") {
+        TRANSFERS
+    } else {
+        ROUNDS
+    }
+    if list.len(lines) != 3 || done[1] != "\(n)" || lines[1] != "WORK \(row) \(n)" {
+        return Error("wrong workload or completion count")
+    }
+    let lat = fields(lines[2], " ")
+    if list.len(lat) != 4 || lat[0] != "LAT" {
+        return Error("missing LAT")
+    }
+    let a = number(lat[1])?
+    let b = number(lat[2])?
+    let z = number(lat[3])?
+    if a == 0 || a > b || b > z || z > elapsed {
+        return Error("invalid completion tails")
+    }
+    Ok((a, z))
+}
+
+fn rank(take values: List[u64], p: u64) -> u64 {
+    let mut xs = take values
+    list.sort_ordered(mut xs)
+    runners.frames.rank(xs, p)
+}
+
+fn declared(row: String) -> Option[model.catalog.Row] {
+    for r in rows() {
+        if r.id == row {
+            return Some(clone(r))
+        }
+    }
+    None
+}
+
+pub fn verify(row: String, runs: List[Run]) -> Result[List[model.wire.Metric], String] {
+    let Some(r) = declared(row) else {
+        return Error("unknown runtime row")
+    }
+    if list.len(runs) != launches(row) {
+        return Error("incomplete runtime sample")
+    }
+    let events: List[
+        String,
+    ] = [
+        "duration_time",
+        "user_time",
+        "system_time",
+        "minor-faults",
+        "major-faults",
+        "instructions:u",
+        "cycles:u",
+    ]
+    let mut columns: List[List[u64]] = [[], [], [], [], [], [], [], []]
+    for run in runs {
+        let cs = host.counters.parse_counts(run.counts, events)
+            ?=> |e| host.counters.count_error_text(e)
+        let (a, z) = tails(row, run, cs[0].value)?
+        let Some(cpu) = int.checked_add(cs[1].value, cs[2].value) else {
+            return Error("CPU time overflow")
+        }
+        let values: List[
+            u64,
+        ] = [a, z, cs[0].value, cpu, cs[3].value, cs[4].value, cs[5].value, cs[6].value]
+        for i in 0u64 .. list.len(values) {
+            list.push(mut columns[i], values[i])
+        }
+    }
+    let mut ms: List[model.wire.Metric] = list.new()
+    for i in 0u64 .. list.len(r.metrics) {
+        let d = r.metrics[i]
+        let q = if d.name == "p99_ns" {
+            99u64
+        } else {
+            50u64
+        }
+        list.push(mut ms, runners.decl.whole(d.name, rank(clone(columns[i]), q)))
+    }
+    model.wire.check_metrics(r.metrics, ms) ?=> |_| "invalid runtime metrics"
+    Ok(take ms)
+}
