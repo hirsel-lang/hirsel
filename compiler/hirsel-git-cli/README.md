@@ -2,7 +2,7 @@
 
 Build from the checkout with `hirsel build compiler/hirsel-git-cli --release --output target/hirsel-git`. Run the resulting executable inside a repository or pass a relative directory with `-C`. The process receives its current directory, arguments and standard streams. It has no network or program execution grant.
 
-## Compatibility matrix v18
+## Compatibility matrix v19
 
 The comparison versions are Git 2.43.0 and 2.53.0. Both SHA-1 and SHA-256 are supported. Raw paths in tree objects are preserved byte for byte with `-z`.
 
@@ -22,11 +22,15 @@ The comparison versions are Git 2.43.0 and 2.53.0. Both SHA-1 and SHA-256 are su
 | `write-tree` | Optional `--missing-ok`, `--prefix=DIR` | Writes trees from the staged index without changing the index or refs. Requires resolved entries. Skips intent-to-add entries. |
 | `for-each-ref` | Full ref names, directory prefixes, final `/*`, `--stdin`, the same reachability filters as `tag`, and `--format=` | Default output gives object ID, type and full ref. Annotated tags keep their own ID and type when their commit matches. |
 | `branch` | `--show-current`, local listings with `-l` or `--list`, literal names and the same reachability filters as `tag` | Marks the current branch with `*` and branches checked out in other worktrees with `+`. With detached HEAD, `--show-current` prints nothing and listings require literal names. |
+| `branch` writes | `NAME [START]` with optional leading `-f` or `--force`, `-d NAME`, `--delete NAME` or `-D NAME` | One direct loose branch in a bare repository. Defaults to HEAD. Peels annotated tags to commits. Safe deletion requires a merge into HEAD. |
 | `symbolic-ref` | `[-q]` or `--quiet`, optional `--short`, `--recurse` or `--no-recurse`, then `HEAD` or a full ref | Read only. Resolves at most 16 names. Quiet mode exits 1 for a direct or absent reference. |
 | `commit-graph` | `verify`, `write --reachable` or `write --stdin-commits`, optional trailing `--no-progress` | Verifies the graph against commit objects. Writes a single file with topological levels and octopus edges. Refuses writes over split chains or in shallow repositories. |
 | `merge-base` | `--is-ancestor A B` | Returns 0 for an ancestor, 1 for a negative result and 128 on error. |
 | `tag` | No arguments, `-l` or `--list`, literal names, and one of `--merged`, `--no-merged`, `--contains`, `--no-contains` with an optional revision | Lists UTF-8 names in byte order. Filters default to HEAD and follow all parents. Tags pointing to trees or blobs are excluded from reachability queries. |
+| `tag` writes | `NAME [OBJECT]` with optional leading `-f` or `--force`, `-d NAME` or `--delete NAME` | One direct loose lightweight tag in a bare repository. Defaults to HEAD and preserves the selected object ID. |
 | `ls-tree` | `-r`, `-t`, `-d`, `-z`, `--name-only` or `--name-status`, one tree or commit and optional literal paths | A directory name selects its entry. A trailing slash selects its children. The traversal permits 128 nested directories and 128 MiB of expanded tree paths. |
+
+Branch and tag writes use the same local configuration, hook, worktree and reflog restrictions as `update-ref`. They compare the previous value under lock before replacing or deleting it. A short name shared by a tag and branch raises a warning. A new branch requires an unambiguous starting ref.
 
 The `--format=` option on `for-each-ref`, `branch --list` and `tag --list` accepts literal text, `%%`, `%(refname)`, `%(objectname)`, `%(objecttype)`, `%(ahead-behind:REV)` and, for tags and `for-each-ref`, `%(is-base:REV)`. Counts use all parents. Base selection prefers an exact tip, then the closest first-parent intersection and finally the first ref in name order. As in Git 2.53, distinct base fields share a list of successful matches. A missing match shifts later matches left, and repeated fields reuse the same slot.
 

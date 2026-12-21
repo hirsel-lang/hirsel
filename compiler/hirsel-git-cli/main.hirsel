@@ -731,6 +731,135 @@ fn formatted_refs(
     Ok(string.into_bytes(take out))
 }
 
+fn named_ref_error(mut diagnostics: Diagnostics, message: String) -> Result[Bytes, String] {
+    diagnostics.quiet = true
+    diagnostics.detail = Some(clone(message))
+    Error(clone(message))
+}
+
+fn ref_start(
+    mut repo: git.repository.Repository,
+    source: String,
+    branch: bool,
+    implicit: bool,
+    mut diagnostics: Diagnostics,
+) -> Result[git.object.Id, String] waits {
+    let Ok((take id, ambiguous)) = git.repository.ref_source(mut repo, source) else {
+        if !branch {
+            return Error("Failed to resolve '\(source)' as a valid ref.")
+        }
+        if implicit {
+            if let Some(target) = git.repository.symbolic_target(mut repo, "HEAD", true)? {
+                if let Some(branch) = string.strip_prefix(target, "refs/heads/") {
+                    return Error("not a valid object name: '\(branch)'")
+                }
+            }
+        }
+        return Error("not a valid object name: '\(source)'")
+    }
+    if let Some(base) = ambiguous {
+        diagnostics.warning = Some("refname '\(base)' is ambiguous.")
+        if branch && base == source {
+            return Error("ambiguous object name: '\(source)'")
+        }
+    }
+    if !branch {
+        return Ok(take id)
+    }
+    match git.repository.resolve_detailed(mut repo, "\(git.object.hex(id))^0") {
+        Ok(take commit) => Ok(take commit),
+        Error(why) => {
+            if let NotCommit(hex, kind) = why {
+                diagnostics
+                    .detail = Some("object \(hex) is a \(git.object.name(kind)), not a commit")
+            }
+            Error("not a valid branch point: '\(source)'")
+        },
+    }
+}
+
+fn edit_named_ref(
+    mut repo: git.repository.Repository,
+    words: List[String],
+    mut diagnostics: Diagnostics,
+) -> Result[Bytes, String] waits {
+    let branch = words[0] == "branch"
+    let force = words[1] == "-f" || words[1] == "--force" || words[1] == "-D"
+    let delete = words[1] == "-d" || words[1] == "--delete" || words[1] == "-D"
+    let at = if delete || force {
+        2u64
+    } else {
+        1u64
+    }
+    let n = list.len(words)
+    if n <= at || n > at + 2 || (delete && n != at + 1) || string.starts_with(words[at], "-") {
+        return Error("expected one reference name")
+    }
+    let name = view words[at]
+    let path = if branch {
+        "refs/heads/\(name)"
+    } else {
+        "refs/tags/\(name)"
+    }
+    if !git.repository.valid_ref(path) || name == "HEAD" && !delete {
+        if branch {
+            return Error(
+                "'\(name)' is not a valid branch name\nhint: See 'git help check-ref-format'\nhint: Disable this message with \"git config set advice.refSyntax false\"",
+            )
+        }
+        return Error("'\(name)' is not a valid tag name.")
+    }
+    let current = git.repository.direct(repo, path)?
+    let mut reply = string.new()
+    if delete {
+        let Some(old) = view current else {
+            if branch {
+                return named_ref_error(mut diagnostics, "branch '\(name)' not found")
+            }
+            return named_ref_error(mut diagnostics, "tag '\(name)' not found.")
+        }
+        if branch && !force && !git.repository.is_ancestor(mut repo, git.object.hex(old), "HEAD")? {
+            return named_ref_error(
+                mut diagnostics, "the branch '\(name)' is not fully merged\nhint: If you are sure you want to delete it, run 'git branch -D \(name)'\nhint: Disable this message with \"git config set advice.forceDeleteBranch false\"",
+            )
+        }
+        let short = git.repository.abbreviate(mut repo, old)?
+        reply = if branch {
+            "Deleted branch \(name) (was \(short)).\n"
+        } else {
+            "Deleted tag '\(name)' (was \(short))\n"
+        }
+        git.repository.update_ref(mut repo, path, At(clone(old)), None)?
+        return Ok(string.into_bytes(take reply))
+    }
+    if !force && current != None {
+        if branch {
+            return Error("a branch named '\(name)' already exists")
+        }
+        return Error("tag '\(name)' already exists")
+    }
+    let source = if at + 1 < n {
+        clone(words[at + 1])
+    } else {
+        "HEAD"
+    }
+    if string.starts_with(source, "-") {
+        return Error("expected a revision")
+    }
+    let target = ref_start(mut repo, source, branch, at + 1 == n, mut diagnostics)?
+    let expected: git.repository.RefExpectation = if let Some(old) = view current {
+        if !branch && old != target {
+            let short = git.repository.abbreviate(mut repo, old)?
+            reply = "Updated tag '\(name)' (was \(short))\n"
+        }
+        At(clone(old))
+    } else {
+        Absent
+    }
+    git.repository.update_ref(mut repo, path, expected, Some(take target))?
+    Ok(string.into_bytes(take reply))
+}
+
 fn list_refs(
     mut repo: git.repository.Repository,
     words: List[String],
@@ -890,7 +1019,12 @@ fn rev_list(
     Ok(string.into_bytes(take out))
 }
 
+fn new_diagnostics() -> Diagnostics {
+    Diagnostics(warning: None, progress: "", quiet: false, detail: None)
+}
+
 type Diagnostics {
+    warning: Option[String],
     progress: String,
     quiet: bool,
     detail: Option[String],
@@ -1239,6 +1373,7 @@ fn command(
             while let Some((line, next)) = string.next_line(lines, at) {
                 let Some(take id) = git.object.parse(git.repository.format(repo), line) else {
                     diagnostics = Diagnostics(
+                        warning: None,
                         progress: "",
                         quiet: true,
                         detail: Some("unexpected non-hex object ID: \(line)"),
@@ -1249,7 +1384,12 @@ fn command(
                 at = next
             }
             if let Error(why) = git.repository.write_commit_graph(mut repo, tips) {
-                diagnostics = Diagnostics(progress: "", quiet: true, detail: Some(clone(why)))
+                diagnostics = Diagnostics(
+                    warning: None,
+                    progress: "",
+                    quiet: true,
+                    detail: Some(clone(why)),
+                )
                 return Error(clone(why))
             }
         } else {
@@ -1262,6 +1402,15 @@ fn command(
     }
     if words[0] == "branch" && n == 2 && words[1] == "--show-current" {
         return current_branch(mut repo)
+    }
+    if n > 1
+        && (words[0] == "tag" || words[0] == "branch")
+        && (
+            !string.starts_with(words[1], "-")
+                || list.contains(["-f", "--force", "-d", "--delete"], words[1])
+                || words[0] == "branch" && words[1] == "-D"
+        ) {
+        return edit_named_ref(mut repo, words, mut diagnostics)
     }
     if words[0] == "tag" || words[0] == "branch" || words[0] == "for-each-ref" {
         return list_refs(mut repo, words, input, mut diagnostics)
@@ -1350,8 +1499,12 @@ pub fn main(argv: Args, input: Stdin, out: Stdout, err: Stderr, d: Dir) -> Resul
         || list.contains(words, "commit-graph") && list.contains(words, "--stdin-commits") {
         std.io.read_all(input, mut data) ?=> |_| Exit(status: 1)
     }
-    let mut diagnostics = Diagnostics(progress: "", quiet: false, detail: None)
-    match dispatch(d, words, data, mut diagnostics) {
+    let mut diagnostics = new_diagnostics()
+    let result = dispatch(d, words, data, mut diagnostics)
+    if let Some(warning) = diagnostics.warning {
+        let _ = stderr.write_line(err, "warning: \(warning)")
+    }
+    match take result {
         Ok(take raw) => {
             if let Some(detail) = diagnostics.detail {
                 let _ = stderr.write_line(err, "error: \(detail)")
