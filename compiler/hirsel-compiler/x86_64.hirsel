@@ -446,7 +446,7 @@ fn branch_short(
     to: u64,
     here: u64,
     starts: List[u64],
-    stubs: Map[(u64, u32), u64],
+    stubs: Map[(u64, u64), u64],
     prefix_max: List[u64],
     rem_max: u64,
 ) -> Option[Option[u8]] {
@@ -899,9 +899,12 @@ fn op(mut a: Asm, p: machine.Plan, at: At, o: machine.Op) -> Result[(), EncodeFa
             }
         }
         machine.Status(code: c) => {
-            if c <= 127 && at.op + 1 < list.len(p.blocks[at.block].ops) {
-                if let machine.Site(_) = p.blocks[at.block].ops[at.op + 1] {
-                    return Ok(())
+            if at.op + 1 < list.len(p.blocks[at.block].ops) {
+                match p.blocks[at.block].ops[at.op + 1] {
+                    machine.Site(_) if c <= 127 => return Ok(()),
+                    // The site stores the code with its word.
+                    machine.TaskSite(_) if c <= 255 => return Ok(()),
+                    _ => {}
                 }
             }
             if c > 2147483647 {
@@ -923,21 +926,37 @@ fn op(mut a: Asm, p: machine.Plan, at: At, o: machine.Op) -> Result[(), EncodeFa
             if word >> 56 != 0 {
                 return Error(Shape(block: at.block, op: at.op))
             }
-            frame_op(mut a, at, 0x8B, machine.RAX, p.status)?
+            let prev = if at.op > 0 {
+                Some(p.blocks[at.block].ops[at.op - 1])
+            } else {
+                None
+            }
+            if let Some(machine.Status(code: c)) = prev && c <= 255 {
+                op(mut a, p, at, machine.Imm(dst: machine.RAX, bits: (word << 8) | int.widen(c)))?
+                return frame_op(mut a, at, 0x89, machine.RAX, p.status)
+            }
+            // A status just stored from a register is compared there.
+            let r = match prev {
+                Some(
+                    machine.Move(dst: machine.Slot(off), src: machine.Reg(r)),
+                ) if off == p.status => r,
+                _ => {
+                    frame_op(mut a, at, 0x8B, machine.RAX, p.status)?
+                    machine.RAX
+                }
+            }
             start(mut a)
-            byte(mut a, 0x48)?
+            byte(mut a, rex(true, 0, r))?
             byte(mut a, 0x81)?
-            byte(mut a, 0xF8)?
+            byte(mut a, modrm(3, 7, r))?
             le32(mut a, 256)?
             start(mut a)
-            byte(mut a, 0x0F)?
-            byte(mut a, 0x83)?
+            byte(mut a, 0x73)?
+            byte(mut a, 0)?
             let skip = list.len(a.bytes)
-            le32(mut a, 0)?
             op(mut a, p, at, machine.Imm(dst: machine.RAX, bits: word << 8))?
             frame_op(mut a, at, 0x09, machine.RAX, p.status)?
-            let distance: u32 = ir.narrow(list.len(a.bytes) - skip - 4)
-            ir.set_word_le(mut a.bytes, skip, distance)
+            a.bytes[skip - 1] = ir.narrow(list.len(a.bytes) - skip)
         }
         machine.Site(id) => {
             let offset = site_offset(mut a, p, at, id)?
@@ -1310,8 +1329,9 @@ fn jump_back(mut a: Asm, target: u64) -> Result[(), EncodeFault] {
 }
 
 // Failure branches keep separate site metadata. Stubs can share bytes only
-// when the status operation, site record and cleanup destination all agree.
-fn failure_key(p: machine.Plan, block: machine.MBlock) -> Option[(u64, u32)] {
+// when the status operation, site record or task site word, and cleanup
+// destination all agree. A task site word is keyed above any site record.
+fn failure_key(p: machine.Plan, block: machine.MBlock) -> Option[(u64, u64)] {
     let machine.Fail(..) = block.kind else {
         return None
     }
@@ -1320,18 +1340,17 @@ fn failure_key(p: machine.Plan, block: machine.MBlock) -> Option[(u64, u32)] {
         let machine.Jump(to: to) = block.ops[1] else {
             return None
         }
-        (0u32, to)
+        (0u64, to)
     } else if n == 3 {
-        let machine.Site(id) = block.ops[1] else {
-            return None
-        }
-        if id == 0 {
-            return None
+        let site: u64 = match block.ops[1] {
+            machine.Site(id) if id != 0 => int.widen(id),
+            machine.TaskSite(word) if word >> 56 == 0 => word | (1u64 << 63),
+            _ => return None,
         }
         let machine.Jump(to: to) = block.ops[2] else {
             return None
         }
-        (id, to)
+        (site, to)
     } else {
         return None
     }
@@ -1460,7 +1479,7 @@ fn encode_entry(
     let mut starts: List[u64] = ir.empty_list()
     // Each block's live-in registers, computed once a copy run needs them.
     let mut ins: List[u64] = ir.empty_list()
-    let mut stubs: Map[(u64, u32), u64] = map.new()
+    let mut stubs: Map[(u64, u64), u64] = map.new()
     let mut tails: Map[u64, u64] = map.new()
     let mut prefix_max: List[u64] = list.with_capacity(list.len(p.blocks) + 1)
     let mut running_max = 0u64
@@ -1484,7 +1503,7 @@ fn encode_entry(
         // Sited failures with one status operation and destination share a
         // tail; each keeps only its own record load and a jump.
         let mut tail = false
-        if let Some((key, site)) = failure_key(p, blk) && site != 0 {
+        if let Some((key, site)) = failure_key(p, blk) && site != 0 && site <= 4294967295 {
             let code = key & 4294967295
             let mut shared = code <= 127
             if code == 2147483648 || code == 2147483649 {
@@ -1494,7 +1513,7 @@ fn encode_entry(
                 shared = ins[key >> 32] & reg_bit(machine.RAX) == 0
             }
             if shared {
-                let offset = site_offset(mut a, p, At(block: i, op: 1), site)?
+                let offset = site_offset(mut a, p, At(block: i, op: 1), ir.narrow(site))?
                 site_lea(mut a, offset)?
                 if let Some(t) = ir.map_get(tails, key) {
                     jump_back(mut a, t)?
@@ -1510,6 +1529,7 @@ fn encode_entry(
         let mut field: Option[(u8, u32)] = None
         let mut held: Option[u64] = None
         let mut zero: Option[u8] = None
+        let mut stored: Option[(u64, u8, u64)] = None
         let mut rem_max = prefix_max[i + 1] - prefix_max[i]
         let mut resume = 0u64
         let mut retry = 0u64
@@ -1517,6 +1537,15 @@ fn encode_entry(
             rem_max -= op_max_bytes(blk.ops[j])
             if j < resume {
                 continue
+            }
+            if frame == None && field == None && j < pops {
+                if let Some(end) = dead_load(blk.ops, j, pops) {
+                    held = None
+                    copied = None
+                    resume = end
+                    zero = None
+                    continue
+                }
             }
             if frame == None && field == None {
                 if native {
@@ -1618,6 +1647,17 @@ fn encode_entry(
                         byte(mut a, 0x41)?
                     }
                     byte(mut a, 0x58 + (r & 7))?
+                    continue
+                }
+                // A slot just stored is reloaded from the register that stored it.
+                machine.Move(
+                    dst: machine.Reg(d),
+                    src: machine.Slot(off),
+                ) if frame == None && field == None && forwards(stored, blk.ops, j, off) => {
+                    copied = None
+                    if let Some((_, r, _)) = stored && r != d {
+                        reg_op(mut a, 0x89, r, d)?
+                    }
                     continue
                 }
                 machine.Site(..) if tail => {
@@ -1756,6 +1796,13 @@ fn encode_entry(
                 _ => {
                     copied = None
                 }
+            }
+            stored = match blk.ops[j] {
+                machine.Move(
+                    dst: machine.Slot(off),
+                    src: machine.Reg(r),
+                ) if frame == None && field == None => Some((off, r, j)),
+                _ => None,
             }
             op(mut a, p, At(block: i, op: j), blk.ops[j])?
         }
