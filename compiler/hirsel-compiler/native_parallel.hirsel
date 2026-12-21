@@ -480,24 +480,22 @@ pkg fn balance(costs: List[u64], workers: u64) -> List[u64] {
     ir.fill(mut load, workers, 0u64)
     let mut owner: List[u64] = ir.empty_list()
     ir.fill(mut owner, n, workers)
-    for min_c in [8192u64, 4096, 2048, 1024, 512, 256, 128, 64, 32, 0] {
-        for q in 0u64 .. n {
-            if owner[q] < workers {
-                continue
-            }
-            let cost = costs[q]
-            if cost == 0 || cost < min_c {
-                continue
-            }
-            let mut best = 0u64
-            for w in 1u64 .. workers {
-                if load[w] < load[best] {
-                    best = w
-                }
-            }
-            owner[q] = best
-            load[best] += cost
+    let mut rank: List[(u64, u64)] = list.with_capacity(n)
+    for q in 0u64 .. n {
+        if costs[q] != 0 {
+            ir.push(mut rank, (int.U64_MAX - costs[q], q))
         }
+    }
+    list.sort_ordered(mut rank)
+    for (_, q) in rank {
+        let mut best = 0u64
+        for w in 1u64 .. workers {
+            if load[w] < load[best] {
+                best = w
+            }
+        }
+        owner[q] = best
+        load[best] += costs[q]
     }
     take owner
 }
@@ -1122,6 +1120,8 @@ type ColdMember {
 }
 
 type DeferredBody {
+    data: Bytes,
+    base: u64,
     insts: u64,
     additions: List[(u8, u32)],
     edges: List[u32],
@@ -1129,29 +1129,70 @@ type DeferredBody {
 
 type Discoveries = Map[u32, DeferredBody]
 
+fn restore_helpers(mut body: ir.Body, base: u64, remap: List[u32]) {
+    for k in 0u64 .. list.len(body.calls) {
+        match body.calls[k].callee {
+            ir.Direct(f) => {
+                body.calls[k].callee = ir.Direct(remap_wave_fn(f, base, remap))
+            }
+            ir.TaskEntry(f) => {
+                body.calls[k].callee = ir.TaskEntry(remap_wave_fn(f, base, remap))
+            }
+            _ => {}
+        }
+    }
+    for k in 0u64 .. list.len(body.addresses) {
+        if let ir.FunctionBase(f) = body.addresses[k].base {
+            body.addresses[k].base = ir.FunctionBase(remap_wave_fn(f, base, remap))
+        }
+    }
+}
+
 fn cold_body(
     m: source.syntax.Module,
     c: check.Checked,
     mut wp: lower.Program,
     id: u32,
     target: member.Target,
-    fingerprint: Fingerprint,
+    fingerprint: MemberKey,
     prefix: Option[Digest],
     mut marks: check.TypeMarks,
     mut buf: Bytes,
     discover: bool,
+    saved: Option[View[DeferredBody]],
+    remaps: List[List[u32]],
+    q: u64,
 ) {
     let i: u64 = int.widen(id)
     let n = list.len(c.signatures)
     let start = list.len(wp.helpers)
-    let lowered = if i < n {
-        lower.function(m, c, i, mut wp)
+    let mut retained: Option[Digest] = None
+    let body = if let Some(row) = saved && !list.is_empty(row.data) {
+        let ByEncoding(_, decode) = fingerprint else {
+            return
+        }
+        let remap = view remaps[q]
+        let Some(take decoded) = (code.callable(decode))(row.data) else {
+            return
+        }
+        let mut restored = take decoded
+        if list.is_empty(remap) {
+            retained = Some(check.digest_bytes(row.data))
+        } else {
+            restore_helpers(mut restored, row.base, remap)
+        }
+        take restored
     } else {
-        lower.native_helper(m, c, i - n, mut wp)
-    }
-    let Ok(take body) = take lowered else {
-        ir.truncate(mut wp.helpers, start)
-        return
+        let lowered = if i < n {
+            lower.function(m, c, i, mut wp)
+        } else {
+            lower.native_helper(m, c, i - n, mut wp)
+        }
+        let Ok(take value) = take lowered else {
+            ir.truncate(mut wp.helpers, start)
+            return
+        }
+        take value
     }
     let edges = body_edges(body)
     let weight = list.len(body.insts) + 1
@@ -1167,11 +1208,26 @@ fn cold_body(
         for f in edges {
             ir.put_word_le(mut buf, f)
         }
+        let encoded = match fingerprint {
+            ByEncoding(encode, _) => (code.callable(encode))(body, target_tag(target)),
+            ByDigest(_) => None,
+        }
+        if let Some(data) = view encoded {
+            ir.put_word_le(mut buf, list.len(data))
+            ir.extend(mut buf, data)
+        } else {
+            ir.put_word_le(mut buf, 0u64)
+        }
         ir.truncate(mut wp.helpers, start)
         return
     }
-    let Some(digest) = (code.callable(fingerprint))(body, target_tag(target)) else {
-        return
+    let digest = if let Some(value) = retained {
+        value
+    } else {
+        let Some(value) = member_digest(fingerprint, body, target_tag(target)) else {
+            return
+        }
+        value
     }
     let Ok(take item) = compile_target(body, id, target) else {
         return
@@ -1219,22 +1275,34 @@ fn take_cold(mut ready: ColdRows, id: u32) -> Option[ColdMember] {
     Some(take item)
 }
 
-fn cold_dispatch(
+fn run_cold(workers: u64, work: scoped fn(u64) -> Bytes) -> Option[List[Bytes]] {
+    if workers == 1 {
+        Some([work(0)])
+    } else {
+        par_map(workers, work)
+    }
+}
+
+fn cold_workers(
     m: source.syntax.Module,
     c: check.Checked,
     p: lower.Program,
     jobs: List[u32],
     target: member.Target,
     allow_hooks: bool,
-    fingerprint: Fingerprint,
+    fingerprint: MemberKey,
     prefix: Option[Digest],
-    mut discovered: Discoveries,
+    discovered: Discoveries,
     weights: List[u64],
-    mut ready: ColdRows,
-) -> bool {
+    remaps: List[List[u32]],
+) -> Option[List[Bytes]] {
     let count = list.len(jobs)
-    let workers = worker_count(count)
     let discover = list.is_empty(weights)
+    let workers = if discover {
+        worker_count(count)
+    } else {
+        par_width(count, None)
+    }
     let owner = if discover {
         let mut costs: List[u64] = list.with_capacity(count)
         for id in jobs {
@@ -1244,7 +1312,7 @@ fn cold_dispatch(
     } else {
         balance(weights, workers)
     }
-    let Some(take bufs) = par_map(
+    run_cold(
         workers,
         scoped fn(w: u64) -> Bytes {
             let mut wp = worker_lower_program(p)
@@ -1269,10 +1337,49 @@ fn cold_dispatch(
                     mut marks,
                     mut buf,
                     discover,
+                    if discover {
+                        None
+                    } else {
+                        map.get(discovered, id)
+                    },
+                    remaps,
+                    q,
                 )
             }
             take buf
         },
+    )
+}
+
+fn cold_dispatch(
+    m: source.syntax.Module,
+    c: check.Checked,
+    p: lower.Program,
+    jobs: List[u32],
+    target: member.Target,
+    allow_hooks: bool,
+    fingerprint: MemberKey,
+    prefix: Option[Digest],
+    mut discovered: Discoveries,
+    weights: List[u64],
+    remaps: List[List[u32]],
+    mut ready: ColdRows,
+) -> bool {
+    let discover = list.is_empty(weights)
+    let Some(
+        take bufs,
+    ) = cold_workers(
+        m,
+        c,
+        p,
+        jobs,
+        target,
+        allow_hooks,
+        fingerprint,
+        prefix,
+        discovered,
+        weights,
+        remaps,
     ) else {
         return false
     }
@@ -1297,14 +1404,22 @@ fn cold_dispatch(
                     ir.push(mut helpers, (kind, ty))
                 }
                 let edges = read_edges(buf, mut pos, mut ok)
-                if !ok {
+                let size = rd64(buf, mut pos, mut ok)
+                if !ok || size > list.len(buf) - pos {
                     return false
                 }
                 ir.map_insert(
                     mut discovered,
                     id,
-                    DeferredBody(insts: weight, additions: take helpers, edges: take edges),
+                    DeferredBody(
+                        data: ir.dup(ir.slice_list(buf, pos, pos + size)),
+                        base: list.len(c.signatures) + list.len(p.helpers),
+                        insts: weight,
+                        additions: take helpers,
+                        edges: take edges,
+                    ),
                 )
+                pos += size
                 continue
             }
             let key = if rd8(buf, mut pos, mut ok) == 1 {
@@ -1379,7 +1494,7 @@ fn cold_members(
     seen: List[bool],
     target: member.Target,
     allow_hooks: bool,
-    fingerprint: Fingerprint,
+    fingerprint: MemberKey,
     prefix: Option[Digest],
 ) -> ColdRows {
     let n = list.len(c.signatures)
@@ -1389,6 +1504,7 @@ fn cold_members(
     let mut discovered: Discoveries = map.new()
     let mut deferred: List[u32] = []
     let mut weights: List[u64] = []
+    let mut remaps: List[List[u32]] = []
     let mut next = 0u64
     while list.len(queue) - next >= PARALLEL_MIN_JOBS {
         let end = list.len(queue)
@@ -1403,6 +1519,7 @@ fn cold_members(
             fingerprint,
             prefix,
             mut discovered,
+            [],
             [],
             mut ready,
         ) {
@@ -1438,6 +1555,7 @@ fn cold_members(
                 }
                 ir.push(mut deferred, id)
                 ir.push(mut weights, row.insts)
+                ir.push(mut remaps, take remap)
             } else if allow_hooks {
                 let Some(take hook) = parallel_hook_name(m, c, int.widen(id)) else {
                     return empty_cold_rows()
@@ -1458,7 +1576,7 @@ fn cold_members(
             }
         }
     }
-    if worker_count(list.len(deferred)) <= 1 {
+    if list.is_empty(deferred) {
         return take ready
     }
     if !cold_dispatch(
@@ -1472,6 +1590,7 @@ fn cold_members(
         prefix,
         mut discovered,
         weights,
+        remaps,
         mut ready,
     ) {
         return empty_cold_rows()

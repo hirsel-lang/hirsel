@@ -117,7 +117,7 @@ pub type Inputs {
     lowered: u64,
     replayed: u64,
     namespace: Option[Digest],
-    prior: Option[(Fingerprint, Members)],
+    prior: Option[(MemberKey, Members)],
     slots: Map[u32, CheckpointSlot],
     reused: u64
 }
@@ -267,10 +267,35 @@ type CheckpointSlot = Fingerprinted(Digest) | Proven(SavedDiscovery)
 
 pub type Fingerprint = StaticFn[fn(ir.Body, u8) -> Option[Inline[u32, 8]]]
 
+pub type BodyEncoder = StaticFn[fn(ir.Body, u8) -> Option[Bytes]]
+
+pub type BodyDecoder = StaticFn[fn(Bytes) -> Option[ir.Body]]
+
+type MemberKey = ByDigest(Fingerprint) | ByEncoding(BodyEncoder, BodyDecoder)
+
 pub fn incremental(fingerprint: Fingerprint, take previous: Members) -> Session {
     let mut s = one_shot()
-    s.inputs.prior = Some((fingerprint, take previous))
+    s.inputs.prior = Some((ByDigest(fingerprint), take previous))
     take s
+}
+
+// When the fingerprint hashes a reversible encoding, workers can pass
+// that encoding to another wave instead of lowering the same body twice.
+pub fn encoded_incremental(
+    encode: BodyEncoder,
+    decode: BodyDecoder,
+    take previous: Members,
+) -> Session {
+    let mut s = one_shot()
+    s.inputs.prior = Some((ByEncoding(encode, decode), take previous))
+    take s
+}
+
+fn member_digest(key: MemberKey, body: ir.Body, target: u8) -> Option[Digest] {
+    match key {
+        ByDigest(f) => (code.callable(f))(body, target),
+        ByEncoding(encode, _) => Some(check.digest_bytes((code.callable(encode))(body, target)?)),
+    }
 }
 
 fn cached_member(mut batch: Batch, id: u32, body: ir.Body) -> Option[member.Member] {
@@ -278,7 +303,7 @@ fn cached_member(mut batch: Batch, id: u32, body: ir.Body) -> Option[member.Memb
         return None
     }
     let target = target_tag(batch.target)
-    let Some(digest) = (code.callable(fingerprint))(body, target) else {
+    let Some(digest) = member_digest(fingerprint, body, target) else {
         return None
     }
     ir.map_insert(mut batch.next.slots, id, Fingerprinted(digest))
@@ -354,32 +379,51 @@ pub fn checkpoint(s: Session) -> Members {
     take next
 }
 
-// The length also delimits a member on disk. A worker only reads the
-// checked link, and never needs the store's key or directory.
+// Build pages on complete 64-member boundaries. A size split may move
+// the last row to a fresh page but cannot disturb the next group.
 fn checkpoint_stream(
     members: List[member.Member],
     jobs: List[CheckpointJob],
     first: u64,
-    stride: u64,
+    end: u64,
+    width: u64,
+    limit: u64,
 ) -> Bytes {
     let mut buf: Bytes = []
-    let mut i = first
-    while i < list.len(jobs) {
-        let at = list.len(buf)
+    let mut page = 0u64
+    ir.put_word_le(mut buf, 0u64)
+    for i in first .. end {
+        let start = list.len(buf)
+        ir.put_word_le(mut buf, jobs[i].id)
+        append_digest(mut buf, jobs[i].fingerprint)
         ir.put_word_le(mut buf, 0u64)
         encode_member(mut buf, members[jobs[i].slot])
-        let size = list.len(buf) - at - 8
-        for k in 0u64 .. 8 {
-            buf[at + k] = int.truncate(size >> (8 * k))
+        let span = list.len(buf) - start
+        let size = span - CHECKPOINT_HEADER
+        ir.set_word_le(mut buf, start + CHECKPOINT_HEADER - 8, size)
+        if span > limit {
+            ir.truncate(mut buf, start)
+        } else if list.len(buf) - page - 8 > limit {
+            let row = ir.dup(ir.slice_list(buf, start, list.len(buf)))
+            ir.truncate(mut buf, start)
+            ir.set_word_le(mut buf, page, start - page - 8)
+            page = start
+            ir.put_word_le(mut buf, 0u64)
+            ir.extend(mut buf, row)
         }
-        i += stride
+        if (i + 1) % width == 0 || i + 1 == end || span > limit {
+            let length = list.len(buf) - page - 8
+            if length != 0 {
+                ir.set_word_le(mut buf, page, length)
+                page = list.len(buf)
+                ir.put_word_le(mut buf, 0u64)
+            }
+        }
     }
+    ir.truncate(mut buf, page)
     take buf
 }
 
-// Fixed groups keep unrelated pages stable when one body grows. Small
-// programs retain member-granular reuse. Worker count never selects the
-// page boundaries or the order within a page.
 pub fn checkpoint_pages(s: Session, limit: u64) -> List[Bytes] {
     let Some(link) = checked_link(s) else {
         return []
@@ -389,51 +433,44 @@ pub fn checkpoint_pages(s: Session, limit: u64) -> List[Bytes] {
     if n == 0 {
         return []
     }
-    let workers = worker_count(n)
-    let streams = match par_map(
-        workers,
-        scoped fn(w: u64) -> Bytes {
-            checkpoint_stream(link.members, jobs, w, workers)
-        },
-    ) {
-        Some(take results) => results,
-        None => [checkpoint_stream(link.members, jobs, 0, 1)],
-    }
-    let mut cursors: List[u64] = []
-    ir.fill(mut cursors, list.len(streams), 0u64)
-    let mut pages: List[Bytes] = []
-    let mut page: Bytes = []
     let width = if n < 64 {
         1u64
     } else {
         64u64
     }
-    for i in 0u64 .. n {
-        let w = i % list.len(streams)
-        let data = view streams[w]
-        let at = cursors[w]
-        if list.len(data) - at < 8 {
-            return []
-        }
-        let size: u64 = ir.word_le(data, at)
-        if size == 0 || size > list.len(data) - at - 8 {
-            return []
-        }
-        let end = at + 8 + size
-        cursors[w] = end
-        let span = CHECKPOINT_HEADER + size
-        if !list.is_empty(page) && (i % width == 0 || list.len(page) + span > limit) {
-            ir.push(mut pages, replace(mut page, []))
-        }
-        if span > limit {
-            continue
-        }
-        ir.put_word_le(mut page, jobs[i].id)
-        append_digest(mut page, jobs[i].fingerprint)
-        ir.put_bytes(mut page, ir.slice_list(data, at, end))
+    let groups = (n + width - 1) / width
+    let workers = par_width(groups, Some(worker_count(n)))
+    let streams = match par_map(
+        workers,
+        scoped fn(w: u64) -> Bytes {
+            let first = groups * w / workers * width
+            let last = groups * (w + 1) / workers * width
+            let end = if last < n {
+                last
+            } else {
+                n
+            }
+            checkpoint_stream(link.members, jobs, first, end, width, limit)
+        },
+    ) {
+        Some(take results) => results,
+        None => [checkpoint_stream(link.members, jobs, 0, n, width, limit)],
     }
-    if !list.is_empty(page) {
-        ir.push(mut pages, take page)
+    let mut pages: List[Bytes] = list.with_capacity(groups)
+    for data in view streams {
+        let mut at = 0u64
+        while at < list.len(data) {
+            if list.len(data) - at < 8 {
+                return []
+            }
+            let size: u64 = ir.word_le(data, at)
+            at += 8
+            if size == 0 || size > limit || size > list.len(data) - at {
+                return []
+            }
+            ir.push(mut pages, ir.dup(ir.slice_list(data, at, at + size)))
+            at += size
+        }
     }
     take pages
 }
