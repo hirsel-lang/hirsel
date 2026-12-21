@@ -1,0 +1,254 @@
+type Index {
+    path: String,
+    raw: Bytes,
+    count: u64,
+}
+
+fn be32(b: Bytes, offset: u64) -> u64 {
+    int.widen(list.word_be::[u32](b, offset))
+}
+
+fn indexes(d: Dir, width: u64) -> Result[List[Index], String] waits {
+    let mut out: List[Index] = []
+    let pack = match host.open_dir(d, "objects/pack") {
+        Ok(dir) => dir,
+        Error(NotFound) => return Ok(take out),
+        Error(_) => return Error("cannot open Git packs"),
+    }
+    let mut entries: List[std.dir.Entry] = []
+    std.dir.list(pack, mut entries, None) ?=> |_| "cannot list Git packs"
+    for file in entries {
+        let Some(stem) = string.strip_suffix(file.name, ".idx") else {
+            continue
+        }
+        if !string.starts_with(stem, "pack-") {
+            continue
+        }
+        let mut raw: Bytes = []
+        std.file.read_bounded(pack, mut raw, file.name, OBJECT_LIMIT)
+            ?=> |_| "cannot read Git pack index"
+        if list.len(raw) < 1032 || be32(raw, 0) != 0xff744f63 || be32(raw, 4) != 2 {
+            return Error("unsupported Git pack index")
+        }
+        let count = be32(raw, 1028)
+        if 1032 + count * (width + 8) + width * 2 > list.len(raw) {
+            return Error("truncated Git pack index")
+        }
+        list.push(mut out, Index(path: "objects/pack/\(stem).pack", raw: take raw, count))
+    }
+    Ok(take out)
+}
+
+fn index_name(idx: Index, width: u64, i: u64) -> String {
+    let at = 1032 + width * i
+    std.hex.encode_slice(idx.raw, at, at + width)
+}
+
+fn prefix_start(idx: Index, width: u64, name: String) -> u64 {
+    let mut lo = 0u64
+    let mut hi = idx.count
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if index_name(idx, width, mid) < name {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+fn pack_position(idx: Index, width: u64, i: u64) -> Result[u64, String] {
+    let offsets = 1032 + idx.count * (width + 4)
+    let offset = be32(idx.raw, offsets + i * 4)
+    if offset < 2147483648 {
+        return Ok(offset)
+    }
+    let at = offsets + idx.count * 4 + (offset - 2147483648) * 8
+    if at + 8 + width * 2 > list.len(idx.raw) {
+        return Error("invalid large Git pack offset")
+    }
+    Ok(list.word_be(idx.raw, at))
+}
+
+fn delta_size(data: Bytes, mut at: u64) -> Result[u64, String] {
+    let mut value = 0u64
+    let mut factor = 1u64
+    while at < list.len(data) && factor <= OBJECT_LIMIT {
+        let b: u64 = int.widen(data[at])
+        at += 1
+        value += (b % 128) * factor
+        if b < 128 && value <= OBJECT_LIMIT {
+            return Ok(value)
+        }
+        factor *= 128
+    }
+    Error("invalid Git delta size")
+}
+
+fn expand(base: Bytes, data: Bytes) -> Result[Bytes, String] {
+    let mut at = 0u64
+    if delta_size(data, mut at)? != list.len(base) {
+        return Error("wrong Git delta base")
+    }
+    let size = delta_size(data, mut at)?
+    let mut out: Bytes = list.with_capacity(size)
+    while at < list.len(data) {
+        let op = data[at]
+        at += 1
+        if op < 128 {
+            let count: u64 = int.widen(op)
+            if count == 0 || count > list.len(data) - at || count > size - list.len(out) {
+                return Error("invalid Git delta insertion")
+            }
+            list.append(mut out, list.slice(data, at, at + count))
+            at += count
+        } else {
+            let mut start = 0u64
+            let mut count = 0u64
+            let mut bit = 1u8
+            let mut factor = 1u64
+            for i in 0u64 .. 7 {
+                if i == 4 {
+                    factor = 1
+                }
+                if op & bit != 0 {
+                    if at == list.len(data) {
+                        return Error("truncated Git delta")
+                    }
+                    let n: u64 = int.widen(data[at])
+                    if i < 4 {
+                        start += factor * n
+                    } else {
+                        count += factor * n
+                    }
+                    at += 1
+                }
+                factor *= 256
+                bit *= 2
+            }
+            if count == 0 {
+                count = 65536
+            }
+            if start + count > list.len(base) || count > size - list.len(out) {
+                return Error("invalid Git delta copy")
+            }
+            list.append(mut out, list.slice(base, start, start + count))
+        }
+    }
+    if list.len(out) != size {
+        return Error("short Git delta")
+    }
+    Ok(take out)
+}
+
+type Base = Full(String) | Back(u64) | ById(String)
+
+fn pack_header(b: Bytes, pos: u64, width: u64) -> Result[(Base, u64, u64), String] {
+    if list.is_empty(b) {
+        return Error("empty Git pack record")
+    }
+    let kind = (b[0] / 16) % 8
+    let mut size: u64 = int.widen(b[0] % 16)
+    let mut at = 1u64
+    let mut factor = 16u64
+    while b[at - 1] >= 128 {
+        if at == list.len(b) || factor > OBJECT_LIMIT {
+            return Error("invalid Git record size")
+        }
+        size += int.widen::[u8, u64](b[at] % 128) * factor
+        at += 1
+        factor *= 128
+    }
+    if size > OBJECT_LIMIT {
+        return Error("Git record too large")
+    }
+    let base = match kind {
+        1 => Full("commit"),
+        2 => Full("tree"),
+        3 => Full("blob"),
+        4 => Full("tag"),
+        6 => {
+            let mut distance = 0u64
+            loop {
+                if at == list.len(b) || distance > pos / 128 {
+                    return Error("invalid Git back reference")
+                }
+                distance = distance * 128 + int.widen::[u8, u64](b[at] % 128)
+                at += 1
+                if b[at - 1] < 128 {
+                    break
+                }
+                distance += 1
+            }
+            if distance == 0 || distance > pos {
+                return Error("invalid Git back reference")
+            }
+            Back(pos - distance)
+        }
+        7 => {
+            if at + width > list.len(b) {
+                return Error("truncated Git base id")
+            }
+            at += width
+            ById(std.hex.encode_slice(b, at - width, at))
+        }
+        _ => return Error("unsupported Git record type"),
+    }
+    Ok((take base, size, at))
+}
+
+fn read_record(mut file: HostFile, pos: u64, width: u64) -> Result[(Base, Bytes), String] waits {
+    if pos < 12 || pos > 0x7fffffffffffffffu64 {
+        return Error("invalid Git pack offset")
+    }
+    let mut input: Bytes = list.with_capacity(65536)
+    let _ = host.read_at(mut file, pos, mut input) ?=> |_| "cannot read Git pack"
+    let (base, size, start) = pack_header(input, pos, width)?
+    let mut offset = pos
+    let mut from = start
+    let mut decoder = std.flate.decoder(Zlib)
+    let mut out: Bytes = list.with_capacity(size + 1)
+    loop {
+        let step = std.flate.decode_step(mut decoder, mut out, input, from, list.len(input))
+            ?=> |_| "invalid Git pack stream"
+        match step.stop {
+            Done => break,
+            NeedOutput => return Error("excess Git pack data"),
+            NeedInput => {
+                offset += from + step.consumed
+                from = 0
+                list.clear(mut input)
+                let n = host.read_at(mut file, offset, mut input) ?=> |_| "cannot read Git pack"
+                if n == 0 {
+                    return Error("truncated Git pack stream")
+                }
+            }
+        }
+    }
+    if list.len(out) != size {
+        return Error("wrong Git pack record size")
+    }
+    Ok((take base, take out))
+}
+
+fn packed_object(
+    repo: Repository,
+    idx: Index,
+    pos: u64,
+    depth: u64,
+) -> Result[Object, String] waits {
+    if depth > 128 {
+        return Error("Git delta chain too deep")
+    }
+    let mut file = host.open(repo.common, clone(idx.path), Read) ?=> |_| "cannot open Git pack"
+    let read = read_record(mut file, pos, repo.width)
+    let _ = host.close(take file)
+    let (base, take data) = take read?
+    let source = match base {
+        Full(kind) => return Ok(Object(kind: clone(kind), body: take data)),
+        Back(offset) => packed_object(repo, idx, offset, depth + 1)?,
+        ById(id) => object(repo, id, depth + 1)?,
+    }
+    Ok(Object(kind: clone(source.kind), body: expand(source.body, data)?))
+}

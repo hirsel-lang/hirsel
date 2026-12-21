@@ -1,0 +1,317 @@
+pub fn is_place(image: Bytes) -> bool {
+    let info = dev_launch_core.inspect_elf_sections(image)
+    info.valid_elf
+        && info.has_launch_section
+        && list.len(info.launch_data) >= 8
+        && list.word_le(info.launch_data, 0) != 0
+}
+
+pub type Refused = Held | Setup(String) | Failed(u8, Bytes, Option[Bytes]) | Unreported
+
+pub fn release_answer(
+    status: u8,
+    header: Bytes,
+    take stdout: Bytes,
+    take stderr: Bytes,
+) -> Result[Bytes, Refused] {
+    let n = list.len(header)
+    let report = if list.len(stdout) >= n && list.slice(stdout, 0, n) == header {
+        Some(clone(list.slice(stdout, n, list.len(stdout))))
+    } else {
+        None
+    }
+    if status != 0 {
+        return Error(Failed(status, take stderr, take report))
+    }
+    if let Some(take body) = take report {
+        return Ok(take body)
+    }
+    Error(Unreported)
+}
+
+type Against {
+    revision: String,
+    path: String,
+    build: parse.Request,
+    json: bool,
+}
+
+fn options(commands: List[table.Command], request: parse.Request) -> Result[Against, String] {
+    let path = option.unwrap_or(clone(request.positional), ".")
+    let Some(parts) = new_common.components(path) else {
+        return Error("invalid package directory")
+    }
+    let mut revision = string.new()
+    let mut args: List[String] = ["build", "--release"]
+    for given in request.options {
+        let flag = view commands[request.command].options[given.option].names[0]
+        if flag == "--against" {
+            revision = option.unwrap_or(clone(given.value), "")
+        } else if flag != "--json" {
+            if flag != "--package-store"
+                && flag != "--frozen"
+                && flag != "--locked"
+                && flag != "--offline"
+                && flag != "--store"
+                && flag != "--source-core"
+                && flag != "--libraries"
+                && flag != "--entry"
+                && flag != "--set" {
+                return Error("--against cannot be combined with \(flag)")
+            }
+            list.push(mut args, clone(flag))
+            if let Some(v) = given.value {
+                list.push(mut args, clone(v))
+            }
+        }
+    }
+    if string.is_empty(revision) || !list.is_empty(request.arguments) {
+        return Error("--against requires a Git revision and one package")
+    }
+    if revision == "live" || string.starts_with(revision, "live:") {
+        return Error("--against live requires a configured operator context")
+    }
+    let build = match parse.parse(commands, take args) {
+        Invoke(take build) => take build,
+        Refused(r) => return Error(parse.detail(r)),
+        _ => return Error("invalid release options"),
+    }
+    Ok(Against(
+        revision: take revision,
+        path: if list.is_empty(parts) {
+            "."
+        } else {
+            new_common.joined(parts)
+        },
+        build: take build,
+        json: parse.has_option(commands, request, "--json"),
+    ))
+}
+
+fn problem(json: bool, exit: render.Exit, code: String, message: String) -> render.Output {
+    render.refusal_output(json, "check", "read", exit, code, message, None)
+}
+
+fn plan_output(
+    opts: Against,
+    id: String,
+    report: String,
+    status: u8,
+    diagnostic: String,
+) -> render.Output {
+    let revision = view opts.revision
+    let boundary = string.starts_with(report, "new store: ")
+        || string.starts_with(diagnostic, "new store: ")
+    if boundary {
+        let message = if string.starts_with(report, "new store: ") {
+            report
+        } else {
+            diagnostic
+        }
+        let exit: render.Exit = if status == 0 {
+            Class(Negative())
+        } else {
+            ForwardedStatus(status)
+        }
+        return problem(opts.json, exit, "new_store", string.trim(message))
+    }
+    if !opts.json {
+        let short = string.slice(id, 0, 12)
+        return render.Output(
+            status,
+            out: "schema: against a Store written at \(revision) (\(short)); exact only for a Store whose rows were all written there\n\(report)",
+            err: clone(diagnostic),
+        )
+    }
+    let mut result = "{\"against\":{\"revision\":"
+    schema.quote(mut result, revision)
+    string.push(mut result, ",\"object\":")
+    schema.quote(mut result, id)
+    string.push(mut result, "},\"report\":")
+    schema.quote(mut result, report)
+    string.push(mut result, "}")
+    if status != 0 {
+        let why = if string.is_empty(diagnostic) {
+            "the schema plan has a refusal"
+        } else {
+            string.trim(diagnostic)
+        }
+        return render.refuse(
+            "check",
+            "read",
+            ForwardedStatus(status),
+            "schema_refused",
+            Refusal(),
+            None,
+            result,
+            why,
+        )
+    }
+    render.Output(
+        status: 0,
+        out: "{\"v\":2,\"command\":\"check\",\"contract\":\"read\",\"exit\":0,\"exit_class\":\"ok\",\"outcome\":{\"kind\":\"Observed\",\"effect\":\"none\"},\"result\":\(result),\"diagnostics\":[],\"error\":null,\"next\":[]}\n",
+        err: "",
+    )
+}
+
+fn rehearsal_failure(
+    opts: Against,
+    id: String,
+    reference: bool,
+    failure: Refused,
+) -> render.Output {
+    let code = if reference {
+        "reference_refused"
+    } else {
+        "check_refused"
+    }
+    match failure {
+        Held => problem(opts.json, Class(Blocked()), "held", "the store is held by a writer"),
+        Setup(why) => problem(opts.json, Class(Invalid()), "invalid_input", why),
+        Unreported => problem(
+            opts.json,
+            Class(Negative()),
+            code,
+            if reference {
+                "the reference release did not write a catalog snapshot"
+            } else {
+                "the release did not report a schema plan"
+            },
+        ),
+        Failed(status, stderr, body) => {
+            let why = string.lossy_utf8(stderr)
+            if reference {
+                return problem(opts.json, ForwardedStatus(status), code, string.trim(why))
+            }
+            let Some(raw) = view body else {
+                return problem(opts.json, ForwardedStatus(status), code, string.trim(why))
+            }
+            plan_output(opts, id, string.lossy_utf8(raw), status, why)
+        }
+    }
+}
+
+fn against_revision(
+    d: Dir,
+    scratch: Dir,
+    name: String,
+    opts: Against,
+    open_dir: scoped fn(String) -> Result[Dir, String] waits,
+    absolute: scoped fn(String) -> Result[String, String] waits,
+    build: scoped fn(Dir, String, parse.Request, bool) -> Result[Bytes, String] waits,
+    run: scoped fn(Bytes, String, String, Bytes, Option[Bytes]) -> Result[Bytes, Refused] waits,
+) -> render.Output waits {
+    let (
+        id,
+        old_path,
+    ) = match check_revision.read_reference(
+        d,
+        opts.path,
+        opts.revision,
+        scratch,
+        open_dir,
+        scoped fn() -> Result[String, String] waits {
+            let path = absolute(name)?
+            let Some(parent) = std.path.parent(path) else {
+                return Error("cannot resolve repository root")
+            }
+            Ok(clone(parent))
+        },
+    ) {
+        Ok(take pair) => take pair,
+        Error(
+            why,
+        ) => return problem(
+            opts.json,
+            Class(Invalid()),
+            "invalid_input", "cannot read revision \(opts.revision): \(why)",
+        ),
+    }
+    let current = match build(d, opts.path, opts.build, false) {
+        Ok(take image) => take image,
+        Error(
+            why,
+        ) => return problem(opts.json, Class(Negative()), "check_refused", string.trim(why)),
+    }
+    if !is_place(current) {
+        return problem(opts.json, Class(NotAPlace()), "not_a_place", "\(opts.path) is not a place")
+    }
+    let reference = match build(scratch, old_path, opts.build, true) {
+        Ok(take image) => take image,
+        Error(
+            why,
+        ) => return problem(opts.json, Class(Negative()), "reference_refused", string.trim(why)),
+    }
+    if !is_place(reference) {
+        return problem(
+            opts.json,
+            Class(NotAPlace()),
+            "not_a_place", "\(opts.path) at \(opts.revision) is not a place",
+        )
+    }
+    let snapshot = match run(
+        reference,
+        opts.revision,
+        "--hirsel-release-snapshot",
+        b"hirsel store snapshot\n",
+        None,
+    ) {
+        Ok(take data) => take data,
+        Error(why) => return rehearsal_failure(opts, id, true, why),
+    }
+    if list.is_empty(snapshot) {
+        return rehearsal_failure(opts, id, true, Unreported)
+    }
+    match run(
+        current,
+        opts.path,
+        "--hirsel-snapshot-dry-run",
+        b"hirsel dry-run\n",
+        Some(take snapshot),
+    ) {
+        Ok(report) => plan_output(opts, id, string.lossy_utf8(report), 0, ""),
+        Error(why) => rehearsal_failure(opts, id, false, why),
+    }
+}
+
+pub fn against(
+    d: Dir,
+    commands: List[table.Command],
+    request: parse.Request,
+    open_dir: scoped fn(String) -> Result[Dir, String] waits,
+    absolute: scoped fn(String) -> Result[String, String] waits,
+    build: scoped fn(Dir, String, parse.Request, bool) -> Result[Bytes, String] waits,
+    run: scoped fn(Bytes, String, String, Bytes, Option[Bytes]) -> Result[Bytes, Refused] waits,
+) -> render.Output waits {
+    let opts = match options(commands, request) {
+        Ok(take value) => take value,
+        Error(
+            why,
+        ) => return problem(
+            parse.has_option(commands, request, "--json"),
+            Class(Invalid()),
+            "invalid_input",
+            why,
+        ),
+    }
+    let mut name = string.with_capacity(24 + host.TEMP_NAME_SPARE_BYTES)
+    string.push(mut name, ".hirsel-against-")
+    let Ok(scratch) = host.mkdtemp(d, mut name) else {
+        return problem(
+            opts.json,
+            Class(Invalid()),
+            "invalid_input",
+            "cannot create revision directory",
+        )
+    }
+    let result = against_revision(d, scratch, name, opts, open_dir, absolute, build, run)
+    if let Error(_) = host.remove_tree(d, name) {
+        return problem(
+            opts.json,
+            Class(Invalid()),
+            "invalid_input",
+            "cannot remove revision directory",
+        )
+    }
+    take result
+}
