@@ -1,0 +1,178 @@
+pub type Entry: key + send {
+    path: object.Path,
+    id: object.Id,
+    mode: tree.Mode,
+    stage: u16,
+    assume_valid: bool,
+    skip_worktree: bool,
+    intent_to_add: bool,
+    stat: Stat,
+}
+
+pub type Stat: key + send {
+    ctime: u32,
+    ctime_ns: u32,
+    mtime: u32,
+    mtime_ns: u32,
+    device: u32,
+    inode: u32,
+    uid: u32,
+    gid: u32,
+    size: u32,
+}
+
+fn path_name(raw: Bytes) -> Result[object.Path, String] {
+    let Some(take path) = object.path(raw) else {
+        return Error("invalid Git index path")
+    }
+    let mut start = 0u64
+    for i in 0u64 .. list.len(raw) + 1 {
+        if i == list.len(raw) || raw[i] == b'/' {
+            if list.slice(raw, start, i) == b".git" {
+                return Error("invalid Git index path")
+            }
+            start = i + 1
+        }
+    }
+    Ok(take path)
+}
+
+pub fn decode(format: object.Format, input: Bytes, max_paths: u64) -> Result[List[Entry], String] {
+    let width = object.width(format)
+    let size = list.len(input)
+    if size < 12 + width || list.slice(input, 0, 4) != b"DIRC" {
+        return Error("invalid Git index header")
+    }
+    let version: u32 = list.word_be(input, 4)
+    if version < 2 || version > 4 {
+        return Error("unsupported Git index version")
+    }
+    let end = size - width
+    let data = list.slice(input, 0, end)
+    let sum = match format {
+        Sha1 => std.sha1.hex(data),
+        Sha256 => std.sha256.hex(data),
+    }
+    if sum != std.hex.encode_slice(input, end, size) {
+        return Error("wrong Git index checksum")
+    }
+    let count: u64 = int.widen(list.word_be::[u32](data, 8))
+    let mut rows: List[Entry] = []
+    let mut at = 12u64
+    let mut room = max_paths
+    for i in 0u64 .. count {
+        let start = at
+        if end - at < 42 + width {
+            return Error("truncated Git index entry")
+        }
+        let stat = Stat(
+            ctime: list.word_be(data, at),
+            ctime_ns: list.word_be(data, at + 4),
+            mtime: list.word_be(data, at + 8),
+            mtime_ns: list.word_be(data, at + 12),
+            device: list.word_be(data, at + 16),
+            inode: list.word_be(data, at + 20),
+            uid: list.word_be(data, at + 28),
+            gid: list.word_be(data, at + 32),
+            size: list.word_be(data, at + 36),
+        )
+        let mode: tree.Mode = match list.word_be::[u32](data, at + 24) {
+            0x81a4 => File,
+            0x81ed => Executable,
+            0xa000 => Link,
+            0xe000 => Submodule,
+            _ => return Error("unsupported Git index mode"),
+        }
+        at += 40
+        let id = option.unwrap(object.from_bytes(format, list.slice(data, at, at + width)))
+        at += width
+        let flags: u16 = list.word_be(data, at)
+        at += 2
+        let stage = (flags >> 12) & 3
+        let mut extra = 0u16
+        if flags & 0x4000 != 0 {
+            if version == 2 || end - at < 2 {
+                return Error("invalid Git index flags")
+            }
+            extra = list.word_be(data, at)
+            at += 2
+            if extra & 0x9fff != 0 {
+                return Error("unsupported Git index flags")
+            }
+        }
+        let mut raw: Bytes = []
+        if version == 4 {
+            let previous = if i == 0 {
+                0u64
+            } else {
+                list.len(object.path_bytes(rows[i - 1].path))
+            }
+            let Some((remove, next)) = object.decode_offset(data, at, previous) else {
+                return Error("invalid Git index prefix")
+            }
+            at = next
+            let keep = previous - remove
+            if keep > room {
+                return Error("Git index paths too large")
+            }
+            if keep > 0 {
+                list.append(mut raw, list.slice(object.path_bytes(rows[i - 1].path), 0, keep))
+            }
+        }
+        let Some(nul) = std.list.find_byte(data, at, end, 0) else {
+            return Error("unterminated Git index path")
+        }
+        if nul - at > room - list.len(raw) {
+            return Error("Git index paths too large")
+        }
+        list.append(mut raw, list.slice(data, at, nul))
+        room -= list.len(raw)
+        if order.min(list.len(raw), 4095) != int.widen::[u16, u64](flags & 4095) {
+            return Error("wrong Git index path length")
+        }
+        at = nul + 1
+        if version < 4 {
+            while (at - start) % 8 != 0 {
+                if at == end || data[at] != 0 {
+                    return Error("invalid Git index padding")
+                }
+                at += 1
+            }
+        }
+        if i > 0 {
+            let prev = view rows[i - 1]
+            let cmp = list.compare_bytes(object.path_bytes(prev.path), raw)
+            if cmp == Greater || cmp == Equal && (prev.stage == 0 || stage <= prev.stage) {
+                return Error("unsorted Git index")
+            }
+        }
+        list.push(
+            mut rows,
+            Entry(
+                path: path_name(raw)?,
+                id: take id,
+                mode,
+                stage,
+                stat: take stat,
+                assume_valid: flags & 0x8000 != 0,
+                skip_worktree: extra & 0x4000 != 0,
+                intent_to_add: extra & 0x2000 != 0,
+            ),
+        )
+    }
+    while at < end {
+        if end - at < 8 {
+            return Error("truncated Git index extension")
+        }
+        if data[at] < b'A' || data[at] > b'Z' {
+            return Error("unsupported required Git index extension")
+        }
+        let n: u64 = int.widen(list.word_be::[u32](data, at + 4))
+        at += 8
+        if n > end - at {
+            return Error("truncated Git index extension")
+        }
+        at += n
+    }
+    Ok(take rows)
+}

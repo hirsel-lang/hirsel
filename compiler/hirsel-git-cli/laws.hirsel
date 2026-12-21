@@ -67,3 +67,112 @@ fn init_refuses_invalid_branch_without_writes(parent: Dir) waits {
     assert(run(d, ["-C", "child", "rev-parse", "--show-object-format"], []) == Ok(b"sha1\n"))
     result.unwrap(std.dir.remove_all(parent, name))
 }
+
+fn signed_index(take data: Bytes, wide: bool) -> Bytes {
+    let mut raw = take data
+    let digest = if wide {
+        std.sha256.hex(raw)
+    } else {
+        std.sha1.hex(raw)
+    }
+    list.append(mut raw, result.unwrap(std.hex.decode_string(digest)))
+    take raw
+}
+
+@test
+fn staged_paths_and_conflicts(parent: Dir) waits {
+    for (
+        algorithm,
+        expected,
+    ) in [
+        ("sha1", "df967b96a579e45a18b8251732d16804b2e56a55"),
+        ("sha256", "abed979e3cd3667c5a295c2641f8319f950860c65cc168eebd1571c51bb4f6fc"),
+    ] {
+        let mut name = string.with_capacity(host.TEMP_NAME_SPARE_BYTES)
+        let d = result.unwrap(std.dir.create_temp(parent, mut name))
+        assert(run(d, ["init", "-q", "--object-format=\(algorithm)"], []) == Ok(b""))
+        assert(run(d, ["ls-files", "-s", "-z"], []) == Ok(b""))
+        assert(
+            run(d, ["hash-object", "-w", "--stdin"], b"base\n")
+                == Ok(string.into_bytes("\(expected)\n")),
+        )
+        let raw_id = result.unwrap(std.hex.decode_string(expected))
+        let wide = algorithm == "sha256"
+        let staged = string.into_bytes("120000 \(expected) 0\td/link\0")
+        let mut conflict = string.into_bytes("100644 \(expected) 1\td/x\0")
+        list.append(mut conflict, string.as_bytes("100755 \(expected) 3\td/x\0"))
+        let mut rows = clone(staged)
+        list.append(mut rows, conflict)
+        list.append(mut rows, string.as_bytes("160000 \(expected) 0\t"))
+        list.append(mut rows, b"z\xff\0")
+        for version in [2u32, 3u32, 4u32] {
+            let mut raw: Bytes = b"DIRC"
+            list.put_word_be(mut raw, version)
+            list.put_word_be(mut raw, 4u32)
+            for (
+                mode,
+                flags,
+                full,
+                compressed,
+            ) in [
+                (0xa000u32, 6u16, b"d/link", b"\0d/link"),
+                (0x81a4, 0x1003, b"d/x", b"\x04x"),
+                (0x81ed, 0x3003, b"d/x", b"\0"),
+                (0xe000, 2, b"z\xff", b"\x03z\xff"),
+            ] {
+                let start = list.len(raw)
+                list.fill(mut raw, 24, 0)
+                list.put_word_be(mut raw, mode)
+                list.fill(mut raw, 12, 0)
+                list.append(mut raw, raw_id)
+                if version > 2 && mode == 0xa000 {
+                    list.put_word_be(mut raw, flags | 0x4000)
+                    list.put_word_be(mut raw, 0x4000u16)
+                } else {
+                    list.put_word_be(mut raw, flags)
+                }
+                if version == 4 {
+                    list.append(mut raw, compressed)
+                    list.push(mut raw, 0)
+                } else {
+                    list.append(mut raw, full)
+                    let padding = 8 - (list.len(raw) - start) % 8
+                    list.fill(mut raw, padding, 0)
+                }
+            }
+            list.append(mut raw, b"TEST\0\0\0\x01x")
+            let mut wire = signed_index(clone(raw), wide)
+            result.unwrap(std.file.write(d, ".git/index", wire))
+            assert(run(d, ["ls-files", "-sz"], []) == Ok(clone(rows)))
+            assert(run(d, ["ls-files", "-u", "-z"], []) == Ok(clone(conflict)))
+            assert(run(d, ["ls-files"], []) == Ok(b"d/link\nd/x\nd/x\n\"z\\377\"\n"))
+            assert(run(d, ["cat-file", "blob", ":d/link"], []) == Ok(b"base\n"))
+            assert(run(d, ["cat-file", "blob", ":3:d/x"], []) == Ok(b"base\n"))
+            assert(!result.is_ok(run(d, ["cat-file", "blob", ":d/x"], [])))
+            let head = result.unwrap(std.dir.create_dir_all(d, ".git/worktrees/peer"))
+            let shared = result.unwrap(host.open_dir(d, ".git"))
+            let linked = result.unwrap(git.repository.open(head, shared))
+            assert(list.is_empty(result.unwrap(git.repository.staged(linked))))
+            if version == 4 {
+                let mut malformed = clone(raw)
+                malformed[12 + 44 + list.len(raw_id)] = 1
+                result.unwrap(std.file.write(head, "index", signed_index(take malformed, wide)))
+                assert(git.repository.staged(linked) == Error("invalid Git index prefix"))
+                result.unwrap(std.file.write(head, "index", wire))
+                let entries = result.unwrap(git.repository.staged(linked))
+                assert(entries[0].skip_worktree && entries[0].mode == Link && entries[2].stage == 3)
+                assert(
+                    git.index.decode(git.repository.format(linked), wire, 13)
+                        == Error("Git index paths too large"),
+                )
+            }
+            wire[12] = 1
+            result.unwrap(std.file.write(d, ".git/index", wire))
+            assert(run(d, ["ls-files"], []) == Error("wrong Git index checksum"))
+            list.append(mut raw, b"link\0\0\0\0")
+            result.unwrap(std.file.write(d, ".git/index", signed_index(take raw, wide)))
+            assert(run(d, ["ls-files"], []) == Error("unsupported required Git index extension"))
+        }
+        result.unwrap(std.dir.remove_all(parent, name))
+    }
+}

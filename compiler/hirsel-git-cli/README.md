@@ -2,7 +2,7 @@
 
 Build from the checkout with `hirsel build compiler/hirsel-git-cli --release --output target/hirsel-git`. Run the resulting executable inside a repository or pass a relative directory with `-C`. The process receives its current directory, arguments and standard streams. It has no network or program execution grant.
 
-## Compatibility matrix v1
+## Compatibility matrix v2
 
 The comparison version is Git 2.43.0. Both SHA-1 and SHA-256 are supported. Raw paths in tree objects are preserved byte for byte with `-z`.
 
@@ -10,9 +10,10 @@ The comparison version is Git 2.43.0. Both SHA-1 and SHA-256 are supported. Raw 
 | --- | --- | --- |
 | `init` | `-q`, `--quiet`, `--bare`, `-b NAME`, `--initial-branch=NAME`, `--object-format=sha1`, `--object-format=sha256`, optional directory | Fresh repositories only. Defaults to master. The report uses a relative path. |
 | `hash-object` | `--stdin` or one file, `--no-filters`, `-t`, `-w` | Raw bytes. Only blobs can be written. |
-| `rev-parse` | `--show-object-format`, optional `--verify` and one expression | Full IDs, unique abbreviations, refs, ancestry, commit and tree peeling, commit followed by a colon and path. |
+| `rev-parse` | `--show-object-format`, optional `--verify` and one expression | Full IDs, unique abbreviations, refs, ancestry, commit and tree peeling, commit followed by a colon and path, `:path` and `:stage:path`. |
 | `cat-file` | `-t`, `-s`, `-e`, `-p`, explicit type and one expression | The explicit type must match. |
 | `cat-file --batch-all-objects` | `--batch-check`, `--batch-check=%(objectname)`, optional `--unordered` or `-Z` | Metadata reads verify the complete object. The client buffers the output. |
+| `ls-files` | `-c`, `--cached`, `-s`, `--stage`, `-u`, `--unmerged`, `-z` | All paths. Index versions 2 to 4 with checksums. Split and sparse indexes are unsupported. Index input and expanded path bytes each have a 128 MiB limit. |
 | `ls-tree` | Optional `-z` and one tree or commit | One level. |
 
 The client reads the local object format. Other configuration, attributes, filters, hooks, remote transports, paths outside the granted directory, index and worktree editing are unsupported. Use disposable repositories for interoperability tests.
