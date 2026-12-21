@@ -407,9 +407,25 @@ fn read_work(db: store.Db, cell: store.Cell[u64]) -> u64 waits {
     option.unwrap(result.unwrap(store.cell_get(reader, store.snapshot(db), cell)))
 }
 
-@test
-fn fleet_recovery_fences_the_source(c: Clock, tasks: Tasks, out: Stdout) -> Result[(), ()] waits {
+type RecoveryHistory {
+    id: store.StoreId,
+    prior: fleet_kernel.move_kernel.HeadPair,
+    actual: fleet_kernel.move_kernel.HeadPair,
+    connection: u64,
+    durable: u64,
+    restored: u64,
+    refusal: String,
+}
+
+fn recovery_history(c: Clock, tasks: Tasks) -> RecoveryHistory waits {
     let bucket = s3.bucket.start(tasks, c, claim_bucket_spec(None))
+    let history = recovery_on(bucket, tasks)
+    let _ = s3.bucket.finish(take bucket)
+    take history
+}
+
+// The refused open also owns a bucket client. End its scope before finish.
+fn recovery_on(bucket: s3.bucket.Bucket, tasks: Tasks) -> RecoveryHistory waits {
     for node in 1u64 .. 4 {
         result
             .unwrap(s3.sim_node.join(bucket.network, std.net.localhost(int.narrow(8080u64 + node))))
@@ -445,10 +461,11 @@ fn fleet_recovery_fences_the_source(c: Clock, tasks: Tasks, out: Stdout) -> Resu
     result.unwrap(write_work(mut source, cell, 42))
     let (_, after_write) = result.unwrap(live.place_head(mut observer, Some(id), CLAIM_MS))
     assert(after_write.pair == prior.pair)
-    result
-        .unwrap(stdout.write(
-        out, "TenureChanged store=\(id.hi)/\(id.lo) place=\(CLAIM_PLACE) epoch=\(prior.pair.epoch) holder=\(prior.pair.holder.hi)/\(prior.pair.holder.lo)\nLost 12 durable=42\n",
-    ))
+    let Lost(connection) = path.connection else {
+        fail("missing connection loss")
+    }
+    let durable = read_work(source, cell)
+    assert(durable == 42)
 
     let (moving, first) = fleet_kernel.move_kernel.step(initial, RequestMove(2, 7, 11, 0))
     let old = option.unwrap(find_issued_claim(first))
@@ -465,7 +482,8 @@ fn fleet_recovery_fences_the_source(c: Clock, tasks: Tasks, out: Stdout) -> Resu
         auth: Some(live.head_auth(auth)),
     )))
     let recovered = recovery_cell(mut winner, Open)
-    assert(read_work(winner, recovered) == 42)
+    let restored = read_work(winner, recovered)
+    assert(restored == 42)
     let (_, actual) = result.unwrap(live.place_head(mut observer, Some(id), CLAIM_MS))
     assert(actual.pair.epoch == prior.pair.epoch + 1 && actual.pair.holder != prior.pair.holder)
     let (settled, _) = fleet_kernel.move_kernel.step(pending, HeadRead(actual))
@@ -474,10 +492,6 @@ fn fleet_recovery_fences_the_source(c: Clock, tasks: Tasks, out: Stdout) -> Resu
             && settled.incumbent_incarnation == 8
             && list.len(settled.open_permits) == 0,
     )
-    result
-        .unwrap(stdout.write(
-        out, "TenureChanged store=\(id.hi)/\(id.lo) place=\(CLAIM_PLACE) epoch=\(actual.pair.epoch) holder=\(actual.pair.holder.hi)/\(actual.pair.holder.lo) recovered=42\n",
-    ))
     let before = read_claim_head(mut observer)
     let Error(
         store.Refusal(error: Superseded(current, _, _), ..),
@@ -492,11 +506,9 @@ fn fleet_recovery_fences_the_source(c: Clock, tasks: Tasks, out: Stdout) -> Resu
         fail("old permit was not superseded by recovery")
     }
     assert(live.claim_pair(current) == Some(actual.pair))
-    match write_work(mut source, cell, 99) {
-        Error(
-            Superseded(..),
-        ) => result.unwrap(stdout.write(out, "permit=Superseded source=Superseded\n")),
-        Error(Fenced(_)) => result.unwrap(stdout.write(out, "permit=Superseded source=Fenced\n")),
+    let refusal = match write_work(mut source, cell, 99) {
+        Error(Superseded(..)) => "Superseded",
+        Error(Fenced(_)) => "Fenced",
         _ => fail("old writer did not receive a fencing error"),
     }
     let after = read_claim_head(mut observer)
@@ -509,7 +521,30 @@ fn fleet_recovery_fences_the_source(c: Clock, tasks: Tasks, out: Stdout) -> Resu
     assert(read_work(winner, recovered) == 43)
     let _ = store.close(take source)
     result.unwrap(store.close(take winner))
-    let _ = take observer
-    let _ = s3.bucket.finish(take bucket)
+    RecoveryHistory(
+        id,
+        prior: prior.pair,
+        actual: actual.pair,
+        connection,
+        durable,
+        restored,
+        refusal: take refusal,
+    )
+}
+
+@test
+fn fleet_recovery_fences_the_source(c: Clock, tasks: Tasks, out: Stdout) -> Result[(), ()] waits {
+    let t = recovery_history(c, tasks)
+    let id = t.id
+    let prior = t.prior
+    let actual = t.actual
+    result
+        .unwrap(stdout.write(
+        out, "TenureChanged store=\(id.hi)/\(id.lo) place=\(CLAIM_PLACE) epoch=\(prior.epoch) holder=\(prior.holder.hi)/\(prior.holder.lo)\nLost \(t.connection) durable=\(t.durable)\n",
+    ))
+    result
+        .unwrap(stdout.write(
+        out, "TenureChanged store=\(id.hi)/\(id.lo) place=\(CLAIM_PLACE) epoch=\(actual.epoch) holder=\(actual.holder.hi)/\(actual.holder.lo) recovered=\(t.restored)\npermit=Superseded source=\(t.refusal)\n",
+    ))
     Ok(())
 }

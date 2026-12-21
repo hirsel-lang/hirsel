@@ -1,0 +1,388 @@
+// Both streams come from one run. Only the designated post-state changes.
+fn proof_row(
+    out: Stdout,
+    world: String,
+    seed: u64,
+    index: u64,
+    tag: String,
+    value: String,
+    actions: String,
+    state: String,
+    planted: Option[String],
+) waits {
+    let head = "{\"seed\":\(seed),\"index\":\(index),\"event\":{\"tag\":\"\(tag)\",\"value\":\(value)},\"actions\":\(actions),\"state\":"
+    result.unwrap(stdout.write(out, "FLEET_TRACE \(world) green \(head)\(state)}\n"))
+    let red = match planted {
+        Some(other) => {
+            assert(other != state)
+            clone(other)
+        },
+        None => clone(state),
+    }
+    result.unwrap(stdout.write(out, "FLEET_TRACE \(world) red \(head)\(red)}\n"))
+}
+
+fn credit_free(worker: compute.service.Worker) -> String {
+    let v = compute.worker.available(worker)
+    "[\(v.cpu),\(v.memory_bytes),\(v.scratch_bytes),\(v.starts)]"
+}
+
+fn credit_offer(actions: List[compute.worker.Action[u64, u64]]) -> compute.service.Credit {
+    assert(list.len(actions) == 1)
+    let Offer(0, offer) = actions[0] else {
+        fail("missing credit")
+    }
+    assert(offer.class_id == 0 && offer.credit.owner_epoch == 1 && offer.credit.desk_session == 1)
+    clone(offer.credit)
+}
+
+fn credit_drop(
+    actions: List[compute.worker.Action[u64, u64]],
+    credit: compute.service.Credit,
+) -> String {
+    assert(list.len(actions) == 1)
+    let DropOffer(0, dropped) = actions[0] else {
+        fail("missing withdrawal")
+    }
+    assert(dropped == credit)
+    "[\(dropped.serial)]"
+}
+
+@test
+fn proof_trace_credits(out: Stdout) -> Result[(), ()] waits {
+    let mut pool = fleet_resources.vector.metadata(3)
+    pool.cpu = 3
+    pool.memory_bytes = 5
+    pool.scratch_bytes = 3
+    pool.starts = 2
+    let mut warm = fleet_resources.vector.metadata(1)
+    warm.memory_bytes = 2
+    let mut cost = fleet_resources.vector.metadata(2)
+    cost.cpu = 2
+    cost.memory_bytes = 3
+    cost.scratch_bytes = 1
+    cost.starts = 1
+    let cfg: compute.worker.Config[
+        u64,
+    ] = compute.worker.Config(
+        host: 2,
+        pool,
+        classes: [compute.worker.Class(shard: 0, cost, warm_cost: warm, window: 1)],
+        owners: [compute.worker.DeskOwner(member: 0, session: 1)],
+        escrows: [
+            compute.worker.Escrow(principal: 2, rights: 1, epoch: 1, installed_transfer: None),
+        ],
+        max_sessions: 1,
+        max_attempts: 1,
+    )
+    let w: compute.service.Worker = compute.worker.init(take cfg, 7)
+    let (a, _) = compute.worker.step(take w, LauncherFenced(7, 1))
+    let (b, _) = compute.worker.step(take a, CustodyEmpty(7, 1))
+    let (stock, _) = compute.worker.step(take b, Warm(7, 0))
+    let baseline = credit_free(stock)
+    assert(baseline == "[3,3,3,2]")
+    let (held, offered) = compute.worker.step(take stock, Mint(7, 0))
+    let first = credit_offer(offered)
+    proof_row(out, "FleetCredits", 71, 0, "Mint", "1", "[\(first.serial)]", credit_free(held), None)
+    let (returned, drops) = compute.worker.step(take held, Withdraw(clone(first)))
+    proof_row(
+        out,
+        "FleetCredits",
+        71,
+        1,
+        "Withdraw", "\(first.serial)",
+        credit_drop(drops, first),
+        credit_free(returned),
+        None,
+    )
+    let (next, reissued) = compute.worker.step(take returned, Mint(7, 0))
+    let second = credit_offer(reissued)
+    assert(second.serial != first.serial)
+    let reserved = credit_free(next)
+    proof_row(out, "FleetCredits", 71, 2, "Mint", "1", "[\(second.serial)]", reserved, None)
+    let (unchanged, silent) = compute.worker.step(take next, Withdraw(clone(first)))
+    assert(list.is_empty(silent) && credit_free(unchanged) == reserved)
+    proof_row(
+        out,
+        "FleetCredits",
+        71,
+        3,
+        "Withdraw", "\(first.serial)",
+        "[]",
+        credit_free(unchanged),
+        Some(clone(baseline)),
+    )
+    let (done, final_drops) = compute.worker.step(take unchanged, Withdraw(clone(second)))
+    assert(credit_free(done) == baseline)
+    proof_row(
+        out,
+        "FleetCredits",
+        71,
+        4,
+        "Withdraw", "\(second.serial)",
+        credit_drop(final_drops, second),
+        credit_free(done),
+        None,
+    )
+    Ok(())
+}
+
+@test
+fn proof_trace_control(out: Stdout) -> Result[(), ()] waits {
+    let e = fleet_control.Election(
+        expected: store.StoreId(hi: 1, lo: 1),
+        beat_ms: 1,
+        window_ms: 2,
+        jitter_ms: 0,
+    )
+    let claim = store.Claim(epoch: 1, holder: [1u8])
+    let mut watch = fleet_control.watch_idle()
+    let mut index = 0u64
+    for tick in [0u64, 1, 4, 5, 6] {
+        let now = tick * 1000000
+        let (
+            next,
+            actions,
+        ) = fleet_control.elect(e, take watch, Observed(clone(claim), 0, now, now))
+        watch = take next
+        let action = if actions == [Draw] {
+            let (paced, look) = fleet_control.elect(e, take watch, Drawn(0))
+            assert(look == [Pause(1000000), Look])
+            watch = take paced
+            "[\"Draw\"]"
+        } else if actions == [Pause(1000000), Look] {
+            "[\"Look\"]"
+        } else {
+            assert(actions == [Contend(clone(claim), 0)] && tick == 6)
+            "[\"Contend\"]"
+        }
+        let (seen, progress) = option.unwrap(clone(watch.prior))
+        assert(seen == claim && watch.due >= now)
+        let remaining = (watch.due - now) / 1000000
+        let holder: u64 = int.widen(seen.holder[0])
+        let state = "[\(seen.epoch),\(holder),\(progress),\(remaining)]"
+        let red = if tick == 4 {
+            Some("[1,1,0,0]")
+        } else {
+            None
+        }
+        proof_row(out, "FleetControl", 72, index, "Observed", "\(tick)", action, state, red)
+        index += 1
+    }
+    Ok(())
+}
+
+fn proof_seconds(ns: u64) -> String {
+    "[\(ns / 1000000000),\(ns % 1000000000)]"
+}
+
+@test
+fn proof_trace_topology(out: Stdout) -> Result[(), ()] waits {
+    let mut renewal = fleet_kernel.health.renewal()
+    let mut deadline = 0u64
+    for i in 0u64 .. 10 {
+        let first = i * 10000000000
+        let q = option.unwrap(fleet_kernel.health.challenge(mut renewal, first))
+        assert(fleet_kernel.health.challenge(mut renewal, first + 1000000000) == Some(q))
+        let receipt = first + 9000000000
+        deadline = option.unwrap(fleet_kernel.health.confirm(mut renewal, receipt, q, 1, q))
+        let input = "[\(q),\(proof_seconds(first)),\(proof_seconds(receipt)),1,\(q)]"
+        let extended = if i == 9 {
+            Some(proof_seconds(receipt + 30000000000))
+        } else {
+            None
+        }
+        proof_row(
+            out,
+            "FleetTopology",
+            31,
+            i,
+            "Challenge",
+            input,
+            "[]",
+            proof_seconds(deadline),
+            extended,
+        )
+    }
+    let unanswered = option.unwrap(fleet_kernel.health.challenge(mut renewal, 100000000000))
+    let last = option.unwrap(fleet_kernel.health.confirmed_until(renewal, deadline - 1))
+    assert(fleet_kernel.health.confirmed_until(renewal, deadline) == None)
+    proof_row(
+        out,
+        "FleetTopology",
+        31,
+        10,
+        "Expired", "[\(unanswered - 1),\(unanswered)]",
+        "[]",
+        proof_seconds(last),
+        None,
+    )
+    Ok(())
+}
+
+fn proof_catalog(c: Clock, r: Random) -> (platform.Host, store.StoreId) waits {
+    let db = result
+        .unwrap(store.memory(
+        c,
+        r,
+        store.writer_opening(Memory, 67108864, store.default_settings()),
+    ))
+    let id = store.identity(db)
+    let (
+        h,
+        _,
+    ) = result.unwrap(platform.open(take db, r, platform.settings_bytes(Some(16384), Some(1000))))
+    (take h, id)
+}
+
+fn proof_revision(take h: platform.Host) -> u64 waits {
+    let db = platform.close(take h)
+    let version = store.version(store.snapshot(db))
+    result.unwrap(store.close(take db))
+    version
+}
+
+@test
+fn proof_trace_admission(c: Clock, r: Random, out: Stdout) -> Result[(), ()] waits {
+    // All three catalogs start at the same schema revision. Closing transfers
+    // the opaque Host's Db back to the caller for a direct snapshot read.
+    let (baseline, id) = proof_catalog(c, r)
+    let before = proof_revision(take baseline)
+    let (foreign, other) = proof_catalog(c, r)
+    let mut b = take foreign
+    assert(id != other)
+    let key = hw_pub1()
+    let slot = [17u8; 16]
+    let Error(
+        Denied("operator invitation belongs to another Catalog"),
+    ) = platform.pair_operator(mut b, key, id, slot, 60, 1) else {
+        fail("foreign invitation was not denied")
+    }
+    let unchanged = proof_revision(take b)
+    assert(unchanged == before)
+    proof_row(
+        out,
+        "FleetAdmission",
+        43,
+        0,
+        "Foreign", "[true,\(before)]",
+        "[]", "\(unchanged)",
+        Some("\(unchanged + 1)"),
+    )
+    let (local, own) = proof_catalog(c, r)
+    let mut a = take local
+    result.unwrap(platform.pair_operator(mut a, key, own, slot, 60, 1))
+    let version = proof_revision(take a)
+    assert(version == before + 1)
+    proof_row(out, "FleetAdmission", 43, 1, "Local", "\(before)", "[]", "[\(version),true]", None)
+    Ok(())
+}
+
+fn proof_leg(path: String) -> String {
+    if path == "" {
+        return "[]"
+    }
+    let mut parts: List[String] = []
+    let mut at = 0u64
+    while let Some((part, next)) = string.next_split(path, at, "+") {
+        list.push(mut parts, "\"\(part)\"")
+        at = next
+    }
+    let mut body = string.new()
+    string.join(mut body, parts, ",")
+    "[\(body)]"
+}
+
+@test
+fn proof_trace_evidence(out: Stdout) -> Result[(), ()] waits {
+    let mut index = 0u64
+    for report in transit_history() {
+        match report {
+            PathReport(scene, p, left, right) => {
+                let target = "[\"\(p.target.node)\",\"\(p.target.incarnation)\"]"
+                let witness = "[\"\(p.witness.node)\",\"\(p.witness.incarnation)\"]"
+                let input = "[\"\(scene)\",\(p.epoch),\(p.window),\(target),\(witness),\"TimedOut\",\(proof_leg(left)),\(proof_leg(right))]"
+                proof_row(out, "FleetEvidence", 33, index, "ProbeResult", input, "[]", "[]", None)
+            },
+            AssessmentReport(scene, s, unsafe_count) => {
+                let state = "[\(s.eligible),\(s.suspect),\(s.unknown),\(unsafe_count)]"
+                let red = if scene == "reroute" {
+                    Some("[\(s.eligible),\(unsafe_count),0,\(unsafe_count)]")
+                } else {
+                    None
+                }
+                proof_row(
+                    out,
+                    "FleetEvidence",
+                    33,
+                    index,
+                    "Assessment", "\"\(scene)\"",
+                    "[]",
+                    state,
+                    red,
+                )
+            },
+            PositiveReport(s) => {
+                let state = "[\(s.suspect),\(s.healthy_windows),\"\(s.trip != None)\"]"
+                proof_row(
+                    out,
+                    "FleetEvidence",
+                    33,
+                    index,
+                    "fresh-positive",
+                    "[]",
+                    "[]",
+                    state,
+                    None,
+                )
+            },
+        }
+        index += 1
+    }
+    assert(index == 21)
+    Ok(())
+}
+
+fn proof_tenure(pair: fleet_kernel.move_kernel.HeadPair, values: String) -> String {
+    "[\(pair.epoch),[\"\(pair.holder.hi)\",\"\(pair.holder.lo)\"],\(values)]"
+}
+
+@test
+fn proof_trace_issuer(c: Clock, tasks: Tasks, out: Stdout) -> Result[(), ()] waits {
+    let t = recovery_history(c, tasks)
+    let place = "[[\"\(t.id.hi)\",\"\(t.id.lo)\"],\(CLAIM_PLACE)]"
+    proof_row(
+        out,
+        "FleetIssuer",
+        35,
+        0,
+        "TenureChanged",
+        place,
+        "[]",
+        proof_tenure(t.prior, "[]"),
+        None,
+    )
+    proof_row(out, "FleetIssuer", 35, 1, "Lost", "\(t.connection)", "[]", "\(t.durable)", None)
+    proof_row(
+        out,
+        "FleetIssuer",
+        35,
+        2,
+        "TenureChanged",
+        place,
+        "[]",
+        proof_tenure(t.actual, "[\(t.restored)]"),
+        Some(proof_tenure(t.actual, "[\(t.durable - 1)]")),
+    )
+    proof_row(
+        out,
+        "FleetIssuer",
+        35,
+        3,
+        "Refusals",
+        "[]", "[\"Superseded\",\"\(t.refusal)\"]",
+        "[]",
+        None,
+    )
+    Ok(())
+}

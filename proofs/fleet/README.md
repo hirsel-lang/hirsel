@@ -190,6 +190,56 @@ proofs_check fleet --module FleetTopology
 VEIL_DIR=/tmp/ref-veil proofs_check fleet --module Veil
 ```
 
+### Protocol traces from native tests
+
+The [six Fleet laws](../../core/programs/fleet/proof_trace_laws.hirsel) emit
+fresh observations directly. Capture them in one execution.
+
+```sh
+hirsel test core/programs/fleet --package-store core/vendor --frozen --all \
+    --grant Stdout --grant Clock --grant Random --grant Tasks --grant Telemetry \
+    --filter /laws/proof_trace_ --rerun -j 2 --test-timeout 300 \
+    --test-outputs fleet.json.outputs --json >fleet.json
+```
+
+Select each executed `hirsel.ai/fleet@1/laws/proof_trace_<suffix>` from
+the successful report. Its stdout alternates `FLEET_TRACE <world> green `
+and `FLEET_TRACE <world> red ` prefixes, each followed by one complete
+JSON row. Preserve order within each stream. Both streams come from the
+same execution and differ only in the indicated zero-based row's state.
+The red index equals the number of rows matched before refusal. TLC must
+close at depth **index + 1**. The green witness must reach
+`TraceUnfinished` with exactly one initial state plus every row.
+
+| Suffix | World | Trace configuration | Seed | Rows | Red index | Planted observation |
+| --- | --- | --- | ---: | ---: | ---: | --- |
+| credits | FleetCredits | TraceFleetCredits | 71 | 5 | 3 | Old withdrawal refunds the replacement hold |
+| control | FleetControl | TraceFleetControl | 72 | 5 | 2 | Observer stall completes the election window |
+| topology | FleetTopology | TraceFleetTopologyRenewals | 31 | 11 | 9 | Receipt time extends a lease |
+| admission | FleetAdmission | TraceFleetAdmissionPin | 43 | 2 | 0 | A foreign invitation advances the Catalog |
+| evidence | FleetEvidence | TraceFleetEvidenceTransit | 33 | 21 | 9 | The last route hides a shared relay |
+| issuer | FleetIssuer | TraceFleetIssuerTenure | 35 | 4 | 2 | The successor loses an acknowledged value |
+
+[Credits](TraceFleetCredits.tla) follows `compute.worker.step` through
+two issues of one warm class, projecting available CPU, memory, scratch
+bytes and starts. Warm metadata remains separately funded. Redemption,
+concurrent classes, child exit and generation refunds remain outside this
+capture. [Control](TraceFleetControl.tla) follows `fleet_control.elect` at
+one millisecond per beat with zero jitter. Each reset includes its draw.
+The last row observes contention before the conditional PUT. The election
+and crash laws cover the subsequent bucket and process interleavings.
+
+The other four configurations check ordered observations. Renewal runs
+the boot-clock reducer without a live transport. Pin compares two
+independently opened Catalogs with a fresh baseline, through the real
+operator invitation transaction. It does not cover child admission or
+deployment. Transit supplies known probe paths to the disruption observer.
+It cannot establish physical path independence. Tenure uses simulated
+bucket I/O and the production recovery path. It observes fencing and a
+recovered cell, leaving signature issuance and barrier loss to the batch
+laws. These finite samples establish no general implementation refinement
+of the Lean inductions, fair progress or live network timing.
+
 ### Reducer observations
 
 For the five Fleet laws with captured standard output, reproduce the input
