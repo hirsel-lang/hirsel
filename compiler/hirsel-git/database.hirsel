@@ -99,7 +99,7 @@ pub fn add_file(
     path: object.Path,
     executable: Option[bool],
     force: bool,
-) -> Result[(), String] waits {
+) -> Result[Option[String], String] waits {
     let dir = host.open_dir(worktree, ".git") ?=> |_| "expected a local Git worktree"
     let repo = open(dir, dir)?
     if !repo.worktree_ref_writes {
@@ -111,19 +111,28 @@ pub fn add_file(
         }
     }
     let lock = index_lock(repo)?
-    let result = stage_file(repo, worktree, path, executable, force)
-    finish_index(repo, take lock, take result)
+    let mut ignored: Option[String] = None
+    let result = stage_file(repo, worktree, path, executable, force, mut ignored)
+    finish_index(repo, take lock, take result)?
+    Ok(take ignored)
 }
 
-fn no_rules(dir: Dir, file: String) -> Result[bool, String] waits {
+fn policy_file(dir: Dir, file: String) -> Result[Option[String], String] waits {
     match host.stat(dir, file) {
-        Error(NotFound) => return Ok(false),
+        Error(NotFound) => return Ok(None),
         Ok(Stat(kind: File, ..)) => (),
         _ => return Error("cannot check Git rules in \(file)"),
     }
     let mut data = string.new()
     std.file.read_string_bounded(dir, mut data, file, 1048576)
         ?=> |_| "cannot read Git rules in \(file)"
+    Ok(Some(take data))
+}
+
+fn no_attributes(dir: Dir, file: String) -> Result[bool, String] waits {
+    let Some(data) = policy_file(dir, file)? else {
+        return Ok(false)
+    }
     let mut at = 0u64
     while let Some((line, next)) = string.next_line(data, at) {
         if line != "" && !string.starts_with(line, "#") {
@@ -134,30 +143,139 @@ fn no_rules(dir: Dir, file: String) -> Result[bool, String] waits {
     Ok(true)
 }
 
+type IgnoreRule {
+    pattern: String,
+    prefix: u64,
+    basename: bool,
+    directories: bool,
+    exclude: bool,
+}
+
+// Git globs count bytes, while std.path matches one Unicode scalar per '?'.
+fn glob_units(value: String) -> String {
+    let mut units = string.new()
+    for b in string.as_bytes(value) {
+        string.push_char(mut units, option.unwrap(char.from_u32(int.widen(b))))
+    }
+    take units
+}
+
+fn ignore_rules(
+    mut rules: List[IgnoreRule],
+    dir: Dir,
+    file: String,
+    prefix: u64,
+) -> Result[(), String] waits {
+    let Some(data) = policy_file(dir, file)? else {
+        return Ok(())
+    }
+    let mut at = if string.starts_with(data, "\u{feff}") {
+        3u64
+    } else {
+        0u64
+    }
+    while let Some((line, next)) = string.next_line(data, at) {
+        at = next
+        if string.is_empty(line) || string.starts_with(line, "#") {
+            continue
+        }
+        let raw = string.as_bytes(line)
+        let mut end = list.len(raw)
+        while end > 0 && raw[end - 1] == b' ' {
+            let mut start = end - 1
+            while start > 0 && raw[start - 1] == b'\\' {
+                start -= 1
+            }
+            if (end - 1 - start) % 2 != 0 {
+                break
+            }
+            end -= 1
+        }
+        let exclude = raw[0] != b'!'
+        let mut from = if exclude {
+            0u64
+        } else {
+            1u64
+        }
+        let directories = end > from && raw[end - 1] == b'/'
+        if directories {
+            end -= 1
+        }
+        let anchored = end > from && raw[from] == b'/'
+        if anchored {
+            from += 1
+        }
+        if from >= end {
+            continue
+        }
+        let body = string.slice(line, from, end)
+        if string.contains(body, "[:") || string.contains(body, "\0") {
+            return Error("unsupported Git ignore pattern in \(file)")
+        }
+        let basename = !anchored && !string.contains(body, "/")
+        let mut pattern = glob_units(body)
+        if string.ends_with(pattern, "/**") {
+            string.push(mut pattern, "/*")
+        }
+        list.push(
+            mut rules,
+            IgnoreRule(pattern: take pattern, prefix, basename, directories, exclude),
+        )
+    }
+    Ok(())
+}
+
+fn ignored_path(
+    repo: Repository,
+    worktree: Dir,
+    name: String,
+) -> Result[Option[String], String] waits {
+    let mut rules: List[IgnoreRule] = []
+    ignore_rules(mut rules, repo.common, "info/exclude", 0)?
+    let mut at = 0u64
+    while let Some((leaf, next)) = string.next_split(name, at, "/") {
+        let prefix = string.slice(name, 0, at)
+        ignore_rules(mut rules, worktree, "\(prefix).gitignore", at)?
+        let directory = next <= string.byte_len(name)
+        let mut ignored = false
+        for rule in rules {
+            if rule.directories && !directory {
+                continue
+            }
+            let subject = if rule.basename {
+                glob_units(leaf)
+            } else {
+                glob_units(string.slice(name, rule.prefix, next - 1))
+            }
+            if std.path.matches(rule.pattern, subject) ?=> |_| "unsupported Git ignore pattern" {
+                ignored = rule.exclude
+            }
+        }
+        if ignored {
+            return Ok(Some(clone(string.slice(name, 0, next - 1))))
+        }
+        at = next
+    }
+    Ok(None)
+}
+
 fn file_policy(
     repo: Repository,
     worktree: Dir,
     name: String,
     rows: List[index.Entry],
-    check_ignore: bool,
 ) -> Result[(), String] waits {
-    let _ = no_rules(repo.common, "info/attributes")?
-    if check_ignore {
-        let _ = no_rules(repo.common, "info/exclude")?
-    }
+    let _ = no_attributes(repo.common, "info/attributes")?
     let mut at = 0u64
     loop {
         let prefix = string.slice(name, 0, at)
         let attrs = "\(prefix).gitattributes"
-        if !no_rules(worktree, attrs)? {
+        if !no_attributes(worktree, attrs)? {
             for row in rows {
                 if object.path_bytes(row.path) == string.as_bytes(attrs) {
                     return Error("cannot stage with indexed attributes in \(attrs)")
                 }
             }
-        }
-        if check_ignore {
-            let _ = no_rules(worktree, "\(prefix).gitignore")?
         }
         let Some(end) = string.find(name, at, "/") else {
             break
@@ -176,6 +294,7 @@ fn stage_file(
     path: object.Path,
     executable: Option[bool],
     force: bool,
+    mut ignored: Option[String],
 ) -> Result[Option[Bytes], String] waits {
     let draft = edit_input(repo, path)?
     let Some(name) = string.view_utf8(object.path_bytes(path)) else {
@@ -190,7 +309,19 @@ fn stage_file(
             previous = Some(row.mode)
         }
     }
-    file_policy(repo, worktree, name, index.entries(draft), !force)?
+    file_policy(repo, worktree, name, index.entries(draft))?
+    if !force {
+        if let Some(take excluded) = ignored_path(repo, worktree, name)? {
+            if previous == None {
+                if let Ok(Stat(kind: File, ..)) = host.stat(worktree, name) {
+                    ignored = Some(take excluded)
+                    return Ok(None)
+                }
+            } else if excluded != name {
+                ignored = Some(take excluded)
+            }
+        }
+    }
     match host.stat(worktree, name) {
         Error(NotFound) => {
             if previous == None {
