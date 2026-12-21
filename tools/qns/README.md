@@ -85,7 +85,7 @@ The CLI writes build outputs only beneath its working directory, so the work dir
 inside the checkout. Use `target/qns/work`, which is ignored by git.
 The trusted Exec loader refuses an image with any write bit, so `chmod a-w` each binary you build or
 download for a profile. `tools/ci/check/workflows/linux-ci.hdata` writes the policy inline and is the
-reference; it also pins the `h3`, `quic` and `bitpack` sources to their `hirsel-0.6` commits.
+reference; it also pins the `h3`, `quic` and `bitpack` sources to fixed commits.
 
 ```bash
 work=$PWD/target/qns/work
