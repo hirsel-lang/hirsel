@@ -1,0 +1,245 @@
+// The recipient's commit supplies the complete set of properties. The compiler's
+// registry continues to own the stronger, individually pinned Lean contracts.
+const PROPERTY_THEOREM: String = "CheckedIR.propertyProof"
+
+fn property_packages(
+    h: Host,
+    side: String,
+    rev: String,
+    r: Registry,
+) -> Result[List[String], String] waits {
+    let (
+        rc,
+        tree,
+    ) = capture(
+        h,
+        call(
+            "git",
+            ["--no-replace-objects", "ls-tree", "-r", "-z", "--full-tree", clone(rev)],
+            side,
+            "",
+        ),
+    )?
+    if rc != 0 {
+        return Error("cannot enumerate \(side) manifests")
+    }
+    let registered = claim_packages(r)
+    let mut packages: List[String] = []
+    let mut at = 0u64
+    while at < list.len(tree) {
+        let Some(end) = std.list.find_byte(tree, at, list.len(tree), 0u8) else {
+            return Error("truncated Git tree")
+        }
+        let Some(entry) = string.view_utf8(list.slice(tree, at, end)) else {
+            return Error("invalid Git path")
+        }
+        at = end + 1
+        let Some((meta, path)) = string.split_once(entry, "\t") else {
+            return Error("missing Git path")
+        }
+        if path == "verify.json" {
+            return Error("a property manifest needs a package directory")
+        }
+        let Some(pkg) = string.strip_suffix(path, "/verify.json") else {
+            continue
+        }
+        if !string.starts_with(meta, "100644 blob ") || !package_path(string.from(pkg)) {
+            return Error("invalid package manifest \(path)")
+        }
+        if !list.contains(registered, string.from(pkg)) {
+            list.push(mut packages, string.from(pkg))
+        }
+    }
+    Ok(take packages)
+}
+
+fn approved_properties(pkg: String, approved: J, candidate: J) -> Result[List[J], String] {
+    shape(approved, ["format", "package", "properties"])?
+    if text(approved, "format") != "hirsel.verify.properties.v1"
+        || text(approved, "package") != pkg
+        || list.is_empty(items(approved, "properties")) {
+        return Error("\(pkg): missing recipient properties or wrong target")
+    }
+    // Both documents have passed strict_doc. Match the entire requirement,
+    // including domain, assumptions and expected outcome, before any selection.
+    if render(approved) != render(candidate) {
+        return Error("\(pkg): recipient property requirements changed")
+    }
+    Ok(items(approved, "properties"))
+}
+
+fn bind_property(
+    pkg: String,
+    row: J,
+    binding: J,
+    digest: String,
+    rule: String,
+    generated: String,
+) -> Result[(), String] {
+    if !hex_string(digest, 64) || rule != generated {
+        return Error("predicate differs from independently compiled recipient rule")
+    }
+    if text(binding, "format") != "hirsel.verify.property.v1"
+        || text(binding, "package") != pkg
+        || text(binding, "rule_body_sha256") != digest
+        || without(binding, ["format", "package", "rule_body_sha256"]) != render(row) {
+        return Error("property binding differs from recipient requirements")
+    }
+    Ok(())
+}
+
+fn property_proof(
+    h: Host,
+    project_dir: String,
+    base: String,
+    r: Registry,
+    build: PackageBuild,
+    id: String,
+) -> Result[Bytes, String] waits {
+    project(h, "target", base, project_dir)?
+    let src = "\(build.dest)/\(id)"
+    let dst = "\(project_dir)/CheckedIR"
+    copy_file(h, "\(src).contract.lean", "\(dst)/PropertyContract.lean")?
+    copy_file(h, "\(src).json", "\(dst)/evidence.json")?
+    copy_file(h, "\(src).rule.json", "\(dst)/rule.json")?
+    let export = prove_export(h, project_dir, r, "CheckedIR.PropertyContract", PROPERTY_THEOREM)?
+    compressed(list.slice(export, r.bytes, list.len(export)))
+}
+
+// Admission reconstructs these inputs from the two commits. No submitted
+// binding, digest, or previously reported verdict gets to choose the goal.
+fn check_property(
+    h: Host,
+    work: String,
+    base: String,
+    head: String,
+    r: Registry,
+    build: PackageBuild,
+    approved: String,
+    row: J,
+    producing: bool,
+) -> Result[(), String] waits {
+    let id = required(row, "claim_id")?
+    let dir = "\(work)/claims/\(id)"
+    make_dir(h, dir)?
+    let rule = "\(dir)/rule.json"
+    let digest = text_of(
+        h,
+        call(
+            "recheck",
+            [
+                "verify",
+                "--compile-rule",
+                clone(approved),
+                "--only",
+                clone(id),
+                "--out",
+                clone(rule),
+            ],
+            "repo",
+            "",
+        ),
+    )?
+    let src = "\(build.dest)/\(id)"
+    let binding = "\(dir)/property.json"
+    copy_file(h, "\(src).property.json", binding)?
+    bind_property(
+        build.package,
+        row,
+        strict_doc(read_text(h, binding)?)?,
+        digest,
+        read_text(h, rule)?,
+        read_text(h, "\(src).rule.json")?,
+    )?
+    copy_file(h, "\(src).json", "\(dir)/evidence.json")?
+    let proof = "\(head)/proofs/\(id)"
+    let image = "\(head)/images/\(id)"
+    let files = ["property.json", "rule.json", "evidence.json"]
+    let suffix = if producing {
+        property_proof(h, "\(dir)/project", base, r, build, id)?
+    } else {
+        if protected_file(h, image, 16777216)? != build.image {
+            return Error("\(id): image differs from candidate build")
+        }
+        for file in files {
+            if protected_file(h, "\(proof)/\(file)", 8388608)?
+                != string.as_bytes(read_text(h, "\(dir)/\(file)")?) {
+                return Error("\(id): stale or substituted \(file)")
+            }
+        }
+        protected_file(h, "\(proof)/proof.zst", 8388608)?
+    }
+    std.file.write(h.root, "\(dir)/proof.zst", suffix) ?=> |_| "cannot stage property proof"
+    let (
+        rc,
+        reply,
+    ) = recheck_reply(
+        h,
+        dir,
+        id, "\(build.dest)/image",
+        ["--property", clone(binding), "--rule", clone(rule)],
+    )?
+    if !rechecked(rc, reply, id, PROPERTY_THEOREM) {
+        return Error("\(id): property recheck failed (\(rc)): \(render(reply))")
+    }
+    if producing {
+        std.dir.create_dir(h.tools, proof) ?=> |_| "cannot create \(proof)"
+        std.file.write(h.tools, image, build.image) ?=> |_| "cannot publish \(image)"
+        for file in files {
+            let raw = read_text(h, "\(dir)/\(file)")?
+            std.file.write(h.tools, "\(proof)/\(file)", string.as_bytes(raw))
+                ?=> |_| "cannot publish \(file)"
+        }
+        std.file.write(h.tools, "\(proof)/proof.zst", suffix)
+            ?=> |_| "cannot publish property proof"
+    }
+    say(h, "PROVED \(id) \(PROPERTY_THEOREM) image \(build.digest) rule \(digest)")
+}
+
+fn executable_properties(
+    h: Host,
+    work: String,
+    base: String,
+    head: String,
+    old: Registry,
+    new: Registry,
+    producing: bool,
+) -> Result[(), String] waits {
+    let packages = property_packages(h, "target", base, old)?
+    if packages != property_packages(h, "candidate", head, new)? {
+        return Error("recipient property package set changed")
+    }
+    if list.is_empty(packages) {
+        return Ok(())
+    }
+    if old.digest != "08a24cdc6eaae6ba5ad04b557ca1b766e88559bb28ef1c85afd6bb893995f3ff"
+        || old.axioms != ["Classical.choice", "Quot.sound", "propext"]
+        || new.digest != old.digest
+        || policy_change(old, new) != "" {
+        return Error("unsupported executable property proof basis")
+    }
+    let root = "\(work)/properties"
+    let mut ids: List[String] = []
+    for c in new.claims {
+        list.push(mut ids, clone(c.id))
+    }
+    for i in 0u64 .. list.len(packages) {
+        let pkg = packages[i]
+        let approved = "\(root)/approved-\(i)"
+        snapshot(h, "target", base, pkg, approved)?
+        let recipient = strict_doc(read_text(h, "\(approved)/verify.json")?)?
+        let blobs = committed(h, "candidate", head, ["\(pkg)/verify.json"])?
+        let raw = string.from_utf8(clone(blobs[0])) ?=> |_| "invalid property manifest"
+        let rows = approved_properties(pkg, recipient, strict_doc(raw)?)?
+        let builds = build_package_images(h, "\(root)/pkg-\(i)", head, [clone(pkg)])?
+        for row in rows {
+            let id = required(row, "claim_id")?
+            if !token(id) || list.contains(ids, id) {
+                return Error("duplicate or invalid property ID \(id)")
+            }
+            list.push(mut ids, take id)
+            check_property(h, root, base, head, old, builds[0], approved, row, producing)?
+        }
+    }
+    Ok(())
+}

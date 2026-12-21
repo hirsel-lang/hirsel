@@ -191,6 +191,35 @@ the landing review process. Approval cannot override a failed proof.
 Exit 2 reports invalid inputs, checker refusals or execution errors. A local build, a list
 of selected claims or a previous recheck cannot confer admission.
 
+### Executable properties
+
+The same `lean produce` and `lean admission` commands enumerate the committed
+`<package>/verify.json` files on both sides. Packages in `contracts.json`
+keep their existing Lean claims. For other packages the accepted commit must
+already contain a nonempty `hirsel.verify.properties.v1` manifest whose
+`package` is the repository-relative package directory. Adding or removing
+a package or changing a requirement needs recipient review. There is no
+claim filter. The comparison covers every field, including the subject
+signature, full input domain, assumptions, predicate and expected outcome.
+
+The protected compiler builds the candidate with `verify --build-package`.
+It requires the placed evidence request to leave the ordinary image unchanged.
+The gate separately runs `verify --compile-rule` on the **accepted** package.
+The candidate's rule evidence must match those bytes and the single-property
+binding must match both the accepted requirement and the independently
+computed rule digest.
+
+For each property the producer elaborates the generated contract against the
+accepted Lean sources in an isolated project. It stages `property.json` and
+`rule.json` alongside `evidence.json` and `proof.zst` in the claim directory.
+The admission profile for `recheck` must allow `--build-package`,
+`--compile-rule` and `--recheck` in the protected checkout. Admission rebuilds
+from the exact commits, checks all three JSON files and the independent image,
+then passes the fresh inputs and submitted proof suffix to
+`verify --recheck --property … --rule …`. Even an equivalent implementation
+edit needs a successful kernel check of `CheckedIR.propertyProof` for the
+current evidence. A passing test run or a bounded replay cannot supply it.
+
 ### Explain a claim offline
 
 The staged verifier and the admission gate read the same complete package
