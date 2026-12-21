@@ -689,3 +689,123 @@ fn x86_native_wide_copy_keeps_two_counters_free() {
         assert(loops == 2)
     }
 }
+
+fn br_forward_source() -> String {
+    let source = swap(fc_source(), "fn main() -> i64", "pub fn main() -> Result[(), Exit]")
+    swap(source, "int.narrow(s1 + s2)", "assert(s1 + s2 == 50)\n    Ok(())")
+}
+
+fn br_forward_sites(rows: List[(String, u64, String)], body: u64) {
+    for row in rows {
+        if row.0 != "wrap_local" {
+            continue
+        }
+        let text = "{\"frame_bytes\":\(row.1)\(row.2)}"
+        region reg {
+            let Ok(doc) = std.json.parse(reg, text) else {
+                fail("frame JSON")
+            }
+            assert(inc_json_u64(doc, "/traffic/code_bytes") > 0)
+            assert(inc_json_u64(doc, "/forwarding/applied") == 1)
+            assert(inc_json_u64(doc, "/forwarding/missed") == 1)
+            let first = "/forwarding/sites/0"
+            let next = "/forwarding/sites/1"
+            assert(inc_json_u64(doc, "\(first)/body") == body)
+            assert(inc_json_u64(doc, "\(next)/body") == body)
+            assert(inc_json_u64(doc, "\(first)/call") == inc_json_u64(doc, "\(next)/call"))
+            assert(inc_json_u64(doc, "\(first)/pass") == 0)
+            assert(inc_json_u64(doc, "\(next)/pass") == 1)
+            assert(inc_json_str(doc, "\(first)/outcome") == "applied")
+            assert(inc_json_str(doc, "\(next)/outcome") == "missed")
+            assert(inc_json_str(doc, "\(next)/reason") == "short_reload")
+        }
+        return
+    }
+    fail("missing wrap_local")
+}
+
+fn br_forward_image(mut s: native.Session, m: source.syntax.Module, c: check.Checked) -> Bytes {
+    let shell = sd_noted_shell()
+    let Ok(read) = standalone.read_shell(member.X86_64Linux, shell) else {
+        fail("frame shell")
+    }
+    let pin = st_pin_for(read, None, 67108864)
+    let Ok(take image) = standalone.compile_standalone(mut s, m, c, [], shell, pin) else {
+        fail("frame compile")
+    }
+    take image
+}
+
+@test
+fn frame_census_forwarding_follows_the_published_link_across_trace_changes() -> Result[(), ()] {
+    // A resident check retains the body nodes needed for discovery hits.
+    let mut m = read_single(br_forward_source())
+    let mut sem = check.session()
+    let Ok((c, _)) = check.check_session(mut sem, mut m) else {
+        return Error(())
+    }
+    let mut s = native.session()
+    let plain = br_forward_image(mut s, m, c)
+    assert(option.is_none(view s.inputs.forwarding))
+    let Ok(quiet) = standalone.frame_census(m, c, s, plain, true) else {
+        return Error(())
+    }
+    for row in quiet {
+        assert(!string.contains(row.2, "\"forwarding\""))
+    }
+    native.configure_reports(mut s, false, true)
+    let traced = br_forward_image(mut s, m, c)
+    assert(plain == traced && s.inputs.reused > 0)
+    let Ok(rows) = standalone.frame_census(m, c, s, traced, true) else {
+        return Error(())
+    }
+    br_forward_sites(rows, wf_fn_index(m, "wrap_local"))
+    let again = br_forward_image(mut s, m, c)
+    assert(again == plain && s.inputs.lowered == 0)
+    assert(standalone.frame_census(m, c, s, again, true) == Ok(clone(rows)))
+    native.configure_reports(mut s, true, false)
+    let off = br_forward_image(mut s, m, c)
+    assert(off == plain && option.is_none(view s.inputs.forwarding))
+    assert(standalone.frame_census(m, c, s, off, true) == Ok(clone(quiet)))
+    Ok(())
+}
+
+// Release frame reports restore checked rows and encoded members, but lower
+// again for evidence. Cross the serialized revision boundary between sessions.
+fn br_release_frames(text: String, previous: Bytes) -> (Bytes, Bytes, List[(String, u64, String)]) {
+    let (take rows, take members, _) = release_rows(previous)
+    let mut cp = take rows
+    let mut m = read_single(text)
+    let mut count = 0u64
+    let Ok(c) = check.check_checkpoint_counted(mut cp, mut m, None, mut count) else {
+        fail("release check")
+    }
+    let mut s = native.incremental(code.describe(revision_fingerprint), take members)
+    native.configure_reports(mut s, false, true)
+    let image = br_forward_image(mut s, m, c)
+    if !list.is_empty(previous) {
+        assert(s.inputs.reused > 0 && s.inputs.reused == list.len(s.inputs.rows))
+    }
+    let codec: std.codec.Codec[(check.Checkpoint, native.Members, native.Lowering)] = std.codec.of()
+    let mut record: Bytes = []
+    let next = native.checkpoint(s)
+    let facts = native.take_lowering(mut s)
+    let Ok(()) = std.codec.encode(codec, mut record, (take cp, take next, take facts)) else {
+        fail("release save")
+    }
+    let Ok(take frames) = standalone.frame_census(m, c, s, image, true) else {
+        fail("release frames")
+    }
+    br_forward_sites(frames, wf_fn_index(m, "wrap_local"))
+    (take image, take record, take frames)
+}
+
+@test
+fn frame_census_forwarding_keeps_default_cold_and_warm_release_images_identical() {
+    let text = br_forward_source()
+    let (plain, _, _) = borrowed_release(text, [])
+    let (cold, saved, rows) = br_release_frames(text, [])
+    let (warm, _, replayed) = br_release_frames(text, saved)
+    assert(plain == cold && cold == warm)
+    assert(rows == replayed)
+}
