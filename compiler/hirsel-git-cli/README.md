@@ -2,7 +2,7 @@
 
 Build from the checkout with `hirsel build compiler/hirsel-git-cli --release --output target/hirsel-git`. Run the resulting executable inside a repository or pass a relative directory with `-C`. The process receives its current directory, arguments and standard streams. It has no network or program execution grant.
 
-## Compatibility matrix v2
+## Compatibility matrix v3
 
 The comparison version is Git 2.43.0. Both SHA-1 and SHA-256 are supported. Raw paths in tree objects are preserved byte for byte with `-z`.
 
@@ -14,6 +14,7 @@ The comparison version is Git 2.43.0. Both SHA-1 and SHA-256 are supported. Raw 
 | `cat-file` | `-t`, `-s`, `-e`, `-p`, explicit type and one expression | The explicit type must match. |
 | `cat-file --batch-all-objects` | `--batch-check`, `--batch-check=%(objectname)`, optional `--unordered` or `-Z` | Metadata reads verify the complete object. The client buffers the output. |
 | `ls-files` | `-c`, `--cached`, `-s`, `--stage`, `-u`, `--unmerged`, `-z` | All paths. Index versions 2 to 4 with checksums. Split and sparse indexes are unsupported. Index input and expanded path bytes each have a 128 MiB limit. |
+| `tag` | No arguments, `-l` or `--list` | Lists all UTF-8 tag names in byte order. Supports loose and packed refs, including symbolic tags. |
 | `ls-tree` | Optional `-z` and one tree or commit | One level. |
 
 The client reads the local object format. Other configuration, attributes, filters, hooks, remote transports, paths outside the granted directory, index and worktree editing are unsupported. Use disposable repositories for interoperability tests.
