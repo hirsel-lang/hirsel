@@ -1034,7 +1034,7 @@ text. `error.code` is `schema_refused` when the plan has a refusal,
 writes no snapshot, `not_a_place` when the package is not a Place, and the
 operator refusal's class when the host does not answer the snapshot.
 
-`hirsel fix [package-dir] [--maybe] [--placeholder] [--dry-run]` applies the
+`hirsel fix [package-dir] [--maybe] [--placeholder] [--dry-run] [--fixture NAME=DIR]` applies the
 fixes of a package's diagnostics to its files and checks it again, as
 [Applying fixes](diagnostics.md#prog-7-one-rule-one-site) specifies. It applies
 `safe` fixes only. `--maybe` also admits `maybe` fixes and `--placeholder` also
@@ -1044,6 +1044,12 @@ It checks each round's changed files together before it writes any of them, and
 writes nothing of a round that check refuses. After a run that wrote files, a
 last `check` request reads the files again. The command exits as `check` does
 for the files it leaves.
+
+A test is judged by the grants its own run gets, its `tests.runs` entry
+included. A missing grant gets a `tests.grants` fix only when no `tests.runs`
+entry replaces that test's grants; otherwise the diagnostic names the entry and
+offers no fix. `--fixture NAME=DIR` checks tests with fixture NAME bound, as
+`hirsel test --fixture` binds it.
 
 `--dry-run` makes the same rounds and checks and writes no file, `hirsel.lock`
 included. Its diagnostics and exit are those of the files the run would leave.
