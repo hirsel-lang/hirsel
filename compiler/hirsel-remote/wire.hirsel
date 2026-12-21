@@ -56,13 +56,20 @@ fn text(input: Bytes, span: std.http1.Span) -> Result[String, u16] {
     Ok(clone(value))
 }
 
+const CHUNK: u64 = 1048576
+
+pkg fn phase(c: Clock) -> Until {
+    At(c, std.clock.deadline_after_ms(host.mono_ns(c), 60000))
+}
+
 fn receive(
     mut reader: ReadHalf,
     access: Access,
     limit: u64,
-    until: Until,
+    c: Clock,
     admit: scoped fn(Request, u64) -> Result[(), u16],
 ) -> Result[Request, u16] waits {
+    let until = phase(c)
     let mut raw: Bytes = list.with_capacity(std.http1.HEAD_MAX)
     let mut h = std.http1.head()
     let mut cursor = std.http1.cursor()
@@ -127,9 +134,15 @@ fn receive(
     )
     admit(request, length)?
     let end = h.end + length
-    if list.len(raw) > end
-        || (std.net.read_exact_to(mut reader, mut raw, end, until) ?=> |_| 400u16) != Complete {
+    if list.len(raw) > end {
         return Error(400)
+    }
+    list.reserve(mut raw, end - list.len(raw))
+    while list.len(raw) < end {
+        let next = list.len(raw) + order.min(CHUNK, end - list.len(raw))
+        if (std.net.read_exact_to(mut reader, mut raw, next, phase(c)) ?=> |_| 400u16) != Complete {
+            return Error(400)
+        }
     }
     request.body = clone(list.slice(raw, h.end, end))
     Ok(take request)
@@ -140,17 +153,17 @@ pub fn serve_one(
     server: std.https.Server,
     token: Access,
     limit: u64,
-    until: Until,
+    c: Clock,
     admit: scoped fn(Request, u64) -> Result[(), u16],
     dispatch: scoped fn(Request) -> Result[Reply, u16] waits,
 ) -> Result[(), String] waits {
     let (
         take input,
         take output,
-    ) = std.https.handshake(take socket, server, until) ?=> |_| "TLS handshake failed"
+    ) = std.https.handshake(take socket, server, phase(c)) ?=> |_| "TLS handshake failed"
     let mut reader = take input
     let mut writer = take output
-    let answer = match receive(mut reader, token, limit, until, admit) {
+    let answer = match receive(mut reader, token, limit, c, admit) {
         Error(status) => reply(status),
         Ok(request) => match dispatch(request) {
             Error(code) => reply(code),
@@ -165,8 +178,21 @@ pub fn serve_one(
         string.push(mut header, "\(name): \(value)\r\n")
     }
     string.push(mut header, "\r\n")
-    std.net.send_all(mut writer, string.as_bytes(header), answer.body, until)
+    let size = list.len(answer.body)
+    let mut sent = order.min(CHUNK, size)
+    std.net.send_all(
+        mut writer,
+        string.as_bytes(header),
+        list.slice(answer.body, 0, sent),
+        phase(c),
+    )
         ?=> |_| "response write failed"
+    while sent < size {
+        let end = sent + order.min(CHUNK, size - sent)
+        std.net.send_all(mut writer, b"", list.slice(answer.body, sent, end), phase(c))
+            ?=> |_| "response write failed"
+        sent = end
+    }
     Ok(())
 }
 

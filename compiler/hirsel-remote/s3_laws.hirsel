@@ -70,35 +70,36 @@ fn depot_s3_path_style_sigv4_in(d: Dir) -> Result[(), String] waits {
     let c = load(host.read_only(d))?
     let key = result.unwrap(secret.seal(b"fixture-key", "kdf"))
     let denied = result.unwrap(secret.seal(b"fixture-key", "mac"))
-    let Error(500) = signed_request(c, denied, 0, "p-abc", [], false, None) else {
+    let Error(500) = signed_request(c, denied, 0, "p-abc", [], Read) else {
         fail("signed without derivation permission")
     }
     let vectors: List[
-        (bool, Option[String], String),
+        (Operation, String),
     ] = [
         (
-            false,
-            None,
+            Read,
             "AWS4-HMAC-SHA256 Credential=EXAMPLE/19700101/test1/s3/aws4_request, SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature=95fb797dd3afb8442dde6b8366713b1fca019af6518f933fb7f1f7939b5ff388",
         ),
         (
-            true,
-            None,
+            Partial(24, 32),
+            "AWS4-HMAC-SHA256 Credential=EXAMPLE/19700101/test1/s3/aws4_request, SignedHeaders=host;range;x-amz-content-sha256;x-amz-date, Signature=c347cc30dcfd44fec1e79ef47619797ea3e974c8f924e8a3e4b8493493df6bfd",
+        ),
+        (
+            Write(None),
             "AWS4-HMAC-SHA256 Credential=EXAMPLE/19700101/test1/s3/aws4_request, SignedHeaders=host;if-none-match;x-amz-content-sha256;x-amz-date, Signature=5733e2f68ff6d816e3aed321e3372d3f24c54d65021ab7c56daaa3e314932ab5",
         ),
         (
-            true,
-            Some("\"old\""),
+            Write(Some("\"old\"")),
             "AWS4-HMAC-SHA256 Credential=EXAMPLE/19700101/test1/s3/aws4_request, SignedHeaders=host;if-match;x-amz-content-sha256;x-amz-date, Signature=0010a6a7e40ec9c8a43845ae8f827d9700f43ff052a14ba25577688d14460205",
         ),
     ]
-    for (write, version, expected) in vectors {
-        let data = if write {
+    for (op, expected) in vectors {
+        let data = if let Write(_) = op {
             b"payload"
         } else {
             b""
         }
-        let req = signed_request(c, key, 0, "p-abc", data, write, version) ?=> |_| "signing failed"
+        let req = signed_request(c, key, 0, "p-abc", data, op) ?=> |_| "signing failed"
         assert(req.target == "/artifacts/p-abc")
         let h = view req.headers[list.len(req.headers) - 1]
         assert(h.name == "authorization")
@@ -110,7 +111,70 @@ fn depot_s3_path_style_sigv4_in(d: Dir) -> Result[(), String] waits {
         let _ = std.http_client.encode_request(mut wire_data, c.name, req) ?=> |_| "request refused"
         let raw = option.unwrap(string.view_utf8(wire_data))
         assert(string.contains(raw, "Host: objects.example.test\r\n"))
+        if let Partial(_, _) = op {
+            assert(string.contains(raw, "range: bytes=24-31\r\n"))
+        }
         assert(string.contains(raw, expected))
+    }
+    Ok(())
+}
+
+fn range_response(status: u16, span: String, take body: Bytes) -> client.Response {
+    let mut fields: Map[String, String] = map.new()
+    map.insert(mut fields, "etag", "\"opaque\"")
+    map.insert(mut fields, "content-range", clone(span))
+    client.Response(status, fields: take fields, body: take body)
+}
+
+@test
+fn depot_s3_forwards_only_bounded_pack_ranges() -> Result[(), String] {
+    let digest = std.sha256.hex(b"pack")
+    let mut req = wire.Request(method: "GET", path: "/m/p/\(digest)", fields: map.new(), body: [])
+    map.insert(mut req.fields, "range", "bytes=12815680-12815999")
+    let Ok(Some((hash, lo, end))) = store.pack_range(req, 134221824) else {
+        return Error("missing index range")
+    }
+    assert(hash == digest && lo == 12815680 && end == 12816000)
+    map.insert(mut req.fields, "range", "bytes=24-31")
+    let Ok(Some((_, first, stop))) = store.pack_range(req, 4096) else {
+        return Error("missing payload range")
+    }
+    let answer = partial_reply(
+        digest,
+        first,
+        stop,
+        4096,
+        range_response(206, "bytes 24-31/512", b"artifact"),
+    )
+        ?=> |_| "range refused"
+    assert(answer.status == 206 && answer.body == b"artifact")
+    assert(answer.headers == [("ETag", "\"\(digest)\""), ("Content-Range", "bytes 24-31/512")])
+    for span in [
+        "bytes 25-32/512",
+        "bytes 24-30/512",
+        "bytes 24-31/*",
+        "bytes 24-31/4097",
+        "bytes 24-31/31",
+    ] {
+        let Error(
+            502,
+        ) = partial_reply(digest, first, stop, 4096, range_response(206, span, b"artifact")) else {
+            fail("accepted unrelated range")
+        }
+    }
+    for response in [
+        range_response(200, "bytes 24-31/512", b"artifact"),
+        range_response(206, "bytes 24-31/512", b"short"),
+    ] {
+        let Error(502) = partial_reply(digest, first, stop, 4096, clone(response)) else {
+            fail("accepted incomplete or ignored range")
+        }
+    }
+    for invalid in ["bytes=4096-", "bytes=9-8", "bytes=1-2,4-5"] {
+        map.insert(mut req.fields, "range", clone(invalid))
+        let Error(416) = store.pack_range(req, 4096) else {
+            fail("forwarded invalid range")
+        }
     }
     Ok(())
 }

@@ -103,18 +103,17 @@ fn header(name: String, value: String) -> std.http_client.Header {
     std.http_client.Header(name: clone(name), value: Public(clone(string.as_bytes(value))))
 }
 
-// Only store.backed supplies keys, which are flat ASCII p- and c- names.
-// Sign the conditional header as well as the payload, date and endpoint.
+type Operation = Read | Partial(u64, u64) | Write(Option[String])
+
 fn signed_request(
     c: Config,
     key: Secret[Bytes],
     ms: u64,
     name: String,
     data: Bytes,
-    write: bool,
-    version: Option[String],
+    op: Operation,
 ) -> Result[std.http_client.Request, u16] {
-    let method = if write {
+    let method = if let Write(_) = op {
         "PUT"
     } else {
         "GET"
@@ -125,8 +124,13 @@ fn signed_request(
     let mut names = "host;"
     let mut fields = "host:\(c.name)\n"
     let mut headers: List[std.http_client.Header] = []
-    if write {
-        let (field, value) = match view version {
+    if let Partial(lo, end) = op {
+        let value = "bytes=\(lo)-\(end-1)"
+        string.push(mut fields, "range:\(value)\n")
+        string.push(mut names, "range;")
+        list.push(mut headers, header("range", value))
+    } else if let Write(version) = op {
+        let (field, value) = match version {
             Some(tag) => ("if-match", clone(tag)),
             None => ("if-none-match", "*"),
         }
@@ -167,16 +171,57 @@ fn exchange(
     key: Secret[Bytes],
     name: String,
     data: Bytes,
-    write: bool,
-    version: Option[String],
+    op: Operation,
     limit: u64,
 ) -> Result[client.Response, u16] waits {
-    let req = signed_request(c, key, host.wall_ms(clock), name, data, write, version)?
+    let req = signed_request(c, key, host.wall_ms(clock), name, data, op)?
     let until = std.clock.deadline_after_ms(host.mono_ns(clock), 60000)
     Ok(
         client.send_https(n, clock, c.address, c.name, c.name, c.trust, req, data, limit, until)
             ?=> |_| 502u16,
     )
+}
+
+fn partial_reply(
+    hash: String,
+    lo: u64,
+    end: u64,
+    limit: u64,
+    take reply: client.Response,
+) -> Result[wire.Reply, u16] {
+    if reply.status == 404 || reply.status == 416 {
+        return Error(reply.status)
+    }
+    if reply.status != 206 {
+        return Error(502)
+    }
+    let client.Response(body: take body, fields: take fields, ..) = take reply
+    let Some(tag) = map.get(fields, "etag") else {
+        return Error(502)
+    }
+    let Some(span) = map.get(fields, "content-range") else {
+        return Error(502)
+    }
+    let Some(
+        std.http_range.BytesRange(first, stop, Some(size)),
+    ) = std.http_range.parse_content_range(string.as_bytes(span)) else {
+        return Error(502)
+    }
+    if !string.starts_with(tag, "\"")
+        || !string.ends_with(tag, "\"")
+        || size > limit
+        || first != lo
+        || stop != order.min(end, size)
+        || list.len(body) != stop - first {
+        return Error(502)
+    }
+    // Immutable pack keys carry the whole-object digest. The client authenticates
+    // the signed index and record bytes independently of this HTTP validator.
+    Ok(wire.Reply(
+        status: 206,
+        headers: [("ETag", "\"\(hash)\""), ("Content-Range", "bytes \(first)-\(stop-1)/\(size)")],
+        body: take body,
+    ))
 }
 
 pub fn handle(
@@ -188,12 +233,16 @@ pub fn handle(
     limit: u64,
     req: wire.Request,
 ) -> Result[wire.Reply, u16] waits {
+    if let Some((hash, lo, end)) = store.pack_range(req, limit)? {
+        let reply = exchange(c, n, clock, key, "p-\(hash)", [], Partial(lo, end), end - lo)?
+        return partial_reply(hash, lo, end, limit, take reply)
+    }
     store.backed(
         signer,
         limit,
         req,
         scoped fn(name: String) -> Result[Option[(Bytes, String)], u16] waits {
-            let reply = exchange(c, n, clock, key, name, [], false, None, limit)?
+            let reply = exchange(c, n, clock, key, name, [], Read, limit)?
             if reply.status == 404 {
                 return Ok(None)
             }
@@ -211,7 +260,7 @@ pub fn handle(
             Ok(Some((take body, take tag)))
         },
         scoped fn(name: String, data: Bytes, version: Option[String]) -> Result[(), u16] waits {
-            let reply = exchange(c, n, clock, key, name, data, true, version, 65536)?
+            let reply = exchange(c, n, clock, key, name, data, Write(clone(version)), 65536)?
             match reply.status {
                 200 | 201 | 204 => Ok(()),
                 409 | 412 => Error(412),
