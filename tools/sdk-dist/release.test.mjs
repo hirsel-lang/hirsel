@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import {spawnSync} from 'node:child_process'
 import {createHash, generateKeyPairSync, sign, verify} from 'node:crypto'
-import {chmodSync, mkdtempSync, rmSync, writeFileSync} from 'node:fs'
+import {chmodSync, mkdtempSync, rmSync, symlinkSync, writeFileSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {join, resolve} from 'node:path'
 
@@ -89,6 +89,17 @@ try {
     check(signer, 'hirsel.release.record.v2\0', record, wire)
     const selection = [...trust, tag, digest(JSON.stringify(record)), json('record', wire)]
     assert.deepEqual(run(null, 'verify-record', ...selection), record)
+    const inspected = spawnSync(cli, ['inspect-record', ...trust, tag, 'record'], {cwd:work, encoding:'utf8'})
+    assert.equal(inspected.status, 0, inspected.stderr)
+    assert.equal(inspected.stdout, `{"record":${JSON.stringify(record)},"record_sha256":"${digest(JSON.stringify(record))}"}`)
+    run(/unauthorized/, 'sign-record', ...trust, key('rogue.der', rogue), tag, 'release')
+    run(/invalid release record/, 'inspect-record', ...trust, tag, json('forged', {...wire,signature:Buffer.alloc(64).toString('base64')}))
+    run(/invalid release record/, 'inspect-record', ...trust, tag, json('foreign', signed(rogue, 'hirsel.release.record.v2\0', record)))
+    run(/expected regular file/, 'verify-docs', ...trust, tag, compiler, 'absent')
+    symlinkSync('record', join(work, 'linked'))
+    run(/expected regular file/, 'verify-record', ...trust, tag, digest(JSON.stringify(record)), 'linked')
+    assert.deepEqual(run(null, 'verify-record', join(work, trust[0]), join(work, trust[1]), tag,
+        digest(JSON.stringify(record)), join(work, 'record')), record)
     assert.deepEqual(run(null, 'verify-archive', ...selection, host, file('archive', data)), entry)
     data[data.length-1] ^= 1
     run(/archive differs/, 'verify-archive', ...selection, host, file('archive', data))

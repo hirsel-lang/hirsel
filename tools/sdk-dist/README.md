@@ -44,6 +44,8 @@ The standalone `hirsel-release` tool signs and verifies [release statements](../
 and documentation manifests. Use a raw 32-byte root public key and an owner-only
 Ed25519 PKCS#8 DER file for signing. The tool reads regular files and refuses symlinks
 at the input filename. Archive verification streams the signed host's exact bytes.
+The SDK build and `self-host stage --distribution hirsel-release` produce the same
+commands from `release.hirsel`; only the file access differs.
 
 Build the candidate signer separately on the qualification host with
 `tools/sdk-dist/build.sh --candidate /absolute/path/to/hirsel-candidate`.
@@ -59,7 +61,7 @@ from the same checkout. Each stage writes the named program into the output
 directory. Publish only the installer and launcher as release assets.
 
 ```bash
-for program in hirsel-install hirsel-launcher fault-worker
+for program in hirsel-install hirsel-launcher hirsel-release fault-worker
 do
     "$HIRSEL" self-host stage --distribution "$program" --out target/programs
 done
