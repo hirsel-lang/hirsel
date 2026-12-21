@@ -117,6 +117,147 @@ fn direct_checkpoint_recomputes_constants_layout_and_effects() {
     assert(rs[0].span == r.span && rs[0].message == r.message)
 }
 
+fn lowering_revision(text: String, previous: Bytes) -> (Bytes, u64, u64) {
+    let codec: std.codec.Codec[(check.Checkpoint, native.Members, native.Lowering)] = std.codec.of()
+    let (
+        take rows,
+        take members,
+        take facts,
+    ): (check.Checkpoint, native.Members, native.Lowering) = if list.is_empty(previous) {
+        (check.no_checkpoint(), map.new(), native.no_lowering())
+    } else {
+        let Ok(take saved) = std.codec.decode(codec, previous) else {
+            fail("decode")
+        }
+        take saved
+    }
+    let mut cp = take rows
+    let mut m = inc_read_units([("", clone(text))])
+    let mut checked = 0u64
+    let Ok(c) = check.check_checkpoint_counted(mut cp, mut m, None, mut checked) else {
+        fail("check")
+    }
+    let mut code = native.incremental(code.describe(revision_fingerprint), take members)
+    native.resume_lowering(mut code, c, cp, take facts)
+    if let Error(why) = native.standalone_link(mut code, m, c, []) {
+        fail(why)
+    }
+    let Ok((take clean_m, take clean_c)) = st_check_source(text) else {
+        fail("fresh check")
+    }
+    let mut clean = native.one_shot()
+    if let Error(why) = native.standalone_link(mut clean, clean_m, clean_c, []) {
+        fail(why)
+    }
+    let Some(a) = native.checked_link(code) else {
+        fail("missing warm link")
+    }
+    let Some(b) = native.checked_link(clean) else {
+        fail("missing cold link")
+    }
+    inc_assert_parity(a, b)
+    let (_, probes) = lower.probe_work(code.inputs.probes)
+    let hits = code.inputs.replayed
+    assert(hits <= code.inputs.reused)
+    assert(code.inputs.lowered + hits == clean.inputs.lowered)
+    let next = native.checkpoint(code)
+    let mut data: Bytes = []
+    if let Error(
+        _,
+    ) = std.codec.encode(codec, mut data, (take cp, take next, native.take_lowering(mut code))) {
+        fail("encode")
+    }
+    (take data, hits, probes)
+}
+
+@test
+fn direct_lowering_replays_only_matching_abi_and_known_words() {
+    let base =
+        #|type Row { a: i64, b: i64, c: i64 }
+        #|fn early(x: i64) -> Row { leaf(x) }
+        #|fn leaf(x: i64) -> Row { Row(a: x, b: x + 1, c: 18) }
+        #|fn late(x: i64) -> Row { leaf(x) }
+        #|fn amount() -> i64 { 2 }
+        #|pub fn main() -> Result[(), Exit] { assert(early(amount()).c == late(3).c); Ok(()) }
+        #|
+    let (a, hits, probes) = lowering_revision(base, [])
+    assert(hits == 0 && probes == 0)
+    let edit = swap(base, "i64 { 2 }", "i64 { 5 }")
+    let (b, warm, known) = lowering_revision(edit, a)
+    assert(warm >= 3 && known == 3)
+    let changed = swap(edit, "c: 18", "c: 19")
+    let (d, invalidated, prefix) = lowering_revision(changed, b)
+    assert(invalidated == 0 && prefix == 1)
+    let layout = swap(changed, "a: i64, b: i64", "b: i64, a: i64")
+    let (_, members, plans) = lowering_revision(layout, d)
+    assert(members == 0 && plans == 0)
+}
+
+@test
+fn direct_lowering_preserves_helper_order_and_sites() {
+    let base =
+        #|fn count(xs: List[String]) -> u64 { let ys = clone(xs); list.len(ys) }
+        #|pub fn main() -> Result[(), Exit] { assert(count(["a", "b"]) == 2); Ok(()) }
+        #|
+    let (a, _, _) = lowering_revision(base, [])
+    let (b, hits, _) = lowering_revision(base, a)
+    assert(hits > 2)
+    let shifted = swap(base, "{ let ys", "{\n let ys")
+    let (_, shifted_hits, _) = lowering_revision(shifted, b)
+    assert(shifted_hits < hits)
+    let extra = "\(base)fn unused() -> i64 { 1 }\n"
+    let (d, moved, _) = lowering_revision(extra, b)
+    assert(moved == 0)
+    let (_, restored, _) = lowering_revision(base, d)
+    assert(restored == 0)
+}
+
+@test
+fn direct_lowering_requires_the_proven_member_fingerprint() {
+    let a =
+        #|fn value() -> u8 { 2u8 }
+        #|pub fn main() -> Result[(), Exit] { Error(Exit(status: value())) }
+        #|
+    let b = swap(a, "2u8", "5u8")
+    let (left, _, _) = lowering_revision(a, [])
+    let (right, _, _) = lowering_revision(b, [])
+    let codec: std.codec.Codec[(check.Checkpoint, native.Members, native.Lowering)] = std.codec.of()
+    let Ok((take cp, _, take facts)) = std.codec.decode(codec, left) else {
+        fail("left")
+    }
+    let Ok((_, take other, _)) = std.codec.decode(codec, right) else {
+        fail("right")
+    }
+    let mut crossed: Bytes = []
+    let Ok(()) = std.codec.encode(codec, mut crossed, (take cp, take other, take facts)) else {
+        fail("cross")
+    }
+    let (_, hits, _) = lowering_revision(a, crossed)
+    assert(hits == 1)
+}
+
+@test
+fn direct_lowering_tracks_transitive_revision_inputs() {
+    let source =
+        #|fn leaf() -> u64 { 4 }
+        #|fn root() -> u64 { leaf() }
+        #|fn unused() -> u64 { 7 }
+        #|pub fn main() -> Result[(), Exit] {
+        #|    let d = code.describe(root)
+        #|    let Some(raw) = code.revision(d) else { return Error(Exit(status: 1u8)) }
+        #|    assert(list.len(raw) == 32)
+        #|    Ok(())
+        #|}
+        #|
+    let (a, _, _) = lowering_revision(source, [])
+    let unrelated = swap(source, "{ 7 }", "{ 8 }")
+    let (b, warm, _) = lowering_revision(unrelated, a)
+    assert(warm > 0)
+    let changed = swap(unrelated, "{ 4 }", "{ 5 }")
+    let (_, hits, _) = lowering_revision(changed, b)
+    assert(hits == 0)
+}
+
 // Replay may intern Secret[u8] in one revision and Rc[u8] in another under the same
 // type ID, so every row variant needs its own tag in row_key, or the resolved proofs
 // that carry these keys would match across the two revisions.

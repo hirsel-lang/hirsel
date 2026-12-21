@@ -6,7 +6,7 @@ pub type Definition: key =
 
 type Digest = Inline[u32, 8]
 
-type Discovery {
+type Discovery: codec {
     environment: Digest,
     body: Digest,
     site: Option[String],
@@ -102,6 +102,9 @@ pub type Inputs {
     reach: Option[Reach],
     index: Map[u32, u64],
     lowered: u64,
+    replayed: u64,
+    namespace: Option[Digest],
+    proofs: Map[u32, SavedDiscovery],
     prior: Option[(Fingerprint, Members)],
     fingerprints: List[(u32, Digest)],
     reused: u64
@@ -176,6 +179,9 @@ fn inputs(object: bool) -> Inputs {
         reach: None,
         index: map.new(),
         lowered: 0,
+        replayed: 0,
+        namespace: None,
+        proofs: map.new(),
         prior: None,
         fingerprints: ir.empty_list(),
         reused: 0,
@@ -199,8 +205,7 @@ pub fn one_shot() -> Session {
     take s
 }
 
-// Authenticated checkpoints hold only unlinked members. Every request
-// still checks admission, lowers, walks the call graph and validates the link.
+// Members are unlinked. Admission, reachability and layout run on every miss.
 pub type Members = Map[u32, (Digest, Bytes)]
 
 pub type Fingerprint = StaticFn[fn(ir.Body, u8) -> Option[Inline[u32, 8]]]
@@ -212,20 +217,41 @@ pub fn incremental(fingerprint: Fingerprint, take previous: Members) -> Session 
 }
 
 fn cached_member(mut batch: Batch, id: u32, body: ir.Body) -> Option[member.Member] {
-    let Some((fingerprint, prior)) = view batch.next.prior else { return None }
-    let target = match batch.target {
+    let Some((fingerprint, _)) = view batch.next.prior else {
+        return None
+    }
+    let target = target_tag(batch.target)
+    let Some(digest) = (code.callable(fingerprint))(body, target) else {
+        return None
+    }
+    ir.push(mut batch.next.fingerprints, (id, digest))
+    stored_member(mut batch, id, digest)
+}
+
+fn target_tag(target: member.Target) -> u8 {
+    match target {
         member.X86_64Linux => 0u8,
         member.Aarch64Linux => 1u8,
         member.Aarch64Darwin => 2u8,
     }
-    let Some(digest) = (code.callable(fingerprint))(body, target) else { return None }
-    ir.push(mut batch.next.fingerprints, (id, digest))
-    let Some((saved, encoded)) = map.get(prior, id) else { return None }
-    if saved != digest { return None }
+}
+
+fn stored_member(mut batch: Batch, id: u32, digest: Digest) -> Option[member.Member] {
+    let Some((_, prior)) = view batch.next.prior else {
+        return None
+    }
+    let Some((saved, encoded)) = map.get(prior, id) else {
+        return None
+    }
+    if saved != digest {
+        return None
+    }
     let mut ok = true
     let mut pos = 0u64
     let item = decode_member(encoded, mut pos, id, batch.target, mut ok)
-    if !ok || pos != list.len(encoded) { return None }
+    if !ok || pos != list.len(encoded) {
+        return None
+    }
     batch.next.reused += 1
     Some(take item)
 }
@@ -316,21 +342,81 @@ fn append_digest(mut buf: Bytes, d: Digest) {
 
 // Planning can change a caller's ABI even when the checker reused its
 // body. Include every planned return word, borrowed header and cleanup mode.
-fn environment(headers: Digest, p: lower.Program) -> Digest {
+pkg fn environment(headers: Digest, p: lower.Program) -> Digest {
     let mut buf: Bytes = [0x53]
     append_digest(mut buf, headers)
-    ir.push(mut buf, if p.unwind { 1u8 } else { 0u8 })
-    ir.push(mut buf, match p.connections {
-        lower.NoConnections => 0u8,
-        lower.HostedConnections => 1u8,
-        lower.LocalConnections => 2u8,
-    })
-    ir.push(mut buf, if p.network_run { 2u8 } else if p.tasks { 1u8 } else { 0u8 })
-    ir.push(mut buf, if p.mixed_dir { 2u8 } else if p.served_dir { 1u8 } else { 0u8 })
-    ir.push(mut buf, if p.task_clock { 1u8 } else { 0u8 })
-    ir.push(mut buf, if p.task_random { 1u8 } else { 0u8 })
-    ir.push(mut buf, if p.has_isolate { 1u8 } else { 0u8 })
-    if let Some(root) = p.clock_root { ir.put_word_le(mut buf, root) }
+    ir.push(
+        mut buf,
+        if p.unwind {
+            1u8
+        } else {
+            0u8
+        },
+    )
+    ir.push(
+        mut buf,
+        match p.connections {
+            lower.NoConnections => 0u8,
+            lower.HostedConnections => 1u8,
+            lower.LocalConnections => 2u8,
+        },
+    )
+    ir.push(
+        mut buf,
+        if p.network_run {
+            2u8
+        } else if p.tasks {
+            1u8
+        } else {
+            0u8
+        },
+    )
+    ir.push(
+        mut buf,
+        if p.mixed_dir {
+            2u8
+        } else if p.served_dir {
+            1u8
+        } else {
+            0u8
+        },
+    )
+    ir.push(
+        mut buf,
+        if p.task_clock {
+            1u8
+        } else {
+            0u8
+        },
+    )
+    ir.push(
+        mut buf,
+        if p.task_random {
+            1u8
+        } else {
+            0u8
+        },
+    )
+    ir.push(
+        mut buf,
+        if p.has_isolate {
+            1u8
+        } else {
+            0u8
+        },
+    )
+    ir.put_word_le(mut buf, list.len(p.verifier_units))
+    for pinned in p.verifier_units {
+        ir.push(
+            mut buf,
+            if pinned {
+                1u8
+            } else {
+                0u8
+            },
+        )
+    }
+    ir.put_word_le(mut buf, option.unwrap_or(p.clock_root, check.NONE))
     ir.put_word_le(mut buf, p.state)
     ir.put_word_le(mut buf, p.static_shift)
     for i in 0u64 .. list.len(p.known) {
@@ -637,4 +723,179 @@ pub fn scoped_executable(
     let identity = check.digest_bytes(link.image)
     s.inputs.reach = Some(Reach(root: entry, declarations: take rows, members: take placed, link: identity))
     Ok(take image)
+}
+
+type SavedDiscovery: codec {
+    proof: Discovery,
+    edges: List[u32],
+    fingerprint: Digest
+}
+
+pub opaque type Lowering: codec {
+    probes: lower.Probes,
+    proofs: Map[u32, SavedDiscovery]
+}
+
+pub fn no_lowering() -> Lowering {
+    Lowering(probes: lower.probes(), proofs: map.new())
+}
+
+pub fn resume_lowering(
+    mut s: Session,
+    c: check.Checked,
+    checkpoint: check.Checkpoint,
+    take saved: Lowering,
+) {
+    if s.retain_ir || option.is_none(view s.inputs.prior) || lower.configured_launch(c) {
+        return
+    }
+    let Some(key) = check.lowering_headers(c, checkpoint) else {
+        return
+    }
+    let Lowering(probes: take probes, proofs: take proofs) = take saved
+    s.inputs.probes = take probes
+    s.inputs.proofs = take proofs
+    s.inputs.namespace = Some(key)
+}
+
+pub fn take_lowering(mut s: Session) -> Lowering {
+    Lowering(
+        probes: replace(mut s.inputs.probes, lower.probes()),
+        proofs: replace(mut s.inputs.proofs, map.new()),
+    )
+}
+
+// A single-core walk follows emitted references. The batched walk follows
+// IR references before encoding and must preserve that order on a hit.
+fn release_namespace(headers: Digest, target: member.Target, serial: bool) -> Digest {
+    let mut buf: Bytes = [target_tag(target)]
+    ir.push(
+        mut buf,
+        if serial {
+            1u8
+        } else {
+            0u8
+        },
+    )
+    append_digest(mut buf, headers)
+    check.digest_bytes(buf)
+}
+
+fn release_key(
+    m: source.syntax.Module,
+    c: check.Checked,
+    i: u64,
+    p: lower.Program,
+    prefix: Option[Digest],
+    mut marks: check.TypeMarks,
+) -> Option[Digest] {
+    let _ = prefix?
+    if i < list.len(c.signatures) {
+        if let Some(key) = ir.map_get(p.probe_keys, i) {
+            return Some(key)
+        }
+        check.release_body(m, c, i, mut marks)
+    } else if !p.unwind {
+        Some(check.resolved_helper(c, p.helpers[i - list.len(c.signatures)].1, mut marks))
+    } else {
+        None
+    }
+}
+
+fn replay_discovery(
+    s: Session,
+    mut batch: Batch,
+    m: source.syntax.Module,
+    c: check.Checked,
+    id: u32,
+    mut p: lower.Program,
+    mut prefix: Option[Digest],
+    key: Option[Digest],
+    mut marks: check.TypeMarks,
+) -> Option[member.Member] {
+    let mut current = prefix?
+    let body = key?
+    let Some(saved) = map.get(s.inputs.proofs, id) else {
+        return None
+    }
+    let proof = view saved.proof
+    if proof.environment != current || proof.body != body {
+        return None
+    }
+    let i: u64 = int.widen(id)
+    if let Some(site) = view proof.site {
+        if check.release_site(m, i, mut marks)? != site {
+            return None
+        }
+    }
+    let n = list.len(c.signatures)
+    for f in saved.edges {
+        if int.widen(f) >= n + list.len(p.helpers) + list.len(proof.additions) {
+            return None
+        }
+    }
+    let item = stored_member(mut batch, id, saved.fingerprint)?
+    for pair in proof.additions {
+        ir.push(mut p.helpers, pair)
+        current = extend(current, pair)
+    }
+    prefix = Some(current)
+    ir.push(mut batch.next.fingerprints, (id, saved.fingerprint))
+    ir.map_insert(mut batch.next.proofs, id, ir.dup(saved))
+    batch.next.replayed += 1
+    ir.map_insert(mut batch.next.index, id, list.len(batch.next.rows))
+    ir.push(mut batch.next.rows, input(definition(m, n, p, i), ir.empty()))
+    Some(take item)
+}
+
+fn save_discovery(
+    mut batch: Batch,
+    m: source.syntax.Module,
+    id: u32,
+    p: lower.Program,
+    start: u64,
+    mut prefix: Option[Digest],
+    key: Option[Digest],
+    body: ir.Body,
+    take edges: List[u32],
+    mut marks: check.TypeMarks,
+) {
+    let Some(before) = prefix else {
+        return
+    }
+    let mut current = before
+    for j in start .. list.len(p.helpers) {
+        current = extend(current, p.helpers[j])
+    }
+    prefix = Some(current)
+    let Some(digest) = key else {
+        return
+    }
+    let count = list.len(batch.next.fingerprints)
+    if count == 0 {
+        return
+    }
+    let (row, fingerprint) = batch.next.fingerprints[count - 1]
+    if row != id {
+        return
+    }
+    let site = if list.is_empty(body.sites) {
+        None
+    } else {
+        let Some(take at) = check.release_site(m, int.widen(id), mut marks) else {
+            return
+        }
+        Some(take at)
+    }
+    let proof = Discovery(
+        environment: before,
+        body: digest,
+        site: take site,
+        additions: ir.dup(ir.slice_list(p.helpers, start, list.len(p.helpers))),
+    )
+    ir.map_insert(
+        mut batch.next.proofs,
+        id,
+        SavedDiscovery(proof: take proof, edges: take edges, fingerprint),
+    )
 }

@@ -64,31 +64,76 @@ pub fn resolved_body(
 ) -> Option[Inline[u32, 8]] {
     if i >= list.len(c.body_nodes) || i >= list.len(c.local_base) { return None }
     let Some(nodes) = view c.body_nodes[i] else { return None }
+    resolved_nodes(m, c, i, nodes, mut seen, false)
+}
+
+// One-shot checks discard their syntax walks. Rebuild only demanded
+// walks and use the resident column and slot validation unchanged.
+pub fn release_body(
+    m: source.syntax.Module,
+    c: Checked,
+    i: u64,
+    mut seen: TypeMarks,
+) -> Option[Inline[u32, 8]] {
+    if i >= list.len(m.functions) || i >= list.len(c.local_base) || signature_only(m.functions[i]) {
+        return None
+    }
+    let mut nodes = checkpoint_nodes(m, i)
+    nodes.first_token = token_of(m, m.functions[i].body)
+    resolved_nodes(m, c, i, nodes, mut seen, true)
+}
+
+// A release checkpoint already binds the entire physical table.
+fn body_type(mut buf: Bytes, c: Checked, mut seen: TypeMarks, bound: bool, t: u32) {
+    if bound {
+        put_u32(mut buf, t)
+    } else {
+        physical_type(mut buf, c, mut seen, t)
+    }
+}
+
+fn resolved_nodes(
+    m: source.syntax.Module,
+    c: Checked,
+    i: u64,
+    nodes: BodyNodes,
+    mut seen: TypeMarks,
+    bound: bool,
+) -> Option[Inline[u32, 8]] {
     let base: u64 = int.widen(c.local_base[i])
     let end = function_local_end(c, i)
-    if base > end || end > list.len(c.local_ty) || end > list.len(c.local_mut) { return None }
+    if base > end || end > list.len(c.local_ty) || end > list.len(c.local_mut) {
+        return None
+    }
     let mut buf: Bytes = ir.empty_list()
     seen.key += 1
     put_u8(mut buf, 0x51)
     put_digest(mut buf, nodes.structure)
     put_u64(mut buf, end - base)
     for local in base .. end {
-        physical_type(mut buf, c, mut seen, c.local_ty[local])
+        body_type(mut buf, c, mut seen, bound, c.local_ty[local])
         put_bool(mut buf, c.local_mut[local])
     }
     put_u64(mut buf, list.len(nodes.exprs))
     for e in nodes.exprs {
         let j: u64 = int.widen(e)
         let k = c.kind[j]
+        if bound && k == CODE_REVISION && ir.map_contains(c.revision_errors, e) {
+            return None
+        }
         let raw_t = c.target[j]
-        physical_type(mut buf, c, mut seen, c.types[j])
+        body_type(mut buf, c, mut seen, bound, c.types[j])
         if k == CONSTANT && !c.constant[j] {
             // Inline initializers can read checked nodes outside this body.
             let cid: u64 = int.widen(raw_t)
             if list.is_empty(c.const_words[cid]) {
                 let x = m.constants[cid].value
-                if x.index == source.syntax.NO_BODY { return None }
-                let source.syntax.Literal(..) = source.syntax.expr(m, x) else { return None }
+                if x.index == source.syntax.NO_BODY {
+                    return None
+                }
+                let source.syntax.Literal(..) = source.syntax.expr(m, x) else {
+                    return None
+                }
             }
         }
         if let Some(plan) = map.get(c.formats, e) {
@@ -97,9 +142,14 @@ pub fn resolved_body(
                 if let FormatField(render: r, ..) = piece {
                     match r {
                         FormatInteger(field: f, size: s, byte: b, ..)
-                        | FormatFloat(field: f, size: s, byte: b, ..) => put_ids(mut buf, [f, s, b]),
+                            | FormatFloat(
+                                field: f,
+                                size: s,
+                                byte: b,
+                                ..,
+                            ) => put_ids(mut buf, [f, s, b]),
                         FormatChar(size: s, byte: b)
-                        | FormatAligned(padding: s, byte: b, ..) => put_ids(mut buf, [s, b]),
+                            | FormatAligned(padding: s, byte: b, ..) => put_ids(mut buf, [s, b]),
                         FormatBool(f) | FormatHex(f) => put_u32(mut buf, f),
                         FormatText => {}
                     }
@@ -108,22 +158,30 @@ pub fn resolved_body(
         }
         put_u8(mut buf, k)
         if k == CALL_VALUE {
-            physical_type(mut buf, c, mut seen, raw_t)
+            body_type(mut buf, c, mut seen, bound, raw_t)
         } else if is_local_expr(m, e, k, raw_t) {
             put_u32(mut buf, local_offset(raw_t, base, end)?)
         } else if k == CLOSURE {
             let lifted_id: u64 = int.widen(raw_t)
-            if lifted_id >= list.len(c.lifted) { return None }
+            if lifted_id >= list.len(c.lifted) {
+                return None
+            }
             let row = view c.lifted[lifted_id]
             let first: u64 = int.widen(row.first)
-            if first < base || first > end { return None }
+            if first < base || first > end {
+                return None
+            }
             put_u32(mut buf, raw_t)
             put_u32(mut buf, ir.narrow(first - base))
-            physical_type(mut buf, c, mut seen, row.ty)
+            body_type(mut buf, c, mut seen, bound, row.ty)
             put_u64(mut buf, list.len(row.captures))
-            for cap in row.captures { put_u32(mut buf, local_offset(cap, base, end)?) }
+            for cap in row.captures {
+                put_u32(mut buf, local_offset(cap, base, end)?)
+            }
             put_u64(mut buf, list.len(row.writes))
-            for w in row.writes { put_u32(mut buf, local_offset(w, base, end)?) }
+            for w in row.writes {
+                put_u32(mut buf, local_offset(w, base, end)?)
+            }
         } else {
             put_u32(mut buf, raw_t)
         }
@@ -145,7 +203,7 @@ pub fn resolved_body(
         let j: u64 = int.widen(p)
         let pk = c.pat_kind[j]
         let pt = c.pat_target[j]
-        physical_type(mut buf, c, mut seen, c.pat_ty[j])
+        body_type(mut buf, c, mut seen, bound, c.pat_ty[j])
         put_u8(mut buf, pk)
         if pk == patterns.P_BIND {
             put_u32(mut buf, local_offset(pt, base, end)?)
@@ -156,22 +214,33 @@ pub fn resolved_body(
         put_u64(mut buf, c.pat_high[j])
     }
     put_u64(mut buf, list.len(nodes.pat_fields))
-    for k in nodes.pat_fields { put_u32(mut buf, c.pat_field[int.widen(k)]) }
+    for k in nodes.pat_fields {
+        put_u32(mut buf, c.pat_field[int.widen(k)])
+    }
     put_u64(mut buf, list.len(nodes.args))
-    for a in nodes.args { put_u32(mut buf, c.arg_field[int.widen(a)]) }
+    for a in nodes.args {
+        put_u32(mut buf, c.arg_field[int.widen(a)])
+    }
 
     // Lowering also reads literal pieces between format fields and the token
     // before a pattern binding. Bind the complete block including those bytes.
     let first = source.syntax.token(m, nodes.first_token)
-    if first.kind != source.lex.LBRACE { return None }
+    if first.kind != source.lex.LBRACE {
+        return None
+    }
     let mut depth = 1u64
     for k in int.widen::[u32, u64](nodes.first_token) + 1 .. list.len(m.tokens) {
         let t = m.tokens[k]
-        if t.kind == source.lex.LBRACE { depth += 1 }
+        if t.kind == source.lex.LBRACE {
+            depth += 1
+        }
         if t.kind == source.lex.RBRACE {
             depth -= 1
             if depth == 0 {
-                ir.extend(mut buf, ir.slice_list(m.source, int.widen(first.span.start), source.lex.end(t.span)))
+                ir.extend(
+                    mut buf,
+                    ir.slice_list(m.source, int.widen(first.span.start), source.lex.end(t.span)),
+                )
                 return Some(digest_bytes(buf))
             }
         }
@@ -355,4 +424,15 @@ pub fn resolved_helper(c: Checked, ty: u32, mut seen: TypeMarks) -> Inline[u32, 
     seen.key += 1
     physical_type(mut buf, c, mut seen, ty)
     digest_bytes(buf)
+}
+
+pub fn release_site(m: source.syntax.Module, i: u64, mut marks: TypeMarks) -> Option[String] {
+    if i >= list.len(m.functions) || signature_only(m.functions[i]) {
+        return None
+    }
+    let first = source.syntax.token(m, token_of(m, m.functions[i].body))
+    if first.kind != source.lex.LBRACE {
+        return None
+    }
+    Some(source_site(m, mut marks.lines, first.span.start))
 }

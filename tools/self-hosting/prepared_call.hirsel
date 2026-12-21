@@ -7,6 +7,7 @@ pub type Counts {
     files: u64,
     checked_definitions: u64,
     rechecked: u64,
+    lowering_hits: (u64, u64),
     compiled: u64,
     reused: u64,
     source_bytes: u64,
@@ -41,6 +42,7 @@ pub fn unit_counts(units: List[source.syntax.Unit], root: String) -> Counts {
         files: files,
         checked_definitions: 0,
         rechecked: 0,
+        lowering_hits: (0, 0),
         compiled: 0,
         reused: 0,
         source_bytes: source_bytes,
@@ -790,47 +792,40 @@ fn input_refusal(root: String, why: String) -> PackageOutcome {
     Refused(take empty, [plain_diag("refusal", clone(why))])
 }
 
-// Bind a single last successful revision to this workspace and toolchain.
-// The source root deliberately changes on an edit. Per-body proofs, not
-// this locator, decide which checker rows and native members can be used.
 type Revision = (List[check.CachedBody], native.Members, String)
 
-// Keep the larger checker record off the exact-hit path. Its single slot
-// must match the source root in the authenticated member revision.
-fn checker_slot(identity: Bytes) -> (Bytes, Bytes) {
-    let scope = standalone.sha256_bytes(b"hirsel.build.checker.v1")
+type Proofs = (check.Checkpoint, native.Lowering)
+
+// Keep proofs off the exact-hit path. Both slots must name the same source root.
+fn proof_slot(identity: Bytes) -> (Bytes, Bytes) {
+    let scope = standalone.sha256_bytes(b"hirsel.build.proofs.v1")
     let mut key = clone(scope)
     list.append(mut key, identity)
     (take scope, standalone.sha256_bytes(key))
 }
 
-fn read_checker(
-    store: self_host.BuildCache,
-    identity: Bytes,
-    root: String,
-) -> check.Checkpoint waits {
-    let (scope, key) = checker_slot(identity)
+fn read_proofs(store: self_host.BuildCache, identity: Bytes, root: String) -> Proofs waits {
+    let (scope, key) = proof_slot(identity)
     if let Ok(Some((take data, _))) = self_host.cache_lookup(store, scope, key) {
-        let codec: std.codec.Codec[(String, check.Checkpoint)] = std.codec.of()
-        if let Ok((saved, take rows)) = std.codec.decode(codec, data) {
-            if saved == root {
-                return take rows
-            }
+        let codec: std.codec.Codec[(String, Proofs)] = std.codec.of()
+        if let Ok((saved, take rows)) = std.codec.decode(codec, data) && saved == root {
+            return take rows
         }
     }
-    check.no_checkpoint()
+    (check.no_checkpoint(), native.no_lowering())
 }
 
-fn write_checker(
+fn write_proofs(
     store: self_host.BuildCache,
     identity: Bytes,
     root: String,
-    take rows: check.Checkpoint,
+    take rows: Proofs,
 ) -> Result[(), String] waits {
-    let (scope, key) = checker_slot(identity)
-    let codec: std.codec.Codec[(String, check.Checkpoint)] = std.codec.of()
+    let (scope, key) = proof_slot(identity)
+    let codec: std.codec.Codec[(String, Proofs)] = std.codec.of()
     let mut data: Bytes = []
-    if let Ok(()) = std.codec.encode(codec, mut data, (clone(root), take rows)) {
+    let encoded = std.codec.encode(codec, mut data, (clone(root), take rows))
+    if result.is_ok(encoded) && list.len(data) <= 20971520 {
         let _ = self_host.cache_store(store, scope, key, data)?
     }
     Ok(())
@@ -963,7 +958,7 @@ fn compile_input(
     }
     let mut previous: native.Members = map.new()
     let mut rows: List[check.CachedBody] = []
-    let mut checkpoint = check.no_checkpoint()
+    let mut proofs = (check.no_checkpoint(), native.no_lowering())
     let record = release
         && instance_limit == None
         && !tests
@@ -1024,7 +1019,7 @@ fn compile_input(
                         (take bodies, take members, saved_root),
                     ) = std.codec.decode_at(codec, data, at) {
                         if record && !string.is_empty(saved_root) {
-                            checkpoint = read_checker(store, identity, saved_root)
+                            proofs = read_proofs(store, identity, saved_root)
                         }
                         rows = take bodies
                         previous = take members
@@ -1104,6 +1099,8 @@ fn compile_input(
             return input_refusal(root_hex, why)
         }
     }
+    let (take prior, take lowering) = take proofs
+    let mut checkpoint = take prior
     let outcome: Result[check.Checked, List[check.Refusal]] = if release && instance_limit != None {
         // Instance admission walks checked body edges. Keep them for this
         // request without resuming a prior checker or retaining its session.
@@ -1248,9 +1245,7 @@ fn compile_input(
         }
         pkg_grants = take ordered
     }
-    // A prepaid resource needs the scheduler even if no live grant was
-    // requested. Select the authenticated shell only after checking the
-    // constructors, keeping the program's authority list unchanged.
+    // Prepaid resources require a scheduler even without a live grant.
     let use_runtime = if let Some(s) = view shell {
         !s.fault_runtime
             && s.descriptor == descriptor_pin()
@@ -1372,9 +1367,10 @@ fn compile_input(
     } else {
         native.one_shot()
     }
-    // Keep checker discovery, fingerprinting and checkpoint writes identical.
-    // Even a member hit lowers the current body before consulting its digest.
     code.retain_ir = observe || (census && report_reach)
+    if record && !observe && !census {
+        native.resume_lowering(mut code, checked, checkpoint, take lowering)
+    }
     match emit_mode(mut code, "standalone", checked, req, foreign) {
         Ok(take image) => {
             if observe {
@@ -1391,6 +1387,7 @@ fn compile_input(
                     Error(why) => return Failed(70, "build evidence: \(why)"),
                 }
             }
+            counts.lowering_hits = (code.inputs.replayed, lower.probe_work(code.inputs.probes).1)
             counts.reused = code.inputs.reused
             counts.compiled = list.len(code.inputs.rows) - counts.reused
             let mut published: Option[Bytes] = None
@@ -1440,15 +1437,12 @@ fn compile_input(
                     replace(mut cache.sessions[latest].entries, [])
                 }
                 let keep = record && !list.is_empty(checkpoint.rounds)
-                let record = (
-                    take bodies,
-                    native.checkpoint(code),
-                    if keep {
-                        clone(root_hex)
-                    } else {
-                        ""
-                    },
-                )
+                let root = if keep {
+                    clone(root_hex)
+                } else {
+                    ""
+                }
+                let record = (take bodies, native.checkpoint(code), take root)
                 let mut encoded = std.codec.encode(header, mut data, artifact)
                 if result.is_ok(encoded) {
                     encoded = std.codec.encode(codec, mut data, record)
@@ -1468,14 +1462,9 @@ fn compile_input(
                 }
                 if let Some(store) = member_store(cache) {
                     if keep {
-                        if let Error(
-                            why,
-                        ) = write_checker(
-                            store,
-                            identity,
-                            root_hex,
-                            take checkpoint,
-                        ) && option.is_some(view cache.code_store) {
+                        let next = (take checkpoint, native.take_lowering(mut code))
+                        let wrote = write_proofs(store, identity, root_hex, take next)
+                        if let Error(why) = wrote && option.is_some(view cache.code_store) {
                             return Failed(65, "hirsel: --code-store: \(why)")
                         }
                     }
