@@ -377,8 +377,9 @@ string `Hirsel v2 public fixture ` followed by the label `root`, `record`, `next
    inventory. A stable release fails on any red. For a stable tag, wait for `validate / repro` to pass. `sign-release` requires the stable rebuild to match the
    published archive. Stable promotion rechecks the completed green Release workflow
    and its attested qualification receipt against the served Linux inventory.
-3. For a stable tag, build `hirsel-release` with
-   `hirsel self-host stage --distribution hirsel-release --out DIR` and run
+3. For a stable tag, build `hirsel-release` on the signing host using the
+   [standalone build instructions](../../tools/sdk-dist/README.md#standalone-installer-and-launcher).
+   Set `hirsel_release_binary` to the resulting `target/programs/hirsel-release` and run
    `tools/toolchain-dist/sign-release` as shown above. Keep the key on that host and pass
    its path as `--key`. Keep the signed output for the next step.
 4. On the signing host, make Python `botocore` available and provision the catalog's R2
