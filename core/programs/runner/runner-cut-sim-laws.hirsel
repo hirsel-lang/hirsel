@@ -1,0 +1,1332 @@
+// Seeded simulation of multi-store cuts. Every member, owner and sub-hub runs the real
+// `CutMember` and `cut_group_with` code; the simulation only schedules FIFO channels,
+// traffic and faults, and checks each completed cut against an oracle derived from the
+// send and receive steps alone.
+const SIM_SEEDS: u64 = 64u64
+
+const SIM_WAVES: u64 = 6u64
+
+const SIM_MARKER_MS: u64 = 5000u64
+
+const SIM_ROOT: u64 = 0u64
+
+const SIM_RIVAL: u64 = 1u64
+
+const SIM_FIRST_SUB_HUB: u64 = 2u64
+
+const SIM_START_NS: u64 = 1000000000u64
+
+const ST_OK: u64 = 0u64
+
+const ST_BUSY: u64 = 1u64
+
+const ST_ABANDONED: u64 = 2u64
+
+const ST_INFLIGHT_FULL: u64 = 3u64
+
+const ST_UNAVAILABLE: u64 = 4u64
+
+const ST_MEMBER_CRASH: u64 = 5u64
+
+const ST_OWNER_CRASH: u64 = 6u64
+
+const ST_ROUTE_DROP: u64 = 7u64
+
+const ST_LOST_ABANDON: u64 = 8u64
+
+const ST_TIME_JUMP: u64 = 9u64
+
+const ST_RIVAL_WAVE: u64 = 10u64
+
+const ST_RECORDED: u64 = 11u64
+
+const ST_DEEP_OK: u64 = 12u64
+
+const ST_COUNT: u64 = 13u64
+
+type SimRng {
+    state: u64,
+}
+
+fn sim_next(mut g: SimRng) -> u64 {
+    let out = store.splitmix64(g.state)
+    g.state = int.wrapping_add(g.state, 0x9E3779B97F4A7C15u64)
+    out
+}
+
+fn sim_below(mut g: SimRng, n: u64) -> u64 {
+    sim_next(mut g) % n
+}
+
+fn sim_chance(mut g: SimRng, percent: u64) -> bool {
+    sim_below(mut g, 100u64) < percent
+}
+
+type SimProfile {
+    faults: bool,
+    rivals: bool,
+    bulk: bool,
+}
+
+type SimNode {
+    key: Bytes,
+    parent: u64,
+    hub: Option[u64],
+    inbound: List[u64],
+    outbound: List[u64],
+    initial: u64,
+}
+
+type SimHub {
+    depth: u64,
+    roster: List[u64],
+}
+
+type SimChan {
+    from: u64,
+    to: u64,
+    queue: List[Option[CutLawWireItem]],
+    head: u64,
+}
+
+type SimMsg {
+    from: u64,
+    to: u64,
+    amount: u64,
+    sent: u64,
+    delivered: Option[u64],
+}
+
+type Sim {
+    seed: u64,
+    depth: u64,
+    rng: SimRng,
+    r: Random,
+    step: u64,
+    nodes: List[SimNode],
+    members: List[CutMember],
+    hubs: List[SimHub],
+    owners: List[Option[store.Db]],
+    owner_clocks: List[Clock],
+    next_counters: List[u64],
+    independent: List[u64],
+    hands: List[ClockHand],
+    now: List[u64],
+    chans: List[SimChan],
+    msgs: List[SimMsg],
+    balance: List[u64],
+    begins: List[Map[CutEpoch, u64]],
+    completed: List[List[CutEpoch]],
+    stamps: List[CutEpoch],
+    last_done: List[CutEpoch],
+    marks: List[Inline[CutEpoch, 4]],
+    total: u64,
+    faults: bool,
+    rivals: bool,
+    bulk: bool,
+    rival_depth: u64,
+    reserve: u64,
+    stats: List[u64],
+    last_refusal: String,
+}
+
+fn sim_push_u64(mut s: String, v: u64) {
+    let mut digits: Bytes = list.new()
+    let mut x = v
+    loop {
+        list.push(mut digits, int.truncate(48u64 + x % 10u64))
+        x = x / 10u64
+        if x == 0u64 {
+            break
+        }
+    }
+    let n = list.len(digits)
+    let mut out: Bytes = list.with_capacity(n)
+    for i in 0u64 .. n {
+        list.push(mut out, digits[n - 1u64 - i])
+    }
+    string.push(mut s, result.unwrap(string.from_utf8(take out)))
+}
+
+fn sim_fail(sim: Sim, what: String) -> Never {
+    let mut line = string.from("cut sim seed ")
+    sim_push_u64(mut line, sim.seed)
+    string.push(mut line, " step ")
+    sim_push_u64(mut line, sim.step)
+    string.push(mut line, ": ")
+    string.push(mut line, what)
+    fail(take line)
+}
+
+fn sim_count(mut sim: Sim, which: u64) {
+    sim.stats[which] = sim.stats[which] + 1u64
+}
+
+fn sim_key(i: u64) -> Bytes {
+    let mut k: Bytes = list.with_capacity(2u64)
+    list.push(mut k, 110u8)
+    list.push(mut k, int.truncate(i))
+    take k
+}
+
+fn sim_node_of(sim: Sim, key: Bytes) -> u64 {
+    for i in 0u64 .. list.len(sim.nodes) {
+        if sim.nodes[i].key == key {
+            return i
+        }
+    }
+    sim_fail(sim, "unknown member key")
+}
+
+fn sim_has(items: List[u64], x: u64) -> bool {
+    for i in 0u64 .. list.len(items) {
+        if items[i] == x {
+            return true
+        }
+    }
+    false
+}
+
+fn sim_chan_of(sim: Sim, from: u64, to: u64) -> u64 {
+    for i in 0u64 .. list.len(sim.chans) {
+        if sim.chans[i].from == from && sim.chans[i].to == to {
+            return i
+        }
+    }
+    sim_fail(sim, "marker sent on a channel the topology does not have")
+}
+
+fn sim_shuffle(mut g: SimRng, mut items: List[u64]) {
+    let n = list.len(items)
+    if n < 2u64 {
+        return
+    }
+    for i in 0u64 .. n - 1u64 {
+        let j = i + sim_below(mut g, n - i)
+        list.swap(mut items, i, j)
+    }
+}
+
+fn sim_preorder(
+    hubs: List[SimHub],
+    nodes: List[SimNode],
+    h: u64,
+    mut pre: List[u64],
+    mut next: u64,
+) {
+    for i in 0u64 .. list.len(hubs[h].roster) {
+        let n = hubs[h].roster[i]
+        pre[n] = next
+        next = next + 1u64
+        match nodes[n].hub {
+            Some(sub) => sim_preorder(hubs, nodes, sub, mut pre, mut next),
+            None => {},
+        }
+    }
+}
+
+fn sim_add_node(
+    mut nodes: List[SimNode],
+    mut hubs: List[SimHub],
+    parent: u64,
+    hub: Option[u64],
+    initial: u64,
+) -> u64 {
+    let n = list.len(nodes)
+    list.push(
+        mut nodes,
+        SimNode(key: sim_key(n), parent, hub, inbound: list.new(), outbound: list.new(), initial),
+    )
+    list.push(mut hubs[parent].roster, n)
+    n
+}
+
+// A channel x -> y may exist only if x is first asked for the wave before any nested
+// call that must wait for y starts: x precedes y in roster preorder or shares y's hub.
+// Sub-hub members take no inbound channels so a sub-hub's nested wave always starts on
+// its first request. A hub that also cuts on its own must cover every sender into its
+// subtree, or its wave waits on a marker from outside the roster that never comes.
+fn sim_channel_allowed(
+    nodes: List[SimNode],
+    pre: List[u64],
+    zone: List[u64],
+    x: u64,
+    y: u64,
+) -> bool {
+    if x == y || option.is_some(nodes[y].hub) || zone[x] != zone[y] && zone[y] != SIM_ROOT {
+        return false
+    }
+    pre[x] < pre[y] || nodes[x].parent == nodes[y].parent
+}
+
+// The outermost independently cut hub whose subtree holds `i`, or the root.
+fn sim_zone(nodes: List[SimNode], independent: List[u64], i: u64) -> u64 {
+    let mut zone = SIM_ROOT
+    let mut h = nodes[i].parent
+    while h != SIM_ROOT {
+        for k in independent {
+            if k == h {
+                zone = h
+            }
+        }
+        let mut up = SIM_ROOT
+        for node in nodes {
+            if node.hub == Some(h) {
+                up = node.parent
+            }
+        }
+        h = up
+    }
+    zone
+}
+
+fn sim_keys(nodes: List[SimNode], ids: List[u64]) -> List[Bytes] {
+    let mut out: List[Bytes] = list.with_capacity(list.len(ids))
+    for i in 0u64 .. list.len(ids) {
+        list.push(mut out, clone(nodes[ids[i]].key))
+    }
+    take out
+}
+
+fn sim_build(seed: u64, profile: SimProfile) -> Sim waits {
+    let mut g = SimRng(state: store.splitmix64(seed))
+    let leaves = 2u64 + seed % 7u64
+    let depth = 1u64 + (seed / 7u64) % 4u64
+    let branch = leaves >= 4u64 && sim_chance(mut g, 50u64)
+
+    let mut nodes: List[SimNode] = list.new()
+    let mut hubs: List[SimHub] = list.new()
+    list.push(mut hubs, SimHub(depth: 0u64, roster: list.new()))
+    list.push(mut hubs, SimHub(depth: 0u64, roster: list.new()))
+    let mut independent: List[u64] = list.new()
+    for j in 1u64 .. depth + 1u64 {
+        let h = list.len(hubs)
+        let parent = if j == 1u64 {
+            SIM_ROOT
+        } else {
+            h - 1u64
+        }
+        list.push(mut hubs, SimHub(depth: j, roster: list.new()))
+        let initial = 40u64 + sim_below(mut g, 80u64)
+        let _ = sim_add_node(mut nodes, mut hubs, parent, Some(h), initial)
+    }
+    list.push(mut independent, SIM_FIRST_SUB_HUB)
+    let deepest = SIM_FIRST_SUB_HUB + depth - 1u64
+    let mut branch_hub = deepest
+    if branch {
+        branch_hub = list.len(hubs)
+        list.push(mut hubs, SimHub(depth: 1u64, roster: list.new()))
+        let initial = 40u64 + sim_below(mut g, 80u64)
+        let _ = sim_add_node(mut nodes, mut hubs, SIM_ROOT, Some(branch_hub), initial)
+        list.push(mut independent, branch_hub)
+    }
+    let tree_hubs = list.len(hubs) - 1u64
+    for l in 0u64 .. leaves {
+        let target = if l == 0u64 {
+            deepest
+        } else if l == 1u64 && branch {
+            branch_hub
+        } else {
+            let pick = sim_below(mut g, tree_hubs)
+            if pick == 0u64 {
+                SIM_ROOT
+            } else {
+                pick + 1u64
+            }
+        }
+        let initial = 40u64 + sim_below(mut g, 80u64)
+        let _ = sim_add_node(mut nodes, mut hubs, target, None, initial)
+    }
+    for h in 0u64 .. list.len(hubs) {
+        sim_shuffle(mut g, mut hubs[h].roster)
+    }
+    let n = list.len(nodes)
+    for i in 0u64 .. n {
+        list.push(mut hubs[SIM_RIVAL].roster, i)
+    }
+    sim_shuffle(mut g, mut hubs[SIM_RIVAL].roster)
+
+    let mut pre: List[u64] = list.new()
+    list.fill(mut pre, n, 0u64)
+    let mut next = 0u64
+    sim_preorder(hubs, nodes, SIM_ROOT, mut pre, mut next)
+
+    let mut zone: List[u64] = list.with_capacity(n)
+    for i in 0u64 .. n {
+        list.push(mut zone, sim_zone(nodes, independent, i))
+    }
+    let mut chans: List[SimChan] = list.new()
+    for x in 0u64 .. n {
+        for y in 0u64 .. n {
+            if sim_channel_allowed(nodes, pre, zone, x, y) && sim_chance(mut g, 35u64) {
+                list.push(mut chans, SimChan(from: x, to: y, queue: list.new(), head: 0u64))
+                list.push(mut nodes[x].outbound, y)
+                list.push(mut nodes[y].inbound, x)
+            }
+        }
+    }
+
+    let (c, take hand) = provide.clock(SIM_START_NS, 1000000u64)
+    let r = provide.random(seed)
+    let mut members: List[CutMember] = list.with_capacity(n)
+    let mut balance: List[u64] = list.with_capacity(n)
+    let mut begins: List[Map[CutEpoch, u64]] = list.with_capacity(n)
+    let mut completed: List[List[CutEpoch]] = list.with_capacity(n)
+    let mut stamps: List[CutEpoch] = list.with_capacity(n)
+    let mut last_done: List[CutEpoch] = list.with_capacity(n)
+    let mut marks: List[Inline[CutEpoch, 4]] = list.with_capacity(n)
+    let mut total = 0u64
+    for i in 0u64 .. n {
+        let member = result
+            .unwrap(cut_law_member(
+            c,
+            r,
+            clone(nodes[i].key),
+            nodes[i].initial,
+            sim_keys(nodes, nodes[i].inbound),
+            sim_keys(nodes, nodes[i].outbound),
+        ))
+        list.push(mut members, take member)
+        list.push(mut balance, nodes[i].initial)
+        list.push(mut begins, map.new())
+        list.push(mut completed, list.new())
+        list.push(mut stamps, cut_epoch_none())
+        list.push(mut last_done, cut_epoch_none())
+        list.push(mut marks, [cut_epoch_none(); 4])
+        total += nodes[i].initial
+    }
+    let mut owners: List[Option[store.Db]] = list.new()
+    let mut owner_clocks: List[Clock] = list.new()
+    let mut next_counters: List[u64] = list.new()
+    let mut ids: List[Inline[u8, 16]] = list.new()
+    for _ in 0u64 .. list.len(hubs) {
+        let db = result.unwrap(cut_law_owner_db(c, r))
+        let id = cut_owner_id(db)
+        for other in ids {
+            if other == id {
+                fail("cut sim: two hubs share an owner id")
+            }
+        }
+        list.push(mut ids, id)
+        list.push(mut owners, Some(take db))
+        list.push(mut owner_clocks, c)
+        list.push(mut next_counters, 1u64)
+    }
+    let mut hands: List[ClockHand] = list.new()
+    list.push(mut hands, take hand)
+    let mut now: List[u64] = list.new()
+    list.push(mut now, SIM_START_NS)
+    let mut stats: List[u64] = list.new()
+    list.fill(mut stats, ST_COUNT, 0u64)
+    Sim(
+        seed,
+        depth,
+        rng: take g,
+        r,
+        step: 0u64,
+        nodes: take nodes,
+        members: take members,
+        hubs: take hubs,
+        owners: take owners,
+        owner_clocks: take owner_clocks,
+        next_counters: take next_counters,
+        independent: take independent,
+        hands: take hands,
+        now: take now,
+        chans: take chans,
+        msgs: list.new(),
+        balance: take balance,
+        begins: take begins,
+        completed: take completed,
+        stamps: take stamps,
+        last_done: take last_done,
+        marks: take marks,
+        total,
+        faults: profile.faults,
+        rivals: profile.rivals,
+        bulk: profile.bulk,
+        rival_depth: 0u64,
+        reserve: 0u64,
+        stats: take stats,
+        last_refusal: string.new(),
+    )
+}
+
+fn sim_began(sim: Sim, node: u64, e: CutEpoch) -> Option[u64] {
+    match map.get(sim.begins[node], e) {
+        Some(at) => Some(clone(at)),
+        None => None,
+    }
+}
+
+fn sim_watermark(marks: Inline[CutEpoch, 4], owner: Inline[u8, 16]) -> Option[u64] {
+    for i in 0u64 .. 4u64 {
+        if marks[i].counter != 0u64 && marks[i].owner_id == owner {
+            return Some(marks[i].counter)
+        }
+    }
+    None
+}
+
+// Runs after every protocol call on `node`: detects the wave it began, checks the
+// fence never regresses, and checks it pins exactly its completed cuts plus the open one.
+fn sim_observe(mut sim: Sim, node: u64) waits {
+    let Some(row) = result.unwrap(cut_member_row(sim.members[node])) else {
+        return
+    }
+    let old = sim.marks[node]
+    for i in 0u64 .. 4u64 {
+        if old[i].counter != 0u64 {
+            match sim_watermark(row.watermarks, old[i].owner_id) {
+                Some(now) => if now < old[i].counter {
+                    sim_fail(sim, "an owner watermark regressed")
+                },
+                None => sim_fail(sim, "an owner watermark slot was evicted"),
+            }
+        }
+    }
+    sim.marks[node] = row.watermarks
+    if !cut_epoch_same(row.stamp, sim.stamps[node]) {
+        if option.is_some(sim_began(sim, node, row.stamp)) {
+            sim_fail(sim, "a member began the same wave twice")
+        }
+        map.insert(mut sim.begins[node], row.stamp, sim.step)
+        sim.stamps[node] = row.stamp
+    }
+    let mut open = 0u64
+    if let Some(st) = view row.open {
+        open = 1u64
+        if !cut_epoch_same(st.epoch, row.stamp) {
+            sim_fail(sim, "the open wave is not the last wave the member began")
+        }
+        match sim_watermark(row.watermarks, st.epoch.owner_id) {
+            Some(n) => if n < st.epoch.counter {
+                sim_fail(sim, "an open wave sits above its owner's fence")
+            },
+            None => sim_fail(sim, "an open wave has no fence slot"),
+        }
+    }
+    if let Some(done) = view row.last_cut {
+        if !cut_epoch_same(done.epoch, sim.last_done[node]) {
+            if option.is_none(sim_began(sim, node, done.epoch)) {
+                sim_fail(sim, "a member completed a wave it never began")
+            }
+            list.push(mut sim.completed[node], done.epoch)
+            sim.last_done[node] = done.epoch
+        }
+    }
+    let pinned = map.len(sim.members[node].cut_snapshots)
+    if pinned != list.len(sim.completed[node]) + open {
+        sim_fail(sim, "a member pins a snapshot of a wave it neither holds open nor completed")
+    }
+}
+
+fn sim_post_markers(mut sim: Sim, from: u64, tos: List[Bytes], take sent: List[CutMarker]) {
+    let mut i = 0u64
+    for take m in take sent {
+        let to = sim_node_of(sim, tos[i])
+        let ch = sim_chan_of(sim, from, to)
+        list.push(mut sim.chans[ch].queue, Some(WireMark(take m)))
+        i += 1u64
+    }
+}
+
+fn sim_slot(mut sim: Sim, node: u64, take op: CutSlotOp) -> CutSlotAnswer waits {
+    sim.step += 1u64
+    let mut tos: List[Bytes] = list.new()
+    let mut sent: List[CutMarker] = list.new()
+    let answer = cut_slot_answer(
+        mut sim.members[node],
+        take op,
+        scoped fn(to: Bytes, take m: CutMarker) -> () waits {
+            list.push(mut tos, clone(to))
+            list.push(mut sent, take m)
+        },
+    )
+    sim_post_markers(mut sim, node, tos, take sent)
+    sim_observe(mut sim, node)
+    take answer
+}
+
+fn sim_deliver(mut sim: Sim, ch: u64) waits {
+    let head = sim.chans[ch].head
+    let item = option.unwrap(replace(mut sim.chans[ch].queue[head], None))
+    sim.chans[ch].head = head + 1u64
+    let x = sim.chans[ch].from
+    let y = sim.chans[ch].to
+    let from_key = clone(sim.nodes[x].key)
+    sim.step += 1u64
+    let mut tos: List[Bytes] = list.new()
+    let mut sent: List[CutMarker] = list.new()
+    match take item {
+        WireApp(take env) => {
+            let id: u64 = list.word_le(env.body, 0u64)
+            let mut credited = 0u64
+            let _ = result
+                .unwrap(cut_member_on_epoched(
+                mut sim.members[y],
+                from_key,
+                take env,
+                scoped fn(to: Bytes, take m: CutMarker) -> () waits {
+                    list.push(mut tos, clone(to))
+                    list.push(mut sent, take m)
+                },
+                scoped fn(
+                    mut db: store.Db,
+                    _from: Bytes,
+                    body: Bytes,
+                ) -> Result[(), store.Error] waits {
+                    let amount: u64 = list.word_le(body, 8u64)
+                    credited = amount
+                    let _ = cut_law_adjust_balance(mut db, amount, true)?
+                    Ok(())
+                },
+            ))
+            if credited != sim.msgs[id].amount {
+                sim_fail(sim, "a delivered message credited the wrong amount")
+            }
+            sim.msgs[id].delivered = Some(sim.step)
+            sim.balance[y] = sim.balance[y] + credited
+        },
+        WireMark(take m) => {
+            let _ = result
+                .unwrap(cut_member_on_marker(
+                mut sim.members[y],
+                take m,
+                scoped fn(to: Bytes, take m2: CutMarker) -> () waits {
+                    list.push(mut tos, clone(to))
+                    list.push(mut sent, take m2)
+                },
+            ))
+        },
+    }
+    sim_post_markers(mut sim, y, tos, take sent)
+    sim_observe(mut sim, y)
+}
+
+fn sim_deliver_any(mut sim: Sim) waits {
+    let mut ready = 0u64
+    for i in 0u64 .. list.len(sim.chans) {
+        if sim.chans[i].head < list.len(sim.chans[i].queue) {
+            ready += 1u64
+        }
+    }
+    if ready == 0u64 {
+        return
+    }
+    let mut pick = sim_below(mut sim.rng, ready)
+    for i in 0u64 .. list.len(sim.chans) {
+        if sim.chans[i].head < list.len(sim.chans[i].queue) {
+            if pick == 0u64 {
+                sim_deliver(mut sim, i)
+                return
+            }
+            pick -= 1u64
+        }
+    }
+}
+
+fn sim_drain(mut sim: Sim) waits {
+    for i in 0u64 .. list.len(sim.chans) {
+        while sim.chans[i].head < list.len(sim.chans[i].queue) {
+            sim_deliver(mut sim, i)
+        }
+    }
+}
+
+fn sim_transfer(mut sim: Sim, bulk: bool) waits {
+    let x = sim_below(mut sim.rng, list.len(sim.nodes))
+    let fan = list.len(sim.nodes[x].outbound)
+    if fan == 0u64 || sim.balance[x] == 0u64 {
+        return
+    }
+    let y = sim.nodes[x].outbound[sim_below(mut sim.rng, fan)]
+    let amount = 1u64 + sim_below(mut sim.rng, std.order.min(sim.balance[x], 9u64))
+    let _ = result.unwrap(cut_law_adjust_balance(mut sim.members[x].db, amount, false))
+    sim.step += 1u64
+    let id = list.len(sim.msgs)
+    let pad = if bulk {
+        12000u64 + sim_below(mut sim.rng, 30000u64)
+    } else {
+        0u64
+    }
+    let mut body: Bytes = list.with_capacity(16u64 + pad)
+    list.put_word_le(mut body, id)
+    list.put_word_le(mut body, amount)
+    for _ in 0u64 .. pad {
+        list.push(mut body, 7u8)
+    }
+    let env = result.unwrap(cut_member_send(sim.members[x], take body))
+    let ch = sim_chan_of(sim, x, y)
+    list.push(mut sim.chans[ch].queue, Some(WireApp(take env)))
+    list.push(mut sim.msgs, SimMsg(from: x, to: y, amount, sent: sim.step, delivered: None))
+    sim.balance[x] = sim.balance[x] - amount
+}
+
+fn sim_route_change(mut sim: Sim) waits {
+    let y = sim_below(mut sim.rng, list.len(sim.nodes))
+    let ins = list.len(sim.nodes[y].inbound)
+    let outs = list.len(sim.nodes[y].outbound)
+    if ins + outs == 0u64 {
+        return
+    }
+    let pick = sim_below(mut sim.rng, ins + outs)
+    let peer = if pick < ins {
+        sim.nodes[y].inbound[pick]
+    } else {
+        sim.nodes[y].outbound[pick - ins]
+    }
+    let peer_key = clone(sim.nodes[peer].key)
+    sim.step += 1u64
+    if result.unwrap(cut_member_route_changed(mut sim.members[y], peer_key)) {
+        sim_count(mut sim, ST_ROUTE_DROP)
+    }
+    sim_observe(mut sim, y)
+}
+
+fn sim_fresh_clock(mut sim: Sim) -> Clock {
+    let start = 1000u64 + sim_below(mut sim.rng, 1000u64)
+    let (c, take hand) = provide.clock(start, 1000000u64)
+    list.push(mut sim.hands, take hand)
+    list.push(mut sim.now, start)
+    c
+}
+
+// The member process dies and restarts on the same store with a fresh monotonic clock
+// that starts far below the old one. The harness keeps only the snapshots of completed
+// cuts so the oracle can still read them.
+fn sim_crash_member(mut sim: Sim) waits {
+    let y = sim_below(mut sim.rng, list.len(sim.nodes))
+    let c2 = sim_fresh_clock(mut sim)
+    let spare = result.unwrap(cut_law_member(c2, sim.r, b"spare", 0u64, list.new(), list.new()))
+    let old = list.set(mut sim.members, y, take spare)
+    let tables = CutMemberTables(
+        state: store.copy_env(old.state_table),
+        positions: store.copy_env(old.positions_table),
+    )
+    let CutMember(
+        key: take key,
+        db: take db,
+        inbound: take inbound,
+        outbound: take outbound,
+        cut_snapshots: take snaps,
+        ..,
+    ) = take old
+    let mut fresh = result
+        .unwrap(cut_member_open(
+        take key,
+        take db,
+        c2,
+        take tables,
+        take inbound,
+        take outbound,
+        false,
+    ))
+    for i in 0u64 .. list.len(sim.completed[y]) {
+        let e = sim.completed[y][i]
+        if let Some(s) = map.get(snaps, e) {
+            map.insert(mut fresh.cut_snapshots, e, clone(s))
+        }
+    }
+    let _ = list.set(mut sim.members, y, take fresh)
+    sim.step += 1u64
+    sim_count(mut sim, ST_MEMBER_CRASH)
+    sim_observe(mut sim, y)
+}
+
+fn sim_time_jump(mut sim: Sim) {
+    let delta = if sim_chance(mut sim.rng, 30u64) {
+        6000000000u64 + sim_below(mut sim.rng, 6000000000u64)
+    } else {
+        sim_below(mut sim.rng, 2000000000u64)
+    }
+    sim_advance(mut sim, delta)
+    sim_count(mut sim, ST_TIME_JUMP)
+}
+
+fn sim_advance(mut sim: Sim, delta: u64) {
+    for i in 0u64 .. list.len(sim.hands) {
+        sim.now[i] = sim.now[i] + delta
+        clock.advance_to(mut sim.hands[i], sim.now[i])
+    }
+}
+
+fn sim_step(mut sim: Sim) waits {
+    let roll = sim_below(mut sim.rng, 100u64)
+    if roll < 50u64 {
+        sim_deliver_any(mut sim)
+    } else if roll < 78u64 {
+        sim_transfer(mut sim, false)
+    } else if roll < 81u64 && sim.bulk {
+        sim_transfer(mut sim, true)
+    } else if roll < 85u64 && sim.faults {
+        sim_route_change(mut sim)
+    } else if roll < 87u64 && sim.faults {
+        sim_crash_member(mut sim)
+    } else if roll < 90u64 && sim.faults {
+        sim_time_jump(mut sim)
+    } else if roll < 95u64 && sim.rivals && sim.rival_depth == 0u64 {
+        sim_rival_wave(mut sim)
+    } else {
+        sim_deliver_any(mut sim)
+    }
+}
+
+fn sim_steps(mut sim: Sim, n: u64) waits {
+    for _ in 0u64 .. n {
+        sim_step(mut sim)
+    }
+}
+
+fn sim_resolve(
+    parent_key: Bytes,
+    at: places.ForkAt,
+    _m: places.CutMode,
+) -> Result[places.CutId, places.ForkRefused] waits {
+    let Version(v) = at else {
+        return Error(Unsupported)
+    }
+    Ok(cut_law_stub_cut_id(parent_key, v))
+}
+
+fn sim_config() -> CutGroupConfig {
+    let mut config = cut_group_config(b"owner")
+    config.poll_retry_ms = 0u64
+    config.resolve_retry_ms = 0u64
+    take config
+}
+
+fn sim_member_op(
+    mut sim: Sim,
+    caller: u64,
+    op: CutMemberOp,
+) -> Result[CutSlotAnswer, places.HubError] waits {
+    match view op {
+        CutMemberAbandon(key, epoch) => {
+            let node = sim_node_of(sim, key)
+            if sim.faults && sim_chance(mut sim.rng, 10u64) {
+                sim_count(mut sim, ST_LOST_ABANDON)
+                return Ok(SlotAbandonAck)
+            }
+            Ok(sim_slot(mut sim, node, SlotAbandon(epoch)))
+        },
+        CutMemberCall(key, req, _budget) => {
+            let n = sim_below(mut sim.rng, 4u64)
+            sim_steps(mut sim, n)
+            let node = sim_node_of(sim, key)
+            if sim.faults && sim_chance(mut sim.rng, 2u64) {
+                return Error(Unavailable)
+            }
+            let own = sim_slot(mut sim, node, SlotCut(clone(req)))
+            let refused = match view own {
+                SlotAbandoned => Some("abandoned"),
+                SlotRefused(RefuseBusy) => Some("busy"),
+                SlotRefused(RefuseWatermarksFull) => Some("watermarks full"),
+                SlotRefused(RefuseInflightFull) => Some("in-flight full"),
+                SlotRefused(RefuseUninstrumented) => Some("uninstrumented"),
+                SlotRefused(RefuseMalformed) => Some("malformed"),
+                SlotRefused(RefuseUnavailable) => Some("unavailable"),
+                _ => None,
+            }
+            if let Some(name) = refused {
+                let mut d = string.from(" after node ")
+                sim_push_u64(mut d, node)
+                string.push(mut d, " answered ")
+                string.push(mut d, name)
+                sim.last_refusal = take d
+            }
+            let Some(h) = sim.nodes[node].hub else {
+                return Ok(take own)
+            }
+            if sim.nodes[node].parent != caller {
+                return Ok(take own)
+            }
+            let leaf = match view own {
+                SlotLeaf(_) => true,
+                _ => false,
+            }
+            if !leaf {
+                return Ok(take own)
+            }
+            let nested = sim_hub_wave(mut sim, h, Some(req.epoch))
+            Ok(cut_slot_sub_hub_answer(take own, take nested))
+        },
+    }
+}
+
+fn sim_hub_wave(
+    mut sim: Sim,
+    h: u64,
+    parent: Option[CutEpoch],
+) -> Result[MultiCut, CutGroupRefused] waits {
+    let mut db = option.unwrap(replace(mut sim.owners[h], None))
+    let mut config = sim_config()
+    config.parent = parent
+    if option.is_some(parent) {
+        config.depth = sim.hubs[h].depth
+    }
+    if h == SIM_ROOT && sim.reserve > 0u64 {
+        config.answer_reserve_bytes = sim.reserve
+    }
+    let roster = sim_keys(sim.nodes, sim.hubs[h].roster)
+    let c = sim.owner_clocks[h]
+    let out = cut_group_with(
+        mut db,
+        c,
+        config,
+        roster,
+        SIM_MARKER_MS,
+        scoped fn(op: CutMemberOp) -> Result[CutSlotAnswer, places.HubError] waits {
+            sim_member_op(mut sim, h, op)
+        },
+        sim_resolve,
+    )
+    sim.owners[h] = Some(take db)
+    take out
+}
+
+fn sim_with_owner(mut sim: Sim, h: u64) -> Option[CutOwnerRow] waits {
+    let mut db = option.unwrap(replace(mut sim.owners[h], None))
+    let row = result.unwrap(cut_owner_row(mut db))
+    let own = cut_owner_id(db)
+    sim.owners[h] = Some(take db)
+    match take row {
+        Some(take r) => if r.owner_id == own {
+            Some(take r)
+        } else {
+            None
+        },
+        None => None,
+    }
+}
+
+// Every owner not on the call stack holds no open wave, and its counter only grows.
+fn sim_owners_settled(mut sim: Sim) waits {
+    for h in 0u64 .. list.len(sim.owners) {
+        if option.is_none(sim.owners[h]) {
+            continue
+        }
+        let Some(row) = sim_with_owner(mut sim, h) else {
+            continue
+        }
+        if option.is_some(row.open) {
+            sim_fail(sim, "an owner kept a wave open after its call returned")
+        }
+        if row.next_counter < sim.next_counters[h] {
+            sim_fail(sim, "an owner's wave counter went backwards")
+        }
+        sim.next_counters[h] = row.next_counter
+    }
+}
+
+fn sim_fresh_epoch(mut sim: Sim, h: u64, e: CutEpoch) {
+    let mut db = option.unwrap(replace(mut sim.owners[h], None))
+    let own = cut_owner_id(db)
+    sim.owners[h] = Some(take db)
+    if e.owner_id != own {
+        return
+    }
+    if e.counter < sim.next_counters[h] {
+        sim_fail(sim, "an owner reused a wave counter")
+    }
+}
+
+fn sim_settle(
+    mut sim: Sim,
+    h: u64,
+    take out: Result[MultiCut, CutGroupRefused],
+    conserve: bool,
+) waits {
+    match take out {
+        Ok(take cut) => {
+            sim_fresh_epoch(mut sim, h, cut.epoch)
+            sim_check_cut(mut sim, cut, conserve)
+            sim_count(mut sim, ST_OK)
+            if h == SIM_ROOT && sim.depth == CUT_GROUP_MAX_DEPTH {
+                sim_count(mut sim, ST_DEEP_OK)
+            }
+        },
+        Error(Busy) => sim_count(mut sim, ST_BUSY),
+        Error(Abandoned(e)) => {
+            sim_fresh_epoch(mut sim, h, e)
+            sim_count(mut sim, ST_ABANDONED)
+        },
+        Error(InflightFull) => sim_count(mut sim, ST_INFLIGHT_FULL),
+        Error(Member(_, Unavailable)) => sim_count(mut sim, ST_UNAVAILABLE),
+        Error(other) => {
+            let mut what = string.from(
+                "a wave ended with a refusal the simulation never provokes: ",
+            )
+            string.push(mut what, sim_refusal_name(other))
+            sim_fail(sim, take what)
+        },
+    }
+    sim_owners_settled(mut sim)
+}
+
+fn sim_refusal_name(e: CutGroupRefused) -> String {
+    match e {
+        Uninstrumented(_) => "uninstrumented",
+        TooMany => "too many",
+        Busy => "busy",
+        Abandoned(_) => "abandoned",
+        Member(_, _) => "member unavailable",
+        InflightFull => "in-flight full",
+        Unavailable => "unavailable",
+    }
+}
+
+fn sim_rival_wave(mut sim: Sim) waits {
+    let h = if sim_chance(mut sim.rng, 60u64) {
+        SIM_RIVAL
+    } else {
+        sim.independent[sim_below(mut sim.rng, list.len(sim.independent))]
+    }
+    if option.is_none(sim.owners[h]) {
+        return
+    }
+    sim.rival_depth += 1u64
+    let out = sim_hub_wave(mut sim, h, None)
+    sim_count(mut sim, ST_RIVAL_WAVE)
+    sim_settle(mut sim, h, take out, h == SIM_RIVAL)
+    sim.rival_depth -= 1u64
+}
+
+fn sim_log_ids(log: InflightLog, from: Bytes) -> List[u64] {
+    let mut ids: List[u64] = list.new()
+    for ch in log.channels {
+        if ch.from == from {
+            for body in ch.messages {
+                list.push(mut ids, list.word_le(body, 0u64))
+            }
+        }
+    }
+    take ids
+}
+
+fn sim_gather(
+    sim: Sim,
+    cut: MultiCut,
+    e: CutEpoch,
+    mut nodes: List[u64],
+    mut logs: List[InflightLog],
+) {
+    if !cut_epoch_same(cut.epoch, e) {
+        sim_fail(sim, "a nested cut carries another wave's epoch")
+    }
+    for mc in cut.members {
+        list.push(mut nodes, sim_node_of(sim, mc.key))
+        list.push(mut logs, clone(mc.inflight))
+    }
+    for sub in cut.nested {
+        sim_gather(sim, sub, e, mut nodes, mut logs)
+    }
+}
+
+// The oracle: a send is pre-cut iff it happened before its sender began the wave; a
+// receipt is in the receiver's cut iff it happened before the receiver began. Each
+// channel's in-flight log must be exactly the pre-cut sends the receiver had not
+// received, in send order, and each snapshot balance must match the steps before it.
+fn sim_check_cut(mut sim: Sim, cut: MultiCut, conserve: bool) waits {
+    let e = cut.epoch
+    let mut in_cut: List[u64] = list.new()
+    let mut logs: List[InflightLog] = list.new()
+    sim_gather(sim, cut, e, mut in_cut, mut logs)
+    let mut snapshot_sum = 0u64
+    let mut inflight_sum = 0u64
+    for i in 0u64 .. list.len(in_cut) {
+        let y = in_cut[i]
+        for j in 0u64 .. i {
+            if in_cut[j] == y {
+                sim_fail(sim, "a member appears twice in one cut")
+            }
+        }
+        let Some(by) = sim_began(sim, y, e) else {
+            sim_fail(sim, "a cut includes a member that never began the wave")
+        }
+        for ch in logs[i].channels {
+            let x = sim_node_of(sim, ch.from)
+            if !sim_has(sim.nodes[y].inbound, x) {
+                sim_fail(sim, "an in-flight log names a peer that is not an inbound channel")
+            }
+            for body in ch.messages {
+                let amount: u64 = list.word_le(body, 8u64)
+                inflight_sum += amount
+                sim_count(mut sim, ST_RECORDED)
+            }
+        }
+        for k in 0u64 .. list.len(sim.nodes[y].inbound) {
+            let x = sim.nodes[y].inbound[k]
+            let Some(bx) = sim_began(sim, x, e) else {
+                sim_fail(sim, "a cut completed although an upstream member never cut")
+            }
+            let mut want: List[u64] = list.new()
+            for id in 0u64 .. list.len(sim.msgs) {
+                if sim.msgs[id].from != x || sim.msgs[id].to != y {
+                    continue
+                }
+                let received = match sim.msgs[id].delivered {
+                    Some(d) => d < by,
+                    None => false,
+                }
+                if sim.msgs[id].sent < bx {
+                    if !received {
+                        list.push(mut want, id)
+                    }
+                } else if received {
+                    sim_fail(sim, "a post-cut send is reflected in the receiver's cut state")
+                }
+            }
+            let got = sim_log_ids(logs[i], sim.nodes[x].key)
+            if list.len(got) != list.len(want) {
+                sim_fail(sim, "an in-flight log differs from the undelivered pre-cut sends")
+            }
+            for m in 0u64 .. list.len(want) {
+                if got[m] != want[m] {
+                    sim_fail(sim, "an in-flight log differs from the undelivered pre-cut sends")
+                }
+            }
+        }
+        let pinned = match map.get(sim.members[y].cut_snapshots, e) {
+            Some(pin) => Some(clone(pin)),
+            None => None,
+        }
+        let Some(take snap) = take pinned else {
+            sim_fail(sim, "a completed member holds no snapshot of its cut")
+        }
+        let held = result.unwrap(cut_law_balance_at(mut sim.members[y].db, take snap))
+        let mut plus = sim.nodes[y].initial
+        let mut minus = 0u64
+        for id in 0u64 .. list.len(sim.msgs) {
+            if sim.msgs[id].from == y && sim.msgs[id].sent < by {
+                minus += sim.msgs[id].amount
+            }
+            if sim.msgs[id].to == y {
+                match sim.msgs[id].delivered {
+                    Some(d) => if d < by {
+                        plus += sim.msgs[id].amount
+                    },
+                    None => {},
+                }
+            }
+        }
+        if held != plus - minus {
+            sim_fail(sim, "a cut snapshot differs from the sends and receipts before the cut")
+        }
+        snapshot_sum += held
+    }
+    if conserve {
+        if list.len(in_cut) != list.len(sim.nodes) {
+            sim_fail(sim, "a full-roster cut misses a member")
+        }
+        if snapshot_sum + inflight_sum != sim.total {
+            sim_fail(sim, "tokens in snapshots and in-flight logs differ from the initial total")
+        }
+    }
+}
+
+// The owner process dies mid-wave and restarts with a fresh monotonic clock: the open
+// row refuses new waves until `cut_owner_recover` abandons it without reusing its counter.
+fn sim_owner_crash(mut sim: Sim, h: u64) waits {
+    let mut db = option.unwrap(replace(mut sim.owners[h], None))
+    let roster = sim_keys(sim.nodes, sim.hubs[h].roster)
+    let digest = cut_roster_digest(roster)
+    let tables = result.unwrap(cut_owner_tables(mut db))
+    let opened = result.unwrap(cut_owner_open(mut db, tables, None, roster, digest))
+    let CutOpened(e, _) = opened else {
+        sim_fail(sim, "a settled owner refused to open a wave")
+    }
+    sim.owners[h] = Some(take db)
+    sim_fresh_epoch(mut sim, h, e)
+    let mut db2 = option.unwrap(replace(mut sim.owners[h], None))
+    let passes = 1u64 + sim_below(mut sim.rng, 2u64)
+    for _ in 0u64 .. passes {
+        for i in 0u64 .. list.len(roster) {
+            if sim_chance(mut sim.rng, 70u64) {
+                let req = CutRequest(epoch: e, roster_digest: digest, deadline_ms: SIM_MARKER_MS)
+                let _ = sim_member_op(
+                    mut sim,
+                    h,
+                    CutMemberCall(clone(roster[i]), req, SIM_MARKER_MS),
+                )
+            }
+        }
+    }
+    if sim_chance(mut sim.rng, 30u64) {
+        let _ = result.unwrap(cut_owner_cas(mut db2, tables, e, CasSeal(list.new(), list.new())))
+    }
+    let c2 = sim_fresh_clock(mut sim)
+    sim.owner_clocks[h] = c2
+    let mut touched = 0u64
+    let early = cut_group_with(
+        mut db2,
+        c2,
+        sim_config(),
+        roster,
+        SIM_MARKER_MS,
+        scoped fn(_op: CutMemberOp) -> Result[CutSlotAnswer, places.HubError] waits {
+            touched += 1u64
+            Ok(SlotAbandonAck)
+        },
+        sim_resolve,
+    )
+    let refused_busy = match take early {
+        Error(Busy) => true,
+        _ => false,
+    }
+    if !refused_busy || touched != 0u64 {
+        sim_fail(sim, "an owner with an unrecovered open wave started another")
+    }
+    let recovered = result
+        .unwrap(cut_owner_recover(
+        mut db2,
+        scoped fn(op: CutMemberOp) -> Result[CutSlotAnswer, places.HubError] waits {
+            sim_member_op(mut sim, h, op)
+        },
+    ))
+    let same = match recovered {
+        Some(r) => cut_epoch_same(r, e),
+        None => false,
+    }
+    if !same {
+        sim_fail(sim, "recovery did not abandon the crashed wave")
+    }
+    let row = option.unwrap(result.unwrap(cut_owner_row(mut db2)))
+    if option.is_some(row.open) || row.next_counter != e.counter + 1u64 {
+        sim_fail(sim, "recovery left the wave open or moved the counter")
+    }
+    sim.owners[h] = Some(take db2)
+    sim_count(mut sim, ST_OWNER_CRASH)
+    sim_owners_settled(mut sim)
+}
+
+fn sim_bulk_wave(mut sim: Sim) waits {
+    let burst = 2u64 + sim_below(mut sim.rng, 3u64)
+    for _ in 0u64 .. burst {
+        sim_transfer(mut sim, true)
+    }
+    if sim_chance(mut sim.rng, 60u64) {
+        sim.reserve = 1500u64 + sim_below(mut sim.rng, 6000u64)
+    }
+    let out = sim_hub_wave(mut sim, SIM_ROOT, None)
+    sim.reserve = 0u64
+    sim_settle(mut sim, SIM_ROOT, take out, true)
+}
+
+// Once faults stop a wave may still meet a member that a stale stamp pulled into another
+// owner's wave; joining raised its watermark, so after that deadline the retry must land.
+fn sim_require_ok(mut sim: Sim, h: u64) waits {
+    for attempt in 0u64 .. 3u64 {
+        sim.last_refusal = string.new()
+        let out = sim_hub_wave(mut sim, h, None)
+        let busy = match view out {
+            Error(Busy) => true,
+            _ => false,
+        }
+        if busy && attempt < 2u64 {
+            sim_settle(mut sim, h, take out, true)
+            sim_advance(mut sim, 2u64 * CUT_GROUP_MAX_MARKER_DEADLINE_MS * 1000000u64)
+            sim_drain(mut sim)
+            continue
+        }
+        if let Error(refused) = view out {
+            let mut what = string.from("a wave after faults stopped was refused: ")
+            string.push(mut what, sim_refusal_name(refused))
+            string.push(mut what, sim.last_refusal)
+            sim_fail(sim, take what)
+        }
+        sim_settle(mut sim, h, take out, true)
+        return
+    }
+}
+
+fn sim_run_seed(seed: u64, profile: SimProfile, mut totals: List[u64]) waits {
+    let mut sim = sim_build(seed, profile)
+    for _ in 0u64 .. SIM_WAVES {
+        let quiet = sim_below(mut sim.rng, 12u64)
+        sim_steps(mut sim, quiet)
+        let roll = sim_below(mut sim.rng, 100u64)
+        if profile.faults && roll < 20u64 {
+            let h = if sim_chance(mut sim.rng, 50u64) {
+                SIM_ROOT
+            } else {
+                SIM_RIVAL
+            }
+            sim_owner_crash(mut sim, h)
+        } else if profile.bulk && roll < 50u64 {
+            sim_bulk_wave(mut sim)
+        } else if profile.rivals && roll < 35u64 {
+            sim_rival_wave(mut sim)
+        } else {
+            let out = sim_hub_wave(mut sim, SIM_ROOT, None)
+            sim_settle(mut sim, SIM_ROOT, take out, true)
+        }
+    }
+
+    sim.faults = false
+    sim.rivals = false
+    sim.bulk = false
+    sim_advance(mut sim, 2u64 * CUT_GROUP_MAX_MARKER_DEADLINE_MS * 1000000u64)
+    sim_drain(mut sim)
+    sim_require_ok(mut sim, SIM_ROOT)
+    sim_require_ok(mut sim, SIM_RIVAL)
+    for y in 0u64 .. list.len(sim.nodes) {
+        let row = option.unwrap(result.unwrap(cut_member_row(sim.members[y])))
+        if option.is_some(row.open) {
+            sim_fail(sim, "a member kept a wave open after recovery")
+        }
+    }
+    for i in 0u64 .. ST_COUNT {
+        totals[i] = totals[i] + sim.stats[i]
+    }
+}
+
+fn sim_run_seeds(base: u64, profile: SimProfile) -> List[u64] waits {
+    let mut totals: List[u64] = list.new()
+    list.fill(mut totals, ST_COUNT, 0u64)
+    for i in 0u64 .. SIM_SEEDS {
+        sim_run_seed(base + i, profile, mut totals)
+    }
+    take totals
+}
+
+@test
+fn cut_sim_interleaved_roots_conserve_tokens() -> Result[(), String] waits {
+    let totals = sim_run_seeds(0u64, SimProfile(faults: false, rivals: true, bulk: false))
+    assert(totals[ST_BUSY] > 0u64)
+    assert(totals[ST_RIVAL_WAVE] > 0u64)
+    assert(totals[ST_RECORDED] > 0u64)
+    assert(totals[ST_DEEP_OK] > 0u64)
+    Ok(())
+}
+
+@test
+fn cut_sim_crashes_drops_and_deadlines_recover() -> Result[(), String] waits {
+    let totals = sim_run_seeds(1000u64, SimProfile(faults: true, rivals: false, bulk: false))
+    assert(totals[ST_MEMBER_CRASH] > 0u64)
+    assert(totals[ST_OWNER_CRASH] > 0u64)
+    assert(totals[ST_ROUTE_DROP] > 0u64)
+    assert(totals[ST_LOST_ABANDON] > 0u64)
+    assert(totals[ST_ABANDONED] > 0u64)
+    assert(totals[ST_UNAVAILABLE] > 0u64)
+    assert(totals[ST_TIME_JUMP] > 0u64)
+    Ok(())
+}
+
+@test
+fn cut_sim_inflight_cap_refuses_and_recovers() -> Result[(), String] waits {
+    let totals = sim_run_seeds(2000u64, SimProfile(faults: false, rivals: false, bulk: true))
+    assert(totals[ST_INFLIGHT_FULL] > 0u64)
+    assert(totals[ST_RECORDED] > 0u64)
+    Ok(())
+}
+
+@test
+fn cut_sim_all_faults_together() -> Result[(), String] waits {
+    let totals = sim_run_seeds(3000u64, SimProfile(faults: true, rivals: true, bulk: true))
+    assert(totals[ST_BUSY] > 0u64)
+    assert(totals[ST_RECORDED] > 0u64)
+    assert(totals[ST_OWNER_CRASH] > 0u64)
+    assert(totals[ST_MEMBER_CRASH] > 0u64)
+    Ok(())
+}

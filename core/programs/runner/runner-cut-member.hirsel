@@ -654,7 +654,9 @@ fn cut_member_on_marker_tx(
         let dropped = cut_member_drop(mut tx, env, take current)?
         current = take dropped
     }
-    cut_member_force(mut tx, env, take current, epoch, roster_digest, true, from)
+    // Nested hubs reuse the parent epoch under their own roster, so a marker's digest names
+    // the sender's roster, not ours; only our hub's request may set it.
+    cut_member_force(mut tx, env, take current, epoch, roster_digest, false, from)
 }
 
 fn cut_member_on_message_tx(
@@ -695,7 +697,10 @@ fn cut_member_on_message_tx(
     cut_member_force(mut tx, env, take current, stamp, [0u8; 32], false, from)
 }
 
-fn cut_member_tx(mut tx: store.Tx, env: CutMemberEnv) -> Result[CutMemberOutcome, store.Error] {
+fn cut_member_event_tx(
+    mut tx: store.Tx,
+    env: CutMemberEnv,
+) -> Result[CutMemberOutcome, store.Error] {
     let row = match store.fetch(tx, env.state_table, 0u8)? {
         Some(take r) => take r,
         None => cut_member_empty_row(),
@@ -745,6 +750,22 @@ fn cut_member_tx(mut tx: store.Tx, env: CutMemberEnv) -> Result[CutMemberOutcome
     }
 }
 
+// The outcome and the wave left open once the event commits.
+fn cut_member_tx(
+    mut tx: store.Tx,
+    env: CutMemberEnv,
+) -> Result[(CutMemberOutcome, Option[CutEpoch]), store.Error] {
+    let outcome = cut_member_event_tx(mut tx, env)?
+    let open = match store.fetch(tx, env.state_table, 0u8)? {
+        Some(row) => match view row.open {
+            Some(st) => Some(st.epoch),
+            None => None,
+        },
+        None => None,
+    }
+    Ok((take outcome, open))
+}
+
 fn cut_member_peers(channels: List[CutChannel]) -> List[Bytes] {
     let mut peers: List[Bytes] = list.with_capacity(list.len(channels))
     for ch in channels {
@@ -770,19 +791,35 @@ fn cut_member_step(
         mut member.db,
         None,
         take env,
-        fn(mut tx: store.Tx, env: CutMemberEnv) -> Result[CutMemberOutcome, store.Error] {
+        fn(
+            mut tx: store.Tx,
+            env: CutMemberEnv,
+        ) -> Result[(CutMemberOutcome, Option[CutEpoch]), store.Error] {
             cut_member_tx(mut tx, env)
         },
     )?
-    let Committed(store.Done(value: take outcome, ticket: ticket, ..)) = take done else {
+    let Committed(store.Done(value: take stepped, ticket: ticket, ..)) = take done else {
         return Error(Io(Closed))
     }
     store.durable(mut member.db, ticket)?
-    match view outcome {
-        OutDropped(_) | OutDone(_, _) => {
+    let (take outcome, open) = take stepped
+    // A wave this process held open and no longer holds either completed, keeping its
+    // snapshot for the owner, or was dropped, abandoned or superseded, releasing its pin.
+    if let Some((held, _)) = member.open_end {
+        let kept = match open {
+            Some(e) => cut_epoch_same(e, held),
+            None => false,
+        }
+        if !kept {
             member.open_end = None
-        },
-        _ => {},
+            let completed = match view outcome {
+                OutDone(_, _) => true,
+                _ => false,
+            }
+            if !completed {
+                let _ = map.remove(mut member.cut_snapshots, held)
+            }
+        }
     }
     Ok(take outcome)
 }
