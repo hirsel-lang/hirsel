@@ -53,10 +53,30 @@ type Tracker {
     maps: List[ActiveMap],
     threads: List[ActiveThread],
     thread_pos: Map[u32, u64],
+    frame_caches: List[image.FrameCache],
 }
 
 fn new_tracker() -> Tracker {
-    Tracker(maps: list.new(), threads: list.new(), thread_pos: map.new())
+    Tracker(maps: list.new(), threads: list.new(), thread_pos: map.new(), frame_caches: list.new())
+}
+
+fn cached_frames_for_slot(
+    mut frame_caches: List[image.FrameCache],
+    main_img: image.Image,
+    aux_imgs: List[LoadedAux],
+    slot: u64,
+    address: u64,
+) -> Result[List[image.Symbolized], String] {
+    while list.len(frame_caches) < slot {
+        list.push(mut frame_caches, image.new_frame_cache())
+    }
+    let cidx = slot - 1
+    if slot == 1 {
+        image.frames_cached(main_img, mut frame_caches[cidx], address)
+    } else {
+        let aimg = view aux_imgs[slot - 2].img
+        image.frames_cached(aimg, mut frame_caches[cidx], address)
+    }
 }
 
 fn read_dir_bytes(d: Dir, p: String) -> Result[Bytes, String] waits {
@@ -363,7 +383,7 @@ fn default_symbolized() -> image.Symbolized {
 }
 
 fn unwind_sample_stack(
-    active_maps: List[ActiveMap],
+    mut tr: Tracker,
     main_img: image.Image,
     aux_imgs: List[LoadedAux],
     init_pc: u64,
@@ -390,13 +410,13 @@ fn unwind_sample_stack(
 
     while step_guard < 512 {
         step_guard += 1
-        let map_idx = find_active_map(active_maps, pc)
+        let map_idx = find_active_map(tr.maps, pc)
         let mut map_id_opt: Option[u64] = None
         let mut rel_pc_opt: Option[u64] = None
         let mut slot = 0u64
         let mut addr_opt: Option[u64] = None
         if let Some(mi) = map_idx {
-            let am = active_maps[mi]
+            let am = tr.maps[mi]
             map_id_opt = Some(am.id)
             let rel = pc - am.start
             rel_pc_opt = Some(rel)
@@ -437,12 +457,7 @@ fn unwind_sample_stack(
             break
         }
 
-        let syms = if slot == 1 {
-            image.frames(main_img, address)?
-        } else {
-            let aimg = view aux_imgs[slot - 2].img
-            image.frames(aimg, address)?
-        }
+        let syms = cached_frames_for_slot(mut tr.frame_caches, main_img, aux_imgs, slot, address)?
         if list.len(syms) == 0 {
             list.push(
                 mut frames,
@@ -609,8 +624,8 @@ fn unwind_sample_stack(
                     image.in_entry(aimg, address)
                 }
                 if entry_root {
-                    let next_has_img = match find_active_map(active_maps, next_pc) {
-                        Some(mi) => active_maps[mi].img_slot > 0,
+                    let next_has_img = match find_active_map(tr.maps, next_pc) {
+                        Some(mi) => tr.maps[mi].img_slot > 0,
                         None => false,
                     }
                     if !next_has_img {
@@ -708,7 +723,10 @@ fn note_source(mut n: SourceNotes, file: String, line: u32, digest: Option[Strin
         },
         None => {
             let i = list.len(n.files)
-            list.push(mut n.files, SourceFile(file: clone(file), digest: clone(digest), stale: false))
+            list.push(
+                mut n.files,
+                SourceFile(file: clone(file), digest: clone(digest), stale: false),
+            )
             map.insert(mut n.file_index, clone(file), i)
             i
         },
@@ -837,7 +855,12 @@ pub fn build_rolling_hprof(
     assemble_rolling(d, take bundle, obs_path, [])
 }
 
-fn assemble_rolling(d: Dir, take bundle: RollingBundle, obs_path: String, take meta: List[hprof_format.MetaEntry]) -> Result[Bytes, String] waits {
+fn assemble_rolling(
+    d: Dir,
+    take bundle: RollingBundle,
+    obs_path: String,
+    take meta: List[hprof_format.MetaEntry],
+) -> Result[Bytes, String] waits {
     let obs_raw = read_dir_bytes(d, obs_path)?
     let obs = decode_obs(obs_raw, true)?
     let Some(snapshot) = clone(obs.snapshot) else {
@@ -851,7 +874,13 @@ fn assemble_rolling(d: Dir, take bundle: RollingBundle, obs_path: String, take m
     rolling_profile(d, take bundle, Some(take obs), cut, take meta)
 }
 
-fn rolling_profile(d: Dir, take bundle: RollingBundle, take runtime: Option[RollingObs], cut: u64, take meta: List[hprof_format.MetaEntry]) -> Result[Bytes, String] waits {
+fn rolling_profile(
+    d: Dir,
+    take bundle: RollingBundle,
+    take runtime: Option[RollingObs],
+    cut: u64,
+    take meta: List[hprof_format.MetaEntry],
+) -> Result[Bytes, String] waits {
     // Load main image and provenance
     let main_bytes = read_dir_bytes(d, bundle.main_exe_file)?
     let main_obj = object.parse(main_bytes)?
@@ -898,7 +927,13 @@ fn rolling_profile(d: Dir, take bundle: RollingBundle, take runtime: Option[Roll
         }
     }
 
-    let imgs = ImageSet(main: take main_img, main_id: main_id, aux: take aux_imgs, slab: None, page: 0)
+    let imgs = ImageSet(
+        main: take main_img,
+        main_id: main_id,
+        aux: take aux_imgs,
+        slab: None,
+        page: 0,
+    )
     let mut notes = new_source_notes()
     let mut b = prof_import.new_builder(bundle.pid)
     b.hprof.meta = take meta
@@ -1008,13 +1043,7 @@ fn rolling_profile(d: Dir, take bundle: RollingBundle, take runtime: Option[Roll
                                     close_all_mappings(mut b, mut tr, rec.time)
                                 }
                                 let tid32: u32 = int.truncate(rec.tid)
-                                let _ = open_or_update_thread(
-                                    mut b,
-                                    mut tr,
-                                    tid32,
-                                    name,
-                                    rec.time,
-                                )
+                                let _ = open_or_update_thread(mut b, mut tr, tid32, name, rec.time)
                             }
                         },
                         record.ForkKind(parent_tid) => {
@@ -1022,13 +1051,7 @@ fn rolling_profile(d: Dir, take bundle: RollingBundle, take runtime: Option[Roll
                                 let ptid32: u32 = int.truncate(parent_tid)
                                 let pname = lookup_thread_name(tr, ptid32)
                                 let tid32: u32 = int.truncate(rec.tid)
-                                let _ = open_or_update_thread(
-                                    mut b,
-                                    mut tr,
-                                    tid32,
-                                    pname,
-                                    rec.time,
-                                )
+                                let _ = open_or_update_thread(mut b, mut tr, tid32, pname, rec.time)
                             }
                         },
                         record.ExitKind => {
@@ -1072,7 +1095,7 @@ fn rolling_profile(d: Dir, take bundle: RollingBundle, take runtime: Option[Roll
                                         sroot,
                                         sstatus,
                                     ) = unwind_sample_stack(
-                                        tr.maps,
+                                        mut tr,
                                         imgs.main,
                                         imgs.aux,
                                         samp.pc,
@@ -1196,7 +1219,11 @@ fn rolling_profile(d: Dir, take bundle: RollingBundle, take runtime: Option[Roll
     let finalized = prof_import.finalize(
         take b,
         prof_import.RunMetaInput(
-            capture_mode: if complete { "rolling" } else { "run" },
+            capture_mode: if complete {
+                "rolling"
+            } else {
+                "run"
+            },
             target: clone(bundle.target),
             cmdline: clone(bundle.cmdline),
             build_id: take build_id_str,

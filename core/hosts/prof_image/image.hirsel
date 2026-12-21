@@ -53,8 +53,8 @@ pub type Image {
     entry: Option[u64],
     direct_text: Option[u64],
     source_digests: Map[String, String],
-    dwarf: Option[dwarf_info.DwarfSections],
-    linked_dwarf: Option[dwarf_info.DwarfSections],
+    dwarf: Option[dwarf_info.DwarfIndex],
+    linked_dwarf: Option[dwarf_info.DwarfIndex],
     symbols: List[object.Symbol],
     segments: List[object.ExecSegment],
     slab: bool,
@@ -260,7 +260,9 @@ pub fn debug_candidates(
             }
         }
         if obj.format == object.MachO && list.len(id) == 16 {
-            let Some(name) = std.host_path.basename(image_path) else { return list.new() }
+            let Some(name) = std.host_path.basename(image_path) else {
+                return list.new()
+            }
             let dwarf = "Contents/Resources/DWARF/\(name)"
             return match search {
                 DebugDirectory(root) => [joined(root, dwarf)],
@@ -647,8 +649,8 @@ pub fn from_object(
 
     let mut source_digests: Map[String, String] = map.new()
     let mut remarks: List[SourceRemark] = list.new()
-    let mut dwarf: Option[dwarf_info.DwarfSections] = None
-    let mut linked_dwarf: Option[dwarf_info.DwarfSections] = None
+    let mut dwarf: Option[dwarf_info.DwarfIndex] = None
+    let mut linked_dwarf: Option[dwarf_info.DwarfIndex] = None
 
     if use_embedded {
         if let Some(
@@ -659,7 +661,7 @@ pub fn from_object(
         if let Some(sec_bytes) = object.section_uncompressed_bytes(raw, obj, REMARK_SECTION)? {
             remarks = parse_remarks_json(sec_bytes)?
         }
-        dwarf = Some(load_dwarf_sections(raw, obj, "")?)
+        dwarf = Some(dwarf_info.index(load_dwarf_sections(raw, obj, "")?))
     } else if let Some((dbg_obj, dbg_bytes)) = detached_opt {
         if let Some(
             sec_bytes,
@@ -671,9 +673,11 @@ pub fn from_object(
         ) = object.section_uncompressed_bytes(dbg_bytes, dbg_obj, REMARK_SECTION)? {
             remarks = parse_remarks_json(sec_bytes)?
         }
-        dwarf = Some(load_dwarf_sections(dbg_bytes, dbg_obj, "")?)
+        dwarf = Some(dwarf_info.index(load_dwarf_sections(dbg_bytes, dbg_obj, "")?))
         if option.is_some(object.find_section_index(dbg_obj, ".hirsel_native.debug_info")) {
-            linked_dwarf = Some(load_dwarf_sections(dbg_bytes, dbg_obj, ".hirsel_native")?)
+            linked_dwarf = Some(dwarf_info.index(
+                load_dwarf_sections(dbg_bytes, dbg_obj, ".hirsel_native")?,
+            ))
         }
     }
 
@@ -855,17 +859,23 @@ fn physical_function(raw: String) -> Function {
     make_function(raw, visible, None, false)
 }
 
-fn resolve_from_dwarf(
+pub type FrameCache {
+    dwarf: dwarf_info.LookupCache,
+    linked_dwarf: dwarf_info.LookupCache,
+    pcs: Map[u64, List[Symbolized]],
+}
+
+pub fn new_frame_cache() -> FrameCache {
+    FrameCache(dwarf: dwarf_info.new_cache(), linked_dwarf: dwarf_info.new_cache(), pcs: map.new())
+}
+
+fn finish_dwarf_frames(
     img: Image,
-    secs: dwarf_info.DwarfSections,
-    address: u64,
+    resolved: List[dwarf_info.ResolvedFrame],
     physical: Option[String],
-) -> Result[Option[List[Symbolized]], String] {
-    let Some(resolved) = dwarf_info.find_frames(secs, address)? else {
-        return Ok(None)
-    }
+) -> Option[List[Symbolized]] {
     if list.len(resolved) == 0 {
-        return Ok(None)
+        return None
     }
     let mut frames: List[Symbolized] = list.new()
     for i in 0u64 .. list.len(resolved) {
@@ -963,21 +973,35 @@ fn resolve_from_dwarf(
         }
         frames[last_idx].function = take updated_last
     }
-    Ok(Some(take frames))
+    Some(take frames)
 }
 
-pub fn frames(img: Image, address: u64) -> Result[List[Symbolized], String] {
-    let physical = physical_name(img, address)
-    if let Some(secs) = img.dwarf {
-        if let Some(found) = resolve_from_dwarf(img, secs, address, clone(physical))? {
-            return Ok(clone(found))
-        }
+fn resolve_from_dwarf(
+    img: Image,
+    idx: dwarf_info.DwarfIndex,
+    address: u64,
+    physical: Option[String],
+) -> Result[Option[List[Symbolized]], String] {
+    let Some(resolved) = dwarf_info.find_frames_indexed(idx, address)? else {
+        return Ok(None)
     }
-    if let Some(secs) = img.linked_dwarf {
-        if let Some(found) = resolve_from_dwarf(img, secs, address, clone(physical))? {
-            return Ok(clone(found))
-        }
+    Ok(finish_dwarf_frames(img, resolved, physical))
+}
+
+fn resolve_from_dwarf_cached(
+    img: Image,
+    idx: dwarf_info.DwarfIndex,
+    mut cache: dwarf_info.LookupCache,
+    address: u64,
+    physical: Option[String],
+) -> Result[Option[List[Symbolized]], String] {
+    let Some(resolved) = dwarf_info.find_frames_cached(idx, mut cache, address)? else {
+        return Ok(None)
     }
+    Ok(finish_dwarf_frames(img, resolved, physical))
+}
+
+fn fallback_symbol_frames(img: Image, address: u64) -> List[Symbolized] {
     let func = match find_symbol_idx(img, address) {
         Some(idx) => {
             let sym = view img.symbols[idx]
@@ -1002,5 +1026,50 @@ pub fn frames(img: Image, address: u64) -> Result[List[Symbolized], String] {
             inlined: false,
         ),
     )
-    Ok(take fallback)
+    take fallback
+}
+
+pub fn frames_cached(
+    img: Image,
+    mut cache: FrameCache,
+    address: u64,
+) -> Result[List[Symbolized], String] {
+    if let Some(hit) = map.get(cache.pcs, address) {
+        return Ok(clone(hit))
+    }
+    let physical = physical_name(img, address)
+    if let Some(idx) = img.dwarf {
+        if let Some(
+            found,
+        ) = resolve_from_dwarf_cached(img, idx, mut cache.dwarf, address, physical)? {
+            map.insert(mut cache.pcs, address, clone(found))
+            return Ok(take found)
+        }
+    }
+    if let Some(idx) = img.linked_dwarf {
+        if let Some(
+            found,
+        ) = resolve_from_dwarf_cached(img, idx, mut cache.linked_dwarf, address, physical)? {
+            map.insert(mut cache.pcs, address, clone(found))
+            return Ok(take found)
+        }
+    }
+    let out = fallback_symbol_frames(img, address)
+    map.insert(mut cache.pcs, address, clone(out))
+    Ok(take out)
+}
+
+pub fn frames(img: Image, address: u64) -> Result[List[Symbolized], String] {
+    let physical = physical_name(img, address)
+    if let Some(idx) = img.dwarf {
+        if let Some(found) = resolve_from_dwarf(img, idx, address, physical)? {
+            return Ok(take found)
+        }
+    }
+    if let Some(idx) = img.linked_dwarf {
+        if let Some(found) = resolve_from_dwarf(img, idx, address, physical)? {
+            return Ok(take found)
+        }
+    }
+    Ok(fallback_symbol_frames(img, address))
 }
