@@ -1,0 +1,170 @@
+type Request: key {
+    url: String,
+    from: String,
+    to: String,
+}
+
+fn parse(words: List[String]) -> Result[Request, String] {
+    if list.len(words) != 6
+        || words[0] != "fetch"
+        || !list.contains(words, "--no-tags")
+        || !list.contains(words, "--no-write-fetch-head")
+        || !(list.contains(words, "-q") || list.contains(words, "--quiet")) {
+        return Error("expected fetch -q --no-tags --no-write-fetch-head URL SRC:DST")
+    }
+    let Some((from, to)) = string.split_once(words[5], ":") else {
+        return Error("expected a full source and destination ref")
+    }
+    for name in [clone(from), clone(to)] {
+        if !git.repository.valid_ref(name)
+            || !(
+                string.starts_with(name, "refs/heads/") || string.starts_with(name, "refs/tags/")
+            ) {
+            return Error("expected a full branch or tag name")
+        }
+    }
+    let _ = network.client.endpoint(Git(clone(words[4])))
+        ?=> |_| "expected an HTTPS Git repository URL"
+    Ok(Request(url: clone(words[4]), from: clone(from), to: clone(to)))
+}
+
+fn import_pack(
+    repo: git.repository.Repository,
+    pack: network.git.Pack,
+) -> Result[(), String] waits {
+    let mut left = 134217728u64
+    for raw in network.git.object_ids(pack) {
+        let Some((kind, size)) = network.git.metadata(pack, raw) else {
+            return Error("missing packed object")
+        }
+        if size > left {
+            return Error("Git pack input too large")
+        }
+        left -= size
+        let body = network.git.object(pack, raw, kind) ?=> |_| "invalid packed object"
+        let target: git.object.Kind = match kind {
+            Blob => Blob,
+            Commit => Commit,
+            Tree => Tree,
+            Tag => Tag,
+        }
+        let id = git.repository.write(repo, target, body)?
+        if git.object.raw_id(id) != raw {
+            return Error("Git object ID mismatch")
+        }
+    }
+    Ok(())
+}
+
+fn receive(
+    d: Dir,
+    staging: Dir,
+    request: Request,
+    mut remote: network.package_fetch.Remote,
+) -> Result[(), String] waits {
+    let (caps, refs) = network.package_fetch.advertised(mut remote)?
+    let format: git.object.Format = match caps.format {
+        Sha1 => Sha1,
+        Sha256 => Sha256
+    }
+    let mut destination = git.repository.open(d, d)?
+    if format != git.repository.format(destination) {
+        return Error("Git object formats differ")
+    }
+    let mut wanted: Option[String] = None
+    for entry in refs {
+        if entry.name == request.from {
+            if wanted != None || entry.symref != None {
+                return Error("ambiguous Git source ref")
+            }
+            wanted = Some(clone(entry.id))
+        }
+    }
+    let Some(rev) = wanted else {
+        return Error("missing Git source ref")
+    }
+    let Some(take id) = git.object.parse(format, rev) else {
+        return Error("invalid remote Git object ID")
+    }
+    let mut repo = git.repository.initialize(staging, true, format, "main")?
+    let pack = network.package_fetch.history(mut remote, caps, [clone(rev)])?
+    import_pack(repo, pack)?
+    git.repository.update_ref(mut repo, request.from, Absent, Some(take id))?
+    git.repository.fetch_local(mut repo, mut destination, request.from, request.to)
+}
+
+fn perform(
+    argv: Args,
+    root: Dir,
+    clock: Clock,
+    tasks: Tasks,
+    net: Net,
+    take bearer: Option[(String, Secret[Bytes])],
+) -> Result[(), String] waits {
+    let mut d = root
+    let mut at = 0u64
+    let mut trust: Trust = System
+    while at + 1 < args.len(argv) {
+        let word = option.unwrap(args.get(argv, at))
+        let path = option.unwrap(args.get(argv, at + 1))
+        if word == "-C" {
+            d = host.open_dir(d, path) ?=> |_| "cannot open Git directory"
+        } else if word == "--ca-file" {
+            let mut raw: Bytes = []
+            std.file.read_bounded(root, mut raw, path, 1048576)
+                ?=> |_| "cannot read Git trust roots"
+            trust = Roots(take raw)
+        } else {
+            break
+        }
+        at += 2
+    }
+    let mut words: List[String] = []
+    for i in at .. args.len(argv) {
+        list.push(mut words, clone(option.unwrap(args.get(argv, i))))
+    }
+    let request = parse(words)?
+    let mut remote = network.package_fetch.remote(
+        net,
+        clock,
+        tasks,
+        take trust,
+        request.url,
+        take bearer,
+    )?
+    let mut name = string.with_capacity(host.TEMP_NAME_SPARE_BYTES)
+    let staging = std.dir.create_temp(d, mut name) ?=> |_| "cannot stage Git transfer"
+    let result = receive(d, staging, request, mut remote)
+    std.dir.remove_all(d, name) ?=> |_| "cannot remove Git transfer directory"
+    take result
+}
+
+pub fn run(
+    argv: Args,
+    err: Stderr,
+    d: Dir,
+    clock: Clock,
+    tasks: Tasks,
+    net: Net,
+    take bearer: Option[(String, Secret[Bytes])],
+) -> Result[(), Exit] waits {
+    if let Error(why) = perform(argv, d, clock, tasks, net, take bearer) {
+        let _ = stderr.write_line(err, "fatal: \(why)")
+        if why == "non-fast-forward" || why == "would clobber existing tag" {
+            return Error(Exit(status: 1))
+        }
+        return Error(Exit(status: 128))
+    }
+    Ok(())
+}
+
+pub fn main(
+    argv: Args,
+    err: Stderr,
+    d: Dir,
+    clock: Clock,
+    tasks: Tasks,
+    net: Net,
+) -> Result[(), Exit] waits {
+    run(argv, err, d, clock, tasks, net, None)
+}

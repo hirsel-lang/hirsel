@@ -180,6 +180,7 @@ type Operation: send =
     Discover
     | ListRefs(git.Capabilities, List[String])
     | Upload(git.Capabilities, String)
+    | History(git.Capabilities, List[String])
 
 pub type Outcome: send = Answer(git.Reply) | Moved(Follow)
 
@@ -266,6 +267,10 @@ fn git_request(
     let (take data, take parser) = match op {
         Discover => return Ok((get("\(repository)\(DISCOVERY)", take headers), git.Discover)),
         ListRefs(caps, prefixes) => (git.listing(caps, prefixes), git.ListRefs(caps.format)),
+        History(
+            caps,
+            wants,
+        ) => (git.upload(caps, wants, false) ?=> Protocol, git.Upload(caps.format, "")),
         Upload(
             caps,
             rev,
@@ -440,4 +445,132 @@ fn git_follow(
         connect_ns,
         silence_ns,
     )
+}
+
+pub opaque type Remote {
+    pool: client.Session,
+    auth: Credential,
+    clock: Clock,
+    limit: git.Budget,
+}
+
+pub fn remote(
+    network: Net,
+    clock: Clock,
+    tasks: Tasks,
+    take trust: Trust,
+    url: String,
+    take bearer: Option[(String, Secret[Bytes])],
+) -> Result[Remote, String] {
+    let _ = binding(url) ?=> |_| "expected an HTTPS Git repository URL"
+    let auth: Credential = match take bearer {
+        None => Anonymous,
+        Some((take scope, take key)) => {
+            if scope != url {
+                return Error("credential does not belong to this Git repository")
+            }
+            WorkspaceBearer(take scope, take key)
+        },
+    }
+    let pool = client.open(network, clock, tasks, take trust, Git(clone(url)), 1)
+        ?=> |_| "cannot open Git HTTPS client"
+    Ok(Remote(pool: take pool, auth: take auth, clock, limit: git.budget("Git transfer")))
+}
+
+fn http_git(
+    remote: Remote,
+    req: std.http_client.Fetch,
+    content: String,
+) -> Result[client.Response, String] waits {
+    task.check_cancel()
+    let deadline = clock.deadline_after_ms(host.mono_ns(remote.clock), 120000)
+    let reply = client.issue(
+        remote.pool,
+        req,
+        0,
+        deadline,
+        client.DEFAULT_CONNECT_NS,
+        client.DEFAULT_SILENCE_NS,
+    )
+        ?=> |_| "Git HTTPS request failed"
+    {
+        let h = client.head(reply)
+        let status = std.http_client.status(h)
+        if status == 401 || status == 403 {
+            return Error("Git authentication failed")
+        }
+        if status != 200 {
+            return Error("Git server returned HTTP \(status)")
+        }
+        let mut matched = false
+        for i in 0u64 .. std.http_client.field_count(h) {
+            let (key, value) = option.unwrap(std.http_client.field_at(h, i))
+            if std.http1.equal_ascii(key, b"content-encoding") {
+                return Error("unsupported Git content encoding")
+            }
+            if std.http1.equal_ascii(key, b"content-type") {
+                if matched || !std.http1.equal_ascii(value, string.as_bytes(content)) {
+                    return Error("unexpected Git content type")
+                }
+                matched = true
+            }
+        }
+        if !matched {
+            return Error("missing Git content type")
+        }
+    }
+    Ok(take reply)
+}
+
+fn full_exchange(mut remote: Remote, op: Operation) -> Result[git.Reply, String] waits {
+    let Git(url) = client.authority(remote.pool) else {
+        return Error("expected a Git endpoint")
+    }
+    let (req, request) = git_request(url, remote.auth, op) ?=> |_| "invalid Git request"
+    let content = match op {
+        Discover => "application/x-git-upload-pack-advertisement",
+        _ => "application/x-git-upload-pack-result",
+    }
+    let mut reply = http_git(remote, req, content)?
+    let mut parser = git.response(request, false)
+    let mut buf: Bytes = list.with_capacity(65536)
+    let mut done = false
+    loop {
+        list.clear(mut buf)
+        let size = client.read(mut reply, mut buf) ?=> |_| "incomplete Git HTTPS response"
+        if size == 0 {
+            break
+        }
+        if done {
+            return Error("trailing Git response data")
+        }
+        done = git.consume(mut parser, mut remote.limit, buf) ?=> |_| "invalid Git response"
+    }
+    Ok(git.finish(take parser) ?=> |_| "invalid or incomplete Git response")
+}
+
+pub fn advertised(
+    mut remote: Remote,
+) -> Result[(git.Capabilities, List[git.Reference]), String] waits {
+    let Advertised(caps) = full_exchange(mut remote, Discover)? else {
+        return Error("missing Git advertisement")
+    }
+    let Listed(
+        take rows,
+    ) = full_exchange(mut remote, ListRefs(caps, ["HEAD", "refs/heads/", "refs/tags/"]))? else {
+        return Error("missing Git refs")
+    }
+    Ok((caps, take rows))
+}
+
+pub fn history(
+    mut remote: Remote,
+    caps: git.Capabilities,
+    wants: List[String],
+) -> Result[git.Pack, String] waits {
+    git.begin_fetch(mut remote.limit)?
+    let Received(take pack) = full_exchange(mut remote, History(caps, clone(wants)))? else {
+        return Error("missing Git pack")
+    }
+    Ok(take pack)
 }

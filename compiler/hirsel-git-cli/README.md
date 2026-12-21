@@ -2,7 +2,30 @@
 
 Build from the checkout with `hirsel build compiler/hirsel-git-cli --release --output target/hirsel-git`. Run the resulting executable inside a repository or pass a relative directory with `-C`. The process receives its current directory, arguments, standard streams and six Git identity variables. It has no network or program execution grant.
 
-## Compatibility matrix v35
+## HTTPS
+
+The filesystem-only executable has no network or credential grants. The HTTPS executable accepts only commands with explicit HTTPS URLs. Both use the same Git source. Stage the CLI and the network client into a fresh build directory from the repository root.
+
+```console
+mkdir -p target/git-web
+hirsel build tools/distribution/stage --grant Args --dir . --dir target/git-web --grant Stdout --grant Stderr -o target/git-stage
+target/git-stage git-https
+cd target/git-web
+hirsel lock .
+hirsel build https --release -o hirsel-git-https
+```
+
+The example manifest restricts connections to IPv4 loopback with system trust. Set the connect range and TLS name and port in the staged manifest to the intended peer before building. DNS names also need a matching resolve rule. To use a private CA, replace `System` with `Roots=sha256:HEX` for the exact PEM bytes and pass `--ca-file PATH` before the command. The path is relative to the original directory. Redirects and credentials in URLs are refused.
+
+For protected repositories, bind a private token file explicitly when building the authenticated entry. Choose an absolute file path outside the repository. Set `HIRSEL_GIT_ORIGIN` to the exact HTTPS repository URL on invocation. The command sends the granted value as a bearer token only to that repository.
+
+```console
+hirsel build https_auth --release --grant Args --grant Stderr --dir . --grant Clock --grant Tasks --grant Env=HIRSEL_GIT_ORIGIN --grant 'Secret:token=file:/path/to/token tls_send(127.0.0.1)' --grant 'Net=Connect 127.0.0.1/32 443-443;Tls 127.0.0.1 443-443 System' -o hirsel-git-https-auth
+```
+
+Use `fetch -q --no-tags --no-write-fetch-head URL SRC:DST` in a bare repository. The source and destination must be full branch or tag names. The client requests full history, verifies the received objects in a temporary repository and publishes under the same constraints as local fetch.
+
+## Compatibility matrix v36
 
 The comparison versions are Git 2.43.0 and 2.53.0. Both SHA-1 and SHA-256 are supported. Raw paths in tree objects are preserved byte for byte with `-z`.
 
@@ -59,4 +82,4 @@ With `-C`, a linked worktree can use relative `gitdir` and `commondir` paths wit
 
 Literal path arguments select a file or a directory and its descendants. Use `:(literal)` for names containing wildcard characters.
 
-The client reads the local object format. Other configuration, attributes, filters, hooks, remote transports, paths outside the granted directory, and worktree editing are unsupported. Use disposable repositories for interoperability tests.
+The client reads the local object format. Other configuration, attributes, filters, hooks, transports other than local directories and the separately granted HTTPS commands, paths outside the granted directory, and worktree editing are unsupported. Use disposable repositories for interoperability tests.
