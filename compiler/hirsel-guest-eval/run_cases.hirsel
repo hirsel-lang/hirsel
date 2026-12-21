@@ -617,6 +617,37 @@ pub fn read_wrappers(
     take out
 }
 
+// The wrapper `test` is, if its body in the unit `file` is one, with the grants
+// `net` (rules joined by `;`) a native test launch holds.
+pub fn add_wrappers(
+    mut out: List[Wrapper],
+    file: String,
+    source: Bytes,
+    test: String,
+    net: String,
+) {
+    let Ok(text) = string.from_utf8(clone(source)) else {
+        return
+    }
+    let mut rules: List[String] = list.new()
+    let mut rest = clone(net)
+    while !string.is_empty(rest) {
+        let (rule, tail) = match string.split_once(rest, ";") {
+            Some((r, t)) => (clone(r), clone(t)),
+            None => (clone(rest), string.new()),
+        }
+        list.push(mut rules, take rule)
+        rest = take tail
+    }
+    for w in read_wrappers(file, text, DirectOnly, rules) {
+        if string.ends_with(test, "/\(w.name)") {
+            let mut named = clone(w)
+            named.name = clone(test)
+            list.push(mut out, take named)
+        }
+    }
+}
+
 fn engines_name(e: Engines) -> String {
     match e {
         BothEngines => "both engines",
@@ -697,36 +728,178 @@ fn wrapper_gap(c: RunCase, w: Wrapper) -> Option[String] {
     None
 }
 
-// Each case is covered by the first wrapper that matches it on every axis;
-// otherwise the reason names the first mismatching wrapper, or that none calls it.
+// The first wrapper that matches the case on every axis; otherwise the reason
+// names the first mismatching wrapper, or that none calls it.
+fn cover(c: RunCase, wrappers: List[Wrapper]) -> Result[u64, String] {
+    let mut gap: Option[String] = None
+    for i in 0u64 .. list.len(wrappers) {
+        let w = view wrappers[i]
+        if w.function != c.function || !same_texts(w.args, c.args) {
+            continue
+        }
+        match wrapper_gap(c, w) {
+            None => return Ok(i),
+            Some(g) => {
+                if option.is_none(gap) {
+                    gap = Some(g)
+                }
+            },
+        }
+    }
+    match gap {
+        Some(g) => Error(clone(g)),
+        None => Error("no @test calls \(c.function)(\(joined(c.args, ",")))"),
+    }
+}
+
 pub fn reconcile(cases: List[RunCase], wrappers: List[Wrapper]) -> List[Coverage] {
     let mut out: List[Coverage] = list.new()
     for c in cases {
-        let mut by: Option[String] = None
-        let mut gap: Option[String] = None
-        for w in wrappers {
-            if option.is_some(by) || w.function != c.function || !same_texts(w.args, c.args) {
-                continue
-            }
-            match wrapper_gap(c, w) {
-                None => {
-                    by = Some("\(w.file):\(w.name)")
-                },
-                Some(g) => {
-                    if option.is_none(gap) {
-                        gap = Some(g)
-                    }
-                },
-            }
+        let row = match cover(c, wrappers) {
+            Ok(
+                i,
+            ) => Coverage(
+                case: case_id(c),
+                by: Some("\(wrappers[i].file):\(wrappers[i].name)"),
+                gap: None,
+            ),
+            Error(g) => Coverage(case: case_id(c), by: None, gap: Some(clone(g))),
         }
-        if option.is_some(by) {
-            gap = None
-        } else if option.is_none(gap) {
-            gap = Some("no @test calls \(c.function)(\(joined(c.args, ",")))")
-        }
-        list.push(mut out, Coverage(case: case_id(c), by: take by, gap: take gap))
+        list.push(mut out, take row)
     }
     take out
+}
+
+// One required row per case of the selected suites: the @test that covers it, or
+// why none does. An unreadable or empty suite is one row named by its file.
+pub type Planned {
+    id: String,
+    test: Option[String],
+    gap: Option[String],
+}
+
+pub fn plan_suites(suites: List[(String, Bytes)], wrappers: List[Wrapper]) -> List[Planned] {
+    let mut out: List[Planned] = list.new()
+    for (file, data) in suites {
+        let read = match string.from_utf8(clone(data)) {
+            Ok(text) => read_suite(file, text),
+            Error(_) => Error("\(file): expected UTF-8 source"),
+        }
+        match read {
+            Error(
+                why,
+            ) => list.push(mut out, Planned(id: clone(file), test: None, gap: Some(clone(why)))),
+            Ok(cases) => {
+                if list.is_empty(cases) {
+                    let why = "\(file): an explicitly selected suite has no // expect: run line"
+                    list.push(mut out, Planned(id: clone(file), test: None, gap: Some(why)))
+                }
+                for c in cases {
+                    let row = match cover(c, wrappers) {
+                        Ok(
+                            i,
+                        ) => Planned(
+                            id: case_id(c),
+                            test: Some(clone(wrappers[i].name)),
+                            gap: None,
+                        ),
+                        Error(g) => Planned(id: case_id(c), test: None, gap: Some(clone(g))),
+                    }
+                    list.push(mut out, take row)
+                }
+            },
+        }
+    }
+    take out
+}
+
+fn gap_row(id: String, why: String, seed: Option[u64]) -> test_report.TestResult {
+    let mut row = test_report.not_run(id, seed)
+    row.status = Exited(1u8)
+    row.cause = Some("run_case")
+    row.detail = Some(clone(why))
+    take row
+}
+
+// One round's case rows, then with `verdict` the coverage row over them.
+pub fn add_case_rows(
+    mut rows: List[test_report.TestResult],
+    planned: List[Planned],
+    results: List[test_report.TestResult],
+    seed: Option[u64],
+    verdict: bool,
+) {
+    if list.is_empty(planned) {
+        return
+    }
+    let cases = case_rows(planned, results, seed)
+    for row in cases {
+        list.push(mut rows, clone(row))
+    }
+    if verdict {
+        list.push(mut rows, coverage_row(planned, cases, seed))
+    }
+}
+
+// A covered case reports its covering test's row of this round under the case's
+// name, cached or not; a case without one is a failure naming the gap.
+pub fn case_rows(
+    planned: List[Planned],
+    results: List[test_report.TestResult],
+    seed: Option[u64],
+) -> List[test_report.TestResult] {
+    let mut out: List[test_report.TestResult] = list.new()
+    for c in planned {
+        let Some(test) = view c.test else {
+            list.push(mut out, gap_row(c.id, option.unwrap_or(clone(c.gap), ""), seed))
+            continue
+        }
+        let mut row = test_report.not_run(c.id, seed)
+        for r in results {
+            if r.name == test {
+                row = clone(r)
+                row.name = clone(c.id)
+                break
+            }
+        }
+        list.push(mut out, take row)
+    }
+    take out
+}
+
+fn fresh(row: test_report.TestResult) -> Fresh {
+    if row.cause == Some("not_run") {
+        Skipped
+    } else if row.cached {
+        Cached
+    } else if test_report.succeeded(row) {
+        Passed
+    } else {
+        Failed(option.unwrap_or(clone(row.detail), option.unwrap_or(clone(row.cause), "failure")))
+    }
+}
+
+// The migration verdict over one round's case rows, as one more row.
+pub fn coverage_row(
+    planned: List[Planned],
+    rows: List[test_report.TestResult],
+    seed: Option[u64],
+) -> test_report.TestResult {
+    let mut required: List[String] = list.new()
+    for c in planned {
+        list.push(mut required, clone(c.id))
+    }
+    let mut seen: List[FreshRow] = list.new()
+    for r in rows {
+        list.push(mut seen, FreshRow(id: clone(r.name), status: fresh(r)))
+    }
+    let problems = close_coverage(required, seen)
+    if list.is_empty(problems) {
+        let mut row = test_report.not_run("run-case coverage", seed)
+        row.cause = None
+        return take row
+    }
+    gap_row("run-case coverage", joined(problems, "; "), seed)
 }
 
 fn causes_text(cs: List[Cause]) -> String {

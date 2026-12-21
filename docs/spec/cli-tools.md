@@ -786,6 +786,21 @@ approval. Pass `--grant Foreign=DEFINITION` to supply approval and, when needed,
 the test binding. A contained interface can use its manifest binding on its own
 under [FFI-14](foreign.md#ffi-14-determinism-traps-and-replay).
 
+### Run-directive suites
+
+Each file a manifest lists in [`tests.run_suites`](hdata.md#tests) is read for its anchored
+`// expect: run` lines, each one required case named `FILE:LINE FUNCTION(ARGS)`. The
+directives are never executed from comments of other files. In every round a case reports
+the row of the selected package's `@test` that covers it, under the case's name: a test
+whose body is only `assert(FUNCTION(ARGS))` or `assert(FUNCTION(ARGS) == VALUE)` and
+`Ok(())`, which observes the case's value, runs on an engine the case needs and holds exactly
+its Net grants. A case that also checks a trace, retained bytes, copies, controls or an
+environment, or expects a failure, has no covering test. A case without one fails with
+cause `run_case` and the reason. An unreadable suite, or one without a run line, fails as
+one row named by its file. Under `--json` each round ends with a row `run-case coverage`
+that passes only when every case has exactly one freshly passed row; a cached, skipped or
+failed case keeps it failed.
+
 ## Registry publication and routing
 
 Phase 1 routes each scoped package by longest whole-component prefix in the invoking user's
