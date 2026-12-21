@@ -2,7 +2,7 @@
 
 Build from the checkout with `hirsel build compiler/hirsel-git-cli --release --output target/hirsel-git`. Run the resulting executable inside a repository or pass a relative directory with `-C`. The process receives its current directory, arguments, standard streams and six Git identity variables. It has no network or program execution grant.
 
-## Compatibility matrix v30
+## Compatibility matrix v31
 
 The comparison versions are Git 2.43.0 and 2.53.0. Both SHA-1 and SHA-256 are supported. Raw paths in tree objects are preserved byte for byte with `-z`.
 
@@ -33,6 +33,7 @@ The comparison versions are Git 2.43.0 and 2.53.0. Both SHA-1 and SHA-256 are su
 | `symbolic-ref` | `[-q]` or `--quiet`, optional `--short`, `--recurse` or `--no-recurse`, then `HEAD` or a full ref | Resolves at most 16 names. Quiet mode exits 1 for a direct or absent reference. |
 | `symbolic-ref` writes | `HEAD refs/NAME` | Points HEAD at a full ref, including an unborn branch. Requires a bare repository with the same restrictions as `update-ref`. |
 | `commit-graph` | `verify`, `write --reachable` or `write --stdin-commits`, optional trailing `--no-progress` | Verifies the graph against commit objects. Writes a single file with topological levels and octopus edges. Refuses writes over split chains or in shallow repositories. |
+| `merge-tree` | `[--write-tree] [--no-messages] A B` | Writes only objects and prints a tree ID. Conflicts add stage rows and exit 1. Supports clean whole-file decisions, independent mode and content edits, regular-file modify/delete and single-line text conflicts. Refuses possible renames, multiple bases, attributes, file/directory, binary and multiline content conflicts. |
 | `merge-base` | `[--all\|-a] A B [C ...]` or `--is-ancestor A B` | Finds the best bases between A and a hypothetical merge of the other tips. Prints one base by default. Returns 1 for no base or a negative ancestry test and 128 on error. |
 | `tag` | No arguments, `-l` or `--list`, literal names, and one of `--merged`, `--no-merged`, `--contains`, `--no-contains` with an optional revision | Lists UTF-8 names in byte order. Filters default to HEAD and follow all parents. Tags pointing to trees or blobs are excluded from reachability queries. |
 | `tag` writes | `NAME [OBJECT]` with optional leading `-f` or `--force`, `-d NAME` or `--delete NAME` | One direct lightweight tag in a bare repository. Defaults to HEAD and preserves the selected object ID. |

@@ -715,6 +715,15 @@ pub fn write_tree(
     missing_ok: bool,
 ) -> Result[object.Id, String] waits {
     let index_rows = staged(repo)?
+    write_rows(mut repo, take index_rows, prefix, missing_ok)
+}
+
+fn write_rows(
+    mut repo: Repository,
+    take index_rows: List[index.Entry],
+    prefix: Option[object.Path],
+    missing_ok: bool,
+) -> Result[object.Id, String] waits {
     let mut entries: List[index.Entry] = []
     let mut verified: Map[object.Id, ()] = map.new()
     for take row in index_rows {
@@ -742,4 +751,164 @@ pub fn write_tree(
         return Error("Git tree prefix not found")
     }
     Ok(take root)
+}
+
+pub type MergeTree {
+    root: object.Id,
+    conflicts: List[index.Entry],
+}
+
+fn merge_files(
+    mut repo: Repository,
+    id: object.Id,
+) -> Result[List[(object.Path, tree.Entry)], String] waits {
+    let root = read(mut repo, id)?
+    let files = tree_files(mut repo, Some(take root))?
+    for (path, _) in files {
+        let raw = object.path_bytes(path)
+        if raw == b".gitattributes" || list.ends_with(raw, b"/.gitattributes") {
+            return Error("unsupported merge attributes")
+        }
+    }
+    Ok(take files)
+}
+
+fn check_renames(
+    base: List[(object.Path, tree.Entry)],
+    side: List[(object.Path, tree.Entry)],
+) -> Result[(), String] {
+    let mut names: Map[object.Path, ()] = map.new()
+    for (path, _) in base {
+        map.insert(mut names, clone(path), ())
+    }
+    let mut added = false
+    for (path, _) in side {
+        if map.remove(mut names, path) == None {
+            added = true
+        }
+    }
+    if added && map.len(names) > 0 {
+        return Error("merge requires rename detection")
+    }
+    Ok(())
+}
+
+pub fn merge_tree(
+    mut repo: Repository,
+    left: String,
+    right: String,
+) -> Result[MergeTree, String] waits {
+    if !repo.basic_config {
+        return Error("merge-tree requires basic configuration")
+    }
+    let _ = no_attributes(repo.common, "info/attributes")?
+    let ours = revision(mut repo, left)?
+    let theirs = revision(mut repo, right)?
+    let bases = merge_bases(mut repo, [object.hex(ours.id), object.hex(theirs.id)])?
+    if list.is_empty(bases) {
+        return Error("refusing to merge unrelated histories")
+    }
+    if list.len(bases) > 1 {
+        return Error("recursive merge bases are unsupported")
+    }
+    let base = pinned(mut repo, bases[0])?
+    let ancestor = merge_files(mut repo, base.tree)?
+    let a = merge_files(mut repo, ours.tree)?
+    let b = merge_files(mut repo, theirs.tree)?
+    if base.tree != ours.tree && base.tree != theirs.tree && ours.tree != theirs.tree {
+        check_renames(ancestor, a)?
+        check_renames(ancestor, b)?
+    }
+    let sides: List[List[(object.Path, tree.Entry)]] = [take ancestor, take a, take b]
+    let rows = index.merged_rows(repo.format, sides, true, None, OBJECT_LIMIT)?
+    let mut result: List[index.Entry] = []
+    let mut conflicts: List[index.Entry] = []
+    let mut i = 0u64
+    while i < list.len(rows) {
+        let first = i
+        i += 1
+        if rows[first].stage == 0 {
+            list.push(mut result, clone(rows[first]))
+            continue
+        }
+        while i < list.len(rows) && rows[first].path == rows[i].path {
+            i += 1
+        }
+        let group = list.slice(rows, first, i)
+        let (take entry, conflict) = merge_entry(mut repo, group, left, right)?
+        list.push(mut result, take entry)
+        if conflict {
+            for row in group {
+                list.push(mut conflicts, clone(row))
+            }
+        }
+    }
+    let root = write_rows(mut repo, take result, None, false)?
+    Ok(MergeTree(root: take root, conflicts: take conflicts))
+}
+
+fn merge_entry(
+    mut repo: Repository,
+    group: List[index.Entry],
+    left: String,
+    right: String,
+) -> Result[(index.Entry, bool), String] waits {
+    for entry in group {
+        if entry.mode != File && entry.mode != Executable {
+            return Error("unsupported merge conflict type")
+        }
+    }
+    let mut merged = clone(group[1])
+    merged.stage = 0
+    if list.len(group) == 2 && group[0].stage == 1 {
+        return Ok((take merged, true))
+    }
+    let a = view group[list.len(group) - 2]
+    let b = view group[list.len(group) - 1]
+    if a.mode != b.mode {
+        if list.len(group) == 2 {
+            return Error("unsupported add/add mode conflict")
+        }
+        if group[0].mode == a.mode {
+            merged.mode = b.mode
+        } else {
+            merged.mode = a.mode
+        }
+    }
+    if list.len(group) == 3 {
+        if a.id == b.id || b.id == group[0].id {
+            merged.id = clone(a.id)
+            return Ok((take merged, false))
+        }
+        if a.id == group[0].id {
+            merged.id = clone(b.id)
+            return Ok((take merged, false))
+        }
+    }
+    let mut data: Bytes = []
+    for entry in group {
+        let obj = read(mut repo, entry.id)?
+        let n = list.len(obj.body)
+        if obj.kind != Blob
+            || list.contains(obj.body, 0u8)
+            || list.contains(obj.body, b'\r')
+            || n > 0 && std.list.find_byte(obj.body, 0, n - 1, b'\n') != None {
+            return Error("unsupported binary or multiline merge conflict")
+        }
+        if entry.stage == 1 {
+            continue
+        }
+        if entry.stage == 2 {
+            list.append(mut data, string.as_bytes("<<<<<<< \(left)\n"))
+        } else {
+            list.append(mut data, b"=======\n")
+        }
+        list.append(mut data, obj.body)
+        if n > 0 && obj.body[n - 1] != b'\n' {
+            list.push(mut data, b'\n')
+        }
+    }
+    list.append(mut data, string.as_bytes(">>>>>>> \(right)\n"))
+    merged.id = write(repo, Blob, data)?
+    Ok((take merged, true))
 }
