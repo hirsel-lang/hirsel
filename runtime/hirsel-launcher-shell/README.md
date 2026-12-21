@@ -62,6 +62,22 @@ Boot records the main pthread. The shell's file, view, lease, startup and
 process slots reject helper calls with scalar zero and fault 13 before
 touching their operands. A helper cannot rebind the boot thread.
 
+## Installed language server
+
+ABI03 slot 9 (`issue_installed`) inherits the caller's streams for an
+ordinary two-span LSP launch or a one-shot merge. Merge takes nine
+NUL-terminated spans including the program name,
+`hirsel-lsp STD merge BASE LEFT RIGHT MERGED APPLY JSON`.
+Each tree path is relative to the workspace and must contain no `..`
+component. Both flags are single ASCII digits, either `0` or `1`.
+
+Slot 16 (`issue_piped`) mode 11 accepts only that merge form and empty
+input. Pass the toolchain directory and six identity words
+`[exe_dev, exe_ino, exe_size, 11, std_dev, std_ino]`. The child runs in
+the current workspace with empty stdin and separately captured stdout
+and stderr. Both slots check the installed executable and the matching
+`lsp/std@1/src` directory before launch.
+
 ## Linux resolver
 
 When a sealed Direct image grants a Net parameter a Resolve rule, the
