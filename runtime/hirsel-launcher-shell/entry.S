@@ -30,6 +30,12 @@ SYM(_start):
 #ifdef __x86_64__
     lea release_record_bytes(%rip), %rsi
     lea compiler_identity(%rip), %rdx
+#ifdef HIRSEL_ARCHIVE
+    cmpq $0, worker_mode(%rip)
+    je .Lboot
+    xor %esi, %esi
+.Lboot:
+#endif
     call hirsel_core_boot
 #ifdef HIRSEL_ARCHIVE
     mov 16(%rsp), %edi
@@ -110,6 +116,11 @@ hirsel_affinity:
 
 DATA_SECTION
 .p2align 3
+#if defined(__x86_64__) && defined(HIRSEL_ARCHIVE)
+    .ascii "HIRSEL_R1BUILD01"
+worker_mode:
+    .quad 0
+#endif
 .ascii "HIRSEL-REL-TAG\0\1"
 release_record_bytes:
     .zero 128

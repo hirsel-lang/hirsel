@@ -47,6 +47,7 @@ argument lists. `OUT` holds the target shells under `host/`.
 | `--fixtures OUT` | Build all three targets and extract their symbol tables for CI. |
 | `--tables OUT` | Extract the linked symbols in compiler declaration order. |
 | `--smoke CLI OUT` | Run five uncached binding laws, build and run the greeting with a bound CLI, check the default `hirsel test` width against `HIRSEL_MAX_JOBS` and `-j`, and run a sealed `Cred` law only under its matching grant. |
+| `--worker CLI OUT` | Use a staged Linux x86-64 CLI and its pinned launcher shell to bind and run a worker. Check discovery, denial of other slot requests, the one-job limit and the launch directory label. |
 | `--build-slots OUT TARGET [LINK_ARGS...]` | Compile the bare Hirsel laws and link the Linux consumer. |
 | `--slots OUT TARGET [--vm ARM64_VM] [LINK_ARGS...]` | Build and run the consumer in a fresh fixture, including the report and unit checks. |
 
@@ -245,6 +246,18 @@ starting with the 16 ASCII bytes `HIRSEL_UNITS_V01` to `startup_image`
 (zero-based slot 26). On `Ok(32)`, read two little-endian u64 words at
 offsets 16 and 24. They hold the worker count (slot 11, 1–32) and the
 address of `hirsel_core_launcher_units`. Discovery only writes the reply.
+
+On Linux x86-64, `hirsel self-host build-worker -o PATH` builds the staged
+`compiler/hirsel-build-worker` package with its private `worker_startup_image`
+import bound to slot 26. The worker keeps standard streams and
+`LaunchReadOnlyDir=toolchain`. Its startup skips CLI activation and accepts
+only the units request. Both discovery and execution cap the affinity width
+at two, respecting a lower `HIRSEL_MAX_JOBS`. The worker uses one unit
+when the parallel runtime is unavailable.
+
+`launcher run` accepts this static worker only with the running CLI's shell
+and compiler identity. The same sealed descriptor checks apply as for PIE
+programs. Pass `-- --hirsel-dir=toolchain /absolute/path --` after the image.
 
 Use the platform C ABI below. Unmarked words and addresses are u64.
 
