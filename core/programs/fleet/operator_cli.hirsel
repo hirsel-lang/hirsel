@@ -1,0 +1,204 @@
+// The helper has local Unix transport only. Each inventory read and change
+// carries the catalog selected by the caller's private context.
+fn operator_keys(
+    hi: u64,
+    lo: u64,
+    wanted: Option[String],
+    json: bool,
+    send: scoped fn(platform.operator.Ask) -> Option[platform.operator.Answer] waits,
+) -> Result[String, (u8, String)] waits {
+    let desired = match wanted {
+        None => None,
+        Some(id) => {
+            let Ok(key) = std.hex.decode_fixed32(id) else {
+                return Error((2, "expected a full SHA-256 operator fingerprint"))
+            }
+            Some(std.sha256.hex_of(key))
+        },
+    }
+    let inventory = platform.operator.ask_bytes(OperatorKeysAsk)
+    let keys = match send(PinnedAsk(hi, lo, take inventory)) {
+        Some(OperatorKeysAnswer(take keys)) => take keys,
+        Some(ErrorAnswer(_, detail)) => return Error((1, clone(detail))),
+        None => return Error((75, "no operator answers on STATE/operator.sock")),
+        _ => return Error((65, "expected operator key inventory")),
+    }
+    let mut selected: Option[Bytes] = None
+    let mut out = if json {
+        "{\"keys\":["
+    } else {
+        ""
+    }
+    for i in 0u64 .. list.len(keys) {
+        let key = view keys[i]
+        if list.len(key) != 32 {
+            return Error((65, "invalid enrolled key length"))
+        }
+        let id = std.sha256.hex(key)
+        if desired == Some(clone(id)) {
+            selected = Some(clone(key))
+        }
+        if option.is_some(desired) {
+            continue
+        }
+        if json {
+            if i != 0 {
+                string.push_char(mut out, ',')
+            }
+            std.json.push_quoted(mut out, id)
+        } else {
+            string.push(mut out, "\(id)\n")
+        }
+    }
+    let Some(id) = desired else {
+        if json {
+            string.push(mut out, "]}\n")
+        }
+        return Ok(take out)
+    }
+    let Some(key) = selected else {
+        return Error((2, "operator key is not enrolled"))
+    }
+    let change = platform.operator.ask_bytes(SetOperatorKeyAsk(clone(key), false))
+    match send(PinnedAsk(hi, lo, take change)) {
+        Some(OperatorKeyAnswer(confirmed, false)) if confirmed == key => {
+            if json {
+                Ok("{\"revoked\":\"\(id)\"}\n")
+            } else {
+                Ok("Revoked \(id)\n")
+            }
+        },
+        Some(ErrorAnswer(_, detail)) => Error((1, clone(detail))),
+        // The request may have committed. Never retry a missing or foreign acknowledgment.
+        _ => Error((74, "expected revocation acknowledgment for the selected key")),
+    }
+}
+
+fn probe_ready(
+    mode: String,
+    send: scoped fn(platform.operator.Ask) -> Option[platform.operator.Answer] waits,
+    fleet: scoped fn() -> bool waits,
+) -> Result[(), (u8, String)] waits {
+    if mode == "host" {
+        let Some(CatalogAnswer(_, _)) = send(IdentifyAsk) else {
+            return Error((75, "operator catalog is not ready"))
+        }
+    } else if mode == "bucket" {
+        let Some(NodeAnswer(node)) = send(NodeAsk) else {
+            return Error((75, "operator node is not ready"))
+        }
+        if node.enrolled != Some(1) || !node.journal_ready {
+            return Error((75, "node enrollment and journal are not ready"))
+        }
+    } else if mode != "fleet" {
+        return Error((64, "invalid readiness probe"))
+    }
+    if !fleet() {
+        return Error((75, "Fleet controller is not ready"))
+    }
+    Ok(())
+}
+
+// Allow the two sockets to come up in either order. The helper owns no
+// process handle, so it only waits within the Fleet exchange window.
+fn wait_ready(
+    probe: scoped fn(u64) -> Result[(), (u8, String)] waits,
+    pause: scoped fn() -> bool waits,
+) -> Result[(), (u8, String)] waits {
+    let mut attempt = 0u64
+    loop {
+        match probe(attempt) {
+            Ok(()) => return Ok(()),
+            Error((status, why)) => {
+                if status != 75 || !pause() {
+                    return Error((status, clone(why)))
+                }
+            },
+        }
+        attempt += 1
+    }
+}
+
+fn ask_local(
+    n: Net,
+    c: Clock,
+    argv: Args,
+    verb: String,
+    format: String,
+    out: Stdout,
+    err: Stderr,
+) -> Result[(), Exit] waits {
+    let send = scoped fn(ask: platform.operator.Ask) -> Option[platform.operator.Answer] waits {
+        platform.operator.exchange(
+            n,
+            "fleet",
+            "operator.sock",
+            ask,
+            platform.operator.MAX_FRAME,
+            within(c, 2000),
+        )
+    }
+    if verb == "ready" && args.len(argv) == 2 {
+        let deadline = std.clock.deadline_after_ms(host.mono_ns(c), EXCHANGE_MS)
+        wait_ready(
+            scoped fn(attempt: u64) -> Result[(), (u8, String)] waits {
+                probe_ready(
+                    format,
+                    send,
+                    scoped fn() -> bool waits {
+                        match exchange(n, c, FleetStatus) {
+                            Some(FleetRecord(..)) => true,
+                            _ => false,
+                        }
+                    },
+                )
+            },
+            scoped fn() -> bool waits {
+                if host.mono_ns(c) >= deadline {
+                    return false
+                }
+                std.clock.sleep_ns(c, POLL_NS)
+                host.mono_ns(c) < deadline
+            },
+        )
+            ?=> |(status, why)| cli_support.refuse(err, "hirsel host ready", why, status)
+        return Ok(())
+    }
+    let revoke = verb == "operator-revoke"
+    let (
+        Some(hi),
+        Some(lo),
+    ) = (
+        zeroable_count_arg(argv, 2, 18446744073709551615),
+        zeroable_count_arg(argv, 3, 18446744073709551615),
+    ) else {
+        return Error(refuse(err, verb, "expected a pinned local catalog", 64))
+    }
+    if (format != "text" && format != "json")
+        || (
+            if revoke {
+                args.len(argv) != 5
+            } else {
+                args.len(argv) != 4
+            }
+        ) {
+        return Error(refuse(err, verb, "invalid local operator arguments", 64))
+    }
+    let wanted = if revoke {
+        let Some(id) = argument(argv, 4) else {
+            return Error(refuse(err, verb, "expected an operator fingerprint", 64))
+        }
+        Some(take id)
+    } else {
+        None
+    }
+    match operator_keys(hi, lo, wanted, format == "json", send) {
+        Ok(text) => {
+            let _ = stdout.write(out, text)
+            Ok(())
+        },
+        Error(
+            (status, why),
+        ) => Error(cli_support.refuse(err, "hirsel host operators", why, status)),
+    }
+}

@@ -172,3 +172,38 @@ runtime archive alongside the shell. Linux uses static system startup.
 `headers.ld` leaves space before the first ELF note for the binder's
 two additional program headers. The [kit inspection](../../tools/ci/check/kit_inspect/abi.hirsel)
 checks the launcher table in the final CLI against the linked symbols.
+
+## Local Fleet clients
+
+The prepared CLI verifies the installed helper digest, then uses slot 16
+with empty input and six identity words. They are the executable device,
+inode and size, mode 5, and the state directory device and inode. The shell
+reopens the state without following links and verifies ownership, no group
+or other access, and the expected identity on the descriptor used for
+`chdir`. A stale identity refuses the launch. The CLI captures both output
+streams and renders one command envelope.
+
+`fleet_ask` uses its existing local socket grants. Readiness checks
+`fleet.sock` and, unless `--fleet-only` was requested, `operator.sock`.
+A bucket host must report node 1 enrolled and a ready journal. Polling
+uses the Fleet exchange window and cannot attest to systemd process
+liveness. Operator inventory and revocation require a verified local
+catalog. Each request carries its pin. The CLI currently has no private
+context reader, so these positive paths use an injected resolver in laws.
+A context name never doubles as a state path.
+
+### Verification status
+
+The following positive cases are **unsupported-pending-grant-design**.
+A passing refusal law only verifies the absence of unauthorized effects.
+
+| Positive case | Isolated test double | Required authority |
+| --- | --- | --- |
+| Select the active or named private context for list and revoke | Temporary context tree with trusted and untrusted owner, mode and symlink cases | Read private `contexts.json` through verified ancestors and bind its local state and catalog pin |
+| `host pair` and `up --invitation` | Disposable pairing peer and an exclusive output directory with a pre-existing-file case | Dedicated `launcher-pair.sock` connection and exclusive private invitation creation |
+| Activate host or runner units and verify the service | Recording systemd and account-manager doubles with a simulated main PID | Scoped unit activation, account management for the runner and service liveness checks |
+| Join, restart a joined host and apply enrollment on readiness | Disposable enrollment responder and restartable temporary custody store | Authenticated enrollment, durable private write and verified reread of the joined Fleet link |
+
+Unit-file installation alone reports pending activation. Controller launch
+also needs founder state and credential custody. Local development commands
+require explicit private state and starting the daemon needs a process owner.

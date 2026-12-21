@@ -134,8 +134,8 @@ static void processes(W dir, Result fixture) {
     CALL(7,dir,ARG(name),0500);
     W file = ok();
     assert(!fstat((int)file, &s));
-    W info[] = {r.b,r.c,s.st_size,0,0};
-    List meta = {info,5,5};
+    W info[] = {r.b,r.c,s.st_size,0,0,0};
+    List meta = {info,5,6};
     char path[4096];
     List dest = {path,sizeof path,sizeof path}, *dst = &dest;
     List facts = {info+3,2,2}, *values = &facts;
@@ -177,6 +177,33 @@ static void processes(W dir, Result fixture) {
     script = Z("test -d /proc/self/fd/8 && test -f ../../hirsel-lsp");
     CALL(10,file,dir,fixture.a,ARG(specs),ARG(meta));
     reap(0,"");
+    // Installed Fleet replies are captured only in private, link-free state.
+    List no_input = TEXT("");
+    info[3] = 5;
+    empty = Z("fleet-state");
+    script = Z("printf launched >effect; printf result");
+    assert(!mkdir("fleet-state",0700));
+    assert(!stat("fleet-state",&s));
+    meta.n = 6;
+    info[4] = s.st_dev;
+    info[5] = s.st_ino;
+    assert(!chmod("fleet-state",0750));
+    CALL(16,file,dir,ARG(specs),ARG(no_input),ARG(meta));
+    assert(r.tag == 1 && !r.a && access("fleet-state/effect",F_OK) && errno == ENOENT);
+    assert(!chmod("fleet-state",0700));
+    info[5]++;
+    CALL(16,file,dir,ARG(specs),ARG(no_input),ARG(meta));
+    assert(r.tag == 1 && !r.a && access("fleet-state/effect",F_OK) && errno == ENOENT);
+    info[5]--;
+    assert(!symlink("fleet-state","fleet-link"));
+    empty = Z("fleet-link");
+    CALL(16,file,dir,ARG(specs),ARG(no_input),ARG(meta));
+    assert(r.tag == 1 && r.a == 3 && r.b == ELOOP);
+    assert(access("fleet-state/effect",F_OK) && errno == ENOENT);
+    empty = Z("fleet-state");
+    CALL(16,file,dir,ARG(specs),ARG(no_input),ARG(meta));
+    reap(1,"result");
+    assert(!stat("fleet-state/effect",&s) && s.st_size == 8);
     close((int)file);
 }
 

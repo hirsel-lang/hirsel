@@ -481,16 +481,15 @@ pub fn run_lsp(launcher: Launcher) -> Result[u8, PrepareError] waits {
     }
 }
 
-fn run_libexec(
+fn prepare_libexec(
     launcher: Launcher,
-    dir: Dir,
     rel: String,
     pin: Bytes,
     target_dir: String,
     argv: List[String],
     flags: u64,
     limit: u64,
-) -> Result[u8, PrepareError] waits {
+) -> Result[(HostFile, List[Bytes], List[u64]), PrepareError] waits {
     let rel_bytes = clone(string.as_bytes(rel))
     let (
         take exe_opened,
@@ -535,6 +534,24 @@ fn run_libexec(
         list.push(mut specs, take arg)
     }
     let identity: List[u64] = [exe_dev, exe_ino, exe_size, flags]
+    Ok((take exe_file, take specs, take identity))
+}
+
+fn run_libexec(
+    launcher: Launcher,
+    dir: Dir,
+    rel: String,
+    pin: Bytes,
+    target_dir: String,
+    argv: List[String],
+    flags: u64,
+    limit: u64,
+) -> Result[u8, PrepareError] waits {
+    let (
+        take exe_file,
+        specs,
+        identity,
+    ) = prepare_libexec(launcher, rel, pin, target_dir, argv, flags, limit)?
     let started = issue_libexec(exe_file, launcher.toolchain, dir, specs, identity)
     let _ = host.close(take exe_file)
     let mut child = started ?=> prepare_exec
@@ -640,29 +657,57 @@ pub fn run_host_helper(
     run_libexec(launcher, launcher.workspace, image, pin, cwd, words, flags, 67108864)
 }
 
+// Mode 5 verifies the state directory on the descriptor used for chdir.
+// The piped slot keeps stdout and stderr separate from the CLI envelope.
 pub fn run_fleet_helper(
     launcher: Launcher,
     name: String,
     cwd: String,
     argv: List[String],
-) -> Result[u8, PrepareError] waits {
-    if !string.starts_with(name, "fleet_") && name != "local_bucket" {
-        return Error(Refused)
+) -> Result[(u8, Bytes, Bytes), String] waits {
+    if (name != "fleet_ask" && name != "fleet_dev") || string.is_empty(cwd) {
+        return Error("expected a Fleet client and private state directory")
     }
-    let pin = serving_pin(name)?
+    let pin = serving_pin(name) ?=> |_| "no pinned \(name) in the installed toolchain"
+    let (state, dev, ino) = readonly_dir(cwd) ?=> |_| "cannot open Fleet state directory"
+    let mut args = clone(argv)
+    if name == "fleet_ask" && argv == ["ready", "host"] {
+        args[1] = service_commands.readiness_mode(state)?
+    }
     let mut words: List[String] = [clone(name)]
-    for word in argv {
+    for word in args {
         list.push(mut words, clone(word))
     }
-    run_libexec(
-        launcher,
-        launcher.workspace, "libexec/hirsel/\(name)",
-        pin,
-        cwd,
-        words,
-        4,
-        268435456,
-    )
+    let (
+        take file,
+        specs,
+        identity,
+    ) = prepare_libexec(launcher, "libexec/hirsel/\(name)", pin, cwd, words, 5, 268435456)
+        ?=> |_| "cannot verify installed \(name)"
+    let mut bound = take identity
+    list.push(mut bound, dev)
+    list.push(mut bound, ino)
+    let started = issue_piped(file, launcher.toolchain, specs, b"", bound)
+    let _ = host.close(take file)
+    let (
+        take child,
+        take output,
+        take errors,
+    ) = (take started) ?=> |_| "cannot launch \(name) in operator-owned private state"
+    let mut proc = take child
+    // Once issued, a failed wait or lost receipt cannot prove no mutation.
+    let status = match exec.wait(mut proc, Never) {
+        Ok(Exited(code)) => code,
+        Ok(Signalled(signal)) => 128u8 + signal,
+        Error(_) => return Ok((74, b"", b"cannot wait for Fleet helper")),
+    }
+    let Ok(take out) = captured_with_limit(take output, 16777216) else {
+        return Ok((74, b"", b"cannot read Fleet reply"))
+    }
+    let Ok(take err) = captured_with_limit(take errors, 1048576) else {
+        return Ok((74, b"", b"cannot read Fleet diagnostic"))
+    }
+    Ok((status, take out, take err))
 }
 
 pub fn run_dev_control(

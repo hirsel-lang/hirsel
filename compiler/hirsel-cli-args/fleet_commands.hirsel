@@ -218,7 +218,7 @@ fn ask_args(
                     return Error("invalid execution token")
                 }
             }
-            if flag == "--place-head" && option.is_none(pkg_archive_core.parse_hex32(raw)) {
+            if flag == "--place-head" && !result.is_ok(std.hex.decode_fixed32(raw)) {
                 return Error("invalid --place-head")
             }
             list.push(mut args, take raw)
@@ -360,10 +360,25 @@ pub fn plan(commands: List[table.Command], req: parse.Request) -> Result[Plan, S
     let operation = match cmd.invocation {
         Up() => installation(cmd, req, opts)?,
         Host() => Start(host_config(cmd, req, opts)?),
-        HostReady() => Ready(
-            value(opts, "--state", "/var/lib/hirsel"),
-            map.contains(opts, "--fleet-only"),
-        ),
+        HostReady() => {
+            let state = value(opts, "--state", "/var/lib/hirsel")
+            install_dir(state, "--state")?
+            Ready(take state, map.contains(opts, "--fleet-only"))
+        },
+        HostPair() | OperatorKeys() | OperatorRevoke() => {
+            if name == "host operators revoke" {
+                let Some(id) = req.positional else {
+                    return Error("missing operator fingerprint")
+                }
+                if !result.is_ok(std.hex.decode_fixed32(id)) {
+                    return Error("expected a full SHA-256 operator fingerprint")
+                }
+            }
+            if name == "host pair" && (req.positional == None || req.positional == Some("")) {
+                return Error("host pair requires FILE")
+            }
+            Catalog(clone(req))
+        },
         Fleet() => fleet(name, req, opts, json)?,
         FleetPlace() => {
             if name == "fleet review" {
@@ -403,6 +418,32 @@ pub fn plan(commands: List[table.Command], req: parse.Request) -> Result[Plan, S
     Ok(Plan(name: clone(name), contract: take contract, json, operation: take operation))
 }
 
+fn blocked(plan: Plan, why: String) -> render.Output {
+    if plan.json && (plan.name == "logs" || plan.name == "tail") {
+        let r = render.refusal_envelope(
+            plan.name,
+            plan.contract,
+            Class(Blocked()),
+            "unavailable",
+            Transport(),
+            why,
+            None,
+        )
+        return render.stream_refused("{\"command\":\(startup_cmds.json_quote(plan.name))}", r)
+    }
+    startup_cmds.install_failure_output(
+        plan.name,
+        plan.contract,
+        plan.json,
+        None,
+        Class(Blocked()),
+        "unavailable",
+        None,
+        why,
+        [],
+    )
+}
+
 pub fn missing_authority(plan: Plan) -> render.Output {
     let why = match plan.operation {
         Install(_) => "up requires the systemd installer and a verified installed toolchain",
@@ -412,12 +453,371 @@ pub fn missing_authority(plan: Plan) -> render.Output {
             "platform host service requires a Linux launcher with socket activation and delegated cgroup v2 child creation",
         Ready(_, _) => "host readiness requires a live service probe",
         Helper(h) => "installed Fleet helper \(h.image) and its launch grants are required",
-        Catalog(_) => "the pinned operator catalog transport is required",
+        Catalog(
+            _,
+        ) if plan.name
+            == "host pair" =>
+            "host pair requires launcher-pair.sock and exclusive private invitation creation",
+        Catalog(_) => "a private contexts.json and pinned operator catalog transport are required",
         Offline(_) => "offline deploy requires the App evaluator in the prepared compiler",
     }
-    if plan.json && (plan.name == "logs" || plan.name == "tail") {
-        let r = render.refusal_envelope(plan.name, plan.contract, Class(Blocked()), "unavailable", Transport(), why, None)
-        return render.stream_refused("{\"command\":\(startup_cmds.json_quote(plan.name))}", r)
+    blocked(plan, why)
+}
+
+// A caller may supply a verified local context. A context name alone never
+// authorizes opening a state directory or choosing a catalog.
+pub type LocalCatalog {
+    state: String,
+    hi: u64,
+    lo: u64,
+}
+
+pub fn launch_client(
+    commands: List[table.Command],
+    plan: Plan,
+    resolve: scoped fn(Option[String]) -> Result[LocalCatalog, String] waits,
+    issue: scoped fn(String, String, List[String]) -> Result[(u8, Bytes, Bytes), String] waits,
+) -> render.Output waits {
+    let (image, state, args) = match plan.operation {
+        Helper(h) => {
+            if h.image == "fleet_control" {
+                return blocked(
+                    plan,
+                    "Fleet control requires controller credentials and founder state custody",
+                )
+            }
+            if h.image == "fleet_dev" && h.arguments[0] == "start" {
+                return blocked(plan, "fleet dev start requires daemon ownership")
+            }
+            let Some(state) = h.state else {
+                return blocked(
+                    plan,
+                    "fleet dev requires explicit private --state without a user state grant",
+                )
+            }
+            let mut args = clone(h.arguments)
+            if h.image == "fleet_dev" {
+                list.push(mut args, clone(state))
+                list.push(mut args, clone(state))
+                list.push(mut args, "")
+            }
+            (clone(h.image), clone(state), take args)
+        },
+        Ready(state, fleet) => (
+            "fleet_ask",
+            clone(state),
+            [
+                "ready",
+                if fleet {
+                    "fleet"
+                } else {
+                    "host"
+                },
+            ],
+        ),
+        Catalog(req) if plan.name == "host operators" || plan.name == "host operators revoke" => {
+            let context = startup_cmds.cli_opt_value(commands, req, "--context")
+            let local = match resolve(context) {
+                Ok(take local) => take local,
+                Error(why) => return blocked(plan, why),
+            }
+            if let Error(why) = install_dir(local.state, "--state") {
+                return blocked(plan, why)
+            }
+            let verb = if plan.name == "host operators" {
+                "operator-keys"
+            } else {
+                "operator-revoke"
+            }
+            let mut args: List[String] = [
+                take verb,
+                if plan.json {
+                    "json"
+                } else {
+                    "text"
+                }, "\(local.hi)", "\(local.lo)",
+            ]
+            if let Some(id) = req.positional {
+                list.push(mut args, clone(id))
+            }
+            ("fleet_ask", clone(local.state), take args)
+        },
+        _ => return missing_authority(plan),
     }
-    startup_cmds.install_failure_output(plan.name, plan.contract, plan.json, None, Class(Blocked()), "unavailable", None, why, [])
+    match issue(image, state, args) {
+        Error(why) => blocked(plan, why),
+        Ok((status, take out, err)) => helper_output(plan, status, take out, err),
+    }
+}
+
+fn word32(doc: std.json.Json, field: String) -> bool {
+    let Ok(value) = std.json.text_field(doc, field) else {
+        return false
+    }
+    let mut decoded: Bytes = []
+    string.byte_len(value) == 44
+        && std.base64.decode(mut decoded, string.as_bytes(value))
+        && list.len(decoded) == 32
+}
+
+fn unique_object(doc: std.json.Json) -> bool {
+    let Obj(fields) = doc else {
+        return false
+    }
+    !std.json.has_duplicates(std.json.index(fields))
+}
+
+// A waiting drain reports acceptance and, if it subsequently completes,
+// a second line for that same receipt. Keep the final record in the envelope.
+fn drain_record(raw: String, node: u64) -> Option[(u64, u64, bool)] {
+    region r {
+        let Ok(doc) = std.json.parse(r, clone(raw)) else {
+            return None
+        }
+        let Ok(pin) = std.json.object_field(doc, "receipt") else {
+            return None
+        }
+        let Ok(row) = std.json.object_field(doc, "record") else {
+            return None
+        }
+        if !unique_object(doc) || !unique_object(pin) || !unique_object(row) {
+            return None
+        }
+        if std.json.u64_field(pin, "node") != Ok(node)
+            || std.json.u64_field(row, "node") != Ok(node) {
+            return None
+        }
+        Some((
+            result.ok(std.json.u64_field(pin, "controller"))?,
+            result.ok(std.json.u64_field(pin, "controller_incarnation"))?,
+            result.ok(std.json.bool_field(row, "completed"))?,
+        ))
+    }
+}
+
+fn drain_result(plan: Plan, raw: String, ok: bool) -> Option[String] {
+    let Helper(h) = plan.operation else {
+        return None
+    }
+    let node: u64 = result.ok(int.parse(h.arguments[2]))?
+    if let Some((accepted, completed)) = string.split_once(raw, "\n") {
+        if plan.contract != "wait" || !ok {
+            return None
+        }
+        let (controller, incarnation, false) = drain_record(accepted, node)? else {
+            return None
+        }
+        if drain_record(completed, node) != Some((controller, incarnation, true)) {
+            return None
+        }
+        return Some(clone(completed))
+    }
+    let (_, _, completed) = drain_record(raw, node)?
+    if ok && plan.contract == "wait" && !completed {
+        return None
+    }
+    Some(clone(raw))
+}
+
+fn receipt(plan: Plan, raw: String, ok: bool) -> Option[(String, String, String)] {
+    if plan.name == "fleet drain" {
+        return Some(("Observed", "none", drain_result(plan, raw, ok)?))
+    }
+    region r {
+        let Ok(doc) = std.json.parse(r, clone(raw)) else {
+            return None
+        }
+        let Obj(fields) = doc else {
+            return None
+        }
+        if std.json.has_duplicates(std.json.index(fields)) {
+            return None
+        }
+        let count = seq.len(fields)
+        if plan.name == "fleet dev" {
+            let Ok(value) = std.json.object_field(doc, "result") else {
+                return None
+            }
+            let mut payload = ""
+            std.json.push_json(mut payload, value)
+            if count == 1 {
+                return Some(("Observed", "none", take payload))
+            }
+            let outcome = std.json.field(doc, "outcome")?
+            if count != 2
+                || std.json.array_len(outcome) != Some(2)
+                || std.json.as_text(std.json.array_get(outcome, 0)?) != Some("Completed") {
+                return None
+            }
+            let effect = std.json.as_text(std.json.array_get(outcome, 1)?)?
+            if effect != "none" && effect != "committed" {
+                return None
+            }
+            return Some(("Completed", clone(effect), take payload))
+        }
+        let kind = match plan.name {
+            "host operators revoke" => {
+                let Catalog(req) = plan.operation else {
+                    return None
+                }
+                let Some(id) = req.positional else {
+                    return None
+                }
+                let pin = result.ok(std.hex.decode_fixed32(id))?
+                if count != 1 || std.json.text_field(doc, "revoked") != Ok(std.sha256.hex_of(pin)) {
+                    return None
+                }
+                "Revoked"
+            },
+            "host operators" => {
+                let Ok(keys) = std.json.array_field(doc, "keys") else {
+                    return None
+                }
+                if count != 1 {
+                    return None
+                }
+                for i in 0u64 .. std.json.array_len(keys)? {
+                    let id = std.json.as_text(std.json.array_get(keys, i)?)?
+                    let _ = result.ok(std.hex.decode_fixed32(id))?
+                }
+                "Observed"
+            },
+            "fleet execution-fence" => {
+                if count != 3 || !word32(doc, "token") {
+                    return None
+                }
+                for name in ["candidate", "request"] {
+                    match std.json.field(doc, name) {
+                        Some(Null) | Some(Obj(_)) => (),
+                        _ => return None,
+                    }
+                }
+                "ExecutionFenced"
+            },
+            "fleet authorize-execution" => {
+                if count != 1 || std.json.bool_field(doc, "authorized") != Ok(true) {
+                    return None
+                }
+                "ExecutionAuthorized"
+            },
+            "fleet witness-execution" => {
+                if count != 1 || !word32(doc, "commitment") {
+                    return None
+                }
+                "ExecutionAdmitted"
+            },
+            "fleet status" => {
+                let Ok(_) = std.json.array_field(doc, "nodes") else {
+                    return None
+                }
+                "Observed"
+            },
+            "fleet invite" => {
+                let Ok(_) = std.json.text_field(doc, "token") else {
+                    return None
+                }
+                let Ok(_) = std.json.text_field(doc, "invitation_id") else {
+                    return None
+                }
+                "Observed"
+            },
+            "fleet revoke" if std.json.text_field(doc, "status") == Ok("revoked") => "Observed",
+            "fleet remove" if result.is_ok(std.json.u64_field(doc, "place")) => "Observed",
+            "fleet restore-source" if result
+                .is_ok(std.json.u64_field(doc, "place_number")) => "Observed",
+            _ => return None,
+        }
+        let effect = if kind == "Observed" {
+            "none"
+        } else {
+            "committed"
+        }
+        Some((take kind, take effect, clone(raw)))
+    }
+}
+
+fn helper_output(plan: Plan, status: u8, take out: Bytes, err: Bytes) -> render.Output {
+    let diagnostic = string.lossy_utf8_range(err, 0, std.order.min(16384u64, list.len(err)))
+    let execution = plan.name == "fleet execution-fence"
+        || plan.name == "fleet authorize-execution"
+        || plan.name == "fleet witness-execution"
+    let text = string.from_utf8(take out)
+    if !plan.json && !execution {
+        if let Ok(raw) = text {
+            return render.Output(status, out: clone(raw), err: take diagnostic)
+        }
+    }
+    let raw = match text {
+        Ok(s) => clone(std.string.trim(s)),
+        Error(_) => "",
+    }
+    let answer = receipt(plan, raw, status == 0)
+    if status == 0 {
+        if let Some((kind, effect, payload)) = answer {
+            if !plan.json {
+                return render.Output(status, out: "\(payload)\n", err: "")
+            }
+            return render.Output(
+                status,
+                out: "{\"v\":2,\"command\":\"\(plan.name)\",\"contract\":\"\(plan.contract)\",\"exit\":0,\"exit_class\":\"ok\",\"outcome\":{\"kind\":\"\(kind)\",\"effect\":\"\(effect)\"},\"result\":\(payload),\"diagnostics\":[],\"error\":null,\"next\":[]}\n",
+                err: "",
+            )
+        }
+    }
+    let (exit, code): (render.Exit, String) = match status {
+        0 | 65 => (Class(Rejected()), "damaged"),
+        1 if execution => (Class(Negative()), "conflict"),
+        1 => (Class(Negative()), "guest_failed"),
+        64 => (Class(Invalid()), "invalid_input"),
+        _ if execution => (Class(Blocked()), "unavailable"),
+        2 => (Class(Invalid()), "invalid_input"),
+        75 => (Class(Blocked()), "unavailable"),
+        130 => (Class(Interrupted()), "interrupted"),
+        _ => (ForwardedStatus(status), "guest_failed"),
+    }
+    let mut why = clone(std.string.trim(diagnostic))
+    if plan.name == "fleet dev" && status != 0 {
+        region r {
+            if let Ok(doc) = std.json.parse(r, clone(raw)) {
+                if let Ok(detail) = std.json.text_field(doc, "error") {
+                    why = clone(detail)
+                }
+            }
+        }
+    }
+    if status == 0 {
+        why = "invalid Fleet helper receipt"
+    }
+    if why == "" {
+        why = "Fleet helper exited \(status)"
+    }
+    if !plan.json {
+        return render.Output(status: render.exit_status(exit), out: "", err: "hirsel: \(why)\n")
+    }
+    let mut refusal = render.refusal_envelope(
+        plan.name,
+        plan.contract,
+        exit,
+        code,
+        render.concern_for(exit, code),
+        why,
+        None,
+    )
+    if let Some((_, _, reply)) = answer {
+        refusal.result = clone(reply)
+    }
+    let uncertain = if execution {
+        status != 64
+    } else if plan.name == "host operators revoke" {
+        // Only a missing/mismatched acknowledgement or abnormal termination
+        // can follow a change. Inventory failures happen before sending it.
+        status != 1 && status != 2 && status != 64 && status != 65 && status != 75
+    } else {
+        plan.contract != "read" && status != 2 && status != 64 && status != 1
+    }
+    if uncertain {
+        refusal.effect = "possible"
+        refusal.retry = NoRetry()
+    }
+    render.refused(refusal)
 }
