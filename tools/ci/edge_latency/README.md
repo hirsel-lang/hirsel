@@ -16,10 +16,16 @@ and capture rights are operator grants. Neither entry point invokes sudo.
 Prepare two private network namespaces with loopback up. Connect them with
 a veth pair named `vs` (server, 10.209.0.1/30) and `vc` (client, 10.209.0.2/30).
 In each namespace apply `tc qdisc add dev DEVICE root netem delay 20ms` to its
-veth, with zero loss. Both entries check the local qdisc. Allow the client
-capture executable to capture on vc. Remove the two disposable namespaces
+veth, with zero loss. Both entries check the local qdisc. Remove the two disposable namespaces
 after the run. Keep both terminals in the checkout root and use the same
 absolute work path in each namespace.
+
+Keep the timed client unprivileged. Linux Exec sets `no_new_privs`, so a
+file capability on tcpdump cannot grant capture rights at launch. Use the
+`tcpdump` profile for a capture controller that asks an operator process
+in the client namespace to run the command below on `vc`. On SIGINT the
+controller must stop that capture and wait for tcpdump to finish writing
+the phase's pcap before reporting its exit status.
 
 Build the external peer from these source archives, checking SHA-256 first.
 
@@ -38,9 +44,18 @@ make -j2
 ```
 
 Generate `$work/dist` as in the workflow. Build the same release server
-with the same 512 MiB root limit, replacing the loopback CIDR in the three
-Net grants by `10.209.0.1/32`. Build the [identity oracle](../../tests/_support/identity.go)
-with Go as in the workflow. Pin absolute image paths and SHA-256 digests in
+with the same 512 MiB root limit and replace the loopback grant with
+
+```sh
+--grant 'Net=Listen 10.209.0.1/32 0-65535;UdpBind 10.209.0.1/32 0-65535;UdpSend 10.209.0.2/32 1-65535'
+```
+
+`Listen` and `UdpBind` name the server. HTTP/3 replies need `UdpSend` for
+the client's destination address and port, even when the server already
+received a datagram from that client. See [NET-15](../../../docs/spec/net.md#net-15-udp-rules).
+
+Build the [identity oracle](../../tests/_support/identity.go)
+with Go as in the workflow. Set absolute image paths in
 `$work/exec.hdata` using the workflow's Exec policy syntax. Make the images
 non-writable. Each profile needs a directory named `work` pointing at
 `$PWD/$work`, except `edge` which runs from the checkout root so its Dir
