@@ -22,7 +22,7 @@ The p5303 adaptation isolates pack index enumeration. Save the first 1,000 first
 
 For the libgit2 size comparison, run the fixture executable with `1024`, `102400` or `10485760` to prepare a file filled with lowercase x. Run `hash-object --stdin` from each object format with that file as stdin. Compare the full ID including LF with the pinned reference.
 
-## Branch and tag reachability
+## Ref reachability
 
 The p1500 adaptation uses a deterministic SHA-1 history. The fixture program's `graph` operation emits a fast-import stream. In a fresh bare repository with initial branch `main`, feed it to isolated Git 2.53.0 with `fast-import --quiet --done`, then run `pack-refs --all`, `commit-graph write --reachable` and `fsck --full --no-dangling`. Leave the commit graph available to both clients. Run `commit-graph verify` in each client before measuring.
 
@@ -36,6 +36,10 @@ Pass all 50 literal names `tag-00` through `tag-49` or `ref-00` through `ref-49`
 | contains | `tag --contains=refs/contains-perf-base` | `tag-00` through `tag-44` |
 | merged | `branch --merged=HEAD` | `ref-00` through `ref-39` |
 | contains | `branch --contains=refs/contains-perf-base` | `ref-00` through `ref-44` |
+
+For the two `for-each-ref` filters, prepare the first 50 full names in reverse byte order from `for-each-ref --format='%(refname)' 'refs/heads/*' 'refs/tags/*'`. Pass that file to `for-each-ref --merged=HEAD --stdin` and `for-each-ref --contains=refs/contains-perf-base --stdin`. The same tag ranges apply. Each output row includes the commit ID, a space, `commit`, a tab, the full ref and LF.
+
+For the shared-history case run `for-each-ref --contains=refs/contains-perf-base refs/contains-perf/`. Match all 8,192 rows against the saved first-parent IDs in order, from `refs/contains-perf/0001` through `refs/contains-perf/8192`. Capture and compare the complete output of every trial with the reference process.
 
 ## Windows
 

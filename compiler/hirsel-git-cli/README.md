@@ -2,7 +2,7 @@
 
 Build from the checkout with `hirsel build compiler/hirsel-git-cli --release --output target/hirsel-git`. Run the resulting executable inside a repository or pass a relative directory with `-C`. The process receives its current directory, arguments and standard streams. It has no network or program execution grant.
 
-## Compatibility matrix v15
+## Compatibility matrix v16
 
 The comparison version is Git 2.43.0. Both SHA-1 and SHA-256 are supported. Raw paths in tree objects are preserved byte for byte with `-z`.
 
@@ -19,6 +19,7 @@ The comparison version is Git 2.43.0. Both SHA-1 and SHA-256 are supported. Raw 
 | `diff` | `--no-renames` with `--name-only` or `--name-status`, optional `-z`, and either two revisions or `--cached [REV]` / `--staged [REV]`. Literal paths follow `--`. | Compares two trees or compares a tree to the index. The staged form defaults to HEAD or the empty tree on an unborn branch. Equal subtrees are skipped in two-tree comparisons. The traversal permits 128 nested directories and 128 MiB of expanded tree paths. |
 | `update-index` | `[--add] --cacheinfo MODE,OID,PATH`, three separate arguments, or `--force-remove [--] PATH` | One literal path and full object ID. Refuses unresolved paths, file/directory conflicts and extensions it cannot preserve. Invalidates derived caches. |
 | `write-tree` | Optional `--missing-ok`, `--prefix=DIR` | Writes trees from the staged index without changing the index or refs. Requires resolved entries. Skips intent-to-add entries. |
+| `for-each-ref` | Full ref names, directory prefixes, final `/*`, `--stdin`, the same reachability filters as `tag`, and `--format=` with one of `%(refname)`, `%(objectname)`, `%(objecttype)` | Default output gives object ID, type and full ref. Annotated tags keep their own ID and type when their commit matches. |
 | `branch` | `--show-current`, local listings with `-l` or `--list`, literal names and the same reachability filters as `tag` | Marks the current branch with `*` and branches checked out in other worktrees with `+`. With detached HEAD, `--show-current` prints nothing and listings require literal names. |
 | `symbolic-ref` | `[-q]` or `--quiet`, optional `--short`, `--recurse` or `--no-recurse`, then `HEAD` or a full ref | Read only. Resolves at most 16 names. Quiet mode exits 1 for a direct or absent reference. |
 | `commit-graph` | `verify`, `write --reachable` or `write --stdin-commits`, optional trailing `--no-progress` | Verifies the graph against commit objects. Writes a single file with topological levels and octopus edges. Refuses writes over split chains or in shallow repositories. |
