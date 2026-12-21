@@ -1,21 +1,60 @@
-// Real socket laws. Run against a fresh place for each selector.
+// Real socket laws. Each run serves a fresh place: `node wire-laws.mjs LAW CHECKBOX WORK` starts
+// the built CHECKBOX in WORK, which holds `data` and the generated SDK under `web/dist/sdk/board`.
+// `--list` prints the law names.
 import {Frame, subprotocol} from '../../../tools/sdk-bindings/client/protocol/frame.js';
 import assert from 'node:assert/strict';
+import {spawn} from 'node:child_process';
 import {randomBytes} from 'node:crypto';
 import {request} from 'node:http';
 import {mkdtemp, rm} from 'node:fs/promises';
+import {connect, createServer} from 'node:net';
 import {tmpdir} from 'node:os';
 import {setTimeout as pause} from 'node:timers/promises';
 import {join, resolve} from 'node:path';
 import {pathToFileURL} from 'node:url';
 import {loadRuntime} from '../runner/tests/client.mjs';
 
-const [name, origin, generated] = process.argv.slice(2);
-const url = new URL('/hirsel', origin);
-url.protocol = 'ws:';
+const laws = {bearer_binding, toggle_smoke, bit_pixels, toggle_no_rerun, owner_limit_503, pending_limit_503};
+const [name, executable, work] = process.argv.slice(2);
+if (name === '--list') {
+  console.log(Object.keys(laws).sort().join(' '));
+  process.exit(0);
+}
+assert(laws[name], `unknown law: ${name}`);
+const generated = join(work, 'web/dist/sdk/board');
 const imported = file => import(pathToFileURL(resolve(generated, file)).href);
 const {values, keys, Payload1} = await imported('codec.js');
 const {want, kind, identity, bind} = await imported('entries.js');
+const port = await new Promise((done, fail) => {
+  const reservation = createServer().once('error', fail).listen(0, '127.0.0.1', () => {
+    const {port} = reservation.address();
+    reservation.close(() => done(port));
+  });
+});
+const listen = `127.0.0.1:${port}`;
+const origin = `http://${listen}/`;
+const server = spawn(resolve(executable), ['--listen', listen, '--origin', `http://${listen}`],
+  {cwd: work, stdio: ['ignore', 'inherit', 'inherit']});
+const exited = new Promise(done => server.once('exit', (code, signal) => done(signal ?? code)));
+async function stopServer() {
+  if (server.exitCode !== null || server.signalCode !== null) return;
+  server.kill('SIGTERM');
+  if (await Promise.race([exited.then(() => true), pause(30000, false)])) return;
+  console.error(`checkbox server ignored SIGTERM for 30 s after ${name}; killed`);
+  server.kill('SIGKILL');
+  await exited;
+}
+process.once('SIGTERM', () => stopServer().finally(() => process.exit(143)));
+for (;;) {
+  const status = await Promise.race([exited.then(status => ({status})), pause(50)]);
+  if (status) throw new Error(`server exited before listen (status ${status.status})`);
+  const ready = await new Promise(done => connect(port, '127.0.0.1')
+    .once('connect', function () { this.destroy(); done(true); })
+    .once('error', () => done(false)));
+  if (ready) break;
+}
+const url = new URL('/hirsel', origin);
+url.protocol = 'ws:';
 const sockets = new Set();
 
 const none = {tag: 'None'};
@@ -326,11 +365,10 @@ async function pending_limit_503() {
   await refusedWhileHeld(held, 'pending sockets');
 }
 
-const laws = {bearer_binding, toggle_smoke, bit_pixels, toggle_no_rerun, owner_limit_503, pending_limit_503};
 try {
-  assert(laws[name], `unknown law: ${name}`);
   await laws[name]();
   console.log(`PASS ${name}`);
 } finally {
   for (const socket of sockets) socket.close();
+  await stopServer();
 }
