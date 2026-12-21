@@ -1,0 +1,140 @@
+type Mixed: cross = Nothing | Body(String, List[u32], Bytes)
+
+fn mixed() waits {
+    let (to, inbox) = result.unwrap(conn.new::[Mixed](1, bytes 2064))
+    let mut text = string.new()
+    for _ in 0u64 .. 128 {
+        string.push(mut text, "abcdefgh")
+    }
+    let mut words: List[u32] = list.with_capacity(256)
+    list.fill(mut words, 256, 1234567u32)
+    let mut short: Bytes = list.with_capacity(65536)
+    list.append(mut short, b"abcdefghi")
+    result.unwrap(conn.send(to, Body(take text, take words, take short)))
+    let Body(s, xs, b) = result.unwrap(conn.receive(inbox)) else {
+        fail("wrong variant")
+    }
+    assert(string.byte_len(s) == 1024 && string.ends_with(s, "abcdefgh"))
+    assert(list.capacity(xs) == 256 && xs[255] == 1234567u32)
+    assert(b == b"abcdefghi" && list.capacity(b) == 9)
+    result.unwrap(conn.send(to, Nothing))
+    let Nothing = result.unwrap(conn.receive(inbox)) else {
+        fail("inactive payload")
+    }
+}
+
+fn queued(take x: (Client[Bytes], Sender[()], u8)) waits {
+    let (to, ready, byte) = take x
+    let mut packet: Bytes = list.with_capacity(1024)
+    list.fill(mut packet, 1024, byte)
+    result.unwrap(channel.send(ready, ()))
+    result.unwrap(conn.send(to, take packet))
+}
+
+fn competing(t: Tasks) waits {
+    let (to, inbox) = result.unwrap(conn.new::[Bytes](1, bytes 1024))
+    result.unwrap(conn.send(to, b"first"))
+    let (r1, a) = channel.new::[()](1)
+    let (r2, b) = channel.new::[()](1)
+    let (r3, c) = channel.new::[()](1)
+    let first = task.spawn(t, bytes 4096, (conn.client(to), take r1, 1u8), queued)
+    result.unwrap(channel.receive(a))
+    let mut middle = task.spawn(t, bytes 4096, (conn.client(to), take r2, 2u8), queued)
+    result.unwrap(channel.receive(b))
+    let last = task.spawn(t, bytes 4096, (conn.client(to), take r3, 3u8), queued)
+    result.unwrap(channel.receive(c))
+    task.cancel(mut middle)
+    let Error(Cancelled(_)) = task.join(take middle) else {
+        fail("cancelled send")
+    }
+    assert(result.unwrap(conn.receive(inbox)) == b"first")
+    let one = result.unwrap(conn.receive(inbox))
+    let three = result.unwrap(conn.receive(inbox))
+    assert(one[1023] == 1 && three[1023] == 3)
+    result.unwrap(task.join(take first))
+    result.unwrap(task.join(take last))
+    let Error(Empty) = conn.try_receive(inbox) else {
+        fail("unexpected item")
+    }
+}
+
+fn echo(take b: Bytes) -> Bytes {
+    let mut packet = take b
+    assert(list.capacity(packet) == 65536 && list.len(packet) == 65536)
+    packet[127] = 81
+    take packet
+}
+
+fn publish(take pair: (Client[Bytes], Bytes)) waits {
+    let (to, data) = take pair
+    result.unwrap(conn.send(to, take data))
+}
+
+fn compact() waits {
+    let (to, inbox) = result.unwrap(conn.new::[Bytes](1, bytes 16))
+    let mut large: Bytes = list.with_capacity(65536)
+    list.append(mut large, b"abcdefghi")
+    assert(list.capacity(large) == 65536)
+    result.unwrap(conn.send(to, take large))
+    let refused = bound bytes 15 {
+        let Error(Capacity(c)) = conn.receive(inbox) else {
+            fail("lost head")
+        }
+        assert(c.requested == 16 && c.available == 15)
+    }
+    result.unwrap(refused)
+    let accepted = bound bytes 16 {
+        let mut b = result.unwrap(conn.receive(inbox))
+        assert(list.capacity(b) == 9 && list.len(b) == 9 && b[8] == 105u8)
+        let Error(c) = list.try_reserve(mut b, 1) else {
+            fail("hidden capacity")
+        }
+        assert(c.requested == 24 && c.available == 0)
+        assert(list.capacity(b) == 9 && list.len(b) == 9 && b[8] == 105u8)
+        result.unwrap(conn.send(to, take b))
+    }
+    result.unwrap(accepted)
+    let mut b = result.unwrap(conn.receive(inbox))
+    list.push(mut b, 106u8)
+    assert(b == b"abcdefghij" && list.capacity(b) == 18)
+    list.truncate(mut b, 3)
+    result.unwrap(conn.send(to, take b))
+    let short = result.unwrap(conn.receive(inbox))
+    assert(short == b"abc" && list.capacity(short) == 3)
+}
+
+pub fn main(t: Tasks) -> Result[(), Exit] waits {
+    compact()
+    mixed()
+    competing(t)
+    let mut data: Bytes = list.with_capacity(65536)
+    for i in 0u64 .. 65536 {
+        list.push(mut data, int.truncate(i))
+    }
+    let (to, inbox) = result.unwrap(conn.new::[Bytes](1, bytes 65536))
+    let writer = result.unwrap(task.spawn_unit(t, bytes 65536, (take to, take data), publish))
+    result.unwrap(task.join(take writer))
+    let refused = bound bytes 65535 {
+        let Error(Capacity(c)) = conn.receive(inbox) else {
+            fail("lost head")
+        }
+        assert(c.requested == 65536 && c.available == 65535)
+    }
+    result.unwrap(refused)
+    let item = result.unwrap(
+        bound bytes 65536 {
+            result.unwrap(conn.receive(inbox))
+        },
+    )
+    let job = result.unwrap(task.spawn_unit(t, bytes 65536, take item, echo))
+    let reply = result.unwrap(task.join(take job))
+    for i in 0u64 .. 65536 {
+        let want: u8 = if i == 127 {
+            81u8
+        } else {
+            int.truncate(i)
+        }
+        assert(reply[i] == want)
+    }
+    Ok(())
+}

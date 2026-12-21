@@ -12,6 +12,22 @@ The Linux build produces `exec.shell` and `exec-runtime.a` alongside the ordinar
 shells. The extra pointer and three-word object live in RELRO. Use the ordinary Sim
 shell for programs without an Exec grant.
 
+## Unit transfer counters
+
+The Linux diagnostic shell records one set of totals for each active
+crossing in `hirsel prof`. The prefixes are `conn_send_`, `unit_input_`
+and `unit_return_`. Each set covers only committed live sequence rows.
+`accepted_bytes` equals `reused_bytes` plus `copied_bytes`, measured at
+physical stride. `eligible_bytes` measures payloads meeting the ownership
+and allocation checks. Admission still charges rounded logical sizes.
+
+`adoptions` counts reused rows. `final_releases` counts tracked allocations
+at their last adoption, even if a different task drops the value. Check
+memory gaps before relying on release totals. The other row counts are
+`fixed`, `spare_capacity`, `lent_or_uncertain`, `slab`, `private`,
+`incompatible` and `empty`. `envelope_bytes`, `commits` and `refusals`
+are separate from payload counts. Ordinary shells omit these probes.
+
 ## Scheduler operations
 
 The Direct launcher binds one kind 23 parameter for `Cores=N` with mask bit 23

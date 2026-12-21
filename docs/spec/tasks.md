@@ -542,10 +542,12 @@ the spawner's unit, so a program that never calls `task.spawn_unit` or `task.spa
 is one unit. A value reaches another unit only as the `x` of a `spawn_unit` or
 `spawn_unit_on`, as a helper's result at its join, or
 as an item of a connection ([CONC-17](#conc-17-connections)), and each of these has a
-`cross` type ([CONC-2](#conc-2-the-send-bound)). A plain value is copied. A `List` or
-`String` crosses as a copy of its content: its old storage is refunded where it was charged,
-and the copy is charged where it arrives. A client, `Publisher`, `Reader`, socket, listener, `Secret` or `Shared`
-holder moves as a handle. A value of a variant type crosses as its case: the fields of the
+`cross` type ([CONC-2](#conc-2-the-send-bound)). A plain value is copied. An owned `List`, `Bytes` or
+`String` crosses as a logical copy of its content with capacity equal to its length.
+The old allocation is refunded where it was charged and the new one is charged where
+it arrives. The runtime may reuse the same storage when ownership is exclusive.
+A client, `Publisher`, `Reader`, socket, listener, `Secret` or `Shared` holder moves
+as a handle. A value of a variant type crosses as its case: the fields of the
 case it holds move as a record's fields do, and nothing of another case moves or is charged.
 The **content charge** of a value is the sum, over the lists and strings it holds, of
 length × element size rounded up to 8; a `Shared` holder's payload is not part of it.
