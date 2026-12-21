@@ -133,4 +133,119 @@ example (expected actual : CheckedBinding) :
     expected.matches actual = true ↔ expected.wellFormed = true ∧ expected = actual :=
   binding_matches_iff expected actual
 
+namespace ShippingBinding.Transfer
+
+variable {e : Entry} {s t : State} {c : Crossing} {i j : Site} {a : Allocator}
+
+example (h : Reached e s) (live : s.discards = []) :
+    ∃ k, s.holds k ∧ ∀ l, s.holds l → l = k :=
+  single_custodian h live
+
+example (h : Reached e s) (hi : s.writer i) (hj : s.writer j) : i = j :=
+  at_most_one_writer h hi hj
+
+example (life : AllocatorLifetime a e.block) (h : Reached e s)
+    (held : s.holds c.source) (ok : s.attempt c = (none, t)) :
+    t.observe c.dest = (s.observe c.source).map Logical.replace ∧
+    t.observe c.source = none ∧ t.holds c.dest ∧
+    t.capacity = t.value.length ∧ (∀ k, t.slots k ≠ some s.generation) ∧
+    t.block = s.block ∧ (∀ worker, a.inspect t.block worker t.discards = some s.block) :=
+  logical_replacement life h held ok
+
+example (h : Reached e s) :
+    s.total = e.start.total ∧ s.ledger.cores + s.ledger.lent = e.cores ∧
+    (s.ledger.issued.map Refund.generation).Nodup :=
+  funding_conserved h
+
+example (h : Reached e s) (held : s.holds c.source)
+    (ok : s.attempt c = (none, t)) {p : Payer} (paid : c.source.payer = some p) :
+    t.ledger.issued = ⟨s.generation, p, s.block.charge⟩ :: s.ledger.issued ∧
+    (t.ledger.issued.map Refund.generation).count s.generation = 1 :=
+  committed_refund h held ok paid
+
+example {r : Refusal} (refused : s.attempt c = (some r, t)) : t = s :=
+  refusal_identity refused
+
+example (h : Reached e s) : s.discards.length ≤ 1 :=
+  release_at_most_once h
+
+example (life : AllocatorLifetime a e.block) (h : Reached e s) (held : s.holds i) (w : Nat) :
+    (s.cleanup i w).discards = [w] ∧ (∀ k, ¬(s.cleanup i w).holds k) ∧
+    (∀ observer, a.inspect (s.cleanup i w).block observer (s.cleanup i w).discards = none) :=
+  terminal_release life h held w
+
+private def row : Entry where
+  block := ⟨4096, 1, 2, 8, 3, 24, 16⟩
+  value := [1, 2, 3]
+  capacity := 3
+  exactCapacity := rfl
+  sender := ⟨312, 0⟩
+  receiver := ⟨15, 1⟩
+  room := 16
+  cores := 1
+  nonempty := by decide
+  extent := rfl
+  charge := rfl
+
+private def send : Crossing := .send .sender 16 true true false
+private def queued := row.start.commit send
+private def receive : Crossing := .receive .receiver false
+
+example :
+    let s := row.start
+    let noCore := { s with ledger.cores := 0 }
+    s.attempt (.send .sender 16 true false false) = (some .full, s) ∧
+    s.attempt (.send .sender 15 false true false) = (some .closed, s) ∧
+    s.attempt (.send .sender 15 true true false) = (some .bounds, s) ∧
+    s.attempt (.send .sender 16 true true true) = (some .cancelledWait, s) ∧
+    queued.attempt (.receive .receiver true) = (some .cancelledWait, queued) ∧
+    noCore.attempt (.input 17 8 true) = (some (.capacity 1 0), noCore) ∧
+    s.attempt (.input 17 8 true) = (some (.capacity 313 312), s) ∧
+    s.attempt (.input 15 8 true) = (some (.capacity 16 15), s) :=
+  ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+
+example :
+    Reached row queued ∧ queued.attempt receive = (some (.capacity 16 15), queued) ∧
+    (queued.cleanup .queue 7).ledger.issued = [⟨0, .unit .sender, 16⟩] ∧
+    (queued.cleanup .queue 7).ledger.room = 16 := by
+  exact ⟨.transfer (c := send) (r := none) .start rfl rfl, rfl, rfl, rfl⟩
+
+example :
+    let ready := { queued with ledger := queued.ledger.drain (.unit .receiver) }
+    let arrived := ready.commit receive
+    let edited := { arrived with value := [1, 42, 3] }
+    let forward := Crossing.send .receiver 16 true true false
+    let next := edited.commit forward
+    Reached row next ∧ next.observe .queue = some ⟨3, [1, 42, 3], 3⟩ ∧
+    next.ledger.issued = [⟨2, .unit .receiver, 16⟩, ⟨0, .unit .sender, 16⟩] := by
+  intro ready arrived edited forward next
+  have sent : Reached row queued := .transfer (c := send) (r := none) .start rfl rfl
+  have got : Reached row arrived :=
+    .transfer (c := receive) (r := none) (sent.drain (.unit .receiver)) rfl rfl
+  have wrote : Reached row edited := .write (i := .localUnit .receiver) got ⟨rfl, rfl⟩ rfl
+  exact ⟨.transfer (c := forward) (r := none) wrote rfl rfl, rfl, rfl⟩
+
+example (dedicated : Bool) :
+    let input := Crossing.input 16 8 dedicated
+    let child := row.start.commit input
+    let result := child.commit (.result .success)
+    let abandoned := result.cleanup .handoff 9
+    Reached row abandoned ∧ Reached row result.join ∧
+    child.attempt (.result .failed) = (some .failedHelper, child) ∧
+    child.attempt (.result .cancelled) = (some .cancelledHelper, child) ∧
+    abandoned.discards = [9] ∧ abandoned.ledger.cores = 1 ∧
+    abandoned.ledger.sender.drain.free = 328 ∧
+    result.join.observe (.localUnit .sender) = some ⟨2, [1, 2, 3], 3⟩ := by
+  intro input child result abandoned
+  have spawned : Reached row child := by
+    refine .transfer (c := input) (r := none) .start rfl ?_
+    cases dedicated <;> rfl
+  have done : Reached row result :=
+    .transfer (c := .result .success) (r := none) spawned rfl rfl
+  refine ⟨.drop (i := .handoff) done rfl, .join done rfl, rfl, rfl, rfl, ?_, ?_, rfl⟩
+  · cases dedicated <;> rfl
+  · cases dedicated <;> decide +kernel
+
+end ShippingBinding.Transfer
+
 end Hirsel.CoreIR.Own

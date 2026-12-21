@@ -1,4 +1,5 @@
 import OwnSoundness.Fixture
+import OwnSoundness.UnitTransfer
 
 /-!
 # Shipping compiler ownership correspondence
@@ -7,7 +8,7 @@ Maps the shipping Hirsel compiler's pre-lowering ownership checks
 (`compiler/hirsel-compiler/check_moves.hirsel`, `check_freeze.hirsel`),
 lowering and cleanup (`lower_drop.hirsel`, `lower_resource.hirsel`,
 `lower_match.hirsel`), and checked-body evidence export (`evidence.hirsel`)
-to `OwnSoundness` across four explicit slices:
+to `OwnSoundness` across five explicit slices:
 
 1. **Joins and moves** (`Join`): `check_moves.hirsel`'s `LIVE`/`MOVED`/`MAYBE`
    three-state merge (`join`, `available`, `used`) and `lower_drop.hirsel`'s
@@ -22,6 +23,9 @@ to `OwnSoundness` across four explicit slices:
    anchoring of exported `hirsel.evidence.v2` to `sources_sha256`,
    `body_sha256`, `code_sha256`, `image_sha256`, `producer_sha256`, and
    `member.revision`.
+5. **Unit transfers** (`Transfer`): one exact sequence row crossing through a
+   connection or helper, conditional on the allocator contract. The runtime
+   must establish provenance and rule out views and provider operations.
 
 What remains outside these mechanized theorems is documented in `README.md`.
 -/
@@ -550,5 +554,33 @@ theorem binding_rejects_stale_revision (expected actual : CheckedBinding)
   unfold CheckedBinding.matches
   have hne : expected ≠ actual := fun heq => h (by rw [heq])
   simp [hne]
+
+namespace Transfer
+
+/-- At the packing boundary the input is the unique unconsumed CoreIR owner.
+Heap uniqueness covers other owning places. External accesses and storage
+lifetime are separate obligations of the runtime. -/
+theorem reuse_from_heap {P : Prog} {σ : Store} {st : AState} {u : Nat}
+    {e : Entry} {s : State} {a : Allocator}
+    (heap : Heap P σ st) (owner : u ∈ P.owned) (live : st.consumed u = false)
+    (cap : σ.val u = .cap e.block.base) (life : AllocatorLifetime a e.block)
+    (h : Reached e s) (active : s.discards = []) :
+    σ.heap s.block.base = true ∧
+    (∀ v ∈ P.owned, st.consumed v = false → σ.val v = .cap s.block.base → v = u) ∧
+    a.independentBase s.block ∧ a.compatibleLayout s.block ∧
+    a.noOutstandingAccess s.block ∧
+    (∀ worker, a.inspect s.block worker s.discards = some s.block) := by
+  rw [(exact_storage h).1, active]
+  refine ⟨?_, ?_, life.ordinary, life.aligned, life.exclusive, life.survivesSenderExit⟩
+  · rcases heap.live u owner live with null | ⟨b, hb, allocated⟩
+    · simp [cap] at null
+    · rw [cap] at hb
+      exact (Val.cap.inj hb).symm ▸ allocated
+  · intro v owned available same
+    by_cases ne : v = u
+    · exact ne
+    · exact False.elim (heap.uniq v u e.block.base owned owner ne available live same cap)
+
+end Transfer
 
 end Hirsel.CoreIR.Own.ShippingBinding
