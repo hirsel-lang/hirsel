@@ -852,14 +852,46 @@ grant is a usage error.
 detects the forge from the `origin` remote when `--forge` is omitted or `auto`. Select another profile with
 `github`, `gitlab`, `forgejo` or `sourcehut`. It reads the repository's numeric ID from the
 forge's public API where the forge exposes one, writes a job that runs `hirsel publish --json`
-on tag pushes in environment NAME (default `release`), and grants that workflow a publisher
-role. The GitHub job is `.github/workflows/hirsel-publish.yml` with `id-token: write`. The Forgejo job is `.forgejo/workflows/hirsel-publish.yml`. The SourceHut job is `.build.yml`. The
+in environment NAME (default `release`), and grants that workflow a publisher role.
+The GitHub job is `.github/workflows/hirsel-publish.yml` with `id-token: write`. It accepts
+only `workflow_dispatch` on `refs/heads/main`. The deployment environment must independently
+restrict deployments to that branch. Other profiles trigger on tag pushes.
+The Forgejo job is `.forgejo/workflows/hirsel-publish.yml`. The SourceHut job is `.build.yml`. The
 GitLab job declares `id_tokens` with `HIRSEL_ID_TOKEN` and audience equal to the origin, and
 `timeout: 15m`; it is written as `.gitlab-ci.yml` when that file is absent, and otherwise
 the command refuses with `usage` and carries the job text in the refusal. For a forge without
 an OIDC issuer, the command makes a new Ed25519 key, grants it a publisher role, writes its
 private key to a mode 0600 file, and reports the path for the CI secret read through
 `HIRSEL_SIGNING_KEY`.
+
+With one registry scope, `hirsel registry ci init --dry-run --forge github --json`
+returns a v2 `plan` with outcome `Planned` and effect `none`. Its result contains
+`forge`, `scope`, `role`, `labels` (comma-separated text or null) and `requirements`.
+The requirements give the issuer, workflow, environment, event name, ref, source commit
+placeholder `$GITHUB_SHA`, per-intent audience template and built-in Preview trust
+(origin, quorum and pin digest). This offline plan neither discovers the repository
+nor verifies deployment protection, user routes or grants. Direct refuses installation
+and automatic forge discovery without authority.
+
+`hirsel publish` and `hirsel registry publish` share the same options. For a library,
+`--oidc-subject FILE --oidc-context FILE --oidc-token-command FILE --source-commit HEX`
+selects only the GitHub workload. The files are relative to the working directory.
+The first two are UTF-8 JSON, each at most 65536 bytes. The subject is the
+[five-field registry array](registry.md#1-names-bytes-and-ownership) with the GitHub
+Actions issuer, positive decimal repository ID, workflow path without a ref, and a
+nonempty environment. The context contains exactly the string fields `event_name`,
+`repository`, `repository_id`, `workflow_ref`, `ref` and `sha`. Supply only those fields.
+The dispatch and workflow refs must both name main, the repository ID and workflow
+must match the subject, and `sha` must equal the full lowercase source commit.
+An incomplete or conflicting selection, including a key signer, exits 2.
+
+The context is untrusted. Direct checks that the provider path names a regular file
+and checks the package locally. It cannot verify the deployment and registry authority
+needed to construct the intent. Even with `--dry-run`, it exits 3 with
+`registry_authority`, effect `none`, `result.planned_members` and `result.oidc`
+containing `repository_id` and `requirements`. It never executes the provider,
+requests a token, tries another signer or submits a release. Only the exact
+per-intent audience can be supplied as the provider's sole argument.
 
 `watch` keeps its last verified heads per scope under `$XDG_STATE_HOME/hirsel/watch`. An
 event is unexpected when its signer is neither named by `--expect FINGERPRINT`
