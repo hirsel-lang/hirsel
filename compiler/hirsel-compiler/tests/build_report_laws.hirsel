@@ -372,3 +372,173 @@ fn frame_census_requires_register_equality_and_preserves_call_moves() -> Result[
     }
     Ok(())
 }
+
+@test
+fn x86_parameter_homes_coalesce_only_disjoint_transfers() -> Result[(), ()] {
+    for values in [6u64, 1030u64] {
+        let b = load(
+            "graph v1\nvalues \(values)\nb0(v0, v1):\n  jump b1(v1, v0)\nb1(v2, v3):\n  v4 = add v2, v3 fail b2\n  branch v4, b1(v4, v3), b3(v4)\nb2:\n  propagate\nb3(v5):\n  return v5\n",
+        )
+        let Ok((plan, h, _)) = direct.selection(b) else {
+            return Error(())
+        }
+        assert(direct_check.plan(b, plan) == Ok(()))
+        assert(h.locs[2] == h.locs[1] && h.locs[3] == h.locs[0])
+        assert(h.locs[4] == h.locs[2] && h.locs[4] != h.locs[3])
+        let edge = block_of_kind(plan, machine.Edge(edge: 1))
+        assert(list.len(plan.blocks[edge].ops) == 1)
+        let code = encoded(plan, 0, 0)
+        assert(direct_check.references([take code], 0) == Ok(()))
+    }
+    Ok(())
+}
+
+@test
+fn x86_parallel_moves_resolve_register_and_slot_cycles_with_fanout() {
+    let a = machine.Reg(machine.RBX)
+    let b = machine.Slot(32)
+    let c = machine.Slot(40)
+    let d = machine.Reg(machine.R12)
+    let mut ops: List[machine.Op] = []
+    direct.parallel(mut ops, [a, b, c, d], [b, c, a, b])
+    let mut state: Map[machine.Loc, u64] = map.new()
+    ir.map_insert(mut state, a, 11)
+    ir.map_insert(mut state, b, 22)
+    ir.map_insert(mut state, c, 33)
+    for op in ops {
+        let machine.Move(dst: dst, src: src) = op else {
+            fail("unexpected operation")
+        }
+        let v = option.unwrap(ir.map_get(state, src))
+        ir.map_insert(mut state, dst, v)
+    }
+    assert(ir.map_get(state, a) == Some(22) && ir.map_get(state, b) == Some(33))
+    assert(ir.map_get(state, c) == Some(11) && ir.map_get(state, d) == Some(22))
+}
+
+fn native_test_plan(b: ir.Body) -> (machine.Plan, direct.Homes) {
+    let Ok((take p, take h, _)) = direct.native_selection(b) else {
+        fail("native selection refused")
+    }
+    assert(direct_check.native_plan(b, p) == Ok(()))
+    (take p, take h)
+}
+
+@test
+fn x86_native_preserves_call_live_homes_and_checks_both_exits() {
+    let (leaf, _) = native_test_plan(load(callee()))
+    assert(list.len(leaf.blocks[0].ops) == 3)
+    for n in [8u64, 1030u64] {
+        let b = load(
+            "graph v1\nvalues \(n)\nb0(v0, v1, v2, v3, v4):\n  v5 = call f1 (v0) fail b1\n  step\n  v6 = add v0, v1 fail b1\n  v7 = add v2, v3 fail b1\n  return v6, v7\nb1:\n  return v4\n",
+        )
+        let (p, h) = native_test_plan(b)
+        let mut count = 0u64
+        for i in 0u64 .. 5 {
+            match h.locs[i] {
+                machine.Reg(r) => {
+                    assert(machine.preserved(r))
+                    count += 1
+                }
+                machine.Slot(off) => assert(off > h.status),
+            }
+        }
+        assert(count == 4 && h.status == frame.HOMES)
+        assert(direct_check.references([encoded(leaf, 1, 0), encoded(p, 0, 0)], 0) == Ok(()))
+        for kind in [machine.Body(block: 0), machine.Body(block: 1), machine.Exit] {
+            let at = block_of_kind(p, kind)
+            let mut bad = clone(p)
+            let ops = p.blocks[at].ops
+            for j in 0u64 .. list.len(ops) {
+                if let machine.Move(
+                    dst: machine.Reg(r),
+                    src: machine.Slot(_),
+                ) = ops[j] && r == machine.RBX {
+                    bad.blocks[at].ops = without(ops, j)
+                    break
+                }
+            }
+            assert(direct_check.native_plan(b, bad) != Ok(()))
+        }
+    }
+}
+
+@test
+fn x86_native_task_snapshots_keep_roots_addresses_and_defined_results() {
+    for n in [6u64, 1030u64] {
+        let mut b = load(
+            "graph v1\nvalues \(n)\naddr a0 = v0 field 1\nb0(v0, v1):\n  address a0\n  v2 = call f1 (v1) fail b1\n  step fail b1\n  v3 = call f1 (v2) fail b1\n  v4 = read a0\n  v5 = add v4, v3 fail b1\n  return v5, v0\nb1:\n  return v1\n",
+        )
+        b.task_base = lower.task_base(0)
+        let Ok((_, f, Ok(resume))) = frame.inspect(b) else {
+            fail("resume refused")
+        }
+        let (p, h) = native_test_plan(b)
+        assert(f.sites == [1u64, 2, 3] && resume.sites == f.sites)
+        assert(f.saved == [0u64, 1, n, 0, 1, 2, n, 0, 1, n])
+        for i in 0u64 .. 3 {
+            assert(resume.at[i].len == 1 && resume.again[i].id == 0)
+        }
+        for x in f.saved {
+            assert(h.locs[x] == machine.Slot(f.homes[x]))
+        }
+        assert(f.homes[3] == frame.NO_HOME && h.status == f.size)
+        let (replay, _) = native_test_plan(b)
+        assert(encoded(p, 0, 0).bytes == encoded(replay, 0, 0).bytes)
+    }
+}
+
+@test
+fn x86_native_charge_and_nested_cleanup_preserve_both_paths() {
+    for n in [6u64, 1030u64] {
+        let b = load(swap(caller(), "values 6", "values \(n)"))
+        let (p, _) = native_test_plan(b)
+        let stub = block_of_kind(p, machine.Fail(inst: 6))
+        let machine.Status(code: code) = p.blocks[stub].ops[0] else {
+            fail("missing charge refusal")
+        }
+        assert(code == direct.STEPS)
+        let (leaf, _) = native_test_plan(load(callee()))
+        assert(relocations_hold(order(encoded(leaf, 1, 0), encoded(p, 0, 0), runtime_drop())))
+        let rt = load("graph v1\nvalues \(n)\nb0(v0):\n  call rt.task_tick ()\n  return v0\n")
+        let (_, h) = native_test_plan(rt)
+        assert(h.locs[0] == machine.Slot(frame.HOMES))
+    }
+}
+
+@test
+fn x86_native_shift_and_division_keep_live_count_and_failure_arguments() {
+    for n in [9u64, 1030u64] {
+        let b = load(
+            "graph v1\nvalues \(n)\nb0(v0, v1, v2, v3, v4):\n  v5 = shl u8 v0, v1 fail b1\n  v6 = div v5, v2 fail b1\n  v7 = add v6, v4 fail b1\n  v8 = sub v7, v3 fail b1\n  return v8\nb1:\n  return v4, v3\n",
+        )
+        let (p, h) = native_test_plan(b)
+        assert(h.locs[4] == machine.Reg(machine.RCX))
+        assert(direct_check.references([encoded(p, 0, 0)], 0) == Ok(()))
+    }
+}
+
+// A plain charge branches to exhaustion, whereas a task turn can switch
+// stacks on this same backedge. Check every loop-carried word at the turn.
+@test
+fn x86_native_loop_turns_keep_capture_offsets_and_plain_charges_use_registers() {
+    for n in [7u64, 1030u64] {
+        let text = swap(cyclic(), "values 7", "values \(n)")
+        let b = load(text)
+        let (p, h) = native_test_plan(b)
+        assert(h.status == frame.HOMES)
+        assert(direct_check.references([encoded(p, 0, 0)], 0) == Ok(()))
+        let mut scheduled = load(swap(text, "  step\n", "  call rt.task_tick ()\n"))
+        scheduled.task_base = lower.task_base(1)
+        let Ok(f) = frame.frame(scheduled) else {
+            fail("missing loop frame")
+        }
+        let (first, homes) = native_test_plan(scheduled)
+        assert(f.sites == [2u64] && f.saved == [1u64, 3, 4, 5])
+        for x in f.saved {
+            assert(homes.locs[x] == machine.Slot(f.homes[x]))
+        }
+        let (again, _) = native_test_plan(scheduled)
+        assert(encoded(first, 0, 0).bytes == encoded(again, 0, 0).bytes)
+    }
+}

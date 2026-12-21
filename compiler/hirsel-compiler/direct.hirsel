@@ -357,6 +357,10 @@ fn connect_result(mut m: Clash, x: u64, set: List[u64]) {
 }
 
 fn interference(b: ir.Body, live: liveness.Live) -> Clash {
+    live_clashes(b, live, false)
+}
+
+fn live_clashes(b: ir.Body, live: liveness.Live, coalesce: bool) -> Clash {
     let n = live.names
     let words = (n + 63) / 64
     let mut rows: List[u64] = ir.empty_list()
@@ -387,8 +391,8 @@ fn interference(b: ir.Body, live: liveness.Live) -> Clash {
             union[w] = set[w]
         }
         connect(mut m, set, set)
-        // Dense selection requests every site. Only the live row, without dead
-        // results, contributes to the block-wide conflicts of its parameters.
+        // When coalescing, parameters conflict at entry and at each
+        // live definition. A dead parameter may take its next value's home.
         let stop = ir.end(blk.insts)
         for k in int.widen(blk.insts.start) .. stop {
             ir.clear(mut uses)
@@ -411,7 +415,7 @@ fn interference(b: ir.Body, live: liveness.Live) -> Clash {
             for w in 0u64 .. words {
                 let mut bits = live.rows[k * words + w]
                 set[w] = bits
-                if blk.params.len != 0 {
+                if !coalesce && blk.params.len != 0 {
                     union[w] = union[w] | bits
                 }
                 if clobber {
@@ -442,8 +446,10 @@ fn interference(b: ir.Body, live: liveness.Live) -> Clash {
         if blk.params.len == 0 {
             continue
         }
-        for x in uses {
-            add_name(mut union, x)
+        if !coalesce {
+            for x in uses {
+                add_name(mut union, x)
+            }
         }
         list.fill_slice(mut set, 0, words, 0)
         for p in 0u64 .. int.widen(blk.params.len) {
@@ -469,6 +475,8 @@ fn allocate_sparse(
     regs: List[u8],
     starts: List[u64],
     status: u64,
+    hints: List[u64],
+    across: List[bool],
 ) -> Homes {
     let names = live.names
     let spill_base = status + 8
@@ -492,7 +500,16 @@ fn allocate_sparse(
         for k in int.widen(range.start) .. ir.end(range) {
             inst_use[k] = pos
             match b.insts[k] {
-                ir.Call(..) | ir.Drop(..) => ir.push(mut clobbers, pos),
+                ir.Call(call: id) => {
+                    let internal = match b.calls[int.widen(id.id)].callee {
+                        ir.Direct(_) => !list.is_empty(across),
+                        _ => false,
+                    }
+                    if !internal {
+                        ir.push(mut clobbers, pos)
+                    }
+                }
+                ir.Drop(..) => ir.push(mut clobbers, pos),
                 ir.Place(address: a, ..) => {
                     if k + 1 < ir.end(range) && adjacent_access(b.insts[k + 1], a) {
                         adjacent[ir.address_name(b, a)] = pos + 1
@@ -619,18 +636,24 @@ fn allocate_sparse(
         let x = items[i]
         let start = lo[x]
         let stop = hi[x]
-        let mut placed = false
+        let mut chosen: Option[u64] = None
         if list.len(regs) > 0 && !crosses(clobbers, start, stop) {
+            let want = preferred(hints, x, locs)
             for r in 0u64 .. list.len(regs) {
-                if reg_free[r] < start {
-                    locs[x] = machine.Reg(regs[r])
-                    reg_free[r] = stop
-                    placed = true
-                    break
+                if reg_free[r] < start && available(across, x, regs[r]) {
+                    if chosen == None || want == Some(regs[r]) {
+                        chosen = Some(r)
+                    }
+                    if want == None || want == Some(regs[r]) {
+                        break
+                    }
                 }
             }
         }
-        if !placed {
+        if let Some(r) = chosen {
+            locs[x] = machine.Reg(regs[r])
+            reg_free[r] = stop
+        } else {
             while list.len(active_heap) > 0 && active_heap[0].end < start {
                 let freed = pop_active(mut active_heap)
                 push_free(mut free_heap, freed.slot)
@@ -667,10 +690,16 @@ fn allocate_dense(
     regs: List[u8],
     starts: List[u64],
     status: u64,
+    hints: List[u64],
+    across: List[bool],
 ) -> Homes {
     let names = live.names
     let spill_base = status + 8
-    let clash = interference(b, live)
+    let clash = if list.is_empty(hints) {
+        interference(b, live)
+    } else {
+        live_clashes(b, live, true)
+    }
     let dummy = if list.len(regs) > 0 {
         machine.Reg(regs[0])
     } else {
@@ -718,11 +747,17 @@ fn allocate_dense(
         }
         let mut chosen: Option[u8] = None
         if try_reg {
+            let want = preferred(hints, x, locs)
             for r in 0u64 .. list.len(regs) {
                 let k: u64 = int.widen(regs[r])
-                if (taken[k / 64] & (1u64 << ir.narrow(k % 64))) == 0 {
-                    chosen = Some(regs[r])
-                    break
+                if (taken[k / 64] & (1u64 << ir.narrow(k % 64))) == 0
+                    && available(across, x, regs[r]) {
+                    if chosen == None || want == Some(regs[r]) {
+                        chosen = Some(regs[r])
+                    }
+                    if want == None || want == Some(regs[r]) {
+                        break
+                    }
                 }
             }
         }
@@ -763,24 +798,36 @@ fn allocate_dense(
 // Both targets reserve register 10 for addresses consumed immediately. The
 // remaining homes come from `regs`, the capture frame and compacted spills.
 pub fn allocate(b: ir.Body, regs: List[u8]) -> Result[Homes, SelectError] {
-    let (homes, _) = allocation(b, regs)?
+    let (homes, _) = allocation(b, regs, false, false)?
     Ok(take homes)
 }
 
-fn allocation(b: ir.Body, regs: List[u8]) -> Result[(Homes, liveness.Live), SelectError] {
+fn allocation(
+    b: ir.Body,
+    regs: List[u8],
+    coalesce: bool,
+    internal: bool,
+) -> Result[(Homes, liveness.Live), SelectError] {
     let names = ir.names(b)
     if names > MAX_NAMES {
         return Error(TooManyNames)
     }
-    let Ok((take live, take f)) = frame.for_selection(b, names <= COLOR_LIMIT) else {
+    let Ok((take live, take captured)) = frame.for_selection(b, names <= COLOR_LIMIT) else {
         return Error(Liveness)
+    }
+    let mut f = take captured
+    let across = if internal {
+        frame.native_homes(b, mut f)
+    } else {
+        ir.empty_list()
     }
     let starts = slot_starts(b)
     let status = f.size
+    let hints = edge_preferences(b, names, coalesce)
     let homes = if names > COLOR_LIMIT {
-        allocate_sparse(b, live, f, regs, take starts, status)
+        allocate_sparse(b, live, f, regs, take starts, status, hints, across)
     } else {
-        allocate_dense(b, live, f, regs, take starts, status)
+        allocate_dense(b, live, f, regs, take starts, status, hints, across)
     }
     Ok((take homes, take live))
 }
@@ -793,6 +840,13 @@ pub fn parallel(
     take dst: List[machine.Loc],
     take src: List[machine.Loc],
 ) {
+    if dst == src {
+        return
+    }
+    if list.len(dst) == 1 {
+        transfer(mut ops, dst[0], src[0])
+        return
+    }
     let mut d = take dst
     let mut s = take src
     let mut done: List[bool] = ir.empty_list()
@@ -981,6 +1035,28 @@ fn data_reg(at: machine.Loc) -> u8 {
     }
 }
 
+fn operand(mut ops: List[machine.Op], h: Homes, name: u64, scratch: u8) -> u8 {
+    let at = h.locs[name]
+    let r = match at {
+        machine.Reg(r) => r,
+        machine.Slot(_) => scratch,
+    }
+    load_expect(mut ops, r, at, name)
+    r
+}
+
+fn define_reg(mut ops: List[machine.Op], h: Homes, name: u64, r: u8) {
+    transfer(mut ops, h.locs[name], machine.Reg(r))
+    ir.push(mut ops, machine.Define(loc: h.locs[name], name: name))
+}
+
+fn memory_operand(mut ops: List[machine.Op], h: Homes, name: u64) {
+    let base = operand(mut ops, h, name, machine.R10)
+    if base != machine.R10 {
+        ir.push(mut ops, machine.Field(base: base, offset: 0))
+    }
+}
+
 fn inst_ops(
     b: ir.Body,
     h: Homes,
@@ -991,40 +1067,88 @@ fn inst_ops(
     ir.push(mut ops, machine.Origin(inst: k))
     match b.insts[k] {
         ir.Const(result: r, bits: bits) => {
-            ir.push(mut ops, machine.Imm(dst: machine.RAX, bits: bits))
-            result_to(mut ops, h.locs[ir.value_name(r)], ir.value_name(r))
+            let name = ir.value_name(r)
+            let dst = data_reg(h.locs[name])
+            ir.push(mut ops, machine.Imm(dst: dst, bits: bits))
+            define_reg(mut ops, h, name, dst)
         }
         ir.Binary(op: op, ty: ty, result: r, left: l, right: x, fail: f) => {
-            transfer(mut ops, machine.Reg(machine.RAX), h.locs[ir.value_name(l)])
-            transfer(mut ops, machine.Reg(machine.R10), h.locs[ir.value_name(x)])
-            ir.push(mut ops, machine.Expect(loc: machine.Reg(machine.RAX), name: ir.value_name(l)))
-            ir.push(mut ops, machine.Expect(loc: machine.Reg(machine.R10), name: ir.value_name(x)))
             let stub = bl.fail_mb[k]
+            let name = ir.value_name(r)
+            let left = ir.value_name(l)
+            let right = ir.value_name(x)
+            let fixed = op == ir.Div
+                || op == ir.Rem
+                || op == ir.Shl
+                || op == ir.Shr
+                || (op == ir.Mul && ty == ir.U64)
+            let mut dst = if fixed {
+                machine.RAX
+            } else {
+                data_reg(h.locs[name])
+            }
+            // x86 overwrites the left input. A dying right operand may already
+            // occupy the result register. Swap only commutative operations.
+            let alias = !fixed && h.locs[right] == machine.Reg(dst) && left != right
+            if alias && op == ir.Sub {
+                dst = machine.RAX
+            }
+            let swap = alias && op != ir.Sub
+            let a = if swap {
+                right
+            } else {
+                left
+            }
+            let bname = if swap {
+                left
+            } else {
+                right
+            }
+            load_expect(mut ops, dst, h.locs[a], a)
+            let src = if fixed {
+                load_expect(mut ops, machine.R10, h.locs[bname], bname)
+                machine.R10
+            } else {
+                operand(mut ops, h, bname, machine.R10)
+            }
             match op {
-                ir.BitAnd => bitwise(mut ops, machine.And, f, k)?,
-                ir.BitOr => bitwise(mut ops, machine.Or, f, k)?,
-                ir.BitXor => bitwise(mut ops, machine.Xor, f, k)?,
-                ir.Div => divide(mut ops, ty, f, k, stub, false)?,
-                ir.Rem => divide(mut ops, ty, f, k, stub, true)?,
-                ir.Shl => shift(mut ops, ty, f, k, stub, machine.ShiftLeft)?,
-                ir.Shr => shift(
-                    mut ops,
-                    ty,
-                    f,
-                    k,
-                    stub,
-                    if signed(ty) {
+                ir.BitAnd | ir.BitOr | ir.BitXor => {
+                    if f != None {
+                        return Error(Unsupported(inst: k))
+                    }
+                    let kind = if op == ir.BitAnd {
+                        machine.And
+                    } else if op == ir.BitOr {
+                        machine.Or
+                    } else {
+                        machine.Xor
+                    }
+                    ir.push(mut ops, machine.Arith(op: kind, dst: dst, src: src))
+                }
+                ir.Div | ir.Rem => divide(mut ops, ty, f, k, stub, op == ir.Rem)?,
+                ir.Shl | ir.Shr => {
+                    let kind = if op == ir.Shl {
+                        machine.ShiftLeft
+                    } else if signed(ty) {
                         machine.ShiftArith
                     } else {
                         machine.ShiftRight
-                    },
-                )?,
-                ir.Add => checked(mut ops, machine.Add, ty, f, k, stub)?,
-                ir.Sub => checked(mut ops, machine.Sub, ty, f, k, stub)?,
-                ir.Mul => checked(mut ops, machine.Mul, ty, f, k, stub)?,
+                    }
+                    shift(mut ops, ty, f, k, stub, kind)?
+                }
+                ir.Add | ir.Sub | ir.Mul => {
+                    let kind = if op == ir.Add {
+                        machine.Add
+                    } else if op == ir.Sub {
+                        machine.Sub
+                    } else {
+                        machine.Mul
+                    }
+                    checked(mut ops, kind, ty, f, k, stub, dst, src)?
+                }
                 _ => return Error(Unsupported(inst: k)),
             }
-            result_to(mut ops, h.locs[ir.value_name(r)], ir.value_name(r))
+            define_reg(mut ops, h, name, dst)
         }
         ir.Compare(op: op, ty: ty, result: r, left: l, right: x) => {
             let cond = if signed(ty) {
@@ -1046,23 +1170,28 @@ fn inst_ops(
                     ir.Ge => machine.AboveEq,
                 }
             }
-            transfer(mut ops, machine.Reg(machine.RAX), h.locs[ir.value_name(l)])
-            transfer(mut ops, machine.Reg(machine.R10), h.locs[ir.value_name(x)])
-            ir.push(mut ops, machine.Expect(loc: machine.Reg(machine.RAX), name: ir.value_name(l)))
-            ir.push(mut ops, machine.Expect(loc: machine.Reg(machine.R10), name: ir.value_name(x)))
-            ir.push(mut ops, machine.Cmp(left: machine.RAX, right: machine.R10))
-            ir.push(mut ops, machine.Imm(dst: machine.RAX, bits: 0))
+            let left = operand(mut ops, h, ir.value_name(l), machine.RAX)
+            let right = operand(mut ops, h, ir.value_name(x), machine.R10)
+            let name = ir.value_name(r)
+            let dst = data_reg(h.locs[name])
+            ir.push(mut ops, machine.Cmp(left: left, right: right))
+            ir.push(mut ops, machine.Imm(dst: dst, bits: 0))
             ir.push(mut ops, machine.Imm(dst: machine.R10, bits: 1))
-            ir.push(mut ops, machine.Select(cond: cond, dst: machine.RAX, src: machine.R10))
-            result_to(mut ops, h.locs[ir.value_name(r)], ir.value_name(r))
+            ir.push(mut ops, machine.Select(cond: cond, dst: dst, src: machine.R10))
+            define_reg(mut ops, h, name, dst)
         }
         ir.Place(address: a, ..) => {
             let row = b.addresses[int.widen(a.id)]
             let name = ir.address_name(b, a)
-            let dst = if h.locs[name] == machine.Reg(machine.R10) {
-                machine.R10
-            } else {
-                machine.RAX
+            let mut dst = data_reg(h.locs[name])
+            if row.steps.len == 1 {
+                if let ir.Byte(
+                    x,
+                ) = b.steps[
+                    int.widen(row.steps.start)
+                ] && h.locs[ir.value_name(x)] == machine.Reg(dst) {
+                    dst = machine.RAX
+                }
             }
             let tmp = if dst == machine.R10 {
                 machine.RAX
@@ -1132,8 +1261,8 @@ fn inst_ops(
                             ir.push(mut ops, machine.Arith(op: machine.Add, dst: dst, src: tmp))
                         }
                         ir.Byte(x) => {
-                            load_expect(mut ops, tmp, h.locs[ir.value_name(x)], ir.value_name(x))
-                            ir.push(mut ops, machine.Arith(op: machine.Add, dst: dst, src: tmp))
+                            let index = operand(mut ops, h, ir.value_name(x), tmp)
+                            ir.push(mut ops, machine.Arith(op: machine.Add, dst: dst, src: index))
                         }
                         _ => return Error(Unsupported(inst: k)),
                     }
@@ -1144,7 +1273,7 @@ fn inst_ops(
             ir.push(mut ops, machine.Define(loc: h.locs[name], name: name))
         }
         ir.Read(result: r, address: a) => {
-            load_expect(mut ops, machine.R10, h.locs[ir.address_name(b, a)], ir.address_name(b, a))
+            memory_operand(mut ops, h, ir.address_name(b, a))
             let at = h.locs[ir.value_name(r)]
             let dst = data_reg(at)
             let (width, signed) = access(b, a)
@@ -1157,19 +1286,15 @@ fn inst_ops(
             ir.push(mut ops, machine.Define(loc: at, name: ir.value_name(r)))
         }
         ir.Locate(result: r, address: a) => {
-            load_expect(mut ops, machine.RAX, h.locs[ir.address_name(b, a)], ir.address_name(b, a))
-            ir.push(mut ops, machine.Arith(op: machine.Or, dst: machine.RAX, src: machine.RAX))
-            result_to(mut ops, h.locs[ir.value_name(r)], ir.value_name(r))
+            let name = ir.value_name(r)
+            let dst = data_reg(h.locs[name])
+            load_expect(mut ops, dst, h.locs[ir.address_name(b, a)], ir.address_name(b, a))
+            ir.push(mut ops, machine.Arith(op: machine.Or, dst: dst, src: dst))
+            define_reg(mut ops, h, name, dst)
         }
         ir.Store(address: a, value: v) => {
-            transfer(mut ops, machine.Reg(machine.R10), h.locs[ir.address_name(b, a)])
-            let src = data_reg(h.locs[ir.value_name(v)])
-            transfer(mut ops, machine.Reg(src), h.locs[ir.value_name(v)])
-            ir.push(
-                mut ops,
-                machine.Expect(loc: machine.Reg(machine.R10), name: ir.address_name(b, a)),
-            )
-            ir.push(mut ops, machine.Expect(loc: machine.Reg(src), name: ir.value_name(v)))
+            memory_operand(mut ops, h, ir.address_name(b, a))
+            let src = operand(mut ops, h, ir.value_name(v), machine.RAX)
             let (width, _) = access(b, a)
             if width == 8 {
                 ir.push(mut ops, machine.Store(src: src))
@@ -1355,19 +1480,6 @@ fn import_ops(
     Ok(())
 }
 
-fn bitwise(
-    mut ops: List[machine.Op],
-    op: machine.ArithOp,
-    f: Option[ir.BlockId],
-    k: u64,
-) -> Result[(), SelectError] {
-    if f != None {
-        return Error(Unsupported(inst: k))
-    }
-    ir.push(mut ops, machine.Arith(op: op, dst: machine.RAX, src: machine.R10))
-    Ok(())
-}
-
 // Division: a zero divisor fails with `Division`. A signed divisor of -1 divides by 1
 // instead, so the processor never faults; the remainder is then 0 and the quotient is
 // multiplied by -1 with the checks of `*`, so `MIN / -1` fails with `Overflow`. The
@@ -1405,7 +1517,7 @@ fn divide(
         }
         ir.push(mut ops, machine.Move(dst: machine.Reg(machine.R10), src: machine.Reg(machine.R11)))
         ir.push(mut ops, machine.Status(code: OVERFLOW))
-        checked(mut ops, machine.Mul, ty, f, k, stub)?
+        checked(mut ops, machine.Mul, ty, f, k, stub, machine.RAX, machine.R10)?
         ir.push(mut ops, machine.Status(code: 0))
         return Ok(())
     }
@@ -1475,12 +1587,14 @@ fn checked(
     f: Option[ir.BlockId],
     k: u64,
     stub: u64,
+    dst: u8,
+    src: u8,
 ) -> Result[(), SelectError] {
     if f == None {
         if ty != ir.I64 {
             return Error(Unsupported(inst: k))
         }
-        ir.push(mut ops, machine.Arith(op: op, dst: machine.RAX, src: machine.R10))
+        ir.push(mut ops, machine.Arith(op: op, dst: dst, src: src))
         return Ok(())
     }
     if ty == ir.U64 {
@@ -1488,21 +1602,21 @@ fn checked(
             ir.push(mut ops, machine.Wide(op: machine.UMul))
             ir.push(mut ops, machine.Branch(cond: machine.Overflow, to: stub))
         } else {
-            ir.push(mut ops, machine.Arith(op: op, dst: machine.RAX, src: machine.R10))
+            ir.push(mut ops, machine.Arith(op: op, dst: dst, src: src))
             ir.push(mut ops, machine.Branch(cond: machine.Below, to: stub))
         }
         return Ok(())
     }
-    ir.push(mut ops, machine.Arith(op: op, dst: machine.RAX, src: machine.R10))
+    ir.push(mut ops, machine.Arith(op: op, dst: dst, src: src))
     ir.push(mut ops, machine.Branch(cond: machine.Overflow, to: stub))
     let Some((low, high)) = range_of(ty) else {
         return Ok(())
     }
     ir.push(mut ops, machine.Imm(dst: machine.R10, bits: low))
-    ir.push(mut ops, machine.Cmp(left: machine.RAX, right: machine.R10))
+    ir.push(mut ops, machine.Cmp(left: dst, right: machine.R10))
     ir.push(mut ops, machine.Branch(cond: machine.Less, to: stub))
     ir.push(mut ops, machine.Imm(dst: machine.R10, bits: high))
-    ir.push(mut ops, machine.Cmp(left: machine.RAX, right: machine.R10))
+    ir.push(mut ops, machine.Cmp(left: dst, right: machine.R10))
     ir.push(mut ops, machine.Branch(cond: machine.Greater, to: stub))
     Ok(())
 }
@@ -1531,14 +1645,15 @@ fn term_ops(
     h: Homes,
     bl: Builder,
     t: u64,
+    saved: List[u8],
     mut ops: List[machine.Op],
 ) -> Result[(), SelectError] {
     ir.push(mut ops, machine.Term)
     match b.blocks[t].term {
         ir.Jump(e) => ir.push(mut ops, machine.Jump(to: edge_target(b, bl, e))),
         ir.Branch(condition: c, yes: y, no: n) => {
-            load_expect(mut ops, machine.RAX, h.locs[ir.value_name(c)], ir.value_name(c))
-            ir.push(mut ops, machine.Test(machine.RAX))
+            let test = operand(mut ops, h, ir.value_name(c), machine.RAX)
+            ir.push(mut ops, machine.Test(test))
             ir.push(mut ops, machine.Branch(cond: machine.NonZero, to: edge_target(b, bl, y)))
             ir.push(mut ops, machine.Jump(to: edge_target(b, bl, n)))
         }
@@ -1556,6 +1671,7 @@ fn term_ops(
             } else {
                 ir.push(mut ops, machine.Imm(dst: machine.RAX, bits: 0))
             }
+            saved_moves(mut ops, saved, h.frame, false)
             ir.push(mut ops, machine.Imm(dst: machine.RDX, bits: 0))
             ir.push(mut ops, machine.Ret)
         }
@@ -1596,26 +1712,32 @@ fn term_ops(
 
 // The machine plan of a body.
 pub fn select(b: ir.Body) -> Result[machine.Plan, SelectError] {
-    let (h, _) = allocation(b, pool())?
-    plan(b, h, false, 0)
+    let (h, _) = allocation(b, pool(), true, false)?
+    plan(b, h, false, 0, ir.empty_list())
 }
 
 // The machine plan of a body of contained code, which may call imports and refills a
 // spent step window through import slot `step_out`.
 pub fn select_contained(b: ir.Body, step_out: u32) -> Result[machine.Plan, SelectError] {
-    let (h0, _) = allocation(b, contained_pool())?
+    let (h0, _) = allocation(b, contained_pool(), false, false)?
     let mut h = h0
     h.frame = h.frame + import_out(b)
-    plan(b, h, true, step_out)
+    plan(b, h, true, step_out, ir.empty_list())
 }
 
 pub fn selection(b: ir.Body) -> Result[(machine.Plan, Homes, liveness.Live), SelectError] {
-    let (take homes, take live) = allocation(b, pool())?
-    let p = plan(b, homes, false, 0)?
+    let (take homes, take live) = allocation(b, pool(), true, false)?
+    let p = plan(b, homes, false, 0, ir.empty_list())?
     Ok((take p, take homes, take live))
 }
 
-fn plan(b: ir.Body, h: Homes, contained: bool, step_out: u32) -> Result[machine.Plan, SelectError] {
+fn plan(
+    b: ir.Body,
+    h: Homes,
+    contained: bool,
+    step_out: u32,
+    saved: List[u8],
+) -> Result[machine.Plan, SelectError] {
     let n = list.len(b.blocks)
     let mut next = 1 + n
     let mut edge_mb: List[u64] = ir.empty_list()
@@ -1658,6 +1780,7 @@ fn plan(b: ir.Body, h: Homes, contained: bool, step_out: u32) -> Result[machine.
     // Entry: open the frame, clear the status and bind the parameters.
     let mut ops: List[machine.Op] = ir.empty_list()
     ir.push(mut ops, machine.Enter(bytes: h.frame))
+    saved_moves(mut ops, saved, h.frame, true)
     ir.push(mut ops, machine.Status(code: 0))
     let entry = params[0]
     if int.widen(entry.len) > machine.ARGS {
@@ -1678,7 +1801,7 @@ fn plan(b: ir.Body, h: Homes, contained: bool, step_out: u32) -> Result[machine.
         for k in int.widen(range.start) .. ir.end(range) {
             inst_ops(b, h, bl, k, mut ops)?
         }
-        term_ops(b, h, bl, t, mut ops)?
+        term_ops(b, h, bl, t, saved, mut ops)?
         ir.push(mut blocks, machine.MBlock(kind: machine.Body(block: t), ops: take ops))
     }
     for e in 0u64 .. list.len(b.edges) {
@@ -1738,6 +1861,7 @@ fn plan(b: ir.Body, h: Homes, contained: bool, step_out: u32) -> Result[machine.
     let mut ops: List[machine.Op] = ir.empty_list()
     ir.push(mut ops, machine.Move(dst: machine.Reg(machine.RDX), src: machine.Slot(h.status)))
     ir.push(mut ops, machine.Imm(dst: machine.RAX, bits: 0))
+    saved_moves(mut ops, saved, h.frame, false)
     ir.push(mut ops, machine.Ret)
     ir.push(mut blocks, machine.MBlock(kind: machine.Exit, ops: take ops))
     Ok(machine.Plan(

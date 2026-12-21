@@ -1,8 +1,11 @@
 const SPARSE_FRAME: u64 = 65536
 
 fn check_entry_frame(p: machine.Plan) -> Result[(), CheckFault] {
-    if p.frame == 0 || p.frame % 16 != 0 || p.frame > x86_64.FRAME_LIMIT
-        || p.status % 8 != 0 || p.status >= p.frame {
+    if p.frame == 0
+        || p.frame % 16 != 0
+        || p.frame > x86_64.FRAME_LIMIT
+        || p.status % 8 != 0
+        || p.status >= p.frame {
         return Error(Shape(block: 0, op: 0))
     }
     if list.len(p.blocks[0].ops) == 0 {
@@ -154,4 +157,138 @@ fn x86_prologue(code: Bytes, entry: u64, frame: u64) -> Result[(), RefFault] {
         }
     }
     Ok(())
+}
+
+// Check a body's machine plan.
+pub fn plan(b: ir.Body, p: machine.Plan) -> Result[(), CheckFault] {
+    check_plan(b, p, false, false)
+}
+
+pkg fn native_plan(b: ir.Body, p: machine.Plan) -> Result[(), CheckFault] {
+    check_plan(b, p, false, true)
+}
+
+fn incoming(r: u8) -> u64 {
+    CONTEXT - 1 - int.widen(r)
+}
+
+fn check_plan(
+    b: ir.Body,
+    p: machine.Plan,
+    contained: bool,
+    internal: bool,
+) -> Result[(), CheckFault] {
+    let nb = list.len(p.blocks)
+    if nb == 0 || p.blocks[0].kind != machine.Entry {
+        return Error(Shape(block: 0, op: 0))
+    }
+    if list.len(p.body) != list.len(b.blocks)
+        || list.len(p.params) != list.len(b.blocks)
+        || b.sites != p.sites {
+        return Error(Shape(block: 0, op: 0))
+    }
+    for t in 0u64 .. list.len(b.blocks) {
+        let mb = p.body[t]
+        if mb >= nb || p.blocks[mb].kind != machine.Body(block: t) {
+            return Error(Shape(block: mb, op: 0))
+        }
+        if p.params[t].len != b.blocks[t].params.len || ir.end(p.params[t]) > list.len(p.homes) {
+            return Error(Shape(block: mb, op: 0))
+        }
+    }
+    check_entry_frame(p)?
+    let (locs, status_loc, take slots) = frame_slots(p)
+    let Some(cells) = int.checked_mul(nb, locs) else {
+        return Error(Shape(block: 0, op: 0))
+    }
+    let words = (locs + 63) / 64
+    let Some(present_words) = int.checked_mul(nb, words) else {
+        return Error(Shape(block: 0, op: 0))
+    }
+    let dirty_words = (nb + 63) / 64
+    let mut c = Ctx(
+        locs: locs,
+        words: words,
+        frame: p.frame,
+        status: p.status,
+        status_loc: status_loc,
+        slots: take slots,
+        common: ir.empty_list(),
+        present: ir.empty_list(),
+        exceptions: ir.empty_list(),
+        reached: ir.empty_list(),
+        dirty: ir.empty_list(),
+        changed: false,
+        contained: contained,
+        internal: internal,
+    )
+    ir.fill(mut c.common, locs, UNKNOWN)
+    ir.fill(mut c.present, present_words, 0)
+    ir.fill(mut c.reached, nb, false)
+    ir.fill(mut c.dirty, dirty_words, 0)
+    for _ in 0u64 .. nb {
+        ir.push(mut c.exceptions, ir.empty_list())
+    }
+    let mut sc = Scratch(
+        state: ir.empty_list(),
+        live: ir.empty_list(),
+        out: ir.empty_list(),
+        out_live: ir.empty_list(),
+        copies: new_copies(),
+        group: new_group(),
+    )
+    ir.fill(mut sc.state, locs, UNKNOWN)
+    ir.fill(mut sc.live, words, 0)
+    ir.fill(mut sc.out, locs, UNKNOWN)
+    ir.fill(mut sc.out_live, words, 0)
+    let entry = b.blocks[0].params
+    if int.widen(entry.len) > machine.ARGS {
+        return Error(Shape(block: 0, op: 0))
+    }
+    for i in 0u64 .. int.widen(entry.len) {
+        let r: u64 = int.widen(machine.arg_reg(i))
+        sc.state[r] = ir.value_name(ir.param(b, 0, i))
+        sc.live[0] = sc.live[0] | (1u64 << ir.narrow(r))
+    }
+    if internal {
+        for r in [machine.RBX, machine.R12, machine.R13, machine.R15] {
+            sc.state[int.widen(r)] = incoming(r)
+            sc.live[0] = sc.live[0] | (1u64 << ir.narrow(r))
+        }
+    }
+    if contained {
+        sc.state[int.widen(machine.R15)] = CONTEXT
+        sc.live[0] = sc.live[0] | (1u64 << ir.narrow(machine.R15))
+    }
+    join(mut c, 0, sc.state, sc.live)
+    // Each changing pass lowers some entry word, which can fall at most twice.
+    let limit = cells * 2 + 2
+    let mut passes = 0u64
+    loop {
+        c.changed = false
+        for w in 0u64 .. dirty_words {
+            let mut cursor = 0u64
+            loop {
+                let pending = c.dirty[w] >> ir.narrow(cursor)
+                if pending == 0 {
+                    break
+                }
+                let step: u64 = int.widen(int.trailing_zeros(pending))
+                let bit = cursor + step
+                c.dirty[w] = c.dirty[w] & ~(1u64 << ir.narrow(bit))
+                run(b, p, mut c, mut sc, w * 64 + bit)?
+                cursor = bit + 1
+                if cursor >= 64 {
+                    break
+                }
+            }
+        }
+        if !c.changed {
+            return Ok(())
+        }
+        passes += 1
+        if passes > limit {
+            return Error(NoFixpoint)
+        }
+    }
 }
