@@ -35,6 +35,7 @@ if [[ ${1:-} == --cross ]]; then
     out=${stage#"$root"/}/$target
     mkdir "$out"
     cli=$stage/hirsel
+    tasks=()
     if [[ $target == linux-arm64 ]]; then
         program=$out/hirsel-target-shell
         descriptor=$("$cli" self-host empty-shell --target "$triple" --downloads "$asset" \
@@ -43,10 +44,16 @@ if [[ ${1:-} == --cross ]]; then
         program=$out/program.tbd
         "$cli" self-host darwin-tbd --zig-tbd "$asset" >"$program"
         descriptor=$(sha256sum "$program" | cut -d' ' -f1)
+        # The Darwin CLI pins the Sim shell its native Tasks programs link.
+        source runtime/inputs.sh
+        llvm21_sdk "$asset" "$out/sdk.tbd"
+        "$cli" build compiler/hirsel-runtime-build --frozen -o "$out/rt-build"
+        darwin_sim "$cli" "$out/sdk.tbd" "$out/rt-build" "$out/sim"
+        tasks=(--tasks-shell "$out/sim/sim.shell")
     fi
     [[ $descriptor =~ ^[0-9a-f]{64}$ ]]
     "$cli" self-host stage --no-refresh-units --out "$out" --emit-launcher-object "$triple" \
-        --program-shell "$program" "$(sha256sum "$program" | cut -d' ' -f1)"
+        --program-shell "$program" "$(sha256sum "$program" | cut -d' ' -f1)" "${tasks[@]}"
     # stage-toolchain writes the build host's shells even for an ARM object.
     for name in shell empty-shell; do
         install -m400 "$program" "$out/toolchain/$name"
@@ -69,8 +76,14 @@ if [[ -n $downloads ]]; then
     # Carry the Zig libSystem.tbd and the static ld.lld for the kit and helper builds.
     tbd=$(jq -er '.link_kit["libSystem-tbd"].sha256' tools/native-toolchain/native.lock.json)
     lld=$(awk '$1 == "static_lld" {print $2}' tools/native-toolchain/llvm-23.lock)
+    read -r clang url < <(awk '$1 == "darwin_clang" {print $2, $4}' tools/native-toolchain/llvm-23.lock)
     mkdir "$lists/downloads"
     cp --reflink=auto "$downloads/$tbd" "$downloads/$lld" "$lists/downloads/"
+    # A Mac links Darwin output with upstream's lld, a member of the darwin_clang archive.
+    [[ -f $downloads/$clang ]] || { echo "missing darwin_clang archive $downloads/$clang from $url" >&2; exit 66; }
+    test "$(sha256sum "$downloads/$clang" | cut -d' ' -f1)" = "$clang"
+    member=$(basename "$url" .tar.xz)/bin/lld
+    tar -xJOf "$downloads/$clang" "$member" >"$lists/downloads/darwin-lld"
     sdk=$lists/downloads/$tbd
 fi
 source "$root/runtime/inputs.sh"

@@ -56,11 +56,9 @@ if [[ -n $downloads ]]; then
     zig=$downloads/$(jq -er '.link_kit["libSystem-tbd"].sha256' tools/native-toolchain/native.lock.json)
     lld=$downloads/$(awk '$1 == "static_lld" {print $2}' tools/native-toolchain/llvm-23.lock)
     test -f "$zig" -a -f "$lld"
-    # LLVM 21 predates the arm64e.x1 platform spelling in the pinned Zig SDK.
-    sed -zE 's/,[[:space:]]+arm64e\.x1-mac(os|catalyst)//g' "$zig" >"$scratch/sdk.tbd"
-    test "$(sha256sum "$scratch/sdk.tbd" | cut -d' ' -f1)" = 910a756d049a6a6b5750c7301e1d5a5925aa051ed6718dd44af1e8592500ca91
 fi
 source runtime/inputs.sh
+if [[ -n $downloads ]]; then llvm21_sdk "$zig" "$scratch/sdk.tbd"; fi
 desktop_targets "${downloads:+$scratch/sdk.tbd}"
 spawn exec-helper bash runtime/hirsel-exec-helper/build.sh "$work" "$out" "$sdk"
 spawn precompile bash tools/hirsel-precompile/build.sh "$kit" "$work/rt-build" "$work" "$sdk" "$out"
@@ -84,11 +82,7 @@ if [[ -n $sdk ]]; then
     install -m400 "$scratch/arm/sim.shell" "$arm/tasks-shell"
     install -m400 "$scratch/arm/sim.shell.descriptor" "$arm/descriptor"
     test "$(wc -c <"$arm/descriptor")" = 65
-    mkdir "$tests/mac"
-    "$work/rt-build" --runtime-build --emit=obj runtime/hirsel-native-tests/launcher.hirsel >"$tests/launcher.o"
-    cc -Wl,-z,noexecstack,--defsym,main=hirsel_core_native_tests "$tests/launcher.o" -o "$tests/launch"
-    "$kit/hirsel" build runtime/hirsel-native-tests --frozen -o "$tests/driver"
-    "$tests/launch" "$tests/driver" "$tests/mac" darwin "$sdk" "$work/rt-build" "$kit/hirsel"
+    darwin_sim "$kit/hirsel" "$sdk" "$work/rt-build" "$tests/mac"
     bash "$shell_dir/stage-darwin.sh" "$xkit" "$tests/mac" "$zig" "$lld"
     shells[linux-arm64]=$arm/tasks-shell
     shells[darwin-arm64]=$xkit/toolchain/targets/aarch64-apple-darwin/tasks-shell

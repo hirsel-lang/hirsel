@@ -8,6 +8,24 @@ desktop_targets() {
     fi
 }
 
+# LLVM 21 predates the arm64e.x1 platform spelling in the pinned Zig SDK.
+llvm21_sdk() {
+    sed -zE 's/,[[:space:]]+arm64e\.x1-mac(os|catalyst)//g' "$1" >"$2"
+    test "$(sha256sum "$2" | cut -d' ' -f1)" = 910a756d049a6a6b5750c7301e1d5a5925aa051ed6718dd44af1e8592500ca91
+}
+
+# Build the Darwin Sim shell, its descriptor and runtime archive into a new directory $4
+# below the checkout with CLI $1, LLVM 21 SDK stub $2 and rt-build $3.
+darwin_sim() {
+    local cli sdk rt out=$4
+    cli=$(realpath "$1") sdk=$(realpath "$2") rt=$(realpath "$3")
+    mkdir "$out"
+    "$rt" --runtime-build --emit=obj runtime/hirsel-native-tests/launcher.hirsel >"$out/launcher.o"
+    cc -Wl,-z,noexecstack,--defsym,main=hirsel_core_native_tests "$out/launcher.o" -o "$out/launch"
+    "$cli" build runtime/hirsel-native-tests --frozen -o "$out/driver"
+    "$out/launch" "$out/driver" "$out" darwin "$sdk" "$rt" "$cli"
+}
+
 # Run from the runtime directory. The ordinary CLI excludes profiling.
 runtime_inputs() {
     local target=$1 mode=$2

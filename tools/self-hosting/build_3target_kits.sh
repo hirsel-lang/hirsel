@@ -22,10 +22,8 @@ slots=$PWD/tools/self-hosting/prepared_link.hirsel
 targets=(linux-x86_64)
 helper_downloads=
 if [[ -d $inputs/downloads ]]; then
-    # LLVM 21 predates the arm64e.x1 platform spelling in the pinned Zig SDK.
     tbd=$(jq -er '.link_kit["libSystem-tbd"].sha256' tools/native-toolchain/native.lock.json)
-    sed -zE 's/,[[:space:]]+arm64e\.x1-mac(os|catalyst)//g' "$inputs/downloads/$tbd" >"$work/sdk.tbd"
-    test "$(sha256sum "$work/sdk.tbd" | cut -d' ' -f1)" = 910a756d049a6a6b5750c7301e1d5a5925aa051ed6718dd44af1e8592500ca91
+    llvm21_sdk "$inputs/downloads/$tbd" "$work/sdk.tbd"
     targets+=(linux-arm64 darwin-arm64)
     helper_downloads=$inputs/downloads
 fi
@@ -54,6 +52,20 @@ for target in "${targets[@]}"; do
         bash "$launcher/build.sh" "$work/rt-build" "$target" "$work/shells"
         install -m400 "$work/shells/$target" "$t/launcher-shell"
     fi
+    if [[ $target == darwin-arm64 ]]; then
+        # Native Darwin builds link with the pinned lld; Tasks programs link the Sim shell.
+        sim=$work/$target/sim
+        mac=$t/targets/aarch64-apple-darwin
+        mkdir -p "$mac"
+        install -m400 "$work/$target/toolchain/tasks-shell" "$t/tasks-shell"
+        cmp "$sim/sim.shell" "$t/tasks-shell"
+        install -m400 "$sim/sim.shell" "$mac/tasks-shell"
+        install -m400 "$sim/sim.descriptor" "$mac/descriptor"
+        install -m400 "$sim/libhirsel_direct_sim_v1.a" "$mac/"
+        install -m400 "$inputs/downloads/$tbd" "$mac/libSystem.tbd"
+        install -m400 "$work/$target/program.tbd" "$mac/program.tbd"
+        install -m400 "$inputs/downloads/darwin-lld" "$mac/ld.lld"
+    fi
     tar --null -T "$inputs/core.list" -cf - | tar --strip-components=1 -xf - -C "$t"
     find "$t" -type d -exec chmod 700 {} +
     find "$t" -type f -exec chmod 400 {} +
@@ -61,6 +73,9 @@ for target in "${targets[@]}"; do
         chmod 500 "$t/lsp/hirsel-lsp" "$t/libexec/hirsel/"*
     fi
     chmod 500 "$dest/hirsel"
+    if [[ $target == darwin-arm64 ]]; then
+        chmod 500 "$t/targets/aarch64-apple-darwin/ld.lld"
+    fi
     if [[ $target == linux-x86_64 ]]; then
         bash tools/self-hosting/build_helpers.sh "$dest" "$work" "$helper_downloads" "$work/helpers"
     fi
