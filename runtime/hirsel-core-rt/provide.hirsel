@@ -46,13 +46,9 @@ pub type Response: key {
 
 pub type Wake: plain + key = Task(u64) | Detached(u64)
 
-type Call {
-    wake: Wake,
-    request: Request,
-    staged: Bytes,
-    held: bool,
-    outcome: Option[Result[Response, Fault]],
-}
+type Delivery = Queued | Held(Bytes)
+
+type Call = Pending(Wake, Request, Delivery) | Settled(Result[Response, Fault])
 
 type Cell {
     handle: Handle,
@@ -141,11 +137,7 @@ pub fn issue(mut c: Cells, h: Handle, wake: Wake, take request: Request) -> Resu
     c.slots[h.slot].room -= 1
     deque.push_back(mut c.slots[h.slot].pending, ticket.id)
     map.insert(mut c.slots[h.slot].ids, ticket.id, true)
-    map.insert(
-        mut c.calls,
-        ticket,
-        Call(wake, request: take request, staged: [], held: false, outcome: None),
-    )
+    map.insert(mut c.calls, ticket, Pending(wake, take request, Queued))
     Ok(ticket)
 }
 
@@ -162,11 +154,13 @@ pub fn next(mut c: Cells, h: Handle) -> Result[Option[Ticket], Fault] {
             mut c.calls,
             ticket,
             scoped fn(mut call: Call) -> bool {
-                if option.is_some(call.outcome) {
-                    return false
+                if let Pending(_, _, mut delivery) = call {
+                    if let Queued = view delivery {
+                        delivery = Held([])
+                        return true
+                    }
                 }
-                call.held = true
-                true
+                false
             },
         )
         if held == Some(true) {
@@ -180,10 +174,10 @@ pub fn request(c: Cells, ticket: Ticket) -> Option[View[Request]] in c {
     let Some(call) = map.get(c.calls, ticket) else {
         return None
     }
-    if !call.held || option.is_some(call.outcome) {
-        return None
+    match call {
+        Pending(_, q, Held(_)) => Some(view q),
+        _ => None,
     }
-    Some(call.request)
 }
 
 pub fn word(c: Cells, ticket: Ticket, index: u64) -> u64 {
@@ -233,20 +227,20 @@ pub fn fill(mut c: Cells, h: Handle, ticket: Ticket, payload: Bytes) -> Result[u
         mut c.calls,
         ticket,
         scoped fn(mut call: Call) -> Result[u64, Fault] {
-            if !call.held || option.is_some(call.outcome) {
-                return Ok(0)
+            if let Pending(_, q, Held(mut staged)) = call {
+                let offered = q.capacity - list.len(staged)
+                let n = if list.len(payload) > offered {
+                    offered
+                } else {
+                    list.len(payload)
+                }
+                if n > spare {
+                    return Error(CapacityShort(n, spare))
+                }
+                list.append(mut staged, list.slice(payload, 0, n))
+                return Ok(n)
             }
-            let offered = call.request.capacity - list.len(call.staged)
-            let n = if list.len(payload) > offered {
-                offered
-            } else {
-                list.len(payload)
-            }
-            if n > spare {
-                return Error(CapacityShort(n, spare))
-            }
-            list.append(mut call.staged, list.slice(payload, 0, n))
-            Ok(n)
+            Ok(0)
         },
     ) else {
         return Error(InvalidCall)
@@ -263,19 +257,19 @@ fn settle(mut c: Cells, ticket: Ticket, result: Result[u64, Fault]) -> Result[()
         mut c.calls,
         ticket,
         scoped fn(mut call: Call) -> Option[(Wake, u64)] {
-            if option.is_some(call.outcome) {
-                return None
+            let (token, take payload): (Wake, Bytes) = match call {
+                Pending(w, _, Queued) => (w, []),
+                Pending(w, _, Held(mut staged)) => (w, replace(mut staged, [])),
+                Settled(_) => return None,
             }
-            call.held = false
-            let size = list.len(call.staged)
-            let payload = replace(mut call.staged, [])
-            call.outcome = Some(
+            let size = list.len(payload)
+            call = Settled(
                 match result {
                     Ok(value) => Ok(Response(value, payload: take payload)),
                     Error(fault) => Error(fault),
                 },
             )
-            Some((call.wake, size))
+            Some((token, size))
         },
     ) else {
         return Error(InvalidCall)
@@ -313,7 +307,10 @@ pub fn expire(mut c: Cells, ticket: Ticket, now: u64) -> bool {
         let Some(call) = map.get(c.calls, ticket) else {
             return false
         }
-        let Some(deadline) = call.request.deadline else {
+        let Pending(_, q, _) = view call else {
+            return false
+        }
+        let Some(deadline) = q.deadline else {
             return false
         }
         if deadline > now {
@@ -347,17 +344,13 @@ pub fn collect(mut c: Cells, ticket: Ticket) -> Result[Option[Response], Fault] 
     let Some(take call) = map.remove(mut c.calls, ticket) else {
         return Error(InvalidCall)
     }
-    if option.is_none(call.outcome) {
-        map.insert(mut c.calls, ticket, take call)
-        return Ok(None)
+    if let Settled(take outcome) = call {
+        if live(c, ticket.port) {
+            let _ = map.remove(mut c.slots[ticket.port.slot].ids, ticket.id)
+            c.slots[ticket.port.slot].room += 1
+        }
+        return Ok(Some(outcome?))
     }
-    if live(c, ticket.port) {
-        let _ = map.remove(mut c.slots[ticket.port.slot].ids, ticket.id)
-        c.slots[ticket.port.slot].room += 1
-    }
-    let mut owned = take call
-    match option.unwrap(replace(mut owned.outcome, None)) {
-        Ok(take response) => Ok(Some(take response)),
-        Error(fault) => Error(fault),
-    }
+    map.insert(mut c.calls, ticket, take call)
+    Ok(None)
 }
