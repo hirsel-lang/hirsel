@@ -47,8 +47,8 @@ build() { # WORKSPACE PACKAGE OUT [FLAG...]
 build "$stage" elf_census "$data/bin/elf-census"
 stage="$data/build/store-bench"
 rm -rf "$stage" && cp -R "$repo/core/tools/store_bench" "$stage"
-build "$stage" . "$data/bin/store-memory" --entry local/store_bench@1/main/stage_memory --dir . --grant Stderr
-chmod 0555 "$data/bin/store-memory"
+build "$stage" . "$data/bin/store-stage" --entry local/store_bench@1/main/stage_workspace --dir . --grant Stderr
+chmod 0555 "$data/bin/store-stage"
 
 pin() { sha256sum "$(realpath "$1")" | cut -d' ' -f1; }
 profile() { # NAME IMAGE FORMS ENV
@@ -68,11 +68,12 @@ policy="$data/exec.policy.new"
     profile ssh "$(command -v ssh)" '[[Lit("-T"), Rest]]' "$home"
     profile boat "$(command -v boat)" '[[Rest]]' "$home"
     profile tar "$(command -v tar)" '[[Lit("-czf"), Any, Lit("-C"), Any, Lit(".")]]' '[("LC_ALL", Fixed("C"))]'
-    profile store-memory "$data/bin/store-memory" '[[Any, Any]]' '[]'
+    profile store-stage "$data/bin/store-stage" '[[Lit("memory"), Any, Any], [Lit("read"), Any, Any]]' '[]'
     profile hirsel "$hirsel" \
         '[[Lit("build"), Any, Lit("--release"), Lit("--libraries"), Any, Lit("-o"), Any], [Lit("build"), Any, Lit("--release"), Lit("--libraries"), Any, Lit("--entry"), Lit("local/app@1/harness/main"), Lit("--set"), Lit("build.root_limit=67108864"), Lit("--grant"), Lit("Stdout"), Lit("-o"), Any],
           [Lit("lock"), Lit("."), Lit("--offline"), Lit("--package-store"), Lit("vendor")],
-          [Lit("build"), Lit("store"), Lit("--release"), Lit("--entry"), Lit("store@1/bench/main"), Lit("--backend"), Lit("direct"), Lit("--dir"), Lit("."), Lit("--grant"), Lit("Stdout"), Lit("--grant"), Lit("Clock"), Lit("--grant"), Lit("Random"), Lit("--grant"), Lit("Tasks"), Lit("--set"), Lit("build.root_limit=134217728"), Lit("--frozen"), Lit("--package-store"), Lit("vendor"), Lit("-o"), Lit("hirsel-release")]]' "$home"
+          [Lit("build"), Lit("store"), Lit("--release"), Lit("--entry"), Lit("store@1/bench/main"), Lit("--backend"), Lit("direct"), Lit("--dir"), Lit("."), Lit("--grant"), Lit("Stdout"), Lit("--grant"), Lit("Clock"), Lit("--grant"), Lit("Random"), Lit("--grant"), Lit("Tasks"), Lit("--set"), Lit("build.root_limit=134217728"), Lit("--frozen"), Lit("--package-store"), Lit("vendor"), Lit("-o"), Lit("hirsel-release")],
+          [Lit("build"), Lit("store"), Lit("--release"), Lit("--entry"), Lit("store@1/store/read_bench_main"), Lit("--backend"), Lit("direct"), Lit("--dir"), Lit("."), Lit("--grant"), Lit("Clock"), Lit("--grant"), Lit("Random"), Lit("--grant"), Lit("Tasks"), Lit("--grant"), Lit("Stdout"), Lit("--set"), Lit("build.root_limit=1073741824"), Lit("--set"), Lit("build.workers=1"), Lit("--frozen"), Lit("--package-store"), Lit("vendor"), Lit("-o"), Lit("hirsel-read-release")]]' "$home"
     profile elf-census "$data/bin/elf-census" \
         '[[Lit("census"), Any], [Lit("diff"), Any, Any], [Lit("diff"), Any, Any, Lit("--text-budget-pct"), Lit("2")]]' '[]'
     echo '])'
@@ -86,7 +87,7 @@ rm -rf "$stage" && cp -R "$repo/tools/perf" "$stage" && cp "$data/exec.policy" "
 build "$stage" cli "$data/bin/hirsel-perf" \
     --dir "$data" --dir "$site" --dir "$briefs" --dir "$sentinel" \
     --grant Stdout --grant Stderr --grant Clock --grant Tasks \
-    --grant "Exec=exec.policy git,systemctl,ssh,boat,tar,hirsel,elf-census,store-memory"
+    --grant "Exec=exec.policy git,systemctl,ssh,boat,tar,hirsel,elf-census,store-stage"
 # The measurement host's SSH entry holds only stdio, so it runs from any user-owned path: copy it
 # there (for example /home/alice/.local/bin/hirsel-perf-entry) and name that path as the host's
 # remote.entry in deployment.json.

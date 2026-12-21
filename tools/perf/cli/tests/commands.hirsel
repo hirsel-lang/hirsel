@@ -380,7 +380,10 @@ fn only_a_released_window_on_the_asked_host_reaches_history() -> Result[(), Stri
 }
 
 @test
-fn store_kit_builds_the_gated_memory_release_without_external_benchmarks() -> Result[(), String] {
+fn store_kit_builds_the_gated_memory_and_read_releases_without_external_benchmarks() -> Result[
+    (),
+    String,
+] {
     let Some(k) = registry.kit("store") else {
         return Error("missing Store kit")
     }
@@ -418,25 +421,85 @@ fn store_kit_builds_the_gated_memory_release_without_external_benchmarks() -> Re
                 "hirsel-release",
             ],
     )
+    // The read image comes from store_bench's read workspace, staged by the `read` arm, with
+    // the argv deploy/perf-board/install.sh allows; it sorts before the memory image.
+    let images = registry.store_images(clone(k))
+    if list.len(images) != 2u64
+        || images[0u64].0 != "read"
+        || images[1u64] != ("memory", clone(k)) {
+        return Error("the Store kit stages its read then its memory workspace")
+    }
+    let read = clone(images[0u64].1)
+    assert(read.family == "store" && read.image == "hirsel-read-release")
+    assert(
+        commands.store_build(read)
+            == [
+                "build",
+                "store",
+                "--release",
+                "--entry",
+                "store@1/store/read_bench_main",
+                "--backend",
+                "direct",
+                "--dir",
+                ".",
+                "--grant",
+                "Clock",
+                "--grant",
+                "Random",
+                "--grant",
+                "Tasks",
+                "--grant",
+                "Stdout",
+                "--set",
+                "build.root_limit=1073741824",
+                "--set",
+                "build.workers=1",
+                "--frozen",
+                "--package-store",
+                "vendor",
+                "-o",
+                "hirsel-read-release",
+            ],
+    )
     Ok(())
 }
 
 @test
-fn store_transfer_checks_the_source_manifest_and_same_size_image() -> Result[(), String] {
-    let Some(k) = registry.kit("store") else {
-        return Error("no Store recipe")
-    }
-    let text = commands.store_manifest(k, A, b"abc")
+fn store_transfer_checks_the_source_manifest_and_both_images() -> Result[(), String] {
+    let images: List[
+        (String, Bytes),
+    ] = [("hirsel-read-release", b"read"), ("hirsel-release", b"abc")]
+    let text = commands.store_manifest(A, images)
     let mut r = request([ROW])
     r.kit = std.sha256.hex(string.as_bytes(text))
     let receiver = control.measure.Box(host: clone(r.host), class: clone(r.class))
     let m = control.measure.admit(r, receiver, registry.rows(), Some(clone(text)))?
     let digest = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
-    assert(m.files == [host.bundle.Entry(path: "hirsel-release", size: 3, sha256: clone(digest))])
-    let mut image = host.bundle.Found(path: "hirsel-release", node: FileNode(3, digest))
-    assert(host.bundle.audit(m, [clone(image)]) == Ok(()))
-    image.node = FileNode(3, std.sha256.hex(b"abd"))
-    assert(host.bundle.audit(m, [clone(image)]) == Error(Digest("hirsel-release")))
+    let read_digest = "3316348dbadfb7b11c7c2ea235949419e23f9fa898ad2c198f999617912a9925"
+    assert(
+        m.files
+            == [
+                host.bundle.Entry(path: "hirsel-read-release", size: 4, sha256: clone(read_digest)),
+                host.bundle.Entry(path: "hirsel-release", size: 3, sha256: clone(digest)),
+            ],
+    )
+    let image = host.bundle.Found(path: "hirsel-release", node: FileNode(3, digest))
+    let mut read = host.bundle.Found(path: "hirsel-read-release", node: FileNode(4, read_digest))
+    assert(host.bundle.audit(m, [clone(read), clone(image)]) == Ok(()))
+    // A kit that lost its read image, or whose read image changed after the manifest, is refused.
+    assert(host.bundle.audit(m, [clone(image)]) == Error(Absent("hirsel-read-release")))
+    read.node = FileNode(4, std.sha256.hex(b"reae"))
+    assert(host.bundle.audit(m, [read, clone(image)]) == Error(Digest("hirsel-read-release")))
+    // Images listed out of path order never parse as a manifest.
+    let flipped = commands.store_manifest(
+        A,
+        [("hirsel-release", b"abc"), ("hirsel-read-release", b"read")],
+    )
+    match host.bundle.accept(flipped, std.sha256.hex(string.as_bytes(flipped)), "store", A) {
+        Error(BadManifest(Unordered(_))) => (),
+        _ => return Error("an out-of-order Store manifest was accepted"),
+    }
     let mut wrong = clone(r)
     wrong.commit = B
     assert(host.bundle.accept(text, r.kit, "store", B) == Error(Stale("source")))
@@ -444,12 +507,83 @@ fn store_transfer_checks_the_source_manifest_and_same_size_image() -> Result[(),
         control.measure.admit(wrong, receiver, registry.rows(), Some(clone(text)))
             == Error("kit source differs from the plan"),
     )
-    let changed = commands.store_manifest(k, A, b"abd")
+    let changed = commands.store_manifest(
+        A,
+        [("hirsel-read-release", b"reae"), ("hirsel-release", b"abc")],
+    )
     let bad = std.sha256.hex(string.as_bytes(changed))
     assert(host.bundle.accept(changed, r.kit, "store", A) == Error(ManifestDigest(clone(bad))))
     assert(
         control.measure.admit(r, receiver, registry.rows(), Some(clone(changed)))
             == Error("kit manifest digest \(bad) is not the planned one"),
     )
+    Ok(())
+}
+
+const READ_ROW: String = "store/read/fetch-many/v1/large/64/serial/release"
+
+fn read_records(run: commands.StoreRun) -> Result[List[List[String]], String] {
+    commands.store_records(
+        ledger.fold.empty(),
+        "cat-1",
+        registry.rows(),
+        [READ_ROW],
+        deployment(),
+        A,
+        "box-1",
+        1766000000u64,
+        [clone(run)],
+    )
+}
+
+@test
+fn a_read_row_reaches_history_only_with_its_whole_report() -> Result[(), String] {
+    let run = commands.StoreRun(
+        row: READ_ROW,
+        workload: "read/fetch-many/v1/large/64/serial",
+        response: response(0u64, "direct", "checked-reach"),
+        counts: counts(900u64, 400u64),
+        report: "READY\nDONE 77 600000000\nWORK ops 4096 keys 262144 hits 262144 rows 1048576\nREADS 262144\nLAT 133000 161000 166000\nPEAK_KB 170660\n",
+    )
+    let mut s = ledger.fold.empty()
+    for rec in read_records(clone(run))? {
+        match ledger.fold.apply(mut s, rec) {
+            Ok(()) => (),
+            Error(e) => return Error(ledger.fold.error_text(e)),
+        }
+    }
+    // 262144 keys in 0.6 s is 436906.666 keys/s; PEAK_KB 170660 is 174755840 bytes.
+    let want: List[
+        (String, String),
+    ] = [
+        ("cycles", "400"),
+        ("instructions", "900"),
+        ("keys_per_s", "436906.666"),
+        ("p50_ns", "133000"),
+        ("p95_ns", "161000"),
+        ("p99_ns", "166000"),
+        ("peak_rss_bytes", "174755840"),
+        ("wall_ns", "600000000"),
+    ]
+    let mut got: List[(String, String)] = list.new()
+    for c in ledger.history.accepted(s) {
+        assert(c.row == READ_ROW && c.commit == A)
+        list.push(mut got, (clone(c.metric), clone(c.value)))
+    }
+    list.sort_ordered(mut got)
+    if got != want {
+        return Error("the read row's cells are not its counters and report metrics")
+    }
+    let mut short = clone(run)
+    short.report = "DONE 77 600000000\nWORK ops 4096 keys 262144\nREADS 262144\nPEAK_KB 9\n"
+    let mut absent = clone(run)
+    absent.report = string.new()
+    let mut memory = clone(run)
+    memory.workload = "r1"
+    for bad in [short, absent, memory] {
+        if result.is_ok(read_records(bad)) {
+            return Error("a read run without its whole report or read build reached history")
+        }
+    }
     Ok(())
 }
