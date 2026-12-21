@@ -793,3 +793,160 @@ fn packed_byte_comparisons_set_every_bit_and_preserve_neighboring_bytes() {
         #|
     assert(rn_gave(source, 42, ""))
 }
+
+@test
+fn direct_hot_shifts_only_drop_proved_guards_and_restore_width() {
+    for (
+        op,
+        n,
+        expected,
+        answer,
+        status,
+    ) in [
+        ("shr u32", 16u64, b"\x10", 0u64, 0u64),
+        ("shl u8", 1, b"\x39\x38", 2, 0),
+        ("shl u8", 0, b"\x38\x38", 129, 0),
+        ("shl u8", 8, b"", 0, OVER),
+        ("shr u32", 32, b"", 0, OVER),
+        ("shr u64", 64, b"", 0, OVER),
+    ] {
+        let text = "graph v1\nvalues 3\nb0(v0):\n  v1 = const \(n)\n  v2 = \(op) v0, v1 fail b1\n  return v2\nb1:\n  propagate\n"
+        gave(text, [129], answer, status)
+        let m = re_compiled(rv_finish(load(text)))
+        let code = code_of(m)
+        let mut counts: Bytes = []
+        let mut guards = 0u64
+        for ins in decoded(code) {
+            if ins.opcode == 0xC1 {
+                list.push(mut counts, code[ins.at + ins.len - 1])
+            }
+            if ins.opcode == 0x73 || ins.opcode == 0x0F83 {
+                guards += 1
+            }
+        }
+        assert(counts == expected && guards == status)
+        assert(direct_check.references([take m], 0) == Ok(()))
+    }
+}
+
+@test
+fn direct_hot_branches_preserve_edge_arguments_and_live_results() {
+    let source =
+        "graph v1\nvalues 4\nb0(v0, v1):\n  v2 = lt v0, v1\n  v3 = const 0\n  branch v2, b1, b2\nb1:\n  return v0\nb2:\n  return v3\n"
+    let live = swap(source, "return v0", "return v2")
+    let arg = swap(
+        swap(source, "values 4", "values 5"),
+        "b1, b2\nb1:\n  return v0",
+        "b1(v2), b2\nb1(v4):\n  return v4",
+    )
+    for (text, keep) in [(source, false), (live, true), (arg, true)] {
+        let m = re_compiled(rv_finish(load(text)))
+        let mut selects = 0u64
+        let mut inverted = false
+        for ins in decoded(code_of(m)) {
+            if ins.opcode == 0x0F4C {
+                selects += 1
+            }
+            if ins.opcode == 0x7D || ins.opcode == 0x0F8D {
+                inverted = true
+            }
+        }
+        assert((selects == 1) == keep && inverted != keep)
+        assert(direct_check.references([take m], 0) == Ok(()))
+    }
+}
+
+@test
+fn direct_hot_fields_read_only_the_requested_payload_word() {
+    for (holder, offset) in [("Box", 1u32), ("Arc", 2u32), ("Rc", 2u32)] {
+        let text = "type Row: shareable + send { a: u64, b: u64, c: u64 }\nfn read(x: \(holder)[Row]) -> u64 { x.b }\n"
+        let bodies = cost_bodies(text)
+        let b = view bodies[0]
+        let mut reads = 0u64
+        for inst in b.insts {
+            if let ir.Read(address: a, ..) = inst {
+                let steps = b.addresses[int.widen(a.id)].steps
+                let ir.Field(k) = b.steps[int.widen(steps.start)] else {
+                    fail("missing field")
+                }
+                assert(steps.len == 1 && k == offset)
+                reads += 1
+            }
+        }
+        assert(reads == 1)
+        assert(direct_check.plan(b, plan_of(b)) == Ok(()))
+        assert(direct_check.arm_plan(b, arm_plan_of(b)) == Ok(()))
+    }
+}
+
+@test
+fn direct_hot_word_store_covers_unaligned_bytes_once_and_keeps_bounds() {
+    let source =
+        #|fn patch(mut b: Bytes, i: u64) {
+        #|    list.set_word_le(mut b, i, 0x8070605040302010u64)
+        #|}
+        #|fn main(out: Stdout) -> u64 waits {
+        #|    let guard = note(out, "done")
+        #|    let mut b: Bytes = [7,0,0,0,0,0,0,0,0,9]
+        #|    patch(mut b, 1)
+        #|    if b == b"\x07\x10\x20\x30\x40\x50\x60\x70\x80\x09" { 42 } else { 0 }
+        #|}
+        #|
+    let text = "\(rn_note())\(source)"
+    let bodies = cost_bodies(text)
+    let b = view bodies[list.len(bodies) - 2]
+    let mut stores = 0u64
+    for inst in b.insts {
+        if let ir.Store(address: a, ..) = inst {
+            assert(direct.access(b, a) == (8u8, false))
+            stores += 1
+        }
+    }
+    assert(stores == 1)
+    assert(direct_check.plan(b, plan_of(b)) == Ok(()))
+    assert(direct_check.arm_plan(b, arm_plan_of(b)) == Ok(()))
+    assert(rn_gave(text, 42, "done"))
+    for index in ["3", "int.U64_MAX"] {
+        let bad = rn_run(swap(text, "patch(mut b, 1)", "patch(mut b, \(index))"))
+        assert(bad.result == None && bad.leaked == 0 && bad.out == "done")
+    }
+}
+
+@test
+fn direct_hot_index_keeps_failure_off_the_success_path() {
+    let source =
+        #|fn main(out: Stdout) -> u32 waits {
+        #|    let guard = note(out, "done")
+        #|    let xs: List[u32] = [4294967295, 2]
+        #|    let mut acc = 0u32
+        #|    for i in 0u64 .. 2 {
+        #|        acc = int.wrapping_add(acc, xs[i])
+        #|    }
+        #|    acc
+        #|}
+        #|
+    let text = "\(rn_note())\(source)"
+    let bodies = cost_bodies(text)
+    let b = view bodies[list.len(bodies) - 1]
+    let mut found = false
+    for block in b.blocks {
+        for k in int.widen(block.insts.start) .. ir.end(block.insts) {
+            if let ir.Call(call: id) = b.insts[k] {
+                let row = b.calls[int.widen(id.id)]
+                if let ir.Runtime(r) = row.callee && ir.spelled(b, r, "list_at") {
+                    let ir.Unreachable = block.term else {
+                        fail("bounds call rejoins")
+                    }
+                    assert(row.fail != None)
+                    found = true
+                }
+            }
+        }
+    }
+    assert(found)
+    assert(direct_check.plan(b, plan_of(b)) == Ok(()))
+    assert(direct_check.arm_plan(b, arm_plan_of(b)) == Ok(()))
+    assert(rn_gave(text, 1, "done"))
+    let bad = rn_run(swap(text, "0u64 .. 2", "0u64 .. 3"))
+    assert(bad.result == None && bad.leaked == 0 && bad.out == "done")
+}

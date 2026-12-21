@@ -1,59 +1,16 @@
 type EarlyReturn {
     arg: u8,
+    input: ir.ValueId,
     limit: u32,
     slow: u8,
     result: u8,
 }
 
-fn entry_arg(b: ir.Body, v: ir.ValueId) -> Option[u8] {
-    for k in 0u64 .. int.widen(b.blocks[0].params.len) {
-        if ir.param(b, 0, k) == v {
-            return Some(machine.arg_reg(k))
-        }
-    }
-    None
-}
-
-// Only the incoming ABI registers exist before Enter. The slow path must
-// need neither definition we remove, even through a failure edge.
 fn early_return(b: ir.Body, live: liveness.Live, p: machine.Plan) -> Option[EarlyReturn] {
-    if list.len(b.blocks) < 3 || b.blocks[0].insts.len != 2 || b.blocks[1].insts.len != 0 {
-        return None
-    }
-    let ir.Branch(condition: test, yes: y, no: n) = b.blocks[0].term else {
-        return None
-    }
-    let yes = b.edges[int.widen(y.id)]
-    let no = b.edges[int.widen(n.id)]
-    if yes.args.len != 0
-        || no.args.len != 0
-        || !(
-            (yes.target.id == 1 && no.target.id == 2) || (yes.target.id == 2 && no.target.id == 1)
-        ) {
-        return None
-    }
-    let ir.Return(out) = b.blocks[1].term else {
-        return None
-    }
-    if out.len != 1 {
-        return None
-    }
-    let result = entry_arg(b, b.pool[int.widen(out.start)])?
-    let k: u64 = int.widen(b.blocks[0].insts.start)
-    let ir.Const(result: c, bits: bits) = b.insts[k] else {
-        return None
-    }
-    let ir.Compare(left: l, right: r, result: v, ..) = b.insts[k + 1] else {
-        return None
-    }
-    if r != c
-        || v != test
-        || liveness.has(live.entry, 2 * live.words, ir.value_name(c))
-        || liveness.has(live.entry, 2 * live.words, ir.value_name(v)) {
-        return None
-    }
-    let arg = entry_arg(b, l)?
-    let limit = rel32(int.truncate::[u64, i64](bits))?
+    let g = direct.entry_guard(b, live)?
+    let arg = machine.arg_reg(g.arg)
+    let result = machine.arg_reg(g.result)
+    let limit = rel32(int.truncate::[u64, i64](g.limit))?
     // Neither the comparison nor its return may have other predecessors.
     for i in 3u64 .. list.len(p.blocks) {
         for o in view p.blocks[i].ops {
@@ -67,13 +24,19 @@ fn early_return(b: ir.Body, live: liveness.Live, p: machine.Plan) -> Option[Earl
         if let machine.Select(cond: cond, ..) = o {
             let slow = cond_code(cond)
                 ^ (
-                    if yes.target.id == 1 {
+                    if g.return_if_true {
                         1u8
                     } else {
                         0u8
                     }
                 )
-            return Some(EarlyReturn(arg: arg, limit: limit, slow: slow, result: result))
+            return Some(EarlyReturn(
+                arg: arg,
+                input: ir.param(b, 0, g.arg),
+                limit: limit,
+                slow: slow,
+                result: result,
+            ))
         }
     }
     None
@@ -91,13 +54,32 @@ pkg fn encode_native(
     take plan: machine.Plan,
     id: u32,
 ) -> Result[member.Member, EncodeFault] {
-    let Some(g) = early_return(b, live, plan) else {
-        return encode(plan, id, 0)
-    }
+    let guard = early_return(b, live, plan)
     let mut p = take plan
+    for i in 0u64 .. list.len(b.blocks) {
+        let at = p.body[i]
+        let last = list.len(p.blocks[at].ops) - 1
+        // Coalescing can leave an edge with no copies. Bypass that hop.
+        if let machine.Jump(to: e) = p.blocks[at].ops[last] {
+            if let machine.Edge(..) = p.blocks[e].kind && list.len(p.blocks[e].ops) == 1 {
+                if let machine.Jump(to: dest) = p.blocks[e].ops[0] {
+                    p.blocks[at].ops[last] = machine.Jump(to: dest)
+                }
+            }
+        }
+        if let ir.Branch(condition: v, yes: y, no: n) = b.blocks[i].term {
+            if !edge_reads(b, live, y, v) && !edge_reads(b, live, n, v) {
+                branch_on_flags(mut p.blocks[at].ops, at, ir.value_name(v))
+            }
+        }
+    }
+    let Some(g) = guard else {
+        return encode_entry(p, id, 0, false, true)
+    }
+    compact_offsets(b, g, mut p)
     p.blocks[1].ops = []
     p.blocks[2].ops = []
-    let mut m = encode(p, id, 0)?
+    let mut m = encode_entry(p, id, 0, false, true)?
     let mut code: Bytes = [rex(true, 0, g.arg), 0x81, modrm(3, 7, g.arg)]
     ir.put_word_le(mut code, g.limit)
     ir.extend(
@@ -141,4 +123,265 @@ pkg fn encode_native(
     }
     m.exec.insns = take starts
     Ok(take m)
+}
+
+// A comparison can feed a single branch through flags only when neither
+// successor reads the boolean, including through parallel edge copies.
+fn edge_reads(b: ir.Body, live: liveness.Live, e: ir.EdgeId, v: ir.ValueId) -> bool {
+    let edge = b.edges[int.widen(e.id)]
+    for i in int.widen(edge.args.start) .. ir.end(edge.args) {
+        if b.pool[i] == v {
+            return true
+        }
+    }
+    liveness.has(live.entry, int.widen(edge.target.id) * live.words, ir.value_name(v))
+}
+
+fn opposite(c: machine.Cond) -> machine.Cond {
+    match c {
+        machine.Equal => machine.NonZero,
+        machine.NonZero => machine.Equal,
+        machine.Greater => machine.LessEq,
+        machine.GreaterEq => machine.Less,
+        machine.Less => machine.GreaterEq,
+        machine.LessEq => machine.Greater,
+        machine.Above => machine.BelowEq,
+        machine.AboveEq => machine.Below,
+        machine.Below => machine.AboveEq,
+        machine.BelowEq => machine.Above,
+        machine.Overflow => fail("overflow is not a comparison"),
+    }
+}
+
+fn branch_on_flags(mut ops: List[machine.Op], block: u64, name: u64) {
+    let n = list.len(ops)
+    if n < 10 {
+        return
+    }
+    // A short-circuit expression may supply a literal to the other
+    // edge. Keep its move after the compare. The encoder sees the live
+    // flags and uses MOV even for zero.
+    let mut end = n - 5
+    while end >= 8 {
+        let machine.Define(..) = ops[end - 1] else {
+            break
+        }
+        let machine.Imm(..) = ops[end - 2] else {
+            break
+        }
+        let machine.Origin(..) = ops[end - 3] else {
+            break
+        }
+        end -= 3
+    }
+    let machine.Cmp(..) = ops[end - 5] else {
+        return
+    }
+    let machine.Imm(dst: d, bits: 0) = ops[end - 4] else {
+        return
+    }
+    let machine.Imm(dst: temp, bits: 1) = ops[end - 3] else {
+        return
+    }
+    let machine.Select(cond: c, dst: out, src: src) = ops[end - 2] else {
+        return
+    }
+    let machine.Define(loc: machine.Reg(r), name: x) = ops[end - 1] else {
+        return
+    }
+    let machine.Term = ops[n - 5] else {
+        return
+    }
+    let machine.Expect(loc: machine.Reg(s), name: y) = ops[n - 4] else {
+        return
+    }
+    let machine.Test(test) = ops[n - 3] else {
+        return
+    }
+    let machine.Branch(cond: machine.NonZero, to: yes) = ops[n - 2] else {
+        return
+    }
+    let machine.Jump(to: no) = ops[n - 1] else {
+        return
+    }
+    if temp != machine.R10
+        || temp != src
+        || d != out
+        || d != r
+        || d != s
+        || d != test
+        || x != name
+        || y != name
+        || c == machine.Overflow {
+        return
+    }
+    for i in end .. n - 5 {
+        let moved = replace(mut ops[i], machine.Term)
+        ops[i - 4] = take moved
+    }
+    list.truncate(mut ops, n - 9)
+    if yes == block + 1 {
+        ir.push(mut ops, machine.Branch(cond: opposite(c), to: no))
+        ir.push(mut ops, machine.Jump(to: yes))
+    } else {
+        ir.push(mut ops, machine.Branch(cond: c, to: yes))
+        ir.push(mut ops, machine.Jump(to: no))
+    }
+}
+
+// Recognize the native selector's checked shift after the literal count
+// and the load into rax. The original count home may still be live. Only
+// r10 and r11 are scratch across this fixed-register instruction.
+fn immediate_shift(ops: List[machine.Op], j: u64) -> Option[(u64, u8, u8, u8)] {
+    let machine.Move(dst: machine.Reg(d), src: machine.Reg(r)) = ops[j] else {
+        return None
+    }
+    if d != machine.R10 || j < 5 || r == machine.RAX {
+        return None
+    }
+    let machine.Imm(dst: src, bits: n) = ops[j - 5] else {
+        return None
+    }
+    let machine.Define(..) = ops[j - 4] else {
+        return None
+    }
+    let machine.Origin(..) = ops[j - 3] else {
+        return None
+    }
+    let machine.Move(dst: machine.Reg(x), ..) = ops[j - 2] else {
+        return None
+    }
+    let machine.Expect(..) = ops[j - 1] else {
+        return None
+    }
+    if src != r || x != machine.RAX {
+        return None
+    }
+    let mut at = j + 1
+    let machine.Imm(dst: limit, bits: w) = ops[next_op(ops, mut at)?] else {
+        return None
+    }
+    if limit != machine.R11 || n >= w || w > 64 {
+        return None
+    }
+    let machine.Cmp(left: l, right: h) = ops[next_op(ops, mut at)?] else {
+        return None
+    }
+    if l != d || h != limit {
+        return None
+    }
+    let machine.Branch(cond: machine.AboveEq, ..) = ops[next_op(ops, mut at)?] else {
+        return None
+    }
+    if reg_move(ops, mut at)? != (machine.R11, machine.RCX)
+        || reg_move(ops, mut at)? != (machine.RCX, machine.R10) {
+        return None
+    }
+    let machine.Shift(op: kind, dst: dst) = ops[next_op(ops, mut at)?] else {
+        return None
+    }
+    if dst != x || kind == machine.ShiftArith {
+        return None
+    }
+    let mut trim = 0u64
+    if w < 64 && kind == machine.ShiftLeft {
+        // Zero-extension of a narrow left shift. The combined count is
+        // always below 64 because the checked count is below the width.
+        let machine.Imm(dst: reg, bits: pad) = ops[next_op(ops, mut at)?] else {
+            return None
+        }
+        if reg != machine.RCX || pad != 64 - w {
+            return None
+        }
+        let machine.Shift(op: machine.ShiftLeft, dst: a) = ops[next_op(ops, mut at)?] else {
+            return None
+        }
+        let machine.Shift(op: machine.ShiftRight, dst: b) = ops[next_op(ops, mut at)?] else {
+            return None
+        }
+        if a != x || b != x {
+            return None
+        }
+        trim = pad
+    }
+    if reg_move(ops, mut at)? != (machine.RCX, machine.R11) || !flags_dead(ops, at - 1) {
+        return None
+    }
+    let ext = if kind == machine.ShiftLeft {
+        4u8
+    } else {
+        5u8
+    }
+    Some((at, ext, ir.narrow(n + trim), ir.narrow(trim)))
+}
+
+// For x >= limit >= k >= 0, x - k is a nonnegative word. Only the
+// upper bound can fail. A successful x - k also bounds every later
+// x - j in the same straight-line block when k <= j <= limit.
+fn compact_offsets(b: ir.Body, g: EarlyReturn, mut p: machine.Plan) {
+    if g.slow != cond_code(machine.GreaterEq) || g.limit > 2147483647 {
+        return
+    }
+    for i in 3u64 .. list.len(p.blocks) {
+        for op in view p.blocks[i].ops {
+            match op {
+                machine.Branch(to: 3, ..) | machine.Jump(to: 3) => return,
+                _ => {}
+            }
+        }
+    }
+    let ops = replace(mut p.blocks[3].ops, [])
+    let mut out: List[machine.Op] = list.with_capacity(list.len(ops))
+    let mut upper = 0xffffffffffffffffu64
+    let mut j = 0u64
+    let mut k = 0u64
+    while j < list.len(ops) {
+        let o = ops[j]
+        ir.push(mut out, o)
+        j += 1
+        if let machine.Origin(inst: inst) = o {
+            k = inst
+        }
+        let machine.Arith(op: machine.Sub, dst: dst, ..) = o else {
+            continue
+        }
+        if dst != machine.RAX || k == 0 || j + 7 > list.len(ops) {
+            continue
+        }
+        let ir.Binary(op: ir.Sub, left: l, right: r, ty: ty, fail: Some(_), ..) = b.insts[k] else {
+            continue
+        }
+        let ir.Const(result: v, bits: delta) = b.insts[k - 1] else {
+            continue
+        }
+        if l != g.input || v != r || delta > int.widen(g.limit) {
+            continue
+        }
+        let max = match ty {
+            ir.I32 => 2147483647u32,
+            ir.I16 => 32767u32,
+            ir.I8 => 127u32,
+            _ => continue,
+        }
+        let machine.Branch(cond: machine.Overflow, to: stub) = ops[j] else {
+            continue
+        }
+        let machine.Branch(cond: machine.Less, to: low) = ops[j + 3] else {
+            continue
+        }
+        let machine.Branch(cond: machine.Greater, to: high) = ops[j + 6] else {
+            continue
+        }
+        if low != stub || high != stub {
+            continue
+        }
+        let bound = delta + int.widen::[u32, u64](max)
+        if bound < upper {
+            ir.push(mut out, machine.CmpKey(key: max))
+            ir.push(mut out, machine.Branch(cond: machine.Above, to: stub))
+            upper = bound
+        }
+        j += 7
+    }
+    p.blocks[3].ops = take out
 }

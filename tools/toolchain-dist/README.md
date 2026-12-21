@@ -290,10 +290,11 @@ The product selects an inventory version and declares its release-specific addit
 share `tools/sdk-dist/host-inventory-v1.hdata`, which fixes the
 minimum role memberships, file kinds and host ABIs for v1. The build writes
 `hirsel-host.json` using this contract and the target's installed registration. The archive digest in the release record signs this inventory too.
-It lists the platform and catalog, ingress, serving pack host, certificates, Fleet,
+It lists the platform and catalog, ingress, certificates, Fleet,
 storage, and assembly inputs. The assembly role owns the compiler and host runtime archives.
-On macOS it also owns the linker, link kit, archive tool and shared LLVM library. The serving pack role names only `libexec/hirsel/pack_host`.
-The launcher starts it on a private order stream with no inherited compiler environment.
+On macOS it also owns the linker, link kit, archive tool and shared LLVM library. The v1 contract still
+describes the serving pack role (`libexec/hirsel/pack_host`); release bundles omit it, and installers
+check it only in older bundles that carry it.
 
 Linux x86-64 and arm64 use glibc 2.28 and the system
 `libc.so.6`, `libdl.so.2`, `libgcc_s.so.1`, `libm.so.6`, `libpthread.so.0`,
