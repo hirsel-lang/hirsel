@@ -27,6 +27,8 @@ extern Join hirsel_core_join(Word, Word, Word *, Word);
 typedef struct { Word value, error, written; uint8_t status, kind; } Outcome;
 typedef struct { Word ptr, requested, available; } Allocation;
 typedef struct { Word kind, causes; } Pair;
+typedef struct { Word kind, limit; } Grant;
+extern Grant hirsel_core_byte_grant(Word, Word);
 extern Word hirsel_core_entry_grant(Word, uint8_t, Word);
 extern Outcome hirsel_core_host_io(Word, uint8_t, Word, Word, uint8_t, Word);
 extern UnitSpawn hirsel_core_spawn_unit_on(Word, Word, Word, Word, Word *, const Unit *, Word);
@@ -95,6 +97,8 @@ static uint8_t identify(Word ctx, Word *result, Word *input) {
 }
 
 static uint8_t batch(Word ctx, Word *result, Word *input) {
+    Grant grant = hirsel_core_byte_grant(ctx, 1);
+    assert(grant.kind == 1 && grant.limit == 65536);
     Word tasks[4];
     for (unsigned i = 0; i < width; ++i) tasks[i] = launch(ctx, identify, *input, 4096);
     Word mask = 0;
@@ -108,10 +112,20 @@ static uint8_t exercise(Word ctx, Word config, Word out) {
     assert(config && out && !joined);
     assert(created == (eager ? width : 0));
     assert(!!pthread_equal(initial_thread, pthread_self()) == !eager);
+    Grant root = hirsel_core_byte_grant(ctx, 1);
+    assert(root.kind == 0 && root.limit == 1048576);
+    assert(hirsel_core_limit_enter(ctx, 8192).ptr);
+    Grant bound = hirsel_core_byte_grant(ctx, 1);
+    assert(bound.kind == 2 && bound.limit == 8192);
+    Grant outer = hirsel_core_byte_grant(ctx, 0);
+    assert(outer.kind == root.kind && outer.limit == root.limit);
+    hirsel_core_limit_exit(ctx);
     Word n = width;
     // An ordinary child shares the pre-started pool with the root.
     Spawn s = hirsel_core_spawn(ctx, 10, 65536, &n, batch, words, 0);
     assert(s.task && !s.status);
+    Grant funded = hirsel_core_byte_grant(ctx, 1);
+    assert(funded.kind == root.kind && funded.limit == root.limit);
     Word mask = collect(ctx, s.task);
     assert(!joined);
     // Joining nested units must make progress even with a single worker.
