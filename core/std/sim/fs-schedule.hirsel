@@ -1,0 +1,501 @@
+// The bounded request scheduler of a simulated filesystem: seeded service
+// times, held writes, and out-of-order completions.
+
+const WAKE_PATH: String = "__hirsel_sim_fs_wake__"
+
+/// Where a held write waits. `BeforeIssue` holds it before the image or a
+/// fault draw sees it, so freeing it after its caller withdrew changes
+/// nothing. `BeforeReply` applies it, so reads see it, and holds its reply:
+/// a Durable or Direct write persists only when that reply is delivered, and
+/// its handle keeps its lock until then even if the caller has gone.
+pub type HoldStage: send = BeforeIssue | BeforeReply
+
+/// The writes a hold takes: any `Write` or `WriteAt`, or only appends, a
+/// `WriteAt` on a Direct handle or at a nonzero offset on a Durable one.
+pub type HoldScope: send = AnyWrite | Appends
+
+/// One permit. The next write in `scope` is held at `stage`, and `release`
+/// receives the sender that frees it. Sending `()` frees it; dropping that
+/// sender answers the write with `Closed`, and a write held `BeforeReply`
+/// stays visible and pending as a withdrawn one does.
+pub type Hold: send {
+    scope: HoldScope,
+    stage: HoldStage,
+    release: Sender[Sender[()]]
+}
+
+/// What a scheduled server needs besides its port. `wake` must be the root
+/// `Dir` paired with the port; the scheduler's helper tasks run on `tasks`
+/// and poke it. At most `limit` requests wait at once: one more that would
+/// wait is refused with `Other(11)` and counted by `queue_exhausted`.
+pub type Schedule {
+    tasks: Tasks,
+    wake: Dir,
+    holds: Option[Receiver[Hold]],
+    limit: u64
+}
+
+/// Requests scheduled servers of this image refused because their queue was
+/// full.
+pub fn queue_exhausted(fs: Fs) -> u64 noalloc {
+    fs.exhausted
+}
+
+type HoldWait: send {
+    id: u64,
+    wait: Receiver[()],
+    done: Sender[(u64, bool)],
+    wake: Dir
+}
+
+type Timer: send {
+    at: u64,
+    clock: Clock,
+    wake: Dir
+}
+
+type Work = Deferred(Call[DirOp]) | Owed(Issued)
+
+type Entry {
+    order: u64,
+    ready_at: u64,
+    // The hold's waiter while unheard, else 0.
+    hold: u64,
+    held: bool,
+    released: bool,
+    op: DirOp,
+    work: Work
+}
+
+type Scheduler {
+    tasks: Tasks,
+    wake: Dir,
+    holds: Option[Receiver[Hold]],
+    armed: Option[Hold],
+    limit: u64,
+    entries: List[Entry],
+    // Closes and releases of handles that still have waiting requests.
+    closing: List[(u64, Call[DirOp])],
+    done_tx: Sender[(u64, bool)],
+    done_rx: Receiver[(u64, bool)],
+    next: u64,
+    timer_at: u64,
+    helpers: List[Task[()]]
+}
+
+fn scheduler(take sch: Schedule) -> Scheduler {
+    let Schedule(tasks, wake, holds: take holds, limit) = take sch
+    let (done_tx, done_rx): (Sender[(u64, bool)], Receiver[(u64, bool)]) = channel.new(256)
+    Scheduler(
+        tasks,
+        wake,
+        holds: take holds,
+        armed: None,
+        limit,
+        entries: list.new(),
+        closing: list.new(),
+        done_tx: take done_tx,
+        done_rx: take done_rx,
+        next: 0,
+        timer_at: 18446744073709551615,
+        helpers: list.new(),
+    )
+}
+
+fn hold_waiter(take w: HoldWait) waits {
+    let HoldWait(id, wait: take wait, done: take done, wake) = take w
+    let apply = match channel.receive(wait) {
+        Ok(()) => true,
+        Error(_) => false,
+    }
+    match channel.try_send(done, (id, apply)) {
+        Ok(()) => {
+            let _ = host.stat(wake, WAKE_PATH)
+        },
+        Error(Full(item)) => {
+            let _ = host.stat(wake, WAKE_PATH)
+            let _ = channel.send(done, item)
+            let _ = host.stat(wake, WAKE_PATH)
+        },
+        Error(Closed(_)) => (),
+    }
+}
+
+fn timer(take t: Timer) waits {
+    host.sleep_until(t.clock, t.at)
+    let _ = host.stat(t.wake, WAKE_PATH)
+}
+
+fn is_wake(c: Call[DirOp], op: DirOp) -> bool {
+    match op {
+        Stat(dir: 0u64, path: 22u64) => {
+            let mut buf: Bytes = list.with_capacity(22u64)
+            let _ = provide.payload_prefix(c, 1u64, 22u64, mut buf)
+            buf == b"__hirsel_sim_fs_wake__"
+        },
+        _ => false,
+    }
+}
+
+fn write_call_live(c: Call[DirOp], op: DirOp) -> bool {
+    let (field, len) = match op {
+        Write(len: len, ..) => (1u64, len),
+        WriteAt(len: len, ..) => (2u64, len),
+        _ => return true,
+    }
+    if len == 0u64 {
+        return true
+    }
+    let mut probe: Bytes = list.with_capacity(1u64)
+    let _ = provide.payload_prefix(c, field, 1u64, mut probe)
+    list.len(probe) == 1u64
+}
+
+fn answer_closed(mut s: Served[DirOp], op: DirOp, take call: Call[DirOp]) {
+    let r: DirReply = match op {
+        Write(..) | WriteAt(..) => written_error(Closed),
+        _ => Failed(Closed),
+    }
+    let _ = answer(mut s, take call, r)
+}
+
+fn handle_of(op: DirOp) -> u64 noalloc {
+    match op {
+        Write(file: id, ..)
+            | WriteAt(file: id, ..)
+            | Read(file: id, ..)
+            | ReadAt(file: id, ..)
+            | Sync(file: id)
+            | Close(file: id)
+            | Released(id: id) => id,
+        _ => 0,
+    }
+}
+
+fn holds_write(session: Session, scope: HoldScope, op: DirOp) -> bool {
+    let (id, at) = match op {
+        Write(file: id, ..) => match scope {
+            AnyWrite => (id, 0u64),
+            Appends => return false,
+        },
+        WriteAt(file: id, at: at, ..) => (id, at),
+        _ => return false,
+    }
+    match map.get(session.files, id) {
+        Some(f) => match scope {
+            AnyWrite => true,
+            Appends => f.direct || (f.durable && at != 0),
+        },
+        None => false,
+    }
+}
+
+fn spawn_waiter(mut q: Scheduler, take hold: Hold) -> u64 {
+    let Hold(release: take release, ..) = take hold
+    let (resume, wait): (Sender[()], Receiver[()]) = channel.new(1u64)
+    // try_send-drop-ok: a gone observer leaves the write answered Closed
+    if let Error(_) = channel.try_send(release, take resume) {
+        return 0
+    }
+    q.next += 1
+    let id = q.next
+    let waiter = task.spawn(
+        q.tasks,
+        bytes 0u64,
+        HoldWait(id, wait: take wait, done: channel.sender(q.done_tx), wake: q.wake),
+        hold_waiter,
+    )
+    list.push(mut q.helpers, take waiter)
+    id
+}
+
+fn enqueue(mut q: Scheduler, ready_at: u64, hold: u64, held: bool, op: DirOp, take work: Work) {
+    q.next += 1
+    list.push(
+        mut q.entries,
+        Entry(order: q.next, ready_at, hold, held, released: !held, op, work: take work),
+    )
+}
+
+fn refuse_full(mut fs: Fs, mut s: Served[DirOp], op: DirOp, take call: Call[DirOp]) {
+    fs.exhausted += 1
+    let r: DirReply = match op {
+        Write(..) | WriteAt(..) => written_error(Other(11)),
+        _ => Failed(Other(11)),
+    }
+    let _ = answer(mut s, take call, r)
+}
+
+// Takes one request: serves it now, or queues it behind a hold or a drawn
+// service time.
+fn admit(
+    mut fs: Fs,
+    mut session: Session,
+    mut plan: sim.world.Plan,
+    c: Clock,
+    mut s: Served[DirOp],
+    mut st: ServeState,
+    mut q: Scheduler,
+    op: DirOp,
+    take call: Call[DirOp],
+) waits {
+    let handle = handle_of(op)
+    let closes = match op {
+        Released(..) | Close(..) => true,
+        _ => false,
+    }
+    if closes {
+        if waiting_on(q, handle) {
+            list.push(mut q.closing, (handle, take call))
+        } else {
+            dispatch_call(mut fs, mut session, mut plan, c, mut s, mut st, op, take call)
+        }
+        return
+    }
+    let writes = match op {
+        Write(..) | WriteAt(..) => true,
+        _ => false,
+    }
+    if writes && !option.is_some(q.armed) {
+        if let Some(holds) = view q.holds {
+            if let Ok(take h) = channel.try_receive(holds) {
+                q.armed = Some(take h)
+            }
+        }
+    }
+    let mut stage: Option[HoldStage] = None
+    if let Some(h) = view q.armed {
+        if writes && holds_write(session, h.scope, op) {
+            stage = Some(h.stage)
+        }
+    }
+    let l = sim.world.latencies(plan)
+    let delay = match op {
+        Read(..) | ReadAt(..) => sim.world.latency(mut plan, l.read),
+        Write(..) | WriteAt(..) => sim.world.latency(mut plan, l.write),
+        Sync(..) | SyncDir(..) => sim.world.latency(mut plan, l.flush),
+        _ => 0,
+    }
+    if !option.is_some(stage) && delay == 0 {
+        dispatch_call(mut fs, mut session, mut plan, c, mut s, mut st, op, take call)
+        return
+    }
+    if list.len(q.entries) >= q.limit {
+        refuse_full(mut fs, mut s, op, take call)
+        return
+    }
+    let ready_at = int.saturating_add(host.mono_ns(c), delay)
+    match stage {
+        Some(BeforeIssue) => match replace(mut q.armed, None) {
+            Some(take h) => {
+                let id = spawn_waiter(mut q, take h)
+                if id == 0 {
+                    answer_closed(mut s, op, take call)
+                } else {
+                    enqueue(mut q, ready_at, id, true, op, Deferred(take call))
+                }
+            },
+            None => dispatch_call(mut fs, mut session, mut plan, c, mut s, mut st, op, take call),
+        },
+        _ if writes => {
+            session.issue_only = true
+            dispatch_call(mut fs, mut session, mut plan, c, mut s, mut st, op, take call)
+            session.issue_only = false
+            let Some(take w) = replace(mut session.issued, None) else {
+                return
+            }
+            let mut id = 0u64
+            if let Some(BeforeReply) = stage {
+                if let Some(take h) = replace(mut q.armed, None) {
+                    id = spawn_waiter(mut q, take h)
+                }
+                if id == 0 {
+                    finish(mut fs, mut session, mut s, take w, true)
+                    return
+                }
+            }
+            enqueue(mut q, ready_at, id, id != 0, op, Owed(take w))
+        },
+        _ => enqueue(mut q, ready_at, 0, false, op, Deferred(take call)),
+    }
+}
+
+fn waiting_on(q: Scheduler, handle: u64) -> bool {
+    for e in q.entries {
+        if handle_of(e.op) == handle {
+            return true
+        }
+    }
+    false
+}
+
+// An issued write completes after every earlier issued write that overlaps
+// it on the same inode, so persistence follows issue order per range.
+fn blocked(q: Scheduler, i: u64) -> bool {
+    let Owed(w) = view q.entries[i].work else {
+        return false
+    }
+    for j in 0 .. i {
+        if let Owed(x) = view q.entries[j].work {
+            if x.node == w.node && x.at < w.at + w.len && w.at < x.at + x.len {
+                return true
+            }
+        }
+    }
+    false
+}
+
+fn complete(
+    mut fs: Fs,
+    mut session: Session,
+    mut plan: sim.world.Plan,
+    c: Clock,
+    mut s: Served[DirOp],
+    mut st: ServeState,
+    take e: Entry,
+) waits {
+    let Entry(op, held, released, work: take work, ..) = take e
+    match take work {
+        Deferred(take call) => {
+            if held && (!released || st.stopped || !write_call_live(call, op)) {
+                answer_closed(mut s, op, take call)
+            } else {
+                dispatch_call(mut fs, mut session, mut plan, c, mut s, mut st, op, take call)
+            }
+        },
+        Owed(take w) => finish(mut fs, mut session, mut s, take w, st.stopped || !released),
+    }
+}
+
+// Hears freed holds, completes every due request in (time, arrival) order,
+// serves closes whose handles are idle, and sets a timer for the next due
+// request.
+fn advance(
+    mut fs: Fs,
+    mut session: Session,
+    mut plan: sim.world.Plan,
+    c: Clock,
+    mut s: Served[DirOp],
+    mut st: ServeState,
+    mut q: Scheduler,
+) waits {
+    while let Ok((id, apply)) = channel.try_receive(q.done_rx) {
+        for i in 0 .. list.len(q.entries) {
+            if q.entries[i].hold == id {
+                q.entries[i].hold = 0
+                q.entries[i].released = apply
+                q.entries[i].ready_at = 0
+            }
+        }
+    }
+    let mut old = replace(mut q.helpers, list.new())
+    while let Some(take h) = list.pop(mut old) {
+        if let Error(take still) = task.try_join(take h) {
+            list.push(mut q.helpers, take still)
+        }
+    }
+    loop {
+        let now = host.mono_ns(c)
+        let mut due = list.len(q.entries)
+        for i in 0 .. list.len(q.entries) {
+            let e = view q.entries[i]
+            if e.hold == 0
+                && e.ready_at <= now
+                && !blocked(q, i)
+                && (due == list.len(q.entries) || e.ready_at < q.entries[due].ready_at) {
+                due = i
+            }
+        }
+        if due == list.len(q.entries) {
+            break
+        }
+        let e = list.remove(mut q.entries, due)
+        complete(mut fs, mut session, mut plan, c, mut s, mut st, take e)
+    }
+    let mut i = 0u64
+    while i < list.len(q.closing) {
+        if waiting_on(q, q.closing[i].0) {
+            i += 1
+        } else {
+            let (_, take call) = list.remove(mut q.closing, i)
+            let op = provide.dir_op(call)
+            dispatch_call(mut fs, mut session, mut plan, c, mut s, mut st, op, take call)
+        }
+    }
+    let now = host.mono_ns(c)
+    let mut next = 18446744073709551615u64
+    for e in q.entries {
+        if e.hold == 0 && e.ready_at > now {
+            next = order.min(next, e.ready_at)
+        }
+    }
+    if next != 18446744073709551615 && (q.timer_at <= now || next < q.timer_at) {
+        q.timer_at = next
+        let t = task.spawn(q.tasks, bytes 0u64, Timer(at: next, clock: c, wake: q.wake), timer)
+        list.push(mut q.helpers, take t)
+    }
+}
+
+// At mount end a waiting request is answered `Closed`; an issued write stays
+// visible and pending, for a power cut to tear.
+fn unschedule(
+    mut fs: Fs,
+    mut session: Session,
+    mut plan: sim.world.Plan,
+    c: Clock,
+    mut s: Served[DirOp],
+    mut st: ServeState,
+    mut q: Scheduler,
+) waits {
+    while list.len(q.entries) != 0 {
+        let Entry(op, work: take work, ..) = list.remove(mut q.entries, 0)
+        match take work {
+            Deferred(take call) => answer_closed(mut s, op, take call),
+            Owed(take w) => finish(mut fs, mut session, mut s, take w, true),
+        }
+    }
+    while list.len(q.closing) != 0 {
+        let (_, take call) = list.remove(mut q.closing, 0)
+        let op = provide.dir_op(call)
+        dispatch_call(mut fs, mut session, mut plan, c, mut s, mut st, op, take call)
+    }
+    while let Some(take h) = list.pop(mut q.helpers) {
+        let mut t = take h
+        task.cancel(mut t)
+        let _ = task.join(take t)
+    }
+}
+
+/// Serves like `serve_tapped_gated` with each tap, gate and counter optional,
+/// and schedules requests. Reads, writes and barriers wait for service times
+/// drawn from the plan's `Latencies`, and each `Hold` on `schedule.holds`
+/// holds one matching write. Requests complete in order of due time, then
+/// arrival, so later requests can finish first. A write with a service time
+/// or a `BeforeReply` hold is issued on arrival, as that stage describes.
+/// An issued write finishes after earlier issued writes that overlap it, a
+/// close or release of a handle waits until its waiting requests finish,
+/// and a sync covers only issued writes. Fault sites are counted when a
+/// request is served or issued. With zero latencies and no holds this
+/// serves exactly as `serve_tapped_gated` does.
+pub fn serve_scheduled(
+    mut fs: Fs,
+    mut plan: sim.world.Plan,
+    c: Clock,
+    take port: Served[DirOp],
+    take schedule: Schedule,
+    take tap: Option[Sender[sim.world.Receipt]],
+    take gates: Option[Receiver[ServeGate]],
+    take ops: Option[Latest[GateCounts]],
+) waits {
+    let _ = serve_with(
+        mut fs,
+        mut plan,
+        c,
+        take port,
+        take tap,
+        None,
+        take gates,
+        take ops,
+        Some(scheduler(take schedule)),
+    )
+}

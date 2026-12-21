@@ -1,0 +1,562 @@
+// Small-schedule proofs of std.sim.fs scheduling and power cuts. Each
+// expected image is worked by hand from the schedule, the cut and the tear.
+// A crash draws its cut with pick(sequence + 1), so a first word of all ones
+// keeps every operation; each pending write then draws pick(3): 0 keeps none
+// of its sectors, 1 all of them, 2 a subset with one pick(2) per sector,
+// whose top bit keeps it.
+
+const ALL: u64 = 0xffffffffffffffff
+
+const HALF: u64 = 0x8000000000000000
+
+type Disk: send {
+    tasks: Tasks,
+    wake: Dir,
+    port: Served[DirOp],
+    clock: Clock,
+    refused: List[u64],
+    scheduled: bool
+}
+
+fn serve_disk(take d: Disk) -> std.sim.fs.Fs waits {
+    let Disk(tasks, wake, port: take port, clock, refused: take refused, scheduled) = take d
+    let mut fs = std.sim.fs.new()
+    let mut plan = std.sim.world.plan(0)
+    for site in refused {
+        std.sim.world.script(mut plan, site, Eio)
+    }
+    if scheduled {
+        let schedule = std.sim.fs.Schedule(tasks, wake, holds: None, limit: 4)
+        std.sim.fs.serve_scheduled(
+            mut fs,
+            mut plan,
+            clock,
+            take port,
+            take schedule,
+            None,
+            None,
+            None,
+        )
+    } else {
+        std.sim.fs.serve(mut fs, mut plan, clock, take port)
+    }
+    take fs
+}
+
+fn filled(n: u64, b: u8) -> Bytes {
+    let mut out: Bytes = list.with_capacity(n)
+    list.fill(mut out, n, b)
+    take out
+}
+
+// Direct I/O needs a 4096-aligned buffer.
+fn aligned(n: u64, b: u8) -> Bytes {
+    let mut out: Bytes = list.with_capacity_aligned(n, 4096)
+    list.fill(mut out, n, b)
+    take out
+}
+
+// A plan whose draws are `words` and then zeros.
+fn cut(words: List[u64]) -> std.sim.world.Plan {
+    let streams: List[List[u64]] = [clone(words)]
+    std.sim.world.plan_from(std.sim.world.Script(tail: None, streams: take streams), 0)
+}
+
+fn read_all(d: Dir, path: String) -> Bytes waits {
+    let mut got: Bytes = list.with_capacity(16384)
+    if let Ok(take f) = host.open(d, path, Read) {
+        let mut r = take f
+        loop {
+            match host.read(mut r, mut got) {
+                Ok(0u64) => break,
+                Ok(_) => (),
+                Error(_) => break,
+            }
+        }
+        let _ = host.close(take r)
+    }
+    take got
+}
+
+fn read_back(tasks: Tasks, c: Clock, take image: std.sim.fs.Fs, path: String) -> Bytes waits {
+    let (d, server) = std.sim.fs.mount(tasks, c, take image, 65536, bytes 1048576)
+    let got = read_all(d, path)
+    drop(take d)
+    let _ = task.join(take server)
+    take got
+}
+
+fn crashed(tasks: Tasks, c: Clock, take image: std.sim.fs.Fs, words: List[u64]) -> Bytes waits {
+    let mut img = take image
+    let mut plan = cut(words)
+    std.sim.fs.crash(mut img, mut plan)
+    read_back(tasks, c, take img, "f")
+}
+
+// Sites: 0 open, 1 sync_dir, 2 the refused durable write of A at 0,
+// 3 open, 4 the buffered write of B at 4096. The refused write stays
+// readable and pending; the buffered write is a later, disjoint change.
+fn pending_then_disjoint(tasks: Tasks, c: Clock, scheduled: bool) -> std.sim.fs.Fs waits {
+    let (d, port) = provide.dir(bytes 65536)
+    let server = task.spawn(
+        tasks,
+        bytes 1048576,
+        Disk(tasks, wake: d, port: take port, clock: c, refused: [2u64], scheduled),
+        serve_disk,
+    )
+    let mut durable = result.unwrap(host.open(d, "f", Durable))
+    result.unwrap(host.sync_dir(d))
+    let Error(_) = host.write_at(mut durable, 0, filled(512, 0xaa)) else {
+        fail("the scripted write must be refused")
+    }
+    let mut buffered = result.unwrap(host.open(d, "f", ReadWrite))
+    result.unwrap(host.write_at(mut buffered, 4096, filled(512, 0xbb)))
+    drop(take durable)
+    drop(take buffered)
+    drop(take d)
+    result.unwrap(task.join(take server))
+}
+
+// A cut that keeps the later buffered write keeps it whatever the tear of
+// the earlier pending write keeps.
+@test
+fn tear_keeps_a_later_disjoint_change(tasks: Tasks, c: Clock) -> Result[(), ()] waits {
+    let mut none = filled(4096, 0)
+    list.append(mut none, filled(512, 0xbb))
+    assert(crashed(tasks, c, pending_then_disjoint(tasks, c, false), [ALL, 0u64]) == none)
+    let mut whole = filled(512, 0xaa)
+    list.append(mut whole, filled(3584, 0))
+    list.append(mut whole, filled(512, 0xbb))
+    assert(crashed(tasks, c, pending_then_disjoint(tasks, c, false), [ALL, HALF]) == whole)
+    // A cut before the buffered write leaves only the tear.
+    assert(
+        crashed(tasks, c, pending_then_disjoint(tasks, c, false), [HALF, HALF])
+            == filled(512, 0xaa),
+    )
+    Ok(())
+}
+
+// With no service times and no holds a scheduled server takes the same
+// decisions as a plain one, so every cut leaves the same image.
+@test
+fn zero_latency_schedule_serves_as_serve(tasks: Tasks, c: Clock) -> Result[(), ()] waits {
+    let cuts: List[List[u64]] = [[ALL, 0u64], [ALL, HALF], [HALF, HALF], [ALL, ALL, HALF, 0u64]]
+    for words in cuts {
+        let plain = crashed(tasks, c, pending_then_disjoint(tasks, c, false), clone(words))
+        let scheduled = crashed(tasks, c, pending_then_disjoint(tasks, c, true), clone(words))
+        assert(plain == scheduled)
+    }
+    Ok(())
+}
+
+type Sched: send {
+    tasks: Tasks,
+    wake: Dir,
+    port: Served[DirOp],
+    clock: Clock,
+    holds: Receiver[std.sim.fs.Hold],
+    gates: Receiver[std.sim.fs.ServeGate],
+    limit: u64,
+    words: List[u64],
+    write: std.sim.world.Latency
+}
+
+fn serve_sched(take d: Sched) -> std.sim.fs.Fs waits {
+    let Sched(
+        tasks,
+        wake,
+        port: take port,
+        clock,
+        holds: take holds,
+        gates: take gates,
+        limit,
+        words: take words,
+        write,
+    ) = take d
+    let mut fs = std.sim.fs.new()
+    let mut plan = cut(words)
+    let still = std.sim.world.Latency(min: 0, mean: 0)
+    std.sim.world.set_latencies(mut plan, std.sim.world.Latencies(read: still, write, flush: still))
+    let schedule = std.sim.fs.Schedule(tasks, wake, holds: Some(take holds), limit)
+    std.sim.fs.serve_scheduled(
+        mut fs,
+        mut plan,
+        clock,
+        take port,
+        take schedule,
+        None,
+        Some(take gates),
+        None,
+    )
+    take fs
+}
+
+type Rig {
+    d: Dir,
+    c: Clock,
+    hand: ClockHand,
+    holds: Sender[std.sim.fs.Hold],
+    gates: Sender[std.sim.fs.ServeGate],
+    server: Task[std.sim.fs.Fs]
+}
+
+// A scheduled disk on its own virtual clock whose serving draws are `words`.
+fn rig(tasks: Tasks, limit: u64, words: List[u64], write: std.sim.world.Latency) -> Rig {
+    let (c, hand) = provide.clock(1, 0)
+    let (d, port) = provide.dir(bytes 65536)
+    let (holds_tx, holds_rx): (Sender[std.sim.fs.Hold], Receiver[std.sim.fs.Hold]) = channel.new(8)
+    let (
+        gates_tx,
+        gates_rx,
+    ): (Sender[std.sim.fs.ServeGate], Receiver[std.sim.fs.ServeGate]) = channel.new(4)
+    let server = task.spawn(
+        tasks,
+        bytes 4194304,
+        Sched(
+            tasks,
+            wake: d,
+            port: take port,
+            clock: c,
+            holds: take holds_rx,
+            gates: take gates_rx,
+            limit,
+            words: clone(words),
+            write,
+        ),
+        serve_sched,
+    )
+    Rig(d, c, hand: take hand, holds: take holds_tx, gates: take gates_tx, server: take server)
+}
+
+fn plain_rig(tasks: Tasks, limit: u64) -> Rig {
+    rig(tasks, limit, list.new(), std.sim.world.Latency(min: 0, mean: 0))
+}
+
+// Arms one hold; the result receives its release sender once a write takes it.
+fn hold(r: Rig, stage: std.sim.fs.HoldStage) -> Receiver[Sender[()]] waits {
+    let (release, held): (Sender[Sender[()]], Receiver[Sender[()]]) = channel.new(1)
+    result
+        .unwrap(channel.send(
+        r.holds,
+        std.sim.fs.Hold(scope: AnyWrite, stage, release: take release),
+    ))
+    take held
+}
+
+// Advances the clock to each due timer until nothing sleeps.
+fn settle(mut r: Rig) waits {
+    for _step in 0 .. 32 {
+        let Some(at) = clock.idle(mut r.hand) else {
+            return
+        }
+        clock.advance_to(mut r.hand, at)
+    }
+    fail("the schedule did not finish")
+}
+
+// Power loss: the mount ends with every waiting request still owed.
+fn unmount(take r: Rig) -> std.sim.fs.Fs waits {
+    let Rig(d, gates: take gates, server: take server, ..) = take r
+    result.unwrap(channel.send(gates, Unmount))
+    let _ = host.stat(d, "__wake_unmount__")
+    result.unwrap(task.join(take server))
+}
+
+type Writer: send {
+    d: Dir,
+    mode: OpenMode,
+    at: u64,
+    data: Bytes,
+    done: Option[Sender[u64]],
+    tag: u64
+}
+
+fn writer(take w: Writer) -> Result[(), WriteError] waits {
+    let Writer(d, mode, at, data: take data, done: take done, tag) = take w
+    let mut f = result.unwrap(host.open(d, "f", mode))
+    let r = host.write_at(mut f, at, data)
+    if let Some(tx) = view done {
+        let _ = channel.send(tx, tag)
+    }
+    let _ = host.close(take f)
+    r
+}
+
+fn write(
+    tasks: Tasks,
+    d: Dir,
+    mode: OpenMode,
+    at: u64,
+    take data: Bytes,
+) -> Task[Result[(), WriteError]] {
+    task.spawn(tasks, bytes 65536, Writer(d, mode, at, data: take data, done: None, tag: 0), writer)
+}
+
+fn expect(ok: bool, take what: String) {
+    if !ok {
+        fail(take what)
+    }
+}
+
+fn closed(r: Result[Result[(), WriteError], JoinError]) -> bool {
+    match r {
+        Ok(Error(WriteError(written: 0u64, error: Closed))) => true,
+        _ => false,
+    }
+}
+
+fn done(r: Result[Result[(), WriteError], JoinError]) -> bool {
+    match r {
+        Ok(Ok(())) => true,
+        _ => false,
+    }
+}
+
+fn busy(r: Result[Result[(), WriteError], JoinError]) -> bool {
+    match r {
+        Ok(Error(WriteError(written: 0u64, error: Other(11)))) => true,
+        _ => false,
+    }
+}
+
+fn prepared(tasks: Tasks, limit: u64, words: List[u64], l: std.sim.world.Latency) -> Rig waits {
+    let r = rig(tasks, limit, words, l)
+    drop(result.unwrap(host.open(r.d, "f", Durable)))
+    result.unwrap(host.sync_dir(r.d))
+    take r
+}
+
+// Two writes in flight finish in order of their drawn service times when
+// their ranges are disjoint, and in issue order when they overlap. The
+// first write draws the largest word, the second a middle one. Each entry
+// is the set of writes (bit 1 first, bit 2 second) answered by one step of
+// the clock.
+fn finish_order(tasks: Tasks, second_at: u64) -> List[u64] waits {
+    let l = std.sim.world.Latency(min: 0, mean: 1000)
+    let mut r = prepared(tasks, 4, [ALL, HALF], l)
+    let (tx, rx): (Sender[u64], Receiver[u64]) = channel.new(2)
+    let first = task.spawn(
+        tasks,
+        bytes 65536,
+        Writer(
+            d: r.d,
+            mode: ReadWrite,
+            at: 0,
+            data: filled(1024, 0xaa),
+            done: Some(channel.sender(tx)),
+            tag: 1,
+        ),
+        writer,
+    )
+    let _ = clock.idle(mut r.hand)
+    let second = task.spawn(
+        tasks,
+        bytes 65536,
+        Writer(
+            d: r.d,
+            mode: ReadWrite,
+            at: second_at,
+            data: filled(512, 0xbb),
+            done: Some(channel.sender(tx)),
+            tag: 2,
+        ),
+        writer,
+    )
+    let mut steps: List[u64] = list.new()
+    for _step in 0 .. 8 {
+        let Some(at) = clock.idle(mut r.hand) else {
+            break
+        }
+        clock.advance_to(mut r.hand, at)
+        let _ = clock.idle(mut r.hand)
+        let mut answered = 0u64
+        while let Ok(tag) = channel.try_receive(rx) {
+            answered = answered | tag
+        }
+        if answered != 0 {
+            list.push(mut steps, answered)
+        }
+    }
+    expect(done(task.join(take first)), "first write")
+    expect(done(task.join(take second)), "second write")
+    let _ = unmount(take r)
+    take steps
+}
+
+@test
+fn disjoint_writes_finish_by_due_time_overlapping_by_issue(tasks: Tasks) -> Result[(), ()] waits {
+    expect(finish_order(tasks, 4096) == [2u64, 1u64], "disjoint")
+    expect(finish_order(tasks, 512) == [3u64], "overlapping")
+    Ok(())
+}
+
+// A write freed after its caller withdrew changes nothing when it was held
+// before issue. Held before its reply it is already visible, and a
+// withdrawn reply leaves it pending, so a power cut may tear it away; a
+// delivered reply makes it durable.
+@test
+fn cancel_before_issue_is_void_after_issue_pending(tasks: Tasks, c: Clock) -> Result[(), ()] waits {
+    let still = std.sim.world.Latency(min: 0, mean: 0)
+    let mut early = prepared(tasks, 4, list.new(), still)
+    let held = hold(early, BeforeIssue)
+    let mut w = write(tasks, early.d, Durable, 0, filled(512, 0xaa))
+    let release = result.unwrap(channel.receive(held))
+    task.cancel(mut w)
+    let _ = task.join(take w)
+    let _ = channel.send(release, ())
+    let _ = clock.idle(mut early.hand)
+    expect(list.len(read_all(early.d, "f")) == 0, "void write visible")
+    expect(
+        list.len(crashed(tasks, c, unmount(take early), [ALL, HALF])) == 0,
+        "void write survived",
+    )
+
+    let mut late = prepared(tasks, 4, list.new(), still)
+    let held = hold(late, BeforeReply)
+    let mut w = write(tasks, late.d, Durable, 0, filled(512, 0xaa))
+    let release = result.unwrap(channel.receive(held))
+    expect(read_all(late.d, "f") == filled(512, 0xaa), "issued write not visible")
+    task.cancel(mut w)
+    let _ = task.join(take w)
+    let _ = channel.send(release, ())
+    let _ = clock.idle(mut late.hand)
+    expect(
+        list.len(crashed(tasks, c, unmount(take late), [ALL, 0u64])) == 0,
+        "withdrawn write made durable",
+    )
+
+    let delivered = prepared(tasks, 4, list.new(), still)
+    let held = hold(delivered, BeforeReply)
+    let w = write(tasks, delivered.d, Durable, 0, filled(512, 0xaa))
+    let release = result.unwrap(channel.receive(held))
+    result.unwrap(channel.send(release, ()))
+    expect(done(task.join(take w)), "delivered write")
+    expect(
+        crashed(tasks, c, unmount(take delivered), [ALL, 0u64]) == filled(512, 0xaa),
+        "delivered write lost",
+    )
+    Ok(())
+}
+
+// A sync covers a write already issued, whatever becomes of its reply; a
+// sync_dir covers names only. Power loss answers the held reply `Closed`.
+@test
+fn sync_covers_an_issued_write_sync_dir_does_not(tasks: Tasks, c: Clock) -> Result[(), ()] waits {
+    let still = std.sim.world.Latency(min: 0, mean: 0)
+    let names = prepared(tasks, 4, list.new(), still)
+    let held = hold(names, BeforeReply)
+    let w = write(tasks, names.d, Durable, 0, filled(512, 0xaa))
+    let _release = result.unwrap(channel.receive(held))
+    result.unwrap(host.sync_dir(names.d))
+    let image = unmount(take names)
+    expect(closed(task.join(take w)), "names reply")
+    expect(list.len(crashed(tasks, c, take image, [ALL, 0u64])) == 0, "sync_dir made bytes durable")
+
+    let file = prepared(tasks, 4, list.new(), still)
+    let held = hold(file, BeforeReply)
+    let w = write(tasks, file.d, Durable, 0, filled(512, 0xaa))
+    let _release = result.unwrap(channel.receive(held))
+    let mut f = result.unwrap(host.open(file.d, "f", ReadWrite))
+    result.unwrap(host.sync(mut f))
+    drop(take f)
+    let image = unmount(take file)
+    expect(closed(task.join(take w)), "file reply")
+    expect(
+        crashed(tasks, c, take image, [ALL, 0u64]) == filled(512, 0xaa),
+        "sync lost an issued write",
+    )
+    Ok(())
+}
+
+// A power cut keeps any subset of the 512-byte sectors of an unanswered
+// 4 KiB Direct write, and nothing else: each sector holds its new bytes
+// exactly when its draw's top bit is set, and a dropped tail is cut off.
+@test
+fn direct_write_keeps_any_sector_subset(tasks: Tasks, c: Clock) -> Result[(), ()] waits {
+    let still = std.sim.world.Latency(min: 0, mean: 0)
+    let patterns: List[
+        List[u64],
+    ] = [
+        [HALF, 0u64, HALF, HALF, 0u64, 0u64, HALF, 0u64],
+        [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, ALL],
+        [
+            0x7fffffffffffffffu64,
+            ALL,
+            0x3c00000000000000u64,
+            0xc3u64,
+            ALL,
+            0u64,
+            0x9000000000000000u64,
+            HALF,
+        ],
+        [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64],
+    ]
+    for bits in patterns {
+        let r = rig(tasks, 4, list.new(), still)
+        match host.open(r.d, "f", Direct) {
+            Ok(take f) => drop(take f),
+            Error(_) => fail("direct open"),
+        }
+        expect(result.is_ok(host.sync_dir(r.d)), "direct sync_dir")
+        let held = hold(r, BeforeReply)
+        let w = write(tasks, r.d, Direct, 0, aligned(4096, 0xaa))
+        let Ok(_release) = channel.receive(held) else {
+            fail("direct hold")
+        }
+        let image = unmount(take r)
+        expect(closed(task.join(take w)), "direct reply")
+        let mut words: List[u64] = [ALL, ALL]
+        list.append(mut words, bits)
+        let mut want: Bytes = list.new()
+        let mut last = 0u64
+        for i in 0u64 .. 8u64 {
+            if bits[i] >> 63 == 1 {
+                last = i + 1
+            }
+        }
+        for i in 0 .. last {
+            list.append(
+                mut want,
+                filled(
+                    512,
+                    if bits[i] >> 63 == 1 {
+                        0xaa
+                    } else {
+                        0
+                    },
+                ),
+            )
+        }
+        expect(crashed(tasks, c, take image, take words) == want, "direct sectors")
+    }
+    Ok(())
+}
+
+// At most `limit` requests wait: one more that would wait is refused with
+// EAGAIN and counted, and a limit of zero refuses the first.
+@test
+fn queue_limit_refuses_one_more_than_it_holds(tasks: Tasks) -> Result[(), ()] waits {
+    let still = std.sim.world.Latency(min: 0, mean: 0)
+    let r = prepared(tasks, 2, list.new(), still)
+    let one = hold(r, BeforeIssue)
+    let a = write(tasks, r.d, Durable, 0, filled(512, 1))
+    let free_a = result.unwrap(channel.receive(one))
+    let two = hold(r, BeforeIssue)
+    let b = write(tasks, r.d, Durable, 4096, filled(512, 2))
+    let free_b = result.unwrap(channel.receive(two))
+    let _three = hold(r, BeforeIssue)
+    let refused = task.join(write(tasks, r.d, Durable, 8192, filled(512, 3)))
+    assert(busy(refused))
+    result.unwrap(channel.send(free_a, ()))
+    result.unwrap(channel.send(free_b, ()))
+    assert(done(task.join(take a)))
+    assert(done(task.join(take b)))
+    assert(std.sim.fs.queue_exhausted(unmount(take r)) == 1)
+
+    let none = prepared(tasks, 0, list.new(), still)
+    let _held = hold(none, BeforeIssue)
+    let refused = task.join(write(tasks, none.d, Durable, 0, filled(512, 1)))
+    assert(busy(refused))
+    assert(std.sim.fs.queue_exhausted(unmount(take none)) == 1)
+    Ok(())
+}

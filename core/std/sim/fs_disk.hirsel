@@ -39,14 +39,25 @@ pub opaque type Image: send {
     disk_size: u64
 }
 
+/// The bytes one write changed: intended `[at, at + len)`, presented at
+/// `landed` unless the write was lost.
+pub type Wrote: send {
+    at: u64,
+    len: u64,
+    landed: u64,
+    lost: bool
+}
+
 /// One version of a simulated inode. File data and directory entries have
-/// separate durability histories. `sequence` is the operation that made it.
+/// separate durability histories. `sequence` is the operation that made it
+/// and `wrote` the bytes it changed if it was a write.
 pub type Version: send {
     sequence: u64,
     modified: i64,
     image: Image,
     recoverable: Option[Image],
     truncated: bool,
+    wrote: Option[Wrote],
     names: Map[Bytes, u64]
 }
 
@@ -57,6 +68,7 @@ pub fn empty() -> Version noalloc {
         image: Image(root: None, height: 0, size: 0, disk_size: 0),
         recoverable: None,
         truncated: false,
+        wrote: None,
         names: map.new(),
     )
 }
@@ -72,6 +84,7 @@ pub fn revised(v: Version, seq: u64, modified: i64) -> Version {
             None => None,
         },
         truncated: false,
+        wrote: None,
         names: clone(v.names),
     )
 }
@@ -362,6 +375,11 @@ pub fn write(
         _ => (at, None),
     }
     let effect = WriteEffect(fault: fault, landed: landed, corruption: corruption)
+    let lost = match fault {
+        Some(LostWrite) => true,
+        _ => false,
+    }
+    v.wrote = Some(Wrote(at, len: n, landed, lost))
     if let Some(WritebackError) = fault {
         if let None = v.recoverable {
             v.recoverable = Some(share_image(v.image))
@@ -417,21 +435,31 @@ pub fn discard_cache(mut v: Version) {
     }
 }
 
-/// Applies a completed write to every possible earlier crash image.
-/// Returns true when the entire inode is now persisted.
+/// Applies the completed write that made version `k` to every possible
+/// earlier crash image. Later versions already hold it. Returns true when
+/// every version through `k` is now persisted.
 pub fn commit_range(
     mut history: List[Version],
+    k: u64,
     at: u64,
     input: Bytes,
     effect: WriteEffect,
 ) -> bool {
     let latest = list.len(history) - 1
-    let mut first = latest - 1
+    let mut first = k - 1
     while first > 0 && !history[first].truncated {
         first -= 1
     }
-    if first == latest - 1 && !option.is_some(history[latest].recoverable) {
-        retain(mut history, latest)
+    if first == k - 1 && !option.is_some(history[k].recoverable) {
+        if k == latest {
+            retain(mut history, latest)
+            return true
+        }
+        let mut later: List[Version] = list.with_capacity(latest + 1 - k)
+        for i in k .. latest + 1 {
+            list.push(mut later, list.set(mut history, i, empty()))
+        }
+        history = take later
         return true
     }
     // A write after truncation must persist the new extent. The older
@@ -440,16 +468,16 @@ pub fn commit_range(
         history[i] = empty()
     }
     history[first].truncated = false
-    let modified = history[latest].modified
-    for i in 0 .. latest {
+    let modified = history[k].modified
+    for i in 0 .. k {
         patch_write(mut history[i].image, at, input, effect)
         if let Some(mut image) = history[i].recoverable {
             patch_write(mut image, at, input, effect)
         }
         history[i].modified = modified
     }
-    // The projected previous tip already contains the completed write.
-    list.truncate(mut history, latest)
+    // The projected previous version already contains the completed write.
+    let _ = list.remove(mut history, k)
     false
 }
 
@@ -505,13 +533,46 @@ fn cut(old: Version, new: Version, at: u64, len: u64, mut plan: sim.world.Plan) 
     sim.world.Tear(candidates: take candidates, kept: take kept)
 }
 
-/// A power cut reaches pending write `p` of the inode with this `history`,
-/// whose cut would keep version `at`. Returns None if the write is already
-/// durable. Otherwise the cut keeps a version from before the write (`at`
-/// moves back to it if needed) plus some of the write's sectors, in both the
-/// intended and the presented bytes.
+// Copies `[at, at + len)` of `source`'s bytes in `plane` into `image`, up to
+// the source's end in that plane.
+fn copy_bytes(mut image: Image, source: Version, at: u64, len: u64, plane: Plane) {
+    let disk = plane == Presented
+    let n = order.min(len, int.saturating_sub(size(source, disk), at))
+    if n != 0 {
+        if plane == Both && damaged(source) {
+            patch(mut image, at, read(source, at, n, false), Intended)
+            patch(mut image, at, read(source, at, n, true), Presented)
+        } else {
+            patch(mut image, at, read(source, at, n, disk), plane)
+        }
+    }
+}
+
+// Applies the bytes version `k` changed to `image`.
+fn replay(mut image: Image, history: List[Version], k: u64) {
+    let v = history[k]
+    if v.truncated {
+        image = share_image(v.image)
+    } else if let Some(w) = v.wrote {
+        if w.landed == w.at && !w.lost {
+            copy_bytes(mut image, v, w.at, w.len, Both)
+        } else {
+            copy_bytes(mut image, v, w.at, w.len, Intended)
+            if !w.lost {
+                copy_bytes(mut image, v, w.landed, w.len, Presented)
+            }
+        }
+    }
+}
+
+/// A power cut keeps version `at` of the inode with this `history` and
+/// reaches its `pending` writes, in issue order. Returns each write that was
+/// not yet durable with what the cut kept of it. Each such write keeps a
+/// drawn subset of its sectors in both the intended and the presented bytes;
+/// every other change the cut keeps, before or after it, stays whole, and a
+/// later change to the same bytes still wins.
 ///
-/// The candidates are the write's sectors that differ from the bytes before
+/// A write's candidates are its sectors that differ from the bytes before
 /// it or lie past their end. With no candidate the plan is not drawn from.
 /// Otherwise one `pick(3)` chooses no candidate, every candidate or a
 /// subset, and a subset takes one `pick(2)` per candidate in ascending
@@ -519,35 +580,64 @@ fn cut(old: Version, new: Version, at: u64, len: u64, mut plan: sim.world.Plan) 
 /// a hole before it reads as zeros.
 pub fn tear(
     mut history: List[Version],
-    p: Pending,
-    mut at: u64,
+    pending: List[Pending],
+    at: u64,
     mut plan: sim.world.Plan,
-) -> Option[sim.world.Tear] {
-    let mut j = list.len(history) - 1
-    while j > 0 && history[j].sequence != p.sequence {
-        j -= 1
-    }
-    if j == 0 {
-        return None
-    }
-    at = order.min(at, j - 1)
-    let t = cut(history[j - 1], history[j], p.at, p.len, mut plan)
-    let mut base = list.set(mut history, at, empty())
-    {
-        let source = history[j]
-        let split = damaged(source)
-        for (start, n) in t.kept {
-            let data = read(source, start, n, false)
-            if split {
-                patch(mut base.image, start, data, Intended)
-                patch(mut base.image, start, read(source, start, n, true), Presented)
-            } else {
-                patch(mut base.image, start, data, Both)
-            }
+) -> List[(Pending, sim.world.Tear)] {
+    let mut torn: List[(Pending, sim.world.Tear)] = list.new()
+    let mut versions: List[u64] = list.new()
+    let mut first = at + 1
+    for p in pending {
+        let mut j = list.len(history) - 1
+        while j > 0 && history[j].sequence != p.sequence {
+            j -= 1
+        }
+        if j != 0 {
+            let t = cut(history[j - 1], history[j], p.at, p.len, mut plan)
+            first = order.min(first, j)
+            list.push(mut torn, (clone(p), take t))
+            list.push(mut versions, j)
         }
     }
-    history[at] = take base
-    Some(take t)
+    if list.len(torn) == 0 {
+        return take torn
+    }
+    // Replays the versions the cut keeps from just before the first torn
+    // write, so a later change survives a write torn under it.
+    let mut image = share_image(history[first - 1].image)
+    for k in first .. at + 1 {
+        let mut tearing = false
+        for i in 0 .. list.len(torn) {
+            if versions[i] == k {
+                tearing = true
+                keep(mut image, history[k], torn[i].1)
+            }
+        }
+        if !tearing {
+            replay(mut image, history, k)
+        }
+    }
+    for i in 0 .. list.len(torn) {
+        if versions[i] > at {
+            keep(mut image, history[versions[i]], torn[i].1)
+        }
+    }
+    history[at].image = take image
+    take torn
+}
+
+// Applies the sectors tear `t` kept of the write that made `source`.
+fn keep(mut image: Image, source: Version, t: sim.world.Tear) {
+    let split = damaged(source)
+    for (start, n) in t.kept {
+        let data = read(source, start, n, false)
+        if split {
+            patch(mut image, start, data, Intended)
+            patch(mut image, start, read(source, start, n, true), Presented)
+        } else {
+            patch(mut image, start, data, Both)
+        }
+    }
 }
 
 /// One pending change to a directory's names: operation `sequence` moved

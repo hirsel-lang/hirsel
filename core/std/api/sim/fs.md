@@ -126,19 +126,40 @@ returns its image before applying that operation. Old handles see a sealed
 port. Other nodes and their clocks keep running. Apply `crash` to the returned
 image before mounting it again to simulate power loss.
 
-`serve_with_write_gate` pauses the next `Direct` or nonzero-offset `Durable`
-write when `gates` holds a permit; dropping the release sender or cancelling
-the caller before release refuses the write with `Closed` instead of applying
-it or panicking.
+`serve_scheduled(mut fs, mut plan, c, take port, take schedule, take tap,
+take gates, take ops)` serves like `serve_tapped_gated` through one bounded
+scheduler. `Schedule(tasks, wake, holds, limit)` names the tasks that run its
+timers and hold waiters, the root `Dir` paired with `port` (`wake`), an
+optional channel of `Hold`s, and the most requests that may wait at once.
+Each read, write and sync draws a service time from the plan's
+`sim.world.Latencies` (`set_latencies`; reads, writes, and `sync`/`sync_dir`
+each have a `Latency(min, mean)`); a request with no hold and no delay is
+served at once, as by `serve`. Waiting requests finish in order of due time
+and then arrival, so independent requests complete out of order. A write
+waits behind an earlier issued write whose byte range it overlaps on the same
+file. A `close` of a handle waits for that handle's requests. All other
+operations keep being served.
 
-`serve_with_parked_writes(mut fs, mut plan, c, tasks, wake, take port, take
-write_gates, take tap, take gates, take ops)` parks each `Write` or `WriteAt`
-when `write_gates` holds a permit while continuing to serve all other
-operations concurrently (`wake` is the root `Dir` paired with `port`). Sending
-`()` on the release sender applies, counts, and records the write only if the
-caller is still live, its file handle is open, and the mount has not stopped;
-dropping the release sender or cancelling the caller before release refuses
-the write with `Closed` without applying, counting, or recording it.
+A write that waits is issued first: its bytes are readable, and a `sync` of
+the file covers it, while its reply is owed. Its success is delivered when it
+falls due, which makes it durable as an immediate delivered write would; a
+`sync_dir` does not cover it. A withdrawn or refused reply leaves it pending
+for `crash` to tear.
+
+A `Hold(scope, stage, release)` on `holds` is taken by the next write it
+matches: `AnyWrite`, or `Appends` (a positioned write on a `Direct` handle or
+at a nonzero offset on a `Durable` one). The server sends a release sender on
+`release` and the write waits until `()` arrives. `BeforeIssue` holds the
+request unapplied: a release applies it if its caller is still live, and a
+dropped release or a cancelled caller answers it `Closed` with no effect.
+`BeforeReply` issues the write first and holds only its reply: a dropped
+release answers `Closed` and leaves the write pending.
+
+A request that would wait when `limit` already wait is refused with
+`Other(11)` (`EAGAIN`), never queued past the limit; `queue_exhausted(fs)`
+counts those refusals. When the mount stops, every waiting request is
+answered `Closed`; an issued durable write stays pending, so a `crash` of
+the returned image may tear it.
 
 ## Cross-Unit simulated world (`hirsel test --all --sim`)
 
@@ -148,8 +169,8 @@ record each mutation as a crossing point:
 
 - `crash_dir(d)` applies a seeded crash cut to the mount backing `d`.
 - `power_cut_dir(d)` rolls back all unsynced file and directory changes strictly
-  to their last `host.sync` / `host.sync_dir` barriers while applying 4096-byte
-  torn-sector cuts to pending durable writes.
+  to their last `host.sync` / `host.sync_dir` barriers and tears pending durable
+  writes; `torn_writes_dir` names the extents each tear kept.
 - `rot_dir(d)` flips one seeded bit of a durable file byte and returns whether
   any durable named file byte existed.
 - `torn_writes_dir(d, mut out)` appends `Torn` receipts from the last crash or

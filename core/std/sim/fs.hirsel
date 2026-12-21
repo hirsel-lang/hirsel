@@ -8,6 +8,7 @@ pub opaque type Fs: send {
     mounts: u64,
     crashes: u64,
     dropped: u64,
+    exhausted: u64,
     // Durable writes that are readable and not durable, and what the last
     // crash kept of each.
     pending: List[sim.fs_disk.Pending],
@@ -75,8 +76,24 @@ type Session {
     io_trace: Option[List[IoEvent]],
     // Per inode, the version whose damaged read was last reported.
     reported: Map[u64, u64],
-    // When true, a withdrawn write reply skips pend()/undelivered().
-    refuse_cancelled: bool
+    // When set, a write is applied and left in `issued` with its reply owed.
+    issue_only: bool,
+    issued: Option[Issued]
+}
+
+// A write the image already shows whose reply, and so its persistence on a
+// Durable or Direct handle, waits for the scheduler.
+type Issued {
+    call: Call[DirOp],
+    file: u64,
+    node: u64,
+    sequence: u64,
+    at: u64,
+    len: u64,
+    data: Bytes,
+    applied: sim.fs_disk.WriteEffect,
+    durable: bool,
+    damaging: bool
 }
 
 fn inode(directory: bool) -> Inode {
@@ -103,6 +120,7 @@ pub fn new() -> Fs {
         mounts: 0,
         crashes: 0,
         dropped: 0,
+        exhausted: 0,
         pending: list.new(),
         torn: list.new(),
         renamed: list.new(),
@@ -325,30 +343,33 @@ pub fn crash(mut fs: Fs, mut plan: sim.world.Plan) {
             for j in 1u64 .. list.len(fs.nodes[i].history) {
                 sim.fs_disk.discard_cache(mut fs.nodes[i].history[j])
             }
+            let mut mine: List[sim.fs_disk.Pending] = list.new()
             for p in pending {
                 if p.node == i {
-                    if let Some(
-                        take t,
-                    ) = sim.fs_disk.tear(mut fs.nodes[i].history, p, mut at, mut plan) {
-                        list.push(
-                            mut torn,
-                            sim.world.Receipt(
-                                mount: p.mount,
-                                site: p.site,
-                                op: string.from("write"),
-                                node: i,
-                                path: string.new(),
-                                at: p.at,
-                                len: p.len,
-                                landed: p.at,
-                                fault: None,
-                                outcome: Torn(take t),
-                                sequence: p.sequence,
-                                crashes: fs.crashes,
-                            ),
-                        )
-                    }
+                    list.push(mut mine, clone(p))
                 }
+            }
+            let mut tears = sim.fs_disk.tear(mut fs.nodes[i].history, mine, at, mut plan)
+            list.reverse(mut tears)
+            while let Some(take pt) = list.pop(mut tears) {
+                let (p, take t) = take pt
+                list.push(
+                    mut torn,
+                    sim.world.Receipt(
+                        mount: p.mount,
+                        site: p.site,
+                        op: string.from("write"),
+                        node: i,
+                        path: string.new(),
+                        at: p.at,
+                        len: p.len,
+                        landed: p.at,
+                        fault: None,
+                        outcome: Torn(take t),
+                        sequence: p.sequence,
+                        crashes: fs.crashes,
+                    ),
+                )
             }
             sim.fs_disk.retain(mut fs.nodes[i].history, at)
         }
@@ -940,13 +961,46 @@ fn write(
         }
     }
     list.reserve(mut fs.nodes[f.node].history, 1)
+    if session.issue_only {
+        if let Some(WritebackError) = effect {
+            fs.nodes[f.node].writeback_error += 1
+        }
+        let sequence = v.sequence
+        if f.durable {
+            pend(mut fs, session, f.node, take v, at, n)
+        } else {
+            fs.sequence = sequence
+            edit(mut fs, f.node, take v)
+        }
+        if offset == None {
+            let _ = map.update(
+                mut session.files,
+                id,
+                scoped fn(mut file: OpenFile) {
+                    file.cursor = at + n
+                },
+            )
+        }
+        session
+            .issued = Some(Issued(
+            call: take c,
+            file: id,
+            node: f.node,
+            sequence,
+            at,
+            len: n,
+            data: take data,
+            applied,
+            durable: f.durable,
+            damaging,
+        ))
+        return
+    }
     if !answer(mut s, take c, Done) {
-        if !session.refuse_cancelled {
-            if damaging {
-                undelivered(mut fs, mut session, f.node, "write")
-            } else if f.durable {
-                pend(mut fs, session, f.node, take v, at, n)
-            }
+        if damaging {
+            undelivered(mut fs, mut session, f.node, "write")
+        } else if f.durable {
+            pend(mut fs, session, f.node, take v, at, n)
         }
     } else {
         fs.sequence = v.sequence
@@ -955,7 +1009,14 @@ fn write(
             fs.nodes[f.node].writeback_error += 1
         }
         let whole = f.durable
-            && sim.fs_disk.commit_range(mut fs.nodes[f.node].history, at, data, applied)
+            && sim.fs_disk.commit_range(
+                mut fs.nodes[f.node].history,
+                list.len(fs.nodes[f.node].history) - 1,
+                at,
+                data,
+                applied,
+            )
+            && list.len(fs.nodes[f.node].history) == 1
         if f.durable {
             list.retain(
                 mut fs.pending,
@@ -978,6 +1039,61 @@ fn write(
                     file.cursor = at + n
                 },
             )
+        }
+    }
+}
+
+// Replies to an issued write. A delivered reply persists it on a Durable or
+// Direct handle as a delivered immediate write would; a withdrawn or
+// refused one leaves it visible and, if durable, pending until a barrier.
+fn finish(mut fs: Fs, mut session: Session, mut s: Served[DirOp], take w: Issued, refused: bool) {
+    let Issued(
+        call: take call,
+        node,
+        sequence,
+        at,
+        len,
+        data: take data,
+        applied,
+        durable,
+        damaging,
+        ..,
+    ) = take w
+    let delivered = if refused {
+        let _ = answer(mut s, take call, written_error(Closed))
+        false
+    } else {
+        answer(mut s, take call, Done)
+    }
+    if !delivered {
+        if damaging {
+            undelivered(mut fs, mut session, node, "write")
+        }
+        return
+    }
+    let mut whole = false
+    if durable {
+        let mut k = list.len(fs.nodes[node].history) - 1
+        while k > 0 && fs.nodes[node].history[k].sequence != sequence {
+            k -= 1
+        }
+        if k != 0 {
+            let prefix = sim.fs_disk.commit_range(mut fs.nodes[node].history, k, at, data, applied)
+            whole = prefix && list.len(fs.nodes[node].history) == 1
+            list.retain(
+                mut fs.pending,
+                scoped fn(p: sim.fs_disk.Pending) -> bool {
+                    p.node != node
+                        || p.sequence > sequence
+                        || (!prefix && (p.at < at || p.at + p.len > at + len))
+                },
+            )
+        }
+    }
+    if let Some(mut trace) = session.io_trace {
+        list.push(mut trace, FileChanged(node))
+        if whole {
+            list.push(mut trace, FileSynced(node))
         }
     }
 }
@@ -1799,10 +1915,9 @@ fn serve_with(
     take port: Served[DirOp],
     take tap: Option[Sender[sim.world.Receipt]],
     take io_trace: Option[List[IoEvent]],
-    take write_gates: Option[Receiver[Sender[Sender[()]]]],
     take op_gates: Option[Receiver[ServeGate]],
     take ops: Option[Latest[GateCounts]],
-    take parker: Option[Parker],
+    take scheduler: Option[Scheduler],
 ) -> Option[List[IoEvent]] waits {
     fs.mounts += 1
     fs.stop = None
@@ -1817,7 +1932,8 @@ fn serve_with(
         tap: take tap,
         io_trace: take io_trace,
         reported: map.new(),
-        refuse_cancelled: false,
+        issue_only: false,
+        issued: None,
     )
     let mut st = ServeState(
         stop_at: None,
@@ -1829,13 +1945,13 @@ fn serve_with(
         ops: take ops,
         stopped: false,
     )
-    let mut parked = take parker
+    let mut sched = take scheduler
     while let Some(take call) = provide.next(mut s) {
         let op = provide.dir_op(call)
-        if let Some(mut p) = parked {
-            if p.next_id > 0u64 && is_park_wake(call, op) {
+        if let Some(mut q) = sched {
+            if q.next > 0u64 && is_wake(call, op) {
                 refuse(mut s, take call, NotFound)
-                drain_parked(mut fs, mut session, mut plan, c, mut s, mut st, mut p)
+                advance(mut fs, mut session, mut plan, c, mut s, mut st, mut q)
                 continue
             }
         }
@@ -1876,8 +1992,8 @@ fn serve_with(
         if unmount {
             break
         }
-        if let Some(mut p) = parked {
-            drain_parked(mut fs, mut session, mut plan, c, mut s, mut st, mut p)
+        if let Some(mut q) = sched {
+            advance(mut fs, mut session, mut plan, c, mut s, mut st, mut q)
         }
         let is_release = match op {
             Released(..) => true,
@@ -1889,52 +2005,15 @@ fn serve_with(
             }
             continue
         }
-        let mut refuse_cancelled = false
-        if let Some(mut p) = parked {
-            if let Some(armed) = view write_gates {
-                if let Some(_) = write_file_id(op) {
-                    if let Ok(take observer) = channel.try_receive(armed) {
-                        park_write(mut p, mut s, take observer, op, take call)
-                        continue
-                    }
-                }
-            }
-        } else if let Some(armed) = view write_gates {
-            if let WriteAt(file: id, at: at, ..) = op {
-                let file = file_handle(session, id)
-                if file.direct || (file.durable && at != 0) {
-                    if let Ok(take observer) = channel.try_receive(armed) {
-                        let (resume, wait): (Sender[()], Receiver[()]) = channel.new(1u64)
-                        // try_send-drop-ok: observer is a one-shot release receiver
-                        if let Ok(()) = channel.try_send(observer, take resume) {
-                            let apply = match channel.receive(wait) {
-                                Ok(()) => write_call_live(call, op),
-                                Error(_) => false,
-                            }
-                            if !apply {
-                                let _ = answer(mut s, take call, written_error(Closed))
-                                continue
-                            }
-                            refuse_cancelled = true
-                        }
-                    }
-                }
-            }
+        if let Some(mut q) = sched {
+            admit(mut fs, mut session, mut plan, c, mut s, mut st, mut q, op, take call)
+            advance(mut fs, mut session, mut plan, c, mut s, mut st, mut q)
+        } else {
+            dispatch_call(mut fs, mut session, mut plan, c, mut s, mut st, op, take call)
         }
-        dispatch_call(
-            mut fs,
-            mut session,
-            mut plan,
-            c,
-            mut s,
-            mut st,
-            op,
-            take call,
-            refuse_cancelled,
-        )
     }
-    if let Some(mut p) = parked {
-        finish_parker(mut s, mut p)
+    if let Some(mut q) = sched {
+        unschedule(mut fs, mut session, mut plan, c, mut s, mut st, mut q)
     }
     if let Some(take prev) = replace(mut st.stop_fired, None) {
         // try_send-drop-ok: armer's one-shot result; failure means it gave up

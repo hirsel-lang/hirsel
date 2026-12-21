@@ -179,8 +179,8 @@ pub fn crash_dir(d: Dir) -> Result[(), IoError] waits {
     Ok(())
 }
 
-/// Triggers a hard durable-only power cut (with 4096-byte torn-sector cuts for
-/// pending durable writes) on the world-level simulated mount backing `d`
+/// Triggers a hard durable-only power cut, tearing pending durable writes, on
+/// the world-level simulated mount backing `d`
 /// under `hirsel test --sim`, recording a crossing point.
 pub fn power_cut_dir(d: Dir) -> Result[(), IoError] waits {
     let _ = world_fs_read_all(d, string.from("//sim-world-fs/power_cut"), ReadWrite)?
@@ -409,31 +409,6 @@ fn gate_stop(fs: Fs, session: Session, c: Call[DirOp], op: DirOp, index: u64) ->
     GateStop(index, op: clone(kind), path: path_text(take raw))
 }
 
-const PARK_WAKE_PATH: String = "__hirsel_sim_fs_park_wake__"
-
-type ParkWait: send {
-    id: u64,
-    wait: Receiver[()],
-    done: Sender[(u64, bool)],
-    wake: Dir
-}
-
-type ParkedWrite {
-    op: DirOp,
-    call: Call[DirOp],
-    waiter: Task[()]
-}
-
-type Parker {
-    tasks: Tasks,
-    wake: Dir,
-    done_tx: Sender[(u64, bool)],
-    done_rx: Receiver[(u64, bool)],
-    next_id: u64,
-    held: Map[u64, ParkedWrite],
-    waiters: List[Task[()]]
-}
-
 type ServeState {
     stop_at: Option[(u64, GateScope)],
     stop_fired: Option[Sender[bool]],
@@ -445,107 +420,6 @@ type ServeState {
     stopped: bool
 }
 
-fn park_waiter(take w: ParkWait) waits {
-    let ParkWait(id, wait: take wait, done: take done, wake) = take w
-    let apply = match channel.receive(wait) {
-        Ok(()) => true,
-        Error(_) => false
-    }
-    match channel.try_send(done, (id, apply)) {
-        Ok(()) => {
-            let _ = host.stat(wake, PARK_WAKE_PATH)
-        },
-        Error(Full(item)) => {
-            let _ = host.stat(wake, PARK_WAKE_PATH)
-            let _ = channel.send(done, item)
-            let _ = host.stat(wake, PARK_WAKE_PATH)
-        },
-        Error(Closed(_)) => ()
-    }
-}
-
-fn write_file_id(op: DirOp) -> Option[u64] noalloc {
-    match op {
-        Write(file: id, ..) | WriteAt(file: id, ..) => Some(id),
-        _ => None
-    }
-}
-
-fn write_call_live(c: Call[DirOp], op: DirOp) -> bool {
-    let (field, len) = match op {
-        Write(len: len, ..) => (1u64, len),
-        WriteAt(len: len, ..) => (2u64, len),
-        _ => return true
-    }
-    if len == 0u64 {
-        return true
-    }
-    let mut probe: Bytes = list.with_capacity(1u64)
-    let _ = provide.payload_prefix(c, field, 1u64, mut probe)
-    list.len(probe) == 1u64
-}
-
-fn is_park_wake(c: Call[DirOp], op: DirOp) -> bool {
-    match op {
-        Stat(dir: 0u64, path: 27u64) => {
-            let mut buf: Bytes = list.with_capacity(27u64)
-            let _ = provide.payload_prefix(c, 1u64, 27u64, mut buf)
-            buf == b"__hirsel_sim_fs_park_wake__"
-        },
-        _ => false
-    }
-}
-
-fn answer_closed(mut s: Served[DirOp], op: DirOp, take call: Call[DirOp]) {
-    let r: DirReply = match op {
-        Write(..) | WriteAt(..) => written_error(Closed),
-        _ => Failed(Closed)
-    }
-    let _ = answer(mut s, take call, r)
-}
-
-fn park_write(
-    mut p: Parker,
-    mut s: Served[DirOp],
-    take observer: Sender[Sender[()]],
-    op: DirOp,
-    take call: Call[DirOp],
-) {
-    let (resume, wait): (Sender[()], Receiver[()]) = channel.new(1u64)
-    // try_send-drop-ok: observer is a one-shot release receiver
-    match channel.try_send(observer, take resume) {
-        Ok(()) => {
-            p.next_id += 1u64
-            let id = p.next_id
-            let waiter = task.spawn(
-                p.tasks,
-                bytes 0u64,
-                ParkWait(id, wait: take wait, done: channel.sender(p.done_tx), wake: p.wake),
-                park_waiter,
-            )
-            let _ = map.insert(
-                mut p.held,
-                id,
-                ParkedWrite(op, call: take call, waiter: take waiter),
-            )
-        },
-        Error(_) => {
-            let _ = answer(mut s, take call, written_error(Closed))
-        }
-    }
-}
-
-fn reap_waiters(mut p: Parker) {
-    let mut old = replace(mut p.waiters, list.new())
-    let mut alive: List[Task[()]] = list.with_capacity(list.len(old))
-    while let Some(take w) = list.pop(mut old) {
-        if let Error(take still) = task.try_join(take w) {
-            list.push(mut alive, take still)
-        }
-    }
-    p.waiters = take alive
-}
-
 fn dispatch_call(
     mut fs: Fs,
     mut session: Session,
@@ -555,7 +429,6 @@ fn dispatch_call(
     mut st: ServeState,
     op: DirOp,
     take call: Call[DirOp],
-    refuse_cancelled: bool,
 ) waits {
     let is_release = match op {
         Released(..) => true,
@@ -605,70 +478,13 @@ fn dispatch_call(
         }
     }
     let modified: i64 = int.truncate(order.min(host.mono_ns(c), 9223372036854775807))
-    session.refuse_cancelled = refuse_cancelled
     request(mut fs, mut session, mut plan, modified, mut s, take call)
-    session.refuse_cancelled = false
-}
-
-fn drain_parked(
-    mut fs: Fs,
-    mut session: Session,
-    mut plan: sim.world.Plan,
-    c: Clock,
-    mut s: Served[DirOp],
-    mut st: ServeState,
-    mut p: Parker,
-) waits {
-    reap_waiters(mut p)
-    while let Ok((id, apply)) = channel.try_receive(p.done_rx) {
-        let Some(take pw) = map.remove(mut p.held, id) else {
-            continue
-        }
-        let ParkedWrite(op, call: take call, waiter: take waiter) = take pw
-        if let Error(take still) = task.try_join(take waiter) {
-            list.push(mut p.waiters, take still)
-        }
-        let file_open = match write_file_id(op) {
-            Some(fid) => match map.get(session.files, fid) {
-                Some(_) => true,
-                None => false
-            },
-            None => false
-        }
-        if !apply || st.stopped || !file_open || !write_call_live(call, op) {
-            let _ = answer(mut s, take call, written_error(Closed))
-        } else {
-            dispatch_call(mut fs, mut session, mut plan, c, mut s, mut st, op, take call, true)
-        }
-    }
-}
-
-fn finish_parker(mut s: Served[DirOp], mut p: Parker) waits {
-    let mut keys: List[u64] = list.with_capacity(map.len(p.held))
-    for (id, _) in p.held {
-        list.push(mut keys, id)
-    }
-    while let Some(id) = list.pop(mut keys) {
-        if let Some(take pw) = map.remove(mut p.held, id) {
-            let ParkedWrite(call: take call, waiter: take waiter, ..) = take pw
-            let mut w = take waiter
-            task.cancel(mut w)
-            let _ = task.join(take w)
-            let _ = answer(mut s, take call, written_error(Closed))
-        }
-    }
-    let mut waiters = replace(mut p.waiters, list.new())
-    while let Some(take w0) = list.pop(mut waiters) {
-        let mut w = take w0
-        task.cancel(mut w)
-        let _ = task.join(take w)
-    }
 }
 
 /// Runs a mounted filesystem until quiescence. Fault sites are the zero-based
 /// order in which operations are taken from this port, excluding releases.
 pub fn serve(mut fs: Fs, mut plan: sim.world.Plan, c: Clock, take port: Served[DirOp]) waits {
-    let _ = serve_with(mut fs, mut plan, c, take port, None, None, None, None, None, None)
+    let _ = serve_with(mut fs, mut plan, c, take port, None, None, None, None, None)
 }
 
 /// Serves as `serve` does and also sends a `Receipt` on `tap` before it
@@ -681,7 +497,7 @@ pub fn serve_tapped(
     take port: Served[DirOp],
     take tap: Sender[sim.world.Receipt],
 ) waits {
-    let _ = serve_with(mut fs, mut plan, c, take port, Some(take tap), None, None, None, None, None)
+    let _ = serve_with(mut fs, mut plan, c, take port, Some(take tap), None, None, None, None)
 }
 
 /// Serves like `serve_tapped`, also accepting `ServeGate` commands on `gates`
@@ -702,7 +518,6 @@ pub fn serve_tapped_gated(
         c,
         take port,
         Some(take tap),
-        None,
         None,
         Some(take gates),
         Some(take ops),
@@ -731,75 +546,5 @@ pub fn serve_observed(
         None,
         None,
         None,
-        None,
     ))
-}
-
-/// Pauses the next Direct write or nonzero-offset Durable write (a Store
-/// journal append) after a permit is supplied. The request is still
-/// outstanding when the observer receives its release sender. Dropping the
-/// release sender or cancelling the caller before release refuses the write
-/// with `Closed` without applying it.
-pub fn serve_with_write_gate(
-    mut fs: Fs,
-    mut plan: sim.world.Plan,
-    c: Clock,
-    take port: Served[DirOp],
-    take gates: Receiver[Sender[Sender[()]]],
-) waits {
-    let _ = serve_with(
-        mut fs,
-        mut plan,
-        c,
-        take port,
-        None,
-        None,
-        Some(take gates),
-        None,
-        None,
-        None,
-    )
-}
-
-/// Serves a mounted filesystem while parking each matching `Write` or
-/// `WriteAt` when `write_gates` holds an observer permit, leaving all other
-/// operations serving concurrently. `wake` must be the root `Dir` paired with
-/// `port`. Sending `()` on the observer's release sender applies the write
-/// only if the caller is still live and the mount has not stopped; dropping
-/// the release sender or cancelling the caller before release refuses the
-/// write with `Closed` without applying, counting or recording it.
-pub fn serve_with_parked_writes(
-    mut fs: Fs,
-    mut plan: sim.world.Plan,
-    c: Clock,
-    tasks: Tasks,
-    wake: Dir,
-    take port: Served[DirOp],
-    take write_gates: Receiver[Sender[Sender[()]]],
-    take tap: Option[Sender[sim.world.Receipt]],
-    take gates: Option[Receiver[ServeGate]],
-    take ops: Option[Latest[GateCounts]],
-) waits {
-    let (done_tx, done_rx): (Sender[(u64, bool)], Receiver[(u64, bool)]) = channel.new(256u64)
-    let parker = Parker(
-        tasks,
-        wake,
-        done_tx: take done_tx,
-        done_rx: take done_rx,
-        next_id: 0u64,
-        held: map.new(),
-        waiters: list.new(),
-    )
-    let _ = serve_with(
-        mut fs,
-        mut plan,
-        c,
-        take port,
-        take tap,
-        None,
-        Some(take write_gates),
-        take gates,
-        take ops,
-        Some(take parker),
-    )
 }
