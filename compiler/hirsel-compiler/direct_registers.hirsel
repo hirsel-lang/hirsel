@@ -434,11 +434,17 @@ pkg fn float_homes(b: ir.Body, mut h: Homes, arm: bool) {
     let n = list.len(h.locs)
     let mut fp: List[bool] = ir.empty_list()
     let mut word: List[bool] = ir.empty_list()
+    let mut constant: List[bool] = ir.empty_list()
     ir.fill(mut fp, n, false)
     ir.fill(mut word, n, false)
+    ir.fill(mut constant, n, false)
     let mut uses: List[u64] = ir.empty_list()
     let mut defs: List[u64] = ir.empty_list()
     for k in 0u64 .. list.len(b.insts) {
+        if let ir.Const(result: r, ..) = b.insts[k] {
+            constant[ir.value_name(r)] = true
+            continue
+        }
         ir.clear(mut uses)
         ir.clear(mut defs)
         ir.operands(b, b.insts[k], mut uses, mut defs)
@@ -483,7 +489,7 @@ pkg fn float_homes(b: ir.Body, mut h: Homes, arm: bool) {
         }
     }
     for i in 0u64 .. n {
-        if let machine.Slot(_) = h.locs[i] {
+        if let machine.Slot(_) = h.locs[i] && !constant[i] {
             word[i] = true
         }
     }
@@ -497,6 +503,10 @@ pkg fn float_homes(b: ir.Body, mut h: Homes, arm: bool) {
             for j in 0u64 .. int.widen(e.args.len) {
                 let from = ir.value_name(b.pool[int.widen(e.args.start) + j])
                 let to = ir.value_name(ir.param(b, t, j))
+                if constant[from] && !word[from] {
+                    word[from] = true
+                    changed = true
+                }
                 if let machine.Slot(_) = h.locs[from] && !word[to] {
                     word[to] = true
                     changed = true
@@ -508,8 +518,13 @@ pkg fn float_homes(b: ir.Body, mut h: Homes, arm: bool) {
             }
         }
     }
+    let mut lifted: List[u64] = ir.empty_list()
     for i in 0u64 .. n {
         if !fp[i] || word[i] {
+            continue
+        }
+        if constant[i] {
+            ir.push(mut lifted, i)
             continue
         }
         let machine.Reg(r) = h.locs[i] else {
@@ -524,6 +539,49 @@ pkg fn float_homes(b: ir.Body, mut h: Homes, arm: bool) {
             16u8 + r
         }
         h.locs[i] = machine.Reg(id)
+    }
+    lift(b, mut h, lifted, arm)
+}
+
+// A constant read only by double arithmetic and comparisons takes a float register
+// no other value uses, set once on entry, while one is free, innermost loops first.
+fn lift(b: ir.Body, mut h: Homes, lifted: List[u64], arm: bool) {
+    let depths = loop_depths(b)
+    let mut deep: List[u64] = ir.empty_list()
+    ir.fill(mut deep, list.len(h.locs), 0)
+    for t in 0u64 .. list.len(b.blocks) {
+        for k in int.widen(b.blocks[t].insts.start) .. ir.end(b.blocks[t].insts) {
+            if let ir.Const(result: r, ..) = b.insts[k] {
+                deep[ir.value_name(r)] = depths[t]
+            }
+        }
+    }
+    let (low, high): (u8, u8) = if arm {
+        (32, 48)
+    } else {
+        (18, 32)
+    }
+    let mut used: Inline[bool, 48] = [false; 48]
+    for loc in h.locs {
+        if let machine.Reg(r) = loc && r >= low {
+            used[int.widen(r)] = true
+        }
+    }
+    let mut next = high
+    for d in 0u64 .. 64 {
+        for i in lifted {
+            if deep[i] != 63 - d {
+                continue
+            }
+            while next > low && used[int.widen(next - 1)] {
+                next -= 1
+            }
+            if next == low {
+                return
+            }
+            next -= 1
+            h.locs[i] = machine.Reg(next)
+        }
     }
 }
 
@@ -643,4 +701,103 @@ pkg fn entry_guard(b: ir.Body, live: liveness.Live) -> Option[EntryGuard] {
         signed: signed(ty),
         return_if_true: yes.target.id == 1,
     ))
+}
+
+// Both operands are read before `dst` is written, so any of them may share a register.
+fn float_ops(
+    b: ir.Body,
+    h: Homes,
+    row: ir.CallRow,
+    op: machine.FloatOp,
+    wide: bool,
+    flags: bool,
+    mut ops: List[machine.Op],
+) {
+    let mut names: List[u64] = ir.empty_list()
+    for i in int.widen(row.args.start) .. ir.end(row.args) {
+        if let ir.ByValue(v) = b.args[i] {
+            ir.push(mut names, ir.value_name(v))
+        }
+    }
+    let left = operand(mut ops, h, names[0], machine.RAX)
+    let right = if list.len(names) == 1 {
+        left
+    } else if names[1] == names[0] {
+        load_expect(mut ops, left, machine.Reg(left), names[1])
+        left
+    } else {
+        operand(mut ops, h, names[1], machine.R10)
+    }
+    if flags {
+        ir.push(mut ops, machine.FloatFlags(op: op, wide: wide, left: left, right: right))
+        return
+    }
+    let r = ir.value_name(b.pool[int.widen(row.results.start)])
+    let dst = data_reg(h.locs[r])
+    ir.push(mut ops, machine.Float(op: op, wide: wide, dst: dst, left: left, right: right))
+    define_reg(mut ops, h, r, dst)
+}
+
+// The comparison closing block `t`, with its operation, when the block branches on its
+// result.
+pub fn compare_branch(b: ir.Body, t: u64) -> Option[(u64, machine.FloatOp)] {
+    let range = b.blocks[t].insts
+    let ir.Branch(condition: c, ..) = b.blocks[t].term else {
+        return None
+    }
+    if range.len == 0 {
+        return None
+    }
+    let k = ir.end(range) - 1
+    let (op, _) = machine.inline_float(b, k)?
+    if op != machine.FLt && op != machine.FLe {
+        return None
+    }
+    let ir.Call(call: id) = b.insts[k] else {
+        return None
+    }
+    let row = b.calls[int.widen(id.id)]
+    if ir.value_name(b.pool[int.widen(row.results.start)]) != ir.value_name(c) {
+        return None
+    }
+    Some((k, op))
+}
+
+// That comparison when the branch is its only reader, so the branch can test its flags.
+pub fn fused(b: ir.Body, t: u64) -> Option[(u64, machine.FloatOp)] {
+    let (k, op) = compare_branch(b, t)?
+    let ir.Branch(condition: c, ..) = b.blocks[t].term else {
+        return None
+    }
+    let name = ir.value_name(c)
+    let mut uses: List[u64] = ir.empty_list()
+    let mut defs: List[u64] = ir.empty_list()
+    for j in 0u64 .. list.len(b.insts) {
+        ir.operands(b, b.insts[j], mut uses, mut defs)
+    }
+    for u in 0u64 .. list.len(b.blocks) {
+        ir.terminator_uses(b, u, mut uses)
+    }
+    let mut n = 0u64
+    for x in uses {
+        if x == name {
+            n += 1
+        }
+    }
+    if n == 1 {
+        Some((k, op))
+    } else {
+        None
+    }
+}
+
+pkg fn fused_compares(b: ir.Body) -> List[bool] {
+    let mut out: List[bool] = ir.empty_list()
+    ir.fill(mut out, list.len(b.insts), false)
+    for t in 0u64 .. list.len(b.blocks) {
+        if let Some((k, _)) = fused(b, t) {
+            out[k] = true
+        }
+    }
+    out
 }

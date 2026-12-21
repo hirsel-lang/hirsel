@@ -1032,7 +1032,9 @@ type Builder {
     fail_mb: List[u64],
     exit: u64,
     contained: bool,
-    step_out: u32
+    step_out: u32,
+    // The comparisons whose block's branch tests their flags.
+    fused: List[bool]
 }
 
 fn edge_target(b: ir.Body, bl: Builder, e: ir.EdgeId) -> u64 {
@@ -1102,7 +1104,9 @@ fn inst_ops(
         ir.Const(result: r, bits: bits) => {
             let name = ir.value_name(r)
             let dst = data_reg(h.locs[name])
-            ir.push(mut ops, machine.Imm(dst: dst, bits: bits))
+            if dst < 16 {
+                ir.push(mut ops, machine.Imm(dst: dst, bits: bits))
+            }
             define_reg(mut ops, h, name, dst)
         }
         ir.Binary(op: op, ty: ty, result: r, left: l, right: x, fail: f) => {
@@ -1354,7 +1358,7 @@ fn inst_ops(
         ir.Call(call: c) => {
             let row = b.calls[int.widen(c.id)]
             if let Some((op, wide)) = machine.inline_float(b, k) {
-                return Ok(float_ops(b, h, row, op, wide, mut ops))
+                return Ok(float_ops(b, h, row, op, wide, bl.fused[k], mut ops))
             }
             if let ir.Import(row: slot, context: context, indirect: indirect) = row.callee {
                 return import_ops(b, h, bl, k, row, slot, context, indirect, mut ops)
@@ -1421,36 +1425,6 @@ fn inst_ops(
         }
     }
     Ok(())
-}
-
-// Both operands are read before `dst` is written, so any of them may share a register.
-fn float_ops(
-    b: ir.Body,
-    h: Homes,
-    row: ir.CallRow,
-    op: machine.FloatOp,
-    wide: bool,
-    mut ops: List[machine.Op],
-) {
-    let mut names: List[u64] = ir.empty_list()
-    for i in int.widen(row.args.start) .. ir.end(row.args) {
-        if let ir.ByValue(v) = b.args[i] {
-            ir.push(mut names, ir.value_name(v))
-        }
-    }
-    let left = operand(mut ops, h, names[0], machine.RAX)
-    let right = if list.len(names) == 1 {
-        left
-    } else if names[1] == names[0] {
-        load_expect(mut ops, left, machine.Reg(left), names[1])
-        left
-    } else {
-        operand(mut ops, h, names[1], machine.R10)
-    }
-    let r = ir.value_name(b.pool[int.widen(row.results.start)])
-    let dst = data_reg(h.locs[r])
-    ir.push(mut ops, machine.Float(op: op, wide: wide, dst: dst, left: left, right: right))
-    define_reg(mut ops, h, r, dst)
 }
 
 // The SysV call through import slot `slot`: the stack arguments through r10, the
@@ -1718,9 +1692,19 @@ fn term_ops(
     match b.blocks[t].term {
         ir.Jump(e) => ir.push(mut ops, machine.Jump(to: edge_target(b, bl, e))),
         ir.Branch(condition: c, yes: y, no: n) => {
-            let test = operand(mut ops, h, ir.value_name(c), machine.RAX)
-            ir.push(mut ops, machine.Test(test))
-            ir.push(mut ops, machine.Branch(cond: machine.NonZero, to: edge_target(b, bl, y)))
+            let cond = match fused(b, t) {
+                Some((_, op)) => if op == machine.FLt {
+                    machine.Above
+                } else {
+                    machine.AboveEq
+                },
+                None => {
+                    let test = operand(mut ops, h, ir.value_name(c), machine.RAX)
+                    ir.push(mut ops, machine.Test(test))
+                    machine.NonZero
+                }
+            }
+            ir.push(mut ops, machine.Branch(cond: cond, to: edge_target(b, bl, y)))
             ir.push(mut ops, machine.Jump(to: edge_target(b, bl, n)))
         }
         ir.Return(r) => {
@@ -1861,6 +1845,7 @@ fn plan(
         exit: next,
         contained: contained,
         step_out: step_out,
+        fused: fused_compares(b),
     )
     let mut blocks: List[machine.MBlock] = ir.empty_list()
     let mut params: List[ir.Range] = ir.empty_list()
@@ -1898,6 +1883,18 @@ fn plan(
         ir.push(mut src, machine.Reg(machine.arg_reg(p)))
     }
     parallel(mut ops, take dst, take src)
+    // A float register holding a constant is set once, here.
+    for k in 0u64 .. list.len(b.insts) {
+        let ir.Const(result: r, bits: bits) = b.insts[k] else {
+            continue
+        }
+        let at = h.locs[ir.value_name(r)]
+        if let machine.Reg(x) = at && x >= 16 {
+            ir.push(mut ops, machine.Imm(dst: machine.R11, bits: bits))
+            ir.push(mut ops, machine.Move(dst: at, src: machine.Reg(machine.R11)))
+            ir.push(mut ops, machine.Define(loc: at, name: ir.value_name(r)))
+        }
+    }
     ir.push(mut ops, machine.Jump(to: 1))
     ir.push(mut blocks, machine.MBlock(kind: machine.Entry, ops: take ops))
     for t in 0u64 .. n {
