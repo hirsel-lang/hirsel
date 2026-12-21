@@ -79,7 +79,6 @@ function release(version) {
         fleet: ['core-packages/claim_rule-1.hpkg', 'core-packages/fleet_kernel-1.hpkg',
             'libexec/hirsel/fleet_ask', 'libexec/hirsel/fleet_control', 'libexec/hirsel/fleet_link'],
         ingress: ['core-packages/runner-1.hpkg', 'hirsel'],
-        'serving-pack': ['libexec/hirsel/pack_host'],
         storage: ['core-packages/claim_rule-1.hpkg', 'core-packages/runner-1.hpkg',
             'core-packages/store-1.hpkg', 'libexec/hirsel/bucket_tool', 'libexec/hirsel/store_desk',
             'libexec/hirsel/store_retain', 'libexec/hirsel/store_tool']
