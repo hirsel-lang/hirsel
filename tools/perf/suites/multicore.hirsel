@@ -1,0 +1,1219 @@
+// Multicore scaling cells: one `regimes` image (bench/multicore, entry
+// local/multicore@1/regimes/main) measured per case, grain and width. A cell runs pinned to a
+// mask of `width` CPUs on distinct physical cores, workers sized from that mask, as
+//   taskset -c MASK /usr/bin/time -f %M -o time perf stat -x ';' -o counts -e EVENTS -- \
+//       regimes CASE COUNT GRAIN evidence > stdout 2> stderr
+// with the mask the process saw saved to `allowed` and the image's sha256 to `image`. A Go
+// peer arm (`go/`) runs `regimes CASE WIDTH COUNT GRAIN evidence` under GOMAXPROCS=WIDTH on
+// the same mask and inputs, live in the same batch, never from historical timings.
+//
+// Every completion is checked against an independent xorshift64 (13, 7, 17) oracle: the IDs
+// must be exactly 1..COMPLETED, each value the kernel of its ID, each stage the case's. A
+// batch that claims parallel widths must carry its witness (independent256 at grain 64000)
+// and its local negative control (local16, one unit) at each such width: the witness must
+// show kernel-interval concurrency the control cannot reach, or the whole batch is refused. Service cells
+// add an open-loop `outcomes` file whose disjoint outcomes must sum to the offered work.
+// Quick and full share every cell's workload and contract; the policy is part of the method.
+// Sampled profiles stay apart (`inspect profile`) and never ride in a timed cell.
+
+pub const ROUTE: String = "suites/multicore"
+
+/// Concurrency (task-clock over wall) in thousandths a witness must reach and its local
+/// control must stay below, so one unit's work can never pass for parallel execution.
+pub const PARALLEL_MILLI: u64 = 1500
+
+/// Successful requests a service cell needs before it reports p99.9.
+pub const P999_MIN: u64 = 10000
+
+pub const WITNESS: String = "independent256"
+
+pub const CONTROL: String = "local16"
+
+pub const WITNESS_GRAIN: u64 = 64000
+
+/// The perf events of every cell's COUNTS, in this order; task-clock's exact nanoseconds are
+/// its runtime field.
+pub fn events() -> List[String] {
+    [
+        "instructions:u",
+        "cycles:u",
+        "task-clock",
+        "context-switches",
+        "cpu-migrations",
+        "page-faults",
+        "duration_time",
+    ]
+}
+
+pub fn grains() -> List[u64] {
+    [0u64, 64u64, 640u64, 6400u64, 64000u64]
+}
+
+pub fn widths() -> List[u64] {
+    [1u64, 2u64, 4u64, 8u64, 16u64]
+}
+
+pub type Shape: key = Pool | Serial | Local | Service
+
+/// One workload case: argv COUNT, completions per COUNT, stages per completion, the leading
+/// IDs that do no rounds (skew's cold timers) and the trailing IDs that do HOT_ROUNDS whatever
+/// the grain (timer_compute's competing seeds). Completions are COUNT * lanes + cold + hot.
+pub type Case: key {
+    name: String,
+    count: u64,
+    lanes: u64,
+    stages: u64,
+    cold: u64,
+    hot: u64,
+    shape: Shape
+}
+
+/// The rounds of timer_compute's competing seeds.
+pub const HOT_ROUNDS: u64 = 64000
+
+fn case(name: String, count: u64, lanes: u64, shape: Shape) -> Case {
+    Case(
+        name: clone(name),
+        count: count,
+        lanes: lanes,
+        stages: 1u64,
+        cold: 0u64,
+        hot: 0u64,
+        shape: shape,
+    )
+}
+
+pub fn cases() -> List[Case] {
+    let mut pipeline = case("pipeline", 128u64, 1u64, Pool)
+    pipeline.stages = 8u64
+    let mut skew = case("skew", 1024u64, 1u64, Pool)
+    skew.cold = 1000u64
+    let mut timer_compute = case("timer_compute", 1000u64, 1u64, Pool)
+    timer_compute.hot = 256u64
+    [
+        case("independent16", 64u64, 16u64, Pool),
+        case(WITNESS, 16u64, 256u64, Pool),
+        case("pairs", 64u64, 16u64, Pool),
+        case("single_pair", 1024u64, 1u64, Pool),
+        case("fanin", 64u64, 16u64, Pool),
+        case("fanout", 64u64, 16u64, Pool),
+        pipeline,
+        case("grain_spawn_join", 1024u64, 1u64, Pool),
+        case("grain_spawn_chain", 64u64, 16u64, Pool),
+        case("spawn_tree", 16u64, 64u64, Pool),
+        case("channel_hub", 64u64, 16u64, Pool),
+        skew,
+        case("timers", 1000u64, 1u64, Pool),
+        timer_compute,
+        case("skewed_burst", 1024u64, 1u64, Pool),
+        case(CONTROL, 64u64, 16u64, Local),
+        case("calibrate", 4096u64, 1u64, Serial),
+        case("sockets64", 16u64, 64u64, Service),
+        case("sockets1024", 4u64, 1024u64, Service),
+    ]
+}
+
+pub fn completed(c: Case) -> u64 {
+    c.count * c.lanes + c.cold + c.hot
+}
+
+pub fn find_case(name: String) -> Option[Case] {
+    for c in cases() {
+        if c.name == name {
+            return Some(clone(c))
+        }
+    }
+    None
+}
+
+/// One declared cell: policy (quick, full or service), case, grain and width.
+pub type Cell: key {
+    row: String,
+    policy: String,
+    case: Case,
+    grain: u64,
+    width: u64
+}
+
+pub fn row_of(policy: String, name: String, grain: u64, width: u64) -> String {
+    "multicore/\(policy)/\(name)/g\(grain)/w\(width)"
+}
+
+fn push_cell(mut out: List[Cell], policy: String, c: Case, grain: u64, width: u64) {
+    list.push(
+        mut out,
+        Cell(
+            row: row_of(policy, c.name, grain, width),
+            policy: clone(policy),
+            case: clone(c),
+            grain: grain,
+            width: width,
+        ),
+    )
+}
+
+/// The witness and local control at every width of a policy.
+fn push_controls(mut out: List[Cell], policy: String, ws: List[u64]) {
+    for w in ws {
+        push_cell(mut out, policy, option.unwrap(find_case(WITNESS)), WITNESS_GRAIN, w)
+        push_cell(mut out, policy, option.unwrap(find_case(CONTROL)), WITNESS_GRAIN, w)
+    }
+}
+
+/// Every declared cell. Quick is a sample of full's grid under the same workload per cell;
+/// service cells hold the socket server under open-loop load at width 8.
+pub fn cells() -> List[Cell] {
+    let mut out: List[Cell] = list.new()
+    let quick: List[
+        String,
+    ] = ["independent256", "single_pair", "fanin", "spawn_tree", "skewed_burst", "timer_compute"]
+    let quick_widths: List[u64] = [1u64, 8u64]
+    for name in quick {
+        let c = option.unwrap(find_case(name))
+        for g in [0u64, 640u64] {
+            for w in quick_widths {
+                push_cell(mut out, "quick", c, g, w)
+            }
+        }
+    }
+    push_controls(mut out, "quick", quick_widths)
+    for g in [0u64, 640u64, WITNESS_GRAIN] {
+        push_cell(mut out, "quick", option.unwrap(find_case("calibrate")), g, 1u64)
+    }
+    for c in cases() {
+        if c.shape != Pool {
+            continue
+        }
+        for g in grains() {
+            if c.name == WITNESS && g == WITNESS_GRAIN {
+                continue
+            }
+            for w in widths() {
+                push_cell(mut out, "full", c, g, w)
+            }
+        }
+    }
+    push_controls(mut out, "full", widths())
+    for g in grains() {
+        push_cell(mut out, "full", option.unwrap(find_case("calibrate")), g, 1u64)
+    }
+    for name in ["sockets64", "sockets1024"] {
+        push_cell(mut out, "service", option.unwrap(find_case(name)), 640u64, 8u64)
+    }
+    push_controls(mut out, "service", [8u64])
+    out
+}
+
+pub fn cell(row: String) -> Option[Cell] {
+    if !string.starts_with(row, "multicore/") {
+        return None
+    }
+    for c in cells() {
+        if c.row == row {
+            return Some(clone(c))
+        }
+    }
+    None
+}
+
+// ---- declarations -----------------------------------------------------------------------------
+
+fn counted(name: String) -> model.wire.MetricDecl {
+    let mut d = runners.decl.wall_ns(name)
+    d.unit = Count
+    d.zero = true
+    d
+}
+
+fn floor(name: String) -> model.wire.MetricDecl {
+    let mut d = runners.decl.rate(name)
+    d.zero = true
+    d
+}
+
+fn work_metrics() -> List[model.wire.MetricDecl] {
+    [
+        runners.decl.instructions(),
+        runners.decl.cycles(),
+        runners.decl.wall_ns("wall_ns"),
+        runners.decl.wall_ns("kernel_ns"),
+        runners.decl.wall_ns("cpu_ns"),
+        runners.decl.rate("completions_per_s"),
+        runners.decl.ratio("cpu_ns_per_completion"),
+        runners.decl.rate("concurrency"),
+        counted("context_switches"),
+        counted("cpu_migrations"),
+        counted("page_faults"),
+        runners.decl.peak_rss(),
+    ]
+}
+
+fn service_metrics() -> List[model.wire.MetricDecl] {
+    [
+        runners.decl.instructions(),
+        runners.decl.cycles(),
+        runners.decl.wall_ns("wall_ns"),
+        runners.decl.wall_ns("cpu_ns"),
+        runners.decl.rate("concurrency"),
+        floor("useful_per_s"),
+        floor("min_sender_on_time"),
+        table.share("late_share"),
+        table.share("refusal_share"),
+        table.share("failure_share"),
+        table.share("timeout_share"),
+        runners.decl.wall_ns("p50_ns"),
+        runners.decl.wall_ns("p95_ns"),
+        runners.decl.wall_ns("p99_ns"),
+        runners.decl.optional(runners.decl.wall_ns("p999_ns")),
+        runners.decl.wall_ns("max_ns"),
+        runners.decl.peak_rss(),
+    ]
+}
+
+pub fn specs(policy: String) -> List[table.Spec] {
+    let mut out: List[table.Spec] = list.new()
+    for c in cells() {
+        if c.policy != policy {
+            continue
+        }
+        let ms = if c.case.shape == Service {
+            service_metrics()
+        } else {
+            work_metrics()
+        }
+        list.push(mut out, table.spec(c.row, "i9", ["pmu", "reserved-cores"], 60u64, take ms))
+    }
+    out
+}
+
+/// Quick is the per-PR edit-cycle check; the full grid and the service points run weekly.
+pub fn rows() -> List[model.catalog.Row] {
+    let mut out = table.rows(ROUTE, PerPr, "multicore", specs("quick"))
+    for policy in ["full", "service"] {
+        for r in table.rows(ROUTE, Weekly, "multicore", specs(policy)) {
+            list.push(mut out, clone(r))
+        }
+    }
+    out
+}
+
+/// The witness and local control rows a selection needs beside it: both, at every parallel
+/// width of every policy it selects, that it does not already hold.
+pub fn controls_for(picked: List[String]) -> List[String] {
+    let mut out: List[String] = list.new()
+    for id in picked {
+        let Some(c) = cell(id) else {
+            continue
+        }
+        if c.width < 2u64 {
+            continue
+        }
+        for name in [WITNESS, CONTROL] {
+            let r = row_of(c.policy, name, WITNESS_GRAIN, c.width)
+            if !list.contains(picked, r) && !list.contains(out, r) {
+                list.push(mut out, take r)
+            }
+        }
+    }
+    out
+}
+
+// ---- the xorshift64 oracle --------------------------------------------------------------------
+
+fn step(x: u64) -> u64 {
+    let a = x ^ (x << 13)
+    let b = a ^ (a >> 7)
+    b ^ (b << 17)
+}
+
+/// A linear map on GF(2)^64 as the images of the 64 unit vectors.
+pub type Linear: key {
+    cols: List[u64]
+}
+
+pub fn apply(m: Linear, x: u64) -> u64 {
+    let mut out = 0u64
+    let mut v = x
+    let mut i = 0u64
+    while v != 0u64 {
+        if v & 1u64 == 1u64 {
+            out = out ^ m.cols[i]
+        }
+        v = v >> 1
+        i += 1u64
+    }
+    out
+}
+
+fn compose(a: Linear, b: Linear) -> Linear {
+    let mut cols: List[u64] = list.new()
+    for c in b.cols {
+        list.push(mut cols, apply(a, c))
+    }
+    Linear(cols: cols)
+}
+
+/// The xorshift step applied `rounds` times, by squaring.
+pub fn power(rounds: u64) -> Linear {
+    let mut acc: List[u64] = list.new()
+    let mut base: List[u64] = list.new()
+    for i in 0u64 .. 64u64 {
+        list.push(mut acc, 1u64 << i)
+        list.push(mut base, step(1u64 << i))
+    }
+    let mut a = Linear(cols: acc)
+    let mut b = Linear(cols: base)
+    let mut k = rounds
+    while k > 0u64 {
+        if k % 2u64 == 1u64 {
+            a = compose(b, a)
+        }
+        b = compose(b, b)
+        k = k / 2u64
+    }
+    a
+}
+
+/// The kernel's value for one seed: `rounds` xorshift steps.
+pub fn kernel(seed: u64, rounds: u64) -> u64 {
+    apply(power(rounds), seed)
+}
+
+fn number(s: String, what: String) -> Result[u64, String] {
+    if string.is_empty(s) {
+        return Error("\(what) is empty")
+    }
+    for b in string.as_bytes(s) {
+        if !int.is_ascii_digit(b) {
+            return Error("\(what) `\(s)` is not an unsigned decimal")
+        }
+    }
+    match int.parse_uint(s, 10) {
+        Ok(n) => Ok(n),
+        Error(_) => Error("\(what) `\(s)` is out of range"),
+    }
+}
+
+fn words(line: String) -> List[String] {
+    let mut out: List[String] = list.new()
+    let mut at = 0u64
+    while let Some((w, next)) = string.next_split(line, at, " ") {
+        at = next
+        list.push(mut out, string.from(w))
+    }
+    out
+}
+
+fn lines(text: String) -> Result[List[String], String] {
+    if !string.is_empty(text) && !string.ends_with(text, "\n") {
+        return Error(string.from("output does not end in a newline"))
+    }
+    let mut out: List[String] = list.new()
+    let mut at = 0u64
+    while let Some((l, next)) = string.next_line(text, at) {
+        at = next
+        list.push(mut out, string.from(l))
+    }
+    Ok(out)
+}
+
+/// A `COMPLETED SUM` receipt line.
+pub fn receipt(line: String) -> Result[(u64, u64), String] {
+    let ws = words(line)
+    if list.len(ws) != 2u64 {
+        return Error("the summary `\(line)` is not COMPLETED SUM")
+    }
+    Ok((number(ws[0u64], "COMPLETED")?, number(ws[1u64], "SUM")?))
+}
+
+/// Checks a cell's evidence stdout: one `ID VALUE STAGE` line per completion, in any order,
+/// then `COMPLETED SUM`. The IDs must be exactly 1..COMPLETED, COMPLETED the case's work,
+/// every value the kernel of its ID and every stage the case's; SUM is their sum mod 2^64.
+/// Returns the completions.
+pub fn completions(c: Case, grain: u64, stdout: String) -> Result[u64, String] {
+    let ls = lines(stdout)?
+    if list.is_empty(ls) {
+        return Error(string.from("no output"))
+    }
+    let n = list.len(ls) - 1u64
+    let (done, sum) = receipt(ls[n])?
+    let want = completed(c)
+    if done != want {
+        return Error("\(done) completions reported, the case does \(want)")
+    }
+    if n != want {
+        return Error("\(n) completion lines for \(want) completions")
+    }
+    let warm = power(grain * c.stages)
+    let hot = power(HOT_ROUNDS)
+    let mut seen: List[bool] = list.new()
+    list.fill(mut seen, want, false)
+    let mut total = 0u64
+    for i in 0u64 .. n {
+        let ws = words(ls[i])
+        if list.len(ws) != 3u64 {
+            return Error("line \(i + 1u64) `\(ls[i])` is not ID VALUE STAGE")
+        }
+        let id = number(ws[0u64], "ID")?
+        let value = number(ws[1u64], "VALUE")?
+        let stage = number(ws[2u64], "STAGE")?
+        if id == 0u64 || id > want {
+            return Error("ID \(id) is outside 1..\(want)")
+        }
+        if seen[id - 1u64] {
+            return Error("ID \(id) completed twice")
+        }
+        seen[id - 1u64] = true
+        if stage != c.stages {
+            return Error("ID \(id) ran \(stage) stages, the case runs \(c.stages)")
+        }
+        let expect = if id <= c.cold {
+            id
+        } else if id > want - c.hot {
+            apply(hot, id)
+        } else {
+            apply(warm, id)
+        }
+        if value != expect {
+            return Error("ID \(id) produced \(value), the kernel gives \(expect)")
+        }
+        total = int.wrapping_add(total, value)
+    }
+    if total != sum {
+        return Error("SUM \(sum) is not the completions' sum \(total)")
+    }
+    Ok(want)
+}
+
+// ---- open-loop service outcomes ---------------------------------------------------------------
+
+/// One service load point's outcomes. Every offered request has exactly one outcome.
+pub type Accounting: key {
+    offered: u64,
+    on_time: u64,
+    late: u64,
+    refusal: u64,
+    failure: u64,
+    timeout: u64,
+    generator_miss: u64,
+    /// Per sender: offered and on time.
+    senders: List[(u64, u64)],
+    /// Successes' latency from intended send, ascending.
+    latencies: List[u64]
+}
+
+/// Reads an open-loop generator's per-request `outcomes` (bench/multicore's `peer load` prints
+/// only aggregate counts today, which cannot show a starved sender, so it must grow this):
+///   deadline-ns D
+///   sender S OFFERED            (S = 1, 2, ... in order)
+///   ID SENDER OUTCOME LATENCY   (one per offered request)
+/// OUTCOME is on_time, late, refusal, failure, timeout or generator_miss; LATENCY is
+/// nanoseconds from intended send for on_time and late (on_time iff it is within D) and `-`
+/// otherwise. The IDs must be exactly 1..offered and each sender's lines its offered count.
+pub fn outcomes(text: String) -> Result[Accounting, String] {
+    let ls = lines(text)?
+    if list.is_empty(ls) {
+        return Error(string.from("outcomes: empty"))
+    }
+    let Some(d) = string.strip_prefix(ls[0u64], "deadline-ns ") else {
+        return Error(string.from("outcomes: the first line is not deadline-ns D"))
+    }
+    let deadline = number(string.from(d), "deadline")?
+    let mut a = Accounting(
+        offered: 0u64,
+        on_time: 0u64,
+        late: 0u64,
+        refusal: 0u64,
+        failure: 0u64,
+        timeout: 0u64,
+        generator_miss: 0u64,
+        senders: list.new(),
+        latencies: list.new(),
+    )
+    let mut i = 1u64
+    while i < list.len(ls) && string.starts_with(ls[i], "sender ") {
+        let ws = words(ls[i])
+        if list.len(ws) != 3u64 || number(ws[1u64], "sender")? != list.len(a.senders) + 1u64 {
+            return Error("outcomes: `\(ls[i])` is not the next `sender S OFFERED`")
+        }
+        let n = number(ws[2u64], "offered")?
+        a.offered += n
+        list.push(mut a.senders, (n, 0u64))
+        i += 1u64
+    }
+    if list.is_empty(a.senders) || a.offered == 0u64 {
+        return Error(string.from("outcomes: no sender offered work"))
+    }
+    if list.len(ls) - i != a.offered {
+        return Error("outcomes: \(list.len(ls) - i) outcomes for \(a.offered) offered requests")
+    }
+    let mut seen: List[bool] = list.new()
+    list.fill(mut seen, a.offered, false)
+    let mut per: List[u64] = list.new()
+    list.fill(mut per, list.len(a.senders), 0u64)
+    while i < list.len(ls) {
+        let ws = words(ls[i])
+        if list.len(ws) != 4u64 {
+            return Error("outcomes: `\(ls[i])` is not ID SENDER OUTCOME LATENCY")
+        }
+        let id = number(ws[0u64], "request ID")?
+        if id == 0u64 || id > a.offered {
+            return Error("outcomes: request \(id) is outside 1..\(a.offered)")
+        }
+        if seen[id - 1u64] {
+            return Error("outcomes: request \(id) completed twice")
+        }
+        seen[id - 1u64] = true
+        let s = number(ws[1u64], "sender")?
+        if s == 0u64 || s > list.len(a.senders) {
+            return Error("outcomes: request \(id) names unknown sender \(s)")
+        }
+        per[s - 1u64] += 1u64
+        let o = ws[2u64]
+        let success = o == "on_time" || o == "late"
+        let latency = if success {
+            let l = number(ws[3u64], "latency")?
+            if (l <= deadline) != (o == "on_time") {
+                return Error(
+                    "outcomes: request \(id) is \(o) at \(l) ns against a \(deadline) ns deadline",
+                )
+            }
+            list.push(mut a.latencies, l)
+            l
+        } else if ws[3u64] == "-" {
+            0u64
+        } else {
+            return Error("outcomes: request \(id) is \(o) yet carries a latency")
+        }
+        let _ = latency
+        if o == "on_time" {
+            a.on_time += 1u64
+            a.senders[s - 1u64].1 += 1u64
+        } else if o == "late" {
+            a.late += 1u64
+        } else if o == "refusal" {
+            a.refusal += 1u64
+        } else if o == "failure" {
+            a.failure += 1u64
+        } else if o == "timeout" {
+            a.timeout += 1u64
+        } else if o == "generator_miss" {
+            a.generator_miss += 1u64
+        } else {
+            return Error("outcomes: request \(id) has unknown outcome \(o)")
+        }
+        i += 1u64
+    }
+    for k in 0u64 .. list.len(per) {
+        if per[k] != a.senders[k].0 {
+            return Error(
+                "outcomes: sender \(k + 1u64) offered \(a.senders[k].0) and accounted \(per[k])",
+            )
+        }
+    }
+    if a.generator_miss > 0u64 {
+        return Error(
+            "outcomes: the generator missed \(a.generator_miss) intended sends, so this load point is invalid",
+        )
+    }
+    list.sort(
+        mut a.latencies,
+        fn(x: u64, y: u64) -> Order {
+            order.compare(x, y)
+        },
+    )
+    Ok(a)
+}
+
+/// The nearest-rank `permille` percentile of ascending values.
+pub fn percentile(sorted: List[u64], permille: u64) -> u64 {
+    let n = list.len(sorted)
+    let rank = (permille * n + 999u64) / 1000u64
+    sorted[order.max(rank, 1u64) - 1u64]
+}
+
+fn service_values(a: Accounting, wall_ns: u64) -> Result[List[model.wire.Metric], String] {
+    let n = list.len(a.latencies)
+    if n == 0u64 {
+        return Error(string.from("outcomes: no request succeeded"))
+    }
+    let mut worst = (a.senders[0u64].1, a.senders[0u64].0)
+    for (offered, on_time) in a.senders {
+        if on_time * worst.1 < worst.0 * offered {
+            worst = (on_time, offered)
+        }
+    }
+    let mut out: List[
+        model.wire.Metric,
+    ] = [
+        runners.decl.dec(
+            "useful_per_s",
+            runners.decl.fraction(a.on_time * 1000000000u64, wall_ns, 3u64),
+        ),
+        runners.decl.dec("min_sender_on_time", runners.decl.fraction(worst.0, worst.1, 6u64)),
+        runners.decl.dec("late_share", runners.decl.fraction(a.late, a.offered, 6u64)),
+        runners.decl.dec("refusal_share", runners.decl.fraction(a.refusal, a.offered, 6u64)),
+        runners.decl.dec("failure_share", runners.decl.fraction(a.failure, a.offered, 6u64)),
+        runners.decl.dec("timeout_share", runners.decl.fraction(a.timeout, a.offered, 6u64)),
+        runners.decl.whole("p50_ns", percentile(a.latencies, 500u64)),
+        runners.decl.whole("p95_ns", percentile(a.latencies, 950u64)),
+        runners.decl.whole("p99_ns", percentile(a.latencies, 990u64)),
+        runners.decl.whole("max_ns", a.latencies[n - 1u64]),
+    ]
+    if n >= P999_MIN {
+        list.push(mut out, runners.decl.whole("p999_ns", percentile(a.latencies, 999u64)))
+    }
+    Ok(out)
+}
+
+// ---- one cell's evidence ----------------------------------------------------------------------
+
+/// One engine's raw files of one cell. `gomaxprocs` is the Go arm's GOMAXPROCS.
+pub type Arm: key {
+    stdout: String,
+    stderr: String,
+    counts: String,
+    allowed: String,
+    image: String,
+    time: String,
+    gomaxprocs: Option[String]
+}
+
+/// One cell's evidence directory: the host's /proc/cpuinfo beside the run, the Hirsel arm,
+/// an optional live Go arm and, for a service cell, the generator's outcomes.
+pub type Run: key {
+    row: String,
+    cpuinfo: String,
+    hirsel: Arm,
+    go: Option[Arm],
+    outcomes: Option[String]
+}
+
+/// What one engine's run of one cell proved.
+pub type Observed: key {
+    row: String,
+    engine: String,
+    width: u64,
+    mask: List[u64],
+    /// A lower bound on CPUs busy inside the kernel interval, in thousandths: the work before
+    /// and after it (startup, the serial oracle recheck) runs on at most one CPU, so at least
+    /// task - (wall - kernel) of the CPU time falls inside it. Service cells: CPU over wall.
+    window_milli: u64,
+    kernel_ns: u64,
+    metrics: List[model.wire.Metric],
+    method: model.identity.Method,
+    evidence: String
+}
+
+/// The (physical package, core) of each processor in /proc/cpuinfo, by processor number.
+pub fn cores(cpuinfo: String) -> Result[List[(u64, u64, u64)], String] {
+    let mut out: List[(u64, u64, u64)] = list.new()
+    let mut cpu: Option[u64] = None
+    let mut package: Option[u64] = None
+    let mut at = 0u64
+    while let Some((l, next)) = string.next_line(cpuinfo, at) {
+        at = next
+        let Some((k, v)) = string.split_once(l, ":") else {
+            continue
+        }
+        let key = string.from(string.trim(k))
+        let value = string.from(string.trim(v))
+        if key == "processor" {
+            cpu = Some(number(value, "processor")?)
+            package = None
+        } else if key == "physical id" {
+            package = Some(number(value, "physical id")?)
+        } else if key == "core id" {
+            let (Some(p), Some(pk)) = (cpu, package) else {
+                return Error(string.from("cpuinfo: a core id precedes its processor's physical id"))
+            }
+            list.push(mut out, (p, pk, number(value, "core id")?))
+        }
+    }
+    if list.is_empty(out) {
+        return Error(string.from("cpuinfo names no physical cores"))
+    }
+    Ok(out)
+}
+
+/// The CPUs a run was confined to, from `Cpus_allowed_list:` of /proc/PID/status or a bare
+/// cpulist. They must be `width` CPUs on as many distinct physical cores; a host with fewer
+/// cores than the width cannot support the cell at all.
+pub fn mask(allowed: String, cpuinfo: String, width: u64) -> Result[List[u64], String] {
+    let body = match string.strip_prefix(allowed, "Cpus_allowed_list:") {
+        Some(rest) => string.from(string.trim(rest)),
+        None => string.from(string.trim(allowed)),
+    }
+    let Some(cpus) = host.machine.parse_cpulist("\(body)\n") else {
+        return Error("allowed `\(body)` is not a cpulist")
+    }
+    let topo = cores(cpuinfo)?
+    let mut distinct: List[(u64, u64)] = list.new()
+    for (_, pk, core) in topo {
+        if !list.contains(distinct, (pk, core)) {
+            list.push(mut distinct, (pk, core))
+        }
+    }
+    if list.len(distinct) < width {
+        return Error(
+            "unsupported: this host has \(list.len(distinct)) physical cores, the cell needs \(width)",
+        )
+    }
+    if list.len(cpus) != width {
+        return Error("the run was confined to \(list.len(cpus)) CPUs, the cell is width \(width)")
+    }
+    let mut used: List[(u64, u64, u64)] = list.new()
+    for c in cpus {
+        let mut found: Option[(u64, u64)] = None
+        for (p, pk, core) in topo {
+            if p == c {
+                found = Some((pk, core))
+            }
+        }
+        let Some((pk, core)) = found else {
+            return Error("CPU \(c) of the mask is not in cpuinfo")
+        }
+        for (other, opk, ocore) in used {
+            if opk == pk && ocore == core {
+                return Error("CPUs \(other) and \(c) of the mask are SMT siblings of one core")
+            }
+        }
+        list.push(mut used, (c, pk, core))
+    }
+    Ok(cpus)
+}
+
+fn kernel_ns(stderr: String) -> Result[u64, String] {
+    let mut out: Option[u64] = None
+    for l in lines(stderr)? {
+        if let Some(v) = string.strip_prefix(l, "kernel-ns=") {
+            if option.is_some(out) {
+                return Error(string.from("stderr reports kernel-ns twice"))
+            }
+            out = Some(number(string.from(v), "kernel-ns")?)
+        }
+    }
+    match out {
+        Some(0u64) => Error(string.from("the kernel region took zero time")),
+        Some(n) => Ok(n),
+        None => Error(string.from("stderr reports no kernel-ns")),
+    }
+}
+
+/// The counts in `events()` order, task-clock as its exact nanoseconds.
+fn counts(text: String) -> Result[List[u64], String] {
+    let mut rest = string.new()
+    let mut task: Option[u64] = None
+    for l in lines(text)? {
+        let fs = host.counters.fields(l)
+        if list.len(fs) == 7u64 && fs[2u64] == "task-clock" {
+            if option.is_some(task) || fs[4u64] != "100.00" {
+                return Error(string.from("counters: task-clock is repeated or partial"))
+            }
+            task = Some(number(fs[3u64], "task-clock runtime")?)
+            continue
+        }
+        string.push(mut rest, l)
+        string.push(mut rest, "\n")
+    }
+    let Some(task_ns) = task else {
+        return Error(string.from("counters: task-clock is missing"))
+    }
+    let mut wanted: List[String] = list.new()
+    for e in events() {
+        if e != "task-clock" {
+            list.push(mut wanted, clone(e))
+        }
+    }
+    let cs = host.counters.parse_counts(rest, wanted)
+        ?=> |e| "counters: \(host.counters.count_error_text(e))"
+    Ok([
+        cs[0u64].value,
+        cs[1u64].value,
+        task_ns,
+        cs[2u64].value,
+        cs[3u64].value,
+        cs[4u64].value,
+        cs[5u64].value,
+    ])
+}
+
+fn argv(c: Cell, go: bool) -> String {
+    if c.case.shape == Service {
+        let width = if go {
+            "\(c.width) "
+        } else {
+            string.new()
+        }
+        return "socket_server \(width)\(c.case.count) \(c.grain) PORT \(c.case.lanes)"
+    }
+    if go {
+        "\(c.case.name) \(c.width) \(c.case.count) \(c.grain) evidence"
+    } else {
+        "\(c.case.name) \(c.case.count) \(c.grain) evidence"
+    }
+}
+
+fn policy_text(policy: String) -> String {
+    if policy == "full" {
+        string.from("full: three samples per cell, cells alternated")
+    } else {
+        "\(policy): one sample per cell"
+    }
+}
+
+/// The method a cell was measured under by one engine: its workload, oracle, timing policy,
+/// image, worker sizing and the hardware it ran on.
+pub fn method(
+    c: Cell,
+    engine: String,
+    image: String,
+    hardware: String,
+    metrics: List[model.wire.MetricDecl],
+) -> model.identity.Method {
+    let go = engine == "go"
+    let mut timing = string.from("taskset ")
+    string.push(mut timing, "\(c.width) CPUs on distinct cores; perf stat -x ; -e ")
+    string.join(mut timing, events(), ",")
+    string.push(mut timing, "; \(policy_text(c.policy))")
+    let workers = if go {
+        "GOMAXPROCS=\(c.width)"
+    } else {
+        "build.workers from the \(c.width)-CPU mask"
+    }
+    model.identity.Method(
+        workload: "\(engine) regimes \(argv(c, go))",
+        corpus: "multicore",
+        metrics: clone(metrics),
+        oracle: if c.case.shape == Service {
+            string.from("open-loop outcomes: disjoint, summing to offered, no generator miss")
+        } else {
+            "xorshift64 13/7/17 over IDs 1..\(completed(c.case)), \(c.case.cold) cold, \(c.case.hot) at \(HOT_ROUNDS) rounds, \(c.case.stages) stages"
+        },
+        timing: timing,
+        build: "sha256 \(image); \(workers); hardware \(hardware)",
+        pins: list.new(),
+    )
+}
+
+/// Verifies one engine's run of one cell on a host whose hardware pin is `pin`: the hardware,
+/// the mask, the work against the oracle (or the service accounting), the counters, and that
+/// CPU time never exceeds what the mask allows. The first broken rule refuses.
+pub fn verify(
+    c: Cell,
+    pin: String,
+    cpuinfo: String,
+    engine: String,
+    a: Arm,
+    outcomes_text: Option[String],
+) -> Result[Observed, String] {
+    let cpu = host.machine.parse_cpuinfo(cpuinfo)
+        ?=> |e| "cpuinfo: \(host.machine.cpu_error_text(e))"
+    let hardware = host.evidence.hardware(cpu)
+    if hardware != pin {
+        return Error("stale hardware: ran on \(hardware), the host pins \(pin)")
+    }
+    let cpus = mask(a.allowed, cpuinfo, c.width)?
+    if engine == "go" {
+        let Some(g) = a.gomaxprocs else {
+            return Error(string.from("the Go arm records no GOMAXPROCS"))
+        }
+        if number(string.from(string.trim(g)), "GOMAXPROCS")? != c.width {
+            return Error(
+                "the Go arm ran GOMAXPROCS=\(string.trim(g)), the cell is width \(c.width)",
+            )
+        }
+    }
+    let image = string.from(string.trim(a.image))
+    if !model.wire.is_hex(image, 64u64) {
+        return Error(string.from("image is not a sha256"))
+    }
+    let n = if c.case.shape == Service {
+        let ls = lines(a.stdout)?
+        if list.len(ls) != 1u64 {
+            return Error(string.from("the server's output is not one COMPLETED SUM line"))
+        }
+        let (done, _) = receipt(ls[0u64])?
+        if done > c.case.count * c.case.lanes {
+            return Error(
+                "the server completed \(done) of \(c.case.count * c.case.lanes) offered requests: duplicated completions",
+            )
+        }
+        done
+    } else {
+        completions(c.case, c.grain, a.stdout)?
+    }
+    let k = counts(a.counts)?
+    let (
+        instructions,
+        cycles,
+        task_ns,
+        switches,
+        migrations,
+        faults,
+        wall_ns,
+    ) = (k[0u64], k[1u64], k[2u64], k[3u64], k[4u64], k[5u64], k[6u64])
+    if wall_ns == 0u64 || instructions == 0u64 || cycles == 0u64 {
+        return Error(string.from("counters: a work counter read zero"))
+    }
+    let concurrency = task_ns * 1000u64 / wall_ns
+    if concurrency > c.width * 1000u64 + 100u64 {
+        return Error(
+            "CPU time is \(runners.decl.fraction(task_ns, wall_ns, 3u64)) x wall on a \(c.width)-CPU mask: the mask did not hold",
+        )
+    }
+    let rss = host.resources.parse_rss(a.time) ?=> |_| string.from("time holds no peak RSS")
+    if rss.note != Plain {
+        return Error(string.from("the workload did not exit cleanly"))
+    }
+    let mut metrics: List[
+        model.wire.Metric,
+    ] = [
+        runners.decl.whole("instructions", instructions),
+        runners.decl.whole("cycles", cycles),
+        runners.decl.whole("wall_ns", wall_ns),
+        runners.decl.whole("cpu_ns", task_ns),
+        runners.decl.dec("concurrency", runners.decl.fraction(task_ns, wall_ns, 3u64)),
+    ]
+    let span_ns = if c.case.shape == Service {
+        let Some(text) = outcomes_text else {
+            return Error(string.from("a service cell needs its generator's outcomes"))
+        }
+        let acc = outcomes(text)?
+        if acc.offered != c.case.count * c.case.lanes {
+            return Error(
+                "outcomes: \(acc.offered) offered, the cell offers \(c.case.count * c.case.lanes)",
+            )
+        }
+        if n < acc.on_time + acc.late {
+            return Error("the server completed \(n) yet \(acc.on_time + acc.late) succeeded")
+        }
+        for m in service_values(acc, wall_ns)? {
+            list.push(mut metrics, clone(m))
+        }
+        wall_ns
+    } else {
+        let k_ns = kernel_ns(a.stderr)?
+        list.push(mut metrics, runners.decl.whole("kernel_ns", k_ns))
+        list.push(
+            mut metrics,
+            runners.decl.dec(
+                "completions_per_s",
+                runners.decl.fraction(n * 1000000000u64, k_ns, 3u64),
+            ),
+        )
+        list.push(
+            mut metrics,
+            runners.decl.dec("cpu_ns_per_completion", runners.decl.fraction(task_ns, n, 3u64)),
+        )
+        list.push(mut metrics, runners.decl.whole("context_switches", switches))
+        list.push(mut metrics, runners.decl.whole("cpu_migrations", migrations))
+        list.push(mut metrics, runners.decl.whole("page_faults", faults))
+        if k_ns > wall_ns {
+            return Error(string.from("stderr's kernel interval is longer than the process"))
+        }
+        k_ns
+    }
+    list.push(mut metrics, runners.decl.whole("peak_rss_bytes", rss.bytes))
+    let decls = if c.case.shape == Service {
+        service_metrics()
+    } else {
+        work_metrics()
+    }
+    model.wire.check_metrics(decls, metrics) ?=> |e| runners.decl.schema_text(e)
+    let mut raw = "\(engine)\u{1f}\(a.counts)\u{1f}\(a.stdout)\u{1f}\(a.allowed)\u{1f}\(cpuinfo)"
+    if let Some(t) = outcomes_text {
+        string.push(mut raw, "\u{1f}\(t)")
+    }
+    Ok(Observed(
+        row: clone(c.row),
+        engine: clone(engine),
+        width: c.width,
+        mask: cpus,
+        window_milli: if c.case.shape == Service {
+            concurrency
+        } else {
+            int.saturating_sub(task_ns, wall_ns - span_ns) * 1000u64 / span_ns
+        },
+        kernel_ns: span_ns,
+        metrics: metrics,
+        method: method(c, engine, image, hardware, decls),
+        evidence: std.sha256.hex(string.as_bytes(raw)),
+    ))
+}
+
+/// Verifies one cell's Hirsel arm and, when present, its live Go arm on the same mask.
+pub fn verify_run(c: Cell, pin: String, r: Run) -> Result[List[Observed], String] {
+    let h = verify(c, pin, r.cpuinfo, "hirsel", r.hirsel, r.outcomes) ?=> |e| "\(c.row): \(e)"
+    let mut out: List[Observed] = [clone(h)]
+    if let Some(g) = r.go {
+        let o = verify(c, pin, r.cpuinfo, "go", g, r.outcomes) ?=> |e| "\(c.row) go: \(e)"
+        if o.mask != h.mask {
+            return Error("\(c.row): the Go arm ran on another mask than the Hirsel arm")
+        }
+        list.push(mut out, take o)
+    }
+    Ok(out)
+}
+
+/// A batch's parallelism witness: at every parallel width a policy measured, the Hirsel
+/// witness's kernel-interval concurrency (Observed.window_milli) must reach PARALLEL_MILLI and
+/// the local control's must stay below it. If the control reaches it, the bound cannot tell one
+/// unit (or idle workers spinning) from parallel work and the batch is refused.
+/// Returns one line per width.
+pub fn witnessed(obs: List[Observed]) -> Result[String, String] {
+    let mut text = string.new()
+    let mut checked: List[(String, u64)] = list.new()
+    for o in obs {
+        let Some(c) = cell(o.row) else {
+            continue
+        }
+        if o.engine != "hirsel"
+            || c.width < 2u64
+            || list.contains(checked, (clone(c.policy), c.width)) {
+            continue
+        }
+        list.push(mut checked, (clone(c.policy), c.width))
+        let mut witness: Option[u64] = None
+        let mut control: Option[u64] = None
+        for x in obs {
+            if x.engine != "hirsel" {
+                continue
+            }
+            if x.row == row_of(c.policy, WITNESS, WITNESS_GRAIN, c.width) {
+                witness = Some(x.window_milli)
+            }
+            if x.row == row_of(c.policy, CONTROL, WITNESS_GRAIN, c.width) {
+                control = Some(x.window_milli)
+            }
+        }
+        let (Some(w), Some(l)) = (witness, control) else {
+            return Error("\(c.policy) width \(c.width) has no witness and local control beside it")
+        }
+        if l >= PARALLEL_MILLI {
+            return Error(
+                "\(c.policy) width \(c.width): the one-unit control reached concurrency \(runners.decl.fraction(l, 1000u64, 3u64)), so the witness cannot tell parallel work",
+            )
+        }
+        if w < PARALLEL_MILLI {
+            return Error(
+                "\(c.policy) width \(c.width): the witness ran at concurrency \(runners.decl.fraction(w, 1000u64, 3u64)), no parallel execution",
+            )
+        }
+        string.push(
+            mut text, "\(c.policy) w\(c.width): witness concurrency \(runners.decl.fraction(w, 1000u64, 3u64)), local control \(runners.decl.fraction(l, 1000u64, 3u64))\n",
+        )
+    }
+    Ok(text)
+}
+
+// ---- the scaling report -----------------------------------------------------------------------
+
+/// The report over one commit's kernel_ns medians by (row, engine) and the rows it measured: per policy, case and
+/// grain, each width's absolute time, Tpool(1)/Tpool(p), efficiency, speedup against direct
+/// serial (calibrate at the same grain, per completion), the live Go peer's time and the
+/// grain crossover where the pool first beats serial; then every cell measured at `base`
+/// and missing here. Returns the text and the number of missing cells.
+pub fn report(
+    head: List[(String, String, u64)],
+    head_rows: List[String],
+    base_rows: List[String],
+) -> (String, u64) {
+    let mut text = string.new()
+    let mut seen: List[(String, String, u64)] = list.new()
+    let mut curves: List[(String, String)] = list.new()
+    for (row, engine, _) in head {
+        let Some(c) = cell(row) else {
+            continue
+        }
+        if engine != "hirsel" || c.case.shape != Pool {
+            continue
+        }
+        let key = (clone(c.policy), clone(c.case.name), c.grain)
+        if list.contains(seen, key) {
+            continue
+        }
+        list.push(mut seen, take key)
+        if !list.contains(curves, (clone(c.policy), clone(c.case.name))) {
+            list.push(mut curves, (clone(c.policy), clone(c.case.name)))
+        }
+        let t1 = time_of(head, row_of(c.policy, c.case.name, c.grain, 1u64), "hirsel")
+        let serial = serial_ns(head, c.policy, c.case, c.grain)
+        string.push(mut text, "\(c.policy) \(c.case.name) g\(c.grain):")
+        for w in widths() {
+            let Some(tp) = time_of(head, row_of(c.policy, c.case.name, c.grain, w), "hirsel") else {
+                continue
+            }
+            string.push(mut text, " w\(w) \(tp) ns")
+            if let Some(t) = t1 {
+                let milli = t * 1000u64 / tp
+                string.push(
+                    mut text, " x\(runners.decl.fraction(milli, 1000u64, 3u64)) eff \(runners.decl.fraction(milli, w * 10u64, 1u64))%",
+                )
+            }
+            if let Some(s) = serial {
+                string.push(mut text, " vs-serial x\(runners.decl.fraction(s, tp, 3u64))")
+            }
+            if let Some(g) = time_of(head, row_of(c.policy, c.case.name, c.grain, w), "go") {
+                string.push(
+                    mut text, " go \(g) ns hirsel/go x\(runners.decl.fraction(tp, g, 3u64))",
+                )
+            }
+        }
+        string.push(mut text, "\n")
+    }
+    for (policy, name) in curves {
+        let c = option.unwrap(find_case(name))
+        for w in widths() {
+            for g in grains() {
+                let (
+                    Some(tp),
+                    Some(s),
+                ) = (
+                    time_of(head, row_of(policy, name, g, w), "hirsel"),
+                    serial_ns(head, policy, c, g),
+                ) else {
+                    continue
+                }
+                if s >= tp {
+                    string.push(
+                        mut text, "crossover \(policy) \(name) w\(w): the pool beats direct serial from grain \(g)\n",
+                    )
+                    break
+                }
+            }
+        }
+    }
+    let mut missing = 0u64
+    for r in base_rows {
+        if cell(r) == None {
+            continue
+        }
+        if !list.contains(head_rows, r) {
+            missing += 1u64
+            string.push(mut text, "MISSING \(r): measured at base, absent at head\n")
+        }
+    }
+    (text, missing)
+}
+
+/// Direct serial time for a case's completions at a grain: calibrate's time per completion.
+fn serial_ns(
+    head: List[(String, String, u64)],
+    policy: String,
+    c: Case,
+    grain: u64,
+) -> Option[u64] {
+    let ns = time_of(head, row_of(policy, "calibrate", grain, 1u64), "hirsel")?
+    let cal = find_case("calibrate")?
+    Some(ns * completed(c) / completed(cal))
+}
+
+fn time_of(head: List[(String, String, u64)], row: String, engine: String) -> Option[u64] {
+    for (r, e, ns) in head {
+        if r == row && e == engine {
+            return Some(ns)
+        }
+    }
+    None
+}

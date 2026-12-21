@@ -1,0 +1,372 @@
+// Laws of the multicore cells: the xorshift oracle against the design's hand-derived wave
+// sums, the per-ID permutation, the mask, the parallelism witness and service accounting.
+
+fn refused[T](r: Result[T, String], needle: String, what: String) -> Result[(), String] {
+    match r {
+        Ok(_) => Error("\(what) was accepted"),
+        Error(e) => if !string.contains(e, needle) {
+            Error("\(what) was refused for the wrong reason: \(e)")
+        } else {
+            Ok(())
+        },
+    }
+}
+
+@test
+fn the_oracle_gives_the_documented_sum_of_a_sixteen_seed_wave_at_every_grain() -> Result[
+    (),
+    String,
+] {
+    // Independently recomputed: seeds 1..16, shifts 13, 7, 17, summed mod 2^64.
+    let want: List[
+        (u64, u64),
+    ] = [
+        (0u64, 136u64),
+        (64u64, 775165198865712977u64),
+        (640u64, 5530957477212872070u64),
+        (6400u64, 8544098401616310247u64),
+        (64000u64, 7717620291084393135u64),
+    ]
+    for (grain, sum) in want {
+        let mut got = 0u64
+        for id in 1u64 .. 17u64 {
+            got = int.wrapping_add(got, multicore.kernel(id, grain))
+        }
+        if got != sum {
+            return Error("grain \(grain): the wave sums to \(got), not \(sum)")
+        }
+    }
+    Ok(())
+}
+
+fn wave(ids: List[u64]) -> String {
+    let mut out = string.new()
+    for id in ids {
+        string.push(mut out, "\(id) \(id) 1\n")
+    }
+    string.push(mut out, "16 136\n")
+    out
+}
+
+fn one_wave() -> multicore.Case {
+    let mut c = option.unwrap(multicore.find_case("independent16"))
+    c.count = 1u64
+    c
+}
+
+@test
+fn duplicate_ids_with_the_same_count_and_sum_are_refused() -> Result[(), String] {
+    let c = one_wave()
+    let mut ids: List[u64] = list.new()
+    for id in 1u64 .. 17u64 {
+        list.push(mut ids, id)
+    }
+    // Unordered completions are fine.
+    list.reverse(mut ids)
+    let n = multicore.completions(c, 0u64, wave(ids))?
+    if n != 16u64 {
+        return Error("a full wave counted \(n) completions")
+    }
+    // IDs 2 and 3 replace 1 and 4: still 16 lines summing to 136.
+    let mut dup: List[u64] = [2u64, 2u64, 3u64, 3u64]
+    for id in 5u64 .. 17u64 {
+        list.push(mut dup, id)
+    }
+    refused(multicore.completions(c, 0u64, wave(dup)), "twice", "IDs 2,3 in place of 1,4")?
+    // A wrong stage or a wrong value with a matching receipt is refused too.
+    let mut staged = string.new()
+    for id in 1u64 .. 16u64 {
+        string.push(mut staged, "\(id) \(id) 1\n")
+    }
+    string.push(mut staged, "16 16 8\n16 136\n")
+    refused(multicore.completions(c, 0u64, staged), "stages", "a wrong stage")?
+    refused(
+        multicore.completions(c, 64u64, wave(ids)),
+        "kernel gives",
+        "grain-0 values at grain 64",
+    )
+}
+
+fn cpuinfo(cores: List[(u64, u64)], model: String) -> String {
+    let mut out = string.new()
+    for i in 0u64 .. list.len(cores) {
+        let (pk, core) = cores[i]
+        string.push(
+            mut out, "processor\t: \(i)\nvendor_id\t: AuthenticAMD\ncpu family\t: 25\nmodel\t\t: 33\nmodel name\t: \(model)\nstepping\t: 0\nmicrocode\t: 0xa201016\nphysical id\t: \(pk)\ncore id\t\t: \(core)\nflags\t\t: fpu sse\n\n",
+        )
+    }
+    out
+}
+
+/// Four cores with two SMT threads each: CPU i is core i % 4.
+fn smt8() -> String {
+    let mut cs: List[(u64, u64)] = list.new()
+    for i in 0u64 .. 8u64 {
+        list.push(mut cs, (0u64, i % 4u64))
+    }
+    cpuinfo(cs, "Test CPU")
+}
+
+@test
+fn a_mask_must_be_exactly_the_width_on_distinct_physical_cores() -> Result[(), String] {
+    let info = smt8()
+    let got = multicore.mask("Cpus_allowed_list:\t0-1\n", info, 2u64)?
+    if got != [0u64, 1u64] {
+        return Error(string.from("the allowed list was misread"))
+    }
+    refused(multicore.mask("0,4\n", info, 2u64), "SMT siblings", "a core's two threads")?
+    refused(multicore.mask("0-2\n", info, 2u64), "confined to 3", "a wider mask")?
+    refused(multicore.mask("0-7\n", info, 8u64), "unsupported", "eight workers on four cores")
+}
+
+fn line(value: String, event: String, runtime: u64) -> String {
+    "\(value);;\(event);\(runtime);100.00;;\n"
+}
+
+/// COUNTS of a run whose CPU time is `task_ns` over `wall_ns`.
+fn counts(task_ns: u64, wall_ns: u64) -> String {
+    "\(line("5000", "instructions:u", task_ns))\(line("4000", "cycles:u", task_ns))\(task_ns / 1000000u64).00;msec;task-clock;\(task_ns);100.00;;\n\(line("3", "context-switches", task_ns))\(line("0", "cpu-migrations", task_ns))\(line("120", "page-faults", task_ns))\(line("\(wall_ns)", "duration_time", 1u64))"
+}
+
+fn arm(task_ns: u64, wall_ns: u64, allowed: String) -> multicore.Arm {
+    let mut ids: List[u64] = list.new()
+    for id in 1u64 .. 17u64 {
+        list.push(mut ids, id)
+    }
+    multicore.Arm(
+        stdout: wave(ids),
+        stderr: "kernel-ns=\(wall_ns / 2u64)\n",
+        counts: counts(task_ns, wall_ns),
+        allowed: clone(allowed),
+        image: "0000000000000000000000000000000000000000000000000000000000000001",
+        time: "2048\n",
+        gomaxprocs: None,
+    )
+}
+
+fn sixteen() -> String {
+    let mut cs: List[(u64, u64)] = list.new()
+    for i in 0u64 .. 16u64 {
+        list.push(mut cs, (0u64, i))
+    }
+    cpuinfo(cs, "Test CPU")
+}
+
+fn pin(info: String) -> String {
+    host.evidence.hardware(option.unwrap(result.ok(host.machine.parse_cpuinfo(info))))
+}
+
+fn at(row: String) -> multicore.Cell {
+    let mut c = option.unwrap(multicore.cell(row))
+    c.case = one_wave()
+    c
+}
+
+@test
+fn evidence_from_other_hardware_or_beyond_its_mask_is_refused() -> Result[(), String] {
+    let info = sixteen()
+    let c = at(multicore.row_of("quick", "independent256", 0u64, 8u64))
+    let o = multicore.verify(
+        c,
+        pin(info),
+        info,
+        "hirsel",
+        arm(4000000u64, 1000000u64, "0-7\n"),
+        None,
+    )?
+    // 4 ms of CPU, 1 ms of wall, a 0.5 ms kernel interval: at most 0.5 ms of CPU falls outside
+    // it, so at least 3.5 ms is inside: 7 CPUs busy, though the whole process shows only 4.
+    if o.window_milli != 7000u64 {
+        return Error("4 ms of CPU with 0.5 ms outside a 0.5 ms interval is not 7 CPUs in it")
+    }
+    // The same host's hardware re-pinned: another CPU model behind the same id.
+    let other = pin(cpuinfo([(0u64, 0u64)], "Other CPU"))
+    refused(
+        multicore.verify(c, other, info, "hirsel", arm(4000000u64, 1000000u64, "0-7\n"), None),
+        "stale hardware",
+        "a stale hardware pin",
+    )?
+    // Nine CPUs of time per wall second on an eight-CPU mask: the mask did not hold.
+    refused(
+        multicore.verify(c, pin(info), info, "hirsel", arm(9000000u64, 1000000u64, "0-7\n"), None),
+        "did not hold",
+        "CPU time beyond the mask",
+    )
+}
+
+fn seen(row: String, milli: u64) -> multicore.Observed {
+    multicore.Observed(
+        row: clone(row),
+        engine: "hirsel",
+        width: 8u64,
+        mask: list.new(),
+        window_milli: milli,
+        kernel_ns: 1u64,
+        metrics: list.new(),
+        method: model.identity.Method(
+            workload: string.new(),
+            corpus: string.new(),
+            metrics: list.new(),
+            oracle: string.new(),
+            timing: string.new(),
+            build: string.new(),
+            pins: list.new(),
+        ),
+        evidence: string.new(),
+    )
+}
+
+@test
+fn a_batch_proves_parallelism_only_when_its_one_unit_control_cannot() -> Result[(), String] {
+    let work = seen(multicore.row_of("quick", "fanin", 640u64, 8u64), 6000u64)
+    let witness = multicore.row_of("quick", multicore.WITNESS, multicore.WITNESS_GRAIN, 8u64)
+    let control = multicore.row_of("quick", multicore.CONTROL, multicore.WITNESS_GRAIN, 8u64)
+    if multicore.controls_for([clone(work.row)]) != [clone(witness), clone(control)] {
+        return Error(string.from("a width-8 cell does not bring its witness and control"))
+    }
+    let _ = multicore.witnessed([clone(work), seen(witness, 2200u64), seen(control, 1000u64)])?
+    refused(
+        multicore.witnessed([clone(work), seen(witness, 2200u64), seen(control, 1600u64)]),
+        "cannot tell",
+        "a control that looks parallel",
+    )?
+    refused(
+        multicore.witnessed([clone(work), seen(witness, 1100u64), seen(control, 1000u64)]),
+        "no parallel execution",
+        "a serial witness",
+    )?
+    refused(multicore.witnessed([clone(work)]), "no witness", "a width-8 batch without controls")
+}
+
+fn trace(head: String, rows: List[(u64, u64, String, String)]) -> String {
+    let mut out = clone(head)
+    for (id, sender, outcome, latency) in rows {
+        string.push(mut out, "\(id) \(sender) \(outcome) \(latency)\n")
+    }
+    out
+}
+
+@test
+fn service_outcomes_are_disjoint_and_sum_to_the_offered_work() -> Result[(), String] {
+    let head = "deadline-ns 100\nsender 1 2\nsender 2 2\n"
+    let ok = trace(
+        head,
+        [
+            (1u64, 1u64, "on_time", "50"),
+            (2u64, 2u64, "late", "150"),
+            (3u64, 1u64, "refusal", "-"),
+            (4u64, 2u64, "on_time", "90"),
+        ],
+    )
+    let a = multicore.outcomes(ok)?
+    if (a.on_time, a.late, a.refusal) != (2u64, 1u64, 1u64)
+        || a.senders != [(2u64, 1u64), (2u64, 1u64)] {
+        return Error(string.from("outcomes were miscounted"))
+    }
+    refused(
+        multicore
+            .outcomes(trace(
+            head,
+            [
+                (1u64, 1u64, "on_time", "50"),
+                (2u64, 2u64, "generator_miss", "-"),
+                (3u64, 1u64, "on_time", "50"),
+                (4u64, 2u64, "on_time", "50"),
+            ],
+        )),
+        "load point is invalid",
+        "a generator miss",
+    )?
+    refused(
+        multicore
+            .outcomes(trace(
+            head,
+            [
+                (1u64, 1u64, "on_time", "50"),
+                (1u64, 2u64, "on_time", "50"),
+                (3u64, 1u64, "on_time", "50"),
+                (4u64, 2u64, "on_time", "50"),
+            ],
+        )),
+        "twice",
+        "a duplicated completion",
+    )?
+    refused(
+        multicore
+            .outcomes(trace(
+            head,
+            [
+                (1u64, 1u64, "on_time", "50"),
+                (2u64, 1u64, "on_time", "50"),
+                (3u64, 1u64, "on_time", "50"),
+                (4u64, 2u64, "on_time", "50"),
+            ],
+        )),
+        "accounted",
+        "a sender charged another's requests",
+    )?
+    refused(
+        multicore
+            .outcomes(trace(head, [(1u64, 1u64, "on_time", "50"), (2u64, 2u64, "late", "150")])),
+        "outcomes for 4 offered",
+        "unaccounted offered work",
+    )?
+    refused(
+        multicore
+            .outcomes(trace(
+            head,
+            [
+                (1u64, 1u64, "on_time", "150"),
+                (2u64, 2u64, "on_time", "50"),
+                (3u64, 1u64, "on_time", "50"),
+                (4u64, 2u64, "on_time", "50"),
+            ],
+        )),
+        "deadline",
+        "a late request counted on time",
+    )
+}
+
+@test
+fn latency_percentiles_are_nearest_rank_and_p999_needs_ten_thousand_successes() -> Result[
+    (),
+    String,
+] {
+    let mut xs: List[u64] = list.new()
+    for i in 1u64 .. 101u64 {
+        list.push(mut xs, i)
+    }
+    let got = (
+        multicore.percentile(xs, 500u64),
+        multicore.percentile(xs, 950u64),
+        multicore.percentile(xs, 990u64),
+        multicore.percentile(xs, 999u64),
+    )
+    if got != (50u64, 95u64, 99u64, 100u64) {
+        return Error(string.from("nearest-rank percentiles of 1..100 are wrong"))
+    }
+    for (n, want) in [(9999u64, false), (10000u64, true)] {
+        let mut text = "deadline-ns 1000000\nsender 1 \(n)\n"
+        for id in 1u64 .. n + 1u64 {
+            string.push(mut text, "\(id) 1 on_time \(id)\n")
+        }
+        let a = multicore.outcomes(text)?
+        let c = option
+            .unwrap(multicore.cell(multicore.row_of("service", "sockets64", 640u64, 8u64)))
+        let mut c = clone(c)
+        c.case.count = n
+        c.case.lanes = 1u64
+        let info = sixteen()
+        let mut x = arm(8000000u64, 1000000u64, "0-7\n")
+        x.stdout = "\(n) 0\n"
+        let o = multicore.verify(c, pin(info), info, "hirsel", x, Some(text))?
+        let mut has = false
+        for m in o.metrics {
+            has = has || m.name == "p999_ns"
+        }
+        if has != want || a.offered != n {
+            return Error("\(n) successes: p99.9 reported is \(has)")
+        }
+    }
+    Ok(())
+}

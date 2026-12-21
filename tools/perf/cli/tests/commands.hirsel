@@ -660,6 +660,7 @@ fn hostcal_samples_come_only_from_the_host_that_pins_their_hardware() -> Result[
 fn arm(method: String, instructions: u64, cycles: u64, ns: u64) -> commands.Verified {
     commands.Verified(
         row: EMPTY_ROW,
+        engine: "hirsel",
         method: clone(method),
         metrics: [
             runners.decl.whole("instructions", instructions),
@@ -1078,4 +1079,251 @@ fn checkpoint_cache_tier_and_loaded_read_reports_parse_through_store_records_and
         }
     }
     Ok(())
+}
+
+// ---- multicore --------------------------------------------------------------------------------
+
+fn mc_cpuinfo(model: String) -> String {
+    let mut out = string.new()
+    for i in 0u64 .. 16u64 {
+        string.push(
+            mut out, "processor\t: \(i)\nvendor_id\t: AuthenticAMD\ncpu family\t: 25\nmodel\t\t: 33\nmodel name\t: \(model)\nstepping\t: 0\nmicrocode\t: 0xa201016\nphysical id\t: 0\ncore id\t\t: \(i)\nflags\t\t: fpu sse\n\n",
+        )
+    }
+    out
+}
+
+fn mc_line(value: u64, event: String, runtime: u64) -> String {
+    "\(value);;\(event);\(runtime);100.00;;\n"
+}
+
+/// One arm whose CPU time is `task_ns` over `wall_ns`, its kernel region half the wall.
+fn mc_arm(task_ns: u64, wall_ns: u64, width: u64, stdout: String) -> suites.multicore.Arm {
+    suites.multicore.Arm(
+        stdout: clone(stdout),
+        stderr: "kernel-ns=\(wall_ns / 2u64)\n",
+        counts: "\(mc_line(5000u64, "instructions:u", task_ns))\(mc_line(4000u64, "cycles:u", task_ns))1.00;msec;task-clock;\(task_ns);100.00;;\n\(mc_line(3u64, "context-switches", task_ns))\(mc_line(0u64, "cpu-migrations", task_ns))\(mc_line(120u64, "page-faults", task_ns))\(mc_line(wall_ns, "duration_time", 1u64))",
+        allowed: "0-\(width - 1u64)\n",
+        image: "0000000000000000000000000000000000000000000000000000000000000001",
+        time: "2048\n",
+        gomaxprocs: None,
+    )
+}
+
+/// A cell as declared, its work shrunk to one 16-seed wave at grain 0 (a service cell to two
+/// senders of four requests), so the law reads the ledger path rather than the oracle.
+fn mc_cell(policy: String, name: String, grain: u64, width: u64) -> suites.multicore.Cell {
+    let row = suites.multicore.row_of(policy, name, grain, width)
+    let mut c = option.unwrap(suites.multicore.cell(row))
+    if c.case.shape == Service {
+        c.case.count = 4u64
+        c.case.lanes = 2u64
+    } else {
+        c.case = option.unwrap(suites.multicore.find_case("independent16"))
+        c.case.count = 1u64
+        c.grain = 0u64
+    }
+    c
+}
+
+fn mc_wave() -> String {
+    let mut out = string.new()
+    for id in 1u64 .. 17u64 {
+        string.push(mut out, "\(id) \(id) 1\n")
+    }
+    string.push(mut out, "16 136\n")
+    out
+}
+
+/// Two senders of four requests: (sender, outcome, latency) in request order.
+fn mc_outcomes(rs: List[(u64, String, String)]) -> String {
+    let mut out = string.from("deadline-ns 100\nsender 1 4\nsender 2 4\n")
+    for i in 0u64 .. list.len(rs) {
+        let (s, o, l) = rs[i]
+        string.push(mut out, "\(i + 1u64) \(s) \(o) \(l)\n")
+    }
+    out
+}
+
+fn mc_on(sender: u64) -> (u64, String, String) {
+    (sender, string.from("on_time"), string.from("10"))
+}
+
+fn mc_late(sender: u64) -> (u64, String, String) {
+    (sender, string.from("late"), string.from("150"))
+}
+
+fn mc_seen(
+    c: suites.multicore.Cell,
+    info: String,
+    task_ns: u64,
+    wall_ns: u64,
+    outcomes: Option[String],
+) -> Result[suites.multicore.Observed, String] {
+    let pin = host
+        .evidence
+        .hardware(option.unwrap(result.ok(host.machine.parse_cpuinfo(mc_cpuinfo("Test CPU")))))
+    let stdout = if c.case.shape == Service {
+        string.from("8 0\n")
+    } else {
+        mc_wave()
+    }
+    suites.multicore.verify(
+        c,
+        pin,
+        info,
+        "hirsel",
+        mc_arm(task_ns, wall_ns, c.width, stdout),
+        outcomes,
+    )
+}
+
+/// The witness and local control of both policies at width 8.
+fn mc_controls(info: String) -> Result[List[suites.multicore.Observed], String] {
+    let mut out: List[suites.multicore.Observed] = list.new()
+    for policy in ["quick", "service"] {
+        let w = mc_cell(policy, suites.multicore.WITNESS, suites.multicore.WITNESS_GRAIN, 8u64)
+        list.push(mut out, mc_seen(w, info, 2000000u64, 1000000u64, None)?)
+        let l = mc_cell(policy, suites.multicore.CONTROL, suites.multicore.WITNESS_GRAIN, 8u64)
+        list.push(mut out, mc_seen(l, info, 1000000u64, 1000000u64, None)?)
+    }
+    Ok(out)
+}
+
+fn mc_record(
+    mut s: ledger.fold.State,
+    commit: String,
+    obs: List[suites.multicore.Observed],
+) -> Result[(), String] {
+    let (
+        rs,
+        _,
+    ) = commands.multicore_records(
+        s,
+        "cat-1",
+        registry.rows(),
+        commit,
+        "box-1",
+        1766000000u64,
+        obs,
+    )?
+    for r in rs {
+        ledger.fold.apply(mut s, r) ?=> |e| "\(r[0u64]): \(ledger.fold.error_text(e))"
+    }
+    Ok(())
+}
+
+@test
+fn compare_exposes_each_multicore_fault_that_the_aggregates_hide() -> Result[(), String] {
+    let info = mc_cpuinfo("Test CPU")
+    let fanin1 = mc_cell("quick", "fanin", 0u64, 1u64)
+    let fanin8 = mc_cell("quick", "fanin", 0u64, 8u64)
+    let pair8 = mc_cell("quick", "single_pair", 0u64, 8u64)
+    let starved = mc_cell("service", "sockets64", 640u64, 8u64)
+    let missed = mc_cell("service", "sockets1024", 640u64, 8u64)
+    let fair = mc_outcomes([
+        mc_on(1u64),
+        mc_on(1u64),
+        mc_on(1u64),
+        mc_late(1u64),
+        mc_on(2u64),
+        mc_on(2u64),
+        mc_on(2u64),
+        mc_late(2u64),
+    ])
+    // Same six on time and two late, so the same throughput, late share and percentiles;
+    // sender 2 now gets half its requests through on time.
+    let unfair = mc_outcomes([
+        mc_on(1u64),
+        mc_on(1u64),
+        mc_on(1u64),
+        mc_on(1u64),
+        mc_on(2u64),
+        mc_on(2u64),
+        mc_late(2u64),
+        mc_late(2u64),
+    ])
+    let mut punctual: List[(u64, String, String)] = list.new()
+    let mut tardy: List[(u64, String, String)] = list.new()
+    for i in 0u64 .. 8u64 {
+        let s = 1u64 + i / 4u64
+        list.push(mut punctual, mc_on(s))
+        // The median request stays 10 ns; two of eight now miss the deadline.
+        if i == 3u64 || i == 7u64 {
+            list.push(mut tardy, mc_late(s))
+        } else {
+            list.push(mut tardy, mc_on(s))
+        }
+    }
+    let mut base = mc_controls(info)?
+    list.push(mut base, mc_seen(fanin1, info, 1000000u64, 2000000u64, None)?)
+    list.push(mut base, mc_seen(fanin8, info, 8000000u64, 1000000u64, None)?)
+    list.push(mut base, mc_seen(pair8, info, 4000000u64, 1000000u64, None)?)
+    list.push(mut base, mc_seen(starved, info, 4000000u64, 1000000u64, Some(fair))?)
+    list.push(mut base, mc_seen(missed, info, 4000000u64, 1000000u64, Some(mc_outcomes(punctual)))?)
+    // Head: fanin at width 1 was not measured; fanin at width 8 takes the same wall with a
+    // worker stalled (half the CPU time); single_pair burns twice the CPU for the same wall.
+    let mut head = mc_controls(info)?
+    list.push(mut head, mc_seen(fanin8, info, 4000000u64, 1000000u64, None)?)
+    list.push(mut head, mc_seen(pair8, info, 8000000u64, 1000000u64, None)?)
+    list.push(mut head, mc_seen(starved, info, 4000000u64, 1000000u64, Some(unfair))?)
+    list.push(mut head, mc_seen(missed, info, 4000000u64, 1000000u64, Some(mc_outcomes(tardy)))?)
+    let mut s = ledger.fold.empty()
+    mc_record(mut s, A, base)?
+    mc_record(mut s, B, head)?
+    let b = commands.cells_at(s, A)
+    let h = commands.cells_at(s, B)
+    let mut rows: List[String] = list.new()
+    for r in registry.rows() {
+        list.push(mut rows, clone(r.id))
+    }
+    let executed = control.series.executed(s, registry.rows(), rows, B)
+    let (c, _) = control.series.count(registry.rows(), s.admissions, rows, executed, b, h)
+    let want: List[
+        (String, bool),
+    ] = [
+        ("\(starved.row)/min_sender_on_time", true),
+        ("\(starved.row)/useful_per_s", false),
+        ("\(starved.row)/p50_ns", false),
+        ("\(missed.row)/late_share", true),
+        ("\(missed.row)/p99_ns", true),
+        ("\(missed.row)/p50_ns", false),
+        ("\(fanin8.row)/concurrency", true),
+        ("\(fanin8.row)/wall_ns", false),
+        ("\(fanin8.row)/kernel_ns", false),
+        ("\(pair8.row)/cpu_ns_per_completion", true),
+        ("\(pair8.row)/wall_ns", false),
+    ]
+    for (name, regressed) in want {
+        if list.contains(c.regressed, name) != regressed {
+            return Error("\(name) regressed: \(!regressed), expected \(regressed)")
+        }
+    }
+    let (text, missing) = commands.multicore_report(b, h)
+    if missing != 1u64 || !string.contains(text, "MISSING \(fanin1.row)") {
+        return Error("the unmeasured width was not reported missing:\n\(text)")
+    }
+    // A duplicated completion and evidence from re-pinned hardware never reach the ledger.
+    let mut dup = string.from("deadline-ns 100\nsender 1 4\nsender 2 4\n")
+    for i in 0u64 .. 8u64 {
+        // Request 1 completes twice and request 2 never: still eight on-time lines.
+        let id = if i == 1u64 {
+            1u64
+        } else {
+            i + 1u64
+        }
+        string.push(mut dup, "\(id) \(1u64 + i / 4u64) on_time 10\n")
+    }
+    match mc_seen(missed, info, 4000000u64, 1000000u64, Some(dup)) {
+        Ok(_) => return Error(string.from("a duplicated completion was recorded")),
+        Error(_) => (),
+    }
+    match mc_seen(fanin8, mc_cpuinfo("Other CPU"), 8000000u64, 1000000u64, None) {
+        Ok(_) => Error(string.from("evidence from other hardware was recorded")),
+        Error(e) => if string.contains(e, "stale hardware") {
+            Ok(())
+        } else {
+            Error("other hardware was refused for the wrong reason: \(e)")
+        },
+    }
 }

@@ -1516,6 +1516,39 @@ pub fn delta_line(d: control.series.Delta) -> String {
     "\(tag(d.standing)) \(d.series): \(shown(d.base)) (n=\(d.support.0)) -> \(shown(d.head)) (n=\(d.support.1)) \(d.unit)\n"
 }
 
+/// The multicore scaling report of the head commit's kernel_ns medians and the cells the base
+/// measured that the head lacks (suites.multicore.report).
+pub fn multicore_report(
+    b: Map[String, control.series.Point],
+    h: Map[String, control.series.Point],
+) -> (String, u64) {
+    let mut head: List[(String, String, u64)] = list.new()
+    for (_, p) in h {
+        if p.metric != "kernel_ns" || suites.multicore.cell(p.row) == None {
+            continue
+        }
+        let Some(m) = control.series.median(p.values) else {
+            continue
+        }
+        if let Ok(ns) = int.parse_uint(m, 10) {
+            list.push(mut head, (clone(p.row), clone(p.newest.engine), ns))
+        }
+    }
+    let mut measured: List[String] = list.new()
+    for (_, p) in h {
+        if !list.contains(measured, p.row) {
+            list.push(mut measured, clone(p.row))
+        }
+    }
+    let mut base_rows: List[String] = list.new()
+    for (_, p) in b {
+        if !list.contains(base_rows, p.row) {
+            list.push(mut base_rows, clone(p.row))
+        }
+    }
+    suites.multicore.report(head, measured, base_rows)
+}
+
 /// Compares the verified observations of two commits series by series, over every row
 /// either commit measured, and states the independent counts.
 pub fn compare(env: Env, base: String, head: String) -> Result[Report, Fail] waits {
@@ -1530,6 +1563,13 @@ pub fn compare(env: Env, base: String, head: String) -> Result[Report, Fail] wai
         string.push(mut text, delta_line(d))
     }
     string.push(mut text, "\(control.series.counts_text(c))\n")
+    let (scaling, missing) = multicore_report(b, h)
+    string.push(mut text, scaling)
+    if missing > 0u64 {
+        return Error(Regression(
+            "\(text)\(missing) multicore cells measured at \(base) are missing at \(head)\n",
+        ))
+    }
     if c.gated == 0u64 {
         return Error(Unavailable(
             "no series is shared by \(base) and \(head) under one method, host, engine and arm and gated\n\(text)",
@@ -1849,6 +1889,8 @@ pub fn built(workload: String, response: String) -> Result[suites.sr.Build, Stri
 /// the raw evidence the metrics came from.
 pub type Verified: key {
     row: String,
+    /// The engine that ran it: hirsel, or a live peer such as go.
+    engine: String,
     method: String,
     metrics: List[model.wire.Metric],
     evidence: String
@@ -1903,6 +1945,7 @@ fn verify_store(x: StoreRun, commit: String) -> Result[Verified, String] {
     }
     Ok(Verified(
         row: clone(x.row),
+        engine: string.from("hirsel"),
         method: method_of(x.row, m, commit)?,
         metrics: metrics,
         evidence: std.sha256.hex(string.as_bytes("\(x.counts)\(x.report)")),
@@ -1985,6 +2028,7 @@ fn verify_hostcal(
     let m = suites.hostcal.method(c, x.image)?
     Ok(Verified(
         row: clone(x.row),
+        engine: string.from("hirsel"),
         method: method_of(x.row, m, commit)?,
         metrics: metrics,
         evidence: std
@@ -2108,7 +2152,7 @@ pub fn records(
                 "sample",
                 clone(event),
                 clone(x.row),
-                "hirsel",
+                clone(x.engine),
                 clone(arm),
                 ledger.fold.COMPLETE,
                 "",
@@ -2144,7 +2188,13 @@ pub fn records(
             if ordinary {
                 list.push(
                     mut out,
-                    ["publish", clone(attempt), clone(x.row), "hirsel", clone(arm), "\(epoch)"],
+                    [
+                        "publish",
+                        clone(attempt),
+                        clone(x.row),
+                        clone(x.engine),
+                        clone(arm), "\(epoch)",
+                    ],
                 )
             }
             list.push(mut delivery, take event)
@@ -2204,6 +2254,10 @@ fn local_run(
         Error(_) => return Error(Invalid("\(label): no evidence for selected row \(id)")),
     }
     let family = family_of(id)
+    if family == "multicore" {
+        let obs = multicore_cell(dir, "\(label) \(id)", id, pin_of(d, host_id)?)?
+        return Ok(observed(obs[0u64], commit) ?=> |why| Invalid("\(label): \(why)"))
+    }
     let checked = if family == "hostcal" {
         let x = HostcalRun(
             row: clone(id),
@@ -2229,7 +2283,9 @@ fn local_run(
         )
         verify_store(x, commit)
     } else {
-        return Error(Invalid("\(id) takes no local evidence; only store and hostcal rows do"))
+        return Error(Invalid(
+            "\(id) takes no local evidence; only store, hostcal and multicore rows do",
+        ))
     }
     Ok(checked ?=> |why| Invalid("\(label): \(why)"))
 }
@@ -2250,6 +2306,147 @@ fn local_runs(
         list.push(mut out, local_run(d, base, label, id, commit, host_id)?)
     }
     Ok(out)
+}
+
+/// The hardware digest a deployed host pins.
+fn pin_of(d: control.plan.Deployment, host_id: String) -> Result[String, Fail] {
+    let Some(h) = control.plan.host(d, host_id) else {
+        return Error(Invalid("\(host_id) is not a deployed host"))
+    }
+    match h.hardware {
+        Some(x) => Ok(clone(x)),
+        None => Error(Invalid("\(host_id) pins no hardware, so its evidence cannot be checked")),
+    }
+}
+
+fn multicore_arm(dir: Dir, go: bool) -> Result[suites.multicore.Arm, Fail] waits {
+    Ok(suites.multicore.Arm(
+        stdout: need_text(dir, "stdout", 67108864u64)?,
+        stderr: need_text(dir, "stderr", 1048576u64)?,
+        counts: need_text(dir, "counts", 1048576u64)?,
+        allowed: need_text(dir, "allowed", 4096u64)?,
+        image: need_text(dir, "image", 256u64)?,
+        time: need_text(dir, "time", 4096u64)?,
+        gomaxprocs: if go {
+            Some(need_text(dir, "gomaxprocs", 64u64)?)
+        } else {
+            None
+        },
+    ))
+}
+
+/// One multicore cell's evidence directory, verified (suites.multicore.verify_run): the
+/// host's `cpuinfo`; the Hirsel arm's `stdout`, `stderr`, `counts`, `allowed` (the mask the
+/// process saw), `image` (its sha256) and `time` (GNU time `-f %M`); a live Go arm in `go/`
+/// with the same files and `gomaxprocs`; a service cell's generator `outcomes`. A sampled
+/// profile kept beside a timed run refuses it: profiles are read by `inspect profile` only.
+fn multicore_cell(
+    dir: Dir,
+    label: String,
+    id: String,
+    pin: String,
+) -> Result[List[suites.multicore.Observed], Fail] waits {
+    let Some(c) = suites.multicore.cell(id) else {
+        return Error(Invalid("\(label): not a multicore cell"))
+    }
+    for name in ["perf.data", "profile.json"] {
+        if let Ok(_) = std.dir.stat(dir, name) {
+            return Error(Invalid(
+                "\(label): \(name) sits beside the timed run; profile in a separate run",
+            ))
+        }
+    }
+    let go = match std.dir.narrow(dir, "go") {
+        Ok(g) => Some(multicore_arm(g, true)?),
+        Error(_) => None,
+    }
+    let r = suites.multicore.Run(
+        row: clone(id),
+        cpuinfo: need_text(dir, "cpuinfo", 4194304u64)?,
+        hirsel: multicore_arm(dir, false)?,
+        go: go,
+        outcomes: read_text(dir, "outcomes", 67108864u64)?,
+    )
+    Ok(suites.multicore.verify_run(c, pin, r) ?=> |why| Invalid("\(label): \(why)"))
+}
+
+fn observed(o: suites.multicore.Observed, commit: String) -> Result[Verified, String] {
+    Ok(Verified(
+        row: clone(o.row),
+        engine: clone(o.engine),
+        method: method_of(o.row, o.method, commit)?,
+        metrics: clone(o.metrics),
+        evidence: clone(o.evidence),
+    ))
+}
+
+/// The ledger records of one multicore evidence batch: the selected cells plus the witness
+/// and local control at each parallel width they claim, every cell verified on the hardware
+/// the host pins and the batch's parallelism proved (suites.multicore.witnessed). Any refusal
+/// refuses the whole batch before anything is recorded. Returns the records and the witness
+/// lines.
+pub fn multicore_records(
+    s: ledger.fold.State,
+    catalog: String,
+    rows: List[model.catalog.Row],
+    commit: String,
+    host_id: String,
+    now: u64,
+    obs: List[suites.multicore.Observed],
+) -> Result[(List[List[String]], String), String] {
+    let witness = suites.multicore.witnessed(obs)?
+    let mut attempts: List[Attempted] = list.new()
+    for o in obs {
+        list.push(mut attempts, single(observed(o, commit)?))
+    }
+    Ok((
+        records("run", ledger.fold.ORDINARY, s, catalog, rows, commit, host_id, now, attempts)?,
+        witness,
+    ))
+}
+
+fn run_multicore(
+    env: Env,
+    d: control.plan.Deployment,
+    p: control.plan.Plan,
+    selected: List[String],
+    ev: args.Evidence,
+) -> Result[Report, Fail] waits {
+    let label = "run multicore \(ev.dir)"
+    let mut picked = clone(selected)
+    let extra = suites.multicore.controls_for(selected)
+    for r in extra {
+        list.push(mut picked, clone(r))
+    }
+    list.sort(
+        mut picked,
+        fn(a: String, b: String) -> Order {
+            order.compare(a, b)
+        },
+    )
+    admissible(registry.rows(), picked, d, ev.host, picked) ?=> |why| Invalid("\(label): \(why)")
+    let pin = pin_of(d, ev.host)?
+    let base = open_evidence(env, ev.dir)?
+    let mut obs: List[suites.multicore.Observed] = list.new()
+    for id in picked {
+        let dir = match std.dir.narrow(base, id) {
+            Ok(x) => x,
+            Error(_) => return Error(Invalid("\(label): no evidence for cell \(id)")),
+        }
+        for o in multicore_cell(dir, label, id, pin)? {
+            list.push(mut obs, clone(o))
+        }
+    }
+    let l = read(env)?
+    let (
+        recs,
+        witness,
+    ) = multicore_records(l.state, p.hash, registry.rows(), ev.commit, ev.host, env.now, obs)
+        ?=> |why| Invalid("\(label): \(why)")
+    let generation = record_all(env, recs)?
+    Ok(said(
+        "\(witness)recorded \(list.len(obs)) samples of \(list.len(picked)) multicore cells (\(list.len(extra)) witness and control cells added) at \(ev.commit) on \(ev.host), generation \(generation)\n",
+    ))
 }
 
 fn open_evidence(env: Env, dir: String) -> Result[Dir, Fail] waits {
@@ -2287,9 +2484,12 @@ pub fn run(
     }
     let picked = selected(p, Some(prefix))?
     if let Some(ev) = evidence {
+        if suite == "multicore" {
+            return run_multicore(env, d, p, picked, ev)
+        }
         if suite != "store" && suite != "hostcal" {
             return Error(Invalid(
-                "run \(suite) takes no local evidence; only store and hostcal rows do",
+                "run \(suite) takes no local evidence; only store, hostcal and multicore rows do",
             ))
         }
         let base = open_evidence(env, ev.dir)?
