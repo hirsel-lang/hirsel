@@ -2,7 +2,7 @@
 
 Build from the checkout with `hirsel build compiler/hirsel-git-cli --release --output target/hirsel-git`. Run the resulting executable inside a repository or pass a relative directory with `-C`. The process receives its current directory, arguments and standard streams. It has no network or program execution grant.
 
-## Compatibility matrix v10
+## Compatibility matrix v11
 
 The comparison version is Git 2.43.0. Both SHA-1 and SHA-256 are supported. Raw paths in tree objects are preserved byte for byte with `-z`.
 
@@ -22,7 +22,7 @@ The comparison version is Git 2.43.0. Both SHA-1 and SHA-256 are supported. Raw 
 | `branch` | `--show-current` | Prints the current branch, including unborn branches. Detached HEAD produces no output. |
 | `symbolic-ref` | `[-q]` or `--quiet`, optional `--short`, `--recurse` or `--no-recurse`, then `HEAD` or a full ref | Read only. Resolves at most 16 names. Quiet mode exits 1 for a direct or absent reference. |
 | `tag` | No arguments, `-l` or `--list` | Lists all UTF-8 tag names in byte order. Supports loose and packed refs, including symbolic tags. |
-| `ls-tree` | Optional `-z` and one tree or commit | One level. Annotated tags can point to trees or commits. |
+| `ls-tree` | `-r`, `-t`, `-d`, `-z`, `--name-only` or `--name-status`, one tree or commit and optional literal paths | A directory name selects its entry. A trailing slash selects its children. The traversal permits 128 nested directories and 128 MiB of expanded tree paths. |
 
 With `-C`, a linked worktree can use relative `gitdir` and `commondir` paths within the original directory grant. Absolute pointers are unsupported.
 

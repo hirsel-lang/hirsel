@@ -24,16 +24,109 @@ pub fn selected(path: object.Path, roots: List[object.Path]) -> bool noalloc {
     false
 }
 
-fn enter(path: object.Path, roots: List[object.Path]) -> bool noalloc {
-    if selected(path, roots) {
-        return true
+pub type TreePath {
+    path: object.Path,
+    children: bool,
+}
+
+pub type TreeSelection {
+    recursive: bool,
+    show_trees: bool,
+    only_trees: bool,
+    roots: List[TreePath],
+}
+
+type Frame {
+    prefix: Bytes,
+    rows: List[tree.Entry],
+}
+
+pub opaque type TreeWalk {
+    frames: List[Frame],
+    selection: TreeSelection,
+    room: u64,
+}
+
+fn frame(format: object.Format, obj: Object, take prefix: Bytes) -> Result[Frame, String] {
+    if obj.kind != Tree {
+        return Error("invalid Git tree")
     }
-    for root in roots {
-        if below(object.path_bytes(root), object.path_bytes(path)) {
-            return true
+    let mut rows = tree.decode(format, obj.body) ?=> |_| "invalid Git tree"
+    list.reverse(mut rows)
+    Ok(Frame(prefix: take prefix, rows: take rows))
+}
+
+pub fn walk_tree(
+    repo: Repository,
+    obj: Object,
+    take selection: TreeSelection,
+) -> Result[TreeWalk, String] {
+    let root = frame(repo.format, obj, [])?
+    Ok(TreeWalk(frames: [take root], selection: take selection, room: OBJECT_LIMIT))
+}
+
+fn visit(selection: TreeSelection, raw: Bytes, directory: bool) -> (bool, bool) noalloc {
+    let mut matched = list.is_empty(selection.roots)
+    let mut deeper = false
+    for root in selection.roots {
+        let path = object.path_bytes(root.path)
+        if path == raw {
+            if root.children {
+                deeper = true
+            } else {
+                matched = true
+            }
+        } else if below(raw, path) {
+            matched = true
+        } else if below(path, raw) {
+            deeper = true
         }
     }
-    false
+    if !directory {
+        return (matched && !selection.only_trees, false)
+    }
+    let descend = deeper || matched && selection.recursive
+    let emit = if descend {
+        selection.show_trees || selection.only_trees && selection.recursive
+    } else {
+        matched
+    }
+    (emit, descend)
+}
+
+pub fn next_tree(
+    mut repo: Repository,
+    mut walk: TreeWalk,
+) -> Result[Option[(object.Path, tree.Entry)], String] waits {
+    while let Some(take current) = list.pop(mut walk.frames) {
+        let mut f = take current
+        let Some(take row) = list.pop(mut f.rows) else {
+            continue
+        }
+        let mut raw = clone(f.prefix)
+        list.append(mut raw, row.name)
+        list.push(mut walk.frames, take f)
+        if list.len(raw) > walk.room {
+            return Error("Git tree paths too large")
+        }
+        walk.room -= list.len(raw)
+        let Some(take path) = object.path(raw) else {
+            return Error("invalid Git tree path")
+        }
+        let (emit, descend) = visit(walk.selection, raw, row.mode == Directory)
+        if descend {
+            if list.len(walk.frames) > 128 {
+                return Error("Git tree nesting limit")
+            }
+            list.push(mut raw, b'/')
+            let child = read(mut repo, row.id)?
+            list.push(mut walk.frames, frame(repo.format, child, take raw)?)
+        }
+        if emit {
+            return Ok(Some((take path, take row)))
+        }
+    }
+    Ok(None)
 }
 
 pub fn head(mut repo: Repository) -> Result[Option[Revision], String] waits {
@@ -81,43 +174,24 @@ pub fn staged_changes(
         }
     }
     let mut out: List[Change] = []
-    let mut pending: List[(Bytes, object.Id, u64)] = []
     if let Some(root) = base {
-        list.push(mut pending, ([], clone(root), 0))
-    }
-    let mut room = OBJECT_LIMIT
-    while let Some((take prefix, take id, depth)) = list.pop(mut pending) {
-        if depth > 128 {
-            return Error("Git tree nesting limit")
+        let mut paths: List[TreePath] = []
+        for path in roots {
+            list.push(mut paths, TreePath(path: clone(path), children: false))
         }
-        let obj = read(mut repo, id)?
-        if obj.kind != Tree {
-            return Error("invalid Git tree")
-        }
-        let rows = tree.decode(repo.format, obj.body) ?=> |_| "invalid Git tree"
-        for row in rows {
-            let mut raw = clone(prefix)
-            list.append(mut raw, row.name)
-            let Some(take path) = object.path(raw) else {
-                return Error("invalid Git tree path")
+        let obj = read(mut repo, root)?
+        let mut walk = walk_tree(
+            repo,
+            obj,
+            TreeSelection(recursive: true, show_trees: false, only_trees: false, roots: take paths),
+        )?
+        while let Some((take path, row)) = next_tree(mut repo, mut walk)? {
+            let status = match map.remove(mut remaining, path) {
+                Some(i) => change(row, entries[i]),
+                None => Some(Deleted),
             }
-            if list.len(raw) > room {
-                return Error("Git tree paths too large")
-            }
-            room -= list.len(raw)
-            if row.mode == Directory {
-                if enter(path, roots) {
-                    list.push(mut raw, b'/')
-                    list.push(mut pending, (take raw, clone(row.id), depth + 1))
-                }
-            } else if selected(path, roots) {
-                let status = match map.remove(mut remaining, path) {
-                    Some(i) => change(row, entries[i]),
-                    None => Some(Deleted),
-                }
-                if let Some(kind) = status {
-                    list.push(mut out, Change(path: take path, status: kind))
-                }
+            if let Some(kind) = status {
+                list.push(mut out, Change(path: take path, status: kind))
             }
         }
     }
