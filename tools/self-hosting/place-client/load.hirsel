@@ -189,9 +189,14 @@ fn wire_payload(template: Bytes, i: u64) -> Bytes {
 
 type Control: key = Normal | Slow | Bounded | Cancel | Recover | Unaffected | Plain
 
-type Pending: key = Waiting | Withdrawn | Settled
+type Pending: key = Queued | Waiting(u64) | Withdrawn | Settled
 
 type Counts {
+    unsent: u64,
+    in_window: u64,
+    post_window: u64,
+    send_p99_ns: u64,
+    service_p99_ns: u64,
     peak: u64,
     queue_drops: u64,
     cancelled: u64,
@@ -203,6 +208,9 @@ type Counts {
 
 type Offers {
     counts: Counts,
+    clock: Clock,
+    delays: List[u32],
+    services: List[u32],
     template: Bytes,
     start: u64,
     next: u64,
@@ -210,6 +218,20 @@ type Offers {
     pending: List[Pending],
     queued: Deque[u64],
     stats: Stats,
+}
+
+fn p99_ns(mut samples: List[u32]) -> u64 {
+    let n = list.len(samples)
+    if n == 0 {
+        return 0
+    }
+    list.sort(
+        mut samples,
+        fn(a: u32, b: u32) -> Order {
+            order.compare(a, b)
+        },
+    )
+    int.widen(samples[n - 1 - n / 100])
 }
 
 fn settle(mut offers: Offers, i: u64) -> bool {
@@ -257,12 +279,33 @@ fn matches_reply(template: Bytes, i: u64, raw: Bytes, wrong: bool) -> bool noall
 }
 
 fn received(mut offers: Offers, spec: Spec, i: u64, raw: Bytes, now: u64) {
+    let submitted = match offers.pending[i] {
+        Waiting(at) => at,
+        Withdrawn => now,
+        _ => fail("reply without a submitted request"),
+    }
     let active = settle(mut offers, i)
     let latency = since(now, offers.start + offset_ns(spec, i))
     let matched = matches_reply(offers.template, i, raw, spec.wrong)
     if !active || i == total(spec) {
         assert(matched)
         return
+    }
+    if counted(spec, i) {
+        let stop = offers.start + spec.duration_s * SECOND
+        offers.counts.drain_ns = order.max(offers.counts.drain_ns, since(now, stop))
+        if matched && latency <= DROP_NS {
+            if now < stop {
+                offers.counts.in_window += 1
+            } else {
+                offers.counts.post_window += 1
+            }
+            // Submission is the handoff to the Wire writer. Include any wait for
+            // Place call credit in send delay, and socket work in service time.
+            let service = since(now, submitted)
+            list.push(mut offers.delays, int.narrow(latency - service))
+            list.push(mut offers.services, int.narrow(service))
+        }
     }
     if !matched {
         if !counted(spec, i) {
@@ -354,6 +397,13 @@ fn flush_calls(mut offers: Offers, c: Conn, limit: u64) waits {
             window.spent_calls += 1
             window.spent_bytes += amount
         }
+        let submitted = host.mono_ns(offers.clock)
+        for start in batch {
+            let StreamStart(_, item) = start else {
+                fail("unexpected load call")
+            }
+            offers.pending[item.stream.n ^ c.stream.n] = Waiting(submitted)
+        }
         assert(runner.wire_client.send_starts(c.to, take batch, issued))
     }
     let want = if deque.len(offers.queued) == 0 && offers.outstanding == 0 {
@@ -419,16 +469,27 @@ fn issue(mut offers: Offers, c: Conn, s: Spec, control: Control) waits {
     let i = offers.next
     if offers.outstanding >= offer_limit(control) {
         offers.counts.queue_drops += 1
+        if counted(s, i) {
+            offers.counts.unsent += 1
+        }
         note_drop(mut offers.stats, s, i)
         list.push(mut offers.pending, Settled)
     } else {
-        if s.mode == "wire" {
-            runner.wire_client.send_frame(
-                c,
-                Subscribe(int.narrow(i + 1), 0, wire_payload(offers.template, i), None, None, None),
+        let state: Pending = if s.mode == "wire" {
+            let frame: runner.Frame = Subscribe(
+                int.narrow(i + 1),
+                0,
+                wire_payload(offers.template, i),
+                None,
+                None,
+                None,
             )
+            let submitted = host.mono_ns(offers.clock)
+            runner.wire_client.send_frame(c, take frame)
+            Waiting(submitted)
         } else {
             deque.push_back(mut offers.queued, i)
+            Queued
         }
         if control == Cancel && counted(s, i) && i % 16 == 0 {
             runner.wire_client.send_frame(c, Unsubscribe(int.narrow(i + 1)))
@@ -438,7 +499,7 @@ fn issue(mut offers: Offers, c: Conn, s: Spec, control: Control) waits {
         } else {
             offers.outstanding += 1
             offers.counts.peak = order.max(offers.counts.peak, offers.outstanding)
-            list.push(mut offers.pending, Waiting)
+            list.push(mut offers.pending, state)
         }
     }
     offers.next += 1
@@ -449,7 +510,15 @@ fn drive(h: Host, c: Conn, s: Spec, control: Control) -> (Stats, Counts) waits {
     let count = total(s)
     let pending: List[Pending] = list.with_capacity(count)
     let mut offers = Offers(
+        clock: h.clock,
+        delays: list.with_capacity(count),
+        services: list.with_capacity(count),
         counts: Counts(
+            unsent: 0,
+            in_window: 0,
+            post_window: 0,
+            send_p99_ns: 0,
+            service_p99_ns: 0,
             peak: 0,
             queue_drops: 0,
             cancelled: 0,
@@ -481,7 +550,6 @@ fn drive(h: Host, c: Conn, s: Spec, control: Control) -> (Stats, Counts) waits {
     let end = offers.start + offset_ns(s, count) + DROP_NS
     let pause = offers.start + s.warmup_s * SECOND
     let resume = pause + 100000000u64
-    let mut last_offer = offers.start
     while offers.next < count || offers.outstanding > 0 {
         let now = host.mono_ns(h.clock)
         if now >= end {
@@ -496,7 +564,7 @@ fn drive(h: Host, c: Conn, s: Spec, control: Control) -> (Stats, Counts) waits {
         let paused = control == Slow && now >= pause && now < resume
         if i < count && now >= due {
             issue(mut offers, c, s, control)
-            last_offer = host.mono_ns(h.clock)
+            let last_offer = host.mono_ns(h.clock)
             note_send(mut offers.stats, s, i, since(last_offer, due))
             if paused {
                 if s.mode == "place" {
@@ -535,7 +603,6 @@ fn drive(h: Host, c: Conn, s: Spec, control: Control) -> (Stats, Counts) waits {
         )
     }
     let drained = host.mono_ns(h.clock)
-    offers.counts.drain_ns = since(drained, last_offer)
     if control == Recover {
         issue(mut offers, c, s, Normal)
         while offers.outstanding != 0 {
@@ -559,6 +626,10 @@ fn drive(h: Host, c: Conn, s: Spec, control: Control) -> (Stats, Counts) waits {
     if control == Unaffected {
         assert(offers.stats.dropped == 0 && offers.stats.mismatched == 0)
     }
+    assert(offers.counts.in_window + offers.counts.post_window == offers.stats.matched)
+    assert(offers.counts.unsent <= offers.stats.dropped)
+    offers.counts.send_p99_ns = p99_ns(mut offers.delays)
+    offers.counts.service_p99_ns = p99_ns(mut offers.services)
     let Offers(stats: take stats, counts, ..) = take offers
     (take stats, counts)
 }
@@ -616,7 +687,7 @@ pub fn place_load(
         _ => "TLS1.3 http/1.1 TLS_AES_256_GCM_SHA384 full",
     }
     let _ = stderr.write_line(
-        err, "\(transport) peak=\(counts.peak) submitted=\(stats.total_sent - counts.queue_drops) queue_drops=\(counts.queue_drops) cancelled=\(counts.cancelled) raced=\(counts.raced) overloaded=\(counts.refused) resets=0 retries=0 outstanding=0 drain_ns=\(counts.drain_ns) recovery_ns=\(counts.recovery_ns)",
+        err, "\(transport) peak=\(counts.peak) submitted=\(stats.total_sent - counts.queue_drops) queue_drops=\(counts.queue_drops) cancelled=\(counts.cancelled) raced=\(counts.raced) overloaded=\(counts.refused) resets=0 retries=0 outstanding=0 unsent=\(counts.unsent) in_window=\(counts.in_window) post_window=\(counts.post_window) failed=\(stats.dropped - counts.unsent + stats.mismatched) send_p99_ns=\(counts.send_p99_ns) service_p99_ns=\(counts.service_p99_ns) drain_ns=\(counts.drain_ns) recovery_ns=\(counts.recovery_ns)",
     )
     if stats.mismatched != 0 {
         let _ = stderr.write_line(err, "response bytes differ from the request")
