@@ -19,6 +19,7 @@ extern Send hirsel_core_conn_send(Context *, Channel *, void *, Word, bool);
 extern void hirsel_core_client_drop(Context *, Channel *);
 extern uint8_t hirsel_core_inbox_drop(Context *, Channel *);
 extern bool hirsel_core_direct_yield(Context *);
+extern HirselCoreHostOutcome hirsel_core_kernel_clock(Context *, uint8_t, Word, Word, uint8_t, Word);
 
 static Word nanos(clockid_t clock) {
     struct timespec t;
@@ -42,6 +43,17 @@ static Word join(Context *ctx, HirselCoreTask *task) {
 }
 
 static uint8_t request(Context *ctx, void *result, void *input) {
+    // Keep more payers live than fit in the root's 16-entry page bin.
+    for (Word i = 0; i < 48; ++i) {
+        assert(hirsel_core_limit_enter(ctx, 48 - i).pointer);
+        assert(hirsel_core_frame_admit(ctx, 1, false).pointer);
+    }
+    for (Word i = 0; i < 48; ++i) {
+        HirselCoreAllocation over = hirsel_core_frame_admit(ctx, i + 1, false);
+        assert(!over.pointer && over.capacity.available == i && over.capacity.requested == i + 1);
+        hirsel_core_frame_refund(ctx, 1);
+        hirsel_core_limit_exit(ctx);
+    }
     const Word sizes[] = {64, 256, 512, 513, 4000, 4096, 8192, 16384, 32768, 65536};
     for (size_t i = 0; i < sizeof sizes / sizeof *sizes; ++i) {
         Word n = sizes[i];
@@ -173,9 +185,21 @@ static void port_limits(Context *ctx) {
 static uint8_t exercise(Context *ctx, const HirselCoreProcessConfig *cfg, HirselCoreMainResult *out) {
     assert(cfg && out);
     assert(join(ctx, spawn(ctx, request, 0)) == 1);
+    Word clock = hirsel_core_entry_grant(cfg, 2, 0);
+    assert(clock);
+    assert(write(2, "clock\n", 6) == 6);
+    Word last = nanos(CLOCK_MONOTONIC);
     assert(write(2, "warm\n", 5) == 5);
+    for (unsigned i = 0; i < 256; ++i) {
+        HirselCoreHostOutcome a = hirsel_core_host_clock(ctx, 11, clock, NULL, 0, 0);
+        HirselCoreHostOutcome b = hirsel_core_kernel_clock(ctx, 11, clock, 0, 0, 0);
+        assert(!a.status && !a.error.tag && !b.status && !b.error.tag);
+        assert(last <= a.value && a.value <= b.value);
+        last = b.value;
+    }
     for (Word i = 1; i <= 100; ++i) assert(join(ctx, spawn(ctx, request, i)) == i + 1);
     assert(write(2, "idle\n", 5) == 5);
+    assert(last <= nanos(CLOCK_MONOTONIC));
     Word cross[] = {8, 0, 0}, value = 0;
     HirselCoreChannelNew c = hirsel_core_conn_new(ctx, 1, 0, cross, 8, 0);
     assert(c.sender && !c.status);
@@ -205,6 +229,8 @@ static uint8_t exercise(Context *ctx, const HirselCoreProcessConfig *cfg, Hirsel
 }
 
 int main(void) {
-    HirselCoreOsConfig input = {.root_limit = 1UL << 20};
+    HirselCoreEntryRequirement clock = {.kind = 2};
+    HirselCoreOsConfig input = {.root_limit = 1UL << 20, .grant_mask = 1UL << 2,
+                                .parameters = &clock, .parameters_len = 1};
     assert(!hirsel_core_os_run_with_sources(&input, NULL, NULL, exercise));
 }
