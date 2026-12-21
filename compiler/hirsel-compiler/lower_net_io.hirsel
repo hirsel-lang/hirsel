@@ -1,0 +1,291 @@
+// Direct TCP options, readback and Unix datagrams through host_io. Op 246
+// (`net_tcp_io`) and op 247 (`net_datagram_io`) number their modes as
+// runtime/hirsel-direct-shells/README.md documents them. Each op is its own
+// shell capability, so an older shell is refused at compile time.
+const TCP_IO: u64 = 246
+
+const DATAGRAM_IO: u64 = 247
+
+fn tcp_mode(op: String) -> Option[u64] {
+    let names: List[String] = [
+        "net_tcp_options",
+        "host_tcp_set_option",
+        "host_tcp_quick_ack",
+        "net_info",
+        "net_read_info",
+        "net_write_info",
+        "host_recv_stamped",
+        "host_connect_with",
+        "host_listen_with",
+    ]
+    for mode in 0u64 .. list.len(names) {
+        if names[mode] == op {
+            return Some(mode)
+        }
+    }
+    None
+}
+
+fn datagram_mode(op: String) -> Option[u64] {
+    let names: List[String] = [
+        "host_open_datagram",
+        "host_bind_datagram",
+        "host_connect_datagram",
+        "host_send_datagram",
+        "host_send_to",
+        "host_recv_datagram",
+    ]
+    for mode in 0u64 .. list.len(names) {
+        if names[mode] == op {
+            return Some(mode)
+        }
+    }
+    None
+}
+
+// The checked argument words of an op 246 or 247 call, in parameter order.
+// None when `op` is neither.
+fn net_io_call(
+    mut l: Lower,
+    op: String,
+    inputs: List[ir.ValueId],
+    site: ir.ValueId,
+    n: u64,
+) -> Result[Option[List[ir.ValueId]], String] {
+    if let Some(mode) = tcp_mode(op) {
+        return Ok(Some(tcp_io_call(mut l, mode, inputs, site, n)?))
+    }
+    if let Some(mode) = datagram_mode(op) {
+        return Ok(Some(datagram_io_call(mut l, mode, inputs, site, n)?))
+    }
+    Ok(None)
+}
+
+// TcpOptions arrive as 19 words: nodelay, quick_ack, keepalive (tag, idle_s,
+// interval_s, count), user_timeout_ms, notsent_lowat, recv_bytes, send_bytes,
+// busy_poll_us and stamps (tag, clock, domain, rx, tx_sched, tx_sw, tx_hw,
+// tx_ack). The block holds the flags word, the four packed option words and
+// the stamp clock (zero without stamps).
+fn tcp_option_words(mut l: Lower, o: List[ir.ValueId]) -> List[ir.ValueId] {
+    let zero = constant(mut l, 0)
+    let stamped = o[11]
+    let mut flags = live_pack(mut l, o[0], o[1], 1)
+    flags = live_pack(mut l, flags, o[2], 2)
+    flags = live_pack(mut l, flags, stamped, 3)
+    let mut stamp_bits = o[13]
+    for i in 0u64 .. 5 {
+        stamp_bits = live_pack(mut l, stamp_bits, o[14 + i], 1 + i)
+    }
+    let active = select(mut l, stamped, stamp_bits, zero)
+    flags = live_pack(mut l, flags, active, 4)
+    let mut alive: List[ir.ValueId] = ir.empty_list()
+    for i in 3u64 .. 6 {
+        ir.push(mut alive, select(mut l, o[2], o[i], zero))
+    }
+    [
+        flags,
+        live_pack(mut l, o[8], o[9], 32),
+        live_pack(mut l, o[6], o[7], 32),
+        live_pack(mut l, o[10], alive[0], 32),
+        live_pack(mut l, alive[1], alive[2], 32),
+        select(mut l, stamped, o[12], zero),
+    ]
+}
+
+fn tcp_io_call(
+    mut l: Lower,
+    mode: u64,
+    inputs: List[ir.ValueId],
+    site: ir.ValueId,
+    n: u64,
+) -> Result[List[ir.ValueId], String] {
+    let zero = constant(mut l, 0)
+    if mode == 7 || mode == 8 {
+        // connect_with [Net, Addr, TcpOptions, Until]; listen_with [Net, Addr, backlog, TcpOptions].
+        let at: u64 = if mode == 7 { 11 } else { 12 }
+        let want = at + 19 + if mode == 7 { 3 } else { 0 }
+        if list.len(inputs) != want {
+            return Error("unsupported TcpOptions layout")
+        }
+        let mut block_words = live_address(mut l, ir.slice_list(inputs, 1, 11))
+        ir.push(mut block_words, if mode == 7 { zero } else { inputs[11] })
+        ir.extend(mut block_words, tcp_option_words(mut l, ir.slice_list(inputs, at, at + 19)))
+        if mode == 7 {
+            ir.extend(mut block_words, ir.slice_list(inputs, at + 19, want))
+        }
+        let data = scratch_words(mut l, list.len(block_words))
+        store_words(mut l, data, 0, block_words)
+        let out = tls_io(mut l, "net_tcp_io", TCP_IO, mode, inputs[0], data, site)
+        if mode == 7 {
+            return Ok(live_net_result(mut l, out, n, false, true))
+        }
+        // Success rewrites the first four block words with the bound address.
+        let join = net_success(mut l, out, n)
+        let mut good: List[ir.ValueId] = [zero, read_word(mut l, out, 0)]
+        let bound = read_words(mut l, data, 0, 4)
+        ir.extend(mut good, unpack_address(mut l, bound[0], bound[1], bound[2], bound[3]))
+        zeros(mut l, n - list.len(good), mut good)
+        jump(mut l, join, take good)
+        l.cur = Some(join)
+        return Ok(params_of(l, join))
+    }
+    if mode == 1 {
+        return tcp_set_option(mut l, inputs, site, n)
+    }
+    if mode == 2 {
+        let out = tls_io(mut l, "net_tcp_io", TCP_IO, 2, inputs[0], zero, site)
+        return Ok(live_net_result(mut l, out, n, false, false))
+    }
+    if mode == 6 {
+        // recv_stamped [ReadHalf, buf, max, Until]. The host writes
+        // [present | domain << 8 | quality << 16, ns] to the stamp words.
+        if list.len(inputs) != 6 {
+            return Error("unsupported recv_stamped argument layout")
+        }
+        let stamp = scratch_words(mut l, 2)
+        let mut request: List[ir.ValueId] = ir.empty_list()
+        ir.extend(mut request, ir.slice_list(inputs, 1, 6))
+        ir.push(mut request, stamp)
+        let data = scratch_words(mut l, 6)
+        store_words(mut l, data, 0, request)
+        let out = tls_io(mut l, "net_tcp_io", TCP_IO, 6, inputs[0], data, site)
+        let join = net_success(mut l, out, n)
+        let flags = read_word(mut l, stamp, 0)
+        let mut good: List[ir.ValueId] = [zero, read_word(mut l, out, 0)]
+        ir.push(mut good, live_bits(mut l, flags, 0, 255))
+        ir.push(mut good, live_bits(mut l, flags, 8, 255))
+        ir.push(mut good, live_bits(mut l, flags, 16, 255))
+        ir.push(mut good, read_word(mut l, stamp, 1))
+        zeros(mut l, n - list.len(good), mut good)
+        jump(mut l, join, take good)
+        l.cur = Some(join)
+        return Ok(params_of(l, join))
+    }
+    // Readback: mode 0 writes six TcpEffectiveOptions words, modes 3-5 the
+    // 13 TcpInfo words shared_info uses.
+    let size: u64 = if mode == 0 { 6 } else { 13 }
+    let data = scratch_words(mut l, size)
+    let out = tls_io(mut l, "net_tcp_io", TCP_IO, mode, inputs[0], data, site)
+    let join = net_success(mut l, out, n)
+    let mut good: List[ir.ValueId] = [zero]
+    if mode == 0 {
+        ir.extend(mut good, effective_options(mut l, data))
+    } else {
+        ir.extend(mut good, shared_tcp_info(mut l, data))
+    }
+    zeros(mut l, n - list.len(good), mut good)
+    jump(mut l, join, take good)
+    l.cur = Some(join)
+    Ok(params_of(l, join))
+}
+
+// Flags bits 0-3 are nodelay, quick ACK support, keepalive and stamps; bits
+// 4-9 the hardware domain and the rx, tx_sched, tx_sw, tx_hw and tx_ack mask.
+// Each later word packs two u32 fields, the first low.
+fn effective_options(mut l: Lower, data: ir.ValueId) -> List[ir.ValueId] {
+    let w = read_words(mut l, data, 0, 6)
+    let mut fields: List[ir.ValueId] = ir.empty_list()
+    for bit in 0u64 .. 3 {
+        ir.push(mut fields, live_bits(mut l, w[0], bit, 1))
+    }
+    ir.extend(mut fields, [
+        live_bits(mut l, w[4], 32, 0xffffffff),
+        live_bits(mut l, w[5], 0, 0xffffffff),
+        live_bits(mut l, w[5], 32, 0xffffffff),
+    ])
+    for i in 1u64 .. 4 {
+        let at: u64 = if i == 1 { 3 } else { i - 1 }
+        ir.push(mut fields, live_bits(mut l, w[at], 0, 0xffffffff))
+        ir.push(mut fields, live_bits(mut l, w[at], 32, 0xffffffff))
+    }
+    ir.push(mut fields, live_bits(mut l, w[4], 0, 0xffffffff))
+    ir.push(mut fields, live_bits(mut l, w[0], 3, 1))
+    for bit in 4u64 .. 10 {
+        ir.push(mut fields, live_bits(mut l, w[0], bit, 1))
+    }
+    take fields
+}
+
+// TcpOptionUpdate is [tag, payload..]: Nodelay(bool) 0, QuickAck 1,
+// Keepalive(Option[TcpKeepalive]) 2, UserTimeoutMs 3, NotsentLowat 4. The
+// host selectors split Keepalive into off (2) and on (3).
+fn tcp_set_option(
+    mut l: Lower,
+    inputs: List[ir.ValueId],
+    site: ir.ValueId,
+    n: u64,
+) -> Result[List[ir.ValueId], String] {
+    if list.len(inputs) != 6 {
+        return Error("unsupported TcpOptionUpdate layout")
+    }
+    let zero = constant(mut l, 0)
+    let tag = inputs[1]
+    let one_v = constant(mut l, 1)
+    let two = constant(mut l, 2)
+    let quick = compare(mut l, ir.Eq, types.U64, tag, one_v)
+    let keepalive = compare(mut l, ir.Eq, types.U64, tag, two)
+    let present = compare(mut l, ir.Ne, types.U64, inputs[2], zero)
+    let on = select(mut l, keepalive, present, zero)
+    let later = compare(mut l, ir.Lt, types.U64, two, tag)
+    let past = select(mut l, later, one_v, zero)
+    let enabled = select(mut l, on, one_v, zero)
+    let mut selector = wrap(mut l, ir.Add, tag, past)
+    selector = wrap(mut l, ir.Add, selector, enabled)
+    let scalar = select(mut l, quick, zero, inputs[2])
+    let idle = select(mut l, on, inputs[3], zero)
+    let a = select(mut l, keepalive, idle, scalar)
+    let b = select(mut l, on, inputs[4], zero)
+    let c = select(mut l, on, inputs[5], zero)
+    let data = scratch_words(mut l, 4)
+    store_words(mut l, data, 0, [selector, a, b, c])
+    let out = tls_io(mut l, "net_tcp_io", TCP_IO, 1, inputs[0], data, site)
+    Ok(live_net_result(mut l, out, n, false, false))
+}
+
+// Strings pass as their descriptor words, Bytes as their list header and
+// Until as [tag, clock, deadline], so each operand block is the arguments
+// after the handle.
+fn datagram_io_call(
+    mut l: Lower,
+    mode: u64,
+    inputs: List[ir.ValueId],
+    site: ir.ValueId,
+    n: u64,
+) -> Result[List[ir.ValueId], String] {
+    let zero = constant(mut l, 0)
+    let want: u64 = if mode == 0 {
+        1
+    } else if mode == 1 || mode == 2 {
+        3
+    } else if mode == 3 || mode == 5 {
+        5
+    } else {
+        7
+    }
+    if list.len(inputs) != want {
+        return Error("unsupported Unix datagram argument layout")
+    }
+    let data = if mode == 0 {
+        zero
+    } else {
+        let block = scratch_words(mut l, want - 1)
+        store_words(mut l, block, 0, ir.slice_list(inputs, 1, want))
+        block
+    }
+    let out = tls_io(mut l, "net_datagram_io", DATAGRAM_IO, mode, inputs[0], data, site)
+    if mode != 5 {
+        return Ok(live_net_result(mut l, out, n, false, mode < 2))
+    }
+    // The value is the whole packet length and the written word the bytes
+    // appended, so the packet was truncated when it exceeds them. Received
+    // is a one-variant sum, so its tag word leads.
+    let join = net_success(mut l, out, n)
+    let len = read_word(mut l, out, 0)
+    let written = read_word(mut l, out, 2)
+    let truncated = compare(mut l, ir.Lt, types.U64, written, len)
+    let mut good: List[ir.ValueId] = [zero, zero, len, truncated]
+    zeros(mut l, n - list.len(good), mut good)
+    jump(mut l, join, take good)
+    l.cur = Some(join)
+    Ok(params_of(l, join))
+}
