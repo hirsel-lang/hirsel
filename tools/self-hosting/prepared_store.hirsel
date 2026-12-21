@@ -175,16 +175,11 @@ pub fn launch(
     release_answer(status, header, take stdout, take stderr)
 }
 
-pub fn rehearse(
+fn private_copy(
     d: Dir,
-    image: Bytes,
-    exe: String,
-    flag: String,
-    header: Bytes,
     store: Option[Dir],
     snapshot: Option[Bytes],
-    arguments: List[String],
-) -> Result[Bytes, Refused] waits {
+) -> Result[(String, Dir), Refused] waits {
     let mut held: Option[HostFile] = None
     if let Some(source) = store {
         match hold_shared(source) ?=> |e| Setup("LOCK: \(io_message(e))") {
@@ -205,7 +200,7 @@ pub fn rehearse(
             return Error(Setup("cannot create the store image: \(io_message(e))"))
         },
     }
-    let prepared = scoped fn() -> Result[String, String] waits {
+    let prepared = scoped fn() -> Result[(), String] waits {
         if let Some(source) = store {
             copy_store(source, work)?
         }
@@ -213,17 +208,35 @@ pub fn rehearse(
             std.file.write(work, "catalog.snapshot", data)
                 ?=> |e| "catalog.snapshot: \(io_message(e))"
         }
-        let target = prepared_run.absolute_dir(d, clone(temp))
-            ?=> |_| "cannot resolve the store image"
-        Ok(take target)
+        Ok(())
     }
     let ready = prepared()
     if let Some(take lock) = replace(mut held, None) {
         let _ = host.close(take lock)
     }
-    let answer = match ready {
+    match ready {
+        Ok(()) => Ok((take temp, work)),
+        Error(why) => {
+            let _ = host.remove_tree(d, temp)
+            Error(Setup(clone(why)))
+        },
+    }
+}
+
+pub fn rehearse(
+    d: Dir,
+    image: Bytes,
+    exe: String,
+    flag: String,
+    header: Bytes,
+    store: Option[Dir],
+    snapshot: Option[Bytes],
+    arguments: List[String],
+) -> Result[Bytes, Refused] waits {
+    let (temp, work) = private_copy(d, store, snapshot)?
+    let answer = match prepared_run.absolute_dir(d, clone(temp)) {
         Ok(take target) => launch(work, image, exe, flag, header, target, arguments),
-        Error(why) => Error(Setup(clone(why))),
+        Error(_) => Error(Setup("cannot resolve the store image")),
     }
     let _ = host.remove_tree(d, temp)
     take answer
@@ -340,11 +353,448 @@ fn serve_release(
             name, "\(rel): the store must be a directory owned by you and writable only by you",
         ),
     }
-    let ran = launch(d, image, clone(exe), flag, header, target, request.arguments)
+    let ran = launch(dir, image, clone(exe), flag, header, target, request.arguments)
     answered(d, name, exe, op, take ran)
 }
 
-pub fn serve(d: Dir, commands: List[table.Command], request: parse.Request) -> render.Output waits {
+fn given(commands: List[table.Command], request: parse.Request) -> List[(String, Option[String])] {
+    let mut all: List[(String, Option[String])] = []
+    for g in request.options {
+        let flag = clone(commands[request.command].options[g.option].names[0])
+        list.push(mut all, (take flag, clone(g.value)))
+    }
+    all
+}
+
+fn value(all: List[(String, Option[String])], flag: String) -> Option[String] {
+    for (name, v) in all {
+        if name == flag {
+            return Some(
+                match v {
+                    Some(text) => clone(text),
+                    None => "",
+                },
+            )
+        }
+    }
+    None
+}
+
+fn helper_output(name: String, take ran: Result[(u8, Bytes, Bytes), String]) -> render.Output {
+    match ran {
+        Ok(
+            (status, out, err),
+        ) => render.Output(status, out: string.lossy_utf8(out), err: string.lossy_utf8(err)),
+        Error(why) => if string.starts_with(why, "no pinned ") {
+            store_err(name, Class(Missing()), "missing", clone(why))
+        } else {
+            store_err(name, Class(Refused()), "refused", clone(why))
+        },
+    }
+}
+
+fn no_window() -> render.Output {
+    render.Output(status: 1, out: "", err: "hirsel store: refused: NoWindow\n")
+}
+
+fn store_dir(d: Dir, given: String) -> Result[String, String] waits {
+    let rel = relative(given)?
+    let _ = host.open_dir(d, clone(rel)) ?=> |e| "\(given): \(io_message(e))"
+    Ok(take rel)
+}
+
+fn data_name(name: String, format: String) -> bool {
+    let Some((stem, ext)) = std.string.split_once(name, ".") else {
+        return false
+    }
+    if !string.starts_with(stem, "part-") || ext != format {
+        return false
+    }
+    let digits = string.as_bytes(stem)
+    if list.len(digits) == 5 {
+        return false
+    }
+    for i in 5u64 .. list.len(digits) {
+        if !(digits[i] >= b'0' && digits[i] <= b'9') && digits[i] != b'-' {
+            return false
+        }
+    }
+    true
+}
+
+fn export_files(format: String, stream: Bytes) -> Result[List[(String, Bytes)], String] {
+    let mut files: List[(String, Bytes)] = []
+    let mut manifest = false
+    let mut at = 0u64
+    let n = list.len(stream)
+    while at < n {
+        if n - at < 5 {
+            return Error("the Store export ended inside a record")
+        }
+        let tag = stream[at]
+        let size: u64 = (int.widen(stream[at + 1]) << 24)
+            | (int.widen(stream[at + 2]) << 16)
+            | (int.widen(stream[at + 3]) << 8)
+            | int.widen(stream[at + 4])
+        at += 5
+        if n - at < size {
+            return Error("the Store export ended inside a record")
+        }
+        let body = list.slice(stream, at, at + size)
+        at += size
+        if tag == 2u8 {
+            let Ok(file) = string.from_utf8(clone(body)) else {
+                return Error("invalid Store export filename")
+            }
+            if manifest || (file != "manifest.json" && !data_name(file, format)) {
+                return Error("invalid Store export filename")
+            }
+            for (seen, _) in files {
+                if seen == file {
+                    return Error("invalid Store export filename")
+                }
+            }
+            manifest = file == "manifest.json"
+            list.push(mut files, (take file, list.new()))
+        } else if tag == 3u8 {
+            let last = list.len(files)
+            if last == 0 {
+                return Error("Store export data without a file")
+            }
+            list.append(mut files[last - 1].1, body)
+        } else {
+            return Error("invalid Store export record")
+        }
+    }
+    if !manifest {
+        return Error("the Store export ended before manifest.json")
+    }
+    Ok(take files)
+}
+
+fn publish_export(d: Dir, out: String, files: List[(String, Bytes)]) -> Result[(), String] waits {
+    let (parent, leaf) = match std.string.rsplit_once(out, "/") {
+        Some((p, l)) => (string.from(p), string.from(l)),
+        None => ("", clone(out)),
+    }
+    let base = if string.is_empty(parent) {
+        d
+    } else {
+        host.open_dir(d, clone(parent)) ?=> |e| "\(parent): \(io_message(e))"
+    }
+    let mut temp = string.with_capacity(16 + host.TEMP_NAME_SPARE_BYTES)
+    string.push(mut temp, ".hirsel-export-")
+    let stage = host.mkdtemp(base, mut temp) ?=> |e| "\(out): \(io_message(e))"
+    let written = scoped fn() -> Result[(), String] waits {
+        for (name, data) in files {
+            let mut f = host.open(stage, clone(name), CreateNew) ?=> |e| "\(name): \(io_message(e))"
+            host.write(mut f, data) ?=> |_| "\(name): write failed"
+            host.sync(mut f) ?=> |e| "\(name): \(io_message(e))"
+            host.close(take f) ?=> |e| "\(name): \(io_message(e))"
+        }
+        host.sync_dir(stage) ?=> |e| "\(out): \(io_message(e))"
+        match host.rename_dir(base, clone(temp), clone(leaf)) {
+            Ok(()) => Ok(()),
+            Error(Exists) => Error("store export --out requires a new directory"),
+            Error(e) => Error("\(out): \(io_message(e))"),
+        }
+    }
+    match written() {
+        Ok(()) => {
+            let _ = host.sync_dir(base)
+            Ok(())
+        },
+        Error(why) => {
+            let _ = host.remove_tree(base, temp)
+            Error(clone(why))
+        },
+    }
+}
+
+fn horizon_input(
+    launcher: prepared_run.Launcher,
+    d: Dir,
+    state: String,
+) -> Result[Bytes, String] waits {
+    let rel = store_dir(d, state)?
+    let catalog = "\(rel)/catalog"
+    let mut lines: Bytes = list.new()
+    match host.stat(d, clone(catalog)) {
+        Ok(st) => match st.kind {
+            Directory => {
+                let (
+                    status,
+                    out,
+                    err,
+                ) = prepared_run.run_store_helper(
+                    launcher,
+                    "store_desk",
+                    [clone(catalog)],
+                    ["horizon-pins"],
+                    b"",
+                )?
+                if status != 0 {
+                    return Error("failed to read state catalog: \(string.lossy_utf8(err))")
+                }
+                list.append(mut lines, out)
+            },
+            _ => list.append(mut lines, b"state\n"),
+        },
+        Error(NotFound) => list.append(mut lines, b"state\n"),
+        Error(e) => return Error("\(catalog): \(io_message(e))"),
+    }
+    let tapes = "\(rel)/tapes"
+    let mut entries: List[std.dir.Entry] = []
+    match std.dir.list(d, mut entries, Some(clone(tapes))) {
+        Ok(()) => (),
+        Error(Io(NotFound)) => return Ok(take lines),
+        Error(Io(e)) => return Error("\(tapes): \(io_message(e))"),
+        Error(_) => return Error("\(tapes): cannot list the directory"),
+    }
+    let mut names: List[String] = []
+    for entry in entries {
+        if string.ends_with(entry.name, ".tape") {
+            list.push(mut names, clone(entry.name))
+        }
+    }
+    list.sort_ordered(mut names)
+    for name in names {
+        list.append(mut lines, string.as_bytes("tape unbounded tape:\(name)\n"))
+    }
+    Ok(take lines)
+}
+
+fn desk_argv(
+    name: String,
+    all: List[(String, Option[String])],
+    arguments: List[String],
+) -> Result[Option[List[String]], String] {
+    let verb = clone(string.slice(name, 6, list.len(string.as_bytes(name))))
+    let at = value(all, "--at")
+    if verb != "horizon"
+        && (option.is_some(value(all, "--state")) || option.is_some(value(all, "--context"))) {
+        return Error("--state and --context select a served group, not a store directory")
+    }
+    if let Some(selector) = at {
+        if selector != "latest" {
+            return Ok(None)
+        }
+    }
+    let mut argv: List[String] = [clone(verb)]
+    if verb == "inspect" {
+        if option.is_some(value(all, "--schema")) {
+            list.push(mut argv, "--schema")
+        }
+    } else if verb == "stats" {
+        if let Some(amount) = value(all, "--memory") {
+            list.push(mut argv, "--memory")
+            list.push(mut argv, take amount)
+        }
+        if option.is_some(value(all, "--values")) {
+            list.push(mut argv, "--values")
+        }
+    } else if verb == "rows" {
+        if list.len(arguments) != 1 {
+            return Error("store rows requires one COLLECTION")
+        }
+        list.push(mut argv, clone(arguments[0]))
+        for (flag, v) in all {
+            if flag == "--key" || flag == "--lo" || flag == "--hi" || flag == "--limit" {
+                list.push(mut argv, clone(flag))
+                list.push(
+                    mut argv,
+                    match v {
+                        Some(text) => clone(text),
+                        None => "",
+                    },
+                )
+            }
+        }
+    } else if verb == "diff" {
+        if option.is_some(value(all, "--last")) {
+            return Error("store diff --last reads a dev session, not a store directory")
+        }
+        let (Some(from), Some(to)) = (value(all, "--from"), value(all, "--to")) else {
+            return Error("store diff requires --from SELECTOR --to SELECTOR")
+        }
+        if from != "latest" || to != "latest" {
+            return Ok(None)
+        }
+        let kind = match value(all, "--kind") {
+            Some(k) => if k == "added" || k == "removed" || k == "changed" {
+                take k
+            } else {
+                return Error("store diff --kind requires added, removed or changed")
+            },
+            None => "-",
+        }
+        let collection = if list.len(arguments) == 1 {
+            clone(arguments[0])
+        } else {
+            "-"
+        }
+        list.push(mut argv, take collection)
+        list.push(mut argv, take kind)
+        list.push(
+            mut argv,
+            if option.is_some(value(all, "--explain")) {
+                "1"
+            } else {
+                "0"
+            },
+        )
+        list.push(mut argv, "0")
+    } else if verb == "export" {
+        if option.is_some(value(all, "--since")) {
+            return Ok(None)
+        }
+        let Some(format) = value(all, "--format") else {
+            return Error("store export requires --format")
+        }
+        if format != "jsonl" && format != "csv" && format != "parquet" {
+            return Error("store export --format requires jsonl, csv or parquet")
+        }
+        list.push(mut argv, take format)
+        list.push(mut argv, "-")
+        let mut scope = clone(arguments)
+        list.sort_ordered(mut scope)
+        std.list.dedup(mut scope)
+        for c in scope {
+            list.push(mut argv, clone(c))
+        }
+    }
+    Ok(Some(take argv))
+}
+
+fn serve_desk(
+    d: Dir,
+    launcher: prepared_run.Launcher,
+    commands: List[table.Command],
+    request: parse.Request,
+) -> render.Output waits {
+    let name = clone(commands[request.command].name)
+    let all = given(commands, request)
+    if option.is_some(value(all, "--json")) {
+        return render.unserved("\(name) --json")
+    }
+    let Some(source) = request.positional else {
+        return invalid(name, "usage: hirsel \(commands[request.command].usage)")
+    }
+    if source == "dev" || string.starts_with(source, "dev:") {
+        return render.unserved("\(name) dev")
+    }
+    if string.starts_with(source, "group:") {
+        return render.unserved("\(name) group:")
+    }
+    if string.starts_with(source, "@") {
+        return render.unserved("\(name) @PROFILE")
+    }
+    let argv = match desk_argv(name, all, request.arguments) {
+        Ok(Some(take words)) => take words,
+        Ok(None) => return no_window(),
+        Error(
+            why,
+        ) => return invalid(name, "\(why)\nusage: hirsel \(commands[request.command].usage)"),
+    }
+    let rel = match store_dir(d, source) {
+        Ok(take rel) => take rel,
+        Error(why) => return invalid(name, why),
+    }
+    let mut input: Bytes = list.new()
+    if let Some(state) = value(all, "--state") {
+        input = match horizon_input(launcher, d, state) {
+            Ok(take lines) => take lines,
+            Error(why) => return invalid(name, why),
+        }
+    }
+    let mut out: Option[String] = None
+    if name == "store export" {
+        let Some(given_out) = value(all, "--out") else {
+            return invalid(name, "store export requires --out")
+        }
+        let target = match relative(given_out) {
+            Ok(take rel) => take rel,
+            Error(why) => return invalid(name, why),
+        }
+        match host.stat(d, clone(target)) {
+            Error(NotFound) => (),
+            _ => return invalid(name, "store export --out requires a new directory"),
+        }
+        out = Some(take target)
+    }
+    let ran = prepared_run.run_store_helper(launcher, "store_desk", [clone(rel)], argv, input)
+    let Some(target) = out else {
+        return helper_output(name, take ran)
+    }
+    let (status, stream, err) = match ran {
+        Ok(take done) => take done,
+        Error(why) => return helper_output(name, Error(clone(why))),
+    }
+    if status != 0 {
+        return render.Output(status, out: "", err: string.lossy_utf8(err))
+    }
+    let files = match export_files(clone(argv[1]), stream) {
+        Ok(take files) => take files,
+        Error(why) => return store_err(name, Class(Refused()), "refused", why),
+    }
+    match publish_export(d, clone(target), files) {
+        Ok(()) => render.Output(status: 0, out: "\(target)/manifest.json\n", err: ""),
+        Error(why) => invalid(name, why),
+    }
+}
+
+fn serve_tool(
+    d: Dir,
+    launcher: prepared_run.Launcher,
+    commands: List[table.Command],
+    request: parse.Request,
+) -> render.Output waits {
+    let name = clone(commands[request.command].name)
+    let Some(source) = request.positional else {
+        return invalid(name, "usage: hirsel \(commands[request.command].usage)")
+    }
+    if !list.is_empty(request.options) || !list.is_empty(request.arguments) {
+        return invalid(name, "usage: hirsel \(commands[request.command].usage)")
+    }
+    let rel = match store_dir(d, source) {
+        Ok(take rel) => take rel,
+        Error(why) => return invalid(name, why),
+    }
+    if name == "store scrub" {
+        let ran = prepared_run.run_store_helper(
+            launcher,
+            "store_tool",
+            [clone(rel), clone(rel)],
+            ["scrub"],
+            b"",
+        )
+        return helper_output(name, take ran)
+    }
+    let store = match host.open_dir(d, clone(rel)) {
+        Ok(dir) => dir,
+        Error(e) => return invalid(name, "\(source): \(io_message(e))"),
+    }
+    let (temp, _) = match private_copy(d, Some(store), None) {
+        Ok(take made) => take made,
+        Error(why) => return refused(name, source, why),
+    }
+    let ran = prepared_run.run_store_helper(
+        launcher,
+        "store_tool",
+        [clone(temp), clone(temp)],
+        ["verify"],
+        b"",
+    )
+    let _ = host.remove_tree(d, temp)
+    helper_output(name, take ran)
+}
+
+pub fn serve(
+    d: Dir,
+    launcher: prepared_run.Launcher,
+    commands: List[table.Command],
+    request: parse.Request,
+) -> render.Output waits {
     let name = view commands[request.command].name
     let release = parse.has_option(commands, request, "--release")
     if name == "store snapshot"
@@ -358,6 +808,17 @@ pub fn serve(d: Dir, commands: List[table.Command], request: parse.Request) -> r
         || name == "store rehearse"
         || (release && (name == "store verify" || name == "store repair")) {
         return serve_release(d, commands, request)
+    }
+    if name == "store inspect"
+        || name == "store stats"
+        || name == "store rows"
+        || name == "store diff"
+        || name == "store export"
+        || name == "store horizon" {
+        return serve_desk(d, launcher, commands, request)
+    }
+    if name == "store scrub" || name == "store verify" {
+        return serve_tool(d, launcher, commands, request)
     }
     render.unserved(name)
 }
