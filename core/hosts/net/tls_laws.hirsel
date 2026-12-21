@@ -509,3 +509,179 @@ fn tls_update_replies_under_the_old_key_and_rejects_replay() -> Result[(), ()] w
     assert(cell.get(writes) == 2 && cell.get(at) == list.len(input))
     Ok(())
 }
+
+// RFC 8448 §3 X25519 shares. The SHA-384 case uses a 48-byte test transcript.
+fn record_pair(suite: u16) -> (TlsChannel, TlsChannel) {
+    let a = result
+        .unwrap(std.hex.decode_string(
+        "49af42ba7f7994852d713ef2784bcbcaa7911de26adc5642cb634540e7ea5005",
+    ))
+    let b = result
+        .unwrap(std.hex.decode_string(
+        "b1580eeadf6dd589b8ef4f2d5652578cc810e9980191ec8d058308cea216a21e",
+    ))
+    let mut cp: Bytes = list.with_capacity(32)
+    let mut sp: Bytes = list.with_capacity(32)
+    let c = result.unwrap(secret.key_share(provide.random_tape(take a), X25519, mut cp))
+    let s = result.unwrap(secret.key_share(provide.random_tape(take b), X25519, mut sp))
+    let profile: schedule.Profile13 = match suite {
+        0x1301 => Tls13(Aes128GcmSha256),
+        0x1302 => Tls13(Aes256GcmSha384),
+        0x1303 => Tls13(ChaCha20Poly1305Sha256),
+        _ => fail("unknown test suite"),
+    }
+    let hello: Bytes = if suite == 0x1302 {
+        [0x47; 48]
+    } else {
+        result
+            .unwrap(std.hex.decode_string(
+            "860c06edc07858ee8e78f0e7428c58edd6b43f2ca3e6e95f02ed063cf0e1cad8",
+        ))
+    }
+    let finished: Bytes = if suite == 0x1302 {
+        [0x47; 48]
+    } else {
+        result
+            .unwrap(std.hex.decode_string(
+            "9608102a0f1ccc6db6250b7b7e417b1a000eaada3daae4777a7686c9ff83df13",
+        ))
+    }
+    let mut client = result.unwrap(schedule.tls13(profile, Client, take c, sp, hello))
+    let mut server = result.unwrap(schedule.tls13(profile, Server, take s, cp, hello))
+    result.unwrap(schedule.application(mut client, finished))
+    result.unwrap(schedule.application(mut server, finished))
+    let endpoint = TlsEndpoint(
+        grant: GrantRef(run: 1, unit: 0, ordinal: 1),
+        tag: 0x1000000,
+        port: 443,
+    )
+    (
+        result.unwrap(tls_channel(endpoint, take client, suite, b"")),
+        result.unwrap(tls_channel(endpoint, take server, suite, b"")),
+    )
+}
+
+fn boundary_records(suite: u16, expected: String) waits {
+    let (take send, take receive) = record_pair(suite)
+    let mut sender = take send
+    let mut receiver = take receive
+    let mut payload: Bytes = list.with_capacity(16385)
+    for i in 0u64 .. 16385 {
+        list.push(mut payload, int.narrow(i % 251))
+    }
+    let sizes = [0u64, 1, 15, 16, 17, 16383, 16384, 16385]
+    let mut ciphertext: Bytes = list.new()
+    let endpoint = sender.endpoint
+    let Error(
+        Tls(Protocol(22)),
+    ) = tls_seal(mut sender.state, mut sender.tx, std.tls_record.APPLICATION_DATA, payload) else {
+        fail("oversized plaintext accepted")
+    }
+    for size in sizes {
+        let out = TlsWire(
+            endpoint,
+            read: scoped fn(mut _data: Bytes, _room: u64) -> Result[u64, NetError] waits {
+                fail("unexpected read")
+            },
+            write: scoped fn(data: Bytes) -> Result[u64, NetError] waits {
+                list.append(mut ciphertext, data)
+                Ok(list.len(data))
+            },
+        )
+        result.unwrap(tls_write(out, mut sender, list.slice(payload, 0, size)))
+    }
+    assert(std.sha256.hex(ciphertext) == expected)
+    let end = list.len(ciphertext)
+    let first = clone(list.slice(ciphertext, 0, 5 + 1 + 1 + std.tls_record.TAG_LEN))
+    list.append(mut ciphertext, first)
+    let cursor = cell.new(0u64)
+    let input = TlsWire(
+        endpoint,
+        read: scoped fn(mut data: Bytes, room: u64) -> Result[u64, NetError] waits {
+            let at = cell.get(cursor)
+            let n = std.order.min(room, 509u64)
+            list.append(mut data, list.slice(ciphertext, at, at + n))
+            cell.set(cursor, at + n)
+            Ok(n)
+        },
+        write: scoped fn(_data: Bytes) -> Result[u64, NetError] waits {
+            fail("unexpected write")
+        },
+    )
+    for size in sizes {
+        let mut at = 0u64
+        while at < size {
+            let next = std.order.min(at + 16384, size)
+            assert(result.unwrap(tls_read(input, mut receiver)) == list.slice(payload, at, next))
+            at = next
+        }
+    }
+    assert(cell.get(cursor) == end)
+    let Error(Tls(Protocol(20))) = tls_read(input, mut receiver) else {
+        fail("replayed record accepted")
+    }
+    let Error(Tls(Closed)) = tls_read(input, mut receiver) else {
+        fail("reused failed channel")
+    }
+    assert(cell.get(cursor) == list.len(ciphertext))
+}
+
+fn refuse_tls12_server_hello() waits {
+    let mut body: Bytes = b"\x03\x03"
+    list.append(mut body, [0x42u8; 32])
+    list.append(mut body, b"\x00\xc0\x2f\x00\x00\x00")
+    let Error(ProtocolVersion) = std.tls_handshake.decode_server_hello(body) else {
+        fail("expected TLS 1.2 version refusal")
+    }
+    let mut handshake: Bytes = list.new()
+    std.tls_handshake.encode_handshake_header(
+        std.tls_handshake.SERVER_HELLO,
+        list.len(body),
+        mut handshake,
+    )
+    list.append(mut handshake, body)
+    let mut frame: Bytes = list.new()
+    result
+        .unwrap(std.tls_record.encode_plaintext_record(
+        std.tls_record.HANDSHAKE,
+        handshake,
+        mut frame,
+    ))
+    let cursor = cell.new(0u64)
+    let wire = TlsWire(
+        endpoint: TlsEndpoint(
+            grant: GrantRef(run: 1, unit: 0, ordinal: 1),
+            tag: 0x1000000,
+            port: 443,
+        ),
+        read: scoped fn(mut data: Bytes, room: u64) -> Result[u64, NetError] waits {
+            let at = cell.get(cursor)
+            list.append(mut data, list.slice(frame, at, at + room))
+            cell.set(cursor, at + room)
+            Ok(room)
+        },
+        write: scoped fn(_data: Bytes) -> Result[u64, NetError] waits {
+            fail("unexpected write")
+        },
+    )
+    let mut transcript = std.tls_handshake.transcript()
+    let mut state = result.unwrap(std.tls_record.record_state(0x1301, true, false))
+    let mut point: Bytes = list.with_capacity(32)
+    let key = result.unwrap(secret.key_share(provide.random_tape([0x45u8; 32]), X25519, mut point))
+    let Error(
+        Tls(Protocol(50)),
+    ) = tls_server_hello(wire, mut transcript, mut state, PublicWeb1, Classical(take key)) else {
+        fail("accepted a TLS 1.2 ServerHello")
+    }
+    assert(cell.get(cursor) == list.len(frame))
+}
+
+// SHA-256 over all wire bytes, including every header and tag, from OpenSSL AEAD.
+@test
+fn tls_record_boundaries_match_known_answers() -> Result[(), ()] waits {
+    refuse_tls12_server_hello()
+    boundary_records(0x1301, "3b1e4d21e3e471e0a2ed0ba1bf3fccf630ef85891c7ba64d800361cc46c346d8")
+    boundary_records(0x1302, "6d2ba4ac748924c95b4fb85a1b63f2f42bb7a526554bc7695e835d72e38aba6a")
+    boundary_records(0x1303, "1358ae40bcb1c78f0fca2f349e68fccad70042a1571aa50f56aed438b135b73e")
+    Ok(())
+}
