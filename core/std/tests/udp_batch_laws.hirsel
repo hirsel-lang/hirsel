@@ -82,3 +82,173 @@ fn udp_batch_follows_the_sender_list(n: Net, clock: Clock) -> Result[(), String]
     }
     Ok(())
 }
+
+fn send_under_steps(
+    n: Net,
+    data: Bytes,
+    tx: List[UdpTx],
+    until: Until,
+    budget: u64,
+) -> Result[Result[u64, NetError], OutOfTime] waits {
+    let s = result.unwrap(host.udp_open(n, false, udp_batch_opts(1)))
+    bound steps budget {
+        let mut sock = take s
+        host.udp_send(mut sock, data, tx, until)
+    }
+}
+
+fn expect_receiver_clean(
+    n: Net,
+    mut receiver: UdpSocket,
+    addr: Addr,
+    until: Until,
+    tag: Bytes,
+) -> Result[(), String] waits {
+    let mut probe = result.unwrap(host.udp_open(n, false, udp_batch_opts(1)))
+    let one: List[UdpTx] = [UdpTx(to: addr, at: 0, len: list.len(tag), ecn: 0, dscp: 0)]
+    if result.unwrap(host.udp_send(mut probe, tag, one, until)) != 1 {
+        return Error("sentinel datagram did not commit")
+    }
+    let mut buf: Bytes = list.with_capacity(64)
+    let mut pkts: List[UdpPacket] = list.with_capacity(4)
+    if result.unwrap(host.udp_recv(mut receiver, mut buf, mut pkts, until)) != 1 || buf != tag {
+        return Error("an exhausted or refused udp_send committed a datagram")
+    }
+    Ok(())
+}
+
+fn drain_packets(mut receiver: UdpSocket, expected: u64, until: Until) -> Result[(), String] waits {
+    let mut got = 0u64
+    while got < expected {
+        let mut buf: Bytes = list.with_capacity(65536)
+        let mut pkts: List[UdpPacket] = list.with_capacity(64)
+        let k = result.unwrap(host.udp_recv(mut receiver, mut buf, mut pkts, until))
+        if k == 0 || got + k > expected {
+            return Error("unexpected packet count while draining receiver")
+        }
+        got = got + k
+    }
+    Ok(())
+}
+
+@test
+fn udp_send_charges_entry_and_byte_steps(n: Net, clock: Clock) -> Result[(), String] waits {
+    let (take socket, addr) = result.unwrap(host.udp_bind(n, net.localhost(0), udp_batch_opts(64)))
+    let mut receiver = take socket
+    let until = At(clock, host.mono_ns(clock) + 5000000000u64)
+
+    // Empty batch: 1 call step + 0 entry + 0 byte = 1 step.
+    let empty: List[UdpTx] = []
+    let Error(OutOfTime(steps: 0, ..)) = send_under_steps(n, b"", empty, until, 0) else {
+        return Error("empty udp_send did not charge its call step")
+    }
+    let Ok(Ok(0)) = send_under_steps(n, b"", empty, until, 1) else {
+        return Error("empty udp_send failed at exact 1-step budget")
+    }
+
+    // 65 zero-byte packets: 1 call + ceil(65/64)=2 entry + 0 byte = 3 steps.
+    let mut tx65_zero: List[UdpTx] = list.with_capacity(65)
+    for _ in 0u64 .. 65 {
+        list.push(mut tx65_zero, UdpTx(to: addr, at: 0, len: 0, ecn: 0, dscp: 0))
+    }
+    let Error(OutOfTime(steps: 2, ..)) = send_under_steps(n, b"", tx65_zero, until, 2) else {
+        return Error("65 zero-byte udp_send did not exhaust at budget 2")
+    }
+    expect_receiver_clean(n, mut receiver, addr, until, b"clean-65-zero")?
+    let Ok(Ok(65)) = send_under_steps(n, b"", tx65_zero, until, 3) else {
+        return Error("65 zero-byte udp_send failed at exact 3-step budget")
+    }
+    drain_packets(mut receiver, 65, until)?
+
+    // 65 packets of 1 byte each: 1 call + ceil(65/64)=2 entry + ceil(65/16384)=1 byte = 4 steps.
+    let one_byte = b"a"
+    let mut tx65: List[UdpTx] = list.with_capacity(65)
+    for _ in 0u64 .. 65 {
+        list.push(mut tx65, UdpTx(to: addr, at: 0, len: 1, ecn: 0, dscp: 0))
+    }
+    let Error(OutOfTime(steps: 3, ..)) = send_under_steps(n, one_byte, tx65, until, 3) else {
+        return Error("65-packet udp_send did not exhaust at budget 3")
+    }
+    expect_receiver_clean(n, mut receiver, addr, until, b"clean-65")?
+    let Ok(Ok(65)) = send_under_steps(n, one_byte, tx65, until, 4) else {
+        return Error("65-packet udp_send failed at exact 4-step budget")
+    }
+    drain_packets(mut receiver, 65, until)?
+
+    // Overlapping slices count once per packet: 2 x 16384 = 32768 bytes -> 2 byte steps.
+    // Total: 1 call + 1 entry + 2 byte = 4 steps.
+    let mut block16k: Bytes = list.with_capacity(16384)
+    list.fill(mut block16k, 16384, 0x5au8)
+    let overlap2: List[
+        UdpTx,
+    ] = [
+        UdpTx(to: addr, at: 0, len: 16384, ecn: 0, dscp: 0),
+        UdpTx(to: addr, at: 0, len: 16384, ecn: 0, dscp: 0),
+    ]
+    let Error(OutOfTime(steps: 3, ..)) = send_under_steps(n, block16k, overlap2, until, 3) else {
+        return Error("overlapping 32 KiB udp_send did not exhaust at budget 3")
+    }
+    expect_receiver_clean(n, mut receiver, addr, until, b"clean-overlap")?
+    let Ok(Ok(2)) = send_under_steps(n, block16k, overlap2, until, 4) else {
+        return Error("overlapping 32 KiB udp_send failed at exact 4-step budget")
+    }
+    drain_packets(mut receiver, 2, until)?
+
+    // 16384 + 1 = 16385 bytes -> 2 byte steps (boundary check).
+    let boundary: List[
+        UdpTx,
+    ] = [
+        UdpTx(to: addr, at: 0, len: 16384, ecn: 0, dscp: 0),
+        UdpTx(to: addr, at: 0, len: 1, ecn: 0, dscp: 0),
+    ]
+    let Error(OutOfTime(steps: 3, ..)) = send_under_steps(n, block16k, boundary, until, 3) else {
+        return Error("16385-byte udp_send did not round byte steps up to 2")
+    }
+    expect_receiver_clean(n, mut receiver, addr, until, b"clean-boundary")?
+    let Ok(Ok(2)) = send_under_steps(n, block16k, boundary, until, 4) else {
+        return Error("16385-byte udp_send failed at exact 4-step budget")
+    }
+    drain_packets(mut receiver, 2, until)?
+
+    // Precedence 1: entry steps beat validation (65 packets with invalid first row).
+    // 1 call + 2 entry = 3 steps before validation.
+    let mut bad_entry: List[UdpTx] = list.with_capacity(65)
+    list.push(mut bad_entry, UdpTx(to: addr, at: 10, len: 1, ecn: 0, dscp: 0))
+    for _ in 1u64 .. 65 {
+        list.push(mut bad_entry, UdpTx(to: addr, at: 0, len: 1, ecn: 0, dscp: 0))
+    }
+    let Error(OutOfTime(steps: 2, ..)) = send_under_steps(n, one_byte, bad_entry, until, 2) else {
+        return Error("entry-step exhaustion did not precede validation error")
+    }
+    let Ok(Error(Denied)) = send_under_steps(n, one_byte, bad_entry, until, 3) else {
+        return Error("validation error did not surface when entry steps fit")
+    }
+
+    // Precedence 2: validation beats byte steps (2 x 16 KiB valid + invalid tail row).
+    // 1 call + 1 entry = 2 steps leaves 0 steps for byte steps, so validation must win.
+    let bad_tail_oob: List[
+        UdpTx,
+    ] = [
+        UdpTx(to: addr, at: 0, len: 16384, ecn: 0, dscp: 0),
+        UdpTx(to: addr, at: 0, len: 16384, ecn: 0, dscp: 0),
+        UdpTx(to: addr, at: 16384, len: 1, ecn: 0, dscp: 0),
+    ]
+    let Ok(Error(Denied)) = send_under_steps(n, block16k, bad_tail_oob, until, 2) else {
+        return Error("out-of-bounds validation did not precede byte-step exhaustion")
+    }
+    let bad_tail_oversize: List[
+        UdpTx,
+    ] = [
+        UdpTx(to: addr, at: 0, len: 16384, ecn: 0, dscp: 0),
+        UdpTx(to: addr, at: 0, len: 16384, ecn: 0, dscp: 0),
+        UdpTx(to: addr, at: 0, len: 65508, ecn: 0, dscp: 0),
+    ]
+    let Ok(
+        Error(Oversize(max: 65507)),
+    ) = send_under_steps(n, block16k, bad_tail_oversize, until, 2) else {
+        return Error("oversize validation did not precede byte-step exhaustion")
+    }
+    expect_receiver_clean(n, mut receiver, addr, until, b"clean-precedence")?
+
+    Ok(())
+}
