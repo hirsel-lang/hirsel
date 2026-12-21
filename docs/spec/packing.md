@@ -8,7 +8,7 @@ tables that let a fault or a profile name loaded code.
 
 Nothing here changes what a program means ([PROG-6](programs.md#prog-6-one-meaning)). A
 Place that is loaded and a Place that is linked as a standalone executable
-([EXEC-4](exec.md#exec-4-the-image-is-the-pinned-bytes)) are the same program.
+([EXEC-4](exec.md#exec-4-the-image-is-the-file-at-the-profiles-path)) are the same program.
 
 **Pool isolation.** Each serving pack host belongs to one named Room from spawn through exit. Only Places assigned to that pool share its process. Each Place
 can use only its granted capabilities. Hirsel checks types, bounds and overflow,

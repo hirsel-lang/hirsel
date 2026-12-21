@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# The one bootstrap shim for native-ci. Exec reads its policy when a program is built and pins each
-# tool by real path and digest, so the first policy cannot come from an Exec-granted Hirsel program.
+# The one bootstrap shim for native-ci. Exec reads its policy when a program is built and names each
+# tool by real path, so the first policy cannot come from an Exec-granted Hirsel program.
 # The runtime driver provides the input list. Approval text lives in exec_policy.hirsel.
 #
 #   build.sh TARGET|all [KIT_DIR RT_BUILD [LIBSYSTEM_TBD]]   build target/hirsel-ci/TARGET/native-ci
@@ -150,11 +150,11 @@ build() {
             for my $p (sort @ARGV) { next if $p =~ m{(?:^ci/laws|_law)\.hirsel$}; print pack("V/a*V/a*", $p, contents($p)) }
         ' "$(dirname "$HIRSEL")/toolchain/std@1.capture" hirsel.hdata hirsel.lock {ci,source}/{hirsel.hdata,*.hirsel} >../package
     )
-    # Exec opens each profile image without following links, so pin real paths and their digests.
+    # Exec opens each profile image without following links, so name real paths.
     local images=() image
     for image in "$(command -v git)" "$HIRSEL" "$RT_BUILD"; do
         image=$(realpath "$image")
-        images+=("$image" "$(sha256sum "$image" | cut -d' ' -f1)")
+        images+=("$image")
     done
     local target d
     for target in "${targets[@]}"; do

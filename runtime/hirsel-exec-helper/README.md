@@ -41,9 +41,7 @@ Images must be regular executables. Reject parent traversal, final symlinks,
 group or world write bits and owner write bits on non-root-owned images.
 Root-owned 0755 system tools remain usable. Relative images open beneath
 the transferred cwd. Linux executes the opened descriptor with execveat
-and CLOEXEC. A changed stamp requires a matching SHA-256 via AF_ALG and
-stable metadata across the read. Darwin spawns a private read-only
-clone after checking any supplied digest with CommonCrypto.
+and CLOEXEC. Darwin spawns a private read-only clone.
 
 Frames use a little-endian u32 body size followed by a byte tag and fields.
 Integers below are little-endian. A string has a u32 byte count. Each vector
@@ -52,7 +50,7 @@ the prefix. The transport limit is four. Each operation has a stricter count.
 
 | Tag | Body after tag | Rights |
 | --- | --- | --- |
-| 01 | u64 id, u8 mode, two u64 I/O words, u8 pin flag, optional 88-byte string, image string, argv and envp string vectors | one cwd |
+| 01 | u64 id, u8 mode, two u64 I/O words, image string, argv and envp string vectors | one cwd |
 | 02 | u64 id, u8 signal (0 INT, 1 TERM, 2 KILL) | none |
 | 03 | u64 id to release | none |
 | 04 | u64 id to join after an exit or wait failure | none |
@@ -62,11 +60,9 @@ the prefix. The transport limit is four. Each operation has a stricter count.
 | 85 | u64 id, u8 signalled, u8 code or signal number | none |
 
 Stream words are three booleans. Terminal mode 2 uses u16 columns and
-rows and returns one master in bit zero. Pin bytes are seven u64 stamp
-fields (device, inode, size, mtime and ctime in seconds and nanoseconds)
-followed by 32 digest bytes.
+rows and returns one master in bit zero.
 
-The READY identity is `0.1.0-e901aa7e88edb9d3`. The [Exec test](../hirsel-native-tests/exec.hirsel)
+The READY identity is `0.1.0-8038ed59e17308f4`. The [Exec test](../hirsel-native-tests/exec.hirsel)
 passes these 22 bytes to the [client](tests/client.hirsel) for comparison
 with the helper's first frame. Change the protocol identity, helper and
 [supervisor](../tests/fullstack/supervise.hirsel) together.

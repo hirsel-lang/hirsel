@@ -1,8 +1,8 @@
 # Process creation
 
 A program starts a native process only through an `Exec` capability. An `Exec` grant names
-**launch profiles** that the operator approved when starting the run. Each profile pins an
-executable image by its digest and lists the argument forms, environment and working
+**launch profiles** that the operator approved when starting the run. Each profile names an
+executable image by its path and lists the argument forms, environment and working
 directories a child may receive. The program supplies literal argument bytes and owns the
 child through a `Proc` handle, with pipes or a controlling terminal.
 
@@ -21,9 +21,10 @@ can do with the argument forms, environment and working directories its profile 
 For a general program this is the whole authority of the OS user the run runs as. Hirsel
 promises exactly these things about a child, and nothing else:
 
-1. **Image.** The main image that runs is the verified executable file whose SHA-256 the
-   profile pins (EXEC-4). Its loader, its shared libraries and any script it is given as an
-   argument are host files outside the pin.
+1. **Image.** The main image that runs is the file at the profile's image path, checked at
+   launch and again at each spawn (EXEC-4). The profile names a path, not bytes: whoever may
+   replace the file at that path chooses what runs. Its loader, its shared libraries and any
+   script it is given as an argument are host files that the profile does not name.
 2. **Inputs.** The child starts with exactly the argv, environment, working directory and
    descriptors 0, 1 and 2 that EXEC-3 derives from the profile and the call. No other
    descriptor of the run survives into it.
@@ -91,7 +92,7 @@ installation root at startup instead ([installed policies](#installed-policies))
 
 **One rule for every launch.** A process that starts a run with an `Exec` grant loads the
 policy from `FILE` once, computes its digest, and compares it with the binding of the build
-it launches. It then builds the grant, and verifies every pinned image, from that same parsed policy,
+it launches. It then builds the grant, and checks every image, from that same parsed policy,
 never from a second read of `FILE`. Where one process checks and another launches, the
 launching process loads and compares the policy itself. A mismatch refuses that launch
 before any process runs with the grant. For `hirsel run`, the binding is the digest computed
@@ -114,14 +115,14 @@ in its place:
   attempt, and changed contents need a new approval. An edit that leaves the policy the
   same, such as a comment, changes no digest and stops nothing.
 
-The digest binds the policy's contents, including each label's directory *path*. It does not
-identify the directory found at that path, or an image's interpreter and libraries, which
-are resolved at each exec (EXEC-4).
+The digest binds the policy's contents, including each image's and each label's *path*. It
+does not identify the file or directory found at that path, or an image's interpreter and
+libraries, which are resolved at each exec (EXEC-4).
 
 Before any process runs with the grant, the launcher writes one line per profile to stderr
 (for `hirsel deploy`, to the deploy's output):
-`exec: NAME: image PATH, sha256 E, interpreter I, policy P`. `I` is the `PT_INTERP` path read
-from the verified image, or `none` for a static image (and `none` on macOS, where `dyld` is
+`exec: NAME: image PATH, interpreter I, policy P`. `I` is the `PT_INTERP` path read
+from the checked image, or `none` for a static image (and `none` on macOS, where `dyld` is
 implicit). `P` is the grant's policy digest. The
 line shows no environment value. What Hirsel enforces as approval is the explicit grant on
 the launching command, the match between the loaded policy and the build's binding, and
@@ -135,8 +136,8 @@ this emitted record. It cannot establish that anyone read the record.
 designates a set of launch profiles. A profile has these parts:
 
 - a **name**;
-- an image path and its pinned SHA-256. The path is absolute, or relative to an
-  installation root for an **installed profile** (below);
+- an image path. The path is absolute, or relative to an installation root for an
+  **installed profile** (below);
 - `argv0`;
 - a list of **argument forms**;
 - environment rules;
@@ -151,7 +152,6 @@ A profile file is an `exec_v1.Policy` containing named `Profile` records.
 exec_v1.Policy(profiles: [
     ("git", Profile(
         image: "/usr/bin/git",
-        sha256: "<64 lowercase hex digits>",
         argv0: "git",
         args: [[Lit("status"), Lit("--porcelain")], [Lit("log"), Lit("-n"), Any, Rest]],
         env: [("LANG", Fixed("C.UTF-8")), ("GIT_AUTHOR_NAME", Caller)],
@@ -173,14 +173,15 @@ a non-absolute path in a profile that is not installed, a value with a NUL, a ma
 profile, an unknown name, an installation that the checks below refuse, or an image that
 EXEC-4 refuses makes the run not start ([CAP-4](capabilities.md#cap-4-entry-grants)), and
 its one line names the profile and the cause. A script runs through its interpreter's
-profile, with the script path as a literal argument, and that path is outside the pin.
+profile, with the script path as a literal argument, and EXEC-4 checks only the
+interpreter's image.
 
-The **policy digest** of a grant is the SHA-256 of `"hirsel.exec-policy.v2"` followed by the
+The **policy digest** of a grant is the SHA-256 of `"hirsel.exec-policy.v3"` followed by the
 granted profiles in bytewise order of name. Each profile is encoded as its name, image path,
-pin, `argv0`, forms, fixed keys with their values, caller-settable keys and labels with their
+`argv0`, forms, fixed keys with their values, caller-settable keys and labels with their
 directories, sorted where they are sets. Every variable field carries a `u32` little-endian
 length, and every list carries a `u32` little-endian count. The count of granted profiles
-follows the domain string. The pin is 32 raw bytes. Each form token starts with a byte
+follows the domain string. Each form token starts with a byte
 (`0` for a literal, `1` for `Any`, `2` for `Rest`). Only a literal carries a length and
 bytes. After the directories of each selected profile comes one byte for its terminal
 permission, 0 for false or 1 for true. An enabled profile's approval line ends in
@@ -193,8 +194,8 @@ A movable installation, such as a desktop bundle, carries its own helpers. Its p
 lies at the installation's root and holds an **install record**: the target the files were
 built for and each installed file's root-relative destination with the SHA-256 of its final
 bytes, after any step such as signing that changes them. A profile with `installed: true`
-names its image and cwd labels by root-relative paths. Its image must be a recorded file
-with the profile's pin, and each label is `.` (the root) or a directory that holds a
+names its image and cwd labels by root-relative paths. Its image must be a recorded file,
+and each label is `.` (the root) or a directory that holds a
 recorded file.
 
 ```hdata
@@ -206,7 +207,6 @@ exec_v1.Policy(
     profiles: [
         ("indexer", Profile(
             image: "bin/indexer",
-            sha256: "<64 lowercase hex digits>",
             argv0: "indexer",
             args: [[Lit("--scan"), Any]],
             env: [],
@@ -222,19 +222,18 @@ launch reads it. Nothing else supplies the root: not the program, a recipe, the 
 or the build. A recorded path is `/`-separated, with no empty, `.` or `..` component, and is
 never absolute. Two destinations that differ only in ASCII case, or a destination that is
 also the directory of another, are duplicates. The policy refuses any of these, an installed
-image that is absolute or unrecorded, a pin that differs from the record, and an installed
-profile without a record. A policy that the launch reads beneath a directory descriptor
+image that is absolute or unrecorded, and an installed profile without a record. A policy that the launch reads beneath a directory descriptor
 rather than at a host path, such as a hosted group's, has no root and refuses an installed
 profile.
 
-Before it pins any image of a grant that names an installed profile, the launcher verifies
+Before it checks any image of a grant that names an installed profile, the launcher verifies
 the installation. The record's target must be the host's. Each recorded file must be reached
 beneath the root without following a symbolic link, must be a regular file that no one may
 write, and must have the recorded SHA-256. Each installed cwd label must be a directory
 reached the same way. A missing file, a link out of the installation, a writable file, a
 changed digest or a foreign target refuses the launch with one line naming the destination,
-and no process runs with the grant. EXEC-4 then pins and re-checks the image at each spawn as
-for any profile. The launch verifies the rest of the installation once. A cwd label is
+and no process runs with the grant. EXEC-4 then checks the image at launch and at each spawn
+as for any profile. The launch verifies the rest of the installation once. A cwd label is
 opened by its resolved path at each spawn, so a label directory replaced by a link after
 the launch is followed. Paths below it are still opened beneath it (EXEC-3).
 
@@ -242,7 +241,7 @@ The digest binds an installed profile's written relative paths, never the root, 
 installation keeps its digest and its approval. A host profile's paths are absolute and an
 installed one's relative, so the written paths tell the two apart. When the policy has an
 install record, the digest continues after the profiles with the target and the count of
-files, then each destination with its 32-byte pin in bytewise order of destination, each
+files, then each destination with its recorded 32-byte SHA-256 in bytewise order of destination, each
 variable field and the count with the same `u32` encoding. A policy without a record has
 the same digest as before. The approval line names the resolved image path.
 
@@ -256,8 +255,8 @@ labels relative to the policy's parent. The root grants no directory access to t
 program. Omitting it, supplying a relative root, or naming it without an
 `InstalledExec` grant refuses the run. The working directory never supplies a default.
 The native run cache binds the source capture, toolchain, grants in order, root
-and policy bytes. Every launch verifies the recorded files and the selected image
-pins, including when it reuses a cached executable.
+and policy bytes. Every launch verifies the recorded files and checks the selected
+images, including when it reuses a cached executable.
 
 A movable installation also finds its policy wherever it is moved and whatever directory it
 is started from. `InstalledExec("PATH", [NAME])` in a manifest, or
@@ -332,7 +331,7 @@ Rule storage is admitted at the narrowing and stays charged to its payer until t
 ([NET-6](net.md#net-6-network-rules)). Its logical size is 32, plus for each kept profile 8
 plus its name's bytes, plus per form 8 plus 8 per token plus each literal's bytes, plus per
 caller-settable key and per label 8 plus its bytes, plus 8 per fixed key, rounded up to 8.
-The fixed values, paths and pinned image records belong to the launch-time grant. Every
+The fixed values, image paths and directory paths belong to the launch-time grant. Every
 narrowing shares them, and no limit pays for them.
 
 A served Exec (EXEC-8) starts universal, so its narrowings keep parts that no host grant
@@ -458,11 +457,11 @@ descriptor state of its own:
    `TIOCSCTTY`. The supervisor opens both ends with `O_NOCTTY` and closes its slave copies.
 6. It executes the verified image directly at its real path.
 
-On macOS a stream launch executes the pinned image with `posix_spawn`. A terminal
+On macOS a stream launch executes the checked image with `posix_spawn`. A terminal
 launch starts the supervisor image in a new session, suspended. The supervisor checks
 the kernel code identity before resuming the child and sending the target environment.
 The child checks its parent and the peer on descriptor 3, marks that descriptor
-close-on-exec, acquires the terminal, then executes the pinned image with the same PID.
+close-on-exec, acquires the terminal, then executes the checked image with the same PID.
 A setup error retains direct-child custody through reap.
 
 A failure at any step writes the step and `errno` to the error channel, and the child exits.
@@ -517,55 +516,50 @@ privileges listed above. This holds when the run itself has descriptors open on 
 closed there, and when it has signals ignored or blocked. A failure at each setup step is
 delivered as `Other` only after that child has been reaped.
 
-### EXEC-4: The image is the pinned bytes
+### EXEC-4: The image is the file at the profile's path
 
-EXEC-4 executes each verified image in place on both Linux and macOS, with no copy, no clone
+EXEC-4 executes each checked image in place on both Linux and macOS, with no copy, no clone
 and no memfd.
 
 At launch, for each granted profile, the launcher:
 
-1. opens the profile path with `O_NOFOLLOW` and requires a regular file;
-2. checks the open file's SHA-256 against the pin;
-3. checks that it is a native executable of the host's architecture with no `#!` line:
+1. opens the profile path with `O_NOFOLLOW` and requires a regular file with an execute
+   permission bit that no one may write, except its owner when that owner is root;
+2. checks that it is a native executable of the host's architecture with no `#!` line:
    - on Linux, a 64-bit ELF executable for the machine, reading the `PT_INTERP` path that the
      approval line shows;
    - on macOS, a 64-bit Mach-O executable for the machine, or a universal file with at least
      one image for the machine's CPU type, where each such image is a 64-bit Mach-O
      executable that lies inside the file (a universal file with no image for the machine is
-     refused, even where a translator could run it);
-4. resolves the file's real path, records its `(dev, ino, size, mtime, ctime)` stamp, and
-   confirms the file did not change during verification.
+     refused, even where a translator could run it).
 
 If any step fails, the run does not start, and its line names the profile and the step.
 
-Before each spawn of that profile, the provider re-stats the verified path with `lstat`:
+Each spawn of that profile opens the path again with `O_NOFOLLOW`, requires the same
+regular, executable and unwritable file, and executes the file it opened. A path that is now
+a symlink, not a regular file or writable refuses the spawn with `Other(errno)`. Linux
+executes the open file with `execveat`. The macOS terminal trampoline uses `execve`, and a
+macOS Streams launch uses `posix_spawn`.
 
-- if the path is now a symlink or not a regular file, it refuses the spawn with
-  `Other(errno)`;
-- if any field of `(dev, ino, size, mtime, ctime)` changed, it opens the path with
-  `O_NOFOLLOW`, requires a regular file, and re-hashes it; on a pin mismatch (or if the file
-  changed during re-hashing), it refuses the spawn with `Other(errno)`;
-- otherwise it executes the verified real path. Linux and the macOS terminal trampoline use
-  `execve`. A macOS Streams launch uses `posix_spawn`.
+The profile binds the path, not the bytes. Replacing the file at that path mid-run (for
+example, an in-place package upgrade) makes later spawns of that profile run the new file
+when it passes the same checks, with no new approval. Whoever may replace the file or a
+directory on its path is trusted as the image is (EXEC-1). An installed profile's launch
+also checks the image's recorded SHA-256 once ([installed profiles](#installed-profiles)).
 
-Replacing or modifying the binary on disk mid-run (for example, an in-place package upgrade)
-makes later spawns of that profile refuse with `Other(errno)` until the run restarts with an
-updated pin.
-
-Executing in place leaves a window between the pre-spawn check and target exec. On macOS
-the terminal trampoline runs during this window. That window is accepted, as it is for the image's dynamic loader and shared
-libraries, which are host files resolved at each exec and outside the pin. The pin covers the
-main image's bytes alone. Running in place preserves `$ORIGIN` (Linux) and `@executable_path`
-(macOS) library resolution and satisfies platform launch constraints on system binaries such
-as `/bin/sh` and `/bin/cat`.
+Executing in place preserves `$ORIGIN` (Linux) and `@executable_path` (macOS) library
+resolution and satisfies platform launch constraints on system binaries such as `/bin/sh`
+and `/bin/cat`. The image's dynamic loader and shared libraries are host files resolved at
+each exec.
 
 Laws:
 
-- each spawn executes the pinned file in place, with no clone and no memfd, including
-  `/bin/sh`, `/bin/cat`, and a tool that resolves `$ORIGIN` (Linux) or `@executable_path`
-  (macOS);
-- changing the binary after launch (same size with a new mtime, or replacement by a new
-  inode) or swapping it with a symlink makes later spawns refuse with `Other(errno)`.
+- each spawn executes the file at the profile's path in place, with no clone and no memfd,
+  including `/bin/sh`, `/bin/cat`, and a tool that resolves `$ORIGIN` (Linux) or
+  `@executable_path` (macOS);
+- a profile path that is a symlink, a directory, a file without an execute bit or a file
+  that someone other than a root owner may write refuses the launch, and the same change
+  after launch makes later spawns refuse with `Other(errno)`.
 
 ## Owning a child
 
@@ -708,8 +702,8 @@ the same user attach to an ancestor that is dumpable (on Linux, Yama `ptrace_sco
 
 That is all the promise covers. The run's command line, status and other public process
 metadata stay readable by every process of the user. Memory the run shares with a file the
-user can open is readable through that file. A child can read its own executable: the pin verifies
-the image's bytes, and it keeps nothing about them confidential. A run granted
+user can open is readable through that file. A child can read its own executable, and the profile keeps
+nothing about it confidential. A run granted
 `Exec` writes no core dump. A run without an `Exec` grant does not change these settings.
 
 On Linux the provider needs, in addition to `Dir`'s floor:
@@ -736,7 +730,7 @@ Laws:
 a child has on the program arrives as a recorded delivery (EXEC-1), unlike foreign code
 ([FFI-8](foreign.md#ffi-8-a-program-that-reaches-foreign-code-is-never-recorded-replayed-or-reused)).
 
-- *The grant snapshot* holds each profile's name, its image digest, `argv0`, its forms, its
+- *The grant snapshot* holds each profile's name, `argv0`, its forms, its
   environment keys each marked fixed or caller-settable, its cwd labels and a terminal permission byte (0 or 1). It holds no
   fixed value, image path or label directory. A served Exec port is not a native profile
   grant: presenting it for this root snapshot stops with `Corrupt`, before a grant is written.
@@ -861,7 +855,7 @@ image. The handle owns the compiler process and the private pipe ends needed
 to approve that image. A byte string, digest, on-disk executable or pathname
 cannot be converted to a handle.
 
-The operator pins the compiler itself in the `hirsel` profile of `e` under
+The operator names the compiler itself in the `hirsel` profile of `e` under
 EXEC-2 and EXEC-4. The profile must name a trusted compiler. The call uses the
 cwd label `dir`, an empty relative path and no caller environment values.
 For example, to allow package `child` to print to stdout, the operator can

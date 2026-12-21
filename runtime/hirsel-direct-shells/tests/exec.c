@@ -322,18 +322,16 @@ static uint8_t live(Word ctx, Word cfg, Word out) {
     assert(native(ctx,"worker","echo","INPUT","root","files",7).outcome.error == 1);
     assert(native(ctx,"worker","echo","INPUT","work","../files",7).outcome.error == 1);
     assert(native(ctx,"worker","echo","INPUT","work","exec-link",7).outcome.error == 1);
-    for (unsigned i = 0; i < 3; ++i) {
-        // Canonical policy pin, source pin, helper pin.
-        unsigned char *pin = i == 0 ? (unsigned char *)(binding+4)
-                                   : encoded_binding + (i == 1 ? 33 : 80);
+    for (unsigned i = 0; i < 2; ++i) {
+        // Canonical policy digest, source pin.
+        unsigned char *pin = i == 0 ? (unsigned char *)(binding+4) : encoded_binding + 33;
         *pin ^= 1;
         assert(launch(ctx,14,"echo",7).outcome.error == 1);
         *pin ^= 1;
     }
-    assert(!rename("exec-worker","exec-original"));
-    assert(!link("exec-helper","exec-worker"));
+    assert(!chmod("exec-worker",0755));
     assert(launch(ctx,14,"echo",7).outcome.error == 1);
-    assert(!rename("exec-original","exec-worker"));
+    assert(!chmod("exec-worker",0555));
     no_children();
     Process p = launch(ctx,14,"echo",7);
     Word proc = ok(p.outcome);

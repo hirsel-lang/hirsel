@@ -35,9 +35,9 @@ must execute all five laws. A driver that refuses this invocation leaves
 the gate red even if standalone guest execution succeeds.
 
 * A native controller sends a real helper frame and directory descriptor.
-  On ARM the controller starts the ARM helper under QEMU. The helper pins
-  the static emulator and launches the designated ARM child in a private
-  directory. The ARM image itself is outside the helper's executable pin.
+  On ARM the controller starts the ARM helper under QEMU. The helper
+  executes the static emulator, which launches the designated ARM child in
+  a private directory.
 * The precompiler protocol returns a verdict. Only a single zero byte
   permits the original request body to reach the admission package's Wasm
   interpreter. The target plan selects validation. The host selects the

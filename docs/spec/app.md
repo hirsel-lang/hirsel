@@ -193,7 +193,7 @@ Invocation-specific overrides use typed settings scoped to selected keys and inp
 
 ## APP-5: Files and private executables
 
-Bundled private helpers (`app.bundle`) are built for the selected target first and bound by final post-transformation image digest to the owner's named `Exec` profile.
+Bundled private helpers (`app.bundle`) are built for the selected target first and bound to the owner's named `Exec` profile through the installation record's SHA-256 of the final post-transformation image.
 
 Movable bundles extend [EXEC-2](exec.md#exec-2-launch-profiles-and-narrowing) with install-root-relative images and working directories resolved against a fixed root supplied by the verified installation:
 - Reject absolute path substitutions, parent traversal (`..`), symlink escapes, digest drift, target mismatches, duplicate destinations, and missing files.

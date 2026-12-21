@@ -145,7 +145,7 @@ only affected evidence and record the revised decision if its scope changes.
 
 The [Hirsel release cases](ready) exercise recording, refusal, reuse and
 publication recovery in disposable Git repositories. The [fixture host](fixtures/verification.py)
-pins the local tools and replaces signing, uploads and workflow dispatch with
+names the local tools and replaces signing, uploads and workflow dispatch with
 local services. Run the cases from the repository root with `HIRSEL_BIN` set
 to the absolute path of the native compiler.
 

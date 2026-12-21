@@ -14,7 +14,7 @@ Keep the host controller separate from cross-compiled guest artifacts. The APFS 
 
 ## Bucket qualification
 
-On Linux x86-64, build the private loopback reset proxy and pin the controller and proxy alongside the host tools. For another target use the [reset proxy build instructions](../../runtime/private-faults/README.md#loopback-reset-proxy). Regenerate the policy whenever an executable changes.
+On Linux x86-64, build the private loopback reset proxy and name the controller and proxy alongside the host tools. For another target use the [reset proxy build instructions](../../runtime/private-faults/README.md#loopback-reset-proxy). Regenerate the policy whenever an executable moves.
 
 ```bash
 set -e
@@ -23,7 +23,7 @@ f=runtime/private-faults
 target/rt-build --runtime-build --emit=obj "$f/rst" "$f/rst/linux.hirsel" >target/rst.o
 cc -Wl,-z,noexecstack,--defsym,main=hirsel_core_fault_rst target/rst.o -o target/rst-proxy
 chmod 500 target/store-chaos target/rst-proxy
-"$HIRSEL" build tools/ci/store_host --frozen --entry local/store_host@1/main/policy --grant ReadOnlyDir=/usr/bin --grant "ReadOnlyDir=$(dirname "$HIRSEL")" --dir . --grant Stderr -o target/store-policy
+"$HIRSEL" build tools/ci/store_host --frozen --entry local/store_host@1/main/policy --dir . --grant Stderr -o target/store-policy
 target/store-policy "$PWD" "$HOME" "$HIRSEL" minio
 grant=$(<target/minio.grant)
 "$HIRSEL" build tools/ci/store_host --frozen --entry local/store_host@1/main/minio --grant Tasks --grant Stderr --grant Stdout --grant Random --grant Clock --grant 'Net=Listen 127.0.0.1/32 0-65535;Connect 127.0.0.1/32 1-65535' --grant "Exec=$grant" --dir . -o target/minio
@@ -33,7 +33,7 @@ target/minio "--hirsel-exec=$grant" "$PWD" --case put_lost_reply
 
 The offline relay check exercises a one-shot HTTP refusal, a retry, and a corrupt TLS record. The lost reply check starts disposable MinIO with Docker, OpenSSL and curl with SigV4 support. The host generates a local CA and fresh credentials, binds only to loopback, and removes its container by ID. Omit `--case` for all signed controls, HTTP faults and TCP faults. The controller checks each relay observation. The host aborts multipart uploads, deletes objects and lists both sets again to prove the run prefix is empty.
 
-To include Store histories, build the fixture before generating the policy. The policy pins the Hirsel launcher and restricts it to the staged copy named by the digest of `target/bucket`. The launcher supplies the resolver. The fixture reads the public CA from a read-only `certs/CAs` directory and checks it against its network grant. The host keeps `bucket.key` outside that directory and removes it with the other scratch files.
+To include Store histories, build the fixture before generating the policy. The policy names the Hirsel launcher and restricts it to the staged copy named by the digest of `target/bucket`. The launcher supplies the resolver. The fixture reads the public CA from a read-only `certs/CAs` directory and checks it against its network grant. The host keeps `bucket.key` outside that directory and removes it with the other scratch files.
 
 ```bash
 set -e
@@ -49,7 +49,7 @@ chmod 500 target/bucket
 
 Add `--bucket-fixture` to the MinIO command. Select `--case lincheck` for the two-client conditional write sample. The native controller compares recovered transactions with its synced history. Remove the private `target/bucket-ca` directory when finished.
 
-For clean Tigris controls, explicitly choose the development bucket and provide its credentials in `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`. This samples one endpoint and prefix. It makes no claim across regions. To include Store histories, skip local CA creation, stage with `bucket-tigris` in place of `bucket` to use only system roots and the Tigris endpoint, then pin the fixture and pass `--bucket-fixture` after the bucket name.
+For clean Tigris controls, explicitly choose the development bucket and provide its credentials in `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`. This samples one endpoint and prefix. It makes no claim across regions. To include Store histories, skip local CA creation, stage with `bucket-tigris` in place of `bucket` to use only system roots and the Tigris endpoint, then name the fixture in the policy and pass `--bucket-fixture` after the bucket name.
 
 ```bash
 target/store-policy "$PWD" "$HOME" "$HIRSEL" tigris
@@ -73,7 +73,7 @@ set -e
 HIRSEL_BIN=$(realpath "$HIRSEL")
 mkdir -p target
 make -sf runtime/tests/Makefile HIRSEL="$HIRSEL_BIN"
-"$HIRSEL_BIN" build tools/ci/store_host --frozen --entry local/store_host@1/main/policy --grant ReadOnlyDir=/usr/bin --grant "ReadOnlyDir=$(dirname "$HIRSEL_BIN")" --dir . --grant Stderr -o target/store-policy
+"$HIRSEL_BIN" build tools/ci/store_host --frozen --entry local/store_host@1/main/policy --dir . --grant Stderr -o target/store-policy
 target/store-policy "$PWD" "$HOME" "$HIRSEL_BIN"
 grant=$(<target/store-host.grant)
 "$HIRSEL_BIN" build tools/ci/store_host --frozen --grant Tasks --grant Stderr --grant "Exec=$grant" --dir . -o target/store-host
@@ -100,7 +100,7 @@ Both hosts launch the fixture with `--hirsel-fault-disk=stdio`, send the 64-byte
 
 ## APFS publication and crash recovery
 
-On macOS, build and run the three APFS host entries from the repository root. `apfs_policy` writes the codesign policy. `apfs_prepare` signs the fixture and pins it in the run policy. `apfs_host` manages the disposable images. Each Exec grant must be launched with the same string it was built with.
+On macOS, build and run the three APFS host entries from the repository root. `apfs_policy` writes the codesign policy. `apfs_prepare` signs the fixture and names it in the run policy. `apfs_host` manages the disposable images. Each Exec grant must be launched with the same string it was built with.
 
 ```sh
 mode=qualification shard=0 evidence="target/store-apfs-evidence-1-$shard"
@@ -109,10 +109,10 @@ work=$(mktemp -d target/apfs-work.XXXXXX)
 base=$(cd "$work" && pwd -P)
 install -m 700 FIXTURE "$work/fixture"
 flags=(--frozen --backend direct --no-debug-bundle)
-"$HIRSEL" build tools/store-chaos --entry local/store_chaos@1/main/apfs_policy "${flags[@]}" --grant ReadOnlyDir=/usr/bin --dir "$work" --grant Stderr -o target/apfs-policy
+"$HIRSEL" build tools/store-chaos --entry local/store_chaos@1/main/apfs_policy "${flags[@]}" --dir "$work" --grant Stderr -o target/apfs-policy
 target/apfs-policy "$base"
 sign="$work/sign.hdata system"
-"$HIRSEL" build tools/store-chaos --entry local/store_chaos@1/main/apfs_prepare "${flags[@]}" --grant ReadOnlyDir=/usr/bin --dir "$work" --grant "Exec=$sign" --grant Tasks --grant Stderr -o target/apfs-prepare
+"$HIRSEL" build tools/store-chaos --entry local/store_chaos@1/main/apfs_prepare "${flags[@]}" --dir "$work" --grant "Exec=$sign" --grant Tasks --grant Stderr -o target/apfs-prepare
 target/apfs-prepare "--hirsel-exec=$sign" "$base"
 grant="$work/apfs.hdata system,fixture"
 "$HIRSEL" build tools/store-chaos --entry local/store_chaos@1/main/apfs_host "${flags[@]}" --dir "$work" --dir "$evidence" --grant Clock --grant "Exec=$grant" --grant Tasks --grant Random --grant Stdout --grant Stderr -o target/apfs-host
@@ -125,12 +125,12 @@ Use `qualification` for one cycle on shard 0 or `deep` for three shards of at le
 
 ## Linux replay
 
-Use a disposable Linux guest with private mounts and loop devices. Transfer the fixture and `controller` sources from the disk build. In that directory, use the guest's native compiler to pin its utilities and fixture and build the worker. On a matching Linux architecture the staged `verifier/hirsel` can serve as the compiler.
+Use a disposable Linux guest with private mounts and loop devices. Transfer the fixture and `controller` sources from the disk build. In that directory, use the guest's native compiler to name its utilities and fixture in a policy and build the worker. On a matching Linux architecture the staged `verifier/hirsel` can serve as the compiler.
 
 ```bash
 set -e
 chmod 500 fixture
-"$HIRSEL" build controller --frozen --entry local/store_chaos@1/main/guest_policy --grant ReadOnlyDir=/usr/bin --dir . --grant Stderr -o guest-policy
+"$HIRSEL" build controller --frozen --entry local/store_chaos@1/main/guest_policy --dir . --grant Stderr -o guest-policy
 ./guest-policy "$PWD"
 grant="guest.hdata system,fixture"
 "$HIRSEL" build controller --frozen --entry local/store_chaos@1/main/linux_guest --grant Tasks --grant Random --grant Clock --dir . --grant Stdin --grant Stdout --grant Stderr --grant "Exec=$grant" -o guest
@@ -147,7 +147,7 @@ evidence=$(mktemp -d target/linux-chaos.XXXXXXXX)
 WORKER=$(realpath "$WORKER")
 VERIFIER=$(realpath "$VERIFIER")
 chmod 500 "$VERIFIER"
-"$HIRSEL" build tools/store-chaos --frozen --entry local/store_chaos@1/main/linux_policy --grant "ReadOnlyDir=$(dirname "$WORKER")" --grant "ReadOnlyDir=$(dirname "$VERIFIER")" --dir . --grant Stderr -o target/linux-policy
+"$HIRSEL" build tools/store-chaos --frozen --entry local/store_chaos@1/main/linux_policy --dir . --grant Stderr -o target/linux-policy
 (cd "$evidence" && ../linux-policy "$PWD" "$WORKER" "$VERIFIER")
 grant="$evidence/linux.hdata worker,verifier"
 "$HIRSEL" build tools/store-chaos --frozen --entry local/store_chaos@1/main/linux_host --dir "$evidence" --grant Clock --grant "Exec=$grant" --grant Tasks --grant Stdout --grant Stderr -o "$evidence/linux-host"

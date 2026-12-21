@@ -45,16 +45,16 @@ driver saves stdout as the row's `report` next to `workload`, `response.json` an
 `hirsel-perf run store --evidence DIR` checks the report and adds wall time, keys per second,
 p50/p95/p99 and peak RSS to the row's counters.
 
-Run it from the repository root. It launches only `hirsel`, under an Exec policy that pins the
-compiler image and names one directory per arm:
+Run it from the repository root. It launches only `hirsel`, under an Exec policy that names the
+compiler image and one directory per arm:
 
 ```bash
 store_bench() {
     local i
     i=$HOME/.cache/hirsel/self-host/hirsel
     mkdir -p target/store-bench/memory target/store-bench/disk target/store-bench/read target/store-bench/omap
-    printf 'exec_v1.Policy(profiles: [("hirsel", Profile(image: "%s", sha256: "%s", argv0: "hirsel", args: [[Rest]], env: [("PATH", Fixed("/usr/bin:/bin")), ("HOME", Fixed("%s")), ("HIRSEL_MEMORY_LIMIT", Fixed("2G"))], dirs: [("memory", "%s/target/store-bench/memory"), ("disk", "%s/target/store-bench/disk"), ("read", "%s/target/store-bench/read"), ("omap", "%s/target/store-bench/omap")]))])\n' \
-        "$i" "$(sha256sum "$i" | cut -d' ' -f1)" "$HOME" "$PWD" "$PWD" "$PWD" "$PWD" > target/store-bench.exec.hdata
+    printf 'exec_v1.Policy(profiles: [("hirsel", Profile(image: "%s", argv0: "hirsel", args: [[Rest]], env: [("PATH", Fixed("/usr/bin:/bin")), ("HOME", Fixed("%s")), ("HIRSEL_MEMORY_LIMIT", Fixed("2G"))], dirs: [("memory", "%s/target/store-bench/memory"), ("disk", "%s/target/store-bench/disk"), ("read", "%s/target/store-bench/read"), ("omap", "%s/target/store-bench/omap")]))])\n' \
+        "$i" "$HOME" "$PWD" "$PWD" "$PWD" "$PWD" > target/store-bench.exec.hdata
     "$i" build core/tools/store_bench --grant Stdin --grant Stdout --grant Stderr \
         --grant Env=PWD,HIRSEL_BENCHMARKS_DIR --grant ReadOnlyDir=/ \
         --grant "Exec=target/store-bench.exec.hdata hirsel" --dir . -o target/store-bench/prepare

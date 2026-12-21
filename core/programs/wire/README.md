@@ -75,8 +75,7 @@ w=target/wire
 chmod 0500 "$w/admission"
 cat > "$w/admission.hdata" <<EOF
 exec_v1.Policy(profiles: [("admission", Profile(image: "$PWD/$w/admission",
-sha256: "$(sha256sum "$w/admission" | cut -d' ' -f1)", argv0: "admission",
-args: [[Rest]], env: [], dirs: [("work", "$PWD")]))])
+argv0: "admission", args: [[Rest]], env: [], dirs: [("work", "$PWD")]))])
 EOF
 hirsel build tools/ci/wire_admission --frozen --grant Args \
   --grant Stdout --grant Clock --grant 'Net=Connect 127.0.0.1/32 1-65535' \
@@ -108,7 +107,7 @@ store="$PWD/$w/migration-store"
 cli=$(realpath "$(command -v hirsel)")
 cat > "$w/migration-exec.hdata" <<EOF
 exec_v1.Policy(profiles: [("hirsel", Profile(image: "$cli",
-    sha256: "$(sha256sum "$cli" | cut -d' ' -f1)", argv0: "$cli",
+    argv0: "$cli",
     args: [[Lit("store"), Rest]],
     env: [("HOME", Fixed("$HOME")), ("PATH", Fixed("/usr/bin:/bin"))],
     dirs: [("work", "$PWD/$w")]))])

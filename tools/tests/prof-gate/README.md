@@ -20,9 +20,9 @@ cp -R "$d/spin" "$d/alloc" "$work/"
 policy="$scratch/exec.hdata"
 cat > "$policy" <<EOF
 exec_v1.Policy(profiles: [
-  ("hirsel", Profile(image: "$h", sha256: "$(sha256sum "$h" | cut -d' ' -f1)", argv0: "$h",
+  ("hirsel", Profile(image: "$h", argv0: "$h",
     args: [[Lit("prof"), Rest]], env: [("HOME",Fixed("$HOME")), ("PATH",Fixed("/usr/bin:/bin")), ("HIRSEL_CACHE_DIR",Fixed("$HIRSEL_CACHE_DIR"))], dirs: [("work", "$work")])),
-  ("workload", Profile(image: "$work/workload", sha256: "$(sha256sum "$work/workload" | cut -d' ' -f1)", argv0: "workload",
+  ("workload", Profile(image: "$work/workload", argv0: "workload",
     args: [[]], env: [], dirs: [("work", "$work")]))])
 EOF
 "$h" build "$d" --frozen --grant "Exec=$policy hirsel,workload" --dir "$work" --grant Clock --grant Stderr -o "$scratch/gate"

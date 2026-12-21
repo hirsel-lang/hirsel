@@ -67,8 +67,7 @@ work=target/compute-chrome
 mkdir -p "$work"
 install -m 0500 "$browser/chromedriver" "$work/chromedriver"
 driver="$PWD/$work/chromedriver"
-pin=$(sha256sum "$driver" | cut -d' ' -f1)
-printf 'exec_v1.Policy(profiles: [("chromedriver", Profile(image: "%s", sha256: "%s", argv0: "chromedriver", args: [[Lit("--port=0")]], env: [("HOME", Fixed("%s")), ("PATH", Fixed("/usr/bin:/bin"))], dirs: [("work", "%s")]))])\n' "$driver" "$pin" "$HOME" "$PWD" > "$work/driver.hdata"
+printf 'exec_v1.Policy(profiles: [("chromedriver", Profile(image: "%s", argv0: "chromedriver", args: [[Lit("--port=0")]], env: [("HOME", Fixed("%s")), ("PATH", Fixed("/usr/bin:/bin"))], dirs: [("work", "%s")]))])\n' "$driver" "$HOME" "$PWD" > "$work/driver.hdata"
 hirsel build tools/ci/compute_chrome --frozen \
   --grant ReadOnlyDir=tools/sdk-compute/compute-worker --grant "ReadOnlyDir=$sdk" \
   --grant Args --grant Tasks --grant Clock --grant Stderr --grant Stdout \

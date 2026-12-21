@@ -25,7 +25,7 @@ A run selects one area. `--list` prints every check as `check<TAB>module<TAB>nam
 
 ## Running it locally
 
-The checker launches only the programs an Exec policy approves: `java` for TLC, and `lake` and `git` for Lean and Veil. Each program is pinned to its resolved image and sha256. It runs in the checkout (`repo`) or the Veil checkout (`veil`), and both directories must exist.
+The checker launches only the programs an Exec policy approves: `java` for TLC, and `lake` and `git` for Lean and Veil. Each profile names the program's resolved image. It runs in the checkout (`repo`) or the Veil checkout (`veil`), and both directories must exist.
 
 A served `hirsel run` reads grants only under its working directory. So run it from the checkout root, and keep the policy and a link to the jar directory under `target/`:
 
@@ -39,7 +39,7 @@ proofs_check() {
         echo 'exec_v1.Policy(profiles: ['
         for tool in java lake git; do
             image=$(realpath "$(command -v "$tool")" 2>/dev/null) || continue
-            echo "    (\"$tool\", Profile(image: \"$image\", sha256: \"$(sha256sum "$image" | cut -d' ' -f1)\", argv0: \"$tool\", args: [[Rest]], env: [(\"PATH\", Fixed(\"$HOME/.elan/bin:/usr/bin:/bin\")), (\"HOME\", Fixed(\"$HOME\")), (\"TRACE_FILE\", Caller)], dirs: [(\"repo\", \"$PWD\"), (\"veil\", \"$veil\")])),"
+            echo "    (\"$tool\", Profile(image: \"$image\", argv0: \"$tool\", args: [[Rest]], env: [(\"PATH\", Fixed(\"$HOME/.elan/bin:/usr/bin:/bin\")), (\"HOME\", Fixed(\"$HOME\")), (\"TRACE_FILE\", Caller)], dirs: [(\"repo\", \"$PWD\"), (\"veil\", \"$veil\")])),"
             names+=("$tool")
         done
         echo '])'

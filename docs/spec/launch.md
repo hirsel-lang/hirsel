@@ -588,14 +588,14 @@ followed by the selected archive's SHA-256 and byte length. For an unreached int
 the byte is zero with no payload. An
 `Exec` parameter takes the profile file path as given and the selected profile
 names, and its binding then holds the grant's policy digest
-([EXEC-2](exec.md#exec-2-launch-profiles-and-narrowing)). That digest covers each image pin
+([EXEC-2](exec.md#exec-2-launch-profiles-and-narrowing)). That digest covers each image path
 and every launch constraint, so replacing the profile file changes what the binding
 approves. Every launch with an `Exec` grant, `hirsel run` included, loads the policy once,
 compares its digest with this binding and builds the grant from that same loaded policy
 (EXEC-1). For an installed profile the digest binds the install record and the profile's
 root-relative paths but not the root, so a movable installation keeps its binding wherever
 it is moved. The root is the directory that holds the policy file at launch, and the launch
-verifies the installation before it pins any image
+verifies the installation before it checks any image
 ([installed profiles](exec.md#installed-profiles)).
 A granted `Handover` parameter binds the single value `Handover` at its
 ordinal. The manifest uses the same spelling. The image's service declaration carries the

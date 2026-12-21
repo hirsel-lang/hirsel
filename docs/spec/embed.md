@@ -191,7 +191,7 @@ one Supervisor implementation; no in-process embedded variant exists.
   On macOS a sandboxed application embeds the helper as nested code, signed with the App
   Sandbox `inherit` entitlement, so it runs inside the host's sandbox.
 - **Start.** When the grant text holds an `Exec` grant, `start` loads each grant's policy
-  file and pins its images (EXEC-4). It then starts the helper with `posix_spawn`, before the
+  file and checks its images (EXEC-4). It then starts the helper with `posix_spawn`, before the
   place worker exists:
   - the argument vector is the image path alone, and the environment is empty;
   - descriptors 0, 1 and 2 are `/dev/null`, and descriptor 3 is one end of a close-on-exec
@@ -227,7 +227,7 @@ one Supervisor implementation; no in-process embedded variant exists.
 
   | From | Tag | Fields | Descriptors |
   |---|---|---|---|
-  | runtime | `SPAWN` | child id, piped streams, image pin, verified image path, argv, envp | the working directory |
+  | runtime | `SPAWN` | child id, piped streams, image path, argv, envp | the working directory |
   | runtime | `SIGNAL` | child id, `SIGINT`, `SIGTERM` or `SIGKILL` | |
   | runtime | `RELEASE` | child id | |
   | helper | `READY` | the helper's identity | |
@@ -236,7 +236,7 @@ one Supervisor implementation; no in-process embedded variant exists.
   | helper | `SIGNAL_RESULT` | child id, zero on success or the syscall errno | |
   | helper | `EXITED` / `WAIT_FAILED` | child id; exit code or signal, or the errno | |
 
-  The helper checks the pin again before each spawn (EXEC-4), so a child starts exactly as a
+  The helper checks the image file again before each spawn (EXEC-4), so a child starts exactly as a
   standalone run's would (EXEC-3).
 - **Children.** Every child is the helper's child, never the host's. A piped stream's end
   reaches the runtime by `SCM_RIGHTS`; a stream that is not piped is the helper's

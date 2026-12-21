@@ -22,7 +22,6 @@ cat > engine.hdata <<END
 exec_v1.Policy(profiles: [
     ("hirsel-precompile", Profile(
         image: "$image",
-        sha256: "$(sha256sum "$image" | cut -d' ' -f1)",
         argv0: "hirsel-precompile",
         args: [[]],
         env: [("HIRSEL_MEMORY_LIMIT", Caller)],

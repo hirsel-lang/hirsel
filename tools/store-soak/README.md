@@ -1,6 +1,6 @@
 # Linux Store soak
 
-Build the monitor and seeded leak control from the repository root. Set `BIN` and `RUN_PARENT` to absolute directories. The monitor resolves receipt directories and envelope files relative to its working directory. The supervisor reads procfs, creates child cgroups inside its delegated service and pins the launcher and Linux utilities in an Exec policy. Use canonical paths and regenerate the policy when the paths or executables change.
+Build the monitor and seeded leak control from the repository root. Set `BIN` and `RUN_PARENT` to absolute directories. The monitor resolves receipt directories and envelope files relative to its working directory. The supervisor reads procfs, creates child cgroups inside its delegated service and names the launcher and Linux utilities in an Exec policy. Use canonical paths and regenerate the policy when the paths change.
 
 ```sh
 HIRSEL="$HOME/.cache/hirsel/self-host/hirsel"
@@ -37,8 +37,7 @@ Mount a private 128 MiB tmpfs for Place B and leave Place A and the evidence on 
 mkdir -p "$PRESSURE"
 sudo mount -t tmpfs -o size=128m,mode=0700,uid="$(id -u)",gid="$(id -g)",nosuid,nodev,noexec soak-pressure "$PRESSURE"
 "$HIRSEL" build tools/store-soak --frozen --backend direct --no-debug-bundle \
-  --entry local/store_soak@1/main/policy --grant ReadOnlyDir=/usr/bin \
-  --grant "ReadOnlyDir=$BUNDLE" --dir target --grant Stderr -o target/soak-policy
+  --entry local/store_soak@1/main/policy --dir target --grant Stderr -o target/soak-policy
 target/soak-policy "$RUN_PARENT" "$PRESSURE" "$BUNDLE"
 grant=$(cat target/soak.grant)
 "$HIRSEL" build tools/store-soak --frozen --backend direct --no-debug-bundle \
@@ -56,15 +55,14 @@ The dry run takes about two minutes after warm-up. It runs a crash with one unac
 
 Use `control` with a new run directory and remove `--wait --pipe` to run 24 hours independently of SSH. The detached unit emits its logs through `journalctl --user -u UNIT`.
 
-On the receiving host, build the native sync client from the checkout root. The Exec policy pins the host's rsync and restricts the transfer to JSON receipts under the run parent. Rebuild when that directory or the rsync image changes.
+On the receiving host, build the native sync client from the checkout root. The Exec policy names the host's rsync and restricts the transfer to JSON receipts under the run parent. Rebuild when that directory or the rsync path changes.
 
 ```sh
 mkdir -p target "$RUN_PARENT"
 image=$(realpath "$(command -v rsync)")
-digest=$(sha256sum "$image" | cut -d' ' -f1)
 cat > target/soak-rsync.hdata <<EOF
 exec_v1.Policy(profiles: [
-    ("rsync", Profile(image: "$image", sha256: "$digest", argv0: "rsync",
+    ("rsync", Profile(image: "$image", argv0: "rsync",
         args: [[Lit("--recursive"), Lit("--times"), Lit("--include=*.json"), Lit("--exclude=*"),
                 Lit("-e"), Lit("ssh -o BatchMode=yes -o ConnectTimeout=10"), Lit("--"), Any, Lit(".")]],
         env: [("SSH_AUTH_SOCK", Caller)], dirs: [("receipts", "$RUN_PARENT")])),

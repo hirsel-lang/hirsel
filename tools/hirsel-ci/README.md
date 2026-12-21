@@ -26,14 +26,14 @@ emitter from a temporary copy of the compiler sources and links the checked
 program to the ordinary runtime. The native entry uses one private operation
 to launch each approved program via the runtime Exec helper, drain both
 pipes and reap the child. The package entry uses `std.exec.output`.
-The generated policy pins Git,
-Hirsel and the runtime builder by digest, restricts their command prefixes
+The generated policy names Git,
+Hirsel and the runtime builder by real path, restricts their command prefixes
 and fixes the checkout and child environment. Rebuild when these change.
 The first argument must approve the embedded policy and all three profiles.
 [exec_policy.hirsel](exec_policy.hirsel) generates both the approval file and
 the kernel constants that embed it; the build runs it through the staged
 emitter. `build.sh` is the only shell left here. Exec reads its policy when the
-program is built, pinning each tool by real path and digest, so something
+program is built, naming each tool by real path, so something
 other than an Exec-granted Hirsel program must write the first policy, and
 the runtime input list comes from `inputs runtime TARGET ordinary`. Its
 `workspace`, `inspect`, `runner`, `kit` and `fixtures` modes cover the other
@@ -261,7 +261,7 @@ this checkout. Use `verify-clean --report` for the inventory during migration.
 
 The Linux x86-64 runner stages its CLI and `rt-build` from the checkout.
 Other hosts need `HIRSEL` and a prebuilt runner and matching policy in
-`HIRSEL_CI_DIR` with the same absolute paths and pinned images. The
+`HIRSEL_CI_DIR` with the same absolute paths and images. The
 three-target build still needs the Darwin `libSystem.tbd` and the ARM64 and
 Darwin kits need those hosts' CLIs. Package jobs also need authenticated fixture inputs under
 `/opt/hirsel/ci-inputs`. The CI runner has no distribution or signing grant.

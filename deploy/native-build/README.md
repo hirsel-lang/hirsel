@@ -53,7 +53,7 @@ Bound logs separately. The worker's per-attempt tmpfs uses memory.
 
 Use a matched Linux x86-64 kit. Supply the compiler identity printed by
 `hirsel --version` as `COMPILER_HEX`. The separate executable pins used by
-the supervisor and Exec profiles are SHA-256 digests of the installed files.
+the supervisor are SHA-256 digests of the installed files.
 Use lowercase hex throughout.
 
 * Depot takes `LISTEN_IP TLS_NAME SIGNER_HEX WORK_BYTES`. Bind `Args`,
@@ -67,7 +67,7 @@ Use lowercase hex throughout.
   separate credentials. Change the listen rule to TCP 17444 and replace the
   state grant with `Exec=exec.hdata supervisor`. Pass `--hirsel-exec=exec.hdata supervisor`
   as one argument before the service arguments. Bind the profile's `state`
-  key to the absolute supervisor working directory. Pin the executable with
+  key to the absolute supervisor working directory. Name the executable with
   one empty argument form and no environment entries.
 * Follow the [supervisor installation contract](../../runtime/hirsel-executor-supervisor/README.md)
   for delegation, accounts, mounts, worker pins and publication. Bind the

@@ -114,9 +114,9 @@ def exec_fixture_digest(profiles):
     def field(data):
         return struct.pack('<I', len(data)) + data
 
-    digest = hashlib.sha256(b'hirsel.exec-policy.v2' + struct.pack('<I', len(profiles)))
-    for name, image, pin, argv0, work, terminal in sorted(profiles):
-        digest.update(field(name) + field(image) + pin + field(argv0))
+    digest = hashlib.sha256(b'hirsel.exec-policy.v3' + struct.pack('<I', len(profiles)))
+    for name, image, argv0, work, terminal in sorted(profiles):
+        digest.update(field(name) + field(image) + field(argv0))
         digest.update(struct.pack('<IIIII', 1, 0, 0, 0, 1))
         digest.update(field(b'work') + field(work) + bytes([terminal]))
     return digest.hexdigest()
@@ -125,13 +125,12 @@ def exec_fixture_digest(profiles):
 def exec_fixture(scratch, host):
     image = Path('/usr/bin/true').resolve()
     contents = image.read_bytes()
-    pin = hashlib.sha256(contents)
     policy = scratch / 'exec.hdata'
     policy.write_text(f'exec_v1.Policy(profiles: [("parity", Profile(image: {json.dumps(str(image))}, '
-                      f'sha256: "{pin.hexdigest()}", argv0: "true", args: [[]], env: [], '
+                      f'argv0: "true", args: [[]], env: [], '
                       f'dirs: [("work", {json.dumps(str(host))})]))])')
 
-    digest = exec_fixture_digest([(b'parity', os.fsencode(image), pin.digest(), b'true',
+    digest = exec_fixture_digest([(b'parity', os.fsencode(image), b'true',
                                    os.fsencode(host), False)])
     interpreter = b'none'
     start = struct.unpack_from('<Q', contents, 32)[0]
@@ -141,7 +140,7 @@ def exec_fixture(scratch, host):
             offset, _, _, length = struct.unpack_from('<QQQQ', contents, at + 8)
             interpreter = contents[offset:offset + length].rstrip(b'\0')
             break
-    approval = (f'exec: parity: image {image}, sha256 {pin.hexdigest()}, interpreter '.encode()
+    approval = (f'exec: parity: image {image}, interpreter '.encode()
                 + interpreter + f', policy {digest}\n'.encode())
     return f'Exec={policy} parity', approval
 

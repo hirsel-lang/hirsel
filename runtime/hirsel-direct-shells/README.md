@@ -989,17 +989,17 @@ The base concatenates these fields without padding or terminators.
 1. A single `.` for a host policy or a NUL byte followed by `install:`
    for a policy relative to the running executable's directory.
 2. The 32-byte SHA-256 of the policy source.
-3. A little-endian u32 byte length, helper path bytes and the 32-byte
-   SHA-256 of the helper. Relative paths start at the executable's directory.
+3. A little-endian u32 byte length and helper path bytes. Relative paths
+   start at the executable's directory.
    The kit installs `runtime/<triple>/<sha256>/hirsel-exec-helper`.
 4. The [canonical policy](../../compiler/hirsel-compiler/native_process.hirsel)
-   starting with `hirsel.exec-policy.v2`, including the target and file
+   starting with `hirsel.exec-policy.v3`, including the target and file
    table for an installed policy.
 
 * `prepare(binding, fields, mask, plan)` receives the binding pointer,
   five borrowed buffer headers by pointer (program, args, env, dir, path),
   and a three-bit stream mask in stdin to stderr order. The loader must
-  verify the grant, argument form, environment, image pin and cwd beneath
+  verify the grant, argument form, environment, image file and cwd beneath
   the chosen root. Nonzero denies the call and leaves ownership with the
   loader. Zero transfers a fresh connected Unix stream to Direct.
 * The five plan words are the stream fd, borrowed cwd fd, body pointer,

@@ -259,7 +259,7 @@ def driver(host, package, scratch, tools, arguments, **options):
     images = {}
     for name, tool in tools.items():
         path = Path(tool).resolve(strict=True)
-        images[name] = dict(path=str(path), sha256=sha256_file(path))
+        images[name] = str(path)
     plan = verify('program-profiles' if package == 'programs' else 'fixture-profiles',
                   work=str(work), images=images, **options)
     (scratch / 'exec.hdata').write_text(plan['policy'])

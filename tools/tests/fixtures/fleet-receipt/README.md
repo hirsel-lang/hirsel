@@ -23,9 +23,9 @@ policy="$scratch/exec.hdata"
     --grant Clock --grant Stdout -o "$scratch/peer"
 cat > "$policy" <<POLICY
 exec_v1.Policy(profiles: [
-  ("reader", Profile(image: "$reader", sha256: "$(sha256sum "$reader" | cut -d' ' -f1)", argv0: "$reader",
+  ("reader", Profile(image: "$reader", argv0: "$reader",
     args: [[Lit("0000000000000004"), Lit("0000000000000005"), Rest]], env: [], dirs: [("hub", "$hub")])),
-  ("peer", Profile(image: "$peer", sha256: "$(sha256sum "$peer" | cut -d' ' -f1)", argv0: "$peer",
+  ("peer", Profile(image: "$peer", argv0: "$peer",
     args: [[]], env: [], dirs: [("hub", "$hub")]))])
 POLICY
 "$h" build tools/tests/receipt-peer --frozen --grant "ReadOnlyDir=$PWD/tools/tests/receipt-peer" \

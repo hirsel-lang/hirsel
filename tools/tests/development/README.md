@@ -17,7 +17,7 @@ work="$PWD/$scratch"
 policy="$scratch/exec.hdata"
 cat > "$policy" <<EOF
 exec_v1.Policy(profiles: [("hirsel", Profile(
-  image: "$h", sha256: "$(sha256sum "$h" | cut -d' ' -f1)", argv0: "$h",
+  image: "$h", argv0: "$h",
   args: [[Lit("self-host"),Lit("darwin-tbd"),Rest],[Lit("self-host"),Lit("darwin-link"),Rest],
          [Lit("lock"),Lit("delivery"),Rest],[Lit("run"),Lit("delivery"),Rest],
          [Lit("check"),Lit("metadata"),Lit("--frozen")],[Lit("test"),Lit("metadata"),Rest],

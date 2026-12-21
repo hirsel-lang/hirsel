@@ -8,7 +8,7 @@ Run from the repository root with the installed Hirsel CLI, the installed self-h
 
 [Operator enrollment](native/driver/operator.hirsel) stages the Hirsel Ed25519 and HMAC primitives at `42318ff0`. The [key adapter](native/operator.hirsel) checks the Random grant and single signing policy, meters work and stores the key pair in a wipe-on-drop secret. [ML-DSA-65](native/mldsa.hirsel) uses the runtime Keccak sponge for key generation, hedged signing and verification. Signing draws fresh randomness, uses an empty context and wipes temporary secrets. [The conformance harness](native/driver/vectors.hirsel) reads the checked-in FIPS 204 vectors with the shared JSON projection package. It compares all 25 key pairs and 60 signatures byte for byte and checks 30 verification decisions on both Linux architectures. It uses no downloaded crypto source. Vector agreement does not establish side-channel resistance or certification.
 
-[The policy generator](../ci/pack_policy/main.hirsel) pins the native compiler and system tools. Run the setup again after a compiler or tool update. The launcher creates a separate Exec policy for each operation. Use Bash for the command array below and run one command at a time in this checkout. Use `"${pack[@]}" system "$RT_BUILD"` to stop after building the ordinary runtime archive. The full stage also links the host.
+[The policy generator](../ci/pack_policy/main.hirsel) names the native compiler and system tools. The launcher creates a separate Exec policy for each operation. Use Bash for the command array below and run one command at a time in this checkout. Use `"${pack[@]}" system "$RT_BUILD"` to stop after building the ordinary runtime archive. The full stage also links the host.
 
 ```bash
 set -eo pipefail
@@ -16,8 +16,7 @@ native="$HOME/.cache/hirsel/self-host/hirsel"
 make -sf runtime/tests/Makefile HIRSEL="$native" RT_BUILD="$RT_BUILD"
 work=tools/pack-host/.build
 mkdir -p "$work"
-"$native" build tools/ci/pack_policy --offline --grant ReadOnlyDir=/usr/bin \
-  --grant "ReadOnlyDir=$HOME/.cache/hirsel/self-host" --dir . --grant Stderr -o "$work/policy"
+"$native" build tools/ci/pack_policy --offline --dir . --grant Stderr -o "$work/policy"
 "$work/policy" "$PWD" "$HOME"
 grant=$(<"$work/launch.grant")
 "$native" build tools/ci/pack_host --offline --dir . \

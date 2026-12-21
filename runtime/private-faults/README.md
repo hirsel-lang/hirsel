@@ -137,10 +137,8 @@ cp "$f/tests/rst/hirsel.hdata.in" "$out/laws/hirsel.hdata"
 (
     cd "$out"
     "$H" lock laws --offline
-    digest=$(sha256sum rst-proxy | cut -c1-64)
     cat > policy.hdata <<EOF_POLICY
-exec_v1.Policy(profiles: [("rst", Profile(image: "$PWD/rst-proxy", sha256: "$digest",
-    argv0: "rst", args: [[Any, Lit("once")], [Any, Lit("manual")], [Any, Lit("always")]],
+exec_v1.Policy(profiles: [("rst", Profile(image: "$PWD/rst-proxy", argv0: "rst", args: [[Any, Lit("once")], [Any, Lit("manual")], [Any, Lit("always")]],
     env: [], dirs: [("work", "$PWD")]))])
 EOF_POLICY
     "$H" test laws --all --exact local/fault_rst@0/main/native --frozen -j 2 \

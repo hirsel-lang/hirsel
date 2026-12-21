@@ -5,16 +5,15 @@ kit as the launchers and the staged holder, including its installed core package
 The [native fixture builder](../../fleet-build/main.hirsel) compiles the sibling
 `fleet-holder` package, generates its Hirsel SDK and links the client against it.
 Run from the checkout root with an absolute `KIT` path and the inventory
-`kit.sha256` in its parent. The Exec profile pins the supplied compiler.
+`kit.sha256` in its parent. The Exec profile names the supplied compiler.
 
 ```bash
 set -euo pipefail
 BUILD=$(mktemp -d)
 mkdir -p target
-pin=$(sha256sum "$KIT/hirsel" | cut -d' ' -f1)
 cat >target/fleet-exec.hdata <<EOF
 exec_v1.Policy(profiles: [("hirsel", Profile(
-    image: "$KIT/hirsel", sha256: "$pin", argv0: "$KIT/hirsel",
+    image: "$KIT/hirsel", argv0: "$KIT/hirsel",
     args: [[Lit("lock"), Rest], [Lit("build"), Rest], [Lit("sdk"), Rest]],
     env: [("HOME", Fixed("$HOME")), ("PATH", Fixed("/usr/bin:/bin"))],
     dirs: [("build", "$BUILD")]))])

@@ -21,7 +21,6 @@ candidate kit's `hirsel` by SHA-256. Use the scratch package directory as
 ```hdata
 exec_v1.Policy(profiles: [("hirsel", Profile(
     image: "/abs/kit/hirsel",
-    sha256: "<sha256 of that file>",
     argv0: "hirsel",
     args: [[Lit("lsp")]],
     env: [("HOME", Fixed("/abs/home"))],

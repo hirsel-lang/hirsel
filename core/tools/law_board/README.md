@@ -36,11 +36,11 @@ Run it from the checkout root (linux-full's "Run the part's workspace members' l
 ```bash
 work=target/law-board
 mkdir -p "$work"
-image=$(realpath "$HIRSEL_BIN"); sha=$(sha256sum "$image" | cut -d' ' -f1)
+image=$(realpath "$HIRSEL_BIN")
 mkdir -p "$work/scratch"
 scratch="$PWD/$work/scratch"
-printf 'exec_v1.Policy(profiles: [("hirsel", Profile(image: "%s", sha256: "%s", argv0: "hirsel", args: [[Rest]], env: [("PATH", Fixed("%s")), ("HOME", Fixed("%s")), ("HIRSEL_MAX_JOBS", Fixed("2")), ("TMPDIR", Caller)], dirs: [("repo", "%s")])),])\n' \
-  "$image" "$sha" "$PATH" "$HOME" "$PWD" > "$work/exec.hdata"
+printf 'exec_v1.Policy(profiles: [("hirsel", Profile(image: "%s", argv0: "hirsel", args: [[Rest]], env: [("PATH", Fixed("%s")), ("HOME", Fixed("%s")), ("HIRSEL_MAX_JOBS", Fixed("2")), ("TMPDIR", Caller)], dirs: [("repo", "%s")])),])\n' \
+  "$image" "$PATH" "$HOME" "$PWD" > "$work/exec.hdata"
 "$HIRSEL_BIN" run core/tools/law_board --offline --grant Stdout --grant Stderr \
   --grant "Exec=$work/exec.hdata hirsel" --dir . --dir "$work/scratch" -- \
   --root "$PWD" --scratch "$scratch" --logs "$work/logs" --test-cache target/law-board-cache \

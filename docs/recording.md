@@ -191,7 +191,7 @@ error. The header's grant snapshot records a `Resolve` rule with direction byte 
 `u16` count of patterns, each a length byte followed by its bytes, as a `Tls` rule's.
 
 **Child processes and Unix sockets.** An `Exec` grant is recorded in the grant
-snapshot with each profile's name, image digest, `argv0`, argument forms, environment keys
+snapshot with each profile's name, `argv0`, argument forms, environment keys
 each marked fixed or caller-settable, and cwd labels followed by a terminal permission byte (0 or 1). A `Unix` rule is recorded with its
 direction, root label and path. The provider metadata holds no host root mapping, image path,
 fixed value, native process ID or descriptor number. Logical labels, `argv0`, argument
