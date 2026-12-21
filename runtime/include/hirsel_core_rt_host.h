@@ -260,6 +260,10 @@ uint64_t hirsel_core_lifecycle_session(HirselCoreContext *, uint64_t entry);
 uint64_t hirsel_core_prepare_session(HirselCoreContext *);
 uint64_t hirsel_core_startup_scratch(HirselCoreContext *, uint64_t entry);
 void hirsel_core_serving_fields(const HirselCoreContext *, HirselCoreBuffer *, uint64_t entry);
+/* PACK-17. Runner pins the registered table and captures until all calls
+   have joined. The fact operand names a PC-relative PROG-9 descriptor. */
+uint8_t hirsel_core_adopt_bindings(HirselCoreContext *, uint64_t *out, uintptr_t table, uintptr_t fact);
+void hirsel_core_release_bindings(HirselCoreContext *, uint64_t handle);
 uint8_t hirsel_core_installed_bindings(HirselCoreContext *, void *, uint64_t entry, uintptr_t transfer,
                                        uint64_t, uint64_t, uint64_t, uint64_t);
 uint8_t hirsel_core_staged_bindings(HirselCoreContext *, void *, uintptr_t transfer,

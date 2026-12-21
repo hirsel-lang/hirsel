@@ -37,6 +37,31 @@ Spawn propagates the task status. Dedicated helpers run on a private worker
 until completion. Join, successful try-join or cleanup reaps that worker
 and returns its loan to the nearest live handle.
 
+## Standalone Runner bindings
+
+The [binding bridge](kernel/bindings.hirsel) uses `host_io` mode 0.
+Op 128 receives the borrowed `BoundTable` address as the handle and its
+PROG-9 fact descriptor as the operand. Each descriptor starts with a signed
+byte offset from itself to its adapter. Successful adoption returns an
+execution-local handle in `value`. Op 129 releases that handle with operand
+zero. Runner keeps captures and declarations alive until all callers join
+and release completes.
+
+For row calls, pass the adopted handle and the address of these 64-bit words.
+The adapter writes to the typed result place at `out`.
+
+| Op | Adapter | Operand words |
+| --- | --- | --- |
+| 116, 117 | Compute, granted | `[out, ordinal, input]` |
+| 118–122 | Transact local, serve, resume, trigger, attempt | `[out, ordinal, draft, indexes, operands]` |
+| 123 | Query | `[out, ordinal, declarations, operands]` |
+| 124 | Fenced attempt | `[out, ordinal, draft, indexes, operands]` |
+
+Propagate `status` before reading any output. Stale handles, wrong row
+kinds and mismatched query declarations raise `NoEntry`. Releasing an
+unknown handle does nothing. Installed and staged generation handoffs
+require a separate host lease and type witness.
+
 ## Linux
 
 Run from the checkout root on Linux x86-64 with GNU binutils, a C compiler,
