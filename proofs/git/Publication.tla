@@ -25,12 +25,13 @@ Persist(w) ==
     /\ UNCHANGED <<lock, ref, durable, synced, history, stale>>
 
 Acquire(w) ==
-    /\ pc[w] = "ready" /\ (lock = {} \/ Fault = "Exclusive")
+    /\ pc[w] \in {"ready", "uncertain"} /\ (lock = {} \/ Fault = "Exclusive")
     /\ Go(w, "locked") /\ lock' = lock \cup {w}
     /\ UNCHANGED <<objects, ref, durable, synced, history, stale>>
 
 Check(w) ==
     /\ pc[w] = "locked"
+    /\ (ref # w \/ Fault = "Blind")
     /\ IF ref = expected[w] \/ Fault = "Expected"
        THEN Go(w, "checked") /\ UNCHANGED lock
        ELSE Go(w, "conflict") /\ lock' = lock \ {w}
@@ -78,11 +79,9 @@ PowerLoss ==
     /\ UNCHANGED <<objects, synced, expected, lost, stale>>
 
 Reconcile(w) ==
-    /\ pc[w] = "uncertain"
-    /\ Go(w, IF Fault = "Blind" THEN "ready"
-             ELSE IF ref = w THEN "observed"
-             ELSE IF ref = expected[w] THEN "ready" ELSE "conflict")
-    /\ UNCHANGED <<disk, history, stale>>
+    /\ pc[w] = "locked" /\ ref = w /\ Fault # "Blind"
+    /\ Go(w, "observed") /\ lock' = lock \ {w}
+    /\ UNCHANGED <<objects, ref, durable, synced, history, stale>>
 
 Next ==
     \/ PowerLoss

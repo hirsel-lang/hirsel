@@ -34,10 +34,11 @@ sync protects the name. An unsynced rename may survive or disappear.
 The check allows one process interruption and one power loss in either
 order, including loss of a reply. A rollback can recover the lock creation without its rename.
 An orphaned lock can block all progress.
-A retry observing its intended ID syncs the parent before success.
+A retry reacquires the lock before comparing IDs. If it sees its own
+commit it releases the lock and syncs the parent before success.
 The old ID permits another attempt and a different ID means conflict.
 
-The four initial states reach 1,085 distinct states at depth 19.
+The four initial states reach 929 distinct states at depth 19.
 The model checks safety only. It excludes unrelated ref mutations,
 change-away-and-back detection, object collection and multi-ref updates.
 The durability assumptions require separate filesystem checks.
@@ -59,8 +60,8 @@ A disabled operation keeps its place in the trace and omits its effect.
 | Atomic | stage, Rename | Intact. Readers see a partial ref. |
 | File | stage, Rename, PowerLoss keeping A's name | Intact. The file contents are lost. |
 | Parent | stage, Rename, SyncParent, Reply | Acknowledged. Base is still the durable ref. |
-| Recovery | stage, Rename, Interrupt, Reconcile, SyncParent, Reply | Acknowledged. Seeing A after restart did not make it durable. |
-| Blind | stage, Rename, PowerLoss keeping A, Reconcile, Acquire, Check | Reconciled. Repeating the conditional write reported a conflict with A's own commit. |
+| Recovery | stage, Rename, Interrupt, Acquire, Reconcile, SyncParent, Reply | Acknowledged. Seeing A after restart did not make it durable. |
+| Blind | stage, Rename, PowerLoss keeping A, Acquire, Check | Reconciled. Repeating the conditional write reported a conflict with A's own commit. |
 
 ## Filesystem replay
 
