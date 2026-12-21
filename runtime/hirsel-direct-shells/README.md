@@ -122,6 +122,13 @@ uses the installed link inputs. Host execution and recipe pins are unchanged.
 
 ## Logical charge reports
 
+Direct records retention, region slack and checkpoints when the launch
+requests a report or sets `HIRSEL_LOGICAL_CHARGE_MARK`. Native callers
+using `OsConfig` request a report by setting bit 63 of the grant mask and
+putting a NUL-terminated path pointer at byte offset 312 in the extended
+configuration. Ordinary launches still account for every reservation and
+refund. They skip per-block observation.
+
 For `--logical-charge-report FILE`, call
 `uint8_t hirsel_core_write_memory_report(const char *path)` on the launching
 thread after the run. Pass a NUL-terminated path. It creates or truncates

@@ -119,6 +119,10 @@ int main(int argc, char **argv) {
     matches = strtoul(argv[3], NULL, 10);
     rounds = strtoul(argv[4], NULL, 10);
     Word input[64] = {1UL << 27};
+    if (!getenv("HIRSEL_LOGICAL_CHARGE_MARK")) {
+        input[5] = 1UL << 63;
+        input[39] = (Word)argv[5];
+    }
     uint8_t status;
     bool region_test = !strcmp(argv[1], "regions");
     if (region_test) status = hirsel_core_os_run(input, 0, regions);
