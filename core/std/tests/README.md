@@ -12,8 +12,11 @@ embeds its standard library:
 
     hirsel test tests --all --filter json_canonicalization/ --grant Net --grant Tasks --grant Clock -j 2
 
-A run-suite file is not also a manifest source. Run-directive files outside
-`run_suites` still use the library walker described below.
+A run-suite file is not also a manifest source. It compiles as an outside
+package, so it names std modules in full (`std.json.parse`) and reaches no
+`pkg` definitions. Files with a `// test-env:` header generate no cases.
+Run-directive files outside `run_suites` still use the library walker
+described below.
 
 The core and std vector suites read their pinned inputs at run time through
 read-only directory grants. Run them from the checkout root using a CLI
