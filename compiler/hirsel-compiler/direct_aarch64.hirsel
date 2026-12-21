@@ -818,3 +818,115 @@ fn select_product(
     store_to(mut ops, s, ir.value_name(v), dst)
     true
 }
+
+// MSUB gives zero even for MIN % -1. Only a zero divisor can fail.
+fn remainder(mut ops: List[Op], ty: ir.Int, dst: u8, lhs: u8, rhs: u8) {
+    emit(
+        mut ops,
+        aarch64.Divide(signed: direct.signed(ty), width: aarch64.X64, rd: T2, rn: lhs, rm: rhs),
+    )
+    emit(mut ops, aarch64.MulAdd(sub: true, width: aarch64.X64, rd: dst, rn: T2, rm: rhs, ra: lhs))
+}
+
+fn variable_shift(mut ops: List[Op], op: ir.BinaryOp, ty: ir.Int, dst: u8, lhs: u8, rhs: u8) {
+    let shift = if op == ir.Shl {
+        aarch64.Lsl
+    } else if direct.signed(ty) {
+        aarch64.Asr
+    } else {
+        aarch64.Lsr
+    }
+    emit(mut ops, aarch64.ShiftReg(op: shift, width: aarch64.X64, rd: dst, rn: lhs, rm: rhs))
+    if direct.width_of(ty) < 64 && op == ir.Shl {
+        emit(mut ops, extend(dst, dst, ty))
+    }
+}
+
+// X-register shifts use exactly the low six bits of the count.
+fn masked_shift(mut ops: List[Op], b: ir.Body, s: Sel, uses: List[u64], k: u64, end: u64) -> bool {
+    let ir.Binary(op: ir.BitAnd, left: count, right: mask, result: n, ..) = b.insts[k] else {
+        return false
+    }
+    if k + 1 >= end
+        || uses[ir.value_name(n)] != 1
+        || constant_of(s, ir.value_name(mask)) != Some(63) {
+        return false
+    }
+    let ir.Binary(
+        op: op,
+        left: x,
+        right: r,
+        ty: ty,
+        result: y,
+        fail: Some(_),
+    ) = b.insts[k + 1] else {
+        return false
+    }
+    if r != n || direct.width_of(ty) != 64 || (op != ir.Shl && op != ir.Shr) {
+        return false
+    }
+    let lhs = operand(mut ops, s, T0, ir.value_name(x))
+    let rhs = operand(mut ops, s, T1, ir.value_name(count))
+    let dst = destination(s, ir.value_name(y))
+    variable_shift(mut ops, op, ty, dst, lhs, rhs)
+    store_to(mut ops, s, ir.value_name(y), dst)
+    true
+}
+
+fn proved_arithmetic(
+    mut ops: List[Op],
+    inst: ir.Inst,
+    s: Sel,
+    positive: List[bool],
+    k: u64,
+) -> bool {
+    let ir.Binary(op: op, ty: ty, left: l, right: r, result: v, fail: Some(_)) = inst else {
+        return false
+    }
+    if !direct.signed(ty) {
+        return false
+    }
+    let right = !list.is_empty(positive) && positive[ir.value_name(r)]
+    let name = ir.value_name(v)
+    let width = direct.width_of(ty)
+    if op == ir.Rem && right {
+        let lhs = operand(mut ops, s, T0, ir.value_name(l))
+        let rhs = operand(mut ops, s, T1, ir.value_name(r))
+        let dst = destination(s, name)
+        remainder(mut ops, ty, dst, lhs, rhs)
+        store_to(mut ops, s, name, dst)
+        return true
+    }
+    if width == 64
+        || !((op == ir.Mul && l == r) || (op == ir.Add && right && positive[ir.value_name(l)])) {
+        return false
+    }
+    let lhs = operand(mut ops, s, T0, ir.value_name(l))
+    if op == ir.Mul {
+        emit(mut ops, mul(T0, lhs, lhs))
+    } else if let Some((_, n)) = embedded(inst, s) {
+        emit(
+            mut ops,
+            aarch64.ArithImm(op: aarch64.Add, width: aarch64.X64, rd: T0, rn: lhs, imm: n),
+        )
+    } else {
+        let rhs = operand(mut ops, s, T1, ir.value_name(r))
+        emit(mut ops, reg3(aarch64.Add, T0, lhs, rhs))
+    }
+    // A narrow square or positive sum fits the word. Its sign bit and
+    // every higher bit must be clear before the result may replace a home.
+    emit(
+        mut ops,
+        aarch64.Bitfield(
+            op: aarch64.Ubfm,
+            width: aarch64.X64,
+            rd: T2,
+            rn: T0,
+            immr: width - 1,
+            imms: 63,
+        ),
+    )
+    ir.push(mut ops, if_nonzero(T2, s.fail_mb[k]))
+    store_to(mut ops, s, name, T0)
+    true
+}
