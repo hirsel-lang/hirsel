@@ -44,6 +44,7 @@ type Writer {
     text_row: u32,
     output_live: bool,
     output_cleanup: u32,
+    intrinsics: List[Bytes],
     call_cleanup: u32,
     iteration: Option[Iteration],
     terminated: bool,
@@ -160,19 +161,6 @@ fn edge(mut w: Writer, target: u32) {
     id(mut w, 0)
 }
 
-fn literal(mut w: Writer, ty: u32, bits: u64) -> Result[u32, Issue] {
-    let dst = register(mut w, ty)?
-    let value = if types.is_integer(ty) && types.width(ty) < 64 {
-        bits & ((1u64 << types.width(ty)) - 1)
-    } else {
-        bits
-    }
-    op(mut w, 0)
-    id(mut w, dst)
-    operand_bits(mut w, value)
-    Ok(dst)
-}
-
 fn path(mut w: Writer, base: u8, root: u32, field: Option[u8]) -> u32 {
     let dst = w.paths
     w.paths += 1
@@ -276,7 +264,17 @@ fn write(mut w: Writer, at: u32, value: u32) {
 fn binary(mut w: Writer, operator: u8, ty: u32, a: u32, b: u32) -> Result[u32, Issue] {
     let cmp = operator >= source.syntax.EQ && operator <= source.syntax.GE
     let same = operator == source.syntax.EQ || operator == source.syntax.NE
+    let real = w.normal && (ty == types.F32 || ty == types.F64)
     if !types.is_integer(ty)
+        && !(
+            real
+                && (
+                    cmp
+                        || operator >= source.syntax.MUL
+                            && operator <= source.syntax.SUB
+                            && operator != source.syntax.REM
+                )
+        )
         && !(cmp && (ty == types.BOOL || ty == types.CHAR))
         && !(same && w.normal && ty == types.UNIQUE) {
         return Error(Layout(ty))
@@ -316,7 +314,7 @@ fn binary(mut w: Writer, operator: u8, ty: u32, a: u32, b: u32) -> Result[u32, I
     id(mut w, a)
     id(mut w, b)
     if !cmp {
-        if w.normal && kind <= 6 {
+        if w.normal && !real && kind <= 6 {
             failure_edge(mut w)
         } else {
             byte(mut w, 0)
@@ -369,6 +367,7 @@ fn writer(base: u32) -> Writer {
         text_row: check.NONE,
         output_live: false,
         output_cleanup: check.NONE,
+        intrinsics: ir.empty_list(),
         call_cleanup: check.NONE,
         iteration: None,
         terminated: false,
@@ -1050,8 +1049,14 @@ fn invoke(
     }
     op(mut w, 17)
     byte(mut w, kind)
-    id(mut w, callee)
-    id(mut w, signature)
+    if kind == INTRINSIC_CALL {
+        let name = ir.dup(w.intrinsics[int.widen(callee)])
+        id(mut w, ir.narrow(list.len(name)))
+        ir.extend(mut w.blocks[w.here], name)
+    } else {
+        id(mut w, callee)
+        id(mut w, signature)
+    }
     let mut result = check.NONE
     id(mut w, n)
     ir.extend(mut w.blocks[w.here], operands)
@@ -1274,14 +1279,19 @@ fn expression_to(
             op: operator,
             operand: v,
             ..,
-        ) if operator == source.syntax.NEG && types.is_integer(t) => {
+        ) if operator == source.syntax.NEG
+            && (types.is_integer(t) || w.normal && (t == types.F32 || t == types.F64)) => {
             let input = expression(m, c, ids, mut w, v)?
             let dst = register(mut w, t)?
             op(mut w, 4)
             id(mut w, dst)
             byte(mut w, 0)
             id(mut w, input)
-            failure_edge(mut w)
+            if types.is_integer(t) {
+                failure_edge(mut w)
+            } else {
+                byte(mut w, 0)
+            }
             Ok(dst)
         },
         Loop(body: b, limit: lim, ..) if t == types.NEVER || t == types.UNIT => {
@@ -1401,9 +1411,12 @@ fn expression_to(
             step(mut w)
             unwrap_value(c, ids, mut w, v, c.target[i], t, output, c.kind[i] == check.UNWRAP)
         },
-        Call(args: args, ..) if c.kind[i] == check.FLOAT_CALL => {
+        Call(callee: f, args: args, ..) if c.kind[i] == check.FLOAT_CALL => {
             let kind = c.target[i] / 256
             if args.len != 1 || kind < 12 || kind > 17 {
+                if w.normal {
+                    return intrinsic_call(m, c, ids, mut w, x, f, args, output)
+                }
                 return Error(Expression(x.index))
             }
             let v = expression(m, c, ids, mut w, check.arg(m, args, 0).value)?
@@ -1521,7 +1534,7 @@ fn expression_to(
                 return latest_call(m, c, ids, mut w, args, t, output, op)
             }
             let Some(task) = task_op(m, f) else {
-                return Error(Expression(x.index))
+                return intrinsic_call(m, c, ids, mut w, x, f, args, output)
             }
             if task == 4 || task == 6 || task == 7 || task == 8 {
                 channel_call(m, c, ids, mut w, args, t, output, task)
@@ -1582,6 +1595,9 @@ fn expression_to(
                 return Ok(check.NONE)
             }
             let types.StaticFnOf(ft) = c.tys[int.widen(t)] else {
+                if w.normal {
+                    return intrinsic_call(m, c, ids, mut w, x, f, args, output)
+                }
                 return Error(Expression(x.index))
             }
             let site: u64 = int.widen(check.arg(m, args, 0).value.index)
@@ -1976,6 +1992,9 @@ fn expression_to(
         // A record update moves the fields it keeps out of its source, which no
         // closed operation can describe yet.
         Update(..) => Error(Expression(x.index)),
+        Call(callee: f, args: args, ..) if w.normal && c.kind[i] == check.HOST_CALL => {
+            intrinsic_call(m, c, ids, mut w, x, f, args, output)
+        },
         _ => Error(Expression(x.index)),
     }
 }
