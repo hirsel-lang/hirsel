@@ -242,34 +242,68 @@ fn handle_call_authority(m: source.syntax.Module, e: u32, owner_local: bool) -> 
 
 // CAP-2: sealing bytes the program already holds grants it nothing, so an owner
 // operation whose every secret comes from its own `secret.seal` reaches no Secret.
-// A secret it was handed, by a dependency or a parameter, still counts.
-fn self_sealed_call(m: source.syntax.Module, c: Ctx, nodes: BodyNodes, f: source.syntax.Function, e: u32) -> bool {
-    let source.syntax.Call(args: args, ..) = source.syntax.expr(m, source.syntax.ExprId(index: e)) else { return false }
-    let taken = if c.kind[int.widen(e)] == HANDLE_TAKE { low(args) + int.widen(c.target[int.widen(e)]) } else { high(args) }
-    let mut secrets = 0u64
+// A secret from a dependency still counts; one from a parameter counts at the caller.
+const SECRET_NONE: u8 = 0
+const SECRET_SEALED: u8 = 1
+const SECRET_PARAM: u8 = 2
+const SECRET_OTHER: u8 = 3
+
+fn secret_source(m: source.syntax.Module, c: Ctx, nodes: BodyNodes, f: source.syntax.Function, e: u32) -> u8 {
+    let source.syntax.Call(args: args, ..) = source.syntax.expr(m, source.syntax.ExprId(index: e)) else { return SECRET_OTHER }
+    let k = c.kind[int.widen(e)]
+    let taken = if k == HANDLE_TAKE { low(args) + int.widen(c.target[int.widen(e)]) } else { high(args) }
+    let mut out = SECRET_NONE
     for j in low(args) .. high(args) {
         let v = m.args[j].value
         let mut inner = v
         if let source.syntax.Moved(operand: o, ..) = source.syntax.expr(m, v) { inner = o }
-        let held = reached_capability(c.types[int.widen(v.index)]) == SECRET_USE || reached_capability(c.types[int.widen(inner.index)]) == SECRET_USE
+        let held = secret_typed(c, c.types[int.widen(v.index)]) || secret_typed(c, c.types[int.widen(inner.index)])
         if j != taken && !held { continue }
-        if !sealed_value(m, nodes, f, v, 4u32) { return false }
-        secrets += 1
+        if sealed_value(m, c, nodes, f, v, 4u32) {
+            if out == SECRET_NONE { out = SECRET_SEALED }
+        } else if param_value(m, nodes, f, inner) {
+            out = SECRET_PARAM
+        } else {
+            return SECRET_OTHER
+        }
     }
-    secrets > 0
+    out
 }
 
-fn sealed_value(m: source.syntax.Module, nodes: BodyNodes, f: source.syntax.Function, e: source.syntax.ExprId, depth: u32) -> bool {
+fn secret_typed(c: Ctx, t: u32) -> bool {
+    if reached_capability(t) == SECRET_USE { return true }
+    let i: u64 = int.widen(t)
+    i >= int.widen(types.FIRST_COMPOSITE) && i < list.len(c.tys) && match c.tys[i] { types.SecretOf(_) => true, _ => false }
+}
+
+fn param_value(m: source.syntax.Module, nodes: BodyNodes, f: source.syntax.Function, e: source.syntax.ExprId) -> bool {
+    let source.syntax.Name(token: t) = source.syntax.expr(m, e) else { return false }
+    let name = token_text(m, t)
+    for si in nodes.stmts {
+        if let source.syntax.Let(name: n, ..) = m.stmts[int.widen(si)] && token_text(m, n) == name { return false }
+    }
+    for pi in nodes.pats {
+        if let source.syntax.Bind(name: b, ..) = m.patterns[int.widen(pi)] && token_text(m, b) == name { return false }
+    }
+    for j in low(f.params) .. high(f.params) {
+        if token_text(m, m.params[j].name) == name { return true }
+    }
+    false
+}
+
+fn sealed_value(m: source.syntax.Module, c: Ctx, nodes: BodyNodes, f: source.syntax.Function, e: source.syntax.ExprId, depth: u32) -> bool {
     if depth == 0 { return false }
     match source.syntax.expr(m, e) {
-        source.syntax.Moved(operand: o, ..) => sealed_value(m, nodes, f, o, depth),
-        source.syntax.Try(value: v, ..) => sealed_value(m, nodes, f, v, depth),
-        source.syntax.Ascribe(value: v, ..) => sealed_value(m, nodes, f, v, depth),
+        source.syntax.Moved(operand: o, ..) => sealed_value(m, c, nodes, f, o, depth),
+        source.syntax.Try(value: v, ..) => sealed_value(m, c, nodes, f, v, depth),
+        source.syntax.Ascribe(value: v, ..) => sealed_value(m, c, nodes, f, v, depth),
         source.syntax.Call(args: args, ..) => {
+            let i: u64 = int.widen(e.index)
+            if i < list.len(c.kind) && c.kind[i] == FUNCTION { return sealed_helper(m, c, f, c.target[i], depth - 1) }
             let Some((q, op)) = handle_call_target(m, e.index) else { return false }
             if spelled(m, q, "secret") && spelled(m, op, "seal") { return true }
             (spelled(m, q, "result") || spelled(m, q, "option")) && spelled(m, op, "unwrap") && args.len == 1
-                && sealed_value(m, nodes, f, m.args[low(args)].value, depth - 1)
+                && sealed_value(m, c, nodes, f, m.args[low(args)].value, depth - 1)
         },
         source.syntax.Name(token: t) => {
             let name = token_text(m, t)
@@ -282,7 +316,7 @@ fn sealed_value(m: source.syntax.Module, nodes: BodyNodes, f: source.syntax.Func
             let mut found = false
             for si in nodes.stmts {
                 if let source.syntax.Let(name: n, value: v, ..) = m.stmts[int.widen(si)] && token_text(m, n) == name {
-                    if !sealed_value(m, nodes, f, v, depth - 1) { return false }
+                    if !sealed_value(m, c, nodes, f, v, depth - 1) { return false }
                     found = true
                 }
             }
@@ -290,6 +324,27 @@ fn sealed_value(m: source.syntax.Module, nodes: BodyNodes, f: source.syntax.Func
         },
         _ => false,
     }
+}
+
+// A same-package helper whose result is its own `secret.seal` hands over no authority.
+fn sealed_helper(m: source.syntax.Module, c: Ctx, f: source.syntax.Function, target: u32, depth: u32) -> bool {
+    let ci: u64 = int.widen(target)
+    if depth == 0 || ci >= list.len(m.functions) { return false }
+    let h = view m.functions[ci]
+    if m.units[int.widen(h.unit)].package != m.units[int.widen(f.unit)].package { return false }
+    let source.syntax.Block(tail: Some(t), ..) = source.syntax.expr(m, h.body) else { return false }
+    let mut nodes = BodyNodes(
+        arguments: list.new(), structure: [0u32; 8], first_token: 0,
+        formats: list.new(), exprs: list.new(), stmts: list.new(),
+        pats: list.new(), pat_fields: list.new(), args: list.new(),
+    )
+    walk_expr_nodes(m, mut nodes, h.body)
+    sealed_value(m, c, nodes, h, t, depth)
+}
+
+// Tests and the entry hold their Secret parameters as grants, so they cannot defer them.
+fn forwards_secret(f: source.syntax.Function, fi: u64, entry: MemberEntry) -> bool {
+    !f.test && (entry.row == NONE || fi != int.widen(entry.row))
 }
 
 fn reached_capability(t: u32) -> u32 {
@@ -757,6 +812,9 @@ fn selected_authority(
         if b == 0 && !kindless(t) { unsup[fi] = (m.functions[fi].name, t) } else { bits[fi] = bits[fi] | owner_held(b, pkg, owner) }
     }
     let mut edges: List[(u32, u32, u32)] = list.new()
+    let mut secret_edges: List[(u64, u64, u8)] = list.new()
+    let mut forwards: List[bool] = list.new()
+    list.fill(mut forwards, n_fn, false)
     let mut nodes = BodyNodes(
         arguments: list.new(), structure: [0u32; 8], first_token: 0,
         formats: list.new(), exprs: list.new(), stmts: list.new(),
@@ -785,6 +843,10 @@ fn selected_authority(
                     let keep = if fpkg <= STD_PACKAGE { cpkg <= STD_PACKAGE }
                         else if fpkg == owner { cpkg <= STD_PACKAGE || cpkg == owner }
                         else { cpkg != owner }
+                    if keep && fpkg == owner && cpkg == owner {
+                        let src = if k == FUNCTION { secret_source(m, c, nodes, f, ei) } else { SECRET_OTHER }
+                        ir.push(mut secret_edges, (fi, ci, src))
+                    }
                     if keep {
                         // Keep the full operation closure for dependency ceilings.
                         // The owner's own arguments, results and locals still count.
@@ -824,7 +886,9 @@ fn selected_authority(
             } else if k == HANDLE_CALL || k == HANDLE_TAKE {
                 match handle_call_authority(m, ei, fpkg == owner) {
                     Some(b) => {
-                        let sealed = fpkg == owner && b & SECRET_USE != 0 && self_sealed_call(m, c, nodes, f, ei)
+                        let src = if fpkg == owner && b & SECRET_USE != 0 { secret_source(m, c, nodes, f, ei) } else { SECRET_OTHER }
+                        if src == SECRET_PARAM && forwards_secret(f, fi, entry) { forwards[fi] = true }
+                        let sealed = src == SECRET_SEALED || (src == SECRET_PARAM && forwards[fi])
                         bits[fi] = bits[fi] | (if sealed { b & ~SECRET_USE } else { b })
                     },
                     None => {
@@ -849,6 +913,20 @@ fn selected_authority(
                 } else { bits[fi] = bits[fi] | owner_held(b, fpkg, owner) }
             }
         }
+    }
+    // A helper that only forwards its Secret parameter charges each caller that hands it one.
+    let mut changed = true
+    while changed {
+        changed = false
+        for (a, b, src) in secret_edges {
+            if forwards[b] && src == SECRET_PARAM && !forwards[a] && forwards_secret(view m.functions[a], a, entry) {
+                forwards[a] = true
+                changed = true
+            }
+        }
+    }
+    for (a, b, src) in secret_edges {
+        if forwards[b] && src != SECRET_SEALED && !(src == SECRET_PARAM && forwards[a]) { bits[a] = bits[a] | SECRET_USE }
     }
     // Edges grouped by callee, so a change revisits only the functions that call it.
     let mut start: List[u64] = list.new()
