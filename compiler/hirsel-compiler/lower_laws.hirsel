@@ -1,0 +1,322 @@
+// Direct law observation (docs/laws.md, "Observation"). Under `--laws` a test's
+// standard output is one record stream. Every record but a witness label starts
+// with a reserved word, and a user write arrives framed in its own record, so the
+// runner returns the program's bytes unchanged and keeps evidence out of them.
+const LAWS_HEADER: u64 = 18446744073709551615u64
+
+const SITE_RECORD: u64 = 18446744073709551614u64
+
+const VERDICT_RECORD: u64 = 18446744073709551613u64
+
+const STDOUT_RECORD: u64 = 18446744073709551612u64
+
+// Engine codes: 1-4 are std.model explore, check, conforms and conforms_check;
+// 5-10 the std.prop entry points all, search, check, check_tasks, check_corpus
+// and check_coverage. 11 marks the sampled engines that settle an Outcome.
+const PROP_ALL: u64 = 5
+
+const PROP_TASKS: u64 = 8
+
+const PROP_CORPUS: u64 = 9
+
+const PROP_SAMPLED: u64 = 11
+
+// A reserved length starts each observation stream, even when no witness fires.
+fn observation_header(mut l: Lower) {
+    let marker = constant(mut l, LAWS_HEADER)
+    observe_words(mut l, [marker])
+}
+
+fn observe_sometimes(mut l: Lower, label: ir.ValueId, cond: ir.ValueId) {
+    let record = block(mut l, 0)
+    let done = block(mut l, 0)
+    branch(mut l, cond, record, done)
+    l.cur = Some(record)
+    let len = read_word(mut l, label, 1)
+    let slot = scratch_words(mut l, 1)
+    store_word(mut l, slot, 0, len)
+    let eight = constant(mut l, 8)
+    let header = local_slice(mut l, slot, eight)
+    let fd = constant(mut l, 1)
+    let zero = constant(mut l, 0)
+    for part in [header, label] {
+        let written = runtime2(mut l, "write_bytes", part, fd, 2, false)
+        let ok = compare(mut l, ir.Eq, types.U64, written[0], zero)
+        assert_holds(mut l, ok)
+    }
+    jump0(mut l, done)
+    l.cur = Some(done)
+}
+
+// One write carries the frame and the bytes, so a record from another task
+// never lands inside it. The caller frees the returned list.
+fn framed_stdout(mut l: Lower, data: ir.ValueId) -> ir.ValueId {
+    let n = read_word(mut l, data, 1)
+    let frame = constant(mut l, 16)
+    let total = binary_op(mut l, ir.Add, types.U64, n, frame)
+    let buf = one(runtime0(mut l, "list_new", 1, true))
+    let dst = extend_list(mut l, buf, packed_list(1), total, 1)
+    let marker = constant(mut l, STDOUT_RECORD)
+    store_word(mut l, dst, 0, marker)
+    store_word(mut l, dst, 1, n)
+    let body = wrap(mut l, ir.Add, dst, frame)
+    let src = read_word(mut l, data, 0)
+    let _ = runtime3(mut l, "move_bytes", body, src, n, 0, false)
+    buf
+}
+
+// The program's bytes a partial framed write committed.
+fn unframed_count(mut l: Lower, written: ir.ValueId) -> ir.ValueId {
+    let frame = constant(mut l, 16)
+    let zero = constant(mut l, 0)
+    let short = compare(mut l, ir.Lt, types.U64, written, frame)
+    let body = wrap(mut l, ir.Sub, written, frame)
+    select(mut l, short, zero, body)
+}
+
+fn model_engine(m: source.syntax.Module, index: u64) -> u64 {
+    if index >= list.len(m.functions) {
+        return 0
+    }
+    let f = view m.functions[index]
+    let u = view m.units[int.widen(f.unit)]
+    if u.package != check.STD_PACKAGE {
+        return 0
+    }
+    let model = ir.module_is(u.module, "model")
+    if !model && !ir.module_is(u.module, "prop") {
+        return 0
+    }
+    let first = if model {
+        1u64
+    } else {
+        PROP_ALL
+    }
+    let names: List[String] = if model {
+        ["explore", "check", "conforms", "conforms_check"]
+    } else {
+        [
+            "all",
+            "search",
+            "check",
+            "check_tasks",
+            "check_corpus",
+            "check_coverage",
+            "search_labeled",
+            "search_tasks_labeled",
+        ]
+    }
+    for i in 0u64 .. list.len(names) {
+        if check.spelled(m, f.name, names[i]) {
+            return if first + i > PROP_SAMPLED {
+                PROP_SAMPLED
+            } else {
+                first + i
+            }
+        }
+    }
+    0
+}
+
+fn in_prop(m: source.syntax.Module, index: u64) -> bool {
+    if index >= list.len(m.functions) {
+        return false
+    }
+    let u = view m.units[int.widen(m.functions[index].unit)]
+    u.package == check.STD_PACKAGE && ir.module_is(u.module, "prop")
+}
+
+fn observe_bytes(mut l: Lower, buf: ir.ValueId) {
+    let fd = constant(mut l, 1)
+    let _ = runtime2(mut l, "write_bytes", buf, fd, 2, false)
+}
+
+fn observe_words(mut l: Lower, fields: List[ir.ValueId]) {
+    let slot = scratch_words(mut l, list.len(fields))
+    store_words(mut l, slot, 0, fields)
+    let size = constant(mut l, list.len(fields) * 8)
+    let buf = local_slice(mut l, slot, size)
+    observe_bytes(mut l, buf)
+}
+
+// The two bound words a site records: a model's Bounds depth and states, or a
+// property Config's cases and max_rejects, read from its unboxed words.
+fn site_bounds(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    target: u64,
+    engine: u64,
+    base: u32,
+    passed: List[ir.Arg],
+    values: List[List[ir.ValueId]],
+) -> Result[(ir.ValueId, ir.ValueId), String] {
+    if engine >= PROP_ALL {
+        let k = if engine == PROP_TASKS || engine == PROP_CORPUS {
+            2u64
+        } else {
+            0u64
+        }
+        let params = view c.signatures[target].params
+        if list.len(values) <= k
+            || list.len(params) <= k
+            || words(m, c, params[k]) != list.len(values[k])
+            || list.len(values[k]) < 4 {
+            return Error("unexpected std.prop config")
+        }
+        return Ok((values[k][1], values[k][3]))
+    }
+    let index = if base == check.NONE {
+        1u64
+    } else {
+        2u64
+    }
+    if list.len(passed) <= index || words(m, c, c.signatures[target].params[1]) != 4 {
+        return Error("unexpected std.model bounds")
+    }
+    let bounds = match passed[index] {
+        ir.ByValue(ptr) => ptr,
+        ir.ByAddress(a) => {
+            let ptr = value(mut l)
+            emit(mut l, ir.Locate(result: ptr, address: a))
+            ptr
+        },
+    }
+    let depth = read_word(mut l, bounds, 0)
+    let states = read_word(mut l, bounds, 1)
+    Ok((depth, states))
+}
+
+// An outermost engine call opens its site. A model check delegates to its
+// engine, and a std.prop entry point to another inside std.prop, so the
+// caller owns the site and the engine emits the typed outcome even when the
+// check will raise instead of returning.
+fn model_call(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    target: u64,
+    base: u32,
+    passed: List[ir.Arg],
+    values: List[List[ir.ValueId]],
+) -> Result[(), String] {
+    let engine = model_engine(m, target)
+    if engine == 0
+        || engine == PROP_SAMPLED
+        || (l.model_engine == 2 && engine == 1)
+        || (l.model_engine == 4 && engine == 3)
+        || (engine >= PROP_ALL && in_prop(m, l.law_caller)) {
+        return Ok(())
+    }
+    let (first, second) = site_bounds(m, c, mut l, target, engine, base, passed, values)?
+    let caller = if l.law_caller < list.len(m.functions) {
+        check.def_path(m, l.law_caller)
+    } else {
+        let lifted = view c.lifted[l.law_caller - list.len(m.functions)]
+        ir.cat2("fn@", ir.int_text(source.syntax.expr_span(m, lifted.body).start))
+    }
+    l.model_sites[engine - 1] += 1
+    let site = ir.cat3(caller, "#", ir.int_text(l.model_sites[engine - 1]))
+    let n = string.byte_len(site)
+    let marker = constant(mut l, SITE_RECORD)
+    let code = constant(mut l, engine)
+    let len = constant(mut l, n)
+    observe_words(mut l, [marker, code, first, second, len])
+    let data = scratch_words(mut l, (n + 7) / 8)
+    write_literal(mut l, data, string.as_bytes(site))
+    let label = local_slice(mut l, data, len)
+    observe_bytes(mut l, label)
+    Ok(())
+}
+
+fn law_verdict(m: source.syntax.Module, c: check.Checked, mut l: Lower, r: List[ir.ValueId]) {
+    if l.model_engine == 1 || l.model_engine == 3 {
+        model_verdict(mut l, r)
+    } else if l.model_engine == PROP_ALL || l.model_engine == PROP_SAMPLED {
+        prop_verdict(m, c, mut l, r)
+    }
+}
+
+// An Outcome or AllOutcome as [tag, a, b]: the payload's first two words, or
+// for Falsified the Found's cases and its FailureClass tag. A layout this
+// cannot read writes nothing, and the runner reports the site unobserved.
+fn prop_verdict(m: source.syntax.Module, c: check.Checked, mut l: Lower, r: List[ir.ValueId]) {
+    let falsified = if l.model_engine == PROP_ALL {
+        3u32
+    } else {
+        2u32
+    }
+    let payload = types.payload(m, c.tys, c.field_ty, l.result, falsified)
+    if list.len(payload) != 1 {
+        return
+    }
+    let cases = 1 + offset_of(m, c, payload[0], 2)
+    let class = 1 + offset_of(m, c, payload[0], 7)
+    if list.len(r) <= class || list.len(r) < 3 {
+        return
+    }
+    let marker = constant(mut l, VERDICT_RECORD)
+    let tag = constant(mut l, int.widen(falsified))
+    let found = compare(mut l, ir.Eq, types.U64, r[0], tag)
+    let a = select(mut l, found, r[cases], r[1])
+    let b = select(mut l, found, r[class], r[2])
+    observe_words(mut l, [marker, r[0], a, b])
+}
+
+fn model_witnesses(mut l: Lower, witnesses: ir.ValueId) {
+    let data = read_word(mut l, witnesses, 0)
+    let len = read_word(mut l, witnesses, 1)
+    observe_words(mut l, [len])
+    let head = block(mut l, 1)
+    let more = block(mut l, 0)
+    let done = block(mut l, 0)
+    let zero = constant(mut l, 0)
+    jump1(mut l, head, zero)
+    l.cur = Some(head)
+    let i = params_of(l, head)[0]
+    let exists = compare(mut l, ir.Lt, types.U64, i, len)
+    branch(mut l, exists, more, done)
+    l.cur = Some(more)
+    let stride = constant(mut l, 16)
+    let offset = wrap(mut l, ir.Mul, i, stride)
+    let pair = wrap(mut l, ir.Add, data, offset)
+    let label = read_word(mut l, pair, 0)
+    let count = read_word(mut l, pair, 1)
+    let size = read_word(mut l, label, 1)
+    observe_words(mut l, [count, size])
+    observe_bytes(mut l, label)
+    let step = constant(mut l, 1)
+    let next = wrap(mut l, ir.Add, i, step)
+    jump1(mut l, head, next)
+    l.cur = Some(done)
+}
+
+// Read only the active variant. Stats is (states, edges, depth, witnessed,
+// examples), and Failure begins with Kind, tape and depth.
+fn model_verdict(mut l: Lower, r: List[ir.ValueId]) {
+    let marker = constant(mut l, VERDICT_RECORD)
+    let zero = constant(mut l, 0)
+    let one_c = constant(mut l, 1)
+    let first = compare(mut l, ir.Eq, types.U64, r[0], zero)
+    let second = compare(mut l, ir.Eq, types.U64, r[0], one_c)
+    if l.model_engine == 3 {
+        let reason = select(mut l, second, r[3], r[2])
+        let detail = select(mut l, first, zero, reason)
+        observe_words(mut l, [marker, r[0], r[1], detail])
+        return
+    }
+    let stats = block(mut l, 0)
+    let failure = block(mut l, 0)
+    let done = block(mut l, 0)
+    let has_stats = wrap(mut l, ir.BitOr, first, second)
+    branch(mut l, has_stats, stats, failure)
+    l.cur = Some(failure)
+    observe_words(mut l, [marker, r[0], r[4], r[1]])
+    jump0(mut l, done)
+    l.cur = Some(stats)
+    let limit = select(mut l, first, zero, r[6])
+    observe_words(mut l, [marker, r[0], r[1], r[2], r[3], limit])
+    model_witnesses(mut l, r[4])
+    jump0(mut l, done)
+    l.cur = Some(done)
+}

@@ -137,7 +137,9 @@ Only FFI-8's `unobserved (FFI-8)` passes without rows.
 
 Direct observes laws with `hirsel test --all --laws` independently of
 [tape capture](recording.md#recording-builds). This option does not enable
-recording or replay. On recording-capable runtimes a test whose root
+recording or replay. Direct carries the observations on the test's standard output, with
+each program write framed as its own record, so the runner reports the program's output
+byte for byte and never mixes observations into it. On recording-capable runtimes a test whose root
 reaches native foreign code has no recording build
 ([FFI-8](spec/foreign.md#ffi-8-a-program-that-reaches-foreign-code-is-never-recorded-replayed-or-reused)),
 so its row is `unobserved (FFI-8)`.
