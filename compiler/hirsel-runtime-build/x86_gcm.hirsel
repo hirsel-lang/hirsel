@@ -1,0 +1,541 @@
+// AES-GCM records on VAES and VPCLMULQDQ, with BMI2 for partial blocks.
+//
+// Key schedule offsets, relative to a 32-byte aligned base in rdi:
+//   0    round keys
+//   240  low table for H^9 through H
+//   384  byte-reversal shuffle
+//   400  high table for H^9 through H
+//   544  reduction constant, counter step, last round offset, first counters
+//
+// Blocks are byte-reversed, not bit-reversed. The high table holds
+// K = x*H^i modulo the reflected polynomial and the low table holds K
+// folded once by x^64, so a product needs only two 128-bit columns and a
+// sum of products needs only one more fold.
+//
+// Register use: ymm0 hash, ymm1 and ymm2 columns, ymm3..6 scratch, ymm7
+// round key 0, ymm8 round key, ymm9 shuffle, ymm10 counter step, ymm11
+// counters, ymm12..15 key stream. r13 holds the last round offset.
+const gcm_low: u64 = 240
+
+const gcm_reverse: u64 = 384
+
+const gcm_high: u64 = 160
+
+const gcm_fold: u64 = 544
+
+const gcm_step: u64 = 560
+
+const gcm_last: u64 = 576
+
+const gcm_first: u64 = 584
+
+// VEX forms: opcode, map in bits 8..11, prefix in bits 12..13.
+const vpxor: u32 = 0x11ef
+
+const vpaddd: u32 = 0x11fe
+
+const vpshufb: u32 = 0x1200
+
+const vaesenc: u32 = 0x12dc
+
+const vaesenclast: u32 = 0x12dd
+
+const vpclmulqdq: u32 = 0x1344
+
+const vbroadcasti128: u32 = 0x125a
+
+const vload: u32 = 0x216f
+
+const vstore: u32 = 0x217f
+
+const rcx: u8 = 1
+
+const rdx: u8 = 2
+
+const rdi: u8 = 7
+
+const r8: u8 = 8
+
+const r9: u8 = 9
+
+const r10: u8 = 10
+
+const r13: u8 = 13
+
+const jb: u8 = 0x82
+
+const jae: u8 = 0x83
+
+const je: u8 = 0x84
+
+const jne: u8 = 0x85
+
+const jbe: u8 = 0x86
+
+fn vex(mut code: Bytes, wide: bool, form: u32, reg: u8, first: u8, high: bool) {
+    let map: u8 = int.narrow((form >> 8) & 15)
+    let prefix: u8 = int.narrow(form >> 12)
+    let sign = if reg < 8 {
+        0x80u8
+    } else {
+        0
+    }
+    let width = if wide {
+        4u8
+    } else {
+        0
+    }
+    let tail = (15 - first) * 8 + width + prefix
+    if map == 1 && !high {
+        list.push(mut code, 0xc5)
+        list.push(mut code, sign + tail)
+    } else {
+        list.push(mut code, 0xc4)
+        list.push(
+            mut code,
+            sign
+                + map
+                + (
+                    if high {
+                        0x40
+                    } else {
+                        0x60
+                    }
+                ),
+        )
+        list.push(mut code, tail)
+    }
+    list.push(mut code, int.narrow(form & 255))
+}
+
+fn vex_reg(mut code: Bytes, wide: bool, form: u32, reg: u8, first: u8, second: u8) {
+    vex(mut code, wide, form, reg, first, second >= 8)
+    list.push(mut code, 0xc0 + reg % 8 * 8 + second % 8)
+}
+
+fn vex_mem(mut code: Bytes, wide: bool, form: u32, reg: u8, first: u8, base: u8, offset: u64) {
+    vex(mut code, wide, form, reg, first, base >= 8)
+    if offset < 128 {
+        list.push(mut code, 0x40 + reg % 8 * 8 + base % 8)
+        list.push(mut code, int.narrow(offset))
+    } else {
+        list.push(mut code, 0x80 + reg % 8 * 8 + base % 8)
+        list.put_word_le(mut code, int.narrow::[u64, u32](offset))
+    }
+}
+
+fn branch(mut code: Bytes, condition: u8) -> u64 {
+    list.push(mut code, 0x0f)
+    list.push(mut code, condition)
+    hole(mut code)
+}
+
+fn branch_back(mut code: Bytes, condition: u8, top: u64) {
+    list.push(mut code, 0x0f)
+    list.push(mut code, condition)
+    list.put_word_le(mut code, -int.narrow::[u64, i32](list.len(code) + 4 - top))
+}
+
+// Add half of the products of ymm3 and the powers at base + offset.
+fn gcm_product(mut code: Bytes, wide: bool, high: bool, first: bool, base: u8, offset: u64) {
+    let select = if high {
+        0x01u8
+    } else {
+        0x00
+    }
+    vex_mem(
+        mut code,
+        wide,
+        vload,
+        6,
+        0,
+        base,
+        if high {
+            offset + gcm_high
+        } else {
+            offset
+        },
+    )
+    for i in 0u8 .. 2u8 {
+        let to = if first {
+            1 + i
+        } else {
+            4 + i
+        }
+        vex_reg(mut code, wide, vpclmulqdq, to, 3, 6)
+        list.push(mut code, select + i * 16)
+    }
+    if !first {
+        vex_reg(mut code, true, vpxor, 1, 1, 4)
+        vex_reg(mut code, true, vpxor, 2, 2, 5)
+    }
+}
+
+fn gcm_products(mut code: Bytes, wide: bool, first: bool, base: u8, offset: u64) {
+    gcm_product(mut code, wide, false, first, base, offset)
+    gcm_product(mut code, wide, true, false, base, offset)
+}
+
+fn gcm_reduce(mut code: Bytes) {
+    vex_mem(mut code, true, vbroadcasti128, 3, 0, rdi, gcm_fold)
+    vex_reg(mut code, true, vpclmulqdq, 3, 1, 3)
+    list.push(mut code, 0)
+    list.append(mut code, b"\xc5\xfd\x70\xc9\x4e") // vpshufd ymm1,ymm1,0x4e
+    vex_reg(mut code, true, vpxor, 2, 2, 1)
+    vex_reg(mut code, true, vpxor, 2, 2, 3)
+    list.append(mut code, b"\xc4\xe3\x7d\x39\xd0\x01") // vextracti128 xmm0,ymm2,1
+    vex_reg(mut code, false, vpxor, 0, 0, 2)
+}
+
+// Blocks 2i and 2i+1 of the group at r10.
+fn gcm_hash_load(mut code: Bytes, i: u64) {
+    vex_mem(mut code, true, vload, 3, 0, r10, 32 * i)
+    vex_reg(mut code, true, vpshufb, 3, 3, 9)
+    if i == 0 {
+        vex_reg(mut code, true, vpxor, 3, 3, 0)
+    }
+}
+
+fn gcm_hash8(mut code: Bytes) {
+    for i in 0u64 .. 4u64 {
+        gcm_hash_load(mut code, i)
+        gcm_products(mut code, true, i == 0, rdi, gcm_low + 16 + 32 * i)
+    }
+    gcm_reduce(mut code)
+}
+
+fn gcm_hash_block(mut code: Bytes) {
+    vex_reg(mut code, false, vpshufb, 3, 3, 9)
+    vex_reg(mut code, false, vpxor, 3, 3, 0)
+    gcm_products(mut code, false, true, rdi, gcm_low + 128)
+    gcm_reduce(mut code)
+}
+
+// Absorb the whole blocks among r11 bytes at r10.
+fn gcm_absorb(mut code: Bytes) {
+    list.append(mut code, b"\x49\x81\xfb\x80\x00\x00\x00") // cmp r11,128
+    let few = branch(mut code, jb)
+    let groups = list.len(code)
+    gcm_hash8(mut code)
+    list.append(mut code, b"\x49\x83\xea\x80\x49\x83\xc3\x80") // add r10,128, sub r11,128
+    list.append(mut code, b"\x49\x81\xfb\x80\x00\x00\x00") // cmp r11,128
+    branch_back(mut code, jae, groups)
+    patch_forward(mut code, few)
+    list.append(mut code, b"\x49\x83\xfb\x10") // cmp r11,16
+    let done = branch(mut code, jb)
+    let blocks = list.len(code)
+    vex_mem(mut code, false, vload, 3, 0, r10, 0)
+    gcm_hash_block(mut code)
+    list.append(mut code, b"\x49\x83\xc2\x10\x49\x83\xeb\x10") // add r10,16, sub r11,16
+    list.append(mut code, b"\x49\x83\xfb\x10") // cmp r11,16
+    branch_back(mut code, jae, blocks)
+    patch_forward(mut code, done)
+}
+
+fn gcm_round(mut code: Bytes, lanes: u8, round: u64) {
+    vex_mem(mut code, true, vbroadcasti128, 8, 0, rdi, 16 * round)
+    for i in 0u8 .. lanes {
+        vex_reg(mut code, true, vaesenc, 12 + i, 12 + i, 8)
+    }
+}
+
+// The four extra rounds of AES-256.
+fn gcm_late_rounds(mut code: Bytes, lanes: u8) {
+    list.append(mut code, b"\x49\x81\xfd\xa0\x00\x00\x00") // cmp r13,160
+    let short = branch(mut code, je)
+    for round in 10u64 .. 14u64 {
+        gcm_round(mut code, lanes, round)
+    }
+    patch_forward(mut code, short)
+}
+
+fn gcm_counters(mut code: Bytes, lanes: u8) {
+    for i in 0u8 .. lanes {
+        vex_reg(mut code, true, vpshufb, 12 + i, 11, 9)
+        vex_reg(mut code, true, vpaddd, 11, 11, 10)
+        vex_reg(mut code, true, vpxor, 12 + i, 12 + i, 7)
+    }
+}
+
+fn gcm_stream(mut code: Bytes, lanes: u8) {
+    gcm_counters(mut code, lanes)
+    for round in 1u64 .. 10u64 {
+        gcm_round(mut code, lanes, round)
+    }
+    gcm_late_rounds(mut code, lanes)
+}
+
+fn gcm_last_key(mut code: Bytes) {
+    list.append(mut code, b"\xc4\x22\x7d\x5a\x04\x2f") // vbroadcasti128 ymm8,[rdi+r13]
+}
+
+// Fold the last round key into the source, then finish and store a group.
+fn gcm_store_group(mut code: Bytes) {
+    gcm_last_key(mut code)
+    for i in 0u8 .. 4u8 {
+        vex_mem(mut code, true, vpxor, 3 + i, 8, rdx, 32 * int.widen::[u8, u64](i))
+    }
+    for i in 0u8 .. 4u8 {
+        vex_reg(mut code, true, vaesenclast, 12 + i, 12 + i, 3 + i)
+    }
+    for i in 0u8 .. 4u8 {
+        vex_mem(mut code, true, vstore, 12 + i, 0, rcx, 32 * int.widen::[u8, u64](i))
+    }
+    list.append(mut code, b"\x48\x83\xea\x80\x48\x83\xe9\x80") // add rdx,128, add rcx,128
+}
+
+// Load ebx in 1..15 bytes at r10 as xmm3, zero-extended, without reading
+// outside them. Clobbers rax, r11 and r12.
+fn gcm_load_partial(mut code: Bytes) {
+    // xor r12d,r12d, cmp ebx,8, jb four
+    // mov rax,[r10], mov r12,[r10+rbx-8], r12 >>= 128-8*rbx unless rbx is 8, jmp done
+    list.append(
+        mut code,
+        b"\x45\x31\xe4\x83\xfb\x08\x72\x22\x49\x8b\x02\x4d\x8b\x64\x1a\xf8\x44\x8d\x1c\xdd\x00\x00\x00\x00\x41\xf7\xdb\xc4\x42\xa3\xf7\xe4\x83\xfb\x08\x75\x46\x45\x31\xe4\xeb\x41",
+    )
+    // four: cmp ebx,4, jb one, eax = dword [r10], or dword [r10+rbx-4] << 8*rbx-32, jmp done
+    list.append(
+        mut code,
+        b"\x83\xfb\x04\x72\x1a\x41\x8b\x44\x1a\xfc\x44\x8d\x1c\xdd\xe0\xff\xff\xff\xc4\x62\xa1\xf7\xd8\x41\x8b\x02\x4c\x09\xd8\xeb\x22",
+    )
+    // one: eax = byte [r10], or the two bytes there, or those and word [r10+1] << 8
+    list.append(
+        mut code,
+        b"\x41\x0f\xb6\x02\x83\xfb\x02\x72\x19\x45\x0f\xb7\x5c\x1a\xfe\x41\xc1\xe3\x08\x83\xfb\x03\x74\x07\x41\x0f\xb7\x02\x45\x31\xdb\x44\x09\xd8",
+    )
+    gcm_pack_partial(mut code)
+}
+
+fn gcm_pack_partial(mut code: Bytes) {
+    list.append(
+        mut code,
+        b"\xc4\xe1\xf9\x6e\xd8\xc4\xc3\xe1\x22\xdc\x01",
+    ) // vmovq xmm3,rax, vpinsrq xmm3,xmm3,r12,1
+}
+
+// Store the first ebx in 1..15 bytes of xmm4 at rcx and nothing else.
+// Sealing hashes them, so they also replace xmm3 with a zero tail.
+fn gcm_store_partial(mut code: Bytes) {
+    // vmovq rax,xmm4, vpextrq r12,xmm4,1, bzhi both halves to 8*rbx bits
+    list.append(
+        mut code,
+        b"\xc4\xe1\xf9\x7e\xe0\xc4\xc3\xf9\x16\xe4\x01\x44\x8d\x14\xdd\x00\x00\x00\x00\xc4\x62\xa8\xf5\xd8\x83\xfb\x08\x49\x0f\x42\xc3\x41\x83\xea\x40\x41\xbb\x00\x00\x00\x00\x45\x0f\x42\xd3\xc4\x42\xa8\xf5\xe4",
+    )
+    list.append(mut code, b"\x45\x85\xc9") // test r9d,r9d
+    let opening = branch(mut code, je)
+    gcm_pack_partial(mut code)
+    patch_forward(mut code, opening)
+    // cmp ebx,8, jb four, mov [rcx],rax, je done, mov [rcx+rbx-8],r12:rax >> 8*rbx-64, jmp done
+    list.append(
+        mut code,
+        b"\x83\xfb\x08\x72\x24\x48\x89\x01\x74\x52\x44\x8d\x1c\xdd\x00\x00\x00\x00\xc4\xe2\xa3\xf7\xc0\x41\xf7\xdb\xc4\x42\xa1\xf7\xe4\x4c\x09\xe0\x48\x89\x44\x19\xf8\xeb\x33",
+    )
+    // four: cmp ebx,4, jb one, mov [rcx],eax, mov [rcx+rbx-4],rax >> 8*rbx-32, jmp done
+    list.append(
+        mut code,
+        b"\x83\xfb\x04\x72\x15\x89\x01\x44\x8d\x1c\xdd\xe0\xff\xff\xff\xc4\xe2\xa3\xf7\xc0\x89\x44\x19\xfc\xeb\x19",
+    )
+    // one: mov [rcx],al, cmp ebx,2, jb done, mov [rcx+rbx-2],eax >> 8*rbx-16
+    list.append(
+        mut code,
+        b"\x88\x01\x83\xfb\x02\x72\x12\x44\x8d\x1c\xdd\xf0\xff\xff\xff\xc4\xe2\x23\xf7\xc0\x66\x89\x44\x19\xfe",
+    )
+}
+
+// Hash ciphertext in ymm3 with the powers at r13. The running hash in
+// ymm0 enters with the first tail block only.
+fn gcm_hash_tail(mut code: Bytes, wide: bool) {
+    vex_reg(mut code, wide, vpshufb, 3, 3, 9)
+    vex_reg(mut code, wide, vpxor, 3, 3, 0)
+    vex_reg(mut code, false, vpxor, 0, 0, 0)
+    gcm_products(mut code, wide, false, r13, 0)
+}
+
+fn gcm_tail_blocks(mut code: Bytes, wide: bool) {
+    vex_mem(mut code, wide, vload, 3, 0, rdx, 0)
+    vex_reg(mut code, wide, vpxor, 4, 12, 3)
+    vex_mem(mut code, wide, vstore, 4, 0, rcx, 0)
+    list.append(mut code, b"\x45\x85\xc9") // test r9d,r9d
+    let opening = branch(mut code, je)
+    vex_reg(mut code, wide, vload, 3, 0, 4)
+    patch_forward(mut code, opening)
+    gcm_hash_tail(mut code, wide)
+    let size = if wide {
+        32u8
+    } else {
+        16
+    }
+    list.append(mut code, b"\x48\x83\xc2")
+    list.push(mut code, size) // add rdx,size
+    list.append(mut code, b"\x48\x83\xc1")
+    list.push(mut code, size) // add rcx,size
+    list.append(mut code, b"\x49\x83\xc5")
+    list.push(mut code, size) // add r13,size
+    list.append(mut code, b"\x83\xeb")
+    list.push(mut code, size) // sub ebx,size
+}
+
+// rdi hash, rsi schedule, rdx source, rcx blocks.
+fn x86_gcm_hash(mut code: Bytes) {
+    list.append(mut code, b"\x49\x89\xf9\x48\x89\xf7") // mov r9,rdi, mov rdi,rsi
+    list.append(
+        mut code,
+        b"\x49\x89\xd2\x49\x89\xcb\x49\xc1\xe3\x04",
+    ) // mov r10,rdx, mov r11,rcx, shl r11,4
+    vex_mem(mut code, true, vbroadcasti128, 9, 0, rdi, gcm_reverse)
+    vex_mem(mut code, false, vload, 0, 0, r9, 0)
+    gcm_absorb(mut code)
+    vex_mem(mut code, false, vstore, 0, 0, r9, 0)
+    list.append(mut code, b"\xc5\xf8\x77") // vzeroupper
+}
+
+// rdi schedule, rsi size, rdx source, rcx destination, r8 state, r9 seal.
+// State: 16 hash in and tag out, 32 first counter block (cleared),
+// 48 AAD, 56 AAD size, 64 AAD size for the length block. Buffers may
+// coincide. Opening hashes each group before it is overwritten and
+// sealing hashes one group behind.
+fn x86_gcm_record(mut code: Bytes) {
+    list.append(mut code, b"\x53\x41\x54\x41\x55") // push rbx, push r12, push r13
+    vex_mem(mut code, true, vbroadcasti128, 9, 0, rdi, gcm_reverse)
+    vex_mem(mut code, true, vbroadcasti128, 10, 0, rdi, gcm_step)
+    vex_mem(mut code, true, vbroadcasti128, 7, 0, rdi, 0)
+    list.append(mut code, b"\x4c\x8b\xaf\x40\x02\x00\x00") // mov r13,[rdi+576]
+    // The caller stored each half apart. Two loads forward from them.
+    list.append(
+        mut code,
+        b"\xc4\x41\x7a\x7e\x58\x20\xc4\x43\xa1\x22\x58\x28\x01\xc4\x43\x25\x38\xdb\x01",
+    ) // vmovq xmm11,[r8+32], vpinsrq xmm11,xmm11,[r8+40],1, vinserti128 ymm11,ymm11,xmm11,1
+    vex_reg(mut code, false, vpxor, 12, 11, 7)
+    for round in 1u64 .. 10u64 {
+        vex_mem(mut code, false, vaesenc, 12, 12, rdi, 16 * round)
+    }
+    list.append(mut code, b"\x49\x81\xfd\xa0\x00\x00\x00") // cmp r13,160
+    let short = branch(mut code, je)
+    for round in 10u64 .. 14u64 {
+        vex_mem(mut code, false, vaesenc, 12, 12, rdi, 16 * round)
+    }
+    patch_forward(mut code, short)
+    list.append(mut code, b"\xc4\x22\x19\xdd\x24\x2f") // vaesenclast xmm12,xmm12,[rdi+r13]
+    vex_mem(mut code, false, vstore, 12, 0, r8, 32)
+    vex_reg(mut code, true, vpshufb, 11, 11, 9)
+    vex_mem(mut code, true, vpaddd, 11, 11, rdi, gcm_first)
+    list.append(
+        mut code,
+        b"\xc4\xc1\x7a\x7e\x40\x10\xc4\xc3\xf9\x22\x40\x18\x01",
+    ) // vmovq xmm0,[r8+16], vpinsrq xmm0,xmm0,[r8+24],1
+    list.append(
+        mut code,
+        b"\x4d\x8b\x50\x30\x4d\x8b\x58\x38\x44\x89\xdb\x83\xe3\x0f",
+    ) // mov r10,[r8+48], mov r11,[r8+56], mov ebx,r11d, and ebx,15
+    gcm_absorb(mut code)
+    list.append(mut code, b"\x85\xdb") // test ebx,ebx
+    let whole = branch(mut code, je)
+    gcm_load_partial(mut code)
+    gcm_hash_block(mut code)
+    patch_forward(mut code, whole)
+
+    list.append(
+        mut code,
+        b"\x49\x89\xd2\x49\x89\xf3\x49\xc1\xeb\x07",
+    ) // mov r10,rdx, mov r11,rsi, shr r11,7
+    let small = branch(mut code, je)
+    list.append(mut code, b"\x45\x85\xc9") // test r9d,r9d
+    let opening = branch(mut code, je)
+    list.append(mut code, b"\x49\x89\xca") // mov r10,rcx
+    gcm_stream(mut code, 4)
+    gcm_store_group(mut code)
+    list.append(mut code, b"\x49\xff\xcb") // dec r11
+    let only = branch(mut code, je)
+    patch_forward(mut code, opening)
+    let group = list.len(code)
+    gcm_counters(mut code, 4)
+    // One product pair per two rounds. The pair with the hash input goes last.
+    for i in 0u64 .. 4u64 {
+        let pair = (i + 1) % 4
+        gcm_round(mut code, 4, 1 + 2 * i)
+        gcm_hash_load(mut code, pair)
+        gcm_product(mut code, true, false, i == 0, rdi, gcm_low + 16 + 32 * pair)
+        gcm_round(mut code, 4, 2 + 2 * i)
+        gcm_product(mut code, true, true, false, rdi, gcm_low + 16 + 32 * pair)
+    }
+    gcm_round(mut code, 4, 9)
+    gcm_reduce(mut code)
+    gcm_late_rounds(mut code, 4)
+    gcm_store_group(mut code)
+    list.append(mut code, b"\x49\x83\xea\x80\x49\xff\xcb") // add r10,128, dec r11
+    branch_back(mut code, jne, group)
+    list.append(mut code, b"\x45\x85\xc9") // test r9d,r9d
+    let opened = branch(mut code, je)
+    patch_forward(mut code, only)
+    gcm_hash8(mut code)
+    patch_forward(mut code, opened)
+    patch_forward(mut code, small)
+
+    // The tail and the length block share one reduction.
+    vex_reg(mut code, false, vpxor, 1, 1, 1)
+    vex_reg(mut code, false, vpxor, 2, 2, 2)
+    list.append(mut code, b"\x89\xf3\x83\xe3\x7f") // mov ebx,esi, and ebx,127
+    let even = branch(mut code, je)
+    list.append(mut code, b"\x83\xfb\x40") // cmp ebx,64
+    let half = branch(mut code, jbe)
+    gcm_stream(mut code, 4)
+    gcm_last_key(mut code)
+    for i in 0u8 .. 4u8 {
+        vex_reg(mut code, true, vaesenclast, 12 + i, 12 + i, 8)
+    }
+    let ready = jump(false, mut code)
+    patch_forward(mut code, half)
+    gcm_stream(mut code, 2)
+    gcm_last_key(mut code)
+    for i in 0u8 .. 2u8 {
+        vex_reg(mut code, true, vaesenclast, 12 + i, 12 + i, 8)
+    }
+    patch_forward(mut code, ready)
+    // r13 = power of the first tail block, one above the block count
+    list.append(
+        mut code,
+        b"\x8d\x43\x0f\x83\xe0\xf0\x4c\x8d\xaf\x70\x01\x00\x00\x49\x29\xc5",
+    ) // lea eax,[rbx+15], and eax,-16, lea r13,[rdi+368], sub r13,rax
+    list.append(mut code, b"\x83\xfb\x20") // cmp ebx,32
+    let narrow = branch(mut code, jb)
+    let pair = list.len(code)
+    gcm_tail_blocks(mut code, true)
+    for i in 12u8 .. 15u8 {
+        vex_reg(mut code, true, vload, i, 0, i + 1)
+    }
+    list.append(mut code, b"\x83\xfb\x20") // cmp ebx,32
+    branch_back(mut code, jae, pair)
+    patch_forward(mut code, narrow)
+    list.append(mut code, b"\x83\xfb\x10") // cmp ebx,16
+    let partial = branch(mut code, jb)
+    gcm_tail_blocks(mut code, false)
+    list.append(mut code, b"\xc4\x43\x7d\x39\xe4\x01") // vextracti128 xmm12,ymm12,1
+    patch_forward(mut code, partial)
+    list.append(mut code, b"\x85\xdb") // test ebx,ebx
+    let full = branch(mut code, je)
+    list.append(mut code, b"\x49\x89\xd2") // mov r10,rdx
+    gcm_load_partial(mut code)
+    vex_reg(mut code, false, vpxor, 4, 12, 3)
+    gcm_store_partial(mut code)
+    gcm_hash_tail(mut code, false)
+    patch_forward(mut code, full)
+    patch_forward(mut code, even)
+
+    list.append(
+        mut code,
+        b"\x48\xc1\xe6\x03\x4d\x8b\x50\x40\x49\xc1\xe2\x03",
+    ) // shl rsi,3, mov r10,[r8+64], shl r10,3
+    list.append(
+        mut code,
+        b"\xc4\xe1\xf9\x6e\xde\xc4\xc3\xe1\x22\xda\x01",
+    ) // vmovq xmm3,rsi, vpinsrq xmm3,xmm3,r10,1
+    vex_reg(mut code, false, vpxor, 3, 3, 0)
+    gcm_products(mut code, false, false, rdi, gcm_low + 128)
+    gcm_reduce(mut code)
+    vex_reg(mut code, false, vpshufb, 0, 0, 9)
+    vex_mem(mut code, false, vpxor, 0, 0, r8, 32)
+    vex_mem(mut code, false, vstore, 0, 0, r8, 16)
+    vex_reg(mut code, false, vpxor, 1, 1, 1)
+    vex_mem(mut code, false, vstore, 1, 0, r8, 32)
+    list.append(mut code, b"\xc5\xf8\x77\x41\x5d\x41\x5c\x5b") // vzeroupper, pop r13, r12, rbx
+}

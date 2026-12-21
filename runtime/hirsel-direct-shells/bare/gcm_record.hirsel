@@ -1,0 +1,96 @@
+// Mode 2 processes a whole record in one kernel. Its schedule starts at
+// the first 32-byte boundary of the 976-byte slot, so no table load
+// crosses a cache line. x86_gcm.hirsel documents the layout.
+@private_kernel
+fn wide_schedule(keys: u64) -> u64 noalloc {
+    (keys + 31) & 0xffffffffffffffe0
+}
+
+@private_kernel
+fn wide_prepare(suite: u64, key: u64, slot: u64) noalloc {
+    let keys = wide_schedule(slot)
+    aes_expand(suite, key, keys, 2)
+    rt.store64(keys + 384, 0x08090a0b0c0d0e0f)
+    rt.store64(keys + 392, 0x0001020304050607)
+    rt.zero(keys + 544, 80)
+    rt.store64(keys + 544, 0xc200000000000000)
+    rt.store64(keys + 560, 2)
+    rt.store64(keys + 576, aes_last_round(suite) >> 2)
+    rt.store64(keys + 584, 1)
+    rt.store64(keys + 600, 2)
+    let x = rt.stack_alloc(32, 8)
+    let zero = x + 16
+    rt.zero(x, 32)
+    rt.aes_encrypt(keys, aes_last_round(suite) >> 6, zero, x)
+    // x * H absorbs the bit by which a carry-less product of reversed
+    // operands is short.
+    let high = rt.reverse64(rt.load64(x))
+    let low = rt.reverse64(rt.load64(x + 8))
+    let carry = high >> 63
+    rt.store64(x, (low << 1) ^ carry)
+    rt.store64(x + 8, ((high << 1) | (low >> 63)) ^ (carry * 0xc200000000000000))
+    let mut at = keys + 384
+    while at > keys + 240 {
+        at = at - 16
+        let a = rt.load64(x)
+        let b = rt.load64(x + 8)
+        rt.store64(at + 160, a)
+        rt.store64(at + 168, b)
+        rt.store64(at, b ^ (a << 63) ^ (a << 62) ^ (a << 57))
+        rt.store64(at + 8, a ^ (a >> 1) ^ (a >> 2) ^ (a >> 7))
+        rt.ghash_blocks(x, keys, zero, 1, 2)
+    }
+    rt.wipe(x, 32)
+}
+
+@private_kernel
+fn wide_record(
+    enc: bool,
+    slot: u64,
+    nonce: u64,
+    aad: u64,
+    len: u64,
+    extra: u64,
+    more: u64,
+    src: u64,
+    n: u64,
+    dst: u64,
+) -> bool noalloc {
+    let keys = wide_schedule(slot)
+    let state = rt.stack_alloc(72, 8)
+    rt.store64(state + 16, 0)
+    rt.store64(state + 24, 0)
+    rt.store64(state + 32, rt.load64(nonce))
+    rt.store64(state + 40, rt.load32(nonce + 8) | 0x0100000000000000)
+    rt.store64(state + 48, aad)
+    rt.store64(state + 56, len)
+    rt.store64(state + 64, len + more)
+    if more != 0 {
+        rt.store64(state, keys)
+        auth_parts(state, false, 2, aad, len, extra, more)
+        rt.store64(state + 56, 0)
+    }
+    rt.gcm_record(
+        keys,
+        n,
+        src,
+        dst,
+        state,
+        if enc {
+            1
+        } else {
+            0
+        },
+    )
+    let tag = state + 16
+    if enc {
+        rt.copy(dst + n, tag, 16)
+        true
+    } else {
+        let end = src + n
+        let ok = ((rt.load64(tag) ^ rt.load64(end)) | (rt.load64(tag + 8) ^ rt.load64(end + 8)))
+            == 0
+        rt.wipe(tag, 16)
+        ok
+    }
+}
