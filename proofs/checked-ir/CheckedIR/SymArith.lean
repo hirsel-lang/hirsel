@@ -112,10 +112,34 @@ elab "sym_split" : tactic => withMainContext do
   let (_, g) ← (← getMainGoal).revert holders
   replaceMainGoal [g]
   withMainContext do
-    let c ← Term.exprToSyntax (e.getArg! 1)
-    evalTactic (← `(tactic| set_option linter.unusedSimpArgs false in
-      (by_cases hc : $c <;> simp only [hc, ↓reduceIte, not_false_eq_true, imp_self,
-        true_implies, false_implies, not_true_eq_false] <;> intros)))
+    let cond := e.getArg! 1
+    let c ← Term.exprToSyntax cond
+    -- `hc : a = b` with `a` inside `b` would rewrite `a` forever as a simp lemma
+    -- (`x = (x - y) % 2 ^ 64`), so that branch rewrites the condition itself to `True`.
+    let loops := cond.isAppOfArity ``Eq 3 &&
+      ((cond.getArg! 2).find? (· == cond.getArg! 1)).isSome
+    if loops then
+      let hc : Ident := ⟨← `(hc)⟩
+      evalTactic (← `(tactic| by_cases $hc:ident : $c))
+      let [pos, neg] ← getGoals | throwError "sym_split: expected two cases"
+      setGoals [pos]
+      evalTactic (← `(tactic| set_option linter.unusedSimpArgs false in
+        (simp only [eq_true $hc:ident, ↓reduceIte, not_false_eq_true, imp_self, true_implies,
+          false_implies, not_true_eq_false] <;> intros)))
+      let posGoals ← getGoals
+      setGoals [neg]
+      evalTactic (← `(tactic| set_option linter.unusedSimpArgs false in
+        (simp only [$hc:ident, ↓reduceIte, not_false_eq_true, imp_self, true_implies,
+          false_implies, not_true_eq_false] <;> intros)))
+      setGoals (posGoals ++ (← getGoals))
+    else
+      evalTactic (← `(tactic| set_option linter.unusedSimpArgs false in
+        (by_cases hc : $c <;> simp only [hc, ↓reduceIte, not_false_eq_true, imp_self,
+          true_implies, false_implies, not_true_eq_false] <;> intros)))
+
+-- A `u64` subtraction compared with its own operand (`balance == balance - held`).
+example (a b : Nat) : (if a = (a - b) % 18446744073709551616 then 1 else 1 : Nat) = 1 := by
+  sym_split
 
 /-- Adds `x.toNat < 2 ^ 64` for every `UInt64` in the local context. -/
 elab "uint64_bounds" : tactic => withMainContext do
