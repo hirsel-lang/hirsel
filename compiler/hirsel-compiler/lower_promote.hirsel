@@ -1272,3 +1272,173 @@ fn retire_slots(mut b: ir.Body, settled: List[(u32, u64)], releases: List[(u64, 
     b.calls = take calls
     b.args = take args
 }
+
+type PrivateResult: plain {
+    first: u32,
+    count: u64,
+    slot: u32
+}
+
+// The hidden output is private and never reused by the caller. A
+// contiguous projection can supply an immutable argument at its own
+// address. A reordered or assembled value still needs a snapshot.
+fn result_slot(l: Lower, xs: List[ir.ValueId]) -> Option[u32] {
+    if list.is_empty(l.results) || list.is_empty(xs) {
+        return None
+    }
+    let mut lo = 0u64
+    let mut hi = list.len(l.results)
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if l.results[mid].first <= xs[0].id {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    if lo == 0 {
+        return None
+    }
+    let row = l.results[lo - 1]
+    let start = xs[0].id - row.first
+    if int.widen(start) + list.len(xs) > row.count {
+        return None
+    }
+    for i in 1u64 .. list.len(xs) {
+        if xs[i].id != xs[0].id + ir.narrow(i) {
+            return None
+        }
+    }
+    Some(row.slot - start)
+}
+
+fn argument_slot(mut l: Lower, xs: List[ir.ValueId]) -> u32 {
+    if let Some(slot) = result_slot(l, xs) {
+        return slot
+    }
+    let base = slots_for(mut l, list.len(xs))
+    store_slots(mut l, base, xs)
+    base
+}
+
+// A named call writes a fresh result allocation once. Only its tag is
+// needed to dispatch. Move single-use payload reads to their consumers,
+// keeping the adjacent place and access together on both sides of a copy.
+// Neither mut arguments nor a callee's own output have this property.
+fn sink_results(mut b: ir.Body, results: List[PrivateResult]) {
+    if list.is_empty(results) {
+        return
+    }
+    let mut tag: List[bool] = ir.empty_list()
+    ir.fill(mut tag, int.widen(b.values), false)
+    for blk in b.blocks {
+        match blk.term {
+            ir.Branch(condition: v, ..) | ir.Switch(value: v, ..) => {
+                tag[ir.value_name(v)] = true
+            }
+            _ => {}
+        }
+    }
+    let mut payload: List[bool] = ir.empty_list()
+    ir.fill(mut payload, list.len(tag), false)
+    let mut any = false
+    for row in results {
+        let start: u64 = int.widen(row.first)
+        if tag[start] {
+            any = true
+            list.fill_slice(mut payload, start + 1, row.count - 1, true)
+        }
+    }
+    if !any {
+        return
+    }
+    let mut at: List[u64] = ir.empty_list()
+    ir.fill(mut at, list.len(payload), PR_NONE)
+    let mut uses: List[u64] = ir.empty_list()
+    let mut defs: List[u64] = ir.empty_list()
+    let mut dest: List[u64] = ir.empty_list()
+    ir.fill(mut dest, list.len(payload), PR_NONE)
+    let mut count: List[u64] = ir.empty_list()
+    ir.fill(mut count, list.len(payload), 0)
+    for t in 0u64 .. list.len(b.blocks) {
+        let r = b.blocks[t].insts
+        for k in int.widen(r.start) .. ir.end(r) {
+            if let ir.Read(result: v, ..) = b.insts[k] && payload[ir.value_name(v)] {
+                at[ir.value_name(v)] = k
+            }
+            ir.clear(mut uses)
+            ir.clear(mut defs)
+            ir.operands(b, b.insts[k], mut uses, mut defs)
+            for x in uses {
+                if x < list.len(payload) && payload[x] {
+                    count[x] += 1
+                    dest[x] = k + t
+                    if let ir.Store(
+                        address: a,
+                        ..,
+                    ) = b.insts[
+                        k
+                    ] && k > int.widen(r.start)
+                        && b.insts[k - 1] == ir.Place(address: a, fail: None) {
+                        dest[x] -= 1
+                    }
+                }
+            }
+        }
+        ir.clear(mut uses)
+        ir.terminator_uses(b, t, mut uses)
+        for x in uses {
+            if x < list.len(payload) && payload[x] {
+                count[x] += 1
+                dest[x] = ir.end(r) + t
+            }
+        }
+    }
+    let mut head: List[u64] = ir.empty_list()
+    ir.fill(mut head, list.len(b.insts) + list.len(b.blocks), PR_NONE)
+    let mut gone: List[bool] = ir.empty_list()
+    ir.fill(mut gone, list.len(b.insts), false)
+    let mut x = list.len(at)
+    let mut moved = false
+    while x != 0 {
+        x -= 1
+        if at[x] == PR_NONE || count[x] != 1 {
+            continue
+        }
+        let k = at[x]
+        let position = dest[x]
+        gone[k - 1] = true
+        gone[k] = true
+        dest[x] = head[position]
+        head[position] = x
+        moved = true
+    }
+    if !moved {
+        return
+    }
+    let mut insts: List[ir.Inst] = list.with_capacity(list.len(b.insts))
+    let mut origins: List[ir.Origin] = list.with_capacity(list.len(b.insts))
+    for t in 0u64 .. list.len(b.blocks) {
+        let start = list.len(insts)
+        let r = b.blocks[t].insts
+        for k in int.widen(r.start) .. ir.end(r) + 1 {
+            let mut j = head[k + t]
+            while j != PR_NONE {
+                let read = at[j]
+                for i in read - 1 .. read + 1 {
+                    ir.push(mut insts, b.insts[i])
+                    ir.push(mut origins, b.origins[i])
+                }
+                j = dest[j]
+            }
+            if k < ir.end(r) && !gone[k] {
+                ir.push(mut insts, b.insts[k])
+                ir.push(mut origins, b.origins[k])
+            }
+        }
+        b.blocks[t]
+            .insts = ir.Range(start: ir.narrow(start), len: ir.narrow(list.len(insts) - start))
+    }
+    b.insts = take insts
+    b.origins = take origins
+}

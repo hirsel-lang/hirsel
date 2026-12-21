@@ -169,6 +169,49 @@ fn available(m: Limits, x: u64, r: u8) -> bool {
     true
 }
 
+// An adjacent whole-word store uses only r10 to form its destination.
+// The accumulator can carry the read straight through, even at full
+// register pressure, so a sequence stays a single counted copy.
+fn copy_homes(b: ir.Body, m: Limits, mut h: Homes) {
+    for blk in b.blocks {
+        let r = blk.insts
+        if r.len < 3 {
+            continue
+        }
+        for k in int.widen::[u32, u64](r.start) + 2 .. ir.end(r) {
+            let ir.Store(address: a, value: v) = b.insts[k] else {
+                continue
+            }
+            let x = ir.value_name(v)
+            if m.cost[x] != 2
+                || h.locs[ir.address_name(b, a)] != machine.Reg(machine.R10)
+                || b.insts[k - 1] != ir.Place(address: a, fail: None) {
+                continue
+            }
+            let ir.Read(result: src, ..) = b.insts[k - 2] else {
+                continue
+            }
+            if src != v {
+                continue
+            }
+            let row = b.addresses[int.widen(a.id)]
+            match row.base {
+                ir.SlotBase(_) if row.steps.len == 0 => {},
+                ir.ValueBase(_) if row.steps.len == 1 => {
+                    let ir.Field(i) = b.steps[int.widen(row.steps.start)] else {
+                        continue
+                    }
+                    if i > 268435455 {
+                        continue
+                    }
+                }
+                _ => continue,
+            }
+            h.locs[x] = machine.Reg(machine.RAX)
+        }
+    }
+}
+
 // Only the last definition with one use can go straight to the
 // accumulator. Earlier results may be destroyed by selector scratch.
 fn return_homes(b: ir.Body, m: Limits, mut h: Homes) {
@@ -295,12 +338,13 @@ pkg fn survives(b: ir.Body, live: liveness.Live, h: Homes) -> bool {
             }
         }
     }
+    let mut captured: List[u64] = ir.empty_list()
     let mut offset = frame.HOMES
+    let mut ordered = true
     for x in 0u64 .. live.names {
         if liveness.has(required, 0, x) {
-            if h.locs[x] != machine.Slot(offset) {
-                return false
-            }
+            ordered = ordered && h.locs[x] == machine.Slot(offset)
+            ir.push(mut captured, x)
             offset += 8
         } else if let machine.Slot(
             off,
@@ -308,7 +352,10 @@ pkg fn survives(b: ir.Body, live: liveness.Live, h: Homes) -> bool {
             return false
         }
     }
-    h.status == offset && offset < h.frame
+    if b.task_base != 0 && h.status < offset && offset > 120 {
+        return separate_captures(b, live, h, take captured)
+    }
+    ordered && h.status == offset && offset < h.frame
 }
 
 fn saved_moves(mut ops: List[machine.Op], saved: List[u8], size: u64, enter: bool) {
@@ -891,4 +938,227 @@ fn parallel_transfer(
     }
     transfer(mut ops, dst, src)
     None
+}
+
+type Spans {
+    lo: List[u64],
+    hi: List[u64],
+    adjacent: List[u64],
+    clobbers: List[u64]
+}
+
+fn live_spans(b: ir.Body, live: liveness.Live, direct: bool) -> Spans {
+    let names = live.names
+    let nb = list.len(b.blocks)
+    let mut blk_start: List[u64] = ir.empty_list()
+    let mut blk_end: List[u64] = ir.empty_list()
+    let mut term_pos: List[u64] = ir.empty_list()
+    ir.fill(mut blk_start, nb, 0)
+    ir.fill(mut blk_end, nb, 0)
+    ir.fill(mut term_pos, nb, 0)
+    let mut inst_use: List[u64] = ir.empty_list()
+    ir.fill(mut inst_use, list.len(b.insts), 0)
+    let mut adjacent: List[u64] = ir.empty_list()
+    ir.fill(mut adjacent, names, NO_SPILL)
+    let mut clobbers: List[u64] = ir.empty_list()
+    let mut pos = 1u64
+    for t in 0u64 .. nb {
+        blk_start[t] = pos
+        pos += 1
+        let range = b.blocks[t].insts
+        for k in int.widen(range.start) .. ir.end(range) {
+            inst_use[k] = pos
+            match b.insts[k] {
+                ir.Call(..) if machine.inline_float(b, k) != None => {}
+                ir.Call(call: id) => {
+                    let internal = match b.calls[int.widen(id.id)].callee {
+                        ir.Direct(_) => direct,
+                        _ => false,
+                    }
+                    if !internal {
+                        ir.push(mut clobbers, pos)
+                    }
+                }
+                ir.Drop(..) => ir.push(mut clobbers, pos),
+                ir.Place(address: a, ..) => {
+                    if k + 1 < ir.end(range) && adjacent_access(b.insts[k + 1], a) {
+                        adjacent[ir.address_name(b, a)] = pos + 1
+                    }
+                }
+                _ => {}
+            }
+            pos += 2
+        }
+        term_pos[t] = pos
+        blk_end[t] = pos + 1
+        pos += 2
+    }
+    let mut span_lo: List[u64] = ir.empty_list()
+    let mut span_hi: List[u64] = ir.empty_list()
+    for t in 0u64 .. nb {
+        ir.push(mut span_lo, blk_start[t])
+        ir.push(mut span_hi, blk_start[t])
+    }
+    let mut succ: List[u64] = ir.empty_list()
+    for t in 0u64 .. nb {
+        ir.clear(mut succ)
+        ir.successors(b, t, mut succ)
+        let end_t = blk_end[t]
+        for s in succ {
+            if end_t < span_lo[s] {
+                span_lo[s] = end_t
+            }
+            if end_t > span_hi[s] {
+                span_hi[s] = end_t
+            }
+        }
+        let range = b.blocks[t].insts
+        for k in int.widen(range.start) .. ir.end(range) {
+            if let Some(fblk) = ir.fail_of(b, b.insts[k]) {
+                let fid: u64 = int.widen(fblk.id)
+                let u = inst_use[k]
+                let d = u + 1
+                if u < span_lo[fid] {
+                    span_lo[fid] = u
+                }
+                if d > span_hi[fid] {
+                    span_hi[fid] = d
+                }
+            }
+        }
+    }
+    let mut lo: List[u64] = ir.empty_list()
+    let mut hi: List[u64] = ir.empty_list()
+    ir.fill(mut lo, names, NO_SPILL)
+    ir.fill(mut hi, names, 0)
+    let mut uses: List[u64] = ir.empty_list()
+    let mut defs: List[u64] = ir.empty_list()
+    let mut param_mark: List[u64] = ir.empty_list()
+    ir.fill(mut param_mark, names, 0)
+    for t in 0u64 .. nb {
+        let blk = b.blocks[t]
+        let start_t = blk_start[t]
+        let stamp = t + 1
+        for p in 0u64 .. int.widen(blk.params.len) {
+            let x = ir.value_name(ir.param(b, t, p))
+            param_mark[x] = stamp
+            extend_span(mut lo, mut hi, x, start_t)
+        }
+        let base = t * live.words
+        let slo = span_lo[t]
+        let shi = span_hi[t]
+        for w in 0u64 .. live.words {
+            let mut bits = live.entry[base + w]
+            while bits != 0 {
+                let bit: u64 = int.widen(int.trailing_zeros(bits))
+                let x = w * 64 + bit
+                if x < names && param_mark[x] != stamp {
+                    extend_span(mut lo, mut hi, x, slo)
+                    extend_span(mut lo, mut hi, x, shi)
+                }
+                bits = bits & (bits - 1)
+            }
+        }
+        for k in int.widen(blk.insts.start) .. ir.end(blk.insts) {
+            let u = inst_use[k]
+            let d = u + 1
+            ir.clear(mut uses)
+            ir.clear(mut defs)
+            ir.operands(b, b.insts[k], mut uses, mut defs)
+            for x in uses {
+                extend_span(mut lo, mut hi, x, u)
+            }
+            for x in defs {
+                extend_span(mut lo, mut hi, x, d)
+            }
+        }
+        let tp = term_pos[t]
+        ir.clear(mut uses)
+        ir.terminator_uses(b, t, mut uses)
+        for x in uses {
+            extend_span(mut lo, mut hi, x, tp)
+        }
+    }
+    Spans(lo: take lo, hi: take hi, adjacent: take adjacent, clobbers: take clobbers)
+}
+
+// Keep the logical capture frame intact for inspection. In a closed native
+// task image, a physical word can serve disjoint intervals. Count definitions
+// and edge transfers too: absence from the same suspension alone is insufficient.
+fn allocation_spans(
+    b: ir.Body,
+    live: liveness.Live,
+    limits: Limits,
+    internal: bool,
+    mut f: frame.Frame,
+) -> Spans {
+    let compact = internal && b.task_base != 0 && f.size > 120
+    if live.names <= COLOR_LIMIT && !compact {
+        return Spans(
+            lo: ir.empty_list(),
+            hi: ir.empty_list(),
+            adjacent: ir.empty_list(),
+            clobbers: ir.empty_list(),
+        )
+    }
+    let spans = live_spans(b, live, !list.is_empty(limits.across))
+    if !compact {
+        return take spans
+    }
+    let mut items: List[u64] = ir.empty_list()
+    for x in 0u64 .. live.names {
+        if f.homes[x] != frame.NO_HOME {
+            ir.push(mut items, x)
+        }
+    }
+    sort_intervals(mut items, spans.lo, spans.hi)
+    let mut active: List[LiveSlot] = ir.empty_list()
+    let mut free: List[u64] = ir.empty_list()
+    let mut next = frame.HOMES
+    let mut offsets: List[u64] = list.with_capacity(list.len(items))
+    for x in items {
+        while !list.is_empty(active) && active[0].end < spans.lo[x] {
+            let prior = pop_active(mut active)
+            push_free(mut free, prior.slot)
+        }
+        let offset = if list.is_empty(free) {
+            next += 8
+            next - 8
+        } else {
+            pop_free(mut free)
+        }
+        ir.push(mut offsets, offset)
+        push_active(mut active, LiveSlot(end: spans.hi[x], slot: offset))
+    }
+    if next < f.size {
+        for i in 0u64 .. list.len(items) {
+            f.homes[items[i]] = offsets[i]
+        }
+        f.size = next
+    }
+    take spans
+}
+
+fn separate_captures(b: ir.Body, live: liveness.Live, h: Homes, take items: List[u64]) -> bool {
+    if h.status < frame.HOMES || h.status % 8 != 0 || h.status >= h.frame {
+        return false
+    }
+    let spans = live_spans(b, live, false)
+    sort_intervals(mut items, spans.lo, spans.hi)
+    let mut until: List[u64] = ir.empty_list()
+    ir.fill(mut until, (h.status - frame.HOMES) / 8, 0)
+    for x in items {
+        let machine.Slot(off) = h.locs[x] else {
+            return false
+        }
+        if off < frame.HOMES || off >= h.status || off % 8 != 0 {
+            return false
+        }
+        let i = (off - frame.HOMES) / 8
+        if until[i] >= spans.lo[x] || spans.lo[x] > spans.hi[x] {
+            return false
+        }
+        until[i] = spans.hi[x]
+    }
+    !list.contains(until, 0)
 }
