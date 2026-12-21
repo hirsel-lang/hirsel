@@ -1,0 +1,858 @@
+// The dev session's bounded call ring (`.hirsel-dev/calls.ring`) and the exact-replay
+// resolution `hirsel dev calls` and `hirsel dev replay` read from it.
+//
+// Only the dev supervisor records calls; nothing on the production serving path builds a
+// Ring. The module uses core only (no std, no Map, no runtime) so the confined
+// `libexec/hirsel/dev-control` helper compiles it unchanged as its reader. The writer
+// lives in `runner-dev-calls-save.hirsel`.
+
+fn magic() -> Bytes {
+    b"HDCRING1"
+}
+
+const VERSION: u64 = 1
+
+const HEADER_BYTES: u64 = 88
+
+/// The most calls a ring may retain.
+pub const MAX_CAPACITY: u64 = 4096
+
+/// The most encoded call and receipt bytes a ring may retain.
+pub const MAX_RING_BYTES: u64 = 16777216
+
+/// The largest ring file a reader accepts.
+pub const MAX_FILE_BYTES: u64 = 16777304
+
+/// The longest entry or caller name a call keeps.
+pub const NAME_LIMIT: u64 = 256
+
+/// The most argument or returned-value bytes a call keeps for replay.
+pub const VALUE_LIMIT: u64 = 65536
+
+// seq, lineage, head, kind, flags, then four length words.
+const CALL_FIXED: u64 = 58
+
+// call, session, lineage, then four length words.
+const RECEIPT_FIXED: u64 = 56
+
+const FLAG_RETURNED: u8 = 1
+
+const FLAG_ARGS: u8 = 2
+
+const FLAG_STATE: u8 = 4
+
+pub type CallKind = Query | Transact | Compute | Granted
+
+/// One wire call the session served. `args_kept` is false when its arguments exceeded
+/// VALUE_LIMIT; `state_kept` turns false once the dev history no longer holds the Store
+/// state at `head`.
+pub type Call {
+    seq: u64,
+    lineage: u64,
+    head: u64,
+    kind: CallKind,
+    returned: bool,
+    args_kept: bool,
+    state_kept: bool,
+    entry: String,
+    caller: String,
+    args: Bytes,
+    result: Bytes,
+}
+
+/// The Runner's receipt claiming call `call`.
+pub type Receipt {
+    call: u64,
+    session: u64,
+    lineage: u64,
+    entry: String,
+    caller: String,
+    args: Bytes,
+    result: Bytes,
+}
+
+/// `lineage` advances whenever the session restores or resets its Store, so calls
+/// recorded under an earlier lineage read state that no longer exists.
+/// `history_bytes` is the session's `host.dev.desk.timeline_bytes`; 0 disables history.
+pub type Ring {
+    session: u64,
+    lineage: u64,
+    history_bytes: u64,
+    capacity: u64,
+    byte_limit: u64,
+    next_seq: u64,
+    head: u64,
+    calls: List[Call],
+    receipts: List[Receipt],
+}
+
+pub type Refusal {
+    code: String,
+    message: String,
+}
+
+pub type Selector = Last | Seq(u64)
+
+pub type Mode = Exact | Latest
+
+/// What a replay evaluates: call `seq` with its captured arguments, reading
+/// `effective_head`. `requested_head` is the head the call's receipt names.
+pub type Plan {
+    seq: u64,
+    kind: CallKind,
+    entry: String,
+    caller: String,
+    args: Bytes,
+    mode: Mode,
+    requested_head: u64,
+    effective_head: u64,
+}
+
+fn refusal(code: String, message: String) -> Refusal {
+    Refusal(code: clone(code), message: clone(message))
+}
+
+/// Starts an empty ring for dev session `session`.
+pub fn open(
+    session: u64,
+    history_bytes: u64,
+    capacity: u64,
+    byte_limit: u64,
+) -> Result[Ring, Refusal] {
+    if session == 0 {
+        return Error(refusal("invalid_ring", "a call ring needs a dev session"))
+    }
+    if capacity == 0 || capacity > MAX_CAPACITY {
+        return Error(refusal("invalid_ring", "call ring capacity must be 1 to \(MAX_CAPACITY)"))
+    }
+    if byte_limit == 0 || byte_limit > MAX_RING_BYTES {
+        return Error(refusal("invalid_ring", "call ring bytes must be 1 to \(MAX_RING_BYTES)"))
+    }
+    Ok(Ring(
+        session,
+        lineage: 1,
+        history_bytes,
+        capacity,
+        byte_limit,
+        next_seq: 1,
+        head: 0,
+        calls: list.new(),
+        receipts: list.new(),
+    ))
+}
+
+fn call_cost(c: Call) -> u64 {
+    CALL_FIXED
+        + string.byte_len(c.entry)
+        + string.byte_len(c.caller)
+        + list.len(c.args)
+        + list.len(c.result)
+}
+
+fn receipt_cost(r: Receipt) -> u64 {
+    RECEIPT_FIXED
+        + string.byte_len(r.entry)
+        + string.byte_len(r.caller)
+        + list.len(r.args)
+        + list.len(r.result)
+}
+
+/// The encoded bytes the ring's calls and receipts occupy.
+pub fn retained_bytes(ring: Ring) -> u64 {
+    let mut total: u64 = 0
+    for c in ring.calls {
+        total += call_cost(c)
+    }
+    for r in ring.receipts {
+        total += receipt_cost(r)
+    }
+    total
+}
+
+fn clip_name(name: String) -> String {
+    if string.byte_len(name) <= NAME_LIMIT {
+        return clone(name)
+    }
+    let raw = string.as_bytes(name)
+    let mut end = NAME_LIMIT
+    while end > 0 && (raw[end] & 192u8) == 128u8 {
+        end -= 1
+    }
+    match string.from_utf8(clone(list.slice(raw, 0, end))) {
+        Ok(take s) => s,
+        Error(_) => "",
+    }
+}
+
+fn first_seq(ring: Ring) -> u64 {
+    if list.is_empty(ring.calls) {
+        ring.next_seq
+    } else {
+        ring.calls[0].seq
+    }
+}
+
+// Reverses `xs` by moving its items.
+fn reversed[T](take xs: List[T]) -> List[T] {
+    let mut from = take xs
+    let mut out: List[T] = list.with_capacity(list.len(from))
+    loop {
+        let Some(take x) = list.pop(mut from) else {
+            break
+        }
+        list.push(mut out, take x)
+    }
+    out
+}
+
+// Drops the oldest calls (and receipts claiming them) until the ring fits both bounds.
+// The newest call always stays.
+fn evict(mut ring: Ring) {
+    let n = list.len(ring.calls)
+    let mut drop: u64 = 0
+    let mut size = retained_bytes(ring)
+    while n - drop > 1 && (n - drop > ring.capacity || size > ring.byte_limit) {
+        size -= call_cost(ring.calls[drop])
+        drop += 1
+    }
+    if drop == 0 {
+        return
+    }
+    let floor = ring.calls[drop].seq
+    let mut newest_first = reversed(replace(mut ring.calls, list.new()))
+    list.truncate(mut newest_first, n - drop)
+    ring.calls = reversed(take newest_first)
+    let mut prior = reversed(replace(mut ring.receipts, list.new()))
+    let mut kept: List[Receipt] = list.with_capacity(list.len(prior))
+    loop {
+        let Some(take r) = list.pop(mut prior) else {
+            break
+        }
+        if r.call >= floor {
+            list.push(mut kept, take r)
+        }
+    }
+    ring.receipts = take kept
+}
+
+/// Records one served call and returns its sequence number. Arguments and returned values
+/// longer than VALUE_LIMIT are not kept, so such a call is listed but never replayed.
+pub fn record(
+    mut ring: Ring,
+    kind: CallKind,
+    entry: String,
+    caller: String,
+    head: u64,
+    returned: bool,
+    args: Bytes,
+    result: Bytes,
+) -> u64 {
+    let seq = ring.next_seq
+    ring.next_seq += 1
+    if head > ring.head {
+        ring.head = head
+    }
+    let args_kept = list.len(args) <= VALUE_LIMIT
+    let result_kept = list.len(result) <= VALUE_LIMIT
+    list.push(
+        mut ring.calls,
+        Call(
+            seq,
+            lineage: ring.lineage,
+            head,
+            kind,
+            returned: returned && result_kept,
+            args_kept,
+            state_kept: ring.history_bytes != 0,
+            entry: clip_name(entry),
+            caller: clip_name(caller),
+            args: if args_kept {
+                clone(args)
+            } else {
+                list.new()
+            },
+            result: if result_kept {
+                clone(result)
+            } else {
+                list.new()
+            },
+        ),
+    )
+    evict(mut ring)
+    seq
+}
+
+/// Records the Runner's receipt for a call. A receipt for a call no longer retained is
+/// dropped.
+pub fn record_receipt(mut ring: Ring, receipt: Receipt) {
+    if receipt.call < first_seq(ring) || receipt.call >= ring.next_seq {
+        return
+    }
+    let args_ok = list.len(receipt.args) <= VALUE_LIMIT
+    let result_ok = list.len(receipt.result) <= VALUE_LIMIT
+    if !args_ok || !result_ok {
+        return
+    }
+    list.push(
+        mut ring.receipts,
+        Receipt(
+            call: receipt.call,
+            session: receipt.session,
+            lineage: receipt.lineage,
+            entry: clip_name(receipt.entry),
+            caller: clip_name(receipt.caller),
+            args: clone(receipt.args),
+            result: clone(receipt.result),
+        ),
+    )
+    evict(mut ring)
+}
+
+/// Notes that the session restored or reset its Store. Calls recorded before stay listed
+/// but can no longer be replayed.
+pub fn note_store_replaced(mut ring: Ring) {
+    ring.lineage += 1
+}
+
+/// Notes that the dev history no longer holds Store state older than `floor_head`.
+pub fn note_history_floor(mut ring: Ring, floor_head: u64) {
+    for i in 0u64 .. list.len(ring.calls) {
+        if ring.calls[i].head < floor_head {
+            ring.calls[i].state_kept = false
+        }
+    }
+}
+
+/// Notes the Store head the session currently serves.
+pub fn note_head(mut ring: Ring, head: u64) {
+    if head > ring.head {
+        ring.head = head
+    }
+}
+
+// --- Codec ---
+
+fn put_text(mut out: Bytes, value: String) {
+    list.put_word_le(mut out, string.byte_len(value))
+    list.append(mut out, string.as_bytes(value))
+}
+
+fn put_raw(mut out: Bytes, value: Bytes) {
+    list.put_word_le(mut out, list.len(value))
+    list.append(mut out, value)
+}
+
+fn kind_tag(kind: CallKind) -> u8 {
+    match kind {
+        Query => 0u8,
+        Transact => 1u8,
+        Compute => 2u8,
+        Granted => 3u8,
+    }
+}
+
+/// The lowercase name `dev calls` prints for a call kind.
+pub fn kind_name(kind: CallKind) -> String {
+    match kind {
+        Query => "query",
+        Transact => "transact",
+        Compute => "compute",
+        Granted => "granted",
+    }
+}
+
+pub fn mode_name(mode: Mode) -> String {
+    match mode {
+        Exact => "exact",
+        Latest => "latest",
+    }
+}
+
+pub fn encode(ring: Ring) -> Bytes {
+    let mut out: Bytes = list.with_capacity(HEADER_BYTES + retained_bytes(ring))
+    list.append(mut out, magic())
+    list.put_word_le(mut out, VERSION)
+    list.put_word_le(mut out, ring.session)
+    list.put_word_le(mut out, ring.lineage)
+    list.put_word_le(mut out, ring.history_bytes)
+    list.put_word_le(mut out, ring.capacity)
+    list.put_word_le(mut out, ring.byte_limit)
+    list.put_word_le(mut out, ring.next_seq)
+    list.put_word_le(mut out, ring.head)
+    list.put_word_le(mut out, list.len(ring.calls))
+    list.put_word_le(mut out, list.len(ring.receipts))
+    for c in ring.calls {
+        list.put_word_le(mut out, c.seq)
+        list.put_word_le(mut out, c.lineage)
+        list.put_word_le(mut out, c.head)
+        list.push(mut out, kind_tag(c.kind))
+        let mut flags: u8 = 0
+        if c.returned {
+            flags = flags | FLAG_RETURNED
+        }
+        if c.args_kept {
+            flags = flags | FLAG_ARGS
+        }
+        if c.state_kept {
+            flags = flags | FLAG_STATE
+        }
+        list.push(mut out, flags)
+        put_text(mut out, c.entry)
+        put_text(mut out, c.caller)
+        put_raw(mut out, c.args)
+        put_raw(mut out, c.result)
+    }
+    for r in ring.receipts {
+        list.put_word_le(mut out, r.call)
+        list.put_word_le(mut out, r.session)
+        list.put_word_le(mut out, r.lineage)
+        put_text(mut out, r.entry)
+        put_text(mut out, r.caller)
+        put_raw(mut out, r.args)
+        put_raw(mut out, r.result)
+    }
+    out
+}
+
+type Cursor {
+    data: Bytes,
+    at: u64,
+}
+
+fn word(mut c: Cursor) -> Option[u64] {
+    if list.len(c.data) - c.at < 8 {
+        return None
+    }
+    let v: u64 = list.word_le(c.data, c.at)
+    c.at += 8
+    Some(v)
+}
+
+fn byte(mut c: Cursor) -> Option[u8] {
+    if c.at >= list.len(c.data) {
+        return None
+    }
+    let v = c.data[c.at]
+    c.at += 1
+    Some(v)
+}
+
+fn raw(mut c: Cursor, limit: u64) -> Option[Bytes] {
+    let n = word(mut c)?
+    if n > limit || n > list.len(c.data) - c.at {
+        return None
+    }
+    let start = c.at
+    c.at += n
+    Some(clone(list.slice(c.data, start, c.at)))
+}
+
+fn text(mut c: Cursor) -> Option[String] {
+    let got = raw(mut c, NAME_LIMIT)?
+    match string.from_utf8(take got) {
+        Ok(take s) => Some(take s),
+        Error(_) => None,
+    }
+}
+
+fn corrupt() -> Refusal {
+    refusal("invalid_ring", "the call ring is corrupt")
+}
+
+/// Decodes a ring file, refusing any file the writer could not have produced.
+pub fn decode(take data: Bytes) -> Result[Ring, Refusal] {
+    if list.len(data) > MAX_FILE_BYTES {
+        return Error(refusal("invalid_ring", "the call ring exceeds \(MAX_FILE_BYTES) bytes"))
+    }
+    if list.len(data) < HEADER_BYTES || clone(list.slice(data, 0, 8)) != magic() {
+        return Error(refusal("invalid_ring", "not a call ring"))
+    }
+    let mut c = Cursor(data: take data, at: 8)
+    let Some(version) = word(mut c) else {
+        return Error(corrupt())
+    }
+    if version != VERSION {
+        return Error(refusal("invalid_ring", "unsupported call ring version \(version)"))
+    }
+    let Some(session) = word(mut c) else {
+        return Error(corrupt())
+    }
+    let Some(lineage) = word(mut c) else {
+        return Error(corrupt())
+    }
+    let Some(history_bytes) = word(mut c) else {
+        return Error(corrupt())
+    }
+    let Some(capacity) = word(mut c) else {
+        return Error(corrupt())
+    }
+    let Some(byte_limit) = word(mut c) else {
+        return Error(corrupt())
+    }
+    let Some(next_seq) = word(mut c) else {
+        return Error(corrupt())
+    }
+    let Some(head) = word(mut c) else {
+        return Error(corrupt())
+    }
+    let Some(call_count) = word(mut c) else {
+        return Error(corrupt())
+    }
+    let Some(receipt_count) = word(mut c) else {
+        return Error(corrupt())
+    }
+    if session == 0
+        || lineage == 0
+        || next_seq == 0
+        || capacity == 0
+        || capacity > MAX_CAPACITY
+        || byte_limit == 0
+        || byte_limit > MAX_RING_BYTES
+        || call_count > capacity
+        || receipt_count > byte_limit / RECEIPT_FIXED {
+        return Error(corrupt())
+    }
+    let mut calls: List[Call] = list.with_capacity(call_count)
+    let mut prev: u64 = 0
+    for _ in 0u64 .. call_count {
+        let Some(seq) = word(mut c) else {
+            return Error(corrupt())
+        }
+        let Some(call_lineage) = word(mut c) else {
+            return Error(corrupt())
+        }
+        let Some(call_head) = word(mut c) else {
+            return Error(corrupt())
+        }
+        let Some(tag) = byte(mut c) else {
+            return Error(corrupt())
+        }
+        let Some(flags) = byte(mut c) else {
+            return Error(corrupt())
+        }
+        let kind = if tag == 0u8 {
+            Query
+        } else if tag == 1u8 {
+            Transact
+        } else if tag == 2u8 {
+            Compute
+        } else if tag == 3u8 {
+            Granted
+        } else {
+            return Error(corrupt())
+        }
+        if (flags & 248u8) != 0u8
+            || seq <= prev
+            || seq >= next_seq
+            || call_lineage == 0
+            || call_lineage > lineage
+            || call_head > head {
+            return Error(corrupt())
+        }
+        prev = seq
+        let Some(entry) = text(mut c) else {
+            return Error(corrupt())
+        }
+        let Some(caller) = text(mut c) else {
+            return Error(corrupt())
+        }
+        let Some(args) = raw(mut c, VALUE_LIMIT) else {
+            return Error(corrupt())
+        }
+        let Some(result) = raw(mut c, VALUE_LIMIT) else {
+            return Error(corrupt())
+        }
+        let args_kept = (flags & FLAG_ARGS) != 0u8
+        if !args_kept && !list.is_empty(args) {
+            return Error(corrupt())
+        }
+        list.push(
+            mut calls,
+            Call(
+                seq,
+                lineage: call_lineage,
+                head: call_head,
+                kind,
+                returned: (flags & FLAG_RETURNED) != 0u8,
+                args_kept,
+                state_kept: (flags & FLAG_STATE) != 0u8,
+                entry: take entry,
+                caller: take caller,
+                args: take args,
+                result: take result,
+            ),
+        )
+    }
+    let floor = if list.is_empty(calls) {
+        next_seq
+    } else {
+        calls[0].seq
+    }
+    let mut receipts: List[Receipt] = list.with_capacity(receipt_count)
+    for _ in 0u64 .. receipt_count {
+        let Some(call) = word(mut c) else {
+            return Error(corrupt())
+        }
+        let Some(r_session) = word(mut c) else {
+            return Error(corrupt())
+        }
+        let Some(r_lineage) = word(mut c) else {
+            return Error(corrupt())
+        }
+        if call < floor || call >= next_seq {
+            return Error(corrupt())
+        }
+        let Some(entry) = text(mut c) else {
+            return Error(corrupt())
+        }
+        let Some(caller) = text(mut c) else {
+            return Error(corrupt())
+        }
+        let Some(args) = raw(mut c, VALUE_LIMIT) else {
+            return Error(corrupt())
+        }
+        let Some(result) = raw(mut c, VALUE_LIMIT) else {
+            return Error(corrupt())
+        }
+        list.push(
+            mut receipts,
+            Receipt(
+                call,
+                session: r_session,
+                lineage: r_lineage,
+                entry: take entry,
+                caller: take caller,
+                args: take args,
+                result: take result,
+            ),
+        )
+    }
+    if c.at != list.len(c.data) {
+        return Error(corrupt())
+    }
+    let ring = Ring(
+        session,
+        lineage,
+        history_bytes,
+        capacity,
+        byte_limit,
+        next_seq,
+        head,
+        calls: take calls,
+        receipts: take receipts,
+    )
+    if retained_bytes(ring) > byte_limit {
+        return Error(corrupt())
+    }
+    Ok(take ring)
+}
+
+// --- Replay resolution ---
+
+/// Parses `last` or a positive decimal sequence number.
+pub fn parse_selector(value: String) -> Option[Selector] {
+    if value == "last" {
+        return Some(Last)
+    }
+    let b = string.as_bytes(value)
+    let n = list.len(b)
+    if n == 0 || n > 20 {
+        return None
+    }
+    let mut v: u64 = 0
+    for i in 0u64 .. n {
+        if b[i] < b'0' || b[i] > b'9' {
+            return None
+        }
+        let digit: u64 = int.widen(b[i] - b'0')
+        if v > (18446744073709551615u64 - digit) / 10u64 {
+            return None
+        }
+        v = v * 10u64 + digit
+    }
+    if v == 0 {
+        return None
+    }
+    Some(Seq(v))
+}
+
+fn receipt_matches(ring: Ring, c: Call, r: Receipt) -> bool {
+    r.session == ring.session
+        && r.lineage == c.lineage
+        && r.entry == c.entry
+        && r.caller == c.caller
+        && r.args == c.args
+        && r.result == c.result
+}
+
+/// Resolves a replay request against the ring. Every refusal holds with or without
+/// `latest`: `latest` only moves the head the replay reads, never picks another call.
+pub fn resolve(ring: Ring, selector: Selector, latest: bool) -> Result[Plan, Refusal] {
+    if ring.history_bytes == 0 {
+        return Error(refusal(
+            "history_disabled",
+            "dev history is disabled (host.dev.desk.timeline_bytes is 0)",
+        ))
+    }
+    let seq = match selector {
+        Last => {
+            let n = list.len(ring.calls)
+            if n == 0 {
+                return Error(refusal("unknown_call", "the session has served no calls"))
+            }
+            ring.calls[n - 1].seq
+        },
+        Seq(n) => n,
+    }
+    if seq >= ring.next_seq {
+        return Error(refusal("unknown_call", "the session has not served call \(seq)"))
+    }
+    let mut found: Option[u64] = None
+    for i in 0u64 .. list.len(ring.calls) {
+        if ring.calls[i].seq == seq {
+            found = Some(i)
+        }
+    }
+    let Some(at) = found else {
+        return Error(refusal(
+            "evicted_call", "call \(seq) was evicted from the call ring; the oldest retained call is \(first_seq(ring))",
+        ))
+    }
+    let c = ring.calls[at]
+    if let Granted = c.kind {
+        return Error(refusal(
+            "granted_entry", "call \(seq) is a Granted entry; replay it from its tape",
+        ))
+    }
+    if !c.returned {
+        return Error(refusal("not_returned", "call \(seq) did not return a value"))
+    }
+    if c.lineage != ring.lineage {
+        return Error(refusal("store_replaced", "the Store was restored or reset after call \(seq)"))
+    }
+    let mut claims: u64 = 0
+    let mut matching: u64 = 0
+    for r in ring.receipts {
+        if r.call == seq {
+            claims += 1
+            if receipt_matches(ring, c, r) {
+                matching += 1
+            }
+        }
+    }
+    if claims == 0 {
+        return Error(refusal("no_receipt", "no Runner receipt claims call \(seq)"))
+    }
+    if claims > 1 {
+        return Error(refusal("ambiguous_receipt", "\(claims) Runner receipts claim call \(seq)"))
+    }
+    if matching == 0 {
+        return Error(refusal(
+            "stale_receipt", "the receipt for call \(seq) does not match its session, lineage, entry, arguments, caller or returned value",
+        ))
+    }
+    if !c.args_kept {
+        return Error(refusal(
+            "not_captured", "call \(seq)'s arguments exceeded \(VALUE_LIMIT) bytes and were not captured",
+        ))
+    }
+    if !latest && !c.state_kept {
+        return Error(refusal(
+            "state_evicted", "the Store state for call \(seq) was evicted from dev history or never captured",
+        ))
+    }
+    Ok(Plan(
+        seq,
+        kind: c.kind,
+        entry: clone(c.entry),
+        caller: clone(c.caller),
+        args: clone(c.args),
+        mode: if latest {
+            Latest
+        } else {
+            Exact
+        },
+        requested_head: c.head,
+        effective_head: if latest {
+            ring.head
+        } else {
+            c.head
+        },
+    ))
+}
+
+// --- Reader ---
+
+const MODE_GROUP_OTHER: u32 = 63
+
+/// The ring file's name inside the session's `.hirsel-dev` directory.
+pub fn file_name() -> String {
+    "calls.ring"
+}
+
+fn read_open(
+    mut f: HostFile,
+    inspect: scoped fn(mut HostFile) -> Result[(bool, u32), IoError] waits,
+) -> Result[Bytes, Refusal] waits {
+    let meta = match inspect(mut f) {
+        Ok(m) => m,
+        Error(_) => return Error(refusal("unavailable", "calls.ring cannot be inspected")),
+    }
+    if !meta.0 || (meta.1 & MODE_GROUP_OTHER) != 0u32 {
+        return Error(refusal(
+            "denied",
+            "calls.ring must be owned by the caller with no group or other access",
+        ))
+    }
+    let mut data: Bytes = list.with_capacity(65536)
+    loop {
+        let len = list.len(data)
+        if len > MAX_FILE_BYTES {
+            return Error(refusal("invalid_ring", "the call ring exceeds \(MAX_FILE_BYTES) bytes"))
+        }
+        if len == list.capacity(data) {
+            let room = MAX_FILE_BYTES + 1 - len
+            list.reserve(
+                mut data,
+                if len < room {
+                    len
+                } else {
+                    room
+                },
+            )
+        }
+        match host.read(mut f, mut data) {
+            Ok(0) => return Ok(take data),
+            Ok(_) => {},
+            Error(_) => return Error(refusal("unavailable", "calls.ring cannot be read")),
+        }
+    }
+}
+
+/// Reads and decodes `calls.ring` from the session's `.hirsel-dev` directory. Refuses a
+/// file that the caller does not own or that grants any group or other access, as
+/// `inspect` reports it: `(owned by the caller, permission bits)` of the open file, which
+/// the dev-control helper takes from `host.live_metadata`.
+pub fn read(
+    state_dir: Dir,
+    inspect: scoped fn(mut HostFile) -> Result[(bool, u32), IoError] waits,
+) -> Result[Ring, Refusal] waits {
+    let mut f = match host.open(state_dir, file_name(), Read) {
+        Ok(take f) => take f,
+        Error(
+            NotFound,
+        ) => return Error(refusal(
+            "no_calls",
+            "no call ring: the dev session has recorded no calls",
+        )),
+        Error(Denied) => return Error(refusal("denied", "calls.ring: permission denied")),
+        Error(_) => return Error(refusal("unavailable", "calls.ring cannot be opened")),
+    }
+    let data = read_open(mut f, inspect)
+    let closed = host.close(take f)
+    let raw = data?
+    if let Error(_) = closed {
+        return Error(refusal("unavailable", "calls.ring cannot be closed"))
+    }
+    decode(take raw)
+}

@@ -1,0 +1,356 @@
+// Laws for the dev call ring: its owner-only file, its bounds, and the replay refusals
+// that must hold whether or not `--latest` is given. Fixtures live in fresh mkdtemp
+// directories below the package and are removed by each test.
+
+const SESSION: u64 = 7
+
+fn scratch(d: Dir) -> Result[(Dir, String), String] waits {
+    let mut name = string.with_capacity(16 + host.TEMP_NAME_SPARE_BYTES)
+    string.push(mut name, "ring-law-")
+    let made = host.mkdtemp(d, mut name) ?=> |_| "cannot create a scratch directory"
+    Ok((made, name))
+}
+
+fn cleanup(d: Dir, name: String) -> Result[(), String] waits {
+    host.remove_tree(d, name) ?=> |_| "cannot remove the scratch directory"
+    Ok(())
+}
+
+fn ring_of(capacity: u64, byte_limit: u64) -> Ring {
+    let Ok(take ring) = open(SESSION, 1048576, capacity, byte_limit) else {
+        fail("open")
+    }
+    ring
+}
+
+fn receipt_for(ring: Ring, seq: u64) -> Receipt {
+    for c in ring.calls {
+        if c.seq == seq {
+            return Receipt(
+                call: seq,
+                session: ring.session,
+                lineage: c.lineage,
+                entry: clone(c.entry),
+                caller: clone(c.caller),
+                args: clone(c.args),
+                result: clone(c.result),
+            )
+        }
+    }
+    fail("no such call")
+}
+
+// Call 1: query `list` at head 3; call 2: transact `add` at head 4; both returned and
+// receipted. The ring's head is then 4.
+fn two_calls() -> Ring {
+    let mut ring = ring_of(16, 65536)
+    let one = record(mut ring, Query, "list", "local", 3, true, b"[]", b"[1]")
+    let two = record(mut ring, Transact, "add", "local", 4, true, b"[2]", b"ok")
+    assert(one == 1 && two == 2)
+    let r1 = receipt_for(ring, 1)
+    let r2 = receipt_for(ring, 2)
+    record_receipt(mut ring, r1)
+    record_receipt(mut ring, r2)
+    ring
+}
+
+fn outcome(ring: Ring, sel: Selector, latest: bool) -> String {
+    match resolve(ring, sel, latest) {
+        Ok(_) => "accepted",
+        Error(r) => clone(r.code),
+    }
+}
+
+fn read_as(dir: Dir, owned: bool, mode: u32) -> Result[Ring, Refusal] waits {
+    read(
+        dir,
+        scoped fn(mut _f: HostFile) -> Result[(bool, u32), IoError] waits {
+            Ok((owned, mode))
+        },
+    )
+}
+
+fn code_of(got: Result[Ring, Refusal]) -> String {
+    match got {
+        Ok(_) => "accepted",
+        Error(r) => clone(r.code),
+    }
+}
+
+@test
+fn saved_ring_reads_back_whole_and_only_owner_only(d: Dir) -> Result[(), String] waits {
+    let (dir, name) = scratch(d)?
+    assert(code_of(read_as(dir, true, 384u32)) == "no_calls")
+    let ring = two_calls()
+    save(dir, ring) ?=> |_| "save failed"
+    let back = read_as(dir, true, 384u32) ?=> |r| "read refused: \(r.code)"
+    assert(encode(back) == encode(ring))
+    assert(list.len(back.calls) == 2 && back.calls[1].entry == "add" && back.calls[1].head == 4)
+    // Any group or other bit, or another owner, refuses the ring outright.
+    for mode in [416u32, 388u32, 385u32, 420u32] {
+        assert(code_of(read_as(dir, true, mode)) == "denied")
+    }
+    assert(code_of(read_as(dir, false, 384u32)) == "denied")
+    // A replacement supersedes the previous ring whole.
+    let mut more = clone(back)
+    assert(record(mut more, Compute, "sum", "local", 5, true, b"", b"9") == 3)
+    save(dir, more) ?=> |_| "second save failed"
+    let again = read_as(dir, true, 384u32) ?=> |r| "reread refused: \(r.code)"
+    assert(again.next_seq == 4 && list.len(again.calls) == 3 && again.head == 5)
+    cleanup(d, name)
+}
+
+@test
+fn ring_keeps_the_newest_calls_within_its_count_and_byte_bounds() {
+    // Count bound: capacity 3 after five calls retains 3, 4 and 5.
+    let mut ring = ring_of(3, 65536)
+    for i in 1u64 .. 6u64 {
+        assert(record(mut ring, Query, "q", "local", i, true, b"", b"") == i)
+        let r = receipt_for(ring, i)
+        record_receipt(mut ring, r)
+    }
+    assert(list.len(ring.calls) == 3 && ring.calls[0].seq == 3 && ring.calls[2].seq == 5)
+    // Receipts for evicted calls go with them.
+    for r in ring.receipts {
+        assert(r.call >= 3)
+    }
+    assert(list.len(ring.receipts) == 3)
+    assert(outcome(ring, Seq(2), false) == "evicted_call")
+    assert(outcome(ring, Seq(2), true) == "evicted_call")
+    assert(outcome(ring, Seq(6), true) == "unknown_call")
+    assert(outcome(ring, Seq(3), false) == "accepted")
+    // Byte bound: each call below costs 58 fixed + 1 + 5 + 100 + 0 = 164 bytes, so a
+    // 400-byte ring holds two of them and never exceeds 400.
+    let mut sized = ring_of(100, 400)
+    let args = filled(100, 7u8)
+    for i in 1u64 .. 5u64 {
+        let _ = record(mut sized, Transact, "t", "local", i, true, args, b"")
+        assert(retained_bytes(sized) <= 400)
+    }
+    assert(list.len(sized.calls) == 2 && sized.calls[0].seq == 3)
+    // The newest call stays even when it alone exceeds the byte bound.
+    let mut tight = ring_of(4, 100)
+    let _ = record(mut tight, Query, "q", "local", 1, true, b"", b"")
+    let _ = record(mut tight, Query, "q", "local", 2, true, args, b"")
+    assert(list.len(tight.calls) == 1 && tight.calls[0].seq == 2)
+    // Arguments beyond VALUE_LIMIT are listed but not kept.
+    let mut big = ring_of(4, MAX_RING_BYTES)
+    let huge = filled(VALUE_LIMIT + 1, 1u8)
+    let _ = record(mut big, Query, "q", "local", 1, true, huge, b"1")
+    assert(!big.calls[0].args_kept && list.is_empty(big.calls[0].args))
+    let r = receipt_for(big, 1)
+    record_receipt(mut big, r)
+    assert(outcome(big, Seq(1), false) == "not_captured")
+}
+
+@test
+fn replay_refusals_hold_with_and_without_latest() {
+    let base = two_calls()
+    // Exact replay reads the call's own head; latest reads the ring's newest head.
+    let Ok(exact) = resolve(base, Seq(1), false) else {
+        fail("exact refused")
+    }
+    assert(is_exact(exact.mode) && exact.requested_head == 3 && exact.effective_head == 3)
+    assert(exact.entry == "list" && exact.args == b"[]")
+    let Ok(newest) = resolve(base, Seq(1), true) else {
+        fail("latest refused")
+    }
+    assert(!is_exact(newest.mode) && newest.requested_head == 3 && newest.effective_head == 4)
+    let Ok(last) = resolve(base, Last, false) else {
+        fail("last refused")
+    }
+    assert(last.seq == 2 && last.effective_head == 4)
+
+    let mut no_receipt = ring_of(16, 65536)
+    let _ = record(mut no_receipt, Query, "list", "local", 3, true, b"[]", b"[1]")
+
+    let mut twice = two_calls()
+    let again = receipt_for(twice, 1)
+    record_receipt(mut twice, again)
+
+    let mut other_session = two_calls()
+    other_session.receipts[0].session = SESSION + 1
+
+    let mut other_value = two_calls()
+    other_value.receipts[0].result = b"[2]"
+
+    let mut other_caller = two_calls()
+    other_caller.receipts[0].caller = "guest"
+
+    let mut restored = two_calls()
+    note_store_replaced(mut restored)
+
+    let mut granted = ring_of(16, 65536)
+    let _ = record(mut granted, Granted, "pay", "local", 3, true, b"[]", b"ok")
+    let gr = receipt_for(granted, 1)
+    record_receipt(mut granted, gr)
+
+    let mut failed = ring_of(16, 65536)
+    let _ = record(mut failed, Transact, "add", "local", 3, false, b"[]", b"")
+    let fr = receipt_for(failed, 1)
+    record_receipt(mut failed, fr)
+
+    let Ok(take quiet) = open(SESSION, 0, 16, 65536) else {
+        fail("open")
+    }
+    let mut disabled = quiet
+    let _ = record(mut disabled, Query, "list", "local", 3, true, b"[]", b"[1]")
+    let dr = receipt_for(disabled, 1)
+    record_receipt(mut disabled, dr)
+
+    let cases: List[
+        (Ring, String),
+    ] = [
+        (no_receipt, "no_receipt"),
+        (twice, "ambiguous_receipt"),
+        (other_session, "stale_receipt"),
+        (other_value, "stale_receipt"),
+        (other_caller, "stale_receipt"),
+        (restored, "store_replaced"),
+        (granted, "granted_entry"),
+        (failed, "not_returned"),
+        (disabled, "history_disabled"),
+    ]
+    for case in cases {
+        assert(outcome(case.0, Seq(1), false) == case.1)
+        assert(outcome(case.0, Seq(1), true) == case.1)
+    }
+    assert(outcome(base, Seq(3), false) == "unknown_call")
+    let Ok(take none) = open(SESSION, 1048576, 4, 4096) else {
+        fail("open")
+    }
+    assert(outcome(none, Last, true) == "unknown_call")
+
+    // Evicted history state refuses an exact replay; --latest names its own mode.
+    let mut aged = two_calls()
+    note_history_floor(mut aged, 4)
+    assert(outcome(aged, Seq(1), false) == "state_evicted")
+    let Ok(late) = resolve(aged, Seq(1), true) else {
+        fail("latest refused after history eviction")
+    }
+    assert(!is_exact(late.mode) && late.effective_head == 4)
+    assert(outcome(aged, Seq(2), false) == "accepted")
+}
+
+@test
+fn decode_accepts_only_whole_rings() {
+    let good = encode(two_calls())
+    let Ok(back) = decode(clone(good)) else {
+        fail("valid ring refused")
+    }
+    assert(encode(back) == good)
+    for n in 0u64 .. list.len(good) {
+        assert(result.is_err(decode(clone(list.slice(good, 0, n)))))
+    }
+    let mut trailing = clone(good)
+    list.push(mut trailing, 0u8)
+    assert(result.is_err(decode(take trailing)))
+    let mut magic = clone(good)
+    magic[0] = b'X'
+    assert(result.is_err(decode(take magic)))
+    // A call whose sequence number is not below next_seq.
+    let mut ahead = clone(good)
+    list.set_word_le(mut ahead, 56, 2u64)
+    assert(result.is_err(decode(take ahead)))
+    assert(selector_text("last") && selector_text("12") && !selector_text("0"))
+    assert(!selector_text("-1") && !selector_text("") && !selector_text("18446744073709551616"))
+}
+
+fn selector_text(text: String) -> bool {
+    option.is_some(parse_selector(text))
+}
+
+fn filled(n: u64, value: u8) -> Bytes {
+    let mut out: Bytes = list.with_capacity(n)
+    for _ in 0u64 .. n {
+        list.push(mut out, value)
+    }
+    out
+}
+
+fn is_exact(mode: Mode) -> bool {
+    match mode {
+        Exact => true,
+        Latest => false,
+    }
+}
+
+fn answer(dir: Dir, replay: bool, arg: Option[String], latest: bool) -> Reply waits {
+    reply(
+        dir,
+        replay,
+        arg,
+        latest,
+        scoped fn(mut _f: HostFile) -> Result[(bool, u32), IoError] waits {
+            Ok((true, 384u32))
+        },
+    )
+}
+
+fn refused_code(r: Reply) -> String {
+    match r {
+        Refused(code, _) => clone(code),
+        Listed(_, _) => "listed",
+        Resolved(_, _) => "resolved",
+    }
+}
+
+@test
+fn replies_answer_from_the_saved_ring_and_never_substitute_a_call(
+    d: Dir,
+) -> Result[(), String] waits {
+    let (dir, name) = scratch(d)?
+    assert(refused_code(answer(dir, false, None, false)) == "no_calls")
+    // Capacity 2 over three calls keeps 2 and 3; the ring head then moves on to 9.
+    let mut ring = ring_of(2, 65536)
+    let entries = ["list", "add", "sum"]
+    for i in 0u64 .. 3 {
+        let seq = record(mut ring, Query, entries[i], "local", 3 + i, true, b"[]", b"[1]")
+        let r = receipt_for(ring, seq)
+        record_receipt(mut ring, r)
+    }
+    note_head(mut ring, 9)
+    save(dir, clone(ring)) ?=> |_| "save failed"
+    let Listed(listed, text) = answer(dir, false, None, false) else {
+        return Error("dev calls did not list")
+    }
+    assert(string.contains(listed, "\"seq\":2,\"kind\":\"query\",\"entry\":\"add\""))
+    assert(string.contains(listed, "\"seq\":3,\"kind\":\"query\",\"entry\":\"sum\""))
+    assert(!string.contains(listed, "\"seq\":1,") && string.contains(text, "#3 query sum"))
+    let Resolved(exact, _) = answer(dir, true, Some("2"), false) else {
+        return Error("exact replay did not resolve")
+    }
+    assert(
+        string.contains(exact, "\"seq\":2,")
+            && string.contains(
+                exact,
+                "\"mode\":\"exact\",\"requested_head\":4,\"effective_head\":4",
+            ),
+    )
+    let Resolved(latest, _) = answer(dir, true, Some("last"), true) else {
+        return Error("latest replay did not resolve")
+    }
+    assert(
+        string.contains(latest, "\"seq\":3,")
+            && string.contains(
+                latest,
+                "\"mode\":\"latest\",\"requested_head\":5,\"effective_head\":9",
+            ),
+    )
+    for flag in [false, true] {
+        assert(refused_code(answer(dir, true, Some("1"), flag)) == "evicted_call")
+        assert(refused_code(answer(dir, true, Some("4"), flag)) == "unknown_call")
+        assert(refused_code(answer(dir, true, Some("0"), flag)) == "invalid_input")
+        assert(refused_code(answer(dir, true, None, flag)) == "invalid_input")
+    }
+    // Answering never rewrites the ring.
+    let back = read_as(dir, true, 384u32) ?=> |r| "reread refused: \(r.code)"
+    assert(encode(back) == encode(ring))
+    // A Store replaced after capture refuses replay of earlier calls, even with --latest.
+    note_store_replaced(mut ring)
+    save(dir, ring) ?=> |_| "save failed"
+    for flag in [false, true] {
+        assert(refused_code(answer(dir, true, Some("3"), flag)) == "store_replaced")
+    }
+    cleanup(d, name)
+}

@@ -1354,7 +1354,11 @@ pub fn run(
     arg: Option[String],
     json: bool,
     inspect_dir: scoped fn(Dir, mut Bytes) -> Result[Metadata, IoError] waits,
+    answer: scoped fn(Dir) -> RingReply waits,
 ) -> Output waits {
+    if cmd == "dev calls" || cmd == "dev replay" {
+        return run_ring(project_dir, cmd, json, inspect_dir, answer)
+    }
     let ro_project = host.read_only(project_dir)
     let mut path_buf: Bytes = list.with_capacity(PATH_CAP)
     let project_meta = match inspect_dir(ro_project, mut path_buf) {
@@ -1387,6 +1391,134 @@ pub fn run(
         }
     }
     run_observed(client, clk, project_meta, path_buf, state_meta, None, None, cmd, arg, json, None)
+}
+
+// --- Call ring: `dev calls` and `dev replay` ---
+
+/// What the session's call ring answers for `dev calls` or `dev replay`; mirrors
+/// `runner.dev_calls.Reply`, which the helper's entry converts. `Listed` carries the JSON
+/// result and text listing, `Refused` a refusal code and message, and `Resolved` a replay
+/// plan's JSON and why it cannot run yet.
+pub type RingReply = Listed(String, String) | Refused(String, String) | Resolved(String, String)
+
+/// Exit mapping for ring refusals: access and I/O keep their usual classes, a malformed
+/// selector is invalid input, and everything the ring cannot vouch for is a negative
+/// input answer (exit 1).
+pub fn ring_failure(code: String, message: String) -> Failure {
+    if code == "denied" {
+        return fail_denied(message)
+    }
+    if code == "unavailable" {
+        return fail_unavailable(message)
+    }
+    if code == "invalid_input" {
+        return fail_invalid("call", message)
+    }
+    fail_negative(code, "input", message)
+}
+
+fn render_read(
+    command: String,
+    directory: String,
+    result_json: String,
+    text: String,
+    json: bool,
+) -> Output {
+    if !json {
+        return Output(status: 0, out: clone(text), err: "")
+    }
+    let mut out: Bytes = list.with_capacity(256 + string.byte_len(result_json))
+    list.append(mut out, b"{\"v\":2,")
+    push_json_kv(mut out, "command", command)
+    list.append(
+        mut out,
+        b",\"contract\":\"wait\",\"exit\":0,\"exit_class\":\"ok\",\"target\":{\"kind\":\"dev\",",
+    )
+    push_json_kv(mut out, "directory", directory)
+    list.append(mut out, b"},\"outcome\":{\"kind\":\"Calls\",\"effect\":\"none\"},\"result\":")
+    list.append(mut out, string.as_bytes(result_json))
+    list.append(mut out, b",\"diagnostics\":[],\"error\":null,\"next\":[]}\n")
+    let Ok(take text_out) = string.from_utf8(take out) else {
+        fail("utf8 ring rendering")
+    }
+    Output(status: 0, out: text_out, err: "")
+}
+
+/// Serves `dev calls` and `dev replay` from the session's call ring. Needs only the
+/// read-only project directory: no dev socket, clock or write. The project and its
+/// `.hirsel-dev` are checked here; `answer` reads the ring in the owner-only state
+/// directory and decides what it can vouch for. A Resolved replay is reported Blocked
+/// with its plan until the dev supervisor serves replays.
+pub fn run_ring(
+    project_dir: Dir,
+    cmd: String,
+    json: bool,
+    inspect_dir: scoped fn(Dir, mut Bytes) -> Result[Metadata, IoError] waits,
+    answer: scoped fn(Dir) -> RingReply waits,
+) -> Output waits {
+    let ro_project = host.read_only(project_dir)
+    let mut path_buf: Bytes = list.with_capacity(PATH_CAP)
+    if let Error(err) = inspect_dir(ro_project, mut path_buf) {
+        return render_err(cmd, None, None, fail_io(err, "project directory"), json)
+    }
+    if !valid_canonical_path(path_buf) {
+        return render_err(
+            cmd,
+            None,
+            None,
+            fail_denied("canonical project directory path is invalid"),
+            json,
+        )
+    }
+    let dir_text = display_path(path_buf)
+    let state_dir = match host.open_dir(ro_project, ".hirsel-dev") {
+        Ok(take sd) => host.read_only(take sd),
+        Error(
+            NotFound,
+        ) => return render_err(
+            cmd,
+            Some(dir_text),
+            None,
+            fail_negative("no_calls", "input", "no dev session state: .hirsel-dev does not exist"),
+            json,
+        ),
+        Error(
+            err,
+        ) => return render_err(cmd, Some(dir_text), None, fail_io(err, ".hirsel-dev"), json),
+    }
+    let mut state_buf: Bytes = list.with_capacity(PATH_CAP)
+    let state_meta = match inspect_dir(state_dir, mut state_buf) {
+        Ok(meta) => meta,
+        Error(
+            err,
+        ) => return render_err(cmd, Some(dir_text), None, fail_io(err, ".hirsel-dev"), json),
+    }
+    if !is_owner_only(state_meta) {
+        return render_err(
+            cmd,
+            Some(dir_text),
+            None,
+            fail_denied(".hirsel-dev must be owned by the caller with no group or other access"),
+            json,
+        )
+    }
+    match answer(state_dir) {
+        Listed(result_json, text) => render_read(cmd, dir_text, result_json, text, json),
+        Refused(
+            code,
+            message,
+        ) => render_err(cmd, Some(dir_text), None, ring_failure(code, message), json),
+        Resolved(
+            plan_json,
+            message,
+        ) => render_err(
+            cmd,
+            Some(dir_text),
+            Some(plan_json),
+            fail_blocked("replay_unavailable", "transport", message),
+            json,
+        ),
+    }
 }
 
 // --- Frame-backed runner used with `live_metadata` on the `native-object` & `standalone` harnesses ---
