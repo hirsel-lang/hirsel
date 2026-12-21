@@ -1,0 +1,243 @@
+@private_kernel
+fn now_ms() -> u64 noalloc {
+    let ts = rt.stack_alloc(16, 8)
+    if rt.syscall(228, 7, ts) != 0 {
+        0 - 1
+    } else {
+        rt.load64(ts) * 1000 + ((rt.load64(ts + 8) * 1125899907) >> 50)
+    }
+}
+
+@private_kernel
+fn create_file(dir: u64, path: u64) -> u64 noalloc {
+    rt.syscall(257, dir, path, 0x800c1, 384)
+}
+
+@private_kernel
+fn file_size(fd: u64) -> u64 noalloc {
+    let stat = rt.stack_alloc(256, 8)
+    if rt.syscall(332, fd, rt.global(one) + 1, 4096, 0x7ff, stat) == 0
+        && (rt.load16(stat + 28) & 0xf000) == 0x8000 {
+        rt.load64(stat + 40)
+    } else {
+        0 - 1
+    }
+}
+
+// "box.lock", "box.cordon"
+const lease_file: Inline[u64, 2] = [0x6b636f6c2e786f62, 0]
+
+const cordon_file: Inline[u64, 2] = [0x64726f632e786f62, 0x6e6f]
+
+@private_kernel
+fn uncordoned(cfg: u64) -> bool noalloc {
+    let marker = opened(rt.load64(cfg + 40), rt.global(cordon_file), 0x200000)
+    if !bad(marker) {
+        close_fd(marker)
+    }
+    marker == 0 - 2 && now_ms() < rt.load64(cfg + 56)
+}
+
+// Never unlock the open file description explicitly. The publisher's copy
+// must continue to exclude an exclusive locker even if this process exits.
+@private_kernel
+fn acquire_lease(cfg: u64) -> bool noalloc {
+    let fd = opened(rt.load64(cfg + 40), rt.global(lease_file), 0x800)
+    rt.store64(cfg + 72, fd)
+    !bad(fd) && !bad(file_size(fd)) && rt.syscall(73, fd, 5) == 0 && uncordoned(cfg)
+}
+
+// Never reopen or replace an attempt name, including after a crash. A record
+// without the drain byte requires reconciliation, never another launch.
+@private_kernel
+fn record_attempt(cfg: u64) -> u64 noalloc {
+    let dir = rt.load64(cfg)
+    let fd = create_file(dir, rt.load64(cfg + 24))
+    let body = rt.stack_alloc(24, 8)
+    rt.store64(body, rt.load64(cfg + 16))
+    rt.store64(body + 8, rt.load64(cfg + 56))
+    rt.store64(body + 16, rt.load64(cfg + 104))
+    if !bad(fd)
+        && rt.syscall(1, fd, body, 24) == 24
+        && rt.syscall(74, fd) == 0
+        && rt.syscall(74, dir) == 0 {
+        fd
+    } else {
+        0 - 1
+    }
+}
+
+@private_kernel
+fn within_limits(kind: u64, n: u64) -> bool noalloc {
+    if kind == 1 {
+        n > 0 && n <= 134217728
+    } else if kind == 2 {
+        n >= 4 && n <= 35651588
+    } else {
+        kind == 3 && n >= 194 && n <= 33554432
+    }
+}
+
+// One packet per transition on already connected private SOCK_SEQPACKET
+// channels. Extra bytes, ancillary data, EOF or cancellation all refuse.
+@private_kernel
+fn transition(fd: u64, tag: u64, count: u64, msg: u64) -> bool noalloc {
+    let byte = rt.stack_alloc(8, 8)
+    hirsel_core_host_receive(fd, byte, 1, msg) == 1
+        && rt.load8(byte) == tag
+        && (rt.load32(msg + 48) & 40) == 0
+        && rt.load64(msg + 152) == count
+}
+
+@private_kernel
+fn confirm(fd: u64, tag: u64) -> bool noalloc {
+    let byte = rt.stack_alloc(8, 8)
+    let msg = rt.stack_alloc(160, 8)
+    rt.store8(byte, tag)
+    hirsel_core_host_send(fd, byte, 1, 0, 0, msg) == 1
+}
+
+// Stop and worker disconnect take precedence even over simultaneous exit.
+// After the rights transfer the publisher holds its own lease through drain.
+@private_kernel
+fn ready_before(cfg: u64, fd: u64, watch_control: bool) -> bool noalloc {
+    let polls = rt.stack_alloc(24, 8)
+    rt.store32(polls, fd)
+    rt.store32(polls + 4, 1)
+    rt.store32(polls + 8, rt.load64(cfg + 64))
+    rt.store32(polls + 12, 1)
+    rt.store32(polls + 16, 3)
+    rt.store32(polls + 20, 1)
+    let count = if watch_control {
+        3
+    } else {
+        2
+    }
+    let deadline = rt.load64(cfg + 56)
+    let now = now_ms()
+    now < deadline
+        && hirsel_core_host_poll(polls, count, deadline - now) == 1
+        && (rt.load16(polls + 6) & 1) != 0
+        && now_ms() < deadline
+}
+
+@private_kernel
+fn redeem(cfg: u64, msg: u64) -> u64 noalloc {
+    let mut input = 0 - 1
+    if uncordoned(cfg)
+        && confirm(3, 1)
+        && ready_before(cfg, 3, false)
+        && transition(3, 2, 1, msg)
+        && uncordoned(cfg) {
+        let fd = rt.load32(msg + 160)
+        if rt.syscall(72, fd, 1034, 0) == 15
+            && within_limits(rt.load64(cfg + 16), file_size(fd))
+            && rt.syscall(8, fd, 0, 0) == 0 {
+            input = fd
+        }
+    }
+    input
+}
+
+// Refuse a queued cancellation, stale publisher reply or dead peer at both
+// irreversible boundaries, including during the wait for cgroup drain.
+@private_kernel
+fn channels_idle(cfg: u64) -> bool noalloc {
+    let polls = rt.stack_alloc(24, 8)
+    rt.store32(polls, 3)
+    rt.store32(polls + 4, 1)
+    rt.store32(polls + 8, 4)
+    rt.store32(polls + 12, 1)
+    rt.store32(polls + 16, rt.load64(cfg + 64))
+    rt.store32(polls + 20, 1)
+    hirsel_core_host_poll(polls, 3, 0) == 0
+}
+
+@private_kernel
+fn send_result(cfg: u64, input: u64, output: u64) -> bool noalloc {
+    let msg = rt.stack_alloc(224, 8)
+    let header = rt.stack_alloc(48, 8)
+    let rights = rt.stack_alloc(16, 8)
+    rt.store64(header, rt.load64(cfg + 16))
+    rt.store64(header + 8, rt.load64(cfg + 56))
+    rt.copy(header + 16, rt.load64(cfg + 24), 32)
+    rt.store32(rights, input)
+    rt.store32(rights + 4, output)
+    rt.store32(rights + 8, rt.load64(cfg + 72))
+    let n = file_size(output)
+    n > 0
+        && n <= rt.load64(cfg + 104)
+        && rt.syscall(72, output, 1033, 15) == 0
+        && rt.syscall(8, input, 0, 0) == 0
+        && rt.syscall(8, output, 0, 0) == 0
+        && now_ms() < rt.load64(cfg + 56)
+        && channels_idle(cfg)
+        && hirsel_core_host_send(4, header, 48, rights, 3, msg) == 48
+}
+
+@private_kernel
+fn handoff(cfg: u64, input: u64, output: u64) -> bool noalloc {
+    let msg = rt.stack_alloc(224, 8)
+    send_result(cfg, input, output) && ready_before(cfg, 4, false) && transition(4, 5, 0, msg)
+}
+
+@private_kernel
+fn checkpoint(record: u64) -> bool noalloc {
+    rt.syscall(1, record, rt.global(one), 1) == 1 && rt.syscall(74, record) == 0
+}
+
+// Keep the pidfd until the entire leaf has drained. WNOWAIT obtains the
+// worker status without racing retire's checked waitid and cgroup removal.
+@private_kernel
+fn execute(cfg: u64, record: u64, input: u64, output: u64) -> i32 noalloc {
+    let child = rt.stack_alloc(32, 8)
+    let info = rt.stack_alloc(128, 8)
+    if !spawn_job(cfg, child, input, output) {
+        75i32
+    } else {
+        let pidfd = rt.load32(child)
+        let success = ready_before(cfg, pidfd, true)
+            && hirsel_core_host_reap(pidfd, info, 0x1000001) == 0
+            && rt.load32(info + 8) == 1
+            && rt.load32(info + 24) == 0
+        if !success {
+            let killed = rt.syscall(424, pidfd, 9, 0, 0)
+        }
+        if !retire(child, rt.load64(cfg + 8), false) || !reap_adopted() {
+            // Preserve the lease until an operator verifies the uncertain
+            // leaf. No later invocation should admit work during recovery.
+            let marker = create_file(rt.load64(cfg + 40), rt.global(cordon_file))
+            let stopped = rt.syscall(271, 0, 0, 0, 0, 8)
+            75i32
+        } else if !checkpoint(record) {
+            75i32
+        } else if success && handoff(cfg, input, output) && checkpoint(record) {
+            0i32
+        } else {
+            75i32
+        }
+    }
+}
+
+@private_kernel
+fn run_attempt(cfg: u64) -> i32 noalloc {
+    let msg = rt.stack_alloc(224, 8)
+    let input = redeem(cfg, msg)
+    if bad(input) {
+        78i32
+    } else {
+        let record = record_attempt(cfg)
+        let output = rt.syscall(319, rt.global(job_name), 3)
+        if !bad(record)
+            && !bad(output)
+            && uncordoned(cfg)
+            && confirm(3, 3)
+            && ready_before(cfg, 3, false)
+            && transition(3, 4, 0, msg)
+            && channels_idle(cfg) {
+            execute(cfg, record, input, output)
+        } else {
+            75i32
+        }
+    }
+}

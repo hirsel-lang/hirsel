@@ -130,8 +130,8 @@ build_serving() {
     local dir=$serving/$target
     mkdir "$dir"
     spawn "$target-host-run" serving_host "$target" hirsel_core_serving_main host.o host-run
-    spawn "$target-executor" serving_host "$target" hirsel_core_executor_supervisor executor.o executor-supervisor \
-        runtime/hirsel-executor-supervisor/*.hirsel
+    spawn "$target-job-launcher" serving_host "$target" hirsel_core_job_launcher job-launcher.o job-launcher \
+        runtime/hirsel-job-launcher/*.hirsel
     spawn "$target-host-units" "$xkit/hirsel" build tools/serving-units --frozen --target "${triples[$target]}" \
         --runtime "${shells[$target]}" --dir . --grant Stderr -o "$dir/host-units"
     for name in "${serving_programs[@]}"; do

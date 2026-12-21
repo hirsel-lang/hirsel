@@ -1,0 +1,124 @@
+# Linux job launcher
+
+The trusted local Compute launch boundary invokes `libexec/hirsel/job-launcher`
+once per attempt. It owns the sandbox and stays alive independently of the
+Compute worker until the child tree drains. Placement, credit accounting,
+authorization, snapshot verification and recovery belong to Compute. The
+launcher opens no listener and receives no signing key or Depot credentials.
+
+## Installation
+
+Run as root, with an empty environment, standard descriptors open and a
+persistent root-owned 0700 working directory shared across attempts. Keep
+the program and all launch arguments under operator control. Never derive
+host paths, UIDs or pins from uploaded content. Use a cgroup v2 service with
+`Delegate=cpu memory pids` and `DelegateSubgroup=hirsel-launcher`. Keep the
+launcher outside the worker's failure and cancellation domain.
+
+```text
+job-launcher build   ID DEADLINE LIMIT CONTROL_UID JOB_UID PUB_UID SHIELD WORKER WORKER_SHA256
+job-launcher r1build ID DEADLINE LIMIT CONTROL_UID JOB_UID PUB_UID SHIELD WORKER WORKER_SHA256 [TOOLCHAIN]
+job-launcher test    ID DEADLINE LIMIT CONTROL_UID JOB_UID PUB_UID SHIELD KIT TEST_WORKER_SHA256 HIRSEL_SHA256
+```
+
+* ID is the unique 32-character lowercase hex attempt name. DEADLINE is
+  the original absolute Linux CLOCK_BOOTTIME deadline in milliseconds,
+  at most 30 minutes ahead. LIMIT is 1 through 134217728 output bytes.
+  Use positive decimal numbers without leading zeroes.
+* Use distinct nonzero UIDs for the Compute worker, isolated job and
+  selected publisher. Reserve the job identity until drain. Pass one
+  connected private Unix SOCK_SEQPACKET channel per service, fd 3 for
+  CONTROL_UID and fd 4 for PUB_UID. The launcher checks both with
+  SO_PEERCRED. Select `hirsel-build-publisher.service` for build and
+  r1build, `hirsel-test-publisher.service` for test. Configure distinct
+  publisher identities and keep each service's rights confined to its role.
+* SHIELD is the absolute directory containing the existing regular
+  `box.lock` shared with timing clients. All workers on a host must use
+  the same stable inode. Never remove or replace it. Create `box.cordon`
+  there before draining, withdraw unspent credits and take the exclusive
+  lock only after drain. Check independently for surviving cgroups. Clear
+  the cordon after exclusive release, reconciliation and a fresh health check.
+* Use absolute paths and lowercase SHA-256 pins. WORKER is a root-owned
+  single-link 0755 native build worker. TOOLCHAIN is a root-owned read-only
+  mount containing the pinned runtime and standard library. The release
+  worker receives `--hirsel-dir=toolchain /toolchain --` for this mount,
+  which is read-only, nosuid, nodev and noexec inside the job.
+* KIT is a root-managed read-only mount with `test-worker`, `hirsel`,
+  the matching toolchain, Exec helper and `exec.hdata`. Both images are
+  pinned before admission and again inside the sandbox. Configure the
+  Exec policy for `/kit/hirsel` with working directory `/work`. The test
+  worker receives the single argument `--hirsel-exec=kit/exec.hdata hirsel`.
+  Give the job UID access to the private toolchain subtree on the mount.
+
+## One attempt
+
+Each control message is one binary byte in its own packet. Pass file
+descriptors with SCM_RIGHTS. Use a new pair of channels for every ID.
+
+1. The launcher takes a nonblocking shared lock and checks cordon before
+   sending byte 1 on fd 3. Mint only after receiving this byte. A busy
+   lock or cordon leaves zero headroom.
+2. On redemption send byte 2 with exactly one sealed request memfd on fd 3.
+   Transfer ownership and stop using its file offset. Required seals are
+   WRITE, GROW, SHRINK and SEAL. Build accepts 1 through 134217728 bytes,
+   r1build 194 through 33554432 and test 4 through 35651588. The launcher
+   checks cordon again, exclusively creates and syncs the attempt record
+   and its parent directory, then sends byte 3. A duplicate cannot activate.
+3. Send byte 4 on fd 3 only for the pinned checkout. Keep the channel open.
+   The launcher rechecks cordon at activation. A disconnect, further input,
+   termination signal or timeout cancels a running child. Custody includes
+   pidfd termination, reaping descendants and verifying an empty cgroup
+   before removal. Uncertain cleanup stops publication and holds the lease
+   for operator intervention.
+4. Only a zero exit and a nonempty bounded result can reach fd 4. The
+   publisher receives a 48-byte packet with little-endian u64 role
+   (1 build, 2 test, 3 r1build), u64 deadline and 32 ASCII ID bytes.
+   The three descriptors in order are the sealed request, sealed result
+   and shared lease. Both data offsets start at zero. Verify the pair,
+   role and action before signing. Test failures are carried in the
+   checked result. Missing evidence cannot imply a pass.
+5. The publisher keeps its lease copy through publication and drain, even
+   if its peer disappears. Close the copy without explicitly unlocking it.
+   Reply with byte 5 and no descriptors only after verified completion.
+   The launcher exits 0 on confirmed publication, 78 on initial refusal
+   or 75 on unconfirmed completion. Loss of an acknowledgement conveys
+   no retry authority.
+
+The persistent record named ID starts with three little-endian u64 words
+for role, deadline and limit. Each synced ASCII `1` appended records a
+checkpoint, first child drain and then publisher confirmation. Fence old
+launchers and reconcile incomplete records, leaves and publisher evidence
+before reopening admission after restart. Never reuse consumed IDs.
+
+The job starts in its own cgroup leaf and PID, IPC, network and mount
+namespaces. It receives stdin, stdout, a null stderr and an empty environment.
+The launcher sets a 2 GiB memory cap, zero swap, two CPUs of quota, 128 tasks,
+512 descriptors, the output file limit and zero core size before exec. The
+root is a private 1 GiB tmpfs with 65536 inodes and read-only native loader
+and libc. Tests also have a private procfs, /dev/null, /kit and fresh /work.
+
+## Isolated qualification
+
+From the checkout root with an empty output directory and a current runtime
+compiler, run the custody, replay, framing, peer and lease laws.
+
+```sh
+"$RT_BUILD" --runtime-build --emit=obj --target=linux-x86_64 \
+    runtime/hirsel-serving-linux/*.hirsel runtime/hirsel-rt-host/native/linux_amd64.hirsel \
+    runtime/hirsel-rt-tls/bare/sha256.hirsel runtime/hirsel-job-launcher/*.hirsel \
+    runtime/hirsel-job-launcher/tests/laws.hirsel >"$out/laws.o"
+cc -pie -Wl,-z,noexecstack,--defsym,main=hirsel_core_job_tests "$out/laws.o" -o "$out/laws"
+mkdir "$out/state"
+(cd "$out/state" && ../laws)
+```
+
+For the full-system ARM64 law, use linux-arm64, add `tests/guest.hirsel`
+and link with aarch64-linux-gnu-gcc and entry `hirsel_core_job_guest`.
+Boot a disposable cgroup v2 initramfs with this image as /init, separate
+0755 copies at /source/hirsel and /source/test-worker, its 64 lowercase
+SHA-256 digits without a newline in /pin, a nonempty /source/exec.hdata,
+the target loader and libc at their Debian multiarch paths and empty
+/proc, /dev and /cgroup2 directories. Use root ownership and 0755
+directories. Expect `job guest passed` and poweroff. This exercises all
+three roles, pin refusal, failure with output, worker loss, both cordon
+races, timeout and publisher reply loss.
