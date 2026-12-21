@@ -101,17 +101,19 @@ fn adopt(ctx: u64, fd: u64, kind: u64) -> Outcome noalloc {
 
 @private_kernel
 fn adopt_scoped(ctx: u64, fd: u64, kind: u64, net: u64) -> Outcome noalloc {
-    adopt_configured(ctx, fd, kind, net, 0)
+    adopt_configured(ctx, fd, kind, net, 0, 0)
 }
 
 @private_kernel
-fn adopt_configured(ctx: u64, fd: u64, kind: u64, net: u64, opts: u64) -> Outcome noalloc {
-    let size = if opts == 0 {
-        72
-    } else {
-        112
-    }
-    let p = c.calloc(1, size)
+fn adopt_configured(
+    ctx: u64,
+    fd: u64,
+    kind: u64,
+    net: u64,
+    opts: u64,
+    charge: u64,
+) -> Outcome noalloc {
+    let p = c.calloc(1, 120)
     if p == 0 {
         let closed = c.hirsel_core_host_close(fd)
         result(0, 13, 0)
@@ -120,8 +122,11 @@ fn adopt_configured(ctx: u64, fd: u64, kind: u64, net: u64, opts: u64) -> Outcom
         rt.store64(p + 24, fd)
         rt.store64(p + 32, 4)
         rt.store64(p + 40, net)
+        rt.store64(p + 112, charge)
         if opts != 0 {
-            rt.store64(p + 48, 40)
+            if kind == 1 {
+                rt.store64(p + 48, 40)
+            }
             rt.copy(p + 72, opts, 40)
         }
         result(insert(config_of(ctx), p), 0, 0)
@@ -146,6 +151,7 @@ fn descriptor_with_options(ctx: u64, key: u64, kind: u64, part: u64, opts: u64) 
         fd = rt.load64(p + 24)
         if opts != 0 && rt.load64(p + 48) == 40 {
             rt.copy(opts, p + 72, 40)
+            rt.store64(opts + 40, rt.load64(p + 40))
         }
     }
     release(cfg)
@@ -168,7 +174,20 @@ pub fn hirsel_core_live_socket_drop(ctx: u64, key: u64) noalloc {
         rt.store64(p + 32, left)
         if left == 0 {
             rt.store64(link, rt.load64(p))
-            destroy(p)
+            let pool = if rt.load64(p + 16) == 3 {
+                rt.load64(p + 56)
+            } else {
+                0
+            }
+            if pool != 0 && rt.load64(pool + rt.offset_of(UdpPool, members)) > 1 {
+                // A zero designation on the unit poll list retires a detached member.
+                let head = shared_sets(ctx)
+                rt.store64(p, rt.load64(head))
+                rt.store64(p + 8, 0)
+                rt.store64(head, p)
+            } else {
+                destroy(p)
+            }
         } else {
             if part == 2 && rt.load64(p + 56) != 0 {
                 tls_alert(rt.load64(p + 56), true, 0)
@@ -246,6 +265,20 @@ fn wait_ready(
     at: u64,
     site: u64,
 ) -> Outcome noalloc {
+    wait_socket(ctx, fd, events, kind, clock, at, site, false)
+}
+
+@private_kernel
+fn wait_socket(
+    ctx: u64,
+    fd: u64,
+    events: u64,
+    kind: u8,
+    clock: u64,
+    at: u64,
+    site: u64,
+    recheck: bool,
+) -> Outcome noalloc {
     let row = rt.stack_alloc(8, 8)
     rt.store64(row, fd | (events << 32))
     let provided = kind == 1u8 && clock != 3
@@ -260,7 +293,7 @@ fn wait_ready(
         let expired = kind != 0u8 && !provided && ns >= at
         let ms = if expired {
             0
-        } else if provided {
+        } else if provided || recheck {
             1
         } else if kind == 0u8 || at - ns >= 50000000 {
             50
@@ -286,6 +319,9 @@ fn wait_ready(
             } else if rc_wait != 0 && rt.sys_errno(rc_wait) != 4 {
                 answer = net_error(rt.sys_errno(rc_wait))
                 pending = false
+            } else if recheck {
+                answer = net_deadline(ctx, kind, clock, at, site)
+                pending = false
             } else if provided {
                 answer = net_deadline(ctx, kind, clock, at, site)
                 pending = answer.error == 0 && answer.status == 0u8
@@ -305,6 +341,9 @@ fn connect_fd(
     clock: u64,
     at: u64,
     site: u64,
+    net: u64,
+    opts: u64,
+    charge: u64,
 ) -> Outcome noalloc {
     let rc = c.hirsel_core_host_sys_connect(fd, addr, n)
     let err = rt.sys_errno(rc)
@@ -342,7 +381,17 @@ fn connect_fd(
         }
     }
     if answer.error == 0 && answer.status == 0u8 {
-        tls_adopt(ctx, fd, addr, true)
+        let error = if opts == 0 {
+            0
+        } else {
+            tcp_stamps(fd, rt.load64(opts), true)
+        }
+        if error == 0 {
+            tls_adopt(ctx, fd, addr, true, net, opts, charge)
+        } else {
+            let closed = c.hirsel_core_host_close(fd)
+            result(0, error, 0)
+        }
     } else {
         let closed = c.hirsel_core_host_close(fd)
         answer
@@ -358,7 +407,7 @@ pub fn hirsel_core_live_accept(
     at: u64,
     site: u64,
 ) -> AddressOutcome noalloc {
-    let opts = rt.stack_alloc(40, 8)
+    let opts = rt.stack_alloc(48, 8)
     // Inherited and Unix listeners have no saved TCP configuration.
     rt.store64(opts, 0xffffffffffffffff)
     let fd = descriptor_with_options(ctx, key, 1, 4, opts)
@@ -375,17 +424,31 @@ pub fn hirsel_core_live_accept(
             if rt.sys_errno(peer) != 0 {
                 no_address(net_error(rt.sys_errno(peer)))
             } else {
-                let error = if rt.load64(opts) == 0xffffffffffffffff {
+                let configured = rt.load64(opts) != 0xffffffffffffffff
+                let charge = if configured {
+                    reserve_buffers(peer, opts, false)
+                } else {
                     0
-                } else {
-                    apply_tcp_options(peer, opts, false)
                 }
-                if error != 0 {
+                let error = if !configured {
+                    0
+                } else if charge == 0 {
+                    13
+                } else {
+                    apply_tcp_options(peer, opts, false, true)
+                }
+                let accepted = if error != 0 {
                     let closed = c.hirsel_core_host_close(peer)
-                    no_address(result(0, error, 0))
+                    result(0, error, 0)
+                } else if configured {
+                    tls_adopt(ctx, peer, addr, false, rt.load64(opts + 40), opts, charge)
                 } else {
-                    unpack_addr(tls_adopt(ctx, peer, addr, false), addr)
+                    tls_adopt(ctx, peer, addr, false, 0, 0, 0)
                 }
+                if accepted.error != 0 {
+                    release_buffers(false, charge)
+                }
+                unpack_addr(accepted, addr)
             }
         }
     }
@@ -499,6 +562,10 @@ pub fn hirsel_core_live_send_pair(
                         i = 2
                     } else {
                         sent = sent + rc
+                        let row = tls_row(ctx, key, 2)
+                        if row != 0 && (rt.load64(row + 72) & 960) != 0 {
+                            rt.store64(row + 48, (rt.load64(row + 48) + rc) & 0xffffffff)
+                        }
                         answer = result(sent, 0, sent)
                         if rc < n {
                             i = 2

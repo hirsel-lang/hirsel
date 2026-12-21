@@ -1,0 +1,197 @@
+@private_kernel
+fn udp_bucket(hash: u64, members: u64) -> u64 noalloc {
+    hash - unsigned_quotient(hash, members) * members
+}
+
+@private_kernel
+fn udp_hash(data: u64, n: u64) -> u64 noalloc {
+    let mut i = 0
+    let mut hash = 0xcbf29ce484222325
+    while i < n {
+        hash = (hash ^ rt.load8(data + i)) * 0x100000001b3
+        i = i + 1
+    }
+    hash
+}
+
+@private_kernel
+fn steer_packet(slot: u64, n: u64, steer: u64, members: u64) -> u64 noalloc {
+    let data = slot + 256
+    let peer = packet_peer(slot + 40)
+    let key = rt.stack_alloc(24, 8)
+    let v4 = peer.family == 0u8
+    let size = if v4 {
+        4
+    } else {
+        16
+    }
+    rt.store8(
+        key,
+        if v4 {
+            4
+        } else {
+            6
+        },
+    )
+    if !v4 {
+        big_endian(key + 1, 8, peer.hi)
+    }
+    big_endian(
+        key + 1 + (size >> 4) * 8,
+        if v4 {
+            4
+        } else {
+            8
+        },
+        peer.lo,
+    )
+    big_endian(key + 1 + size, 2, rt.u64(peer.port))
+    let mut index = udp_bucket(udp_hash(key, size + 3), members)
+    if steer != 0 && n >= 4 {
+        if (rt.load8(data) & 128) == 0 {
+            let field = number(data + 2, 2)
+            if field < members {
+                index = field
+            }
+        } else if n >= 6 {
+            let d = rt.load8(data + 5)
+            if d != 0 && n >= d + 6 {
+                let field = if d >= 3 {
+                    number(data + 7, 2)
+                } else {
+                    members
+                }
+                index = if field < members {
+                    field
+                } else {
+                    udp_bucket(udp_hash(data + 6, d), members)
+                }
+            }
+        }
+    }
+    index
+}
+
+@private_kernel
+fn udp_slot(base: u64, index: u64, sequence: u64) -> u64 noalloc {
+    let pool = rt.borrow(UdpPool, base)
+    base
+        + bytes[UdpPool]
+        + 16 * pool.members
+        + pool.stride * (1 + pool.slots * index + (sequence & (pool.slots - 1)))
+}
+
+@private_kernel
+fn queued_take(ctx: u64, record: u64, buf: u64, packets: u64) -> Outcome noalloc {
+    let base = rt.load64(record + 56)
+    let pool = rt.borrow(UdpPool, base)
+    let index = rt.load64(record + 64)
+    let queues = base + bytes[UdpPool]
+    let queue = queues + 16 * index
+    let scratch = queues + 16 * pool.members
+    let data = [scratch + 256, 0, pool.stride - 256]
+    let packet = [scratch, 0, 1]
+    let group = pool.members > 1
+    let cfg = config_of(ctx)
+    if group {
+        acquire(cfg)
+    }
+    let mut more = true
+    let mut error = 0
+    let mut reads = 0
+    let mut count = 0
+    let mut used = 0
+    while more && spare(packets) != 0 && count < 64 {
+        if rt.load64(queue + 8) == 0 {
+            if reads == 64 {
+                more = false
+            } else {
+                rt.store64(rt.ptr(data) + 8, 0)
+                rt.store64(rt.ptr(packet) + 8, 0)
+                let r = receive_datagram(ctx, rt.load64(record + 24), rt.ptr(data), rt.ptr(packet))
+                reads = reads + 1
+                error = r.error
+                more = r.value != 0
+                if more && group {
+                    let target = steer_packet(scratch, r.written, pool.steer, pool.members)
+                    let q = queues + 16 * target
+                    let depth = rt.load64(q + 8)
+                    if rt.load64(q) != 0xffffffffffffffff && depth < pool.slots {
+                        let slot = udp_slot(base, target, rt.load64(q) + depth)
+                        rt.copy(slot, scratch, 64)
+                        rt.copy(slot + 256, scratch + 256, r.written)
+                        rt.store64(q + 8, depth + 1)
+                    }
+                } else if more {
+                    let peer = packet_peer(scratch + 40)
+                    if pool.receiving == 2
+                        || address_allowed(
+                            ctx,
+                            rt.load64(record + 40),
+                            7,
+                            peer.family,
+                            peer.hi,
+                            peer.lo,
+                            peer.port,
+                            false,
+                        ) {
+                        rt.store64(queue + 8, 1)
+                    }
+                }
+            }
+        }
+        if rt.load64(queue + 8) != 0 {
+            let start = rt.load64(queue)
+            let slot = if group {
+                udp_slot(base, index, start)
+            } else {
+                scratch
+            }
+            let len = rt.load64(slot + 32)
+            let n = shared_min(spare(buf), shared_min(len, pool.stride - 256))
+            // A short second datagram must remain first in the next batch.
+            if count != 0 && n < len {
+                more = false
+            } else {
+                let dst = rt.load64(packets) + 64 * rt.load64(packets + 8)
+                rt.copy(dst, slot, 64)
+                rt.store64(dst + 24, rt.load64(buf + 8))
+                if n < len {
+                    rt.store8(dst + 60, 1)
+                }
+                if n != 0 {
+                    rt.copy(tail_ptr(buf), slot + 256, n)
+                }
+                advance(buf, n)
+                advance(packets, 1)
+                rt.store64(queue, start + 1)
+                rt.store64(queue + 8, rt.load64(queue + 8) - 1)
+                count = count + 1
+                used = used + n
+            }
+        }
+    }
+    if group {
+        release(cfg)
+    }
+    result(
+        count,
+        if count == 0 {
+            error
+        } else {
+            0
+        },
+        used,
+    )
+}
+
+@private_kernel
+fn udp_take(ctx: u64, row: u64, buf: u64, packets: u64) -> Outcome noalloc {
+    if spare(packets) == 0 {
+        result(0, 0, 0)
+    } else if rt.load64(row + 56) == 0 {
+        receive_datagram(ctx, rt.load64(row + 24), buf, packets)
+    } else {
+        queued_take(ctx, row, buf, packets)
+    }
+}

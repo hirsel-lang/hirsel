@@ -270,6 +270,19 @@ pointers. TLS keys are borrowed Secret designations.
 | 243 | 2 | launch_emit | byte count | 1 on complete write, 0 on failure | 0 |
 | 244 | 0 | provide.secret | zero-based secret index | shared Secret handle | 0 |
 | 245 | 0 | host.listen_with | writable address, backlog, five option words | Listener | 0 |
+| 246 | 0 | net.tcp_options | writable TcpEffectiveOptionsAbi[6] | 0 | 0 |
+| 246 | 1 | host.tcp_set_option | selector, a, b, c | 0 | 0 |
+| 246 | 2 | host.tcp_quick_ack | null | 0 | 0 |
+| 246 | 3 / 4 / 5 | net.info / read_info / write_info | writable TcpInfoAbi[13] | 0 | 0 |
+| 246 | 6 | host.recv_stamped | buf*, max, until, clock, deadline, RxStampAbi pointer | bytes read | bytes appended |
+| 246 | 7 | host.connect_with | address, 0, five option words, stamp clock, until, clock, deadline | Socket | 0 |
+| 246 | 8 | host.listen_with | writable address, backlog, five option words, stamp clock | Listener | 0 |
+| 247 | 0 | host.open_datagram | null | UnixDatagram | 0 |
+| 247 | 1 | host.bind_datagram | root*, path* | UnixDatagram | 0 |
+| 247 | 2 | host.connect_datagram | root*, path* | 0 | 0 |
+| 247 | 3 | host.send_datagram | bytes*, until, clock, deadline | 0 | 0 |
+| 247 | 4 | host.send_to | root*, path*, bytes*, until, clock, deadline | 0 | 0 |
+| 247 | 5 | host.recv_datagram | buf*, until, clock, deadline | whole packet length | bytes appended |
 
 The global ELF function `hirsel_core_net_listen_with_io` marks op 245.
 Pass the Net in `handle` and an 8-byte-aligned pointer to ten writable
@@ -301,6 +314,78 @@ Darwin quick ACK, user timeout or busy polling return
 the default zero busy-poll allowance. Exceeding it or receiving less than
 the requested kernel buffer returns `Exhausted` (13). A failed option
 closes the newly opened descriptor, leaving an existing listener usable.
+
+### Direct TCP and datagrams
+
+The ELF markers `hirsel_core_net_tcp_io` (246) and
+`hirsel_core_net_datagram_io` (247) use `hirsel_core_host_io` at zero-based
+slot 34 on Network and 56 on Sim and Exec. The export counts remain
+160/213/213. Each non-null operand points to 8-byte-aligned little-endian
+u64 words. Brackets give word counts. Pass `[0, 0, 0]` for Never and
+`[1, clock, deadline_ns]` for At. Caller-owned output buffers and result
+blocks stay unchanged on refusal.
+
+Op 246 takes a Socket in modes 0, 1 and 3, ReadHalf in 2, 4 and 6,
+WriteHalf in 5 and Net in 7 and 8. Modes 7 and 8 start with the ten
+words of op 245. Set the backlog to zero for connect. Only listen writes
+the bound address back. The eleventh word is a Clock handle when stamps
+are present and zero otherwise. The flags word retains bits 0–3 above
+and adds bits 4–9 in order for hardware domain, rx, tx_sched, tx_sw,
+tx_hw and tx_ack. Live Linux rejects hardware stamps with Exhausted.
+Use op 246 mode 8 for stamped listeners. Op 245 lacks a stamp clock.
+
+Mode 0 writes six words. Each pair packs the first u32 low.
+
+| Word | Effective options |
+|---|---|
+| 0 | flags as above, with bit 1 indicating quick ACK support |
+| 1 | recv_bytes requested, actual |
+| 2 | send_bytes requested, actual |
+| 3 | user_timeout_ms, notsent_lowat |
+| 4 | busy_poll_us, keepalive.idle_s |
+| 5 | keepalive.interval_s, keepalive.count |
+
+Mode 1 uses the NetOp 33 selectors. Zero every unused argument.
+
+| Selector | Option | a | b | c |
+|---|---|---|---|---|
+| 0 | Nodelay | 0 or 1 | 0 | 0 |
+| 1 | QuickAck | 0 | 0 | 0 |
+| 2 | Keepalive off | 0 | 0 | 0 |
+| 3 | Keepalive on | idle_s | interval_s | count |
+| 4 | UserTimeoutMs | milliseconds | 0 | 0 |
+| 5 | NotsentLowat | bytes | 0 | 0 |
+
+Modes 3–5 write the same 104 bytes as shared_info. Mode 6 writes the
+same two words as shared_take_stamped, `[present | domain << 8 |
+quality << 16, ns]`. Software and Hardware are 0 and 1. Exact, Coalesced
+and Unavailable are 0, 1 and 2. EOF writes two zeros. A socket without
+RX stamping returns Other(22) before consuming any bytes.
+
+Op 247 takes a Net in modes 0 and 1 and a UnixDatagram in modes 2–5.
+Root and path point to separate String descriptors. The root is a label.
+Live Linux pins the destination beneath its launch directory. Mode 5
+consumes one packet even at zero room. Construct Received with
+`len = value` and `truncated = value > written`. Served Net uses tags
+12–17 and stages the bytes until the reply matches both the length
+and truncation flag. Drop each handle with `hirsel_core_socket_drop`.
+
+UDP uses the existing shell entries. Slots are zero-based and unmarked
+scalar arguments are u64.
+
+| Network | Sim / Exec | Function and arguments | Result |
+|---|---|---|---|
+| 44 | 68 | `hirsel_core_host_udp_bind_group(ctx, net, family:u8, hi, lo, port:u16, opts*, members:u16, steer:u32, out*, site)` | AddressOutcome |
+| 49 | 73 | `hirsel_core_host_udp_try_recv(ctx, socket, buf*, packets*, site)` | Outcome |
+
+UDP options occupy four words. Pack slots and slot_bytes, recv_bytes and
+send_bytes, busy_poll_us and stamp flags as low/high u32 pairs, followed
+by the stamp clock. Live explicit buffer requests reserve the nominal
+sizes and verify kernel readback before publishing any handle. The live
+group binds once and appends member handles in index order for Hash (0)
+or Quic (1). The address result carries the assigned port. Try-receive
+returns packet count in value and appended bytes in written, both zero
+when the queue is empty or no packet entries remain. It never parks.
 
 The global ELF function `hirsel_core_call_secret_io` marks op 244. Pass
 the held call ID in `handle` and the index in `operand`. Drop the returned
