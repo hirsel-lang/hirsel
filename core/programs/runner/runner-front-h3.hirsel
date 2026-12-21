@@ -164,7 +164,7 @@ fn h3_transport_config(limits: EdgeH3Limits) -> quic.TransportConfig {
 
 type H3FrontInbox: send =
     H3UdpReceived(Bytes, List[UdpPacket], u64)
-    | H3UdpSent(Result[u64, NetError], u64)
+    | H3UdpSent(Result[u64, NetError], List[Addr], u64)
     | H3UdpFailed(NetError)
     | H3ReadOrder(u32, u64, ClientReadOrder)
     | H3WriteOrder(u32, u64, ClientWriteOrder)
@@ -238,6 +238,48 @@ fn h3_udp_io_run(take io0: H3UdpIo) waits {
     }
 }
 
+// Denied and Oversize refuse a datagram for good: sending it again can never succeed.
+fn h3_udp_refusal(e: NetError) -> bool noalloc {
+    match e {
+        Denied => true,
+        Oversize(..) => true,
+        _ => false,
+    }
+}
+
+// NET-16 refuses a whole list for one refused datagram, so a refused flight goes again one
+// datagram at a time. A refused datagram counts as sent, lost on the wire, and its
+// destination is reported. Any other error ends the flight there, to be retried.
+fn h3_udp_send_each(
+    mut sock: UdpSocket,
+    data: Bytes,
+    pkts: List[UdpTx],
+    mut refused: List[Addr],
+) -> Result[u64, NetError] waits {
+    let mut done = 0u64
+    for p in pkts {
+        let mut one: List[UdpTx] = list.with_capacity(1u64)
+        list.push(mut one, clone(p))
+        match host.udp_send(mut sock, data, one, Never) {
+            Ok(_) => {},
+            Error(e) if h3_udp_refusal(e) => {
+                let UdpTx(to: to, ..) = p
+                if !list.contains(refused, to) {
+                    list.push(mut refused, to)
+                }
+            },
+            Error(e) => {
+                if done == 0u64 {
+                    return Error(e)
+                }
+                return Ok(done)
+            },
+        }
+        done += 1u64
+    }
+    Ok(done)
+}
+
 // One turn of the UDP task. `seen` is the doorbell tick read before `cmd` was taken; the
 // idle receive waits for a datagram or for any tick after it.
 fn h3_udp_io_turn(
@@ -250,9 +292,15 @@ fn h3_udp_io_turn(
             if send_at > host.mono_ns(io.clock) {
                 host.sleep_until(io.clock, send_at)
             }
-            let res = host.udp_send(mut io.sock, data, pkts, Never)
+            let mut refused: List[Addr] = list.new()
+            let res = match host.udp_send(mut io.sock, data, pkts, Never) {
+                Error(e) if h3_udp_refusal(e) => {
+                    h3_udp_send_each(mut io.sock, data, pkts, mut refused)
+                },
+                other => other,
+            }
             let sent_at = host.mono_ns(io.clock)
-            let _ = channel.send(io.inbox, H3UdpSent(res, sent_at))
+            let _ = channel.send(io.inbox, H3UdpSent(res, take refused, sent_at))
             true
         },
         Ok(H3UdpReuse(take buf, take pkts)) => {
@@ -1623,12 +1671,9 @@ fn h3_on_command(mut m: H3FrontMachine, take cmd: H3FrontInbox) -> bool waits {
             let _ = h3_send_udp_cmd(mut m, H3UdpReuse(take buf, take pkts))
             true
         },
-        H3UdpSent(res, sent_at) => {
+        H3UdpSent(res, take refused, sent_at) => {
             m.udp_send_flight = false
-            match res {
-                Ok(k) => quic.committed(mut m.ep, sent_at, k),
-                Error(_) => quic.committed(mut m.ep, sent_at, 0u64),
-            }
+            h3_commit_flight(mut m, res, refused, sent_at)
             true
         },
         H3UdpFailed(_) => false,
@@ -1862,6 +1907,37 @@ fn h3_on_time(mut m: H3FrontMachine) -> bool waits {
     true
 }
 
+// A transient error commits nothing, so the flight is retried. A refused destination will
+// never take a datagram: its connections close and their legs end, and the rest of the
+// front runs on.
+fn h3_commit_flight(
+    mut m: H3FrontMachine,
+    res: Result[u64, NetError],
+    refused: List[Addr],
+    sent_at: u64,
+) {
+    match res {
+        Ok(k) => quic.committed(mut m.ep, sent_at, k),
+        Error(_) => quic.committed(mut m.ep, sent_at, 0u64),
+    }
+    if list.is_empty(refused) {
+        return
+    }
+    let ids: List[u32] = clone(m.conn_ids)
+    for cid in ids {
+        let Some(take held) = map.remove(mut m.conns, cid) else {
+            continue
+        }
+        if !list.contains(refused, held.peer) {
+            map.insert(mut m.conns, cid, take held)
+            continue
+        }
+        quic.close(mut m.ep, held.handle, h3.wire.H3_INTERNAL_ERROR, b"")
+        h3_remove_conn_id_at(mut m, cid, held.conn_idx)
+        h3_abort_conn_legs(mut m, take held)
+    }
+}
+
 fn h3_poll_and_send(mut m: H3FrontMachine) -> bool {
     if m.udp_send_flight {
         return true
@@ -2081,12 +2157,9 @@ pub fn serve_edge_h3(
     let _ = h3_poll_and_send(mut m)
     while m.udp_send_flight {
         match channel.receive_until(inbox_rx, At(clock, grace_deadline)) {
-            Ok(H3UdpSent(res, sent_at)) => {
+            Ok(H3UdpSent(res, take refused, sent_at)) => {
                 m.udp_send_flight = false
-                match res {
-                    Ok(k) => quic.committed(mut m.ep, sent_at, k),
-                    Error(_) => quic.committed(mut m.ep, sent_at, 0u64),
-                }
+                h3_commit_flight(mut m, res, refused, sent_at)
             },
             Ok(_) => {},
             Error(_) => break,

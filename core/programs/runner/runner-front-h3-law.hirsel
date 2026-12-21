@@ -139,9 +139,22 @@ fn h3_law_connect(
     max_streams: u64,
     deadline: u64,
 ) -> Result[H3LawClient, Option[quic.CloseReason]] waits {
-    let Ok(take sock0) = host.udp_open(n, false, h3_law_udp_opts()) else {
+    let Ok(take sock) = host.udp_open(n, false, h3_law_udp_opts()) else {
         return Error(None)
     }
+    h3_law_connect_on(take sock, clock, r, server_addr, sni, cert_pin, max_streams, deadline)
+}
+
+fn h3_law_connect_on(
+    take sock0: UdpSocket,
+    clock: Clock,
+    r: Random,
+    server_addr: Addr,
+    sni: String,
+    cert_pin: Inline[u8, 32],
+    max_streams: u64,
+    deadline: u64,
+) -> Result[H3LawClient, Option[quic.CloseReason]] waits {
     let mut sock = take sock0
     let mut ep = h3_law_client_ep(r, max_streams)
     let mut pins: List[quic.handshake.Pin] = list.with_capacity(1u64)
@@ -2802,6 +2815,134 @@ fn front_h3_sni_parity_with_tcp_tls(r: Random, tasks: Tasks) -> Result[(), Strin
     let _ = take c4
     h3_law_stop_place(take web_p)
     h3_law_stop_place(take api_p)
+    let _ = take directory
+    let _ = task.cancel_join(take dir_task)
+    h3_sim_env_stop(take env)
+    Ok(())
+}
+
+// Bug caught: the H3 front retrying a flight the host refused for good. NET-16 refuses a
+// whole send when one datagram goes to a destination the Net forbids, and the front
+// requeued that flight on every turn, so it spun and no other client heard back. The
+// server's Net may send only to client A. Client B handshakes first and can never be
+// answered; A must still be served.
+@test
+fn front_h3_refused_destination_starves_no_other_client(
+    r: Random,
+    tasks: Tasks,
+) -> Result[(), String] waits {
+    let env = h3_sim_env(tasks, 301931u64, 1000000u64)
+    let clock = env.clock
+    let n = env.udp_net
+    let (take directory, take dir_task) = result.unwrap(front_directory(tasks, None))
+    let web_p = h3_law_start_place(tasks, clock, directory, 1u64, b"web", true)
+    host.sleep_until(clock, int.saturating_add(host.mono_ns(clock), 5000000u64))
+    let rows: List[
+        EdgeFeedRow,
+    ] = [
+        EdgeFeedRow(
+            group: "web",
+            incarnation: 1u64,
+            names: [EdgeFeedName(name: "web.test", challenge: TlsAlpn01)],
+            forward: EdgeFeedHttp("web", edge_default_routes()),
+        ),
+    ]
+    let names: List[String] = ["web.test"]
+    let (take e, _, pins) = h3_law_multi_sni_setup(r, names, rows)
+    let pin = option.unwrap(map.get(pins, "web.test"))
+    let allowed = std.net.localhost(41001u16)
+    let refused = std.net.localhost(41002u16)
+    let mut rules: List[Rule] = list.new()
+    list.push(
+        mut rules,
+        Rule(dir: UdpBind, prefix: V4(127, 0, 0, 1), bits: 32, ports: (443u16, 443u16), reach: Any),
+    )
+    list.push(
+        mut rules,
+        Rule(
+            dir: UdpSend,
+            prefix: V4(127, 0, 0, 1),
+            bits: 32,
+            ports: (allowed.port, allowed.port),
+            reach: Any,
+        ),
+    )
+    let server_net = result.unwrap(net.narrow(n, take rules))
+    let (
+        take udp_sock,
+        server_addr,
+    ) = result.unwrap(host.udp_bind(server_net, std.net.localhost(443u16), h3_law_udp_opts()))
+    let mut limits = edge_h3_limits()
+    limits.connections_max = 16u32
+    limits.unvalidated_max = 8u32
+    limits.max_streams_bidi = 8u64
+    let (stop_tx, stop_rx): (Sender[u64], Receiver[u64]) = channel.new(1u64)
+    let server = task.spawn(
+        tasks,
+        bytes option.unwrap(edge_h3_task_bytes(limits)),
+        H3EdgeServerJob(
+            socket: take udp_sock,
+            edge: share_edge(e),
+            directory: share_directory(directory),
+            limits,
+            stop: Some(take stop_rx),
+            r: provide.random(301932u64),
+            clock,
+            tasks,
+        ),
+        run_h3_law_server,
+    )
+    let (take b_sock, _) = result.unwrap(host.udp_bind(n, refused, h3_law_udp_opts()))
+    let b_deadline = int.saturating_add(host.mono_ns(clock), 300000000u64)
+    let Error(
+        _,
+    ) = h3_law_connect_on(
+        take b_sock,
+        clock,
+        provide.random(301933u64),
+        server_addr,
+        string.from("web.test"),
+        pin,
+        4u64,
+        b_deadline,
+    ) else {
+        return Error("a client the server may not send to completed a handshake")
+    }
+    let deadline = int.saturating_add(host.mono_ns(clock), 5000000000u64)
+    let (take a_sock, _) = result.unwrap(host.udp_bind(n, allowed, h3_law_udp_opts()))
+    let Ok(
+        take c0,
+    ) = h3_law_connect_on(
+        take a_sock,
+        clock,
+        provide.random(301934u64),
+        server_addr,
+        string.from("web.test"),
+        pin,
+        4u64,
+        deadline,
+    ) else {
+        return Error("a refused destination stopped the server answering another client")
+    }
+    let mut c = take c0
+    let (
+        status,
+        _,
+        body,
+    ) = h3_law_exchange(
+        mut c,
+        clock,
+        h3_law_req_fields(b"GET", b"web.test", b"/hello", list.new()),
+        b"",
+        deadline,
+    )?
+    if status != 200u16 || body != b"web-hello" {
+        return Error("the allowed client's GET /hello failed beside a refused destination")
+    }
+    let _ = channel.try_send(stop_tx, int.saturating_add(host.mono_ns(clock), 200000000u64))
+    let _ = task.join(take server)
+    let _ = take c
+    h3_law_stop_place(take web_p)
     let _ = take directory
     let _ = task.cancel_join(take dir_task)
     h3_sim_env_stop(take env)
