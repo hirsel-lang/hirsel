@@ -64,7 +64,7 @@ source runtime/inputs.sh
 desktop_targets "${downloads:+$scratch/sdk.tbd}"
 spawn exec-helper bash runtime/hirsel-exec-helper/build.sh "$work" "$out" "$sdk"
 spawn precompile bash tools/hirsel-precompile/build.sh "$kit" "$work/rt-build" "$work" "$sdk" "$out"
-spawn prof bash tools/prof/build_3target.sh "$kit" "$work/rt-build" "$work" "$sdk" "$out"
+spawn prof env HIRSEL="$kit/hirsel" bash runtime/build.sh --prof "$work/rt-build" kits "$kit" "$work" "$sdk" "$out"
 
 # The Store receiver is a Direct Tasks program. Build every target with a
 # private kit copy that stages the matching Sim shell under toolchain/targets.

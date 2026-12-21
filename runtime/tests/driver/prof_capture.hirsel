@@ -1,0 +1,346 @@
+fn prof_start(h: Host, work: String, cmd: List[String]) -> Result[u64, String] waits {
+    let fields = command_fields(work, cmd, [], ["", "", "", ""])?
+    let pid = exchange(h, fields, 0, b"")?.code
+    verify(pid > 1, "cannot start \(cmd[0])")?
+    Ok(pid)
+}
+
+fn prof_finish(h: Host, input: Bytes, expected: u64) -> Result[(), String] waits {
+    let status = exchange(h, b"", 2, input)?.code
+    verify(status == expected, "profiler exited \(status), expected \(expected)")
+}
+
+fn prof_app(h: Host, tool: String, work: String, name: String) -> Result[(), String] waits {
+    let entry = "hirsel_core_prof_\(name)"
+    binary(
+        h,
+        ".",
+        [
+            clone(tool),
+            "--runtime-build",
+            "--emit=obj", "--entry=\(entry)", "tools/prof/tests/\(name).hirsel",
+        ],
+        b"", "\(work)/app.o",
+    )?
+    run(h, work, ["ld", "-static", "-e", entry, "app.o", "-o", "app"])
+}
+
+fn prof_snapshots(h: Host, tool: String, work: String, prof: String) -> Result[(), String] waits {
+    prof_app(h, tool, work, "ready")?
+    let pid = prof_start(h, work, [clone(prof), "exec", "./app", "--out", "run.hprof"])?
+    let ready = exchange(h, b"", 1, b"")?
+    verify(ready.code == 0 && ready.data == b"ready\n", "producer did not announce readiness")?
+    for signal in ["USR1", "USR2"] {
+        verify(
+            text(h, work, ["ps", "-o", "comm=", "-p", "\(pid)"])? == "prof",
+            "unexpected supervisor",
+        )?
+        run(h, work, ["kill", "-s", clone(signal), "\(pid)"])?
+    }
+    prof_finish(h, b"finish\n", 0)?
+    for id in 1u64 .. 3 {
+        let path = "run.hprof.\(id)"
+        run(h, work, [clone(prof), "snapshot", clone(path), "--out", "\(id).json"])?
+        let data = capture(h, work, [clone(prof), "snapshot", path], b"")?
+        verify(data == get(h, "\(work)/\(id).json")?, "snapshot file and stdout differ")?
+        let trigger = if id == 1 {
+            "manual"
+        } else {
+            "incident"
+        }
+        verify(
+            string.contains(
+                string.lossy_utf8(data), "\"trigger\":\"\(trigger)\",\"id\":\(id)",
+            ), "missing \(trigger) snapshot",
+        )?
+    }
+    report(h, "Verified manual and incident snapshots")
+}
+
+fn prof_number(doc: std.json.Json, name: String) -> Result[u64, String] {
+    Ok(std.json.u64_field(doc, name) ?=> |_| "invalid \(name)")
+}
+
+fn prof_cut(data: String, id: u64, before: u64, rolling: bool) -> Result[(u64, u64), String] {
+    region r {
+        let doc = std.json.parse(r, data) ?=> |_| "invalid snapshot"
+        verify(
+            prof_number(doc, "id")? == id
+                && std.json.text_field(doc, "trigger")
+                    == Ok("periodic"), "expected periodic snapshot \(id)",
+        )?
+        let q = std.json.object_field(doc, "quality") ?=> |_| "missing snapshot quality"
+        let pid = prof_number(q, "producer_pid")?
+        verify(pid > 1, "invalid producer")?
+        if rolling {
+            verify(
+                prof_number(q, "rolling_window")? == 1
+                    && prof_number(q, "cpu_samples_evicted")? > 0
+                    && prof_number(q, "samples_total")? > 0
+                    && prof_number(q, "runtime_trace_complete")? == 0,
+                "missing rolling eviction",
+            )?
+            return Ok((pid, 0))
+        }
+        let at = prof_number(doc, "at_ns")?
+        verify(
+            at > before
+                && prof_number(q, "mem_records")? > 0
+                && prof_number(q, "mem_records_lost")? == 0,
+            "incomplete live memory snapshot",
+        )?
+        Ok((pid, at))
+    }
+}
+
+fn prof_watch(
+    h: Host,
+    work: String,
+    prof: List[String],
+    supervisor: u64,
+    out: String,
+    rolling: bool,
+    killed: bool,
+) -> Result[(), String] waits {
+    let mut before = 0u64
+    for id in 1u64 .. 3 {
+        let path = "\(out).\(id)"
+        while true {
+            let pulse = exchange(h, b"", 1, b"")?
+            verify(pulse.code == 0, "producer exited before snapshot \(id)")?
+            let check = invoke(h, work, ["test", "-e", clone(path)], b"")?
+            if check.code == 0 {
+                break
+            }
+            verify(check.code == 1, "cannot test snapshot path")?
+        }
+        let data = text(h, work, prof_cmd(prof, ["snapshot", path]))?
+        let (pid, at) = prof_cut(data, id, before, rolling)?
+        before = at
+        let name = text(h, work, ["ps", "-o", "comm=", "-p", "\(pid)"])?
+        let parent = text(h, work, ["ps", "-o", "ppid=", "-p", "\(pid)"])?
+        let state = text(h, work, ["ps", "-o", "stat=", "-p", "\(pid)"])?
+        verify(
+            name != "" && parent == "\(supervisor)" && !string.starts_with(state, "Z"),
+            "expected a live producer child",
+        )?
+        run(h, work, ["kill", "-0", "\(pid)"])?
+        run(h, work, ["test", "!", "-e", clone(out)])?
+        report(h, "\(out) live pid=\(pid) id=\(id)")?
+        if id == 2 && killed {
+            verify(
+                name == "linux-x86_64"
+                    || name == "linux-arm64"
+                    || name == "qemu-aarch64-st", "unexpected workload \(name)",
+            )?
+            run(h, work, ["kill", "-KILL", "\(pid)"])?
+        }
+    }
+    prof_finish(
+        h,
+        b"",
+        if killed {
+            137u64
+        } else {
+            0u64
+        },
+    )
+}
+
+fn prof_live(
+    h: Host,
+    tool: String,
+    work: String,
+    prof: String,
+    image: String,
+) -> Result[(), String] waits {
+    let dump = text(h, ".", ["readelf", "--debug-dump=info", clone(image)])?
+    let mut found = false
+    let mut entry = string.new()
+    for line in lines(dump) {
+        if string.contains(line, "DW_AT_name") && string.contains(line, "{start}") {
+            found = true
+        }
+        if found && string.contains(line, "DW_AT_low_pc") {
+            let Some((_, pc)) = string.rsplit_once(line, " ") else {
+                return Error("missing entry address")
+            }
+            entry = clone(pc)
+            break
+        }
+    }
+    verify(entry != "", "missing startup frame")?
+    let root = text(
+        h,
+        option.unwrap(std.path.parent(image)),
+        [
+            clone(image),
+            "unwind",
+            clone(std.path.name(image)),
+            entry,
+            "0x9000",
+            "0x0",
+            "0x0",
+            "1",
+            "",
+        ],
+    )?
+    verify(root == "Root", "empty stack supplied a caller")?
+    prof_app(h, tool, work, "observer")?
+    let job =
+        #|{"Capture":{"launch":{"executable":{"Unix":[97,112,112]},"arguments":[],"record":null,
+        #|"observation":{"path":{"Unix":[111,98,115]},"tasks":true,"mem":null,
+        #|"memory":{"rss_ms":10,"near_misses":20,"threshold":80,"mem_entries":65536,"mem_rate":524288}},
+        #|"sources":{"explicit":null,"workspace":{},"foreign":null}},
+        #|"mode":{"Rolling":{"recorder_bytes":2097152,"snapshot_after_ns":null}},
+        #|"sampling":{"out":{"Unix":[111,117,116]},"freq":997,"pmu":null,"stack_bytes":null,"kernel":false},
+        #|"prof_image":{"path":{"Unix":[105,109,97,103,101]},"fd":null},"outcome":{"Unix":[114,101,115,117,108,116]}}}
+    let supervisor = prof_start(h, work, [clone(prof), job])?
+    prof_watch(h, work, [clone(prof)], supervisor, "out", true, false)?
+    verify(text(h, work, ["cat", "result"])? == "{\"Exited\":0}", "rolling capture failed")?
+    let summary = capture(h, work, [clone(image), "query", "summary", "out"], b"")?
+    for pattern in [
+        "\"capture_mode\":\"rolling\"",
+        "\"cpu_samples_evicted\":[1-9]",
+        "\"samples_total\":[1-9]",
+    ] {
+        require_match(h, summary, pattern, true)?
+    }
+    for kind in ["folded", "pprof"] {
+        let reference = capture(h, work, [clone(image), "export-\(kind)", "out"], b"")?
+        let cmd: List[
+            String,
+        ] = [clone(prof), "export", "out", "--format", clone(kind), "--out", clone(kind)]
+        run(h, work, cmd)?
+        verify(
+            !list.is_empty(reference)
+                && get(h, "\(work)/\(kind)")? == reference, "\(kind) export mismatch",
+        )?
+        verify(
+            invoke(h, work, cmd, b"")?.code != 0
+                && get(h, "\(work)/\(kind)")? == reference, "replaced existing \(kind) export",
+        )?
+    }
+    let mut damaged = get(h, "\(work)/out")?
+    list.push(mut damaged, 120)
+    put(h, "\(work)/damaged", damaged)?
+    verify(
+        invoke(
+            h,
+            work,
+            [clone(prof), "export", "damaged", "--format", "pprof", "--out", "bad"],
+            b"",
+        )?
+            .code
+            != 0,
+        "accepted damaged profile",
+    )?
+    run(h, work, ["test", "!", "-e", "bad"])
+}
+
+fn prof_sequence(
+    h: Host,
+    work: String,
+    prof: List[String],
+    out: String,
+) -> Result[(), String] waits {
+    let files = request(
+        h,
+        work,
+        ["find", ".", "-maxdepth", "1", "-name", "\(out).*", "-printf", "%f\n"],
+        ["sort", "-V"],
+        ["", "", "", ""],
+        b"",
+    )?
+    let mut paths = lines(string.lossy_utf8(expect(h, ["find", "sort"], take files, 0)?))
+    verify(list.len(paths) >= 2, "missing periodic snapshots")?
+    list.push(mut paths, clone(out))
+    let mut before = 0u64
+    let mut id = 0u64
+    for path in paths {
+        id += 1
+        let data = text(h, work, prof_cmd(prof, ["snapshot", clone(path)]))?
+        region r {
+            let doc = std.json.parse(r, data) ?=> |_| "invalid snapshot \(path)"
+            let at = prof_number(doc, "at_ns")?
+            verify(prof_number(doc, "id")? == id && at > before, "out of order snapshot \(path)")?
+            before = at
+            if path == out {
+                let q = std.json.object_field(doc, "quality") ?=> |_| "missing exit quality"
+                verify(
+                    std.json.text_field(doc, "trigger") == Ok("exit")
+                        && prof_number(q, "mem_unmatched")? == 0
+                        && prof_number(q, "mem_records_lost")? == 0,
+                    "incomplete exit snapshot",
+                )?
+            }
+        }
+    }
+    report(h, "\(out) final=\(id)")
+}
+
+fn prof_inflight(h: Host, work: String, kits: String, apps: String) -> Result[(), String] waits {
+    for target in ["linux-x86_64", "linux-arm64"] {
+        let prof = prof_runner(h, kits, target)?
+        for ending in ["exit", "kill"] {
+            let out = "\(target)-\(ending).hprof"
+            let mut cmd = prof_cmd(
+                prof,
+                [
+                    "exec", "\(apps)/\(target)",
+                    "--out",
+                    clone(out),
+                    "--mem",
+                    "--set",
+                    "host.prof.mem_rate=1",
+                    "--source-root",
+                    clone(apps),
+                    "--snapshot-ms",
+                    "300",
+                ],
+            )
+            if target == "linux-arm64" {
+                extend(mut cmd, ["--no-cpu", "--runner", clone(prof[2])])
+            }
+            let supervisor = prof_start(h, work, cmd)?
+            prof_watch(h, work, prof, supervisor, out, false, ending == "kill")?
+            prof_sequence(h, work, prof, out)?
+            if ending == "exit" {
+                prof_peak(text(h, work, prof_cmd(prof, ["peak-mem", clone(out)]))?, true)?
+                for format in ["folded", "collapsed"] {
+                    run(
+                        h,
+                        work,
+                        prof_cmd(
+                            prof,
+                            [
+                                "export",
+                                clone(out),
+                                "--format",
+                                clone(format),
+                                "--mem",
+                                "--out", "\(target).\(format)",
+                            ],
+                        ),
+                    )?
+                }
+                run(h, work, ["cmp", "\(target).folded", "\(target).collapsed"])?
+                run(
+                    h,
+                    work,
+                    ["grep", "-Fx", "local/app@1/main/main 105024000", "\(target).folded"],
+                )?
+            }
+            verify(
+                text(
+                    h,
+                    work,
+                    ["find", ".", "-maxdepth", "1", "-name", ".prof-*", "-o", "-name", ".hirsel-*"],
+                )?
+                    == "",
+                "leaked capture files",
+            )?
+        }
+    }
+    run(h, work, ["cmp", "linux-x86_64.folded", "linux-arm64.folded"])
+}

@@ -30,5 +30,5 @@ EOF
 ```
 
 The command prints the scratch path. Keep `run.hprof` and `mem.hprof`
-for the [target checks](../../prof/tests/targets.sh). Each invocation uses a
+for the [target checks](../../prof/README.md#release-kits). Each invocation uses a
 fresh directory because the profiler refuses to overwrite a capture.

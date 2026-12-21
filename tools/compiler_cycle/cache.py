@@ -121,14 +121,21 @@ def stage_hirsel(target: Path, *, root: Path, seed: Path, tasks_shell: bytes | N
         if place_client is not None:
             cmd.extend(["--place-client", local(place_client)])
 
-        profiler = (target == native_cli_dir(root) and (root / "tools/prof/build.sh").is_file()
+        profiler = (target == native_cli_dir(root) and (root / "runtime/tests/driver/prof.hirsel").is_file()
                     and sys.platform == "linux" and platform.machine() == "x86_64")
         if profiler:
             shell_dir = Path(staging.enter_context(tempfile.TemporaryDirectory(dir=root, prefix=".prof-shell-")))
-            build = subprocess.run(["bash", "tools/prof/build.sh", cmd[0], str(shell_dir.relative_to(root))], cwd=root,
-                                   env=dict(os.environ, PATH=os.environ.get("PATH") or os.defpath), capture_output=True, text=True)
-            if build.returncode:
-                raise Refused(f"profiler shell build failed: {build.stderr.strip()}")
+            out = shell_dir.relative_to(root)
+            rt_build = str(out / "rt-build")
+            steps = (
+                [str(seed), "build", "compiler/hirsel-runtime-build", "--frozen", "-o", rt_build],
+                ["bash", "runtime/build.sh", "--prof", rt_build, "shell", str(out)],
+            )
+            for step in steps:
+                build = subprocess.run(step, cwd=root, env=dict(os.environ, HIRSEL=str(seed)),
+                                       capture_output=True, text=True)
+                if build.returncode:
+                    raise Refused(f"profiler shell build failed: {build.stderr.strip()}")
             cmd.extend(["--prof-shell", str(shell_dir.relative_to(root) / "prof-shell")])
         proc = subprocess.run(cmd, cwd=root, capture_output=True, text=True)
     if proc.returncode != 0:

@@ -1,0 +1,329 @@
+fn prof_targets_list() -> List[String] {
+    ["linux-x86_64", "linux-arm64", "darwin-arm64"]
+}
+
+fn profiler(h: Host, work: String, tool: String, args: List[String]) -> Result[(), String] waits {
+    let n = list.len(args)
+    let name = args[0]
+    let mut paths: List[String] = []
+    for arg in list.slice(args, 1, n) {
+        if string.is_empty(arg) {
+            list.push(mut paths, "")
+        } else {
+            list.push(mut paths, absolute(h, arg)?)
+        }
+    }
+    if (name == "build" || name == "shell") && n <= 2 {
+        let out = if n == 1 {
+            absolute(h, "target")?
+        } else {
+            clone(paths[0])
+        }
+        return prof_shell(h, tool, out, name == "build")
+    }
+    if name == "compile" && n == 3 {
+        return prof_compile(h, paths[0], paths[1])
+    }
+    if name == "kits" && n == 5 {
+        prof_compile(h, paths[0], work)?
+        for target in prof_targets_list() {
+            if target == "linux-x86_64" || paths[2] != "" {
+                prof_link(h, tool, work, target, paths[1], paths[2], paths[3])?
+            }
+        }
+        return Ok(())
+    }
+    if name == "workloads" && n == 5 {
+        return prof_workloads(h, paths[0], paths[1], paths[2], paths[3])
+    }
+    if name == "targets" && n == 5 {
+        return prof_targets(h, work, paths)
+    }
+    if name == "sources" && (n == 4 || n == 5) {
+        return prof_sources(h, work, paths)
+    }
+    if name == "live" && n == 3 {
+        return prof_live(h, tool, work, paths[0], paths[1])
+    }
+    if name == "snapshots" && n == 2 {
+        return prof_snapshots(h, tool, work, paths[0])
+    }
+    if name == "inflight" && n == 3 {
+        return prof_inflight(h, work, paths[0], paths[1])
+    }
+    Error(
+        "expected prof build, shell, compile, kits, workloads, live, snapshots, sources, targets or inflight with matching arguments",
+    )
+}
+
+fn prof_shell(h: Host, tool: String, out: String, laws: bool) -> Result[(), String] waits {
+    run(h, ".", ["mkdir", "-p", clone(out)])?
+    let obj = "\(out)/prof.o"
+    binary(
+        h,
+        ".",
+        [
+            clone(tool),
+            "--runtime-build",
+            "--emit=obj",
+            "tools/prof/native",
+            "tools/prof/embedded.hirsel",
+        ],
+        b"",
+        obj,
+    )?
+    run(
+        h,
+        ".",
+        [
+            "cc",
+            "-no-pie",
+            "-Wl,--defsym,main=hirsel_core_prof_main,-z,noexecstack",
+            clone(obj),
+            "-o", "\(out)/prof-shell",
+        ],
+    )?
+    if laws {
+        binary(
+            h,
+            ".",
+            [
+                clone(tool),
+                "--runtime-build",
+                "--emit=obj",
+                "--entry=hirsel_core_prof_laws",
+                "tools/prof/tests/ring.hirsel",
+            ],
+            b"", "\(out)/prof-law.o",
+        )?
+        run(
+            h,
+            out,
+            [
+                "cc",
+                "-no-pie",
+                "-nostartfiles",
+                "-Wl,-e,hirsel_core_prof_laws,-z,noexecstack",
+                "prof-law.o",
+                obj,
+                "-o",
+                "prof-law",
+            ],
+        )?
+        run(h, out, ["./prof-law"])?
+    }
+    Ok(())
+}
+
+fn prof_frame(mut data: Bytes, value: Bytes) {
+    list.put_word_le(mut data, int.narrow::[u64, u32](list.len(value)))
+    list.append(mut data, value)
+}
+
+fn prof_package(h: Host, dir: String, mut package: Bytes) -> Result[(), String] waits {
+    let mut files = lines(
+        text(h, dir, ["find", ".", "-maxdepth", "1", "-name", "*.hirsel", "-printf", "%f\n"])?,
+    )
+    extend(mut files, ["hirsel.hdata", "hirsel.lock"])
+    list.sort_ordered(mut files)
+    for name in files {
+        if !string.contains(name, "_laws.") && !string.contains(name, "_laws-") {
+            prof_frame(mut package, string.as_bytes(name))
+            prof_frame(mut package, get(h, "\(dir)/\(name)")?)
+        }
+    }
+    Ok(())
+}
+
+fn prof_compile(h: Host, kit: String, work: String) -> Result[(), String] waits {
+    run(h, ".", ["mkdir", "-p", clone(work)])?
+    run(h, ".", ["cp", "-R", "\(kit)/toolchain/compiler", clone(work)])?
+    let root = "\(work)/compiler/hirsel-compiler"
+    run(h, root, ["chmod", "u+w", "main.hirsel", "native_object.hirsel"])?
+    run(h, ".", ["cp", "tools/prof/cross/emit.hirsel", "\(root)/main.hirsel"])?
+    let mut source = get(h, "\(root)/native_object.hirsel")?
+    list.append(mut source, get(h, "tools/prof/cross/arm.hirsel")?)
+    put(h, "\(root)/native_object.hirsel", source)?
+    run(
+        h, "\(work)/compiler",
+        ["\(kit)/hirsel", "build", "hirsel-compiler", "--frozen", "-o", "emit"],
+    )?
+    let standard = get(h, "\(kit)/toolchain/std@1.capture")?
+    let mut package: Bytes = []
+    list.put_word_le(mut package, list.len(standard))
+    list.append(mut package, standard)
+    prof_package(h, "core/hosts/prof_image", mut package)?
+    put(h, "\(work)/package", package)
+}
+
+fn prof_link(
+    h: Host,
+    tool: String,
+    work: String,
+    target: String,
+    lib: String,
+    sdk: String,
+    out: String,
+) -> Result[(), String] waits {
+    let dest = "\(out)/\(target)/libexec/hirsel"
+    run(h, ".", ["mkdir", "-p", clone(dest)])?
+    binary(
+        h,
+        work,
+        ["./compiler/emit", clone(target)],
+        get(h, "\(work)/package")?, "\(work)/reader.o",
+    )?
+    let (os, arch) = option.unwrap(string.split_once(target, "-"))
+    let archive = "\(lib)/libhirsel_rt_\(os)_\(arch).a"
+    let rt: List[String] = [clone(tool), "--runtime-build", "--target=\(target)", "--emit=obj"]
+    let mut supervisor = clone(rt)
+    if os == "darwin" {
+        list.push(mut supervisor, "tools/prof/darwin.hirsel")
+    } else {
+        extend(mut supervisor, ["tools/prof/native", "tools/prof/linked.hirsel"])
+    }
+    binary(h, ".", supervisor, b"", "\(work)/supervisor.o")?
+    if arch == "arm64" {
+        let launcher = "runtime/hirsel-launcher-shell"
+        let mut host_cmd = clone(rt)
+        extend(
+            mut host_cmd,
+            ["\(launcher)/native", "\(launcher)/\(os)", "\(launcher)/archive.hirsel"],
+        )
+        if os == "linux" {
+            list.push(mut host_cmd, "\(launcher)/arm64.hirsel")
+            for suffix in ["", "_linux", "_arm64", "_linux_arm64"] {
+                list.push(mut host_cmd, "tools/self-hosting/prepared_host\(suffix).hirsel")
+            }
+        }
+        extend(
+            mut host_cmd,
+            ["runtime/kit/prepared_arm64/host.hirsel", "runtime/kit/prepared_arm64/\(os).hirsel"],
+        )
+        binary(h, ".", host_cmd, b"", "\(work)/host.o")?
+    }
+    let exe = "\(dest)/prof"
+    if os == "darwin" {
+        run(
+            h,
+            work,
+            [
+                "ld64.lld-21",
+                "-arch",
+                "arm64",
+                "-platform_version",
+                "macos",
+                "26",
+                "26",
+                "-no_fixup_chains",
+                "-e",
+                "_hirsel_core_prof_main",
+                "supervisor.o",
+                "reader.o",
+                "host.o",
+                archive,
+                clone(sdk),
+                "-o",
+                clone(exe),
+            ],
+        )?
+    } else {
+        run(
+            h,
+            work,
+            ["llvm-objcopy-21", "--keep-global-symbol=hirsel_core_prof_main", "supervisor.o"],
+        )?
+        let mut cc: List[String] = [compiler_for(arch)]
+        if arch == "arm64" {
+            let asm = text(h, ".", ["cat", "runtime/kit/prepared_entry_arm64_linux.s"])?
+            let Some((_, rest)) = string.split_once(asm, ".globl hirsel_sigreturn") else {
+                return Error("missing sigreturn")
+            }
+            let Some((code, _)) = string.split_once(rest, ".macro slot") else {
+                return Error("missing slot boundary")
+            }
+            run_assembler(h, work, ".globl hirsel_sigreturn\(code)")?
+            extend(mut cc, ["-Wl,-Ttext-segment=0x800000", "host.o", "sys.o"])
+        } else {
+            run(
+                h,
+                work,
+                ["llvm-objcopy-21", "--redefine-sym", "main=hirsel_core_prof_entry", "reader.o"],
+            )?
+        }
+        extend(
+            mut cc,
+            [
+                "-static",
+                "-no-pie",
+                "-Wl,--defsym,main=hirsel_core_prof_main,-z,noexecstack",
+                "supervisor.o",
+                "reader.o",
+                archive,
+                "-o",
+                clone(exe),
+            ],
+        )
+        run(h, work, cc)?
+    }
+    run(h, work, ["chmod", "500", exe])
+}
+
+fn run_assembler(h: Host, work: String, src: String) -> Result[(), String] waits {
+    let _ = capture(h, work, ["aarch64-linux-gnu-as", "-o", "sys.o"], string.as_bytes(src))?
+    Ok(())
+}
+
+fn prof_workloads(
+    h: Host,
+    compiler: String,
+    shells: String,
+    cli: String,
+    out: String,
+) -> Result[(), String] waits {
+    run(h, ".", ["mkdir", clone(out)])?
+    run(h, ".", ["cp", "tools/prof/tests/alloc.hirsel", "\(out)/main.hirsel"])?
+    let manifest =
+        #|pkg_v1.Package(
+        #|    name: "local/app", version: "1.0.0", min_hirsel: "0.6.0", charge: ChargeV1,
+        #|    sources: [("main.hirsel", "main")],
+        #|    dependencies: [("std", Toolchain(package: "std", major: 1, authority: []))],
+        #|    program: Some(Program(grants: Some([Stdout]))),
+        #|)
+    save(h, "\(out)/hirsel.hdata", "\(manifest)\n")?
+    run(h, out, [clone(cli), "lock", "."])?
+    let mut package: Bytes = []
+    prof_package(h, out, mut package)?
+    put(h, "\(out)/capture", package)?
+    let standard = get(h, "\(option.unwrap(std.path.parent(cli)))/toolchain/std@1.capture")?
+    for target in prof_targets_list() {
+        let path = "\(shells)/\(target)/toolchain/empty-shell"
+        let mut input = get(h, path)?
+        let size = list.len(input)
+        let descriptor = text(h, ".", ["cat", "\(path).descriptor"])?
+        list.append(mut input, standard)
+        list.append(mut input, package)
+        binary(
+            h,
+            out,
+            [
+                clone(compiler),
+                "standalone",
+                "--package",
+                ".",
+                std.sha256.hex(package),
+                "--std", "\(list.len(standard))",
+                std.sha256.hex(standard),
+                "--shell", "\(size)",
+                "--descriptor",
+                descriptor,
+            ],
+            input, "\(out)/\(target)",
+        )?
+        if string.starts_with(target, "linux-") {
+            run(h, out, ["chmod", "+x", clone(target)])?
+        }
+        run(h, out, ["file", clone(target)])?
+    }
+    Ok(())
+}

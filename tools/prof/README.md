@@ -11,19 +11,26 @@ From the repository root, set `RT_BUILD` to an existing native
 be absolute paths. The old seed needs one generation to learn the profiler pin.
 
 ```sh
-export RT_BUILD
-bash tools/prof/build.sh
+export HIRSEL="$SEED"
+bash runtime/build.sh --prof "$RT_BUILD" build
 "$SEED" self-host stage --out target/seed-prof
 target/seed-prof/hirsel self-host stage --prof-shell target/prof-shell --out target/release-prof
 target/release-prof/hirsel self-host prof
 target/release-prof/hirsel self-host prof-image
 cmp target/prof target/release-prof/toolchain/libexec/hirsel/prof
-bash tools/prof/tests/live.sh
+bash runtime/build.sh --prof "$RT_BUILD" live target/prof target/prof-image
 ```
 
 Run the [native toolchain gate](../tests/prof-gate/README.md) with the staged CLI to verify attach, capture, readers and exports.
 
-The build script runs the bare ring checks. To run the checked laws outside
+The [native driver](../../runtime/tests/driver/prof.hirsel) builds the
+profiler shell and runs the bare ring checks. The runtime bootstrap compiles
+the driver with standard streams and a restricted environment. The Linux
+process host owns the pipes for the live tests. Use `shell OUT` for staging
+without the ring checks, or `compile KIT WORK` to prepare just the reader
+compiler and its package in a fresh directory.
+
+To run the checked laws outside
 the parent hosts workspace, copy the package to an empty directory.
 
 ```sh
@@ -48,15 +55,16 @@ standalone `libexec/hirsel/prof` in each kit. The kit manifest covers the
 profiler through the tarball SHA-256. To rebuild just those images, use
 
 ```sh
-bash tools/prof/build_3target.sh "$EXTRACTED_X86_KIT" "$RT_BUILD" "$ARCHIVES" "$LIBSYSTEM_TBD" "$OUTPUT"
-bash tools/prof/tests/workloads.sh "$DIRECT_COMPILER" "$SHELL_KITS" "$SEED" target/prof-workloads
-bash tools/prof/tests/inflight.sh "$OUTPUT" target/prof-workloads
-bash tools/prof/tests/targets.sh "$OUTPUT" target/prof-image spin.hprof memory.hprof
-bash tools/prof/tests/snapshots.sh "$OUTPUT/linux-x86_64/libexec/hirsel/prof"
-bash tools/prof/tests/sources.sh "$OUTPUT/linux-x86_64/libexec/hirsel/prof" target/release-prof/hirsel "$SPIN_PACKAGE"
+HIRSEL="$EXTRACTED_X86_KIT/hirsel" bash runtime/build.sh --prof "$RT_BUILD" kits "$EXTRACTED_X86_KIT" "$ARCHIVES" "$LIBSYSTEM_TBD" "$OUTPUT"
+bash runtime/build.sh --prof "$RT_BUILD" workloads "$DIRECT_COMPILER" "$SHELL_KITS" "$SEED" target/prof-workloads
+bash runtime/build.sh --prof "$RT_BUILD" inflight "$OUTPUT" target/prof-workloads
+bash runtime/build.sh --prof "$RT_BUILD" targets "$OUTPUT" target/prof-image spin.hprof memory.hprof
+bash runtime/build.sh --prof "$RT_BUILD" snapshots "$OUTPUT/linux-x86_64/libexec/hirsel/prof"
+bash runtime/build.sh --prof "$RT_BUILD" sources "$OUTPUT/linux-x86_64/libexec/hirsel/prof" target/release-prof/hirsel "$SPIN_PACKAGE"
 ```
 
-The cross build emits objects for the same checked reader and links them with
+An empty `LIBSYSTEM_TBD` selects Linux x86-64 alone. With the SDK stub,
+the cross build emits objects for the same checked reader and links them with
 the target runtime. The Linux binaries use static libc. Darwin links libSystem.
 The pinned release CLIs predate the `prof` subcommand. Invoke the installed
 executable directly, with `--cli /absolute/path/to/hirsel` before `run` for
@@ -146,7 +154,7 @@ repository root, using the staged compiler and profiler shell above, run
 bash runtime/hirsel-direct-shells/build.sh target/observe "$SEED" x86_64 --profile
 target/release-prof/hirsel self-host stage --prof-shell target/prof-shell \
     --tasks-shell target/observe/sim.shell --out target/observer
-bash tools/prof/tests/sources.sh target/release-prof/toolchain/libexec/hirsel/prof \
+bash runtime/build.sh --prof "$RT_BUILD" sources target/release-prof/toolchain/libexec/hirsel/prof \
     target/release-prof/hirsel tools/tests/prof-gate/spin target/observer/hirsel
 ```
 
@@ -161,7 +169,7 @@ The Capture job's `launch.observation` supplies `HIRSEL_PROFILE` and
 does not synthesize counters for an ordinary run or an absent producer.
 Use a fresh path. The diagnostic runtime creates it exclusively with mode
 0600, buffers records in memory and flushes at shutdown. The complete
-`Capture` job is in [the source test](tests/sources.sh).
+`Capture` job is in [the source test](../../runtime/tests/driver/prof_reports.hirsel).
 
 `prof units --json` exposes `task_costs` by runtime task ID. Kinds 1–5
 record task creation, state, dispatch and wake edges. Kind 27 carries

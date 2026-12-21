@@ -124,14 +124,90 @@ fn rewind_file(fd: u64) -> u64 noalloc {
     n
 }
 
+// A zero split opens one interactive child. Other commands can run between
+// reads so tests can inspect a capture before the producer exits.
+@private_kernel
+fn interactive(socket: u64, env: u64, args: u64, live: u64, header: u64) noalloc {
+    require(rt.load64(live) == 0)
+    let input = rt.stack_alloc(8, 8)
+    let output = rt.stack_alloc(8, 8)
+    require(rt.syscall(293, input, 0x80000) == 0 && rt.syscall(293, output, 0x80000) == 0)
+    let pid = start(args + 40, env, rt.load64(args), rt.load32(input), rt.load32(output + 4), 2, 0)
+    let rx = rt.syscall(3, rt.load32(input))
+    let tx = rt.syscall(3, rt.load32(output + 4))
+    rt.store64(live, pid)
+    rt.store64(live + 8, rt.load32(input + 4))
+    rt.store64(live + 16, rt.load32(output))
+    if pid == 0 {
+        let a = rt.syscall(3, rt.load64(live + 8))
+        let b = rt.syscall(3, rt.load64(live + 16))
+    }
+    rt.store64(header, pid)
+    transfer(socket, header, 24, true)
+}
+
+@private_kernel
+fn finish(live: u64) -> u64 noalloc {
+    let tx = rt.syscall(3, rt.load64(live + 8))
+    let fd = rt.load64(live + 16)
+    let buf = rt.stack_alloc(4096, 8)
+    let mut more = true
+    while more {
+        let n = rt.syscall(0, fd, buf, 4096)
+        require(n <= 4096 || n == 0 - 4)
+        more = n != 0
+    }
+    let rx = rt.syscall(3, fd)
+    let status = join_child(rt.load64(live))
+    rt.store64(live, 0)
+    status
+}
+
+@private_kernel
+fn control(socket: u64, live: u64, header: u64) noalloc {
+    let op = rt.load64(header + 8)
+    let size = rt.load64(header + 16)
+    rt.zero(header, 24)
+    if op == 1 {
+        require(rt.load64(live) != 0)
+        let line = rt.stack_alloc(4096, 8)
+        let mut n = 0
+        let mut more = true
+        while more {
+            require(n < 4096)
+            let got = rt.syscall(0, rt.load64(live + 16), line + n, 1)
+            if got == 0 {
+                rt.store64(header, 1)
+                more = false
+            } else if got != 0 - 4 {
+                require(got == 1)
+                more = rt.load8(line + n) != 10
+                n = n + 1
+            }
+        }
+        rt.store64(header + 8, n)
+        transfer(socket, header, 24, true)
+        transfer(socket, line, n, true)
+    } else {
+        require(op == 2 && size <= 4096)
+        if rt.load64(live) != 0 {
+            copy_stream(socket, rt.load64(live + 8), size)
+            rt.store64(header, finish(live))
+        } else {
+            require(size == 0)
+        }
+        transfer(socket, header, 24, true)
+    }
+}
+
 // The length-delimited argument block contains cwd, paths for 7..10,
 // producer argv and consumer argv. Both argv lists have a null sentinel.
 @private_kernel
-fn command(socket: u64, env: u64, header: u64) noalloc {
+fn command(socket: u64, env: u64, header: u64, live: u64) noalloc {
     let n = rt.load64(header)
     let split = rt.load64(header + 8)
     let size = rt.load64(header + 16)
-    require(n > 0 && n <= 1048576 && split > 5 && split < 1024 && size <= 268435456)
+    require(n > 0 && n <= 1048576 && (split == 0 || split > 5) && split < 1024 && size <= 268435456)
     let block = c.malloc(n)
     require(block != 0)
     transfer(socket, block, n, false)
@@ -154,6 +230,19 @@ fn command(socket: u64, env: u64, header: u64) noalloc {
     }
     require(count > split)
     rt.store64(args + 8 * count, 0)
+    if split == 0 {
+        require(count > 5 && size == 0)
+        interactive(socket, env, args, live, header)
+    } else {
+        synchronous(socket, env, header, args, count)
+    }
+    c_void.free(block)
+}
+
+@private_kernel
+fn synchronous(socket: u64, env: u64, header: u64, args: u64, count: u64) noalloc {
+    let split = rt.load64(header + 8)
+    let size = rt.load64(header + 16)
     let source = c.tmpfile()
     let target = c.tmpfile()
     let diagnostics = c.tmpfile()
@@ -183,7 +272,6 @@ fn command(socket: u64, env: u64, header: u64) noalloc {
     transfer(socket, header, 24, true)
     copy_stream(out, socket, len)
     copy_stream(err, socket, errors)
-    c_void.free(block)
     let left = c.fclose(source)
     let right = c.fclose(target)
     let closed = c.fclose(diagnostics)
@@ -203,6 +291,8 @@ pub fn hirsel_core_test_main(argc: u64, argv: u64, env: u64) -> u64 noalloc {
     let driver = start(words, env, 0, other, other, 2, 0)
     let closed = rt.syscall(3, other)
     c_void.free(words)
+    let live = rt.stack_alloc(24, 8)
+    rt.zero(live, 24)
     let header = rt.stack_alloc(24, 8)
     let mut more = true
     while more {
@@ -213,12 +303,17 @@ pub fn hirsel_core_test_main(argc: u64, argv: u64, env: u64) -> u64 noalloc {
             require(got <= 24)
             transfer(fd, header + got, 24 - got, false)
             // An empty argument block forwards the driver's output to the calling process.
-            if rt.load64(header) == 0 {
+            if rt.load64(header) == 0 && rt.load64(header + 8) != 0 {
+                control(fd, live, header)
+            } else if rt.load64(header) == 0 {
                 copy_stream(fd, 1, rt.load64(header + 16))
             } else {
-                command(fd, env, header)
+                command(fd, env, header, live)
             }
         }
+    }
+    if rt.load64(live) != 0 {
+        let status = finish(live)
     }
     join_child(driver)
 }

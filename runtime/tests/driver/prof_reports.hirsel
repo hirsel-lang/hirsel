@@ -1,0 +1,562 @@
+const PROF_SPIN: String = "local/app@1/main/spin"
+
+fn prof_cmd(base: List[String], args: List[String]) -> List[String] {
+    let mut cmd = clone(base)
+    extend(mut cmd, args)
+    cmd
+}
+
+fn prof_runner(h: Host, kits: String, target: String) -> Result[List[String], String] waits {
+    let exe = "\(kits)/\(target)/libexec/hirsel/prof"
+    if target == "linux-arm64" {
+        let qemu = text(h, ".", ["which", "qemu-aarch64-static"])?
+        let prefix = variable(h, "QEMU_LD_PREFIX", "/usr/aarch64-linux-gnu")
+        return Ok(["env", "QEMU_LD_PREFIX=\(prefix)", qemu, exe])
+    }
+    Ok([exe])
+}
+
+fn prof_peak(data: String, inflight: bool) -> Result[(), String] {
+    region r {
+        let doc = std.json.parse(r, data) ?=> |_| "invalid memory report"
+        let q = std.json.object_field(doc, "quality") ?=> |_| "missing memory quality"
+        verify(
+            prof_number(q, "live_bytes")? == 0 && prof_number(q, "peak_live_bytes")? == 525920,
+            "incorrect peak memory",
+        )?
+        if inflight {
+            verify(
+                prof_number(q, "mem_records")? == 800 && prof_number(q, "mem_stacks")? == 400,
+                "incomplete allocation counts",
+            )?
+        } else {
+            verify(
+                std.json.text_field(q, "mem_provider") == Ok("direct_allocator")
+                    && prof_number(q, "mem_records_lost")? == 0
+                    && prof_number(q, "mem_unmatched")? == 0,
+                "missing allocator events",
+            )?
+        }
+    }
+    for needle in [
+        "\"heap\",200,105017600",
+        "\"arena\",200,6400",
+        "\"local/app@1/main/main\",\"main.hirsel\",1",
+    ] {
+        verify(string.contains(data, needle), "missing memory row \(needle)")?
+    }
+    Ok(())
+}
+
+fn prof_targets(h: Host, work: String, paths: List[String]) -> Result[(), String] waits {
+    run(h, work, ["cp", clone(paths[2]), "cpu"])?
+    run(h, work, ["cp", clone(paths[3]), "mem"])?
+    for kind in ["folded", "pprof"] {
+        binary(h, work, [clone(paths[1]), "export-\(kind)", "cpu"], b"", "\(work)/ref-\(kind)")?
+        run(h, work, ["test", "-s", "ref-\(kind)"])?
+    }
+    for target in ["linux-x86_64", "linux-arm64"] {
+        let prof = prof_runner(h, paths[0], target)?
+        let check = capture(h, work, prof_cmd(prof, ["self-check"]), b"")?
+        require_match(h, check, "\"pid\":[1-9][0-9]*,\"cpu_ns\":[0-9]+,\"elapsed_ns\":[1-9]", true)?
+        for name in ["summary", "top", "source", "memory"] {
+            let args: List[String] = match name {
+                "source" => ["annotate", "cpu", PROF_SPIN],
+                "memory" => ["peak-mem", "mem"],
+                _ => [clone(name), "cpu"],
+            }
+            let raw = capture(h, work, prof_cmd(prof, args), b"")?
+            let data = string.lossy_utf8(raw)
+            match name {
+                "source" => verify(
+                    string.contains(data, "\"source\":\"pub fn spin("),
+                    "missing spin source",
+                )?,
+                "memory" => prof_peak(data, false)?,
+                "top" => verify(string.contains(data, PROF_SPIN), "spin missing from top")?,
+                _ => verify(string.contains(data, "\"samples_lost\":0"), "lost CPU samples")?,
+            }
+            put(h, "\(work)/\(target).\(name)", raw)?
+        }
+        run(h, work, prof_cmd(prof, ["snapshot", "mem", "--out", "\(target).snapshot"]))?
+        verify(
+            string.contains(text(h, work, ["cat", "\(target).snapshot"])?, "\"memory\":"),
+            "missing snapshot memory",
+        )?
+        for kind in ["folded", "pprof"] {
+            run(
+                h,
+                work,
+                prof_cmd(
+                    prof,
+                    ["export", "cpu", "--format", clone(kind), "--out", "\(target).\(kind)"],
+                ),
+            )?
+            run(h, work, ["cmp", "ref-\(kind)", "\(target).\(kind)"])?
+        }
+    }
+    for name in ["summary", "top", "source", "memory", "snapshot"] {
+        run(h, work, ["cmp", "linux-x86_64.\(name)", "linux-arm64.\(name)"])?
+    }
+    run(
+        h,
+        work,
+        [
+            "sha256sum",
+            "ref-folded",
+            "ref-pprof",
+            "linux-x86_64.summary",
+            "linux-x86_64.top",
+            "linux-x86_64.memory",
+            "linux-x86_64.snapshot",
+        ],
+    )
+}
+
+fn prof_sources(h: Host, work: String, paths: List[String]) -> Result[(), String] waits {
+    let prof = paths[0]
+    let cli = paths[1]
+    run(h, work, ["mkdir", "app", "edited"])?
+    run(h, work, ["cp", "\(paths[2])/hirsel.hdata", "\(paths[2])/main.hirsel", "app/"])?
+    run(h, work, [clone(cli), "lock", "app"])?
+    run(h, work, [clone(cli), "build", "app", "--frozen", "-o", "spin"])?
+    verify(
+        string.contains(text(h, work, ["readelf", "-SW", "spin"])?, ".debug_hirsel_source_digests"),
+        "missing source digests",
+    )?
+    let mut edited = string.new()
+    std.string.push_replaced(
+        mut edited,
+        string.lossy_utf8(get(h, "\(work)/app/main.hirsel")?),
+        "spin(n:",
+        "other(n:",
+    )
+    save(h, "\(work)/edited/main.hirsel", edited)?
+    for tree in ["app", "edited"] {
+        run(
+            h,
+            work,
+            [clone(prof), "exec", "./spin", "--source-root", clone(tree), "--out", "\(tree).hprof"],
+        )?
+        let data = text(h, work, [clone(prof), "annotate", "\(tree).hprof", PROF_SPIN])?
+        if tree == "app" {
+            verify(
+                string.contains(data, "\"source\":\"pub fn spin("),
+                "matching source unavailable",
+            )?
+        } else {
+            verify(
+                string.contains(data, "\"source_stale\":1")
+                    && string.contains(data, "\"source\":null"),
+                "stale source accepted",
+            )?
+        }
+    }
+    run(h, work, [clone(cli), "build", "app", "--report-frames", "-o", "reported"])?
+    let remark =
+        #|[["local/app@1/main/spin","local/app@1/main/spin","main.hirsel",13,1,"stack_frame","kept",1,{"bytes":48}]]
+    save(h, "\(work)/remark.json", remark)?
+    let notes = text(h, work, ["readelf", "-n", "reported"])?
+    let mut id = string.new()
+    for line in lines(notes) {
+        if let Some((_, value)) = string.split_once(line, "Build ID: ") {
+            id = clone(string.trim(value))
+        }
+    }
+    let n = list.len(string.as_bytes(id))
+    verify(n > 2, "missing build ID")?
+    let candidate = ".build-id/\(string.slice(id, 0, 2))/\(string.slice(id, 2, n)).debug"
+    run(h, work, ["test", "-s", clone(candidate)])?
+    let sampling: List[
+        String,
+    ] = [
+        "--pmu",
+        "cpu-clock",
+        "--set",
+        "host.prof.cpu_hz=199",
+        "--set",
+        "host.prof.stack_bytes=4096",
+    ]
+    run(
+        h,
+        work,
+        prof_cmd([clone(cli), "prof", "run", "app", "--out", "automatic.hprof"], sampling),
+    )?
+    for kind in ["summary", "top", "annotate"] {
+        let mut cmd: List[String] = [clone(cli), "prof", clone(kind), "automatic.hprof"]
+        if kind == "annotate" {
+            list.push(mut cmd, PROF_SPIN)
+        }
+        list.push(mut cmd, "--json")
+        let sha = if kind == "summary" {
+            checksum(h, "\(work)/\(candidate)")?
+        } else {
+            ""
+        }
+        prof_report(kind, text(h, work, cmd)?, sha)?
+    }
+    run(
+        h,
+        work,
+        [
+            "llvm-objcopy",
+            "--add-section",
+            ".debug_hirsel_remarks=remark.json",
+            "reported",
+            "matched.debug",
+        ],
+    )?
+    let base: List[String] = [clone(prof), "--cli", clone(cli), "run", "app", "--debug"]
+    run(
+        h,
+        work,
+        prof_cmd(
+            prof_cmd(base, ["matched.debug", "--source-root", "app", "-o", "matched.hprof"]),
+            sampling,
+        ),
+    )?
+    let matched = text(h, work, [clone(prof), "annotate", "matched.hprof", PROF_SPIN, "--json"])?
+    prof_report("matched", matched, checksum(h, "\(work)/matched.debug")?)?
+    let wrong = invoke(
+        h,
+        work,
+        prof_cmd(prof_cmd(base, [clone(cli), "-o", "wrong.hprof"]), sampling),
+        b"",
+    )?
+    verify(
+        wrong.code != 0
+            && string.contains(
+                string.lossy_utf8(wrong.diagnostics),
+                "detached debug does not match",
+            ),
+        "wrong debug identity refusal",
+    )?
+    run(h, work, ["test", "!", "-e", "wrong.hprof"])?
+    verify(
+        text(h, work, ["find", ".", "-maxdepth", "1", "-name", ".hirsel-prof-*"])? == "",
+        "leaked profiler staging",
+    )?
+    report(h, "Verified source digests, detached remarks, perf buffers and identity refusal")?
+    if list.len(paths) == 4 {
+        prof_controls(h, work, paths[3])?
+    }
+    Ok(())
+}
+
+fn prof_report(kind: String, data: String, sha: String) -> Result[(), String] {
+    region r {
+        let doc = std.json.parse(r, data) ?=> |_| "invalid \(kind) report"
+        let report = std.json.object_field(doc, "result") ?=> |_| "missing \(kind) result"
+        if kind == "summary" || kind == "matched" {
+            let q = std.json.object_field(report, "quality") ?=> |_| "missing \(kind) quality"
+            verify(
+                std.json.text_field(q, "sidecar_sha256") == Ok(clone(sha))
+                    && prof_number(q, "samples_total")? > 0
+                    && prof_number(q, "samples_lost")?
+                        == 0, "wrong \(kind) sidecar or sample counts",
+            )?
+            if kind == "summary" {
+                return Ok(())
+            }
+            let buffers = std.json.object_field(q, "perf_buffers") ?=> |_| "missing perf buffers"
+            verify(
+                prof_number(q, "profiler_cpu_ns")? > 0
+                    && prof_number(buffers, "peak_rings")? == 1
+                    && prof_number(buffers, "peak_mapped_bytes")?
+                        > prof_number(buffers, "data_bytes_per_ring")?
+                    && prof_number(buffers, "peak_pending_bytes")? > 0,
+                "invalid perf buffer measurements",
+            )?
+        }
+        let result = std.json.object_field(report, "result") ?=> |_| "missing \(kind) data"
+        let rows = std.json.array_field(result, "rows") ?=> |_| "missing \(kind) rows"
+        for i in 0u64 .. option.unwrap(std.json.array_len(rows)) {
+            let row = option.unwrap(std.json.array_get(rows, i))
+            if kind == "top" {
+                if std.json.text_field(row, "function") == Ok(PROF_SPIN)
+                    && prof_number(row, "sample_count")? > 0 {
+                    return Ok(())
+                }
+                continue
+            }
+            if let Error(_) = std.json.text_field(row, "source") {
+                continue
+            }
+            if kind == "annotate" && std.json.u64_field(row, "line") != Ok(13) {
+                continue
+            }
+            let Ok(remarks) = std.json.array_field(row, "remarks") else {
+                continue
+            }
+            for j in 0u64 .. option.unwrap(std.json.array_len(remarks)) {
+                let item = option.unwrap(std.json.array_get(remarks, j))
+                if kind == "annotate"
+                    && std.json.text_field(item, "kind") == Ok("direct_cost")
+                    && prof_number(item, "count")? > 0 {
+                    return Ok(())
+                }
+                if kind == "matched" && std.json.text_field(item, "kind") == Ok("stack_frame") {
+                    let Ok(llvm) = std.json.object_field(item, "llvm") else {
+                        continue
+                    }
+                    if std.json.u64_field(llvm, "bytes") == Ok(48) {
+                        return Ok(())
+                    }
+                }
+            }
+        }
+        Error("no matching \(kind) row")
+    }
+}
+
+fn prof_path(path: String) -> String {
+    let mut parts: List[String] = []
+    for byte in string.as_bytes(path) {
+        list.push(mut parts, "\(byte)")
+    }
+    "{\"Unix\":[\(joined(parts, ","))]}"
+}
+
+fn prof_controls(h: Host, work: String, cli: String) -> Result[(), String] waits {
+    run(h, ".", ["cp", "-R", "tools/prof/tests/direct", "\(work)/workload"])?
+    let base: List[
+        String,
+    ] = [
+        clone(cli),
+        "build",
+        "workload",
+        "--frozen",
+        "--grant",
+        "Tasks",
+        "--set",
+        "build.root_limit=67108864",
+        "--set",
+        "build.workers=1",
+    ]
+    run(
+        h,
+        work,
+        prof_cmd(
+            base,
+            [
+                "--grant",
+                "Net=Listen 127.0.0.1/32 0-65535;Connect 127.0.0.1/32 1-65535",
+                "-o",
+                "controls",
+            ],
+        ),
+    )?
+    run(
+        h,
+        work,
+        prof_cmd(base, ["--entry", "local/profile_controls@1/main/pressure", "-o", "pressure"]),
+    )?
+    run(h, work, ["env", "HIRSEL_PROFILE=disabled", "HIRSEL_PROFILE_TASKS=0", "./controls"])?
+    run(h, work, ["test", "!", "-e", "disabled"])?
+    save(h, "\(work)/existing", "keep")?
+    run(h, work, ["env", "HIRSEL_PROFILE=existing", "HIRSEL_PROFILE_TASKS=1", "./controls"])?
+    verify(get(h, "\(work)/existing")? == b"keep", "overwrote existing observation")?
+    let observer = "\(option.unwrap(std.path.parent(cli)))/toolchain/libexec/hirsel/prof"
+    let mut total = 0u64
+    for name in ["controls", "pressure"] {
+        let exe = "\(work)/\(name)"
+        let mut job = "{\"Capture\":{\"launch\":{\"executable\":\(prof_path(exe)),\"arguments\":[],\"record\":null,"
+        string.push(
+            mut job, "\"observation\":{\"path\":\(prof_path("\(exe).obs")),\"tasks\":true,\"mem\":null}},",
+        )
+        string.push(mut job, "\"mode\":\"Run\",\"sampling\":{\"out\":\(prof_path("\(exe).hprof")),")
+        string.push(
+            mut job,
+            "\"freq\":199,\"pmu\":\"cpu-clock\",\"kernel\":false,\"stack_bytes\":4096},",
+        )
+        string.push(
+            mut job, "\"outcome\":\(prof_path("\(exe).outcome")),\"prof_image\":{\"path\":\(prof_path(observer))}}}",
+        )
+        run(h, work, [clone(observer), job])?
+        let outcome = text(h, work, ["cat", "\(name).outcome"])?
+        region r {
+            let doc = std.json.parse(r, outcome) ?=> |_| "invalid \(name) outcome"
+            verify(prof_number(doc, "Exited")? == 0, "\(name) failed")?
+        }
+        let data = text(h, work, [clone(cli), "prof", "units", "\(name).hprof", "--json"])?
+        let amount = prof_units(data, name == "pressure")?
+        if name == "controls" {
+            total = amount
+        }
+    }
+    for kind in ["tail", "stages"] {
+        let data = text(h, work, [clone(cli), "prof", clone(kind), "controls.hprof", "--json"])?
+        region r {
+            let doc = std.json.parse(r, data) ?=> |_| "invalid \(kind) report"
+            let report = std.json.object_field(doc, "result") ?=> |_| "missing \(kind) result"
+            let result = std.json.object_field(report, "result") ?=> |_| "missing \(kind) data"
+            if kind == "tail" {
+                prof_tail(result)?
+            } else {
+                prof_stages(result, total)?
+            }
+        }
+    }
+    report(h, "Verified Direct waiter, worker, retained buffers, loopback calls and retention loss")
+}
+
+fn prof_rows(doc: std.json.Json, name: String) -> Result[View[std.json.Json], String] in doc {
+    let table = std.json.object_field(doc, name) ?=> |_| "missing \(name)"
+    Ok(std.json.array_field(table, "rows") ?=> |_| "missing \(name) rows")
+}
+
+fn prof_cell(row: std.json.Json, i: u64) -> Result[u64, String] {
+    let Some(value) = std.json.array_get(row, i) else {
+        return Error("missing column \(i)")
+    }
+    let Some(number) = std.json.as_u64(value) else {
+        return Error("invalid column \(i)")
+    }
+    Ok(number)
+}
+
+fn prof_units(data: String, pressure: bool) -> Result[u64, String] {
+    region r {
+        let doc = std.json.parse(r, data) ?=> |_| "invalid units report"
+        let report = std.json.object_field(doc, "result") ?=> |_| "missing units result"
+        let q = std.json.object_field(report, "quality") ?=> |_| "missing units quality"
+        verify(prof_number(q, "runtime_trace_complete")? == 1, "incomplete runtime trace")?
+        let lost = prof_number(q, "runtime_events_lost")?
+        if pressure {
+            verify(
+                lost > 0 && lost == prof_number(q, "runtime_memory_lost")?,
+                "missing retention loss",
+            )?
+        } else {
+            verify(
+                lost == 0 && prof_number(q, "runtime_unpaired_events")? == 0,
+                "lost or unpaired events",
+            )?
+        }
+        let result = std.json.object_field(report, "result") ?=> |_| "missing units data"
+        let rows = prof_rows(result, "task_costs")?
+        let mut total = 0u64
+        let mut waiter: Option[u64] = None
+        let mut busy: Option[u64] = None
+        let mut small = false
+        let mut large = false
+        for i in 0u64 .. option.unwrap(std.json.array_len(rows)) {
+            let row = option.unwrap(std.json.array_get(rows, i))
+            let id = prof_cell(row, 0)?
+            if pressure {
+                if id == 1 && prof_cell(row, 5)? > 0 && std.json.array_len(row) == Some(8) {
+                    if let Some(std.json.Null) = std.json.array_get(row, 6) {
+                        if let Some(std.json.Null) = std.json.array_get(row, 7) {
+                            return Ok(0)
+                        }
+                    }
+                }
+                continue
+            }
+            total += prof_cell(row, 5)?
+            if id == 2 {
+                let running = prof_cell(row, 1)?
+                verify(
+                    prof_cell(row, 3)? > running && prof_cell(row, 2)? > 0,
+                    "missing waiter costs",
+                )?
+                let _ = prof_cell(row, 4)?
+                waiter = Some(running)
+            } else if id == 3 {
+                verify(prof_cell(row, 3)? == 0, "worker blocked")?
+                busy = Some(prof_cell(row, 1)?)
+            } else if id == 4 || id == 5 {
+                let expected = if id == 4 {
+                    4128u64
+                } else {
+                    65568u64
+                }
+                verify(std.json.array_len(row) == Some(8), "invalid retention columns")?
+                for j in 5u64 .. 8 {
+                    verify(prof_cell(row, j)? == expected, "wrong task \(id) retention")?
+                }
+                if id == 4 {
+                    small = true
+                } else {
+                    large = true
+                }
+            }
+        }
+        verify(!pressure, "missing null retention after loss")?
+        let Some(a) = waiter else {
+            return Error("missing waiter")
+        }
+        let Some(b) = busy else {
+            return Error("missing worker")
+        }
+        verify(b > a && small && large, "missing worker costs or buffers")?
+        Ok(total)
+    }
+}
+
+fn prof_tail(doc: std.json.Json) -> Result[(), String] {
+    let edges = std.json.array_field(doc, "causal_edges") ?=> |_| "missing causal edges"
+    let mut woke = false
+    for i in 0u64 .. option.unwrap(std.json.array_len(edges)) {
+        let edge = option.unwrap(std.json.array_get(edges, i))
+        if std.json.text_field(edge, "src_kind") == Ok("task")
+            && std.json.u64_field(edge, "src_id") == Ok(3)
+            && std.json.u64_field(edge, "dst_task_id") == Ok(2) {
+            woke = true
+        }
+    }
+    let rows = prof_rows(doc, "io_sites")?
+    let mut wrote = false
+    let mut read = false
+    for i in 0u64 .. option.unwrap(std.json.array_len(rows)) {
+        let row = option.unwrap(std.json.array_get(rows, i))
+        let op = prof_cell(row, 1)?
+        if (op == 26 || op == 27) && prof_cell(row, 7)? == 6 && prof_cell(row, 9)? > 0 {
+            if op == 26 {
+                wrote = true
+            } else if prof_cell(row, 8)? > 0 {
+                read = true
+            }
+        }
+    }
+    verify(woke && wrote && read, "incomplete causal or IO report")
+}
+
+fn prof_stages(doc: std.json.Json, total: u64) -> Result[(), String] {
+    let mut alloc = false
+    let mut calls = false
+    let mut blocked = false
+    let mut write = false
+    let mut read = false
+    for key in ["counters", "durations"] {
+        let rows = prof_rows(doc, key)?
+        for i in 0u64 .. option.unwrap(std.json.array_len(rows)) {
+            let row = option.unwrap(std.json.array_get(rows, i))
+            let Some(first) = std.json.array_get(row, 0) else {
+                return Error("empty stage row")
+            }
+            let Some(name) = std.json.as_text(first) else {
+                continue
+            }
+            if key == "counters" {
+                if name == "task_allocated_bytes" && prof_cell(row, 1)? == total {
+                    alloc = true
+                }
+                if name == "socket_data_calls" && prof_cell(row, 1)? >= 3 {
+                    calls = true
+                }
+                if name == "socket_would_block" && prof_cell(row, 1)? >= 1 {
+                    blocked = true
+                }
+            } else {
+                if name == "socket_write" && prof_cell(row, 4)? == 6 {
+                    write = true
+                }
+                if name == "socket_read" && prof_cell(row, 4)? == 6 {
+                    read = true
+                }
+            }
+        }
+    }
+    verify(alloc && calls && blocked && write && read, "incorrect allocation or socket stages")
+}
