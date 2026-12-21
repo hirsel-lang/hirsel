@@ -8,6 +8,7 @@ pub opaque type Repository {
     format: object.Format,
     databases: List[(Dir, String)],
     indexes: Option[List[Index]],
+    packed: Option[PackedRefs],
     decoder: Option[std.flate.Decoder],
     pack_input: Bytes,
 }
@@ -84,7 +85,8 @@ fn private_ref(name: String) -> bool {
         || string.starts_with(name, "refs/worktree/")
 }
 
-pub opaque type PackedRefs {
+type PackedRefs {
+    version: Option[(u64, u64, i64)],
     raw: String,
     entries: List[(u64, u64)],
 }
@@ -113,12 +115,35 @@ fn packed_start(rows: PackedRefs, name: String) -> u64 {
     lo
 }
 
+fn packed_version(common: Dir) -> Result[Option[(u64, u64, i64)], String] waits {
+    match host.stat(common, "packed-refs") {
+        Ok(Stat(kind: File, inode, size, modified_ns)) => Ok(Some((inode, size, modified_ns))),
+        Error(NotFound) => Ok(None),
+        _ => Error("cannot read Git packed references"),
+    }
+}
+
+fn cached_refs(mut repo: Repository) -> Option[PackedRefs] waits {
+    let cached = replace(mut repo.packed, None)
+    let Some(take rows) = take cached else {
+        return None
+    }
+    if packed_version(repo.common) == Ok(rows.version) {
+        return Some(take rows)
+    }
+    None
+}
+
 fn packed_refs(repo: Repository) -> Result[PackedRefs, String] waits {
+    let version = packed_version(repo.common)?
+    let Some((_, size, _)) = version else {
+        return Ok(PackedRefs(version: None, raw: "", entries: []))
+    }
     let mut packed = string.new()
-    match std.file.read_string_bounded(repo.common, mut packed, "packed-refs", OBJECT_LIMIT) {
-        Error(ReadError(Io(NotFound))) => return Ok(PackedRefs(raw: "", entries: [])),
-        Error(_) => return Error("cannot read Git packed references"),
-        Ok(()) => (),
+    std.file.read_string_bounded(repo.common, mut packed, "packed-refs", OBJECT_LIMIT)
+        ?=> |_| "cannot read Git packed references"
+    if string.byte_len(packed) != size || packed_version(repo.common)? != version {
+        return Error("Git packed references changed while reading")
     }
     let mut entries: List[
         (u64, u64),
@@ -169,7 +194,7 @@ fn packed_refs(repo: Repository) -> Result[PackedRefs, String] waits {
             }
         }
     }
-    Ok(PackedRefs(raw: take packed, entries: take entries))
+    Ok(PackedRefs(version, raw: take packed, entries: take entries))
 }
 
 fn ref_value(
@@ -272,12 +297,14 @@ fn ref_id(
 }
 
 pub fn symbolic_target(
-    repo: Repository,
+    mut repo: Repository,
     name: String,
     recurse: bool,
 ) -> Result[Option[String], String] waits {
-    let mut packed: Option[PackedRefs] = None
-    let (take target, id) = follow_ref(repo, name, recurse, mut packed)?
+    let mut packed = cached_refs(mut repo)
+    let result = follow_ref(repo, name, recurse, mut packed)
+    repo.packed = take packed
+    let (take target, id) = result?
     if target == name && id == None && name == "HEAD" {
         return Error("missing Git HEAD")
     }
@@ -315,11 +342,21 @@ fn named_ref_exists(
     Ok(false)
 }
 
-pub fn short_ref(repo: Repository, name: String) -> Result[String, String] waits {
+pub fn short_ref(mut repo: Repository, name: String) -> Result[String, String] waits {
     if !valid_ref(name) {
         return Error("invalid Git reference")
     }
-    let mut packed: Option[PackedRefs] = None
+    let mut packed = cached_refs(mut repo)
+    let result = shorten(repo, name, mut packed)
+    repo.packed = take packed
+    take result
+}
+
+fn shorten(
+    repo: Repository,
+    name: String,
+    mut packed: Option[PackedRefs],
+) -> Result[String, String] waits {
     for (
         prefix,
         suffix,
@@ -511,11 +548,6 @@ fn loose_refs(
     Ok(())
 }
 
-fn references(repo: Repository, root: String) -> Result[Map[String, RefValue], String] waits {
-    let mut packed = Some(packed_refs(repo)?)
-    references_from(repo, root, ref_filter(AllRefs, [])?, mut packed)
-}
-
 fn references_from(
     repo: Repository,
     root: String,
@@ -554,7 +586,9 @@ fn references_from(
 }
 
 pub fn tags(repo: Repository) -> Result[List[NamedRef], String] waits {
-    Ok(sorted_refs(references(repo, "refs/tags")?, Tags))
+    let mut packed = Some(packed_refs(repo)?)
+    let tags = references_from(repo, "refs/tags", ref_filter(Tags, [])?, mut packed)?
+    Ok(sorted_refs(take tags, Tags))
 }
 
 fn sorted_refs(take names: Map[String, RefValue], scope: RefScope) -> List[NamedRef] {
@@ -584,8 +618,15 @@ fn sorted_refs(take names: Map[String, RefValue], scope: RefScope) -> List[Named
 }
 
 fn resolve(mut repo: Repository, name: String) -> Result[String, String] waits {
-    let mut packed: Option[PackedRefs] = None
-    resolve_from(mut repo, name, mut packed)
+    if oid(repo.width, name) {
+        let mut canonical = clone(name)
+        string.make_ascii_lower(mut canonical)
+        return Ok(take canonical)
+    }
+    let mut packed = cached_refs(mut repo)
+    let result = resolve_from(mut repo, name, mut packed)
+    repo.packed = take packed
+    take result
 }
 
 fn resolve_from(
@@ -593,11 +634,6 @@ fn resolve_from(
     name: String,
     mut packed: Option[PackedRefs],
 ) -> Result[String, String] waits {
-    if oid(repo.width, name) {
-        let mut canonical = clone(name)
-        string.make_ascii_lower(mut canonical)
-        return Ok(take canonical)
-    }
     if name == "HEAD" || string.starts_with(name, "refs/") {
         if let Some(take value) = ref_id(repo, name, mut packed)? {
             return Ok(take value)
@@ -1098,6 +1134,7 @@ pub fn open(head: Dir, common: Dir) -> Result[Repository, String] waits {
         format,
         databases: [(common, "objects/")],
         indexes: None,
+        packed: None,
         decoder: None,
         pack_input: [],
     ))
@@ -1489,7 +1526,6 @@ fn checked_out(
 }
 
 pub type RefList {
-    packed: Option[PackedRefs],
     entries: List[NamedRef],
     current: Option[String],
     linked: Map[String, ()],
@@ -1508,8 +1544,11 @@ pub fn list_refs(
         Tags => "refs/tags",
         AllRefs => "refs",
     }
-    let mut packed = Some(packed_refs(repo)?)
     let filter = ref_filter(scope, names)?
+    let mut packed = cached_refs(mut repo)
+    if let None = view packed {
+        packed = Some(packed_refs(repo)?)
+    }
     let all = sorted_refs(references_from(repo, root, filter, mut packed)?, scope)
     let mut current: Option[String] = None
     let mut linked: Map[String, ()] = map.new()
@@ -1540,22 +1579,18 @@ pub fn list_refs(
             let _ = map.remove(mut linked, branch)
         }
     }
+    repo.packed = take packed
     let entries = if let Some(filter) = relation {
         let revision = if string.contains(name, "^") || string.contains(name, "~") {
             clone(name)
         } else {
-            resolve_from(mut repo, name, mut packed)?
+            resolve(mut repo, name)?
         }
         related_refs(mut repo, filter, revision, negate, take all)?
     } else {
         take all
     }
-    Ok(RefList(
-        packed: take packed,
-        entries: take entries,
-        current: take current,
-        linked: take linked,
-    ))
+    Ok(RefList(entries: take entries, current: take current, linked: take linked))
 }
 
 fn related_refs(

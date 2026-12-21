@@ -1408,3 +1408,94 @@ fn grid_history_compares_reachable_sets_and_breaks_base_ties_by_name(parent: Dir
     )
     result.unwrap(std.dir.remove_all(parent, name))
 }
+
+fn trace_refs(take mount: (Clock, Served[DirOp])) -> List[std.sim.fs.IoEvent] waits {
+    let (clock, take port) = take mount
+    let mut image = std.sim.fs.new()
+    let mut plan = std.sim.world.plan(0)
+    let mut trace: List[std.sim.fs.IoEvent] = []
+    std.sim.fs.serve_observed(mut image, mut trace, mut plan, clock, take port)
+    take trace
+}
+
+@test
+fn retained_refs_read_each_revision_once_and_reject_invalid_replacements(tasks: Tasks) waits {
+    let (c, take initial) = provide.clock(1, 0)
+    let mut hand = take initial
+    for format in [git.object.Sha1, git.object.Sha256] {
+        let (d, port) = provide.dir(bytes 65536)
+        let disk = task.spawn(tasks, bytes 8388608, (c, take port), trace_refs)
+        let mut repo = result.unwrap(git.repository.initialize(d, true, format, "main"))
+        let a = result.unwrap(git.repository.write(repo, Blob, b"a"))
+        let b = result.unwrap(git.repository.write(repo, Blob, b"b"))
+        let first = "\(git.object.hex(a)) refs/tags/a\n"
+        let second = "\(git.object.hex(b)) refs/tags/a\n"
+        let file = "packed-refs"
+        result.unwrap(std.file.write(d, file, string.as_bytes(first)))
+        let original = result.unwrap(host.stat(d, file))
+        result.unwrap(std.file.write(d, "refs/tags/alias", b"ref: refs/tags/a\n"))
+        for _ in 0u64 .. 3 {
+            let refs = result
+                .unwrap(git.repository.list_refs(mut repo, Tags, None, "", false, ["a"]))
+            assert(
+                list.len(refs.entries) == 1
+                    && refs.entries[0].name == "a"
+                    && refs.entries[0].id == a,
+            )
+            assert(git.repository.resolve_object(mut repo, "a") == Ok(clone(a)))
+            assert(
+                git.repository.symbolic_target(mut repo, "refs/tags/alias", true)
+                    == Ok(Some("refs/tags/a")),
+            )
+            assert(git.repository.short_ref(mut repo, "refs/tags/a") == Ok("a"))
+        }
+        result.unwrap(host.remove(d, "refs/tags/alias"))
+        result.unwrap(std.file.write(d, "refs/tags/a", string.as_bytes("\(git.object.hex(b))\n")))
+        assert(git.repository.resolve_object(mut repo, "a") == Ok(clone(b)))
+        result.unwrap(host.remove(d, "refs/tags/a"))
+        assert(git.repository.resolve_object(mut repo, "a") == Ok(clone(a)))
+        clock.advance_to(mut hand, host.mono_ns(c) + 1)
+        result.unwrap(std.file.write(d, file, string.as_bytes(second)))
+        assert(git.repository.resolve_object(mut repo, "a") == Ok(clone(b)))
+        let expanded = "\(first)\(git.object.hex(b)) refs/tags/b\n"
+        result.unwrap(std.file.write(d, file, string.as_bytes(expanded)))
+        assert(git.repository.resolve_object(mut repo, "a") == Ok(clone(a)))
+        assert(git.repository.resolve_object(mut repo, "b") == Ok(clone(b)))
+        let switched = "\(second)\(git.object.hex(a)) refs/tags/b\n"
+        result.unwrap(std.file.write(d, "new", string.as_bytes(switched)))
+        result.unwrap(host.rename(d, "new", file))
+        let replacement = result.unwrap(host.stat(d, file))
+        assert(git.repository.resolve_object(mut repo, "a") == Ok(clone(b)))
+        assert(git.repository.resolve_object(mut repo, "b") == Ok(clone(a)))
+        result.unwrap(host.remove(d, file))
+        let empty = result.unwrap(git.repository.list_refs(mut repo, Tags, None, "", false, []))
+        assert(list.is_empty(empty.entries))
+        result.unwrap(std.file.write(d, file, b"broken\n"))
+        let Error(why) = git.repository.list_refs(mut repo, Tags, None, "", false, []) else {
+            fail("accepted a corrupt replacement")
+        }
+        assert(why == "invalid packed Git reference")
+        let trace = result.unwrap(task.join(take disk))
+        let mut reads: List[(u64, u64)] = []
+        for event in trace {
+            if let FileRead(
+                node,
+                at,
+                n,
+            ) = event && n != 0 && (node == original.inode || node == replacement.inode) {
+                assert(at == 0)
+                list.push(mut reads, (node, n))
+            }
+        }
+        assert(
+            reads
+                == [
+                    (original.inode, original.size),
+                    (original.inode, original.size),
+                    (original.inode, replacement.size),
+                    (replacement.inode, replacement.size),
+                ],
+        )
+    }
+    drop(take hand)
+}
