@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import re
 import shutil
 import stat
 import struct
@@ -192,6 +193,21 @@ def build_tasks_shell(cli: Path, root: Path = ROOT) -> bytes:
         return _read_regular_nofollow(Path(work) / "sim.shell", max_bytes=64 << 20)
 
 
+def _lld_dir() -> str:
+    """The directory of the `ld.lld` that links the Direct shells: LLVM 21's, else PATH's, else the newest
+    versioned LLVM's. GitHub's Ubuntu runners have only the last."""
+    if configured := os.environ.get("LLD_DIR"):
+        return configured
+    versioned = sorted(Path("/usr/lib").glob("llvm-*/bin/ld.lld"),
+                       key=lambda path: int(re.sub(r"\D", "", path.parts[3]) or 0), reverse=True)
+    preferred = Path("/usr/lib/llvm-21/bin/ld.lld")
+    on_path = shutil.which("ld.lld")
+    for lld in (preferred, *([Path(on_path)] if on_path else []), *versioned):
+        if os.access(lld, os.X_OK):
+            return str(lld.parent)
+    raise Refused("linking the Direct shells needs ld.lld: install lld or set LLD_DIR")
+
+
 def build_direct_shells(cli: Path, root: Path = ROOT) -> tuple[bytes, tuple[bytes, bytes]]:
     """Link the Linux x86-64 Sim shell for this checkout's Tasks ABI and its Exec shell and helper with `cli`.
 
@@ -199,7 +215,7 @@ def build_direct_shells(cli: Path, root: Path = ROOT) -> tuple[bytes, tuple[byte
     (root / "target").mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(dir=root / "target", prefix=".direct-shells-") as work:
         out = Path(work)
-        env = dict(os.environ, HIRSEL=str(cli))
+        env = dict(os.environ, HIRSEL=str(cli), LLD_DIR=_lld_dir())
 
         def step(what: str, argv: list[str], *, cwd: Path = root, stdout=subprocess.PIPE) -> bytes:
             proc = subprocess.run(argv, cwd=cwd, env=env, stdout=stdout, stderr=subprocess.PIPE)

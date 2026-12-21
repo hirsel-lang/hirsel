@@ -25,7 +25,7 @@ The bootstrap, cross-link and foreign archive builders use separate inputs.
 | Consumer and target | LLVM tools and shared libraries | Inputs and outputs |
 |---|---|---|
 | Direct compilation and execution, Linux | No LLVM process or library | The compiler fills the target shell using its descriptor. The executable runs with the target system ABI. |
-| Direct shell producer, Linux | `ld.lld -r`, `llvm-objcopy` and the GCC driver with LLD | Combines runtime objects, fixes loader sections and links the Network, Sim and Exec shells. The compiler emits descriptors. |
+| Direct shell producer, Linux | `ld.lld -r`, GNU `objcopy` and the GCC driver with LLD | Combines runtime objects, fixes loader sections and links the Network, Sim and Exec shells. The compiler emits descriptors. |
 | Direct shell producer, Darwin arm64 | `llvm-ar`, `llvm-nm`, `llvm-objdump` and `ld64.lld` | Builds archives with slot veneers, checks exports, relocations and imports against libSystem stubs. |
 | Launcher producer, Linux and Darwin arm64 | Linux uses GNU tools. Darwin uses Clang and `ld64.lld`. | Links the entry object, launcher, platform and runtime into the launcher shell. |
 | Linux to Darwin arm64 Direct link | Verified static `ld.lld -flavor darwin -adhoc_codesign` | Links the program object, Sim archive and libSystem stub. The program import stub controls allowed imports. |

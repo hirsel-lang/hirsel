@@ -144,7 +144,7 @@ require a separate host lease and type witness.
 ## Linux
 
 Run from the checkout root on Linux x86-64 with GNU binutils, a C compiler,
-OpenSSL 3 development files, llvm-objcopy and LLD. Set `LLD_DIR` to the directory containing
+OpenSSL 3 development files and LLD. Set `LLD_DIR` to the directory containing
 `ld.lld` if needed. Keep the output directory relative to the checkout so
 the [native test driver](../hirsel-native-tests/README.md) can read it.
 The runtime driver bootstraps the [Hirsel builder](../hirsel-native-tests/direct_build.hirsel)
