@@ -7,21 +7,12 @@ https://github.com/hirsel-lang/hirsel/releases/tag/toolchain-llvm-23.1.5.
 
 - `llvm-23.lock`: the source archive and compiled assets, with SHA-256 and size
   checks.
-- `install` prints the pinned asset URLs. `install --source` prints
-  the build commands for the pinned source. `install --bolt-tools DIR` unpacks
-  the verified post-link tools used to build the distribution.
-- `check [--prefix DIR]`: verify the LLVM version, shared library, headers,
-  X86, AArch64 and WebAssembly targets, and clang and ld.lld versions. Link and execute `fixtures/version.c` with the
-  pinned tools.
-
-- `fixtures/`: `version.c` for `check`.
-
 - `build-static-lld DIR`, `lld-ports.patch`: build the toolchain image's
   `bin/ld.lld` (the lock's `static_lld` record). See below.
 - `darwin/<library>.symbols` and `linux/<library>.symbols`: the audited FFI-3 imports
   for each supported library. See Link kit.
-- `build-libllvm DIR ARTIFACTS`, `engine_llvm.py`, `engine_guard.py` build and
-  measure the historical compiler engine against its pinned workloads.
+- `build-libllvm DIR bootstrap`: build the pinned Clang and LLVM tools with their
+  stock libLLVM (the lock's `bootstrap_llvm` records).
 
 ## LLVM dependencies by consumer
 
@@ -47,7 +38,6 @@ The bootstrap, cross-link and foreign archive builders use separate inputs.
 | SDK and runtime archive producers, desktop targets | `llvm-ar`, `llvm-nm`, `llvm-objdump`, Clang and `llvm-objcopy` where required. The Linux SDK uses GNU objcopy. | Package objects and ABI sections, inspect members, check imports and exports. |
 | Pack host, precompiler and profiler producers | Clang, LLD, `llvm-nm`, `llvm-ar` and objcopy variants by target | Build helper images, rewrite entry symbols and inspect native sections. |
 | Wasm32 compute kit producer | Pinned Clang, `ld.lld -flavor wasm -r` and `llvm-ar` | Builds `compute-rt.a` from bitcode and checks it against its surface. Module links use the Compute toolchain’s linker. |
-| Engine profiling and qualification, Linux | Instrumented, reference and optimized libLLVM, `llvm-profdata`, plus BOLT on x86-64 | Measures a historical compiler against the training and held-out programs. These assets stay with the producer. |
 
 ## Freestanding compute compiler tools
 
@@ -81,103 +71,13 @@ compiler and static PIE startup files from the same Arm GNU archive, pinned in
 `native.lock.json`. Its package check links actual ELF, Mach-O and Wasm objects
 before printing the `static_lld_aarch64` record.
 
-The former LLVM 21 GitHub binary archive was static-only. `check` continues to
-require a shared libLLVM; binary archives are not a fallback.
-
-## Engine libLLVM
-
-`build-libllvm` builds a libLLVM 23.1.5 for the compiler alone from the locked source
-archive with profile guidance, ThinLTO, X86, AArch64, WebAssembly and zlib. It starts
-with an IR-instrumented library,
-`engine_llvm.py train`, which builds the training programs through it (every M1 program
-from this repository, and the LangArena suite and documents layout family from the
-hirsel-benchmarks checkout named by `HIRSEL_BENCHMARKS_DIR`, else the sibling
-`../hirsel-benchmarks`), and the profile-guided link.
-On x86-64, `bolt.py` instruments that link, merges profiles from the release std and cold
-LangArena builds, then rewrites the original library using rustc's
-x86-64 opt-dist layout options. Both instrumentation and rewriting use the
-linked symbols and relocations. The engine collects counters in 16 MiB text
-regions to fit the 8 GiB cap and uses one merged profile for the rewrite.
-On ARM64, lld applies `--fix-cortex-a53-843419` at the final shared-library link.
-The `engine` stage keeps that layout and checks the stripped library for an lld
-erratum veneer. The `guard` stage checks it again before qualification.
-
-The guard builds the training programs and four held-out ones (the graph and json
-layout families and the M2b table and dispatch_cross_package workloads). It compares
-the host's retained distribution build with the new engine through the same compiler.
-Every warm executable must have byte-identical `.text`. The guard records each
-program's instruction counts and digest, the pooled warm and cold ratios and
-separate training and held-out warm ratios in `DIR/guard/guard.json`. Each
-ratio is the geometric mean of candidate instructions divided by stock
-instructions per program. The held-out group has its own comparison against
-stock. Individual programs within the group can trade off.
-
-`build-libllvm guard` uses the compiler, workloads, library loading and
-measurement functions from `engine_llvm_guard_source`. The launching checkout's
-`engine_guard.py` judges the resulting rows. The current pin (`8b13c258`)
-measures warm cost once, so it gets no noise allowance. The pooled warm
-ratio must be below 1 and at or below the host's previous `engine_llvm_guard`
-ratio. The held-out warm ratio must be at most 1. The previous ratio applies
-only to the full workload set because it was measured across that set.
-
-A direct `engine_llvm.py guard` run in this checkout takes a second warm
-measurement on each library for every program. For each group and the full
-set, the spread is the product of the two libraries' geometric means of
-larger over smaller warm count. Each comparison reports the band from
-baseline divided by spread to baseline times spread. Values inside the
-band are inconclusive and pass. Only the pooled comparisons against stock
-and an optional `--previous-warm` use the full spread. The held-out comparison
-uses just the four held-out pairs per library. A missing repeat fails the run.
-
-Before training or running the guard, set `HIRSEL_MEASURE_CPU` to a CPU in
-the process's affinity mask.
-
-Build each Linux engine in the manylinux_2_28 image for its architecture.
-`build-libllvm DIR ARTIFACTS bootstrap` builds the stock shared library, headers,
-clang and LLVM tools. For `instr` and `opt`, set `CC` and `CXX` to the bootstrap
-compilers and supply the same snapshot's lld and TableGen. The `profile-runtime`
-stage installs the matching compiler-rt archive and verifies that clang can
-generate a profile that llvm-profdata reads.
-`bolt-tools` builds llvm-bolt, its instrumentation runtime and merge-fdata from
-the optimized build tree. Upload the printed archive and update the `bolt_tools`
-record in the lock. These tools are used at build time.
-
-On Ubuntu 24.04, build the release compiler and shipping runtime at
-`engine_llvm_guard_source` with `core/tools/measurement_artifacts.py`. Use its JSON as
-`ARTIFACTS` and set `HIRSEL_LLVM_PROFILE_SOURCE` to that checkout. Run `train` on the
-host with the instrumented library and the same snapshot's llvm-profdata. Place the
-merged `llvm.profdata` in `DIR` for the container's `opt` stage. Run `engine` on the
-host with the optimized library in `DIR/opt/lib`. On x86-64 also provide
-`DIR/bolt-install/bin` or the verified BOLT tools on PATH, and release
-compiler/runtime artifacts from the checkout whose sources will train BOLT.
-Run `guard` on the staged library with the historical compiler and workloads.
-It verifies the reference deb and
-enforces a 2 GiB memory cgroup with no swap. Upload the qualified library under
-the printed name and update the engine record in the lock. AArch64 uses the
-`_aarch64` records for its build tools, engine and measured guard ratio. Its
-workloads emit x86-64 code at the historical compiler revision.
-The ARM guard loads the retained Debian Snapshot libLLVM 23.1.5-1 with its
-pinned libxml2 and Z3 on Ubuntu 24.04. The x86 guard uses its original retained
-apt.llvm.org package.
-
-The guard's build tree places the stock library in `lib/` for Clang and
-the LLVM tools. Its historical compiler loads the optimized library from
-`engine/`. Neither directory is needed by the Linux Direct compiler.
-
 ## Linux ARM64 producer inputs
 
-Run `build-libllvm DIR /dev/null bootstrap` and `build-static-lld DIR` on
+Run `build-libllvm DIR bootstrap` and `build-static-lld DIR` on
 Ubuntu 24.04 ARM in the native manylinux_2_28 container. The bootstrap archive
 contains the stock library, clang, headers and LLVM tools. The static linker
 uses the pinned native Arm GNU compiler and static PIE sysroot. Its producer
 checks an ELF, Mach-O and Wasm link before printing the asset record.
-
-On the Ubuntu 24.04 ARM measurement host, `build-libllvm DIR /dev/null reference`
-extracts the retained Debian Snapshot libllvm23 23.1.5-1 and its pinned
-libxml2 and Z3 dependencies. apt.llvm.org rotated the matching ARM package out
-of its Noble archive. The x86-64 comparator still uses its retained
-apt.llvm.org package. The comparator runs on the measurement host. The
-bootstrap and linker run at glibc 2.28.
 
 ## Darwin host
 
