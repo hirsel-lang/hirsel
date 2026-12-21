@@ -1,0 +1,131 @@
+@test
+fn narrower_keeps_only_the_requested_uses() {
+    let both = result.unwrap(secret.seal(b"fixture", "tls_send(issuer.test,other.test)"))
+    let one = result.unwrap(secret.narrow(both, "tls_send(issuer.test)"))
+    let _ = result.unwrap(secret.narrow(one, "tls_send(ISSUER.TEST.)"))
+    let Error(Invalid) = secret.narrow(one, "tls_send(other.test)") else {
+        fail("removed host retained")
+    }
+    let _ = result.unwrap(secret.narrow(both, "tls_send(other.test)"))
+    let key = result.unwrap(secret.seal(b"fixture", "mac kdf"))
+    let tag = result.unwrap(secret.hmac_sha256(key, b"message"))
+    let verifier = result.unwrap(secret.narrow(key, "verify"))
+    assert(result.unwrap(secret.verify_hmac_sha256(verifier, b"message", inline.as_list(tag))))
+    let Error(Denied) = secret.hmac_sha256(verifier, b"message") else {
+        fail("verifier produced a MAC")
+    }
+}
+
+@test
+fn p256_share_validates_the_peer_and_agrees_on_the_sec1_coordinate() {
+    let random = fixtures.scalar_one()
+    let mut short: Bytes = list.with_capacity(64)
+    let Error(Capacity(c)) = secret.key_share(random, P256, mut short) else {
+        fail("short buffer accepted")
+    }
+    assert(c.requested == 65 && c.available == 64 && list.is_empty(short))
+    let mut point: Bytes = list.with_capacity(65)
+    let share = result.unwrap(secret.key_share(random, P256, mut point))
+    let generator = result
+        .unwrap(std.hex.decode_string(
+        "046b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c2964fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5",
+    ))
+    assert(point == generator)
+    let agreed = result.unwrap(secret.agree(take share, generator, "mac"))
+    let x = clone(list.slice(generator, 1, 33))
+    let expected = result.unwrap(secret.seal(take x, "mac"))
+    assert(
+        result.unwrap(secret.hmac_sha256(agreed, b"probe"))
+            == result.unwrap(secret.hmac_sha256(expected, b"probe")),
+    )
+    point[64] = point[64] ^ 1
+    let mut public: Bytes = list.with_capacity(65)
+    let invalid = result.unwrap(secret.key_share(fixtures.scalar_one(), P256, mut public))
+    let Error(Invalid) = secret.agree(take invalid, point, "mac") else {
+        fail("off-curve point accepted")
+    }
+    list.clear(mut public)
+    let wrong = result.unwrap(secret.key_share(fixtures.scalar_one(), P256, mut public))
+    let Error(Invalid) = secret.agree(take wrong, list.slice(generator, 1, 33), "mac") else {
+        fail("peer selected the wrong curve")
+    }
+}
+
+@test
+fn p256_quic_finished_authenticates_both_sides() {
+    let mut a: Bytes = list.with_capacity(65)
+    let mut b: Bytes = list.with_capacity(65)
+    let x = result.unwrap(secret.key_share(provide.random(17), P256, mut a))
+    let y = result.unwrap(secret.key_share(provide.random(22), P256, mut b))
+    let profile: schedule.Profile13 = Quic(Aes256GcmSha384)
+    let hash = b"0123456789abcdef0123456789abcdef0123456789abcdef"
+    let client = result.unwrap(schedule.tls13(profile, Client, take x, b, hash))
+    let server = result.unwrap(schedule.tls13(profile, Server, take y, a, hash))
+    let mut tag: Bytes = list.with_capacity(48)
+    assert(result.unwrap(schedule.finished(server, Server, hash, mut tag)) == 48)
+    assert(result.unwrap(schedule.verify_finished(client, Server, hash, tag)))
+    tag[0] = tag[0] ^ 1
+    assert(!result.unwrap(schedule.verify_finished(client, Server, hash, tag)))
+}
+
+@test
+fn udp_group_obeys_the_served_grant_and_preserves_member_order(tasks: Tasks) waits {
+    let (root, take port) = provide.net(bytes 128)
+    let server = task.spawn(tasks, bytes 65536, take port, fixtures.serve_group)
+    let addr = net.localhost(5252)
+    let rules: List[
+        Rule,
+    ] = [Rule(dir: UdpBind, prefix: addr.ip, bits: 32, ports: (5252, 5252), reach: Any)]
+    let n = result.unwrap(net.narrow(root, rules))
+    let opts = net.udp_defaults()
+    let mut members: List[UdpSocket] = list.with_capacity(4)
+    let Error(
+        Denied,
+    ) = host.udp_bind_group(n, net.localhost(5253), opts, 4, Quic, mut members) else {
+        fail("wrong port accepted")
+    }
+    assert(list.is_empty(members))
+    assert(result.unwrap(host.udp_bind_group(n, addr, opts, 4, Quic, mut members)) == addr)
+    assert(list.len(members) == 4)
+    while !list.is_empty(members) {
+        let member = list.remove(mut members, 0)
+        assert(result.unwrap(host.udp_local_addr(member)) == addr)
+        drop(take member)
+    }
+    result.unwrap(task.join(take server))
+}
+
+fn refused_group(tasks: Tasks, room: u64, first: u64) waits {
+    let (root, take served) = provide.net(bytes room)
+    let server = task.spawn(tasks, bytes 65536, (take served, first), fixtures.invalid_group)
+    let opts = net.udp_defaults()
+    let held = if first == 48 {
+        Some(result.unwrap(host.udp_open(root, false, opts)))
+    } else {
+        None
+    }
+    let mut members: List[UdpSocket] = list.with_capacity(2)
+    let Error(
+        Reset,
+    ) = host.udp_bind_group(root, net.localhost(5252), opts, 2, Hash, mut members) else {
+        fail("bad group reply accepted")
+    }
+    assert(list.is_empty(members))
+    drop(take held)
+    let Error(Failed(causes)) = task.join(take server) else {
+        fail("server accepted bad reply")
+    }
+    for cause in causes {
+        if let Fail(_) = cause.kind {
+            return
+        }
+    }
+    fail("expected provider contract failure")
+}
+
+@test
+fn udp_group_refuses_wrapping_overlapping_and_oversized_ranges(tasks: Tasks) waits {
+    refused_group(tasks, 64, 0xffffffffffffffff)
+    refused_group(tasks, 96, 48)
+    refused_group(tasks, 63, 23)
+}
