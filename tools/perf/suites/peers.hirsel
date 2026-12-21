@@ -218,7 +218,29 @@ pub type SpeedTest: key {
     game: String,
     benchlang: String,
     without_fib: String,
-    pair_only: bool
+    pair_only: bool,
+    clang: Option[Scores],
+    controls: List[BuildControl],
+    stripped_direct_bytes: Option[u64]
+}
+
+pub type Scores: key {
+    game: String,
+    benchlang: String,
+    without_fib: String
+}
+
+pub type BuildControl: key {
+    subject: String,
+    step: String,
+    median_ns: u64,
+    stripped_bytes: u64
+}
+
+const CLANG: String = "c-clang"
+
+fn trio(ids: List[String]) -> bool {
+    list.len(ids) == 3 && list.contains(ids, CLANG)
 }
 
 pub const SPEEDTEST_SCHEMA: String = "hirsel-speedtest/results/1"
@@ -287,37 +309,73 @@ fn digest_field(doc: std.json.Json, key: String) -> bool {
     model.wire.is_hex(s, 64)
 }
 
-/// Check the actual release invocation as well as the subject label. In particular a
-/// renamed historical LLVM row still carries its old flags.
+fn flags_match(xs: std.json.Json, want: List[String]) -> bool {
+    if std.json.array_len(xs) != Some(list.len(want)) {
+        return false
+    }
+    for i in 0 .. list.len(want) {
+        let Some(v) = std.json.array_get(xs, i) else {
+            return false
+        }
+        if text_leaf(v) != Some(clone(want[i])) {
+            return false
+        }
+    }
+    true
+}
+
+fn clang_build(s: std.json.Json) -> bool {
+    let Some(flags) = std.json.field(s, "flags_by_group") else {
+        return false
+    }
+    let (
+        Some(game),
+        Some(bench),
+        Some(version),
+    ) = (
+        std.json.field(flags, "benchmarks_game"),
+        std.json.field(flags, "benchlang"),
+        text_at(s, "version"),
+    ) else {
+        return false
+    }
+    string.contains(version, "clang version")
+        && flags_match(game, ["-pipe", "-Wall", "-O3", "-fomit-frame-pointer", "-march=native"])
+        && flags_match(
+            bench,
+            [
+                "-std=c23",
+                "-O3",
+                "-march=native",
+                "-flto",
+                "-funroll-loops",
+                "-ffp-contract=off",
+                "-s",
+            ],
+        )
+}
+
 fn direct_build(s: std.json.Json) -> bool {
     let Some(flags) = std.json.field(s, "flags") else {
         return false
     }
-    let Some(n) = std.json.array_len(flags) else {
-        return false
-    }
-    let mut args: List[String] = list.new()
-    for i in 0 .. n {
-        let Some(v) = std.json.array_get(flags, i) else {
-            return false
-        }
-        let Some(f) = text_leaf(v) else {
-            return false
-        }
-        list.push(mut args, take f)
-    }
-    let expected: List[
+    let mut expected: List[
         String,
     ] = ["--release", "--backend", "direct", "--frozen", "--offline", "--no-debug-bundle"]
-    if n != list.len(expected) && (n != 8 || args[6] != "--package-store" || args[7] == "") {
-        return false
-    }
-    for i in 0 .. list.len(expected) {
-        if args[i] != expected[i] {
+    if std.json.array_len(flags) == Some(8u64) {
+        let Some(path) = std.json.array_get(flags, 7) else {
             return false
         }
+        let Some(store) = text_leaf(path) else {
+            return false
+        }
+        if store == "" {
+            return false
+        }
+        list.push(mut expected, "--package-store")
+        list.push(mut expected, take store)
     }
-    text_at(s, "backend") == Some(string.from("direct"))
+    text_at(s, "backend") == Some(string.from("direct")) && flags_match(flags, expected)
 }
 
 fn subjects_of(doc: std.json.Json, host: String) -> Result[List[String], String] {
@@ -336,10 +394,12 @@ fn subjects_of(doc: std.json.Json, host: String) -> Result[List[String], String]
             || (string.starts_with(id, "hirsel-") && id != SPEEDTEST_SUBJECT) {
             return Error("repeated or historical subject \(id)")
         }
-        if id == SPEEDTEST_SUBJECT || id == "rust" {
+        let clang = id == CLANG && std.json.array_len(subjects) == Some(3u64)
+        if id == SPEEDTEST_SUBJECT || id == "rust" || clang {
             if text_at(s, "hostname") != Some(clone(host))
                 || bool_in(s, ["available"]) != Some(true)
                 || !digest_field(s, "binary_sha256")
+                || (clang && !clang_build(s))
                 || (id == SPEEDTEST_SUBJECT && !direct_build(s)) {
                 return Error("wrong host, compiler or release flags for \(id)")
             }
@@ -352,9 +412,9 @@ fn subjects_of(doc: std.json.Json, host: String) -> Result[List[String], String]
     Ok(take ids)
 }
 
-/// A requested two-way run lacks seven competition peers. Display its diagnostic without
-/// replacing a qualified competition. No other runner refusal is excused for a pair.
-fn check_verdict(doc: std.json.Json, pair: bool) -> Result[(), String] {
+/// Only omitted competition entries can be excused for a live two- or three-subject comparison.
+fn check_verdict(doc: std.json.Json, ids: List[String]) -> Result[(), String] {
+    let pair = list.len(ids) == 2 || trio(ids)
     let Some(refusals) = std.json.field(doc, "refusals") else {
         return Error("missing runner verdict")
     }
@@ -364,7 +424,11 @@ fn check_verdict(doc: std.json.Json, pair: bool) -> Result[(), String] {
     if bool_in(doc, ["qualified"]) == Some(true) && n == 0 && !pair {
         return Ok(())
     }
-    let absent: List[String] = ["vx", "c", "c-clang", "cpp", "java", "ocaml", "python"]
+    let absent: List[String] = if trio(ids) {
+        ["vx", "c", "cpp", "java", "ocaml", "python"]
+    } else {
+        ["vx", "c", "c-clang", "cpp", "java", "ocaml", "python"]
+    }
     if bool_in(doc, ["qualified"]) != Some(false) || n == 0 || (pair && n != list.len(absent)) {
         return Error("invalid qualification")
     }
@@ -451,7 +515,7 @@ fn task_ratio(
     rounds: u64,
     index: u64,
     warmup: u64,
-) -> Result[f64, String] {
+) -> Result[(f64, f64), String] {
     let Some(results) = std.json.field(row, "results") else {
         return Error("missing task results")
     }
@@ -462,16 +526,44 @@ fn task_ratio(
             }
         }
     }
+    let diagnostic = list.len(ids) == 2 || trio(ids)
+    if diagnostic {
+        let width = list.len(ids)
+        let mut h: f64 = 0.0
+        let mut r: f64 = 0.0
+        let mut c: f64 = 0.0
+        for slot in 0 .. width {
+            let sid = ids[slot]
+            let (ns, seq) = time_of(results, sid, expected, rounds)?
+            let position = index * width + slot
+            for i in 0 .. rounds {
+                let offset = if i % 2 == 0 {
+                    position + 1
+                } else {
+                    17 * width - position
+                }
+                if seq[i] != (warmup + i) * 17 * width + offset {
+                    return Error("samples are not from one alternating schedule")
+                }
+            }
+            let value = std.float.ln(float.from_int(ns))
+            if sid == "rust" {
+                r = value
+            } else if sid == CLANG {
+                c = value
+            } else {
+                h = value
+            }
+        }
+        return Ok((h - r, h - c))
+    }
     let (h, hs) = time_of(results, SPEEDTEST_SUBJECT, expected, rounds)?
     let (r, rs) = time_of(results, "rust", expected, rounds)?
-    let pair = list.len(ids) == 2
-    if !pair {
-        let Some(vx) = std.json.field(results, "vx") else {
-            return Error("missing Vx status")
-        }
-        if text_at(vx, "status") != Some(string.from("missing_toolchain")) {
-            let _ = time_of(results, "vx", expected, rounds)?
-        }
+    let Some(vx) = std.json.field(results, "vx") else {
+        return Error("missing Vx status")
+    }
+    if text_at(vx, "status") != Some(string.from("missing_toolchain")) {
+        let _ = time_of(results, "vx", expected, rounds)?
     }
     let mut first = true
     for id in ids {
@@ -490,19 +582,106 @@ fn task_ratio(
             || (i > 0 && lo <= order.max(hs[i - 1], rs[i - 1])) {
             return Error("subjects did not alternate")
         }
-        if pair {
-            let offset = if i % 2 == 0 {
-                index
-            } else {
-                16u64 - index
-            }
-            if lo != (warmup + i) * 34 + offset * 2 + 1 || hi != lo + 1 {
-                return Error("samples are not from one alternating schedule")
-            }
-        }
         first = !first
     }
-    Ok(std.float.ln(float.from_int(h)) - std.float.ln(float.from_int(r)))
+    Ok((std.float.ln(float.from_int(h)) - std.float.ln(float.from_int(r)), 0.0))
+}
+
+fn build_median(xs: List[f64]) -> Result[u64, String] {
+    let Some(m) = model.verdict.median(xs) else {
+        return Error("missing controls")
+    }
+    Ok((float.to_int(m) : Result[u64, FloatError]) ?=> |_| "invalid build metric")
+}
+
+fn single_cpu(xs: std.json.Json) -> Option[u64] {
+    if std.json.array_len(xs) != Some(1u64) {
+        return None
+    }
+    std.json.as_u64(std.json.array_get(xs, 0)?)
+}
+
+fn build_controls(doc: std.json.Json, rounds: u64) -> Result[List[BuildControl], String] {
+    let Some(c) = std.json.field(doc, "compiler_controls") else {
+        return Ok([])
+    }
+    let cpu = walk(c, ["cpus"], 0, single_cpu)
+    if cpu == None || cpu != walk(doc, ["host", "pinned_cpus", "benchlang"], 0, single_cpu) {
+        return Error("compiler controls must use the benchLANG CPU")
+    }
+    let load = option.unwrap_or(ms_in(c, ["load1_before"]), -1.0)
+    if text_at(c, "package") != Some(string.from("benchlang/primes")) || load < 0.0 || load >= 1.0 {
+        return Error("invalid compiler control workload or isolation")
+    }
+    let Some(rows) = std.json.field(c, "samples") else {
+        return Error("missing compiler samples")
+    }
+    if std.json.array_len(rows) != Some(9 * rounds) {
+        return Error("incomplete compiler controls")
+    }
+    let subjects = [SPEEDTEST_SUBJECT, "rust", CLANG]
+    let steps = ["cold", "noop", "edit"]
+    let mut out: List[BuildControl] = list.new()
+    for arm in 0u64 .. 3 {
+        let mut durations: List[List[f64]] = [[], [], []]
+        let mut sizes: List[List[f64]] = [[], [], []]
+        let mut initial = string.new()
+        let mut edited = string.new()
+        for i in 0 .. rounds {
+            let slot = if i % 2 == 0 {
+                arm
+            } else {
+                2 - arm
+            }
+            for step in 0u64 .. 3 {
+                let Some(row) = std.json.array_get(rows, 9 * i + 3 * slot + step) else {
+                    return Error("missing compiler sample")
+                }
+                let digest = if step == 2 {
+                    "382639e722a2cbaeadfb919aa9c82a085c2f18c6d715e42734a7ad37e5fc2ecf"
+                } else {
+                    "a5d295be9dd13d9d4f262220147a0a32e564fb2999be9950f62be4b313382ced"
+                }
+                let ns = option.unwrap_or(u64_at(row, "ns"), 0u64)
+                let size = option.unwrap_or(u64_at(row, "stripped_bytes"), 0u64)
+                let Some(src) = text_at(row, "source_sha256") else {
+                    return Error("missing source")
+                }
+                if i == 0 && step == 0 {
+                    initial = clone(src)
+                }
+                if i == 0 && step == 2 {
+                    edited = clone(src)
+                }
+                if ns == 0
+                    || size == 0
+                    || !model.wire.is_hex(src, 64)
+                    || !digest_field(row, "binary_sha256")
+                    || (src != initial) != (step == 2)
+                    || (step == 2 && src != edited)
+                    || u64_at(row, "round") != Some(i + 1)
+                    || text_at(row, "subject") != Some(clone(subjects[arm]))
+                    || text_at(row, "step") != Some(clone(steps[step]))
+                    || text_at(row, "output_sha256") != Some(clone(digest)) {
+                    return Error("invalid matched compiler controls")
+                }
+                list.push(mut durations[step], float.from_int(ns))
+                list.push(mut sizes[step], float.from_int(size))
+            }
+        }
+        for step in 0u64 .. 3 {
+            list.push(
+                mut out,
+                BuildControl(
+                    subject: clone(subjects[arm]),
+                    step: clone(steps[step]),
+                    median_ns: build_median(durations[step])?,
+                    stripped_bytes: build_median(sizes[step])?,
+                ),
+            )
+        }
+    }
+    Ok(take out)
 }
 
 /// Validate the entire pinned task set before exposing either group's geometric mean.
@@ -517,6 +696,9 @@ fn compare(
         return Error("requires ten Game tasks and seven benchLANG tasks with at least three rounds")
     }
     let mut sums: List[f64] = [0.0, 0.0, 0.0]
+    let mut clang: List[f64] = [0.0, 0.0, 0.0]
+    let controls = build_controls(doc, rounds)?
+    let mut stripped = 0u64
     let mut pending: Map[String, String] = map.new()
     for (group, tasks) in speedtest_groups() {
         for (id, sha) in tasks {
@@ -543,23 +725,57 @@ fn compare(
         if text_at(row, field) != Some(clone(expected)) {
             return Error("wrong full output oracle for \(key)")
         }
-        let log_ratio = task_ratio(row, expected, ids, rounds, i, warmup) ?=> |why| "\(key): \(why)"
+        if list.len(controls) > 0 {
+            let Some(
+                size,
+            ) = walk(row, ["results", SPEEDTEST_SUBJECT, "stripped_bytes"], 0, u64_leaf) else {
+                return Error("missing stripped Direct size")
+            }
+            let Some(sum) = int.checked_add(stripped, size) else {
+                return Error("size overflow")
+            }
+            if size == 0 {
+                return Error("empty stripped executable")
+            }
+            stripped = sum
+        }
+        let (
+            log_ratio,
+            c,
+        ) = task_ratio(row, expected, ids, rounds, i, warmup) ?=> |why| "\(key): \(why)"
         if g == "benchmarks_game" {
             sums[0] += log_ratio
+            clang[0] += c
         } else {
             sums[1] += log_ratio
+            clang[1] += c
             if id != "fib" {
                 sums[2] += log_ratio
+                clang[2] += c
             }
         }
     }
-    let pair = list.len(ids) == 2
-    check_verdict(doc, pair)?
+    check_verdict(doc, ids)?
     Ok(SpeedTest(
         game: geomean(sums[0], 10)?,
         benchlang: geomean(sums[1], 7)?,
         without_fib: geomean(sums[2], 6)?,
-        pair_only: pair,
+        pair_only: list.len(ids) == 2 || trio(ids),
+        clang: if trio(ids) {
+            Some(Scores(
+                game: geomean(clang[0], 10)?,
+                benchlang: geomean(clang[1], 7)?,
+                without_fib: geomean(clang[2], 6)?,
+            ))
+        } else {
+            None
+        },
+        controls: take controls,
+        stripped_direct_bytes: if stripped > 0 {
+            Some(stripped)
+        } else {
+            None
+        },
     ))
 }
 
@@ -568,10 +784,12 @@ pub fn speedtest_file(raw: String) -> Result[SpeedTest, String] {
         let Ok(doc) = std.json.parse(r, raw) else {
             return Error("the results file is not JSON")
         }
+        if text_at(doc, "timing_boundary") != Some(string.from("process_launch")) {
+            return Error("archived or incompatible timing_boundary cannot be a Direct baseline")
+        }
         if text_at(doc, "schema") != Some(string.from(SPEEDTEST_SCHEMA))
             || text_in(doc, ["upstream", "commit"]) != Some(string.from(SPEEDTEST_PIN))
             || text_at(doc, "profile") != Some(string.from("full"))
-            || text_at(doc, "timing_boundary") != Some(string.from("process_launch"))
             || text_in(doc, ["selection", "kind"]) != Some(string.from("complete"))
             || text_in(doc, ["rounds", "order"]) != Some(string.from("alternating"))
             || text_in(doc, ["rounds", "stopping_rule"]) != Some(string.from("fixed"))
@@ -599,7 +817,7 @@ pub fn speedtest_file(raw: String) -> Result[SpeedTest, String] {
         if host == ""
             || load < 0.0
             || load >= 1.0
-            || int.saturating_add(warmup, rounds) > int.U64_MAX / 34 {
+            || int.saturating_add(warmup, rounds) > int.U64_MAX / 51 {
             return Error("invalid host, isolation or round count")
         }
         let ids = subjects_of(doc, host)?
