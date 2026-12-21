@@ -44,7 +44,9 @@ workspace() {
     cp -R tools/hirsel-ci "$work/ci"
     cp -R compiler/hirsel-source "$work/source"
     sed -i 's|Toolchain(package: "source"|Path(package: "hirsel.ai/source", path: "../source"|' "$work/ci/hirsel.hdata"
-    echo 'pkg_v1.Workspace(members: ["ci", "source"])' >"$work/hirsel.hdata"
+    cp -R compiler/hirsel-git "$work/git"
+    sed -i 's|Toolchain(package: "git_core", major: 1, authority: \[\])|Path(package: "hirsel.ai/git", major: 1, path: "../git", authority: [Dir])|' "$work/ci/hirsel.hdata"
+    echo 'pkg_v1.Workspace(members: ["ci", "source", "git"])' >"$work/hirsel.hdata"
     "${HIRSEL:?pass the native CLI}" lock "$work" --offline
 }
 
@@ -147,8 +149,8 @@ build() {
             my $std = shift;
             sub contents { open my $f, "<", $_[0] or die "$_[0]: $!"; local $/; return scalar <$f> }
             print pack("Q<", -s $std), contents($std);
-            for my $p (sort @ARGV) { next if $p =~ m{(?:^ci/laws|_law)\.hirsel$}; print pack("V/a*V/a*", $p, contents($p)) }
-        ' "$(dirname "$HIRSEL")/toolchain/std@1.capture" hirsel.hdata hirsel.lock {ci,source}/{hirsel.hdata,*.hirsel} >../package
+            for my $p (sort @ARGV) { next if $p =~ m{(?:^ci/laws|_laws?)\.hirsel$}; print pack("V/a*V/a*", $p, contents($p)) }
+        ' "$(dirname "$HIRSEL")/toolchain/std@1.capture" hirsel.hdata hirsel.lock {ci,source,git}/{hirsel.hdata,*.hirsel} >../package
     )
     # Exec opens each profile image without following links, so name real paths.
     local images=() image

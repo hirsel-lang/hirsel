@@ -1,6 +1,111 @@
+fn staged_index(id: git_core.object.Id, stage: u16) -> Bytes {
+    let mut raw: Bytes = b"DIRC\0\0\0\x02\0\0\0\x04"
+    for (
+        mode,
+        path,
+    ) in [
+        (0x81a4u32, "README.md"),
+        (0xa000, "docs/a b"),
+        (0x81ed, "tools/120000 x"),
+        (0xe000, "vendor/sub"),
+    ] {
+        let start = list.len(raw)
+        list.fill(mut raw, 24, 0)
+        list.put_word_be(mut raw, mode)
+        list.fill(mut raw, 12, 0)
+        list.append(mut raw, git_core.object.raw_id(id))
+        let length: u16 = int.narrow(string.byte_len(path))
+        list.put_word_be(mut raw, length | (stage << 12))
+        list.append(mut raw, string.as_bytes(path))
+        let pad = 8 - (list.len(raw) - start) % 8
+        list.fill(mut raw, pad, 0)
+    }
+    let digest = match git_core.object.format(id) {
+        Sha1 => std.sha1.hex(raw),
+        Sha256 => std.sha256.hex(raw),
+    }
+    list.append(mut raw, result.unwrap(std.hex.decode_string(digest)))
+    take raw
+}
+
 @test
-fn hygiene_reads_symbolic_links_from_the_index_only() {
-    let oid = "0123456789abcdef0123456789abcdef01234567"
-    let records = "100644 \(oid) 0\tREADME.md\u{0}120000 \(oid) 0\tdeploy/native-build/hirsel-depot\u{0}160000 \(oid) 0\tvendor/sub\u{0}100755 \(oid) 0\ttools/120000 x\u{0}120000 \(oid) 0\tdocs/a b\u{0}"
-    assert(index_links(records) == ["deploy/native-build/hirsel-depot", "docs/a b"])
+fn hygiene_reads_symbolic_links_from_the_index_only(parent: Dir) waits {
+    for format in [git_core.object.Sha1, git_core.object.Sha256] {
+        let mut name = string.with_capacity(host.TEMP_NAME_SPARE_BYTES)
+        let d = result.unwrap(std.dir.create_temp(parent, mut name))
+        let repo = result.unwrap(git_core.repository.initialize(d, false, format, "main"))
+        let Error(missing) = tracked_paths(d) else {
+            fail("empty checkout admitted")
+        }
+        assert(missing == "missing or empty Git index")
+        let id = result.unwrap(git_core.repository.write(repo, Blob, b"../staged"))
+        let _ = result.unwrap(std.dir.create_dir_all(d, "docs"))
+        result.unwrap(std.file.write(d, "docs/a b", b"worktree"))
+        result.unwrap(std.file.write(d, ".git/index", staged_index(id, 0)))
+        let (paths, take index) = result.unwrap(tracked_paths(d))
+        assert(paths == ["README.md", "docs/a b", "tools/120000 x", "vendor/sub"])
+        let mut checkout = take index
+        result.unwrap(std.file.write(d, ".git/index", staged_index(id, 2)))
+        assert(indexed_link(mut checkout, "docs/a b") == Ok(Some(b"../staged")))
+        for path in ["README.md", "tools/120000 x", "vendor/sub"] {
+            assert(indexed_link(mut checkout, path) == Ok(None))
+        }
+        let Error(conflict) = tracked_paths(d) else {
+            fail("conflicted checkout admitted")
+        }
+        assert(conflict == "unmerged Git index path README.md")
+        let hex = git_core.object.hex(id)
+        result
+            .unwrap(host.remove(
+            d, ".git/objects/\(string.slice(hex, 0, 2))/\(string.slice(hex, 2, string.byte_len(hex)))",
+        ))
+        assert(!result.is_ok(indexed_link(mut checkout, "docs/a b")))
+        result.unwrap(std.dir.remove_all(parent, name))
+    }
+}
+
+@test
+fn release_notes_use_exact_tags_and_propagate_ref_errors(parent: Dir) waits {
+    let mut name = string.with_capacity(host.TEMP_NAME_SPARE_BYTES)
+    let d = result.unwrap(std.dir.create_temp(parent, mut name))
+    let repo = result.unwrap(git_core.repository.initialize(d, false, Sha256, "main"))
+    let _ = result.unwrap(std.dir.create_dir_all(d, "docs/releases"))
+    let files: List[
+        String,
+    ] = ["docs/releases/v1.0.0.md", "docs/releases/v2.0.0.md", "docs/releases/v3.0.0.md"]
+    for path in files {
+        result.unwrap(std.file.write(d, path, b"release notes"))
+    }
+    assert(latest_release_tag(d, files) == Ok("v3.0.0"))
+    let empty = result.unwrap(git_core.repository.write(repo, Tree, b""))
+    let identity = "A <a@example.invalid> 1000000000 +0000"
+    let commit = result
+        .unwrap(git_core.repository.write(
+        repo,
+        Commit,
+        string.as_bytes(
+            "tree \(git_core.object.hex(empty))\nauthor \(identity)\ncommitter \(identity)\n\nrelease\n",
+        ),
+    ))
+    let tag = result
+        .unwrap(git_core.repository.write(
+        repo,
+        Tag,
+        string.as_bytes(
+            "object \(git_core.object.hex(commit))\ntype commit\ntag v2.0.0\ntagger \(identity)\n\nrelease\n",
+        ),
+    ))
+    let hex = git_core.object.hex(tag)
+    result
+        .unwrap(std.file.write(
+        d,
+        ".git/packed-refs",
+        string.as_bytes("\(hex) refs/tags/v1.0.0\n\(hex) refs/tags/v3.0.0-rc\n"),
+    ))
+    assert(latest_release_tag(d, files) == Ok("v1.0.0"))
+    result.unwrap(std.file.write(d, ".git/refs/tags/v2.0.0", string.as_bytes("\(hex)\n")))
+    assert(latest_release_tag(d, files) == Ok("v2.0.0"))
+    result.unwrap(std.file.write(d, ".git/refs/tags/v2.0.0", b"broken"))
+    assert(latest_release_tag(d, files) == Error("invalid Git reference refs/tags/v2.0.0"))
+    result.unwrap(std.dir.remove_all(parent, name))
 }

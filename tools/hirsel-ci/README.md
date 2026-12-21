@@ -1,7 +1,11 @@
 # Hirsel CI
 
 Run from the checkout root. The program uses Git's index for membership,
-the working tree for file bytes and a pinned native Hirsel CLI for gates.
+the indexed blob for symbolic link targets, the working tree for regular files
+and a pinned native Hirsel CLI for gates. Git metadata must be inside the
+granted checkout. The native reader rejects empty or conflicted indexes,
+non-UTF-8 paths and unreadable refs. Git subprocesses handle only history
+and diff commands.
 The CI package has no generated build graph or separate result cache.
 
 ## Build and run
@@ -21,7 +25,7 @@ directories for the Exec policy.
 
 Use trusted, protected executable images and paths containing only letters,
 digits, slash, dot, underscore, plus or hyphen. The build stages an offline
-workspace with the checkout's `compiler/hirsel-source`. It builds a Direct
+workspace with the checkout's `compiler/hirsel-source` and `compiler/hirsel-git`. It builds a Direct
 emitter from a temporary copy of the compiler sources and links the checked
 program to the ordinary runtime. The native entry uses one private operation
 to launch each approved program via the runtime Exec helper, drain both
@@ -63,7 +67,7 @@ Run the CI laws in a fresh relative workspace from the checkout root.
 export HIRSEL="$kit/hirsel"
 mkdir -p target
 tools/hirsel-ci/build.sh workspace target/ci-laws
-"$HIRSEL" test target/ci-laws/ci --all --frozen --rerun --no-cache-write -j 2 --test-timeout 300
+"$HIRSEL" test target/ci-laws/ci --all --grant Fs --frozen --rerun --no-cache-write -j 2 --test-timeout 300
 ```
 
 * Native commands and gates skip the retired trees that `verify-clean`
