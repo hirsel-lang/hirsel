@@ -6,14 +6,20 @@ export LC_ALL=C
 kit=$(realpath "${1:?extracted native Linux x86-64 kit}")
 builder=$(realpath "${2:?matching hirsel-runtime-build}")
 lib=$(realpath "${3:?runtime archives}")
-sdk=$(realpath "${4:?Darwin libSystem text stub}")
+# Without the Darwin libSystem text stub only Linux x86-64 is built.
+sdk=${4:-}
 out=$(realpath -m "${5:?kit staging root}")
 cd "$(dirname "$0")/../.."
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 bash tools/prof/cross/compile.sh "$kit" "$work"
 launcher=runtime/hirsel-launcher-shell
-for target in linux-x86_64 linux-arm64 darwin-arm64; do
+targets=(linux-x86_64)
+if [[ -n $sdk ]]; then
+    sdk=$(realpath "$sdk")
+    targets+=(linux-arm64 darwin-arm64)
+fi
+for target in "${targets[@]}"; do
     dest=$out/$target/libexec/hirsel
     mkdir -p "$dest"
     "$work/compiler/emit" "$target" <"$work/package" >"$work/reader.o"
