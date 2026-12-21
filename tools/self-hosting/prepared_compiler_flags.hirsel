@@ -235,7 +235,7 @@ fn serve_assemble_recipe(
             )
         },
     }
-    save_native(output_path, image, linked, plan, json, save_exe)
+    save_native(output_path, image, linked, plan, compiler_flags_core.CompiledHere, json, save_exe)
 }
 
 fn save_native(
@@ -243,6 +243,7 @@ fn save_native(
     image: Bytes,
     linked: bool,
     plan: compiler_flags_core.NativePlan,
+    source: compiler_flags_core.ArtifactOrigin,
     json: bool,
     save_exe: scoped fn(String, Bytes) -> Result[(), String] waits,
 ) -> render.Output waits {
@@ -256,7 +257,7 @@ fn save_native(
         let identity = compiler_flags_core.hex_of_digest(std.sha256.hash(image))
         let q_exe = compiler_flags_core.quote_json(output_path)
         let q_id = compiler_flags_core.quote_json(identity)
-        let native = "{\"executable\":\(q_exe),\"identity\":\(q_id),\"linked\":\(linked),\(compiler_flags_core.native_evidence(plan, compiler_flags_core.CompiledHere)),\"observation_mode\":false,\"debug_lines\":false}"
+        let native = "{\"executable\":\(q_exe),\"identity\":\(q_id),\"linked\":\(linked),\(compiler_flags_core.native_evidence(plan, source)),\"observation_mode\":false,\"debug_lines\":false}"
         let out = "{\"v\":2,\"command\":\"build\",\"contract\":\"execute\",\"exit\":0,\"exit_class\":\"ok\",\"outcome\":{\"kind\":\"Built\",\"effect\":\"committed\"},\"result\":{\"accepted\":true,\"native\":\(native)},\"diagnostics\":[],\"error\":null,\"next\":[]}\n"
         return render.Output(status: 0u8, out: take out, err: "")
     }
@@ -899,6 +900,7 @@ type Partition {
     plan: release.Prepared,
     expected: packed.assemble_dedicated.Expected,
     output: String,
+    artifact: Option[prepared_run.RemoteArtifact],
 }
 
 fn remote_build(
@@ -909,7 +911,8 @@ fn remote_build(
     request: parse.Request,
     target: String,
     limit: u64,
-) -> Result[(Bytes, Option[Partition]), String] waits {
+    origin: String,
+) -> Result[compiler_flags_core.RemoteAction[(Bytes, Option[Partition])], String] waits {
     if target != "x86_64-unknown-linux-gnu" {
         return Error("remote release requires x86-64 Linux")
     }
@@ -921,22 +924,48 @@ fn remote_build(
     }
     let path = option.unwrap_or(clone(request.positional), ".")
     let (capture, member, standard) = capture_sources(d, t, launcher, path, build.package_store)?
-    let options = release.Options(
-        target: clone(target),
-        entry: clone(build.entry),
-        grants: clone(build.grants),
-        root_limit: build.root_limit,
-        n_place: None,
+    let (
+        take artifact,
+        take found,
+    ) = prepared_run.remote_artifact(
+        launcher,
+        commands,
+        request,
+        build.native,
+        origin,
+        limit,
+        member,
+        capture,
+        standard,
+    )?
+    compiler_flags_core.remote_prepare(
+        target,
+        build.output,
+        take found,
+        scoped fn() -> Result[(Bytes, Option[Partition]), String] {
+            let options = release.Options(
+                target: clone(target),
+                entry: clone(build.entry),
+                grants: clone(build.grants),
+                root_limit: build.root_limit,
+                n_place: None,
+            )
+            let plan = release.prepare(capture, member, standard, options)?
+            let (closure, take expected) = packed.assemble_dedicated.release_partition(plan, limit)?
+            let mut batch = b"HIRBUILD\x01"
+            list.append(mut batch, driver_call.compiler_pin_bytes())
+            list.append(mut batch, closure)
+            Ok((
+                take batch,
+                Some(Partition(
+                    plan: take plan,
+                    expected: take expected,
+                    output: clone(build.output),
+                    artifact: clone(artifact),
+                )),
+            ))
+        },
     )
-    let plan = release.prepare(capture, member, standard, options)?
-    let (closure, take expected) = packed.assemble_dedicated.release_partition(plan, limit)?
-    let mut batch = b"HIRBUILD\x01"
-    list.append(mut batch, driver_call.compiler_pin_bytes())
-    list.append(mut batch, closure)
-    Ok((
-        take batch,
-        Some(Partition(plan: take plan, expected: take expected, output: clone(build.output))),
-    ))
 }
 
 fn remote_test(
@@ -945,7 +974,7 @@ fn remote_test(
     launcher: prepared_run.Launcher,
     request: parse.Request,
     plan: evaluator.remote_test_client_plan.ClientPlan,
-) -> Result[(Bytes, Option[Partition]), String] waits {
+) -> Result[compiler_flags_core.RemoteAction[(Bytes, Option[Partition])], String] waits {
     if plan.failed
         || plan.test_cache != None
         || plan.store != None
@@ -972,10 +1001,11 @@ fn remote_test(
         options: take options,
         files: take files,
     )
-    Ok((
+    Ok(compiler_flags_core
+        .SendRemote((
         evaluator.remote_test_client_plan.upload(snapshot, driver_call.compiler_pin_bytes())?,
         None,
-    ))
+    )))
 }
 
 fn serve_remote(
@@ -1054,10 +1084,22 @@ fn serve_remote(
             local,
             target,
             option.unwrap_or(limit, packed.assemble_dedicated.BUILD_LIMIT),
+            origin,
         )
     }
     let (take payload, take build) = match take prepared {
-        Ok(take pair) => take pair,
+        Ok(
+            compiler_flags_core.RestoreRemote(output, image),
+        ) => return save_native(
+            output,
+            image,
+            true,
+            option.unwrap(clone(request.native)),
+            compiler_flags_core.RestoredArtifact,
+            json,
+            save_exe,
+        ),
+        Ok(compiler_flags_core.SendRemote(take pair)) => take pair,
         Error(
             why,
         ) => return compiler_flags_core.invalid_output(role, "execute", json, Some("request"), why),
@@ -1084,7 +1126,9 @@ fn serve_remote(
         }
         return compiler_flags_core.blocked_remote_output(role, json, message)
     }
-    if let Some(Partition(plan: take plan, expected: take expected, output)) = take build {
+    if let Some(
+        Partition(plan: take plan, expected: take expected, output, artifact),
+    ) = take build {
         let runtime = lower.constructs_granted_resource(plan.c)
             || lower.task_root(plan.c)
             || lower.scoped_root(plan.c)
@@ -1111,11 +1155,13 @@ fn serve_remote(
             Ok(take image) => take image,
             Error(why) => return compiler_flags_core.blocked_remote_output(role, json, why),
         }
+        prepared_run.store_remote_artifact(artifact, image)
         return save_native(
             output,
             image,
             true,
             option.unwrap(clone(request.native)),
+            compiler_flags_core.CompiledHere,
             json,
             save_exe,
         )
