@@ -11,9 +11,6 @@ import subprocess
 import sys
 import time
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'core/tools'))
-import http_assets  # noqa: E402
-
 MODULE_COUNT = 168
 NGINX_VERSION = '1.30.8'
 OPENSSL_VERSION = '3.5.4'
@@ -51,7 +48,8 @@ def peer_version(binary):
 def asset_paths(assets):
     paths = {HTML: assets / 'index.html'}
     for module in sorted((assets / 'modules').rglob('*.js')):
-        alias = http_assets.fingerprint(module.relative_to(assets), hashlib.sha256(module.read_bytes()).hexdigest())
+        digest = hashlib.sha256(module.read_bytes()).hexdigest()[:8]
+        alias = module.relative_to(assets).with_name(f'{module.stem}-{digest}.js')
         paths['/' + alias.as_posix()] = module
     html = paths[HTML].read_text()
     if len(paths) != MODULE_COUNT + 1 or any(f'href="{path}"' not in html for path in paths if path != HTML):

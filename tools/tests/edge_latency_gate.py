@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Edge Front 168-ESM-module cold/warm latency gate (E-latency).
 
-Builds the neutral 168-ES-module fixture (tools/tests/edge-fixture), prepares
-it with A1 `core/tools/http_assets.py --gzip`, serves it through Hirsel's Edge Front
+Builds the fingerprinted 168-ES-module fixture (tools/tests/edge-fixture),
+serves its precompressed bytes through Hirsel's Edge Front
 (`core/programs/wire/edge_latency.hirsel`), and measures real Chromium cold and warm load
 latencies over an isolated Linux `ip netns` + `tc netem` 40 ms RTT link with independent
 pcap round-trip flight counting.
@@ -12,7 +12,7 @@ Targets (40 ms RTT, 0% loss):
   - Warm load (40 ms RTT, 0% loss): <= 110 ms
 
 Modes:
-  - `prep`: offline/CI-safe check (verifies 168-module A1 fixture, pcap flight counter,
+  - `prep`: offline/CI-safe check (verifies the 168-module fixture, pcap flight counter,
     builds `edge_latency` server, starts it on loopback, and verifies TLS 1.3 + asset
     serving with ETag / gzip / immutable headers).
   - `measure`: runs the real Chromium + `netem` 40 ms RTT cold/warm benchmark and prints
@@ -50,7 +50,7 @@ import time
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'tools/tests'))
-from edge_latency_peer import CHECKSUM, MODULE_COUNT, http_assets  # noqa: E402
+from edge_latency_peer import CHECKSUM, MODULE_COUNT  # noqa: E402
 from _support.harness import build_wire, hirsel_argument
 from wire_process import read_port, stop_process  # noqa: E402
 
@@ -75,21 +75,25 @@ class FixtureSummary:
 
 
 def build_fixture(compiler, work):
-    raw, prepared = work / 'raw', work / 'dist'
-    raw.mkdir(parents=True)
+    prepared = work / 'dist'
+    prepared.mkdir(parents=True)
     shutil.copytree(ROOT / 'tools/tests/edge-fixture', work / 'generator')
-    subprocess.run([compiler, 'build', 'generator', '--frozen', '--dir', 'raw',
-                    '--grant', 'Stdout', '-o', 'generate'], cwd=work, check=True)
-    summary = json.loads(subprocess.check_output(['./generate'], cwd=work))
+    gzip = Path(shutil.which('gzip')).resolve()
+    pin = hashlib.sha256(gzip.read_bytes()).hexdigest()
+    (work / 'gzip.hdata').write_text(
+        f'exec_v1.Policy(profiles: [("gzip", Profile(image: {json.dumps(str(gzip))}, sha256: "{pin}", '
+        f'argv0: "gzip", args: [[Lit("-kn9"), Lit("--"), Rest]], env: [], '
+        f'dirs: [("dist", {json.dumps(str(prepared.resolve()))})]))])')
+    subprocess.run([compiler, 'build', 'generator', '--frozen', '--dir', 'dist', '--grant', 'Stdout',
+                    '--grant', 'Stderr', '--grant', 'Tasks', '--grant', 'Exec=gzip.hdata gzip',
+                    '-o', 'generate'], cwd=work, check=True)
+    summary = json.loads(subprocess.check_output(['./generate', '--hirsel-exec=gzip.hdata gzip'], cwd=work))
     if (summary['module_count'], summary['depth'], summary['expected_checksum']) != (MODULE_COUNT, 6, CHECKSUM):
         raise ValueError('unexpected module graph or checksum')
-    result = http_assets.prepare_directory(raw, prepared, mount='/', gzip_sidecars=True)
-    graph = result.graphs[Path('index.html')]
-    if len(graph.modules) != MODULE_COUNT or len(graph.preload_urls) != MODULE_COUNT:
-        raise ValueError('prepared fixture changed module or preload count')
-    return FixtureSummary(prepared, len(graph.modules), summary['expected_checksum'],
-                          summary['raw_total_bytes'], sum(map(len, result.files.values())),
-                          sum(map(len, result.gzip_files.values())), len(graph.preload_urls))
+    from edge_latency_peer import asset_paths
+    count = len(asset_paths(prepared)) - 1
+    return FixtureSummary(prepared, count, summary['expected_checksum'], summary['raw_total_bytes'],
+                          summary['prepared_total_bytes'], summary['prepared_gzip_bytes'], count)
 
 
 @dataclass(frozen=True)

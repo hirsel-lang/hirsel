@@ -179,30 +179,160 @@ fn index_html() -> String {
     take html
 }
 
-pub fn main(d: Dir, out: Stdout) -> Result[(), Exit] waits {
-    let mut id = 0u64
-    let mut total = 0u64
-    result.unwrap(std.dir.create_dir(d, "modules"))
-    for i in 0u64 .. 6 {
-        let (name, size) = layer(i)
-        if i != 0 {
-            result.unwrap(std.dir.create_dir(d, "modules/\(name)"))
-        }
-        for j in 0u64 .. size {
-            let body = module_text(i, j, id)
-            result.unwrap(std.file.write(d, path(i, j), string.as_bytes(body)))
-            total += string.byte_len(body)
-            id += 1
-        }
+type Module {
+    name: String,
+    alias: String,
+    specifier: String,
+    body: String,
+    original_size: u64
+}
+
+type Graph {
+    modules: List[Module],
+    html: String,
+    original_size: u64
+}
+
+// The fixture owns the graph. Traverse its edges directly so comments,
+// string literals and dynamic imports can never become preload candidates.
+fn visit(mut modules: List[Module], mut aliases: Map[String, String], level: u64, index: u64) {
+    let name = path(level, index)
+    if map.contains(aliases, name) {
+        return
     }
-    let html = index_html()
-    result.unwrap(std.file.write(d, "index.html", string.as_bytes(html)))
-    total += string.byte_len(html)
+    let mut id = index
+    for i in 0u64 .. level {
+        let (_, n) = layer(i)
+        id += n
+    }
+    let mut body = module_text(level, index, id)
+    let size = string.byte_len(body)
+    for child in children(level, index) {
+        visit(mut modules, mut aliases, level + 1, child)
+        let url = option.unwrap(map.get(aliases, path(level + 1, child)))
+        let mut next = string.new()
+        std.string.push_replaced(
+            mut next,
+            body, "from \"\(spec(level+1,child))\";", "from \"\(url)\";",
+        )
+        body = take next
+    }
+    let sha = std.sha256.hex(string.as_bytes(body))
+    let base = option.unwrap(string.strip_suffix(name, ".js"))
+    let alias = "/\(base)-\(string.slice(sha,0,8)).js"
+    map.insert(mut aliases, clone(name), clone(alias))
+    list.push(
+        mut modules,
+        Module(
+            name: clone(name),
+            alias: take alias,
+            specifier: spec(level, index),
+            body: take body,
+            original_size: size,
+        ),
+    )
+}
+
+fn prepare() -> Graph {
+    let mut modules: List[Module] = []
+    let mut aliases: Map[String, String] = map.new()
+    visit(mut modules, mut aliases, 0, 0)
+    let raw = index_html()
+    let mut total = string.byte_len(raw)
+    let mut imports: List[String] = []
+    let mut links = string.new()
+    for m in modules {
+        total += m.original_size
+        list.push(mut imports, "    \"/\(m.name)\": \"\(m.alias)\"")
+        list.push(mut imports, "    \"\(m.specifier)\": \"\(m.alias)\"")
+        string.push(mut links, "<link rel=\"modulepreload\" href=\"\(m.alias)\">\n")
+    }
+    list.sort(
+        mut imports,
+        fn(a: String, b: String) -> Order {
+            order.compare(a, b)
+        },
+    )
+    let (_, tail) = option.unwrap(string.split_once(raw, "  </script>\n"))
+    let (before, _) = option.unwrap(string.split_once(raw, "\n{\n"))
+    let mut html = "\(before){\n  \"imports\": {\n"
+    std.string.join(mut html, imports, ",\n")
+    string.push(mut html, "\n  }\n}</script>\n")
+    string.push(mut html, links)
+    std.string.push_replaced(
+        mut html,
+        tail,
+        "@bench/entry",
+        option.unwrap(map.get(aliases, "modules/entry.js")),
+    )
+    Graph(modules: take modules, html: take html, original_size: total)
+}
+
+fn emit(d: Dir, x: Exec, tasks: Tasks, out: Stdout) -> Result[(), String] waits {
+    let graph = prepare()
+    let count = list.len(graph.modules)
     let sum = checksum()
-    assert(id == COUNT && sum == 3186280292u32)
-    result
-        .unwrap(stdout.write_line(
-        out, "{\"module_count\":\(id),\"depth\":6,\"expected_checksum\":\(sum),\"raw_total_bytes\":\(total)}",
-    ))
+    if count != COUNT || sum != 3186280292u32 {
+        return Error("unexpected graph")
+    }
+    std.dir.create_dir(d, "modules") ?=> |_| "expected fresh dist directory"
+    for i in 1u64 .. 6 {
+        let (name, _) = layer(i)
+        std.dir.create_dir(d, "modules/\(name)") ?=> |_| "cannot create \(name)"
+    }
+    let mut args1: List[Bytes] = [b"-kn9", b"--", b"index.html"]
+    let mut originals: List[
+        (String, String),
+    ] = [("index.html", std.sha256.hex(string.as_bytes(graph.html)))]
+    let mut size = string.byte_len(graph.html)
+    std.file.write(d, "index.html", string.as_bytes(graph.html)) ?=> |_| "cannot write index"
+    for m in graph.modules {
+        std.file.write(d, m.name, string.as_bytes(m.body)) ?=> |_| "cannot write \(m.name)"
+        list.push(mut args1, clone(string.as_bytes(m.name)))
+        list.push(mut originals, (clone(m.name), std.sha256.hex(string.as_bytes(m.body))))
+        size += string.byte_len(m.body)
+    }
+    let cmd = Launch(
+        program: "gzip",
+        args: take args1,
+        env: [],
+        dir: "dist",
+        path: "",
+        io: Streams(stdin: Discard, stdout: Discard, stderr: Piped),
+    )
+    let reply = std.exec.output(tasks, x, cmd, bytes 0, bytes 65536, Never)
+        ?=> |_| "cannot launch gzip"
+    let Exited(0) = reply.termination else {
+        return Error(string.lossy_utf8(reply.stderr.data))
+    }
+    let mut records: List[String] = []
+    let mut compressed = 0u64
+    for (name, hash) in originals {
+        let mut data: Bytes = []
+        std.file.read(d, mut data, "\(name).gz") ?=> |_| "missing gzip for \(name)"
+        compressed += list.len(data)
+        list.push(mut records, "gzip \(hash) \(std.sha256.hex(data)) \(name)\n")
+    }
+    list.sort(
+        mut records,
+        fn(a: String, b: String) -> Order {
+            order.compare(a, b)
+        },
+    )
+    let mut binding = "hirsel-codings 1\n"
+    std.string.join(mut binding, records, "")
+    std.file.write(d, ".hirsel-codings", string.as_bytes(binding)) ?=> |_| "cannot bind sidecars"
+    stdout.write_line(
+        out, "{\"module_count\":\(count),\"depth\":6,\"expected_checksum\":\(sum),\"raw_total_bytes\":\(graph.original_size),\"prepared_total_bytes\":\(size),\"prepared_gzip_bytes\":\(compressed)}",
+    )
+        ?=> |_| "cannot write summary"
+    Ok(())
+}
+
+pub fn main(d: Dir, x: Exec, tasks: Tasks, out: Stdout, err: Stderr) -> Result[(), Exit] waits {
+    if let Error(why) = emit(d, x, tasks, out) {
+        let _ = stderr.write_line(err, why)
+        return Error(Exit(status: 1))
+    }
     Ok(())
 }
