@@ -737,6 +737,7 @@ fn load_run() -> network.LoadRun {
             dropped: 10u64,
             delivered_bytes: 5120000u64,
             tail: exact(0u64, 5000u64),
+            offer: None,
         ),
         server: stopped(time_of(9000u64, "0.90", "0.30", "30.50")),
         client: time_of(7000u64, "0.60", "0.00", "30.00"),
@@ -744,11 +745,44 @@ fn load_run() -> network.LoadRun {
     )
 }
 
-/// The scheduled generator's JSON for a 200 rps, 25 s run after 5 s warmup with 6,000
-/// responses in all: 5,000 offered, 4,990 completed, 4 queue drops and 6 failures.
-fn scheduled(route: String, invalid: u64) -> String {
-    let failed = 6u64 + invalid
-    "{\"Route\":\"\(route)\",\"Rate\":200,\"Seconds\":25,\"Warmup\":5,\"Connections\":64,\"Offered\":5000,\"Completed\":\(4990u64 - invalid),\"OnTime\":4990,\"Dropped\":4,\"Failed\":\(failed),\"Invalid\":\(invalid),\"Total\":6000,\"FirstFailure\":\"\",\"P50NS\":90000,\"P99NS\":812000,\"P999NS\":2000000,\"MaxNS\":3000000,\"SendP99NS\":41000,\"ClientCPU\":0.02}\n"
+/// One scheduled generator account of a 200 rps, 25 s window after 5 s warmup, 6,000
+/// responses in all.
+type Account: key {
+    offered: u64,
+    unsent: u64,
+    completed: u64,
+    on_time: u64,
+    failed: u64,
+    measured_failed: u64,
+    invalid: u64
+}
+
+/// 5,000 offered: 4 unsent, 4,980 on time, 10 after the window and 6 failed.
+fn account() -> Account {
+    Account(
+        offered: 5000u64,
+        unsent: 4u64,
+        completed: 4990u64,
+        on_time: 4980u64,
+        failed: 6u64,
+        measured_failed: 6u64,
+        invalid: 0u64,
+    )
+}
+
+/// The generator's JSON for `a`; `current` adds the fields Network's generator emits since
+/// it measures service and drain.
+fn scheduled_json(route: String, a: Account, current: bool) -> String {
+    let extra = if current {
+        ",\"ServiceP99NS\":770000,\"DrainNS\":3500000,\"MeasuredFailed\":\(a.measured_failed)"
+    } else {
+        string.from("")
+    }
+    "{\"Route\":\"\(route)\",\"Rate\":200,\"Seconds\":25,\"Warmup\":5,\"Connections\":64,\"Offered\":\(a.offered),\"Completed\":\(a.completed),\"OnTime\":\(a.on_time),\"Dropped\":\(a.unsent),\"Failed\":\(a.failed),\"Invalid\":\(a.invalid),\"Total\":6000,\"FirstFailure\":\"\",\"P50NS\":90000,\"P99NS\":812000,\"P999NS\":2000000,\"MaxNS\":3000000,\"SendP99NS\":41000\(extra),\"ClientCPU\":0.02}\n"
+}
+
+fn scheduled(route: String) -> String {
+    scheduled_json(route, account(), true)
 }
 
 fn scheduled_run(row: String, json: String, mode: String) -> Result[network.LoadRun, String] {
@@ -839,33 +873,62 @@ fn a_run_that_did_not_offer_the_rows_load_is_refused() -> Result[(), String] {
 }
 
 @test
-fn http_rows_read_the_scheduled_generator_and_refuse_wrong_replies() -> Result[(), String] {
-    // 4,990 completed of 5,000 offered; 4 queue drops and 6 failures are 10 drops. 4,990 ×
-    // 12 B over 25 s is 2,395.2 B/s at 199.6 rps; CPU over the 6,000 responses in all.
-    let run = scheduled_run("http/h1/low", scheduled("/plaintext", 0u64), "h1")?
+fn http_rows_reconcile_every_offer_before_reporting_its_intervals() -> Result[(), String] {
+    // 4,980 on time × 12 B over 25 s is 2,390.4 B/s at 199.2 rps; 4 unsent and 6 failed of
+    // 5,000 are the 0.2% dropped, 0.08% and 0.12%; 10 answered after the window are 0.2%.
+    // CPU over the 6,000 responses in all.
+    let run = scheduled_run("http/h1/low", scheduled("/plaintext"), "h1")?
     let got = network.verify_load("http/h1/low", run)?
     let want: List[
         model.wire.Metric,
     ] = [
-        runners.decl.dec("delivered_bytes_per_s", "2395.200"),
-        runners.decl.dec("achieved_rps", "199.600"),
+        runners.decl.dec("delivered_bytes_per_s", "2390.400"),
+        runners.decl.dec("achieved_rps", "199.200"),
         runners.decl.whole("p99_ns", 812000u64),
         runners.decl.dec("drop_rate", "0.002000"),
         runners.decl.dec("server_cpu_ns_per_request", "200000.000"),
         runners.decl.dec("client_cpu_ns_per_request", "100000.000"),
         runners.decl.dec("server_data_syscalls_per_request", "1.200"),
         runners.decl.dec("client_data_syscalls_per_request", "1.100"),
+        runners.decl.dec("queue_drop_rate", "0.000800"),
+        runners.decl.dec("failure_rate", "0.001200"),
+        runners.decl.dec("late_reply_rate", "0.002000"),
+        runners.decl.whole("send_p99_ns", 41000u64),
+        runners.decl.whole("service_p99_ns", 770000u64),
+        runners.decl.whole("drain_ns", 3500000u64),
     ]
     if got != want {
         return Error(string.from("the HTTP load metrics are not the hand-derived values"))
     }
-    let control = scheduled_run("http/tcp/control/low", scheduled("/raw/12", 0u64), "tcp")?
+    // An older generator reports neither service nor drain; its failures are all measured.
+    let older = scheduled_run("http/h1/low", scheduled_json("/plaintext", account(), false), "h1")?
+    let mut fewer = clone(want)
+    let _ = list.pop(mut fewer)
+    let _ = list.pop(mut fewer)
+    if network.verify_load("http/h1/low", older)? != fewer {
+        return Error(string.from("an older generator's account is not read the same way"))
+    }
+    let control = scheduled_run("http/tcp/control/low", scheduled("/raw/12"), "tcp")?
     let _ = network.verify_load("http/tcp/control/low", control)?
-    let wrong = scheduled_run("http/h1/low", scheduled("/plaintext", 3u64), "h1")?
+    let mut warm = account()
+    warm.failed = 7u64
+    let w = scheduled_run("http/h1/low", scheduled_json("/plaintext", warm, true), "h1")?
+    refused("http/h1/low", w, "1 failures outside the measured window")?
+    let mut lost = account()
+    lost.offered = 5001u64
+    let l = scheduled_run("http/h1/low", scheduled_json("/plaintext", lost, true), "h1")?
+    refused("http/h1/low", l, "5001 scheduled offers are not 4 unsent + 4980 on time + 10")?
+    let mut bad = account()
+    bad.completed = 4987u64
+    bad.on_time = 4977u64
+    bad.failed = 9u64
+    bad.measured_failed = 9u64
+    bad.invalid = 3u64
+    let wrong = scheduled_run("http/h1/low", scheduled_json("/plaintext", bad, true), "h1")?
     refused("http/h1/low", wrong, "3 of 4990 replies differ from the sent payload")?
-    let swapped = scheduled_run("http/h1/low", scheduled("/raw/12", 0u64), "h1")?
+    let swapped = scheduled_run("http/h1/low", scheduled("/raw/12"), "h1")?
     refused("http/h1/low", swapped, "runs h1, not tcp")?
-    let big = scheduled_run("http/tcp/control/low", scheduled("/raw/1024", 0u64), "tcp")?
+    let big = scheduled_run("http/tcp/control/low", scheduled("/raw/1024"), "tcp")?
     refused("http/tcp/control/low", big, "offers 200 rps of 12-byte replies")
 }
 

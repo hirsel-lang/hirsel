@@ -1,8 +1,12 @@
 // Receipts of the external live pair runner (hirsel-benchmarks bench/core-std, LIVE.md): the
 // Direct arm against OpenSSL, or libzstd, on the same host for TLS 1.3 records and streams,
-// hashes and signatures, and zstd decoding. A row's receipt is the runner's timing CSV and its
-// separate allocation-pass CSV. Every line must be a run of exactly the row's operation, cipher,
-// payload and dispatch class, so a receipt can never be recorded under another row.
+// hashes and signatures, and zstd decoding. A row's receipt is the runner's timing CSV, its
+// separate allocation-pass CSV and its banner (the first stderr line: library versions, cores
+// and the CPU feature vector OpenSSL dispatches on). Every line must be a run of exactly the
+// row's operation, cipher, payload and dispatch class, so a receipt can never be recorded under
+// another row. Software (OpenSSL masked to `OPENSSL_ia32cap=0:0`) and native TLS dispatch are
+// separate rows, and the banner's libraries and features pin each method, so a masked and a
+// native run, or two feature sets, never share a series.
 
 /// The runner's CSV header, verbatim.
 pub const HEADER: String =
@@ -25,7 +29,9 @@ pub type Case: key {
     /// The live peer arm: openssl or libzstd.
     peer: String,
     /// The runner's dispatch class.
-    dispatch: String
+    dispatch: String,
+    /// A control whose Direct arm must not allocate: Ed25519 verification, all CPU.
+    zero_alloc: bool
 }
 
 /// The TLS 1.3 cipher suites the software TLS rows name, with the runner's suite names.
@@ -46,6 +52,12 @@ pub fn primitives() -> List[(String, String, u64, String)] {
         ("systems/crypto/x25519", "x25519", 32u64, "openssl"),
         ("systems/zstd/decode", "zstd", 65536u64, "libzstd"),
     ]
+}
+
+/// The TLS dispatch classes: the path component and the runner's class. Software masks
+/// OpenSSL to its portable code; native lets both arms pick from the host's features.
+pub fn dispatches() -> List[(String, String)] {
+    [("software", "openssl-software"), ("native", "native-default")]
 }
 
 fn parts(s: String, sep: String) -> List[String] {
@@ -69,16 +81,22 @@ pub fn case(row: String) -> Option[Case] {
                 tls: false,
                 peer: clone(peer),
                 dispatch: string.from("native-default"),
+                zero_alloc: op == "ed25519",
             ))
         }
     }
     let ps = parts(row, "/")
     let n = list.len(ps)
-    if n < 5u64
-        || n > 6u64
-        || ps[0u64] != "systems"
-        || ps[1u64] != "tls"
-        || ps[2u64] != "software" {
+    if n < 5u64 || n > 6u64 || ps[0u64] != "systems" || ps[1u64] != "tls" {
+        return None
+    }
+    let mut dispatch: Option[String] = None
+    for (path, class) in dispatches() {
+        if path == ps[2u64] {
+            dispatch = Some(clone(class))
+        }
+    }
+    let Some(class) = dispatch else {
         return None
     }
     let mut cipher: Option[String] = None
@@ -116,7 +134,8 @@ pub fn case(row: String) -> Option[Case] {
         payload: payload,
         tls: !record,
         peer: string.from("openssl"),
-        dispatch: string.from("openssl-software"),
+        dispatch: class,
+        zero_alloc: false,
     ))
 }
 
@@ -159,19 +178,162 @@ fn case_decls(c: Case) -> List[model.wire.MetricDecl] {
     decls(c.peer, c.op == "handshake", c.tls)
 }
 
-/// The measurement method of a pair row.
-pub fn method(row: String) -> Result[model.identity.Method, String] {
+/// What the runner's banner says about the libraries and the CPU: OpenSSL's version, libzstd's,
+/// OpenSSL's capability vector as it dispatches on it, and the mask the environment applied.
+pub type Banner: key {
+    openssl: String,
+    zstd: String,
+    ia32cap: String,
+    mask: Option[String],
+    features: List[String]
+}
+
+/// The features read from OpenSSL's capability vector: word 0 holds CPUID.1 EDX then ECX,
+/// word 1 CPUID.7 EBX then ECX (Intel SDM vol. 2A, CPUID).
+fn feature_bits() -> List[(String, u64, u64)] {
+    [
+        ("pclmulqdq", 0u64, 33u64),
+        ("aesni", 0u64, 57u64),
+        ("avx", 0u64, 60u64),
+        ("avx2", 1u64, 5u64),
+        ("avx512f", 1u64, 16u64),
+        ("vaes", 1u64, 41u64),
+        ("vpclmulqdq", 1u64, 42u64),
+    ]
+}
+
+fn hex_word(s: String) -> Result[u64, String] {
+    let Some(digits) = string.strip_prefix(s, "0x") else {
+        return Error("capability word `\(s)` is not hexadecimal")
+    }
+    if string.is_empty(digits) || string.byte_len(digits) > 16u64 {
+        return Error("capability word `\(s)` is not a 64-bit word")
+    }
+    match int.parse_uint(string.from(digits), 16) {
+        Ok(n) => Ok(n),
+        Error(_) => Error("capability word `\(s)` is not hexadecimal"),
+    }
+}
+
+/// Reads the runner's banner: `<OpenSSL version> libzstd <version> cores=A,B CPUINFO:
+/// OPENSSL_ia32cap=<words>[ env:<mask>]`, one line.
+pub fn banner(text: String) -> Result[Banner, String] {
+    let line = match string.strip_suffix(text, "\n") {
+        Some(l) => string.from(l),
+        None => clone(text),
+    }
+    if string.contains(line, "\n") {
+        return Error(string.from("the banner is not one line"))
+    }
+    let Some((openssl, rest)) = string.split_once(line, " libzstd ") else {
+        return Error(string.from("the banner names no libzstd version"))
+    }
+    let Some((zstd, rest)) = string.split_once(rest, " cores=") else {
+        return Error(string.from("the banner names no cores"))
+    }
+    let Some((_, info)) = string.split_once(rest, " CPUINFO: OPENSSL_ia32cap=") else {
+        return Error(string.from("the banner carries no OpenSSL capability vector"))
+    }
+    let (caps, mask) = match string.split_once(info, " env:") {
+        Some((c, m)) => (string.from(c), Some(string.from(m))),
+        None => (string.from(info), None),
+    }
+    if !string.starts_with(openssl, "OpenSSL ") || string.is_empty(zstd) {
+        return Error(string.from("the banner's library versions are not OpenSSL's and libzstd's"))
+    }
+    let words = parts(caps, ":")
+    if list.len(words) < 2u64 {
+        return Error(string.from("the capability vector has fewer than two words"))
+    }
+    let mut vector: List[u64] = list.new()
+    for w in words {
+        list.push(mut vector, hex_word(w)?)
+    }
+    let mut features: List[String] = list.new()
+    for (name, word, bit) in feature_bits() {
+        if (vector[word] >> bit) & 1u64 == 1u64 {
+            list.push(mut features, clone(name))
+        }
+    }
+    Ok(Banner(
+        openssl: string.from(openssl),
+        zstd: string.from(zstd),
+        ia32cap: caps,
+        mask: mask,
+        features: features,
+    ))
+}
+
+/// The banner checked against the row's dispatch class: a software run masks OpenSSL to
+/// `0:0` and leaves it no AES-NI; a native run masks nothing.
+fn admitted(c: Case, text: String) -> Result[Banner, String] {
+    let b = banner(text)?
+    if c.dispatch == "openssl-software" {
+        if b.mask != Some(string.from("0:0")) {
+            return Error(string.from("a software run whose OpenSSL is not masked to 0:0"))
+        }
+        if list.contains(b.features, string.from("aesni")) {
+            return Error(string.from("a software run whose OpenSSL still dispatches on AES-NI"))
+        }
+    } else if let Some(m) = b.mask {
+        return Error("a \(c.dispatch) run whose OpenSSL is masked to \(m)")
+    }
+    Ok(b)
+}
+
+fn pin(name: String, value: String) -> model.wire.Pin {
+    model.wire.Pin(name: clone(name), value: clone(value))
+}
+
+/// The measurement method of a pair row, pinned to the libraries and the features OpenSSL
+/// dispatched on. The Direct arm does not report the implementation it selected; its class is
+/// the runner's.
+pub fn method(row: String, banner_text: String) -> Result[model.identity.Method, String] {
     let Some(c) = case(row) else {
         return Error("\(row) is not a live pair row")
+    }
+    let b = admitted(c, banner_text)?
+    let mut features = string.from("")
+    for f in b.features {
+        features = if string.is_empty(features) {
+            clone(f)
+        } else {
+            "\(features),\(f)"
+        }
+    }
+    let control = if c.zero_alloc {
+        "; a zero-allocation control: key parsing, setup and the rejection of a flipped signature stay outside the timed loop, each verify starts from a fresh context and must pass, and the Direct arm must not allocate"
+    } else {
+        string.from("")
     }
     Ok(model.identity.Method(
         workload: "pair \(c.op) \(c.cipher) \(c.payload)",
         corpus: string.from("live fixture"),
         metrics: case_decls(c),
         oracle: "every result byte is checked against the live fixture or the peer after STOP",
-        timing: "alternating AB/BA samples after one discarded warmup per arm; the client wall interval inside the READY/STOP gate; \(c.dispatch) dispatch; allocations from a separate counting pass",
+        timing: "alternating AB/BA samples after one discarded warmup per arm; the client wall interval inside the READY/STOP gate; \(c.dispatch) dispatch; allocations from a separate counting pass\(control)",
         build: "hirsel-benchmarks bench/core-std live pair against \(c.peer)",
-        pins: list.new(),
+        pins: [
+            pin("openssl", b.openssl),
+            pin("libzstd", b.zstd),
+            pin("openssl_ia32cap", b.ia32cap),
+            pin(
+                "openssl_mask",
+                match b.mask {
+                    Some(m) => m,
+                    None => string.from("none"),
+                },
+            ),
+            pin(
+                "openssl_features",
+                if string.is_empty(features) {
+                    string.from("none")
+                } else {
+                    features
+                },
+            ),
+            pin("direct_dispatch", "\(c.dispatch), unreported by the arm"),
+        ],
     ))
 }
 
@@ -572,6 +734,15 @@ pub fn verify(row: String, time: String, alloc: String) -> Result[List[model.wir
                     ),
                 ),
             )
+        }
+    }
+    if c.zero_alloc {
+        for y in a {
+            if y.direct && y.client_alloc > 0u64 {
+                return Error(
+                    "the zero-allocation \(c.op) control allocated \(y.client_alloc) times on the Direct arm",
+                )
+            }
         }
     }
     model.wire.check_metrics(case_decls(c), out) ?=> |e| runners.decl.schema_text(e)
