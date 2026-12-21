@@ -1273,8 +1273,176 @@ fn wide_moves_clear_only_the_moved_owner_and_preserve_both_ends() {
     let (m, c, bodies) = wf_lower("\(rn_note())\(src)")
     let b = view bodies[wf_fn_index(m, "relay")]
     wf_verify_direct(b)
-    // The incoming home and the caller's result account for two stores per word.
-    assert(wf_stats(b).2 <= 2 * 66 + 1)
+    // The incoming snapshot and clear each need one store in a loop.
+    assert(wf_stats(b).2 <= 66 + 2)
     let ran = rn_start(c, bodies)
     assert(ran.result == Some([42u64]) && ran.leaked == 0 && ran.out == "pq|ba")
+}
+
+@test
+fn propagated_exits_merge_only_after_releasing_their_distinct_owners() {
+    let source =
+        #|fn step(k: u64, n: u64) -> Result[u64, u64] {
+        #|    if k == n { return Error(n) }
+        #|    Ok(n)
+        #|}
+        #|fn adjust(take n: u64) -> u64 { n + 10 }
+        #|pub fn gather(k: u64) -> Result[Inline[u64, 8], u64] {
+        #|    let outer = clone("outer")
+        #|    let a = step(k, 1)?
+        #|    if k == 2 {
+        #|        let left = clone("left")
+        #|        let _ = step(k, 2) ?=> adjust
+        #|    } else {
+        #|        let right = clone("right")
+        #|        let _ = step(k, 3)?
+        #|    }
+        #|    let b = step(k, 4)?
+        #|    let c = step(k, 5)?
+        #|    Ok([a + b + c; 8])
+        #|}
+        #|
+    let (m, _, bodies) = wf_lower(source)
+    let f = wf_fn_index(m, "gather")
+    wf_verify_direct(bodies[f])
+    let mut tags = 0u64
+    for inst in bodies[f].insts {
+        if let ir.Store(address: a, ..) = inst {
+            let row = bodies[f].addresses[int.widen(a.id)]
+            if let ir.ValueBase(
+                _,
+            ) = row
+                .base && row.steps.len == 1
+                && bodies[f].steps[int.widen(row.steps.start)] == ir.Field(0) {
+                tags += 1
+            }
+        }
+    }
+    assert(tags == 2)
+    let mut vm = rn_vm()
+    let out = rn_alloc(mut vm, 9 * 8)
+    for k in 0u64 .. 6 {
+        assert(rn_body(mut vm, bodies, f, [out, k]) == Some([]))
+        assert(
+            rn_load(vm, out)
+                == if k == 0 {
+                    0u64
+                } else {
+                    1u64
+                },
+        )
+        let first = if k == 0 {
+            10u64
+        } else if k == 2 {
+            12u64
+        } else {
+            k
+        }
+        assert(rn_load(vm, out + 8) == first)
+        for i in 2u64 .. 9 {
+            assert(
+                rn_load(vm, out + i * 8)
+                    == if k == 0 {
+                        10u64
+                    } else {
+                        0u64
+                    },
+            )
+        }
+    }
+    rn_free(mut vm, out)
+    assert(map.len(vm.live) == 0)
+}
+
+@test
+fn repeated_place_writes_respect_offsets_and_snapshot_the_old_value() {
+    let source =
+        #|type Row { first: u64, data: Inline[u64, 64], last: u64 }
+        #|pub fn update(mut row: Row, n: u64) -> u64 {
+        #|    let old = replace(mut row.data, [n; 64])
+        #|    let mid = row.data[63]
+        #|    row.data = [n + 1; 64]
+        #|    old[0] + old[63] + mid
+        #|}
+        #|
+    let (m, _, bodies) = wf_lower(source)
+    let f = wf_fn_index(m, "update")
+    wf_verify_direct(bodies[f])
+    let mut writes = 0u64
+    for inst in bodies[f].insts {
+        if let ir.Store(address: a, ..) = inst {
+            if let ir.ValueBase(_) = bodies[f].addresses[int.widen(a.id)].base {
+                writes += 1
+            }
+        }
+    }
+    assert(writes == 2)
+    let mut vm = rn_vm()
+    let addr = rn_alloc(mut vm, 66 * 8)
+    for i in 0u64 .. 66 {
+        rn_store(mut vm, addr + i * 8, i + 1)
+    }
+    assert(rn_body(mut vm, bodies, f, [addr, 13]) == Some([80u64]))
+    assert(rn_load(vm, addr) == 1 && rn_load(vm, addr + 65 * 8) == 66)
+    for i in 1u64 .. 65 {
+        assert(rn_load(vm, addr + i * 8) == 14)
+    }
+    rn_free(mut vm, addr)
+}
+
+@test
+fn repeated_place_assignment_releases_the_old_wide_owner_once() {
+    let source =
+        #|type Row { first: Note, data: Inline[u64, 64], last: Note }
+        #|fn update(mut row: Row, out: Stdout) waits {
+        #|    row = Row(first: note(out, "c"), data: [19; 64], last: note(out, "d"))
+        #|}
+        #|fn main(out: Stdout) -> u64 waits {
+        #|    let mut row = Row(first: note(out, "a"), data: [11; 64], last: note(out, "b"))
+        #|    update(mut row, out)
+        #|    mark(out, "|")
+        #|    row.data[0] + row.data[63]
+        #|}
+        #|
+    let (m, c, bodies) = wf_lower("\(rn_note())\(source)")
+    let b = view bodies[wf_fn_index(m, "update")]
+    wf_verify_direct(b)
+    assert(wf_stats(b).1 < 64)
+    let ran = rn_start(c, bodies)
+    assert(ran.result == Some([38u64]) && ran.leaked == 0 && ran.out == "ba|dc")
+}
+
+@test
+fn propagated_exits_preserve_option_payloads_and_site_specific_finalizers() {
+    let source =
+        #|fn value(k: u64, n: u64) -> Option[u64] {
+        #|    if k == n { return None }
+        #|    Some(n)
+        #|}
+        #|fn gather(out: Stdout, k: u64) -> Option[Inline[u64, 5]] waits {
+        #|    let outer = clone("live")
+        #|    let a = value(k, 1)?
+        #|    let b = value(k, 2)?
+        #|    if k == 3 {
+        #|        let held = note(out, "x")
+        #|        let _ = value(k, 3)?
+        #|    }
+        #|    let c = value(k, 4)?
+        #|    Some([a + b + c + string.byte_len(outer); 5])
+        #|}
+        #|fn main(out: Stdout) -> u64 waits {
+        #|    let mut total = 0u64
+        #|    for k in 1u64 .. 6 {
+        #|        match gather(out, k) {
+        #|            Some(row) => { total += row[4] * k },
+        #|            None => mark(out, "."),
+        #|        }
+        #|    }
+        #|    total
+        #|}
+        #|
+    let (m, c, bodies) = wf_lower("\(rn_note())\(source)")
+    wf_verify_direct(bodies[wf_fn_index(m, "gather")])
+    let ran = rn_start(c, bodies)
+    assert(ran.result == Some([55u64]) && ran.leaked == 0 && ran.out == "..x..")
 }

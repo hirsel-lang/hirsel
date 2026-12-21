@@ -832,3 +832,172 @@ fn fill_words(mut l: Lower, addr: ir.AddressId, count: u64, word: ir.ValueId) {
     jump1(mut l, body, next)
     l.cur = Some(done)
 }
+
+// A pending ? edge at the depth whose innermost owner it still has to release.
+// Only its payload crosses a join. Padding is materialized once at the return.
+type Propagation {
+    depth: u64,
+    at: u32,
+    payload: List[ir.ValueId],
+    tag: u32,
+    joined: bool
+}
+
+fn propagate_variant(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    tag: u32,
+    payload: List[ir.ValueId],
+) {
+    if l.cur == None {
+        return
+    }
+    if l.fail != None
+        || l.cleaning
+        || l.model_engine != 0
+        || l.view_out != check.NONE
+        || l.out == check.NONE && list.len(l.scope) < 2
+        || !shared_releases(m, c, l) {
+        let out = variant_value(m, c, mut l, l.result, tag, payload)
+        ret(m, c, mut l, out)
+        return
+    }
+    join_propagation(mut l, tag, payload)
+}
+
+// A failing release needs its original site and pending-result designation.
+fn shared_releases(m: source.syntax.Module, c: check.Checked, l: Lower) -> bool {
+    let n = list.len(l.propagations)
+    let checked = if n == 0 {
+        0u64
+    } else {
+        l.propagations[n - 1].depth
+    }
+    for i in checked .. list.len(l.scope) {
+        let h = view l.scope[i]
+        let Some(t) = held_type(c, h) else {
+            return false
+        }
+        if let types.InboxOf(_) = c.tys[int.widen(t)] {
+            return false
+        }
+        if release_can_fail(m, c, h) {
+            return false
+        }
+    }
+    true
+}
+
+fn join_propagation(mut l: Lower, tag: u32, payload: List[ir.ValueId]) {
+    let Some(at) = l.cur else {
+        return
+    }
+    let depth = list.len(l.scope)
+    let n = list.len(l.propagations)
+    if n == 0 || l.propagations[n - 1].depth != depth {
+        ir.push(
+            mut l.propagations,
+            Propagation(depth: depth, at: at, payload: ir.dup(payload), tag: tag, joined: false),
+        )
+        l.cur = None
+        return
+    }
+    let i = n - 1
+    if !l.propagations[i].joined {
+        let join = block(mut l, list.len(payload))
+        l.cur = Some(l.propagations[i].at)
+        let args = replace(mut l.propagations[i].payload, ir.empty_list())
+        jump(mut l, join, args)
+        let params = params_of(l, join)
+        l.propagations[
+            i
+        ] = Propagation(depth: depth, at: join, payload: take params, tag: tag, joined: true)
+        l.cur = Some(at)
+    }
+    jump(mut l, l.propagations[i].at, payload)
+}
+
+fn propagate_past(m: source.syntax.Module, c: check.Checked, mut l: Lower, h: Held) {
+    let i = list.len(l.propagations) - 1
+    if l.propagations[i].depth <= list.len(l.scope) {
+        return
+    }
+    let Some(take exit) = ir.pop(mut l.propagations) else {
+        fail("missing propagation")
+    }
+    let saved = l.cur
+    l.cur = Some(exit.at)
+    if let Owner(local) = h && cleared(m, c, l, local) {
+        join_propagation(mut l, exit.tag, exit.payload)
+        l.cur = saved
+        return
+    }
+    release(m, c, mut l, h)
+    join_propagation(mut l, exit.tag, exit.payload)
+    l.cur = saved
+}
+
+fn store_place(mut l: Lower, p: Place, xs: List[ir.ValueId]) {
+    if list.len(xs) < LARGE_ARGUMENT || p.byte {
+        for j in 0u64 .. list.len(xs) {
+            let a = spot(mut l, p, j)
+            emit(mut l, ir.Store(address: a, value: xs[j]))
+        }
+        return
+    }
+    let base = match p.at {
+        Some(ptr) => ir.ValueBase(ptr),
+        None => {
+            let home = binding(l, p.local)
+            if home.ptr == check.NONE {
+                ir.SlotBase(ir.SlotId(id: home.slot))
+            } else {
+                ir.ValueBase(ir.ValueId(id: home.ptr))
+            }
+        }
+    }
+    store_aggregate(mut l, base, p.offset, xs)
+}
+
+fn copy_to_slots(mut l: Lower, slot: u32, src: ir.ValueId, n: u64) {
+    let dst = value(mut l)
+    let addr = slot_address(mut l, slot)
+    emit(mut l, ir.Locate(result: dst, address: addr))
+    let count = constant(mut l, n)
+    let (head, done, i) = loop_open(mut l, count)
+    let from = word_at(mut l, src, i)
+    let to = word_at(mut l, dst, i)
+    let word = read_word(mut l, from, 0)
+    store_word(mut l, to, 0, word)
+    loop_close(mut l, head, done, i)
+}
+
+// Install the replacement before a finalizer can observe it or fail.
+fn replace_owned(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    p: Place,
+    t: u32,
+    xs: List[ir.ValueId],
+) {
+    let n = list.len(xs)
+    if n >= LARGE_ARGUMENT && !p.byte {
+        let first = slots_for(mut l, n)
+        let src = value(mut l)
+        let addr = spot(mut l, p, 0)
+        emit(mut l, ir.Locate(result: src, address: addr))
+        copy_to_slots(mut l, first, src, n)
+        store_place(mut l, p, xs)
+        release_slot(m, c, mut l, first, t)
+        return
+    }
+    let mut old: List[ir.ValueId] = ir.empty_list()
+    for j in 0u64 .. n {
+        let a = spot(mut l, p, j)
+        ir.push(mut old, load(mut l, a))
+    }
+    store_place(mut l, p, xs)
+    drop_value(m, c, mut l, t, old)
+}
