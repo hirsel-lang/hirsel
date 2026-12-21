@@ -177,6 +177,28 @@ roots. A kernel without Landlock ABI 3 or later cannot start these helpers.
 Darwin refuses this mode. The `--slots` Linux x86-64 check exercises the
 kernel restrictions with a bare Hirsel child, including writes through links.
 
+### Backup custody
+
+Use `prepared_run.run_store_custody(launcher, name, dirs, argv, input, take key)`
+for the two pinned backup entries. The caller resolves the verified epoch and
+hands over an owned buffer. The return type matches `run_store_helper`.
+
+| Helper | Directory grants starting at fd 8 | Key | Policy |
+|---|---|---|---|
+| `store_seal` | capture, target, custody | 48-byte Ed25519 PKCS#8 | `sign(ed25519)` |
+| `store_open` | read-only source, destination, custody, staging | 64-byte opener seed | `store_restore` |
+
+Slot 16 uses mode 12 with the same identity and path checks as mode 7.
+The final spec is a private binary span excluded from argv. Sealing takes
+two operands and empty stdin. Opening reads the public configuration on
+stdin. The read-only source must be disjoint from all writable roots.
+
+The launcher sends one version 1 right (set 4, ordinal 0) on fd 7 and
+sets only `HIRSEL_SECRET_RIGHTS=<launcher pid>:7`. The driver clears its
+buffer after issuance. Direct checks the parent, pipe, entire record and
+declared sealed source before entry. It exposes only the resulting opaque
+`Secret` and refuses a missing or surplus right.
+
 ## Sealed test credentials
 
 `issue_test_rights` (slot 35) starts a selected test like `issue_piped`,

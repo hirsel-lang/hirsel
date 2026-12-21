@@ -3,20 +3,24 @@
 // The child has already set no_new_privs and marked all non-stream fds CLOEXEC.
 @private_kernel
 fn store_install(plan: u64) -> u64 noalloc {
-    // Only the fresh enrollment child needs private CreateNew (0666 & ~0077).
-    // Keep the parent and Store helpers' file creation masks unchanged.
+    // 0 denies mutation, 1 permits it, 2 permits fresh enrollment.
+    // 3 and 4 are private Store children. 4 keeps the first root read-only.
     let access = rt.load64(plan + 8)
     let attr = rt.stack_alloc(16, 8)
     rt.store64(attr, 0x7ff2)
     let rules = rt.syscall(444, attr, 8, 0)
     let mut rc = if failed(rules) {
         rules
-    } else if access == 2 && failed(rt.syscall(95, 63)) {
+    } else if access >= 2 && failed(rt.syscall(95, 63)) {
         0 - 13
     } else {
         0
     }
-    let mut i = 0
+    let mut i = if access == 4 {
+        1
+    } else {
+        0
+    }
     while i < rt.load64(plan) && rc == 0 && access != 0 {
         let fd = rt.load64(plan + 16 + i * 8)
         rt.store64(
@@ -94,6 +98,101 @@ fn selected_directory(item: u64, identity: u64) -> u64 noalloc {
     }
 }
 
+// Landlock grants are additive. A writable ancestor or descendant would
+// defeat the read-only backup root, even with different path spellings.
+@private_kernel
+fn outside_tree(dir: u64, root: u64) -> bool noalloc {
+    let up = [0x2e2e]
+    let here = rt.stack_alloc(56, 8)
+    let parent = rt.stack_alloc(56, 8)
+    let mut fd = duplicate(dir, 12)
+    let mut ok = !failed(fd) && facts(fd, here) == 0
+    let mut done = false
+    while ok && !done {
+        ok = !same(here, root, 16)
+        if ok {
+            let next = os_open(fd, rt.ptr(up), 1, 6)
+            close_fd(fd)
+            fd = next
+            ok = !failed(fd) && facts(fd, parent) == 0
+            if ok {
+                done = same(here, parent, 16)
+                rt.copy(here, parent, 16)
+            }
+        }
+    }
+    if !failed(fd) {
+        close_fd(fd)
+    }
+    ok
+}
+
+const store_sign_policy: Inline[u64, 2] = [0x326465286e676973, 0x2939313535]
+
+const store_restore_policy: Inline[u64, 2] = [0x65725f65726f7473, 0x65726f7473]
+
+// ABI03 mode 12 ends with a private span outside argv. The installed role
+// determines the policy, label and exact key shape, never caller input.
+@private_kernel
+fn store_channel(key: u64, role: u64) -> u64 noalloc {
+    let sign = role == 4
+    let n = count(key)
+    let valid = if sign {
+        n == 48
+            && rt.load64(ptr(key)) == 0x0605300001022e30
+            && rt.load64(ptr(key) + 8) == 0x2004220470652b03
+    } else {
+        n == 64
+    }
+    if !valid {
+        0 - 13
+    } else {
+        let data = rt.stack_alloc(92, 8)
+        rt.store8(data, 1)
+        rt.store64(data + 1, 4 << 32)
+        rt.store16(data + 9, 13)
+        let policy = if sign {
+            rt.global(store_sign_policy)
+        } else {
+            rt.global(store_restore_policy)
+        }
+        rt.copy(data + 11, policy, 13)
+        rt.store32(data + 24, n)
+        rt.copy(data + 28, ptr(key), n)
+        let fd = rights_channel(data, 28 + n)
+        rt.wipe(data, 92)
+        fd
+    }
+}
+
+@private_kernel
+fn store_custody(out: u64, exe: u64, plan: u64, args: u64, input: u64, role: u64) -> Reply noalloc {
+    let end = count(args) - 1
+    let pipe = store_channel(rt.load64(ptr(args) + end * 8), role)
+    if failed(pipe) {
+        refused(out)
+    } else {
+        rt.store64(plan + 48, pipe)
+        let public = rt.stack_alloc(24, 8)
+        rt.store64(public, ptr(args))
+        rt.store64(public + 8, end)
+        rt.store64(public + 16, end)
+        let r = spawn_mode(
+            out,
+            exe,
+            rt.load64(plan + 16),
+            public,
+            2 + rt.load64(plan),
+            2,
+            input,
+            plan,
+            12,
+        )
+        close_fd(pipe)
+        r
+    }
+}
+
 @private_kernel
 fn store_spawn(
     out: u64,
@@ -104,11 +203,13 @@ fn store_spawn(
     n: u64,
     role: u64,
 ) -> Reply noalloc {
-    let plan = rt.stack_alloc(32, 8)
+    let plan = rt.stack_alloc(56, 8)
     rt.store64(plan, n)
     rt.store64(
         plan + 8,
-        if role == 1 {
+        if role >= 4 {
+            role - 1
+        } else if role == 1 {
             0
         } else {
             1
@@ -121,6 +222,10 @@ fn store_spawn(
         ok = !failed(dir)
         if ok {
             rt.store64(plan + 16 + held * 8, dir)
+            if role == 5 && held > 0 {
+                ok = outside_tree(dir, ids + 32)
+                    && outside_tree(rt.load64(plan + 16), ids + 32 + held * 16)
+            }
             held = held + 1
         }
     }
@@ -129,7 +234,11 @@ fn store_spawn(
         if failed(exe) {
             execution(out, exe)
         } else {
-            let r = spawn_mode(out, exe, rt.load64(plan + 16), args, 2 + n, 2, input, plan, 7)
+            let r = if role >= 4 {
+                store_custody(out, exe, plan, args, input, role)
+            } else {
+                spawn_mode(out, exe, rt.load64(plan + 16), args, 2 + n, 2, input, plan, 7)
+            }
             close_fd(exe)
             r
         }
@@ -151,13 +260,18 @@ fn issue_store(out: u64, image: u64, base: u64, args: u64, input: u64, ids: u64)
         let rel = ptr(ptr(args))
         let pinned = rt.load64(ptr(args) + 8)
         let role = store_role(rel)
-        let n = if role == 2 {
+        let n = if role >= 4 {
+            role - 1
+        } else if role == 2 {
             2
         } else {
             1
         }
         let s = rt.stack_alloc(56, 8)
         if role == 0
+            || (role >= 4) != (rt.load64(ptr(ids) + 24) == 12)
+            || (role == 4 && (count(args) != 9 || count(input) != 0))
+            || (role == 5 && (count(args) < 9 || count(input) == 0))
             || count(ids) != 4 + 2 * n
             || count(args) < 3 + n
             || count(pinned) < 64
