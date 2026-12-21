@@ -1,0 +1,213 @@
+fn align(mut out: Bytes, n: u64) {
+    list.fill(mut out, (n - list.len(out) % n) % n, 0)
+}
+
+fn relocation(mut out: Bytes, at: u64, kind: u32, symbol: u32, addend: i64) {
+    list.put_word_le(mut out, at)
+    words(mut out, [kind, symbol])
+    list.put_word_le(mut out, addend)
+}
+
+// The C boundary needs a PC-relative table address and a call without a
+// Direct failure register. calloc leaves the entire instance idle.
+fn prologue(mut text: Bytes, mut refs: Bytes, pages: u32, arm: bool) -> u64 {
+    if arm {
+        relocation(mut refs, 0, 275, 2, 0)
+        relocation(mut refs, 4, 277, 2, 0)
+        words(mut text, [0x90000000, 0x91000000, 0xd65f03c0])
+        words(
+            mut text,
+            [
+                0xa9bf7bfd,
+                0x910003fd,
+                0xd2800000 | ((pages & 65535) << 5),
+                0xf2a00000 | ((pages >> 16) << 5),
+                0xd2a00021,
+            ],
+        )
+        relocation(mut refs, list.len(text), 283, 4, 0)
+        words(mut text, [0x94000000, 0xa8c17bfd, 0xb4000060, 0x52800041, 0xb9000801, 0xd65f03c0])
+        return 12
+    }
+    relocation(mut refs, 3, 2, 2, -4)
+    list.append(mut text, b"\x48\x8d\x05\x00\x00\x00\x00\xc3")
+    list.append(mut text, b"\x48\x83\xec\x08\xbf")
+    list.put_word_le(mut text, pages)
+    list.append(mut text, b"\xbe\x00\x00\x01\x00\xe8")
+    relocation(mut refs, list.len(text), 4, 4, -4)
+    list.append(
+        mut text,
+        b"\x00\x00\x00\x00\x48\x83\xc4\x08\x48\x85\xc0\x74\x07\xc7\x40\x08\x02\x00\x00\x00\xc3",
+    )
+    8
+}
+
+// Direct can use x19..x28 as scratch. Preserve all AAPCS64 nonvolatile
+// registers while calling the member immediately after this 64-byte veneer.
+fn arm_entry(mut text: Bytes) {
+    words(
+        mut text,
+        [
+            0xa9ba7bfd,
+            0x910003fd,
+            0xa90153f3,
+            0xa9025bf5,
+            0xa90363f7,
+            0xa9046bf9,
+            0xa90573fb,
+            0x94000009,
+            0xa94153f3,
+            0xa9425bf5,
+            0xa94363f7,
+            0xa9446bf9,
+            0xa94573fb,
+            0xa8c67bfd,
+            0xd65f03c0,
+            0xd503201f,
+        ],
+    )
+}
+
+pkg fn compute_archive(
+    members: List[member.Member],
+    pages: u32,
+    descriptor: Bytes,
+    arm: bool,
+) -> Result[(String, Bytes), String] {
+    let mut text: Bytes = []
+    let mut refs: Bytes = []
+    let mut pointers: Bytes = []
+    let create = prologue(mut text, mut refs, pages, arm)
+    let absolute = if arm {
+        257u32
+    } else {
+        1u32
+    }
+    relocation(mut pointers, 16, absolute, 2, 104)
+    relocation(mut pointers, 32, absolute, 1, int.narrow(create))
+    relocation(mut pointers, 40, absolute, 1, int.narrow(list.len(text)))
+    if arm {
+        relocation(mut refs, list.len(text), 282, 5, 0)
+        words(mut text, [0x14000000])
+    } else {
+        relocation(mut refs, list.len(text) + 1, 4, 5, -4)
+        list.append(mut text, b"\xe9\x00\x00\x00\x00")
+    }
+    for i in 0u64 .. list.len(members) {
+        let m = view members[i]
+        align(mut text, 16)
+        relocation(mut pointers, 48 + i * 8, absolute, 1, int.narrow(list.len(text)))
+        if arm {
+            arm_entry(mut text)
+        }
+        let base = list.len(text)
+        for r in m.refs {
+            if !arm || r.target != member.Pool(ir.narrow(i)) || list.len(m.sections) != 2 {
+                return Error("unexpected external reference in compute operation")
+            }
+            let kind = match r.kind {
+                member.Page21 => 275u32,
+                member.Low12Load => 286u32,
+                _ => return Error("unsupported compute constant relocation"),
+            }
+            let pool: i64 = int.narrow(base + m.sections[1].start)
+            relocation(mut refs, base + r.field, kind, 1, pool + r.addend)
+        }
+        list.append(mut text, m.bytes)
+    }
+    let mut data: Bytes = []
+    words(mut data, [2, 104])
+    list.put_word_le(mut data, int.widen::[u32, u64](pages) * 65536)
+    list.put_word_le(mut data, 0u64)
+    list.put_word_le(mut data, list.len(descriptor))
+    list.fill(mut data, 72, 0)
+    list.append(mut data, descriptor)
+    let mut identity = clone(text)
+    list.append(mut identity, refs)
+    list.append(mut identity, pointers)
+    list.append(mut identity, data)
+    let mut name = "hirsel_compute_v2_"
+    let hex = "0123456789abcdef"
+    for b in standalone.sha256_bytes(identity) {
+        for digit in [b >> 4, b & 15] {
+            let at: u64 = int.widen(digit)
+            ir.put_text(mut name, ir.slice_text(hex, at, at + 1))
+        }
+    }
+    let obj = compute_elf(name, create, text, data, refs, pointers, arm)
+    let lib = source.sysv_archive.single("compute.o/", [clone(name)], obj)
+    Ok((take name, take lib))
+}
+
+fn compute_elf(
+    name: String,
+    extent: u64,
+    text: Bytes,
+    data: Bytes,
+    refs: Bytes,
+    pointers: Bytes,
+    arm: bool,
+) -> Bytes {
+    let mut names: Bytes = [0]
+    let code = intern(mut names, ".text")
+    let table = intern(mut names, ".data.rel.ro")
+    let rel = intern(mut names, ".rela.text")
+    let sym = intern(mut names, ".symtab")
+    let strings = intern(mut names, ".strtab")
+    let stack = intern(mut names, ".note.GNU-stack")
+    let ptrs = intern(mut names, ".rela.data.rel.ro")
+    let mut out: Bytes = []
+    list.fill(mut out, 64, 0)
+    list.copy_from_slice(mut out, 0, b"\x7fELF\x02\x01\x01")
+    list.set_word_le(mut out, 16, 1u16)
+    list.set_word_le(
+        mut out,
+        18,
+        if arm {
+            183u16
+        } else {
+            62u16
+        },
+    )
+    list.set_word_le(mut out, 20, 1u32)
+    list.set_word_le(mut out, 52, 64u16)
+    list.set_word_le(mut out, 58, 64u16)
+    list.set_word_le(mut out, 60, 8u16)
+    list.set_word_le(mut out, 62, 5u16)
+    list.append(mut out, text)
+    align(mut out, 8)
+    let api = list.len(out)
+    list.append(mut out, data)
+    align(mut out, 8)
+    let reloc = list.len(out)
+    list.append(mut out, refs)
+    let data_reloc = list.len(out)
+    list.append(mut out, pointers)
+    let symbols = list.len(out)
+    list.fill(mut out, 24, 0)
+    for info in [0x10003u32, 0x20003u32] {
+        words(mut out, [0, info])
+        list.fill(mut out, 16, 0)
+    }
+    words(mut out, [intern(mut names, name), 0x10012])
+    list.put_word_le(mut out, 0u64)
+    list.put_word_le(mut out, extent)
+    for symbol in ["calloc", "free"] {
+        words(mut out, [intern(mut names, symbol), 0x10])
+        list.fill(mut out, 16, 0)
+    }
+    let names_at = list.len(out)
+    list.append(mut out, names)
+    align(mut out, 8)
+    let headers = list.len(out)
+    list.set_word_le(mut out, 40, headers)
+    list.fill(mut out, 64, 0)
+    section(mut out, code, 1, 6, 64, list.len(text), 0, 0, 16, 0)
+    section(mut out, table, 1, 3, api, list.len(data), 0, 0, 8, 0)
+    section(mut out, rel, 4, 0x40, reloc, list.len(refs), 4, 1, 8, 24)
+    section(mut out, sym, 2, 0, symbols, names_at - symbols, 5, 3, 8, 24)
+    section(mut out, strings, 3, 0, names_at, list.len(names), 0, 0, 1, 0)
+    section(mut out, stack, 1, 0, headers, 0, 0, 0, 1, 0)
+    section(mut out, ptrs, 4, 0x40, data_reloc, list.len(pointers), 4, 2, 8, 24)
+    out
+}
