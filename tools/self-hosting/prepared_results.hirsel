@@ -1123,25 +1123,12 @@ fn check_cases_parallel(plan: CasePlan, jobs: Option[u64]) -> Option[List[List[S
     if n < 4 {
         return None
     }
-    let mut workers = native.par_cpus()
-    if workers > native.PARALLEL_MAX_WORKERS {
-        workers = native.PARALLEL_MAX_WORKERS
-    }
-    if let Some(j) = jobs {
-        if j < workers {
-            workers = j
-        }
-    }
-    if n < workers {
-        workers = n
-    }
-    if workers <= 1 {
-        return None
-    }
-    let Some(take bufs) = native.par_map(
+    let workers = native.par_width(n, jobs)
+    let codec: std.codec.Codec[List[List[String]]] = std.codec.of()
+    let bufs = native.par_map(
         workers,
         scoped fn(w: u64) -> Bytes {
-            let mut buf: Bytes = list.with_capacity(4096)
+            let mut cases: List[List[String]] = []
             let mut i = w
             while i < n {
                 let (path, data) = view plan.inputs[i]
@@ -1155,51 +1142,32 @@ fn check_cases_parallel(plan: CasePlan, jobs: Option[u64]) -> Option[List[List[S
                     Ok(take issues) => take issues,
                     Error(take why) => [take why],
                 }
-                list.put_word_le(mut buf, list.len(failures))
-                for msg in failures {
-                    let b = string.as_bytes(msg)
-                    list.put_word_le(mut buf, list.len(b))
-                    list.append(mut buf, b)
-                }
+                list.push(mut cases, take failures)
                 i += workers
+            }
+            let mut buf: Bytes = []
+            if let Error(_) = std.codec.encode(codec, mut buf, cases) {
+                return []
             }
             take buf
         },
-    ) else {
-        return None
-    }
-    let mut cursors: List[u64] = list.with_capacity(workers)
-    for _ in 0u64 .. workers {
-        list.push(mut cursors, 0u64)
-    }
+    )?
     let mut results: List[List[String]] = list.with_capacity(n)
-    for i in 0u64 .. n {
-        let w = i % workers
-        let mut pos = cursors[w]
-        if pos + 8 > list.len(bufs[w]) {
+    for _ in 0u64 .. n {
+        list.push(mut results, [])
+    }
+    for w in 0u64 .. workers {
+        let Ok(take cases) = std.codec.decode(codec, bufs[w]) else {
             return None
         }
-        let count = list.word_le::[u64](bufs[w], pos)
-        pos += 8
-        let mut items: List[String] = list.with_capacity(count)
-        for _ in 0u64 .. count {
-            if pos + 8 > list.len(bufs[w]) {
-                return None
-            }
-            let len = list.word_le::[u64](bufs[w], pos)
-            pos += 8
-            if pos + len > list.len(bufs[w]) {
-                return None
-            }
-            let raw = list.slice(bufs[w], pos, pos + len)
-            pos += len
-            let Ok(take text) = string.from_utf8(clone(raw)) else {
-                return None
-            }
-            list.push(mut items, take text)
+        if list.len(cases) != 1 + (n - w - 1) / workers {
+            return None
         }
-        cursors[w] = pos
-        list.push(mut results, take items)
+        let mut i = w
+        for take row in cases {
+            results[i] = take row
+            i += workers
+        }
     }
     Some(take results)
 }
@@ -1905,6 +1873,7 @@ fn commit_revision(
         for entry in rows {
             let _ = charge_revision(mut live, entry)
         }
+        let mut missing: List[Blob] = []
         for (hash, data) in objects {
             let name = blob_name(hash)
             if !map.contains(live, name) {
@@ -1914,7 +1883,50 @@ fn commit_revision(
             if let Some(held) = open_record(store, name, key) && held == data {
                 continue
             }
-            write_record(store, dir, name, key, data)?
+            list.push(mut missing, (hash, list.len(data)))
+        }
+        let master = view store.master
+        let scope = history_scope()
+        let limit = cache_auth.MAX_PACK_BYTES
+        let mut at = 0u64
+        while at < list.len(missing) {
+            let start = at
+            let width = native.par_width(list.len(missing) - start, None)
+            let mut total_size = 0u64
+            loop {
+                total_size += missing[at].1
+                at += 1
+                if at - start >= width || total_size >= 8388608 {
+                    break
+                }
+            }
+            let sealed = native.par_map(
+                at - start,
+                scoped fn(w: u64) -> Bytes {
+                    let hash = missing[start + w].0
+                    let Some(data) = map.get(objects, hash) else {
+                        return []
+                    }
+                    let key = cache_auth.inline32_to_bytes(hash)
+                    match cache_auth.seal_record(master, scope, key, data, limit) {
+                        Ok(take raw) => take raw,
+                        Error(_) => [],
+                    }
+                },
+            )
+            for i in start .. at {
+                let hash = missing[i].0
+                let name = blob_name(hash)
+                if let Some(rows) = view sealed && !list.is_empty(rows[i - start]) {
+                    std.file.replace(dir, clone(name), rows[i - start])
+                        ?=> |_| "cannot publish \(name)"
+                } else {
+                    let Some(data) = map.get(objects, hash) else {
+                        return Error("missing native object")
+                    }
+                    write_record(store, dir, name, cache_auth.inline32_to_bytes(hash), data)?
+                }
+            }
         }
         let mut encoded: Bytes = []
         std.codec.encode(index_codec, mut encoded, (total, take rows))
@@ -1958,8 +1970,11 @@ pub fn save_revision(
             ))
         }
     }
+    let hashes = member_hashes(members)
     for take page in members {
-        list.push(mut row.members, add_object(mut objects, take page))
+        let hash = hashes[list.len(row.members)]
+        list.push(mut row.members, (hash, list.len(page)))
+        map.insert(mut objects, hash, take page)
     }
     row.pages = match take facts {
         UncheckedRevision => NoPages,

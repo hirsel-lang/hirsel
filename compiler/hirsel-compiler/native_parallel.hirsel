@@ -432,19 +432,7 @@ pkg fn worker_count(jobs: u64) -> u64 {
     if jobs < PARALLEL_MIN_JOBS {
         return 1
     }
-    let cpus = parallel_cpus()
-    if cpus <= 1 {
-        return 1
-    }
-    let mut w = if cpus > PARALLEL_MAX_WORKERS {
-        PARALLEL_MAX_WORKERS
-    } else {
-        cpus
-    }
-    let cap = jobs / 4
-    if cap < w {
-        w = cap
-    }
+    let w = par_width(jobs / 4, None)
     if w < 2 {
         1
     } else {
@@ -1204,6 +1192,25 @@ fn cold_body(
     encode_member(mut buf, item)
 }
 
+// Removing each member from an ordered map shifts the tail and rebuilds
+// its index. Keep the index fixed and move each payload out exactly once.
+type ColdRows {
+    index: Map[u32, u64],
+    rows: List[Option[ColdMember]],
+    consumed: u64,
+}
+
+fn empty_cold_rows() -> ColdRows {
+    ColdRows(index: map.new(), rows: [], consumed: 0)
+}
+
+fn take_cold(mut ready: ColdRows, id: u32) -> Option[ColdMember] {
+    let slot = ir.map_get(ready.index, id)?
+    let item = replace(mut ready.rows[slot], None)?
+    ready.consumed += 1
+    Some(take item)
+}
+
 fn cold_dispatch(
     m: source.syntax.Module,
     c: check.Checked,
@@ -1215,7 +1222,8 @@ fn cold_dispatch(
     prefix: Option[Digest],
     mut discovered: Discoveries,
     weights: List[u64],
-) -> Map[u32, ColdMember] {
+    mut ready: ColdRows,
+) -> bool {
     let count = list.len(jobs)
     let workers = worker_count(count)
     let discover = list.is_empty(weights)
@@ -1258,9 +1266,8 @@ fn cold_dispatch(
             take buf
         },
     ) else {
-        return map.new()
+        return false
     }
-    let mut ready: Map[u32, ColdMember] = map.new()
     for buf in view bufs {
         let mut pos = 0u64
         let mut ok = true
@@ -1268,12 +1275,12 @@ fn cold_dispatch(
             let id: u32 = ir.narrow(rd32(buf, mut pos, mut ok))
             let weight = rd64(buf, mut pos, mut ok)
             if !ok {
-                return map.new()
+                return false
             }
             if weight > 0 {
                 let added = rd32(buf, mut pos, mut ok)
                 if !ok || added > (list.len(buf) - pos) / 5 {
-                    return map.new()
+                    return false
                 }
                 let mut helpers: List[(u8, u32)] = list.with_capacity(added)
                 for _ in 0u64 .. added {
@@ -1283,7 +1290,7 @@ fn cold_dispatch(
                 }
                 let edges = read_edges(buf, mut pos, mut ok)
                 if !ok {
-                    return map.new()
+                    return false
                 }
                 ir.map_insert(
                     mut discovered,
@@ -1301,27 +1308,35 @@ fn cold_dispatch(
             let sites = rd8(buf, mut pos, mut ok)
             let edges = read_edges(buf, mut pos, mut ok)
             if !ok || sites > 1 {
-                return map.new()
+                return false
             }
             let item = decode_member(buf, mut pos, id, target, mut ok)
             if !ok {
-                return map.new()
+                return false
             }
-            ir.map_insert(
-                mut ready,
-                id,
-                ColdMember(
+            let additions = if !discover {
+                let Some(row) = map.get(discovered, id) else {
+                    return false
+                }
+                ir.dup(row.additions)
+            } else {
+                []
+            }
+            ir.map_insert(mut ready.index, id, list.len(ready.rows))
+            ir.push(
+                mut ready.rows,
+                Some(ColdMember(
                     item: take item,
                     digest,
                     edges: take edges,
                     has_sites: sites != 0,
                     key,
-                    additions: [],
-                ),
+                    additions: take additions,
+                )),
             )
         }
     }
-    take ready
+    true
 }
 
 fn read_edges(buf: Bytes, mut pos: u64, mut ok: bool) -> List[u32] {
@@ -1358,11 +1373,11 @@ fn cold_members(
     allow_hooks: bool,
     fingerprint: Fingerprint,
     prefix: Option[Digest],
-) -> Map[u32, ColdMember] {
+) -> ColdRows {
     let n = list.len(c.signatures)
     let mut reached = ir.dup(seen)
     let mut queue = ir.dup(jobs)
-    let mut ready: Map[u32, ColdMember] = map.new()
+    let mut ready = empty_cold_rows()
     let mut discovered: Discoveries = map.new()
     let mut deferred: List[u32] = []
     let mut weights: List[u64] = []
@@ -1370,7 +1385,7 @@ fn cold_members(
     while list.len(queue) - next >= PARALLEL_MIN_JOBS {
         let end = list.len(queue)
         let base = n + list.len(p.helpers)
-        let mut wave = cold_dispatch(
+        if !cold_dispatch(
             m,
             c,
             p,
@@ -1381,17 +1396,22 @@ fn cold_members(
             prefix,
             mut discovered,
             [],
-        )
+            mut ready,
+        ) {
+            return empty_cold_rows()
+        }
         while next < end {
             let id = queue[next]
             next += 1
-            if let Some(take item) = ir.map_remove(mut wave, id) {
+            if let Some(slot) = ir.map_get(ready.index, id) {
+                let Some(item) = view ready.rows[slot] else {
+                    return empty_cold_rows()
+                }
                 for edge in item.edges {
                     if let Error(_) = enqueue(mut reached, mut queue, edge) {
-                        return map.new()
+                        return empty_cold_rows()
                     }
                 }
-                ir.map_insert(mut ready, id, take item)
             } else if let Some(row) = map.get(discovered, id) {
                 let mut remap: List[u32] = []
                 for pair in row.additions {
@@ -1405,36 +1425,35 @@ fn cold_members(
                     if let Error(
                         _,
                     ) = enqueue(mut reached, mut queue, remap_wave_fn(edge, base, remap)) {
-                        return map.new()
+                        return empty_cold_rows()
                     }
                 }
                 ir.push(mut deferred, id)
                 ir.push(mut weights, row.insts)
             } else if allow_hooks {
                 let Some(take hook) = parallel_hook_name(m, c, int.widen(id)) else {
-                    return map.new()
+                    return empty_cold_rows()
                 }
                 let Ok(item) = parallel_hook_member(m, id, hook) else {
-                    return map.new()
+                    return empty_cold_rows()
                 }
                 for r in item.refs {
                     if let member.Function(f) = r.target {
                         if let Error(_) = enqueue(mut reached, mut queue, f) {
-                            return map.new()
+                            return empty_cold_rows()
                         }
                     }
                 }
             } else {
                 // Diagnose a failed worker job in the original ordered walk.
-                return map.new()
+                return empty_cold_rows()
             }
         }
     }
     if worker_count(list.len(deferred)) <= 1 {
         return take ready
     }
-    let mut extra: Discoveries = map.new()
-    let resolved = cold_dispatch(
+    if !cold_dispatch(
         m,
         c,
         p,
@@ -1443,17 +1462,11 @@ fn cold_members(
         false,
         fingerprint,
         prefix,
-        mut extra,
+        mut discovered,
         weights,
-    )
-    for take (id, row) in resolved {
-        let mut item = take row
-        if let Some(
-            DeferredBody(additions: take additions, ..),
-        ) = ir.map_remove(mut discovered, id) {
-            item.additions = take additions
-        }
-        ir.map_insert(mut ready, id, take item)
+        mut ready,
+    ) {
+        return empty_cold_rows()
     }
     take ready
 }
@@ -1480,12 +1493,13 @@ fn lower_slots(
         Some((fingerprint, prior)) if map.len(prior) == 0 => Some(fingerprint),
         _ => None,
     }
-    let mut ready: Map[u32, ColdMember] = map.new()
+    let mut ready = empty_cold_rows()
     let mut next = 0u64
     while next < list.len(pending) {
         if let Some(
             fp,
-        ) = cold && map.len(ready) == 0 && list.len(pending) - next >= PAR_WAVE_MIN_JOBS {
+        ) = cold && ready.consumed == list.len(ready.rows)
+            && list.len(pending) - next >= PAR_WAVE_MIN_JOBS {
             let start = list.len(p.helpers)
             ready = cold_members(
                 m,
@@ -1499,7 +1513,7 @@ fn lower_slots(
                 prefix,
             )
             ir.truncate(mut p.helpers, start)
-            if map.len(ready) == 0 {
+            if ready.consumed == list.len(ready.rows) {
                 cold = None
             }
         }
@@ -1527,7 +1541,8 @@ fn lower_slots(
             }
         }
         let start = list.len(p.helpers)
-        let key = if let Some(row) = map.get(ready, id) {
+        let prepared = take_cold(mut ready, id)
+        let key = if let Some(row) = view prepared {
             row.key
         } else {
             release_key(m, c, i, p, prefix, mut marks)
@@ -1553,7 +1568,7 @@ fn lower_slots(
                 additions: take additions,
                 ..,
             ),
-        ) = ir.map_remove(mut ready, id) {
+        ) = take prepared {
             for pair in additions {
                 let _ = intern_wave_helper(mut p, pair.0, pair.1)
             }
