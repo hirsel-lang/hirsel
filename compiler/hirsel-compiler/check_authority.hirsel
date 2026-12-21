@@ -122,14 +122,16 @@ fn intrinsic_member(m: source.syntax.Module, f0: source.syntax.ExprId) -> Option
     Some((q, op))
 }
 
-// The checker classifies clone(h) as HANDLE_CALL when MEM-17 selects
+// The checker classifies clone(h) or string.from(h) as HANDLE_CALL when MEM-17 selects
 // a payload. Like a same-type clone it takes no capability of its own.
 pub fn payload_clone(m: source.syntax.Module, e: u32) -> bool {
     let source.syntax.Call(callee: f, args: args, ..) = source.syntax.expr(m, source.syntax.ExprId(index: e)) else {
         return false
     }
+    if args.len != 1 { return false }
+    if let Some((q, op)) = intrinsic_member(m, f) { return spelled(m, q, "string") && spelled(m, op, "from") }
     let source.syntax.Name(token: n) = source.syntax.expr(m, f) else { return false }
-    args.len == 1 && spelled(m, n, "clone")
+    spelled(m, n, "clone")
 }
 
 fn handle_call_authority(m: source.syntax.Module, e: u32, owner_local: bool) -> Option[u32] {
@@ -259,7 +261,7 @@ fn secret_source(m: source.syntax.Module, c: Ctx, nodes: BodyNodes, f: source.sy
         if let source.syntax.Moved(operand: o, ..) = source.syntax.expr(m, v) { inner = o }
         let held = secret_typed(c, c.types[int.widen(v.index)]) || secret_typed(c, c.types[int.widen(inner.index)])
         if j != taken && !held { continue }
-        if sealed_value(m, c, nodes, f, v, 4u32) {
+        if sealed_value(m, c, nodes, f, v, 6u32) {
             if out == SECRET_NONE { out = SECRET_SEALED }
         } else if param_value(m, nodes, f, inner) {
             out = SECRET_PARAM
@@ -299,10 +301,12 @@ fn sealed_value(m: source.syntax.Module, c: Ctx, nodes: BodyNodes, f: source.syn
         source.syntax.Ascribe(value: v, ..) => sealed_value(m, c, nodes, f, v, depth),
         source.syntax.Call(args: args, ..) => {
             let i: u64 = int.widen(e.index)
-            if i < list.len(c.kind) && c.kind[i] == FUNCTION { return sealed_helper(m, c, f, c.target[i], depth - 1) }
-            let Some((q, op)) = handle_call_target(m, e.index) else { return false }
+            let target = handle_call_target(m, e.index)
+            let alias = match target { Some((q, op)) => spelled(m, q, "secret") && spelled(m, op, "share"), None => false }
+            if !alias && i < list.len(c.kind) && c.kind[i] == FUNCTION { return sealed_helper(m, c, f, c.target[i], depth - 1) }
+            let Some((q, op)) = target else { return false }
             if spelled(m, q, "secret") && spelled(m, op, "seal") { return true }
-            (spelled(m, q, "result") || spelled(m, q, "option")) && spelled(m, op, "unwrap") && args.len == 1
+            (alias || (spelled(m, q, "result") || spelled(m, q, "option")) && spelled(m, op, "unwrap")) && args.len == 1
                 && sealed_value(m, c, nodes, f, m.args[low(args)].value, depth - 1)
         },
         source.syntax.Name(token: t) => {
@@ -389,8 +393,9 @@ fn held_key(t: u32) -> bool {
 
 // A held key, or a shared receive (NET-20): it opens no socket, each half lent to
 // it answers for the Net that opened it, and watching local inboxes needs no grant.
+// A handover reaches only its own place.
 fn kindless(t: u32) -> bool {
-    held_key(t) || t == types.SHARED_RECEIVE
+    held_key(t) || t == types.SHARED_RECEIVE || t == types.HANDOVER
 }
 
 fn pkg_allowed(entry: MemberEntry, pkg: u32, owner: u32, mask: u32) -> Option[u32] {
@@ -556,8 +561,11 @@ fn entry_mask(
             continue
         }
         if foreign_capability(m, c, sig.params[j]) && sig.modes[j] == source.syntax.PLAIN { continue }
-        let bit = program_capability(types.program_grant_kind(c.tys, sig.params[j]))
-        if sig.modes[j] != source.syntax.PLAIN || bit == 0 || (bit != 16 && bit != SECRET_USE && used & bit != 0) {
+        let kind = types.program_grant_kind(c.tys, sig.params[j])
+        // A place's own grants: its Seed binding, call grants named by parameter and the handover.
+        if sig.modes[j] == source.syntax.PLAIN && (place_call_grant(m, c, kind) || kind == types.HANDOVER) { continue }
+        let bit = if kind == types.SEED { SEED_USE } else { program_capability(kind) }
+        if sig.modes[j] != source.syntax.PLAIN || bit == 0 || (bit != 16 && bit != SECRET_USE && bit != PLACES_USE && used & bit != 0) {
             let p = m.params[low(f.params) + j]
             let at = if p.mode == source.syntax.PLAIN { p.name } else { p.name - 1 }
             return Error(refuse_rule(m, at, "PROG-3", "unsupported or repeated entry capability"))
@@ -581,7 +589,8 @@ fn entry_mask(
     }
     // A check without configured grants still validates each parameter above,
     // and only the signature's actual kinds enter the reachability check.
-    if entry.dir_count != NONE && (dir_params != entry.dir_count || (used | stream_bit(types.ARGS)) != (entry.streams | stream_bit(types.ARGS))) {
+    let unbound = stream_bit(types.ARGS) | SEED_USE
+    if entry.dir_count != NONE && (dir_params != entry.dir_count || (used | unbound) != (entry.streams | unbound)) {
         return Error(refuse(m, f.name, "entry parameters do not match declared stream grants"))
     }
     Ok(used)
