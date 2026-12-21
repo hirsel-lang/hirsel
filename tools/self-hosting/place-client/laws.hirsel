@@ -17,260 +17,8 @@ fn register(mut registry: runner.Registry[(), ()]) -> Result[(), runner.Register
     )
 }
 
-fn declare(mut _d: store.Declare) -> Result[(), store.Error] {
-    Ok(())
-}
-
-fn bind(credential: Bytes) -> Result[runner.BindAnswer[runner.BoundCaller], runner.BindRefusal] {
-    if credential != b"Bearer loopback" {
-        return Error(Rejected)
-    }
-    Ok(Named(runner.BoundCaller(
-        origin: None,
-        caller: store.Caller(issuer: 2, subject: b"reader"),
-        expires_at_ms: None,
-    )))
-}
-
-const N_PLACE: u64 = 1048576
-
-type Seat: send {
-    listener: Listener,
-    tasks: Tasks,
-    clock: Clock,
-    random: Random,
-    head: Sender[runner.HeadInput],
-    post: runner.PublisherPost,
-    target: String,
-}
-
-fn seat(take job: Seat) waits {
-    let Seat(
-        listener: take listener,
-        tasks,
-        clock,
-        random,
-        head: take head,
-        post: take post,
-        target: take target,
-    ) = take job
-    let given: runner.Grants[
-        (),
-        (),
-        (),
-    ] = runner.Grants(attempt: None, call: None, claim: None, bind: None)
-    let grants = runner.grant_task(tasks, (), take given)
-    let wire = runner.grant_binds_of(
-        grants,
-        runner.wire_plain(code.describe(bind), 8192, runner.DEFAULT_STEPS),
-    )
-    let mut config = runner.wire_defaults(65536, std.http_origin.native_origin())
-    config.n_pool = 4194304
-    config.socket.max_frame = 65536
-    let make: scoped[view] fn() -> runner.Service[
-        runner.WireSession[()],
-    ] = fn() -> runner.Service[runner.WireSession[()]] {
-        runner.wire_target_service(
-            random,
-            runner.copy_bind_grant(wire),
-            None,
-            head,
-            clock,
-            tasks,
-            config,
-            clone(target),
-        )
-    }
-    let allocate = result.unwrap(runner.wire_place_allocator(code.describe(register), N_PLACE))
-    let served = runner.serve_wire_sessions(
-        take listener,
-        HostSockets,
-        tasks,
-        clock,
-        post,
-        config,
-        4,
-        runner.bind_owner_bytes(wire),
-        make,
-        take allocate,
-        None,
-    )
-    runner.stop_grants(Some(take grants))
-    if let Error(e) = served {
-        fail(socket_error(e))
-    }
-}
-
-type Head: send {
-    tasks: Tasks,
-    clock: Clock,
-    random: Random,
-    telemetry: Telemetry,
-    inbox: Receiver[runner.HeadInput],
-    orders: Latest[runner.PlaceOrder],
-    mail: runner.Mailbox,
-}
-
-fn run_head(take job: Head) waits {
-    let Head(
-        tasks,
-        clock,
-        random,
-        telemetry,
-        inbox: take inbox,
-        orders: take orders,
-        mail: take mail,
-    ) = take job
-    let db = result
-        .unwrap(store.memory(
-        clock,
-        random,
-        store.writer_opening(Memory, 134217728, store.default_settings()),
-    ))
-    if let Error(
-        take why,
-    ) = runner.place_head(
-        take db,
-        code.describe(register),
-        N_PLACE,
-        code.describe(declare),
-        take inbox,
-        orders,
-        take mail,
-        tasks,
-        4194304,
-        runner.head_telemetry(telemetry, random, 1000000),
-    ) {
-        fail(runner.start_text(Open(take why)))
-    }
-}
-
-fn serve_manifest(
-    take input: ReadHalf,
-    take output: WriteHalf,
-    manifest: String,
-    until: Until,
-) waits {
-    let mut reader = take input
-    let mut writer = take output
-    let mut request: Bytes = list.with_capacity(4096)
-    let mut head = std.http1.head()
-    loop {
-        match std.http1.request(request, mut head) {
-            Complete => break,
-            Partial => {},
-            _ => fail("invalid manifest request"),
-        }
-        let room = 4096 - list.len(request)
-        assert(
-            room > 0 && result.unwrap(host.recv_bounded(mut reader, mut request, room, until)) > 0,
-        )
-    }
-    assert(std.list.starts_with(request, b"GET /hirsel/manifest.json HTTP/1.1\r\n"))
-    let header = "HTTP/1.1 200 OK\r\nContent-Length: \(string.byte_len(manifest))\r\nConnection: close\r\n\r\n"
-    result
-        .unwrap(std.net.send_all(
-        mut writer,
-        string.as_bytes(header),
-        string.as_bytes(manifest),
-        until,
-    ))
-}
-
-type Pipe: send {
-    input: ReadHalf,
-    output: WriteHalf,
-    clock: Clock,
-}
-
-fn forward(take pipe: Pipe) -> u64 waits {
-    let mut p = take pipe
-    let mut bytes_out = 0u64
-    let mut data: Bytes = list.with_capacity(65536)
-    loop {
-        list.clear(mut data)
-        let end = At(p.clock, std.clock.deadline_after_ms(host.mono_ns(p.clock), 15000))
-        let Ok(n) = host.recv_bounded(mut p.input, mut data, 65536, end) else {
-            break
-        }
-        if n == 0 {
-            break
-        }
-        if let Error(_) = std.net.send_all(mut p.output, data, b"", end) {
-            break
-        }
-        bytes_out += n
-    }
-    bytes_out
-}
-
-type Bridge: send {
-    listener: Listener,
-    upstream: Option[Addr],
-    manifest: String,
-    network: Net,
-    tasks: Tasks,
-    clock: Clock,
-    key: Secret[Bytes],
-    chain: List[Bytes],
-    cut: Receiver[()],
-}
-
-fn bridge(take job: Bridge) -> u64 waits {
-    let mut j = take job
-    let mut opened = 0u64
-    let count = if option.is_some(j.upstream) {
-        8u64
-    } else {
-        1u64
-    }
-    for i in 0u64 .. count {
-        let until = At(j.clock, std.clock.deadline_after_ms(host.mono_ns(j.clock), 15000))
-        let (take socket, _) = result.unwrap(host.accept(mut j.listener, until))
-        let hello = result.unwrap(tls.hello(take socket, until))
-        let (
-            take input,
-            take output,
-            receipt,
-        ) = result
-            .unwrap(tls.accept_profiled(
-            take hello,
-            j.chain,
-            j.key,
-            ["http/1.1"],
-            BridgeHybrid1,
-            until,
-        ))
-        assert(receipt.group == Some(0x11ecu16) && receipt.cipher == 0x1302u16)
-        if i == 0 || i == 1 || i == 3 || i == 6 {
-            serve_manifest(take input, take output, j.manifest, until)
-            opened += 1
-            continue
-        }
-        let upstream = result.unwrap(host.connect(j.network, option.unwrap(j.upstream), until))
-        let (take down, take up) = net.split(take upstream)
-        let incoming = task.spawn(
-            j.tasks,
-            bytes 262144,
-            Pipe(input: take input, output: take up, clock: j.clock),
-            forward,
-        )
-        let outgoing = task.spawn(
-            j.tasks,
-            bytes 262144,
-            Pipe(input: take down, output: take output, clock: j.clock),
-            forward,
-        )
-        if i == 4 {
-            result.unwrap(channel.receive_until(j.cut, until))
-            let _ = task.cancel_join(take incoming)
-        } else {
-            assert(result.unwrap(task.join(take incoming)) > 0)
-        }
-        let _ = task.cancel_join(take outgoing)
-        opened += 1
-    }
-    opened
+fn recovery_steps() -> List[BridgeStep] {
+    [Catalog, Catalog, Tunnel, Catalog, Disconnect, Tunnel, Catalog, Tunnel]
 }
 
 fn receipt_mismatch(take port: Served[NetOp]) waits {
@@ -370,6 +118,7 @@ fn live_catalog(n: Net, tasks: Tasks, random: Random, clock: Clock) -> Result[()
         tasks,
         bytes 8388608,
         Bridge(
+            steps: [Catalog],
             listener: take listener,
             upstream: None,
             manifest: take manifest,
@@ -410,42 +159,18 @@ fn live_place(
         take m,
     ) = route_fixture(n, tasks, random, clock)
     let (drop, cut): (Sender[()], Receiver[()]) = channel.new(1)
-    let (take direct, upstream) = result.unwrap(host.listen(n, std.net.localhost(0), 4))
-    let (head, inbox): (Sender[runner.HeadInput], Receiver[runner.HeadInput]) = channel.new(32)
-    let mail = result.unwrap(runner.mailbox(16, RowsOnly))
-    let orders = runner.place_order()
-    let wire = task.spawn(
-        tasks,
-        bytes 67108864,
-        Seat(
-            listener: take direct,
-            tasks,
-            clock,
-            random,
-            head: channel.sender(head),
-            post: runner.post(mail),
-            target: clone(m.target),
-        ),
-        seat,
-    )
-    let owner = task.spawn(
-        tasks,
-        bytes 234881024,
-        Head(
-            tasks,
-            clock,
-            random,
-            telemetry,
-            inbox: take inbox,
-            orders: latest.handle(orders),
-            mail: take mail,
-        ),
-        run_head,
-    )
+    let (
+        upstream,
+        head,
+        orders,
+        wire,
+        owner,
+    ) = launch_place(n, tasks, clock, random, telemetry, m.target, 4)
     let server = task.spawn(
         tasks,
         bytes 8388608,
         Bridge(
+            steps: recovery_steps(),
             listener: take listener,
             upstream: Some(upstream),
             manifest: take manifest,
@@ -467,14 +192,6 @@ fn live_place(
     runner.order_head(orders, head, false, false, true)
     result.unwrap(task.join(take owner))
     Ok(())
-}
-
-fn child_status[R: send](take child: Task[R]) -> String {
-    match task.try_join(take child) {
-        Ok(Error(Failed(causes))) | Ok(Error(Cancelled(causes))) => std.task.causes_text(causes),
-        Ok(Ok(_)) => "done",
-        Error(_) => "running",
-    }
 }
 
 fn exercise(h: Host, dir: Dir, drop: Sender[()], before_drop: u64) -> Result[(), String] waits {
@@ -790,6 +507,7 @@ fn live_wire_recovery(
         tasks,
         bytes 8388608,
         Bridge(
+            steps: recovery_steps(),
             listener: take listener,
             upstream: Some(upstream),
             manifest: take manifest,
