@@ -1,4 +1,4 @@
-pub type Request: key = Discover | ListRefs | Upload(Format, String)
+pub type Request: key = Discover | ListRefs(Format) | Upload(Format, String)
 
 type Phase: key =
     First
@@ -49,7 +49,7 @@ pub opaque type Response {
 pub fn response(request: Request, authenticated: bool) -> Response {
     let phase: Phase = match request {
         Discover => First,
-        ListRefs => Refs,
+        ListRefs(_) => Refs,
         Upload(_, _) => Section
     }
     Response(
@@ -70,7 +70,7 @@ pub fn response(request: Request, authenticated: bool) -> Response {
 fn malformed(request: Request) -> String {
     match request {
         Discover => "the server does not speak Git protocol version 2",
-        ListRefs => "the server sent a malformed reference listing",
+        ListRefs(_) => "the server sent a malformed reference listing",
         Upload(_, _) => "the server sent a malformed fetch response",
     }
 }
@@ -81,7 +81,7 @@ fn charge(mut r: Response, mut b: Budget, n: u64) -> Result[(), String] {
         Discover => if r.received > 65536 {
             return Error("the response is over the limit of 64 KiB")
         },
-        ListRefs => if r.received > 16777216 {
+        ListRefs(_) => if r.received > 16777216 {
             return Error("the response is over the limit of 16 MiB")
         },
         Upload(_, _) => if r.received > 536870912 {
@@ -150,30 +150,39 @@ fn feature(mut r: Response, data: Bytes) {
     }
 }
 
-fn reference(data: Bytes) -> Result[Reference, String] {
+fn reference(format: Format, data: Bytes) -> Result[Reference, String] {
     let Some(s) = string.view_utf8(data) else {
-        return Error(malformed(ListRefs))
+        return Error(malformed(ListRefs(format)))
     }
     let mut at: u64 = 0
     let id = next_word(data, mut at)
-    if !oid(id) || at > list.len(data) {
-        return Error(malformed(ListRefs))
+    if list.len(id) != width(format) * 2 || !oid(id) || at > list.len(data) {
+        return Error(malformed(ListRefs(format)))
     }
     let start = at
     let _ = next_word(data, mut at)
     let name = string.slice(s, start, at - 1)
+    if name != "HEAD" && !git_core.repository.valid_ref(name) {
+        return Error(malformed(ListRefs(format)))
+    }
     let mut peeled: Option[String] = None
     let mut symref: Option[String] = None
     while at <= list.len(data) {
         let lo = at
         let word = next_word(data, mut at)
         if std.list.starts_with(word, b"peeled:") {
-            if !oid(list.slice(word, 7, list.len(word))) {
-                return Error(malformed(ListRefs))
+            if option.is_some(peeled)
+                || list.len(word) != 7 + list.len(id)
+                || !oid(list.slice(word, 7, list.len(word))) {
+                return Error(malformed(ListRefs(format)))
             }
             peeled = Some(clone(string.slice(s, lo + 7, at - 1)))
         } else if std.list.starts_with(word, b"symref-target:") {
-            symref = Some(clone(string.slice(s, lo + 14, at - 1)))
+            let target = string.slice(s, lo + 14, at - 1)
+            if option.is_some(symref) || !git_core.repository.valid_ref(target) {
+                return Error(malformed(ListRefs(format)))
+            }
+            symref = Some(clone(target))
         }
     }
     Ok(Reference(
@@ -214,7 +223,7 @@ fn payload(mut r: Response, raw: Bytes) -> Result[(), String] {
     let data = text(raw)
     match r.phase {
         First | Version => {
-            if r.phase == First && std.list.starts_with(data, b"# service=") {
+            if r.phase == First && data == b"# service=git-upload-pack" {
                 r.phase = Service
             } else if data == b"version 2" {
                 r.phase = Features
@@ -223,7 +232,12 @@ fn payload(mut r: Response, raw: Bytes) -> Result[(), String] {
             }
         },
         Features => feature(mut r, data),
-        Refs => list.push(mut r.refs, reference(data)?),
+        Refs => {
+            let ListRefs(format) = r.request else {
+                return Error(malformed(r.request))
+            }
+            list.push(mut r.refs, reference(format, data)?)
+        },
         Skip => {},
         Section => {
             if data == b"acknowledgments" || data == b"shallow-info" {
@@ -329,9 +343,7 @@ pkg fn consume(mut r: Response, mut b: Budget, chunk: Bytes) -> Result[bool, Str
 
 // The acquisition screens the complete listing before constructing its public result.
 pkg fn finish(take r: Response) -> Result[Reply, String] {
-    if list.len(r.packet) != 0
-        || r.needed != 4
-        || (r.phase != Complete && r.phase != Refs && r.phase != Band) {
+    if list.len(r.packet) != 0 || r.needed != 4 || r.phase != Complete {
         return Error(malformed(r.request))
     }
     let mut owned = take r
@@ -359,7 +371,7 @@ pkg fn finish(take r: Response) -> Result[Reply, String] {
                 shallow: owned.shallow,
             )))
         },
-        ListRefs => Ok(Listed(replace(mut owned.refs, list.new()))),
+        ListRefs(_) => Ok(Listed(replace(mut owned.refs, list.new()))),
         Upload(_, _) => Ok(Received(close_pack(option.unwrap(replace(mut owned.pack, None)))?)),
     }
 }
