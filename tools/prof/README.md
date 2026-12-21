@@ -12,13 +12,14 @@ be absolute paths. The old seed needs one generation to learn the profiler pin.
 
 ```sh
 export HIRSEL="$SEED"
-bash runtime/build.sh --prof "$RT_BUILD" build
+make -sf runtime/tests/Makefile HIRSEL="$HIRSEL" RT_BUILD="$RT_BUILD"
+target/runtime-tools/host target/runtime-tools/driver --prof runtime "$RT_BUILD" build
 "$SEED" self-host stage --out target/seed-prof
 target/seed-prof/hirsel self-host stage --prof-shell target/prof-shell --out target/release-prof
 target/release-prof/hirsel self-host prof
 target/release-prof/hirsel self-host prof-image
 cmp target/prof target/release-prof/toolchain/libexec/hirsel/prof
-bash runtime/build.sh --prof "$RT_BUILD" live target/prof target/prof-image
+target/runtime-tools/host target/runtime-tools/driver --prof runtime "$RT_BUILD" live target/prof target/prof-image
 ```
 
 Run the [native toolchain gate](../tests/prof-gate/README.md) with the staged CLI to verify attach, capture, readers and exports.
@@ -55,12 +56,12 @@ standalone `libexec/hirsel/prof` in each kit. The kit manifest covers the
 profiler through the tarball SHA-256. To rebuild just those images, use
 
 ```sh
-HIRSEL="$EXTRACTED_X86_KIT/hirsel" bash runtime/build.sh --prof "$RT_BUILD" kits "$EXTRACTED_X86_KIT" "$ARCHIVES" "$LIBSYSTEM_TBD" "$OUTPUT"
-bash runtime/build.sh --prof "$RT_BUILD" workloads "$DIRECT_COMPILER" "$SHELL_KITS" "$SEED" target/prof-workloads
-bash runtime/build.sh --prof "$RT_BUILD" inflight "$OUTPUT" target/prof-workloads
-bash runtime/build.sh --prof "$RT_BUILD" targets "$OUTPUT" target/prof-image spin.hprof memory.hprof
-bash runtime/build.sh --prof "$RT_BUILD" snapshots "$OUTPUT/linux-x86_64/libexec/hirsel/prof"
-bash runtime/build.sh --prof "$RT_BUILD" sources "$OUTPUT/linux-x86_64/libexec/hirsel/prof" target/release-prof/hirsel "$SPIN_PACKAGE"
+HIRSEL="$EXTRACTED_X86_KIT/hirsel" target/runtime-tools/host target/runtime-tools/driver --prof runtime "$RT_BUILD" kits "$EXTRACTED_X86_KIT" "$ARCHIVES" "$LIBSYSTEM_TBD" "$OUTPUT"
+target/runtime-tools/host target/runtime-tools/driver --prof runtime "$RT_BUILD" workloads "$DIRECT_COMPILER" "$SHELL_KITS" "$SEED" target/prof-workloads
+target/runtime-tools/host target/runtime-tools/driver --prof runtime "$RT_BUILD" inflight "$OUTPUT" target/prof-workloads
+target/runtime-tools/host target/runtime-tools/driver --prof runtime "$RT_BUILD" targets "$OUTPUT" target/prof-image spin.hprof memory.hprof
+target/runtime-tools/host target/runtime-tools/driver --prof runtime "$RT_BUILD" snapshots "$OUTPUT/linux-x86_64/libexec/hirsel/prof"
+target/runtime-tools/host target/runtime-tools/driver --prof runtime "$RT_BUILD" sources "$OUTPUT/linux-x86_64/libexec/hirsel/prof" target/release-prof/hirsel "$SPIN_PACKAGE"
 ```
 
 An empty `LIBSYSTEM_TBD` selects Linux x86-64 alone. With the SDK stub,
@@ -151,10 +152,10 @@ The existing shell slots and workload grants stay the same. From the
 repository root, using the staged compiler and profiler shell above, run
 
 ```sh
-bash runtime/hirsel-direct-shells/build.sh target/observe "$SEED" x86_64 --profile
+target/runtime-tools/host target/runtime-tools/driver direct runtime "$RT_BUILD" target/observe "$SEED" x86_64 --profile
 target/release-prof/hirsel self-host stage --prof-shell target/prof-shell \
     --tasks-shell target/observe/sim.shell --out target/observer
-bash runtime/build.sh --prof "$RT_BUILD" sources target/release-prof/toolchain/libexec/hirsel/prof \
+target/runtime-tools/host target/runtime-tools/driver --prof runtime "$RT_BUILD" sources target/release-prof/toolchain/libexec/hirsel/prof \
     target/release-prof/hirsel tools/tests/prof-gate/spin target/observer/hirsel
 ```
 

@@ -21,13 +21,15 @@ d=target/runtime-laws
 mkdir -p "$d"
 out=$PWD/$d
 (cd compiler && "$H" build hirsel-runtime-build -o rt-build && mv rt-build "$out/")
-runtime/build.sh "$out/rt-build" "$out" linux-x86_64
+make -sf runtime/tests/Makefile HIRSEL="$H" RT_BUILD="$out/rt-build"
+target/runtime-tools/host target/runtime-tools/driver build runtime "$out/rt-build" "$out" linux-x86_64
 ```
 
 Build both parts of the test runner with the self-hosted toolchain.
 
 ```sh
-"$d/rt-build" --runtime-build --emit=obj runtime/hirsel-native-tests/launcher.hirsel > "$d/launcher.o"
+cat runtime/hirsel-native-tests/launcher.hirsel runtime/tests/native/posix.inc runtime/tests/native/posix.hirsel runtime/tests/native/linux.hirsel > "$d/launcher.hirsel"
+"$d/rt-build" --runtime-build --emit=obj < "$d/launcher.hirsel" > "$d/launcher.o"
 cc -Wl,-z,noexecstack,--defsym,main=hirsel_core_native_tests "$d/launcher.o" -o "$d/launch"
 "$H" build runtime/hirsel-native-tests --frozen -o "$d/driver"
 ```

@@ -45,10 +45,10 @@ if [[ ${1:-} == --cross ]]; then
         "$cli" self-host darwin-tbd --zig-tbd "$asset" >"$program"
         descriptor=$(sha256sum "$program" | cut -d' ' -f1)
         # The Darwin CLI pins the Sim shell its native Tasks programs link.
-        source runtime/inputs.sh
-        llvm21_sdk "$asset" "$out/sdk.tbd"
-        "$cli" build compiler/hirsel-runtime-build --frozen -o "$out/rt-build"
-        darwin_sim "$cli" "$out/sdk.tbd" "$out/rt-build" "$out/sim"
+        make -sf runtime/tests/Makefile OUT="$out/rt" HIRSEL="$cli"
+        runtime=("$out/rt/host" "$out/rt/driver")
+        "${runtime[@]}" llvm21-sdk "$asset" "$out/sdk.tbd"
+        "${runtime[@]}" direct runtime "$out/rt/rt-build" "$out/sim" "$cli" darwin-arm64 "$out/sdk.tbd"
         tasks=(--tasks-shell "$out/sim/sim.shell")
     fi
     [[ $descriptor =~ ^[0-9a-f]{64}$ ]]
@@ -86,8 +86,6 @@ if [[ -n $downloads ]]; then
     tar -xJOf "$downloads/$clang" "$member" >"$lists/downloads/darwin-lld"
     sdk=$lists/downloads/$tbd
 fi
-source "$root/runtime/inputs.sh"
-desktop_targets "$sdk"
 git ls-files -z -- core/core core/std ':!core/core/tests' ':!core/std/tests' >"$lists/core.list"
 git ls-files -z -- compiler/{hirsel-source,hirsel-unicode-text,hirsel-compiler,hirsel-guest-eval,hirsel-registry-check,hirsel-code-admission,hirsel-read-source,hirsel-native-archive} |
     grep -zE '(\.hirsel|\.hdata|/LICENSE|/NOTICES.md)$' >"$lists/compiler.list"
@@ -100,4 +98,10 @@ cp -R compiler/{hirsel-runtime-build,hirsel-macho-input,hirsel-source,hirsel-uni
     "$stage/hirsel" build hirsel-runtime-build --frozen -o rt-build
 )
 mv "$stage/builder/rt-build" "$stage/rt-build"
-bash runtime/build.sh "$stage/rt-build" "$stage" "${targets[@]}"
+tests=$(mktemp -d native-tests-XXXXXXXX.tmp)
+trap 'rm -rf -- "$tests"' EXIT
+make -sf runtime/tests/Makefile OUT="$tests/rt" HIRSEL="$stage/hirsel" RT_BUILD="$stage/rt-build"
+runtime=("$tests/rt/host" "$tests/rt/driver")
+"${runtime[@]}" inventory targets "$sdk" >"$tests/targets"
+mapfile -t targets <"$tests/targets"
+"${runtime[@]}" build runtime "$stage/rt-build" "$stage" "${targets[@]}"

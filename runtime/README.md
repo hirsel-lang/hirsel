@@ -78,7 +78,7 @@ See [private Direct fault shells](private-faults/README.md) for the Store crash 
 ## Runtime build and test driver
 
 Build the [test driver](tests/driver) once from the repository root on x86-64
-Linux. Set `rt_build` to a native [rt-build](../compiler/hirsel-runtime-build/README.md).
+Linux. The bootstrap builds a native [rt-build](../compiler/hirsel-runtime-build/README.md).
 The [process host](tests/native/host.hirsel) starts tools with argument
 vectors and connects the two cross-architecture peers with a pipe. It can
 also pass descriptors 7 through 10 to the containment and supervision tests.
@@ -88,25 +88,20 @@ driver, checkout and toolchain.
 ```sh
 export LC_ALL=C HIRSEL="$HOME/.cache/hirsel/self-host/hirsel"
 export HIRSEL_CACHE_DIR="$HOME/.cache/hirsel"
-runner=$(mktemp -d)
-"$rt_build" --runtime-build --emit=obj runtime/tests/native/host.hirsel >"$runner/host.o"
-cc -Wl,-z,noexecstack,--defsym,main=hirsel_core_test_main "$runner/host.o" -o "$runner/host"
-"$HIRSEL" build runtime/tests/driver --frozen -o runtime-tests \
-    --grant Stdin --grant Stdout --grant Stderr \
-    --grant 'Env=HIRSEL,HIRSEL_LIBRARIES,HOME,LLD_DIR,LD64_LLD'
-mv runtime-tests "$runner/driver"
-"$HIRSEL" test runtime/tests/driver --all --rerun --no-cache -j 2 --test-timeout 300
+runner=target/runtime-tools
+make -sf runtime/tests/Makefile HIRSEL="$HIRSEL"
+rt_build=$runner/rt-build
+"$HIRSEL" test runtime/tests/driver --all --rerun -j 2 --test-timeout 300
 ```
 
 Use `"$runner/host" "$runner/driver" COMMAND` in the same shell for the
 commands below. The [Linux integration suite](tests/fullstack/README.md)
 covers the staged CLI, archives, supervised workers and recovery.
 
-The `build` command takes the runtime source directory followed by the
-arguments accepted by [build.sh](build.sh). The wrapper builds the host and
-driver in a temporary directory. It uses `HIRSEL` if set, then looks for
-`hirsel` in `KIT` or beside `rt-build`, and falls back to the self-host cache.
-To reuse the driver for several builds, run it directly.
+The [bootstrap](tests/Makefile) compiles the host and driver before a seed
+has an Exec shell. Pass `RT_BUILD=/absolute/path/to/rt-build` to reuse an
+existing compiler. Set `OUT` to a checkout-relative directory for private builds.
+The native driver takes the runtime source directory and the compiler path.
 
 ```sh
 "$runner/host" "$runner/driver" build runtime "$rt_build" "$out"
@@ -116,6 +111,16 @@ To reuse the driver for several builds, run it directly.
 
 By default the desktop build produces all three archives. To build a subset,
 append one or more of `linux-x86_64`, `linux-arm64` and `darwin-arm64`.
+The input list contains one path per line relative to the runtime directory.
+Select ordinary, sdk, recording, embed or embed-gate. An empty SDK selects
+only Linux x86-64 for helper builds and the target inventory.
+
+```sh
+"$runner/host" "$runner/driver" inputs runtime linux-x86_64 ordinary
+"$runner/host" "$runner/driver" inventory targets "$sdk"
+"$runner/host" "$runner/driver" inventory programs
+"$runner/host" "$runner/driver" inventory helpers
+```
 
 ## Apple embed archives
 
@@ -124,8 +129,8 @@ gate builds. Each command builds all three slices by default. To select a
 subset, append one or more triples after the profile.
 
 ```sh
-runtime/build.sh "$rt_build" "$out/embed" embed
-runtime/build.sh "$rt_build" "$out/embed-gate" embed-gate
+"$runner/host" "$runner/driver" build runtime "$rt_build" "$out/embed" embed
+"$runner/host" "$runner/driver" build runtime "$rt_build" "$out/embed-gate" embed-gate
 "$runner/host" "$runner/driver" ios-embed "$out/embed" "$out/embed-gate"
 ```
 
@@ -146,7 +151,7 @@ accept `--install`. Optionally append the LLVM installation directory to
 select its Clang and archiver for sealing.
 
 ```sh
-runtime/build.sh "$rt_build" "$out/installed" embed --install "$components"
+"$runner/host" "$runner/driver" build runtime "$rt_build" "$out/installed" embed --install "$components"
 ```
 
 Cross-linking does not exercise the Swift fixtures or provide their launch grants.
@@ -199,18 +204,17 @@ done
 ## Build and run
 
 From the repository root on Linux x86-64, build the runtime and profiler.
-Use the [test driver](#runtime-test-driver) with a delegated systemd user session.
+Use the [test driver](#runtime-build-and-test-driver) with a delegated systemd user session.
 
 ```sh
 set -eu
 H=$HOME/.cache/hirsel/self-host/hirsel
 export HIRSEL_CACHE_DIR=$HOME/.cache/hirsel
 out=$(mktemp -d)
-(cd compiler && "$H" build hirsel-runtime-build -o rt-build && mv rt-build "$out/")
-runtime/build.sh "$out/rt-build" "$out"
+"$runner/host" "$runner/driver" build runtime "$rt_build" "$out"
 cp -R core/hosts/prof_image "$out/prof_image"
 (cd "$out/prof_image" && "$H" build . -o prof-image)
-"$runner/host" "$runner/driver" unified "$out/rt-build" "$out" "$out/prof_image/prof-image"
+"$runner/host" "$runner/driver" unified "$rt_build" "$out" "$out/prof_image/prof-image"
 ```
 
 The [static consumer](tests/unified.c) and [parity suite](tests/driver/linux.hirsel)

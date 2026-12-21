@@ -73,6 +73,7 @@ Build from the checkout root. Use a fresh output directory and regenerate the po
 set -e
 HIRSEL_BIN=$(realpath "$HIRSEL")
 mkdir -p target
+make -sf runtime/tests/Makefile HIRSEL="$HIRSEL_BIN"
 "$HIRSEL_BIN" build tools/ci/store_host --frozen --entry local/store_host@1/main/policy --grant ReadOnlyDir=/usr/bin --grant "ReadOnlyDir=$(dirname "$HIRSEL_BIN")" --dir . --grant Stderr -o target/store-policy
 target/store-policy "$PWD" "$HOME" "$HIRSEL_BIN"
 grant=$(<target/store-host.grant)

@@ -7,9 +7,13 @@ work=$(realpath "${1:?pass stage work directory}")
 install=$(realpath "${2:?pass stage installation}")
 inputs=$(realpath "${3:?pass the bootstrap_zero_rust.sh inputs with downloads}")
 cd "$(dirname "$0")/../.."
-source runtime/inputs.sh
+tests=$(mktemp -d native-tests-XXXXXXXX.tmp)
+trap 'rm -rf -- "$tests"' EXIT
+make -sf runtime/tests/Makefile OUT="$tests/rt" HIRSEL="$work/hirsel" RT_BUILD="$work/rt-build"
+runtime=("$tests/rt/host" "$tests/rt/driver")
+"${runtime[@]}" inventory helpers >"$tests/linux_helpers"
+mapfile -t linux_helpers <"$tests/linux_helpers"
 src=runtime/kit
-launcher=runtime/hirsel-launcher-shell
 out=$install/kits
 mkdir "$out"
 cp -R "$src/kit_manifest" "$work/"
@@ -19,14 +23,16 @@ mkdir -p target
 check=$PWD/target/ci-check
 slots=$PWD/tools/self-hosting/prepared_link.hirsel
 # Without the pinned downloads only Linux x86-64 is packaged.
-targets=(linux-x86_64)
+sdk=
 helper_downloads=
 if [[ -d $inputs/downloads ]]; then
     tbd=$(jq -er '.link_kit["libSystem-tbd"].sha256' tools/native-toolchain/native.lock.json)
-    llvm21_sdk "$inputs/downloads/$tbd" "$work/sdk.tbd"
-    targets+=(linux-arm64 darwin-arm64)
+    sdk=$work/sdk.tbd
+    "${runtime[@]}" llvm21-sdk "$inputs/downloads/$tbd" "$sdk"
     helper_downloads=$inputs/downloads
 fi
+"${runtime[@]}" inventory targets "$sdk" >"$tests/targets"
+mapfile -t targets <"$tests/targets"
 for target in "${targets[@]}"; do
     dest=$out/$target
     t=$dest/toolchain
@@ -49,7 +55,7 @@ for target in "${targets[@]}"; do
         bash tools/self-hosting/link-prepared-arm64.sh "$target" "$work/$target" \
             "$work/rt-build" "$work" "$work/sdk.tbd"
         install -m500 "$work/$target/hirsel" "$dest/hirsel"
-        bash "$launcher/build.sh" "$work/rt-build" "$target" "$work/shells"
+        "${runtime[@]}" launcher runtime "$work/rt-build" "$target" "$work/shells"
         install -m400 "$work/shells/$target" "$t/launcher-shell"
     fi
     if [[ $target == darwin-arm64 ]]; then

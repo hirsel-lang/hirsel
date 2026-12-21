@@ -57,12 +57,21 @@ if [[ -n $downloads ]]; then
     lld=$downloads/$(awk '$1 == "static_lld" {print $2}' tools/native-toolchain/llvm-23.lock)
     test -f "$zig" -a -f "$lld"
 fi
-source runtime/inputs.sh
-if [[ -n $downloads ]]; then llvm21_sdk "$zig" "$scratch/sdk.tbd"; fi
-desktop_targets "${downloads:+$scratch/sdk.tbd}"
-spawn exec-helper bash runtime/hirsel-exec-helper/build.sh "$work" "$out" "$sdk"
-spawn precompile bash tools/hirsel-precompile/build.sh "$kit" "$work/rt-build" "$work" "$sdk" "$out"
-spawn prof env HIRSEL="$kit/hirsel" bash runtime/build.sh --prof "$work/rt-build" kits "$kit" "$work" "$sdk" "$out"
+tests=$(mktemp -d native-tests-XXXXXXXX.tmp)
+trap 'wait; rm -rf -- "$scratch" "$tests"' EXIT
+make -sf runtime/tests/Makefile OUT="$tests/rt" HIRSEL="$kit/hirsel" RT_BUILD="$work/rt-build"
+runtime=("$tests/rt/host" "$tests/rt/driver")
+sdk=${downloads:+$scratch/sdk.tbd}
+if [[ -n $sdk ]]; then "${runtime[@]}" llvm21-sdk "$zig" "$sdk"; fi
+"${runtime[@]}" inventory targets "$sdk" >"$tests/targets"
+mapfile -t targets <"$tests/targets"
+"${runtime[@]}" inventory programs >"$tests/serving_programs"
+mapfile -t serving_programs <"$tests/serving_programs"
+"${runtime[@]}" inventory helpers >"$tests/linux_helpers"
+mapfile -t linux_helpers <"$tests/linux_helpers"
+spawn exec-helper env HIRSEL="$kit/hirsel" "${runtime[@]}" exec-helper runtime "$work/rt-build" "$work" "$out" "$sdk"
+spawn precompile bash tools/hirsel-precompile/build.sh "$kit" "$work/rt-build" "$work" "$sdk" "$out" "${targets[@]}"
+spawn prof env HIRSEL="$kit/hirsel" "${runtime[@]}" --prof runtime "$work/rt-build" kits "$kit" "$work" "$sdk" "$out"
 
 # The Store receiver is a Direct Tasks program. Build every target with a
 # private kit copy that stages the matching Sim shell under toolchain/targets.
@@ -70,20 +79,16 @@ receiver=runtime/hirsel-store-retain
 xkit=$scratch/kit
 mkdir "$xkit"
 cp -R "$kit/hirsel" "$kit/toolchain" "$xkit/"
-# Direct outputs must reside below the checkout, including cross-kit staging.
-tests=$(mktemp -d native-tests-XXXXXXXX.tmp)
-trap 'wait; rm -rf -- "$scratch" "$tests"' EXIT
 declare -A shells=([linux-x86_64]=$xkit/toolchain/tasks-shell)
 if [[ -n $sdk ]]; then
-    shell_dir=runtime/hirsel-direct-shells
-    bash "$shell_dir/build.sh" "$scratch/arm" "$kit/hirsel" aarch64
+    "${runtime[@]}" direct runtime "$work/rt-build" "$scratch/arm" "$kit/hirsel" aarch64
     arm=$xkit/toolchain/targets/aarch64-unknown-linux-gnu
     mkdir -p "$arm"
     install -m400 "$scratch/arm/sim.shell" "$arm/tasks-shell"
     install -m400 "$scratch/arm/sim.shell.descriptor" "$arm/descriptor"
     test "$(wc -c <"$arm/descriptor")" = 65
-    darwin_sim "$kit/hirsel" "$sdk" "$work/rt-build" "$tests/mac"
-    bash "$shell_dir/stage-darwin.sh" "$xkit" "$tests/mac" "$zig" "$lld"
+    "${runtime[@]}" direct runtime "$work/rt-build" "$tests/mac" "$kit/hirsel" darwin-arm64 "$sdk"
+    "${runtime[@]}" stage-darwin runtime "$work/rt-build" "$xkit" "$tests/mac" "$zig" "$lld"
     shells[linux-arm64]=$arm/tasks-shell
     shells[darwin-arm64]=$xkit/toolchain/targets/aarch64-apple-darwin/tasks-shell
 fi

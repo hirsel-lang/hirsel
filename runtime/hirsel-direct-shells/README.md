@@ -88,23 +88,26 @@ Run from the checkout root on Linux x86-64 with GNU binutils, a C compiler,
 OpenSSL 3 development files, llvm-objcopy and LLD. Set `LLD_DIR` to the directory containing
 `ld.lld` if needed. Keep the output directory relative to the checkout so
 the [native test driver](../hirsel-native-tests/README.md) can read it.
-The build wrapper bootstraps the [Hirsel builder](../hirsel-native-tests/direct_build.hirsel)
+The runtime driver bootstraps the [Hirsel builder](../hirsel-native-tests/direct_build.hirsel)
 and launcher from the checkout. The [Linux linker](../hirsel-native-tests/direct_linux.hirsel)
 checks the slot signatures, symbol tables, link maps and startup refusal
 for each shell. The build directory may also be an absolute path outside
 the checkout when only the shells are needed.
 
-For qualification, build the [runtime test driver](../README.md#runtime-test-driver)
+For qualification, build the [runtime test driver](../README.md#runtime-build-and-test-driver)
 for TLS and the dispatch launcher and driver below once for all targets.
 
 ```sh
-shells=runtime/hirsel-direct-shells
+runner=target/runtime-tools
 cli=$HOME/.cache/hirsel/self-host/hirsel
 out=target/direct-x86_64
 d=target/runtime-laws
 mkdir -p "$d"
-"$shells/build.sh" "$out" "$cli"
-"$out/rt-build" --runtime-build --emit=obj runtime/hirsel-native-tests/launcher.hirsel > "$d/launcher.o"
+make -sf runtime/tests/Makefile HIRSEL="$cli"
+rt_build=$runner/rt-build
+"$runner/host" "$runner/driver" direct runtime "$rt_build" "$out" "$cli"
+cat runtime/hirsel-native-tests/launcher.hirsel runtime/tests/native/posix.inc runtime/tests/native/posix.hirsel runtime/tests/native/linux.hirsel > "$d/launcher.hirsel"
+"$rt_build" --runtime-build --emit=obj < "$d/launcher.hirsel" > "$d/launcher.o"
 cc -Wl,-z,noexecstack,--defsym,main=hirsel_core_native_tests "$d/launcher.o" -o "$d/launch"
 "$cli" build runtime/hirsel-native-tests --frozen -o "$d/driver"
 "$d/launch" "$d/driver" "$out" dispatch x86_64
@@ -126,7 +129,7 @@ the Exec loader into `loader.o` in one step.
 # Keep loader.o separate when combining the other units into runtime.o
 "$d/launch" "$d/driver" "$d" link "$work" x86_64 "${LLD_DIR:-/usr/lib/llvm-21/bin}"
 # Or build runtime.o from unmodified sources
-"$d/launch" "$d/driver" "$d" components "$work" "$out/rt-build" "${LLD_DIR:-/usr/lib/llvm-21/bin}/ld.lld" x86_64
+"$d/launch" "$d/driver" "$d" components "$work" "$rt_build" "${LLD_DIR:-/usr/lib/llvm-21/bin}/ld.lld" x86_64
 ```
 
 The [dispatch driver](../hirsel-native-tests/direct.hirsel) checks the
@@ -176,7 +179,7 @@ and descriptor from the same build into a private copy of the kit.
 ```sh
 cli=$kit/hirsel
 linux_arm=target/direct-aarch64
-"$shells/build.sh" "$linux_arm" "$cli" aarch64
+"$runner/host" "$runner/driver" direct runtime "$rt_build" "$linux_arm" "$cli" aarch64
 arm=$kit/toolchain/targets/aarch64-unknown-linux-gnu
 mkdir -p "$arm"
 install -m400 "$linux_arm/sim.shell" "$arm/tasks-shell"
@@ -189,7 +192,7 @@ pinned in `tools/native-toolchain/native.lock.json`, and the host
 the Sim archive, both import stubs and the verified Linux linker.
 
 ```sh
-"$shells/stage-darwin.sh" "$kit" "$out/mac" "$zig_tbd" "$lld"
+"$runner/host" "$runner/driver" stage-darwin runtime "$rt_build" "$kit" "$out/mac" "$zig_tbd" "$lld"
 "$d/launch" "$d/driver" "$out" cross-build "$cli" "$arm/tasks-shell" "$PWD/$out/mac/network.shell"
 "$cli" build my-package --target aarch64-unknown-linux-gnu --backend direct -o linux
 "$cli" build my-package --target aarch64-apple-darwin --backend direct -o mac
@@ -250,7 +253,7 @@ The TLS check needs the native peer from the x86-64 run.
 
 ```sh
 linux_arm=target/direct-aarch64
-"$shells/build.sh" "$linux_arm" "$cli" aarch64
+"$runner/host" "$runner/driver" direct runtime "$rt_build" "$linux_arm" "$cli" aarch64
 "$d/launch" "$d/driver" "$linux_arm" dispatch aarch64 "" "${QEMU_AARCH64_STATIC:-qemu-aarch64-static}"
 "$d/launch" "$d/driver" "$linux_arm" observation aarch64
 "$runner/host" "$runner/driver" tls "$linux_arm" "$PWD/$out/peer"
@@ -259,15 +262,23 @@ linux_arm=target/direct-aarch64
 
 ## Darwin ARM64
 
-Use the native builder from the Linux build above, the kit CLI and an
+On a Darwin ARM64 host, put LLVM tools on PATH and bootstrap from the
+checkout root. The default Direct target uses the macOS SDK from xcrun
+and ld64.lld. Set LD64_LLD to override the linker.
+
+```sh
+make -sf runtime/tests/Makefile HIRSEL="$cli"
+target/runtime-tools/host target/runtime-tools/driver direct runtime target/runtime-tools/rt-build "$out" "$cli"
+```
+
+On Linux, use the native builder above, the kit CLI and an
 absolute path to an arm64 macOS 26 libSystem text stub. The cross-link
 needs LLVM tools and `ld64.lld-21`. The [Darwin builder](../hirsel-native-tests/direct_darwin.hirsel)
 uses the kit CLI to build the checkout's compiler in its temporary directory.
 It runs the same checks as `darwin-link` in the output directory.
 
 ```sh
-mkdir -p "$out/mac"
-"$d/launch" "$d/driver" "$out/mac" darwin "$sdk" "$out/rt-build" "$cli"
+"$runner/host" "$runner/driver" direct runtime "$rt_build" "$out/mac" "$cli" darwin-arm64 "$sdk"
 ```
 
 The compiler emits one Mach-O branch and relocation per slot. Each archive

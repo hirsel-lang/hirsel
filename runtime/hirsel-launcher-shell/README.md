@@ -1,16 +1,18 @@
 # Prepared launcher shell
 
 Use a native `hirsel-runtime-build` with writable runtime globals and
-two-word C returns. [build.sh](build.sh) forwards to the shared runtime
-driver, which builds the [shell](../tests/driver/launcher.hirsel) and runs
-the [launcher tests](../tests/driver/launcher_tests.hirsel). Run from this
-directory on Linux x86-64 with at least two available CPUs.
+two-word C returns. The [runtime driver](../README.md#runtime-build-and-test-driver)
+builds the [shell](../tests/driver/launcher.hirsel) and runs
+the [launcher tests](../tests/driver/launcher_tests.hirsel). Run from the
+checkout root on Linux x86-64 with at least two available CPUs.
 
 ```sh
 export HIRSEL="$HOME/.cache/hirsel/self-host/hirsel"
-builder=/path/to/rt-build
-bash build.sh "$builder" linux-x86_64 /path/to/output
-bash build.sh "$builder" --verify /path/to/staged/hirsel /path/to/scratch /path/to/arm64-vm
+runner=target/runtime-tools
+make -sf runtime/tests/Makefile HIRSEL="$HIRSEL"
+builder=$runner/rt-build
+"$runner/host" "$runner/driver" launcher runtime "$builder" linux-x86_64 /path/to/output
+"$runner/host" "$runner/driver" launcher runtime "$builder" --verify /path/to/staged/hirsel /path/to/scratch /path/to/arm64-vm
 ```
 
 The first command emits the object, entry object and unbound shell. Do not
@@ -39,7 +41,7 @@ Without a VM directory the driver uses `qemu-aarch64-static`. This requires
 working `openat2` and target-compatible child executables. Exit 77 means
 the required kernel interface is unavailable.
 
-For individual steps use `bash build.sh "$builder"` followed by one of these
+For individual steps use `"$runner/host" "$runner/driver" launcher runtime "$builder"` followed by one of these
 argument lists. `OUT` holds the target shells under `host/`.
 
 | Arguments | Action |
@@ -50,10 +52,6 @@ argument lists. `OUT` holds the target shells under `host/`.
 | `--worker CLI OUT` | Use a staged Linux x86-64 CLI and its pinned launcher shell to bind and run a worker. Check discovery, denial of other slot requests, the one-job limit and the launch directory label. |
 | `--build-slots OUT TARGET [LINK_ARGS...]` | Compile the bare Hirsel laws and link the Linux consumer. |
 | `--slots OUT TARGET [--vm ARM64_VM] [LINK_ARGS...]` | Build and run the consumer in a fresh fixture, including the report and unit checks. |
-
-With an existing [runtime test runner](../README.md#runtime-build-and-test-driver),
-use `"$runner/host" "$runner/driver" launcher runtime "$builder"` from the
-repository root followed by the same arguments.
 
 The slots use the Direct ABI from `tools/self-hosting/prepared_link.hirsel`.
 Each function returns two machine words for the scalar value and fault.
@@ -331,7 +329,7 @@ checks the line framing and appends it with one write. Success returns the
 record byte count including the newline and excluding the 24-byte prefix.
 Missing sinks, invalid framing and short writes return an I/O error.
 
-The optional fourth argument to `build.sh` supplies the target's unified
+The optional argument after the output directory supplies the target's unified
 runtime archive. Without it, the standalone build emits a scheduled
 runtime archive alongside the shell. Linux uses static system startup.
 `headers.ld` leaves space before the first ELF note for the binder's

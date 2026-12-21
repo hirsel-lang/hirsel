@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # The one bootstrap shim for native-ci. Exec reads its policy when a program is built and pins each
-# tool by real path and digest, so the first policy cannot come from an Exec-granted Hirsel program,
-# and the runtime input list comes from runtime/inputs.sh. Approval text lives in exec_policy.hirsel.
+# tool by real path and digest, so the first policy cannot come from an Exec-granted Hirsel program.
+# The runtime driver provides the input list. Approval text lives in exec_policy.hirsel.
 #
 #   build.sh TARGET|all [KIT_DIR RT_BUILD [LIBSYSTEM_TBD]]   build target/hirsel-ci/TARGET/native-ci
 #   build.sh workspace DIR                                    stage the laws workspace at DIR
@@ -31,6 +31,13 @@ toolchain() {
     export HIRSEL RT_BUILD
 }
 
+runtime_tools() {
+    mkdir -p target/hirsel-ci
+    stage=$(mktemp -d target/hirsel-ci/build.XXXXXXXX)
+    trap 'rm -rf -- "$stage"' EXIT
+    make -sf runtime/tests/Makefile OUT="$stage/runtime-tools" HIRSEL="$HIRSEL" RT_BUILD="$RT_BUILD"
+}
+
 workspace() {
     local work=${1:?expected a new relative workspace directory}
     mkdir "$work"
@@ -43,12 +50,8 @@ workspace() {
 
 # The runtime archive inputs for TARGET, as repository paths, in `inputs`.
 runtime_paths() {
-    inputs=()
-    pushd runtime >/dev/null
-    # shellcheck source=runtime/inputs.sh
-    source inputs.sh
-    runtime_inputs "$1" ordinary
-    popd >/dev/null
+    "$stage/runtime-tools/host" "$stage/runtime-tools/driver" inputs runtime "$1" ordinary >"$stage/runtime.inputs"
+    mapfile -t inputs <"$stage/runtime.inputs"
     inputs=("${inputs[@]/#/runtime/}")
 }
 
@@ -119,9 +122,7 @@ build() {
     fi
     toolchain
     local work=target/hirsel-ci
-    mkdir -p "$work"
-    stage=$(mktemp -d "$work/build.XXXXXXXX")
-    trap 'rm -rf -- "$stage"' EXIT
+    runtime_tools
     install -m500 "$RT_BUILD" "$stage/rt-build"
     RT_BUILD=$PWD/$work/rt-build
     mv -f "$stage/rt-build" "$RT_BUILD"
@@ -217,6 +218,8 @@ runner() {
 
 kit() {
     local target=${1:?expected a runtime target} compiler=${2:?expected the matching host compiler}
+    toolchain
+    runtime_tools
     runtime_paths "$target"
     local dir=.seed/$target
     mkdir -p .seed
@@ -235,6 +238,8 @@ kit() {
 
 fixtures() {
     local builder inputs
+    toolchain
+    runtime_tools
     builder=$(realpath "${RT_BUILD:?pass the runtime builder}")
     inputs=$(realpath "${1:?pass the CI input directory}")
     mkdir "$inputs/macho" "$inputs/launcher"
@@ -242,7 +247,7 @@ fixtures() {
         >"$inputs/macho/libhirsel_rt_darwin_arm64.a"
     printf '.text\n.globl _entry\n_entry:\n  b _external\n' |
         llvm-mc-21 -triple=arm64-apple-macos11 -filetype=obj -o "$inputs/macho/reference.o"
-    bash runtime/hirsel-launcher-shell/build.sh "$builder" --fixtures "$inputs/launcher"
+    "$stage/runtime-tools/host" "$stage/runtime-tools/driver" launcher runtime "$builder" --fixtures "$inputs/launcher"
 }
 
 case ${1:?expected a target, all, workspace, inspect, runner, kit or fixtures} in

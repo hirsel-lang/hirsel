@@ -35,7 +35,7 @@ the kernel constants that embed it; the build runs it through the staged
 emitter. `build.sh` is the only shell left here. Exec reads its policy when the
 program is built, pinning each tool by real path and digest, so something
 other than an Exec-granted Hirsel program must write the first policy, and
-the runtime input list comes from `runtime/inputs.sh`. Its
+the runtime input list comes from `inputs runtime TARGET ordinary`. Its
 `workspace`, `inspect`, `runner`, `kit` and `fixtures` modes cover the other
 bootstrap steps.
 

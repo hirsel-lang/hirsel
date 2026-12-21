@@ -48,7 +48,8 @@ The host supplies socket I/O, system trust roots, randomness and time.
 set -eu
 t=tools/self-hosting
 mkdir -p target/launcher
-bash runtime/hirsel-launcher-shell/build.sh "$RT_BUILD" linux-x86_64 target/launcher
+make -sf runtime/tests/Makefile HIRSEL="$SEED" RT_BUILD="$RT_BUILD"
+target/runtime-tools/host target/runtime-tools/driver launcher runtime "$RT_BUILD" linux-x86_64 target/launcher
 shell=target/launcher/linux-x86_64
 pin=$(sha256sum "$shell" | cut -d' ' -f1)
 "$SEED" self-host stage --launcher-shell "$shell" "$pin" --out target/kit

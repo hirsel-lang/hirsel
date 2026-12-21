@@ -4,8 +4,9 @@ set -euo pipefail
 kit=$(realpath "${1:?pass the extracted Linux x86-64 native kit}")
 builder=$(realpath "${2:?pass the matching Hirsel rt-build}")
 lib=$(realpath "${3:?pass the three runtime archives directory}")
-source "$(dirname "$0")/../../runtime/inputs.sh"
-desktop_targets "$4"
+sdk=$4
+targets=("${@:6}")
+(( ${#targets[@]} > 0 ))
 out=$(realpath -m "${5:?pass the kit staging root}")
 cd "$(dirname "$0")"
 work=$(mktemp -d)

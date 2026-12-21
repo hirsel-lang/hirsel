@@ -1,7 +1,7 @@
 # Store crash model on Linux x86-64
 
 The W2 Direct shell for Store and Runner campaigns comes from
-`runtime/build.sh --private-faults` (see `runtime/private-faults/README.md`).
+`build runtime --private-faults` (see `runtime/private-faults/README.md`).
 
 Build the [native test driver](../hirsel-native-tests/README.md) and put
 `rt-build` in its tools directory. Pass an absolute path to a Hirsel CLI

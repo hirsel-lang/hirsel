@@ -7,10 +7,11 @@ paths to pass to the fixture drivers. Build the [native test driver](../hirsel-n
 in the same relative output directory for the Linux x86-64 checks.
 
 ```sh
-bash runtime/build.sh --private-faults "$rt_build" "$out" linux-x86_64
+make -sf runtime/tests/Makefile HIRSEL="$H" RT_BUILD="$rt_build"
+target/runtime-tools/host target/runtime-tools/driver build runtime --private-faults "$rt_build" "$out" linux-x86_64
 "$out/launch" "$out/driver" "$out" faults "$H"
-bash runtime/build.sh --private-faults "$rt_build" "$out" linux-arm64
-bash runtime/build.sh --private-faults "$rt_build" "$out" darwin-arm64 "$compiler"
+target/runtime-tools/host target/runtime-tools/driver build runtime --private-faults "$rt_build" "$out" linux-arm64
+target/runtime-tools/host target/runtime-tools/driver build runtime --private-faults "$rt_build" "$out" darwin-arm64 "$compiler"
 
 # Run on Linux x86-64 with a kit containing the Exec helper. The second
 # invocation runs the ARM64 disk fixture using the cross GCC sysroot.
@@ -30,8 +31,8 @@ All paths below are relative to `$out/private-faults`.
 Use the W2 shell with `tools/nightly-vopr.sh build` and the disk shell
 with the [Store fixture builder](../../tools/store-chaos/README.md#disk-fixtures).
 On Darwin, stage the matching archive with the shell in a **private** kit
-using `runtime/hirsel-direct-shells/stage-darwin.sh` with
-`$out/private-faults/darwin-arm64` as its second argument. The Sim veneer
+using `stage-darwin runtime "$rt_build" "$kit" SIM_DIR "$zig_tbd" "$lld"` with
+`$out/private-faults/darwin-arm64` as SIM_DIR. The Sim veneer
 has the standard import table. The archive supplies the fault implementation.
 Keep these artifacts out of release kits.
 

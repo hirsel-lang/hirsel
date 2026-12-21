@@ -7,15 +7,14 @@ installs it under `runtime/<triple>/<content hash>/hirsel-exec-helper`.
 
 Build the [native test driver](../hirsel-native-tests/README.md) first.
 Use its relative tool directory for the archives and an absolute CLI path.
-The helper build runs `exec-inspect` on each linked image. It uses
-`hirsel` and `rt-build` from the archive directory unless `HIRSEL` and
-`RT_BUILD` specify their locations. Run `exec` without an image to build
+The helper build runs `exec-inspect` on each linked image. Set `HIRSEL` to the checked CLI. Run `exec` without an image to build
 and probe the standalone x86-64 helper.
 
 ```sh
 set -eu
-bash runtime/build.sh "$d/rt-build" "$d"
-HIRSEL="$H" bash runtime/hirsel-exec-helper/build.sh "$d" "$d/helpers" "$LIBSYSTEM_TBD"
+make -sf runtime/tests/Makefile HIRSEL="$H" RT_BUILD="$d/rt-build"
+target/runtime-tools/host target/runtime-tools/driver build runtime "$d/rt-build" "$d"
+HIRSEL="$H" target/runtime-tools/host target/runtime-tools/driver exec-helper runtime "$d/rt-build" "$d" "$d/helpers" "$LIBSYSTEM_TBD"
 "$d/launch" "$d/driver" "$d" exec "$H" "$d/helpers/linux-x86_64/hirsel-exec-helper"
 "$d/launch" "$d/driver" "$d" exec "$H" "$d/helpers/linux-arm64/hirsel-exec-helper" "$QEMU_AARCH64_STATIC"
 ```

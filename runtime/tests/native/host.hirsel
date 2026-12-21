@@ -1,10 +1,10 @@
-// Linux x86-64 process host for the checked test driver. Ordinary Exec
+// Process host for the checked test driver. Ordinary Exec
 // streams cannot express a child with fd 8 or the four containment fds.
 // Only the child driver has the other end of the command socket.
 @private_kernel
 fn require(ok: bool) noalloc {
     if !ok {
-        let stop = rt.syscall(231, 125)
+        c_void._exit(125)
     }
 }
 
@@ -12,16 +12,7 @@ fn require(ok: bool) noalloc {
 fn transfer(fd: u64, p: u64, n: u64, writing: bool) noalloc {
     let mut at = 0
     while at < n {
-        let count = rt.syscall(
-            if writing {
-                1
-            } else {
-                0
-            },
-            fd,
-            p + at,
-            n - at,
-        )
+        let count = io_count(fd, p + at, n - at, writing)
         if count != 0 - 4 {
             require(count != 0 && count <= n - at)
             at = at + count
@@ -46,10 +37,15 @@ fn copy_stream(src: u64, dst: u64, n: u64) noalloc {
 }
 
 @private_kernel
+fn make_pipe(pair: u64) -> bool noalloc {
+    c.pipe(pair) == 0 && close_on_exec(rt.load32(pair)) && close_on_exec(rt.load32(pair + 4))
+}
+
+@private_kernel
 fn file_descriptor(file: u64) -> u64 noalloc {
     require(file != 0)
     let fd = c.fileno(file)
-    require(fd >= 3 && fd < 0x80000000 && rt.syscall(72, fd, 2, 1) == 0)
+    require(fd >= 3 && fd < 0x80000000 && close_on_exec(fd))
     fd
 }
 
@@ -66,7 +62,7 @@ fn start(argv: u64, env: u64, dir: u64, input: u64, out: u64, err: u64, extra: u
     if err != 2 {
         require(c.posix_spawn_file_actions_adddup2(actions, err, 2) == 0)
     }
-    require(c.posix_spawn_file_actions_addclosefrom_np(actions, 3) == 0)
+    require(close_others(actions, err))
     let mut i = 0
     while extra != 0 && i < 4 {
         let name = rt.load64(extra + 8 * i)
@@ -88,7 +84,7 @@ fn start(argv: u64, env: u64, dir: u64, input: u64, out: u64, err: u64, extra: u
         }
         i = i + 1
     }
-    let code = c.posix_spawnp(pid, rt.load64(argv), actions, 0, argv, env)
+    let code = start_program(pid, argv, env, actions)
     require(c.posix_spawn_file_actions_destroy(actions) == 0)
     if code == 0 {
         rt.load32(pid)
@@ -105,7 +101,7 @@ fn join_child(pid: u64) -> u64 noalloc {
     } else {
         let mut got = 0 - 4
         while got == 0 - 4 {
-            got = rt.syscall(61, pid, status, 0, 0)
+            got = wait_for(pid, status)
         }
         require(got == pid)
         let code = rt.load32(status)
@@ -119,8 +115,8 @@ fn join_child(pid: u64) -> u64 noalloc {
 
 @private_kernel
 fn rewind_file(fd: u64) -> u64 noalloc {
-    let n = rt.syscall(8, fd, 0, 2)
-    require(n <= 268435456 && rt.syscall(8, fd, 0, 0) == 0)
+    let n = c.lseek(fd, 0, 2)
+    require(n <= 268435456 && c.lseek(fd, 0, 0) == 0)
     n
 }
 
@@ -131,16 +127,16 @@ fn interactive(socket: u64, env: u64, args: u64, live: u64, header: u64) noalloc
     require(rt.load64(live) == 0)
     let input = rt.stack_alloc(8, 8)
     let output = rt.stack_alloc(8, 8)
-    require(rt.syscall(293, input, 0x80000) == 0 && rt.syscall(293, output, 0x80000) == 0)
+    require(make_pipe(input) && make_pipe(output))
     let pid = start(args + 40, env, rt.load64(args), rt.load32(input), rt.load32(output + 4), 2, 0)
-    let rx = rt.syscall(3, rt.load32(input))
-    let tx = rt.syscall(3, rt.load32(output + 4))
+    let rx = c.close(rt.load32(input))
+    let tx = c.close(rt.load32(output + 4))
     rt.store64(live, pid)
     rt.store64(live + 8, rt.load32(input + 4))
     rt.store64(live + 16, rt.load32(output))
     if pid == 0 {
-        let a = rt.syscall(3, rt.load64(live + 8))
-        let b = rt.syscall(3, rt.load64(live + 16))
+        let a = c.close(rt.load64(live + 8))
+        let b = c.close(rt.load64(live + 16))
     }
     rt.store64(header, pid)
     transfer(socket, header, 24, true)
@@ -148,16 +144,16 @@ fn interactive(socket: u64, env: u64, args: u64, live: u64, header: u64) noalloc
 
 @private_kernel
 fn finish(live: u64) -> u64 noalloc {
-    let tx = rt.syscall(3, rt.load64(live + 8))
+    let tx = c.close(rt.load64(live + 8))
     let fd = rt.load64(live + 16)
     let buf = rt.stack_alloc(4096, 8)
     let mut more = true
     while more {
-        let n = rt.syscall(0, fd, buf, 4096)
+        let n = io_count(fd, buf, 4096, false)
         require(n <= 4096 || n == 0 - 4)
         more = n != 0
     }
-    let rx = rt.syscall(3, fd)
+    let rx = c.close(fd)
     let status = join_child(rt.load64(live))
     rt.store64(live, 0)
     status
@@ -175,7 +171,7 @@ fn control(socket: u64, live: u64, header: u64) noalloc {
         let mut more = true
         while more {
             require(n < 4096)
-            let got = rt.syscall(0, rt.load64(live + 16), line + n, 1)
+            let got = io_count(rt.load64(live + 16), line + n, 1, false)
             if got == 0 {
                 rt.store64(header, 1)
                 more = false
@@ -257,11 +253,11 @@ fn synchronous(socket: u64, env: u64, header: u64, args: u64, count: u64) noallo
         code = join_child(start(args + 40, env, dir, input, out, err, args + 8))
     } else {
         let pipe = rt.stack_alloc(8, 8)
-        require(rt.syscall(293, pipe, 0x80000) == 0)
+        require(make_pipe(pipe))
         let a = start(args + 40, env, dir, input, rt.load32(pipe + 4), err, args + 8)
         let b = start(args + 8 * (split + 1), env, dir, rt.load32(pipe), out, err, 0)
-        let rx = rt.syscall(3, rt.load32(pipe))
-        let tx = rt.syscall(3, rt.load32(pipe + 4))
+        let rx = c.close(rt.load32(pipe))
+        let tx = c.close(rt.load32(pipe + 4))
         code = join_child(a) | join_child(b)
     }
     let len = rewind_file(out)
@@ -281,7 +277,7 @@ fn synchronous(socket: u64, env: u64, header: u64, args: u64, count: u64) noallo
 pub fn hirsel_core_test_main(argc: u64, argv: u64, env: u64) -> u64 noalloc {
     require(argc >= 2)
     let pair = rt.stack_alloc(8, 8)
-    require(rt.syscall(53, 1, 0x80001, 0, pair) == 0)
+    require(socket_pair(pair))
     let fd = rt.load32(pair)
     let other = rt.load32(pair + 4)
     let words = c.malloc((argc + 2) * 8)
@@ -289,14 +285,14 @@ pub fn hirsel_core_test_main(argc: u64, argv: u64, env: u64) -> u64 noalloc {
     rt.store64(words, rt.load64(argv + 8))
     rt.copy(words + 8, argv, (argc + 1) * 8)
     let driver = start(words, env, 0, other, other, 2, 0)
-    let closed = rt.syscall(3, other)
+    let closed = c.close(other)
     c_void.free(words)
     let live = rt.stack_alloc(24, 8)
     rt.zero(live, 24)
     let header = rt.stack_alloc(24, 8)
     let mut more = true
     while more {
-        let got = rt.syscall(0, fd, header, 24)
+        let got = io_count(fd, header, 24, false)
         if got == 0 {
             more = false
         } else if got != 0 - 4 {

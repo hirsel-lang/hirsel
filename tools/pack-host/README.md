@@ -13,6 +13,7 @@ Run from the repository root with the installed Hirsel CLI, the installed self-h
 ```bash
 set -eo pipefail
 native="$HOME/.cache/hirsel/self-host/hirsel"
+make -sf runtime/tests/Makefile HIRSEL="$native" RT_BUILD="$RT_BUILD"
 work=tools/pack-host/.build
 mkdir -p "$work"
 "$native" build tools/ci/pack_policy --offline --grant ReadOnlyDir=/usr/bin \
@@ -64,7 +65,7 @@ The [fixture driver](native/driver/proof.hirsel) builds the six loaded modules a
 
 Run the default stage first. It builds the static x86-64 host and prepares the sources shared by both ARM64 builds. Each build refreshes its lock offline and pins its archives in the target output’s `workspace` directory. The x86-64 build stages `.build/workspace` for tests. For macOS, set `LIBSYSTEM_TBD` to an ARM64 libSystem stub and `DARWIN_FRAMEWORKS` to the directory containing CoreFoundation and Security. Set `DARWIN_HEADERS` to override the Zig macOS headers. Run `"${pack[@]}" stage "$RT_BUILD" darwin-arm64` to produce `.build/darwin/pack-host`.
 
-[The target check](native/driver/targets.hirsel) compares two builds of the full runtime, PQ companion, packed kernel and ML-DSA verifier. The full runtime exports 602 symbols on each Linux target and 600 on Darwin ARM64. The ordinary serving archive uses the same source with local launch providers, the resource fix, extra packed operations and no recording entry points. Its symbol count differs from the distribution runtime. The ARM64 build needs GNU cross tools, Clang and LLVM utilities. [The static check](native/driver/checks.hirsel) requires static QEMU with openat2 support. Set QEMU_AARCH64 to the absolute path of the emulator if necessary. The Linux native services use memfd, pidfd and Linux process controls.
+[The target check](native/driver/targets.hirsel) compares two builds of the full runtime, PQ companion, packed kernel and ML-DSA verifier. The full runtime exports 613 symbols on each Linux target and 611 on Darwin ARM64. The ordinary serving archive uses the same source with local launch providers, the resource fix, extra packed operations and no recording entry points. Its symbol count differs from the distribution runtime. The ARM64 build needs GNU cross tools, Clang and LLVM utilities. [The static check](native/driver/checks.hirsel) requires static QEMU with openat2 support. Set QEMU_AARCH64 to the absolute path of the emulator if necessary. The Linux native services use memfd, pidfd and Linux process controls.
 
 [Packed export laws](host/tests/export_abi.hirsel) exercise bound and shared code, CodeSlot dispatch, aggregate values, scalar and SIMD results, overlapping views, recursive data, returned callbacks, mutation and cleanup under failure. The [leaf law](host/tests/leaf.hirsel) rejects signature and waits mismatches before replacement. All nine cases ran on Cranelift and LLVM. The callback case also ran in the evaluator. The platform and Place integration tests exercise separate loader and retirement paths.
 
