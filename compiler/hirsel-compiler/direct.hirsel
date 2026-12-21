@@ -700,7 +700,7 @@ pub fn allocate(b: ir.Body, regs: List[u8]) -> Result[Homes, SelectError] {
     Ok(take homes)
 }
 
-pkg type Convention: key = Ordinary | X86Native | ArmNative
+pkg type Convention: key = Ordinary | X86Native | ArmOrdinary | ArmNative
 
 pkg fn allocation(
     b: ir.Body,
@@ -712,7 +712,8 @@ pkg fn allocation(
     if names > MAX_NAMES {
         return Error(TooManyNames)
     }
-    let Ok((take live, take captured)) = frame.for_selection(b, names <= COLOR_LIMIT) else {
+    let is_arm = convention == ArmOrdinary || convention == ArmNative
+    let Ok((take live, take captured)) = frame.for_selection_mode(b, names <= COLOR_LIMIT, is_arm) else {
         return Error(Liveness)
     }
     let mut f = take captured
@@ -722,7 +723,7 @@ pkg fn allocation(
     }
     let limits = register_limits(b, mut f, internal)
     let starts = slot_starts(b)
-    let spans = allocation_spans(b, live, limits, internal, mut f)
+    let spans = allocation_spans(b, live, limits, internal, is_arm, mut f)
     let status = f.size
     let hints = edge_preferences(b, names, coalesce)
     let mut homes = if names > COLOR_LIMIT {
@@ -836,7 +837,7 @@ pub fn has_stub(b: ir.Body, k: u64) -> bool {
         ir.Tick(..) => true,
         ir.Call(
             call: c,
-        ) => !is_import(b.calls[int.widen(c.id)].callee) && machine.inline_float(b, k) == None,
+        ) => !is_import(b.calls[int.widen(c.id)].callee) && !machine.inline_call(b, k),
         ir.Drop(fail: Some(_), ..) => true,
         _ => false,
     }
@@ -973,6 +974,57 @@ fn operand(mut ops: List[machine.Op], h: Homes, name: u64, scratch: u8) -> u8 {
 fn define_reg(mut ops: List[machine.Op], h: Homes, name: u64, r: u8) {
     transfer(mut ops, h.locs[name], machine.Reg(r))
     ir.push(mut ops, machine.Define(loc: h.locs[name], name: name))
+}
+
+fn simd_ops(
+    b: ir.Body,
+    h: Homes,
+    row: ir.CallRow,
+    op: machine.SimdOp,
+    mut ops: List[machine.Op],
+) {
+    let ir.ByValue(a) = b.args[int.widen(row.args.start)] else {
+        return
+    }
+    let ir.ByValue(c) = b.args[int.widen(row.args.start) + 1] else {
+        return
+    }
+    let left = operand(mut ops, h, ir.value_name(a), machine.RAX)
+    let right = operand(mut ops, h, ir.value_name(c), machine.R10)
+    let name = ir.value_name(b.pool[int.widen(row.results.start)])
+    let dst = data_reg(h.locs[name])
+    ir.push(mut ops, machine.Simd(op: op, dst: dst, left: left, right: right))
+    define_reg(mut ops, h, name, dst)
+}
+
+fn swizzle_ops(b: ir.Body, h: Homes, row: ir.CallRow, mut ops: List[machine.Op]) {
+    let mut locs: List[machine.Loc] = ir.empty_list()
+    for j in 0u64 .. 4 {
+        let ir.ByValue(v) = b.args[int.widen(row.args.start) + j] else {
+            return
+        }
+        let name = ir.value_name(v)
+        let loc = h.locs[name]
+        ir.push(mut ops, machine.Expect(loc: loc, name: name))
+        ir.push(mut locs, loc)
+    }
+    let r0 = ir.value_name(b.pool[int.widen(row.results.start)])
+    let r1 = ir.value_name(b.pool[int.widen(row.results.start) + 1])
+    let out0 = h.locs[r0]
+    let out1 = h.locs[r1]
+    ir.push(
+        mut ops,
+        machine.Swizzle16(
+            out0: out0,
+            out1: out1,
+            t0: locs[0],
+            t1: locs[1],
+            i0: locs[2],
+            i1: locs[3],
+        ),
+    )
+    ir.push(mut ops, machine.Define(loc: out0, name: r0))
+    ir.push(mut ops, machine.Define(loc: out1, name: r1))
 }
 
 fn memory_operand(mut ops: List[machine.Op], h: Homes, name: u64) {
@@ -1249,6 +1301,12 @@ fn inst_ops(
             let row = b.calls[int.widen(c.id)]
             if let Some((op, wide)) = machine.inline_float(b, k) {
                 return Ok(float_ops(b, h, row, op, wide, bl.fused[k], mut ops))
+            }
+            if let Some(op) = machine.inline_simd(b, k) {
+                return Ok(simd_ops(b, h, row, op, mut ops))
+            }
+            if machine.inline_swizzle(b, k) {
+                return Ok(swizzle_ops(b, h, row, mut ops))
             }
             if let ir.Import(row: slot, context: context, indirect: indirect) = row.callee {
                 return import_ops(b, h, bl, k, row, slot, context, indirect, mut ops)

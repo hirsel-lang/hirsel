@@ -1319,7 +1319,9 @@ fn direct_hot_spilled_branches_preserve_edge_arguments_and_live_results() {
         let Ok((take p, _, take facts)) = direct.native_selection_with(b, false) else {
             fail("selection refused")
         }
-        assert(direct_check.native_plan(b, p) == Ok(()))
+        if let Error(f) = direct_check.native_plan(b, p) {
+        fail("x86 native plan failed: \(direct_error.plan_fault_text(f, b, p))")
+    }
         let Ok(take m) = x86_64.encode_native(b, facts, take p, 0) else {
             fail("encoding refused")
         }
@@ -1877,4 +1879,286 @@ fn x86_dropped_and_forwarded_word_loads_keep_every_read_value() {
             assert(map.get(mem, k) != None && copy_mem(mem, k) == copy_mem(want, k))
         }
     }
+}
+
+fn x86_native_member(src: String, closed: bool) -> member.Member {
+    let bodies = cost_bodies(src)
+    let b = view bodies[0]
+    let Ok((take p, _, take live)) = direct.native_selection(b) else {
+        fail("x86 native selection failed")
+    }
+    if let Error(f) = direct_check.native_plan(b, p) {
+        fail("x86 native plan failed: \(direct_error.plan_fault_text(f, b, p))")
+    }
+    let encoded = if closed {
+        x86_64.encode_closed(b, live, take p, 0)
+    } else {
+        x86_64.encode_native(b, live, take p, 0)
+    }
+    let Ok(take m) = encoded else {
+        fail("x86 native encoding failed")
+    }
+    m
+}
+
+fn has_opcode(m: member.Member, want: u64) -> bool {
+    let Some(cs) = member.code_section(m) else {
+        fail("missing code section")
+    }
+    let code = clone(list.slice(m.bytes, m.sections[cs].start, m.sections[cs].start + m.sections[cs].len))
+    let insns = decoded(code)
+    for insn in insns {
+        if insn.opcode == want {
+            return true
+        }
+    }
+    false
+}
+
+@test
+fn direct_simd_u8_shifts_use_word_swar_without_lane_checks() {
+    for width in [16u64, 32] {
+        for (op_str, is_shl) in [(">>", false), ("<<", true)] {
+            for k in 0u64 .. 8 {
+                let src = "fn f(v: Simd[u8, \(width)]) -> Simd[u8, \(width)] noalloc {\n    v \(op_str) \(k)\n}\n"
+                let m = x86_native_member(src, false)
+                assert(list.is_empty(m.refs))
+                assert(list.is_empty(m.exec.fails))
+                assert(!has_opcode(m, 0x0FB6))
+                if k > 0 {
+                    assert(has_opcode(m, 0xC1))
+                }
+            }
+        }
+        // Oracle parity across all 256 byte values and shifts 0..8 (8 overflows) on AArch64.
+        let src =
+            "fn f(b: Bytes, want: Bytes, k: u8) -> u64 noalloc {\n    let v: Simd[u8, \(width)] = list.lanes(b, 0)\n    let r: Simd[u8, \(width)] = v >> 4\n    let l: Simd[u8, \(width)] = v << 3\n    let d: Simd[u8, \(width)] = v >> k\n    let e: Simd[u8, \(width)] = list.lanes(want, 0)\n    simd.bitmask(simd.eq(r ^ l ^ d, e))\n}\n"
+        let link = source_link(src)
+        let entry = link.starts[1]
+        let all_lanes = (1u64 << width) - 1
+        for base_byte in [0u64, 32, 64, 96, 128, 160, 192, 224] {
+            for k in 0u64 .. 9 {
+                let mut page: Bytes = list.new()
+                for j in 0u64 .. width {
+                    list.push(mut page, int.narrow((base_byte + j) & 255))
+                }
+                for j in 0u64 .. width {
+                    let b: u64 = (base_byte + j) & 255
+                    let exp = if k < 8 {
+                        ((b >> 4) ^ ((b << 3) & 255) ^ (b >> k)) & 255
+                    } else {
+                        0
+                    }
+                    list.push(mut page, int.narrow(exp))
+                }
+                let src_ptr = native.STATE - list.len(page)
+                let want_ptr = src_ptr + width
+                let ran = execute_on(
+                    link.image,
+                    [src_ptr, width, width, want_ptr, width, width],
+                    page,
+                    entry,
+                    [HEAP, HEAP + 24, k],
+                    400,
+                    512,
+                )
+                let x = returned(take ran)
+                if k == 8 {
+                    assert(x[1] == OVER)
+                } else {
+                    assert(x[0] == all_lanes && x[1] == 0)
+                }
+            }
+        }
+        // Constant out-of-range shift (8) must still overflow.
+        let bad_const = "fn f(b: Bytes) -> u64 noalloc {\n    let v: Simd[u8, \(width)] = list.lanes(b, 0)\n    simd.bitmask(v >> 8)\n}\n"
+        let bad_link = source_link(bad_const)
+        let mut page: Bytes = list.new()
+        for _ in 0u64 .. width {
+            list.push(mut page, 0xA5)
+        }
+        let src_ptr = native.STATE - list.len(page)
+        let ran = execute_on(
+            bad_link.image,
+            [src_ptr, width, width],
+            page,
+            bad_link.starts[1],
+            [HEAP],
+            200,
+            512,
+        )
+        assert(returned(take ran)[1] == OVER)
+    }
+}
+
+@test
+fn direct_simd_eq_bitmask_and_swizzle_inline_on_x86_and_preserve_parity() {
+    for width in [16u64, 32] {
+        let eq_src =
+            "fn f(a: Simd[u8, \(width)], b: Simd[u8, \(width)]) -> u64 noalloc {\n    simd.bitmask(simd.eq(a, b))\n}\n"
+        let mx = x86_native_member(eq_src, false)
+        assert(list.is_empty(mx.refs))
+        assert(has_opcode(mx, 0x0F74))
+        assert(has_opcode(mx, 0x0FD7))
+
+        // Oracle parity on AArch64 for every single lane match and high-bit combinations.
+        let wrap =
+            "fn f(a: Bytes, b: Bytes) -> u64 noalloc {\n    let x: Simd[u8, \(width)] = list.lanes(a, 0)\n    let y: Simd[u8, \(width)] = list.lanes(b, 0)\n    simd.bitmask(simd.eq(x, y))\n}\n"
+        let link = source_link(wrap)
+        let entry = link.starts[1]
+        for lane in 0u64 .. width + 2 {
+            let mut page: Bytes = list.new()
+            let mut expected = 0u64
+            for j in 0u64 .. width {
+                let va: u8 = int.narrow((j * 17 + 0x7E) & 255)
+                let eq = lane == width || (lane < width && j == lane)
+                let vb: u8 = if eq {
+                    va
+                } else {
+                    va ^ 0x81
+                }
+                if eq {
+                    expected |= 1u64 << j
+                }
+                list.push(mut page, va)
+                let _ = vb
+            }
+            for j in 0u64 .. width {
+                let va: u8 = int.narrow((j * 17 + 0x7E) & 255)
+                let eq = lane == width || (lane < width && j == lane)
+                let vb: u8 = if eq {
+                    va
+                } else {
+                    va ^ 0x81
+                }
+                list.push(mut page, vb)
+            }
+            let a_ptr = native.STATE - list.len(page)
+            let b_ptr = a_ptr + width
+            let ran = execute_on(
+                link.image,
+                [a_ptr, width, width, b_ptr, width, width],
+                page,
+                entry,
+                [HEAP, HEAP + 24],
+                400,
+                512,
+            )
+            let x = returned(take ran)
+            assert(x[0] == expected && x[1] == 0)
+        }
+
+        // Swizzle: inline SSSE3 pshufb + cpuid probe in native mode, bytewise-only in closed mode.
+        let sw_src =
+            "fn f(t: Simd[u8, 16], i: Simd[u8, \(width)]) -> Simd[u8, \(width)] noalloc {\n    simd.swizzle(t, i)\n}\n"
+        let m_open = x86_native_member(sw_src, false)
+        assert(list.is_empty(m_open.refs))
+        assert(has_opcode(m_open, 0x0F38))
+        assert(has_opcode(m_open, 0x0FDC))
+        assert(has_opcode(m_open, 0x0FA2))
+
+        let m_closed = x86_native_member(sw_src, true)
+        assert(list.is_empty(m_closed.refs))
+        assert(!has_opcode(m_closed, 0x0F38))
+        assert(!has_opcode(m_closed, 0x0FA2))
+    }
+}
+
+@test
+fn direct_lanes_and_set_lanes_fuse_16_byte_transfers_and_match_scalar() {
+    // 32-byte load + swizzle + store forces stack-slot homes so movdqu pair fusion fires.
+    let fused_src =
+        #|fn f(src: Bytes, mut dst: Bytes, at: u64, t: Simd[u8, 16]) -> u64 noalloc {
+        #|    let v: Simd[u8, 32] = list.lanes(src, at)
+        #|    let w: Simd[u8, 32] = simd.swizzle(t, v >> 4)
+        #|    list.set_lanes(mut dst, at, w)
+        #|    simd.bitmask(w)
+        #|}
+        #|
+    let mx = x86_native_member(fused_src, false)
+    assert(has_opcode(mx, 0x0F6F))
+    assert(has_opcode(mx, 0x0F7F))
+
+    // Edge lengths 0..64, aligned/unaligned offsets, and bounds failures on AArch64.
+    let read_src =
+        #|fn f(src: Bytes, at: u64) -> u64 noalloc {
+        #|    let v: Simd[u8, 16] = list.lanes(src, at)
+        #|    simd.bitmask(v)
+        #|}
+        #|
+    let link = source_link(read_src)
+    let entry = link.starts[1]
+    for n in [0u64, 1, 7, 8, 15, 16, 17, 23, 24, 31, 32, 33, 47, 48, 63, 64] {
+        let mut page: Bytes = list.new()
+        for j in 0u64 .. n {
+            list.push(mut page, int.narrow((j * 29 + 0x70) & 255))
+        }
+        let src_ptr = native.STATE - list.len(page)
+        if n >= 16 {
+            for at in [0u64, 1, 3, 7, 8, n - 16] {
+                if at + 16 > n {
+                    continue
+                }
+                let mut expected = 0u64
+                for j in 0u64 .. 16 {
+                    if (page[at + j] & 0x80) != 0 {
+                        expected |= 1u64 << j
+                    }
+                }
+                let ran = execute_on(
+                    link.image,
+                    [src_ptr, n, n],
+                    page,
+                    entry,
+                    [HEAP, at],
+                    400,
+                    512,
+                )
+                let x = returned(take ran)
+                assert(x[0] == expected && x[1] == 0)
+            }
+        }
+        // Out-of-bounds offsets must trap at list_at.
+        let bad_at = if n >= 16 {
+            n - 15
+        } else {
+            0u64
+        }
+        for at in [bad_at, n, int.U64_MAX] {
+            let bad = execute_on(
+                link.image,
+                [src_ptr, n, n],
+                page,
+                entry,
+                [HEAP, at],
+                400,
+                512,
+            )
+            assert(bad == Trapped(pc: link.starts[2]))
+        }
+    }
+
+    // Round-trip list.lanes and list.set_lanes across aligned and unaligned offsets in rn_vm.
+    let rt_src =
+        #|fn main() -> u64 {
+        #|    let mut src: Bytes = list.with_capacity(64)
+        #|    for i in 0u64 .. 64 {
+        #|        list.push(mut src, int.narrow((i * 37 + 11) & 255))
+        #|    }
+        #|    for n in [16u64, 17, 23, 31, 32, 33, 47, 64] {
+        #|        let mut dst: Bytes = list.new()
+        #|        list.fill(mut dst, n, 0xCC)
+        #|        for at in [0u64, 1, 3, 7, 8, n - 16] {
+        #|            if at + 16 > n { continue }
+        #|            let v: Simd[u8, 16] = list.lanes(src, at)
+        #|            list.set_lanes(mut dst, at, v)
+        #|            for j in 0u64 .. 16 {
+        #|                if dst[at + j] != src[at + j] { return 1 }
+        #|            }
+        #|        }
+        #|    }
+        #|    42
+        #|}
+        #|
+    assert(rn_gave(rt_src, 42, ""))
 }

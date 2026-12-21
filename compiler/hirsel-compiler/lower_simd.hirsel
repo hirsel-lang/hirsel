@@ -85,6 +85,16 @@ fn invert_vector(mut l: Lower, xs: List[ir.ValueId]) -> List[ir.ValueId] {
     out
 }
 
+fn lane_repeat(lane_bits: u64) -> u64 {
+    if lane_bits == 8 {
+        0x0101010101010101u64
+    } else if lane_bits == 16 {
+        0x0001000100010001u64
+    } else {
+        0x0000000100000001u64
+    }
+}
+
 fn vector_binary(
     mut l: Lower,
     shape: types.VectorLayout,
@@ -94,6 +104,63 @@ fn vector_binary(
 ) -> List[ir.ValueId] {
     let mut out: List[ir.ValueId] = ir.empty_list()
     if op == source.syntax.SHL || op == source.syntax.SHR {
+        let is_shl = op == source.syntax.SHL
+        let lane_bits = types.width(shape.lane)
+        let shift_op = if is_shl {
+            ir.Shl
+        } else {
+            ir.Shr
+        }
+        if shape.alignment < 8 && (is_shl || !types.is_signed(shape.lane)) {
+            let repeat = lane_repeat(lane_bits)
+            let lane_mask = (1u64 << lane_bits) - 1
+            if let Some(k) = const_bits(l, ys[0]) && k < lane_bits {
+                if k == 0 {
+                    return ir.dup(xs)
+                }
+                l.unwind = true
+                let keep = if is_shl {
+                    lane_mask - ((1u64 << k) - 1)
+                } else {
+                    (1u64 << (lane_bits - k)) - 1
+                }
+                let word_mask = constant(mut l, keep * repeat)
+                for x in xs {
+                    let s = constant(mut l, k)
+                    let shifted = binary_op(mut l, shift_op, types.U64, x, s)
+                    ir.push(mut out, wrap(mut l, ir.BitAnd, shifted, word_mask))
+                }
+                return out
+            }
+            l.unwind = true
+            let full = constant(mut l, lane_mask)
+            let checked = arithmetic(mut l, op, shape.lane, full, ys[0])
+            let keep = if types.is_signed(shape.lane) {
+                wrap(mut l, ir.BitAnd, checked, full)
+            } else {
+                checked
+            }
+            let rep = constant(mut l, repeat)
+            let word_mask = wrap(mut l, ir.Mul, keep, rep)
+            for x in xs {
+                let shifted = binary_op(mut l, shift_op, types.U64, x, ys[0])
+                ir.push(mut out, wrap(mut l, ir.BitAnd, shifted, word_mask))
+            }
+            return out
+        }
+        if shape.alignment == 8 {
+            if let Some(k) = const_bits(l, ys[0]) && k < 64 {
+                if k == 0 {
+                    return ir.dup(xs)
+                }
+                l.unwind = true
+                for x in xs {
+                    let s = constant(mut l, k)
+                    ir.push(mut out, arithmetic(mut l, op, shape.lane, x, s))
+                }
+                return out
+            }
+        }
         l.unwind = true
         let items = unpack_lanes(mut l, shape, xs)
         for x in items {
@@ -317,6 +384,16 @@ fn byte_comparison(mut l: Lower, equal: bool, x: ir.ValueId, y: ir.ValueId) -> i
 }
 
 fn byte_bitmask(mut l: Lower, packet: List[ir.ValueId]) -> ir.ValueId {
+    if list.len(packet) == 2 {
+        return one(runtime2(mut l, "pmovmskb16", packet[0], packet[1], 1, false))
+    }
+    if list.len(packet) == 4 {
+        let lo = one(runtime2(mut l, "pmovmskb16", packet[0], packet[1], 1, false))
+        let hi = one(runtime2(mut l, "pmovmskb16", packet[2], packet[3], 1, false))
+        let up = constant(mut l, 16)
+        let part = binary_op(mut l, ir.Shl, types.U64, hi, up)
+        return wrap(mut l, ir.BitOr, lo, part)
+    }
     let high = constant(mut l, 0x8080808080808080u64)
     // The eight multiplier bits place bit 7 of byte i at bit 56+i.
     let gather = constant(mut l, 0x0002040810204081u64)
@@ -443,7 +520,11 @@ fn packet_call(
         }
         let mut words: List[ir.ValueId] = ir.empty_list()
         for i in 0u64 .. list.len(xs) {
-            let word = byte_comparison(mut l, op == "eq", xs[i], operands[1][i])
+            let word = if op == "eq" {
+                one(runtime2(mut l, "pcmpeqb8", xs[i], operands[1][i], 1, false))
+            } else {
+                byte_comparison(mut l, false, xs[i], operands[1][i])
+            }
             ir.push(mut words, word)
         }
         return Ok(Some(take words))

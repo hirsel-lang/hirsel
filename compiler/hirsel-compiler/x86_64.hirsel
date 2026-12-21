@@ -28,6 +28,7 @@ type Fixup {
 
 type Asm {
     frame: u64,
+    closed: bool,
     bytes: List[u8],
     insns: List[u64],
     fixups: List[Fixup],
@@ -133,6 +134,46 @@ fn frame_op(mut a: Asm, at: At, opcode: u8, reg: u8, off: u64) -> Result[(), Enc
 
 fn field_op(mut a: Asm, opcode: u8, reg: u8, base: u8, off: u32) -> Result[(), EncodeFault] {
     mem_op(mut a, (false, true, [opcode]), reg, base, off)
+}
+
+fn xmm_field_op(mut a: Asm, opcode: u8, base: u8, off: u32) -> Result[(), EncodeFault] {
+    let mode: u8 = if off == 0 && base & 7 != 5 {
+        0
+    } else if off <= 127 {
+        1
+    } else {
+        2
+    }
+    start(mut a)
+    byte(mut a, 0xF3)?
+    if base >= 8 {
+        byte(mut a, rex(false, 0, base))?
+    }
+    byte(mut a, 0x0F)?
+    byte(mut a, opcode)?
+    byte(mut a, modrm(mode, 0, base))?
+    if base & 7 == 4 {
+        byte(mut a, 0x24)?
+    }
+    if mode == 1 {
+        byte(mut a, ir.narrow(off))?
+    } else if mode == 2 {
+        le32(mut a, off)?
+    }
+    Ok(())
+}
+
+fn xmm_frame_op(mut a: Asm, at: At, opcode: u8, off: u64) -> Result[(), EncodeFault] {
+    start(mut a)
+    byte(mut a, 0xF3)?
+    byte(mut a, 0x0F)?
+    byte(mut a, opcode)?
+    if off <= 120 {
+        byte(mut a, modrm(1, 0, machine.RBP))?
+        return byte(mut a, ir.narrow(248 - off))
+    }
+    byte(mut a, modrm(2, 0, machine.RBP))?
+    disp(mut a, at, off)
 }
 
 // The operand-size prefix, REX.W and opcode bytes of a narrow load or store.
@@ -298,6 +339,7 @@ fn flags_dead(ops: List[machine.Op], after: u64) -> bool {
                 | machine.Shift(..)
                 | machine.Float(..)
                 | machine.FloatFlags(..)
+                | machine.Swizzle16(..)
                 | machine.Charge
                 | machine.StepOut(..)
                 | machine.Call(..)
@@ -345,6 +387,7 @@ fn r10_after(held: Option[u64], o: machine.Op, frame: Option[u64], status: u64) 
                     | machine.Arith(dst: d, ..)
                     | machine.Shift(dst: d, ..)
                     | machine.Float(dst: d, ..)
+                    | machine.Simd(dst: d, ..)
                     | machine.Select(dst: d, ..)
                     | machine.Load(dst: d)
                     | machine.LoadNarrow(dst: d, ..) => d != r10,
@@ -432,6 +475,8 @@ fn op_max_bytes(o: machine.Op) -> u64 {
         machine.Wide(..) | machine.Jump(..) => 5,
         machine.Float(..) => 40,
         machine.FloatFlags(..) => 20,
+        machine.Simd(..) => 24,
+        machine.Swizzle16(..) => 256,
         machine.Shift(..) | machine.Cmp(..) | machine.Test(..) => 3,
         machine.Branch(..) => 6,
         machine.TaskEntry(..) => 256,
@@ -743,6 +788,7 @@ fn float_insns(
 pkg fn float_code(op: machine.FloatOp, wide: bool, d: u8, l: u8, r: u8) -> (Bytes, List[u64]) {
     let mut a = Asm(
         frame: 0,
+        closed: false,
         bytes: ir.empty_list(),
         insns: ir.empty_list(),
         fixups: ir.empty_list(),
@@ -771,6 +817,7 @@ fn float_flags(mut a: Asm, wide: bool, l: u8, r: u8) -> Result[(), EncodeFault] 
 pkg fn flags_code(wide: bool, l: u8, r: u8) -> Bytes {
     let mut a = Asm(
         frame: 0,
+        closed: false,
         bytes: ir.empty_list(),
         insns: ir.empty_list(),
         fixups: ir.empty_list(),
@@ -784,6 +831,135 @@ pkg fn flags_code(wide: bool, l: u8, r: u8) -> Bytes {
     )
     let _ = float_flags(mut a, wide, l, r)
     clone(a.bytes)
+}
+
+fn simd_insns(mut a: Asm, op: machine.SimdOp, d: u8, l: u8, r: u8) -> Result[(), EncodeFault] {
+    xmm_move(mut a, 0x6E, true, 0, l)?
+    xmm_move(mut a, 0x6E, true, 1, r)?
+    match op {
+        machine.PcmpeqB8 => {
+            insn(mut a, b"\x66\x0f\x74\xc1")?
+            xmm_move(mut a, 0x7E, true, 0, d)
+        }
+        machine.PmovmskB16 => {
+            insn(mut a, b"\x66\x0f\x6c\xc1")?
+            start(mut a)
+            byte(mut a, 0x66)?
+            if d >= 8 {
+                byte(mut a, rex(false, d, 0))?
+            }
+            byte(mut a, 0x0F)?
+            byte(mut a, 0xD7)?
+            byte(mut a, modrm(3, d, 0))
+        }
+    }
+}
+
+fn load_xmm_loc(mut a: Asm, at: At, xmm: u8, loc: machine.Loc) -> Result[(), EncodeFault] {
+    match loc {
+        machine.Reg(r) => xmm_move(mut a, 0x6E, true, xmm, r),
+        machine.Slot(off) => {
+            frame_op(mut a, at, 0x8B, machine.RAX, off)?
+            xmm_move(mut a, 0x6E, true, xmm, machine.RAX)
+        }
+    }
+}
+
+fn store_xmm_loc(mut a: Asm, at: At, xmm: u8, loc: machine.Loc) -> Result[(), EncodeFault] {
+    match loc {
+        machine.Reg(r) => xmm_move(mut a, 0x7E, true, xmm, r),
+        machine.Slot(off) => {
+            xmm_move(mut a, 0x7E, true, xmm, machine.RAX)?
+            frame_op(mut a, at, 0x89, machine.RAX, off)
+        }
+    }
+}
+
+fn swizzle16_insns(
+    mut a: Asm,
+    at: At,
+    out0: machine.Loc,
+    out1: machine.Loc,
+    t0: machine.Loc,
+    t1: machine.Loc,
+    i0: machine.Loc,
+    i1: machine.Loc,
+) -> Result[(), EncodeFault] {
+    load_xmm_loc(mut a, at, 0, t0)?
+    load_xmm_loc(mut a, at, 2, t1)?
+    insn(mut a, b"\x66\x0f\x6c\xc2")?
+    load_xmm_loc(mut a, at, 1, i0)?
+    load_xmm_loc(mut a, at, 2, i1)?
+    insn(mut a, b"\x66\x0f\x6c\xca")?
+    let mut to_done = 0u64
+    if !a.closed {
+        // Probe SSSE3 once into STATE + 3072 as 1 | (ssse3 << 1); 3 takes pshufb directly.
+        insn(mut a, b"\x41\xba\x00\xfc\x3f\x00")?
+        insn(mut a, b"\x41\x8b\x02")?
+        insn(mut a, b"\x83\xf8\x03")?
+        let to_slow = skip(mut a, 0x75)?
+        let fast = list.len(a.bytes)
+        mov_imm(mut a, true, machine.R10, 0x7070707070707070u64)?
+        xmm_move(mut a, 0x6E, true, 2, machine.R10)?
+        insn(mut a, b"\x66\x0f\x6c\xd2")?
+        insn(mut a, b"\x66\x0f\xdc\xca")?
+        insn(mut a, b"\x66\x0f\x38\x00\xc1")?
+        start(mut a)
+        byte(mut a, 0xE9)?
+        to_done = list.len(a.bytes)
+        le32(mut a, 0)?
+        land(mut a, to_slow)
+        insn(mut a, b"\x85\xc0")?
+        let to_fallback = skip(mut a, 0x75)?
+        insn(mut a, b"\x53")?
+        insn(mut a, b"\x49\x89\xca")?
+        insn(mut a, b"\x49\x89\xd3")?
+        insn(mut a, b"\xb8\x01\x00\x00\x00")?
+        insn(mut a, b"\x0f\xa2")?
+        insn(mut a, b"\xc1\xe9\x09")?
+        insn(mut a, b"\x83\xe1\x01")?
+        insn(mut a, b"\x8d\x44\x09\x01")?
+        insn(mut a, b"\x4c\x89\xda")?
+        insn(mut a, b"\x4c\x89\xd1")?
+        insn(mut a, b"\x5b")?
+        insn(mut a, b"\x41\xba\x00\xfc\x3f\x00")?
+        insn(mut a, b"\x41\x89\x02")?
+        insn(mut a, b"\x83\xf8\x03")?
+        start(mut a)
+        byte(mut a, 0x74)?
+        let back_fast: i64 = ir.narrow(fast) - ir.narrow(list.len(a.bytes) + 1)
+        let bf: i8 = ir.narrow(back_fast)
+        byte(mut a, int.truncate(bf))?
+        land(mut a, to_fallback)
+    }
+    insn(mut a, b"\x48\x83\xec\x30")?
+    insn(mut a, b"\xf3\x0f\x7f\x04\x24")?
+    insn(mut a, b"\xf3\x0f\x7f\x4c\x24\x10")?
+    insn(mut a, b"\x45\x31\xd2")?
+    let loop_at = list.len(a.bytes)
+    insn(mut a, b"\x42\x0f\xb6\x44\x14\x10")?
+    insn(mut a, b"\x45\x31\xdb")?
+    insn(mut a, b"\x83\xf8\x10")?
+    let to_store = skip(mut a, 0x73)?
+    insn(mut a, b"\x44\x0f\xb6\x1c\x04")?
+    land(mut a, to_store)
+    insn(mut a, b"\x46\x88\x5c\x14\x20")?
+    insn(mut a, b"\x41\x83\xc2\x01")?
+    insn(mut a, b"\x41\x83\xfa\x10")?
+    start(mut a)
+    byte(mut a, 0x72)?
+    let back_loop: i64 = ir.narrow(loop_at) - ir.narrow(list.len(a.bytes) + 1)
+    let bl: i8 = ir.narrow(back_loop)
+    byte(mut a, int.truncate(bl))?
+    insn(mut a, b"\xf3\x0f\x6f\x44\x24\x20")?
+    insn(mut a, b"\x48\x83\xc4\x30")?
+    if !a.closed {
+        let delta: u32 = ir.narrow(list.len(a.bytes) - to_done - 4)
+        ir.set_word_le(mut a.bytes, to_done, delta)
+    }
+    store_xmm_loc(mut a, at, 0, out0)?
+    insn(mut a, b"\x66\x0f\x6d\xc0")?
+    store_xmm_loc(mut a, at, 0, out1)
 }
 
 fn sub_rsp(mut a: Asm, amount: u32) -> Result[(), EncodeFault] {
@@ -1020,6 +1196,15 @@ fn op(mut a: Asm, p: machine.Plan, at: At, o: machine.Op) -> Result[(), EncodeFa
             right: r,
         ) => float_insns(mut a, fo, w, d, l, r)?,
         machine.FloatFlags(wide: w, left: l, right: r, ..) => float_flags(mut a, w, l, r)?,
+        machine.Simd(op: so, dst: d, left: l, right: r) => simd_insns(mut a, so, d, l, r)?,
+        machine.Swizzle16(
+            out0: out0,
+            out1: out1,
+            t0: t0,
+            t1: t1,
+            i0: i0,
+            i1: i1,
+        ) => swizzle16_insns(mut a, at, out0, out1, t0, t1, i0, i1)?,
         machine.Field(..) => return Error(Shape(block: at.block, op: at.op)),
         machine.Cmp(left: l, right: r) => reg_op(mut a, 0x39, r, l)?,
         machine.CmpKey(key: key) => {
@@ -1440,12 +1625,24 @@ fn encode_entry(
     callback: bool,
     native: bool,
 ) -> Result[member.Member, EncodeFault] {
+    encode_entry_mode(p, id, revision, callback, native, false)
+}
+
+fn encode_entry_mode(
+    p: machine.Plan,
+    id: u32,
+    revision: u64,
+    callback: bool,
+    native: bool,
+    closed: bool,
+) -> Result[member.Member, EncodeFault] {
     let mut a = Asm(
         frame: if native {
             p.frame
         } else {
             0
         },
+        closed: closed,
         bytes: ir.empty_list(),
         insns: ir.empty_list(),
         fixups: ir.empty_list(),
@@ -1563,6 +1760,7 @@ fn encode_entry(
                     if let Some(end) = emit_immediate(mut a, blk.ops, j)? {
                         held = None
                         copied = None
+                        stored = None
                         resume = end
                         zero = None
                         continue
@@ -1619,6 +1817,22 @@ fn encode_entry(
                     }
                     Error(k) => {
                         retry = k
+                    }
+                }
+            }
+            if frame == None && field == None && j < pops {
+                if let Some(pair) = movdqu_pair(blk.ops, j, pops) {
+                    if list.is_empty(ins) {
+                        ins = live_ins(p)
+                    }
+                    if live_at(p, ins, i, pair.end) & reg_bit(pair.scratch) == 0 {
+                        emit_movdqu_pair(mut a, At(block: i, op: j), pair)?
+                        held = None
+                        copied = None
+                        stored = None
+                        resume = pair.end
+                        zero = None
+                        continue
                     }
                 }
             }
@@ -1869,6 +2083,7 @@ fn encode_entry(
     let sym = member.Function(id)
     let Asm(
         frame: _,
+        closed: _,
         bytes: take code,
         insns: take insns,
         fixups: _,

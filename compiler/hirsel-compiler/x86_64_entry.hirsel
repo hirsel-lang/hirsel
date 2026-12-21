@@ -54,6 +54,25 @@ pkg fn encode_native(
     take plan: machine.Plan,
     id: u32,
 ) -> Result[member.Member, EncodeFault] {
+    encode_native_mode(b, live, take plan, id, false)
+}
+
+pkg fn encode_closed(
+    b: ir.Body,
+    live: liveness.Live,
+    take plan: machine.Plan,
+    id: u32,
+) -> Result[member.Member, EncodeFault] {
+    encode_native_mode(b, live, take plan, id, true)
+}
+
+fn encode_native_mode(
+    b: ir.Body,
+    live: liveness.Live,
+    take plan: machine.Plan,
+    id: u32,
+    closed: bool,
+) -> Result[member.Member, EncodeFault] {
     let guard = early_return(b, live, plan)
     let mut p = take plan
     let positive = direct.positive_divisors(b)
@@ -77,12 +96,12 @@ pkg fn encode_native(
     }
     compact_edges(mut p)
     let Some(g) = guard else {
-        return encode_entry(p, id, 0, false, true)
+        return encode_entry_mode(p, id, 0, false, true, closed)
     }
     compact_offsets(b, g, mut p)
     p.blocks[1].ops = []
     p.blocks[2].ops = []
-    let mut m = encode_entry(p, id, 0, false, true)?
+    let mut m = encode_entry_mode(p, id, 0, false, true, closed)?
     let mut code: Bytes = [rex(true, 0, g.arg), 0x81, modrm(3, 7, g.arg)]
     ir.put_word_le(mut code, g.limit)
     ir.extend(
@@ -254,8 +273,8 @@ fn branch_on_flags(mut ops: List[machine.Op], name: u64) {
 
 // A checked native plan identifies the value in the count register by
 // its SSA name. Look back within this block for that literal, allowing
-// other operands to be prepared in between. Stop at register reuse.
-fn shift_literal(ops: List[machine.Op], j: u64, src: u8) -> Option[u64] {
+// other operands to be prepared in between.
+fn shift_literal(ops: List[machine.Op], j: u64, src: machine.Loc) -> Option[u64] {
     if j + 1 >= list.len(ops) {
         return None
     }
@@ -266,24 +285,49 @@ fn shift_literal(ops: List[machine.Op], j: u64, src: u8) -> Option[u64] {
         return None
     }
     let mut at = j - 3
-    while at > 2 && j - at < 32 {
+    while at > 2 && j - at < 128 {
         at -= 1
-        let machine.Define(loc: machine.Reg(home), name: name) = ops[at] else {
+        let machine.Define(loc: home, name: name) = ops[at] else {
+            continue
+        }
+        if name != wanted {
             continue
         }
         if home != src {
-            continue
-        }
-        let machine.Imm(dst: d, bits: n) = ops[at - 1] else {
             return None
         }
-        let machine.Origin(..) = ops[at - 2] else {
-            return None
+        match src {
+            machine.Reg(reg) => {
+                let machine.Imm(dst: d, bits: n) = ops[at - 1] else {
+                    return None
+                }
+                let machine.Origin(..) = ops[at - 2] else {
+                    return None
+                }
+                if d == reg {
+                    return Some(n)
+                }
+                return None
+            }
+            machine.Slot(off) => {
+                if at < 3 {
+                    return None
+                }
+                let machine.Move(dst: machine.Slot(s), src: machine.Reg(d)) = ops[at - 1] else {
+                    return None
+                }
+                let machine.Imm(dst: d2, bits: n) = ops[at - 2] else {
+                    return None
+                }
+                let machine.Origin(..) = ops[at - 3] else {
+                    return None
+                }
+                if s == off && d == d2 {
+                    return Some(n)
+                }
+                return None
+            }
         }
-        if d == src && name == wanted {
-            return Some(n)
-        }
-        return None
     }
     None
 }
@@ -292,10 +336,10 @@ fn shift_literal(ops: List[machine.Op], j: u64, src: u8) -> Option[u64] {
 // and the load into rax. The original count home may still be live. Only
 // r10 and r11 are scratch across this fixed-register instruction.
 fn immediate_shift(ops: List[machine.Op], j: u64) -> Option[(u64, u8, u8, u8)] {
-    let machine.Move(dst: machine.Reg(d), src: machine.Reg(r)) = ops[j] else {
+    let machine.Move(dst: machine.Reg(d), src: src) = ops[j] else {
         return None
     }
-    if d != machine.R10 || j < 6 || r == machine.RAX {
+    if d != machine.R10 || j < 6 || src == machine.Reg(machine.RAX) {
         return None
     }
     let machine.Origin(..) = ops[j - 3] else {
@@ -314,7 +358,7 @@ fn immediate_shift(ops: List[machine.Op], j: u64) -> Option[(u64, u8, u8, u8)] {
     let machine.Imm(dst: limit, bits: w) = ops[next_op(ops, mut at)?] else {
         return None
     }
-    let n = shift_literal(ops, j, r)?
+    let n = shift_literal(ops, j, src)?
     if limit != machine.R11 || n >= w || w > 64 {
         return None
     }
@@ -1102,6 +1146,11 @@ fn reg_effect(p: machine.Plan, ops: List[machine.Op], j: u64) -> (u64, u64) {
         machine.Shift(dst: d, ..) => (reg_bit(d) | reg_bit(machine.RCX), reg_bit(d)),
         machine.Float(dst: d, left: l, right: r, ..) => (reg_bit(l) | reg_bit(r), reg_bit(d)),
         machine.FloatFlags(left: l, right: r, ..) => (reg_bit(l) | reg_bit(r), 0),
+        machine.Simd(dst: d, left: l, right: r, ..) => (reg_bit(l) | reg_bit(r), reg_bit(d)),
+        machine.Swizzle16(out0: o0, out1: o1, t0: t0, t1: t1, i0: i0, i1: i1) => (
+            loc_bit(t0) | loc_bit(t1) | loc_bit(i0) | loc_bit(i1),
+            rax | r10 | r11 | loc_bit(o0) | loc_bit(o1),
+        ),
         machine.Cmp(left: l, right: r) => (reg_bit(l) | reg_bit(r), 0),
         machine.CmpKey(..) => (rax, 0),
         machine.Test(r) => (reg_bit(r), 0),
@@ -1822,4 +1871,189 @@ fn forwards(stored: Option[(u64, u8, u64)], ops: List[machine.Op], j: u64, off: 
         }
     }
     true
+}
+
+type MovdquPair {
+    end: u64,
+    is_store: bool,
+    base_slot: Option[u64],
+    base_reg: u8,
+    offset: u32,
+    low_slot: u64,
+    swap_halves: bool,
+    scratch: u8,
+}
+
+fn movdqu_half_load(ops: List[machine.Op], k: u64, pops: u64) -> Option[(Option[u64], u8, u32, u64, u8, u64)] {
+    if k >= pops {
+        return None
+    }
+    let mut base_slot: Option[u64] = None
+    let mut at = k
+    if let machine.Move(dst: machine.Reg(d), src: machine.Slot(bs)) = ops[at] {
+        if d != machine.R10 {
+            return None
+        }
+        base_slot = Some(bs)
+        at = past(ops, at + 1)
+    }
+    if at >= pops {
+        return None
+    }
+    let machine.Field(base: base, offset: off) = ops[at] else {
+        return None
+    }
+    if base_slot != None && base != machine.R10 {
+        return None
+    }
+    if base_slot == None && base == machine.R10 {
+        return None
+    }
+    let k1 = past(ops, at + 1)
+    if k1 >= pops {
+        return None
+    }
+    let machine.Load(dst: d) = ops[k1] else {
+        return None
+    }
+    let k2 = past(ops, k1 + 1)
+    if k2 >= pops {
+        return None
+    }
+    let machine.Move(dst: machine.Slot(slot), src: machine.Reg(s)) = ops[k2] else {
+        return None
+    }
+    if s != d {
+        return None
+    }
+    Some((base_slot, base, off, slot, d, k2 + 1))
+}
+
+fn movdqu_half_store(ops: List[machine.Op], k: u64, pops: u64) -> Option[(Option[u64], u8, u32, u64, u8, u64)] {
+    if k >= pops {
+        return None
+    }
+    let mut base_slot: Option[u64] = None
+    let mut at = k
+    if let machine.Move(dst: machine.Reg(d), src: machine.Slot(bs)) = ops[at] {
+        if d != machine.R10 {
+            return None
+        }
+        base_slot = Some(bs)
+        at = past(ops, at + 1)
+    }
+    if at >= pops {
+        return None
+    }
+    let machine.Field(base: base, offset: off) = ops[at] else {
+        return None
+    }
+    if base_slot != None && base != machine.R10 {
+        return None
+    }
+    if base_slot == None && base == machine.R10 {
+        return None
+    }
+    let k1 = past(ops, at + 1)
+    if k1 >= pops {
+        return None
+    }
+    let machine.Move(dst: machine.Reg(d), src: machine.Slot(slot)) = ops[k1] else {
+        return None
+    }
+    let k2 = past(ops, k1 + 1)
+    if k2 >= pops {
+        return None
+    }
+    let machine.Store(src: s) = ops[k2] else {
+        return None
+    }
+    if s != d {
+        return None
+    }
+    Some((base_slot, base, off, slot, d, k2 + 1))
+}
+
+fn movdqu_pair(ops: List[machine.Op], j: u64, pops: u64) -> Option[MovdquPair] {
+    if let Some((bs0, b0, off0, s0, d0, next)) = movdqu_half_load(ops, j, pops) {
+        let k = past(ops, next)
+        let (bs1, b1, off1, s1, d1, end) = movdqu_half_load(ops, k, pops)?
+        if bs0 == bs1
+            && b0 == b1
+            && d0 == d1
+            && b0 != d0
+            && bs0 != Some(s0)
+            && off0 <= 2147483639
+            && off1 == off0 + 8
+            && (s0 == s1 + 8 || s1 == s0 + 8) {
+            let low = if s0 > s1 {
+                s0
+            } else {
+                s1
+            }
+            if slot_disp(low) == None {
+                return None
+            }
+            return Some(MovdquPair(
+                end: end,
+                is_store: false,
+                base_slot: bs0,
+                base_reg: b0,
+                offset: off0,
+                low_slot: low,
+                swap_halves: s1 > s0,
+                scratch: d0,
+            ))
+        }
+    }
+    if let Some((bs0, b0, off0, s0, d0, next)) = movdqu_half_store(ops, j, pops) {
+        let k = past(ops, next)
+        let (bs1, b1, off1, s1, d1, end) = movdqu_half_store(ops, k, pops)?
+        if bs0 == bs1
+            && b0 == b1
+            && d0 == d1
+            && b0 != d0
+            && off0 <= 2147483639
+            && off1 == off0 + 8
+            && (s0 == s1 + 8 || s1 == s0 + 8) {
+            let low = if s0 > s1 {
+                s0
+            } else {
+                s1
+            }
+            if slot_disp(low) == None {
+                return None
+            }
+            return Some(MovdquPair(
+                end: end,
+                is_store: true,
+                base_slot: bs0,
+                base_reg: b0,
+                offset: off0,
+                low_slot: low,
+                swap_halves: s1 > s0,
+                scratch: d0,
+            ))
+        }
+    }
+    None
+}
+
+fn emit_movdqu_pair(mut a: Asm, at: At, pair: MovdquPair) -> Result[(), EncodeFault] {
+    if let Some(bs) = pair.base_slot {
+        frame_op(mut a, at, 0x8B, machine.R10, bs)?
+    }
+    if pair.is_store {
+        xmm_frame_op(mut a, at, 0x6F, pair.low_slot)?
+        if pair.swap_halves {
+            insn(mut a, b"\x66\x0f\x70\xc0\x4e")?
+        }
+        xmm_field_op(mut a, 0x7F, pair.base_reg, pair.offset)
+    } else {
+        xmm_field_op(mut a, 0x6F, pair.base_reg, pair.offset)?
+        if pair.swap_halves {
+            insn(mut a, b"\x66\x0f\x70\xc0\x4e")?
+        }
+        xmm_frame_op(mut a, at, 0x7F, pair.low_slot)
+    }
 }
