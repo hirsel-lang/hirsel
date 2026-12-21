@@ -1,0 +1,365 @@
+// Regression rows for SHA-256 throughput, Direct Exec starts and hooks, clock reads, nested
+// byte limits and channel waiters. hirsel-benchmarks bench/regress produces them: a release
+// probe in the empty and Tasks shells, a rustc twin, a spawn driver and syscall traces whose
+// windows the probe marks on stderr. `hirsel-perf inspect regress DIR` checks one receipt.
+
+pub const ROUTE: String = "suites/regress"
+
+pub fn sizes() -> List[u64] {
+    [64u64, 4096u64, 65536u64, 4194304u64]
+}
+
+/// FIPS 180-4 SHA-256 of `sizes()` bytes of the probe input, byte i = (131 i + 7) mod 256,
+/// from an independent implementation.
+pub fn digests() -> List[(u64, String)] {
+    [
+        (64u64, "b337ba9b0c69c391364e985fdcb23a889887e59800832c92fbfa22b8a3c40304"),
+        (4096u64, "edc9983a5f8a590052203d12c58e8d367f7c694a8746b7b9ef87bcc8f5af9e9f"),
+        (65536u64, "729512428e9663885f746f2b8b2aaafd55f8324b84600b79ff1cf4ea73b385ba"),
+        (4194304u64, "8cabacff88558f4e865aa9a7f77dfa3fb7de24a2142d4b017a959b39b228498a"),
+    ]
+}
+
+/// The SHA-256 arms: the Hirsel probe, then the rustc twin's SHA-NI and scalar compressors.
+pub fn arms() -> List[String] {
+    ["hirsel", "shani", "scalar"]
+}
+
+/// The Exec profiles the spawn driver starts, and the hook profiles.
+pub fn spawns() -> List[String] {
+    ["static", "probe", "git", "cold"]
+}
+
+pub fn waiters() -> List[u64] {
+    [1u64, 16u64, 256u64]
+}
+
+/// Each traced window: its probe line, its trace file and the calls that must not occur.
+pub fn windows() -> List[(String, String, List[String])] {
+    [
+        ("clock/empty", "clock-empty.trace", ["clock_gettime"]),
+        ("clock/tasks", "clock-tasks.trace", ["clock_gettime"]),
+        ("limit/nested-48", "limit.trace", ["mmap", "munmap", "mprotect"]),
+    ]
+}
+
+fn family(shard: String) -> runners.decl.Family {
+    runners.decl.Family(
+        route: ROUTE,
+        shard: clone(shard),
+        cadence: Nightly,
+        owner: "regress",
+        host_class: "i9",
+        requires: ["reserved-cores"],
+        budget: model.catalog.Budget(wall_s: 900, rss_bytes: 2147483648, cpus: 2),
+    )
+}
+
+fn receipt(take r: model.catalog.Row) -> model.catalog.Row {
+    let mut o = take r
+    o.disposition = ReceiptOnly
+    o
+}
+
+pub fn rows() -> List[model.catalog.Row] {
+    let mut out: List[model.catalog.Row] = []
+    let sha = family("sha256")
+    for n in sizes() {
+        for api in ["std-hash", "std-blocks"] {
+            list.push(
+                mut out,
+                receipt(runners.decl.row(
+                    sha, "regress/sha256/\(api)/\(n)",
+                    [
+                        runners.decl.wall_ns("ns_per_op"),
+                        runners.decl.ratio("ratio_vs_shani"),
+                        runners.decl.ratio("ratio_vs_scalar"),
+                    ],
+                )),
+            )
+        }
+        list.push(
+            mut out,
+            runners.decl.disabled(
+                runners.decl.row(
+                    sha, "regress/sha256/core-blocks/\(n)",
+                    [runners.decl.wall_ns("ns_per_op")],
+                ),
+                "the compression probe links a private runtime object; regress/spawn carries its cost",
+            ),
+        )
+    }
+    let exec = family("spawn")
+    for role in spawns() {
+        list.push(
+            mut out,
+            receipt(runners.decl.row(
+                exec, "regress/spawn/\(role)",
+                [runners.decl.wall_ns("p50_ns"), runners.decl.wall_ns("p99_ns")],
+            )),
+        )
+    }
+    let hook = family("hook")
+    list.push(
+        mut out,
+        receipt(runners.decl.row(
+            hook,
+            "regress/hook/guard",
+            [runners.decl.wall_ns("p50_ns"), runners.decl.wall_ns("p99_ns")],
+        )),
+    )
+    list.push(
+        mut out,
+        runners.decl.disabled(
+            runners.decl.row(
+                hook,
+                "regress/hook/sync-main",
+                [runners.decl.wall_ns("p50_ns"), runners.decl.wall_ns("p99_ns")],
+            ),
+            "the native sync hook is not cut over",
+        ),
+    )
+    for (id, _, calls) in windows() {
+        let mut metrics: List[model.wire.MetricDecl] = []
+        for c in calls {
+            list.push(mut metrics, runners.decl.tally("\(c)_calls"))
+        }
+        list.push(mut metrics, runners.decl.wall_ns("p99_ns"))
+        list.push(mut out, runners.decl.row(family("kernel"), "regress/\(id)", take metrics))
+    }
+    for w in waiters() {
+        list.push(
+            mut out,
+            receipt(runners.decl.row(
+                family("waiters"), "regress/waiters/\(w)",
+                [
+                    runners.decl.wall_ns("wake_p50_ns"),
+                    runners.decl.wall_ns("wake_p99_ns"),
+                    runners.decl.wall_ns("sweep_p50_ns_per_waiter"),
+                    runners.decl.wall_ns("sweep_p99_ns_per_waiter"),
+                    runners.decl.optional(runners.decl.size("ticket_bytes")),
+                ],
+            )),
+        )
+    }
+    out
+}
+
+fn words(line: String) -> List[String] {
+    let mut out: List[String] = []
+    let mut at = 0u64
+    while let Some((w, next)) = string.next_split(line, at, " ") {
+        if !string.is_empty(w) {
+            list.push(mut out, string.from(w))
+        }
+        at = next
+    }
+    out
+}
+
+fn num(w: List[String], i: u64) -> Result[u64, String] {
+    if i >= list.len(w) {
+        return Error("short line")
+    }
+    match int.parse_uint(w[i], 10) {
+        Ok(v) => Ok(v),
+        Error(_) => Error("\(w[i]) is not a count"),
+    }
+}
+
+/// Counts of `calls` strictly between the probe's `begin NAME` and `end NAME` writes in an
+/// strace -o file. A window that never opens or never closes proves nothing.
+pub fn window(trace: String, name: String, calls: List[String]) -> Result[List[u64], String] {
+    let begin = "write(2, \"begin \(name)"
+    let end = "write(2, \"end \(name)"
+    let mut counts: List[u64] = []
+    for _ in calls {
+        list.push(mut counts, 0u64)
+    }
+    let mut state = 0u64
+    let mut at = 0u64
+    while let Some((raw, next)) = string.next_line(trace, at) {
+        at = next
+        let line = match string.split_once(raw, " ") {
+            Some((pid, rest)) => match int.parse_uint(pid, 10) {
+                Ok(_) => rest,
+                Error(_) => raw,
+            },
+            None => raw,
+        }
+        if string.starts_with(line, begin) {
+            if state != 0 {
+                return Error("\(name) opens twice")
+            }
+            state = 1
+        } else if string.starts_with(line, end) {
+            if state != 1 {
+                return Error("\(name) closes before it opens")
+            }
+            state = 2
+        } else if state == 1 {
+            for i in 0u64 .. list.len(calls) {
+                if string.starts_with(line, "\(calls[i])(") {
+                    counts[i] += 1
+                }
+            }
+        }
+    }
+    if state != 2 {
+        return Error("\(name) window is incomplete")
+    }
+    Ok(counts)
+}
+
+/// One checked receipt: the summary text and the gates that failed.
+pub type Checked {
+    text: String,
+    failed: u64
+}
+
+fn digest_of(n: u64) -> String {
+    for (size, d) in digests() {
+        if size == n {
+            return clone(d)
+        }
+    }
+    string.new()
+}
+
+/// SHA lines are `ARM sha256 API BYTES ITERS NS HEX FOLD`. Every arm must report every size for
+/// both APIs with one answer per (API, size); a hash answer must be the reference digest.
+pub fn sha(lines: List[List[String]]) -> Result[String, String] {
+    let mut text = string.new()
+    for api in ["hash", "blocks"] {
+        for n in sizes() {
+            let mut answer = string.new()
+            let mut ns: List[(String, u64)] = []
+            for arm in arms() {
+                let mut found = false
+                for w in lines {
+                    if list.len(w) == 8
+                        && w[0] == arm
+                        && w[1] == "sha256"
+                        && w[2] == api
+                        && num(w, 3)? == n {
+                        if found {
+                            return Error("\(arm) \(api) \(n) reported twice")
+                        }
+                        found = true
+                        let iters = num(w, 4)?
+                        if iters == 0 {
+                            return Error("\(arm) \(api) \(n) ran no iterations")
+                        }
+                        if string.is_empty(answer) {
+                            answer = clone(w[6])
+                        } else if answer != w[6] {
+                            return Error("\(api) \(n): \(arm) disagrees")
+                        }
+                        list.push(mut ns, (clone(arm), num(w, 5)? / iters))
+                    }
+                }
+                if !found {
+                    return Error("\(arm) \(api) \(n) missing")
+                }
+            }
+            if api == "hash" && answer != digest_of(n) {
+                return Error("hash \(n) is not SHA-256")
+            }
+            let (_, h) = ns[0]
+            let (_, s) = ns[1]
+            let (_, c) = ns[2]
+            string.push(
+                mut text, "regress/sha256/std-\(api)/\(n) \(h) ns/op, \(runners.decl.fraction(h, s, 2))x shani, \(runners.decl.fraction(h, c, 2))x scalar\n",
+            )
+        }
+    }
+    Ok(text)
+}
+
+fn line_for(lines: List[List[String]], head: String, key: String) -> Result[List[String], String] {
+    let mut out: List[List[String]] = []
+    for w in lines {
+        if list.len(w) >= 2 && w[0] == head && w[1] == key {
+            list.push(mut out, clone(w))
+        }
+    }
+    if list.len(out) != 1 {
+        return Error("\(head) \(key) needs exactly one line")
+    }
+    Ok(clone(out[0]))
+}
+
+/// Check a receipt: `receipt` is the probe lines; `traces` maps each window's file to its text.
+pub fn check(receipt: String, traces: List[(String, String)]) -> Result[Checked, String] {
+    let mut lines: List[List[String]] = []
+    let mut at = 0u64
+    while let Some((l, next)) = string.next_line(receipt, at) {
+        at = next
+        let w = words(l)
+        if !list.is_empty(w) {
+            list.push(mut lines, take w)
+        }
+    }
+    let mut text = sha(lines)?
+    let mut failed = 0u64
+    for role in spawns() {
+        let w = line_for(lines, "spawn", role)?
+        string.push(mut text, "regress/spawn/\(role) p50 \(num(w, 3)?) p99 \(num(w, 4)?) ns\n")
+    }
+    let g = line_for(lines, "spawn", "guard")?
+    string.push(mut text, "regress/hook/guard p50 \(num(g, 3)?) p99 \(num(g, 4)?) ns\n")
+    for (id, file, calls) in windows() {
+        let Some((kind, shell)) = string.split_once(id, "/") else {
+            return Error("bad window \(id)")
+        }
+        let w = if kind == "clock" {
+            line_for(lines, "clock", string.from(shell))?
+        } else {
+            line_for(lines, "limit", "100")?
+        }
+        let p99 = num(w, 4)?
+        let mut trace: Option[String] = None
+        for (name, body) in traces {
+            if name == file {
+                trace = Some(clone(body))
+            }
+        }
+        let Some(t) = trace else {
+            return Error("\(file) missing")
+        }
+        let counts = window(t, string.from(kind), calls)?
+        let mut calls_text = string.new()
+        let mut bad = false
+        for i in 0u64 .. list.len(calls) {
+            string.push(mut calls_text, " \(calls[i]) \(counts[i])")
+            if counts[i] != 0 {
+                bad = true
+            }
+        }
+        if bad {
+            failed += 1
+        }
+        let verdict = if bad {
+            "FAIL"
+        } else {
+            "pass"
+        }
+        string.push(mut text, "regress/\(id) \(verdict):\(calls_text), p99 \(p99) ns\n")
+    }
+    for n in waiters() {
+        let mut found: List[List[String]] = []
+        for w in lines {
+            if list.len(w) == 9 && w[0] == "waiters" && num(w, 2)? == n {
+                list.push(mut found, clone(w))
+            }
+        }
+        if list.len(found) != 1 {
+            return Error("waiters \(n) needs exactly one line")
+        }
+        let w = clone(found[0])
+        string.push(
+            mut text, "regress/waiters/\(n) wake p50 \(num(w, 3)?) p99 \(num(w, 4)?) ns, sweep p50 \(num(w, 6)?) p99 \(num(w, 7)?) ns/waiter\n",
+        )
+    }
+    Ok(Checked(text: text, failed: failed))
+}
