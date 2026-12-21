@@ -741,7 +741,7 @@ count in steps, admits 32 bytes and sends the framed proof with the
 ordinary TLS deadline. Served streams allow only sealed secrets and
 offer each remaining suffix as a Send prefix with an empty tail. They
 have no channel binding. Live clients use the verified leaf's RFC 5929
-digest when available. Mode 1 excludes framing and needs no Secret.
+digest when it is SHA-256. Mode 1 excludes framing and needs no Secret.
 Modes 2 and 3 consume the Scram handle. The signature is wiped and
 refunded on either verdict, close, failed send or run exit.
 
@@ -836,11 +836,17 @@ and binds the final ServerHello to the selected suite and group. Public
 servers prefer X25519 and accept an offered uncompressed P-256 share.
 Bridge profiles keep their single X25519MLKEM768 or ML-KEM-1024 group.
 
-The implementation supports P-256/SHA-256 and Ed25519
-signatures and leaf-first DER chains. Unsupported certificate algorithms
-and unhandled critical extensions fail verification. System roots come
-from `/etc/ssl/certs/ca-certificates.crt` on Linux and `/etc/ssl/cert.pem`
-on Darwin. A presenting client must receive a CertificateRequest.
+Clients verify and offer ECDSA P-256/SHA-256 and P-384/SHA-384, RSA-PSS
+with SHA-256, SHA-384 or SHA-512, and Ed25519. RSA keys span 2048 to 8192
+bits. Leaf-first DER chains may also carry RSA PKCS#1 v1.5 signatures and
+pair any of the three hashes with either curve. Servers and presenting
+clients sign only with P-256 or Ed25519 keys. Unsupported certificate
+algorithms and unhandled critical extensions fail verification. System
+roots come from `/etc/ssl/certs/ca-certificates.crt` on Linux and
+`/etc/ssl/cert.pem` on Darwin. On Linux a set `SSL_CERT_FILE` replaces
+that path. An empty or unreadable value supplies no roots, so the
+handshake fails with UnknownIssuer. A presenting client must receive a
+CertificateRequest.
 On served Net, internal op 6 with nonzero word 5 exposes Present (tag 30).
 Word 5 is the byte count of field 4, a sequence of little-endian u32
 lengths followed by each DER certificate. Neither key material nor the

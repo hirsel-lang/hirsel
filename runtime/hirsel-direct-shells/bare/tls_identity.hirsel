@@ -2,11 +2,21 @@ const mtls_prefix: Inline[u64, 2] = [0x696c635f736c746d, 0x2864695f746e65]
 const client_verify: Inline[u64, 5] = [0x2c332e3120534c54, 0x20746e65696c6320, 0x6369666974726543, 0x6669726556657461, 0x79]
 const ec_algo: Inline[u64, 3] = [0xce48862a07061330, 0x48862a080601023d, 0x0701033dce]
 const ed_algo: Inline[u64, 1] = [0x70652b03060530]
+const p384_algo: Inline[u64, 3] = [0xce48862a07061030, 0x4812b050601023d, 0x2200]
+const rsa_algo: Inline[u64, 2] = [0x8648862a09060d30, 0x50101010df7]
+// RSASSA-PSS with SHA-256 for the message and MGF1 and a 32-byte salt.
+const pss_signature: Inline[u64, 9] = [
+    0x8648862a09064130, 0xa034300a01010df7, 0x48866009060d300f, 0x5010204036501, 0x862a09061a301ca1,
+    0x300801010df78648, 0x650148866009060d, 0x3a2000501020403, 0x200102,
+]
 const ec_signature: Inline[u64, 2] = [0xce48862a08060a30, 0x0203043d]
 
+// `scheme` names the key: 0x403 P-256, 0x503 P-384, 0x804 RSA or 0x807
+// Ed25519. `algorithm` is the TLS code point of the certificate signature,
+// or zero when unsupported.
 struct TlsCert {
     tbs: u64, size: u64, issuer: u64, issuer_len: u64, subject: u64, subject_len: u64,
-    public: u64, scheme: u64, algorithm: u64, signature: u64, sig_len: u64,
+    public: u64, public_len: u64, scheme: u64, algorithm: u64, signature: u64, sig_len: u64,
     dates: u64, dates_end: u64, extensions: u64, trusted: u64, depth: u64
 }
 
@@ -78,6 +88,38 @@ fn tls_pack_chain(chain: u64, out: u64, served: bool) -> u64 noalloc {
 }
 
 @private_kernel
+fn tls_algorithm(p: u64, n: u64) -> u64 noalloc {
+    let last = rt.load8(p + n - 1)
+    let mut scheme = 0
+    if n == 7 && same(p, rt.global(ed_algo), 7) { scheme = 0x807 }
+    else if n == 12 && same(p, rt.global(ec_signature), 11) && last >= 2 && last <= 4 {
+        scheme = (last + 2) * 256 + 3
+    } else if (n == 13 || (n == 15 && number(p + 13, 2) == 0x500)) && same(p + 2, rt.global(rsa_algo) + 2, 10)
+        && rt.load8(p + 12) >= 11 && rt.load8(p + 12) <= 13 {
+        scheme = (rt.load8(p + 12) - 7) * 256 + 1
+    } else if n == 67 && rt.load8(p + 29) >= 1 && rt.load8(p + 29) <= 3 {
+        let id = rt.load8(p + 29)
+        let want = rt.stack_alloc(72, 8)
+        rt.copy(want, rt.global(pss_signature), 72)
+        rt.store8(want + 29, id)
+        rt.store8(want + 59, id)
+        rt.store8(want + 66, (id + 1) * 16)
+        if same(p, want, 67) { scheme = 0x803 + id }
+    }
+    scheme
+}
+
+@private_kernel
+fn tls_key_kind(id: u64, n: u64, key: u64, size: u64) -> u64 noalloc {
+    let parts = rt.stack_alloc(24, 8)
+    if matches_text(id, n, rt.global(ec_algo), 21) && size == 65 && rt.load8(key) == 4 { 0x403 }
+    else if matches_text(id, n, rt.global(p384_algo), 18) && size == 97 && rt.load8(key) == 4 { 0x503 }
+    else if matches_text(id, n, rt.global(rsa_algo), 15) && rsa_key(key, size, parts) { 0x804 }
+    else if matches_text(id, n, rt.global(ed_algo), 7) && size == 32 { 0x807 }
+    else { 0 }
+}
+
+@private_kernel
 fn tls_parse_cert(p: u64, n: u64, at: u64) -> bool noalloc {
     rt.zero(at, bytes[TlsCert])
     let cert = rt.borrow_mut(TlsCert, at)
@@ -108,11 +150,9 @@ fn tls_parse_cert(p: u64, n: u64, at: u64) -> bool noalloc {
             && matches_text(alg, cert.issuer - alg, stop, sig - stop)
         if ok {
             cert.public = rt.load64(tmp) + 1
-            if matches_text(id, bit - id, rt.global(ec_algo), 21) && cert.extensions - cert.public == 65
-                && rt.load8(cert.public) == 4 { cert.scheme = 0x403 }
-            else if matches_text(id, bit - id, rt.global(ed_algo), 7) && cert.extensions - cert.public == 32 { cert.scheme = 0x807 }
-            if matches_text(alg, cert.issuer - alg, rt.global(ec_signature), 12) { cert.algorithm = 0x403 }
-            else if matches_text(alg, cert.issuer - alg, rt.global(ed_algo), 7) { cert.algorithm = 0x807 }
+            cert.public_len = cert.extensions - cert.public
+            cert.scheme = tls_key_kind(id, bit - id, cert.public, cert.public_len)
+            cert.algorithm = tls_algorithm(alg, cert.issuer - alg)
             ok = cert.scheme != 0 && der_field(sig, end, 3, tmp) == end && rt.load64(tmp) < end && rt.load8(rt.load64(tmp)) == 0
             cert.signature = rt.load64(tmp) + 1
             cert.sig_len = end - cert.signature
@@ -135,7 +175,7 @@ fn tls_scalar(ctx: u64, chain: u64, secret: u64, out: u64) -> u64 noalloc {
             && (if cert.scheme == 0x403 {
                 load_signer(1, material(key), rt.load64(key + 24), out)
             } else {
-                load_ed_signer(key, out)
+                cert.scheme == 0x807 && load_ed_signer(key, out)
             })
         release(cfg)
         if ok {
@@ -150,35 +190,52 @@ fn tls_scalar(ctx: u64, chain: u64, secret: u64, out: u64) -> u64 noalloc {
 }
 
 @private_kernel
-fn tls_integer(p: u64, end: u64, out: u64) -> u64 noalloc {
+fn tls_integer(p: u64, end: u64, out: u64, width: u64) -> u64 noalloc {
     let body = rt.stack_alloc(8, 8)
-    let next = der_field(p, end, 2, body)
-    let mut ok = next != 0 && rt.load64(body) < next
+    let next = der_positive(p, end, body)
+    let n = next - rt.load64(body)
+    let ok = next != 0 && n <= width
     if ok {
-        let mut b = rt.load64(body)
-        ok = rt.load8(b) < 128
-        if rt.load8(b) == 0 {
-            b = b + 1
-            ok = b < next && rt.load8(b) >= 128
-        }
-        ok = ok && next - b <= 32
-        if ok {
-            rt.zero(out, 32)
-            rt.copy(out + 32 - (next - b), b, next - b)
-        }
+        rt.zero(out, width)
+        rt.copy(out + width - n, next - n, n)
     }
     if ok { next } else { 0 }
 }
 
+// The CertificateVerify schemes each key may use. ECDSA schemes fix the curve.
 @private_kernel
-fn tls_verify(scheme: u64, key: u64, p: u64, n: u64, sig: u64, len: u64) -> bool noalloc {
-    let body = rt.stack_alloc(8, 8)
-    let raw = rt.stack_alloc(64, 8)
+fn tls_scheme_allowed(kind: u64, scheme: u64) -> bool noalloc {
+    scheme == kind || (kind == 0x804 && (scheme == 0x805 || scheme == 0x806))
+}
+
+// Certificate signatures may pair any supported hash with either curve.
+@private_kernel
+fn tls_verify(issuer: u64, scheme: u64, p: u64, n: u64, sig: u64, len: u64) -> bool noalloc {
+    let cert = rt.borrow(TlsCert, issuer)
+    let kind = cert.scheme
+    let key = cert.public
     let end = sig + len
-    if scheme == 0x807 { len == 64 && hirsel_core_ed_verify(key, p, n, sig) == 1 }
-    else { scheme == 0x403 && der_field(sig, end, 48, body) == end
-        && tls_integer(tls_integer(rt.load64(body), end, raw), end, raw + 32) == end
-        && hirsel_core_p256_verify(key, p, n, raw) == 1 }
+    let family = scheme & 255
+    let pss = scheme >= 0x804 && scheme <= 0x806
+    let hash = if pss { (family - 2) * 16 } else { ((scheme >> 8) - 2) * 16 }
+    let mut ok = false
+    if kind == 0x807 { ok = scheme == 0x807 && len == 64 && hirsel_core_ed_verify(key, p, n, sig) == 1 }
+    else if kind == 0x804 {
+        if pss || family == 1 {
+            let digest = rt.stack_alloc(64, 8)
+            ok = hash_bytes(hash, p, n, digest) && rsa_verify(key, cert.public_len, pss, digest, hash, sig, len)
+        }
+    } else if (kind == 0x403 || kind == 0x503) && family == 3 {
+        let body = rt.stack_alloc(8, 8)
+        let raw = rt.stack_alloc(96, 8)
+        let digest = rt.stack_alloc(64, 8)
+        let width = if kind == 0x403 { 32 } else { 48 }
+        ok = der_field(sig, end, 48, body) == end
+            && tls_integer(tls_integer(rt.load64(body), end, raw, width), end, raw + width, width) == end
+            && (if width == 32 && hash == 32 { hirsel_core_p256_verify(key, p, n, raw) == 1 }
+                else { hash_bytes(hash, p, n, digest) && big_ecdsa(width, key, digest, hash, raw) })
+    }
+    ok
 }
 
 @private_kernel

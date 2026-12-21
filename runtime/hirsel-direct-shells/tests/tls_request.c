@@ -1,7 +1,11 @@
+#define OPENSSL_SUPPRESS_DEPRECATED
 #include <arpa/inet.h>
 #include <assert.h>
+#include <openssl/rsa.h>
 #include <openssl/ssl.h>
+#include <openssl/x509v3.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 
@@ -35,8 +39,108 @@ static int client_hello(SSL *ssl, int *alert, void *arg) {
     return SSL_CLIENT_HELLO_SUCCESS;
 }
 
+static EVP_PKEY *key(const char *name) {
+    if (!strcmp(name, "rsa2049")) return EVP_RSA_gen(2049);
+    char path[64];
+    snprintf(path, sizeof path, "server/%s.p8", name);
+    BIO *in = BIO_new_file(path, "rb");
+    EVP_PKEY *k = d2i_PrivateKey_bio(in, NULL);
+    assert(k);
+    BIO_free(in);
+    return k;
+}
+
+static void extend(X509 *cert, int nid, const char *value) {
+    X509_EXTENSION *e = X509V3_EXT_conf_nid(NULL, NULL, nid, value);
+    assert(e && X509_add_ext(cert, e, -1));
+    X509_EXTENSION_free(e);
+}
+
+static X509 *issue(const char *subject, EVP_PKEY *public, EVP_PKEY *signer, const char *hash, int pss) {
+    X509 *cert = X509_new();
+    X509_NAME *name = X509_NAME_new();
+    assert(cert && name && X509_set_version(cert, 2) && ASN1_INTEGER_set(X509_get_serialNumber(cert), 7));
+    assert(X509_gmtime_adj(X509_getm_notBefore(cert), -86400) && X509_gmtime_adj(X509_getm_notAfter(cert), 86400));
+    assert(X509_NAME_add_entry_by_txt(name, "CN", MBSTRING_ASC, (const void *)"signature CA", -1, -1, 0));
+    assert(X509_set_issuer_name(cert, name));
+    if (subject) {
+        assert(X509_NAME_add_entry_by_txt(name, "O", MBSTRING_ASC, (const void *)subject, -1, -1, 0));
+        extend(cert, NID_subject_alt_name, "DNS:alpha.test");
+    } else {
+        extend(cert, NID_basic_constraints, "critical,CA:TRUE");
+        extend(cert, NID_key_usage, "critical,keyCertSign");
+    }
+    assert(X509_set_subject_name(cert, name) && X509_set_pubkey(cert, public));
+    EVP_MD_CTX *md = EVP_MD_CTX_new();
+    EVP_PKEY_CTX *options;
+    assert(md && EVP_DigestSignInit(md, &options, EVP_get_digestbyname(hash), NULL, signer));
+    if (pss) assert(EVP_PKEY_CTX_set_rsa_padding(options, RSA_PKCS1_PSS_PADDING) > 0
+                    && EVP_PKEY_CTX_set_rsa_pss_saltlen(options, RSA_PSS_SALTLEN_DIGEST) > 0);
+    assert(X509_sign_ctx(cert, md));
+    EVP_MD_CTX_free(md);
+    X509_NAME_free(name);
+    return cert;
+}
+
+// These produce well-formed signatures over altered input, so only the
+// final digest comparison can refuse them.
+static int bad_rsa(int n, const unsigned char *from, unsigned char *to, RSA *rsa, int padding) {
+    unsigned char em[512];
+    assert(padding == RSA_NO_PADDING && n > 2 && n <= (int)sizeof em);
+    memcpy(em, from, n);
+    em[n-2] ^= 1;
+    return RSA_meth_get_priv_enc(RSA_PKCS1_OpenSSL())(n, em, to, rsa, padding);
+}
+
+static ECDSA_SIG *bad_ec(const unsigned char *digest, int n, const BIGNUM *k, const BIGNUM *r, EC_KEY *ec) {
+    unsigned char altered[64];
+    assert(n > 0 && n <= (int)sizeof altered);
+    memcpy(altered, digest, n);
+    altered[0] ^= 1;
+    ECDSA_SIG *(*sign)(const unsigned char *, int, const BIGNUM *, const BIGNUM *, EC_KEY *);
+    EC_KEY_METHOD_get_sign(EC_KEY_OpenSSL(), NULL, NULL, &sign);
+    return sign(altered, n, k, r, ec);
+}
+
+static EVP_PKEY *spoil(EVP_PKEY *good) {
+    EVP_PKEY *bad = EVP_PKEY_new();
+    if (EVP_PKEY_is_a(good, "RSA")) {
+        RSA_METHOD *m = RSA_meth_dup(RSA_PKCS1_OpenSSL());
+        RSA *rsa = EVP_PKEY_get1_RSA(good);
+        assert(m && RSA_meth_set_priv_enc(m, bad_rsa) && RSA_set_method(rsa, m) && EVP_PKEY_assign_RSA(bad, rsa));
+    } else {
+        EC_KEY_METHOD *m = EC_KEY_METHOD_new(EC_KEY_OpenSSL());
+        EC_KEY *ec = EVP_PKEY_get1_EC_KEY(good);
+        int (*sign)(int, const unsigned char *, int, unsigned char *, unsigned int *, const BIGNUM *, const BIGNUM *, EC_KEY *);
+        int (*setup)(EC_KEY *, BN_CTX *, BIGNUM **, BIGNUM **);
+        EC_KEY_METHOD_get_sign(m, &sign, &setup, NULL);
+        EC_KEY_METHOD_set_sign(m, sign, setup, bad_ec);
+        assert(EC_KEY_set_method(ec, m) && EVP_PKEY_assign_EC_KEY(bad, ec));
+    }
+    return bad;
+}
+
+// Arguments: leaf key, TLS signature scheme, CA key, CA hash, CA padding
+// and the fault. The CA goes to signature-ca.pem before the port is sent.
+static void identity(SSL_CTX *ctx, char **arg) {
+    EVP_PKEY *leaf = key(arg[0]), *ca = key(arg[2]);
+    int pss = !strcmp(arg[4], "pss");
+    X509 *root = issue(NULL, ca, ca, arg[3], pss), *cert = issue("leaf", leaf, ca, arg[3], pss);
+    if (!strcmp(arg[5], "chain")) {
+        const ASN1_BIT_STRING *sig;
+        X509_get0_signature(&sig, NULL, cert);
+        ((unsigned char *)ASN1_STRING_get0_data(sig))[ASN1_STRING_length(sig) - 1] ^= 1;
+    }
+    FILE *f = fopen("signature-ca.pem", "w");
+    assert(f && PEM_write_X509(f, root) && !fclose(f));
+    assert(SSL_CTX_use_certificate(ctx, cert));
+    assert(SSL_CTX_use_PrivateKey(ctx, !strcmp(arg[5], "leaf") ? spoil(leaf) : leaf));
+    assert(SSL_CTX_set1_sigalgs_list(ctx, arg[1]) && SSL_CTX_set1_client_sigalgs_list(ctx, "ECDSA+SHA256"));
+}
+
 int main(int argc, char **argv) {
-    assert(argc == 3);
+    assert(argc == 3 || argc == 9);
+    int refused = argc == 9 && strcmp(argv[8], "none");
     SSL_CTX *ctx = SSL_CTX_new(TLS_server_method());
     assert(ctx && SSL_CTX_set_min_proto_version(ctx, TLS1_3_VERSION));
     assert(SSL_CTX_set_ciphersuites(ctx, argv[1]));
@@ -44,8 +148,11 @@ int main(int argc, char **argv) {
     SSL_CTX_set_client_hello_cb(ctx, client_hello, NULL);
     SSL_CTX_set_stateless_cookie_generate_cb(ctx, make_cookie);
     SSL_CTX_set_stateless_cookie_verify_cb(ctx, check_cookie);
-    assert(SSL_CTX_use_certificate_file(ctx,"server/alpha.der",SSL_FILETYPE_ASN1));
-    assert(SSL_CTX_use_PrivateKey_file(ctx,"server/alpha.p8",SSL_FILETYPE_ASN1));
+    if (argc == 9) identity(ctx, argv + 3);
+    else {
+        assert(SSL_CTX_use_certificate_file(ctx,"server/alpha.der",SSL_FILETYPE_ASN1));
+        assert(SSL_CTX_use_PrivateKey_file(ctx,"server/alpha.p8",SSL_FILETYPE_ASN1));
+    }
     assert(SSL_CTX_load_verify_locations(ctx,"server/ca.pem",NULL));
     SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT, NULL);
     SSL_CTX_set_alpn_select_cb(ctx, select_http, NULL);
@@ -63,7 +170,12 @@ int main(int argc, char **argv) {
         assert(SSL_stateless(s) == 0);
         assert(SSL_stateless(s) == 1);
     }
-    assert(SSL_accept(s) == 1);
+    int accepted = SSL_accept(s);
+    if (refused) {
+        assert(accepted != 1);
+        return 0;
+    }
+    assert(accepted == 1);
     assert(hellos == 1 + retry);
     assert(SSL_get_negotiated_group(s) == (retry ? NID_X9_62_prime256v1 : NID_X25519));
     assert(!strcmp(SSL_get_cipher_name(s), argv[1]));

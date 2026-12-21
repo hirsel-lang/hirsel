@@ -1,0 +1,481 @@
+// Public-input verification over little-endian 32-bit limbs, so every
+// product and its carries fit in one word. Nothing here may see a secret.
+struct BigField { modulus: u64, limbs: u64, inverse: u64, square: u64 }
+
+// Prime, order, b, Gx and Gy.
+const big_p256: Inline[u64, 20] = [
+    0xffffffffffffffff, 0xffffffff, 0x0, 0xffffffff00000001,
+    0xf3b9cac2fc632551, 0xbce6faada7179e84, 0xffffffffffffffff, 0xffffffff00000000,
+    0x3bce3c3e27d2604b, 0x651d06b0cc53b0f6, 0xb3ebbd55769886bc, 0x5ac635d8aa3a93e7,
+    0xf4a13945d898c296, 0x77037d812deb33a0, 0xf8bce6e563a440f2, 0x6b17d1f2e12c4247,
+    0xcbb6406837bf51f5, 0x2bce33576b315ece, 0x8ee7eb4a7c0f9e16, 0x4fe342e2fe1a7f9b,
+]
+const big_p384: Inline[u64, 30] = [
+    0xffffffff, 0xffffffff00000000, 0xfffffffffffffffe, 0xffffffffffffffff, 0xffffffffffffffff, 0xffffffffffffffff,
+    0xecec196accc52973, 0x581a0db248b0a77a, 0xc7634d81f4372ddf, 0xffffffffffffffff, 0xffffffffffffffff, 0xffffffffffffffff,
+    0x2a85c8edd3ec2aef, 0xc656398d8a2ed19d, 0x314088f5013875a, 0x181d9c6efe814112, 0x988e056be3f82d19, 0xb3312fa7e23ee7e4,
+    0x3a545e3872760ab7, 0x5502f25dbf55296c, 0x59f741e082542a38, 0x6e1d3b628ba79b98, 0x8eb1c71ef320ad74, 0xaa87ca22be8b0537,
+    0x7a431d7c90ea0e5f, 0xa60b1ce1d7e819d, 0xe9da3113b5f0b8c0, 0xf8f41dbd289a147c, 0x5d9e98bf9292dc29, 0x3617de4a96262c6f,
+]
+const digest_info: Inline[u64, 3] = [0x866009060d303130, 0x501020403650148, 0x200400]
+
+@private_kernel
+fn big_load(out: u64, n: u64, p: u64, size: u64) noalloc {
+    rt.zero(out, 4 * n)
+    let mut i = 0
+    while i < size {
+        rt.store8(out + i, rt.load8(p + size - 1 - i))
+        i = i + 1
+    }
+}
+
+@private_kernel
+fn big_zero(a: u64, n: u64) -> bool noalloc {
+    let mut bits = 0
+    let mut i = 0
+    while i < n {
+        bits = bits | rt.load32(a + 4 * i)
+        i = i + 1
+    }
+    bits == 0
+}
+
+@private_kernel
+fn big_less(a: u64, b: u64, n: u64) -> bool noalloc {
+    let mut i = n
+    while i > 0 && rt.load32(a + 4 * i - 4) == rt.load32(b + 4 * i - 4) { i = i - 1 }
+    i > 0 && rt.load32(a + 4 * i - 4) < rt.load32(b + 4 * i - 4)
+}
+
+@private_kernel
+fn big_plus(out: u64, a: u64, b: u64, n: u64) -> u64 noalloc {
+    let mut carry = 0
+    let mut i = 0
+    while i < n {
+        carry = carry + rt.load32(a + 4 * i) + rt.load32(b + 4 * i)
+        rt.store32(out + 4 * i, carry & 0xffffffff)
+        carry = carry >> 32
+        i = i + 1
+    }
+    carry
+}
+
+@private_kernel
+fn big_minus(out: u64, a: u64, b: u64, n: u64) -> u64 noalloc {
+    let mut borrow = 0
+    let mut i = 0
+    while i < n {
+        let d = rt.load32(a + 4 * i) + 0x100000000 - rt.load32(b + 4 * i) - borrow
+        rt.store32(out + 4 * i, d & 0xffffffff)
+        borrow = 1 - (d >> 32)
+        i = i + 1
+    }
+    borrow
+}
+
+@private_kernel
+fn big_trim(a: u64, carry: u64, m: u64, n: u64) noalloc {
+    if carry != 0 || !big_less(a, m, n) { let borrow = big_minus(a, a, m, n) }
+}
+
+@private_kernel
+fn big_add(out: u64, a: u64, b: u64, field: u64) noalloc {
+    let f = rt.borrow(BigField, field)
+    big_trim(out, big_plus(out, a, b, f.limbs), f.modulus, f.limbs)
+}
+
+@private_kernel
+fn big_sub(out: u64, a: u64, b: u64, field: u64) noalloc {
+    let f = rt.borrow(BigField, field)
+    if big_minus(out, a, b, f.limbs) != 0 { let carry = big_plus(out, out, f.modulus, f.limbs) }
+}
+
+// Montgomery product. The running total stays below twice the modulus.
+@private_kernel
+fn big_mul(out: u64, a: u64, b: u64, field: u64) noalloc {
+    let f = rt.borrow(BigField, field)
+    let n = f.limbs
+    let m = f.modulus
+    let t = rt.stack_alloc(1032, 8)
+    rt.zero(t, 4 * n + 4)
+    let mut i = 0
+    while i < n {
+        let y = rt.load32(b + 4 * i)
+        let first = rt.load32(t) + rt.load32(a) * y
+        let u = ((first & 0xffffffff) * f.inverse) & 0xffffffff
+        let mut high = first >> 32
+        let mut carry = ((first & 0xffffffff) + u * rt.load32(m)) >> 32
+        let mut j = 4
+        while j < 4 * n {
+            let x = rt.load32(t + j) + rt.load32(a + j) * y + high
+            high = x >> 32
+            let z = (x & 0xffffffff) + u * rt.load32(m + j) + carry
+            carry = z >> 32
+            rt.store32(t + j - 4, z & 0xffffffff)
+            j = j + 4
+        }
+        let top = rt.load32(t + 4 * n) + high + carry
+        rt.store32(t + 4 * n - 4, top & 0xffffffff)
+        rt.store32(t + 4 * n, top >> 32)
+        i = i + 1
+    }
+    big_trim(t, rt.load32(t + 4 * n), m, n)
+    rt.copy(out, t, 4 * n)
+}
+
+// `m` is odd with a nonzero top limb. Doubling its top bit reaches
+// 2^(33n) mod m, and five Montgomery squarings turn that into 2^(64n).
+@private_kernel
+fn big_field(field: u64, m: u64, n: u64, square: u64) noalloc {
+    let f = rt.borrow_mut(BigField, field)
+    f.modulus = m
+    f.limbs = n
+    f.square = square
+    let low = rt.load32(m)
+    let mut x = low
+    let mut i = 0
+    while i < 4 {
+        x = x * (2 - low * x)
+        i = i + 1
+    }
+    f.inverse = (0 - x) & 0xffffffff
+    let mut bit = 31
+    while (rt.load32(m + 4 * n - 4) >> bit) == 0 { bit = bit - 1 }
+    rt.zero(square, 4 * n)
+    rt.store32(square + 4 * n - 4, 1 << bit)
+    i = 32 - bit + n
+    while i > 0 {
+        big_add(square, square, square, field)
+        i = i - 1
+    }
+    while i < 5 {
+        big_mul(square, square, square, field)
+        i = i + 1
+    }
+}
+
+// The exponent is nonzero and has `bits` little-endian bits.
+@private_kernel
+fn big_power(out: u64, base: u64, exponent: u64, bits: u64, field: u64) noalloc {
+    let mut i = bits - 1
+    while ((rt.load8(exponent + (i >> 3)) >> (i & 7)) & 1) == 0 { i = i - 1 }
+    rt.copy(out, base, 4 * rt.borrow(BigField, field).limbs)
+    while i > 0 {
+        i = i - 1
+        big_mul(out, out, out, field)
+        if ((rt.load8(exponent + (i >> 3)) >> (i & 7)) & 1) != 0 { big_mul(out, out, base, field) }
+    }
+}
+
+// Jacobian points hold X, Y and Z in Montgomery form. Zero Z is infinity.
+@private_kernel
+fn big_double(p: u64, field: u64) noalloc {
+    let w = 4 * rt.borrow(BigField, field).limbs
+    let delta = rt.stack_alloc(240, 8)
+    let gamma = delta + 48
+    let beta = gamma + 48
+    let alpha = beta + 48
+    let t = alpha + 48
+    let y = p + w
+    let z = y + w
+    big_mul(delta, z, z, field)
+    big_mul(gamma, y, y, field)
+    big_mul(beta, p, gamma, field)
+    big_sub(t, p, delta, field)
+    big_add(delta, p, delta, field)
+    big_mul(t, t, delta, field)
+    big_add(alpha, t, t, field)
+    big_add(alpha, alpha, t, field)
+    big_mul(z, y, z, field)
+    big_add(z, z, z, field)
+    big_add(beta, beta, beta, field)
+    big_add(beta, beta, beta, field)
+    big_mul(p, alpha, alpha, field)
+    big_sub(p, p, beta, field)
+    big_sub(p, p, beta, field)
+    big_sub(t, beta, p, field)
+    big_mul(y, alpha, t, field)
+    big_mul(gamma, gamma, gamma, field)
+    big_add(gamma, gamma, gamma, field)
+    big_add(gamma, gamma, gamma, field)
+    big_add(gamma, gamma, gamma, field)
+    big_sub(y, y, gamma, field)
+}
+
+@private_kernel
+fn big_join(p: u64, q: u64, field: u64) noalloc {
+    let n = rt.borrow(BigField, field).limbs
+    let w = 4 * n
+    let y = p + w
+    let z = y + w
+    if big_zero(z, n) { rt.copy(p, q, 3 * w) }
+    else if !big_zero(q + 2 * w, n) {
+        let u = rt.stack_alloc(288, 8)
+        let s = u + 48
+        let h = s + 48
+        let r = h + 48
+        let t = r + 48
+        let v = t + 48
+        big_mul(t, q + 2 * w, q + 2 * w, field)
+        big_mul(u, p, t, field)
+        big_mul(t, t, q + 2 * w, field)
+        big_mul(s, y, t, field)
+        big_mul(t, z, z, field)
+        big_mul(h, q, t, field)
+        big_sub(h, h, u, field)
+        big_mul(t, t, z, field)
+        big_mul(r, q + w, t, field)
+        big_sub(r, r, s, field)
+        if big_zero(h, n) && big_zero(r, n) { big_double(p, field) }
+        else {
+            // Opposite points give h = 0 and so a zero Z.
+            big_mul(z, z, q + 2 * w, field)
+            big_mul(z, z, h, field)
+            big_mul(t, h, h, field)
+            big_mul(v, u, t, field)
+            big_mul(t, t, h, field)
+            big_mul(p, r, r, field)
+            big_sub(p, p, t, field)
+            big_sub(p, p, v, field)
+            big_sub(p, p, v, field)
+            big_sub(v, v, p, field)
+            big_mul(v, r, v, field)
+            big_mul(s, s, t, field)
+            big_sub(y, v, s, field)
+        }
+    }
+}
+
+@private_kernel
+fn big_on_curve(q: u64, b: u64, field: u64) -> bool noalloc {
+    let f = rt.borrow(BigField, field)
+    let w = 4 * f.limbs
+    let left = rt.stack_alloc(144, 8)
+    let right = left + 48
+    let t = right + 48
+    big_mul(left, q + w, q + w, field)
+    big_mul(right, q, q, field)
+    big_mul(right, right, q, field)
+    big_sub(right, right, q, field)
+    big_sub(right, right, q, field)
+    big_sub(right, right, q, field)
+    big_mul(t, b, f.square, field)
+    big_add(right, right, t, field)
+    same(left, right, w)
+}
+
+// `raw` is r then s, each `w` big-endian bytes. The key is an uncompressed
+// SEC1 point on the curve whose coordinates have that width.
+@private_kernel
+fn big_ecdsa(w: u64, key: u64, digest: u64, size: u64, raw: u64) -> bool noalloc {
+    let curve = if w == 32 { rt.global(big_p256) } else { rt.global(big_p384) }
+    let n = w >> 2
+    let order = curve + w
+    let field = rt.stack_alloc(1024, 8)
+    let scalars = field + bytes[BigField]
+    let one = scalars + bytes[BigField]
+    let r = one + 48
+    let s = r + 48
+    let e = s + 48
+    let u = e + 48
+    let v = u + 48
+    let q = v + 48
+    let g = q + 144
+    let sum = g + 144
+    let point = sum + 144
+    let square = point + 144
+    let other = square + 48
+    big_load(r, n, raw, w)
+    big_load(s, n, raw + w, w)
+    big_load(q, n, key + 1, w)
+    big_load(q + w, n, key + 1 + w, w)
+    let mut ok = !big_zero(r, n) && !big_zero(s, n) && big_less(r, order, n) && big_less(s, order, n)
+        && rt.load8(key) == 4 && big_less(q, curve, n) && big_less(q + w, curve, n)
+    if ok {
+        big_field(field, curve, n, square)
+        rt.zero(one, 48)
+        rt.store8(one, 1)
+        big_mul(q, q, square, field)
+        big_mul(q + w, q + w, square, field)
+        big_mul(q + 2 * w, one, square, field)
+        ok = big_on_curve(q, curve + 2 * w, field)
+    }
+    if ok {
+        big_field(scalars, order, n, other)
+        big_load(e, n, digest, if size < w { size } else { w })
+        big_trim(e, 0, order, n)
+        big_mul(s, s, other, scalars)
+        rt.copy(u, order, w)
+        rt.store64(u, rt.load64(order) - 2)
+        big_power(v, s, u, 8 * w, scalars)
+        big_mul(u, e, v, scalars)
+        big_mul(v, r, v, scalars)
+        big_mul(g, curve + 3 * w, square, field)
+        big_mul(g + w, curve + 4 * w, square, field)
+        rt.copy(g + 2 * w, q + 2 * w, w)
+        rt.copy(sum, g, 3 * w)
+        big_join(sum, q, field)
+        rt.zero(point, 144)
+        let mut i = 8 * w
+        while i > 0 {
+            i = i - 1
+            big_double(point, field)
+            let a = (rt.load8(u + (i >> 3)) >> (i & 7)) & 1
+            let b = (rt.load8(v + (i >> 3)) >> (i & 7)) & 1
+            if a + b != 0 { big_join(point, if a + b == 2 { sum } else if a == 1 { g } else { q }, field) }
+        }
+        ok = !big_zero(point + 2 * w, n)
+    }
+    if ok {
+        // The affine x is below the prime, so x mod n = r means x is r or r + n.
+        let zz = point + 2 * w
+        big_mul(zz, zz, zz, field)
+        big_mul(e, r, square, field)
+        big_mul(e, e, zz, field)
+        ok = same(e, point, w)
+        if !ok && big_plus(r, r, order, n) == 0 && big_less(r, curve, n) {
+            big_mul(e, r, square, field)
+            big_mul(e, e, zz, field)
+            ok = same(e, point, w)
+        }
+    }
+    ok
+}
+
+@private_kernel
+fn der_positive(p: u64, end: u64, body: u64) -> u64 noalloc {
+    let mut next = der_field(p, end, 2, body)
+    if next != 0 {
+        let b = rt.load64(body)
+        if b == next || rt.load8(b) >= 128 { next = 0 }
+        else if rt.load8(b) == 0 {
+            rt.store64(body, b + 1)
+            if b + 1 == next || rt.load8(b + 1) < 128 { next = 0 }
+        }
+    }
+    next
+}
+
+// Writes the modulus address, its byte count and the exponent. Moduli span
+// 2048 to 8192 bits.
+@private_kernel
+fn rsa_key(p: u64, size: u64, out: u64) -> bool noalloc {
+    let body = rt.stack_alloc(8, 8)
+    let end = p + size
+    let mut ok = der_field(p, end, 48, body) == end
+    if ok {
+        let next = der_positive(rt.load64(body), end, body)
+        let m = rt.load64(body)
+        let k = next - m
+        ok = next != 0 && k >= 256 && k <= 1024 && (k != 256 || rt.load8(m) >= 128)
+            && (rt.load8(next - 1) & 1) == 1 && der_positive(next, end, body) == end
+        if ok {
+            let at = rt.load64(body)
+            ok = end - at <= 5
+            if ok {
+                let e = number(at, end - at)
+                ok = e >= 3 && e < 0x200000000 && (e & 1) == 1
+                rt.store64(out, m)
+                rt.store64(out + 8, k)
+                rt.store64(out + 16, e)
+            }
+        }
+    }
+    ok
+}
+
+@private_kernel
+fn rsa_pkcs1(em: u64, k: u64, digest: u64, hash: u64) -> bool noalloc {
+    let info = rt.stack_alloc(24, 8)
+    rt.copy(info, rt.global(digest_info), 24)
+    rt.store8(info + 1, 17 + hash)
+    rt.store8(info + 14, (hash >> 4) - 1)
+    rt.store8(info + 18, hash)
+    let stop = k - hash - 20
+    let mut ok = number(em, 2) == 1 && rt.load8(em + stop) == 0
+    let mut i = 2
+    while ok && i < stop {
+        ok = rt.load8(em + i) == 255
+        i = i + 1
+    }
+    ok && same(em + stop + 1, info, 19) && same(em + k - hash, digest, hash)
+}
+
+// MGF1 uses the message hash and the salt has its length. `bits` is one less
+// than the modulus size.
+@private_kernel
+fn rsa_pss(block: u64, k: u64, bits: u64, digest: u64, hash: u64) -> bool noalloc {
+    let n = (bits + 7) >> 3
+    let em = block + k - n
+    let masked = n - hash - 1
+    let h = em + masked
+    let allowed = 255 >> (8 * n - bits)
+    let mut ok = (n == k || rt.load8(block) == 0) && rt.load8(em) <= allowed && rt.load8(em + n - 1) == 188
+    if ok {
+        let mask = rt.stack_alloc(208, 8)
+        let input = mask + 64
+        let counter = input + 136
+        let mut at = 0
+        let mut round = 0
+        while ok && at < masked {
+            big_endian(counter, 4, round)
+            ok = hash_pair(hash, h, hash, counter, 4, mask)
+            let mut i = 0
+            while i < hash && at < masked {
+                rt.store8(em + at, rt.load8(em + at) ^ rt.load8(mask + i))
+                at = at + 1
+                i = i + 1
+            }
+            round = round + 1
+        }
+        rt.store8(em, rt.load8(em) & allowed)
+        let salt = masked - hash
+        let mut i = 0
+        while ok && i < salt - 1 {
+            ok = rt.load8(em + i) == 0
+            i = i + 1
+        }
+        rt.store64(input, 0)
+        rt.copy(input + 8, digest, hash)
+        rt.copy(input + 8 + hash, em + salt, hash)
+        ok = ok && rt.load8(em + salt - 1) == 1 && hash_bytes(hash, input, 8 + 2 * hash, mask)
+            && same(mask, h, hash)
+    }
+    ok
+}
+
+@private_kernel
+fn rsa_verify(key: u64, size: u64, pss: bool, digest: u64, hash: u64, sig: u64, len: u64) -> bool noalloc {
+    let parts = rt.stack_alloc(24, 8)
+    let mut ok = rsa_key(key, size, parts) && len == rt.load64(parts + 8)
+    if ok {
+        let k = len
+        let n = (k + 3) >> 2
+        let field = rt.stack_alloc(bytes[BigField], 8)
+        let m = rt.stack_alloc(4096, 8)
+        let square = m + 1024
+        let base = square + 1024
+        let out = base + 1024
+        big_load(m, n, rt.load64(parts), k)
+        big_load(base, n, sig, k)
+        ok = !big_zero(base, n) && big_less(base, m, n)
+        if ok {
+            big_field(field, m, n, square)
+            big_mul(base, base, square, field)
+            big_power(out, base, parts + 16, 64, field)
+            rt.zero(square, 4 * n)
+            rt.store8(square, 1)
+            big_mul(out, out, square, field)
+            // The modulus is no longer needed, so its buffer takes the message.
+            let mut bits = 8 * k
+            while (rt.load8(rt.load64(parts)) >> (bits - 8 * k + 7)) == 0 { bits = bits - 1 }
+            let mut i = 0
+            while i < k {
+                rt.store8(m + i, rt.load8(out + k - 1 - i))
+                i = i + 1
+            }
+            ok = if pss { rsa_pss(m, k, bits - 1, digest, hash) } else { rsa_pkcs1(m, k, digest, hash) }
+        }
+    }
+    ok
+}
