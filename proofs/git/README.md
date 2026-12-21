@@ -14,7 +14,7 @@ java -cp ~/.local/opt/fleet-formal/tla2tools-1.8.0.jar tlc2.TLC -workers 2 -noGe
 and the emitted bytes. The two size fields each have 64 bits available.
 `prefixBound` proves that every accepted prefix stays within the target,
 each copy is complete, and both input consumption and output growth bound
-instruction count. `applied` includes the headers and caller's output cap.
+instruction count. `applied` includes the headers and caller's cap on both base and output.
 The model uses natural numbers and the same remaining-length checks as a
 bounded implementation. It assumes the input and base fit in memory.
 

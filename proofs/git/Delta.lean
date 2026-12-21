@@ -105,20 +105,21 @@ theorem prefixBound {base target src ops out} (r : Run base target src ops out) 
 
 inductive Apply (base : Bytes) (cap : Nat) : Bytes → List Op → Bytes → Prop where
   | finish {a b target src ops out} (source : Size 64 a base.length)
-      (result : Size 64 b target) (allowed : target ≤ cap)
+      (result : Size 64 b target) (within : base.length ≤ cap) (allowed : target ≤ cap)
       (run : Run base target src ops out) (exactSize : out.length = target) :
       Apply base cap (a ++ b ++ src) ops out
 
 theorem applied {base cap input ops out} (ok : Apply base cap input ops out) :
+    base.length ≤ cap ∧ base.length < 2^64 ∧
     out.length ≤ cap ∧ out.length < 2^64 ∧ ops.length ≤ out.length ∧
     ops.length + 2 ≤ input.length ∧ input.length ≤ 20 + 128 * ops.length ∧
     ∀ op ∈ ops, Safe base op := by
   cases ok with
-  | finish source result allowed run exactSize =>
+  | finish source result within allowed run exactSize =>
     have a := sizeBound source
     have b := sizeBound result
     have h := prefixBound run
     simp only [List.length_append]
-    exact ⟨by omega, by omega, h.2.1, by omega, by omega, h.2.2.2.2⟩
+    exact ⟨within, a.1, by omega, by omega, h.2.1, by omega, by omega, h.2.2.2.2⟩
 
 end Git.Delta
