@@ -1,0 +1,870 @@
+// Explicit run-directive suites. `read_suite` lowers each anchored
+// `// expect: run` line of one selected fixture file to a typed case carrying
+// the controls written above it, and refuses a line it cannot read. `reconcile`
+// credits an existing @test only when it calls the same function with the same
+// arguments, observes the same value, runs on the engines the case needs and
+// holds the same grants. `judge` compares one fresh observation with a case and
+// `close_coverage` admits coverage only from one fresh pass per required case.
+
+pub type Engines = BothEngines | DirectOnly | EvaluatorOnly
+
+pub type Cause {
+    kind: String,
+    site: Option[String],
+}
+
+pub type Expected = Returns(String) | Fails(List[Cause]) | Faults(String)
+
+pub type RunCase {
+    file: String,
+    line: u64,
+    function: String,
+    args: List[String],
+    expected: Expected,
+    trace: Option[List[String]],
+    used: Option[u64],
+    copies: Option[List[String]],
+    disagree: List[String],
+    engines: Engines,
+    native_only: Option[String],
+    net: List[String],
+    controls: List[String],
+    env: List[String],
+    library: Option[String],
+}
+
+pub type Observation = ReturnsTrue | ReturnsEqual(String)
+
+pub type Wrapper {
+    file: String,
+    name: String,
+    function: String,
+    args: List[String],
+    observes: Observation,
+    engines: Engines,
+    net: List[String],
+}
+
+pub type Coverage {
+    case: String,
+    by: Option[String],
+    gap: Option[String],
+}
+
+pub type Outcome =
+    Returned(String)
+    | Raised(List[Cause])
+    | Faulted(String)
+    | Crashed(String)
+    | TimedOut
+    | Denied(String)
+
+pub type Observed {
+    outcome: Outcome,
+    used: Option[u64],
+    trace: List[String],
+    copies: List[String],
+}
+
+pub type Fresh = Passed | Failed(String) | Cached | Skipped | Unsupported
+
+pub type FreshRow {
+    id: String,
+    status: Fresh,
+}
+
+type Tail {
+    body: String,
+    trace: Option[List[String]],
+    used: Option[u64],
+    copies: Option[List[String]],
+    disagree: List[String],
+}
+
+fn is_ident(s: String) -> bool {
+    let b = string.as_bytes(s)
+    let n = list.len(b)
+    if n == 0u64 {
+        return false
+    }
+    for i in 0u64 .. n {
+        let c = b[i]
+        let alpha = (c >= b'a' && c <= b'z') || (c >= b'A' && c <= b'Z') || c == b'_'
+        let digit = c >= b'0' && c <= b'9'
+        if !alpha && !(digit && i > 0u64) {
+            return false
+        }
+    }
+    true
+}
+
+fn decimal(s: String) -> Option[u64] {
+    let b = string.as_bytes(s)
+    let n = list.len(b)
+    if n == 0u64 {
+        return None
+    }
+    for i in 0u64 .. n {
+        if b[i] < b'0' || b[i] > b'9' {
+            return None
+        }
+    }
+    match int.parse::[u64](s) {
+        Ok(v) => Some(v),
+        Error(_) => None,
+    }
+}
+
+fn joined(parts: List[String], sep: String) -> String {
+    let mut out = string.new()
+    string.join(mut out, parts, sep)
+    take out
+}
+
+fn same_texts(a: List[String], b: List[String]) -> bool {
+    if list.len(a) != list.len(b) {
+        return false
+    }
+    for i in 0u64 .. list.len(a) {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+// Splits at commas outside brackets and string literals.
+fn split_top(s: String) -> List[String] {
+    let b = string.as_bytes(s)
+    let n = list.len(b)
+    let mut parts: List[String] = list.new()
+    if n == 0u64 {
+        return take parts
+    }
+    let mut depth = 0u64
+    let mut quoted = false
+    let mut start = 0u64
+    let mut i = 0u64
+    while i < n {
+        let c = b[i]
+        if quoted {
+            if c == b'\\' {
+                i += 1u64
+            } else if c == b'"' {
+                quoted = false
+            }
+        } else if c == b'"' {
+            quoted = true
+        } else if c == b'(' || c == b'[' || c == b'{' {
+            depth += 1u64
+        } else if (c == b')' || c == b']' || c == b'}') && depth > 0u64 {
+            depth -= 1u64
+        } else if c == b',' && depth == 0u64 {
+            list.push(mut parts, clone(string.slice(s, start, i)))
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    list.push(mut parts, clone(string.slice(s, start, n)))
+    take parts
+}
+
+fn read_call(call: String) -> Result[(String, List[String]), String] {
+    let Some(open) = string.find(call, 0u64, "(") else {
+        return Error("expected f(ARGS), got `\(call)`")
+    }
+    if !string.ends_with(call, ")") {
+        return Error("expected f(ARGS), got `\(call)`")
+    }
+    let name = clone(string.slice(call, 0u64, open))
+    if !is_ident(name) {
+        return Error("`\(name)` is not a function name")
+    }
+    let args = split_top(clone(string.slice(call, open + 1u64, string.byte_len(call) - 1u64)))
+    for a in args {
+        if string.is_empty(a) {
+            return Error("empty argument in `\(call)`")
+        }
+    }
+    Ok((name, args))
+}
+
+fn read_list(raw: String, what: String) -> Result[List[String], String] {
+    let parts = split_top(raw)
+    if list.is_empty(parts) {
+        return Error("\(what) needs at least one item")
+    }
+    for p in parts {
+        if string.is_empty(p) || string.contains(p, " ") {
+            return Error("\(what) items are comma-separated without spaces")
+        }
+    }
+    Ok(parts)
+}
+
+fn read_cause(raw: String) -> Result[Cause, String] {
+    let (kind, site) = match string.split_once(raw, "@") {
+        Some((k, s)) => (clone(k), Some(clone(s))),
+        None => (clone(raw), None),
+    }
+    if !is_ident(kind) {
+        return Error("`\(raw)` is not a failure cause")
+    }
+    if let Some(s) = site {
+        let Some((l, c)) = string.split_once(s, ":") else {
+            return Error("cause site `\(s)` is not LINE:COL")
+        }
+        if option.is_none(decimal(clone(l))) || option.is_none(decimal(clone(c))) {
+            return Error("cause site `\(s)` is not LINE:COL")
+        }
+    }
+    Ok(Cause(kind: take kind, site: take site))
+}
+
+fn suffix_rank(key: String) -> u64 {
+    if key == "trace" {
+        1u64
+    } else if key == "used" {
+        2u64
+    } else if key == "copies" {
+        3u64
+    } else {
+        0u64
+    }
+}
+
+// Peels `trace`, `used`, `copies` and `evaluator-only:` from the right; each is
+// written at most once and in that order, so a value with spaces stays whole.
+fn read_tail(raw: String) -> Result[Tail, String] {
+    let mut t = Tail(body: clone(raw), trace: None, used: None, copies: None, disagree: list.new())
+    let mut last_rank = 5u64
+    loop {
+        let Some((head_view, word_view)) = string.rsplit_once(t.body, " ") else {
+            break
+        }
+        let head = clone(head_view)
+        let word = clone(word_view)
+        if let Some(engines) = string.strip_prefix(word, "evaluator-only:") {
+            if last_rank <= 4u64 {
+                return Error(
+                    "run suffixes are written trace, used, copies, evaluator-only, each once",
+                )
+            }
+            let names = read_list(clone(engines), "evaluator-only")?
+            for e in names {
+                if e != "cranelift" && e != "llvm" {
+                    return Error("evaluator-only names cranelift or llvm, not `\(e)`")
+                }
+            }
+            t.disagree = names
+            t.body = head
+            last_rank = 4u64
+            continue
+        }
+        let Some((rest_view, key_view)) = string.rsplit_once(head, " ") else {
+            break
+        }
+        let key = clone(key_view)
+        let rank = suffix_rank(key)
+        if rank == 0u64 {
+            break
+        }
+        if rank >= last_rank {
+            return Error("run suffixes are written trace, used, copies, evaluator-only, each once")
+        }
+        if rank == 2u64 {
+            let Some(n) = decimal(word) else {
+                return Error("`used` takes a byte count, got `\(word)`")
+            }
+            t.used = Some(n)
+        } else if rank == 1u64 {
+            t.trace = Some(read_list(word, "trace")?)
+        } else {
+            t.copies = Some(read_list(word, "copies")?)
+        }
+        t.body = clone(rest_view)
+        last_rank = rank
+    }
+    Ok(t)
+}
+
+fn read_expected(body: String) -> Result[Expected, String] {
+    if let Some(rest) = string.strip_prefix(body, "fail ") {
+        let mut causes: List[Cause] = list.new()
+        for part in read_list(clone(rest), "fail")? {
+            list.push(mut causes, read_cause(part)?)
+        }
+        return Ok(Fails(take causes))
+    }
+    if let Some(rest) = string.strip_prefix(body, "fault ") {
+        let m = clone(rest)
+        if string.byte_len(m) < 2u64 || !string.starts_with(m, "\"") || !string.ends_with(m, "\"") {
+            return Error("fault oracle must be an exact JSON string")
+        }
+        return Ok(Faults(take m))
+    }
+    if string.is_empty(body) || body == "fail" || body == "fault" {
+        return Error("run line has no expected result")
+    }
+    Ok(Returns(clone(body)))
+}
+
+fn native_marker(raw: String) -> Option[String] {
+    let Some((class, reason)) = string.split_once(raw, ": ") else {
+        return None
+    }
+    let named = class == "host-capability" || class == "budget" || class == "timing"
+    let lane = match string.strip_prefix(class, "until ") {
+        Some(l) => is_lane(clone(l)),
+        None => false,
+    }
+    if (!named && !lane) || string.is_empty(string.trim(reason)) {
+        return None
+    }
+    Some(clone(raw))
+}
+
+fn is_lane(s: String) -> bool {
+    let b = string.as_bytes(s)
+    if list.len(b) == 0u64 {
+        return false
+    }
+    for i in 0u64 .. list.len(b) {
+        let c = b[i]
+        let ok = (c >= b'a' && c <= b'z')
+            || (c >= b'A' && c <= b'Z')
+            || (c >= b'0' && c <= b'9')
+            || c == b'_'
+            || c == b'-'
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+fn control_prefixes() -> List[String] {
+    [
+        "// test-limit: ",
+        "// test-instructions: ",
+        "// schedule: ",
+        "// host: ",
+        "// engine-fact: ",
+        "// expect: stdout ",
+        "// expect: stderr ",
+        "// expect: arc releases after capacity ",
+    ]
+}
+
+fn is_control(text: String) -> bool {
+    for p in control_prefixes() {
+        if string.starts_with(text, p) {
+            return true
+        }
+    }
+    false
+}
+
+type Pending {
+    native_only: Option[String],
+    net: List[String],
+    controls: List[String],
+}
+
+type Suite {
+    evaluator: bool,
+    env: List[String],
+    library: Option[String],
+}
+
+fn read_header(file: String, source: String) -> Result[Suite, String] {
+    let mut s = Suite(evaluator: false, env: list.new(), library: None)
+    let mut reason = false
+    let mut at = 0u64
+    let mut line = 0u64
+    while let Some((text, next)) = string.next_line(source, at) {
+        line += 1u64
+        at = next
+        if let Some(b) = string.strip_prefix(text, "// test-backend: ") {
+            if b != "evaluator" {
+                return Error("\(file):\(line): only // test-backend: evaluator is supported")
+            }
+            s.evaluator = true
+        } else if let Some(r) = string.strip_prefix(text, "// test-reason: ") {
+            reason = !string.is_empty(string.trim(r))
+        } else if let Some(pair) = string.strip_prefix(text, "// test-env: ") {
+            let Some((k, v)) = string.split_once(pair, "=") else {
+                return Error("\(file):\(line): test-env is NAME=VALUE")
+            }
+            if string.is_empty(k) || string.is_empty(v) || string.contains(v, " ") {
+                return Error("\(file):\(line): test-env is NAME=VALUE")
+            }
+            list.push(mut s.env, clone(pair))
+        } else if let Some(lib) = string.strip_prefix(text, "// library: ") {
+            if lib != "std" && lib != "runner" {
+                return Error("\(file):\(line): library is std or runner")
+            }
+            s.library = Some(clone(lib))
+        }
+    }
+    if s.evaluator && !reason {
+        return Error("\(file): an evaluator-only suite needs // test-reason:")
+    }
+    Ok(s)
+}
+
+// A host argument names a binding (`network`, `tasks`, `env`) rather than
+// writing a value at the parameter's type.
+fn host_bound(args: List[String]) -> bool {
+    for a in args {
+        if is_ident(clone(a)) && a != "true" && a != "false" {
+            return true
+        }
+    }
+    false
+}
+
+fn build_case(
+    file: String,
+    line: u64,
+    rest: String,
+    reference: bool,
+    suite: Suite,
+    pending: Pending,
+    source: String,
+) -> Result[RunCase, String] {
+    let Some((call, raw)) = string.split_once(rest, " = ") else {
+        return Error("unreadable run oracle; expected `run f(ARGS) = RESULT`")
+    }
+    let (function, args) = read_call(clone(call))?
+    if !string.contains(source, "fn \(function)(") {
+        return Error("no function \(function) in this file")
+    }
+    let tail = read_tail(clone(string.trim(raw)))?
+    let expected = read_expected(clone(tail.body))?
+    let held = reference || suite.evaluator
+    let fault = match expected {
+        Faults(_) => true,
+        _ => false,
+    }
+    if fault && !held {
+        return Error("a fault oracle needs a reference-only run")
+    }
+    if !list.is_empty(pending.net) && !list.contains(args, "network") {
+        return Error("test-net requires a network argument")
+    }
+    if held && option.is_some(pending.native_only) {
+        return Error("an evaluator-only run cannot also be native-only")
+    }
+    if held && host_bound(args) {
+        return Error("evaluator-only runs take no host arguments")
+    }
+    let engines = if held || !list.is_empty(tail.disagree) {
+        EvaluatorOnly
+    } else if option.is_some(pending.native_only) {
+        DirectOnly
+    } else {
+        BothEngines
+    }
+    Ok(RunCase(
+        file: clone(file),
+        line: line,
+        function: take function,
+        args: take args,
+        expected: take expected,
+        trace: clone(tail.trace),
+        used: tail.used,
+        copies: clone(tail.copies),
+        disagree: clone(tail.disagree),
+        engines: engines,
+        native_only: clone(pending.native_only),
+        net: clone(pending.net),
+        controls: clone(pending.controls),
+        env: clone(suite.env),
+        library: clone(suite.library),
+    ))
+}
+
+// One explicitly selected fixture file. The controls above a run line belong to
+// that case alone; file-level backend, environment and library bind every case.
+pub fn read_suite(file: String, source: String) -> Result[List[RunCase], String] {
+    let suite = read_header(file, source)?
+    let mut cases: List[RunCase] = list.new()
+    let mut pending = Pending(native_only: None, net: list.new(), controls: list.new())
+    let mut at = 0u64
+    let mut line = 0u64
+    while let Some((text, next)) = string.next_line(source, at) {
+        line += 1u64
+        at = next
+        if let Some(raw) = string.strip_prefix(text, "// test-native-only:") {
+            let Some(marker) = native_marker(clone(string.trim(raw))) else {
+                return Error("\(file):\(line): expected one classed native-only reason")
+            }
+            if option.is_some(pending.native_only) || suite.evaluator {
+                return Error("\(file):\(line): expected one classed native-only reason")
+            }
+            pending.native_only = Some(marker)
+            continue
+        }
+        if let Some(rule) = string.strip_prefix(text, "// test-net:") {
+            let r = clone(string.trim(rule))
+            if string.is_empty(r) {
+                return Error("\(file):\(line): test-net requires a Net grant rule")
+            }
+            list.push(mut pending.net, take r)
+            continue
+        }
+        if is_control(clone(text)) {
+            list.push(mut pending.controls, clone(text))
+            continue
+        }
+        let trimmed = clone(string.trim(text))
+        let (rest, reference) = if let Some(r) = string.strip_prefix(trimmed, "// expect: run ") {
+            (clone(r), false)
+        } else if let Some(r) = string.strip_prefix(trimmed, "// expect: reference run ") {
+            (clone(r), true)
+        } else {
+            continue
+        }
+        match build_case(file, line, rest, reference, suite, pending, source) {
+            Ok(c) => list.push(mut cases, take c),
+            Error(e) => return Error("\(file):\(line): \(e)"),
+        }
+        pending = Pending(native_only: None, net: list.new(), controls: list.new())
+    }
+    Ok(cases)
+}
+
+pub fn case_id(c: RunCase) -> String {
+    "\(c.file):\(c.line) \(c.function)(\(joined(c.args, ",")))"
+}
+
+// A wrapper is a @test whose body is exactly `assert(f(ARGS))` or
+// `assert(f(ARGS) == V)` and `Ok(())`. Engines and grants are the ones the
+// wrapper's package runs it with. Any other @test is an ordinary law.
+pub fn read_wrappers(
+    file: String,
+    source: String,
+    engines: Engines,
+    net: List[String],
+) -> List[Wrapper] {
+    let mut lines: List[String] = list.new()
+    let mut at = 0u64
+    while let Some((text, next)) = string.next_line(source, at) {
+        list.push(mut lines, clone(text))
+        at = next
+    }
+    let mut out: List[Wrapper] = list.new()
+    let n = list.len(lines)
+    let mut i = 0u64
+    while i + 1u64 < n {
+        if string.trim(lines[i]) != "@test" {
+            i += 1u64
+            continue
+        }
+        let header = clone(lines[i + 1u64])
+        i += 2u64
+        let mut body: List[String] = list.new()
+        while i < n && lines[i] != "}" {
+            let t = clone(string.trim(lines[i]))
+            if !string.is_empty(t) {
+                list.push(mut body, take t)
+            }
+            i += 1u64
+        }
+        let Some(after_fn) = string.strip_prefix(header, "fn ") else {
+            continue
+        }
+        let Some((name, _)) = string.split_once(after_fn, "(") else {
+            continue
+        }
+        if list.len(body) != 2u64 || body[1] != "Ok(())" {
+            continue
+        }
+        let Some(inner_open) = string.strip_prefix(body[0], "assert(") else {
+            continue
+        }
+        let Some(inner) = string.strip_suffix(inner_open, ")") else {
+            continue
+        }
+        let (call, observes) = match string.split_once(inner, " == ") {
+            Some((c, v)) => (
+                clone(c),
+                if v == "true" {
+                    ReturnsTrue
+                } else {
+                    ReturnsEqual(clone(v))
+                },
+            ),
+            None => (clone(inner), ReturnsTrue),
+        }
+        let Ok((function, args)) = read_call(call) else {
+            continue
+        }
+        list.push(
+            mut out,
+            Wrapper(
+                file: clone(file),
+                name: clone(name),
+                function: take function,
+                args: take args,
+                observes: take observes,
+                engines: clone(engines),
+                net: clone(net),
+            ),
+        )
+    }
+    take out
+}
+
+fn engines_name(e: Engines) -> String {
+    match e {
+        BothEngines => "both engines",
+        DirectOnly => "Direct only",
+        EvaluatorOnly => "the evaluator only",
+    }
+}
+
+fn engines_cover(have: Engines, need: Engines) -> bool {
+    match have {
+        BothEngines => true,
+        DirectOnly => match need {
+            DirectOnly => true,
+            _ => false,
+        },
+        EvaluatorOnly => match need {
+            EvaluatorOnly => true,
+            _ => false,
+        },
+    }
+}
+
+fn unobservable(c: RunCase) -> Option[String] {
+    let mut parts: List[String] = list.new()
+    if option.is_some(c.trace) {
+        list.push(mut parts, "trace")
+    }
+    if option.is_some(c.used) {
+        list.push(mut parts, "retained bytes")
+    }
+    if option.is_some(c.copies) {
+        list.push(mut parts, "copy counts")
+    }
+    if !list.is_empty(c.disagree) {
+        list.push(mut parts, "engine disagreement")
+    }
+    if !list.is_empty(c.controls) {
+        list.push(mut parts, "controls")
+    }
+    if !list.is_empty(c.env) {
+        list.push(mut parts, "environment")
+    }
+    if list.is_empty(parts) {
+        None
+    } else {
+        Some(joined(parts, ", "))
+    }
+}
+
+fn wrapper_gap(c: RunCase, w: Wrapper) -> Option[String] {
+    let want = match c.expected {
+        Returns(v) => clone(v),
+        Fails(_) => return Some("the case expects a failure, which \(w.name) cannot observe"),
+        Faults(
+            _,
+        ) => return Some("the case expects an evaluator fault, which \(w.name) cannot observe"),
+    }
+    let seen = match w.observes {
+        ReturnsTrue => clone("true"),
+        ReturnsEqual(v) => clone(v),
+    }
+    if seen != want {
+        return Some("\(w.name) observes \(seen), the case expects \(want)")
+    }
+    if let Some(what) = unobservable(c) {
+        return Some("the case also checks \(what), which \(w.name) cannot observe")
+    }
+    if !engines_cover(w.engines, c.engines) {
+        return Some(
+            "\(w.name) runs on \(engines_name(w.engines)), the case needs \(engines_name(c.engines))",
+        )
+    }
+    if !same_texts(w.net, c.net) {
+        return Some(
+            "\(w.name) holds grants [\(joined(w.net, "; "))], the case needs [\(joined(c.net, "; "))]",
+        )
+    }
+    None
+}
+
+// Each case is covered by the first wrapper that matches it on every axis;
+// otherwise the reason names the first mismatching wrapper, or that none calls it.
+pub fn reconcile(cases: List[RunCase], wrappers: List[Wrapper]) -> List[Coverage] {
+    let mut out: List[Coverage] = list.new()
+    for c in cases {
+        let mut by: Option[String] = None
+        let mut gap: Option[String] = None
+        for w in wrappers {
+            if option.is_some(by) || w.function != c.function || !same_texts(w.args, c.args) {
+                continue
+            }
+            match wrapper_gap(c, w) {
+                None => {
+                    by = Some("\(w.file):\(w.name)")
+                },
+                Some(g) => {
+                    if option.is_none(gap) {
+                        gap = Some(g)
+                    }
+                },
+            }
+        }
+        if option.is_some(by) {
+            gap = None
+        } else if option.is_none(gap) {
+            gap = Some("no @test calls \(c.function)(\(joined(c.args, ",")))")
+        }
+        list.push(mut out, Coverage(case: case_id(c), by: take by, gap: take gap))
+    }
+    take out
+}
+
+fn causes_text(cs: List[Cause]) -> String {
+    let mut parts: List[String] = list.new()
+    for c in cs {
+        match c.site {
+            Some(s) => list.push(mut parts, "\(c.kind)@\(s)"),
+            None => list.push(mut parts, clone(c.kind)),
+        }
+    }
+    joined(parts, ",")
+}
+
+fn expected_text(e: Expected) -> String {
+    match e {
+        Returns(v) => clone(v),
+        Fails(cs) => "fail \(causes_text(cs))",
+        Faults(m) => "fault \(m)",
+    }
+}
+
+fn outcome_text(o: Outcome) -> String {
+    match o {
+        Returned(v) => clone(v),
+        Raised(cs) => "fail \(causes_text(cs))",
+        Faulted(m) => "fault \(m)",
+        Crashed(m) => "crash (\(m))",
+        TimedOut => clone("timeout"),
+        Denied(rule) => "denied grant \(rule)",
+    }
+}
+
+// Sites compare when both sides carry one: native engines report kinds only.
+fn causes_agree(want: List[Cause], got: List[Cause]) -> bool {
+    if list.len(want) != list.len(got) {
+        return false
+    }
+    for i in 0u64 .. list.len(want) {
+        if want[i].kind != got[i].kind {
+            return false
+        }
+        if let Some(w) = want[i].site {
+            if let Some(g) = got[i].site {
+                if w != g {
+                    return false
+                }
+            }
+        }
+    }
+    true
+}
+
+// None when the observation satisfies the case. A crash, timeout or denied
+// grant never satisfies an expected failure.
+pub fn judge(c: RunCase, o: Observed) -> Option[String] {
+    let agrees = match c.expected {
+        Returns(v) => match o.outcome {
+            Returned(r) => r == v,
+            _ => false,
+        },
+        Fails(want) => match o.outcome {
+            Raised(got) => causes_agree(want, got),
+            _ => false,
+        },
+        Faults(m) => match o.outcome {
+            Faulted(f) => f == m,
+            _ => false,
+        },
+    }
+    if !agrees {
+        return Some("expected \(expected_text(c.expected)), got \(outcome_text(o.outcome))")
+    }
+    let returns = match c.expected {
+        Returns(_) => true,
+        _ => false,
+    }
+    if let Some(u) = o.used {
+        match c.used {
+            Some(n) => {
+                if u != n {
+                    return Some("expected \(n) bytes still admitted, got \(u)")
+                }
+            },
+            None => {
+                if returns && u != 0u64 {
+                    return Some("returned with \(u) bytes still admitted")
+                }
+            },
+        }
+    }
+    if let Some(t) = c.trace {
+        if !same_texts(t, o.trace) {
+            return Some("trace: expected \(joined(t, ",")), got \(joined(o.trace, ","))")
+        }
+    }
+    if let Some(k) = c.copies {
+        if !same_texts(k, o.copies) {
+            return Some("copies: expected \(joined(k, ",")), got \(joined(o.copies, ","))")
+        }
+    }
+    None
+}
+
+// Problems that keep migration coverage open; empty means every required case
+// has exactly one fresh passing row and no row is unaccounted for.
+pub fn close_coverage(required: List[String], rows: List[FreshRow]) -> List[String] {
+    let mut problems: List[String] = list.new()
+    if list.is_empty(required) {
+        list.push(mut problems, "no required cases: an empty suite cannot close coverage")
+    }
+    for id in required {
+        let mut seen = 0u64
+        let mut verdict: Option[String] = None
+        for r in rows {
+            if r.id != id {
+                continue
+            }
+            seen += 1u64
+            verdict = match r.status {
+                Passed => None,
+                Failed(why) => Some("failed: \(why)"),
+                Cached => Some(clone("a cached result cannot close coverage")),
+                Skipped => Some(clone("a skipped case cannot close coverage")),
+                Unsupported => Some(clone("an unsupported case cannot close coverage")),
+            }
+        }
+        if seen == 0u64 {
+            list.push(mut problems, "\(id): omitted")
+        } else if seen > 1u64 {
+            list.push(mut problems, "\(id): reported \(seen) times")
+        } else if let Some(v) = verdict {
+            list.push(mut problems, "\(id): \(v)")
+        }
+    }
+    for r in rows {
+        if !list.contains(required, r.id) {
+            list.push(mut problems, "\(r.id): not a required case")
+        }
+    }
+    take problems
+}
