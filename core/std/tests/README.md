@@ -23,7 +23,8 @@ read-only directory grants. Run them from the checkout root using a CLI
 staged from this checkout, since the CLI embeds its standard library.
 Use `--rerun` so edits to external fixtures always reach the tests.
 
-    hirsel test --workspace core/vector-tests --frozen --all --rerun --grant Fs -j 2
+    hirsel test core/vector-tests/std_cases --frozen --all --rerun --grant Fs --fixture root=core/std/tests/vectors -j 2
+    hirsel test core/vector-tests/core_cases --frozen --all --rerun --grant Fs --fixture root=core/core/tests/vectors -j 2
     hirsel test config/schema --frozen --all --rerun --grant Fs -j 2
 
 The schema package compiles the source declarations used by the fixture
