@@ -1,0 +1,139 @@
+pub type Status: key + send = Added | Deleted | Modified | TypeChanged | Unmerged
+
+pub type Change: key + send {
+    path: object.Path,
+    status: Status,
+}
+
+fn below(path: Bytes, root: Bytes) -> bool noalloc {
+    let n = list.len(root)
+    list.len(path) >= n
+        && (list.len(path) == n || path[n] == b'/')
+        && list.slice(path, 0, n) == root
+}
+
+pub fn selected(path: object.Path, roots: List[object.Path]) -> bool noalloc {
+    if list.is_empty(roots) {
+        return true
+    }
+    for root in roots {
+        if below(object.path_bytes(path), object.path_bytes(root)) {
+            return true
+        }
+    }
+    false
+}
+
+fn enter(path: object.Path, roots: List[object.Path]) -> bool noalloc {
+    if selected(path, roots) {
+        return true
+    }
+    for root in roots {
+        if below(object.path_bytes(root), object.path_bytes(path)) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn head(mut repo: Repository) -> Result[Option[Revision], String] waits {
+    let mut packed: Option[Map[String, object.Id]] = None
+    let Some(value) = ref_id(repo, "HEAD", mut packed)? else {
+        if let Some(raw) = text(repo.head, "HEAD")? && string.starts_with(raw, "ref: refs/heads/") {
+            return Ok(None)
+        }
+        return Error("missing Git HEAD")
+    }
+    let Some(id) = object.parse(repo.format, value) else {
+        return Error("invalid Git HEAD")
+    }
+    Ok(Some(pinned(mut repo, id)?))
+}
+
+fn regular_mode(mode: tree.Mode) -> bool noalloc {
+    mode == File || mode == Executable || mode == GroupWritable
+}
+
+fn change(old: tree.Entry, current: index.Entry) -> Option[Status] noalloc {
+    if current.stage != 0 {
+        return Some(Unmerged)
+    }
+    if old.mode != current.mode && !(regular_mode(old.mode) && regular_mode(current.mode)) {
+        return Some(TypeChanged)
+    }
+    if old.id != current.id || (old.mode == Executable) != (current.mode == Executable) {
+        return Some(Modified)
+    }
+    None
+}
+
+pub fn staged_changes(
+    mut repo: Repository,
+    base: Option[object.Id],
+    entries: List[index.Entry],
+    roots: List[object.Path],
+) -> Result[List[Change], String] waits {
+    let mut remaining: Map[object.Path, u64] = map.new()
+    for i in 0u64 .. list.len(entries) {
+        let row = view entries[i]
+        if !row.intent_to_add && selected(row.path, roots) {
+            map.insert(mut remaining, clone(row.path), i)
+        }
+    }
+    let mut out: List[Change] = []
+    let mut pending: List[(Bytes, object.Id, u64)] = []
+    if let Some(root) = base {
+        list.push(mut pending, ([], clone(root), 0))
+    }
+    let mut room = OBJECT_LIMIT
+    while let Some((take prefix, take id, depth)) = list.pop(mut pending) {
+        if depth > 128 {
+            return Error("Git tree nesting limit")
+        }
+        let obj = read(mut repo, id)?
+        if obj.kind != Tree {
+            return Error("invalid Git tree")
+        }
+        let rows = tree.decode(repo.format, obj.body) ?=> |_| "invalid Git tree"
+        for row in rows {
+            let mut raw = clone(prefix)
+            list.append(mut raw, row.name)
+            let Some(take path) = object.path(raw) else {
+                return Error("invalid Git tree path")
+            }
+            if list.len(raw) > room {
+                return Error("Git tree paths too large")
+            }
+            room -= list.len(raw)
+            if row.mode == Directory {
+                if enter(path, roots) {
+                    list.push(mut raw, b'/')
+                    list.push(mut pending, (take raw, clone(row.id), depth + 1))
+                }
+            } else if selected(path, roots) {
+                let status = match map.remove(mut remaining, path) {
+                    Some(i) => change(row, entries[i]),
+                    None => Some(Deleted),
+                }
+                if let Some(kind) = status {
+                    list.push(mut out, Change(path: take path, status: kind))
+                }
+            }
+        }
+    }
+    for (path, i) in remaining {
+        let status: Status = if entries[i].stage == 0 {
+            Added
+        } else {
+            Unmerged
+        }
+        list.push(mut out, Change(path: clone(path), status))
+    }
+    list.sort_stable(
+        mut out,
+        fn(a: Change, b: Change) -> Order {
+            list.compare_bytes(object.path_bytes(a.path), object.path_bytes(b.path))
+        },
+    )
+    Ok(take out)
+}
