@@ -119,28 +119,6 @@ manifests.
 | **FW31** a reused linear-memory slot | a cached slot that keeps the previous instance's bytes, its size or its open pages, or that charges a grow against the previous grant | A task under 4 MiB calls `count(f)`, `grow(f, 16)` and `fill_mem(f, 1114112)`, which reads back `0xAB` at page 1. The next task, under `bound bytes 196640` (its initial 131,104 bytes plus one page), takes that slot and reads `count(f)` = 1, `fill_mem(f, 0)` = 0 and `grow(f, 0)` = 2 pages, then `grow(f, 1)` = 2 and `grow(f, 1)` = −1. |
 | **FW32** one publication after settlement | an exclusive loan copied back before delivery refuses the result, or after cancellation | A task holds `p = make(f)` at pool cell 0 and calls `fill_cell(f, mut b, 0)` with `b` the bytes 1, 2, 3, 4. Delivery finds cell 0 in the pointer index, so the task fails with `Fail("foreign pointer already held")`, and its resource's finalizer sees `b` still 1, 2, 3, 4. A task cancelled while `bound steps 10^15 { fill_spin(f, mut b, 10^12) }` runs joins `Cancelled`, and its finalizer also sees 1, 2, 3, 4. Then `fill_cell(f, mut b, 1)` returns `Some(q)`, `free(f, q)` returns 0, and `b` keeps length 4 with every byte `0xAB`. |
 
-## Freestanding compute
-
-The internal `hirsel-core-driver-example-wasm_compute` runner takes the checkout
-and the compute kit produced by `tools/native-toolchain/build-compute-kit`.
-It checks the selected definitions in `compute.hirsel`, lowers the reached
-CoreIR with the compiler's LLVM engine, links it with the kit's runtime archive
-by wasm-ld, validates the final module and calls it through raw Wasmtime. A failing invocation makes the runner exit unsuccessfully.
-
-The numeric cases compare integer bits after linking, including separate
-multiply/add, fused cancellation, signed zero, NaNs and narrowing boundaries.
-Generated CoreIR also exercises all four min/max operators through memory.
-The layout cases pass a mixed record, both cases of a callable niche, a captured
-closure and a zero-sized list longer than 2³². The failure cases inspect cause
-order and source offsets, exercise indirect recursion and bulk work under step
-bounds, and allocate and free both within a call and across reused invocations.
-
-The `digests` selector runs the std SHA-1, SHA-256, SHA-512, CRC and XXH3
-corpora through the same raw Wasmtime entry. It uses the std test vectors and
-their checked-in generators. `compute.digest_accounting` checks the exact and
-one-under step budgets at zero byte credit on Wasmtime and Eval. The
-`digest_law/digest_accounting_native` package law runs the same checks on LLVM.
-
 ## Compute call ABI
 
 The `abi` selector of the `wasm_compute` example freshly links the compute law

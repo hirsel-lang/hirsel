@@ -141,8 +141,6 @@ def build(output, work, archives, images):
     for name in (LIBLLVM, 'bin/llvm-ar', 'bin/llvm-objcopy'):
         (output / name).parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(llvm / name, output / name)
-    run([NATIVE / 'build-compute-kit', llvm, output, work / 'compute-kit',
-         '--jobs', str(jobs)], cwd=ROOT)
     hdata.install_foreign(output / 'libexec/hirsel/darwin-foreign', kit, TARGET)
     shutil.copy2(profiler_image, output / 'libexec/hirsel/prof')
     # Register the final signed executable. Neither tool holds Compiler.

@@ -35,15 +35,6 @@ The bootstrap, cross-link and foreign archive builders use separate inputs.
 | Fresh compiler driver rebuild, Linux x86-64 | No LLVM tool or shared library | The installed compiler and shell rebuild the driver from Hirsel sources. |
 | SDK and runtime archive producers, desktop targets | `llvm-ar`, `llvm-nm`, `llvm-objdump`, Clang and `llvm-objcopy` where required. The Linux SDK uses GNU objcopy. | Package objects and ABI sections, inspect members, check imports and exports. |
 | Pack host, precompiler and profiler producers | Clang, LLD, `llvm-nm`, `llvm-ar` and objcopy variants by target | Build helper images, rewrite entry symbols and inspect native sections. |
-| Wasm32 compute kit producer | Pinned Clang, `ld.lld -flavor wasm -r` and `llvm-ar` | Builds `compute-rt.a` from bitcode and checks it against its surface. Module links use the Compute toolchain’s linker. |
-
-## Freestanding compute compiler tools
-
-The Compute kit installs the runtime archive `compute-rt.a` and
-its surface `compute-rt.json` under `PREFIX/compute`. Module links use
-`bin/ld.lld -flavor wasm`. To stage the inputs in a prefix that already has
-the linker, run `tools/native-toolchain/build-compute-kit LLVM_PREFIX PREFIX WORK`.
-`LLVM_PREFIX` holds the pinned build tools.
 
 ## Static ld.lld
 
