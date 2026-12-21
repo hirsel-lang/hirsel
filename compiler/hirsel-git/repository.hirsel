@@ -8,6 +8,8 @@ pub opaque type Repository {
     format: object.Format,
     databases: List[(Dir, String)],
     indexes: Option[List[Index]],
+    decoder: Option[std.flate.Decoder],
+    pack_input: Bytes,
 }
 
 pub type Object {
@@ -183,8 +185,13 @@ fn resolve(mut repo: Repository, name: String) -> Result[String, String] waits {
     let Some(available) = view repo.indexes else {
         return Error("cannot list Git packs")
     }
+    let lower = if n % 2 == 0 {
+        result.unwrap(std.hex.decode_string(prefix))
+    } else {
+        result.unwrap(std.hex.decode_string("\(prefix)0"))
+    }
     for index in available {
-        let start = prefix_start(index, repo.width, prefix)
+        let start = prefix_start(index, repo.width, lower)
         for i in start .. index.count {
             let id = index_name(index, repo.width, i)
             if !string.starts_with(id, prefix) {
@@ -234,6 +241,44 @@ fn load(mut repo: Repository, id: String) -> Result[Object, String] waits {
     }
 }
 
+fn stream(mut cached: Option[std.flate.Decoder]) -> std.flate.Decoder {
+    match replace(mut cached, None) {
+        Some(take decoder) => take decoder,
+        None => std.flate.decoder(Zlib),
+    }
+}
+
+fn loose_data(mut cached: Option[std.flate.Decoder], input: Bytes) -> Result[Bytes, String] {
+    let mut decoder = stream(mut cached)
+    let mut raw: Bytes = list.with_capacity(4096)
+    let mut at = 0u64
+    loop {
+        let room = OBJECT_LIMIT - list.len(raw)
+        let step = std.flate.decode_step_bounded(
+            mut decoder,
+            mut raw,
+            input,
+            at,
+            list.len(input),
+            room,
+        )
+            ?=> |_| "invalid loose Git object"
+        at += step.consumed
+        match step.stop {
+            Done => {
+                if at != list.len(input) {
+                    return Error("invalid loose Git object")
+                }
+                std.flate.next_member(mut decoder)
+                cached = Some(take decoder)
+                return Ok(take raw)
+            },
+            NeedInput => return Error("invalid loose Git object"),
+            NeedOutput => list.reserve(mut raw, 1),
+        }
+    }
+}
+
 fn load_once(mut repo: Repository, id: String, depth: u64) -> Result[Object, LoadFault] waits {
     if depth > 128 || !oid(repo.width, id) {
         return Error(Invalid("invalid Git object reference"))
@@ -243,9 +288,7 @@ fn load_once(mut repo: Repository, id: String, depth: u64) -> Result[Object, Loa
     for (db, base) in repo.databases {
         match std.file.read_bounded(db, mut compressed, "\(base)\(path)", OBJECT_LIMIT) {
             Ok(()) => {
-                let mut raw: Bytes = []
-                std.flate.decode(mut raw, Zlib, compressed, OBJECT_LIMIT)
-                    ?=> |_| Invalid("invalid loose Git object")
+                let raw = loose_data(mut repo.decoder, compressed) ?=> |why| Invalid(clone(why))
                 let Some(end) = std.list.find_slice(raw, b"\0") else {
                     return Error(Invalid("missing Git header"))
                 }
@@ -397,7 +440,16 @@ pub fn open(head: Dir, common: Dir) -> Result[Repository, String] waits {
     } else {
         Sha256
     }
-    Ok(Repository(head, common, width, format, databases: [(common, "objects/")], indexes: None))
+    Ok(Repository(
+        head,
+        common,
+        width,
+        format,
+        databases: [(common, "objects/")],
+        indexes: None,
+        decoder: None,
+        pack_input: [],
+    ))
 }
 
 pub fn format(repo: Repository) -> object.Format {

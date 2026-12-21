@@ -116,10 +116,12 @@ fn ensure_indexes(mut repo: Repository) -> Result[(), String] waits {
 }
 
 fn locate(repo: Repository, id: String) -> Result[(Dir, String, u64), LoadFault] {
+    let raw = std.hex.decode_string(id) ?=> |_| Invalid("invalid Git object reference")
     if let Some(available) = view repo.indexes {
         for index in available {
-            let i = prefix_start(index, repo.width, id)
-            if i < index.count && index_name(index, repo.width, i) == id {
+            let i = prefix_start(index, repo.width, raw)
+            let at = index_offset(index, repo.width, i)
+            if i < index.count && list.slice(index.raw, at, at + repo.width) == raw {
                 return Ok((
                     index.db,
                     clone(index.path),
@@ -136,12 +138,23 @@ fn index_name(idx: Index, width: u64, i: u64) -> String {
     std.hex.encode_slice(idx.raw, at, at + width)
 }
 
-fn prefix_start(idx: Index, width: u64, name: String) -> u64 {
-    let mut lo = 0u64
-    let mut hi = idx.count
+fn prefix_start(idx: Index, width: u64, name: Bytes) -> u64 {
+    let fan = if idx.v1 {
+        0u64
+    } else {
+        8u64
+    }
+    let at = fan + 4 * int.widen::[u8, u64](name[0])
+    let mut lo = if at == fan {
+        0u64
+    } else {
+        be32(idx.raw, at - 4)
+    }
+    let mut hi = be32(idx.raw, at)
     while lo < hi {
         let mid = lo + (hi - lo) / 2
-        if index_name(idx, width, mid) < name {
+        let first = index_offset(idx, width, mid)
+        if list.compare_bytes(list.slice(idx.raw, first, first + list.len(name)), name) == Less {
             lo = mid + 1
         } else {
             hi = mid
@@ -222,16 +235,22 @@ fn pack_header(b: Bytes, pos: u64, width: u64) -> Result[(Base, u64, u64), Strin
     Ok((take base, size, at))
 }
 
-fn read_record(mut file: HostFile, pos: u64, width: u64) -> Result[(Base, Bytes), String] waits {
+fn read_record(
+    mut file: HostFile,
+    pos: u64,
+    width: u64,
+    mut decoder: std.flate.Decoder,
+    mut input: Bytes,
+) -> Result[(Base, Bytes), String] waits {
     if pos < 12 || pos > 0x7fffffffffffffffu64 {
         return Error("invalid Git pack offset")
     }
-    let mut input: Bytes = list.with_capacity(65536)
+    list.clear(mut input)
+    list.reserve(mut input, 65536)
     let _ = host.read_at(mut file, pos, mut input) ?=> |_| "cannot read Git pack"
     let (base, size, start) = pack_header(input, pos, width)?
     let mut offset = pos
     let mut from = start
-    let mut decoder = std.flate.decoder(Zlib)
     let mut out: Bytes = list.with_capacity(size + 1)
     loop {
         let step = std.flate.decode_step(mut decoder, mut out, input, from, list.len(input))
@@ -271,9 +290,12 @@ fn packed_object(
         Error(NotFound) => return Error(Unavailable("Git pack disappeared")),
         Error(_) => return Error(Invalid("cannot open Git pack")),
     }
-    let read = read_record(mut file, pos, repo.width)
-    let _ = host.close(take file)
+    let mut decoder = stream(mut repo.decoder)
+    let read = read_record(mut file, pos, repo.width, mut decoder, mut repo.pack_input)
+    host.close(take file) ?=> |_| Invalid("cannot close Git pack")
     let (base, take data) = take read ?=> |why| Invalid(clone(why))
+    std.flate.next_member(mut decoder)
+    repo.decoder = Some(take decoder)
     let source = match base {
         Full(kind) => return Ok(Object(kind: clone(kind), body: take data)),
         Back(offset) => packed_object(mut repo, db, path, offset, depth + 1)?,
