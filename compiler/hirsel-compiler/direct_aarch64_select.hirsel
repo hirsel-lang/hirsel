@@ -373,8 +373,12 @@ fn if_cond(c: aarch64.Cond, to: u64) -> Op {
     Goto(toward: aarch64.IfCond(c), to: to)
 }
 
+fn zero_branch(rt: u8, nonzero: bool, to: u64) -> Op {
+    Goto(toward: aarch64.IfZero(nonzero: nonzero, width: aarch64.X64, rt: rt), to: to)
+}
+
 fn if_nonzero(rt: u8, to: u64) -> Op {
-    Goto(toward: aarch64.IfZero(nonzero: true, width: aarch64.X64, rt: rt), to: to)
+    zero_branch(rt, true, to)
 }
 
 fn jump(to: u64) -> Op {
@@ -439,89 +443,84 @@ fn checked(
         }
         return Ok(())
     }
-    if !word {
-        match op {
-            ir.Add => emit(mut ops, reg3(aarch64.Add, T0, lhs, rhs)),
-            ir.Sub => emit(mut ops, reg3(aarch64.Sub, T0, lhs, rhs)),
-            _ => emit(mut ops, mul(T0, lhs, rhs)),
-        }
-        emit(mut ops, extend(T2, T0, ty))
-        emit(mut ops, reg3(aarch64.Subs, aarch64.ZR, T2, T0))
+    if op != ir.Mul {
+        emit(mut ops, reg3(sum_kind(op), T0, lhs, rhs))
+        check_sum(mut ops, op, ty, stub)
+    } else if !word {
+        emit(mut ops, mul(T0, lhs, rhs))
+        check_extension(mut ops, ty, stub)
+    } else if direct.signed(ty) {
+        emit(mut ops, aarch64.MulHigh(signed: true, rd: T2, rn: lhs, rm: rhs))
+        emit(mut ops, mul(T0, lhs, rhs))
+        emit(
+            mut ops,
+            aarch64.ArithReg(
+                op: aarch64.Subs,
+                width: aarch64.X64,
+                rd: aarch64.ZR,
+                rn: T2,
+                rm: T0,
+                shift: aarch64.Asr,
+                amount: 63,
+            ),
+        )
         ir.push(mut ops, if_cond(aarch64.Ne, stub))
-        return Ok(())
-    }
-    let signed = direct.signed(ty)
-    match (op, signed) {
-        (ir.Add, true) => {
-            emit(mut ops, reg3(aarch64.Adds, T0, lhs, rhs))
-            ir.push(mut ops, if_cond(aarch64.Vs, stub))
-        }
-        (ir.Sub, true) => {
-            emit(mut ops, reg3(aarch64.Subs, T0, lhs, rhs))
-            ir.push(mut ops, if_cond(aarch64.Vs, stub))
-        }
-        (ir.Add, false) => {
-            emit(mut ops, reg3(aarch64.Adds, T0, lhs, rhs))
-            ir.push(mut ops, if_cond(aarch64.Hs, stub))
-        }
-        (ir.Sub, false) => {
-            emit(mut ops, reg3(aarch64.Subs, T0, lhs, rhs))
-            ir.push(mut ops, if_cond(aarch64.Lo, stub))
-        }
-        (_, true) => {
-            emit(mut ops, aarch64.MulHigh(signed: true, rd: T2, rn: lhs, rm: rhs))
-            emit(mut ops, mul(T0, lhs, rhs))
-            emit(
-                mut ops,
-                aarch64.ArithReg(
-                    op: aarch64.Subs,
-                    width: aarch64.X64,
-                    rd: aarch64.ZR,
-                    rn: T2,
-                    rm: T0,
-                    shift: aarch64.Asr,
-                    amount: 63,
-                ),
-            )
-            ir.push(mut ops, if_cond(aarch64.Ne, stub))
-        }
-        (_, false) => {
-            emit(mut ops, aarch64.MulHigh(signed: false, rd: T2, rn: lhs, rm: rhs))
-            emit(mut ops, mul(T0, lhs, rhs))
-            ir.push(mut ops, if_nonzero(T2, stub))
-        }
+    } else {
+        emit(mut ops, aarch64.MulHigh(signed: false, rd: T2, rn: lhs, rm: rhs))
+        emit(mut ops, mul(T0, lhs, rhs))
+        ir.push(mut ops, if_nonzero(T2, stub))
     }
     Ok(())
 }
 
-// Division of t0 by t1 into t0: a zero divisor fails with `Division`. The processor's
-// division never traps, and its signed `MIN / -1` wraps, so a signed quotient fails with
-// `Overflow` when the dividend is the word's MIN and the divisor -1, or when a narrower
-// quotient leaves its type's range; the remainder of `MIN % -1` is 0, as `msub` leaves
-// it. The signed quotient's stub keeps the status written before each of its branches,
-// which the success path clears again.
+fn check_extension(mut ops: List[Op], ty: ir.Int, stub: u64) {
+    emit(mut ops, extend(T2, T0, ty))
+    emit(mut ops, reg3(aarch64.Subs, aarch64.ZR, T2, T0))
+    ir.push(mut ops, if_cond(aarch64.Ne, stub))
+}
+
+fn sum_kind(op: ir.BinaryOp) -> aarch64.ArithOp {
+    if op == ir.Add {
+        aarch64.Adds
+    } else {
+        aarch64.Subs
+    }
+}
+
+fn check_sum(mut ops: List[Op], op: ir.BinaryOp, ty: ir.Int, stub: u64) {
+    if direct.width_of(ty) < 64 {
+        check_extension(mut ops, ty, stub)
+    } else {
+        let cond = if direct.signed(ty) {
+            aarch64.Vs
+        } else if op == ir.Add {
+            aarch64.Hs
+        } else {
+            aarch64.Lo
+        }
+        ir.push(mut ops, if_cond(cond, stub))
+    }
+}
+
+// Hardware division never traps. Keep Division for zero and Overflow
+// for signed MIN / -1 or a narrow quotient outside its type.
 fn divide(
     mut ops: List[Op],
     s: Sel,
     ty: ir.Int,
     f: Option[ir.BlockId],
     k: u64,
-    rem: bool,
 ) -> Result[(), SelectFault] {
     if f == None {
         return Error(Refused(direct.Unsupported(inst: k)))
     }
     let stub = s.fail_mb[k]
     let signed = direct.signed(ty)
-    let quotient = signed && !rem
-    if quotient {
+    if signed {
         status(mut ops, s, direct.DIVISION)?
     }
-    ir.push(
-        mut ops,
-        Goto(toward: aarch64.IfZero(nonzero: false, width: aarch64.X64, rt: T1), to: stub),
-    )
-    if quotient {
+    ir.push(mut ops, zero_branch(T1, false, stub))
+    if signed {
         status(mut ops, s, direct.OVERFLOW)?
         emit(
             mut ops,
@@ -559,43 +558,31 @@ fn divide(
         )
     }
     emit(mut ops, aarch64.Divide(signed: signed, width: aarch64.X64, rd: T2, rn: T0, rm: T1))
-    if rem {
-        emit(mut ops, aarch64.MulAdd(sub: true, width: aarch64.X64, rd: T0, rn: T2, rm: T1, ra: T0))
-        return Ok(())
-    }
     emit(mut ops, aarch64.mov(T0, T2))
-    if quotient {
+    if signed {
         if direct.width_of(ty) < 64 {
-            emit(mut ops, extend(T2, T0, ty))
-            emit(mut ops, reg3(aarch64.Subs, aarch64.ZR, T2, T0))
-            ir.push(mut ops, if_cond(aarch64.Ne, stub))
+            check_extension(mut ops, ty, stub)
         }
         status(mut ops, s, 0)?
     }
     Ok(())
 }
 
-// A shift of t0 by t1: a count that is negative or at least the width fails with
-// `Overflow`. A narrow `<<` then keeps the type's canonical word.
-fn shift(
-    mut ops: List[Op],
-    ty: ir.Int,
-    f: Option[ir.BlockId],
-    k: u64,
-    stub: u64,
-    op: aarch64.Shift,
-) -> Result[(), SelectFault] {
-    if f == None {
-        return Error(Refused(direct.Unsupported(inst: k)))
-    }
-    let width = direct.width_of(ty)
-    emit(mut ops, cmp_imm(T1, width))
-    ir.push(mut ops, if_cond(aarch64.Hs, stub))
-    emit(mut ops, aarch64.ShiftReg(op: op, width: aarch64.X64, rd: T0, rn: T0, rm: T1))
-    if width < 64 && op == aarch64.Lsl {
-        emit(mut ops, extend(T0, T0, ty))
-    }
-    Ok(())
+fn logic_reg(op: aarch64.LogicOp, dst: u8, lhs: u8, rhs: u8, rotation: u64) -> aarch64.Insn {
+    aarch64.LogicReg(
+        op: op,
+        invert: false,
+        width: aarch64.X64,
+        rd: dst,
+        rn: lhs,
+        rm: rhs,
+        shift: if rotation == 0 {
+            aarch64.Lsl
+        } else {
+            aarch64.Ror
+        },
+        amount: rotation,
+    )
 }
 
 fn logic_kind(op: ir.BinaryOp) -> aarch64.LogicOp {
@@ -934,7 +921,7 @@ fn inst_ops(
         ir.Binary(op: op, ty: ty, result: r, left: l, right: x, fail: f) => {
             let stub = s.fail_mb[k]
             let name = ir.value_name(r)
-            let dst = if f == None {
+            let dst = if f == None || op == ir.Rem || op == ir.Shl || op == ir.Shr {
                 destination(s, name)
             } else {
                 T0
@@ -946,19 +933,46 @@ fn inst_ops(
                     }
                     let lhs = operand(mut ops, s, T0, ir.value_name(l))
                     let rhs = operand(mut ops, s, T1, ir.value_name(x))
-                    emit(
-                        mut ops,
-                        aarch64.LogicReg(
-                            op: logic_kind(op),
-                            invert: false,
-                            width: aarch64.X64,
-                            rd: dst,
-                            rn: lhs,
-                            rm: rhs,
-                            shift: aarch64.Lsl,
-                            amount: 0,
-                        ),
-                    )
+                    emit(mut ops, logic_reg(logic_kind(op), dst, lhs, rhs, 0))
+                }
+                ir.Rem | ir.Shl | ir.Shr => {
+                    if f == None {
+                        return Error(unsupported)
+                    }
+                    let lhs = operand(mut ops, s, T0, ir.value_name(l))
+                    let rhs = operand(mut ops, s, T1, ir.value_name(x))
+                    let signed = direct.signed(ty)
+                    let w = aarch64.X64
+                    if op == ir.Rem {
+                        // MSUB gives zero even for MIN % -1. Only a zero divisor can fail.
+                        ir.push(mut ops, zero_branch(rhs, false, stub))
+                        emit(
+                            mut ops,
+                            aarch64.Divide(signed: signed, width: w, rd: T2, rn: lhs, rm: rhs),
+                        )
+                        emit(
+                            mut ops,
+                            aarch64.MulAdd(sub: true, width: w, rd: dst, rn: T2, rm: rhs, ra: lhs),
+                        )
+                    } else {
+                        let shift = if op == ir.Shl {
+                            aarch64.Lsl
+                        } else if signed {
+                            aarch64.Asr
+                        } else {
+                            aarch64.Lsr
+                        }
+                        let width = direct.width_of(ty)
+                        emit(mut ops, cmp_imm(rhs, width))
+                        ir.push(mut ops, if_cond(aarch64.Hs, stub))
+                        emit(
+                            mut ops,
+                            aarch64.ShiftReg(op: shift, width: w, rd: dst, rn: lhs, rm: rhs),
+                        )
+                        if width < 64 && op == ir.Shl {
+                            emit(mut ops, extend(dst, dst, ty))
+                        }
+                    }
                 }
                 ir.Add | ir.Sub | ir.Mul => {
                     let lhs = operand(mut ops, s, T0, ir.value_name(l))
@@ -969,21 +983,7 @@ fn inst_ops(
                     load_expect(mut ops, s, T0, ir.value_name(l))
                     load_expect(mut ops, s, T1, ir.value_name(x))
                     match op {
-                        ir.Div => divide(mut ops, s, ty, f, k, false)?,
-                        ir.Rem => divide(mut ops, s, ty, f, k, true)?,
-                        ir.Shl => shift(mut ops, ty, f, k, stub, aarch64.Lsl)?,
-                        ir.Shr => shift(
-                            mut ops,
-                            ty,
-                            f,
-                            k,
-                            stub,
-                            if direct.signed(ty) {
-                                aarch64.Asr
-                            } else {
-                                aarch64.Lsr
-                            },
-                        )?,
+                        ir.Div => divide(mut ops, s, ty, f, k)?,
                         ir.Min => pick(mut ops, ty, f, k, false)?,
                         ir.Max => pick(mut ops, ty, f, k, true)?,
                         _ => return Error(unsupported),
@@ -1280,6 +1280,10 @@ fn term_ops(
             let test = operand(mut ops, s, T0, ir.value_name(x))
             for i in int.widen(arms.start) .. ir.end(arms) {
                 let key = b.arms[i].key
+                if key == 0 {
+                    ir.push(mut ops, zero_branch(test, false, edge_target(b, s, b.arms[i].edge)))
+                    continue
+                }
                 if key < 4096 {
                     emit(mut ops, cmp_imm(test, key))
                 } else {
@@ -1503,6 +1507,9 @@ pkg fn encode_native(
     target: member.Target,
 ) -> Result[member.Member, EncodeFault] {
     let mut p = take plan
+    if ir.pop(mut p.blocks[0].ops) != Some(jump(1)) {
+        return Error(Shape(block: 0, op: 0))
+    }
     integer_ops(b, info.state, mut p)
     let Some(g) = direct.entry_guard(b, info.live) else {
         return encode_for(p, id, 0, target)
@@ -1523,13 +1530,10 @@ pkg fn encode_native(
     } else {
         cond
     }
-    let mut open = replace(
+    let open = replace(
         mut p.blocks[0].ops,
         [Do(cmp_imm(arg_reg(g.arg), g.limit)), Goto(toward: aarch64.IfCond(slow), to: 2)],
     )
-    if ir.pop(mut open) != Some(jump(1)) {
-        return Error(Shape(block: 0, op: 0))
-    }
     p.blocks[2].ops = take open
     let mut done: List[Op] = ir.empty_list()
     if arg_reg(g.result) != RESULT {
@@ -1567,7 +1571,16 @@ fn integer_uses(b: ir.Body) -> List[u64] {
 }
 
 fn embedded(inst: ir.Inst, s: Sel) -> Option[(u64, u64)] {
-    let ir.Binary(op: op, right: r, ty: ty, fail: f, ..) = inst else {
+    if let ir.Compare(right: r, ..) = inst {
+        let name = ir.value_name(r)
+        let n = constant_of(s, name)?
+        return if n < 4096 {
+            Some((name, n))
+        } else {
+            None
+        }
+    }
+    let ir.Binary(op: op, right: r, ty: ty, ..) = inst else {
         return None
     }
     let name = ir.value_name(r)
@@ -1576,7 +1589,7 @@ fn embedded(inst: ir.Inst, s: Sel) -> Option[(u64, u64)] {
         ir.Shl | ir.Shr => if n >= direct.width_of(ty) {
             return None
         },
-        ir.Add | ir.Sub => if f != None || n >= 4096 {
+        ir.Add | ir.Sub => if n >= 4096 {
             return None
         },
         ir.BitAnd | ir.BitOr | ir.BitXor => if let Error(_) = aarch64.bitmask(n, aarch64.X64) {
@@ -1590,12 +1603,21 @@ fn embedded(inst: ir.Inst, s: Sel) -> Option[(u64, u64)] {
 // UBFIZ/SBFIZ insert the surviving low bits and restore the canonical
 // extension, including a zero-count truncation. Right shifts use the
 // complete input word, just like their variable-count forms.
-fn immediate_op(mut ops: List[Op], s: Sel, inst: ir.Inst, n: u64) {
-    let ir.Binary(op: op, left: l, result: r, ty: ty, ..) = inst else {
+fn immediate_op(mut ops: List[Op], s: Sel, inst: ir.Inst, k: u64, n: u64) {
+    let ir.Binary(op: op, left: l, result: r, ty: ty, fail: f, ..) = inst else {
         return
     }
     let lhs = operand(mut ops, s, T0, ir.value_name(l))
     let dst = destination(s, ir.value_name(r))
+    if (op == ir.Add || op == ir.Sub) && f != None {
+        emit(
+            mut ops,
+            aarch64.ArithImm(op: sum_kind(op), width: aarch64.X64, rd: T0, rn: lhs, imm: n),
+        )
+        check_sum(mut ops, op, ty, s.fail_mb[k])
+        store_to(mut ops, s, ir.value_name(r), T0)
+        return
+    }
     let insn = match op {
         ir.Shl | ir.Shr => {
             let field = if direct.signed(ty) {
@@ -1651,6 +1673,57 @@ fn rotation(b: ir.Body, s: Sel, uses: List[u64], k: u64, end: u64) -> Option[(u6
         return None
     }
     Some((ir.value_name(x), ir.value_name(v), 64 - n))
+}
+
+fn multiply_add(mut ops: List[Op], b: ir.Body, s: Sel, uses: List[u64], k: u64, end: u64) -> bool {
+    let ir.Binary(
+        op: ir.Mul,
+        left: x,
+        right: y,
+        result: product,
+        fail: None,
+        ..,
+    ) = b.insts[k] else {
+        return false
+    }
+    if k + 1 >= end || uses[ir.value_name(product)] != 1 {
+        return false
+    }
+    let ir.Binary(op: ir.Add, left: l, right: r, result: v, fail: None, ..) = b.insts[k + 1] else {
+        return false
+    }
+    let base = if r == product {
+        l
+    } else if l == product && embedded(b.insts[k + 1], s) == None {
+        r
+    } else {
+        return false
+    }
+    let lhs = operand(mut ops, s, T0, ir.value_name(x))
+    let addend = operand(mut ops, s, T2, ir.value_name(base))
+    let dst = destination(s, ir.value_name(v))
+    if let Some(n) = constant_of(s, ir.value_name(y)) && n != 0 && n & (n - 1) == 0 {
+        emit(
+            mut ops,
+            aarch64.ArithReg(
+                op: aarch64.Add,
+                width: aarch64.X64,
+                rd: dst,
+                rn: addend,
+                rm: lhs,
+                shift: aarch64.Lsl,
+                amount: int.widen(int.trailing_zeros(n)),
+            ),
+        )
+    } else {
+        let rhs = operand(mut ops, s, T1, ir.value_name(y))
+        emit(
+            mut ops,
+            aarch64.MulAdd(sub: false, width: aarch64.X64, rd: dst, rn: lhs, rm: rhs, ra: addend),
+        )
+    }
+    store_to(mut ops, s, ir.value_name(v), dst)
+    true
 }
 
 fn flags_at(b: ir.Body, t: u64, uses: List[u64]) -> Option[(u64, aarch64.Cond)] {
@@ -1725,15 +1798,21 @@ fn paired_moves(a: Op, b: Op) -> Option[Op] {
     )))
 }
 
-fn pair_edge(mut ops: List[Op]) {
+fn pair_moves(mut ops: List[Op]) {
     let mut at = 0u64
     let mut j = 0u64
     while j < list.len(ops) {
-        if j + 1 < list.len(ops) {
-            if let Some(pair) = paired_moves(ops[j], ops[j + 1]) {
-                ops[at] = pair
-                at += 1
-                j += 2
+        match ops[j] {
+            Origin(..) | Expect(..) | Define(..) | Term => {
+                j += 1
+                continue
+            }
+            _ => {}
+        }
+        if at != 0 {
+            if let Some(pair) = paired_moves(ops[at - 1], ops[j]) {
+                ops[at - 1] = pair
+                j += 1
                 continue
             }
         }
@@ -1749,7 +1828,16 @@ fn pair_edge(mut ops: List[Op]) {
 fn integer_ops(b: ir.Body, s: Sel, mut p: Plan) {
     for edge in s.edge_mb {
         if edge != 0 {
-            pair_edge(mut p.blocks[edge].ops)
+            pair_moves(mut p.blocks[edge].ops)
+        }
+    }
+    let mut incoming: List[u64] = ir.empty_list()
+    ir.fill(mut incoming, list.len(p.blocks), 0)
+    for at in view p.body {
+        for op in view p.blocks[at].ops {
+            if let Goto(to: to, ..) = op {
+                incoming[to] += 1
+            }
         }
     }
     let uses = integer_uses(b)
@@ -1768,6 +1856,7 @@ fn integer_ops(b: ir.Body, s: Sel, mut p: Plan) {
         let end = ir.end(b.blocks[t].insts)
         let mut resume = 0u64
         let mut keep = true
+        let mut zero: Option[u8] = None
         for op in view ops {
             match op {
                 Origin(inst: k) => {
@@ -1776,19 +1865,64 @@ fn integer_ops(b: ir.Body, s: Sel, mut p: Plan) {
                         continue
                     }
                     let inst = b.insts[k]
-                    if let ir.Const(result: v, ..) = inst && omit[ir.value_name(v)] {
-                        continue
-                    }
-                    if let Some((cmp, _)) = flags && cmp == k {
-                        if let ir.Compare(left: l, right: r, ..) = inst {
-                            let a = operand(mut out, s, T0, ir.value_name(l))
-                            let c = operand(mut out, s, T1, ir.value_name(r))
-                            emit(mut out, reg3(aarch64.Subs, aarch64.ZR, a, c))
+                    if let ir.Const(result: v, bits: bits) = inst {
+                        let name = ir.value_name(v)
+                        if omit[name] {
+                            continue
+                        }
+                        if bits == 0 && destination(s, name) == T0 {
+                            store_to(mut out, s, name, aarch64.ZR)
                             continue
                         }
                     }
+                    if let ir.Compare(left: l, right: r, op: test, ty: ty, result: v) = inst {
+                        let a = operand(mut out, s, T0, ir.value_name(l))
+                        let cond = compare_cond(test, direct.signed(ty))
+                        let branch = flags == Some((k, cond))
+                        if let Some((_, n)) = embedded(inst, s) {
+                            // A later constant may overwrite the tested register.
+                            if branch
+                                && k + 1 == end
+                                && n == 0
+                                && (cond == aarch64.Eq || cond == aarch64.Ne) {
+                                zero = Some(a)
+                                continue
+                            }
+                            emit(mut out, cmp_imm(a, n))
+                        } else {
+                            let c = operand(mut out, s, T1, ir.value_name(r))
+                            emit(mut out, reg3(aarch64.Subs, aarch64.ZR, a, c))
+                        }
+                        if !branch {
+                            let dst = destination(s, ir.value_name(v))
+                            emit(mut out, cset(dst, cond))
+                            store_to(mut out, s, ir.value_name(v), dst)
+                        }
+                        continue
+                    }
+                    if multiply_add(mut out, b, s, uses, k, end) {
+                        resume = k + 2
+                        continue
+                    }
                     if let Some((x, v, n)) = rotation(b, s, uses, k, end) {
                         let lhs = operand(mut out, s, T0, x)
+                        if k + 3 < end && uses[v] == 1 {
+                            let next = b.insts[k + 3]
+                            if let ir.Binary(
+                                op: ir.BitXor,
+                                left: l,
+                                right: r,
+                                result: z,
+                                ..,
+                            ) = next && ir.value_name(l) == v && embedded(next, s) == None {
+                                let rhs = operand(mut out, s, T1, ir.value_name(r))
+                                let dst = destination(s, ir.value_name(z))
+                                emit(mut out, logic_reg(aarch64.Eor, dst, rhs, lhs, n))
+                                store_to(mut out, s, ir.value_name(z), dst)
+                                resume = k + 4
+                                continue
+                            }
+                        }
                         let dst = destination(s, v)
                         emit(mut out, aarch64.RotateRight(rd: dst, rn: lhs, amount: n))
                         store_to(mut out, s, v, dst)
@@ -1796,7 +1930,7 @@ fn integer_ops(b: ir.Body, s: Sel, mut p: Plan) {
                         continue
                     }
                     if let Some((_, n)) = embedded(inst, s) {
-                        immediate_op(mut out, s, inst, n)
+                        immediate_op(mut out, s, inst, k, n)
                         continue
                     }
                     keep = true
@@ -1806,13 +1940,20 @@ fn integer_ops(b: ir.Body, s: Sel, mut p: Plan) {
                         if let ir.Branch(yes: y, no: n, ..) = b.blocks[t].term {
                             let yes = skip_copy(p, edge_target(b, s, y))
                             let no = skip_copy(p, edge_target(b, s, n))
-                            if yes == at + 1 {
-                                ir.push(mut out, if_cond(invert(cond), no))
+                            let (cc, target) = if yes == at + 1 {
+                                (invert(cond), no)
                             } else {
-                                ir.push(mut out, if_cond(cond, yes))
-                                if no != at + 1 {
-                                    ir.push(mut out, jump(no))
-                                }
+                                (cond, yes)
+                            }
+                            ir.push(
+                                mut out,
+                                match zero {
+                                    Some(reg) => zero_branch(reg, cc == aarch64.Ne, target),
+                                    None => if_cond(cc, target),
+                                },
+                            )
+                            if yes != at + 1 && no != at + 1 {
+                                ir.push(mut out, jump(no))
                             }
                             break
                         }
@@ -1820,7 +1961,13 @@ fn integer_ops(b: ir.Body, s: Sel, mut p: Plan) {
                     keep = true
                 }
                 Goto(toward: aarch64.Jump, to: to) if keep => {
-                    let dest = skip_copy(p, to)
+                    let mut dest = skip_copy(p, to)
+                    if let machine.Edge(edge: e) = p.blocks[to].kind && incoming[to] == 1 {
+                        let mut moves = replace(mut p.blocks[to].ops, [])
+                        let _ = ir.pop(mut moves)
+                        ir.extend_take(mut out, take moves)
+                        dest = p.body[int.widen(b.edges[e].target.id)]
+                    }
                     if dest != at + 1 {
                         ir.push(mut out, jump(dest))
                     }
@@ -1832,6 +1979,7 @@ fn integer_ops(b: ir.Body, s: Sel, mut p: Plan) {
                 ir.push(mut out, op)
             }
         }
+        pair_moves(mut out)
         p.blocks[at].ops = take out
     }
 }
