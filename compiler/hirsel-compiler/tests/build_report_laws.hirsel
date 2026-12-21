@@ -695,7 +695,7 @@ fn br_forward_source() -> String {
     swap(source, "int.narrow(s1 + s2)", "assert(s1 + s2 == 50)\n    Ok(())")
 }
 
-fn br_forward_sites(rows: List[(String, u64, String)], body: u64) {
+fn br_forward_sites(rows: List[(String, u64, String)], body: u64, line: u64) {
     for row in rows {
         if row.0 != "wrap_local" {
             continue
@@ -718,6 +718,19 @@ fn br_forward_sites(rows: List[(String, u64, String)], body: u64) {
             assert(inc_json_str(doc, "\(first)/outcome") == "applied")
             assert(inc_json_str(doc, "\(next)/outcome") == "missed")
             assert(inc_json_str(doc, "\(next)/reason") == "short_reload")
+            let src = "\(next)/source"
+            assert(inc_json_str(doc, "\(src)/0") == "wrap_local")
+            assert(inc_json_str(doc, "\(src)/1") == "wrap_local#\(body)")
+            assert(inc_json_str(doc, "\(src)/2") == "main.hirsel")
+            assert(inc_json_u64(doc, "\(src)/3") == line)
+            assert(inc_json_u64(doc, "\(src)/4") == 17)
+            assert(inc_json_str(doc, "\(src)/5") == "direct_forwarding")
+            assert(inc_json_str(doc, "\(src)/6") == "missed")
+            assert(inc_json_u64(doc, "\(src)/7") == 1)
+            assert(inc_json_u64(doc, "\(src)/8/body") == body)
+            assert(inc_json_u64(doc, "\(src)/8/call") == inc_json_u64(doc, "\(next)/call"))
+            assert(inc_json_u64(doc, "\(src)/8/pass") == 1)
+            assert(inc_json_str(doc, "\(src)/8/reason") == "short_reload")
         }
         return
     }
@@ -759,7 +772,7 @@ fn frame_census_forwarding_follows_the_published_link_across_trace_changes() -> 
     let Ok(rows) = standalone.frame_census(m, c, s, traced, true) else {
         return Error(())
     }
-    br_forward_sites(rows, wf_fn_index(m, "wrap_local"))
+    br_forward_sites(rows, wf_fn_index(m, "wrap_local"), 13)
     let again = br_forward_image(mut s, m, c)
     assert(again == plain && s.inputs.lowered == 0)
     assert(standalone.frame_census(m, c, s, again, true) == Ok(clone(rows)))
@@ -796,7 +809,7 @@ fn br_release_frames(text: String, previous: Bytes) -> (Bytes, Bytes, List[(Stri
     let Ok(take frames) = standalone.frame_census(m, c, s, image, true) else {
         fail("release frames")
     }
-    br_forward_sites(frames, wf_fn_index(m, "wrap_local"))
+    br_forward_sites(frames, wf_fn_index(m, "wrap_local"), 13)
     (take image, take record, take frames)
 }
 
@@ -808,4 +821,190 @@ fn frame_census_forwarding_keeps_default_cold_and_warm_release_images_identical(
     let (warm, _, replayed) = br_release_frames(text, saved)
     assert(plain == cold && cold == warm)
     assert(rows == replayed)
+}
+
+@test
+fn frame_census_forwarding_rebinds_edits_and_rejects_stale_or_ambiguous_sites() -> Result[(), ()] {
+    let source = br_forward_source()
+    let mut m = read_single(source)
+    let mut sem = check.session()
+    let Ok((c, _)) = check.check_session(mut sem, mut m) else {
+        return Error(())
+    }
+    let mut s = native.session()
+    native.configure_reports(mut s, false, true)
+    let image = br_forward_image(mut s, m, c)
+    let shifted = swap(source, "    let mut w =", "\n    let mut w =")
+    let mut after = read_single(shifted)
+    let Ok((checked, _)) = check.check_session(mut sem, mut after) else {
+        return Error(())
+    }
+    assert(
+        standalone.frame_census(after, checked, s, image, true)
+            == Error("stale forwarding source revision"),
+    )
+    let next = br_forward_image(mut s, after, checked)
+    assert(s.inputs.reused > 0)
+    let Ok(rows) = standalone.frame_census(after, checked, s, next, true) else {
+        return Error(())
+    }
+    br_forward_sites(rows, wf_fn_index(after, "wrap_local"), 14)
+    let twice = swap(shifted, "    let mut w =", "    let _ = produce(y, x, z)\n    let mut w =")
+    let mut amb = read_single(twice)
+    let Ok((both, _)) = check.check_session(mut sem, mut amb) else {
+        return Error(())
+    }
+    let last = br_forward_image(mut s, amb, both)
+    let Ok(report) = standalone.frame_census(amb, both, s, last, true) else {
+        return Error(())
+    }
+    for row in report {
+        if row.0 == "wrap_local" {
+            assert(string.contains(row.2, "\"source\":null"))
+            assert(!string.contains(row.2, "\"source\":["))
+            assert(string.contains(row.2, "\"outcome\":\"missed\""))
+            return Ok(())
+        }
+    }
+    Error(())
+}
+
+@test
+fn frame_census_separates_byte_copy_and_cleared_list_cleanup() -> Result[(), ()] {
+    let text =
+        #|fn finish(take b: Bytes) -> Bytes { take b }
+        #|fn discard(take b: Bytes) {}
+        #|pub fn main() -> Result[(), Exit] {
+        #|    let mut b: Bytes = list.with_capacity(4)
+        #|    list.append(mut b, b"abc")
+        #|    let result = finish(take b)
+        #|    discard(take result)
+        #|    Ok(())
+        #|}
+    let mut m = read_single(text)
+    let Ok(c) = check.check(mut m) else {
+        return Error(())
+    }
+    let mut s = native.session()
+    native.configure_reports(mut s, false, true)
+    let image = br_forward_image(mut s, m, c)
+    let Ok(rows) = standalone.frame_census(m, c, s, image, true) else {
+        return Error(())
+    }
+    let mut seen = 0u64
+    for row in rows {
+        if row.0 != "main" && row.0 != "finish" && row.0 != "discard" {
+            continue
+        }
+        region r {
+            let Ok(doc) = std.json.parse(r, "{\"frame_bytes\":\(row.1)\(row.2)}") else {
+                return Error(())
+            }
+            if row.0 == "main" {
+                assert(inc_json_u64(doc, "/traffic/move_bytes") == 1)
+                assert(inc_json_u64(doc, "/traffic/zero_stores") > 0)
+            } else {
+                assert(inc_json_u64(doc, "/traffic/free_list") == 1)
+                let n = if row.0 == "finish" {
+                    1u64
+                } else {
+                    0u64
+                }
+                assert(inc_json_u64(doc, "/traffic/cleared_slots") == n)
+                assert(inc_json_u64(doc, "/traffic/free_after_move") == n)
+            }
+            seen += 1
+        }
+    }
+    assert(seen == 3)
+    Ok(())
+}
+
+@test
+fn frame_census_forwarding_uses_the_physical_file_of_a_split_module() -> Result[(), ()] {
+    let Ok(
+        take parsed,
+    ) = scope_read(
+        [scope_package("local/demo@1", "", [])],
+        ["first.hirsel", "second.hirsel", "main.hirsel"],
+        [
+            (2u32, ["app"], "fn other() {}\n"),
+            (2u32, ["app"], swap(br_forward_source(), "pub fn main()", "pub fn run()")),
+            (2u32, ["main"], "pub fn main() -> Result[(), Exit] { app.run() }\n"),
+        ],
+    ) else {
+        return Error(())
+    }
+    let mut m = take parsed
+    let Ok(c) = check.check(mut m) else {
+        return Error(())
+    }
+    let mut s = native.session()
+    native.configure_reports(mut s, false, true)
+    let image = br_forward_image(mut s, m, c)
+    let Ok(rows) = standalone.frame_census(m, c, s, image, true) else {
+        return Error(())
+    }
+    for row in rows {
+        if row.0 == "first.hirsel.wrap_local" {
+            region r {
+                let Ok(doc) = std.json.parse(r, "{\"frame_bytes\":\(row.1)\(row.2)}") else {
+                    return Error(())
+                }
+                let src = "/forwarding/sites/1/source"
+                assert(inc_json_str(doc, "\(src)/0") == "local/demo@1/app/wrap_local")
+                assert(inc_json_str(doc, "\(src)/2") == "second.hirsel")
+                assert(inc_json_u64(doc, "\(src)/3") == 13)
+                assert(inc_json_u64(doc, "\(src)/4") == 17)
+            }
+            return Ok(())
+        }
+    }
+    Error(())
+}
+
+@test
+fn frame_census_distinguishes_string_from_and_a_final_buffer_move() -> Result[(), ()] {
+    let text =
+        #|fn duplicate(s: String) -> String { string.from(s) }
+        #|fn buffer(s: String) -> Bytes {
+        #|    let src = string.as_bytes(s)
+        #|    let mut b: Bytes = list.with_capacity(list.len(src))
+        #|    list.append(mut b, src)
+        #|    take b
+        #|}
+        #|pub fn main() -> Result[(), Exit] {
+        #|    assert(duplicate("abc") == "abc")
+        #|    assert(buffer("abc") == b"abc")
+        #|    Ok(())
+        #|}
+    let mut s = native.session()
+    native.configure_reports(mut s, false, true)
+    let (image, m, c) = br_compile(mut s, text)?
+    let Ok(rows) = standalone.frame_census(m, c, s, image, true) else {
+        return Error(())
+    }
+    let mut seen = 0u64
+    for row in rows {
+        if row.0 != "guest.duplicate" && row.0 != "guest.buffer" {
+            continue
+        }
+        region r {
+            let Ok(doc) = std.json.parse(r, "{\"frame_bytes\":\(row.1)\(row.2)}") else {
+                return Error(())
+            }
+            let moved = if row.0 == "guest.buffer" {
+                1u64
+            } else {
+                0u64
+            }
+            assert(inc_json_u64(doc, "/traffic/move_bytes") == 1)
+            assert(inc_json_u64(doc, "/traffic/zero_stores") == 1 + moved)
+            assert(inc_json_u64(doc, "/traffic/cleared_slots") == moved)
+            assert(inc_json_u64(doc, "/traffic/free_after_move") == moved)
+            seen += 1
+        }
+    }
+    assert(seen == 2)
+    Ok(())
 }

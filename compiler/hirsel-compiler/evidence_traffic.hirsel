@@ -2,6 +2,7 @@
 // Only a full word at an allocator home is a spill. Capture words precede status,
 // and explicit slots and outgoing arguments follow the colored spill region.
 pkg type Traffic {
+    moves: MoveTraffic,
     spill_displacements: List[u64],
     spills: List[u64],
     reloads: List[u64],
@@ -137,15 +138,15 @@ fn classify(
     if list.len(insns) != list.len(item.exec.insns) {
         return Error("instruction count mismatch")
     }
-    let selected = if internal {
+    let (take selected, moves) = if internal {
         // The retained body precedes the validated rewrites in native.compile_target.
         let simplified = lower.simplify(b) ?=> lower.rewrite_diagnostic
         match view simplified.body {
-            Some(rewritten) => direct.native_selection(rewritten),
-            None => direct.native_selection(b),
+            Some(rewritten) => (direct.native_selection(rewritten), move_traffic(rewritten)),
+            None => (direct.native_selection(b), move_traffic(b)),
         }
     } else {
-        direct.selection(b)
+        (direct.selection(b), move_traffic(b))
     }
     let Ok((plan, h, _)) = take selected else {
         return Error("missing allocation")
@@ -154,6 +155,7 @@ fn classify(
         return Error("allocation mismatch")
     }
     let mut t = Traffic(
+        moves: moves,
         spill_displacements: [],
         spills: [],
         reloads: [],
@@ -323,6 +325,11 @@ pkg fn traffic_json(
     push_u64_list(mut out, t.copies)
     ir.put_text(mut out, ",\"redundant\":")
     push_u64_list(mut out, t.redundant)
+    push_kv_u64(mut out, ",\"move_bytes\":", t.moves.move_bytes)
+    push_kv_u64(mut out, ",\"zero_stores\":", t.moves.zero_stores)
+    push_kv_u64(mut out, ",\"cleared_slots\":", t.moves.cleared_slots)
+    push_kv_u64(mut out, ",\"free_list\":", t.moves.free_list)
+    push_kv_u64(mut out, ",\"free_after_move\":", t.moves.free_after_move)
     ir.put_text(mut out, "}")
     Ok(take out)
 }
@@ -345,7 +352,11 @@ fn forward_reason(reason: lower.ForwardMiss) -> String {
 
 // One call can be considered on multiple passes. Keep lowering order and
 // count each decision, including a later miss on a previously forwarded call.
-pkg fn push_forwarding_json(mut out: String, rows: List[lower.ForwardRemark]) {
+pkg fn push_forwarding_json(
+    mut out: String,
+    rows: List[lower.ForwardRemark],
+    sources: Map[lower.ForwardSite, ForwardSource],
+) {
     let mut applied = 0u64
     ir.put_text(mut out, ",\"forwarding\":{\"sites\":[")
     for i in 0u64 .. list.len(rows) {
@@ -366,8 +377,207 @@ pkg fn push_forwarding_json(mut out: String, rows: List[lower.ForwardRemark]) {
                 push_kv_str(mut out, ",\"reason\":", forward_reason(reason))
             }
         }
+        ir.put_text(mut out, ",\"source\":")
+        if let Some(src) = map.get(sources, row.site) {
+            push_source_remark(mut out, src, row)
+        } else {
+            ir.put_text(mut out, "null")
+        }
         ir.put_text(mut out, "}")
     }
     push_kv_u64(mut out, "],\"applied\":", applied)
     push_kv_u64_end(mut out, ",\"missed\":", list.len(rows) - applied)
+}
+
+pub type ForwardSource: key {
+    def_path: String,
+    instance: String,
+    file: String,
+    line: u32,
+    col: u32
+}
+
+/// Only uniquely attributable decisions in the published trace have entries.
+/// A session from a different checked revision cannot supply source coordinates.
+pub fn forward_sources(
+    m: source.syntax.Module,
+    c: check.Checked,
+    s: native.Session,
+) -> Result[Map[lower.ForwardSite, ForwardSource], String] {
+    let mut out: Map[lower.ForwardSite, ForwardSource] = map.new()
+    let Some(trace) = view s.inputs.forwarding else {
+        return Ok(take out)
+    }
+    if trace.revision != check.forward_revision(m, c) {
+        return Error("stale forwarding source revision")
+    }
+    let generated = check.generated_files(m)
+    let mut lines: List[List[u32]] = []
+    for i in 0u64 .. list.len(m.functions) {
+        let id: u32 = ir.narrow(i)
+        let Some(rows) = map.get(trace.rows, id) else {
+            continue
+        }
+        let Some(slot) = ir.map_get(s.inputs.index, id) else {
+            continue
+        }
+        let input = view s.inputs.rows[slot]
+        let native.Named(unit: unit, name: name) = native.input_definition(input) else {
+            continue
+        }
+        let f = m.functions[i]
+        let u = view m.units[int.widen(f.unit)]
+        if u.name != unit || check.token_text(m, f.name) != name {
+            return Error("stale forwarding definition")
+        }
+        let path = if string.is_empty(unit) {
+            ir.dup(name)
+        } else {
+            check.def_path(m, i)
+        }
+        let owner = check.source_file(m, source.syntax.token(m, f.name).span.start)
+        if generated[owner] {
+            continue
+        }
+        let sites = check.direct_call_sites(m, c, i, native.input_body(input))
+        for row in rows {
+            let Some(at) = ir.map_get(sites, row.site.call) else {
+                continue
+            }
+            if row.site.body != i || at == check.NONE || check.source_file(m, at) != owner {
+                continue
+            }
+            let (take file, line, col) = check.source_position(m, mut lines, at)
+            ir.map_insert(
+                mut out,
+                row.site,
+                ForwardSource(
+                    def_path: ir.dup(path),
+                    instance: ir.cat3(path, "#", ir.int_text(i)),
+                    file: take file,
+                    line: ir.narrow(line),
+                    col: ir.narrow(col),
+                ),
+            )
+        }
+    }
+    Ok(take out)
+}
+
+// Keep the profile reader's nine SourceRemark fields in order.
+fn push_source_remark(mut out: String, src: ForwardSource, row: lower.ForwardRemark) {
+    push_kv_str(mut out, "[", src.def_path)
+    push_kv_str(mut out, ",", src.instance)
+    push_kv_str(mut out, ",", src.file)
+    push_kv_u32(mut out, ",", src.line)
+    push_kv_u32(mut out, ",", src.col)
+    ir.put_text(mut out, ",\"direct_forwarding\",")
+    match row.outcome {
+        lower.Applied => json_quoted(mut out, "applied"),
+        lower.Missed(_) => json_quoted(mut out, "missed"),
+    }
+    push_kv_u64(mut out, ",1,{\"body\":", row.site.body)
+    push_kv_u32(mut out, ",\"call\":", row.site.call)
+    push_kv_u64(mut out, ",\"pass\":", row.site.pass)
+    if let lower.Missed(reason) = row.outcome {
+        push_kv_str(mut out, ",\"reason\":", forward_reason(reason))
+    }
+    ir.put_text(mut out, "}]")
+}
+
+pkg type MoveTraffic {
+    move_bytes: u64,
+    zero_stores: u64,
+    cleared_slots: u64,
+    free_list: u64,
+    free_after_move: u64
+}
+
+fn whole_slot(b: ir.Body, a: ir.AddressId) -> Option[u32] {
+    let addr = b.addresses[int.widen(a.id)]
+    if let ir.SlotBase(slot) = addr.base && addr.steps.len == 0 {
+        return Some(slot.id)
+    }
+    None
+}
+
+// Count static sites in the selected IR. A final move needs a read, a clear
+// of that exact word and a reload used by free_list. Give up at joins,
+// possible aliases and intervening calls, including calls with output slots.
+pkg fn move_traffic(b: ir.Body) -> MoveTraffic {
+    let mut t = MoveTraffic(
+        move_bytes: 0,
+        zero_stores: 0,
+        cleared_slots: 0,
+        free_list: 0,
+        free_after_move: 0,
+    )
+    let mut zeros: Map[u32, bool] = map.new()
+    for inst in b.insts {
+        if let ir.Const(result: v, bits: 0) = inst {
+            ir.map_insert(mut zeros, v.id, true)
+        }
+    }
+    for block in b.blocks {
+        let mut slots: Map[u32, bool] = map.new()
+        let mut reloads: Map[u32, bool] = map.new()
+        for k in int.widen(block.insts.start) .. ir.end(block.insts) {
+            match b.insts[k] {
+                ir.Read(result: v, address: a) => {
+                    let Some(slot) = whole_slot(b, a) else {
+                        continue
+                    }
+                    if ir.map_get(slots, slot) == Some(true) {
+                        ir.map_insert(mut reloads, v.id, true)
+                    } else {
+                        ir.map_insert(mut slots, slot, false)
+                    }
+                }
+                ir.Store(address: a, value: v) => {
+                    let zero = ir.map_get(zeros, v.id) != None
+                    if zero {
+                        t.zero_stores += 1
+                    }
+                    let Some(slot) = whole_slot(b, a) else {
+                        slots = map.new()
+                        continue
+                    }
+                    if zero && ir.map_get(slots, slot) == Some(false) {
+                        ir.map_insert(mut slots, slot, true)
+                        t.cleared_slots += 1
+                    } else {
+                        let _ = ir.map_remove(mut slots, slot)
+                    }
+                }
+                ir.Call(call: id) => {
+                    let row = b.calls[int.widen(id.id)]
+                    if let ir.Runtime(r) = row.callee {
+                        if ir.spelled(b, r, "move_bytes") {
+                            t.move_bytes += 1
+                        }
+                        if ir.spelled(b, r, "free_list") {
+                            t.free_list += 1
+                            if row.args.len == 1 {
+                                if let ir.ByValue(
+                                    v,
+                                ) = b.args[
+                                    int.widen(row.args.start)
+                                ] && ir.map_get(reloads, v.id) != None {
+                                    t.free_after_move += 1
+                                }
+                            }
+                        }
+                    }
+                    slots = map.new()
+                    reloads = map.new()
+                }
+                ir.Drop(..) => {
+                    slots = map.new()
+                    reloads = map.new()
+                }
+                _ => {}
+            }
+        }
+    }
+    t
 }
