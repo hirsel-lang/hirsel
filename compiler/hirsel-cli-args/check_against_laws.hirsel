@@ -823,3 +823,116 @@ fn check_against_ambiguous_abbreviations(parent: Dir) waits {
         result.unwrap(std.dir.remove_all(parent, name))
     }
 }
+
+@test
+fn git_publication_tree_order_and_raw_bytes() {
+    let blob = option.unwrap(git.object.parse(Sha1, "3367afdbbf91e638efe983616377c60477cc6612"))
+    let dir = option.unwrap(git.object.parse(Sha1, "69260c594c61e99d3315709fb12ea8d8039c2d87"))
+    let entries: List[
+        git.tree.Entry,
+    ] = [
+        git.tree.Entry(mode: Directory, name: b"src", id: clone(dir)),
+        git.tree.Entry(mode: Link, name: b"\xff", id: clone(blob)),
+        git.tree.Entry(mode: Executable, name: b"src0", id: clone(blob)),
+        git.tree.Entry(mode: File, name: b"src.c", id: clone(blob)),
+    ]
+    let mut want: Bytes = b"100644 src.c\0"
+    list.append(mut want, git.object.raw_id(blob))
+    list.append(mut want, b"40000 src\0")
+    list.append(mut want, git.object.raw_id(dir))
+    list.append(mut want, b"100755 src0\0")
+    list.append(mut want, git.object.raw_id(blob))
+    list.append(mut want, b"120000 \xff\0")
+    list.append(mut want, git.object.raw_id(blob))
+    assert(git.tree.encode(Sha1, entries) == Ok(take want))
+    assert(git.tree.encode(Sha256, entries) == Error(Malformed))
+    let conflict: List[
+        git.tree.Entry,
+    ] = [clone(entries[0]), git.tree.Entry(mode: File, name: b"src", id: clone(blob))]
+    assert(git.tree.encode(Sha1, conflict) == Error(Duplicate(b"src")))
+    for path in [b"", b".", b"..", b"a/b", b"\0"] {
+        assert(
+            git.tree.encode(Sha1, [git.tree.Entry(mode: File, name: clone(path), id: clone(blob))])
+                == Error(Malformed),
+        )
+    }
+}
+
+@test
+fn git_publication_guards_and_reopen(parent: Dir) waits {
+    for wide in [false, true] {
+        let mut name = string.with_capacity(host.TEMP_NAME_SPARE_BYTES)
+        let d = result.unwrap(std.dir.create_temp(parent, mut name))
+        if wide {
+            result.unwrap(std.file.write(d, "config", b"[extensions]\nobjectFormat = sha256\n"))
+        }
+        let repo = result.unwrap(git.repository.open(d, d))
+        let blob = result.unwrap(git.repository.write(repo, Blob, b"old\n"))
+        let tree = result
+            .unwrap(git.tree.encode(
+            git.repository.format(repo),
+            [git.tree.Entry(mode: File, name: b"main.hirsel", id: clone(blob))],
+        ))
+        let root = result.unwrap(git.repository.write(repo, Tree, tree))
+        let data = string.into_bytes("tree \(git.object.hex(root))\n\nfixture\n")
+        let first = result.unwrap(git.repository.write(repo, Commit, data))
+        if !wide {
+            assert(git.object.hex(first) == OLD)
+        }
+        let next = string.into_bytes(
+            "tree \(git.object.hex(root))\nparent \(git.object.hex(first))\n\nnext\n",
+        )
+        let last = result.unwrap(git.repository.write(repo, Commit, next))
+        let path = "refs/proposals/topic"
+        assert(git.repository.direct(repo, path) == Ok(None))
+        assert(
+            git.repository.publish(repo, path, None, blob) == Error("proposal must name a commit"),
+        )
+        result
+            .unwrap(std.file.write(
+            d,
+            "packed-refs",
+            string.as_bytes("\(git.object.hex(first)) \(path)\n"),
+        ))
+        assert(git.repository.direct(repo, path) == Ok(Some(clone(first))))
+        assert(git.repository.publish(repo, path, None, last) == Ok(Stale(Some(clone(first)))))
+        write_ref(d, "refs/proposals/topic.lock", "occupied")
+        assert(git.repository.publish(repo, path, Some(clone(first)), last) == Ok(Busy))
+        let mut kept: Bytes = []
+        result.unwrap(std.file.read(d, mut kept, "refs/proposals/topic.lock"))
+        assert(kept == b"occupied\n")
+        result.unwrap(host.remove(d, "refs/proposals/topic.lock"))
+        assert(git.repository.publish(repo, path, Some(clone(first)), last) == Ok(Applied))
+        let mut fresh = result.unwrap(git.repository.open(d, d))
+        assert(git.repository.publish(fresh, path, Some(clone(first)), last) == Ok(Already))
+        assert(git.repository.publish(fresh, path, None, first) == Ok(Stale(Some(clone(last)))))
+        let rev = result.unwrap(git.repository.revision(mut fresh, path))
+        assert(rev.id == last && rev.tree == root)
+        assert(result.unwrap(git.repository.read(mut fresh, blob)).body == b"old\n")
+        write_ref(d, "refs/proposals/alias", "ref: refs/proposals/topic")
+        assert(
+            git.repository.publish(repo, "refs/proposals/alias", None, first)
+                == Error("symbolic Git reference refs/proposals/alias"),
+        )
+        assert(git.repository.direct(repo, path) == Ok(Some(clone(last))))
+        let Error(NotFound) = host.stat(d, "refs/proposals/alias.lock") else {
+            fail("leaked lock")
+        }
+        for bad in [
+            "refs/heads/main",
+            "refs/proposals/x.lock",
+            "refs/proposals/../bad",
+            "refs/proposals/.bad",
+            "refs/proposals/a@{b",
+        ] {
+            assert(
+                git.repository.publish(repo, bad, None, last)
+                    == Error("invalid proposal reference"),
+            )
+        }
+        let stale_object = git.object.hex(blob)
+        loose(d, stale_object, "blob", b"conflict\n")
+        assert(git.repository.write(repo, Blob, b"old\n") == Error("existing Git object differs"))
+        result.unwrap(std.dir.remove_all(parent, name))
+    }
+}

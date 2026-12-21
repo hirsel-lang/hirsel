@@ -1,0 +1,116 @@
+pub type Publication: key + send = Applied | Already | Busy | Stale(Option[object.Id])
+
+fn durable_parent(root: Dir, path: String) -> Result[Dir, String] waits {
+    let mut parent = root
+    let mut start = 0u64
+    while let Some(end) = string.find(path, start, "/") {
+        let part = string.slice(path, start, end)
+        match host.mkdir(parent, part) {
+            Ok(()) | Error(Exists) => (),
+            Error(_) => return Error("cannot create Git directory \(part)"),
+        }
+        let child = host.open_dir(parent, part) ?=> |_| "cannot open Git directory \(part)"
+        host.sync_dir(parent) ?=> |_| "cannot sync Git directory containing \(part)"
+        parent = child
+        start = end + 1
+    }
+    Ok(parent)
+}
+
+pub fn write(repo: Repository, kind: object.Kind, body: Bytes) -> Result[object.Id, String] waits {
+    let header = "\(object.name(kind)) \(list.len(body))\0"
+    if list.len(body) > OBJECT_LIMIT - string.byte_len(header) {
+        return Error("Git object too large")
+    }
+    let id = object.identify(repo.format, kind, body)
+    let hex = object.hex(id)
+    let leaf = string.slice(hex, 2, string.byte_len(hex))
+    let path = "objects/\(string.slice(hex, 0, 2))/\(leaf)"
+    let parent = durable_parent(repo.common, path)?
+    let mut raw = string.into_bytes(take header)
+    list.append(mut raw, body)
+    let mut previous: Bytes = []
+    match std.file.read_bounded(parent, mut previous, leaf, OBJECT_LIMIT) {
+        Ok(()) => {
+            let mut decoded: Bytes = []
+            std.flate.decode(mut decoded, Zlib, previous, OBJECT_LIMIT)
+                ?=> |_| "invalid existing Git object"
+            if decoded != raw {
+                return Error("existing Git object differs")
+            }
+            host.sync_dir(parent) ?=> |_| "cannot sync Git object directory"
+        },
+        Error(ReadError(Io(NotFound))) => {
+            let mut packed: Bytes = []
+            std.flate.encode(mut packed, Zlib, raw, option.unwrap(std.flate.checked_level(6)))
+            if list.len(packed) > OBJECT_LIMIT {
+                return Error("compressed Git object too large")
+            }
+            std.file.replace(parent, leaf, packed)
+                ?=> |_| "cannot durably install Git object \(hex)"
+        },
+        Error(_) => return Error("cannot read existing Git object \(hex)"),
+    }
+    Ok(take id)
+}
+
+fn stage_ref(
+    repo: Repository,
+    name: String,
+    expected: Option[object.Id],
+    desired: object.Id,
+    mut lock: HostFile,
+) -> Result[Publication, String] waits {
+    let current = direct(repo, name)?
+    if current == Some(clone(desired)) {
+        return Ok(Already)
+    }
+    if current != expected {
+        return Ok(Stale(take current))
+    }
+    let line = "\(object.hex(desired))\n"
+    host.write(mut lock, string.as_bytes(line)) ?=> |_| "cannot write Git reference lock"
+    host.sync(mut lock) ?=> |_| "cannot sync Git reference lock"
+    Ok(Applied)
+}
+
+pub fn publish(
+    repo: Repository,
+    name: String,
+    expected: Option[object.Id],
+    desired: object.Id,
+) -> Result[Publication, String] waits {
+    if !valid_ref(name) || !string.starts_with(name, "refs/proposals/") {
+        return Error("invalid proposal reference")
+    }
+    if let Some(old) = view expected && object.format(old) != repo.format {
+        return Error("wrong Git object format")
+    }
+    let mut reader = open(repo.head, repo.common)?
+    let target = read(mut reader, desired)?
+    if target.kind != Commit {
+        return Error("proposal must name a commit")
+    }
+    let parent = durable_parent(repo.common, name)?
+    let leaf = std.path.name(name)
+    let adjacent = "\(leaf).lock"
+    let mut lock = match host.open(parent, adjacent, CreateNew) {
+        Ok(take handle) => take handle,
+        Error(Exists) => return Ok(Busy),
+        Error(_) => return Error("cannot acquire Git reference lock"),
+    }
+    let staged = stage_ref(repo, name, expected, desired, mut lock)
+    let closed = host.close(take lock)
+    if let Ok(Applied) = view staged && result.is_ok(closed) {
+        if let Ok(()) = host.rename(parent, adjacent, leaf) {
+            host.sync_dir(parent) ?=> |_| "Git reference renamed but directory sync failed"
+            return Ok(Applied)
+        }
+        host.remove(parent, adjacent) ?=> |_| "Git reference rename and lock cleanup failed"
+        return Error("cannot rename Git reference")
+    }
+    host.remove(parent, adjacent) ?=> |_| "cannot remove Git reference lock"
+    host.sync_dir(parent) ?=> |_| "cannot sync Git reference directory"
+    closed ?=> |_| "cannot close Git reference lock"
+    take staged
+}
