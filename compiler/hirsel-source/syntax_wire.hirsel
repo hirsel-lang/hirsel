@@ -366,7 +366,39 @@ fn encode_expr(mut out: Bytes, e: Expr) {
     }
 }
 
-fn decode_expr(buf: Bytes, mut pos: u64, now: Bases, mut ok: bool) -> Expr {
+// Worker ids are relative to the receiving module. The expression table and
+// saved units already contain absolute ids, including type argument index zero.
+type ExprBases: plain {
+    tokens: u32,
+    exprs: u32,
+    args: u32,
+    stmts: u32,
+    patterns: u32,
+    arms: u32,
+    params: u32,
+    types: u32,
+    type_args: Option[u32]
+}
+
+fn local_expr(buf: Bytes, mut pos: u64) -> Expr {
+    let mut ok = true
+    let base = ExprBases(
+        tokens: 0,
+        exprs: 0,
+        args: 0,
+        stmts: 0,
+        patterns: 0,
+        arms: 0,
+        params: 0,
+        types: 0,
+        type_args: None,
+    )
+    let e = decode_expr(buf, mut pos, base, mut ok)
+    assert(ok)
+    e
+}
+
+fn decode_expr(buf: Bytes, mut pos: u64, now: ExprBases, mut ok: bool) -> Expr {
     let tag = r_u8(buf, mut pos, mut ok)
     if tag == 0 {
         Literal(token: r_tok(buf, mut pos, now.tokens, mut ok))
@@ -487,7 +519,10 @@ fn decode_expr(buf: Bytes, mut pos: u64, now: Bases, mut ok: bool) -> Expr {
         Moved(mode: mode, operand: operand, token: token)
     } else if tag == 26 {
         let callee = r_expr(buf, mut pos, now.exprs, mut ok)
-        let types = r_ta_range(buf, mut pos, now.type_args, mut ok)
+        let types = match now.type_args {
+            Some(base) => r_ta_range(buf, mut pos, base, mut ok),
+            None => r_range(buf, mut pos, 0, mut ok),
+        }
         let token = r_tok(buf, mut pos, now.tokens, mut ok)
         Explicit(callee: callee, types: types, token: token)
     } else if tag == 27 {
@@ -723,12 +758,7 @@ pub fn parse_unit_wire(
             w_u32(mut out, t.span.len)
         }
     }
-    for i in 0u64 .. p.exprs.len {
-        let sp = expr_span_row(p.exprs, i)
-        w_u32(mut out, sp.start)
-        w_u32(mut out, sp.len)
-        encode_expr(mut out, expr_row(p.exprs, i))
-    }
+    append_expr_rows(mut out, p.exprs, 0)
     for s in p.stmts {
         match s {
             Let(name: a, mutable: b, ty: c, last_anchor: z, value: e) => {
@@ -1043,10 +1073,21 @@ fn decode_unit_into(
         list.push(mut p.toks, lex.Token(kind: kind, span: lex.Span(start: st + base_byte, len: ln)))
     }
     p.at = list.len(p.toks)
+    let expr_base = ExprBases(
+        tokens: now.tokens,
+        exprs: now.exprs,
+        args: now.args,
+        stmts: now.stmts,
+        patterns: now.patterns,
+        arms: now.arms,
+        params: now.params,
+        types: now.types,
+        type_args: Some(now.type_args),
+    )
     for _ in 0u64 .. n_ex {
         let st = r_u32(buf, mut pos, mut ok) + base_byte
         let ln = r_u32(buf, mut pos, mut ok)
-        let e = decode_expr(buf, mut pos, now, mut ok)
+        let e = decode_expr(buf, mut pos, expr_base, mut ok)
         let _ = add_expr(mut p.exprs, e, lex.Span(start: st, len: ln))
     }
     for _ in 0u64 .. n_st {
@@ -1608,5 +1649,117 @@ fn push_unit_tokens(piece: Bytes, all: List[lex.Token], base: u32, mut toks: Lis
         list.push(mut first, fresh)
         fresh = t.kind == lex.EOF
         last = start + int.widen(t.span.len)
+    }
+}
+
+// Keep the worker encoding in memory too. A name needs five bytes, without
+// padding every row to the size of a closure. Each chunk has its own offsets,
+// so growing the payload never moves rows from earlier chunks.
+const EXPR_CHUNK_BITS: u64 = 12
+
+const EXPR_CHUNK: u64 = 4096
+
+// Three u32s per row: payload offset, source start, source length.
+const EXPR_INDEX_BYTES: u64 = 12
+
+pub type ExprTable {
+    chunks: List[Bytes],
+    spans: List[Bytes],
+    len: u64
+}
+
+pub fn expr_table() -> ExprTable {
+    ExprTable(chunks: list.new(), spans: list.new(), len: 0)
+}
+
+pub fn add_expr(mut t: ExprTable, e: Expr, span: lex.Span) -> ExprId {
+    if t.len % EXPR_CHUNK == 0 {
+        list.push(mut t.chunks, list.with_capacity(12 * EXPR_CHUNK))
+        list.push(mut t.spans, list.with_capacity(EXPR_INDEX_BYTES * EXPR_CHUNK))
+    }
+    let last = list.len(t.chunks) - 1
+    let offset = list.len(t.chunks[last])
+    w_len(mut t.spans[last], offset)
+    w_u32(mut t.spans[last], span.start)
+    w_u32(mut t.spans[last], span.len)
+    encode_expr(mut t.chunks[last], e)
+    t.len += 1
+    ExprId(index: int.narrow(t.len - 1))
+}
+
+fn expr_index(i: u64) -> u64 {
+    (i & (EXPR_CHUNK - 1)) * EXPR_INDEX_BYTES
+}
+
+fn expr_offset(t: ExprTable, i: u64) -> u64 {
+    let off: u32 = list.word_le(t.spans[i >> EXPR_CHUNK_BITS], expr_index(i))
+    int.widen(off)
+}
+
+fn expr_end(t: ExprTable, i: u64) -> u64 {
+    if i + 1 == t.len || (i + 1) % EXPR_CHUNK == 0 {
+        list.len(t.chunks[i >> EXPR_CHUNK_BITS])
+    } else {
+        expr_offset(t, i + 1)
+    }
+}
+
+fn set_expr_span(mut t: ExprTable, i: u64, span: lex.Span) {
+    let chunk = i >> EXPR_CHUNK_BITS
+    let at = expr_index(i)
+    list.set_word_le(mut t.spans[chunk], at + 4, span.start)
+    list.set_word_le(mut t.spans[chunk], at + 8, span.len)
+}
+
+fn expr_span_row(t: ExprTable, i: u64) -> lex.Span {
+    let chunk = i >> EXPR_CHUNK_BITS
+    let at = expr_index(i)
+    lex.Span(start: list.word_le(t.spans[chunk], at + 4), len: list.word_le(t.spans[chunk], at + 8))
+}
+
+fn expr_row(t: ExprTable, i: u64) -> Expr {
+    let mut pos = expr_offset(t, i)
+    local_expr(t.chunks[i >> EXPR_CHUNK_BITS], mut pos)
+}
+
+// The scalar specializer changes If with an else arm to Block with a tail.
+// Both encode to the same width, so all ids and offsets remain stable.
+pub fn replace_expr_same_size(mut m: Module, id: ExprId, e: Expr) {
+    let i: u64 = int.widen(id.index)
+    let pos = expr_offset(m.exprs, i)
+    let size = expr_end(m.exprs, i) - pos
+    let mut payload: Bytes = list.with_capacity(size)
+    encode_expr(mut payload, e)
+    assert(list.len(payload) == size)
+    for k in 0u64 .. size {
+        m.exprs.chunks[i >> EXPR_CHUNK_BITS][pos + k] = payload[k]
+    }
+}
+
+fn append_expr_rows(mut out: Bytes, t: ExprTable, first: u64) {
+    for i in first .. t.len {
+        let span = expr_span_row(t, i)
+        w_u32(mut out, span.start)
+        w_u32(mut out, span.len)
+        list.append(
+            mut out,
+            list.slice(t.chunks[i >> EXPR_CHUNK_BITS], expr_offset(t, i), expr_end(t, i)),
+        )
+    }
+}
+
+fn replay_expr_rows(mut t: ExprTable, row: ParsedUnit, d: Shift, start: u32, aligned: bool) {
+    let mut pos = 0u64
+    while pos < list.len(row.exprs) {
+        let at: u32 = list.word_le(row.exprs, pos)
+        let len: u32 = list.word_le(row.exprs, pos + 4)
+        pos += 8
+        let e = local_expr(row.exprs, mut pos)
+        let x = if aligned {
+            e
+        } else {
+            move_expr_row(d, e)
+        }
+        let _ = add_expr(mut t, x, lex.Span(start: at - row.start + start, len: len))
     }
 }
