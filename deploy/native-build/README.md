@@ -68,8 +68,8 @@ Use lowercase hex throughout.
   the Net TLS rule and allow only the Depot socket. The test publisher
   validates the request-bound result without writing a build record.
 * The remote client talks to one Compute coordinator and the Depot. It needs
-  `compiler`, `kit`, `caller`, `principal`, `profile`, `isolation`,
-  `roots.pem`, numeric `.addr` files including ports and DNS `.name` files
+  `compiler`, `kit`, `generation`, `caller`, `principal`, `profile`,
+  `isolation`, `roots.pem`, numeric `.addr` files including ports and DNS `.name` files
   for `compute` and `depot`, plus `build.key` and `test.key` containing the
   builder and tester public keys. Grant separate `builder`, `tester` and
   `cache` tokens, each restricted to its peer with `tls_send`. Match Connect
@@ -77,6 +77,9 @@ Use lowercase hex throughout.
   Keep all private material outside the workspace and the worker kit.
 * The client declares each action once, sends its source only to the pinned
   worker run, and makes at most one `Status` lookup when custody is lost.
+  `generation` is the approved generation the rollout writes with the
+  coordinator's pointer. A placement on any other generation exits as
+  unavailable before any source byte is sent.
   An undecided custody exits as unavailable and is never retried.
 
 Before enabling traffic, submit a fresh grant-free build, link and run its

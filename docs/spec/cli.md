@@ -1637,7 +1637,7 @@ The client speaks to the builder under the same TLS policy as `test --remote`,
 and never follows a redirect. See the [builder guide](../remote-build-runner.md)
 for credentials, size limits and installation.
 
-- `GET /v1/build-attempts/<attempt>/admission`,- `POST /v1/compute/session` with
+- `POST /v1/compute/session` with
   `Content-Type: application/vnd.hirsel.compute-session.v1` sends one
   length-prefixed `Declare` frame (u32 little-endian, at most 64 KiB) under a
   fresh random 128-bit attempt ID in lowercase hex. The declaration binds the
@@ -1652,6 +1652,8 @@ for credentials, size limits and installation.
   32 MiB) with `Content-Type: application/octet-stream` and the
   `Hirsel-Action`, `Hirsel-Attempt`, `Hirsel-Worker`, `Hirsel-Run` and
   `Hirsel-Generation` of the pinned run, and answers with one decision frame.
+  The client accepts a placement only on its configured generation. A
+  placement on another generation sends no source and exits 75.
   A `Terminal` result is accepted only when it is bound to the exact
   declaration and within its output bound. A build publishes its results
   to the Depot and returns an empty result.
@@ -1667,7 +1669,9 @@ or answer exits 2. The client never retries an attempt and never compiles a
 missing partition locally. Running the request again reads the Depot first,
 so it reuses whatever an earlier attempt published.
 
-compiler process per user and toolchain. That
+## Resident compiler
+
+`hirsel serve` keeps one compiler process per user and toolchain. That
 process answers `check`, `build`, `run` and `test` requests from every directory and
 store, and keeps in memory the state those requests derive from unchanged
 inputs, shared between working copies of the same sources. A toolchain is
