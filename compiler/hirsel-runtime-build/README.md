@@ -194,10 +194,28 @@ PMULL bits of Linux HWCAP shifted down by three, or 3 for Apple Silicon.
   of 16-byte blocks into a 16-byte accumulator. The accumulator and
   powers from H⁸ down to H use reflected bits within each byte.
 
-The two bulk operations share the layout in `gcm_prepare`. Powers start
+* `rt.gcm8(keys, rounds, iv, src, dst, state)` interleaves CTR with GHASH.
+  State holds the hash input pointer, positive 128-byte group count and
+  16-byte accumulator. Only the accumulator changes. Hash input can be the
+  source for opening or the preceding ciphertext group for sealing.
+
+The bulk operations share the layout in `gcm_prepare`. Powers start
 at byte 240 of the schedule. The x86-64 emitter reads the mode at 368,
 the nibble mask and reflection table at 384 and 400, and the counter
 shuffle and increment at 432 and 448. All loads use fixed offsets.
+
+## Baseline crypto instructions
+
+* `rt.aes_planes(q, key)` applies ShiftRows, MixColumns and AddRoundKey
+  to eight transposed 64-bit planes after the portable S-box.
+* `rt.chacha20(initial, output)` performs ten double rounds and feed-forward
+  on a 64-byte state. Both kernels require only SSE2 or Advanced SIMD.
+* `rt.reverse64(x)` reverses byte order.
+* `rt.add25519(dst, a, b)` and `rt.sub25519(dst, a, b)` operate limbwise
+  on five radix-2⁵¹ limbs. Subtraction adds 3p before subtracting.
+  `rt.mul25519(dst, a, b)` folds products modulo 2²⁵⁵ − 19 and propagates
+  carries. Each input limb must be below 6 × 2⁵¹. Either input may alias
+  the output. `rt.swap25519(a, b, bit)` swaps on one and retains on zero.
 
 ## Memory
 

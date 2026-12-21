@@ -59,7 +59,6 @@ fn auth_parts(state: u64, chacha: bool, mode: u64, a: u64, n: u64, b: u64, m: u6
 @private_kernel
 fn cipher_stream(
     chacha: bool,
-    mode: u64,
     key: u64,
     keys: u64,
     end: u64,
@@ -68,24 +67,8 @@ fn cipher_stream(
     n: u64,
     dst: u64,
 ) noalloc {
-    let buf = rt.stack_alloc(128, 8)
+    let buf = rt.stack_alloc(64, 8)
     let mut i = 0
-    if mode != 0 {
-        if n >= 128 {
-            rt.aes_ctr8(keys, end >> 6, iv, src, dst, n >> 7)
-            i = (n >> 7) << 7
-        }
-        if i < n {
-            // Complete the last group in private storage, without touching
-            // any bytes beyond the caller's slice.
-            big_endian(iv + 12, 4, 1 + (i >> 4))
-            rt.zero(buf, 128)
-            rt.copy(buf, src + i, n - i)
-            rt.aes_ctr8(keys, end >> 6, iv, buf, buf, 1)
-            rt.copy(dst + i, buf, n - i)
-            i = n
-        }
-    }
     while i < n {
         if chacha {
             chacha_block(key, 1 + (i >> 6), iv, buf)
@@ -117,7 +100,74 @@ fn cipher_stream(
         }
         i = i + count
     }
-    rt.wipe(buf, 128)
+    rt.wipe(buf, 64)
+}
+
+// Opening hashes the current group before overwriting it. Sealing primes
+// CTR once and hashes one group behind. No plaintext is released until
+// crypt_record checks the tag and wipes the destination on failure.
+@private_kernel
+fn gcm_body(
+    enc: bool,
+    mode: u64,
+    keys: u64,
+    rounds: u64,
+    iv: u64,
+    src: u64,
+    n: u64,
+    dst: u64,
+    state: u64,
+    lengths: u64,
+) noalloc {
+    let groups = n >> 7
+    let mut first = 0
+    if enc && groups != 0 {
+        rt.aes_ctr8(keys, rounds, iv, src, dst, 1)
+        rt.store32(iv + 12, 0x09000000)
+        first = 1
+    }
+    if groups > first {
+        rt.store64(
+            state,
+            if enc {
+                dst
+            } else {
+                src
+            },
+        )
+        rt.store64(state + 8, groups - first)
+        rt.gcm8(keys, rounds, iv, src + first * 128, dst + first * 128, state)
+    }
+    if first != 0 {
+        rt.ghash_blocks(state + 16, keys + 240, dst + (groups - 1) * 128, 8, mode)
+    }
+    let remaining = n & 127
+    if remaining != 0 {
+        let start = n - remaining
+        let tmp = rt.stack_alloc(144, 8)
+        rt.zero(tmp, 128)
+        rt.copy(tmp, src + start, remaining)
+        let blocks = (remaining + 15) >> 4
+        if !enc {
+            rt.store64(tmp + blocks * 16, rt.load64(lengths))
+            rt.store64(tmp + blocks * 16 + 8, rt.load64(lengths + 8))
+            rt.ghash_blocks(state + 16, keys + 240, tmp, blocks + 1, mode)
+        }
+        rt.store32(iv + 12, rt.reverse64(1 + groups * 8) >> 32)
+        rt.aes_ctr8(keys, rounds, iv, tmp, tmp, 1)
+        rt.copy(dst + start, tmp, remaining)
+        if enc {
+            if (remaining & 15) != 0 {
+                rt.zero(tmp + remaining, blocks * 16 - remaining)
+            }
+            rt.store64(tmp + blocks * 16, rt.load64(lengths))
+            rt.store64(tmp + blocks * 16 + 8, rt.load64(lengths + 8))
+            rt.ghash_blocks(state + 16, keys + 240, tmp, blocks + 1, mode)
+        }
+        rt.wipe(tmp, 144)
+    } else {
+        rt.ghash_blocks(state + 16, keys + 240, lengths, 1, mode)
+    }
 }
 
 @private_kernel
@@ -142,7 +192,8 @@ fn authenticated_cipher(
     let tag = buf + 80
     let chacha = suite == 2
     let end = aes_last_round(suite)
-    rt.copy(iv, nonce, 12)
+    rt.store64(iv, rt.load64(nonce))
+    rt.store32(iv + 8, rt.load32(nonce + 8))
     if chacha {
         chacha_block(key, 0, iv, buf)
         poly_init(state, buf)
@@ -153,43 +204,60 @@ fn authenticated_cipher(
             rt.copy(state, keys + 960, 16)
         }
         rt.zero(state + 16, 16)
-        big_endian(iv + 12, 4, 1)
+        rt.store32(iv + 12, 0x01000000)
         aes_block(keys, end, iv, tag, mode)
     }
-    auth_parts(state, chacha, mode, aad, len, extra, more)
-    if enc {
-        cipher_stream(chacha, mode, key, keys, end, iv, src, n, dst)
+    if mode != 0 && more == 0 && (len & 15) == 0 {
+        if len != 0 {
+            rt.ghash_blocks(state + 16, keys + 240, aad, len >> 4, mode)
+        }
+    } else {
+        auth_parts(state, chacha, mode, aad, len, extra, more)
     }
-    auth_parts(
-        state,
-        chacha,
-        mode,
+    if !chacha {
+        rt.store64(buf, rt.reverse64((len + more) * 8))
+        rt.store64(buf + 8, rt.reverse64(n * 8))
+    }
+    if mode != 0 {
+        gcm_body(enc, mode, keys, end >> 6, iv, src, n, dst, state, buf)
+    } else {
         if enc {
-            dst
-        } else {
-            src
-        },
-        n,
-        0,
-        0,
-    )
+            cipher_stream(chacha, key, keys, end, iv, src, n, dst)
+        }
+        auth_parts(
+            state,
+            chacha,
+            0,
+            if enc {
+                dst
+            } else {
+                src
+            },
+            n,
+            0,
+            0,
+        )
+    }
     if chacha {
         rt.store64(buf, len + more)
         rt.store64(buf + 8, n)
         poly_block(state, buf)
         poly_finish(state, tag)
     } else {
-        big_endian(buf, 8, (len + more) * 8)
-        big_endian(buf + 8, 8, n * 8)
-        auth_block(state, false, mode, buf)
+        if mode == 0 {
+            ghash_block(state, buf)
+        }
         rt.store64(tag, rt.load64(tag) ^ ghash_reflect(rt.load64(state + 16)))
         rt.store64(tag + 8, rt.load64(tag + 8) ^ ghash_reflect(rt.load64(state + 24)))
     }
-    let ok = enc || equal_tag(tag, src + n, 16)
+    let ok = enc
+        || ((rt.load64(tag) ^ rt.load64(src + n)) | (rt.load64(tag + 8) ^ rt.load64(src + n + 8)))
+            == 0
     if enc {
-        rt.copy(dst + n, tag, 16)
-    } else if ok {
-        cipher_stream(chacha, mode, key, keys, end, iv, src, n, dst)
+        rt.store64(dst + n, rt.load64(tag))
+        rt.store64(dst + n + 8, rt.load64(tag + 8))
+    } else if ok && mode == 0 {
+        cipher_stream(chacha, key, keys, end, iv, src, n, dst)
     }
     rt.wipe(buf, 96)
     rt.wipe(state, bytes[PolyState])

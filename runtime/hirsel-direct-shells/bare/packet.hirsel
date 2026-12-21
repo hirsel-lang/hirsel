@@ -20,7 +20,14 @@ fn packet_keys(s: u64, space: u64, local: bool, mask: bool, next: bool, dst: u64
             }
         )
     let key = epoch(s, space) + 48 * side
-    rt.store64(dst, profile)
+    rt.store64(
+        dst,
+        if profile == 3 && space != 2 {
+            0
+        } else {
+            profile
+        },
+    )
     rt.store64(dst + 8, suite)
     let tmp = rt.stack_alloc(48, 8)
     let src = if next {
@@ -107,6 +114,31 @@ fn in_range(profile: u64, domain: u64, seq: u64) -> bool noalloc {
         && ((profile != 0 && profile != 3) || seq < 0x4000000000000000)
 }
 
+// A multipath send epoch owns each path id beyond the sealer lifetime.
+// Other spaces have only domain zero and store the issued bit inline.
+@private_kernel
+fn path_issued(head: u64, domain: u64) -> bool noalloc {
+    let mut entry = head
+    while entry != 0 && rt.load64(entry + 8) != domain {
+        entry = rt.load64(entry)
+    }
+    entry != 0
+}
+
+@private_kernel
+fn retire_paths(s: u64) noalloc {
+    let ledger = epoch(s, 2) + 192
+    if rt.load64(s) == 3 {
+        let mut entry = rt.load64(ledger)
+        while entry != 0 {
+            let next = rt.load64(entry)
+            c_void.hirsel_core_free(entry, 16)
+            entry = next
+        }
+    }
+    rt.store64(ledger, 0)
+}
+
 @private_kernel
 fn packet_child(
     ctx: u64,
@@ -124,6 +156,7 @@ fn packet_child(
     let mut p = 0
     let mut ok = false
     let mut issued = false
+    let mut refused = result(0, 2, 0)
     let valid = active(s, space)
         && (kind != 13 || rt.load64(s) != 2)
         && (
@@ -137,23 +170,51 @@ fn packet_child(
                 )
         )
             != 0
+        && (space == 2 || domain == 0)
         && in_range(rt.load64(s), domain, floor)
     let spent = valid && retired_handshake(s, space)
     if valid && !spent {
         let flag = epoch(s, space) + 192
-        issued = kind == 11 && rt.load64(flag) != 0
+        let paths = kind == 11 && space == 2 && rt.load64(s) == 3
+        issued = if paths {
+            path_issued(rt.load64(flag), domain)
+        } else {
+            kind == 11 && rt.load64(flag) != 0
+        }
         if !issued {
             let size = if kind != 13 && rt.load64(s + 8) < 2 {
                 88 + 976
             } else {
                 88
             }
-            p = new_media(ctx, kind, size)
+            let a = reserve_media(
+                ctx,
+                kind,
+                size,
+                if paths {
+                    16
+                } else {
+                    0
+                },
+            )
+            p = a.ptr
+            if p == 0 {
+                refused = result(a.requested, 5, a.available)
+            }
             ok = p != 0 && packet_keys(s, space, local, kind == 13, next, p + 56)
             if ok && kind == 11 {
                 rt.store64(p + 120, domain)
                 rt.store64(p + 128, floor)
-                rt.store64(flag, 1)
+                if paths {
+                    let entry = c.hirsel_core_alloc_admitted(ctx, rt.load64(p - 8), 16, 8, 0u8)
+                    rt.store64(entry, rt.load64(flag))
+                    rt.store64(entry + 8, domain)
+                    rt.store64(flag, entry)
+                } else {
+                    rt.store64(flag, 1)
+                }
+            } else if paths && p != 0 {
+                c_void.hirsel_core_refund(rt.load64(p - 8), 16)
             }
         }
     }
@@ -162,6 +223,8 @@ fn packet_child(
         result(0, 4, 0)
     } else if issued {
         result(0, 3, 0)
+    } else if p == 0 {
+        refused
     } else {
         issue(cfg, p, ok)
     }
@@ -299,8 +362,8 @@ fn packet(
             answer = result(0, 4, 0)
         } else {
             let iv = rt.stack_alloc(16, 8)
-            rt.copy(iv, p + 48, 12)
-            xor_counter(iv, path, seq)
+            rt.store32(iv, rt.load32(p + 48) ^ (rt.reverse64(path) >> 32))
+            rt.store64(iv + 4, rt.load64(p + 52) ^ rt.reverse64(seq))
             let src = rt.load64(buf) + at
             let dst = if out != 0 {
                 tail_ptr(out)

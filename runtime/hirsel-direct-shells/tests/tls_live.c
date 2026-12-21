@@ -25,7 +25,14 @@ static void check_aes_dispatch(void) {
     Word caps = getauxval(AT_HWCAP);
     expected = (caps & HWCAP_AES) && (caps & HWCAP_PMULL);
 #endif
-    assert(hirsel_core_aes_mode() == expected);
+    Word mode = hirsel_core_aes_mode();
+    assert(mode == expected);
+#if defined(__aarch64__)
+    const char *path = mode ? "aes-pmull" : "portable";
+#else
+    const char *path = mode == 2 ? "vaes-vpclmul" : mode ? "aesni-pclmul" : "portable";
+#endif
+    printf("Direct AES-GCM dispatch %s\n", path);
 }
 
 typedef struct { Word value, error, written; uint8_t status, family; Word hi, lo; uint16_t port; } Address;
