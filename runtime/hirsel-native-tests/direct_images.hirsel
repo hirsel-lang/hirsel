@@ -154,3 +154,154 @@ fn direct_stage(h: Host) waits {
     absent(h, "sim-kit/toolchain/tasks-shell")
     assert(string.contains(text(h, "\(kit)/record.json"), "\"tasks_shell_digest\":null"))
 }
+
+// Compile the Runner hook as a toolchain member so this exercises the emitted
+// Dir handle and launch metadata together on the actual Direct shell.
+fn store_release(h: Host, compiler: String, grant: String, name: String) waits {
+    let source =
+        #|pub fn main(d: Dir, out: Stdout) -> Result[(), Exit] waits {
+        #|    let code = operation()
+        #|    let mut src = host.open(d, "row", Read) ?=> |_| Exit(status: 39)
+        #|    let mut payload: Bytes = list.with_capacity(8)
+        #|    let _ = host.read(mut src, mut payload) ?=> |_| Exit(status: 40)
+        #|    let _ = host.close(take src)
+        #|    assert(payload == b"original")
+        #|    let mut dst = host.open(d, "row", Write) ?=> |_| Exit(status: 41)
+        #|    host.write(mut dst, b"changed!") ?=> |_| Exit(status: 42)
+        #|    let _ = host.close(take dst)
+        #|    stdout.write(out, "operation \(code)\n") ?=> |_| Exit(status: 43)
+        #|    Ok(())
+        #|}
+    let hooks =
+        #|fn launch_word(field: u64, index: u64) -> u64 { 0u64 }
+        #|pub fn operation() -> u64 { launch_word(20, 0) }
+    let manifest =
+        #|pkg_v1.Package(name: "runner", version: "1.0.0", charge: ChargeV1,
+        #|    sources: [("main.hirsel", "runner"), ("runner.hirsel", "runner")],
+        #|    dependencies: [], program: Some(Program(module: Some("runner"),
+
+    let lock =
+        #|// hirsel.lock: written by hirsel; do not edit.
+        #|pkg_v1.Lock(
+        #|    packages: [
+        #|        ("runner@1", LockRow(
+        #|            kind: Member(
+        #|                version: "1.0.0",
+        #|                dir: ".",
+        #|            ),
+        #|            edges: [],
+        #|        )),
+        #|    ],
+        #|)
+    let mut member: Bytes = []
+    for (
+        path,
+        data,
+    ) in [
+        ("hirsel.hdata", "\(manifest) grants: Some([\(grant), Stdout]))))"),
+        ("hirsel.lock", lock),
+        ("runner.hirsel", hooks),
+        ("main.hirsel", source),
+    ] {
+        exec_string(mut member, path)
+        exec_string(mut member, "\(data)\n")
+    }
+    let w = view h.work
+    let mut request = load(h, "\(h.tools)/sim.shell")
+    let size = list.len(request)
+    list.append(mut request, member)
+    put(h, "\(w)/request", request)
+    let digest = std.hex.encode(load(h, "\(w)/descriptor"))
+    expect(
+        h,
+        "",
+        [(0, "<\(w)/request"), (1, ">\(w)/\(name)")],
+        [
+            clone(compiler),
+            "standalone",
+            "--package",
+            ".",
+            std.sha256.hex(member),
+            "--shell", "\(size)",
+            "--descriptor",
+            take digest,
+        ],
+        0,
+    )
+    run(h, ["chmod", "500", "\(w)/\(name)"])
+}
+
+fn store_launch(h: Host) waits {
+    let w = view h.work
+    let compiler = build_arg(h, 3)
+    expect(
+        h,
+        "",
+        [(0, "<\(h.tools)/sim.shell"), (1, ">\(w)/descriptor")],
+        [clone(compiler), "shell-descriptor"],
+        0,
+    )
+    store_release(h, compiler, "Dir(\".\")", "release")
+    store_release(h, compiler, "ReadOnlyDir(\".\")", "readonly")
+    store_release(h, compiler, "Dir(\"../live\")", "elsewhere")
+    let root = clone(string.trim(capture(h, ["realpath", clone(w)])))
+    let scratch = "\(root)/scratch"
+    run(h, ["mkdir", "-m700", clone(scratch), "\(root)/live"])
+    run(h, ["ln", "-s", "scratch", "\(root)/alias"])
+    put(h, "\(w)/live/row", b"original")
+    run(h, ["cp", "\(root)/live/row", "\(scratch)/row"])
+    for (
+        name,
+        mode,
+        path,
+        permissions,
+    ) in [
+        ("release", "dry-run", "\(root)/live", "700"),
+        ("release", "store-repair", "\(root)/live", "700"),
+        ("release", "dry-run", "\(root)/alias", "700"),
+        ("release", "dry-run", "\(scratch)/../scratch", "700"),
+        ("release", "dry-run", ".", "700"),
+        ("release", "dry-run", "\(scratch)/", "700"),
+        ("readonly", "dry-run", clone(scratch), "700"),
+        ("elsewhere", "dry-run", clone(scratch), "700"),
+        ("release", "prepare", clone(scratch), "700"),
+        ("release", "dry-run", clone(scratch), "750"),
+        ("release", "store-repair", clone(scratch), "770"),
+    ] {
+        run(h, ["chmod", clone(permissions), clone(scratch)])
+        let mut cmd = executable(h, "../\(name)")
+        append_args(mut cmd, ["--hirsel-\(mode)", clone(path)])
+        if mode == "prepare" {
+            let id = "0123456789abcdef0000000000000001"
+            append_args(mut cmd, [clone(id), "\(id)\(id)", "ff00"])
+        }
+        expect(h, scratch, [(1, ">\(w)/out"), (2, ">\(w)/err")], cmd, 103)
+        assert(text(h, "\(w)/err") == "not started: invalid private launch option\n")
+        assert(text(h, "\(w)/out") == "" && text(h, "\(w)/scratch/row") == "original")
+        assert(text(h, "\(w)/live/row") == "original")
+    }
+    let modes: List[
+        String,
+    ] = [
+        "dry-run",
+        "store-verify",
+        "store-repair",
+        "store-snapshot",
+        "release-snapshot",
+        "snapshot-dry-run",
+    ]
+    for i in 0u64 .. list.len(modes) {
+        let permissions = if modes[i] == "store-repair" {
+            "750"
+        } else {
+            "700"
+        }
+        run(h, ["chmod", take permissions, clone(scratch)])
+        run(h, ["cp", "\(root)/live/row", "\(scratch)/row"])
+        let mut cmd = executable(h, "../release")
+        append_args(mut cmd, ["--hirsel-\(modes[i])", clone(scratch)])
+        expect(h, scratch, [(1, ">\(w)/out")], cmd, 0)
+        assert(text(h, "\(w)/out") == "operation \(i + 1)\n")
+        assert(text(h, "\(w)/scratch/row") == "changed!" && text(h, "\(w)/live/row") == "original")
+    }
+}

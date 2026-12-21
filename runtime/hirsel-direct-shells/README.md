@@ -38,6 +38,8 @@ mkdir -p "$d"
 cc -Wl,-z,noexecstack,--defsym,main=hirsel_core_native_tests "$d/launcher.o" -o "$d/launch"
 "$cli" build runtime/hirsel-native-tests --frozen -o "$d/driver"
 "$d/launch" "$d/driver" "$out" dispatch x86_64
+"$cli" build compiler/hirsel-compiler --frozen -o "$d/compiler"
+"$d/launch" "$d/driver" "$out" store-launch x86_64 "$PWD/$d/compiler"
 "$d/launch" "$d/driver" "$out" observation x86_64
 "$runner/host" "$runner/driver" tls "$out"
 "$d/launch" "$d/driver" "$out" linkage x86_64
@@ -64,6 +66,15 @@ after dispatch and TLS to include their binaries and link maps.
 [Observation](../hirsel-native-tests/direct_observation.hirsel) compares
 the in-memory report with the saved file and checks the v2 counters and
 exit statuses.
+
+The [Store launch test](../hirsel-native-tests/direct_images.hirsel) compiles
+Runner releases and checks which files they can change. For a release with
+only writable `Dir(".")` and standard streams, the launcher sets the working
+directory from the open Store handle. Direct requires the absolute Store
+argument to equal the physical working directory and never opens that argument.
+The directory must belong to the effective user and exclude group and other
+access. Explicit repair allows group and other read and search access, but
+still rejects writes by either. Prepare requires an explicit absolute grant.
 
 The TLS test connects a Hirsel client and server in separate processes for
 X25519 and X25519MLKEM768. It then tests both roles against the external
