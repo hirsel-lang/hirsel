@@ -631,3 +631,165 @@ fn forced_spill_overlap_on_failure_edge_is_refused_by_checker() -> Result[(), ()
     }
     Ok(())
 }
+
+fn packet_scan(width: u64) -> String {
+    "fn scan(b: Bytes, i: u64, cut: u8) -> u64 noalloc {\n        let v: Simd[u8, \(width)] = list.lanes(b, i)\n        let split: Simd[u8, \(width)] = simd.splat(cut)\n        let stop: Simd[u8, \(width)] = simd.splat(255)\n        simd.bitmask(simd.lt(v, split) | simd.eq(v, stop))\n    }\n"
+}
+
+@test
+fn packed_scans_use_only_complete_words_after_the_range_check() {
+    for width in [16u64, 32] {
+        let bodies = cost_bodies(packet_scan(width))
+        let b = view bodies[0]
+        let mut extent = 0u64
+        for step in b.steps {
+            match step {
+                ir.Lane(offset: offset, width: 8, signed: false) => {
+                    assert(int.widen::[u32, u64](offset) == extent)
+                    extent += 8
+                },
+                ir.Lane(..) | ir.Byte(_) => fail("partial load in a complete packet"),
+                _ => (),
+            }
+        }
+        assert(extent == width && calls_runtime(b, "list_at"))
+        let plan = plan_of(b)
+        assert(direct_check.plan(b, plan) == Ok(()))
+        let code = encoded(plan, 0, 0)
+        let member.Runtime(id) = code.refs[0].target else {
+            fail("missing bounds edge")
+        }
+        let linked = clean([reach_stub_runtime(id), clone(code)])
+        let at = linked.starts[1]
+        let insns = decoded(list.slice(linked.image, at, at + list.len(code.bytes)))
+        assert(list.len(insns) == list.len(code.exec.insns))
+        for insn in insns {
+            assert(insn.opcode != 0x0fb6)
+        }
+    }
+}
+
+@test
+fn packed_scan_masks_match_scalar_bytes_at_every_alignment() {
+    let pattern: Bytes = [0, 255, 127, 128, 1, 254, 129, 126, 32, 34, 92, 0, 1, 2, 255, 128]
+    for width in [16u64, 32] {
+        let link = source_link(packet_scan(width))
+        let entry = link.starts[1]
+        for i in 0u64 .. 8 {
+            let mut page: Bytes = list.new()
+            list.fill(mut page, i, 0x33)
+            for k in 0u64 .. width {
+                list.push(mut page, pattern[(k + i) % 16])
+            }
+            list.fill(mut page, 8 - i, 0xff)
+            let start = native.STATE - list.len(page)
+            let n = i + width
+            for cut in [0u64, 1, 32, 127, 128, 129, 255] {
+                let mut expected = 0u64
+                for j in 0u64 .. width {
+                    let byte: u64 = int.widen(page[i + j])
+                    if byte < cut || byte == 255 {
+                        expected |= 1u64 << j
+                    }
+                }
+                let ran = execute_on(
+                    link.image,
+                    [start, n, n],
+                    page,
+                    entry,
+                    [HEAP, i, cut],
+                    100,
+                    512,
+                )
+                let x = returned(take ran)
+                assert(x[0] == expected && x[1] == 0)
+            }
+            let short = execute_on(
+                link.image,
+                [start, n - 1, n - 1],
+                [],
+                entry,
+                [HEAP, i, 0],
+                100,
+                512,
+            )
+            assert(short == Trapped(pc: link.starts[2]))
+        }
+    }
+}
+
+@test
+fn packet_boundaries_keep_step_exhaustion_and_bounds_in_order() {
+    let wrapper =
+        #|graph v1
+        #|values 4
+        #|b0(v0, v1, v2):
+        #|  step fail b1
+        #|  v3 = call f0 (v0, v1, v2) fail b1
+        #|  step fail b1
+        #|  return v3
+        #|b1:
+        #|  propagate
+        #|
+    for width in [16u64, 32] {
+        let bodies = cost_bodies(packet_scan(width))
+        let b = view bodies[0]
+        let plan = arm_plan_of(b)
+        assert(direct_check.arm_plan(b, plan) == Ok(()))
+        let Ok(take body) = direct_aarch64.encode(plan, 0, 0) else {
+            fail("packet encoding")
+        }
+        let bounds = arm_code([0u32], body.refs[0].target)
+        let members: List[member.Member] = [arm_member(wrapper, 1), take body, take bounds]
+        assert(relocations_hold(members))
+        let link = clean(take members)
+        let mut data: Bytes = list.new()
+        list.fill(mut data, width, 128)
+        data[0] = 127
+        data[width - 1] = 255
+        let header: List[u64] = [native.STATE - width, width, width]
+        let args: List[u64] = [HEAP, 0, 128]
+        for budget in 0u64 .. 4 {
+            let ran = execute_on(link.image, header, data, link.starts[0], args, budget, 512)
+            let x = returned(take ran)
+            if budget < 2 {
+                assert(x[1] == 2)
+            } else {
+                assert(x[0] == (1 | (1u64 << (width - 1))) && x[1] == 0 && x[28] == budget - 2)
+            }
+            let bad = execute_on(link.image, [0, 0, 0], [], link.starts[0], args, budget, 512)
+            if budget == 0 {
+                assert(returned(take bad)[1] == 2)
+            } else {
+                assert(bad == Trapped(pc: link.starts[2]))
+            }
+        }
+    }
+}
+
+@test
+fn packed_byte_comparisons_set_every_bit_and_preserve_neighboring_bytes() {
+    let source =
+        #|fn main() -> i64 {
+        #|    let mut b: Bytes = [20, 0, 1, 127, 128, 129, 254, 255, 0, 128, 127, 255, 1, 2, 0, 0, 255, 30]
+        #|    let a: Simd[u8, 16] = list.lanes(b, 1)
+        #|    let c: Simd[u8, 16] = list.lanes(b, 2)
+        #|    let before = clone(b)
+        #|    let lt = simd.lt(a, c)
+        #|    let eq = simd.eq(a, c)
+        #|    if !simd.any(lt) || simd.any(a ^ a) || simd.bitmask(a) != 0x8578 { return 1 }
+        #|    list.set_lanes(mut b, 1, lt)
+        #|    for i in 1u64 .. 17 {
+        #|        let want = if before[i] < before[i+1] { 255u8 } else { 0u8 }
+        #|        if b[i] != want { return 2 }
+        #|    }
+        #|    list.set_lanes(mut b, 1, eq)
+        #|    for i in 1u64 .. 17 {
+        #|        let want = if before[i] == before[i+1] { 255u8 } else { 0u8 }
+        #|        if b[i] != want { return 3 }
+        #|    }
+        #|    if b[0] == 20 && b[17] == 30 { 42 } else { 4 }
+        #|}
+        #|
+    assert(rn_gave(source, 42, ""))
+}

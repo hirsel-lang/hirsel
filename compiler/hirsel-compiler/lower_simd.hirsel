@@ -253,6 +253,20 @@ fn lane_access(
         let width = constant(mut l, count)
         range_within(mut l, ptr, index, width)
         let data = read_word(mut l, ptr, 0)
+        if stride == 1 && offset == 0 && lane == types.U8 {
+            let base = wrap(mut l, ir.Add, data, index)
+            if !read {
+                store_words(mut l, base, 0, third)
+                return Ok(Some(ir.empty_list()))
+            }
+            let mut packet: List[ir.ValueId] = ir.empty_list()
+            for i in 0u64 .. shape.size / 8 {
+                let part = ir.Lane(offset: ir.narrow(i * 8), width: 8, signed: false)
+                let a = address(mut l, ir.ValueBase(base), [part])
+                ir.push(mut packet, load(mut l, a))
+            }
+            return Ok(Some(take packet))
+        }
         let size = constant(mut l, stride)
         let delta = wrap(mut l, ir.Mul, index, size)
         let base = wrap(mut l, ir.Add, data, delta)
@@ -273,6 +287,50 @@ fn lane_access(
         emit(mut l, ir.Store(address: a, value: items[i]))
     }
     Ok(Some(ir.empty_list()))
+}
+
+// Reserving the high bit of each byte prevents carries and borrows between lanes.
+fn byte_comparison(mut l: Lower, equal: bool, x: ir.ValueId, y: ir.ValueId) -> ir.ValueId {
+    let high = constant(mut l, 0x8080808080808080u64)
+    let low = constant(mut l, 0x7f7f7f7f7f7f7f7fu64)
+    let diff = wrap(mut l, ir.BitXor, x, y)
+    let flags = if equal {
+        let bits = wrap(mut l, ir.BitAnd, diff, low)
+        let sum = wrap(mut l, ir.Add, bits, low)
+        let nonzero = wrap(mut l, ir.BitOr, diff, sum)
+        wrap(mut l, ir.BitXor, nonzero, high)
+    } else {
+        let left = wrap(mut l, ir.BitOr, x, high)
+        let right = wrap(mut l, ir.BitAnd, y, low)
+        let ge = wrap(mut l, ir.Sub, left, right)
+        // Different high bits decide the order. Otherwise compare the low seven bits.
+        let skip = wrap(mut l, ir.BitOr, diff, ge)
+        let less = wrap(mut l, ir.BitXor, skip, high)
+        let lower_half = wrap(mut l, ir.BitAnd, diff, y)
+        wrap(mut l, ir.BitOr, lower_half, less)
+    }
+    let top = wrap(mut l, ir.BitAnd, flags, high)
+    let seven = constant(mut l, 7)
+    let ones = binary_op(mut l, ir.Shr, types.U64, top, seven)
+    let byte = constant(mut l, 255)
+    wrap(mut l, ir.Mul, ones, byte)
+}
+
+fn byte_bitmask(mut l: Lower, packet: List[ir.ValueId]) -> ir.ValueId {
+    let high = constant(mut l, 0x8080808080808080u64)
+    // The eight multiplier bits place bit 7 of byte i at bit 56+i.
+    let gather = constant(mut l, 0x0002040810204081u64)
+    let down = constant(mut l, 56)
+    let mut mask = constant(mut l, 0)
+    for i in 0u64 .. list.len(packet) {
+        let flags = wrap(mut l, ir.BitAnd, packet[i], high)
+        let product = wrap(mut l, ir.Mul, flags, gather)
+        let bits = binary_op(mut l, ir.Shr, types.U64, product, down)
+        let up = constant(mut l, 8 * i)
+        let part = binary_op(mut l, ir.Shl, types.U64, bits, up)
+        mask = wrap(mut l, ir.BitOr, mask, part)
+    }
+    mask
 }
 
 fn packet_call(
@@ -341,6 +399,10 @@ fn packet_call(
         return Ok(Some(out))
     }
     let result = type_at(c, e)
+    let packed = match types.simd_parts(c.tys, input) {
+        Some((lane, _)) => lane == types.U8 && (op == "eq" || op == "lt" || op == "bitmask"),
+        None => false,
+    }
     let mut operands: List[List[ir.ValueId]] = ir.empty_list()
     for i in first .. check.high(args) {
         let x = m.args[i].value
@@ -354,7 +416,9 @@ fn packet_call(
         if op == "cast" || op == "to_bits" {
             return Ok(Some(take words))
         }
-        if let Some((lane, count)) = types.simd_parts(c.tys, type_at(c, x)) {
+        if packed || op == "any" {
+            ir.push(mut operands, take words)
+        } else if let Some((lane, count)) = types.simd_parts(c.tys, type_at(c, x)) {
             let items = unpack_lanes(mut l, types.vector_layout(lane, count), words)
             ir.push(mut operands, take items)
         } else {
@@ -365,21 +429,36 @@ fn packet_call(
     if op == "extract" {
         return single_result(xs[c.bits[int.widen(m.args[first + 1].value.index)]])
     }
-    if op == "any" || op == "bitmask" {
+    if op == "any" {
+        let mut bits = xs[0]
+        for i in 1u64 .. list.len(xs) {
+            bits = wrap(mut l, ir.BitOr, bits, xs[i])
+        }
+        let zero = constant(mut l, 0)
+        return single_result(compare(mut l, ir.Ne, types.U64, bits, zero))
+    }
+    if packed {
+        if op == "bitmask" {
+            return single_result(byte_bitmask(mut l, xs))
+        }
+        let mut words: List[ir.ValueId] = ir.empty_list()
+        for i in 0u64 .. list.len(xs) {
+            let word = byte_comparison(mut l, op == "eq", xs[i], operands[1][i])
+            ir.push(mut words, word)
+        }
+        return Ok(Some(take words))
+    }
+    if op == "bitmask" {
         let Some((lane, _)) = types.simd_parts(c.tys, input) else {
             return refuse(m, e, "expected integer lanes")
         }
         let zero = constant(mut l, 0)
         let mut word = zero
         for i in 0u64 .. list.len(xs) {
-            let part = if op == "any" {
-                compare(mut l, ir.Ne, lane, xs[i], zero)
-            } else {
-                let top = constant(mut l, 1u64 << (types.width(lane) - 1))
-                let sign = wrap(mut l, ir.BitAnd, xs[i], top)
-                let bit = constant(mut l, 1u64 << i)
-                select(mut l, sign, bit, zero)
-            }
+            let top = constant(mut l, 1u64 << (types.width(lane) - 1))
+            let sign = wrap(mut l, ir.BitAnd, xs[i], top)
+            let bit = constant(mut l, 1u64 << i)
+            let part = select(mut l, sign, bit, zero)
             word = wrap(mut l, ir.BitOr, word, part)
         }
         return single_result(word)
@@ -408,6 +487,14 @@ fn packet_call(
     }
     let mut out: List[ir.ValueId] = ir.empty_list()
     if op == "splat" {
+        if lane == types.U8 {
+            let mask = constant(mut l, 255)
+            let byte = wrap(mut l, ir.BitAnd, xs[0], mask)
+            let repeat = constant(mut l, 0x0101010101010101u64)
+            let word = wrap(mut l, ir.Mul, byte, repeat)
+            ir.fill(mut out, count / 8, word)
+            return Ok(Some(take out))
+        }
         ir.fill(mut out, count, xs[0])
     } else if op == "from_int" {
         let items = match types.simd_parts(c.tys, input) {
