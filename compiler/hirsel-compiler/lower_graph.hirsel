@@ -408,6 +408,189 @@ fn runtime3(
     runtime(mut l, name, [a, b, c], results, fails)
 }
 
+type Reduction {
+    limit: u64,
+    first_step: u64,
+    second_step: u64,
+    initial: ir.ValueId,
+    op: ir.BinaryOp,
+    site: u32,
+    fail: Option[ir.BlockId],
+}
+
+fn decreasing_call(
+    l: Lower,
+    id: u32,
+    x: ir.ValueId,
+    ty: ir.Int,
+    at: u64,
+) -> Option[(u64, ir.ValueId, ir.ValueId)] {
+    let code = view l.drafts[2].insts
+    let ir.Const(result: step, bits: n) = code[at] else {
+        return None
+    }
+    let ir.Binary(
+        op: ir.Sub,
+        ty: t,
+        result: arg,
+        left: input,
+        right: delta,
+        fail: f,
+    ) = code[at + 1] else {
+        return None
+    }
+    let ir.Call(call: c) = code[at + 2] else {
+        return None
+    }
+    let row = l.calls[int.widen(c.id)]
+    if t != ty
+        || input != x
+        || delta != step
+        || f != l.propagate
+        || row.callee != ir.Direct(id)
+        || row.fail != l.propagate
+        || row.args.len != 1
+        || row.results.len != 1
+        || l.args[int.widen(row.args.start)] != ir.ByValue(arg) {
+        return None
+    }
+    Some((n, arg, l.pool[int.widen(row.results.start)]))
+}
+
+// Only pure self calls with no cleanup: a second call on the same word
+// must return the same result if the first one succeeded.
+fn recursive_reduction(l: Lower, id: u32) -> Option[Reduction] {
+    if list.len(l.drafts) != 4
+        || l.propagate != Some(ir.BlockId(id: 3))
+        || l.fail != None
+        || l.cleaning
+        || !list.is_empty(l.drafts[3].insts)
+        || l.drafts[3].term != ir.Propagate {
+        return None
+    }
+    let entry = view l.drafts[0]
+    let base = view l.drafts[1]
+    let body = view l.drafts[2]
+    if entry.params.len != 1
+        || base.params.len != 0
+        || body.params.len != 0
+        || list.len(entry.insts) != 2
+        || !list.is_empty(base.insts)
+        || list.len(body.insts) != 7 {
+        return None
+    }
+    let x = l.pool[int.widen(entry.params.start)]
+    let ir.Const(result: bound, bits: limit) = entry.insts[0] else {
+        return None
+    }
+    let ir.Compare(op: ir.Lt, ty: ty, result: cond, left: input, right: rhs) = entry.insts[1] else {
+        return None
+    }
+    let ir.Branch(condition: test, yes: y, no: n) = entry.term else {
+        return None
+    }
+    let ir.Return(leaf) = base.term else {
+        return None
+    }
+    let ir.Return(out) = body.term else {
+        return None
+    }
+    if rw_extend(limit, ty) != limit
+        || (rw_signed(ty) && limit > 0x7fffffffffffffff)
+        || input != x
+        || rhs != bound
+        || test != cond
+        || l.edges[int.widen(y.id)].target.id != 1
+        || l.edges[int.widen(n.id)].target.id != 2
+        || leaf.len != 1
+        || l.pool[int.widen(leaf.start)] != x
+        || out.len != 1 {
+        return None
+    }
+    let (a, initial, left) = decreasing_call(l, id, x, ty, 0)?
+    let (b, _, right) = decreasing_call(l, id, x, ty, 3)?
+    let ir.Binary(op: op, ty: t, left: u, right: v, result: r, fail: f) = body.insts[6] else {
+        return None
+    }
+    if (f != None && f != l.propagate)
+        || t != int_type(l.result)
+        || a == 0
+        || a > b
+        || b > limit
+        || u != left
+        || v != right
+        || l.pool[int.widen(out.start)] != r {
+        return None
+    }
+    Some(Reduction(
+        limit: limit,
+        first_step: a,
+        second_step: b,
+        initial: initial,
+        op: op,
+        site: body.origins[6].site,
+        fail: f,
+    ))
+}
+
+fn reduction_part(mut l: Lower, id: u32, arg: ir.ValueId) -> ir.ValueId {
+    one(call(mut l, ir.Direct(id), [ir.ByValue(arg)], 1, true))
+}
+
+fn reduction_join(mut l: Lower, r: Reduction, left: ir.ValueId, right: ir.ValueId) -> ir.ValueId {
+    l.site = r.site
+    let result = value(mut l)
+    let ty = int_type(l.result)
+    emit(mut l, ir.Binary(op: r.op, ty: ty, result: result, left: left, right: right, fail: r.fail))
+    result
+}
+
+fn reduction_return(mut l: Lower, r: Reduction, left: ir.ValueId, right: ir.ValueId) {
+    let v = reduction_join(mut l, r, left, right)
+    let start: u32 = ir.narrow(list.len(l.pool))
+    ir.push(mut l.pool, v)
+    close(mut l, ir.Return(ir.Range(start: start, len: 1)))
+}
+
+// With 0 < a <= b <= limit, the checked x-a bounds every subsequent
+// subtraction. If x-b also recurses, both children need f(x-a-b).
+// Inline one level, sharing that call without reassociating either join.
+fn share_recursive_calls(mut l: Lower, id: u32, r: Reduction) {
+    ir.truncate(mut l.drafts[2].insts, 2)
+    ir.truncate(mut l.drafts[2].origins, 2)
+    list.clear(mut l.calls)
+    list.clear(mut l.args)
+    l.cur = Some(2)
+    let y = r.initial
+    if r.first_step == r.second_step {
+        let common = reduction_part(mut l, id, y)
+        reduction_return(mut l, r, common, common)
+        return
+    }
+    let gap = constant(mut l, r.second_step - r.first_step)
+    let z = wrap(mut l, ir.Sub, y, gap)
+    let bound = constant(mut l, r.limit)
+    let leaf = compare(mut l, ir.Lt, types.U64, z, bound)
+    let shallow = block(mut l, 0)
+    let deep = block(mut l, 0)
+    branch(mut l, leaf, shallow, deep)
+    l.cur = Some(shallow)
+    let part = reduction_part(mut l, id, y)
+    reduction_return(mut l, r, part, z)
+    l.cur = Some(deep)
+    let a = constant(mut l, r.first_step)
+    let yy = wrap(mut l, ir.Sub, y, a)
+    let first = reduction_part(mut l, id, yy)
+    let b = constant(mut l, r.second_step)
+    let yz = wrap(mut l, ir.Sub, y, b)
+    let common = reduction_part(mut l, id, yz)
+    let left = reduction_join(mut l, r, first, common)
+    let zz = wrap(mut l, ir.Sub, z, b)
+    let last = reduction_part(mut l, id, zz)
+    let right = reduction_join(mut l, r, common, last)
+    reduction_return(mut l, r, left, right)
+}
+
 fn single_result(a: ir.ValueId) -> Result[Values, String] {
     Ok(Some([a]))
 }
