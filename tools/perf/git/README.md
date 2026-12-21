@@ -22,6 +22,19 @@ The p5303 adaptation isolates pack index enumeration. Save the first 1,000 first
 
 For the libgit2 size comparison, run the fixture executable with `1024`, `102400` or `10485760` to prepare a file filled with lowercase x. Run `hash-object --stdin` from each object format with that file as stdin. Compare the full ID including LF with the pinned reference.
 
+## Tag reachability
+
+The p1500 adaptation uses a deterministic SHA-1 history. The fixture program's `graph` operation emits a fast-import stream. In a fresh bare repository with initial branch `main`, feed it to isolated Git 2.53.0 with `fast-import --quiet --done`, then run `pack-refs --all`, `commit-graph write --reachable` and `fsck --full --no-dangling`. Leave the commit graph available to both clients. Git can read it directly. Hirsel verifies the underlying commit objects.
+
+Before timing, compare both clients' `rev-list --first-parent --max-count=8192 HEAD` output byte for byte. There are 8,192 first-parent commits, 128 merged side commits and two further lines of five commits each. One line branches from the oldest main commit and the other has an independent root. Each first-parent commit also has a packed ref under `refs/contains-perf/`.
+
+Pass all 50 literal names `tag-00` through `tag-49` as separate arguments after each filter. Check the entire stream in ascending name order, one LF per tag, against both the expected range and the reference process.
+
+| Operation | Arguments before names | Expected names |
+| --- | --- | --- |
+| merged | `tag --merged=HEAD` | `tag-00` through `tag-39` |
+| contains | `tag --contains=refs/contains-perf-base` | `tag-00` through `tag-44` |
+
 ## Windows
 
 Profile the release client separately with `hirsel prof run compiler/hirsel-git-cli --release --mem --out FILE.hprof -- -C REPO COMMAND ...`. For uninstrumented trials, warm both readers, pin to the same reserved CPU and alternate process order across paired windows. Capture every byte through process exit. Compare each saved output outside the window. Keep raw samples, RSS, CPU counters and I/O evidence with the host record. Unsupported operations are disabled in the catalog.
