@@ -81,6 +81,10 @@ fn depot_s3_path_style_sigv4_in(d: Dir) -> Result[(), String] waits {
             "AWS4-HMAC-SHA256 Credential=EXAMPLE/19700101/test1/s3/aws4_request, SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature=95fb797dd3afb8442dde6b8366713b1fca019af6518f933fb7f1f7939b5ff388",
         ),
         (
+            Head,
+            "AWS4-HMAC-SHA256 Credential=EXAMPLE/19700101/test1/s3/aws4_request, SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature=5db2e19587eba3bab7b8ed7ec7841d2919d1562873d0dcb86215f87ca50b2cc2",
+        ),
+        (
             Partial(24, 32),
             "AWS4-HMAC-SHA256 Credential=EXAMPLE/19700101/test1/s3/aws4_request, SignedHeaders=host;range;x-amz-content-sha256;x-amz-date, Signature=c347cc30dcfd44fec1e79ef47619797ea3e974c8f924e8a3e4b8493493df6bfd",
         ),
@@ -176,5 +180,114 @@ fn depot_s3_forwards_only_bounded_pack_ranges() -> Result[(), String] {
             fail("forwarded invalid range")
         }
     }
+    Ok(())
+}
+
+fn object_version(body: Bytes) -> String {
+    "\"version-\(std.sha256.hex(body))\""
+}
+
+pkg fn fixture_handle(
+    mut local: cache.Cache,
+    objects: Dir,
+    signer: Bytes,
+    req: wire.Request,
+) -> Result[wire.Reply, u16] waits {
+    cached(
+        mut local,
+        signer,
+        4096,
+        req,
+        scoped fn(
+            name: String,
+            data: Bytes,
+            op: Operation,
+            limit: u64,
+        ) -> Result[client.Response, u16] waits {
+            let mut body: Bytes = []
+            let version = match std.file.read_bounded(objects, mut body, name, 4096) {
+                Ok(()) => Some(object_version(body)),
+                Error(ReadError(Io(NotFound))) => None,
+                Error(_) => return Error(502),
+            }
+            let mut fields: Map[String, String] = map.new()
+            if let Write(previous) = op {
+                if previous != version {
+                    return Ok(client.Response(status: 412, fields: take fields, body: []))
+                }
+                std.file.replace(objects, name, data) ?=> |_| 502u16
+                map.insert(mut fields, "etag", object_version(data))
+                return Ok(client.Response(status: 200, fields: take fields, body: []))
+            }
+            let Some(take tag) = take version else {
+                return Ok(client.Response(status: 404, fields: take fields, body: []))
+            }
+            map.insert(mut fields, "etag", take tag)
+            if let Head = op {
+                return Ok(client.Response(status: 200, fields: take fields, body: []))
+            }
+            let Read = op else {
+                fail("unexpected ranged origin fetch")
+            }
+            assert(list.len(body) <= limit)
+            Ok(client.Response(status: 200, fields: take fields, body: take body))
+        },
+    )
+}
+
+@test
+fn depot_failed_put_never_seeds_a_hit(root: Dir, r: Random) -> Result[(), String] waits {
+    let mut name = string.with_capacity(host.TEMP_NAME_SPARE_BYTES)
+    let d = result.unwrap(std.dir.create_temp(root, mut name))
+    let outcome = failed_publish(d, r)
+    result.unwrap(std.dir.remove_all(root, name))
+    take outcome
+}
+
+fn failed_publish(d: Dir, r: Random) -> Result[(), String] waits {
+    let mut public: Bytes = list.with_capacity(32)
+    let key = result.unwrap(secret.sign_key(Ed25519, r, "sign(ed25519)", mut public))
+    let body = packs.sign(
+        packs.Row(kind: packs.RECORD, name: clone(public), payload: b"artifact"),
+        key,
+        r,
+    )?
+    let path = "/m/p/\(std.sha256.hex(body))"
+    let mut fields: Map[String, String] = map.new()
+    map.insert(mut fields, "if-none-match", "*")
+    let put = wire.Request(method: "PUT", path: clone(path), fields: take fields, body: take body)
+    let (take owned, take lock) = cache.open(d, "depot-cache-failure", "origin", 4096, 4096)?
+    let mut local = take owned
+    let mut writes = 0u64
+    let Error(
+        502,
+    ) = cached(
+        mut local,
+        public,
+        4096,
+        put,
+        scoped fn(
+            _name: String,
+            _data: Bytes,
+            op: Operation,
+            _limit: u64,
+        ) -> Result[client.Response, u16] waits {
+            if let Write(None) = op {
+                writes += 1
+                return Error(502)
+            }
+            Ok(client.Response(status: 404, fields: map.new(), body: []))
+        },
+    ) else {
+        fail("unexpected publish result")
+    }
+    assert(writes == 1 && cache.stats(local).writes.requests == 0)
+    let read = wire.Request(method: "GET", path: take path, fields: map.new(), body: [])
+    let Error(404) = fixture_handle(mut local, d, public, read) else {
+        fail("served uncommitted pack")
+    }
+    let v = cache.stats(local)
+    assert(v.ram.requests == 0 && v.disk.requests == 0 && v.s3.requests == 2)
+    let _ = take lock
     Ok(())
 }

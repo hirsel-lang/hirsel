@@ -103,7 +103,7 @@ fn header(name: String, value: String) -> std.http_client.Header {
     std.http_client.Header(name: clone(name), value: Public(clone(string.as_bytes(value))))
 }
 
-type Operation = Read | Partial(u64, u64) | Write(Option[String])
+type Operation = Read | Head | Partial(u64, u64) | Write(Option[String])
 
 fn signed_request(
     c: Config,
@@ -115,6 +115,8 @@ fn signed_request(
 ) -> Result[std.http_client.Request, u16] {
     let method = if let Write(_) = op {
         "PUT"
+    } else if let Head = op {
+        "HEAD"
     } else {
         "GET"
     }
@@ -224,7 +226,132 @@ fn partial_reply(
     ))
 }
 
+fn tag(reply: client.Response) -> Result[String, u16] {
+    let Some(value) = map.get(reply.fields, "etag") else {
+        return Error(502)
+    }
+    if !string.starts_with(value, "\"")
+        || !string.ends_with(value, "\"")
+        || string.byte_len(value) < 3 {
+        return Error(502)
+    }
+    Ok(clone(value))
+}
+
+fn fetch(
+    mut local: cache.Cache,
+    name: String,
+    expected: Option[String],
+    signer: Bytes,
+    limit: u64,
+    send: scoped fn(String, Bytes, Operation, u64) -> Result[client.Response, u16] waits,
+) -> Result[Option[(Bytes, String)], u16] waits {
+    // Catalog versions are opaque. Revalidate even after our own PUT, since
+    // another Depot can win the next conditional write.
+    let catalog = option.is_none(expected)
+    let mut version = ""
+    if catalog {
+        cache.head(mut local)
+        let metadata = send(name, [], Head, limit)?
+        if metadata.status == 404 {
+            return Ok(None)
+        }
+        if metadata.status != 200 {
+            return Error(502)
+        }
+        version = tag(metadata)?
+    }
+    let id = cache.key(local, name, version)
+    if let Some(take data) = cache.lookup(mut local, id, expected, limit) {
+        return Ok(Some((take data, take version)))
+    }
+    let reply = send(name, [], Read, limit)?
+    let size = list.len(reply.body)
+    cache.fetched(mut local, size, reply.status == 404)
+    if reply.status == 404 {
+        return Ok(None)
+    }
+    if reply.status != 200 || size > limit {
+        return Error(502)
+    }
+    let etag = tag(reply)?
+    let digest = std.sha256.hex(reply.body)
+    if let Some(want) = expected {
+        if digest != want {
+            return Error(502)
+        }
+    }
+    if option.is_none(packs.verify(reply.body, signer, catalog)) {
+        return Error(502)
+    }
+    let actual = if catalog {
+        cache.key(local, name, etag)
+    } else {
+        clone(id)
+    }
+    cache.refill_bytes(mut local, size)
+    cache.fill(mut local, actual, digest, reply.body)
+    let client.Response(body: take body, ..) = take reply
+    Ok(Some((take body, take etag)))
+}
+
+fn cached(
+    mut local: cache.Cache,
+    signer: Bytes,
+    limit: u64,
+    req: wire.Request,
+    send: scoped fn(String, Bytes, Operation, u64) -> Result[client.Response, u16] waits,
+) -> Result[wire.Reply, u16] waits {
+    if let Some((hash, lo, end)) = store.pack_range(req, limit)? {
+        let name = "\(store.namespace(req)?)p-\(hash)"
+        if lo >= cache.largest(local) {
+            let reply = send(name, [], Partial(lo, end), end - lo)?
+            cache.fetched(mut local, list.len(reply.body), reply.status == 404)
+            return partial_reply(hash, lo, end, limit, take reply)
+        }
+        let Some(
+            (take data, _),
+        ) = fetch(mut local, name, Some(clone(hash)), signer, limit, send)? else {
+            return Error(404)
+        }
+        return store.get(req, take data, "\"\(hash)\"")
+    }
+    store.backed(
+        signer,
+        limit,
+        req,
+        scoped fn(name: String, op: store.Operation) -> Result[Option[(Bytes, String)], u16] waits {
+            match op {
+                Fetch(expected) => fetch(mut local, name, expected, signer, limit, send),
+                Commit(version, digest) => {
+                    let reply = send(name, req.body, Write(clone(version)), 65536)?
+                    match reply.status {
+                        200 | 201 | 204 => (),
+                        409 | 412 => return Error(412),
+                        _ => return Error(502),
+                    }
+                    cache.published(mut local, list.len(req.body))
+                    let etag = if string.starts_with(req.path, "/m/c/") {
+                        // A PUT without a version is committed, but cannot seed a
+                        // versioned entry safely using a later HEAD.
+                        let Ok(take v) = tag(reply) else {
+                            return Ok(None)
+                        }
+                        take v
+                    } else {
+                        ""
+                    }
+                    let id = cache.key(local, name, etag)
+                    cache.fill(mut local, id, digest, req.body)
+                    Ok(None)
+                },
+            }
+        },
+    )
+}
+
 pub fn handle(
+    mut local: cache.Cache,
     c: Config,
     n: Net,
     clock: Clock,
@@ -233,47 +360,18 @@ pub fn handle(
     limit: u64,
     req: wire.Request,
 ) -> Result[wire.Reply, u16] waits {
-    if let Some((hash, lo, end)) = store.pack_range(req, limit)? {
-        let reply = exchange(
-            c,
-            n,
-            clock,
-            key, "\(store.namespace(req)?)p-\(hash)",
-            [],
-            Partial(lo, end),
-            end - lo,
-        )?
-        return partial_reply(hash, lo, end, limit, take reply)
-    }
-    store.backed(
+    cached(
+        mut local,
         signer,
         limit,
         req,
-        scoped fn(name: String) -> Result[Option[(Bytes, String)], u16] waits {
-            let reply = exchange(c, n, clock, key, name, [], Read, limit)?
-            if reply.status == 404 {
-                return Ok(None)
-            }
-            if reply.status != 200 {
-                return Error(502)
-            }
-            let client.Response(body: take body, fields: take reply_fields, ..) = take reply
-            let Some(etag) = map.get(reply_fields, "etag") else {
-                return Error(502)
-            }
-            if !string.starts_with(etag, "\"") || !string.ends_with(etag, "\"") {
-                return Error(502)
-            }
-            let tag = clone(etag)
-            Ok(Some((take body, take tag)))
-        },
-        scoped fn(name: String, data: Bytes, version: Option[String]) -> Result[(), u16] waits {
-            let reply = exchange(c, n, clock, key, name, data, Write(clone(version)), 65536)?
-            match reply.status {
-                200 | 201 | 204 => Ok(()),
-                409 | 412 => Error(412),
-                _ => Error(502),
-            }
+        scoped fn(
+            name: String,
+            data: Bytes,
+            op: Operation,
+            max: u64,
+        ) -> Result[client.Response, u16] waits {
+            exchange(c, n, clock, key, name, data, op, max)
         },
     )
 }

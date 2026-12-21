@@ -87,9 +87,14 @@ fn receive(
     access: Access,
     limit: u64,
     c: Clock,
+    again: bool,
     admit: scoped fn(Request, u64) -> Result[(), u16],
-) -> Result[Request, u16] waits {
-    let until = phase(c)
+) -> Result[Option[Request], u16] waits {
+    let until = if again {
+        At(c, std.clock.deadline_after_ms(host.mono_ns(c), 500))
+    } else {
+        phase(c)
+    }
     let mut raw: Bytes = list.with_capacity(std.http1.HEAD_MAX)
     let mut h = std.http1.head()
     let mut cursor = std.http1.cursor()
@@ -98,9 +103,14 @@ fn receive(
         if room == 0 {
             return Error(431)
         }
-        let n = host.recv_bounded(mut reader, mut raw, room, until) ?=> |_| 400u16
-        if n == 0 {
-            return Error(400)
+        match host.recv_bounded(mut reader, mut raw, room, until) {
+            Error(_) | Ok(0) => {
+                if again && list.is_empty(raw) {
+                    return Ok(None)
+                }
+                return Error(400)
+            },
+            _ => (),
         }
         match std.http1.resume(raw, mut h, mut cursor) {
             Complete => break,
@@ -170,7 +180,7 @@ fn receive(
         }
     }
     request.body = clone(list.slice(raw, h.end, end))
-    Ok(take request)
+    Ok(Some(take request))
 }
 
 pub fn serve_one(
@@ -182,20 +192,68 @@ pub fn serve_one(
     admit: scoped fn(Request, u64) -> Result[(), u16],
     dispatch: scoped fn(Request) -> Result[Reply, u16] waits,
 ) -> Result[(), String] waits {
+    let _ = serve_connection(take socket, server, token, limit, c, false, admit, dispatch)?
+    Ok(())
+}
+
+fn persistent(req: Request) -> bool {
+    if req.method != "GET" {
+        return false
+    }
+    match map.get(req.fields, "connection") {
+        None => true,
+        Some(value) => std.string.eq_ignore_ascii_case(value, "keep-alive"),
+    }
+}
+
+pkg fn serve_connection(
+    take socket: Socket,
+    server: std.https.Server,
+    token: Access,
+    limit: u64,
+    c: Clock,
+    depot: bool,
+    admit: scoped fn(Request, u64) -> Result[(), u16],
+    dispatch: scoped fn(Request) -> Result[Reply, u16] waits,
+) -> Result[u64, String] waits {
     let (
         take input,
         take output,
     ) = std.https.handshake(take socket, server, phase(c)) ?=> |_| "TLS handshake failed"
     let mut reader = take input
     let mut writer = take output
-    let answer = match receive(mut reader, token, limit, c, admit) {
-        Error(status) => reply(status),
-        Ok(request) => match dispatch(request) {
-            Error(code) => reply(code),
-            Ok(take r) => take r,
-        },
+    // A Depot lookup reads a catalog, an index and a record. Bound a
+    // connection to that burst so an active reader cannot monopolize the listener.
+    let mut served = 0u64
+    loop {
+        let mut keep = false
+        let answer = match receive(mut reader, token, limit, c, served > 0, admit) {
+            Ok(None) => return Ok(served),
+            Error(status) => reply(status),
+            Ok(Some(request)) => match dispatch(request) {
+                Error(code) => reply(code),
+                Ok(take r) => {
+                    keep = depot
+                        && served < 2
+                        && persistent(request)
+                        && (r.status == 200 || r.status == 206)
+                    take r
+                },
+            },
+        }
+        respond(mut writer, c, answer, keep)?
+        served += 1
+        if !keep {
+            return Ok(served)
+        }
     }
-    let mut header = "HTTP/1.1 \(answer.status) \r\nConnection: close\r\n"
+}
+
+fn respond(mut writer: WriteHalf, c: Clock, answer: Reply, keep: bool) -> Result[(), String] waits {
+    let mut header = "HTTP/1.1 \(answer.status) \r\n"
+    if !keep {
+        string.push(mut header, "Connection: close\r\n")
+    }
     if answer.status != 204 && answer.status != 304 {
         string.push(mut header, "Content-Length: \(list.len(answer.body))\r\n")
     }

@@ -291,6 +291,7 @@ fn check_https(n: Net, clock: Clock, tasks: Tasks, d: Dir, r: Random) -> Result[
         roundtrip(site, true, "GET", path, [("range", "bytes=24-31")], [], None)?
             == (206, b"artifact"),
     )
+    check_reuse(site, path)?
     std.file.remove(d, "p-\(digest)") ?=> |_| "cleanup"
     workflow(site, r, key, data)?
     data[24] ^= 1
@@ -393,7 +394,7 @@ fn workflow(site: Site, r: Random, key: Secret[Bytes], pack: Bytes) -> Result[()
     let work = Workflow(s: take s, r, key: secret.share(key), signer: clone(site.public))
     let job = task.spawn(site.tasks, bytes 33554432, take work, exercise)
     let until = At(site.clock, deadline)
-    for i in 0u64 .. 66 {
+    for i in 0u64 .. 30 {
         let (
             take socket,
             _,
@@ -451,7 +452,7 @@ fn workflow(site: Site, r: Random, key: Secret[Bytes], pack: Bytes) -> Result[()
                     )
                 },
             )?
-        } else if i < 12 || i >= 30 {
+        } else if i < 12 {
             wire.serve_one(
                 take socket,
                 site.tls,
@@ -460,9 +461,6 @@ fn workflow(site: Site, r: Random, key: Secret[Bytes], pack: Bytes) -> Result[()
                 site.clock,
                 store.admit,
                 scoped fn(req: wire.Request) -> Result[wire.Reply, u16] waits {
-                    if i >= 45 {
-                        assert(req.method == "GET" && list.is_empty(req.body))
-                    }
                     store.handle(site.d, site.public, 4096, req)
                 },
             )?
@@ -511,6 +509,24 @@ fn workflow(site: Site, r: Random, key: Secret[Bytes], pack: Bytes) -> Result[()
             )?
         }
     }
+    release_requests(site, source, mut listener, until, "depot-cache-publish", 30, 51)?
+    release_requests(site, source, mut listener, until, "depot-cache-publish", 51, 57)?
+    release_requests(site, source, mut listener, until, "depot-cache-cold", 57, 69)?
+    let cold = host.open_dir(site.d, "depot-cache-cold") ?=> |_| "no disk refill"
+    let mut files: List[std.dir.Entry] = []
+    std.dir.list(cold, mut files, None) ?=> |_| "cache inventory"
+    assert(list.len(files) == 5)
+    for file in files {
+        if file.name == "cache.lock" {
+            continue
+        }
+        let mut damaged: Bytes = []
+        std.file.read_bounded(cold, mut damaged, file.name, 4096) ?=> |_| "cache read"
+        damaged[24] ^= 1
+        std.file.replace(cold, file.name, damaged) ?=> |_| "cache damage"
+    }
+    release_requests(site, source, mut listener, until, "depot-cache-cold", 69, 75)?
+    release_requests(site, source, mut listener, until, "depot-cache-cold", 75, 96)?
     (task.join(take job) ?=> |_| "workflow failed")?
     std.file.remove(site.d, "p-\(std.sha256.hex(pack))") ?=> |_| "pack cleanup"
     std.file.remove(site.d, "c-\(packs.builder_id(site.public))-\(std.sha256.hex(b"scope"))")
@@ -688,4 +704,265 @@ fn release_transfer_rechecks_scope_and_only_reuses_verified_blobs(
         prior = clone(query.body)
     }
     Ok(())
+}
+
+fn release_requests(
+    site: Site,
+    source: wire.Access,
+    mut listener: Listener,
+    until: Until,
+    child: String,
+    first: u64,
+    stop: u64,
+) -> Result[(), String] waits {
+    let (take owned, take lock) = cache.open(site.d, child, "origin", 65536, 65536)?
+    let mut local = take owned
+    let mut i = first
+    while i < stop {
+        let (take socket, _) = host.accept(mut listener, until) ?=> |_| "release stalled at \(i)"
+        let served = wire.serve_connection(
+            take socket,
+            site.tls,
+            source,
+            4096,
+            site.clock,
+            true,
+            store.admit,
+            scoped fn(req: wire.Request) -> Result[wire.Reply, u16] waits {
+                if i >= 45 {
+                    assert(req.method == "GET" && list.is_empty(req.body))
+                }
+                if i == 81 || i == 82 {
+                    fail("unauthorized cache access")
+                }
+                s3.fixture_handle(mut local, site.d, site.public, req)
+            },
+        )
+            ?=> |why| "at \(i) \(why)"
+        if i >= 45 && i < 81 && served != 3 {
+            return Error("served \(served) at \(i)")
+        }
+        i += served
+        let last = i - 1
+        let v = cache.stats(local)
+        if last >= 30 && last < 45 && last % 3 == 2 {
+            let uploads = (last - 29) / 3
+            assert(v.writes.requests == 2 * uploads && v.ram.requests == uploads)
+            assert(v.s3.requests == uploads && v.s3.bytes == 0)
+        }
+        if last == 50 {
+            assert(v.ram.requests == 11 && v.ram.bytes > 0 && v.s3.bytes == 0)
+            assert(v.s3.requests == 5 && v.absent.requests == 5)
+        }
+        if last == 56 || last == 80 {
+            assert(v.disk.requests == 4 && v.disk.bytes > 0 && v.ram.requests == 2)
+            assert(v.head == 2 && v.s3.requests == 0 && v.corrupt.requests == 0)
+        }
+        if last == 62 || last == 74 {
+            assert(v.s3.requests == 4 && v.s3.bytes > 0 && v.ram.requests == 2)
+            assert(v.disk_miss.bytes == v.s3.bytes && v.ram_miss.bytes == v.s3.bytes)
+            if last == 74 {
+                assert(v.corrupt.requests == 4 && v.corrupt.bytes == v.s3.bytes)
+            } else {
+                assert(v.corrupt.requests == 0)
+            }
+        }
+        if last == 68 {
+            assert(v.s3.requests == 4 && v.ram.requests == 8 && v.head == 4)
+        }
+    }
+    let _ = take lock
+    Ok(())
+}
+
+fn publish_version(
+    mut local: cache.Cache,
+    d: Dir,
+    key: Secret[Bytes],
+    public: Bytes,
+    r: Random,
+    path: String,
+    payload: Bytes,
+    previous: Option[String],
+) -> Result[(Bytes, Bytes), String] waits {
+    let name = std.sha256.hash(b"unit")
+    let pack = packs.sign(
+        packs.Row(
+            kind: packs.RECORD,
+            name: clone(bytebuf.view_inline(name, 0, 32)),
+            payload: clone(payload),
+        ),
+        key,
+        r,
+    )?
+    let hash = std.sha256.hex(pack)
+    let put = request("PUT", "/m/p/\(hash)", clone(pack), [("if-none-match", "*")])
+    let _ = s3.fixture_handle(mut local, d, public, put) ?=> |_| "cannot publish pack"
+    let mut listing: Bytes = []
+    list.put_word_le(mut listing, list.len(pack))
+    list.put_word_le(mut listing, 32u64)
+    let catalog = packs.sign(
+        packs.Row(
+            kind: packs.REFERENCE,
+            name: result.unwrap(std.hex.decode_string(hash)),
+            payload: take listing,
+        ),
+        key,
+        r,
+    )?
+    let condition = match previous {
+        Some(tag) => ("if-match", clone(tag)),
+        None => ("if-none-match", "*"),
+    }
+    let publish = request("PUT", path, clone(catalog), [take condition])
+    let hits = cache.stats(local).ram.requests
+    let answer = s3.fixture_handle(mut local, d, public, publish) ?=> |_| "cannot publish catalog"
+    assert(answer.status == 201 && cache.stats(local).ram.requests == hits + 1)
+    Ok((take catalog, take pack))
+}
+
+@test
+fn depot_catalog_revalidates_across_writers(root: Dir, r: Random) -> Result[(), String] waits {
+    let mut name = string.with_capacity(host.TEMP_NAME_SPARE_BYTES)
+    let d = result.unwrap(std.dir.create_temp(root, mut name))
+    let outcome = check_writers(d, r)
+    result.unwrap(std.dir.remove_all(root, name))
+    take outcome
+}
+
+fn check_writers(d: Dir, r: Random) -> Result[(), String] waits {
+    let mut public: Bytes = list.with_capacity(32)
+    let key = result.unwrap(secret.sign_key(Ed25519, r, "sign(ed25519)", mut public))
+    let (take first, take lock_a) = cache.open(d, "depot-cache-a", "origin", 16384, 16384)?
+    let (take second, take lock_b) = cache.open(d, "depot-cache-b", "origin", 16384, 16384)?
+    let mut a = take first
+    let mut b = take second
+    let scope = std.sha256.hex(b"scope")
+    let path = client.catalog_path(public, scope)?
+    let (old, pack) = publish_version(mut a, d, key, public, r, path, b"old", None)?
+    let tag = "\"\(std.sha256.hex(old))\""
+    let (current, _) = publish_version(mut b, d, key, public, r, path, b"new", Some(clone(tag)))?
+    let read = request("GET", path, [], [("if-none-match", clone(tag))])
+    let reply = s3.fixture_handle(mut a, d, public, read) ?=> |_| "revalidation failed"
+    assert(reply.status == 200 && reply.body == current && current != old)
+    let stale = request("PUT", path, clone(old), [("if-match", clone(tag))])
+    let Error(412) = s3.fixture_handle(mut a, d, public, stale) else {
+        fail("lost catalog update")
+    }
+    assert(cache.stats(a).writes.requests == 2)
+    result.unwrap(std.file.remove(d, "c-\(packs.builder_id(public))-\(scope)"))
+    let Error(404) = s3.fixture_handle(mut a, d, public, read) else {
+        fail("served deleted catalog")
+    }
+    let hash = std.sha256.hex(pack)
+    let pack_path = "/m/p/\(hash)"
+    let private = request(
+        "GET",
+        pack_path,
+        [],
+        [("hirsel-source-audience", std.sha256.hex(b"private"))],
+    )
+    let Error(404) = s3.fixture_handle(mut a, d, public, private) else {
+        fail("shared public pack")
+    }
+    let get = request("GET", pack_path, [], [])
+    result.unwrap(std.file.replace(d, "p-\(hash)", b"corrupt"))
+    let Error(502) = s3.fixture_handle(mut b, d, public, get) else {
+        fail("served damaged origin")
+    }
+    result.unwrap(std.file.replace(d, "p-\(hash)", pack))
+    let good = s3.fixture_handle(mut b, d, public, get) ?=> |_| "clean origin refused"
+    assert(good.body == pack)
+    let _ = take lock_a
+    let _ = take lock_b
+    Ok(())
+}
+
+fn reuse_get(path: String, token: Secret[Bytes]) -> std.http_client.Request {
+    std.http_client.Request(
+        method: "GET",
+        target: clone(path),
+        headers: [
+            std.http_client.Header(
+                name: "authorization",
+                value: Protected(b"Bearer ", secret.share(token)),
+            ),
+        ],
+        body: Fixed(0),
+    )
+}
+
+fn change_bearer(take call: Call) -> Result[(), String] waits {
+    let mut conn = std.http_client.https(
+        call.n,
+        call.peer.address,
+        call.peer.authority,
+        call.peer.name,
+        call.peer.trust,
+        PublicWeb1,
+        call.clock,
+        reuse_get(call.path, call.peer.token),
+        call.deadline,
+    )
+        ?=> |_| "cannot open connection"
+    std.http_client.finish_request(mut conn, 4096) ?=> |_| "first response"
+    assert(std.http_client.status(std.http_client.head(conn)) == 200)
+    let mut data: Bytes = list.with_capacity(4096)
+    while (std.http_client.read(mut conn, mut data) ?=> |_| "first body") != 0 {}
+    assert(!list.is_empty(data) && std.http_client.reusable(conn))
+    let denied = result.unwrap(secret.seal(b"wrong-bearer", "tls_send(edge.test)"))
+    std.http_client.start(mut conn, reuse_get(call.path, denied), call.deadline)
+        ?=> |_| "cannot reuse"
+    std.http_client.finish_request(mut conn, 4096) ?=> |_| "second response"
+    assert(
+        std.http_client.status(std.http_client.head(conn)) == 401
+            && !std.http_client.keeps_alive(conn),
+    )
+    Ok(())
+}
+
+fn check_reuse(site: Site, path: String) -> Result[(), String] waits {
+    let (take owned, address) = result.unwrap(host.listen(site.n, std.net.localhost(0), 4))
+    let mut listener = take owned
+    let token = result.unwrap(secret.seal(b"test-bearer", "tls_send(edge.test)"))
+    let peer = client.Endpoint(
+        source_audience: None,
+        address,
+        authority: "edge.test:\(address.port)",
+        name: "edge.test",
+        trust: Roots(clone(site.roots)),
+        token: take token,
+    )
+    let deadline = std.clock.deadline_after_ms(host.mono_ns(site.clock), 5000)
+    let work = Call(
+        n: site.n,
+        clock: site.clock,
+        peer: take peer,
+        deadline,
+        method: "GET",
+        path: clone(path),
+        fields: [],
+        body: [],
+    )
+    let job = task.spawn(site.tasks, bytes 33554432, take work, change_bearer)
+    let (
+        take socket,
+        _,
+    ) = host.accept(mut listener, At(site.clock, deadline)) ?=> |_| "reuse client missing"
+    let mut reads = 0u64
+    let served = wire.serve_connection(
+        take socket,
+        site.tls,
+        site.access,
+        4096,
+        site.clock,
+        true,
+        store.admit,
+        scoped fn(req: wire.Request) -> Result[wire.Reply, u16] waits {
+            reads += 1
+            store.handle(site.d, site.public, 4096, req)
+        },
+    )?
+    assert(served == 2 && reads == 1)
+    task.join(take job) ?=> |_| "reuse client failed"
 }

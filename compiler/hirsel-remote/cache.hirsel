@@ -1,0 +1,403 @@
+const SLOTS: u64 = 16384
+
+type Entry {
+    seal: String,
+    size: u64,
+    body: Bytes,
+    frequency: u8,
+}
+
+type Tier {
+    entries: Map[String, Entry],
+    small: Deque[String],
+    main: Deque[String],
+    ghosts: Deque[String],
+    used: u64,
+    small_bytes: u64,
+    budget: u64,
+}
+
+pub type Traffic {
+    requests: u64,
+    bytes: u64,
+}
+
+pub type Stats {
+    ram: Traffic,
+    ram_miss: Traffic,
+    disk: Traffic,
+    disk_miss: Traffic,
+    corrupt: Traffic,
+    s3: Traffic,
+    absent: Traffic,
+    head: u64,
+    writes: Traffic,
+}
+
+pub opaque type Cache {
+    dir: Dir,
+    origin: String,
+    ram: Tier,
+    disk: Tier,
+    writable: bool,
+    stats: Stats,
+}
+
+fn empty() -> Traffic {
+    Traffic(requests: 0, bytes: 0)
+}
+
+fn zero() -> Stats {
+    Stats(
+        ram: empty(),
+        ram_miss: empty(),
+        disk: empty(),
+        disk_miss: empty(),
+        corrupt: empty(),
+        s3: empty(),
+        absent: empty(),
+        head: 0,
+        writes: empty(),
+    )
+}
+
+pub fn stats(c: Cache) -> Stats {
+    clone(c.stats)
+}
+
+pub fn counters(c: Cache) -> String {
+    let v = view c.stats
+    let entries = map.len(c.ram.entries) + map.len(c.disk.entries)
+    let ghosts = deque.len(c.ram.ghosts) + deque.len(c.disk.ghosts)
+    "depot-cache requests/bytes ram=\(v.ram.requests)/\(v.ram.bytes) ram_miss=\(v.ram_miss.requests)/\(v.ram_miss.bytes) disk=\(v.disk.requests)/\(v.disk.bytes) disk_miss=\(v.disk_miss.requests)/\(v.disk_miss.bytes) corrupt=\(v.corrupt.requests)/\(v.corrupt.bytes) s3_get=\(v.s3.requests)/\(v.s3.bytes) s3_miss=\(v.absent.requests)/\(v.absent.bytes) s3_head=\(v.head) s3_put=\(v.writes.requests)/\(v.writes.bytes) ram_resident=\(c.ram.used) disk_resident=\(c.disk.used) entries=\(entries) ghosts=\(ghosts)\n"
+}
+
+fn count(mut traffic: Traffic, size: u64) {
+    traffic.requests = int.saturating_add(traffic.requests, 1)
+    traffic.bytes = int.saturating_add(traffic.bytes, size)
+}
+
+pkg fn head(mut c: Cache) {
+    c.stats.head = int.saturating_add(c.stats.head, 1)
+}
+
+pkg fn fetched(mut c: Cache, size: u64, missing: bool) {
+    count(mut c.stats.s3, size)
+    if missing {
+        count(mut c.stats.absent, 0)
+    }
+}
+
+pkg fn published(mut c: Cache, size: u64) {
+    count(mut c.stats.writes, size)
+}
+
+fn tier(budget: u64) -> Tier {
+    Tier(
+        entries: map.new(),
+        small: deque.new(),
+        main: deque.new(),
+        ghosts: deque.new(),
+        used: 0,
+        small_bytes: 0,
+        budget,
+    )
+}
+
+fn erase(mut queue: Deque[String], key: String) -> bool {
+    for i in 0u64 .. deque.len(queue) {
+        if option.unwrap(deque.get(queue, i)) == key {
+            let _ = deque.remove(mut queue, i)
+            return true
+        }
+    }
+    false
+}
+
+fn forget(mut t: Tier, key: String) {
+    if let Some(entry) = map.remove(mut t.entries, key) {
+        t.used -= entry.size
+        if erase(mut t.small, key) {
+            t.small_bytes -= entry.size
+        } else {
+            assert(erase(mut t.main, key))
+        }
+    }
+}
+
+fn metadata(t: Tier, key: String) -> Option[(u64, u8, String)] {
+    let entry = map.get(t.entries, key)?
+    Some((entry.size, entry.frequency, clone(entry.seal)))
+}
+
+// Store §13.2, with no reader pins because the service completes one request at a time.
+fn room(mut t: Tier, incoming: String, size: u64, dir: Option[Dir]) -> Result[bool, IoError] waits {
+    let ghost = erase(mut t.ghosts, incoming)
+    while t.used > t.budget - size || map.len(t.entries) >= SLOTS {
+        let small = t.small_bytes > t.budget / 10 || deque.is_empty(t.main)
+        let key = if small {
+            clone(option.unwrap(deque.front(t.small)))
+        } else {
+            clone(option.unwrap(deque.front(t.main)))
+        }
+        let (n, frequency, seal) = option.unwrap(metadata(t, key))
+        if small && frequency > 1 || !small && frequency != 0 {
+            if small {
+                t.small_bytes -= n
+                let _ = deque.pop_front(mut t.small)
+            } else {
+                let _ = deque.pop_front(mut t.main)
+            }
+            let _ = map.update(
+                mut t.entries,
+                key,
+                scoped fn(mut e: Entry) {
+                    e.frequency = if small {
+                        0u8
+                    } else {
+                        frequency - 1u8
+                    }
+                },
+            )
+            deque.push_back(mut t.main, take key)
+            continue
+        }
+        if let Some(d) = dir {
+            remove(d, "\(key).\(seal)")?
+        }
+        let _ = map.remove(mut t.entries, key)
+        t.used -= n
+        if small {
+            t.small_bytes -= n
+            let _ = deque.pop_front(mut t.small)
+            if deque.len(t.ghosts) >= order.min(4096u64, t.budget / 4096)
+                && !deque.is_empty(t.ghosts) {
+                let _ = deque.pop_front(mut t.ghosts)
+            }
+            if t.budget >= 4096 {
+                deque.push_back(mut t.ghosts, take key)
+            }
+        } else {
+            let _ = deque.pop_front(mut t.main)
+        }
+    }
+    Ok(ghost)
+}
+
+fn admit(mut t: Tier, ghost: bool, key: String, seal: String, size: u64, take body: Bytes) {
+    if ghost {
+        deque.push_back(mut t.main, clone(key))
+    } else {
+        deque.push_back(mut t.small, clone(key))
+        t.small_bytes += size
+    }
+    map.insert(
+        mut t.entries,
+        clone(key),
+        Entry(size, seal: clone(seal), body: take body, frequency: 0),
+    )
+    t.used += size
+}
+
+fn remove(d: Dir, name: String) -> Result[(), IoError] waits {
+    match std.file.remove(d, name) {
+        Error(NotFound) => Ok(()),
+        other => other,
+    }
+}
+
+fn name_parts(name: String) -> Option[(String, String)] {
+    let (key, seal) = string.split_once(name, ".")?
+    if !wire.hex(key, 64) || !wire.hex(seal, 64) {
+        return None
+    }
+    Some((clone(key), clone(seal)))
+}
+
+pub fn open(
+    data: Dir,
+    child: String,
+    origin: String,
+    ram: u64,
+    disk: u64,
+) -> Result[(Cache, std.file.Lock), String] waits {
+    if !std.path.is_name(child)
+        || !string.starts_with(child, "depot-cache-")
+        || ram == 0
+        || ram > 268435456
+        || disk == 0 {
+        return Error(
+            "expected depot-cache-* child, RAM bytes in 1..268435456 and positive disk bytes",
+        )
+    }
+    let dir = std.dir.create_dir_all(data, child) ?=> |_| "cannot open Depot cache child"
+    let held = host.open(dir, "cache.lock", Append) ?=> |_| "cannot open cache lock"
+    let lock = std.file.try_lock(take held) ?=> |_| "cache directory already in use"
+    let mut files: List[std.dir.Entry] = []
+    std.dir.list(dir, mut files, None) ?=> |_| "cannot inventory cache directory"
+    for file in files {
+        let File = file.kind else {
+            return Error("unexpected cache entry type")
+        }
+        if file.name != "cache.lock"
+            && file.name != "incoming"
+            && option.is_none(name_parts(file.name)) {
+            return Error("unexpected file in Depot cache")
+        }
+    }
+    let mut index = tier(disk)
+    let mut initial = zero()
+    for file in files {
+        if file.name == "cache.lock" {
+            continue
+        }
+        let Some((key, seal)) = name_parts(file.name) else {
+            remove(dir, file.name) ?=> |_| "cannot clean interrupted cache write"
+            continue
+        }
+        let stat = std.dir.stat(dir, file.name) ?=> |_| "cannot size cache entry"
+        if stat.size == 0 || stat.size > disk || map.contains(index.entries, key) {
+            if stat.size == 0 {
+                count(mut initial.corrupt, 0)
+            }
+            remove(dir, file.name) ?=> |_| "cannot discard cache entry"
+            continue
+        }
+        let ghost = room(mut index, key, stat.size, Some(dir)) ?=> |_| "cannot trim cache directory"
+        admit(mut index, ghost, key, seal, stat.size, [])
+    }
+    Ok((
+        Cache(
+            dir,
+            origin: clone(origin),
+            ram: tier(ram),
+            disk: take index,
+            writable: true,
+            stats: take initial,
+        ),
+        take lock,
+    ))
+}
+
+pkg fn key(c: Cache, name: String, version: String) -> String {
+    std.sha256.hex(string.as_bytes("\(c.origin)\n\(name)\n\(version)"))
+}
+
+fn checksum(key: String, digest: String) -> String {
+    std.sha256.hex(string.as_bytes("\(key)\(digest)"))
+}
+
+fn touch(mut t: Tier, key: String) {
+    let _ = map.update(
+        mut t.entries,
+        key,
+        scoped fn(mut e: Entry) {
+            if e.frequency < 3u8 {
+                e.frequency += 1u8
+            }
+        },
+    )
+}
+
+fn remember(mut ram: Tier, key: String, seal: String, data: Bytes) waits {
+    let size = list.len(data)
+    if size <= ram.budget && !map.contains(ram.entries, key) {
+        let ghost = result.unwrap(room(mut ram, key, size, None))
+        admit(mut ram, ghost, key, seal, size, clone(data))
+    }
+}
+
+fn save(d: Dir, path: String, data: Bytes) -> Result[(), IoError] waits {
+    let mut temp = host.open(d, "incoming", CreateNew)?
+    host.write(mut temp, data) ?=> |e| e.error
+    host.close(take temp)?
+    host.rename(d, "incoming", path)
+}
+
+pkg fn fill(mut c: Cache, key: String, digest: String, data: Bytes) waits {
+    let size = list.len(data)
+    if size == 0 {
+        return
+    }
+    let seal = checksum(key, digest)
+    remember(mut c.ram, key, seal, data)
+    if c.writable && size <= c.disk.budget && !map.contains(c.disk.entries, key) {
+        let Ok(ghost) = room(mut c.disk, key, size, Some(c.dir)) else {
+            return
+        }
+        if result.is_ok(save(c.dir, "\(key).\(seal)", data)) {
+            admit(mut c.disk, ghost, key, seal, size, [])
+        } else {
+            c.writable = result.is_ok(remove(c.dir, "incoming"))
+        }
+    }
+}
+
+fn valid(key: String, seal: String, data: Bytes, expected: Option[String]) -> bool {
+    let digest = std.sha256.hex(data)
+    (expected == None || expected == Some(clone(digest))) && checksum(key, digest) == seal
+}
+
+fn resident(
+    t: Tier,
+    key: String,
+    expected: Option[String],
+    limit: u64,
+) -> Option[(u64, Option[Bytes])] {
+    let entry = map.get(t.entries, key)?
+    if entry.size <= limit && valid(key, entry.seal, entry.body, expected) {
+        return Some((entry.size, Some(clone(entry.body))))
+    }
+    Some((entry.size, None))
+}
+
+pkg fn lookup(
+    mut c: Cache,
+    key: String,
+    expected: Option[String],
+    limit: u64,
+) -> Option[Bytes] waits {
+    if let Some((size, take maybe)) = resident(c.ram, key, expected, limit) {
+        if let Some(take data) = take maybe {
+            touch(mut c.ram, key)
+            count(mut c.stats.ram, size)
+            return Some(take data)
+        }
+        count(mut c.stats.corrupt, size)
+        forget(mut c.ram, key)
+        count(mut c.stats.ram_miss, 0)
+        count(mut c.stats.disk_miss, 0)
+        return None
+    }
+    count(mut c.stats.ram_miss, 0)
+    if let Some((size, _, seal)) = metadata(c.disk, key) {
+        let path = "\(key).\(seal)"
+        let mut data: Bytes = []
+        if size <= limit
+            && result.is_ok(std.file.read_bounded(c.dir, mut data, path, size))
+            && list.len(data) == size
+            && valid(key, seal, data, expected) {
+            touch(mut c.disk, key)
+            count(mut c.stats.disk, size)
+            c.stats.ram_miss.bytes = int.saturating_add(c.stats.ram_miss.bytes, size)
+            remember(mut c.ram, key, seal, data)
+            return Some(take data)
+        }
+        count(mut c.stats.corrupt, size)
+        if result.is_err(remove(c.dir, path)) {
+            c.writable = false
+        }
+        forget(mut c.disk, key)
+    }
+    count(mut c.stats.disk_miss, 0)
+    None
+}
+
+pkg fn refill_bytes(mut c: Cache, size: u64) {
+    c.stats.ram_miss.bytes = int.saturating_add(c.stats.ram_miss.bytes, size)
+    c.stats.disk_miss.bytes = int.saturating_add(c.stats.disk_miss.bytes, size)
+}
+
+pkg fn largest(c: Cache) -> u64 {
+    order.max(c.ram.budget, c.disk.budget)
+}
