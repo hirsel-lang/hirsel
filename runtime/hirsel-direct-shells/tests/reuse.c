@@ -4,6 +4,7 @@
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/resource.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -40,6 +41,48 @@ static Word join(Context *ctx, HirselCoreTask *task) {
     HirselCoreJoin j = hirsel_core_join(ctx, task, &result, 0);
     assert(!j.kind && !j.status && !j.causes);
     return result;
+}
+
+static void check_guard(void) {
+    FILE *maps = fopen("/proc/self/maps", "r");
+    assert(maps);
+    char line[512], mode[5];
+    Word start, end, guard_end = 0, here = (Word)&maps;
+    while (fgets(line, sizeof line, maps)) {
+        if (sscanf(line, "%lx-%lx %4s", &start, &end, mode) != 3) continue;
+        if (start <= here && here < end) {
+            assert(start == guard_end && !strcmp(mode, "rw-p") && end - start == 16UL << 20);
+            assert(!fclose(maps));
+            return;
+        }
+        if (!strcmp(mode, "---p") && end - start >= 4096) guard_end = end;
+    }
+    assert(0);
+}
+
+enum { Live = 512 };
+static unsigned arrived;
+
+static uint8_t parked(Context *ctx, void *result, void *input) {
+    volatile Word id = *(Word *)input;
+    if (!id) check_guard();
+    ++arrived;
+    assert(hirsel_core_direct_yield(ctx));
+    assert(arrived == Live);
+    *(Word *)result = id + 1;
+    return 0;
+}
+
+static void live_stacks(Context *ctx) {
+    HirselCoreTask *tasks[Live];
+    HirselCoreValueLayout word = {8, 8, 8, NULL};
+    for (Word i = 0; i < Live; ++i) {
+        HirselCoreSpawn s = hirsel_core_spawn(ctx, 10, 1024, &i, parked,
+                                             (HirselCoreTaskLayout){word, word}, 0);
+        assert(s.task && !s.status);
+        tasks[i] = s.task;
+    }
+    for (Word i = 0; i < Live; ++i) assert(join(ctx, tasks[i]) == i + 1);
 }
 
 static uint8_t request(Context *ctx, void *result, void *input) {
@@ -225,10 +268,15 @@ static uint8_t exercise(Context *ctx, const HirselCoreProcessConfig *cfg, Hirsel
     wakeups(ctx, c);
     budget_wait(ctx);
     port_limits(ctx);
+    live_stacks(ctx);
     return 0;
 }
 
 int main(void) {
+    struct rlimit data;
+    assert(!getrlimit(RLIMIT_DATA, &data));
+    if (data.rlim_cur > (2UL << 30)) data.rlim_cur = 2UL << 30;
+    assert(!setrlimit(RLIMIT_DATA, &data));
     HirselCoreEntryRequirement clock = {.kind = 2};
     HirselCoreOsConfig input = {.root_limit = 1UL << 20, .grant_mask = 1UL << 2,
                                 .parameters = &clock, .parameters_len = 1};
