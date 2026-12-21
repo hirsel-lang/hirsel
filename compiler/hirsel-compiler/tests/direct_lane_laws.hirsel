@@ -950,3 +950,108 @@ fn direct_hot_index_keeps_failure_off_the_success_path() {
     let bad = rn_run(swap(text, "0u64 .. 2", "0u64 .. 3"))
     assert(bad.result == None && bad.leaked == 0 && bad.out == "done")
 }
+
+@test
+fn direct_hot_spilled_branches_preserve_edge_arguments_and_live_results() {
+    let source =
+        "graph v1\nvalues 3\nb0(v0, v1):\n  v2 = lt v0, v1\n  branch v2, b1, b2\nb1:\n  return v0\nb2:\n  return v1\n"
+    let live = swap(source, "return v1", "return v2")
+    let arg = swap(
+        swap(source, "values 3", "values 4"),
+        "b1, b2\nb1:\n  return v0",
+        "b1(v2), b2\nb1(v3):\n  return v3",
+    )
+    for (text, keep) in [(source, false), (live, true), (arg, true)] {
+        let b = rv_finish(load(text))
+        let Ok((take p, _, take facts)) = direct.native_selection_with(b, false) else {
+            fail("selection refused")
+        }
+        assert(direct_check.native_plan(b, p) == Ok(()))
+        let Ok(take m) = x86_64.encode_native(b, facts, take p, 0) else {
+            fail("encoding refused")
+        }
+        let mut selects = 0u64
+        let mut inverted = false
+        for ins in decoded(code_of(m)) {
+            if ins.opcode == 0x0F4C {
+                selects += 1
+            }
+            if ins.opcode == 0x7D || ins.opcode == 0x0F8D {
+                inverted = true
+            }
+        }
+        assert((selects == 1) == keep && inverted != keep)
+        assert(direct_check.references([take m], 0) == Ok(()))
+    }
+}
+
+@test
+fn direct_map_bucket_keeps_the_high_hash_bits_and_checks_the_key() {
+    let source =
+        #|fn build() -> Map[u64,u64] {
+        #|    let mut m: Map[u64,u64] = map.new()
+        #|    map.insert(mut m, 0, 42)
+        #|    m
+        #|}
+        #|fn has(m: Map[u64,u64], k: u64) -> bool { map.contains(m,k) }
+        #|
+    let bodies = result.unwrap(lower_and_encode_all(source))
+    let mut vm = rn_vm()
+    let table = option.unwrap(rn_body(mut vm, bodies, 0, []))[0]
+    let row = rn_load(vm, table)
+    assert(rn_load(vm, table + 16) == 4 && rn_load(vm, table + 24) == 4)
+    // The zero-seed word vector ends in 5. The first row occupies bucket 5.
+    assert(rn_load(vm, row + 16) == 0xbd60acb658c79e45)
+    assert(rn_load(vm, row + 4 * 24 + 5 * 8) == 0xbd60acb658c79e41)
+    assert(rn_body(mut vm, bodies, 1, [table, 0]) == Some([1]))
+    let mut branches = 0u64
+    for blk in bodies[1].blocks {
+        if let ir.Branch(condition: v, ..) = blk.term {
+            let ir.Compare(result: r, ..) = bodies[1].insts[ir.end(blk.insts) - 1] else {
+                fail("materialized a probe predicate")
+            }
+            assert(r == v)
+            branches += 1
+        }
+    }
+    assert(branches == 4)
+}
+
+@test
+fn direct_map_bucket_reuse_survives_growth_clone_and_removal() {
+    let source =
+        #|fn main() -> i64 {
+        #|    let mut m: Map[u64,u64] = map.new()
+        #|    map.reserve(mut m, 5)
+        #|    for i in 0u64 .. 37 {
+        #|        map.update_or_insert(mut m, i, i, fn(mut v: u64) { v += 1 })
+        #|        map.update_or_insert(mut m, i, 99, fn(mut v: u64) { v += 1 })
+        #|    }
+        #|    let dup = clone(m)
+        #|    for i in 0u64 .. 19 {
+        #|        if map.remove(mut m, i) != Some(i + 2) { return 1 }
+        #|    }
+        #|    for i in 0u64 .. 37 {
+        #|        map.insert(mut m, i, i + 10)
+        #|    }
+        #|    for i in 0u64 .. 37 {
+        #|        if option.copied(map.get(dup, i)) != Some(i + 2) { return 2 }
+        #|        if option.copied(map.get(m, i)) != Some(i + 10) { return 3 }
+        #|    }
+        #|    if map.len(m) == 37 && map.len(dup) == 37 { 42 } else { 4 }
+        #|}
+        #|
+    let (c, take bodies) = match encode_map_program(source) {
+        Ok(take pair) => take pair,
+        Error(why) => fail(why),
+    }
+    for j in 0u64 .. list.len(bodies) {
+        let p = arm_plan_of(bodies[j])
+        assert(direct_check.arm_plan(bodies[j], p) == Ok(()))
+        let Ok(_) = direct_aarch64.encode(p, int.narrow(j), 0) else {
+            fail("map encoding refused")
+        }
+    }
+    let ran = rn_start(c, bodies)
+    assert(ran.result == Some([42]) && ran.leaked == 0)
+}
