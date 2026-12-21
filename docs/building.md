@@ -372,10 +372,12 @@ the store stopped. See [Store checks and repair](../core/programs/store/STORE-SP
 
 `hirsel store backup` seals an offline or live-host backup into `TARGET` using a backup custody
 initialized with `hirsel store custody-init` (under `--custody DIR` or the host's `--state DIR`),
-and prints the backup's `pointer <sequence>:<digest>`. `hirsel store restore` plans a fresh child
-from a sealed backup. Use `--from BACKUP --custody DIR --target latest --to DIR --plan`
-(with `--pointer SEQUENCE:DIGEST` when restoring an older backup or after losing the anchor)
-and approve the returned operation with `hirsel op decide`. See [Store backup and restore](../core/programs/store/STORE-SPEC.md#154-hirsel-store-backup-and-hirsel-store-restore).
+and prints the backup's `pointer <sequence>:<digest>`. `hirsel store restore` restores a fresh
+child from a sealed backup. `--from BACKUP --custody DIR --target latest --to DEST --plan` prints
+the plan and creates no `DEST` (add `--pointer SEQUENCE:DIGEST` when restoring an older backup or
+after losing the anchor). The same command without `--plan` publishes the fresh child into an
+absent or empty `DEST`. A restore from a Bucket Place profile or a `--context` is approved with
+`hirsel op decide` instead. See [Store backup and restore](../core/programs/store/STORE-SPEC.md#154-hirsel-store-backup-and-hirsel-store-restore).
 
 The WebRTC SFU's `signal.serve_pool` serves rooms over a shared pool of media units
 and sockets. `Pool` names the room order and report channels, the unit byte and
