@@ -33,6 +33,11 @@ fn context_child(base: u64, part: u64, system: bool) -> u64 noalloc {
 // descendant including the configured directory must be owned and 0700.
 @private_kernel
 fn context_dir(path_name: u64) -> u64 noalloc {
+    context_walk(path_name, false)
+}
+
+@private_kernel
+fn context_walk(path_name: u64, create_last: bool) -> u64 noalloc {
     let part = rt.stack_alloc(256, 8)
     rt.store64(part, 47)
     let mut fd = os_open(0 - 100, part, 1, 6)
@@ -66,7 +71,11 @@ fn context_dir(path_name: u64) -> u64 noalloc {
         done = at < 4096 && rt.load8(path_name + at) == 0
         fd = if (done || (at < 4096 && rt.load8(path_name + at) == 47))
             && valid_part(part, at - start) {
-            context_child(old, part, system && !done)
+            if done && create_last {
+                vault_dir(old, part, true, true)
+            } else {
+                context_child(old, part, system && !done)
+            }
         } else {
             0 - 13
         }
@@ -80,66 +89,52 @@ fn context_dir(path_name: u64) -> u64 noalloc {
 }
 
 @private_kernel
-fn context_file() -> u64 noalloc {
+fn context_config(create: bool) -> u64 noalloc {
     let xdg = startup_value(rt.global(config_home), 16)
     let home = xdg == 0 || rt.load8(xdg) == 0
-    let mut base = context_dir(
+    let mut base = context_walk(
         if home {
             startup_value(rt.global(str_HOME_), 5)
         } else {
             xdg
         },
+        create && !home,
     )
     if home && !failed(base) {
         let parent = base
-        base = context_child(parent, rt.global(dot_config), false)
+        base = vault_dir(parent, rt.global(dot_config), create, true)
         close_fd(parent)
     }
     if failed(base) {
         0 - 13
     } else {
-        let dir = context_child(base, rt.global(str_hirsel), false)
+        let dir = vault_dir(base, rt.global(str_hirsel), create, true)
         close_fd(base)
-        if failed(dir) {
-            0 - 13
-        } else {
-            let fd = os_open(dir, rt.global(contexts_file), 0, 14)
-            close_fd(dir)
-            fd
-        }
+        dir
     }
 }
 
 @private_kernel
 fn context_lookup(data: u64) -> u64 noalloc {
     context_reset()
-    let fd = context_file()
-    let s = rt.stack_alloc(56, 8)
-    let after = rt.stack_alloc(56, 8)
+    let dir = context_config(false)
     let mut answer = 0 - 13
-    if !failed(fd) {
-        if facts(fd, s) == 0 && owned(s) && mode(s) == 0x8180 && rt.load64(s + 16) == 1 {
-            let n = rt.load64(s + 48)
-            if n > 0 && n <= 1048576 {
-                let size = n + 8
-                let p = map_args(size)
-                if !failed(p) {
-                    if c.pread(rt.i32(fd), p, n + 1, 0i64) == rt.i64(n)
-                        && facts(fd, after) == 0
-                        && same(s, after, 56) {
-                        answer = context_select(p, n, data)
-                    }
-                    unmap_args(p, size)
-                }
+    if !failed(dir) {
+        let p = map_args(1048584)
+        if !failed(p) {
+            let n = vault_read(dir, rt.global(contexts_file), p, 1048576)
+            if !failed(n) {
+                answer = context_select(p, n, data)
             }
+            unmap_args(p, 1048584)
         }
-        close_fd(fd)
+        close_fd(dir)
     }
     answer
 }
 
 struct ContextDoc { at: u64, end: u64, table: u64, mask: u64 }
-struct ContextEntry { name: u64, state: u64, pin: u64 }
+struct ContextEntry { name: u64, state: u64, pin: u64, first: u64, last: u64 }
 
 @private_kernel
 fn context_byte(doc: u64, ch: u64) -> bool noalloc {
@@ -386,17 +381,24 @@ fn context_name(p: u64) -> bool noalloc {
 @private_kernel
 fn context_entries(doc: u64) -> bool noalloc {
     let mut ok = context_byte(doc, 123)
-    let mut more = true
+    let empty = ok && context_byte(doc, 125)
+    let mut more = !empty
     while ok && more {
+        let first = rt.load64(doc)
         let name = context_string(doc)
         ok = name != 0 && context_name(name) && context_byte(doc, 58) && context_entry(doc, name)
+        if ok {
+            let row = rt.borrow_mut(ContextEntry, context_row(doc, name))
+            row.first = first
+            row.last = rt.load64(doc)
+        }
         more = ok && context_byte(doc, 44)
     }
-    ok && context_byte(doc, 125)
+    ok && (empty || context_byte(doc, 125))
 }
 
 @private_kernel
-fn context_object(doc: u64, data: u64) -> u64 noalloc {
+fn context_parse(doc: u64) -> u64 noalloc {
     let mut ok = context_byte(doc, 123)
     let mut active = 0
     let mut seen = false
@@ -428,6 +430,16 @@ fn context_object(doc: u64, data: u64) -> u64 noalloc {
     }
     ok = ok && entries && context_byte(doc, 125) && !context_byte(doc, 0)
     let d = rt.borrow(ContextDoc, doc)
+    if ok && d.at == d.end && (active == 0 || rt.load64(context_row(doc, active)) != 0) {
+        active
+    } else {
+        0 - 13
+    }
+}
+
+@private_kernel
+fn context_object(doc: u64, data: u64) -> u64 noalloc {
+    let active = context_parse(doc)
     let n = rt.load64(data + 16)
     let selected = if n == 0 {
         active
@@ -435,14 +447,12 @@ fn context_object(doc: u64, data: u64) -> u64 noalloc {
         data + 24
     }
     let mut result_size = 0 - 13
-    if ok
-        && d.at == d.end
+    if !failed(active)
         && n < 4096
         && rt.load8(data + 24 + n) == 0
         && (n == 0 || context_len(selected) == n)
         && selected != 0
-        && context_name(selected)
-        && (active == 0 || rt.load64(context_row(doc, active)) != 0) {
+        && context_name(selected) {
         let row = rt.borrow(ContextEntry, context_row(doc, selected))
         let size = context_len(row.state)
         if size > 1 && size < 4096 {
@@ -561,3 +571,9 @@ fn context_select(p: u64, n: u64, data: u64) -> u64 noalloc {
         answer
     }
 }
+
+// HIRSEL_LOGIN_V01
+const login_request: Inline[u64, 2] = [0x4c5f4c4553524948, 0x3130565f4e49474f]
+
+// HIRSEL_LOCAL_V01
+const local_request: Inline[u64, 2] = [0x4c5f4c4553524948, 0x3130565f4c41434f]

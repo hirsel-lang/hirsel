@@ -360,9 +360,75 @@ streams and renders one command envelope.
 A bucket host must report node 1 enrolled and a ready journal. Polling
 uses the Fleet exchange window and cannot attest to systemd process
 liveness. Operator inventory and revocation require a verified local
-catalog. Each request carries its pin. The CLI currently has no private
-context reader, so these positive paths use an injected resolver in laws.
-A context name never doubles as a state path.
+catalog. Each request carries its pin. A context name never doubles as a
+state path.
+
+### Standalone Linux catalog
+
+Use the existing pinned mode 3 `run_host_helper` path for
+`libexec/hirsel/host-run`, with the private state directory as cwd and no
+joined-worker rights. The four argv words after the program name are
+
+```text
+STATE dev-launcher:COMPILER_SHA256 PLATFORM_MAIN IDLE_MS
+STATE launcher:COMPILER_SHA256 PLATFORM_MAIN IDLE_MS
+```
+
+Both paths are absolute. The digest is 64 lowercase hex characters.
+`IDLE_MS` is a positive decimal integer. Select only the fixed control and
+operator socket names under STATE. Use an existing owned 0700 directory.
+The development mode tracks the direct child by pidfd. Production requires
+a delegated cgroup v2 subtree. The launcher supplies
+`HIRSEL_SERVING_PINS=<platform_main SHA-256 hex>` from the kit. No stdin,
+secret pipe, new default CLI grants or activation descriptors are required.
+
+Under the state lock, host-run checks the pinned executable and starts
+`libexec/hirsel/platform_main MODE UID STATE IDLE_MS COMPILER_SHA256 TARGET`
+with empty environment in STATE. MODE is `dev-launcher` or `launcher`.
+The existing platform_main product grants are
+
+```text
+--grant Clock --grant Random --grant Tasks --grant Stderr
+--dir /proc/self/cwd/catalog
+--grant 'Net=UnixRoot ctl /proc/self/cwd;UnixConnect ctl launcher.sock;UnixConnect ctl placement.sock;UnixListen ctl operator.sock;UnixConnect ctl launcher-operator.sock;UnixListen ctl fleet-link.sock;UnixListen ctl fleet-journal.sock;Connect 127.0.0.0/8 1-65535;Connect ::1/128 1-65535'
+```
+
+The control session accepts only that child's
+PID and UID. The catalog uses the eight-Place metadata budget and platform
+defaults. It provides revision save, update, review, decisions, status and
+permission queries. This standalone mode has no application assembly or
+workload executor. An approved request can still fail admission. Inspect
+the recorded operation status before reporting an installation.
+
+The main unit calls `startup_image` (slot 26) with a mutable byte buffer.
+All lengths and pin words below are little-endian u64. The return value
+on success is the output length. Failure uses the existing I/O outcome.
+
+| First 16 bytes | Input after marker | Success |
+|---|---|---|
+| `HIRSEL_LOGIN_V01` | 4128-byte buffer, path length at 16, UTF-8 STATE at 24, absolute or relative to cwd | 32 bytes, marker and catalog hi/lo at 16/24. Saves active `local` after authenticating the socket and identifying the catalog. |
+| `HIRSEL_CONTEXT01` | 4128-byte buffer, name length at 16, name at 24, zero padded. Zero length selects active. | `HIRSEL_CATALOG01`, hi/lo at 16/24, absolute state at 32. Holds one checked state descriptor. |
+| `HIRSEL_LOCAL_V01` | 44 bytes to 64 MiB, hi/lo at 16/24, encoded Ask length at 32, one unwrapped `platform.operator.Ask` at 40, padded to reply capacity | One reassembled `platform.operator.Answer` at offset 0. Consumes the preceding lookup. |
+
+Login uses `$XDG_CONFIG_HOME/hirsel/contexts.json` or
+`$HOME/.config/hirsel/contexts.json`. The private tree must be owned and
+0700 beneath trusted system ancestors. Existing files must be owned,
+single-link and 0600. The writer locks the directory, preserves the other
+entries, syncs and verifies a temporary file, renames it and syncs the
+directory. Both login and exchange check the socket inode, 0600 mode,
+ownership and peer UID. Exchange verifies Identify on the same connection
+before it sends PinnedAsk. The inner Ask may use at most 16 MiB minus 24
+bytes. One exchange has a 30-second deadline. Never automatically repeat
+a mutation after a lost reply. This operation handles single requests,
+not connection-bound DataAsk uploads.
+
+Use `DeploymentSaveAsk` for both a new plan and a replacement with
+`previous` set. Query `DeploymentStatusAsk` by revision digest. For a held
+request use `PlanAsk`, `DecideAsk` with that plan's digest, then
+`StatusAsk`. Group status uses `WorkloadAsk`. Installed App permission
+listing uses `AppPermissionsAsk(tenant, instance, member)` and returns
+`AppPermissionsAnswer` without opening a session. The focused launcher
+driver check `--catalog` exercises the slot against a disposable peer.
 
 ### Joined Linux workers
 
