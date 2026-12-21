@@ -1,0 +1,143 @@
+pub fn initialize(
+    location: Dir,
+    bare: bool,
+    format: object.Format,
+    branch: String,
+) -> Result[Repository, String] waits {
+    let name = "refs/heads/\(branch)"
+    if !valid_ref(name) || string.starts_with(branch, "-") || branch == "HEAD" {
+        return Error("invalid initial branch name")
+    }
+    let dir = if bare {
+        location
+    } else {
+        host.mkdir(location, ".git") ?=> |_| "cannot create .git"
+        host.open_dir(location, ".git") ?=> |_| "cannot open .git"
+    }
+    for file in ["HEAD", "config", "objects", "refs"] {
+        let Error(NotFound) = host.stat(dir, file) else {
+            return Error("cannot initialize over existing Git data")
+        }
+    }
+    for path in ["objects/info", "objects/pack", "refs/heads", "refs/tags"] {
+        let _ = std.dir.create_dir_all(dir, path) ?=> |_| "cannot initialize Git directories"
+    }
+    let mut config = "[core]\n\trepositoryformatversion = "
+    string.push(
+        mut config,
+        if format == Sha256 {
+            "1"
+        } else {
+            "0"
+        },
+    )
+    string.push(mut config, "\n\tfilemode = true\n\tbare = \(bare)\n")
+    if format == Sha256 {
+        string.push(mut config, "[extensions]\n\tobjectformat = sha256\n")
+    }
+    for (path, data) in [("config", take config), ("HEAD", "ref: \(name)\n")] {
+        let mut file = host.open(dir, path, CreateNew) ?=> |_| "cannot create Git \(path)"
+        host.write(mut file, string.as_bytes(data)) ?=> |_| "cannot write Git \(path)"
+        host.sync(mut file) ?=> |_| "cannot sync Git \(path)"
+        host.close(take file) ?=> |_| "cannot close Git \(path)"
+    }
+    host.sync_dir(dir) ?=> |_| "cannot sync Git directory"
+    Ok(open(dir, dir)?)
+}
+
+pub fn resolve_object(mut repo: Repository, expression: String) -> Result[object.Id, String] waits {
+    if let Some((rev, tail)) = string.split_once(expression, ":") {
+        let commit = revision(mut repo, rev)?
+        if string.is_empty(tail) {
+            return Ok(clone(commit.tree))
+        }
+        let Some(path) = object.path(string.as_bytes(tail)) else {
+            return Error("invalid tree path")
+        }
+        let Some(entry) = lookup(mut repo, commit.tree, path)? else {
+            return Error("path '\(tail)' does not exist in '\(rev)'")
+        }
+        return Ok(clone(entry.id))
+    }
+    if let Some(rev) = string.strip_suffix(expression, "^{tree}") {
+        let pinned = revision(mut repo, rev)?
+        return Ok(clone(pinned.tree))
+    }
+    if let Some(rev) = string.strip_suffix(expression, "^{commit}") {
+        let pinned = revision(mut repo, rev)?
+        return Ok(clone(pinned.id))
+    }
+    if string.contains(expression, "^") || string.contains(expression, "~") {
+        let pinned = revision(mut repo, expression)?
+        return Ok(clone(pinned.id))
+    }
+    let hex = resolve(mut repo, expression)?
+    let Some(take id) = object.parse(repo.format, hex) else {
+        return Error("invalid object name")
+    }
+    Ok(take id)
+}
+
+pub fn objects(mut repo: Repository, ordered: bool) -> Result[List[object.Id], String] waits {
+    let mut seen: Map[object.Id, bool] = map.new()
+    let mut ids: List[object.Id] = []
+    for (dir, prefix) in repo.databases {
+        let mut fans: List[std.dir.Entry] = []
+        let path = if string.is_empty(prefix) {
+            None
+        } else {
+            Some("objects")
+        }
+        std.dir.list(dir, mut fans, path) ?=> |_| "cannot list Git object database"
+        for fan in fans {
+            let Directory = fan.kind else {
+                continue
+            }
+            if !oid(1, fan.name) {
+                continue
+            }
+            let mut files: List[std.dir.Entry] = []
+            std.dir.list(dir, mut files, Some("\(prefix)\(fan.name)"))
+                ?=> |_| "cannot list loose Git objects"
+            for file in files {
+                let File = file.kind else {
+                    continue
+                }
+                let name = "\(fan.name)\(file.name)"
+                let Some(take id) = object.parse(repo.format, name) else {
+                    continue
+                }
+                if object.hex(id) == name && !map.contains(seen, id) {
+                    map.insert(mut seen, clone(id), true)
+                    list.push(mut ids, take id)
+                }
+            }
+        }
+    }
+    ensure_indexes(mut repo)?
+    if let Some(indexes) = view repo.indexes {
+        for idx in indexes {
+            for i in 0u64 .. idx.count {
+                let at = index_offset(idx, repo.width, i)
+                let id = option
+                    .unwrap(object.from_bytes(
+                    repo.format,
+                    list.slice(idx.raw, at, at + repo.width),
+                ))
+                if !map.contains(seen, id) {
+                    map.insert(mut seen, clone(id), true)
+                    list.push(mut ids, take id)
+                }
+            }
+        }
+    }
+    if ordered {
+        list.sort_stable(
+            mut ids,
+            fn(a: object.Id, b: object.Id) -> Order {
+                list.compare_bytes(object.raw_id(a), object.raw_id(b))
+            },
+        )
+    }
+    Ok(take ids)
+}

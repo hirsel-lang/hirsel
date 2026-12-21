@@ -1,0 +1,345 @@
+fn init(d: Dir, words: List[String]) -> Result[Bytes, String] waits {
+    let mut branch = "master"
+    let mut bare = false
+    let mut quiet = false
+    let mut format: git.object.Format = Sha1
+    let mut path = "."
+    let mut at = 1u64
+    while at < list.len(words) {
+        let w = view words[at]
+        at += 1
+        if w == "--bare" {
+            bare = true
+        } else if w == "--quiet" || w == "-q" {
+            quiet = true
+        } else if w == "-b" && at < list.len(words) {
+            branch = clone(words[at])
+            at += 1
+        } else if let Some(name) = string.strip_prefix(w, "--initial-branch=") {
+            branch = clone(name)
+        } else if w == "--object-format=sha256" {
+            format = Sha256
+        } else if w == "--object-format=sha1" {
+            format = Sha1
+        } else if at == list.len(words)
+            && !string.starts_with(w, "-")
+            && (w == "." || std.path.is_valid(w)) {
+            path = clone(w)
+        } else {
+            return Error("unsupported init argument '\(w)'")
+        }
+    }
+    if !git.repository.valid_ref("refs/heads/\(branch)")
+        || branch == "HEAD"
+        || string.starts_with(branch, "-") {
+        return Error("invalid initial branch name")
+    }
+    let dir = if path == "." {
+        d
+    } else {
+        std.dir.create_dir_all(d, path) ?=> |_| "cannot create directory '\(path)'"
+    }
+    let _ = git.repository.initialize(dir, bare, format, branch)?
+    if quiet {
+        return Ok([])
+    }
+    let suffix = if bare {
+        ""
+    } else {
+        "/.git"
+    }
+    Ok(string.into_bytes("Initialized empty Git repository in \(path)\(suffix)/\n"))
+}
+
+fn open(d: Dir) -> Result[git.repository.Repository, String] waits {
+    if let Ok(local) = host.open_dir(d, ".git") {
+        return git.repository.open(local, local)
+    }
+    if let Ok(_) = host.open_dir(d, "objects") {
+        if let Ok(_) = host.stat(d, "HEAD") {
+            return git.repository.open(d, d)
+        }
+    }
+    let (
+        take repo,
+        _,
+    ) = git.repository.find(
+        d,
+        ".",
+        scoped fn(path: String) -> Result[Dir, String] waits {
+            let short = if let Some(p) = string.strip_prefix(path, "./") {
+                clone(p)
+            } else {
+                clone(path)
+            }
+            Ok(host.open_dir(d, short) ?=> |_| "cannot open Git directory \(path)")
+        },
+        scoped fn() -> Result[String, String] waits {
+            Error("not a git repository")
+        },
+    )?
+    Ok(take repo)
+}
+
+fn missing(d: Dir, path: String) -> bool waits {
+    match host.stat(d, path) {
+        Error(NotFound) => true,
+        _ => false,
+    }
+}
+
+fn hash_object(d: Dir, words: List[String], input: Bytes) -> Result[Bytes, String] waits {
+    let mut write = false
+    let mut data: Bytes = []
+    let mut found = false
+    let mut kind: git.object.Kind = Blob
+    let mut at = 1u64
+    while at < list.len(words) {
+        let w = view words[at]
+        at += 1
+        if w == "-w" {
+            write = true
+        } else if w == "-t" && at < list.len(words) {
+            kind = match words[at] {
+                "blob" => Blob,
+                "tree" => Tree,
+                "commit" => Commit,
+                "tag" => Tag,
+                _ => return Error("invalid object type"),
+            }
+            at += 1
+        } else if w == "--stdin" && !found {
+            data = clone(input)
+            found = true
+        } else if !found && !string.starts_with(w, "-") && std.path.is_valid(w) {
+            std.file.read_bounded(d, mut data, w, 134217728) ?=> |_| "cannot read \(w)"
+            found = true
+        } else if w != "--no-filters" {
+            return Error("unsupported hash-object argument '\(w)'")
+        }
+    }
+    if !found {
+        return Error("expected a file or --stdin")
+    }
+    let algorithm = if !write && missing(d, ".git") && missing(d, "HEAD") {
+        git.object.Sha1
+    } else {
+        let repo = open(d)?
+        if write {
+            if kind != Blob {
+                return Error("only blob writes supported")
+            }
+            let id = git.repository.write(repo, kind, data)?
+            return Ok(string.into_bytes("\(git.object.hex(id))\n"))
+        }
+        git.repository.format(repo)
+    }
+    Ok(string.into_bytes("\(git.object.hex(git.object.identify(algorithm, kind, data)))\n"))
+}
+
+fn batch(mut repo: git.repository.Repository, words: List[String]) -> Result[Bytes, String] waits {
+    let mut names = false
+    let mut ordered = true
+    let mut check = false
+    let mut end = b'\n'
+    for i in 1u64 .. list.len(words) {
+        match words[i] {
+            "--batch-all-objects" => (),
+            "--unordered" => {
+                ordered = false
+            },
+            "--batch-check" => {
+                check = true
+            },
+            "--batch-check=%(objectname)" => {
+                check = true
+                names = true
+            },
+            "-Z" => {
+                end = 0
+            },
+            _ => return Error("unsupported batch option '\(words[i])'"),
+        }
+    }
+    if !check {
+        return Error("--batch-all-objects requires --batch-check")
+    }
+    let ids = git.repository.objects(mut repo, ordered)?
+    let mut out: Bytes = []
+    for id in ids {
+        list.append(mut out, string.as_bytes(git.object.hex(id)))
+        if !names {
+            let obj = git.repository.read(mut repo, id)?
+            list.append(
+                mut out,
+                string.as_bytes(" \(git.object.name(obj.kind)) \(list.len(obj.body))"),
+            )
+        }
+        list.push(mut out, end)
+    }
+    Ok(take out)
+}
+
+fn quote_path(mut out: Bytes, raw: Bytes) {
+    let mut quote = false
+    for b in raw {
+        if b < 32 || b >= 127 || b == 34 || b == 92 {
+            quote = true
+            break
+        }
+    }
+    if !quote {
+        list.append(mut out, raw)
+        return
+    }
+    list.push(mut out, 34u8)
+    for b in raw {
+        if b >= 7 && b <= 13 {
+            list.push(mut out, 92u8)
+            list.push(mut out, b"abtnvfr"[int.widen(b - 7)])
+        } else if b < 32 || b >= 127 {
+            list.push(mut out, 92u8)
+            list.push(mut out, b'0' + b / 64)
+            list.push(mut out, b'0' + b / 8 % 8)
+            list.push(mut out, b'0' + b % 8)
+        } else {
+            if b == 34 || b == 92 {
+                list.push(mut out, 92u8)
+            }
+            list.push(mut out, b)
+        }
+    }
+    list.push(mut out, 34u8)
+}
+
+fn ls_tree(
+    mut repo: git.repository.Repository,
+    id: git.object.Id,
+    nul: bool,
+) -> Result[Bytes, String] waits {
+    let obj = git.repository.read(mut repo, id)?
+    if obj.kind != Tree {
+        return Error("expected a tree")
+    }
+    let rows = git.tree.decode(git.repository.format(repo), obj.body) ?=> |_| "invalid Git tree"
+    let mut out: Bytes = []
+    for row in rows {
+        let mode = match row.mode {
+            Directory => "040000 tree",
+            File => "100644 blob",
+            GroupWritable => "100664 blob",
+            Executable => "100755 blob",
+            Link => "120000 blob",
+            Submodule => "160000 commit",
+        }
+        list.append(mut out, string.as_bytes("\(mode) \(git.object.hex(row.id))\t"))
+        if nul {
+            list.append(mut out, row.name)
+        } else {
+            quote_path(mut out, row.name)
+        }
+        list.push(
+            mut out,
+            if nul {
+                0u8
+            } else {
+                b'\n'
+            },
+        )
+    }
+    Ok(take out)
+}
+
+fn run(d: Dir, words: List[String], input: Bytes) -> Result[Bytes, String] waits {
+    let n = list.len(words)
+    if n == 0 {
+        return Error("expected a Git command")
+    }
+    if words[0] == "-C" && n >= 3 {
+        let root = if words[1] == "." {
+            d
+        } else {
+            host.open_dir(d, words[1]) ?=> |_| "cannot change to '\(words[1])'"
+        }
+        return run(root, list.slice(words, 2, n), input)
+    }
+    if words[0] == "init" {
+        return init(d, words)
+    }
+    if words[0] == "hash-object" {
+        return hash_object(d, words, input)
+    }
+    let mut repo = open(d)?
+    if words[0] == "cat-file" && list.contains(words, "--batch-all-objects") {
+        return batch(mut repo, words)
+    }
+    if words[0] == "rev-parse" && n == 2 && words[1] == "--show-object-format" {
+        return Ok(
+            if git.repository.format(repo) == Sha1 {
+                b"sha1\n"
+            } else {
+                b"sha256\n"
+            },
+        )
+    }
+    if words[0] == "ls-tree" && (n == 2 || n == 3 && words[1] == "-z") {
+        let id = git.repository.resolve_object(mut repo, words[n - 1])?
+        let obj = git.repository.read(mut repo, id)?
+        if obj.kind == Tree {
+            return ls_tree(mut repo, id, n == 3)
+        }
+        let rev = git.repository.revision(mut repo, words[n - 1])?
+        return ls_tree(mut repo, rev.tree, n == 3)
+    }
+    if words[0] == "rev-parse" && (n == 2 || n == 3 && words[1] == "--verify") {
+        let id = git.repository.resolve_object(mut repo, words[n - 1])?
+        return Ok(string.into_bytes("\(git.object.hex(id))\n"))
+    }
+    if words[0] != "cat-file" || n != 3 {
+        return Error("unsupported Git arguments")
+    }
+    let id = git.repository.resolve_object(mut repo, words[2])?
+    let obj = git.repository.read(mut repo, id)?
+    let name = git.object.name(obj.kind)
+    if words[1] == "-t" {
+        return Ok(string.into_bytes("\(name)\n"))
+    }
+    if words[1] == "-s" {
+        return Ok(string.into_bytes("\(list.len(obj.body))\n"))
+    }
+    if words[1] == "-e" {
+        return Ok([])
+    }
+    if words[1] == "-p" && obj.kind == Tree {
+        return ls_tree(mut repo, id, false)
+    }
+    if words[1] != "-p" && words[1] != name {
+        return Error("expected \(words[1]), found \(name)")
+    }
+    let git.repository.Object(body: take raw, ..) = take obj
+    Ok(take raw)
+}
+
+pub fn main(argv: Args, input: Stdin, out: Stdout, err: Stderr, d: Dir) -> Result[(), Exit] waits {
+    let mut words: List[String] = []
+    for i in 0u64 .. args.len(argv) {
+        list.push(mut words, clone(option.unwrap(args.get(argv, i))))
+    }
+    let mut data: Bytes = []
+    if list.contains(words, "hash-object") && list.contains(words, "--stdin") {
+        std.io.read_all(input, mut data) ?=> |_| Exit(status: 1)
+    }
+    match run(d, words, data) {
+        Ok(take raw) => {
+            stdout.write_bytes(out, raw) ?=> |_| Exit(status: 1)
+            Ok(())
+        },
+        Error(why) => {
+            if list.len(words) == 3 && words[0] == "cat-file" && words[1] == "-e" {
+                return Error(Exit(status: 1))
+            }
+            let _ = stderr.write_line(err, "fatal: \(why)")
+            Error(Exit(status: 128))
+        },
+    }
+}
