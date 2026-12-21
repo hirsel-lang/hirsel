@@ -62,6 +62,12 @@ type Indices {
     descriptors: Bytes,
     extra: List[check.Signature],
     field_callbacks: List[u32],
+    // A resource holder row, the adjacent node pointee row, and each
+    // finalizer's generated member number by record.
+    resources: Map[u32, ResourceLayout],
+    resource_nodes: Map[u32, u32],
+    finalizers: Map[u32, u32],
+    hook_names: Map[u32, String],
 }
 
 // Direct expands map growth and probing at each call site. Share the
@@ -113,10 +119,11 @@ fn held_list(c: check.Checked, t: u32) -> bool {
         return false
     }
     let item = held_payload(c, t)
-    item != types.NO_TYPE && match c.tys[int.widen(item)] {
-        types.ListOf(_) => true,
-        _ => false,
-    }
+    item != types.NO_TYPE
+        && match c.tys[int.widen(item)] {
+            types.ListOf(_) => true,
+            _ => false,
+        }
 }
 
 // A plain or scoped callable can sit in an option, a list or a field, or
@@ -168,9 +175,18 @@ fn nested_signatures(
             nested_signatures(m, c, mut ids, mut seen, k, depth + 1)?
             nested_signatures(m, c, mut ids, mut seen, v, depth + 1)
         },
-        types.RecordOf(_) | types.SumOf(_) | types.TupleOf(..) | types.OptionOf(_) | types.ResultOf(..) => {
+        types.RecordOf(_)
+            | types.SumOf(_)
+            | types.TupleOf(..)
+            | types.OptionOf(_)
+            | types.ResultOf(..) => {
             let tags = types.tags(m, c.tys, t)
-            for arm in 0u32 .. if tags == 0 { 1u32 } else { tags } {
+            for arm in 0u32
+                .. if tags == 0 {
+                    1u32
+                } else {
+                    tags
+                } {
                 for f in layout_fields(m, c, t, arm) {
                     nested_signatures(m, c, mut ids, mut seen, f, depth + 1)?
                 }
@@ -196,7 +212,9 @@ fn check_holder_reads(
     if normal && kind == check.HANDLE_CALL && check.payload_clone(m, ir.narrow(site)) {
         return Ok(())
     }
-    if normal && kind == check.LIST_LEN && held_list(c, c.types[int.widen(check.arg(m, args, 0).value.index)]) {
+    if normal
+        && kind == check.LIST_LEN
+        && held_list(c, c.types[int.widen(check.arg(m, args, 0).value.index)]) {
         return Ok(())
     }
     for k in check.low(args) .. check.high(args) {
@@ -303,6 +321,10 @@ fn indices(
         descriptors: ir.empty_list(),
         extra: ir.empty_list(),
         field_callbacks: ir.empty_list(),
+        resources: map.new(),
+        resource_nodes: map.new(),
+        finalizers: map.new(),
+        hook_names: map.new(),
     )
     index_graph(m, c, graph, paths, seeds, mut ids)?
     Ok(take ids)
@@ -352,6 +374,11 @@ fn index_graph(
         }
         bind_row(mut ids.lifted, id, n + ir.narrow::[u64, u32](list.len(graph.adapters) + k))
         scope_signature(c, mut ids, ty)?
+    }
+    let generated = list.len(graph.adapters) + list.len(graph.lifted)
+    for k in 0u64 .. list.len(graph.finalizers) {
+        let (record, _, _) = graph.finalizers[k]
+        bind_row(mut ids.finalizers, record, n + ir.narrow::[u64, u32](generated + k))
     }
     for function in graph.members {
         let sig = view c.signatures[int.widen(function)]
@@ -453,160 +480,17 @@ fn index_graph(
         include_type(m, c, mut ids, c.signatures[i].result)?
         let end: u64 = int.widen(m.functions[i].body.index)
         for j in graph.starts[k] .. end + 1 {
-            include_type(m, c, mut ids, c.types[j])?
-            match source.syntax.expr(m, source.syntax.ExprId(index: ir.narrow(j))) {
-                Elements(
-                    ..,
-                ) if ids.normal && octets(c, c.types[j]) && ids.storage == check.NONE => {
-                    storage_layout(mut ids)
-                },
-                Repeat(..) => {
-                    ids.work = 0
-                },
-                Call(callee: f, args: args, ..) => {
-                    // Latest consumes the Arc itself and arc.share lends it, with no
-                    // implicit payload read.
-                    let op = latest_op(m, f)
-                    let consumed = c.kind[j] == check.HANDLE_TAKE
-                        && (op == Some(10u8) || op == Some(12u8))
-                    if !(
-                        ids.normal
-                            && (consumed || c.kind[j] == check.HANDLE_CALL && op == Some(1u8))
-                    ) {
-                        check_holder_reads(m, c, j, args, ids.normal)?
-                    }
-                },
-                Field(
-                    base: b,
-                    ..,
-                ) if (c.kind[j] == check.FIELD || c.kind[j] == check.VIEW_FIELD)
-                    && held_place(c, b)
-                    && !(
-                        ids.normal && held_payload(c, c.types[int.widen(b.index)]) != types.NO_TYPE
-                    ) => return Error(Expression(ir.narrow(j))),
-                Index(base: b, ..) if held_place(c, b) => return Error(Expression(ir.narrow(j))),
-                If(condition: x, ..) if held_place(c, x) => return Error(Expression(x.index)),
-                While(condition: x, ..) if held_place(c, x) => return Error(Expression(x.index)),
-                Unary(operand: x, ..) if held_place(c, x) => return Error(Expression(x.index)),
-                Match(subject: v, arms: arms, ..) if held_place(c, v) => {
-                    let t = c.types[int.widen(v.index)]
-                    // A normal match reads a Box, Arc or Shared payload in place.
-                    let payload = if ids.normal {
-                        held_payload(c, t)
-                    } else {
-                        types.NO_TYPE
-                    }
-                    for a in check.low(arms) .. check.high(arms) {
-                        let p = c.pat_ty[int.widen(m.arms[a].pattern.index)]
-                        if p != t && p != payload {
-                            return Error(Expression(v.index))
-                        }
-                    }
-                },
-                Block(stmts: stmts, ..) => {
-                    for s in check.low(stmts) .. check.high(stmts) {
-                        if let source.syntax.Let(ty: Some(_), value: v, ..) = m.stmts[s] {
-                            let key = c.binds[s]
-                            if key != check.NONE
-                                && held_place(c, v)
-                                && c.types[int.widen(v.index)] != c.local_ty[int.widen(key)] {
-                                return Error(Expression(v.index))
-                            }
-                        }
-                    }
-                },
-                _ => {},
-            }
-            byte_uses(m, c, mut ids.byte_uses, j, ids.normal)
-            // A normal clone copies each String of the value into fresh storage.
-            if (ids.hook || ids.normal && !types.plain(m, c.tys, c.field_ty, c.types[j]))
-                && c.kind[j] == check.CLONE
-                && (ids.normal || c.types[j] == types.STRING) {
-                if ids.storage == check.NONE {
-                    storage_layout(mut ids)
-                }
-                ids.work = 0
-            }
-            if c.kind[j] == check.MAKE_ASCII_CASE
-                || ids.normal && c.kind[j] == check.WRITE_BYTES && c.target[j] > 2 {
-                if ids.storage == check.NONE {
-                    storage_layout(mut ids)
-                }
-                ids.work = 0
-            }
-            if c.kind[j] == check.MAP_INSERT || c.kind[j] == check.MAP_CALL {
-                if ids.storage == check.NONE {
-                    storage_layout(mut ids)
-                }
-            }
-            if c.kind[j] == check.WORK_STEPS {
-                ir.map_insert(mut ids.work_codes, ids.functions[i], true)
-                ids.work = 0
-            }
-            if c.kind[j] == check.COPY_TAIL
-                || c.kind[j] == check.PUBLISH_TAIL
-                || c.kind[j] == check.LIST_CAPACITY {
-                if ids.storage == check.NONE {
-                    storage_layout(mut ids)
-                }
-                if c.kind[j] == check.COPY_TAIL {
-                    ids.work = 0
-                }
-            }
-            if c.kind[j] == check.LIST_FILL || c.kind[j] == check.LIST_APPEND {
-                ids.work = 0
-            }
-            if ids.storage == check.NONE
-                && (grows(c.kind[j]) || c.kind[j] == check.LIST_NEW && has_count(m, ir.narrow(j))) {
-                storage_layout(mut ids)
-            }
-            // A normal lane load points at its first byte through a u8 pointee.
-            if ids.normal && c.kind[j] == check.LANES_CALL {
-                scalar_pointer(m, c, mut ids, types.U8)?
-            }
-            if c.kind[j] == check.FROM_UTF8 {
-                let raw = raw_static(mut ids, utf8_automaton())
-                ir.map_insert(mut ids.literals, (ir.narrow(j), 0u64), raw)
-            }
-            if octets(c, c.types[j]) {
-                let x = source.syntax.ExprId(index: ir.narrow(j))
-                if let source.syntax.Literal(token: token) = source.syntax.expr(m, x) {
-                    let mut data: Bytes = ir.empty_list()
-                    if !source.lex.decode(
-                        m.source,
-                        source.syntax.token(m, token),
-                        mut data,
-                        4294967295,
-                    ) {
-                        return Error(Expression(x.index))
-                    }
-                    let number = raw_static(mut ids, data)
-                    bind_row(mut ids.strings, x.index, number)
-                } else if c.kind[j] == check.CODE_TYPE_TEXT {
-                    // The checker laid the type text out in the literal pool.
-                    let at = c.bits[j] & 0xFFFFFFFF
-                    let size: u64 = int.widen(ir.word_le::[u32](c.statics, at))
-                    let number = raw_static(
-                        mut ids,
-                        ir.slice_list(c.statics, at + 8, at + 8 + size),
-                    )
-                    bind_row(mut ids.strings, x.index, number)
-                }
-            }
-            if c.types[j] == types.STRING {
-                let x = source.syntax.ExprId(index: ir.narrow(j))
-                if let Some(plan) = map.get(c.formats, x.index) {
-                    ids.work = 0
-                    for part in 0u64 .. list.len(plan.pieces) {
-                        if let check.FormatLiteral(data) = view plan.pieces[part] {
-                            let raw = raw_static(mut ids, data)
-                            ir.map_insert(mut ids.literals, (x.index, part), raw)
-                        }
-                    }
-                } else if let source.syntax.Literal(..) = source.syntax.expr(m, x) {
-                    static_text(c, mut ids, x)
-                }
-            }
+            index_expression(m, c, mut ids, j, ids.functions[i])?
+        }
+    }
+    for k in 0u64 .. list.len(graph.finalizers) {
+        let (record, _, start) = graph.finalizers[k]
+        let Some(cleanup) = m.records[int.widen(record)].finalizer else {
+            return Error(Layout(types.UNIT))
+        }
+        let number = n + ir.narrow::[u64, u32](generated + k)
+        for j in start .. int.widen::[u32, u64](cleanup.body.index) + 1 {
+            index_expression(m, c, mut ids, j, number)?
         }
     }
     if ids.normal {
@@ -670,6 +554,158 @@ fn index_graph(
         ir.put_word_le(mut ids.descriptors, index)
         ir.push(mut ids.descriptors, 0u8)
         ir.map_insert(mut ids.descriptor_ids, (target, ty), ir.narrow::[u64, u32](k))
+    }
+    Ok(())
+}
+
+// Prepare the layouts, statics and runtime rows one checked expression
+// of a body needs. `number` is the function that body lowers into.
+fn index_expression(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut ids: Indices,
+    j: u64,
+    number: u32,
+) -> Result[(), Issue] {
+    include_type(m, c, mut ids, c.types[j])?
+    match source.syntax.expr(m, source.syntax.ExprId(index: ir.narrow(j))) {
+        Elements(..) if ids.normal && octets(c, c.types[j]) && ids.storage == check.NONE => {
+            storage_layout(mut ids)
+        },
+        Repeat(..) => {
+            ids.work = 0
+        },
+        Call(callee: f, args: args, ..) => {
+            // Latest consumes the Arc itself and arc.share lends it, with no
+            // implicit payload read.
+            let op = latest_op(m, f)
+            let consumed = c.kind[j] == check.HANDLE_TAKE && (op == Some(10u8) || op == Some(12u8))
+            if !(ids.normal && (consumed || c.kind[j] == check.HANDLE_CALL && op == Some(1u8))) {
+                check_holder_reads(m, c, j, args, ids.normal)?
+            }
+        },
+        Field(
+            base: b,
+            ..,
+        ) if (c.kind[j] == check.FIELD || c.kind[j] == check.VIEW_FIELD)
+            && held_place(c, b)
+            && !(
+                ids.normal && held_payload(c, c.types[int.widen(b.index)]) != types.NO_TYPE
+            ) => return Error(Expression(ir.narrow(j))),
+        Index(base: b, ..) if held_place(c, b) => return Error(Expression(ir.narrow(j))),
+        If(condition: x, ..) if held_place(c, x) => return Error(Expression(x.index)),
+        While(condition: x, ..) if held_place(c, x) => return Error(Expression(x.index)),
+        Unary(operand: x, ..) if held_place(c, x) => return Error(Expression(x.index)),
+        Match(subject: v, arms: arms, ..) if held_place(c, v) => {
+            let t = c.types[int.widen(v.index)]
+            // A normal match reads a Box, Arc or Shared payload in place.
+            let payload = if ids.normal {
+                held_payload(c, t)
+            } else {
+                types.NO_TYPE
+            }
+            for a in check.low(arms) .. check.high(arms) {
+                let p = c.pat_ty[int.widen(m.arms[a].pattern.index)]
+                if p != t && p != payload {
+                    return Error(Expression(v.index))
+                }
+            }
+        },
+        Block(stmts: stmts, ..) => {
+            for s in check.low(stmts) .. check.high(stmts) {
+                if let source.syntax.Let(ty: Some(_), value: v, ..) = m.stmts[s] {
+                    let key = c.binds[s]
+                    if key != check.NONE
+                        && held_place(c, v)
+                        && c.types[int.widen(v.index)] != c.local_ty[int.widen(key)] {
+                        return Error(Expression(v.index))
+                    }
+                }
+            }
+        },
+        _ => {},
+    }
+    byte_uses(m, c, mut ids.byte_uses, j, ids.normal)
+    // A normal clone copies each String of the value into fresh storage.
+    if (ids.hook || ids.normal && !types.plain(m, c.tys, c.field_ty, c.types[j]))
+        && c.kind[j] == check.CLONE
+        && (ids.normal || c.types[j] == types.STRING) {
+        if ids.storage == check.NONE {
+            storage_layout(mut ids)
+        }
+        ids.work = 0
+    }
+    if c.kind[j] == check.MAKE_ASCII_CASE
+        || ids.normal && c.kind[j] == check.WRITE_BYTES && c.target[j] > 2 {
+        if ids.storage == check.NONE {
+            storage_layout(mut ids)
+        }
+        ids.work = 0
+    }
+    if c.kind[j] == check.MAP_INSERT || c.kind[j] == check.MAP_CALL {
+        if ids.storage == check.NONE {
+            storage_layout(mut ids)
+        }
+    }
+    if c.kind[j] == check.WORK_STEPS {
+        ir.map_insert(mut ids.work_codes, number, true)
+        ids.work = 0
+    }
+    if c.kind[j] == check.COPY_TAIL
+        || c.kind[j] == check.PUBLISH_TAIL
+        || c.kind[j] == check.LIST_CAPACITY {
+        if ids.storage == check.NONE {
+            storage_layout(mut ids)
+        }
+        if c.kind[j] == check.COPY_TAIL {
+            ids.work = 0
+        }
+    }
+    if c.kind[j] == check.LIST_FILL || c.kind[j] == check.LIST_APPEND {
+        ids.work = 0
+    }
+    if ids.storage == check.NONE
+        && (grows(c.kind[j]) || c.kind[j] == check.LIST_NEW && has_count(m, ir.narrow(j))) {
+        storage_layout(mut ids)
+    }
+    // A normal lane load points at its first byte through a u8 pointee.
+    if ids.normal && c.kind[j] == check.LANES_CALL {
+        scalar_pointer(m, c, mut ids, types.U8)?
+    }
+    if c.kind[j] == check.FROM_UTF8 {
+        let raw = raw_static(mut ids, utf8_automaton())
+        ir.map_insert(mut ids.literals, (ir.narrow(j), 0u64), raw)
+    }
+    if octets(c, c.types[j]) {
+        let x = source.syntax.ExprId(index: ir.narrow(j))
+        if let source.syntax.Literal(token: token) = source.syntax.expr(m, x) {
+            let mut data: Bytes = ir.empty_list()
+            if !source.lex.decode(m.source, source.syntax.token(m, token), mut data, 4294967295) {
+                return Error(Expression(x.index))
+            }
+            let number = raw_static(mut ids, data)
+            bind_row(mut ids.strings, x.index, number)
+        } else if c.kind[j] == check.CODE_TYPE_TEXT {
+            // The checker laid the type text out in the literal pool.
+            let at = c.bits[j] & 0xFFFFFFFF
+            let size: u64 = int.widen(ir.word_le::[u32](c.statics, at))
+            let number = raw_static(mut ids, ir.slice_list(c.statics, at + 8, at + 8 + size))
+            bind_row(mut ids.strings, x.index, number)
+        }
+    }
+    if c.types[j] == types.STRING {
+        let x = source.syntax.ExprId(index: ir.narrow(j))
+        if let Some(plan) = map.get(c.formats, x.index) {
+            ids.work = 0
+            for part in 0u64 .. list.len(plan.pieces) {
+                if let check.FormatLiteral(data) = view plan.pieces[part] {
+                    let raw = raw_static(mut ids, data)
+                    ir.map_insert(mut ids.literals, (x.index, part), raw)
+                }
+            }
+        } else if let source.syntax.Literal(..) = source.syntax.expr(m, x) {
+            static_text(c, mut ids, x)
+        }
     }
     Ok(())
 }

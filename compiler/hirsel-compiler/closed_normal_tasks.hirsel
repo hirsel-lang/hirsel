@@ -173,13 +173,13 @@ fn task_signature(c: check.Checked, ids: Indices, mut p: Plan, key: Atom) -> Res
         ir.put_byte(mut row, 1u8)
         index_v14(mut row, number_row(mut p.pointees, RECEIVER_TOKEN))
         ir.put_bytes(mut row, [0u8, 0, 9])
-    } else if op == 6 || op == 8 {
+    } else if op == 6 || op == 7 || op == 8 {
         ir.put_bytes(mut row, [2u8, 3])
         index_v14(
             mut row,
             number_row(
                 mut p.pointees,
-                if op == 6 {
+                if op != 8 {
                     SENDER_TOKEN
                 } else {
                     RECEIVER_TOKEN
@@ -191,7 +191,7 @@ fn task_signature(c: check.Checked, ids: Indices, mut p: Plan, key: Atom) -> Res
         ir.put_bytes(
             mut row,
             [
-                if op == 6 {
+                if op != 8 {
                     2u8
                 } else {
                     0u8
@@ -199,7 +199,12 @@ fn task_signature(c: check.Checked, ids: Indices, mut p: Plan, key: Atom) -> Res
                 1,
                 0,
                 0,
-                0,
+                // TrySend answers a status byte, the others a flag.
+                if op == 7 {
+                    6u8
+                } else {
+                    0u8
+                },
             ],
         )
     } else if op == 2 {
@@ -286,6 +291,9 @@ fn task_op(m: source.syntax.Module, f: source.syntax.ExprId) -> Option[u8] {
         }
         if check.spelled(m, n, "send") {
             return Some(6u8)
+        }
+        if check.spelled(m, n, "try_send") {
+            return Some(7u8)
         }
         if check.spelled(m, n, "receive") {
             return Some(8u8)
@@ -1224,7 +1232,7 @@ fn channel_call(
     }
     let h = c.types[int.widen(first.index)]
     let (item, token) = match c.tys[int.widen(h)] {
-        types.SenderOf(item) if code == 6 => (item, SENDER_TOKEN),
+        types.SenderOf(item) if code == 6 || code == 7 => (item, SENDER_TOKEN),
         types.ReceiverOf(item) if code == 8 => (item, RECEIVER_TOKEN),
         _ => return Error(Layout(h)),
     }
@@ -1240,7 +1248,7 @@ fn channel_call(
         8u64
     }
     let buffer = declared_slot(mut w, row, size)
-    if code == 6 {
+    if code == 6 || code == 7 {
         let x = m.args[check.low(args) + 1].value
         let v = operand(m, c, ids, mut w, x)?
         if option.is_some(declared(c, ids, item)) {
@@ -1251,6 +1259,16 @@ fn channel_call(
         }
     }
     step(mut w)
+    if code == 7 {
+        let status = register(mut w, types.U8)?
+        task_header(mut w, code, check.NONE, row, check.NONE, [(0u8, handle), (1u8, buffer)])
+        id(mut w, 1)
+        id(mut w, status)
+        // TrySend answers through its status and never takes a failure edge.
+        byte(mut w, 0)
+        try_send_result(c, ids, mut w, dst, err, buffer, item, status)?
+        return Ok(address_of(mut w, dst, layout.row))
+    }
     let success = register(mut w, types.BOOL)?
     task_header(mut w, code, check.NONE, row, check.NONE, [(0u8, handle), (1u8, buffer)])
     id(mut w, 1)
@@ -1263,7 +1281,7 @@ fn channel_call(
     start(mut w, ok, 0)
     set_case(mut w, dst, 0)
     if code == 8 {
-        channel_item(c, ids, mut w, dst, buffer, item)?
+        channel_item(c, ids, mut w, dst, 0, buffer, item)?
     }
     end(mut w, 64)
     edge(mut w, done)
@@ -1272,7 +1290,7 @@ fn channel_call(
     let closed = field_place(c, ids, mut w, dst, 1, 0, err)?
     set_case(mut w, closed, 0)
     if code == 6 {
-        channel_item(c, ids, mut w, closed, buffer, item)?
+        channel_item(c, ids, mut w, closed, 0, buffer, item)?
     }
     end(mut w, 64)
     edge(mut w, done)
@@ -1280,18 +1298,60 @@ fn channel_call(
     Ok(address_of(mut w, dst, layout.row))
 }
 
+// The runtime answers 0 sent, 1 Full or 2 Closed; a refused item returns
+// in the matching SendError case.
+fn try_send_result(
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    dst: u32,
+    err: u32,
+    buffer: u32,
+    item: u32,
+    status: u32,
+) -> Result[(), Issue] {
+    let zero = literal(mut w, types.U8, 0)?
+    let sent = binary(mut w, source.syntax.EQ, types.U8, status, zero)?
+    let ok = block(mut w)
+    let refused = block(mut w)
+    let full = block(mut w)
+    let closed = block(mut w)
+    let done = block(mut w)
+    split(mut w, sent, ok, refused)
+    start(mut w, ok, 0)
+    set_case(mut w, dst, 0)
+    end(mut w, 64)
+    edge(mut w, done)
+    start(mut w, refused, 0)
+    set_case(mut w, dst, 1)
+    let one = literal(mut w, types.U8, 1)?
+    let is_full = binary(mut w, source.syntax.EQ, types.U8, status, one)?
+    split(mut w, is_full, full, closed)
+    for (arm, at) in [(0u32, full), (1u32, closed)] {
+        start(mut w, at, 0)
+        let back = field_place(c, ids, mut w, dst, 1, 0, err)?
+        set_case(mut w, back, arm)
+        channel_item(c, ids, mut w, back, arm, buffer, item)?
+        end(mut w, 64)
+        edge(mut w, done)
+    }
+    start(mut w, done, 0)
+    Ok(())
+}
+
 fn channel_item(
     c: check.Checked,
     ids: Indices,
     mut w: Writer,
     dst: u32,
+    arm: u32,
     buffer: u32,
     item: u32,
 ) -> Result[(), Issue] {
     if item == types.UNIT {
         return Ok(())
     }
-    let field = field_place(c, ids, mut w, dst, 0, 0, item)?
+    let field = field_place(c, ids, mut w, dst, arm, 0, item)?
     if option.is_some(declared(c, ids, item)) {
         transfer(mut w, field, buffer)
     } else {

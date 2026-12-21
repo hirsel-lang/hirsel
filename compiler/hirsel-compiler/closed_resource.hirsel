@@ -1,0 +1,789 @@
+// A resource record lives in one funded node. Its holder is the pointer
+// word stored wherever the value sits; the adjacent row is the node pointee.
+// Construction admits the node and hands the fields back on refusal.
+type ResourceLayout: plain {
+    record: u32,
+    ty: u32,
+    row: u32,
+    node: u32,
+    size: u64,
+    align: u64,
+    logical: u64,
+    grant: u64,
+}
+
+// The cause cell every resource block carries beside its fields (MEM-24).
+const RESOURCE_CELL: u64 = 32
+
+fn resource_charge(res: ResourceLayout) -> u64 {
+    res.logical + RESOURCE_CELL + res.grant
+}
+
+// Only the normalized body form carries resource rows. A finalizer must be
+// lowered as a member, so a generic or unreached finalizer is refused here.
+fn resource_record(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    r: u32,
+    t: u32,
+) -> Result[(), Issue] {
+    let rec = view m.records[int.widen(r)]
+    if !ids.normal || rec.is_scoped {
+        return Error(Layout(t))
+    }
+    // A finalizer is one function per declared record, so a copied generic
+    // record has no body of its own to name as its hook.
+    if rec.finalizer != None && option.is_some(map.get(c.record_args, r)) {
+        return Error(Layout(t))
+    }
+    if rec.finalizer != None
+        && (
+            c.finalizer_self[int.widen(r)] == check.NONE
+                || option.is_none(row_for(ids.finalizers, r))
+        ) {
+        return Error(Layout(t))
+    }
+    Ok(())
+}
+
+fn resource_holder(c: check.Checked, mut ids: Indices, r: u32, t: u32, body: Fixed) -> Fixed {
+    let grant = match ir.map_get(c.resource_grants, r) {
+        Some(g) => ir.dup(g),
+        None => 0u64,
+    }
+    let res = ResourceLayout(
+        record: r,
+        ty: t,
+        row: body.row,
+        node: ids.rows,
+        size: body.size,
+        align: body.align,
+        logical: body.logical,
+        grant: grant,
+    )
+    ir.map_insert(mut ids.resources, body.row, res)
+    bind_row(mut ids.resource_nodes, ids.rows, body.row)
+    ids.rows += 1
+    Fixed(row: body.row, logical: 8, size: 8, align: 8, spare: empty_niche())
+}
+
+fn resource_layout(c: check.Checked, ids: Indices, t: u32) -> Option[ResourceLayout] {
+    let layout = declared(c, ids, t)?
+    Some(ir.dup(ir.map_get(ids.resources, layout.row)?))
+}
+
+fn holder_address(ids: Indices, w: Writer, at: u32) -> bool {
+    let Some(row) = row_for(w.core.address_rows, at) else {
+        return false
+    }
+    option.is_some(ir.map_get(ids.resources, row))
+}
+
+// The node payload itself, never emitted: field projections from it start
+// at the node pointer instead of dereferencing a holder.
+fn node_base(mut w: Writer, node: u32, row: u32) -> u32 {
+    let dst = w.paths
+    w.paths += 1
+    ir.put_byte(mut w.addresses, 1u8)
+    ir.put_word_le(mut w.addresses, node)
+    ir.put_word_le(mut w.addresses, 0u32)
+    ir.put_byte(mut w.addresses, 1u8)
+    ir.put_word_le(mut w.addresses, row)
+    bind_row(mut w.node_bases, dst, node)
+    bind_row(mut w.core.address_rows, dst, row)
+    dst
+}
+
+// The holder word, typed as the owning node pointer it stores.
+fn resource_word(mut w: Writer, holder: u32, node_row: u32) -> u32 {
+    let at = path(mut w, 2, holder, None)
+    ir.put_bytes2(mut w.addresses, 0u8, 1)
+    ir.put_word_le(mut w.addresses, node_row)
+    at
+}
+
+fn resource_field_value(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    arg: source.syntax.ExprId,
+    ty: u32,
+) -> Result[u32, Issue] {
+    if ty == types.UNIT {
+        let _ = expression(m, c, ids, mut w, arg)?
+        return Ok(check.NONE)
+    }
+    if let Some(layout) = declared(c, ids, ty) {
+        let dst = declared_slot(mut w, layout.row, layout.size)
+        let v = expression_to(m, c, ids, mut w, arg, dst)?
+        if v != check.NONE && !points_at(w, v, dst) {
+            let from = declared_place(mut w, 1, v, layout.row)
+            transfer(mut w, dst, from)
+        }
+        return Ok(dst)
+    }
+    expression(m, c, ids, mut w, arg)
+}
+
+fn move_field(c: check.Checked, ids: Indices, mut w: Writer, at: u32, value: u32, ty: u32) {
+    if value == check.NONE {
+        return
+    }
+    if option.is_some(declared(c, ids, ty)) {
+        transfer(mut w, at, value)
+    } else {
+        write(mut w, at, value)
+    }
+}
+
+// `R(fields)` is `Result[R, E]`: Ok holds the new node, and a refused node
+// returns Capacity with the evaluated fields in declaration order.
+fn construct_resource(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    x: source.syntax.ExprId,
+    output: u32,
+) -> Result[u32, Issue] {
+    let i: u64 = int.widen(x.index)
+    let t = c.types[i]
+    let types.ResultOf(ok: rt, err: et) = c.tys[int.widen(t)] else {
+        return Error(Layout(t))
+    }
+    let Some(result) = declared(c, ids, t) else {
+        return Error(Layout(t))
+    }
+    let Some(res) = resource_layout(c, ids, rt) else {
+        return Error(Layout(rt))
+    }
+    let args = match source.syntax.expr(m, x) {
+        Call(args: a, ..) => a,
+        _ => return Error(Expression(x.index)),
+    }
+    let fields = layout_fields(m, c, rt, 0)
+    let n = list.len(fields)
+    if n != int.widen(args.len) {
+        return Error(Expression(x.index))
+    }
+    let mut values: List[u32] = ir.empty_list()
+    ir.fill(mut values, n, check.NONE)
+    for k in check.low(args) .. check.high(args) {
+        let index: u64 = if c.arg_field[k] == check.NONE {
+            k - check.low(args)
+        } else {
+            int.widen(c.arg_field[k])
+        }
+        values[index] = resource_field_value(m, c, ids, mut w, m.args[k].value, fields[index])?
+    }
+    let dst = if output == check.NONE {
+        declared_slot(mut w, result.row, result.size)
+    } else {
+        output
+    }
+    let size = literal(mut w, types.U64, res.size)?
+    let charge = literal(mut w, types.U64, resource_charge(res))?
+    let node = pointer(mut w, res.node)
+    let available = register(mut w, types.U64)?
+    op(mut w, 19)
+    id(mut w, node)
+    id(mut w, available)
+    byte(mut w, 0)
+    byte(mut w, 3)
+    operand_bits(mut w, res.grant)
+    id(mut w, res.row)
+    byte(mut w, 0)
+    id(mut w, charge)
+    byte(mut w, 0)
+    byte(mut w, 0)
+    id(mut w, size)
+    operand_bits(mut w, res.align)
+    let null = pointer(mut w, res.node)
+    op(mut w, 0)
+    id(mut w, null)
+    operand_bits(mut w, 0)
+    let made = binary(mut w, source.syntax.NE, types.U64, node, null)?
+    let ok = block(mut w)
+    let refused = block(mut w)
+    let done = block(mut w)
+    split(mut w, made, ok, refused)
+    start(mut w, ok, 0)
+    set_case(mut w, dst, 0)
+    let payload = node_base(mut w, node, res.row)
+    for k in 0u64 .. n {
+        if values[k] == check.NONE {
+            continue
+        }
+        let at = field_place(c, ids, mut w, payload, 0, ir.narrow(k), fields[k])?
+        move_field(c, ids, mut w, at, values[k], fields[k])
+    }
+    let holder = field_place(c, ids, mut w, dst, 0, 0, rt)?
+    let word = resource_word(mut w, holder, res.node)
+    write(mut w, word, node)
+    end(mut w, 64)
+    edge(mut w, done)
+    start(mut w, refused, 0)
+    set_case(mut w, dst, 1)
+    let error = field_place(c, ids, mut w, dst, 1, 0, et)?
+    let parts = layout_fields(m, c, et, 0)
+    let capacity = if n == 0 {
+        error
+    } else {
+        field_place(c, ids, mut w, error, 0, 0, types.CAPACITY)?
+    }
+    let requested = field_place(c, ids, mut w, capacity, 0, 0, types.U64)?
+    write(mut w, requested, charge)
+    let left = field_place(c, ids, mut w, capacity, 0, 1, types.U64)?
+    write(mut w, left, available)
+    if n == 1 {
+        let at = field_place(c, ids, mut w, error, 0, 1, fields[0])?
+        move_field(c, ids, mut w, at, values[0], fields[0])
+    } else if n > 1 {
+        if list.len(parts) != 2 {
+            return Error(Layout(et))
+        }
+        let tuple = field_place(c, ids, mut w, error, 0, 1, parts[1])?
+        for k in 0u64 .. n {
+            if values[k] == check.NONE {
+                continue
+            }
+            let at = field_place(c, ids, mut w, tuple, 0, ir.narrow(k), fields[k])?
+            move_field(c, ids, mut w, at, values[k], fields[k])
+        }
+    }
+    jump_to(mut w, done)
+    Ok(address_of(mut w, dst, result.row))
+}
+
+fn field_drops(m: source.syntax.Module, c: check.Checked, ids: Indices, ty: u32) -> bool {
+    ty != types.UNIT
+        && option.is_some(declared(c, ids, ty))
+        && !types.plain(m, c.tys, c.field_ty, ty)
+}
+
+// `let R(a, ..) = take r` takes the node from its holder, moves the bound
+// fields out, drops the rest in declaration order and frees the node
+// without running the finalizer.
+fn destructure_resource(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    p: source.syntax.PatId,
+    ptr: u32,
+    res: ResourceLayout,
+    site: u32,
+) -> Result[(), Issue] {
+    let row = res.row
+    let fields = layout_fields(m, c, res.ty, 0)
+    let parts = match source.syntax.pattern_of(m, p) {
+        Ctor(fields: fs, ..) => fs,
+        _ => return Error(Expression(site)),
+    }
+    let holder = declared_place(mut w, 1, ptr, row)
+    let word = resource_word(mut w, holder, res.node)
+    let node = pointer(mut w, res.node)
+    op(mut w, 12)
+    id(mut w, node)
+    id(mut w, word)
+    byte(mut w, 1)
+    let payload = node_base(mut w, node, row)
+    let mut bound: List[bool] = ir.empty_list()
+    ir.fill(mut bound, list.len(fields), false)
+    for k in check.low(parts) .. check.high(parts) {
+        let part = m.pat_fields[k].pattern
+        let at: u64 = int.widen(part.index)
+        if c.pat_kind[at] == patterns.P_WILD {
+            continue
+        }
+        if c.pat_kind[at] != patterns.P_BIND {
+            return Error(Expression(site))
+        }
+        let index = c.pat_field[k]
+        let ty = fields[int.widen(index)]
+        bound[int.widen(index)] = true
+        let from = field_place(c, ids, mut w, payload, 0, index, ty)?
+        let v = if ty == types.UNIT {
+            check.NONE
+        } else if let Some(layout) = declared(c, ids, ty) {
+            let dst = declared_slot(mut w, layout.row, layout.size)
+            transfer(mut w, dst, from)
+            address_of(mut w, dst, layout.row)
+        } else {
+            read(mut w, from, ty)?
+        }
+        bind_parts(m, c, ids, mut w, part, v, site)?
+    }
+    for k in 0u64 .. list.len(fields) {
+        if bound[k] || !field_drops(m, c, ids, fields[k]) {
+            continue
+        }
+        let Some(layout) = declared(c, ids, fields[k]) else {
+            return Error(Layout(fields[k]))
+        }
+        let at = field_place(c, ids, mut w, payload, 0, ir.narrow(k), fields[k])?
+        op(mut w, 33)
+        id(mut w, at)
+        id(mut w, layout.row)
+        failure_edge(mut w)
+    }
+    let charge = literal(mut w, types.U64, resource_charge(res))?
+    op(mut w, 20)
+    id(mut w, node)
+    id(mut w, charge)
+    Ok(())
+}
+
+// Dropping a holder releases the node through its finalizer.
+fn drop_resource(mut w: Writer, value: u32, row: u32) {
+    let at = declared_place(mut w, 1, value, row)
+    op(mut w, 33)
+    id(mut w, at)
+    id(mut w, row)
+    failure_edge(mut w)
+}
+
+// A finalizer borrows the node mutably. The receiver is the node payload,
+// so its fields project from the pointer without a holder.
+fn finalizer_writer(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    record: u32,
+    number: u32,
+) -> Result[Writer, Issue] {
+    let Some(cleanup) = m.records[int.widen(record)].finalizer else {
+        return Error(Unbound(number))
+    }
+    let receiver = c.finalizer_self[int.widen(record)]
+    if receiver == check.NONE {
+        return Error(Unbound(number))
+    }
+    let t = c.local_ty[int.widen(receiver)]
+    let Some(res) = resource_layout(c, ids, t) else {
+        return Error(Layout(t))
+    }
+    let mut w = writer(receiver)
+    w.normal = true
+    w.function = number
+    let reg = pointer(mut w, res.node)
+    let first = block(mut w)
+    let parameters = w.registers
+    start(mut w, first, parameters)
+    let home = node_base(mut w, reg, res.row)
+    ir.push(mut w.locals, home)
+    w.borrowed = w.registers
+    w.result = types.UNIT
+    w.text_row = ids.text
+    w.source_steps = unit_steps(m, m.records[int.widen(record)].unit)
+    if w.source_steps {
+        op(mut w, 49)
+        byte(mut w, 0)
+    }
+    let v = expression_to(m, c, ids, mut w, cleanup.body, check.NONE)?
+    if !w.terminated {
+        return_value(c, ids, mut w, v, cleanup.body.index)?
+    }
+    finish_cleanup(mut w)
+    Ok(take w)
+}
+
+// A bound resource is dropped at the end of its scope unless taken on.
+// `let _ = take r` ends it at once.
+fn bind_resource(
+    mut w: Writer,
+    ids: Indices,
+    c: check.Checked,
+    key: u32,
+    t: u32,
+    v: u32,
+    mutable: bool,
+    discard: bool,
+) -> Result[(), Issue] {
+    let Some(layout) = declared(c, ids, t) else {
+        return Error(Layout(t))
+    }
+    if discard {
+        drop_resource(mut w, v, layout.row)
+        bind(mut w, key, v)
+        return Ok(())
+    }
+    let (value, home) = match row_for(w.origins, v) {
+        Some(origin) => (v, ir.dup(origin)),
+        None => {
+            let dst = declared_slot(mut w, layout.row, layout.size)
+            let from = declared_place(mut w, 1, v, layout.row)
+            transfer(mut w, dst, from)
+            (address_of(mut w, dst, layout.row), dst)
+        },
+    }
+    track_place_owner(mut w, key, value, home, layout.row)?
+    bind(
+        mut w,
+        key,
+        if mutable {
+            home
+        } else {
+            value
+        },
+    )
+    Ok(())
+}
+
+// Generated finalizer members follow the lifted closures.
+fn finalizer_slot(ids: Indices, graph: pack_export.GuestGraph, n: u32) -> Option[u64] {
+    if n < ids.direct {
+        return None
+    }
+    let k: u64 = int.widen(n - ids.direct)
+    let base = list.len(graph.adapters) + list.len(graph.lifted)
+    if k < base {
+        return None
+    }
+    Some(k - base)
+}
+
+fn finalizer_resource(
+    c: check.Checked,
+    ids: Indices,
+    record: u32,
+) -> Result[ResourceLayout, String] {
+    let receiver = c.finalizer_self[int.widen(record)]
+    if receiver == check.NONE {
+        return Error("missing finalizer receiver")
+    }
+    let t = c.local_ty[int.widen(receiver)]
+    let Some(res) = resource_layout(c, ids, t) else {
+        return Error(normal_problem(Layout(t)))
+    }
+    Ok(res)
+}
+
+// A finalizer borrows the node mutably and returns nothing.
+fn finalizer_signature(
+    c: check.Checked,
+    ids: Indices,
+    mut p: Plan,
+    record: u32,
+    expand: bool,
+) -> Result[Bytes, String] {
+    let res = finalizer_resource(c, ids, record)?
+    let mut out: Bytes = [1u8, 3]
+    normal_pointer_ref(c, ids, mut p, mut out, res.node, expand)?
+    ir.put_bytes(mut out, [0u8, 0, 0, 0, 0])
+    Ok(take out)
+}
+
+fn finalizer_intern(
+    c: check.Checked,
+    ids: Indices,
+    mut p: Plan,
+    record: u32,
+    n: u32,
+) -> Result[u32, String] {
+    if let Some(id) = ir.map_get(p.signatures, Signature(n)) {
+        return Ok(ir.dup(id))
+    }
+    let expanded = finalizer_signature(c, ids, mut p, record, true)?
+    if let Some(id) = ir.map_get(p.seen, expanded) {
+        ir.map_insert(mut p.signatures, Signature(n), id)
+        return Ok(ir.dup(id))
+    }
+    let id: u32 = ir.narrow(list.len(p.table))
+    ir.map_insert(mut p.signatures, Signature(n), id)
+    ir.map_insert(mut p.seen, take expanded, id)
+    ir.push(mut p.table, ir.empty_list())
+    let data = finalizer_signature(c, ids, mut p, record, false)?
+    p.table[int.widen(id)] = take data
+    Ok(id)
+}
+
+// The hook flag and its target, then the grant, close a resource row.
+type ResourceTail {
+    grant: u64,
+    hook: Bytes,
+}
+
+// An unnumbered finalizer is spelled as 0 until `number_finalizers`
+// numbers it and `relayout_hooked` writes the row again.
+fn layout_tail(ids: Indices, mut p: Plan, row: u32) -> Option[ResourceTail] {
+    let res = ir.dup(ir.map_get(ids.resources, row)?)
+    let mut hook: Bytes = [0u8]
+    if let Some(n) = row_for(ids.finalizers, res.record) {
+        hook = [1u8]
+        let k = if let Some(k) = ir.map_get(p.functions.ids, n) {
+            ir.dup(k)
+        } else {
+            0u32
+        }
+        index_v14(mut hook, k)
+        if !list.contains(p.hooked, row) {
+            ir.push(mut p.hooked, row)
+        }
+    }
+    Some(ResourceTail(grant: res.grant, hook: take hook))
+}
+
+// Admission numbers finalizers only after every called function, one
+// round at a time in the closure-hash order of the rows that name them.
+fn number_finalizers(c: check.Checked, ids: Indices, mut p: Plan) -> Result[bool, String] {
+    let mut round: List[(Bytes, u32)] = ir.empty_list()
+    for row in p.hooked {
+        let Some(res) = ir.map_get(ids.resources, row) else {
+            continue
+        }
+        let Some(n) = row_for(ids.finalizers, res.record) else {
+            continue
+        }
+        if option.is_none(ir.map_get(p.functions.ids, n)) {
+            let hash = data_digest(c, ids, row)?
+            ir.push(mut round, (clone(inline.as_list(hash)), n))
+        }
+    }
+    if list.is_empty(round) {
+        return Ok(false)
+    }
+    list.sort_stable(
+        mut round,
+        scoped fn(a: (Bytes, u32), b: (Bytes, u32)) -> Order {
+            list.compare_bytes(a.0, b.0)
+        },
+    )
+    for (_, n) in round {
+        let _ = number_row(mut p.functions, n)
+    }
+    Ok(true)
+}
+
+// Admission visits a finalizer's instance, then its signature, with the
+// first shape that names it, once the shape's own references are visited.
+// The member itself is numbered later, by `number_finalizers`.
+fn hook_members(c: check.Checked, ids: Indices, mut p: Plan, row: u32) -> Result[(), String] {
+    let Some(res) = ir.map_get(ids.resources, row) else {
+        return Ok(())
+    }
+    let Some(n) = row_for(ids.finalizers, res.record) else {
+        return Ok(())
+    }
+    let _ = number_row(mut p.instances, n)
+    let _ = finalizer_intern(c, ids, mut p, res.record, n)?
+    Ok(())
+}
+
+fn relayout_hooked(ids: Indices, mut p: Plan) -> Result[(), String] {
+    let rows = clone(p.hooked)
+    for row in rows {
+        let Some(shape) = map.get(ids.data, row) else {
+            return Error(normal_problem(Layout(row)))
+        }
+        let tail = layout_tail(ids, mut p, row)
+        let data = data_row(shape, mut p.shapes, p.signatures, false, tail)?
+        ir.map_insert(mut p.shape_rows, row, take data)
+    }
+    Ok(())
+}
+
+// Hook identities carry an item path: each `/` or `@` separated part
+// unescaped, the module parts counted between the root and the item.
+fn wide_item_path(mut out: Bytes, name: String) -> Result[(), String] {
+    let s = string.as_bytes(name)
+    let mut parts: List[Bytes] = ir.empty_list()
+    let mut part: Bytes = ir.empty_list()
+    let mut i = 0u64
+    while i < list.len(s) {
+        let b = s[i]
+        i += 1
+        if b == b'/' || b == b'@' {
+            ir.push(mut parts, ir.dup(part))
+            part = ir.empty_list()
+        } else if b == b'%' && i + 2 <= list.len(s) {
+            let Some(hi) = hex_value(s[i]) else {
+                return Error("bad finalizer path escape")
+            }
+            let Some(lo) = hex_value(s[i + 1]) else {
+                return Error("bad finalizer path escape")
+            }
+            ir.push(mut part, (hi << 4) | lo)
+            i += 2
+        } else {
+            ir.push(mut part, b)
+        }
+    }
+    if list.len(parts) < 2 {
+        return Error("bad finalizer path")
+    }
+    for j in 0u64 .. list.len(parts) {
+        if j == 2 {
+            ir.put_word_le(mut out, list.len(parts) - 2)
+        }
+        ir.put_word_le(mut out, list.len(parts[j]))
+        ir.put_bytes(mut out, parts[j])
+    }
+    if list.len(parts) == 2 {
+        ir.put_word_le(mut out, 0u64)
+    }
+    ir.put_word_le(mut out, list.len(part))
+    ir.put_bytes(mut out, part)
+    Ok(())
+}
+
+fn hex_value(b: u8) -> Option[u8] {
+    if b >= b'0' && b <= b'9' {
+        return Some(b - b'0')
+    }
+    if b >= b'A' && b <= b'F' {
+        return Some(b - b'A' + 10)
+    }
+    if b >= b'a' && b <= b'f' {
+        return Some(b - b'a' + 10)
+    }
+    None
+}
+
+// The closure form names the hook by identity and spells its signature
+// with closure-local pointee numbers. The callback environment, when
+// present, must stay pointee zero.
+fn digest_tail(
+    ids: Indices,
+    row: u32,
+    mut pointees: List[u32],
+    callbacks: bool,
+) -> Result[Option[ResourceTail], String] {
+    if callbacks && !list.contains(pointees, ENV) {
+        if !list.is_empty(pointees) {
+            return Error("resource node before the callback environment")
+        }
+        ir.push(mut pointees, ENV)
+    }
+    let Some(found) = ir.map_get(ids.resources, row) else {
+        return Ok(None)
+    }
+    let res = ir.dup(found)
+    let mut hook: Bytes = [0u8]
+    if option.is_some(row_for(ids.finalizers, res.record)) {
+        let Some(name) = map.get(ids.hook_names, res.record) else {
+            return Error("missing finalizer name")
+        }
+        hook = [1u8]
+        wide_item_path(mut hook, name)?
+        ir.put_word_le(mut hook, 0u64)
+        ir.put_word_le(mut hook, 0u64)
+        let local: u32 = ir.narrow(list.len(pointees))
+        ir.push(mut pointees, res.node)
+        ir.put_word_le(mut hook, 1u64)
+        for v in [3u32, local, 0] {
+            ir.put_word_le(mut hook, v)
+        }
+        ir.put_word_le(mut hook, 0u64)
+        ir.fill(mut hook, 10, 0u8)
+    }
+    Ok(Some(ResourceTail(grant: res.grant, hook: take hook)))
+}
+
+fn digest_pointees(
+    mut out: Bytes,
+    ids: Indices,
+    pointees: List[u32],
+    mut rows: Numbering,
+) -> Result[(), String] {
+    ir.put_word_le(mut out, list.len(pointees))
+    for row in pointees {
+        if row == ENV {
+            ir.put_word_le(mut out, 10u32)
+            ir.put_word_le(mut out, 7u32)
+            continue
+        }
+        let Some(holder) = row_for(ids.resource_nodes, row) else {
+            return Error(normal_problem(Layout(row)))
+        }
+        for v in [1u32, 1, number_row(mut rows, holder)] {
+            ir.put_word_le(mut out, v)
+        }
+    }
+    Ok(())
+}
+
+// `drop(take x)` ends an owned value at once. A resource runs its
+// finalizer and releases its node; plain values need nothing.
+fn explicit_drop(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    x: source.syntax.ExprId,
+) -> Result[u32, Issue] {
+    let args = match source.syntax.expr(m, x) {
+        Call(args: a, ..) => a,
+        _ => return Error(Expression(x.index)),
+    }
+    let given = m.args[check.low(args)]
+    let arg = given.value
+    let t = c.types[int.widen(arg.index)]
+    if given.mode == source.syntax.TAKE && c.kind[int.widen(arg.index)] == check.LOCAL {
+        let key = c.target[int.widen(arg.index)]
+        if let Some(f) = row_for(w.move_flags, key) {
+            let flag = ir.dup(f)
+            return guarded_drop(m, c, ids, mut w, arg, t, flag, key)
+        }
+    }
+    let v = expression(m, c, ids, mut w, arg)?
+    if v == check.NONE || t == types.UNIT || types.plain(m, c.tys, c.field_ty, t) {
+        return Ok(check.NONE)
+    }
+    let Some(layout) = declared(c, ids, t) else {
+        return Error(Layout(t))
+    }
+    drop_resource(mut w, v, layout.row)
+    Ok(check.NONE)
+}
+
+// A taken owner may already be gone on some path, so its drop reads the
+// move flag of the owner's home and clears it for the scope end.
+fn guarded_drop(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    inner: source.syntax.ExprId,
+    t: u32,
+    flag: u32,
+    key: u32,
+) -> Result[u32, Issue] {
+    let mut home = check.NONE
+    for v in w.owned_text {
+        if let Some(f) = row_for(w.move_guards, v) {
+            if f == flag {
+                if let Some(h) = row_for(w.byte_locals, v) {
+                    home = ir.dup(h)
+                }
+            }
+        }
+    }
+    let Some(layout) = declared(c, ids, t) else {
+        return Error(Layout(t))
+    }
+    if home == check.NONE {
+        let v = expression(m, c, ids, mut w, inner)?
+        home = declared_place(mut w, 1, v, layout.row)
+    }
+    let live = w.registers
+    w.registers += 1
+    ir.put_bytes2(mut w.values, 0u8, 0u8)
+    op(mut w, 12)
+    id(mut w, live)
+    id(mut w, flag)
+    byte(mut w, 0)
+    let do_drop = block(mut w)
+    let skip = block(mut w)
+    split(mut w, live, do_drop, skip)
+    start(mut w, do_drop, 0)
+    clear_move_flag(mut w, key)
+    op(mut w, 33)
+    id(mut w, home)
+    id(mut w, layout.row)
+    byte(mut w, 0)
+    jump_to(mut w, skip)
+    Ok(check.NONE)
+}
