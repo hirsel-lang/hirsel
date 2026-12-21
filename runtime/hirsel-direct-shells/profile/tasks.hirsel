@@ -1,0 +1,216 @@
+type TraceTask {
+    unit: u64,
+    id: u64,
+    state: u64,
+    reason: u64,
+    since: u64,
+    cpu: u64,
+    running: u64,
+    ready: u64,
+    blocked: u64,
+    unknown: u64,
+    allocations: u64,
+    allocated: u64,
+    live: u64,
+    peak: u64,
+    io: u64,
+    stage: u64,
+    pending: u64
+}
+
+@private_kernel
+fn trace_task(ctx: u64) -> u64 noalloc {
+    if ctx == 0 || (ctx & 1) != 0 {
+        0
+    } else {
+        rt.load64(idle_task(ctx) + rt.offset_of(IdleTask, trace))
+    }
+}
+
+@private_kernel
+fn trace_create(parent: u64, ctx: u64) noalloc {
+    let p = trace_current()
+    if p != 0 {
+        lock(p)
+        let state = rt.borrow_mut(Trace, p)
+        let ts = now()
+        if (state.tasks + 1) * bytes[TraceTask]
+            > rt.offset_of(Trace, blocks) - rt.offset_of(Trace, identities) {
+            trace_loss(stream(p, 0), ts)
+        } else {
+            let item = p + rt.offset_of(Trace, identities) + state.tasks * bytes[TraceTask]
+            state.tasks = state.tasks + 1
+            let t = rt.borrow_mut(TraceTask, item)
+            let from = trace_task(parent)
+            let unit = trace_task(rt.load64(ctx + 520))
+            t.unit = if unit == 0 {
+                state.tasks
+            } else {
+                rt.load64(unit)
+            }
+            t.id = state.tasks
+            t.since = ts
+            rt.store64(idle_task(ctx) + rt.offset_of(IdleTask, trace), item)
+            let start = [
+                t.unit,
+                t.id,
+                if from == 0 {
+                    0
+                } else {
+                    rt.load64(from)
+                },
+                if from == 0 {
+                    0
+                } else {
+                    rt.load64(from + 8)
+                },
+            ]
+            trace_emit(p, ts, 1, rt.ptr(start), 4)
+            let ready = [t.unit, t.id, 0, 0, 0]
+            trace_emit(p, ts, 2, rt.ptr(ready), 5)
+        }
+        unlock(p)
+    }
+}
+
+@private_kernel
+fn trace_counter(p: u64, ts: u64, id: u64, code: u64, value: u64) noalloc {
+    let words = [code, 3, id, value]
+    trace_emit(p, ts, 27, rt.ptr(words), 4)
+}
+
+@private_kernel
+fn trace_run(ctx: u64) noalloc {
+    let item = trace_task(ctx)
+    if item != 0 {
+        let p = trace_current()
+        lock(p)
+        let t = rt.borrow_mut(TraceTask, item)
+        let ts = now()
+        if t.state == 0 {
+            t.ready = t.ready + ts - t.since
+        } else if t.state == 2 {
+            // No observed readiness edge. Do not invent a wake timestamp
+            // or charge the whole gap to a wait that may have ended early.
+            t.unknown = t.unknown + ts - t.since
+        }
+        if t.state == 0 || t.state == 2 {
+            let run = [t.unit, t.id, rt.load64(rt.load64(ctx + 520) + 264)]
+            trace_emit(p, ts, 3, rt.ptr(run), 3)
+            t.since = ts
+            t.state = 1
+            t.cpu = host_nanos(3)
+        }
+        unlock(p)
+    }
+}
+
+// Dispatch wall time includes OS preemption. Charge only actual thread
+// CPU to running and preserve any unclassified residual as unknown.
+@private_kernel
+fn trace_stop(ctx: u64, state: u64, reason: u64) -> bool noalloc {
+    let item = trace_task(ctx)
+    let mut changed = false
+    if item != 0 {
+        let p = trace_current()
+        lock(p)
+        let t = rt.borrow_mut(TraceTask, item)
+        if t.state == 1 {
+            let cpu = host_nanos(3) - t.cpu
+            let ts = now()
+            let elapsed = ts - t.since
+            let used = if cpu > elapsed {
+                elapsed
+            } else {
+                cpu
+            }
+            t.running = t.running + used
+            t.unknown = t.unknown + elapsed - used
+            t.state = state
+            t.since = ts
+            t.reason = reason
+            let run = [t.unit, t.id, rt.load64(rt.load64(ctx + 520) + 264)]
+            trace_emit(p, ts, 4, rt.ptr(run), 3)
+            let stop_words = [t.unit, t.id, state, reason, 0]
+            trace_emit(p, ts, 2, rt.ptr(stop_words), 5)
+            if state == 4 {
+                trace_counter(p, ts, t.id, 8, t.allocations)
+                trace_counter(p, ts, t.id, 14, t.allocated)
+                let capture = rt.borrow(Trace, p)
+                if capture.memory_lost == 0 {
+                    trace_counter(p, ts, t.id, 15, t.peak)
+                    trace_counter(p, ts, t.id, 16, t.live)
+                }
+                trace_counter(p, ts, t.id, 17, t.running)
+                trace_counter(p, ts, t.id, 18, t.ready)
+                trace_counter(p, ts, t.id, 19, t.blocked)
+                trace_counter(p, ts, t.id, 20, t.unknown)
+            }
+            changed = true
+        }
+        unlock(p)
+    }
+    changed
+}
+
+@private_kernel
+fn trace_wake(ctx: u64, source: u64, kind: u64) noalloc {
+    let item = trace_task(ctx)
+    if item != 0 {
+        let p = trace_current()
+        lock(p)
+        let t = rt.borrow_mut(TraceTask, item)
+        if t.state == 2 {
+            let ts = now()
+            t.blocked = t.blocked + ts - t.since
+            t.since = ts
+            t.state = 0
+            let src = if t.reason == 5 {
+                0
+            } else {
+                trace_task(source)
+            }
+            let wake = [
+                t.unit,
+                t.id,
+                if t.reason == 5 {
+                    3
+                } else if kind == 1 && src == 0 {
+                    5
+                } else {
+                    kind
+                },
+                if src == 0 {
+                    0
+                } else {
+                    rt.load64(src)
+                },
+                if src == 0 {
+                    0
+                } else {
+                    rt.load64(src + 8)
+                },
+                0,
+            ]
+            trace_emit(p, ts, 5, rt.ptr(wake), 6)
+            let ready = [t.unit, t.id, 0, 0, 0]
+            trace_emit(p, ts, 2, rt.ptr(ready), 5)
+        }
+        unlock(p)
+    }
+}
+
+// complete_task holds the registry lock across this walk and publication.
+@private_kernel
+fn trace_joiners(root: u64, ctx: u64, word: u64) noalloc {
+    if trace_task(ctx) != 0 {
+        let mut at = root
+        while at != 0 {
+            let node = rt.borrow(IdleTask, idle_task(at))
+            if node.word == word {
+                trace_wake(at, ctx, 1)
+            }
+            at = node.next
+        }
+    }
+}

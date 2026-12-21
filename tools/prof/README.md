@@ -135,12 +135,62 @@ An explicit `--debug PATH` takes precedence and is independent of
 source remarks in HPROF section 10. A missing automatic candidate leaves
 the image's own symbols available. A mismatched candidate fails capture.
 
-## Socket observations for the Direct producer
+## Opt-in Direct Linux observations
+
+Build a separate diagnostic task shell. In the ordinary assembly all
+`// @observe` lines remain comments and the profile sources are absent.
+The existing shell slots and workload grants stay the same. From the
+repository root, using the staged compiler and profiler shell above, run
+
+```sh
+bash runtime/hirsel-direct-shells/build.sh target/observe "$SEED" x86_64 --profile
+target/release-prof/hirsel self-host stage --prof-shell target/prof-shell \
+    --tasks-shell target/observe/sim.shell --out target/observer
+bash tools/prof/tests/sources.sh target/release-prof/toolchain/libexec/hirsel/prof \
+    target/release-prof/hirsel tools/tests/prof-gate/spin target/observer/hirsel
+```
+
+Use `aarch64` in place of `x86_64` for the ARM64 Linux shell. The fourth
+test argument activates the live Direct controls on x86-64. The first
+three exercise source validation and the automatic Direct remark sidecar
+independently of runtime observations.
 
 The Capture job's `launch.observation` supplies `HIRSEL_PROFILE` and
 `HIRSEL_PROFILE_TASKS=1`. The launcher stages the completed file as
 `observations`. Only the opt-in producer should emit records. The reader
 does not synthesize counters for an ordinary run or an absent producer.
+Use a fresh path. The diagnostic runtime creates it exclusively with mode
+0600, buffers records in memory and flushes at shutdown. The complete
+`Capture` job is in [the source test](tests/sources.sh).
+
+`prof units --json` exposes `task_costs` by runtime task ID. Kinds 1–5
+record task creation, state, dispatch and wake edges. Kind 27 carries
+end-of-task totals. Running time uses dispatch-thread CPU, bounded by
+elapsed time. Ready time runs from creation, yield or observed wake until
+dispatch. Blocked time runs from suspension to observed wake. Unknown
+includes the residual during dispatch and waits without a readiness
+timestamp. These measurements are independent of sampled stack unwinding.
+
+Allocation totals count requested block bytes including runtime storage.
+Frees reduce the original allocating task's live count even on another
+worker. End retention is measured at task completion, including results
+still held for the joiner. Task 0 holds bytes outside tracked tasks.
+These aggregates are separate from sampled `--mem` traffic. The producer
+exports no block addresses, payloads or credentials.
+
+The run tracks up to 256 writers, 8,192 tasks, 65,536 live blocks
+(32 probes per lookup) and 8 MiB of records. Kind 28 reports losses.
+After a retention lookup overflows, subsequent peak and end counts stay
+null. Inspect `runtime_trace_complete`, `runtime_events_lost`,
+`runtime_memory_lost` and `runtime_unpaired_events` before using totals.
+An interrupted run may lack the final records and footers.
+
+### Wire records and socket scope
+
+The hooks cover raw TCP send-pair and bounded receive, UDP batch send
+and UDP receive, including try-receive. TLS and shared endpoint paths
+have no dedicated hooks. Kind 24 brackets each logical socket operation
+as a task stage without inferring any request identity.
 
 Use the existing `hirsel_core_prof_observation_header` and
 `hirsel_core_prof_observation` framing. After the eight bytes `HIRSOBS5`
@@ -150,8 +200,12 @@ then the following little-endian u64 words and no payload.
 
 | Kind | Words | Meaning |
 | --- | --- | --- |
+| 24 | 4 or 5, edge, 3, task, 1, bytes, 0 | Socket write or read, edge 1 begin or 2 end |
+| 27 | 8, 3, task, count | Block allocations |
 | 27 | 12, entity kind, entity ID, delta | `runtime_counter.socket_data_calls` |
 | 27 | 13, entity kind, entity ID, delta | `runtime_counter.socket_would_block` |
+| 27 | 14–16, 3, task, bytes | Allocated, peak retained, end retained |
+| 27 | 17–20, 3, task, ns | Running, ready, blocked, unknown |
 | 8 | token, nonzero unit ID, runtime task ID, operation, site | Begin one logical `io_op` |
 | 9 | token, phase (1–5), callback ns | Add callback time |
 | 10 | token, pending ns | Add readiness wait time |
