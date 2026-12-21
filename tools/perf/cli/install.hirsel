@@ -1,0 +1,610 @@
+// hirsel-perf-install: builds hirsel-perf, its SSH entry and the tools it starts onto a native
+// state root, and writes the exec policy that pins every one of them.
+//
+//   hirsel-perf-install DATA SITE BRIEFS SENTINEL UID (NAME IMAGE SHA256)...
+//
+// deploy/perf-board/install.sh builds and starts it: the first exec policy cannot come from
+// an Exec-granted program, so that handoff resolves and pins git, hirsel and chmod into
+// DATA/install.policy, and passes the real path and SHA-256 of every host tool hirsel-perf
+// starts (git, systemctl, ssh, boat, tar, hirsel) as NAME IMAGE SHA256 triples. Grants, in
+// order: DATA, the repository (read-only) whose sources are staged, and that bootstrap policy
+// from DATA. Every build runs in a staged copy below DATA/build, so the repository is never
+// written, and every installed image is made 0555: Exec refuses an image anyone may write.
+
+const USAGE_EXIT: u8 = 64u8
+
+const FAILED: u8 = 70u8
+
+const WRITE: u8 = 74u8
+
+/// The host tools the policy pins from the handoff's triples.
+fn host_tools() -> List[String] {
+    ["git", "systemctl", "ssh", "boat", "tar", "hirsel"]
+}
+
+/// Caller environment the handoff's bootstrap profiles admit and the installer forwards.
+fn forwarded() -> List[String] {
+    ["HIRSEL_CACHE_DIR", "HIRSEL_MAX_JOBS"]
+}
+
+/// One argument-form token of exec_v1: a literal, exactly one argument, or any further ones.
+pub type Arg = Word(String) | OneArg | RestArgs
+
+pub type Profile {
+    name: String,
+    image: String,
+    sha256: String,
+    forms: List[List[Arg]],
+    env: List[(String, String)]
+}
+
+/// A host tool's real path and pin, as the handoff resolved them.
+pub type Pin {
+    image: String,
+    sha256: String
+}
+
+pub type Host {
+    data: String,
+    home: String,
+    uid: String,
+    pins: List[(String, Pin)]
+}
+
+fn push_words(mut f: List[Arg], xs: List[String]) {
+    for x in xs {
+        list.push(mut f, Word(clone(x)))
+    }
+}
+
+fn words(xs: List[String]) -> List[Arg] {
+    let mut out: List[Arg] = list.new()
+    push_words(mut out, xs)
+    out
+}
+
+/// The argv forms hirsel-perf gives the hirsel profile: one per kit image in the registry,
+/// each the skeleton build_kit or store_build issues around that kit's literal flags, and the
+/// Store workspace lock. A kit added to the registry is admitted by the next install.
+pub fn hirsel_forms() -> List[List[Arg]] {
+    let mut out: List[List[Arg]] = list.new()
+    for k in registry.kits() {
+        if k.family == "store" {
+            for (_, image) in registry.store_images(clone(k)) {
+                let mut f = words(["build", clone(image.package), "--release"])
+                push_words(mut f, image.flags)
+                push_words(mut f, ["-o", clone(image.image)])
+                list.push(mut out, take f)
+            }
+            continue
+        }
+        let mut f: List[
+            Arg,
+        ] = [Word("build"), OneArg, Word("--release"), Word("--libraries"), OneArg]
+        push_words(mut f, k.flags)
+        list.push(mut f, Word("-o"))
+        list.push(mut f, OneArg)
+        list.push(mut out, take f)
+    }
+    list.push(mut out, words(["lock", ".", "--offline", "--package-store", "vendor"]))
+    out
+}
+
+fn home_env(h: Host) -> List[(String, String)] {
+    [("HOME", clone(h.home)), ("PATH", "/usr/local/bin:/usr/bin:/bin"), ("LC_ALL", "C")]
+}
+
+fn pin_of(h: Host, name: String) -> Pin {
+    for (n, p) in h.pins {
+        if n == name {
+            return clone(p)
+        }
+    }
+    Pin(image: string.new(), sha256: string.new())
+}
+
+fn host_profile(
+    h: Host,
+    name: String,
+    forms: List[List[Arg]],
+    env: List[(String, String)],
+) -> Profile {
+    let p = pin_of(h, name)
+    Profile(
+        name: clone(name),
+        image: clone(p.image),
+        sha256: clone(p.sha256),
+        forms: clone(forms),
+        env: clone(env),
+    )
+}
+
+/// Every profile of DATA/exec.policy. census and stage are the pins of DATA/bin/elf-census and
+/// DATA/bin/store-stage as just installed.
+pub fn profiles(h: Host, census: String, stage: String) -> List[Profile] {
+    let home = home_env(h)
+    let bus: List[(String, String)] = [("XDG_RUNTIME_DIR", "/run/user/\(h.uid)"), ("LC_ALL", "C")]
+    let git: List[
+        List[Arg],
+    ] = [
+        words(["fetch", "--quiet", "origin", "main"]),
+        words(["rev-list", "--first-parent", "--max-count=2000", "origin/main"]),
+        words(["rev-parse", "--verify", "HEAD"]),
+        words([
+            "status",
+            "--porcelain",
+            "--untracked-files=all",
+            "--ignored",
+            "--",
+            "core/programs/store",
+            "core/programs/claim_rule",
+            "core/vendor",
+        ]),
+    ]
+    let systemctl: List[
+        List[Arg],
+    ] = [
+        [Word("--user"), Word("is-active"), OneArg],
+        [Word("--user"), Word("is-failed"), OneArg],
+        [Word("--user"), Word("start"), Word("--no-block"), OneArg],
+    ]
+    [
+        host_profile(h, "git", git, clone(home)),
+        host_profile(h, "systemctl", systemctl, bus),
+        host_profile(h, "ssh", [[Word("-T"), RestArgs]], clone(home)),
+        host_profile(h, "boat", [[RestArgs]], clone(home)),
+        host_profile(
+            h,
+            "tar",
+            [[Word("-czf"), OneArg, Word("-C"), OneArg, Word(".")]],
+            [("LC_ALL", "C")],
+        ),
+        Profile(
+            name: "store-stage",
+            image: "\(h.data)/bin/store-stage",
+            sha256: clone(stage),
+            forms: [[Word("memory"), OneArg, OneArg], [Word("read"), OneArg, OneArg]],
+            env: list.new(),
+        ),
+        host_profile(h, "hirsel", hirsel_forms(), home),
+        Profile(
+            name: "elf-census",
+            image: "\(h.data)/bin/elf-census",
+            sha256: clone(census),
+            forms: [
+                [Word("census"), OneArg],
+                [Word("diff"), OneArg, OneArg],
+                [Word("diff"), OneArg, OneArg, Word("--text-budget-pct"), Word("2")],
+            ],
+            env: list.new(),
+        ),
+    ]
+}
+
+fn quoted(s: String) -> String {
+    let mut slashed = string.new()
+    string.push_replaced(mut slashed, s, "\\", "\\\\")
+    let mut out = string.from("\"")
+    string.push_replaced(mut out, slashed, "\"", "\\\"")
+    string.push(mut out, "\"")
+    out
+}
+
+fn digits(s: String, hex: bool) -> bool {
+    if string.is_empty(s) {
+        return false
+    }
+    for b in string.as_bytes(s) {
+        let ok = (b >= 48u8 && b <= 57u8) || (hex && b >= 97u8 && b <= 102u8)
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+/// The words of s between single spaces, empty ones dropped.
+fn spaced(s: String) -> List[String] {
+    let mut out: List[String] = list.new()
+    let mut at = 0u64
+    while let Some((w, next)) = string.next_split(s, at, " ") {
+        if !string.is_empty(w) {
+            list.push(mut out, string.from(w))
+        }
+        at = next
+    }
+    out
+}
+
+fn render_form(f: List[Arg]) -> String {
+    let mut out = string.from("[")
+    let mut first = true
+    for a in f {
+        if !first {
+            string.push(mut out, ", ")
+        }
+        first = false
+        match a {
+            Word(w) => string.push(mut out, "Lit(\(quoted(w)))"),
+            OneArg => string.push(mut out, "Any"),
+            RestArgs => string.push(mut out, "Rest"),
+        }
+    }
+    string.push(mut out, "]")
+    out
+}
+
+/// The exec_v1 policy text: every profile runs with the data directory as its one cwd label.
+pub fn render(data: String, ps: List[Profile]) -> String {
+    let mut out = string.from("exec_v1.Policy(profiles: [\n")
+    for p in ps {
+        string.push(mut out, "    (\(quoted(p.name)), Profile(\n")
+        string.push(mut out, "        image: \(quoted(p.image)),\n")
+        string.push(mut out, "        sha256: \(quoted(p.sha256)),\n")
+        string.push(mut out, "        argv0: \(quoted(p.name)),\n")
+        string.push(mut out, "        args: [")
+        let mut first = true
+        for f in p.forms {
+            if !first {
+                string.push(mut out, ",\n            ")
+            }
+            first = false
+            string.push(mut out, render_form(f))
+        }
+        string.push(mut out, "],\n        env: [")
+        first = true
+        for (k, v) in p.env {
+            if !first {
+                string.push(mut out, ", ")
+            }
+            first = false
+            string.push(mut out, "(\(quoted(k)), Fixed(\(quoted(v))))")
+        }
+        string.push(mut out, "],\n        dirs: [(\"data\", \(quoted(data)))],\n    )),\n")
+    }
+    string.push(mut out, "])\n")
+    out
+}
+
+/// Parses `DATA SITE BRIEFS SENTINEL UID (NAME IMAGE SHA256)...`: exactly one triple for each
+/// host tool, every path absolute and every pin 64 lowercase hex digits.
+pub fn parse(argv: List[String], home: String) -> Result[(Host, List[String]), String] {
+    let n = list.len(argv)
+    if n < 5u64 || (n - 5u64) % 3u64 != 0u64 {
+        return Error("expected DATA SITE BRIEFS SENTINEL UID and NAME IMAGE SHA256 triples")
+    }
+    let mut pins: List[(String, Pin)] = list.new()
+    let mut i = 5u64
+    while i < n {
+        let name = clone(argv[i])
+        let pin = Pin(image: clone(argv[i + 1u64]), sha256: clone(argv[i + 2u64]))
+        if !list.contains(host_tools(), name) {
+            return Error("unknown host tool \(name)")
+        }
+        for (seen, _) in pins {
+            if seen == name {
+                return Error("host tool \(name) given twice")
+            }
+        }
+        if !string.starts_with(pin.image, "/") {
+            return Error("\(name) image \(pin.image) is not absolute")
+        }
+        if string.byte_len(pin.sha256) != 64u64 || !digits(pin.sha256, true) {
+            return Error("\(name) sha256 \(pin.sha256) is not 64 lowercase hex digits")
+        }
+        list.push(mut pins, (name, pin))
+        i += 3u64
+    }
+    for t in host_tools() {
+        let mut found = false
+        for (n2, _) in pins {
+            if n2 == t {
+                found = true
+            }
+        }
+        if !found {
+            return Error("missing host tool \(t)")
+        }
+    }
+    let dirs: List[
+        String,
+    ] = [clone(argv[0u64]), clone(argv[1u64]), clone(argv[2u64]), clone(argv[3u64])]
+    for d in dirs {
+        if !string.starts_with(d, "/") {
+            return Error("\(d) is not absolute")
+        }
+    }
+    if !digits(argv[4u64], false) {
+        return Error("UID \(argv[4u64]) is not a number")
+    }
+    Ok((
+        Host(data: clone(argv[0u64]), home: clone(home), uid: clone(argv[4u64]), pins: take pins),
+        dirs,
+    ))
+}
+
+type Ctx {
+    data: Dir,
+    repo: Dir,
+    tasks: Tasks,
+    e: Exec,
+    c: Clock,
+    env: List[(String, Bytes)],
+    build_flags: List[String]
+}
+
+fn run(
+    x: Ctx,
+    profile: String,
+    label: String,
+    path: String,
+    argv: List[String],
+    timeout_s: u64,
+) -> Result[String, String] waits {
+    let mut args: List[Bytes] = list.new()
+    for a in argv {
+        list.push(mut args, string.into_bytes(clone(a)))
+    }
+    let spec = host.command.Spec(
+        program: clone(profile),
+        args: take args,
+        env: clone(x.env),
+        dir: clone(label),
+        path: clone(path),
+        stdout_max: 1048576u64,
+        stderr_max: 1048576u64,
+        timeout_ns: int.saturating_mul(timeout_s, 1000000000u64),
+    )
+    let r = host.command.run(x.tasks, x.e, x.c, spec)
+        ?=> |e| "\(profile) \(argv[0u64]): \(host.command.error_text(e))"
+    let said = string.from_utf8(clone(r.stdout.data))
+        ?=> |_| "\(profile) \(argv[0u64]): stdout is not UTF-8"
+    if !host.command.clean(r) {
+        let why = match string.from_utf8(clone(r.stderr.data)) {
+            Ok(s) => s,
+            Error(_) => string.from("(stderr is not UTF-8)"),
+        }
+        return Error("\(profile) \(argv[0u64]) in \(path) failed: \(string.trim(why))")
+    }
+    Ok(said)
+}
+
+fn io(what: String, e: IoError) -> String {
+    "\(what): \(host.durable.io_text(e))"
+}
+
+/// Copies each repository path to the same-named path below DATA/AT, after emptying AT; a
+/// destination of "" is AT itself.
+fn stage(x: Ctx, at: String, copies: List[(String, String)]) -> Result[(), String] waits {
+    match std.dir.remove_all(x.data, at) {
+        Ok(()) => {},
+        Error(NotFound) => {},
+        Error(e) => return Error(io("remove \(at)", e)),
+    }
+    let mut scratch: Bytes = list.with_capacity(1048576u64)
+    for (from, to) in copies {
+        let path = if string.is_empty(to) {
+            clone(at)
+        } else {
+            "\(at)/\(to)"
+        }
+        let dst = std.dir.create_dir_all(x.data, path) ?=> |e| io("create \(path)", e)
+        let src = std.dir.narrow(x.repo, from) ?=> |e| io("open repository \(from)", e)
+        let limits = std.dir.CopyLimits(entries: 1000000u64, bytes: 17179869184u64)
+        let _ = std.dir.copy_tree(src, dst, limits, mut scratch)
+            ?=> |_| "copy \(from) to \(path) failed"
+    }
+    Ok(())
+}
+
+/// Locks and builds PKG in the staged workspace WS, then installs it 0555 at DATA/OUT.
+fn build(
+    x: Ctx,
+    ws: String,
+    pkg: String,
+    out: String,
+    flags: List[String],
+) -> Result[(), String] waits {
+    let _ = run(x, "hirsel", "data", ws, ["lock"], 600u64)?
+    let built = "install.out"
+    let mut argv: List[String] = ["build", clone(pkg), "--release"]
+    for f in x.build_flags {
+        list.push(mut argv, clone(f))
+    }
+    for f in flags {
+        list.push(mut argv, clone(f))
+    }
+    list.push(mut argv, "-o")
+    list.push(mut argv, clone(built))
+    let _ = run(x, "hirsel", "data", ws, argv, 7200u64)?
+    let _ = run(x, "chmod", "data", "", ["0555", "\(ws)/\(built)"], 60u64)?
+    core.host.rename(x.data, "\(ws)/\(built)", out) ?=> |e| io("install \(out)", e)
+    Ok(())
+}
+
+fn pin_file(x: Ctx, p: String) -> Result[String, String] waits {
+    let mut b: Bytes = list.new()
+    std.file.read(x.data, mut b, p) ?=> |_| "read \(p) failed"
+    Ok(std.sha256.hex(b))
+}
+
+fn install(x: Ctx, h: Host, dirs: List[String]) -> Result[String, String] waits {
+    let cloned = match std.dir.stat(x.data, "checkout/.git") {
+        Ok(_) => true,
+        Error(_) => false,
+    }
+    if !cloned {
+        let url = run(x, "git", "repo", "", ["remote", "get-url", "origin"], 60u64)?
+        let _ = run(
+            x,
+            "git",
+            "data",
+            "",
+            ["clone", "--quiet", string.from(string.trim(url)), "checkout"],
+            3600u64,
+        )?
+    }
+    let _ = std.dir.create_dir_all(x.data, "bin") ?=> |e| io("create bin", e)
+    // core/programs resolves published packages; the size gate needs only these three, so it
+    // is built from a staged workspace of exactly them.
+    let census = "build/elf-census"
+    stage(
+        x,
+        census,
+        [
+            ("core/programs/bench_stats", "bench_stats"),
+            ("core/programs/elf64", "elf64"),
+            ("core/programs/elf_census", "elf_census"),
+        ],
+    )?
+    let members = "pkg_v1.Workspace(members: [\"bench_stats\", \"elf64\", \"elf_census\"])\n"
+    std.file.write(x.data, "\(census)/hirsel.hdata", string.into_bytes(string.from(members)))
+        ?=> |e| io("write \(census)/hirsel.hdata", e)
+    build(x, census, "elf_census", "bin/elf-census", list.new())?
+    let store = "build/store-bench"
+    stage(x, store, [("core/tools/store_bench", "")])?
+    build(
+        x,
+        store,
+        ".",
+        "bin/store-stage",
+        ["--entry", "local/store_bench@1/main/stage_workspace", "--dir", ".", "--grant", "Stderr"],
+    )?
+    let policy = render(
+        clone(h.data),
+        profiles(h, pin_file(x, "bin/elf-census")?, pin_file(x, "bin/store-stage")?),
+    )
+    match std.file.replace(x.data, "exec.policy", string.into_bytes(clone(policy))) {
+        Ok(()) => {},
+        Error(_) => return Error("replace exec.policy failed"),
+    }
+    // tools/perf is staged with the policy beside it: the build reads the Exec grant's policy
+    // there, and each launch reads the same bytes from DATA.
+    let perf = "build/perf"
+    stage(x, perf, [("tools/perf", "")])?
+    let ws = perf
+    std.file.write(x.data, "\(ws)/exec.policy", string.into_bytes(take policy))
+        ?=> |e| io("write \(ws)/exec.policy", e)
+    build(
+        x,
+        ws,
+        "cli",
+        "bin/hirsel-perf",
+        [
+            "--dir",
+            clone(dirs[0u64]),
+            "--dir",
+            clone(dirs[1u64]),
+            "--dir",
+            clone(dirs[2u64]),
+            "--dir",
+            clone(dirs[3u64]),
+            "--grant",
+            "Stdout",
+            "--grant",
+            "Stderr",
+            "--grant",
+            "Clock",
+            "--grant",
+            "Tasks",
+            "--grant",
+            "Exec=exec.policy git,systemctl,ssh,boat,tar,hirsel,elf-census,store-stage",
+        ],
+    )?
+    // The measurement host's SSH entry holds only stdio, so it runs from any user-owned path:
+    // copy it there and name that path as the host's remote.entry in deployment.json.
+    build(
+        x,
+        ws,
+        "cli",
+        "bin/hirsel-perf-entry",
+        [
+            "--entry",
+            "local/perf_cli@1/entry/main",
+            "--grant",
+            "Stdin",
+            "--grant",
+            "Stdout",
+            "--grant",
+            "Stderr",
+        ],
+    )?
+    let d = clone(h.data)
+    Ok(
+        "installed \(d)/bin/hirsel-perf and \(d)/bin/hirsel-perf-entry; hirsel-perf starts with --hirsel-exec=exec.policy PROFILES from \(d), as the units in deploy/perf-board do\n",
+    )
+}
+
+fn env_text(vars: Env, name: String) -> Option[String] {
+    match env.get(vars, name) {
+        Ok(Some(v)) => Some(string.from(v)),
+        _ => None,
+    }
+}
+
+pub fn main(
+    argv: Args,
+    out: Stdout,
+    err: Stderr,
+    data: Dir,
+    repo: Dir,
+    tasks: Tasks,
+    e: Exec,
+    c: Clock,
+    vars: Env,
+) -> Result[(), Exit] waits {
+    let mut ws: List[String] = list.new()
+    for i in 0u64 .. args.len(argv) {
+        let Some(w) = args.get(argv, i) else {
+            break
+        }
+        list.push(mut ws, clone(w))
+    }
+    let home = match env_text(vars, "HOME") {
+        Some(h) => h,
+        None => string.new(),
+    }
+    let (h, dirs) = match parse(ws, home) {
+        Ok(take p) => take p,
+        Error(why) => {
+            stderr.write(
+                err, "hirsel-perf-install: \(why)\nusage: hirsel-perf-install DATA SITE BRIEFS SENTINEL UID (NAME IMAGE SHA256)...\n",
+            )
+                ?=> |_| Exit(status: WRITE)
+            return Error(Exit(status: USAGE_EXIT))
+        },
+    }
+    if string.is_empty(h.home) {
+        stderr.write(err, "hirsel-perf-install: HOME is not set\n") ?=> |_| Exit(status: WRITE)
+        return Error(Exit(status: USAGE_EXIT))
+    }
+    let mut fwd: List[(String, Bytes)] = list.new()
+    for k in forwarded() {
+        if let Some(v) = env_text(vars, k) {
+            list.push(mut fwd, (clone(k), string.into_bytes(take v)))
+        }
+    }
+    let mut flags: List[String] = list.new()
+    if let Some(f) = env_text(vars, "HIRSEL_BUILD_FLAGS") {
+        flags = spaced(f)
+    }
+    let x = Ctx(
+        data: data,
+        repo: repo,
+        tasks: tasks,
+        e: e,
+        c: c,
+        env: take fwd,
+        build_flags: take flags,
+    )
+    match install(x, h, dirs) {
+        Ok(said) => {
+            stdout.write(out, said) ?=> |_| Exit(status: WRITE)
+            Ok(())
+        },
+        Error(why) => {
+            stderr.write(err, "hirsel-perf-install: \(why)\n") ?=> |_| Exit(status: WRITE)
+            Error(Exit(status: FAILED))
+        },
+    }
+}
