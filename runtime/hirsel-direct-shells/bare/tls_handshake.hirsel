@@ -238,16 +238,29 @@ fn tls_alpn_index(p: u64, n: u64, offered: u64, len: u64) -> u64 noalloc {
 }
 
 @private_kernel
-fn tls_client_hello(io: u64, offers: u64, state: u64) -> bool noalloc {
+fn tls_p256_share(io: u64, scalar: u64, public: u64) -> bool noalloc {
+    let a = rt.borrow(TlsIo, io)
+    let candidate = rt.stack_alloc(32, 8)
+    let ok = p256_draw(a.ctx, 4, candidate, scalar, a.site)
+    rt.wipe(candidate, 32)
+    if ok {
+        p256_public(scalar, public)
+    }
+    ok
+}
+
+@private_kernel
+fn tls_client_hello(io: u64, offers: u64, state: u64, random: u64, cookie: u64) -> bool noalloc {
     let a = rt.borrow(TlsIo, io)
     let s = rt.borrow(TlsStream, a.stream)
-    let p = s.transcript + 4
+    let p = s.transcript + s.used + 4
     rt.store16(p, 0x0303)
     let seed = rt.stack_alloc(96, 8)
-    let mut ok = draw(p + 2, 32) && draw(seed, 96)
+    rt.copy(p + 2, random, 32)
+    let mut ok = s.group == 23 || draw(seed, 96)
     rt.store8(p + 34, 0)
     let mut q = p + 35
-    let public = s.group == 29
+    let public = s.group == 29 || s.group == 23
     big_endian(
         q,
         2,
@@ -286,12 +299,20 @@ fn tls_client_hello(io: u64, offers: u64, state: u64) -> bool noalloc {
     big_endian(q + 4, 3, 0x020304)
     tls_extension(q + 7, 13, 6)
     big_endian(q + 11, 6, 0x000404030807)
-    tls_extension(q + 17, 10, 4)
-    big_endian(q + 21, 2, 2)
-    big_endian(q + 23, 2, s.group)
-    q = q + 25
-    let n = if public {
+    if public {
+        tls_extension(q + 17, 10, 6)
+        big_endian(q + 21, 6, 0x0004001d0017)
+        q = q + 27
+    } else {
+        tls_extension(q + 17, 10, 4)
+        big_endian(q + 21, 2, 2)
+        big_endian(q + 23, 2, s.group)
+        q = q + 25
+    }
+    let n = if s.group == 29 {
         32
+    } else if s.group == 23 {
+        65
     } else if s.group == 0x11ec {
         1216
     } else {
@@ -301,28 +322,43 @@ fn tls_client_hello(io: u64, offers: u64, state: u64) -> bool noalloc {
     big_endian(q + 4, 2, n + 4)
     tls_extension(q + 6, s.group, n)
     if ok {
-        if public {
+        if s.group == 29 {
             rt.copy(state, seed, 32)
             hirsel_core_x25519_public(state, q + 10)
+        } else if s.group == 23 {
+            ok = tls_p256_share(io, state, q + 10)
         } else if s.group == 0x11ec {
             hirsel_core_hybrid_offer(seed, q + 10, state)
         } else {
             c_void.hirsel_core_mlkem1024_keygen(seed, q + 10, state)
         }
-        big_endian(extensions, 2, q + 8 + n - extensions)
-        ok = tls_emit(io, 1, false, q + 10 + n - p)
+        q = q + 10 + n
+        if cookie != 0 {
+            let size = 4 + number(cookie, 2)
+            ok = ok && q + size - extensions - 2 <= 65535
+            if ok {
+                rt.copy(q, cookie - 2, size)
+                q = q + size
+            }
+        }
+        big_endian(extensions, 2, q - extensions - 2)
+        ok = ok && tls_emit(io, 1, false, q - p)
     }
     rt.wipe(seed, 96)
     ok
 }
 
+// RFC 8446 section 4.1.3, the fixed ServerHello.random for a retry.
+const tls_retry_random: Inline[
+    u64,
+    4,
+] = [0x11619ae574ad21cf, 0x91b8651e028c1dbe, 0x5e8cbb7a1611a2c2, 0x9c33a8c8e2099e07]
+
 @private_kernel
-fn tls_server_reply(io: u64, state: u64, master: u64) -> bool noalloc {
+fn tls_read_reply(io: u64, table: u64) -> bool noalloc {
     let a = rt.borrow(TlsIo, io)
     let s = rt.borrow_mut(TlsStream, a.stream)
-    let table = rt.stack_alloc(512, 8)
-    let ikm = rt.stack_alloc(64, 8)
-    let mut ok = tls_read_message(io, false) == 2 && s.size >= 40
+    let mut ok = tls_read_message(io, false) == 2 && s.left == 0 && s.size >= 40
     if ok {
         let p = s.message
         let suite = number(p + 35, 2)
@@ -332,31 +368,97 @@ fn tls_server_reply(io: u64, state: u64, master: u64) -> bool noalloc {
             && tls_extensions(p + 38, p + s.size, table)
         if ok {
             let version = rt.load64(table + 344)
-            let share = rt.load64(table + 408)
             ok = version != 0
                 && number(version, 2) == 2
                 && number(version + 2, 2) == 0x0304
-                && share != 0
-                && number(share, 2) >= 4
-                && number(share + 4, 2) == number(share, 2) - 4
-                && s.size == 50 + number(share, 2)
-            let offered = suite == 0x1302 || (s.group == 29 && (suite == 0x1301 || suite == 0x1303))
-            if ok && (number(share + 2, 2) != s.group || !offered) {
+                && rt.load64(table + 408) != 0
+            let public = s.group == 29 || s.group == 23
+            let offered = suite == 0x1302 || (public && (suite == 0x1301 || suite == 0x1303))
+            if ok && (!offered || (s.group == 23 && suite != 0x1301 + s.suite)) {
                 ok = tls_error(io, 11)
             }
             if ok {
                 s.suite = suite - 0x1301
-                let n = number(share + 4, 2)
-                let peer = share + 6
-                ok = if s.group == 29 {
-                    n == 32 && hirsel_core_x25519(state, peer, ikm) != 0
-                } else if s.group == 0x11ec {
-                    hirsel_core_hybrid_finish(state, peer, n, ikm) == 1
-                } else {
-                    n == 1568 && c.hirsel_core_mlkem1024_decaps(state, peer, ikm) == 1
-                }
-                ok = ok && tls_schedule(a.stream, ikm, master, 0)
             }
+        }
+    }
+    ok
+}
+
+// Replace ClientHello1 by message_hash(ClientHello1) before appending
+// ClientHello2. The retry can overlap its destination when it has a cookie.
+@private_kernel
+fn tls_retry(io: u64, table: u64, offers: u64, state: u64, random: u64) -> bool noalloc {
+    let a = rt.borrow(TlsIo, io)
+    let s = rt.borrow_mut(TlsStream, a.stream)
+    let share = rt.load64(table + 408)
+    let mut cookie = rt.load64(table + 352)
+    let mut ok = s.group == 29 && number(share, 2) == 2 && number(share + 2, 2) == 23
+    let mut size = 52
+    if cookie != 0 {
+        let len = number(cookie, 2)
+        ok = ok && len >= 3 && number(cookie + 2, 2) == len - 2
+        size = size + 4 + len
+    }
+    let first = s.message - 4
+    let n = digest_size(s.suite)
+    let digest = rt.stack_alloc(48, 8)
+    ok = ok && s.size == size && hash_bytes(n, s.transcript, first - s.transcript, digest)
+    if ok {
+        rt.store8(s.transcript, 254)
+        big_endian(s.transcript + 1, 3, n)
+        rt.copy(s.transcript + 4, digest, n)
+        let dst = s.transcript + 4 + n
+        let mut i = 0
+        while i < 4 + size {
+            rt.store8(dst + i, rt.load8(first + i))
+            i = i + 1
+        }
+        if cookie != 0 {
+            cookie = dst + (cookie - first)
+        }
+        s.used = 8 + n + size
+        s.group = 23
+        ok = tls_client_hello(io, offers, state, random, cookie)
+    }
+    ok
+}
+
+@private_kernel
+fn tls_client_exchange(io: u64, offers: u64, state: u64, master: u64) -> bool noalloc {
+    let a = rt.borrow(TlsIo, io)
+    let s = rt.borrow(TlsStream, a.stream)
+    let table = rt.stack_alloc(512, 8)
+    let ikm = rt.stack_alloc(64, 8)
+    let random = rt.stack_alloc(32, 8)
+    let mut ok = draw(random, 32)
+        && tls_client_hello(io, offers, state, random, 0)
+        && tls_read_reply(io, table)
+    if ok && same(s.message + 2, rt.global(tls_retry_random), 32) {
+        ok = tls_retry(io, table, offers, state, random)
+            && tls_read_reply(io, table)
+            && !same(s.message + 2, rt.global(tls_retry_random), 32)
+    }
+    if ok {
+        let share = rt.load64(table + 408)
+        let len = number(share, 2)
+        ok = len >= 4 && number(share + 4, 2) == len - 4 && s.size == 50 + len
+        if ok && number(share + 2, 2) != s.group {
+            ok = tls_error(io, 11)
+        }
+        if ok {
+            let n = len - 4
+            let peer = share + 6
+            ok = if s.group == 29 {
+                n == 32 && hirsel_core_x25519(state, peer, ikm) != 0
+            } else if s.group == 23 {
+                n == 65 && p256_agree(state, peer, ikm)
+            } else if s.group == 0x11ec {
+                hirsel_core_hybrid_finish(state, peer, n, ikm) == 1
+            } else {
+                n == 1568 && c.hirsel_core_mlkem1024_decaps(state, peer, ikm) == 1
+            }
+            ok = ok && tls_schedule(a.stream, ikm, master, 0)
         }
     }
     rt.wipe(ikm, 64)

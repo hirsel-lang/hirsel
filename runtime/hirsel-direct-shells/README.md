@@ -720,8 +720,14 @@ leaf SHA-256 digest and key timestamp. A missed ticket, changed SNI or
 changed suite falls back to a full handshake. A bad binder on a matching
 ticket fails the handshake. The server never advertises or accepts early data.
 
-The live implementation speaks TLS 1.3 with AES-GCM, X25519,
-X25519MLKEM768 or ML-KEM-1024. It supports P-256/SHA-256 and Ed25519
+The live implementation speaks TLS 1.3. Public clients advertise X25519
+and P-256, send an X25519 share first and accept one HelloRetryRequest
+for P-256. The retry keeps the original client random, echoes any cookie
+and binds the final ServerHello to the selected suite and group. Public
+servers prefer X25519 and accept an offered uncompressed P-256 share.
+Bridge profiles keep their single X25519MLKEM768 or ML-KEM-1024 group.
+
+The implementation supports P-256/SHA-256 and Ed25519
 signatures and leaf-first DER chains. Unsupported certificate algorithms
 and unhandled critical extensions fail verification. System roots come
 from `/etc/ssl/certs/ca-certificates.crt` on Linux and `/etc/ssl/cert.pem`

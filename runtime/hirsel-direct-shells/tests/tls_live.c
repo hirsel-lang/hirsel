@@ -333,7 +333,7 @@ static void shared_reply(Word ctx, Word reader, Word writer) {
     assert(!hirsel_core_receiver_drop(ctx, ch.receiver));
 }
 
-static void client(Word ctx, uint16_t port) {
+static void client(Word ctx, uint16_t port, Word group) {
     Word socket = ok(hirsel_core_host_connect(ctx, 2, 0,0,0x7f000001, port, 0,0,0,0));
     Buffer name = text(scenario == NAME ? "wrong.test" : "Alpha.Test.");
     Buffer h2 = text("h2"), http = text("http/1.1"), *items[] = {&h2,&http}, list = {items, 2, 0};
@@ -351,7 +351,8 @@ static void client(Word ctx, uint16_t port) {
     }
     assert(ok(r) == socket && r.written == 2 && req[10] ==
            (scenario == ED25519 ? UINT64_C(0xb7ad36d7547bea23) : UINT64_C(0x8b3111cfc81c633c)));
-    if (scenario != PRESENT) assert(req[9] == receipt(profile(scenario), 2));
+    if (scenario == PRESENT) assert(((req[9] >> 16) & 0xffff) == group);
+    else assert(req[9] == receipt(profile(scenario), 2));
     Outcome halves = hirsel_core_net_split(ctx, r.value, 0);
     send_text(ctx, halves.written, "ping");
     if (scenario != PRESENT) send_secret(ctx, halves.written);
@@ -388,13 +389,14 @@ static uint8_t exercise(Word ctx, Word cfg, Word out) {
         if (scenario == BAD_SIGNATURE) leaf[cert.len-1] ^= 1;
         Spawn s = hirsel_core_spawn(ctx, 10, 262144, &a.value, serve, (Layout){v,v}, 0);
         assert(!s.status && s.task);
-        client(ctx, a.port);
+        client(ctx, a.port, 0);
         Word done = 0;
         Join j = hirsel_core_join(ctx, s.task, &done, 0);
         assert(!j.status && !j.kind && !j.causes && done);
         if (scenario == BAD_SIGNATURE) leaf[cert.len-1] ^= 1;
     }
-    for (int i = 0; i < PUBLIC_SUITES; i++) {
+    for (int i = 0; i < PUBLIC_SUITES * 2; i++) {
+        int p256 = i >= PUBLIC_SUITES;
         int pair[2], status;
         assert(!pipe(pair));
         pid_t pid = fork();
@@ -403,7 +405,8 @@ static uint8_t exercise(Word ctx, Word cfg, Word out) {
             close(pair[0]);
             assert(dup2(pair[1], 1) == 1);
             close(pair[1]);
-            execl("./tls_request", "./tls_request", public_suites[i], (char *)NULL);
+            execl("./tls_request", "./tls_request", public_suites[i % PUBLIC_SUITES],
+                  p256 ? "P-256" : "X25519", (char *)NULL);
             _exit(127);
         }
         close(pair[1]);
@@ -411,11 +414,11 @@ static uint8_t exercise(Word ctx, Word cfg, Word out) {
         assert(read(pair[0], &port, 2) == 2);
         close(pair[0]);
         scenario = PRESENT;
-        client(ctx, ntohs(port));
+        client(ctx, ntohs(port), p256 ? 23 : 29);
         assert(waitpid(pid, &status, 0) == pid && status == 0);
     }
     scenario = WRONG_SCOPE;
-    client(ctx, a.port);
+    client(ctx, a.port, 0);
     hirsel_core_socket_drop(ctx, a.value);
     return 0;
 }

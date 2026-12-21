@@ -120,7 +120,7 @@ static uint8_t exercise(Word ctx, Word cfg, Word out) {
     close(ports[1]);
     Word old = ok(hirsel_core_secret_ticket_key(ctx, 4, 0));
     Word fresh = ok(hirsel_core_secret_ticket_key(ctx, 4, 0));
-    for (int suite = 0; suite < PUBLIC_SUITES; suite++) {
+    for (int suite = 0; suite < 2 * PUBLIC_SUITES; suite++) {
         for (int scenario = EMPTY; scenario < TICKET_CASES; scenario++) {
             serve(ctx, accept_peer(ctx, a.value, ports[0]), old, fresh, scenario);
         }

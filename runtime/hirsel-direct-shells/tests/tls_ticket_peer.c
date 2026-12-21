@@ -79,13 +79,13 @@ int main(int argc, char **argv) {
     assert(argc == 2);
     SSL_CTX *ctx = SSL_CTX_new(TLS_client_method());
     assert(ctx && SSL_CTX_set_min_proto_version(ctx, TLS1_3_VERSION));
-    assert(SSL_CTX_set1_groups_list(ctx, "X25519"));
     assert(SSL_CTX_load_verify_locations(ctx, "server/ca.pem", NULL));
     SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, NULL);
     SSL_CTX_set_session_cache_mode(ctx, SSL_SESS_CACHE_CLIENT | SSL_SESS_CACHE_NO_INTERNAL_STORE);
     SSL_CTX_sess_set_new_cb(ctx, ticket);
-    for (int i = 0; i < PUBLIC_SUITES; i++) {
-        assert(SSL_CTX_set_ciphersuites(ctx, public_suites[i]));
+    for (int i = 0; i < 2 * PUBLIC_SUITES; i++) {
+        assert(SSL_CTX_set1_groups_list(ctx, i >= PUBLIC_SUITES ? "P-256" : "X25519"));
+        assert(SSL_CTX_set_ciphersuites(ctx, public_suites[i % PUBLIC_SUITES]));
         for (scenario = EMPTY; scenario < TICKET_CASES; scenario++) connect_case(ctx, atoi(argv[1]));
         SSL_SESSION_free(first);
         SSL_SESSION_free(rotated);
