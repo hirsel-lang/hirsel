@@ -250,8 +250,84 @@ fn large_block(n: u64, a: u64, obs: u64) -> u64 noalloc {
     p
 }
 
+const alloc_trace_env: Inline[u64, 3] = [0x505f4c4553524948, 0x4f4c4c415f464f52, 0x0000000044465f43]
+
 @private_kernel
-fn block(ctx: u64, payer: u64, n: u64, a: u64, charge: u64) -> u64 noalloc {
+fn alloc_trace_init() -> u64 noalloc {
+    let ks = kernel_state()
+    let val = c.getenv(rt.global(alloc_trace_env))
+    let enabled = val != 0
+        && rt.load8(val) == 49
+        && rt.load8(val + 1) == 57
+        && rt.load8(val + 2) == 56
+        && rt.load8(val + 3) == 0
+        && alloc_trace_fd_open()
+    let mode = if enabled { 2 } else { 1 }
+    rt.atomic_store64(ks + rt.offset_of(KernelState, alloc_trace), mode, Release)
+    if mode == 2 { ks } else { 0 }
+}
+
+@private_kernel
+fn alloc_trace_state() -> u64 noalloc {
+    let ks = rt.atomic_load64(rt.process_word(), Acquire)
+    if ks == 0 {
+        alloc_trace_init()
+    } else {
+        let mode = rt.atomic_load64(ks + rt.offset_of(KernelState, alloc_trace), Acquire)
+        if mode == 1 {
+            0
+        } else if mode == 2 {
+            ks
+        } else {
+            alloc_trace_init()
+        }
+    }
+}
+
+@private_kernel
+fn alloc_trace_emit(ks: u64, address: u64, size: u64, class: u64, pc: u64) noalloc {
+    let rec = rt.stack_alloc(40, 8)
+    let mutex = ks + rt.offset_of(KernelState, alloc_trace_lock)
+    lock(mutex)
+    rt.store64(rec, host_nanos(alloc_trace_clock()))
+    rt.store64(rec + 8, address)
+    rt.store64(rec + 16, size)
+    rt.store64(rec + 24, class)
+    rt.store64(rec + 32, pc)
+    let mut off = 0
+    while off < 40 {
+        let rc = alloc_trace_write(rec + off, 40 - off)
+        if rt.sys_errno(rc) != 4 {
+            if rt.sys_errno(rc) != 0 || rc == 0 {
+                unlock(mutex)
+                stop(74)
+            }
+            off = off + rc
+        }
+    }
+    unlock(mutex)
+}
+
+@private_kernel
+fn alloc_trace_alloc(p: u64, n: u64, pc: u64) noalloc {
+    let ks = alloc_trace_state()
+    if ks != 0 {
+        let payload = if n == 0 { 0 } else { (n + 15) & 0xfffffffffffffff0 }
+        let class = if payload > 262144 { 255 } else { 1 }
+        alloc_trace_emit(ks, p, payload, class, if pc == 0 { 1 } else { pc })
+    }
+}
+
+@private_kernel
+fn alloc_trace_free(p: u64) noalloc {
+    let ks = alloc_trace_state()
+    if ks != 0 {
+        alloc_trace_emit(ks, p, 0, 256, 0)
+    }
+}
+
+@private_kernel
+fn block_pc(ctx: u64, payer: u64, n: u64, a: u64, charge: u64, pc: u64) -> u64 noalloc {
     let obs = if ctx == 0 {
         0
     } else {
@@ -268,7 +344,13 @@ fn block(ctx: u64, payer: u64, n: u64, a: u64, charge: u64) -> u64 noalloc {
     // @observe trace_block(ctx, p, n)
     rt.store64(p - 16, charge)
     rt.store64(p - 8, payer)
+    alloc_trace_alloc(p, n, pc)
     p
+}
+
+@private_kernel
+fn block(ctx: u64, payer: u64, n: u64, a: u64, charge: u64) -> u64 noalloc {
+    block_pc(ctx, payer, n, a, charge, rt.return_address())
 }
 
 @private_kernel
@@ -285,6 +367,7 @@ fn recycle_slot(s: u64, slot: u64) noalloc {
 
 @private_kernel
 fn discard(p: u64) noalloc {
+    alloc_trace_free(p)
     // @observe trace_free(p)
     let s = rt.load64(p - 32)
     let flags = rt.load64(p - 24)
@@ -579,18 +662,23 @@ pub fn hirsel_core_limit_exit(ctx: u64) noalloc {
 }
 
 @private_kernel
-pub fn hirsel_core_alloc(ctx: u64, reserved: u64, n: u64, a: u64, charge: u64, overflow: bool, kind: u8) -> Allocation noalloc {
+fn alloc_pc(ctx: u64, n: u64, a: u64, charge: u64, overflow: bool, pc: u64) -> Allocation noalloc {
     let p = rt.load64(ctx)
     if admit_charge(ctx, p, charge, overflow, 0) {
-        Allocation(ptr: block(ctx, p, n, a, charge), requested: 0, available: 0)
+        Allocation(ptr: block_pc(ctx, p, n, a, charge, pc), requested: 0, available: 0)
     } else {
         Allocation(ptr: 0, requested: if overflow { 0xffffffffffffffff } else { charge }, available: rt.load64(p))
     }
 }
 
 @private_kernel
+pub fn hirsel_core_alloc(ctx: u64, reserved: u64, n: u64, a: u64, charge: u64, overflow: bool, kind: u8) -> Allocation noalloc {
+    alloc_pc(ctx, n, a, charge, overflow, rt.return_address())
+}
+
+@private_kernel
 pub fn hirsel_core_alloc_admitted(ctx: u64, payer: u64, n: u64, a: u64, kind: u8) -> u64 noalloc {
-    block(ctx, payer, n, a, 0)
+    block_pc(ctx, payer, n, a, 0, rt.return_address())
 }
 
 @private_kernel
