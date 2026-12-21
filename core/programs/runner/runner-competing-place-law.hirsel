@@ -1,0 +1,2333 @@
+const CP_GRANT: u64 = 40u64
+
+const CP_SEQ: u64 = 0u64
+
+const CP_POOL: u64 = 1u64
+
+const CP_SEEDED: u64 = 2u64
+
+const CP_CALL_MS: u32 = 5000u32
+
+const CP_SETTLE_MS: u64 = 20000u64
+
+const CP_IDLE_MS: u64 = 200u64
+
+pub type CpRow: codec + send {
+    body: Bytes,
+    version: u64,
+    units: u64,
+}
+
+pub type CpOp: codec + send =
+    CpMove(u64, u64, u64)
+    | CpDrop(u64)
+    | CpInsert(u64, Bytes)
+    | CpRewrite(u64, Bytes)
+
+pub type CpAsk: codec + send {
+    id: u64,
+    op: CpOp,
+}
+
+pub type CpResult: codec + send =
+    CpMoved
+    | CpShort
+    | CpDropped(u64)
+    | CpInserted(u64)
+    | CpRewritten(u64)
+    | CpAbsent
+    | CpPresent
+
+pub type CpDone: codec + send {
+    op: CpOp,
+    result: CpResult,
+    seq: u64,
+}
+
+pub type CpSeed: codec + send {
+    keys: u64,
+    units: u64,
+    body: u64,
+}
+
+pub type CpBulk: codec + send {
+    key: u64,
+    body: Bytes,
+    spin: u64,
+}
+
+pub type CpTotal: codec + send {
+    units: u64,
+    present: u64,
+    seq: u64,
+}
+
+type CpHandles: shareable + send {
+    rows: store.Table[u64, CpRow],
+    ops: store.Table[u64, CpDone],
+    meta: store.Table[u64, u64],
+    bulk: store.Table[u64, Bytes],
+}
+
+type CpRegistry = runner.Registry[(), CpHandles]
+
+fn cp_schema(mut d: store.Declare) -> Result[CpHandles, store.Error] {
+    let rows: store.TableDecl[u64, CpRow] = store.declare_table(mut d, "cp.rows")?
+    let ops: store.TableDecl[u64, CpDone] = store.declare_table(mut d, "cp.ops")?
+    let meta: store.TableDecl[u64, u64] = store.declare_table(mut d, "cp.meta")?
+    let bulk: store.TableDecl[u64, Bytes] = store.declare_table(mut d, "cp.bulk")?
+    Ok(CpHandles(
+        rows: store.finish(mut d, take rows)?,
+        ops: store.finish(mut d, take ops)?,
+        meta: store.finish(mut d, take meta)?,
+        bulk: store.finish(mut d, take bulk)?,
+    ))
+}
+
+pub fn cp_body(key: u64, stamp: u64, size: u64) -> Bytes {
+    let mut out: Bytes = list.with_capacity(size)
+    let mut x = int.wrapping_add(int.wrapping_mul(key + 1u64, 0x9E3779B97F4A7C15u64), stamp + 1u64)
+    for _ in 0u64 .. size {
+        x = cp_next(x)
+        list.push(mut out, int.narrow(x & 255u64))
+    }
+    take out
+}
+
+fn cp_meta(tx: store.Tx, h: CpHandles, k: u64) -> Result[u64, store.Error] {
+    Ok(option.unwrap_or(store.fetch(tx, h.meta, k)?, 0u64))
+}
+
+fn cp_effect(mut tx: store.Tx, h: CpHandles, op: CpOp, seq: u64) -> Result[CpResult, store.Error] {
+    match op {
+        CpMove(from, to, n) => {
+            let Some(src) = store.fetch(tx, h.rows, from)? else {
+                return Ok(CpAbsent)
+            }
+            let Some(dst) = store.fetch(tx, h.rows, to)? else {
+                return Ok(CpAbsent)
+            }
+            if from == to || src.units < n {
+                return Ok(CpShort)
+            }
+            store.put(
+                mut tx,
+                h.rows,
+                from,
+                CpRow(body: clone(src.body), version: seq, units: src.units - n),
+            )?
+            store.put(
+                mut tx,
+                h.rows,
+                to,
+                CpRow(body: clone(dst.body), version: seq, units: dst.units + n),
+            )?
+            Ok(CpMoved)
+        },
+        CpDrop(k) => {
+            let Some(row) = store.fetch(tx, h.rows, k)? else {
+                return Ok(CpAbsent)
+            }
+            let pool = cp_meta(tx, h, CP_POOL)?
+            let _ = store.delete(mut tx, h.rows, k)?
+            store.put(mut tx, h.meta, CP_POOL, pool + row.units)?
+            Ok(CpDropped(row.units))
+        },
+        CpInsert(k, body) => {
+            if let Some(_) = store.fetch(tx, h.rows, k)? {
+                return Ok(CpPresent)
+            }
+            let pool = cp_meta(tx, h, CP_POOL)?
+            let got = order.min(pool, CP_GRANT)
+            store.put(mut tx, h.meta, CP_POOL, pool - got)?
+            store.put(mut tx, h.rows, k, CpRow(body: clone(body), version: seq, units: got))?
+            Ok(CpInserted(got))
+        },
+        CpRewrite(k, body) => {
+            let Some(row) = store.fetch(tx, h.rows, k)? else {
+                return Ok(CpAbsent)
+            }
+            store.put(mut tx, h.rows, k, CpRow(body: clone(body), version: seq, units: row.units))?
+            Ok(CpRewritten(seq))
+        },
+    }
+}
+
+// Applies `ask` once. A repeated id returns its recorded result without a second effect.
+fn cp_apply_tx(mut tx: store.Tx, h: CpHandles, ask: CpAsk) -> Result[CpResult, store.Error] {
+    if let Some(done) = store.fetch(tx, h.ops, ask.id)? {
+        return Ok(clone(done.result))
+    }
+    let seq = cp_meta(tx, h, CP_SEQ)? + 1u64
+    let result = cp_effect(mut tx, h, ask.op, seq)?
+    store.put(mut tx, h.meta, CP_SEQ, seq)?
+    store.put(mut tx, h.ops, ask.id, CpDone(op: clone(ask.op), result: clone(result), seq))?
+    Ok(take result)
+}
+
+fn cp_seed_tx(mut tx: store.Tx, h: CpHandles, s: CpSeed) -> Result[u64, store.Error] {
+    if cp_meta(tx, h, CP_SEEDED)? != 0u64 {
+        return Ok(0u64)
+    }
+    for k in 0u64 .. s.keys {
+        store.put(
+            mut tx,
+            h.rows,
+            k,
+            CpRow(body: cp_body(k, 0u64, s.body), version: 0u64, units: s.units),
+        )?
+    }
+    store.put(mut tx, h.meta, CP_SEEDED, 1u64)?
+    Ok(s.keys)
+}
+
+fn cp_apply(
+    mut tx: store.Tx,
+    h: CpHandles,
+    author: runner.Caller,
+    take ask: CpAsk,
+) -> Result[CpResult, u32] {
+    Ok(cp_apply_tx(mut tx, h, ask) ?=> |_| 1u32)
+}
+
+fn cp_seed(
+    mut tx: store.Tx,
+    h: CpHandles,
+    author: runner.Caller,
+    take s: CpSeed,
+) -> Result[u64, u32] {
+    Ok(cp_seed_tx(mut tx, h, s) ?=> |_| 1u32)
+}
+
+fn cp_read(
+    mut tx: store.Tx,
+    h: CpHandles,
+    author: runner.Caller,
+    take k: u64,
+) -> Result[Option[CpRow], u32] {
+    Ok(store.fetch(tx, h.rows, k) ?=> |_| 1u32)
+}
+
+fn cp_lookup(
+    mut tx: store.Tx,
+    h: CpHandles,
+    author: runner.Caller,
+    take id: u64,
+) -> Result[Option[CpDone], u32] {
+    Ok(store.fetch(tx, h.ops, id) ?=> |_| 1u32)
+}
+
+fn cp_total(
+    mut tx: store.Tx,
+    h: CpHandles,
+    author: runner.Caller,
+    take keys: u64,
+) -> Result[CpTotal, u32] {
+    let mut units = cp_meta(tx, h, CP_POOL) ?=> |_| 2u32
+    let mut present = 0u64
+    for k in 0u64 .. keys {
+        if let Some(row) = store.fetch(tx, h.rows, k) ?=> |_| 3u32 {
+            units += row.units
+            present += 1u64
+        }
+    }
+    Ok(CpTotal(units, present, seq: cp_meta(tx, h, CP_SEQ) ?=> |_| 4u32))
+}
+
+fn cp_spin(body: Bytes, rounds: u64) -> u64 {
+    let mut x = 0xCBF29CE484222325u64
+    for _ in 0u64 .. rounds {
+        for b in body {
+            x = int.wrapping_mul(x ^ int.widen(b), 0x100000001B3u64)
+        }
+    }
+    x
+}
+
+fn cp_bulk_put(
+    mut tx: store.Tx,
+    h: CpHandles,
+    author: runner.Caller,
+    take w: CpBulk,
+) -> Result[u64, u32] {
+    let _ = cp_spin(w.body, w.spin)
+    let n = list.len(w.body)
+    store.put(mut tx, h.bulk, w.key, clone(w.body)) ?=> |_| 1u32
+    Ok(n)
+}
+
+fn cp_bulk_get(
+    mut tx: store.Tx,
+    h: CpHandles,
+    author: runner.Caller,
+    take k: u64,
+) -> Result[u64, u32] {
+    match store.fetch(tx, h.bulk, k) ?=> |_| 1u32 {
+        Some(body) => Ok(list.len(body)),
+        None => Ok(0u64),
+    }
+}
+
+const CP_PAGE: u64 = 32u64
+
+pub type CpPageAt: codec + send {
+    ops: bool,
+    from: u64,
+}
+
+fn cp_cut_tx(tx: store.Tx, h: CpHandles, at: CpPageAt) -> Result[CpCut, store.Error] {
+    let mut rows: List[(u64, CpRow)] = list.new()
+    let mut ops: List[(u64, CpDone)] = list.new()
+    for k in at.from .. at.from + CP_PAGE {
+        if at.ops {
+            if let Some(done) = store.fetch(tx, h.ops, k)? {
+                list.push(mut ops, (k, clone(done)))
+            }
+        } else if let Some(row) = store.fetch(tx, h.rows, k)? {
+            list.push(mut rows, (k, clone(row)))
+        }
+    }
+    Ok(CpCut(
+        rows: take rows,
+        ops: take ops,
+        pool: cp_meta(tx, h, CP_POOL)?,
+        seq: cp_meta(tx, h, CP_SEQ)?,
+    ))
+}
+
+fn cp_cut(
+    mut tx: store.Tx,
+    h: CpHandles,
+    author: runner.Caller,
+    take at: CpPageAt,
+) -> Result[CpCut, u32] {
+    Ok(cp_cut_tx(tx, h, at) ?=> |_| 1u32)
+}
+
+fn cp_place(mut r: CpRegistry) -> Result[(), runner.RegisterError] {
+    runner.transact_recovered(mut r, cp_cut, 4194304u64, runner.DEFAULT_STEPS * 64u64)?
+    runner.transact_recovered(mut r, cp_apply, 262144u64, runner.DEFAULT_STEPS * 4u64)?
+    runner.transact_recovered(mut r, cp_seed, 1048576u64, runner.DEFAULT_STEPS * 16u64)?
+    runner.transact_recovered(mut r, cp_read, 65536u64, runner.DEFAULT_STEPS)?
+    runner.transact_recovered(mut r, cp_lookup, 65536u64, runner.DEFAULT_STEPS)?
+    runner.transact_recovered(mut r, cp_total, 262144u64, runner.DEFAULT_STEPS * 16u64)?
+    runner.transact_recovered(mut r, cp_bulk_put, 4194304u64, runner.DEFAULT_STEPS * 64u64)?
+    runner.transact_recovered(mut r, cp_bulk_get, 4194304u64, runner.DEFAULT_STEPS * 4u64)
+}
+
+pub type CpModel {
+    rows: List[Option[CpRow]],
+    pool: u64,
+    seq: u64,
+}
+
+pub fn cp_model(s: CpSeed) -> CpModel {
+    let mut rows: List[Option[CpRow]] = list.with_capacity(s.keys)
+    for k in 0u64 .. s.keys {
+        list.push(
+            mut rows,
+            Some(CpRow(body: cp_body(k, 0u64, s.body), version: 0u64, units: s.units)),
+        )
+    }
+    CpModel(rows: take rows, pool: 0u64, seq: 0u64)
+}
+
+fn cp_slot(m: CpModel, k: u64) -> Option[CpRow] {
+    if k >= list.len(m.rows) {
+        return None
+    }
+    clone(m.rows[k])
+}
+
+fn cp_set(mut m: CpModel, k: u64, take row: Option[CpRow]) {
+    let _ = list.set(mut m.rows, k, take row)
+}
+
+pub fn cp_step(mut m: CpModel, op: CpOp) -> CpResult {
+    m.seq += 1u64
+    let seq = m.seq
+    match op {
+        CpMove(from, to, n) => match (cp_slot(m, from), cp_slot(m, to)) {
+            (Some(src), Some(dst)) => {
+                if from == to || src.units < n {
+                    return CpShort
+                }
+                cp_set(
+                    mut m,
+                    from,
+                    Some(CpRow(body: clone(src.body), version: seq, units: src.units - n)),
+                )
+                cp_set(
+                    mut m,
+                    to,
+                    Some(CpRow(body: clone(dst.body), version: seq, units: dst.units + n)),
+                )
+                CpMoved
+            },
+            _ => CpAbsent,
+        },
+        CpDrop(k) => match cp_slot(m, k) {
+            Some(row) => {
+                m.pool += row.units
+                cp_set(mut m, k, None)
+                CpDropped(row.units)
+            },
+            None => CpAbsent,
+        },
+        CpInsert(k, body) => match cp_slot(m, k) {
+            Some(_) => CpPresent,
+            None => {
+                let got = order.min(m.pool, CP_GRANT)
+                m.pool -= got
+                cp_set(mut m, k, Some(CpRow(body: clone(body), version: seq, units: got)))
+                CpInserted(got)
+            },
+        },
+        CpRewrite(k, body) => match cp_slot(m, k) {
+            Some(row) => {
+                cp_set(mut m, k, Some(CpRow(body: clone(body), version: seq, units: row.units)))
+                CpRewritten(seq)
+            },
+            None => CpAbsent,
+        },
+    }
+}
+
+pub type CpFate: send =
+    CpIntended
+    | CpAcked(CpResult)
+    | CpUnresolved
+    | CpNotApplied
+    | CpResolved(Option[CpDone])
+
+pub type CpEntry: send {
+    id: u64,
+    op: CpOp,
+    fate: CpFate,
+}
+
+pub type CpJournal: send {
+    entries: List[CpEntry],
+}
+
+pub fn cp_journal() -> CpJournal {
+    CpJournal(entries: list.new())
+}
+
+pub fn cp_intend(mut j: CpJournal, id: u64, op: CpOp) {
+    list.push(mut j.entries, CpEntry(id, op: clone(op), fate: CpIntended))
+}
+
+fn cp_entry_at(j: CpJournal, id: u64) -> Option[u64] {
+    let mut i = list.len(j.entries)
+    while i > 0u64 {
+        i -= 1u64
+        if j.entries[i].id == id {
+            return Some(i)
+        }
+    }
+    None
+}
+
+pub fn cp_settle(mut j: CpJournal, id: u64, take fate: CpFate) {
+    let Some(i) = cp_entry_at(j, id) else {
+        fail("competing place: settled an operation the journal never intended")
+    }
+    let op = clone(j.entries[i].op)
+    let _ = list.set(mut j.entries, i, CpEntry(id, op: take op, fate: take fate))
+}
+
+pub fn cp_unresolved(j: CpJournal) -> List[u64] {
+    let mut out: List[u64] = list.new()
+    for e in j.entries {
+        match e.fate {
+            CpIntended => list.push(mut out, e.id),
+            CpUnresolved => list.push(mut out, e.id),
+            _ => (),
+        }
+    }
+    take out
+}
+
+pub type CpCut: codec + send {
+    rows: List[(u64, CpRow)],
+    ops: List[(u64, CpDone)],
+    pool: u64,
+    seq: u64,
+}
+
+fn cp_same_row(a: CpRow, b: CpRow) -> bool {
+    a.body == b.body && a.version == b.version && a.units == b.units
+}
+
+fn cp_same_result(a: CpResult, b: CpResult) -> bool {
+    match (clone(a), clone(b)) {
+        (CpMoved, CpMoved) => true,
+        (CpShort, CpShort) => true,
+        (CpDropped(x), CpDropped(y)) => x == y,
+        (CpInserted(x), CpInserted(y)) => x == y,
+        (CpRewritten(x), CpRewritten(y)) => x == y,
+        (CpAbsent, CpAbsent) => true,
+        (CpPresent, CpPresent) => true,
+        _ => false,
+    }
+}
+
+fn cp_same_op(a: CpOp, b: CpOp) -> bool {
+    match (clone(a), clone(b)) {
+        (CpMove(f, t, n), CpMove(g, u, m)) => f == g && t == u && n == m,
+        (CpDrop(x), CpDrop(y)) => x == y,
+        (CpInsert(x, p), CpInsert(y, q)) => x == y && p == q,
+        (CpRewrite(x, p), CpRewrite(y, q)) => x == y && p == q,
+        _ => false,
+    }
+}
+
+pub type CpVerdict: send {
+    applied: u64,
+    resolved: u64,
+    reinserts: u64,
+    drops: u64,
+}
+
+// Resolves every unresolved id by its dedup key at the cut, then checks every key, body,
+// presence, version and result against a replay of the journal's applied operations.
+pub fn cp_verify(mut j: CpJournal, cut: CpCut, seed: CpSeed) -> Result[CpVerdict, String] {
+    let mut by_seq: List[Option[u64]] = list.filled(cut.seq + 1u64, None)
+    for at in 0u64 .. list.len(cut.ops) {
+        let (id, done) = clone(cut.ops[at])
+        let Some(i) = cp_entry_at(j, id) else {
+            return Error("operation \(id) has an effect the journal never intended")
+        }
+        if !cp_same_op(j.entries[i].op, done.op) {
+            return Error("operation \(id) applied a different intent")
+        }
+        if done.seq == 0u64 || done.seq > cut.seq {
+            return Error("operation \(id) carries sequence \(done.seq) past the cut's \(cut.seq)")
+        }
+        if let Some(_) = by_seq[done.seq] {
+            return Error("sequence \(done.seq) holds two logical effects")
+        }
+        let _ = list.set(mut by_seq, done.seq, Some(at))
+    }
+    let mut resolved = 0u64
+    for id in cp_unresolved(j) {
+        let mut found: Option[CpDone] = None
+        for (at, done) in cut.ops {
+            if at == id {
+                found = Some(clone(done))
+            }
+        }
+        cp_settle(mut j, id, CpResolved(take found))
+        resolved += 1u64
+    }
+    let mut applied = 0u64
+    for e in j.entries {
+        let mut stored: Option[CpDone] = None
+        for (at, done) in cut.ops {
+            if at == e.id {
+                stored = Some(clone(done))
+            }
+        }
+        match (clone(e.fate), clone(stored)) {
+            (CpAcked(said), Some(done)) => if !cp_same_result(said, done.result) {
+                return Error("operation \(e.id) was acknowledged with another result")
+            },
+            (CpAcked(_), None) => return Error("acknowledged operation \(e.id) is missing"),
+            (CpNotApplied, Some(_)) => return Error("refused operation \(e.id) took effect"),
+            (
+                CpResolved(Some(_)),
+                None
+            ) => return Error("operation \(e.id) vanished during reconciliation"),
+            (
+                CpResolved(None),
+                Some(_)
+            ) => return Error("operation \(e.id) appeared during reconciliation"),
+            (CpIntended, _) => return Error("operation \(e.id) stayed unresolved"),
+            (CpUnresolved, _) => return Error("operation \(e.id) stayed unresolved"),
+            _ => (),
+        }
+        if let Some(_) = stored {
+            applied += 1u64
+        }
+    }
+    let mut model = cp_model(seed)
+    let mut dropped: List[u64] = list.new()
+    let mut drops = 0u64
+    let mut reinserts = 0u64
+    for s in 1u64 .. cut.seq + 1u64 {
+        let Some(at) = by_seq[s] else {
+            return Error("sequence \(s) has no recorded operation")
+        }
+        let (id, done) = clone(cut.ops[at])
+        let want = cp_step(mut model, done.op)
+        if !cp_same_result(want, done.result) {
+            return Error("operation \(id) at sequence \(s) disagrees with the replay")
+        }
+        match (clone(done.op), clone(done.result)) {
+            (CpDrop(k), CpDropped(_)) => {
+                drops += 1u64
+                list.push(mut dropped, k)
+            },
+            (CpInsert(k, _), CpInserted(_)) => if list.contains(dropped, k) {
+                reinserts += 1u64
+            },
+            _ => (),
+        }
+    }
+    if model.pool != cut.pool {
+        return Error("the pool holds \(cut.pool) units; the replay says \(model.pool)")
+    }
+    let mut seen: List[bool] = list.filled(seed.keys, false)
+    for (k, row) in cut.rows {
+        let Some(want) = cp_slot(model, k) else {
+            return Error("key \(k) is present but the replay removed it")
+        }
+        if !cp_same_row(want, row) {
+            return Error("key \(k) differs from the replay in body, version or units")
+        }
+        seen[k] = true
+    }
+    for k in 0u64 .. seed.keys {
+        if !seen[k] && option.is_some(cp_slot(model, k)) {
+            return Error("key \(k) is missing but the replay keeps it")
+        }
+    }
+    let mut units = cut.pool
+    for (_, row) in cut.rows {
+        units += row.units
+    }
+    if units != seed.keys * seed.units {
+        return Error("the cut sums to \(units) units, not \(seed.keys * seed.units)")
+    }
+    Ok(CpVerdict(applied, resolved, reinserts, drops))
+}
+
+pub fn cp_read_cut(db: store.Db, h: CpHandles) -> Result[CpCut, store.Error] waits {
+    let r = store.reader(db)?
+    let snap = store.snapshot(db)
+    let mut rows: List[(u64, CpRow)] = list.new()
+    let mut walk = store.scan(r, snap, h.rows, Unbounded, Unbounded)?
+    while let Some(take row) = store.next(r, mut walk)? {
+        list.push(mut rows, take row)
+    }
+    let mut ops: List[(u64, CpDone)] = list.new()
+    let mut done = store.scan(r, snap, h.ops, Unbounded, Unbounded)?
+    while let Some(take op) = store.next(r, mut done)? {
+        list.push(mut ops, take op)
+    }
+    let pool = option.unwrap_or(store.get(r, snap, h.meta, CP_POOL)?, 0u64)
+    let seq = option.unwrap_or(store.get(r, snap, h.meta, CP_SEQ)?, 0u64)
+    Ok(CpCut(rows: take rows, ops: take ops, pool, seq))
+}
+
+pub type CpArrival: send =
+    CpWrite(CpAsk)
+    | CpPoint(u64)
+    | CpSum
+    | CpBulkWrite(CpBulk)
+    | CpBulkRead(u64)
+
+fn cp_next(x: u64) -> u64 {
+    let y = x ^ (x << 13u64)
+    let z = y ^ (y >> 7u64)
+    z ^ (z << 17u64)
+}
+
+pub fn cp_place_a(seed: u64, first_id: u64, count: u64, s: CpSeed) -> List[CpArrival] {
+    let mut out: List[CpArrival] = list.with_capacity(count)
+    let mut x = int.wrapping_mul(seed + 1u64, 0x2545F4914F6CDD1Du64)
+    for i in 0u64 .. count {
+        x = cp_next(x)
+        let k = (x >> 8u64) % s.keys
+        let other = (x >> 24u64) % s.keys
+        let id = first_id + i
+        let arrival = match x % 10u64 {
+            0u64 => CpWrite(CpAsk(id, op: CpDrop(k))),
+            1u64 => CpWrite(CpAsk(id, op: CpInsert(k, cp_body(k, id, s.body)))),
+            2u64 => CpWrite(CpAsk(id, op: CpInsert(other, cp_body(other, id, s.body)))),
+            3u64 => CpWrite(CpAsk(id, op: CpRewrite(k, cp_body(k, id, s.body)))),
+            4u64 => CpSum,
+            5u64 => CpPoint(k),
+            6u64 => CpPoint(other),
+            _ => CpWrite(CpAsk(id, op: CpMove(k, other, 1u64 + (x >> 40u64) % 20u64))),
+        }
+        list.push(mut out, take arrival)
+    }
+    take out
+}
+
+pub fn cp_place_b(seed: u64, volume: u64, point: u64, large: u64, spin: u64) -> List[CpArrival] {
+    let points = order.max(1u64, volume / 2u64 / order.max(point, 1u64))
+    let larges = order.max(1u64, volume / 2u64 / order.max(large, 1u64))
+    let mut out: List[CpArrival] = list.with_capacity(points + larges)
+    let mut x = int.wrapping_mul(seed + 7u64, 0x9E3779B97F4A7C15u64)
+    let mut written = 0u64
+    let mut read = 0u64
+    while written < larges || read < points {
+        if written < larges && (read >= points || written * large <= read * point) {
+            list.push(
+                mut out,
+                CpBulkWrite(CpBulk(key: written, body: cp_body(written, seed, large), spin)),
+            )
+            written += 1u64
+        } else {
+            x = cp_next(x)
+            list.push(mut out, CpBulkRead(x % larges))
+            read += 1u64
+        }
+    }
+    take out
+}
+
+pub fn cp_arrival_bytes(a: CpArrival) -> u64 {
+    match a {
+        CpWrite(ask) => match ask.op {
+            CpInsert(_, body) => list.len(body) + 16u64,
+            CpRewrite(_, body) => list.len(body) + 16u64,
+            _ => 32u64,
+        },
+        CpPoint(_) => 16u64,
+        CpSum => 16u64,
+        CpBulkWrite(w) => list.len(w.body) + 16u64,
+        CpBulkRead(_) => 16u64,
+    }
+}
+
+pub type CpOutcome: send = OnTime | Late | Refused | Failed | TimedOut | Missed
+
+pub type CpTally: send {
+    offered: u64,
+    on_time: u64,
+    late: u64,
+    refused: u64,
+    failed: u64,
+    timed_out: u64,
+    missed: u64,
+    useful_bytes: u64,
+    oldest_ns: u64,
+    waits: List[u64],
+}
+
+pub fn cp_tally() -> CpTally {
+    CpTally(
+        offered: 0u64,
+        on_time: 0u64,
+        late: 0u64,
+        refused: 0u64,
+        failed: 0u64,
+        timed_out: 0u64,
+        missed: 0u64,
+        useful_bytes: 0u64,
+        oldest_ns: 0u64,
+        waits: list.new(),
+    )
+}
+
+fn cp_count(mut t: CpTally, o: CpOutcome, wait_ns: u64, size: u64) {
+    match o {
+        OnTime => {
+            t.on_time += 1u64
+            t.useful_bytes += size
+        },
+        Late => {
+            t.late += 1u64
+        },
+        Refused => {
+            t.refused += 1u64
+        },
+        Failed => {
+            t.failed += 1u64
+        },
+        TimedOut => {
+            t.timed_out += 1u64
+        },
+        Missed => {
+            t.missed += 1u64
+            return
+        },
+    }
+    list.push(mut t.waits, wait_ns)
+}
+
+pub fn cp_accounted(t: CpTally) -> bool {
+    t.on_time + t.late + t.refused + t.failed + t.timed_out + t.missed == t.offered
+}
+
+pub fn cp_percentiles(t: CpTally) -> (u64, u64, u64) {
+    let mut s = clone(t.waits)
+    list.sort_ordered(mut s)
+    let n = list.len(s)
+    if n == 0u64 {
+        return (0u64, 0u64, 0u64)
+    }
+    (
+        s[order.min(n - 1u64, n * 500u64 / 1000u64)],
+        s[order.min(n - 1u64, n * 950u64 / 1000u64)],
+        s[order.min(n - 1u64, n * 990u64 / 1000u64)],
+    )
+}
+
+pub fn cp_report(place: String, arm: String, t: CpTally, elapsed_ns: u64) -> String {
+    let (p50, p95, p99) = cp_percentiles(t)
+    let rate = if elapsed_ns == 0u64 {
+        0u64
+    } else {
+        t.useful_bytes * 1000000000u64 / elapsed_ns
+    }
+    "CP place=\(place) arm=\(arm) offered=\(t.offered) on_time=\(t.on_time) late=\(t.late) refused=\(t.refused) failed=\(t.failed) timed_out=\(t.timed_out) missed=\(t.missed) p50_ns=\(p50) p95_ns=\(p95) p99_ns=\(p99) oldest_ns=\(t.oldest_ns) useful_bytes_per_s=\(rate)"
+}
+
+pub type CpLoad: send {
+    slo_ms: u64,
+    miss_ms: u64,
+    gap_us: u64,
+}
+
+type CpRunning {
+    task: Task[Result[runner.Ended, runner.StartError]],
+    stop: Sender[()],
+    phases: Receiver[runner.Phase],
+    status: Latest[runner.Status],
+    address: Addr,
+}
+
+type CpRun: send {
+    settings: runner.PlaceConfig[(), CpHandles, (), ()],
+    stop: Receiver[()],
+    status: Latest[runner.Status],
+    watch: Sender[Receiver[runner.Phase]],
+}
+
+fn cp_operate(take job: CpRun) -> Result[runner.Ended, runner.StartError] waits {
+    let CpRun(
+        settings: take settings,
+        stop: take stop,
+        status: take status,
+        watch: take watch,
+    ) = take job
+    runner.operate(take settings, take stop, status, Some(take watch))
+}
+
+pub type CpSizes: send {
+    checkpoint_bytes: u64,
+    group_commits: u32,
+}
+
+fn cp_settings(
+    dir: Dir,
+    sizes: CpSizes,
+    idle: Option[u64],
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    net: Net,
+    trace_sink: Telemetry,
+) -> runner.PlaceConfig[(), CpHandles, (), ()] {
+    let mut wire = runner.wire_defaults(65536u64, std.http_origin.native_origin())
+    wire.n_pool = 16777216u64
+    let mut supplied = store.default_settings()
+    supplied.resident_limit = Some(4194304u64)
+    supplied.checkpoint_bytes = Some(sizes.checkpoint_bytes)
+    supplied.pack_bytes = Some(65536u64)
+    supplied.group_bytes = Some(1048576u64)
+    supplied.group_commits = Some(sizes.group_commits)
+    ingress_fixture
+        .serving(runner.PlaceSetup(
+        backing: runner.disk_backing(dir),
+        sizes: take supplied,
+        selection: Reopen,
+        place: code.describe(cp_place),
+        n_place: 16777216u64,
+        schema: code.describe(cp_schema),
+        session: wire,
+        max_sessions: 4u64,
+        proxies: list.new(),
+        publisher_bytes: Some(1048576u64),
+        listen: Network(std.net.localhost(0u16)),
+        net: net,
+        tasks: tasks,
+        clock: clock,
+        random: random,
+        telemetry: trace_sink,
+        stop: runner.Stop(lag_ms: 0u64, grace_ms: 1000u64),
+        trigger_entries: runner.triggers.empty_entries(),
+        idle: idle,
+        http: None,
+        members: None,
+    ))
+}
+
+fn cp_start(
+    tasks: Tasks,
+    take settings: runner.PlaceConfig[(), CpHandles, (), ()],
+) -> Result[CpRunning, String] waits {
+    let plan = store.planned(Directory, 18446744073709551615u64, settings.sizes)
+        ?=> |_| "the Place cannot be sized"
+    let allowance = (runner.operate_bytes(settings) ?=> |_| "the Runner cannot be sized")
+        + (runner.front_bytes(settings) ?=> |_| "the front cannot be sized")
+        + runner.PLACE_KEEP
+        + settings.n_place
+        + store.planned_bytes(plan)
+    let (stop, stopping): (Sender[()], Receiver[()]) = channel.new(1u64)
+    let (
+        watch,
+        watching,
+    ): (Sender[Receiver[runner.Phase]], Receiver[Receiver[runner.Phase]]) = channel.new(1u64)
+    let status = runner.status_root() ?=> |_| "no status root"
+    let job = CpRun(
+        settings: take settings,
+        stop: take stopping,
+        status: latest.handle(status),
+        watch: take watch,
+    )
+    let run: fn(take CpRun) -> Result[runner.Ended, runner.StartError] waits = cp_operate
+    let running = task.try_spawn(tasks, bytes allowance, take job, run)
+        ?=> |_| "the Place does not fit"
+    let phases = channel.receive(watching) ?=> |_| "the Place exited before its phases"
+    while let Ok(phase) = channel.receive(phases) {
+        if let Ready = phase {
+            let address = option.unwrap(latest.read(status).addr)
+            return Ok(CpRunning(
+                task: take running,
+                stop: take stop,
+                phases: take phases,
+                status: take status,
+                address,
+            ))
+        }
+    }
+    match task.join(take running) {
+        Ok(Error(why)) => Error("the Place did not reach Ready: \(runner.start_text(why))"),
+        _ => Error("the Place did not reach Ready"),
+    }
+}
+
+fn cp_join(take p: CpRunning) -> Result[(), String] waits {
+    let CpRunning(task: take running, ..) = take p
+    match task.join(take running) {
+        Ok(Ok(Stopped(_))) => Ok(()),
+        Ok(Ok(Forced(_))) => Ok(()),
+        _ => Error("the Place did not stop"),
+    }
+}
+
+fn cp_stop(take p: CpRunning) -> Result[(), String] waits {
+    let _ = channel.try_send(p.stop, ())
+    cp_join(take p)
+}
+
+fn cp_crash(take p: CpRunning) waits {
+    let CpRunning(task: take running, ..) = take p
+    let _ = task.cancel_join(take running)
+}
+
+fn cp_store_id(p: CpRunning) -> (u64, u64) {
+    latest.read(p.status).store_id
+}
+
+fn cp_client(
+    tasks: Tasks,
+    net: Net,
+    clock: Clock,
+    random: Random,
+    address: Addr,
+    take token: Bytes,
+    lanes: u32,
+) -> Result[client.Client, String] waits {
+    let wanted = client.entry_keys(cp_place) ?=> |_| "no entry keys"
+    let source: runner.credential.Credential = runner.credential.fixed(fixture.token(take token))
+    Ok(
+        client.open(
+            tasks,
+            client.worker_cost(SocketWithProvider),
+            Tcp(net, address, b"127.0.0.1", "/hirsel"),
+            lanes,
+            clock,
+            random,
+            wanted,
+            std.wsock.defaults(std.http_origin.native_origin()),
+            take source,
+            None,
+            5000u64,
+        )
+            ?=> |_| "the client did not connect",
+    )
+}
+
+fn cp_call[A: codec, R: codec](
+    mut c: client.Client,
+    e: client.Callee[A, Result[R, u32]],
+    take a: A,
+) -> Result[R, String] waits {
+    match client.call(mut c, e, take a, CP_CALL_MS) {
+        Ok(client.Replied(answer: Returned(Ok(take v)), ..)) => Ok(take v),
+        Ok(
+            client.Replied(answer: Returned(Error(code)), ..),
+        ) => Error("the entry failed with \(code)"),
+        Ok(
+            client.Replied(answer: Refused(Overloaded), ..),
+        ) => Error("the call was refused as overloaded"),
+        Ok(
+            client.Replied(answer: Refused(Budget(_)), ..),
+        ) => Error("the call was refused over its budget"),
+        Ok(client.Replied(answer: Refused(_), ..)) => Error("the call was refused"),
+        Ok(client.Replied(answer: Failed(OutOfBytes(_)), ..)) => Error("the call ran out of bytes"),
+        Ok(client.Replied(answer: Failed(OutOfTime(_)), ..)) => Error("the call ran out of steps"),
+        Ok(
+            client.Replied(answer: Failed(ReplyMax(over)), ..),
+        ) => Error("the reply of \(over.size) bytes passed \(over.reply_max)"),
+        Ok(client.Replied(answer: Failed(_), ..)) => Error("the call faulted"),
+        Ok(_) => Error("the call was abandoned"),
+        Error(_) => Error("the call did not land"),
+    }
+}
+
+type CpFlight {
+    tag: u64,
+    due_ns: u64,
+    arrival: CpArrival,
+}
+
+// The open-loop driver for one or two Places sharing one clock. Arrivals for each Place are
+// spread `gap_us` apart from `start_ns`; a submission later than `miss_ms` is a generator miss
+// and never sent.
+pub type CpDrive {
+    a: List[CpArrival],
+    b: List[CpArrival],
+}
+
+type CpSide {
+    keys: u64,
+    tally: CpTally,
+    flights: List[CpFlight],
+    next: u64,
+    lane: u64,
+    lanes: u64,
+}
+
+fn cp_side(keys: u64, lanes: u64) -> CpSide {
+    CpSide(keys, tally: cp_tally(), flights: list.new(), next: 0u64, lane: 0u64, lanes)
+}
+
+fn cp_classify[R](
+    load: CpLoad,
+    take got: Result[client.Replied[Result[R, u32]], client.CallError],
+    wait_ns: u64,
+) -> (CpOutcome, Option[R], bool) {
+    match take got {
+        Ok(client.Replied(answer: Returned(Ok(take v)), ..)) => {
+            let o = if wait_ns <= load.slo_ms * 1000000u64 {
+                OnTime
+            } else {
+                Late
+            }
+            (o, Some(take v), false)
+        },
+        Ok(client.Replied(answer: Returned(Error(_)), ..)) => (Failed, None, true),
+        Ok(client.Replied(answer: Refused(_), ..)) => (Refused, None, true),
+        Ok(client.Replied(answer: Failed(_), ..)) => (Failed, None, true),
+        Ok(client.Replied(answer: Abandoned, ..)) => (TimedOut, None, false),
+        Error(Deadline(_)) => (TimedOut, None, false),
+        Error(_) => (TimedOut, None, false),
+    }
+}
+
+fn cp_land(
+    load: CpLoad,
+    mut side: CpSide,
+    mut j: CpJournal,
+    take done: client.Finished,
+    now_ns: u64,
+    total: u64,
+) -> Result[(), String] {
+    let tag = client.finished_tag(done)
+    let mut at: Option[u64] = None
+    for i in 0u64 .. list.len(side.flights) {
+        if side.flights[i].tag == tag {
+            at = Some(i)
+        }
+    }
+    let Some(i) = at else {
+        return Error("a call finished that was never started")
+    }
+    let flight = list.remove(mut side.flights, i)
+    let wait_ns = int.saturating_sub(now_ns, flight.due_ns)
+    let size = cp_arrival_bytes(flight.arrival)
+    match flight.arrival {
+        CpWrite(ask) => {
+            let (
+                o,
+                got,
+                refused,
+            ) = cp_classify(
+                load,
+                client.outcome_of(client.transact_entry(cp_apply), take done),
+                wait_ns,
+            )
+            match take got {
+                Some(take result) => cp_settle(mut j, ask.id, CpAcked(take result)),
+                None => if refused {
+                    cp_settle(mut j, ask.id, CpNotApplied)
+                } else {
+                    cp_settle(mut j, ask.id, CpUnresolved)
+                },
+            }
+            cp_count(mut side.tally, o, wait_ns, size)
+        },
+        CpPoint(_) => {
+            let (
+                o,
+                _,
+                _,
+            ) = cp_classify(
+                load,
+                client.outcome_of(client.transact_entry(cp_read), take done),
+                wait_ns,
+            )
+            cp_count(mut side.tally, o, wait_ns, size)
+        },
+        CpSum => {
+            let (
+                o,
+                got,
+                _,
+            ) = cp_classify(
+                load,
+                client.outcome_of(client.transact_entry(cp_total), take done),
+                wait_ns,
+            )
+            if let Some(seen) = got {
+                if seen.units != total {
+                    return Error(
+                        "a snapshot under load summed to \(seen.units) units, not \(total)",
+                    )
+                }
+            }
+            cp_count(mut side.tally, o, wait_ns, size)
+        },
+        CpBulkWrite(_) => {
+            let (
+                o,
+                _,
+                _,
+            ) = cp_classify(
+                load,
+                client.outcome_of(client.transact_entry(cp_bulk_put), take done),
+                wait_ns,
+            )
+            cp_count(mut side.tally, o, wait_ns, size)
+        },
+        CpBulkRead(_) => {
+            let (
+                o,
+                _,
+                _,
+            ) = cp_classify(
+                load,
+                client.outcome_of(client.transact_entry(cp_bulk_get), take done),
+                wait_ns,
+            )
+            cp_count(mut side.tally, o, wait_ns, size)
+        },
+    }
+    Ok(())
+}
+
+fn cp_send(
+    mut c: client.Client,
+    mut side: CpSide,
+    mut j: CpJournal,
+    take arrival: CpArrival,
+    due_ns: u64,
+    tag: u64,
+) -> bool waits {
+    let lane = side.lane % side.lanes
+    side.lane += 1u64
+    let started = match arrival {
+        CpWrite(ask) => {
+            cp_intend(mut j, ask.id, ask.op)
+            client.start(mut c, lane, client.transact_entry(cp_apply), clone(ask), CP_CALL_MS, tag)
+        },
+        CpPoint(k) => client.start(mut c, lane, client.transact_entry(cp_read), k, CP_CALL_MS, tag),
+        CpSum => client.start(
+            mut c,
+            lane,
+            client.transact_entry(cp_total),
+            side.keys,
+            CP_CALL_MS,
+            tag,
+        ),
+        CpBulkWrite(
+            w,
+        ) => client.start(
+            mut c,
+            lane,
+            client.transact_entry(cp_bulk_put),
+            clone(w),
+            CP_CALL_MS,
+            tag,
+        ),
+        CpBulkRead(
+            k,
+        ) => client.start(mut c, lane, client.transact_entry(cp_bulk_get), k, CP_CALL_MS, tag),
+    }
+    match started {
+        Ok(()) => {
+            list.push(mut side.flights, CpFlight(tag, due_ns, arrival: take arrival))
+            true
+        },
+        Error(_) => {
+            if let CpWrite(ask) = arrival {
+                cp_settle(mut j, ask.id, CpNotApplied)
+            }
+            false
+        },
+    }
+}
+
+fn cp_oldest(side: CpSide, now_ns: u64) -> u64 {
+    let mut oldest = 0u64
+    for f in side.flights {
+        oldest = order.max(oldest, int.saturating_sub(now_ns, f.due_ns))
+    }
+    oldest
+}
+
+fn cp_pump(
+    load: CpLoad,
+    mut c: client.Client,
+    mut side: CpSide,
+    mut j: CpJournal,
+    clock: Clock,
+    total: u64,
+) -> Result[(), String] waits {
+    while let Some(take done) = client.finished(mut c) {
+        cp_land(load, mut side, mut j, take done, host.mono_ns(clock), total)?
+    }
+    side.tally.oldest_ns = order.max(side.tally.oldest_ns, cp_oldest(side, host.mono_ns(clock)))
+    Ok(())
+}
+
+fn cp_drive(
+    load: CpLoad,
+    clock: Clock,
+    mut ca: client.Client,
+    mut side_a: CpSide,
+    take a: List[CpArrival],
+    mut cb: Option[client.Client],
+    mut side_b: CpSide,
+    take b: List[CpArrival],
+    mut j: CpJournal,
+    total: u64,
+) -> Result[(), String] waits {
+    let start = host.mono_ns(clock)
+    let gap = load.gap_us * 1000u64
+    let miss = load.miss_ms * 1000000u64
+    let mut ia = 0u64
+    let mut ib = 0u64
+    let na = list.len(a)
+    let nb = list.len(b)
+    let mut tag = 1u64
+    while ia < na || ib < nb {
+        let due_a = start + ia * gap
+        let due_b = start + ib * gap
+        let take_a = ia < na && (ib >= nb || due_a <= due_b)
+        let due = if take_a {
+            due_a
+        } else {
+            due_b
+        }
+        loop {
+            cp_pump(load, mut ca, mut side_a, mut j, clock, total)?
+            if let Some(mut cl) = cb {
+                cp_pump(load, mut cl, mut side_b, mut j, clock, total)?
+            }
+            let now = host.mono_ns(clock)
+            if now >= due {
+                break
+            }
+            host.sleep_until(clock, order.min(due, now + 200000u64))
+        }
+        let late = int.saturating_sub(host.mono_ns(clock), due)
+        if take_a {
+            let arrival = clone(a[ia])
+            ia += 1u64
+            side_a.tally.offered += 1u64
+            if late > miss {
+                if let CpWrite(ask) = arrival {
+                    cp_intend(mut j, ask.id, ask.op)
+                    cp_settle(mut j, ask.id, CpNotApplied)
+                }
+                cp_count(mut side_a.tally, Missed, 0u64, 0u64)
+            } else if !cp_send(mut ca, mut side_a, mut j, take arrival, due, tag) {
+                cp_count(mut side_a.tally, Missed, 0u64, 0u64)
+            }
+        } else {
+            let arrival = clone(b[ib])
+            ib += 1u64
+            side_b.tally.offered += 1u64
+            let mut sent = false
+            if let Some(mut cl) = cb {
+                sent = late <= miss && cp_send(mut cl, mut side_b, mut j, take arrival, due, tag)
+            }
+            if !sent {
+                cp_count(mut side_b.tally, Missed, 0u64, 0u64)
+            }
+        }
+        tag += 1u64
+    }
+    let until = host.mono_ns(clock) + CP_SETTLE_MS * 1000000u64
+    while !list.is_empty(side_a.flights) || !list.is_empty(side_b.flights) {
+        cp_pump(load, mut ca, mut side_a, mut j, clock, total)?
+        if let Some(mut cl) = cb {
+            cp_pump(load, mut cl, mut side_b, mut j, clock, total)?
+        }
+        if host.mono_ns(clock) > until {
+            return Error(
+                "in-flight work did not drain: A \(list.len(side_a.flights)), B \(list.len(side_b.flights))",
+            )
+        }
+        host.sleep_until(clock, host.mono_ns(clock) + 1000000u64)
+    }
+    Ok(())
+}
+
+// Reads the cut page by page over the keyspace and every journalled id; the caller has
+// stopped every writer.
+fn cp_paged_cut(mut c: client.Client, keys: u64, j: CpJournal) -> Result[CpCut, String] waits {
+    let mut last = 0u64
+    for e in j.entries {
+        last = order.max(last, e.id)
+    }
+    let mut rows: List[(u64, CpRow)] = list.new()
+    let mut ops: List[(u64, CpDone)] = list.new()
+    let mut pool = 0u64
+    let mut seq = 0u64
+    for (table, end) in [(false, keys), (true, last + 1u64)] {
+        let mut from = 0u64
+        while from < end {
+            let page = cp_call(mut c, client.transact_entry(cp_cut), CpPageAt(ops: table, from))?
+            pool = page.pool
+            seq = page.seq
+            for (k, row) in page.rows {
+                if k < keys {
+                    list.push(mut rows, (k, clone(row)))
+                }
+            }
+            for (k, done) in page.ops {
+                list.push(mut ops, (k, clone(done)))
+            }
+            from += CP_PAGE
+        }
+    }
+    Ok(CpCut(rows: take rows, ops: take ops, pool, seq))
+}
+
+pub fn cp_volume(arrivals: List[CpArrival]) -> u64 {
+    let mut n = 0u64
+    for a in arrivals {
+        n += cp_arrival_bytes(a)
+    }
+    n
+}
+
+fn cp_served_all(side: CpSide) -> Result[(), String] {
+    if !cp_accounted(side.tally) {
+        return Error("\(side.tally.offered) arrivals were offered but not all were accounted")
+    }
+    if side.tally.on_time + side.tally.late + side.tally.missed != side.tally.offered {
+        return Error(
+            "of \(side.tally.offered) arrivals \(side.tally.refused) were refused, \(side.tally.failed) failed and \(side.tally.timed_out) timed out",
+        )
+    }
+    Ok(())
+}
+
+@test
+fn competing_place_faults(
+    parent: Dir,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    net: Net,
+    trace_sink: Telemetry,
+) waits {
+    if let Error(why) = cp_faults(parent, clock, random, tasks, net, trace_sink) {
+        fail(take why)
+    }
+}
+
+fn cp_faults(
+    parent: Dir,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    net: Net,
+    trace_sink: Telemetry,
+) -> Result[(), String] waits {
+    let seed = CpSeed(keys: 16u64, units: 100u64, body: 32u64)
+    let total = seed.keys * seed.units
+    let load = CpLoad(slo_ms: 2000u64, miss_ms: 3000u64, gap_us: 1000u64)
+    let sizes = CpSizes(checkpoint_bytes: 1048576u64, group_commits: 4u32)
+    let mut name_a = string.with_capacity(host.TEMP_NAME_SPARE_BYTES)
+    let dir_a = host.mkdtemp(parent, mut name_a) ?=> |_| "no directory for Place A"
+    let mut name_b = string.with_capacity(host.TEMP_NAME_SPARE_BYTES)
+    let dir_b = host.mkdtemp(parent, mut name_b) ?=> |_| "no directory for Place B"
+    let token = ingress_fixture.credential(random)
+    let mut j = cp_journal()
+    let mut next = 1u64
+    let a = cp_start(tasks, cp_settings(dir_a, sizes, None, clock, random, tasks, net, trace_sink))?
+    let born = cp_store_id(a)
+    let mut ca = cp_client(tasks, net, clock, random, a.address, clone(token), 4u32)?
+    if cp_call(mut ca, client.transact_entry(cp_seed), clone(seed))? != seed.keys {
+        return Error("the seed did not write every key")
+    }
+    let mut none: Option[client.Client] = None
+    let mut alone = cp_side(seed.keys, 4u64)
+    let mut unused = cp_side(seed.keys, 1u64)
+    let first = cp_place_a(1u64, next, 120u64, seed)
+    next += 120u64
+    cp_drive(
+        load,
+        clock,
+        mut ca,
+        mut alone,
+        take first,
+        mut none,
+        mut unused,
+        list.new(),
+        mut j,
+        total,
+    )?
+    cp_served_all(alone)?
+    let b = cp_start(tasks, cp_settings(dir_b, sizes, None, clock, random, tasks, net, trace_sink))?
+    let mut cb = Some(cp_client(tasks, net, clock, random, b.address, clone(token), 4u32)?)
+    let mut side_a = cp_side(seed.keys, 4u64)
+    let mut side_b = cp_side(seed.keys, 4u64)
+    let shared = cp_place_a(2u64, next, 120u64, seed)
+    next += 120u64
+    let competing = cp_place_b(2u64, cp_volume(shared), seed.body, 4096u64, 2u64)
+    cp_drive(
+        load,
+        clock,
+        mut ca,
+        mut side_a,
+        take shared,
+        mut cb,
+        mut side_b,
+        take competing,
+        mut j,
+        total,
+    )?
+    cp_served_all(side_a)?
+    cp_served_all(side_b)?
+    if let Some(take c) = take cb {
+        client.close(take c)
+    }
+    let _ = channel.try_send(b.stop, ())
+    let mut draining = cp_side(seed.keys, 4u64)
+    let during = cp_place_a(3u64, next, 120u64, seed)
+    next += 120u64
+    cp_drive(
+        load,
+        clock,
+        mut ca,
+        mut draining,
+        take during,
+        mut none,
+        mut unused,
+        list.new(),
+        mut j,
+        total,
+    )?
+    cp_join(take b)?
+    cp_served_all(draining)?
+    client.close(take ca)
+    let relay = fixture.relay(tasks, net, a.address, clock, random) ?=> |_| "no relay"
+    let mut cr = cp_client(
+        tasks,
+        net,
+        clock,
+        random,
+        fixture.relay_address(relay),
+        clone(token),
+        1u32,
+    )?
+    fixture.relay_cut(relay)
+    let lost = CpAsk(id: next, op: CpRewrite(1u64, cp_body(1u64, next, seed.body)))
+    next += 1u64
+    cp_intend(mut j, lost.id, lost.op)
+    let Error(
+        Unsettled(_),
+    ) = client.call(mut cr, client.transact_entry(cp_apply), clone(lost), 2000u32) else {
+        return Error("a dropped commit reply left no unsettled call")
+    }
+    cp_settle(mut j, lost.id, CpUnresolved)
+    client.close(take cr)
+    fixture.relay_end(take relay)
+    cp_crash(take a)
+    let again = cp_start(
+        tasks,
+        cp_settings(dir_a, sizes, None, clock, random, tasks, net, trace_sink),
+    )?
+    if cp_store_id(again) != born {
+        return Error("the reopened Place serves another store")
+    }
+    let mut cc = cp_client(tasks, net, clock, random, again.address, clone(token), 4u32)?
+    let Some(kept) = cp_call(mut cc, client.transact_entry(cp_lookup), lost.id)? else {
+        return Error("the write whose reply was dropped did not commit")
+    }
+    let retried = cp_call(mut cc, client.transact_entry(cp_apply), clone(lost))?
+    if !cp_same_result(retried, kept.result) {
+        return Error("a retried write ran again under its dedup key")
+    }
+    cp_settle(mut j, lost.id, CpAcked(take retried))
+    client.close(take cc)
+    cp_stop(take again)?
+    let idle = cp_start(
+        tasks,
+        cp_settings(dir_a, sizes, Some(CP_IDLE_MS), clock, random, tasks, net, trace_sink),
+    )?
+    let mut ci = cp_client(tasks, net, clock, random, idle.address, clone(token), 4u32)?
+    let mut quiet = cp_side(seed.keys, 4u64)
+    let before = cp_place_a(4u64, next, 60u64, seed)
+    next += 60u64
+    cp_drive(
+        load,
+        clock,
+        mut ci,
+        mut quiet,
+        take before,
+        mut none,
+        mut unused,
+        list.new(),
+        mut j,
+        total,
+    )?
+    cp_served_all(quiet)?
+    client.close(take ci)
+    let CpRunning(task: take idling, stop: take held, ..) = take idle
+    let ended = task.join(take idling)
+    drop(take held)
+    match take ended {
+        Ok(Ok(Stopped(_))) => (),
+        Ok(Ok(Forced(n))) => return Error("the idle Place was forced with \(n) open"),
+        Ok(Ok(_)) => return Error("the idle Place ended unstarted or deposed"),
+        Ok(Error(why)) => return Error("the idle Place ended with: \(runner.start_text(why))"),
+        Error(_) => return Error("the idle Place task failed"),
+    }
+    let moved = "\(name_a)-moved"
+    host.rename_dir(parent, name_a, moved) ?=> |_| "the store directory did not move"
+    if let Ok(_) = host.open_dir(parent, name_a) {
+        return Error("the store directory still answers at its old name")
+    }
+    let dir_m = host.open_dir(parent, moved) ?=> |_| "the moved store directory does not open"
+    let relocated = cp_start(
+        tasks,
+        cp_settings(dir_m, sizes, None, clock, random, tasks, net, trace_sink),
+    )?
+    if cp_store_id(relocated) != born {
+        return Error("the relocated writer serves another store")
+    }
+    let mut cm = cp_client(tasks, net, clock, random, relocated.address, clone(token), 4u32)?
+    let mut after = cp_side(seed.keys, 4u64)
+    let last = cp_place_a(5u64, next, 120u64, seed)
+    cp_drive(
+        load,
+        clock,
+        mut cm,
+        mut after,
+        take last,
+        mut none,
+        mut unused,
+        list.new(),
+        mut j,
+        total,
+    )?
+    cp_served_all(after)?
+    let cut = cp_paged_cut(mut cm, seed.keys, j)?
+    client.close(take cm)
+    cp_stop(take relocated)?
+    let verdict = cp_verify(mut j, cut, seed)?
+    if verdict.drops == 0u64 || verdict.reinserts == 0u64 {
+        return Error("the run deleted \(verdict.drops) and reinserted \(verdict.reinserts) keys")
+    }
+    std.dir.remove_all(parent, name_b) ?=> |_| "Place B's directory was not removed"
+    std.dir.remove_all(parent, moved) ?=> |_| "Place A's directory was not removed"
+    Ok(())
+}
+
+const CP_PORT_BYTES: u64 = 262144u64
+
+const CP_MOUNT_BYTES: u64 = 33554432u64
+
+const CP_WRITER_BYTES: u64 = 100663296u64
+
+type CpMount: send {
+    image: std.sim.fs.Fs,
+    plan: std.sim.world.Plan,
+    clock: Clock,
+    port: Served[DirOp],
+    tap: Sender[std.sim.world.Receipt],
+    gates: Receiver[std.sim.fs.ServeGate],
+    ops: Latest[std.sim.fs.GateCounts],
+}
+
+fn cp_served(take m: CpMount) -> std.sim.fs.Fs waits {
+    let CpMount(
+        image: take saved,
+        plan: take scripted,
+        clock,
+        port: take port,
+        tap: take tap,
+        gates: take gates,
+        ops: take ops,
+    ) = take m
+    let mut image = take saved
+    let mut plan = take scripted
+    std.sim.fs.serve_tapped_gated(
+        mut image,
+        mut plan,
+        clock,
+        take port,
+        take tap,
+        take gates,
+        take ops,
+    )
+    take image
+}
+
+pub type CpMark: send = CpSent(u64) | CpAck(u64, CpResult) | CpCutAt(CpCut) | CpQuit(String)
+
+type CpWriter: send {
+    dir: Dir,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    seed: CpSeed,
+    asks: List[CpAsk],
+    fresh: bool,
+    marks: Sender[CpMark],
+    kill: Sender[bool],
+}
+
+fn cp_opening() -> store.Opening {
+    let mut o = store.writer_opening(Directory, 67108864u64, store.default_settings())
+    o.settings.resident_limit = Some(1048576u64)
+    o.settings.pack_bytes = Some(512u64)
+    o.settings.group_commits = Some(1u32)
+    o.settings.group_bytes = Some(1048576u64)
+    o
+}
+
+fn cp_write(w: CpWriter) -> Result[(), String] waits {
+    let mut db = store.open(w.tasks, w.dir, w.clock, w.random, cp_opening())
+        ?=> |e| "the store did not open: \(store.refusal_text(e))"
+    let mode: store.Mode = if w.fresh {
+        Migrate
+    } else {
+        Open
+    }
+    let h = store.bind_declaration(mut db, mode, cp_schema)
+        ?=> |e| "the schema did not bind: \(store.refusal_text(e))"
+    if w.fresh {
+        let seeded = store.run(
+            mut db,
+            None,
+            (store.copy_env(h), clone(w.seed)),
+            fn(mut tx, env) -> Result[u64, store.Error] {
+                cp_seed_tx(mut tx, env.0, env.1)
+            },
+        )
+            ?=> |_| "the seed did not run"
+        let Committed(done) = take seeded else {
+            return Error("the seed did not commit")
+        }
+        store.durable(mut db, done.ticket) ?=> |_| "the seed did not become durable"
+    }
+    for ask in w.asks {
+        channel.send(w.marks, CpSent(ask.id)) ?=> |_| "the journal closed"
+        let ran = store.run(
+            mut db,
+            None,
+            (store.copy_env(h), clone(ask)),
+            fn(mut tx, env) -> Result[CpResult, store.Error] {
+                cp_apply_tx(mut tx, env.0, env.1)
+            },
+        )
+            ?=> |_| "a write did not run"
+        let Committed(done) = take ran else {
+            return Error("a write did not commit")
+        }
+        store.durable(mut db, done.ticket) ?=> |_| "a write did not become durable"
+        channel.send(w.marks, CpAck(ask.id, clone(done.value))) ?=> |_| "the journal closed"
+    }
+    let cut = cp_read_cut(db, h) ?=> |_| "the cut did not read"
+    store.close(take db) ?=> |_| "the store did not close"
+    channel.send(w.marks, CpCutAt(take cut)) ?=> |_| "the journal closed"
+    Ok(())
+}
+
+fn cp_writer(take w: CpWriter) -> () waits {
+    if let Error(why) = cp_write(w) {
+        let _ = channel.send(w.marks, CpQuit(take why))
+    }
+    let _ = channel.send(w.kill, false)
+}
+
+type CpSupervised: send {
+    job: CpWriter,
+    tasks: Tasks,
+    kill: Receiver[bool],
+}
+
+// The writer runs as a child that a fired cut cancels at once, as a process dies at a power cut.
+fn cp_supervise(take s: CpSupervised) -> bool waits {
+    let CpSupervised(job: take job, tasks, kill: take kill) = take s
+    let mut child = task.spawn(tasks, bytes CP_WRITER_BYTES, take job, cp_writer)
+    if let Ok(true) = channel.receive(kill) {
+        task.cancel(mut child)
+        let _ = task.join(take child)
+        return true
+    }
+    let _ = task.join(take child)
+    false
+}
+
+type CpPhase {
+    image: std.sim.fs.Fs,
+    cut: bool,
+    barriers: u64,
+    sync_dirs: u64,
+    marks: List[CpMark],
+}
+
+fn cp_phase(
+    take image: std.sim.fs.Fs,
+    plan: u64,
+    seed: CpSeed,
+    asks: List[CpAsk],
+    fresh: bool,
+    stop: Option[u64],
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+) -> Result[CpPhase, String] waits {
+    let (dir, port) = provide.dir(bytes CP_PORT_BYTES)
+    let (
+        gate_tx,
+        gates,
+    ): (Sender[std.sim.fs.ServeGate], Receiver[std.sim.fs.ServeGate]) = channel.new(4u64)
+    let (
+        tap,
+        _taps,
+    ): (Sender[std.sim.world.Receipt], Receiver[std.sim.world.Receipt]) = channel.new(4096u64)
+    let ops = latest
+        .new(arc.new(std.sim.fs.GateCounts(all: 0, writes: 0, barriers: 0, sync_dirs: 0)))
+    let (kill_tx, kill): (Sender[bool], Receiver[bool]) = channel.new(4u64)
+    if let Some(k) = stop {
+        channel.send(
+            gate_tx,
+            ArmStop(after: k, scope: BarriersAndRenames, fired: channel.sender(kill_tx)),
+        )
+            ?=> |_| "the cut was not armed"
+    }
+    let mount = task.spawn(
+        tasks,
+        bytes CP_MOUNT_BYTES + CP_PORT_BYTES,
+        CpMount(
+            image: take image,
+            plan: std.sim.world.plan(plan),
+            clock,
+            port: take port,
+            tap: take tap,
+            gates: take gates,
+            ops: latest.handle(ops),
+        ),
+        cp_served,
+    )
+    let (marks_tx, marks): (Sender[CpMark], Receiver[CpMark]) = channel.new(1024u64)
+    let supervisor = task.spawn(
+        tasks,
+        bytes CP_WRITER_BYTES + 1048576u64,
+        CpSupervised(
+            job: CpWriter(
+                dir,
+                clock,
+                random,
+                tasks,
+                seed,
+                asks: clone(asks),
+                fresh,
+                marks: take marks_tx,
+                kill: take kill_tx,
+            ),
+            tasks,
+            kill: take kill,
+        ),
+        cp_supervise,
+    )
+    let cut = task.join(take supervisor) ?=> |_| "the supervisor failed"
+    let mut seen: List[CpMark] = list.new()
+    while let Ok(take mark) = channel.try_receive(marks) {
+        list.push(mut seen, take mark)
+    }
+    drop(take gate_tx)
+    let image = task.join(take mount) ?=> |_| "the mount failed"
+    let counts = latest.read(ops)
+    Ok(CpPhase(
+        image: take image,
+        cut,
+        barriers: counts.barriers,
+        sync_dirs: counts.sync_dirs,
+        marks: take seen,
+    ))
+}
+
+fn cp_quit(marks: List[CpMark]) -> Option[String] {
+    for m in marks {
+        if let CpQuit(why) = m {
+            return Some(clone(why))
+        }
+    }
+    None
+}
+
+fn cp_last_cut(marks: List[CpMark]) -> Option[CpCut] {
+    for m in marks {
+        if let CpCutAt(cut) = m {
+            return Some(clone(cut))
+        }
+    }
+    None
+}
+
+fn cp_ask_op(asks: List[CpAsk], id: u64) -> CpOp {
+    for a in asks {
+        if a.id == id {
+            return clone(a.op)
+        }
+    }
+    fail("competing place: a writer reported an operation it was never given")
+}
+
+fn cp_cut_case(
+    base: std.sim.fs.Fs,
+    seed: CpSeed,
+    asks: List[CpAsk],
+    stop: Option[u64],
+    plan: u64,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+) -> Result[(CpPhase, u64), String] waits {
+    let wrote = cp_phase(clone(base), plan, seed, asks, false, stop, clock, random, tasks)?
+    if !wrote.cut {
+        if let Some(why) = cp_quit(wrote.marks) {
+            return Error("the uncut writer stopped: \(why)")
+        }
+    }
+    let mut j = cp_journal()
+    for m in wrote.marks {
+        match m {
+            CpSent(id) => cp_intend(mut j, id, cp_ask_op(asks, id)),
+            CpAck(id, result) => cp_settle(mut j, id, CpAcked(clone(result))),
+            _ => (),
+        }
+    }
+    let CpPhase(image: take written, cut, barriers, sync_dirs, marks: take wrote_marks) = take wrote
+    let mut image = take written
+    let mut decisions = std.sim.world.plan(plan + 1000000u64)
+    std.sim.fs.crash(mut image, mut decisions)
+    let read = cp_phase(
+        take image,
+        plan + 2000000u64,
+        seed,
+        list.new(),
+        false,
+        None,
+        clock,
+        random,
+        tasks,
+    )?
+    let CpPhase(image: take reopened, cut: reread, marks: take read_marks, ..) = take read
+    if reread {
+        return Error("the reopen was cut")
+    }
+    if let Some(why) = cp_quit(read_marks) {
+        return Error("the reopen stopped: \(why)")
+    }
+    let Some(found) = cp_last_cut(read_marks) else {
+        return Error("the reopen read no cut")
+    }
+    let verdict = cp_verify(mut j, found, seed)?
+    Ok((
+        CpPhase(image: take reopened, cut, barriers, sync_dirs, marks: take wrote_marks),
+        verdict.resolved,
+    ))
+}
+
+// Cuts the writer before each publication rename, file barrier and directory barrier in turn.
+// Every cut before the last barrier must fire, the one past it must not, and each reopen must
+// agree with the journal key by key.
+@test
+fn competing_place_barrier_cuts(clock: Clock, random: Random, tasks: Tasks) waits {
+    if let Error(why) = cp_barrier_cuts(clock, random, tasks) {
+        fail(take why)
+    }
+}
+
+fn cp_barrier_cuts(clock: Clock, random: Random, tasks: Tasks) -> Result[(), String] waits {
+    let seed = CpSeed(keys: 8u64, units: 50u64, body: 24u64)
+    let mut asks: List[CpAsk] = list.new()
+    for a in cp_place_a(7u64, 1u64, 40u64, seed) {
+        if let CpWrite(ask) = a {
+            list.push(mut asks, clone(ask))
+        }
+    }
+    let init = cp_phase(std.sim.fs.new(), 1u64, seed, list.new(), true, None, clock, random, tasks)?
+    let CpPhase(image: take base, marks: take seeded, ..) = take init
+    if let Some(why) = cp_quit(seeded) {
+        return Error("the seed phase stopped: \(why)")
+    }
+    let (whole, _) = cp_cut_case(base, seed, asks, None, 2u64, clock, random, tasks)?
+    if whole.cut {
+        return Error("the uncut write phase was cut")
+    }
+    let total = whole.barriers
+    if total == 0u64 || whole.sync_dirs == 0u64 {
+        return Error(
+            "the write phase crossed \(total) barriers and \(whole.sync_dirs) directory barriers",
+        )
+    }
+    let mut resolved = 0u64
+    for k in 0u64 .. total + 1u64 {
+        let (
+            case,
+            settled,
+        ) = cp_cut_case(base, seed, asks, Some(k), 3u64 + k, clock, random, tasks)
+            ?=> |e| "cut \(k) of \(total): \(e)"
+        if k < total && !case.cut {
+            return Error("cut \(k) of \(total) barriers was not reached")
+        }
+        if k == total && case.cut {
+            return Error("cut \(k) past the last barrier fired")
+        }
+        resolved += settled
+    }
+    if resolved == 0u64 {
+        return Error("no cut left a write to reconcile by its dedup key")
+    }
+    Ok(())
+}
+
+pub type CpBench: send {
+    arm: String,
+    arrivals: u64,
+    seed: u64,
+    keys: u64,
+    units: u64,
+    body: u64,
+    large: u64,
+    spin: u64,
+    gap_us: u64,
+    slo_ms: u64,
+    miss_ms: u64,
+    checkpoint_bytes: u64,
+    group_commits: u64,
+    lanes: u64,
+}
+
+pub const CP_USAGE: String =
+    "usage: alone|together|drain|b [--arrivals N] [--seed N] [--keys N] [--units N] [--body N] [--large N] [--spin N] [--gap-us N] [--slo-ms N] [--miss-ms N] [--checkpoint-bytes N] [--group-commits N] [--lanes N]"
+
+pub fn cp_bench_args(words: List[String]) -> Result[CpBench, String] {
+    if list.is_empty(words) {
+        return Error(CP_USAGE)
+    }
+    let arm = clone(words[0])
+    if arm != "alone" && arm != "together" && arm != "drain" && arm != "b" {
+        return Error("unknown arm \(arm); \(CP_USAGE)")
+    }
+    let mut b = CpBench(
+        arm: take arm,
+        arrivals: 2000u64,
+        seed: 1u64,
+        keys: 256u64,
+        units: 100u64,
+        body: 128u64,
+        large: 65536u64,
+        spin: 0u64,
+        gap_us: 500u64,
+        slo_ms: 50u64,
+        miss_ms: 1000u64,
+        checkpoint_bytes: 4194304u64,
+        group_commits: 8u64,
+        lanes: 8u64,
+    )
+    let mut i = 1u64
+    while i < list.len(words) {
+        if i + 1u64 >= list.len(words) {
+            return Error("\(words[i]) takes a value; \(CP_USAGE)")
+        }
+        let parsed: Result[u64, ParseError] = int.parse(words[i + 1u64])
+        let Ok(n) = parsed else {
+            return Error("\(words[i]) takes a number, not \(words[i + 1u64])")
+        }
+        let flag = words[i]
+        if flag == "--arrivals" {
+            b.arrivals = n
+        } else if flag == "--seed" {
+            b.seed = n
+        } else if flag == "--keys" {
+            b.keys = n
+        } else if flag == "--units" {
+            b.units = n
+        } else if flag == "--body" {
+            b.body = n
+        } else if flag == "--large" {
+            b.large = n
+        } else if flag == "--spin" {
+            b.spin = n
+        } else if flag == "--gap-us" {
+            b.gap_us = n
+        } else if flag == "--slo-ms" {
+            b.slo_ms = n
+        } else if flag == "--miss-ms" {
+            b.miss_ms = n
+        } else if flag == "--checkpoint-bytes" {
+            b.checkpoint_bytes = n
+        } else if flag == "--group-commits" {
+            b.group_commits = n
+        } else if flag == "--lanes" {
+            b.lanes = n
+        } else {
+            return Error("unknown flag \(flag); \(CP_USAGE)")
+        }
+        i += 2u64
+    }
+    if b.keys < 2u64
+        || b.lanes == 0u64
+        || b.lanes > 64u64
+        || b.group_commits == 0u64
+        || b.group_commits > 1024u64 {
+        return Error("--keys needs at least 2, --lanes 1 to 64 and --group-commits 1 to 1024")
+    }
+    Ok(take b)
+}
+
+fn cp_line(out: Stdout, line: String) waits {
+    let _ = stdout.write(out, "\(line)\n")
+}
+
+fn cp_words(text: String) -> List[String] {
+    let mut words: List[String] = list.new()
+    let mut rest = string.from(text)
+    loop {
+        match string.split_once(rest, " ") {
+            Some((w, tail)) => {
+                if w != "" {
+                    list.push(mut words, string.from(w))
+                }
+                rest = string.from(tail)
+            },
+            None => {
+                if rest != "" {
+                    list.push(mut words, take rest)
+                }
+                return words
+            },
+        }
+    }
+}
+
+fn cp_case(
+    spec: String,
+    parent: Dir,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    net: Net,
+    trace_sink: Telemetry,
+    out: Stdout,
+) waits {
+    let b = match cp_bench_args(cp_words(spec)) {
+        Ok(b) => b,
+        Error(why) => fail(take why),
+    }
+    match cp_bench_run(b, parent, clock, random, tasks, net, trace_sink, out) {
+        Ok(line) => cp_line(out, take line),
+        Error(why) => {
+            cp_line(out, "CHECK fail \(why)")
+            fail(take why)
+        },
+    }
+}
+
+@test
+fn competing_place_release(
+    parent: Dir,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    net: Net,
+    trace_sink: Telemetry,
+    out: Stdout,
+) waits {
+    cp_case(
+        "together --arrivals 200 --keys 16 --units 100 --body 64 --large 8192",
+        parent,
+        clock,
+        random,
+        tasks,
+        net,
+        trace_sink,
+        out,
+    )
+}
+
+@test
+fn competing_place_alone(
+    parent: Dir,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    net: Net,
+    trace_sink: Telemetry,
+    out: Stdout,
+) waits {
+    cp_case("alone", parent, clock, random, tasks, net, trace_sink, out)
+}
+
+@test
+fn competing_place_together(
+    parent: Dir,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    net: Net,
+    trace_sink: Telemetry,
+    out: Stdout,
+) waits {
+    cp_case("together", parent, clock, random, tasks, net, trace_sink, out)
+}
+
+@test
+fn competing_place_drain(
+    parent: Dir,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    net: Net,
+    trace_sink: Telemetry,
+    out: Stdout,
+) waits {
+    cp_case("drain", parent, clock, random, tasks, net, trace_sink, out)
+}
+
+@test
+fn competing_place_b(
+    parent: Dir,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    net: Net,
+    trace_sink: Telemetry,
+    out: Stdout,
+) waits {
+    cp_case("b", parent, clock, random, tasks, net, trace_sink, out)
+}
+
+@test
+fn competing_place_compute(
+    parent: Dir,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    net: Net,
+    trace_sink: Telemetry,
+    out: Stdout,
+) waits {
+    cp_case("together --spin 4", parent, clock, random, tasks, net, trace_sink, out)
+}
+
+@test
+fn competing_place_maintenance(
+    parent: Dir,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    net: Net,
+    trace_sink: Telemetry,
+    out: Stdout,
+) waits {
+    cp_case(
+        "together --checkpoint-bytes 1048576",
+        parent,
+        clock,
+        random,
+        tasks,
+        net,
+        trace_sink,
+        out,
+    )
+}
+
+@test
+fn competing_place_burst(
+    parent: Dir,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    net: Net,
+    trace_sink: Telemetry,
+    out: Stdout,
+) waits {
+    cp_case("together --gap-us 100", parent, clock, random, tasks, net, trace_sink, out)
+}
+
+fn cp_bench_run(
+    b: CpBench,
+    parent: Dir,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    net: Net,
+    trace_sink: Telemetry,
+    out: Stdout,
+) -> Result[String, String] waits {
+    let seed = CpSeed(keys: b.keys, units: b.units, body: b.body)
+    let total = seed.keys * seed.units
+    let load = CpLoad(slo_ms: b.slo_ms, miss_ms: b.miss_ms, gap_us: b.gap_us)
+    let sizes = CpSizes(
+        checkpoint_bytes: b.checkpoint_bytes,
+        group_commits: int.narrow(b.group_commits),
+    )
+    let lanes: u32 = int.narrow(b.lanes)
+    let token = ingress_fixture.credential(random)
+    let mut j = cp_journal()
+    let mut none: Option[client.Client] = None
+    let mut name_a = string.with_capacity(host.TEMP_NAME_SPARE_BYTES)
+    let dir_a = host.mkdtemp(parent, mut name_a) ?=> |_| "no directory for Place A"
+    let mut name_b = string.with_capacity(host.TEMP_NAME_SPARE_BYTES)
+    let dir_b = host.mkdtemp(parent, mut name_b) ?=> |_| "no directory for Place B"
+    let stream_a = cp_place_a(b.seed, 1u64, b.arrivals, seed)
+    let volume = cp_volume(stream_a)
+    let stream_b = cp_place_b(b.seed, volume, b.body, b.large, b.spin)
+    let mut verdict = string.from("")
+    if b.arm == "b" {
+        let pb = cp_start(
+            tasks,
+            cp_settings(dir_b, sizes, None, clock, random, tasks, net, trace_sink),
+        )?
+        let mut cb = cp_client(tasks, net, clock, random, pb.address, clone(token), lanes)?
+        let mut side_b = cp_side(seed.keys, b.lanes)
+        let mut empty = cp_side(seed.keys, 1u64)
+        let mut nothing: Option[client.Client] = None
+        let start = host.mono_ns(clock)
+        cp_drive(
+            load,
+            clock,
+            mut cb,
+            mut side_b,
+            take stream_b,
+            mut nothing,
+            mut empty,
+            list.new(),
+            mut j,
+            total,
+        )?
+        cp_line(out, cp_report("B", "b", side_b.tally, host.mono_ns(clock) - start))
+        client.close(take cb)
+        cp_stop(take pb)?
+        verdict = "CHECK ok accounted=\(cp_accounted(side_b.tally))"
+    } else {
+        let pa = cp_start(
+            tasks,
+            cp_settings(dir_a, sizes, None, clock, random, tasks, net, trace_sink),
+        )?
+        let mut ca = cp_client(tasks, net, clock, random, pa.address, clone(token), lanes)?
+        let _ = cp_call(mut ca, client.transact_entry(cp_seed), clone(seed))?
+        let mut side_a = cp_side(seed.keys, b.lanes)
+        let mut side_b = cp_side(seed.keys, b.lanes)
+        let mut accounted = true
+        if b.arm == "alone" {
+            let start = host.mono_ns(clock)
+            cp_drive(
+                load,
+                clock,
+                mut ca,
+                mut side_a,
+                take stream_a,
+                mut none,
+                mut side_b,
+                list.new(),
+                mut j,
+                total,
+            )?
+            cp_line(out, cp_report("A", "alone", side_a.tally, host.mono_ns(clock) - start))
+            accounted = cp_accounted(side_a.tally)
+        } else {
+            let pb = cp_start(
+                tasks,
+                cp_settings(dir_b, sizes, None, clock, random, tasks, net, trace_sink),
+            )?
+            let mut cb = Some(
+                cp_client(tasks, net, clock, random, pb.address, clone(token), lanes)?,
+            )
+            let start = host.mono_ns(clock)
+            cp_drive(
+                load,
+                clock,
+                mut ca,
+                mut side_a,
+                take stream_a,
+                mut cb,
+                mut side_b,
+                take stream_b,
+                mut j,
+                total,
+            )?
+            let elapsed = host.mono_ns(clock) - start
+            cp_line(out, cp_report("A", "together", side_a.tally, elapsed))
+            cp_line(out, cp_report("B", "together", side_b.tally, elapsed))
+            accounted = cp_accounted(side_a.tally) && cp_accounted(side_b.tally)
+            if let Some(take c) = take cb {
+                client.close(take c)
+            }
+            if b.arm == "drain" {
+                let _ = channel.try_send(pb.stop, ())
+                let mut draining = cp_side(seed.keys, b.lanes)
+                let mut unused = cp_side(seed.keys, 1u64)
+                let more = cp_place_a(b.seed + 1u64, b.arrivals + 1u64, b.arrivals, seed)
+                let begun = host.mono_ns(clock)
+                cp_drive(
+                    load,
+                    clock,
+                    mut ca,
+                    mut draining,
+                    take more,
+                    mut none,
+                    mut unused,
+                    list.new(),
+                    mut j,
+                    total,
+                )?
+                cp_line(out, cp_report("A", "drain", draining.tally, host.mono_ns(clock) - begun))
+                accounted = accounted && cp_accounted(draining.tally)
+                cp_join(take pb)?
+            } else {
+                cp_stop(take pb)?
+            }
+        }
+        let cut = cp_paged_cut(mut ca, seed.keys, j)?
+        client.close(take ca)
+        cp_stop(take pa)?
+        let v = cp_verify(mut j, cut, seed)?
+        verdict = "CHECK ok accounted=\(accounted) applied=\(v.applied) resolved=\(v.resolved) drops=\(v.drops) reinserts=\(v.reinserts)"
+    }
+    std.dir.remove_all(parent, name_a) ?=> |_| "Place A's directory was not removed"
+    std.dir.remove_all(parent, name_b) ?=> |_| "Place B's directory was not removed"
+    Ok(take verdict)
+}
