@@ -1,0 +1,210 @@
+fn patterns(group: u64) -> List[String] {
+    if group == 0 {
+        return ["1.", "2.", "3.", "4.", "5."]
+    }
+    if group == 3 {
+        return ["7."]
+    }
+    if group == 4 {
+        return ["9."]
+    }
+    let mut parts: List[String] = []
+    let (start, end) = if group == 1 {
+        (1u64, 12u64)
+    } else {
+        (12u64, 24u64)
+    }
+    for i in start .. end {
+        list.push(mut parts, "6.\(i).")
+    }
+    take parts
+}
+
+fn configuration(port: u16, group: u64) -> String {
+    let mut cases: List[String] = []
+    for prefix in patterns(group) {
+        list.push(mut cases, "\(prefix)*")
+    }
+    let server: doc.json.Value = Obj([
+        ("url", Str("ws://127.0.0.1:\(port)/hirsel")),
+        ("agent", Str("Hirsel-W2")),
+        ("protocols", doc.json.strs(["hirsel.17"])),
+    ])
+    doc
+        .json
+        .compact(Obj([
+        ("outdir", Str("/reports/\(group)/results")),
+        ("servers", Arr([take server])),
+        ("cases", doc.json.strs(cases)),
+        ("exclude-cases", Arr([])),
+        ("exclude-agent-cases", Obj([])),
+    ]))
+}
+
+fn ready(clock: Clock, take output: ReadHalf) -> Result[u16, String] waits {
+    let mut pipe = take output
+    let mut buf: Bytes = list.with_capacity(64)
+    let until = At(clock, std.clock.deadline_after_ms(host.mono_ns(clock), 8000))
+    while list.len(buf) < 64 {
+        let n = host.recv_bounded(mut pipe, mut buf, 1, until) ?=> |_| "cannot read echo port"
+        if n == 0 {
+            break
+        }
+        if buf[list.len(buf) - 1] == b'\n' {
+            let line = string.lossy_utf8(buf)
+            let Some(word) = string.strip_prefix(line, "listening ") else {
+                break
+            }
+            let port: u16 = int.parse(string.trim(word)) ?=> |_| "invalid echo port"
+            if port != 0 {
+                return Ok(port)
+            }
+            break
+        }
+    }
+    Error("echo failed to announce its port")
+}
+
+fn run(
+    d: Dir,
+    argv: Args,
+    out: Stdout,
+    x: Exec,
+    tasks: Tasks,
+    clock: Clock,
+) -> Result[(), String] waits {
+    let Some(anchor) = args.get(argv, 0) else {
+        return Error("expected suite container")
+    }
+    let child = exec.spawn(
+        x,
+        Launch(
+            program: "echo",
+            args: [],
+            env: [],
+            dir: "work",
+            path: "",
+            io: Streams(stdin: Discard, stdout: Piped, stderr: Discard),
+        ),
+    )
+        ?=> |_| "cannot launch echo"
+    let Spawned(take endpoint, _, Some(take output), _) = take child else {
+        return Error("missing echo output")
+    }
+    let mut server = take endpoint
+    let port = ready(clock, take output)?
+    for group in 0u64 .. 5 {
+        std.dir.create_dir(d, "\(group)") ?=> |_| "expected fresh report directory"
+        std.file.write(d, "\(group)/config.json", string.as_bytes(configuration(port, group)))
+            ?=> |_| "cannot write suite config"
+        let cmd = tool.command.new(
+            "docker",
+            "work",
+            [
+                "exec",
+                clone(anchor),
+                "wstest",
+                "-m",
+                "fuzzingclient",
+                "-s", "/reports/\(group)/config.json",
+            ],
+        )
+        let reply = tool.command.run(
+            tasks,
+            x,
+            cmd,
+            tool.command.Limits(stdout: 16777216, stderr: 4194304),
+            Never,
+        )?
+        std.file.write(d, "\(group)/suite.log", string.as_bytes(reply.out))
+            ?=> |_| "cannot save suite log"
+        let _ = tool.command.success("wstest", take reply)?
+        let count = check(d, group)?
+        stdout.write_line(out, "group \(group) passed \(count) cases") ?=> |_| "cannot report"
+    }
+    let _ = exec.signal(mut server, SigTerm)
+    let _ = exec.wait(mut server, Never) ?=> |_| "cannot reap echo"
+    Ok(())
+}
+
+pub fn main(
+    d: Dir,
+    argv: Args,
+    out: Stdout,
+    err: Stderr,
+    x: Exec,
+    tasks: Tasks,
+    clock: Clock,
+) -> Result[(), Exit] waits {
+    if let Error(why) = run(d, argv, out, x, tasks, clock) {
+        let _ = stderr.write_line(err, why)
+        return Error(Exit(status: 1))
+    }
+    Ok(())
+}
+
+// UTF-8 test transcripts contain intentionally unpaired surrogate escapes.
+// The suite publishes both verdicts for every case in its separate JSON index.
+fn verify(raw: String, group: u64, reports: List[String]) -> Result[u64, String] {
+    let Obj(rows) = doc.json.project(raw, ["Hirsel-W2"])? else {
+        return Error("missing case index")
+    }
+    if list.len(rows) != list.len(reports) {
+        return Error("case file count differs from the suite index")
+    }
+    let prefixes = patterns(group)
+    let mut seen: List[String] = []
+    let mut files: List[String] = []
+    for (id, row) in rows {
+        let Some(take file) = doc.json.str_at(row, "reportfile") else {
+            return Error("missing report for \(id)")
+        }
+        if !list.contains(reports, file) || list.contains(files, file) {
+            return Error("missing or repeated report \(file)")
+        }
+        list.push(mut files, take file)
+        for key in ["behavior", "behaviorClose"] {
+            let Some(take value) = doc.json.str_at(row, key) else {
+                return Error("\(id) missing \(key)")
+            }
+            if value != "OK" && value != "INFORMATIONAL" {
+                return Error("\(id) \(key) = \(value)")
+            }
+        }
+        let mut matched = false
+        for prefix in prefixes {
+            if string.starts_with(id, prefix) && string.byte_len(id) > string.byte_len(prefix) {
+                if !list.contains(seen, prefix) {
+                    list.push(mut seen, clone(prefix))
+                }
+                matched = true
+                break
+            }
+        }
+        if !matched {
+            return Error("unexpected case \(id)")
+        }
+    }
+    for prefix in prefixes {
+        if !list.contains(seen, prefix) {
+            return Error("no verdicts for \(prefix)*")
+        }
+    }
+    Ok(list.len(rows))
+}
+
+fn check(d: Dir, group: u64) -> Result[u64, String] waits {
+    let root = "\(group)/results"
+    let mut files: List[std.dir.Entry] = []
+    std.dir.list(d, mut files, Some(clone(root))) ?=> |_| "cannot list \(root)"
+    let mut reports: List[String] = []
+    for file in files {
+        if string.ends_with(file.name, ".json") && file.name != "index.json" {
+            list.push(mut reports, clone(file.name))
+        }
+    }
+    let mut raw = string.new()
+    std.file.read_string_bounded(d, mut raw, "\(root)/index.json", 16777216)
+        ?=> |_| "cannot read case index"
+    verify(raw, group, reports)
+}
