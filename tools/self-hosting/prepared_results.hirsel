@@ -276,6 +276,11 @@ fn replay_refusal(p: Prepared) -> Option[String] {
     let Tests(_, _, opts) = view p.invocation else {
         return None
     }
+    if option.is_some(opts.controls.reactor) {
+        if let Error(take why) = test_controls.reactor_platform(host_triple()) {
+            return Some(take why)
+        }
+    }
     test_controls.replay_refusal(opts.controls.sim, p.image, opts.controls.drift)
 }
 
@@ -522,6 +527,10 @@ fn dispatch_suite(
     if limit > total {
         limit = total
     }
+    if option.is_some(opts.controls.reactor) {
+        limit = 1
+    }
+    let mut held: Option[(Dir, String)] = None
     let limit_ns: Option[u64] = match timeout_secs {
         Some(secs) => Some(
             if secs > 86400000u64 {
@@ -553,7 +562,7 @@ fn dispatch_suite(
                 )
                 continue
             }
-            if let Some(store) = view p.store {
+            if let Some(store) = view p.store && !option.is_some(opts.controls.reactor) {
                 if let Some(
                     take hit,
                 ) = cached_pass(store, names[idx], opts.inputs.laws, timeout_secs)? {
@@ -562,14 +571,37 @@ fn dispatch_suite(
                     continue
                 }
             }
-            let argv = test_control_args(
-                test_argv(p, names, idx, seed)?,
-                sim_controls(opts, seed)?,
-            )?
-            let (
-                take proc,
-                take item,
-            ) = spawn_test(p, idx, names[idx], argv, seed != None, mut progress, first + idx)?
+            let base = test_argv(p, names, idx, seed)?
+            let mut controls = sim_controls(opts, seed)?
+            if let Some(kind) = view opts.controls.reactor {
+                if seed != None {
+                    let why = "--require-reactor-reuse runs only unseeded tests"
+                    event(mut progress, first + idx, "executed")?
+                    let _ = list.set(mut slots, idx, Some(refused_row(names[idx], why)))
+                    continue
+                }
+                let mut name = string.with_capacity(13 + host.TEMP_NAME_SPARE_BYTES)
+                string.push(mut name, ".hirsel-test-")
+                let dir = std.dir.create_temp(p.workspace, mut name) ?=> |_| Other(5)
+                controls = test_controls.reactor_env(kind, "\(name)/report")
+                held = Some((dir, take name))
+            }
+            let argv = test_control_args(base, controls)
+            let spawned = match argv {
+                Ok(
+                    argv,
+                ) => spawn_test(p, idx, names[idx], argv, seed != None, mut progress, first + idx),
+                Error(why) => Error(why),
+            }
+            let (take proc, take item) = match spawned {
+                Ok(take pair) => take pair,
+                Error(why) => {
+                    if let Some((_, name)) = replace(mut held, None) {
+                        let _ = std.dir.remove_all(p.workspace, name)
+                    }
+                    return Error(why)
+                },
+            }
             list.push(mut procs, take proc)
             list.push(mut active, take item)
         }
@@ -635,6 +667,7 @@ fn dispatch_suite(
                 first + idx,
             )?
             observed(mut row, opts, mut progress)
+            reactor_check(p, opts, mut row, mut held, mut progress)?
             let _ = list.set(mut slots, idx, Some(take row))
             if list.is_empty(procs) {
                 break
@@ -673,6 +706,7 @@ fn dispatch_suite(
                         first + idx,
                     )?
                     observed(mut row, opts, mut progress)
+                    reactor_check(p, opts, mut row, mut held, mut progress)?
                     let _ = list.set(mut slots, idx, Some(take row))
                 } else {
                     i += 1
@@ -687,6 +721,48 @@ fn dispatch_suite(
         list.push(mut rows, take row)
     }
     Ok(Some(take rows))
+}
+
+// Read and remove a reactor launch's private directory once its child has exited. A child
+// failure stands; a pass without a valid report fails, and a valid report is its evidence.
+fn reactor_check(
+    p: Prepared,
+    opts: driver.TestOptions,
+    mut row: evaluator.test_report.TestResult,
+    mut held: Option[(Dir, String)],
+    mut progress: Progress,
+) -> Result[(), ExecError] waits {
+    let Some(kind) = view opts.controls.reactor else {
+        return Ok(())
+    }
+    let Some((dir, take name)) = replace(mut held, None) else {
+        return Error(Other(5))
+    }
+    let mut data: Bytes = list.new()
+    let report = match std.file.read(dir, mut data, "report") {
+        Ok(()) => Some(take data),
+        Error(_) => None,
+    }
+    std.dir.remove_all(p.workspace, name) ?=> |_| Other(5)
+    match test_controls.reactor_verdict(kind, evaluator.test_report.succeeded(row), report) {
+        Ok(None) => {},
+        Ok(Some(take evidence)) => {
+            let mut all = option.unwrap_or(replace(mut row.witnessed, None), [])
+            for (label, count) in evidence {
+                list.push(mut all, (clone(label), count))
+            }
+            row.witnessed = Some(take all)
+        },
+        Error(take why) => {
+            row.status = Exited(1u8)
+            row.cause = Some("reactor_reuse")
+            row.detail = Some(clone(why))
+            if opts.inputs.fail_fast {
+                progress.stopped = true
+            }
+        },
+    }
+    Ok(())
 }
 
 pub fn run_tests(
@@ -1258,7 +1334,7 @@ fn run_suite_inner(
             false
         }
         if let Some(store) = view p.store {
-            if seed == None && !sweeping {
+            if seed == None && !sweeping && !option.is_some(opts.controls.reactor) {
                 remember_passes(store, results, timeout_secs)?
             }
         }
@@ -1268,7 +1344,13 @@ fn run_suite_inner(
                 let data = replace(mut results[i].stdout, [])
                 match evaluator.test_report.read_witnesses(take data) {
                     Ok(take labels) => if !list.is_empty(labels) {
-                        results[i].witnessed = Some(take labels)
+                        let mut all = take labels
+                        if let Some(held) = replace(mut results[i].witnessed, None) {
+                            for (label, count) in held {
+                                list.push(mut all, (clone(label), count))
+                            }
+                        }
+                        results[i].witnessed = Some(take all)
                     },
                     Error(_) => if evaluator.test_report.succeeded(results[i]) {
                         return Error(Other(5))

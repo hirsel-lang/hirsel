@@ -653,6 +653,21 @@ sweep. The report names the lowest failing ordinal and its repro command.
 Under `--json` the ordinal is `failure.io`. The runner bypasses the
 ordinary test pass cache and uses the diagnostic runtime without tape capture.
 
+### Reactor reuse
+
+`hirsel test --all --require-reactor-reuse epoll` runs each selected test, one at
+a time, on the epoll readiness backend. Each run gets a fresh private
+working directory, removed after the test exits, where the test writes its
+reactor report. The test passes only if it passes and its report is exactly
+56 bytes: seven little-endian `u64` words, `backend` (2 for epoll), `slot`,
+`previous_generation`, `generation`, `reused`, `submitted` and `delivered`,
+with `reused > 0`, `0 < previous_generation < generation` and
+`0 < delivered <= submitted`. A missing or malformed report fails a passing
+test. A failing test keeps its own failure. A passing run reports the seven
+counters as `reactor.*` witness counts. The option runs only locally on Linux.
+It cannot be combined with `--fail-each` or simulation, keeps the test
+timeout and bypasses the ordinary test pass cache.
+
 ### Test outputs
 
 - **`--test-outputs DIR`** writes the standard output and standard error of every
