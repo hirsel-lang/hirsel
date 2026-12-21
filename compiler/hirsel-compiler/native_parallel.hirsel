@@ -452,8 +452,11 @@ fn worker_count(jobs: u64) -> u64 {
     }
 }
 
-fn assign_owners(job_bodies: List[ir.Body], prebuilt: List[bool], workers: u64) -> List[u64] {
-    let n = list.len(job_bodies)
+// One slot per link position. Ready members never participate in scheduling.
+type MemberSlot = ReadyMember(member.Member) | CompileMember(u32, ir.Body)
+
+fn assign_owners(slots: List[MemberSlot], workers: u64) -> List[u64] {
+    let n = list.len(slots)
     let mut load: List[u64] = ir.empty_list()
     ir.fill(mut load, workers, 0u64)
     let mut owner: List[u64] = ir.empty_list()
@@ -469,10 +472,13 @@ fn assign_owners(job_bodies: List[ir.Body], prebuilt: List[bool], workers: u64) 
             0u64
         }
         for q in 0u64 .. n {
-            if prebuilt[q] || owner[q] < workers {
+            if owner[q] < workers {
                 continue
             }
-            let cost = list.len(job_bodies[q].insts) + 1
+            let CompileMember(_, body) = view slots[q] else {
+                continue
+            }
+            let cost = list.len(body.insts) + 1
             if cost < min_c {
                 continue
             }
@@ -512,22 +518,24 @@ fn compile_body_job(
 fn compile_batch_parallel(
     m: source.syntax.Module,
     c: check.Checked,
-    job_ids: List[u32],
-    job_bodies: List[ir.Body],
-    prebuilt: List[bool],
-    ready_members: List[member.Member],
-    body_count: u64,
+    slots: List[MemberSlot],
     target: member.Target,
     launcher: bool,
     lower_err: Option[String],
     mut members: List[member.Member],
 ) -> Result[bool, String] {
+    let mut body_count = 0u64
+    for slot in slots {
+        if let CompileMember(..) = view slot {
+            body_count += 1
+        }
+    }
     let workers = worker_count(body_count)
     if workers <= 1 {
         return Ok(false)
     }
-    let count = list.len(job_ids)
-    let owner = assign_owners(job_bodies, prebuilt, workers)
+    let count = list.len(slots)
+    let owner = assign_owners(slots, workers)
     let Some(take bufs) = par_map(
         workers,
         scoped fn(w: u64) -> Bytes {
@@ -537,7 +545,10 @@ fn compile_batch_parallel(
                 if owner[q] != w {
                     continue
                 }
-                match compile_body_job(m, c, job_bodies[q], job_ids[q], target, launcher) {
+                let CompileMember(id, body) = view slots[q] else {
+                    continue
+                }
+                match compile_body_job(m, c, body, id, target, launcher) {
                     Ok(take item) => encode_member(mut buf, item),
                     Error(why) => {
                         buf = [1u8]
@@ -590,24 +601,23 @@ fn compile_batch_parallel(
         return Error(ir.dup(why))
     }
     let base_len = list.len(members)
-    let mut hi = 0u64
     let mut ok = true
     for q in 0u64 .. count {
-        if prebuilt[q] {
-            ir.push(mut members, ir.dup(ready_members[hi]))
-            hi += 1
-        } else {
-            let w = owner[q]
-            let mut pos = cursors[w]
-            let item = decode_member(bufs[w], mut pos, job_ids[q], target, mut ok)
-            cursors[w] = pos
-            if !ok {
-                while list.len(members) > base_len {
-                    let _ = ir.pop(mut members)
+        match view slots[q] {
+            ReadyMember(item) => ir.push(mut members, ir.dup(item)),
+            CompileMember(id, _) => {
+                let w = owner[q]
+                let mut pos = cursors[w]
+                let item = decode_member(bufs[w], mut pos, id, target, mut ok)
+                cursors[w] = pos
+                if !ok {
+                    while list.len(members) > base_len {
+                        let _ = ir.pop(mut members)
+                    }
+                    return Ok(false)
                 }
-                return Ok(false)
+                ir.push(mut members, take item)
             }
-            ir.push(mut members, take item)
         }
     }
     Ok(true)
@@ -693,8 +703,7 @@ fn compile_wave_fused(
     let n = list.len(c.signatures)
     let nf = list.len(m.functions)
     let wave_len = wave_end - wave_start
-    let mut is_hook: List[bool] = list.with_capacity(wave_len)
-    let mut hook_members: List[member.Member] = ir.empty_list()
+    let mut hooks: Map[u32, member.Member] = map.new()
     let mut par_ids: List[u32] = list.with_capacity(wave_len)
     for k in wave_start .. wave_end {
         let id = pending[k]
@@ -702,12 +711,10 @@ fn compile_wave_fused(
         if allow_hooks {
             if let Some(take hook) = parallel_hook_name(m, c, i) {
                 let item = parallel_hook_member(m, id, take hook)?
-                ir.push(mut is_hook, true)
-                ir.push(mut hook_members, take item)
+                ir.map_insert(mut hooks, id, take item)
                 continue
             }
         }
-        ir.push(mut is_hook, false)
         ir.push(mut par_ids, id)
     }
     let njobs = list.len(par_ids)
@@ -827,15 +834,12 @@ fn compile_wave_fused(
     if err_q < njobs {
         return Error(take err_msg)
     }
-    let mut hi = 0u64
     let mut pq = 0u64
     let mut ok = true
     for k in 0u64 .. wave_len {
         let id = pending[wave_start + k]
         let i: u64 = int.widen(id)
-        if is_hook[k] {
-            let item = ir.dup(hook_members[hi])
-            hi += 1
+        if let Some(take item) = ir.map_remove(mut hooks, id) {
             for r in item.refs {
                 if let member.Function(f) = r.target {
                     enqueue(mut seen, mut pending, f)?
@@ -970,15 +974,12 @@ fn compile_waves(
             let start = list.len(p.helpers)
             let key = release_key(m, c, i, p, prefix, mut marks)
             if let Some(
-                take hit,
+                (take hit, take edges),
             ) = replay_discovery(s, mut batch, m, c, id, mut p, mut prefix, key, mut marks) {
                 while list.len(seen) < n + list.len(p.helpers) {
                     ir.push(mut seen, false)
                 }
-                let Some(row) = map.get(batch.next.proofs, id) else {
-                    fail("missing discovery")
-                }
-                for f in row.edges {
+                for f in edges {
                     enqueue(mut seen, mut pending, f)?
                 }
                 ir.push(mut members, take hit)
@@ -1028,11 +1029,7 @@ fn compile_waves(
         batch.marks.encoded = batch.marks.lowered
         return Ok(())
     }
-    let mut job_ids: List[u32] = ir.empty_list()
-    let mut job_bodies: List[ir.Body] = ir.empty_list()
-    let mut prebuilt: List[bool] = ir.empty_list()
-    let mut ready_members: List[member.Member] = ir.empty_list()
-    let mut body_count = 0u64
+    let mut slots: List[MemberSlot] = ir.empty_list()
     let mut lower_err: Option[String] = None
     let mut next = 0u64
     while next < list.len(pending) {
@@ -1055,31 +1052,22 @@ fn compile_waves(
                     ir.map_insert(mut batch.next.index, id, list.len(batch.next.rows))
                     ir.push(mut batch.next.rows, input(definition(m, n, p, i), ir.empty()))
                 }
-                ir.push(mut job_ids, id)
-                ir.push(mut job_bodies, ir.empty())
-                ir.push(mut prebuilt, true)
-                ir.push(mut ready_members, take item)
+                ir.push(mut slots, ReadyMember(take item))
                 continue
             }
         }
         let start = list.len(p.helpers)
         let key = release_key(m, c, i, p, prefix, mut marks)
         if let Some(
-            take hit,
+            (take hit, take edges),
         ) = replay_discovery(s, mut batch, m, c, id, mut p, mut prefix, key, mut marks) {
             while list.len(seen) < n + list.len(p.helpers) {
                 ir.push(mut seen, false)
             }
-            let Some(row) = map.get(batch.next.proofs, id) else {
-                fail("missing discovery")
-            }
-            for f in row.edges {
+            for f in edges {
                 enqueue(mut seen, mut pending, f)?
             }
-            ir.push(mut job_ids, id)
-            ir.push(mut job_bodies, ir.empty())
-            ir.push(mut prebuilt, true)
-            ir.push(mut ready_members, take hit)
+            ir.push(mut slots, ReadyMember(take hit))
             continue
         }
         let body = if i < n {
@@ -1150,48 +1138,28 @@ fn compile_waves(
                 break
             }
         }
-        ir.push(mut job_ids, id)
         let cached = cached_member(mut batch, id, body)
         save_discovery(mut batch, m, id, p, start, mut prefix, key, body, take edges, mut marks)
         if let Some(take item) = take cached {
-            ir.push(mut job_bodies, ir.empty())
-            ir.push(mut prebuilt, true)
-            ir.push(mut ready_members, take item)
+            ir.push(mut slots, ReadyMember(take item))
         } else {
-            ir.push(mut job_bodies, take body)
-            ir.push(mut prebuilt, false)
-            body_count += 1
+            ir.push(mut slots, CompileMember(id, take body))
         }
         if lower_err != None {
             break
         }
     }
     batch.marks.lowered = clock_ns()
-    if compile_batch_parallel(
-        m,
-        c,
-        job_ids,
-        job_bodies,
-        prebuilt,
-        ready_members,
-        body_count,
-        target,
-        launcher,
-        lower_err,
-        mut members,
-    )? {
+    if compile_batch_parallel(m, c, slots, target, launcher, lower_err, mut members)? {
         batch.marks.encoded = clock_ns()
         return Ok(())
     }
-    let mut hi = 0u64
-    for q in 0u64 .. list.len(job_ids) {
-        if prebuilt[q] {
-            ir.push(mut members, ir.dup(ready_members[hi]))
-            hi += 1
-        } else {
-            let item = compile_body_job(m, c, job_bodies[q], job_ids[q], target, launcher)?
-            ir.push(mut members, take item)
+    for slot in slots {
+        let item = match view slot {
+            ReadyMember(ready) => ir.dup(ready),
+            CompileMember(id, body) => compile_body_job(m, c, body, id, target, launcher)?,
         }
+        ir.push(mut members, take item)
     }
     if let Some(take why) = take lower_err {
         return Error(take why)

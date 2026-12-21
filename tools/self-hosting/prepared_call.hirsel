@@ -1,8 +1,7 @@
 pub type Backend = prepared_run.Launcher
 
 pub type Counts {
-    native_plan: Option[compiler_flags_core.NativePlan],
-    runtime_sha256: String,
+    native_artifact: Option[compiler_flags_core.NativeArtifact],
     evidence_json: String,
     files: u64,
     checked_definitions: u64,
@@ -36,8 +35,7 @@ pub fn unit_counts(units: List[source.syntax.Unit], root: String) -> Counts {
         }
     }
     Counts(
-        native_plan: None,
-        runtime_sha256: "",
+        native_artifact: None,
         evidence_json: "",
         files: files,
         checked_definitions: 0,
@@ -190,12 +188,18 @@ fn refusal_diag(
     )
 }
 
+pub type NativeBuild {
+    plan: compiler_flags_core.NativePlan,
+    shell: ShellInput,
+    code_store: Option[self_host.BuildCache]
+}
+
 pub type PackageTarget =
     CheckMember
     | BuildMember(
         // The directory a manifest `Exec` policy path is read from.
         workspace: Dir,
-        shell: ShellInput,
+        build: NativeBuild,
         grants: List[native.Grant],
         entry: Option[String],
         root_limit: Option[u64],
@@ -257,7 +261,8 @@ pub fn resolve_build(
 pub fn build_target(
     cwd: Dir,
     tools: Dir,
-    plan: compiler_flags_core.NativePlan,
+    take plan: compiler_flags_core.NativePlan,
+    take code_store: Option[self_host.BuildCache],
     specs: List[String],
     entry: Option[String],
     root_limit: Option[u64],
@@ -278,7 +283,7 @@ pub fn build_target(
     }
     Ok(BuildMember(
         workspace: cwd,
-        shell: take input,
+        build: NativeBuild(plan: take plan, shell: take input, code_store: take code_store),
         grants: take grants,
         entry: clone(entry),
         root_limit: root_limit,
@@ -577,44 +582,64 @@ pub fn serve_resident(input: Stdin, out: Stdout, err: Stderr) -> Result[(), Exit
     Error(Exit(status: 64))
 }
 
-pub type WatchCheckCache {
-    native: Option[compiler_flags_core.NativePlan],
-    store: Option[self_host.BuildCache],
-    code_store: Option[self_host.BuildCache],
-    implicit: bool,
-    persist: bool,
-    reads: check.SourceReads,
-    production_reads: check.SourceReads,
-    members: List[String],
-    sessions: List[check.Session],
-}
+type CheckPart: key = StandaloneCheck | ParentCheck | TestCheck
+
+type WatchRevision = RejectedRevision | CheckedRevision(check.SourceReads, check.Session)
+
+type WatchRows = Map[(String, CheckPart), WatchRevision]
+
+pub type WatchCheckCache =
+    NoStore
+    | DefaultStore(self_host.BuildCache)
+    | PublicationStore(self_host.BuildCache)
+    | Watching(WatchRows, WatchRows)
 
 pub fn watch_check_cache() -> WatchCheckCache {
-    WatchCheckCache(
-        native: None,
-        store: None,
-        code_store: None,
-        implicit: false,
-        persist: true,
-        reads: check.source_reads(true),
-        production_reads: check.source_reads(true),
-        members: list.new(),
-        sessions: list.new(),
-    )
+    Watching(map.new(), map.new())
 }
 
-pub fn one_shot_check_cache() -> WatchCheckCache {
-    WatchCheckCache(
-        native: None,
-        store: None,
-        code_store: None,
-        implicit: false,
-        persist: false,
-        reads: check.source_reads(false),
-        production_reads: check.source_reads(false),
-        members: list.new(),
-        sessions: list.new(),
-    )
+// Only the preceding cycle may seed a member. Removed members and failed
+// captures disappear even when compilation never reached the checker.
+pub fn begin_watch_cycle(mut cache: WatchCheckCache) {
+    let Watching(_, take current) = replace(mut cache, NoStore) else {
+        fail("expected watch cache")
+    }
+    cache = Watching(take current, map.new())
+}
+
+fn begin_check(
+    mut cache: WatchCheckCache,
+    member: String,
+    part: CheckPart,
+) -> Option[WatchRevision] {
+    if let Watching(..) = view cache {
+        let Watching(take before, take now) = replace(mut cache, NoStore) else {
+            fail("watch cache")
+        }
+        let mut prior = take before
+        let mut current = take now
+        let key = (clone(member), part)
+        let previous = map.remove(mut prior, key)
+        // Every early refusal leaves a closed, non-replayable entry.
+        map.insert(mut current, take key, RejectedRevision)
+        cache = Watching(take prior, take current)
+        return take previous
+    }
+    None
+}
+
+fn publish_check(
+    mut cache: WatchCheckCache,
+    member: String,
+    part: CheckPart,
+    take checked: WatchRevision,
+) {
+    let Watching(take prior, take now) = replace(mut cache, NoStore) else {
+        fail("watch cache")
+    }
+    let mut current = take now
+    map.insert(mut current, (clone(member), part), take checked)
+    cache = Watching(take prior, take current)
 }
 
 pub fn compile_package(
@@ -644,14 +669,14 @@ pub fn compile_request(
     let mut n_place: Option[u64] = None
     let mut workspace: Option[Dir] = None
     let (
-        take shell,
+        take build,
         take grants,
         take requested,
         limit,
         instance_limit,
         report_reach,
     ): (
-        Option[ShellInput],
+        Option[NativeBuild],
         List[native.Grant],
         Option[String],
         Option[u64],
@@ -661,7 +686,7 @@ pub fn compile_request(
         CheckMember => (None, [], None, None, None, false),
         BuildMember(
             workspace: dir,
-            shell: take image,
+            build: take image,
             grants: take gs,
             entry: take path,
             root_limit: bound,
@@ -675,7 +700,7 @@ pub fn compile_request(
             census = frames
             workspace = Some(dir)
             charge_report = take path_out
-            total += list.len(image.bytes)
+            total += list.len(image.shell.bytes)
             (Some(take image), take gs, take path, bound, instances, report)
         },
     }
@@ -683,7 +708,7 @@ pub fn compile_request(
         return Failed(64, "package capture exceeds request limit")
     }
     let root_hex = std.sha256.hex(capture)
-    let checking = option.is_none(view shell)
+    let checking = option.is_none(view build)
     let mut tests = false
     if checking {
         match check.analysis_parent(capture, member, std_bytes) {
@@ -705,8 +730,7 @@ pub fn compile_request(
                     None,
                     [],
                     None,
-                    true,
-                    false,
+                    ParentCheck,
                     false,
                     0,
                     false,
@@ -776,11 +800,14 @@ pub fn compile_request(
         n_place,
         instance_limit,
         take charge_report,
-        take shell,
+        take build,
         take grants,
         take exec,
-        false,
-        tests,
+        if tests {
+            TestCheck
+        } else {
+            StandaloneCheck
+        },
         report_reach,
         started,
         census,
@@ -792,14 +819,17 @@ fn input_refusal(root: String, why: String) -> PackageOutcome {
     Refused(take empty, [plain_diag("refusal", clone(why))])
 }
 
-fn member_store(cache: WatchCheckCache) -> Option[View[self_host.BuildCache]] in cache {
-    if let Some(db) = view cache.code_store {
-        return Some(view db)
+fn member_store(
+    cache: WatchCheckCache,
+    take code_store: Option[self_host.BuildCache],
+) -> Option[self_host.BuildCache] {
+    if let Some(take db) = take code_store {
+        return Some(take db)
     }
-    if let Some(db) = view cache.store {
-        return Some(view db)
+    match view cache {
+        DefaultStore(db) | PublicationStore(db) => Some(clone(db)),
+        Watching(..) | NoStore => None,
     }
-    None
 }
 
 fn revision_key(
@@ -881,30 +911,33 @@ fn compile_input(
     n_place: Option[u64],
     instance_limit: Option[u64],
     take charge_report: Option[String],
-    take shell: Option[ShellInput],
+    take build: Option[NativeBuild],
     take grants: List[native.Grant],
     take exec: Option[native.Grant],
-    production: bool,
-    tests: bool,
+    part: CheckPart,
     report_reach: bool,
     started: u64,
     census: bool,
 ) -> PackageOutcome waits {
     let mut input = take input
-    let checking = option.is_none(view shell)
-    let key = if tests {
-        "tests:\(member)"
-    } else {
-        clone(member)
+    let tests = part == TestCheck
+    let checking = option.is_none(view build)
+    let (take native_plan, take shell, take code_store) = match take build {
+        Some(
+            NativeBuild(plan: take plan, shell: take image, code_store: take db),
+        ) => (Some(take plan), Some(take image), take db),
+        None => (None, None, None),
     }
-    let (release, observe) = match view cache.native {
+    let required = option.is_some(view code_store)
+    let storage = member_store(cache, take code_store)
+    let (release, observe) = match view native_plan {
         Some(plan) => (plan.release, plan.emit_evidence && !checking),
         None => (false, false),
     }
-    let revision = if let Some(store) = member_store(cache) {
+    let revision = if let Some(store) = view storage {
         if let Some(image) = view shell {
-            if let Some(plan) = view cache.native {
-                revision_key(plan, store, key, input, image)
+            if let Some(plan) = view native_plan {
+                revision_key(plan, store, member, input, image)
             } else {
                 None
             }
@@ -914,7 +947,7 @@ fn compile_input(
     } else {
         None
     }
-    if option.is_some(view cache.code_store) && revision == None {
+    if required && revision == None {
         return Failed(65, "hirsel: --code-store: cannot establish a trusted revision key")
     }
     let mut history: List[prepared_run.Revision] = []
@@ -925,8 +958,8 @@ fn compile_input(
         && option.is_some(view revision)
     let mut exact: Option[Bytes] = None
     if let Some((_, identity)) = view revision {
-        if let Some(store) = member_store(cache) {
-            let Some(plan) = view cache.native else {
+        if let Some(store) = view storage {
+            let Some(plan) = view native_plan else {
                 return Failed(65, "missing native plan")
             }
             let Some(runtime) = view shell else {
@@ -957,11 +990,13 @@ fn compile_input(
                         capture,
                     ) {
                         let mut counts = unit_counts(input.units, root_hex)
-                        let mut hit = clone(plan)
-                        hit.artifact_hit = true
-                        counts.native_plan = Some(take hit)
                         let (_, take digest, take reach, _, take binary) = take art
-                        counts.runtime_sha256 = take digest
+                        counts
+                            .native_artifact = Some(compiler_flags_core.NativeArtifact(
+                            plan: clone(plan),
+                            runtime_sha256: take digest,
+                            origin: compiler_flags_core.RestoredArtifact,
+                        ))
                         if let Some((bodies, declarations)) = reach {
                             counts.reachable = Some(check.BuildReach(bodies, declarations))
                         }
@@ -972,27 +1007,18 @@ fn compile_input(
             }
         }
     }
-    let parsed = if !cache.persist {
-        let mut next_reads = check.source_reads(false)
-        check.read_member(input, MAX_REQUEST_BYTES, check.source_reads(false), mut next_reads)
-    } else if production {
-        let mut next_reads = check.source_reads(true)
-        let result = check.read_member(
-            input,
-            MAX_REQUEST_BYTES,
-            cache.production_reads,
-            mut next_reads,
-        )
-        cache.production_reads = take next_reads
-        take result
-    } else {
-        let mut next_reads = check.source_reads(true)
-        let result = check.read_member(input, MAX_REQUEST_BYTES, cache.reads, mut next_reads)
-        cache.reads = take next_reads
-        take result
+    let watching = match view cache {
+        Watching(..) => true,
+        _ => false
     }
+    let (take reads, take session) = match begin_check(mut cache, member, part) {
+        Some(CheckedRevision(take previous, take resident)) => (take previous, Some(take resident)),
+        Some(RejectedRevision) | None => (check.source_reads(watching), None),
+    }
+    let mut next_reads = check.source_reads(watching)
+    let parsed = check.read_member(input, MAX_REQUEST_BYTES, reads, mut next_reads)
     // Only a diagnostic request may read beyond a syntax fault. Use a
-    // fresh parser and a one-shot checker, leaving the resident session alone.
+    // fresh parser and a one-shot checker. Never publish recovered rows.
     let parsed = if checking && !result.is_ok(parsed) {
         let mut next = check.diagnostic_reads()
         check.read_member(input, MAX_REQUEST_BYTES, check.source_reads(false), mut next)
@@ -1038,7 +1064,7 @@ fn compile_input(
     ) = prepared_run.program_grants(mut entry.streams, mut entry.dir_count, grants) {
         return input_refusal(root_hex, why)
     }
-    if let Some(plan) = view cache.native {
+    if let Some(plan) = view native_plan {
         if let Error(why) = prepared_run.worker_grant(entry.streams, plan) {
             return input_refusal(root_hex, why)
         }
@@ -1048,18 +1074,26 @@ fn compile_input(
     } else {
         check.no_checkpoint()
     }
-    let (
-        take rows,
-        take previous,
-        take prior,
-        take lowering,
-    ) = if let Some(store) = member_store(cache) {
+    let (take previous, take facts) = if let Some(store) = view storage {
         prepared_run.prior_revision(store, history, root_hex, next, release)
     } else {
-        prepared_run.empty_revision()
+        (map.new(), prepared_run.UncheckedRevision)
     }
     drop(take history)
-    let mut checkpoint = take prior
+    let mut checkpoint = check.no_checkpoint()
+    let mut lowering = native.no_lowering()
+    let mut rows: List[check.CachedBody] = []
+    match take facts {
+        prepared_run.UncheckedRevision => {},
+        prepared_run.DevelopmentRevision(take saved) => {
+            rows = take saved
+        },
+        prepared_run.ReleaseRevision(take cp, take proofs) => {
+            checkpoint = take cp
+            lowering = take proofs
+        },
+    }
+    let mut development: List[check.CachedBody] = []
     let outcome: Result[check.Checked, List[check.Refusal]] = if release && instance_limit != None {
         // Instance admission walks checked body edges. Keep them for this
         // request without resuming a prior checker or retaining its session.
@@ -1082,33 +1116,12 @@ fn compile_input(
             Some(entry),
             mut counts.rechecked,
         )
-    } else if release || !list.is_empty(m.faults) || !cache.persist && revision == None {
+    } else if release || !list.is_empty(m.faults) || !watching && revision == None {
         check.check_refusals_counted(mut m, Some(entry), checking, mut counts.rechecked)
     } else {
-        let mut found = list.len(cache.members)
-        for i in 0u64 .. list.len(cache.members) {
-            if cache.members[i] == key {
-                found = i
-                break
-            }
-        }
-        let resident = found < list.len(cache.sessions)
-        let mut sess = if resident {
-            let last = list.len(cache.sessions) - 1
-            if found != last {
-                list.swap(mut cache.members, found, last)
-                list.swap(mut cache.sessions, found, last)
-            }
-            let _ = list.pop(mut cache.members)
-            match list.pop(mut cache.sessions) {
-                Some(take s) => take s,
-                None => check.session(),
-            }
-        } else {
-            check.session()
-        }
-        if !resident && !list.is_empty(rows) {
-            sess = check.resume(take rows)
+        let mut sess = match take session {
+            Some(take resident) => take resident,
+            None => check.resume(take rows),
         }
         let res = check.check_session_refusals_counted(
             mut sess,
@@ -1117,10 +1130,20 @@ fn compile_input(
             checking,
             mut counts.rechecked,
         )
-        list.push(mut cache.members, take key)
-        list.push(mut cache.sessions, take sess)
         match take res {
-            Ok((take checked, _)) => Ok(take checked),
+            Ok((take checked, _)) => {
+                if watching {
+                    publish_check(
+                        mut cache,
+                        member,
+                        part,
+                        CheckedRevision(take next_reads, take sess),
+                    )
+                } else {
+                    development = replace(mut sess.entries, [])
+                }
+                Ok(take checked)
+            },
             Error(take rs) => Error(take rs),
         }
     }
@@ -1142,7 +1165,7 @@ fn compile_input(
             return Refused(take counts, take diags)
         },
     }
-    if let Some(store) = view cache.store && !cache.implicit {
+    if let PublicationStore(store) = view cache {
         if let Error(why) = self_host.store_content(store, "source", capture) {
             return Failed(65, "hirsel: --store: \(why)")
         }
@@ -1175,7 +1198,7 @@ fn compile_input(
         }
     }
     checked.charge_report = take charge_report
-    if let Some(plan) = view cache.native {
+    if let Some(plan) = view native_plan {
         checked.worker_count = plan.workers
     }
     checked.n_place = n_place
@@ -1303,16 +1326,15 @@ fn compile_input(
     } else {
         take shell
     }
-    if let Some(plan) = view cache.native {
-        let Some(runtime) = view shell else {
-            return Failed(65, "missing native runtime")
-        }
-        counts.native_plan = Some(clone(plan))
-        counts.runtime_sha256 = std.sha256.hex(runtime.bytes)
-        if plan.runtime_path != None
-            && !list.contains(plan.tools, ("selected-shell", clone(counts.runtime_sha256))) {
-            return Failed(65, "checked program requires a different runtime than --runtime")
-        }
+    let Some(take plan) = take native_plan else {
+        return Failed(65, "missing native plan")
+    }
+    let Some(take runtime) = take shell else {
+        return Failed(65, "missing native runtime")
+    }
+    let digest = std.sha256.hex(runtime.bytes)
+    if plan.runtime_path != None && !list.contains(plan.tools, ("selected-shell", clone(digest))) {
+        return Failed(65, "checked program requires a different runtime than --runtime")
     }
     let req = SourceRequest(
         selected: None,
@@ -1321,7 +1343,7 @@ fn compile_input(
         units: take units,
         grants: take pkg_grants,
         manifest: take manifest,
-        shell: take shell,
+        shell: Some(take runtime),
         evidence_defs: list.new(),
         evidence_placed: false,
         sources_digest: list.new(),
@@ -1338,6 +1360,12 @@ fn compile_input(
     }
     match emit_mode(mut code, "standalone", checked, req, foreign) {
         Ok(take image) => {
+            counts
+                .native_artifact = Some(compiler_flags_core.NativeArtifact(
+                plan: take plan,
+                runtime_sha256: clone(digest),
+                origin: compiler_flags_core.CompiledHere,
+            ))
             if observe {
                 counts
                     .evidence_json = match placed_report(
@@ -1356,7 +1384,7 @@ fn compile_input(
             counts.reused = code.inputs.reused
             counts.compiled = list.len(code.inputs.rows) - counts.reused
             let mut published: Option[Bytes] = None
-            if let Some(store) = view cache.store && !cache.implicit {
+            if let PublicationStore(store) = view cache {
                 if let Some(link) = native.checked_link(code) {
                     let mut objects: Bytes = []
                     for item in view link.members {
@@ -1376,12 +1404,10 @@ fn compile_input(
                 if checked.exec_helper != None {
                     exact = None
                 }
-                let artifact: Option[
-                    prepared_run.Artifact,
-                ] = if let Some(take digest) = take exact {
+                let artifact: Option[prepared_run.Artifact] = if let Some(take key) = take exact {
                     Some((
+                        take key,
                         take digest,
-                        clone(counts.runtime_sha256),
                         match counts.reachable {
                             Some(r) => Some((r.bodies, r.declarations)),
                             None => None,
@@ -1392,27 +1418,24 @@ fn compile_input(
                 } else {
                     None
                 }
-                if let Some(store) = member_store(cache) {
-                    let bodies = if release {
-                        []
+                if let Some(store) = view storage {
+                    let members = native.checkpoint(code)
+                    let facts = if release {
+                        prepared_run.ReleaseRevision(
+                            take checkpoint,
+                            native.take_lowering(mut code),
+                        )
                     } else {
-                        clone(cache.sessions[list.len(cache.sessions) - 1].entries)
+                        prepared_run.DevelopmentRevision(take development)
                     }
-                    let saved = (
-                        take bodies,
-                        native.checkpoint(code),
-                        take checkpoint,
-                        native.take_lowering(mut code),
-                    )
                     let result = prepared_run.save_revision(
                         store,
                         identity,
                         root_hex,
                         take artifact,
-                        take saved,
-                        release,
+                        (take members, take facts),
                     )
-                    if let Error(why) = result && option.is_some(view cache.code_store) {
+                    if let Error(why) = result && required {
                         return Failed(65, "hirsel: --code-store: \(why)")
                     }
                 }
@@ -1886,7 +1909,7 @@ fn placed_report(
     image: Bytes,
     capture: Bytes,
 ) -> Result[String, String] {
-    let Some(plan) = view counts.native_plan else {
+    let Some(artifact) = view counts.native_artifact else {
         return Error("missing build plan")
     }
     let Some(shell) = view req.shell else {
@@ -1929,9 +1952,9 @@ fn placed_report(
     }
     let report = verification.build_report(
         registry,
-        compiler_flags_core.native_identity(plan),
-        plan.triple,
-        counts.runtime_sha256,
+        compiler_flags_core.native_identity(artifact.plan),
+        artifact.plan.triple,
+        artifact.runtime_sha256,
         std.sha256.hex(image),
         counts.root,
         take rows,

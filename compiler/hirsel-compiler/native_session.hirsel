@@ -92,7 +92,13 @@ type Walk {
 }
 
 fn walk() -> Walk {
-    Walk(scope: None, instances: map.new(), lost: None, pending: ir.empty_list(), members: ir.empty_list())
+    Walk(
+        scope: None,
+        instances: map.new(),
+        lost: None,
+        pending: ir.empty_list(),
+        members: ir.empty_list(),
+    )
 }
 
 pub type Inputs {
@@ -104,9 +110,8 @@ pub type Inputs {
     lowered: u64,
     replayed: u64,
     namespace: Option[Digest],
-    proofs: Map[u32, SavedDiscovery],
     prior: Option[(Fingerprint, Members)],
-    fingerprints: List[(u32, Digest)],
+    slots: Map[u32, CheckpointSlot],
     reused: u64
 }
 
@@ -132,7 +137,13 @@ pub fn unmarked() -> Marks {
 /// The compile phases between monotonic instants, in order: parse from `start` to
 /// `parsed`, check to `checked`, lower to the walk's lowered mark, codegen to its
 /// encoded mark and link to `done`. A phase with an unmeasured bound is left out.
-pub fn phase_spans(start: u64, parsed: u64, checked: u64, marks: Marks, done: u64) -> List[(String, u64)] {
+pub fn phase_spans(
+    start: u64,
+    parsed: u64,
+    checked: u64,
+    marks: Marks,
+    done: u64,
+) -> List[(String, u64)] {
     let at: List[u64] = [start, parsed, checked, marks.lowered, marks.encoded, done]
     let names: List[String] = ["parse", "check", "lower", "codegen", "link"]
     let mut out: List[(String, u64)] = ir.empty_list()
@@ -167,7 +178,9 @@ pub type Session {
 }
 
 pub fn checked_link(s: Session) -> Option[View[layout.Link]] in s {
-    let Some(link) = view s.link else { return None }
+    let Some(link) = view s.link else {
+        return None
+    }
     Some(view link.value)
 }
 
@@ -181,9 +194,8 @@ fn inputs(object: bool) -> Inputs {
         lowered: 0,
         replayed: 0,
         namespace: None,
-        proofs: map.new(),
         prior: None,
-        fingerprints: ir.empty_list(),
+        slots: map.new(),
         reused: 0,
     )
 }
@@ -206,7 +218,15 @@ pub fn one_shot() -> Session {
 }
 
 // Members are unlinked. Admission, reachability and layout run on every miss.
-pub type Members = Map[u32, (Digest, Bytes)]
+pub type CheckpointMember[T]: codec {
+    fingerprint: Digest,
+    content: T
+}
+
+pub type Members = Map[u32, CheckpointMember[Bytes]]
+
+// A discovery can only be published with the fingerprint it proves.
+type CheckpointSlot = Fingerprinted(Digest) | Proven(SavedDiscovery)
 
 pub type Fingerprint = StaticFn[fn(ir.Body, u8) -> Option[Inline[u32, 8]]]
 
@@ -224,7 +244,7 @@ fn cached_member(mut batch: Batch, id: u32, body: ir.Body) -> Option[member.Memb
     let Some(digest) = (code.callable(fingerprint))(body, target) else {
         return None
     }
-    ir.push(mut batch.next.fingerprints, (id, digest))
+    ir.map_insert(mut batch.next.slots, id, Fingerprinted(digest))
     stored_member(mut batch, id, digest)
 }
 
@@ -240,14 +260,15 @@ fn stored_member(mut batch: Batch, id: u32, digest: Digest) -> Option[member.Mem
     let Some((_, prior)) = view batch.next.prior else {
         return None
     }
-    let Some((saved, encoded)) = map.get(prior, id) else {
+    let Some(saved) = map.get(prior, id) else {
         return None
     }
-    if saved != digest {
+    if saved.fingerprint != digest {
         return None
     }
     let mut ok = true
     let mut pos = 0u64
+    let encoded = view saved.content
     let item = decode_member(encoded, mut pos, id, batch.target, mut ok)
     if !ok || pos != list.len(encoded) {
         return None
@@ -258,12 +279,20 @@ fn stored_member(mut batch: Batch, id: u32, digest: Digest) -> Option[member.Mem
 
 pub fn checkpoint(s: Session) -> Members {
     let mut next: Members = map.new()
-    let Some(link) = checked_link(s) else { return take next }
-    for (id, digest) in s.inputs.fingerprints {
-        let Some(slot) = map.get(s.inputs.index, id) else { continue }
+    let Some(link) = checked_link(s) else {
+        return take next
+    }
+    for (id, slot) in s.inputs.index {
+        let Some(state) = map.get(s.inputs.slots, id) else {
+            continue
+        }
+        let digest = match state {
+            Fingerprinted(key) => key,
+            Proven(saved) => saved.fingerprint,
+        }
         let mut encoded: Bytes = ir.empty_list()
         encode_member(mut encoded, link.members[slot + 1])
-        ir.map_insert(mut next, id, (digest, take encoded))
+        ir.map_insert(mut next, id, CheckpointMember(fingerprint: digest, content: take encoded))
     }
     take next
 }
@@ -282,11 +311,23 @@ fn definition(m: source.syntax.Module, n: u64, p: lower.Program, i: u64) -> Defi
 
 // Check physical mode, requested target and member identity before following
 // any references on either kind of hit.
-fn previous(s: Session, target: member.Target, object: bool, id: u32, name: Definition) -> Option[u64] {
-    if !s.retain_ir || s.inputs.object != object { return None }
+fn previous(
+    s: Session,
+    target: member.Target,
+    object: bool,
+    id: u32,
+    name: Definition,
+) -> Option[u64] {
+    if !s.retain_ir || s.inputs.object != object {
+        return None
+    }
     let slot = ir.map_get(s.inputs.index, id)?
-    if s.inputs.rows[slot].definition != name { return None }
-    let Some(link) = checked_link(s) else { return None }
+    if s.inputs.rows[slot].definition != name {
+        return None
+    }
+    let Some(link) = checked_link(s) else {
+        return None
+    }
     let item = view link.members[slot + 1]
     if item.header.origin == member.Function(id)
         && item.header.target == target
@@ -305,7 +346,9 @@ fn share(s: Session, mut batch: Batch, id: u32, old: u64, take row: Input) -> me
     ir.push(mut batch.shared, (slot, old))
     ir.push(mut batch.next.rows, take shared)
     ir.map_insert(mut batch.next.index, id, slot)
-    let Some(link) = checked_link(s) else { fail("missing native member") }
+    let Some(link) = checked_link(s) else {
+        fail("missing native member")
+    }
     ir.dup(link.members[old + 1])
 }
 
@@ -337,7 +380,9 @@ fn emit_member(
 }
 
 fn append_digest(mut buf: Bytes, d: Digest) {
-    for k in 0u64 .. 8 { ir.put_word_le(mut buf, d[k]) }
+    for k in 0u64 .. 8 {
+        ir.put_word_le(mut buf, d[k])
+    }
 }
 
 // Planning can change a caller's ABI even when the checker reused its
@@ -467,8 +512,15 @@ fn reachable_member(
         if let Some(take hook) = parallel_hook_name(m, c, i) {
             let row = input(ir.dup(name), ir.empty())
             if hook != "parallel_dispatch" {
-                if let Some(old) = previous(s, batch.target, batch.next.object, id, name)
-                    && list.is_empty(s.inputs.rows[old].body.blocks) {
+                if let Some(
+                    old,
+                ) = previous(
+                    s,
+                    batch.target,
+                    batch.next.object,
+                    id,
+                    name,
+                ) && list.is_empty(s.inputs.rows[old].body.blocks) {
                     return Ok(share(s, mut batch, id, old, take row))
                 }
             }
@@ -530,14 +582,16 @@ fn reachable_member(
     }
     if let Some(d) = key {
         if list.is_empty(row.body.sites) {
-            row.discovery = Some(Discovery(
+            row
+                .discovery = Some(Discovery(
                 environment: prefix,
                 body: d,
                 site: None,
                 additions: ir.dup(ir.slice_list(p.helpers, start, list.len(p.helpers))),
             ))
         } else if let Some(take at) = check.body_site(m, c, i, mut marks) {
-            row.discovery = Some(Discovery(
+            row
+                .discovery = Some(Discovery(
                 environment: prefix,
                 body: d,
                 site: Some(take at),
@@ -608,7 +662,12 @@ fn update_link(
             Some(t) => ir.cat2(direct_error.target_text(t), ": "),
             None => "",
         }
-        return Error(ir.cat4(where_s, "link refused: member 0 starts at offset ", ir.int_text(link.starts[0]), ", expected 0"))
+        return Error(ir.cat4(
+            where_s,
+            "link refused: member 0 starts at offset ",
+            ir.int_text(link.starts[0]),
+            ", expected 0",
+        ))
     }
     s.link = Some(CheckedLink(value: take link))
     Ok(full)
@@ -651,7 +710,9 @@ fn declarations(
             continue
         }
         let k = list.len(rows)
-        if k >= list.len(diag.bodies) { return Error(demand_fault("missing checked declaration")) }
+        if k >= list.len(diag.bodies) {
+            return Error(demand_fault("missing checked declaration"))
+        }
         let id: u32 = ir.narrow(i)
         let withheld = trace.lost == Some(id)
         found = found || withheld
@@ -660,22 +721,52 @@ fn declarations(
         ir.put_word_le(mut buf, id)
         scope_text(mut buf, d.name)
         ir.push(mut buf, f.visibility)
-        ir.push(mut buf, if f.waits { 1u8 } else { 0u8 })
-        ir.push(mut buf, if f.noalloc { 1u8 } else { 0u8 })
-        ir.push(mut buf, if available { 1u8 } else { 0u8 })
+        ir.push(
+            mut buf,
+            if f.waits {
+                1u8
+            } else {
+                0u8
+            },
+        )
+        ir.push(
+            mut buf,
+            if f.noalloc {
+                1u8
+            } else {
+                0u8
+            },
+        )
+        ir.push(
+            mut buf,
+            if available {
+                1u8
+            } else {
+                0u8
+            },
+        )
         let specialized = ir.map_get(templates, f.name) != None
-        if specialized { ir.map_insert(mut trace.instances, id, ir.dup(d.name)) }
-        ir.push(mut rows, Declaration(
-            id: id,
-            unit: f.unit,
-            name: ir.dup(d.name),
-            specialized: specialized,
-            available: available,
-            checked: d.checked,
-        ))
+        if specialized {
+            ir.map_insert(mut trace.instances, id, ir.dup(d.name))
+        }
+        ir.push(
+            mut rows,
+            Declaration(
+                id: id,
+                unit: f.unit,
+                name: ir.dup(d.name),
+                specialized: specialized,
+                available: available,
+                checked: d.checked,
+            ),
+        )
     }
-    if !found { return Error(demand_fault("unknown withheld body")) }
-    if list.len(rows) != list.len(diag.bodies) { return Error(demand_fault("extra checked declaration")) }
+    if !found {
+        return Error(demand_fault("unknown withheld body"))
+    }
+    if list.len(rows) != list.len(diag.bodies) {
+        return Error(demand_fault("extra checked declaration"))
+    }
     trace.scope = Some(check.digest_bytes(buf))
     Ok(take rows)
 }
@@ -689,10 +780,14 @@ pub fn scoped_executable(
     diag: check.RevisionDiagnosis,
     lost: Option[u32],
 ) -> Result[Bytes, DemandFault] {
-    let Some(entry) = c.entry else { return Error(demand_fault("missing demand root")) }
+    let Some(entry) = c.entry else {
+        return Error(demand_fault("missing demand root"))
+    }
     let i: u64 = int.widen(entry)
-    if i >= list.len(m.functions) || m.functions[i].unit >= check.program_units(m)
-        || m.functions[i].generics.len != 0 || !list.is_empty(c.signatures[i].params)
+    if i >= list.len(m.functions)
+        || m.functions[i].unit >= check.program_units(m)
+        || m.functions[i].generics.len != 0
+        || !list.is_empty(c.signatures[i].params)
         || c.signatures[i].result != types.I64 {
         return Error(demand_fault("invalid demand root"))
     }
@@ -704,14 +799,20 @@ pub fn scoped_executable(
         Ok(take built) => take built,
         Error(take why) => {
             let Walk(pending: take pending, ..) = take trace
-            let missing = if list.is_empty(pending) { None } else { lost }
+            let missing = if list.is_empty(pending) {
+                None
+            } else {
+                lost
+            }
             return Error(DemandFault(reason: take why, missing: missing, pending: take pending))
         }
     }
     if let Error(take why) = publish(mut s, take batch, take members) {
         return Error(demand_fault(take why))
     }
-    let Some(checked) = view s.link else { fail("missing demand image") }
+    let Some(checked) = view s.link else {
+        fail("missing demand image")
+    }
     let link = view checked.value
     let Walk(members: take observed, ..) = take trace
     let mut placed = take observed
@@ -721,7 +822,14 @@ pub fn scoped_executable(
     }
     let image = elf(link.image, c)
     let identity = check.digest_bytes(link.image)
-    s.inputs.reach = Some(Reach(root: entry, declarations: take rows, members: take placed, link: identity))
+    s
+        .inputs
+        .reach = Some(Reach(
+        root: entry,
+        declarations: take rows,
+        members: take placed,
+        link: identity,
+    ))
     Ok(take image)
 }
 
@@ -754,15 +862,21 @@ pub fn resume_lowering(
     }
     let Lowering(probes: take probes, proofs: take proofs) = take saved
     s.inputs.probes = take probes
-    s.inputs.proofs = take proofs
+    s.inputs.slots = map.new()
+    for (id, saved) in proofs {
+        ir.map_insert(mut s.inputs.slots, id, Proven(ir.dup(saved)))
+    }
     s.inputs.namespace = Some(key)
 }
 
 pub fn take_lowering(mut s: Session) -> Lowering {
-    Lowering(
-        probes: replace(mut s.inputs.probes, lower.probes()),
-        proofs: replace(mut s.inputs.proofs, map.new()),
-    )
+    let mut proofs: Map[u32, SavedDiscovery] = map.new()
+    for (id, state) in s.inputs.slots {
+        if let Proven(saved) = view state {
+            ir.map_insert(mut proofs, id, ir.dup(saved))
+        }
+    }
+    Lowering(probes: replace(mut s.inputs.probes, lower.probes()), proofs: take proofs)
 }
 
 // A single-core walk follows emitted references. The batched walk follows
@@ -812,10 +926,10 @@ fn replay_discovery(
     mut prefix: Option[Digest],
     key: Option[Digest],
     mut marks: check.TypeMarks,
-) -> Option[member.Member] {
+) -> Option[(member.Member, List[u32])] {
     let mut current = prefix?
     let body = key?
-    let Some(saved) = map.get(s.inputs.proofs, id) else {
+    let Some(Proven(saved)) = map.get(s.inputs.slots, id) else {
         return None
     }
     let proof = view saved.proof
@@ -840,12 +954,18 @@ fn replay_discovery(
         current = extend(current, pair)
     }
     prefix = Some(current)
-    ir.push(mut batch.next.fingerprints, (id, saved.fingerprint))
-    ir.map_insert(mut batch.next.proofs, id, ir.dup(saved))
+    ir.map_insert(mut batch.next.slots, id, Proven(ir.dup(saved)))
     batch.next.replayed += 1
     ir.map_insert(mut batch.next.index, id, list.len(batch.next.rows))
     ir.push(mut batch.next.rows, input(definition(m, n, p, i), ir.empty()))
-    Some(take item)
+    Some((take item, ir.dup(saved.edges)))
+}
+
+fn pending_fingerprint(batch: Batch, id: u32) -> Option[Digest] {
+    let Fingerprinted(key) = map.get(batch.next.slots, id)? else {
+        return None
+    }
+    Some(key)
 }
 
 fn save_discovery(
@@ -871,12 +991,7 @@ fn save_discovery(
     let Some(digest) = key else {
         return
     }
-    let count = list.len(batch.next.fingerprints)
-    if count == 0 {
-        return
-    }
-    let (row, fingerprint) = batch.next.fingerprints[count - 1]
-    if row != id {
+    let Some(fingerprint) = pending_fingerprint(batch, id) else {
         return
     }
     let site = if list.is_empty(body.sites) {
@@ -893,9 +1008,6 @@ fn save_discovery(
         site: take site,
         additions: ir.dup(ir.slice_list(p.helpers, start, list.len(p.helpers))),
     )
-    ir.map_insert(
-        mut batch.next.proofs,
-        id,
-        SavedDiscovery(proof: take proof, edges: take edges, fingerprint),
-    )
+    let saved = SavedDiscovery(proof: take proof, edges: take edges, fingerprint)
+    ir.map_insert(mut batch.next.slots, id, Proven(take saved))
 }

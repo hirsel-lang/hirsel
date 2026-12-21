@@ -1176,15 +1176,21 @@ type BodyHashes = List[Inline[u32, 8]]
 
 type OutputRef = (Bytes, String, Option[(u64, u64)], Option[Bytes], Blob)
 
+type ReleasePages: codec {
+    context: Inline[u32, 8],
+    bodies: Blob,
+    checked: List[Blob],
+    lowered: List[Blob]
+}
+
+type RevisionPages: codec = NoPages | DevelopmentPages(List[Blob]) | ReleaseProofs(ReleasePages)
+
 pub opaque type Revision: codec {
     identity: Bytes,
     root: String,
     output: Option[OutputRef],
-    context: Inline[u32, 8],
-    bodies: Option[Blob],
-    checked: List[Blob],
-    lowered: List[Blob],
-    members: List[(u32, Inline[u32, 8], Blob)]
+    pages: RevisionPages,
+    members: Map[u32, native.CheckpointMember[Blob]]
 }
 
 type HistoryIndex = (u64, List[Revision])
@@ -1194,7 +1200,7 @@ type Objects = Map[Inline[u8, 32], Bytes]
 const INDEX_NAME: String = "direct-index.hpack"
 
 fn history_scope() -> Bytes {
-    cache_auth.inline32_to_bytes(std.sha256.hash(b"hirsel.direct.history.v1"))
+    cache_auth.inline32_to_bytes(std.sha256.hash(b"hirsel.direct.history.v2"))
 }
 
 fn blob_name(hash: Inline[u8, 32]) -> String {
@@ -1297,16 +1303,16 @@ fn nearest(
     let mut score = 0u64
     for i in 0u64 .. list.len(rows) {
         let row = view rows[i]
-        if row.root == root && option.is_some(row.bodies) {
+        let ReleaseProofs(pages) = view row.pages else {
+            continue
+        }
+        if row.root == root {
             return i
         }
-        if row.context != next.context {
+        if pages.context != next.context {
             continue
         }
-        let Some(ref) = row.bodies else {
-            continue
-        }
-        let Some(take data) = read_object(store, ref) else {
+        let Some(take data) = read_object(store, pages.bodies) else {
             continue
         }
         let codec: std.codec.Codec[BodyHashes] = std.codec.of()
@@ -1330,8 +1336,11 @@ fn nearest(
     best
 }
 
-fn read_checkpoint(store: self_host.BuildCache, row: Revision) -> Option[check.Checkpoint] waits {
-    let hashes = read_object(store, row.bodies?)?
+fn read_checkpoint(
+    store: self_host.BuildCache,
+    row: ReleasePages,
+) -> Option[check.Checkpoint] waits {
+    let hashes = read_object(store, row.bodies)?
     let codec: std.codec.Codec[BodyHashes] = std.codec.of()
     let Ok(take bodies) = std.codec.decode(codec, hashes) else {
         return None
@@ -1346,11 +1355,12 @@ fn read_checkpoint(store: self_host.BuildCache, row: Revision) -> Option[check.C
     Some(take cp)
 }
 
-pub type Previous = (List[check.CachedBody], native.Members, check.Checkpoint, native.Lowering)
+pub type RevisionFacts =
+    UncheckedRevision
+    | DevelopmentRevision(List[check.CachedBody])
+    | ReleaseRevision(check.Checkpoint, native.Lowering)
 
-pub fn empty_revision() -> Previous {
-    ([], map.new(), check.no_checkpoint(), native.no_lowering())
-}
+pub type Previous = (native.Members, RevisionFacts)
 
 pub fn prior_revision(
     store: self_host.BuildCache,
@@ -1360,38 +1370,43 @@ pub fn prior_revision(
     release: bool,
 ) -> Previous waits {
     if list.is_empty(rows) {
-        return empty_revision()
+        return (map.new(), UncheckedRevision)
     }
     let chosen = nearest(store, rows, root, next)
     let row = view rows[chosen]
     let mut members: native.Members = map.new()
-    for (id, fingerprint, blob) in row.members {
-        if let Some(take data) = read_object(store, blob) {
-            map.insert(mut members, id, (fingerprint, take data))
+    for (id, saved) in row.members {
+        if let Some(take data) = read_object(store, saved.content) {
+            map.insert(
+                mut members,
+                id,
+                native.CheckpointMember(fingerprint: saved.fingerprint, content: take data),
+            )
         }
     }
-    let mut checked: List[check.CachedBody] = []
-    let mut cp = check.no_checkpoint()
-    let mut facts = native.no_lowering()
-    if !release {
-        if let Some(take data) = read_pages(store, row.checked) {
+    if let DevelopmentPages(pages) = view row.pages && !release {
+        if let Some(take data) = read_pages(store, pages) {
             let codec: std.codec.Codec[List[check.CachedBody]] = std.codec.of()
             if let Ok(take saved) = std.codec.decode(codec, data) {
-                checked = take saved
+                return (take members, DevelopmentRevision(take saved))
             }
         }
-    } else if !list.is_empty(next.bodies) && row.context == next.context {
-        if let Some(take saved) = read_checkpoint(store, row) {
-            cp = take saved
-            if let Some(take data) = read_pages(store, row.lowered) {
+    }
+    if let ReleaseProofs(
+        pages,
+    ) = view row.pages && release && !list.is_empty(next.bodies) && pages.context == next.context {
+        if let Some(take saved) = read_checkpoint(store, pages) {
+            let mut facts = native.no_lowering()
+            if let Some(take data) = read_pages(store, pages.lowered) {
                 let codec: std.codec.Codec[native.Lowering] = std.codec.of()
                 if let Ok(take parsed) = std.codec.decode(codec, data) {
                     facts = take parsed
                 }
             }
+            return (take members, ReleaseRevision(take saved, take facts))
         }
     }
-    (take checked, take members, take cp, take facts)
+    (take members, UncheckedRevision)
 }
 
 fn add_object(mut objects: Objects, take data: Bytes) -> Blob {
@@ -1418,12 +1433,11 @@ fn add_pages(mut objects: Objects, data: Bytes) -> List[Blob] {
 
 fn add_proofs(
     mut objects: Objects,
-    mut row: Revision,
     take checkpoint: check.Checkpoint,
     facts: native.Lowering,
-) {
+) -> RevisionPages {
     if list.is_empty(checkpoint.rounds) {
-        return
+        return NoPages
     }
     let mut cp = take checkpoint
     let bodies = replace(mut cp.bodies, [])
@@ -1437,12 +1451,14 @@ fn add_proofs(
         || result.is_err(std.codec.encode(checker, mut first, cp))
         || result.is_err(std.codec.encode(lowering, mut second, facts))
         || list.len(keys) + list.len(first) + list.len(second) > 20971520 {
-        return
+        return NoPages
     }
-    row.context = cp.context
-    row.bodies = Some(add_object(mut objects, take keys))
-    row.checked = add_pages(mut objects, first)
-    row.lowered = add_pages(mut objects, second)
+    ReleaseProofs(ReleasePages(
+        context: cp.context,
+        bodies: add_object(mut objects, take keys),
+        checked: add_pages(mut objects, first),
+        lowered: add_pages(mut objects, second),
+    ))
 }
 
 fn charge_blob(mut live: Map[String, bool], blob: Blob) -> u64 {
@@ -1462,17 +1478,25 @@ fn charge_revision(mut live: Map[String, bool], row: Revision) -> u64 {
     if let Some((_, _, _, _, image)) = view row.output {
         size += charge_blob(mut live, image)
     }
-    if let Some(ref) = row.bodies {
-        size += charge_blob(mut live, ref)
+    match view row.pages {
+        NoPages => {},
+        DevelopmentPages(pages) => {
+            for blob in pages {
+                size += charge_blob(mut live, blob)
+            }
+        },
+        ReleaseProofs(pages) => {
+            size += charge_blob(mut live, pages.bodies)
+            for blob in pages.checked {
+                size += charge_blob(mut live, blob)
+            }
+            for blob in pages.lowered {
+                size += charge_blob(mut live, blob)
+            }
+        },
     }
-    for blob in row.checked {
-        size += charge_blob(mut live, blob)
-    }
-    for blob in row.lowered {
-        size += charge_blob(mut live, blob)
-    }
-    for (_, _, blob) in row.members {
-        size += charge_blob(mut live, blob)
+    for (_, saved) in row.members {
+        size += charge_blob(mut live, saved.content)
     }
     size
 }
@@ -1596,19 +1620,15 @@ pub fn save_revision(
     root: String,
     take artifact: Option[Artifact],
     take saved: Previous,
-    release: bool,
 ) -> Result[(), String] waits {
-    let (take bodies, take members, take checkpoint, take facts) = take saved
+    let (take members, take facts) = take saved
     let mut objects: Objects = map.new()
     let mut row = Revision(
         identity: clone(identity),
         root: clone(root),
         output: None,
-        context: [0; 8],
-        bodies: None,
-        checked: [],
-        lowered: [],
-        members: [],
+        pages: NoPages,
+        members: map.new(),
     )
     if let Some((take key, take runtime, reach, take published, take image)) = take artifact {
         if list.len(image) + 1024 <= cache_auth.MAX_PACK_BYTES {
@@ -1622,19 +1642,29 @@ pub fn save_revision(
             ))
         }
     }
-    for (id, pair) in members {
-        let (fingerprint, data) = view pair
+    for (id, saved) in members {
+        let data = view saved.content
         if !list.is_empty(data) && list.len(data) + 1024 <= cache_auth.MAX_PACK_BYTES {
-            list.push(mut row.members, (id, fingerprint, add_object(mut objects, clone(data))))
+            let blob = add_object(mut objects, clone(data))
+            map.insert(
+                mut row.members,
+                id,
+                native.CheckpointMember(fingerprint: saved.fingerprint, content: blob),
+            )
         }
     }
-    if release {
-        add_proofs(mut objects, mut row, take checkpoint, facts)
-    } else {
-        let codec: std.codec.Codec[List[check.CachedBody]] = std.codec.of()
-        let mut data: Bytes = []
-        std.codec.encode(codec, mut data, bodies) ?=> |_| "cannot encode native checkpoint"
-        row.checked = add_pages(mut objects, data)
+    row.pages = match take facts {
+        UncheckedRevision => NoPages,
+        ReleaseRevision(
+            take checkpoint,
+            lowering,
+        ) => add_proofs(mut objects, take checkpoint, lowering),
+        DevelopmentRevision(bodies) => {
+            let codec: std.codec.Codec[List[check.CachedBody]] = std.codec.of()
+            let mut data: Bytes = []
+            std.codec.encode(codec, mut data, bodies) ?=> |_| "cannot encode native checkpoint"
+            DevelopmentPages(add_pages(mut objects, data))
+        },
     }
     let lock = self_host.acquire_lock(store.workspace, clone(store.lock_rel), true)?
     let result = commit_revision(store, take row, objects)
