@@ -2,7 +2,7 @@
  *
  * Links two Compute archives through their generated headers and drives the raw HcApi table
  * one command per stdin line, answering exactly one stdout line per command. It holds no
- * model of phases, roles or charges: it reports what the library did, and test.py owns every
+ * model of phases, roles or charges: it reports what the library did, and the Hirsel CI check owns every
  * expectation. Spans are checked against the instance extent before any read or write, and a
  * contract breach it can see (moved arena, span outside the arena, mismatched detail row) is
  * answered with an `err` line rather than a guess.
