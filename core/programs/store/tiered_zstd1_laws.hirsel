@@ -514,7 +514,9 @@ fn replay_law_fill(key: u64, width: u64, compressible: bool) -> Bytes {
     let mut out: Bytes = list.with_capacity(width)
     if compressible {
         let mut seq = 0u64
-        let template = string.as_bytes("{\"tenant\":\"acct-0042\",\"region\":\"eu-central-1\",\"status\":\"active\",\"payload\":\"steady\"}")
+        let template = string.as_bytes(
+            "{\"tenant\":\"acct-0042\",\"region\":\"eu-central-1\",\"status\":\"active\",\"payload\":\"steady\"}",
+        )
         while list.len(out) < width limit width {
             let take_n = order.min(width - list.len(out), list.len(template))
             list.append(mut out, list.slice(template, 0u64, take_n))
@@ -545,64 +547,155 @@ fn test_tiered_compression_screen_and_raw_invariants(
     r: Random,
     tasks: Tasks,
 ) -> Result[(), Error] waits {
-    // Verify the stateless COMMIT screen distinguishes high-entropy vs compressible
-    // and 50/50 mixed 8 KiB payloads without false positives, and verify production
-    // Tiered cuts keep exact decoded content with compress on vs off.
-    let comp_blob = replay_law_fill(1u64, 8192u64, true)
-    let rand_blob = replay_law_fill(2u64, 8192u64, false)
+    let small_rand = replay_law_fill(0u64, 1023u64, false)
+    let page_comp = replay_law_fill(1u64, 2048u64, true)
+    let page_rand = replay_law_fill(2u64, 2048u64, false)
+    let comp_blob = replay_law_fill(3u64, 8192u64, true)
+    let rand_blob = replay_law_fill(4u64, 8192u64, false)
     let mut half_blob: Bytes = list.with_capacity(8192u64)
-    list.append(mut half_blob, replay_law_fill(3u64, 4096u64, false))
-    list.append(mut half_blob, replay_law_fill(4u64, 4096u64, true))
-    if manifest.commit_zstd1_likely_incompressible(comp_blob) {
+    list.append(mut half_blob, replay_law_fill(5u64, 4096u64, false))
+    list.append(mut half_blob, replay_law_fill(6u64, 4096u64, true))
+    if manifest.zstd1_likely_incompressible(small_rand) {
+        fail("stateless screen must not skip payloads below 1,024 bytes")
+    }
+    if manifest.zstd1_likely_incompressible(page_comp) {
+        fail("stateless screen falsely skipped compressible 2 KiB page")
+    }
+    if !manifest.zstd1_likely_incompressible(page_rand) {
+        fail("stateless screen failed to skip random 2 KiB page")
+    }
+    if manifest.zstd1_likely_incompressible(comp_blob) {
         fail("stateless screen falsely skipped compressible 8 KiB payload")
     }
-    if !manifest.commit_zstd1_likely_incompressible(rand_blob) {
+    if !manifest.zstd1_likely_incompressible(rand_blob) {
         fail("stateless screen failed to skip random 8 KiB payload")
     }
-    if manifest.commit_zstd1_likely_incompressible(half_blob) {
+    if manifest.zstd1_likely_incompressible(half_blob) {
         fail("stateless screen falsely skipped 50/50 mixed 8 KiB payload")
     }
-    // Verify production plan_tiered_run on mixed compressible + random blobs keeps
-    // compressible frames Zstd1 and random frames Raw with exact decoded bytes.
+
     let mut plan = l70_open_options(l70_default_floor() + 16777216u64)?
     plan.checkpoint_bytes = 1048576u64
     plan.probe_budget = 65536u64
     let home = disk_test_directory(d)
     let mut db = open_funded(tasks, home, c, r, l70_source_plan(plan, 524288u64))?
-    let _ = law_table(mut db, "rows", std.codec.key_u64(), std.codec.of_bytes())?
+    let mut decl = declare(db, Migrate)?
+    let d_rand = declare_table_with(
+        mut decl,
+        "rand_only",
+        std.codec.key_u64(),
+        std.codec.of_bytes(),
+    )?
+    let _ = finish(mut decl, take d_rand)?
+    let d_rows = declare_table_with(mut decl, "rows", std.codec.key_u64(), std.codec.of_bytes())?
+    let _ = finish(mut decl, take d_rows)?
+    let d_raw = declare_table_with(mut decl, "raw_rows", std.codec.key_u64(), std.codec.of_bytes())?
+    let _ = finish(mut decl, take d_raw)?
+    let _ = seal(mut db, take decl)?
+    let rand_only = table(mut db, "rand_only", std.codec.key_u64(), std.codec.of_bytes())?
+    set_residency(mut db, rand_only.id, Tiered(compress: true))?
     let rows = table(mut db, "rows", std.codec.key_u64(), std.codec.of_bytes())?
     set_residency(mut db, rows.id, Tiered(compress: true))?
-    let Committed(
-        _,
+    let raw_rows = table(mut db, "raw_rows", std.codec.key_u64(), std.codec.of_bytes())?
+    set_residency(mut db, raw_rows.id, Tiered(compress: false))?
+
+    let Ok(
+        Committed(_),
     ) = run(
         mut db,
         Some(16777216u64),
-        copy_env(rows),
+        copy_env(rand_only),
         fn(mut tx: Tx, t: Table[u64, Bytes]) -> Result[(), Error] {
-            for k in 0u64 .. 16u64 {
-                put(mut tx, t, k, replay_law_fill(k, 8192u64, k >= 4u64))?
+            for k in 0u64 .. 8u64 {
+                put(mut tx, t, k, replay_law_fill(100u64 + k, 8192u64, false))?
             }
             Ok(())
         },
-    )? else {
+    ) else {
+        fail("all-random tiered commit failed")
+    }
+    let mut rand_roots: List[pages.Roots] = list.new()
+    list.push(mut rand_roots, pages.share_roots(pages.holder_heads(db.holders)[0u64].roots))
+    let Ok(
+        pager.TieredCutFrames(blobs: take rand_blobs, ..),
+    ) = failure_result_from_rep(pager.tiered_cut_frames(rand_roots)) else {
+        fail("all-random tiered_cut_frames failed")
+    }
+    let mut rand_planner = pager.tiered_planner(1u64)
+    let mut rand_emitted: Map[u64, page_layout.LocatedFrame] = map.new()
+    let mut rand_packs: List[pager.TieredCutPack] = list.new()
+    let Ok(
+        (),
+    ) = failure_result_from_rep(pager.plan_tiered_run(
+        mut rand_planner,
+        take rand_blobs,
+        4u8,
+        262144u64,
+        mut rand_emitted,
+        mut rand_packs,
+    )) else {
+        fail("all-random plan_tiered_run failed")
+    }
+    if !option.is_none(rand_planner.zstd.encoder) {
+        fail("all-random tiered cut allocated zstd1 encoder despite pre-screen")
+    }
+    let mut rand_only_raw = 0u64
+    for pack in rand_packs {
+        for frame in pack.frames {
+            let RawValue(_) = frame.wire else {
+                fail("all-random tiered cut produced compressed frame")
+            }
+            if frame.flags != 1u16 {
+                fail("all-random tiered cut frame flags mismatch")
+            }
+            rand_only_raw += 1u64
+        }
+    }
+    if rand_only_raw != 8u64 {
+        fail("expected 8 raw blobs from rand_only cut, got \(rand_only_raw)")
+    }
+
+    let Ok(
+        Committed(_),
+    ) = run(
+        mut db,
+        Some(16777216u64),
+        (copy_env(rows), copy_env(raw_rows)),
+        fn(mut tx: Tx, pair: (Table[u64, Bytes], Table[u64, Bytes])) -> Result[(), Error] {
+            let (t, raw_t) = pair
+            for k in 0u64 .. 16u64 {
+                put(mut tx, t, k, replay_law_fill(k, 8192u64, k >= 4u64))?
+            }
+            for k in 0u64 .. 4u64 {
+                put(mut tx, raw_t, k, replay_law_fill(200u64 + k, 8192u64, true))?
+            }
+            Ok(())
+        },
+    ) else {
         fail("mixed tiered commit failed")
     }
     let mut roots: List[pages.Roots] = list.new()
     list.push(mut roots, pages.share_roots(pages.holder_heads(db.holders)[0u64].roots))
-    let pager.TieredCutFrames(blobs: take blobs, ..) = failure_result_from_rep(
-        pager.tiered_cut_frames(roots),
-    )?
+    let Ok(
+        pager.TieredCutFrames(blobs: take blobs, ..),
+    ) = failure_result_from_rep(pager.tiered_cut_frames(roots)) else {
+        fail("mixed tiered_cut_frames failed")
+    }
     let mut planner = pager.tiered_planner(1u64)
     let mut emitted: Map[u64, page_layout.LocatedFrame] = map.new()
     let mut packs: List[pager.TieredCutPack] = list.new()
-    failure_result_from_rep(pager.plan_tiered_run(
+    let Ok(
+        (),
+    ) = failure_result_from_rep(pager.plan_tiered_run(
         mut planner,
         take blobs,
         4u8,
         262144u64,
         mut emitted,
         mut packs,
-    ))?
+    )) else {
+        fail("mixed plan_tiered_run failed")
+    }
     let mut zstd_count = 0u64
     let mut raw_count = 0u64
     let mut zslot = manifest.zstd_slot()
@@ -613,7 +706,8 @@ fn test_tiered_compression_screen_and_raw_invariants(
             match frame.wire {
                 RawValue(body) => {
                     raw_count += 1u64
-                    if frame.flags != 1u16 || std.check.xxh3(body, 0u64, logical) != frame.checksum {
+                    if frame.flags != 1u16
+                        || std.check.xxh3(body, 0u64, logical) != frame.checksum {
                         fail("mixed raw blob verification failed")
                     }
                 },
@@ -623,14 +717,18 @@ fn test_tiered_compression_screen_and_raw_invariants(
                         fail("mixed zstd1 blob keep rule failed")
                     }
                     list.clear(mut out)
-                    failure_result_from_rep(manifest.decode_zstd1(
+                    let Ok(
+                        (),
+                    ) = failure_result_from_rep(manifest.decode_zstd1(
                         "law",
                         0u64,
                         mut zslot,
                         raw_wire,
                         logical,
                         mut out,
-                    ))?
+                    )) else {
+                        fail("mixed zstd1 decode failed")
+                    }
                     if std.check.xxh3(out, 0u64, logical) != frame.checksum {
                         fail("mixed zstd1 blob decoded checksum mismatch")
                     }
@@ -638,8 +736,9 @@ fn test_tiered_compression_screen_and_raw_invariants(
             }
         }
     }
-    if raw_count != 4u64 || zstd_count != 12u64 {
-        fail("expected 4 raw and 12 zstd1 blobs, got raw=\(raw_count) zstd1=\(zstd_count)")
+    // 8 rand_only + 4 random rows + 4 compress:false raw_rows = 16 Raw; 12 compressible rows = 12 Zstd1
+    if raw_count != 16u64 || zstd_count != 12u64 {
+        fail("expected 16 raw and 12 zstd1 blobs, got raw=\(raw_count) zstd1=\(zstd_count)")
     }
     close(take db)
 }
