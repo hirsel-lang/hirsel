@@ -2,7 +2,7 @@
 
 Build from the checkout with `hirsel build compiler/hirsel-git-cli --release --output target/hirsel-git`. Run the resulting executable inside a repository or pass a relative directory with `-C`. The process receives its current directory, arguments, standard streams and six Git identity variables. It has no network or program execution grant.
 
-## Compatibility matrix v26
+## Compatibility matrix v27
 
 The comparison versions are Git 2.43.0 and 2.53.0. Both SHA-1 and SHA-256 are supported. Raw paths in tree objects are preserved byte for byte with `-z`.
 
@@ -18,6 +18,7 @@ The comparison versions are Git 2.43.0 and 2.53.0. Both SHA-1 and SHA-256 are su
 | `ls-files` | `-c`, `--cached`, `-s`, `--stage`, `-u`, `--unmerged`, `-z`, literal paths after `--` | Index versions 2 to 4 with checksums. Split and sparse indexes are unsupported. Index input and expanded path bytes each have a 128 MiB limit. |
 | `diff` | `--no-renames` with `--name-only` or `--name-status`, optional `-z`, and either two revisions or `--cached [REV]` / `--staged [REV]`. Literal paths follow `--`. | Compares two trees or compares a tree to the index. The staged form defaults to HEAD or the empty tree on an unborn branch. Equal subtrees are skipped in two-tree comparisons. The traversal permits 128 nested directories and 128 MiB of expanded tree paths. |
 | `update-ref` | `REF NEW [OLD]`, `-d REF [OLD]` or `--stdin` with repeated `start`, one `create`, `update` or `delete`, then `commit` on separate lines | Direct refs under `refs/heads/` and `refs/tags/` in bare repositories with basic local configuration. Refuses linked worktrees, transaction hooks and affected reflogs. Stdin is buffered. Each commit is independent. |
+| `add` | One literal regular file, optional `--`, `-f` or `--force` and `--chmod=+x` or `--chmod=-x`. Stages a tracked deletion without `--chmod`. | Supply the mode for existing files unless `core.filemode=false`. With that setting, an omitted mode preserves the staged execute bit and defaults new files to nonexecutable. Requires basic local configuration. Active attribute rules, nested repositories, post-index-change hooks and unresolved paths are unsupported. Any active ignore rules in the root, a parent directory or the local exclude file require explicit force. |
 | `update-index` | `[--add] --cacheinfo MODE,OID,PATH`, three separate arguments, or `--force-remove [--] PATH` | One literal path and full object ID. Refuses unresolved paths, file/directory conflicts and extensions it cannot preserve. Invalidates derived caches. Both index writers reject symlinks named `.gitmodules`. |
 | `mktree` | `-z`, `--missing`, `--batch` | Reads one directory of `ls-tree` records in any order. Accepts quoted names or raw bytes with `-z`. A blank record in batch mode writes a tree and prints its ID immediately. Missing gitlink targets are allowed. `--missing` also permits absent blobs and trees. Present objects must match their declared type. |
 | `switch`, `checkout` | `-q` or `--quiet` and a local branch name. Create from HEAD with `switch -c`, `switch --create` or `checkout -b`. | Requires the same tree on both branches, a resolved index, an explicit committer and a basic worktree without linked checkouts. Preserves staged and unstaged edits. Refuses detached HEAD, ambiguous names, checkout hooks and operations in progress. |

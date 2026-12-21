@@ -82,11 +82,143 @@ pub fn update_index(
     edit: index.Edit,
 ) -> Result[(), String] waits {
     let lock = index_lock(repo)?
-    let result = match index_data(repo) {
-        Ok(input) => index.edited(repo.format, input, path, edit, OBJECT_LIMIT),
+    let result = match edit_input(repo, path) {
+        Ok(take input) => index.edited(take input, edit),
         Error(why) => Error(clone(why)),
     }
     finish_index(repo, take lock, take result)
+}
+
+fn edit_input(repo: Repository, path: object.Path) -> Result[index.Editable, String] waits {
+    let data = index_data(repo)?
+    index.editable(repo.format, data, path, OBJECT_LIMIT)
+}
+
+pub fn add_file(
+    worktree: Dir,
+    path: object.Path,
+    executable: Option[bool],
+    force: bool,
+) -> Result[(), String] waits {
+    let dir = host.open_dir(worktree, ".git") ?=> |_| "expected a local Git worktree"
+    let repo = open(dir, dir)?
+    if !repo.worktree_ref_writes {
+        return Error("add requires basic worktree configuration")
+    }
+    for file in ["commondir", "hooks/post-index-change"] {
+        let Error(NotFound) = host.stat(dir, file) else {
+            return Error("cannot add with \(file)")
+        }
+    }
+    let lock = index_lock(repo)?
+    let result = stage_file(repo, worktree, path, executable, force)
+    finish_index(repo, take lock, take result)
+}
+
+fn no_rules(dir: Dir, file: String) -> Result[bool, String] waits {
+    match host.stat(dir, file) {
+        Error(NotFound) => return Ok(false),
+        Ok(Stat(kind: File, ..)) => (),
+        _ => return Error("cannot check Git rules in \(file)"),
+    }
+    let mut data = string.new()
+    std.file.read_string_bounded(dir, mut data, file, 1048576)
+        ?=> |_| "cannot read Git rules in \(file)"
+    let mut at = 0u64
+    while let Some((line, next)) = string.next_line(data, at) {
+        if line != "" && !string.starts_with(line, "#") {
+            return Error("cannot stage with rules in \(file)")
+        }
+        at = next
+    }
+    Ok(true)
+}
+
+fn file_policy(
+    repo: Repository,
+    worktree: Dir,
+    name: String,
+    rows: List[index.Entry],
+    check_ignore: bool,
+) -> Result[(), String] waits {
+    let _ = no_rules(repo.common, "info/attributes")?
+    if check_ignore {
+        let _ = no_rules(repo.common, "info/exclude")?
+    }
+    let mut at = 0u64
+    loop {
+        let prefix = string.slice(name, 0, at)
+        let attrs = "\(prefix).gitattributes"
+        if !no_rules(worktree, attrs)? {
+            for row in rows {
+                if object.path_bytes(row.path) == string.as_bytes(attrs) {
+                    return Error("cannot stage with indexed attributes in \(attrs)")
+                }
+            }
+        }
+        if check_ignore {
+            let _ = no_rules(worktree, "\(prefix).gitignore")?
+        }
+        let Some(end) = string.find(name, at, "/") else {
+            break
+        }
+        at = end + 1
+        let Error(NotFound) = host.stat(worktree, "\(string.slice(name,0,at)).git") else {
+            return Error("cannot stage inside a nested repository")
+        }
+    }
+    Ok(())
+}
+
+fn stage_file(
+    repo: Repository,
+    worktree: Dir,
+    path: object.Path,
+    executable: Option[bool],
+    force: bool,
+) -> Result[Option[Bytes], String] waits {
+    let draft = edit_input(repo, path)?
+    let Some(name) = string.view_utf8(object.path_bytes(path)) else {
+        return Error("expected a UTF-8 worktree path")
+    }
+    let mut previous: Option[tree.Mode] = None
+    for row in index.entries(draft) {
+        if row.path == path {
+            if row.stage != 0 || row.assume_valid || row.skip_worktree || row.mode == Submodule {
+                return Error("unsupported Git index entry")
+            }
+            previous = Some(row.mode)
+        }
+    }
+    file_policy(repo, worktree, name, index.entries(draft), !force)?
+    match host.stat(worktree, name) {
+        Error(NotFound) => {
+            if previous == None {
+                return Error("pathspec '\(name)' did not match any files")
+            }
+            if executable != None {
+                return Error("cannot chmod a missing path")
+            }
+            return index.edited(take draft, Remove)
+        },
+        Ok(Stat(kind: File, ..)) => (),
+        _ => return Error("expected a regular worktree file"),
+    }
+    let mode: tree.Mode = match executable {
+        Some(true) => Executable,
+        Some(false) => File,
+        None if repo.trust_filemode => return Error("expected --chmod=+x or --chmod=-x"),
+        None if previous == Some(Executable) => Executable,
+        None => File,
+    }
+    let mut body: Bytes = []
+    std.file.read_bounded(worktree, mut body, name, OBJECT_LIMIT)
+        ?=> |_| "cannot read worktree file"
+    let (id, location, raw) = loose_object(repo.format, Blob, body)?
+    let updated = index.edited(take draft, CacheInfo(mode, clone(id), true))?
+    let parent = durable_parent(repo.common, location)?
+    install_loose(parent, location, id, raw)?
+    Ok(take updated)
 }
 
 pub fn stage_tree(
