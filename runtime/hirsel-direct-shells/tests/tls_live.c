@@ -1,4 +1,5 @@
 #include "tls_api.h"
+#include "tls_tickets.h"
 #include <arpa/inet.h>
 #include <unistd.h>
 #include <sys/wait.h>
@@ -266,8 +267,7 @@ static uint8_t exercise(Word ctx, Word cfg, Word out) {
         assert(!j.status && !j.kind && !j.causes && done);
         if (scenario == BAD_SIGNATURE) leaf[cert.len-1] ^= 1;
     }
-    const char *suites[] = {"TLS_AES_256_GCM_SHA384", "TLS_AES_128_GCM_SHA256", "TLS_CHACHA20_POLY1305_SHA256"};
-    for (size_t i = 0; i < sizeof suites / sizeof suites[0]; i++) {
+    for (int i = 0; i < PUBLIC_SUITES; i++) {
         int pair[2], status;
         assert(!pipe(pair));
         pid_t pid = fork();
@@ -276,7 +276,7 @@ static uint8_t exercise(Word ctx, Word cfg, Word out) {
             close(pair[0]);
             assert(dup2(pair[1], 1) == 1);
             close(pair[1]);
-            execl("./tls_request", "./tls_request", suites[i], (char *)NULL);
+            execl("./tls_request", "./tls_request", public_suites[i], (char *)NULL);
             _exit(127);
         }
         close(pair[1]);

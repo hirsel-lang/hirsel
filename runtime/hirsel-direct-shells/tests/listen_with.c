@@ -9,6 +9,7 @@ typedef struct { Word value, error, written; uint8_t status, family; Word hi, lo
 extern Address hirsel_core_host_listen(Word, Word, uint8_t, Word, Word, uint16_t, uint16_t, Word);
 extern Address hirsel_core_host_accept(Word, Word, uint8_t, Word, Word, Word);
 extern Word __real_hirsel_core_host_setsockopt(Word, Word, Word, Word, Word);
+extern Outcome __real_hirsel_core_poll_port(Word, Word, Word);
 
 static const Word unsupported = 0x4000000200000008;
 static const Word loopback = 0x7f000001;
@@ -71,6 +72,19 @@ static int dial(Word port) {
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     assert(fd >= 0 && !connect(fd, (struct sockaddr *)&addr, sizeof(addr)));
     return fd;
+}
+
+// Make the listener ready only after the provider's first quiet round.
+// No timer, runnable sibling or scheduler-dependent delay props up the port.
+static Word delayed_port;
+static unsigned polls;
+Outcome __wrap_hirsel_core_poll_port(Word ctx, Word port, Word site) {
+    if (delayed_port && ++polls == 2) {
+        int peer = dial(delayed_port);
+        assert(!close(peer));
+        delayed_port = 0;
+    }
+    return __real_hirsel_core_poll_port(ctx, port, site);
 }
 
 static void live(Word ctx) {
@@ -150,7 +164,10 @@ static void refusals(Word ctx) {
 }
 
 static uint8_t provider(Word ctx, Word *out, Word *input) {
-    Word port = *input, call = ok(hirsel_core_port_next(ctx, port, 0));
+    Word port = *input;
+    Outcome first = hirsel_core_port_next(ctx, port, 0);
+    assert(first.written == 1 && polls == 2);
+    Word call = ok(first);
     assert(ok(hirsel_core_call_word(ctx, call, 0, 0)) == 32);
     for (Word i = 0; i < 10; i++) {
         Word expected = tuned[i] | (i == 8 ? 25 : 0);
@@ -170,9 +187,15 @@ static uint8_t exercise(Word ctx, Word cfg, Word out) {
     refusals(ctx);
     live(ctx);
     Word port = ok(hirsel_core_provide_net(ctx, 4096, 0)), args[10], done = 0;
+    Address live_listener = hirsel_core_host_listen(ctx, 2, 0, 0, loopback, 0, 4, 0);
+    assert(!live_listener.status && !live_listener.error && live_listener.port);
+    delayed_port = live_listener.port;
     Value word = {8, 8, 8, 0};
     Spawn task = hirsel_core_spawn(ctx, 0, 65536, &port, provider, (Layout){word,word}, 0);
     assert(!task.status && task.task);
+    Address peer = hirsel_core_host_accept(ctx, live_listener.value, 0, 0, 0, 0);
+    assert(!peer.status && !peer.error && peer.value && !delayed_port);
+    hirsel_core_socket_drop(ctx, peer.value);
     memcpy(args, tuned, sizeof(args));
     args[8] |= 25;
     unsigned before = calls;
@@ -181,6 +204,10 @@ static uint8_t exercise(Word ctx, Word cfg, Word out) {
     hirsel_core_socket_drop(ctx, listener);
     Join joined = hirsel_core_join(ctx, task.task, &done, 0);
     assert(!joined.status && !joined.kind && done);
+    // Neither an open listener nor a reactor that once had a waiter is live work.
+    Outcome idle = hirsel_core_port_next(ctx, port, 0);
+    assert(!ok(idle) && !idle.written);
+    hirsel_core_socket_drop(ctx, live_listener.value);
     return 0;
 }
 

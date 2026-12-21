@@ -15,9 +15,10 @@ static int select_http(SSL *ssl, const unsigned char **out, unsigned char *len,
 }
 
 int main(int argc, char **argv) {
+    assert(argc == 2);
     SSL_CTX *ctx = SSL_CTX_new(TLS_server_method());
     assert(ctx && SSL_CTX_set_min_proto_version(ctx, TLS1_3_VERSION));
-    assert(argc == 2 && SSL_CTX_set_ciphersuites(ctx, argv[1]));
+    assert(SSL_CTX_set_ciphersuites(ctx, argv[1]));
     assert(SSL_CTX_use_certificate_file(ctx,"server/alpha.der",SSL_FILETYPE_ASN1));
     assert(SSL_CTX_use_PrivateKey_file(ctx,"server/alpha.p8",SSL_FILETYPE_ASN1));
     assert(SSL_CTX_load_verify_locations(ctx,"server/ca.pem",NULL));
@@ -32,6 +33,7 @@ int main(int argc, char **argv) {
     int fd = accept(listener,NULL,NULL);
     SSL *s = SSL_new(ctx);
     assert(fd >= 0 && s && SSL_set_fd(s,fd) && SSL_accept(s) == 1);
+    assert(!strcmp(SSL_get_cipher_name(s), argv[1]));
     assert(SSL_get_verify_result(s) == X509_V_OK && SSL_get0_peer_certificate(s));
     assert(!strcmp(SSL_get_servername(s,TLSEXT_NAMETYPE_host_name),"alpha.test"));
     char buf[64];
