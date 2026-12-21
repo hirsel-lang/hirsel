@@ -1267,7 +1267,7 @@ hirsel audit --since origin/main --release --frozen
 ## CPU profiles
 
 ```text
-hirsel prof run PACKAGE [--mem] [--out FILE.hprof] [--set KEY=VALUE] [--pmu LIST] [--kernel] [--debug PATH] [--json] [-- args...]
+hirsel prof run PACKAGE [--package-store DIR] [--release] [--entry DEFINITION] [--mem] [--out FILE.hprof] [--set KEY=VALUE] [--pmu LIST] [--kernel] [--debug PATH] [--json] [-- args...]
 hirsel prof attach <PID> [--duration SECS] [--set KEY=VALUE] [--pmu LIST] [--kernel] [--debug PATH] [--source-root DIR] [--out FILE.hprof]
 hirsel prof snapshot <FILE.hprof>
 hirsel prof timeline <FILE.hprof> [--incident ID] [--start-ns NS] [--end-ns NS] [--limit N] [--json]
@@ -1286,19 +1286,29 @@ hirsel prof losses <FILE.hprof> [--limit N] [--json]
 hirsel prof callers <FILE.hprof> <DEF_OR_SYM> [--depth N] [--json]
 hirsel prof callees <FILE.hprof> <DEF_OR_SYM> [--depth N] [--json]
 hirsel prof diff <BASE.hprof> <HEAD.hprof> [--by self|inclusive] [--group def_path|instance] [--min-delta-pct PCT] [--json]
-hirsel prof export <FILE.hprof> --format pprof --out <PATH>
+hirsel prof export <FILE.hprof> --format pprof|folded --out <PATH>
 ```
 
-`prof run` accepts capture options and forwards arguments after `--` to the
-program. Use `--out` for the profile. The native profiler refuses build
-flags such as `--release`, `--backend`, `--debug-lines` and `--opt-goal`.
-For example, `--opt-goal size` exits 2 with `unknown capture option --opt-goal`.
-Profiling a replay requires a recording-capable runtime. See
-[rolling capture](profiling.md#rolling-capture) for incident retention.
-A local producer can
-[register timed events and arm an incident](profiling.md#producer-events-and-retained-incidents).
-Use [the offline timeline](profiling.md#offline-timeline) to select a
-redacted interval as JSON or a self-contained HTML file.
+`prof run` builds the package (accepting `--release`, `--entry DEFINITION` and
+`--package-store DIR`), applies capture options (`--out`, `--mem`, `--pmu`,
+`--kernel`, `--debug`, `--json`, and `--set` for `host.prof.cpu_hz`,
+`host.prof.stack_bytes` and `host.prof.mem_rate`), and forwards arguments after
+`--` to the program. Grants come from the package manifest. The native profiler
+refuses `--grant`, `--tasks`, `--backend`, `--debug-lines`, `--record` and
+`--opt-goal` (for example, `--opt-goal size` exits 2 with
+`unknown capture option --opt-goal`), and refuses other `--set` keys such as
+`host.prof.recorder_bytes` and `host.prof.snapshot_after_ns` (exit 2 with
+`unsupported profiling setting KEY=VALUE`). Task capture, rolling capture
+(including `prof snapshot`) and profiling a replay require a kit with a
+task-profiling or recording-capable runtime rather than Direct's `prof run`; see
+[rolling capture](profiling.md#rolling-capture) and
+[producer events](profiling.md#producer-events-and-retained-incidents).
+For [the offline timeline](profiling.md#offline-timeline), `prof timeline`
+emits the plain version-1 timeline JSON object, `--json` wraps that object in an
+`{"exit_class":"ok","result":...}` envelope, and `prof view` embeds the plain
+version-1 object directly in a self-contained offline HTML report (the viewer at
+[hirsel.ai/profiler/](https://hirsel.ai/profiler/) accepts both the plain object
+and the `--json` envelope).
 
 The residue command checks and links the named functions and writes a tab-separated
 report for their call closure. Each row identifies the function, enclosing natural

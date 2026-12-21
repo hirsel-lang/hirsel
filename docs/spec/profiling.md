@@ -148,10 +148,17 @@ membership rule. Line summaries attribute self totals only.
 `hirsel prof run PACKAGE` builds a package and forwards arguments after
 `--` to the executable. Use `--out FILE.hprof` for the profile. An optional
 `--package-store DIR` selects the package store for both lock creation and
-the build. The executable receives only the arguments after `--`. The native
-profiler takes capture options. It rejects `--release`, `--backend`,
-`--debug-lines` and `--record`. An explicit `--opt-goal speed` or
-`--opt-goal size` exits 2 with `unknown capture option --opt-goal`.
+the build, `--release` selects a release build, and `--entry DEFINITION`
+selects the entry definition. Grants come from the package manifest rather
+than CLI flags. The executable receives only the arguments after `--`.
+The native profiler accepts capture options (`--out`, `--mem`, `--pmu`,
+`--kernel`, `--debug`, `--json`, and `--set` for `host.prof.cpu_hz`,
+`host.prof.stack_bytes` and `host.prof.mem_rate`). It refuses `--grant`,
+`--tasks`, `--backend`, `--debug-lines`, `--record` and `--opt-goal`
+(for example, `--opt-goal speed` or `--opt-goal size` exits 2 with
+`unknown capture option --opt-goal`), and refuses other `--set` keys
+such as `host.prof.recorder_bytes` and `host.prof.snapshot_after_ns`
+(exit 2 with `unsupported profiling setting KEY=VALUE`).
 The executable must run natively on the profiling host.
 The guest inherits standard streams by default.
 `prof run --json` uses [structured execution](cli.md#structured-execution).
@@ -290,14 +297,15 @@ that follows the thread across CPUs.
 ### Rolling capture
 
 Rolling capture requires a task-profiling runtime. Direct's `hirsel prof run`
-cannot start a rolling capture. On a kit that supports task profiling, the
-recorder keeps recent task and join history so an operator can save it
+cannot start a rolling capture and refuses `--tasks` and
+`--set host.prof.recorder_bytes=...`. On a kit that supports task profiling,
+the recorder keeps recent task and join history so an operator can save it
 while the program keeps running.
 
-`host.prof.recorder_bytes` selects rolling capture and caps all of its
-memory at that many bytes, at least 1048576. The cap covers producer buffers,
-retained history, bookkeeping and snapshot working space. Rolling capture
-refuses `--mem`, `--pmu`, `--kernel`, `prof replay` and
+On such a kit, `host.prof.recorder_bytes` selects rolling capture and caps
+all of its memory at that many bytes, at least 1048576. The cap covers
+producer buffers, retained history, bookkeeping and snapshot working space.
+Rolling capture refuses `--mem`, `--pmu`, `--kernel`, `prof replay` and
 `prof attach`. The recorder settings come from `--set` only.
 
 Add `--set host.prof.cpu_hz=HZ` to retain CPU stacks. Without this explicit
@@ -438,15 +446,19 @@ PY
 ### Offline timeline
 
 ```text
-hirsel prof timeline FILE.hprof.incident.hprof --json
+hirsel prof timeline FILE.hprof.incident.hprof
 hirsel prof timeline FILE.hprof --start-ns LO --end-ns HI --limit 512 --json
 hirsel prof view FILE.hprof.incident.hprof --incident ID -o incident.html
 ```
 
-Timeline JSON is a standalone version-1 object. The viewer embeds exactly
-that selection and works offline. Open the local HTML directly, or
-drag the timeline JSON onto [hirsel.ai/profiler/](https://hirsel.ai/profiler/).
-The page reads the file locally without uploading it.
+`hirsel prof timeline FILE.hprof` emits the plain version-1 timeline JSON
+object (`{"version":1,...}`). Passing `--json` wraps that same object in an
+`{"exit_class":"ok","result":...}` envelope. `hirsel prof view` embeds the
+plain version-1 timeline object directly in the self-contained offline HTML
+report. Open the local HTML directly, or drag either the plain timeline
+object or the `--json` envelope onto
+[hirsel.ai/profiler/](https://hirsel.ai/profiler/); the viewer handles both
+locally without uploading the file.
 
 The [Linux profiler gate](../../tools/tests/prof-gate/README.md) checks
 timeline output and HTML generation. To inspect an incident in a browser,
@@ -488,8 +500,8 @@ selection only after reviewing its identifiers and symbols.
 
 ## Memory and budgets
 
-`prof replay --mem` observes a serial replay using the recorded tape's
-divergence check. A bare `--mem` selects sampled mode. `--mem=sampled` samples
+On a recording-capable kit, `prof replay --mem` observes a serial replay using
+the recorded tape's divergence check. A bare `--mem` selects sampled mode. `--mem=sampled` samples
 backing allocations with a geometric byte interval whose mean is the
 [memory sampling rate](../operator-settings.md#host-prof-mem-rate), 512 KiB by
 default. Set it with `--set host.prof.mem_rate=BYTES`. An allocation of `n`
@@ -529,8 +541,10 @@ Charges, slack and budgets depend on one replay worker owning region tails
 and observing the order of payer credits. Live workers can change both
 concurrently, and forcing them to run serially would change scheduling.
 
-`prof run --mem` profiles a live process with sampling only; `--mem=exact`
-refuses and names replay. Each worker has its own sampler with the same
+`prof run --mem` profiles a live process with sampling only; Direct's `prof run`
+accepts only bare `--mem` (refusing `--mem=exact` with
+`unknown capture option --mem=exact`), while a capture job requesting exact
+memory without replay refuses and names replay. Each worker has its own sampler with the same
 mean byte interval and records stack snapshots in its own chunks.
 A sampled allocation marks its address bucket so a free on any worker can
 skip the live sample lookup when that bucket is empty. More simultaneous samples than the observation entry budget or a free on a thread
@@ -571,7 +585,10 @@ would miss everything the process allocated before it.
 ## Query results
 
 `--limit` sets the row limit. It defaults to 20 rows (or 1024 per timeline track).
-Except for the standalone timeline, every JSON query includes `quality` and `result`. `quality` contains the
+Except for `prof timeline` (which emits a plain version-1 timeline object),
+every profile query emits a JSON object with `quality` and `result`. Passing
+`--json` to `prof timeline` or any other profile query wraps that payload in an
+`{"exit_class":"ok","result":...}` envelope. `quality` contains the
 `run_meta` fields, an `unresolved_pct`, a `host_stack_share` between zero
 and one, a `verdict` and `warnings`. A capture made by `prof run`, `prof attach`
 or `prof replay` records `profiler_cpu_ns`. That value is the CPU time the profiler
@@ -691,7 +708,7 @@ definition, `alloc`, `rc` and `copy` runtime calls, `cleanup` drops and frees,
 switch of at least 8 arms, which Direct lowers to sequential compares. Every row's
 details carry `"evidence": "static"`: these count emitted sites, not executions.
 CPU samples from `prof run` or `prof attach --debug` show how hot those sites are, and
-`prof replay --mem=exact` counts allocations exactly. The profiler takes the
+`prof replay --mem=exact` counts allocations exactly on a recording-capable kit. The profiler takes the
 rows only from a file whose GNU build ID matches the sampled image.
 
 ### Export
@@ -725,8 +742,9 @@ selection preserves semantic code addresses and `hirsel_code_revision`.
 
 ## Task, host-stack and I/O observations
 
-Direct's `hirsel prof run` does not capture task observations. A task-profiling
-runtime records task lifetimes, state and dispatch intervals, measured wakes,
+Direct's `hirsel prof run` refuses `--tasks` and does not capture task
+observations. On a kit with a task-profiling runtime, task profiling records
+task lifetimes, state and dispatch intervals, measured wakes,
 host-stack intervals and provider I/O operations. A task row has a
 scheduler-local runtime ID and a profile-wide ID. A causal edge records
 the witnessed source, destination and object. Timer, external and unresolved
