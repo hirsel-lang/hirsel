@@ -560,3 +560,219 @@ fn queue_limit_refuses_one_more_than_it_holds(tasks: Tasks) -> Result[(), ()] wa
     assert(std.sim.fs.queue_exhausted(unmount(take none)) == 1)
     Ok(())
 }
+
+// Writes `(at, len, byte)` in order, each through its own handle and each
+// issued before the next arrives, under write service times drawn from
+// `words` with mean 1000 ns. Returns the writes answered at each step of the
+// clock, as a set with bit i for write i (the first step is time 0), and the
+// file's bytes once all are answered.
+fn run_writes(
+    tasks: Tasks,
+    writes: List[(u64, u64, u8)],
+    words: List[u64],
+    limit: u64,
+) -> (List[u64], Bytes) waits {
+    let mut r = prepared(tasks, limit, words, std.sim.world.Latency(min: 0, mean: 1000))
+    let (tx, rx): (Sender[u64], Receiver[u64]) = channel.new(list.len(writes) + 1)
+    let mut running: List[Task[Result[(), WriteError]]] = list.new()
+    let mut i = 0u64
+    for (at, len, b) in writes {
+        let w = Writer(
+            d: r.d,
+            mode: ReadWrite,
+            at,
+            data: filled(len, b),
+            done: Some(channel.sender(tx)),
+            tag: 1u64 << i,
+        )
+        list.push(mut running, task.spawn(tasks, bytes 65536, take w, writer))
+        let _ = clock.idle(mut r.hand)
+        i += 1
+    }
+    let mut steps: List[u64] = list.new()
+    let mut answered = 0u64
+    while let Ok(tag) = channel.try_receive(rx) {
+        answered = answered | tag
+    }
+    list.push(mut steps, answered)
+    for _step in 0 .. 16 {
+        let Some(at) = clock.idle(mut r.hand) else {
+            break
+        }
+        clock.advance_to(mut r.hand, at)
+        let _ = clock.idle(mut r.hand)
+        answered = 0
+        while let Ok(tag) = channel.try_receive(rx) {
+            answered = answered | tag
+        }
+        if answered != 0 {
+            list.push(mut steps, answered)
+        }
+    }
+    while let Some(take t) = list.pop(mut running) {
+        expect(done(task.join(take t)), "a write failed")
+    }
+    let image = read_all(r.d, "f")
+    let _ = unmount(take r)
+    (take steps, take image)
+}
+
+// The bytes of writes applied in issue order over an empty file.
+fn issue_order_image(writes: List[(u64, u64, u8)]) -> Bytes {
+    let mut size = 0u64
+    for (at, len, _) in writes {
+        size = order.max(size, at + len)
+    }
+    let mut out = filled(size, 0)
+    for (at, len, b) in writes {
+        for k in at .. at + len {
+            out[k] = b
+        }
+    }
+    take out
+}
+
+// Replaying an explicit schedule gives the same steps and bytes every time.
+// A (0..1024) draws the longest time, B (512..1024) none and C (4096..4608)
+// a middle one: C is answered first, and B, which overlaps A, only with A,
+// although its own time is zero. Shrinking every word to zero leaves no
+// delay, so all three are answered at once.
+@test
+fn replayed_schedule_repeats_its_steps_and_image(tasks: Tasks) -> Result[(), ()] waits {
+    let writes: List[
+        (u64, u64, u8),
+    ] = [(0u64, 1024u64, 1u8), (512u64, 512u64, 2u8), (4096u64, 512u64, 3u8)]
+    let mut image = filled(4608, 0)
+    for k in 0u64 .. 512u64 {
+        image[k] = 1
+        image[512 + k] = 2
+        image[4096 + k] = 3
+    }
+    for _run in 0 .. 2 {
+        let (steps, got) = run_writes(tasks, writes, [ALL, 0u64, HALF], 8)
+        expect(steps == [0u64, 4u64, 3u64], "scheduled steps")
+        expect(got == image, "scheduled image")
+    }
+    let (steps, got) = run_writes(tasks, writes, list.new(), 8)
+    expect(steps == [7u64], "shrunk steps")
+    expect(got == image, "shrunk image")
+    Ok(())
+}
+
+// Ranges that overlap in several ways, and service-time words from none to
+// the longest with ties.
+fn schedule_gen() -> std.prop.Gen[List[(u64, u64)]] {
+    std.prop.list_of(std.prop.pair(std.prop.u64_in(0, 3), std.prop.u64_in(0, 4)), 1, 4)
+}
+
+fn schedule_law(take trial: std.prop.Case[List[(u64, u64)], ()]) -> Result[(), String] waits {
+    let spans: List[
+        (u64, u64),
+    ] = [(0u64, 512u64), (256u64, 512u64), (512u64, 512u64), (0u64, 1024u64)]
+    let levels: List[u64] = [0u64, 0x4000000000000000u64, HALF, 0xc000000000000000u64, ALL]
+    let mut writes: List[(u64, u64, u8)] = list.new()
+    let mut words: List[u64] = list.new()
+    let mut i = 0u64
+    for (span, level) in trial.value {
+        let (at, len) = spans[span]
+        list.push(mut writes, (at, len, int.truncate(i + 1)))
+        list.push(mut words, levels[level])
+        i += 1
+    }
+    // The model: write i is answered at the later of its own due time and
+    // the answer of every earlier write it overlaps.
+    let mut draws = cut(words)
+    let l = std.sim.world.Latency(min: 0, mean: 1000)
+    let mut answered_at: List[u64] = list.new()
+    for k in 0 .. list.len(writes) {
+        let (at, len, _) = writes[k]
+        let mut t = std.sim.world.latency(mut draws, l)
+        for j in 0 .. k {
+            let (other, other_len, _) = writes[j]
+            if other < at + len && at < other + other_len {
+                t = order.max(t, answered_at[j])
+            }
+        }
+        list.push(mut answered_at, t)
+    }
+    let mut want: List[u64] = [0u64]
+    let mut done_mask = 0u64
+    while done_mask != (1u64 << list.len(writes)) - 1 {
+        let mut next = 18446744073709551615u64
+        for k in 0 .. list.len(writes) {
+            if done_mask & (1u64 << k) == 0 {
+                next = order.min(next, answered_at[k])
+            }
+        }
+        let mut mask = 0u64
+        for k in 0 .. list.len(writes) {
+            if done_mask & (1u64 << k) == 0 && answered_at[k] == next {
+                mask = mask | (1u64 << k)
+            }
+        }
+        if next == 0 {
+            want[0] = mask
+        } else {
+            list.push(mut want, mask)
+        }
+        done_mask = done_mask | mask
+    }
+    let (steps, image) = run_writes(trial.tasks, writes, words, 8)
+    if steps != want {
+        return Error(string.from("answer steps differ from the model"))
+    }
+    if image != issue_order_image(writes) {
+        return Error(string.from("bytes differ from issue order"))
+    }
+    Ok(())
+}
+
+// Every schedule's answers match the model, which admits no other order: no
+// write is answered before its due time or before an earlier overlapping
+// write, none waits past both, and the bytes follow issue order.
+@test
+fn schedules_answer_only_as_the_model_allows(tasks: Tasks) -> Result[(), ()] waits {
+    let mut cfg = std.prop.config()
+    cfg.cases = 64
+    cfg.case_bytes = 16777216
+    std.prop.check_tasks(tasks, (), cfg, schedule_gen(), schedule_law)
+}
+
+// Rounds of seven disjoint writes against a limit of four: each round four
+// wait and three are refused with EAGAIN, the four are answered by one step of
+// the clock, and the next round finds all four places free again.
+@test
+fn bursts_past_the_limit_refuse_the_excess_and_drain(tasks: Tasks) -> Result[(), ()] waits {
+    let mut words: List[u64] = list.new()
+    list.fill(mut words, 21, HALF)
+    let mut r = prepared(tasks, 4, words, std.sim.world.Latency(min: 0, mean: 1000))
+    for _round in 0 .. 3 {
+        let mut running: List[Task[Result[(), WriteError]]] = list.new()
+        for i in 0u64 .. 7u64 {
+            list.push(mut running, write(tasks, r.d, ReadWrite, i * 4096, filled(512, 1)))
+        }
+        let _ = clock.idle(mut r.hand)
+        let mut steps = 0u64
+        while let Some(at) = clock.idle(mut r.hand) {
+            expect(steps < 2, "the queue did not drain")
+            clock.advance_to(mut r.hand, at)
+            steps += 1
+        }
+        expect(steps == 1, "drain steps")
+        let mut answered = 0u64
+        let mut refused = 0u64
+        while let Some(take t) = list.pop(mut running) {
+            let result = task.join(take t)
+            if done(result) {
+                answered += 1
+            } else if busy(result) {
+                refused += 1
+            } else {
+                fail("a write neither answered nor refused")
+            }
+        }
+        expect(answered == 4 && refused == 3, "admitted and refused")
+    }
+    expect(std.sim.fs.queue_exhausted(unmount(take r)) == 9, "exhausted count")
+    Ok(())
+}
