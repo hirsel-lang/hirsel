@@ -212,37 +212,43 @@ fn collect_slots(s: u64, closing: bool) noalloc {
 
 @private_kernel
 fn slab_block(ctx: u64, n: u64, obs: u64) -> u64 noalloc {
-    let stride = if n <= 224 {
-        256
+    let mut stride = 4128
+    let mut head = ctx + 616 + bytes[ForeignState] + bytes[IdleTask] + 32
+    if n <= 224 {
+        stride = 256
+        head = ctx + 192
     } else if n <= 256 {
-        288
+        stride = 288
+        head = ctx + 616 + bytes[ForeignState] + bytes[IdleTask]
     } else if n <= 512 {
-        544
+        stride = 544
+        head = ctx + 616 + bytes[ForeignState] + bytes[IdleTask] + 8
     } else if n <= 1024 {
-        1056
+        stride = 1056
+        head = ctx + 616 + bytes[ForeignState] + bytes[IdleTask] + 16
     } else if n <= 2048 {
-        2080
-    } else {
-        4128
+        stride = 2080
+        head = ctx + 616 + bytes[ForeignState] + bytes[IdleTask] + 24
     }
-    let head = slab_head(ctx, stride)
     let mut s = rt.load64(head)
     if s == 0 {
         s = fresh_slab(ctx, head, stride)
     }
-    if rt.load64(s + 16) == 0 && rt.atomic_load64(s + 48, Acquire) != 0 {
-        collect_slots(s, false)
-    }
     let mut slot = rt.load64(s + 16)
+    if slot == 0 && rt.atomic_load64(s + 48, Acquire) != 0 {
+        collect_slots(s, false)
+        slot = rt.load64(s + 16)
+    }
     if slot != 0 {
         rt.store64(s + 16, rt.load64(slot))
         rt.zero(slot + 32, n)
     } else {
-        if rt.load64(s + 24) + stride > 16384 {
+        let mut offset = rt.load64(s + 24)
+        if offset + stride > 16384 {
             collect_slots(s, true)
             s = fresh_slab(ctx, head, stride)
+            offset = rt.load64(s + 24)
         }
-        let offset = rt.load64(s + 24)
         slot = s + offset
         rt.store64(s + 24, offset + stride)
     }
@@ -479,7 +485,10 @@ fn block_fp(ctx: u64, payer: u64, n: u64, a: u64, charge: u64, fp: u64) -> u64 n
     // @observe trace_block(ctx, p, n)
     rt.store64(p - 16, charge)
     rt.store64(p - 8, payer)
-    alloc_trace_alloc(ctx, p, n, fp)
+    let ks = rt.atomic_load64(rt.process_word(), Relaxed)
+    if ks == 0 || rt.atomic_load64(ks + rt.offset_of(KernelState, alloc_trace), Relaxed) != 1 {
+        alloc_trace_alloc(ctx, p, n, fp)
+    }
     p
 }
 
@@ -502,7 +511,10 @@ fn recycle_slot(s: u64, slot: u64) noalloc {
 
 @private_kernel
 fn discard(p: u64) noalloc {
-    alloc_trace_free(p)
+    let ks = rt.atomic_load64(rt.process_word(), Relaxed)
+    if ks == 0 || rt.atomic_load64(ks + rt.offset_of(KernelState, alloc_trace), Relaxed) != 1 {
+        alloc_trace_free(p)
+    }
     // @observe trace_free(p)
     let s = rt.load64(p - 32)
     let flags = rt.load64(p - 24)
@@ -553,14 +565,21 @@ fn funded(ctx: u64, n: u64, parent: u64) -> u64 noalloc {
 @private_kernel
 fn admit_charge(ctx: u64, p: u64, n: u64, overflow: bool, kind: u64) -> bool noalloc {
     let room = rt.load64(p)
-    let fits = !overflow && n <= room && !test_admit(ctx, kind, 0, n, room) && (rt.load64(ctx + 424) == 0 || !injected(ctx, n))
+    let fits = !overflow
+        && n <= room
+        && (rt.load64(ctx + 472) == 0 || !test_admit(ctx, kind, 0, n, room))
+        && (rt.load64(ctx + 424) == 0 || !injected(ctx, n))
     if fits {
         let shared = rt.load64(ctx + 304) != 0 && rt.load64(ctx + 152) != 0
         if shared { lock(p + 32) }
         rt.store64(p, room - n)
         let outstanding = rt.load64(p + 8) + n
         rt.store64(p + 8, outstanding)
-        if p == rt.load64(ctx + 408) { sample_charge(ctx, outstanding + rt.load64(ctx + 568)) }
+        if p == rt.load64(ctx + 408) {
+            let amount = outstanding + rt.load64(ctx + 568)
+            if amount > rt.load64(ctx + 544) { rt.store64(ctx + 544, amount) }
+            if amount > rt.load64(ctx + 552) { rt.store64(ctx + 552, amount) }
+        }
         if shared { unlock(p + 32) }
     }
     fits
@@ -808,7 +827,12 @@ fn alloc_fp(ctx: u64, n: u64, a: u64, charge: u64, overflow: bool, fp: u64) -> A
 
 @private_kernel
 pub fn hirsel_core_alloc(ctx: u64, reserved: u64, n: u64, a: u64, charge: u64, overflow: bool, kind: u8) -> Allocation noalloc {
-    alloc_fp(ctx, n, a, charge, overflow, rt.frame_pointer())
+    let p = rt.load64(ctx)
+    if admit_charge(ctx, p, charge, overflow, 0) {
+        Allocation(ptr: block_fp(ctx, p, n, a, charge, rt.frame_pointer()), requested: 0, available: 0)
+    } else {
+        Allocation(ptr: 0, requested: if overflow { 0xffffffffffffffff } else { charge }, available: rt.load64(p))
+    }
 }
 
 @private_kernel
@@ -822,7 +846,9 @@ pub fn hirsel_core_block_payer(p: u64) -> u64 noalloc { rt.load64(p - 8) }
 @private_kernel
 pub fn hirsel_core_free(p: u64, charge: u64) noalloc {
     if p != 0 {
-        hirsel_core_refund(rt.load64(p - 8), charge)
+        if charge != 0 {
+            hirsel_core_refund(rt.load64(p - 8), charge)
+        }
         discard(p)
     }
 }
@@ -834,15 +860,18 @@ pub fn hirsel_core_free_box(ctx: u64, p: u64, charge: u64) noalloc { hirsel_core
 pub fn hirsel_core_frame_admit(ctx: u64, charge: u64, overflow: bool) -> Allocation noalloc {
     let p = rt.load64(ctx)
     let n = rt.load64(p)
-    if overflow || n < charge || test_admit(ctx, 1, 0, charge, n) {
+    if overflow || n < charge || (rt.load64(ctx + 472) != 0 && test_admit(ctx, 1, 0, charge, n)) {
         Allocation(ptr: 0, requested: if overflow { 0xffffffffffffffff } else { charge }, available: n)
     } else {
         rt.store64(p, n - charge)
         if p == rt.load64(ctx + 408) {
             let shared = rt.load64(ctx + 304) != 0 && rt.load64(ctx + 152) != 0
             if shared { lock(p + 32) }
-            rt.store64(ctx + 568, rt.load64(ctx + 568) + charge)
-            sample_charge(ctx, root_charge(ctx))
+            let frames = rt.load64(ctx + 568) + charge
+            rt.store64(ctx + 568, frames)
+            let amount = rt.load64(p + 8) + frames
+            if amount > rt.load64(ctx + 544) { rt.store64(ctx + 544, amount) }
+            if amount > rt.load64(ctx + 552) { rt.store64(ctx + 552, amount) }
             if shared { unlock(p + 32) }
         }
         Allocation(ptr: ctx, requested: 0, available: 0)
