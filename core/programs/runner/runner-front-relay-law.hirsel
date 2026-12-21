@@ -1939,3 +1939,135 @@ fn protected_origin_cuts_one_tcp_writer(
     h1_cut_protected(mut group, 2u64, 1u64)
     Ok(())
 }
+
+fn reactor_stream(
+    n: Net,
+    clock: Clock,
+    tasks: Tasks,
+) -> (WriteHalf, Receiver[FrontEvent], Task[()]) waits {
+    let (take peer, take server) = slot_law_pair(n, clock)
+    let (_, take output) = net.split(take peer)
+    let (take input, _) = net.split(take server)
+    let (events, inbox): (Sender[FrontEvent], Receiver[FrontEvent]) = channel.new(16)
+    let reader = task.spawn(
+        tasks,
+        bytes 1048576,
+        HostStreamReader(input: Stream(take input), maximum: 4096, events: take events),
+        read_place_stream,
+    )
+    (take output, take inbox, take reader)
+}
+
+fn reactor_load(take job: (WriteHalf, Receiver[()], Sender[()], Clock)) -> u64 waits {
+    let (take sink, take stop, take started, clock) = take job
+    let mut output = take sink
+    let until = At(clock, std.clock.deadline_after_ms(host.mono_ns(clock), 10000))
+    let mut count = 0u64
+    let body: Bytes = [0x61; 2048]
+    loop {
+        let frame = option.unwrap(encode_front_output(Frames([(count, 2048)], clone(body))))
+        assert(send_frame(mut output, frame, 4096, until))
+        count += 1
+        if count == 32 {
+            result.unwrap(channel.send(started, ()))
+        }
+        if let Ok(()) = channel.try_receive(stop) {
+            return count
+        }
+    }
+}
+
+fn reactor_drain(take inbox: Receiver[FrontEvent]) -> u64 waits {
+    let mut count = 0u64
+    let expected: Bytes = [0x61; 2048]
+    while let Ok(take event) = channel.receive(inbox) {
+        match take event {
+            PlaceOutput(Frames(spans, body)) => {
+                assert(spans == [(count, 2048)] && body == expected)
+                count += 1
+            },
+            PlaceDisconnected => {
+                assert(result.is_err(channel.receive(inbox)))
+                return count
+            },
+            _ => fail("unexpected flood event"),
+        }
+    }
+    fail("missing flood disconnect")
+}
+
+fn reactor_cycle(n: Net, clock: Clock, tasks: Tasks, id: u64) waits {
+    let (take sink, take events, take handle) = reactor_stream(n, clock, tasks)
+    let mut reader = take handle
+    let mut output = take sink
+    let until = At(clock, std.clock.deadline_after_ms(host.mono_ns(clock), 1000))
+    let frame = option.unwrap(encode_front_output(Credit(id, 1)))
+    assert(send_frame(mut output, frame, 4096, until))
+    let Ok(PlaceOutput(Credit(got, 1))) = channel.receive_until(events, until) else {
+        fail("missing or stale front output")
+    }
+    assert(got == id)
+    // Retire a reader partway through its next frame. The subsequent connection
+    // must deliver only its own credit, even when the previous close was queued.
+    result.unwrap(std.net.send_all(mut output, b"\x20\x00\x00\x00late", b"", until))
+    if id % 3 == 0 {
+        task.cancel(mut reader)
+    }
+    drop(take output)
+    if id % 3 == 1 {
+        task.cancel(mut reader)
+    }
+    match task.join(take reader) {
+        Ok(()) => {
+            let Ok(PlaceDisconnected) = channel.try_receive(events) else {
+                fail("missing disconnect")
+            }
+        },
+        Error(Cancelled(_)) => assert(id % 3 != 2),
+        Error(Failed(causes)) => fail(std.task.causes_text(causes)),
+    }
+    let Error(Closed) = channel.try_receive(events) else {
+        fail("duplicate or late front event")
+    }
+}
+
+@test
+fn reactor_flood_and_reuse(n: Net, clock: Clock, tasks: Tasks) -> Result[(), ()] waits {
+    let (take hot, take events, take reader) = reactor_stream(n, clock, tasks)
+    let (stop, signal): (Sender[()], Receiver[()]) = channel.new(1)
+    let (started, ready): (Sender[()], Receiver[()]) = channel.new(1)
+    let drain = task.spawn(tasks, bytes 1048576, take events, reactor_drain)
+    let flood = task.spawn(
+        tasks,
+        bytes 1048576,
+        (take hot, take signal, take started, clock),
+        reactor_load,
+    )
+    let (take idle, take peer) = slot_law_pair(n, clock)
+    let (take input, _) = net.split(take peer)
+    let mut waiting = take input
+    result
+        .unwrap(channel.receive_until(
+        ready,
+        At(clock, std.clock.deadline_after_ms(host.mono_ns(clock), 5000)),
+    ))
+    let deadline = std.clock.deadline_after_ms(host.mono_ns(clock), 20)
+    let mut data: Bytes = list.new()
+    let Error(
+        408,
+    ) = read_front_head(mut waiting, mut data, std.http.defaults(), At(clock, deadline)) else {
+        fail("idle front did not time out")
+    }
+    let wake = host.mono_ns(clock)
+    assert(wake >= deadline && wake <= std.clock.deadline_after_ms(deadline, 500))
+    assert(list.is_empty(data))
+    drop(take idle)
+    for id in 1u64 .. 25 {
+        reactor_cycle(n, clock, tasks, id)
+    }
+    result.unwrap(channel.send(stop, ()))
+    let sent = result.unwrap(task.join(take flood))
+    result.unwrap(task.join(take reader))
+    assert(sent > 32 && result.unwrap(task.join(take drain)) == sent)
+    Ok(())
+}
