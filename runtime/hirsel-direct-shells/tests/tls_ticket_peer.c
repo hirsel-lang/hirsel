@@ -84,8 +84,9 @@ int main(int argc, char **argv) {
     SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, NULL);
     SSL_CTX_set_session_cache_mode(ctx, SSL_SESS_CACHE_CLIENT | SSL_SESS_CACHE_NO_INTERNAL_STORE);
     SSL_CTX_sess_set_new_cb(ctx, ticket);
-    for (int i = 0; i < 2; i++) {
-        assert(SSL_CTX_set_ciphersuites(ctx, i ? "TLS_AES_128_GCM_SHA256" : "TLS_AES_256_GCM_SHA384"));
+    const char *suites[] = {"TLS_AES_256_GCM_SHA384", "TLS_AES_128_GCM_SHA256", "TLS_CHACHA20_POLY1305_SHA256"};
+    for (int i = 0; i < TICKET_SUITES; i++) {
+        assert(SSL_CTX_set_ciphersuites(ctx, suites[i]));
         for (scenario = EMPTY; scenario < TICKET_CASES; scenario++) connect_case(ctx, atoi(argv[1]));
         SSL_SESSION_free(first);
         SSL_SESSION_free(rotated);

@@ -14,9 +14,10 @@ static int select_http(SSL *ssl, const unsigned char **out, unsigned char *len,
     return SSL_TLSEXT_ERR_OK;
 }
 
-int main(void) {
+int main(int argc, char **argv) {
     SSL_CTX *ctx = SSL_CTX_new(TLS_server_method());
     assert(ctx && SSL_CTX_set_min_proto_version(ctx, TLS1_3_VERSION));
+    assert(argc == 2 && SSL_CTX_set_ciphersuites(ctx, argv[1]));
     assert(SSL_CTX_use_certificate_file(ctx,"server/alpha.der",SSL_FILETYPE_ASN1));
     assert(SSL_CTX_use_PrivateKey_file(ctx,"server/alpha.p8",SSL_FILETYPE_ASN1));
     assert(SSL_CTX_load_verify_locations(ctx,"server/ca.pem",NULL));

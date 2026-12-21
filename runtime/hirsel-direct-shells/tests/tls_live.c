@@ -266,24 +266,27 @@ static uint8_t exercise(Word ctx, Word cfg, Word out) {
         assert(!j.status && !j.kind && !j.causes && done);
         if (scenario == BAD_SIGNATURE) leaf[cert.len-1] ^= 1;
     }
-    int pair[2], status;
-    assert(!pipe(pair));
-    pid_t pid = fork();
-    assert(pid >= 0);
-    if (!pid) {
-        close(pair[0]);
-        assert(dup2(pair[1], 1) == 1);
+    const char *suites[] = {"TLS_AES_256_GCM_SHA384", "TLS_AES_128_GCM_SHA256", "TLS_CHACHA20_POLY1305_SHA256"};
+    for (size_t i = 0; i < sizeof suites / sizeof suites[0]; i++) {
+        int pair[2], status;
+        assert(!pipe(pair));
+        pid_t pid = fork();
+        assert(pid >= 0);
+        if (!pid) {
+            close(pair[0]);
+            assert(dup2(pair[1], 1) == 1);
+            close(pair[1]);
+            execl("./tls_request", "./tls_request", suites[i], (char *)NULL);
+            _exit(127);
+        }
         close(pair[1]);
-        execl("./tls_request", "./tls_request", (char *)NULL);
-        _exit(127);
+        uint16_t port;
+        assert(read(pair[0], &port, 2) == 2);
+        close(pair[0]);
+        scenario = PRESENT;
+        client(ctx, ntohs(port));
+        assert(waitpid(pid, &status, 0) == pid && status == 0);
     }
-    close(pair[1]);
-    uint16_t port;
-    assert(read(pair[0], &port, 2) == 2);
-    close(pair[0]);
-    scenario = PRESENT;
-    client(ctx, ntohs(port));
-    assert(waitpid(pid, &status, 0) == pid && status == 0);
     scenario = WRONG_SCOPE;
     client(ctx, a.port);
     hirsel_core_socket_drop(ctx, a.value);
