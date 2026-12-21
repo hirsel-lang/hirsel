@@ -333,6 +333,37 @@ static Address dynamic_bind(Word ctx, Word net) {
     return hirsel_core_host_udp_bind(ctx, net, 0, 0, 0x7f000001, 0, options, 0);
 }
 
+static uint8_t dscp(Word ctx, Word cfg, Word out) {
+    (void)cfg;
+    (void)out;
+    Address rx = dynamic_bind(ctx, 2);
+    assert(!rx.status && !rx.error && rx.port);
+    Word options[] = {1UL | (1536UL << 32), 0, 0, 0};
+    Word tx = ok(hirsel_core_host_udp_open(ctx, 2, false, options, 0));
+    uint8_t rows[2][48] = {{[16]=1, [26]=127, [29]=1, [44]=2}};
+    memcpy(rows[0] + 42, &rx.port, sizeof rx.port);
+    memcpy(rows[1], rows[0], sizeof rows[0]);
+    rows[1][8] = 1;
+    Buffer data = {"ab", 2, 2}, packets = {rows, 2, 2};
+    uint8_t bytes[2], records[2][64];
+    Buffer payload = {bytes, 0, 2}, received = {records, 0, 2};
+    const uint8_t marks[] = {46, 64};
+    for (size_t i = 0; i < sizeof marks; ++i) {
+        rows[1][45] = marks[i];
+        Outcome denied = hirsel_core_host_udp_send(ctx, tx, &data, &packets, 0, 0, 0, 0);
+        assert(!denied.status && denied.error == 1 && !denied.value && !denied.written);
+        assert(!ok(hirsel_core_host_udp_try_recv(ctx, rx.value, &payload, &received, 0)));
+        assert(!payload.len && !received.len);
+    }
+    packets.len = 1;
+    assert(ok(hirsel_core_host_udp_send(ctx, tx, &data, &packets, 0, 0, 0, 0)) == 1);
+    assert(ok(hirsel_core_host_udp_try_recv(ctx, rx.value, &payload, &received, 0)) == 1);
+    assert(payload.len == 1 && bytes[0] == 'a' && received.len == 1 && records[0][61] == 2);
+    hirsel_core_socket_drop(ctx, tx);
+    hirsel_core_socket_drop(ctx, rx.value);
+    return 0;
+}
+
 static uint8_t restricted(Word ctx, Word cfg, Word out) {
     (void)cfg;
     (void)out;
@@ -355,9 +386,13 @@ static uint8_t restricted(Word ctx, Word cfg, Word out) {
 int main(void) {
     Word input[40] = {1048576};
     assert(!hirsel_core_os_run(input, 0, run));
-    Word grants[] = {9,0,1,0}, rule[11] = {6,0,0x7f000001,32 | (1UL<<16) | (65535UL<<32)};
+    Word grants[] = {9,0,1,0}, rule[2][11] = {{6,0,0x7f000001,32 | (1UL<<16) | (65535UL<<32)},
+                                             {7,0,0x7f000001,32 | (1UL<<16) | (65535UL<<32)}};
     Word live[40] = {1048576, [5]=514, [7]=(Word)grants, [8]=2, [9]=(Word)rule, [10]=1};
     assert(!hirsel_core_os_run(live, 0, restricted));
+    live[10] = 2;
+    assert(!hirsel_core_os_run(live, 0, dscp));
+    puts("Direct UDP rejects unauthorized DSCP batches before issue and preserves ECN");
     puts("Served ConnectUnix alarm, grants, deadline, stream I/O, release and reply validation passed");
     puts("Direct served UDP bind, open, grants, packet staging, invalid replies and release passed");
 }
