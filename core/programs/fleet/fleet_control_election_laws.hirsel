@@ -1754,3 +1754,101 @@ fn fleet_confirmation_head_outcomes(c: Clock, tasks: Tasks, out: Stdout) -> Resu
     assert(applied == refused)
     Ok(())
 }
+
+fn recovered_receipt(
+    mut db: store.Db,
+    beat: store.Cell[u64],
+    stream: store.StreamKey,
+    digest: store.RequestDigest,
+) -> (store.StoreId, u64, Option[u64], Bytes) waits {
+    let snap = store.snapshot(db)
+    assert(result.unwrap(store.stream_latest(db, stream)) == Some((0u64, digest)))
+    let changed = store.request_digest(b"other", b"")
+    assert(changed != digest)
+    let RequestMismatch = result.unwrap(store.admit(mut db, stream, 0, changed)) else {
+        fail("a different request recovered the receipt")
+    }
+    let Duplicate(take saved) = result.unwrap(store.admit(mut db, stream, 0, digest)) else {
+        fail("retry did not return the durable receipt")
+    }
+    let count = result
+        .unwrap(store.cell_get(result.unwrap(store.reader(db)), store.snapshot(db), beat))
+    let version = store.version(store.snapshot(db))
+    assert(version == store.version(snap))
+    (store.identity(db), version, count, clone(saved.reply))
+}
+
+@test
+fn topology_observed_recovered_call(c: Clock, tasks: Tasks) -> Result[(), ()] waits {
+    let bucket = s3.bucket.start(tasks, c, elect_spec([]))
+    let mut inc = found_incumbent(bucket, tasks)
+    let stream = store.StreamKey(
+        caller: store.Caller(issuer: 2, subject: b"controller"),
+        id: store.StreamId(t: store.keyed_time(inc.db), n: 1),
+    )
+    let digest = store.request_digest(b"increment", b"")
+    assert(
+        result
+            .unwrap(store.cell_get(
+            result.unwrap(store.reader(inc.db)),
+            store.snapshot(inc.db),
+            inc.beat,
+        ))
+            == None,
+    )
+    let Admitted(take token) = result.unwrap(store.admit(mut inc.db, stream, 0, digest)) else {
+        fail("fresh call was not admitted")
+    }
+    let base = store.version(store.snapshot(inc.db))
+    let plan = store.Plan(n_e: 65536, s_e: 65536, reply_max: 16, trace: None)
+    let Committed(
+        take receipt,
+    ) = result
+        .unwrap(store.serve(
+        mut inc.db,
+        take token,
+        plan,
+        inc.beat,
+        fn(mut tx, cell) -> Result[Bytes, Bytes] {
+            let count = match result.unwrap(store.cell_fetch(tx, cell)) {
+                Some(n) => n + 1,
+                None => 1u64,
+            }
+            result.unwrap(store.cell_set(mut tx, cell, count))
+            let mut reply: Bytes = list.new()
+            result.unwrap(std.codec.encode(std.codec.of_u64(), mut reply, count))
+            Ok(take reply)
+        },
+    )) else {
+        fail("increment did not commit")
+    }
+    result.unwrap(store.durable(mut inc.db, receipt.ticket))
+    let Journal(_, _, version) = receipt.ticket.mark else {
+        fail("missing journal ticket")
+    }
+    assert(
+        version == base + 1
+            && result.unwrap(std.codec.decode(std.codec.of_u64(), receipt.reply)) == 1,
+    )
+    let before = recovered_receipt(mut inc.db, inc.beat, stream, digest)
+    assert(before == (inc.control, version, Some(1u64), clone(receipt.reply)))
+    let mut successor = elect_standby(Standby(
+        endpoint: bucket.endpoint,
+        network: bucket.network,
+        time: bucket.time,
+        tasks,
+        expected: inc.control,
+    ))
+    let claim = result.unwrap(store.claim_of(successor))
+    assert(claim.epoch == inc.claim.epoch + 1 && claim.holder != inc.claim.holder)
+    let Ok((_, _, _, _, _, beat)) = controller_schema(mut successor, Migrate) else {
+        fail("missing adopted controller schema")
+    }
+    let after = recovered_receipt(mut successor, beat, stream, digest)
+    assert(after == before)
+    let Incumbent(db: take old, ..) = take inc
+    let _ = store.close(take old)
+    result.unwrap(store.close(take successor))
+    let _ = audit(s3.bucket.finish(take bucket))
+    Ok(())
+}
