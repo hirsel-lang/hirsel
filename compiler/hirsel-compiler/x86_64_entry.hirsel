@@ -1,0 +1,144 @@
+type EarlyReturn {
+    arg: u8,
+    limit: u32,
+    slow: u8,
+    result: u8,
+}
+
+fn entry_arg(b: ir.Body, v: ir.ValueId) -> Option[u8] {
+    for k in 0u64 .. int.widen(b.blocks[0].params.len) {
+        if ir.param(b, 0, k) == v {
+            return Some(machine.arg_reg(k))
+        }
+    }
+    None
+}
+
+// Only the incoming ABI registers exist before Enter. The slow path must
+// need neither definition we remove, even through a failure edge.
+fn early_return(b: ir.Body, live: liveness.Live, p: machine.Plan) -> Option[EarlyReturn] {
+    if list.len(b.blocks) < 3 || b.blocks[0].insts.len != 2 || b.blocks[1].insts.len != 0 {
+        return None
+    }
+    let ir.Branch(condition: test, yes: y, no: n) = b.blocks[0].term else {
+        return None
+    }
+    let yes = b.edges[int.widen(y.id)]
+    let no = b.edges[int.widen(n.id)]
+    if yes.args.len != 0
+        || no.args.len != 0
+        || !(
+            (yes.target.id == 1 && no.target.id == 2) || (yes.target.id == 2 && no.target.id == 1)
+        ) {
+        return None
+    }
+    let ir.Return(out) = b.blocks[1].term else {
+        return None
+    }
+    if out.len != 1 {
+        return None
+    }
+    let result = entry_arg(b, b.pool[int.widen(out.start)])?
+    let k: u64 = int.widen(b.blocks[0].insts.start)
+    let ir.Const(result: c, bits: bits) = b.insts[k] else {
+        return None
+    }
+    let ir.Compare(left: l, right: r, result: v, ..) = b.insts[k + 1] else {
+        return None
+    }
+    if r != c
+        || v != test
+        || liveness.has(live.entry, 2 * live.words, ir.value_name(c))
+        || liveness.has(live.entry, 2 * live.words, ir.value_name(v)) {
+        return None
+    }
+    let arg = entry_arg(b, l)?
+    let limit = rel32(int.truncate::[u64, i64](bits))?
+    // Neither the comparison nor its return may have other predecessors.
+    for i in 3u64 .. list.len(p.blocks) {
+        for o in view p.blocks[i].ops {
+            match o {
+                machine.Branch(to: t, ..) | machine.Jump(to: t) if t <= 2 => return None,
+                _ => {}
+            }
+        }
+    }
+    for o in view p.blocks[1].ops {
+        if let machine.Select(cond: cond, ..) = o {
+            let slow = cond_code(cond)
+                ^ (
+                    if yes.target.id == 1 {
+                        1u8
+                    } else {
+                        0u8
+                    }
+                )
+            return Some(EarlyReturn(arg: arg, limit: limit, slow: slow, result: result))
+        }
+    }
+    None
+}
+
+fn shift_sites(mut sites: List[u64], by: u64) {
+    for i in 0u64 .. list.len(sites) {
+        sites[i] += by
+    }
+}
+
+pkg fn encode_native(
+    b: ir.Body,
+    live: liveness.Live,
+    take plan: machine.Plan,
+    id: u32,
+) -> Result[member.Member, EncodeFault] {
+    let Some(g) = early_return(b, live, plan) else {
+        return encode(plan, id, 0)
+    }
+    let mut p = take plan
+    p.blocks[1].ops = []
+    p.blocks[2].ops = []
+    let mut m = encode(p, id, 0)?
+    let mut code: Bytes = [rex(true, 0, g.arg), 0x81, modrm(3, 7, g.arg)]
+    ir.put_word_le(mut code, g.limit)
+    ir.extend(
+        mut code,
+        [
+            0x70u8 + g.slow,
+            6,
+            rex(true, g.result, 0),
+            0x89,
+            modrm(3, g.result, machine.RAX),
+            0x31,
+            0xd2,
+            0xc3,
+        ],
+    )
+    let n = list.len(code)
+    if list.len(m.bytes) + n > LIMIT {
+        return Error(Full)
+    }
+    // Move code and site data together so all local displacements stay valid.
+    ir.extend(mut code, m.bytes)
+    m.bytes = take code
+    m.sections[0].len += n
+    m.defs[0].extent += n
+    for j in 1u64 .. list.len(m.sections) {
+        m.sections[j].start += n
+    }
+    for j in 0u64 .. list.len(m.refs) {
+        m.refs[j].field += n
+        m.refs[j].insn += n
+    }
+    shift_sites(mut m.exec.calls, n)
+    shift_sites(mut m.exec.returns, n)
+    list.insert(mut m.exec.returns, 0, n - 1)
+    for j in 0u64 .. list.len(m.exec.fails) {
+        m.exec.fails[j].insn += n
+    }
+    let mut starts: List[u64] = [0u64, 7, 9, 12, 14]
+    for pc in m.exec.insns {
+        ir.push(mut starts, pc + n)
+    }
+    m.exec.insns = take starts
+    Ok(take m)
+}
