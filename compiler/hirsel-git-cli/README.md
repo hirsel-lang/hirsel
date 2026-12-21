@@ -2,7 +2,7 @@
 
 Build from the checkout with `hirsel build compiler/hirsel-git-cli --release --output target/hirsel-git`. Run the resulting executable inside a repository or pass a relative directory with `-C`. The process receives its current directory, arguments and standard streams. It has no network or program execution grant.
 
-## Compatibility matrix v9
+## Compatibility matrix v10
 
 The comparison version is Git 2.43.0. Both SHA-1 and SHA-256 are supported. Raw paths in tree objects are preserved byte for byte with `-z`.
 
@@ -19,8 +19,12 @@ The comparison version is Git 2.43.0. Both SHA-1 and SHA-256 are supported. Raw 
 | `diff` | `--cached` or `--staged` with `--no-renames` and `--name-only` or `--name-status`, optional `-z`, commit and literal paths after `--` | Compares the index to the commit tree. Defaults to HEAD or the empty tree on an unborn branch. The traversal permits 128 nested directories and 128 MiB of expanded tree paths. |
 | `update-index` | `[--add] --cacheinfo MODE,OID,PATH`, three separate arguments, or `--force-remove [--] PATH` | One literal path and full object ID. Refuses unresolved paths, file/directory conflicts and extensions it cannot preserve. Invalidates derived caches. |
 | `write-tree` | Optional `--missing-ok`, `--prefix=DIR` | Writes trees from the staged index without changing the index or refs. Requires resolved entries. Skips intent-to-add entries. |
+| `branch` | `--show-current` | Prints the current branch, including unborn branches. Detached HEAD produces no output. |
+| `symbolic-ref` | `[-q]` or `--quiet`, optional `--short`, `--recurse` or `--no-recurse`, then `HEAD` or a full ref | Read only. Resolves at most 16 names. Quiet mode exits 1 for a direct or absent reference. |
 | `tag` | No arguments, `-l` or `--list` | Lists all UTF-8 tag names in byte order. Supports loose and packed refs, including symbolic tags. |
 | `ls-tree` | Optional `-z` and one tree or commit | One level. Annotated tags can point to trees or commits. |
+
+With `-C`, a linked worktree can use relative `gitdir` and `commondir` paths within the original directory grant. Absolute pointers are unsupported.
 
 Literal path arguments select a file or a directory and its descendants. Use `:(literal)` for names containing wildcard characters.
 

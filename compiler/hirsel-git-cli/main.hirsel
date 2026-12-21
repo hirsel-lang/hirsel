@@ -51,7 +51,7 @@ fn init(d: Dir, words: List[String]) -> Result[Bytes, String] waits {
     Ok(string.into_bytes("Initialized empty Git repository in \(path)\(suffix)/\n"))
 }
 
-fn open(d: Dir) -> Result[git.repository.Repository, String] waits {
+fn open_at(grant: Dir, d: Dir, cwd: String) -> Result[git.repository.Repository, String] waits {
     if let Ok(local) = host.open_dir(d, ".git") {
         return git.repository.open(local, local)
     }
@@ -67,12 +67,15 @@ fn open(d: Dir) -> Result[git.repository.Repository, String] waits {
         d,
         ".",
         scoped fn(path: String) -> Result[Dir, String] waits {
-            let short = if let Some(p) = string.strip_prefix(path, "./") {
-                clone(p)
-            } else {
-                clone(path)
+            let mut relative = string.new()
+            std.host_path.join(mut relative, cwd, path)
+            if relative == "." {
+                return Ok(grant)
             }
-            Ok(host.open_dir(d, short) ?=> |_| "cannot open Git directory \(path)")
+            if !std.path.is_valid(relative) {
+                return Error("Git directory outside the grant")
+            }
+            Ok(host.open_dir(grant, relative) ?=> |_| "cannot open Git directory \(path)")
         },
         scoped fn() -> Result[String, String] waits {
             Error("not a git repository")
@@ -88,7 +91,13 @@ fn missing(d: Dir, path: String) -> bool waits {
     }
 }
 
-fn hash_object(d: Dir, words: List[String], input: Bytes) -> Result[Bytes, String] waits {
+fn hash_object(
+    grant: Dir,
+    d: Dir,
+    cwd: String,
+    words: List[String],
+    input: Bytes,
+) -> Result[Bytes, String] waits {
     let mut write = false
     let mut data: Bytes = []
     let mut found = false
@@ -124,7 +133,7 @@ fn hash_object(d: Dir, words: List[String], input: Bytes) -> Result[Bytes, Strin
     let algorithm = if !write && missing(d, ".git") && missing(d, "HEAD") {
         git.object.Sha1
     } else {
-        let repo = open(d)?
+        let repo = open_at(grant, d, cwd)?
         if write {
             if kind != Blob {
                 return Error("only blob writes supported")
@@ -617,8 +626,88 @@ fn rev_parse(
     Ok(string.into_bytes("\(git.object.hex(id))\n"))
 }
 
+fn symbolic_ref(
+    repo: git.repository.Repository,
+    words: List[String],
+    mut diagnostics: Diagnostics,
+) -> Result[Bytes, String] waits {
+    let mut recurse = true
+    let mut short = false
+    let mut quiet = false
+    let mut name: Option[String] = None
+    for i in 1u64 .. list.len(words) {
+        let w = view words[i]
+        match w {
+            "--short" => {
+                short = true
+            },
+            "--no-recurse" => {
+                recurse = false
+            },
+            "--recurse" => {
+                recurse = true
+            },
+            "-q" | "--quiet" => {
+                quiet = true
+            },
+            _ => {
+                if string.starts_with(w, "-") || name != None {
+                    return Error("unsupported symbolic-ref arguments")
+                }
+                name = Some(clone(w))
+            },
+        }
+    }
+    let Some(refname) = name else {
+        return Error("expected a symbolic ref")
+    }
+    let Some(target) = git.repository.symbolic_target(repo, refname, recurse)? else {
+        diagnostics.quiet = quiet
+        return Error("ref \(refname) is not a symbolic ref")
+    }
+    if short {
+        let abbreviated = git.repository.short_ref(repo, target)?
+        return Ok(string.into_bytes("\(abbreviated)\n"))
+    }
+    Ok(string.into_bytes("\(target)\n"))
+}
+
+fn current_branch(repo: git.repository.Repository) -> Result[Bytes, String] waits {
+    let Some(target) = git.repository.symbolic_target(repo, "HEAD", true)? else {
+        return Ok([])
+    }
+    let Some(name) = string.strip_prefix(target, "refs/heads/") else {
+        return Error("HEAD not found below refs/heads!")
+    }
+    Ok(string.into_bytes("\(name)\n"))
+}
+
 fn dispatch(
+    grant: Dir,
+    words: List[String],
+    input: Bytes,
+    mut diagnostics: Diagnostics,
+) -> Result[Bytes, String] waits {
+    let mut cwd = "."
+    let mut d = grant
+    let mut at = 0u64
+    while at + 2 < list.len(words) && words[at] == "-C" {
+        let dir = view words[at + 1]
+        if dir != "." && !string.is_empty(dir) {
+            d = host.open_dir(d, dir) ?=> |_| "cannot change to '\(dir)'"
+            let mut joined = string.new()
+            std.host_path.join(mut joined, cwd, dir)
+            cwd = take joined
+        }
+        at += 2
+    }
+    command(grant, d, cwd, list.slice(words, at, list.len(words)), input, mut diagnostics)
+}
+
+fn command(
+    grant: Dir,
     d: Dir,
+    cwd: String,
     words: List[String],
     input: Bytes,
     mut diagnostics: Diagnostics,
@@ -627,21 +716,19 @@ fn dispatch(
     if n == 0 {
         return Error("expected a Git command")
     }
-    if words[0] == "-C" && n >= 3 {
-        let root = if words[1] == "." {
-            d
-        } else {
-            host.open_dir(d, words[1]) ?=> |_| "cannot change to '\(words[1])'"
-        }
-        return dispatch(root, list.slice(words, 2, n), input, mut diagnostics)
-    }
     if words[0] == "init" {
         return init(d, words)
     }
     if words[0] == "hash-object" {
-        return hash_object(d, words, input)
+        return hash_object(grant, d, cwd, words, input)
     }
-    let mut repo = open(d)?
+    let mut repo = open_at(grant, d, cwd)?
+    if words[0] == "symbolic-ref" {
+        return symbolic_ref(repo, words, mut diagnostics)
+    }
+    if words[0] == "branch" && n == 2 && words[1] == "--show-current" {
+        return current_branch(repo)
+    }
     if words[0] == "tag" && (n == 1 || n == 2 && (words[1] == "--list" || words[1] == "-l")) {
         let mut out = string.new()
         for tag in git.repository.tags(repo)? {
