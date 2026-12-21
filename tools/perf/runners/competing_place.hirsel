@@ -1,0 +1,669 @@
+// Competing-Place workload parser, argv builder, and strict arrival reconciliation.
+//
+// Parses the `CP place=...` and `CHECK ok|fail ...` lines emitted by
+// `runner@1/competing_place/<case>` (either directly from stdout or wrapped in a
+// `hirsel test --json` v2 stream) and refuses any cached, failed, unordered, or
+// unreconciled run.
+
+pub const TARGET_PACKAGE: String = "core/programs/runner"
+
+pub const MODULE_PREFIX: String = "runner@1/competing_place"
+
+/// The 7 matched release Competing-Place cases in canonical order.
+pub fn cases() -> List[String] {
+    [
+        "competing_place_alone",
+        "competing_place_together",
+        "competing_place_drain",
+        "competing_place_b",
+        "competing_place_compute",
+        "competing_place_maintenance",
+        "competing_place_burst",
+    ]
+}
+
+pub fn exact_selector(case: String) -> Result[String, String] {
+    if !list.contains(cases(), case) {
+        return Error("\(case) is not a Competing-Place release case")
+    }
+    Ok("\(MODULE_PREFIX)/\(case)")
+}
+
+/// The matched release `hirsel test` invocation arguments (without the leading `hirsel` binary).
+pub fn argv(case: String) -> Result[List[String], String] {
+    let sel = exact_selector(case)?
+    Ok([
+        "test",
+        TARGET_PACKAGE,
+        "--all",
+        "--release",
+        "--json",
+        "--exact",
+        sel,
+        "--grant",
+        "Tasks",
+        "--grant",
+        "Clock",
+        "--grant",
+        "Random",
+        "--grant",
+        "Telemetry",
+        "--grant",
+        "Net",
+        "--grant",
+        "Stdout",
+        "--grant",
+        "Fs",
+    ])
+}
+
+/// Expected `(place, arm, metric_prefix)` rows emitted by `case`, in emission order.
+pub fn expected_phases(case: String) -> Result[List[(String, String, String)], String] {
+    match case {
+        "competing_place_alone" => Ok([("A", "alone", "a")]),
+        "competing_place_b" => Ok([("B", "b", "b")]),
+        "competing_place_together" => Ok([("A", "together", "a"), ("B", "together", "b")]),
+        "competing_place_compute" => Ok([("A", "together", "a"), ("B", "together", "b")]),
+        "competing_place_maintenance" => Ok([("A", "together", "a"), ("B", "together", "b")]),
+        "competing_place_burst" => Ok([("A", "together", "a"), ("B", "together", "b")]),
+        "competing_place_drain" => Ok([
+            ("A", "together", "a"),
+            ("B", "together", "b"),
+            ("A", "drain", "drain"),
+        ]),
+        _ => Error("\(case) is not a Competing-Place release case"),
+    }
+}
+
+pub type PhaseReport: key {
+    place: String,
+    arm: String,
+    offered: u64,
+    on_time: u64,
+    late: u64,
+    refused: u64,
+    failed: u64,
+    timed_out: u64,
+    missed: u64,
+    p50_ns: u64,
+    p95_ns: u64,
+    p99_ns: u64,
+    oldest_ns: u64,
+    useful_bytes_per_s: u64
+}
+
+pub type CheckVerdict: key =
+    CheckOk(bool, Option[u64], Option[u64], Option[u64], Option[u64])
+    | CheckFail(String)
+
+pub type Report: key {
+    phases: List[PhaseReport],
+    check: CheckVerdict
+}
+
+fn zero_ns(name: String) -> model.wire.MetricDecl {
+    let mut d = decl.wall_ns(name)
+    d.zero = true
+    d
+}
+
+fn zero_rate_int(name: String) -> model.wire.MetricDecl {
+    model.wire.MetricDecl(
+        name: clone(name),
+        unit: Ratio,
+        direction: Rate,
+        domain: Integer,
+        zero: true,
+        aggregation: Median,
+        required: true,
+        peers: list.new(),
+    )
+}
+
+fn offered_decl(name: String) -> model.wire.MetricDecl {
+    model.wire.MetricDecl(
+        name: clone(name),
+        unit: Count,
+        direction: Cost,
+        domain: Integer,
+        zero: false,
+        aggregation: Median,
+        required: true,
+        peers: list.new(),
+    )
+}
+
+fn on_time_decl(name: String) -> model.wire.MetricDecl {
+    let mut d = decl.tally(name)
+    d.direction = Rate
+    d
+}
+
+pub fn phase_metric_decls(prefix: String) -> List[model.wire.MetricDecl] {
+    [
+        offered_decl("\(prefix)_offered"),
+        on_time_decl("\(prefix)_on_time"),
+        decl.tally("\(prefix)_late"),
+        decl.tally("\(prefix)_refused"),
+        decl.tally("\(prefix)_failed"),
+        decl.tally("\(prefix)_timed_out"),
+        decl.tally("\(prefix)_missed"),
+        zero_ns("\(prefix)_p50_ns"),
+        zero_ns("\(prefix)_p95_ns"),
+        zero_ns("\(prefix)_p99_ns"),
+        zero_ns("\(prefix)_oldest_ns"),
+        zero_rate_int("\(prefix)_useful_bytes_per_s"),
+    ]
+}
+
+pub fn case_metric_decls(case: String) -> Result[List[model.wire.MetricDecl], String] {
+    let phases = expected_phases(case)?
+    let mut out: List[model.wire.MetricDecl] = list.new()
+    for (_, _, prefix) in phases {
+        for d in phase_metric_decls(prefix) {
+            list.push(mut out, clone(d))
+        }
+    }
+    Ok(take out)
+}
+
+fn parse_u64_field(key: String, raw: String, line: String) -> Result[u64, String] {
+    let parsed: Result[u64, ParseError] = int.parse(raw)
+    Ok(parsed ?=> |_| "CP/CHECK field \(key) in `\(line)` is not an integer")
+}
+
+fn split_spaces(line: String) -> List[String] {
+    let mut words: List[String] = list.new()
+    let mut at = 0u64
+    while let Some((w, next)) = string.next_split(line, at, " ") {
+        if !string.is_empty(w) {
+            list.push(mut words, string.from(w))
+        }
+        at = next
+    }
+    take words
+}
+
+/// Parses one `CP place=... arm=... offered=... ... useful_bytes_per_s=...` line.
+pub fn parse_cp_line(raw: String) -> Result[PhaseReport, String] {
+    let line = string.from(string.trim(raw))
+    let words = split_spaces(line)
+    if list.len(words) != 15u64 || words[0u64] != "CP" {
+        return Error("malformed CP line: `\(line)`")
+    }
+    let mut place: Option[String] = None
+    let mut arm: Option[String] = None
+    let mut offered: Option[u64] = None
+    let mut on_time: Option[u64] = None
+    let mut late: Option[u64] = None
+    let mut refused: Option[u64] = None
+    let mut failed: Option[u64] = None
+    let mut timed_out: Option[u64] = None
+    let mut missed: Option[u64] = None
+    let mut p50_ns: Option[u64] = None
+    let mut p95_ns: Option[u64] = None
+    let mut p99_ns: Option[u64] = None
+    let mut oldest_ns: Option[u64] = None
+    let mut useful_bytes_per_s: Option[u64] = None
+    for i in 1u64 .. list.len(words) {
+        let Some((k, v)) = string.split_once(words[i], "=") else {
+            return Error("CP token `\(words[i])` lacks `=` in `\(line)`")
+        }
+        let key = string.from(k)
+        let val = string.from(v)
+        match key {
+            "place" => {
+                if option.is_some(place) || (val != "A" && val != "B") {
+                    return Error("invalid or duplicate CP place in `\(line)`")
+                }
+                place = Some(take val)
+            },
+            "arm" => {
+                if option.is_some(arm)
+                    || (val != "alone" && val != "together" && val != "drain" && val != "b") {
+                    return Error("invalid or duplicate CP arm in `\(line)`")
+                }
+                arm = Some(take val)
+            },
+            "offered" => {
+                if option.is_some(offered) {
+                    return Error("duplicate CP offered in `\(line)`")
+                }
+                offered = Some(parse_u64_field(key, val, line)?)
+            },
+            "on_time" => {
+                if option.is_some(on_time) {
+                    return Error("duplicate CP on_time in `\(line)`")
+                }
+                on_time = Some(parse_u64_field(key, val, line)?)
+            },
+            "late" => {
+                if option.is_some(late) {
+                    return Error("duplicate CP late in `\(line)`")
+                }
+                late = Some(parse_u64_field(key, val, line)?)
+            },
+            "refused" => {
+                if option.is_some(refused) {
+                    return Error("duplicate CP refused in `\(line)`")
+                }
+                refused = Some(parse_u64_field(key, val, line)?)
+            },
+            "failed" => {
+                if option.is_some(failed) {
+                    return Error("duplicate CP failed in `\(line)`")
+                }
+                failed = Some(parse_u64_field(key, val, line)?)
+            },
+            "timed_out" => {
+                if option.is_some(timed_out) {
+                    return Error("duplicate CP timed_out in `\(line)`")
+                }
+                timed_out = Some(parse_u64_field(key, val, line)?)
+            },
+            "missed" => {
+                if option.is_some(missed) {
+                    return Error("duplicate CP missed in `\(line)`")
+                }
+                missed = Some(parse_u64_field(key, val, line)?)
+            },
+            "p50_ns" => {
+                if option.is_some(p50_ns) {
+                    return Error("duplicate CP p50_ns in `\(line)`")
+                }
+                p50_ns = Some(parse_u64_field(key, val, line)?)
+            },
+            "p95_ns" => {
+                if option.is_some(p95_ns) {
+                    return Error("duplicate CP p95_ns in `\(line)`")
+                }
+                p95_ns = Some(parse_u64_field(key, val, line)?)
+            },
+            "p99_ns" => {
+                if option.is_some(p99_ns) {
+                    return Error("duplicate CP p99_ns in `\(line)`")
+                }
+                p99_ns = Some(parse_u64_field(key, val, line)?)
+            },
+            "oldest_ns" => {
+                if option.is_some(oldest_ns) {
+                    return Error("duplicate CP oldest_ns in `\(line)`")
+                }
+                oldest_ns = Some(parse_u64_field(key, val, line)?)
+            },
+            "useful_bytes_per_s" => {
+                if option.is_some(useful_bytes_per_s) {
+                    return Error("duplicate CP useful_bytes_per_s in `\(line)`")
+                }
+                useful_bytes_per_s = Some(parse_u64_field(key, val, line)?)
+            },
+            _ => return Error("unknown CP field `\(key)` in `\(line)`"),
+        }
+    }
+    let (
+        Some(pl),
+        Some(ar),
+        Some(of),
+        Some(ot),
+        Some(la),
+        Some(rf),
+        Some(fl),
+        Some(to),
+        Some(mi),
+        Some(p50),
+        Some(p95),
+        Some(p99),
+        Some(old),
+        Some(rate),
+    ) = (
+        place,
+        arm,
+        offered,
+        on_time,
+        late,
+        refused,
+        failed,
+        timed_out,
+        missed,
+        p50_ns,
+        p95_ns,
+        p99_ns,
+        oldest_ns,
+        useful_bytes_per_s,
+    ) else {
+        return Error("CP line missing required fields: `\(line)`")
+    }
+    Ok(PhaseReport(
+        place: take pl,
+        arm: take ar,
+        offered: of,
+        on_time: ot,
+        late: la,
+        refused: rf,
+        failed: fl,
+        timed_out: to,
+        missed: mi,
+        p50_ns: p50,
+        p95_ns: p95,
+        p99_ns: p99,
+        oldest_ns: old,
+        useful_bytes_per_s: rate,
+    ))
+}
+
+/// Parses one `CHECK ok ...` or `CHECK fail ...` verdict line.
+pub fn parse_check_line(raw: String) -> Result[CheckVerdict, String] {
+    let line = string.from(string.trim(raw))
+    if line == "CHECK fail" {
+        return Ok(CheckFail(string.from("unspecified")))
+    }
+    if let Some(why) = string.strip_prefix(line, "CHECK fail ") {
+        let detail = string.from(string.trim(why))
+        return Ok(CheckFail(
+            if string.is_empty(detail) {
+                string.from("unspecified")
+            } else {
+                take detail
+            },
+        ))
+    }
+    let words = split_spaces(line)
+    if list.len(words) < 2u64 || words[0u64] != "CHECK" || words[1u64] != "ok" {
+        return Error("malformed CHECK line: `\(line)`")
+    }
+    let mut accounted: Option[bool] = None
+    let mut applied: Option[u64] = None
+    let mut resolved: Option[u64] = None
+    let mut drops: Option[u64] = None
+    let mut reinserts: Option[u64] = None
+    for i in 2u64 .. list.len(words) {
+        let Some((k, v)) = string.split_once(words[i], "=") else {
+            return Error("CHECK token `\(words[i])` lacks `=` in `\(line)`")
+        }
+        let key = string.from(k)
+        let val = string.from(v)
+        match key {
+            "accounted" => {
+                if option.is_some(accounted) {
+                    return Error("duplicate CHECK accounted in `\(line)`")
+                }
+                if val == "true" {
+                    accounted = Some(true)
+                } else if val == "false" {
+                    accounted = Some(false)
+                } else {
+                    return Error("invalid CHECK accounted value `\(val)` in `\(line)`")
+                }
+            },
+            "applied" => {
+                if option.is_some(applied) {
+                    return Error("duplicate CHECK applied in `\(line)`")
+                }
+                applied = Some(parse_u64_field(key, val, line)?)
+            },
+            "resolved" => {
+                if option.is_some(resolved) {
+                    return Error("duplicate CHECK resolved in `\(line)`")
+                }
+                resolved = Some(parse_u64_field(key, val, line)?)
+            },
+            "drops" => {
+                if option.is_some(drops) {
+                    return Error("duplicate CHECK drops in `\(line)`")
+                }
+                drops = Some(parse_u64_field(key, val, line)?)
+            },
+            "reinserts" => {
+                if option.is_some(reinserts) {
+                    return Error("duplicate CHECK reinserts in `\(line)`")
+                }
+                reinserts = Some(parse_u64_field(key, val, line)?)
+            },
+            _ => return Error("unknown CHECK field `\(key)` in `\(line)`"),
+        }
+    }
+    let Some(acc) = accounted else {
+        return Error("CHECK ok lacks accounted field: `\(line)`")
+    }
+    Ok(CheckOk(acc, applied, resolved, drops, reinserts))
+}
+
+/// Parses raw stdout text containing `CP` lines and one `CHECK` line.
+pub fn parse_stdout(text: String) -> Result[Report, String] {
+    let mut phases: List[PhaseReport] = list.new()
+    let mut check: Option[CheckVerdict] = None
+    let mut at = 0u64
+    while let Some((raw, next)) = string.next_line(text, at) {
+        at = next
+        let line = string.from(string.trim(raw))
+        if string.is_empty(line) {
+            continue
+        }
+        if string.starts_with(line, "CP ") || line == "CP" {
+            list.push(mut phases, parse_cp_line(line)?)
+        } else if string.starts_with(line, "CHECK ") || line == "CHECK" {
+            if option.is_some(check) {
+                return Error(string.from("duplicate CHECK line in Competing-Place stdout"))
+            }
+            check = Some(parse_check_line(line)?)
+        }
+    }
+    let Some(verdict) = check else {
+        return Error(string.from("Competing-Place stdout lacks a CHECK line"))
+    }
+    Ok(Report(phases: take phases, check: take verdict))
+}
+
+fn find_json_stdout(case: String, stream: String) -> Result[String, String] {
+    let want_def = exact_selector(case)?
+    let mut found: Option[(bool, String)] = None
+    let mut at = 0u64
+    while let Some((raw, next)) = string.next_line(stream, at) {
+        at = next
+        let line = string.from(string.trim(raw))
+        if !string.starts_with(line, "{") {
+            continue
+        }
+        region r {
+            let Ok(doc) = std.json.parse(r, line) else {
+                return Error("malformed JSON line in \(case) test stream")
+            }
+            let Some(v) = std.json.field(doc, "v") else {
+                continue
+            }
+            if std.json.as_u64(v) != Some(2u64) {
+                continue
+            }
+            let Some(cmd) = std.json.field(doc, "command") else {
+                continue
+            }
+            if std.json.as_text(cmd) != Some("test") {
+                continue
+            }
+            let Some(exit_v) = std.json.field(doc, "exit") else {
+                return Error("\(case) JSON envelope lacks exit code")
+            }
+            let Some(exit_code) = std.json.as_u64(exit_v) else {
+                return Error("\(case) JSON envelope exit is not a count")
+            }
+            let Some(res) = std.json.field(doc, "result") else {
+                return Error("\(case) JSON envelope has no result (exit \(exit_code))")
+            }
+            let Some(tests) = std.json.field(res, "tests") else {
+                return Error("\(case) JSON result has no tests array (exit \(exit_code))")
+            }
+            let Some(n) = std.json.array_len(tests) else {
+                return Error("\(case) JSON result.tests is not an array")
+            }
+            let mut matched: Option[(bool, String)] = None
+            for i in 0u64 .. n {
+                let Some(item) = std.json.array_get(tests, i) else {
+                    continue
+                }
+                let Some(def_v) = std.json.field(item, "definition") else {
+                    continue
+                }
+                let Some(def_s) = std.json.as_text(def_v) else {
+                    continue
+                }
+                if def_s != want_def {
+                    continue
+                }
+                if option.is_some(matched) {
+                    return Error("\(case) JSON stream reported duplicate rows for \(want_def)")
+                }
+                let Some(src_v) = std.json.field(item, "source") else {
+                    return Error("\(case) test row lacks source")
+                }
+                let Some(src) = std.json.as_text(src_v) else {
+                    return Error("\(case) test row source is not text")
+                }
+                if src != "executed" {
+                    return Error("\(case) test row source is `\(src)`, not `executed`")
+                }
+                if let Some(to_v) = std.json.field(item, "timed_out") {
+                    if std.json.as_bool(to_v) == Some(true) {
+                        return Error("\(case) test row timed out")
+                    }
+                }
+                let Some(pass_v) = std.json.field(item, "passed") else {
+                    return Error("\(case) test row lacks passed")
+                }
+                let Some(passed) = std.json.as_bool(pass_v) else {
+                    return Error("\(case) test row passed is not a boolean")
+                }
+                let Some(out_v) = std.json.field(item, "stdout") else {
+                    return Error("\(case) executed test row lacks stdout")
+                }
+                let Some(out_s) = std.json.as_text(out_v) else {
+                    return Error("\(case) test row stdout is not text")
+                }
+                matched = Some((passed && exit_code == 0u64, string.from(out_s)))
+            }
+            if let Some(take m) = take matched {
+                found = Some(take m)
+            } else {
+                return Error("\(case) JSON result lacks \(want_def)")
+            }
+        }
+    }
+    let Some((ok, stdout_text)) = found else {
+        return Error("\(case) JSON stream has no terminal v2 test envelope")
+    }
+    if !ok {
+        // Surface an explicit CHECK fail if emitted before failing generically.
+        if let Ok(rep) = parse_stdout(stdout_text) {
+            if let CheckFail(why) = rep.check {
+                return Error("\(case): CHECK fail \(why)")
+            }
+        }
+        return Error("\(case) test execution failed")
+    }
+    Ok(take stdout_text)
+}
+
+fn looks_like_json_stream(text: String) -> bool {
+    let mut at = 0u64
+    while let Some((raw, next)) = string.next_line(text, at) {
+        at = next
+        let line = string.from(string.trim(raw))
+        if string.is_empty(line) {
+            continue
+        }
+        return string.starts_with(line, "{")
+    }
+    false
+}
+
+/// Parses either a `hirsel test --json` v2 stream or raw `CP`/`CHECK` stdout for `case`.
+pub fn parse_output(case: String, output: String) -> Result[Report, String] {
+    let _ = exact_selector(case)?
+    if looks_like_json_stream(output) {
+        let stdout_text = find_json_stdout(case, output)?
+        parse_stdout(stdout_text)
+    } else {
+        parse_stdout(output)
+    }
+}
+
+fn sum_outcomes(p: PhaseReport) -> Option[u64] {
+    let s1 = int.checked_add(p.on_time, p.late)?
+    let s2 = int.checked_add(s1, p.refused)?
+    let s3 = int.checked_add(s2, p.failed)?
+    let s4 = int.checked_add(s3, p.timed_out)?
+    int.checked_add(s4, p.missed)
+}
+
+/// True iff every offered arrival is accounted for across the six disjoint outcomes.
+pub fn reconciled(p: PhaseReport) -> bool {
+    match sum_outcomes(p) {
+        Some(total) => total == p.offered,
+        None => false,
+    }
+}
+
+pub fn verify_phase(p: PhaseReport) -> Result[(), String] {
+    if p.offered == 0u64 {
+        return Error("CP place=\(p.place) arm=\(p.arm) offered zero arrivals")
+    }
+    let Some(total) = sum_outcomes(p) else {
+        return Error("CP place=\(p.place) arm=\(p.arm) outcome sum overflows u64")
+    }
+    if total != p.offered {
+        return Error(
+            "CP arrival reconciliation failed for place=\(p.place) arm=\(p.arm): \(total) accounted != \(p.offered) offered",
+        )
+    }
+    if p.p50_ns > p.p95_ns || p.p95_ns > p.p99_ns {
+        return Error(
+            "CP place=\(p.place) arm=\(p.arm) has unordered percentiles \(p.p50_ns) \(p.p95_ns) \(p.p99_ns)",
+        )
+    }
+    Ok(())
+}
+
+/// Enforces `CHECK ok` (`accounted=true`), expected phase count/order, and strict arrival
+/// reconciliation on every phase, returning the prefixed metrics for the case.
+pub fn verify_report(case: String, rep: Report) -> Result[List[model.wire.Metric], String] {
+    let want = expected_phases(case)?
+    match rep.check {
+        CheckFail(why) => return Error("\(case): CHECK fail \(why)"),
+        CheckOk(false, _, _, _, _) => {
+            return Error("\(case): CHECK ok reported accounted=false")
+        },
+        CheckOk(true, _, _, _, _) => (),
+    }
+    if list.len(rep.phases) != list.len(want) {
+        return Error("\(case) reported \(list.len(rep.phases)) CP phases, want \(list.len(want))")
+    }
+    let mut out: List[model.wire.Metric] = list.new()
+    for i in 0u64 .. list.len(want) {
+        let (want_place, want_arm, prefix) = want[i]
+        let p = rep.phases[i]
+        if p.place != want_place || p.arm != want_arm {
+            return Error(
+                "\(case) phase \(i) reported place=\(p.place) arm=\(p.arm), want place=\(want_place) arm=\(want_arm)",
+            )
+        }
+        verify_phase(p)?
+        list.push(mut out, decl.whole("\(prefix)_offered", p.offered))
+        list.push(mut out, decl.whole("\(prefix)_on_time", p.on_time))
+        list.push(mut out, decl.whole("\(prefix)_late", p.late))
+        list.push(mut out, decl.whole("\(prefix)_refused", p.refused))
+        list.push(mut out, decl.whole("\(prefix)_failed", p.failed))
+        list.push(mut out, decl.whole("\(prefix)_timed_out", p.timed_out))
+        list.push(mut out, decl.whole("\(prefix)_missed", p.missed))
+        list.push(mut out, decl.whole("\(prefix)_p50_ns", p.p50_ns))
+        list.push(mut out, decl.whole("\(prefix)_p95_ns", p.p95_ns))
+        list.push(mut out, decl.whole("\(prefix)_p99_ns", p.p99_ns))
+        list.push(mut out, decl.whole("\(prefix)_oldest_ns", p.oldest_ns))
+        list.push(mut out, decl.whole("\(prefix)_useful_bytes_per_s", p.useful_bytes_per_s))
+    }
+    Ok(take out)
+}
+
+/// Parses and verifies either a `hirsel test --json` stream or raw `CP`/`CHECK` stdout.
+pub fn verify_output(case: String, output: String) -> Result[List[model.wire.Metric], String] {
+    let rep = parse_output(case, output)?
+    verify_report(case, rep)
+}
