@@ -15,8 +15,7 @@ fn udp_hash(data: u64, n: u64) -> u64 noalloc {
 }
 
 @private_kernel
-fn steer_packet(slot: u64, n: u64, steer: u64, members: u64) -> u64 noalloc {
-    let data = slot + 256
+fn steer_packet(slot: u64, data: u64, n: u64, steer: u64, members: u64) -> u64 noalloc {
     let peer = packet_peer(slot + 40)
     let key = rt.stack_alloc(24, 8)
     let v4 = peer.family == 0u8
@@ -78,96 +77,153 @@ fn udp_slot(base: u64, index: u64, sequence: u64) -> u64 noalloc {
     base
         + bytes[UdpPool]
         + 16 * pool.members
-        + pool.stride * (1 + pool.slots * index + (sequence & (pool.slots - 1)))
+        + pool.stride * (pool.slots * (index + 1) + (sequence & (pool.slots - 1)))
 }
 
 @private_kernel
-fn queued_take(ctx: u64, record: u64, buf: u64, packets: u64) -> Outcome noalloc {
-    let base = rt.load64(record + 56)
+fn udp_enqueue(base: u64, slot: u64, data: u64, len: u64, captured: u64) noalloc {
     let pool = rt.borrow(UdpPool, base)
+    let target = steer_packet(slot, data, captured, pool.steer, pool.members)
+    let queue = base + bytes[UdpPool] + 16 * target
+    let start = rt.load64(queue)
+    let depth = rt.load64(queue + 8)
+    if start != 0xffffffffffffffff && depth < pool.slots {
+        let dst = udp_slot(base, target, start + depth)
+        rt.copy(dst, slot, 64)
+        rt.store64(dst + 32, len)
+        if captured != 0 {
+            rt.copy(dst + 256, data, captured)
+        }
+        rt.store64(queue + 8, depth + 1)
+    }
+}
+
+@private_kernel
+fn udp_append(
+    slot: u64,
+    data: u64,
+    len: u64,
+    room: u64,
+    buf: u64,
+    packets: u64,
+    first: bool,
+) -> bool noalloc {
+    let n = shared_min(spare(buf), shared_min(len, room))
+    let fits = first || (n == len && rt.load8(slot + 60) == 0)
+    if fits {
+        let dst = rt.load64(packets) + 64 * rt.load64(packets + 8)
+        rt.copy(dst, slot, 64)
+        rt.store64(dst + 24, rt.load64(buf + 8))
+        rt.store64(dst + 32, len)
+        if n < len {
+            rt.store8(dst + 60, 1)
+        }
+        if n != 0 {
+            rt.copy(tail_ptr(buf), data, n)
+        }
+        advance(buf, n)
+        advance(packets, 1)
+    }
+    fits
+}
+
+@private_kernel
+fn udp_ingress(ctx: u64, record: u64, slot: u64) -> bool noalloc {
+    let peer = packet_peer(slot + 40)
+    address_allowed(ctx, rt.load64(record + 40), 7, peer.family, peer.hi, peer.lo, peer.port, false)
+}
+
+@private_kernel
+fn queued_take(ctx: u64, record: u64, buf: u64, packets: u64, retry: u64) -> Outcome noalloc {
+    let base = rt.load64(record + 56)
+    let pool = rt.borrow_mut(UdpPool, base)
     let index = rt.load64(record + 64)
     let queues = base + bytes[UdpPool]
     let queue = queues + 16 * index
-    let scratch = queues + 16 * pool.members
-    let data = [scratch + 256, 0, pool.stride - 256]
-    let packet = [scratch, 0, 1]
+    let intake = queues + 16 * pool.members
+    let room = pool.stride - 256
     let group = pool.members > 1
     let cfg = config_of(ctx)
     if group {
         acquire(cfg)
     }
+    let initial = rt.load64(buf + 8)
     let mut more = true
     let mut error = 0
-    let mut reads = 0
+    let mut budget = 64
+    let mut bytes_left = 262144
     let mut count = 0
-    let mut used = 0
     while more && spare(packets) != 0 && count < 64 {
-        if rt.load64(queue + 8) == 0 {
-            if reads == 64 {
-                more = false
-            } else {
-                rt.store64(rt.ptr(data) + 8, 0)
-                rt.store64(rt.ptr(packet) + 8, 0)
-                let r = receive_datagram(ctx, rt.load64(record + 24), rt.ptr(data), rt.ptr(packet))
-                reads = reads + 1
-                error = r.error
-                more = r.value != 0
-                if more && group {
-                    let target = steer_packet(scratch, r.written, pool.steer, pool.members)
-                    let q = queues + 16 * target
-                    let depth = rt.load64(q + 8)
-                    if rt.load64(q) != 0xffffffffffffffff && depth < pool.slots {
-                        let slot = udp_slot(base, target, rt.load64(q) + depth)
-                        rt.copy(slot, scratch, 64)
-                        rt.copy(slot + 256, scratch + 256, r.written)
-                        rt.store64(q + 8, depth + 1)
-                    }
-                } else if more {
-                    let peer = packet_peer(scratch + 40)
-                    if pool.receiving == 2
-                        || address_allowed(
-                            ctx,
-                            rt.load64(record + 40),
-                            7,
-                            peer.family,
-                            peer.hi,
-                            peer.lo,
-                            peer.port,
-                            false,
-                        ) {
-                        rt.store64(queue + 8, 1)
-                    }
-                }
-            }
-        }
-        if rt.load64(queue + 8) != 0 {
+        // A member queue contains already dispatched, individually charged packets.
+        if group && rt.load64(queue + 8) != 0 {
             let start = rt.load64(queue)
-            let slot = if group {
-                udp_slot(base, index, start)
-            } else {
-                scratch
-            }
-            let len = rt.load64(slot + 32)
-            let n = shared_min(spare(buf), shared_min(len, pool.stride - 256))
-            // A short second datagram must remain first in the next batch.
-            if count != 0 && n < len {
-                more = false
-            } else {
-                let dst = rt.load64(packets) + 64 * rt.load64(packets + 8)
-                rt.copy(dst, slot, 64)
-                rt.store64(dst + 24, rt.load64(buf + 8))
-                if n < len {
-                    rt.store8(dst + 60, 1)
-                }
-                if n != 0 {
-                    rt.copy(tail_ptr(buf), slot + 256, n)
-                }
-                advance(buf, n)
-                advance(packets, 1)
+            let slot = udp_slot(base, index, start)
+            more = udp_append(
+                slot,
+                slot + 256,
+                rt.load64(slot + 32),
+                room,
+                buf,
+                packets,
+                count == 0,
+            )
+            if more {
                 rt.store64(queue, start + 1)
                 rt.store64(queue + 8, rt.load64(queue + 8) - 1)
                 count = count + 1
-                used = used + n
+            }
+        } else if budget == 0 || bytes_left < room {
+            if retry != 0 {
+                rt.store64(retry, 1)
+            }
+            more = false
+        } else {
+            if pool.next_record == pool.records {
+                let mut width = shared_min(budget, spare(packets))
+                if width * room > bytes_left {
+                    width = unsigned_quotient(bytes_left, room)
+                }
+                let rc = udp_refill(rt.load64(record + 24), base, width)
+                if rt.sys_errno(rc) != 0 || rc == 0 {
+                    more = false
+                    if !shared_again(rc) {
+                        error = net_error(rt.sys_errno(rc)).error
+                    }
+                }
+            }
+            if more {
+                let slot = intake + pool.next_record * pool.stride
+                let offset = rt.load64(slot + 24)
+                let total = rt.load64(slot + 32)
+                let stride = rt.load64(slot + 64)
+                let len = if stride == 0 {
+                    total
+                } else {
+                    shared_min(stride, total - offset)
+                }
+                let captured = shared_min(room, len)
+                let data = slot + 256 + offset
+                // Charge every segment, including a cut train suffix, denied
+                // source or a full/retired member. A retained head stays put.
+                if rt.load64(slot + 72) == 0 && (stride == 0 || offset + len <= room) {
+                    if group {
+                        udp_enqueue(base, slot, data, len, captured)
+                    } else if pool.receiving == 2 || udp_ingress(ctx, record, slot) {
+                        more = udp_append(slot, data, len, room, buf, packets, count == 0)
+                        if more {
+                            count = count + 1
+                        }
+                    }
+                }
+                if more {
+                    budget = budget - 1
+                    bytes_left = bytes_left - captured
+                    if offset + len == total {
+                        pool.next_record = pool.next_record + 1
+                    } else {
+                        rt.store64(slot + 24, offset + len)
+                    }
+                }
             }
         }
     }
@@ -181,17 +237,17 @@ fn queued_take(ctx: u64, record: u64, buf: u64, packets: u64) -> Outcome noalloc
         } else {
             0
         },
-        used,
+        rt.load64(buf + 8) - initial,
     )
 }
 
 @private_kernel
-fn udp_take(ctx: u64, row: u64, buf: u64, packets: u64) -> Outcome noalloc {
+fn udp_take(ctx: u64, row: u64, buf: u64, packets: u64, retry: u64) -> Outcome noalloc {
     if spare(packets) == 0 {
         result(0, 0, 0)
     } else if rt.load64(row + 56) == 0 {
         receive_datagram(ctx, rt.load64(row + 24), buf, packets)
     } else {
-        queued_take(ctx, row, buf, packets)
+        queued_take(ctx, row, buf, packets, retry)
     }
 }

@@ -148,6 +148,123 @@ pub fn hirsel_core_host_udp_open(
 }
 
 @private_kernel
+fn udp_peer_row(row: u64, addr: u64) noalloc {
+    let peer = unpack_addr(result(0, 0, 0), addr)
+    rt.store8(row + 40, rt.u64(peer.family))
+    if peer.family == 0u8 {
+        rt.copy(row + 42, addr + 4, 4)
+    } else {
+        let mut i = 0
+        while i < 16 {
+            rt.store16(row + 42 + i, number(addr + 8 + i, 2))
+            i = i + 2
+        }
+    }
+    rt.store16(row + 58, rt.u64(peer.port))
+}
+
+// Slot header: packet (at doubles as the record cursor), GRO stride,
+// discard flag, sockaddr, iovec and 128 bytes of aligned control space.
+@private_kernel
+fn udp_header(slot: u64, msg: u64, stamped: bool) noalloc {
+    let meta = rt.stack_alloc(48, 8)
+    let flags = msg
+        + (
+            if apple() {
+                44
+            } else {
+                48
+            }
+        )
+    let cut = if apple() {
+        16
+    } else {
+        32
+    }
+    let truncated = (rt.load32(flags) & cut) != 0
+    // MSG_TRUNC affects the payload only. Still reject MSG_CTRUNC.
+    if truncated {
+        rt.store32(flags, rt.load32(flags) ^ cut)
+    }
+    rt.zero(slot, 80)
+    let len = rt.load32(msg + 56)
+    rt.store64(slot + 32, len)
+    if c.hirsel_core_reactor_metadata(msg, 128, meta) != 0 {
+        rt.store64(slot + 72, 1)
+    } else {
+        let stride = rt.load64(meta + 16)
+        rt.store64(slot + 64, stride)
+        udp_peer_row(slot, slot + 80)
+        rt.store8(slot + 61, rt.load64(meta + 8))
+        if truncated && stride == 0 {
+            rt.store8(slot + 60, 1)
+        }
+        if !stamped {
+            rt.store8(slot + 16, 2)
+        } else {
+            let ns = rt.load64(meta + 24)
+            rt.store64(slot + 8, ns)
+            if ns == 0 {
+                rt.store8(slot + 17, 2)
+            } else if stride != 0 && len > stride {
+                rt.store8(slot + 17, 1)
+            }
+        }
+    }
+}
+
+// Direct polls the owning nonblocking descriptor synchronously. Only
+// refill an empty intake: every returned message owns its slot until the
+// last segment has been dispatched, including across calls and turns.
+@private_kernel
+fn udp_refill(fd: u64, base: u64, limit: u64) -> u64 noalloc {
+    let pool = rt.borrow_mut(UdpPool, base)
+    let first = base + bytes[UdpPool] + 16 * pool.members
+    let msgs = rt.stack_alloc(4096, 8)
+    let width = if apple() {
+        1
+    } else {
+        shared_min(limit, pool.slots)
+    }
+    rt.zero(msgs, width * 64)
+    let mut i = 0
+    while i < width {
+        let msg = msgs + 64 * i
+        let slot = first + pool.stride * i
+        rt.store64(msg, slot + 80)
+        rt.store32(msg + 8, 32)
+        rt.store64(msg + 16, slot + 112)
+        rt.store64(msg + 24, 1)
+        rt.store64(slot + 112, slot + 256)
+        rt.store64(slot + 120, pool.stride - 256)
+        rt.store64(msg + 32, slot + 128)
+        rt.store64(msg + 40, 128)
+        i = i + 1
+    }
+    let rc = if apple() {
+        let n = c.hirsel_core_host_recvmsg(fd, msgs, 128)
+        if rt.sys_errno(n) != 0 {
+            n
+        } else {
+            rt.store32(msgs + 56, n)
+            1
+        }
+    } else {
+        c.hirsel_core_host_recvmmsg(fd, msgs, width, 96, 0)
+    }
+    if rt.sys_errno(rc) == 0 {
+        pool.next_record = 0
+        pool.records = rc
+        i = 0
+        while i < rc {
+            udp_header(first + pool.stride * i, msgs + 64 * i, pool.stamped != 0)
+            i = i + 1
+        }
+    }
+    rc
+}
+
+@private_kernel
 fn receive_datagram(ctx: u64, fd: u64, buf: u64, packets: u64) -> Outcome noalloc {
     let start = rt.load64(buf + 8)
     let count = rt.load64(packets + 8)
@@ -204,7 +321,6 @@ fn receive_datagram(ctx: u64, fd: u64, buf: u64, packets: u64) -> Outcome noallo
         } else if !truncated && c.hirsel_core_reactor_metadata(msg, 64, msg + 144) != 0 {
             result(0, 5, 0)
         } else {
-            let peer = unpack_addr(result(0, 0, 0), addr)
             let row = rt.load64(packets) + 64 * count
             let used = if n > cap - start {
                 cap - start
@@ -215,17 +331,7 @@ fn receive_datagram(ctx: u64, fd: u64, buf: u64, packets: u64) -> Outcome noallo
             rt.store8(row + 16, 2)
             rt.store64(row + 24, start)
             rt.store64(row + 32, n)
-            rt.store8(row + 40, rt.u64(peer.family))
-            if peer.family == 0u8 {
-                rt.copy(row + 42, addr + 4, 4)
-            } else {
-                let mut i = 0
-                while i < 16 {
-                    rt.store16(row + 42 + i, number(addr + 8 + i, 2))
-                    i = i + 2
-                }
-            }
-            rt.store16(row + 58, rt.u64(peer.port))
+            udp_peer_row(row, addr)
             if truncated || used != n {
                 rt.store8(row + 60, 1)
             } else {
@@ -256,7 +362,7 @@ pub fn hirsel_core_host_udp_try_recv(
     } else if c.hirsel_core_test_io_probe(ctx, 202, site) {
         net_error(5)
     } else {
-        udp_take(ctx, row, buf, packets)
+        udp_take(ctx, row, buf, packets, 0)
     }
 }
 
@@ -282,15 +388,34 @@ pub fn hirsel_core_host_udp_recv(
         result(0, 0, 0)
     } else {
         let base = rt.load64(row + 56)
+        let retry = rt.stack_alloc(8, 8)
         let group = base != 0 && rt.load64(base + rt.offset_of(UdpPool, members)) > 1
         let mut answer = net_deadline(ctx, kind, clock, at, site)
         while answer.value == 0 && answer.error == 0 && answer.status == 0u8 {
             if c.hirsel_core_poll_cancel(ctx, site) != 0u8 {
                 answer = cancelled()
             } else {
-                answer = udp_take(ctx, row, buf, packets)
+                rt.store64(retry, 0)
+                answer = udp_take(ctx, row, buf, packets, retry)
                 if answer.value == 0 && answer.error == 0 {
-                    answer = wait_socket(ctx, rt.load64(row + 24), 1, kind, clock, at, site, group)
+                    if rt.load64(retry) != 0 {
+                        let yielded = c.hirsel_core_direct_yield(ctx)
+                        answer = net_deadline(ctx, kind, clock, at, site)
+                        if kind == 1u8 && clock == 3 && now(monotonic()) >= at {
+                            answer = result(0, 6, 0)
+                        }
+                    } else {
+                        answer = wait_socket(
+                            ctx,
+                            rt.load64(row + 24),
+                            1,
+                            kind,
+                            clock,
+                            at,
+                            site,
+                            group,
+                        )
+                    }
                 }
             }
         }

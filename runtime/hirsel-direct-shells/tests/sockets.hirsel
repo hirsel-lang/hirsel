@@ -198,6 +198,313 @@ fn tcp_laws(ctx: u64, until: u64) noalloc {
     c_void.hirsel_core_socket_drop(ctx, listener)
 }
 
+// Alternate traffic classes to force 64 independent kernel messages. Use
+// reverse-order slices so the send side cannot assume contiguous payloads.
+@private_kernel
+fn udp_burst(ctx: u64, until: u64) noalloc {
+    let opts = [64 | (1536 << 32), 524288 | (524288 << 32), 0, 0]
+    let rx = c.hirsel_core_host_udp_bind(ctx, 2, 0u8, 0, 0x7f000001, 0u16, rt.ptr(opts), 0)
+    let tx = c.hirsel_core_host_udp_bind(ctx, 2, 0u8, 0, 0x7f000001, 0u16, rt.ptr(opts), 0)
+    require(rx.error == 0 && tx.error == 0 && rx.port != 0u16 && tx.port != 0u16, 153)
+    let source = rt.stack_alloc(512, 8)
+    let target = rt.stack_alloc(520, 8)
+    let rows = rt.stack_alloc(3072, 8)
+    let out = rt.stack_alloc(4096, 8)
+    rt.zero(rows, 3072)
+    let mut i = 0
+    while i < 64 {
+        let row = rows + i * 48
+        let off = (63 - i) * 8
+        rt.store64(source + off, (i + 1) * 0x0101010101010101)
+        rt.store64(row + 8, off)
+        rt.store64(row + 16, 1 + (i & 7))
+        rt.store32(row + 26, 0x0100007f)
+        rt.store16(row + 42, rt.u64(rx.port))
+        rt.store8(row + 44, i & 3)
+        i = i + 1
+    }
+    let data = [source, 512, 512]
+    let list = [rows, 64, 64]
+    let buf = [target, 3, 520]
+    let packets = [out, 0, 64]
+    let sent = c.hirsel_core_host_udp_send(
+        ctx,
+        tx.value,
+        rt.ptr(data),
+        rt.ptr(list),
+        1u8,
+        3,
+        until,
+        0,
+    )
+    require(checked(sent, 154) == 64 && sent.written == 64, 155)
+    let got = c.hirsel_core_host_udp_recv(
+        ctx,
+        rx.value,
+        rt.ptr(buf),
+        rt.ptr(packets),
+        1u8,
+        3,
+        until,
+        0,
+    )
+    require(checked(got, 156) == 64 && rt.load64(rt.ptr(packets) + 8) == 64, 157)
+    let mut at = 3
+    i = 0
+    while i < 64 {
+        let row = rows + i * 48
+        let packet = out + i * 64
+        let len = rt.load64(row + 16)
+        require(
+            rt.load64(packet + 24) == at
+                && rt.load64(packet + 32) == len
+                && rt.load8(packet + 40) == 0
+                && rt.load32(packet + 42) == 0x0100007f
+                && rt.load16(packet + 58) == rt.u64(tx.port)
+                && rt.load8(packet + 60) == 0
+                && rt.load8(packet + 61) == rt.load8(row + 44)
+                && rt.load8(packet + 16) == 2,
+            158,
+        )
+        let mut j = 0
+        while j < len {
+            require(rt.load8(target + at + j) == rt.load8(source + rt.load64(row + 8) + j), 159)
+            j = j + 1
+        }
+        at = at + len
+        i = i + 1
+    }
+    require(rt.load64(rt.ptr(buf) + 8) == at && got.written == at - 3, 160)
+    c_void.hirsel_core_socket_drop(ctx, tx.value)
+    c_void.hirsel_core_socket_drop(ctx, rx.value)
+}
+
+// The first two slices overlap and the short final slice closes the train.
+// A call may cut its first packet, never the second one.
+@private_kernel
+fn udp_train_laws(ctx: u64, until: u64) noalloc {
+    let opts = [2 | (65792 << 32), 262144 | (262144 << 32), 0, 0]
+    // QEMU may reject SO_TIMESTAMPING. Probe independently as in tcp_laws.
+    let fd = rt.syscall(41, 2, 0x80802, 0)
+    let flags = [24, 0]
+    let stamp_rc = rt.syscall(54, fd, 1, 37, rt.ptr(flags), 4)
+    require(rt.syscall(3, fd) == 0 && (stamp_rc == 0 || rt.sys_errno(stamp_rc) == 92), 188)
+    if stamp_rc == 0 {
+        rt.store32(rt.ptr(opts) + 20, 0x101)
+        let denied = c.hirsel_core_host_udp_bind(ctx, 2, 0u8, 0, 0x7f000001, 0u16, rt.ptr(opts), 0)
+        require(denied.error == 1 && denied.value == 0, 189)
+        rt.store64(rt.ptr(opts) + 24, 3)
+    }
+    let rx = c.hirsel_core_host_udp_bind(ctx, 2, 0u8, 0, 0x7f000001, 0u16, rt.ptr(opts), 0)
+    require(rx.error == 0 && rx.port != 0u16, 161)
+    rt.zero(rt.ptr(opts) + 16, 16)
+    let tx = checked(c.hirsel_core_host_udp_open(ctx, 2, false, rt.ptr(opts), 0), 162)
+    let rows = rt.stack_alloc(144, 8)
+    rt.zero(rows, 144)
+    let mut i = 0
+    while i < 3 {
+        let row = rows + 48 * i
+        rt.store64(row + 8, i * 2)
+        rt.store64(
+            row + 16,
+            if i == 2 {
+                2
+            } else {
+                5
+            },
+        )
+        rt.store32(row + 26, 0x0100007f)
+        rt.store16(row + 42, rt.u64(rx.port))
+        rt.store8(row + 44, 2)
+        i = i + 1
+    }
+    let payload = [0x0807060504030201, 0]
+    let data = [rt.ptr(payload), 8, 8]
+    let list = [rows, 3, 3]
+    let dst = rt.stack_alloc(16, 8)
+    let out = rt.stack_alloc(192, 8)
+    let buf = [dst, 0, 7]
+    let packets = [out, 0, 3]
+    let sent = c.hirsel_core_host_udp_send(ctx, tx, rt.ptr(data), rt.ptr(list), 1u8, 3, until, 0)
+    require(checked(sent, 163) == 3 && sent.written == 3, 164)
+    let got = c.hirsel_core_host_udp_try_recv(ctx, rx.value, rt.ptr(buf), rt.ptr(packets), 0)
+    require(
+        checked(got, 165) == 1
+            && got.written == 5
+            && rt.load8(out + 60) == 0
+            && rt.load8(dst) == 1
+            && rt.load8(dst + 4) == 5,
+        166,
+    )
+    let stamp = rt.load64(out + 8)
+    let quality = rt.load8(out + 17)
+    if stamp_rc == 0 {
+        require(rt.load8(out + 16) == 0 && quality <= 1 && stamp != 0, 190)
+    }
+    carrier(rt.ptr(buf), dst, 0, 7)
+    carrier(rt.ptr(packets), out, 0, 3)
+    let rest = c.hirsel_core_host_udp_try_recv(ctx, rx.value, rt.ptr(buf), rt.ptr(packets), 0)
+    require(
+        checked(rest, 167) == 2
+            && rest.written == 7
+            && rt.load64(out + 32) == 5
+            && rt.load8(out + 60) == 0
+            && rt.load8(out + 61) == 2
+            && rt.load64(out + 88) == 5
+            && rt.load64(out + 96) == 2
+            && rt.load8(out + 125) == 2
+            && rt.load32(dst) == 0x06050403
+            && rt.load8(dst + 4) == 7
+            && rt.load16(dst + 5) == 0x0605,
+        168,
+    )
+    if quality == 1 {
+        require(
+            rt.load64(out + 8) == stamp
+                && rt.load64(out + 72) == stamp
+                && rt.load16(out + 16) == 256
+                && rt.load16(out + 80) == 256,
+            191,
+        )
+    }
+    let again = c.hirsel_core_host_udp_send(ctx, tx, rt.ptr(data), rt.ptr(list), 1u8, 3, until, 0)
+    require(checked(again, 169) == 3, 170)
+    carrier(rt.ptr(buf), dst, 0, 2)
+    carrier(rt.ptr(packets), out, 0, 3)
+    let cut = c.hirsel_core_host_udp_recv(
+        ctx,
+        rx.value,
+        rt.ptr(buf),
+        rt.ptr(packets),
+        1u8,
+        3,
+        until,
+        0,
+    )
+    require(
+        checked(cut, 171) == 1
+            && cut.written == 2
+            && rt.load64(out + 32) == 5
+            && rt.load8(out + 60) == 1
+            && rt.load8(out + 61) == 2
+            && rt.load16(dst) == 0x0201,
+        172,
+    )
+    carrier(rt.ptr(buf), dst, 0, 7)
+    carrier(rt.ptr(packets), out, 0, 3)
+    let tail = c.hirsel_core_host_udp_try_recv(ctx, rx.value, rt.ptr(buf), rt.ptr(packets), 0)
+    require(
+        checked(tail, 173) == 2
+            && tail.written == 7
+            && rt.load8(dst) == 3
+            && rt.load8(dst + 6) == 6,
+        174,
+    )
+    c_void.hirsel_core_socket_drop(ctx, tx)
+    c_void.hirsel_core_socket_drop(ctx, rx.value)
+}
+
+@private_kernel
+fn udp_budget_laws(ctx: u64, until: u64) noalloc {
+    let opts = [4 | (65792 << 32), 524288 | (524288 << 32), 0, 0]
+    let keys = [0, 0]
+    let members = [rt.ptr(keys), 0, 2]
+    let rx = c.hirsel_core_host_udp_bind_group(
+        ctx,
+        2,
+        0u8,
+        0,
+        0x7f000001,
+        0u16,
+        rt.ptr(opts),
+        2u16,
+        1u32,
+        rt.ptr(members),
+        0,
+    )
+    require(rx.error == 0 && rx.port != 0u16, 175)
+    let tx = checked(c.hirsel_core_host_udp_open(ctx, 2, false, rt.ptr(opts), 0), 176)
+    let one = rt.load64(rt.ptr(keys) + 8)
+    let zero = rt.load64(rt.ptr(keys))
+    let payload = [0x0100004000000040, 0]
+    let data = [rt.ptr(payload), 8, 8]
+    let rows = rt.stack_alloc(3120, 8)
+    rt.zero(rows, 3120)
+    let list = [rows, 65, 65]
+    let out = rt.stack_alloc(128, 8)
+    let dst = rt.stack_alloc(8, 8)
+    let buf = [dst, 0, 8]
+    let packets = [out, 0, 2]
+    let mut i = 0
+    while i < 65 {
+        let row = rows + 48 * i
+        rt.store64(
+            row + 8,
+            if i == 64 {
+                4
+            } else {
+                0
+            },
+        )
+        rt.store64(row + 16, 4)
+        rt.store32(row + 26, 0x0100007f)
+        rt.store16(row + 42, rt.u64(rx.port))
+        i = i + 1
+    }
+    // A bad final row must refuse even the first full send window.
+    let last = rows + 3072
+    i = 0
+    while i < 4 {
+        if i == 0 {
+            rt.store64(last + 8, 5)
+        }
+        if i == 1 {
+            rt.store8(last + 24, 1)
+        }
+        if i == 2 {
+            rt.store32(last + 26, 0x0200007f)
+        }
+        if i == 3 {
+            rt.store64(last + 16, 65508)
+        }
+        let refused = c.hirsel_core_host_udp_send(
+            ctx,
+            tx,
+            rt.ptr(data),
+            rt.ptr(list),
+            1u8,
+            3,
+            until,
+            0,
+        )
+        let error = if i == 3 {
+            12 | (65507 << 32)
+        } else {
+            1
+        }
+        require(refused.error == error && refused.value == 0 && refused.written == 0, 177)
+        let empty = c.hirsel_core_host_udp_try_recv(ctx, zero, rt.ptr(buf), rt.ptr(packets), 0)
+        require(checked(empty, 178) == 0 && empty.written == 0, 179)
+        rt.store64(last + 8, 4)
+        rt.store64(last + 16, 4)
+        rt.store8(last + 24, 0)
+        rt.store32(last + 26, 0x0100007f)
+        i = i + 1
+    }
+    // One single, then a 64-segment train. The first 64 packets go to
+    // the retired member. Resume inside the train at the sole live packet.
+    c_void.hirsel_core_socket_drop(ctx, zero)
+    rt.store8(rows + 44, 1)
+    let sent = c.hirsel_core_host_udp_send(ctx, tx, rt.ptr(data), rt.ptr(list), 1u8, 3, until, 0)
+    require(checked(sent, 182) == 65 && sent.written == 65, 183)
+    let first = c.hirsel_core_host_udp_try_recv(ctx, one, rt.ptr(buf), rt.ptr(packets), 0)
+    require(checked(first, 184) == 0 && first.written == 0, 185)
+    let next = c.hirsel_core_host_udp_try_recv(ctx, one, rt.ptr(buf), rt.ptr(packets), 0)
+    require(checked(next, 186) == 1 && next.written == 4 && rt.load32(dst) == 0x01000040, 187)
+    c_void.hirsel_core_socket_drop(ctx, tx)
+    c_void.hirsel_core_socket_drop(ctx, one)
+}
+
 @private_kernel
 fn udp_buffer_laws(ctx: u64, until: u64) noalloc {
     let p = rt.stack_alloc(536, 8)
@@ -353,6 +660,9 @@ fn udp_buffer_laws(ctx: u64, until: u64) noalloc {
     let now = checked(c.hirsel_core_host_clock(ctx, 11u8, 3, 0, 0u8, 0), 123)
     let slept = checked(c.hirsel_core_host_sleep_until(ctx, 3, now + 1000000, 0), 124)
     require(rt.load64(rt.load64(ctx)) == before, 125)
+    udp_burst(ctx, until)
+    udp_train_laws(ctx, until)
+    udp_budget_laws(ctx, until)
 }
 
 const unix_name: u64 = 0x74656b63617072
