@@ -164,9 +164,73 @@ pub fn resolve_object(mut repo: Repository, expression: String) -> Result[object
     Ok(take id)
 }
 
-pub fn objects(mut repo: Repository, ordered: bool) -> Result[List[object.Id], String] waits {
-    let mut seen: Map[object.Id, bool] = map.new()
-    let mut ids: List[object.Id] = []
+pub type ObjectInfo {
+    id: object.Id,
+    details: Option[(object.Kind, u64)],
+}
+
+type PackRange {
+    db: Dir,
+    path: String,
+    start: u64,
+    end: u64,
+}
+
+fn pack_details(
+    mut repo: Repository,
+    mut file: HostFile,
+    mut rows: List[ObjectInfo],
+    positions: List[u64],
+    group: PackRange,
+) -> Result[(), LoadFault] waits {
+    for i in group.start .. group.end {
+        let obj = unpack(mut repo, mut file, positions[i], 0)?
+        let checked = verified(rows[i].id, take obj) ?=> |why| Invalid(clone(why))
+        rows[i].details = Some((clone(checked.kind), list.len(checked.body)))
+    }
+    Ok(())
+}
+
+fn inspect_pack(
+    mut repo: Repository,
+    mut rows: List[ObjectInfo],
+    positions: List[u64],
+    group: PackRange,
+) -> Result[(), String] waits {
+    let result = match open_pack(group.db, group.path) {
+        Ok(take opened) => {
+            let mut file = take opened
+            let answer = pack_details(mut repo, mut file, mut rows, positions, group)
+            host.close(take file) ?=> |_| "cannot close Git pack"
+            take answer
+        },
+        Error(take fault) => Error(take fault),
+    }
+    match result {
+        Ok(()) => Ok(()),
+        Error(Invalid(why)) => Error(clone(why)),
+        Error(Unavailable(_)) => {
+            repo.indexes = None
+            for i in group.start .. group.end {
+                if rows[i].details == None {
+                    let obj = read(mut repo, rows[i].id)?
+                    rows[i].details = Some((clone(obj.kind), list.len(obj.body)))
+                }
+            }
+            Ok(())
+        },
+    }
+}
+
+pub fn objects(
+    mut repo: Repository,
+    ordered: bool,
+    metadata: bool,
+) -> Result[List[ObjectInfo], String] waits {
+    let mut seen: Map[object.Id, ()] = map.new()
+    let mut rows: List[ObjectInfo] = []
+    let mut positions: List[u64] = []
+    let mut packs: List[PackRange] = []
     for (dir, prefix) in repo.databases {
         let mut fans: List[std.dir.Entry] = []
         let path = if string.is_empty(prefix) {
@@ -194,15 +258,20 @@ pub fn objects(mut repo: Repository, ordered: bool) -> Result[List[object.Id], S
                     continue
                 }
                 if object.hex(id) == name && !map.contains(seen, id) {
-                    map.insert(mut seen, clone(id), true)
-                    list.push(mut ids, take id)
+                    map.insert(mut seen, clone(id), ())
+                    list.push(mut rows, ObjectInfo(id: take id, details: None))
                 }
             }
         }
     }
+    let loose = list.len(rows)
+    if metadata {
+        list.fill(mut positions, loose, 0)
+    }
     ensure_indexes(mut repo)?
     if let Some(indexes) = view repo.indexes {
         for idx in indexes {
+            let start = list.len(rows)
             for i in 0u64 .. idx.count {
                 let at = index_offset(idx, repo.width, i)
                 let id = option
@@ -211,21 +280,39 @@ pub fn objects(mut repo: Repository, ordered: bool) -> Result[List[object.Id], S
                     list.slice(idx.raw, at, at + repo.width),
                 ))
                 if !map.contains(seen, id) {
-                    map.insert(mut seen, clone(id), true)
-                    list.push(mut ids, take id)
+                    map.insert(mut seen, clone(id), ())
+                    if metadata {
+                        list.push(mut positions, pack_position(idx, repo.width, i)?)
+                    }
+                    list.push(mut rows, ObjectInfo(id: take id, details: None))
                 }
             }
+            if metadata && start < list.len(rows) {
+                list.push(
+                    mut packs,
+                    PackRange(db: idx.db, path: clone(idx.path), start, end: list.len(rows)),
+                )
+            }
+        }
+    }
+    if metadata {
+        for i in 0u64 .. loose {
+            let obj = read(mut repo, rows[i].id)?
+            rows[i].details = Some((clone(obj.kind), list.len(obj.body)))
+        }
+        for group in packs {
+            inspect_pack(mut repo, mut rows, positions, group)?
         }
     }
     if ordered {
         list.sort_stable(
-            mut ids,
-            fn(a: object.Id, b: object.Id) -> Order {
-                list.compare_bytes(object.raw_id(a), object.raw_id(b))
+            mut rows,
+            fn(a: ObjectInfo, b: ObjectInfo) -> Order {
+                list.compare_bytes(object.raw_id(a.id), object.raw_id(b.id))
             },
         )
     }
-    Ok(take ids)
+    Ok(take rows)
 }
 
 fn write_directory(
