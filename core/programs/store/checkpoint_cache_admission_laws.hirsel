@@ -1,0 +1,507 @@
+// Lazy Directory read-cache admission measured on the real read path.
+//
+// A cold table larger than the generation's read cache is scanned, and an
+// unrelated hot table is read point by point on fresh Readers before any
+// hydration. Each phase ends at a `sync_dir` of the mount root, so the
+// simulated disk's I/O trace splits into per-phase `FileRead` counts.
+
+// 2048 rows of 384 bytes: a hot table spread over packs too large to be
+// cached whole, so every hot point read is a page read.
+const ADM_HOT_ROWS: u64 = 2048
+
+const ADM_HOT_VALUE: u64 = 384
+
+// Each hot round gets every 64th hot row, 32 pages in all: far less than
+// the share of the read cache that scans cannot take.
+const ADM_HOT_STRIDE: u64 = 64
+
+const ADM_ROUNDS: u64 = 4
+
+// A whole pack up to the bulk-cache limit travels in one read.
+const ADM_PORT: u64 = 1048576
+
+type AdmShape {
+    pack_bytes: u64,
+    bulk_rows: u64,
+    bulk_value: u64
+}
+
+// Over 5 MiB of sealed inline pages in 1 MiB packs, which the cache never
+// takes whole.
+fn adm_inline() -> AdmShape {
+    AdmShape(pack_bytes: 1048576, bulk_rows: 16384, bulk_value: ADM_HOT_VALUE)
+}
+
+// The same rows in 256 KiB packs, each small enough to be cached whole.
+fn adm_small_packs() -> AdmShape {
+    AdmShape(pack_bytes: 262144, bulk_rows: 16384, bulk_value: ADM_HOT_VALUE)
+}
+
+// 24 BLOBs of 264 KiB, each over the per-BLOB cache cap.
+fn adm_large_blobs() -> AdmShape {
+    AdmShape(pack_bytes: 1048576, bulk_rows: 24, bulk_value: 270336)
+}
+
+fn adm_value(key: u64, size: u64, fill: u8) -> Bytes {
+    let mut value: Bytes = list.with_capacity(size)
+    list.fill(mut value, size, fill)
+    list.set_word_le(mut value, 0, key)
+    take value
+}
+
+type AdmTables {
+    bulk: Table[u64, Bytes],
+    hot: Table[u64, Bytes]
+}
+
+fn adm_tables(mut db: Db) -> Result[AdmTables, Error] waits {
+    let (
+        bulk,
+        hot,
+    ) = law_pair(
+        mut db,
+        "bulk",
+        std.codec.key_u64(),
+        std.codec.of_bytes(),
+        "hot",
+        std.codec.key_u64(),
+        std.codec.of_bytes(),
+    )?
+    Ok(AdmTables(bulk: take bulk, hot: take hot))
+}
+
+fn adm_reopened(mut db: Db) -> Result[AdmTables, Error] waits {
+    let bulk = table(mut db, "bulk", std.codec.key_u64(), std.codec.of_bytes())?
+    let hot = table(mut db, "hot", std.codec.key_u64(), std.codec.of_bytes())?
+    Ok(AdmTables(bulk: take bulk, hot: take hot))
+}
+
+fn adm_fill(
+    mut db: Db,
+    t: Table[u64, Bytes],
+    rows: u64,
+    size: u64,
+    fill: u8,
+) -> Result[(), Error] waits {
+    let per = order.max(1u64, 24576 / size)
+    let mut first = 0u64
+    while first < rows forever {
+        let last = order.min(rows, first + per)
+        let written = run(
+            mut db,
+            None,
+            (copy_env(t), copy_env(first), copy_env(last), copy_env(size), copy_env(fill)),
+            fn(mut tx, env) -> Result[(), Error] {
+                for key in env.1 .. env.2 {
+                    put(mut tx, env.0, key, adm_value(key, env.3, env.4))?
+                }
+                Ok(())
+            },
+        )?
+        let Committed(_) = written else {
+            fail("the admission fixture did not commit")
+        }
+        first = last
+    }
+    Ok(())
+}
+
+fn adm_options(shape: AdmShape) -> OpenPlan {
+    let mut options = csim_publication_options()
+    options.pack_bytes = shape.pack_bytes
+    options.checkpoint_bytes = 8388608
+    options.resident_limit = 16777216
+    if shape.bulk_value > 4096 {
+        // Room for the stored value's schema prefix and encoding.
+        let value = shape.bulk_value + 4096
+        options.limits = Some(StoreLimits(frame: value + types.LIMIT_FRAME_ROOM, value, meta: 4096))
+        options.group_bytes = 1048576
+    }
+    options
+}
+
+// The bulk table first, then the hot table, so the hot rows land in packs
+// the scan never reads.
+fn adm_image(
+    tasks: Tasks,
+    c: Clock,
+    r: Random,
+    shape: AdmShape,
+) -> Result[std.sim.fs.Fs, Error] waits {
+    let (
+        root,
+        server,
+    ) = sim_disk_mount_port(
+        tasks,
+        c,
+        std.sim.fs.new(),
+        std.sim.world.plan(6101),
+        ADM_PORT,
+        CSIM_ROOM,
+        None,
+    )
+    let dir = csim_publication_set_up(root, "store")?
+    let built = adm_build(tasks, dir, c, r, shape)
+    drop(take dir)
+    if let Error(e) = built {
+        drop(take root)
+        match task.join(take server) {
+            Ok(_) => fail("image: \(refusal_text(e)); server ended"),
+            Error(
+                Failed(cs),
+            ) => fail("image: \(refusal_text(e)); server failed: \(task.causes_text(cs))"),
+            Error(
+                Cancelled(cs),
+            ) => fail("image: \(refusal_text(e)); server cancelled: \(task.causes_text(cs))"),
+        }
+    }
+    Ok(sim_disk_unmount(take root, take server))
+}
+
+fn adm_build(
+    tasks: Tasks,
+    dir: Dir,
+    c: Clock,
+    r: Random,
+    shape: AdmShape,
+) -> Result[(), Error] waits {
+    let mut db = open_funded(tasks, dir, c, r, adm_options(shape))?
+    let tables = adm_tables(mut db)?
+    adm_fill(mut db, tables.bulk, shape.bulk_rows, shape.bulk_value, 71u8)?
+    let _ = checkpoint(mut db)?
+    adm_fill(mut db, tables.hot, ADM_HOT_ROWS, ADM_HOT_VALUE, 72u8)?
+    let _ = checkpoint(mut db)?
+    close(take db)
+}
+
+fn adm_scan(db: Db, t: Table[u64, Bytes], shape: AdmShape) -> Result[(), Error] waits {
+    let rd = reader(db)?
+    let snap = snapshot(db)
+    let mut cursor = scan(rd, snap, t, Unbounded, Unbounded)?
+    let mut seen = 0u64
+    while let Some((k, v)) = next(rd, mut cursor)? forever {
+        if k != seen || v != adm_value(k, shape.bulk_value, 71u8) {
+            fail("admission scan row mismatch at \(k)")
+        }
+        seen += 1
+    }
+    if seen != shape.bulk_rows {
+        fail("admission scan saw \(seen) rows")
+    }
+    Ok(())
+}
+
+// One round: a fresh Reader gets every ADM_HOT_STRIDE-th hot row.
+fn adm_hot_round(db: Db, t: Table[u64, Bytes], fill: u8) -> Result[(), Error] waits {
+    let rd = reader(db)?
+    let snap = snapshot(db)
+    for i in 0 .. ADM_HOT_ROWS / ADM_HOT_STRIDE {
+        let key = i * ADM_HOT_STRIDE
+        if get(rd, snap, t, key)? != Some(adm_value(key, ADM_HOT_VALUE, fill)) {
+            fail("admission hot get mismatch at \(key)")
+        }
+    }
+    Ok(())
+}
+
+fn adm_cache(db: Db) -> Arc[pages.CheckpointReadCache] {
+    match view db.disk {
+        Some(state) => latest.read(state.lazy_read_cache),
+        None => fail("admission law: the store has no disk state"),
+    }
+}
+
+type AdmPhase {
+    reads: u64,
+    read: u64,
+    ns: u64
+}
+
+type AdmMount {
+    dir: Dir,
+    store: Dir,
+    server: Task[std.sim.fs.Fs],
+    events: Receiver[List[std.sim.fs.IoEvent]],
+    marks: List[u64]
+}
+
+fn adm_mount(tasks: Tasks, c: Clock, take image: std.sim.fs.Fs) -> Result[AdmMount, Error] waits {
+    let (
+        send,
+        events,
+    ): (Sender[List[std.sim.fs.IoEvent]], Receiver[List[std.sim.fs.IoEvent]]) = channel.new(1)
+    let (
+        dir,
+        server,
+    ) = sim_disk_mount_port(
+        tasks,
+        c,
+        take image,
+        std.sim.world.plan(6102),
+        ADM_PORT,
+        CSIM_ROOM,
+        Some(IoOrder(take send)),
+    )
+    let store = host.open_dir(dir, "store") ?=> Io
+    let mut marks: List[u64] = list.new()
+    list.push(mut marks, clock.boot_ns(c))
+    Ok(AdmMount(
+        dir: take dir,
+        store: take store,
+        server: take server,
+        events: take events,
+        marks: take marks,
+    ))
+}
+
+// Ends a phase: a root `sync_dir` in the I/O trace and a clock mark.
+fn adm_mark(mut m: AdmMount, c: Clock) -> Result[(), Error] waits {
+    host.sync_dir(m.dir) ?=> Io
+    list.push(mut m.marks, clock.boot_ns(c))
+    Ok(())
+}
+
+// Unmounts and splits the trace at each mark. Phase 0 is the open.
+fn adm_phases(take m: AdmMount) -> List[AdmPhase] waits {
+    let AdmMount(
+        dir: take dir,
+        store: take store,
+        server: take server,
+        events: take events,
+        marks: take marks,
+    ) = take m
+    drop(take store)
+    let _ = sim_disk_unmount(take dir, take server)
+    let trace = result.unwrap(channel.receive(events))
+    let mut phases: List[AdmPhase] = list.new()
+    let mut reads = 0u64
+    let mut read_bytes = 0u64
+    for event in trace {
+        match event {
+            DirectorySynced(0, _) => {
+                let at = list.len(phases)
+                let ns = marks[at + 1] - marks[at]
+                list.push(mut phases, AdmPhase(reads, read: read_bytes, ns))
+                reads = 0
+                read_bytes = 0
+            },
+            FileRead(_, _, n) => {
+                reads += 1
+                read_bytes += n
+            },
+            _ => (),
+        }
+    }
+    take phases
+}
+
+type AdmRun {
+    phases: List[AdmPhase],
+    cached_after_scan: u64,
+    cached_end: u64
+}
+
+// `order` 0: hot rounds only. 1: scan, then hot rounds. 2: one hot round,
+// scan, then hot rounds. Phases: open, the optional warm round and scan,
+// then the ADM_ROUNDS hot rounds.
+fn adm_run(
+    tasks: Tasks,
+    c: Clock,
+    r: Random,
+    take image: std.sim.fs.Fs,
+    shape: AdmShape,
+    order: u64,
+) -> Result[AdmRun, Error] waits {
+    let mut m = adm_mount(tasks, c, take image)?
+    match adm_session(tasks, c, r, mut m, shape, order) {
+        Ok(
+            (after_scan, end),
+        ) => Ok(AdmRun(phases: adm_phases(take m), cached_after_scan: after_scan, cached_end: end)),
+        Error(e) => adm_mount_failed(take m, e),
+    }
+}
+
+// Fails with the store's error and how the simulated disk ended.
+fn adm_mount_failed[T](take m: AdmMount, e: Error) -> T waits {
+    let AdmMount(dir: take dir, store: take store, server: take server, ..) = take m
+    drop(take store)
+    drop(take dir)
+    match task.join(take server) {
+        Ok(_) => fail("admission run: \(refusal_text(e)); disk ended"),
+        Error(
+            Failed(cs),
+        ) => fail("admission run: \(refusal_text(e)); disk failed: \(task.causes_text(cs))"),
+        Error(
+            Cancelled(cs),
+        ) => fail("admission run: \(refusal_text(e)); disk cancelled: \(task.causes_text(cs))"),
+    }
+}
+
+// The run's phases on mount `m`; returns the cached bytes after the scan and
+// at the end.
+fn adm_session(
+    tasks: Tasks,
+    c: Clock,
+    r: Random,
+    mut m: AdmMount,
+    shape: AdmShape,
+    order: u64,
+) -> Result[(u64, u64), Error] waits {
+    let mut options = adm_options(shape)
+    options.create = false
+    let mut db = open_funded(tasks, m.store, c, r, options)?
+    if !has_lazy_checkpoint(db) {
+        fail("admission law: reopen did not stay lazy")
+    }
+    let tables = adm_reopened(mut db)?
+    adm_mark(mut m, c)?
+    let mut cached_after_scan = 0u64
+    if order == 2 {
+        adm_hot_round(db, tables.hot, 72u8)?
+        adm_mark(mut m, c)?
+    }
+    if order != 0 {
+        adm_scan(db, tables.bulk, shape)?
+        cached_after_scan = adm_cache(db).cached_bytes
+        adm_mark(mut m, c)?
+    }
+    for _ in 0 .. ADM_ROUNDS {
+        adm_hot_round(db, tables.hot, 72u8)?
+        adm_mark(mut m, c)?
+    }
+    if !has_lazy_checkpoint(db) {
+        fail("admission law: reads hydrated the lazy checkpoint")
+    }
+    let cached_end = adm_cache(db).cached_bytes
+    close(take db)?
+    Ok((cached_after_scan, cached_end))
+}
+
+fn adm_text(name: String, run: AdmRun) -> String {
+    let mut out = string.with_capacity(256)
+    string.push(mut out, "  \(name):")
+    for p in run.phases {
+        string.push(mut out, " \(p.reads)/\(p.read)/\(p.ns / 1000)us")
+    }
+    string.push(mut out, " cached \(run.cached_after_scan) -> \(run.cached_end)\n")
+    take out
+}
+
+// Reads in the hot rounds after the first one of a run.
+fn adm_sustained(run: AdmRun) -> u64 {
+    let n = list.len(run.phases)
+    let mut reads = 0u64
+    for i in n - ADM_ROUNDS + 1 .. n {
+        reads += run.phases[i].reads
+    }
+    reads
+}
+
+// A scan larger than the read cache must not leave the generation unable to
+// keep an unrelated hot working set: the 32 hot pages fit in the allowance
+// scans cannot take, so after their first misses every later hot round is
+// served from memory, as it is with no scan at all and with the hot set read
+// before the scan. The cache never holds more than its allowance. Shapes:
+// inline pages in packs too large to cache whole, the same rows in packs
+// cached whole, and BLOBs over the per-BLOB cap.
+@test
+fn checkpoint_cache_point_reads_survive_large_scans(
+    tasks: Tasks,
+    c: Clock,
+    r: Random,
+) -> Result[(), Error] waits {
+    let shapes = [adm_inline(), adm_small_packs(), adm_large_blobs()]
+    let names = ["inline 1 MiB packs", "inline 256 KiB packs", "264 KiB BLOBs"]
+    let mut report = string.with_capacity(2048)
+    let mut broken = false
+    for i in 0 .. 3u64 {
+        let shape = shapes[i]
+        let image = match adm_image(tasks, c, r, shape) {
+            Ok(take v) => take v,
+            Error(e) => fail("\(names[i]) image: \(refusal_text(e))"),
+        }
+        let control = adm_run(tasks, c, r, clone(image), shape, 0)?
+        let scan_first = adm_run(tasks, c, r, clone(image), shape, 1)?
+        let hot_first = adm_run(tasks, c, r, take image, shape, 2)?
+        string.push(mut report, "\(names[i]) (reads/bytes/time per phase)\n")
+        string.push(mut report, adm_text("hot only", control))
+        string.push(mut report, adm_text("scan first", scan_first))
+        string.push(mut report, adm_text("hot first", hot_first))
+        let max = pages.CHECKPOINT_READ_CACHE_MAX_BYTES
+        if adm_sustained(control) != 0
+            || adm_sustained(scan_first) != 0
+            || adm_sustained(hot_first) != 0
+            || scan_first.cached_end > max
+            || hot_first.cached_end > max {
+            broken = true
+        }
+    }
+    if broken {
+        fail("checkpoint cache: repeated hot rounds read files\n\(report)")
+    }
+    Ok(())
+}
+
+// A cursor paused across hydration belongs to a generation the store has
+// retired. Finishing it must not refill the emptied read cache with that
+// generation's pages, and the hydrated store keeps serving the hot rows it
+// wrote from memory: after the old cursor's last flush the slot names no
+// checkpoint and holds nothing, and rereading the hot rows reads no file.
+@test
+fn checkpoint_cache_retired_generation_stays_out_of_the_read_cache(
+    tasks: Tasks,
+    c: Clock,
+    r: Random,
+) -> Result[(), Error] waits {
+    let shape = adm_inline()
+    let image = adm_image(tasks, c, r, shape)?
+    let mut m = adm_mount(tasks, c, take image)?
+    let mut options = adm_options(shape)
+    options.create = false
+    let mut db = open_funded(tasks, m.store, c, r, options)?
+    if !has_lazy_checkpoint(db) {
+        fail("admission law: reopen did not stay lazy")
+    }
+    let tables = adm_reopened(mut db)?
+    let old_reader = reader(db)?
+    let old = snapshot(db)
+    let mut cursor = scan(old_reader, old, tables.bulk, Unbounded, Unbounded)?
+    for _ in 0 .. 512u64 {
+        let Some(_) = next(old_reader, mut cursor)? else {
+            fail("admission law: the bulk table ended early")
+        }
+    }
+    // A full-state walk hydrates the lazy checkpoint and retires its read
+    // cache; the hot rows are then rewritten in memory.
+    let _ = logical_waist_state(mut db)?
+    if has_lazy_checkpoint(db) {
+        fail("admission law: the waist walk did not hydrate")
+    }
+    adm_fill(mut db, tables.hot, ADM_HOT_ROWS, ADM_HOT_VALUE, 73u8)?
+    adm_hot_round(db, tables.hot, 73u8)?
+    let mut seen = 512u64
+    while let Some((k, v)) = next(old_reader, mut cursor)? forever {
+        if k != seen || v != adm_value(k, shape.bulk_value, 71u8) {
+            fail("admission law: paused cursor row mismatch at \(k)")
+        }
+        seen += 1
+    }
+    if seen != shape.bulk_rows {
+        fail("admission law: paused cursor saw \(seen) rows")
+    }
+    let held = adm_cache(db)
+    adm_mark(mut m, c)?
+    adm_hot_round(db, tables.hot, 73u8)?
+    adm_mark(mut m, c)?
+    drop(take cursor)
+    drop(take old_reader)
+    close(take db)?
+    let phases = adm_phases(take m)
+    let reread = phases[1].reads
+    if held.index.pack != 0 || held.cached_bytes != 0 || reread != 0 {
+        fail(
+            "checkpoint cache: retired generation holds root pack \(held.index.pack) with \(held.cached_bytes) bytes; hot reread read \(reread) files",
+        )
+    }
+    Ok(())
+}

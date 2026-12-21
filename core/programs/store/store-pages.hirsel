@@ -20,6 +20,11 @@ pub type CheckpointCache: shareable + send {
 // of one immutable lazy checkpoint generation. Holds zero file handles.
 pub const CHECKPOINT_READ_CACHE_MAX_BYTES: u64 = 4194304
 
+// What scan and cursor publishes may admit across one generation. The rest of
+// the allowance stays for point reads, so a scan larger than the cache cannot
+// leave every later point read missing.
+pub const CHECKPOINT_READ_CACHE_SCAN_BYTES: u64 = 3145728
+
 const CACHED_INDEX_MAX_BYTES: u64 = 262144
 
 const CACHED_PACK_MAX_BYTES: u64 = 524288
@@ -36,8 +41,9 @@ fn read_cache_fit(
     cap: u64,
     over: CacheAdmission,
     cached: u64,
+    limit: u64,
 ) -> CacheAdmission noalloc {
-    if charge > cap || cached + charge > CHECKPOINT_READ_CACHE_MAX_BYTES {
+    if charge > cap || cached + charge > limit {
         return over
     }
     Admit(charge)
@@ -47,11 +53,12 @@ fn checkpoint_read_cache_index_admission(
     held: Option[Arc[Bytes]],
     raw: Bytes,
     cached: u64,
+    limit: u64,
 ) -> CacheAdmission noalloc {
     if option.is_some(held) {
         return Skip
     }
-    read_cache_fit(list.len(raw), CACHED_INDEX_MAX_BYTES, Skip, cached)
+    read_cache_fit(list.len(raw), CACHED_INDEX_MAX_BYTES, Skip, cached, limit)
 }
 
 fn checkpoint_read_cache_bytes_admission(
@@ -60,11 +67,12 @@ fn checkpoint_read_cache_bytes_admission(
     raw: Bytes,
     cap: u64,
     cached: u64,
+    limit: u64,
 ) -> CacheAdmission noalloc {
     if map.contains(held, key) {
         return Skip
     }
-    read_cache_fit(list.len(raw), cap, Skip, cached)
+    read_cache_fit(list.len(raw), cap, Skip, cached, limit)
 }
 
 fn checkpoint_read_cache_node_admission(
@@ -72,11 +80,12 @@ fn checkpoint_read_cache_node_admission(
     offset: u64,
     raw: Bytes,
     cached: u64,
+    limit: u64,
 ) -> CacheAdmission noalloc {
     if map.contains(held, offset) {
         return Skip
     }
-    read_cache_fit(list.len(raw), CHECKPOINT_READ_CACHE_MAX_BYTES, Stop, cached)
+    read_cache_fit(list.len(raw), CHECKPOINT_READ_CACHE_MAX_BYTES, Stop, cached, limit)
 }
 
 fn checkpoint_read_cache_page_admission(
@@ -84,6 +93,7 @@ fn checkpoint_read_cache_page_admission(
     stamp: u64,
     page: Arc[page_layout.Page],
     cached: u64,
+    limit: u64,
 ) -> CacheAdmission noalloc {
     if map.contains(held, stamp) {
         return Skip
@@ -93,6 +103,7 @@ fn checkpoint_read_cache_page_admission(
         CHECKPOINT_READ_CACHE_MAX_BYTES,
         Stop,
         cached,
+        limit,
     )
 }
 
@@ -107,7 +118,12 @@ pub type CheckpointReadCache: shareable + send {
     nodes: Map[u64, Arc[CheckpointCacheNode]],
     pages: Map[u64, Arc[page_layout.Page]],
     blobs: Map[u64, Arc[Bytes]],
-    cached_bytes: u64
+    cached_bytes: u64,
+    // What scan and cursor publishes admitted, within `cached_bytes`.
+    scan_bytes: u64,
+    // Set once the store has hydrated or released this generation: no later
+    // publish binds the slot again.
+    retired: bool
 }
 
 pub fn empty_checkpoint_read_cache() -> CheckpointReadCache {
@@ -124,7 +140,16 @@ pub fn empty_checkpoint_read_cache() -> CheckpointReadCache {
         pages: map.new(),
         blobs: map.new(),
         cached_bytes: 0,
+        scan_bytes: 0,
+        retired: false,
     )
+}
+
+// What a generation's slot holds once the store has hydrated or released it.
+pub fn retired_checkpoint_read_cache() -> CheckpointReadCache {
+    let mut cache = empty_checkpoint_read_cache()
+    cache.retired = true
+    cache
 }
 
 pub fn checkpoint_read_cache_matches(
@@ -147,7 +172,13 @@ pub fn seed_checkpoint_read_cache(
     let mut total_bytes = 0u64
     let index_raw: Option[Arc[Bytes]] = match view initial.index_raw {
         Some(raw) => {
-            let fit = read_cache_fit(list.len(raw), CACHED_INDEX_MAX_BYTES, Skip, total_bytes)
+            let fit = read_cache_fit(
+                list.len(raw),
+                CACHED_INDEX_MAX_BYTES,
+                Skip,
+                total_bytes,
+                CHECKPOINT_READ_CACHE_MAX_BYTES,
+            )
             if let Admit(charge) = fit {
                 total_bytes += charge
                 Some(arc.share(raw))
@@ -160,7 +191,13 @@ pub fn seed_checkpoint_read_cache(
     if map.len(initial.packs_raw) != 0 {
         if let Ok(()) = map.try_reserve(mut packs_raw, map.len(initial.packs_raw)) {
             for (seq, raw) in initial.packs_raw {
-                let fit = read_cache_fit(list.len(raw), CACHED_PACK_MAX_BYTES, Skip, total_bytes)
+                let fit = read_cache_fit(
+                    list.len(raw),
+                    CACHED_PACK_MAX_BYTES,
+                    Skip,
+                    total_bytes,
+                    CHECKPOINT_READ_CACHE_MAX_BYTES,
+                )
                 if let Admit(charge) = fit {
                     map.insert(mut packs_raw, seq, arc.share(raw))
                     total_bytes += charge
@@ -175,6 +212,7 @@ pub fn seed_checkpoint_read_cache(
                 CHECKPOINT_READ_CACHE_MAX_BYTES,
                 Stop,
                 total_bytes,
+                CHECKPOINT_READ_CACHE_MAX_BYTES,
             )
             let Admit(charge) = fit else {
                 break
@@ -208,13 +246,27 @@ pub fn seed_checkpoint_read_cache(
         pages: map.new(),
         blobs: map.new(),
         cached_bytes: total_bytes,
+        scan_bytes: 0,
+        retired: false,
     )
+}
+
+// The admission ceiling for one publish into a cache holding `cached` bytes,
+// `scanned` of them from scans.
+fn checkpoint_read_cache_limit(cached: u64, scanned: u64, scan: bool) -> u64 noalloc {
+    if !scan {
+        return CHECKPOINT_READ_CACHE_MAX_BYTES
+    }
+    let room = CHECKPOINT_READ_CACHE_SCAN_BYTES -
+        order.min(scanned, CHECKPOINT_READ_CACHE_SCAN_BYTES)
+    order.min(CHECKPOINT_READ_CACHE_MAX_BYTES, cached + room)
 }
 
 // Whether a matching held cache takes any incoming entry, walking the merge's
 // order and stopping at the first admission, before any held map is copied.
 fn checkpoint_read_cache_admits_any(
     held: CheckpointReadCache,
+    limit: u64,
     index_raw: Option[Arc[Bytes]],
     new_packs: Map[u64, Arc[Bytes]],
     new_nodes: Map[u64, Arc[CheckpointCacheNode]],
@@ -223,14 +275,16 @@ fn checkpoint_read_cache_admits_any(
 ) -> bool noalloc {
     let cached = held.cached_bytes
     // A full cache takes no page or BLOB, not even a zero-length one.
-    if cached >= CHECKPOINT_READ_CACHE_MAX_BYTES
+    if cached >= limit
         && option.is_none(index_raw)
         && map.len(new_packs) == 0
         && map.len(new_nodes) == 0 {
         return false
     }
     if let Some(raw) = view index_raw {
-        if let Admit(_) = checkpoint_read_cache_index_admission(held.index_raw, raw, cached) {
+        if let Admit(
+            _,
+        ) = checkpoint_read_cache_index_admission(held.index_raw, raw, cached, limit) {
             return true
         }
     }
@@ -241,6 +295,7 @@ fn checkpoint_read_cache_admits_any(
             raw,
             CACHED_PACK_MAX_BYTES,
             cached,
+            limit,
         ) {
             Admit(_) => return true,
             Skip => continue,
@@ -248,14 +303,14 @@ fn checkpoint_read_cache_admits_any(
         }
     }
     for (offset, node) in new_nodes {
-        match checkpoint_read_cache_node_admission(held.nodes, offset, node.raw, cached) {
+        match checkpoint_read_cache_node_admission(held.nodes, offset, node.raw, cached, limit) {
             Admit(_) => return true,
             Skip => continue,
             Stop => break,
         }
     }
     for (stamp, page) in new_pages {
-        match checkpoint_read_cache_page_admission(held.pages, stamp, page, cached) {
+        match checkpoint_read_cache_page_admission(held.pages, stamp, page, cached, limit) {
             Admit(_) => return true,
             Skip => continue,
             Stop => break,
@@ -268,6 +323,7 @@ fn checkpoint_read_cache_admits_any(
             blob,
             CACHED_BLOB_MAX_BYTES,
             cached,
+            limit,
         ) {
             Admit(_) => return true,
             Skip => continue,
@@ -277,8 +333,11 @@ fn checkpoint_read_cache_admits_any(
     false
 }
 
+// `scan` marks a publish from a scan or cursor, which admits only up to
+// CHECKPOINT_READ_CACHE_SCAN_BYTES across the generation.
 pub fn publish_checkpoint_read_cache(
     slot: Latest[CheckpointReadCache],
+    scan: bool,
     store: types.StoreKey,
     index: page_layout.CheckpointRoot,
     size: u64,
@@ -299,9 +358,20 @@ pub fn publish_checkpoint_read_cache(
     }
     let held = latest.read(slot)
     let matched = checkpoint_read_cache_matches(held, store, index)
+    // Only an unbound slot takes a generation it does not hold: a publish
+    // for another generation, or after this one retired, is refused.
+    if !matched && (held.retired || held.index.pack != 0) {
+        return ()
+    }
+    let limit = if matched {
+        checkpoint_read_cache_limit(held.cached_bytes, held.scan_bytes, scan)
+    } else {
+        checkpoint_read_cache_limit(0, 0, scan)
+    }
     if matched
         && !checkpoint_read_cache_admits_any(
             held,
+            limit,
             index_raw,
             new_packs,
             new_nodes,
@@ -359,6 +429,8 @@ pub fn publish_checkpoint_read_cache(
             pages: take cached_pages,
             blobs: take blobs,
             cached_bytes: held.cached_bytes,
+            scan_bytes: held.scan_bytes,
+            retired: false,
         )
     } else {
         CheckpointReadCache(
@@ -373,13 +445,21 @@ pub fn publish_checkpoint_read_cache(
             pages: map.new(),
             blobs: map.new(),
             cached_bytes: 0,
+            scan_bytes: 0,
+            retired: false,
         )
     }
+    let before = merged.cached_bytes
     let mut changed = !matched
     if let Some(take raw) = take index_raw {
         if let Admit(
             charge,
-        ) = checkpoint_read_cache_index_admission(merged.index_raw, raw, merged.cached_bytes) {
+        ) = checkpoint_read_cache_index_admission(
+            merged.index_raw,
+            raw,
+            merged.cached_bytes,
+            limit,
+        ) {
             merged.index_raw = Some(take raw)
             merged.cached_bytes += charge
             changed = true
@@ -392,6 +472,7 @@ pub fn publish_checkpoint_read_cache(
             pack_raw,
             CACHED_PACK_MAX_BYTES,
             merged.cached_bytes,
+            limit,
         ) {
             Admit(charge) => charge,
             Skip => continue,
@@ -409,6 +490,7 @@ pub fn publish_checkpoint_read_cache(
             offset,
             node.raw,
             merged.cached_bytes,
+            limit,
         ) {
             Admit(charge) => charge,
             Skip => continue,
@@ -426,6 +508,7 @@ pub fn publish_checkpoint_read_cache(
             stamp,
             page,
             merged.cached_bytes,
+            limit,
         ) {
             Admit(charge) => charge,
             Skip => continue,
@@ -444,6 +527,7 @@ pub fn publish_checkpoint_read_cache(
             blob,
             CACHED_BLOB_MAX_BYTES,
             merged.cached_bytes,
+            limit,
         ) {
             Admit(charge) => charge,
             Skip => continue,
@@ -454,6 +538,9 @@ pub fn publish_checkpoint_read_cache(
             merged.cached_bytes += charge
             changed = true
         }
+    }
+    if scan {
+        merged.scan_bytes += merged.cached_bytes - before
     }
     if changed {
         latest.publish(slot, arc.new(take merged))
