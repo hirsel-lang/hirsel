@@ -102,13 +102,15 @@ The module digest is the HIRMOD Merkle identity. The schema is the Store schema 
 | `call NAME transaction NUMBER`, `call NAME read` | Commit the Compute reply to the Place's Store mount, or read the committed value. |
 | `call NAME put KEY VALUE [KEY VALUE ...]` | Commit a batch to one mounted Store. Each byte string uses lowercase hex, with `-` for the empty string. |
 | `call NAME get KEY` | Read `value HEX` or `empty` when the key is absent. |
-| `call NAME schedule MS NUMBER` | Queue a Compute call with a Store write after up to 60 s. At most 64 calls can wait. |
+| `call NAME schedule MS NUMBER` | Queue a Compute call with a Store write after a delay of 0 to 60,000 ms. At most 64 calls can wait. |
 | `health`, `call` | Execute all routed probes. The foreground loop also probes every second between requests. |
 | `canary` | Start and probe the first Place of the next revision. Route only its calls to the candidate while retaining the complete predecessor. |
 | `replace` | Stage the remaining workers, probe the complete set and switch routes together. Without a canary this stages the whole revision. |
 | `rollback` | Discard the pending canary or reopen and probe the last committed predecessor from its pinned files. A failed stage or probe triggers rollback automatically. A rejected candidate is consumed. |
 | `status`, `revision`, `tail` | Return active count and pending revision, committed revision, or the journaled revision history. |
 | `stop` | Drain pending then current workers in reverse manifest order and remove the socket. SIGTERM performs the same cleanup and exits 143. |
+
+The local schedule queue is volatile. A restart loses waiting calls and retains committed Store writes. Each call targets the named Place’s manifest slot. At dispatch it follows ordinary routing through canary, replacement and rollback. A change to the slot’s name, pool, Store mount or schema fails the call before execution.
 
 Every committed promotion, rollback and rejected candidate is written to `places.state` before the reply. [The journal](host/journal.hirsel) holds one SHA-256-checksummed frame. The frame binds the history to the pinned manifest digests of every revision it consumed. [`durable_publish`](native/resident.hirsel) writes `.places.next`, syncs it, renames it over the journal and syncs the directory. An empty `places.state` directory is replaced by `RENAME_EXCHANGE`. On start the service replays the frame and reopens the committed revision. It refuses truncated, corrupted, rebound, out-of-order or uncommitted frames, and it never reads a torn `.places.next`. A canary that was never promoted is not resumed. Set `PACK_HOST_LISTENER_FD` to a bound, listening Unix stream socket for `places.sock` owned by the caller. The service then adopts that socket instead of binding. It leaves the socket in place on `stop`, so the supervisor keeps the backlog across a restart.
 
