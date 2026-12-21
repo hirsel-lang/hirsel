@@ -1055,3 +1055,151 @@ fn direct_map_bucket_reuse_survives_growth_clone_and_removal() {
     let ran = rn_start(c, bodies)
     assert(ran.result == Some([42]) && ran.leaked == 0)
 }
+
+@test
+fn direct_hot_positive_remainder_requires_every_incoming_edge() {
+    let source =
+        #|graph v1
+        #|values 9
+        #|b0(v0, v1):
+        #|  v2 = const 5
+        #|  v3 = const 2
+        #|  jump b1(v2)
+        #|b1(v4):
+        #|  v5 = rem i32 v0, v4 fail b2
+        #|  v6 = add i32 v3, v4 fail b2
+        #|  v7 = rem i32 v0, v6 fail b2
+        #|  v8 = add i32 v5, v7 fail b2
+        #|  branch v1, b1(v6), b3
+        #|b2:
+        #|  propagate
+        #|b3:
+        #|  return v8
+        #|
+    let zero = swap(source, "const 5", "const 0")
+    let negative = swap(source, "const 2", "const 18446744073709551615")
+    let other = swap(source, "b1(v6)", "b1(v0)")
+    let wrap = swap(source, "add i32 v3, v4 fail b2", "add v3, v4")
+    gave(source, [23, 0], 5, 0)
+    gave(zero, [23, 0], 0, ZERO_DIV)
+    gave(negative, [23, 0], 6, 0)
+    for (text, guards) in [(source, 0u64), (zero, 2), (negative, 2), (other, 2), (wrap, 2)] {
+        let b = rv_finish(load(text))
+        let m = re_compiled(b)
+        let mut divides = 0u64
+        let mut selects = 0u64
+        for ins in decoded(code_of(m)) {
+            if ins.opcode == 0xF7 {
+                divides += 1
+            }
+            if ins.opcode == 0x0F44 || ins.opcode == 0x0F45 {
+                selects += 1
+            }
+        }
+        assert(divides == 2 && selects == 2 * guards)
+        assert(direct_check.references([take m], 0) == Ok(()))
+    }
+}
+
+@test
+fn direct_hot_positive_ranges_keep_word_and_upper_overflow() {
+    let source =
+        #|graph v1
+        #|values 5
+        #|b0(v0):
+        #|  v1 = const 3
+        #|  v2 = rem i32 v0, v1 fail b1
+        #|  v3 = mul i32 v0, v0 fail b1
+        #|  v4 = add i32 v2, v3 fail b1
+        #|  return v4
+        #|b1:
+        #|  propagate
+        #|
+    gave(source, [minus(4)], 15, 0)
+    gave(source, [46341], 0, OVER)
+    let wide = swap(swap(swap(source, "rem i32", "rem"), "mul i32", "mul"), "add i32", "add")
+    gave(wide, [MIN], 0, OVER)
+    let product = swap(source, "mul i32 v0, v0", "mul i32 v0, v1")
+    for (text, expected) in [(source, 1u64), (product, 2)] {
+        let m = re_compiled(rv_finish(load(text)))
+        let mut low = 0u64
+        let mut high = 0u64
+        let mut overflow = 0u64
+        for ins in decoded(code_of(m)) {
+            if ins.opcode == 0x7C || ins.opcode == 0x0F8C {
+                low += 1
+            }
+            if ins.opcode == 0x7F || ins.opcode == 0x0F8F {
+                high += 1
+            }
+            if ins.opcode == 0x70 || ins.opcode == 0x0F80 {
+                overflow += 1
+            }
+        }
+        assert(low == expected && high == 2 && overflow == 2)
+        assert(direct_check.references([take m], 0) == Ok(()))
+    }
+}
+
+@test
+fn direct_hot_box_calls_borrow_the_node_until_release() {
+    let source =
+        #|type Node { left: Option[Box[Node]], right: Option[Box[Node]], value: u64 }
+        #|fn visit(n: Node) -> u64 {
+        #|    match n.left { Some(child) => n.value + visit(child), None => n.value }
+        #|}
+        #|fn main() -> u64 {
+        #|    let leaf = box.new(Node(left: None, right: None, value: 19))
+        #|    let tree = box.new(Node(left: Some(take leaf), right: None, value: 2))
+        #|    visit(tree) + visit(tree)
+        #|}
+        #|
+    let (c, take bodies) = match encode_map_program(source) {
+        Ok(take pair) => take pair,
+        Error(why) => fail(why),
+    }
+    let mut releases = 0u64
+    for j in 0u64 .. list.len(bodies) {
+        let b = view bodies[j]
+        let p = arm_plan_of(b)
+        assert(direct_check.arm_plan(b, p) == Ok(()))
+        let Ok(_) = direct_aarch64.encode(p, int.narrow(j), 0) else {
+            fail("box encoding refused")
+        }
+        if j == 0 || calls_runtime(b, "free") {
+            if j != 0 {
+                releases += 1
+            }
+            for inst in b.insts {
+                if let ir.Store(..) = inst {
+                    fail("copied the payload to a temporary")
+                }
+            }
+        }
+    }
+    assert(releases == 1)
+    let ran = rn_start(c, bodies)
+    assert(ran.result == Some([42]) && ran.leaked == 0)
+}
+
+@test
+fn direct_hot_box_failure_releases_the_node_and_remaining_fields() {
+    let source =
+        #|resource type Bad { out: Stdout, d: u64 } drop(b) {
+        #|    let _ = stdout.write(b.out, "f")
+        #|    let _ = 1u64 / b.d
+        #|}
+        #|type Row { other: Note, n: u64, bad: Bad }
+        #|fn main(out: Stdout) -> u64 waits {
+        #|    let first = note(out, "a")
+        #|    let b = match Bad(out: out, d: 0) { Ok(b) => b, Error(_) => core.fail("bad") }
+        #|    let row = Row(other: note(out, "b"), n: 9, bad: take b)
+        #|    let held = Some(box.new(take row))
+        #|    42
+        #|}
+        #|
+    let text = "\(rn_note())\(source)"
+    let ran = rn_run(text)
+    assert(ran.result == None && ran.out == "fba" && ran.leaked == 0)
+    assert(rn_gave(swap(text, "d: 0", "d: 1"), 42, "fba"))
+}
