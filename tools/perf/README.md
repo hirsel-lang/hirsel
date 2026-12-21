@@ -17,7 +17,7 @@ hirsel build tools/perf/clients --release --frozen \
 digest=$(sha256sum target/fleet-probe | cut -d' ' -f1)
 install -m 500 target/fleet-probe "$data/fleet-probe-$digest"
 (cd "$data" && "$perf" "--hirsel-exec=exec.policy boat" \
-  --executor boat fleet-transport "$revision" "$digest")
+  --executor boat fleet-transport direct "$revision" "$digest")
 ```
 
 The operator reserves two included default machines through the live ledger.
@@ -27,8 +27,9 @@ both guests, then records distinct boot IDs, the sender route and endpoint
 observations. The probe sends a random 32-byte challenge directly between
 private IPv4 addresses. Only supervision and evidence use the Boat API.
 The receiver waits up to 16 seconds and each sender waits up to 3 seconds.
-If the default private route delivers no packets, the gate also tries the
-provider's private WireGuard interface when present on both guests.
+Use `overlay` instead of `direct` for a separate WireGuard probe. Both
+directions must use the requested interface. No other transport can turn a
+failed direct probe into a pass.
 
 Success requires matching challenge digests at both endpoints and a failed
 second exchange after the only listener exits. Exit 75 indicates unavailable
@@ -38,6 +39,8 @@ deletion cannot pass. For a pending erasure, check the operation with
 must match the guest ID. Reservations without confirmed cleanup remain
 charged until expiry.
 
-This check qualifies only the observed private UDP path. A blocked result
-stops the multi-host run before enrollment. It gives no verdict on Fleet
-recovery, co-located placement or installer qualification.
+Direct UDP remains blocked until a fresh direct exchange and withdrawal
+pass. The `relay`, `mixed`, `degraded` and `shared` admissions report their
+own missing private carrier or fixture before reserving any machines.
+No topology inherits another's result. A transport check gives no verdict
+on enrollment, recovery, co-located placement or installer qualification.

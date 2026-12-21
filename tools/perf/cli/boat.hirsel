@@ -129,6 +129,7 @@ fn supervise(env: Env, guest: Guest, command: String) -> Result[String, Fail] wa
 fn stage_probe(
     env: Env,
     g: Guest,
+    selector: String,
     digest: String,
     compressed: Bytes,
     mut log: String,
@@ -139,11 +140,7 @@ fn stage_probe(
     }
     let os = supervise(env, g, "uname -sr")?
     string.push(mut log, "guest \(g.id) boot \(boot) \(os)\n")
-    let hosts = supervise(
-        env,
-        g,
-        "ip -4 route show default | awk '{for(i=1;i<NF;i++) if($i==\"src\") print $(i+1)}'",
-    )?
+    let hosts = supervise(env, g, selector)?
     let addr = control.boat.private_address(hosts) ?=> |why| Unavailable(clone(why))
     string.push(mut log, "guest \(g.id) private IPv4 \(addr)\n")
     // Boat-only ingress excludes signed upload URLs. Only the pinned executable
@@ -179,43 +176,52 @@ fn transport(
     env: Env,
     a: Guest,
     b: Guest,
+    topology: String,
+    selector: String,
     digest: String,
     compressed: Bytes,
     mut log: String,
 ) -> Result[(), Fail] waits {
-    let (left, server) = stage_probe(env, a, digest, compressed, mut log)?
-    let (right, client) = stage_probe(env, b, digest, compressed, mut log)?
+    let (left, server) = stage_probe(env, a, selector, digest, compressed, mut log)?
+    let (right, client) = stage_probe(env, b, selector, digest, compressed, mut log)?
     if left == right || a.id == b.id {
         return Error(Producer("guests are not independent"))
     }
     string.push(mut log, "receiver \(a.id), sender \(b.id)\n")
-    if exchange(env, a, b, server, client, mut log)? {
+    if exchange(env, a, b, topology, server, client, mut log)? {
         return Ok(())
     }
-    let overlay = "ip -o -4 addr show | awk '$2==\"wg0\" {split($4, a, \"/\");print a[1]}'"
-    let x = supervise(env, a, overlay)?
-    let y = supervise(env, b, overlay)?
-    if !string.is_empty(x) && !string.is_empty(y) {
-        let rx = control.boat.private_address(x) ?=> |why| Unavailable(clone(why))
-        let tx = control.boat.private_address(y) ?=> |why| Unavailable(clone(why))
-        string.push(mut log, "provider wg0\n")
-        if exchange(env, a, b, rx, tx, mut log)? {
-            return Ok(())
-        }
-    }
     Error(Unavailable("private UDP did not reach the other guest"))
+}
+
+pub fn matches_route(topology: String, route: String) -> bool {
+    let Some((_, tail)) = string.split_once(route, " dev ") else {
+        return false
+    }
+    let Some((name, _)) = string.split_once("\(tail) ", " ") else {
+        return false
+    }
+    if topology == "overlay" {
+        return name == "wg0"
+    }
+    topology == "direct" && (string.starts_with(name, "eth") || string.starts_with(name, "en"))
 }
 
 fn exchange(
     env: Env,
     a: Guest,
     b: Guest,
+    topology: String,
     server: String,
     client: String,
     mut log: String,
 ) -> Result[bool, Fail] waits {
     let route = supervise(env, b, "ip -4 route get \(server) from \(client)")?
-    string.push(mut log, "sender route \(route)\n")
+    let back = supervise(env, a, "ip -4 route get \(client) from \(server)")?
+    string.push(mut log, "sender route \(route)\nreceiver route \(back)\n")
+    if !matches_route(topology, route) || !matches_route(topology, back) {
+        return Error(Unavailable("guest route differs from the requested topology"))
+    }
     let counters = "grep '^Udp:' /proc/net/snmp | tail -1"
     let before = supervise(env, a, counters)?
     let _ = supervise(env, a, "mkfifo /tmp/ready /tmp/result")?
@@ -254,7 +260,30 @@ fn exchange(
     Ok(true)
 }
 
-pub fn fleet_transport(env: Env, revision: String, digest: String) -> Result[Report, Fail] waits {
+pub fn boat_route(topology: args.Topology) -> Result[(String, String), String] {
+    match topology {
+        Direct => Ok((
+            "direct",
+            "ip -4 route show default | awk '{for(i=1;i<NF;i++) if($i==\"src\") print $(i+1)}'",
+        )),
+        Overlay => Ok((
+            "overlay",
+            "ip -o -4 addr show | awk '$2==\"wg0\" {split($4, a, \"/\");print a[1]}'",
+        )),
+        Relay => Error("relay requires an authorized private outbound carrier"),
+        Mixed => Error("mixed requires independent direct and private relay observations"),
+        Degraded => Error("degraded requires a controlled impairment link"),
+        Shared => Error("shared requires a private relay and an independent sibling route"),
+    }
+}
+
+pub fn fleet_transport(
+    env: Env,
+    topology: args.Topology,
+    revision: String,
+    digest: String,
+) -> Result[Report, Fail] waits {
+    let (route, selector) = boat_route(topology) ?=> |why| Unavailable(clone(why))
     let mut image: Bytes = []
     std.file.read_bounded(env.data, mut image, "fleet-probe-\(digest)", 16777216)
         ?=> |_| Invalid("cannot open transport probe")
@@ -265,14 +294,14 @@ pub fn fleet_transport(env: Env, revision: String, digest: String) -> Result[Rep
     }
     let mut compressed: Bytes = []
     std.flate.encode(mut compressed, Gzip, image, option.unwrap(std.flate.checked_level(6u8)))
-    let mut log = "Fleet direct transport revision \(revision) probe \(digest) ttl 300s\n"
+    let mut log = "Fleet \(route) transport revision \(revision) probe \(digest) ttl 300s\n"
     let a = allocate(env, "fleet-receiver", "perf", "default", 300, true)?
     let mut cohort: List[Guest] = [clone(a)]
     let outcome = match allocate(env, "fleet-sender", "perf", "default", 300, true) {
         Error(e) => Error(clone(e)),
         Ok(b) => {
             list.push(mut cohort, clone(b))
-            transport(env, a, b, digest, compressed, mut log)
+            transport(env, a, b, route, selector, digest, compressed, mut log)
         },
     }
     let mut refused = match outcome {
