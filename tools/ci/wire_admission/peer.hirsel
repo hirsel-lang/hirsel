@@ -1,0 +1,182 @@
+// Independent RFC 6455 peer. Keep the protocol oracle separate from std.wsock.
+fn request() -> Bytes {
+    // RFC 6455 section 1.3. Keep the known accept value independent.
+    let mut nonce = string.new()
+    std.base64.encode(mut nonce, b"the sample nonce")
+    let mut req =
+        b"GET /hirsel HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: "
+    list.append(mut req, string.as_bytes(nonce))
+    list.append(mut req, b"\r\nSec-WebSocket-Protocol: hirsel.17\r\n")
+    take req
+}
+
+type Peer {
+    input: ReadHalf,
+    output: WriteHalf,
+    clock: Clock,
+}
+
+fn after(c: Clock, ms: u64) -> Until {
+    At(c, std.clock.deadline_after_ms(host.mono_ns(c), ms))
+}
+
+fn dial(n: Net, c: Clock, address: Addr) -> Peer waits {
+    let socket = result.unwrap(host.connect(n, address, after(c, 5000)))
+    assert(result.unwrap(net.peer_addr(socket)) == address)
+    let (take r, take w) = net.split(take socket)
+    Peer(input: take r, output: take w, clock: c)
+}
+
+fn send(mut peer: Peer, first: Bytes, second: Bytes) waits {
+    let deadline = after(peer.clock, 8000)
+    result.unwrap(std.net.send_all(mut peer.output, first, second, deadline))
+}
+
+fn exact(mut r: ReadHalf, size: u64, until: Until) -> Bytes waits {
+    let mut out: Bytes = list.with_capacity(size)
+    assert(result.unwrap(std.net.read_exact(mut r, mut out, size, until)))
+    take out
+}
+
+fn head(mut peer: Peer) -> Bytes waits {
+    // Leave all bytes following the terminator for the frame parser.
+    let deadline = after(peer.clock, 5000)
+    let mut out: Bytes = list.new()
+    while !std.list.ends_with(out, b"\r\n\r\n") {
+        assert(list.len(out) < 8192)
+        assert(result.unwrap(std.net.read_exact(mut peer.input, mut out, 1, deadline)))
+    }
+    take out
+}
+
+fn frame(first: u8, payload: Bytes) -> Bytes {
+    let size = list.len(payload)
+    let mut out: Bytes = list.with_capacity(size + 14)
+    list.push(mut out, first)
+    if size < 126 {
+        list.push(mut out, 128u8 | int.truncate(size))
+    } else if size < 65536 {
+        list.push(mut out, 254)
+        list.put_word_be(mut out, int.truncate::[u64, u16](size))
+    } else {
+        list.push(mut out, 255)
+        list.put_word_be(mut out, size)
+    }
+    // A zero masking key is legal and leaves the hand-built payload visible.
+    list.put_word_le(mut out, 0u32)
+    list.append(mut out, payload)
+    take out
+}
+
+type Fixture {
+    net: Net,
+    clock: Clock,
+    address: Addr,
+    birth: u64,
+    mode: String,
+    other: bool,
+}
+
+fn upgrade(f: Fixture, tail: Bytes) -> Peer waits {
+    let mut p = dial(f.net, f.clock, f.address)
+    let mut req = request()
+    if f.other {
+        list.append(mut req, b"Authorization: Bearer 01010101010101010101010101010101\r\n")
+    } else if f.mode != "faulted_owner_releases_slot" {
+        list.append(mut req, b"Authorization: Bearer 00000000000000000000000000000000\r\n")
+    }
+    list.append(mut req, b"\r\n")
+    send(mut p, req, tail)
+    let response = head(mut p)
+    assert(std.list.starts_with(response, b"HTTP/1.1 101 "))
+    assert(
+        std.list.find_slice(response, b"\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n")
+            != None,
+    )
+    assert(std.list.find_slice(response, b"\r\nSec-WebSocket-Protocol: hirsel.17\r\n") != None)
+    take p
+}
+
+fn receive(mut p: Peer, expected: u8) -> Bytes waits {
+    let deadline = after(p.clock, 12000)
+    while true {
+        let h = exact(mut p.input, 2, deadline)
+        assert(h[1] <= 126)
+        let size: u64 = if h[1] == 126 {
+            let extended: u16 = list.word_be(exact(mut p.input, 2, deadline), 0)
+            assert(extended >= 126)
+            int.widen(extended)
+        } else {
+            int.widen(h[1])
+        }
+        let data = exact(mut p.input, size, deadline)
+        if h[0] == 0x82 && std.list.starts_with(data, words([13])) {
+            assert(size == 40)
+            continue
+        }
+        assert(h[0] == expected)
+        return take data
+    }
+    fail("missing frame")
+}
+
+fn closed(mut p: Peer, code: u16) waits {
+    let body = receive(mut p, 0x88)
+    let actual: u16 = list.word_be(body, 0)
+    assert(actual == code)
+}
+
+fn welcomed(f: Fixture, names: List[String]) -> Peer waits {
+    let mut p = upgrade(f, frame(0x82, hello(names)))
+    let w = receive(mut p, 0x82)
+    // Issuer 2 and SHA-256("hirsel.example.credential.v1" || credential)[:16].
+    assert(
+        list.len(w) == 141
+            && std.list.starts_with(w, b"\x04\0\0\0\x02\x10\0\0\0")
+            && list.slice(w, 9, 25) == subject(f.other),
+    )
+    let credit: u64 = list.word_le(w, 33)
+    assert(
+        credit > 0
+            || f.mode == "burst_close_serves_on"
+            || (list.len(names) == 1 && (names[0] == "own_row" || names[0] == "read")),
+    )
+    let budget: u64 = list.word_le(w, 65)
+    assert(
+        budget
+            == if f.mode == "welcome_with_small_budget" {
+                65536u64
+            } else {
+                1048576u64
+            },
+    )
+    if f.mode == "welcome_samples_store_stream_time" {
+        let keyed: u64 = list.word_le(w, 89)
+        let retention: u64 = list.word_le(w, 97)
+        assert(keyed >= f.birth && keyed <= host.wall_ms(f.clock) && retention == 721000)
+    }
+    for i in 0u64 .. list.len(names) {
+        let placed = receive(mut p, 0x82)
+        if names[i] == "gone" || names[i] == "unknown" || names[i] == "opaque_legacy" {
+            assert(placed == words([5, 2]))
+        } else {
+            assert(placed == words([5, 0, int.truncate(i)]))
+        }
+    }
+    take p
+}
+
+fn done(mut peer: Peer, birth: u64, stream: u64, pos: u64, version: u64, outcome: Bytes) waits {
+    let mut prefix = batch(version)
+    list.append(mut prefix, words([0, 1]))
+    list.put_word_le(mut prefix, birth)
+    list.put_word_le(mut prefix, stream)
+    list.put_word_le(mut prefix, pos)
+    list.append(mut prefix, outcome)
+    assert(batch_matches(receive(mut peer, 0x82), prefix))
+}
+
+fn snapshot(mut p: Peer, slot: u32, id: u32, version: u64, value: Option[u32]) waits {
+    send(mut p, subscription(id, slot, false), b"")
+    assert(batch_matches(receive(mut p, 0x82), complete(version, id, value)))
+}

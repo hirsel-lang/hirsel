@@ -43,36 +43,77 @@ The test service in `session.hirsel` runs the runner Frame codec and
 `runner.dispatch` on the same socket loop as the echo. Its responses are
 deterministic Batches, Resets and service refusals. The independent peer
 checks the bytes, including the 256 KiB boundary. The separate admission
-fixture exercises the full runner listener, Store, owner faults and CLI.
+fixture exercises the full runner listener, Store and owner faults.
 
 W3c's `admission.hirsel` starts the shared ingress policy and real store head.
 Build the admission and migration executables with their own grants.
 
 ```sh
-mkdir -p target/wire/migration-store
+mkdir -p target/wire
+mkdir -m 700 target/wire/migration-store
 hirsel build core/programs/wire --package-store core/vendor --frozen \
   --entry hirsel.ai/wire@1/admission/main --set build.root_limit=1610612736 \
   --grant Args --grant Tasks --grant Clock --grant Random --grant Telemetry \
   --grant Stdout --grant 'Net=Listen 127.0.0.1/32 0-65535' -o target/wire/admission
 hirsel build core/programs/wire --package-store core/vendor --frozen \
-  --entry hirsel.ai/wire@1/migration/main --set build.root_limit=1610612736 \
+  --entry hirsel.ai/wire@1/migration/main --set place.n_place=1048576 --set build.root_limit=1610612736 \
   --grant Args --grant Tasks --grant Clock --grant Random --grant Telemetry \
   --grant Process --grant Stderr --grant 'Net=Listen 127.0.0.1/32 0-65535' \
-  --dir target/wire/migration-store -o target/wire/migration
+  --dir . -o target/wire/migration
 ```
 
-Run `python3 tools/tests/wire_admission.py --server target/wire/admission`.
-It uses a 1.5 GiB logical root
-inside the unchanged 2 GiB process ceiling, covering the 32-session admission
-law's reservations. The hand-written codec derives identities from PROG-9 and
-fingerprints from SEM-10 schema bytes; store versions and reply sizes are fixed
-by the spec. `--case` selects individual laws.
+The [admission peer](../../../tools/ci/wire_admission/main.hirsel) starts
+one server per case. It grants the fixture a 1.5 GiB logical root under the
+2 GiB process ceiling. The [byte oracle](../../../tools/ci/wire_admission/oracle.hirsel)
+uses literal PROG-9 identities, SEM-10 fingerprints, Store versions and
+reply sizes. It imports neither the registry nor the Runner codec.
+Run from the checkout root with a matching CLI on PATH.
 
-For the migration fixture, run `python3 tools/tests/wire_admission.py
---case cli_dry_run_conflict --compiler <hirsel> --server target/wire/migration`.
-The harness seeds the directory and pins the supplied
-CLI. The native `tools/tests/wire-migration` gate requires `store rehearse` and
-`store snapshot`, compares the seeded files byte for byte after each phase,
-and checks the plan and the rejection of a foreign format word. Its report
-laws run independently with `hirsel test tools/tests/wire-migration --all
---filter migration_ --frozen`.
+```sh
+hirsel test tools/ci/wire_admission --frozen -j 2 --all --filter admission_
+w=target/wire
+chmod 0500 "$w/admission"
+cat > "$w/admission.hdata" <<EOF
+exec_v1.Policy(profiles: [("admission", Profile(image: "$PWD/$w/admission",
+sha256: "$(sha256sum "$w/admission" | cut -d' ' -f1)", argv0: "admission",
+args: [[Rest]], env: [], dirs: [("work", "$PWD")]))])
+EOF
+hirsel build tools/ci/wire_admission --frozen --grant Args \
+  --grant Stdout --grant Clock --grant 'Net=Connect 127.0.0.1/32 1-65535' \
+  --grant "Exec=$w/admission.hdata admission" -o "$w/check"
+"$w/check" "--hirsel-exec=$w/admission.hdata admission"
+```
+
+Append case names to the last command to select individual scenarios.
+For example, `stale_schema` checks the refusal of an incomplete Hello and
+the old query fingerprint alongside the current one. In `resend_same_p`
+an independent subscriber observes the commit before the first caller
+drops its unread reply and reconnects. Runner's `unrecovered_send_once`
+law cuts the relay after a write and checks that the client reports
+`LocallyUnknown` without retrying. The Place client checks CLI and MCP
+recovery in `live_wire_recovery`.
+
+The [migration gate](../../../tools/tests/wire-migration/main.hirsel)
+pins the CLI, runs `store rehearse` and `store snapshot`, compares the seeded
+files byte for byte and checks the plan and the refusal of a foreign format
+word. Use a fresh target directory. The explicit Place size embeds the
+launch section that the CLI checks. Run the CLI in the fixture directory
+so the store and release arguments stay relative to its working directory.
+
+```sh
+hirsel test tools/tests/wire-migration --all --filter migration_ --frozen -j 2
+w=target/wire
+(cd "$w/migration-store" && ../migration seed)
+store="$PWD/$w/migration-store"
+cli=$(realpath "$(command -v hirsel)")
+cat > "$w/migration-exec.hdata" <<EOF
+exec_v1.Policy(profiles: [("hirsel", Profile(image: "$cli",
+    sha256: "$(sha256sum "$cli" | cut -d' ' -f1)", argv0: "$cli",
+    args: [[Lit("store"), Rest]],
+    env: [("HOME", Fixed("$HOME")), ("PATH", Fixed("/usr/bin:/bin"))],
+    dirs: [("work", "$PWD/$w")]))])
+EOF
+hirsel build tools/tests/wire-migration --frozen --grant Args --grant Tasks --grant Stderr \
+  --grant "Exec=$w/migration-exec.hdata hirsel" --grant "ReadOnlyDir=$store" --dir "$w" -o "$w/migration-gate"
+"$w/migration-gate" "--hirsel-exec=$w/migration-exec.hdata hirsel" migration-store migration
+```

@@ -1,0 +1,312 @@
+fn served(mut p: Peer) waits {
+    send(mut p, frame(0x82, words([3, 2])), b"")
+    assert(receive(mut p, 0x82) == reset())
+}
+
+// A fault in step, check, ready, flush or finish must release the owner's
+// slot without disrupting the other session or poisoning its successor.
+fn owner_round(f: Fixture, fault: u32, pipeline: bool) waits {
+    let mut other = upgrade(f, b"")
+    let mut broken = upgrade(f, b"")
+    served(mut other)
+    let harmless = frame(0x82, words([3, 2]))
+    let mut input: Bytes = []
+    if pipeline {
+        list.append(mut input, harmless)
+    }
+    list.append(mut input, frame(0x82, words([3, fault])))
+    if pipeline {
+        list.append(mut input, harmless)
+        list.append(mut input, harmless)
+    }
+    send(mut broken, input, b"")
+    if fault == 7 {
+        served(mut broken)
+    } else {
+        let until = after(f.clock, 8000)
+        if pipeline {
+            // The first reply can already be on the wire when the second
+            // step faults. Neither trailing request may produce a reply.
+            let h = exact(mut broken.input, 2, until)
+            if h == b"\x82\x24" {
+                assert(exact(mut broken.input, 36, until) == reset())
+                closed(mut broken, 1011)
+            } else {
+                assert(h[0] == 0x88 && h[1] >= 2 && h[1] <= 125)
+                let code: u16 = list.word_be(exact(mut broken.input, int.widen(h[1]), until), 0)
+                assert(code == 1011)
+            }
+        } else {
+            closed(mut broken, 1011)
+        }
+    }
+    let _ = take broken
+    served(mut other)
+}
+
+fn burst(f: Fixture, with_hello: bool) waits {
+    let mut held: List[Peer] = []
+    for _ in 0u64 .. 300u64 {
+        if with_hello {
+            list.push(mut held, welcomed(f, []))
+        } else {
+            list.push(mut held, upgrade(f, b""))
+        }
+    }
+    let _ = take held
+    let _ = welcomed(f, [])
+}
+
+fn caller_cuts(f: Fixture) waits {
+    let mut second = clone(f)
+    second.other = true
+    let mut other = welcomed(second, ["edit_own", "own_row"])
+    let mut writer = welcomed(f, ["edit_own"])
+    let ok = words([0, 4, 0])
+    send(mut other, call(f.birth, 0, 0, 0, words([1, 91])), b"")
+    done(mut other, f.birth, 0, 0, 2, ok)
+    send(mut writer, call(f.birth, 0, 0, 0, words([1, 17])), b"")
+    done(mut writer, f.birth, 0, 0, 3, ok)
+    let mut reader = welcomed(f, ["own_row"])
+    send(mut reader, frame(0x82, words([2, 1, 0, 0, 0, 0, 0])), b"")
+    assert(batch_matches(receive(mut reader, 0x82), own_cut(3, false, false, Some(17))))
+    send(mut writer, call(f.birth, 0, 1, 0, words([1, 23])), b"")
+    done(mut writer, f.birth, 0, 1, 4, ok)
+    assert(batch_matches(receive(mut reader, 0x82), own_cut(4, true, false, Some(23))))
+    send(mut writer, call(f.birth, 0, 2, 0, words([0])), b"")
+    done(mut writer, f.birth, 0, 2, 5, ok)
+    assert(batch_matches(receive(mut reader, 0x82), own_cut(5, true, false, None)))
+    send(mut other, frame(0x82, words([2, 1, 1, 0, 0, 0, 0])), b"")
+    assert(batch_matches(receive(mut other, 0x82), own_cut(5, false, true, Some(91))))
+}
+
+fn resend(f: Fixture, put: Bytes) waits {
+    let mut incomplete = welcomed(f, ["put"])
+    send(mut incomplete, list.slice(put, 0, list.len(put) - 1), b"")
+    let Peer(input: take input, ..) = take incomplete
+    let mut reader = take input
+    let until = after(f.clock, 8000)
+    assert(exact(mut reader, 2, until) == b"\x88\x02")
+    assert(exact(mut reader, 2, until) == b"\x03\xe9")
+    let mut first = welcomed(f, ["put", "read"])
+    snapshot(mut first, 1, 1, 1, None)
+    // Drop the reply unread. A separate observer proves the first write
+    // committed before any retry, without an injected runtime fault.
+    let mut observer = welcomed(f, ["read"])
+    snapshot(mut observer, 0, 1, 1, None)
+    send(mut first, put, b"")
+    let changed = receive(mut observer, 0x82)
+    let mut delta = batch(2)
+    list.append(mut delta, words([1, 1, 1, 0, 1]))
+    list.put_word_le(mut delta, 0u16)
+    blob(mut delta, b"\0\0\0\x01\0\0\0\0\0\0\0\0")
+    list.append(mut delta, words([1, 4, 7, 0, 0, 0]))
+    assert(batch_matches(changed, delta))
+    let _ = take first
+    let _ = take observer
+    let mut replay = welcomed(f, ["put", "read"])
+    send(mut replay, put, b"")
+    done(mut replay, f.birth, 0, 0, 2, returned(2))
+    send(mut replay, call(f.birth, 0, 0, 0, words([8])), b"")
+    done(mut replay, f.birth, 0, 0, 2, words([2, 6]))
+    snapshot(mut replay, 1, 1, 2, Some(7))
+}
+
+fn exercise(f: Fixture) waits {
+    let t = f.birth
+    let put = call(t, 0, 0, 0, words([7]))
+    match f.mode {
+        "caller_cuts" => caller_cuts(f),
+        "resend_same_p" => resend(f, put),
+        "exact_value" => {
+            let mut p = welcomed(f, ["shape"])
+            // Large(2^53+1, Some(2^53+3)), Some(None), 2^53+3.
+            send(mut p, call(t, 0, 0, 0, words([1, 2097152])), b"")
+            done(mut p, t, 0, 0, 0, words([0, 40, 1, 1, 2097152, 1, 3, 2097152, 1, 0, 3, 2097152]))
+        },
+        "stale_schema" => {
+            let raw = hello([])
+            let mut short = upgrade(f, frame(0x82, list.slice(raw, 0, list.len(raw) - 4)))
+            closed(mut short, 1007)
+            let _ = welcomed(f, ["opaque_legacy", "read"])
+        },
+        "store_identity_placement" => {
+            let _ = welcomed(f, ["put", "read", "stream_q", "stamps_q"])
+        },
+        "hello_order" => {
+            let mut p = welcomed(f, ["put", "gone", "big"])
+            send(mut p, put, b"")
+            done(mut p, t, 0, 0, 2, returned(2))
+            let mut early = upgrade(f, call(t, 0, 0, 0, b""))
+            closed(mut early, 1008)
+        },
+        "slot_out_of_range" => {
+            let mut p = welcomed(f, ["put", "unknown"])
+            for slot in [2u32, 0xffffffffu32, 1u32] {
+                send(mut p, call(t, 0, 0, slot, words([7])), b"")
+                done(mut p, t, 0, 0, 0, words([2, 0]))
+            }
+            send(mut p, put, b"")
+            done(mut p, t, 0, 0, 2, returned(2))
+        },
+        "gone_slot_v5" => {
+            let mut p = welcomed(f, ["gone"])
+            for pos in [0u64, 0u64, 1u64, 1u64] {
+                send(mut p, call(t, 77, pos, 0, b""), b"")
+                done(mut p, t, 77, pos, 2 + pos, words([1, 3]))
+            }
+        },
+        "second_hello_closes" => {
+            let mut p = welcomed(f, ["put"])
+            send(mut p, frame(0x82, hello(["big"])), b"")
+            closed(mut p, 1008)
+        },
+        "held_request_mismatch" => {
+            let mut p = welcomed(f, ["put"])
+            send(mut p, put, call(t, 0, 0, 0, words([8])))
+            closed(mut p, 1008)
+        },
+        "hello_deadline" => {
+            let mut p = upgrade(f, b"")
+            closed(mut p, 1008)
+            let _ = welcomed(f, [])
+        },
+        "burst_close_serves_on" => {
+            burst(f, true)
+            burst(f, false)
+        },
+        "resume_unknown" => {
+            let mut p = welcomed(f, ["read"])
+            for id in [1u32, 2u32] {
+                send(mut p, subscription(id, 0, true), b"")
+                assert(receive(mut p, 0x82) == reset())
+            }
+            snapshot(mut p, 0, 3, 1, None)
+        },
+        "request_mismatch_wire" => {
+            let mut p = welcomed(f, ["put", "read"])
+            send(mut p, put, b"")
+            done(mut p, t, 0, 0, 2, returned(2))
+            send(mut p, call(t, 0, 0, 0, words([8])), b"")
+            done(mut p, t, 0, 0, 2, words([2, 6]))
+            snapshot(mut p, 1, 1, 2, Some(7))
+        },
+        "history_below_latest" => {
+            let mut p = welcomed(f, ["put"])
+            for pos in [0u64, 1u64] {
+                send(mut p, call(t, 0, pos, 0, words([7])), b"")
+                done(mut p, t, 0, pos, 2 + pos, returned(2 + pos))
+            }
+            send(mut p, call(t, 0, 0, 0, words([9])), b"")
+            done(mut p, t, 0, 0, 3, words([2, 7]))
+        },
+        "reply_over_done_max" => {
+            let mut p = welcomed(f, ["large", "big", "read"])
+            let too_large = words([1, 5, 8192, 0, 8193, 0])
+            send(mut p, call(t, 1, 0, 0, words([8153])), b"")
+            done(mut p, t, 1, 0, 2, too_large)
+            send(mut p, call(t, 2, 0, 1, words([8157])), b"")
+            done(mut p, t, 2, 0, 2, too_large)
+            snapshot(mut p, 2, 1, 2, None)
+        },
+        "welcome_with_small_budget" => {
+            let mut p = welcomed(f, ["put"])
+            let mut ping: Bytes = []
+            for i in 0u64 .. 125u64 {
+                list.push(mut ping, int.truncate(i))
+            }
+            send(mut p, frame(0x89, ping), b"")
+            assert(receive(mut p, 0x8a) == ping)
+            send(mut p, frame(0x88, b"\x03\xe8"), b"")
+            assert(receive(mut p, 0x88) == b"\x03\xe8")
+        },
+        "welcome_samples_store_stream_time" => {
+            let _ = welcomed(f, [])
+        },
+        "faulted_owner_releases_slot" => {
+            for fault in [1u32, 3u32, 4u32, 5u32, 7u32] {
+                owner_round(f, fault, false)
+                let mut next = upgrade(f, b"")
+                served(mut next)
+            }
+            owner_round(f, 1, true)
+            let mut next = upgrade(f, b"")
+            served(mut next)
+        },
+        _ => fail("unknown admission case"),
+    }
+}
+
+fn run(x: Exec, n: Net, c: Clock, mode: String) waits {
+    let birth = host.wall_ms(c)
+    let cmd = tool.command.new("admission", "work", [clone(mode), "\(birth)"])
+    let Spawned(
+        take endpoint,
+        _,
+        Some(take output),
+        take errors,
+    ) = result.unwrap(exec.spawn(x, tool.command.launch(cmd))) else {
+        fail("missing admission output")
+    }
+    let mut server = take endpoint
+    let port = result.unwrap(tool.command.listening_port(after(c, 8000), take output))
+    if mode == "wire_control_budget_too_small" {
+        assert(tool.command.status(result.unwrap(exec.wait(mut server, after(c, 8000)))) == 0)
+    } else {
+        exercise(Fixture(
+            net: n,
+            clock: c,
+            address: std.net.localhost(port),
+            birth: birth,
+            other: false,
+            mode: clone(mode),
+        ))
+        let _ = exec.signal(mut server, SigTerm)
+        let _ = result.unwrap(exec.wait(mut server, Never))
+    }
+    let _ = take errors
+}
+
+pub fn main(x: Exec, n: Net, c: Clock, a: Args, out: Stdout) -> Result[(), Exit] waits {
+    let cases: List[
+        String,
+    ] = [
+        "stale_schema",
+        "caller_cuts",
+        "exact_value",
+        "resend_same_p",
+        "store_identity_placement",
+        "hello_order",
+        "slot_out_of_range",
+        "gone_slot_v5",
+        "second_hello_closes",
+        "held_request_mismatch",
+        "resume_unknown",
+        "request_mismatch_wire",
+        "history_below_latest",
+        "reply_over_done_max",
+        "welcome_with_small_budget",
+        "wire_control_budget_too_small",
+        "welcome_samples_store_stream_time",
+        "faulted_owner_releases_slot",
+        "hello_deadline",
+        "burst_close_serves_on",
+    ]
+    let mut selected: List[String] = []
+    for i in 0u64 .. args.len(a) {
+        let name = option.unwrap(args.get(a, i))
+        if !list.contains(cases, name) {
+            return Error(Exit(status: 2))
+        }
+        list.push(mut selected, string.from(name))
+    }
+    if list.len(selected) == 0 {
+        selected = take cases
+    }
+    for mode in selected {
+        let _ = stdout.write(out, "\(mode) ... ")
+        run(x, n, c, mode)
+        let _ = stdout.write(out, "PASS\n")
+    }
+    Ok(())
+}

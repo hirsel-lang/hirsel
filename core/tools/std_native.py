@@ -29,8 +29,6 @@ from contract_exec import (Evaluator, build_result, command_envelope, first_stop
                            native_build, source_manifest, wait_load)  # noqa: F401
 
 ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(ROOT / 'tools'))
-from loopback_peer import accept_from
 
 LOOPBACK_RULES = ('Connect 127.0.0.0/8 1-65535', 'Listen 127.0.0.0/8 1-65535', 'Tls *.test 0-65535 System')
 
@@ -153,7 +151,35 @@ LANES = {'895': 'core-check-895', '910': 'core-check-calls-910', '912': 'core-ch
 
 
 @contextlib.contextmanager
-def https_fixture(root):
+def https_fixture(root, compiler):
+    (root / 'target').mkdir(exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=root / 'target') as tmp:
+        owner = Path(tmp) / 'owner'
+        subprocess.run([compiler, 'build', 'tools/ci/loopback_peer', '--frozen', '--grant', 'Args',
+                        '--grant', 'ReadOnlyDir=/proc', '-o', owner.relative_to(root)], cwd=root, check=True)
+        with https_server(root, owner) as fixture:
+            yield fixture
+
+
+@contextlib.contextmanager
+def https_server(root, owner):
+    def accept_from(listener):
+        pid = client.result()
+        while True:
+            peer, (host, port) = listener.accept()
+            try:
+                if host == '127.0.0.1':
+                    check = subprocess.run([owner, str(pid), str(port), str(listener.getsockname()[1]),
+                                            str(os.getpid()), str(peer.fileno())])
+                    if check.returncode == 0:
+                        return peer
+                    if check.returncode != 1:
+                        check.check_returncode()
+            except BaseException:
+                peer.close()
+                raise
+            peer.close()
+
     certs = root / 'runtime/testdata/tls'
     config = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     config.load_cert_chain(certs / 'alpha.pem', certs / 'alpha.key.pem')
@@ -172,14 +198,14 @@ def https_fixture(root):
         stream.sendall(response)
 
     def refuse(listener):
-        connection = accept_from(listener, client.result(), descendants=True)
+        connection = accept_from(listener)
         with connection, config.wrap_socket(connection, server_side=True) as stream:
             with contextlib.suppress(ssl.SSLError, OSError):
                 if stream.recv(1):
                     raise ValueError('a refused request sent bytes')
 
     def serve(listener):
-        connection = accept_from(listener, client.result(), descendants=True)
+        connection = accept_from(listener)
         # The second connection must not wait for this one's teardown.
         refused = ThreadPoolExecutor(max_workers=1)
         second = refused.submit(refuse, listener)
@@ -676,7 +702,7 @@ def run(root, compiler, runtime, contracts, engines, output, owners, cc=None, ti
                             raise ValueError('TypeScript differential must supply exactly one corpus')
                 https = '(https)' in case.call
                 if https:
-                    port, roots, raw, token, peer, client = active.enter_context(https_fixture(root))
+                    port, roots, raw, token, peer, client = active.enter_context(https_fixture(root, compiler))
                 simulated = simulated_network_case(case, evaluating)
                 if simulated:
                     source_rows, entry = simulated_case(root, case, source, adapted, scratch)

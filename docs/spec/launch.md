@@ -1980,7 +1980,7 @@ location without source text or paths. An install refusal reports its typed reas
   publication after an install failure does not reinstall;
 - `--wait`<!-- doc-ref: planned --> right after an edit returns only once the edit serves; a broken edit exits 1 and its
   fix exits 0; no loop exits 75; concurrent waiters each settle on their own capture;
-- swap recovery, replacing B24's same-socket assertion in `tools/tests/wire_admission.py`: a raw
+- swap recovery across connections. A raw
   socket closes across a swap with a retryable code; a fresh raw Hello with the old want is
   answered `Placed(Gone)`; a regenerated client's want subscribes and reads the new value; an
   unchanged want resubscribes on a new socket with new IDs and reads the current value. A bound
