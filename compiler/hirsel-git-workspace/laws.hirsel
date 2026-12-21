@@ -1,0 +1,179 @@
+fn stored(d: Dir, path: String) -> Bytes waits {
+    let mut raw: Bytes = []
+    result.unwrap(std.file.read(d, mut raw, path))
+    take raw
+}
+
+fn fixture(d: Dir, wide: bool) -> git.repository.Repository waits {
+    let gitdir = result.unwrap(std.dir.create_dir_all(d, ".git"))
+    let _ = result.unwrap(std.dir.create_dir_all(gitdir, "objects"))
+    let _ = result.unwrap(std.dir.create_dir_all(gitdir, "refs/heads"))
+    if wide {
+        result
+            .unwrap(std.file.write(
+            gitdir,
+            "config",
+            b"[core]\nrepositoryFormatVersion = 1\n[extensions]\nobjectFormat = sha256\n",
+        ))
+    }
+    let repo = result.unwrap(git.repository.open(gitdir, gitdir))
+    let format = git.repository.format(repo)
+    let mut rows: List[git.tree.Entry] = []
+    for (directory, file, body) in [(b"src", b"value", b"base\n"), (b"other", b"keep", b"stay\n")] {
+        let id = result.unwrap(git.repository.write(repo, Blob, body))
+        let tree = result
+            .unwrap(git.tree.encode(
+            format,
+            [git.tree.Entry(mode: File, name: clone(file), id: take id)],
+        ))
+        let child = result.unwrap(git.repository.write(repo, Tree, tree))
+        list.push(mut rows, git.tree.Entry(mode: Directory, name: clone(directory), id: take child))
+    }
+    let tree = result
+        .unwrap(git.repository.write(repo, Tree, result.unwrap(git.tree.encode(format, rows))))
+    let who = "Writer <writer@example.org> 1000000000 +0000"
+    let commit = result
+        .unwrap(git.repository.write(
+        repo,
+        Commit,
+        string.as_bytes("tree \(git.object.hex(tree))\nauthor \(who)\ncommitter \(who)\n\nbase\n"),
+    ))
+    result.unwrap(std.file.write(gitdir, "HEAD", b"ref: refs/heads/main\n"))
+    result
+        .unwrap(std.file.write(
+        gitdir,
+        "refs/heads/main",
+        string.as_bytes("\(git.object.hex(commit))\n"),
+    ))
+    result.unwrap(std.file.write(gitdir, "index", b"private index"))
+    let _ = result.unwrap(std.dir.create_dir_all(d, "src"))
+    result.unwrap(std.file.write(d, "src/value", b"dirty\n"))
+    take repo
+}
+
+@test
+fn divergent_tasks_and_moving_head(scratch: Dir) -> Result[(), ()] waits {
+    for (
+        wide,
+        first,
+        second,
+    ) in [
+        (
+            false,
+            "a69b97140472ee7472c875f19abd90512c11f4e3",
+            "95a19f981beb7d06ab26f8c02e559a0b1f988f63",
+        ),
+        (
+            true,
+            "cd89a4953f567b11221293e77bf05d735c5c56e79994f0b894c1bb4e8f19c2a4",
+            "8c54b602aed8ddb4c6bb2984220e974f206e5108c19b71463fff530cd33804be",
+        ),
+    ] {
+        let mut name = string.with_capacity(host.TEMP_NAME_SPARE_BYTES)
+        let d = result.unwrap(std.dir.create_temp(scratch, mut name))
+        let mut repo = fixture(d, wide)
+        let start = result.unwrap(capture(mut repo, "HEAD"))
+        let path = option.unwrap(git.object.path(b"src/value"))
+        let old = option.unwrap(result.unwrap(lookup(mut repo, start, path)))
+        let expected = Some(Version(mode: File, id: clone(old.id)))
+        let alice = result
+            .unwrap(edit(
+            mut repo,
+            start,
+            path,
+            expected,
+            Some(Content(mode: File, body: b"alice\n")),
+        ))
+        let bob = result
+            .unwrap(edit(
+            mut repo,
+            start,
+            path,
+            expected,
+            Some(Content(mode: File, body: b"bob\n")),
+        ))
+        assert(git.object.hex(root(alice)) == first && git.object.hex(root(bob)) == second)
+        assert(stored(d, ".git/HEAD") == b"ref: refs/heads/main\n")
+        let main = stored(d, ".git/refs/heads/main")
+        assert(main == string.as_bytes("\(git.object.hex(base(start).id))\n"))
+        result.unwrap(std.file.write(d, ".git/HEAD", b"ref: refs/heads/new\n"))
+        for stale in [clone(expected), Some(Version(mode: Executable, id: clone(old.id)))] {
+            let Error("stale workspace edit") = edit(mut repo, alice, path, stale, None) else {
+                fail("stale edit accepted")
+            }
+        }
+        let Error(
+            "stale workspace edit",
+        ) = edit(
+            mut repo,
+            start,
+            path,
+            Some(Version(mode: Executable, id: clone(old.id))),
+            None,
+        ) else {
+            fail("wrong mode accepted")
+        }
+        assert(
+            result.unwrap(read(mut repo, start, path))
+                == Some(Content(mode: File, body: b"base\n")),
+        )
+        let a = result.unwrap(materialize(mut repo, alice, d))
+        let b = result.unwrap(materialize(mut repo, bob, d))
+        assert(stored(a.dir, "src/value") == b"alice\n" && stored(b.dir, "src/value") == b"bob\n")
+        assert(stored(a.dir, "other/keep") == b"stay\n")
+        result.unwrap(std.file.write(a.dir, "src/value", b"discard"))
+        result.unwrap(std.dir.remove_all(d, a.name))
+        assert(
+            result.unwrap(read(mut repo, alice, path))
+                == Some(Content(mode: File, body: b"alice\n")),
+        )
+        assert(stored(b.dir, "src/value") == b"bob\n")
+        assert(stored(d, "src/value") == b"dirty\n" && stored(d, ".git/index") == b"private index")
+        assert(
+            stored(d, ".git/HEAD") == b"ref: refs/heads/new\n"
+                && stored(d, ".git/refs/heads/main") == main,
+        )
+        let Error(_) = git.repository.read(mut repo, root(alice)) else {
+            fail("task wrote to repository")
+        }
+        result.unwrap(std.dir.remove_all(scratch, name))
+    }
+    Ok(())
+}
+
+@test
+fn explicit_output_and_pruning(scratch: Dir) -> Result[(), ()] waits {
+    let mut name = string.with_capacity(host.TEMP_NAME_SPARE_BYTES)
+    let d = result.unwrap(std.dir.create_temp(scratch, mut name))
+    let mut repo = fixture(d, false)
+    let start = result.unwrap(capture(mut repo, "HEAD"))
+    let path = option.unwrap(git.object.path(b"new/\xff"))
+    let output = Some(Content(mode: Executable, body: b"new\0bytes"))
+    let changed = result.unwrap(edit(mut repo, start, path, None, output))
+    assert(result.unwrap(read(mut repo, changed, path)) == output)
+    let entry = option.unwrap(result.unwrap(lookup(mut repo, changed, path)))
+    let back = result
+        .unwrap(edit(
+        mut repo,
+        changed,
+        path,
+        Some(Version(mode: Executable, id: clone(entry.id))),
+        None,
+    ))
+    assert(root(back) == root(start))
+    result.unwrap(persist(mut repo, changed))
+    assert(git.repository.lookup(mut repo, root(changed), path) == Ok(Some(clone(entry))))
+    let invalid = result
+        .unwrap(edit(
+        mut repo,
+        start,
+        option.unwrap(git.object.path(b".GiT/config")),
+        None,
+        Some(Content(mode: File, body: b"trap")),
+    ))
+    let Error("reserved checkout name") = materialize(mut repo, invalid, d) else {
+        fail("materialized repository control file")
+    }
+    result.unwrap(std.dir.remove_all(scratch, name))
+    Ok(())
+}

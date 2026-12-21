@@ -1,0 +1,221 @@
+pub type Version: key + send {
+    mode: git.tree.Mode,
+    id: git.object.Id,
+}
+
+pub type Content: key + send {
+    mode: git.tree.Mode,
+    body: Bytes,
+}
+
+pub opaque type Snapshot {
+    base: git.repository.Revision,
+    tree: git.object.Id,
+    overlay: Map[git.object.Id, git.repository.Object],
+}
+
+pub fn capture(
+    mut repo: git.repository.Repository,
+    revision: String,
+) -> Result[Snapshot, String] waits {
+    let pin = git.repository.revision(mut repo, revision)?
+    Ok(Snapshot(base: clone(pin), tree: clone(pin.tree), overlay: map.new()))
+}
+
+pub fn base(s: Snapshot) -> git.repository.Revision {
+    clone(s.base)
+}
+
+pub fn root(s: Snapshot) -> git.object.Id {
+    clone(s.tree)
+}
+
+fn load(
+    mut repo: git.repository.Repository,
+    s: Snapshot,
+    id: git.object.Id,
+) -> Result[git.repository.Object, String] waits {
+    if let Some(obj) = map.get(s.overlay, id) {
+        return Ok(clone(obj))
+    }
+    git.repository.read(mut repo, id)
+}
+
+pub fn entries(
+    mut repo: git.repository.Repository,
+    s: Snapshot,
+    id: git.object.Id,
+) -> Result[List[git.tree.Entry], String] waits {
+    let data = load(mut repo, s, id)?
+    if data.kind != Tree {
+        return Error("expected a Git tree")
+    }
+    Ok(git.tree.decode(git.object.format(id), data.body) ?=> |_| "invalid Git tree")
+}
+
+pub fn lookup(
+    mut repo: git.repository.Repository,
+    s: Snapshot,
+    path: git.object.Path,
+) -> Result[Option[git.tree.Entry], String] waits {
+    if map.is_empty(s.overlay) {
+        return git.repository.lookup(mut repo, s.tree, path)
+    }
+    let raw = git.object.path_bytes(path)
+    let mut at = 0u64
+    let mut id = root(s)
+    loop {
+        let end = option.unwrap_or(std.list.find_byte(raw, at, list.len(raw), b'/'), list.len(raw))
+        let rows = entries(mut repo, s, id)?
+        let mut found = false
+        for take row in rows {
+            if row.name == list.slice(raw, at, end) {
+                if end == list.len(raw) {
+                    return Ok(Some(take row))
+                }
+                if row.mode != Directory {
+                    return Ok(None)
+                }
+                id = clone(row.id)
+                found = true
+                break
+            }
+        }
+        if !found {
+            return Ok(None)
+        }
+        at = end + 1
+    }
+}
+
+pub fn read(
+    mut repo: git.repository.Repository,
+    s: Snapshot,
+    path: git.object.Path,
+) -> Result[Option[Content], String] waits {
+    let Some(entry) = lookup(mut repo, s, path)? else {
+        return Ok(None)
+    }
+    let obj = load(mut repo, s, entry.id)?
+    if obj.kind != Blob || entry.mode == Directory || entry.mode == Submodule {
+        return Error("expected a Git blob")
+    }
+    Ok(Some(Content(mode: entry.mode, body: clone(obj.body))))
+}
+
+fn remember(mut s: Snapshot, kind: git.object.Kind, take body: Bytes) -> git.object.Id {
+    let id = git.object.identify(git.object.format(s.tree), kind, body)
+    map.insert(mut s.overlay, clone(id), git.repository.Object(kind, body: take body))
+    take id
+}
+
+type Parent {
+    name: Bytes,
+    siblings: List[git.tree.Entry],
+}
+
+pub fn edit(
+    mut repo: git.repository.Repository,
+    s: Snapshot,
+    path: git.object.Path,
+    expected: Option[Version],
+    replacement: Option[Content],
+) -> Result[Snapshot, String] waits {
+    let raw = git.object.path_bytes(path)
+    let format = git.object.format(s.tree)
+    let mut at = 0u64
+    let mut parents: List[Parent] = []
+    let mut current = Some(root(s))
+    loop {
+        let end = option.unwrap_or(std.list.find_byte(raw, at, list.len(raw), b'/'), list.len(raw))
+        let name = list.slice(raw, at, end)
+        let mut siblings: List[git.tree.Entry] = []
+        let mut old: Option[Version] = None
+        if let Some(id) = view current {
+            let rows = entries(mut repo, s, id)?
+            for take row in rows {
+                if row.name == name {
+                    old = Some(Version(mode: row.mode, id: clone(row.id)))
+                } else {
+                    list.push(mut siblings, take row)
+                }
+            }
+        }
+        list.push(mut parents, Parent(name: clone(name), siblings: take siblings))
+        if end == list.len(raw) {
+            if old != expected {
+                return Error("stale workspace edit")
+            }
+            if let Some(v) = view old && v.mode == Directory {
+                return Error("edit individual files in the directory")
+            }
+            break
+        }
+        if let Some(v) = view old {
+            if v.mode != Directory {
+                return Error("path crosses a file")
+            }
+            current = Some(clone(v.id))
+        } else {
+            current = None
+        }
+        at = end + 1
+    }
+    let mut next = clone(s)
+    let mut value: Option[Version] = None
+    if let Some(file) = view replacement {
+        if file.mode == Directory || file.mode == Submodule {
+            return Error("replacement must be a blob")
+        }
+        value = Some(Version(mode: file.mode, id: remember(mut next, Blob, clone(file.body))))
+    } else if expected == None {
+        return Ok(take next)
+    }
+    while let Some(take parent) = list.pop(mut parents) {
+        let Parent(name: take name, siblings: take siblings) = take parent
+        let mut rows = take siblings
+        if let Some(v) = view value {
+            list.push(mut rows, git.tree.Entry(mode: v.mode, name: take name, id: clone(v.id)))
+        }
+        if list.is_empty(rows) && !list.is_empty(parents) {
+            value = None
+        } else {
+            let data = git.tree.encode(format, rows) ?=> |_| "invalid workspace tree"
+            let id = remember(mut next, Tree, take data)
+            value = Some(Version(mode: Directory, id: take id))
+        }
+    }
+    next.tree = clone(option.unwrap(value).id)
+    Ok(take next)
+}
+
+/// Write only reachable overlay objects. The captured commit must exist in the destination.
+pub fn persist(mut repo: git.repository.Repository, s: Snapshot) -> Result[(), String] waits {
+    let pin = git.repository.revision(mut repo, git.object.hex(s.base.id))?
+    if pin != s.base {
+        return Error("workspace base mismatch")
+    }
+    let mut pending: List[git.object.Id] = [root(s)]
+    let mut seen: Map[git.object.Id, ()] = map.new()
+    while let Some(take id) = list.pop(mut pending) {
+        let Some(obj) = map.get(s.overlay, id) else {
+            continue
+        }
+        if map.contains(seen, id) {
+            continue
+        }
+        if obj.kind == Tree {
+            let rows = entries(mut repo, s, id)?
+            for entry in rows {
+                if entry.mode != Submodule {
+                    list.push(mut pending, clone(entry.id))
+                }
+            }
+        }
+        if git.repository.write(repo, obj.kind, obj.body)? != id {
+            return Error("wrong Git object format")
+        }
+        map.insert(mut seen, take id, ())
+    }
+    Ok(())
+}
