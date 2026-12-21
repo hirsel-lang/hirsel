@@ -157,7 +157,31 @@ static uint8_t crossing(Word ctx, Word config, Word out) {
     return 0;
 }
 
+static void crossing_bounds(Word ctx) {
+    // Both the product and the final header addition can overflow.
+    assert(!hirsel_core_conn_new(ctx, 4, 0, seq, 1UL << 62, 0).sender);
+    assert(!hirsel_core_conn_new(ctx, 3, 0, seq, UINT64_MAX / 3, 0).sender);
+    for (Word n = 1; n <= 8; ++n) {
+        Word mask = UINT64_MAX >> (64 - 8 * n);
+        for (Word invert = 0; invert <= 1; ++invert) {
+            // A guard at the very end of the value covers the range [mask, 0].
+            Word kind = 16 | (invert << 5) | (n << 8) | (1 << 16);
+            Word rows[] = {16 - n, kind, mask, 2, 0, 64, 8, 0};
+            Channel c = hirsel_core_conn_new(ctx, 1, 0, (Word[]){16, (Word)rows, 2}, 16, 0);
+            for (Word tag = 0; tag <= 1; ++tag) {
+                Word item[] = {42, UINT64_MAX};
+                memcpy((uint8_t *)item + 16 - n, &tag, n);
+                post(ctx, c, item);
+                receive(ctx, c, item);
+                assert(item[0] == (tag == invert ? 0 : 42));
+            }
+            close_pair(ctx, c);
+        }
+    }
+}
+
 static void compact(Word ctx) {
+    crossing_bounds(ctx);
     Channel narrow = hirsel_core_conn_new(ctx, 1, 15, seq, 24, 0);
     Channel fit = hirsel_core_conn_new(ctx, 1, 16, seq, 24, 0);
     Word original = allocate(ctx, N, N), buf[] = {original, 9, N};
