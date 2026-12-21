@@ -104,9 +104,6 @@ fn checked_double(inst: ir.Inst, s: Sel) -> Option[(u64, u64)] {
 // WordAddress folds into the memory instruction without changing T1.
 // Reuse that register only for the same SSA base within a block.
 fn repeated_base(ops: List[Op], j: u64, mut base: Option[u64]) -> bool {
-    if far_page(ops[j]) != None {
-        return false
-    }
     match ops[j] {
         WordAddress(..) => return false,
         Do(aarch64.Scaled(access: kind, size: size, rt: rt, rn: rn, ..)) => {
@@ -126,7 +123,12 @@ fn repeated_base(ops: List[Op], j: u64, mut base: Option[u64]) -> bool {
                 }
             }
         }
-        _ => {}
+        _ => {
+            let (_, writes) = word_effects(ops[j])
+            if writes & reg_bit(T1) == 0 {
+                return false
+            }
+        }
     }
     base = None
     false
@@ -592,20 +594,65 @@ fn writes_far(op: Op) -> bool {
     }
 }
 
-fn overwrites(op: Op, r: u8) -> bool {
+fn reg_bit(r: u8) -> u64 {
+    1u64 << int.widen(r)
+}
+
+// Integer inputs and outputs. Unmodelled operations end both kinds of reuse.
+fn word_effects(op: Op) -> (u64, u64) {
     match op {
-        Pool(rd: d, ..) => d == r,
-        Do(aarch64.MoveWide(op: kind, rd: d, ..)) => d == r && kind != aarch64.Movk,
-        Do(aarch64.Scaled(access: kind, rt: d, rn: base, ..)) => {
-            d == r && kind != aarch64.Store && base != r
+        Pool(rd: d, ..) => (0, reg_bit(d)),
+        Do(aarch64.MoveWide(op: aarch64.Movk, rd: d, ..)) => (reg_bit(d), reg_bit(d)),
+        Do(aarch64.MoveWide(rd: d, ..)) => (0, reg_bit(d)),
+        Do(aarch64.Scaled(access: aarch64.Store, rt: r, rn: b, ..)) => {
+            (reg_bit(b) | reg_bit(r), 0)
         }
-        Do(aarch64.ArithImm(rd: d, rn: src, ..)) | Do(aarch64.LogicImm(rd: d, rn: src, ..)) => {
-            d == r && src != r
-        }
+        Do(aarch64.Scaled(rt: d, rn: b, ..)) => (reg_bit(b), reg_bit(d)),
+        Do(aarch64.ArithImm(rd: d, rn: a, ..))
+            | Do(aarch64.LogicImm(rd: d, rn: a, ..))
+            | Do(aarch64.Bitfield(rd: d, rn: a, op: aarch64.Sbfm, ..))
+            | Do(aarch64.Bitfield(rd: d, rn: a, op: aarch64.Ubfm, ..))
+            | Do(aarch64.RotateRight(rd: d, rn: a, ..)) => (reg_bit(a), reg_bit(d)),
         Do(aarch64.LogicReg(rd: d, rn: a, rm: b, ..))
-            | Do(aarch64.ArithReg(rd: d, rn: a, rm: b, ..)) => d == r && a != r && b != r,
-        _ => false,
+            | Do(aarch64.ArithReg(rd: d, rn: a, rm: b, ..))
+            | Do(aarch64.Select(rd: d, rn: a, rm: b, ..))
+            | Do(aarch64.ShiftReg(rd: d, rn: a, rm: b, ..))
+            | Do(aarch64.MulHigh(rd: d, rn: a, rm: b, ..))
+            | Do(aarch64.Divide(rd: d, rn: a, rm: b, ..)) => {
+            (reg_bit(a) | reg_bit(b), reg_bit(d))
+        }
+        Do(aarch64.MulAdd(rd: d, rn: a, rm: b, ra: c, ..)) => {
+            (reg_bit(a) | reg_bit(b) | reg_bit(c), reg_bit(d))
+        }
+        _ => (~0u64, ~0u64),
     }
+}
+
+// After address folding, compact backwards so a discarded load does not
+// keep its base alive. The forward pass consumes the surviving suffix.
+fn drop_loads(mut ops: List[Op]) -> u64 {
+    let mut at = list.len(ops)
+    let mut j = at
+    let mut dead = 0u64
+    while j > 0 {
+        j -= 1
+        let op = ops[j]
+        if let Do(
+            aarch64.Scaled(access: aarch64.Load, size: aarch64.Double, rt: r, rn: b, ..),
+        ) = op && r != aarch64.ZR && dead & reg_bit(r) != 0 {
+            if b == aarch64.FAR && j > 0 && far_page(ops[j - 1]) != None {
+                j -= 1
+            }
+            continue
+        }
+        let (reads, writes) = word_effects(op)
+        dead = (dead | writes) & ~reads
+        at -= 1
+        if at != j {
+            ops[at] = op
+        }
+    }
+    at
 }
 
 // The call clobbers the allocated home. Produce its last use in the argument register.
@@ -648,7 +695,7 @@ fn call_argument(ops: List[Op], j: u64) -> Option[Op] {
 
 fn simplify_loads(mut ops: List[Op]) {
     let mut at = 0u64
-    let mut j = 0u64
+    let mut j = drop_loads(mut ops)
     let mut stored: Option[(u64, u8)] = None
     while j < list.len(ops) {
         let prev = stored
@@ -667,10 +714,6 @@ fn simplify_loads(mut ops: List[Op]) {
         }
         if let Some((side, r, load, end)) = memory_word(ops, j) {
             if load {
-                if end < list.len(ops) && overwrites(ops[end], r) {
-                    j = end
-                    continue
-                }
                 if let Some((slot, src)) = prev && side.base == aarch64.SP && side.off == slot {
                     if r != src {
                         ops[at] = Do(aarch64.mov(r, src))

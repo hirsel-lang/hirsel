@@ -1570,3 +1570,151 @@ fn direct_aarch64_shared_task_site_separates_causes_at_one_cleanup() {
     assert(arm_pair(l, [MAX / 2, MAX]) == (0u64, tag | OVER))
     assert(arm_pair(l, [2, 3]) == (5u64, 0u64))
 }
+
+@test
+fn direct_aarch64_dead_loads_cross_independent_moves_but_keep_store_inputs() {
+    for slot in [800u64, 40960] {
+        for keep in [false, true] {
+            let mut ops: List[direct_aarch64.Op] = []
+            frame_access(mut ops, true, 20, slot)
+            for i in 0u64 .. 20 {
+                frame_access(mut ops, true, 21, 64 + i * 8)
+                frame_access(mut ops, false, 21, 8000 + i * 8)
+            }
+            if keep {
+                frame_access(mut ops, false, 20, 6000)
+            }
+            list.push(mut ops, direct_aarch64.Do(aarch64.mov(20, 19)))
+            compare_frame_moves(ops, true)
+            direct_aarch64.pair_moves(mut ops)
+            let mut found = false
+            for op in ops {
+                if let direct_aarch64.Do(aarch64.Scaled(access: aarch64.Load, rt: 20, ..)) = op {
+                    found = true
+                }
+            }
+            assert(found == keep)
+        }
+    }
+}
+
+fn arm_field_read(mut ops: List[direct_aarch64.Op], dst: u8, off: u64) {
+    list.push(mut ops, direct_aarch64.Expect(loc: machine.Reg(10), name: 7))
+    list.push(mut ops, direct_aarch64.WordAddress(base: 10, offset: off))
+    list.push(mut ops, direct_aarch64.Define(loc: machine.Reg(10), name: 8))
+    list.push(mut ops, direct_aarch64.Origin(inst: 4))
+    list.push(mut ops, direct_aarch64.Expect(loc: machine.Reg(10), name: 8))
+    list.push(
+        mut ops,
+        direct_aarch64
+            .Do(aarch64.Scaled(
+            access: aarch64.Load,
+            size: aarch64.Double,
+            rt: dst,
+            rn: 10,
+            offset: 0,
+        )),
+    )
+}
+
+@test
+fn direct_aarch64_dead_field_keeps_a_held_base_until_it_changes() {
+    for slot in [800u64, 40960] {
+        for clobber in [false, true] {
+            let mut ops: List[direct_aarch64.Op] = []
+            frame_access(mut ops, false, 19, slot)
+            frame_access(mut ops, true, 10, slot)
+            arm_field_read(mut ops, 20, 0)
+            frame_access(mut ops, true, 21, 56)
+            frame_access(mut ops, false, 21, 904)
+            list.push(mut ops, direct_aarch64.Do(aarch64.mov(20, 21)))
+            if clobber {
+                list.push(mut ops, direct_aarch64.Do(aarch64.mov(10, 21)))
+            }
+            frame_access(mut ops, true, 10, slot)
+            arm_field_read(mut ops, 22, 16)
+            direct_aarch64.pair_moves(mut ops)
+            let mut reloads = 0u64
+            for op in ops {
+                if let direct_aarch64.Do(
+                    aarch64.Scaled(access: aarch64.Load, rn: base, rt: r, ..),
+                ) = op {
+                    assert(r != 20)
+                    if r == 10 {
+                        reloads += 1
+                    }
+                }
+            }
+            assert(
+                reloads
+                    == if clobber {
+                        1u64
+                    } else {
+                        0u64
+                    },
+            )
+            let got = frame_exec(ops)
+            assert(got.x[20] == 130 && got.x[22] == 141)
+            assert(got.mem[113] == 130)
+        }
+    }
+}
+
+@test
+fn direct_aarch64_dead_load_scan_stops_at_calls_guards_and_partial_writes() {
+    for barrier in [
+        direct_aarch64.Call(member.Function(2)),
+        direct_aarch64.Goto(toward: aarch64.IfCond(aarch64.Eq), to: 1),
+        direct_aarch64
+            .Do(aarch64.MoveWide(op: aarch64.Movk, width: aarch64.X64, rd: 20, imm: 23, shift: 16)),
+        direct_aarch64
+            .Do(aarch64.Scaled(
+            access: aarch64.Load,
+            size: aarch64.Double,
+            rt: 21,
+            rn: 20,
+            offset: 8,
+        )),
+    ] {
+        let mut ops: List[direct_aarch64.Op] = []
+        frame_access(mut ops, true, 20, 160)
+        list.push(mut ops, barrier)
+        list.push(mut ops, direct_aarch64.Do(aarch64.mov(20, 19)))
+        direct_aarch64.pair_moves(mut ops)
+        assert(list.len(ops) == 3)
+    }
+}
+
+@test
+fn direct_aarch64_unsited_calls_branch_straight_to_the_status_return() {
+    let b = rv_finish(load(
+        #|graph v1
+        #|values 3
+        #|b0(v0):
+        #|  v1 = call f1 (v0)
+        #|  v2 = call f1 (v1)
+        #|  return v2
+        #|
+        ,
+    ))
+    let m = result.unwrap(native.compile_target(b, 0, member.Aarch64Linux))
+    assert(list.len(m.exec.fails) == 2)
+    let mut target = 0u64
+    for i in 0u64 .. 2 {
+        let site = m.exec.fails[i]
+        assert(site.site == i)
+        let w = word_at(m.bytes, site.insn / 4)
+        assert(w & 0xff00001f == 0xb5000001)
+        let dest = site.insn + 4 * field(w, 5, 19)
+        assert(word_at(m.bytes, dest / 4) == 0xaa1f03e0)
+        if i == 0 {
+            target = dest
+        } else {
+            assert(target == dest)
+        }
+    }
+    let l = clean([take m, arm_member(callee(), 1)])
+    assert(arm_pair(l, [7]) == (28u64, 0u64))
+    assert(arm_pair(l, [MAX]) == (0u64, OVER))
+    assert(arm_pair(l, [MAX / 2]) == (0u64, OVER))
+}
