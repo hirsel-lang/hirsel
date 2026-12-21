@@ -22,6 +22,17 @@ The p5303 adaptation isolates pack index enumeration. Save the first 1,000 first
 
 For the libgit2 size comparison, run the fixture executable with `1024`, `102400` or `10485760` to prepare a file filled with lowercase x. Run `hash-object --stdin` from each object format with that file as stdin. Compare the full ID including LF with the pinned reference.
 
+## Loose ref updates
+
+The p1400 adaptation uses one fresh bare SHA-1 repository on tmpfs with Git 2.53.0, the files backend, no reflogs and no hooks. Both clients use the same directory. This measures ref processing and system calls without storage latency. Hirsel syncs the lock before rename and the directory after publication. Git uses its default sync policy.
+
+Create a root commit adding `PRE.t` containing `PRE` and LF, then a child adding `POST.t` containing `POST` and LF. Use the same names without the suffix for the messages and lightweight tags. Point `main` and HEAD at the second commit. Verify that `POST^` resolves to `PRE` and run `fsck --full --no-dangling`. Leave the objects and refs loose.
+
+* For `update-ref`, time one shell loop of 1,000 repetitions. Each runs three separate processes in order with arguments `update-ref refs/heads/branch PRE`, `update-ref refs/heads/branch POST PRE` and `update-ref -d refs/heads/branch`. Stop on any nonzero exit. Expect empty output. Before timing, check the branch file against each tag after its write and check that deletion removes it.
+* For `update-ref-stdin`, save the fixture program's `transactions` output before timing. For each number from 1 through 5,000 the ref is `refs/heads/NUMBER`. Create it at PRE, update it to POST expecting PRE and delete it expecting POST. Each edit has its own `start` and `commit`. Time one `update-ref --stdin` process through exit, capturing all replies. Expect exactly 15,000 pairs of `start: ok` and `commit: ok`, each line ending in LF.
+
+After each window compare stdout, HEAD and the complete refs directory to the expected bytes and check for leftover locks. Run `fsck` again after the last window. Profile the three individual edits and the full stdin stream separately.
+
 ## Ref reachability
 
 The p1500 adaptation uses a deterministic SHA-1 history. The fixture program's `graph` operation emits a fast-import stream. In a fresh bare repository with initial branch `main`, feed it to isolated Git 2.53.0 with `fast-import --quiet --done`, then run `pack-refs --all`, `commit-graph write --reachable` and `fsck --full --no-dangling`. Leave the commit graph available to both clients. Run `commit-graph verify` in each client before measuring.
