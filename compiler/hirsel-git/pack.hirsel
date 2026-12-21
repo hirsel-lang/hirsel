@@ -323,3 +323,116 @@ fn unpack(
         )
     Ok(Object(kind: clone(source.kind), body: take body))
 }
+
+fn append_packed(mut raw: Bytes, obj: Object) {
+    let code: u8 = match obj.kind {
+        Commit => 1,
+        Tree => 2,
+        Blob => 3,
+        Tag => 4,
+    }
+    let mut size = list.len(obj.body)
+    let mut byte = (code << 4) | int.narrow::[u64, u8](size & 15)
+    size = size >> 4
+    while size > 0 {
+        list.push(mut raw, byte | 128)
+        byte = int.narrow::[u64, u8](size & 127)
+        size = size >> 7
+    }
+    list.push(mut raw, byte)
+    std.flate.encode(mut raw, Zlib, obj.body, option.unwrap(std.flate.checked_level(6)))
+}
+
+type PackRequest {
+    id: object.Id,
+    expected: Option[object.Kind],
+}
+
+fn pack_links(
+    format: object.Format,
+    obj: Object,
+    mut pending: List[PackRequest],
+) -> Result[(), String] {
+    match obj.kind {
+        Blob => (),
+        Tree => {
+            let entries = tree.decode(format, obj.body) ?=> |_| "invalid Git tree"
+            for entry in entries {
+                if entry.mode != Submodule {
+                    list.push(
+                        mut pending,
+                        PackRequest(id: clone(entry.id), expected: Some(tree.kind(entry.mode))),
+                    )
+                }
+            }
+        },
+        Tag => {
+            let Some(take id) = object.parse(format, field(obj.body, "object ", 1)?) else {
+                return Error("invalid Git tag target")
+            }
+            let Require(take kind) = peel_target(field(obj.body, "type ", 1)?)? else {
+                return Error("invalid Git tag type")
+            }
+            list.push(mut pending, PackRequest(id: take id, expected: Some(take kind)))
+        },
+        Commit => {
+            let Some(take id) = object.parse(format, field(obj.body, "tree ", 1)?) else {
+                return Error("invalid Git commit tree")
+            }
+            list.push(mut pending, PackRequest(id: take id, expected: Some(Tree)))
+            let mut at = 0u64
+            while let Some(value) = next_header(obj.body, "parent ", mut at)? {
+                let Some(take parent) = object.parse(format, value) else {
+                    return Error("invalid Git parent")
+                }
+                list.push(mut pending, PackRequest(id: take parent, expected: Some(Commit)))
+            }
+        },
+    }
+    Ok(())
+}
+
+pub fn pack_objects(
+    mut repo: Repository,
+    tips: List[object.Id],
+    reachable: bool,
+) -> Result[Bytes, String] waits {
+    if reachable && map.len(shallow_roots(repo)?) > 0 {
+        return Error("cannot pack shallow Git history")
+    }
+    let mut pending: List[PackRequest] = []
+    for id in tips {
+        list.push(mut pending, PackRequest(id: clone(id), expected: None))
+    }
+    let mut seen: Map[object.Id, object.Kind] = map.new()
+    let mut raw: Bytes = b"PACK\0\0\0\x02\0\0\0\0"
+    let mut remaining = OBJECT_LIMIT
+    while let Some(request) = list.pop(mut pending) {
+        if let Some(kind) = map.get(seen, request.id) {
+            if let Some(expected) = request.expected && kind != expected {
+                return Error("wrong Git object type")
+            }
+            continue
+        }
+        let obj = read(mut repo, request.id)?
+        if let Some(expected) = request.expected && obj.kind != expected {
+            return Error("wrong Git object type")
+        }
+        if list.len(obj.body) > remaining {
+            return Error("Git pack input too large")
+        }
+        remaining -= list.len(obj.body)
+        map.insert(mut seen, clone(request.id), clone(obj.kind))
+        if reachable {
+            pack_links(repo.format, obj, mut pending)?
+        }
+        append_packed(mut raw, obj)
+        if list.len(raw) + object.width(repo.format) > OBJECT_LIMIT {
+            return Error("Git pack too large")
+        }
+    }
+    list.set_word_be(mut raw, 8, int.narrow::[u64, u32](map.len(seen)))
+    let sum = object.checksum(repo.format, raw)
+    list.append(mut raw, result.unwrap(std.hex.decode_string(sum)))
+    Ok(take raw)
+}
