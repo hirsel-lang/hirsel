@@ -4,14 +4,9 @@ pub type ExitState[T] = Returned(T) | Failed(failures.Chain) | CancelledTask
 
 pub type Join[T] = Running | Parked | Interrupted | Joined(ExitState[T])
 
-type Phase: plain + key =
-    Ready
-    | Executing
-    | Sleeping
-    | Waiting(u64)
-    | Joining(u64)
-    | Ended
-    | Retired
+type Phase[
+    T,
+] = Ready | Executing | Sleeping | Waiting(u64) | Joining(u64) | Ended(ExitState[T]) | Retired
 
 pub opaque type Wait: plain {
     domain: funding.Payer,
@@ -29,10 +24,9 @@ type Bound: plain {
 type Node[T] {
     parent: u64,
     payer: funding.Payer,
-    phase: Phase,
+    phase: Phase[T],
     cancelled: bool,
     children: u64,
-    outcome: Option[ExitState[T]],
     tail: u64,
     paid: u64,
     base: u64,
@@ -56,7 +50,6 @@ fn node[T](parent: u64, p: funding.Payer, bound: u64) -> Node[T] {
         phase: Ready,
         cancelled: false,
         children: 0,
-        outcome: None,
         tail: SLICE,
         paid: 0,
         base: bound,
@@ -105,13 +98,16 @@ pub fn spawn[T](mut r: Run[T], n: u64) -> Result[u64, Capacity] {
 
 fn child_of[T](r: Run[T], child: u64) -> u64 {
     let id = current(r)
-    assert(child != 0 && r.nodes[child].parent == id && r.nodes[child].phase != Retired)
+    assert(child != 0 && r.nodes[child].parent == id)
+    if let Retired = view r.nodes[child].phase {
+        fail("child already joined")
+    }
     id
 }
 
 pub fn widen[T](mut r: Run[T], child: u64, n: u64) -> Result[(), Capacity] {
     let id = child_of(r, child)
-    if r.nodes[child].phase == Ended {
+    if let Ended(_) = view r.nodes[child].phase {
         return Ok(())
     }
     funding.widen(mut r.ledger, r.nodes[id].payer, r.nodes[child].payer, n)
@@ -180,7 +176,13 @@ pub fn wait_until[T](mut r: Run[T], deadline: Option[u64]) -> Option[Wait] {
 }
 
 pub fn wake[T](mut r: Run[T], w: Wait) -> bool {
-    if w.domain != funding.root(r.ledger) || r.nodes[w.task].phase != Waiting(w.ticket) {
+    if w.domain != funding.root(r.ledger) {
+        return false
+    }
+    let Waiting(ticket) = view r.nodes[w.task].phase else {
+        return false
+    }
+    if ticket != w.ticket {
         return false
     }
     let _ = timers.disarm(mut r.clock, w.task)
@@ -190,11 +192,11 @@ pub fn wake[T](mut r: Run[T], w: Wait) -> bool {
 
 pub fn cancel[T](mut r: Run[T], child: u64) {
     let _ = child_of(r, child)
-    if r.nodes[child].phase == Ended {
+    if let Ended(_) = view r.nodes[child].phase {
         return
     }
     r.nodes[child].cancelled = true
-    match r.nodes[child].phase {
+    match view r.nodes[child].phase {
         Sleeping | Waiting(_) => {
             let _ = timers.disarm(mut r.clock, child)
             enqueue(mut r, child)
@@ -209,31 +211,37 @@ pub fn finish[T](mut r: Run[T], take outcome: ExitState[T]) {
     assert(r.nodes[id].children == 0 && r.nodes[id].bound == r.nodes[id].base)
     release_bound(mut r.bounds, r.nodes[id].bound)
     r.active = None
-    r.nodes[id].phase = Ended
-    r.nodes[id].outcome = Some(take outcome)
+    r.nodes[id].phase = Ended(take outcome)
     if id != 0 {
         let parent = r.nodes[id].parent
         let _ = funding.leave(mut r.ledger, r.nodes[id].payer, id)
-        if r.nodes[parent].phase == Joining(id) {
-            enqueue(mut r, parent)
+        if let Joining(child) = view r.nodes[parent].phase {
+            if child == id {
+                enqueue(mut r, parent)
+            }
         }
     }
 }
 
+fn retire[T](mut node: Node[T]) -> ExitState[T] {
+    let Ended(take result) = replace(mut node.phase, Retired) else {
+        fail("task has not ended")
+    }
+    take result
+}
+
 pub fn outcome[T](take r: Run[T]) -> ExitState[T] {
-    assert(r.nodes[0].phase == Ended)
     let mut run = take r
-    option.unwrap(replace(mut run.nodes[0].outcome, None))
+    retire(mut run.nodes[0])
 }
 
 pub fn try_join[T](mut r: Run[T], child: u64) -> Join[T] {
     let parent = child_of(r, child)
-    if r.nodes[child].phase != Ended {
+    let Ended(_) = view r.nodes[child].phase else {
         return Running
     }
-    r.nodes[child].phase = Retired
     r.nodes[parent].children -= 1
-    Joined(option.unwrap(replace(mut r.nodes[child].outcome, None)))
+    Joined(retire(mut r.nodes[child]))
 }
 
 pub fn join[T](mut r: Run[T], child: u64) -> Join[T] {
@@ -241,7 +249,7 @@ pub fn join[T](mut r: Run[T], child: u64) -> Join[T] {
     if check_cancel(r) {
         return Interrupted
     }
-    if r.nodes[child].phase == Ended {
+    if let Ended(_) = view r.nodes[child].phase {
         return try_join(mut r, child)
     }
     r.nodes[parent].phase = Joining(child)
