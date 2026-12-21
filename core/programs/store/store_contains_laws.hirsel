@@ -1,0 +1,437 @@
+// `contains` answers from key evidence: a staged put or delete, else the committed row's leaf.
+
+fn kc_inline(key: u64) -> Bytes {
+    let mut out: Bytes = list.with_capacity(384)
+    list.fill(mut out, 384, int.truncate(key % 251))
+    take out
+}
+
+// Past the inline value limit, so the row's body is an external BLOB.
+fn kc_body(key: u64) -> Bytes {
+    let mut out: Bytes = list.with_capacity(1600)
+    list.fill(mut out, 1600, int.truncate(key % 241 + 1))
+    take out
+}
+
+// Committed: rows 0..8 in each table. Staged in the probing transaction: a put of 20 and a
+// delete of 3, so the expected answers are hand-derived from those two edits.
+fn kc_expected(key: u64) -> bool {
+    key == 20 || (key < 8 && key != 3)
+}
+
+fn kc_seed(
+    mut db: Db,
+    rows: Table[u64, Bytes],
+    bodies: Table[u64, Bytes],
+) -> Result[(), Error] waits {
+    let Committed(
+        _,
+    ) = run(
+        mut db,
+        None,
+        (copy_env(rows), copy_env(bodies)),
+        fn(mut tx, env) -> Result[(), Error] {
+            for key in 0u64 .. 8 {
+                put(mut tx, env.0, key, kc_inline(key))?
+                put(mut tx, env.1, key, kc_body(key))?
+            }
+            Ok(())
+        },
+    )? else {
+        fail("contains seed refused")
+    }
+    Ok(())
+}
+
+fn kc_staged_agrees(tx: Tx, t: Table[u64, Bytes]) -> Result[bool, Error] {
+    for key in 0u64 .. 24 {
+        let found = contains(tx, t, key)?
+        if found != kc_expected(key) || found != option.is_some(fetch(tx, t, key)?) {
+            return Ok(false)
+        }
+    }
+    Ok(true)
+}
+
+@test
+fn contains_follows_stage_reads_and_handle_checks(c: Clock) -> Result[(), String] waits {
+    let mut db = test_db(c, 16777216)
+    let (
+        rows,
+        bodies,
+    ) = result
+        .unwrap(law_pair(
+        mut db,
+        "rows",
+        std.codec.key_u64(),
+        std.codec.of_bytes(),
+        "bodies",
+        std.codec.key_u64(),
+        std.codec.of_bytes(),
+    ))
+    result.unwrap(kc_seed(mut db, rows, bodies))
+    let mut sys_plan = schema_plan(db)
+    result
+        .unwrap(stage_create_named(
+        mut sys_plan,
+        "hirsel.meta",
+        std.codec.key_u64(),
+        std.codec.of_bytes(),
+        NamedPrefix,
+    ))
+    let _ = result.unwrap(publish_schema_plan(mut db, take sys_plan))
+    let reserved = result
+        .unwrap(system_table(db, "hirsel.meta", std.codec.key_u64(), std.codec.of_bytes()))
+    let Committed(
+        _,
+    ) = result.unwrap(run(
+        mut db,
+        None,
+        copy_env(reserved),
+        fn(mut tx, t) -> Result[(), Error] {
+            put(mut tx, t, 7u64, kc_inline(7))
+        },
+    )) else {
+        fail("contains reserved seed refused")
+    }
+
+    // A staged put or delete decides before the committed row, inline or external.
+    let Committed(
+        staged,
+    ) = result
+        .unwrap(run(
+        mut db,
+        None,
+        (copy_env(rows), copy_env(bodies)),
+        fn(mut tx, env) -> Result[bool, Error] {
+            put(mut tx, env.0, 20u64, kc_inline(20))?
+            put(mut tx, env.1, 20u64, kc_body(20))?
+            let _ = delete(mut tx, env.0, 3u64)?
+            let _ = delete(mut tx, env.1, 3u64)?
+            Ok(kc_staged_agrees(tx, env.0)? && kc_staged_agrees(tx, env.1)?)
+        },
+    )) else {
+        fail("contains staged probe refused")
+    }
+    if !staged.value {
+        fail("contains disagreed with the staged and committed rows")
+    }
+
+    // A hit and a miss each log the Point a fetch of the same key logs.
+    let before = snapshot(db)
+    let Committed(
+        probed,
+    ) = result
+        .unwrap(run(
+        mut db,
+        None,
+        copy_env(rows),
+        fn(mut tx, t) -> Result[(bool, bool), Error] {
+            Ok((contains(tx, t, 1u64)?, contains(tx, t, 30u64)?))
+        },
+    )) else {
+        fail("contains read-set probe refused")
+    }
+    let Committed(
+        fetched,
+    ) = result
+        .unwrap(run(
+        mut db,
+        None,
+        copy_env(rows),
+        fn(mut tx, t) -> Result[(bool, bool), Error] {
+            Ok((option.is_some(fetch(tx, t, 1u64)?), option.is_some(fetch(tx, t, 30u64)?)))
+        },
+    )) else {
+        fail("fetch read-set probe refused")
+    }
+    let mut expected: List[Read] = list.new()
+    list.push(mut expected, Point(law_read_key(rows.id, 1, None)))
+    list.push(mut expected, Point(law_read_key(rows.id, 30, None)))
+    if probed.value != (true, false)
+        || !equal_reads(probed.reads, expected)
+        || !equal_reads(fetched.reads, expected) {
+        fail("contains did not log the Point of its hit and its miss")
+    }
+    // A later write to the missed key conflicts with that read; a write to another key does not.
+    let Committed(
+        _,
+    ) = result.unwrap(run(
+        mut db,
+        None,
+        copy_env(rows),
+        fn(mut tx, t) -> Result[(), Error] {
+            put(mut tx, t, 30u64, kc_inline(30))?
+            put(mut tx, t, 31u64, kc_inline(31))
+        },
+    )) else {
+        fail("contains conflicting write refused")
+    }
+    let after = snapshot(db)
+    let read_handle = result.unwrap(reader(db))
+    let mut conflicts = 0u64
+    for changed in result.unwrap(changes(read_handle, before, after)).rows {
+        for dependency in probed.reads {
+            if reads_key(dependency, changed.tree_key) {
+                conflicts += 1
+            }
+        }
+    }
+    if conflicts != 1 {
+        fail("contains read set conflicted with \(conflicts) of the two later writes")
+    }
+
+    // A handle from another Store is Foreign; a reserved table is Undeclared to an application.
+    let mut other = memory_at(
+        c,
+        StoreId(hi: 1, lo: 3),
+        result.unwrap(bind_settings(Memory, 1074790400u64, default_settings())),
+    )
+    let (
+        foreign,
+        _,
+    ) = result
+        .unwrap(law_pair(
+        mut other,
+        "rows",
+        std.codec.key_u64(),
+        std.codec.of_bytes(),
+        "bodies",
+        std.codec.key_u64(),
+        std.codec.of_bytes(),
+    ))
+    let Committed(
+        refused,
+    ) = result
+        .unwrap(run(
+        mut db,
+        None,
+        (copy_env(foreign), copy_env(reserved)),
+        fn(mut tx, env) -> Result[bool, Error] {
+            let foreign_refused = match (contains(tx, env.0, 1u64), fetch(tx, env.0, 1u64)) {
+                (Error(Foreign), Error(Foreign)) => true,
+                _ => false,
+            }
+            let own_reads = contains(tx, env.1, 7u64)? && !contains(tx, env.1, 8u64)?
+            let app_refused = app_tx(
+                mut tx,
+                copy_env(env.1),
+                fn(mut tx, take t) -> bool {
+                    match (contains(tx, t, 7u64), fetch(tx, t, 7u64)) {
+                        (Error(Undeclared(_)), Error(Undeclared(_))) => true,
+                        _ => false,
+                    }
+                },
+            )
+            Ok(foreign_refused && own_reads && app_refused)
+        },
+    )) else {
+        fail("contains handle probe refused")
+    }
+    if !refused.value {
+        fail("contains did not keep fetch's Foreign and Undeclared refusals")
+    }
+    Ok(())
+}
+
+fn kc_options() -> OpenPlan {
+    let mut options = csim_publication_options()
+    options.pack_bytes = 65536
+    options.checkpoint_bytes = 8388608
+    options.resident_limit = 16777216
+    options
+}
+
+// Every byte of every pack inverted, through a separate handle while the Store is open.
+fn kc_invert_packs(dir: Dir) -> Result[(), Error] waits {
+    let (_, record) = read_page_manifest_file(dir)?
+    for seq in 0u64 .. record.next_pack {
+        let path = failure_result_from_rep(manifest.paged_pack_path(seq))?
+        let Ok(mut file) = host.open(dir, path, ReadWrite) else {
+            continue
+        }
+        let mut at = 0u64
+        loop forever {
+            let mut chunk: Bytes = list.with_capacity(65536)
+            let n = failure_result_from_rep(manifest
+                .disk_io(host.read_at(mut file, at, mut chunk)))?
+            if n == 0 {
+                break
+            }
+            let mut flipped: Bytes = list.with_capacity(n)
+            for i in 0u64 .. n {
+                list.push(mut flipped, chunk[i] ^ 0xFF)
+            }
+            host.write_at(mut file, at, flipped) ?=> |problem| Io(problem.error)
+            at += n
+        }
+        failure_result_from_rep(manifest.disk_io(host.sync(mut file)))?
+        failure_result_from_rep(manifest.disk_io(host.close(take file)))?
+    }
+    Ok(())
+}
+
+fn kc_hits(mut db: Db, t: Table[u64, Bytes], upto: u64) -> Result[u64, Error] waits {
+    let Committed(
+        done,
+    ) = run(
+        mut db,
+        None,
+        (copy_env(t), copy_env(upto)),
+        fn(mut tx, env) -> Result[u64, Error] {
+            let mut hits = 0u64
+            for key in 0u64 .. env.1 {
+                if contains(tx, env.0, key)? {
+                    hits += 1
+                }
+            }
+            Ok(hits)
+        },
+    )? else {
+        fail("contains pass refused")
+    }
+    Ok(done.value)
+}
+
+// Whether `contains` (or else `fetch`) of `key` refuses as Corrupt, from the call itself or
+// from the cold load the attempt driver runs for it.
+fn kc_corrupt(mut db: Db, t: Table[u64, Bytes], key: u64, by_contains: bool) -> bool waits {
+    match run(
+        mut db,
+        None,
+        (copy_env(t), copy_env(key), copy_env(by_contains)),
+        fn(mut tx, env) -> Result[bool, Error] {
+            if env.2 {
+                let _ = contains(tx, env.0, env.1)?
+            } else {
+                let _ = fetch(tx, env.0, env.1)?
+            }
+            Ok(false)
+        },
+    ) {
+        Error(Corrupt(_)) => true,
+        Ok(Aborted(Undone(value: Corrupt(_), ..))) => true,
+        _ => false,
+    }
+}
+
+fn kc_fetch_intact(mut db: Db, t: Table[u64, Bytes], upto: u64) -> Result[bool, Error] waits {
+    let Committed(
+        done,
+    ) = run(
+        mut db,
+        None,
+        (copy_env(t), copy_env(upto)),
+        fn(mut tx, env) -> Result[bool, Error] {
+            for key in 0u64 .. env.1 {
+                if fetch(tx, env.0, key)? != Some(kc_inline(key)) {
+                    return Ok(false)
+                }
+            }
+            Ok(true)
+        },
+    )? else {
+        fail("contains intact probe refused")
+    }
+    Ok(done.value)
+}
+
+// On a lazily reopened checkpoint: a damaged key page fails `contains` and `fetch` alike,
+// never `Ok(false)`. A `contains` pass over every key loads key pages only, so once every
+// pack is inverted, `contains` still answers, inline rows still fetch from those pages,
+// and every external body fetch is Corrupt: `contains` never read or verified a body.
+fn kc_or[T](label: String, take r: Result[T, Error]) -> T {
+    match take r {
+        Ok(v) => take v,
+        Error(e) => fail("contains \(label): \(refusal_text(e))"),
+    }
+}
+
+@test
+fn contains_reads_no_external_body(
+    d: Dir,
+    tasks: Tasks,
+    c: Clock,
+    r: Random,
+) -> Result[(), String] waits {
+    let dir = disk_test_directory(d)
+    let mut options = kc_options()
+    let mut db = kc_or("open", open_funded(tasks, dir, c, r, options))
+    let (
+        rows,
+        bodies,
+    ) = kc_or(
+        "tables",
+        law_pair(
+            mut db,
+            "rows",
+            std.codec.key_u64(),
+            std.codec.of_bytes(),
+            "bodies",
+            std.codec.key_u64(),
+            std.codec.of_bytes(),
+        ),
+    )
+    for batch in 0u64 .. 4 {
+        let Committed(
+            _,
+        ) = kc_or(
+            "fixture",
+            run(
+                mut db,
+                None,
+                (copy_env(rows), copy_env(bodies), copy_env(batch)),
+                fn(mut tx, env) -> Result[(), Error] {
+                    for key in env.2 * 32 .. (env.2 + 1) * 32 {
+                        put(mut tx, env.0, key, kc_inline(key))?
+                    }
+                    for key in env.2 * 8 .. (env.2 + 1) * 8 {
+                        put(mut tx, env.1, key, kc_body(key))?
+                    }
+                    Ok(())
+                },
+            ),
+        ) else {
+            fail("contains fixture refused its rows")
+        }
+    }
+    let _ = kc_or("checkpoint", checkpoint(mut db))
+    let leaf = kc_or("leaf", cold_open_leaf(db, rows, 127))
+    let page = kc_or("page path", failure_result_from_rep(manifest.paged_pack_path(leaf.pack)))
+    kc_or("close", close(take db))
+    options.create = false
+
+    kc_or("flip", l66_flip_byte(dir, page, leaf.offset + 16 + int.widen(leaf.wire) - 1))
+    let mut damaged = kc_or("damaged open", open_funded(tasks, dir, c, r, options))
+    allow_unverified_teardown(mut damaged)
+    if !kc_corrupt(mut damaged, rows, 127, true) || !kc_corrupt(mut damaged, rows, 127, false) {
+        fail("a damaged key page did not fail both contains and fetch")
+    }
+    kc_or("damaged close", close(take damaged))
+    kc_or("restore", l66_flip_byte(dir, page, leaf.offset + 16 + int.widen(leaf.wire) - 1))
+
+    let mut db = kc_or("reopen", open_funded(tasks, dir, c, r, options))
+    if !has_lazy_checkpoint(db) {
+        fail("contains fixture did not reopen lazily")
+    }
+    allow_unverified_teardown(mut db)
+    if kc_or("hits", kc_hits(mut db, rows, 136)) != 128
+        || kc_or("hits", kc_hits(mut db, bodies, 40)) != 32 {
+        fail("contains saw the wrong committed rows")
+    }
+    kc_or("invert", kc_invert_packs(dir))
+    if kc_or("hits after", kc_hits(mut db, rows, 136)) != 128
+        || kc_or("hits after", kc_hits(mut db, bodies, 40)) != 32 {
+        fail("contains read a pack after its key pages were resident")
+    }
+    if !kc_or("intact", kc_fetch_intact(mut db, rows, 128)) {
+        fail("inline rows did not fetch from the resident key pages")
+    }
+    for key in 0u64 .. 32 {
+        if !kc_corrupt(mut db, bodies, key, false) {
+            fail("contains loaded external body \(key) before fetch")
+        }
+    }
+    kc_or("final close", close(take db))
+    Ok(())
+}

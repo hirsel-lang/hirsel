@@ -24,12 +24,43 @@ fn fetch_base[Event: inert + shareable + send](
     tx: TxState[Event],
     key: Bytes,
 ) -> Result[Option[View[Bytes]], types.Failure] in tx {
+    match base_row(tx, key, true)? {
+        Some(Some(value)) => Ok(Some(value)),
+        Some(None) => fail("store: a value read left its body unread"),
+        None => Ok(None),
+    }
+}
+
+// Whether a committed row exists for key, from key evidence alone: the leaf (or replay entry)
+// that holds it. An external body is neither read nor verified; a page that cannot be read
+// still fails.
+pub fn base_present[Event: inert + shareable + send](
+    tx: TxState[Event],
+    key: Bytes,
+) -> Result[bool, types.Failure] {
+    Ok(option.is_some(base_row(tx, key, false)?))
+}
+
+fn found_value(found: Option[View[Bytes]]) -> Option[Option[View[Bytes]]] in found {
+    match found {
+        Some(value) => Some(Some(value)),
+        None => None,
+    }
+}
+
+// The committed row for key: None when absent, else its value, or None in place of the value
+// when `body` is false and the value is an external body left unread.
+fn base_row[Event: inert + shareable + send](
+    tx: TxState[Event],
+    key: Bytes,
+    body: bool,
+) -> Result[Option[Option[View[Bytes]]], types.Failure] in tx {
     if list.len(key) < 4 {
         return Ok(None)
     }
     if let Some(shared) = tx.shared {
         if !capture.shared_collection_is_tiered(shared, list.slice(key, 0, 4)) {
-            return Ok(capture.shared_get_row(shared, key))
+            return Ok(found_value(capture.shared_get_row(shared, key)))
         }
     }
     let tree = tx_collections(tx)
@@ -38,7 +69,24 @@ fn fetch_base[Event: inert + shareable + send](
             return Error(Missed)
         }
         if page_layout.count(page_layout.image_of(tree.root)) == 0 {
-            return pager.checkpoint_pinned_row(attempt, tx.pins, checkpoint, CollectionMap, key)
+            if !body {
+                return Ok(
+                    if pager.checkpoint_pinned_row_present(
+                        attempt,
+                        tx.pins,
+                        checkpoint,
+                        CollectionMap,
+                        key,
+                    )? {
+                        Some(None)
+                    } else {
+                        None
+                    },
+                )
+            }
+            return Ok(found_value(
+                pager.checkpoint_pinned_row(attempt, tx.pins, checkpoint, CollectionMap, key)?,
+            ))
         }
         let Some(
             (edge, descriptor),
@@ -51,7 +99,7 @@ fn fetch_base[Event: inert + shareable + send](
                 return Ok(None)
             }
             if let Some(raw) = pages.inline_cell(descriptor) {
-                return Ok(Some(raw))
+                return Ok(Some(Some(raw)))
             }
         }
         if fields.kind == LogCollection {
@@ -65,39 +113,49 @@ fn fetch_base[Event: inert + shareable + send](
             }
         }
         let inner = list.slice(key, 4, list.len(key))
-        return match edge {
-            ColdPage(
-                child,
-            ) => pager.checkpoint_pinned_collection_child(
-                attempt,
-                tx.pins,
-                checkpoint,
-                child,
-                inner,
-            ),
+        let child = match edge {
+            ColdPage(child) => child,
             HotPage(root) => match walk_mixed_checkpoint_leaf(root, inner) {
-                Ok(None) => Ok(None),
-                Ok(Some((leaf, slot))) => match page_inline.read_row(leaf, slot) {
-                    Some(ResidentValue(data)) => Ok(Some(data)),
-                    Some(ExternalValue(body)) => {
-                        pager.tiered_seek(attempt, SeekCheckpoint(clone(checkpoint), Collection))
-                        let value = pager.tiered_pinned_blob(attempt, tx.pins, body)?
-                        pager.tiered_seek(attempt, SeekOperation)
-                        Ok(Some(view value))
+                Ok(None) => return Ok(None),
+                Ok(Some((leaf, slot))) => return Ok(
+                    match page_inline.read_row(leaf, slot) {
+                        Some(ResidentValue(data)) => Some(Some(data)),
+                        Some(ExternalValue(ptr)) => {
+                            if !body {
+                                return Ok(Some(None))
+                            }
+                            pager.tiered_seek(
+                                attempt,
+                                SeekCheckpoint(clone(checkpoint), Collection),
+                            )
+                            let value = pager.tiered_pinned_blob(attempt, tx.pins, ptr)?
+                            pager.tiered_seek(attempt, SeekOperation)
+                            Some(Some(view value))
+                        },
+                        None => None,
                     },
-                    None => Ok(None),
-                },
-                Error(
-                    ptr,
-                ) => pager.checkpoint_pinned_collection_child(
+                ),
+                Error(ptr) => ptr,
+            },
+        }
+        if !body {
+            return Ok(
+                if pager.checkpoint_pinned_child_present(
                     attempt,
                     tx.pins,
                     checkpoint,
-                    ptr,
+                    child,
                     inner,
-                ),
-            },
+                )? {
+                    Some(None)
+                } else {
+                    None
+                },
+            )
         }
+        return Ok(found_value(
+            pager.checkpoint_pinned_collection_child(attempt, tx.pins, checkpoint, child, inner)?,
+        ))
     }
     let Some(
         (edge, descriptor),
@@ -106,14 +164,14 @@ fn fetch_base[Event: inert + shareable + send](
     }
     let fields = pages.collection_descriptor(descriptor)
     if fields.residency == ResidentTiered {
-        return tx_page_row(tx, key)
+        return tx_page_row(tx, key, body)
     }
     if fields.kind == CellCollection {
         if list.len(key) != 4 {
             return Ok(None)
         }
         if let Some(raw) = pages.inline_cell(descriptor) {
-            return Ok(Some(raw))
+            return Ok(Some(Some(raw)))
         }
     }
     if fields.kind == LogCollection {
@@ -141,7 +199,7 @@ fn fetch_base[Event: inert + shareable + send](
     } else if cache_path {
         head_directory.lookup_tree(root, inner)
     } else {
-        return Ok(page_layout.lookup(root, inner))
+        return Ok(found_value(page_layout.lookup(root, inner)))
     }
     let Some((leaf, slot, location)) = looked else {
         return Ok(None)
@@ -158,9 +216,12 @@ fn fetch_base[Event: inert + shareable + send](
                 )
                 let _ = exchange_row_path(tx, pages.tree_stamp(tree), key, Some(row))
             }
-            Ok(Some(data))
+            Ok(Some(Some(data)))
         },
         Some(ExternalValue(ptr)) => {
+            if !body {
+                return Ok(Some(None))
+            }
             let Some(attempt) = tx.attempt else {
                 return Error(Missed)
             }
@@ -176,7 +237,7 @@ fn fetch_base[Event: inert + shareable + send](
                 )
                 let _ = exchange_row_path(tx, pages.tree_stamp(tree), key, Some(row))
             }
-            Ok(Some(view resident))
+            Ok(Some(Some(view resident)))
         },
     }
 }
@@ -184,7 +245,8 @@ fn fetch_base[Event: inert + shareable + send](
 fn tx_page_row[Event: inert + shareable + send](
     tx: TxState[Event],
     key: Bytes,
-) -> Result[Option[View[Bytes]], types.Failure] in tx {
+    body: bool,
+) -> Result[Option[Option[View[Bytes]]], types.Failure] in tx {
     let held = tx_roots(tx)
     let tree = view held.collections
     if list.len(key) < 4 {
@@ -197,7 +259,7 @@ fn tx_page_row[Event: inert + shareable + send](
     }
     let fields = pages.collection_descriptor(descriptor)
     if fields.residency != ResidentTiered {
-        return Ok(pages.get_page_row(tree, key))
+        return Ok(found_value(pages.get_page_row(tree, key)))
     }
     if fields.kind == LogCollection {
         if list.len(key) != 12 {
@@ -212,6 +274,7 @@ fn tx_page_row[Event: inert + shareable + send](
     if let Some(row) = pager.tiered_replayed_row(tree, key) {
         return Ok(
             match row.now {
+                ReplayDirect(_) if !body => Some(None),
                 ReplayDirect(place) => {
                     let Some(attempt) = tx.attempt else {
                         return Error(Missed)
@@ -226,9 +289,9 @@ fn tx_page_row[Event: inert + shareable + send](
                         format.direct_ref(place),
                     )?
                     pager.tiered_seek(attempt, SeekOperation)
-                    Some(view resident)
+                    Some(Some(view resident))
                 },
-                ReplayPut(value) => Some(view value),
+                ReplayPut(value) => Some(Some(view value)),
                 ReplayAbsent => None,
             },
         )
@@ -239,11 +302,22 @@ fn tx_page_row[Event: inert + shareable + send](
     }
     let inner = list.slice(key, 4, list.len(key))
     pager.tiered_seek(attempt, SeekKey(types.copied(inner)?))
-    pager.tiered_reading(attempt, ValuesAt)
     let backing = pager.TieredBorrowedRoot(edge: edge, pins: tx.pins)
+    if !body {
+        let found = pager.tiered_point_present(attempt, backing, inner)?
+        pager.tiered_seek(attempt, SeekOperation)
+        return Ok(
+            if found {
+                Some(None)
+            } else {
+                None
+            },
+        )
+    }
+    pager.tiered_reading(attempt, ValuesAt)
     let found = pager.tiered_point_bytes(attempt, backing, inner)?
     pager.tiered_seek(attempt, SeekOperation)
-    Ok(found)
+    Ok(found_value(found))
 }
 
 // Tx reads of Tiered collections (§13.3; v2.59 #13: Tx cursors step through
