@@ -1,0 +1,298 @@
+// Runner side of the `hirsel test` child controls in
+// runtime/hirsel-rt-kernel/bare/test_hooks.hirsel. Each control is one
+// NAME=VALUE word for the test child's process environment, never for the
+// guest Env snapshot.
+
+pub type Sweep = Admission | Io
+
+pub fn sweep_kind(value: String) -> Result[Sweep, String] {
+    match value {
+        "admission" => Ok(Admission),
+        "io" => Ok(Io),
+        _ => Error("test: --fail-each expects admission or io"),
+    }
+}
+
+pub fn sweep_name(kind: Sweep) -> String {
+    match kind {
+        Admission => "admission",
+        Io => "io",
+    }
+}
+
+// Ordinal 0 records the baseline; ordinal N > 0 refuses the Nth eligible event.
+// The child publishes the report at `report`, which must not exist yet.
+pub fn sweep_env(kind: Sweep, report: String, ordinal: u64) -> List[String] {
+    let name = match kind {
+        Admission => "ADMISSION",
+        Io => "IO",
+    }
+    ["HIRSEL_TEST_\(name)_REPORT_V1=\(report)", "HIRSEL_TEST_\(name)_ORDINAL_V1=\(ordinal)"]
+}
+
+// IO rows carry [operation, site]. Admission rows carry [kind, site, requested,
+// available] with block=0, frame=1, scope=2, inline=3.
+pub type Event {
+    op: u64,
+    site: u64,
+    requested: u64,
+    available: u64,
+}
+
+pub type Report {
+    funding: u64,
+    handles: u64,
+    escaped: bool,
+    hit: bool,
+    events: List[Event],
+}
+
+fn flag(data: Bytes, at: u64, what: String) -> Result[bool, String] {
+    let n: u64 = list.word_le(data, at)
+    if n > 1 {
+        return Error("malformed sweep report: \(what) is \(n)")
+    }
+    Ok(n == 1)
+}
+
+pub fn decode_report(kind: Sweep, data: Bytes) -> Result[Report, String] {
+    let admission = match kind {
+        Admission => true,
+        Io => false,
+    }
+    let row = if admission {
+        32u64
+    } else {
+        16u64
+    }
+    let n = list.len(data)
+    if n < 32 || (n - 32) % row != 0 {
+        return Error("malformed sweep report: \(n) bytes")
+    }
+    let escaped = flag(data, 16, "the escaped cause")?
+    if escaped && !admission {
+        return Error("malformed sweep report: an IO sweep reported an escaped cause")
+    }
+    let hit = flag(data, 24, "the hit flag")?
+    let mut events: List[Event] = list.with_capacity((n - 32) / row)
+    let mut at = 32u64
+    while at < n {
+        let op: u64 = list.word_le(data, at)
+        let site: u64 = list.word_le(data, at + 8)
+        let (requested, available) = if row == 32 {
+            let r: u64 = list.word_le(data, at + 16)
+            let a: u64 = list.word_le(data, at + 24)
+            (r, a)
+        } else {
+            (0u64, 0u64)
+        }
+        if admission && (op > 3 || (op != 3 && site != 0)) {
+            return Error("malformed sweep report: admission row \((at - 32) / row) has kind \(op)")
+        }
+        list.push(mut events, Event(op: op, site: site, requested: requested, available: available))
+        at += row
+    }
+    Ok(Report(
+        funding: list.word_le(data, 0),
+        handles: list.word_le(data, 8),
+        escaped: escaped,
+        hit: hit,
+        events: take events,
+    ))
+}
+
+// The baseline must not refuse anything; every recorded event is one ordinal.
+pub fn sweep_ordinals(baseline: Report) -> Result[u64, String] {
+    if baseline.hit || baseline.escaped {
+        return Error("the baseline sweep run refused an event")
+    }
+    Ok(list.len(baseline.events))
+}
+
+pub type Step = Handled | Missed | Diverged(u64) | Leaked(u64) | Escaped
+
+fn same(a: Event, b: Event) -> bool {
+    a.op == b.op && a.site == b.site && a.requested == b.requested && a.available == b.available
+}
+
+// Judge the run that refused ordinal N against the baseline. The recorded
+// prefix ends at the refused event, so it must replay the baseline's first N.
+pub fn sweep_step(baseline: Report, ordinal: u64, run: Report) -> Step {
+    let n = list.len(run.events)
+    if !run.hit || n != ordinal || ordinal == 0 || ordinal > list.len(baseline.events) {
+        return Missed
+    }
+    for i in 0u64 .. n {
+        if !same(run.events[i], baseline.events[i]) {
+            return Diverged(i + 1)
+        }
+    }
+    if run.escaped {
+        return Escaped
+    }
+    if run.handles > baseline.handles {
+        return Leaked(run.handles - baseline.handles)
+    }
+    Handled
+}
+
+pub fn step_text(kind: Sweep, ordinal: u64, step: Step) -> Option[String] {
+    let what = "--fail-each \(sweep_name(kind)) #\(ordinal)"
+    match step {
+        Handled => None,
+        Missed => Some(
+            "\(what): the refused event was not reached, so the test is not deterministic",
+        ),
+        Diverged(at) => Some("\(what): event \(at) differs from the baseline run"),
+        Leaked(n) => Some("\(what): \(n) handle(s) left open after the refusal"),
+        Escaped => Some("\(what): the capacity refusal escaped the test as a panic"),
+    }
+}
+
+// Simulation controls. A replay token fixes seed, skew and script; the
+// runtime refuses a strategy or skew beside it.
+pub fn sim_skew(value: String) -> Result[String, String] {
+    if value == "off" || value == "bounded" || value == "adversarial" {
+        return Ok(clone(value))
+    }
+    Error("--sim-skew expects off, bounded, or adversarial (got `\(value)`)")
+}
+
+pub fn sim_strategy(value: String) -> Result[String, String] {
+    if list.contains(["pct", "pct2", "pct3", "pct4", "uniform", "adversarial"], value) {
+        return Ok(clone(value))
+    }
+    Error("--sim-strategy expects pct, pct2, pct3, pct4, uniform, or adversarial (got `\(value)`)")
+}
+
+pub type Replay {
+    token: String,
+    build: u64,
+    seed: u64,
+    mode: String,
+}
+
+fn hex_word(raw: Bytes, from: u64) -> Option[u64] {
+    let mut value = 0u64
+    for i in from .. from + 16 {
+        let c = raw[i]
+        let d = if c >= b'0' && c <= b'9' {
+            c - b'0'
+        } else if c >= b'a' && c <= b'f' {
+            c - b'a' + 10
+        } else {
+            return None
+        }
+        value = (value << 4) | int.widen(d)
+    }
+    Some(value)
+}
+
+// hsim1:<build 16 hex>:<seed 16 hex>:<off|bounded|adversarial>:<base32 payload>.
+// The runtime decodes the payload; the runner checks the header and build.
+pub fn parse_replay(token: String) -> Result[Replay, String] {
+    let bad = "--sim-replay expects an hsim1:BUILD:SEED:SKEW:SCRIPT token"
+    let raw = string.as_bytes(token)
+    let n = list.len(raw)
+    if n < 41 || !string.starts_with(token, "hsim1:") || raw[22] != b':' || raw[39] != b':' {
+        return Error(bad)
+    }
+    let (Some(build), Some(seed)) = (hex_word(raw, 6), hex_word(raw, 23)) else {
+        return Error(bad)
+    }
+    let mut end = 40u64
+    while end < n && raw[end] != b':' {
+        end += 1
+    }
+    if end + 1 >= n {
+        return Error(bad)
+    }
+    let Some(mode) = string.view_utf8(list.slice(raw, 40, end)) else {
+        return Error(bad)
+    }
+    if result.is_err(sim_skew(mode)) {
+        return Error(bad)
+    }
+    for i in end + 1 .. n {
+        let c = raw[i]
+        if !((c >= b'a' && c <= b'z') || (c >= b'2' && c <= b'7')) {
+            return Error(bad)
+        }
+    }
+    Ok(Replay(token: clone(token), build: build, seed: seed, mode: clone(mode)))
+}
+
+// The build identity is the first eight bytes of the test image's SHA-256, big-endian.
+pub fn build_id(digest: Bytes) -> u64 {
+    let mut value = 0u64
+    for i in 0u64 .. 8 {
+        value = (value << 8) | int.widen(digest[i])
+    }
+    value
+}
+
+fn hex16(value: u64) -> String {
+    let digits = "0123456789abcdef"
+    let mut out = string.with_capacity(16)
+    let mut shift = 64u64
+    while shift > 0 {
+        shift -= 4
+        let d = (value >> shift) & 15
+        string.push(mut out, string.slice(digits, d, d + 1))
+    }
+    take out
+}
+
+pub fn check_replay(replay: Replay, digest: Bytes, drift: bool) -> Result[(), String] {
+    let image = build_id(digest)
+    if image != replay.build && !drift {
+        return Error(
+            "--sim-replay token was recorded for build \(hex16(replay.build)), but this test image is build \(hex16(image)); pass --allow-build-drift to replay it anyway",
+        )
+    }
+    Ok(())
+}
+
+pub type Sim {
+    skew: Option[String],
+    strategy: Option[String],
+    replay: Option[Replay],
+    capture: Option[String],
+}
+
+// Child controls for one simulated launch. Only a replay's own seed may run beside it.
+pub fn sim_env(plan: Sim, seed: Option[u64]) -> Result[List[String], String] {
+    let mut words: List[String] = []
+    if let Some(replay) = view plan.replay {
+        if plan.skew != None || plan.strategy != None {
+            return Error(
+                "--sim-replay fixes the skew mode and conflicts with --sim-skew and --sim-strategy",
+            )
+        }
+        if let Some(n) = seed {
+            if n != replay.seed {
+                return Error(
+                    "--sim-replay supplies its own seed and conflicts with --seed, --seeds, and --seed-base",
+                )
+            }
+        }
+        list.push(mut words, "HIRSEL_TEST_SIM_REPLAY=\(replay.token)")
+    } else {
+        if let Some(n) = seed {
+            list.push(mut words, "HIRSEL_TEST_SIM_SEED=\(n)")
+        }
+        if let Some(skew) = view plan.skew {
+            list.push(mut words, "HIRSEL_TEST_SIM_SKEW=\(skew)")
+        }
+        if let Some(strategy) = view plan.strategy {
+            list.push(mut words, "HIRSEL_TEST_SIM_STRATEGY=\(strategy)")
+        }
+    }
+    if let Some(path) = view plan.capture {
+        if string.is_empty(path) {
+            return Error("the simulation capture path is empty")
+        }
+        list.push(mut words, "HIRSEL_TEST_SIM_CAPTURE=\(path)")
+    }
+    Ok(take words)
+}
