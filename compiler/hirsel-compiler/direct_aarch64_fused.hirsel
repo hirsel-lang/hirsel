@@ -104,6 +104,9 @@ fn checked_double(inst: ir.Inst, s: Sel) -> Option[(u64, u64)] {
 // WordAddress folds into the memory instruction without changing T1.
 // Reuse that register only for the same SSA base within a block.
 fn repeated_base(ops: List[Op], j: u64, mut base: Option[u64]) -> bool {
+    if far_page(ops[j]) != None {
+        return false
+    }
     match ops[j] {
         WordAddress(..) => return false,
         Do(aarch64.Scaled(access: kind, size: size, rt: rt, rn: rn, ..)) => {
@@ -112,7 +115,7 @@ fn repeated_base(ops: List[Op], j: u64, mut base: Option[u64]) -> bool {
             }
             if kind == aarch64.Load
                 && size == aarch64.Double
-                && rn == aarch64.SP
+                && (rn == aarch64.SP || rn == aarch64.FAR)
                 && j + 2 < list.len(ops) {
                 if let Expect(loc: machine.Reg(r), name: name) = ops[j + 1] && r == T1 {
                     if let WordAddress(base: addr, ..) = ops[j + 2] && addr == T1 {
@@ -553,6 +556,31 @@ fn fold_word_address(mut ops: List[Op], at: u64, base: u8, off: u64) -> bool {
     if rn != T1 {
         return false
     }
+    if base == aarch64.SP && off >= aarch64.NEAR_LIMIT {
+        // Set x8 after the store operand's own potential far load.
+        for k in at .. j - 1 {
+            ops[k] = ops[k + 1]
+        }
+        ops[
+            j - 1
+        ] = Do(aarch64.ArithImm(
+            op: aarch64.Add,
+            width: aarch64.X64,
+            rd: aarch64.FAR,
+            rn: base,
+            imm: off & ~0xFFFu64,
+        ))
+        ops[
+            j
+        ] = Do(aarch64.Scaled(
+            access: kind,
+            size: aarch64.Double,
+            rt: r,
+            rn: aarch64.FAR,
+            offset: off & 0xFFF,
+        ))
+        return false
+    }
     ops[j] = Do(aarch64.Scaled(access: kind, size: aarch64.Double, rt: r, rn: base, offset: off))
     true
 }
@@ -562,6 +590,114 @@ fn writes_far(op: Op) -> bool {
         Do(aarch64.Scaled(access: kind, rt: r, ..)) => r == aarch64.FAR && kind != aarch64.Store,
         _ => false,
     }
+}
+
+fn overwrites(op: Op, r: u8) -> bool {
+    match op {
+        Pool(rd: d, ..) => d == r,
+        Do(aarch64.MoveWide(op: kind, rd: d, ..)) => d == r && kind != aarch64.Movk,
+        Do(aarch64.Scaled(access: kind, rt: d, rn: base, ..)) => {
+            d == r && kind != aarch64.Store && base != r
+        }
+        Do(aarch64.ArithImm(rd: d, rn: src, ..)) | Do(aarch64.LogicImm(rd: d, rn: src, ..)) => {
+            d == r && src != r
+        }
+        Do(aarch64.LogicReg(rd: d, rn: a, rm: b, ..))
+            | Do(aarch64.ArithReg(rd: d, rn: a, rm: b, ..)) => d == r && a != r && b != r,
+        _ => false,
+    }
+}
+
+// The call clobbers the allocated home. Produce its last use in the argument register.
+fn call_argument(ops: List[Op], j: u64) -> Option[Op] {
+    if j + 2 >= list.len(ops) {
+        return None
+    }
+    let Call(_) = ops[j + 2] else {
+        return None
+    }
+    let Do(aarch64.LogicReg(rd: arg, rm: src, ..)) = ops[j + 1] else {
+        return None
+    }
+    if int.widen::[u8, u64](arg) >= ARGS
+        || src < 12
+        || src > 27
+        || ops[j + 1] != Do(aarch64.mov(arg, src)) {
+        return None
+    }
+    match ops[j] {
+        Do(
+            aarch64.Scaled(access: aarch64.Load, size: size, rt: r, rn: base, offset: off),
+        ) if r == src => {
+            Some(Do(aarch64.Scaled(
+                access: aarch64.Load,
+                size: size,
+                rt: arg,
+                rn: base,
+                offset: off,
+            )))
+        }
+        Do(
+            aarch64.ArithImm(op: aarch64.Add, width: aarch64.X64, rd: d, rn: b, imm: n),
+        ) if d == src => {
+            Some(Do(aarch64.ArithImm(op: aarch64.Add, width: aarch64.X64, rd: arg, rn: b, imm: n)))
+        }
+        _ => None,
+    }
+}
+
+fn simplify_loads(mut ops: List[Op]) {
+    let mut at = 0u64
+    let mut j = 0u64
+    let mut stored: Option[(u64, u8)] = None
+    while j < list.len(ops) {
+        let prev = stored
+        stored = None
+        if let Do(
+            aarch64.ArithImm(op: aarch64.Add, width: aarch64.X64, rd: d, rn: src, imm: 0),
+        ) = ops[j] && d == src {
+            j += 1
+            continue
+        }
+        if let Some(arg) = call_argument(ops, j) {
+            ops[at] = arg
+            at += 1
+            j += 2
+            continue
+        }
+        if let Some((side, r, load, end)) = memory_word(ops, j) {
+            if load {
+                if end < list.len(ops) && overwrites(ops[end], r) {
+                    j = end
+                    continue
+                }
+                if let Some((slot, src)) = prev && side.base == aarch64.SP && side.off == slot {
+                    if r != src {
+                        ops[at] = Do(aarch64.mov(r, src))
+                        at += 1
+                    }
+                    j = end
+                    continue
+                }
+            } else if side.base == aarch64.SP {
+                stored = Some((side.off, r))
+            }
+            while j < end {
+                if at != j {
+                    ops[at] = ops[j]
+                }
+                at += 1
+                j += 1
+            }
+            continue
+        }
+        if at != j {
+            ops[at] = ops[j]
+        }
+        at += 1
+        j += 1
+    }
+    ir.truncate(mut ops, at)
 }
 
 fn compact_frame_moves(mut ops: List[Op]) {
@@ -578,6 +714,7 @@ fn compact_frame_moves(mut ops: List[Op]) {
         at += 1
     }
     ir.truncate(mut ops, at)
+    simplify_loads(mut ops)
     let mut page: Option[u64] = None
     let mut out: List[Op] = ir.empty_list()
     let mut j = 0u64

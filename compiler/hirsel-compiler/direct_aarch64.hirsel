@@ -284,10 +284,168 @@ pub fn encode_for(
     ))
 }
 
+type SiteStatus: key = Known(u64) | InReg(u8)
+
+fn site_status(ops: List[Op], frame: u64, status: u64) -> (u64, u64, Option[SiteStatus]) {
+    let n = list.len(ops)
+    let none: (u64, u64, Option[SiteStatus]) = (n, n, None)
+    if n < 2 {
+        return none
+    }
+    let site = match ops[n - 1] {
+        Goto(toward: aarch64.Jump, ..) => n - 2,
+        _ => n - 1,
+    }
+    match ops[site] {
+        TaskSite(_) | Site(_) => {}
+        _ => return none,
+    }
+    let slot = sp_offset(frame, status)
+    let count = if slot < aarch64.NEAR_LIMIT {
+        1u64
+    } else {
+        2u64
+    }
+    if site < count {
+        return none
+    }
+    let start = site - count
+    let Some((side, r, false, end)) = memory_word(ops, start) else {
+        return none
+    }
+    if side.base != aarch64.SP || side.off != slot || end != site {
+        return none
+    }
+    if r == aarch64.IP0 && start > 0 {
+        if let Do(
+            aarch64.MoveWide(op: aarch64.Movz, rd: rd, imm: code, shift: 0, ..),
+        ) = ops[start - 1] && rd == r && code < 256 {
+            return (start - 1, site, Some(Known(code)))
+        }
+    }
+    if r == STATUS || r == aarch64.IP0 {
+        return (start, site, Some(InReg(r)))
+    }
+    none
+}
+
+fn store_status(mut a: aarch64.Asm, slot: u64) -> Result[(), aarch64.Placed] {
+    let mut store: List[aarch64.Insn] = ir.empty_list()
+    aarch64.slot_access(mut store, aarch64.Store, aarch64.IP0, slot)
+    for insn in store {
+        aarch64.emit(mut a, insn)?
+    }
+    Ok(())
+}
+
+fn tag_status(
+    mut a: aarch64.Asm,
+    mut tails: Map[(u64, SiteStatus), u64],
+    slot: u64,
+    cleanup: Option[u64],
+    status: SiteStatus,
+) -> Result[(), aarch64.Placed] {
+    if let Some(to) = cleanup {
+        if let Some(shared) = ir.map_get(tails, (to, status)) {
+            return aarch64.branch(mut a, aarch64.Jump, shared)
+        }
+        let start = aarch64.label(mut a)
+        aarch64.bind(mut a, start)?
+        ir.map_insert(mut tails, (to, status), start)
+    }
+    let dst = aarch64.IP0
+    let site = aarch64.IP1
+    let r = match status {
+        Known(code) => {
+            aarch64.emit(
+                mut a,
+                aarch64.MoveWide(
+                    op: aarch64.Movz,
+                    width: aarch64.X64,
+                    rd: dst,
+                    imm: code,
+                    shift: 0,
+                ),
+            )?
+            dst
+        }
+        InReg(r) => {
+            aarch64.emit(mut a, cmp_imm(r, 256))?
+            r
+        }
+    }
+    // A caller may already have tagged the status. Keep its original site.
+    let tagged = if let InReg(_) = status {
+        site
+    } else {
+        dst
+    }
+    aarch64.emit(
+        mut a,
+        aarch64.ArithReg(
+            op: aarch64.Add,
+            width: aarch64.X64,
+            rd: tagged,
+            rn: r,
+            rm: site,
+            shift: aarch64.Lsl,
+            amount: 8,
+        ),
+    )?
+    if let InReg(_) = status {
+        aarch64.emit(
+            mut a,
+            aarch64.Select(
+                op: aarch64.Csel,
+                width: aarch64.X64,
+                cond: aarch64.Lo,
+                rd: dst,
+                rn: tagged,
+                rm: r,
+            ),
+        )?
+    }
+    store_status(mut a, slot)?
+    if let Some(to) = cleanup {
+        aarch64.branch(mut a, aarch64.Jump, to)?
+    }
+    Ok(())
+}
+
+fn stub_key(block: Block) -> Option[(u64, u64)] {
+    let n = list.len(block.ops)
+    let machine.Fail(..) = block.kind else {
+        return None
+    }
+    if n < 2 {
+        return None
+    }
+    let Goto(toward: aarch64.Jump, to: to) = block.ops[n - 1] else {
+        return None
+    }
+    match block.ops[n - 2] {
+        Site(id) => Some((to, int.widen(id))),
+        TaskSite(word) if word >> 56 == 0 => Some((to, word | (1u64 << 63))),
+        _ => None,
+    }
+}
+
 pub fn encode_parts(p: Plan, id: u32, revision: u64) -> Result[Parts, EncodeFault] {
     let mut a = aarch64.assembler()
     let mut labels: List[u64] = ir.empty_list()
-    for _ in 0u64 .. list.len(p.blocks) {
+    // A site may report different causes. Share only identical stubs, keeping each guard's FailSite.
+    let mut stubs: Map[(u64, u64, Option[SiteStatus]), u64] = map.new()
+    for i in 0u64 .. list.len(p.blocks) {
+        if let Some((to, site)) = stub_key(p.blocks[i]) {
+            let (_, _, source) = site_status(p.blocks[i].ops, p.frame, p.status)
+            let key = (to, site, source)
+            if let Some(prev) = ir.map_get(stubs, key) && p.blocks[prev].ops == p.blocks[i].ops {
+                let label = labels[prev]
+                ir.push(mut labels, label)
+                continue
+            }
+            ir.map_insert(mut stubs, key, i)
+        }
         ir.push(mut labels, aarch64.label(mut a))
     }
     let mut refs: List[member.Reference] = ir.empty_list()
@@ -298,11 +456,19 @@ pub fn encode_parts(p: Plan, id: u32, revision: u64) -> Result[Parts, EncodeFaul
     let mut records: Bytes = ir.empty_list()
     let mut offsets: Map[u32, u64] = map.new()
     let mut tails: Map[u64, u64] = map.new()
+    let mut tags: Map[(u64, SiteStatus), u64] = map.new()
     for i in 0u64 .. list.len(p.blocks) {
+        if a.labels[labels[i]] != None {
+            continue
+        }
         placed(aarch64.bind(mut a, labels[i]), i, 0)?
         let blk = view p.blocks[i]
         let mut address: Option[(u8, u64)] = None
+        let (start, site_at, source) = site_status(blk.ops, p.frame, p.status)
         for j in 0u64 .. list.len(blk.ops) {
+            if j >= start && j < site_at {
+                continue
+            }
             let at = list.len(a.words) * 4
             match blk.ops[j] {
                 WordAddress(base: r, offset: off) => {
@@ -413,15 +579,28 @@ pub fn encode_parts(p: Plan, id: u32, revision: u64) -> Result[Parts, EncodeFaul
                 }
                 TaskSite(_) | Site(_) => {
                     let slot = sp_offset(p.frame, p.status)
+                    let status = if j == site_at {
+                        source
+                    } else {
+                        None
+                    }
                     if let TaskSite(site) = blk.ops[j] {
                         if site >> 56 != 0 {
                             return Error(Shape(block: i, op: j))
                         }
-                        let Ok(bits) = aarch64.constant(aarch64.IP1, site) else {
+                        let (rd, word) = match status {
+                            Some(Known(code)) => (aarch64.IP0, (site << 8) | code),
+                            _ => (aarch64.IP1, site),
+                        }
+                        let Ok(bits) = aarch64.constant(rd, word) else {
                             return Error(Shape(block: i, op: j))
                         }
                         for insn in bits {
                             placed(aarch64.emit(mut a, insn), i, j)?
+                        }
+                        if let Some(Known(_)) = status {
+                            placed(store_status(mut a, slot), i, j)?
+                            continue
                         }
                     } else {
                         let Site(key) = blk.ops[j] else {
@@ -469,7 +648,11 @@ pub fn encode_parts(p: Plan, id: u32, revision: u64) -> Result[Parts, EncodeFaul
                             cleanup = Some(labels[to])
                         }
                     }
-                    placed(aarch64.failure_tail(mut a, mut tails, slot, cleanup), i, j)?
+                    let result = match status {
+                        Some(s) => tag_status(mut a, mut tags, slot, cleanup, s),
+                        None => aarch64.failure_tail(mut a, mut tails, slot, cleanup),
+                    }
+                    placed(result, i, j)?
                     if cleanup != None {
                         break
                     }
