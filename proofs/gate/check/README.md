@@ -1,11 +1,12 @@
 # proofs/gate/check
 
-The TLC and Lean proof checker, in Hirsel. The Store, Runner and Fleet model checks, the Fleet Veil proofs and the CoreIR and checked-IR Lean proofs all run here:
+The TLC and Lean proof checker, in Hirsel. The Store, Runner, Fleet and Git model checks, the Fleet Veil proofs and the CoreIR and checked-IR Lean proofs all run here:
 
 ```text
 store  [--module M] [--workers N] [--deep] [--save-traces] [--trace F | --trace-from-tests R] [--trace-only] [--list]
 runner [--module M] [--workers N] [--trace-only] [--trace-from-tests R] [--list]
 fleet  [--module M] [--workers N] [--list]
+git    [--module M] [--workers N] [--list]
 lean   core-ir | checked-ir | evidence
 lean   produce --base SHA --candidate SHA
 lean   admission --base SHA --candidate SHA
