@@ -419,3 +419,258 @@ fn cost_kernels_run_on_the_host() -> Result[(), ()] {
     assert(cost_built(0) == 0 && cost_built(5) == 5 && cost_built(1000) == 1000)
     Ok(())
 }
+
+// ---- One linked hot loop, read back from its placed bytes ----------------------------
+
+// A leaf loop: its locals live in frame slots, its other values in registers.
+const HOT_SOURCE: String =
+    #|fn hot(n: u64, step: u64) -> u64 {
+    #|    let mut total = 0u64
+    #|    let mut i = 0u64
+    #|    while i < n {
+    #|        total = total + step
+    #|        i = i + 1
+    #|    }
+    #|    total
+    #|}
+    #|
+    #|pub fn main() -> Result[(), Exit] {
+    #|    let _ = hot(3, 5)
+    #|    Ok(())
+    #|}
+    #|
+
+fn bytes_at(src: List[u8], from: u64, len: u64) -> List[u8] {
+    let mut out: List[u8] = []
+    for k in from .. from + len {
+        ir.push(mut out, src[k])
+    }
+    out
+}
+
+fn code_of(m: member.Member) -> List[u8] {
+    let Some(cs) = member.code_section(m) else {
+        fail("no code")
+    }
+    bytes_at(m.bytes, m.sections[cs].start, m.sections[cs].len)
+}
+
+fn decoded(code: List[u8]) -> List[direct_check.Insn] {
+    let Ok(insns) = direct_check.decode(code) else {
+        fail("undecodable code")
+    }
+    insns
+}
+
+// A full-word MOV between a register and an rbp-based frame word.
+fn frame_word(code: List[u8], i: direct_check.Insn) -> bool {
+    let rex = code[i.at]
+    if (i.opcode != 0x89 && i.opcode != 0x8B) || rex < 0x48 || rex > 0x4F || rex & 1 != 0 {
+        return false
+    }
+    let m = code[i.at + 2]
+    m >> 6 != 0 && m >> 6 != 3 && m & 7 == 5
+}
+
+fn frame_words(code: List[u8]) -> u64 {
+    let mut n = 0u64
+    for i in decoded(code) {
+        if frame_word(code, i) {
+            n += 1
+        }
+    }
+    n
+}
+
+// Every MOV form the census classifies, by an independent decode.
+fn moves_in(code: List[u8]) -> u64 {
+    let mut n = 0u64
+    for i in decoded(code) {
+        let op = i.opcode
+        if op == 0x89
+            || op == 0x8B
+            || op == 0x88
+            || op == 0x63
+            || op == 0x0FB6
+            || op == 0x0FB7
+            || op == 0x0FBE
+            || op == 0x0FBF
+            || op == 0x0F6E
+            || op == 0x0F7E {
+            n += 1
+        }
+    }
+    n
+}
+
+// `mov rax, r` from a general register, the full-word result transfer.
+fn sets_rax(code: List[u8], at: u64) -> bool {
+    let rex = code[at]
+    (rex == 0x48 || rex == 0x4C)
+        && code[at + 1] == 0x89
+        && code[at + 2] >= 0xC0
+        && code[at + 2] & 7 == 0
+}
+
+// Any full-word MOV into rax, from a register or the frame.
+fn writes_rax(code: List[u8], i: direct_check.Insn) -> bool {
+    let rex = code[i.at]
+    if rex < 0x48 || rex > 0x4F {
+        return false
+    }
+    let m = code[i.at + 2]
+    if i.opcode == 0x89 {
+        return m >= 0xC0 && m & 7 == 0 && rex & 1 == 0
+    }
+    i.opcode == 0x8B && (m >> 3) & 7 == 0 && rex & 4 == 0
+}
+
+fn traffic_doc(row: String) -> String {
+    // A census row's moves start with `,"traffic":{...}`.
+    let inner = string.slice(row, 1u64, string.byte_len(row))
+    "{\(inner)}"
+}
+
+fn census_list(t: std.json.Json, key: String) -> List[u64] {
+    let Some(v) = std.json.field(t, key) else {
+        fail("census lacks a class")
+    }
+    let Some(n) = std.json.array_len(v) else {
+        fail("census class is not a list")
+    }
+    let mut out: List[u64] = []
+    for k in 0u64 .. n {
+        let Some(e) = std.json.array_get(v, k) else {
+            fail("census entry")
+        }
+        let Some(x) = std.json.as_u64(e) else {
+            fail("census offset")
+        }
+        ir.push(mut out, x)
+    }
+    out
+}
+
+fn hot_member_of(s: native.Session, image: Bytes, offset: u64) -> Option[(u32, u64)] {
+    let Some(link) = native.checked_link(s) else {
+        return None
+    }
+    let Ok((text_at, size)) = evidence.placed_text(image) else {
+        return None
+    }
+    let base = text_at + size - list.len(link.image)
+    for k in 0u64 .. list.len(link.members) {
+        let mem = view link.members[k]
+        let Some(cs) = member.code_section(mem) else {
+            continue
+        }
+        for d in mem.defs {
+            if let member.Function(id) = d.symbol {
+                if d.role == member.Code
+                    && d.offset == 0
+                    && d.section == cs
+                    && base + link.starts[k] + mem.sections[cs].start == offset {
+                    return Some((id, k))
+                }
+            }
+        }
+    }
+    None
+}
+
+// Register homes survive linking: the placed function is the register-home code,
+// moves fewer frame words than the all-slot selection of the same body, the
+// census agrees with an independent decode of the placed bytes, and the result
+// still reaches rax.
+@test
+fn linked_hot_function_keeps_register_homes_in_placed_bytes() -> Result[(), ()] {
+    let mut s = native.session()
+    let (image, m, c) = br_compile(mut s, HOT_SOURCE)?
+    let Ok(census) = standalone.frame_census(m, c, s, image, true) else {
+        return Error(())
+    }
+    let mut row = string.new()
+    for r in census {
+        if r.0 == "guest.hot" {
+            row = clone(r.2)
+        }
+    }
+    assert(string.byte_len(row) != 0)
+    let (at, size, classes) = region g {
+        let Ok(doc) = std.json.parse(g, traffic_doc(row)) else {
+            fail("traffic is not JSON")
+        }
+        let Some(t) = std.json.field(doc, "traffic") else {
+            fail("no traffic")
+        }
+        let Some(at) = std.json.as_u64(option.unwrap(std.json.field(t, "file_offset"))) else {
+            fail("no offset")
+        }
+        let Some(size) = std.json.as_u64(option.unwrap(std.json.field(t, "code_bytes"))) else {
+            fail("no size")
+        }
+        let mut classes: List[List[u64]] = []
+        for key in [
+            "spills",
+            "reloads",
+            "frame_stores",
+            "frame_loads",
+            "abi",
+            "width",
+            "copies",
+            "redundant",
+        ] {
+            ir.push(mut classes, census_list(t, key))
+        }
+        (at, size, classes)
+    }
+    let Some((id, _)) = hot_member_of(s, image, at) else {
+        fail("no member at the census offset")
+    }
+    let Some(slot) = ir.map_get(s.inputs.index, id) else {
+        fail("no input for the hot member")
+    }
+    let b = native.input_body(s.inputs.rows[slot])
+    let Ok((opt, _, _)) = direct.native_selection_with(b, true) else {
+        fail("register selection refused")
+    }
+    let Ok((base, _, _)) = direct.native_selection_with(b, false) else {
+        fail("all-slot selection refused")
+    }
+    assert(direct_check.native_plan(b, base) == Ok(()))
+    let placed = bytes_at(image, at, size)
+    let homed = code_of(encoded(opt, id, 0))
+    let slotted = code_of(encoded(base, id, 0))
+    // The image holds the register-home code, not the disabled form.
+    assert(placed == homed && placed != slotted)
+    let words = frame_words(placed)
+    assert(words < frame_words(slotted))
+    // Each placed move lands in exactly one census class at a decoded boundary.
+    let mut classified = 0u64
+    let mut sites: Map[u64, bool] = map.new()
+    for k in decoded(placed) {
+        ir.map_insert(mut sites, k.at, true)
+    }
+    for list_ in classes {
+        for o in list_ {
+            assert(ir.map_get(sites, o) == Some(true))
+            classified += 1
+        }
+    }
+    assert(classified == moves_in(placed))
+    // No allocator home is spilled; every placed frame word is a local's slot.
+    assert(list.len(classes[0]) + list.len(classes[1]) == 0)
+    assert(list.len(classes[2]) + list.len(classes[3]) == words)
+    // The result transfer to rax is kept: an ABI move placed, a load all-slot.
+    let mut kept = false
+    for o in classes[4] {
+        kept = kept || sets_rax(placed, o)
+    }
+    assert(kept)
+    let mut slot_kept = false
+    for i in decoded(slotted) {
+        slot_kept = slot_kept || writes_rax(slotted, i)
+    }
+    assert(slot_kept)
+    Ok(())
+}
