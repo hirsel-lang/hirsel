@@ -46,6 +46,7 @@ type BucketPager {
     metadata: List[PagerMetadata],
     metadata_bytes: u64,
     draining: bool,
+    s3_seen: Option[s3.RequestCounts],
 }
 
 fn pending_target(
@@ -53,15 +54,59 @@ fn pending_target(
     mut cache: pager.TieredCache,
     target: pager.TieredPagerTarget,
 ) -> Result[RoundSlot, types.Failure] {
-    let (take path, _) = history.checked_tiered_pager_target(input, target)?
-    if let Some(
-        take frame,
-    ) = pager.lookup_pack_frame(mut cache, target.object, path, target.edge)? {
-        return Ok(FrameReady(Ok(take frame)))
+    if prof.enabled() {
+        prof.count(
+            types.PROF_COUNTER_IO_TIER_DEMANDS,
+            types.PROF_ENTITY_CHECKPOINT,
+            format.tiered_frame_id(target.edge).pack,
+            1u64,
+        )
+    }
+    let (take path, _) = match history.checked_tiered_pager_target(input, target) {
+        Ok(take ready) => take ready,
+        Error(take problem) => {
+            if prof.enabled() {
+                prof.count(
+                    types.PROF_COUNTER_IO_TIER_PREP_REFUSED,
+                    types.PROF_ENTITY_CHECKPOINT,
+                    format.tiered_frame_id(target.edge).pack,
+                    1u64,
+                )
+            }
+            return Error(take problem)
+        },
+    }
+    match pager.lookup_pack_frame(mut cache, target.object, path, target.edge) {
+        Ok(Some(take frame)) => return Ok(FrameReady(Ok(take frame))),
+        Ok(None) => (),
+        Error(take problem) => {
+            if prof.enabled() {
+                prof.count(
+                    types.PROF_COUNTER_IO_TIER_PREP_REFUSED,
+                    types.PROF_ENTITY_CHECKPOINT,
+                    format.tiered_frame_id(target.edge).pack,
+                    1u64,
+                )
+            }
+            return Error(take problem)
+        },
     }
     let item = option.unwrap(target.object)
     pager.tiered_warm_note(mut cache, item, target.inventory.class)
-    let extent = pager.tiered_bucket_range(path, target.edge, item.len)?
+    let extent = match pager.tiered_bucket_range(path, target.edge, item.len) {
+        Ok(take span) => take span,
+        Error(take problem) => {
+            if prof.enabled() {
+                prof.count(
+                    types.PROF_COUNTER_IO_TIER_PREP_REFUSED,
+                    types.PROF_ENTITY_CHECKPOINT,
+                    item.seq,
+                    1u64,
+                )
+            }
+            return Error(take problem)
+        },
+    }
     Ok(FramePending(clone(target), extent))
 }
 
@@ -91,7 +136,24 @@ fn point_round(
     for edge in edges {
         let slot = match pager.tiered_pager_demand_target(demand, edge) {
             Ok(target) => round_slot(input, mut cache, target),
-            Error(take problem) => FrameReady(Error(take problem)),
+            Error(take problem) => {
+                if prof.enabled() {
+                    let pack = format.tiered_frame_id(edge).pack
+                    prof.count(
+                        types.PROF_COUNTER_IO_TIER_DEMANDS,
+                        types.PROF_ENTITY_CHECKPOINT,
+                        pack,
+                        1u64,
+                    )
+                    prof.count(
+                        types.PROF_COUNTER_IO_TIER_PREP_REFUSED,
+                        types.PROF_ENTITY_CHECKPOINT,
+                        pack,
+                        1u64,
+                    )
+                }
+                FrameReady(Error(take problem))
+            },
         }
         if let FramePending(target, _) = view slot {
             list.push(
@@ -115,11 +177,24 @@ fn point_round(
                 order.compare((a.pack.seq, a.slot), (b.pack.seq, b.slot))
             },
         )
-        let batch = manifest.disk_allocation(
+        let batch = match manifest.disk_allocation(
             scoped fn() -> Result[pager.TieredBucketBatch, types.Failure] {
                 history.plan_bucket_batch(reach, misses, demand.deadline)
             },
-        )?
+        ) {
+            Ok(take planned) => take planned,
+            Error(take problem) => {
+                if prof.enabled() {
+                    prof.count(
+                        types.PROF_COUNTER_IO_TIER_PREP_REFUSED,
+                        types.PROF_ENTITY_CHECKPOINT,
+                        misses[0u64].pack.seq,
+                        1u64,
+                    )
+                }
+                return Error(take problem)
+            },
+        }
         for i in 0 .. list.len(batch.requests) {
             for member in batch.members[i] {
                 if let FramePending(_, mut window) = slots[misses[member].slot] {
@@ -169,12 +244,42 @@ fn receive_bucket_read(
     let (take answer, take slots, deadline) = match take command {
         PagerRead(target, take reply) => {
             if let Error(take problem) = take room {
+                if prof.enabled() {
+                    let pack = format.tiered_frame_id(target.edge).pack
+                    prof.count(
+                        types.PROF_COUNTER_IO_TIER_DEMANDS,
+                        types.PROF_ENTITY_CHECKPOINT,
+                        pack,
+                        1u64,
+                    )
+                    prof.count(
+                        types.PROF_COUNTER_IO_TIER_PREP_REFUSED,
+                        types.PROF_ENTITY_CHECKPOINT,
+                        pack,
+                        1u64,
+                    )
+                }
                 send_frame_answer(reply, Error(take problem))
                 ring_writer(writer, notify)
                 return
             }
             let mut slots: List[RoundSlot] = list.new()
             if let Error(problem) = list.try_reserve(mut slots, 1) {
+                if prof.enabled() {
+                    let pack = format.tiered_frame_id(target.edge).pack
+                    prof.count(
+                        types.PROF_COUNTER_IO_TIER_DEMANDS,
+                        types.PROF_ENTITY_CHECKPOINT,
+                        pack,
+                        1u64,
+                    )
+                    prof.count(
+                        types.PROF_COUNTER_IO_TIER_PREP_REFUSED,
+                        types.PROF_ENTITY_CHECKPOINT,
+                        pack,
+                        1u64,
+                    )
+                }
                 send_frame_answer(reply, Error(Full(Allocation(problem))))
                 ring_writer(writer, notify)
                 return

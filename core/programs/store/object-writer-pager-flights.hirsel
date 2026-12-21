@@ -203,9 +203,110 @@ fn collect_transfer(
 fn poll_flight(
     reach: pager.PackReach,
     mut flight: PagerFlight,
+    mut s3_seen: Option[s3.RequestCounts],
 ) -> Option[Result[Bytes, types.Failure]] {
-    match poll_transfer(reach.opener, mut flight.transfer)? {
-        Ok(take done) => Some(range_result(flight.request, flight.path, take done)),
+    let was_queued = if prof.enabled() {
+        option.is_some(flight.transfer.queued)
+    } else {
+        false
+    }
+    let outcome = poll_transfer(reach.opener, mut flight.transfer)
+    if prof.enabled() {
+        if was_queued && option.is_none(flight.transfer.queued) {
+            match outcome {
+                Some(Error(_)) => {
+                    prof.count(
+                        types.PROF_COUNTER_IO_TIER_PREP_REFUSED,
+                        types.PROF_ENTITY_CHECKPOINT,
+                        flight.request.pack_ref.seq,
+                        1u64,
+                    )
+                },
+                _ => {
+                    prof.mark(
+                        types.PROF_STAGE_IO,
+                        prof.EDGE_BEGIN,
+                        types.PROF_ENTITY_CHECKPOINT,
+                        flight.request.pack_ref.seq,
+                        1u64,
+                        flight.request.window.hi - flight.request.window.lo,
+                        prof.REASON_NONE,
+                    )
+                    prof.count(
+                        types.PROF_COUNTER_IO_TIER_OBJECT_FETCHES,
+                        types.PROF_ENTITY_CHECKPOINT,
+                        flight.request.pack_ref.seq,
+                        1u64,
+                    )
+                },
+            }
+        }
+    }
+    match take outcome? {
+        Ok(take done) => {
+            let res = range_result(flight.request, flight.path, take done)
+            if prof.enabled() {
+                let pack_seq = flight.request.pack_ref.seq
+                let ok_bytes = match view res {
+                    Ok(body) => {
+                        let n = list.len(body)
+                        prof.count(
+                            types.PROF_COUNTER_IO_TIER_ORIGIN_BYTES,
+                            types.PROF_ENTITY_CHECKPOINT,
+                            pack_seq,
+                            n,
+                        )
+                        n
+                    },
+                    Error(_) => {
+                        prof.count(
+                            types.PROF_COUNTER_IO_TIER_ORIGIN_FAILURES,
+                            types.PROF_ENTITY_CHECKPOINT,
+                            pack_seq,
+                            1u64,
+                        )
+                        0u64
+                    },
+                }
+                if let Some(after) = pager.s3_fetch_range_counts(reach.monitor) {
+                    if let Some(before) = s3_seen {
+                        let attempts = int.saturating_sub(after.attempts, before.attempts)
+                        let retries = int.saturating_sub(after.retries, before.retries)
+                        if attempts != 0u64 {
+                            prof.count(
+                                types.PROF_COUNTER_IO_TIER_GET_ATTEMPTS,
+                                types.PROF_ENTITY_CHECKPOINT,
+                                pack_seq,
+                                attempts,
+                            )
+                        }
+                        if retries != 0u64 {
+                            prof.count(
+                                types.PROF_COUNTER_IO_TIER_GET_RETRIES,
+                                types.PROF_ENTITY_CHECKPOINT,
+                                pack_seq,
+                                retries,
+                            )
+                        }
+                    }
+                    s3_seen = Some(after)
+                }
+                prof.mark(
+                    types.PROF_STAGE_IO,
+                    prof.EDGE_END,
+                    types.PROF_ENTITY_CHECKPOINT,
+                    pack_seq,
+                    1u64,
+                    ok_bytes,
+                    if result.is_ok(res) {
+                        prof.REASON_COMMIT
+                    } else {
+                        prof.REASON_ABANDONED
+                    },
+                )
+            }
+            Some(take res)
+        },
         Error(take problem) => Some(Error(take problem)),
     }
 }
@@ -241,10 +342,18 @@ fn poll_flights(
                     engine.flights[i].request,
                     host.mono_ns(engine.clock),
                 ) {
+                if prof.enabled() {
+                    prof.count(
+                        types.PROF_COUNTER_IO_TIER_PREP_REFUSED,
+                        types.PROF_ENTITY_CHECKPOINT,
+                        engine.flights[i].request.pack_ref.seq,
+                        1u64,
+                    )
+                }
                 let _ = list.swap_remove(mut engine.flights, i)
                 continue
             }
-            if let Some(take raw) = poll_flight(reach, mut engine.flights[i]) {
+            if let Some(take raw) = poll_flight(reach, mut engine.flights[i], mut engine.s3_seen) {
                 let flight = list.swap_remove(mut engine.flights, i)
                 deliver_window(
                     mut engine.rounds,
@@ -363,13 +472,39 @@ fn begin_flight(
         }
         let extent = clone(window)
         let pack = option.unwrap(target.object)
-        let path = pager.reach_key(reach, pack)?
+        let path = match pager.reach_key(reach, pack) {
+            Ok(take name) => take name,
+            Error(take problem) => {
+                if prof.enabled() {
+                    prof.count(
+                        types.PROF_COUNTER_IO_TIER_PREP_REFUSED,
+                        types.PROF_ENTITY_CHECKPOINT,
+                        pack.seq,
+                        1u64,
+                    )
+                }
+                return Error(take problem)
+            },
+        }
         let request = pager.TieredBucketGet(
             pack_ref: pack,
             window: extent,
             deadline: s3.opener_deadline_ms(reach.opener, op_ms),
         )
-        let (charge, take decoded) = window_charge(engine.rounds, request)?
+        let (charge, take decoded) = match window_charge(engine.rounds, request) {
+            Ok(take ready) => take ready,
+            Error(take problem) => {
+                if prof.enabled() {
+                    prof.count(
+                        types.PROF_COUNTER_IO_TIER_PREP_REFUSED,
+                        types.PROF_ENTITY_CHECKPOINT,
+                        pack.seq,
+                        1u64,
+                    )
+                }
+                return Error(take problem)
+            },
+        }
         let local = match slab {
             Some(mut index) => history.tiered_window_cached(mut index, request),
             None => None,
@@ -388,16 +523,57 @@ fn begin_flight(
                 decoded,
                 host.mono_ns(engine.clock),
             )
-            if let FrameReady(_) = view engine.rounds[i].slots[j] {
-                return Ok(Admitted)
+            match view engine.rounds[i].slots[j] {
+                FrameReady(Ok(_)) => {
+                    if prof.enabled() {
+                        prof.count(
+                            types.PROF_COUNTER_IO_TIER_DISK_HITS,
+                            types.PROF_ENTITY_CHECKPOINT,
+                            request.pack_ref.seq,
+                            1u64,
+                        )
+                    }
+                    return Ok(Admitted)
+                },
+                FrameReady(Error(_)) => {
+                    if prof.enabled() {
+                        prof.count(
+                            types.PROF_COUNTER_IO_TIER_PREP_REFUSED,
+                            types.PROF_ENTITY_CHECKPOINT,
+                            request.pack_ref.seq,
+                            1u64,
+                        )
+                    }
+                    return Ok(Admitted)
+                },
+                FramePending(..) => {
+                    if prof.enabled() {
+                        prof.count(
+                            types.PROF_COUNTER_IO_TIER_DISK_REJECTED,
+                            types.PROF_ENTITY_CHECKPOINT,
+                            request.pack_ref.seq,
+                            1u64,
+                        )
+                    }
+                },
             }
         }
         let width = extent.hi - extent.lo
         if engine.draining || !flight_room(engine, width, charge, None) {
             return Ok(Busy)
         }
-        types.capacity(list.try_reserve(mut engine.flights, 1))?
-        let transfer = pager_transfer(
+        if let Error(take problem) = types.capacity(list.try_reserve(mut engine.flights, 1)) {
+            if prof.enabled() {
+                prof.count(
+                    types.PROF_COUNTER_IO_TIER_PREP_REFUSED,
+                    types.PROF_ENTITY_CHECKPOINT,
+                    pack.seq,
+                    1u64,
+                )
+            }
+            return Error(take problem)
+        }
+        let transfer = match pager_transfer(
             reach.opener,
             engine.rounds[i].bell,
             path,
@@ -405,7 +581,30 @@ fn begin_flight(
             extent.hi,
             width,
             request.deadline,
-        )?
+        ) {
+            Ok(take ready) => take ready,
+            Error(take problem) => {
+                if prof.enabled() {
+                    prof.count(
+                        types.PROF_COUNTER_IO_TIER_PREP_REFUSED,
+                        types.PROF_ENTITY_CHECKPOINT,
+                        pack.seq,
+                        1u64,
+                    )
+                }
+                return Error(take problem)
+            },
+        }
+        if option.is_none(slab) {
+            if prof.enabled() {
+                prof.count(
+                    types.PROF_COUNTER_IO_TIER_BYPASSES,
+                    types.PROF_ENTITY_CHECKPOINT,
+                    request.pack_ref.seq,
+                    1u64,
+                )
+            }
+        }
         list.push(
             mut engine.flights,
             PagerFlight(

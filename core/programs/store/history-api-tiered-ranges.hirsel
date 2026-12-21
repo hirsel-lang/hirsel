@@ -4,11 +4,56 @@ pub fn read_tiered_bucket_window(
     window: pager.TieredRange,
     deadline: u64,
 ) -> Result[Bytes, types.Failure] waits {
-    let name = pager.reach_key(reach, pack_ref)?
+    let name = match pager.reach_key(reach, pack_ref) {
+        Ok(take key) => take key,
+        Error(take problem) => {
+            if prof.enabled() {
+                prof.count(
+                    types.PROF_COUNTER_IO_TIER_PREP_REFUSED,
+                    types.PROF_ENTITY_CHECKPOINT,
+                    pack_ref.seq,
+                    1u64,
+                )
+            }
+            return Error(take problem)
+        },
+    }
     if window.lo >= window.hi || window.hi > pack_ref.len {
+        if prof.enabled() {
+            prof.count(
+                types.PROF_COUNTER_IO_TIER_PREP_REFUSED,
+                types.PROF_ENTITY_CHECKPOINT,
+                pack_ref.seq,
+                1u64,
+            )
+        }
         return Error(format.disk_fault(name, window.lo, Malformed))
     }
-    let raw = manifest.disk_read_buffer(window.hi - window.lo)?
+    let raw = match manifest.disk_read_buffer(window.hi - window.lo) {
+        Ok(take buf) => take buf,
+        Error(take problem) => {
+            if prof.enabled() {
+                prof.count(
+                    types.PROF_COUNTER_IO_TIER_PREP_REFUSED,
+                    types.PROF_ENTITY_CHECKPOINT,
+                    pack_ref.seq,
+                    1u64,
+                )
+            }
+            return Error(take problem)
+        },
+    }
+    if s3.opener_deadline_ms(reach.opener, 0) >= deadline {
+        if prof.enabled() {
+            prof.count(
+                types.PROF_COUNTER_IO_TIER_PREP_REFUSED,
+                types.PROF_ENTITY_CHECKPOINT,
+                pack_ref.seq,
+                1u64,
+            )
+        }
+        return Error(Remote(Retriable(Deadline)))
+    }
     let range = s3.GetRange(
         key: string.from(name),
         lo: window.lo,
@@ -16,8 +61,24 @@ pub fn read_tiered_bucket_window(
         buffer: take raw,
         deadline,
     )
+    let before = if prof.enabled() {
+        pager.s3_fetch_range_counts(reach.monitor)
+    } else {
+        None
+    }
+    if prof.enabled() {
+        prof.mark(
+            types.PROF_STAGE_IO,
+            prof.EDGE_BEGIN,
+            types.PROF_ENTITY_CHECKPOINT,
+            pack_ref.seq,
+            1u64,
+            window.hi - window.lo,
+            prof.REASON_NONE,
+        )
+    }
     let (take status, take response) = s3.read_range(reach.opener, take range)
-    match take status {
+    let outcome = match take status {
         Ok(
             meta,
         ) if meta.size == pack_ref.len
@@ -28,6 +89,94 @@ pub fn read_tiered_bucket_window(
         ) => Error(pager.history_missing_object(name, pages.pack_history_ref(pack_ref))),
         Error(take problem) => Error(Remote(take problem)),
     }
+    if prof.enabled() {
+        let after = pager.s3_fetch_range_counts(reach.monitor)
+        let ok_bytes = match view outcome {
+            Ok(body) => list.len(body),
+            Error(_) => 0u64,
+        }
+        let mut submitted = true
+        match (before, after) {
+            (Some(b), Some(a)) => {
+                let jobs = int.saturating_sub(a.jobs, b.jobs)
+                let attempts = int.saturating_sub(a.attempts, b.attempts)
+                let retries = int.saturating_sub(a.retries, b.retries)
+                if jobs == 0u64 {
+                    submitted = false
+                    prof.count(
+                        types.PROF_COUNTER_IO_TIER_PREP_REFUSED,
+                        types.PROF_ENTITY_CHECKPOINT,
+                        pack_ref.seq,
+                        1u64,
+                    )
+                } else {
+                    prof.count(
+                        types.PROF_COUNTER_IO_TIER_OBJECT_FETCHES,
+                        types.PROF_ENTITY_CHECKPOINT,
+                        pack_ref.seq,
+                        1u64,
+                    )
+                    if attempts != 0u64 {
+                        prof.count(
+                            types.PROF_COUNTER_IO_TIER_GET_ATTEMPTS,
+                            types.PROF_ENTITY_CHECKPOINT,
+                            pack_ref.seq,
+                            attempts,
+                        )
+                    }
+                    if retries != 0u64 {
+                        prof.count(
+                            types.PROF_COUNTER_IO_TIER_GET_RETRIES,
+                            types.PROF_ENTITY_CHECKPOINT,
+                            pack_ref.seq,
+                            retries,
+                        )
+                    }
+                }
+            },
+            _ => {
+                prof.count(
+                    types.PROF_COUNTER_IO_TIER_OBJECT_FETCHES,
+                    types.PROF_ENTITY_CHECKPOINT,
+                    pack_ref.seq,
+                    1u64,
+                )
+            },
+        }
+        if submitted {
+            if result.is_ok(outcome) {
+                prof.count(
+                    types.PROF_COUNTER_IO_TIER_ORIGIN_BYTES,
+                    types.PROF_ENTITY_CHECKPOINT,
+                    pack_ref.seq,
+                    ok_bytes,
+                )
+            } else {
+                prof.count(
+                    types.PROF_COUNTER_IO_TIER_ORIGIN_FAILURES,
+                    types.PROF_ENTITY_CHECKPOINT,
+                    pack_ref.seq,
+                    1u64,
+                )
+            }
+        }
+        prof.mark(
+            types.PROF_STAGE_IO,
+            prof.EDGE_END,
+            types.PROF_ENTITY_CHECKPOINT,
+            pack_ref.seq,
+            1u64,
+            ok_bytes,
+            if result.is_ok(outcome) {
+                prof.REASON_COMMIT
+            } else if !submitted {
+                prof.REASON_REFUSED
+            } else {
+                prof.REASON_ABANDONED
+            },
+        )
+    }
+    outcome
 }
 
 pub fn read_tiered_bucket_windows(
@@ -36,7 +185,10 @@ pub fn read_tiered_bucket_windows(
     streams: u64,
 ) -> Result[List[Result[Bytes, types.Failure]], types.Failure] waits {
     let width = list.len(gets)
-    let prepared = manifest.disk_allocation(
+    if width == 0u64 {
+        return Ok(list.new())
+    }
+    let prepared = match manifest.disk_allocation(
         scoped fn() -> Result[List[s3.GetRange], types.Failure] {
             let mut requests: List[s3.GetRange] = list.with_capacity(width)
             for read in gets {
@@ -56,7 +208,40 @@ pub fn read_tiered_bucket_windows(
             }
             Ok(take requests)
         },
-    )?
+    ) {
+        Ok(take reqs) => take reqs,
+        Error(take problem) => {
+            if prof.enabled() {
+                prof.count(
+                    types.PROF_COUNTER_IO_TIER_PREP_REFUSED,
+                    types.PROF_ENTITY_CHECKPOINT,
+                    gets[0u64].pack_ref.seq,
+                    1u64,
+                )
+            }
+            return Error(take problem)
+        },
+    }
+    let before = if prof.enabled() {
+        pager.s3_fetch_range_counts(reach.monitor)
+    } else {
+        None
+    }
+    if prof.enabled() {
+        let mut total_bytes = 0u64
+        for read in gets {
+            total_bytes += read.window.hi - read.window.lo
+        }
+        prof.mark(
+            types.PROF_STAGE_IO,
+            prof.EDGE_BEGIN,
+            types.PROF_ENTITY_CHECKPOINT,
+            gets[0u64].pack_ref.seq,
+            width,
+            total_bytes,
+            prof.REASON_NONE,
+        )
+    }
     let responses = s3.read_ranges(reach.opener, take prepared, streams)
     let mut outcomes: List[Result[Bytes, types.Failure]] = list.new()
     types.capacity(list.try_reserve(mut outcomes, width))?
@@ -81,6 +266,122 @@ pub fn read_tiered_bucket_windows(
         }
         list.push(mut outcomes, take item)
         at += 1
+    }
+    if prof.enabled() {
+        let after = pager.s3_fetch_range_counts(reach.monitor)
+        let mut ok_count = 0u64
+        let mut fail_count = 0u64
+        let mut ok_bytes = 0u64
+        for idx in 0u64 .. width {
+            match view outcomes[idx] {
+                Ok(raw) => {
+                    let n = list.len(raw)
+                    ok_count += 1u64
+                    ok_bytes += n
+                    prof.count(
+                        types.PROF_COUNTER_IO_TIER_ORIGIN_BYTES,
+                        types.PROF_ENTITY_CHECKPOINT,
+                        gets[idx].pack_ref.seq,
+                        n,
+                    )
+                },
+                Error(_) => {
+                    fail_count += 1u64
+                },
+            }
+        }
+        let mut refused = 0u64
+        match (before, after) {
+            (Some(b), Some(a)) => {
+                let jobs = int.saturating_sub(a.jobs, b.jobs)
+                let attempts = int.saturating_sub(a.attempts, b.attempts)
+                let retries = int.saturating_sub(a.retries, b.retries)
+                refused = int.saturating_sub(width, jobs)
+                if refused != 0u64 {
+                    prof.count(
+                        types.PROF_COUNTER_IO_TIER_PREP_REFUSED,
+                        types.PROF_ENTITY_CHECKPOINT,
+                        gets[0u64].pack_ref.seq,
+                        refused,
+                    )
+                }
+                if jobs >= width {
+                    for read in gets {
+                        prof.count(
+                            types.PROF_COUNTER_IO_TIER_OBJECT_FETCHES,
+                            types.PROF_ENTITY_CHECKPOINT,
+                            read.pack_ref.seq,
+                            1u64,
+                        )
+                    }
+                } else if jobs != 0u64 {
+                    prof.count(
+                        types.PROF_COUNTER_IO_TIER_OBJECT_FETCHES,
+                        types.PROF_ENTITY_CHECKPOINT,
+                        gets[0u64].pack_ref.seq,
+                        jobs,
+                    )
+                }
+                let origin_fails = int.saturating_sub(fail_count, refused)
+                if origin_fails != 0u64 {
+                    prof.count(
+                        types.PROF_COUNTER_IO_TIER_ORIGIN_FAILURES,
+                        types.PROF_ENTITY_CHECKPOINT,
+                        gets[0u64].pack_ref.seq,
+                        origin_fails,
+                    )
+                }
+                if attempts != 0u64 {
+                    prof.count(
+                        types.PROF_COUNTER_IO_TIER_GET_ATTEMPTS,
+                        types.PROF_ENTITY_CHECKPOINT,
+                        gets[0u64].pack_ref.seq,
+                        attempts,
+                    )
+                }
+                if retries != 0u64 {
+                    prof.count(
+                        types.PROF_COUNTER_IO_TIER_GET_RETRIES,
+                        types.PROF_ENTITY_CHECKPOINT,
+                        gets[0u64].pack_ref.seq,
+                        retries,
+                    )
+                }
+            },
+            _ => {
+                for idx in 0u64 .. width {
+                    prof.count(
+                        types.PROF_COUNTER_IO_TIER_OBJECT_FETCHES,
+                        types.PROF_ENTITY_CHECKPOINT,
+                        gets[idx].pack_ref.seq,
+                        1u64,
+                    )
+                    if !result.is_ok(outcomes[idx]) {
+                        prof.count(
+                            types.PROF_COUNTER_IO_TIER_ORIGIN_FAILURES,
+                            types.PROF_ENTITY_CHECKPOINT,
+                            gets[idx].pack_ref.seq,
+                            1u64,
+                        )
+                    }
+                }
+            },
+        }
+        prof.mark(
+            types.PROF_STAGE_IO,
+            prof.EDGE_END,
+            types.PROF_ENTITY_CHECKPOINT,
+            gets[0u64].pack_ref.seq,
+            width,
+            ok_bytes,
+            if ok_count == width {
+                prof.REASON_COMMIT
+            } else if refused == width {
+                prof.REASON_REFUSED
+            } else {
+                prof.REASON_ABANDONED
+            },
+        )
     }
     Ok(take outcomes)
 }

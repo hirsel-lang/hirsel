@@ -1,6 +1,11 @@
 // An `Own` reach over `client` for packs `owner` wrote under its own prefix.
 fn law_own_reach(client: s3.Client, owner: StoreId) -> pager.PackReach {
-    pager.PackReach(opener: s3.opener(client), home: Own, own: store_key_to_rep(owner))
+    pager.PackReach(
+        opener: s3.opener(client),
+        home: Own,
+        own: store_key_to_rep(owner),
+        monitor: pager.prof_request_monitor(client),
+    )
 }
 
 fn l84_write_blob_pack(
@@ -853,7 +858,14 @@ fn test_doorbell_independent_frame_waiters(c: Clock, tasks: Tasks) -> Result[(),
             tasks,
             store_key_to_rep(owner),
             1,
-            PagerBucket(s3.opener(client), s3.opener(client), model.time, BUCKET_LAW_OP_MS, None),
+            PagerBucket(
+                s3.opener(client),
+                s3.opener(client),
+                model.time,
+                BUCKET_LAW_OP_MS,
+                None,
+                pager.prof_request_monitor(client),
+            ),
             Own,
             None,
             funding,
@@ -967,7 +979,14 @@ fn retry_pinned_blob(c: Clock, tasks: Tasks, size: u64) -> Result[(), Error] wai
             tasks,
             store_key_to_rep(owner),
             1,
-            PagerBucket(s3.opener(client), s3.opener(client), model.time, BUCKET_LAW_OP_MS, None),
+            PagerBucket(
+                s3.opener(client),
+                s3.opener(client),
+                model.time,
+                BUCKET_LAW_OP_MS,
+                None,
+                pager.prof_request_monitor(client),
+            ),
             Own,
             None,
             funding,
@@ -1051,6 +1070,7 @@ fn test_doorbell_retries_slab_write_on_batch_release(
                 model.time,
                 BUCKET_LAW_OP_MS,
                 Some(cache),
+                pager.prof_request_monitor(client),
             ),
             Own,
             None,
@@ -1231,6 +1251,7 @@ fn test_doorbell_serves_reads_during_warmup_and_index(
                 model.time,
                 BUCKET_LAW_OP_MS,
                 Some(cache),
+                pager.prof_request_monitor(client),
             ),
             Own,
             Some(take locate),
@@ -1293,5 +1314,867 @@ fn test_doorbell_serves_reads_during_warmup_and_index(
         result.unwrap(task.join(take worker))
     }
     let _ = s3.bucket.finish(take model)
+    Ok(())
+}
+
+fn l84_pack_get_count(report: s3.sim.Report, items: List[pages.HistoryRef]) -> u64 {
+    let mut gets = 0u64
+    for request in report.requests {
+        if request.method != "GET" {
+            continue
+        }
+        for item in items {
+            if request.key == history.history_key("p-", item) {
+                gets += 1
+                break
+            }
+        }
+    }
+    gets
+}
+
+fn k1_checked_read(
+    client: s3.Opener,
+    mut cache: Option[pager.PackCacheIndex],
+    item: pages.HistoryRef,
+    lo: u64,
+    hi: u64,
+) -> Result[(), Error] waits {
+    let request = pager.TieredBucketGet(
+        pack_ref: pages.own_pack_ref(law_pack_writer(), item),
+        window: pager.TieredRange(lo, hi),
+        deadline: s3.opener_deadline_ms(client, BUCKET_LAW_OP_MS),
+    )
+    let (
+        take raw,
+        _,
+    ) = failure_result_from_rep(object_writer.read_checked_bucket_window(
+        law_pack_reach(s3.share_opener(client)),
+        mut cache,
+        request,
+        scoped fn(wire: Bytes) -> Result[(), types.Failure] {
+            if list.len(wire) != hi - lo {
+                return Error(format.disk_fault("k1", lo, Truncated))
+            }
+            for at in 0u64 .. hi - lo {
+                if wire[at] != int.truncate((lo + at) % 251) {
+                    return Error(format.disk_fault("k1", lo + at, Checksum))
+                }
+            }
+            Ok(())
+        },
+    ))?
+    assert(list.len(raw) == hi - lo)
+    Ok(())
+}
+
+fn l84_verify_delivered_blobs(delivered: pager.TieredPointDelivery) -> Result[(), Error] {
+    if let Some(_) = delivered.failure {
+        fail("L84: all requested frames exist")
+    }
+    if list.len(delivered.frames) != 5
+        || delivered.frames[0u64].identity.stamp != 42
+        || delivered.frames[1u64].identity.stamp != 41
+        || delivered.frames[2u64].identity.stamp != 40
+        || delivered.frames[3u64].identity.stamp != 43
+        || delivered.frames[4u64].identity.stamp != 43 {
+        fail("L84: logical delivery order changed")
+    }
+    for frame in delivered.frames {
+        let TieredValue(contents) = view frame.payload else {
+            fail("L84: expected BLOB payload")
+        }
+        let width = if frame.identity.stamp == 43 {
+            262144u64
+        } else {
+            1025u64
+        }
+        let mut expected: Bytes = list.with_capacity(width)
+        list.fill(mut expected, width, int.truncate(frame.identity.stamp))
+        if list.compare_bytes(contents, expected) != Equal {
+            fail("L84: delivered BLOB bytes mismatch")
+        }
+    }
+    Ok(())
+}
+
+@test
+fn test_l84_k1_tiered_pager_origin_fetch_accounting(
+    d: Dir,
+    c: Clock,
+    tasks: Tasks,
+) -> Result[(), Error] waits {
+    assert(!prof.enabled() && bytes[prof.Word] == 0u64)
+
+    // 1. K1 single read_checked_bucket_window: cold miss, valid disk hits,
+    //    pre-submission failures, corrupt-disk fallback, and disabled cache bypass.
+    let k1_dir = disk_test_directory(d)
+    let k1_model = s3.bucket.start(tasks, c, s3.bucket.spec(8491))
+    let k1_item = {
+        let mut client = bucket_law_client_lanes(k1_model, tasks, "s3.test", 5091, true, 1)?
+        let monitor = s3.request_monitor(client)
+        let whole = k1_pack(mut client, 7, 500000)?
+        let opener = s3.opener(client)
+        let k1_reach = pager.PackReach(
+            opener: s3.share_opener(opener),
+            home: Own,
+            own: law_pack_writer(),
+            monitor: pager.prof_request_monitor(client),
+        )
+        let k1_pack_ref = pages.own_pack_ref(law_pack_writer(), whole)
+        let cap = 4194304u64
+        let mut cache = pager
+            .pack_cache_open_index(history
+            .pack_cache_directory(Some(pager.ObjectsCache(
+            dir: k1_dir,
+            capacity_bytes: cap,
+            warmup_budget_bytes: 0,
+        ))))
+        k1_checked_read(opener, mut cache, whole, 0, 500000)?
+        let after_cold = s3.request_counts(monitor, ObjectRequest(S3FetchRange))
+        if after_cold.jobs != 1 || after_cold.attempts != 1 || after_cold.retries != 0 {
+            fail(
+                "K1 cold: jobs=\(after_cold.jobs) attempts=\(after_cold.attempts) retries=\(after_cold.retries)",
+            )
+        }
+
+        k1_checked_read(opener, mut cache, whole, 7290, 261072)?
+        k1_checked_read(opener, mut cache, whole, 499000, 500000)?
+        let after_disk_hits = s3.request_counts(monitor, ObjectRequest(S3FetchRange))
+        if after_disk_hits.jobs != 1 || after_disk_hits.attempts != 1 {
+            fail("K1 disk hit: jobs=\(after_disk_hits.jobs) attempts=\(after_disk_hits.attempts)")
+        }
+
+        // Pre-submission failures: malformed window and expired deadline send zero GETs.
+        let bad_span = history.read_tiered_bucket_window(
+            k1_reach,
+            k1_pack_ref,
+            pager.TieredRange(lo: 200, hi: 100),
+            s3.opener_deadline_ms(opener, BUCKET_LAW_OP_MS),
+        )
+        if let Error(Corrupt(types.FaultRep(why: Malformed, ..))) = bad_span {
+            ()
+        } else {
+            fail("K1 malformed span must fail before submission")
+        }
+        let expired_span = history.read_tiered_bucket_window(
+            k1_reach,
+            k1_pack_ref,
+            pager.TieredRange(lo: 0, hi: 4096),
+            0,
+        )
+        if let Error(Remote(Retriable(Deadline))) = expired_span {
+            ()
+        } else {
+            fail("K1 expired deadline must fail before submission")
+        }
+        let after_pre_fail = s3.request_counts(monitor, ObjectRequest(S3FetchRange))
+        if after_pre_fail.jobs != 1 || after_pre_fail.attempts != 1 {
+            fail("K1 pre-sub fail: jobs=\(after_pre_fail.jobs) attempts=\(after_pre_fail.attempts)")
+        }
+
+        let k1_damaged = corrupt_cached_tiles(k1_dir, cap, Some(whole), false)
+        if k1_damaged < 1 {
+            fail("K1 corrupt_cached_tiles damaged=\(k1_damaged)")
+        }
+        k1_checked_read(opener, mut cache, whole, 0, 131072)?
+        let after_corrupt = s3.request_counts(monitor, ObjectRequest(S3FetchRange))
+        if after_corrupt.jobs != 2 || after_corrupt.attempts != 2 || after_corrupt.retries != 0 {
+            fail(
+                "K1 corrupt fallback: jobs=\(after_corrupt.jobs) attempts=\(after_corrupt.attempts) retries=\(after_corrupt.retries)",
+            )
+        }
+
+        // Disabled disk cache bypasses local tiles and issues an origin GET.
+        let mut no_cache: Option[pager.PackCacheIndex] = None
+        k1_checked_read(opener, mut no_cache, whole, 0, 131072)?
+        let after_bypass = s3.request_counts(monitor, ObjectRequest(S3FetchRange))
+        if after_bypass.jobs != 3 || after_bypass.attempts != 3 || after_bypass.retries != 0 {
+            fail(
+                "K1 bypass: jobs=\(after_bypass.jobs) attempts=\(after_bypass.attempts) retries=\(after_bypass.retries)",
+            )
+        }
+        whole
+    }
+    let k1_report = bucket_law_finish(take k1_model)
+    let k1_sim_gets = k1_gets(k1_report, k1_item)
+    if k1_sim_gets != 3 {
+        fail("K1 sim_gets=\(k1_sim_gets) expected 3")
+    }
+
+    // 2. L84 single-edge and batched tiered_pager_point: RAM hit, valid disk hit,
+    //    cold/merged misses, denied batch scratch, corrupt-disk fallback, admission, and order.
+    let l84_dir = disk_test_directory(d)
+    let owner = StoreId(hi: 1, lo: 2)
+    let l84_model = s3.bucket.start(tasks, c, s3.bucket.spec(8492))
+    let l84_items: List[pages.HistoryRef] = {
+        let mut client = bucket_law_client_lanes(l84_model, tasks, "s3.test", 802, true, 2)?
+        let monitor = s3.request_monitor(client)
+        let (
+            first,
+            first_pack,
+            take first_blobs,
+        ) = l84_write_blob_pack(mut client, owner, 8, 40, 2, 1025)?
+        let (
+            second,
+            second_pack,
+            take second_blobs,
+        ) = l84_write_blob_pack(mut client, owner, 9, 42, 1, 1025)?
+        let (
+            large,
+            large_pack,
+            take large_blobs,
+        ) = l84_write_blob_pack(mut client, owner, 10, 43, 1, 262144)?
+        let mut ids = 0u64
+        let blank: std.omap.OMap[u64, pages.TieredPagerPack] = std.omap.new()
+        let (
+            take p1,
+            _,
+        ) = std.omap.insert(
+            mut ids,
+            blank,
+            first.seq,
+            pages.TieredPagerPack(
+                inventory: first_pack,
+                object: Some(pages.own_pack_ref(store_key_to_rep(owner), first)),
+            ),
+        )
+        let (
+            take p2,
+            _,
+        ) = std.omap.insert(
+            mut ids,
+            p1,
+            second.seq,
+            pages.TieredPagerPack(
+                inventory: second_pack,
+                object: Some(pages.own_pack_ref(store_key_to_rep(owner), second)),
+            ),
+        )
+        let (
+            take packs,
+            _,
+        ) = std.omap.insert(
+            mut ids,
+            p2,
+            large.seq,
+            pages.TieredPagerPack(
+                inventory: large_pack,
+                object: Some(pages.own_pack_ref(store_key_to_rep(owner), large)),
+            ),
+        )
+        let single_demand = pager.TieredPointDemand(
+            target: clone(second_blobs[0u64]),
+            key: types.key_word(42),
+            values: ValuesNone,
+            room: 0,
+            direction: TieredForward,
+            paths: list.new(),
+            siblings: list.new(),
+            ahead: NoAhead,
+            packs: clone(packs),
+            next_stamp: 44,
+            deadline: 0,
+            grant: None,
+        )
+        let mut cached_siblings: List[format.TieredTarget] = list.with_capacity(2)
+        list.push(mut cached_siblings, clone(first_blobs[1u64]))
+        list.push(mut cached_siblings, clone(first_blobs[0u64]))
+        let cached_batch_demand = pager.TieredPointDemand(
+            target: clone(second_blobs[0u64]),
+            key: types.key_word(42),
+            values: ValuesNone,
+            room: 0,
+            direction: TieredBackward,
+            paths: list.new(),
+            siblings: take cached_siblings,
+            ahead: NoAhead,
+            packs: clone(packs),
+            next_stamp: 44,
+            deadline: 0,
+            grant: None,
+        )
+        let mut siblings: List[format.TieredTarget] = list.with_capacity(4)
+        list.push(mut siblings, clone(first_blobs[1u64]))
+        list.push(mut siblings, clone(first_blobs[0u64]))
+        list.push(mut siblings, clone(large_blobs[0u64]))
+        list.push(mut siblings, clone(large_blobs[0u64]))
+        let batch_demand = pager.TieredPointDemand(
+            target: clone(second_blobs[0u64]),
+            key: types.key_word(42),
+            values: ValuesNone,
+            room: 0,
+            direction: TieredBackward,
+            paths: list.new(),
+            siblings: take siblings,
+            ahead: NoAhead,
+            packs: take packs,
+            next_stamp: 44,
+            deadline: 0,
+            grant: None,
+        )
+        let cap = 4194304u64
+        let cache_cfg = Some(pager.ObjectsCache(
+            dir: l84_dir,
+            capacity_bytes: cap,
+            warmup_budget_bytes: 0,
+        ))
+        let mut input: pager.TieredPagerInput = PagerObjects(
+            law_own_reach(client, owner),
+            BUCKET_LAW_OP_MS,
+            pager.pack_cache_open_index(history.pack_cache_directory(cache_cfg)),
+        )
+        let mut ram = pager.new_tiered_cache(1048576)
+
+        // Single cold miss -> 1 GET.
+        let s0 = failure_result_from_rep(object_writer.tiered_pager_point(
+            mut input,
+            mut ram,
+            store_key_to_rep(owner),
+            single_demand,
+        ))?
+        let c_s0 = s3.request_counts(monitor, ObjectRequest(S3FetchRange))
+        if list.len(s0.frames) != 1 || s0.frames[0u64].identity.stamp != 42 || c_s0.jobs != 1 {
+            fail("L84 s0: len=\(list.len(s0.frames)) jobs=\(c_s0.jobs)")
+        }
+
+        // Single RAM hit -> 0 additional GETs.
+        let s1 = failure_result_from_rep(object_writer.tiered_pager_point(
+            mut input,
+            mut ram,
+            store_key_to_rep(owner),
+            single_demand,
+        ))?
+        let c_s1 = s3.request_counts(monitor, ObjectRequest(S3FetchRange))
+        if list.len(s1.frames) != 1 || s1.frames[0u64].identity.stamp != 42 || c_s1.jobs != 1 {
+            fail("L84 s1: len=\(list.len(s1.frames)) jobs=\(c_s1.jobs)")
+        }
+
+        // Single valid disk hit (fresh RAM) -> 0 additional GETs.
+        ram = pager.new_tiered_cache(1048576)
+        let s2 = failure_result_from_rep(object_writer.tiered_pager_point(
+            mut input,
+            mut ram,
+            store_key_to_rep(owner),
+            single_demand,
+        ))?
+        let c_s2 = s3.request_counts(monitor, ObjectRequest(S3FetchRange))
+        if list.len(s2.frames) != 1 || s2.frames[0u64].identity.stamp != 42 || c_s2.jobs != 1 {
+            fail("L84 s2: len=\(list.len(s2.frames)) jobs=\(c_s2.jobs)")
+        }
+
+        // Single corrupt-disk fallback -> +1 GET (total 2).
+        ram = pager.new_tiered_cache(1048576)
+        let d_s3 = corrupt_cached_tiles(l84_dir, cap, Some(second), false)
+        if d_s3 != 1 {
+            fail("L84 s3 corrupt_cached_tiles=\(d_s3)")
+        }
+        let s3_got = failure_result_from_rep(object_writer.tiered_pager_point(
+            mut input,
+            mut ram,
+            store_key_to_rep(owner),
+            single_demand,
+        ))?
+        let c_s3 = s3.request_counts(monitor, ObjectRequest(S3FetchRange))
+        if list.len(s3_got.frames) != 1
+            || s3_got.frames[0u64].identity.stamp != 42
+            || c_s3.jobs != 2 {
+            fail("L84 s3: len=\(list.len(s3_got.frames)) jobs=\(c_s3.jobs)")
+        }
+
+        // Batch: second hits disk (0 GETs), first (2 merged) + large (2 deduped) -> +2 GETs (total 4).
+        ram = pager.new_tiered_cache(1048576)
+        let b0 = failure_result_from_rep(object_writer.tiered_pager_point(
+            mut input,
+            mut ram,
+            store_key_to_rep(owner),
+            batch_demand,
+        ))?
+        l84_verify_delivered_blobs(b0)?
+        let c_b0 = s3.request_counts(monitor, ObjectRequest(S3FetchRange))
+        if c_b0.jobs != 4 {
+            fail("L84 b0: jobs=\(c_b0.jobs) expected 4")
+        }
+
+        // Pin admission check preserved alongside hit/miss accounting.
+        let mut visible: Map[pager.TieredCacheKey, Arc[format.TieredFrame]] = map.new()
+        let first_frame = view b0.frames[0u64]
+        map.insert(
+            mut visible,
+            pager.tiered_cache_key(first_frame.identity),
+            arc.share(first_frame),
+        )
+        let refused = pager.tiered_attempt(1048, 0)
+        if !option.is_none(
+            pager.tiered_resolve_cold(refused, visible, batch_demand.target) ?=> failure_from_rep,
+        ) {
+            fail("L84: underfunded target was delivered")
+        }
+        let Some(AttemptPinLimit(room)) = tiered_attempt_state(refused).stopped else {
+            fail("L84: pin admission must precede hit and miss")
+        }
+        if room.requested != 1049 || room.available != 1048 {
+            fail("L84: pin admission requested=\(room.requested) available=\(room.available)")
+        }
+
+        // Batch RAM hit -> 0 additional GETs (total 4).
+        let b1 = failure_result_from_rep(object_writer.tiered_pager_point(
+            mut input,
+            mut ram,
+            store_key_to_rep(owner),
+            batch_demand,
+        ))?
+        l84_verify_delivered_blobs(b1)?
+        let c_b1 = s3.request_counts(monitor, ObjectRequest(S3FetchRange))
+        if c_b1.jobs != 4 {
+            fail("L84 b1: jobs=\(c_b1.jobs) expected 4")
+        }
+
+        // Populated disk cache batch: second & first both hit disk (0 additional GETs).
+        ram = pager.new_tiered_cache(1048576)
+        let b_disk = failure_result_from_rep(object_writer.tiered_pager_point(
+            mut input,
+            mut ram,
+            store_key_to_rep(owner),
+            cached_batch_demand,
+        ))?
+        let c_bdisk = s3.request_counts(monitor, ObjectRequest(S3FetchRange))
+        if list.len(b_disk.frames) != 3 || c_bdisk.jobs != 4 {
+            fail("L84 b_disk: len=\(list.len(b_disk.frames)) jobs=\(c_bdisk.jobs)")
+        }
+
+        // Denied batch scratch reservation while disk cache is populated: fails cleanly with
+        // Full(Allocation) and zero bucket GETs, leaving disk cache intact for the next batch.
+        ram = pager.new_tiered_cache(1048576)
+        let denied_scratch = bound bytes 64 {
+            object_writer.tiered_pager_point(
+                mut input,
+                mut ram,
+                store_key_to_rep(owner),
+                cached_batch_demand,
+            )
+        }
+        match denied_scratch {
+            Ok(Error(Full(Allocation(_)))) | Error(_) => (),
+            Ok(Ok(_)) => fail("L84 denied scratch must fail under tight byte bound"),
+            Ok(Error(_)) => fail("L84 denied scratch must fail with Full(Allocation)"),
+        }
+        let c_denied = s3.request_counts(monitor, ObjectRequest(S3FetchRange))
+        if c_denied.jobs != 4 || c_denied.attempts != 4 {
+            fail("L84 denied scratch: jobs=\(c_denied.jobs) attempts=\(c_denied.attempts)")
+        }
+
+        // Batch valid disk hit + jumbo uncached window (fresh RAM):
+        // second and first hit disk (0 GETs); large does not wholly cover tiles 0 and 2 -> +1 GET (total 5).
+        ram = pager.new_tiered_cache(1048576)
+        let b2 = failure_result_from_rep(object_writer.tiered_pager_point(
+            mut input,
+            mut ram,
+            store_key_to_rep(owner),
+            batch_demand,
+        ))?
+        l84_verify_delivered_blobs(b2)?
+        let c_b2 = s3.request_counts(monitor, ObjectRequest(S3FetchRange))
+        if c_b2.jobs != 5 {
+            fail("L84 b2: jobs=\(c_b2.jobs) expected 5")
+        }
+
+        // Batch corrupt-disk fallback on second only (fresh RAM):
+        // first hits disk (0 GETs), second discarded and refetched (+1 GET), large (+1 GET) -> total 7.
+        ram = pager.new_tiered_cache(1048576)
+        let d_b3 = corrupt_cached_tiles(l84_dir, cap, Some(second), false)
+        if d_b3 != 1 {
+            fail("L84 b3 corrupt_cached_tiles=\(d_b3)")
+        }
+        let b3 = failure_result_from_rep(object_writer.tiered_pager_point(
+            mut input,
+            mut ram,
+            store_key_to_rep(owner),
+            batch_demand,
+        ))?
+        l84_verify_delivered_blobs(b3)?
+        let batch_counts = s3.request_counts(monitor, ObjectRequest(S3FetchRange))
+        if batch_counts.jobs != 7 || batch_counts.attempts != 7 || batch_counts.retries != 0 {
+            fail(
+                "L84 b3: jobs=\(batch_counts.jobs) attempts=\(batch_counts.attempts) retries=\(batch_counts.retries)",
+            )
+        }
+        [first, second, large]
+    }
+    let l84_report = s3.bucket.finish(take l84_model)
+    let l84_sim_gets = l84_pack_get_count(l84_report, l84_items)
+    if l84_sim_gets != 7 {
+        fail("L84 sim_gets=\(l84_sim_gets) expected 7")
+    }
+
+    // 3. Pre-submission failure, transport retries after submission, and origin failure
+    //    across single, batched, and async doorbell pagers.
+    let first_key = {
+        let (take raw, _, _) = l84_blob_pack(owner, 8, 40, 2, 1025)?
+        history.history_key("p-", history.history_new_ref(8, 1, raw))
+    }
+    let second_key = {
+        let (take raw, _, _) = l84_blob_pack(owner, 9, 42, 1, 1025)?
+        history.history_key("p-", history.history_new_ref(9, 1, raw))
+    }
+    let mut retry_spec = s3.bucket.spec(8493)
+    list.push(
+        mut retry_spec.holds,
+        s3.sim.Hold(
+            method: "GET",
+            key: clone(second_key),
+            from: 1,
+            count: 1,
+            until: At(0),
+            then: ApplyLoseReply,
+        ),
+    )
+    list.push(
+        mut retry_spec.holds,
+        s3.sim.Hold(
+            method: "GET",
+            key: first_key,
+            from: 1,
+            count: 1,
+            until: At(0),
+            then: ApplyLoseReply,
+        ),
+    )
+    list.push(
+        mut retry_spec.holds,
+        s3.sim.Hold(
+            method: "GET",
+            key: second_key,
+            from: 3,
+            count: 1,
+            until: At(0),
+            then: ApplyLoseReply,
+        ),
+    )
+    let retry_model = s3.bucket.start(tasks, c, take retry_spec)
+    let db_dir = disk_test_directory(d)
+    let retry_items: List[pages.HistoryRef] = {
+        let mut client = bucket_law_client_lanes(retry_model, tasks, "s3.test", 802, true, 2)?
+        let monitor = s3.request_monitor(client)
+        let (
+            first,
+            first_pack,
+            take first_blobs,
+        ) = l84_write_blob_pack(mut client, owner, 8, 40, 2, 1025)?
+        let (
+            second,
+            second_pack,
+            take second_blobs,
+        ) = l84_write_blob_pack(mut client, owner, 9, 42, 1, 1025)?
+        let (
+            large,
+            large_pack,
+            take large_blobs,
+        ) = l84_write_blob_pack(mut client, owner, 10, 43, 1, 262144)?
+        let (
+            take missing_raw,
+            missing_pack,
+            take missing_blobs,
+        ) = l84_blob_pack(owner, 99, 44, 1, 1025)?
+        let missing_ref = history.history_new_ref(99, 1, take missing_raw)
+        let mut ids = 0u64
+        let blank: std.omap.OMap[u64, pages.TieredPagerPack] = std.omap.new()
+        let (
+            take p1,
+            _,
+        ) = std.omap.insert(
+            mut ids,
+            blank,
+            first.seq,
+            pages.TieredPagerPack(
+                inventory: first_pack,
+                object: Some(pages.own_pack_ref(store_key_to_rep(owner), first)),
+            ),
+        )
+        let (
+            take p2,
+            _,
+        ) = std.omap.insert(
+            mut ids,
+            p1,
+            second.seq,
+            pages.TieredPagerPack(
+                inventory: second_pack,
+                object: Some(pages.own_pack_ref(store_key_to_rep(owner), second)),
+            ),
+        )
+        let (
+            take packs,
+            _,
+        ) = std.omap.insert(
+            mut ids,
+            p2,
+            large.seq,
+            pages.TieredPagerPack(
+                inventory: large_pack,
+                object: Some(pages.own_pack_ref(store_key_to_rep(owner), large)),
+            ),
+        )
+        let single_demand = pager.TieredPointDemand(
+            target: clone(second_blobs[0u64]),
+            key: types.key_word(42),
+            values: ValuesNone,
+            room: 0,
+            direction: TieredForward,
+            paths: list.new(),
+            siblings: list.new(),
+            ahead: NoAhead,
+            packs: clone(packs),
+            next_stamp: 44,
+            deadline: 0,
+            grant: None,
+        )
+        let expired_single_demand = pager.TieredPointDemand(
+            target: clone(first_blobs[0u64]),
+            key: types.key_word(40),
+            values: ValuesNone,
+            room: 0,
+            direction: TieredForward,
+            paths: list.new(),
+            siblings: list.new(),
+            ahead: NoAhead,
+            packs: clone(packs),
+            next_stamp: 44,
+            deadline: 1,
+            grant: None,
+        )
+        let mut siblings: List[format.TieredTarget] = list.with_capacity(4)
+        list.push(mut siblings, clone(first_blobs[1u64]))
+        list.push(mut siblings, clone(first_blobs[0u64]))
+        list.push(mut siblings, clone(large_blobs[0u64]))
+        list.push(mut siblings, clone(large_blobs[0u64]))
+        let batch_demand = pager.TieredPointDemand(
+            target: clone(second_blobs[0u64]),
+            key: types.key_word(42),
+            values: ValuesNone,
+            room: 0,
+            direction: TieredBackward,
+            paths: list.new(),
+            siblings: take siblings,
+            ahead: NoAhead,
+            packs: take packs,
+            next_stamp: 44,
+            deadline: 0,
+            grant: None,
+        )
+        let mut input: pager.TieredPagerInput = PagerObjects(
+            law_own_reach(client, owner),
+            BUCKET_LAW_OP_MS,
+            None,
+        )
+        let mut ram = pager.new_tiered_cache(1048576)
+
+        // Single cold miss with 1 transport retry: 1 logical job, 2 attempts (1 retry).
+        let rs = failure_result_from_rep(object_writer.tiered_pager_point(
+            mut input,
+            mut ram,
+            store_key_to_rep(owner),
+            single_demand,
+        ))?
+        let c_single = s3.request_counts(monitor, ObjectRequest(S3FetchRange))
+        if list.len(rs.frames) != 1
+            || rs.frames[0u64].identity.stamp != 42
+            || c_single.jobs != 1
+            || c_single.retries != 1
+            || c_single.attempts != 2 {
+            fail(
+                "retry single: len=\(list.len(rs.frames)) jobs=\(c_single.jobs) retries=\(c_single.retries) attempts=\(c_single.attempts)",
+            )
+        }
+
+        // Single pre-submission failure (expired deadline): 0 new jobs, 0 new attempts.
+        let exp_res = object_writer.tiered_pager_point(
+            mut input,
+            mut ram,
+            store_key_to_rep(owner),
+            expired_single_demand,
+        )
+        if let Ok(delivery) = exp_res {
+            if let Some((_, Remote(Retriable(Deadline)))) = delivery.failure {
+                ()
+            } else {
+                fail("retry single expired deadline must report Deadline failure")
+            }
+        } else if let Error(Remote(Retriable(Deadline))) = exp_res {
+            ()
+        } else {
+            fail("retry single expired deadline unexpected result")
+        }
+        let c_exp = s3.request_counts(monitor, ObjectRequest(S3FetchRange))
+        if c_exp.jobs != 1 || c_exp.attempts != 2 || c_exp.retries != 1 {
+            fail("retry single expired: jobs=\(c_exp.jobs) attempts=\(c_exp.attempts)")
+        }
+
+        // Batch with second in RAM (0 GETs), first (1 retry) + large (0 retries):
+        // +2 logical jobs (total 3), +1 retry (total 2), total 5 transport attempts.
+        let rb = failure_result_from_rep(object_writer.tiered_pager_point(
+            mut input,
+            mut ram,
+            store_key_to_rep(owner),
+            batch_demand,
+        ))?
+        l84_verify_delivered_blobs(rb)?
+        let c_batch = s3.request_counts(monitor, ObjectRequest(S3FetchRange))
+        if c_batch.jobs != 3
+            || c_batch.retries != 2
+            || c_batch.attempts != c_batch.jobs + c_batch.retries {
+            fail(
+                "retry batch: jobs=\(c_batch.jobs) retries=\(c_batch.retries) attempts=\(c_batch.attempts)",
+            )
+        }
+
+        // Doorbell pager with disk cache: cold + retry, RAM hit, pre-sub deadline,
+        // disk hit after RAM drop, corrupt disk fallback, and origin NotFound failure.
+        let db_cap = 4194304u64
+        let db_cache = pager.ObjectsCache(
+            dir: db_dir,
+            capacity_bytes: db_cap,
+            warmup_budget_bytes: 0,
+        )
+        let db_funding = pager.TieredPagerFunding(
+            queue_slots: 4,
+            cache_bytes: 1048576,
+            writer_pin_bytes: 0,
+            pager_task_bytes: 8388608,
+            cut_pins: false,
+        )
+        let (
+            take db_port1,
+            take db_worker1,
+        ) = failure_result_from_rep(object_writer.start_tiered_pager(
+            tasks,
+            store_key_to_rep(owner),
+            1,
+            PagerBucket(
+                s3.opener(client),
+                s3.opener(client),
+                retry_model.time,
+                BUCKET_LAW_OP_MS,
+                Some(db_cache),
+                pager.prof_request_monitor(client),
+            ),
+            Own,
+            None,
+            db_funding,
+        ))?
+        // Cold doorbell read with 1 transport retry (+1 job -> 4, +1 retry -> 3, +2 attempts -> 7).
+        let d_cold = result
+            .unwrap(result
+            .unwrap(channel
+            .receive(doorbell_read(db_port1, second, second_pack, second_blobs[0], 0))))
+        assert(d_cold.identity.stamp == 42)
+        // RAM hit on doorbell -> 0 new GETs.
+        let d_ram = result
+            .unwrap(result
+            .unwrap(channel
+            .receive(doorbell_read(db_port1, second, second_pack, second_blobs[0], 0))))
+        assert(d_ram.identity.stamp == 42)
+        // Expired deadline before submission -> Deadline, 0 new GETs.
+        let d_exp = result
+            .unwrap(channel.receive(doorbell_read(db_port1, first, first_pack, first_blobs[0], 1)))
+        if let Error(Remote(Retriable(Deadline))) = d_exp {
+            ()
+        } else {
+            fail("doorbell expired deadline must fail before submission")
+        }
+        drop(take db_port1)
+        result.unwrap(task.join(take db_worker1))
+        let c_db1 = s3.request_counts(monitor, ObjectRequest(S3FetchRange))
+        if c_db1.jobs != 4 || c_db1.retries != 3 || c_db1.attempts != 7 {
+            fail(
+                "doorbell 1: jobs=\(c_db1.jobs) retries=\(c_db1.retries) attempts=\(c_db1.attempts)",
+            )
+        }
+
+        // Fresh doorbell pager (empty RAM, retained disk cache) -> valid disk hit, 0 new GETs.
+        let (
+            take db_port2,
+            take db_worker2,
+        ) = failure_result_from_rep(object_writer.start_tiered_pager(
+            tasks,
+            store_key_to_rep(owner),
+            2,
+            PagerBucket(
+                s3.opener(client),
+                s3.opener(client),
+                retry_model.time,
+                BUCKET_LAW_OP_MS,
+                Some(db_cache),
+                pager.prof_request_monitor(client),
+            ),
+            Own,
+            None,
+            db_funding,
+        ))?
+        let d_disk = result
+            .unwrap(result
+            .unwrap(channel
+            .receive(doorbell_read(db_port2, second, second_pack, second_blobs[0], 0))))
+        assert(d_disk.identity.stamp == 42)
+        drop(take db_port2)
+        result.unwrap(task.join(take db_worker2))
+        let c_db2 = s3.request_counts(monitor, ObjectRequest(S3FetchRange))
+        if c_db2.jobs != 4 || c_db2.retries != 3 || c_db2.attempts != 7 {
+            fail("doorbell disk hit: jobs=\(c_db2.jobs) attempts=\(c_db2.attempts)")
+        }
+
+        // Corrupt disk tile + fresh doorbell pager -> discard & refetch (+1 job -> 5, +1 attempt -> 8),
+        // then missing pack -> origin failure (+1 job -> 6, +1 attempt -> 9).
+        let d_corrupt_n = corrupt_cached_tiles(db_dir, db_cap, Some(second), false)
+        if d_corrupt_n != 1 {
+            fail("doorbell corrupt_cached_tiles=\(d_corrupt_n)")
+        }
+        let (
+            take db_port3,
+            take db_worker3,
+        ) = failure_result_from_rep(object_writer.start_tiered_pager(
+            tasks,
+            store_key_to_rep(owner),
+            3,
+            PagerBucket(
+                s3.opener(client),
+                s3.opener(client),
+                retry_model.time,
+                BUCKET_LAW_OP_MS,
+                Some(db_cache),
+                pager.prof_request_monitor(client),
+            ),
+            Own,
+            None,
+            db_funding,
+        ))?
+        let d_refetch = result
+            .unwrap(result
+            .unwrap(channel
+            .receive(doorbell_read(db_port3, second, second_pack, second_blobs[0], 0))))
+        assert(d_refetch.identity.stamp == 42)
+        let d_missing = result
+            .unwrap(channel
+            .receive(doorbell_read(db_port3, missing_ref, missing_pack, missing_blobs[0], 0)))
+        if let Error(_) = d_missing {
+            ()
+        } else {
+            fail("doorbell missing pack must fail")
+        }
+        drop(take db_port3)
+        result.unwrap(task.join(take db_worker3))
+        let c_db3 = s3.request_counts(monitor, ObjectRequest(S3FetchRange))
+        if c_db3.jobs != 6 || c_db3.retries != 3 || c_db3.attempts != 9 {
+            fail(
+                "doorbell 3: jobs=\(c_db3.jobs) retries=\(c_db3.retries) attempts=\(c_db3.attempts)",
+            )
+        }
+        [first, second, large, missing_ref]
+    }
+    let retry_report = s3.bucket.finish(take retry_model)
+    let retry_sim_gets = l84_pack_get_count(retry_report, retry_items)
+    if retry_sim_gets != 9 {
+        fail("retry sim_gets=\(retry_sim_gets) expected 9")
+    }
     Ok(())
 }

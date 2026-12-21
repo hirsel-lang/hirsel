@@ -110,11 +110,16 @@ fn run_tiered_pager(take launch: pager.TieredPagerStart) waits {
     let mut clock: Option[Clock] = None
     let mut input: pager.TieredPagerInput = match take authority {
         PagerDirectory(d) => PagerLocal(d),
-        PagerBucket(take at_place, take packs, time, op_ms, cache) => {
+        PagerBucket(take at_place, take packs, time, op_ms, cache, take monitor) => {
             clock = Some(time)
             place = Some(take at_place)
             PagerObjects(
-                pager.PackReach(opener: take packs, home: take home, own: owner),
+                pager.PackReach(
+                    opener: take packs,
+                    home: take home,
+                    own: owner,
+                    monitor: take monitor,
+                ),
                 op_ms,
                 pager.pack_cache_open_index(history.pack_cache_directory(cache)),
             )
@@ -124,6 +129,14 @@ fn run_tiered_pager(take launch: pager.TieredPagerStart) waits {
     let mut warm = tiered_warm_run(input, take place, take locate, take warm_bell)
     if warm.active {
         pager.tiered_warm_enable(mut private_cache)
+    }
+    let initial_s3_seen = if prof.enabled() {
+        match view input {
+            PagerObjects(reach, ..) => pager.s3_fetch_range_counts(reach.monitor),
+            _ => None,
+        }
+    } else {
+        None
     }
     let mut engine: Option[BucketPager] = match clock {
         Some(
@@ -138,6 +151,7 @@ fn run_tiered_pager(take launch: pager.TieredPagerStart) waits {
             metadata_bytes: 0,
             draining: false,
             limit: order.max(1, slots),
+            s3_seen: initial_s3_seen,
         )),
         None => None,
     }
@@ -397,7 +411,27 @@ fn tiered_pager_point_frame(
     demand: pager.TieredPointDemand,
     edge: format.TieredTarget,
 ) -> Result[Arc[format.TieredFrame], types.Failure] waits {
-    let target = pager.tiered_pager_demand_target(demand, edge)?
+    let target = match pager.tiered_pager_demand_target(demand, edge) {
+        Ok(take ready) => take ready,
+        Error(take problem) => {
+            if prof.enabled() {
+                let pack = format.tiered_frame_id(edge).pack
+                prof.count(
+                    types.PROF_COUNTER_IO_TIER_DEMANDS,
+                    types.PROF_ENTITY_CHECKPOINT,
+                    pack,
+                    1u64,
+                )
+                prof.count(
+                    types.PROF_COUNTER_IO_TIER_PREP_REFUSED,
+                    types.PROF_ENTITY_CHECKPOINT,
+                    pack,
+                    1u64,
+                )
+            }
+            return Error(take problem)
+        },
+    }
     tiered_pager_frame(mut input, mut private_cache, owner, target)
 }
 
@@ -419,16 +453,47 @@ fn tiered_pager_frame_with_pack(
     mut opened: Option[Result[HostFile, IoError]],
     last: bool,
 ) -> Result[Arc[format.TieredFrame], types.Failure] waits {
-    let (take path, expected) = history.checked_tiered_pager_target(input, demand)?
-    if let Some(
-        take found,
-    ) = pager.lookup_pack_frame(mut private_cache, demand.object, path, demand.edge)? {
-        return Ok(take found)
+    if prof.enabled() {
+        prof.count(
+            types.PROF_COUNTER_IO_TIER_DEMANDS,
+            types.PROF_ENTITY_CHECKPOINT,
+            format.tiered_frame_id(demand.edge).pack,
+            1u64,
+        )
+    }
+    let (take path, expected) = match history.checked_tiered_pager_target(input, demand) {
+        Ok(take ready) => take ready,
+        Error(take problem) => {
+            if prof.enabled() {
+                prof.count(
+                    types.PROF_COUNTER_IO_TIER_PREP_REFUSED,
+                    types.PROF_ENTITY_CHECKPOINT,
+                    format.tiered_frame_id(demand.edge).pack,
+                    1u64,
+                )
+            }
+            return Error(take problem)
+        },
+    }
+    match pager.lookup_pack_frame(mut private_cache, demand.object, path, demand.edge) {
+        Ok(Some(take found)) => return Ok(take found),
+        Ok(None) => (),
+        Error(take problem) => {
+            if prof.enabled() {
+                prof.count(
+                    types.PROF_COUNTER_IO_TIER_PREP_REFUSED,
+                    types.PROF_ENTITY_CHECKPOINT,
+                    expected.pack,
+                    1u64,
+                )
+            }
+            return Error(take problem)
+        },
     }
     let page = match input {
         PagerLocal(d) => {
             let raw = tiered_pager_local_bytes(mut opened, d, path, expected, last)?
-            manifest.read_tiered_frame(
+            match manifest.read_tiered_frame(
                 path,
                 owner,
                 demand.edge,
@@ -436,30 +501,58 @@ fn tiered_pager_frame_with_pack(
                 expected.offset,
                 demand.next_stamp,
                 mut private_cache.zstd,
-            )?
+            ) {
+                Ok(take checked_page) => {
+                    if prof.enabled() {
+                        prof.count(
+                            types.PROF_COUNTER_IO_TIER_DISK_HITS,
+                            types.PROF_ENTITY_CHECKPOINT,
+                            expected.pack,
+                            1u64,
+                        )
+                    }
+                    take checked_page
+                },
+                Error(take problem) => {
+                    if prof.enabled() {
+                        prof.count(
+                            types.PROF_COUNTER_IO_TIER_DISK_REJECTED,
+                            types.PROF_ENTITY_CHECKPOINT,
+                            expected.pack,
+                            1u64,
+                        )
+                    }
+                    return Error(take problem)
+                },
+            }
         },
         PagerObjects(reach, op_ms, mut cache) => {
             let item = option.unwrap(demand.object)
             pager.tiered_warm_note(mut private_cache, item, demand.inventory.class)
-            let window = pager.tiered_bucket_range(path, demand.edge, item.len)?
+            let window = match pager.tiered_bucket_range(path, demand.edge, item.len) {
+                Ok(take span) => take span,
+                Error(take problem) => {
+                    if prof.enabled() {
+                        prof.count(
+                            types.PROF_COUNTER_IO_TIER_PREP_REFUSED,
+                            types.PROF_ENTITY_CHECKPOINT,
+                            item.seq,
+                            1u64,
+                        )
+                    }
+                    return Error(take problem)
+                },
+            }
             let deadline = if demand.deadline == 0 {
                 s3.opener_deadline_ms(reach.opener, op_ms)
             } else {
                 demand.deadline
             }
             let request = pager.TieredBucketGet(pack_ref: item, window, deadline)
-            if prof.enabled() {
-                prof.mark(
-                    types.PROF_STAGE_IO,
-                    prof.EDGE_BEGIN,
-                    types.PROF_ENTITY_CHECKPOINT,
-                    item.seq,
-                    1u64,
-                    window.hi - window.lo,
-                    prof.REASON_NONE,
-                )
-            }
-            let fetched = read_checked_bucket_window(
+            let (
+                _,
+                take checked_frame,
+            ) = read_checked_bucket_window(
                 reach,
                 mut cache,
                 request,
@@ -474,29 +567,7 @@ fn tiered_pager_frame_with_pack(
                         mut private_cache.zstd,
                     )
                 },
-            )
-            if prof.enabled() {
-                prof.mark(
-                    types.PROF_STAGE_IO,
-                    prof.EDGE_END,
-                    types.PROF_ENTITY_CHECKPOINT,
-                    item.seq,
-                    1u64,
-                    window.hi - window.lo,
-                    if result.is_ok(fetched) {
-                        prof.REASON_COMMIT
-                    } else {
-                        prof.REASON_ABANDONED
-                    },
-                )
-                prof.count(
-                    types.PROF_COUNTER_IO_TIER_OBJECT_FETCHES,
-                    types.PROF_ENTITY_CHECKPOINT,
-                    item.seq,
-                    1u64,
-                )
-            }
-            let (_, take checked_frame) = fetched?
+            )?
             take checked_frame
         },
     }
@@ -548,12 +619,6 @@ fn tiered_pager_local_bytes(
             } else {
                 prof.REASON_ABANDONED
             },
-        )
-        prof.count(
-            types.PROF_COUNTER_IO_TIER_DISK_HITS,
-            types.PROF_ENTITY_CHECKPOINT,
-            expected.pack,
-            1u64,
         )
     }
     if last {
