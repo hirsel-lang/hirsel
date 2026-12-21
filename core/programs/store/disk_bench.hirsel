@@ -486,6 +486,165 @@ fn disk_bench_bl15(
     Ok(())
 }
 
+// BL15S: `readers` tasks share the owner's unit with a 1 ms ticker while the
+// owner commits 256-row batches and checkpoints until `ms` elapses. Each reader
+// gets one seeded key per millisecond from a snapshot held across the cuts.
+// Lateness is completion minus the scheduled instant, so it counts every stall
+// of the unit, including the owner's checkpoint writes, syncs and renames.
+type DiskStallReader: send {
+    handle: Reader,
+    held: Snapshot,
+    t: Table[u64, DiskAccount],
+    c: Clock,
+    seed: u64,
+    until: u64,
+}
+
+type DiskStallTicker: send {
+    c: Clock,
+    until: u64,
+}
+
+const DISK_STALL_ROWS: u64 = 4096
+
+const DISK_STALL_BATCH: u64 = 256
+
+fn disk_stall_read(take r: DiskStallReader) -> List[u64] waits {
+    let mut late: List[u64] = list.new()
+    let mut state = r.seed
+    let mut due = host.mono_ns(r.c) + 1000000
+    while due < r.until forever {
+        host.sleep_until(r.c, due)
+        let k = splitmix64(state) % DISK_STALL_ROWS
+        state = int.wrapping_add(state, 0x9E3779B97F4A7C15u64)
+        let a = option.unwrap(result.unwrap(get(r.handle, r.held, r.t, k)))
+        if a.id != k {
+            fail("BL15S wrong row")
+        }
+        let done = host.mono_ns(r.c)
+        list.push(mut late, done - due)
+        due = order.max(due + 1000000, done)
+    }
+    late
+}
+
+fn disk_stall_tick(take t: DiskStallTicker) -> List[u64] waits {
+    let mut late: List[u64] = list.new()
+    loop forever {
+        let due = host.mono_ns(t.c) + 1000000
+        if due >= t.until {
+            break
+        }
+        host.sleep_until(t.c, due)
+        list.push(mut late, host.mono_ns(t.c) - due)
+    }
+    late
+}
+
+fn disk_stall_put(mut db: Db, t: Table[u64, DiskAccount], first: u64, round: u64) waits {
+    let done = result
+        .unwrap(run(
+        mut db,
+        None,
+        (copy_env(first), copy_env(round), copy_env(t)),
+        fn(mut tx, call_env) -> Result[(), Error] {
+            for k in call_env.0 .. call_env.0 + DISK_STALL_BATCH {
+                let a = DiskAccount(
+                    id: k,
+                    balance: int.narrow(call_env.1),
+                    owner: string.from("owner000"),
+                )
+                put(mut tx, call_env.2, k, a)?
+            }
+            Ok(())
+        },
+    ))
+    let Committed(take committed) = take done else {
+        fail("BL15S commit")
+    }
+    result.unwrap(durable(mut db, committed.ticket))
+}
+
+fn disk_stall_line(out: Stdout, word: String, take xs: List[u64]) waits {
+    let mut sorted = take xs
+    list.sort_ordered(mut sorted)
+    let n = list.len(sorted)
+    let mut line = string.new()
+    if n == 0 {
+        string.push(mut line, "\(word) 0\n")
+    } else {
+        let p50 = sorted[n / 2]
+        let p95 = sorted[n * 95 / 100]
+        let p99 = sorted[n * 99 / 100]
+        let max = sorted[n - 1]
+        string.push(mut line, "\(word) \(n) \(p50) \(p95) \(p99) \(max)\n")
+    }
+    result.unwrap(stdout.write(out, line))
+}
+
+fn disk_bench_bl15_stall(
+    d: Dir,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+    out: Stdout,
+    readers: u64,
+    ms: u64,
+) -> Result[(), Exit] waits {
+    let mut name = string.with_capacity(64)
+    string.push(mut name, "store-stall-")
+    let child = result.unwrap(host.mkdtemp(d, mut name))
+    let options = writer_opening(Directory, 2147483648u64, default_settings())
+    let mut db = result.unwrap(open(tasks, child, c, r, options))
+    let dictionary: std.codec.Codec[DiskAccount] = std.codec.of()
+    result.unwrap(law_table(mut db, "accounts", std.codec.key_u64(), dictionary))
+    let t = result.unwrap(table(mut db, "accounts", std.codec.key_u64(), dictionary))
+    let mut first = 0u64
+    while first < DISK_STALL_ROWS limit DISK_STALL_ROWS {
+        disk_stall_put(mut db, t, first, 0)
+        first += DISK_STALL_BATCH
+    }
+    let seeded = result.unwrap(checkpoint(mut db))
+    result.unwrap(durable(mut db, seeded))
+    let held = snapshot(db)
+    let until = host.mono_ns(c) + ms * 1000000
+    let mut reading: List[Task[List[u64]]] = list.new()
+    for i in 0 .. readers {
+        let input = DiskStallReader(
+            handle: result.unwrap(reader(db)),
+            held: clone(held),
+            t: copy_env(t),
+            c,
+            seed: i * 7919 + 1,
+            until,
+        )
+        list.push(mut reading, task.spawn(tasks, bytes 4194304, take input, disk_stall_read))
+    }
+    let ticking = task.spawn(tasks, bytes 4194304, DiskStallTicker(c, until), disk_stall_tick)
+    let mut cuts: List[u64] = list.new()
+    let mut round = 1u64
+    while host.mono_ns(c) < until forever {
+        disk_stall_put(mut db, t, (round * DISK_STALL_BATCH) % DISK_STALL_ROWS, round)
+        let started = host.mono_ns(c)
+        let cut = result.unwrap(checkpoint(mut db))
+        result.unwrap(durable(mut db, cut))
+        list.push(mut cuts, host.mono_ns(c) - started)
+        round += 1
+    }
+    let ticks = result.unwrap(task.join(take ticking))
+    let mut late: List[u64] = list.new()
+    for take h in take reading {
+        for x in result.unwrap(task.join(take h)) {
+            list.push(mut late, x)
+        }
+    }
+    disk_stall_line(out, "READ", take late)
+    disk_stall_line(out, "TICK", take ticks)
+    disk_stall_line(out, "CUT", take cuts)
+    result.unwrap(close(take db))
+    Ok(())
+}
+
 // BL15's log@1 follower: polls at_least for each next version of main until it
 // applies `target`, then prints its poll count.
 fn disk_bench_bl15_follower(
@@ -588,6 +747,11 @@ fn disk_bench_body(
         let count_arg = option.unwrap(args.get(argv, 1))
         let commits: u64 = result.unwrap(int.parse(count_arg))
         return disk_bench_bl15(d, c, r, tasks, out, commits)
+    }
+    if mode == "BL15S" {
+        let readers: u64 = result.unwrap(int.parse(option.unwrap(args.get(argv, 1))))
+        let ms: u64 = result.unwrap(int.parse(option.unwrap(args.get(argv, 2))))
+        return disk_bench_bl15_stall(d, c, r, tasks, out, readers, ms)
     }
     if mode == "BL15F" {
         let name_arg = option.unwrap(args.get(argv, 1))
