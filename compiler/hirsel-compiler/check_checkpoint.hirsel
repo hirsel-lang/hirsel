@@ -4,12 +4,12 @@
 pub type Checkpoint: codec {
     context: Digest,
     bodies: List[Digest],
-    moves: List[u64],
+    moves: Map[u64, Map[u64, List[u32]]],
     rounds: List[(Digest, List[Bytes])]
 }
 
 pub fn no_checkpoint() -> Checkpoint {
-    Checkpoint(context: [0; 8], bodies: [], moves: [], rounds: [])
+    Checkpoint(context: [0; 8], bodies: [], moves: map.new(), rounds: [])
 }
 
 type Recording {
@@ -239,7 +239,7 @@ fn checkpoint_round(
     if n < list.len(r.previous.rounds)
         && r.previous.rounds[n].0 == input.key
         && list.len(r.previous.rounds[n].1) == workers {
-        r.moves_checked = list.contains(r.previous.moves, n)
+        r.moves_checked = ir.map_contains(r.previous.moves, n)
         input.strands = replace(mut r.previous.rounds[n].1, [])
     }
     input.limit = (CHECKPOINT_BYTES - r.bytes) / workers
@@ -262,21 +262,92 @@ fn end_checkpoint_round(mut r: Recording, key: Digest, take rows: List[Bytes]) {
     ir.push(mut r.next.rounds, (key, take rows))
 }
 
+fn tuple_node(m: source.syntax.Module, id: u32) -> bool {
+    match source.syntax.expr(m, source.syntax.ExprId(index: id)) {
+        Tuple(..) => true,
+        _ => false,
+    }
+}
+
 // A body can need fresh type discovery and still have the same move
 // obligations. Only a completed move pass on this ordered instance table
 // certifies them. Never reuse a provisional round's absence of errors.
-fn replay_moves(mut r: Recording, mut skip: List[bool]) {
+fn replay_moves(m: source.syntax.Module, mut c: Ctx, r: Recording, mut skip: List[bool]) {
+    if !r.enabled || !r.moves_checked || list.is_empty(r.next.rounds) {
+        return
+    }
+    let Some(views) = map.get(r.previous.moves, list.len(r.next.rounds) - 1) else {
+        return
+    }
+    for i in 0u64 .. list.len(skip) {
+        if i < list.len(r.changed) && r.changed[i] {
+            continue
+        }
+        if let Some(slots) = map.get(views, i) {
+            let nodes = checkpoint_nodes(m, i)
+            let mut valid = true
+            for slot in slots {
+                let j: u64 = int.widen(slot)
+                if j >= list.len(nodes.exprs) || !tuple_node(m, nodes.exprs[j]) {
+                    valid = false
+                    break
+                }
+            }
+            if !valid {
+                continue
+            }
+            for slot in slots {
+                c.kind[int.widen(nodes.exprs[int.widen(slot)])] = VIEW_BINDING
+            }
+        }
+        skip[i] = true
+    }
+}
+
+// Type columns are saved before the move walk marks tuple subjects as borrowed.
+// Keep those decisions with the move proof, relative to each body's traversal:
+// an edit in an earlier function can renumber every expression.
+fn save_moves(m: source.syntax.Module, c: Ctx, mut r: Recording, skip: List[bool]) {
     if !r.enabled || list.is_empty(r.next.rounds) {
         return
     }
-    ir.push(mut r.next.moves, list.len(r.next.rounds) - 1)
-    if r.moves_checked {
-        for i in 0u64 .. list.len(skip) {
-            if i >= list.len(r.changed) || !r.changed[i] {
-                skip[i] = true
+    let round = list.len(r.next.rounds) - 1
+    let mut views: Map[u64, List[u32]] = map.new()
+    r.bytes += 16
+    for i in 0u64 .. list.len(m.functions) {
+        let f = m.functions[i]
+        if f.generics.len > 0 && !f.codec_value || signature_only(f) {
+            continue
+        }
+        let mut slots: List[u32] = []
+        if skip[i] {
+            let Some(previous) = map.get(r.previous.moves, round) else {
+                continue
+            }
+            let Some(saved) = map.get(previous, i) else {
+                continue
+            }
+            slots = ir.dup(saved)
+        } else {
+            let nodes = checkpoint_nodes(m, i)
+            for j in 0u64 .. list.len(nodes.exprs) {
+                let e = nodes.exprs[j]
+                if c.kind[int.widen(e)] == VIEW_BINDING && tuple_node(m, e) {
+                    ir.push(mut slots, ir.narrow(j))
+                }
             }
         }
+        if !list.is_empty(slots) {
+            r.bytes += 16 + 4 * list.len(slots)
+            ir.map_insert(mut views, i, take slots)
+        }
     }
+    if r.bytes >= CHECKPOINT_BYTES {
+        r.enabled = false
+        r.next = no_checkpoint()
+        return
+    }
+    ir.map_insert(mut r.next.moves, round, take views)
 }
 
 type Strand {
