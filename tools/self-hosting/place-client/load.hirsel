@@ -1,0 +1,540 @@
+fn read_payload(_tx: store.Tx, _h: (), take arg: Bytes) -> Result[runner.Answer[Bytes], Capacity] {
+    Ok(runner.Answer(value: take arg, covers: runner.covers()))
+}
+
+fn echo_payload(take arg: Bytes) -> Result[Bytes, Capacity] {
+    Ok(take arg)
+}
+
+fn register(mut registry: runner.Registry[(), ()]) -> Result[(), runner.RegisterError] {
+    runner.compute(mut registry, code.describe(echo_payload), 65536, runner.DEFAULT_STEPS)?
+    runner.query(
+        mut registry,
+        code.describe(read_payload),
+        runner.slots(),
+        65536,
+        runner.DEFAULT_STEPS,
+    )
+}
+
+type LoadServer {
+    port: u16,
+    server: Task[u64],
+    peer: Option[(u16, Task[u64])],
+    head: Sender[runner.HeadInput],
+    orders: Latest[runner.PlaceOrder],
+    wire: Task[()],
+    owner: Task[()],
+}
+
+fn start_load_server(
+    n: Net,
+    tasks: Tasks,
+    clock: Clock,
+    random: Random,
+    telemetry: Telemetry,
+    paired: bool,
+) -> LoadServer waits {
+    let release = runner.ReleaseImage(digest: b"", revision: b"load", target: "fixture")
+    let manifest = result
+        .unwrap(runner.release_manifest(
+        take release,
+        code.describe(register),
+        code.describe(declare),
+        N_PLACE,
+    ))
+    let m = result.unwrap(evaluator.mcp_schema.decode_manifest(string.as_bytes(manifest)))
+    let (
+        upstream,
+        head,
+        orders,
+        wire,
+        owner,
+    ) = launch_place(
+        n,
+        tasks,
+        clock,
+        random,
+        telemetry,
+        m.target,
+        if paired {
+            2u64
+        } else {
+            1u64
+        },
+    )
+    let peer = if paired {
+        Some(load_bridge(n, tasks, clock, upstream, clone(manifest)))
+    } else {
+        None
+    }
+    let (port, take server) = load_bridge(n, tasks, clock, upstream, take manifest)
+    LoadServer(
+        port,
+        peer: take peer,
+        server: take server,
+        head: take head,
+        orders: take orders,
+        wire: take wire,
+        owner: take owner,
+    )
+}
+
+fn load_bridge(
+    n: Net,
+    tasks: Tasks,
+    clock: Clock,
+    upstream: Addr,
+    take manifest: String,
+) -> (u16, Task[u64]) waits {
+    let (take chain, take key, _) = proxy_cert_with_origin()
+    let (take listener, addr) = result.unwrap(host.listen(n, std.net.localhost(0), 2))
+    let (_, cut): (Sender[()], Receiver[()]) = channel.new(1)
+    let server = task.spawn(
+        tasks,
+        bytes 8388608,
+        Bridge(
+            steps: [Catalog, Tunnel],
+            listener: take listener,
+            upstream: Some(upstream),
+            manifest: take manifest,
+            network: n,
+            tasks,
+            clock,
+            key: take key,
+            chain: take chain,
+            cut: take cut,
+        ),
+        bridge,
+    )
+    (addr.port, take server)
+}
+
+fn finish_load_server(take job: LoadServer) waits {
+    let LoadServer(
+        server: take server,
+        peer: take peer,
+        head: take head,
+        orders: take orders,
+        wire: take wire,
+        owner: take owner,
+        ..,
+    ) = take job
+    match task.join(take server) {
+        Ok(opened) => assert(opened == 2),
+        Error(Failed(causes)) | Error(Cancelled(causes)) => {
+            fail(
+                "TLS: \(std.task.causes_text(causes)), Wire: \(child_status(take wire)), Head: \(child_status(take owner))",
+            )
+        },
+    }
+    if let Some((_, take other)) = take peer {
+        assert(result.unwrap(task.join(take other)) == 2)
+    }
+    result.unwrap(task.join(take wire))
+    runner.order_head(orders, head, false, false, true)
+    result.unwrap(task.join(take owner))
+}
+
+pub fn place_serve(
+    a: Args,
+    n: Net,
+    tasks: Tasks,
+    clock: Clock,
+    random: Random,
+    telemetry: Telemetry,
+    out: Stdout,
+) -> Result[(), ()] waits {
+    if args.len(a) > 1 || (args.len(a) == 1 && args.get(a, 0) != Some("--paired")) {
+        return Error(())
+    }
+    let job = start_load_server(n, tasks, clock, random, telemetry, args.len(a) == 1)
+    if let Some((port, _)) = job.peer {
+        say(out, "listening \(job.port) \(port)")?
+    } else {
+        say(out, "listening \(job.port)")?
+    }
+    finish_load_server(take job)
+    Ok(())
+}
+
+fn payload_template() -> Bytes {
+    let mut body: Bytes = list.with_capacity(1024)
+    std.codec.put_u64(mut body, 0u64)
+    for k in 8u64 .. 1024u64 {
+        list.push(mut body, int.truncate((k * 7 + 3) % 251))
+    }
+    let mut raw: Bytes = []
+    result.unwrap(std.codec.encode((std.codec.of() : std.codec.Codec[Bytes]), mut raw, body))
+    take raw
+}
+
+fn wire_payload(template: Bytes, i: u64) -> Bytes {
+    let mut raw = clone(template)
+    list.set_word_le(mut raw, list.len(template) - 1024, i)
+    take raw
+}
+
+type Control: key = Normal | Slow | Bounded | Cancel | Recover | Unaffected
+
+type Pending: key = Waiting | Withdrawn | Settled
+
+type Counts {
+    peak: u64,
+    queue_drops: u64,
+    cancelled: u64,
+    raced: u64,
+    refused: u64,
+    drain_ns: u64,
+    recovery_ns: u64,
+}
+
+type Offers {
+    counts: Counts,
+    template: Bytes,
+    start: u64,
+    next: u64,
+    outstanding: u64,
+    pending: List[Pending],
+    stats: Stats,
+}
+
+fn settle(mut offers: Offers, i: u64) -> bool {
+    if i >= offers.next || offers.pending[i] == Settled {
+        fail("duplicate or unrequested response")
+    }
+    let cancelled = offers.pending[i] == Withdrawn
+    offers.pending[i] = Settled
+    if cancelled {
+        offers.counts.raced += 1
+    } else {
+        offers.outstanding -= 1
+    }
+    !cancelled
+}
+
+fn refused(mut offers: Offers, s: Spec, i: u64) {
+    if i >= total(s) {
+        fail("recovery probe refused")
+    }
+    offers.counts.refused += 1
+    if settle(mut offers, i) {
+        note_drop(mut offers.stats, s, i)
+    }
+}
+
+fn received(mut offers: Offers, spec: Spec, i: u64, raw: Bytes, now: u64) {
+    let active = settle(mut offers, i)
+    let latency = since(now, offers.start + offset_ns(spec, i))
+    let mut expected = wire_payload(offers.template, i)
+    if spec.wrong {
+        let last = list.len(expected) - 1
+        expected[last] = expected[last] ^ 1u8
+    }
+    if !active || i == total(spec) {
+        assert(expected == raw)
+        return
+    }
+    if expected != raw {
+        if !counted(spec, i) {
+            fail("warmup response bytes differ from the request")
+        }
+        note_reply(mut offers.stats, spec, i, false, latency)
+    } else if latency > DROP_NS {
+        note_drop(mut offers.stats, spec, i)
+    } else {
+        note_reply(mut offers.stats, spec, i, true, latency)
+    }
+}
+
+fn receive_batch(mut offers: Offers, s: Spec, c: Conn, frame: runner.Frame, now: u64) waits {
+    if let Ended(id, Refused(Overloaded)) = frame {
+        assert(s.mode == "wire" && id > 0)
+        refused(mut offers, s, int.widen(id) - 1)
+        return
+    }
+    if let Reset(..) = frame {
+        fail("Wire reset during load: resets=1 retries=0")
+    }
+    let Batch(_, _, _, groups, done, locals, queued, ..) = frame else {
+        fail("unexpected Wire response")
+    }
+    assert(list.is_empty(locals) && list.is_empty(queued))
+    for group in groups {
+        let Complete(id, raw, rows, _) = group else {
+            fail("expected complete query image")
+        }
+        assert(s.mode == "wire" && id > 0 && list.is_empty(rows))
+        let i: u64 = int.widen(id) - 1
+        let withdrawn = i < offers.next && offers.pending[i] == Withdrawn
+        received(mut offers, s, i, raw, now)
+        if !withdrawn {
+            runner.wire_client.send_frame(c, Unsubscribe(id))
+        }
+    }
+    for answer in done {
+        assert(s.mode == "place" && answer.stream.t == c.stream.t && answer.p == 0)
+        let i = answer.stream.n ^ c.stream.n
+        match answer.outcome {
+            Returned(raw) => received(mut offers, s, i, raw, now),
+            Refused(Overloaded) => refused(mut offers, s, i),
+            _ => fail("unexpected Place outcome"),
+        }
+    }
+}
+
+fn issue(mut offers: Offers, c: Conn, s: Spec, control: Control) waits {
+    let i = offers.next
+    let limit = if control == Bounded {
+        1u64
+    } else {
+        128u64
+    }
+    if offers.outstanding >= limit {
+        offers.counts.queue_drops += 1
+        note_drop(mut offers.stats, s, i)
+        list.push(mut offers.pending, Settled)
+    } else {
+        let raw = wire_payload(offers.template, i)
+        if s.mode == "wire" {
+            result.unwrap(subscribe(c, int.narrow(i + 1), 0, raw))
+        } else {
+            let stream = store.StreamId(t: c.stream.t, n: c.stream.n ^ i)
+            result.unwrap(runner.wire_client.try_send_call(c, stream, 0, 0, 1000, take raw))
+        }
+        if control == Cancel && counted(s, i) && i % 16 == 0 {
+            runner.wire_client.send_frame(c, Unsubscribe(int.narrow(i + 1)))
+            offers.counts.cancelled += 1
+            note_drop(mut offers.stats, s, i)
+            list.push(mut offers.pending, Withdrawn)
+        } else {
+            offers.outstanding += 1
+            offers.counts.peak = order.max(offers.counts.peak, offers.outstanding)
+            list.push(mut offers.pending, Waiting)
+        }
+    }
+    offers.next += 1
+}
+
+fn drive(h: Host, c: Conn, s: Spec, control: Control) -> (Stats, Counts) waits {
+    let count = total(s)
+    let pending: List[Pending] = list.with_capacity(count)
+    let mut offers = Offers(
+        counts: Counts(
+            peak: 0,
+            queue_drops: 0,
+            cancelled: 0,
+            raced: 0,
+            refused: 0,
+            drain_ns: 0,
+            recovery_ns: 0,
+        ),
+        template: payload_template(),
+        start: host.mono_ns(h.clock),
+        next: 0,
+        outstanding: 0,
+        pending: take pending,
+        stats: Stats(
+            sent: 0,
+            replied: 0,
+            matched: 0,
+            mismatched: 0,
+            dropped: 0,
+            delivered: 0,
+            late: 0,
+            max_lag: 0,
+            total_sent: 0,
+            total_replied: 0,
+            latencies: list.with_capacity(count),
+        ),
+    )
+    let end = offers.start + offset_ns(s, count) + DROP_NS
+    let pause = offers.start + s.warmup_s * SECOND
+    let resume = pause + 100000000u64
+    let mut last_offer = offers.start
+    while offers.next < count || offers.outstanding > 0 {
+        let now = host.mono_ns(h.clock)
+        if now >= end {
+            break
+        }
+        let i = offers.next
+        let due = if i < count {
+            offers.start + offset_ns(s, i)
+        } else {
+            end
+        }
+        let paused = control == Slow && now >= pause && now < resume
+        if i < count && now >= due {
+            issue(mut offers, c, s, control)
+            last_offer = host.mono_ns(h.clock)
+            note_send(mut offers.stats, s, i, since(last_offer, due))
+            if paused {
+                continue
+            }
+        } else if paused {
+            host.sleep_until(h.clock, order.min(due, resume))
+            continue
+        } else if offers.outstanding == 0 {
+            host.sleep_until(h.clock, due)
+            continue
+        } else {
+            let timer = runner.wire_client.alarm(c, h.tasks, h.clock, due, due)
+            let event = runner.wire_client.wait(c)
+            let _ = task.cancel_join(take timer)
+            match event {
+                Got(frame, _) => receive_batch(mut offers, s, c, frame, host.mono_ns(h.clock)),
+                Woke(_) => (),
+                Gone => fail("Wire session closed during load"),
+            }
+        }
+        while let Ok(take frame) = runner.wire_client.try_next(c) {
+            receive_batch(mut offers, s, c, frame, host.mono_ns(h.clock))
+        }
+    }
+    if offers.next != count {
+        fail("client could not issue the offered load")
+    }
+    if offers.outstanding != 0 {
+        fail("load failed to drain")
+    }
+    let drained = host.mono_ns(h.clock)
+    offers.counts.drain_ns = since(drained, last_offer)
+    if control == Recover {
+        issue(mut offers, c, s, Normal)
+        while offers.outstanding != 0 {
+            let Ok(Some(take frame)) = next_frame(h, c, Some(drained + DROP_NS)) else {
+                fail("recovery probe timeout")
+            }
+            receive_batch(mut offers, s, c, frame, host.mono_ns(h.clock))
+        }
+        offers.counts.recovery_ns = since(host.mono_ns(h.clock), drained)
+        assert(offers.counts.recovery_ns <= DROP_NS)
+    }
+    assert(runner.wire_client.settle_idle(c, h.tasks, h.clock, host.mono_ns(h.clock) + DROP_NS))
+    if control == Unaffected {
+        assert(offers.stats.dropped == 0 && offers.stats.mismatched == 0)
+    }
+    let Offers(stats: take stats, counts, ..) = take offers
+    (take stats, counts)
+}
+
+fn load_number(a: Args, i: u64) -> u64 {
+    result.unwrap(int.parse::[u64](option.unwrap(args.get(a, i))))
+}
+
+pub fn place_load(
+    a: Args,
+    n: Net,
+    tasks: Tasks,
+    clock: Clock,
+    random: Random,
+    out: Stdout,
+    err: Stderr,
+) -> Result[(), ()] waits {
+    if args.len(a) != 5 && args.len(a) != 6 {
+        let _ = stderr.write_line(
+            err,
+            "usage: place_load wire|place PORT RPS DURATION_S WARMUP_S [--expect-wrong|--slow|--bounded|--cancel|--recover|--unaffected]",
+        )
+        return Error(())
+    }
+    let mode = option.unwrap(args.get(a, 0))
+    let port = load_number(a, 1)
+    let rate = load_number(a, 2)
+    let duration_s = load_number(a, 3)
+    let warmup_s = load_number(a, 4)
+    let control: Control = match args.get(a, 5) {
+        None | Some("--expect-wrong") => Normal,
+        Some("--slow") => Slow,
+        Some("--bounded") => Bounded,
+        Some("--cancel") if mode == "wire" => Cancel,
+        Some("--recover") => Recover,
+        Some("--unaffected") => Unaffected,
+        _ => return Error(()),
+    }
+    let wrong = args.get(a, 5) == Some("--expect-wrong")
+    if (mode != "place" && mode != "wire")
+        || port == 0
+        || port > 65535
+        || rate == 0
+        || rate > 1000000
+        || duration_s > 3600
+        || rate * duration_s > 10000000
+        || warmup_s >= duration_s {
+        return Error(())
+    }
+    let spec = Spec(
+        mode: clone(mode),
+        port: int.narrow(port),
+        rate,
+        duration_s,
+        warmup_s,
+        reply: 1024,
+        pin: "",
+        conns: 1,
+        wrong,
+    )
+    let (stats, counts) = run_load(n, tasks, clock, random, spec, control)
+    let _ = stderr.write_line(
+        err, "TLS1.3 http/1.1 TLS_AES_256_GCM_SHA384 full peak=\(counts.peak) submitted=\(stats.total_sent - counts.queue_drops) queue_drops=\(counts.queue_drops) cancelled=\(counts.cancelled) raced=\(counts.raced) overloaded=\(counts.refused) resets=0 retries=0 outstanding=0 drain_ns=\(counts.drain_ns) recovery_ns=\(counts.recovery_ns)",
+    )
+    if stats.mismatched != 0 {
+        let _ = stderr.write_line(err, "response bytes differ from the request")
+        return Error(())
+    }
+    assert(stats.matched > 0)
+    let mut reported = take spec
+    if control != Normal {
+        reported.mode = "\(mode)\(option.unwrap(args.get(a,5)))"
+    } else if counts.queue_drops != 0 {
+        reported.mode = "\(mode)--client-queue-full"
+    }
+    report(out, reported, stats)
+}
+
+fn run_load(
+    n: Net,
+    tasks: Tasks,
+    clock: Clock,
+    random: Random,
+    spec: Spec,
+    control: Control,
+) -> (Stats, Counts) waits {
+    let port = spec.port
+    let (_, _, take roots) = proxy_cert_with_origin()
+    let h = Host(
+        tasks,
+        random,
+        clock,
+        network: n,
+        trust: Roots(take roots),
+        profile: BridgeHybrid1,
+        timeout: 10000,
+        url: "wss://127.0.0.1:\(port)/hirsel",
+        credential: Some(b"loopback"),
+    )
+    let m = match catalog(h) {
+        Ok(take raw) => result.unwrap(evaluator.mcp_schema.decode_manifest(raw)),
+        Error(why) => fail(why),
+    }
+    let entry = if spec.mode == "place" {
+        "main/echo_payload"
+    } else {
+        "main/read_payload"
+    }
+    let Some(i) = cli.place_description.entry_index(m, entry) else {
+        fail("missing payload entry")
+    }
+    let need = match want(m.entries[i]) {
+        Ok(take w) => take w,
+        Error(why) => fail(why),
+    }
+    let c = match connect(h, m, [take need], None) {
+        Ok(take connection) => take connection,
+        Error(why) => fail(why),
+    }
+    let (take stats, counts) = drive(h, c, spec, control)
+    assert(runner.wire_client.close(take c))
+    assert(stats.sent == stats.matched + stats.mismatched + stats.dropped)
+    (take stats, counts)
+}
