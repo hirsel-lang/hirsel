@@ -83,39 +83,99 @@ fn demand_constant(m: source.syntax.Module, mut walk: DeclarationWalk, row: u64)
     ir.push(mut walk.pending, (k.unit, k.ty))
 }
 
-fn demand_body(
-    m: source.syntax.Module,
-    c: Checked,
-    mut walk: DeclarationWalk,
-    unit: u32,
-    nodes: BodyNodes,
-) {
+const REACH_TYPE: u8 = 0
+
+fn reach_row(mut out: Bytes, kind: u8, id: u32) {
+    ir.put_byte(mut out, kind)
+    ir.put_word_le(mut out, id)
+}
+
+fn reach_type(mut out: Bytes, unit: u32, t: source.syntax.TypeId) {
+    reach_row(mut out, REACH_TYPE, t.index)
+    ir.put_word_le(mut out, unit)
+    ir.put_word_le(mut out, t.anchor)
+}
+
+fn body_demands(m: source.syntax.Module, c: Checked, unit: u32, nodes: BodyNodes, mut out: Bytes) {
     for id in nodes.stmts {
         if let Let(ty: Some(t), ..) = m.stmts[int.widen(id)] {
-            ir.push(mut walk.pending, (unit, t))
+            reach_type(mut out, unit, t)
         }
     }
     for id in nodes.exprs {
         let i: u64 = int.widen(id)
         let kind = c.kind[i]
         if kind == FUNCTION || kind == FUNCTION_VALUE {
-            demand_function(m, mut walk, int.widen(c.target[i]))
-        } else if kind == CONSTANT {
-            demand_constant(m, mut walk, int.widen(c.target[i]))
-        } else if kind == RECORD {
-            demand_type(m, mut walk, RecordDecl(c.target[i]))
+            reach_row(mut out, FUNCTION, c.target[i])
+        } else if kind == CONSTANT || kind == RECORD {
+            reach_row(mut out, kind, c.target[i])
         } else if kind == VARIANT || kind == MAPPED_VARIANT {
             if let types.SumOf(s) = c.tys[int.widen(c.types[i])] {
-                demand_type(m, mut walk, SumDecl(s))
+                reach_row(mut out, VARIANT, s)
             }
         }
         match source.syntax.expr(m, source.syntax.ExprId(index: id)) {
-            Ascribe(ty: t, ..) | SizeOf(ty: t, ..) => ir.push(mut walk.pending, (unit, t)),
+            Ascribe(ty: t, ..) | SizeOf(ty: t, ..) => reach_type(mut out, unit, t),
             Explicit(types: r, ..) => for j in low(r) .. high(r) {
-                ir.push(mut walk.pending, (unit, m.type_args[j]))
+                reach_type(mut out, unit, m.type_args[j])
             },
-            Closure(params: ps, result: res, ..) => demand_signature(m, mut walk, unit, ps, res),
+            Closure(params: ps, result: res, ..) => {
+                for j in low(ps) .. high(ps) {
+                    reach_type(mut out, unit, m.params[j].ty)
+                }
+                if let Some(t) = res {
+                    reach_type(mut out, unit, t)
+                }
+            },
             _ => (),
+        }
+    }
+}
+
+fn reach_chunk(
+    m: source.syntax.Module,
+    c: Checked,
+    jobs: List[u64],
+    start: u64,
+    end: u64,
+) -> Bytes {
+    let mut out: Bytes = []
+    for q in start .. end {
+        let i = jobs[q]
+        let f = m.functions[i]
+        reach_row(mut out, FUNCTION, ir.narrow(i))
+        if !signature_only(f) {
+            if i < list.len(c.body_nodes) {
+                if let Some(nodes) = view c.body_nodes[i] {
+                    body_demands(m, c, f.unit, nodes, mut out)
+                    continue
+                }
+            }
+            body_demands(m, c, f.unit, checkpoint_nodes(m, i), mut out)
+        }
+    }
+    take out
+}
+
+fn apply_demands(m: source.syntax.Module, mut walk: DeclarationWalk, data: Bytes) {
+    let mut at = 0u64
+    while at < list.len(data) {
+        let kind = data[at]
+        let id: u32 = ir.word_le(data, at + 1)
+        at += 5
+        if kind == FUNCTION {
+            demand_function(m, mut walk, int.widen(id))
+        } else if kind == CONSTANT {
+            demand_constant(m, mut walk, int.widen(id))
+        } else if kind == RECORD {
+            demand_type(m, mut walk, RecordDecl(id))
+        } else if kind == VARIANT {
+            demand_type(m, mut walk, SumDecl(id))
+        } else {
+            let unit: u32 = ir.word_le(data, at)
+            let anchor: u32 = ir.word_le(data, at + 4)
+            at += 8
+            ir.push(mut walk.pending, (unit, source.syntax.TypeId(index: id, anchor: anchor)))
         }
     }
 }
@@ -131,35 +191,30 @@ pub fn build_reach(m: source.syntax.Module, c: Checked, emitted: Map[u32, u64]) 
             demand_constant(m, mut walk, i)
         }
     }
+    let mut jobs: List[u64] = []
     for i in 0u64 .. list.len(m.functions) {
-        if ir.map_get(emitted, ir.narrow(i)) == None {
-            continue
-        }
-        demand_function(m, mut walk, i)
-        let f = m.functions[i]
-        if signature_only(f) {
-            continue
-        }
-        ir.map_insert(mut bodies, f.name, true)
-        if i < list.len(c.body_nodes) {
-            if let Some(nodes) = view c.body_nodes[i] {
-                demand_body(m, c, mut walk, f.unit, nodes)
-                continue
+        if ir.map_get(emitted, ir.narrow(i)) != None {
+            ir.push(mut jobs, i)
+            if !signature_only(m.functions[i]) {
+                ir.map_insert(mut bodies, m.functions[i].name, true)
             }
         }
-        let mut nodes = BodyNodes(
-            arguments: ir.empty_list(),
-            structure: [0u32; 8],
-            first_token: 0,
-            formats: ir.empty_list(),
-            exprs: ir.empty_list(),
-            stmts: ir.empty_list(),
-            pats: ir.empty_list(),
-            pat_fields: ir.empty_list(),
-            args: ir.empty_list(),
-        )
-        walk_expr_nodes(m, mut nodes, f.body)
-        demand_body(m, c, mut walk, f.unit, nodes)
+    }
+    // A generic's first use selects which signature is visited. Contiguous
+    // chunks replay in source order before the shared type closure.
+    let count = list.len(jobs)
+    let workers = native.worker_count(count)
+    if let Some(take chunks) = native.par_map(
+        workers,
+        scoped fn(w: u64) -> Bytes {
+            reach_chunk(m, c, jobs, count * w / workers, count * (w + 1) / workers)
+        },
+    ) {
+        for chunk in view chunks {
+            apply_demands(m, mut walk, chunk)
+        }
+    } else {
+        apply_demands(m, mut walk, reach_chunk(m, c, jobs, 0, count))
     }
     while let Some((unit, t)) = ir.pop(mut walk.pending) {
         match source.syntax.type_expr_of(m, t) {
