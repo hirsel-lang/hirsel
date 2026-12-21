@@ -2,9 +2,9 @@
 
 Build from the checkout with `hirsel build compiler/hirsel-git-cli --release --output target/hirsel-git`. Run the resulting executable inside a repository or pass a relative directory with `-C`. The process receives its current directory, arguments and standard streams. It has no network or program execution grant.
 
-## Compatibility matrix v17
+## Compatibility matrix v18
 
-The comparison version is Git 2.43.0. Both SHA-1 and SHA-256 are supported. Raw paths in tree objects are preserved byte for byte with `-z`.
+The comparison versions are Git 2.43.0 and 2.53.0. Both SHA-1 and SHA-256 are supported. Raw paths in tree objects are preserved byte for byte with `-z`.
 
 | Command | Supported forms | Limits |
 | --- | --- | --- |
@@ -17,6 +17,7 @@ The comparison version is Git 2.43.0. Both SHA-1 and SHA-256 are supported. Raw 
 | `cat-file --batch-all-objects` | `--batch-check`, `--batch-check=%(objectname)`, optional `--unordered` or `-Z` | Metadata reads verify the complete object. The client buffers the output. |
 | `ls-files` | `-c`, `--cached`, `-s`, `--stage`, `-u`, `--unmerged`, `-z`, literal paths after `--` | Index versions 2 to 4 with checksums. Split and sparse indexes are unsupported. Index input and expanded path bytes each have a 128 MiB limit. |
 | `diff` | `--no-renames` with `--name-only` or `--name-status`, optional `-z`, and either two revisions or `--cached [REV]` / `--staged [REV]`. Literal paths follow `--`. | Compares two trees or compares a tree to the index. The staged form defaults to HEAD or the empty tree on an unborn branch. Equal subtrees are skipped in two-tree comparisons. The traversal permits 128 nested directories and 128 MiB of expanded tree paths. |
+| `update-ref` | `REF NEW [OLD]`, `-d REF [OLD]` or `--stdin` with repeated `start`, one `create`, `update` or `delete`, then `commit` on separate lines | Direct loose refs under `refs/heads/` and `refs/tags/` in bare repositories with basic local configuration. Refuses packed targets, linked worktrees, transaction hooks and affected reflogs. Stdin is buffered. Each commit is independent. |
 | `update-index` | `[--add] --cacheinfo MODE,OID,PATH`, three separate arguments, or `--force-remove [--] PATH` | One literal path and full object ID. Refuses unresolved paths, file/directory conflicts and extensions it cannot preserve. Invalidates derived caches. |
 | `write-tree` | Optional `--missing-ok`, `--prefix=DIR` | Writes trees from the staged index without changing the index or refs. Requires resolved entries. Skips intent-to-add entries. |
 | `for-each-ref` | Full ref names, directory prefixes, final `/*`, `--stdin`, the same reachability filters as `tag`, and `--format=` | Default output gives object ID, type and full ref. Annotated tags keep their own ID and type when their commit matches. |

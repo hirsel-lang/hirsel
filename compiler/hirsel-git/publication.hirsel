@@ -68,10 +68,15 @@ fn stage_ref(
     if current != expected {
         return Ok(Stale(take current))
     }
+    write_ref_lock(mut lock, desired)?
+    Ok(Applied)
+}
+
+fn write_ref_lock(mut lock: HostFile, desired: object.Id) -> Result[(), String] waits {
     let line = "\(object.hex(desired))\n"
     host.write(mut lock, string.as_bytes(line)) ?=> |_| "cannot write Git reference lock"
     host.sync(mut lock) ?=> |_| "cannot sync Git reference lock"
-    Ok(Applied)
+    Ok(())
 }
 
 pub fn publish(
@@ -100,8 +105,26 @@ pub fn publish(
         Error(_) => return Error("cannot acquire Git reference lock"),
     }
     let staged = stage_ref(repo, name, expected, desired, mut lock)
+    finish_ref(parent, leaf, adjacent, take lock, take staged, false)
+}
+
+fn finish_ref(
+    parent: Dir,
+    leaf: String,
+    adjacent: String,
+    take lock: HostFile,
+    take staged: Result[Publication, String],
+    delete: bool,
+) -> Result[Publication, String] waits {
     let closed = host.close(take lock)
     if let Ok(Applied) = view staged && result.is_ok(closed) {
+        if delete {
+            let removed = host.remove(parent, leaf)
+            host.remove(parent, adjacent) ?=> |_| "cannot remove Git reference lock"
+            host.sync_dir(parent) ?=> |_| "cannot sync Git reference directory"
+            removed ?=> |_| "cannot delete Git reference"
+            return Ok(Applied)
+        }
         if let Ok(()) = host.rename(parent, adjacent, leaf) {
             host.sync_dir(parent) ?=> |_| "Git reference renamed but directory sync failed"
             return Ok(Applied)
@@ -113,4 +136,141 @@ pub fn publish(
     host.sync_dir(parent) ?=> |_| "cannot sync Git reference directory"
     closed ?=> |_| "cannot close Git reference lock"
     take staged
+}
+
+pub type RefExpectation = Unconditional | Absent | At(object.Id)
+
+fn stage_edit(
+    mut repo: Repository,
+    name: String,
+    expected: RefExpectation,
+    desired: Option[object.Id],
+    mut packed: Option[PackedRefs],
+    mut lock: HostFile,
+) -> Result[Publication, String] waits {
+    let current = direct_from(repo, name, mut packed)?
+    match expected {
+        Unconditional => (),
+        Absent => {
+            if current != None {
+                return Error("cannot lock ref '\(name)': reference already exists")
+            }
+        },
+        At(want) => {
+            let Some(found) = view current else {
+                return Error("cannot lock ref '\(name)': unable to resolve reference '\(name)'")
+            }
+            if found != want {
+                return Error(
+                    "cannot lock ref '\(name)': is at \(object.hex(found)) but expected \(object.hex(want))",
+                )
+            }
+        },
+    }
+    if let Some(id) = desired {
+        let target = read(mut repo, id)?
+        if string.starts_with(name, "refs/heads/") && target.kind != Commit {
+            return Error(
+                "cannot update ref '\(name)': trying to write non-commit object \(object.hex(id)) to branch '\(name)'",
+            )
+        }
+    }
+    if desired == current {
+        return Ok(Already)
+    }
+    if let Some(id) = desired {
+        write_ref_lock(mut lock, id)?
+    }
+    Ok(Applied)
+}
+
+fn prune_ref_parents(root: Dir, name: String) -> Result[(), String] waits {
+    let mut end = string.byte_len(name)
+    while let Some(path) = std.path.parent(string.slice(name, 0, end)) {
+        if path == "refs/heads" || path == "refs/tags" {
+            break
+        }
+        // Protect the directory from becoming a loose ref between stat and remove.
+        let adjacent = "\(path).lock"
+        let Ok(take guard) = host.open(root, adjacent, CreateNew) else {
+            break
+        }
+        let removed = if let Ok(Stat(kind: Directory, ..)) = host.stat(root, path) {
+            result.is_ok(host.remove(root, path))
+        } else {
+            false
+        }
+        let closed = host.close(take guard)
+        host.remove(root, adjacent) ?=> |_| "cannot remove Git reference directory lock"
+        closed ?=> |_| "cannot close Git reference directory lock"
+        if !removed {
+            break
+        }
+        end = string.byte_len(path)
+    }
+    Ok(())
+}
+
+fn edit_loose(
+    mut repo: Repository,
+    name: String,
+    expected: RefExpectation,
+    desired: Option[object.Id],
+) -> Result[(), String] waits {
+    let rows = packed_refs(repo)?
+    let mut at = 0u64
+    while let Some((_, next)) = string.next_split(name, at, "/") {
+        let path = string.slice(name, 0, next - 1)
+        let pos = packed_start(rows, path)
+        if pos < list.len(rows.entries) && packed_name(rows, pos) == path {
+            return Error("cannot change packed Git reference \(path)")
+        }
+        at = next
+    }
+    let prefix = "\(name)/"
+    let pos = packed_start(rows, prefix)
+    if pos < list.len(rows.entries) && string.starts_with(packed_name(rows, pos), prefix) {
+        return Error("packed Git reference below \(name)")
+    }
+    let mut packed = Some(take rows)
+    let parent = durable_parent(repo.common, name)?
+    let leaf = std.path.name(name)
+    let adjacent = "\(leaf).lock"
+    let mut lock = host.open(parent, adjacent, CreateNew) ?=> |_| "cannot lock ref '\(name)'"
+    let staged = stage_edit(mut repo, name, expected, desired, mut packed, mut lock)
+    let _ = finish_ref(parent, leaf, adjacent, take lock, take staged, desired == None)?
+    if desired == None {
+        prune_ref_parents(repo.common, name)?
+    }
+    Ok(())
+}
+
+pub fn update_ref(
+    mut repo: Repository,
+    name: String,
+    expected: RefExpectation,
+    desired: Option[object.Id],
+) -> Result[(), String] waits {
+    let branch = string.starts_with(name, "refs/heads/")
+    if !valid_ref(name) || !branch && !string.starts_with(name, "refs/tags/") {
+        return Error("expected a full branch or tag name")
+    }
+    if !repo.bare_ref_writes {
+        return Error(
+            "reference updates require a bare repository without reflogs or custom configuration",
+        )
+    }
+    for path in ["hooks/reference-transaction", "worktrees", "logs/HEAD", "logs/\(name)"] {
+        let Error(NotFound) = host.stat(repo.common, path) else {
+            return Error("cannot update Git references with \(path)")
+        }
+    }
+    // A concurrent pack-refs must not recreate a removed loose ref.
+    let guard = host.open(repo.common, "packed-refs.lock", CreateNew)
+        ?=> |_| "cannot acquire Git packed reference lock"
+    let result = edit_loose(mut repo, name, expected, desired)
+    let closed = host.close(take guard)
+    host.remove(repo.common, "packed-refs.lock") ?=> |_| "cannot release Git packed reference lock"
+    closed ?=> |_| "cannot close Git packed reference lock"
+    take result
 }
