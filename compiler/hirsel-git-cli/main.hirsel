@@ -533,7 +533,96 @@ fn rev_list(
     Ok(string.into_bytes(take out))
 }
 
-fn run(d: Dir, words: List[String], input: Bytes) -> Result[Bytes, String] waits {
+type Diagnostics {
+    quiet: bool,
+    detail: Option[String],
+}
+
+fn rev_parse(
+    mut repo: git.repository.Repository,
+    words: List[String],
+    mut diagnostics: Diagnostics,
+) -> Result[Bytes, String] waits {
+    let mut verify = false
+    let mut quiet = false
+    let mut options = true
+    let mut fallback: Option[String] = None
+    let mut expression: Option[String] = None
+    let mut many = false
+    let mut i = 1u64
+    while i < list.len(words) {
+        let w = view words[i]
+        i += 1
+        if options && string.starts_with(w, "-") {
+            match w {
+                "--verify" => {
+                    verify = true
+                },
+                "-q" | "--quiet" => {
+                    quiet = true
+                },
+                "--end-of-options" => {
+                    options = false
+                },
+                "--default" => {
+                    if i == list.len(words) {
+                        return Error("--default requires an argument")
+                    }
+                    fallback = Some(clone(words[i]))
+                    i += 1
+                },
+                _ => return Error("unsupported rev-parse option '\(w)'"),
+            }
+        } else if expression == None {
+            expression = Some(clone(w))
+        } else {
+            many = true
+        }
+    }
+    if !verify && (quiet || fallback != None || many) {
+        return Error("expected rev-parse --verify")
+    }
+    diagnostics.quiet = verify && quiet
+    if expression == None {
+        expression = take fallback
+    }
+    let Some(name) = expression else {
+        return Error("Needed a single revision")
+    }
+    if many {
+        return Error("Needed a single revision")
+    }
+    let id = match git.repository.resolve_detailed(mut repo, name) {
+        Ok(take value) => take value,
+        Error(error) => {
+            if !verify {
+                return Error(git.repository.resolution_error(error))
+            }
+            match error {
+                TypeMismatch(expr, want, found) => {
+                    diagnostics
+                        .detail = Some(
+                        "\(expr): expected \(git.object.name(want)) type, but the object dereferences to \(git.object.name(found)) type",
+                    )
+                },
+                NotCommit(hex, found) => {
+                    diagnostics
+                        .detail = Some("object \(hex) is a \(git.object.name(found)), not a commit")
+                },
+                InvalidName(_) => (),
+            }
+            return Error("Needed a single revision")
+        },
+    }
+    Ok(string.into_bytes("\(git.object.hex(id))\n"))
+}
+
+fn dispatch(
+    d: Dir,
+    words: List[String],
+    input: Bytes,
+    mut diagnostics: Diagnostics,
+) -> Result[Bytes, String] waits {
     let n = list.len(words)
     if n == 0 {
         return Error("expected a Git command")
@@ -544,7 +633,7 @@ fn run(d: Dir, words: List[String], input: Bytes) -> Result[Bytes, String] waits
         } else {
             host.open_dir(d, words[1]) ?=> |_| "cannot change to '\(words[1])'"
         }
-        return run(root, list.slice(words, 2, n), input)
+        return dispatch(root, list.slice(words, 2, n), input, mut diagnostics)
     }
     if words[0] == "init" {
         return init(d, words)
@@ -592,13 +681,13 @@ fn run(d: Dir, words: List[String], input: Bytes) -> Result[Bytes, String] waits
         let tree = git.repository.read_tree(mut repo, words[n - 1])?
         return ls_tree(git.repository.format(repo), tree, n == 3)
     }
-    if words[0] == "rev-parse" && (n == 2 || n == 3 && words[1] == "--verify") {
-        let id = git.repository.resolve_object(mut repo, words[n - 1])?
-        return Ok(string.into_bytes("\(git.object.hex(id))\n"))
+    if words[0] == "rev-parse" {
+        return rev_parse(mut repo, words, mut diagnostics)
     }
     if words[0] != "cat-file" || n != 3 {
         return Error("unsupported Git arguments")
     }
+    diagnostics.quiet = words[1] == "-e"
     let id = git.repository.resolve_object(mut repo, words[2])?
     let obj = git.repository.read(mut repo, id)?
     let name = git.object.name(obj.kind)
@@ -630,13 +719,17 @@ pub fn main(argv: Args, input: Stdin, out: Stdout, err: Stderr, d: Dir) -> Resul
     if list.contains(words, "hash-object") && list.contains(words, "--stdin") {
         std.io.read_all(input, mut data) ?=> |_| Exit(status: 1)
     }
-    match run(d, words, data) {
+    let mut diagnostics = Diagnostics(quiet: false, detail: None)
+    match dispatch(d, words, data, mut diagnostics) {
         Ok(take raw) => {
             stdout.write_bytes(out, raw) ?=> |_| Exit(status: 1)
             Ok(())
         },
         Error(why) => {
-            if list.len(words) == 3 && words[0] == "cat-file" && words[1] == "-e" {
+            if let Some(detail) = diagnostics.detail {
+                let _ = stderr.write_line(err, "error: \(detail)")
+            }
+            if diagnostics.quiet {
                 return Error(Exit(status: 1))
             }
             let _ = stderr.write_line(err, "fatal: \(why)")
