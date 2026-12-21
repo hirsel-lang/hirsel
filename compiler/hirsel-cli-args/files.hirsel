@@ -1,5 +1,6 @@
 type Named {
     given: String,
+    at: String,
     layout: supplied.Layout
 }
 
@@ -250,21 +251,52 @@ fn resolve_layout(
     Ok(supplied.Program(Source))
 }
 
-pub fn run(d: Dir, input: Stdin, r: supplied.Request) -> render.Output waits {
-    let named = if r.data {
+/// Paths outside the working directory are read through `outside`, which opens a
+/// directory read-only, so they can only be checked.
+pub fn run(
+    d: Dir,
+    input: Stdin,
+    r: supplied.Request,
+    outside: scoped fn(String) -> Result[Dir, IoError] waits,
+) -> render.Output waits {
+    if !r.stdin || !list.is_empty(r.paths) {
+        return paths(d, r, outside)
+    }
+    match supplied.read_supplied(input) {
+        Some(data) => supplied.formatted(layout_of(r), r.check, take data),
+        None => render.unserved("fmt"),
+    }
+}
+
+fn layout_of(r: supplied.Request) -> supplied.Layout {
+    if r.data {
         supplied.Data()
     } else if r.signatures {
         supplied.Program(Signatures)
     } else {
         supplied.Program(Source)
     }
+}
+
+/// Formats or checks the named paths of `r`.
+pub fn paths(
+    d: Dir,
+    r: supplied.Request,
+    outside: scoped fn(String) -> Result[Dir, IoError] waits,
+) -> render.Output waits {
+    let named = layout_of(r)
     let mut inputs: List[Named] = list.new()
+    let mut away: List[Named] = list.new()
     for path in r.paths {
         let hdata = supplied.hdata_extension(path)
         if hdata && r.signatures {
             return supplied.refusal("data and signature modes are mutually exclusive")
         }
         let layout = if hdata { supplied.Data() } else { clone(named) }
+        if option.is_none(components(path)) {
+            list.push(mut away, Named(given: clone(path), at: clone(path), layout: layout))
+            continue
+        }
         if let supplied.Data() = layout {
             let Some((_, parts)) = components(path) else { return render.unserved("fmt") }
             if list.len(parts) == 0 { return supplied.refusal("data formatting requires files or --stdin") }
@@ -283,22 +315,53 @@ pub fn run(d: Dir, input: Stdin, r: supplied.Request) -> render.Output waits {
                 Error(_) => return render.unserved("fmt"),
             }
         }
-        list.push(mut inputs, Named(given: clone(path), layout: layout))
+        list.push(mut inputs, Named(given: clone(path), at: clone(path), layout: layout))
     }
-    if r.stdin {
-        if list.len(inputs) > 0 { return supplied.refusal("fmt --stdin takes no paths") }
-        return match supplied.read_supplied(input) {
-            Some(data) => supplied.formatted(named, r.check, take data),
-            None => render.unserved("fmt"),
-        }
-    }
-    if list.len(inputs) == 0 {
+    if r.stdin { return supplied.refusal("fmt --stdin takes no paths") }
+    if list.len(inputs) + list.len(away) == 0 {
         if let supplied.Data() = named {
             return supplied.refusal("data formatting requires files or --stdin")
         }
-        list.push(mut inputs, Named(given: ".", layout: named))
+        list.push(mut inputs, Named(given: ".", at: ".", layout: named))
     }
-    files(d, r.check, inputs)
+    let mut total = if list.is_empty(inputs) {
+        render.Output(status: 0, out: "", err: "")
+    } else {
+        files(d, r.check, inputs)
+    }
+    for n in away {
+        if !r.check {
+            return supplied.refusal("\(n.given): fmt rewrites only paths under the working directory; use --check")
+        }
+        let one = match outside(clone(n.given)) {
+            Ok(dir) => {
+                if let supplied.Data() = n.layout {
+                    return supplied.refusal("data formatting requires files or --stdin")
+                }
+                files(dir, true, [Named(given: clone(n.given), at: ".", layout: clone(n.layout))])
+            },
+            Error(_) => {
+                let b = string.as_bytes(n.given)
+                let mut slash = list.len(b)
+                for i in 0u64 .. list.len(b) {
+                    if b[i] == b'/' { slash = i }
+                }
+                let leaf = string.slice(n.given, slash + 1, list.len(b))
+                if slash == list.len(b) || leaf == ".." || leaf == "." || string.is_empty(leaf) {
+                    return supplied.refusal("\(n.given): No such file or directory (os error 2)")
+                }
+                let parent = if slash == 0 { "/" } else { string.slice(n.given, 0, slash) }
+                match outside(clone(parent)) {
+                    Ok(dir) => files(dir, true, [Named(given: clone(n.given), at: clone(leaf), layout: clone(n.layout))]),
+                    Error(e) => return supplied.refusal("\(n.given): \(io_text(e))"),
+                }
+            },
+        }
+        if one.status > total.status { total.status = one.status }
+        string.push(mut total.out, one.out)
+        string.push(mut total.err, one.err)
+    }
+    total
 }
 
 fn hirsel_extension(name: String) -> bool {
@@ -342,7 +405,7 @@ fn discover(d: Dir, root: Source, mut out: List[Source]) -> Result[(), render.Ou
 fn files(d: Dir, check: bool, inputs: List[Named]) -> render.Output waits {
     let mut sources: List[Source] = list.new()
     for n in inputs {
-        let Some((current, parts)) = components(n.given) else { return render.unserved("fmt") }
+        let Some((current, parts)) = components(n.at) else { return render.unserved("fmt") }
         let directory = list.len(parts) == 0 || match host.stat(d, joined(parts)) {
             Ok(meta) => match meta.kind {
                 Directory => true,
