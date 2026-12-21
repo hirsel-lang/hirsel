@@ -51,6 +51,7 @@ fn merge_cards(mut cards: Map[String, check.AuditCardInfo], incoming: List[check
 
 fn check_one_root(
     d: Dir,
+    mut reference: Option[check_revision.Reference],
     ws: AuditWorkspace,
     published: Map[String, AuditPublished],
     root_idx: u64,
@@ -240,7 +241,13 @@ fn check_one_root(
             for src in m.sources {
                 let (sp, smod) = view src
                 let rel = join_rel(m.dir_rel, sp)
-                let body = read_regular_bounded(d, rel, AUDIT_CONTENT_LIMIT)?
+                let body = dep_edit_cli.input_regular(
+                    d,
+                    mut reference,
+                    map.new(),
+                    rel,
+                    AUDIT_CONTENT_LIMIT,
+                )?
                 list.push(
                     mut sources,
                     check.AuditSourceInput(
@@ -255,7 +262,13 @@ fn check_one_root(
                 for src in m.test_sources {
                     let (sp, smod) = view src
                     let rel = join_rel(m.dir_rel, sp)
-                    let body = read_regular_bounded(d, rel, AUDIT_CONTENT_LIMIT)?
+                    let body = dep_edit_cli.input_regular(
+                        d,
+                        mut reference,
+                        map.new(),
+                        rel,
+                        AUDIT_CONTENT_LIMIT,
+                    )?
                     list.push(
                         mut sources,
                         check.AuditSourceInput(
@@ -630,79 +643,209 @@ fn collect_audited_from(
     Ok(take out)
 }
 
-pub fn serve(
-    d: Dir,
-    t: Dir,
-    commands: List[table.Command],
-    request: parse.Request,
-) -> render.Output waits {
-    let cmd = view commands[request.command]
-    let mut since_opt: Option[String] = None
-    let mut release = false
-    let mut locked = false
-    let mut frozen = false
-    let mut store_opt: Option[String] = None
-    let mut libraries_opt: Option[String] = None
-    let mut json = false
-    for opt in request.options {
-        let names = view cmd.options[opt.option].names
-        if opt_has_name(names, "--since") {
-            since_opt = clone(opt.value)
-        } else if opt_has_name(names, "--release") {
-            release = true
-        } else if opt_has_name(names, "--locked") {
-            locked = true
-        } else if opt_has_name(names, "--offline") {
-            // Standalone hirsel audit is always strictly offline (0 network grants).
+type Libraries = LocalRoot(String) | OtherRoot(Dir)
+
+type CheckedAudit {
+    ws: AuditWorkspace,
+    published: Map[String, AuditPublished],
+    root_ids: List[String],
+    root_set: Map[String, bool],
+    cards: Map[String, check.AuditCardInfo],
+    violations: List[check.AuditViolationInfo],
+}
+
+fn member_cards(inputs: CheckedAudit) -> Map[String, audit_diff.Card] {
+    let mut out: Map[String, audit_diff.Card] = map.new()
+    for id in inputs.root_ids {
+        let Some(card) = map.get(inputs.cards, id) else {
             continue
-        } else if opt_has_name(names, "--frozen") {
-            frozen = true
-        } else if opt_has_name(names, "--package-store") {
-            store_opt = clone(opt.value)
-        } else if opt_has_name(names, "--libraries") {
-            libraries_opt = clone(opt.value)
-        } else if opt_has_name(names, "--json") {
-            json = true
-        } else if opt_has_name(names, "-C") {
-            if let Some(val) = opt.value {
-                if !valid_setting_assignment(val) {
-                    return audit_error_output(
-                        Class(Invalid()),
-                        "invalid_input", "invalid setting assignment \"\(val)\"; expected KEY=VALUE",
-                        json,
-                    )
+        }
+        let mut exports: Map[String, audit_diff.Export] = map.new()
+        for e in card.exports {
+            map.insert(
+                mut exports,
+                clone(e.name),
+                audit_diff.Export(
+                    promise: e.promises_noalloc,
+                    reached: check.audit_grant_names(e.kinds_mask),
+                    takes: check.audit_carried_names(e.takes_mask),
+                    returns: check.audit_carried_names(e.returns_mask),
+                    provided: check.audit_grant_names(e.provided_mask),
+                    contained: [],
+                    witnesses: clone(e.witnesses),
+                    unresolved: clone(e.unresolved),
+                ),
+            )
+        }
+        map.insert(
+            mut out,
+            clone(id),
+            audit_diff.Card(
+                verdict: verdict_label(card),
+                unresolved: clone(card.unresolved),
+                exports: take exports,
+            ),
+        )
+    }
+    take out
+}
+
+fn child_name(parent: Dir, child: (u64, u64)) -> Result[String, String] waits {
+    let mut entries: List[std.dir.ByteEntry] = []
+    std.dir.list_components(parent, mut entries) ?=> |_| "cannot list repository parent"
+    for entry in entries {
+        if let Directory = entry.kind {
+            let Some(name) = string.view_utf8(std.dir.name_bytes(entry.name)) else {
+                continue
+            }
+            if let Ok(id) = driver_call.stat_dir(parent, name) {
+                if id == child {
+                    return Ok(clone(name))
                 }
             }
         }
     }
-    if let Some(rev) = since_opt {
-        return audit_error_output(
-            Class(Negative()),
-            "grant_missing", "cannot audit revision \(rev): reading git revisions requires git/Exec outside standalone hirsel grants",
-            json,
-        )
+    Error("cannot locate directory in repository parent")
+}
+
+fn enclosing_path(d: Dir) -> Result[String, String] waits {
+    let mut child = driver_call.stat_dir(d, ".") ?=> |_| "cannot identify working directory"
+    let mut up = ".."
+    let mut relative = ""
+    loop {
+        let (
+            parent,
+            dev,
+            ino,
+        ) = driver_call.open_readonly_dir(up) ?=> |_| "cannot open repository parent"
+        if child == (dev, ino) {
+            return Error("no enclosing Git repository")
+        }
+        let name = child_name(parent, child)?
+        relative = join_rel(name, relative)
+        match host.stat(parent, ".git") {
+            Ok(_) => return Ok(join_rel(up, relative)),
+            Error(NotFound) => (),
+            Error(_) => return Error("cannot inspect repository parent"),
+        }
+        child = (dev, ino)
+        string.push(mut up, "/..")
     }
-    let include_tests = !release
-    let require_lock = locked || frozen
-    let dir_given = match request.positional {
-        Some(p) => clone(p),
-        None => ".",
+}
+
+fn baseline(
+    d: Dir,
+    target: String,
+    rev: String,
+    libraries: Option[String],
+) -> Result[(check_revision.Reference, String, Option[Libraries]), String] waits {
+    let Some(rel) = norm_dir_rel(target) else {
+        return Error("invalid package directory")
     }
+    let path = if string.is_empty(rel) {
+        "."
+    } else {
+        take rel
+    }
+    let (
+        take pinned,
+        take old,
+    ) = check_revision.read_reference(
+        d,
+        path,
+        rev,
+        scoped fn(name: String) -> Result[Dir, String] waits {
+            let (dir, _, _) = driver_call.open_readonly_dir(name) ?=> |_| "cannot open \(name)"
+            Ok(dir)
+        },
+        scoped fn() -> Result[String, String] waits {
+            enclosing_path(d)
+        },
+    )?
+    let Some(lib) = view libraries else {
+        return Ok((take pinned, take old, None))
+    }
+    let mut root = clone(path)
+    let Some(parts) = new_common.components(old) else {
+        return Error("invalid repository path")
+    }
+    for _ in parts {
+        string.push(mut root, "/..")
+    }
+    let (
+        _,
+        root_dev,
+        root_ino,
+    ) = driver_call.open_readonly_dir(root) ?=> |_| "cannot open repository root"
+    let mut cursor = clone(lib)
+    let mut relative = ""
+    let (
+        lib_dir,
+        dev,
+        ino,
+    ) = driver_call.open_readonly_dir(cursor) ?=> |_| "cannot open library root \(lib)"
+    let mut child = (dev, ino)
+    while child != (root_dev, root_ino) {
+        string.push(mut cursor, "/..")
+        let (
+            parent,
+            pdev,
+            pino,
+        ) = driver_call.open_readonly_dir(cursor) ?=> |_| "cannot inspect library parent"
+        if child == (pdev, pino) {
+            return Ok((take pinned, take old, Some(OtherRoot(lib_dir))))
+        }
+        relative = join_rel(child_name(parent, child)?, relative)
+        child = (pdev, pino)
+    }
+    Ok((take pinned, take old, Some(LocalRoot(take relative))))
+}
+
+fn checked_audit(
+    d: Dir,
+    t: Dir,
+    mut reference: Option[check_revision.Reference],
+    dir_given: String,
+    include_tests: bool,
+    require_lock: bool,
+    store_opt: Option[String],
+    libraries_opt: Option[Libraries],
+    comparing: bool,
+    json: bool,
+) -> Result[CheckedAudit, render.Output] waits {
     let (
         take ws,
         take lock_name,
-    ) = match discover_workspace(d, dir_given, include_tests, require_lock, store_opt) {
+    ) = match discover_workspace(
+        d,
+        mut reference,
+        dir_given,
+        include_tests,
+        require_lock,
+        store_opt,
+    ) {
         Ok(take w) => take w,
         Error(
             take why,
-        ) => return audit_error_output(Class(Negative()), "package_check_failed", take why, json),
+        ) => return Error(audit_error_output(
+            Class(Negative()),
+            "package_check_failed",
+            take why,
+            json,
+        )),
     }
     let lock_rel = join_rel(ws.root_rel, lock_name)
-    let lock_bytes_opt = match read_optional_regular(d, lock_rel, source.hdata.limits().bytes) {
+    let lock_bytes_opt = match dep_edit_cli.input_optional(
+        d,
+        mut reference,
+        map.new(),
+        lock_rel,
+        source.hdata.limits().bytes,
+    ) {
         Ok(take r) => take r,
         Error(
             take why,
-        ) => return audit_error_output(Class(Negative()), "filesystem", take why, json),
+        ) => return Error(audit_error_output(Class(Negative()), "filesystem", take why, json)),
     }
     let mut lock_source_by_id: Map[String, String] = map.new()
     if let Some(take raw_lock) = take lock_bytes_opt {
@@ -710,30 +853,40 @@ pub fn serve(
             Ok(take r) => take r,
             Error(
                 take why,
-            ) => return audit_error_output(Class(Negative()), "data_invalid", take why, json),
+            ) => return Error(audit_error_output(
+                Class(Negative()),
+                "data_invalid",
+                take why,
+                json,
+            )),
         }
         for r in rows {
             map.insert(mut lock_source_by_id, clone(r.id), source.lock.display(r))
         }
     } else if require_lock {
-        return audit_error_output(
+        return Error(audit_error_output(
             Class(Negative()),
             "missing_file", "\(lock_rel) is missing under --locked/--frozen; run hirsel lock",
             json,
-        )
+        ))
     }
     // Determine root members to audit.
     let mut root_indices: List[u64] = list.new()
     let mut root_ids: List[String] = list.new()
     let mut root_set: Map[String, bool] = map.new()
-    match ws.selected_idx {
+    let selected = if comparing {
+        None
+    } else {
+        ws.selected_idx
+    }
+    match selected {
         Some(sel) => {
             list.push(mut root_indices, sel)
             list.push(mut root_ids, clone(ws.members[sel].id))
             map.insert(mut root_set, clone(ws.members[sel].id), true)
         },
         None => {
-            for i in 0u64 .. list.len(ws.members) {
+            for i in 0u64 .. ws.declared {
                 list.push(mut root_indices, i)
                 list.push(mut root_ids, clone(ws.members[i].id))
                 map.insert(mut root_set, clone(ws.members[i].id), true)
@@ -766,7 +919,7 @@ pub fn serve(
             Ok(sd) => sd,
             Error(
                 take why,
-            ) => return audit_error_output(Class(Negative()), "store", take why, json),
+            ) => return Error(audit_error_output(Class(Negative()), "store", take why, json)),
         }
     } else {
         None
@@ -816,16 +969,17 @@ pub fn serve(
         pq_at += 1
         if let Some(existing) = map.get(published, pid) {
             if !pkg_archive.digests_equal(existing.root, rd) {
-                return audit_error_output(
+                return Error(audit_error_output(
                     Class(Negative()),
                     "conflict", "\(pid): conflicting published roots in workspace",
                     json,
-                )
+                ))
             }
             continue
         }
         let loaded = match load_published_entry(
             d,
+            mut reference,
             store_dir,
             clone(libraries_opt),
             mdir,
@@ -838,12 +992,12 @@ pub fn serve(
             Ok(take p) => take p,
             Error(
                 take why,
-            ) => return audit_error_output(
+            ) => return Error(audit_error_output(
                 Class(Negative()),
                 "package_check_failed",
                 take why,
                 json,
-            ),
+            )),
         }
         for b in loaded.bindings {
             if b.tag == 0u8 {
@@ -861,22 +1015,37 @@ pub fn serve(
     }
     // Load frozen std@1.capture from toolchain dir `t` once.
     let mut std_bytes: Bytes = list.new()
-    let _ = std.file.read(t, mut std_bytes, "std@1.capture")
+    if let Error(_) = std.file.read(t, mut std_bytes, "std@1.capture") {
+        return Error(audit_error_output(
+            Class(Negative()),
+            "filesystem",
+            "cannot read std@1.capture",
+            json,
+        ))
+    }
     // Run in-process self-hosted check + authority card extraction for each root member.
     let mut cards: Map[String, check.AuditCardInfo] = map.new()
     let mut violations: List[check.AuditViolationInfo] = list.new()
     let mut seen_viol: Map[String, bool] = map.new()
     for ridx in root_indices {
-        let res = match check_one_root(d, ws, published, ridx, include_tests, std_bytes) {
+        let res = match check_one_root(
+            d,
+            mut reference,
+            ws,
+            published,
+            ridx,
+            include_tests,
+            std_bytes,
+        ) {
             Ok(take r) => take r,
             Error(
                 take why,
-            ) => return audit_error_output(
+            ) => return Error(audit_error_output(
                 Class(Negative()),
                 "package_check_failed",
                 take why,
                 json,
-            ),
+            )),
         }
         merge_cards(mut cards, res.cards)
         for v in res.violations {
@@ -886,6 +1055,143 @@ pub fn serve(
             }
         }
     }
+    Ok(CheckedAudit(
+        ws: take ws,
+        published: take published,
+        root_ids: take root_ids,
+        root_set: take root_set,
+        cards: take cards,
+        violations: take violations,
+    ))
+}
+
+pub fn serve(
+    d: Dir,
+    t: Dir,
+    commands: List[table.Command],
+    request: parse.Request,
+) -> render.Output waits {
+    let cmd = view commands[request.command]
+    let mut since_opt: Option[String] = None
+    let mut release = false
+    let mut locked = false
+    let mut frozen = false
+    let mut store_opt: Option[String] = None
+    let mut libraries_opt: Option[String] = None
+    let mut json = false
+    for opt in request.options {
+        let names = view cmd.options[opt.option].names
+        if opt_has_name(names, "--since") {
+            since_opt = clone(opt.value)
+        } else if opt_has_name(names, "--release") {
+            release = true
+        } else if opt_has_name(names, "--locked") {
+            locked = true
+        } else if opt_has_name(names, "--offline") {
+            // Standalone hirsel audit is always strictly offline (0 network grants).
+            continue
+        } else if opt_has_name(names, "--frozen") {
+            frozen = true
+        } else if opt_has_name(names, "--package-store") {
+            store_opt = clone(opt.value)
+        } else if opt_has_name(names, "--libraries") {
+            libraries_opt = clone(opt.value)
+        } else if opt_has_name(names, "--json") {
+            json = true
+        } else if opt_has_name(names, "-C") {
+            if let Some(val) = opt.value {
+                if !valid_setting_assignment(val) {
+                    return audit_error_output(
+                        Class(Invalid()),
+                        "invalid_input", "invalid setting assignment \"\(val)\"; expected KEY=VALUE",
+                        json,
+                    )
+                }
+            }
+        }
+    }
+    let include_tests = !release
+    let require_lock = locked || frozen
+    let dir_given = option.unwrap_or(clone(request.positional), ".")
+    let libraries: Option[Libraries] = match view libraries_opt {
+        None => None,
+        Some(path) => if let Some(rel) = norm_dir_rel(path) {
+            Some(LocalRoot(take rel))
+        } else {
+            match driver_call.open_readonly_dir(path) {
+                Ok((dir, _, _)) => Some(OtherRoot(dir)),
+                Error(
+                    _,
+                ) => return audit_error_output(
+                    Class(Negative()),
+                    "filesystem", "cannot open library root \(path)",
+                    json,
+                ),
+            }
+        },
+    }
+    let mut reference: Option[check_revision.Reference] = None
+    let live = match checked_audit(
+        d,
+        t,
+        mut reference,
+        dir_given,
+        include_tests,
+        require_lock,
+        store_opt,
+        libraries,
+        option.is_some(since_opt),
+        json,
+    ) {
+        Ok(take inputs) => take inputs,
+        Error(take failed) => return take failed,
+    }
+    if let Some(rev) = view since_opt {
+        let (
+            take pinned,
+            take path,
+            take previous,
+        ) = match baseline(d, dir_given, rev, libraries_opt) {
+            Ok(take pair) => take pair,
+            Error(
+                why,
+            ) => return audit_error_output(
+                Class(Invalid()),
+                "invalid_input", "cannot audit revision \(rev): \(why)",
+                json,
+            ),
+        }
+        reference = Some(take pinned)
+        let old = match checked_audit(
+            d,
+            t,
+            mut reference,
+            path,
+            include_tests,
+            require_lock,
+            store_opt,
+            previous,
+            true,
+            json,
+        ) {
+            Ok(take inputs) => take inputs,
+            Error(take failed) => return take failed,
+        }
+        let mut findings: List[String] = []
+        for v in live.violations {
+            list.push(mut findings, clone(v.message))
+        }
+        return audit_diff.report(rev, member_cards(old), member_cards(live), findings, json)
+    }
+    let CheckedAudit(
+        ws: take ws,
+        published: take published,
+        root_ids: take root_ids,
+        root_set: take root_set,
+        cards: take checked_cards,
+        violations: take violations,
+    ) = take live
+    let mut cards = take checked_cards
     // Compute audited set (transitive closure from roots, excluding toolchain).
     let audited = match collect_audited_from(ws, published, root_ids, root_set, include_tests) {
         Ok(take a) => take a,
