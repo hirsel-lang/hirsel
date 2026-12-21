@@ -1,0 +1,116 @@
+fn fixture(d: Dir) -> Result[(), String] waits {
+    for (
+        name,
+        value,
+    ) in [
+        ("endpoint", b"https://objects.example.test/\n"),
+        ("region", b"test1"),
+        ("bucket", b"artifacts"),
+        ("access_key_id", b"EXAMPLE\n"),
+        ("roots.pem", b"fixture roots"),
+        ("s3.addr", b"192.0.2.1:443\n"),
+    ] {
+        std.file.write(d, name, value) ?=> |_| "cannot write fixture"
+    }
+    Ok(())
+}
+
+@test
+fn depot_s3_requires_https_and_a_numeric_tls_peer(root: Dir) -> Result[(), String] waits {
+    let mut name = string.with_capacity(host.TEMP_NAME_SPARE_BYTES)
+    let d = std.dir.create_temp(root, mut name) ?=> |_| "cannot create fixture"
+    let output = depot_s3_requires_https_and_a_numeric_tls_peer_in(d)
+    std.dir.remove_all(root, name) ?=> |_| "cannot remove fixture"
+    take output
+}
+
+fn depot_s3_requires_https_and_a_numeric_tls_peer_in(d: Dir) -> Result[(), String] waits {
+    fixture(d)?
+    let c = load(host.read_only(d))?
+    assert(
+        c.name == "objects.example.test"
+            && c.address == result.unwrap(std.net.parse_addr("192.0.2.1:443")),
+    )
+    for (
+        file,
+        value,
+    ) in [
+        ("endpoint", b"http://objects.example.test"),
+        ("endpoint", b"https://user@objects.example.test"),
+        ("endpoint", b"https://objects.example.test/path"),
+        ("s3.addr", b"192.0.2.1:80"),
+        ("s3.addr", b"objects.example.test:443"),
+        ("bucket", b"../elsewhere"),
+        ("region", b"bad\nregion"),
+        ("access_key_id", b"id/other"),
+        ("roots.pem", b""),
+    ] {
+        let mut old: Bytes = []
+        std.file.read_bounded(d, mut old, file, 1024) ?=> |_| "cannot read fixture"
+        std.file.replace(d, file, value) ?=> |_| "cannot corrupt fixture"
+        assert(!result.is_ok(load(d)))
+        std.file.replace(d, file, old) ?=> |_| "cannot restore fixture"
+    }
+    Ok(())
+}
+
+// Known answers for the complete canonical requests, including both
+// conditional writes. Verify the actual HTTP encoder accepts each request.
+@test
+fn depot_s3_path_style_sigv4(root: Dir) -> Result[(), String] waits {
+    let mut name = string.with_capacity(host.TEMP_NAME_SPARE_BYTES)
+    let d = std.dir.create_temp(root, mut name) ?=> |_| "cannot create fixture"
+    let output = depot_s3_path_style_sigv4_in(d)
+    std.dir.remove_all(root, name) ?=> |_| "cannot remove fixture"
+    take output
+}
+
+fn depot_s3_path_style_sigv4_in(d: Dir) -> Result[(), String] waits {
+    fixture(d)?
+    let c = load(host.read_only(d))?
+    let key = result.unwrap(secret.seal(b"fixture-key", "kdf"))
+    let denied = result.unwrap(secret.seal(b"fixture-key", "mac"))
+    let Error(500) = signed_request(c, denied, 0, "p-abc", [], false, None) else {
+        fail("signed without derivation permission")
+    }
+    let vectors: List[
+        (bool, Option[String], String),
+    ] = [
+        (
+            false,
+            None,
+            "AWS4-HMAC-SHA256 Credential=EXAMPLE/19700101/test1/s3/aws4_request, SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature=95fb797dd3afb8442dde6b8366713b1fca019af6518f933fb7f1f7939b5ff388",
+        ),
+        (
+            true,
+            None,
+            "AWS4-HMAC-SHA256 Credential=EXAMPLE/19700101/test1/s3/aws4_request, SignedHeaders=host;if-none-match;x-amz-content-sha256;x-amz-date, Signature=5733e2f68ff6d816e3aed321e3372d3f24c54d65021ab7c56daaa3e314932ab5",
+        ),
+        (
+            true,
+            Some("\"old\""),
+            "AWS4-HMAC-SHA256 Credential=EXAMPLE/19700101/test1/s3/aws4_request, SignedHeaders=host;if-match;x-amz-content-sha256;x-amz-date, Signature=0010a6a7e40ec9c8a43845ae8f827d9700f43ff052a14ba25577688d14460205",
+        ),
+    ]
+    for (write, version, expected) in vectors {
+        let data = if write {
+            b"payload"
+        } else {
+            b""
+        }
+        let req = signed_request(c, key, 0, "p-abc", data, write, version) ?=> |_| "signing failed"
+        assert(req.target == "/artifacts/p-abc")
+        let h = view req.headers[list.len(req.headers) - 1]
+        assert(h.name == "authorization")
+        let std.http_client.Public(value) = view h.value else {
+            fail("missing signature")
+        }
+        assert(value == string.as_bytes(expected))
+        let mut wire_data: Bytes = list.with_capacity(std.http_client.HEAD_BYTES)
+        let _ = std.http_client.encode_request(mut wire_data, c.name, req) ?=> |_| "request refused"
+        let raw = option.unwrap(string.view_utf8(wire_data))
+        assert(string.contains(raw, "Host: objects.example.test\r\n"))
+        assert(string.contains(raw, expected))
+    }
+    Ok(())
+}

@@ -896,6 +896,7 @@ pub fn serve(
 }
 
 type Partition {
+    granted: bool,
     root: Inline[u8, 32],
     output: String,
     unit: bool,
@@ -909,44 +910,39 @@ fn remote_build(
     commands: List[table.Command],
     request: parse.Request,
     target: String,
+    limit: u64,
 ) -> Result[(Bytes, Option[Partition]), String] waits {
     if target != "x86_64-unknown-linux-gnu" {
         return Error("remote release requires x86-64 Linux")
     }
     let build = compiler_flags_core.package_build(commands, request, check.ENTRY_CHARGE, target)?
-    if !list.is_empty(build.grants)
-        || build.native.workers != None
+    if build.native.workers != None
         || build.instance_limit != None
         || !list.is_empty(request.arguments) {
-        return Error("remote release requires one grant-free executable")
+        return Error("remote release requires one executable without worker or instance overrides")
     }
     let path = option.unwrap_or(clone(request.positional), ".")
     let (capture, member, standard) = capture_sources(d, t, launcher, path, build.package_store)?
     let options = release.Options(
         target: clone(target),
         entry: clone(build.entry),
-        grants: [],
+        grants: clone(build.grants),
         root_limit: build.root_limit,
         n_place: None,
     )
     let plan = release.prepare(capture, member, standard, options)?
-    if option.is_some(plan.policy)
-        || !list.is_empty(plan.origin.settings.foreign)
-        || !list.is_empty(plan.c.signatures[int.widen(plan.entry)].params) {
-        return Error("remote release refuses host grants and foreign code")
-    }
-    let launch = release.launch(plan, b"")?
+    let launch = packed.assemble_dedicated.remote_launch(plan)?
     let groups = closed.normalized_program(plan.m, plan.c, plan.entry)?
     let pubn = release.emit_recipe_from_normalized(plan, take groups, b"")?
+    let closure = release.closure(pubn)
+    packed.assemble_dedicated.check_batch(list.len(closure), limit)?
     let mut batch = b"HIRBUILD\x01"
     list.append(mut batch, driver_call.compiler_pin_bytes())
-    list.append(mut batch, release.closure(pubn))
-    if list.len(batch) > 33554432 {
-        return Error("build batch exceeds 32 MiB")
-    }
+    list.append(mut batch, closure)
     Ok((
         take batch,
         Some(Partition(
+            granted: !list.is_empty(launch.grants),
             root: pubn.root,
             output: clone(build.output),
             unit: launch.unit,
@@ -1007,11 +1003,30 @@ fn serve_remote(
 ) -> render.Output waits {
     let role = view commands[request.command].name
     let mut origin = ""
+    let mut limit: Option[u64] = None
     let mut kept: List[parse.Given] = []
     for opt in request.options {
         let flag = view commands[request.command].options[opt.option].names[0]
         if flag == "--remote" {
             origin = option.unwrap_or(clone(opt.value), "")
+        } else if role == "build" && flag == "--set" {
+            let value = option.unwrap_or(clone(opt.value), "")
+            if let Some(n) = string.strip_prefix(value, "host.remote.batch_bytes=") {
+                limit = match packed.assemble_dedicated.batch_limit(limit, n) {
+                    Ok(count) => Some(count),
+                    Error(
+                        why,
+                    ) => return compiler_flags_core.invalid_output(
+                        role,
+                        "execute",
+                        json,
+                        Some("arguments"),
+                        why,
+                    ),
+                }
+            } else {
+                list.push(mut kept, clone(opt))
+            }
         } else if flag == "--opt-goal"
             || flag == "--debug-report-bytes"
             || flag == "--store"
@@ -1043,7 +1058,15 @@ fn serve_remote(
     let prepared = if let Some(test) = view plan {
         remote_test(d, t, launcher, local, test)
     } else {
-        remote_build(d, t, launcher, commands, local, target)
+        remote_build(
+            d,
+            t,
+            launcher,
+            commands,
+            local,
+            target,
+            option.unwrap_or(limit, packed.assemble_dedicated.BUILD_LIMIT),
+        )
     }
     let (take payload, take build) = match take prepared {
         Ok(take pair) => take pair,
@@ -1074,12 +1097,26 @@ fn serve_remote(
         return compiler_flags_core.blocked_remote_output(role, json, message)
     }
     if let Some(link) = view build {
-        let image = match packed.assemble_dedicated.link_partition(
-            link.root,
-            link.unit,
-            link.exit_status,
-            data,
-        ) {
+        let linked = if packed.assemble_dedicated.runtime_partition(data) {
+            let Ok((shell, _)) = prepared_run.load_tasks_shell(launcher) else {
+                return compiler_flags_core.blocked_remote_output(
+                    role,
+                    json,
+                    "missing trusted runtime shell",
+                )
+            }
+            packed.assemble_dedicated.link_runtime_partition(
+                link.root,
+                clone(list.slice(payload, 41, list.len(payload))),
+                data,
+                shell,
+            )
+        } else if link.granted {
+            Error("missing runtime partition for granted program")
+        } else {
+            packed.assemble_dedicated.link_partition(link.root, link.unit, link.exit_status, data)
+        }
+        let image = match take linked {
             Ok(take image) => take image,
             Error(why) => return compiler_flags_core.blocked_remote_output(role, json, why),
         }

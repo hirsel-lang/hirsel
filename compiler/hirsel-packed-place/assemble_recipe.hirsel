@@ -245,23 +245,81 @@ type Partition: codec {
     members: List[hcompiler.member.Member],
 }
 
-pub fn compile_partition(take closure: Bytes) -> Result[Bytes, String] {
-    if list.len(closure) < 42 || list.len(closure) > 33554432 {
-        return Error("invalid build closure")
+pub const BUILD_LIMIT: u64 = 134217728
+
+pub fn batch_limit(previous: Option[u64], value: String) -> Result[u64, String] {
+    if previous != None {
+        return Error("duplicate host.remote.batch_bytes")
     }
-    let mut root = [0u8; 32]
-    for i in 0u64 .. 32 {
-        root[i] = closure[10 + i]
+    let n = int.parse::[u64](value) ?=> |_| "invalid host.remote.batch_bytes"
+    if n == 0 || n > BUILD_LIMIT {
+        return Error("host.remote.batch_bytes must be 1..134217728")
     }
-    let limits = admission.publication.Limits(
-        recipe_bytes: 33554432,
+    Ok(n)
+}
+
+// Count the HIRBUILD version and the compiler digest before copying the closure.
+pub fn check_batch(size: u64, limit: u64) -> Result[(), String] {
+    if limit > BUILD_LIMIT || limit < 41 || size > limit - 41 {
+        return Error("build batch exceeds the \(limit) byte limit")
+    }
+    Ok(())
+}
+
+fn partition_limits() -> admission.publication.Limits {
+    admission.publication.Limits(
+        recipe_bytes: BUILD_LIMIT,
         closure_objects: 65536,
-        object_bytes: 33554432,
+        object_bytes: BUILD_LIMIT,
         decoded_bytes: 536870912,
         members: 65536,
         edges: 1048576,
         nesting: 128,
     )
+}
+
+// Grant declarations name the resources of the final program. No policy,
+// binding, key, directory contents or launch shell travels to the worker.
+fn portable_grant(kind: u8) -> bool {
+    match kind {
+        0 | 2 | 3 | 4 | 5 | 6 | 9 | 10 => true,
+        _ => false,
+    }
+}
+
+pub fn remote_launch(plan: hcompiler.release.Prepared) -> Result[hcompiler.release.Launch, String] {
+    if option.is_some(plan.policy) || !list.is_empty(plan.origin.settings.foreign) {
+        return Error("remote release refuses host policies and foreign code")
+    }
+    let launch = hcompiler.release.launch(plan, b"")?
+    let mut scoped_io = false
+    let mut streams = false
+    for g in launch.grants {
+        let hcompiler.release.Parameter(kind, ..) = view g else {
+            return Error("remote host policy")
+        }
+        if !portable_grant(kind) {
+            return Error("unsupported remote grant")
+        }
+        scoped_io = scoped_io || kind == 0 || kind == 3
+        streams = streams || kind == 4 || kind == 5 || kind == 6 || kind == 10
+    }
+    if scoped_io && streams || !streams && list.len(launch.grants) > 5 {
+        return Error("no remote shell for this combination of grants")
+    }
+    Ok(take launch)
+}
+
+pub fn compile_partition(take closure: Bytes) -> Result[Bytes, String] {
+    if list.len(closure) < 42 {
+        return Error("invalid build closure")
+    }
+    check_batch(list.len(closure), BUILD_LIMIT)?
+    let mut root = [0u8; 32]
+    for i in 0u64 .. 32 {
+        root[i] = closure[10 + i]
+    }
+    let limits = partition_limits()
     let mut d = admission.publication.debit(limits, root)
     let candidate = admission.publication.decode_recipe_bundle(take closure, mut d)
         ?=> |e| admission_error_text(e)
@@ -269,16 +327,44 @@ pub fn compile_partition(take closure: Bytes) -> Result[Bytes, String] {
     let recipe = view candidate.recipe
     if recipe.launch.target != "x86_64-unknown-linux-gnu"
         || recipe.launch.backend != 0
-        || !list.is_empty(recipe.values)
-        || !list.is_empty(recipe.launch.grants) {
+        || recipe.launch.sizing != None
+        || !list.is_empty(recipe.foreign_modules)
+        || !list.is_empty(recipe.archives) {
         return Error("unsupported remote release unit")
     }
+    for g in recipe.launch.grants {
+        if !portable_grant(g.kind)
+            || list.is_empty(g.values)
+            || g.policy != None
+            || option.is_some(g.archive) {
+            return Error("unsupported remote grant")
+        }
+    }
     let objects = objects_from_candidate(candidate, mut d) ?=> |e| error_text(e)
-    let (
-        entry,
-        take members,
-    ) = compile_members(root, recipe, objects, Serve, limits, hcompiler.member.X86_64Linux)
-        ?=> |e| error_text(e)
+    if list.is_empty(recipe.values) && list.is_empty(recipe.launch.grants) {
+        match compile_members(root, recipe, objects, Serve, limits, hcompiler.member.X86_64Linux) {
+            Ok((entry, take members)) => return encode_partition(root, entry, take members),
+            Error(RuntimeRequired)
+                | Error(CoreTranslateFailed(..))
+                | Error(UnsupportedConstruct(_)) => {},
+            Error(e) => return Error(error_text(e)),
+        }
+    }
+    // Runtime-dependent entries (including indirect Result returns) need
+    // the admitted closure. Return relocatable code, never a launch image.
+    let proc = runtime_process(candidate, take objects, false, mut d) ?=> |e| error_text(e)
+    let place_project.Process(image: take raw, ..) = take proc
+    let mut image = take raw
+    image.header.coreir = root
+    let hirsel_mod.Written(raw: take encoded, ..) = hirsel_mod.encode_owned(take image)?
+    Ok(take encoded)
+}
+
+fn encode_partition(
+    root: Inline[u8, 32],
+    entry: u32,
+    take members: List[hcompiler.member.Member],
+) -> Result[Bytes, String] {
     let c: std.codec.Codec[Partition] = std.codec.of()
     let mut out: Bytes = []
     std.codec.encode(c, mut out, Partition(root, entry, members: take members))
@@ -309,7 +395,13 @@ fn checked_partition(root: Inline[u8, 32], data: Bytes) -> Result[Partition, Str
 }
 
 pub fn validate_partition(root: Inline[u8, 32], data: Bytes) -> Result[(), String] {
-    let _ = checked_partition(root, data)?
+    if runtime_partition(data) {
+        let image = checked_module(root, data)?
+        let mut obj = object(clone(image.text), clone(image.data))
+        references(mut obj, image.imports, image.text_fixups, image.data_fixups)?
+    } else {
+        let _ = checked_partition(root, data)?
+    }
     Ok(())
 }
 
@@ -327,4 +419,93 @@ pub fn link_partition(
         take elf,
     ) = link_members(entry, take members, unit, exit_status) ?=> |e| error_text(e)
     Ok(take elf)
+}
+
+pub fn runtime_partition(data: Bytes) -> bool {
+    list.len(data) >= 8 && list.slice(data, 0, 8) == b"HIRMOD\x00\x03"
+}
+
+fn checked_module(root: Inline[u8, 32], data: Bytes) -> Result[hirsel_mod.Image, String] {
+    let image = hirsel_mod.read(data)?
+    if image.header.target != 0
+        || image.header.backend != hirsel_mod.DIRECT
+        || image.header.coreir != root
+        || image.header.density != hirsel_mod.EDIT
+        || image.header.abi != hirsel_mod.abi()
+        || list.is_empty(image.entries)
+        || image.entries[0].role != place_project.PROGRAM
+        || int.widen::[u32, u64](image.entries[0].text) >= list.len(image.text) {
+        return Error("invalid runtime partition")
+    }
+    for i in 1u64 .. list.len(image.entries) {
+        if image.entries[i].role != hirsel_mod.LOCAL_CALLABLE {
+            return Error("unexpected program export")
+        }
+    }
+    Ok(take image)
+}
+
+// All startup data comes from the client's original recipe. The signed
+// partition supplies only the Direct module for the exact program root.
+fn partition_process(
+    root: Inline[u8, 32],
+    take closure: Bytes,
+    data: Bytes,
+) -> Result[(admission.publication.Launch, place_project.Process), String] {
+    let image = checked_module(root, data)?
+    let mut d = admission.publication.debit(partition_limits(), root)
+    let candidate = admission.publication.decode_recipe_bundle(take closure, mut d)
+        ?=> |e| admission_error_text(e)
+    let reached = admission.publication.reached_program(candidate, mut d)
+        ?=> |e| admission_error_text(e)
+    let r = view candidate.recipe
+    let main = view r.exports[find_serve_export(r) ?=> |e| error_text(e)]
+    if reached.root != root
+        || image.entries[0].identity != place_project.member(main.target.identity) {
+        return Error("wrong partition entry")
+    }
+    let annex = admit_serving.entry_annex(candidate, reached.body, mut d)
+        ?=> |e| admission_error_text(e)
+    let Some(params) = view annex.parameters else {
+        return Error("missing startup parameters")
+    }
+    let entry = image.entries[0].text
+    Ok((
+        clone(r.launch),
+        place_project.Process(
+            image: take image,
+            entry,
+            activation: None,
+            revision: place_project.code_revision(main.target.address),
+            parameters: clone(params),
+            publication: None,
+        ),
+    ))
+}
+
+pub fn link_runtime_partition(
+    root: Inline[u8, 32],
+    take closure: Bytes,
+    data: Bytes,
+    shell: Bytes,
+) -> Result[Bytes, String] {
+    let (launch, proc) = partition_process(root, take closure, data)?
+    let opts = StartupOptions(
+        mode: Serve,
+        allowance: None,
+        source: None,
+        guest: None,
+        compiler_id: [0; 32],
+        exec_bases: [],
+    )
+    let (obj, start, entry) = process_object(launch, proc, opts) ?=> |e| error_text(e)
+    if start.units {
+        return Error("remote program requires a units shell")
+    }
+    let Some(
+        take image,
+    ) = shell_image(shell, hcompiler.member.X86_64Linux, obj, start, entry, launch)? else {
+        return Error("remote program requires a compatible runtime shell")
+    }
+    Ok(take image)
 }

@@ -1,0 +1,222 @@
+// The endpoint supplies the TLS identity and Host. The approved numeric
+// socket is separate, so the depot never needs a resolver grant.
+pub type Config {
+    name: String,
+    aws_region: String,
+    bucket: String,
+    id: String,
+    address: Addr,
+    trust: Trust,
+}
+
+fn label(value: String, dots: bool) -> bool {
+    if string.is_empty(value) || string.byte_len(value) > 253 {
+        return false
+    }
+    let mut n = 0u64
+    let mut dash = false
+    for b in string.as_bytes(value) {
+        if dots && b == b'.' {
+            if n == 0 || dash {
+                return false
+            }
+            n = 0
+            continue
+        }
+        dash = b == b'-'
+        if !(b >= b'a' && b <= b'z' || int.is_ascii_digit(b) || dash && n > 0) {
+            return false
+        }
+        n += 1
+        if n > 63 {
+            return false
+        }
+    }
+    n > 0 && !dash
+}
+
+pub fn load(d: Dir) -> Result[Config, String] waits {
+    let endpoint = fleet.setting(d, "endpoint")?
+    let Some(base) = string.strip_prefix(endpoint, "https://") else {
+        return Error("S3 requires HTTPS")
+    }
+    let name = if let Some(hostname) = string.strip_suffix(base, "/") {
+        clone(hostname)
+    } else {
+        clone(base)
+    }
+    let aws_region = fleet.setting(d, "region")?
+    let bucket = fleet.setting(d, "bucket")?
+    let id = fleet.setting(d, "access_key_id")?
+    let addr = std.net.parse_addr(fleet.setting(d, "s3.addr")?) ?=> |_| "invalid S3 address"
+    if addr.port != 443
+        || !label(name, true)
+        || !label(aws_region, false)
+        || !label(bucket, true)
+        || string.byte_len(bucket) < 3
+        || string.byte_len(bucket) > 63 {
+        return Error("invalid S3 endpoint, region or bucket")
+    }
+    for ch in string.as_bytes(id) {
+        if !(
+            ch >= b'A' && ch <= b'Z'
+                || ch >= b'a' && ch <= b'z'
+                || int.is_ascii_digit(ch)
+                || ch == b'-'
+                || ch == b'_'
+        ) {
+            return Error("invalid S3 key identifier")
+        }
+    }
+    let mut roots: Bytes = []
+    std.file.read_bounded(d, mut roots, "roots.pem", 1048576) ?=> |_| "cannot read S3 roots"
+    if list.is_empty(roots) {
+        return Error("empty S3 roots")
+    }
+    Ok(Config(
+        name: clone(name),
+        aws_region: take aws_region,
+        bucket: take bucket,
+        id: take id,
+        address: addr,
+        trust: Roots(take roots),
+    ))
+}
+
+fn timestamp(ms: u64) -> Result[(String, String), u16] {
+    let Some(t) = std.time.from_unix_ms(ms) else {
+        return Error(500)
+    }
+    let mut iso = ""
+    std.time.push_rfc3339(mut iso, t, 0, 0) ?=> |_| 500u16
+    let mut raw: Bytes = []
+    for ch in string.as_bytes(iso) {
+        if ch != b'-' && ch != b':' {
+            list.push(mut raw, ch)
+        }
+    }
+    let day = clone(option.unwrap(string.view_utf8(list.slice(raw, 0, 8))))
+    Ok((take day, result.unwrap(string.from_utf8(take raw))))
+}
+
+fn header(name: String, value: String) -> std.http_client.Header {
+    std.http_client.Header(name: clone(name), value: Public(clone(string.as_bytes(value))))
+}
+
+// Only store.backed supplies keys, which are flat ASCII p- and c- names.
+// Sign the conditional header as well as the payload, date and endpoint.
+fn signed_request(
+    c: Config,
+    key: Secret[Bytes],
+    ms: u64,
+    name: String,
+    data: Bytes,
+    write: bool,
+    version: Option[String],
+) -> Result[std.http_client.Request, u16] {
+    let method = if write {
+        "PUT"
+    } else {
+        "GET"
+    }
+    let path = "/\(c.bucket)/\(name)"
+    let (day, stamp) = timestamp(ms)?
+    let hash = std.sha256.hex(data)
+    let mut names = "host;"
+    let mut fields = "host:\(c.name)\n"
+    let mut headers: List[std.http_client.Header] = []
+    if write {
+        let (field, value) = match view version {
+            Some(tag) => ("if-match", clone(tag)),
+            None => ("if-none-match", "*"),
+        }
+        string.push(mut fields, "\(field):\(value)\n")
+        string.push(mut names, "\(field);")
+        list.push(mut headers, header(field, value))
+    }
+    string.push(mut names, "x-amz-content-sha256;x-amz-date")
+    string.push(mut fields, "x-amz-content-sha256:\(hash)\nx-amz-date:\(stamp)\n")
+    let canonical = "\(method)\n\(path)\n\n\(fields)\n\(names)\n\(hash)"
+    let scope = "\(day)/\(c.aws_region)/s3/aws4_request"
+    let digest = std.sha256.hex(string.as_bytes(canonical))
+    let message = "AWS4-HMAC-SHA256\n\(stamp)\n\(scope)\n\(digest)"
+    let date_key = secret.derive_hmac_sha256(key, b"AWS4", string.as_bytes(day), "kdf")
+        ?=> |_| 500u16
+    let regional = secret.derive_hmac_sha256(date_key, b"", string.as_bytes(c.aws_region), "kdf")
+        ?=> |_| 500u16
+    let service_key = secret.derive_hmac_sha256(regional, b"", b"s3", "kdf") ?=> |_| 500u16
+    let signing = secret.derive_hmac_sha256(service_key, b"", b"aws4_request", "mac") ?=> |_| 500u16
+    let mac = secret.hmac_sha256(signing, string.as_bytes(message)) ?=> |_| 500u16
+    let sig = std.hex.encode(bytebuf.view_inline(mac, 0, 32))
+    let auth = "AWS4-HMAC-SHA256 Credential=\(c.id)/\(scope), SignedHeaders=\(names), Signature=\(sig)"
+    list.push(mut headers, header("x-amz-content-sha256", hash))
+    list.push(mut headers, header("x-amz-date", stamp))
+    list.push(mut headers, header("authorization", auth))
+    Ok(std.http_client.Request(
+        method: take method,
+        target: take path,
+        headers: take headers,
+        body: Fixed(list.len(data)),
+    ))
+}
+
+fn exchange(
+    c: Config,
+    n: Net,
+    clock: Clock,
+    key: Secret[Bytes],
+    name: String,
+    data: Bytes,
+    write: bool,
+    version: Option[String],
+    limit: u64,
+) -> Result[client.Response, u16] waits {
+    let req = signed_request(c, key, host.wall_ms(clock), name, data, write, version)?
+    let until = std.clock.deadline_after_ms(host.mono_ns(clock), 60000)
+    Ok(
+        client.send_https(n, clock, c.address, c.name, c.name, c.trust, req, data, limit, until)
+            ?=> |_| 502u16,
+    )
+}
+
+pub fn handle(
+    c: Config,
+    n: Net,
+    clock: Clock,
+    key: Secret[Bytes],
+    signer: Bytes,
+    limit: u64,
+    req: wire.Request,
+) -> Result[wire.Reply, u16] waits {
+    store.backed(
+        signer,
+        limit,
+        req,
+        scoped fn(name: String) -> Result[Option[(Bytes, String)], u16] waits {
+            let reply = exchange(c, n, clock, key, name, [], false, None, limit)?
+            if reply.status == 404 {
+                return Ok(None)
+            }
+            if reply.status != 200 {
+                return Error(502)
+            }
+            let client.Response(body: take body, fields: take reply_fields, ..) = take reply
+            let Some(etag) = map.get(reply_fields, "etag") else {
+                return Error(502)
+            }
+            if !string.starts_with(etag, "\"") || !string.ends_with(etag, "\"") {
+                return Error(502)
+            }
+            let tag = clone(etag)
+            Ok(Some((take body, take tag)))
+        },
+        scoped fn(name: String, data: Bytes, version: Option[String]) -> Result[(), u16] waits {
+            let reply = exchange(c, n, clock, key, name, data, true, version, 65536)?
+            match reply.status {
+                200 | 201 | 204 => Ok(()),
+                409 | 412 => Error(412),
+                _ => Error(502),
+            }
+        },
+    )
+}
