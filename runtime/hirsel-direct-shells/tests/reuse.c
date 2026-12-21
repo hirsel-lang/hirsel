@@ -73,31 +73,28 @@ static uint8_t parked(Context *ctx, void *result, void *input) {
     return 0;
 }
 
-static uint8_t taint_stack(Context *ctx, void *result, void *input) {
-    (void)ctx;
-    (void)input;
-    volatile unsigned char buf[98304];
-    for (size_t i = 0; i < sizeof buf; ++i) buf[i] = 0x5a;
-    *(Word *)result = (Word)&buf[0];
-    return 0;
-}
-
-static uint8_t check_clean_stack(Context *ctx, void *result, void *input) {
+// Use one frame layout for both visits to the recycled stack.
+static __attribute__((noinline)) uint8_t probe_stack(Context *ctx, void *result, void *input) {
     (void)ctx;
     Word prev = *(Word *)input;
     volatile unsigned char buf[98304];
-    // Verify stack reuse lands on the exact same virtual stack region and
-    // that both the warm top slice and cold pages below 64 KiB are zeroed.
+    if (!prev) {
+        for (size_t i = 0; i < sizeof buf; ++i) buf[i] = 0x5a;
+        *(Word *)result = (Word)&buf[0];
+        return 0;
+    }
     assert((Word)&buf[0] == prev);
+    // The runtime supplies the initial bytes on both warm and cold pages.
+    __asm__ volatile("" : "=m"(buf));
     for (size_t i = 0; i < sizeof buf; ++i) assert(buf[i] == 0);
     *(Word *)result = 1;
     return 0;
 }
 
 static void stack_isolation(Context *ctx) {
-    Word addr = join(ctx, spawn(ctx, taint_stack, 0));
+    Word addr = join(ctx, spawn(ctx, probe_stack, 0));
     assert(addr);
-    assert(join(ctx, spawn(ctx, check_clean_stack, addr)) == 1);
+    assert(join(ctx, spawn(ctx, probe_stack, addr)) == 1);
 }
 
 static void live_stacks(Context *ctx) {
