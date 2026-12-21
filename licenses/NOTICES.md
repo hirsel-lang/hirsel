@@ -11,6 +11,8 @@ upstream license texts under the bundle's `notices/` directory; see
 
 | Source | Adapted | Where in this tree | Upstream revision | License |
 |---|---|---|---|---|
+| web-platform-tests | EventSource split byte order mark and unfinished event at EOF | `core/std/tests/direct_http/eventsource.hirsel` | web-platform-tests/wpt `ac78b567f5404b6f2dc0418ea380af3946a47fca` | BSD-3-Clause, `core/std/tests/vectors/wpt-LICENSE` |
+| llhttp | `test/response/pipelining.md` response boundaries and unfinished body | `core/std/tests/direct_http/pipelining.hirsel` | nodejs/llhttp `485eb19ecd469c37e40e3d5ae444415c7c4b2eae` | MIT, `core/std/tests/vectors/llhttp-LICENSE` |
 | Rust standard library | `library/core/src/slice/sort/stable/{mod,drift,merge,quicksort}.rs`, `shared/{pivot,smallsort,mod}.rs` stable driftsort structure; `library/alloctests/tests/sort/tests.rs:18-22,450-565,599-638` stability, pattern and failure vectors | `docs/prior-art-sort.md` | rust-lang/rust `f6c1107f8be13e48465e12c0fd26e6a39fe18e4f` | MIT (Rust) |
 | Rust standard library | Ordered-run detection and predecessor-pivot partitioning in `library/core/src/slice/sort/{shared/mod,unstable/quicksort}.rs` | `core/std/list.hirsel` | Rust 1.99.0 | MIT (Rust) |
 | memchr | Forward Two-Way critical factorization and shifts in `src/arch/all/twoway.rs`; four-vector unrolled byte scan and overlapping tail in `src/arch/generic/memchr.rs:143-230` | `core/std/string.hirsel`, `core/std/list.hirsel` | memchr 2.8.3 | MIT, `licenses/LICENSE.byte-search` |
