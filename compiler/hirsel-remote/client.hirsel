@@ -24,6 +24,28 @@ pub fn exchange(
     limit: u64,
     deadline: u64,
 ) -> Result[Response, String] waits {
+    let req = request_for(peer, method, path, fields, list.len(body))
+    send_https(
+        net,
+        clock,
+        peer.address,
+        peer.authority,
+        peer.name,
+        peer.trust,
+        req,
+        body,
+        limit,
+        deadline,
+    )
+}
+
+fn request_for(
+    peer: Endpoint,
+    method: String,
+    path: String,
+    fields: List[(String, String)],
+    size: u64,
+) -> std.http_client.Request {
     let mut headers: List[
         std.http_client.Header,
     ] = [
@@ -51,20 +73,9 @@ pub fn exchange(
         method: clone(method),
         target: clone(path),
         headers: take headers,
-        body: Fixed(list.len(body)),
+        body: Fixed(size),
     )
-    send_https(
-        net,
-        clock,
-        peer.address,
-        peer.authority,
-        peer.name,
-        peer.trust,
-        req,
-        body,
-        limit,
-        deadline,
-    )
+    take req
 }
 
 pkg fn send_https(
@@ -91,6 +102,14 @@ pkg fn send_https(
         deadline,
     )
         ?=> |_| "cannot open authenticated HTTPS request"
+    complete(mut conn, body, limit)
+}
+
+fn complete(
+    mut conn: std.http_client.Connection,
+    body: Bytes,
+    limit: u64,
+) -> Result[Response, String] waits {
     if !list.is_empty(body) {
         std.http_client.write(mut conn, body) ?=> |_| "cannot send HTTPS request"
     }
@@ -98,7 +117,7 @@ pkg fn send_https(
     let (status, take reply) = response_head(conn)?
     let mut data: Bytes = []
     loop {
-        list.reserve(mut data, 8192)
+        list.reserve(mut data, 262144)
         if (std.http_client.read(mut conn, mut data) ?=> |_| "HTTPS download failed") == 0 {
             break
         }
@@ -207,19 +226,64 @@ pub fn publish(
     Ok(take etag)
 }
 
-fn range(s: Session, row: packs.Listing, first: u64, last: u64) -> Result[Bytes, String] waits {
+// One Depot lookup's catalog, index and record reads share a connection while
+// the Depot keeps it alive. A reuse the peer has closed or refuses reopens once;
+// every read is an idempotent GET.
+fn fetch(
+    s: Session,
+    mut held: Option[std.http_client.Connection],
+    path: String,
+    fields: List[(String, String)],
+    limit: u64,
+) -> Result[Response, String] waits {
+    if let Some(take reused) = replace(mut held, None) {
+        let mut conn = take reused
+        if std.http_client.reusable(conn) && std.http_client.quiet(mut conn) {
+            let req = request_for(s.peer, "GET", path, fields, 0)
+            if let Ok(()) = std.http_client.start(mut conn, req, s.deadline) {
+                if let Ok(take answer) = complete(mut conn, [], limit) {
+                    if std.http_client.reusable(conn) {
+                        held = Some(take conn)
+                    }
+                    return Ok(take answer)
+                }
+            }
+        }
+    }
+    let mut conn = std.http_client.https(
+        s.net,
+        s.peer.address,
+        s.peer.authority,
+        s.peer.name,
+        s.peer.trust,
+        PublicWeb1,
+        s.clock,
+        request_for(s.peer, "GET", path, fields, 0),
+        s.deadline,
+    )
+        ?=> |_| "cannot open authenticated HTTPS request"
+    let answer = complete(mut conn, [], limit)?
+    if std.http_client.reusable(conn) {
+        held = Some(take conn)
+    }
+    Ok(take answer)
+}
+
+fn range(
+    s: Session,
+    mut held: Option[std.http_client.Connection],
+    row: packs.Listing,
+    first: u64,
+    last: u64,
+) -> Result[Bytes, String] waits {
     if first > last || last >= row.size || last - first >= s.limit {
         return Error("range exceeds transfer budget")
     }
-    let answer = exchange(
-        s.net,
-        s.clock,
-        s.peer,
-        "GET", "/m/p/\(row.digest)",
+    let answer = fetch(
+        s,
+        mut held, "/m/p/\(row.digest)",
         [("range", "bytes=\(first)-\(last)")],
-        [],
         last - first + 1,
-        s.deadline,
     )?
     let expected = "bytes \(first)-\(last)/\(row.size)"
     if answer.status != 206
@@ -257,7 +321,8 @@ pkg fn lookup_record(
     if list.len(name) != 32 {
         return Error("invalid cache key")
     }
-    let answer = request(s, "GET", catalog_path(signer, scope)?, [], [])?
+    let mut held: Option[std.http_client.Connection] = None
+    let answer = fetch(s, mut held, catalog_path(signer, scope)?, [], s.limit)?
     if answer.status == 404 {
         return Ok(None)
     }
@@ -270,7 +335,7 @@ pkg fn lookup_record(
     let mut origin: Bytes = []
     list.fill(mut origin, 32, 0)
     for row in entries.listings {
-        let index = range(s, row, row.index, row.size - 1)?
+        let index = range(s, mut held, row, row.index, row.size - 1)?
         let meta = depot.pack_index.inspect_signed_index(index, row.size, 65536, 65536)
             ?=> |_| "invalid pack index"
         if !packs.authentic(index, meta, signer) {
@@ -290,7 +355,7 @@ pkg fn lookup_record(
         let payload = if length == 0 {
             b""
         } else {
-            range(s, row, offset, offset + length - 1)?
+            range(s, mut held, row, offset, offset + length - 1)?
         }
         let record = depot.pack_index.Record(
             index: take index,
