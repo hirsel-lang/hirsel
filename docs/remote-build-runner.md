@@ -166,12 +166,3 @@ custody deadline covers upload, validation, and compilation, and is rechecked
 before starting publication. Once publication starts, it has no deadline of its
 own, and the slot stays busy until the Depot write returns. The supervisor is
 limited to 512 MiB of memory.
-
-## Checking an installation
-
-Run the Linux system-manager law for runner custody,
-`python3 tools/tests/test_runner_host.py HIRSEL`, as root on a disposable
-machine. On another fresh machine run
-`python3 tools/tests/test_runner_host.py HIRSEL --build` for the builder.
-This compares local and remote executable bytes and exit status, then verifies
-that a fresh reader reuses the result without a second attempt.

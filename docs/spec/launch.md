@@ -2395,9 +2395,7 @@ retires an attempt before returning admission credit. The system manager
 reaps the entire worker cgroup, the scratch mount stops, and the supervisor
 discards input and results. The supervisor fences the previous worker at
 startup. The private journal retains up to 1,048,576 principal/attempt digests
-and refuses further submissions when full. Run the Linux system-manager law
-with `python3 tools/tests/test_runner_host.py HIRSEL` as root on a fresh
-disposable machine with the installed compiler.
+and refuses further submissions when full.
 
 A runner can publish determined native passes to a tester Depot. Provision
 `/etc/hirsel-runner/signing_key` as a mode-0600 PKCS#8 Ed25519 key and
