@@ -31,47 +31,23 @@ pub type TaskCost {
     values: List[Option[u64]],
 }
 
-fn task_costs(p: hprof_format.Hprof, limit: u64) -> prof_export.Table[TaskCost] {
-    let names: List[
-        String,
-    ] = [
-        "task_running_ns",
-        "task_ready_ns",
-        "task_blocked_ns",
-        "task_unknown_ns",
-        "task_allocated_bytes",
-        "task_peak_retained_bytes",
-        "task_end_retained_bytes",
-    ]
-    let mut rows: List[TaskCost] = []
-    let mut positions: Map[u64, u64] = map.new()
-    for c in p.runtime_counters {
-        if c.entity_kind != "task" {
-            continue
-        }
-        for i in 0u64 .. list.len(names) {
-            if names[i] == c.counter {
-                let idx = match option.copied(map.get(positions, c.entity_id)) {
-                    Some(idx) => idx,
-                    None => {
-                        let at = list.len(rows)
-                        map.insert(mut positions, c.entity_id, at)
-                        list.push(
-                            mut rows,
-                            TaskCost(
-                                runtime_id: c.entity_id,
-                                values: [None, None, None, None, None, None, None],
-                            ),
-                        )
-                        at
-                    },
-                }
-                rows[idx].values[i] = Some(c.value)
-                break
-            }
-        }
+type RuntimeCounterTables {
+    turns: prof_export.Table[QueueTurn],
+    searches: prof_export.Table[SearchOutcome],
+    task_costs: prof_export.Table[TaskCost],
+}
+
+fn task_cost_slot(counter: String) -> Option[u64] noalloc {
+    match counter {
+        "task_running_ns" => Some(0u64),
+        "task_ready_ns" => Some(1u64),
+        "task_blocked_ns" => Some(2u64),
+        "task_unknown_ns" => Some(3u64),
+        "task_allocated_bytes" => Some(4u64),
+        "task_peak_retained_bytes" => Some(5u64),
+        "task_end_retained_bytes" => Some(6u64),
+        _ => None,
     }
-    prof_export.capped(take rows, limit)
 }
 
 pub type QueueTurn {
@@ -94,77 +70,116 @@ pub type SearchOutcome {
 
 // A partial capture can start at the claim or stop at the post. Never
 // attribute a delay or a steal to either boundary on its own.
-fn queue_turns(p: hprof_format.Hprof, limit: u64) -> Result[prof_export.Table[QueueTurn], String] {
+fn scan_runtime_counters(
+    p: hprof_format.Hprof,
+    limit: u64,
+) -> Result[RuntimeCounterTables, String] {
     let mut turns: List[QueueTurn] = []
-    let mut positions: Map[u64, u64] = map.new()
+    let mut turn_positions: Map[u64, u64] = map.new()
+    let mut searches: List[SearchOutcome] = []
+    let mut search_total = 0u64
+    let mut cost_rows: List[TaskCost] = []
+    let mut cost_positions: Map[u64, u64] = map.new()
+    let mut cost_total = 0u64
     for c in p.runtime_counters {
-        if c.entity_kind != "unit_turn" {
-            continue
-        }
-        let key = c.entity_id >> 16
-        let worker = c.entity_id & 65535
-        let index = match option.copied(map.get(positions, key)) {
-            Some(i) => i,
-            None => {
-                let i = list.len(turns)
-                map.insert(mut positions, key, i)
-                list.push(
-                    mut turns,
-                    QueueTurn(
-                        unit: key & 65535,
-                        generation: key >> 16,
-                        post: None,
-                        owner: None,
-                        posted: None,
-                        claim: None,
-                        worker: None,
-                        claimed: None,
-                        delay: None,
-                    ),
-                )
-                i
+        match c.entity_kind {
+            "unit_turn" => {
+                let key = c.entity_id >> 16
+                let worker = c.entity_id & 65535
+                let index = match option.copied(map.get(turn_positions, key)) {
+                    Some(i) => i,
+                    None => {
+                        let i = list.len(turns)
+                        map.insert(mut turn_positions, key, i)
+                        list.push(
+                            mut turns,
+                            QueueTurn(
+                                unit: key & 65535,
+                                generation: key >> 16,
+                                post: None,
+                                owner: None,
+                                posted: None,
+                                claim: None,
+                                worker: None,
+                                claimed: None,
+                                delay: None,
+                            ),
+                        )
+                        i
+                    },
+                }
+                if let Some(queue) = string.strip_prefix(c.counter, "unit_post_") {
+                    if option.is_some(turns[index].post) {
+                        return Error("duplicate unit post")
+                    }
+                    turns[index].post = Some(clone(queue))
+                    turns[index].owner = Some(worker)
+                    turns[index].posted = Some(c.ts_ns)
+                } else if let Some(queue) = string.strip_prefix(c.counter, "unit_claim_") {
+                    if option.is_some(turns[index].claim) {
+                        return Error("duplicate unit claim")
+                    }
+                    turns[index].claim = Some(clone(queue))
+                    turns[index].worker = Some(worker)
+                    turns[index].claimed = Some(c.ts_ns)
+                } else {
+                    return Error("unrecognized unit queue event")
+                }
+                if let (Some(start), Some(end)) = (turns[index].posted, turns[index].claimed) {
+                    if end < start
+                        || (turns[index].post == Some("injected"))
+                            != (turns[index].claim == Some("injected")) {
+                        return Error("inconsistent unit claim")
+                    }
+                    turns[index].delay = Some(end - start)
+                }
             },
-        }
-        if let Some(queue) = string.strip_prefix(c.counter, "unit_post_") {
-            if option.is_some(turns[index].post) {
-                return Error("duplicate unit post")
-            }
-            turns[index].post = Some(clone(queue))
-            turns[index].owner = Some(worker)
-            turns[index].posted = Some(c.ts_ns)
-        } else if let Some(queue) = string.strip_prefix(c.counter, "unit_claim_") {
-            if option.is_some(turns[index].claim) {
-                return Error("duplicate unit claim")
-            }
-            turns[index].claim = Some(clone(queue))
-            turns[index].worker = Some(worker)
-            turns[index].claimed = Some(c.ts_ns)
-        } else {
-            return Error("unrecognized unit queue event")
-        }
-        if let (Some(start), Some(end)) = (turns[index].posted, turns[index].claimed) {
-            if end < start
-                || (turns[index].post == Some("injected"))
-                    != (turns[index].claim == Some("injected")) {
-                return Error("inconsistent unit claim")
-            }
-            turns[index].delay = Some(end - start)
+            "worker" => {
+                search_total += 1
+                if list.len(searches) < limit {
+                    list.push(
+                        mut searches,
+                        SearchOutcome(
+                            worker: c.entity_id,
+                            outcome: clone(c.counter),
+                            count: c.value,
+                        ),
+                    )
+                }
+            },
+            "task" => {
+                if let Some(slot) = task_cost_slot(c.counter) {
+                    let idx = match option.copied(map.get(cost_positions, c.entity_id)) {
+                        Some(idx) => idx,
+                        None => {
+                            let at = cost_total
+                            cost_total += 1
+                            map.insert(mut cost_positions, c.entity_id, at)
+                            if at < limit {
+                                list.push(
+                                    mut cost_rows,
+                                    TaskCost(
+                                        runtime_id: c.entity_id,
+                                        values: [None, None, None, None, None, None, None],
+                                    ),
+                                )
+                            }
+                            at
+                        },
+                    }
+                    if idx < limit {
+                        cost_rows[idx].values[slot] = Some(c.value)
+                    }
+                }
+            },
+            _ => {},
         }
     }
-    Ok(prof_export.capped(take turns, limit))
-}
-
-fn search_outcomes(p: hprof_format.Hprof, limit: u64) -> prof_export.Table[SearchOutcome] {
-    let mut rows: List[SearchOutcome] = []
-    for c in p.runtime_counters {
-        if c.entity_kind == "worker" {
-            list.push(
-                mut rows,
-                SearchOutcome(worker: c.entity_id, outcome: clone(c.counter), count: c.value),
-            )
-        }
-    }
-    prof_export.capped(take rows, limit)
+    Ok(RuntimeCounterTables(
+        turns: prof_export.capped(take turns, limit),
+        searches: prof_export.Table(rows: take searches, limit: limit, total: search_total),
+        task_costs: prof_export.Table(rows: take cost_rows, limit: limit, total: cost_total),
+    ))
 }
 
 pub type UnitsResult {
@@ -191,20 +206,20 @@ pub fn query_units(p: hprof_format.Hprof, limit: u64) -> Result[UnitsResult, Str
     if limit == 0 {
         return Error("--limit must be positive")
     }
+    let RuntimeCounterTables(
+        turns: turns,
+        searches: searches,
+        task_costs: task_costs,
+    ) = scan_runtime_counters(p, limit)?
     let mut sums: List[UnitSummary] = list.new()
+    let mut unit_positions: Map[u64, u64] = map.new()
     for i in 0u64 .. list.len(p.unit_times) {
         let u = p.unit_times[i]
-        let mut idx: Option[u64] = None
-        for k in 0u64 .. list.len(sums) {
-            if sums[k].unit_id == u.unit_id {
-                idx = Some(k)
-                break
-            }
-        }
-        let k = match idx {
+        let k = match option.copied(map.get(unit_positions, u.unit_id)) {
             Some(v) => v,
             None => {
                 let pos = list.len(sums)
+                map.insert(mut unit_positions, u.unit_id, pos)
                 list.push(
                     mut sums,
                     UnitSummary(
@@ -245,31 +260,17 @@ pub fn query_units(p: hprof_format.Hprof, limit: u64) -> Result[UnitsResult, Str
         }
     }
     let sn = list.len(sums)
-    std.list.sort_stable(
-        mut sums,
-        scoped fn(a: UnitSummary, b: UnitSummary) -> Order {
-            std.order.then(
-                order.compare(b.total_ns, a.total_ns),
-                order.compare(a.unit_id, b.unit_id),
-            )
-        },
-    )
 
-    // Breakdown (unit_time_breakdown): unit_times where state != "ended"
+    // Breakdown (unit_time_breakdown): resolve totals before sorting sums.
     let mut bd: List[UnitBreakdownRow] = list.new()
     for i in 0u64 .. list.len(p.unit_times) {
         let u = p.unit_times[i]
         if u.state == "ended" {
             continue
         }
-        let mut tot = 0u64
-        let mut end_flag = false
-        for k in 0u64 .. sn {
-            if sums[k].unit_id == u.unit_id {
-                tot = sums[k].total_ns
-                end_flag = sums[k].ended
-                break
-            }
+        let (tot, end_flag) = match option.copied(map.get(unit_positions, u.unit_id)) {
+            Some(k) => (sums[k].total_ns, sums[k].ended),
+            None => (0u64, false),
         }
         list.push(
             mut bd,
@@ -284,6 +285,15 @@ pub fn query_units(p: hprof_format.Hprof, limit: u64) -> Result[UnitsResult, Str
             ),
         )
     }
+    std.list.sort_stable(
+        mut sums,
+        scoped fn(a: UnitSummary, b: UnitSummary) -> Order {
+            std.order.then(
+                order.compare(b.total_ns, a.total_ns),
+                order.compare(a.unit_id, b.unit_id),
+            )
+        },
+    )
     std.list.sort_stable(
         mut bd,
         scoped fn(a: UnitBreakdownRow, b: UnitBreakdownRow) -> Order {
@@ -301,26 +311,25 @@ pub fn query_units(p: hprof_format.Hprof, limit: u64) -> Result[UnitsResult, Str
 
     // State slices aggregated (unit_state_breakdown)
     let mut sg: List[UnitSliceGroup] = list.new()
+    let mut slice_states: Map[String, u64] = map.new()
+    let mut slice_causes: Map[String, u64] = map.new()
+    let mut slice_positions: Map[(u64, u64, u64), u64] = map.new()
     for i in 0u64 .. list.len(p.unit_state_slices) {
         let s = p.unit_state_slices[i]
-        let c_opt = non_empty_opt(s.cause)
-        let mut idx: Option[u64] = None
-        for k in 0u64 .. list.len(sg) {
-            if sg[k].unit_id == s.unit_id && sg[k].state == s.state && sg[k].cause == c_opt {
-                idx = Some(k)
-                break
-            }
-        }
-        let k = match idx {
+        let sid = intern_str_id(mut slice_states, s.state)
+        let cid = intern_str_id(mut slice_causes, s.cause)
+        let key = (s.unit_id, sid, cid)
+        let k = match option.copied(map.get(slice_positions, key)) {
             Some(v) => v,
             None => {
                 let pos = list.len(sg)
+                map.insert(mut slice_positions, key, pos)
                 list.push(
                     mut sg,
                     UnitSliceGroup(
                         unit_id: s.unit_id,
                         state: clone(s.state),
-                        cause: clone(c_opt),
+                        cause: non_empty_opt(s.cause),
                         slices: 0,
                         ns: None,
                         pending_ns: None,
@@ -376,9 +385,9 @@ pub fn query_units(p: hprof_format.Hprof, limit: u64) -> Result[UnitsResult, Str
     )
     list.truncate(mut sums, limit)
     Ok(UnitsResult(
-        turns: queue_turns(p, limit)?,
-        searches: search_outcomes(p, limit),
-        task_costs: task_costs(p, limit),
+        turns: take turns,
+        searches: take searches,
+        task_costs: take task_costs,
         units: prof_export.Table(rows: take sums, limit: limit, total: sn),
         breakdown: prof_export.capped(take bd, limit),
         state_slices: prof_export.capped(take sg, limit),
@@ -548,11 +557,13 @@ pub fn query_losses(p: hprof_format.Hprof, limit: u64) -> Result[LossesResult, S
             )
         },
     )
+    let workers = derive_worker_coverage(p)
+    let ledger = derive_loss_ledger_with_workers(p, workers)
     Ok(LossesResult(
-        ledger: prof_export.capped(derive_loss_ledger(p), limit),
+        ledger: prof_export.capped(take ledger, limit),
         gaps: prof_export.capped(take gaps, limit),
         footers: prof_export.capped(take footers, limit),
-        workers: prof_export.capped(derive_worker_coverage(p), limit),
+        workers: prof_export.capped(take workers, limit),
     ))
 }
 

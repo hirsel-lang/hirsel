@@ -61,6 +61,17 @@ fn non_empty_opt(s: String) -> Option[String] {
     }
 }
 
+fn intern_str_id(mut ids: Map[String, u64], s: String) -> u64 {
+    match option.copied(map.get(ids, s)) {
+        Some(id) => id,
+        None => {
+            let id = map.len(ids)
+            map.insert(mut ids, clone(s), id)
+            id
+        },
+    }
+}
+
 // --- Loss Ledger ---
 
 pub type LossLedgerRow {
@@ -79,6 +90,37 @@ type WriterGapKey {
     count: u64,
     first_ns: u64,
     last_ns: u64,
+}
+
+type WriterGapLookupKey: key {
+    seq: Option[u64],
+    cause_id: u64,
+    tid: u32,
+}
+
+type IntervalLossKey: key {
+    cause_id: u64,
+    tid: Option[u32],
+}
+
+type UnitOpenState {
+    ended: bool,
+    max_ts: u64,
+}
+
+type WorkerGapKey: key {
+    sequence: Option[u64],
+    tid: u32,
+}
+
+type WorkerGapTotals {
+    lt: u64,
+    lj: u64,
+    lm: u64,
+    lc: u64,
+    non_ev: u64,
+    omitted: u64,
+    dropped: u64,
 }
 
 pub type WorkerCovRow {
@@ -103,40 +145,64 @@ pub type WorkerCovRow {
 }
 
 fn derive_worker_coverage(p: hprof_format.Hprof) -> List[WorkerCovRow] {
+    if list.len(p.loss_footers) == 0 {
+        return list.new()
+    }
+    let mut gap_pos: Map[WorkerGapKey, u64] = map.new()
+    let mut gap_totals: List[WorkerGapTotals] = list.new()
+    for gi in 0u64 .. list.len(p.runtime_gaps) {
+        let g = p.runtime_gaps[gi]
+        let key = WorkerGapKey(sequence: g.sequence, tid: g.tid)
+        let idx = match option.copied(map.get(gap_pos, key)) {
+            Some(v) => v,
+            None => {
+                let pos = list.len(gap_totals)
+                map.insert(mut gap_pos, key, pos)
+                list.push(
+                    mut gap_totals,
+                    WorkerGapTotals(lt: 0, lj: 0, lm: 0, lc: 0, non_ev: 0, omitted: 0, dropped: 0),
+                )
+                pos
+            },
+        }
+        if g.cause != "evicted" {
+            gap_totals[idx].non_ev += g.count
+            if g.category == "tasks" || g.category == "wake" {
+                gap_totals[idx].lt += g.count
+            } else if g.category == "mark"
+                || g.category == "link"
+                || g.category == "unit"
+                || g.category == "counter" {
+                gap_totals[idx].lj += g.count
+            } else if g.category == "memory" {
+                gap_totals[idx].lm += g.count
+            } else if g.category == "cpu" {
+                gap_totals[idx].lc += g.count
+            }
+        }
+        if g.cause == "omitted" {
+            gap_totals[idx].omitted += g.count
+        } else if g.cause == "lost" {
+            gap_totals[idx].dropped += g.count
+        }
+    }
     let mut rows: List[WorkerCovRow] = list.new()
     for i in 0u64 .. list.len(p.loss_footers) {
         let f = p.loss_footers[i]
-        let mut lt = 0u64
-        let mut lj = 0u64
-        let mut lm = 0u64
-        let mut lc = 0u64
-        let mut non_ev = 0u64
-        let mut omitted = 0u64
-        let mut dropped = 0u64
-        for gi in 0u64 .. list.len(p.runtime_gaps) {
-            let g = p.runtime_gaps[gi]
-            if g.sequence == f.sequence && g.tid == f.tid {
-                if g.cause != "evicted" {
-                    non_ev += g.count
-                    if g.category == "tasks" || g.category == "wake" {
-                        lt += g.count
-                    } else if g.category == "mark"
-                        || g.category == "link"
-                        || g.category == "unit"
-                        || g.category == "counter" {
-                        lj += g.count
-                    } else if g.category == "memory" {
-                        lm += g.count
-                    } else if g.category == "cpu" {
-                        lc += g.count
-                    }
-                }
-                if g.cause == "omitted" {
-                    omitted += g.count
-                } else if g.cause == "lost" {
-                    dropped += g.count
-                }
-            }
+        let (
+            lt,
+            lj,
+            lm,
+            lc,
+            non_ev,
+            omitted,
+            dropped,
+        ) = match option.copied(map.get(gap_pos, WorkerGapKey(sequence: f.sequence, tid: f.tid))) {
+            Some(idx) => {
+                let gt = gap_totals[idx]
+                (gt.lt, gt.lj, gt.lm, gt.lc, gt.non_ev, gt.omitted, gt.dropped)
+            },
+            None => (0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64),
         }
         let unloc = if f.lost > non_ev {
             f.lost - non_ev
@@ -182,14 +248,24 @@ fn derive_worker_coverage(p: hprof_format.Hprof) -> List[WorkerCovRow] {
 }
 
 pub fn derive_loss_ledger(p: hprof_format.Hprof) -> List[LossLedgerRow] {
+    derive_loss_ledger_with_workers(p, derive_worker_coverage(p))
+}
+
+fn derive_loss_ledger_with_workers(
+    p: hprof_format.Hprof,
+    workers: List[WorkerCovRow],
+) -> List[LossLedgerRow] {
     let mut out: List[LossLedgerRow] = list.new()
     // 1. Writer gaps grouped by (sequence, cause, tid)
     let mut wg: List[WriterGapKey] = list.new()
+    let mut wg_causes: Map[String, u64] = map.new()
+    let mut wg_pos: Map[WriterGapLookupKey, u64] = map.new()
     for i in 0u64 .. list.len(p.runtime_gaps) {
         let g = p.runtime_gaps[i]
-        let mut found = false
-        for wi in 0u64 .. list.len(wg) {
-            if wg[wi].seq == g.sequence && wg[wi].cause == g.cause && wg[wi].tid == g.tid {
+        let cid = intern_str_id(mut wg_causes, g.cause)
+        let key = WriterGapLookupKey(seq: g.sequence, cause_id: cid, tid: g.tid)
+        match option.copied(map.get(wg_pos, key)) {
+            Some(wi) => {
                 wg[wi].count += g.count
                 if g.first_ns < wg[wi].first_ns {
                     wg[wi].first_ns = g.first_ns
@@ -197,22 +273,22 @@ pub fn derive_loss_ledger(p: hprof_format.Hprof) -> List[LossLedgerRow] {
                 if g.last_ns > wg[wi].last_ns {
                     wg[wi].last_ns = g.last_ns
                 }
-                found = true
-                break
-            }
-        }
-        if !found {
-            list.push(
-                mut wg,
-                WriterGapKey(
-                    seq: g.sequence,
-                    cause: clone(g.cause),
-                    tid: g.tid,
-                    count: g.count,
-                    first_ns: g.first_ns,
-                    last_ns: g.last_ns,
-                ),
-            )
+            },
+            None => {
+                let pos = list.len(wg)
+                map.insert(mut wg_pos, key, pos)
+                list.push(
+                    mut wg,
+                    WriterGapKey(
+                        seq: g.sequence,
+                        cause: clone(g.cause),
+                        tid: g.tid,
+                        count: g.count,
+                        first_ns: g.first_ns,
+                        last_ns: g.last_ns,
+                    ),
+                )
+            },
         }
     }
     for i in 0u64 .. list.len(wg) {
@@ -230,6 +306,8 @@ pub fn derive_loss_ledger(p: hprof_format.Hprof) -> List[LossLedgerRow] {
         )
     }
     // 2. Stage intervals with boundary != None grouped by (boundary, coalesce(begin_tid, end_tid))
+    let mut iv_causes: Map[String, u64] = map.new()
+    let mut iv_pos: Map[IntervalLossKey, u64] = map.new()
     for i in 0u64 .. list.len(p.stage_intervals) {
         let s = p.stage_intervals[i]
         if let Some(bd) = s.boundary {
@@ -245,99 +323,91 @@ pub fn derive_loss_ledger(p: hprof_format.Hprof) -> List[LossLedgerRow] {
                 Some(v) => Some(v),
                 None => s.start_ns,
             }
-            let mut found = false
-            for oi in 0u64 .. list.len(out) {
-                if out[oi].source == "interval" && out[oi].cause == bd && out[oi].tid == tid_opt {
+            let cid = intern_str_id(mut iv_causes, bd)
+            let key = IntervalLossKey(cause_id: cid, tid: tid_opt)
+            match option.copied(map.get(iv_pos, key)) {
+                Some(oi) => {
                     out[oi].count += 1
                     out[oi].first_ns = min_opt_u64(out[oi].first_ns, f_ns)
                     out[oi].last_ns = max_opt_u64(out[oi].last_ns, l_ns)
-                    found = true
-                    break
-                }
-            }
-            if !found {
-                list.push(
-                    mut out,
-                    LossLedgerRow(
-                        source: "interval",
-                        cause: clone(bd),
-                        tid: tid_opt,
-                        count: 1,
-                        first_ns: f_ns,
-                        last_ns: l_ns,
-                    ),
-                )
+                },
+                None => {
+                    let pos = list.len(out)
+                    map.insert(mut iv_pos, key, pos)
+                    list.push(
+                        mut out,
+                        LossLedgerRow(
+                            source: "interval",
+                            cause: clone(bd),
+                            tid: tid_opt,
+                            count: 1,
+                            first_ns: f_ns,
+                            last_ns: l_ns,
+                        ),
+                    )
+                },
             }
         }
     }
     // 3. Open unit_state_slices grouped by tid
+    let mut open_unit_pos: Map[u32, u64] = map.new()
     for i in 0u64 .. list.len(p.unit_state_slices) {
         let sl = p.unit_state_slices[i]
         if option.is_none(sl.end_ns) {
-            let mut found = false
-            for oi in 0u64 .. list.len(out) {
-                if out[oi].source == "unit"
-                    && out[oi].cause == "open"
-                    && out[oi].tid == Some(sl.tid) {
+            match option.copied(map.get(open_unit_pos, sl.tid)) {
+                Some(oi) => {
                     out[oi].count += 1
                     out[oi].first_ns = min_opt_u64(out[oi].first_ns, Some(sl.start_ns))
                     out[oi].last_ns = max_opt_u64(out[oi].last_ns, Some(sl.start_ns))
-                    found = true
-                    break
-                }
-            }
-            if !found {
-                list.push(
-                    mut out,
-                    LossLedgerRow(
-                        source: "unit",
-                        cause: "open",
-                        tid: Some(sl.tid),
-                        count: 1,
-                        first_ns: Some(sl.start_ns),
-                        last_ns: Some(sl.start_ns),
-                    ),
-                )
+                },
+                None => {
+                    let pos = list.len(out)
+                    map.insert(mut open_unit_pos, sl.tid, pos)
+                    list.push(
+                        mut out,
+                        LossLedgerRow(
+                            source: "unit",
+                            cause: "open",
+                            tid: Some(sl.tid),
+                            count: 1,
+                            first_ns: Some(sl.start_ns),
+                            last_ns: Some(sl.start_ns),
+                        ),
+                    )
+                },
             }
         }
     }
     // 4. Open unit_time units
-    let mut ut_units: List[u64] = list.new()
+    let mut ut_pos: Map[u64, u64] = map.new()
+    let mut ut_states: List[UnitOpenState] = list.new()
     for i in 0u64 .. list.len(p.unit_times) {
-        let uid = p.unit_times[i].unit_id
-        let mut seen = false
-        for k in 0u64 .. list.len(ut_units) {
-            if ut_units[k] == uid {
-                seen = true
-                break
-            }
-        }
-        if !seen {
-            list.push(mut ut_units, uid)
+        let u = p.unit_times[i]
+        match option.copied(map.get(ut_pos, u.unit_id)) {
+            Some(idx) => {
+                if u.state == "ended" {
+                    ut_states[idx].ended = true
+                }
+                if u.ts_ns > ut_states[idx].max_ts {
+                    ut_states[idx].max_ts = u.ts_ns
+                }
+            },
+            None => {
+                let pos = list.len(ut_states)
+                map.insert(mut ut_pos, u.unit_id, pos)
+                list.push(mut ut_states, UnitOpenState(ended: u.state == "ended", max_ts: u.ts_ns))
+            },
         }
     }
     let mut open_ut = 0u64
     let mut ut_first: Option[u64] = None
     let mut ut_last: Option[u64] = None
-    for i in 0u64 .. list.len(ut_units) {
-        let uid = ut_units[i]
-        let mut ended = false
-        let mut max_ts = 0u64
-        for j in 0u64 .. list.len(p.unit_times) {
-            let u = p.unit_times[j]
-            if u.unit_id == uid {
-                if u.state == "ended" {
-                    ended = true
-                }
-                if u.ts_ns > max_ts {
-                    max_ts = u.ts_ns
-                }
-            }
-        }
-        if !ended {
+    for i in 0u64 .. list.len(ut_states) {
+        let st = ut_states[i]
+        if !st.ended {
             open_ut += 1
-            ut_first = min_opt_u64(ut_first, Some(max_ts))
-            ut_last = max_opt_u64(ut_last, Some(max_ts))
+            ut_first = min_opt_u64(ut_first, Some(st.max_ts))
+            ut_last = max_opt_u64(ut_last, Some(st.max_ts))
         }
     }
     if open_ut > 0 {
@@ -354,7 +424,6 @@ pub fn derive_loss_ledger(p: hprof_format.Hprof) -> List[LossLedgerRow] {
         )
     }
     // 5. Unlocated footer loss from worker_coverage
-    let workers = derive_worker_coverage(p)
     for i in 0u64 .. list.len(workers) {
         let w = workers[i]
         if w.unlocated > 0 {
@@ -419,33 +488,31 @@ pub fn derive_loss_ledger(p: hprof_format.Hprof) -> List[LossLedgerRow] {
         _ => {},
     }
     // 7. Open wait task_slices grouped by tid
+    let mut open_wait_pos: Map[u32, u64] = map.new()
     for i in 0u64 .. list.len(p.task_slices) {
         let ts = p.task_slices[i]
         if (ts.state == "waiting" || ts.state == "provider") && option.is_none(ts.end_ns) {
-            let mut found = false
-            for oi in 0u64 .. list.len(out) {
-                if out[oi].source == "wait"
-                    && out[oi].cause == "open"
-                    && out[oi].tid == Some(ts.tid) {
+            match option.copied(map.get(open_wait_pos, ts.tid)) {
+                Some(oi) => {
                     out[oi].count += 1
                     out[oi].first_ns = min_opt_u64(out[oi].first_ns, Some(ts.start_ns))
                     out[oi].last_ns = max_opt_u64(out[oi].last_ns, Some(ts.start_ns))
-                    found = true
-                    break
-                }
-            }
-            if !found {
-                list.push(
-                    mut out,
-                    LossLedgerRow(
-                        source: "wait",
-                        cause: "open",
-                        tid: Some(ts.tid),
-                        count: 1,
-                        first_ns: Some(ts.start_ns),
-                        last_ns: Some(ts.start_ns),
-                    ),
-                )
+                },
+                None => {
+                    let pos = list.len(out)
+                    map.insert(mut open_wait_pos, ts.tid, pos)
+                    list.push(
+                        mut out,
+                        LossLedgerRow(
+                            source: "wait",
+                            cause: "open",
+                            tid: Some(ts.tid),
+                            count: 1,
+                            first_ns: Some(ts.start_ns),
+                            last_ns: Some(ts.start_ns),
+                        ),
+                    )
+                },
             }
         }
     }
