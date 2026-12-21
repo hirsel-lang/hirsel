@@ -54,6 +54,7 @@ type WireRequestProgress: send {
     call_credits: Deque[CreditParts],
     active_credit: Option[CreditParts],
     plan_call: bool,
+    quota_wait: bool,
     timers: Map[u64, WindowDeadline],
     first_timer: Option[(u64, u64)],
     posts: List[HeadIn],
@@ -215,6 +216,7 @@ fn wire_request_progress() -> WireRequestProgress {
         call_credits: deque.new(),
         active_credit: None,
         plan_call: false,
+        quota_wait: false,
         timers: map.new(),
         first_timer: None,
         posts: list.new(),
@@ -391,7 +393,7 @@ type Handshake: send =
     | Flushing(caller: Arc[Caller], entries: List[(Arc[Bytes], Known)])
     | Open(caller: Arc[Caller], entries: List[(Arc[Bytes], Known)])
 
-type WireServiceConfig {
+type WireServiceConfig: send {
     frame_max: u64,
     max_subs: u64,
     budget: u64,
@@ -438,6 +440,56 @@ type WireJoinWait: send {
     generation: u64
 }
 
+type SubscribeRoute: send = PublisherRoute | RoomRoute(RoomRequest) | ReaderRoute(u32, Reads, Bytes)
+
+// A valid Subscribe that waits for the publisher to return a retired input's share.
+type WireSubscribeWait: send {
+    sub: u32,
+    caller: Arc[Caller],
+    key: Arc[Bytes],
+    arg: Bytes,
+    freshness: Option[Freshness],
+    maximum: u64,
+    config: WireServiceConfig,
+    route: SubscribeRoute,
+}
+
+type SeatWait: send = Settled | Joining(Box[WireJoinWait]) | AwaitingShare(Box[WireSubscribeWait])
+
+fn seat_settled(seat: WireServiceSeat) -> bool noalloc {
+    match seat.waiting {
+        Settled => true,
+        _ => false,
+    }
+}
+
+fn seat_joining(seat: WireServiceSeat) -> bool noalloc {
+    match seat.waiting {
+        Joining(_) => true,
+        _ => false,
+    }
+}
+
+fn seat_take_join(mut seat: WireServiceSeat) -> Option[Box[WireJoinWait]] {
+    if !seat_joining(seat) {
+        return None
+    }
+    match replace(mut seat.waiting, Settled) {
+        Joining(take pending) => Some(take pending),
+        _ => None,
+    }
+}
+
+fn seat_take_share_wait(mut seat: WireServiceSeat) -> Option[Box[WireSubscribeWait]] {
+    if seat_joining(seat) {
+        return None
+    }
+    match replace(mut seat.waiting, Settled) {
+        AwaitingShare(take waiting) => Some(take waiting),
+        _ => None,
+    }
+}
+
 type WireServiceSeat: send {
     ingress: bool,
     anonymous: Arc[Caller],
@@ -451,7 +503,7 @@ type WireServiceSeat: send {
     last: u64,
     generation: u64,
     joined: Option[u64],
-    joining: Option[Box[WireJoinWait]],
+    waiting: SeatWait,
     join_lease: Option[WireJoinLease],
     subscription_room: OwnerQuota,
     // The largest Complete-bearing Batch this session may send: its Hello offer within the
@@ -529,10 +581,7 @@ fn wire_can_read[G: send](s: WireSession[G]) -> bool noalloc {
         }
     )
         && list.len(s.calls.pending) == 0u64
-        && match s.seat.joining {
-            None => true,
-            _ => false
-        }
+        && seat_settled(s.seat)
 }
 
 // Two u64 schema fingerprints and the recovery tag follow the PROG-9 identity.
@@ -651,6 +700,7 @@ pub type ServicePlan: send =
     | PlannedReaderSubscribe(u32, u32, Reads, Option[Freshness], Bytes, SubscriptionInput)
     | PlannedLegSubscribe(u32, u32, Bytes, Option[Freshness])
     | PlannedRoomSubscribe(u32, RoomRequest, SubscriptionInput)
+    | HeldSubscribe(Box[WireSubscribeWait])
     | SubscriptionRefusal(u32, Outcome)
     | ResumeReset
 
@@ -838,6 +888,11 @@ fn wire_apply_plan[G: send](
             take entry,
             take input,
         ) => return wire_room_subscribe(mut s, mut work, sub, take entry, take input),
+        HeldSubscribe(take waiting) => {
+            s.seat.waiting = AwaitingShare(take waiting)
+            work.state.requests.quota_wait = true
+            return Ok(())
+        },
         SubscriptionRefusal(sub, take why) => {
             wire_end(mut s, mut work.state.writes.output, sub, take why);
             return Ok(())
@@ -1605,6 +1660,7 @@ fn wire_step_input[G: send](
                 }
             }
             wire_poll_admit(mut s, mut work)
+            wire_retry_subscribe(mut s, mut work)?
             wire_room_sync(s, mut work)
             wire_ordered_answers(mut work)
             if !writable {
@@ -1884,7 +1940,7 @@ fn wire_owned_input[G: send](
         WReaderLegFailed(err) => reader_apply_leg_failed(mut s, mut work, err)?,
         WReaderResetNow => reader_apply_r5_reset(mut s, mut work)?,
         WCrossAdmit(who, take register) => {
-            if let Some(take pending) = replace(mut s.seat.joining, None) {
+            if let Some(take pending) = seat_take_join(mut s.seat) {
                 let sub = pending.sub
                 if who != 0u64 {
                     s.seat.joined = Some(who)

@@ -195,6 +195,32 @@ fn wire_plan_subscribe[G: send, H: shareable + inert + send](
     freshness: Option[Freshness],
     full_room_limit: Option[u32],
 ) -> Result[ServicePlan, u16] {
+    let checked = wire_check_subscribe(
+        mut s,
+        r,
+        sub,
+        wire_slot,
+        take arg,
+        take resume,
+        freshness,
+        full_room_limit,
+    )?
+    match take checked {
+        HeldSubscribe(take waiting) => Ok(wire_hold_subscribe(mut s.seat, take waiting)),
+        take answered => Ok(take answered),
+    }
+}
+
+fn wire_check_subscribe[G: send, H: shareable + inert + send](
+    mut s: WireSession[G],
+    r: Registry[G, H],
+    sub: u32,
+    wire_slot: u32,
+    take arg: Bytes,
+    take resume: Option[Bytes],
+    freshness: Option[Freshness],
+    full_room_limit: Option[u32],
+) -> Result[ServicePlan, u16] {
     let Open(caller: subject, entries: entries) = view s.seat.handshake else {
         return Error(1008u16)
     }
@@ -278,84 +304,127 @@ fn wire_plan_subscribe[G: send, H: shareable + inert + send](
         if is_room || is_primary || wants_primary {
             return Ok(PlannedLegSubscribe(sub, wire_slot, take arg, freshness))
         }
-        let caller = arc.share(subject)
-        let config = WireServiceConfig(
+        let route = ReaderRoute(wire_slot, reads, clone(arg))
+        return Ok(HeldSubscribe(wire_subscribe_wait(
+            s,
+            sub,
+            subject,
+            take key,
+            take arg,
+            freshness,
+            take route,
+        )))
+    }
+    let route = match room_entry {
+        Some(
+            registered,
+        ) => RoomRoute(RoomRequest(
+            key: RoomKey(entry: registered.index, arg: clone(arg)),
+            codec: (registered.codecs)(),
+            bounds: registered.bounds,
+        )),
+        None => PublisherRoute,
+    }
+    Ok(HeldSubscribe(wire_subscribe_wait(
+        s,
+        sub,
+        subject,
+        take key,
+        take arg,
+        freshness,
+        take route,
+    )))
+}
+
+fn wire_subscribe_wait[G: send](
+    s: WireSession[G],
+    sub: u32,
+    caller: Arc[Caller],
+    take key: Arc[Bytes],
+    take arg: Bytes,
+    freshness: Option[Freshness],
+    take route: SubscribeRoute,
+) -> Box[WireSubscribeWait] {
+    box
+        .new(WireSubscribeWait(
+        sub: sub,
+        caller: arc.share(caller),
+        key: take key,
+        arg: take arg,
+        freshness: freshness,
+        maximum: reply_slots_max(s.seat.reply_bounds),
+        config: WireServiceConfig(
             frame_max: s.origin.frame_max,
             max_subs: s.origin.max_subs,
             budget: s.budget,
             record_limit: s.seat.record_limit,
             quota_fixed: s.origin.quota_fixed,
-        )
-        let previous = replace(mut s.seat.subscription_room, NoQuota)
-        let (
-            take room_after,
-            take held,
-        ) = hold_in_owner_quota(
-            take previous,
-            config,
-            reply_slots_max(s.seat.reply_bounds),
-            take caller,
-            take key,
-            clone(arg),
-        )
-        s.seat.subscription_room = take room_after
-        return match take held {
-            Ok(take held_input) => {
-                let mut input = take held_input
-                input.required = match freshness {
-                    Some(AtLeast(position)) => Some(box.new(position)),
-                    _ => None,
-                }
-                Ok(PlannedReaderSubscribe(sub, wire_slot, reads, freshness, take arg, take input))
-            },
-            Error(_) => Ok(SubscriptionRefusal(sub, Refused(Overloaded))),
-        }
+        ),
+        route: take route,
+    ))
+}
+
+// The publisher returns an unsubscribed input's share after the client may already have
+// replaced it, so a shortage of that kind waits instead of refusing the replacement.
+fn wire_hold_subscribe(
+    mut seat: WireServiceSeat,
+    take waiting: Box[WireSubscribeWait],
+) -> ServicePlan {
+    let live = list.len(seat.subs)
+    let debit = subscription_debit(waiting.caller, waiting.key, waiting.arg)
+    let awaits = match seat.subscription_room {
+        NoQuota => false,
+        PlainQuota(mut quota) => subscription_awaits_release(mut quota, live, debit),
+        EventQuota(mut accounting) => match accounting.room {
+            Some(mut quota) => subscription_awaits_release(mut quota, live, debit),
+            None => false,
+        },
     }
-    let caller = arc.share(subject)
-    let room_req = match room_entry {
-        Some(
-            registered,
-        ) => Some(RoomRequest(
-            key: RoomKey(entry: registered.index, arg: clone(arg)),
-            codec: (registered.codecs)(),
-            bounds: registered.bounds,
-        )),
-        None => None,
+    if awaits {
+        return HeldSubscribe(take waiting)
     }
-    let config = WireServiceConfig(
-        frame_max: s.origin.frame_max,
-        max_subs: s.origin.max_subs,
-        budget: s.budget,
-        record_limit: s.seat.record_limit,
-        quota_fixed: s.origin.quota_fixed,
-    )
-    let previous = replace(mut s.seat.subscription_room, NoQuota)
+    let WireSubscribeWait(
+        sub: sub,
+        caller: take caller,
+        key: take key,
+        arg: take arg,
+        freshness: freshness,
+        maximum: maximum,
+        config: take config,
+        route: take route,
+    ) = box.unbox(take waiting)
+    let previous = replace(mut seat.subscription_room, NoQuota)
     let (
         take room_after,
         take held,
-    ) = hold_in_owner_quota(
-        take previous,
-        config,
-        reply_slots_max(s.seat.reply_bounds),
-        take caller,
-        take key,
-        take arg,
-    )
-    s.seat.subscription_room = take room_after
-    match take held {
-        Ok(take held_input) => {
-            let mut input = take held_input
-            input.required = match freshness {
-                Some(AtLeast(position)) => Some(box.new(position)),
-                _ => None,
-            }
-            match take room_req {
-                Some(take plan) => Ok(PlannedRoomSubscribe(sub, take plan, take input)),
-                None => Ok(PlannedSubscribe(sub, take input)),
-            }
-        },
-        Error(_) => Ok(SubscriptionRefusal(sub, Refused(Overloaded))),
+    ) = hold_in_owner_quota(take previous, config, maximum, take caller, take key, take arg)
+    seat.subscription_room = take room_after
+    let Ok(take held_input) = take held else {
+        return SubscriptionRefusal(sub, Refused(Overloaded))
     }
+    let mut input = take held_input
+    input.required = match freshness {
+        Some(AtLeast(position)) => Some(box.new(position)),
+        _ => None,
+    }
+    match take route {
+        PublisherRoute => PlannedSubscribe(sub, take input),
+        RoomRoute(take entry) => PlannedRoomSubscribe(sub, take entry, take input),
+        ReaderRoute(
+            wire_slot,
+            reads,
+            take again,
+        ) => PlannedReaderSubscribe(sub, wire_slot, reads, freshness, take again, take input),
+    }
+}
+
+fn wire_retry_subscribe[G: send](mut s: WireSession[G], mut work: WireWork) -> Result[(), u16] {
+    work.state.requests.quota_wait = false
+    let Some(take waiting) = seat_take_share_wait(mut s.seat) else {
+        return Ok(())
+    }
+    let plan = wire_hold_subscribe(mut s.seat, take waiting)
+    wire_apply_plan(mut s, mut work, take plan)
 }
 
 fn wire_apply_subscribe_seat(
@@ -442,7 +511,7 @@ fn wire_apply_subscribe_seat(
     seat.completes = 0u64
     // A fresh join can wait for its id while an old terminal frame is queued.
     wire_prune_output_seat(mut seat, publisher, mut work.state.writes.output, Some(sub))
-    seat.joining = Some(box.new(WireJoinWait(answer: take hear, sub, generation)))
+    seat.waiting = Joining(box.new(WireJoinWait(answer: take hear, sub, generation)))
     Ok(())
 }
 
@@ -667,7 +736,7 @@ fn wire_poll_admit_seat(
     if let Some(_) = work.state.writes.join {
         return
     }
-    if option.is_none(seat.joining) {
+    if !seat_joining(seat) {
         return
     }
     // Cross-unit Joins drop `Join.told` in `encode_pub_in_to_cross` and receive
@@ -677,8 +746,8 @@ fn wire_poll_admit_seat(
             return
         }
     }
-    let received: Option[Option[Admit]] = match seat.joining {
-        Some(pending) => match channel.try_receive(pending.answer) {
+    let received: Option[Option[Admit]] = match seat.waiting {
+        Joining(pending) => match channel.try_receive(pending.answer) {
             Ok(take a) => Some(Some(take a)),
             Error(Empty) => None,
             _ => Some(None)
@@ -688,7 +757,7 @@ fn wire_poll_admit_seat(
     let Some(take answer) = take received else {
         return
     }
-    let pending = option.unwrap(replace(mut seat.joining, None))
+    let pending = option.unwrap(seat_take_join(mut seat))
     let sub = pending.sub
     match take answer {
         Some(Admit(who: who, round: take register)) if who != 0u64 => {
