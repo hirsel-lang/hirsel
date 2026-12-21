@@ -2,7 +2,7 @@
 
 Build from the checkout with `hirsel build compiler/hirsel-git-cli --release --output target/hirsel-git`. Run the resulting executable inside a repository or pass a relative directory with `-C`. The process receives its current directory, arguments, standard streams and six Git identity variables. It has no network or program execution grant.
 
-## Compatibility matrix v22
+## Compatibility matrix v23
 
 The comparison versions are Git 2.43.0 and 2.53.0. Both SHA-1 and SHA-256 are supported. Raw paths in tree objects are preserved byte for byte with `-z`.
 
@@ -26,7 +26,8 @@ The comparison versions are Git 2.43.0 and 2.53.0. Both SHA-1 and SHA-256 are su
 | `for-each-ref` | Full ref names, directory prefixes, final `/*`, `--stdin`, the same reachability filters as `tag`, and `--format=` | Default output gives object ID, type and full ref. Annotated tags keep their own ID and type when their commit matches. |
 | `branch` | `--show-current`, local listings with `-l` or `--list`, literal names and the same reachability filters as `tag` | Marks the current branch with `*` and branches checked out in other worktrees with `+`. With detached HEAD, `--show-current` prints nothing and listings require literal names. |
 | `branch` writes | `NAME [START]` with optional leading `-f` or `--force`, `-d NAME`, `--delete NAME` or `-D NAME` | One direct loose branch in a bare repository. Defaults to HEAD. Peels annotated tags to commits. Safe deletion requires a merge into HEAD. |
-| `symbolic-ref` | `[-q]` or `--quiet`, optional `--short`, `--recurse` or `--no-recurse`, then `HEAD` or a full ref | Read only. Resolves at most 16 names. Quiet mode exits 1 for a direct or absent reference. |
+| `symbolic-ref` | `[-q]` or `--quiet`, optional `--short`, `--recurse` or `--no-recurse`, then `HEAD` or a full ref | Resolves at most 16 names. Quiet mode exits 1 for a direct or absent reference. |
+| `symbolic-ref` writes | `HEAD refs/NAME` | Points HEAD at a full ref, including an unborn branch. Requires a bare repository with the same restrictions as `update-ref`. |
 | `commit-graph` | `verify`, `write --reachable` or `write --stdin-commits`, optional trailing `--no-progress` | Verifies the graph against commit objects. Writes a single file with topological levels and octopus edges. Refuses writes over split chains or in shallow repositories. |
 | `merge-base` | `--is-ancestor A B` | Returns 0 for an ancestor, 1 for a negative result and 128 on error. |
 | `tag` | No arguments, `-l` or `--list`, literal names, and one of `--merged`, `--no-merged`, `--contains`, `--no-contains` with an optional revision | Lists UTF-8 names in byte order. Filters default to HEAD and follow all parents. Tags pointing to trees or blobs are excluded from reachability queries. |
