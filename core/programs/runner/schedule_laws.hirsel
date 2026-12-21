@@ -873,3 +873,521 @@ fn head_sweeps_expired_rows(
     }
     store.close(take db)
 }
+
+fn durable_law_finish_span(take span: Option[CallSpan], version: u64) {
+    if let Some(take s) = take span {
+        let (sink, id, name) = end_span(take s)
+        telemetry.close(
+            sink,
+            id,
+            name,
+            CallRecord(
+                result: 0u8,
+                number: 0u32,
+                entry: 0u32,
+                arg_bytes: 0u64,
+                version,
+                deadline: 0u64,
+                replayed: false,
+            ),
+        )
+    }
+}
+
+fn durable_law_drop_db(take _db: store.Db) {}
+
+fn durable_law_set_alarm(
+    mut db: store.Db,
+    h: ScheduleLaw,
+    name: String,
+    period: u64,
+) -> schedule.Registration waits {
+    let made = store.run(
+        mut db,
+        None,
+        (store.copy_env(h), clone(name), period),
+        fn(mut tx, env) -> Result[schedule.Registration, schedule.Error] {
+            let (take wiring, take work) = schedule_law_wiring()
+            schedule.every(mut tx, env.0.schedules, wiring, env.1, env.2, work, Invocation)
+        },
+    )
+    let commit = schedule_law_commit(take made)
+    result.unwrap(store.durable(mut db, commit.ticket))
+    commit.value
+}
+
+fn durable_law_find_named(
+    mut db: store.Db,
+    h: ScheduleLaw,
+    name: String,
+) -> Option[schedule.Status] waits {
+    let observed = store.run(
+        mut db,
+        None,
+        (store.copy_env(h.schedules), clone(name)),
+        fn(mut tx, env) -> Result[Option[schedule.Status], store.Error] {
+            schedule.status(tx, env.0, env.1)
+        },
+    )
+    let commit = schedule_law_commit(take observed)
+    let store.Done(value: take status, ..) = take commit
+    take status
+}
+
+@test
+fn durable_timer_replace_and_cancel_across_eviction_restart(
+    d: Dir,
+    random: Random,
+    tasks: Tasks,
+    trace_sink: Telemetry,
+) -> Result[(), String] waits {
+    let base = 1709078400000u64
+    let (c, take control) = provide.clock(0u64, base)
+    let mut time = take control
+    let mut tel = head_telemetry(trace_sink, random, 1000000)
+    let root_ctx = trace_root(mut tel.ids)
+    let root_span = open_span(tel.t, root_ctx, TRIGGER_FIRE)
+
+    let dir = triggers.law_directory(d)
+    let mut db = result.unwrap(store.open(tasks, dir, c, random, triggers.law_options()))
+    let h = result.unwrap(store.bind_declaration(mut db, Migrate, schedule_law_schema))
+
+    // 1. Register initial 1000 ms alarm due at base + 1000.
+    let first = durable_law_set_alarm(mut db, h, "alarm-job", 1000u64)
+
+    // 2. Replace 1 ms before expiry (at base + 999) with a 5000 ms alarm due at base + 5999.
+    clock.set_wall(mut time, base + 999u64)
+    let replace_span = open_span(tel.t, trace_child(mut tel.ids, root_ctx), STORE_TXN)
+    let replacement = durable_law_set_alarm(mut db, h, "alarm-job", 5000u64)
+    durable_law_finish_span(take replace_span, store.version(store.snapshot(db)))
+
+    if replacement == first {
+        return Error("timer replacement did not mint a new Registration")
+    }
+    let Some(Cancelled) = schedule_law_settled(db, h, first.id) else {
+        return Error("replaced alarm did not settle Cancelled before eviction")
+    }
+    let Changed = schedule_law_remove(mut db, h, "alarm-job", first) else {
+        return Error("stale registration removal was not refused with Changed")
+    }
+
+    // 3. Evict and restart cleanly across disk reopen.
+    result.unwrap(store.close(take db))
+    let mut reopened = result.unwrap(store.open(tasks, dir, c, random, triggers.law_options()))
+    let h2 = result.unwrap(store.bind_declaration(mut reopened, Open, schedule_law_schema))
+
+    // 4. Advance past the OLD expiry (base + 1500): old alarm must remain Cancelled and
+    //    the replacement must still be scheduled for base + 5999 (not prematurely due).
+    clock.set_wall(mut time, base + 1500u64)
+    let Some(Cancelled) = schedule_law_settled(reopened, h2, first.id) else {
+        return Error("replaced alarm lost Cancelled outcome across eviction/restart")
+    }
+    let Some(mid_status) = durable_law_find_named(mut reopened, h2, "alarm-job") else {
+        return Error("replacement alarm missing after eviction/restart")
+    }
+    if mid_status.registration != replacement
+        || mid_status.tick != replacement.id
+        || mid_status.next != base + 5999u64
+        || option.is_some(mid_status.last_run) {
+        return Error("replacement alarm state drifted across eviction/restart")
+    }
+
+    // 5. Advance to replacement expiry (base + 5999) and fire once; reconcile by Registration.
+    clock.set_wall(mut time, base + 5999u64)
+    let fire_span = open_span(tel.t, trace_child(mut tel.ids, root_ctx), TRIGGER_FIRE)
+    schedule_law_fire(mut reopened, h2, replacement.id)
+    durable_law_finish_span(take fire_span, store.version(store.snapshot(reopened)))
+
+    let Some(fired) = durable_law_find_named(mut reopened, h2, "alarm-job") else {
+        return Error("replacement alarm vanished after firing")
+    }
+    if fired.registration != replacement
+        || fired.tick == replacement.id
+        || fired.next != base + 10999u64
+        || option.is_none(fired.last_run)
+        || list.len(fired.history) != 1u64 {
+        return Error("replacement alarm did not fire exactly once at new expiry")
+    }
+    let Ran(ran_at, _) = fired.history[0u64] else {
+        return Error("replacement alarm history did not record Ran")
+    }
+    if ran_at != base + 5999u64 {
+        return Error("replacement alarm fired at wrong wall time")
+    }
+
+    // 6. Cancel 1 ms before the next scheduled wake (at base + 10998), then evict & restart.
+    clock.set_wall(mut time, base + 10998u64)
+    let cancel_span = open_span(tel.t, trace_child(mut tel.ids, root_ctx), STORE_TXN)
+    let Removed = schedule_law_remove(mut reopened, h2, "alarm-job", replacement) else {
+        return Error("active alarm cancellation did not return Removed")
+    }
+    durable_law_finish_span(take cancel_span, store.version(store.snapshot(reopened)))
+
+    let Some(Cancelled) = schedule_law_settled(reopened, h2, fired.tick) else {
+        return Error("cancelled next alarm did not settle Cancelled")
+    }
+
+    result.unwrap(store.close(take reopened))
+    let mut after_cancel = result.unwrap(store.open(tasks, dir, c, random, triggers.law_options()))
+    let h3 = result.unwrap(store.bind_declaration(mut after_cancel, Open, schedule_law_schema))
+
+    // 7. Advance well past the cancelled expiry: schedule remains absent and alarm stays Cancelled.
+    clock.set_wall(mut time, base + 20000u64)
+    if option.is_some(durable_law_find_named(mut after_cancel, h3, "alarm-job")) {
+        return Error("cancelled alarm reappeared after eviction/restart")
+    }
+    let Some(Cancelled) = schedule_law_settled(after_cancel, h3, fired.tick) else {
+        return Error("cancelled alarm outcome lost after eviction/restart")
+    }
+    if option
+        .is_some(result
+        .unwrap(triggers.pending_at(
+        result.unwrap(store.reader(after_cancel)),
+        store.snapshot(after_cancel),
+        h3.triggers,
+        fired.tick,
+    ))) {
+        return Error("cancelled alarm is still pending after eviction/restart")
+    }
+
+    durable_law_finish_span(take root_span, store.version(store.snapshot(after_cancel)))
+    result.unwrap(store.close(take after_cancel))
+    Ok(())
+}
+
+fn durable_law_ledger_table(mut d: store.Declare) -> Result[store.Table[u64, u64], store.Error] {
+    let tbl = store.declare_table_with(mut d, "ledger", std.codec.key_u64(), std.codec.of_u64())?
+    store.finish(mut d, take tbl)
+}
+
+fn durable_law_verify_range(
+    db: store.Db,
+    tbl: store.Table[u64, u64],
+    count: u64,
+    first_count: u64,
+    first_offset: u64,
+    second_offset: u64,
+) -> Result[(), String] waits {
+    let read = result.unwrap(store.reader(db))
+    let snap = store.snapshot(db)
+    let mut rows = result.unwrap(store.scan(read, snap, tbl, Unbounded, Unbounded))
+    for k in 0u64 .. count {
+        let Some((rk, rv)) = result.unwrap(store.next(read, mut rows)) else {
+            return Error("missing ledger key \(k) after recovery")
+        }
+        let want = if k < first_count {
+            first_offset + k
+        } else {
+            second_offset + k
+        }
+        if rk != k || rv != want {
+            return Error("ledger mismatch at key \(k): expected \(want), got \(rv)")
+        }
+    }
+    if let Some(_) = result.unwrap(store.next(read, mut rows)) {
+        return Error("extra ledger row found after recovery")
+    }
+    Ok(())
+}
+
+fn durable_law_attempt(tag: u8) -> Bytes {
+    let mut out: Bytes = list.with_capacity(16)
+    for i in 0u64 .. 16 {
+        list.push(mut out, tag + int.narrow(i))
+    }
+    take out
+}
+
+fn durable_law_owner_takeover_body(
+    take endpoint: s3.sim.Endpoint,
+    sim_time: Clock,
+    random: Random,
+    tasks: Tasks,
+    mut world: store.LevelWorld,
+    mut tel: HeadTelemetry,
+    root_ctx: std.telemetry.Context,
+) -> Result[u64, String] waits {
+    let auth_a = store.sim_authority(
+        sim_release_client(endpoint, sim_time, tasks, random),
+        sim_release_levels(),
+        result.unwrap(store.level_sync(mut world)),
+        30000u64,
+    )
+    let mut owner_a = match store.open_authority(
+        tasks,
+        take auth_a,
+        sim_time,
+        random,
+        sim_release_options(),
+    ) {
+        Ok(take v) => take v,
+        Error(
+            store.Refusal(error: take err, ..),
+        ) => fail("owner A open_authority failed: \(store.refusal_text(take err))"),
+    }
+    let claim_a = result.unwrap(store.claim_of(owner_a))
+    let mut decl = result.unwrap(store.declare(owner_a, Migrate))
+    let tbl_a = result.unwrap(durable_law_ledger_table(mut decl))
+    let schema_tkt = result.unwrap(store.seal(mut owner_a, take decl))
+    result.unwrap(store.durable(mut owner_a, schema_tkt))
+
+    // Commit and make durable an acknowledged prefix of 8 offered writes on Owner A.
+    let prefix_count = 8u64
+    for k in 0u64 .. prefix_count {
+        let tx_span = open_span(tel.t, trace_child(mut tel.ids, root_ctx), STORE_TXN)
+        let res = store.run(
+            mut owner_a,
+            None,
+            (k, 100u64 + k, store.copy_env(tbl_a)),
+            fn(mut tx, env) -> Result[(), store.Error] {
+                store.put(mut tx, env.2, env.0, env.1)
+            },
+        )
+        let Committed(store.Done(ticket: tkt, ..)) = result.unwrap(take res) else {
+            fail("owner A offered write \(k) did not commit")
+        }
+        result.unwrap(store.durable(mut owner_a, tkt))
+        durable_law_finish_span(take tx_span, store.version(store.snapshot(owner_a)))
+    }
+    let ack_head = store.version(store.snapshot(owner_a))
+
+    // Successor Owner B takes over authority with ClaimAuth(Permit, expect=claim_a)
+    // while Owner A is still alive, deposing Owner A and advancing the fence epoch.
+    let mut opts_b = sim_release_options()
+    opts_b.settings.create = Some(false)
+    opts_b
+        .claim_auth = Some(store.ClaimAuth(
+        expect: Some(clone(claim_a)),
+        expect_progress: None,
+        attempt: durable_law_attempt(0x20u8),
+        class: Permit,
+    ))
+    let auth_b = store.sim_authority(
+        sim_release_client(endpoint, sim_time, tasks, random),
+        sim_release_levels(),
+        result.unwrap(store.level_sync(mut world)),
+        30000u64,
+    )
+    let mut owner_b = match store.open_authority(tasks, take auth_b, sim_time, random, opts_b) {
+        Ok(take v) => take v,
+        Error(
+            store.Refusal(error: take err, ..),
+        ) => fail("owner B open_authority failed: \(store.refusal_text(take err))"),
+    }
+    let claim_b = result.unwrap(store.claim_of(owner_b))
+    if claim_b.epoch <= claim_a.epoch {
+        fail("owner B claim epoch \(claim_b.epoch) did not advance past \(claim_a.epoch)")
+    }
+    let tbl_b = result
+        .unwrap(store.table(mut owner_b, "ledger", std.codec.key_u64(), std.codec.of_u64()))
+    if store.version(store.snapshot(owner_b)) != ack_head {
+        fail(
+            "owner B head mismatch: expected \(ack_head), got \(store.version(store.snapshot(owner_b)))",
+        )
+    }
+    durable_law_verify_range(owner_b, tbl_b, prefix_count, prefix_count, 100u64, 200u64)?
+
+    // A delayed takeover citing Owner A's stale claim must be refused Superseded.
+    let mut stale_opts = sim_release_options()
+    stale_opts.settings.create = Some(false)
+    stale_opts
+        .claim_auth = Some(store.ClaimAuth(
+        expect: Some(clone(claim_a)),
+        expect_progress: None,
+        attempt: durable_law_attempt(0x40u8),
+        class: Permit,
+    ))
+    let auth_stale = store.sim_authority(
+        sim_release_client(endpoint, sim_time, tasks, random),
+        sim_release_levels(),
+        result.unwrap(store.level_sync(mut world)),
+        30000u64,
+    )
+    match store.open_authority(tasks, take auth_stale, sim_time, random, stale_opts) {
+        Error(store.Refusal(error: Superseded(actual, _, _), ..)) => {
+            if actual != claim_b {
+                fail("stale claimant Superseded carried wrong incumbent claim")
+            }
+        },
+        Error(
+            store.Refusal(error: take err, ..),
+        ) => fail("stale claimant returned unexpected error: \(store.refusal_text(take err))"),
+        Ok(take unexpected) => {
+            let _ = store.close(take unexpected)
+            fail("stale claimant unexpectedly won takeover")
+        },
+    }
+
+    // Deposed Owner A attempts another offered write and durability fence: must be fenced!
+    let stale_run = store.run(
+        mut owner_a,
+        None,
+        store.copy_env(tbl_a),
+        fn(mut tx, tbl) -> Result[(), store.Error] {
+            store.put(mut tx, tbl, 99u64, 9999u64)
+        },
+    )
+    let fenced_ok = match take stale_run {
+        Error(Fenced(_)) => true,
+        Error(Lost) => true,
+        Ok(
+            Committed(store.Done(ticket: stale_tkt, ..)),
+        ) => match store.durable(mut owner_a, stale_tkt) {
+            Error(Fenced(_)) => true,
+            Error(Lost) => true,
+            Error(
+                take err,
+            ) => fail(
+                "deposed owner A durable returned unexpected error: \(store.refusal_text(take err))",
+            ),
+            Ok(()) => false,
+        },
+        Error(
+            take err,
+        ) => fail("deposed owner A run returned unexpected error: \(store.refusal_text(take err))"),
+        _ => false,
+    }
+    if !fenced_ok {
+        fail("deposed owner A was not fenced on subsequent durable write")
+    }
+    let _ = store.close(take owner_a)
+
+    // Owner B commits 4 successor writes; verify Owner A's rejected write never appeared.
+    for k in prefix_count .. prefix_count + 4u64 {
+        let tx_span = open_span(tel.t, trace_child(mut tel.ids, root_ctx), STORE_TXN)
+        let res = store.run(
+            mut owner_b,
+            None,
+            (k, 200u64 + k, store.copy_env(tbl_b)),
+            fn(mut tx, env) -> Result[(), store.Error] {
+                store.put(mut tx, env.2, env.0, env.1)
+            },
+        )
+        let Committed(store.Done(ticket: tkt, ..)) = result.unwrap(take res) else {
+            fail("owner B successor write \(k) did not commit")
+        }
+        result.unwrap(store.durable(mut owner_b, tkt))
+        durable_law_finish_span(take tx_span, store.version(store.snapshot(owner_b)))
+    }
+    let final_head = store.version(store.snapshot(owner_b))
+    result.unwrap(store.close(take owner_b))
+
+    // Owner C reopens with ClaimAuth(Permit, expect=claim_b) and verifies exact combined state.
+    let mut opts_c = sim_release_options()
+    opts_c.settings.create = Some(false)
+    opts_c
+        .claim_auth = Some(store.ClaimAuth(
+        expect: Some(clone(claim_b)),
+        expect_progress: None,
+        attempt: durable_law_attempt(0x60u8),
+        class: Permit,
+    ))
+    let auth_c = store.sim_authority(
+        sim_release_client(endpoint, sim_time, tasks, random),
+        sim_release_levels(),
+        result.unwrap(store.level_sync(mut world)),
+        30000u64,
+    )
+    let mut owner_c = match store.open_authority(tasks, take auth_c, sim_time, random, opts_c) {
+        Ok(take v) => take v,
+        Error(
+            store.Refusal(error: take err, ..),
+        ) => fail("owner C open_authority failed: \(store.refusal_text(take err))"),
+    }
+    let tbl_c = result
+        .unwrap(store.table(mut owner_c, "ledger", std.codec.key_u64(), std.codec.of_u64()))
+    if store.version(store.snapshot(owner_c)) != final_head {
+        fail("owner C head mismatch after clean takeover")
+    }
+    durable_law_verify_range(owner_c, tbl_c, prefix_count + 4u64, prefix_count, 100u64, 200u64)?
+    result.unwrap(store.close(take owner_c))
+    Ok(final_head)
+}
+
+@test
+fn controlled_owner_kill_acknowledged_prefix_and_successor_fencing(
+    d: Dir,
+    real: Clock,
+    random: Random,
+    tasks: Tasks,
+    trace_sink: Telemetry,
+) -> Result[(), String] waits {
+    let mut tel = head_telemetry(trace_sink, random, 1000000)
+    let root_ctx = trace_root(mut tel.ids)
+    let root_span = open_span(tel.t, root_ctx, STORE_TXN)
+
+    // Part A: Object-backed authority takeover & fencing under offered writes.
+    let seed = 9753u64
+    let mut spec = s3.bucket.spec(seed)
+    spec.max_body = 1048576u64
+    spec.server_bytes = 16777216u64
+    let (take virtual, sim_time) = std.sim.world.new(seed, 0u64, 1369353600000u64)
+    let (
+        control,
+        clock_cmds,
+    ): (Sender[StagedClockCommand], Receiver[StagedClockCommand]) = channel.new(1u64)
+    let driver = task.spawn(
+        tasks,
+        bytes 65536u64,
+        StagedClock(world: take virtual, commands: take clock_cmds, real),
+        staged_clock,
+    )
+    let (endpoint, take sim) = s3.bucket.serve(tasks, sim_time, take spec)
+    let mut world = result.unwrap(store.level_world(tasks, sim_time, list.new(), 1048576u64))
+    let final_head = durable_law_owner_takeover_body(
+        take endpoint,
+        sim_time,
+        random,
+        tasks,
+        mut world,
+        mut tel,
+        root_ctx,
+    )?
+    let _ = result.unwrap(store.level_log(take world))
+    let _ = channel.send(control, Stop)
+    let _ = result.unwrap(task.join(take sim))
+    result.unwrap(task.join(take driver))
+
+    // Part B: Local Directory abrupt owner drop without close recovers exact acknowledged prefix.
+    let mut dir_name = string.with_capacity(64u64)
+    let child = result.unwrap(std.dir.create_temp(d, mut dir_name))
+    let mut dir_opts = store.writer_opening(Directory, 134217728u64, store.default_settings())
+    let mut dir_db = result.unwrap(store.open(tasks, child, real, random, dir_opts))
+    let mut dir_decl = result.unwrap(store.declare(dir_db, Migrate))
+    let dir_tbl = result.unwrap(durable_law_ledger_table(mut dir_decl))
+    let dir_schema_tkt = result.unwrap(store.seal(mut dir_db, take dir_decl))
+    result.unwrap(store.durable(mut dir_db, dir_schema_tkt))
+    for k in 0u64 .. 6u64 {
+        let res = store.run(
+            mut dir_db,
+            None,
+            (k, 300u64 + k, store.copy_env(dir_tbl)),
+            fn(mut tx, env) -> Result[(), store.Error] {
+                store.put(mut tx, env.2, env.0, env.1)
+            },
+        )
+        let Committed(store.Done(ticket: tkt, ..)) = result.unwrap(take res) else {
+            return Error("directory write \(k) did not commit")
+        }
+        result.unwrap(store.durable(mut dir_db, tkt))
+    }
+    let dir_ack_head = store.version(store.snapshot(dir_db))
+    store.allow_unverified_teardown(mut dir_db)
+    durable_law_drop_db(take dir_db)
+
+    dir_opts.settings.create = Some(false)
+    let mut dir_reopened = result.unwrap(store.open(tasks, child, real, random, dir_opts))
+    let dir_tbl2 = result
+        .unwrap(store.table(mut dir_reopened, "ledger", std.codec.key_u64(), std.codec.of_u64()))
+    if store.version(store.snapshot(dir_reopened)) != dir_ack_head {
+        result.unwrap(store.close(take dir_reopened))
+        let _ = std.dir.remove_all(d, dir_name)
+        return Error("directory crash recovery head mismatch")
+    }
+    durable_law_verify_range(dir_reopened, dir_tbl2, 6u64, 6u64, 300u64, 300u64)?
+    result.unwrap(store.close(take dir_reopened))
+    result.unwrap(std.dir.remove_all(d, dir_name))
+
+    durable_law_finish_span(take root_span, final_head)
+    Ok(())
+}

@@ -742,7 +742,95 @@ fn disk_relief_tick(take t: DiskReliefTicker) -> List[u64] waits {
     late
 }
 
-fn disk_relief_seed(mut db: Db, t: Table[u64, Bytes]) waits {
+type DiskReliefBytes {
+    start_acked: u64,
+    start_seg: u64,
+    last_pack: u64,
+    last_checkpointed: u64,
+    pack_bytes: u64,
+    manifest_bytes: u64,
+}
+
+fn disk_relief_manifest_slot(d: Dir) -> u64 waits {
+    let a = match host.stat(d, "MANIFEST.a") {
+        Ok(info) => info.size,
+        Error(_) => 0u64,
+    }
+    let b = match host.stat(d, "MANIFEST.b") {
+        Ok(info) => info.size,
+        Error(_) => 0u64,
+    }
+    order.max(a, b)
+}
+
+fn disk_relief_dir_footprint(d: Dir, next_pack: u64, max_seg: u64) -> (u64, u64, u64) waits {
+    let mut j_bytes = 0u64
+    for seq in 1u64 .. max_seg + 2 {
+        let path = result.unwrap(manifest.journal_path(seq, ""))
+        if let Ok(info) = host.stat(d, path) {
+            j_bytes += info.size
+        }
+        let end_path = result.unwrap(manifest.journal_path(seq, ".end"))
+        if let Ok(info) = host.stat(d, end_path) {
+            j_bytes += info.size
+        }
+    }
+    let mut p_bytes = 0u64
+    for seq in 1u64 .. next_pack + 2 {
+        let path = result.unwrap(manifest.paged_pack_path(seq))
+        if let Ok(info) = host.stat(d, path) {
+            p_bytes += info.size
+        }
+    }
+    let mut m_bytes = 0u64
+    for name in ["MANIFEST.a", "MANIFEST.b"] {
+        if let Ok(info) = host.stat(d, name) {
+            m_bytes += info.size
+        }
+    }
+    (j_bytes, p_bytes, m_bytes)
+}
+
+fn disk_relief_bytes_begin(child: Dir, db: Db) -> DiskReliefBytes waits {
+    let qa = queue_accounting(disk_state(db))
+    DiskReliefBytes(
+        start_acked: qa.acked_bytes + qa.inflight,
+        start_seg: file_seq(db),
+        last_pack: disk_bench_next_pack(child),
+        last_checkpointed: db.accounting.checkpointed,
+        pack_bytes: 0u64,
+        manifest_bytes: 0u64,
+    )
+}
+
+fn disk_relief_bytes_sample(mut tracker: DiskReliefBytes, child: Dir, db: Db) waits {
+    let cur_cp = db.accounting.checkpointed
+    if cur_cp > tracker.last_checkpointed {
+        let new_pack = disk_bench_next_pack(child)
+        for seq in tracker.last_pack .. new_pack {
+            let path = result.unwrap(manifest.paged_pack_path(seq))
+            if let Ok(info) = host.stat(child, path) {
+                tracker.pack_bytes += info.size
+            }
+        }
+        let cuts = cur_cp - tracker.last_checkpointed
+        tracker.manifest_bytes += cuts * disk_relief_manifest_slot(child)
+        tracker.last_pack = new_pack
+        tracker.last_checkpointed = cur_cp
+    }
+}
+
+fn disk_relief_bytes_journal(tracker: DiskReliefBytes, db: Db) -> u64 {
+    let qa = queue_accounting(disk_state(db))
+    let total_acked = qa.acked_bytes + qa.inflight
+    let seg_delta = int.saturating_sub(file_seq(db), tracker.start_seg)
+    int.saturating_sub(total_acked, tracker.start_acked) + seg_delta * 72u64
+}
+
+fn disk_relief_drop_db(take _db: Db) {}
+
+fn disk_relief_seed(mut db: Db, child: Dir, t: Table[u64, Bytes]) -> (u64, u64, u64) waits {
+    let mut tracker = disk_relief_bytes_begin(child, db)
     let mut first = 0u64
     let mut since_cut = 0u64
     while first < DISK_RELIEF_ROWS limit DISK_RELIEF_ROWS {
@@ -767,9 +855,13 @@ fn disk_relief_seed(mut db: Db, t: Table[u64, Bytes]) waits {
         if since_cut >= 1024 || first >= DISK_RELIEF_ROWS {
             let cut = result.unwrap(checkpoint(mut db))
             result.unwrap(durable(mut db, cut))
+            disk_relief_bytes_sample(mut tracker, child, db)
             since_cut = 0
         }
     }
+    disk_relief_bytes_sample(mut tracker, child, db)
+    let j = disk_relief_bytes_journal(tracker, db) + 72u64
+    (j, tracker.pack_bytes, tracker.manifest_bytes)
 }
 
 fn disk_relief_commit(mut db: Db, t: Table[u64, Bytes], round: u64, batch: u64) -> Ticket waits {
@@ -886,7 +978,8 @@ fn disk_bench_bl15_relief(
     let codec = std.codec.of_bytes()
     result.unwrap(law_table(mut db, "relief", std.codec.key_u64(), codec))
     let t = result.unwrap(table(mut db, "relief", std.codec.key_u64(), codec))
-    disk_relief_seed(mut db, t)
+    let (fixture_journal, fixture_pack, fixture_manifest) = disk_relief_seed(mut db, child, t)
+    let fixture_total = fixture_journal + fixture_pack + fixture_manifest
     let start_pack = disk_bench_next_pack(child)
     let eff_checkpoint = disk_state(db).options.checkpoint_bytes
     let eff_journal_limit = disk_state(db).options.journal_limit
@@ -937,6 +1030,7 @@ fn disk_bench_bl15_relief(
     let mut relief_gates = 0u64
     let mut unreleased = false
     let mut last_ticket: Option[Ticket] = None
+    let mut bytes_tracker = disk_relief_bytes_begin(child, db)
     let started = host.mono_ns(c)
     for round in 0u64 .. commits {
         let t0 = host.mono_ns(c)
@@ -1010,12 +1104,18 @@ fn disk_bench_bl15_relief(
             peak_journal = order.max(peak_journal, after_tend.journal)
             peak_frames = order.max(peak_frames, after_tend.frames)
         }
+        disk_relief_bytes_sample(mut bytes_tracker, child, db)
         list.push(mut turn_lats, host.mono_ns(c) - t0)
     }
     let ended = host.mono_ns(c)
     let elapsed = ended - started
     latest.publish(stopped, arc.new(DiskReliefStop(at: ended)))
     let ticks = result.unwrap(task.join(take ticking))
+    disk_relief_bytes_sample(mut bytes_tracker, child, db)
+    let timed_journal_bytes = disk_relief_bytes_journal(bytes_tracker, db)
+    let timed_pack_bytes = bytes_tracker.pack_bytes
+    let timed_manifest_bytes = bytes_tracker.manifest_bytes
+    let max_seg_before_close = file_seq(db)
     let acct_end = accounts(db)
     let bp_after = acct_end.backpressure_quanta
     let bp_delta = bp_after - bp_before
@@ -1042,15 +1142,48 @@ fn disk_bench_bl15_relief(
         .unwrap(stdout.write(
         out, "CONFIG arm=\(arm) commits=\(commits) group=\(group) batch=\(batch) value_bytes=\(DISK_RELIEF_VALUE_BYTES) rows=\(DISK_RELIEF_ROWS) checkpoint_bytes=\(eff_checkpoint) journal_limit=\(eff_journal_limit) high_water=\(high_water)\n",
     ))
+    result
+        .unwrap(stdout.write(
+        out, "FIXTURE journal_bytes=\(fixture_journal) pack_bytes=\(fixture_pack) manifest_bytes=\(fixture_manifest) total_bytes=\(fixture_total)\n",
+    ))
     disk_stall_line(out, "COMMIT", take commit_lats)
     disk_stall_line(out, "TURN", take turn_lats)
     disk_stall_line(out, "FENCE", take fence_lats)
     disk_stall_line(out, "TICK", take ticks)
     disk_stall_line(out, "TEND", take tend_lats)
     // Final drain before counting close packs and reopening from disk.
+    let drain_t0 = host.mono_ns(c)
     result.unwrap(close(take db))
+    let drain_ns = host.mono_ns(c) - drain_t0
     let end_pack = disk_bench_next_pack(child)
     let close_packs = end_pack - timed_pack
+    let mut drain_pack_bytes = 0u64
+    for seq in timed_pack .. end_pack {
+        let path = result.unwrap(manifest.paged_pack_path(seq))
+        if let Ok(info) = host.stat(child, path) {
+            drain_pack_bytes += info.size
+        }
+    }
+    let drain_manifest_bytes = if close_packs > 0 {
+        disk_relief_manifest_slot(child)
+    } else {
+        0u64
+    }
+    let drain_bytes = drain_pack_bytes + drain_manifest_bytes
+    let (end_j, end_p, end_m) = disk_relief_dir_footprint(child, end_pack, max_seg_before_close + 2)
+    let disk_end_bytes = end_j + end_p + end_m
+    let ack_value_bytes = commits * batch * DISK_RELIEF_VALUE_BYTES
+    let ack_payload_bytes = commits * batch * (8u64 + DISK_RELIEF_VALUE_BYTES)
+    let checkpoint_bytes = timed_pack_bytes + timed_manifest_bytes
+    let physical_bytes = timed_journal_bytes + checkpoint_bytes
+    let physical_with_drain = physical_bytes + drain_bytes
+    let write_amp_milli = (physical_bytes * 1000u64) / ack_payload_bytes
+    let write_amp_drain_milli = (physical_with_drain * 1000u64) / ack_payload_bytes
+    let val_amp_milli = (physical_bytes * 1000u64) / ack_value_bytes
+    result
+        .unwrap(stdout.write(
+        out, "BYTES ack_payload_bytes=\(ack_payload_bytes) ack_value_bytes=\(ack_value_bytes) journal_bytes=\(timed_journal_bytes) pack_bytes=\(timed_pack_bytes) manifest_bytes=\(timed_manifest_bytes) checkpoint_bytes=\(checkpoint_bytes) drain_bytes=\(drain_bytes) physical_bytes=\(physical_bytes) physical_with_drain=\(physical_with_drain) write_amp_milli=\(write_amp_milli) write_amp_drain_milli=\(write_amp_drain_milli) val_amp_milli=\(val_amp_milli) disk_end_bytes=\(disk_end_bytes)\n",
+    ))
     result
         .unwrap(stdout.write(
         out, "WORK bp_before=\(bp_before) bp_after=\(bp_after) bp_delta=\(bp_delta) tend_quanta=\(tend_quanta) tend_cuts=\(tend_cuts) tend_removals=\(tend_removals) relief_gates=\(relief_gates) timed_packs=\(timed_packs) close_packs=\(close_packs) mean_journal=\(mean_journal) peak_journal=\(peak_journal) end_journal=\(end_journal) peak_frames=\(peak_frames) end_frames=\(end_frames) end_removals=\(end_removals) end_in_flight=\(end_in_flight)\n",
@@ -1084,7 +1217,9 @@ fn disk_bench_bl15_relief(
         )
     }
     options.settings.create = Some(false)
+    let reopen_t0 = host.mono_ns(c)
     let mut reopened = result.unwrap(open(tasks, child, c, r, options))
+    let reopen_ns = host.mono_ns(c) - reopen_t0
     let recovered = snapshot(reopened)
     if recovered.head != head_after {
         result.unwrap(close(take reopened))
@@ -1095,6 +1230,7 @@ fn disk_bench_bl15_relief(
         )
     }
     let reopened_table = result.unwrap(table(mut reopened, "relief", std.codec.key_u64(), codec))
+    let verify_t0 = host.mono_ns(c)
     let reopen_digest = match disk_relief_verify(
         result.unwrap(reader(reopened)),
         recovered,
@@ -1108,6 +1244,7 @@ fn disk_bench_bl15_relief(
             return disk_relief_fail(d, name, out, reason)
         },
     }
+    let verify_ns = host.mono_ns(c) - verify_t0
     if reopen_digest != expected_digest {
         result.unwrap(close(take reopened))
         return disk_relief_fail(
@@ -1121,7 +1258,531 @@ fn disk_bench_bl15_relief(
     result.unwrap(host.remove_tree(d, name))
     result
         .unwrap(stdout.write(
+        out, "DRAIN drain_ns=\(drain_ns) reopen_ns=\(reopen_ns) verify_ns=\(verify_ns)\n",
+    ))
+    result
+        .unwrap(stdout.write(
         out, "VERIFIED head=\(recovered_head) rows=\(DISK_RELIEF_ROWS) digest=\(reopen_digest) expected_digest=\(expected_digest)\n",
+    ))
+    Ok(())
+}
+
+// Multi-client durable sweep over BL15R's schema: compares disjoint per-client
+// key partitions against overlapping hot-key contention under durable-before-ack
+// group commit, separating fixture bytes from measured bytes, checking scan
+// digests on clean reopen, and exercising ungraceful teardown crash recovery.
+type DiskSweepReq: send {
+    client_id: u64,
+    step: u64,
+    reply: Sender[u64],
+}
+
+type DiskSweepClient: send {
+    c: Clock,
+    client_id: u64,
+    commits: u64,
+    tx: Sender[DiskSweepReq],
+}
+
+fn disk_sweep_client_run(take arg: DiskSweepClient) -> List[u64] waits {
+    let mut lats: List[u64] = list.with_capacity(arg.commits)
+    for step in 0u64 .. arg.commits {
+        let (reply_tx, reply_rx): (Sender[u64], Receiver[u64]) = channel.new(1)
+        let t0 = host.mono_ns(arg.c)
+        let req = DiskSweepReq(client_id: arg.client_id, step: step, reply: take reply_tx)
+        let _ = result.unwrap(channel.send(arg.tx, take req))
+        let _ = result.unwrap(channel.receive(reply_rx))
+        list.push(mut lats, host.mono_ns(arg.c) - t0)
+    }
+    take lats
+}
+
+fn disk_sweep_key(
+    pattern_overlap: bool,
+    clients: u64,
+    client_id: u64,
+    step: u64,
+    batch: u64,
+    j: u64,
+) -> u64 {
+    if pattern_overlap {
+        let hot = order.max(batch * 2u64, 128u64)
+        let window = order.min(hot, DISK_RELIEF_ROWS)
+        (step * batch + j) % window
+    } else {
+        let stride = DISK_RELIEF_ROWS / clients
+        let base = client_id * stride
+        base + ((step * batch + j) % stride)
+    }
+}
+
+fn disk_sweep_expected_digest(versions: List[u64]) -> u64 {
+    let mut digest = 0u64
+    for k in 0u64 .. DISK_RELIEF_ROWS {
+        let value = disk_relief_value(k, versions[k])
+        digest = disk_relief_digest_step(digest, k, value)
+    }
+    digest
+}
+
+fn disk_sweep_verify(
+    read: Reader,
+    state: Snapshot,
+    t: Table[u64, Bytes],
+    versions: List[u64],
+) -> Result[u64, String] waits {
+    let mut rows = result.unwrap(scan(read, state, t, Unbounded, Unbounded))
+    let mut digest = 0u64
+    for k in 0u64 .. DISK_RELIEF_ROWS {
+        let expected_value = disk_relief_value(k, versions[k])
+        let Some(row) = result.unwrap(next(read, mut rows)) else {
+            return Error("BL15R-SWEEP missing row \(k) after reopen")
+        }
+        if row.0 != k || !disk_relief_bytes_equal(row.1, expected_value) {
+            return Error("BL15R-SWEEP wrong row \(k) after reopen (expected v=\(versions[k]))")
+        }
+        digest = disk_relief_digest_step(digest, row.0, row.1)
+    }
+    if let Some(_) = result.unwrap(next(read, mut rows)) {
+        return Error("BL15R-SWEEP extra row after reopen")
+    }
+    Ok(digest)
+}
+
+fn disk_bench_bl15_sweep(
+    d: Dir,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+    out: Stdout,
+    arm: String,
+    clients: u64,
+    pattern: String,
+    commits_per_client: u64,
+    group: u64,
+    batch: u64,
+    gate_name: String,
+) -> Result[(), Exit] waits {
+    if (arm != "cross" && arm != "control" && arm != "tend")
+        || (pattern != "disjoint" && pattern != "overlap")
+        || clients == 0
+        || clients > 64
+        || DISK_RELIEF_ROWS % clients != 0
+        || commits_per_client == 0
+        || group == 0
+        || batch == 0
+        || batch > (DISK_RELIEF_ROWS / clients) {
+        return Error(Exit(status: 7))
+    }
+    let pattern_overlap = pattern == "overlap"
+    let total_commits = clients * commits_per_client
+    let mut name = string.with_capacity(64)
+    string.push(mut name, "store-sweep-")
+    let child = result.unwrap(host.mkdtemp(d, mut name))
+    let mut options = writer_opening(Directory, 2147483648u64, default_settings())
+    if arm == "control" {
+        options.settings.checkpoint_bytes = Some(1073741824u64)
+        options.settings.journal_limit = Some(1073741824u64 + FRAME_LIMIT)
+    }
+    let mut db = result.unwrap(open(tasks, child, c, r, options))
+    let codec = std.codec.of_bytes()
+    result.unwrap(law_table(mut db, "relief", std.codec.key_u64(), codec))
+    let t = result.unwrap(table(mut db, "relief", std.codec.key_u64(), codec))
+    let (fixture_journal, fixture_pack, fixture_manifest) = disk_relief_seed(mut db, child, t)
+    let fixture_total = fixture_journal + fixture_pack + fixture_manifest
+    let start_pack = disk_bench_next_pack(child)
+    let eff_checkpoint = disk_state(db).options.checkpoint_bytes
+    let eff_journal_limit = disk_state(db).options.journal_limit
+    let high_water = journal_high_water(db)
+    let bp_before = accounts(db).backpressure_quanta
+    let head_before = snapshot(db).head
+    let mut expected_versions: List[u64] = list.with_capacity(DISK_RELIEF_ROWS)
+    for _ in 0u64 .. DISK_RELIEF_ROWS {
+        list.push(mut expected_versions, 0u64)
+    }
+    let mut gate: Option[HostFile] = if gate_name == "-" {
+        None
+    } else {
+        Some(result.unwrap(host.open(d, gate_name, Read)))
+    }
+    let mut byte: Bytes = list.with_capacity(1)
+    if option.is_some(gate) {
+        result.unwrap(stdout.write(out, "READY\n"))
+        disk_relief_gate(mut gate, mut byte)?
+    }
+    let stopped = latest.new(arc.new(DiskReliefStop(at: 0)))
+    let ticking = task.spawn(
+        tasks,
+        bytes 4194304,
+        DiskReliefTicker(c, stopped: latest.handle(stopped)),
+        disk_relief_tick,
+    )
+    let (
+        req_tx,
+        req_rx,
+    ): (Sender[DiskSweepReq], Receiver[DiskSweepReq]) = channel.new(clients * 2u64 + 4u64)
+    let mut client_handles: List[Task[List[u64]]] = list.with_capacity(clients)
+    let started = host.mono_ns(c)
+    for cid in 0u64 .. clients {
+        let arg = DiskSweepClient(
+            c,
+            client_id: cid,
+            commits: commits_per_client,
+            tx: channel.sender(req_tx),
+        )
+        list.push(
+            mut client_handles,
+            task.spawn(tasks, bytes 4194304, take arg, disk_sweep_client_run),
+        )
+    }
+    let tend_limits = Limits(
+        rows: DISK_RELIEF_TEND_ROWS,
+        byte_limit: DISK_RELIEF_TEND_BYTES,
+        postings: DISK_RELIEF_TEND_POSTINGS,
+    )
+    let mut commit_lats: List[u64] = list.with_capacity(total_commits)
+    let mut turn_lats: List[u64] = list.with_capacity(total_commits)
+    let mut fence_lats: List[u64] = list.with_capacity(total_commits)
+    let mut tend_lats: List[u64] = list.new()
+    let mut peak_journal = 0u64
+    let mut sum_journal = 0u64
+    let mut peak_frames = 0u64
+    let mut tend_quanta = 0u64
+    let mut tend_cuts = 0u64
+    let mut tend_removals = 0u64
+    let mut relief_gates = 0u64
+    let mut group_count = 0u64
+    let mut done_commits = 0u64
+    let mut bytes_tracker = disk_relief_bytes_begin(child, db)
+    while done_commits < total_commits limit total_commits {
+        let first_req = result.unwrap(channel.receive(req_rx))
+        let mut batch_reqs: List[DiskSweepReq] = list.with_capacity(group)
+        list.push(mut batch_reqs, take first_req)
+        while list.len(batch_reqs) < group
+            && done_commits + list.len(batch_reqs) < total_commits limit group {
+            match channel.try_receive(req_rx) {
+                Ok(take more) => list.push(mut batch_reqs, take more),
+                Error(_) => break,
+            }
+        }
+        let turn_t0 = host.mono_ns(c)
+        let mut replies: List[Sender[u64]] = list.with_capacity(list.len(batch_reqs))
+        let mut last_ticket: Option[Ticket] = None
+        for take req in take batch_reqs {
+            let DiskSweepReq(client_id: cid, step: step, reply: take reply) = take req
+            done_commits += 1
+            let version = done_commits
+            let c0 = host.mono_ns(c)
+            let done = result
+                .unwrap(run(
+                mut db,
+                None,
+                (pattern_overlap, clients, cid, step, batch, version, copy_env(t)),
+                fn(mut tx, env) -> Result[(), Error] {
+                    for j in 0u64 .. env.4 {
+                        let k = disk_sweep_key(env.0, env.1, env.2, env.3, env.4, j)
+                        put(mut tx, env.6, k, disk_relief_value(k, env.5))?
+                    }
+                    Ok(())
+                },
+            ))
+            let Committed(take committed) = take done else {
+                fail("BL15R-SWEEP commit")
+            }
+            list.push(mut commit_lats, host.mono_ns(c) - c0)
+            for j in 0u64 .. batch {
+                let k = disk_sweep_key(pattern_overlap, clients, cid, step, batch, j)
+                expected_versions[k] = version
+            }
+            last_ticket = Some(committed.ticket)
+            list.push(mut replies, take reply)
+        }
+        if let Some(ticket) = last_ticket {
+            let f0 = host.mono_ns(c)
+            result.unwrap(durable(mut db, ticket))
+            list.push(mut fence_lats, host.mono_ns(c) - f0)
+        }
+        for take rtx in take replies {
+            let _ = result.unwrap(channel.send(rtx, done_commits))
+        }
+        group_count += 1
+        let acct = accounts(db)
+        peak_journal = order.max(peak_journal, acct.journal)
+        sum_journal += acct.journal
+        peak_frames = order.max(peak_frames, acct.frames)
+        if arm == "tend" {
+            let owed = relief_quanta(mut db)
+            if owed > 0 {
+                for _ in 0u64 .. owed {
+                    if !relief_owed(db) {
+                        break
+                    }
+                    let q0 = host.mono_ns(c)
+                    let debt = match tend(mut db, tend_limits) {
+                        Ok(debt) => debt,
+                        Error(
+                            take problem,
+                        ) => fail(
+                            "BL15R-SWEEP tend: \(refusal_text(projector_refusal(take problem)))",
+                        ),
+                    }
+                    list.push(mut tend_lats, host.mono_ns(c) - q0)
+                    tend_quanta += 1
+                    match debt.did {
+                        Cut(Install) => {
+                            tend_cuts += 1
+                            break
+                        },
+                        Removed(_) => {
+                            tend_removals += 1
+                        },
+                        _ => (),
+                    }
+                }
+            } else if removals_owed(db) != 0 {
+                let q0 = host.mono_ns(c)
+                let debt = match tend(mut db, tend_limits) {
+                    Ok(debt) => debt,
+                    Error(
+                        take problem,
+                    ) => fail(
+                        "BL15R-SWEEP tend removal: \(refusal_text(projector_refusal(take problem)))",
+                    ),
+                }
+                list.push(mut tend_lats, host.mono_ns(c) - q0)
+                tend_quanta += 1
+                if let Removed(_) = debt.did {
+                    tend_removals += 1
+                }
+            }
+            let after_tend = accounts(db)
+            peak_journal = order.max(peak_journal, after_tend.journal)
+            peak_frames = order.max(peak_frames, after_tend.frames)
+        }
+        disk_relief_bytes_sample(mut bytes_tracker, child, db)
+        list.push(mut turn_lats, host.mono_ns(c) - turn_t0)
+    }
+    let mut client_lats: List[u64] = list.with_capacity(total_commits)
+    for take h in take client_handles {
+        for x in result.unwrap(task.join(take h)) {
+            list.push(mut client_lats, x)
+        }
+    }
+    let ended = host.mono_ns(c)
+    let elapsed = ended - started
+    latest.publish(stopped, arc.new(DiskReliefStop(at: ended)))
+    let ticks = result.unwrap(task.join(take ticking))
+    disk_relief_bytes_sample(mut bytes_tracker, child, db)
+    let timed_journal_bytes = disk_relief_bytes_journal(bytes_tracker, db)
+    let timed_pack_bytes = bytes_tracker.pack_bytes
+    let timed_manifest_bytes = bytes_tracker.manifest_bytes
+    let max_seg_before_close = file_seq(db)
+    let acct_end = accounts(db)
+    let bp_after = acct_end.backpressure_quanta
+    let bp_delta = bp_after - bp_before
+    let end_journal = acct_end.journal
+    let end_frames = acct_end.frames
+    let end_removals = removals_owed(db)
+    let end_in_flight: u64 = if option.is_some(db.tend.flight) {
+        1
+    } else {
+        0
+    }
+    let mean_journal = if group_count > 0 {
+        sum_journal / group_count
+    } else {
+        0u64
+    }
+    let mean_group_milli = if group_count > 0 {
+        (total_commits * 1000u64) / group_count
+    } else {
+        0u64
+    }
+    let head_after = snapshot(db).head
+    let timed_pack = disk_bench_next_pack(child)
+    let timed_packs = timed_pack - start_pack
+    result.unwrap(stdout.write(out, "DONE \(total_commits) \(elapsed)\n"))
+    if option.is_some(gate) {
+        disk_relief_gate(mut gate, mut byte)?
+        if let Some(take g) = replace(mut gate, None) {
+            result.unwrap(host.close(take g))
+        }
+    }
+    result
+        .unwrap(stdout.write(
+        out, "CONFIG arm=\(arm) pattern=\(pattern) clients=\(clients) commits=\(total_commits) commits_per_client=\(commits_per_client) group=\(group) batch=\(batch) value_bytes=\(DISK_RELIEF_VALUE_BYTES) rows=\(DISK_RELIEF_ROWS) checkpoint_bytes=\(eff_checkpoint) journal_limit=\(eff_journal_limit) high_water=\(high_water)\n",
+    ))
+    result
+        .unwrap(stdout.write(
+        out, "FIXTURE journal_bytes=\(fixture_journal) pack_bytes=\(fixture_pack) manifest_bytes=\(fixture_manifest) total_bytes=\(fixture_total)\n",
+    ))
+    disk_stall_line(out, "CLIENT_TURN", take client_lats)
+    disk_stall_line(out, "COMMIT", take commit_lats)
+    disk_stall_line(out, "TURN", take turn_lats)
+    disk_stall_line(out, "FENCE", take fence_lats)
+    disk_stall_line(out, "TICK", take ticks)
+    disk_stall_line(out, "TEND", take tend_lats)
+    let drain_t0 = host.mono_ns(c)
+    result.unwrap(close(take db))
+    let drain_ns = host.mono_ns(c) - drain_t0
+    let end_pack = disk_bench_next_pack(child)
+    let close_packs = end_pack - timed_pack
+    let mut drain_pack_bytes = 0u64
+    for seq in timed_pack .. end_pack {
+        let path = result.unwrap(manifest.paged_pack_path(seq))
+        if let Ok(info) = host.stat(child, path) {
+            drain_pack_bytes += info.size
+        }
+    }
+    let drain_manifest_bytes = if close_packs > 0 {
+        disk_relief_manifest_slot(child)
+    } else {
+        0u64
+    }
+    let drain_bytes = drain_pack_bytes + drain_manifest_bytes
+    let (end_j, end_p, end_m) = disk_relief_dir_footprint(child, end_pack, max_seg_before_close + 2)
+    let disk_end_bytes = end_j + end_p + end_m
+    let ack_value_bytes = total_commits * batch * DISK_RELIEF_VALUE_BYTES
+    let ack_payload_bytes = total_commits * batch * (8u64 + DISK_RELIEF_VALUE_BYTES)
+    let checkpoint_bytes = timed_pack_bytes + timed_manifest_bytes
+    let physical_bytes = timed_journal_bytes + checkpoint_bytes
+    let physical_with_drain = physical_bytes + drain_bytes
+    let write_amp_milli = (physical_bytes * 1000u64) / ack_payload_bytes
+    let write_amp_drain_milli = (physical_with_drain * 1000u64) / ack_payload_bytes
+    let val_amp_milli = (physical_bytes * 1000u64) / ack_value_bytes
+    result
+        .unwrap(stdout.write(
+        out, "BYTES ack_payload_bytes=\(ack_payload_bytes) ack_value_bytes=\(ack_value_bytes) journal_bytes=\(timed_journal_bytes) pack_bytes=\(timed_pack_bytes) manifest_bytes=\(timed_manifest_bytes) checkpoint_bytes=\(checkpoint_bytes) drain_bytes=\(drain_bytes) physical_bytes=\(physical_bytes) physical_with_drain=\(physical_with_drain) write_amp_milli=\(write_amp_milli) write_amp_drain_milli=\(write_amp_drain_milli) val_amp_milli=\(val_amp_milli) disk_end_bytes=\(disk_end_bytes)\n",
+    ))
+    result
+        .unwrap(stdout.write(
+        out, "WORK bp_before=\(bp_before) bp_after=\(bp_after) bp_delta=\(bp_delta) tend_quanta=\(tend_quanta) tend_cuts=\(tend_cuts) tend_removals=\(tend_removals) relief_gates=\(relief_gates) timed_packs=\(timed_packs) close_packs=\(close_packs) groups=\(group_count) mean_group_milli=\(mean_group_milli) mean_journal=\(mean_journal) peak_journal=\(peak_journal) end_journal=\(end_journal) peak_frames=\(peak_frames) end_frames=\(end_frames) end_removals=\(end_removals) end_in_flight=\(end_in_flight)\n",
+    ))
+    if head_after != head_before + total_commits {
+        return disk_relief_fail(
+            d,
+            name,
+            out, "BL15R-SWEEP version mismatch: expected \(head_before + total_commits), got \(head_after)",
+        )
+    }
+    options.settings.create = Some(false)
+    let reopen_t0 = host.mono_ns(c)
+    let mut reopened = result.unwrap(open(tasks, child, c, r, options))
+    let reopen_ns = host.mono_ns(c) - reopen_t0
+    let recovered = snapshot(reopened)
+    if recovered.head != head_after {
+        result.unwrap(close(take reopened))
+        return disk_relief_fail(
+            d,
+            name,
+            out, "BL15R-SWEEP reopened head mismatch: expected \(head_after), got \(recovered.head)",
+        )
+    }
+    let expected_digest = disk_sweep_expected_digest(expected_versions)
+    let reopened_table = result.unwrap(table(mut reopened, "relief", std.codec.key_u64(), codec))
+    let verify_t0 = host.mono_ns(c)
+    let reopen_digest = match disk_sweep_verify(
+        result.unwrap(reader(reopened)),
+        recovered,
+        reopened_table,
+        expected_versions,
+    ) {
+        Ok(digest) => digest,
+        Error(reason) => {
+            result.unwrap(close(take reopened))
+            return disk_relief_fail(d, name, out, reason)
+        },
+    }
+    let verify_ns = host.mono_ns(c) - verify_t0
+    if reopen_digest != expected_digest {
+        result.unwrap(close(take reopened))
+        return disk_relief_fail(
+            d,
+            name,
+            out, "BL15R-SWEEP digest mismatch: expected \(expected_digest), got \(reopen_digest)",
+        )
+    }
+    let recovered_head = recovered.head
+    result
+        .unwrap(stdout.write(
+        out, "DRAIN drain_ns=\(drain_ns) reopen_ns=\(reopen_ns) verify_ns=\(verify_ns)\n",
+    ))
+    result
+        .unwrap(stdout.write(
+        out, "VERIFIED head=\(recovered_head) rows=\(DISK_RELIEF_ROWS) digest=\(reopen_digest) expected_digest=\(expected_digest)\n",
+    ))
+    // Crash-recovery verification: commit 16 durable rows without checkpoint or
+    // close, drop the Db handle via unverified teardown, reopen by journal
+    // replay, and verify exact head, every row, and full table digest.
+    let crash_extra = 16u64
+    let mut crash_ticket: Option[Ticket] = None
+    for step in 0u64 .. crash_extra {
+        let ver = total_commits + 1 + step
+        let key = (step * 17u64) % DISK_RELIEF_ROWS
+        let done = result
+            .unwrap(run(
+            mut reopened,
+            None,
+            (key, ver, copy_env(reopened_table)),
+            fn(mut tx, env) -> Result[(), Error] {
+                put(mut tx, env.2, env.0, disk_relief_value(env.0, env.1))
+            },
+        ))
+        let Committed(take committed) = take done else {
+            result.unwrap(close(take reopened))
+            return disk_relief_fail(d, name, out, "BL15R-SWEEP crash commit failed")
+        }
+        expected_versions[key] = ver
+        crash_ticket = Some(committed.ticket)
+    }
+    if let Some(tkt) = crash_ticket {
+        result.unwrap(durable(mut reopened, tkt))
+    }
+    let crash_expected_head = snapshot(reopened).head
+    let crash_expected_digest = disk_sweep_expected_digest(expected_versions)
+    allow_unverified_teardown(mut reopened)
+    disk_relief_drop_db(take reopened)
+    let crash_reopen_t0 = host.mono_ns(c)
+    let mut after_crash = result.unwrap(open(tasks, child, c, r, options))
+    let crash_reopen_ns = host.mono_ns(c) - crash_reopen_t0
+    let crash_snap = snapshot(after_crash)
+    if crash_snap.head != crash_expected_head {
+        result.unwrap(close(take after_crash))
+        return disk_relief_fail(
+            d,
+            name,
+            out, "BL15R-SWEEP crash head mismatch: expected \(crash_expected_head), got \(crash_snap.head)",
+        )
+    }
+    let crash_table = result.unwrap(table(mut after_crash, "relief", std.codec.key_u64(), codec))
+    let crash_verify_t0 = host.mono_ns(c)
+    let crash_digest = match disk_sweep_verify(
+        result.unwrap(reader(after_crash)),
+        crash_snap,
+        crash_table,
+        expected_versions,
+    ) {
+        Ok(digest) => digest,
+        Error(reason) => {
+            result.unwrap(close(take after_crash))
+            return disk_relief_fail(d, name, out, reason)
+        },
+    }
+    let crash_verify_ns = host.mono_ns(c) - crash_verify_t0
+    if crash_digest != crash_expected_digest {
+        result.unwrap(close(take after_crash))
+        return disk_relief_fail(
+            d,
+            name,
+            out, "BL15R-SWEEP crash digest mismatch: expected \(crash_expected_digest), got \(crash_digest)",
+        )
+    }
+    let crash_head = crash_snap.head
+    result.unwrap(close(take after_crash))
+    result.unwrap(host.remove_tree(d, name))
+    result
+        .unwrap(stdout.write(
+        out, "CRASH_RECOVERED head=\(crash_head) expected_head=\(crash_expected_head) extra_commits=\(crash_extra) digest=\(crash_digest) expected_digest=\(crash_expected_digest) reopen_ns=\(crash_reopen_ns) verify_ns=\(crash_verify_ns)\n",
     ))
     Ok(())
 }
@@ -1247,6 +1908,35 @@ fn disk_bench_body(
             None => string.from("-"),
         }
         return disk_bench_bl15_relief(d, c, r, tasks, out, arm, commits, group, batch, gate_name)
+    }
+    if mode == "BL15R-SWEEP" {
+        let arm = option.unwrap(args.get(argv, 1))
+        let clients: u64 = result.unwrap(int.parse(option.unwrap(args.get(argv, 2))))
+        let pattern = option.unwrap(args.get(argv, 3))
+        let commits_per_client: u64 = result.unwrap(int.parse(option.unwrap(args.get(argv, 4))))
+        let group: u64 = result.unwrap(int.parse(option.unwrap(args.get(argv, 5))))
+        let batch: u64 = match args.get(argv, 6) {
+            Some(s) => result.unwrap(int.parse(s)),
+            None => DISK_RELIEF_BATCH,
+        }
+        let gate_name = match args.get(argv, 7) {
+            Some(s) => string.from(s),
+            None => string.from("-"),
+        }
+        return disk_bench_bl15_sweep(
+            d,
+            c,
+            r,
+            tasks,
+            out,
+            arm,
+            clients,
+            pattern,
+            commits_per_client,
+            group,
+            batch,
+            gate_name,
+        )
     }
     if mode == "BL15F" {
         let name_arg = option.unwrap(args.get(argv, 1))
