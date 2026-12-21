@@ -88,13 +88,17 @@ fn advance_clock(ctx: u64, hand: u64, mono: u64, boot: u64, explicit: bool) -> O
 }
 
 @private_kernel
+fn host_nanos(clock: u64) -> u64 noalloc {
+    let ts = rt.stack_alloc(16, 8)
+    if clock_sample(clock, ts) != 0 { stop(102) }
+    rt.load64(ts) * 1000000000 + rt.load64(ts + 8)
+}
+
+@private_kernel
 fn clock_read(ctx: u64, handle: u64, op: u8) -> u64 noalloc {
     if handle == 3 && granted(ctx, handle) {
-        let ts = rt.stack_alloc(16, 8)
         let clock = if op == 10u8 { 0 } else if op == 184u8 { 7 } else { 1 }
-        let status = clock_sample(clock, ts)
-        if status != 0 { stop(102) }
-        let nanos = rt.load64(ts) * 1000000000 + rt.load64(ts + 8)
+        let nanos = host_nanos(clock)
         if op == 10u8 { quotient(nanos, 1000000) } else { nanos }
     } else {
         let p = virtual_clock(ctx, handle)
@@ -139,38 +143,60 @@ fn retire(handle: u64, ticket: u64) noalloc {
 }
 
 @private_kernel
-fn clock_wait(ctx: u64, handle: u64, at: u64, site: u64, wall: bool) -> Outcome noalloc {
-    let ticket = rt.stack_alloc(16, 8)
+fn clock_wait(ctx: u64, handle: u64, at: u64, site: u64, wall: bool, typed: bool) -> Outcome noalloc {
     let p = cell_of(ctx, handle)
-    let op = if wall { 10u8 } else { 11u8 }
-    if p != 0 && !wall { arm(p, ticket, at) }
-    let mut status = hirsel_core_poll_cancel(ctx, site)
-    while status == 0u8 && clock_read(ctx, handle, op) < at {
-        if p != 0 && rt.atomic_load64(p + 56, Acquire) != 0 {
-            hirsel_core_raise_builtin(ctx, 1u8, site)
-            status = 1u8
-        } else {
-            turn(ctx)
-            status = hirsel_core_poll_cancel(ctx, site)
+    if (p == 0 && (handle != 3 || !granted(ctx, handle))) || (p != 0 && rt.load64(p + 8) != 2) {
+        Outcome(value: 0, error: 1, written: 0, status: 0u8, kind: 0u8)
+    } else {
+        let ticket = rt.stack_alloc(16, 8)
+        let op = if wall { 10u8 } else { 11u8 }
+        if p != 0 && !wall { arm(p, ticket, at) }
+        let mut r = outcome(0, 0, 0u8)
+        let mut waiting = true
+        while waiting {
+            if hirsel_core_cancel_visible(ctx) != 0u8 {
+                if typed { r.error = 7 } else { r.status = hirsel_core_poll_cancel(ctx, site) }
+                waiting = false
+            } else if p != 0 && rt.atomic_load64(p + 56, Acquire) != 0 {
+                hirsel_core_raise_builtin(ctx, 1u8, site)
+                r.status = 1u8
+                waiting = false
+            } else {
+                let before = rt.atomic_load64(activity(ctx), Acquire)
+                let now = clock_read(ctx, handle, op)
+                if now >= at {
+                    waiting = false
+                } else if p != 0 {
+                    // Only the supplied hand can advance this clock.
+                    internal_wait(ctx, before)
+                } else if wall {
+                    let mono = host_nanos(1)
+                    let limit = quotient(0xffffffffffffffff - mono, 1000000)
+                    let deadline = if at - now > limit { 0xffffffffffffffff } else { mono + (at - now) * 1000000 }
+                    suspend_wait(ctx, deadline, 0)
+                } else {
+                    suspend_wait(ctx, at, 0)
+                }
+            }
         }
+        if p != 0 && !wall { retire(p, ticket) }
+        r
     }
-    if p != 0 && !wall { retire(p, ticket) }
-    outcome(0, 0, status)
 }
 
 @private_kernel
 pub fn hirsel_core_host_sleep_until(ctx: u64, handle: u64, at: u64, site: u64) -> Outcome noalloc {
-    clock_wait(ctx, handle, at, site, false)
+    clock_wait(ctx, handle, at, site, false, false)
 }
 
 @private_kernel
 pub fn hirsel_core_host_sleep_until_wall(ctx: u64, handle: u64, at: u64, site: u64) -> Outcome noalloc {
-    clock_wait(ctx, handle, at, site, true)
+    clock_wait(ctx, handle, at, site, true, false)
 }
 
 @private_kernel
 pub fn hirsel_core_host_wait_until(ctx: u64, handle: u64, at: u64, site: u64) -> Outcome noalloc {
-    clock_wait(ctx, handle, at, site, false)
+    clock_wait(ctx, handle, at, site, false, true)
 }
 
 // SplitMix64 for deterministic test providers. A short last chunk consumes

@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 typedef uintptr_t Word;
@@ -31,6 +32,22 @@ extern void hirsel_core_cancel(Word, Word);
 extern void hirsel_core_causes_drop(Word);
 extern bool hirsel_core_observers_install(const Word *);
 extern void hirsel_core_telemetry_add(uint32_t, Word);
+
+extern Outcome hirsel_core_host_sleep_until(Word, Word, Word, Word);
+extern Outcome hirsel_core_host_wait_until(Word, Word, Word, Word);
+extern Outcome hirsel_core_provide_clock(Word, Word, Word, Word);
+extern Outcome hirsel_core_clock_idle(Word, Word, Word);
+extern Outcome hirsel_core_clock_advance_to(Word, Word, Word, Word);
+extern Outcome hirsel_core_kernel_clock(Word, uint8_t, Word, Word, uint8_t, Word);
+extern void hirsel_core_hostfile_drop(Word, Word);
+extern uint8_t hirsel_core_cancel_visible(Word);
+typedef struct { Word ptr, requested, available; } Allocation;
+extern Allocation hirsel_core_resource_alloc(Word, Word, Word, Word, Word);
+extern void hirsel_core_finalizer_begin(Word, Word);
+extern void hirsel_core_finalizer_end(Word, Word);
+extern void hirsel_core_resource_free(Word, Word);
+extern Outcome hirsel_core_provide_dir(Word, Word, Word);
+extern Outcome hirsel_core_port_next(Word, Word, Word);
 
 static unsigned entered, delivered;
 static int first, second;
@@ -185,7 +202,136 @@ static void foreign_grants(void) {
     assert(foreign_entries == 2 && foreign_calls == 4);
 }
 
+static Word nanos(clockid_t clock) {
+    struct timespec ts;
+    assert(!clock_gettime(clock, &ts));
+    return (Word)ts.tv_sec * 1000000000 + ts.tv_nsec;
+}
+
+static unsigned ran;
+
+static uint8_t timer(Word ctx, Word *result, Word *input) {
+    Outcome r = hirsel_core_host_io(ctx, 248, *input, 73, 0, 17);
+    if (!r.status) {
+        assert(!r.error && !hirsel_core_causes_take(ctx));
+        *result = hirsel_core_kernel_clock(ctx, 11, *input, 0, 0, 0).value;
+        ++ran;
+    }
+    return r.status;
+}
+
+static uint8_t abort_wait(Word ctx, Word *result, Word *input) {
+    Outcome r = hirsel_core_host_io(ctx, 248, *input, UINT64_MAX, 0, 17);
+    assert(!r.status && r.error == 7 && hirsel_core_cancel_visible(ctx));
+    Allocation a = hirsel_core_resource_alloc(ctx, 8, 8, 8, 0);
+    assert(a.ptr);
+    hirsel_core_finalizer_begin(ctx, a.ptr);
+    r = hirsel_core_host_wait_until(ctx, *input, 0, 18);
+    assert(!r.status && !r.error && !hirsel_core_cancel_visible(ctx));
+    hirsel_core_finalizer_end(ctx, a.ptr);
+    hirsel_core_resource_free(a.ptr, 8);
+    r = hirsel_core_host_wait_until(ctx, *input, 0, 18);
+    assert(!r.status && r.error == 7 && !hirsel_core_causes_take(ctx));
+    *result = r.error;
+    return 0;
+}
+
+static uint8_t cancel_sleep(Word ctx, Word *result, Word *input) {
+    (void)result;
+    return hirsel_core_host_sleep_until(ctx, *input, UINT64_MAX, 19).status;
+}
+
+static uint8_t tick(Word ctx, Word *result, Word *input) {
+    Outcome r = hirsel_core_host_sleep_until(ctx, 3, *input, 20);
+    assert(!r.status && !r.error);
+    *result = ++ran;
+    return 0;
+}
+
+static uint8_t supplied(Word ctx, Word config, Word out) {
+    (void)out;
+    assert(!hirsel_core_entry_grant(config, 2, 0));
+    assert(hirsel_core_host_io(ctx, 248, 3, 0, 0, 0).error == 1);
+    Outcome clock = hirsel_core_provide_clock(ctx, 42, 900, 0);
+    assert(clock.value && clock.written && !clock.status && !clock.error);
+    Word task = spawn(ctx, timer, clock.value);
+    Outcome next = hirsel_core_clock_idle(ctx, clock.written, 0);
+    assert(!next.status && next.written == 1 && next.value == 73 && !ran);
+    // A timer without an active driver cannot prevent port quiescence.
+    Outcome dir = hirsel_core_provide_dir(ctx, 256, 0);
+    assert(dir.written);
+    Outcome empty = hirsel_core_port_next(ctx, dir.written, 0);
+    assert(!empty.value && !empty.status && !empty.written && !empty.error && !ran);
+    hirsel_core_hostfile_drop(ctx, dir.written);
+    assert(!hirsel_core_clock_advance_to(ctx, clock.written, 72, 0).status);
+    assert(hirsel_core_direct_yield(ctx) && !ran);
+    assert(!hirsel_core_clock_advance_to(ctx, clock.written, 73, 0).status);
+    Word value = 0;
+    Join j = hirsel_core_join(ctx, task, &value, 1);
+    assert(!j.status && !j.kind && !j.causes && value == 73 && ran == 1);
+    assert(!hirsel_core_clock_idle(ctx, clock.written, 0).written);
+
+    task = spawn(ctx, abort_wait, clock.value);
+    assert(hirsel_core_clock_idle(ctx, clock.written, 0).value == UINT64_MAX);
+    hirsel_core_cancel(ctx, task);
+    j = hirsel_core_join(ctx, task, &value, 1);
+    assert(!j.status && !j.kind && !j.causes && value == 7);
+    assert(!hirsel_core_clock_idle(ctx, clock.written, 0).written);
+    clock = hirsel_core_provide_clock(ctx, 42, 900, 0);
+    task = spawn(ctx, timer, clock.value);
+    assert(hirsel_core_clock_idle(ctx, clock.written, 0).value == 73);
+    hirsel_core_hostfile_drop(ctx, clock.written);
+    j = hirsel_core_join(ctx, task, &value, 1);
+    assert(!j.status && j.kind == 1 && j.causes && ran == 1);
+    hirsel_core_causes_drop(j.causes);
+    ran = 0;
+    return 0;
+}
+
+static uint8_t idle(Word ctx, Word config, Word out) {
+    (void)out;
+    Word clock = hirsel_core_entry_grant(config, 2, 0);
+    assert(clock == 3);
+    Word cpu = nanos(CLOCK_PROCESS_CPUTIME_ID), start = nanos(CLOCK_MONOTONIC);
+    Outcome r = hirsel_core_host_sleep_until(ctx, clock, start + 250000000, 1);
+    Word elapsed = nanos(CLOCK_MONOTONIC) - start;
+    cpu = nanos(CLOCK_PROCESS_CPUTIME_ID) - cpu;
+    printf("sleep_until wall=%lu ns cpu=%lu ns\n", elapsed, cpu);
+    assert(!r.status && !r.error && elapsed >= 250000000 && cpu < elapsed / 4);
+    assert(hirsel_core_host_io(ctx, 248, 10, 0, 0, 0).error == 1);
+    assert(hirsel_core_host_io(ctx, 248, clock, 0, 1, 0).error == 1);
+    assert(!hirsel_core_causes_take(ctx));
+
+    Word value = 0;
+    for (unsigned typed = 0; typed <= 1; ++typed) {
+        Word task = spawn(ctx, typed ? abort_wait : cancel_sleep, clock);
+        assert(hirsel_core_direct_yield(ctx));
+        hirsel_core_cancel(ctx, task);
+        Join j = hirsel_core_join(ctx, task, &value, 1);
+        assert(!j.status);
+        if (typed) assert(!j.kind && !j.causes && value == 7);
+        else {
+            assert(j.kind == 2 && j.causes);
+            hirsel_core_causes_drop(j.causes);
+        }
+    }
+
+    // Both runnable work and an earlier timer must finish during this wait.
+    Word now = nanos(CLOCK_MONOTONIC);
+    Word first_task = spawn(ctx, tick, now), later_task = spawn(ctx, tick, now + 5000000);
+    r = hirsel_core_host_io(ctx, 248, clock, now + 50000000, 0, 1);
+    assert(!r.status && !r.error && ran == 2 && nanos(CLOCK_MONOTONIC) >= now + 50000000);
+    assert(!hirsel_core_join(ctx, first_task, &value, 1).kind && value == 1);
+    assert(!hirsel_core_join(ctx, later_task, &value, 1).kind && value == 2);
+    return 0;
+}
+
 int main(void) {
+    Word kinds[] = {2, 0, 9, 0};
+    Word launch[40] = {1048576, [5]=4 | (1 << 9), [7]=(Word)kinds, [8]=2};
+    Word simulated[40] = {1048576, [5]=1 << 9, [7]=(Word)(kinds + 2), [8]=1};
+    assert(!hirsel_core_os_run_with_sources(simulated, 0, 0, supplied));
+    assert(!hirsel_core_os_run(launch, 0, idle));
     foreign_grants();
     struct sigaction ignore = {.sa_handler = SIG_IGN};
     assert(!sigaction(SIGINT, &ignore, NULL) && !sigaction(SIGTERM, &ignore, NULL));
@@ -244,5 +390,5 @@ int main(void) {
         assert(!hirsel_core_os_run_with_sources(streams, 0, 0, piped) && entered == 4 + streams[8]);
     char got[3] = {0};
     assert(read(pipe_fds[0], got, sizeof got) == 2 && !memcmp(got, "ok", 2));
-    puts("Foreign, scoped Process, Telemetry and Sim Stdin grants, cancellation, signals and refusals passed");
+    puts("Direct real and supplied waits, Foreign, scoped Process, Telemetry and Sim Stdin grants, cancellation, signals and refusals passed");
 }

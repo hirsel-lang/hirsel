@@ -1,46 +1,131 @@
-// A task switching to the dispatcher resumes after the other queued tasks.
-// The root drives one turn at a time. Neither idle waiter counts as work.
+// The run owns a list of tasks, including helpers before their first turn.
+// The provider lock protects membership and the lifetime of wait predicates.
+// A zero predicate means runnable. A changed word makes a waiter runnable
+// even if its dispatcher has not resumed it yet.
+@private_kernel
+fn idle_task(ctx: u64) -> u64 noalloc {
+    foreign_state(ctx) + bytes[ForeignState]
+}
+
+@private_kernel
+fn register_task(ctx: u64) noalloc {
+    let root = rt.load64(ctx + 344)
+    let head = idle_task(root)
+    let node = idle_task(ctx)
+    lock(root + 352)
+    let next = rt.load64(head)
+    rt.store64(node, next)
+    rt.store64(node + 8, head)
+    if next != 0 {
+        rt.store64(idle_task(next) + 8, node)
+    }
+    rt.store64(head, ctx)
+    unlock(root + 352)
+}
+
+@private_kernel
+fn unregister_task(ctx: u64) noalloc {
+    let root = rt.load64(ctx + 344)
+    let node = rt.borrow(IdleTask, idle_task(ctx))
+    lock(root + 352)
+    rt.store64(node.previous, node.next)
+    if node.next != 0 {
+        rt.store64(idle_task(node.next) + 8, node.previous)
+    }
+    unlock(root + 352)
+}
+
+@private_kernel
+fn wait_on(ctx: u64, word: u64, expected: u64) noalloc {
+    let root = rt.load64(ctx + 344)
+    let node = rt.borrow_mut(IdleTask, idle_task(ctx))
+    lock(root + 352)
+    node.word = word
+    node.expected = expected
+    unlock(root + 352)
+}
+
 @private_kernel
 fn activity(ctx: u64) -> u64 noalloc {
-    rt.load64(ctx + 520) + 576
+    rt.load64(ctx + 344) + 576
 }
 
 @private_kernel
 fn progress(ctx: u64) noalloc {
-    let epoch = activity(ctx)
-    rt.store64(epoch, rt.load64(epoch) + 1)
+    let old = rt.atomic_fetch_add64(activity(ctx), 1, Release)
 }
 
 @private_kernel
+fn internal_wait(ctx: u64, before: u64) noalloc {
+    wait_on(ctx, activity(ctx), before)
+    turn(ctx)
+    wait_on(ctx, 0, 0)
+}
+
+@private_kernel
+fn run_quiet(ctx: u64) -> bool noalloc {
+    let root = rt.load64(ctx + 344)
+    lock(root + 352)
+    let mut at = root
+    let mut quiet = true
+    while quiet && at != 0 {
+        let node = rt.borrow(IdleTask, idle_task(at))
+        let task = rt.load64(at + 232)
+        if at != ctx && (task == 0 || rt.atomic_load64(task + 40, Acquire) == 0) {
+            quiet = node.word != 0 && rt.atomic_load64(node.word, Acquire) == node.expected
+        }
+        at = node.next
+    }
+    unlock(root + 352)
+    quiet
+}
+
+// Locally, a fiber resumes after its siblings and main drives one turn
+// at a time. Never walk a different worker's mutable run queue.
+@private_kernel
 fn quiet_round(ctx: u64) -> bool noalloc {
     let epoch = activity(ctx)
-    let before = rt.load64(epoch)
+    let before = rt.atomic_load64(epoch, Acquire)
     let q = queue(ctx)
     let last = rt.load64(q + 8)
+    wait_on(ctx, epoch, before)
     if rt.load64(ctx + 232) != 0 {
         turn(ctx)
     } else {
         let mut done = last == 0
-        while !done && before == rt.load64(epoch) {
+        while !done && before == rt.atomic_load64(epoch, Acquire) {
             done = rt.load64(q) == last || rt.load64(q) == 0
             turn(ctx)
         }
     }
-    before == rt.load64(epoch)
+    wait_on(ctx, 0, 0)
+    run_quiet(ctx) && before == rt.atomic_load64(epoch, Acquire)
 }
 
 @private_kernel
 fn active_timer(ctx: u64) -> bool noalloc {
-    let mut p = rt.load64(rt.load64(ctx + 344) + 336)
-    while p != 0 && (rt.load64(p + 8) != 2 || rt.load64(p + 48) == 0 || rt.load64(p + 56) != 0) {
+    // A virtual deadline can make progress only if its hand is waiting
+    // for an idle round. An abandoned timer cannot keep a port open.
+    let root = rt.load64(ctx + 344)
+    lock(root + 352)
+    let mut p = rt.load64(root + 336)
+    let mut active = false
+    while p != 0 && !active {
+        if rt.load64(p + 8) == 2 && rt.atomic_load64(p + 64, Acquire) != 0 {
+            lock(p + 16)
+            active = rt.load64(p + 48) != 0 && rt.atomic_load64(p + 56, Acquire) == 0
+            unlock(p + 16)
+        }
         p = rt.load64(p)
     }
-    p != 0
+    unlock(root + 352)
+    active
 }
 
 @private_kernel
 pub fn hirsel_core_clock_idle(ctx: u64, hand: u64, site: u64) -> Outcome noalloc {
     let p = virtual_clock(ctx, hand)
+    let entered = rt.atomic_fetch_add64(p + 64, 1, AcqRel)
     let mut status = hirsel_core_poll_cancel(ctx, site)
     while status == 0u8 && !quiet_round(ctx) {
         status = hirsel_core_poll_cancel(ctx, site)
@@ -53,6 +138,7 @@ pub fn hirsel_core_clock_idle(ctx: u64, hand: u64, site: u64) -> Outcome noalloc
         outcome(rt.load64(first + 8), 1, status)
     }
     unlock(p + 16)
+    let left = rt.atomic_fetch_sub64(p + 64, 1, AcqRel)
     answer
 }
 
@@ -62,7 +148,9 @@ pub fn hirsel_core_hostfile_drop(ctx: u64, handle: u64) noalloc {
     if handle >> 63 != 0 {
         let owner = rt.stack_alloc(8, 8)
         let slot = dir_slot(ctx, handle & 0xbfffffffffffffff, owner)
-        if slot != 0 { release_dir_slot(ctx, rt.load64(owner), slot) }
+        if slot != 0 {
+            release_dir_slot(ctx, rt.load64(owner), slot)
+        }
     } else if handle >> 61 == 3 && (handle & 1) != 0 {
         let closed = process_state(ctx, handle, false, true)
     } else if handle >> 61 == 1 {

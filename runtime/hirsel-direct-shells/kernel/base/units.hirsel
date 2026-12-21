@@ -4,6 +4,105 @@ fn notify_workers(signal: u64) noalloc {
     wake_workers(signal)
 }
 
+// Before the first helper, only the main unit exists. Afterwards every
+// dispatcher uses the pool ticket for submissions, joins and cancellation.
+@private_kernel
+fn wait_signal(ctx: u64) -> u64 noalloc {
+    let root = rt.load64(ctx + 344)
+    let pool = rt.load64(root + 248)
+    if pool == 0 {
+        root + 180
+    } else {
+        pool + 8
+    }
+}
+
+@private_kernel
+fn park_until(signal: u64, ticket: u64, at: u64) noalloc {
+    if at == 0xffffffffffffffff {
+        park_worker(signal, ticket)
+    } else {
+        let now = host_nanos(1)
+        if now < at {
+            park_timed(signal, ticket, at - now)
+        }
+    }
+}
+
+// Zero means runnable. Task +168 holds a real timer or the infinite
+// deadline of a join, +176 the joined task, valid until consumption.
+@private_kernel
+fn idle_deadline(q: u64, limit: u64) -> u64 noalloc {
+    let mut at = limit
+    let mut t = rt.load64(q)
+    while t != 0 && at != 0 {
+        let child = rt.load64(t + 16)
+        let deadline = rt.load64(t + 168)
+        let target = rt.load64(t + 176)
+        if deadline == 0
+            || hirsel_core_cancel_visible(child) != 0u8
+            || rt.load64(rt.load64(child + 520) + 592) != 0
+            || (target != 0 && rt.atomic_load64(target + 40, Acquire) != 0) {
+            at = 0
+        } else if deadline < at {
+            at = deadline
+        }
+        t = rt.load64(t + 8)
+    }
+    at
+}
+
+@private_kernel
+fn suspend_wait(ctx: u64, at: u64, target: u64) noalloc {
+    if target != 0 {
+        wait_on(ctx, target + 40, 0)
+    }
+    let t = rt.load64(ctx + 232)
+    if t != 0 {
+        rt.store64(t + 168, at)
+        rt.store64(t + 176, target)
+        turn(ctx)
+        rt.store64(t + 176, 0)
+        rt.store64(t + 168, 0)
+    } else {
+        // Read the ticket before checking readiness to avoid a lost wake.
+        let signal = wait_signal(ctx)
+        let ticket = rt.atomic_load32(signal, Acquire)
+        let deadline = idle_deadline(queue(ctx), at)
+        if deadline == 0
+            || rt.load64(ctx + 592) != 0
+            || hirsel_core_cancel_visible(ctx) != 0u8
+            || (target != 0 && rt.atomic_load64(target + 40, Acquire) != 0) {
+            turn(ctx)
+        } else {
+            park_until(signal, ticket, deadline)
+            if rt.load64(queue(ctx)) != 0 {
+                turn(ctx)
+            }
+        }
+    }
+    if target != 0 {
+        wait_on(ctx, 0, 0)
+    }
+}
+
+@private_kernel
+fn dedicated_main(t: u64) -> u64 noalloc {
+    let q = t + 128
+    let signal = wait_signal(rt.load64(t + 16))
+    while rt.load64(q) != 0 {
+        let ticket = rt.atomic_load32(signal, Acquire)
+        let at = idle_deadline(q, 0xffffffffffffffff)
+        if at != 0 {
+            park_until(signal, ticket, at)
+        }
+        run_one(q)
+    }
+    rt.atomic_store64(t + 40, 1, Release)
+    notify_workers(signal)
+    0
+}
+
 // Each worker pops its own newest unit and steals the oldest from a peer.
 // The shared FIFO at +32 holds continuations so a joining worker can run
 // the units it waits for, even when it is the only worker.
@@ -29,7 +128,7 @@ fn unit_queue(pool: u64, worker: u64) -> u64 noalloc {
 }
 
 @private_kernel
-fn next_unit(pool: u64, worker: u64) -> u64 noalloc {
+fn next_unit(pool: u64, worker: u64, wake: u64) -> u64 noalloc {
     lock(pool)
     let mut q = unit_queue(pool, worker)
     let mut t = rt.load64(q + 8)
@@ -49,6 +148,20 @@ fn next_unit(pool: u64, worker: u64) -> u64 noalloc {
     if t == 0 {
         q = pool + 32
         t = rt.load64(q)
+        // Sleeping continuations stay stealable. Do not park the only
+        // worker while another unit could make progress.
+        let mut ready = false
+        while t != 0 && !ready {
+            let at = idle_deadline(t + 128, 0xffffffffffffffff)
+            if at == 0 || at <= host_nanos(1) {
+                ready = true
+            } else {
+                if at < rt.load64(wake) {
+                    rt.store64(wake, at)
+                }
+                t = rt.load64(t + 104)
+            }
+        }
     }
     if t != 0 {
         let prev = rt.load64(t + 96)
@@ -72,10 +185,12 @@ fn next_unit(pool: u64, worker: u64) -> u64 noalloc {
 fn worker_main(arg: u64) -> u64 noalloc {
     let pool = rt.load64(arg)
     let worker = rt.load64(arg + 8)
+    let wake = rt.stack_alloc(8, 8)
     let mut live = true
     while live {
         let ticket = rt.atomic_load32(pool + 8, Acquire)
-        let t = next_unit(pool, worker)
+        rt.store64(wake, 0xffffffffffffffff)
+        let t = next_unit(pool, worker, wake)
         if t != 0 {
             let q = t + 128
             let child = rt.load64(rt.load64(q) + 16)
@@ -83,13 +198,14 @@ fn worker_main(arg: u64) -> u64 noalloc {
             run_one(q)
             if rt.load64(q) == 0 {
                 rt.atomic_store64(t + 40, 1, Release)
+                notify_workers(pool + 8)
             } else {
                 publish_unit(pool, pool + 32, t)
             }
         } else if rt.atomic_load64(pool + 16, Acquire) != 0 {
             live = false
         } else {
-            park_worker(pool + 8, ticket)
+            park_until(pool + 8, ticket, rt.load64(wake))
         }
     }
     0
@@ -170,40 +286,64 @@ pub fn hirsel_core_spawn_unit(
     entry: u64,
     site: u64,
 ) -> UnitSpawn noalloc {
+    spawn_unit(ctx, 0, n, input, entry, site)
+}
+
+@private_kernel
+fn spawn_unit(
+    ctx: u64,
+    cores: u64,
+    n: u64,
+    input: u64,
+    entry: u64,
+    site: u64,
+) -> UnitSpawn noalloc {
     let e = rt.borrow(UnitEntry, entry)
     let cost = e.layout.result.logical + 288
     let total = n + cost
-    let x = rows_for(ctx, entry + 80)
-    let charge = content_charge(x, input)
     let mut result = UnitSpawn(task: 0, requested: total, available: 0, status: 0u8)
     if cost < 288 || total < n {
         result.requested = 0xffffffffffffffff
     } else if total > rt.load64(rt.load64(ctx)) {
         result.available = rt.load64(rt.load64(ctx))
-    } else if charge > n {
-        result.requested = charge
-        result.available = n
     } else {
-        let r = spawn(ctx, n, input, e.bridge, e.layout, site, true)
-        result.available = r.available
-        result.status = r.status
-        if r.task != 0 {
-            let child = rt.load64(r.task + 16)
-            let payer = rt.load64(child)
-            let arg = rt.load64(r.task + 64)
-            rt.store64(payer, n - charge)
-            rt.store64(payer + 8, charge)
-            pack_item(ctx, x, input, arg, e.layout.input.size)
-            move_owners(ctx, x, arg, payer, false)
-            rt.store64(r.task + 160, rows_for(ctx, entry + 120))
-            let pool = pool_for(ctx)
-            rt.store64(child + 248, pool)
-            publish_unit(pool, unit_queue(pool, rt.load64(ctx + 264)), r.task)
-            result.task = r.task
-            result.requested = 0
+        let x = rows_for(ctx, entry + 80)
+        let charge = content_charge(x, input)
+        if charge > n {
+            result.requested = charge
+            result.available = n
+        } else {
+            let r = spawn(ctx, n, input, e.bridge, e.layout, site, true)
+            result.available = r.available
+            result.status = r.status
+            if r.task != 0 {
+                let child = rt.load64(r.task + 16)
+                let payer = rt.load64(child)
+                let arg = rt.load64(r.task + 64)
+                rt.store64(payer, n - charge)
+                rt.store64(payer + 8, charge)
+                pack_item(ctx, x, input, arg, e.layout.input.size)
+                move_owners(ctx, x, arg, payer, false)
+                rt.store64(r.task + 160, rows_for(ctx, entry + 120))
+                let pool = pool_for(ctx)
+                rt.store64(child + 248, pool)
+                if cores == 0 {
+                    publish_unit(pool, unit_queue(pool, rt.load64(ctx + 264)), r.task)
+                } else {
+                    // Commit the loan before the private dispatcher can see the unit.
+                    rt.store64(cores + 8, rt.load64(cores + 8) - 1)
+                    hirsel_core_share(cores, true)
+                    rt.store64(r.task + 112, cores)
+                    if c.pthread_create(r.task + 120, 0, dedicated_main, r.task) != 0i32 {
+                        stop(102)
+                    }
+                }
+                result.task = r.task
+                result.requested = 0
+            }
         }
+        discard(x)
     }
-    discard(x)
     result
 }
 
@@ -220,6 +360,11 @@ pub fn hirsel_core_os_run_with_units(
 
 @private_kernel
 pub fn hirsel_core_test_cores_root_new(n: u32) -> u64 noalloc {
+    new_cores(n)
+}
+
+@private_kernel
+fn new_cores(n: u32) -> u64 noalloc {
     let p = block(0, 0, 32, 8, 0)
     rt.store64(p, 1)
     rt.store64(p + 8, rt.u64(n))
@@ -239,7 +384,7 @@ pub fn hirsel_core_cores_split(ctx: u64, p: u64, n: u32) -> Allocation noalloc {
     if room < rt.u64(n) {
         Allocation(ptr: 0, requested: rt.u64(n), available: room)
     } else {
-        let r = hirsel_core_alloc(ctx, 0, 32, 8, 64, false, 0u8)
+        let r = hirsel_core_alloc(ctx, 0, 40, 8, 64, false, 0u8)
         if r.ptr != 0 {
             rt.store64(p + 8, room - rt.u64(n))
             hirsel_core_share(p, true)
@@ -247,6 +392,11 @@ pub fn hirsel_core_cores_split(ctx: u64, p: u64, n: u32) -> Allocation noalloc {
             rt.store64(r.ptr + 8, rt.u64(n))
             rt.store64(r.ptr + 16, p)
             rt.store64(r.ptr + 24, 1)
+            // Only this unit can own the split. Unlink on drop, even if a
+            // pending lease still pins the physical record for repayment.
+            let head = rt.load64(ctx + 520) + 296
+            rt.store64(r.ptr + 32, rt.load64(head))
+            rt.store64(head, r.ptr)
         }
         r
     }
@@ -271,6 +421,13 @@ fn return_cores(p: u64, n: u64) noalloc {
 
 @private_kernel
 pub fn hirsel_core_cores_drop(ctx: u64, p: u64) noalloc {
+    if rt.load64(p + 16) != 0 {
+        let link = split_link(ctx, p)
+        if rt.load64(link) != p {
+            stop(102)
+        }
+        rt.store64(link, rt.load64(p + 32))
+    }
     rt.store64(p + 24, 0)
     hirsel_core_refund(rt.load64(p - 8), rt.load64(p - 16))
     return_cores(p, rt.load64(p + 8))
@@ -294,12 +451,87 @@ pub fn hirsel_core_spawn_unit_on(
     if rt.load64(cores + 8) == 0 {
         UnitSpawn(task: 0, requested: 1, available: 0, status: 0u8)
     } else {
-        let r = hirsel_core_spawn_unit(ctx, tasks, n, input, entry, site)
-        if r.task != 0 {
-            rt.store64(cores + 8, rt.load64(cores + 8) - 1)
-            hirsel_core_share(cores, true)
-            rt.store64(r.task + 112, cores)
+        spawn_unit(ctx, cores, n, input, entry, site)
+    }
+}
+
+@private_kernel
+fn split_link(ctx: u64, p: u64) -> u64 noalloc {
+    let mut link = rt.load64(ctx + 520) + 296
+    while rt.load64(link) != 0 && rt.load64(link) != p {
+        link = rt.load64(link) + 32
+    }
+    link
+}
+
+// The temporary kind+1 value can also be a directory handle. Match the
+// parameter itself before replacing its grant with the borrowed root.
+@private_kernel
+fn cores_slot(config: u64) -> u64 noalloc {
+    let os = if config == 0 {
+        0
+    } else {
+        rt.load64(config + 48)
+    }
+    let mut slot = 0
+    if os != 0 && (rt.load64(os + 40) & (1 << 23)) != 0 {
+        let mut i = 0
+        while i < rt.load64(config + 32) && slot == 0 {
+            if rt.load8(rt.load64(os + 56) + i * 16) == 23 {
+                slot = rt.load64(config + 24) + i * 8
+            }
+            i = i + 1
         }
-        r
+    }
+    slot
+}
+
+@private_kernel
+pub fn hirsel_core_cores_io(
+    ctx: u64,
+    handle: u64,
+    operand: u64,
+    mode: u8,
+    site: u64,
+) -> Outcome noalloc {
+    let slot = cores_slot(rt.load64(ctx + 160))
+    let denied = Outcome(value: 0, error: 1, written: 0, status: 0u8, kind: 0u8)
+    if slot == 0
+        || rt.load64(ctx + 520) != rt.load64(ctx + 344)
+        || handle == 0
+        || (handle != rt.load64(slot) && rt.load64(split_link(ctx, handle)) == 0) {
+        denied
+    } else if mode == 0u8 && operand == 0 {
+        outcome(rt.u64(hirsel_core_cores_available(handle)), 0, 0u8)
+    } else if mode == 1u8 && operand <= 0xffffffff {
+        let r = hirsel_core_cores_split(ctx, handle, rt.u32(operand))
+        Outcome(value: r.ptr, error: r.requested, written: r.available, status: 0u8, kind: 0u8)
+    } else if mode == 2u8 && operand == 0 && handle != rt.load64(slot) {
+        hirsel_core_cores_drop(ctx, handle)
+        outcome(0, 0, 0u8)
+    } else if mode == 3u8
+        && operand != 0
+        && rt.load64(operand) == 10
+        && granted(ctx, 10)
+        && rt.load64(operand + 24) != 0
+        && (rt.load64(operand + 16) != 0 || rt.load64(rt.load64(operand + 24) + 16) == 0) {
+        let r = hirsel_core_spawn_unit_on(
+            ctx,
+            10,
+            handle,
+            rt.load64(operand + 8),
+            rt.load64(operand + 16),
+            rt.load64(operand + 24),
+            site,
+        )
+        Outcome(
+            value: r.task,
+            error: r.requested,
+            written: r.available,
+            status: r.status,
+            kind: 0u8,
+        )
+    } else {
+        denied
     }
 }

@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 #include <assert.h>
 #include <sys/stat.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -15,6 +16,15 @@ typedef struct { Outcome outcome; Word inode; } StatOutcome;
 typedef struct { Word size, align, logical, clean; } Value;
 typedef struct { Value input, result; } Layout;
 typedef struct { Word task, available; uint8_t status; } Spawn;
+typedef struct { Word task, requested, available; uint8_t status; } UnitSpawn;
+typedef struct { Body bridge; Word adapter; Layout layout; Word input[5], output[5]; } Unit;
+typedef struct { Word sender, receiver, available; uint8_t status; } Channel;
+typedef struct { Word kind, available; } Pair;
+extern UnitSpawn hirsel_core_spawn_unit(Word, Word, Word, Word *, const Unit *, Word);
+extern Channel hirsel_core_conn_new(Word, Word, Word, Word *, Word, Word);
+extern Pair hirsel_core_conn_receive(Word, Word, Word *, Word, bool);
+extern void hirsel_core_client_drop(Word, Word);
+extern uint8_t hirsel_core_inbox_drop(Word, Word);
 typedef struct { uint8_t kind; Word causes; uint8_t status; } Join;
 typedef struct { char *data; Word len, cap; } Buffer;
 extern Word hirsel_core_entry_grant(Word, uint8_t, Word);
@@ -314,6 +324,73 @@ static void preempted_client(Word ctx, Buffer *target) {
     Join j = hirsel_core_join(ctx, task, &value, 1);
     assert(!j.status && !j.kind && value == 1);
     hirsel_core_hostfile_drop(ctx, port.value);
+}
+
+static uint8_t stat_server(Word ctx, Word *result, Word *port) {
+    *result = 0;
+    for (;;) {
+        Outcome r = hirsel_core_port_next(ctx, *port, 0);
+        Word call = ok(r);
+        if (!r.written) {
+            assert(!call);
+            hirsel_core_hostfile_drop(ctx, *port);
+            return 0;
+        }
+        assert(r.written == 1 && ok(hirsel_core_call_word(ctx, call, 0, 0)) == 3);
+        field(ctx, call, 1, "x");
+        reply(ctx, *port, call, 1, 1, 0, 0);
+        ++*result;
+    }
+}
+
+static uint8_t stat_client(Word ctx, Word *result, Word *dir) {
+    Buffer path = {"x", 1, 0};
+    StatOutcome r = hirsel_core_host_stat(ctx, 46, *dir, &path, 0, 0);
+    assert(!r.outcome.status && r.outcome.error == 1);
+    *result = r.outcome.error;
+    return 0;
+}
+
+static uint8_t blocked_client(Word ctx, Word *result, Word *inbox) {
+    Pair r = hirsel_core_conn_receive(ctx, *inbox, result, 0, true);
+    assert(r.kind == 1 && !hirsel_core_inbox_drop(ctx, *inbox));
+    *result = 42;
+    return 0;
+}
+
+static Word helper(Word ctx, Word input, Body body) {
+    Value word = {8, 8, 8, 0};
+    Unit unit = {.bridge=body, .layout={word, word}, .input={8}, .output={8}};
+    UnitSpawn r = hirsel_core_spawn_unit(ctx, 10, 65536, &input, &unit, 1);
+    assert(r.task && !r.status);
+    return r.task;
+}
+
+static void cross_unit_dir(Word ctx) {
+    Outcome dir = hirsel_core_provide_dir(ctx, 65536, 0);
+    assert(ok(dir) && dir.written);
+    Word server_task = spawn(ctx, dir.written, stat_server);
+    Word value = 0;
+    assert(!stat_client(ctx, &value, &dir.value));
+    Word task = helper(ctx, dir.value, stat_client);
+    Join j = hirsel_core_join(ctx, task, &value, 1);
+    assert(!j.kind && !j.status && value == 1);
+    assert(!stat_client(ctx, &value, &dir.value));
+
+    // An open but blocked connection in a live unit is an internal wait.
+    // The server must see quiescence before we drop the last client.
+    Word cross[5] = {8};
+    Channel c = hirsel_core_conn_new(ctx, 1, 0, cross, 8, 0);
+    assert(c.sender && c.receiver && !c.status);
+    task = helper(ctx, c.receiver, blocked_client);
+    j = hirsel_core_join(ctx, server_task, &value, 1);
+    assert(!j.kind && !j.status && value == 3);
+    Buffer path = {"x", 1, 0};
+    StatOutcome closed = hirsel_core_host_stat(ctx, 46, dir.value, &path, 0, 0);
+    assert(!closed.outcome.status && closed.outcome.error == 4);
+    hirsel_core_client_drop(ctx, c.sender);
+    j = hirsel_core_join(ctx, task, &value, 1);
+    assert(!j.kind && !j.status && value == 42);
 }
 
 static uint8_t invalid_server(Word ctx, Word *result, Word *input) {
@@ -631,6 +708,7 @@ static uint8_t run(Word ctx, Word cfg, Word out) {
     hirsel_core_hostfile_drop(ctx, dir);
     for (fault = 0; fault <= 6; fault++) rejected(ctx, &target);
     preempted_client(ctx, &target);
+    cross_unit_dir(ctx);
     return 0;
 }
 
@@ -638,5 +716,5 @@ int main(void) {
     Word params[] = {9, 0, 0, 0, 0, 1}, dirs[] = {(Word)"/dev/shm", 8, (Word)".", 1};
     Word input[40] = {1048576, [3] = (Word)dirs, [4] = 2, [5] = 1UL << 9, [7] = (Word)params, [8] = 3};
     assert(!hirsel_core_os_run(input, 0, run));
-    puts("Dir volume flags, positional I/O, served views, nested handles, locks, links, fills, rename, stat, listing, release, errors and preempted clients passed");
+    puts("Dir volume flags, positional I/O, served views, nested handles, locks, links, fills, rename, stat, listing, release, errors, preempted clients and cross-unit quiescence passed");
 }

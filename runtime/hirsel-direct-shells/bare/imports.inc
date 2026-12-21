@@ -1,5 +1,7 @@
 extern fn inet_ntop(family: i32, address: u64, text: u64, size: u32) -> u64 noalloc
 
+extern fn hirsel_core_host_wait_until(ctx: u64, handle: u64, at: u64, site: u64) -> Outcome noalloc
+extern fn hirsel_core_cores_io(ctx: u64, handle: u64, operand: u64, mode: u8, site: u64) -> Outcome noalloc
 struct Process { outcome: Outcome, input: u64, output: u64, err: u64 }
 struct StatOutcome { outcome: Outcome, inode: u64 }
 extern fn hirsel_core_served_restrict(ctx: u64, id: u64, bits: u64, site: u64) -> Outcome noalloc

@@ -12,6 +12,31 @@ The Linux build produces `exec.shell` and `exec-runtime.a` alongside the ordinar
 shells. The extra pointer and three-word object live in RELRO. Use the ordinary Sim
 shell for programs without an Exec grant.
 
+## Scheduler operations
+
+The Direct launcher binds one kind 23 parameter for `Cores=N` with mask bit 23
+and a 64-bit `N + 1` at input byte 304. Zero encodes an absent grant, one
+grants zero cores. The run owns the root handle. Only splits have a caller
+drop. Both launch paths reject inconsistent grants before entry.
+
+The frozen `host_io(ctx, op, handle, operand, mode, site)` slot carries these
+operations. The request words below are 64 bits each.
+
+| Op | Handle | Mode | Operand | Success value |
+| --- | --- | --- | --- | --- |
+| 248 | Clock | 0 | monotonic deadline in ns | 0 |
+| 249 | Cores | 0 | 0 | available count |
+| 249 | Cores | 1 | unsigned 32-bit count | new split handle |
+| 249 | split Cores | 2 | 0 | 0 |
+| 249 | Cores | 3 | address of `[tasks, budget, input, entry]` | task handle |
+
+A cancelled typed wait returns `error=7` (Aborted) with `status=0` and leaves
+the request pending. Ordinary sleeps raise Cancelled. On capacity refusal,
+split and spawn return zero with `error=requested` and `written=available`.
+Spawn propagates the task status. Dedicated helpers run on a private worker
+until completion. Join, successful try-join or cleanup reaps that worker
+and returns its loan to the nearest live handle.
+
 ## Linux
 
 Run from the checkout root on Linux x86-64 with GNU binutils, a C compiler,
