@@ -565,15 +565,13 @@ fn map_install(mut l: Lower, table: MapBlock, hash: ir.ValueId, ordinal: ir.Valu
     l.cur = Some(done)
 }
 
-fn map_rebuild(mut l: Lower, table: MapBlock, n: ir.ValueId, field: u32) {
+fn clear_buckets(mut l: Lower, table: MapBlock) {
     let zero = constant(mut l, 0)
-    let unit = constant(mut l, 1)
     let eight = constant(mut l, 8)
     let total = index_bytes(mut l, table.indexed)
     let zhead = block(mut l, 1)
     let zbody = block(mut l, 0)
     let rhead = block(mut l, 0)
-    let done = block(mut l, 0)
     jump1(mut l, zhead, zero)
     l.cur = Some(zhead)
     let b = one(params_of(l, zhead))
@@ -585,6 +583,13 @@ fn map_rebuild(mut l: Lower, table: MapBlock, n: ir.ValueId, field: u32) {
     let bnext = wrap(mut l, ir.Add, b, eight)
     jump1(mut l, zhead, bnext)
     l.cur = Some(rhead)
+}
+
+// Fresh storage is already zeroed. Only removal reuses an existing index.
+fn map_rebuild(mut l: Lower, table: MapBlock, n: ir.ValueId, field: u32) {
+    let zero = constant(mut l, 0)
+    let unit = constant(mut l, 1)
+    let done = block(mut l, 0)
     let wide = wide_index(mut l, table.indexed)
     let compact = block(mut l, 0)
     let full = block(mut l, 0)
@@ -699,8 +704,15 @@ fn map_entry_charge(m: source.syntax.Module, c: check.Checked, k: u32, v: u32) -
     int.checked_add(int.checked_add(key, item)?, 16)
 }
 
+const MAP_HEADER: u64 = 40
+
+// Two bytes per low key fit every zero-based row index up to this capacity.
+// The rounded capacity is a multiple of four, so rows stay word aligned.
+const HINT_CAP: u64 = 1u64 << 16
+
 fn map_storage(
     mut l: Lower,
+    scalar: bool,
     target: ir.ValueId,
     size: u64,
     logical: u64,
@@ -723,7 +735,7 @@ fn map_storage(
         let rows = wrap(mut l, ir.Mul, target, stride)
         let buckets = index_bytes(mut l, indexed)
         let data = wrap(mut l, ir.Add, rows, buckets)
-        let header = constant(mut l, 40)
+        let header = constant(mut l, MAP_HEADER)
         let physical = wrap(mut l, ir.Add, data, header)
         let out = scratch_words(mut l, 2)
         let ptr = one(runtime(
@@ -777,13 +789,22 @@ fn map_storage(
     let rows = wrap(mut l, ir.Mul, target, stride)
     let buckets = index_bytes(mut l, indexed)
     let data = wrap(mut l, ir.Add, rows, buckets)
-    let header = constant(mut l, 40)
-    let physical = wrap(mut l, ir.Add, data, header)
+    let header = constant(mut l, MAP_HEADER)
+    let prefix = if scalar {
+        let limit = constant(mut l, HINT_CAP)
+        let small = compare(mut l, ir.Le, types.U64, indexed, limit)
+        let hints = wrap(mut l, ir.Add, indexed, indexed)
+        let extended = wrap(mut l, ir.Add, header, hints)
+        select(mut l, small, extended, header)
+    } else {
+        header
+    }
+    let physical = wrap(mut l, ir.Add, data, prefix)
     let outer = l.fail
     l.fail = Some(ir.BlockId(id: bad))
     let ptr = one(runtime2(mut l, "map_alloc", physical, charge, 1, true))
     l.fail = outer
-    let base = wrap(mut l, ir.Add, ptr, header)
+    let base = wrap(mut l, ir.Add, ptr, prefix)
     store_word(mut l, ptr, 0, base)
     store_word(mut l, ptr, 2, target)
     store_word(mut l, ptr, 3, indexed)
@@ -861,7 +882,7 @@ fn map_reserve_op(
     let base = select(mut l, small, four, doubled)
     let more = compare(mut l, ir.Gt, types.U64, needed, base)
     let target = select(mut l, more, needed, base)
-    let next = map_storage(mut l, target, size, logical, refused)
+    let next = map_storage(mut l, map_hash_kind(c, k) == types.U64, target, size, logical, refused)
     let zero = constant(mut l, 0)
     let existing = compare(mut l, ir.Ne, types.U64, cap, zero)
     let relocate = block(mut l, 0)
@@ -949,6 +970,7 @@ fn map_remove_op(
     let _ = runtime3(mut l, "move_bytes", row, src, span, 0, false)
     jump0(mut l, after_shift)
     l.cur = Some(after_shift)
+    clear_buckets(mut l, table)
     map_rebuild(mut l, table, last, field)
     drop_value(m, c, mut l, k, old_key)
     let mut some: List[ir.ValueId] = [constant(mut l, 1)]
@@ -1021,6 +1043,88 @@ fn map_invoke_callback(
     Ok(out)
 }
 
+// A hint can outlive a removal or compaction. Check the live prefix
+// and the entire scalar key before using the row. Tasks keep their
+// scheduled hash call and its stack check on every lookup.
+fn update_hint(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    ptr: ir.ValueId,
+    k: u32,
+    v: u32,
+    key: List[ir.ValueId],
+    found: u32,
+) -> Option[ir.ValueId] {
+    if l.program.tasks || map_hash_kind(c, k) != types.U64 {
+        return None
+    }
+    let zero = constant(mut l, 0)
+    let limit = constant(mut l, HINT_CAP)
+    let indexed = read_word(mut l, ptr, 3)
+    let check_key = block(mut l, 0)
+    let read = block(mut l, 0)
+    let check_row = block(mut l, 0)
+    let hit = block(mut l, 0)
+    let skip = block(mut l, 0)
+    let miss = block(mut l, 0)
+    let hash = block(mut l, 1)
+    let small = compare(mut l, ir.Le, types.U64, indexed, limit)
+    branch(mut l, small, check_key, skip)
+    l.cur = Some(check_key)
+    let low = compare(mut l, ir.Lt, types.U64, key[0], indexed)
+    branch(mut l, low, read, skip)
+    l.cur = Some(read)
+    let header = constant(mut l, MAP_HEADER)
+    let start = wrap(mut l, ir.Add, ptr, header)
+    let offset = wrap(mut l, ir.Add, key[0], key[0])
+    let addr = wrap(mut l, ir.Add, start, offset)
+    let lane = bucket_address(mut l, addr, 2)
+    let i = load(mut l, lane)
+    let n = read_word(mut l, ptr, 1)
+    let live = compare(mut l, ir.Lt, types.U64, i, n)
+    branch(mut l, live, check_row, miss)
+    l.cur = Some(check_row)
+    let data = read_word(mut l, ptr, 0)
+    let stride = constant(mut l, (words(m, c, v) + 2) * 8)
+    let span = wrap(mut l, ir.Mul, i, stride)
+    let row = wrap(mut l, ir.Add, data, span)
+    let old = read_word(mut l, row, 0)
+    let equal = compare(mut l, ir.Eq, types.U64, old, key[0])
+    branch(mut l, equal, hit, miss)
+    l.cur = Some(hit)
+    jump2(mut l, found, row, i)
+    l.cur = Some(skip)
+    jump1(mut l, hash, zero)
+    l.cur = Some(miss)
+    jump1(mut l, hash, addr)
+    l.cur = Some(hash)
+    Some(one(params_of(l, hash)))
+}
+
+fn remember_update(mut l: Lower, hint: Option[ir.ValueId], found: u32) -> u32 {
+    let Some(addr) = hint else {
+        return found
+    }
+    let hit = block(mut l, 2)
+    let save = block(mut l, 0)
+    let done = block(mut l, 0)
+    let prior = l.cur
+    l.cur = Some(hit)
+    let args = params_of(l, hit)
+    let zero = constant(mut l, 0)
+    let absent = compare(mut l, ir.Eq, types.U64, addr, zero)
+    branch(mut l, absent, done, save)
+    l.cur = Some(save)
+    let lane = bucket_address(mut l, addr, 2)
+    emit(mut l, ir.Store(address: lane, value: args[1]))
+    jump0(mut l, done)
+    l.cur = Some(done)
+    jump(mut l, found, args)
+    l.cur = prior
+    hit
+}
+
 fn map_update_op(
     m: source.syntax.Module,
     c: check.Checked,
@@ -1042,18 +1146,20 @@ fn map_update_op(
     }
     let field: u32 = ir.narrow(k_width + v_width)
     let size = (k_width + v_width + 1) * 8
+    let found = block(mut l, 2)
+    let hint = update_hint(m, c, mut l, ptr, k, v, key, found)
+    let probed = remember_update(mut l, hint, found)
     let hash = query_hash(m, c, mut l, k, key)
     let n = read_word(mut l, ptr, 1)
     let zero = constant(mut l, 0)
     let empty = compare(mut l, ir.Eq, types.U64, n, zero)
     let search = block(mut l, 0)
     let miss = block(mut l, 0)
-    let found = block(mut l, 2)
     let done = block(mut l, 1 + r_width)
     branch(mut l, empty, miss, search)
     l.cur = Some(search)
     let table = map_block(mut l, ptr, size)
-    let _ = map_probe(m, c, mut l, table, hash, k, field, key, miss, found)?
+    let _ = map_probe(m, c, mut l, table, hash, k, field, key, miss, probed)?
     l.cur = Some(miss)
     let mut none: List[ir.ValueId] = ir.empty_list()
     zeros(mut l, 1 + r_width, mut none)
@@ -1080,14 +1186,18 @@ fn map_update_or_insert_op(
     f: source.syntax.ExprId,
     callee: List[ir.ValueId],
     res_ty: u32,
-    hash: ir.ValueId,
+    pending: List[u64],
 ) -> Result[List[ir.ValueId], String] {
     let a = spot(mut l, p, 0)
     let ptr = load(mut l, a)
     let k_width = words(m, c, k)
     let found = block(mut l, 2)
+    let hint = update_hint(m, c, mut l, ptr, k, v, key, found)
+    let probed = remember_update(mut l, hint, found)
+    let hash = query_hash(m, c, mut l, k, key)
+    commit_arguments(m, c, mut l, pending)
     let invoke = block(mut l, 1)
-    let dest = map_find_or_append(m, c, mut l, p, k, v, ptr, hash, key, item, found)?
+    let dest = map_find_or_append(m, c, mut l, p, k, v, ptr, hash, key, item, probed)?
     jump1(mut l, invoke, dest)
     l.cur = Some(found)
     let row = params_of(l, found)[0]
@@ -1242,8 +1352,6 @@ fn map_expr(
         if l.cur == None {
             return Ok(None)
         }
-        let hash = query_hash(m, c, mut l, k, key)
-        commit_arguments(m, c, mut l, pending)
         return Ok(Some(
             map_update_or_insert_op(
                 m,
@@ -1257,7 +1365,7 @@ fn map_expr(
                 f,
                 callee,
                 type_at(c, e),
-                hash,
+                pending,
             )?,
         ))
     }
@@ -1371,7 +1479,14 @@ fn clone_map(
     jump1(mut l, done, empty_sentinel)
     l.cur = Some(copy_body)
     let refused = block(mut l, 2)
-    let dst = map_storage(mut l, n, size, map_entry_charge(m, c, k, v)?, refused)
+    let dst = map_storage(
+        mut l,
+        map_hash_kind(c, k) == types.U64,
+        n,
+        size,
+        map_entry_charge(m, c, k, v)?,
+        refused,
+    )
     map_refusal(mut l, refused)
     let mut pending: List[u64] = ir.empty_list()
     if l.program.tasks || c.program_box {
