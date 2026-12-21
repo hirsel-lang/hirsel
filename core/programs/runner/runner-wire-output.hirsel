@@ -44,25 +44,70 @@ fn wire_output_charge(f: Frame, reserved: bool) -> u64 noalloc {
     }
 }
 
-fn wire_queued_bytes(output: List[WireOutput]) -> u64 noalloc {
-    let mut size = option.unwrap(charge.seq(bytes[WireOutput], list.capacity(output)))
-    for o in output {
-        if list.capacity(o.tapes) != 0u64 {
-            size += cached_charge(o.tapes)
-        }
-        let reserved = !list.is_empty(o.marks)
-        // A reserved call owns its outcomes. A packed subscription can also
-        // owe only the header beyond its tapes, provided no group capacity remains.
-        if let Batch(_, _, _, groups, done, local, _, credit, None) = view o.frame {
-            if list.capacity(groups) == 0u64
-                && (reserved || (list.is_empty(done) && list.is_empty(local))) {
-                size += BATCH_HEADER_BYTES + wire_optional_credit_bytes(credit)
-                continue
-            }
-        }
-        size += wire_output_charge(o.frame, reserved)
+type WireOutputQueue: send {
+    items: Deque[WireOutput],
+    payload_bytes: u64,
+}
+
+fn wire_output_queue() -> WireOutputQueue noalloc {
+    WireOutputQueue(items: deque.new(), payload_bytes: 0)
+}
+
+fn wire_queued_bytes(output: WireOutputQueue) -> u64 noalloc {
+    // Dequeue releases the payload, but the ring retains its optional slots.
+    option.unwrap(charge.seq(bytes[Option[WireOutput]], deque.capacity(output.items)))
+        + output.payload_bytes
+}
+
+fn wire_item_charge(o: WireOutput) -> u64 noalloc {
+    let tapes = if list.capacity(o.tapes) == 0u64 {
+        0u64
+    } else {
+        cached_charge(o.tapes)
     }
-    size
+    let reserved = !list.is_empty(o.marks)
+    if let Batch(_, _, _, groups, done, local, _, credit, None) = view o.frame {
+        if list.capacity(groups) == 0u64
+            && (reserved || (list.is_empty(done) && list.is_empty(local))) {
+            return tapes + BATCH_HEADER_BYTES + wire_optional_credit_bytes(credit)
+        }
+    }
+    tapes + wire_output_charge(o.frame, reserved)
+}
+
+fn wire_enqueue(mut output: WireOutputQueue, take item: WireOutput) {
+    let charge = wire_item_charge(item)
+    deque.push_back(mut output.items, take item)
+    output.payload_bytes += charge
+}
+
+fn wire_prepend(mut output: WireOutputQueue, take item: WireOutput) {
+    let charge = wire_item_charge(item)
+    deque.push_front(mut output.items, take item)
+    output.payload_bytes += charge
+}
+
+fn wire_dequeue(mut output: WireOutputQueue) -> WireOutput {
+    let item = option.unwrap(deque.pop_front(mut output.items))
+    output.payload_bytes -= wire_item_charge(item)
+    take item
+}
+
+fn wire_pop_back(mut output: WireOutputQueue) -> WireOutput {
+    let item = option.unwrap(deque.pop_back(mut output.items))
+    output.payload_bytes -= wire_item_charge(item)
+    take item
+}
+
+fn wire_output_at(output: WireOutputQueue, i: u64) -> View[WireOutput] in output noalloc {
+    option.unwrap(deque.get(output.items, i))
+}
+
+fn wire_replace_output(mut output: WireOutputQueue, i: u64, take item: WireOutput) -> WireOutput {
+    let charge = wire_item_charge(item)
+    let old = deque.set(mut output.items, i, take item)
+    output.payload_bytes = output.payload_bytes - wire_item_charge(old) + charge
+    take old
 }
 
 fn wire_queue_external(
@@ -75,7 +120,7 @@ fn wire_queue_external(
     if wire_output_size(frame) > max_frame {
         return Error(Protocol(1009u16))
     }
-    if list.len(work.state.writes.output) >= SESSION_OUTPUT_C
+    if deque.len(work.state.writes.output.items) >= SESSION_OUTPUT_C
         || wire_queued_bytes(work.state.writes.output) + wire_output_charge(frame, false)
             > int.saturating_sub(budget, held_external_bytes(work.state.writes.sending)) {
         return Error(Busy)
@@ -89,12 +134,12 @@ fn wire_queue_external(
         external: External,
         check: check,
     )
-    list.push(mut work.state.writes.output, take item)
+    wire_enqueue(mut work.state.writes.output, take item)
     Ok(())
 }
 
 fn wire_queue(
-    mut output: List[WireOutput],
+    mut output: WireOutputQueue,
     take frame: Frame,
     take marks: List[WireMark],
     take generations: List[(u32, u64)],
@@ -103,13 +148,13 @@ fn wire_queue(
 }
 
 fn wire_queue_checked(
-    mut output: List[WireOutput],
+    mut output: WireOutputQueue,
     take frame: Frame,
     take marks: List[WireMark],
     take generations: List[(u32, u64)],
     check: Option[u64],
 ) {
-    list.push(
+    wire_enqueue(
         mut output,
         WireOutput(
             frame: take frame,
@@ -252,7 +297,7 @@ fn wire_funded_local[G: send](
 fn wire_reset_rows_seat(
     mut seat: WireServiceSeat,
     publisher: Option[PublisherPost],
-    mut output: List[WireOutput],
+    mut output: WireOutputQueue,
     version: u64,
     take latest_done: List[Done],
     take latest_local: List[LocalDone],
@@ -272,7 +317,7 @@ fn wire_reset_rows_seat(
 fn wire_reset_frame_seat(
     mut seat: WireServiceSeat,
     publisher: Option[PublisherPost],
-    mut output: List[WireOutput],
+    mut output: WireOutputQueue,
     version: u64,
     reader_age: Option[u64],
     take latest_done: List[Done],
@@ -293,7 +338,7 @@ fn wire_reset_frame_seat(
 fn wire_reset_ordered_seat(
     mut seat: WireServiceSeat,
     publisher: Option[PublisherPost],
-    mut output: List[WireOutput],
+    mut output: WireOutputQueue,
     version: u64,
     reader_age: Option[u64],
     take before: (List[Done], List[LocalDone], List[WireMark]),
@@ -306,10 +351,10 @@ fn wire_reset_ordered_seat(
     let mut marks: List[WireMark] = list.new()
     let mut local_marks: List[WireMark] = list.new()
     wire_reset_marks(mut marks, mut local_marks, take older_marks)
-    let all = replace(mut output, list.new())
-    for take o in take all {
+    let mut all = replace(mut output, wire_output_queue())
+    while let Some(take o) = deque.pop_front(mut all.items) {
         if o.external == External && option.is_none(reader_age) {
-            list.push(mut output, take o)
+            wire_enqueue(mut output, take o)
             continue
         }
         let WireOutput(frame: take frame, encoded: take packed_done, marks: take held, ..) = take o
@@ -364,7 +409,7 @@ fn wire_reset_ordered_seat(
         Some(ms) => (Reader, ms, ReaderReset),
         None => (Holder, 0u64, Managed),
     }
-    list.push(
+    wire_enqueue(
         mut output,
         WireOutput(
             frame: Reset(version, by, age, take done, take local, list.new()),
@@ -381,7 +426,7 @@ fn wire_reset_ordered_seat(
 
 fn wire_reset[G: send](
     mut s: WireSession[G],
-    mut output: List[WireOutput],
+    mut output: WireOutputQueue,
     version: u64,
 ) -> Result[(), u16] {
     if s.seat.reset_seen {
@@ -401,7 +446,7 @@ fn wire_reset[G: send](
 
 fn wire_reset_rows[G: send](
     mut s: WireSession[G],
-    mut output: List[WireOutput],
+    mut output: WireOutputQueue,
     version: u64,
     take latest_done: List[Done],
     take latest_local: List[LocalDone],
@@ -420,7 +465,7 @@ fn wire_reset_rows[G: send](
 
 fn wire_reset_frame[G: send](
     mut s: WireSession[G],
-    mut output: List[WireOutput],
+    mut output: WireOutputQueue,
     version: u64,
     reader_age: Option[u64],
     take latest_done: List[Done],
@@ -442,7 +487,7 @@ fn wire_reset_frame[G: send](
 // A bounced unit precedes everything still queued. A newly arrived Update follows it.
 fn wire_reset_ordered[G: send](
     mut s: WireSession[G],
-    mut output: List[WireOutput],
+    mut output: WireOutputQueue,
     version: u64,
     reader_age: Option[u64],
     take before: (List[Done], List[LocalDone], List[WireMark]),
@@ -529,10 +574,11 @@ fn wire_filter_needed(
     false
 }
 
-fn wire_supersede(mut output: List[WireOutput], replacing: List[(u32, u64)]) {
+fn wire_supersede(mut output: WireOutputQueue, replacing: List[(u32, u64)]) {
     let mut kept = 0u64
-    for index in 0 .. list.len(output) {
-        if kept == index && !wire_filter_needed(output[index].generations, replacing, true) {
+    for index in 0 .. deque.len(output.items) {
+        if kept == index
+            && !wire_filter_needed(wire_output_at(output, index).generations, replacing, true) {
             kept += 1u64
             continue
         }
@@ -545,14 +591,14 @@ fn wire_supersede(mut output: List[WireOutput], replacing: List[(u32, u64)]) {
             external: Managed,
             check: None,
         )
-        let queued = list.set(mut output, index, take empty)
+        let queued = wire_replace_output(mut output, index, take empty)
         if let Some(take current) = wire_superseded(take queued, replacing) {
-            let _ = list.set(mut output, kept, take current)
+            let _ = wire_replace_output(mut output, kept, take current)
             kept += 1u64
         }
     }
-    while list.len(output) > kept {
-        let _ = list.pop(mut output)
+    while deque.len(output.items) > kept {
+        let _ = wire_pop_back(mut output)
     }
 }
 
@@ -599,7 +645,7 @@ fn wire_prune_needed(item: WireOutput, active: List[(u32, u64)]) -> bool {
 fn wire_prune_output_seat(
     mut seat: WireServiceSeat,
     publisher: Option[PublisherPost],
-    mut output: List[WireOutput],
+    mut output: WireOutputQueue,
     retired: Option[u32],
 ) {
     if has_retired_event(output, seat.subs) {
@@ -617,8 +663,8 @@ fn wire_prune_output_seat(
         return
     }
     let mut kept = 0u64
-    for index in 0 .. list.len(output) {
-        if kept == index && !wire_prune_needed(output[index], seat.subs) {
+    for index in 0 .. deque.len(output.items) {
+        if kept == index && !wire_prune_needed(wire_output_at(output, index), seat.subs) {
             kept += 1u64
             continue
         }
@@ -631,7 +677,7 @@ fn wire_prune_output_seat(
             external: Managed,
             check: None,
         )
-        let queued = list.set(mut output, index, take empty)
+        let queued = wire_replace_output(mut output, index, take empty)
         if queued.external != External {
             if let Ended(sub, _) = queued.frame {
                 if retired == Some(sub) {
@@ -640,18 +686,18 @@ fn wire_prune_output_seat(
             }
         }
         if let Some(take current) = wire_current_output(seat.subs, take queued) {
-            let _ = list.set(mut output, kept, take current)
+            let _ = wire_replace_output(mut output, kept, take current)
             kept += 1u64
         }
     }
-    while list.len(output) > kept {
-        let _ = list.pop(mut output)
+    while deque.len(output.items) > kept {
+        let _ = wire_pop_back(mut output)
     }
 }
 
 fn wire_prune_output[G: send](
     mut s: WireSession[G],
-    mut output: List[WireOutput],
+    mut output: WireOutputQueue,
     retired: Option[u32],
 ) {
     wire_prune_output_seat(mut s.seat, s.publisher, mut output, retired)
@@ -672,7 +718,7 @@ fn continuation_row_size(row: ContinuationRow) -> u64 noalloc {
 // Outcomes ride with a Complete only within the record limit too; the rest continue at the
 // same version.
 fn continue_outcomes(
-    mut queue: List[WireOutput],
+    mut queue: WireOutputQueue,
     take offered: WireOutput,
     max: u64,
     record_limit: u64,
@@ -825,12 +871,10 @@ fn continue_outcomes(
             checked_at,
         ),
     )
-    let head = list.remove(mut chunks, 0u64)
-    let later = replace(mut queue, take chunks)
-    for take after in later {
-        list.push(mut queue, take after)
+    while list.len(chunks) > 1 {
+        wire_prepend(mut queue, option.unwrap(list.pop(mut chunks)))
     }
-    Ok(take head)
+    Ok(option.unwrap(list.pop(mut chunks)))
 }
 
 fn continuation_unit(
@@ -892,10 +936,10 @@ fn wire_take_output_seat(
     mut work: WireWork,
 ) -> Result[Option[Frame], u16] {
     let selected = loop {
-        if list.len(work.state.writes.output) == 0u64 {
+        if deque.len(work.state.writes.output.items) == 0u64 {
             return Ok(None)
         }
-        let next = list.remove(mut work.state.writes.output, 0u64)
+        let next = wire_dequeue(mut work.state.writes.output)
         if let Some(take current) = wire_current_output(seat.subs, take next) {
             break take current
         }
@@ -941,7 +985,8 @@ fn wire_take_output_seat(
     work
         .state
         .writes
-        .sending_reader_reset = source == ReaderReset && list.len(work.state.writes.output) == 0u64
+        .sending_reader_reset = source == ReaderReset
+        && deque.len(work.state.writes.output.items) == 0u64
     work.state.writes.sending_rows = None
     let complete = wire_carries_complete(f, work.state.writes.packing)
     work.state.writes.sending_complete = complete
@@ -1041,7 +1086,8 @@ fn wire_transfer_aborts[G: send](s: WireSession[G], work: WireWork) -> bool {
     if wire_drop_stale(mut live, s.seat.subs) {
         return true
     }
-    for o in work.state.writes.output {
+    for at in 0u64 .. deque.len(work.state.writes.output.items) {
+        let o = wire_output_at(work.state.writes.output, at)
         if let Reset(..) = o.frame {
             return true
         }
@@ -1051,8 +1097,8 @@ fn wire_transfer_aborts[G: send](s: WireSession[G], work: WireWork) -> bool {
 
 // The head output is an External frame the owner sends itself, not one of an open transfer's Pieces.
 fn wire_external_head(writes: WireWriteProgress) -> bool noalloc {
-    list.len(writes.output) != 0u64
-        && writes.output[0u64].external == External
+    deque.len(writes.output.items) != 0u64
+        && wire_output_at(writes.output, 0).external == External
         && option.is_none(writes.transfer)
 }
 
@@ -1101,7 +1147,8 @@ fn wire_dropped_seat(
     work.state.writes.sending_complete = false
     work.state.writes.transfer = None
     let mut reader_age: Option[u64] = None
-    for item in work.state.writes.output {
+    for at in 0u64 .. deque.len(work.state.writes.output.items) {
+        let item = wire_output_at(work.state.writes.output, at)
         if let Reset(_, Reader, age, _, _, _) = item.frame {
             reader_age = Some(age)
             break
@@ -1258,7 +1305,7 @@ fn wire_update_core(
             }
         }
     }
-    let mut output = replace(mut work.state.writes.output, list.new())
+    let mut output = replace(mut work.state.writes.output, wire_output_queue())
     let mut freed = replace(mut work.state.writes.freed, list.new())
     let result = wire_stage_update_with_held_core(
         mut seat,
@@ -1308,7 +1355,7 @@ fn wire_update[G: send](
 
 fn wire_stage_update[G: send](
     mut s: WireSession[G],
-    mut output: List[WireOutput],
+    mut output: WireOutputQueue,
     mut completed: List[u64],
     mut freed: List[CreditPart],
     drain: Option[Latest[Option[DrainWindow]]],
@@ -1345,7 +1392,7 @@ fn wire_stage_update_with_held_core(
     mut local_inflight: Map[u64, Option[CreditPart]],
     mut stream_head_credits: Map[Bytes, CreditPart],
     mut local_head_credits: Map[u64, CreditPart],
-    mut output: List[WireOutput],
+    mut output: WireOutputQueue,
     mut completed: List[u64],
     mut freed: List[CreditPart],
     drain: Option[Latest[Option[DrainWindow]]],
@@ -1708,7 +1755,7 @@ fn wire_stage_update_with_held_core(
                 None,
                 take round,
             )
-            list.push(
+            wire_enqueue(
                 mut output,
                 WireOutput(
                     frame: take frame,
@@ -1727,7 +1774,7 @@ fn wire_stage_update_with_held_core(
             list.push(mut tapes, take group)
             let own = replace(mut stamps[index], list.new())
             index += 1u64
-            list.push(
+            wire_enqueue(
                 mut output,
                 WireOutput(
                     frame: Batch(
@@ -1762,7 +1809,7 @@ fn wire_stage_update_with_held_core(
 
 fn wire_stage_update_with_held[G: send](
     mut s: WireSession[G],
-    mut output: List[WireOutput],
+    mut output: WireOutputQueue,
     mut completed: List[u64],
     mut freed: List[CreditPart],
     drain: Option[Latest[Option[DrainWindow]]],
@@ -1968,8 +2015,9 @@ fn wire_progress_unsent[G: send](mut s: WireSession[G]) {
     wire_progress_unsent_seat(mut s.seat)
 }
 
-fn supersedes_event(output: List[WireOutput], replacing: List[(u32, u64)]) -> bool {
-    for queued in output {
+fn supersedes_event(output: WireOutputQueue, replacing: List[(u32, u64)]) -> bool {
+    for at in 0u64 .. deque.len(output.items) {
+        let queued = wire_output_at(output, at)
         if queued.external == EventRound {
             for (sub, generation) in queued.generations {
                 if sub_generation(replacing, sub) == Some(generation) {
@@ -1981,8 +2029,9 @@ fn supersedes_event(output: List[WireOutput], replacing: List[(u32, u64)]) -> bo
     false
 }
 
-fn has_retired_event(output: List[WireOutput], active: List[(u32, u64)]) -> bool {
-    for item in output {
+fn has_retired_event(output: WireOutputQueue, active: List[(u32, u64)]) -> bool {
+    for at in 0u64 .. deque.len(output.items) {
+        let item = wire_output_at(output, at)
         if item.external == EventRound {
             for (sub, generation) in item.generations {
                 if sub_generation(active, sub) != Some(generation) {
