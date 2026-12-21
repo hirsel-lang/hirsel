@@ -1,10 +1,205 @@
-// Packet paths: QUIC, RTP, SRTP, TURN and raw UDP, each as per-packet cost, packet rate and tail.
+// Packet paths. RTP, SRTP and TURN report per-packet cost, packet rate and tail. Each user
+// workload runs beside a matched transport control at the same fixed open-loop rates: real
+// QUIC/H3 against loopback UDP here, HTTP/1 against loopback TCP in suites/http. The control
+// is the floor that splits a row's cost between the protocol and the transport. One client
+// drives both rows of a pair: netload for H3 and UDP, and for HTTP/1 and TCP the existing
+// HTTP scheduled generator (hirsel-benchmarks bench/http/go/load) with its `raw/N` route.
+// `netload serve udp|tcp|h1` answers the control and HTTP/1 rows; the QNS place answers H3.
 
 pub const ROUTE: String = "suites/network"
 
+/// The latency-bound offered load, in requests per second.
+pub const LOW_RPS: u64 = 200
+
+/// The throughput-bound offered load, in requests per second.
+pub const SATURATED_RPS: u64 = 20000
+
+/// Every request asks for this many payload bytes back.
+pub const REPLY_BYTES: u64 = 1024
+
+/// The HTTP rows' reply: the scheduled generator's `/plaintext` body, `Hello, world`. Their
+/// TCP control asks for the same number of bytes.
+pub const PLAINTEXT_BYTES: u64 = 12
+
+pub const DURATION_S: u64 = 30
+
+/// The first 5 s of every run is warmup and never enters a statistic.
+pub const WARMUP_S: u64 = 5
+
+/// A client above 80% CPU measured itself, not the server.
+pub const MAX_CLIENT_PERMILLE: u64 = 800
+
+/// A client that issued more than 1% of its requests late was not offering the row's load.
+pub const MAX_LATE_PERMILLE: u64 = 10
+
+/// Post-warmup replies a row needs for its p99 to rest on 40 slower ones. The low rate offers
+/// 5,000 in its 25 s window, so up to a fifth may drop before the tail is too thin to report.
+pub const MIN_TAIL_REQUESTS: u64 = 4000
+
+/// A request sent more than 1 ms after its intended time was sent late.
+pub const LATE_NS: u64 = 1000000
+
+/// The load client a row's evidence comes from. Netload and the Place client report every
+/// latency; the HTTP scheduled generator reports its route's histogram quantiles.
+pub type Client: key = Netload | Place | Scheduled(String)
+
+/// One open-loop request/reply row: the workload mode its client drives, the client, the
+/// rate and reply size, and whether it needs a hardware NIC.
+pub type LoadRow: key {
+    id: String,
+    mode: String,
+    client: Client,
+    rps: u64,
+    reply_bytes: u64,
+    nic: bool
+}
+
+/// Each workload beside its control, by the suite that owns them. The systems rows drive Wire
+/// and Place RPC through the production Place client against the same offers.
+fn pairs(suite: String) -> List[(String, String, Client, u64)] {
+    if suite == "network" {
+        [
+            ("network/quic/h3", "h3", Netload, REPLY_BYTES),
+            ("network/udp/control", "udp", Netload, REPLY_BYTES),
+        ]
+    } else if suite == "http" {
+        [
+            ("http/h1", "h1", Scheduled("plaintext"), PLAINTEXT_BYTES),
+            ("http/tcp/control", "tcp", Scheduled("raw/\(PLAINTEXT_BYTES)"), PLAINTEXT_BYTES),
+        ]
+    } else if suite == "systems" {
+        [
+            ("systems/wire/query", "wire", Place, REPLY_BYTES),
+            ("systems/place/rpc", "place", Place, REPLY_BYTES),
+        ]
+    } else {
+        list.new()
+    }
+}
+
+/// Whether a suite also declares saturated NIC rows; the systems rows are loopback only.
+fn has_nic(suite: String) -> bool {
+    suite == "network" || suite == "http"
+}
+
+/// The client build a row's samples come from.
+fn client_build(l: LoadRow) -> String {
+    match l.client {
+        Netload => "hirsel.ai/wire@1/netload \(l.mode)",
+        Place => "local/place_load@1/main/place_load \(l.mode)",
+        Scheduled(route) => "hirsel-benchmarks bench/http/go/load -route \(route)",
+    }
+}
+
+/// The suite's load rows: low and saturated loopback rows for each workload and control, and a
+/// saturated NIC row for each where the suite has them, which runs only where a host already
+/// holds NIC authority.
+pub fn load_rows(suite: String) -> List[LoadRow] {
+    let mut out: List[LoadRow] = list.new()
+    for (prefix, mode, client, reply) in pairs(suite) {
+        for (level, rps) in [("low", LOW_RPS), ("saturated", SATURATED_RPS)] {
+            list.push(
+                mut out,
+                LoadRow(
+                    id: "\(prefix)/\(level)",
+                    mode: clone(mode),
+                    client: clone(client),
+                    rps: rps,
+                    reply_bytes: reply,
+                    nic: false,
+                ),
+            )
+        }
+        if !has_nic(suite) {
+            continue
+        }
+        list.push(
+            mut out,
+            LoadRow(
+                id: "\(prefix)/nic/saturated",
+                mode: clone(mode),
+                client: clone(client),
+                rps: SATURATED_RPS,
+                reply_bytes: reply,
+                nic: true,
+            ),
+        )
+    }
+    out
+}
+
+pub fn load_row(id: String) -> Option[LoadRow] {
+    for suite in ["network", "http", "systems"] {
+        for r in load_rows(suite) {
+            if r.id == id {
+                return Some(clone(r))
+            }
+        }
+    }
+    None
+}
+
+/// What every load row reports. Data syscalls come from a separate untimed counting run at the
+/// same offered load (strace until the Direct shell emits `hirsel prof` socket counts), never
+/// from the timed run, which stays free of tracing.
+pub fn load_decls() -> List[model.wire.MetricDecl] {
+    [
+        runners.decl.rate("delivered_bytes_per_s"),
+        runners.decl.rate("achieved_rps"),
+        runners.decl.wall_ns("p99_ns"),
+        table.share("drop_rate"),
+        runners.decl.ratio("server_cpu_ns_per_request"),
+        runners.decl.ratio("client_cpu_ns_per_request"),
+        runners.decl.ratio("server_data_syscalls_per_request"),
+        runners.decl.ratio("client_data_syscalls_per_request"),
+    ]
+}
+
+pub const NIC_UNAVAILABLE: String = "no host holds NIC authority; loopback rows only"
+
+/// A suite's load rows as catalog rows on the reserved-core host class.
+pub fn load_catalog(
+    route: String,
+    cadence: model.catalog.Cadence,
+    owner: String,
+    suite: String,
+) -> List[model.catalog.Row] {
+    let mut out: List[model.catalog.Row] = list.new()
+    for l in load_rows(suite) {
+        let requires: List[String] = if l.nic {
+            ["nic", "reserved-cores"]
+        } else {
+            ["reserved-cores"]
+        }
+        let f = runners.decl.Family(
+            route: clone(route),
+            shard: if l.nic {
+                "\(suite)-nic"
+            } else {
+                "\(suite)-loopback"
+            },
+            cadence: cadence,
+            owner: clone(owner),
+            host_class: "i9",
+            requires: requires,
+            budget: model.catalog.Budget(wall_s: 1200u64, rss_bytes: 8589934592u64, cpus: 4u64),
+        )
+        let r = runners.decl.row(f, l.id, load_decls())
+        list.push(
+            mut out,
+            if l.nic {
+                runners.decl.disabled(take r, NIC_UNAVAILABLE)
+            } else {
+                take r
+            },
+        )
+    }
+    out
+}
+
 pub fn specs() -> List[table.Spec] {
     let mut out: List[table.Spec] = list.new()
-    for proto in ["quic", "rtp", "srtp", "turn", "udp"] {
+    for proto in ["rtp", "srtp", "turn"] {
         let ms: List[
             model.wire.MetricDecl,
         ] = [
@@ -28,5 +223,411 @@ pub fn specs() -> List[table.Spec] {
 }
 
 pub fn rows() -> List[model.catalog.Row] {
-    table.rows(ROUTE, Nightly, "network", specs())
+    let mut out = table.rows(ROUTE, Nightly, "network", specs())
+    for r in load_catalog(ROUTE, Nightly, "network", "network") {
+        list.push(mut out, clone(r))
+    }
+    out
+}
+
+/// The latency evidence a client reports. Netload and the Place client list every
+/// post-warmup latency and count late sends; the scheduled generator keeps a histogram and
+/// reports its p99 and its p99 send lag.
+pub type Tail: key = Exact(ExactTail) | Summary(SummaryTail)
+
+pub type ExactTail: key {
+    late_sends: u64,
+    latencies_ns: List[u64]
+}
+
+/// The scheduled generator's own p99. Its send lag is not a client check: past the knee the
+/// server holds all 64 connections and arrivals wait in its queue, so client saturation is
+/// judged by CPU alone.
+pub type SummaryTail: key {
+    p99_ns: u64
+}
+
+/// What one load client run saw, in the shared terms every client's result maps onto. Every
+/// post-warmup request ends exactly once: `sent == matched + mismatched + dropped`.
+pub type Outcome: key {
+    mode: String,
+    offered_rps: u64,
+    duration_ms: u64,
+    warmup_ms: u64,
+    reply_bytes: u64,
+    total_replied: u64,
+    sent: u64,
+    replied: u64,
+    matched: u64,
+    mismatched: u64,
+    dropped: u64,
+    delivered_bytes: u64,
+    tail: Tail
+}
+
+/// One load run as its evidence records it: the timed client's outcome, both sides' CPU read
+/// from outside each process, and the separate counting run.
+pub type LoadRun: key {
+    outcome: Outcome,
+    server: host.resources.TimeUsage,
+    client: host.resources.TimeUsage,
+    traced: Traced
+}
+
+/// The separate untimed counting run at the row's offered load: what its client saw, and each
+/// side's successful data syscalls (`strace -c -f` calls less errors, so EAGAIN polls are out).
+pub type Traced: key {
+    mode: String,
+    offered_rps: u64,
+    mismatched: u64,
+    total_replied: u64,
+    server_calls: u64,
+    client_calls: u64
+}
+
+/// The source the traced counts name until the Direct shell emits `hirsel prof` socket counts.
+pub const TRACE_SOURCE: String = "strace, untimed"
+
+fn words(line: String) -> List[String] {
+    let raw = string.as_bytes(line)
+    let n = list.len(raw)
+    let mut out: List[String] = list.new()
+    let mut start = 0u64
+    for i in 0u64 .. n + 1u64 {
+        let gap = i == n || raw[i] == 32u8 || raw[i] == 9u8
+        if gap {
+            if i > start {
+                list.push(mut out, string.from(string.slice(line, start, i)))
+            }
+            start = i + 1u64
+        }
+    }
+    out
+}
+
+fn whole_number(s: String) -> Option[u64] {
+    match int.parse_uint(s, 10) {
+        Ok(n) => Some(n),
+        Error(_) => None,
+    }
+}
+
+/// Successful calls in an `strace -c` summary: its `total` row's calls less its errors.
+pub fn traced_calls(side: String, text: String) -> Result[u64, String] {
+    let mut at = 0u64
+    while let Some((line, next)) = string.next_line(text, at) {
+        at = next
+        let w = words(string.from(line))
+        let n = list.len(w)
+        if n < 5u64 || w[n - 1u64] != "total" {
+            continue
+        }
+        let Some(calls) = whole_number(w[3]) else {
+            return Error("the \(side) strace total has no call count")
+        }
+        let errors = if n == 6u64 {
+            match whole_number(w[4]) {
+                Some(e) => e,
+                None => return Error("the \(side) strace total has no error count"),
+            }
+        } else {
+            0u64
+        }
+        if errors > calls {
+            return Error("the \(side) strace total has more errors than calls")
+        }
+        return Ok(calls - errors)
+    }
+    Error("the \(side) strace summary has no total row")
+}
+
+fn count(doc: std.json.Json, k: String) -> Result[u64, String] {
+    match std.json.field(doc, k) {
+        Some(v) => match std.json.as_u64(v) {
+            Some(n) => Ok(n),
+            None => Error("\(k) is not a count"),
+        },
+        None => Error("the client result lacks \(k)"),
+    }
+}
+
+fn usage(side: String, text: String) -> Result[host.resources.TimeUsage, String] {
+    match host.resources.parse_time(text) {
+        Ok(u) => Ok(u),
+        Error(_) => Error("the \(side) time record is not `%M %U %S %e`"),
+    }
+}
+
+fn text_field(doc: std.json.Json, k: String) -> Result[String, String] {
+    match std.json.field(doc, k) {
+        Some(v) => match std.json.as_text(v) {
+            Some(t) => Ok(string.from(t)),
+            None => Error("\(k) is not text"),
+        },
+        None => Error("the client result lacks \(k)"),
+    }
+}
+
+/// A netload or Place client result: one JSON object with every post-warmup latency.
+fn exact_outcome(doc: std.json.Json) -> Result[Outcome, String] {
+    let Some(lat) = std.json.field(doc, "latencies_ns") else {
+        return Error(string.from("the client result lacks latencies_ns"))
+    }
+    let Some(n) = std.json.array_len(lat) else {
+        return Error(string.from("latencies_ns is not a list"))
+    }
+    let mut latencies: List[u64] = list.with_capacity(n)
+    for i in 0u64 .. n {
+        let Some(x) = std.json.array_get(lat, i) else {
+            return Error(string.from("latencies_ns is short"))
+        }
+        let Some(v) = std.json.as_u64(x) else {
+            return Error(string.from("a latency is not a count"))
+        }
+        list.push(mut latencies, v)
+    }
+    Ok(Outcome(
+        mode: text_field(doc, "mode")?,
+        offered_rps: count(doc, "offered_rps")?,
+        duration_ms: count(doc, "duration_ms")?,
+        warmup_ms: count(doc, "warmup_ms")?,
+        reply_bytes: count(doc, "reply_bytes")?,
+        total_replied: count(doc, "total_replied")?,
+        sent: count(doc, "sent")?,
+        replied: count(doc, "replied")?,
+        matched: count(doc, "matched")?,
+        mismatched: count(doc, "mismatched")?,
+        dropped: count(doc, "dropped")?,
+        delivered_bytes: count(doc, "delivered_bytes")?,
+        tail: Exact(ExactTail(late_sends: count(doc, "late_sends")?, latencies_ns: latencies)),
+    ))
+}
+
+/// The scheduled generator's route as a mode and reply size: `/plaintext` is HTTP/1 with the
+/// 12-byte body, `/raw/N` the bare TCP control asking for N bytes.
+fn scheduled_route(route: String) -> Result[(String, u64), String] {
+    if route == "/plaintext" {
+        return Ok((string.from("h1"), PLAINTEXT_BYTES))
+    }
+    if let Some(n) = string.strip_prefix(route, "/raw/") {
+        if let Some(asked) = whole_number(string.from(n)) {
+            return Ok((string.from("tcp"), asked))
+        }
+    }
+    Error("the scheduled route \(route) is not a load row's route")
+}
+
+/// A scheduled generator result. Its queue drops and transport failures are drops; `Invalid`
+/// counts the failures where a reply arrived but was wrong. A failed warmup request leaves the
+/// counts unbalanced, which the verdict refuses as the generator itself does.
+fn scheduled_outcome(doc: std.json.Json) -> Result[Outcome, String] {
+    let (mode, reply) = scheduled_route(text_field(doc, "Route")?)?
+    let offered = count(doc, "Offered")?
+    let completed = count(doc, "Completed")?
+    let failed = count(doc, "Failed")?
+    let invalid = count(doc, "Invalid")?
+    if invalid > failed {
+        return Error(string.from("more invalid replies than failures"))
+    }
+    let seconds = count(doc, "Seconds")?
+    let warmup = count(doc, "Warmup")?
+    Ok(Outcome(
+        mode: mode,
+        offered_rps: count(doc, "Rate")?,
+        duration_ms: (seconds + warmup) * 1000u64,
+        warmup_ms: warmup * 1000u64,
+        reply_bytes: reply,
+        total_replied: count(doc, "Total")?,
+        sent: offered,
+        replied: completed + invalid,
+        matched: completed,
+        mismatched: invalid,
+        dropped: count(doc, "Dropped")? + failed - invalid,
+        delivered_bytes: completed * reply,
+        tail: Summary(SummaryTail(p99_ns: count(doc, "P99NS")?)),
+    ))
+}
+
+/// Reads one client result in the shape its row's client reports.
+pub fn outcome(row: String, text: String) -> Result[Outcome, String] {
+    let Some(l) = load_row(row) else {
+        return Error("\(row) is not a load row")
+    }
+    region r {
+        let Ok(doc) = std.json.parse(r, text) else {
+            return Error(string.from("the client result is not JSON"))
+        }
+        match l.client {
+            Scheduled(_) => scheduled_outcome(doc),
+            Netload => exact_outcome(doc),
+            Place => exact_outcome(doc),
+        }
+    }
+}
+
+/// Reads one load run of `row`: the timed client's result and each side's GNU time record,
+/// then the untimed counting run's client result and each side's strace summary.
+pub fn load_file(
+    row: String,
+    client: String,
+    server_time: String,
+    client_time: String,
+    traced_client: String,
+    server_strace: String,
+    client_strace: String,
+) -> Result[LoadRun, String] {
+    let counted = outcome(row, traced_client)?
+    Ok(LoadRun(
+        outcome: outcome(row, client)?,
+        server: usage("server", server_time)?,
+        client: usage("client", client_time)?,
+        traced: Traced(
+            mode: clone(counted.mode),
+            offered_rps: counted.offered_rps,
+            mismatched: counted.mismatched,
+            total_replied: counted.total_replied,
+            server_calls: traced_calls("server", server_strace)?,
+            client_calls: traced_calls("client", client_strace)?,
+        ),
+    ))
+}
+
+fn cpu_ns(u: host.resources.TimeUsage) -> u64 {
+    u.user_ns + u.sys_ns
+}
+
+/// The verdict on one load run of `row`. A reply that differs from the sent payload, a run
+/// that did not offer the row's fixed load, or a client that saturated refutes the run; only
+/// then do its numbers become the row's metrics.
+pub fn verify_load(row: String, run: LoadRun) -> Result[List[model.wire.Metric], String] {
+    let Some(l) = load_row(row) else {
+        return Error("\(row) is not a load row")
+    }
+    if l.nic {
+        return Error("\(row): \(NIC_UNAVAILABLE)")
+    }
+    let o = clone(run.outcome)
+    if o.mode != l.mode {
+        return Error("\(row) runs \(l.mode), not \(o.mode)")
+    }
+    if o.offered_rps != l.rps
+        || o.reply_bytes != l.reply_bytes
+        || o.duration_ms != DURATION_S * 1000u64
+        || o.warmup_ms != WARMUP_S * 1000u64 {
+        return Error(
+            "\(row) offers \(l.rps) rps of \(l.reply_bytes)-byte replies for \(DURATION_S) s after \(WARMUP_S) s warmup; the run did \(o.offered_rps) rps of \(o.reply_bytes) bytes for \(o.duration_ms) ms after \(o.warmup_ms) ms",
+        )
+    }
+    // The server is a daemon: the harness stops it with SIGTERM once the client exits.
+    match run.server.note {
+        Plain | KilledBy(15u64) => {},
+        NonZero(c) => return Error("the server exited with status \(c)"),
+        KilledBy(n) => return Error("the server ended by signal \(n)"),
+    }
+    if run.client.note != Plain {
+        return Error(string.from("the client exited abnormally"))
+    }
+    if o.mismatched > 0u64 {
+        return Error("\(o.mismatched) of \(o.replied) replies differ from the sent payload")
+    }
+    if o.replied != o.matched || o.sent != o.replied + o.dropped {
+        return Error(
+            "\(o.sent) sent is not \(o.replied) replied plus \(o.dropped) dropped, or \(o.matched) matched is not every reply",
+        )
+    }
+    if o.delivered_bytes != o.matched * o.reply_bytes {
+        return Error("\(o.delivered_bytes) bytes delivered for \(o.matched) full replies")
+    }
+    let window_ms = o.duration_ms - o.warmup_ms
+    if run.client.wall_ns == 0u64 {
+        return Error(string.from("the client took no time"))
+    }
+    let client_permille = cpu_ns(run.client) * 1000u64 / run.client.wall_ns
+    if client_permille > MAX_CLIENT_PERMILLE {
+        return Error("the client saturated at \(client_permille) permille CPU")
+    }
+    if o.matched < MIN_TAIL_REQUESTS {
+        return Error("\(o.matched) post-warmup replies; the tail needs \(MIN_TAIL_REQUESTS)")
+    }
+    if o.total_replied < o.replied {
+        return Error(string.from("fewer replies in the whole run than after warmup"))
+    }
+    let p99 = match o.tail {
+        Exact(e) => {
+            if e.late_sends * 1000u64 > o.sent * MAX_LATE_PERMILLE {
+                return Error("the client issued \(e.late_sends) of \(o.sent) requests late")
+            }
+            if list.len(e.latencies_ns) != o.matched {
+                return Error("\(list.len(e.latencies_ns)) latencies for \(o.matched) replies")
+            }
+            let mut lat = clone(e.latencies_ns)
+            list.sort(mut lat, runners.frames.by_order)
+            if lat[0] == 0u64 {
+                return Error(string.from("a zero latency"))
+            }
+            runners.frames.rank(lat, 99u64)
+        },
+        Summary(q) => {
+            if q.p99_ns == 0u64 {
+                return Error(string.from("a zero p99"))
+            }
+            q.p99_ns
+        },
+    }
+    let t = clone(run.traced)
+    if t.mode != l.mode || t.offered_rps != l.rps {
+        return Error(
+            "\(row)'s counting run drove \(t.mode) at \(t.offered_rps) rps, not \(l.mode) at \(l.rps)",
+        )
+    }
+    if t.mismatched > 0u64 {
+        return Error("\(t.mismatched) replies in the counting run differ from the sent payload")
+    }
+    if t.total_replied == 0u64 || t.server_calls == 0u64 || t.client_calls == 0u64 {
+        return Error(string.from("the counting run moved no replies or made no data syscalls"))
+    }
+    Ok([
+        runners.decl.dec(
+            "delivered_bytes_per_s",
+            runners.decl.fraction(o.delivered_bytes * 1000u64, window_ms, 3u64),
+        ),
+        runners.decl.dec(
+            "achieved_rps",
+            runners.decl.fraction(o.matched * 1000u64, window_ms, 3u64),
+        ),
+        runners.decl.whole("p99_ns", p99),
+        runners.decl.dec("drop_rate", runners.decl.fraction(o.dropped, o.sent, 6u64)),
+        runners.decl.dec(
+            "server_cpu_ns_per_request",
+            runners.decl.fraction(cpu_ns(run.server), o.total_replied, 3u64),
+        ),
+        runners.decl.dec(
+            "client_cpu_ns_per_request",
+            runners.decl.fraction(cpu_ns(run.client), o.total_replied, 3u64),
+        ),
+        runners.decl.dec(
+            "server_data_syscalls_per_request",
+            runners.decl.fraction(t.server_calls, t.total_replied, 3u64),
+        ),
+        runners.decl.dec(
+            "client_data_syscalls_per_request",
+            runners.decl.fraction(t.client_calls, t.total_replied, 3u64),
+        ),
+    ])
+}
+
+/// The method a load row's samples share: its workload, fixed load and oracle.
+pub fn load_method(row: String) -> Result[model.identity.Method, String] {
+    let Some(l) = load_row(row) else {
+        return Error("\(row) is not a load row")
+    }
+    Ok(model.identity.Method(
+        workload: clone(row),
+        corpus: "loopback",
+        metrics: load_decls(),
+        oracle: "every reply's status, length and bytes equal the sent payload",
+        timing: "open loop at \(l.rps) rps for \(DURATION_S) s after \(WARMUP_S) s warmup; GNU time per side; data syscalls from \(TRACE_SOURCE)",
+        build: client_build(l),
+        pins: list.new(),
+    ))
 }

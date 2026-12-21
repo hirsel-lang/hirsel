@@ -1,0 +1,864 @@
+// Loopback request/reply load: an open-loop client and the servers it drives.
+//
+//   netload/serve MODE            udp | tcp | h1; prints `listening PORT`. h1 is std.http
+//                                 serving GET /plaintext as the 12-byte `Hello, world`.
+//   netload/load MODE PORT RATE_RPS DURATION_S WARMUP_S REPLY_BYTES [PIN] [--expect-wrong]
+//                                 udp | h3. The TCP control's client is the HTTP scheduled
+//                                 generator (hirsel-benchmarks bench/http/go/load -route raw/N),
+//                                 which drives the HTTP/1 rows too.
+//
+// The H3 server is the Runner edge path itself, `qns_h3/serve server-local 1`, serving a
+// `www` file named `r<N>` that holds body(N). Request i is due at t0 + i s / RATE and is
+// sent whether or not earlier replies arrived. Its latency runs from that intended time, so
+// a stalled sender cannot hide queueing (coordinated omission). A request unanswered one
+// second after its intended time is dropped. Every scheduled request ends exactly once as
+// matched, mismatched or dropped, so `sent == matched + mismatched + dropped`.
+//
+// UDP request: [seq u64 LE][reply_len u32 LE]. Each reply datagram is
+// [seq u64 LE][offset u32 LE] followed by at most 1200 bytes of body(reply_len) from offset.
+// TCP request: the same 12 bytes; reply: [seq u64 LE] then body(reply_len).
+// body(n): byte j is (j * 7 + 3) % 251.
+const CHUNK: u64 = 1200
+
+const HEAD: u64 = 12
+
+const UDP_BODY_MAX: u64 = 16777216
+
+const TCP_BODY_MAX: u64 = 4194304
+
+const TX_BATCH: u64 = 64
+
+const RX_BATCH: u64 = 256
+
+const WORKER_BYTES: u64 = 4194304
+
+fn body_into(mut out: Bytes, n: u64) {
+    list.reserve(mut out, n)
+    for j in 0u64 .. n {
+        list.push(mut out, int.truncate((j * 7u64 + 3u64) % 251u64))
+    }
+}
+
+fn body(n: u64) -> Bytes {
+    let mut b: Bytes = list.with_capacity(n)
+    body_into(mut b, n)
+    take b
+}
+
+fn put_le(mut out: Bytes, v: u64, width: u64) {
+    for k in 0u64 .. width {
+        list.push(mut out, int.truncate(v >> (8u64 * k)))
+    }
+}
+
+fn get_le(b: Bytes, at: u64, width: u64) -> u64 {
+    let mut v = 0u64
+    for k in 0u64 .. width {
+        let x: u64 = int.widen(b[at + k])
+        v = v | (x << (8u64 * k))
+    }
+    v
+}
+
+fn argument(a: Args, i: u64) -> Option[String] {
+    match args.get(a, i) {
+        Some(v) => Some(string.from(v)),
+        None => None,
+    }
+}
+
+fn number(text: String) -> Option[u64] {
+    let parsed: Result[u64, ParseError] = int.parse(text)
+    match parsed {
+        Ok(v) => Some(v),
+        Error(_) => None,
+    }
+}
+
+fn number_at(a: Args, i: u64) -> Option[u64] {
+    let Some(text) = argument(a, i) else {
+        return None
+    }
+    number(text)
+}
+
+fn complain(err: Stderr, text: String) waits {
+    let mut l = string.from("netload: ")
+    string.push(mut l, text)
+    string.push(mut l, "\n")
+    let _ = stderr.write(err, l)
+}
+
+fn listening(out: Stdout, port: u16) -> Result[(), ()] waits {
+    let mut line = string.from("listening ")
+    string.push(mut line, "\((int.widen(port): u64))")
+    load_stats.say(out, take line)
+}
+
+// ---------------------------------------------------------------------------------------
+// Servers
+
+pub fn serve(
+    a: Args,
+    n: Net,
+    clock: Clock,
+    tasks: Tasks,
+    out: Stdout,
+    err: Stderr,
+) -> Result[(), ()] waits {
+    let Some(mode) = argument(a, 0u64) else {
+        complain(err, "usage: serve udp|tcp|h1")
+        return Error(())
+    }
+    if mode == "udp" {
+        return serve_udp(n, out)
+    }
+    if mode == "tcp" {
+        return serve_tcp(n, tasks, out)
+    }
+    if mode == "h1" {
+        return serve_h1(n, clock, tasks, out, err)
+    }
+    complain(err, "serve: the h3 server is qns_h3/serve server-local 1")
+    Error(())
+}
+
+fn plaintext(
+    _req: std.http.Request,
+    _scratch: Region,
+    mut _out: std.http.Responder,
+    _state: (),
+) -> Result[std.http.Outcome, std.http.HandlerError] {
+    let mut reply = std.http.response(200, b"Hello, world", false)?
+    std.http.header(mut reply, b"content-type", b"text/plain")?
+    Ok(Reply(take reply))
+}
+
+fn serve_h1(n: Net, clock: Clock, tasks: Tasks, out: Stdout, err: Stderr) -> Result[(), ()] waits {
+    let Ok((take bound, local)) = host.listen(n, std.net.localhost(0u16), 1024u16) else {
+        return Error(())
+    }
+    let mut routes: std.router.Builder[()] = std.router.builder()
+    if let Error(_) = std.router.add(mut routes, "GET", "/plaintext", std.router.raw(plaintext)) {
+        return Error(())
+    }
+    let Ok(take routing) = std.router.build(take routes) else {
+        return Error(())
+    }
+    let mut cfg = std.http.defaults()
+    cfg.sockets_max = 256u64
+    cfg.conns_max = 256u64
+    cfg.ip_sockets_max = 256u64
+    cfg.http_max = 256u64
+    listening(out, local.port)?
+    let served = std.http.serve(
+        Listeners([take bound], None),
+        clock,
+        tasks,
+        err,
+        take cfg,
+        take routing,
+        (),
+    )
+    match served {
+        Ok(()) => Ok(()),
+        Error(_) => Error(()),
+    }
+}
+
+fn udp_options(slots: u32) -> UdpOptions {
+    UdpOptions(
+        slots,
+        slot_bytes: 2048u32,
+        recv_bytes: 0u32,
+        send_bytes: 0u32,
+        busy_poll_us: 0u32,
+        stamps: None,
+    )
+}
+
+/// Sends every row, resuming after a partial commit; a refused rest is lost as on a wire.
+fn send_rows(mut sock: UdpSocket, mut data: Bytes, mut tx: List[UdpTx]) waits {
+    while list.len(tx) > 0u64 {
+        match host.udp_send(mut sock, data, tx, Never) {
+            Ok(k) => {
+                if k >= list.len(tx) {
+                    break
+                }
+                let mut rest: List[UdpTx] = list.with_capacity(list.len(tx) - k)
+                for i in k .. list.len(tx) {
+                    list.push(mut rest, tx[i])
+                }
+                tx = take rest
+            },
+            Error(_) => break,
+        }
+    }
+    list.clear(mut data)
+    list.clear(mut tx)
+}
+
+fn serve_udp(n: Net, out: Stdout) -> Result[(), ()] waits {
+    let Ok(
+        (take bound, local),
+    ) = host.udp_bind(n, std.net.localhost(0u16), udp_options(1024u32)) else {
+        return Error(())
+    }
+    let mut sock = take bound
+    listening(out, local.port)?
+    let mut cache = body(65536u64)
+    let mut buf: Bytes = list.with_capacity(RX_BATCH * 64u64)
+    let mut pkts: List[UdpPacket] = list.with_capacity(RX_BATCH)
+    let mut data: Bytes = list.with_capacity(TX_BATCH * (HEAD + CHUNK))
+    let mut tx: List[UdpTx] = list.with_capacity(TX_BATCH)
+    loop {
+        list.clear(mut buf)
+        list.clear(mut pkts)
+        if let Error(_) = host.udp_recv(mut sock, mut buf, mut pkts, Never) {
+            continue
+        }
+        for p in pkts {
+            let UdpPacket(peer, at, len, truncated, ..) = p
+            if truncated || len < HEAD {
+                continue
+            }
+            let seq = get_le(buf, at, 8u64)
+            let want = get_le(buf, at + 8u64, 4u64)
+            if want > UDP_BODY_MAX {
+                continue
+            }
+            if want > list.len(cache) {
+                cache = body(want)
+            }
+            let mut offset = 0u64
+            loop {
+                let size = order.min(CHUNK, want - offset)
+                let start = list.len(data)
+                put_le(mut data, seq, 8u64)
+                put_le(mut data, offset, 4u64)
+                list.append(mut data, list.slice(cache, offset, offset + size))
+                list.push(mut tx, UdpTx(to: peer, at: start, len: HEAD + size, ecn: 0u8, dscp: 0u8))
+                if list.len(tx) >= TX_BATCH {
+                    send_rows(mut sock, mut data, mut tx)
+                }
+                offset += size
+                if offset >= want {
+                    break
+                }
+            }
+        }
+        send_rows(mut sock, mut data, mut tx)
+    }
+    Ok(())
+}
+
+fn tcp_connection(take s: Socket) waits {
+    let (take input, take output) = net.split(take s)
+    let mut r = take input
+    let mut w = take output
+    let mut cache: Bytes = list.new()
+    let mut req: Bytes = list.with_capacity(HEAD)
+    let mut head: Bytes = list.with_capacity(8u64)
+    loop {
+        list.clear(mut req)
+        match std.net.read_exact(mut r, mut req, HEAD, Never) {
+            Ok(true) => (),
+            _ => return,
+        }
+        let seq = get_le(req, 0u64, 8u64)
+        let want = get_le(req, 8u64, 4u64)
+        if want > TCP_BODY_MAX {
+            return
+        }
+        if list.len(cache) != want {
+            cache = body(want)
+        }
+        list.clear(mut head)
+        put_le(mut head, seq, 8u64)
+        if let Error(_) = std.net.send_all(mut w, head, cache, Never) {
+            return
+        }
+    }
+}
+
+fn serve_tcp(n: Net, tasks: Tasks, out: Stdout) -> Result[(), ()] waits {
+    let Ok((take bound, local)) = host.listen(n, std.net.localhost(0u16), 1024u16) else {
+        return Error(())
+    }
+    let mut l = take bound
+    listening(out, local.port)?
+    let mut live: List[Task[()]] = list.new()
+    loop {
+        let Ok((take s, _)) = host.accept(mut l, Never) else {
+            continue
+        }
+        let mut kept: List[Task[()]] = list.with_capacity(list.len(live) + 1u64)
+        for take h in live {
+            match task.try_join(take h) {
+                Ok(_) => (),
+                Error(take back) => list.push(mut kept, take back),
+            }
+        }
+        // Out of task budget: close this connection rather than abort the server. The
+        // client counts its outstanding request as a drop and reconnects.
+        if let Ok(
+            take h,
+        ) = task.try_spawn(tasks, bytes WORKER_BYTES + TCP_BODY_MAX, take s, tcp_connection) {
+            list.push(mut kept, take h)
+        }
+        live = take kept
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------------------
+// Load client
+
+pub fn load(
+    a: Args,
+    n: Net,
+    clock: Clock,
+    r: Random,
+    out: Stdout,
+    err: Stderr,
+) -> Result[(), ()] waits {
+    let usage =
+        "usage: load udp|h3 PORT RATE_RPS DURATION_S WARMUP_S REPLY_BYTES [PIN] [--expect-wrong]"
+    let Some(mode) = argument(a, 0u64) else {
+        complain(err, usage)
+        return Error(())
+    }
+    let (
+        Some(port),
+        Some(rate),
+        Some(duration_s),
+        Some(warmup_s),
+        Some(reply),
+    ) = (
+        number_at(a, 1u64),
+        number_at(a, 2u64),
+        number_at(a, 3u64),
+        number_at(a, 4u64),
+        number_at(a, 5u64),
+    ) else {
+        complain(err, usage)
+        return Error(())
+    }
+    if port == 0u64
+        || port > 65535u64
+        || rate == 0u64
+        || warmup_s >= duration_s
+        || reply > TCP_BODY_MAX {
+        complain(err, usage)
+        return Error(())
+    }
+    let mut pin = string.new()
+    let mut wrong = false
+    let mut i = 6u64
+    while let Some(extra) = argument(a, i) {
+        i += 1u64
+        if extra == "--expect-wrong" {
+            wrong = true
+        } else if mode == "h3" && string.byte_len(pin) == 0u64 {
+            pin = take extra
+        } else {
+            complain(err, usage)
+            return Error(())
+        }
+    }
+    if mode == "h3" && string.byte_len(pin) != 64u64 {
+        complain(err, usage)
+        return Error(())
+    }
+    let to: u16 = int.truncate(port)
+    let spec = load_stats.Spec(mode: clone(mode), rate, duration_s, warmup_s, reply, wrong)
+    let mut expect = body(reply)
+    if wrong && reply > 0u64 {
+        expect[0u64] = expect[0u64] ^ 255u8
+    }
+    let mut st = load_stats.Stats(
+        sent: 0u64,
+        replied: 0u64,
+        matched: 0u64,
+        mismatched: 0u64,
+        dropped: 0u64,
+        delivered: 0u64,
+        late: 0u64,
+        max_lag: 0u64,
+        total_sent: 0u64,
+        total_replied: 0u64,
+        latencies: list.with_capacity(load_stats.total(spec)),
+    )
+    let ran = if mode == "udp" {
+        load_udp(spec, to, n, clock, expect, mut st)
+    } else if mode == "h3" {
+        load_h3(spec, to, pin, n, clock, r, expect, mut st)
+    } else {
+        Error(string.from(usage))
+    }
+    if let Error(m) = ran {
+        complain(err, m)
+        return Error(())
+    }
+    load_stats.report(out, spec, st)
+}
+
+// UDP: one socket and one loop. Sends fall due on the schedule; the receive waits at most
+// until the next send or the oldest outstanding request's drop deadline.
+fn load_udp(
+    s: load_stats.Spec,
+    port: u16,
+    n: Net,
+    clock: Clock,
+    expect: Bytes,
+    mut st: load_stats.Stats,
+) -> Result[(), String] waits {
+    let Ok((take bound, _)) = host.udp_bind(n, std.net.localhost(0u16), udp_options(4096u32)) else {
+        return Error("udp bind failed")
+    }
+    let mut sock = take bound
+    let server = std.net.localhost(port)
+    let count = load_stats.total(s)
+    // 0 pending, 1 answered, 2 dropped.
+    let mut state: List[u8] = list.with_capacity(count)
+    let mut got: List[u64] = list.with_capacity(count)
+    let mut bad: List[bool] = list.with_capacity(count)
+    for _ in 0u64 .. count {
+        list.push(mut state, 0u8)
+        list.push(mut got, 0u64)
+        list.push(mut bad, false)
+    }
+    let mut data: Bytes = list.with_capacity(TX_BATCH * HEAD)
+    let mut tx: List[UdpTx] = list.with_capacity(TX_BATCH)
+    let mut buf: Bytes = list.with_capacity(RX_BATCH * (HEAD + CHUNK + 64u64))
+    let mut pkts: List[UdpPacket] = list.with_capacity(RX_BATCH)
+    let t0 = host.mono_ns(clock) + 10000000u64
+    let mut next = 0u64
+    let mut oldest = 0u64
+    loop {
+        let now = host.mono_ns(clock)
+        while next < count && t0 + load_stats.offset_ns(s, next) <= now {
+            let at = list.len(data)
+            put_le(mut data, next, 8u64)
+            put_le(mut data, s.reply, 4u64)
+            list.push(mut tx, UdpTx(to: server, at, len: HEAD, ecn: 0u8, dscp: 0u8))
+            load_stats.note_send(
+                mut st,
+                s,
+                next,
+                load_stats.since(now, t0 + load_stats.offset_ns(s, next)),
+            )
+            next += 1u64
+            if list.len(tx) >= TX_BATCH {
+                send_rows(mut sock, mut data, mut tx)
+            }
+        }
+        send_rows(mut sock, mut data, mut tx)
+        let now = host.mono_ns(clock)
+        while oldest < next
+            && (
+                state[oldest] != 0u8
+                    || now >= t0 + load_stats.offset_ns(s, oldest) + load_stats.DROP_NS
+            ) {
+            if state[oldest] == 0u8 {
+                state[oldest] = 2u8
+                load_stats.note_drop(mut st, s, oldest)
+            }
+            oldest += 1u64
+        }
+        if oldest >= count {
+            break
+        }
+        let mut wake = if oldest < next {
+            t0 + load_stats.offset_ns(s, oldest) + load_stats.DROP_NS
+        } else {
+            t0 + load_stats.offset_ns(s, next)
+        }
+        if next < count {
+            wake = order.min(wake, t0 + load_stats.offset_ns(s, next))
+        }
+        list.clear(mut buf)
+        list.clear(mut pkts)
+        match host.udp_recv(mut sock, mut buf, mut pkts, At(clock, wake)) {
+            Ok(_) => (),
+            Error(TimedOut) => (),
+            Error(_) => return Error("udp receive failed"),
+        }
+        let arrived = host.mono_ns(clock)
+        for p in pkts {
+            let UdpPacket(at, len, truncated, ..) = p
+            if truncated || len < HEAD {
+                continue
+            }
+            let seq = get_le(buf, at, 8u64)
+            if seq >= next || state[seq] != 0u8 {
+                continue
+            }
+            let offset = get_le(buf, at + 8u64, 4u64)
+            let size = len - HEAD
+            if offset + size > s.reply
+                || list.slice(buf, at + HEAD, at + len)
+                    != list.slice(expect, offset, offset + size) {
+                bad[seq] = true
+            }
+            got[seq] += size
+            if got[seq] >= s.reply {
+                state[seq] = 1u8
+                let ok = !bad[seq] && got[seq] == s.reply
+                load_stats.note_reply(
+                    mut st,
+                    s,
+                    seq,
+                    ok,
+                    load_stats.since(arrived, t0 + load_stats.offset_ns(s, seq)),
+                )
+            }
+        }
+    }
+    Ok(())
+}
+
+// HTTP/3: one QUIC connection to the Runner edge, one request stream per scheduled request.
+fn h3_endpoint_config(r: Random) -> Option[quic.EndpointConfig] {
+    let mut reset: Bytes = list.with_capacity(32u64)
+    host.random(r, mut reset)
+    let mut token: Bytes = list.with_capacity(32u64)
+    host.random(r, mut token)
+    let Ok(take reset_key) = secret.seal(take reset, "mac") else {
+        return None
+    }
+    let Ok(take token_key) = secret.seal(take token, "kdf") else {
+        return None
+    }
+    Some(quic.EndpointConfig(
+        member: 0u16,
+        members: 1u16,
+        cid: quic.cid_defaults(),
+        max_mtu: 1200u16,
+        retry: quic.retry_defaults(Never),
+        ack: quic.ack_defaults(),
+        path: quic.path_defaults(),
+        reset_key: take reset_key,
+        token_key: take token_key,
+        limits: quic.EndpointLimits(connections: 4u32, unvalidated: 4u32, datagram_bytes: 0u32),
+    ))
+}
+
+fn h3_transport() -> quic.TransportConfig {
+    let mut alpn: List[String] = list.with_capacity(1u64)
+    list.push(mut alpn, string.from("h3"))
+    quic.TransportConfig(
+        max_idle_ms: 30000u32,
+        initial_max_data: 16777216u64,
+        initial_max_stream_data: 1048576u64,
+        max_streams_bidi: 0u64,
+        max_streams_uni: 4u64,
+        max_datagram_frame: 0u16,
+        send_bytes: 4194304u64,
+        flow: quic.flow_defaults(),
+        alpn: take alpn,
+        client_pins: None,
+    )
+}
+
+fn pins(text: String) -> Option[List[quic.handshake.Pin]] {
+    let mut digest: Bytes = list.new()
+    if !std.hex.decode(mut digest, string.as_bytes(text)) || list.len(digest) != 32u64 {
+        return None
+    }
+    let mut d: Inline[u8, 32] = [0; 32]
+    for i in 0u64 .. 32u64 {
+        d[i] = digest[i]
+    }
+    let mut out: List[quic.handshake.Pin] = list.with_capacity(1u64)
+    list.push(mut out, Cert(d))
+    Some(take out)
+}
+
+fn h3_field(name: String, value: String) -> h3.qpack.Field {
+    h3.qpack.Field(
+        name: string.into_bytes(string.from(name)),
+        value: string.into_bytes(string.from(value)),
+    )
+}
+
+/// Per-request HTTP/3 progress, indexed by sequence number.
+type Track {
+    state: List[u8],
+    status: List[u16],
+    left: List[u64],
+    got: List[u64],
+    bad: List[bool],
+    fin: List[bool],
+    stream: List[u64],
+    // Client bidirectional streams open in order: stream id 4k carries by_stream[k].
+    by_stream: List[u64],
+    readable: List[u64],
+}
+
+fn stream_seq(t: Track, id: quic.StreamId) -> Option[u64] {
+    let quic.StreamId(raw) = id
+    let k = raw >> 2u64
+    if raw % 4u64 != 0u64 || k >= list.len(t.by_stream) {
+        return None
+    }
+    Some(t.by_stream[k])
+}
+
+fn absorb(mut t: Track, events: List[h3.Event]) {
+    for ev in events {
+        match ev {
+            Responded(sid, resp) => {
+                if let Some(seq) = stream_seq(t, sid) {
+                    t.status[seq] = resp.status
+                }
+            },
+            Body(sid, k) => {
+                if let Some(seq) = stream_seq(t, sid) {
+                    t.left[seq] += k
+                    list.push(mut t.readable, seq)
+                }
+            },
+            Finished(sid) => {
+                if let Some(seq) = stream_seq(t, sid) {
+                    t.fin[seq] = true
+                    list.push(mut t.readable, seq)
+                }
+            },
+            Cancelled(sid, _) => {
+                if let Some(seq) = stream_seq(t, sid) {
+                    t.bad[seq] = true
+                    t.fin[seq] = true
+                    list.push(mut t.readable, seq)
+                }
+            },
+            _ => (),
+        }
+    }
+}
+
+fn load_h3(
+    s: load_stats.Spec,
+    port: u16,
+    pin: String,
+    n: Net,
+    clock: Clock,
+    r: Random,
+    expect: Bytes,
+    mut st: load_stats.Stats,
+) -> Result[(), String] waits {
+    let Some(take config) = h3_endpoint_config(r) else {
+        return Error("endpoint keys")
+    }
+    let Ok(take e0) = quic.endpoint(r, take config, list.new()) else {
+        return Error("quic endpoint")
+    }
+    let mut e = take e0
+    let Ok((take bound, _)) = host.udp_bind(n, std.net.localhost(0u16), udp_options(1024u32)) else {
+        return Error("udp bind failed")
+    }
+    let mut sock = take bound
+    let Some(take pinned) = pins(pin) else {
+        return Error("PIN must be 64 hex digits")
+    }
+    let Ok(
+        handle,
+    ) = quic.connect(
+        mut e,
+        host.mono_ns(clock),
+        std.net.localhost(port),
+        string.from("localhost"),
+        take pinned,
+        None,
+        h3_transport(),
+    ) else {
+        return Error("quic connect")
+    }
+    let count = load_stats.total(s)
+    let mut t = Track(
+        state: list.with_capacity(count),
+        status: list.with_capacity(count),
+        left: list.with_capacity(count),
+        got: list.with_capacity(count),
+        bad: list.with_capacity(count),
+        fin: list.with_capacity(count),
+        stream: list.with_capacity(count),
+        by_stream: list.with_capacity(count),
+        readable: list.new(),
+    )
+    for _ in 0u64 .. count {
+        list.push(mut t.state, 0u8)
+        list.push(mut t.status, 0u16)
+        list.push(mut t.left, 0u64)
+        list.push(mut t.got, 0u64)
+        list.push(mut t.bad, false)
+        list.push(mut t.fin, false)
+        list.push(mut t.stream, 0u64)
+    }
+    let mut path = string.from("/r")
+    string.push(mut path, "\(s.reply)")
+    let mut conn: Option[h3.Connection] = None
+    let mut events: List[quic.Event] = list.new()
+    let mut hev: List[h3.Event] = list.new()
+    let mut buf: Bytes = list.with_capacity(65536u64)
+    let started_at = host.mono_ns(clock)
+    let mut t0 = 0u64
+    let mut due = 0u64
+    let mut opened = 0u64
+    let mut oldest = 0u64
+    loop {
+        let now = host.mono_ns(clock)
+        let wake = if let Some(mut h) = conn {
+            while due < count && t0 + load_stats.offset_ns(s, due) <= now {
+                due += 1u64
+            }
+            while opened < due {
+                if t.state[opened] != 0u8 {
+                    opened += 1u64
+                    continue
+                }
+                let mut fields: List[h3.qpack.Field] = list.with_capacity(4u64)
+                list.push(mut fields, h3_field(":method", "GET"))
+                list.push(mut fields, h3_field(":scheme", "https"))
+                list.push(mut fields, h3_field(":authority", "localhost"))
+                list.push(mut fields, h3_field(":path", path))
+                match h3.request(mut h, mut e, fields, true) {
+                    Ok(sid) => {
+                        let quic.StreamId(raw) = sid
+                        if raw >> 2u64 != list.len(t.by_stream) {
+                            return Error("unexpected request stream id")
+                        }
+                        list.push(mut t.by_stream, opened)
+                        t.stream[opened] = raw
+                        load_stats.note_send(
+                            mut st,
+                            s,
+                            opened,
+                            load_stats.since(now, t0 + load_stats.offset_ns(s, opened)),
+                        )
+                        opened += 1u64
+                    },
+                    Error(_) => break,
+                }
+            }
+            while oldest < due
+                && (
+                    t.state[oldest] != 0u8
+                        || now >= t0 + load_stats.offset_ns(s, oldest) + load_stats.DROP_NS
+                ) {
+                if t.state[oldest] == 0u8 {
+                    t.state[oldest] = 2u8
+                    // A request never opened was never sent either.
+                    if oldest >= opened {
+                        load_stats.note_send(
+                            mut st,
+                            s,
+                            oldest,
+                            load_stats.since(now, t0 + load_stats.offset_ns(s, oldest)),
+                        )
+                    }
+                    load_stats.note_drop(mut st, s, oldest)
+                }
+                oldest += 1u64
+            }
+            if oldest >= count {
+                break
+            }
+            let mut w = if oldest < due {
+                t0 + load_stats.offset_ns(s, oldest) + load_stats.DROP_NS
+            } else {
+                t0 + load_stats.offset_ns(s, due)
+            }
+            if due < count {
+                w = order.min(w, t0 + load_stats.offset_ns(s, due))
+            }
+            // Requests that wait for stream credit retry once the peer grants more.
+            if opened < due {
+                w = order.min(w, now + 1000000u64)
+            }
+            w
+        } else {
+            if now > started_at + 5u64 * load_stats.SECOND {
+                return Error("handshake timed out")
+            }
+            now + 100000000u64
+        }
+        list.clear(mut events)
+        if let Error(_) = quic.drive(mut e, clock, mut sock, mut events, wake) {
+            return Error("udp error")
+        }
+        for ev in events {
+            match ev {
+                Connected(..) => {
+                    if let None = conn {
+                        let Ok(take started) = h3.start(mut e, handle, true, h3.defaults()) else {
+                            return Error("h3 start")
+                        }
+                        conn = Some(take started)
+                        t0 = host.mono_ns(clock) + 10000000u64
+                    }
+                },
+                Closed(_, _) => return Error("connection closed"),
+                _ => (),
+            }
+        }
+        if let Some(mut h) = conn {
+            list.clear(mut hev)
+            if let Error(_) = h3.receive(mut h, mut e, events, mut hev) {
+                return Error("h3 receive")
+            }
+            absorb(mut t, hev)
+            let arrived = host.mono_ns(clock)
+            let mut i = 0u64
+            while i < list.len(t.readable) {
+                let seq = t.readable[i]
+                i += 1u64
+                while t.left[seq] > 0u64 {
+                    list.clear(mut buf)
+                    let mut more: List[h3.Event] = list.new()
+                    match h3.read_data(
+                        mut h,
+                        mut e,
+                        quic.StreamId(t.stream[seq]),
+                        mut buf,
+                        mut more,
+                    ) {
+                        Ok(0) => {
+                            absorb(mut t, more)
+                            break
+                        },
+                        Ok(k) => {
+                            let at = t.got[seq]
+                            if at + k > s.reply
+                                || list.slice(buf, 0u64, k) != list.slice(expect, at, at + k) {
+                                t.bad[seq] = true
+                            }
+                            t.got[seq] = at + k
+                            t.left[seq] -= order.min(k, t.left[seq])
+                            absorb(mut t, more)
+                        },
+                        Error(_) => {
+                            t.bad[seq] = true
+                            t.left[seq] = 0u64
+                            t.fin[seq] = true
+                            break
+                        },
+                    }
+                }
+                if t.fin[seq] && t.left[seq] == 0u64 && t.state[seq] == 0u8 {
+                    t.state[seq] = 1u8
+                    let ok = !t.bad[seq] && t.status[seq] == 200u16 && t.got[seq] == s.reply
+                    load_stats.note_reply(
+                        mut st,
+                        s,
+                        seq,
+                        ok,
+                        load_stats.since(arrived, t0 + load_stats.offset_ns(s, seq)),
+                    )
+                }
+            }
+            list.clear(mut t.readable)
+        }
+    }
+    Ok(())
+}

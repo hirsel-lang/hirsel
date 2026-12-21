@@ -662,3 +662,221 @@ fn every_declared_read_cell_parses_and_enforces_tier_and_loaded_controls() -> Re
     }
     Ok(())
 }
+
+// ---- Load rows: workloads beside their transport controls ---------------------------------
+
+fn time_of(kib: u64, user: String, sys: String, wall: String) -> host.resources.TimeUsage {
+    result.unwrap(host.resources.parse_time("\(kib) \(user) \(sys) \(wall)\n"))
+}
+
+/// A server the harness stopped with SIGTERM after the client exited.
+fn stopped(t: host.resources.TimeUsage) -> host.resources.TimeUsage {
+    ended(t, 15u64)
+}
+
+fn ended(t: host.resources.TimeUsage, signal: u64) -> host.resources.TimeUsage {
+    host.resources.TimeUsage(
+        rss_bytes: t.rss_bytes,
+        user_ns: t.user_ns,
+        sys_ns: t.sys_ns,
+        wall_ns: t.wall_ns,
+        note: host.resources.KilledBy(signal),
+    )
+}
+
+/// `n` post-warmup latencies of 1..n µs, listed slowest first.
+fn latencies(n: u64) -> List[u64] {
+    let mut lat: List[u64] = list.new()
+    for i in 0u64 .. n {
+        list.push(mut lat, (n - i) * 1000u64)
+    }
+    lat
+}
+
+fn exact(late_sends: u64, n: u64) -> network.Tail {
+    network.Exact(network.ExactTail(late_sends: late_sends, latencies_ns: latencies(n)))
+}
+
+fn counting(mode: String) -> network.Traced {
+    network.Traced(
+        mode: clone(mode),
+        offered_rps: 200u64,
+        mismatched: 0u64,
+        total_replied: 6000u64,
+        server_calls: 7200u64,
+        client_calls: 6600u64,
+    )
+}
+
+/// A clean 200 rps UDP-control run: 5,010 sent after warmup, 10 dropped, and 5,000 matched
+/// 1 KiB replies whose latencies are 1..5000 µs. Its separate counting run made 7,200 server
+/// and 6,600 client data syscalls over 6,000 replies.
+fn load_run() -> network.LoadRun {
+    network.LoadRun(
+        outcome: network.Outcome(
+            mode: "udp",
+            offered_rps: 200u64,
+            duration_ms: 30000u64,
+            warmup_ms: 5000u64,
+            reply_bytes: 1024u64,
+            total_replied: 6000u64,
+            sent: 5010u64,
+            replied: 5000u64,
+            matched: 5000u64,
+            mismatched: 0u64,
+            dropped: 10u64,
+            delivered_bytes: 5120000u64,
+            tail: exact(0u64, 5000u64),
+        ),
+        server: stopped(time_of(9000u64, "0.90", "0.30", "30.50")),
+        client: time_of(7000u64, "0.60", "0.00", "30.00"),
+        traced: counting("udp"),
+    )
+}
+
+/// The scheduled generator's JSON for a 200 rps, 25 s run after 5 s warmup with 6,000
+/// responses in all: 5,000 offered, 4,990 completed, 4 queue drops and 6 failures.
+fn scheduled(route: String, invalid: u64) -> String {
+    let failed = 6u64 + invalid
+    "{\"Route\":\"\(route)\",\"Rate\":200,\"Seconds\":25,\"Warmup\":5,\"Connections\":64,\"Offered\":5000,\"Completed\":\(4990u64 - invalid),\"OnTime\":4990,\"Dropped\":4,\"Failed\":\(failed),\"Invalid\":\(invalid),\"Total\":6000,\"FirstFailure\":\"\",\"P50NS\":90000,\"P99NS\":812000,\"P999NS\":2000000,\"MaxNS\":3000000,\"SendP99NS\":41000,\"ClientCPU\":0.02}\n"
+}
+
+fn scheduled_run(row: String, json: String, mode: String) -> Result[network.LoadRun, String] {
+    Ok(network.LoadRun(
+        outcome: network.outcome(row, json)?,
+        server: time_of(9000u64, "0.90", "0.30", "30.50"),
+        client: time_of(7000u64, "0.60", "0.00", "30.00"),
+        traced: counting(mode),
+    ))
+}
+
+fn refused(row: String, run: network.LoadRun, why: String) -> Result[(), String] {
+    match network.verify_load(row, run) {
+        Ok(_) => Error("\(row) accepted a run that should fail with \(why)"),
+        Error(e) => if string.contains(e, why) {
+            Ok(())
+        } else {
+            Error("\(row) refused for \(e), not \(why)")
+        },
+    }
+}
+
+@test
+fn a_load_row_reports_delivered_payload_tail_drops_and_cpu_per_request() -> Result[(), String] {
+    // 25 s window: 5,120,000 B → 204,800 B/s and 200 rps; p99 of 1..5000 µs is the 4,950th;
+    // 10 of 5,010 dropped; 1.2 s server and 0.6 s client CPU over 6,000 whole-run replies;
+    // 7,200 and 6,600 traced data syscalls over the counting run's 6,000 replies.
+    let got = network.verify_load("network/udp/control/low", load_run())?
+    let want: List[
+        model.wire.Metric,
+    ] = [
+        runners.decl.dec("delivered_bytes_per_s", "204800.000"),
+        runners.decl.dec("achieved_rps", "200.000"),
+        runners.decl.whole("p99_ns", 4950000u64),
+        runners.decl.dec("drop_rate", "0.001996"),
+        runners.decl.dec("server_cpu_ns_per_request", "200000.000"),
+        runners.decl.dec("client_cpu_ns_per_request", "100000.000"),
+        runners.decl.dec("server_data_syscalls_per_request", "1.200"),
+        runners.decl.dec("client_data_syscalls_per_request", "1.100"),
+    ]
+    if got != want {
+        return Error(string.from("the load metrics are not the hand-derived values"))
+    }
+    match model.wire.check_metrics(network.load_decls(), got) {
+        Ok(()) => Ok(()),
+        Error(_) => Error(string.from("the load metrics do not satisfy the row's declarations")),
+    }
+}
+
+@test
+fn a_reply_that_differs_from_the_sent_payload_refutes_the_row() -> Result[(), String] {
+    let mut bad = load_run()
+    bad.outcome.matched = 4997u64
+    bad.outcome.mismatched = 3u64
+    bad.outcome.delivered_bytes = 4997u64 * 1024u64
+    bad.outcome.tail = exact(0u64, 4997u64)
+    refused("network/udp/control/low", bad, "3 of 5000 replies differ from the sent payload")
+}
+
+@test
+fn a_run_that_did_not_offer_the_rows_load_is_refused() -> Result[(), String] {
+    let mut hot = load_run()
+    hot.client = time_of(7000u64, "20.00", "5.00", "30.00")
+    refused("network/udp/control/low", hot, "client saturated at 833 permille")?
+    let mut late = load_run()
+    late.outcome.tail = exact(51u64, 5000u64)
+    refused("network/udp/control/low", late, "issued 51 of 5010 requests late")?
+    let mut hidden = load_run()
+    hidden.outcome.dropped = 0u64
+    refused("network/udp/control/low", hidden, "5010 sent is not 5000 replied plus 0 dropped")?
+    let mut crashed = load_run()
+    crashed.server = ended(clone(crashed.server), 11u64)
+    refused("network/udp/control/low", crashed, "the server ended by signal 11")?
+    refused("network/udp/control/saturated", load_run(), "offers 20000 rps")?
+    refused("network/quic/h3/low", load_run(), "runs h3, not udp")?
+    refused("network/udp/control/nic/saturated", load_run(), "no host holds NIC authority")?
+    refused("systems/place/rpc/low", load_run(), "runs place, not udp")?
+    refused("systems/wire/query/nic/saturated", load_run(), "is not a load row")?
+    let mut slow = load_run()
+    slow.traced.offered_rps = 20000u64
+    refused("network/udp/control/low", slow, "counting run drove udp at 20000 rps")?
+    let mut other = load_run()
+    other.traced.mode = "tcp"
+    refused("network/udp/control/low", other, "counting run drove tcp at 200 rps")?
+    let mut wrong = load_run()
+    wrong.traced.mismatched = 2u64
+    refused("network/udp/control/low", wrong, "2 replies in the counting run differ")
+}
+
+@test
+fn http_rows_read_the_scheduled_generator_and_refuse_wrong_replies() -> Result[(), String] {
+    // 4,990 completed of 5,000 offered; 4 queue drops and 6 failures are 10 drops. 4,990 ×
+    // 12 B over 25 s is 2,395.2 B/s at 199.6 rps; CPU over the 6,000 responses in all.
+    let run = scheduled_run("http/h1/low", scheduled("/plaintext", 0u64), "h1")?
+    let got = network.verify_load("http/h1/low", run)?
+    let want: List[
+        model.wire.Metric,
+    ] = [
+        runners.decl.dec("delivered_bytes_per_s", "2395.200"),
+        runners.decl.dec("achieved_rps", "199.600"),
+        runners.decl.whole("p99_ns", 812000u64),
+        runners.decl.dec("drop_rate", "0.002000"),
+        runners.decl.dec("server_cpu_ns_per_request", "200000.000"),
+        runners.decl.dec("client_cpu_ns_per_request", "100000.000"),
+        runners.decl.dec("server_data_syscalls_per_request", "1.200"),
+        runners.decl.dec("client_data_syscalls_per_request", "1.100"),
+    ]
+    if got != want {
+        return Error(string.from("the HTTP load metrics are not the hand-derived values"))
+    }
+    let control = scheduled_run("http/tcp/control/low", scheduled("/raw/12", 0u64), "tcp")?
+    let _ = network.verify_load("http/tcp/control/low", control)?
+    let wrong = scheduled_run("http/h1/low", scheduled("/plaintext", 3u64), "h1")?
+    refused("http/h1/low", wrong, "3 of 4990 replies differ from the sent payload")?
+    let swapped = scheduled_run("http/h1/low", scheduled("/raw/12", 0u64), "h1")?
+    refused("http/h1/low", swapped, "runs h1, not tcp")?
+    let big = scheduled_run("http/tcp/control/low", scheduled("/raw/1024", 0u64), "tcp")?
+    refused("http/tcp/control/low", big, "offers 200 rps of 12-byte replies")
+}
+
+@test
+fn strace_counts_are_successful_data_calls_from_the_total_row() -> Result[(), String] {
+    // strace -c columns: % time, seconds, usecs/call, calls, errors (blank when none), syscall.
+    let rule = "------ ----------- ----------- --------- --------- ----------------\n"
+    let head = "% time     seconds  usecs/call     calls    errors syscall\n"
+    let recv = " 60.00    0.007407           2      3000       150 recvmsg\n"
+    let send = " 40.00    0.004938           2      2000           sendmsg\n"
+    let total = "100.00    0.012345           2      5000       150 total\n"
+    let summary = "\(head)\(rule)\(recv)\(send)\(rule)\(total)"
+    if network.traced_calls("server", summary) != Ok(4850u64) {
+        return Error(string.from("would-block errors were not subtracted from the total"))
+    }
+    let clean = "100.00    0.004938           2      2000           total\n"
+    if network.traced_calls("client", clean) != Ok(2000u64) {
+        return Error(string.from("a total without errors did not count every call"))
+    }
+    match network.traced_calls("client", "strace: attach failed\n") {
+        Ok(_) => Error(string.from("a summary without a total row was accepted")),
+        Error(_) => Ok(()),
+    }
+}
