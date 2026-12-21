@@ -1,5 +1,5 @@
-// Pure watch-mode validation, lexed-layout fingerprinting, snapshot hashing,
-// and capture-plan parsing shared by `hirsel check --watch` and `hirsel test --watch`.
+// Watch-mode validation, lexed-layout fingerprinting, input snapshots and
+// capture-plan parsing shared by `hirsel check --watch` and `hirsel test --watch`.
 
 pub fn hex_digest(d: Inline[u8, 32]) -> String {
     let digits = "0123456789abcdef"
@@ -297,4 +297,179 @@ pub fn clean_member_operand(given: String) -> String {
         return "."
     }
     take s
+}
+
+type Meta {
+    size: u64,
+    modified_ns: i64,
+    inode: u64,
+}
+
+type FileStamp {
+    path: String,
+    is_source: bool,
+    present: bool,
+    stamp: Stamp,
+    meta: Option[Meta],
+}
+
+// Metadata taken before a read, so a write racing the read moves it again.
+// A symbolic link reports its own metadata, never its target's.
+fn file_meta(d: Dir, path: String) -> Option[Meta] waits {
+    match std.dir.stat(d, clone(path)) {
+        Ok(st) => match st.kind {
+            File => Some(Meta(size: st.size, modified_ns: st.modified_ns, inode: st.inode)),
+            _ => None,
+        },
+        Error(_) => None,
+    }
+}
+
+fn meta_equal(a: Option[Meta], b: Option[Meta]) -> bool {
+    let Some(x) = a else {
+        return false
+    }
+    let Some(y) = b else {
+        return false
+    }
+    x.size == y.size && x.modified_ns == y.modified_ns && x.inode == y.inode
+}
+
+type DirStamp {
+    path: String,
+    digest: Inline[u8, 32],
+}
+
+pub type Snapshot {
+    files: List[FileStamp],
+    dirs: List[DirStamp],
+}
+
+fn stamp_file(d: Dir, path: String, is_source: bool) -> FileStamp waits {
+    let meta = file_meta(d, path)
+    let mut data: Bytes = list.new()
+    match std.file.read(d, mut data, clone(path)) {
+        Ok(
+            (),
+        ) => FileStamp(
+            path: clone(path),
+            is_source,
+            present: true,
+            stamp: stamp(take data, is_source),
+            meta,
+        ),
+        Error(
+            _,
+        ) => FileStamp(
+            path: clone(path),
+            is_source,
+            present: false,
+            stamp: stamp([], false),
+            meta: None,
+        ),
+    }
+}
+
+fn stamp_dir(d: Dir, path: String) -> DirStamp waits {
+    let mut entries: List[std.dir.Entry] = list.new()
+    let at: Option[String] = if string.is_empty(path) {
+        None
+    } else {
+        Some(clone(path))
+    }
+    if let Error(_) = std.dir.list(d, mut entries, take at) {
+        return DirStamp(path: clone(path), digest: zero_digest())
+    }
+    let mut pairs: List[(String, bool)] = list.new()
+    for e in entries {
+        let is_dir = match e.kind {
+            Directory => true,
+            _ => false,
+        }
+        list.push(mut pairs, (clone(e.name), is_dir))
+    }
+    DirStamp(path: clone(path), digest: dir_entries_digest(pairs))
+}
+
+// The bytes each workspace file had when the request captured it, keyed by the
+// watched path. A capture frame names a store entry by key, which no watched
+// path matches.
+pub fn captured_sources(mut seen: Map[String, Bytes], prefix: String, capture: Bytes) {
+    let mut at = 0u64
+    while let Some((name, data, next)) = driver.captured_file(capture, at) {
+        at = next
+        let path = if string.is_empty(prefix) {
+            take name
+        } else {
+            "\(prefix)/\(name)"
+        }
+        if option.is_none(map.get(seen, path)) {
+            map.insert(mut seen, take path, take data)
+        }
+    }
+}
+
+// A file the request captured is stamped with the captured bytes, not with
+// what is on disk once the request ends, so an edit made while it ran moves
+// the snapshot. It has no metadata yet, so the next poll reads it.
+pub fn build_snapshot(
+    d: Dir,
+    watched_files: List[String],
+    watched_dirs: List[String],
+    seen: Map[String, Bytes],
+) -> Snapshot waits {
+    let mut files: List[FileStamp] = list.new()
+    for p in watched_files {
+        let is_source = string.ends_with(p, ".hirsel")
+        let one = match map.get(seen, p) {
+            Some(
+                data,
+            ) => FileStamp(
+                path: clone(p),
+                is_source,
+                present: true,
+                stamp: stamp(clone(data), is_source),
+                meta: None,
+            ),
+            None => stamp_file(d, clone(p), is_source),
+        }
+        list.push(mut files, take one)
+    }
+    let mut dirs: List[DirStamp] = list.new()
+    for p in watched_dirs {
+        list.push(mut dirs, stamp_dir(d, clone(p)))
+    }
+    Snapshot(files: take files, dirs: take dirs)
+}
+
+pub fn snapshot_changed(d: Dir, mut snap: Snapshot, reconcile: bool) -> bool waits {
+    for i in 0u64 .. list.len(snap.files) {
+        let meta = file_meta(d, snap.files[i].path)
+        if !reconcile && snap.files[i].present && meta_equal(meta, snap.files[i].meta) {
+            continue
+        }
+        snap.files[i].meta = meta
+        let mut data: Bytes = list.new()
+        let present = match std.file.read(d, mut data, clone(snap.files[i].path)) {
+            Ok(()) => true,
+            Error(_) => false,
+        }
+        if present != snap.files[i].present {
+            return true
+        }
+        if present {
+            let is_source = snap.files[i].is_source
+            match restamp(mut snap.files[i].stamp, data, is_source) {
+                Moved() => return true,
+                _ => (),
+            }
+        }
+    }
+    for ds in snap.dirs {
+        let cur = stamp_dir(d, clone(ds.path))
+        if !digests_equal(cur.digest, ds.digest) {
+            return true
+        }
+    }
+    false
 }
