@@ -6,7 +6,13 @@ pub const ROUTE: String = "suites/sr"
 
 pub const DURABLE_ACK: String = "durable-before-client-ack"
 
-pub const SHIPPING_RUNTIME: String = "shipping-release-fat-lto"
+/// Every live Store build: the Direct backend under the runtime policy a host build gets.
+pub const LIVE_BACKEND: String = "direct"
+
+pub const LIVE_RUNTIME: String = "checked-reach"
+
+/// The runtime the retired Cranelift and LLVM builds shipped; their rows are archived controls.
+pub const RETIRED_RUNTIME: String = "shipping-release-fat-lto"
 
 pub const METAL_WARMUP_S: u64 = 5
 
@@ -18,8 +24,8 @@ pub const S4_SECONDS: u64 = 300
 
 pub const S4_CLIENTS: u64 = 32
 
-/// The code generator each Store profile must have been built with.
-pub fn backend(profile: String) -> Option[String] {
+/// The retired code generator each Store profile was built with before Direct.
+pub fn retired_backend(profile: String) -> Option[String] {
     match profile {
         "dev" => Some(string.from("cranelift")),
         "release" => Some(string.from("llvm")),
@@ -120,7 +126,8 @@ pub fn rows() -> List[model.catalog.Row] {
     out
 }
 
-/// What a Store arm says it was built and run as.
+/// What a Store arm says it was built and run as: `backend` and `runtime` are the build
+/// response's native backend and runtime policy.
 pub type Build: key {
     workload: String,
     profile: String,
@@ -128,19 +135,107 @@ pub type Build: key {
     runtime: String
 }
 
-/// The row `store/<workload>/<profile>[/fsync]` is only fed by a shipping-runtime build of that
-/// workload with that profile's backend.
-pub fn verify_build(row: String, b: Build) -> Result[(), String] {
-    let Some(want) = backend(b.profile) else {
+/// `Live`: a Direct build, eligible for baselines and comparisons. `Archived`: a retired
+/// Cranelift or LLVM build, kept only as a historical control.
+pub type Lineage: key = Live | Archived
+
+fn declared(row: String) -> Option[model.catalog.Row] {
+    for r in rows() {
+        if r.id == row {
+            return Some(clone(r))
+        }
+    }
+    None
+}
+
+/// The row `store/<workload>/<profile>[/fsync]` is only fed by a build of that workload with
+/// that profile, either live (Direct under the checked-reach runtime) or archived (the
+/// profile's retired backend under the shipping runtime).
+pub fn verify_build(row: String, b: Build) -> Result[Lineage, String] {
+    let Some(retired) = retired_backend(b.profile) else {
         return Error("\(row) names no known profile")
     }
     let base = "store/\(b.workload)/\(b.profile)"
-    if (row != base && row != "\(base)/fsync")
-        || b.backend != want
-        || b.runtime != SHIPPING_RUNTIME {
-        return Error(string.from("Store profile, backend, shipping runtime or workload mismatch"))
+    if (row != base && row != "\(base)/fsync") || option.is_none(declared(row)) {
+        return Error("\(row) is not the catalog row of a \(b.workload) \(b.profile) build")
+    }
+    if b.backend == LIVE_BACKEND && b.runtime == LIVE_RUNTIME {
+        Ok(Live)
+    } else if b.backend == retired && b.runtime == RETIRED_RUNTIME {
+        Ok(Archived)
+    } else {
+        Error("\(row) cannot come from a \(b.backend) build under the \(b.runtime) runtime")
+    }
+}
+
+/// The method of a Store row's samples. The backend and runtime are part of it, so a live
+/// and an archived sample never share a series.
+pub fn method(row: String, b: Build) -> Result[(Lineage, model.identity.Method), String] {
+    let lineage = verify_build(row, b)?
+    let Some(r) = declared(row) else {
+        return Error("\(row) is not a Store row")
+    }
+    Ok((
+        lineage,
+        model.identity.Method(
+            workload: clone(row),
+            corpus: "store",
+            metrics: clone(r.metrics),
+            oracle: DURABLE_ACK,
+            timing: "perf stat",
+            build: "\(b.backend) \(b.profile) \(b.runtime)",
+            pins: list.new(),
+        ),
+    ))
+}
+
+/// A baseline and a comparison of one row must both be live Direct builds of one method;
+/// an archived control is never mixed into a live comparison.
+pub fn comparable(row: String, base: Build, head: Build) -> Result[(), String] {
+    let (a, ma) = method(row, base)?
+    let (b, mb) = method(row, head)?
+    if a == Archived || b == Archived {
+        return Error("\(row) compares only live Direct builds; archived builds are controls")
+    }
+    if ma != mb {
+        return Error("\(row) baseline and comparison ran under different methods")
     }
     Ok(())
+}
+
+/// The perf event behind each counter a Store row may declare.
+fn event(metric: String) -> Option[String] {
+    match metric {
+        "instructions" => Some(string.from("instructions:u")),
+        "cycles" => Some(string.from("cycles:u")),
+        "cache_misses" => Some(string.from("cache-misses:u")),
+        "dtlb_load_misses" => Some(string.from("dTLB-load-misses:u")),
+        "kernel_instructions" => Some(string.from("instructions:k")),
+        _ => None,
+    }
+}
+
+/// The row's counter metrics from a perf COUNTS file, which must hold exactly the events the
+/// row declares, each counted in full.
+pub fn counters(row: String, counts: String) -> Result[List[model.wire.Metric], String] {
+    let Some(r) = declared(row) else {
+        return Error("\(row) is not a Store row")
+    }
+    let mut names: List[String] = list.new()
+    let mut events: List[String] = list.new()
+    for d in r.metrics {
+        if let Some(e) = event(d.name) {
+            list.push(mut names, clone(d.name))
+            list.push(mut events, take e)
+        }
+    }
+    let cs = host.counters.parse_counts(counts, events)
+        ?=> |e| "\(row) counts: \(host.counters.count_error_text(e))"
+    let mut out: List[model.wire.Metric] = list.new()
+    for i in 0u64 .. list.len(names) {
+        list.push(mut out, runners.decl.whole(names[i], cs[i].value))
+    }
+    Ok(out)
 }
 
 /// Transfer totals: every account balance after the run, in account order.

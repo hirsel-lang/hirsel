@@ -324,3 +324,192 @@ fn every_runner_and_suite_row_composes_into_one_catalog() -> Result[(), String] 
         Error(e) => Error(string.from("the unified rows do not form a catalog")),
     }
 }
+
+// ---- Store builds, methods and counters ----------------------------------------------------
+
+const CANDIDATE: String = "0123456789abcdef0123456789abcdef01234567"
+
+fn build(workload: String, profile: String, backend: String, runtime: String) -> sr.Build {
+    sr.Build(
+        workload: clone(workload),
+        profile: clone(profile),
+        backend: clone(backend),
+        runtime: clone(runtime),
+    )
+}
+
+fn direct(workload: String, profile: String) -> sr.Build {
+    build(workload, profile, "direct", "checked-reach")
+}
+
+fn digest(row: String, b: sr.Build) -> Result[String, String] {
+    let (_, m) = sr.method(row, b)?
+    let d = model.identity.method_digest(m, CANDIDATE) ?=> |_| "\(row) method has no digest"
+    Ok(d)
+}
+
+@test
+fn store_builds_are_live_direct_or_archived_controls_and_nothing_else() -> Result[(), String] {
+    let cases: List[
+        (String, sr.Build, Result[sr.Lineage, String]),
+    ] = [
+        ("store/r2/release", direct("r2", "release"), Ok(Live)),
+        ("store/r1/dev", direct("r1", "dev"), Ok(Live)),
+        ("store/r4/release/fsync", direct("r4", "release"), Ok(Live)),
+        (
+            "store/r2/release",
+            build("r2", "release", "llvm", "shipping-release-fat-lto"),
+            Ok(Archived),
+        ),
+        ("store/r1/dev", build("r1", "dev", "cranelift", "shipping-release-fat-lto"), Ok(Archived)),
+        (
+            "store/r2/release",
+            build("r2", "release", "direct", "shipping-release-fat-lto"),
+            Error(
+                "store/r2/release cannot come from a direct build under the shipping-release-fat-lto runtime",
+            ),
+        ),
+        (
+            "store/r2/release",
+            build("r2", "release", "llvm", "checked-reach"),
+            Error("store/r2/release cannot come from a llvm build under the checked-reach runtime"),
+        ),
+        (
+            "store/r1/dev",
+            build("r1", "dev", "llvm", "shipping-release-fat-lto"),
+            Error(
+                "store/r1/dev cannot come from a llvm build under the shipping-release-fat-lto runtime",
+            ),
+        ),
+        (
+            "store/r1/release",
+            build("r1", "release", "cranelift", "shipping-release-fat-lto"),
+            Error(
+                "store/r1/release cannot come from a cranelift build under the shipping-release-fat-lto runtime",
+            ),
+        ),
+        (
+            "store/r1/release",
+            build("r1", "release", "direct", "explicit"),
+            Error("store/r1/release cannot come from a direct build under the explicit runtime"),
+        ),
+        (
+            "store/r3/release",
+            direct("r2", "release"),
+            Error("store/r3/release is not the catalog row of a r2 release build"),
+        ),
+        (
+            "store/r2/dev",
+            direct("r2", "dev"),
+            Error("store/r2/dev is not the catalog row of a r2 dev build"),
+        ),
+        (
+            "store/r2/release/fsync",
+            direct("r2", "release"),
+            Error("store/r2/release/fsync is not the catalog row of a r2 release build"),
+        ),
+        ("store/r1/debug", direct("r1", "debug"), Error("store/r1/debug names no known profile")),
+    ]
+    let mut i = 0u64
+    for (row, b, want) in cases {
+        if sr.verify_build(row, b) != want {
+            return Error("build case \(i) differs")
+        }
+        i += 1u64
+    }
+    Ok(())
+}
+
+@test
+fn live_and_archived_store_samples_never_share_a_method_or_a_comparison() -> Result[(), String] {
+    let row = "store/r2/release"
+    let live = direct("r2", "release")
+    let llvm = build("r2", "release", "llvm", "shipping-release-fat-lto")
+    // Two live Direct builds of one row are one method; the archived control is another.
+    if digest(row, live)? != digest(row, clone(live))? || digest(row, live)? == digest(row, llvm)? {
+        return Error(string.from("live and archived methods are not separated"))
+    }
+    if sr.comparable(row, live, clone(live)) != Ok(()) {
+        return Error(string.from("a live Direct baseline did not compare with live Direct"))
+    }
+    let mixed = "store/r2/release compares only live Direct builds; archived builds are controls"
+    let cases: List[
+        (sr.Build, sr.Build, Result[(), String]),
+    ] = [
+        (clone(llvm), clone(live), Error(clone(mixed))),
+        (clone(live), clone(llvm), Error(clone(mixed))),
+        (clone(llvm), clone(llvm), Error(clone(mixed))),
+        (
+            clone(live),
+            build("r2", "release", "direct", "explicit"),
+            Error("store/r2/release cannot come from a direct build under the explicit runtime"),
+        ),
+    ]
+    let mut i = 0u64
+    for (a, b, want) in cases {
+        if sr.comparable(row, a, b) != want {
+            return Error("comparison case \(i) differs")
+        }
+        i += 1u64
+    }
+    Ok(())
+}
+
+fn line(value: String, event: String) -> String {
+    "\(value);;\(event);1000;100.00;;\n"
+}
+
+@test
+fn store_counters_hold_exactly_the_events_their_row_declares() -> Result[(), String] {
+    let full = "# started on Mon Dec 21\n\(line("900", "instructions:u"))\(line("400", "cycles:u"))\(line("30", "cache-misses:u"))\(line("7", "dTLB-load-misses:u"))"
+    let want: List[
+        model.wire.Metric,
+    ] = [
+        runners.decl.whole("instructions", 900u64),
+        runners.decl.whole("cycles", 400u64),
+        runners.decl.whole("cache_misses", 30u64),
+        runners.decl.whole("dtlb_load_misses", 7u64),
+    ]
+    if sr.counters("store/r2/release", full) != Ok(want) {
+        return Error(string.from("r2 counters misread"))
+    }
+    let user = "\(line("900", "instructions:u"))\(line("400", "cycles:u"))"
+    let two: List[
+        model.wire.Metric,
+    ] = [runners.decl.whole("instructions", 900u64), runners.decl.whole("cycles", 400u64)]
+    if sr.counters("store/r1/dev", user) != Ok(two) {
+        return Error(string.from("r1 counters misread"))
+    }
+    let kernel: List[model.wire.Metric] = [runners.decl.whole("kernel_instructions", 55u64)]
+    if sr.counters("store/r4/release/fsync", line("55", "instructions:k")) != Ok(kernel) {
+        return Error(string.from("fsync kernel counter misread"))
+    }
+    let unsupported = "\(user)\(line("<not supported>", "cache-misses:u"))\(line("7", "dTLB-load-misses:u"))"
+    let multiplexed = "\(user)\(line("30", "cache-misses:u"))7;;dTLB-load-misses:u;1000;61.20;;\n"
+    let cases: List[
+        (String, String, String),
+    ] = [
+        ("store/r2/release", clone(user), "store/r2/release counts: cache-misses:u is missing"),
+        (
+            "store/r2/release",
+            unsupported,
+            "store/r2/release counts: cache-misses:u is not supported",
+        ),
+        (
+            "store/r2/release",
+            multiplexed,
+            "store/r2/release counts: dTLB-load-misses:u ran below full coverage",
+        ),
+        ("store/r1/dev", clone(full), "store/r1/dev counts: cache-misses:u was not requested"),
+        ("store/r9/release", user, "store/r9/release is not a Store row"),
+    ]
+    for (row, text, why) in cases {
+        match sr.counters(row, text) {
+            Error(got) => if got != why {
+                return Error("expected \(why), got \(got)")
+            },
+            Ok(_) => return Error("expected refusal: \(why)"),
+        }
+    }
+    Ok(())
+}
