@@ -28,3 +28,15 @@ printf 'exec_v1.Policy(profiles: [("hirsel", Profile(image: "%s", sha256: "%s", 
 absolute. The run has no Clock, so the receipt carries no `wall_ms`.
 
 The laws run with `hirsel test tools/ci/cli --all`.
+
+Use `--suite-group direct-pr --seed 15485863` for focused Direct checks or
+`--suite-group direct-nightly --seed N` for both full packages. Each group compares
+registered source declarations with native discovery before running any selected
+body in that package. Both require fresh execution and matching seeds. The minimum
+inventories are 1,843 compiler laws and 231 packed-place laws.
+
+Nightly runs both packages with the workflow run number and repeats the focused
+suite with fixed seeds 15485863 and 32452843. To replay a run, use the same checkout
+and compiler and replace the suite and part arguments above with a line from
+`seeds.txt` in the `direct-law-replays` artifact. The adjacent JSON reports record
+the compiler identity, selected definitions and verdicts.
