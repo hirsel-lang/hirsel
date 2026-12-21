@@ -1,3 +1,6 @@
+extern fn hirsel_core_place_links(ctx: u64, size: u64) -> u64 noalloc
+extern fn hirsel_core_place_tail(ctx: u64, handle: u64, fd: u64, base: u64, n: u64, dst: u64) -> u64 noalloc
+extern fn hirsel_core_test_reactor(ctx: u64, report: u64) -> bool noalloc
 extern fn inet_ntop(family: i32, address: u64, text: u64, size: u32) -> u64 noalloc
 
 extern fn hirsel_core_host_wait_until(ctx: u64, handle: u64, at: u64, site: u64) -> Outcome noalloc

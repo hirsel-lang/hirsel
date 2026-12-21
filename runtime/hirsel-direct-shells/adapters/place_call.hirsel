@@ -1,0 +1,183 @@
+// The opaque handle names an entry in this run's pinned grant array.
+// Only the launcher selects the wire slot, never a request operand.
+@private_kernel
+fn place_call_slot(ctx: u64, handle: u64, child: bool) -> u64 noalloc {
+    let cfg = config_of(ctx)
+    let input = rt.load64(cfg + 48)
+    let grants = rt.load64(cfg + 24)
+    let slot = (handle - grants) >> 3
+    let mut found = 0xffffffffffffffff
+    if input != 0
+        && handle >= grants
+        && (handle & 7) == 0
+        && slot < rt.load64(cfg + 32)
+        && rt.load64(handle) == handle {
+        let kind = rt.load8(rt.load64(input + 56) + 16 * slot)
+        let launch = rt.borrow(Launch, rt.load64(cfg + 336))
+        if (child && kind == 22 && launch.generation != 0 && launch.caller == 0)
+            || (!child && kind == 21 && launch.caller != 0) {
+            found = slot
+        }
+    }
+    found
+}
+
+// The common header is length, opcode, id, parameter index and milliseconds.
+// link_issue assigns the id and remaining time under the attachment lock.
+@private_kernel
+fn place_exchange(
+    ctx: u64,
+    service: u64,
+    slot: u64,
+    birth: u64,
+    start: u64,
+    input: u64,
+    deadline: u64,
+    output: u64,
+    site: u64,
+) -> Outcome noalloc {
+    let n = rt.load64(input + 8)
+    let header = if birth == 0 {
+        37
+    } else {
+        79
+    }
+    let frame = c.calloc(1, header + n)
+    let mut r = link_status(5)
+    if frame != 0 {
+        rt.store64(frame, header + n - 8)
+        rt.store8(
+            frame + 8,
+            if birth == 0 {
+                9
+            } else {
+                10
+            },
+        )
+        rt.store64(frame + 17, slot)
+        if birth != 0 {
+            rt.store8(frame + 29, start)
+            rt.copy(frame + 30, rt.load64(birth), 41)
+        }
+        rt.store64(frame + header - 8, n)
+        if n != 0 {
+            rt.copy(frame + header, rt.load64(input), n)
+        }
+        let packet = rt.stack_alloc(bytes[LinkPacket], 8)
+        rt.zero(packet, bytes[LinkPacket])
+        r = link_issue(ctx, service, frame, header + n, packet, deadline, site)
+        c_void.free(frame)
+        if r.status == 0u8 && r.value == 0 {
+            let body = link_body(packet)
+            let tag = rt.load8(body + 9)
+            r = if tag == 0 {
+                link_output(ctx, output, body + 10, rt.load64(packet + 16) - 10)
+            } else {
+                link_status(tag)
+            }
+        }
+        link_packet_drop(packet)
+    }
+    r
+}
+
+@private_kernel
+fn place_call(
+    ctx: u64,
+    handle: u64,
+    child: bool,
+    birth: u64,
+    start: u64,
+    input: u64,
+    timeout: u64,
+    output: u64,
+    site: u64,
+) -> Outcome noalloc {
+    let deadline = now(monotonic()) + shared_min(timeout, 10000) * 1000000
+    let service = c.hirsel_core_place_links(ctx, 0)
+    if service == 0 {
+        link_status(4)
+    } else {
+        let slot = place_call_slot(ctx, handle, child)
+        if slot == 0xffffffffffffffff {
+            link_status(4)
+        } else if timeout == 0 {
+            link_status(20)
+        } else if !launch_range(input, 16) || !launch_range(output, 24) || !link_empty(output) {
+            link_status(22)
+        } else if rt.load64(input + 8) > 65536 {
+            link_status(21)
+        } else if !launch_range(rt.load64(input), rt.load64(input + 8))
+            || !launch_range(rt.load64(output), rt.load64(output + 16))
+            || (
+                child
+                    && (
+                        !launch_range(birth, 16)
+                            || start > 1
+                            || rt.load64(birth + 8) != 41
+                            || !launch_range(rt.load64(birth), 41)
+                            || !link_birth(rt.load64(birth))
+                    )
+            ) {
+            link_status(22)
+        } else {
+            place_exchange(ctx, service, slot, birth, start, input, deadline, output, site)
+        }
+    }
+}
+
+@private_kernel
+pub fn hirsel_core_hub_call(
+    ctx: u64,
+    hub: u64,
+    input: u64,
+    timeout_ms: u32,
+    output: u64,
+    site: u64,
+) -> Outcome noalloc {
+    place_call(ctx, hub, false, 0, 0, input, rt.u64(timeout_ms), output, site)
+}
+
+@private_kernel
+pub fn hirsel_core_child_call(
+    ctx: u64,
+    child_call: u64,
+    birth: u64,
+    start: u32,
+    input: u64,
+    timeout_ms: u32,
+    output: u64,
+    site: u64,
+) -> Outcome noalloc {
+    place_call(ctx, child_call, true, birth, rt.u64(start), input, rt.u64(timeout_ms), output, site)
+}
+
+@private_kernel
+fn place_call_io(ctx: u64, handle: u64, args: u64, mode: u8, site: u64) -> Outcome noalloc {
+    if mode == 0u8 && launch_range(args, 24) && rt.load64(args + 8) <= 0xffffffff {
+        hirsel_core_hub_call(
+            ctx,
+            handle,
+            rt.load64(args),
+            rt.u32(rt.load64(args + 8)),
+            rt.load64(args + 16),
+            site,
+        )
+    } else if mode == 1u8
+        && launch_range(args, 40)
+        && rt.load64(args + 8) <= 1
+        && rt.load64(args + 24) <= 0xffffffff {
+        hirsel_core_child_call(
+            ctx,
+            handle,
+            rt.load64(args),
+            rt.u32(rt.load64(args + 8)),
+            rt.load64(args + 16),
+            rt.u32(rt.load64(args + 24)),
+            rt.load64(args + 32),
+            site,
+        )
+    } else {
+        link_status(22)
+    }
+}

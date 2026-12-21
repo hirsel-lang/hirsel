@@ -24,6 +24,8 @@ extern uint8_t hirsel_core_os_run(Word *, Word, Entry);
 extern Word hirsel_core_entry_grant(Word, uint8_t, Word);
 extern Word hirsel_core_place_serving_bind(Word, bool, bool);
 extern Outcome hirsel_core_host_io(Word, uint8_t, Word, Word, uint8_t, Word);
+extern Outcome hirsel_core_hub_call(Word, Word, const Bytes *, uint32_t, Bytes *, Word);
+extern Outcome hirsel_core_child_call(Word, Word, const Bytes *, uint32_t, const Bytes *, uint32_t, Bytes *, Word);
 extern Allocation hirsel_core_limit_enter(Word, Word);
 extern void hirsel_core_limit_exit(Word);
 extern void hirsel_core_free(void *, Word);
@@ -283,6 +285,178 @@ static uint8_t refuse(Word ctx, Word cfg, Word ignored) {
     return 0;
 }
 
+static bool child;
+static Bytes target = {birth, 41, 0}, argument = {(unsigned char *)"a\0b", 3, 0};
+
+static void call_request(Word id, Word slot, uint32_t max, int wake) {
+    unsigned char data[80];
+    Word n, header = child ? 71 : 29;
+    assert(recv(channel[1], &n, 8, MSG_WAITALL) == 8 && n == header + argument.len);
+    assert(recv(channel[1], data, n, MSG_WAITALL) == (ssize_t)n);
+    assert(data[0] == (child ? 10 : 9) && word(data + 1) == id && word(data + 9) == slot);
+    uint32_t ms;
+    memcpy(&ms, data + 17, 4);
+    assert(ms && ms <= max);
+    if (child) assert(data[21] == wake && !memcmp(data + 22, birth, 41));
+    assert(word(data + header - 8) == argument.len && !memcmp(data + header, argument.data, 3));
+}
+
+static void call_reply(Word id, int status, const void *payload, Word n) {
+    unsigned char frame[18] = {[8]=128, [17]=status};
+    put(frame, n + 10);
+    put(frame + 9, id);
+    assert(write(channel[1], frame, 5) == 5);
+    assert(write(channel[1], frame + 5, 13) == 13);
+    if (n) assert(write(channel[1], payload, n) == (ssize_t)n);
+}
+
+static Outcome call(Word ctx, Word handle, uint32_t timeout, Bytes *out) {
+    if (child) return hirsel_core_child_call(ctx, handle, &target, 1, &argument, timeout, out, 11);
+    return hirsel_core_hub_call(ctx, handle, &argument, timeout, out, 11);
+}
+
+static Word tag(Outcome r) {
+    assert(!r.status && !r.error && !r.kind && !r.written);
+    return r.value;
+}
+
+static uint8_t waiting_call(Word ctx, Word *result, Word *input) {
+    Bytes out = {0};
+    Outcome r = call(ctx, *input, 10000, &out);
+    if (r.status) {
+        assert(r.status == 1 && !r.error && !out.len && !out.data);
+        return r.status;
+    }
+    assert(!tag(r) && out.len == 1);
+    *result = out.data[0];
+    clear(&out);
+    return 0;
+}
+
+static uint8_t calls(Word ctx, Word cfg, Word ignored) {
+    (void)ignored;
+    Word a = hirsel_core_entry_grant(cfg, child ? 22 : 21, 0);
+    Word b = hirsel_core_entry_grant(cfg, child ? 22 : 21, 1);
+    Bytes out = {0};
+    assert(a && b && a != b);
+    assert(tag(call(ctx, 10, 500, &out)) == 4 && tag(call(ctx, UINTPTR_MAX, 500, &out)) == 4);
+    assert(tag(call(ctx, a, 0, &out)) == 20);
+    if (child) {
+        assert(tag(hirsel_core_hub_call(ctx, a, &argument, 500, &out, 0)) == 4);
+        assert(tag(hirsel_core_child_call(ctx, a, &target, 2, &argument, 500, &out, 0)) == 22);
+        birth[40] = '0';
+        assert(tag(call(ctx, a, 500, &out)) == 22);
+        birth[40] = 'a';
+    } else {
+        assert(tag(hirsel_core_child_call(ctx, a, &target, 0, &argument, 500, &out, 0)) == 4);
+    }
+    argument.len = 65537;
+    assert(tag(call(ctx, a, 500, &out)) == 21);
+    argument.len = 3;
+    assert(recv(channel[1], birth, 1, MSG_DONTWAIT) < 0 && errno == EAGAIN);
+
+    static unsigned char payload[65536];
+    for (size_t i = 0; i < sizeof payload; i++) payload[i] = i % 251;
+    Word id = 0;
+    call_reply(++id, 0, payload, sizeof payload);
+    Word args[] = {(Word)&target, 0, (Word)&argument, 10001, (Word)&out};
+    assert(!tag(hirsel_core_host_io(ctx, 250, b, (Word)(args + (child ? 0 : 2)), child, 11)));
+    assert(out.len == sizeof payload && !memcmp(out.data, payload, sizeof payload));
+    clear(&out);
+    call_request(id, 2, 10000, 0);
+    for (int *p = (int[]){3,4,5,10,20,21,22,23,24,0}; *p; ++p) {
+        call_reply(++id, *p, NULL, 0);
+        assert(tag(call(ctx, a, 1000, &out)) == (Word)*p && !out.len);
+        call_request(id, 1, 1000, 1);
+    }
+    assert(hirsel_core_limit_enter(ctx, 16).ptr);
+    call_reply(++id, 0, payload, 96);
+    Outcome full = call(ctx, b, 1000, &out);
+    assert(!full.status && full.error == 2 && full.value == 96 && full.written == 16 && !out.data);
+    hirsel_core_limit_exit(ctx);
+    call_request(id, 2, 1000, 1);
+
+    // Both calls must receive their own answers, even in reverse order.
+    Value w = {8,8,8,0};
+    Spawn s = hirsel_core_spawn(ctx, 10, 65536, &a, waiting_call, (Layout){w,w}, 0);
+    assert(s.task && !s.status && hirsel_core_direct_yield(ctx));
+    call_request(++id, 1, 10000, 1);
+    call_reply(id + 1, 0, "b", 1);
+    call_reply(id, 0, "a", 1);
+    assert(!tag(call(ctx, b, 1000, &out)) && out.len == 1 && out.data[0] == 'b');
+    clear(&out);
+    call_request(++id, 2, 1000, 1);
+    Word value;
+    Join j = hirsel_core_join(ctx, s.task, &value, 0);
+    assert(!j.kind && !j.status && value == 'a');
+
+    s = hirsel_core_spawn(ctx, 10, 65536, &a, waiting_call, (Layout){w,w}, 0);
+    assert(s.task && !s.status && hirsel_core_direct_yield(ctx));
+    call_request(++id, 1, 10000, 1);
+    hirsel_core_cancel(ctx, s.task);
+    j = hirsel_core_join(ctx, s.task, &value, 0);
+    assert(!j.status && j.kind == 2 && j.causes);
+    hirsel_core_causes_drop(j.causes);
+    unsigned char cancel[17];
+    assert(recv(channel[1], cancel, sizeof cancel, MSG_WAITALL) == 17);
+    assert(word(cancel) == 9 && cancel[8] == 11 && word(cancel + 9) == id);
+    // Cancelled and expired requests retain credit until their answers arrive.
+    Word late = id;
+    for (int i = 0; i < 7; ++i) {
+        assert(tag(call(ctx, b, 10, &out)) == 24);
+        call_request(++id, 2, 10, 1);
+    }
+    assert(tag(call(ctx, a, 1000, &out)) == 10);
+    call_reply(late, 0, payload, 96);
+    call_reply(++id, 0, "ok", 2);
+    assert(!tag(call(ctx, a, 1000, &out)) && out.len == 2 && !memcmp(out.data, "ok", 2));
+    clear(&out);
+    call_request(id, 1, 1000, 1);
+    call_reply(late + 1, 20, NULL, 0);
+    assert(!shutdown(channel[1], SHUT_WR));
+    assert(tag(call(ctx, a, 1000, &out)) == 24 && !out.len);
+    call_request(++id, 1, 1000, 1);
+    assert(tag(call(ctx, a, 1000, &out)) == 5);
+    return 0;
+}
+
+static uint8_t unbound(Word ctx, Word cfg, Word ignored) {
+    (void)ignored;
+    Bytes out = {0};
+    assert(tag(call(ctx, hirsel_core_entry_grant(cfg, 21, 0), 500, &out)) == 4);
+    return 0;
+}
+
+static uint8_t invalid_reply(Word ctx, Word cfg, Word ignored) {
+    (void)ignored;
+    Word a = hirsel_core_entry_grant(cfg, child ? 22 : 21, 0);
+    Bytes out = {0};
+    call_reply(1, 0, NULL, 0);
+    assert(!tag(call(ctx, a, 1000, &out)) && !out.len && !out.data);
+    call_request(1, 1, 1000, 1);
+    // A refusal carrying bytes cannot establish what happened to the call.
+    call_reply(2, 4, "unexpected", 10);
+    assert(tag(call(ctx, a, 1000, &out)) == 24 && !out.len && !out.data);
+    call_request(2, 1, 1000, 1);
+    assert(tag(call(ctx, a, 1000, &out)) == 5);
+    return 0;
+}
+
+static void call_run(bool to_child, const char *role, Entry entry, int status) {
+    child = to_child;
+    Word kind = child ? 22 : 21;
+    Word params[] = {9,0,kind,0,kind,1};
+    Word args[] = {(Word)role,strlen(role)};
+    Word input[40] = {1048576,(Word)args,1,[5]=(1 << kind) | 512,[7]=(Word)params,[8]=3};
+    assert(!socketpair(AF_UNIX, SOCK_STREAM, 0, channel));
+    char fd[32];
+    snprintf(fd, sizeof fd, "%d", channel[0]);
+    assert(!setenv("HIRSEL_PLACES", fd, 1));
+    assert(hirsel_core_os_run(input, 0, entry) == status);
+    assert(!getenv("HIRSEL_PLACES") && fcntl(channel[0], F_GETFD) == -1 && errno == EBADF);
+    assert(!close(channel[1]));
+}
+
 int main(void) {
     Word params[] = {1,0,17,0,17,(Word)1 << 63,9,0};
     Word rule[11] = {[2]=0x7f000001, [3]=32 | (Word)8000 << 16 | (Word)8000 << 32};
@@ -296,5 +470,12 @@ int main(void) {
         assert(!hirsel_core_os_run(input, 0, i ? refuse : exercise));
         assert(!close(channel[1]));
     }
-    puts("Place link grants, replies, offers, two carriers, cancellation and split close passed");
+    call_run(false, "", unbound, 0);
+    call_run(false, "--hirsel-caller=caaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa0", calls, 103);
+    call_run(true, "--hirsel-generation=0", calls, 103);
+    call_run(false, "--hirsel-caller=caaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", invalid_reply, 0);
+    call_run(true, "--hirsel-generation=42", invalid_reply, 0);
+    call_run(false, "--hirsel-caller=caaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", calls, 0);
+    call_run(true, "--hirsel-generation=42", calls, 0);
+    puts("Place links, typed Hub and ChildCall grants, replies, cancellation and close passed");
 }

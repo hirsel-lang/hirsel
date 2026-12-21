@@ -1,12 +1,34 @@
-extern fn hirsel_core_place_links(ctx: u64, size: u64) -> u64 noalloc
-extern fn hirsel_core_place_tail(ctx: u64, handle: u64, fd: u64, base: u64, n: u64, dst: u64) -> u64 noalloc
-
-struct LinkService {
-    lock: u64, fd: u64, serving: u64, writing: u64, accepting: u64, broken: u64,
-    request: u64, offer: u64, first: u64, count: u64, last: u64, ends: u64,
-    flights: Inline[u64,16]
+// Eight numbered calls and opens share one sequence and source window.
+type LinkFlight {
+    id: u64,
+    reply: u64,
+    op: u64,
+    cancel: u64
 }
-struct LinkPacket { right: u64, used: u64, length: u64, body: Inline[u64,10] }
+
+type LinkService {
+    lock: u64,
+    fd: u64,
+    serving: u64,
+    writing: u64,
+    accepting: u64,
+    broken: u64,
+    request: u64,
+    offer: u64,
+    first: u64,
+    count: u64,
+    last: u64,
+    ends: u64,
+    flights: Inline[u64, 32]
+}
+
+type LinkPacket {
+    right: u64,
+    used: u64,
+    length: u64,
+    body: Inline[u64, 10],
+    extended: u64
+}
 
 @private_kernel
 fn link_lock(p: u64) noalloc {
@@ -93,6 +115,26 @@ fn link_dispose(right: u64) noalloc {
     }
 }
 
+@private_kernel
+fn link_body(packet: u64) -> u64 noalloc {
+    let p = rt.borrow(LinkPacket, packet)
+    if p.extended == 0 {
+        packet + rt.offset_of(LinkPacket, body)
+    } else {
+        p.extended
+    }
+}
+
+@private_kernel
+fn link_packet_drop(packet: u64) noalloc {
+    let p = rt.borrow_mut(LinkPacket, packet)
+    link_dispose(packet)
+    if p.extended != 0 {
+        c_void.free(p.extended)
+        p.extended = 0
+    }
+}
+
 // Read only within the record. A right can ride on any fragment. Store
 // fd + 1 so that even a descriptor installed into slot zero has an owner.
 @private_kernel
@@ -163,32 +205,56 @@ fn link_offer(service: u64, packet: u64, body: u64, n: u64) -> bool noalloc {
 }
 
 @private_kernel
+fn link_flight(service: u64, id: u64) -> u64 noalloc {
+    let rows = service + rt.offset_of(LinkService, flights)
+    let mut i = 0
+    while i < 8 && rt.load64(rows + i * bytes[LinkFlight]) != id {
+        i = i + 1
+    }
+    if i == 8 {
+        0
+    } else {
+        rows + i * bytes[LinkFlight]
+    }
+}
+
+@private_kernel
 fn link_answer(service: u64, packet: u64, body: u64, n: u64) -> bool noalloc {
     let id = rt.load64(body + 1)
     let code = rt.load8(body + 9)
-    let tier = rt.load8(body + 10)
-    let rows = service + rt.offset_of(LinkService, flights)
-    let mut i = 0
-    while i < 8 && rt.load64(rows + i * 16) != id {
-        i = i + 1
+    let row = link_flight(service, id)
+    let open = row != 0 && rt.load64(row + rt.offset_of(LinkFlight, op)) == 12
+    let tier = if open && n > 10 {
+        rt.load8(body + 10)
+    } else {
+        0
     }
     let valid = id != 0
-        && i < 8
+        && row != 0
         && (
             if code != 0 {
-                n == 10 && (code == 3 || code == 4 || code == 5 || code == 10 || code == 20)
-            } else {
+                n == 10
+                    && (
+                        code == 3
+                            || code == 4
+                            || code == 5
+                            || code == 10
+                            || code == 20
+                            || (!open && code >= 21 && code <= 24)
+                    )
+            } else if open {
                 (tier == 0 && n == 11) || (tier == 1 && n == 35) || (tier == 2 && n == 19)
+            } else {
+                n <= 65546
             }
         )
         && ((rt.load64(packet) != 0) == (code == 0 && tier == 2))
     if valid {
-        let row = rows + i * 16
         let dst = rt.load64(row + 8)
-        rt.zero(row, 16)
+        rt.zero(row, bytes[LinkFlight])
         if dst != 0 {
             rt.copy(dst, packet, bytes[LinkPacket])
-            rt.store64(packet, 0)
+            rt.zero(packet, bytes[LinkPacket])
         } else if code == 0 && tier == 1 {
             link_abandon(body + 19)
         }
@@ -200,42 +266,58 @@ fn link_answer(service: u64, packet: u64, body: u64, n: u64) -> bool noalloc {
 fn link_break(service: u64) noalloc {
     let s = rt.borrow_mut(LinkService, service)
     s.broken = 1
-    link_dispose(service + bytes[LinkService])
+    link_packet_drop(service + bytes[LinkService])
     let stopped = c.hirsel_core_host_shutdown(s.fd, 2)
 }
 
 // A single nonblocking step under the service lock lets an accept and
-// numbered opens read one another's frames without competing readers.
+// numbered requests read one another's frames without competing readers.
 @private_kernel
 fn link_step(service: u64) -> bool noalloc {
     let s = rt.borrow(LinkService, service)
     let packet = service + bytes[LinkService]
     let p = rt.borrow_mut(LinkPacket, packet)
-    let data = packet + rt.offset_of(LinkPacket, length)
+    let dst = if p.used < 8 {
+        packet + rt.offset_of(LinkPacket, length) + p.used
+    } else {
+        link_body(packet) + p.used - 8
+    }
     let need = if p.used < 8 {
         8
     } else {
         p.length + 8
     }
-    let rc = link_read(s.fd, data + p.used, need - p.used, packet)
+    let rc = link_read(s.fd, dst, need - p.used, packet)
     if rc > need - p.used {
         link_break(service)
     } else {
         p.used = p.used + rc
-        if p.used == 8 && (p.length < 10 || p.length > 77) {
-            link_break(service)
+        if p.used == 8 && need == 8 {
+            if p.length < 10 || p.length > 65546 {
+                link_break(service)
+            } else if p.length > 80 {
+                // A partially received answer belongs to the stream, even
+                // if its caller is cancelled before the final fragment.
+                p.extended = c.calloc(1, p.length)
+                if p.extended == 0 {
+                    link_break(service)
+                }
+            }
         } else if p.used > 8 && p.used == need {
-            let body = data + 8
+            let body = link_body(packet)
             let op = rt.load8(body)
             let valid = if op == 128 {
                 link_answer(service, packet, body, p.length)
             } else {
-                op == 129 && p.length >= 20 && link_offer(service, packet, body, p.length)
+                op == 129
+                    && p.length >= 20
+                    && p.length <= 77
+                    && link_offer(service, packet, body, p.length)
             }
             if !valid {
                 link_break(service)
             }
-            link_dispose(packet)
+            link_packet_drop(packet)
             rt.zero(packet, bytes[LinkPacket])
         }
     }
@@ -259,19 +341,22 @@ fn link_wait(
         let expired = until != 0 && now(monotonic()) >= until
         link_lock(service)
         let mut progress = false
+        let call = row != 0 && rt.load64(row + rt.offset_of(LinkFlight, op)) != 12
         if row != 0 && rt.load64(reply + 8) != 0 {
             pending = false
         } else if stop || expired {
             if row != 0 {
                 rt.store64(row + 8, 0)
-                if expired {
-                    rt.store64(row, 0)
-                } else {
-                    link_cancel_issue(service, rt.load64(row))
+                // Keep the flight until its own late reply or a broken stream.
+                if stop && s.broken == 0 {
+                    rt.store64(row + rt.offset_of(LinkFlight, cancel), 1)
+                    link_flush_cancels(service)
                 }
             }
             r = if stop {
                 cancelled()
+            } else if call {
+                link_status(24)
             } else {
                 link_status(20)
             }
@@ -285,11 +370,13 @@ fn link_wait(
             pending = false
         } else if s.broken != 0 {
             if row != 0 {
-                rt.zero(row, 16)
+                rt.zero(row, bytes[LinkFlight])
             }
             r = link_status(
                 if row == 0 {
                     3
+                } else if call {
+                    24
                 } else {
                     5
                 },
@@ -307,15 +394,24 @@ fn link_wait(
 }
 
 @private_kernel
-fn link_cancel_issue(service: u64, id: u64) noalloc {
+fn link_flush_cancels(service: u64) noalloc {
     let s = rt.borrow(LinkService, service)
     let frame = rt.stack_alloc(24, 8)
     rt.store64(frame, 9)
     rt.store8(frame + 8, 11)
-    rt.store64(frame + 9, id)
     let msg = rt.stack_alloc(160, 8)
-    if s.writing != 0 || c.hirsel_core_host_send(s.fd, frame, 17, 0, 0, msg) != 17 {
-        link_break(service)
+    let mut i = 0
+    while i < 8 && s.writing == 0 && s.broken == 0 {
+        let row = service + rt.offset_of(LinkService, flights) + i * bytes[LinkFlight]
+        let flight = rt.borrow_mut(LinkFlight, row)
+        if flight.cancel != 0 {
+            rt.store64(frame + 9, flight.id)
+            if c.hirsel_core_host_send(s.fd, frame, 17, 0, 0, msg) != 17 {
+                link_break(service)
+            }
+            flight.cancel = 0
+        }
+        i = i + 1
     }
 }
 
@@ -330,15 +426,15 @@ fn link_issue(
     site: u64,
 ) -> Outcome noalloc {
     let s = rt.borrow_mut(LinkService, service)
-    let rows = service + rt.offset_of(LinkService, flights)
+    let op = rt.load8(data + 8)
     let mut row = 0
     let mut r = link_status(0)
     let mut sent = 0
     let msg = rt.stack_alloc(160, 8)
     while sent < n && r.status == 0u8 && r.value == 0 {
         let stop = c.hirsel_core_poll_cancel(ctx, site) != 0u8
-        let time = now(monotonic())
         link_lock(service)
+        let mut time = now(monotonic())
         if stop {
             r = cancelled()
         } else if time >= until {
@@ -346,23 +442,37 @@ fn link_issue(
         } else if s.broken != 0 {
             r = link_status(5)
         } else if row == 0 && s.writing == 0 {
-            let mut i = 0
-            while i < 8 && rt.load64(rows + i * 16) != 0 {
-                i = i + 1
+            let mut free = link_flight(service, 0)
+            // Cancelled callers no longer drive reads. Drain an already
+            // queued completion before deciding the source window is full.
+            let mut steps = 0
+            while free == 0 && steps < 16 && s.broken == 0 && link_step(service) {
+                free = link_flight(service, 0)
+                steps = steps + 1
             }
-            if i == 8 {
-                r = link_status(10)
-            } else if s.request == 0xffffffffffffffff {
+            time = now(monotonic())
+            if time >= until {
+                r = link_status(20)
+            } else if s.broken != 0 || s.request == 0xffffffffffffffff {
                 r = link_status(5)
+            } else if free == 0 {
+                r = link_status(10)
             } else {
-                row = rows + i * 16
+                row = free
                 s.writing = 1
                 s.request = s.request + 1
                 rt.store64(data + 9, s.request)
-                rt.store32(data + 17, millis(until - time - 1) + 1)
             }
         }
         if r.status == 0u8 && r.value == 0 && row != 0 {
+            if sent == 0 {
+                let offset = if op == 12 {
+                    17
+                } else {
+                    25
+                }
+                rt.store32(data + offset, millis(until - time - 1) + 1)
+            }
             let rc = c.hirsel_core_host_send(s.fd, data + sent, n - sent, 0, 0, msg)
             if rc > 0 && rc <= n - sent {
                 sent = sent + rc
@@ -373,6 +483,7 @@ fn link_issue(
             if sent == n {
                 rt.store64(row, s.request)
                 rt.store64(row + 8, reply)
+                rt.store64(row + rt.offset_of(LinkFlight, op), op)
             }
         }
         if row != 0 && (sent == n || r.status != 0u8 || r.value != 0) {
@@ -380,6 +491,7 @@ fn link_issue(
                 link_break(service)
             }
             s.writing = 0
+            link_flush_cancels(service)
         }
         link_unlock(service)
         if sent < n && r.status == 0u8 && r.value == 0 {

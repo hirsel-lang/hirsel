@@ -364,6 +364,8 @@ pointers. TLS keys are borrowed Secret designations.
 | 247 | 3 | host.send_datagram | bytes*, until, clock, deadline | 0 | 0 |
 | 247 | 4 | host.send_to | root*, path*, bytes*, until, clock, deadline | 0 | 0 |
 | 247 | 5 | host.recv_datagram | buf*, until, clock, deadline | whole packet length | bytes appended |
+| 250 | 0 | places.hub_call | input*, timeout_ms, output* | Hub status | 0 |
+| 250 | 1 | places.child_call | birth*, start, input*, timeout_ms, output* | Hub status | 0 |
 
 The global ELF function `hirsel_core_net_listen_with_io` marks op 245.
 Pass the Net in `handle` and an 8-byte-aligned pointer to ten writable
@@ -542,6 +544,25 @@ Link statuses in `value` are 0 success, 1 Public, 3 Gone, 4 Denied,
 `error` and `written`. Cancellation sets `status` to 1. Each end reserves
 `2 * room + 12288` bytes before issue. Capacity returns error 2 with
 requested and available bytes in `value` and `written` respectively.
+
+The functions `hirsel_core_hub_call` and `hirsel_core_child_call` also
+use the existing host I/O slot through op 250. Pass the entry grant in
+`handle`. Each grant selects its own absolute parameter index on the
+launcher's `HIRSEL_PLACES` stream, even for repeated grants of one kind.
+Hub (kind 21) requires a canonical caller birth in `--hirsel-caller`.
+ChildCall (kind 22) requires a nonzero `--hirsel-generation` and no
+caller. The provider checks class membership for the requested 41-byte
+birth. Start 0 requires a running child and 1 permits wake.
+
+The input and birth are borrowed views. The output buffer starts empty
+and uses the same capacity and cancellation conventions as link open.
+Arguments and replies are each limited to 65,536 bytes. Calls share the
+link request sequence and the default eight outstanding slots. Cancellation
+retains the slot until a reply or disconnection. Zero timeout returns
+Deadline and the maximum is 10 seconds. A timeout or disconnect after
+the complete request was sent returns InDoubt without retrying.
+Hub statuses use the link codes above except Public, plus 22 Malformed,
+23 Failed and 24 InDoubt.
 
 The global ELF function `hirsel_core_resource_io` marks support for op 239.
 The compiler lends the operand words for the call. A nonzero handle, null
@@ -964,8 +985,8 @@ An invalid parent, null header or nonzero mode returns error 1.
 
 A kind 17 launch parameter needs the launcher's connected Unix stream in
 `HIRSEL_PLACES`. The requirement index selects the provider parameter.
-The high bit of the ordinal denotes a called grant. Direct has no caller
-birth metadata at OS startup, so these grants start with no operations.
+The high bit of the ordinal denotes a called grant. Direct leaves these
+kind 17 grants unbound at OS startup, with no operations.
 A trusted native provider can bind a validated, length-prefixed caller
 birth. Narrowing performs no stream I/O. Both operations reuse the
 existing host I/O slot.
