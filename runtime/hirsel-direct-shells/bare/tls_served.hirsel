@@ -1,0 +1,175 @@
+@private_kernel
+fn served_tls_flag() -> u64 noalloc {
+    4096
+}
+
+// Validate the provider's Count while the reply still owns the staged bytes.
+// The caller retains the offer count alongside the fill pointer.
+@private_kernel
+pub fn hirsel_core_tls_check_hello(dst: u64, n: u64, written: u64) -> bool noalloc {
+    let data = rt.load64(dst)
+    if n > written
+        || written - n > 65535
+        || (n != 0 && !(dns_name(data, n) && dns_suffix(data, n))) {
+        false
+    } else {
+        let count = tls_offer_count(data + n, written - n)
+        rt.store64(dst + 8, count)
+        count != 65536
+    }
+}
+
+@private_kernel
+fn served_hello(ctx: u64, args: u64, site: u64) -> Outcome noalloc {
+    let socket = rt.load64(args)
+    let owner = rt.stack_alloc(8, 8)
+    let row = virtual_row(ctx, socket, 2, 4, owner)
+    let kind = rt.load64(args + 8)
+    let mut answer = denied()
+    if row != 0
+        && (socket & 3) == 0
+        && rt.load32(row + 16) == 2
+        && kind <= 1
+        && (rt.load32(row + 20) & (1024 | served_tls_flag())) == 1024 {
+        if (rt.load32(row + 20) & 8) != 0 {
+            answer = unsupported_member()
+        } else {
+            let words = [26, rt.load64(row + 8), 65788, 0, 0, 0, 0, 0, 0]
+            let stage = [0, 0]
+            let reply = rt.stack_alloc(56, 8)
+            answer = dispatch_until(
+                ctx,
+                rt.load64(owner),
+                6,
+                rt.ptr(words),
+                rt.ptr(stage),
+                reply,
+                rt.u8(kind),
+                rt.load64(args + 16),
+                rt.load64(args + 24),
+                site,
+            )
+            let data = rt.load64(rt.ptr(stage))
+            if answer.status == 0u8 && answer.error == 0 {
+                let n = answer.value
+                let count = rt.load64(rt.ptr(stage) + 8)
+                let size = rt.load64(reply + 48)
+                let record = new_media(ctx, 25, 56 + count * 32 + size)
+                if record == 0 {
+                    answer = result(0, 13, 0)
+                } else {
+                    // One owning record keeps both borrowed views and their backing alive.
+                    let offers = record + 112
+                    let name = offers + count * 32
+                    if size != 0 {
+                        rt.copy(name, data, size)
+                    }
+                    tls_offer_table(offers, count, name + n)
+                    rt.store64(record + 56, socket)
+                    rt.store64(record + 64, name)
+                    rt.store64(record + 72, n)
+                    rt.store64(record + 88, offers)
+                    rt.store64(record + 96, count)
+                    rt.store64(row + 24, 8)
+                    answer = result(0x1800000000000000 | insert(config_of(ctx), record), 0, 0)
+                }
+            }
+            if data != 0 {
+                c_void.hirsel_core_free(data, 0)
+            }
+        }
+    }
+    if answer.status != 0u8 || answer.error != 0 {
+        hirsel_core_socket_drop(ctx, socket)
+    }
+    answer
+}
+
+@private_kernel
+fn served_hello_finish(ctx: u64, handle: u64, args: u64, mode: u8, site: u64) -> Outcome noalloc {
+    let cfg = config_of(ctx)
+    let id = handle & 0x07ffffffffffffff
+    let mut answer = denied()
+    if mode == 1u8 || mode == 2u8 {
+        let out = rt.load64(args + 8)
+        acquire(cfg)
+        let hello = lookup(cfg, id, 25)
+        if hello != 0 && out != 0 {
+            rt.copy(out, hello + 8 + (rt.u64(mode) - 1) * 24, 24)
+            answer = result(out, 0, rt.load64(out + 8))
+        }
+        release(cfg)
+    } else {
+        let record = detach(cfg, id, 25)
+        if record != 0 {
+            let socket = rt.load64(record + 56)
+            destroy(record)
+            let row = virtual_row(ctx, socket, 2, 8, 0)
+            if row != 0 {
+                rt.store64(row + 24, 4)
+                if mode == 3u8 || (mode == 4u8 && tls_valid_tickets(ctx, args)) {
+                    answer = tls_accept(ctx, socket, args, site, 0)
+                }
+                if answer.status != 0u8 || answer.error != 0 {
+                    hirsel_core_socket_drop(ctx, socket)
+                } else {
+                    rt.store32(row + 20, rt.load32(row + 20) | served_tls_flag())
+                }
+            }
+        }
+    }
+    answer
+}
+
+@private_kernel
+fn served_accept(
+    ctx: u64,
+    socket: u64,
+    args: u64,
+    wire: u64,
+    n: u64,
+    site: u64,
+) -> Outcome noalloc {
+    let owner = rt.stack_alloc(8, 8)
+    let row = virtual_row(ctx, socket, 2, 4, owner)
+    let chain = rt.load64(args + 8)
+    let data = c.calloc(1, tls_chain_size(chain))
+    if data == 0 {
+        result(0, 13, 0)
+    } else {
+        let packed = [data, tls_pack_chain(chain, data, true), 0]
+        let alpn = [wire, n, 0]
+        let fields = [rt.ptr(packed), rt.ptr(alpn), 0, rt.load64(rt.load64(args + 24) + 8)]
+        let profile = rt.load64(args + 56)
+        let words = [27, rt.load64(row + 8), rt.load64(rt.ptr(packed) + 8), n, 0, 0, profile, 0, 0]
+        let reply = rt.stack_alloc(56, 8)
+        let r = dispatch_until(
+            ctx,
+            rt.load64(owner),
+            6,
+            rt.ptr(words),
+            rt.ptr(fields),
+            reply,
+            rt.u8(rt.load64(args + 32)),
+            rt.load64(args + 40),
+            rt.load64(args + 48),
+            site,
+        )
+        let staged = rt.load64(rt.ptr(fields) + 16)
+        let answer = if r.status != 0u8 || r.error != 0 {
+            r
+        } else if rt.load64(reply) != 19 {
+            denied()
+        } else {
+            if profile != 0 {
+                rt.store64(args + 64, rt.load64(staged + 2))
+            }
+            result(socket, 0, r.value + rt.load64(reply + 16))
+        }
+        if staged != 0 {
+            c_void.hirsel_core_free(staged, 0)
+        }
+        c_void.free(data)
+        answer
+    }
+}

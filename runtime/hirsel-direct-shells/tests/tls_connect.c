@@ -99,6 +99,124 @@ static uint8_t server(Word ctx, Word *result, Word *input) {
     return 0;
 }
 
+typedef struct { Word value, error, written; uint8_t status, family; Word hi, lo; uint16_t port; } Address;
+extern Address hirsel_core_host_listen(Word, Word, uint8_t, Word, Word, uint16_t, uint16_t, Word);
+extern Address hirsel_core_host_accept(Word, Word, uint8_t, Word, Word, Word);
+extern Outcome hirsel_core_net_join(Word, Word, Word, Word);
+extern void hirsel_core_hostfile_drop(Word, Word);
+
+enum { SERVE, TICKETS, PROFILED, DECLINE, WRONG_USE, EXPIRED_HELLO, BAD_SNI, BAD_OFFER,
+       BAD_SELECTION, REJECT, SCENARIOS };
+
+static void released(Word ctx, Word port, Word socket, Word part) {
+    Word call = next(ctx, port, 8);
+    assert(word(ctx, call, 1) == socket && word(ctx, call, 2) == part);
+    assert(!ok(hirsel_core_port_reply(ctx, port, call, 0, 0,0,0,0,0,0,0)));
+}
+
+static uint8_t scripted_peer(Word ctx, Word *result, Word *input) {
+    Word port = *input, call = next(ctx, port, 2);
+    assert(!ok(hirsel_core_port_reply(ctx, port, call, 10, 7,0,0,0x7f000001,443,0,0)));
+    for (int i = 0; i < SCENARIOS; i++) {
+        call = next(ctx, port, 3);
+        assert(word(ctx, call, 1) == 7);
+        assert(!ok(hirsel_core_port_reply(ctx, port, call, 9, 77,0,0,0x7f000001,5000,0,0)));
+        if (i != EXPIRED_HELLO) {
+            call = next(ctx, port, 26);
+            assert(word(ctx, call, 1) == 77 && word(ctx, call, 2) == 65788);
+            Buffer name = text(i == BAD_SNI ? "Alpha.test" : "alpha.test");
+            Buffer alpn = text(i == BAD_OFFER ? "\003h2" : "\002h2\010http/1.1");
+            assert(ok(hirsel_core_port_fill(ctx, port, call, &name, 0)) == name.len);
+            assert(ok(hirsel_core_port_fill(ctx, port, call, &alpn, 0)) == alpn.len);
+            Outcome reply = hirsel_core_port_reply(ctx, port, call, 3, name.len,0,0,0,0,0,0);
+            if (i == BAD_SNI || i == BAD_OFFER) {
+                Word causes = hirsel_core_causes_take(ctx);
+                assert(reply.status && causes);
+                hirsel_core_causes_drop(causes);
+            } else assert(!ok(reply));
+        }
+        if (i <= PROFILED || i == BAD_SELECTION || i == REJECT) {
+            call = next(ctx, port, 27);
+            assert(word(ctx, call, 1) == 77 && word(ctx, call, 2) == 14 && word(ctx, call, 3) == 12);
+            for (Word j = 4; j < 11; j++) assert(word(ctx, call, j) == (j == 6 && i == PROFILED ? 0x101 : 0));
+            field(ctx, call, 1, "\x0a\0\0\0\x30\x08\x30\0\x30\0\x03\x02\0\1", 14);
+            field(ctx, call, 2, "\010http/1.1\002h2", 12);
+            if (i == PROFILED) {
+                uint16_t receipt[] = {0x101,0x304,0x11ec,0x1302,3};
+                Buffer data = {receipt,10,0};
+                assert(ok(hirsel_core_port_fill(ctx, port, call, &data, 0)) == 10);
+            }
+            Outcome reply = i == REJECT ? hirsel_core_port_reply(ctx, port, call, 1,9,7,0,0,0,0,0) :
+                hirsel_core_port_reply(ctx, port, call, 19,1,i == BAD_SELECTION ? 2 : 1,0,0,0,0,0);
+            if (i == BAD_SELECTION) {
+                Word causes = hirsel_core_causes_take(ctx);
+                assert(reply.status && causes);
+                hirsel_core_causes_drop(causes);
+            } else assert(!ok(reply));
+        }
+        if (i <= PROFILED) {
+            released(ctx, port, 77, 1);
+            released(ctx, port, 77, 2);
+        } else released(ctx, port, 77, 0);
+    }
+    released(ctx, port, 7, 0);
+    *result = SCENARIOS;
+    return 0;
+}
+
+static void served_listener(Word ctx, Word net, Word port, Word clock) {
+    Value v = {8,8,8,0};
+    Spawn s = hirsel_core_spawn(ctx, 10, 65536, &port, scripted_peer, (Layout){v,v}, 0);
+    assert(s.task && !s.status);
+    Address listener = hirsel_core_host_listen(ctx, net, 0,0,0x7f000001,443,4,0);
+    assert(!listener.error && !listener.status);
+    for (int i = 0; i < SCENARIOS; i++) {
+        Address a = hirsel_core_host_accept(ctx, listener.value, 0,0,0,0);
+        assert(!a.status && !a.error);
+        Word input[] = {a.value, 1, clock, i == EXPIRED_HELLO ? 10 : 1000};
+        Outcome hello = hirsel_core_host_io(ctx, 224, 0, input, 0, 0);
+        if (i == EXPIRED_HELLO || i == BAD_SNI || i == BAD_OFFER) {
+            assert(!hello.status && hello.error == (i == EXPIRED_HELLO ? 6u : 5u));
+            continue;
+        }
+        Buffer b = {0};
+        Word h = ok(hello), view[] = {h, (Word)&b};
+        assert(h && hirsel_core_net_split(ctx, a.value, 0).error == 1);
+        assert(ok(hirsel_core_host_io(ctx, 224, 0, view, 1, 0)) == (Word)&b);
+        assert(b.len == 10 && !b.cap && !memcmp(b.data, "alpha.test", 10));
+        assert(ok(hirsel_core_host_io(ctx, 224, 0, view, 2, 0)) == (Word)&b);
+        Buffer **items = b.data;
+        assert(b.len == 2 && !b.cap && items[0]->len == 2 && !memcmp(items[0]->data, "h2", 2));
+        assert(items[1]->len == 8 && !memcmp(items[1]->data, "http/1.1", 8));
+        if (i == DECLINE) {
+            hirsel_core_hostfile_drop(ctx, h);
+        } else {
+            Buffer cert = {"\x30\x08\x30\0\x30\0\x03\x02\0\1",10,0}, *parts[] = {&cert};
+            Buffer chain = {parts,1,0}, material = text("key"), policy = text(i == WRONG_USE ? "mac" : "tls_serve");
+            Word key = ok(hirsel_core_secret_seal(ctx, &material, &policy, 0));
+            Buffer h2 = text("h2"), http = text("http/1.1"), *list[] = {&http, &h2};
+            Buffer alpn = {list,2,0}, keys = {0};
+            Word args[] = {h,(Word)&chain,key,(Word)&alpn,1,clock,1000,i == PROFILED ? 0x101 : 0,0,(Word)&keys};
+            Outcome r = hirsel_core_host_io(ctx, 224, 0, args, i == TICKETS ? 4 : 3, 0);
+            hirsel_core_secret_drop(ctx, key);
+            if (i <= PROFILED) {
+                assert(ok(r) == a.value && r.written == 2);
+                assert(args[8] == (i == PROFILED ? UINT64_C(0x0003130211ec0304) : 0));
+                Outcome halves = hirsel_core_net_split(ctx, r.value, 0);
+                assert(hirsel_core_net_join(ctx, ok(halves), halves.written, 0).error == 1);
+                hirsel_core_socket_drop(ctx, halves.value);
+                hirsel_core_socket_drop(ctx, halves.written);
+            } else assert(!r.status && r.error == (i == WRONG_USE ? 1 : i == REJECT ? TLS(7) : 5));
+        }
+        assert(hirsel_core_host_io(ctx, 224, 0, view, 1, 0).error == 1);
+        hirsel_core_hostfile_drop(ctx, h);
+    }
+    hirsel_core_socket_drop(ctx, listener.value);
+    Word done = 0;
+    Join j = hirsel_core_join(ctx, s.task, &done, 0);
+    assert(!j.status && !j.kind && !j.causes && done == SCENARIOS);
+}
+
 static Word narrow(Word ctx, Word net, char *pattern, Word port, unsigned char *pin) {
     Buffer names = text(pattern), digest = {pin, 32, 0};
     Word row[15] = {1, (Word)&names, port, port, pin != NULL, (Word)&digest};
@@ -165,6 +283,7 @@ static uint8_t exercise(Word ctx, Word cfg, Word out) {
     Word done = 0;
     Join j = hirsel_core_join(ctx, s.task, &done, 0);
     assert(!j.status && !j.kind && !j.causes && done == END);
+    served_listener(ctx, net, port.written, clock);
     return 0;
 }
 

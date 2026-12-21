@@ -20,33 +20,54 @@ fn tls_sni(stream: u64, ext: u64) -> bool noalloc {
 }
 
 @private_kernel
+fn tls_offer_count(data: u64, n: u64) -> u64 noalloc {
+    let mut i = 0
+    let mut count = 0
+    while i < n && count != 65536 {
+        let size = rt.load8(data + i)
+        if size == 0 || size >= n - i {
+            count = 65536
+        } else {
+            i = i + size + 1
+            count = count + 1
+        }
+    }
+    count
+}
+
+@private_kernel
+fn tls_offer_table(offers: u64, count: u64, data: u64) noalloc {
+    let mut p = data
+    let mut i = 0
+    while i < count {
+        let item = offers + count * 8 + i * 24
+        rt.store64(offers + i * 8, item)
+        rt.store64(item, p + 1)
+        rt.store64(item + 8, rt.load8(p))
+        rt.store64(item + 16, 0)
+        p = p + 1 + rt.load8(p)
+        i = i + 1
+    }
+}
+
+@private_kernel
 fn tls_offer_views(stream: u64, ext: u64) -> bool noalloc {
     let s = rt.borrow_mut(TlsStream, stream)
     let n = number(ext, 2)
-    let end = ext + 2 + n
-    let mut ok = n >= 4 && number(ext + 2, 2) == n - 2
-    let mut p = ext + 4
-    while ok && p < end {
-        let size = rt.load8(p)
-        ok = size > 0 && size < end - p
-        p = p + size + 1
-        s.count = s.count + 1
-    }
-    if ok {
-        s.offers = c.calloc(s.count, 32)
-        ok = s.offers != 0
-        p = ext + 4
-        let mut i = 0
-        while ok && i < s.count {
-            let item = s.offers + s.count * 8 + i * 24
-            rt.store64(s.offers + i * 8, item)
-            rt.store64(item, p + 1)
-            rt.store64(item + 8, rt.load8(p))
-            p = p + 1 + rt.load8(p)
-            i = i + 1
+    if n < 4 || number(ext + 2, 2) != n - 2 {
+        false
+    } else {
+        s.count = tls_offer_count(ext + 4, n - 2)
+        if s.count == 65536 {
+            false
+        } else {
+            s.offers = c.calloc(s.count, 32)
+            if s.offers != 0 {
+                tls_offer_table(s.offers, s.count, ext + 4)
+            }
+            s.offers != 0
         }
     }
-    ok
 }
 
 @private_kernel
@@ -119,7 +140,7 @@ fn tls_hello(ctx: u64, args: u64, site: u64) -> Outcome noalloc {
 @private_kernel
 fn tls_hello_slot(ctx: u64, handle: u64) -> u64 noalloc {
     let socket = handle & 0x0fffffffffffffff
-    if handle >> 60 != 1 || (socket & 3) != 0 {
+    if handle >> 59 != 2 || (socket & 3) != 0 {
         0
     } else {
         let row = tls_row(ctx, socket, 8)
@@ -133,11 +154,15 @@ fn tls_hello_slot(ctx: u64, handle: u64) -> u64 noalloc {
 
 @private_kernel
 pub fn hirsel_core_tls_hello_drop(ctx: u64, handle: u64) noalloc {
-    let stream = tls_hello_slot(ctx, handle)
-    let socket = handle & 0x0fffffffffffffff
-    if stream != 0 && transition(ctx, socket, 8, 4) {
-        tls_alert(stream, false, 112)
-        hirsel_core_live_socket_drop(ctx, socket)
+    if handle >> 59 == 3 {
+        let dropped = served_hello_finish(ctx, handle, 0, 0u8, 0)
+    } else {
+        let stream = tls_hello_slot(ctx, handle)
+        let socket = handle & 0x0fffffffffffffff
+        if stream != 0 && transition(ctx, socket, 8, 4) {
+            tls_alert(stream, false, 112)
+            hirsel_core_live_socket_drop(ctx, socket)
+        }
     }
 }
 
@@ -404,6 +429,8 @@ fn tls_accept(ctx: u64, stream: u64, args: u64, site: u64, keys: u64) -> Outcome
     rt.store64(args + 64, 0)
     let check = if kind > 1 {
         denied()
+    } else if stream >> 63 != 0 {
+        result(0, 0, 0)
     } else {
         net_deadline(ctx, rt.u8(kind), clock, rt.load64(args + 48), site)
     }
@@ -417,18 +444,22 @@ fn tls_accept(ctx: u64, stream: u64, args: u64, site: u64, keys: u64) -> Outcome
         tls_failure(11)
     } else {
         let n = tls_offers(rt.load64(args + 24), wire)
-        let scalar = rt.stack_alloc(96, 8)
-        let scheme = tls_scalar(ctx, chain, key, scalar)
-        let io = [ctx, stream, kind, clock, rt.load64(args + 48), site, 0, 0]
-        let answer = if n > 4096 {
+        if n > 4096 {
             tls_failure(2)
-        } else if scheme == 0 {
-            tls_failure(8)
+        } else if stream >> 63 != 0 {
+            served_accept(ctx, stream, args, wire, n, site)
         } else {
-            tls_negotiate(rt.ptr(io), args, scheme, scalar, wire, n, keys)
+            let scalar = rt.stack_alloc(96, 8)
+            let scheme = tls_scalar(ctx, chain, key, scalar)
+            let io = [ctx, stream, kind, clock, rt.load64(args + 48), site, 0, 0]
+            let answer = if scheme == 0 {
+                tls_failure(8)
+            } else {
+                tls_negotiate(rt.ptr(io), args, scheme, scalar, wire, n, keys)
+            }
+            rt.wipe(scalar, 96)
+            answer
         }
-        rt.wipe(scalar, 96)
-        answer
     }
 }
 
@@ -436,8 +467,12 @@ fn tls_accept(ctx: u64, stream: u64, args: u64, site: u64, keys: u64) -> Outcome
 pub fn hirsel_core_tls_server(ctx: u64, args: u64, mode: u8, site: u64) -> Outcome noalloc {
     if args == 0 || mode > 4u8 {
         denied()
+    } else if mode == 0u8 && rt.load64(args) >> 63 != 0 {
+        served_hello(ctx, args, site)
     } else if mode == 0u8 {
         tls_hello(ctx, args, site)
+    } else if rt.load64(args) >> 59 == 3 {
+        served_hello_finish(ctx, rt.load64(args), args, mode, site)
     } else {
         let stream = tls_hello_slot(ctx, rt.load64(args))
         let socket = rt.load64(args) & 0x0fffffffffffffff
