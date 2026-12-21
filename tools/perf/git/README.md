@@ -1,6 +1,6 @@
 # Git process measurements
 
-Build `compiler/hirsel-git-cli` and `tools/perf/git` with `hirsel build PACKAGE --release -o OUTPUT` into separate executables. The second program prepares inputs and verifies outputs outside the timed interval. The catalog rows under `suites/git` are manual comparisons. Keep a separate series per host, CPU, kit, reader version and physical input. The metadata reader verifies complete objects. This work does not measure a retained library handle or a header-only read.
+Build `compiler/hirsel-git-cli` and `tools/perf/git` with `hirsel build PACKAGE --release -o OUTPUT` into separate executables. The second program prepares inputs and verifies outputs outside the timed interval. Its `reach` operation is timed separately for the two internal helper workloads. The catalog rows under `suites/git` are manual comparisons. Keep a separate series per host, CPU, kit, reader version and physical input. The metadata reader verifies complete objects. This work does not measure a retained library handle or a header-only read.
 
 ## Enumeration
 
@@ -44,6 +44,12 @@ For the shared-history case run `for-each-ref --contains=refs/contains-perf-base
 For the three ahead and behind comparisons use `--format='%(ahead-behind:HEAD)'` with `for-each-ref --stdin` and the saved input names, `branch -l` with the 50 branch names and `tag -l` with the 50 tag names. Expect 50 lines. Each has two decimal counts separated by one space, starting with `0 0` and ending with `5 8320`.
 
 For the two base comparisons use `for-each-ref --stdin` with the same input and `--format='%(is-base:HEAD)'` or `--format='%(is-base:refs/heads/disjoint-base)'`. The first output has `(HEAD)` on its first line and 49 empty lines. The second has 50 empty lines. Compare all bytes including the final LF.
+
+### Ordered first-parent candidates
+
+The two p1500 test-tool rows use the fixture program's `reach` operation in the bare repository. Prepare both streams outside the timer. Write `A:HEAD` and then 50 lines starting with `X:`, each followed immediately by a candidate name and LF. For the refs row use the saved full names in reverse byte order. For the tags row use the corresponding short names `tag-49` through `tag-00`.
+
+Time one complete process per input including resolution, tag peeling, first-parent selection and writing the result. The answer is the zero-based input position of the selected candidate, or −1 for disjoint history. Both streams must produce `get_branch_base_for_tip(A,X):49` followed by LF. Confirm the selected ref independently using Git 2.53.0 with `for-each-ref --format='%(refname) %(is-base:HEAD)' --stdin` and the saved full names. Map the marked ref back to its input position. Only report an upstream timing when the pinned Git build supplies `test-tool reach get_branch_base_for_tip` for the same input.
 
 ## Windows
 
