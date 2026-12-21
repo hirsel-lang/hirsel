@@ -1,4 +1,5 @@
 struct RoomWait { next: u64, channel: u64, unit: u64, room: u64, state: u64, watch: u64 }
+struct RoomTicket { row: RoomWait, ctx: u64, word: Inline[u64,3] }
 
 @private_kernel
 pub fn hirsel_core_shared_note(channel: u64, note: u64) -> bool noalloc {
@@ -25,6 +26,23 @@ fn enqueue_room(p: u64, at: u64) noalloc {
     rt.store64(at + rt.offset_of(RoomWait, state), 1)
 }
 
+// A stack sender has no channel reference in its ticket.
+// A shared reservation must block even a smaller send behind it.
+@private_kernel
+fn wake_room(p: u64) noalloc {
+    let closed = rt.load64(p + 8) == 0
+    let mut at = rt.load64(p + 104)
+    while at != 0 {
+        let w = rt.borrow(RoomWait, at)
+        if w.channel == 0 && (closed || (hirsel_core_channel_depth(p) < rt.load64(p + 16)
+            && w.room <= rt.load64(p + 80))) {
+            let word = at + rt.offset_of(RoomTicket, word)
+            if rt.atomic_load64(word, Acquire) == 0 { signal_predicate(rt.load64(at + rt.offset_of(RoomTicket, ctx)), word) }
+        }
+        at = if closed { w.next } else { 0 }
+    }
+}
+
 // The connection lock covers both admission and reservation consumption.
 // A stack ticket names a waiting send. Only a delivered reservation (3)
 // can be consumed by a different ticket in the same unit.
@@ -38,9 +56,9 @@ fn send_order(ctx: u64, p: u64, ticket: u64, cost: u64) -> bool noalloc {
             rt.store64(p + 104, w.next)
             w.state = 0
             if at != ticket {
-                // A consumed reservation must no longer keep the last client alive.
+                // Both endpoints are live and we already hold the ring lock.
                 w.channel = 0
-                release_channel(p)
+                if hirsel_core_arc_decrement_for_replay(p) { stop(102) }
             }
         }
         allowed
@@ -75,7 +93,10 @@ pub fn hirsel_core_shared_local(ctx: u64, op: u64, arg: u64, room: u64) -> u64 n
         if p != 0 {
             lock(p + 64)
             if op == 23 {
-                if w.watch != 0 { unwatch(p) } else { unlink_request(p + 104, arg) }
+                if w.watch != 0 { unwatch(p) } else {
+                    unlink_request(p + 104, arg)
+                    wake_room(p)
+                }
             } else if w.watch != 0 {
                 if w.state == 1 || rt.atomic_load64(p, Acquire) == 1 { ready = 1 }
             } else {

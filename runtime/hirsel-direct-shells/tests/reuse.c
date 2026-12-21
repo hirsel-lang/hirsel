@@ -1,0 +1,210 @@
+#define _GNU_SOURCE
+#include "../../include/hirsel_core_rt_tasks.h"
+#include "../../include/hirsel_core_rt_host.h"
+#include <assert.h>
+#include <stdio.h>
+#include <string.h>
+#include <time.h>
+#include <unistd.h>
+
+typedef HirselCoreContext Context;
+typedef HirselCoreChannel Channel;
+typedef uintptr_t Word;
+typedef struct { Word first, second; } Pair;
+typedef struct { uint8_t kind, status; } Send;
+extern HirselCoreChannelNew hirsel_core_conn_new(Context *, Word, Word, Word *, Word, Word);
+extern Pair hirsel_core_conn_receive_until(Context *, Channel *, void *, uint8_t, Word, Word, Word);
+extern Pair hirsel_core_conn_receive(Context *, Channel *, void *, Word, bool);
+extern Send hirsel_core_conn_send(Context *, Channel *, void *, Word, bool);
+extern void hirsel_core_client_drop(Context *, Channel *);
+extern uint8_t hirsel_core_inbox_drop(Context *, Channel *);
+extern bool hirsel_core_direct_yield(Context *);
+
+static Word nanos(clockid_t clock) {
+    struct timespec t;
+    assert(!clock_gettime(clock, &t));
+    return (Word)t.tv_sec * 1000000000 + t.tv_nsec;
+}
+
+static HirselCoreTask *spawn(Context *ctx, HirselCoreTaskBody body, Word arg) {
+    HirselCoreValueLayout word = {8, 8, 8, NULL};
+    HirselCoreSpawn s = hirsel_core_spawn(ctx, 10, 262144, &arg, body,
+                                         (HirselCoreTaskLayout){word, word}, 0);
+    assert(s.task && !s.status);
+    return s.task;
+}
+
+static Word join(Context *ctx, HirselCoreTask *task) {
+    Word result = 0;
+    HirselCoreJoin j = hirsel_core_join(ctx, task, &result, 0);
+    assert(!j.kind && !j.status && !j.causes);
+    return result;
+}
+
+static uint8_t request(Context *ctx, void *result, void *input) {
+    const Word sizes[] = {64, 256, 512, 513, 4000, 4096, 8192, 16384, 32768, 65536};
+    for (size_t i = 0; i < sizeof sizes / sizeof *sizes; ++i) {
+        Word n = sizes[i];
+        assert(hirsel_core_limit_enter(ctx, n).pointer);
+        HirselCoreAllocation a = hirsel_core_alloc(ctx, NULL, n, 32, n, false, 0);
+        assert(a.pointer && !((Word)a.pointer & 31));
+        for (Word j = 0; j < n; ++j) assert(!((unsigned char *)a.pointer)[j]);
+        memset(a.pointer, 0xad, n);
+        HirselCoreAllocation over = hirsel_core_frame_admit(ctx, 1, false);
+        assert(!over.pointer && !over.capacity.available && over.capacity.requested == 1);
+        hirsel_core_free(a.pointer, n);
+        assert(hirsel_core_frame_admit(ctx, n, false).pointer);
+        hirsel_core_frame_refund(ctx, n);
+        hirsel_core_limit_exit(ctx);
+    }
+    *(Word *)result = *(Word *)input + 1;
+    return 0;
+}
+
+static uint8_t receive(Context *ctx, void *result, void *input) {
+    Word value = 0;
+    Pair r = hirsel_core_conn_receive(ctx, (Channel *)*(Word *)input, &value, 0, true);
+    if (r.first == 256) return 1;
+    assert(r.first <= 1);
+    *(Word *)result = r.first ? 0 : value;
+    return 0;
+}
+
+static uint8_t send_word(Context *ctx, void *result, void *input) {
+    Word value = 23;
+    Send r = hirsel_core_conn_send(ctx, (Channel *)*(Word *)input, &value, 0, true);
+    *(Word *)result = r.kind;
+    return r.status;
+}
+
+static HirselCoreTask *blocked(Context *ctx, HirselCoreTaskBody body, Channel *end) {
+    HirselCoreTask *t = spawn(ctx, body, (Word)end);
+    assert(hirsel_core_direct_yield(ctx));
+    Word out;
+    assert(hirsel_core_try_join(ctx, t, &out).kind == 3);
+    return t;
+}
+
+static void wakeups(Context *ctx, HirselCoreChannelNew c) {
+    Word value = 17, out = 0;
+    assert(!hirsel_core_task_drop(ctx, blocked(ctx, receive, c.receiver)));
+    HirselCoreTask *rx = blocked(ctx, receive, c.receiver);
+    assert(!hirsel_core_conn_send(ctx, c.sender, &value, 0, false).kind);
+    assert(join(ctx, rx) == value);
+    assert(!hirsel_core_conn_send(ctx, c.sender, &value, 0, false).kind);
+    HirselCoreTask *first = blocked(ctx, send_word, c.sender);
+    HirselCoreTask *second = blocked(ctx, send_word, c.sender);
+    assert(!hirsel_core_task_drop(ctx, first));
+    assert(!hirsel_core_conn_receive(ctx, c.receiver, &out, 0, false).first && out == value);
+    assert(!join(ctx, second));
+    assert(!hirsel_core_conn_receive(ctx, c.receiver, &out, 0, false).first && out == 23);
+    rx = blocked(ctx, receive, c.receiver);
+    hirsel_core_client_drop(ctx, c.sender);
+    assert(!join(ctx, rx));
+    assert(!hirsel_core_inbox_drop(ctx, c.receiver));
+
+    Word cross[] = {8, 0, 0};
+    c = hirsel_core_conn_new(ctx, 1, 0, cross, 8, 0);
+    assert(c.sender && !c.status);
+    assert(!hirsel_core_conn_send(ctx, c.sender, &value, 0, false).kind);
+    first = blocked(ctx, send_word, c.sender);
+    second = blocked(ctx, send_word, c.sender);
+    assert(!hirsel_core_inbox_drop(ctx, c.receiver));
+    assert(join(ctx, first) == 1 && join(ctx, second) == 1);
+    hirsel_core_client_drop(ctx, c.sender);
+}
+
+static uint8_t send_buffer(Context *ctx, void *result, void *input) {
+    Word buffer[] = {(Word)"data", 4, 0};
+    Send r = hirsel_core_conn_send(ctx, (Channel *)*(Word *)input, buffer, 0, true);
+    *(Word *)result = r.kind;
+    return r.status;
+}
+
+static void budget_wait(Context *ctx) {
+    Word row[] = {0, 0, 1, 1}, cross[] = {24, (Word)row, 1};
+    HirselCoreChannelNew c = hirsel_core_conn_new(ctx, 2, 8, cross, 24, 0);
+    assert(c.sender && !c.status);
+    Word buffer[] = {(Word)"full", 4, 0}, out[3];
+    assert(!hirsel_core_conn_send(ctx, c.sender, buffer, 0, false).kind);
+    HirselCoreTask *t = blocked(ctx, send_buffer, c.sender);
+    for (unsigned i = 0; i < 2; ++i) {
+        if (i) assert(!join(ctx, t));
+        assert(!hirsel_core_conn_receive(ctx, c.receiver, out, 0, false).first);
+        assert(out[1] == 4 && out[2] == 4 && !memcmp((void *)out[0], i ? "data" : "full", 4));
+        hirsel_core_free((void *)out[0], 8);
+    }
+    hirsel_core_client_drop(ctx, c.sender);
+    assert(!hirsel_core_inbox_drop(ctx, c.receiver));
+}
+
+static uint8_t supply(Context *ctx, void *result, void *input) {
+    HirselCoreHostOutcome port = hirsel_core_provide_net(ctx, *(Word *)input, 0);
+    assert(port.value && port.written && !port.status);
+    *(Word *)result = port.written;
+    return 0;
+}
+
+static void port_limits(Context *ctx) {
+    const Word room = 131072, cost = room + 32;
+    assert(hirsel_core_limit_enter(ctx, 300000).pointer);
+    Word stale = 0;
+    for (unsigned i = 0; i < 8; ++i) {
+        Word handle = join(ctx, spawn(ctx, supply, room));
+        assert(handle && handle != stale);
+        stale = handle;
+        assert(hirsel_core_limit_enter(ctx, cost).pointer);
+        HirselCoreHostOutcome live = hirsel_core_provide_net(ctx, room, 0);
+        assert(live.written && live.written != stale);
+        assert(hirsel_core_port_next(ctx, stale, 19).status == 1);
+        HirselCoreCauseCell *causes = hirsel_core_causes_take(ctx);
+        assert(causes && hirsel_core_cause_kind(hirsel_core_cause_value(causes)) == 1);
+        hirsel_core_causes_drop(causes);
+        assert(!hirsel_core_port_next(ctx, live.written, 0).status);
+        hirsel_core_hostfile_drop(ctx, live.written);
+        assert(!hirsel_core_frame_admit(ctx, 1, false).pointer);
+        hirsel_core_limit_exit(ctx);
+        assert(hirsel_core_frame_admit(ctx, 300000, false).pointer);
+        hirsel_core_frame_refund(ctx, 300000);
+    }
+    hirsel_core_limit_exit(ctx);
+}
+
+static uint8_t exercise(Context *ctx, const HirselCoreProcessConfig *cfg, HirselCoreMainResult *out) {
+    assert(cfg && out);
+    assert(join(ctx, spawn(ctx, request, 0)) == 1);
+    assert(write(2, "warm\n", 5) == 5);
+    for (Word i = 1; i <= 100; ++i) assert(join(ctx, spawn(ctx, request, i)) == i + 1);
+    assert(write(2, "idle\n", 5) == 5);
+    Word cross[] = {8, 0, 0}, value = 0;
+    HirselCoreChannelNew c = hirsel_core_conn_new(ctx, 1, 0, cross, 8, 0);
+    assert(c.sender && !c.status);
+    HirselCoreChannelNew peers = hirsel_core_conn_new(ctx, 1, 0, cross, 8, 0);
+    HirselCoreChannelNew full = hirsel_core_conn_new(ctx, 1, 0, cross, 8, 0);
+    assert(peers.sender && full.sender);
+    HirselCoreTask *rx = blocked(ctx, receive, peers.receiver);
+    assert(!hirsel_core_conn_send(ctx, full.sender, &value, 0, false).kind);
+    HirselCoreTask *tx = blocked(ctx, send_word, full.sender);
+    Word cpu = nanos(CLOCK_THREAD_CPUTIME_ID), start = nanos(CLOCK_MONOTONIC);
+    Pair r = hirsel_core_conn_receive_until(ctx, c.receiver, &value, 1, 0, start + 100000000, 0);
+    Word elapsed = nanos(CLOCK_MONOTONIC) - start;
+    cpu = nanos(CLOCK_THREAD_CPUTIME_ID) - cpu;
+    assert(r.first == 3 && elapsed >= 100000000);
+    printf("idle wall %lu ns, CPU %lu ns\n", elapsed, cpu);
+    assert(write(2, "awake\n", 6) == 6);
+    hirsel_core_client_drop(ctx, peers.sender);
+    assert(!join(ctx, rx));
+    assert(!hirsel_core_inbox_drop(ctx, peers.receiver));
+    assert(!hirsel_core_inbox_drop(ctx, full.receiver));
+    assert(join(ctx, tx) == 1);
+    hirsel_core_client_drop(ctx, full.sender);
+    wakeups(ctx, c);
+    budget_wait(ctx);
+    port_limits(ctx);
+    return 0;
+}
+
+int main(void) {
+    HirselCoreOsConfig input = {.root_limit = 1UL << 20};
+    assert(!hirsel_core_os_run_with_sources(&input, NULL, NULL, exercise));
+}

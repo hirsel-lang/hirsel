@@ -1,14 +1,9 @@
-// A served port is a core-rt Cell in the scheduler's provider list. Its
-// address stays live until root teardown, just like a ClockHand.
+// Plain capabilities can outlive their funding limit. Preserve a unique
+// closed designation in the run registry, separate from the port room.
 @private_kernel
 pub fn hirsel_core_served_cell(ctx: u64, kind: u64, n: u64, size: u64) -> Outcome noalloc {
     let overflow = n > 0x7fffffffffffff00
-    // Keep the Net snapshot outside the advertised socket and staging budget.
-    let extent = if kind == 6 {
-        ((n + 7) & 0xfffffffffffffff8) + 72
-    } else {
-        n
-    }
+    let extent = if kind == 6 { 72 } else { 0 }
     let r = hirsel_core_alloc(ctx, 0, bytes[Cell] + extent, 8, 32 + n, overflow, 0u8)
     if r.ptr == 0 {
         outcome(0, r.available, 0u8)
@@ -20,10 +15,14 @@ pub fn hirsel_core_served_cell(ctx: u64, kind: u64, n: u64, size: u64) -> Outcom
         p.id = r.ptr
         p.hand = r.ptr
         p.a = n
+        let payer = rt.load64(ctx)
+        p.older = rt.load64(payer + 64)
+        rt.store64(payer + 64, r.ptr)
+        if kind <= 7 && n != 0 { p.slots = block(ctx, 0, n, 8, 0) }
         if kind == 5 {
             p.dir_rights = size & 15
         } else if kind == 6 {
-            p.b = r.ptr + bytes[Cell] + extent - 72
+            p.b = r.ptr + bytes[Cell]
             rt.zero(p.b, 72)
         } else {
             p.b = size
@@ -34,6 +33,35 @@ pub fn hirsel_core_served_cell(ctx: u64, kind: u64, n: u64, size: u64) -> Outcom
         rt.store64(root + 336, r.ptr)
         unlock(root + 352)
         outcome(r.ptr, r.ptr, 0u8)
+    }
+}
+
+@private_kernel
+fn withdraw_scope(ctx: u64, payer: u64) noalloc {
+    withdraw_processes(ctx, payer)
+    let account = if payer == 0 { rt.load64(ctx) } else { payer }
+    let mut at = rt.load64(account + 64)
+    rt.store64(account + 64, 0)
+    while at != 0 {
+        let p = rt.borrow_mut(Cell, at)
+        let mutex = rt.load64(ctx + 344) + 352
+        lock(mutex)
+        rt.atomic_store64(at + rt.offset_of(Cell, closed), 2, Release)
+        // Published handles may still borrow rows for their close notices.
+        // Leave those rows attached until run teardown.
+        let mut slots = 0
+        if p.length == 0 && p.pending == 0 && p.held == 0 {
+            slots = p.slots
+            p.slots = 0
+            if p.kind == 5 || p.kind == 7 { p.b = 0 }
+        }
+        unlock(mutex)
+        if slots != 0 { discard(slots) }
+        hirsel_core_refund(account, rt.load64(at - 16))
+        rt.store64(at - 16, 0)
+        rt.store64(at - 8, 0)
+        at = p.older
+        progress(ctx)
     }
 }
 
@@ -52,6 +80,9 @@ pub fn hirsel_core_port_next(ctx: u64, hand: u64, site: u64) -> Outcome noalloc 
     }
     if r.written != 0 {
         progress(ctx)
+    } else if r.status != 0u8 {
+        let p = cell_of(ctx, hand)
+        if p != 0 && rt.atomic_load64(p + 56, Acquire) == 2 { r.status = bounds(ctx, site) }
     }
     r
 }
@@ -128,6 +159,8 @@ fn serve_request(
         // already cancelled or expired send before publishing its designations.
         if cell.kind != kind {
             status = 2u8
+        } else if cell.closed == 2 && !(kind == 6 && rt.load64(words) == 8) {
+            status = bounds(ctx, site)
         } else if (kind == 6 || kind == 7) && cell.closed != 0 {
             status = 4u8
         } else if cell.closed != 0 {
@@ -293,7 +326,9 @@ fn serve_request(
                     }
                 }
                 if status == 0u8 {
-                    status = if (kind == 6 || kind == 7) && cell.closed != 0 {
+                    status = if cell.closed == 2 && !closing {
+                        bounds(ctx, site)
+                    } else if (kind == 6 || kind == 7) && cell.closed != 0 {
                         4u8
                     } else {
                         2u8
@@ -341,7 +376,7 @@ fn drop_withdrawn(p: u64) noalloc {
         if cell.kind == 7 {
             let mut offset = 0
             while offset < cell.b {
-                let notice = rt.load64(p + bytes[Cell] + offset + 16)
+                let notice = rt.load64(cell.slots + offset + 16)
                 if notice != 0 {
                     hirsel_core_free(notice, 0)
                 }
@@ -351,7 +386,7 @@ fn drop_withdrawn(p: u64) noalloc {
         if cell.kind == 6 {
             let mut i = 0
             while i < cell.length {
-                let slot = p + bytes[Cell] + i
+                let slot = cell.slots + i
                 if rt.load64(slot + 16) == 3 || rt.load64(slot + 16) == 4 {
                     let state = rt.load64(slot + 24)
                     hirsel_core_free(state, rt.load64(state - 16))
@@ -359,6 +394,7 @@ fn drop_withdrawn(p: u64) noalloc {
                 i = i + 32
             }
         }
+        if cell.slots != 0 { discard(cell.slots) }
         let mut pending = cell.pending
         while pending != 0 {
             let row = rt.borrow(RequestRow, pending)

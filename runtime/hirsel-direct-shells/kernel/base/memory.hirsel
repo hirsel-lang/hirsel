@@ -20,6 +20,93 @@ fn unlock(p: u64) noalloc { rt.atomic_store64(p, 0, Release) }
 @private_kernel
 fn aligned(p: u64, a: u64) -> u64 noalloc { (p + a - 1) & (0 - a) }
 
+// A root retains at most 16 mappings at each power of two from 4 to
+// 128 KiB, plus 16 guarded stacks with their writable pages discarded.
+struct PageBin { mutex: u64, count: u64, slots: Inline[u64,16] }
+
+@private_kernel
+fn page_bin(root: u64, index: u64) -> u64 noalloc {
+    binding_head(root) + 8 + index * bytes[PageBin]
+}
+
+@private_kernel
+fn page_class(n: u64) -> u64 noalloc {
+    let mut i = 0
+    while (4096 << i) < n { i = i + 1 }
+    i
+}
+
+@private_kernel
+fn take_mapping(root: u64, index: u64) -> u64 noalloc {
+    let bin = page_bin(root, index)
+    lock(bin)
+    let count = rt.load64(bin + 8)
+    let mut p = 0
+    if count != 0 {
+        rt.store64(bin + 8, count - 1)
+        p = rt.load64(bin + rt.offset_of(PageBin, slots) + (count - 1) * 8)
+    }
+    unlock(bin)
+    p
+}
+
+@private_kernel
+fn keep_mapping(root: u64, index: u64, p: u64) -> bool noalloc {
+    let bin = page_bin(root, index)
+    lock(bin)
+    let count = rt.load64(bin + 8)
+    if count < 16 {
+        rt.store64(bin + rt.offset_of(PageBin, slots) + count * 8, p)
+        rt.store64(bin + 8, count + 1)
+    }
+    unlock(bin)
+    count < 16
+}
+
+@private_kernel
+fn drain_mappings(root: u64) noalloc {
+    let mut i = 0
+    while i <= 6 {
+        let n = if i == 6 { rt.load64(root + 368) + guard_size() } else { 4096 << i }
+        let bin = page_bin(root, i)
+        let mut j = 0
+        while j < rt.load64(bin + 8) {
+            unmap(rt.load64(bin + rt.offset_of(PageBin, slots) + j * 8), n)
+            j = j + 1
+        }
+        i = i + 1
+    }
+}
+
+// A final refund or remote drop may outlive its originating run. Only
+// the currently bound task can give us a live cache on those paths.
+@private_kernel
+fn bound_root() -> u64 noalloc {
+    let ctx = rt.tls_get()
+    if ctx == 0 || (ctx & 1) != 0 { 0 } else { rt.load64(ctx + 344) }
+}
+
+@private_kernel
+fn acquire_pages(root: u64, n: u64) -> u64 noalloc {
+    if n > 131072 { pages(n) } else {
+        let i = page_class(n)
+        let p = if root == 0 { 0 } else { take_mapping(root, i) }
+        if p == 0 { pages(4096 << i) } else {
+            rt.zero(p, n)
+            p
+        }
+    }
+}
+
+@private_kernel
+fn release_pages(p: u64, n: u64) noalloc {
+    if n > 131072 { unmap(p, n) } else {
+        let root = bound_root()
+        let i = page_class(n)
+        if root == 0 || !keep_mapping(root, i, p) { unmap(p, 4096 << i) }
+    }
+}
+
 // One active 16 KiB slab per payload class (224, 256, 512). At most
 // 48 KiB of warm storage per context, apart from retired slabs still
 // pinned by live blocks. Keep the two extra heads after the idle task.
@@ -44,7 +131,7 @@ fn slab_head(ctx: u64, stride: u64) -> u64 noalloc {
 // observed size per 256-byte interval. Starts are at least 256 apart.
 @private_kernel
 fn fresh_slab(ctx: u64, head: u64, stride: u64) -> u64 noalloc {
-    let s = pages(16384)
+    let s = acquire_pages(rt.load64(ctx + 344), 16384)
     // Reserve the owner's pin and enough for any class (at most 63 slots).
     rt.store64(s, 64)
     rt.store64(s + 8, 64)
@@ -59,7 +146,7 @@ fn fresh_slab(ctx: u64, head: u64, stride: u64) -> u64 noalloc {
 @private_kernel
 fn release_slab(s: u64, pins: u64) noalloc {
     if rt.atomic_fetch_sub64(s, pins, AcqRel) == pins {
-        unmap(s, 16384)
+        release_pages(s, 16384)
     }
 }
 
@@ -129,6 +216,7 @@ fn slab_block(ctx: u64, n: u64, obs: u64) -> u64 noalloc {
     let mut slot = rt.load64(s + 16)
     if slot != 0 {
         rt.store64(s + 16, rt.load64(slot))
+        rt.zero(slot + 32, n)
     } else {
         if rt.load64(s + 24) + stride > 16384 {
             collect_slots(s, true)
@@ -153,7 +241,7 @@ fn large_block(n: u64, a: u64, obs: u64) -> u64 noalloc {
         stop(102)
     }
     let size = n + a + 48
-    let base = pages(size)
+    let base = acquire_pages(bound_root(), size)
     let p = aligned(base + 48, a)
     rt.store64(p - 48, obs)
     rt.store64(p - 40, n)
@@ -215,13 +303,13 @@ fn discard(p: u64) noalloc {
         if obs != 0 {
             release_block(obs, rt.load64(p - 40))
         }
-        unmap(s, n)
+        release_pages(s, n)
     }
 }
 
 @private_kernel
 fn funded(ctx: u64, n: u64, parent: u64) -> u64 noalloc {
-    let p = pages(64)
+    let p = acquire_pages(rt.load64(ctx + 344), 72)
     rt.store64(p, n)
     rt.store64(p + 16, ctx + 360)
     rt.store64(p + 40, ctx)
@@ -312,7 +400,7 @@ fn settle(first: u64, amount: u64, close: bool) noalloc {
         let closed = rt.load64(p + 24) != 0
         let dead = closed && rt.load64(p + 8) == 0
         unlock(p + 32)
-        if dead { unmap(p, 64) }
+        if dead { release_pages(p, 72) }
         p = if closed && n != 0 { parent } else { 0 }
     }
 }
@@ -345,16 +433,21 @@ pub fn hirsel_core_context_new(amount: u64) -> u64 noalloc {
 }
 
 @private_kernel
-fn new_context(amount: u64) -> u64 noalloc {
-    let ctx = pages(binding_head(0) + 8)
+fn init_context(ctx: u64, root: u64, amount: u64) noalloc {
+    rt.store64(ctx + 344, root)
     rt.store64(ctx, funded(ctx, amount, 0))
-    rt.store64(ctx + 344, ctx)
     rt.store64(ctx + 520, ctx)
     rt.store64(ctx + 408, rt.load64(ctx))
     rt.store64(ctx + 8, ctx + 416)
+    rt.store64(ctx + 16, 65536)
+}
+
+@private_kernel
+fn new_context(amount: u64) -> u64 noalloc {
+    let ctx = pages(page_bin(0, 7))
+    init_context(ctx, ctx, amount)
     let tag = rt.tls_get()
     rt.store64(ctx + 368, if (tag & 1) != 0 { tag - 1 } else { 16777216 })
-    rt.store64(ctx + 16, 65536)
     let got = entropy(ctx + 32)
     if got != 16 { stop(102) }
     let mut i = 64
@@ -379,7 +472,7 @@ pub fn hirsel_core_context_free(ctx: u64) noalloc {
     if rt.load64(ctx + 592) != 0 {
         c_void.hirsel_core_shared_poll(ctx, true)
     }
-    withdraw_processes(ctx, 0)
+    withdraw_scope(ctx, 0)
     retire_readers(ctx)
     finish_instances(ctx)
     if rt.load64(ctx + 344) == ctx {
@@ -434,7 +527,13 @@ pub fn hirsel_core_context_free(ctx: u64) noalloc {
         rt.store64(rt.load64(ctx + 472) + rt.offset_of(TestRun, available), rt.load64(p))
     }
     settle(p, 0, true)
-    unmap(ctx, binding_head(0) + 8)
+    if rt.load64(ctx + 344) == ctx {
+        drain_mappings(ctx)
+        unmap(ctx, page_bin(0, 7))
+    } else {
+        rt.wipe(ctx + 32, 96)
+        release_pages(ctx, binding_head(0) + 8)
+    }
 }
 
 @private_kernel
@@ -457,7 +556,7 @@ pub fn hirsel_core_limit_enter(ctx: u64, n: u64) -> Allocation noalloc {
 @private_kernel
 pub fn hirsel_core_limit_exit(ctx: u64) noalloc {
     let p = rt.load64(ctx)
-    withdraw_processes(ctx, p)
+    withdraw_scope(ctx, p)
     rt.store64(ctx, rt.load64(p + 56))
     rt.store64(ctx + 144, rt.load64(ctx + 144) - 1)
     settle(p, 0, true)
