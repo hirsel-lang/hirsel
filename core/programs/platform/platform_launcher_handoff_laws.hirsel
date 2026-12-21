@@ -1,0 +1,152 @@
+fn link_starts(reqs: List[launcher.Request]) -> List[(String, u64, u64)] {
+    let mut out: List[(String, u64, u64)] = list.new()
+    for q in reqs {
+        if let StartLink(listen, node, incarnation, _) = q {
+            list.push(mut out, (string.from(listen), node, incarnation))
+        }
+    }
+    take out
+}
+
+fn link_exit(incarnation: u64, code: i32) -> launcher.Event {
+    LinkEnded(
+        incarnation,
+        launcher.End(
+            status: Code(code),
+            report: Some(None),
+            readable: false,
+            oom_kills: None,
+            ordered_stop: false,
+        ),
+    )
+}
+
+fn link_missing(mut r: Rig) -> bool waits {
+    let NodeAnswer(row) = observe_as(mut r, Uid(1001u32), NodeAsk) else {
+        fail("the host did not describe its node")
+    }
+    row.link_identity_missing
+}
+
+@test
+fn ended_fleet_link_starts_again(c: Clock, rnd: Random) -> Result[(), ()] waits {
+    let mut r = rig(c, rnd, 16u64)
+    must(enroll(mut r.h, 7u64, join_seed()), "enroll")
+    r.h.policy.fleet_listen = Some("127.0.0.1:4433")
+    let incarnation = r.h.node.incarnation
+    let mut first: List[launcher.Request] = list.new()
+    start_link(mut r.h, r.now.mono_ns, mut first)
+    let wanted: List[(String, u64, u64)] = [("127.0.0.1:4433", 7u64, incarnation)]
+    expect(link_starts(first) == wanted, "the enrolled host did not start its link")
+
+    let stale = event(mut r.h, link_exit(incarnation + 1u64, 70i32), r.now)
+    expect(list.is_empty(link_starts(stale)), "another incarnation's end started a link")
+    expect(
+        list.is_empty(link_starts(tick(mut r.h, r.now))),
+        "another incarnation's end retired the running link",
+    )
+
+    let mut ended = event(mut r.h, link_exit(incarnation, 70i32), r.now)
+    for take q in tick(mut r.h, r.now) {
+        list.push(mut ended, take q)
+    }
+    expect(link_starts(ended) == wanted, "a link whose route stream ended did not start again")
+
+    let mut again = event(mut r.h, link_exit(incarnation, 66i32), r.now)
+    for take q in tick(mut r.h, r.now) {
+        list.push(mut again, take q)
+    }
+    expect(list.is_empty(link_starts(again)), "a link that keeps ending restarted without a delay")
+    expect(link_missing(mut r), "a link without its identity was not reported")
+    let Some(at) = timers(r.h).mono_ns else {
+        fail("the delayed link start has no timer")
+    }
+    r.now.mono_ns = at
+    expect(link_starts(tick(mut r.h, r.now)) == wanted, "the delayed link start never came due")
+    expect(!link_missing(mut r), "a restarted link still reports a missing identity")
+    Ok(())
+}
+
+fn restore_asks(reqs: List[launcher.Request]) -> List[(u64, Bytes)] {
+    let mut out: List[(u64, Bytes)] = list.new()
+    for q in reqs {
+        if let RestoreOperation(conn, raw) = q {
+            list.push(mut out, (conn, clone(raw)))
+        }
+    }
+    take out
+}
+
+fn restore_told(mut r: Rig, conn: u64, raw: Bytes) -> List[(u64, operator.Answer, bool)] waits {
+    let _ = event(mut r.h, RestoreResult(conn, clone(raw)), r.now)
+    restore_sent(mut r)
+}
+
+fn restore_sent(mut r: Rig) -> List[(u64, operator.Answer, bool)] {
+    let mut out: List[(u64, operator.Answer, bool)] = list.new()
+    for s in outgoing(mut r.h, r.now.mono_ns) {
+        list.push(mut out, (s.conn, clone(s.answer), s.close))
+    }
+    take out
+}
+
+@test
+fn restore_requests_pass_through_to_the_launcher(c: Clock, rnd: Random) -> Result[(), ()] waits {
+    let mut r = rig(c, rnd, 16u64)
+    let catalog = store.identity(r.h.db)
+    let asks: List[
+        operator.Ask,
+    ] = [
+        RestorePlanAsk(request_id(1u64), "source", "target", "head"),
+        RestoreGetAsk(request_id(2u64)),
+        RestoreDecideAsk(request_id(2u64), request_id(3u64), true),
+    ]
+    let mut conn = 900u64
+    for ask in asks {
+        let bare = asked(mut r.h, conn, Uid(1001u32), operator.ask_bytes(ask), r.now)
+        expect(list.is_empty(restore_asks(bare)), "an unpinned restore reached the launcher")
+        let refused = restore_sent(mut r)
+        expect(list.len(refused) == 1u64, "an unpinned restore was not refused once")
+        let (to, ErrorAnswer(_, _), true) = refused[0] else {
+            fail("an unpinned restore was not refused")
+        }
+        expect(to == conn, "the refusal went to another connection")
+
+        conn += 1u64
+        let pinned: operator.Ask = PinnedAsk(catalog.hi, catalog.lo, operator.ask_bytes(ask))
+        let raw = operator.ask_bytes(pinned)
+        let sent = asked(mut r.h, conn, Uid(1001u32), raw, r.now)
+        expect(restore_asks(sent) == [(conn, clone(raw))], "the launcher got another request")
+        expect(list.is_empty(restore_sent(mut r)), "the host answered before the launcher")
+        conn += 1u64
+    }
+
+    let answers: List[
+        operator.Answer,
+    ] = [RestoreAnswer(b"launcher-owned plan"), ErrorAnswer(DeniedClass, "wrong operator")]
+    let mut waiting = 901u64
+    for answer in answers {
+        let raw = option.unwrap(operator.encode_answer(answer, 4096u64))
+        let told = restore_told(mut r, waiting, raw)
+        expect(list.len(told) == 1u64, "the launcher's answer was not relayed once")
+        let (to, reply, closed) = told[0]
+        expect(to == waiting && closed, "the launcher's answer went elsewhere")
+        expect(
+            operator.encode_answer(reply, 4096u64) == Some(take raw),
+            "the launcher's answer changed",
+        )
+        waiting += 2u64
+    }
+    let foreign: operator.Answer = CatalogAnswer(1u64, 2u64)
+    let replies: List[
+        Bytes,
+    ] = [option.unwrap(operator.encode_answer(foreign, 4096u64)), b"\xff\xffnot an answer"]
+    for reply in replies {
+        let told = restore_told(mut r, 905u64, reply)
+        expect(list.len(told) == 1u64, "a wrong launcher reply was not refused once")
+        let (905u64, ErrorAnswer(ProtocolClass, _), true) = told[0] else {
+            fail("a reply that is not a restore answer reached the operator")
+        }
+    }
+    Ok(())
+}

@@ -295,6 +295,20 @@ static void report_cases(char *stamp, char *digest) {
     puts("startup report pages, refusal, retained append and cleanup passed");
 }
 
+static int home_case(char *prefix, int accepted) {
+    List at = {prefix,strlen(prefix),strlen(prefix)};
+    CALL(30,ARG(at));
+    if (!accepted) {
+        assert(r.tag == 1 && r.a == 1);
+        return 0;
+    }
+    W home = ok();
+    struct stat held, named;
+    assert(home >> 32 == 1 && !fstat((int)home,&held) && !stat(prefix,&named));
+    assert(held.st_dev == named.st_dev && held.st_ino == named.st_ino);
+    return close((int)home);
+}
+
 int main(int argc, char **argv, char **envp) {
     assert(!memcmp(hirsel_launcher_abi.magic,"HIRSEL_LSH_ABI03",16));
     assert(hirsel_launcher_abi.count == 36 && hirsel_launcher_abi.version == 1);
@@ -304,6 +318,10 @@ int main(int argc, char **argv, char **envp) {
     if (failures) fprintf(stderr,"Hirsel slot law failures %#lx\n",failures);
     assert(!failures);
     puts("32/32 bare Hirsel slot checks passed");
+    if (argc == 4 && !strcmp(argv[1],"--home")) {
+        hirsel_core_boot(envp,stamp,digest);
+        return home_case(argv[2],!strcmp(argv[3],"accept"));
+    }
     report_cases(stamp,digest);
     hirsel_core_boot(envp,stamp,digest);
     if (argc == 2 && !strcmp(argv[1],"--report-only")) return 0;
