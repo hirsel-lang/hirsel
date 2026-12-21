@@ -209,6 +209,39 @@ static uint8_t serve(Word ctx, Word *result, Word *arg) {
     return 0;
 }
 
+typedef struct { Word sender, receiver, available; uint8_t status; } Channel;
+extern Channel hirsel_core_channel_new(Word, Word, Value, Word);
+extern void hirsel_core_sender_drop(Word);
+extern uint8_t hirsel_core_receiver_drop(Word, Word);
+extern Outcome hirsel_core_host_shared_receive(Word, Word, Word, Word);
+
+static void shared_reply(Word ctx, Word writer) {
+    Channel ch = hirsel_core_channel_new(ctx, 1, (Value){8,8,8,0}, 0);
+    assert(!ch.status && ch.sender);
+    Word set = ok(hirsel_core_host_shared_receive(ctx, ch.sender, 7, 0));
+    Word lend[] = {writer, 4};
+    assert(!ok(hirsel_core_host_io(ctx, 221, set, lend, 10, 0)));
+    Buffer head = text("do"), tail = text("ne");
+    Word args[] = {4, (Word)&head, (Word)&tail};
+    Word unsupported = 8 | (0x40000002UL << 32);
+    assert(hirsel_core_host_io(ctx, 221, set, args, 13, 0).error == unsupported);
+    assert(hirsel_core_host_io(ctx, 221, set, args, 15, 0).error == unsupported);
+    assert(ok(hirsel_core_host_io(ctx, 221, set, args, 14, 0)) == 4);
+    static unsigned char payload[262187];
+    for (size_t i = 0; i < sizeof payload; i++) payload[i] = i % 251;
+    head = (Buffer){payload, 73, 0};
+    tail = (Buffer){payload + head.len, sizeof payload - head.len, 0};
+    assert(hirsel_core_host_io(ctx, 221, set, args, 19, 0).error == (12 | (262186UL << 32)));
+    tail.len = 17000 - head.len;
+    assert(!ok(hirsel_core_host_io(ctx, 221, set, args, 19, 0)));
+    head.len = tail.len = 0;
+    assert(!ok(hirsel_core_host_io(ctx, 221, set, args, 14, 0)));
+    assert(!ok(hirsel_core_host_io(ctx, 221, set, args, 11, 0)));
+    hirsel_core_socket_drop(ctx, set);
+    hirsel_core_sender_drop(ch.sender);
+    assert(!hirsel_core_receiver_drop(ctx, ch.receiver));
+}
+
 static void client(Word ctx, uint16_t port) {
     Word socket = ok(hirsel_core_host_connect(ctx, 2, 0,0,0x7f000001, port, 0,0,0,0));
     Buffer name = text(scenario == NAME ? "wrong.test" : "Alpha.Test.");
@@ -234,8 +267,8 @@ static void client(Word ctx, uint16_t port) {
     if (scenario == PLAIN) bound_scram(ctx, halves.written);
     if (scenario == ED25519) send_bearer(ctx, halves.written);
     receive(ctx, ok(halves), "reply");
-    if (scenario == PRESENT) send_text(ctx, halves.written, "done");
-    hirsel_core_socket_drop(ctx, halves.written);
+    if (scenario == PRESENT) shared_reply(ctx, halves.written);
+    else hirsel_core_socket_drop(ctx, halves.written);
     hirsel_core_socket_drop(ctx, halves.value);
 }
 

@@ -1,7 +1,9 @@
 @private_kernel
 fn shared_tcp(ctx: u64, at: u64) -> bool noalloc {
     let m = rt.borrow(Member, at)
-    if m.port != 0 {
+    if m.tls != 0 {
+        false
+    } else if m.port != 0 {
         let cfg = config_of(ctx)
         acquire(cfg)
         let plain = tls_writer(cfg, m.half - m.kind) == 0
@@ -56,7 +58,8 @@ fn shared_remove(ctx: u64, p: u64, slot: u64, mode: u64, args: u64, site: u64) -
     let at = rt.load64(slot)
     let m = rt.borrow(Member, at)
     let detach = mode == 5 || mode == 13
-    if (detach || mode == 12) && (!shared_tcp(ctx, at) || (mode == 12 && m.port != 0)) {
+    let abort = mode == 12
+    if (abort && m.port != 0) || ((detach || (abort && m.tls == 0)) && !shared_tcp(ctx, at)) {
         unsupported_member()
     } else if mode == 13 && m.committed != 0 {
         result(0, 6, 0)
@@ -76,6 +79,10 @@ fn shared_remove(ctx: u64, p: u64, slot: u64, mode: u64, args: u64, site: u64) -
         } else {
             0
         }
+        if abort && m.tls != 0 {
+            // Abort discards the slot instead of sending it or close_notify.
+            rt.store64(m.tls + rt.offset_of(TlsStream, spent), 1)
+        }
         shared_release_member(ctx, p, slot, keep)
         result(half, error, 0)
     }
@@ -86,6 +93,8 @@ fn shared_write(ctx: u64, at: u64, mode: u64, prefix: u64, tail: u64) -> Outcome
     let m = rt.borrow_mut(Member, at)
     if mode == 15 && !shared_tcp(ctx, at) {
         unsupported_member()
+    } else if m.tls != 0 {
+        shared_tls_send(ctx, at, mode == 19, prefix, tail)
     } else if mode == 19 || (mode == 15 && (m.flags & 0x303) == 0) {
         net_error(22)
     } else if m.error != 0 {
@@ -139,6 +148,125 @@ fn shared_write(ctx: u64, at: u64, mode: u64, prefix: u64, tail: u64) -> Outcome
                 } else {
                     0
                 },
+            )
+        }
+    }
+}
+
+// Both a reactor edge and a caller retry can advance the same ciphertext
+// cursor. A key update uses that cursor too, before any new application data.
+@private_kernel
+fn shared_tls_drain(ctx: u64, at: u64, order: u64, retry: bool) -> bool noalloc {
+    let m = rt.borrow_mut(Member, at)
+    let watching = retry && rt.load64(m.tls + rt.offset_of(TlsStream, pending)) != 0
+    let io = [0, m.tls, 0, 0, 0, 0, 0, 0]
+    let mut done = true
+    if m.error == 0 && !tls_before_write(rt.ptr(io)) {
+        let r = tls_result(rt.ptr(io), false, 0, 0)
+        if r.error == 6 {
+            let rc = shared_arm(ctx, at)
+            done = rc != 0
+            if done {
+                m.error = net_error(rt.sys_errno(rc)).error
+            }
+        } else {
+            m.error = r.error
+        }
+    }
+    // A caller retry can beat the reactor, even on a silent flush.
+    if done && watching {
+        c_void.hirsel_core_io_unwatch(ctx, at + rt.offset_of(Member, watch))
+    }
+    if done && m.blocked != 0 && m.ready == 0 {
+        m.ready = if order == 0 {
+            c.hirsel_core_dest_id()
+        } else {
+            order
+        }
+        shared_track(at)
+        c_void.hirsel_core_shared_pending(ctx)
+    }
+    done
+}
+
+// Frame the pair in place. Publish the slot only after every record was
+// sealed, so an all-or-wait retry never reuses a sequence or caller bytes.
+@private_kernel
+fn shared_tls_seal(stream: u64, prefix: u64, tail: u64, n: u64) -> u64 noalloc {
+    let s = rt.borrow_mut(TlsStream, stream)
+    let mut error = 0
+    if n > 16384 && s.extended == 0 {
+        s.extended = c.calloc(1, tls_slot_bytes())
+        if s.extended == 0 {
+            error = 13
+        }
+    }
+    let split = rt.load64(prefix + 8)
+    let mut offset = 0
+    let mut used = 0
+    while error == 0 && offset < n {
+        let size = shared_min(n - offset, 16384)
+        let out = tls_output(stream) + used
+        let first = if offset < split {
+            shared_min(split - offset, size)
+        } else {
+            0
+        }
+        if first != 0 {
+            rt.copy(out + 5, rt.load64(prefix) + offset, first)
+        }
+        if first < size {
+            rt.copy(out + 5 + first, rt.load64(tail) + (offset + first - split), size - first)
+        }
+        let wire = tls_frame(stream, out, 23, true, size)
+        if wire == 0 {
+            s.spent = 1
+            error = tls_failure(4).error
+        }
+        used = used + wire
+        offset = offset + size
+    }
+    if error == 0 {
+        s.pending = used
+    }
+    error
+}
+
+@private_kernel
+fn shared_tls_send(ctx: u64, at: u64, all: bool, prefix: u64, tail: u64) -> Outcome noalloc {
+    let m = rt.borrow_mut(Member, at)
+    let n = rt.load64(prefix + 8) + rt.load64(tail + 8)
+    // The default 262560-byte slot fits sixteen full records and one
+    // short record, each with a header, inner content type and tag.
+    let max = tls_slot_bytes() - 17 * 22
+    if m.error != 0 {
+        result(0, m.error, 0)
+    } else if all && (n > max || n < rt.load64(prefix + 8)) {
+        result(0, 12 | (max << 32), 0)
+    } else if !shared_tls_drain(ctx, at, 0, true) {
+        m.blocked = 1
+        result(0, 6, 0)
+    } else if m.error != 0 || n == 0 {
+        result(0, m.error, 0)
+    } else {
+        let count = if all {
+            n
+        } else {
+            shared_min(n, 16384)
+        }
+        m.error = shared_tls_seal(m.tls, prefix, tail, count)
+        if m.error != 0 {
+            result(0, m.error, 0)
+        } else {
+            let drained = shared_tls_drain(ctx, at, 0, false)
+            result(
+                if all {
+                    0
+                } else {
+                    count
+                },
+                0,
+                0,
             )
         }
     }

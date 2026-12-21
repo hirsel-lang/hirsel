@@ -41,6 +41,13 @@ int main(int argc, char **argv) {
     assert(SSL_key_update(s, SSL_KEY_UPDATE_REQUESTED) == 1);
     assert(SSL_write(s,"reply",5) == 5);
     assert(SSL_read(s,buf,sizeof buf) == 4 && !memcmp(buf,"done",4));
+    for (int i = 0; i < 17000;) {
+        int n = SSL_read(s,buf,sizeof buf);
+        assert(n > 0 && i + n <= 17000);
+        for (int j = 0; j < n; ++j) assert((unsigned char)buf[j] == i++ % 251);
+    }
+    int end = SSL_read(s,buf,sizeof buf);
+    assert(!end && SSL_get_error(s,end) == SSL_ERROR_ZERO_RETURN);
     SSL_shutdown(s);
     SSL_free(s);
     SSL_CTX_free(ctx);

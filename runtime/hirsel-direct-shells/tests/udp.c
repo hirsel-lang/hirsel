@@ -34,6 +34,7 @@ extern Outcome hirsel_core_net_join(Word, Word, Word, Word);
 extern Outcome hirsel_core_host_send_pair(Word, Word, Buffer *, Buffer *, uint8_t, Word, Word, Word);
 extern Outcome hirsel_core_host_recv_bounded(Word, Word, Buffer *, Word, uint8_t, Word, Word, Word);
 extern void hirsel_core_socket_drop(Word, Word);
+extern void hirsel_core_drop_call(Word, Word);
 extern Outcome hirsel_core_port_next(Word, Word, Word);
 extern Outcome hirsel_core_call_word(Word, Word, Word, Word);
 extern Outcome hirsel_core_call_payload(Word, Word, Word, Buffer *, Word);
@@ -97,6 +98,10 @@ static uint8_t server(Word ctx, Word *result, Word *input) {
     assert(ok(hirsel_core_udp_fill_packets(ctx, port, call, &record, 0)) == 1);
     reply(ctx, port, call, 18, 1, 0);
 
+    call = request(ctx, port, 23, 81, 3, 2);
+    assert(ok(hirsel_core_port_fill(ctx, port, call, &byte, 0)) == 1);
+    assert(ok(hirsel_core_udp_fill_packets(ctx, port, call, &record, 0)) == 1);
+    hirsel_core_drop_call(ctx, call);
     Word late = request(ctx, port, 23, 81, 3, 2);
     assert(ok(hirsel_core_port_fill(ctx, port, late, &byte, 0)) == 1);
     assert(ok(hirsel_core_udp_fill_packets(ctx, port, late, &record, 0)) == 1);
@@ -185,6 +190,8 @@ static void exercise(Word ctx, Body body) {
     // The filtered inbound packet is not a second refused send.
     assert(!ok(hirsel_core_host_io(ctx, 241, child, denials, 0, 0)));
     assert(!memcmp(denials, (Word[9]){0,0,2,1,3,0,0,0x0a000003,4000}, sizeof denials));
+    Outcome dropped = hirsel_core_host_udp_recv(ctx, a.value, &buf, &packets, 0, 0, 0, 0);
+    assert(!dropped.status && dropped.error == 5 && buf.len == 1 && packets.len == 1 && !bytes[1] && !records[8]);
     Outcome expired = hirsel_core_host_udp_recv(ctx, a.value, &buf, &packets, 1, clock_hand, 20, 0);
     assert(expired.error == 6 && buf.len == 1 && packets.len == 1 && !bytes[1] && !records[8]);
     Outcome failed = hirsel_core_host_udp_recv(ctx, a.value, &buf, &packets, 0, 0, 0, 0);
@@ -321,9 +328,36 @@ static uint8_t run(Word ctx, Word cfg, Word out) {
     return 0;
 }
 
+static Address dynamic_bind(Word ctx, Word net) {
+    Word options[] = {1UL | (1536UL << 32), 0, 0, 0};
+    return hirsel_core_host_udp_bind(ctx, net, 0, 0, 0x7f000001, 0, options, 0);
+}
+
+static uint8_t restricted(Word ctx, Word cfg, Word out) {
+    (void)cfg;
+    (void)out;
+    Address a = dynamic_bind(ctx, 2), b = dynamic_bind(ctx, 2);
+    assert(!a.status && !a.error && a.port && !b.status && !b.error && b.port && a.port != b.port);
+    Word rows[2][15] = {{0, 2, 0, 127, 0, 0, 1, [11]=32, a.port, a.port},
+                        {0, 2, 0, 127, 0, 0, 1, [11]=32, b.port, b.port}};
+    Buffer rules = {rows, 2, 2};
+    Word child = ok(hirsel_core_host_io(ctx, 24, 2, &rules, 0, 0));
+    Address exhausted = dynamic_bind(ctx, child);
+    assert(!exhausted.status && exhausted.error == 4);
+    hirsel_core_socket_drop(ctx, b.value);
+    Address got = dynamic_bind(ctx, child);
+    assert(!got.status && !got.error && got.port == b.port);
+    hirsel_core_socket_drop(ctx, got.value);
+    hirsel_core_socket_drop(ctx, a.value);
+    return 0;
+}
+
 int main(void) {
     Word input[40] = {1048576};
     assert(!hirsel_core_os_run(input, 0, run));
+    Word grants[] = {9,0,1,0}, rule[11] = {6,0,0x7f000001,32 | (1UL<<16) | (65535UL<<32)};
+    Word live[40] = {1048576, [5]=514, [7]=(Word)grants, [8]=2, [9]=(Word)rule, [10]=1};
+    assert(!hirsel_core_os_run(live, 0, restricted));
     puts("Served ConnectUnix alarm, grants, deadline, stream I/O, release and reply validation passed");
     puts("Direct served UDP bind, open, grants, packet staging, invalid replies and release passed");
 }

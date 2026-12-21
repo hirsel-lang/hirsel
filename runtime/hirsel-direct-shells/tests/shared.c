@@ -28,6 +28,7 @@ extern Outcome hirsel_core_port_fill(Word, Word, Word, Buffer *, Word);
 extern Outcome hirsel_core_port_reply(Word, Word, Word, Word, Word, Word, Word, Word, Word, Word, Word);
 #include <arpa/inet.h>
 #include <errno.h>
+#include <poll.h>
 #include <stdbool.h>
 #include <unistd.h>
 #include <linux/net_tstamp.h>
@@ -137,6 +138,57 @@ static int peer(Word ctx, Word cfg, Outcome *halves, int *fd) {
     *halves = hirsel_core_net_split(ctx, sock, 0);
     assert(ok(*halves) && halves->written);
     return other;
+}
+
+static void unread_socket(Word ctx, Word cfg) {
+    Outcome halves;
+    int fd;
+    int other = peer(ctx, cfg, &halves, &fd);
+    Word sock = ok(hirsel_core_net_join(ctx, halves.value, halves.written, 0));
+    Word row[] = {0, 4, 0, 0}, cross[] = {8, (Word)row, 1};
+    Channel c = hirsel_core_conn_new(ctx, 1, 0, cross, 8, 0);
+    assert(c.sender && !c.status);
+    assert(!hirsel_core_conn_send(ctx, c.sender, &sock, 0, false).kind);
+    assert(!hirsel_core_inbox_drop(ctx, c.receiver));
+    struct pollfd read_end = {other, POLLIN, 0};
+    char ch;
+    assert(poll(&read_end, 1, 2000) == 1 && recv(other, &ch, 1, MSG_DONTWAIT) == 0);
+    hirsel_core_client_drop(ctx, c.sender);
+    close(other);
+}
+
+static void blocked_writer(Word ctx, Word cfg, Word set, Channel ch) {
+    Outcome halves;
+    int fd;
+    int other = peer(ctx, cfg, &halves, &fd);
+    hirsel_core_socket_drop(ctx, halves.value);
+    GOOD(10, halves.written, 42);
+    char data[65536] = {0};
+    Buffer chunk = {data, sizeof data, sizeof data}, empty = {0};
+    Word sent = 0, note = 9;
+    for (;;) {
+        Outcome r = IO(14, 42, (Word)&chunk, (Word)&chunk);
+        if (r.error == 6) break;
+        assert(ok(r));
+        sent += r.value;
+    }
+    assert(sent && EMPTY(20).error == 6);
+    assert(!hirsel_core_try_send(ch.sender, &note));
+    while (sent) {
+        ssize_t n = read(other, data, sizeof data);
+        assert(n > 0 && (Word)n <= sent);
+        sent -= n;
+    }
+    struct pollfd writer = {fd, POLLOUT, 0};
+    assert(poll(&writer, 1, 2000) == 1 && (writer.revents & POLLOUT));
+    turn(ctx);
+    assert(!hirsel_core_try_receive(ch.receiver, &note) && note == 9);
+    assert(hirsel_core_receive(ctx, ch.receiver, &note, 0).kind == 1 && note == 77);
+    pair(EMPTY(20), 42, 0);
+    assert(EMPTY(20).error == 6);
+    assert(ok(IO(14, 42, (Word)&chunk, (Word)&empty)));
+    GOOD(11, 42);
+    close(other);
 }
 
 static void live(Word ctx, Word cfg, Word set) {
@@ -354,6 +406,8 @@ static uint8_t exercise(Word ctx, Word cfg, Word out) {
     Word set = ch.sender;
     set = ok(IO(0, 77));
     assert(set && EMPTY(25).error == OTHER(22));
+    unread_socket(ctx, cfg);
+    blocked_writer(ctx, cfg, set, ch);
     connections(ctx, set, ch);
     live(ctx, cfg, set);
     stamped(ctx, cfg, set);
