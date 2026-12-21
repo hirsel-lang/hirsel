@@ -481,3 +481,817 @@ fn requirement_change(old: Requirement, new: Requirement) -> String {
     // kernel recheck. It is not, on its own, a change to the statement.
     ""
 }
+
+// ---- Independent executable properties, bounded maintenance & proof suggestions ----
+
+pub type PropertySpec {
+    package: String,
+    name: String,
+    claim_id: String,
+    evidence_format: String,
+    consumer: String,
+    subject_selector: String,
+    subject_params: List[String],
+    subject_result: String,
+    rule_source: String,
+    rule_module: String,
+    rule_selector: String,
+    rule_params: List[String],
+    rule_result: String,
+    domain_kind: String,
+    expected_outcome: String,
+    obligations: List[String],
+    assumptions: List[String],
+    rule_body_sha256: String,
+}
+
+pub type MaintenanceBudget {
+    max_strategies: u64,
+    max_steps: u64,
+    max_time_ms: u64,
+    max_memory_bytes: u64,
+}
+
+pub type StrategyAttempt {
+    strategy: String,
+    kind: String,
+    outcome: String,
+    steps_used: u64,
+    elapsed_ms: u64,
+    memory_bytes: u64,
+    detail: String,
+}
+
+pub type MaintenanceContext {
+    claim_id: String,
+    package: String,
+    subject_selector: String,
+    rule_selector: String,
+    image_sha256: String,
+    subject_body_sha256: String,
+    rule_body_sha256: String,
+    theorem: String,
+    allowed_axioms: List[String],
+}
+
+pub type MaintenanceReport {
+    mode: String,
+    proved_by: Option[String],
+    budget: MaintenanceBudget,
+    strategies_run: u64,
+    steps_used: u64,
+    elapsed_ms: u64,
+    peak_memory_bytes: u64,
+    context: MaintenanceContext,
+    attempts: List[StrategyAttempt],
+}
+
+pub type ProofSuggestion {
+    claim_id: String,
+    subject_selector: String,
+    rule_selector: String,
+    image_sha256: String,
+    subject_body_sha256: String,
+    rule_body_sha256: String,
+    target_obligation: String,
+    kind: String,
+    lemmas: List[String],
+    rule_tactic: String,
+    subject_tactic: String,
+}
+
+pub fn is_scalar_type(t: String) -> bool {
+    t == "u8" || t == "u16" || t == "u32" || t == "u64" || t == "bool"
+}
+
+fn safe_rel_path(s: String) -> bool {
+    string.byte_len(s) > 0
+        && std.path.is_valid(s)
+        && !string.starts_with(s, "/")
+        && !string.ends_with(s, "/")
+        && !string.contains(s, "..")
+        && !string.contains(s, "//")
+}
+
+fn prop_type_list(j: J, k: String) -> Result[List[String], String] {
+    let Some(Arr(xs)) = get(j, k) else {
+        return Error("missing type list `\(k)`")
+    }
+    if list.is_empty(xs) || list.len(xs) > 16 {
+        return Error("parameter count out of bounds in `\(k)`")
+    }
+    let mut out: List[String] = []
+    for x in xs {
+        let Str(t) = x else {
+            return Error("non-string type in `\(k)`")
+        }
+        if !is_scalar_type(t) {
+            return Error("unsupported scalar type `\(t)` in `\(k)`")
+        }
+        list.push(mut out, clone(t))
+    }
+    Ok(take out)
+}
+
+fn parse_one_property(pkg: String, row: J, allow_digest: bool) -> Result[PropertySpec, String] {
+    let mut keys: List[
+        String,
+    ] = [
+        "name",
+        "claim_id",
+        "evidence_format",
+        "consumer",
+        "subject",
+        "predicate",
+        "domain",
+        "expected_outcome",
+        "obligations",
+        "assumptions",
+    ]
+    if allow_digest {
+        list.push(mut keys, "format")
+        list.push(mut keys, "package")
+        if has(row, "rule_body_sha256") {
+            list.push(mut keys, "rule_body_sha256")
+        }
+    }
+    shape(row, keys)?
+    let name = required(row, "name")?
+    let claim_id = required(row, "claim_id")?
+    if !token(name) || !token(claim_id) {
+        return Error("invalid property name or claim_id")
+    }
+    let ev_fmt = required(row, "evidence_format")?
+    let consumer = required(row, "consumer")?
+    if ev_fmt != "hirsel.evidence.v2" || consumer != "lean4" {
+        return Error("\(claim_id): unsupported evidence_format or consumer")
+    }
+    let Some(sub) = get(row, "subject") else {
+        return Error("\(claim_id): missing subject")
+    }
+    shape(sub, ["selector", "params", "result"])?
+    let sub_sel = required(sub, "selector")?
+    if !token(sub_sel) || !string.contains(sub_sel, ".") {
+        return Error("\(claim_id): invalid subject selector `\(sub_sel)`")
+    }
+    let sub_params = prop_type_list(sub, "params")?
+    let sub_res = required(sub, "result")?
+    if !is_scalar_type(sub_res) {
+        return Error("\(claim_id): unsupported subject result type `\(sub_res)`")
+    }
+    let Some(pred) = get(row, "predicate") else {
+        return Error("\(claim_id): missing predicate")
+    }
+    shape(pred, ["source", "module", "selector", "params", "result"])?
+    let rule_src = required(pred, "source")?
+    if !safe_rel_path(rule_src) || !string.ends_with(rule_src, ".hirsel") {
+        return Error("\(claim_id): invalid predicate source path `\(rule_src)`")
+    }
+    let rule_mod = required(pred, "module")?
+    let rule_sel = required(pred, "selector")?
+    if !token(rule_mod)
+        || !token(rule_sel)
+        || !string.starts_with(rule_sel, "\(rule_mod).")
+        || rule_sel == sub_sel {
+        return Error("\(claim_id): invalid or circular predicate selector `\(rule_sel)`")
+    }
+    let rule_params = prop_type_list(pred, "params")?
+    let mut want_rule_params = clone(sub_params)
+    list.push(mut want_rule_params, clone(sub_res))
+    if rule_params != want_rule_params {
+        return Error("\(claim_id): predicate params must be subject params followed by result type")
+    }
+    let rule_res = required(pred, "result")?
+    if rule_res != "bool" {
+        return Error("\(claim_id): predicate result type must be `bool`")
+    }
+    let Some(dom) = get(row, "domain") else {
+        return Error("\(claim_id): missing domain")
+    }
+    shape(dom, ["kind", "params"])?
+    let dom_kind = required(dom, "kind")?
+    if dom_kind != "full_type" {
+        return Error("\(claim_id): unsupported domain kind `\(dom_kind)` (expected `full_type`)")
+    }
+    let dom_params = prop_type_list(dom, "params")?
+    if dom_params != sub_params {
+        return Error("\(claim_id): domain params must match subject params")
+    }
+    let expected_outcome = required(row, "expected_outcome")?
+    if expected_outcome != "normal_return" {
+        return Error("\(claim_id): unsupported expected_outcome `\(expected_outcome)`")
+    }
+    let obligations = names(row, "obligations", false)?
+    let want_obs: List[
+        String,
+    ] = ["provenance", "termination", "predicate_total", "subject_satisfies_predicate"]
+    if obligations != want_obs {
+        return Error(
+            "\(claim_id): obligations must be provenance, termination, predicate_total, subject_satisfies_predicate",
+        )
+    }
+    let assumptions = names(row, "assumptions", true)?
+    if list.is_empty(assumptions) {
+        return Error("\(claim_id): empty assumptions")
+    }
+    let mut rule_body_sha256 = string.new()
+    if allow_digest && has(row, "rule_body_sha256") {
+        let digest = required(row, "rule_body_sha256")?
+        if !hex_string(digest, 64) {
+            return Error("\(claim_id): invalid rule_body_sha256")
+        }
+        rule_body_sha256 = take digest
+    }
+    Ok(PropertySpec(
+        package: clone(pkg),
+        name: take name,
+        claim_id: take claim_id,
+        evidence_format: take ev_fmt,
+        consumer: take consumer,
+        subject_selector: take sub_sel,
+        subject_params: take sub_params,
+        subject_result: take sub_res,
+        rule_source: take rule_src,
+        rule_module: take rule_mod,
+        rule_selector: take rule_sel,
+        rule_params: take rule_params,
+        rule_result: take rule_res,
+        domain_kind: take dom_kind,
+        expected_outcome: take expected_outcome,
+        obligations: take obligations,
+        assumptions: take assumptions,
+        rule_body_sha256: take rule_body_sha256,
+    ))
+}
+
+pub fn parse_properties_doc(raw: String) -> Result[List[PropertySpec], String] {
+    let doc = strict_doc(raw)?
+    let fmt = required(doc, "format")?
+    if fmt == "hirsel.verify.property.v1" {
+        let pkg = required(doc, "package")?
+        if !package_path(pkg) {
+            return Error("invalid package path `\(pkg)`")
+        }
+        return Ok([parse_one_property(pkg, doc, true)?])
+    }
+    if fmt != "hirsel.verify.properties.v1" {
+        return Error("unsupported property binding format `\(fmt)`")
+    }
+    shape(doc, ["format", "package", "properties"])?
+    let pkg = required(doc, "package")?
+    if !package_path(pkg) {
+        return Error("invalid package path `\(pkg)`")
+    }
+    let Some(Arr(rows)) = get(doc, "properties") else {
+        return Error("missing properties array")
+    }
+    if list.is_empty(rows) {
+        return Error("empty properties array")
+    }
+    let mut out: List[PropertySpec] = []
+    let mut seen: List[String] = []
+    for row in rows {
+        let p = parse_one_property(clone(pkg), row, false)?
+        if list.contains(seen, p.claim_id) || list.contains(seen, p.name) {
+            return Error("duplicate property claim_id or name")
+        }
+        list.push(mut seen, clone(p.claim_id))
+        list.push(mut seen, clone(p.name))
+        list.push(mut out, take p)
+    }
+    Ok(take out)
+}
+
+pub fn select_property(props: List[PropertySpec], only: String) -> Result[PropertySpec, String] {
+    for p in props {
+        if p.claim_id == only || p.name == only {
+            return Ok(clone(p))
+        }
+    }
+    Error("no property is named `\(only)`")
+}
+
+fn push_json_str_list(mut out: String, xs: List[String]) {
+    for i in 0u64 .. list.len(xs) {
+        if i > 0 {
+            string.push(mut out, ",")
+        }
+        std.json.push_quoted(mut out, xs[i])
+    }
+}
+
+pub fn render_property_json(p: PropertySpec, rule_body_sha: String) -> String {
+    let mut out = "{\"format\":\"hirsel.verify.property.v1\",\"package\":"
+    std.json.push_quoted(mut out, p.package)
+    string.push(mut out, ",\"name\":")
+    std.json.push_quoted(mut out, p.name)
+    string.push(mut out, ",\"claim_id\":")
+    std.json.push_quoted(mut out, p.claim_id)
+    string.push(mut out, ",\"evidence_format\":")
+    std.json.push_quoted(mut out, p.evidence_format)
+    string.push(mut out, ",\"consumer\":")
+    std.json.push_quoted(mut out, p.consumer)
+    string.push(mut out, ",\"subject\":{\"selector\":")
+    std.json.push_quoted(mut out, p.subject_selector)
+    string.push(mut out, ",\"params\":[")
+    push_json_str_list(mut out, p.subject_params)
+    string.push(mut out, "],\"result\":")
+    std.json.push_quoted(mut out, p.subject_result)
+    string.push(mut out, "},\"predicate\":{\"source\":")
+    std.json.push_quoted(mut out, p.rule_source)
+    string.push(mut out, ",\"module\":")
+    std.json.push_quoted(mut out, p.rule_module)
+    string.push(mut out, ",\"selector\":")
+    std.json.push_quoted(mut out, p.rule_selector)
+    string.push(mut out, ",\"params\":[")
+    push_json_str_list(mut out, p.rule_params)
+    string.push(mut out, "],\"result\":")
+    std.json.push_quoted(mut out, p.rule_result)
+    string.push(mut out, "},\"domain\":{\"kind\":")
+    std.json.push_quoted(mut out, p.domain_kind)
+    string.push(mut out, ",\"params\":[")
+    push_json_str_list(mut out, p.subject_params)
+    string.push(mut out, "]},\"expected_outcome\":")
+    std.json.push_quoted(mut out, p.expected_outcome)
+    string.push(mut out, ",\"obligations\":[")
+    push_json_str_list(mut out, p.obligations)
+    string.push(mut out, "],\"assumptions\":[")
+    push_json_str_list(mut out, p.assumptions)
+    string.push(mut out, "]")
+    if rule_body_sha != "" {
+        string.push(mut out, ",\"rule_body_sha256\":")
+        std.json.push_quoted(mut out, rule_body_sha)
+    }
+    string.push(mut out, "}\n")
+    take out
+}
+
+pub fn default_maintenance_budget() -> MaintenanceBudget {
+    MaintenanceBudget(
+        max_strategies: 4,
+        max_steps: 400000,
+        max_time_ms: 30000,
+        max_memory_bytes: 268435456,
+    )
+}
+
+pub fn validate_maintenance_budget(b: MaintenanceBudget) -> Result[(), String] {
+    if b.max_strategies == 0 || b.max_strategies > 8 {
+        return Error("maintenance max_strategies must be in 1..8")
+    }
+    if b.max_steps < 1000 || b.max_steps > 10000000 {
+        return Error("maintenance max_steps must be in 1000..10000000")
+    }
+    if b.max_time_ms < 100 || b.max_time_ms > 300000 {
+        return Error("maintenance max_time_ms must be in 100..300000")
+    }
+    if b.max_memory_bytes < 1048576 || b.max_memory_bytes > 2147483648 {
+        return Error("maintenance max_memory_bytes must be in 1 MiB..2 GiB")
+    }
+    Ok(())
+}
+
+fn is_ident_byte(c: u8) -> bool {
+    int.is_ascii_digit(c) || (c >= b'a' && c <= b'z') || (c >= b'A' && c <= b'Z') || c == b'_'
+}
+
+fn contains_word(haystack: String, word: String) -> bool {
+    let hb = string.as_bytes(haystack)
+    let wb = string.as_bytes(word)
+    let hn = list.len(hb)
+    let wn = list.len(wb)
+    if wn == 0 || wn > hn {
+        return false
+    }
+    let mut i = 0u64
+    while i + wn <= hn {
+        let mut ok = true
+        for j in 0u64 .. wn {
+            if hb[i + j] != wb[j] {
+                ok = false
+                break
+            }
+        }
+        if ok {
+            let left_ok = i == 0 || !is_ident_byte(hb[i - 1])
+            let right_ok = i + wn == hn || !is_ident_byte(hb[i + wn])
+            if left_ok && right_ok {
+                return true
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+/// Defense-in-depth sanitization for untrusted proof-only Lean suggestions.
+/// Soundness still rests on fresh elaboration of the verifier-generated theorem
+/// plus `audit_axioms` and offline `con-leche --verified`.
+pub fn check_suggestion_lean_text(snippet: String, is_lemma: bool) -> Result[(), String] {
+    if string.byte_len(snippet) > 16384 {
+        return Error("proof suggestion snippet exceeds 16384 bytes")
+    }
+    for c in string.as_bytes(snippet) {
+        if c == 0u8 {
+            return Error("proof suggestion contains NUL byte")
+        }
+    }
+    for word in [
+        "sorry",
+        "admit",
+        "axiom",
+        "opaque",
+        "unsafe",
+        "partial",
+        "extern",
+        "native_decide",
+        "bv_decide",
+        "grind",
+        "import",
+        "set_option",
+        "elab",
+        "macro",
+        "syntax",
+        "attribute",
+        "run_cmd",
+        "propertyProof",
+        "EvidenceData",
+        "RuleData",
+        "audit_axioms",
+    ] {
+        if contains_word(snippet, word) {
+            return Error("untrusted proof suggestion uses forbidden directive `\(word)`")
+        }
+    }
+    for sub in [
+        "load_checked_",
+        "#eval",
+        "#check",
+        "#print",
+        "IO.",
+        "System.",
+        "Lean.",
+        "end CheckedIR",
+    ] {
+        if string.contains(snippet, sub) {
+            return Error("untrusted proof suggestion uses forbidden token `\(sub)`")
+        }
+    }
+    if is_lemma {
+        let trimmed = string.trim(snippet)
+        if !string.starts_with(trimmed, "private theorem ")
+            && !string.starts_with(trimmed, "private lemma ") {
+            return Error(
+                "suggestion helper lemmas must begin with `private theorem` or `private lemma`",
+            )
+        }
+    }
+    Ok(())
+}
+
+pub fn parse_proof_suggestion(raw: String) -> Result[ProofSuggestion, String] {
+    if string.byte_len(raw) > 32768 {
+        return Error("proof suggestion exceeds 32768 bytes")
+    }
+    let doc = strict_doc(raw)?
+    let fmt = required(doc, "format")?
+    if fmt != "hirsel.verify.suggestion.v1" {
+        return Error("unsupported proof suggestion format `\(fmt)`")
+    }
+    shape(
+        doc,
+        [
+            "format",
+            "claim_id",
+            "subject_selector",
+            "rule_selector",
+            "image_sha256",
+            "subject_body_sha256",
+            "rule_body_sha256",
+            "target_obligation",
+            "kind",
+            "lemmas",
+            "rule_tactic",
+            "subject_tactic",
+        ],
+    )?
+    let claim_id = required(doc, "claim_id")?
+    let sub_sel = required(doc, "subject_selector")?
+    let rule_sel = required(doc, "rule_selector")?
+    if !token(claim_id) || !token(sub_sel) || !token(rule_sel) {
+        return Error("invalid claim_id or selector in proof suggestion")
+    }
+    let image_sha = required(doc, "image_sha256")?
+    let sub_sha = required(doc, "subject_body_sha256")?
+    let rule_sha = required(doc, "rule_body_sha256")?
+    if !hex_string(image_sha, 64) || !hex_string(sub_sha, 64) || !hex_string(rule_sha, 64) {
+        return Error("proof suggestion requires 64-hex image, subject and rule SHA-256 digests")
+    }
+    let target = required(doc, "target_obligation")?
+    if target != "combined"
+        && target != "predicate_total"
+        && target != "subject_satisfies_predicate" {
+        return Error("unsupported target_obligation `\(target)` in proof suggestion")
+    }
+    let kind = required(doc, "kind")?
+    if kind != "tactic_script" && kind != "lemma_and_tactic" {
+        return Error("unsupported suggestion kind `\(kind)`")
+    }
+    let Some(Arr(lemma_nodes)) = get(doc, "lemmas") else {
+        return Error("missing lemmas array in proof suggestion")
+    }
+    if list.len(lemma_nodes) > 16 {
+        return Error("proof suggestion exceeds 16 helper lemmas")
+    }
+    let mut lemmas: List[String] = []
+    for node in lemma_nodes {
+        let Str(s) = node else {
+            return Error("non-string helper lemma in proof suggestion")
+        }
+        if string.trim(s) == "" {
+            return Error("empty helper lemma in proof suggestion")
+        }
+        check_suggestion_lean_text(s, true)?
+        list.push(mut lemmas, clone(s))
+    }
+    let rule_tactic = match get(doc, "rule_tactic") {
+        Some(Str(s)) => clone(s),
+        Some(Null) => string.new(),
+        _ => return Error("invalid rule_tactic in proof suggestion"),
+    }
+    let subject_tactic = match get(doc, "subject_tactic") {
+        Some(Str(s)) => clone(s),
+        Some(Null) => string.new(),
+        _ => return Error("invalid subject_tactic in proof suggestion"),
+    }
+    if string.trim(rule_tactic) != "" {
+        check_suggestion_lean_text(rule_tactic, false)?
+    }
+    if string.trim(subject_tactic) != "" {
+        check_suggestion_lean_text(subject_tactic, false)?
+    }
+    if list.is_empty(lemmas)
+        && string.trim(rule_tactic) == ""
+        && string.trim(subject_tactic) == "" {
+        return Error("proof suggestion must provide at least one helper lemma or tactic body")
+    }
+    Ok(ProofSuggestion(
+        claim_id: take claim_id,
+        subject_selector: take sub_sel,
+        rule_selector: take rule_sel,
+        image_sha256: take image_sha,
+        subject_body_sha256: take sub_sha,
+        rule_body_sha256: take rule_sha,
+        target_obligation: take target,
+        kind: take kind,
+        lemmas: take lemmas,
+        rule_tactic: take rule_tactic,
+        subject_tactic: take subject_tactic,
+    ))
+}
+
+pub fn bind_proof_suggestion(
+    s: ProofSuggestion,
+    p: PropertySpec,
+    image_sha: String,
+    sub_sha: String,
+    rule_sha: String,
+) -> Result[(), String] {
+    if s.claim_id != p.claim_id {
+        return Error("proof suggestion claim_id `\(s.claim_id)` != `\(p.claim_id)`")
+    }
+    if s.subject_selector != p.subject_selector || s.rule_selector != p.rule_selector {
+        return Error("proof suggestion selectors do not match the recipient property")
+    }
+    if s.image_sha256 != image_sha {
+        return Error("proof suggestion image_sha256 is stale or targets a different image")
+    }
+    if s.subject_body_sha256 != sub_sha {
+        return Error("proof suggestion subject_body_sha256 is stale or targets a different body")
+    }
+    if s.rule_body_sha256 != rule_sha {
+        return Error("proof suggestion rule_body_sha256 does not match the recipient-approved rule")
+    }
+    Ok(())
+}
+
+pub fn lean_domain_guard(var: String, t: String) -> Option[String] {
+    if t == "u64" {
+        return None
+    }
+    if t == "bool" {
+        return Some("(\(var) = (0 : UInt64) ∨ \(var) = (1 : UInt64))")
+    }
+    if t == "u8" {
+        return Some("(\(var).toNat < 256)")
+    }
+    if t == "u16" {
+        return Some("(\(var).toNat < 65536)")
+    }
+    if t == "u32" {
+        return Some("(\(var).toNat < 4294967296)")
+    }
+    None
+}
+
+pub fn property_goal_lean(p: PropertySpec, obligation: String) -> String {
+    let k = list.len(p.subject_params)
+    let mut x_binders = string.new()
+    let mut x_list = "["
+    let mut x_guards = string.new()
+    for i in 0u64 .. k {
+        if i > 0 {
+            string.push(mut x_binders, " ")
+            string.push(mut x_list, ", ")
+        }
+        string.push(mut x_binders, "(x\(i) : UInt64)")
+        string.push(mut x_list, "x\(i)")
+        if let Some(g) = lean_domain_guard("x\(i)", p.subject_params[i]) {
+            string.push(mut x_guards, "\(g) → ")
+        }
+    }
+    if obligation == "predicate_total" {
+        let mut r_guards = clone(x_guards)
+        if let Some(rg) = lean_domain_guard("r", p.subject_result) {
+            string.push(mut r_guards, "\(rg) → ")
+        }
+        return "∀ \(x_binders) (r : UInt64), \(r_guards)∃ evR vbR b, Decode.findDefinition RuleData.bundle \"\(p.rule_selector)\" = .ok evR ∧ validateDefinition evR \"\(p.rule_selector)\" _ \"bool\" = .ok vbR ∧ evalValid vbR \(x_list), r] = .returned [b] ∧ (b = 0 ∨ b = 1)"
+    }
+    let res_conj = match lean_domain_guard("res", p.subject_result) {
+        Some(g) => "\(g) ∧ ",
+        None => "",
+    }
+    "∀ \(x_binders), \(x_guards)∃ evS vbS evR vbR res, Decode.findDefinition EvidenceData.bundle \"\(p.subject_selector)\" = .ok evS ∧ validateDefinition evS \"\(p.subject_selector)\" _ \"\(p.subject_result)\" = .ok vbS ∧ Decode.findDefinition RuleData.bundle \"\(p.rule_selector)\" = .ok evR ∧ validateDefinition evR \"\(p.rule_selector)\" _ \"bool\" = .ok vbR ∧ evalValid vbS \(x_list)] = .returned [res] ∧ \(res_conj)evalValid vbR \(x_list), res] = .returned [1]"
+}
+
+pub fn maintenance_report_json(m: MaintenanceReport) -> J {
+    let mut attempts_j: List[J] = []
+    for a in m.attempts {
+        list.push(
+            mut attempts_j,
+            Obj([
+                ("strategy", Str(clone(a.strategy))),
+                ("kind", Str(clone(a.kind))),
+                ("outcome", Str(clone(a.outcome))),
+                ("steps_used", Num("\(a.steps_used)")),
+                ("elapsed_ms", Num("\(a.elapsed_ms)")),
+                ("memory_bytes", Num("\(a.memory_bytes)")),
+                ("detail", Str(clone(a.detail))),
+            ]),
+        )
+    }
+    let mut axioms_j: List[J] = []
+    for ax in m.context.allowed_axioms {
+        list.push(mut axioms_j, Str(clone(ax)))
+    }
+    Obj([
+        ("format", Str("hirsel.verify.maintain.v1")),
+        ("mode", Str(clone(m.mode))),
+        (
+            "proved_by",
+            match m.proved_by {
+                Some(s) => Str(clone(s)),
+                None => Null
+            },
+        ),
+        (
+            "budget",
+            Obj([
+                ("max_strategies", Num("\(m.budget.max_strategies)")),
+                ("max_steps", Num("\(m.budget.max_steps)")),
+                ("max_time_ms", Num("\(m.budget.max_time_ms)")),
+                ("max_memory_bytes", Num("\(m.budget.max_memory_bytes)")),
+            ]),
+        ),
+        (
+            "charged",
+            Obj([
+                ("strategies_run", Num("\(m.strategies_run)")),
+                ("steps_used", Num("\(m.steps_used)")),
+                ("elapsed_ms", Num("\(m.elapsed_ms)")),
+                ("peak_memory_bytes", Num("\(m.peak_memory_bytes)")),
+            ]),
+        ),
+        (
+            "context",
+            Obj([
+                ("claim_id", Str(clone(m.context.claim_id))),
+                ("package", Str(clone(m.context.package))),
+                ("subject_selector", Str(clone(m.context.subject_selector))),
+                ("rule_selector", Str(clone(m.context.rule_selector))),
+                ("image_sha256", Str(clone(m.context.image_sha256))),
+                ("subject_body_sha256", Str(clone(m.context.subject_body_sha256))),
+                ("rule_body_sha256", Str(clone(m.context.rule_body_sha256))),
+                ("theorem", Str(clone(m.context.theorem))),
+                ("allowed_axioms", Arr(take axioms_j)),
+            ]),
+        ),
+        ("attempts", Arr(take attempts_j)),
+    ])
+}
+
+pub fn remaining_obligations_json(
+    p: PropertySpec,
+    m: MaintenanceReport,
+    verdict_word: String,
+    failing_subgoal: Option[String],
+) -> List[J] {
+    if verdict_word != "inconclusive" {
+        return []
+    }
+    let mut tried: List[J] = []
+    for a in m.attempts {
+        list.push(mut tried, Str(clone(a.strategy)))
+    }
+    let mut sub_params_j: List[J] = []
+    for t in p.subject_params {
+        list.push(mut sub_params_j, Str(clone(t)))
+    }
+    let mut rule_params_j: List[J] = []
+    for t in p.rule_params {
+        list.push(mut rule_params_j, Str(clone(t)))
+    }
+    let mut assumptions_j: List[J] = []
+    for a in p.assumptions {
+        list.push(mut assumptions_j, Str(clone(a)))
+    }
+    let mut axioms_j: List[J] = []
+    for ax in m.context.allowed_axioms {
+        list.push(mut axioms_j, Str(clone(ax)))
+    }
+    let mut out: List[J] = []
+    for label in ["predicate_total", "subject_satisfies_predicate"] {
+        list.push(
+            mut out,
+            Obj([
+                ("format", Str("hirsel.verify.obligation.v1")),
+                ("claim_id", Str(clone(p.claim_id))),
+                ("package", Str(clone(p.package))),
+                ("obligation", Str(clone(label))),
+                ("theorem", Str(clone(m.context.theorem))),
+                (
+                    "subject",
+                    Obj([
+                        ("selector", Str(clone(p.subject_selector))),
+                        ("params", Arr(clone(sub_params_j))),
+                        ("result", Str(clone(p.subject_result))),
+                    ]),
+                ),
+                (
+                    "predicate",
+                    Obj([
+                        ("selector", Str(clone(p.rule_selector))),
+                        ("params", Arr(clone(rule_params_j))),
+                        ("result", Str(clone(p.rule_result))),
+                    ]),
+                ),
+                (
+                    "domain",
+                    Obj([
+                        ("kind", Str(clone(p.domain_kind))),
+                        ("params", Arr(clone(sub_params_j))),
+                    ]),
+                ),
+                ("expected_outcome", Str(clone(p.expected_outcome))),
+                ("assumptions", Arr(clone(assumptions_j))),
+                ("allowed_axioms", Arr(clone(axioms_j))),
+                ("image_sha256", Str(clone(m.context.image_sha256))),
+                ("subject_body_sha256", Str(clone(m.context.subject_body_sha256))),
+                ("rule_body_sha256", Str(clone(m.context.rule_body_sha256))),
+                ("goal_lean", Str(property_goal_lean(p, label))),
+                (
+                    "failing_subgoal",
+                    match failing_subgoal {
+                        Some(s) => Str(clone(s)),
+                        None => Null
+                    },
+                ),
+                ("strategies_tried", Arr(clone(tried))),
+                (
+                    "budget_charged",
+                    Obj([
+                        ("strategies_run", Num("\(m.strategies_run)")),
+                        ("steps_used", Num("\(m.steps_used)")),
+                        ("elapsed_ms", Num("\(m.elapsed_ms)")),
+                        ("peak_memory_bytes", Num("\(m.peak_memory_bytes)")),
+                    ]),
+                ),
+                (
+                    "submission_contract",
+                    Obj([
+                        ("format", Str("hirsel.verify.suggestion.v1")),
+                        ("proof_only", True),
+                        ("untrusted_recheck_required", True),
+                        (
+                            "cli",
+                            Str(
+                                "hirsel verify --maintain DIR --only CLAIM --property FILE --rule FILE --image FILE --suggestion FILE --out OUT_DIR --explain",
+                            ),
+                        ),
+                    ]),
+                ),
+            ]),
+        )
+    }
+    take out
+}

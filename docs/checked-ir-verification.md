@@ -129,6 +129,95 @@ accepts a claim only when this recheck proves it, and installs the base (cut
 from the pinned export prefix) and the pinned checker beside the staged
 development launcher first. Release toolchains do not ship them yet.
 
+## Executable Properties, Proof Maintenance, and Untrusted Suggestions
+
+Packages can declare executable properties in `verify.json` (binding a subject
+function and an executable boolean rule predicate in Hirsel) and verify them
+without changing ordinary builds (`hirsel build` produces byte-identical images).
+
+### Bounded Proof Maintenance (`hirsel verify --maintain`)
+
+```bash
+hirsel verify --build-package DIR --out OUT_DIR [--strategy auto|baseline|lemma|decomp|decide]
+hirsel verify --maintain DIR --only CLAIM --property FILE --rule FILE --image FILE \
+  [--out OUT_DIR] [--strategy auto|baseline|lemma|decomp|decide] \
+  [--budget-steps N] [--budget-ms N] [--budget-bytes N] \
+  [--suggestion FILE] [--explain | --json]
+```
+
+`--maintain` always enforces a fixed, bounded, fail-closed order:
+
+1. **Recheck first (`recheck_existing`)**: if `DIR/proof.zst` already exists and
+   passes offline `con-leche --verified` against the current `evidence.json`,
+   recipient-approved `--property`/`--rule`, and placed `--image`, return
+   immediately (`exit 0`, `"verdict": "proved"`, `"proved_by": "recheck_existing"`).
+2. **Fast bounded counterexample replay (`bounded_replay`)**: evaluate the
+   decoded post-forwarding IR on boundary inputs and constants harvested from
+   the subject and rule IR. Any violation returns `exit 1` with
+   `"verdict": "replayed_counterexample"`, a typed `witness`, and a copy-pasteable
+   `replay_test` snippet so broken implementations are never masked as timeouts.
+3. **Bounded deterministic tactic ladder**: when recheck misses and replay finds
+   no counterexample, plan and emit a fresh Lean contract (`CheckedIR.propertyProof`)
+   under explicit step/time/memory budgets (defaults: `max_strategies: 4`,
+   `max_steps: 400000`, `max_time_ms: 30000`, `max_memory_bytes: 268435456`):
+   - **Stage 0 (`baseline_tactic`)**: `sym_leaf` (`omega` over unsigned modular
+     arithmetic).
+   - **Stage 1 (`lemma_reuse`)**: `prop_lemma_total` / `prop_lemma_subject`
+     (curated bitwise, division, modulo, shift, and alignment lemmas).
+   - **Stage 2 (`checked_decomposition`)**: `prop_decomp_total` /
+     `prop_decomp_subject` (O(n) bound extraction, multiplication monotonicity,
+     and algebraic distributivity/subtraction discharge).
+   - **Stage 3 (`finite_domain_decide`)**: `prop_decide_total` /
+     `prop_decide_subject` (exact kernel `decide` over finite `u8`/`bool`
+     domains up to 512 input points).
+   - Combined `auto` mode emits `prop_maintain_total` / `prop_maintain_subject`
+     (or Stage 3 when the domain is finite and bounded) and never uses `grind`
+     or introduces `opaque` constants, keeping every exported proof suffix
+     compatible with offline `con-leche --verified` and the pinned 3-axiom set
+     `[Classical.choice, Quot.sound, propext]`.
+4. **Honest verdicts and typed remaining obligations**: `hirsel.verify.explain.v1`
+   always distinguishes `proved` (`exit 0`), `replayed_counterexample` (`exit 1`),
+   `inconclusive` (`exit 3`, with `remaining_obligations` populated as
+   `hirsel.verify.obligation.v1` entries carrying exact `image_sha256`,
+   `subject_body_sha256`, `rule_body_sha256`, `goal_lean`, and
+   `submission_contract`), `unsupported` (`exit 3`), `input_refused` (`exit 2`),
+   and `checker_refused` (`exit 1`/`3`). Maintenance provenance and budgets are
+   recorded under `"maintenance"` (`hirsel.verify.maintain.v1`).
+
+### Untrusted Proof-Only Suggestions (`--suggestion FILE`)
+
+External solvers or coding agents may submit a `hirsel.verify.suggestion.v1`
+JSON document targeting an unresolved obligation (`predicate_total`,
+`subject_satisfies_predicate`, or `combined`) via `--maintain ... --suggestion FILE`.
+Every suggestion is treated as untrusted:
+
+- Strict schema validation (`format`, `claim_id`, `subject_selector`,
+  `rule_selector`, `image_sha256`, `subject_body_sha256`, `rule_body_sha256`,
+  `target_obligation`, `kind`: `"tactic_script"` | `"lemma_and_tactic"`,
+  `lemmas` (at most 16 `private` lemmas), `rule_tactic`, `subject_tactic`).
+- Static sanitization refuses `sorry`, `admit`, `axiom`, `opaque`, `unsafe`,
+  `partial`, `extern`, `native_decide`, `bv_decide`, `grind`, `import`,
+  `set_option`, `load_checked_*`, and non-`private` declarations.
+- Exact cryptographic binding requires `claim_id`, `subject_selector`,
+  `rule_selector`, `image_sha256`, `subject_body_sha256`, and `rule_body_sha256`
+  to match the recipient property and current evidence; stale or mismatched
+  suggestions are refused (`exit 2`, `input_refused`).
+- Validated suggestions are spliced only into the proof body of the
+  verifier-generated `CheckedIR.propertyProof` theorem (the recipient statement
+  and evidence/rule bindings are never controlled by the suggestion) and still
+  require fresh Lean 4.35 elaboration, axiom audit, pinned export, and offline
+  `hirsel verify --recheck` (`con-leche --verified`) to reach `proved`.
+
+### Scope Limits
+
+- Executable properties cover the acyclic, callee-free unsigned scalar Direct IR
+  fragment (`bool`, `u8`, `u16`, `u32`, `u64`, up to 16 extra frame arguments).
+- Stage 3 exact decision is capped at finite domains of at most 512 points.
+- Arbitrary higher-degree nonlinear identities beyond bounded multiplication
+  decomposition (for example cubic polynomials) remain `inconclusive` under the
+  deterministic ladder and require an external proof-only suggestion checked by
+  the same Lean + `con-leche --verified` gate.
+
 ## Lean 4.35 Consumer (`proofs/checked-ir`)
 
 - **One reusable acyclic scalar IR semantics** (`CheckedIR/Validate.lean` and
