@@ -187,74 +187,116 @@ type H3UdpIoJob: send {
     max_mtu: u16,
 }
 
-fn h3_udp_io_loop(take job: H3UdpIoJob) waits {
+type H3UdpIo: send {
+    sock: UdpSocket,
+    clock: Clock,
+    interrupt: Clock,
+    commands: Receiver[H3UdpCmd],
+    inbox: Sender[H3FrontInbox],
+    rx_buf: Option[(Bytes, List[UdpPacket])],
+}
+
+fn h3_udp_io_open(take job: H3UdpIoJob) -> H3UdpIo {
     let H3UdpIoJob(
-        socket: take owned,
+        socket: take sock,
         clock,
         interrupt,
         commands: take commands,
         inbox: take inbox,
         max_mtu,
     ) = take job
-    let mut sock = take owned
     let rx_room = H3_DRIVE_BATCH * H3_DRIVE_SLOT + int.widen(max_mtu)
-    let mut rx_buf: Option[
-        (Bytes, List[UdpPacket]),
-    ] = Some((list.with_capacity(rx_room), list.with_capacity(H3_DRIVE_BATCH)))
+    H3UdpIo(
+        sock: take sock,
+        clock,
+        interrupt,
+        commands: take commands,
+        inbox: take inbox,
+        rx_buf: Some((list.with_capacity(rx_room), list.with_capacity(H3_DRIVE_BATCH))),
+    )
+}
+
+fn h3_udp_io_loop(take job: H3UdpIoJob) waits {
+    h3_udp_io_run(h3_udp_io_open(take job))
+}
+
+fn h3_udp_io_run(take io0: H3UdpIo) waits {
+    let mut io = take io0
     loop {
-        let cmd = if option.is_none(rx_buf) {
-            channel.receive_until(commands, Never)
+        // Read the doorbell before the queue. A command sent after this read has moved the
+        // tick past `seen`, so the idle receive in the turn returns at once instead of
+        // holding the command until the next inbound datagram.
+        let seen = host.mono_ns(io.interrupt)
+        let cmd = if option.is_none(io.rx_buf) {
+            channel.receive_until(io.commands, Never)
         } else {
-            channel.try_receive(commands)
+            channel.try_receive(io.commands)
         }
-        match take cmd {
-            Ok(H3UdpSend(take data, take pkts, send_at)) => {
-                if send_at > host.mono_ns(clock) {
-                    host.sleep_until(clock, send_at)
-                }
-                let res = host.udp_send(mut sock, data, pkts, Never)
-                let sent_at = host.mono_ns(clock)
-                let _ = channel.send(inbox, H3UdpSent(res, sent_at))
-            },
-            Ok(H3UdpReuse(take buf, take pkts)) => {
-                rx_buf = Some((take buf, take pkts))
-            },
-            Ok(H3UdpStop) => return,
-            Error(Closed) => return,
-            Error(Empty) => {
-                let Some((take b0, take p0)) = replace(mut rx_buf, None) else {
-                    return
-                }
-                let mut buf = take b0
-                let mut pkts = take p0
-                list.clear(mut buf)
-                list.clear(mut pkts)
-                let next = host.mono_ns(interrupt) + 1u64
-                match host.udp_recv(mut sock, mut buf, mut pkts, At(interrupt, next)) {
-                    Ok(_) => {
-                        let at = host.mono_ns(clock)
-                        if let Error(
-                            _,
-                        ) = channel.send(inbox, H3UdpReceived(take buf, take pkts, at)) {
-                            return
-                        }
-                    },
-                    Error(TimedOut) => {
-                        rx_buf = Some((take buf, take pkts))
-                    },
-                    Error(Refused) => {
-                        rx_buf = Some((take buf, take pkts))
-                    },
-                    Error(Unreachable) => {
-                        rx_buf = Some((take buf, take pkts))
-                    },
-                    Error(e) => {
-                        let _ = channel.send(inbox, H3UdpFailed(e))
-                        return
-                    },
-                }
-            },
+        if !h3_udp_io_turn(mut io, seen, take cmd) {
+            return
         }
+    }
+}
+
+// One turn of the UDP task. `seen` is the doorbell tick read before `cmd` was taken; the
+// idle receive waits for a datagram or for any tick after it.
+fn h3_udp_io_turn(
+    mut io: H3UdpIo,
+    seen: u64,
+    take cmd: Result[H3UdpCmd, ReceiveError],
+) -> bool waits {
+    match take cmd {
+        Ok(H3UdpSend(take data, take pkts, send_at)) => {
+            if send_at > host.mono_ns(io.clock) {
+                host.sleep_until(io.clock, send_at)
+            }
+            let res = host.udp_send(mut io.sock, data, pkts, Never)
+            let sent_at = host.mono_ns(io.clock)
+            let _ = channel.send(io.inbox, H3UdpSent(res, sent_at))
+            true
+        },
+        Ok(H3UdpReuse(take buf, take pkts)) => {
+            io.rx_buf = Some((take buf, take pkts))
+            true
+        },
+        Ok(H3UdpStop) => false,
+        Error(Closed) => false,
+        Error(Empty) => {
+            let Some((take b0, take p0)) = replace(mut io.rx_buf, None) else {
+                return false
+            }
+            let mut buf = take b0
+            let mut pkts = take p0
+            list.clear(mut buf)
+            list.clear(mut pkts)
+            match host.udp_recv(mut io.sock, mut buf, mut pkts, At(io.interrupt, seen + 1u64)) {
+                Ok(_) => {
+                    let at = host.mono_ns(io.clock)
+                    if let Error(
+                        _,
+                    ) = channel.send(io.inbox, H3UdpReceived(take buf, take pkts, at)) {
+                        return false
+                    }
+                    true
+                },
+                Error(TimedOut) => {
+                    io.rx_buf = Some((take buf, take pkts))
+                    true
+                },
+                Error(Refused) => {
+                    io.rx_buf = Some((take buf, take pkts))
+                    true
+                },
+                Error(Unreachable) => {
+                    io.rx_buf = Some((take buf, take pkts))
+                    true
+                },
+                Error(e) => {
+                    let _ = channel.send(io.inbox, H3UdpFailed(e))
+                    false
+                },
+            }
+        },
     }
 }
 

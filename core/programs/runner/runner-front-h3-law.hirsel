@@ -2807,3 +2807,75 @@ fn front_h3_sni_parity_with_tcp_tls(r: Random, tasks: Tasks) -> Result[(), Strin
     h3_sim_env_stop(take env)
     Ok(())
 }
+
+fn h3_law_udp_io_raced(take job: (H3UdpIo, u64, Result[H3UdpCmd, ReceiveError])) waits {
+    let (take io0, seen, take cmd) = take job
+    let mut io = take io0
+    if h3_udp_io_turn(mut io, seen, take cmd) {
+        h3_udp_io_run(take io)
+    }
+}
+
+// Bug caught: the UDP task reading the doorbell tick after it found the command queue
+// empty. A send queued in that gap has already moved the tick, so the idle receive waits
+// for a tick that never comes and the send sits until the next inbound datagram. The law
+// takes the loop's first turn by hand with exactly that interleaving; no datagram is sent
+// to the task's socket, so only the doorbell can release the send.
+@test
+fn front_h3_udp_send_queued_at_empty_poll_leaves_without_ingress(
+    tasks: Tasks,
+) -> Result[(), String] waits {
+    let env = h3_sim_env(tasks, 301420u64, 1000000u64)
+    let clock = env.clock
+    let n = env.udp_net
+    let (
+        take sock,
+        _,
+    ) = result.unwrap(host.udp_bind(n, std.net.localhost(443u16), h3_law_udp_opts()))
+    let (
+        take peer0,
+        peer_addr,
+    ) = result.unwrap(host.udp_bind(n, std.net.localhost(4433u16), h3_law_udp_opts()))
+    let mut peer = take peer0
+    let (interrupt, take hand0) = provide.clock(0u64, 0u64)
+    let mut hand = take hand0
+    let (cmd_tx, take cmd_rx): (Sender[H3UdpCmd], Receiver[H3UdpCmd]) = channel.new(4u64)
+    let (
+        inbox_tx,
+        take inbox_rx,
+    ): (Sender[H3FrontInbox], Receiver[H3FrontInbox]) = channel.new(4u64)
+    let io = h3_udp_io_open(H3UdpIoJob(
+        socket: take sock,
+        clock,
+        interrupt,
+        commands: take cmd_rx,
+        inbox: inbox_tx,
+        max_mtu: 1200u16,
+    ))
+    let seen = host.mono_ns(interrupt)
+    let cmd = channel.try_receive(io.commands)
+    let Error(Empty) = cmd else {
+        return Error("the command queue was not empty before the race")
+    }
+    let payload = string.as_bytes("raced")
+    let mut tx: List[UdpTx] = list.with_capacity(1u64)
+    list.push(mut tx, UdpTx(to: peer_addr, at: 0u64, len: list.len(payload), ecn: 0u8, dscp: 0u8))
+    // h3_send_udp_cmd's order: enqueue, then ring the doorbell.
+    result.unwrap(channel.try_send(cmd_tx, H3UdpSend(clone(payload), take tx, 0u64)))
+    core.clock.advance_to(mut hand, 1u64)
+    let driver = task.spawn(tasks, bytes 262144u64, (take io, seen, take cmd), h3_law_udp_io_raced)
+    let mut buf: Bytes = list.with_capacity(64u64)
+    let mut pkts: List[UdpPacket] = list.with_capacity(1u64)
+    let until = At(clock, host.mono_ns(clock) + 1000000000u64)
+    let got = host.udp_recv(mut peer, mut buf, mut pkts, until)
+    let _ = channel.try_send(cmd_tx, H3UdpStop)
+    core.clock.advance_to(mut hand, 2u64)
+    let _ = task.join(take driver)
+    let _ = take inbox_rx
+    h3_sim_env_stop(take env)
+    match got {
+        Ok(1u64) if buf == payload => Ok(()),
+        Error(TimedOut) => Error("the queued send waited for an inbound datagram"),
+        _ => Error("the peer did not receive exactly the queued datagram"),
+    }
+}

@@ -1,0 +1,84 @@
+fn udp_batch_opts(slots: u32) -> UdpOptions noalloc {
+    UdpOptions(slots, slot_bytes: 1536, recv_bytes: 0, send_bytes: 0, busy_poll_us: 0, stamps: None)
+}
+
+// Bug caught: a batched receive (recvmmsg) that reorders, drops or duplicates a datagram,
+// misplaces `at`/`len`, copies one message's peer or ECN onto its neighbours, or overruns
+// `out` at a capacity cut; a batched send that issues the head of a list whose tail is
+// invalid. The oracle is the sender's own list (NET-16 Receiving steps 1-4, Sending).
+@test
+fn udp_batch_follows_the_sender_list(n: Net, clock: Clock) -> Result[(), String] waits {
+    let (take socket, addr) = result.unwrap(host.udp_bind(n, net.localhost(0), udp_batch_opts(64)))
+    let mut receiver = take socket
+    let mut sender = result.unwrap(host.udp_open(n, false, udp_batch_opts(1)))
+    // Lengths rise so no GRO coalesce spans two packets; ECN cycles through all four codes.
+    let mut data: Bytes = list.with_capacity(2080)
+    let mut tx: List[UdpTx] = list.with_capacity(64)
+    for i in 0 .. 64u64 {
+        let at = list.len(data)
+        for j in 0 .. i + 1 {
+            list.push(mut data, int.truncate((i * 7 + j) % 251))
+        }
+        list.push(mut tx, UdpTx(to: addr, at, len: i + 1, ecn: int.truncate(i % 4), dscp: 0))
+    }
+    let until = At(clock, host.mono_ns(clock) + 5000000000u64)
+    if result.unwrap(host.udp_send(mut sender, data, tx, until)) != 64 {
+        return Error("the 64-packet list did not commit whole")
+    }
+    let peer = net.localhost(result.unwrap(host.udp_local_addr(sender)).port)
+    let mut got = 0u64
+    let mut calls = 0u64
+    while got < 64 {
+        // The first receive has room for 40 entries, so the burst is cut there.
+        let room = if calls == 0 {
+            40u64
+        } else {
+            64u64
+        }
+        let mut buf: Bytes = list.with_capacity(4096)
+        let mut pkts: List[UdpPacket] = list.with_capacity(room)
+        let k = result.unwrap(host.udp_recv(mut receiver, mut buf, mut pkts, until))
+        if k == 0 || k > room || list.len(pkts) != k || got + k > 64 {
+            return Error("a receive returned a count outside its room or the burst")
+        }
+        let mut offset = 0u64
+        for p in pkts {
+            let UdpPacket(peer: from, at, len, truncated, ecn, ..) = p
+            let UdpTx(at: sent_at, len: sent_len, ecn: sent_ecn, ..) = tx[got]
+            if from != peer || at != offset || len != sent_len || truncated || ecn != sent_ecn {
+                return Error("a received entry differs from the sender's row")
+            }
+            if list.slice(buf, at, at + len) != list.slice(data, sent_at, sent_at + sent_len) {
+                return Error("a received payload differs from the sender's bytes")
+            }
+            offset = offset + len
+            got = got + 1
+        }
+        if list.len(buf) != offset {
+            return Error("the buffer holds bytes no entry accounts for")
+        }
+        calls = calls + 1
+    }
+    // The tail row runs past `data`, so the whole list is refused with nothing sent, and
+    // the next valid datagram is the first the receiver sees.
+    let mut bad: List[UdpTx] = list.with_capacity(3)
+    list.push(mut bad, UdpTx(to: addr, at: 0, len: 1, ecn: 0, dscp: 0))
+    list.push(mut bad, UdpTx(to: addr, at: 1, len: 2, ecn: 0, dscp: 0))
+    list.push(mut bad, UdpTx(to: addr, at: list.len(data), len: 1, ecn: 0, dscp: 0))
+    let Error(Denied) = host.udp_send(mut sender, data, bad, until) else {
+        return Error("a list with an out-of-bounds tail row was not refused")
+    }
+    let sentinel = string.as_bytes("after")
+    let mut one: List[UdpTx] = list.with_capacity(1)
+    list.push(mut one, UdpTx(to: addr, at: 0, len: list.len(sentinel), ecn: 0, dscp: 0))
+    if result.unwrap(host.udp_send(mut sender, sentinel, one, until)) != 1 {
+        return Error("the sentinel did not commit")
+    }
+    let mut buf: Bytes = list.with_capacity(64)
+    let mut pkts: List[UdpPacket] = list.with_capacity(4)
+    if result.unwrap(host.udp_recv(mut receiver, mut buf, mut pkts, until)) != 1
+        || buf != sentinel {
+        return Error("the refused list sent a datagram")
+    }
+    Ok(())
+}
