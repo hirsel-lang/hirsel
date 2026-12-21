@@ -217,6 +217,193 @@ fn quote_path(mut out: Bytes, raw: Bytes) {
     list.push(mut out, 34u8)
 }
 
+fn tree_name(raw: Bytes, nul: bool) -> Result[Bytes, String] {
+    let n = list.len(raw)
+    if nul || n == 0 || raw[0] != 34 {
+        return Ok(clone(raw))
+    }
+    if n < 2 || raw[n - 1] != 34 {
+        return Error("unterminated quoted Git name")
+    }
+    let mut name: Bytes = []
+    let mut i = 1u64
+    while i < n - 1 {
+        let c = raw[i]
+        i += 1
+        if c == 34 {
+            return Error("unexpected quote in Git name")
+        }
+        if c != 92 {
+            list.push(mut name, c)
+            continue
+        }
+        if i >= n - 1 {
+            return Error("truncated escape in Git name")
+        }
+        let code = raw[i]
+        i += 1
+        if code == 34 || code == 92 {
+            list.push(mut name, code)
+        } else if let Some(at) = std.list.find_byte(b"abtnvfr", 0, 7, code) {
+            list.push(mut name, int.narrow(at + 7))
+        } else if code >= b'0'
+            && code <= b'3'
+            && i + 2 < n
+            && raw[i] >= b'0'
+            && raw[i] <= b'7'
+            && raw[i + 1] >= b'0'
+            && raw[i + 1] <= b'7' {
+            let b = (code - b'0') * 64 + (raw[i] - b'0') * 8 + (raw[i + 1] - b'0')
+            list.push(mut name, b)
+            i += 2
+        } else {
+            return Error("invalid escape in Git name")
+        }
+    }
+    Ok(take name)
+}
+
+fn tree_line(
+    mut repo: git.repository.Repository,
+    line: Bytes,
+    nul: bool,
+    missing_ok: bool,
+) -> Result[git.tree.Entry, String] waits {
+    let Some(tab) = std.list.find_byte(line, 0, list.len(line), b'\t') else {
+        return Error("missing tree entry name")
+    }
+    let Some(header) = string.view_utf8(list.slice(line, 0, tab)) else {
+        return Error("invalid Git tree entry")
+    }
+    let Some((bits, rest)) = string.split_once(header, " ") else {
+        return Error("missing tree entry mode")
+    }
+    let Some((kind, hex)) = string.split_once(rest, " ") else {
+        return Error("missing tree entry object")
+    }
+    let mode = git.tree.parse_mode(string.as_bytes(bits)) ?=> |_| "invalid tree entry mode"
+    let Some(take id) = git.object.parse(git.repository.format(repo), hex) else {
+        return Error("invalid tree entry object")
+    }
+    let name = tree_name(list.slice(line, tab + 1, list.len(line)), nul)?
+    let label = if let Some(text) = string.view_utf8(name) {
+        clone(text)
+    } else {
+        "<byte path>"
+    }
+    if std.list.find_byte(name, 0, list.len(name), b'/') != None {
+        return Error("path \(label) contains slash")
+    }
+    let want = git.tree.kind(mode)
+    if kind != git.object.name(want) {
+        return Error(
+            "entry '\(label)' object type (\(kind)) doesn't match mode type (\(git.object.name(want)))",
+        )
+    }
+    if let Some(actual) = git.repository.object_kind(mut repo, id)? {
+        if actual != want {
+            return Error(
+                "entry '\(label)' object \(hex) is a \(git.object.name(actual)) but specified type was (\(kind))",
+            )
+        }
+    } else if !missing_ok && mode != Submodule {
+        return Error("entry '\(label)' object \(hex) is unavailable")
+    }
+    Ok(git.tree.Entry(mode, id: take id, name: take name))
+}
+
+fn finish_tree(
+    repo: git.repository.Repository,
+    entries: List[git.tree.Entry],
+    streams: Option[(Stdin, Stdout)],
+    mut out: Bytes,
+) -> Result[(), String] waits {
+    let raw = git.tree.encode(git.repository.format(repo), entries) ?=> |_| "invalid Git tree"
+    let id = git.repository.write(repo, Tree, raw)?
+    let line = "\(git.object.hex(id))\n"
+    if let Some((_, sink)) = streams {
+        stdout.write_bytes(sink, string.as_bytes(line)) ?=> |_| "cannot write tree ID"
+    } else {
+        list.append(mut out, string.as_bytes(line))
+    }
+    Ok(())
+}
+
+fn make_tree(
+    mut repo: git.repository.Repository,
+    words: List[String],
+    data: Bytes,
+    streams: Option[(Stdin, Stdout)],
+) -> Result[Bytes, String] waits {
+    let mut nul = false
+    let mut missing_ok = false
+    let mut batch = false
+    for i in 1u64 .. list.len(words) {
+        match words[i] {
+            "-z" => {
+                nul = true
+            },
+            "--missing" => {
+                missing_ok = true
+            },
+            "--batch" => {
+                batch = true
+            },
+            _ => return Error("unsupported mktree argument"),
+        }
+    }
+    let terminator = if nul {
+        0u8
+    } else {
+        b'\n'
+    }
+    let mut entries: List[git.tree.Entry] = []
+    let mut out: Bytes = []
+    let mut partial: Bytes = []
+    let mut chunk: Bytes = list.with_capacity(8192)
+    if let None = streams {
+        list.append(mut chunk, data)
+    }
+    loop {
+        if let Some((source, _)) = streams {
+            list.clear(mut chunk)
+            let n = stdin.read(source, mut chunk, Never) ?=> |_| "cannot read tree input"
+            if n == 0 {
+                break
+            }
+        }
+        let mut at = 0u64
+        let n = list.len(chunk)
+        while let Some(end) = std.list.find_byte(chunk, at, n, terminator) {
+            list.append(mut partial, list.slice(chunk, at, end))
+            if list.is_empty(partial) {
+                if !batch {
+                    return Error("input format error: (blank line only valid in batch mode)")
+                }
+                finish_tree(repo, entries, streams, mut out)?
+                list.clear(mut entries)
+            } else {
+                let entry = tree_line(mut repo, partial, nul, missing_ok)?
+                list.push(mut entries, take entry)
+                list.clear(mut partial)
+            }
+            at = end + 1
+        }
+        list.append(mut partial, list.slice(chunk, at, n))
+        if let None = streams {
+            break
+        }
+    }
+    if !list.is_empty(partial) {
+        let entry = tree_line(mut repo, partial, nul, missing_ok)?
+        list.push(mut entries, take entry)
+    }
+    if !batch || !list.is_empty(entries) {
+        finish_tree(repo, entries, streams, mut out)?
+    }
+    Ok(take out)
+}
+
 fn tree_selection() -> git.repository.TreeSelection {
     git.repository.TreeSelection(recursive: false, show_trees: false, only_trees: false, roots: [])
 }
@@ -1313,10 +1500,11 @@ fn current_branch(mut repo: git.repository.Repository) -> Result[Bytes, String] 
     Ok(string.into_bytes("\(name)\n"))
 }
 
-fn dispatch(
+fn execute(
     grant: Dir,
     words: List[String],
     input: Bytes,
+    streams: Option[(Stdin, Stdout)],
     mut diagnostics: Diagnostics,
 ) -> Result[Bytes, String] waits {
     let mut cwd = "."
@@ -1332,7 +1520,7 @@ fn dispatch(
         }
         at += 2
     }
-    command(grant, d, cwd, list.slice(words, at, list.len(words)), input, mut diagnostics)
+    command(grant, d, cwd, list.slice(words, at, list.len(words)), input, streams, mut diagnostics)
 }
 
 fn command(
@@ -1341,6 +1529,7 @@ fn command(
     cwd: String,
     words: List[String],
     input: Bytes,
+    streams: Option[(Stdin, Stdout)],
     mut diagnostics: Diagnostics,
 ) -> Result[Bytes, String] waits {
     let n = list.len(words)
@@ -1431,6 +1620,9 @@ fn command(
     if words[0] == "update-index" {
         return update_index(repo, words)
     }
+    if words[0] == "mktree" {
+        return make_tree(mut repo, words, input, streams)
+    }
     if words[0] == "write-tree" {
         return write_tree(mut repo, words)
     }
@@ -1500,7 +1692,7 @@ pub fn main(argv: Args, input: Stdin, out: Stdout, err: Stderr, d: Dir) -> Resul
         std.io.read_all(input, mut data) ?=> |_| Exit(status: 1)
     }
     let mut diagnostics = new_diagnostics()
-    let result = dispatch(d, words, data, mut diagnostics)
+    let result = execute(d, words, data, Some((input, out)), mut diagnostics)
     if let Some(warning) = diagnostics.warning {
         let _ = stderr.write_line(err, "warning: \(warning)")
     }
