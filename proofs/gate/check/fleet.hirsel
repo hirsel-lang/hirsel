@@ -4,6 +4,8 @@
 //      crash check and a witness that a dead leader's beat is decided after its successor's Adopt.
 //   2. Closed topology, admission, evidence and issuer worlds with witnesses and progress controls.
 //   3. Complete observed fixture traces (`--trace-only`) against the four adaptive worlds.
+//      `--trace-from-tests` replays the six streams of a `hirsel test --json` report instead, each
+//      with its planted refusal. `--list` names those checks too, as `fresh/LAW`.
 //   4. Veil (Lean 4) all-N inductive fencing proof in proofs/fleet/FleetMoveVeil.lean.
 //   5. Abstract authority, writer projection, receipt, capacity and evidence inductions.
 // Any check that does not produce its expected verdict stops the run.
@@ -191,6 +193,111 @@ fn traces() -> List[TraceWorld] {
         world("FleetIssuer", "SlowHead", "slow-head", [("completion-age", 3)]),
         world("FleetAdmission", "RecoveredCall", "recovered-call", [("second-increment", 5)]),
     ]
+}
+
+/// A protocol that a Fleet law records: the law's suffix, the model, the config suffix, the rows
+/// and the row whose planted state TLC must refuse (proofs/fleet/README.md).
+type FreshWorld {
+    law: String,
+    cell: String,
+    suffix: String,
+    rows: u64,
+    planted: u64,
+}
+
+fn fresh_worlds() -> List[FreshWorld] {
+    let mut out: List[FreshWorld] = list.new()
+    for (
+        law,
+        cell,
+        suffix,
+        rows,
+        planted,
+    ) in [
+        ("credits", "FleetCredits", "", 5u64, 3u64),
+        ("control", "FleetControl", "", 5, 2),
+        ("topology", "FleetTopology", "Renewals", 11, 9),
+        ("admission", "FleetAdmission", "Pin", 2, 0),
+        ("evidence", "FleetEvidence", "Transit", 21, 9),
+        ("issuer", "FleetIssuer", "Tenure", 4, 2),
+    ] {
+        list.push(
+            mut out,
+            FreshWorld(
+                law: clone(law),
+                cell: clone(cell),
+                suffix: clone(suffix),
+                rows: rows,
+                planted: planted,
+            ),
+        )
+    }
+    out
+}
+
+fn fresh_module(module: String) -> bool {
+    for w in fresh_worlds() {
+        if w.cell == module {
+            return true
+        }
+    }
+    false
+}
+
+fn fresh_law(w: FreshWorld) -> String {
+    "hirsel.ai/fleet@1/laws/proof_trace_\(w.law)"
+}
+
+/// The green and red streams of one law's stdout. Both carry every row, and they differ in the
+/// planted row's state alone, so a refusal at any other row is the model's.
+fn fresh_streams(w: FreshWorld, out: String) -> Result[(String, String), String] {
+    let mut green = string.new()
+    let mut red = string.new()
+    let mut n = 0u64
+    let mut at = 0u64
+    while let Some((line, next)) = string.next_line(out, at) {
+        at = next
+        let Some(accepted) = string.strip_prefix(line, "FLEET_TRACE \(w.cell) green ") else {
+            return Error("\(w.law): expected green row \(n)")
+        }
+        let Some((second, after)) = string.next_line(out, at) else {
+            return Error("\(w.law): missing red row \(n)")
+        }
+        at = after
+        let Some(refused) = string.strip_prefix(second, "FLEET_TRACE \(w.cell) red ") else {
+            return Error("\(w.law): expected red row \(n)")
+        }
+        if n == w.planted {
+            let Some((head, state)) = string.split_once(accepted, ",\"state\":") else {
+                return Error("\(w.law): row \(n) has no state")
+            }
+            let Some((red_head, red_state)) = string.split_once(refused, ",\"state\":") else {
+                return Error("\(w.law): red row \(n) has no state")
+            }
+            if head != red_head || state == red_state {
+                return Error("\(w.law): row \(n) must plant only a state")
+            }
+        } else if accepted != refused {
+            return Error("\(w.law): red row \(n) differs outside the planted row")
+        }
+        string.push(mut green, "\(accepted)\n")
+        string.push(mut red, "\(refused)\n")
+        n = n + 1
+    }
+    if n != w.rows {
+        return Error("\(w.law): expected \(w.rows) rows, got \(n)")
+    }
+    Ok((take green, take red))
+}
+
+/// Every world's streams. One missing or malformed world refuses the report for all of them.
+fn fresh_report(tests: List[J]) -> Result[List[(FreshWorld, String, String)], String] {
+    let mut out: List[(FreshWorld, String, String)] = list.new()
+    for w in fresh_worlds() {
+        let (green, red) = fresh_streams(w, trace_stdout(tests, fresh_law(w))?)?
+        list.push(mut out, (clone(w), take green, take red))
+    }
+    Ok(out)
 }
 
 /// The Veil inductions and each one's required theorems.
@@ -507,6 +614,39 @@ fn check_model(
     say(h, "PASS \(name): TLC \(verdict)")
 }
 
+fn fresh_check(w: FreshWorld) -> String {
+    "tlc/Trace\(w.cell)/Trace\(w.cell)\(w.suffix).cfg/fresh/\(w.law)"
+}
+
+fn fresh_traces(h: Host, mut f: Fleet, mut c: Checks, report: String) -> Result[(), String] waits {
+    let tests = read_report(h, report)?
+    for (w, green, red) in fresh_report(tests)? {
+        if !want(h, mut c, w.cell, fresh_check(w))? {
+            continue
+        }
+        let law = fresh_law(w)
+        let (_, captured) = fresh_stdout(h, report, tests, law)?
+        // The laws reach most of the programs through path dependencies.
+        check_producer(h, "core/programs", captured)?
+        say(h, "== fresh execution of \(law)")?
+        let module = "Trace\(w.cell)"
+        let name = "\(module)\(w.suffix)"
+        for (
+            stream,
+            rows,
+            expect,
+        ) in [
+            ("green", clone(green), tlc.reached("TraceUnfinished")),
+            ("red", clone(red), tlc.refused("TraceUnfinished", Some([w.planted + 1]))),
+        ] {
+            let path = "\(f.tmp)/\(w.law)-\(stream).ndjson"
+            write_text(h, path, rows)?
+            check_model(h, mut f, module, name, clone(expect), Some(path))?
+        }
+    }
+    Ok(())
+}
+
 pub fn fleet_checks(h: Host, o: Options) -> Result[bool, String] waits {
     let mut c = checks(h, o)
     let cp = if o.list {
@@ -524,7 +664,20 @@ pub fn fleet_checks(h: Host, o: Options) -> Result[bool, String] waits {
         None => 2,
     }
     let mut f = Fleet(cp: take cp, tmp: take tmp, workers: workers, runs: 0)
-    for w in traces() {
+    if o.list {
+        for w in fresh_worlds() {
+            let _ = want(h, mut c, w.cell, fresh_check(w))?
+        }
+    }
+    if let Some(report) = o.trace_from_tests {
+        fresh_traces(h, mut f, mut c, report)?
+    }
+    let archived: List[TraceWorld] = if option.is_some(o.trace_from_tests) {
+        list.new()
+    } else {
+        traces()
+    }
+    for w in archived {
         let module = "Trace\(w.cell)"
         let name = "\(module)\(w.suffix)"
         let mut fixtures: List[(String, Option[u64])] = list.new()

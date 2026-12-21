@@ -5,7 +5,7 @@ The TLC and Lean proof checker, in Hirsel. The Store, Runner, Fleet and Git mode
 ```text
 store  [--module M] [--workers N] [--deep] [--save-traces] [--trace F | --trace-from-tests R] [--trace-only] [--list]
 runner [--module M] [--workers N] [--trace F | --trace-from-tests R] [--trace-only] [--list]
-fleet  [--module M] [--workers N] [--trace-only] [--list]
+fleet  [--module M] [--workers N] [--trace-from-tests R] [--trace-only] [--list]
 git    [--module M] [--workers N] [--list]
 lean   core-ir | checked-ir | evidence
 lean   produce --base SHA --candidate SHA
@@ -62,7 +62,7 @@ proofs_check lean core-ir
 
 `hirsel test proofs/gate/check --all -j 2` runs the checker's laws.
 
-## Fresh Store and Runner traces
+## Fresh Store, Runner and Fleet traces
 
 Run these commands from the checkout root with the helper above. Give each
 run an empty directory under `target` and stop on the first failure. Keep the
@@ -89,6 +89,11 @@ hirsel test core/programs/runner "${common[@]}" \
     --exact runner@1/runner/test_runner_gate_trace \
     --test-outputs "$run/runner.json.outputs" >"$run/runner.json"
 proofs_check runner --module RunnerGate --trace-only --workers 2 --trace-from-tests "$run/runner.json"
+
+hirsel test core/programs/fleet "${common[@]}" \
+    $(printf -- '--exact hirsel.ai/fleet@1/laws/proof_trace_%s ' credits control topology admission evidence issuer) \
+    --test-outputs "$run/fleet.json.outputs" >"$run/fleet.json"
+proofs_check fleet --trace-only --workers 2 --trace-from-tests "$run/fleet.json"
 ```
 
 The checker requires a complete successful v2 report with zero cached, failed,
@@ -100,13 +105,21 @@ RunnerGate requires both recoveries and checks for all gate witnesses by the
 first reopen. TLC checks every row, including the suffix whose timings vary.
 Both paths run their negative controls.
 
+The Fleet report must hold all six laws, even when `--module` replays one. Each
+law prints a green and a red stream that differ in one planted state. TLC must
+accept every green row and refuse the red stream at the planted row.
+`proofs/fleet/README.md` lists the worlds and what they leave unchecked. `fleet
+--list` names these checks as `fresh/LAW`, and the `fleet-fresh-traces` cell
+runs them.
+
 The report and raw stdout must be at least as recent as the package sources,
 data and lockfiles. This check catches reuse across local edits. The v2 report
 has no revision identifier, so CI must generate it in the job that consumes it.
-Run all four checks on `core/programs/store/**` changes because RunnerGate uses
-the Store. Run RunnerGate on `core/programs/runner/**` changes. Include
-`proofs/gate/check/**`, `proofs/store/**` and `proofs/runner/**` for changes to
-the checker, models or fixtures.
+Run every check on `core/programs/store/**` changes because RunnerGate and
+Fleet use the Store. Run RunnerGate and Fleet on `core/programs/runner/**`
+changes, and Fleet on changes to its other path dependencies. Include
+`proofs/gate/check/**`, `proofs/store/**`, `proofs/runner/**` and
+`proofs/fleet/**` for changes to the checker, models or fixtures.
 
 ## Compiled evidence tests
 

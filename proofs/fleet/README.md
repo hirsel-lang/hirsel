@@ -202,6 +202,10 @@ hirsel test core/programs/fleet --package-store core/vendor --frozen --all \
     --test-outputs fleet.json.outputs --json >fleet.json
 ```
 
+`proofs_check fleet --trace-only --trace-from-tests fleet.json` replays all six
+worlds and their negative controls. It applies the rules below and refuses a
+report that lacks a world.
+
 Select each executed `hirsel.ai/fleet@1/laws/proof_trace_<suffix>` from
 the successful report. Its stdout alternates `FLEET_TRACE <world> green `
 and `FLEET_TRACE <world> red ` prefixes, each followed by one complete
