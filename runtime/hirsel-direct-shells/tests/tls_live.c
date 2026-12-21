@@ -3,6 +3,30 @@
 #include <arpa/inet.h>
 #include <unistd.h>
 #include <sys/wait.h>
+#if defined(__x86_64__)
+#include <cpuid.h>
+#elif defined(__aarch64__)
+#include <sys/auxv.h>
+#include <asm/hwcap.h>
+#endif
+
+extern Word hirsel_core_aes_mode(void);
+
+static void check_aes_dispatch(void) {
+    Word expected = 0;
+#if defined(__x86_64__)
+    unsigned a, b, c, d;
+    if (__builtin_cpu_supports("aes") && __builtin_cpu_supports("pclmul")) {
+        expected = 1;
+        if (__builtin_cpu_supports("avx2") && __get_cpuid_count(7, 0, &a, &b, &c, &d)
+            && (c & bit_VAES) && (c & bit_VPCLMULQDQ)) expected = 2;
+    }
+#elif defined(__aarch64__)
+    Word caps = getauxval(AT_HWCAP);
+    expected = (caps & HWCAP_AES) && (caps & HWCAP_PMULL);
+#endif
+    assert(hirsel_core_aes_mode() == expected);
+}
 
 typedef struct { Word value, error, written; uint8_t status, family; Word hi, lo; uint16_t port; } Address;
 extern Address hirsel_core_host_listen(Word, Word, uint8_t, Word, Word, uint16_t, uint16_t, Word);
@@ -385,6 +409,7 @@ static void bad_bindings(Word *input, View *names, Binding *rows) {
 }
 
 int main(void) {
+    check_aes_dispatch();
     Word grants[] = {9,0, 11,0, 1,0, 11,0, 3,0, 11,0, 11,0, 11,0}, rules[3][11] = {
         {0,0,0x7f000001,32 | (1UL<<16) | (65535UL<<32)},
         {1,0,0x7f000001,32 | (1UL<<16) | (65535UL<<32)},

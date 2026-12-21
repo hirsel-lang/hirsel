@@ -218,6 +218,41 @@ fn intrinsic(mut code: Bytes, name: String, count: u64, order: String) -> Result
         list.append(mut code, b"\xdb\xe3\x68\x80\x1f\x00\x00\x0f\xae\x14\x24\x58")
         return Ok(Void)
     }
+    if name == "xgetbv0" && count == 0 {
+        list.append(mut code, b"\x31\xc9\x0f\x01\xd0") // xor ecx,ecx, xgetbv
+        return Ok(Word)
+    }
+    if name == "aes_subword" && count == 1 {
+        list.append(
+            mut code,
+            b"\x66\x0f\x6e\xc7\x66\x0f\x70\xc0\x00\x66\x0f\xef\xc9\x66\x0f\x38\xdd\xc1\x66\x0f\x7e\xc0",
+        ) // movd xmm0,edi, pshufd xmm0,xmm0,0, pxor xmm1,xmm1, aesenclast xmm0,xmm1, movd eax,xmm0
+        return Ok(Word)
+    }
+    if name == "aes_encrypt" && count == 4 {
+        list.append(
+            mut code,
+            b"\xf3\x0f\x6f\x02\xf3\x0f\x6f\x0f\x66\x0f\xef\xc1",
+        ) // movdqu xmm0,[rdx], movdqu xmm1,[rdi], pxor xmm0,xmm1
+        x86_aes_rounds(mut code, 1, false)
+        list.append(mut code, b"\xf3\x0f\x7f\x01") // movdqu [rcx],xmm0
+        return Ok(Void)
+    }
+    if name == "aes_ctr8" && count == 6 {
+        list.append(mut code, b"\x48\x83\xbf\x70\x01\x00\x00\x02") // cmp qword ptr [rdi+368],2
+        list.append(mut code, b"\x0f\x85")
+        let narrow = hole(mut code)
+        x86_ctr_batch(mut code, true)
+        let done = jump(false, mut code)
+        patch_forward(mut code, narrow)
+        x86_ctr_batch(mut code, false)
+        patch_forward(mut code, done)
+        return Ok(Void)
+    }
+    if name == "ghash_blocks" && count == 5 {
+        x86_ghash(mut code)
+        return Ok(Void)
+    }
     if name == "cpuid" && count == 2 {
         // CPUID(leaf, 0) into four consecutive u32 words. Preserve RBX.
         list.append(
@@ -346,4 +381,318 @@ fn intrinsic(mut code: Bytes, name: String, count: u64, order: String) -> Result
     }
     extend(mut code, width)
     Ok(Word)
+}
+
+// AES-CTR uses the low 32 bits of the big-endian counter. Keep those
+// four bytes in host order between batches and permute only for AES.
+fn x86_aes_rounds(mut code: Bytes, lanes: u8, wide: bool) {
+    list.append(
+        mut code,
+        b"\x48\x8d\x47\x10\x49\x89\xf2\x49\xff\xca",
+    ) // lea rax,[rdi+16], mov r10,rsi, dec r10
+    let top = list.len(code)
+    for last in [false, true] {
+        if wide {
+            list.append(mut code, b"\xc4\x62\x7d\x5a\x00") // vbroadcasti128 ymm8,[rax]
+        } else {
+            list.append(mut code, b"\xf3\x44\x0f\x6f\x00") // movdqu xmm8,[rax]
+        }
+        for i in 0u8 .. lanes {
+            if wide {
+                list.append(mut code, b"\xc4\xc2") // VAESENC ymm_i, ymm_i, ymm8
+                list.push(mut code, 0x7d - 8 * i)
+            } else {
+                list.append(mut code, b"\x66\x41\x0f\x38") // AESENC xmm_i, xmm8
+            }
+            list.push(
+                mut code,
+                if last {
+                    0xdd
+                } else {
+                    0xdc
+                },
+            )
+            list.push(mut code, 0xc0 + i * 8)
+        }
+        if !last {
+            list.append(mut code, b"\x48\x83\xc0\x10\x49\xff\xca") // add rax,16, dec r10
+            x86_again(mut code, top)
+        }
+    }
+}
+
+fn x86_again(mut code: Bytes, top: u64) {
+    list.append(mut code, b"\x0f\x85")
+    list.put_word_le(mut code, -int.narrow::[u64, i32](list.len(code) + 4 - top))
+}
+
+fn x86_ctr_batch(mut code: Bytes, wide: bool) {
+    if wide {
+        list.append(
+            mut code,
+            b"\xc4\x62\x7d\x5a\x8f\xb0\x01\x00\x00\xc4\x62\x7d\x5a\x97\xc0\x01\x00\x00",
+        ) // vbroadcasti128 ymm9,[rdi+432], vbroadcasti128 ymm10,[rdi+448]
+        list.append(
+            mut code,
+            b"\xc4\x62\x7d\x5a\x1a\xc4\x42\x25\x00\xd9",
+        ) // vbroadcasti128 ymm11,[rdx], vpshufb ymm11,ymm11,ymm9
+        list.append(
+            mut code,
+            b"\xc4\x41\x21\xfe\xe2\xc4\x43\x25\x38\xdc\x01",
+        ) // vpaddd xmm12,xmm11,xmm10, vinserti128 ymm11,ymm11,xmm12,1
+        list.append(
+            mut code,
+            b"\xc4\x41\x25\xfe\xda\xc4\x41\x2d\xfe\xd2",
+        ) // vpaddd ymm11,ymm11,ymm10, vpaddd ymm10,ymm10,ymm10
+        list.append(mut code, b"\xc4\x62\x7d\x5a\x2f") // vbroadcasti128 ymm13,[rdi]
+    } else {
+        list.append(
+            mut code,
+            b"\xf3\x44\x0f\x6f\x8f\xb0\x01\x00\x00\xf3\x44\x0f\x6f\x97\xc0\x01\x00\x00",
+        ) // movdqu xmm9,[rdi+432], movdqu xmm10,[rdi+448]
+        list.append(
+            mut code,
+            b"\xf3\x44\x0f\x6f\x1a\x66\x45\x0f\x38\x00\xd9\x66\x45\x0f\xfe\xda",
+        ) // movdqu xmm11,[rdx], pshufb xmm11,xmm9, paddd xmm11,xmm10
+        list.append(mut code, b"\xf3\x44\x0f\x6f\x2f") // movdqu xmm13,[rdi]
+    }
+    let top = list.len(code)
+    if wide {
+        for i in 0u8 .. 4u8 {
+            list.append(mut code, b"\xc4\xc2\x25\x00") // VPSHUFB ymm_i, ymm11, ymm9
+            list.push(mut code, 0xc1 + i * 8)
+            list.append(mut code, b"\xc4\x41\x25\xfe\xda") // vpaddd ymm11,ymm11,ymm10
+            list.append(mut code, b"\xc4\xc1")
+            list.push(mut code, 0x7d - 8 * i)
+            list.push(mut code, 0xef)
+            list.push(mut code, 0xc5 + i * 8)
+        }
+        x86_aes_rounds(mut code, 4, true)
+        for i in 0u8 .. 4u8 {
+            list.push(mut code, 0xc5)
+            list.push(mut code, 0xfd - 8 * i)
+            list.push(mut code, 0xef) // VPXOR ymm_i, ymm_i, [rcx + offset]
+            list.push(mut code, 0x41 + i * 8)
+            list.push(mut code, i * 32)
+            list.append(mut code, b"\xc4\xc1\x7e\x7f") // VMOVDQU [r8 + offset], ymm_i
+            list.push(mut code, 0x40 + i * 8)
+            list.push(mut code, i * 32)
+        }
+    } else {
+        for i in 0u8 .. 8u8 {
+            list.append(mut code, b"\x66\x41\x0f\x6f") // MOVDQA xmm_i, xmm11
+            list.push(mut code, 0xc3 + i * 8)
+            list.append(mut code, b"\x66\x45\x0f\xfe\xda") // paddd xmm11,xmm10
+            list.append(mut code, b"\x66\x41\x0f\x38\x00")
+            list.push(mut code, 0xc1 + i * 8)
+            list.append(mut code, b"\x66\x41\x0f\xef")
+            list.push(mut code, 0xc5 + i * 8)
+        }
+        x86_aes_rounds(mut code, 8, false)
+        for i in 0u8 .. 8u8 {
+            list.append(mut code, b"\xf3\x44\x0f\x6f\x61") // unaligned source
+            list.push(mut code, i * 16)
+            list.append(mut code, b"\x66\x41\x0f\xef")
+            list.push(mut code, 0xc4 + i * 8)
+            list.append(mut code, b"\xf3\x41\x0f\x7f")
+            list.push(mut code, 0x40 + i * 8)
+            list.push(mut code, i * 16)
+        }
+    }
+    list.append(
+        mut code,
+        b"\x48\x81\xc1\x80\x00\x00\x00\x49\x81\xc0\x80\x00\x00\x00\x49\xff\xc9",
+    ) // add rcx,128, add r8,128, dec r9
+    x86_again(mut code, top)
+    if wide {
+        list.append(mut code, b"\xc5\xf8\x77") // vzeroupper
+    }
+}
+
+// Products are accumulated in three 128-bit columns. In wide mode
+// the two independent columns of each YMM register fold together once.
+fn x86_hash_pair(mut code: Bytes, first: bool) {
+    list.append(
+        mut code,
+        b"\xc5\xfe\x6f\x22\xc5\xfe\x6f\x28",
+    ) // vmovdqu ymm4,[rdx], vmovdqu ymm5,[rax]
+    list.append(
+        mut code,
+        b"\xc5\xcd\x71\xd4\x04\xc5\xb5\xdb\xf6\xc5\xb5\xdb\xe4",
+    ) // vpsrlw ymm6,ymm4,4, vpand ymm6,ymm6,ymm9, vpand ymm4,ymm4,ymm9
+    list.append(
+        mut code,
+        b"\xc4\xe2\x2d\x00\xf6\xc4\xe2\x2d\x00\xe4\xc5\xdd\x71\xf4\x04",
+    ) // vpshufb ymm6,ymm10,ymm6, vpshufb ymm4,ymm10,ymm4, vpsllw ymm4,ymm4,4
+    list.append(mut code, b"\xc5\xdd\xeb\xe6") // vpor ymm4,ymm4,ymm6
+    if first {
+        list.append(mut code, b"\xc5\xdd\xef\xe0") // vpxor ymm4,ymm4,ymm0
+    }
+    list.append(
+        mut code,
+        b"\xc4\xe3\x5d\x44\xf5\x00\xc4\xe3\x5d\x44\xfd\x11",
+    ) // vpclmulqdq ymm6,ymm4,ymm5,0, vpclmulqdq ymm7,ymm4,ymm5,17
+    list.append(
+        mut code,
+        b"\xc4\x63\x5d\x44\xc5\x01\xc4\xe3\x5d\x44\xe5\x10",
+    ) // vpclmulqdq ymm8,ymm4,ymm5,1, vpclmulqdq ymm4,ymm4,ymm5,16
+    list.append(mut code, b"\xc5\x3d\xef\xc4") // vpxor ymm8,ymm8,ymm4
+    if first {
+        list.append(
+            mut code,
+            b"\xc5\xfd\x6f\xce\xc5\x7d\x7f\xc2\xc5\xfd\x6f\xdf",
+        ) // vmovdqa ymm1,ymm6, vmovdqa ymm2,ymm8, vmovdqa ymm3,ymm7
+    } else {
+        list.append(
+            mut code,
+            b"\xc5\xf5\xef\xce\xc5\xbd\xef\xd2\xc5\xe5\xef\xdf",
+        ) // vpxor ymm1,ymm1,ymm6, vpxor ymm2,ymm2,ymm8, vpxor ymm3,ymm3,ymm7
+    }
+    list.append(mut code, b"\x48\x83\xc2\x20\x48\x83\xc0\x20") // add rdx,32, add rax,32
+}
+
+fn x86_hash_one(mut code: Bytes) {
+    list.append(
+        mut code,
+        b"\xf3\x0f\x6f\x22\xf3\x0f\x6f\x28",
+    ) // movdqu xmm4,[rdx], movdqu xmm5,[rax]
+    list.append(
+        mut code,
+        b"\x66\x0f\x6f\xf4\x66\x0f\x71\xd6\x04\x66\x41\x0f\xdb\xf1\x66\x41\x0f\xdb\xe1",
+    ) // movdqa xmm6,xmm4, psrlw xmm6,4, pand xmm6,xmm9, pand xmm4,xmm9
+    list.append(
+        mut code,
+        b"\x66\x41\x0f\x6f\xfa\x66\x0f\x38\x00\xfe",
+    ) // movdqa xmm7,xmm10, pshufb xmm7,xmm6
+    list.append(
+        mut code,
+        b"\x66\x41\x0f\x6f\xf2\x66\x0f\x38\x00\xf4\x66\x0f\x71\xf6\x04\x66\x0f\xeb\xf7",
+    ) // movdqa xmm6,xmm10, pshufb xmm6,xmm4, psllw xmm6,4, por xmm6,xmm7
+    list.append(mut code, b"\x66\x0f\xef\xf0\x66\x0f\xef\xc0") // pxor xmm6,xmm0, pxor xmm0,xmm0
+    list.append(
+        mut code,
+        b"\x66\x0f\x6f\xe6\x66\x0f\x3a\x44\xe5\x00\x66\x0f\xef\xcc",
+    ) // movdqa xmm4,xmm6, pclmulqdq xmm4,xmm5,0, pxor xmm1,xmm4
+    list.append(
+        mut code,
+        b"\x66\x0f\x6f\xe6\x66\x0f\x3a\x44\xe5\x11\x66\x0f\xef\xdc",
+    ) // movdqa xmm4,xmm6, pclmulqdq xmm4,xmm5,17, pxor xmm3,xmm4
+    list.append(
+        mut code,
+        b"\x66\x0f\x6f\xe6\x66\x0f\x3a\x44\xe5\x01\x66\x0f\xef\xd4",
+    ) // movdqa xmm4,xmm6, pclmulqdq xmm4,xmm5,1, pxor xmm2,xmm4
+    list.append(
+        mut code,
+        b"\x66\x0f\x3a\x44\xf5\x10\x66\x0f\xef\xd6",
+    ) // pclmulqdq xmm6,xmm5,16, pxor xmm2,xmm6
+    list.append(mut code, b"\x48\x83\xc2\x10\x48\x83\xc0\x10") // add rdx,16, add rax,16
+}
+
+fn x86_hash_reduce(mut code: Bytes) {
+    list.append(
+        mut code,
+        b"\x66\x0f\x6f\xe2\x66\x0f\x73\xfc\x08\x66\x0f\xef\xcc",
+    ) // movdqa xmm4,xmm2, pslldq xmm4,8, pxor xmm1,xmm4
+    list.append(mut code, b"\x66\x0f\x73\xda\x08\x66\x0f\xef\xda") // psrldq xmm2,8, pxor xmm3,xmm2
+    // Reduce high limbs first so the overflow of the first multiply
+    // is included in the second one (x^128 = x^7 + x^2 + x + 1).
+    list.append(
+        mut code,
+        b"\x66\x0f\x6f\xe3\x66\x41\x0f\x3a\x44\xe3\x01",
+    ) // movdqa xmm4,xmm3, pclmulqdq xmm4,xmm11,1
+    list.append(
+        mut code,
+        b"\x66\x0f\x6f\xc4\x66\x0f\x73\xf8\x08\x66\x0f\xef\xc1",
+    ) // movdqa xmm0,xmm4, pslldq xmm0,8, pxor xmm0,xmm1
+    list.append(
+        mut code,
+        b"\x66\x0f\x73\xdc\x08\x66\x0f\xef\xdc\x66\x41\x0f\x3a\x44\xdb\x00\x66\x0f\xef\xc3",
+    ) // psrldq xmm4,8, pxor xmm3,xmm4, pclmulqdq xmm3,xmm11,0, pxor xmm0,xmm3
+}
+
+fn x86_ghash(mut code: Bytes) {
+    list.append(
+        mut code,
+        b"\xf3\x0f\x6f\x07\x41\xba\x87\x00\x00\x00\x66\x45\x0f\x6e\xda",
+    ) // movdqu xmm0,[rdi], mov r10d,135, movd xmm11,r10d
+    list.append(mut code, b"\x49\x83\xf8\x02") // cmp r8,2
+    list.append(mut code, b"\x0f\x85")
+    let normal = hole(mut code)
+    list.append(mut code, b"\x48\x83\xf9\x08") // cmp rcx,8
+    list.append(mut code, b"\x0f\x82")
+    let short_input = hole(mut code)
+    list.append(
+        mut code,
+        b"\xc5\xf8\x77\xc4\x62\x7d\x5a\x8e\x90\x00\x00\x00\xc4\x62\x7d\x5a\x96\xa0\x00\x00\x00",
+    ) // vzeroupper, vbroadcasti128 ymm9,[rsi+144], vbroadcasti128 ymm10,[rsi+160]
+    let wide = list.len(code)
+    list.append(mut code, b"\x48\x89\xf0") // mov rax,rsi
+    for i in 0u64 .. 4u64 {
+        x86_hash_pair(mut code, i == 0)
+    }
+    list.append(
+        mut code,
+        b"\xc4\xe3\x7d\x39\xcc\x01\xc5\xf1\xef\xcc",
+    ) // vextracti128 xmm4,ymm1,1, vpxor xmm1,xmm1,xmm4
+    list.append(
+        mut code,
+        b"\xc4\xe3\x7d\x39\xd4\x01\xc5\xe9\xef\xd4",
+    ) // vextracti128 xmm4,ymm2,1, vpxor xmm2,xmm2,xmm4
+    list.append(
+        mut code,
+        b"\xc4\xe3\x7d\x39\xdc\x01\xc5\xe1\xef\xdc",
+    ) // vextracti128 xmm4,ymm3,1, vpxor xmm3,xmm3,xmm4
+    // VEX-encoded reduction keeps the upper lanes of the masks live.
+    list.append(
+        mut code,
+        b"\xc5\xd9\x73\xfa\x08\xc5\xf1\xef\xcc",
+    ) // vpslldq xmm4,xmm2,8, vpxor xmm1,xmm1,xmm4
+    list.append(
+        mut code,
+        b"\xc5\xe9\x73\xda\x08\xc5\xe1\xef\xda",
+    ) // vpsrldq xmm2,xmm2,8, vpxor xmm3,xmm3,xmm2
+    list.append(
+        mut code,
+        b"\xc4\xc3\x61\x44\xe3\x01\xc5\xf9\x73\xfc\x08\xc5\xf9\xef\xc1",
+    ) // vpclmulqdq xmm4,xmm3,xmm11,1, vpslldq xmm0,xmm4,8, vpxor xmm0,xmm0,xmm1
+    list.append(
+        mut code,
+        b"\xc5\xd9\x73\xdc\x08\xc5\xe1\xef\xdc\xc4\xc3\x61\x44\xdb\x00\xc5\xf9\xef\xc3",
+    ) // vpsrldq xmm4,xmm4,8, vpxor xmm3,xmm3,xmm4, vpclmulqdq xmm3,xmm3,xmm11,0, vpxor xmm0,xmm0,xmm3
+    list.append(mut code, b"\x48\x83\xe9\x08\x48\x83\xf9\x08") // sub rcx,8, cmp rcx,8
+    list.append(mut code, b"\x0f\x83")
+    let distance = list.len(code) + 4 - wide
+    list.put_word_le(mut code, -int.narrow::[u64, i32](distance))
+    list.append(mut code, b"\xc5\xf8\x77") // vzeroupper
+    patch_forward(mut code, normal)
+    patch_forward(mut code, short_input)
+    list.append(mut code, b"\x48\x85\xc9") // test rcx,rcx
+    list.append(mut code, b"\x0f\x84")
+    let done = hole(mut code)
+    list.append(
+        mut code,
+        b"\xf3\x44\x0f\x6f\x8e\x90\x00\x00\x00\xf3\x44\x0f\x6f\x96\xa0\x00\x00\x00",
+    ) // movdqu xmm9,[rsi+144], movdqu xmm10,[rsi+160]
+    let group = list.len(code)
+    list.append(
+        mut code,
+        b"\x41\xb9\x08\x00\x00\x00\x4c\x39\xc9\x4c\x0f\x42\xc9\x4c\x29\xc9",
+    ) // mov r9d,8, cmp rcx,r9, cmovb r9,rcx, sub rcx,r9
+    list.append(
+        mut code,
+        b"\x4c\x89\xc8\x48\xc1\xe0\x04\x48\xf7\xd8\x48\x8d\x84\x06\x80\x00\x00\x00",
+    ) // mov rax,r9, shl rax,4, neg rax, lea rax,[rsi+rax+128]
+    list.append(
+        mut code,
+        b"\x66\x0f\xef\xc9\x66\x0f\xef\xd2\x66\x0f\xef\xdb",
+    ) // pxor xmm1,xmm1, pxor xmm2,xmm2, pxor xmm3,xmm3
+    let block = list.len(code)
+    x86_hash_one(mut code)
+    list.append(mut code, b"\x49\xff\xc9") // dec r9
+    x86_again(mut code, block)
+    x86_hash_reduce(mut code)
+    list.append(mut code, b"\x48\x85\xc9") // test rcx,rcx
+    x86_again(mut code, group)
+    patch_forward(mut code, done)
+    list.append(mut code, b"\xf3\x0f\x7f\x07") // movdqu [rdi],xmm0
 }

@@ -167,27 +167,32 @@ fn aes_sub(p: u64) noalloc {
 }
 
 @private_kernel
-fn sub_word(x: u64) -> u64 noalloc {
-    let q = rt.stack_alloc(64, 8)
-    let mut i = 0
-    while i < 8 {
-        rt.store64(q + 8 * i, (x >> i) & 0x01010101)
-        i = i + 1
+fn sub_word(x: u64, mode: u64) -> u64 noalloc {
+    if mode != 0 {
+        rt.aes_subword(x)
+    } else {
+        let q = rt.stack_alloc(64, 8)
+        let mut i = 0
+        while i < 8 {
+            rt.store64(q + 8 * i, (x >> i) & 0x01010101)
+            i = i + 1
+        }
+        aes_sub(q)
+        let mut word = 0
+        i = 0
+        while i < 8 {
+            word = word | ((rt.load64(q + 8 * i) & 0x01010101) << i)
+            i = i + 1
+        }
+        rt.wipe(q, 64)
+        word
     }
-    aes_sub(q)
-    let mut word = 0
-    i = 0
-    while i < 8 {
-        word = word | ((rt.load64(q + 8 * i) & 0x01010101) << i)
-        i = i + 1
-    }
-    rt.wipe(q, 64)
-    word
 }
 
-// Up to 15 transposed round keys (960 bytes), followed by H for GCM.
+// Portable rounds use four transposed copies of each key. Hardware rounds
+// consume the untransposed schedule. Both leave H at byte 960.
 @private_kernel
-fn aes_expand(suite: u64, key: u64, schedule: u64) noalloc {
+fn aes_expand(suite: u64, key: u64, schedule: u64, mode: u64) noalloc {
     let keys = rt.stack_alloc(240, 8)
     let width = if suite == 0 {
         16
@@ -205,22 +210,26 @@ fn aes_expand(suite: u64, key: u64, schedule: u64) noalloc {
     while i < end {
         let mut word = rt.load32(keys + i - 4)
         if (i & (width - 1)) == 0 {
-            word = sub_word(ror32(word, 8)) ^ rc
+            word = sub_word(ror32(word, 8), mode) ^ rc
             rc = ((rc << 1) & 255) ^ ((rc >> 7) * 0x1b)
         } else if width == 32 && (i & 31) == 16 {
-            word = sub_word(word)
+            word = sub_word(word, mode)
         }
         rt.store32(keys + i, rt.load32(keys + i - width) ^ word)
         i = i + 4
     }
-    i = 0
-    while i < end {
-        let q = schedule + i * 4
-        rt.copy(q, keys + i, 16)
-        rt.copy(q + 16, q, 16)
-        rt.copy(q + 32, q, 32)
-        aes_transpose(q)
-        i = i + 16
+    if mode != 0 {
+        rt.copy(schedule, keys, end)
+    } else {
+        i = 0
+        while i < end {
+            let q = schedule + i * 4
+            rt.copy(q, keys + i, 16)
+            rt.copy(q + 16, q, 16)
+            rt.copy(q + 32, q, 32)
+            aes_transpose(q)
+            i = i + 16
+        }
     }
     rt.wipe(keys, 240)
 }
@@ -276,7 +285,7 @@ fn aes_columns(q: u64) noalloc {
 }
 
 @private_kernel
-fn aes_four(keys: u64, end: u64, q: u64) noalloc {
+fn aes_portable(keys: u64, end: u64, q: u64) noalloc {
     aes_transpose(q)
     let mut i = 0
     while i < end {
@@ -309,20 +318,25 @@ fn aes_last_round(suite: u64) -> u64 noalloc {
 }
 
 @private_kernel
-fn aes_block(keys: u64, end: u64, src: u64, dst: u64) noalloc {
-    let q = rt.stack_alloc(64, 8)
-    rt.copy(q, src, 16)
-    rt.zero(q + 16, 48)
-    aes_four(keys, end, q)
-    rt.copy(dst, q, 16)
-    rt.wipe(q, 64)
+fn aes_block(keys: u64, end: u64, src: u64, dst: u64, mode: u64) noalloc {
+    if mode != 0 {
+        rt.aes_encrypt(keys, end >> 6, src, dst)
+    } else {
+        let q = rt.stack_alloc(64, 8)
+        rt.copy(q, src, 16)
+        rt.zero(q + 16, 48)
+        aes_portable(keys, end, q)
+        rt.copy(dst, q, 16)
+        rt.wipe(q, 64)
+    }
 }
 
 @private_kernel
 fn aes_mask(suite: u64, key: u64, sample: u64, out: u64) noalloc {
     let keys = rt.stack_alloc(960, 8)
-    aes_expand(suite, key, keys)
-    aes_block(keys, aes_last_round(suite), sample, out)
+    let mode = c.hirsel_core_aes_mode()
+    aes_expand(suite, key, keys, mode)
+    aes_block(keys, aes_last_round(suite), sample, out, mode)
     rt.wipe(keys, 960)
 }
 
@@ -337,13 +351,35 @@ fn ghash_reflect(x: u64) -> u64 noalloc {
 }
 
 @private_kernel
-fn gcm_prepare(suite: u64, key: u64, keys: u64) noalloc {
-    aes_expand(suite, key, keys)
+fn gcm_prepare(suite: u64, key: u64, keys: u64, mode: u64) noalloc {
+    aes_expand(suite, key, keys, mode)
     let h = keys + 960
     rt.zero(h, 16)
-    aes_block(keys, aes_last_round(suite), h, h)
+    aes_block(keys, aes_last_round(suite), h, h, mode)
     rt.store64(h, ghash_reflect(rt.load64(h)))
     rt.store64(h + 8, ghash_reflect(rt.load64(h + 8)))
+    if mode != 0 {
+        // Hardware schedule after the 15 round keys: H^8 through H,
+        // dispatch, and fixed byte-shuffle masks. No key-indexed loads.
+        rt.store64(keys + 368, mode)
+        rt.store64(keys + 384, 0x0f0f0f0f0f0f0f0f)
+        rt.store64(keys + 392, 0x0f0f0f0f0f0f0f0f)
+        rt.store64(keys + 400, 0x0e060a020c040800)
+        rt.store64(keys + 408, 0x0f070b030d050901)
+        rt.store64(keys + 432, 0x0706050403020100)
+        rt.store64(keys + 440, 0x0c0d0e0f0b0a0908)
+        rt.store64(keys + 448, 0)
+        rt.store64(keys + 456, 0x100000000)
+        let zero = rt.stack_alloc(16, 8)
+        rt.zero(zero, 16)
+        let mut i = 352
+        rt.copy(keys + i, h, 16)
+        while i > 240 {
+            rt.copy(keys + i - 16, keys + i, 16)
+            i = i - 16
+            rt.ghash_blocks(keys + i, keys + 240, zero, 1, mode)
+        }
+    }
 }
 
 // Carry-less 32x32 multiply using the BearSSL "holes" method. In each

@@ -175,6 +175,30 @@ ordinary calls. Leave this option off for library functions.
   continuation or a nonreturning entry. Both stacks must stay live. The
   primitive does not change TLS, signal masks or floating-point control state.
 
+## AES-GCM kernels
+
+The private runtime selects a mode once per process before expanding a key.
+Mode 0 uses the portable code. Mode 1 requires AES-NI, PCLMULQDQ and SSSE3
+on x86-64 or AES and PMULL on arm64. Mode 2 requires AVX2, VAES,
+VPCLMULQDQ and OS support for XMM and YMM state. Call `rt.xgetbv0()` only
+after CPUID reports OSXSAVE. On arm64, `rt.arm_aes()` returns the AES and
+PMULL bits of Linux HWCAP shifted down by three, or 3 for Apple Silicon.
+
+* `rt.aes_subword(word)` substitutes the four bytes of the low word.
+* `rt.aes_encrypt(keys, rounds, src, dst)` encrypts one 16-byte block with
+  10 or 14 rounds and consecutive 16-byte round keys.
+* `rt.aes_ctr8(keys, rounds, iv, src, dst, groups)` XORs a positive number
+  of 128-byte groups. The first counter is the big-endian low word of
+  the 16-byte IV plus one. Both AES operations permit in-place use.
+* `rt.ghash_blocks(acc, powers, src, blocks, mode)` folds a positive number
+  of 16-byte blocks into a 16-byte accumulator. The accumulator and
+  powers from H⁸ down to H use reflected bits within each byte.
+
+The two bulk operations share the layout in `gcm_prepare`. Powers start
+at byte 240 of the schedule. The x86-64 emitter reads the mode at 368,
+the nibble mask and reflection table at 384 and 400, and the counter
+shuffle and increment at 432 and 448. All loads use fixed offsets.
+
 ## Memory
 
 Replace `W` with `8`, `16`, `32` or `64`. Reads zero-extend to a word.
