@@ -14,6 +14,19 @@ fn stdin_terminal_and_secret_reads_check_against_core_and_lower_only_what_shells
         #|        Error(_) => Error(Exit(status: 1)),
         #|    }
         #|}
+        #|fn probe(i: Stdin) -> u64 waits {
+        #|    match stdin.read_secret(i, "pin", Never) {
+        #|        Ok(_) => 100,
+        #|        Error(Busy) => 1,
+        #|        Error(Eof) => 4,
+        #|        Error(Aborted) => 5,
+        #|        Error(TimedOut) => 6,
+        #|        Error(Policy(Invalid)) => 7,
+        #|        Error(Other(n)) => 8 + int.widen(n) * 10,
+        #|        Error(Policy(Capacity(c))) => 9 + c.requested * 10 + c.available * 1000,
+        #|        Error(_) => 0,
+        #|    }
+        #|}
     if let Error(why) = checked(source) {
         fail(why)
     }
@@ -48,11 +61,79 @@ fn stdin_terminal_and_secret_reads_check_against_core_and_lower_only_what_shells
         }
     }
     let (sm, sc) = st_check_source(source)?
-    let Error(why) = native.bodies(sm, sc) else {
-        fail("read_secret lowered without a runtime reader")
+    let graph = match native.bodies(sm, sc) {
+        Ok(take bodies) => take bodies,
+        Error(why) => fail(why),
     }
-    assert(string.contains(why, "read_secret"))
+    let probe = wf_fn_index(sm, "probe")
+    assert(calls_runtime(graph[probe], "task_stdin_read_secret"))
+    // Host op 182 error tags against core's SecretReadError variants.
+    let mut vm = rn_vm()
+    for (
+        host,
+        seen,
+    ) in [
+        (0u64, 100u64),
+        (1u64, 0u64),
+        (2u64, 1u64),
+        (5u64, 4u64),
+        (6u64, 6u64),
+        (7u64, 5u64),
+        ((13u64 << 32) | 8, 138u64),
+        ((1u64 << 32) | 9, 7u64),
+        ((2u64 << 32) | 9, 22119u64),
+    ] {
+        vm.status = host
+        assert(rn_body(mut vm, graph, probe, []) == Some([seen]))
+    }
+    assert(vm.secret_drops == [11])
+    for target in [member.X86_64Linux, member.Aarch64Linux] {
+        let mut session = native.session()
+        if let Error(why) = native.shell_target(mut session, sm, sc, [], target, false) {
+            fail(take why)
+        }
+        let Some(link) = native.checked_link(session) else {
+            fail("missing stdin secret link")
+        }
+        let Ok(mut shell) = standalone.read_shell(target, st_make_shell(target, 65536, true)) else {
+            return Error(())
+        }
+        let Error(
+            standalone.CompileFailed(reason: why),
+        ) = standalone.check_host_operations(shell, link, false) else {
+            fail("accepted a shell without the secret reader")
+        }
+        assert(why == "requires a Direct shell with stdin.read_secret")
+        shell.stdin_secret = true
+        assert(standalone.check_host_operations(shell, link, false) == Ok(()))
+    }
     Ok(())
+}
+
+// Op 182 on the shell's Stdin with Never. The law puts the host error word
+// in `status`; a handle or Capacity reports 11 and 22 in value and written.
+// The registry handle 11 must come back through live_secret_drop.
+fn rn_stdin_secret(mut vm: RnVm, b: ir.Body, r: ir.Range, args: List[u64]) -> Option[List[u64]] {
+    if ir.spelled(b, r, "live_secret_drop") {
+        list.push(mut vm.secret_drops, args[0])
+        return Some([])
+    }
+    if !ir.spelled(b, r, "task_stdin_read_secret") {
+        return None
+    }
+    let (input, out) = (args[0], args[1])
+    assert(rn_load(vm, input) == 182 && rn_load(vm, input + 8) == 7 && rn_load(vm, input + 24) == 0)
+    let error = vm.status
+    vm.status = 0
+    let reports: u64 = if error == 0 || error == (2u64 << 32) | 9 {
+        1
+    } else {
+        0
+    }
+    rn_store(mut vm, out, reports * 11)
+    rn_store(mut vm, out + 8, error)
+    rn_store(mut vm, out + 16, reports * 22)
+    Some([])
 }
 
 @test

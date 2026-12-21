@@ -136,16 +136,66 @@ fn file_identity(mut l: Lower, fd: ir.ValueId) -> List[ir.ValueId] {
     [usable, dev, ino]
 }
 
-// The private runtime serves stdin only as a blocking read, and the shells do not
-// yet provide `hirsel_core_stdin_read_secret`.
 fn stdin_query(
-    m: source.syntax.Module, c: check.Checked, mut l: Lower, args: source.syntax.Range, kind: u8,
+    m: source.syntax.Module, c: check.Checked, mut l: Lower, args: source.syntax.Range, kind: u8, ty: u32,
 ) -> Result[Values, String] {
-    if kind == check.STDIN_SECRET {
-        return Error("stdin.read_secret requires the runtime secret reader, which no shell provides yet")
-    }
+    if kind == check.STDIN_SECRET { return stdin_secret(m, c, mut l, args, kind, ty) }
     let _ = sub(m, c, mut l, check.arg(m, args, 0).value)?
     if l.cur == None { return Ok(None) }
     if c.fault_runtime { return Error("private runtime has no stdin terminal query") }
     single_result(one(runtime0(mut l, "stdin_terminal", 1, false)))
+}
+
+const STDIN_SECRET_OP: u64 = 182
+
+// Op 182 reads one echo-free line into a Secret. Its error tags differ from the
+// SecretReadError variant order only for TimedOut, Aborted, Other and Policy.
+fn stdin_secret(
+    m: source.syntax.Module, c: check.Checked, mut l: Lower, args: source.syntax.Range, kind: u8, ty: u32,
+) -> Result[Values, String] {
+    if !l.program.tasks { return Error("stdin.read_secret requires the scheduler") }
+    // [stdin..., policy, until tag, clock, deadline]
+    let (values, _) = call_args(m, c, mut l, args, kind, 0)?
+    if l.cur == None { return Ok(None) }
+    let at = list.len(values) - 4
+    let policy = values[at]
+    let n = words(m, c, ty)
+    if n < 5 { return Error("stdin.read_secret result layout is narrower than SecretReadError") }
+    let handle = if c.served.streams && at != 0 { values[0] } else { constant(mut l, 7) }
+    let data = scratch_words(mut l, 3)
+    store_words(mut l, data, 0, [policy, values[at + 2], values[at + 3]])
+    let mode = values[at + 1]
+    let operand = select(mut l, mode, data, policy)
+    let op = constant(mut l, STDIN_SECRET_OP)
+    task_tick(mut l)
+    let site = task_site(mut l)
+    let out = provider_outcome(mut l, "stdin_read_secret", [op, handle, operand, mode], site)
+    let tag = live_error(mut l, out)
+    let value = read_word(mut l, out, 0)
+    let written = read_word(mut l, out, 2)
+    let raw = read_word(mut l, out, 1)
+    let detail = live_bits(mut l, raw, 32, 0xffffffff)
+    let zero = constant(mut l, 0)
+    let one_v = constant(mut l, 1)
+    let failed = compare(mut l, ir.Ne, types.U64, tag, zero)
+    let mut variant = wrap(mut l, ir.Sub, tag, one_v)
+    for (code, index) in [(6u64, 6u64), (7u64, 5u64), (8u64, 8u64), (9u64, 7u64)] {
+        let expected = constant(mut l, code)
+        let same = compare(mut l, ir.Eq, types.U64, tag, expected)
+        let mapped = constant(mut l, index)
+        variant = select(mut l, same, mapped, variant)
+    }
+    let other_tag = constant(mut l, 8)
+    let other = compare(mut l, ir.Eq, types.U64, tag, other_tag)
+    let policy_tag = constant(mut l, 9)
+    let refused = compare(mut l, ir.Eq, types.U64, tag, policy_tag)
+    let reason = wrap(mut l, ir.Sub, detail, one_v)
+    let kind = select(mut l, refused, reason, zero)
+    let first = select(mut l, other, detail, kind)
+    let requested = select(mut l, refused, value, zero)
+    let available = select(mut l, refused, written, zero)
+    let payload = select(mut l, failed, variant, value)
+    let mut result: List[ir.ValueId] = [failed, payload, first, requested, available]
+    zeros(mut l, n - 5, mut result)
+    Ok(Some(take result))
 }
