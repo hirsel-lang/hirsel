@@ -750,23 +750,34 @@ fn payload_node(
     data: List[ir.ValueId],
     prefix: u64,
 ) -> Result[ir.ValueId, String] {
+    // OWN-26 T1.3 keeps the moved payload live until allocation commits.
+    let mark = list.len(l.scope)
+    hold_temp(m, c, mut l, data, t)
+    let node = allocate_node(m, c, mut l, t, list.len(data), prefix)?
+    if list.len(l.scope) > mark {
+        let _ = pop_hold(m, c, mut l)
+    }
+    store_words(mut l, node, prefix, data)
+    Ok(node)
+}
+
+fn allocate_node(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    t: u32,
+    width: u64,
+    prefix: u64,
+) -> Result[ir.ValueId, String] {
     let Some(n) = types.logical_size(m, c.tys, c.field_ty, t) else {
         return Error("unknown node payload size")
     }
     let Some(padded) = int.checked_add(n, 7u64 + prefix * 8) else {
         return Error("node payload size overflow")
     }
-    let physical = constant(mut l, 8 * (prefix + list.len(data)))
+    let physical = constant(mut l, 8 * (prefix + width))
     let price = constant(mut l, padded - padded % 8)
-    // OWN-26 T1.3 keeps the moved payload live until allocation commits.
-    let mark = list.len(l.scope)
-    hold_temp(m, c, mut l, data, t)
-    let node = one(runtime2(mut l, "map_alloc", physical, price, 1, true))
-    if list.len(l.scope) > mark {
-        let _ = pop_hold(m, c, mut l)
-    }
-    store_words(mut l, node, prefix, data)
-    Ok(node)
+    Ok(one(runtime2(mut l, "map_alloc", physical, price, 1, true)))
 }
 
 // MEM-29. A Log is a Cell[List[E]]. Appends borrow the cell and
@@ -1424,6 +1435,25 @@ fn copy_parts(
     if types.plain(m, c.tys, c.field_ty, t) {
         return Some(ir.dup(v))
     }
+    if let types.BoxOf(payload) = c.tys[int.widen(t)] {
+        // MEM-17 admits a block before its contents. Until the copy succeeds,
+        // failure owes only the backing, never a drop of uninitialized fields.
+        if metered(l) {
+            let unit = constant(mut l, 1)
+            task_work(mut l, unit, 2, 0)
+        }
+        let width = words(m, c, payload)
+        let Ok(node) = allocate_node(m, c, mut l, payload, width, 0) else {
+            return None
+        }
+        l.unwind = true
+        ir.push(mut l.scope, Backing(ptr: node, header: false))
+        let data = read_words(mut l, v[0], 0, width)
+        let copied = clone_value(m, c, mut l, payload, data)?
+        let _ = pop_hold(m, c, mut l)
+        store_words(mut l, node, 0, copied)
+        return Some([node])
+    }
     if let Some((k, item)) = types.map_parts(c.tys, t) {
         return clone_map(m, c, mut l, t, k, item, v[0])
     }
@@ -1509,7 +1539,7 @@ fn copy_elements(
         return Some(ptr)
     }
     let mut pending: List[u64] = ir.empty_list()
-    if l.program.tasks {
+    if l.program.tasks || c.program_box {
         hold_argument(m, c, mut l, [ptr], t, mut pending)
     }
     let s = l.slots
@@ -1574,7 +1604,7 @@ fn clone_fields(
         let n = words(m, c, fs[f])
         let part = slice(v, at, n)
         let copied = clone_value(m, c, mut l, fs[f], part)?
-        if l.program.tasks && f + 1 < list.len(fs) {
+        if (l.program.tasks || c.program_box) && f + 1 < list.len(fs) {
             hold_argument(m, c, mut l, copied, fs[f], mut pending)
         }
         ir.extend(mut out, copied)
