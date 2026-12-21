@@ -1478,3 +1478,114 @@ fn arm_failure_tails_stay_separate_across_cleanup_labels() {
     assert(arm_pair(l, [MAX, 1]) == arm_pair(l, [1, MAX]))
     assert(arm_pair(l, [1, 2]) == (4u64, 0u64))
 }
+
+@test
+fn arm_checked_doubling_keeps_signed_overflow_and_unsigned_carry() {
+    for (op, last, bad) in [("mul", MAX >> 1, (MAX >> 1) + 1), ("mul u64", MAX, MIN)] {
+        for args in ["v0, v1", "v1, v0"] {
+            let m = arm_integer_member(
+                "graph v1\nvalues 3\nb0(v0):\n  v1 = const 2\n  v2 = \(op) \(args) fail b1\n  return v2\nb1:\n  propagate\n",
+            )
+            assert(arm_words(m, 0xffe0fc00, 0xab000000) == 1)
+            assert(arm_words(m, 0xffe0fc00, 0x9b007c00) == 0)
+            assert(list.len(m.exec.fails) == 1 && m.exec.fails[0].site == 1)
+            let l = clean([take m])
+            assert(arm_pair(l, [last]) == (last * 2, 0u64))
+            assert(arm_pair(l, [bad]) == (0u64, OVER))
+            if op == "mul" {
+                assert(arm_pair(l, [0xc000000000000000]) == (MIN, 0u64))
+                assert(arm_pair(l, [0xbfffffffffffffff]) == (0u64, OVER))
+            }
+        }
+    }
+    let narrow = arm_integer_member(
+        "graph v1\nvalues 3\nb0(v0):\n  v1 = const 2\n  v2 = mul i8 v0, v1 fail b1\n  return v2\nb1:\n  propagate\n",
+    )
+    assert(arm_pair(clean([take narrow]), [64]) == (0u64, OVER))
+}
+
+@test
+fn arm_shifted_logic_requires_a_private_in_range_word_shift() {
+    let source =
+        "graph v1\nvalues 5\nb0(v0, v1):\n  v2 = const 3\n  v3 = shl u64 v0, v2 fail b1\n  v4 = bitxor v1, v3\n  return v4\nb1:\n  propagate\n"
+    for (
+        shift,
+        op,
+        opcode,
+        x,
+        y,
+        answer,
+    ) in [
+        ("shl u64", "bitxor v1, v3", 0xca000c00u32, 3u64, 5u64, 29u64),
+        ("shr u64", "bitor v3, v1", 0xaa400c00, MIN, 1, 0x1000000000000001),
+        ("shr", "bitand v1, v3", 0x8a800c00, MIN, ALL, 0xf000000000000000),
+        ("shl u64", "bitxor v0, v3", 0xca000c00, 3, 5, 27),
+    ] {
+        let text = swap(swap(source, "shl u64", shift), "bitxor v1, v3", op)
+        let m = arm_integer_member(text)
+        assert(arm_words(m, 0xffe0fc00, opcode) == 1)
+        assert(arm_pair(clean([take m]), [x, y]) == (answer, 0u64))
+    }
+    let shared = arm_integer_member(swap(source, "return v4", "return v4, v3"))
+    let l = clean([take shared])
+    let r = returned(execute(l.image, l.starts[0], [3, 5], 100))
+    assert(r[0] == 29 && r[1] == 0 && r[2] == 24)
+    let narrow = arm_integer_member(swap(source, "shl u64", "shl u8"))
+    assert(arm_pair(clean([take narrow]), [32, 5]) == (5u64, 0u64))
+    let bad = arm_integer_member(swap(source, "const 3", "const 64"))
+    assert(arm_pair(clean([take bad]), [3, 5]) == (0u64, OVER))
+    let literal = swap(source, "v0, v1):", "v0):\n  v1 = const 255")
+    let imm = arm_integer_member(swap(literal, "bitxor v1, v3", "bitxor v3, v1"))
+    assert(arm_pair(clean([take imm]), [3]) == (231u64, 0u64))
+}
+
+@test
+fn arm_shared_literals_stay_materialized_for_unfolded_uses() {
+    let source =
+        "graph v1\nvalues 4\nb0(v0):\n  v1 = const 7\n  v2 = add v0, v1\n  v3 = bitxor v2, v1\n  return v3\n"
+    let m = arm_integer_member(source)
+    assert(arm_words(m, 0xffffffe0, 0xd28000e0) == 0)
+    assert(arm_pair(clean([take m]), [5]) == (11u64, 0u64))
+    let live = arm_integer_member(swap(source, "return v3", "return v3, v1"))
+    assert(arm_words(live, 0xffffffe0, 0xd28000e0) == 1)
+    let l = clean([take live])
+    let r = returned(execute(l.image, l.starts[0], [5], 100))
+    assert(r[0] == 11 && r[1] == 0 && r[2] == 7)
+}
+
+@test
+fn arm_spilled_field_bases_reload_after_a_change_or_call() {
+    let source =
+        #|graph v1
+        #|values 8
+        #|addr a0 = v0 field 1
+        #|addr a1 = v0 field 1
+        #|addr a2 = v1 field 0
+        #|addr a3 = v0 field 1
+        #|addr a4 = v0 field 1
+        #|b0(v0, v1, v2):
+        #|  v3 = call f1 (v2) fail b1
+        #|  address a0
+        #|  store a0, v3
+        #|  address a1
+        #|  v4 = read a1
+        #|  address a2
+        #|  store a2, v4
+        #|  address a3
+        #|  v5 = read a3
+        #|  v6 = call f1 (v5) fail b1
+        #|  address a4
+        #|  v7 = read a4
+        #|  return v6, v7
+        #|b1:
+        #|  propagate
+        #|
+    let b = rv_finish(load(source))
+    let m = result.unwrap(native.compile_target(b, 0, member.Aarch64Linux))
+    assert(arm_words(m, 0xffc003ff, 0xf94003ea) == 4)
+    let members: List[member.Member] = [take m, arm_member(callee(), 1)]
+    assert(relocations_hold(members))
+    let l = clean(take members)
+    let r = returned(execute(l.image, l.starts[0], [STACK_TOP - 1024, STACK_TOP - 512, 10], 100))
+    assert(r[0] == 40 && r[1] == 0 && r[2] == 20)
+}
