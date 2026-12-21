@@ -59,14 +59,18 @@ fn checked(mut l: Lower, op: u8, t: u32, a: ir.ValueId, b: ir.ValueId) -> List[i
         } else if op == source.syntax.SUB {
             let over = compare(mut l, ir.Lt, t, a, b)
             branch(mut l, over, none, some)
-        } else {
-            let nil = compare(mut l, ir.Eq, t, a, zero)
-            let test = block(mut l, 0)
-            branch(mut l, nil, some, test)
-            l.cur = Some(test)
-            let most = binary_op(mut l, ir.Div, t, max, a)
-            let over = compare(mut l, ir.Gt, t, b, most)
+        } else if types.width(t) < 64 {
+            let prod = wrap(mut l, ir.Mul, a, b)
+            let over = compare(mut l, ir.Gt, types.U64, prod, max)
             branch(mut l, over, none, some)
+        } else {
+            let prod = mul_wide(mut l, a, b)
+            let ok = compare(mut l, ir.Eq, types.U64, prod[0], zero)
+            let mask = wrap(mut l, ir.Sub, zero, ok)
+            let val = wrap(mut l, ir.BitAnd, prod[1], mask)
+            jump2(mut l, join, ok, val)
+            l.cur = Some(join)
+            return params_of(l, join)
         }
     }
     l.cur = Some(none)
@@ -190,12 +194,10 @@ fn signed_fits(
     let to_min = constant(mut l, 9223372036854775808)
     let to_max = constant(mut l, 9223372036854775807)
     let limit = select(mut l, differ, to_min, to_max)
-    let nil = compare(mut l, ir.Eq, types.U64, ua, zero)
-    let test = block(mut l, 0)
-    branch(mut l, nil, some, test)
-    l.cur = Some(test)
-    let most = binary_op(mut l, ir.Div, types.U64, limit, ua)
-    let over = compare(mut l, ir.Gt, types.U64, ub, most)
+    let prod = mul_wide(mut l, ua, ub)
+    let hi_nz = compare(mut l, ir.Ne, types.U64, prod[0], zero)
+    let lo_over = compare(mut l, ir.Gt, types.U64, prod[1], limit)
+    let over = wrap(mut l, ir.BitOr, hi_nz, lo_over)
     branch(mut l, over, none, some)
 }
 
@@ -1028,6 +1030,7 @@ fn ascii_digit(mut l: Lower, b: ir.ValueId, radix: ir.ValueId) -> List[ir.ValueI
 }
 
 // `v * radix + d` as an `Option[u64]`: None when it would exceed `limit`.
+// Uses 128-bit unsigned multiply so radix == 0 works without dividing by zero.
 fn accumulate_digit(
     mut l: Lower,
     v: ir.ValueId,
@@ -1035,28 +1038,16 @@ fn accumulate_digit(
     d: ir.ValueId,
     limit: ir.ValueId,
 ) -> List[ir.ValueId] {
-    let none = block(mut l, 0)
-    let room = block(mut l, 0)
-    let some = block(mut l, 0)
-    let join = block(mut l, 2)
-    let big = compare(mut l, ir.Gt, types.U64, d, limit)
-    branch(mut l, big, none, room)
-    l.cur = Some(room)
-    let left = binary_op(mut l, ir.Sub, types.U64, limit, d)
-    let most = binary_op(mut l, ir.Div, types.U64, left, radix)
-    let over = compare(mut l, ir.Gt, types.U64, v, most)
-    branch(mut l, over, none, some)
-    l.cur = Some(none)
-    let n0 = constant(mut l, 0)
-    let n1 = constant(mut l, 0)
-    jump2(mut l, join, n0, n1)
-    l.cur = Some(some)
-    let scaled = binary_op(mut l, ir.Mul, types.U64, v, radix)
-    let r = binary_op(mut l, ir.Add, types.U64, scaled, d)
-    let tag = constant(mut l, 1)
-    jump2(mut l, join, tag, r)
-    l.cur = Some(join)
-    params_of(l, join)
+    let prod = mul_wide(mut l, v, radix)
+    let sum = wrap(mut l, ir.Add, prod[1], d)
+    let zero = constant(mut l, 0)
+    let no_mul_ovf = compare(mut l, ir.Eq, types.U64, prod[0], zero)
+    let no_add_ovf = compare(mut l, ir.Ge, types.U64, sum, prod[1])
+    let within = compare(mut l, ir.Le, types.U64, sum, limit)
+    let fits = wrap(mut l, ir.BitAnd, no_mul_ovf, no_add_ovf)
+    let ok = wrap(mut l, ir.BitAnd, fits, within)
+    let mask = wrap(mut l, ir.Sub, zero, ok)
+    [ok, wrap(mut l, ir.BitAnd, sum, mask)]
 }
 
 // Invalid(byte offset) takes precedence over OutOfRange, even after overflow.
@@ -1167,32 +1158,33 @@ fn utf8_byte(mut l: Lower, c: ir.ValueId, j: ir.ValueId) -> ir.ValueId {
     select(mut l, single, c, multi)
 }
 
-// Fill every bit below the highest one. Count only the low w bits so sign
-// extension of a narrow negative input cannot change the result. Zero gives w.
+// Count leading zero bits in the low `w` bits of `v`. For narrow widths, shift
+// the `w` bits to the top of the word (dropping sign-extension bits) and place a
+// stop bit at `63 - w` so zero returns `w`.
 fn leading_zeros(mut l: Lower, v: ir.ValueId, t: u32) -> ir.ValueId {
     let w = types.width(t)
-    let mut filled = v
-    let mut n = 1u64
-    while n < w {
-        let shift = constant(mut l, n)
-        let part = binary_op(mut l, ir.Shr, types.U64, filled, shift)
-        filled = binary_op(mut l, ir.BitOr, types.U64, filled, part)
-        n *= 2
+    let word = if w < 64 {
+        let shift = constant(mut l, 64 - w)
+        let top = binary_op(mut l, ir.Shl, types.U64, v, shift)
+        let stop = constant(mut l, 1u64 << (63 - w))
+        binary_op(mut l, ir.BitOr, types.U64, top, stop)
+    } else {
+        v
     }
-    let width = constant(mut l, w)
-    let used = count_ones(mut l, filled, t)
-    wrap(mut l, ir.Sub, width, used)
+    one(runtime1(mut l, "u64_leading_zeros", word, 1, false))
 }
 
-// (v - 1) & ~v selects exactly the trailing zeros, all bits for zero.
-// count_ones masks off any bits above the operand width.
+// Count trailing zero bits in the low `w` bits of `v`. For narrow widths, place a
+// stop bit at `w` so zero returns `w` and sign-extension bits above `w` are ignored.
 fn trailing_zeros(mut l: Lower, v: ir.ValueId, t: u32) -> ir.ValueId {
-    let step = constant(mut l, 1)
-    let before = wrap(mut l, ir.Sub, v, step)
-    let mask = constant(mut l, 0xFFFFFFFFFFFFFFFF)
-    let inverted = wrap(mut l, ir.BitXor, v, mask)
-    let low = wrap(mut l, ir.BitAnd, before, inverted)
-    count_ones(mut l, low, t)
+    let w = types.width(t)
+    let word = if w < 64 {
+        let stop = constant(mut l, 1u64 << w)
+        binary_op(mut l, ir.BitOr, types.U64, v, stop)
+    } else {
+        v
+    }
+    one(runtime1(mut l, "u64_trailing_zeros", word, 1, false))
 }
 
 // The set bits of `v`, a word holding an integer of type `t`, by a parallel bit count.
