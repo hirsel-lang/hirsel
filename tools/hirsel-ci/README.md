@@ -170,8 +170,6 @@ hirsel_ci lint
   and the package store below. Extract the authenticated public Iroh tree
   to `iroh@ab7914950b8872321db61673ec9646013595ea3f/` there. The native client
   and witness share that revision and resolve typed QUIC from `core/vendor`.
-* Populate `packages/` with the vendor closure and the platform auth roots
-  for `tools/toolchain-dist/platform`. Resolution stays offline.
 * On Linux x86-64, run `tools/hirsel-ci/build.sh fixtures INPUTS` with
   `RT_BUILD` set to populate the input directory's `macho/` and
   `launcher/host/` test fixtures. The package tests also use the checkout's

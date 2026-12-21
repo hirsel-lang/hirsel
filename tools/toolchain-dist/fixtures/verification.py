@@ -437,7 +437,7 @@ def build(op, args):
 
     def collect(action, prefix, target, _):
         files = hdata.file_inventory(prefix)
-        trace(action, target, 'core-packages/platform/release.hpack' in files, 'hirsel-build.json' in files)
+        trace(action, target, 'hirsel-build.json' in files)
         (prefix / 'notices').mkdir()
         (prefix / 'notices/manifest.json').write_text('notices')
         return {name: info['sha256'] for name, info in files.items()}
