@@ -2,7 +2,7 @@
 
 Build from the checkout with `hirsel build compiler/hirsel-git-cli --release --output target/hirsel-git`. Run the resulting executable inside a repository or pass a relative directory with `-C`. The process receives its current directory, arguments and standard streams. It has no network or program execution grant.
 
-## Compatibility matrix v7
+## Compatibility matrix v8
 
 The comparison version is Git 2.43.0. Both SHA-1 and SHA-256 are supported. Raw paths in tree objects are preserved byte for byte with `-z`.
 
@@ -10,7 +10,7 @@ The comparison version is Git 2.43.0. Both SHA-1 and SHA-256 are supported. Raw 
 | --- | --- | --- |
 | `init` | `-q`, `--quiet`, `--bare`, `-b NAME`, `--initial-branch=NAME`, `--object-format=sha1`, `--object-format=sha256`, optional directory | Fresh repositories only. Defaults to master. The report uses a relative path. |
 | `hash-object` | `--stdin` or one file, `--no-filters`, `-t`, `-w` | Raw bytes. Only blobs can be written. |
-| `rev-parse` | `--show-object-format`, optional `--verify` and one expression | Full IDs, unique abbreviations, refs, ancestry, commit and tree peeling, commit followed by a colon and path, `:path` and `:stage:path`. |
+| `rev-parse` | `--show-object-format`, optional `--verify` and one expression | Full IDs, unique abbreviations, refs, ancestry, `^{}`, `^{object}`, `^{tag}`, `^{commit}`, `^{tree}`, `^{blob}`, tree or commit followed by a colon and path, `:path` and `:stage:path`. |
 | `rev-list` | `--first-parent [--count] [--max-count=N] REV` | One starting commit. Traversal stops at shallow roots, including when a parent object is available locally. |
 | `log` | `--first-parent --format=%H [--max-count=N] [REV]` | Defaults to HEAD. Lists full commit IDs only. |
 | `cat-file` | `-t`, `-s`, `-e`, `-p`, explicit type and one expression | The explicit type must match. |
@@ -20,7 +20,7 @@ The comparison version is Git 2.43.0. Both SHA-1 and SHA-256 are supported. Raw 
 | `update-index` | `[--add] --cacheinfo MODE,OID,PATH`, three separate arguments, or `--force-remove [--] PATH` | One literal path and full object ID. Refuses unresolved paths, file/directory conflicts and extensions it cannot preserve. Invalidates derived caches. |
 | `write-tree` | Optional `--missing-ok`, `--prefix=DIR` | Writes trees from the staged index without changing the index or refs. Requires resolved entries. Skips intent-to-add entries. |
 | `tag` | No arguments, `-l` or `--list` | Lists all UTF-8 tag names in byte order. Supports loose and packed refs, including symbolic tags. |
-| `ls-tree` | Optional `-z` and one tree or commit | One level. |
+| `ls-tree` | Optional `-z` and one tree or commit | One level. Annotated tags can point to trees or commits. |
 
 Literal path arguments select a file or a directory and its descendants. Use `:(literal)` for names containing wildcard characters.
 
