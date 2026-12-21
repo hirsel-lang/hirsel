@@ -158,6 +158,148 @@ type ViewAdmission {
     charge: u64
 }
 
+fn same_read(a: store.Read, b: store.Read) -> bool {
+    match (a, b) {
+        (Point(pa), Point(pb)) => pa == pb,
+        (Span(la, ha), Span(lb, hb)) => la == lb && ha == hb,
+        _ => false,
+    }
+}
+
+fn same_reads(a: List[store.Read], b: List[store.Read]) -> bool {
+    let n = list.len(a)
+    if n != list.len(b) {
+        return false
+    }
+    for i in 0u64 .. n {
+        if !same_read(a[i], b[i]) {
+            return false
+        }
+    }
+    true
+}
+
+fn same_view_routes(a: Viewed, b: Viewed) -> bool {
+    same_reads(a.reads, b.reads) && a.covers == b.covers
+}
+
+type InPlaceMember {
+    id: SubId,
+    generation: u64,
+    due: bool,
+    limit: u64,
+    charge: u64,
+    old_charge: u64
+}
+
+fn try_refresh_view_in_place(
+    mut subs: Subscriptions,
+    serial: u64,
+    key: Arc[ViewKey],
+    members: List[SubId],
+    image: Arc[Viewed],
+    size: u64,
+) -> Option[List[InPlaceMember]] {
+    let expected_live = {
+        let shared = seat_value(subs.indexed, serial)?
+        if shared.live == 0u64 || shared.live != list.len(shared.subscribers.rows) {
+            return None
+        }
+        let Some(existing_key) = view shared.key else {
+            return None
+        }
+        if existing_key != key {
+            return None
+        }
+        let Some(old_image) = view shared.image else {
+            return None
+        }
+        if !same_view_routes(old_image, image) {
+            return None
+        }
+        shared.live
+    }
+    let mut admitted: List[InPlaceMember] = list.with_capacity(expected_live)
+    let mut added: Map[u64, u64] = map.new()
+    for id in members {
+        let Some(entry) = sub_at(subs, id.who, id.sub) else {
+            continue
+        }
+        if entry.serial != id.serial || !entry.live {
+            continue
+        }
+        if entry.routes != serial {
+            return None
+        }
+        let charge = match subscription_charge(subs, id.who, id.sub, entry.input, size) {
+            Ok(assigned) => assigned,
+            Error(_) => return None,
+        }
+        if charge > entry.charge {
+            let delta = charge - entry.charge
+            let prior = option.unwrap_or(option.copied(map.get(added, id.who)), 0u64)
+            let next_added = int.saturating_add(prior, delta)
+            if prior != 0u64 {
+                let limit = subscription_ledger(entry.input)
+                let mut held = 0u64
+                if let Some(group) = seat_value(subs.by_session, id.who) {
+                    for (number, member) in group.rows {
+                        if number != id.sub {
+                            held = int.saturating_add(held, member.charge)
+                        }
+                    }
+                }
+                let available = int.saturating_sub(limit, int.saturating_add(held, prior))
+                if charge > available {
+                    return None
+                }
+            }
+            map.insert(mut added, id.who, next_added)
+        }
+        list.push(
+            mut admitted,
+            InPlaceMember(
+                id: id,
+                generation: entry.generation,
+                due: entry.due,
+                limit: subscription_frame_limit(entry.input),
+                charge: charge,
+                old_charge: entry.charge,
+            ),
+        )
+    }
+    if list.len(admitted) != expected_live {
+        return None
+    }
+    for member in admitted {
+        if member.charge != member.old_charge {
+            let new_charge = member.charge
+            let _ = seat_change(
+                mut subs.by_session,
+                member.id.who,
+                scoped fn(mut group: SeatTable[u32, Sub]) {
+                    let _ = seat_change(
+                        mut group,
+                        member.id.sub,
+                        scoped fn(mut selected: Sub) {
+                            selected.charge = new_charge
+                        },
+                    )
+                },
+            )
+        }
+    }
+    let mut replacement = Some(arc.share(image))
+    let _ = seat_change(
+        mut subs.indexed,
+        serial,
+        scoped fn(mut current: Box[SharedView]) {
+            current.image = replace(mut replacement, None)
+        },
+    )
+    Some(take admitted)
+}
+
 fn view_admit(
     subs: Subscriptions,
     id: SubId,

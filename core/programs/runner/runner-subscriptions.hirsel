@@ -1210,14 +1210,48 @@ fn incarnation_hits(
     Ok(())
 }
 
+fn route_min_low(root: Box[Route]) -> Bytes {
+    match view root.left {
+        Some(left) => route_min_low(left),
+        None => clone(root.key.low),
+    }
+}
+
+fn route_max_high(root: Box[Route]) -> Bytes {
+    let high: View[Bytes] = root.max.at
+    if root.max.included {
+        let mut exclusive: Bytes = list.with_capacity(list.len(high) + 1u64)
+        list.append(mut exclusive, high)
+        list.push(mut exclusive, 0u8)
+        return take exclusive
+    }
+    clone(high)
+}
+
 fn affected_routes[G: send, H: shareable + inert + send](
     b: Board[G, H],
     newest: store.Snapshot,
 ) -> Result[AffectedRoutes, store.Error] waits {
+    let version = if prof.enabled() {
+        store.version(newest)
+    } else {
+        0u64
+    }
+    runner_mark_reactive_resolve_begin(version)
+    let (mut low, high) = match view b.subs.root {
+        Some(root) => (route_min_low(root), route_max_high(root)),
+        None => {
+            if list.len(b.subs.by_session.rows) == 0u64 {
+                runner_mark_reactive_resolve_end(version, 0u64, 0u64, true)
+                return Ok(AffectedRoutes(hits: list.new(), resets: map.new()))
+            }
+            let mut end: Bytes = list.with_capacity(4u64)
+            list.fill(mut end, 4u64, 255u8)
+            (list.new(), take end)
+        },
+    }
+    let mut changed_rows = 0u64
     let base: Option[store.Snapshot] = Some(clone(published_rows(b.base)))
-    let mut high: Bytes = list.with_capacity(4u64)
-    list.fill(mut high, 4u64, 255u8)
-    let mut low: Bytes = list.new()
     let mut hits: Map[u64, bool] = map.new()
     let mut invalid: Map[u64, bool] = map.new()
     loop {
@@ -1230,31 +1264,59 @@ fn affected_routes[G: send, H: shareable + inert + send](
             publication_page_limits(),
         ) {
             Error(Foreign) => {
-                let events = store.changed_incarnations(
+                let events = match store.changed_incarnations(
                     b.read_handle,
                     published_rows(b.base),
                     newest,
-                )?
-                incarnation_hits(b.subs, events, mut invalid)?
+                ) {
+                    Ok(take x) => take x,
+                    Error(take problem) => {
+                        runner_mark_reactive_resolve_end(version, 0u64, changed_rows, false)
+                        return Error(take problem)
+                    },
+                }
+                if let Error(take problem) = incarnation_hits(b.subs, events, mut invalid) {
+                    runner_mark_reactive_resolve_end(version, 0u64, changed_rows, false)
+                    return Error(take problem)
+                }
                 for (serial, _) in b.subs.indexed.rows {
                     map.insert(mut hits, serial, true)
                 }
                 break
             },
-            other => other?,
+            Ok(take page) => take page,
+            Error(take problem) => {
+                runner_mark_reactive_resolve_end(version, 0u64, changed_rows, false)
+                return Error(take problem)
+            },
+        }
+        if prof.enabled() {
+            changed_rows += list.len(page.changes) + list.len(page.trimmed) + list.len(page.bounds)
         }
         for ch in page.changes {
-            route_hit(b.subs.root, ch.tree_key, None, false, mut hits)
-                ?=> |problem| Full(Allocation(problem))
+            if let Error(problem) = route_hit(b.subs.root, ch.tree_key, None, false, mut hits) {
+                runner_mark_reactive_resolve_end(version, 0u64, changed_rows, false)
+                return Error(Full(Allocation(problem)))
+            }
         }
         for trim in page.trimmed {
-            route_hit(b.subs.root, trim.lo, Some(view trim.hi), false, mut hits)
-                ?=> |problem| Full(Allocation(problem))
+            if let Error(
+                problem,
+            ) = route_hit(b.subs.root, trim.lo, Some(view trim.hi), false, mut hits) {
+                runner_mark_reactive_resolve_end(version, 0u64, changed_rows, false)
+                return Error(Full(Allocation(problem)))
+            }
         }
         for id in page.bounds {
-            route_hit(b.subs.root, id, None, true, mut hits) ?=> |problem| Full(Allocation(problem))
+            if let Error(problem) = route_hit(b.subs.root, id, None, true, mut hits) {
+                runner_mark_reactive_resolve_end(version, 0u64, changed_rows, false)
+                return Error(Full(Allocation(problem)))
+            }
         }
-        incarnation_hits(b.subs, page.incarnations, mut invalid)?
+        if let Error(take problem) = incarnation_hits(b.subs, page.incarnations, mut invalid) {
+            runner_mark_reactive_resolve_end(version, 0u64, changed_rows, false)
+            return Error(take problem)
+        }
         let store.ChangePage(next: take resume, ..) = take page
         match take resume {
             Some(take continuation) => {
@@ -1269,8 +1331,12 @@ fn affected_routes[G: send, H: shareable + inert + send](
             if from < to {
                 let passed = store.clock_key(from + 1)
                 let end = clock_end(to)
-                route_hit(b.subs.root, passed, Some(view end), false, mut hits)
-                    ?=> |problem| Full(Allocation(problem))
+                if let Error(
+                    problem,
+                ) = route_hit(b.subs.root, passed, Some(view end), false, mut hits) {
+                    runner_mark_reactive_resolve_end(version, 0u64, changed_rows, false)
+                    return Error(Full(Allocation(problem)))
+                }
             }
         }
     }
@@ -1298,6 +1364,7 @@ fn affected_routes[G: send, H: shareable + inert + send](
             }
         },
     )
+    runner_mark_reactive_resolve_end(version, list.len(ordered), changed_rows, true)
     Ok(AffectedRoutes(hits: take ordered, resets: take resets))
 }
 
@@ -1458,6 +1525,16 @@ fn project_group(
     Some(arc.new(GroupProjection(rows: take rows, packed: take packed)))
 }
 
+fn group_packed_bytes(group: Option[Arc[GroupProjection]]) -> u64 noalloc {
+    match group {
+        Some(projected) => match projected.packed {
+            Ok(body) => list.len(body),
+            Error(_) => 0u64,
+        },
+        None => 0u64,
+    }
+}
+
 fn advance_view[G: send, H: shareable + inert + send](
     b: Board[G, H],
     newest: store.Snapshot,
@@ -1465,9 +1542,18 @@ fn advance_view[G: send, H: shareable + inert + send](
     image: Viewed,
     read: bool,
 ) -> SubUpdate waits {
+    let version = if prof.enabled() {
+        store.version(newest)
+    } else {
+        0u64
+    }
+    runner_mark_reactive_refill_begin(version, read)
     let rows = match row_log() {
         Ok(take x) => take x,
-        Error(f) => return EndSub(Refused(Budget(capacity_room(f)))),
+        Error(f) => {
+            runner_mark_reactive_refill_end(version, read, false, 0u64)
+            return EndSub(Refused(Budget(capacity_room(f))))
+        },
     }
     if read {
         let previous_spans = view image.covers
@@ -1486,18 +1572,55 @@ fn advance_view[G: send, H: shareable + inert + send](
                 let changed = v.value != image.value
                 let covers = changed_covers(image.published, v.published)
                 let group = project_group(take rows, v.value, changed, take covers)
+                if prof.enabled() {
+                    runner_mark_reactive_refill_end(
+                        version,
+                        true,
+                        option.is_some(group),
+                        group_packed_bytes(group),
+                    )
+                }
                 Refreshed(take v, take group)
             },
-            Stopped(take why) => EndSub(take why),
-            Faulted(take why, take reads) => EndRead(take why, take reads),
-            Lost(problem, _) => ResetSubs(read_failed(problem)),
+            Stopped(take why) => {
+                runner_mark_reactive_refill_end(version, true, false, 0u64)
+                EndSub(take why)
+            },
+            Faulted(take why, take reads) => {
+                runner_mark_reactive_refill_end(version, true, false, 0u64)
+                EndRead(take why, take reads)
+            },
+            Lost(problem, _) => {
+                runner_mark_reactive_refill_end(version, true, false, 0u64)
+                ResetSubs(read_failed(problem))
+            },
         }
     }
     match project_changes(b, entry.input.key, newest, image.covers, rows) {
-        Ok(()) => Rows(project_group(take rows, list.new(), false, list.new())),
-        Error(Stopped(take why)) => EndSub(take why),
-        Error(Lost(problem, _)) => ResetSubs(read_failed(problem)),
-        Error(_) => ResetSubs(false),
+        Ok(()) => {
+            let group = project_group(take rows, list.new(), false, list.new())
+            if prof.enabled() {
+                runner_mark_reactive_refill_end(
+                    version,
+                    false,
+                    option.is_some(group),
+                    group_packed_bytes(group),
+                )
+            }
+            Rows(take group)
+        },
+        Error(Stopped(take why)) => {
+            runner_mark_reactive_refill_end(version, false, false, 0u64)
+            EndSub(take why)
+        },
+        Error(Lost(problem, _)) => {
+            runner_mark_reactive_refill_end(version, false, false, 0u64)
+            ResetSubs(read_failed(problem))
+        },
+        Error(_) => {
+            runner_mark_reactive_refill_end(version, false, false, 0u64)
+            ResetSubs(false)
+        },
     }
 }
 
@@ -1534,6 +1657,7 @@ fn round[G: send, H: shareable + inert + send](
     for (serial, read) in hits.hits {
         if let Some(take planned) = view_round(b, newest, serial, read, mut projected) {
             let ViewRound(
+                serial: view_serial,
                 key: take key,
                 members: take members,
                 update: take progress,
@@ -1542,6 +1666,7 @@ fn round[G: send, H: shareable + inert + send](
                 mut b.subs,
                 mut owes,
                 mut fenced,
+                view_serial,
                 take key,
                 members,
                 version,
@@ -1582,14 +1707,26 @@ fn apply_view_round(
     mut subs: Subscriptions,
     mut owes: Owes,
     mut fenced: Fenced,
+    serial: u64,
     take key: Arc[ViewKey],
     members: List[SubId],
     version: u64,
     take progress: SubUpdate,
 ) {
+    runner_mark_reactive_fanout_begin(version, list.len(members))
+    let mut delivered = 0u64
+    let mut delivered_bytes = 0u64
     match take progress {
         Rows(None) => (),
         Rows(Some(take group)) => {
+            let group_size = if prof.enabled() {
+                match group.packed {
+                    Ok(body) => list.len(body),
+                    Error(_) => 0u64,
+                }
+            } else {
+                0u64
+            }
             for id in members {
                 let Some((generation, due, limit)) = live_instance(subs, id) else {
                     continue
@@ -1607,54 +1744,92 @@ fn apply_view_round(
                     group.rows,
                     group.packed,
                 )
+                if prof.enabled() {
+                    delivered += 1u64
+                    delivered_bytes += group_size
+                }
             }
         },
         Refreshed(take current, take packed) => {
+            let group_size = if prof.enabled() {
+                group_packed_bytes(packed)
+            } else {
+                0u64
+            }
             let image = arc.new(take current)
             let size = view_charge(image)
-            let new_routes = index_view(mut subs, Some(arc.share(image)), list.new())
-            for id in members {
-                let Some((generation, due, limit)) = live_instance(subs, id) else {
-                    continue
-                }
-                match view_admit(subs, id, size, new_routes) {
-                    Ok(ViewAdmission(serial: next, charge: charge)) => {
-                        move_subscription(mut subs, id, next, charge, true)
-                        if !due {
-                            if let Some(encoded_group) = packed {
-                                deliver_round_group(
-                                    mut subs,
-                                    mut owes,
-                                    id,
-                                    version,
-                                    generation,
-                                    limit,
-                                    encoded_group.rows,
-                                    encoded_group.packed,
-                                )
+            if let Some(
+                in_place,
+            ) = try_refresh_view_in_place(mut subs, serial, key, members, image, size) {
+                if let Some(encoded_group) = packed {
+                    for member in in_place {
+                        if !member.due {
+                            deliver_round_group(
+                                mut subs,
+                                mut owes,
+                                member.id,
+                                version,
+                                member.generation,
+                                member.limit,
+                                encoded_group.rows,
+                                encoded_group.packed,
+                            )
+                            if prof.enabled() {
+                                delivered += 1u64
+                                delivered_bytes += group_size
                             }
                         }
-                    },
-                    Error(f) => {
-                        let k = owe(mut owes, id.who, version)
-                        end_round_sub(
-                            mut subs,
-                            mut owes.rows[k],
-                            id,
-                            generation,
-                            Refused(Budget(capacity_room(f))),
-                        )
-                    },
-                }
-            }
-            if let Ok(next) = new_routes {
-                if !drop_empty_view(mut subs, next) {
-                    let has_live = {
-                        let target = option.unwrap(seat_value(subs.indexed, next))
-                        target.live != 0u64
                     }
-                    if has_live {
-                        publish_view(mut subs, next, take key)
+                }
+            } else {
+                let new_routes = index_view(mut subs, Some(arc.share(image)), list.new())
+                for id in members {
+                    let Some((generation, due, limit)) = live_instance(subs, id) else {
+                        continue
+                    }
+                    match view_admit(subs, id, size, new_routes) {
+                        Ok(ViewAdmission(serial: next, charge: charge)) => {
+                            move_subscription(mut subs, id, next, charge, true)
+                            if !due {
+                                if let Some(encoded_group) = packed {
+                                    deliver_round_group(
+                                        mut subs,
+                                        mut owes,
+                                        id,
+                                        version,
+                                        generation,
+                                        limit,
+                                        encoded_group.rows,
+                                        encoded_group.packed,
+                                    )
+                                    if prof.enabled() {
+                                        delivered += 1u64
+                                        delivered_bytes += group_size
+                                    }
+                                }
+                            }
+                        },
+                        Error(f) => {
+                            let k = owe(mut owes, id.who, version)
+                            end_round_sub(
+                                mut subs,
+                                mut owes.rows[k],
+                                id,
+                                generation,
+                                Refused(Budget(capacity_room(f))),
+                            )
+                        },
+                    }
+                }
+                if let Ok(next) = new_routes {
+                    if !drop_empty_view(mut subs, next) {
+                        let has_live = {
+                            let target = option.unwrap(seat_value(subs.indexed, next))
+                            target.live != 0u64
+                        }
+                        if has_live {
+                            publish_view(mut subs, next, take key)
+                        }
                     }
                 }
             }
@@ -1709,4 +1884,5 @@ fn apply_view_round(
             }
         },
     }
+    runner_mark_reactive_fanout_end(version, delivered, delivered_bytes)
 }

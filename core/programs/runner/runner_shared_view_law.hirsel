@@ -606,3 +606,231 @@ fn large_complete_record(clock: Clock, random: Random) -> Result[(), String] wai
 fn test_large_complete_record(clock: Clock, random: Random) -> Result[(), String] waits {
     large_complete_record(clock, random)
 }
+
+fn sized_payload_query(tx: store.Tx, h: Qh, take _arg: u32) -> Result[Answer[Bytes], Capacity] {
+    let n = option.unwrap_or(result.unwrap(store.fetch(tx, h.t, 0u64)), 0u64)
+    let _ = result.unwrap(store.fetch(tx, h.t, 1u64))
+    let mut out: Bytes = list.with_capacity(n)
+    list.fill(mut out, n, int.truncate(n % 251u64))
+    Ok(Answer(value: take out, covers: covers()))
+}
+
+fn sized_payload_place(mut r: Registry[(), Qh]) -> Result[(), RegisterError] {
+    query(mut r, sized_payload_query, law_query_slots()?, 65536u64, DEFAULT_STEPS)
+}
+
+@test
+fn test_in_place_refresh_equivalence(clock: Clock, random: Random) -> Result[(), String] waits {
+    let mut db = result
+        .unwrap(store.memory(
+        clock,
+        random,
+        store.writer_opening(Memory, 67108864u64, store.default_settings()),
+    ))
+    let h = result.unwrap(install_subs_data(mut db))
+    set(mut db, h.t, 0u64, 16u64)
+    set(mut db, h.t, 1u64, 1u64)
+    let mut registered = result.unwrap(placed(sized_payload_place, 1048576u64))
+    result.unwrap(bind_query_slots(mut registered, h))
+    let key = {
+        let row = view registered.t.exported[0u64]
+        entry_key(row.described.identity, row.args_fp, row.result_fp, None)
+    }
+    let mut b = Board(
+        r: take registered,
+        h: arc.new(clone(h)),
+        read_handle: result.unwrap(store.reader(db)),
+        reads: publisher_reads(),
+        base: RowsAt(store.snapshot(db)),
+        newest: None,
+        subs: subscriptions(),
+    )
+    let init1 = at_base_generation(mut b, 1u64, 10u32, 1u64, shared_input(key, 65536u64, 1u8))
+    let init2 = at_base_generation(mut b, 2u64, 20u32, 1u64, shared_input(key, 65536u64, 2u8))
+    if list.len(owe_completes(owe_content_view(init1))) != 1u64
+        || list.len(owe_completes(owe_content_view(init2))) != 1u64 {
+        return Error("initial subscriptions did not complete")
+    }
+    let initial_serial = option.unwrap(sub_at(b.subs, 1u64, 10u32)).routes
+    let base_charge = option.unwrap(sub_at(b.subs, 1u64, 10u32)).charge
+    // Unchanged output with identical reads refreshes in place without churning serial.
+    set(mut db, h.t, 1u64, 2u64)
+    b.newest = Some(store.snapshot(db))
+    let mut f1 = Fenced(sessions: map.new())
+    let owes1 = owe_rows(round(mut b, mut f1))
+    if list.len(owes1) != 0u64 || map.len(f1.sessions) != 2u64 {
+        return Error("unchanged output delivered unexpected groups or missed fences")
+    }
+    if option.unwrap(sub_at(b.subs, 1u64, 10u32)).routes != initial_serial
+        || option.unwrap(sub_at(b.subs, 2u64, 20u32)).routes != initial_serial {
+        return Error("steady-state refresh failed to reuse SharedView in place")
+    }
+    // Changed output with identical reads also refreshes in place.
+    set(mut db, h.t, 0u64, 24u64)
+    b.newest = Some(store.snapshot(db))
+    let mut f2 = Fenced(sessions: map.new())
+    let owes2 = owe_rows(round(mut b, mut f2))
+    if list.len(owes2) != 2u64
+        || option.unwrap(sub_at(b.subs, 1u64, 10u32)).routes != initial_serial {
+        return Error("changed-output steady-route refresh did not stay in place")
+    }
+    let mid_charge = option.unwrap(sub_at(b.subs, 1u64, 10u32)).charge
+    // Same-session dual-sub ledger overflow when view_charge grows with identical reads.
+    let growth = wire_round(260u64) - wire_round(28u64)
+    let tight_ledger = mid_charge * 2u64 + growth + 1u64
+    let _ = at_base_generation(mut b, 3u64, 30u32, 1u64, shared_input(key, tight_ledger, 3u8))
+    let _ = at_base_generation(mut b, 3u64, 31u32, 1u64, shared_input(key, tight_ledger, 3u8))
+    if !option.unwrap(sub_at(b.subs, 3u64, 30u32)).live
+        || !option.unwrap(sub_at(b.subs, 3u64, 31u32)).live {
+        return Error("same-session pair failed initial admission")
+    }
+    set(mut db, h.t, 0u64, 256u64)
+    b.newest = Some(store.snapshot(db))
+    let mut f3 = Fenced(sessions: map.new())
+    let owes3 = owe_rows(round(mut b, mut f3))
+    let sub30_live = option.unwrap(sub_at(b.subs, 3u64, 30u32)).live
+    let sub31_live = option.unwrap(sub_at(b.subs, 3u64, 31u32)).live
+    if !(sub30_live && !sub31_live) && !(!sub30_live && sub31_live) {
+        return Error("same-session dual-sub overflow did not admit one and refuse the other")
+    }
+    let mut saw_budget = false
+    for owed in owes3 {
+        if owed.session == 3u64 {
+            for ended in owe_content_view(owed).ended {
+                if let Refused(Budget(_)) = ended.outcome {
+                    saw_budget = true
+                }
+            }
+        }
+    }
+    if !saw_budget || base_charge == 0u64 {
+        return Error("same-session dual-sub overflow did not emit Budget refusal")
+    }
+    if !option.unwrap(sub_at(b.subs, 1u64, 10u32)).live
+        || !option.unwrap(sub_at(b.subs, 2u64, 20u32)).live {
+        return Error("roomy subscribers were disturbed by tight session overflow")
+    }
+    Ok(())
+}
+
+type BoundedHandles: shareable + send {
+    lo: store.Table[u64, u64],
+    mid: store.Table[u64, u64],
+    hi: store.Table[u64, u64]
+}
+
+fn bounded_mid_query(
+    tx: store.Tx,
+    h: BoundedHandles,
+    take _arg: u32,
+) -> Result[Answer[u64], Capacity] {
+    let value = option.unwrap_or(result.unwrap(store.fetch(tx, h.mid, 5u64)), 0u64)
+    Ok(Answer(value: value, covers: covers()))
+}
+
+fn bounded_mid_place(mut r: Registry[(), BoundedHandles]) -> Result[(), RegisterError] {
+    query(mut r, bounded_mid_query, slots(), 65536u64, DEFAULT_STEPS)
+}
+
+@test
+fn test_bounded_affected_routes_and_incarnation(
+    clock: Clock,
+    random: Random,
+) -> Result[(), String] waits {
+    let mut db = result
+        .unwrap(store.memory(
+        clock,
+        random,
+        store.writer_opening(Memory, 67108864u64, store.default_settings()),
+    ))
+    let mut decl = result.unwrap(store.declare(db, Migrate))
+    let lo_d = result
+        .unwrap(store.declare_table_with(mut decl, "b_lo", std.codec.key_u64(), std.codec.of_u64()))
+    let mid_d = result
+        .unwrap(store.declare_table_with(
+        mut decl,
+        "b_mid",
+        std.codec.key_u64(),
+        std.codec.of_u64(),
+    ))
+    let hi_d = result
+        .unwrap(store.declare_table_with(mut decl, "b_hi", std.codec.key_u64(), std.codec.of_u64()))
+    let lo_t = result.unwrap(store.finish(mut decl, take lo_d))
+    let mid_t = result.unwrap(store.finish(mut decl, take mid_d))
+    let hi_t = result.unwrap(store.finish(mut decl, take hi_d))
+    let sealed = result.unwrap(store.seal(mut db, take decl))
+    result.unwrap(store.durable(mut db, sealed))
+    let h = BoundedHandles(lo: take lo_t, mid: take mid_t, hi: take hi_t)
+    set(mut db, h.mid, 5u64, 42u64)
+    let mut registered = result.unwrap(placed(bounded_mid_place, 1048576u64))
+    result.unwrap(bind_query_slots(mut registered, h))
+    let key = {
+        let row = view registered.t.exported[0u64]
+        entry_key(row.described.identity, row.args_fp, row.result_fp, None)
+    }
+    let mut b = Board(
+        r: take registered,
+        h: arc.new(clone(h)),
+        read_handle: result.unwrap(store.reader(db)),
+        reads: publisher_reads(),
+        base: RowsAt(store.snapshot(db)),
+        newest: None,
+        subs: subscriptions(),
+    )
+    let init = at_base_generation(mut b, 1u64, 1u32, 1u64, shared_input(key, 65536u64, 1u8))
+    if list.len(owe_completes(owe_content_view(init))) != 1u64 {
+        return Error("bounded query did not complete")
+    }
+    // Writes strictly below min_low and strictly above max_high must yield 0 hits.
+    set(mut db, h.lo, 0u64, 99u64)
+    set(mut db, h.hi, 0u64, 99u64)
+    b.newest = Some(store.snapshot(db))
+    let mut f_out = Fenced(sessions: map.new())
+    let owes_out = owe_rows(round(mut b, mut f_out))
+    if list.len(owes_out) != 0u64 || map.len(f_out.sessions) != 0u64 {
+        return Error("writes outside watched range unexpectedly triggered hits")
+    }
+    // Write at the exact inclusive Point upper bound must hit.
+    set(mut db, h.mid, 5u64, 77u64)
+    b.newest = Some(store.snapshot(db))
+    let mut f_hit = Fenced(sessions: map.new())
+    let owes_hit = owe_rows(round(mut b, mut f_hit))
+    if list.len(owes_hit) != 1u64 || map.len(f_hit.sessions) != 1u64 {
+        return Error("write at inclusive Point upper bound missed")
+    }
+    // Table incarnation reset on watched table while other tables sit outside bounds.
+    let mut mig = result.unwrap(store.declare(db, Migrate))
+    let keep_lo = result
+        .unwrap(store.declare_table_with(mut mig, "b_lo", std.codec.key_u64(), std.codec.of_u64()))
+    let _ = result.unwrap(store.finish(mut mig, take keep_lo))
+    let keep_hi = result
+        .unwrap(store.declare_table_with(mut mig, "b_hi", std.codec.key_u64(), std.codec.of_u64()))
+    let _ = result.unwrap(store.finish(mut mig, take keep_hi))
+    result
+        .unwrap(store.evolve(
+        mut mig,
+        "b_mid",
+        store.read_list(0u64, list.new()),
+        (),
+        incarnation_value,
+    ))
+    let next_mid = result
+        .unwrap(store.declare_table_with(
+        mut mig,
+        "b_mid",
+        std.codec.key_u64(),
+        std.codec.of_string(),
+    ))
+    let _ = result.unwrap(store.finish(mut mig, take next_mid))
+    let mig_ticket = result.unwrap(store.seal(mut db, take mig))
+    result.unwrap(store.durable(mut db, mig_ticket))
+    b.newest = Some(store.snapshot(db))
+    let mut f_inc = Fenced(sessions: map.new())
+    let owes_inc = owe_rows(round(mut b, mut f_inc))
+    if list.len(owes_inc) != 1u64
+        || map.len(f_inc.sessions) != 1u64
+        || !owe_is_reset(owes_inc[0u64]) {
+        return Error("bounded affected_routes missed watched table incarnation reset")
+    }
+    Ok(())
+}
