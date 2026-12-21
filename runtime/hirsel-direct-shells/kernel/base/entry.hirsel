@@ -14,6 +14,141 @@ pub fn hirsel_core_stack_reserve(n: u64) noalloc {
     rt.tls_set(n + 1)
 }
 
+// OsConfig byte 40 bit 61 is reach metadata, immediately below the
+// counted and observation extensions. Byte 280 remains the explicit
+// width or zero. The foreign table at 288/296 has one byte per interface
+// in reach: Any (0), Own (1), Initial (2). Both pinned kinds cost a lane.
+type AffinityQuery {
+    query: fn(i32, u64, u64) -> i32
+}
+
+@private_kernel
+fn allowed_cpus() -> u64 noalloc {
+    let mut count = 0
+    if rt.arm64() == 1 && rt.linux_arm64() == 0 {
+        // Darwin _SC_NPROCESSORS_ONLN.
+        let online = c.sysconf(58)
+        if online != 0xffffffffffffffff {
+            count = online
+        }
+    } else {
+        // sched_getaffinity is Linux-only. Resolve it from the process
+        // just like other platform-specific libc calls in the kernel.
+        let name = [0x65675f6465686373, 0x74696e6966666174, 0x79]
+        let addr = c.dlsym(default_library(), rt.ptr(name))
+        if addr != 0 {
+            let symbol = [addr]
+            let call = rt.borrow(AffinityQuery, rt.ptr(symbol))
+            let mask = rt.stack_alloc(8192, 8)
+            rt.zero(mask, 8192)
+            if call.query(0i32, 8192, mask) == 0i32 {
+                let mut i = 0
+                while i < 8192 {
+                    let mut bits = rt.load64(mask + i)
+                    while bits != 0 {
+                        bits = bits & (bits - 1)
+                        count = count + 1
+                    }
+                    i = i + 8
+                }
+            }
+        }
+    }
+    count
+}
+
+@private_kernel
+fn worker_refusal(config: u64, width: u64, reason: u64) noalloc {
+    let buf = new_text()
+    literal(buf, 0x207372656b726f77, 8)
+    literal(buf, 0x28, 1)
+    digits(buf, width, 10)
+    literal(buf, 0x7473657571657220, 8)
+    literal(buf, 0x203a296465, 5)
+    if reason == 0 {
+        literal(buf, 0x65675f6465686373, 8)
+        literal(buf, 0x74696e6966666174, 8)
+        literal(buf, 0x79, 1)
+    } else {
+        literal(buf, 0x5f64616572687470, 8)
+        literal(buf, 0x20657461657263, 7)
+        digits(buf, reason, 10)
+    }
+    literal(buf, 10, 1)
+    diagnostic(config, rt.load64(buf), rt.load64(buf + 8))
+    free_text(buf)
+}
+
+@private_kernel
+fn prepare_workers(ctx: u64, config: u64, os: u64, width: u64) -> bool noalloc {
+    let marked = os != 0 && (rt.load64(os + 40) & (1 << 61)) != 0
+    let mut valid = true
+    if (marked || width != 0) && rt.load64(ctx + 472) == 0 {
+        let mut count = width
+        if width == 0 {
+            let cpus = allowed_cpus()
+            let mut lanes = 0
+            if (rt.load64(os + 40) & (1 << 12)) != 0 {
+                let modes = rt.load64(os + 288)
+                let n = rt.load64(os + 296)
+                valid = n <= 65536 && (n == 0 || (modes != 0 && modes + n >= modes))
+                let mut i = 0
+                while valid && i < n {
+                    let mode = rt.load8(modes + i)
+                    valid = mode <= 2
+                    if mode != 0 {
+                        lanes = lanes + 1
+                    }
+                    i = i + 1
+                }
+            }
+            if cpus == 0 {
+                worker_refusal(config, 0, 0)
+                valid = false
+            }
+            count = if cpus > lanes {
+                cpus - lanes
+            } else {
+                1
+            }
+        }
+        if valid {
+            let rc = start_pool(ctx, count)
+            if rc != 0 {
+                worker_refusal(config, count, rc)
+                valid = false
+            }
+        }
+    }
+    valid
+}
+
+// In pool runs the initial thread only waits. The root has a dispatcher
+// record on this stack, but uses its original entry charge and guard.
+@private_kernel
+fn dispatch_root(ctx: u64, sp: u64, task: u64) noalloc {
+    let pool = rt.load64(ctx + 248)
+    if pool == 0 {
+        rt.switch_stack(ctx + 392, sp)
+    } else {
+        rt.zero(task, 224)
+        rt.store64(task, sp)
+        rt.store64(task + 16, ctx)
+        rt.store64(ctx + 232, task)
+        rt.store64(ctx + 240, task + 128)
+        enqueue(task + 128, task)
+        publish_unit(pool, 0, task)
+        let signal = pool + 8
+        let mut ticket = rt.atomic_load32(signal, Acquire)
+        while rt.atomic_load64(task + 40, Acquire) == 0 {
+            park_worker(signal, ticket)
+            ticket = rt.atomic_load32(signal, Acquire)
+        }
+        rt.store64(ctx + 240, 0)
+        rt.store64(ctx + 232, 0)
+    }
+}
+
 @private_kernel
 fn enter_root() noalloc {
     let ctx = rt.tls_get()
@@ -23,7 +158,13 @@ fn enter_root() noalloc {
     let status = entry.run(ctx, rt.load64(ctx + 160), rt.load64(ctx + 384))
     end_law(timing)
     rt.store8(ctx + 400, rt.u64(status))
-    rt.switch_stack(ctx + 376, rt.load64(ctx + 392))
+    let task = rt.load64(ctx + 232)
+    if task == 0 {
+        rt.switch_stack(ctx + 376, rt.load64(ctx + 392))
+    } else {
+        rt.store64(task + 24, 1)
+        rt.switch_stack(task, rt.load64(task + 144))
+    }
     stop(102)
 }
 
@@ -98,6 +239,8 @@ fn run_entry(
     let mut status = 101u8
     if !test_begin(ctx) {
         status = 103u8
+    } else if started.ptr != 0 && !prepare_workers(ctx, config, os, workers) {
+        status = 103u8
     } else if started.ptr != 0 {
         let phase = rt.stack_alloc(8, 8)
         rt.store64(phase, 0x70757472617473)
@@ -115,7 +258,7 @@ fn run_entry(
         let mut body = rt.borrow_mut(Body, ctx + 376)
         body.run = entry
         rt.store64(ctx + 384, out)
-        rt.switch_stack(ctx + 392, top - switch_size())
+        dispatch_root(ctx, top - switch_size(), rt.stack_alloc(224, 8))
         rt.store64(phase, 0x6e69616d)
         record_phase(ctx, phase, 4)
         unmap(stack, reserve + guard_size())

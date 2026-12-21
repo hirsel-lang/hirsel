@@ -1,4 +1,7 @@
-#define _POSIX_C_SOURCE 200809L
+#define _GNU_SOURCE
+#include <errno.h>
+#include <sched.h>
+#include <unistd.h>
 #include <assert.h>
 #include <pthread.h>
 #include <stdbool.h>
@@ -39,13 +42,21 @@ extern bool hirsel_core_direct_yield(Word);
 extern int __real_pthread_create(pthread_t *, const pthread_attr_t *, void *(*)(void *), void *);
 extern int __real_pthread_join(pthread_t, void **);
 
-static unsigned width, created, joined;
+extern bool hirsel_core_step_enter(Word, Word, Word);
+extern Word hirsel_core_step_remaining(Word);
+extern uint8_t hirsel_core_work_steps(Word, Word, Word, Word, Word);
+extern Pair hirsel_core_step_catch(Word);
+static unsigned width, created, joined, refuse;
+static pthread_t initial_thread;
+static bool eager;
+static const Word pool_reach = 1UL << 61;
 static pthread_t threads[4];
 static pthread_barrier_t ready;
 static const Layout words = {{8, 8, 8, 0}, {8, 8, 8, 0}};
 
 int __wrap_pthread_create(pthread_t *id, const pthread_attr_t *attr, void *(*start)(void *), void *arg) {
     assert(created < width);
+    if (refuse && created + 1 == refuse) return EAGAIN;
     int rc = __real_pthread_create(id, attr, start, arg);
     if (!rc) threads[created++] = *id;
     return rc;
@@ -94,9 +105,11 @@ static uint8_t batch(Word ctx, Word *result, Word *input) {
 }
 
 static uint8_t exercise(Word ctx, Word config, Word out) {
-    assert(config && out && !created && !joined);
+    assert(config && out && !joined);
+    assert(created == (eager ? width : 0));
+    assert(!!pthread_equal(initial_thread, pthread_self()) == !eager);
     Word n = width;
-    // First use from an ordinary child must share the pool with the root.
+    // An ordinary child shares the pre-started pool with the root.
     Spawn s = hirsel_core_spawn(ctx, 10, 65536, &n, batch, words, 0);
     assert(s.task && !s.status);
     Word mask = collect(ctx, s.task);
@@ -151,6 +164,7 @@ static uint8_t ordinary(Word ctx, Word *result, Word *input) {
 static uint8_t placement(Word ctx, Word config, Word out) {
     (void)out;
     ++entries;
+    assert(created == 1 && !joined && pthread_equal(pthread_self(), threads[0]));
     Word root = hirsel_core_entry_grant(config, 23, 0);
     assert(root && hirsel_core_cores_available(root) == expected);
     Outcome r = cores(ctx, root, 0, 0);
@@ -166,7 +180,7 @@ static uint8_t placement(Word ctx, Word config, Word out) {
     if (!expected) {
         r = cores(ctx, root, 3, (Word)args);
         assert(!r.value && r.error == 1 && !r.written && !r.status);
-        assert(!created && input == 37 && budget(ctx) == initial);
+        assert(created == 1 && input == 37 && budget(ctx) == initial);
         return 0;
     }
     if (expected != 1) return 0;
@@ -196,12 +210,12 @@ static uint8_t placement(Word ctx, Word config, Word out) {
     s = hirsel_core_spawn_unit_on(ctx, 10, root, 7, seq, &bytes, 1);
     assert(!s.task && !s.status && s.requested == 16 && s.available == 7);
     assert(seq[1] == 9 && !seq[2] && !memcmp((void *)seq[0], "preserved", 9));
-    assert(!created && budget(ctx) == initial && hirsel_core_cores_available(root) == 1);
+    assert(created == 1 && budget(ctx) == initial && hirsel_core_cores_available(root) == 1);
     args[0] = 3;
-    assert(cores(ctx, root, 3, (Word)args).error == 1 && !created);
+    assert(cores(ctx, root, 3, (Word)args).error == 1 && created == 1);
     args[0] = 10;
     args[2] = 0;
-    assert(cores(ctx, root, 3, (Word)args).error == 1 && !created);
+    assert(cores(ctx, root, 3, (Word)args).error == 1 && created == 1);
     assert(budget(ctx) == initial && hirsel_core_cores_available(root) == 1);
 
     // One ordinary worker can dispatch a second unit while its first sleeps.
@@ -210,7 +224,7 @@ static uint8_t placement(Word ctx, Word config, Word out) {
     Unit sleeper = {.bridge=parked, .layout=words, .input={8}, .output={8}};
     UnitSpawn sleeping = hirsel_core_spawn_unit(ctx, 10, 4096, &input, &sleeper, 1);
     assert(sleeping.task && !sleeping.status && created == 1);
-    while (!atomic_load(&started)) sched_yield();
+    while (!atomic_load(&started)) assert(hirsel_core_direct_yield(ctx));
     s = hirsel_core_spawn_unit(ctx, 10, 4096, &input, &unit, 1);
     assert(s.task && !s.status && pthread_equal((pthread_t)collect(ctx, s.task), threads[0]));
     assert(!atomic_load(&released));
@@ -288,21 +302,122 @@ static void core_grants(void) {
         input[5] = mask;
         Word counts[] = {0, 3, UINT32_MAX, 1};
         for (unsigned i = 0; i < 4; ++i) {
+            created = joined = 0;
             expected = counts[i];
             input[38] = expected + 1;
             assert(!run_cores(input, network) && entries == i + 1);
+            assert(created == (expected == 1 ? width : 1) && created == joined);
         }
         assert(created == width && joined == width);
     }
 }
 
-int main(void) {
-    core_grants();
-    Word params[] = {9, 0};
+static uint8_t short_entry(Word ctx, Word config, Word out) {
+    (void)ctx; (void)config; (void)out;
+    assert(created == width && !joined);
+    assert(!!pthread_equal(initial_thread, pthread_self()) == (width == 0));
+    ++entries;
+    return 0;
+}
+
+static void startup(void) {
+    Word params[] = {9, 0, 12, 0};
     Word input[40] = {1048576, [5]=1 << 9, [7]=(Word)params, [8]=1};
+    assert(!hirsel_core_os_run(input, 0, short_entry) && entries == 1 && !created);
+    // A partial start must join the prefix and never enter guest code.
+    width = input[35] = 4;
+    refuse = 3;
+    int fds[2], saved = dup(2);
+    assert(saved >= 0 && !pipe(fds) && dup2(fds[1], 2) == 2);
+    close(fds[1]);
+    assert(hirsel_core_os_run(input, 0, short_entry) == 103);
+    assert(dup2(saved, 2) == 2);
+    close(saved);
+    char text[96] = {0};
+    assert(read(fds[0], text, sizeof text) > 0);
+    close(fds[0]);
+    assert(!strcmp(text, "workers (4 requested): pthread_create 11\n"));
+    assert(entries == 1 && created == 2 && joined == 2);
+    refuse = 0;
+
+    // Limit this law's inherited affinity on hosts with large CPU sets.
+    cpu_set_t old, limited;
+    assert(!sched_getaffinity(0, sizeof old, &old));
+    CPU_ZERO(&limited);
+    unsigned count = 0;
+    for (int i = 0; i < CPU_SETSIZE && count < 4; ++i) {
+        if (CPU_ISSET(i, &old)) { CPU_SET(i, &limited); ++count; }
+    }
+    assert(count && !sched_setaffinity(0, sizeof limited, &limited));
+    uint8_t modes[] = {0, 1, 2};
+    input[5] |= pool_reach | (1 << 12);
+    input[8] = 2;
+    input[35] = 0;
+    input[36] = (Word)modes;
+    for (unsigned n = 0; n <= 3; ++n) {
+        unsigned lanes = n == 0 ? 0 : n - 1;
+        width = count > lanes ? count - lanes : 1;
+        input[37] = n;
+        created = joined = 0;
+        assert(!hirsel_core_os_run(input, 0, short_entry) && created == width && joined == width);
+    }
+    assert(!sched_setaffinity(0, sizeof old, &old));
+}
+
+static uint8_t stepped(Word ctx, Word *result, Word *input) {
+    assert(hirsel_core_step_enter(ctx, 0, 65539));
+    assert(!hirsel_core_work_steps(ctx, 65536, 0, 0, 311));
+    assert(hirsel_core_direct_yield(ctx) && hirsel_core_step_remaining(ctx) == 3);
+    assert(!hirsel_core_work_steps(ctx, 3, 0, 0, 312));
+    assert(hirsel_core_work_steps(ctx, 1, 0, 0, 313) == 1);
+    Pair p = hirsel_core_step_catch(ctx);
+    assert(p.kind == 1 && p.causes == 313);
+    *result = *input;
+    return 0;
+}
+
+static Word monotonic(void) {
+    struct timespec ts;
+    assert(!clock_gettime(CLOCK_MONOTONIC, &ts));
+    return (Word)ts.tv_sec * 1000000000 + ts.tv_nsec;
+}
+
+static uint8_t timed(Word ctx, Word *result, Word *input) {
+    Word at = monotonic() + (8 - *input) * 1000000;
+    Outcome r = hirsel_core_host_io(ctx, 248, 3, at, 0, 0);
+    assert(!r.status && !r.error && monotonic() >= at);
+    *result = *input;
+    return 0;
+}
+
+static uint8_t contention(Word ctx, Word config, Word out) {
+    (void)config; (void)out;
+    Word before = budget(ctx), tasks[80];
+    atomic_store(&started, 0);
+    atomic_store(&released, 0);
+    for (unsigned i = 0; i < 80; ++i) tasks[i] = launch(ctx, parked, i, 4096);
+    while (atomic_load(&started) != 80) { if (!hirsel_core_direct_yield(ctx)) sched_yield(); }
+    // With one worker this overflows the injection inbox before any
+    // cancelled helper runs. Every handle must still finish exactly once.
+    for (unsigned i = 0; i < 80; ++i) hirsel_core_cancel(ctx, tasks[i]);
+    for (unsigned i = 0; i < 80; ++i) assert(collect(ctx, tasks[i]) == i);
+    assert(atomic_load(&released) == 80 && budget(ctx) == before);
+    for (unsigned i = 0; i < 8; ++i) tasks[i] = launch(ctx, timed, i, 4096);
+    for (unsigned i = 0; i < 8; ++i) assert(collect(ctx, tasks[i]) == i);
+    assert(collect(ctx, launch(ctx, stepped, 42, 65536)) == 42 && budget(ctx) == before);
+    return 0;
+}
+
+int main(void) {
+    initial_thread = pthread_self();
+    startup();
+    core_grants();
+    Word params[] = {9, 0, 2, 0};
+    Word input[40] = {1048576, [5]=(1 << 9) | 4, [7]=(Word)params, [8]=2};
     for (unsigned requested = 0; requested <= 4; ++requested) {
         width = requested ? requested : 2;
         input[35] = requested;
+        eager = requested != 0;
         assert(!pthread_barrier_init(&ready, NULL, width));
         for (int network = 0; network <= 1; ++network) {
             created = joined = 0;
@@ -311,11 +426,14 @@ int main(void) {
             assert(!rc && created == width && joined == width);
         }
         assert(!pthread_barrier_destroy(&ready));
+        created = joined = 0;
+        assert(!hirsel_core_os_run(input, 0, contention));
+        assert(created == width && joined == width);
     }
     input[35] = 65536;
     assert(hirsel_core_os_run(input, 0, exercise) == 103);
     input[35] = 1;
     input[5] = input[8] = 0;
     assert(hirsel_core_os_run_with_units(input, 0, 0, exercise, false) == 103);
-    puts("Direct Cores admission, placement, cancellation, lease refunds, unit worker counts, nested joins, reuse, teardown and invalid widths passed");
+    puts("Direct worker startup, affinity, refusal, nested joins, timers, cancellation, step exhaustion and core loans passed");
 }
