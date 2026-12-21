@@ -1,0 +1,27 @@
+# Git process measurements
+
+Build `compiler/hirsel-git-cli` and `tools/perf/git` with `hirsel build PACKAGE --release -o OUTPUT` into separate executables. The second program prepares inputs and verifies outputs outside the timed interval. The catalog rows under `suites/git` are manual comparisons. Keep a separate series per host, CPU, kit, reader version and physical input. The metadata reader verifies complete objects. This work does not measure a retained library handle or a header-only read.
+
+## Enumeration
+
+Use the client to initialize three fresh bare directories for each of SHA-1 and SHA-256 with `init -q --bare --object-format=FORMAT`. Name them `loose`, `1-pack` and `64-pack`. In `loose`, run the fixture executable with `prepare` and save stdout outside the repository. This writes 4,096 different 1,024-byte blobs. The first five bytes are four decimal digits and a colon. Each blob finishes with 1,018 lowercase x bytes and LF.
+
+An explicitly granted reference run uses isolated Git 2.43.0 with system and global configuration and attributes disabled. From the loose repository, feed the saved IDs, in order, to `git pack-objects -q --threads=1 --delta-base-offset ../1-pack/objects/pack/pack`. Repeat with consecutive groups of 64 input lines and the prefix `../64-pack/objects/pack/pack`. Verify pack counts and delta depth with `git verify-pack -v`. Keep the packed repositories free of loose copies. Use the same physical repositories for both readers.
+
+Run `cat-file --batch-all-objects` with each set of arguments below. Before measuring, pipe each output to the fixture executable in the same bare repository with the corresponding operation. The verifier checks the complete set of IDs, every suffix, multiplicity, byte ordering and the digest from Git 2.43.0. Only unordered output is sorted for verification.
+
+| Operation | Arguments |
+| --- | --- |
+| metadata | `--batch-check` |
+| sorted | `--batch-check=%(objectname)` |
+| unordered | `--batch-check=%(objectname) --unordered` |
+
+## Many packs and hashing
+
+The p5303 adaptation isolates pack index enumeration. Save the first 1,000 first-parent commit IDs from Git history at `853bdae27a93482a3a1a93da3d4aff6e287877b3`. Use the same packing command on groups of 1,000, 20 and 1 consecutive IDs to build 1, 50 and 1,000 nonempty packs in three bare databases. Only commit objects enter these packs. Run the sorted operation and compare with the saved IDs sorted by bytes. This measures neither a graph walk nor repacking.
+
+For the libgit2 size comparison, run the fixture executable with `1024`, `102400` or `10485760` to prepare a file filled with lowercase x. Run `hash-object --stdin` from each object format with that file as stdin. Compare the full ID including LF with the pinned reference.
+
+## Windows
+
+Profile the release client separately with `hirsel prof run compiler/hirsel-git-cli --release --mem --out FILE.hprof -- -C REPO COMMAND ...`. For uninstrumented trials, warm both readers, pin to the same reserved CPU and alternate process order across paired windows. Capture every byte through process exit. Compare each saved output outside the window. Keep raw samples, RSS, CPU counters and I/O evidence with the host record. Unsupported operations are disabled in the catalog.
