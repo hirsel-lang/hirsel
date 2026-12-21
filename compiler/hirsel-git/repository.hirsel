@@ -340,9 +340,15 @@ pub fn short_ref(repo: Repository, name: String) -> Result[String, String] waits
     Ok(clone(name))
 }
 
-pub type Tag {
+pub type NamedRef {
     name: String,
     id: object.Id,
+    target: Option[String],
+}
+
+type RefValue {
+    id: object.Id,
+    target: Option[String],
 }
 
 fn loose_refs(
@@ -351,7 +357,7 @@ fn loose_refs(
     root: String,
     prefix: String,
     mut packed: Option[PackedRefs],
-    mut names: Map[String, object.Id],
+    mut names: Map[String, RefValue],
 ) -> Result[(), String] waits {
     let mut walker = std.dir.walk(dir, Some(clone(root)))
     loop {
@@ -379,16 +385,30 @@ fn loose_refs(
         if let Directory = file.kind {
             continue
         }
-        let Some(raw) = ref_id(repo, file.name, mut packed)? else {
+        let name = option.unwrap(string.strip_prefix(file.name, prefix))
+        let (take resolved, value) = follow_ref(repo, file.name, true, mut packed)?
+        let Some(raw) = value else {
+            if root == "refs/heads" && resolved != file.name {
+                let _ = map.remove(mut names, name)
+                continue
+            }
             return Error("missing Git reference target \(file.name)")
         }
-        let name = option.unwrap(string.strip_prefix(file.name, prefix))
-        map.insert(mut names, clone(name), option.unwrap(object.parse(repo.format, raw)))
+        let target = if resolved == file.name {
+            None
+        } else {
+            Some(take resolved)
+        }
+        map.insert(
+            mut names,
+            clone(name),
+            RefValue(id: option.unwrap(object.parse(repo.format, raw)), target: take target),
+        )
     }
     Ok(())
 }
 
-fn references(repo: Repository, root: String) -> Result[Map[String, object.Id], String] waits {
+fn references(repo: Repository, root: String) -> Result[Map[String, RefValue], String] waits {
     let mut packed = Some(packed_refs(repo)?)
     references_from(repo, root, mut packed)
 }
@@ -397,9 +417,9 @@ fn references_from(
     repo: Repository,
     root: String,
     mut packed: Option[PackedRefs],
-) -> Result[Map[String, object.Id], String] waits {
+) -> Result[Map[String, RefValue], String] waits {
     let prefix = "\(root)/"
-    let mut names: Map[String, object.Id] = map.new()
+    let mut names: Map[String, RefValue] = map.new()
     if let Some(rows) = view packed {
         for i in packed_start(rows, prefix) .. list.len(rows.entries) {
             let path = packed_name(rows, i)
@@ -408,7 +428,7 @@ fn references_from(
             }
             if !private_ref(path) {
                 let id = option.unwrap(object.parse(repo.format, packed_hex(rows, repo.width, i)))
-                map.insert(mut names, clone(name), take id)
+                map.insert(mut names, clone(name), RefValue(id: take id, target: None))
             }
         }
     }
@@ -421,18 +441,21 @@ fn references_from(
     Ok(take names)
 }
 
-pub fn tags(repo: Repository) -> Result[List[Tag], String] waits {
-    Ok(sorted_tags(references(repo, "refs/tags")?))
+pub fn tags(repo: Repository) -> Result[List[NamedRef], String] waits {
+    Ok(sorted_refs(references(repo, "refs/tags")?))
 }
 
-fn sorted_tags(take names: Map[String, object.Id]) -> List[Tag] {
-    let mut result: List[Tag] = []
-    for (name, id) in names {
-        list.push(mut result, Tag(name: clone(name), id: clone(id)))
+fn sorted_refs(take names: Map[String, RefValue]) -> List[NamedRef] {
+    let mut result: List[NamedRef] = []
+    for (name, value) in names {
+        list.push(
+            mut result,
+            NamedRef(name: clone(name), id: clone(value.id), target: clone(value.target)),
+        )
     }
     list.sort_stable(
         mut result,
-        fn(a: Tag, b: Tag) -> Order {
+        fn(a: NamedRef, b: NamedRef) -> Order {
             order.compare(a.name, b.name)
         },
     )
@@ -1318,22 +1341,110 @@ pub fn is_ancestor(
 
 pub type Relation: key = Merged | Contains
 
-pub fn related_tags(
+pub type RefScope: key = Branches | Tags
+
+fn checked_out(
+    repo: Repository,
+    dir: Dir,
+    mut packed: Option[PackedRefs],
+) -> Result[Option[String], String] waits {
+    let Some(head) = text(dir, "HEAD")? else {
+        return Error("missing Git HEAD")
+    }
+    if oid(repo.width, head) {
+        return Ok(None)
+    }
+    let Some(path) = string.strip_prefix(head, "ref: ") else {
+        return Error("invalid Git HEAD")
+    }
+    if !valid_ref(path) {
+        return Error("invalid Git HEAD")
+    }
+    let (target, _) = follow_ref(repo, path, true, mut packed)?
+    let Some(name) = string.strip_prefix(target, "refs/heads/") else {
+        return Error("HEAD not found below refs/heads!")
+    }
+    Ok(Some(clone(name)))
+}
+
+pub type RefList {
+    entries: List[NamedRef],
+    current: Option[String],
+    linked: Map[String, ()],
+}
+
+pub fn list_refs(
     mut repo: Repository,
-    relation: Relation,
+    scope: RefScope,
+    relation: Option[Relation],
     name: String,
     negate: bool,
     names: List[String],
-) -> Result[List[Tag], String] waits {
-    let mut packed = Some(packed_refs(repo)?)
-    let all = sorted_tags(references_from(repo, "refs/tags", mut packed)?)
-    let revision = if string.contains(name, "^") || string.contains(name, "~") {
-        clone(name)
-    } else {
-        resolve_from(mut repo, name, mut packed)?
+) -> Result[RefList, String] waits {
+    let root = match scope {
+        Branches => "refs/heads",
+        Tags => "refs/tags",
     }
+    let mut packed = Some(packed_refs(repo)?)
+    let all = sorted_refs(references_from(repo, root, mut packed)?)
+    let mut current: Option[String] = None
+    let mut linked: Map[String, ()] = map.new()
+    if scope == Branches {
+        current = checked_out(repo, repo.head, mut packed)?
+        if current == None && list.is_empty(names) {
+            return Error("detached branch listings require literal names")
+        }
+        if let Some(take main) = checked_out(repo, repo.common, mut packed)? {
+            map.insert(mut linked, take main, ())
+        }
+        let mut worktrees: List[std.dir.Entry] = []
+        match std.dir.list(repo.common, mut worktrees, Some("worktrees")) {
+            Ok(()) | Error(Io(NotFound)) => (),
+            Error(_) => return Error("cannot list Git worktrees"),
+        }
+        for item in worktrees {
+            let Directory = item.kind else {
+                continue
+            }
+            let worktree = host.open_dir(repo.common, "worktrees/\(item.name)")
+                ?=> |_| "cannot open Git worktree"
+            if let Some(take branch) = checked_out(repo, worktree, mut packed)? {
+                map.insert(mut linked, take branch, ())
+            }
+        }
+        if let Some(branch) = view current {
+            let _ = map.remove(mut linked, branch)
+        }
+    }
+    let entries = if let Some(filter) = relation {
+        let revision = if string.contains(name, "^") || string.contains(name, "~") {
+            clone(name)
+        } else {
+            resolve_from(mut repo, name, mut packed)?
+        }
+        related_refs(mut repo, filter, revision, negate, names, take all)?
+    } else {
+        let mut selected: List[NamedRef] = []
+        for take entry in all {
+            if list.is_empty(names) || list.contains(names, entry.name) {
+                list.push(mut selected, take entry)
+            }
+        }
+        take selected
+    }
+    Ok(RefList(entries: take entries, current: take current, linked: take linked))
+}
+
+fn related_refs(
+    mut repo: Repository,
+    relation: Relation,
+    revision: String,
+    negate: bool,
+    names: List[String],
+    take all: List[NamedRef],
+) -> Result[List[NamedRef], String] waits {
     if let Some((graph, tip)) = indexed_tip(mut repo, revision)? {
-        if let Some(take filtered) = indexed_tags(graph, tip, relation, negate, names, all) {
+        if let Some(take filtered) = indexed_refs(graph, tip, relation, negate, names, all) {
             return Ok(take filtered)
         }
     }
@@ -1347,15 +1458,15 @@ pub fn related_tags(
             graph = ancestry(mut repo, revision)?
         },
     }
-    let mut out: List[Tag] = []
-    for take tag in all {
-        if !list.is_empty(names) && !list.contains(names, tag.name) {
+    let mut out: List[NamedRef] = []
+    for take entry in all {
+        if !list.is_empty(names) && !list.contains(names, entry.name) {
             continue
         }
         let (
             id,
             obj,
-        ) = expression_object(mut repo, object.hex(tag.id), Untagged)
+        ) = expression_object(mut repo, object.hex(entry.id), Untagged)
             ?=> |error| resolution_error(error)
         if obj.kind != Commit {
             continue
@@ -1365,7 +1476,7 @@ pub fn related_tags(
             Contains => reaches(mut repo, mut graph, id, obj)?,
         }
         if hit != negate {
-            list.push(mut out, take tag)
+            list.push(mut out, take entry)
         }
     }
     Ok(take out)

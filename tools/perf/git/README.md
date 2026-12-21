@@ -22,18 +22,20 @@ The p5303 adaptation isolates pack index enumeration. Save the first 1,000 first
 
 For the libgit2 size comparison, run the fixture executable with `1024`, `102400` or `10485760` to prepare a file filled with lowercase x. Run `hash-object --stdin` from each object format with that file as stdin. Compare the full ID including LF with the pinned reference.
 
-## Tag reachability
+## Branch and tag reachability
 
 The p1500 adaptation uses a deterministic SHA-1 history. The fixture program's `graph` operation emits a fast-import stream. In a fresh bare repository with initial branch `main`, feed it to isolated Git 2.53.0 with `fast-import --quiet --done`, then run `pack-refs --all`, `commit-graph write --reachable` and `fsck --full --no-dangling`. Leave the commit graph available to both clients. Run `commit-graph verify` in each client before measuring.
 
 Before timing, compare both clients' `rev-list --first-parent --max-count=8192 HEAD` output byte for byte. There are 8,192 first-parent commits, 128 merged side commits and two further lines of five commits each. One line branches from the oldest main commit and the other has an independent root. Each first-parent commit also has a packed ref under `refs/contains-perf/`.
 
-Pass all 50 literal names `tag-00` through `tag-49` as separate arguments after each filter. Check the entire stream in ascending name order, one LF per tag, against both the expected range and the reference process.
+Pass all 50 literal names `tag-00` through `tag-49` or `ref-00` through `ref-49` as separate arguments after each filter. Check the entire stream in ascending name order, one LF per name, against both the expected range and the reference process. Each branch line begins with two spaces because none of the selected branches is checked out.
 
 | Operation | Arguments before names | Expected names |
 | --- | --- | --- |
 | merged | `tag --merged=HEAD` | `tag-00` through `tag-39` |
 | contains | `tag --contains=refs/contains-perf-base` | `tag-00` through `tag-44` |
+| merged | `branch --merged=HEAD` | `ref-00` through `ref-39` |
+| contains | `branch --contains=refs/contains-perf-base` | `ref-00` through `ref-44` |
 
 ## Windows
 
