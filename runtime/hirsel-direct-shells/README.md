@@ -450,6 +450,7 @@ pointers. TLS keys are borrowed Secret designations.
 | 250 | 0 | places.hub_call | input*, timeout_ms, output* | Hub status | 0 |
 | 250 | 1 | places.child_call | birth*, start, input*, timeout_ms, output* | Hub status | 0 |
 | 250 | 2 | places.call | input*, output* | management reply tag | 0 |
+| 251 | 0 | packet.seal_into | seq, src*, from, dst*, aad_at, extra* | bytes appended or requested bytes | available bytes on Capacity |
 
 Mode 2 takes a Places handle, a borrowed request View and an empty reply
 Buffer. Manager requests carry the slot and the complete narrowing chain.
@@ -981,6 +982,10 @@ Handle 9 continues to wait on OS signals with a Process grant.
 When the creating limit ends, its cells are withdrawn and refunded.
 Parked waits and later calls on either handle raise Bounds at the call site.
 Dropping a withdrawn trigger succeeds.
+
+The global ELF function `hirsel_core_packet_seal_into` marks support for op 251.
+The PacketError codes match `hirsel_core_packet_seal`. A refusal changes neither
+the destination nor the sealer's counter.
 
 ## Schedule retirement
 

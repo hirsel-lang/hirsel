@@ -1162,6 +1162,19 @@ fn rn_crypto_call(mut vm: RnVm, b: ir.Body, r: ir.Range, args: List[u64]) -> boo
         list.push(mut vm.out, int.narrow(space))
         return true
     }
+    if ir.spelled(b, r, "task_packet_seal_into") {
+        let input = args[0]
+        assert(rn_load(vm, input) == 251 && rn_load(vm, input + 8) == 42 && rn_load(vm, input + 24) == 0)
+        let data = rn_load(vm, input + 16)
+        assert(rn_load(vm, data) == 9 && rn_load(vm, data + 16) == 1 && rn_load(vm, data + 32) == 2)
+        let (src, dst, extra) = (rn_load(vm, data + 8), rn_load(vm, data + 24), rn_load(vm, data + 40))
+        assert(rn_load(vm, src + 8) == 6 && rn_load(vm, dst + 8) == 3 && rn_load(vm, extra + 8) == 4)
+        rn_store(mut vm, args[1], 21)
+        rn_store(mut vm, args[1] + 8, 5)
+        rn_store(mut vm, args[1] + 16, 7)
+        list.push(mut vm.out, 1)
+        return true
+    }
     if ir.spelled(b, r, "task_cred_fetch") {
         assert(rn_load(vm, args[0]) == 223)
         rn_credential_fetch(mut vm, args[0], args[1])
@@ -1823,5 +1836,101 @@ fn a_pending_result_is_spilled_once_however_many_owners_can_fail() -> Result[(),
         assert(failed.secret_drops == [11u64] && map.len(failed.live) == 1)
     }
     assert(growth[0] == growth[1])
+    Ok(())
+}
+
+@test
+fn direct_packet_operations_bind_the_host_and_fault_outside_their_buffers() -> Result[(), ()] {
+    let source =
+        #|fn probe_into(mut s: packet.Sealer, src: Bytes, from: u64, mut dst: Bytes, aad_at: u64) -> Result[u64, packet.PacketError] {
+        #|    packet.seal_into(mut s, 9, src, from, mut dst, aad_at, b"tail")
+        #|}
+        #|fn probe_seal(mut s: packet.Sealer, mut buf: Bytes, aad_at: u64, at: u64) -> Result[u64, packet.PacketError] {
+        #|    packet.seal(mut s, 9, mut buf, aad_at, at, b"")
+        #|}
+        #|fn probe_open(o: packet.Opener, mut buf: Bytes, aad_at: u64, at: u64) -> Result[u64, packet.PacketError] {
+        #|    packet.open(o, 0, 9, mut buf, aad_at, at, b"")
+        #|}
+        #|fn probe_onto(o: packet.Opener, buf: Bytes, aad_at: u64, at: u64, mut dst: Bytes) -> Result[u64, packet.PacketError] {
+        #|    packet.open_into(o, 0, 9, buf, aad_at, at, b"", mut dst)
+        #|}
+        #|pub fn main() -> Result[(), Exit] {
+        #|    let key = result.unwrap(secret.seal(b"0123456789abcdef0123456789abcdef", "traffic_import(send)"))
+        #|    let mut tx = match schedule.import_traffic(Tls13(Aes128GcmSha256), take key) {
+        #|        Ok(take s) => take s,
+        #|        Error(_) => return Error(Exit(status: 1)),
+        #|    }
+        #|    let mut s = result.unwrap(schedule.sealer(mut tx, Application, 0, 0))
+        #|    let peer = result.unwrap(secret.seal(b"0123456789abcdef0123456789abcdef", "traffic_import(receive)"))
+        #|    let rx = match schedule.import_traffic(Tls13(Aes128GcmSha256), take peer) {
+        #|        Ok(take s) => take s,
+        #|        Error(_) => return Error(Exit(status: 2)),
+        #|    }
+        #|    let o = result.unwrap(schedule.opener(rx, Application))
+        #|    let mut wire: Bytes = list.with_capacity(64)
+        #|    list.append(mut wire, b"hdr")
+        #|    let _ = probe_into(mut s, b"hello", 0, mut wire, 0)
+        #|    let mut plain: Bytes = list.with_capacity(64)
+        #|    let _ = probe_onto(o, wire, 0, 3, mut plain)
+        #|    let _ = probe_open(o, mut wire, 0, 3)
+        #|    let _ = probe_seal(mut s, mut wire, 0, 3)
+        #|    Ok(())
+        #|}
+    let (m, c) = st_check_source(source)?
+    for target in [member.X86_64Linux, member.Aarch64Linux] {
+        let mut session = native.session()
+        if let Error(why) = native.shell_target(mut session, m, c, [], target, false) { fail(why) }
+        let Some(link) = native.checked_link(session) else { fail("missing packet link") }
+        assert(native.needs_task_op(link, "task_packet_seal_into"))
+    }
+    let bodies = native.bodies(m, c) ?=> |_| ()
+    // (function, first position, second position, expected status). Every span
+    // holds six bytes, except the three byte destination of seal_into.
+    let cases: List[(String, u64, u64, u64)] = [
+        ("probe_into", 1, 2, 0), ("probe_into", 7, 2, 1), ("probe_into", 1, 4, 1),
+        ("probe_seal", 3, 2, 1), ("probe_seal", 2, 7, 1),
+        ("probe_open", 3, 2, 1), ("probe_open", 2, 7, 1),
+        ("probe_onto", 3, 2, 1), ("probe_onto", 2, 7, 1),
+    ]
+    for (name, a, b, status) in cases {
+        let mut f = list.len(m.functions)
+        for i in 0u64 .. list.len(m.functions) {
+            if check.spelled(m, m.functions[i].name, name) { f = i }
+        }
+        let mut vm = rn_vm()
+        let result = rn_alloc(mut vm, 32)
+        let key = rn_alloc(mut vm, 8)
+        rn_store(mut vm, key, 42)
+        let mut spans: List[u64] = []
+        for n in [6u64, 3] {
+            let span = rn_alloc(mut vm, 24)
+            let data = rn_alloc(mut vm, 64)
+            rn_store(mut vm, span, data)
+            rn_store(mut vm, span + 8, n)
+            rn_store(mut vm, span + 16, 64)
+            list.push(mut spans, span)
+        }
+        // Mutable parameters lead, each as the address of the caller's holder.
+        let cell = rn_alloc(mut vm, 8)
+        rn_store(mut vm, cell, if name == "probe_into" || name == "probe_onto" { spans[1] } else { spans[0] })
+        let args: List[u64] = if name == "probe_into" {
+            [result, key, cell, spans[0], a, b]
+        } else if name == "probe_seal" {
+            [result, key, cell, a, b]
+        } else if name == "probe_open" {
+            [result, cell, 42, a, b]
+        } else {
+            [result, cell, 42, spans[0], a, b]
+        }
+        let ran = rn_body(mut vm, bodies, f, args)
+        if status != 0 {
+            assert(ran == None && vm.status == int.widen(direct.cause_code(ir.Bounds)))
+            assert(list.is_empty(vm.out))
+        } else {
+            assert(ran == Some([]) && vm.out == [1u8])
+            assert(rn_load(vm, result) == 1 && rn_load(vm, result + 8) == 4)
+            assert(rn_load(vm, result + 16) == 21 && rn_load(vm, result + 24) == 7)
+        }
+    }
     Ok(())
 }
