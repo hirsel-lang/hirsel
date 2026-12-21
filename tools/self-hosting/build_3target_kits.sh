@@ -59,7 +59,8 @@ for target in "${targets[@]}"; do
         install -m400 "$work/shells/$target" "$t/launcher-shell"
     fi
     if [[ $target == darwin-arm64 ]]; then
-        # Native Darwin builds link with the pinned lld; Tasks programs link the Sim shell.
+        # Native Darwin builds link with the pinned lld; Tasks programs link the Sim
+        # shell and Exec programs the Exec shell with its loader archive.
         sim=$work/$target/sim
         mac=$t/targets/aarch64-apple-darwin
         mkdir -p "$mac"
@@ -67,7 +68,9 @@ for target in "${targets[@]}"; do
         cmp "$sim/sim.shell" "$t/tasks-shell"
         install -m400 "$sim/sim.shell" "$mac/tasks-shell"
         install -m400 "$sim/sim.descriptor" "$mac/descriptor"
-        install -m400 "$sim/libhirsel_direct_sim_v1.a" "$mac/"
+        install -m400 "$sim/exec.shell" "$mac/exec-shell"
+        install -m400 "$sim/exec.descriptor" "$mac/exec-descriptor"
+        install -m400 "$sim/libhirsel_direct_"{sim,exec}_v1.a "$mac/"
         install -m400 "$inputs/downloads/$tbd" "$mac/libSystem.tbd"
         install -m400 "$work/$target/program.tbd" "$mac/program.tbd"
         install -m400 "$inputs/downloads/darwin-lld" "$mac/ld.lld"
