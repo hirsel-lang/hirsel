@@ -11,6 +11,7 @@ pub opaque type Repository {
     packed: Option[PackedRefs],
     bare_ref_writes: bool,
     ref_dirs: Map[String, (u64, Dir)],
+    ref_targets: List[(object.Id, Bytes, object.Kind)],
     decoder: Option[std.flate.Decoder],
     pack_input: Bytes,
 }
@@ -722,7 +723,16 @@ fn verified(id: object.Id, take obj: Object) -> Result[Object, String] {
 type LoadFault = Unavailable(String) | Invalid(String)
 
 fn load(mut repo: Repository, id: String) -> Result[Object, String] waits {
-    match load_once(mut repo, id, 0) {
+    let first = load_once(mut repo, id, 0)
+    recover_load(mut repo, id, take first)
+}
+
+fn recover_load(
+    mut repo: Repository,
+    id: String,
+    take first: Result[Object, LoadFault],
+) -> Result[Object, String] waits {
+    match take first {
         Ok(take obj) => Ok(take obj),
         Error(Invalid(why)) => Error(clone(why)),
         Error(Unavailable(_)) => {
@@ -783,44 +793,64 @@ fn load_once(mut repo: Repository, id: String, depth: u64) -> Result[Object, Loa
     let Some(key) = object.parse(repo.format, id) else {
         return Error(Invalid("invalid Git object reference"))
     }
+    if let Some(raw) = loose_bytes(repo, id) ?=> |why| Invalid(clone(why)) {
+        let obj = decode_loose(mut repo.decoder, key, raw) ?=> |why| Invalid(clone(why))
+        return Ok(take obj)
+    }
+    load_packed(mut repo, key, depth)
+}
+
+fn loose_bytes(repo: Repository, id: String) -> Result[Option[Bytes], String] waits {
     let path = "\(string.slice(id, 0, 2))/\(string.slice(id, 2, string.byte_len(id)))"
     let mut compressed: Bytes = []
     for (db, base) in repo.databases {
         match std.file.read_bounded(db, mut compressed, "\(base)\(path)", OBJECT_LIMIT) {
-            Ok(()) => {
-                let raw = loose_data(mut repo.decoder, compressed) ?=> |why| Invalid(clone(why))
-                let Some(end) = std.list.find_slice(raw, b"\0") else {
-                    return Error(Invalid("missing Git header"))
-                }
-                let Some(header) = string.view_utf8(list.slice(raw, 0, end)) else {
-                    return Error(Invalid("bad Git header"))
-                }
-                let Some((kind, size)) = string.split_once(header, " ") else {
-                    return Error(Invalid("bad Git header"))
-                }
-                if size != "\(list.len(raw) - end - 1)" {
-                    return Error(Invalid("wrong Git object size"))
-                }
-                let obj = verified(
-                    key,
-                    Object(
-                        kind: match kind {
-                            "blob" => Blob,
-                            "tree" => Tree,
-                            "commit" => Commit,
-                            "tag" => Tag,
-                            _ => return Error(Invalid("unsupported Git object type")),
-                        },
-                        body: clone(list.slice(raw, end + 1, list.len(raw))),
-                    ),
-                )
-                    ?=> |why| Invalid(clone(why))
-                return Ok(take obj)
-            }
+            Ok(()) => return Ok(Some(take compressed)),
             Error(ReadError(Io(NotFound))) => continue,
-            Error(_) => return Error(Invalid("cannot read Git object \(id)")),
+            Error(_) => return Error("cannot read Git object \(id)"),
         }
     }
+    Ok(None)
+}
+
+fn decode_loose(
+    mut decoder: Option[std.flate.Decoder],
+    key: object.Id,
+    compressed: Bytes,
+) -> Result[Object, String] {
+    let raw = loose_data(mut decoder, compressed)?
+    let Some(end) = std.list.find_slice(raw, b"\0") else {
+        return Error("missing Git header")
+    }
+    let Some(header) = string.view_utf8(list.slice(raw, 0, end)) else {
+        return Error("bad Git header")
+    }
+    let Some((kind, size)) = string.split_once(header, " ") else {
+        return Error("bad Git header")
+    }
+    if size != "\(list.len(raw) - end - 1)" {
+        return Error("wrong Git object size")
+    }
+    verified(
+        key,
+        Object(
+            kind: match kind {
+                "blob" => Blob,
+                "tree" => Tree,
+                "commit" => Commit,
+                "tag" => Tag,
+                _ => return Error("unsupported Git object type"),
+            },
+            body: clone(list.slice(raw, end + 1, list.len(raw))),
+        ),
+    )
+}
+
+fn load_packed(
+    mut repo: Repository,
+    key: object.Id,
+    depth: u64,
+) -> Result[Object, LoadFault] waits {
     ensure_indexes(mut repo) ?=> |why| Invalid(clone(why))
     let (db, path, pos) = locate(repo, key)?
     let obj = packed_object(mut repo, db, path, pos, depth)?
@@ -1184,6 +1214,7 @@ pub fn open(head: Dir, common: Dir) -> Result[Repository, String] waits {
         packed: None,
         bare_ref_writes: bare && simple,
         ref_dirs: map.new(),
+        ref_targets: [],
         decoder: None,
         pack_input: [],
     ))
