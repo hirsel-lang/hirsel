@@ -67,8 +67,8 @@ and EOF. Use one space between fields and LF after the count.
 <build|test> <put|get|delete> <32 lowercase hex digits> <decimal count>
 ```
 
-GET and DELETE require zero bytes. Build PUT accepts 1 through 33,554,432
-bytes and test PUT accepts 4 through 35,651,588 bytes. The response is a
+GET and DELETE require zero bytes. Build PUT and worker output accept 1 through 134,217,728
+bytes each. Test PUT accepts 4 through 35,651,588 bytes. The response is a
 little-endian u16 HTTP status, u64 remaining custody milliseconds, u64 byte
 count and the indicated body. The frontend authenticates and admits requests
 before Exec. Use unique IDs across the host's trust domain.
