@@ -1,6 +1,7 @@
 // FIPS 186-5 ECDSA verification for the NIST curves with a = -3. Every input is public,
 // so the double-scalar product u1 G + u2 Q interleaves NAFs of both scalars (Strauss):
-// width 7 for G, whose 32 odd multiples are precomputed, and width 5 for Q.
+// width 7 for G, whose 32 odd multiples are precomputed, and width 5 for Q. P-256 runs it
+// on the shared field kernel, P-384 on verify_field.
 pkg type Curve {
     p: verify_field.Field,
     n: verify_field.Field,
@@ -106,22 +107,389 @@ fn finish(
     Point(x: x, y: y, z: verify_field.mul(f, zz, h))
 }
 
-// The odd multiple (2i + 1) G, affine in Montgomery form.
-fn generator(width: u64, i: u64) -> (verify_field.Num, verify_field.Num) noalloc {
+// The odd multiple (2i + 1) G of P-384, affine in Montgomery form.
+fn generator(i: u64) -> (verify_field.Num, verify_field.Num) noalloc {
     let mut x = verify_field.zero()
     let mut y = verify_field.zero()
-    if width == 32 {
-        for j in 0u64 .. 4 {
-            x.w[j] = P256_G[8 * i + j]
-            y.w[j] = P256_G[8 * i + 4 + j]
-        }
-    } else {
-        for j in 0u64 .. 6 {
-            x.w[j] = P384_G[12 * i + j]
-            y.w[j] = P384_G[12 * i + 6 + j]
-        }
+    for j in 0u64 .. 6 {
+        x.w[j] = P384_G[12 * i + j]
+        y.w[j] = P384_G[12 * i + 6 + j]
     }
     (x, y)
+}
+
+// P-256's u1 G + u2 Q runs as `field_run` programs over an arena of four-limb slots.
+// Slot 0 holds the modulus and the interpreter owns slots 1 and 2. X, Y and Z are the
+// running point, and a table entry fills five slots: x, y, z, z^2 and z^3.
+type Joint {
+    arena: Inline[u64, 252],
+    double: Inline[u64, 20],
+    mixed: Inline[u64, 19],
+    full: Inline[u64, 22]
+}
+
+const X: u64 = 3
+
+const Z: u64 = 5
+
+// The difference of the ys that an addition leaves.
+const R: u64 = 10
+
+// The entry for a multiple of G, whose z is one.
+const BASE: u64 = 17
+
+const TWICE: u64 = 20
+
+const ODD: u64 = 23
+
+// An instruction reads b, a, dst, a repeat count and an opcode from its high end, with
+// slots as byte offsets. Rows of FULL that name q0 .. q4 take the entry's slots.
+const DOUBLE: Inline[u64, 20] = [
+    0x00a0_00a0_0100_0103, // t0 = z * z
+    0x0080_0080_0120_0103, // t1 = y * y
+    0x00a0_0080_00a0_0102, // z = y * z
+    0x0100_0060_0140_0101, // t2 = x - t0
+    0x0100_0060_0160_0100, // t3 = x + t0
+    0x0160_0140_0180_0102, // t4 = t2 * t3
+    0x0120_0120_0120_0100, // t1 = t1 + t1
+    0x00a0_00a0_00a0_0100, // z = z + z
+    0x0120_0060_01a0_0102, // t5 = x * t1
+    0x0180_0180_01c0_0100, // t6 = t4 + t4
+    0x0180_01c0_0180_0100, // t4 = t6 + t4
+    0x0120_0120_01c0_0103, // t6 = t1 * t1
+    0x01a0_01a0_01a0_0100, // t5 = t5 + t5
+    0x0180_0180_0060_0103, // x = t4 * t4
+    0x01c0_01c0_01c0_0100, // t6 = t6 + t6
+    0x01a0_0060_0060_0101, // x = x - t5
+    0x01a0_0060_0060_0101, // x = x - t5
+    0x0060_01a0_01a0_0101, // t5 = t5 - x
+    0x01a0_0180_0080_0102, // y = t4 * t5
+    0x01c0_0080_0080_0101, // y = y - t6
+]
+
+const MIXED: Inline[u64, 19] = [
+    0x0240_00c0_00e0_0100, // qy = nil + gy
+    0x00a0_00a0_0100_0103, // t0 = z * z
+    0x0100_0220_0120_0102, // t1 = gx * t0
+    0x0100_00a0_0100_0102, // t0 = z * t0
+    0x0100_00e0_0140_0102, // t2 = qy * t0
+    0x0060_0120_0120_0101, // t1 = t1 - x
+    0x0080_0140_0140_0101, // t2 = t2 - y
+    0x0120_00a0_00a0_0102, // z = z * t1
+    0x0120_0120_0100_0103, // t0 = t1 * t1
+    0x0100_0120_0160_0102, // t3 = t1 * t0
+    0x0100_0060_0180_0102, // t4 = x * t0
+    0x0140_0140_0060_0103, // x = t2 * t2
+    0x0160_0060_0060_0101, // x = x - t3
+    0x0180_0060_0060_0101, // x = x - t4
+    0x0180_0060_0060_0101, // x = x - t4
+    0x0060_0180_0180_0101, // t4 = t4 - x
+    0x0160_0080_0160_0102, // t3 = y * t3
+    0x0180_0140_0080_0102, // y = t2 * t4
+    0x0160_0080_0080_0101, // y = y - t3
+]
+
+const FULL: Inline[u64, 22] = [
+    0x0000_00c0_00e0_0100, // qy = nil + q1
+    0x0000_0060_01a0_0102, // t5 = x * q3
+    0x0000_0080_01c0_0102, // t6 = y * q4
+    0x0000_00a0_01e0_0102, // t7 = z * q2
+    0x00a0_00a0_0100_0103, // t0 = z * z
+    0x0100_0000_0120_0102, // t1 = q0 * t0
+    0x0100_00a0_0100_0102, // t0 = z * t0
+    0x0100_00e0_0140_0102, // t2 = qy * t0
+    0x01a0_0120_0120_0101, // t1 = t1 - t5
+    0x01c0_0140_0140_0101, // t2 = t2 - t6
+    0x0120_01e0_00a0_0102, // z = t7 * t1
+    0x0120_0120_0100_0103, // t0 = t1 * t1
+    0x0100_0120_0160_0102, // t3 = t1 * t0
+    0x0100_01a0_0180_0102, // t4 = t5 * t0
+    0x0140_0140_0060_0103, // x = t2 * t2
+    0x0160_0060_0060_0101, // x = x - t3
+    0x0180_0060_0060_0101, // x = x - t4
+    0x0180_0060_0060_0101, // x = x - t4
+    0x0060_0180_0180_0101, // t4 = t4 - x
+    0x0160_01c0_0160_0102, // t3 = t6 * t3
+    0x0180_0140_0080_0102, // y = t2 * t4
+    0x0160_0080_0080_0101, // y = y - t3
+]
+
+// a ^ k squares a k times. s<n> is s to the n, but s32 is s to the 2^32 - 1.
+const SCALARS: Inline[u64, 76] = [
+    0x0060_00c0_00c0_0104, // s1 = s1 * rr
+    0x00c0_00c0_00e0_0104, // s2 = s1 * s1
+    0x00c0_00e0_0100_0104, // s3 = s2 * s1
+    0x00e0_0100_0120_0104, // s5 = s3 * s2
+    0x00e0_0120_0140_0104, // s7 = s5 * s2
+    0x0120_0120_01e0_0104, // a = s5 ^ 1
+    0x0120_01e0_0160_0104, // s15 = a * s5
+    0x01e0_01e0_01e0_0104, // a = a ^ 1
+    0x00c0_01e0_0180_0104, // s21 = a * s1
+    0x0180_0180_01e0_0104, // a = s21 ^ 1
+    0x0120_01e0_01a0_0104, // s47 = a * s5
+    0x0180_01e0_01e0_0104, // a = a * s21
+    0x01e0_01e0_01c0_0204, // s32 = a ^ 2
+    0x0100_01c0_01c0_0104, // s32 = s32 * s3
+    0x01c0_01c0_01e0_0804, // a = s32 ^ 8
+    0x01c0_01e0_01c0_0104, // s32 = a * s32
+    0x01c0_01c0_01e0_1004, // a = s32 ^ 16
+    0x01c0_01e0_01c0_0104, // s32 = a * s32
+    0x01c0_01c0_01e0_4004, // a = s32 ^ 64
+    0x01c0_01e0_01e0_0104, // a = a * s32
+    0x01e0_01e0_01e0_2004, // a = a ^ 32
+    0x01c0_01e0_01e0_0104, // a = a * s32
+    0x01e0_01e0_01e0_0604, // a = a ^ 6
+    0x01a0_01e0_01e0_0104, // a = a * s47
+    0x01e0_01e0_01e0_0504, // a = a ^ 5
+    0x0140_01e0_01e0_0104, // a = a * s7
+    0x01e0_01e0_01e0_0404, // a = a ^ 4
+    0x0100_01e0_01e0_0104, // a = a * s3
+    0x01e0_01e0_01e0_0504, // a = a ^ 5
+    0x0160_01e0_01e0_0104, // a = a * s15
+    0x01e0_01e0_01e0_0504, // a = a ^ 5
+    0x0180_01e0_01e0_0104, // a = a * s21
+    0x01e0_01e0_01e0_0404, // a = a ^ 4
+    0x0120_01e0_01e0_0104, // a = a * s5
+    0x01e0_01e0_01e0_0304, // a = a ^ 3
+    0x0120_01e0_01e0_0104, // a = a * s5
+    0x01e0_01e0_01e0_0304, // a = a ^ 3
+    0x0120_01e0_01e0_0104, // a = a * s5
+    0x01e0_01e0_01e0_0504, // a = a ^ 5
+    0x0140_01e0_01e0_0104, // a = a * s7
+    0x01e0_01e0_01e0_0904, // a = a ^ 9
+    0x01a0_01e0_01e0_0104, // a = a * s47
+    0x01e0_01e0_01e0_0604, // a = a ^ 6
+    0x0160_01e0_01e0_0104, // a = a * s15
+    0x01e0_01e0_01e0_0204, // a = a ^ 2
+    0x00c0_01e0_01e0_0104, // a = a * s1
+    0x01e0_01e0_01e0_0504, // a = a ^ 5
+    0x00c0_01e0_01e0_0104, // a = a * s1
+    0x01e0_01e0_01e0_0604, // a = a ^ 6
+    0x0160_01e0_01e0_0104, // a = a * s15
+    0x01e0_01e0_01e0_0504, // a = a ^ 5
+    0x0140_01e0_01e0_0104, // a = a * s7
+    0x01e0_01e0_01e0_0404, // a = a ^ 4
+    0x0140_01e0_01e0_0104, // a = a * s7
+    0x01e0_01e0_01e0_0504, // a = a ^ 5
+    0x0140_01e0_01e0_0104, // a = a * s7
+    0x01e0_01e0_01e0_0504, // a = a ^ 5
+    0x0120_01e0_01e0_0104, // a = a * s5
+    0x01e0_01e0_01e0_0304, // a = a ^ 3
+    0x0100_01e0_01e0_0104, // a = a * s3
+    0x01e0_01e0_01e0_0a04, // a = a ^ 10
+    0x01a0_01e0_01e0_0104, // a = a * s47
+    0x01e0_01e0_01e0_0204, // a = a ^ 2
+    0x0100_01e0_01e0_0104, // a = a * s3
+    0x01e0_01e0_01e0_0504, // a = a ^ 5
+    0x0100_01e0_01e0_0104, // a = a * s3
+    0x01e0_01e0_01e0_0504, // a = a ^ 5
+    0x0100_01e0_01e0_0104, // a = a * s3
+    0x01e0_01e0_01e0_0304, // a = a ^ 3
+    0x00c0_01e0_01e0_0104, // a = a * s1
+    0x01e0_01e0_01e0_0704, // a = a ^ 7
+    0x0180_01e0_01e0_0104, // a = a * s21
+    0x01e0_01e0_01e0_0604, // a = a ^ 6
+    0x0160_01e0_01e0_0104, // a = a * s15
+    0x01e0_0080_0080_0104, // e = e * a
+    0x01e0_00a0_00a0_0104, // r = r * a
+]
+
+fn put(mut arena: Inline[u64, 252], slot: u64, a: verify_field.Num) noalloc {
+    for j in 0u64 .. 4 {
+        arena[4 * slot + j] = a.w[j]
+    }
+}
+
+fn move_slots(mut arena: Inline[u64, 252], to: u64, from: u64, slots: u64) noalloc {
+    for j in 0u64 .. 4 * slots {
+        arena[4 * to + j] = arena[4 * from + j]
+    }
+}
+
+fn number(arena: Inline[u64, 252], slot: u64) -> verify_field.Num noalloc {
+    let at = 4 * slot
+    verify_field.words(arena[at], arena[at + 1], arena[at + 2], arena[at + 3], 0, 0)
+}
+
+fn vanishes(arena: Inline[u64, 252], slot: u64) -> bool noalloc {
+    let at = 4 * slot
+    (arena[at] | arena[at + 1] | arena[at + 2] | arena[at + 3]) == 0
+}
+
+// The running point becomes 2^count times itself.
+fn doubled(mut j: Joint, count: u64) noalloc {
+    field_run(mut j.arena, mut j.double, 20 | (count << 32), 4, 1)
+}
+
+// The running point plus or minus the entry at `from`.
+fn joined(mut j: Joint, from: u64, minus: bool) noalloc {
+    if vanishes(j.arena, Z) {
+        return started(mut j, from, minus)
+    }
+    let sign = if minus {
+        1u64
+    } else {
+        0u64
+    }
+    if from == BASE {
+        j.mixed[0] = MIXED[0] | sign
+        field_run(mut j.arena, mut j.mixed, 19 | (1 << 32), 4, 1)
+    } else {
+        j.full[0] = FULL[0] | sign | ((from + 1) << 53)
+        j.full[1] = FULL[1] | ((from + 3) << 53)
+        j.full[2] = FULL[2] | ((from + 4) << 53)
+        j.full[3] = FULL[3] | ((from + 2) << 53)
+        j.full[5] = FULL[5] | (from << 37)
+        field_run(mut j.arena, mut j.full, 22 | (1 << 32), 4, 1)
+    }
+    // Equal x makes Z zero: the sum is infinity, or a doubling when the ys agree too.
+    if vanishes(j.arena, Z) && vanishes(j.arena, R) {
+        started(mut j, from, minus)
+        doubled(mut j, 1)
+    }
+}
+
+fn started(mut j: Joint, from: u64, minus: bool) noalloc {
+    move_slots(mut j.arena, X, from, 3)
+    if minus {
+        let mut negate: Inline[u64, 1] = [0x0080_00c0_0080_0101]
+        field_run(mut j.arena, mut negate, 1 | (1 << 32), 4, 1)
+    }
+}
+
+// (e / s, r / s) modulo the order, with 1 / s = s^(n - 2).
+fn scalars(
+    n: verify_field.Field,
+    e: verify_field.Num,
+    r: verify_field.Num,
+    s: verify_field.Num,
+) -> (verify_field.Num, verify_field.Num) noalloc {
+    let mut arena: Inline[u64, 252] = ZERO_ARENA
+    put(mut arena, 0, n.modulus)
+    put(mut arena, 3, n.rr)
+    put(mut arena, 4, e)
+    put(mut arena, 5, r)
+    put(mut arena, 6, s)
+    let mut program = SCALARS
+    field_run(mut arena, mut program, 76 | (1 << 32), 4, n.inv)
+    (number(arena, 4), number(arena, 5))
+}
+
+// Whether u1 G + u2 Q, for the point (qx, qy) on the curve, has an x that is r modulo
+// the order.
+fn p256_joint(
+    curve: Curve,
+    qx: verify_field.Num,
+    qy: verify_field.Num,
+    u1: verify_field.Num,
+    u2: verify_field.Num,
+    r: verify_field.Num,
+) -> bool noalloc {
+    let f = curve.p
+    let mut j = Joint(arena: ZERO_ARENA, double: DOUBLE, mixed: MIXED, full: FULL)
+    put(mut j.arena, 0, f.modulus)
+    put(mut j.arena, BASE + 2, f.one)
+    put(mut j.arena, ODD, qx)
+    put(mut j.arena, ODD + 1, qy)
+    for k in 2u64 .. 5 {
+        put(mut j.arena, ODD + k, f.one)
+    }
+    move_slots(mut j.arena, X, ODD, 3)
+    doubled(mut j, 1)
+    move_slots(mut j.arena, TWICE, X, 3)
+    let mut powers: Inline[u64, 2] = [0x00a0_00a0_0340_0103, 0x00a0_0340_0360_0102]
+    for i in 1u64 .. 8 {
+        let entry = ODD + 5 * i
+        move_slots(mut j.arena, X, TWICE, 3)
+        joined(mut j, entry - 5, false)
+        move_slots(mut j.arena, entry, X, 3)
+        powers[0] += 0xa0 << 16
+        powers[1] += 0xa0 << 16 | 0xa0 << 32
+        field_run(mut j.arena, mut powers, 2 | (1 << 32), 4, 1)
+    }
+    for k in 0u64 .. 4 {
+        j.arena[4 * Z + k] = 0
+    }
+    let mut digits = recoded(u1, u2, 32)
+    loop {
+        let (count, a, b) = next(mut digits)
+        if count != 0 {
+            doubled(mut j, count)
+        }
+        if (a | b) == 0 {
+            break
+        }
+        if a != 0 {
+            let at: u64 = 8 * ((a & 127) >> 1)
+            for k in 0u64 .. 8 {
+                j.arena[4 * BASE + k] = P256_G[at + k]
+            }
+            joined(mut j, BASE, a & 128 != 0)
+        }
+        if b != 0 {
+            joined(mut j, ODD + 5 * ((b & 127) >> 1), b & 128 != 0)
+        }
+    }
+    !vanishes(j.arena, Z) && x_is(curve, number(j.arena, X), number(j.arena, Z), r)
+}
+
+// The digits of u1 in terms of G and of u2 in terms of Q still to add, and one more than
+// the bit position of the last ones added, or 0 before the first.
+type Digits {
+    g: Inline[u64, 80],
+    q: Inline[u64, 80],
+    g_left: u64,
+    q_left: u64,
+    last: u64
+}
+
+fn recoded(u1: verify_field.Num, u2: verify_field.Num, width: u64) -> Digits noalloc {
+    let mut d = Digits(
+        g: verify_field.NO_DIGITS,
+        q: verify_field.NO_DIGITS,
+        g_left: 0,
+        q_left: 0,
+        last: 0,
+    )
+    d.g_left = verify_field.naf(u1, width, 7, mut d.g)
+    d.q_left = verify_field.naf(u2, width, 5, mut d.q)
+    d
+}
+
+// How many doublings come first, then the next digits of u1 and u2, each 0 when it has none
+// at that position. Both are 0 after the last.
+fn next(mut d: Digits) -> (u64, u64, u64) noalloc {
+    let mut g = d.g[d.g_left]
+    let mut q = d.q[d.q_left]
+    let at = if g > q {
+        g >> 8
+    } else {
+        q >> 8
+    }
+    if at == 0 {
+        return if d.last == 0 {
+            (0, 0, 0)
+        } else {
+            (d.last - 1, 0, 0)
+        }
+    }
+    if g >> 8 == at {
+        d.g_left -= 1
+    } else {
+        g = 0
+    }
+    if q >> 8 == at {
+        d.q_left -= 1
+    } else {
+        q = 0
+    }
+    let count = if d.last == 0 {
+        0
+    } else {
+        d.last - at
+    }
+    d.last = at
+    (count, g, q)
 }
 
 type Signature {
@@ -245,10 +613,14 @@ pkg fn verify_with_hash(
     if verify_field.cmp(e, n.modulus) >= 0 {
         e = verify_field.subtract(e, n.modulus)
     }
+    if width == 32 {
+        let (u1, u2) = scalars(n, e, rs.r, rs.s)
+        return p256_joint(curve, qx, qy, u1, u2, rs.r)
+    }
     // w is s^-1 in Montgomery form, so each product below leaves Montgomery form.
     let w = verify_field.inverse(n, verify_field.encode(n, rs.s))
-    let u1 = verify_field.naf(verify_field.mul(n, e, w), 7)
-    let u2 = verify_field.naf(verify_field.mul(n, rs.r, w), 5)
+    let u1 = verify_field.mul(n, e, w)
+    let u2 = verify_field.mul(n, rs.r, w)
     let q = Point(x: qx, y: qy, z: f.one)
     let q2 = double(f, q)
     let mut odd: Inline[Point, 8] = ODD_TABLE
@@ -257,22 +629,23 @@ pkg fn verify_with_hash(
         odd[i] = plus(f, odd[i - 1], q2)
     }
     let mut point = infinity()
-    let mut i = 8 * width + 1
-    while i > 0 {
-        i -= 1
-        if !verify_field.is_zero(point.z) {
+    let mut digits = recoded(u1, u2, width)
+    loop {
+        let (count, a, b) = next(mut digits)
+        for i in 0u64 .. count {
             point = double(f, point)
         }
-        let a = u1[i]
+        if (a | b) == 0 {
+            break
+        }
         if a != 0 {
-            let (gx, gy) = generator(width, int.widen((a & 127) >> 1))
+            let (gx, gy) = generator((a & 127) >> 1)
             point = if a & 128 != 0 {
                 mixed(f, point, gx, verify_field.neg(f, gy))
             } else {
                 mixed(f, point, gx, gy)
             }
         }
-        let b = u2[i]
         if b != 0 {
             let t = odd[(b & 127) >> 1]
             point = if b & 128 != 0 {
@@ -282,19 +655,26 @@ pkg fn verify_with_hash(
             }
         }
     }
-    if verify_field.is_zero(point.z) {
-        return false
-    }
-    // x = X / Z^2 is below p, so x mod n = r means x = r or x = r + n. Compare X with
-    // each times Z^2 rather than inverting Z.
-    let zz = verify_field.square(f, point.z)
-    if verify_field.cmp(verify_field.mul(f, verify_field.encode(f, rs.r), zz), point.x) == 0 {
+    !verify_field.is_zero(point.z) && x_is(curve, point.x, point.z, rs.r)
+}
+
+// Whether x = X / Z^2 is r modulo the order. It is below p, so x = r or x = r + n.
+// Compare X with each times Z^2 rather than inverting Z.
+fn x_is(
+    curve: Curve,
+    x: verify_field.Num,
+    z: verify_field.Num,
+    r: verify_field.Num,
+) -> bool noalloc {
+    let f = curve.p
+    let zz = verify_field.square(f, z)
+    if verify_field.cmp(verify_field.mul(f, verify_field.encode(f, r), zz), x) == 0 {
         return true
     }
-    let (wrapped, carry) = verify_field.plus(rs.r, n.modulus)
+    let (wrapped, carry) = verify_field.plus(r, curve.n.modulus)
     !carry
         && verify_field.cmp(wrapped, f.modulus) < 0
-        && verify_field.cmp(verify_field.mul(f, verify_field.encode(f, wrapped), zz), point.x) == 0
+        && verify_field.cmp(verify_field.mul(f, verify_field.encode(f, wrapped), zz), x) == 0
 }
 
 // P-256 parameters in Montgomery form.
@@ -309,7 +689,6 @@ pkg fn p256() -> Curve noalloc {
                 0x0,
                 0x0,
             ),
-            p256: true,
             width: 32,
             inv: 0x1,
             one: verify_field.words(
@@ -338,7 +717,6 @@ pkg fn p256() -> Curve noalloc {
                 0x0,
                 0x0,
             ),
-            p256: false,
             width: 32,
             inv: 0xccd1c8aaee00bc4f,
             one: verify_field.words(
@@ -397,7 +775,6 @@ pkg fn p384() -> Curve noalloc {
                 0xffffffffffffffff,
                 0xffffffffffffffff,
             ),
-            p256: false,
             width: 48,
             inv: 0x100000001,
             one: verify_field.words(0xffffffff00000001, 0xffffffff, 0x1, 0x0, 0x0, 0x0),
@@ -419,7 +796,6 @@ pkg fn p384() -> Curve noalloc {
                 0xffffffffffffffff,
                 0xffffffffffffffff,
             ),
-            p256: false,
             width: 48,
             inv: 0x6ed46089e88fdc45,
             one: verify_field.words(
@@ -473,6 +849,8 @@ const INFINITY: Point = Point(
 )
 
 const ODD_TABLE: Inline[Point, 8] = [INFINITY; 8]
+
+const ZERO_ARENA: Inline[u64, 252] = [0; 252]
 
 // (2i + 1) G for i in 0 .. 32, as x then y limbs in Montgomery form.
 const P256_G: Inline[
