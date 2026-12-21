@@ -196,6 +196,7 @@ type Offers {
     next: u64,
     outstanding: u64,
     pending: List[Pending],
+    queued: Deque[u64],
     stats: Stats,
 }
 
@@ -283,24 +284,110 @@ fn receive_batch(mut offers: Offers, s: Spec, c: Conn, frame: runner.Frame, now:
     }
 }
 
-fn issue(mut offers: Offers, c: Conn, s: Spec, control: Control) waits {
-    let i = offers.next
-    let limit = if control == Bounded {
+fn flush_calls(mut offers: Offers, c: Conn, limit: u64) waits {
+    let mut window = cell.get(c.window)
+    let size = list.len(offers.template)
+    let amount = runner.CALL_ITEM_HEADER_BYTES + size
+    let frame: u64 = int.widen(window.frame_max)
+    assert(size <= int.widen(window.argument_max) && amount <= int.widen(window.item_max))
+    assert(amount + runner.CALL_FRAME_HEADER_BYTES <= frame)
+    while deque.len(offers.queued) != 0 && runner.wire_client.can_send(window, amount) {
+        let issued = window
+        let mut batch: List[runner.CallStart] = []
+        while runner.wire_client.can_send(window, amount)
+            && runner.CALL_FRAME_HEADER_BYTES + (list.len(batch) + 1) * amount <= frame
+            && list.len(batch) < int.widen(runner.CALLS_MAX) {
+            let Some(i) = deque.pop_front(mut offers.queued) else {
+                break
+            }
+            let stream = store.StreamId(t: c.stream.t, n: c.stream.n ^ i)
+            list.push(
+                mut batch,
+                runner
+                    .inline_stream(runner.CallItem(
+                    stream,
+                    p: 0,
+                    slot: 0,
+                    deadline_ms: 1000,
+                    arg: wire_payload(offers.template, i),
+                    trace: None,
+                )),
+            )
+            window.spent_calls += 1
+            window.spent_bytes += amount
+        }
+        assert(runner.wire_client.send_starts(c.to, take batch, issued))
+    }
+    let want = if deque.len(offers.queued) == 0 && offers.outstanding == 0 {
+        runner.wire_client.IDLE_WINDOW
+    } else {
+        runner.WindowWant(
+            calls: int.narrow(limit),
+            byte_count: limit * amount,
+            head_bytes: int.narrow(amount),
+        )
+    }
+    if runner.wire_client.window_news(window, want, want) {
+        runner.wire_client.send_frame(c, runner.wire_client.report_window(mut window, want, want))
+    }
+    cell.set(c.window, window)
+}
+
+fn load_event(
+    mut offers: Offers,
+    s: Spec,
+    c: Conn,
+    event: runner.wire_client.Incoming,
+    now: u64,
+) waits {
+    match event {
+        Got(frame, _) => {
+            let mut window = cell.get(c.window)
+            match frame {
+                Credit(epoch, grant) => {
+                    runner.wire_client.grant(mut window, epoch, grant)
+                    cell.set(c.window, window)
+                    return
+                },
+                Batch(_, _, _, _, _, _, _, Some(grant), _) => {
+                    let epoch = window.epoch
+                    runner.wire_client.grant(mut window, epoch, grant)
+                    cell.set(c.window, window)
+                },
+                SendCredit(_) => return,
+                _ => (),
+            }
+            receive_batch(mut offers, s, c, frame, now)
+        },
+        Woke(_) => (),
+        Gone => {
+            let code = option.unwrap_or(runner.wire_client.shut_code(c), 0u16)
+            fail(
+                "Wire closed \(code) after \(offers.next) offers, \(offers.outstanding) outstanding, \(offers.counts.refused) refused",
+            )
+        },
+    }
+}
+
+fn offer_limit(control: Control) -> u64 {
+    if control == Bounded {
         1u64
     } else {
         128u64
     }
-    if offers.outstanding >= limit {
+}
+
+fn issue(mut offers: Offers, c: Conn, s: Spec, control: Control) waits {
+    let i = offers.next
+    if offers.outstanding >= offer_limit(control) {
         offers.counts.queue_drops += 1
         note_drop(mut offers.stats, s, i)
         list.push(mut offers.pending, Settled)
     } else {
-        let raw = wire_payload(offers.template, i)
         if s.mode == "wire" {
-            result.unwrap(subscribe(c, int.narrow(i + 1), 0, raw))
+            result.unwrap(subscribe(c, int.narrow(i + 1), 0, wire_payload(offers.template, i)))
         } else {
-            let stream = store.StreamId(t: c.stream.t, n: c.stream.n ^ i)
-            result.unwrap(runner.wire_client.try_send_call(c, stream, 0, 0, 1000, take raw))
+            deque.push_back(mut offers.queued, i)
         }
         if control == Cancel && counted(s, i) && i % 16 == 0 {
             runner.wire_client.send_frame(c, Unsubscribe(int.narrow(i + 1)))
@@ -317,6 +404,7 @@ fn issue(mut offers: Offers, c: Conn, s: Spec, control: Control) waits {
 }
 
 fn drive(h: Host, c: Conn, s: Spec, control: Control) -> (Stats, Counts) waits {
+    assert(c.eager)
     let count = total(s)
     let pending: List[Pending] = list.with_capacity(count)
     let mut offers = Offers(
@@ -334,6 +422,7 @@ fn drive(h: Host, c: Conn, s: Spec, control: Control) -> (Stats, Counts) waits {
         next: 0,
         outstanding: 0,
         pending: take pending,
+        queued: deque.new(),
         stats: Stats(
             sent: 0,
             replied: 0,
@@ -369,6 +458,9 @@ fn drive(h: Host, c: Conn, s: Spec, control: Control) -> (Stats, Counts) waits {
             last_offer = host.mono_ns(h.clock)
             note_send(mut offers.stats, s, i, since(last_offer, due))
             if paused {
+                if s.mode == "place" {
+                    flush_calls(mut offers, c, offer_limit(control))
+                }
                 continue
             }
         } else if paused {
@@ -378,22 +470,17 @@ fn drive(h: Host, c: Conn, s: Spec, control: Control) -> (Stats, Counts) waits {
             host.sleep_until(h.clock, due)
             continue
         } else {
-            let timer = runner.wire_client.alarm(c, h.tasks, h.clock, due, due)
-            let event = runner.wire_client.wait(c)
-            let _ = task.cancel_join(take timer)
-            match event {
-                Got(frame, _) => receive_batch(mut offers, s, c, frame, host.mono_ns(h.clock)),
-                Woke(_) => (),
-                Gone => {
-                    let code = option.unwrap_or(runner.wire_client.shut_code(c), 0u16)
-                    fail(
-                        "Wire closed \(code) after \(offers.next) offers, \(offers.outstanding) outstanding, \(offers.counts.refused) refused",
-                    )
-                },
+            match channel.receive_until(c.from, At(h.clock, due)) {
+                Ok(take event) => load_event(mut offers, s, c, event, host.mono_ns(h.clock)),
+                Error(Empty) => (),
+                Error(Closed) => load_event(mut offers, s, c, Gone, host.mono_ns(h.clock)),
             }
         }
-        while let Ok(take frame) = runner.wire_client.try_next(c) {
-            receive_batch(mut offers, s, c, frame, host.mono_ns(h.clock))
+        while let Ok(take event) = channel.try_receive(c.from) {
+            load_event(mut offers, s, c, event, host.mono_ns(h.clock))
+        }
+        if s.mode == "place" {
+            flush_calls(mut offers, c, offer_limit(control))
         }
     }
     if offers.next != count {
@@ -402,17 +489,27 @@ fn drive(h: Host, c: Conn, s: Spec, control: Control) -> (Stats, Counts) waits {
         )
     }
     if offers.outstanding != 0 {
-        fail("load failed to drain")
+        fail(
+            "load failed to drain: \(offers.outstanding) outstanding, \(deque.len(offers.queued)) queued, \(offers.stats.total_replied) replies, \(offers.counts.refused) refused, \(offers.counts.queue_drops) queue drops",
+        )
     }
     let drained = host.mono_ns(h.clock)
     offers.counts.drain_ns = since(drained, last_offer)
     if control == Recover {
         issue(mut offers, c, s, Normal)
         while offers.outstanding != 0 {
-            let Ok(Some(take frame)) = next_frame(h, c, Some(drained + DROP_NS)) else {
+            if s.mode == "place" {
+                flush_calls(mut offers, c, 1)
+            }
+            let Ok(
+                take event,
+            ) = channel.receive_until(c.from, At(h.clock, drained + DROP_NS)) else {
                 fail("recovery probe timeout")
             }
-            receive_batch(mut offers, s, c, frame, host.mono_ns(h.clock))
+            load_event(mut offers, s, c, event, host.mono_ns(h.clock))
+        }
+        if s.mode == "place" {
+            flush_calls(mut offers, c, 1)
         }
         offers.counts.recovery_ns = since(host.mono_ns(h.clock), drained)
         assert(offers.counts.recovery_ns <= DROP_NS)
