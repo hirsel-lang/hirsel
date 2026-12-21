@@ -1,0 +1,268 @@
+// The MEASURE exchange between the controller and a measurement box. The controller sends one
+// request per host class: the lease it booked, the box it addressed, the pinned kit digest, the
+// commit and the selected rows. The box admits the request only for its own identity and class,
+// for rows the catalog places on that class, and for the staged kit whose manifest digest and
+// source match the pin; it then runs the timed window under the lease state machine and answers
+// `ok:` with one piece of evidence per requested row only when the window released cleanly.
+
+/// What the controller asks one box to measure.
+pub type Request: key {
+    lease: String,
+    host: String,
+    class: String,
+    /// The kit family the rows run from, and the sha256 of its staged manifest.
+    family: String,
+    kit: String,
+    commit: String,
+    rows: List[String]
+}
+
+/// One row's evidence from the window: the build response, workload name and perf COUNTS.
+pub type Evidence: key {
+    row: String,
+    workload: String,
+    response: String,
+    counts: String
+}
+
+/// The box's own identity, as its operator configured it.
+pub type Box: key {
+    host: String,
+    class: String
+}
+
+pub fn request_text(r: Request) -> String {
+    let mut b = std.json.builder()
+    std.json.begin_object(mut b)
+    std.json.builder_field_str(mut b, "lease", r.lease)
+    std.json.builder_field_str(mut b, "host", r.host)
+    std.json.builder_field_str(mut b, "class", r.class)
+    std.json.builder_field_str(mut b, "family", r.family)
+    std.json.builder_field_str(mut b, "kit", r.kit)
+    std.json.builder_field_str(mut b, "commit", r.commit)
+    std.json.builder_field_array(mut b, "rows")
+    for x in r.rows {
+        std.json.builder_string(mut b, x)
+    }
+    std.json.end_array(mut b)
+    std.json.end_object(mut b)
+    std.json.finish_builder(take b)
+}
+
+fn text(doc: std.json.Json, k: String) -> Result[String, String] {
+    match std.json.opt_text_field(doc, k) {
+        Ok(Some(s)) => if string.is_empty(s) {
+            Error("\(k) is empty")
+        } else {
+            Ok(string.from(s))
+        },
+        _ => Error("\(k) is missing or not text"),
+    }
+}
+
+fn texts(doc: std.json.Json, k: String) -> Result[List[String], String] {
+    let Some(xs) = std.json.field(doc, k) else {
+        return Error("\(k) is missing")
+    }
+    let Some(n) = std.json.array_len(xs) else {
+        return Error("\(k) is not an array")
+    }
+    let mut out: List[String] = list.new()
+    for i in 0u64 .. n {
+        let Some(x) = std.json.array_get(xs, i) else {
+            return Error("\(k) is short")
+        }
+        let Some(s) = std.json.as_text(x) else {
+            return Error("\(k) holds a non-text entry")
+        }
+        list.push(mut out, string.from(s))
+    }
+    Ok(out)
+}
+
+fn unique(xs: List[String]) -> bool {
+    for i in 0u64 .. list.len(xs) {
+        for j in i + 1u64 .. list.len(xs) {
+            if xs[i] == xs[j] {
+                return false
+            }
+        }
+    }
+    true
+}
+
+pub fn parse_request(raw: String) -> Result[Request, String] {
+    region g {
+        let Ok(doc) = std.json.parse(g, raw) else {
+            return Error(string.from("request is not JSON"))
+        }
+        let r = Request(
+            lease: text(doc, "lease")?,
+            host: text(doc, "host")?,
+            class: text(doc, "class")?,
+            family: text(doc, "family")?,
+            kit: text(doc, "kit")?,
+            commit: text(doc, "commit")?,
+            rows: texts(doc, "rows")?,
+        )
+        if !model.wire.is_hex(r.kit, 64u64) {
+            return Error(string.from("kit is not a sha256 digest"))
+        }
+        if !model.wire.is_hex(r.commit, 40u64) {
+            return Error(string.from("commit is not a full commit"))
+        }
+        if list.is_empty(r.rows) || !unique(r.rows) {
+            return Error(string.from("rows are empty or repeated"))
+        }
+        Ok(r)
+    }
+}
+
+/// The box takes a request only for itself, its class, rows the catalog places on that class,
+/// and the staged kit manifest whose digest, family and source commit the request pins.
+pub fn admit(
+    r: Request,
+    b: Box,
+    rows: List[model.catalog.Row],
+    staged: Option[String],
+) -> Result[host.bundle.Manifest, String] {
+    if r.host != b.host {
+        return Error("request for \(r.host) reached \(b.host)")
+    }
+    if r.class != b.class {
+        return Error("\(b.host) is a \(b.class) host, not \(r.class)")
+    }
+    for id in r.rows {
+        let mut placed: Option[String] = None
+        for x in rows {
+            if x.id == id {
+                placed = Some(clone(x.host_class))
+            }
+        }
+        match placed {
+            None => return Error("\(id) is not a declared row"),
+            Some(c) => if c != b.class {
+                return Error("\(id) runs on \(c) hosts, not \(b.class)")
+            },
+        }
+    }
+    let Some(text) = staged else {
+        return Error("no \(r.family) kit is staged on \(b.host)")
+    }
+    let m = host.bundle.accept(text, r.kit, r.family, r.commit)
+        ?=> |e| host.bundle.bundle_error_text(e)
+    Ok(m)
+}
+
+/// Drives one lease from its first action through the box's answers, each at its monotonic
+/// second, and returns the lease and every action it took. It stops at the first `Stop` or
+/// `Alert`.
+pub fn window(
+    id: String,
+    box: String,
+    units: List[String],
+    answers: List[(lease.Event, u64)],
+) -> (lease.Lease, List[lease.Action]) {
+    let mut l = lease.begin(id, box, units)
+    let mut done: List[lease.Action] = [TakeLock]
+    for (ev, at) in answers {
+        let a = lease.step(mut l, ev, at)
+        let last = match a {
+            Stop => true,
+            Alert(_) => true,
+            _ => false,
+        }
+        list.push(mut done, take a)
+        if last {
+            break
+        }
+    }
+    (l, done)
+}
+
+/// Evidence covers exactly the requested rows, once each.
+pub fn exact(r: Request, ev: List[Evidence]) -> Result[(), String] {
+    for x in ev {
+        if !list.contains(r.rows, x.row) {
+            return Error("evidence for unrequested row \(x.row)")
+        }
+    }
+    for id in r.rows {
+        let mut n = 0u64
+        for x in ev {
+            if x.row == id {
+                n += 1u64
+            }
+        }
+        if n != 1u64 {
+            return Error("\(id) has \(n) pieces of evidence")
+        }
+    }
+    Ok(())
+}
+
+/// The box's answer: `ok:` and the evidence when the lease released cleanly with evidence for
+/// exactly the requested rows; otherwise the lease's own outcome.
+pub fn reply_text(r: Request, l: lease.Lease, ev: List[Evidence]) -> String {
+    if l.phase != Released {
+        return "failed: lease \(l.id) \(lease.phase_text(l.phase))"
+    }
+    if let Error(why) = exact(r, ev) {
+        return "failed: \(why)"
+    }
+    let mut b = std.json.builder()
+    std.json.begin_object(mut b)
+    std.json.builder_field_str(mut b, "lease", r.lease)
+    std.json.builder_field_array(mut b, "evidence")
+    for x in ev {
+        std.json.begin_object(mut b)
+        std.json.builder_field_str(mut b, "row", x.row)
+        std.json.builder_field_str(mut b, "workload", x.workload)
+        std.json.builder_field_str(mut b, "response", x.response)
+        std.json.builder_field_str(mut b, "counts", x.counts)
+        std.json.end_object(mut b)
+    }
+    std.json.end_array(mut b)
+    std.json.end_object(mut b)
+    "ok:\(std.json.finish_builder(take b))"
+}
+
+/// The controller reads a box's answer: anything but `ok:` is the failure the box reported;
+/// an `ok:` answer must name the request's lease and carry evidence for exactly its rows.
+pub fn parse_reply(r: Request, reply: String) -> Result[List[Evidence], String] {
+    if !string.starts_with(reply, "ok:") {
+        return Error("\(r.host): \(reply)")
+    }
+    let body = string.from(string.slice(reply, 3u64, string.byte_len(reply)))
+    region g {
+        let Ok(doc) = std.json.parse(g, body) else {
+            return Error("\(r.host) answered ok without JSON evidence")
+        }
+        if text(doc, "lease")? != r.lease {
+            return Error("\(r.host) answered for another lease")
+        }
+        let Some(xs) = std.json.field(doc, "evidence") else {
+            return Error("\(r.host) answered ok without evidence")
+        }
+        let Some(n) = std.json.array_len(xs) else {
+            return Error("\(r.host) evidence is not an array")
+        }
+        let mut out: List[Evidence] = list.new()
+        for i in 0u64 .. n {
+            let Some(x) = std.json.array_get(xs, i) else {
+                return Error("\(r.host) evidence is short")
+            }
+            list.push(
+                mut out,
+                Evidence(
+                    row: text(x, "row")?,
+                    workload: text(x, "workload")?,
+                    response: text(x, "response")?,
+                    counts: text(x, "counts")?,
+                ),
+            )
+        }
+        exact(r, out)?
+        Ok(out)
+    }
+}

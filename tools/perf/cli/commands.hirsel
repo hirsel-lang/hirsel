@@ -571,7 +571,7 @@ pub fn nightly(env: Env, dry: bool) -> Result[Report, Fail] waits {
                     ),
                 ],
             )?
-            let failure = fly(env, d, f)
+            let failure = fly(env, d, p, f)
             let closing = control.nightly.close(f, 0u64, failure)
             commit(env, [clone(closing)])?
             string.push(mut text, "closed: \(line(closing))\n")
@@ -608,53 +608,144 @@ pub fn classes(
     out
 }
 
-/// A receive role answers `ok` when it took the rows; anything else (`blocked: ...`,
-/// `refused: ...` or an unknown answer) fails the flight with that answer.
-pub fn answered(host_id: String, reply: String) -> Option[String] {
-    if reply == "ok" || string.starts_with(reply, "ok:") {
-        None
-    } else {
-        Some("\(host_id): \(reply)")
+/// The kit family a row runs from: its suite, the first segment of its path.
+fn family_of(row: String) -> String {
+    let b = string.as_bytes(row)
+    for i in 0u64 .. list.len(b) {
+        if b[i] == b'/' {
+            return clone(string.slice(row, 0u64, i))
+        }
     }
+    clone(row)
 }
 
-fn rows_json(rows: List[String]) -> String {
-    let mut out = string.from("[")
-    for i in 0u64 .. list.len(rows) {
-        if i > 0u64 {
-            string.push_char(mut out, ',')
+/// Every (host class, kit family) group the selected rows need, with those rows, in catalog
+/// order: one MEASURE request each.
+fn groups(
+    rows: List[model.catalog.Row],
+    picked: List[String],
+) -> List[(String, String, List[String])] {
+    let mut out: List[(String, String, List[String])] = list.new()
+    for (class, ids) in classes(rows, picked) {
+        for id in ids {
+            let fam = family_of(id)
+            let mut found = false
+            for i in 0u64 .. list.len(out) {
+                if out[i].0 == class && out[i].1 == fam {
+                    list.push(mut out[i].2, clone(id))
+                    found = true
+                }
+            }
+            if !found {
+                list.push(mut out, (clone(class), fam, [clone(id)]))
+            }
         }
-        string.push(mut out, "\"\(rows[i])\"")
     }
-    string.push_char(mut out, ']')
     out
 }
 
-/// Sends each host class's selected rows to one enabled remote host of that class. A class
-/// with no such host, a host that does not answer, or a receive role that does not take the
-/// rows fails the flight with its reason; BASE does not advance.
-fn fly(env: Env, d: control.plan.Deployment, f: control.nightly.Flight) -> Option[String] waits {
-    let need = classes(registry.rows(), f.rows)
+/// A box's answer to one MEASURE request, as ledger records: an `ok:` answer's evidence for
+/// exactly the requested rows goes through the verified Store ingestion under the request's
+/// host and commit; any other answer is the box's failure, and no other family has an
+/// ingestion yet.
+pub fn measured(
+    s: ledger.fold.State,
+    catalog: String,
+    d: control.plan.Deployment,
+    r: control.measure.Request,
+    reply: String,
+    now: u64,
+) -> Result[List[List[String]], String] {
+    let ev = control.measure.parse_reply(clone(r), reply)?
+    if r.family != "store" {
+        return Error("\(r.host) returned \(r.family) evidence, which has no ledger ingestion")
+    }
+    let mut runs: List[StoreRun] = list.new()
+    for x in ev {
+        list.push(
+            mut runs,
+            StoreRun(
+                row: clone(x.row),
+                workload: clone(x.workload),
+                response: clone(x.response),
+                counts: clone(x.counts),
+            ),
+        )
+    }
+    store_records(s, catalog, registry.rows(), r.rows, d, r.commit, r.host, now, runs)
+}
+
+/// Sends each (host class, kit family) group to one enabled remote host of that class, pinned
+/// to the kit staged for the commit, and records the evidence a released window returns. A
+/// group with no such host or no staged kit, a host that does not answer, or a box that does
+/// not return verified evidence fails the flight with its reason; BASE does not advance.
+fn fly(
+    env: Env,
+    d: control.plan.Deployment,
+    p: control.plan.Plan,
+    f: control.nightly.Flight,
+) -> Option[String] waits {
+    let need = groups(registry.rows(), f.rows)
     if list.is_empty(need) {
         return Some(string.from("no selected row to measure"))
     }
-    for (class, rows) in need {
+    let sha = if string.is_empty(f.head) {
+        match head(env) {
+            Ok(h) => h,
+            Error(e) => return Some(fail_text(e)),
+        }
+    } else {
+        clone(f.head)
+    }
+    for (class, family, rows) in need {
         let mut sent = false
         for h in d.hosts {
             if sent || !h.decl.enabled || h.decl.class != class {
                 continue
             }
-            let Some(r) = h.remote else {
+            let Some(remote) = h.remote else {
                 return Some("\(h.decl.id) has no remote transport for timed windows")
             }
-            let body = string.into_bytes(
-                "{\"day\":\(f.day),\"head\":\"\(f.head)\",\"rows\":\(rows_json(rows))}",
-            )
-            match probe(env, r, body) {
-                Ok(reply) => if let Some(why) = answered(h.decl.id, reply) {
-                    return Some(why)
+            let at = "kits/\(sha)/\(family)"
+            let staged = match std.dir.narrow(env.data, at) {
+                Ok(k) => match read_text(k, host.bundle.MANIFEST_NAME, 16777216u64) {
+                    Ok(t) => t,
+                    Error(e) => return Some(fail_text(e)),
                 },
+                Error(_) => None,
+            }
+            let Some(manifest) = staged else {
+                return Some("no staged \(family) kit at \(at)/\(host.bundle.MANIFEST_NAME)")
+            }
+            let r = control.measure.Request(
+                lease: "\(f.day)-\(h.decl.id)-\(env.now)",
+                host: clone(h.decl.id),
+                class: clone(class),
+                family: clone(family),
+                kit: std.sha256.hex(string.as_bytes(manifest)),
+                commit: clone(sha),
+                rows: clone(rows),
+            )
+            let body = string.into_bytes(control.measure.request_text(clone(r)))
+            let reply = match ask_box(env, remote, "receive", body) {
+                Ok(x) => x,
                 Error(why) => return Some("\(h.decl.id): \(why)"),
+            }
+            let l = match read(env) {
+                Ok(x) => x,
+                Error(e) => return Some(fail_text(e)),
+            }
+            let records = match measured(l.state, p.hash, d, r, reply, env.now) {
+                Ok(x) => x,
+                Error(why) => return Some(why),
+            }
+            let mut planned: List[List[String]] = list.new()
+            let mut scratch = clone(l.state)
+            if let Error(e) = fold(mut scratch, records, mut planned) {
+                return Some(fail_text(e))
+            }
+            if let Error(e) = commit(env, planned) {
+                return Some(fail_text(e))
             }
             sent = true
         }
@@ -665,9 +756,14 @@ fn fly(env: Env, d: control.plan.Deployment, f: control.nightly.Flight) -> Optio
     None
 }
 
-fn probe(env: Env, r: control.plan.Remote, body: Bytes) -> Result[String, String] waits {
+fn ask_box(
+    env: Env,
+    r: control.plan.Remote,
+    role: String,
+    body: Bytes,
+) -> Result[String, String] waits {
     let mut argv: List[Bytes] = list.new()
-    for a in control.transport.ssh_args(r, "probe") {
+    for a in control.transport.ssh_args(r, role) {
         list.push(mut argv, string.into_bytes(clone(a)))
     }
     let spec = host.command.Spec(
@@ -680,7 +776,7 @@ fn probe(env: Env, r: control.plan.Remote, body: Bytes) -> Result[String, String
         stderr_max: 65536u64,
         timeout_ns: 60000000000u64,
     )
-    let frame = control.transport.encode("probe", body)
+    let frame = control.transport.encode(role, body)
     let deadline = int.saturating_add(core.host.mono_ns(env.c), 60000000000u64)
     let reply = control.transport.exchange(
         env.e,
@@ -690,7 +786,7 @@ fn probe(env: Env, r: control.plan.Remote, body: Bytes) -> Result[String, String
         control.transport.FRAME_BYTES_MAX,
         deadline,
     )?
-    let got = control.transport.decode("probe", reply.stdout)
+    let got = control.transport.decode(role, reply.stdout)
         ?=> |e| control.transport.frame_error_text(e)
     match string.from_utf8(take got) {
         Ok(s) => Ok(s),
@@ -698,17 +794,50 @@ fn probe(env: Env, r: control.plan.Remote, body: Bytes) -> Result[String, String
     }
 }
 
+/// What this entry answers a well-formed MEASURE request. It holds no directory, exec or
+/// clock grant, so it can neither take the box lock nor drain an executor nor arm a watchdog.
+pub const LEASE_BLOCKED: String =
+    "no lease service is installed on this box: the operator must install the box lock, executor drain actions and lease watchdog before a timed window"
+
+/// The box's reading of a MEASURE body: a malformed request, a row the catalog does not
+/// declare or places on another host class is refused; a well-formed one is blocked on the
+/// lease service this entry does not have.
+pub fn measure_answer(body: String) -> String {
+    let r = match control.measure.parse_request(body) {
+        Ok(r) => r,
+        Error(why) => return "refused: \(why)",
+    }
+    for id in r.rows {
+        let mut placed: Option[String] = None
+        for x in registry.rows() {
+            if x.id == id {
+                placed = Some(clone(x.host_class))
+            }
+        }
+        match placed {
+            None => return "refused: \(id) is not a declared row",
+            Some(c) => if c != r.class {
+                return "refused: \(id) runs on \(c) hosts, not \(r.class)"
+            },
+        }
+    }
+    "blocked: \(LEASE_BLOCKED)"
+}
+
 /// The remote side of the fixed SSH entry: one bounded frame in, one frame out.
 pub fn receive(role: String, input: Bytes) -> Bytes {
-    match control.transport.decode(role, input) {
-        Ok(_) => control.transport.encode(role, string.into_bytes("blocked: \(RECEIVE_BLOCKED)")),
-        Error(
-            e,
-        ) => control.transport.encode(
-            role,
-            string.into_bytes("refused: \(control.transport.frame_error_text(e))"),
-        ),
+    let answer = match control.transport.decode(role, input) {
+        Ok(body) => if role == "receive" {
+            match string.from_utf8(take body) {
+                Ok(text) => measure_answer(text),
+                Error(_) => string.from("refused: request is not UTF-8"),
+            }
+        } else {
+            "blocked: \(RECEIVE_BLOCKED)"
+        },
+        Error(e) => "refused: \(control.transport.frame_error_text(e))",
     }
+    control.transport.encode(role, string.into_bytes(take answer))
 }
 
 // ---- publication ---------------------------------------------------------------------------
@@ -1532,7 +1661,7 @@ pub fn qualify(env: Env, rows: Option[String], windows: u64) -> Result[Report, F
         end_left: 0u64,
         rows: clone(picked),
     )
-    match fly(env, d, f) {
+    match fly(env, d, p, f) {
         Some(
             why,
         ) => Error(Unavailable("qualify \(list.len(picked)) rows over \(windows) windows: \(why)")),
@@ -1842,7 +1971,7 @@ pub fn run(
         end_left: 0u64,
         rows: clone(picked),
     )
-    match fly(env, d, f) {
+    match fly(env, d, p, f) {
         Some(why) => Error(Unavailable("run \(suite): \(list.len(picked)) rows: \(why)")),
         None => Ok(said("ran \(list.len(picked)) rows\n")),
     }

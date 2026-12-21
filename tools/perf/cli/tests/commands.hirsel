@@ -264,14 +264,111 @@ fn cells_of_different_series_are_unscored_never_paired() -> Result[(), String] {
     Ok(())
 }
 
+const KIT: String =
+    "hirsel.perf.kit 1\nkit store\nsource 1111111111111111111111111111111111111111\nfile e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855 0 bin/hirsel\n"
+
+fn request(rows: List[String]) -> control.measure.Request {
+    control.measure.Request(
+        lease: "l1",
+        host: "box-1",
+        class: "i9",
+        family: "store",
+        kit: std.sha256.hex(string.as_bytes(KIT)),
+        commit: A,
+        rows: clone(rows),
+    )
+}
+
+/// The box's answer to a request, through the real frame and entry.
+fn over_the_wire(r: control.measure.Request) -> Result[String, String] {
+    let frame = control.transport.encode(
+        "receive",
+        string.into_bytes(control.measure.request_text(r)),
+    )
+    let reply = control.transport.decode("receive", commands.receive("receive", frame))
+        ?=> |e| control.transport.frame_error_text(e)
+    let text = string.from_utf8(take reply) ?=> |_| string.from("reply is not UTF-8")
+    Ok(text)
+}
+
 @test
-fn a_flight_succeeds_only_when_every_needed_host_takes_its_rows() -> Result[(), String] {
-    // The receive role's blocked or refused answers fail the flight; only "ok" takes the rows.
-    if commands.answered("box-1", "ok") != None
-        || commands.answered("box-1", "blocked: not proven") == None
-        || commands.answered("box-1", "refused: bad frame") == None
-        || commands.answered("box-1", "") == None {
-        return Error(string.from("receive answers misread"))
+fn only_a_released_window_on_the_asked_host_reaches_history() -> Result[(), String] {
+    let r = request([ROW])
+    // This entry has no lease service: a well-formed request is blocked with the operator's
+    // missing pieces, and the flight records nothing.
+    let answer = over_the_wire(clone(r))?
+    if answer != "blocked: \(commands.LEASE_BLOCKED)" {
+        return Error("a well-formed request was answered `\(answer)`")
+    }
+    if let Ok(
+        _,
+    ) = commands.measured(
+        ledger.fold.empty(),
+        "cat-1",
+        deployment(),
+        clone(r),
+        answer,
+        1766000000u64,
+    ) {
+        return Error(string.from("a blocked box reached history"))
+    }
+    let misplaced = [request(["store/r4/release/fsync"]), request(["store/nope"])]
+    for m in misplaced {
+        let got = over_the_wire(m)?
+        if !string.starts_with(got, "refused: ") {
+            return Error("a misplaced row was answered `\(got)`")
+        }
+    }
+    // A released window's evidence is recorded under the request's host and commit.
+    let units: List[String] = ["hirsel-executor.service"]
+    let mut seen = control.lease.Observed(
+        worker: "w1",
+        boot: "b1",
+        pid: 7u64,
+        started: 100u64,
+        connected: true,
+        paused: false,
+        draining: false,
+        actions: 0u64,
+        load_milli: 200u64,
+    )
+    let mut idle = clone(seen)
+    idle.draining = true
+    let events: List[
+        (control.lease.Event, u64),
+    ] = [
+        (control.lease.LockHeld, 0u64),
+        (control.lease.Probe(clone(seen)), 1u64),
+        (control.lease.WatchdogArmed, 2u64),
+        (control.lease.DrainSet("hirsel-executor.service"), 3u64),
+        (control.lease.Poll(idle), 33u64),
+        (control.lease.MeasureDone(true), 500u64),
+        (control.lease.RestoreDone(take seen), 510u64),
+    ]
+    let (l, _) = control.measure.window("l1", "box-1", units, events)
+    let run = direct(1000u64, 2000u64)
+    let ev: List[
+        control.measure.Evidence,
+    ] = [
+        control.measure.Evidence(
+            row: ROW,
+            workload: clone(run.workload),
+            response: clone(run.response),
+            counts: clone(run.counts),
+        ),
+    ]
+    let ok = control.measure.reply_text(clone(r), l, ev)
+    let rs = commands.measured(
+        ledger.fold.empty(),
+        "cat-1",
+        deployment(),
+        clone(r),
+        ok,
+        1766000000u64,
+    )?
+    let want = records(ledger.fold.empty(), A, "box-1", 1766000000u64, [run])?
+    if rs != want {
+        return Error(string.from("returned evidence was not recorded as the verified Store run"))
     }
     // Rows go to the host class each row declares, not to one fixed class.
     let need = commands.classes(registry.rows(), [ROW, "store/r4/release/fsync"])

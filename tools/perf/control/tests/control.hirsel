@@ -903,3 +903,193 @@ fn deployments_refuse_unknown_fields_and_unauthorized_measuring_drains() -> Resu
     }
     Ok(())
 }
+
+const KIT_SOURCE: String = "85c14f89aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+const KIT_TEXT: String =
+    "hirsel.perf.kit 1\nkit store\nsource 85c14f89aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\nfile e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855 0 bin/hirsel\n"
+
+fn placed(id: String, class: String) -> model.catalog.Row {
+    model.catalog.Row(
+        id: clone(id),
+        kind: PerfRow,
+        route: "store",
+        shard: "s",
+        cadence: Nightly,
+        owner: "perf",
+        host_class: clone(class),
+        requires: list.new(),
+        metrics: list.new(),
+        budget: model.catalog.Budget(wall_s: 60u64, rss_bytes: 1u64, cpus: 1u64),
+        disposition: Scheduled,
+    )
+}
+
+fn ask(rows: List[String]) -> measure.Request {
+    measure.Request(
+        lease: "l1",
+        host: "measure-1",
+        class: "i9",
+        family: "store",
+        kit: std.sha256.hex(string.as_bytes(KIT_TEXT)),
+        commit: KIT_SOURCE,
+        rows: clone(rows),
+    )
+}
+
+fn proof(row: String) -> measure.Evidence {
+    measure.Evidence(row: clone(row), workload: "w", response: "{}", counts: "c")
+}
+
+@test
+fn a_box_admits_only_its_own_class_rows_and_pinned_kit() -> Result[(), String] {
+    let box = measure.Box(host: "measure-1", class: "i9")
+    let rows: List[model.catalog.Row] = [placed("store/a", "i9"), placed("store/b", "local-5950x")]
+    let good = ask(["store/a"])
+    let wire = measure.request_text(clone(good))
+    if measure.parse_request(wire) != Ok(clone(good)) {
+        return Error(string.from("request did not survive the wire"))
+    }
+    if let Error(why) = measure.admit(clone(good), clone(box), clone(rows), Some(KIT_TEXT)) {
+        return Error("the pinned request was refused: \(why)")
+    }
+    let mut other_host = clone(good)
+    other_host.host = "measure-2"
+    let mut other_class = clone(good)
+    other_class.class = "local-5950x"
+    let mut tampered = clone(good)
+    tampered.kit = std.sha256.hex(string.as_bytes("kit"))
+    let mut stale = clone(good)
+    stale.commit = "85c14f89bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    let refused: List[
+        (measure.Request, Option[String]),
+    ] = [
+        (other_host, Some(KIT_TEXT)),
+        (other_class, Some(KIT_TEXT)),
+        (ask(["store/b"]), Some(KIT_TEXT)),
+        (ask(["store/zzz"]), Some(KIT_TEXT)),
+        (clone(good), None),
+        (tampered, Some(KIT_TEXT)),
+        (stale, Some(KIT_TEXT)),
+    ]
+    for (r, staged) in refused {
+        if let Ok(_) = measure.admit(clone(r), clone(box), clone(rows), staged) {
+            return Error("admitted \(measure.request_text(r))")
+        }
+    }
+    let malformed: List[
+        String,
+    ] = [
+        "{}",
+        "not json", "{\"lease\":\"l\",\"host\":\"h\",\"class\":\"c\",\"family\":\"f\",\"kit\":\"\(good.kit)\",\"commit\":\"\(KIT_SOURCE)\",\"rows\":[]}", "{\"lease\":\"l\",\"host\":\"h\",\"class\":\"c\",\"family\":\"f\",\"kit\":\"\(good.kit)\",\"commit\":\"\(KIT_SOURCE)\",\"rows\":[\"a\",\"a\"]}", "{\"lease\":\"\",\"host\":\"h\",\"class\":\"c\",\"family\":\"f\",\"kit\":\"\(good.kit)\",\"commit\":\"\(KIT_SOURCE)\",\"rows\":[\"a\"]}", "{\"lease\":\"l\",\"host\":\"h\",\"class\":\"c\",\"family\":\"f\",\"kit\":\"abc\",\"commit\":\"\(KIT_SOURCE)\",\"rows\":[\"a\"]}",
+    ]
+    for m in malformed {
+        if let Ok(_) = measure.parse_request(clone(m)) {
+            return Error("parsed \(m)")
+        }
+    }
+    Ok(())
+}
+
+@test
+fn only_a_released_window_answers_with_evidence_for_exactly_the_asked_rows() -> Result[(), String] {
+    let r = ask(["store/a", "store/b"])
+    let ev: List[measure.Evidence] = [proof("store/a"), proof("store/b")]
+    let units: List[String] = [KILN]
+    let idle = seen("w1", true, 0u64)
+    let clean: List[
+        (lease.Event, u64),
+    ] = [
+        (lease.LockHeld, 0u64),
+        (lease.Probe(seen("w1", false, 0u64)), 1u64),
+        (lease.WatchdogArmed, 2u64),
+        (lease.DrainSet(KILN), 3u64),
+        (lease.Poll(clone(idle)), 33u64),
+        (lease.MeasureDone(true), 500u64),
+        (lease.RestoreDone(seen("w1", false, 0u64)), 510u64),
+    ]
+    let (l, _) = measure.window("l1", "measure-1", clone(units), clean)
+    let reply = measure.reply_text(clone(r), clone(l), clone(ev))
+    if measure.parse_reply(clone(r), reply) != Ok(clone(ev)) {
+        return Error(string.from("a released window lost its evidence"))
+    }
+    let wrongs: List[
+        List[measure.Evidence],
+    ] = [
+        [proof("store/a")],
+        [proof("store/a"), proof("store/b"), proof("store/c")],
+        [proof("store/a"), proof("store/a")],
+    ]
+    for wrong in wrongs {
+        if let Ok(
+            _,
+        ) = measure.parse_reply(clone(r), measure.reply_text(clone(r), clone(l), wrong)) {
+            return Error(string.from("an inexact evidence set was answered ok"))
+        }
+    }
+    let mut elsewhere = clone(r)
+    elsewhere.lease = "l2"
+    if let Ok(
+        _,
+    ) = measure.parse_reply(elsewhere, measure.reply_text(clone(r), clone(l), clone(ev))) {
+        return Error(string.from("another lease's evidence was taken"))
+    }
+    let busy: List[(lease.Event, u64)] = [(lease.LockBusy, 0u64)]
+    let drift: List[
+        (lease.Event, u64),
+    ] = [
+        (lease.LockHeld, 0u64),
+        (lease.Probe(seen("w1", false, 0u64)), 1u64),
+        (lease.WatchdogArmed, 2u64),
+        (lease.DrainSet(KILN), 3u64),
+        (lease.Poll(seen("w2", true, 0u64)), 33u64),
+        (lease.RestoreDone(seen("w2", false, 0u64)), 40u64),
+    ]
+    let refused: List[
+        (lease.Event, u64),
+    ] = [
+        (lease.LockHeld, 0u64),
+        (lease.Probe(seen("w1", false, 0u64)), 1u64),
+        (lease.WatchdogArmed, 2u64),
+        (lease.DrainRefused(KILN, "timed out"), 62u64),
+        (lease.RestoreDone(seen("w1", false, 0u64)), 63u64),
+    ]
+    let expired: List[
+        (lease.Event, u64),
+    ] = [
+        (lease.LockHeld, 0u64),
+        (lease.Probe(seen("w1", false, 0u64)), 1u64),
+        (lease.WatchdogArmed, 2u64),
+        (lease.DrainSet(KILN), 3u64),
+        (lease.Poll(clone(idle)), 2u64 + lease.ACQUISITION_S),
+        (lease.RestoreDone(seen("w1", false, 0u64)), 3u64 + lease.ACQUISITION_S),
+    ]
+    let stuck: List[
+        (lease.Event, u64),
+    ] = [
+        (lease.LockHeld, 0u64),
+        (lease.Probe(seen("w1", false, 0u64)), 1u64),
+        (lease.WatchdogArmed, 2u64),
+        (lease.DrainSet(KILN), 3u64),
+        (lease.Poll(clone(idle)), 33u64),
+        (lease.MeasureDone(true), 500u64),
+        (lease.RestoreFailed("unit busy"), 510u64),
+    ]
+    let cases: List[
+        (List[(lease.Event, u64)], String),
+    ] = [
+        (busy, "deferred: another run holds the box lock"),
+        (drift, "failed: executor registration changed during the drain"),
+        (refused, "failed: drain of \(KILN) failed: timed out"),
+        (expired, "failed: lease expired before measurement"),
+        (stuck, "quarantined: restore failed: unit busy"),
+    ]
+    for (events, want) in cases {
+        let (l, _) = measure.window("l1", "measure-1", clone(units), events)
+        said(lease.phase_text(clone(l.phase)), want)?
+        if let Ok(_) = measure.parse_reply(clone(r), measure.reply_text(clone(r), l, clone(ev))) {
+            return Error("a \(want) window answered with evidence")
+        }
+    }
+    Ok(())
+}
