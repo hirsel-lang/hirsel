@@ -930,39 +930,110 @@ fn scan_lazy2_chain(
     ([r0, r1, r2], literals, count)
 }
 
-type PathStep {
-    cost: u64,
-    prev: u64,
-    literals: u64,
-    repeats: Inline[u64, 3]
-}
-
-// Before entropy coding, block_tmp holds two paths per prefix. Even slots
-// end in a match, odd slots in a literal. The next offset code depends on
-// this distinction. Each value fits a u32 within one search horizon.
-const UNREACHED: u64 = 0xffffffff
+// Before entropy coding, block_tmp holds two paths per prefix: one ends in a
+// match, the other in a literal. The next offset code depends on this
+// distinction. Links name a prefix twice, plus one for the literal path.
+//
+// The match paths are parallel arrays, so one match prices many lengths at
+// once. With s = stride bytes:
+//   0       u32 cost, UNREACHED outside the current search
+//   s       u64 link and distance
+//   3s      u64 older two repeat offsets, then the edge chosen by the parse
+//   5s      literal paths, 20 bytes each: cost, run and link; three repeats
+const UNREACHED: u64 = 0x7f7f7f7f
 
 const PRICE_HORIZON: u64 = 1024
 
-fn read_step(path: Bytes, i: u64) -> PathStep noalloc {
-    let at = i * 20
-    let a: u64 = list.word_le(path, at)
-    let b: u64 = list.word_le(path, at + 8)
-    let c: u32 = list.word_le(path, at + 16)
-    PathStep(
-        cost: a & 0xffffffff,
-        prev: a >> 50,
-        literals: (a >> 32) & 0x3ffff,
-        repeats: [b & 0xffffffff, b >> 32, int.widen(c)],
-    )
+// Longer matches are taken without pricing.
+const PRICED_LENGTH: u64 = 160
+
+// Exceeds every symbol weight, so length prices stay positive. Every search
+// starts from this cost, so the base price below them does too.
+const PRICE_BIAS: u64 = 32 << 8
+
+fn load32(path: Bytes, at: u64) -> u64 noalloc {
+    let word: u32 = list.word_le(path, at)
+    int.widen(word)
 }
 
-fn write_step(mut path: Bytes, i: u64, step: PathStep) noalloc {
-    let at = i * 20
-    list.set_word_le(mut path, at, step.cost | (step.literals << 32) | (step.prev << 50))
-    list.set_word_le(mut path, at + 8, step.repeats[0] | (step.repeats[1] << 32))
-    let last: u32 = int.truncate(step.repeats[2])
-    list.set_word_le(mut path, at + 16, last)
+fn store32(mut path: Bytes, at: u64, value: u64) noalloc {
+    let word: u32 = int.truncate(value)
+    list.set_word_le(mut path, at, word)
+}
+
+// Offer lengths low..=n of one match to the paths that end after them, two
+// lengths to a word. Every cost stays below 2^31, which leaves each lane a
+// spare bit to hold the comparison.
+fn relax(
+    mut path: Bytes,
+    stride: u64,
+    from: u64,
+    low: u64,
+    n: u64,
+    cost: u64,
+    edge: u64,
+    lengths: View[Inline[u64, 162]],
+) noalloc {
+    let costs = int.wrapping_mul(cost, 0x100000001)
+    let mut length = low
+    let mut at = int.wrapping_add(from, low) << 2
+    let end = int.wrapping_add(from, n) << 2
+    while at <= end {
+        let old: u64 = list.word_le(path, at)
+        let new = int.wrapping_add(costs, lengths[length])
+        let mut better = int.wrapping_sub(
+            int.wrapping_sub(old | 0x8000000080000000, new),
+            0x100000001,
+        )
+            & 0x8000000080000000
+        if at == end {
+            better &= 0x80000000
+        }
+        if better != 0 {
+            let mask = int.wrapping_sub(better, better >> 31) | better
+            list.set_word_le(mut path, at, old ^ ((old ^ new) & mask))
+            let edge_at = int.wrapping_add(at << 1, stride)
+            if better & 0x80000000 != 0 {
+                list.set_word_le(mut path, edge_at, edge)
+            }
+            if better >> 63 != 0 {
+                list.set_word_le(mut path, int.wrapping_add(edge_at, 8), edge)
+            }
+        }
+        at = int.wrapping_add(at, 8)
+        length = int.wrapping_add(length, 2)
+    }
+}
+
+// Refresh the price of every length that shares this match length code.
+fn price_lengths(mut prices: Prices, mc: u64) noalloc {
+    let bits = zstd.ML_BITS[mc]
+    let price = PRICE_BIAS + (bits << 8) - int.widen(prices.ml[mc].bits)
+    let low = zstd.ML_BASE[mc]
+    for length in low .. zstd.smaller(low + (1 << bits), PRICED_LENGTH) {
+        prices.lengths[length] = (prices.lengths[length] & 0xffffffff00000000) | price
+        prices.lengths[length - 1] = (prices.lengths[length - 1] & 0xffffffff) | (price << 32)
+    }
+}
+
+// The offset value a match would encode, without updating the repeats.
+fn offset_value(literals: bool, dist: u64, r0: u64, r1: u64, r2: u64) -> u64 noalloc {
+    let shift = if literals {
+        0u64
+    } else {
+        1u64
+    }
+    if dist == r1 {
+        2 - shift
+    } else if dist == r2 {
+        3 - shift
+    } else if literals && dist == r0 {
+        1
+    } else if !literals && dist + 1 == r0 {
+        3
+    } else {
+        int.wrapping_add(dist, 3)
+    }
 }
 
 // A block and its seeding pass contribute at most 2 * 4 * BLOCK_LIMIT
@@ -986,50 +1057,15 @@ type Prices {
     of: Inline[SymbolPrice, 64],
     ll_total: u64,
     of_total: u64,
-    match_base: u64
+    match_base: u64,
+    // The price of match length i, and above it that of i + 1.
+    lengths: Inline[u64, 162]
 }
 
 // Fractional bits, with integer arithmetic for identical parses on all targets.
 fn weight(count: u64) -> u64 noalloc {
     let n = zstd.log2(count)
     (n << 8) + ((count << 8) >> n) - 256
-}
-
-type MatchPrices {
-    of_bits: Inline[u64, 8],
-    ml_bits: Inline[u64, 14],
-    of_total: u64,
-    match_base: u64
-}
-
-fn mp_set_of(mut mp: MatchPrices, oc: u64, v: u64) noalloc {
-    let slot = oc >> 2
-    let sh = (oc & 3) << 4
-    let keep = 0xffffffffffffffff ^ (0xffffu64 << sh)
-    mp.of_bits[slot] = (mp.of_bits[slot] & keep) | ((v & 0xffff) << sh)
-}
-
-fn mp_set_ml(mut mp: MatchPrices, mc: u64, v: u64) noalloc {
-    let slot = mc >> 2
-    let sh = (mc & 3) << 4
-    let keep = 0xffffffffffffffff ^ (0xffffu64 << sh)
-    mp.ml_bits[slot] = (mp.ml_bits[slot] & keep) | ((v & 0xffff) << sh)
-}
-
-fn init_match_prices(p: View[Prices]) -> MatchPrices noalloc {
-    let mut mp = MatchPrices(
-        of_bits: [0; 8],
-        ml_bits: [0; 14],
-        of_total: p.of_total,
-        match_base: p.match_base,
-    )
-    for oc in 0u64 .. 32 {
-        mp_set_of(mut mp, oc, int.widen(p.of[oc].bits))
-    }
-    for mc in 0u64 .. 53 {
-        mp_set_ml(mut mp, mc, int.widen(p.ml[mc].bits))
-    }
-    mp
 }
 
 fn short_head_off(word: u64, shift64: u64, half_bmask: u64) -> u64 noalloc {
@@ -1096,14 +1132,10 @@ fn insert_suffix_tree(
         } else {
             m_hi
         }
-        let mut smaller = false
-        let mut ordered = false
         let common: u64 = if skip < 8 && avail >= 8 {
             let word: u64 = list.word_le(src, idx)
             let diff = word ^ prefix
             if diff != 0 {
-                smaller = int.swap_bytes(word) < int.swap_bytes(prefix)
-                ordered = true
                 int.widen(int.trailing_zeros(diff)) >> 3
             } else if avail >= 16 {
                 let x: u64 = list.word_le(src, int.wrapping_add(idx, 8))
@@ -1120,8 +1152,6 @@ fn insert_suffix_tree(
                         ),
                     )
                 } else {
-                    smaller = int.swap_bytes(x) < int.swap_bytes(y)
-                    ordered = true
                     int.wrapping_add(8, int.widen(int.trailing_zeros(diff2)) >> 3)
                 }
             } else {
@@ -1142,8 +1172,6 @@ fn insert_suffix_tree(
                 let y: u64 = list.word_le(src, int.wrapping_add(pos, skip))
                 let diff = x ^ y
                 if diff != 0 {
-                    smaller = int.swap_bytes(x) < int.swap_bytes(y)
-                    ordered = true
                     int.wrapping_add(skip, int.widen(int.trailing_zeros(diff)) >> 3)
                 } else {
                     int.wrapping_add(
@@ -1179,10 +1207,7 @@ fn insert_suffix_tree(
             }
             return common >= 512
         }
-        if !ordered {
-            smaller = src[int.wrapping_add(idx, common)] < src[int.wrapping_add(pos, common)]
-        }
-        if smaller {
+        if src[int.wrapping_add(idx, common)] < src[int.wrapping_add(pos, common)] {
             if insert {
                 let c32: u32 = int.truncate(cand)
                 list.set_word_le(mut chains, left, c32)
@@ -1226,8 +1251,10 @@ fn insert_suffix(
     mask: u64,
     depth: u64,
     mut path: Bytes,
-    mp: View[MatchPrices],
+    stride: u64,
+    prices: View[Prices],
     from: u64,
+    start_run: u64,
     mut reach: u64,
     horizon: u64,
     insert: bool,
@@ -1251,27 +1278,24 @@ fn insert_suffix(
     list.set_word_le(mut heads, short_off, stored)
     let cand0: u32 = list.word_le(heads, h_off)
     let mut cand: u64 = int.widen(cand0)
+    let match_base = prices.of_total + prices.match_base
     let mut best = 2u64
     let mut tail_len = 0u64
     let mut tail_dist = 0u64
-    let base_idx = from << 1
-    let off0 = from * 40
-    let a0: u64 = list.word_le(path, off0)
-    let s0_cost = a0 & 0xffffffff
-    let s0_lits = (a0 >> 32) & 0x3ffff
+    let cost32: u32 = list.word_le(path, from << 2)
+    let s0_cost: u64 = int.widen(cost32)
+    let s0_lits = from == 0 && start_run > 0
     let mut s0_r0 = 0u64
     let mut s0_r1 = 0u64
     let mut s0_r2 = 0u64
-    let a1: u64 = list.word_le(path, int.wrapping_add(off0, 20))
-    let s1_cost = a1 & 0xffffffff
-    let s1_lits = (a1 >> 32) & 0x3ffff
+    let step_at = 5 * stride + from * 20
+    let head: u64 = list.word_le(path, step_at)
+    let s1_cost = head & 0xffffffff
     let mut s1_r0 = 0u64
     let mut s1_r1 = 0u64
     let mut s1_r2 = 0u64
-    let mut regular = base_idx
-    let mut cheapest = UNREACHED
-    let mut reg_r0 = 0u64
-    let mut reg_r1 = 0u64
+    let mut regular = from << 1
+    let mut cheapest = s0_cost
     let mut rep_d0 = 0u64
     let mut rep_d1 = 0u64
     let mut rep_d2 = 0u64
@@ -1279,64 +1303,45 @@ fn insert_suffix(
     let mut rep_d4 = 0u64
     let mut rep_d5 = 0u64
     if s0_cost != UNREACHED {
-        let b0: u64 = list.word_le(path, int.wrapping_add(off0, 8))
-        let r0_2: u32 = list.word_le(path, int.wrapping_add(off0, 16))
-        s0_r0 = b0 & 0xffffffff
-        s0_r1 = b0 >> 32
-        s0_r2 = int.widen(r0_2)
-        cheapest = s0_cost
-        regular = base_idx
-        reg_r0 = s0_r0
-        reg_r1 = s0_r1
-        let f0 = if s0_lits == 0 {
-            int.wrapping_sub(s0_r0, 1)
-        } else {
+        let edge: u64 = list.word_le(path, stride + (from << 3))
+        s0_r0 = edge >> 32
+        let older: u64 = list.word_le(path, 3 * stride + (from << 3))
+        s0_r1 = older & 0xffffffff
+        s0_r2 = older >> 32
+        let f0 = if s0_lits {
             s0_r0
+        } else {
+            int.wrapping_sub(s0_r0, 1)
         }
         if f0 > 0 && f0 <= limit {
             rep_d0 = f0
         }
-        if s0_r1 > 0 && s0_r1 <= limit && s0_r1 != rep_d0 {
+        if s0_r1 <= limit && s0_r1 != rep_d0 {
             rep_d1 = s0_r1
         }
-        if s0_r2 > 0 && s0_r2 <= limit && s0_r2 != rep_d0 && s0_r2 != rep_d1 {
+        if s0_r2 <= limit && s0_r2 != rep_d0 && s0_r2 != rep_d1 {
             rep_d2 = s0_r2
         }
     }
     if s1_cost != UNREACHED {
-        let b1: u64 = list.word_le(path, int.wrapping_add(off0, 28))
-        let r1_2: u32 = list.word_le(path, int.wrapping_add(off0, 36))
-        s1_r0 = b1 & 0xffffffff
-        s1_r1 = b1 >> 32
-        s1_r2 = int.widen(r1_2)
+        let recent: u64 = list.word_le(path, step_at + 8)
+        s1_r0 = recent & 0xffffffff
+        s1_r1 = recent >> 32
+        s1_r2 = load32(path, step_at + 16)
         if s1_cost < cheapest {
             cheapest = s1_cost
-            regular = int.wrapping_add(base_idx, 1)
-            reg_r0 = s1_r0
-            reg_r1 = s1_r1
+            regular += 1
         }
-        let f1 = if s1_lits == 0 {
-            int.wrapping_sub(s1_r0, 1)
-        } else {
-            s1_r0
+        if s1_r0 <= limit && s1_r0 != rep_d0 && s1_r0 != rep_d1 && s1_r0 != rep_d2 {
+            rep_d3 = s1_r0
         }
-        if f1 > 0 && f1 <= limit && f1 != rep_d0 && f1 != rep_d1 && f1 != rep_d2 {
-            rep_d3 = f1
-        }
-        if s1_r1 > 0
-            && s1_r1 <= limit
-            && s1_r1 != rep_d0
-            && s1_r1 != rep_d1
-            && s1_r1 != rep_d2
-            && s1_r1 != rep_d3 {
+        if s1_r1 <= limit && s1_r1 != rep_d0 && s1_r1 != rep_d1 && s1_r1 != rep_d2 {
             rep_d4 = s1_r1
         }
-        if s1_r2 > 0
-            && s1_r2 <= limit
+        if s1_r2 <= limit
             && s1_r2 != rep_d0
             && s1_r2 != rep_d1
             && s1_r2 != rep_d2
-            && s1_r2 != rep_d3
             && s1_r2 != rep_d4 {
             rep_d5 = s1_r2
         }
@@ -1359,7 +1364,12 @@ fn insert_suffix(
     } else {
         6u64
     }
-    for rk in 0u64 .. rep_limit {
+    let rep_first = if s0_cost == UNREACHED {
+        3u64
+    } else {
+        0u64
+    }
+    for rk in rep_first .. rep_limit {
         let dist = if rk == 0 {
             rep_d0
         } else if rk == 1 {
@@ -1389,23 +1399,6 @@ fn insert_suffix(
             }
             if diff != 0 {
                 int.widen(int.trailing_zeros(diff)) >> 3
-            } else if avail >= 16 {
-                let x: u64 = list.word_le(src, int.wrapping_add(idx, 8))
-                let y: u64 = list.word_le(src, int.wrapping_add(pos, 8))
-                let diff2 = x ^ y
-                if diff2 == 0 {
-                    int.wrapping_add(
-                        16,
-                        shared(
-                            src,
-                            int.wrapping_add(idx, 16),
-                            int.wrapping_add(pos, 16),
-                            int.wrapping_sub(avail, 16),
-                        ),
-                    )
-                } else {
-                    int.wrapping_add(8, int.widen(int.trailing_zeros(diff2)) >> 3)
-                }
             } else {
                 int.wrapping_add(
                     8,
@@ -1434,206 +1427,31 @@ fn insert_suffix(
                 tail_len = n
                 tail_dist = dist
             } else {
-                if int.wrapping_add(from, 3) > int.wrapping_add(reach, 1) {
-                    list.set_word_le(mut path, int.wrapping_add(reach, 1) * 40, 0xffffffffu32)
-                }
-                let mut parent = regular
                 let mut price = UNREACHED
-                let mut next0 = 0u64
-                let mut next1 = 0u64
-                let mut next2 = 0u64
-                if s0_cost < price {
-                    let mut nr0 = s0_r0
-                    let mut nr1 = s0_r1
-                    let mut nr2 = s0_r2
-                    let off = if s0_lits > 0 {
-                        if dist == s0_r0 {
-                            1u64
-                        } else if dist == s0_r1 {
-                            nr1 = s0_r0
-                            nr0 = dist
-                            2u64
-                        } else if dist == s0_r2 {
-                            nr2 = s0_r1
-                            nr1 = s0_r0
-                            nr0 = dist
-                            3u64
-                        } else {
-                            nr2 = s0_r1
-                            nr1 = s0_r0
-                            nr0 = dist
-                            int.wrapping_add(dist, 3)
-                        }
-                    } else if dist == s0_r1 {
-                        nr1 = s0_r0
-                        nr0 = dist
-                        1u64
-                    } else if dist == s0_r2 {
-                        nr2 = s0_r1
-                        nr1 = s0_r0
-                        nr0 = dist
-                        2u64
-                    } else if s0_r0 > 1 && dist == int.wrapping_sub(s0_r0, 1) {
-                        nr2 = s0_r1
-                        nr1 = s0_r0
-                        nr0 = dist
-                        3u64
-                    } else {
-                        nr2 = s0_r1
-                        nr1 = s0_r0
-                        nr0 = dist
-                        int.wrapping_add(dist, 3)
-                    }
-                    let oc = int.wrapping_sub(63u64, int.widen(int.leading_zeros(off)))
-                    let of_b = (mp.of_bits[oc >> 2] >> ((oc & 3) << 4)) & 0xffff
-                    let cost = int.wrapping_sub(
-                        int.wrapping_add(int.wrapping_add(s0_cost, oc << 8), mp.of_total),
-                        of_b,
-                    )
+                let mut link = regular
+                if s0_cost != UNREACHED {
+                    let oc = zstd.log2(offset_value(s0_lits, dist, s0_r0, s0_r1, s0_r2))
+                    price = s0_cost + match_base + (oc << 8) - int.widen(prices.of[oc].bits)
+                    link = from << 1
+                }
+                if s1_cost != UNREACHED {
+                    let oc = zstd.log2(offset_value(true, dist, s1_r0, s1_r1, s1_r2))
+                    let cost = s1_cost + match_base + (oc << 8) - int.widen(prices.of[oc].bits)
                     if cost < price {
                         price = cost
-                        parent = base_idx
-                        next0 = nr0
-                        next1 = nr1
-                        next2 = nr2
+                        link = (from << 1) + 1
                     }
                 }
-                if s1_cost < price {
-                    let mut nr0 = s1_r0
-                    let mut nr1 = s1_r1
-                    let mut nr2 = s1_r2
-                    let off = if s1_lits > 0 {
-                        if dist == s1_r0 {
-                            1u64
-                        } else if dist == s1_r1 {
-                            nr1 = s1_r0
-                            nr0 = dist
-                            2u64
-                        } else if dist == s1_r2 {
-                            nr2 = s1_r1
-                            nr1 = s1_r0
-                            nr0 = dist
-                            3u64
-                        } else {
-                            nr2 = s1_r1
-                            nr1 = s1_r0
-                            nr0 = dist
-                            int.wrapping_add(dist, 3)
-                        }
-                    } else if dist == s1_r1 {
-                        nr1 = s1_r0
-                        nr0 = dist
-                        1u64
-                    } else if dist == s1_r2 {
-                        nr2 = s1_r1
-                        nr1 = s1_r0
-                        nr0 = dist
-                        2u64
-                    } else if s1_r0 > 1 && dist == int.wrapping_sub(s1_r0, 1) {
-                        nr2 = s1_r1
-                        nr1 = s1_r0
-                        nr0 = dist
-                        3u64
-                    } else {
-                        nr2 = s1_r1
-                        nr1 = s1_r0
-                        nr0 = dist
-                        int.wrapping_add(dist, 3)
-                    }
-                    let oc = int.wrapping_sub(63u64, int.widen(int.leading_zeros(off)))
-                    let of_b = (mp.of_bits[oc >> 2] >> ((oc & 3) << 4)) & 0xffff
-                    let cost = int.wrapping_sub(
-                        int.wrapping_add(int.wrapping_add(s1_cost, oc << 8), mp.of_total),
-                        of_b,
-                    )
-                    if cost < price {
-                        price = cost
-                        parent = int.wrapping_add(base_idx, 1)
-                        next0 = nr0
-                        next1 = nr1
-                        next2 = nr2
-                    }
-                }
-                let base_p = int.wrapping_add(price, mp.match_base)
-                let prev_sh = parent << 50
-                let rep01 = next0 | (next1 << 32)
-                let rep2: u32 = int.truncate(next2)
-                let mut off = int.wrapping_add(from, 3) * 40
-                let direct_hi = if n < 34 {
-                    n
-                } else {
-                    34u64
-                }
-                let reach_rel = int.wrapping_sub(reach, from)
-                let cmp_hi = if direct_hi < reach_rel {
-                    direct_hi
-                } else {
-                    reach_rel
-                }
-                if 3u64 <= cmp_hi {
-                    for length in 3u64 .. int.wrapping_add(cmp_hi, 1) {
-                        let m = int.wrapping_sub(length, 3)
-                        let ml_b = (mp.ml_bits[m >> 2] >> ((m & 3) << 4)) & 0xffff
-                        let cost = int.wrapping_sub(base_p, ml_b)
-                        let cur_c: u32 = list.word_le(path, off)
-                        if cost < int.widen(cur_c) {
-                            list.set_word_le(mut path, off, cost | prev_sh)
-                            list.set_word_le(mut path, int.wrapping_add(off, 8), rep01)
-                            list.set_word_le(mut path, int.wrapping_add(off, 16), rep2)
-                        }
-                        off = int.wrapping_add(off, 40)
-                    }
-                }
-                let uncond_lo = if cmp_hi >= 3u64 {
-                    int.wrapping_add(cmp_hi, 1)
-                } else {
-                    3u64
-                }
-                if uncond_lo <= direct_hi {
-                    for length in uncond_lo .. int.wrapping_add(direct_hi, 1) {
-                        let m = int.wrapping_sub(length, 3)
-                        let ml_b = (mp.ml_bits[m >> 2] >> ((m & 3) << 4)) & 0xffff
-                        let cost = int.wrapping_sub(base_p, ml_b)
-                        list.set_word_le(mut path, off, cost | prev_sh)
-                        list.set_word_le(mut path, int.wrapping_add(off, 8), rep01)
-                        list.set_word_le(mut path, int.wrapping_add(off, 16), rep2)
-                        off = int.wrapping_add(off, 40)
-                    }
-                }
-                if n >= 35 {
-                    for length in 35u64 .. int.wrapping_add(n, 1) {
-                        let m = int.wrapping_sub(length, 3)
-                        let mc: u64 = if m < 128 {
-                            int.widen(ML_CODE_TBL[m])
-                        } else if m < 256 {
-                            43
-                        } else {
-                            int.wrapping_add(
-                                36u64,
-                                int.wrapping_sub(63u64, int.widen(int.leading_zeros(m))),
-                            )
-                        }
-                        let ml_b = (mp.ml_bits[mc >> 2] >> ((mc & 3) << 4)) & 0xffff
-                        let cost = int.wrapping_sub(
-                            int.wrapping_add(base_p, zstd.ML_BITS[mc] << 8),
-                            ml_b,
-                        )
-                        let fl = int.wrapping_add(from, length)
-                        if fl > reach {
-                            list.set_word_le(mut path, off, cost | prev_sh)
-                            list.set_word_le(mut path, int.wrapping_add(off, 8), rep01)
-                            list.set_word_le(mut path, int.wrapping_add(off, 16), rep2)
-                        } else {
-                            let cur_c: u32 = list.word_le(path, off)
-                            if cost < int.widen(cur_c) {
-                                list.set_word_le(mut path, off, cost | prev_sh)
-                                list.set_word_le(mut path, int.wrapping_add(off, 8), rep01)
-                                list.set_word_le(mut path, int.wrapping_add(off, 16), rep2)
-                            }
-                        }
-                        off = int.wrapping_add(off, 40)
-                    }
-                }
+                relax(
+                    mut path,
+                    stride,
+                    from,
+                    3,
+                    n,
+                    price - PRICE_BIAS,
+                    link | (dist << 32),
+                    view prices.lengths,
+                )
                 let fn_end = int.wrapping_add(from, n)
                 if fn_end > reach {
                     reach = fn_end
@@ -1699,58 +1517,18 @@ fn insert_suffix(
                 tail_dist = dist
             } else {
                 let low = int.wrapping_add(best, 1)
-                if int.wrapping_add(from, low) > int.wrapping_add(reach, 1) {
-                    list.set_word_le(mut path, int.wrapping_add(reach, 1) * 40, 0xffffffffu32)
-                }
-                let oc = int.wrapping_sub(
-                    63u64,
-                    int.widen(int.leading_zeros(int.wrapping_add(dist, 3))),
+                let oc = zstd.log2(dist + 3)
+                let price = cheapest + match_base + (oc << 8) - int.widen(prices.of[oc].bits)
+                relax(
+                    mut path,
+                    stride,
+                    from,
+                    low,
+                    n,
+                    price - PRICE_BIAS,
+                    regular | (dist << 32),
+                    view prices.lengths,
                 )
-                let of_b = (mp.of_bits[oc >> 2] >> ((oc & 3) << 4)) & 0xffff
-                let price = int.wrapping_sub(
-                    int.wrapping_add(int.wrapping_add(cheapest, oc << 8), mp.of_total),
-                    of_b,
-                )
-                let base_p = int.wrapping_add(price, mp.match_base)
-                let prev_sh = regular << 50
-                let rep01 = dist | (reg_r0 << 32)
-                let rep2: u32 = int.truncate(reg_r1)
-                let mut off = int.wrapping_add(from, low) * 40
-                for length in low .. int.wrapping_add(n, 1) {
-                    let cost = if length < 35 {
-                        let m = int.wrapping_sub(length, 3)
-                        let ml_b = (mp.ml_bits[m >> 2] >> ((m & 3) << 4)) & 0xffff
-                        int.wrapping_sub(base_p, ml_b)
-                    } else {
-                        let m = int.wrapping_sub(length, 3)
-                        let mc: u64 = if m < 128 {
-                            int.widen(ML_CODE_TBL[m])
-                        } else if m < 256 {
-                            43
-                        } else {
-                            int.wrapping_add(
-                                36u64,
-                                int.wrapping_sub(63u64, int.widen(int.leading_zeros(m))),
-                            )
-                        }
-                        let ml_b = (mp.ml_bits[mc >> 2] >> ((mc & 3) << 4)) & 0xffff
-                        int.wrapping_sub(int.wrapping_add(base_p, zstd.ML_BITS[mc] << 8), ml_b)
-                    }
-                    let fl = int.wrapping_add(from, length)
-                    if fl > reach {
-                        list.set_word_le(mut path, off, cost | prev_sh)
-                        list.set_word_le(mut path, int.wrapping_add(off, 8), rep01)
-                        list.set_word_le(mut path, int.wrapping_add(off, 16), rep2)
-                    } else {
-                        let cur_c: u32 = list.word_le(path, off)
-                        if cost < int.widen(cur_c) {
-                            list.set_word_le(mut path, off, cost | prev_sh)
-                            list.set_word_le(mut path, int.wrapping_add(off, 8), rep01)
-                            list.set_word_le(mut path, int.wrapping_add(off, 16), rep2)
-                        }
-                    }
-                    off = int.wrapping_add(off, 40)
-                }
                 let fn_end = int.wrapping_add(from, n)
                 if fn_end > reach {
                     reach = fn_end
@@ -1768,8 +1546,6 @@ fn insert_suffix(
     }
     let mut left = (rel & mask) << 3
     let mut right = int.wrapping_add(left, 4)
-    let reg_prev_sh = regular << 50
-    let reg_r2_32: u32 = int.truncate(reg_r1)
     let mut m_lo = 0u64
     let mut m_hi = 0u64
     for _ in 0u64 .. depth {
@@ -1787,14 +1563,10 @@ fn insert_suffix(
         } else {
             m_hi
         }
-        let mut smaller = false
-        let mut ordered = false
         let common: u64 = if skip < 8 && avail >= 8 {
             let word: u64 = list.word_le(src, idx)
             let diff = word ^ prefix
             if diff != 0 {
-                smaller = int.swap_bytes(word) < int.swap_bytes(prefix)
-                ordered = true
                 int.widen(int.trailing_zeros(diff)) >> 3
             } else if avail >= 16 {
                 let x: u64 = list.word_le(src, int.wrapping_add(idx, 8))
@@ -1811,8 +1583,6 @@ fn insert_suffix(
                         ),
                     )
                 } else {
-                    smaller = int.swap_bytes(x) < int.swap_bytes(y)
-                    ordered = true
                     int.wrapping_add(8, int.widen(int.trailing_zeros(diff2)) >> 3)
                 }
             } else {
@@ -1833,8 +1603,6 @@ fn insert_suffix(
                 let y: u64 = list.word_le(src, int.wrapping_add(pos, skip))
                 let diff = x ^ y
                 if diff != 0 {
-                    smaller = int.swap_bytes(x) < int.swap_bytes(y)
-                    ordered = true
                     int.wrapping_add(skip, int.widen(int.trailing_zeros(diff)) >> 3)
                 } else {
                     int.wrapping_add(
@@ -1868,103 +1636,18 @@ fn insert_suffix(
                     tail_dist = dist
                 } else {
                     let low = int.wrapping_add(best, 1)
-                    if int.wrapping_add(from, low) > int.wrapping_add(reach, 1) {
-                        list.set_word_le(mut path, int.wrapping_add(reach, 1) * 40, 0xffffffffu32)
-                    }
-                    let oc = int.wrapping_sub(
-                        63u64,
-                        int.widen(int.leading_zeros(int.wrapping_add(dist, 3))),
+                    let oc = zstd.log2(dist + 3)
+                    let price = cheapest + match_base + (oc << 8) - int.widen(prices.of[oc].bits)
+                    relax(
+                        mut path,
+                        stride,
+                        from,
+                        low,
+                        n,
+                        price - PRICE_BIAS,
+                        regular | (dist << 32),
+                        view prices.lengths,
                     )
-                    let of_b = (mp.of_bits[oc >> 2] >> ((oc & 3) << 4)) & 0xffff
-                    let price = int.wrapping_sub(
-                        int.wrapping_add(int.wrapping_add(cheapest, oc << 8), mp.of_total),
-                        of_b,
-                    )
-                    let base_p = int.wrapping_add(price, mp.match_base)
-                    let rep01 = dist | (reg_r0 << 32)
-                    let mut off = int.wrapping_add(from, low) * 40
-                    let direct_hi = if n < 34 {
-                        n
-                    } else {
-                        34u64
-                    }
-                    if low <= direct_hi {
-                        let reach_rel = int.wrapping_sub(reach, from)
-                        let cmp_hi = if direct_hi < reach_rel {
-                            direct_hi
-                        } else {
-                            reach_rel
-                        }
-                        if low <= cmp_hi {
-                            for length in low .. int.wrapping_add(cmp_hi, 1) {
-                                let m = int.wrapping_sub(length, 3)
-                                let ml_b = (mp.ml_bits[m >> 2] >> ((m & 3) << 4)) & 0xffff
-                                let cost = int.wrapping_sub(base_p, ml_b)
-                                let cur_c: u32 = list.word_le(path, off)
-                                if cost < int.widen(cur_c) {
-                                    list.set_word_le(mut path, off, cost | reg_prev_sh)
-                                    list.set_word_le(mut path, int.wrapping_add(off, 8), rep01)
-                                    list.set_word_le(mut path, int.wrapping_add(off, 16), reg_r2_32)
-                                }
-                                off = int.wrapping_add(off, 40)
-                            }
-                        }
-                        let uncond_lo = if cmp_hi >= low {
-                            int.wrapping_add(cmp_hi, 1)
-                        } else {
-                            low
-                        }
-                        if uncond_lo <= direct_hi {
-                            for length in uncond_lo .. int.wrapping_add(direct_hi, 1) {
-                                let m = int.wrapping_sub(length, 3)
-                                let ml_b = (mp.ml_bits[m >> 2] >> ((m & 3) << 4)) & 0xffff
-                                let cost = int.wrapping_sub(base_p, ml_b)
-                                list.set_word_le(mut path, off, cost | reg_prev_sh)
-                                list.set_word_le(mut path, int.wrapping_add(off, 8), rep01)
-                                list.set_word_le(mut path, int.wrapping_add(off, 16), reg_r2_32)
-                                off = int.wrapping_add(off, 40)
-                            }
-                        }
-                    }
-                    if n >= 35 {
-                        let long_lo = if low > 35 {
-                            low
-                        } else {
-                            35u64
-                        }
-                        for length in long_lo .. int.wrapping_add(n, 1) {
-                            let m = int.wrapping_sub(length, 3)
-                            let mc: u64 = if m < 128 {
-                                int.widen(ML_CODE_TBL[m])
-                            } else if m < 256 {
-                                43
-                            } else {
-                                int.wrapping_add(
-                                    36u64,
-                                    int.wrapping_sub(63u64, int.widen(int.leading_zeros(m))),
-                                )
-                            }
-                            let ml_b = (mp.ml_bits[mc >> 2] >> ((mc & 3) << 4)) & 0xffff
-                            let cost = int.wrapping_sub(
-                                int.wrapping_add(base_p, zstd.ML_BITS[mc] << 8),
-                                ml_b,
-                            )
-                            let fl = int.wrapping_add(from, length)
-                            if fl > reach {
-                                list.set_word_le(mut path, off, cost | reg_prev_sh)
-                                list.set_word_le(mut path, int.wrapping_add(off, 8), rep01)
-                                list.set_word_le(mut path, int.wrapping_add(off, 16), reg_r2_32)
-                            } else {
-                                let cur_c: u32 = list.word_le(path, off)
-                                if cost < int.widen(cur_c) {
-                                    list.set_word_le(mut path, off, cost | reg_prev_sh)
-                                    list.set_word_le(mut path, int.wrapping_add(off, 8), rep01)
-                                    list.set_word_le(mut path, int.wrapping_add(off, 16), reg_r2_32)
-                                }
-                            }
-                            off = int.wrapping_add(off, 40)
-                        }
-                    }
                     let fn_end = int.wrapping_add(from, n)
                     if fn_end > reach {
                         reach = fn_end
@@ -1987,10 +1670,7 @@ fn insert_suffix(
             }
             return (tail_len, tail_dist, common >= 512)
         }
-        if !ordered {
-            smaller = src[int.wrapping_add(idx, common)] < src[int.wrapping_add(pos, common)]
-        }
-        if smaller {
+        if src[int.wrapping_add(idx, common)] < src[int.wrapping_add(pos, common)] {
             if insert {
                 let c32: u32 = int.truncate(cand)
                 list.set_word_le(mut chains, left, c32)
@@ -2046,6 +1726,7 @@ fn scan_priced(
         ll_total: weight(36),
         of_total: weight(32),
         match_base: weight(36) + weight(53),
+        lengths: [0; 162],
     )
     if depth >= 56 && start == 0 && ring == 0 && end >= 1024 {
         let _ = price_block(
@@ -2152,6 +1833,7 @@ fn repeat_span(
     stride: u64,
     recent: u64,
     mut path: Bytes,
+    edges: u64,
 ) -> u64 noalloc {
     let mut dist = recent
     let mut score = aligned_bytes(src, at, history_at(at, recent, ring))
@@ -2204,13 +1886,66 @@ fn repeat_span(
         } else {
             n | (dist << 32)
         }
-        list.set_word_le(mut path, (pos - at) * 40, edge)
+        list.set_word_le(mut path, edges + ((pos - at) << 3), edge)
         pos += edge & 0xffffffff
     }
     if short < 6 || long < 4 {
         return 0
     }
     pos - at
+}
+
+// Price of extending a literal run by one, excluding the literal itself.
+fn run_step(prices: View[Prices], run: u64) -> u64 noalloc {
+    let next = int.wrapping_add(run, 1)
+    if next < 16 {
+        return int.wrapping_sub(int.widen(prices.ll[run].bits), int.widen(prices.ll[next].bits))
+    }
+    let c0 = ll_code(run)
+    let c1 = ll_code(next)
+    let extra = int.wrapping_sub(zstd.LL_BITS[c1], zstd.LL_BITS[c0]) << 8
+    int.wrapping_sub(
+        int.wrapping_add(extra, int.widen(prices.ll[c0].bits)),
+        int.widen(prices.ll[c1].bits),
+    )
+}
+
+// Resolve the repeat offsets of a path ending in a match once the search
+// reaches it, and keep the older two for the matches that follow.
+fn settle_repeats(mut path: Bytes, stride: u64, i: u64, start_run: u64) -> (u64, u64) noalloc {
+    let edge: u64 = list.word_le(path, stride + (i << 3))
+    let r0 = edge >> 32
+    let older_at = 3 * stride + (i << 3)
+    if i == 0 {
+        return (r0, list.word_le(path, older_at))
+    }
+    let link = edge & 0xffffffff
+    let from = link >> 1
+    let mut p0 = 0u64
+    let mut p1 = 0u64
+    let mut p2 = 0u64
+    if link & 1 == 0 {
+        let parent: u64 = list.word_le(path, stride + (from << 3))
+        p0 = parent >> 32
+        let older: u64 = list.word_le(path, 3 * stride + (from << 3))
+        p1 = older & 0xffffffff
+        p2 = older >> 32
+    } else {
+        let step_at = 5 * stride + from * 20
+        let recent: u64 = list.word_le(path, step_at + 8)
+        p0 = recent & 0xffffffff
+        p1 = recent >> 32
+        p2 = load32(path, step_at + 16)
+    }
+    let older = if r0 == p1 {
+        p0 | (p2 << 32)
+    } else if r0 == p0 && (link & 1 == 1 || (from == 0 && start_run > 0)) {
+        p1 | (p2 << 32)
+    } else {
+        p0 | (p1 << 32)
+    }
+    list.set_word_le(mut path, older_at, older)
+    (r0, older)
 }
 
 fn price_block(
@@ -2235,16 +1970,22 @@ fn price_block(
     let sufficient = if seeding {
         64u64
     } else {
-        160u64
+        PRICED_LENGTH
     }
     let ll_bits = zstd.LL_BITS
     let ll_tbl = LL_CODE_TBL
-    let mut mp = init_match_prices(view prices)
     let mut reps = initial_reps
     let mut literals = 0u64
     let mut count = 0u64
     // Bound lookahead by this block, independent of the context's capacity.
-    let horizon = (end - start + 128) / 40 - 1
+    let slots = (end - start + 128) / 40
+    let horizon = slots - 1
+    let stride = slots << 2
+    let steps = 5 * stride
+    for mc in 0u64 .. 53 {
+        price_lengths(mut prices, mc)
+    }
+    list.fill_slice(mut path, 0, stride, 0x7f)
     let shift64 = 63 - hlog
     let half_b = 1u64 << (hlog + 1)
     let half_bmask = half_b - 4
@@ -2257,7 +1998,7 @@ fn price_block(
     }
     let mut anchor = start
     let mut at = start
-    let mut stride = 0u64
+    let mut spacing = 0u64
     let mut probe = if !seeding && depth >= 56 {
         start
     } else {
@@ -2269,15 +2010,15 @@ fn price_block(
             let cap = zstd.smaller(at + ring, window)
             let mut recent = reps[0]
             let prev_seq: u64 = list.word_le(seqs, (count - 1) << 3)
-            if stride == 0 && prev_seq >> 36 <= 3 {
+            if spacing == 0 && prev_seq >> 36 <= 3 {
                 probe = at + 128
-                stride = repeat_stride(src, at, ring, cap, seqs, count, reps)
-                recent = stride
+                spacing = repeat_stride(src, at, ring, cap, seqs, count, reps)
+                recent = spacing
             }
-            if stride > 0 {
-                stop = repeat_span(src, at, end, ring, cap, stride, recent, mut path)
+            if spacing > 0 {
+                stop = repeat_span(src, at, end, ring, cap, spacing, recent, mut path, 3 * stride)
                 if stop == 0 {
-                    stride = 0
+                    spacing = 0
                     probe = at + 128
                 } else {
                     let mut k = at
@@ -2305,8 +2046,12 @@ fn price_block(
             let init_cost = prices.ll_total
                 + (ll_bits[ll_c0] << 8) -
                 int.widen(prices.ll[ll_c0].bits)
-            write_step(mut path, 0, PathStep(cost: init_cost, prev: 0, literals: ll, repeats: reps))
-            list.set_word_le(mut path, 20, 0xffffffffu32)
+            store32(mut path, 0, init_cost + PRICE_BIAS)
+            list.set_word_le(mut path, stride, reps[0] << 32)
+            list.set_word_le(mut path, 3 * stride, reps[1] | (reps[2] << 32))
+            store32(mut path, steps, UNREACHED)
+            // Costs beyond peak are all UNREACHED.
+            let mut peak = 0u64
             let mut reach = 0u64
             let mut i = 0u64
             let mut tail_len = 0u64
@@ -2324,116 +2069,50 @@ fn price_block(
                         lit_b
                     },
                 )
-                let i_off = i * 40
+                let step_at = int.wrapping_add(steps, i * 20)
+                let next_at = int.wrapping_add(step_at, 20)
                 let mut best = UNREACHED
                 let mut winner = i << 1
                 let mut win_run = 0u64
-                let mut win_off = i_off
-                // Unroll side 0 (match-ended) and side 1 (literal-ended) to avoid a
-                // 2-iteration loop barrier and per-side *20 multiplies.
-                let head0: u64 = list.word_le(path, i_off)
-                let prior0 = head0 & 0xffffffff
+                let mut recent = 0u64
+                let mut last = 0u64
+                let cost32: u32 = list.word_le(path, i << 2)
+                let prior0: u64 = int.widen(cost32)
                 if prior0 != UNREACHED {
-                    let run = (head0 >> 32) & 0x3ffff
-                    let cost = if run < 15 {
-                        int.wrapping_sub(
-                            int.wrapping_add(prior0, int.widen(prices.ll[run].bits)),
-                            int.widen(prices.ll[int.wrapping_add(run, 1)].bits),
-                        )
+                    let run = if i == 0 {
+                        ll
                     } else {
-                        let c0: u64 = if run < 64 {
-                            int.widen(ll_tbl[run])
-                        } else {
-                            int.wrapping_add(
-                                19u64,
-                                int.wrapping_sub(63u64, int.widen(int.leading_zeros(run))),
-                            )
-                        }
-                        let run1 = int.wrapping_add(run, 1)
-                        let c1: u64 = if run1 < 64 {
-                            int.widen(ll_tbl[run1])
-                        } else {
-                            int.wrapping_add(
-                                19u64,
-                                int.wrapping_sub(63u64, int.widen(int.leading_zeros(run1))),
-                            )
-                        }
-                        let rp0 = int.wrapping_sub(
-                            int.wrapping_add(prices.ll_total, ll_bits[c0] << 8),
-                            int.widen(prices.ll[c0].bits),
-                        )
-                        let rp1 = int.wrapping_sub(
-                            int.wrapping_add(prices.ll_total, ll_bits[c1] << 8),
-                            int.widen(prices.ll[c1].bits),
-                        )
-                        int.wrapping_add(int.wrapping_sub(prior0, rp0), rp1)
+                        0u64
                     }
-                    if cost < best {
-                        best = cost
-                        winner = i << 1
-                        win_run = run
-                        win_off = i_off
-                    }
+                    let (r0, older) = settle_repeats(mut path, stride, i, ll)
+                    best = int.wrapping_add(prior0, run_step(view prices, run))
+                    win_run = run
+                    recent = r0 | (older << 32)
+                    last = older >> 32
                 }
-                let off1 = int.wrapping_add(i_off, 20)
-                let head1: u64 = list.word_le(path, off1)
-                let prior1 = head1 & 0xffffffff
+                let head: u64 = list.word_le(path, step_at)
+                let prior1 = head & 0xffffffff
                 if prior1 != UNREACHED {
-                    let run = (head1 >> 32) & 0x3ffff
-                    let cost = if run < 15 {
-                        int.wrapping_sub(
-                            int.wrapping_add(prior1, int.widen(prices.ll[run].bits)),
-                            int.widen(prices.ll[int.wrapping_add(run, 1)].bits),
-                        )
-                    } else {
-                        let c0: u64 = if run < 64 {
-                            int.widen(ll_tbl[run])
-                        } else {
-                            int.wrapping_add(
-                                19u64,
-                                int.wrapping_sub(63u64, int.widen(int.leading_zeros(run))),
-                            )
-                        }
-                        let run1 = int.wrapping_add(run, 1)
-                        let c1: u64 = if run1 < 64 {
-                            int.widen(ll_tbl[run1])
-                        } else {
-                            int.wrapping_add(
-                                19u64,
-                                int.wrapping_sub(63u64, int.widen(int.leading_zeros(run1))),
-                            )
-                        }
-                        let rp0 = int.wrapping_sub(
-                            int.wrapping_add(prices.ll_total, ll_bits[c0] << 8),
-                            int.widen(prices.ll[c0].bits),
-                        )
-                        let rp1 = int.wrapping_sub(
-                            int.wrapping_add(prices.ll_total, ll_bits[c1] << 8),
-                            int.widen(prices.ll[c1].bits),
-                        )
-                        int.wrapping_add(int.wrapping_sub(prior1, rp0), rp1)
-                    }
+                    let run = (head >> 32) & 0x3ffff
+                    let cost = int.wrapping_add(prior1, run_step(view prices, run))
                     if cost < best {
                         best = cost
-                        winner = int.wrapping_add(i << 1, 1)
+                        winner += 1
                         win_run = run
-                        win_off = off1
+                        recent = list.word_le(path, int.wrapping_add(step_at, 8))
+                        last = load32(path, int.wrapping_add(step_at, 16))
                     }
                 }
-                let dst_off = int.wrapping_add(i_off, 60)
-                let w_r01: u64 = list.word_le(path, int.wrapping_add(win_off, 8))
-                let w_r2: u32 = list.word_le(path, int.wrapping_add(win_off, 16))
                 list.set_word_le(
                     mut path,
-                    dst_off,
+                    next_at,
                     int.wrapping_add(best, price)
                         | (int.wrapping_add(win_run, 1) << 32)
                         | (winner << 50),
                 )
-                list.set_word_le(mut path, int.wrapping_add(dst_off, 8), w_r01)
-                list.set_word_le(mut path, int.wrapping_add(dst_off, 16), w_r2)
-                if int.wrapping_add(i, 1) > reach {
-                    list.set_word_le(mut path, int.wrapping_add(i_off, 40), 0xffffffffu32)
+                list.set_word_le(mut path, int.wrapping_add(next_at, 8), recent)
+                store32(mut path, int.wrapping_add(next_at, 16), last)
+                if i == reach {
                     reach = int.wrapping_add(i, 1)
                 }
                 if int.wrapping_add(pos, 4) <= end {
@@ -2463,8 +2142,10 @@ fn price_block(
                         mask,
                         depth,
                         mut path,
-                        view mp,
+                        stride,
+                        view prices,
                         i,
+                        ll,
                         mut reach,
                         horizon,
                         safe,
@@ -2491,6 +2172,9 @@ fn price_block(
                     tail_len = length
                     tail_dist = dist
                 }
+                if reach > peak {
+                    peak = reach
+                }
                 if tail_len > 0 {
                     reach = i
                     break
@@ -2502,9 +2186,7 @@ fn price_block(
             }
             // Reverse predecessor edges in place before emitting in input order.
             let mut j = reach << 1
-            let jc0: u32 = list.word_le(path, j * 20)
-            let jc1: u32 = list.word_le(path, (j + 1) * 20)
-            if jc1 < jc0 {
+            if load32(path, steps + reach * 20) < load32(path, reach << 2) {
                 j += 1
             }
             let mut next_len = tail_len
@@ -2513,25 +2195,31 @@ fn price_block(
             if tail_len == 0 && reach > PRICE_HORIZON && j == reach * 2 {
                 // The common endpoint is for comparing prices only. Keep the
                 // winning match intact and index only its unvisited suffix.
-                let last = read_step(path, j)
                 let pos = at + reach
-                next_dist = last.repeats[0]
+                let edge: u64 = list.word_le(path, stride + (reach << 3))
+                next_dist = edge >> 32
                 stop += shared(src, history_at(pos, next_dist, ring), pos, end - pos)
-                j = last.prev
+                j = edge & 0xffffffff
                 next_len = stop - j / 2
             }
             while true {
-                let step = read_step(path, j)
-                let prev = step.prev
-                let distance = step.repeats[0]
-                list.set_word_le(mut path, (j >> 1) * 40, next_len | (next_dist << 32))
+                let k = j >> 1
+                list.set_word_le(mut path, 3 * stride + (k << 3), next_len | (next_dist << 32))
                 if j == 0 {
                     break
                 }
-                next_len = (j >> 1) - (prev >> 1)
-                next_dist = distance
+                let prev = if j & 1 == 0 {
+                    let edge: u64 = list.word_le(path, stride + (k << 3))
+                    next_dist = edge >> 32
+                    edge & 0xffffffff
+                } else {
+                    let head: u64 = list.word_le(path, steps + k * 20)
+                    head >> 50
+                }
+                next_len = k - (prev >> 1)
                 j = prev
             }
+            list.fill_slice(mut path, 0, (peak + 1) << 2, 0x7f)
             if stop > reach {
                 let insert_end = zstd.smaller(at + stop, end - 3)
                 // Sample skipped interiors in the direct table. A later
@@ -2607,7 +2295,7 @@ fn price_block(
         }
         let mut j = 0u64
         while j < stop {
-            let edge: u64 = list.word_le(path, j * 40)
+            let edge: u64 = list.word_le(path, 3 * stride + (j << 3))
             let length = edge & 0xffffffff
             let pos = at + j
             if length == 1 {
@@ -2635,8 +2323,7 @@ fn price_block(
                 observe(mut prices.ll[lc])
                 observe(mut prices.of[oc])
                 observe(mut prices.ml[mc])
-                mp_set_of(mut mp, oc, int.widen(prices.of[oc].bits))
-                mp_set_ml(mut mp, mc, int.widen(prices.ml[mc].bits))
+                price_lengths(mut prices, mc)
                 prices.sequences += 1
                 if !seeding {
                     if run > 0 {
@@ -2654,8 +2341,6 @@ fn price_block(
             prices.of_total = weight(prices.sequences + 32)
             let rp0 = prices.ll_total + (ll_bits[0] << 8) - int.widen(prices.ll[0].bits)
             prices.match_base = rp0 + weight(prices.sequences + 53)
-            mp.of_total = prices.of_total
-            mp.match_base = prices.match_base
         }
         at += stop
     }
