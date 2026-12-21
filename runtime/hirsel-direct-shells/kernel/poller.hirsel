@@ -12,7 +12,9 @@ type DirectPoll {
     identity: u64,
     submitted: u64,
     delivered: u64,
-    token: u64
+    token: u64,
+    report: u64,
+    watches: u64
 }
 
 type IoTicket {
@@ -155,6 +157,14 @@ fn poll_destroy(p: u64) noalloc {
     if c.hirsel_core_reactor_destroy(r) != 0 {
         stop(102)
     }
+    if state.report != 0 {
+        // Only the joined run can publish. No descriptor or address crosses
+        // this boundary, even when cancellation retired the last ticket.
+        rt.store64(state.report, state.backend)
+        rt.store64(state.report + 40, state.submitted)
+        rt.store64(state.report + 48, state.delivered)
+        unmap(state.watches, 98304)
+    }
     unmap(p, state.size)
 }
 
@@ -220,6 +230,53 @@ pub fn hirsel_core_direct_reactor(ctx: u64, mode: u64, out: u64) -> u64 noalloc 
     rc
 }
 
+// The adapter calls this before entering guest code. The optional history
+// records private socket identities and lives only until the root reactor stops.
+@private_kernel
+pub fn hirsel_core_test_reactor(ctx: u64, report: u64) -> bool noalloc {
+    let mut ok = rt.load64(ctx + 472) == 0 && hirsel_core_direct_reactor(ctx, 2, 0) == 0
+    if ok {
+        let p = rt.atomic_load64(poll_location(ctx), Acquire)
+        let state = rt.borrow_mut(DirectPoll, p)
+        ok = state.backend == 2 && state.submitted == 0 && state.report == 0
+        if ok {
+            state.watches = pages(98304)
+            state.report = report
+        }
+    }
+    ok
+}
+
+// A fresh watch on the same live socket is not descriptor reuse. On
+// Linux, a different socket inode at the same fd proves reassignment.
+// Keep a bounded history keyed by fd and watch slot. Collisions evict a
+// witness but cannot produce one. The report never contains either fd or inode.
+@private_kernel
+fn poll_reuse(report: u64, watches: u64, identity: u64, fd: u64) noalloc {
+    let st = rt.stack_alloc(144, 8)
+    if c.hirsel_core_host_fstat(fd, st) == 0
+        && (rt.load32(st + 24 - 8 * rt.linux_arm64()) & 0xf000) == 0xc000 {
+        let inode = rt.load64(st + 8)
+        let slot = identity & 16383
+        let generation = identity >> 14
+        let record = watches + ((fd ^ (slot * 2654435761)) & 4095) * 24
+        let prior = rt.load64(record + 16)
+        if rt.load64(record) == fd
+            && rt.load64(record + 8) != inode
+            && (prior & 16383) == slot
+            && (prior >> 14) != 0
+            && (prior >> 14) < generation {
+            rt.store64(report + 8, slot)
+            rt.store64(report + 16, prior >> 14)
+            rt.store64(report + 24, generation)
+            rt.store64(report + 32, rt.load64(report + 32) + 1)
+        }
+        rt.store64(record, fd)
+        rt.store64(record + 8, inode)
+        rt.store64(record + 16, identity)
+    }
+}
+
 @private_kernel
 fn poll_register(
     ctx: u64,
@@ -254,6 +311,9 @@ fn poll_register(
                 w.member = member
                 state.fd = fd
                 state.identity = rt.load64(c.hirsel_core_reactor_find(r, state.token, 8))
+                if state.report != 0 {
+                    poll_reuse(state.report, state.watches, state.identity, fd)
+                }
                 state.submitted = state.submitted + 1
                 let n = poll_batch(p)
                 if state.thread == 0 && w.token != 0 {

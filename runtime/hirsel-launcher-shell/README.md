@@ -208,6 +208,36 @@ the read end at fd 7 and `HIRSEL_SECRET_RIGHTS=<launcher pid>:7`, the only
 form the Direct child accepts. Any other version, an empty descriptor or one
 over 64 KiB is refused before spawn.
 
+## Private Linux reactor test controls
+
+The test launcher accepts the following pair together, separate from guest
+arguments and grants. Direct removes both variables before guest entry.
+
+- `HIRSEL_TEST_REACTOR_MODE_V1=epoll` or `HIRSEL_TEST_REACTOR_MODE_V1=2`
+- `HIRSEL_TEST_REACTOR_REPORT_V1=.hirsel-test-<suffix>/report`
+
+Use a fresh, empty, owned 0700 directory under the test workspace. The same
+Landlock rules as the sweep reports apply. Darwin refuses this pair.
+Direct selects epoll before the guest starts and publishes the snapshot
+after the reactor thread joins. The report is exactly seven little-endian
+64-bit unsigned integers (56 bytes).
+
+| Offset | Field | Meaning |
+|---|---|---|
+| 0 | backend | 2 for epoll |
+| 8 | slot | Watch slot of the last witnessed reassignment |
+| 16 | previous_generation | Earlier generation on that slot and descriptor |
+| 24 | generation | Later generation on a different socket |
+| 32 | reused | Witnessed reassignments |
+| 40 | submitted | Successful watch submissions |
+| 48 | delivered | Results delivered to attached tickets |
+
+A witness requires the same descriptor number and watch slot, an increased
+generation and a different socket inode. Rearming a live socket leaves
+`reused` unchanged. The bounded history can evict earlier registrations.
+When no reassignment is witnessed, words at offsets 8 through 32 are zero.
+Descriptor numbers, inodes and host pointers stay private.
+
 ## Compiler compute units
 
 The private ABI03 table has 36 slots. Pass a 32-byte mutable buffer
