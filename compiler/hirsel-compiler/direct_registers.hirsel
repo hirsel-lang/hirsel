@@ -30,17 +30,281 @@ fn edge_preferences(b: ir.Body, names: u64, enabled: bool) -> List[u64] {
     take hints
 }
 
-fn preferred(hints: List[u64], x: u64, locs: List[machine.Loc]) -> Option[u8] {
+fn preferred(hints: List[u64], x: u64, locs: List[machine.Loc], limits: Limits) -> Option[u8] {
     if x < list.len(hints) && hints[x] < list.len(locs) {
         if let machine.Reg(r) = locs[hints[x]] {
             return Some(r)
         }
     }
+    if !list.is_empty(limits.arg) && limits.arg[x] < machine.ARGS {
+        return Some(machine.arg_reg(limits.arg[x]))
+    }
     None
 }
 
-fn available(across: List[bool], x: u64, r: u8) -> bool {
-    list.is_empty(across) || !across[x] || machine.preserved(r)
+// A local interval can borrow the status and parallel-move temporaries
+// between fixed-register operations. Other targets supply their own pools.
+type Limits {
+    across: List[bool],
+    region: List[u64],
+    cost: List[u64],
+    arg: List[u64],
+    opaque: bool
+}
+
+// Native selection can hold eleven simultaneous words before spilling.
+const LOCAL_SPAN: u64 = 2 * 11
+
+fn register_limits(b: ir.Body, mut f: frame.Frame, internal: bool) -> Limits {
+    let mut m = Limits(
+        across: ir.empty_list(),
+        region: ir.empty_list(),
+        cost: ir.empty_list(),
+        arg: ir.empty_list(),
+        opaque: false,
+    )
+    if !internal {
+        return take m
+    }
+    m.across = frame.native_homes(b, mut f)
+    let names = list.len(f.homes)
+    ir.fill(mut m.region, names, 0)
+    ir.fill(mut m.cost, names, 0)
+    ir.fill(mut m.arg, names, machine.ARGS)
+    let mut uses: List[u64] = ir.empty_list()
+    let mut defs: List[u64] = ir.empty_list()
+    for t in 0u64 .. list.len(b.blocks) {
+        let blk = b.blocks[t]
+        for j in 0u64 .. int.widen(blk.params.len) {
+            let x = ir.value_name(ir.param(b, t, j))
+            m.cost[x] += 1
+            if t == 0 {
+                m.arg[x] = j
+            }
+        }
+        let mut start = int.widen::[u32, u64](blk.insts.start) + 1
+        for k in int.widen(blk.insts.start) .. ir.end(blk.insts) {
+            let fixed = match b.insts[k] {
+                ir.Call(call: c) => {
+                    let call = b.calls[int.widen(c.id)]
+                    for j in 0u64 .. int.widen(call.args.len) {
+                        let x = match b.args[int.widen(call.args.start) + j] {
+                            ir.ByValue(v) => ir.value_name(v),
+                            ir.ByAddress(a) => ir.address_name(b, a),
+                        }
+                        if m.arg[x] == machine.ARGS {
+                            m.arg[x] = j
+                        }
+                    }
+                    if !is_direct(call.callee) {
+                        m.opaque = true
+                    }
+                    true
+                }
+                ir.Drop(..) => {
+                    m.opaque = true
+                    true
+                }
+                ir.Binary(
+                    op: op,
+                    ty: ty,
+                    ..,
+                ) => op == ir.Div
+                    || op == ir.Rem
+                    || op == ir.Shl
+                    || op == ir.Shr
+                    || (op == ir.Mul && ty == ir.U64),
+                _ => false,
+            }
+            ir.clear(mut uses)
+            ir.clear(mut defs)
+            ir.operands(b, b.insts[k], mut uses, mut defs)
+            for x in uses {
+                m.cost[x] += 1
+                // Keep both counters free across long aggregate transfers.
+                // Two operations per word cover one register-sized batch.
+                let first = m.region[x]
+                if fixed || first < start || first == NO_SPILL || k + 1 - first > LOCAL_SPAN {
+                    m.region[x] = NO_SPILL
+                }
+            }
+            for x in defs {
+                m.cost[x] += 1
+                // A use encountered before the definition is in another block.
+                m.region[x] = if fixed || m.region[x] != 0 {
+                    NO_SPILL
+                } else {
+                    k + 1
+                }
+            }
+            if fixed {
+                start = k + 2
+            }
+        }
+        ir.clear(mut uses)
+        ir.terminator_uses(b, t, mut uses)
+        for x in uses {
+            m.cost[x] += 1
+            m.region[x] = NO_SPILL
+        }
+    }
+    take m
+}
+
+fn is_direct(callee: ir.Callee) -> bool {
+    match callee {
+        ir.Direct(_) => true,
+        _ => false,
+    }
+}
+
+fn available(m: Limits, x: u64, r: u8) -> bool {
+    if !list.is_empty(m.across) && m.across[x] {
+        return machine.preserved(r)
+    }
+    if !list.is_empty(m.region) && (r == machine.RDX || r == machine.R11) {
+        return m.region[x] != 0 && m.region[x] != NO_SPILL
+    }
+    true
+}
+
+// Only the last definition with one use can go straight to the
+// accumulator. Earlier results may be destroyed by selector scratch.
+fn return_homes(b: ir.Body, m: Limits, mut h: Homes) {
+    for block in view b.blocks {
+        let ir.Return(r) = block.term else {
+            continue
+        }
+        if r.len != 1 || block.insts.len == 0 {
+            continue
+        }
+        let x = ir.value_name(b.pool[int.widen(r.start)])
+        if m.cost[x] != 2 {
+            continue
+        }
+        let result = match b.insts[ir.end(block.insts) - 1] {
+            ir.Read(result: v, ..)
+                | ir.Const(result: v, ..)
+                | ir.Locate(result: v, ..)
+                | ir.Binary(result: v, ..)
+                | ir.Compare(result: v, ..) => ir.value_name(v),
+            ir.Call(call: c) => {
+                let row = b.calls[int.widen(c.id)].results
+                if row.len != 1 {
+                    continue
+                }
+                ir.value_name(b.pool[int.widen(row.start)])
+            }
+            _ => continue,
+        }
+        if result == x {
+            h.locs[x] = machine.Reg(machine.RAX)
+        }
+    }
+}
+
+// Charge a save once per physical register, across disjoint intervals.
+// A call-crossing interval also avoids moving a value out of the volatile
+// pool at the call. Opaque calls already pay for every save. At a tie the
+// intervals share one spill word, avoiding all restores on other exits.
+fn price_saves(m: Limits, mut h: Homes) {
+    if m.opaque {
+        return
+    }
+    let mut cost: Inline[u64, 16] = [0; 16]
+    for x in 0u64 .. list.len(h.locs) {
+        if let machine.Reg(r) = h.locs[x] && machine.preserved(r) {
+            cost[int.widen(r)] += m.cost[x]
+            if !list.is_empty(m.across) && m.across[x] {
+                cost[int.widen(r)] += 1
+            }
+        }
+    }
+    let mut slot: Inline[u64, 16] = [0; 16]
+    for x in 0u64 .. list.len(h.locs) {
+        if let machine.Reg(r) = h.locs[x] && machine.preserved(r) {
+            let i: u64 = int.widen(r)
+            if cost[i] <= 2 {
+                if slot[i] == 0 {
+                    slot[i] = h.frame
+                    h.frame += 8
+                }
+                h.locs[x] = machine.Slot(slot[i])
+            }
+        }
+    }
+}
+
+// Read the original live rows, independently of capture's saved list,
+// across flags and home table. Failure-only roots occur in those rows too.
+pkg fn survives(b: ir.Body, live: liveness.Live, h: Homes) -> bool {
+    if list.len(h.locs) != live.names {
+        return false
+    }
+    let mut required: List[u64] = ir.empty_list()
+    ir.fill(mut required, live.words, 0)
+    let mut row = 0u64
+    for k in 0u64 .. list.len(b.insts) {
+        let mut direct = false
+        let mut results = ir.Range(start: 0, len: 0)
+        match b.insts[k] {
+            ir.Tick(..) => if b.task_base == 0 {
+                continue
+            },
+            ir.Call(call: id) => {
+                if ir.opens_handler(b, k) {
+                    continue
+                }
+                let call = b.calls[int.widen(id.id)]
+                results = call.results
+                direct = b.task_base == 0 && is_direct(call.callee)
+            }
+            _ => continue,
+        }
+        while row < list.len(live.sites) && live.sites[row] < k {
+            row += 1
+        }
+        if row >= list.len(live.sites) || live.sites[row] != k {
+            return false
+        }
+        for w in 0u64 .. live.words {
+            let mut bits = live.rows[row * live.words + w]
+            if bits == 0 {
+                continue
+            }
+            for j in int.widen(results.start) .. ir.end(results) {
+                let x = ir.value_name(b.pool[j])
+                if x / 64 == w {
+                    bits = bits & ~(1u64 << ir.narrow(x % 64))
+                }
+            }
+            if direct {
+                while bits != 0 {
+                    let x = w * 64 + int.widen(int.trailing_zeros(bits))
+                    if let machine.Reg(r) = h.locs[x] && !machine.preserved(r) {
+                        return false
+                    }
+                    bits = bits & (bits - 1)
+                }
+            } else {
+                required[w] = required[w] | bits
+            }
+        }
+    }
+    let mut offset = frame.HOMES
+    for x in 0u64 .. live.names {
+        if liveness.has(required, 0, x) {
+            if h.locs[x] != machine.Slot(offset) {
+                return false
+            }
+            offset += 8
+        } else if let machine.Slot(
+            off,
+        ) = h.locs[x] && (off <= h.status || off >= h.frame || off % 8 != 0) {
+            return false
+        }
+    }
+    h.status == offset && offset < h.frame
 }
 
 fn saved_moves(mut ops: List[machine.Op], saved: List[u8], size: u64, enter: bool) {
@@ -102,6 +366,8 @@ pkg fn native_selection(b: ir.Body) -> Result[(machine.Plan, Homes, liveness.Liv
         machine.R8,
         machine.R9,
         machine.RCX,
+        machine.RDX,
+        machine.R11,
         machine.RBX,
         machine.R12,
         machine.R13,
@@ -111,6 +377,6 @@ pkg fn native_selection(b: ir.Body) -> Result[(machine.Plan, Homes, liveness.Liv
     let mut h = take alloc
     let saved = native_saves(b, h)
     h.frame = align16(h.frame + list.len(saved) * 8)
-    let p = plan(b, h, false, 0, saved)?
+    let p = plan(b, h, false, 0, saved, true)?
     Ok((take p, take h, take live))
 }

@@ -476,7 +476,7 @@ fn allocate_sparse(
     starts: List[u64],
     status: u64,
     hints: List[u64],
-    across: List[bool],
+    limits: Limits,
 ) -> Homes {
     let names = live.names
     let spill_base = status + 8
@@ -502,7 +502,7 @@ fn allocate_sparse(
             match b.insts[k] {
                 ir.Call(call: id) => {
                     let internal = match b.calls[int.widen(id.id)].callee {
-                        ir.Direct(_) => !list.is_empty(across),
+                        ir.Direct(_) => !list.is_empty(limits.across),
                         _ => false,
                     }
                     if !internal {
@@ -638,9 +638,9 @@ fn allocate_sparse(
         let stop = hi[x]
         let mut chosen: Option[u64] = None
         if list.len(regs) > 0 && !crosses(clobbers, start, stop) {
-            let want = preferred(hints, x, locs)
+            let want = preferred(hints, x, locs, limits)
             for r in 0u64 .. list.len(regs) {
-                if reg_free[r] < start && available(across, x, regs[r]) {
+                if reg_free[r] < start && available(limits, x, regs[r]) {
                     if chosen == None || want == Some(regs[r]) {
                         chosen = Some(r)
                     }
@@ -691,7 +691,7 @@ fn allocate_dense(
     starts: List[u64],
     status: u64,
     hints: List[u64],
-    across: List[bool],
+    limits: Limits,
 ) -> Homes {
     let names = live.names
     let spill_base = status + 8
@@ -747,11 +747,11 @@ fn allocate_dense(
         }
         let mut chosen: Option[u8] = None
         if try_reg {
-            let want = preferred(hints, x, locs)
+            let want = preferred(hints, x, locs, limits)
             for r in 0u64 .. list.len(regs) {
                 let k: u64 = int.widen(regs[r])
                 if (taken[k / 64] & (1u64 << ir.narrow(k % 64))) == 0
-                    && available(across, x, regs[r]) {
+                    && available(limits, x, regs[r]) {
                     if chosen == None || want == Some(regs[r]) {
                         chosen = Some(regs[r])
                     }
@@ -816,18 +816,21 @@ fn allocation(
         return Error(Liveness)
     }
     let mut f = take captured
-    let across = if internal {
-        frame.native_homes(b, mut f)
-    } else {
-        ir.empty_list()
-    }
+    let limits = register_limits(b, mut f, internal)
     let starts = slot_starts(b)
     let status = f.size
     let hints = edge_preferences(b, names, coalesce)
-    let homes = if names > COLOR_LIMIT {
-        allocate_sparse(b, live, f, regs, take starts, status, hints, across)
+    let mut homes = if names > COLOR_LIMIT {
+        allocate_sparse(b, live, f, regs, take starts, status, hints, limits)
     } else {
-        allocate_dense(b, live, f, regs, take starts, status, hints, across)
+        allocate_dense(b, live, f, regs, take starts, status, hints, limits)
+    }
+    if internal {
+        return_homes(b, limits, mut homes)
+        price_saves(limits, mut homes)
+        if !survives(b, live, homes) {
+            return Error(Liveness)
+        }
     }
     Ok((take homes, take live))
 }
@@ -1713,7 +1716,7 @@ fn term_ops(
 // The machine plan of a body.
 pub fn select(b: ir.Body) -> Result[machine.Plan, SelectError] {
     let (h, _) = allocation(b, pool(), true, false)?
-    plan(b, h, false, 0, ir.empty_list())
+    plan(b, h, false, 0, ir.empty_list(), false)
 }
 
 // The machine plan of a body of contained code, which may call imports and refills a
@@ -1722,13 +1725,21 @@ pub fn select_contained(b: ir.Body, step_out: u32) -> Result[machine.Plan, Selec
     let (h0, _) = allocation(b, contained_pool(), false, false)?
     let mut h = h0
     h.frame = h.frame + import_out(b)
-    plan(b, h, true, step_out, ir.empty_list())
+    plan(b, h, true, step_out, ir.empty_list(), false)
 }
 
 pub fn selection(b: ir.Body) -> Result[(machine.Plan, Homes, liveness.Live), SelectError] {
     let (take homes, take live) = allocation(b, pool(), true, false)?
-    let p = plan(b, homes, false, 0, ir.empty_list())?
+    let p = plan(b, homes, false, 0, ir.empty_list(), false)?
     Ok((take p, take homes, take live))
+}
+
+fn keeps_status(b: ir.Body, k: u64) -> bool {
+    match b.insts[k] {
+        ir.Drop(..) => true,
+        ir.Call(..) => k < list.len(b.origins) && b.origins[k].cleaning,
+        _ => false,
+    }
 }
 
 fn plan(
@@ -1737,6 +1748,7 @@ fn plan(
     contained: bool,
     step_out: u32,
     saved: List[u8],
+    internal: bool,
 ) -> Result[machine.Plan, SelectError] {
     let n = list.len(b.blocks)
     let mut next = 1 + n
@@ -1749,9 +1761,19 @@ fn plan(
             ir.push(mut edge_mb, 0)
         }
     }
+    // A native frame only needs an initial zero when cleanup can keep a
+    // prior status. A failure exit without predecessors needs no epilogue.
+    let mut clear = !internal
+    let mut exits = !internal
     let mut fail_mb: List[u64] = ir.empty_list()
     for k in 0u64 .. list.len(b.insts) {
         if has_stub(b, k) {
+            if ir.fail_of(b, b.insts[k]) == None {
+                exits = true
+            }
+            if keeps_status(b, k) {
+                clear = true
+            }
             ir.push(mut fail_mb, next)
             next += 1
         } else {
@@ -1770,6 +1792,12 @@ fn plan(
     let mut param_homes: List[machine.Loc] = ir.empty_list()
     let mut body: List[u64] = ir.empty_list()
     for t in 0u64 .. n {
+        match b.blocks[t].term {
+            ir.Propagate | ir.Raise(cleanup: None, ..) => {
+                exits = true
+            }
+            _ => {}
+        }
         let start = list.len(param_homes)
         for p in 0u64 .. int.widen(b.blocks[t].params.len) {
             ir.push(mut param_homes, h.locs[ir.value_name(ir.param(b, t, p))])
@@ -1781,7 +1809,9 @@ fn plan(
     let mut ops: List[machine.Op] = ir.empty_list()
     ir.push(mut ops, machine.Enter(bytes: h.frame))
     saved_moves(mut ops, saved, h.frame, true)
-    ir.push(mut ops, machine.Status(code: 0))
+    if clear {
+        ir.push(mut ops, machine.Status(code: 0))
+    }
     let entry = params[0]
     if int.widen(entry.len) > machine.ARGS {
         return Error(UnsupportedTerm(block: 0))
@@ -1843,10 +1873,7 @@ fn plan(
                     },
                 ),
             ),
-            ir.Drop(..) => ir.push(mut ops, machine.KeepStatus),
-            ir.Call(..) if k < list.len(b.origins) && b.origins[k].cleaning => {
-                ir.push(mut ops, machine.KeepStatus)
-            }
+            _ if keeps_status(b, k) => ir.push(mut ops, machine.KeepStatus),
             _ => ir.push(
                 mut ops,
                 machine.Move(dst: machine.Slot(h.status), src: machine.Reg(machine.RDX)),
@@ -1858,12 +1885,14 @@ fn plan(
         ir.push(mut ops, machine.Jump(to: fail_target(bl, ir.fail_of(b, b.insts[k]))))
         ir.push(mut blocks, machine.MBlock(kind: machine.Fail(inst: k), ops: take ops))
     }
-    let mut ops: List[machine.Op] = ir.empty_list()
-    ir.push(mut ops, machine.Move(dst: machine.Reg(machine.RDX), src: machine.Slot(h.status)))
-    ir.push(mut ops, machine.Imm(dst: machine.RAX, bits: 0))
-    saved_moves(mut ops, saved, h.frame, false)
-    ir.push(mut ops, machine.Ret)
-    ir.push(mut blocks, machine.MBlock(kind: machine.Exit, ops: take ops))
+    if exits {
+        let mut ops: List[machine.Op] = ir.empty_list()
+        ir.push(mut ops, machine.Move(dst: machine.Reg(machine.RDX), src: machine.Slot(h.status)))
+        ir.push(mut ops, machine.Imm(dst: machine.RAX, bits: 0))
+        saved_moves(mut ops, saved, h.frame, false)
+        ir.push(mut ops, machine.Ret)
+        ir.push(mut blocks, machine.MBlock(kind: machine.Exit, ops: take ops))
+    }
     Ok(machine.Plan(
         sites: ir.dup(b.sites),
         blocks: take blocks,
