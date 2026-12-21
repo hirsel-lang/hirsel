@@ -1,9 +1,7 @@
 // Lowering of `match`: a switch on the subject's tag or value selects the arms whose
 // patterns name keys, the rest are tested in order, and each arm binds the parts it names.
 
-// A fresh subject that owns storage is held in slots for the enclosing scope, and its
-// bindings take their parts out of it; a subject that is an owning local gives up only
-// the parts its `take` bindings name.
+// An owning local gives up only the parts its `take` bindings name.
 fn takes_mut_bind(m: source.syntax.Module, name: u32, mutable: bool) -> bool {
     mutable && name >= 2 && check.spelled(m, name - 2, "take")
 }
@@ -67,6 +65,38 @@ fn pattern_lends_local(
         }
         _ => false,
     }
+}
+
+// A flat destructure installs every owner in a binding or in drop_omitted
+// before any user code can run. No residual subject needs a cleanup slot.
+fn consumes_subject(m: source.syntax.Module, c: check.Checked, p: source.syntax.PatId) -> bool {
+    let at: u64 = int.widen(p.index)
+    let ty = c.pat_ty[at]
+    if compact(c, ty) || types.held(c.tys, ty) != types.NO_TYPE {
+        return false
+    }
+    let fields = match source.syntax.pattern_of(m, p) {
+        source.syntax.Bind(..) => {
+            return c.pat_kind[at] == patterns.P_BIND
+                || c.pat_kind[at] == patterns.P_TAG
+                    && list.is_empty(types.payload(m, c.tys, c.field_ty, ty, c.pat_target[at]))
+        }
+        source.syntax.Ctor(fields: fs, ..) => {
+            if reader_fields(m, c, ty, c.pat_target[at]) != None {
+                return false
+            }
+            fs
+        }
+        source.syntax.TuplePattern(items: fs, ..) => fs,
+        _ => return false,
+    }
+    for i in check.low(fields) .. check.high(fields) {
+        let kind = c.pat_kind[int.widen(m.pat_fields[i].pattern.index)]
+        if kind != patterns.P_BIND && kind != patterns.P_WILD {
+            return false
+        }
+    }
+    true
 }
 
 fn match_expr(
@@ -135,7 +165,9 @@ fn match_expr(
             let Some(v) = value_at(m, c, mut l, m.args[i].value, PASS)? else {
                 return Ok(None)
             }
-            if l.owned { hold_temp(m, c, mut l, v, type_at(c, m.args[i].value)) }
+            if l.owned {
+                hold_temp(m, c, mut l, v, type_at(c, m.args[i].value))
+            }
             ir.extend(mut parts, v)
         }
         l.owned = false
@@ -161,6 +193,7 @@ fn match_expr(
     let mut v = held
     let mut own = 0u8
     let mut spilled = check.NONE
+    let mut consumed = false
     let mut subject = 0u64
     let lent_ok = view_ok_call(m, c, x)
     if lent_ok {
@@ -177,10 +210,21 @@ fn match_expr(
         }
     } else if needs_drop(m, c, mut l, st) {
         if l.owned {
-            spilled = spill(mut l, v, st)
             own = 1
-            for (w, n) in lent {
-                zero_part(mut l, spilled, 0, w, n)
+            consumed = !tried_owner && list.is_empty(lent) && types.held(c.tys, st) == types.NO_TYPE
+            for i in check.low(arms) .. check.high(arms) {
+                if !consumed
+                    || m.arms[i].guard != None
+                    || !consumes_subject(m, c, m.arms[i].pattern) {
+                    consumed = false
+                    break
+                }
+            }
+            if !consumed {
+                spilled = spill(mut l, v, st)
+                for (w, n) in lent {
+                    zero_part(mut l, spilled, 0, w, n)
+                }
             }
         } else if kind == check.LOCAL {
             let local: u64 = int.widen(c.target[int.widen(x.index)])
@@ -197,8 +241,12 @@ fn match_expr(
     if types.held(c.tys, st) != types.NO_TYPE {
         for i in check.low(arms) .. check.high(arms) {
             let pt = c.pat_ty[int.widen(m.arms[i].pattern.index)]
-            if pt == st { continue }
-            let Some(payload) = held_words(m, c, mut l, st, v, pt) else { return Error(holder_error(m, x)) }
+            if pt == st {
+                continue
+            }
+            let Some(payload) = held_words(m, c, mut l, st, v, pt) else {
+                return Error(holder_error(m, x))
+            }
             if let Some(base) = origin {
                 payload_origin = Some(boxed_place(m, c, mut l, x, base.local, v[0], st, pt)?)
             }
@@ -265,7 +313,16 @@ fn match_expr(
                         let b = block(mut l, 0)
                         l.cur = Some(b)
                         dispatch_run(
-                            c, mut l, key_pool, arm_keys, from, end, entries, mut dead, st, v,
+                            c,
+                            mut l,
+                            key_pool,
+                            arm_keys,
+                            from,
+                            end,
+                            entries,
+                            mut dead,
+                            st,
+                            v,
                         )
                         fails[idx] = b
                     }
@@ -297,7 +354,13 @@ fn match_expr(
         let keyed = key_of(c, p, st)
         if lent_ok {
             let pat: u64 = int.widen(p.index)
-            own = if spilled != check.NONE && c.pat_kind[pat] == patterns.P_TAG && c.pat_target[pat] == 1 { 1 } else { 0 }
+            own = if spilled != check.NONE
+                && c.pat_kind[pat] == patterns.P_TAG
+                && c.pat_target[pat] == 1 {
+                1
+            } else {
+                0
+            }
         }
         l.taken = ir.empty_list()
         if !tests[i].by_key {
@@ -328,7 +391,9 @@ fn match_expr(
         if l.cur != None {
             for q in 0u64 .. list.len(taken) {
                 let (local, offset, n_words) = taken[q]
-                zero_part(mut l, spilled, subject, offset, n_words)
+                if !consumed {
+                    zero_part(mut l, spilled, subject, offset, n_words)
+                }
                 hold_owner(mut l, local)
             }
             // Unbound parts of a tried local stay held with its spill.
@@ -482,7 +547,17 @@ fn try_map(
 ) -> Result[Values, String] {
     let vt = type_at(c, v)
     let lent_ok = view_ok_call(m, c, v)
-    let Some(r) = value_at(m, c, mut l, v, if lent_ok { PASS } else { OWN })? else {
+    let Some(r) = value_at(
+        m,
+        c,
+        mut l,
+        v,
+        if lent_ok {
+            PASS
+        } else {
+            OWN
+        },
+    )? else {
         return Ok(None)
     }
     let (ok, err, option, owned) = match c.tys[int.widen(vt)] {
@@ -503,7 +578,9 @@ fn try_map(
     let payload = slice(r, 1, words(m, c, err))
     let mapped = if c.kind[int.widen(e.index)] == check.CALL_VALUE {
         let ft = c.target[int.widen(e.index)]
-        let Some((_, result)) = types.callable_parts(c.tys, ft) else { return refuse(m, f, "invalid error mapper") }
+        let Some((_, result)) = types.callable_parts(c.tys, ft) else {
+            return refuse(m, f, "invalid error mapper")
+        }
         let callee = sub(m, c, mut l, f)?
         let home = Place(local: 0, at: None, offset: 0, byte: false)
         dispatch_value(m, c, mut l, result, ft, callee, [take payload], [home], [false])?
@@ -771,7 +848,11 @@ fn keyed_fail_target(
         }
     }
     if uniform {
-        return if single == check.NONE { fb } else { single }
+        return if single == check.NONE {
+            fb
+        } else {
+            single
+        }
     }
     let b = block(mut l, 0)
     l.cur = Some(b)
@@ -894,7 +975,13 @@ fn test_place(
             l.cur = Some(ok)
         }
         source.syntax.Scalar(..) => if !decided {
-            if ty == types.STRING || (match c.tys[int.widen(ty)] { types.ListOf(e) => e == types.U8, _ => false }) {
+            if ty == types.STRING
+                || (
+                    match c.tys[int.widen(ty)] {
+                        types.ListOf(e) => e == types.U8,
+                        _ => false
+                    }
+                ) {
                 let text = static_addr(mut l, check.static_address(c.pat_bits[at]) - check.STATIC)
                 let equal = same_list(mut l, v[0], text, 1)
                 let ok = block(mut l, 0)
@@ -935,7 +1022,16 @@ fn test_place(
                         let idx: u64 = int.widen(c.pat_field[f])
                         let q = m.pat_fields[f].pattern
                         let start = compact_add(mut l, v[1], 1)
-                        let part = compact_field(m, mut l, decl_unit, decl_fields, width, v, start, idx)?
+                        let part = compact_field(
+                            m,
+                            mut l,
+                            decl_unit,
+                            decl_fields,
+                            width,
+                            v,
+                            start,
+                            idx,
+                        )?
                         test_place(m, c, mut l, q, part, fail, false, 0, 0, None)?
                     }
                 }
@@ -1052,19 +1148,25 @@ fn take_iteration(
     if !needs_drop(m, c, mut l, ty) {
         return test(m, c, mut l, pt, row, never, true, 0, 0)
     }
-    let storage = spill(mut l, row, ty)
+    let storage = if consumes_subject(m, c, pt) {
+        check.NONE
+    } else {
+        spill(mut l, row, ty)
+    }
     l.taken = ir.empty_list()
     test(m, c, mut l, pt, row, never, true, 1, 0)?
     let taken = replace(mut l.taken, ir.empty_list())
     for (local, offset, width) in taken {
-        zero_part(mut l, storage, 0, offset, width)
+        if storage != check.NONE {
+            zero_part(mut l, storage, 0, offset, width)
+        }
         hold_owner(mut l, local)
     }
     drop_omitted(m, c, mut l, pt, row, storage, ir.empty_list())
     Ok(())
 }
 
-// Release the fields that whole destructure `p` of the subject `v`, spilled at `spilled`,
+// Release the fields that whole destructure `p` of the subject `v`
 // does not name, in declaration order (ownership.md T3.7). A failed release goes on to
 // the next omitted field, then to the fields the pattern bound.
 fn drop_omitted(
@@ -1119,7 +1221,9 @@ fn drop_omitted(
         if !named[i] && !borrowed && !lends && needs_drop(m, c, mut l, ps[i]) {
             ir.push(mut parts, slice(v, w, n))
             ir.push(mut kinds, ps[i])
-            zero_part(mut l, spilled, 0, w, n)
+            if spilled != check.NONE {
+                zero_part(mut l, spilled, 0, w, n)
+            }
         }
         w += n
     }

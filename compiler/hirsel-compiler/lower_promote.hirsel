@@ -21,11 +21,30 @@ type PrFlow {
 }
 
 pkg fn promote(b: ir.Body) -> Option[ir.Body] {
+    // Raw graphs may redefine a name. Renaming a load to its source
+    // requires the same definition to persist at every later use.
+    let mut defs: List[u64] = ir.empty_list()
+    let uses = pr_count(b, mut defs)
+    for blk in b.blocks {
+        for i in int.widen(blk.params.start) .. ir.end(blk.params) {
+            ir.push(mut defs, ir.value_name(b.pool[i]))
+        }
+    }
+    let mut seen: List[bool] = ir.empty_list()
+    ir.fill(mut seen, ir.names(b), false)
+    for d in defs {
+        if seen[d] {
+            return None
+        }
+        seen[d] = true
+    }
     let mut w = ir.dup(b)
-    let threaded = pr_thread(mut w)
+    let threaded = pr_thread(mut w, uses)
     let promoted = pr_promote(mut w)
+    let forwarded = pr_local_slots(mut w)
     let reused = pr_reuse(mut w)
-    if threaded || promoted || reused {
+    let trimmed = pr_trim(mut w)
+    if threaded || promoted || forwarded || reused || trimmed {
         Some(w)
     } else {
         None
@@ -112,12 +131,16 @@ fn pr_flow(b: ir.Body) -> Option[PrFlow] {
     ))
 }
 
-// How many times each value is used, counting every address's operands once more.
+// Count name uses, counting every address's operands once more.
 fn pr_uses(b: ir.Body) -> List[u64] {
-    let mut count: List[u64] = ir.empty_list()
-    ir.fill(mut count, int.widen(b.values), 0)
-    let mut uses: List[u64] = ir.empty_list()
     let mut defs: List[u64] = ir.empty_list()
+    pr_count(b, mut defs)
+}
+
+fn pr_count(b: ir.Body, mut defs: List[u64]) -> List[u64] {
+    let mut count: List[u64] = ir.empty_list()
+    ir.fill(mut count, ir.names(b), 0)
+    let mut uses: List[u64] = ir.empty_list()
     for inst in b.insts {
         ir.operands(b, inst, mut uses, mut defs)
     }
@@ -145,11 +168,10 @@ fn pr_param_index(b: ir.Body, t: u64, v: ir.ValueId) -> u64 {
     PR_NONE
 }
 
-fn pr_thread(mut w: ir.Body) -> bool {
+fn pr_thread(mut w: ir.Body, uses: List[u64]) -> bool {
     let Some(f) = pr_flow(w) else {
         return false
     }
-    let uses = pr_uses(w)
     let mut consts: Map[u32, u64] = map.new()
     for inst in w.insts {
         if let ir.Const(result: r, bits: bits) = inst {
@@ -248,16 +270,19 @@ fn pr_bypass(mut w: ir.Body, edge: ir.Edge, t: u64, to: ir.EdgeId) -> ir.Edge {
     ir.Edge(target: d.target, args: ir.Range(start: ir.narrow(start), len: d.args.len))
 }
 
-// The slot each address names whole, or PR_NONE; slots past `slot_words` hold one word.
+fn pr_slots(b: ir.Body) -> u64 {
+    let end = slot_bound(b)
+    if end > list.len(b.slot_words) {
+        end
+    } else {
+        list.len(b.slot_words)
+    }
+}
+
 // Fields of a slot lie in the slots below it, so an address that leaves the
 // plain whole-slot accesses exposes its slot and every lower one.
 fn pr_candidates(b: ir.Body, mut slot_of: List[u64]) -> List[bool] {
-    let mut slots = list.len(b.slot_words)
-    for row in b.addresses {
-        if let ir.SlotBase(s) = row.base && int.widen(s.id) + 1 > slots {
-            slots = int.widen(s.id) + 1
-        }
-    }
+    let slots = pr_slots(b)
     let mut good: List[bool] = ir.empty_list()
     ir.fill(mut good, slots, true)
     for s in 0u64 .. list.len(b.slot_words) {
@@ -932,4 +957,302 @@ fn pr_reuse(mut w: ir.Body) -> bool {
 fn pr_first(seen: (u64, u64, bool)) -> u64 {
     let (value, _, _) = seen
     value
+}
+
+// Even an address-taken slot has a known value between consecutive accesses
+// in one block. A call, possible alias or exceptional exit ends the proof.
+// Keep the original SSA word instead of loading the copy back from the frame.
+fn pr_local_slots(mut w: ir.Body) -> bool {
+    let n = pr_slots(w)
+    if n == 0 {
+        return false
+    }
+    let mut last: List[u64] = ir.empty_list()
+    ir.fill(mut last, n, PR_NONE)
+    let mut to: List[u64] = ir.empty_list()
+    pr_grow(mut to, int.widen(w.values))
+    let mut gone: List[bool] = ir.empty_list()
+    ir.fill(mut gone, list.len(w.insts), false)
+    let mut changed = false
+    for blk in w.blocks {
+        let mut start: u64 = int.widen(blk.insts.start)
+        for k in start .. ir.end(blk.insts) {
+            let a = match w.insts[k] {
+                ir.Read(address: a, ..) | ir.Store(address: a, ..) => a,
+                ir.Const(..) | ir.Compare(..) | ir.Binary(fail: None, ..) => continue,
+                ir.Place(address: a, fail: None) if pr_plain(w, a) => continue,
+                _ => {
+                    start = k + 1
+                    continue
+                }
+            }
+            let row = w.addresses[int.widen(a.id)]
+            let ir.SlotBase(slot) = row.base else {
+                start = k + 1
+                continue
+            }
+            if row.steps.len != 0 {
+                start = k + 1
+                continue
+            }
+            let s: u64 = int.widen(slot.id)
+            let prev = last[s]
+            if prev != PR_NONE && prev >= start {
+                if let ir.Read(result: r, ..) = w.insts[k] {
+                    let v = match w.insts[prev] {
+                        ir.Store(value: x, ..) | ir.Read(result: x, ..) => x,
+                        _ => fail("missing slot access"),
+                    }
+                    to[ir.value_name(r)] = ir.value_name(pr_v(to, v))
+                    gone[k] = true
+                    changed = true
+                    continue
+                }
+                // Any intervening reads now use the earlier store's operand.
+                if let ir.Store(..) = w.insts[prev] {
+                    gone[prev] = true
+                    changed = true
+                }
+            }
+            last[s] = k
+        }
+    }
+    if changed {
+        pr_apply(mut w, to, gone)
+    }
+    changed
+}
+
+fn pr_plain(b: ir.Body, a: ir.AddressId) -> bool {
+    let row = b.addresses[int.widen(a.id)]
+    if let ir.SlotBase(_) = row.base {
+        return row.steps.len == 0
+    }
+    false
+}
+
+// A join only needs the words its continuation reads. Copy the kept
+// positions to new spans because the input pool ranges may overlap.
+fn pr_keep(mut pool: List[ir.ValueId], uses: List[u64], ps: ir.Range, args: ir.Range) -> ir.Range {
+    let start = list.len(pool)
+    for i in 0u64 .. int.widen(args.len) {
+        if uses[ir.value_name(pool[int.widen(ps.start) + i])] != 0 {
+            let v = pool[int.widen(args.start) + i]
+            ir.push(mut pool, v)
+        }
+    }
+    ir.Range(start: ir.narrow(start), len: ir.narrow(list.len(pool) - start))
+}
+
+fn pr_trim(mut w: ir.Body) -> bool {
+    let mut uses = pr_uses(w)
+    let mut trim: List[bool] = ir.empty_list()
+    ir.fill(mut trim, list.len(w.blocks), false)
+    let mut changed = false
+    for t in 1u64 .. list.len(w.blocks) {
+        let ps = w.blocks[t].params
+        for i in int.widen(ps.start) .. ir.end(ps) {
+            if uses[ir.value_name(w.pool[i])] == 0 {
+                trim[t] = true
+                changed = true
+                break
+            }
+        }
+    }
+    if changed {
+        for e in 0u64 .. list.len(w.edges) {
+            let edge = w.edges[e]
+            let t: u64 = int.widen(edge.target.id)
+            let ps = w.blocks[t].params
+            if !trim[t] {
+                continue
+            }
+            w.edges[e].args = pr_keep(mut w.pool, uses, ps, edge.args)
+        }
+        for t in 1u64 .. list.len(w.blocks) {
+            if trim[t] {
+                let ps = w.blocks[t].params
+                w.blocks[t].params = pr_keep(mut w.pool, uses, ps, ps)
+            }
+        }
+        uses = pr_uses(w)
+    }
+    // Keep bounds checks and indirect reads. Trim dead padding constants
+    // in task bodies only, preserving the layout of serial arithmetic loops.
+    let mut gone: List[bool] = ir.empty_list()
+    ir.fill(mut gone, list.len(w.insts), false)
+    let mut removed = false
+    let mut k = list.len(w.insts)
+    while k > 0 {
+        k -= 1
+        match w.insts[k] {
+            ir.Const(result: v, ..) if w.task_base != 0 && uses[ir.value_name(v)] == 0 => {},
+            ir.Read(result: v, address: a) if uses[ir.value_name(v)] == 0 && pr_plain(w, a) => {
+                uses[ir.address_name(w, a)] -= 1
+            }
+            ir.Place(
+                address: a,
+                fail: None,
+            ) if uses[ir.address_name(w, a)] == 0 && pr_plain(w, a) => {},
+            _ => continue,
+        }
+        gone[k] = true
+        removed = true
+    }
+    if removed {
+        pr_apply(mut w, ir.empty_list(), gone)
+    }
+    changed || removed
+}
+
+// A freshly settled owner can be moved straight into another call. If its
+// entire lifetime fits between two possible exits, even the failure cleanup
+// sees only the cleared words. Use the original allocation boundaries here,
+// before destination forwarding can reuse or renumber the slots.
+fn retire_slots(mut b: ir.Body, settled: List[(u32, u64)], releases: List[(u64, u32, u64)]) {
+    let n = list.len(settled)
+    let mut group: List[u64] = ir.empty_list()
+    let mut current: List[u64] = ir.empty_list()
+    let mut segment: List[u64] = ir.empty_list()
+    let mut keep: List[bool] = ir.empty_list()
+    let mut cleanup: List[u64] = ir.empty_list()
+    let mut zero: List[bool] = ir.empty_list()
+    ir.fill(mut group, slot_bound(b), n)
+    ir.fill(mut current, list.len(group), PR_NONE)
+    ir.fill(mut segment, n, PR_NONE)
+    ir.fill(mut keep, n, false)
+    ir.fill(mut cleanup, list.len(b.calls), n)
+    ir.fill(mut zero, int.widen(b.values), false)
+    for i in 0u64 .. n {
+        let (top, width) = settled[i]
+        if int.widen(top) >= list.len(group) {
+            return
+        }
+        for j in 0u64 .. width {
+            group[int.widen(top) - j] = i
+        }
+    }
+    let mut uses = pr_uses(b)
+    for (id, slot, width) in releases {
+        let i = group[int.widen(slot)]
+        if i == n || settled[i] != (slot, width) {
+            continue
+        }
+        let row = b.calls[id]
+        let ir.ByAddress(a) = b.args[int.widen(row.args.start)] else {
+            return
+        }
+        if uses[ir.address_name(b, a)] == 0 {
+            return
+        }
+        uses[ir.address_name(b, a)] -= 1
+        cleanup[id] = i
+    }
+    let mut to: List[u64] = ir.empty_list()
+    pr_grow(mut to, int.widen(b.values))
+    for blk in b.blocks {
+        let mut start: u64 = int.widen(blk.insts.start)
+        for k in start .. ir.end(blk.insts) {
+            let a = match b.insts[k] {
+                ir.Read(address: a, ..) | ir.Store(address: a, ..) => a,
+                ir.Const(result: v, bits: bits) => {
+                    zero[ir.value_name(v)] = bits == 0
+                    continue
+                }
+                ir.Compare(..) | ir.Binary(fail: None, ..) | ir.Place(fail: None, ..) => continue,
+                _ => {
+                    start = k + 1
+                    continue
+                }
+            }
+            let Some(s) = addr_slot(b, a) else {
+                continue
+            }
+            let slot: u64 = int.widen(s)
+            let i = group[slot]
+            if i == n {
+                continue
+            }
+            uses[ir.address_name(b, a)] -= 1
+            if segment[i] == PR_NONE {
+                segment[i] = start
+            }
+            if segment[i] != start {
+                keep[i] = true
+            }
+            match b.insts[k] {
+                ir.Store(value: v, ..) => {
+                    current[slot] = ir.value_name(v)
+                }
+                ir.Read(result: r, ..) => {
+                    if current[slot] == PR_NONE {
+                        keep[i] = true
+                    } else {
+                        to[ir.value_name(r)] = current[slot]
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    // A locate, partial access, or any other address use exposes the group.
+    for a in 0u64 .. list.len(b.addresses) {
+        let row = b.addresses[a]
+        if let ir.SlotBase(s) = row.base {
+            let i = group[int.widen(s.id)]
+            if i != n && (row.steps.len != 0 || uses[int.widen(b.values) + a] != 0) {
+                keep[i] = true
+            }
+        }
+    }
+    for i in 0u64 .. n {
+        let (top, width) = settled[i]
+        for j in 0u64 .. width {
+            let v = current[int.widen(top) - j]
+            if v == PR_NONE || !zero[v] {
+                keep[i] = true
+            }
+        }
+    }
+    if !list.contains(keep, false) {
+        return
+    }
+    let mut gone: List[bool] = ir.empty_list()
+    ir.fill(mut gone, list.len(b.insts), false)
+    for k in 0u64 .. list.len(b.insts) {
+        let i = match b.insts[k] {
+            ir.Place(address: a, fail: None)
+                | ir.Store(address: a, ..)
+                | ir.Read(address: a, ..) => {
+                let Some(slot) = addr_slot(b, a) else {
+                    continue
+                }
+                group[int.widen(slot)]
+            }
+            ir.Call(call: id) => cleanup[int.widen(id.id)],
+            _ => continue,
+        }
+        if i != n && !keep[i] {
+            gone[k] = true
+        } else if let ir.Read(result: r, ..) = b.insts[k] {
+            to[ir.value_name(r)] = ir.value_name(r)
+        }
+    }
+    pr_apply(mut b, to, gone)
+    let mut calls: List[ir.CallRow] = ir.empty_list()
+    let mut args: List[ir.Arg] = ir.empty_list()
+    for k in 0u64 .. list.len(b.insts) {
+        if let ir.Call(call: id) = b.insts[k] {
+            let mut row = b.calls[int.widen(id.id)]
+            let start: u32 = ir.narrow(list.len(args))
+            for j in int.widen(row.args.start) .. ir.end(row.args) {
+                ir.push(mut args, b.args[j])
+            }
+            row.args.start = start
+            b.insts[k] = ir.Call(call: ir.CallId(id: ir.narrow(list.len(calls))))
+            ir.push(mut calls, row)
+        }
+    }
+    b.calls = take calls
+    b.args = take args
 }
