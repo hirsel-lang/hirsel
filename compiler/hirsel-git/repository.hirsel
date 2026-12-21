@@ -31,17 +31,13 @@ fn oid(width: u64, value: String) -> bool {
 }
 
 pub fn valid_ref(name: String) -> bool {
-    if !string.starts_with(name, "refs/")
-        || !std.path.is_valid(name)
-        || string.contains(name, "..")
-        || string.contains(name, "@{")
-        || string.contains(name, "/.")
-        || string.ends_with(name, ".")
-        || string.contains(name, ".lock/")
-        || string.ends_with(name, ".lock") {
+    if !string.starts_with(name, "refs/") {
         return false
     }
-    for b in string.as_bytes(name) {
+    let raw = string.as_bytes(name)
+    let mut previous = b'/'
+    for i in 5u64 .. list.len(raw) {
+        let b = raw[i]
         if b <= 32
             || b == 127
             || b == b'~'
@@ -53,8 +49,14 @@ pub fn valid_ref(name: String) -> bool {
             || b == b'\\' {
             return false
         }
+        if b == b'/' && (previous == b'/' || list.slice(raw, i - 5, i) == b".lock")
+            || b == b'.' && (previous == b'/' || previous == b'.')
+            || b == b'{' && previous == b'@' {
+            return false
+        }
+        previous = b
     }
-    true
+    previous != b'/' && previous != b'.' && !string.ends_with(name, ".lock")
 }
 
 fn private_ref(name: String) -> bool {
@@ -64,17 +66,51 @@ fn private_ref(name: String) -> bool {
         || string.starts_with(name, "refs/worktree/")
 }
 
-fn packed_refs(repo: Repository) -> Result[Map[String, object.Id], String] waits {
-    let mut refs: Map[String, object.Id] = map.new()
+type PackedRefs {
+    raw: String,
+    entries: List[(u64, u64)],
+}
+
+fn packed_name(rows: PackedRefs, i: u64) -> View[String] in rows {
+    let (a, b) = rows.entries[i]
+    string.slice(rows.raw, a, b)
+}
+
+fn packed_hex(rows: PackedRefs, width: u64, i: u64) -> View[String] in rows {
+    let end = rows.entries[i].0 - 1
+    string.slice(rows.raw, end - 2 * width, end)
+}
+
+fn packed_start(rows: PackedRefs, name: String) -> u64 {
+    let mut lo = 0u64
+    let mut hi = list.len(rows.entries)
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if order.compare(packed_name(rows, mid), name) == Less {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+fn packed_refs(repo: Repository) -> Result[PackedRefs, String] waits {
     let mut packed = string.new()
     match std.file.read_string_bounded(repo.common, mut packed, "packed-refs", OBJECT_LIMIT) {
-        Error(ReadError(Io(NotFound))) => return Ok(take refs),
+        Error(ReadError(Io(NotFound))) => return Ok(PackedRefs(raw: "", entries: [])),
         Error(_) => return Error("cannot read Git packed references"),
         Ok(()) => (),
     }
+    let mut entries: List[
+        (u64, u64),
+    ] = list.with_capacity(string.byte_len(packed) / (repo.width * 2 + 8))
     let mut at = 0u64
     let mut peelable = false
+    let mut sorted = true
+    let mut buf: Bytes = list.with_capacity(repo.width)
     while let Some((line, next)) = string.next_line(packed, at) {
+        let start = at
         at = next
         if string.starts_with(line, "#") {
             peelable = false
@@ -90,22 +126,42 @@ fn packed_refs(repo: Repository) -> Result[Map[String, object.Id], String] waits
         let Some((id, key)) = string.split_once(line, " ") else {
             return Error("invalid packed Git reference")
         }
-        let Some(take value) = object.parse(repo.format, id) else {
+        list.clear(mut buf)
+        if string.byte_len(id) != repo.width * 2
+            || !std.hex.decode(mut buf, string.as_bytes(id))
+            || !valid_ref(key) {
             return Error("invalid packed Git reference \(key)")
         }
-        if !valid_ref(key) || map.contains(refs, key) {
-            return Error("invalid packed Git reference \(key)")
+        if sorted && !list.is_empty(entries) {
+            let (a, b) = entries[list.len(entries) - 1]
+            sorted = order.compare(string.slice(packed, a, b), key) == Less
         }
-        map.insert(mut refs, clone(key), take value)
+        list.push(mut entries, (start + repo.width * 2 + 1, start + string.byte_len(line)))
         peelable = true
     }
-    Ok(take refs)
+    if !sorted {
+        list.sort_stable(
+            mut entries,
+            scoped fn(a: (u64, u64), b: (u64, u64)) -> Order {
+                order.compare(string.slice(packed, a.0, a.1), string.slice(packed, b.0, b.1))
+            },
+        )
+        for i in 1u64 .. list.len(entries) {
+            let (a, b) = entries[i - 1]
+            let (c, d) = entries[i]
+            let key = string.slice(packed, c, d)
+            if string.slice(packed, a, b) == key {
+                return Error("invalid packed Git reference \(key)")
+            }
+        }
+    }
+    Ok(PackedRefs(raw: take packed, entries: take entries))
 }
 
 fn ref_value(
     repo: Repository,
     path: String,
-    mut packed: Option[Map[String, object.Id]],
+    mut packed: Option[PackedRefs],
 ) -> Result[Option[String], String] waits {
     if path != "HEAD" && !valid_ref(path) {
         return Error("invalid Git reference")
@@ -136,7 +192,7 @@ fn ref_value(
 fn packed_value(
     repo: Repository,
     path: String,
-    mut packed: Option[Map[String, object.Id]],
+    mut packed: Option[PackedRefs],
 ) -> Result[Option[String], String] waits {
     if private_ref(path) {
         return Ok(None)
@@ -145,15 +201,18 @@ fn packed_value(
         packed = Some(packed_refs(repo)?)
     }
     if let Some(rows) = view packed {
-        if let Some(id) = map.get(rows, path) {
-            return Ok(Some(object.hex(id)))
+        let i = packed_start(rows, path)
+        if i < list.len(rows.entries) && packed_name(rows, i) == path {
+            let mut id = clone(packed_hex(rows, repo.width, i))
+            string.make_ascii_lower(mut id)
+            return Ok(Some(take id))
         }
     }
     Ok(None)
 }
 
 pub fn direct(repo: Repository, name: String) -> Result[Option[object.Id], String] waits {
-    let mut packed: Option[Map[String, object.Id]] = None
+    let mut packed: Option[PackedRefs] = None
     let Some(raw) = ref_value(repo, name, mut packed)? else {
         return Ok(None)
     }
@@ -167,7 +226,7 @@ fn follow_ref(
     repo: Repository,
     name: String,
     recurse: bool,
-    mut packed: Option[Map[String, object.Id]],
+    mut packed: Option[PackedRefs],
 ) -> Result[(String, Option[String]), String] waits {
     let mut path = clone(name)
     for _ in 0u64 .. 16 {
@@ -192,7 +251,7 @@ fn follow_ref(
 fn ref_id(
     repo: Repository,
     name: String,
-    mut packed: Option[Map[String, object.Id]],
+    mut packed: Option[PackedRefs],
 ) -> Result[Option[String], String] waits {
     let (_, take id) = follow_ref(repo, name, true, mut packed)?
     Ok(take id)
@@ -203,7 +262,7 @@ pub fn symbolic_target(
     name: String,
     recurse: bool,
 ) -> Result[Option[String], String] waits {
-    let mut packed: Option[Map[String, object.Id]] = None
+    let mut packed: Option[PackedRefs] = None
     let (take target, id) = follow_ref(repo, name, recurse, mut packed)?
     if target == name && id == None && name == "HEAD" {
         return Error("missing Git HEAD")
@@ -217,7 +276,7 @@ pub fn symbolic_target(
 fn named_ref_exists(
     repo: Repository,
     name: String,
-    mut packed: Option[Map[String, object.Id]],
+    mut packed: Option[PackedRefs],
 ) -> Result[bool, String] waits {
     let dir = if private_ref(name) {
         repo.head
@@ -246,7 +305,7 @@ pub fn short_ref(repo: Repository, name: String) -> Result[String, String] waits
     if !valid_ref(name) {
         return Error("invalid Git reference")
     }
-    let mut packed: Option[Map[String, object.Id]] = None
+    let mut packed: Option[PackedRefs] = None
     for (
         prefix,
         suffix,
@@ -291,7 +350,7 @@ fn loose_refs(
     dir: Dir,
     root: String,
     prefix: String,
-    mut packed: Option[Map[String, object.Id]],
+    mut packed: Option[PackedRefs],
     mut names: Map[String, object.Id],
 ) -> Result[(), String] waits {
     let mut walker = std.dir.walk(dir, Some(clone(root)))
@@ -330,15 +389,29 @@ fn loose_refs(
 }
 
 fn references(repo: Repository, root: String) -> Result[Map[String, object.Id], String] waits {
-    let rows = packed_refs(repo)?
+    let mut packed = Some(packed_refs(repo)?)
+    references_from(repo, root, mut packed)
+}
+
+fn references_from(
+    repo: Repository,
+    root: String,
+    mut packed: Option[PackedRefs],
+) -> Result[Map[String, object.Id], String] waits {
     let prefix = "\(root)/"
     let mut names: Map[String, object.Id] = map.new()
-    for (path, raw) in rows {
-        if let Some(name) = string.strip_prefix(path, prefix) && !private_ref(path) {
-            map.insert(mut names, clone(name), clone(raw))
+    if let Some(rows) = view packed {
+        for i in packed_start(rows, prefix) .. list.len(rows.entries) {
+            let path = packed_name(rows, i)
+            let Some(name) = string.strip_prefix(path, prefix) else {
+                break
+            }
+            if !private_ref(path) {
+                let id = option.unwrap(object.parse(repo.format, packed_hex(rows, repo.width, i)))
+                map.insert(mut names, clone(name), take id)
+            }
         }
     }
-    let mut packed = Some(take rows)
     loose_refs(repo, repo.common, root, prefix, mut packed, mut names)?
     if root == "refs" {
         for private in ["refs/bisect", "refs/worktree", "refs/rewritten"] {
@@ -349,7 +422,10 @@ fn references(repo: Repository, root: String) -> Result[Map[String, object.Id], 
 }
 
 pub fn tags(repo: Repository) -> Result[List[Tag], String] waits {
-    let names = references(repo, "refs/tags")?
+    Ok(sorted_tags(references(repo, "refs/tags")?))
+}
+
+fn sorted_tags(take names: Map[String, object.Id]) -> List[Tag] {
     let mut result: List[Tag] = []
     for (name, id) in names {
         list.push(mut result, Tag(name: clone(name), id: clone(id)))
@@ -360,16 +436,24 @@ pub fn tags(repo: Repository) -> Result[List[Tag], String] waits {
             order.compare(a.name, b.name)
         },
     )
-    Ok(take result)
+    take result
 }
 
 fn resolve(mut repo: Repository, name: String) -> Result[String, String] waits {
+    let mut packed: Option[PackedRefs] = None
+    resolve_from(mut repo, name, mut packed)
+}
+
+fn resolve_from(
+    mut repo: Repository,
+    name: String,
+    mut packed: Option[PackedRefs],
+) -> Result[String, String] waits {
     if oid(repo.width, name) {
         let mut canonical = clone(name)
         string.make_ascii_lower(mut canonical)
         return Ok(take canonical)
     }
-    let mut packed: Option[Map[String, object.Id]] = None
     if name == "HEAD" || string.starts_with(name, "refs/") {
         if let Some(take value) = ref_id(repo, name, mut packed)? {
             return Ok(take value)
@@ -1241,8 +1325,14 @@ pub fn related_tags(
     negate: bool,
     names: List[String],
 ) -> Result[List[Tag], String] waits {
-    let all = tags(repo)?
-    if let Some((graph, tip)) = indexed_tip(mut repo, name)? {
+    let mut packed = Some(packed_refs(repo)?)
+    let all = sorted_tags(references_from(repo, "refs/tags", mut packed)?)
+    let revision = if string.contains(name, "^") || string.contains(name, "~") {
+        clone(name)
+    } else {
+        resolve_from(mut repo, name, mut packed)?
+    }
+    if let Some((graph, tip)) = indexed_tip(mut repo, revision)? {
         if let Some(take filtered) = indexed_tags(graph, tip, relation, negate, names, all) {
             return Ok(take filtered)
         }
@@ -1251,10 +1341,10 @@ pub fn related_tags(
     let mut graph = Ancestry(roots: map.new(), known: map.new())
     match relation {
         Merged => {
-            seen = ancestors(mut repo, name)?
+            seen = ancestors(mut repo, revision)?
         },
         Contains => {
-            graph = ancestry(mut repo, name)?
+            graph = ancestry(mut repo, revision)?
         },
     }
     let mut out: List[Tag] = []
