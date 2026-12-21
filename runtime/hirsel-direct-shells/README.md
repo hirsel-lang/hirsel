@@ -162,7 +162,7 @@ Run the HTTP/1 laws with a CLI built with the Sim shell under test.
 Twenty laws use simulated I/O. The TCP FIN and duplex cases use live loopback.
 
 ```sh
-"$cli" test core/std/tests --all --filter local/http_direct@1/ --backend direct \
+"$cli" test core/std/tests --all --filter local/stdtests@1/ --backend direct \
     --grant Tasks --grant Clock --grant Net --rerun -j 2 --test-timeout 300
 ```
 

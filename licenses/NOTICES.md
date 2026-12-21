@@ -11,7 +11,9 @@ upstream license texts under the bundle's `notices/` directory; see
 
 | Source | Adapted | Where in this tree | Upstream revision | License |
 |---|---|---|---|---|
-| web-platform-tests | EventSource split byte order mark and unfinished event at EOF | `core/std/tests/direct_http/eventsource.hirsel` | web-platform-tests/wpt `ac78b567f5404b6f2dc0418ea380af3946a47fca` | BSD-3-Clause, `core/std/tests/vectors/wpt-LICENSE` |
+| web-platform-tests | EventSource split byte order mark and unfinished event at EOF | `core/std/tests/sse.hirsel` | web-platform-tests/wpt `ac78b567f5404b6f2dc0418ea380af3946a47fca` | BSD-3-Clause, `core/std/tests/vectors/wpt-LICENSE` |
+| json-canonicalization | RFC 8785 `testdata/input`/`output` files and the README IEEE 754 number samples | `core/std/tests/json_canonicalization_laws.hirsel` | cyberphone/json-canonicalization `32a48195b9b20fe67b1795e39e4509f14d860b45` | Apache-2.0, `core/std/tests/vectors/json-canonicalization-LICENSE` |
+| json-patch-tests | RFC 6902 `tests.json` and `spec_tests.json` cases | `core/std/tests/json_patch_tests_laws.hirsel` | json-patch/json-patch-tests `2a928f9044aad35c74e2788d498bcf2c6b91adea` | Apache-2.0, `core/std/tests/vectors/json-patch-tests-LICENSE` |
 | llhttp | `test/response/pipelining.md` response boundaries and unfinished body | `core/std/tests/direct_http/pipelining.hirsel` | nodejs/llhttp `485eb19ecd469c37e40e3d5ae444415c7c4b2eae` | MIT, `core/std/tests/vectors/llhttp-LICENSE` |
 | Rust standard library | `library/core/src/slice/sort/stable/{mod,drift,merge,quicksort}.rs`, `shared/{pivot,smallsort,mod}.rs` stable driftsort structure; `library/alloctests/tests/sort/tests.rs:18-22,450-565,599-638` stability, pattern and failure vectors | `docs/prior-art-sort.md` | rust-lang/rust `f6c1107f8be13e48465e12c0fd26e6a39fe18e4f` | MIT (Rust) |
 | Rust standard library | Ordered-run detection and predecessor-pivot partitioning in `library/core/src/slice/sort/{shared/mod,unstable/quicksort}.rs` | `core/std/list.hirsel` | Rust 1.99.0 | MIT (Rust) |

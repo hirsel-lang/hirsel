@@ -1,15 +1,19 @@
 # Core and standard library contracts
 
-Each hand-derived oracle is a comment before its private function:
+`hirsel.hdata` is the Direct gate for this directory. Its sources hold the
+`@test` laws, and each `run_suites` file supplies its hand-derived oracles as
+run directives, one generated case per line:
 
-    // expect: run example() = 7
-    fn example()->u64 { ... }
+    // expect: run example() = true
+    fn example() -> bool { ... }
 
-The walker uses the real driver product path, Cranelift dev and LLVM release.
-It prints every selected case as PASS, FAIL, NOT RUN or NOT APPLICABLE with its first cause and
-owner. Zero matches fail; a missing native run never counts as passing.
+Run them from this directory with a CLI staged from this checkout, since the CLI
+embeds its standard library:
 
-    python3 core/tools/std_native.py --compiler <hirsel> --runtime <core-rt.a>         --filter file --backend both --report /tmp/file-native.json
+    hirsel test tests --all --filter json_canonicalization/ --grant Net --grant Tasks --grant Clock -j 2
+
+A run-suite file is not also a manifest source. Run-directive files outside
+`run_suites` still use the library walker described below.
 
 The core and std vector suites read their pinned inputs at run time through
 read-only directory grants. Run them from the checkout root using a CLI
@@ -99,9 +103,7 @@ library sources only. Real library source refusals still fail those paths.
 Build the additional test backend `hirsel-core-contract-eval-bin-hirsel-core-contract-eval`
 when evaluator-only laws are selected. This helper checks and assembles a single
 source entry with the existing front test assembly, then evaluates it; selection,
-expectations and reports remain in this walker. Example invocation:
-
-    python3 core/tools/std_native.py --compiler <hirsel> --runtime <core-rt.a> --evaluator <hirsel-core-contract-eval> --filter core.deque --backend both --report /tmp/deque-laws.json
+expectations and reports remain in this walker.
 
 A whole test file may declare evaluator-only laws:
 
@@ -129,10 +131,7 @@ CPU's SHA-256 instructions and the runtime's portable compression.
 For every ordinary law with no host-capability argument, select the evaluator
 as a third backend. `all` runs evaluator, Cranelift dev and LLVM release; `both`
 continues to mean the two native engines. Evaluator-only selection needs neither
-a compiler nor a runtime archive:
-
-    python3 core/tools/std_native.py --backend evaluator --evaluator <hirsel-core-contract-eval> --report /tmp/evaluator-laws.json
-    python3 core/tools/std_native.py --backend all --compiler <hirsel> --runtime <shipping-core-rt.a> --evaluator <hirsel-core-contract-eval> --filter core.walker_finalizer
+a compiler nor a runtime archive.
 
 The evaluator uses the same source adapter and exact return/output/failure oracle,
 including private same-module laws. Its demand walk includes type finalizers and
@@ -174,9 +173,7 @@ Core tests pass `--source-core` so their temporary bodies stay in the source
 request. No adapter is published and ordinary module privacy still applies.
 
 Run the entire native law corpus on both engines, including evaluator-only laws
-on their declared backend, with one aggregate exit status and no filters:
-
-    python3 core/tools/std_native.py --compiler <hirsel> --runtime <shipping-core-rt.a> --evaluator <hirsel-core-contract-eval> --backend both --report /tmp/library-laws.json
+on their declared backend, with one aggregate exit status and no filters.
 
 This is the same discovery inventory and source adapters as the evaluator walker.
 Every applicable law must run and satisfy its oracle. The command exits 1 for any
