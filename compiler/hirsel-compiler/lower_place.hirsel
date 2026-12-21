@@ -1,0 +1,207 @@
+// PACK-17 standalone bindings. Runner's private placeholders become PROG-9 adapters and
+// host_io operations in mode 0: 116..124 run an adopted row, 128 adopts and 129 releases.
+// A row operation lends `[out, ordinal, a, b, c]`, its operands in the callee's own Direct
+// convention: a `mut` or wider operand by address, a word by value.
+
+const BOUND_ADAPTER: u8 = 64
+
+const BIND_ADAPTER: u64 = 1
+
+const BIND_CAPTURE: u64 = 2
+
+const BIND_ADOPT: u64 = 128
+
+const BIND_RELEASE: u64 = 129
+
+// A Runner placeholder's operation, or None for any other function.
+fn place_op(m: source.syntax.Module, index: u64) -> Option[u64] {
+    let f = view m.functions[index]
+    for (
+        name,
+        op,
+    ) in [
+        ("bound_adapter", BIND_ADAPTER),
+        ("capture_word", BIND_CAPTURE),
+        ("installed_compute", 116u64),
+        ("installed_granted", 117u64),
+        ("installed_transact_local", 118u64),
+        ("installed_transact_serve", 119u64),
+        ("installed_transact_resume", 120u64),
+        ("installed_transact_trigger", 121u64),
+        ("installed_transact_attempt", 122u64),
+        ("installed_query", 123u64),
+        ("installed_fenced_attempt", 124u64),
+        ("adopt_bindings", BIND_ADOPT),
+        ("release_bindings", BIND_RELEASE),
+    ] {
+        if check.spelled(m, f.name, name) {
+            if check.def_path(m, index) != ir.cat2("runner@1/runner/", name) {
+                return None
+            }
+            return Some(op)
+        }
+    }
+    None
+}
+
+fn place_call(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    target: u64,
+    op: u64,
+    args: source.syntax.Range,
+) -> Result[Values, String] {
+    let start = check.low(args)
+    if op == BIND_ADAPTER {
+        let e = m.args[start].value
+        let at: u64 = int.widen(e.index)
+        if c.kind[at] != check.FUNCTION_VALUE {
+            return Error("bound_adapter takes a named function")
+        }
+        let ir.Direct(adapter) = helper(mut l, BOUND_ADAPTER, c.target[at]) else {
+            return Error("missing bound adapter")
+        }
+        let entry = one(call(mut l, ir.TaskEntry(adapter), ir.empty_list(), 1, false))
+        let back = constant(mut l, 8)
+        return Ok(Some([wrap(mut l, ir.Sub, entry, back)]))
+    }
+    if op == BIND_CAPTURE {
+        let e = m.args[start].value
+        let Some(p) = place(m, c, mut l, e)? else {
+            return Ok(None)
+        }
+        if p.at == None && !has_home(l, p.local) {
+            return Error("capture_word needs a capture in place")
+        }
+        return Ok(Some([place_address(mut l, p)]))
+    }
+    let sig = view c.signatures[target]
+    let mut values: List[List[ir.ValueId]] = ir.empty_list()
+    let mut places: List[Place] = ir.empty_list()
+    let mut indirect: List[bool] = ir.empty_list()
+    if !argument_values(m, c, mut l, args, sig, true, mut values, mut places, mut indirect)?
+        || l.cur == None {
+        return Ok(None)
+    }
+    let zero = constant(mut l, 0)
+    let code = constant(mut l, op)
+    let site = task_site(mut l)
+    if op == BIND_ADOPT || op == BIND_RELEASE {
+        let operand = if op == BIND_ADOPT {
+            values[1][0]
+        } else {
+            zero
+        }
+        let out = provider_outcome(mut l, "bindings_io", [code, values[0][0], operand, zero], site)
+        if op == BIND_RELEASE {
+            return Ok(Some(ir.empty_list()))
+        }
+        return Ok(Some([read_word(mut l, out, 0)]))
+    }
+    let n = words(m, c, sig.result)
+    let out = scratch_words(mut l, n + 1)
+    let mut lent: List[ir.ValueId] = [out, values[1][0]]
+    for i in 2u64 .. list.len(values) {
+        let w = if indirect[i] {
+            place_address(mut l, places[i])
+        } else if list.len(values[i]) > 1 {
+            let first = slots_for(mut l, list.len(values[i]))
+            store_slots(mut l, first, values[i])
+            let addr = slot_address(mut l, first)
+            let held = value(mut l)
+            emit(mut l, ir.Locate(result: held, address: addr))
+            held
+        } else if list.len(values[i]) == 1 {
+            values[i][0]
+        } else {
+            zero
+        }
+        ir.push(mut lent, w)
+    }
+    while list.len(lent) < 5 {
+        ir.push(mut lent, zero)
+    }
+    let operand = scratch_words(mut l, 5)
+    store_words(mut l, operand, 0, lent)
+    let _ = provider_outcome(mut l, "bindings_io", [code, values[0][0], operand, zero], site)
+    Ok(Some(read_words(mut l, out, 0, n)))
+}
+
+fn place_address(mut l: Lower, p: Place) -> ir.ValueId {
+    if p.at == None && p.offset == 0 && binding(l, p.local).ptr != check.NONE {
+        return ir.ValueId(id: binding(l, p.local).ptr)
+    }
+    let a = spot(mut l, p, 0)
+    let v = value(mut l)
+    emit(mut l, ir.Locate(result: v, address: a))
+    v
+}
+
+// The PROG-9 callback's body: `(out, capture, a, a, b, c)` after the bridge moves Context
+// aside. It calls `g` with the capture at its address and the operands in `g`'s own
+// convention, writes the result words at `out` and returns 0; a failure propagates.
+fn bound_body(
+    m: source.syntax.Module,
+    c: check.Checked,
+    g: u32,
+    mut p: Program,
+) -> Result[ir.Body, String] {
+    let k: u64 = int.widen(g)
+    if k >= list.len(m.functions) || (k < list.len(p.header_counts) && p.header_counts[k] != 0) {
+        return Error("a bound adapter names a function without borrowed headers")
+    }
+    let sig = view c.signatures[k]
+    if list.len(sig.params) == 0 || list.len(sig.params) > 4 {
+        return Error("a bound adapter takes its capture and at most three operands")
+    }
+    let mut l = fresh(c, types.U64, replace(mut p, blank()))
+    let first = block(mut l, 6)
+    l.cur = Some(first)
+    let args = params_of(l, first)
+    let inputs = [args[1], args[2], args[4], args[5]]
+    let n = words(m, c, sig.result)
+    let base = direct_base(mut l, g, n)
+    let mut units: List[ir.Arg] = ir.empty_list()
+    if base != check.NONE {
+        ir.push(mut units, ir.ByAddress(slot_address(mut l, base)))
+    }
+    let mut scalars: List[ir.Arg] = ir.empty_list()
+    for i in 0u64 .. list.len(sig.params) {
+        let w = words(m, c, sig.params[i])
+        if by_address(m, c, sig, i) {
+            ir.push(mut units, ir.ByValue(inputs[i]))
+        } else if w == 1 && i == 0 {
+            ir.push(mut scalars, ir.ByValue(read_word(mut l, inputs[0], 0)))
+        } else if w == 1 {
+            ir.push(mut scalars, ir.ByValue(inputs[i]))
+        }
+    }
+    ir.extend(mut units, scalars)
+    let (regs, _) = in_registers(list.len(units))
+    let mut passed: List[ir.Arg] = ir.empty_list()
+    for j in 0u64 .. regs {
+        ir.push(mut passed, units[j])
+    }
+    if regs < list.len(units) {
+        let spill = slots_for(mut l, list.len(units) - regs)
+        for j in regs .. list.len(units) {
+            let v = match units[j] {
+                ir.ByValue(v) => v,
+                ir.ByAddress(a) => {
+                    let v = value(mut l)
+                    emit(mut l, ir.Locate(result: v, address: a))
+                    v
+                }
+            }
+            let a = slot_address(mut l, spill - ir.narrow(j - regs))
+            emit(mut l, ir.Store(address: a, value: v))
+        }
+        ir.push(mut passed, ir.ByAddress(slot_address(mut l, spill)))
+    }
+    let result = direct_result(mut l, g, n, base, take passed)
+    store_words(mut l, args[0], 0, result)
+    let zero = constant(mut l, 0)
+    ret(m, c, mut l, [zero])
+    assemble(take l, mut p)
+}
