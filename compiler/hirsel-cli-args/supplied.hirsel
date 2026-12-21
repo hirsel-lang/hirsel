@@ -60,6 +60,7 @@ pub type Reply =
     | Mcp(parse.Request)
     | Call(parse.Request)
     | Lsp()
+    | Merge(MergePlan)
     | Serve(parse.Request)
     | Eval(parse.Request)
     | Compile(parse.Request)
@@ -253,4 +254,183 @@ pub fn operation(command: table.Command, request: parse.Request, json: bool) -> 
         Package() => Package(clone(request)),
         _ => Distribute(clone(request)),
     }
+}
+
+/// The four trees of `hirsel merge`, each relative to the workspace, and its two modes.
+pub type MergePlan {
+    base: String,
+    left: String,
+    right: String,
+    merged: String,
+    apply: bool,
+    json: bool,
+}
+
+// The launcher admits the same trees: 1 to 4095 bytes, relative, no `..` component.
+fn merge_tree_ok(dir: String) -> bool {
+    let b = string.as_bytes(dir)
+    if list.is_empty(b) || list.len(b) > 4095 || b[0] == b'/' {
+        return false
+    }
+    let mut first = 0u64
+    for i in 0u64 .. list.len(b) {
+        if b[i] == 0 {
+            return false
+        }
+        if b[i] == b'/' || i + 1 == list.len(b) {
+            let end = if b[i] == b'/' {
+                i
+            } else {
+                i + 1
+            }
+            if string.slice(dir, first, end) == ".." {
+                return false
+            }
+            first = i + 1
+        }
+    }
+    true
+}
+
+pub fn merge_request(commands: List[table.Command], request: parse.Request) -> Reply {
+    let json = parse.has_option(commands, request, "--json")
+    let mut trees: List[String] = []
+    if let Some(first) = request.positional {
+        list.push(mut trees, clone(first))
+    }
+    for word in request.arguments {
+        list.push(mut trees, clone(word))
+    }
+    if list.len(trees) < 3 || list.len(trees) > 4 {
+        return Done(render.invalid_operands(commands[request.command], json))
+    }
+    if list.len(trees) == 3 {
+        list.push(mut trees, ".")
+    }
+    let labels = ["base", "left", "right", "merged"]
+    for i in 0u64 .. 4 {
+        if !merge_tree_ok(trees[i]) {
+            return Done(render.refusal_output(
+                json,
+                "merge",
+                "execute",
+                Class(Invalid()),
+                "invalid_input", "the \(labels[i]) directory must be relative to the workspace and stay inside it: \(trees[i])",
+                Some(clone(labels[i])),
+            ))
+        }
+    }
+    Merge(MergePlan(
+        base: clone(trees[0]),
+        left: clone(trees[1]),
+        right: clone(trees[2]),
+        merged: clone(trees[3]),
+        apply: parse.has_option(commands, request, "--apply"),
+        json,
+    ))
+}
+
+/// The language server's one-shot arguments after its std@1 source.
+pub fn merge_words(plan: MergePlan) -> List[String] {
+    let flag = scoped fn(on: bool) -> String {
+        if on {
+            "1"
+        } else {
+            "0"
+        }
+    }
+    [
+        "merge",
+        clone(plan.base),
+        clone(plan.left),
+        clone(plan.right),
+        clone(plan.merged),
+        flag(plan.apply),
+        flag(plan.json),
+    ]
+}
+
+/// The command's answer from the language server's exit status and streams, or why it did not run. Text mode passes
+/// them through; JSON mode wraps its report, which exits 0 clean or applied, 1 with conflicts,
+/// 3 unchecked or refused and 130 cancelled, in the command envelope.
+pub fn merge_output(
+    plan: MergePlan,
+    take ran: Result[(u8, Bytes, Bytes), String],
+) -> render.Output {
+    let (status, out, err) = match take ran {
+        Ok(take triple) => take triple,
+        Error(
+            why,
+        ) => return render.refusal_output(
+            plan.json,
+            "merge",
+            "execute",
+            Class(Blocked()),
+            "merge_unavailable",
+            clone(why),
+            None,
+        ),
+    }
+    let text = string.lossy_utf8(out)
+    if !plan.json {
+        return render.Output(status: status, out: take text, err: string.lossy_utf8(err))
+    }
+    let mut report = false
+    let mut reason: Option[String] = None
+    region r {
+        if let Ok(doc) = std.json.parse(r, text) {
+            if let Some(_) = std.json.field(doc, "conflicts") {
+                report = true
+            } else if let Ok(why) = std.json.text_field(doc, "reason") {
+                reason = Some(clone(why))
+            }
+        }
+    }
+    let result = string.trim(text)
+    if report && status == 0 {
+        let outcome = if plan.apply {
+            "{\"kind\":\"Applied\",\"effect\":\"committed\"}"
+        } else {
+            "{\"kind\":\"Observed\",\"effect\":\"none\"}"
+        }
+        return render.Output(
+            status: 0,
+            out: "{\"v\":2,\"command\":\"merge\",\"contract\":\"execute\",\"exit\":0,\"exit_class\":\"ok\",\"outcome\":\(outcome),\"result\":\(result),\"diagnostics\":[],\"error\":null,\"next\":[]}\n",
+            err: "",
+        )
+    }
+    let refused = scoped fn(
+        class: table.ExitClass,
+        code: String,
+        why: String,
+        body: String,
+    ) -> render.Output {
+        render.refuse("merge", "execute", Class(class), code, Refusal(), None, body, why)
+    }
+    if report && status == 1 {
+        return refused(Negative(), "merge_conflicts", "the merge has semantic conflicts", result)
+    }
+    if report && status == 3 {
+        return refused(
+            Refused(),
+            "merge_refused",
+            "the merge could not be checked or its repair was not applied",
+            result,
+        )
+    }
+    if report && status == 130 {
+        return refused(Interrupted(), "interrupted", "the merge check was cancelled", result)
+    }
+    if let Some(why) = reason {
+        if status == 3 {
+            return refused(Refused(), "merge_refused", why, "null")
+        }
+    }
+    let detail = string.trim(string.lossy_utf8(err))
+    let message = if string.is_empty(detail) {
+        "the language server exited with status \(status) without a merge report"
+    } else {
+        "the language server exited with status \(status): \(detail)"
+    }
+    refused(Blocked(), "merge_failed", message, "null")
 }
