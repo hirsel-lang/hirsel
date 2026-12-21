@@ -2750,3 +2750,161 @@ fn narrow_inlines_checks_elides_proved_bounds_and_keeps_traps() {
     assert(list.is_empty(larm.refs) && list.len(larm.exec.fails) == 1)
     assert(arm_pair(clean([take larm]), [300]) == (0, OVER))
 }
+
+@test
+fn task_guard_inlines_fast_path_and_keeps_callee_saved_homes() {
+    let source =
+        #|fn spin(n: u64, acc: u64) -> u64 {
+        #|    let mut i = 0u64
+        #|    let mut s = acc
+        #|    while i < n {
+        #|        s = s + (i * 3 + 1)
+        #|        i += 1
+        #|    }
+        #|    s
+        #|}
+        #|fn rec(n: u64) -> u64 {
+        #|    if n == 0 { 0 } else { n + rec(n - 1) }
+        #|}
+        #|pub fn main(tasks: Tasks) -> Result[(), Exit] waits {
+        #|    let _ = tasks
+        #|    assert(spin(10, 0) + rec(5) == 160)
+        #|    Ok(())
+        #|}
+        #|
+    let mut m = read_single(source)
+    let Ok(c) = check.check(mut m) else { fail("check") }
+    let mut shared = lower.program(m, c)
+    let raw_spin = result.unwrap(lower.function(m, c, 0, mut shared))
+    let spin_b = match result.unwrap(lower.simplify(clone(raw_spin))).body {
+        Some(take b) => take b,
+        None => take raw_spin,
+    }
+    let raw_rec = result.unwrap(lower.function(m, c, 1, mut shared))
+    let rec_b = match result.unwrap(lower.simplify(clone(raw_rec))).body {
+        Some(take b) => take b,
+        None => take raw_rec,
+    }
+    assert(spin_b.task_base != 0 && rec_b.task_base != 0)
+    // Verify frame.inspect remains independent of native register homes.
+    assert(result.is_ok(frame.inspect(clone(spin_b))))
+    assert(result.is_ok(frame.inspect(clone(rec_b))))
+    // x86-64: both task_tick (in spin) and task_stack_check (in rec) emit TaskGuard,
+    // pass direct_check.plan, and keep loop-carried values in callee-saved registers.
+    let (spin_p, spin_h, _) = result.unwrap(direct.native_selection(clone(spin_b)))
+    assert(direct_check.native_plan(clone(spin_b), clone(spin_p)) == Ok(()))
+    let mut saw_tick = false
+    for blk in spin_p.blocks {
+        for op in blk.ops {
+            if let machine.TaskGuard(tick: true, ..) = op {
+                saw_tick = true
+            }
+        }
+    }
+    assert(saw_tick)
+    let mut callee_saved = 0u64
+    for loc in spin_h.locs {
+        if let machine.Reg(r) = loc && machine.preserved(r) {
+            callee_saved += 1
+        }
+    }
+    assert(callee_saved >= 2)
+    let (rec_p, _, _) = result.unwrap(direct.native_selection(clone(rec_b)))
+    assert(direct_check.native_plan(clone(rec_b), clone(rec_p)) == Ok(()))
+    let mut saw_stack = false
+    for blk in rec_p.blocks {
+        for op in blk.ops {
+            if let machine.TaskGuard(tick: false, ..) = op {
+                saw_stack = true
+            }
+        }
+    }
+    assert(saw_stack)
+    // AArch64: both task_tick and task_stack_check emit TaskGuard and pass arm_plan.
+    let (arm_spin_p, _) = result.unwrap(direct_aarch64.selection(clone(spin_b)))
+    assert(direct_check.arm_plan(clone(spin_b), clone(arm_spin_p)) == Ok(()))
+    let mut arm_tick = false
+    for blk in arm_spin_p.blocks {
+        for op in blk.ops {
+            if let direct_aarch64.TaskGuard(tick: true, ..) = op {
+                arm_tick = true
+            }
+        }
+    }
+    assert(arm_tick)
+    let (arm_rec_p, _) = result.unwrap(direct_aarch64.selection(clone(rec_b)))
+    assert(direct_check.arm_plan(clone(rec_b), clone(arm_rec_p)) == Ok(()))
+    let mut arm_stack = false
+    for blk in arm_rec_p.blocks {
+        for op in blk.ops {
+            if let direct_aarch64.TaskGuard(tick: false, ..) = op {
+                arm_stack = true
+            }
+        }
+    }
+    assert(arm_stack)
+    let Ok(_) = direct_aarch64.encode(arm_spin_p, 0, 0) else { fail("arm encode spin") }
+    let Ok(_) = direct_aarch64.encode(arm_rec_p, 1, 0) else { fail("arm encode rec") }
+}
+
+@test
+fn wide_release_helper_drops_from_ptr_without_loading_inactive_or_non_owning_words() {
+    let source =
+        #|type Inner { x: i64, y: i64, s: String }
+        #|type Outer { a: i64, b: i64, inner: Inner, tail: String }
+        #|type WideMsg = Empty | Payload(a: i64, b: i64, c: i64, s: String)
+        #|fn drop_msg(m: WideMsg) {}
+        #|fn drop_outer(o: Outer) {}
+        #|pub fn main() -> u64 {
+        #|    drop_msg(Empty)
+        #|    drop_msg(Payload(a: 1, b: 2, c: 3, s: string.from("hello")))
+        #|    drop_outer(Outer(a: 1, b: 2, inner: Inner(x: 3, y: 4, s: string.from("a")), tail: string.from("b")))
+        #|    42
+        #|}
+        #|
+    let mut m = read_single(source)
+    let Ok(c) = check.check(mut m) else { fail("check") }
+    let mut shared = lower.program(m, c)
+    for i in 0u64 .. list.len(m.functions) {
+        let _ = result.unwrap(lower.function(m, c, i, mut shared))
+    }
+    let mut checked_msg = false
+    let mut checked_outer = false
+    let mut k = 0u64
+    while k < list.len(shared.helpers) {
+        let (kind, ty) = shared.helpers[k]
+        let hb = result.unwrap(lower.helper_body(m, c, k, mut shared))
+        let tname = types.type_text(m, c.tys, ty)
+        if kind == 0 && tname == "WideMsg" {
+            // Entry block must read ONLY the tag word (1 Read), not all 7 payload words.
+            let mut entry_reads = 0u64
+            let b0 = hb.blocks[0].insts
+            for idx in int.widen(b0.start) .. ir.end(b0) {
+                if let ir.Read(..) = hb.insts[idx] {
+                    entry_reads += 1
+                }
+            }
+            assert(entry_reads == 1)
+            checked_msg = true
+        }
+        if kind == 0 && tname == "Outer" {
+            // Outer has 2 owning fields (inner, tail) and 2 plain fields (a, b):
+            // must pass both by pointer without copying onto fresh stack slots (slots == 0)
+            // and drop `tail` (offset 7) before `inner` (offset 2).
+            assert(list.is_empty(hb.slot_words))
+            let mut offsets: List[u64] = []
+            for addr in hb.addresses {
+                if addr.steps.len == 1 {
+                    if let ir.Field(off) = hb.steps[int.widen(addr.steps.start)] {
+                        list.push(mut offsets, int.widen(off))
+                    }
+                }
+            }
+            assert(list.len(offsets) == 2 && offsets[0] > offsets[1])
+            checked_outer = true
+        }
+        k += 1
+    }
+    assert(checked_msg && checked_outer)
+    assert(rn_gave(source, 42, ""))
+}

@@ -54,6 +54,8 @@ pub type Op: key =
     | Goto(toward: aarch64.Toward, to: u64)
     // A `bl` to a symbol, patched by layout.
     | Call(member.Symbol)
+    // Inline fast-path step/stack guard with cold runtime call and failure branch.
+    | TaskGuard(tick: bool, sym: member.Symbol, site: machine.Loc, site_bits: Option[u64], to: u64)
     | TaskEntry(u32)
     | TaskSite(u64)
     | Site(u32)
@@ -708,6 +710,176 @@ pub fn encode_parts(p: Plan, id: u32, revision: u64) -> Result[Parts, EncodeFaul
                     ir.push(mut calls, at)
                     ir.push(mut refs, call_ref(at, sym))
                     placed(aarch64.emit(mut a, aarch64.BranchLink(offset: 0)), i, j)?
+                }
+                TaskGuard(tick: tick, sym: sym, site: sloc, site_bits: sbits, to: to) => {
+                    if to >= list.len(p.blocks) {
+                        return Error(Shape(block: i, op: j))
+                    }
+                    let done = aarch64.label(mut a)
+                    if tick {
+                        placed(
+                            aarch64.emit(
+                                mut a,
+                                aarch64.Scaled(
+                                    access: aarch64.Load,
+                                    size: aarch64.Double,
+                                    rt: T0,
+                                    rn: BUDGET,
+                                    offset: 16,
+                                ),
+                            ),
+                            i,
+                            j,
+                        )?
+                        placed(
+                            aarch64.emit(
+                                mut a,
+                                aarch64.ArithImm(
+                                    op: aarch64.Subs,
+                                    width: aarch64.X64,
+                                    rd: T0,
+                                    rn: T0,
+                                    imm: 1,
+                                ),
+                            ),
+                            i,
+                            j,
+                        )?
+                        placed(
+                            aarch64.emit(
+                                mut a,
+                                aarch64.Scaled(
+                                    access: aarch64.Store,
+                                    size: aarch64.Double,
+                                    rt: T0,
+                                    rn: BUDGET,
+                                    offset: 16,
+                                ),
+                            ),
+                            i,
+                            j,
+                        )?
+                        placed(aarch64.branch(mut a, aarch64.IfCond(aarch64.Gt), done), i, j)?
+                        placed(
+                            aarch64.emit(
+                                mut a,
+                                aarch64.ArithImm(
+                                    op: aarch64.Add,
+                                    width: aarch64.X64,
+                                    rd: T0,
+                                    rn: T0,
+                                    imm: 1,
+                                ),
+                            ),
+                            i,
+                            j,
+                        )?
+                        placed(
+                            aarch64.emit(
+                                mut a,
+                                aarch64.Scaled(
+                                    access: aarch64.Store,
+                                    size: aarch64.Double,
+                                    rt: T0,
+                                    rn: BUDGET,
+                                    offset: 16,
+                                ),
+                            ),
+                            i,
+                            j,
+                        )?
+                    } else {
+                        placed(
+                            aarch64.emit(
+                                mut a,
+                                aarch64.ArithImm(
+                                    op: aarch64.Add,
+                                    width: aarch64.X64,
+                                    rd: T0,
+                                    rn: aarch64.SP,
+                                    imm: 0,
+                                ),
+                            ),
+                            i,
+                            j,
+                        )?
+                        placed(
+                            aarch64.emit(
+                                mut a,
+                                aarch64.Scaled(
+                                    access: aarch64.Load,
+                                    size: aarch64.Double,
+                                    rt: T1,
+                                    rn: BUDGET,
+                                    offset: 24,
+                                ),
+                            ),
+                            i,
+                            j,
+                        )?
+                        placed(
+                            aarch64.emit(
+                                mut a,
+                                aarch64.ArithReg(
+                                    op: aarch64.Subs,
+                                    width: aarch64.X64,
+                                    rd: aarch64.ZR,
+                                    rn: T0,
+                                    rm: T1,
+                                    shift: aarch64.Lsl,
+                                    amount: 0,
+                                ),
+                            ),
+                            i,
+                            j,
+                        )?
+                        placed(aarch64.branch(mut a, aarch64.IfCond(aarch64.Hs), done), i, j)?
+                    }
+                    match sbits {
+                        Some(bits) => {
+                            let Ok(insns) = aarch64.constant(arg_reg(0), bits) else {
+                                return Error(Shape(block: i, op: j))
+                            }
+                            for insn in insns {
+                                placed(aarch64.emit(mut a, insn), i, j)?
+                            }
+                        }
+                        None => match sloc {
+                            machine.Reg(r) => if r != arg_reg(0) {
+                                placed(aarch64.emit(mut a, aarch64.mov(arg_reg(0), r)), i, j)?
+                            },
+                            machine.Slot(off) => {
+                                let mut insns: List[aarch64.Insn] = ir.empty_list()
+                                aarch64.slot_access(
+                                    mut insns,
+                                    aarch64.Load,
+                                    arg_reg(0),
+                                    sp_offset(p.frame, off),
+                                )
+                                for insn in insns {
+                                    placed(aarch64.emit(mut a, insn), i, j)?
+                                }
+                            }
+                        },
+                    }
+                    let call_at = list.len(a.words) * 4
+                    ir.push(mut calls, call_at)
+                    ir.push(mut refs, call_ref(call_at, sym))
+                    placed(aarch64.emit(mut a, aarch64.BranchLink(offset: 0)), i, j)?
+                    let fail_at = list.len(a.words) * 4
+                    if let machine.Fail(inst: k) = p.blocks[to].kind {
+                        ir.push(mut fails, member.FailSite(insn: fail_at, site: k))
+                    }
+                    placed(
+                        aarch64.branch(
+                            mut a,
+                            aarch64.IfZero(nonzero: true, width: aarch64.X64, rt: STATUS),
+                            labels[to],
+                        ),
+                        i,
+                        j,
+                    )?
+                    placed(aarch64.bind(mut a, done), i, j)?
                 }
                 Pool(rd: rd, index: k) => {
                     if k >= list.len(p.pool) {

@@ -1204,10 +1204,14 @@ fn drop_elements(
         }
         if let MapEntries(k) = kind {
             let n = words(m, c, k)
-            let key = read_words(mut l, addr, 0, n)
-            drop_value(m, c, mut l, k, key)
-            let item = read_words(mut l, addr, n, words(m, c, el))
-            drop_value(m, c, mut l, el, item)
+            if needs_drop(m, c, mut l, k) {
+                release_payload(m, c, mut l, k, addr, 0)
+            }
+            if needs_drop(m, c, mut l, el) {
+                release_payload(m, c, mut l, el, addr, n)
+            }
+        } else if words(m, c, el) > 2 {
+            release_payload(m, c, mut l, el, addr, 0)
         } else {
             let x = element(m, c, mut l, el, addr)
             drop_value(m, c, mut l, el, x)
@@ -1600,6 +1604,121 @@ fn release_resource(
     assemble(take l, mut p)
 }
 
+fn drop_fields_from_ptr(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    ptr: ir.ValueId,
+    fs: List[u32],
+    from: u64,
+) {
+    let mut parts: List[(u64, u32)] = ir.empty_list()
+    let mut at = from
+    for ft in fs {
+        let w = words(m, c, ft)
+        if needs_drop(m, c, mut l, ft) {
+            ir.push(mut parts, (at, ft))
+        }
+        at += w
+    }
+    let mut i = list.len(parts)
+    while i > 0 {
+        i -= 1
+        let (off, ft) = parts[i]
+        release_payload(m, c, mut l, ft, ptr, off)
+    }
+}
+
+fn drop_reader_fields_from_ptr(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    ptr: ir.ValueId,
+    fs: source.syntax.Range,
+    from: u64,
+) {
+    let mut parts: List[(u64, u32)] = ir.empty_list()
+    let mut at = from
+    for i in check.low(fs) .. check.high(fs) {
+        let ft = c.field_ty[i]
+        let w = words(m, c, ft)
+        if !borrowed_slot(m, c, i) && needs_drop(m, c, mut l, ft) {
+            ir.push(mut parts, (at, ft))
+        }
+        at += w
+    }
+    let mut i = list.len(parts)
+    while i > 0 {
+        i -= 1
+        let (off, ft) = parts[i]
+        release_payload(m, c, mut l, ft, ptr, off)
+    }
+}
+
+// Release a wide (> 2 words) non-finalizing value directly from its pointer without
+// copying all words upfront or re-spilling nested wide payloads.
+fn drop_from_ptr(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    t: u32,
+    ptr: ir.ValueId,
+) -> bool {
+    if t == types.STRING {
+        let buf = read_word(mut l, ptr, 0)
+        release_buffer(mut l, buf)
+        return true
+    }
+    if let Some((el, count)) = types.inline_parts(c.tys, t) {
+        if needs_drop(m, c, mut l, el) {
+            let w = words(m, c, el)
+            for i in 0u64 .. count {
+                release_payload(m, c, mut l, el, ptr, i * w)
+            }
+        }
+        return true
+    }
+    if types.is_product(c.tys, t) && resource_of(m, c, t) == None {
+        if let Some(fields) = reader_fields(m, c, t, 0) {
+            drop_reader_fields_from_ptr(m, c, mut l, ptr, fields, 0)
+        } else {
+            drop_fields_from_ptr(m, c, mut l, ptr, types.payload(m, c.tys, c.field_ty, t, 0), 0)
+        }
+        return true
+    }
+    if int.widen(t) < types.FIRST_COMPOSITE {
+        return false
+    }
+    match c.tys[int.widen(t)] {
+        types.SumOf(_) | types.OptionOf(_) | types.ResultOf(..) => {}
+        _ => return false,
+    }
+    let tag = read_word(mut l, ptr, 0)
+    let done = block(mut l, 0)
+    for k in 0u32 .. types.tags(m, c.tys, t) {
+        let ps = types.payload(m, c.tys, c.field_ty, t, k)
+        if !types.parts_own(m, c.tys, c.field_ty, ps, 0) {
+            continue
+        }
+        let key = constant(mut l, int.widen(k))
+        let is = compare(mut l, ir.Eq, types.U64, tag, key)
+        let yes = block(mut l, 0)
+        let no = block(mut l, 0)
+        branch(mut l, is, yes, no)
+        l.cur = Some(yes)
+        if let Some(fields) = reader_fields(m, c, t, k) {
+            drop_reader_fields_from_ptr(m, c, mut l, ptr, fields, 1)
+        } else {
+            drop_fields_from_ptr(m, c, mut l, ptr, ps, 1)
+        }
+        jump0(mut l, done)
+        l.cur = Some(no)
+    }
+    jump0(mut l, done)
+    l.cur = Some(done)
+    true
+}
+
 /// The body that releases or copies a value of the type of the `k`th entry of `p.helpers`,
 /// which the bodies of the functions and of earlier entries name.
 pub fn helper_body(
@@ -1759,6 +1878,12 @@ pub fn helper_body(
         l.out = ps[0].id
     }
     let mut v: List[ir.ValueId] = ir.empty_list()
+    if kind == RELEASE && n > 2 && !finalizes(m, c, t) {
+        if drop_from_ptr(m, c, mut l, t, ps[first]) {
+            ret(m, c, mut l, ir.empty_list())
+            return assemble(take l, mut p)
+        }
+    }
     if n <= 2 {
         for j in 0u64 .. n {
             ir.push(mut v, ps[first + j])
