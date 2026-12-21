@@ -76,6 +76,18 @@ pub fn grant_kind_bit(spec: String) -> u32 {
     0
 }
 
+// The kind whose grant admits each virtual constructor.
+fn provider_kinds(mask: u32) -> u32 {
+    let mut kinds = 0u32
+    for (provider, kind) in [
+        (SERVED_STREAM, 32u32), (NET_PROVIDER, NET_USE), (DIR_PROVIDER, 16u32),
+        (RANDOM_PROVIDER, RANDOM_USE), (PROCESS_PROVIDER, PROCESS_USE), (EXEC_PROVIDER, EXEC_USE),
+    ] {
+        if mask & provider != 0 { kinds = kinds | kind }
+    }
+    kinds
+}
+
 fn cap_mask_names(mask: u32, quoted: bool) -> String {
     let mut out = string.new()
     let mut first = true
@@ -228,6 +240,58 @@ fn handle_call_authority(m: source.syntax.Module, e: u32, owner_local: bool) -> 
     None
 }
 
+// CAP-2: sealing bytes the program already holds grants it nothing, so an owner
+// operation whose every secret comes from its own `secret.seal` reaches no Secret.
+// A secret it was handed, by a dependency or a parameter, still counts.
+fn self_sealed_call(m: source.syntax.Module, c: Ctx, nodes: BodyNodes, f: source.syntax.Function, e: u32) -> bool {
+    let source.syntax.Call(args: args, ..) = source.syntax.expr(m, source.syntax.ExprId(index: e)) else { return false }
+    let taken = if c.kind[int.widen(e)] == HANDLE_TAKE { low(args) + int.widen(c.target[int.widen(e)]) } else { high(args) }
+    let mut secrets = 0u64
+    for j in low(args) .. high(args) {
+        let v = m.args[j].value
+        let mut inner = v
+        if let source.syntax.Moved(operand: o, ..) = source.syntax.expr(m, v) { inner = o }
+        let held = reached_capability(c.types[int.widen(v.index)]) == SECRET_USE || reached_capability(c.types[int.widen(inner.index)]) == SECRET_USE
+        if j != taken && !held { continue }
+        if !sealed_value(m, nodes, f, v, 4u32) { return false }
+        secrets += 1
+    }
+    secrets > 0
+}
+
+fn sealed_value(m: source.syntax.Module, nodes: BodyNodes, f: source.syntax.Function, e: source.syntax.ExprId, depth: u32) -> bool {
+    if depth == 0 { return false }
+    match source.syntax.expr(m, e) {
+        source.syntax.Moved(operand: o, ..) => sealed_value(m, nodes, f, o, depth),
+        source.syntax.Try(value: v, ..) => sealed_value(m, nodes, f, v, depth),
+        source.syntax.Ascribe(value: v, ..) => sealed_value(m, nodes, f, v, depth),
+        source.syntax.Call(args: args, ..) => {
+            let Some((q, op)) = handle_call_target(m, e.index) else { return false }
+            if spelled(m, q, "secret") && spelled(m, op, "seal") { return true }
+            (spelled(m, q, "result") || spelled(m, q, "option")) && spelled(m, op, "unwrap") && args.len == 1
+                && sealed_value(m, nodes, f, m.args[low(args)].value, depth - 1)
+        },
+        source.syntax.Name(token: t) => {
+            let name = token_text(m, t)
+            for j in low(f.params) .. high(f.params) {
+                if token_text(m, m.params[j].name) == name { return false }
+            }
+            for pi in nodes.pats {
+                if let source.syntax.Bind(name: b, ..) = m.patterns[int.widen(pi)] && token_text(m, b) == name { return false }
+            }
+            let mut found = false
+            for si in nodes.stmts {
+                if let source.syntax.Let(name: n, value: v, ..) = m.stmts[int.widen(si)] && token_text(m, n) == name {
+                    if !sealed_value(m, nodes, f, v, depth - 1) { return false }
+                    found = true
+                }
+            }
+            found
+        },
+        _ => false,
+    }
+}
+
 fn reached_capability(t: u32) -> u32 {
     if t == types.ENV { return ENV_USE }
     if t == types.EXEC || t == types.PROC { return EXEC_USE }
@@ -255,6 +319,12 @@ fn held_capability(t: u32, pkg: u32) -> u32 {
     let k = reached_capability(t)
     if k == PLACES_USE { PLACES_HELD } else if pkg <= STD_PACKAGE { k }
     else if k == NET_USE { NET_HELD } else if k == CRED_USE { CRED_HELD } else if k == SECRET_USE { SECRET_HELD } else { k }
+}
+
+// Owner code answers for a Dir where it obtains one: a root's parameters, a fixture or
+// `provide.dir`. Holding one, as in a sum arm a caller never builds, reaches nothing.
+fn owner_held(b: u32, pkg: u32, owner: u32) -> u32 {
+    if pkg == owner { b & ~16u32 } else { b }
 }
 
 // Sealing or opening with a key the program holds has no kind (packages.md §11).
@@ -456,7 +526,7 @@ fn entry_mask(
     }
     // A check without configured grants still validates each parameter above,
     // and only the signature's actual kinds enter the reachability check.
-    if entry.dir_count != NONE && (dir_params != entry.dir_count || used != (entry.streams | (used & stream_bit(types.ARGS)))) {
+    if entry.dir_count != NONE && (dir_params != entry.dir_count || (used | stream_bit(types.ARGS)) != (entry.streams | stream_bit(types.ARGS))) {
         return Error(refuse(m, f.name, "entry parameters do not match declared stream grants"))
     }
     Ok(used)
@@ -684,7 +754,7 @@ fn selected_authority(
         let pkg = m.units[int.widen(m.functions[fi].unit)].package
         if unit_source && pkg == owner && t == types.TELEMETRY_SOURCE { continue }
         let b = held_capability(t, pkg)
-        if b == 0 && !kindless(t) { unsup[fi] = (m.functions[fi].name, t) } else { bits[fi] = bits[fi] | b }
+        if b == 0 && !kindless(t) { unsup[fi] = (m.functions[fi].name, t) } else { bits[fi] = bits[fi] | owner_held(b, pkg, owner) }
     }
     let mut edges: List[(u32, u32, u32)] = list.new()
     let mut nodes = BodyNodes(
@@ -753,7 +823,10 @@ fn selected_authority(
                 bits[fi] = bits[fi] | stream_bit(types.ARGS)
             } else if k == HANDLE_CALL || k == HANDLE_TAKE {
                 match handle_call_authority(m, ei, fpkg == owner) {
-                    Some(b) => { bits[fi] = bits[fi] | b },
+                    Some(b) => {
+                        let sealed = fpkg == owner && b & SECRET_USE != 0 && self_sealed_call(m, c, nodes, f, ei)
+                        bits[fi] = bits[fi] | (if sealed { b & ~SECRET_USE } else { b })
+                    },
                     None => {
                         let at = match handle_call_target(m, ei) {
                             Some((_, op)) => op,
@@ -773,7 +846,7 @@ fn selected_authority(
                 if b == 0 && !kindless(t) {
                     let at = token_of(m, source.syntax.ExprId(index: ei))
                     unsup[fi] = (if at == source.syntax.NO_TOKEN { f.name } else { at }, t)
-                } else { bits[fi] = bits[fi] | b }
+                } else { bits[fi] = bits[fi] | owner_held(b, fpkg, owner) }
             }
         }
     }
@@ -862,9 +935,10 @@ fn selected_authority(
         if fpkg == owner && bits[fi] & DIR_PROVIDER != 0 { allowed = allowed | 16u32 }
         if allowed & 16u32 != 0 { allowed = allowed | DIR_PROVIDER }
         // A served output needs the scheduler, but grants no host stream.
-        // Entry parameters were checked separately against the declared grants.
-        if fpkg == owner && allowed & 32 != 0 && bits[fi] & SERVED_STREAM != 0 {
-            allowed = allowed | SERVED_STREAM | 6
+        // Entry parameters were checked separately against the declared grants;
+        // a dependency's writes still answer to its own ceiling.
+        if allowed & 32 != 0 && bits[fi] & SERVED_STREAM != 0 {
+            allowed = allowed | SERVED_STREAM | (if fpkg == owner { 6u32 } else { 0u32 })
             served.streams = true
         }
         if is_test && fpkg == owner && fixture_dir[fi] {
@@ -902,7 +976,7 @@ fn selected_authority(
                 return Error(take cap_err)
             }
         }
-        let names = cap_mask_names(kinds, false)
+        let names = cap_mask_names(if kinds != 0 { kinds } else { provider_kinds(denied) }, false)
         if string.is_empty(names) { return Error(refuse(m, f.name, "member capability unsupported")) }
         let scope = if fpkg != owner { "dependency authority" } else if is_test { "test grants" } else { "entry grants" }
         let message = "\(def_path(m, fi)) reaches \(names) outside its \(scope)"
