@@ -855,3 +855,223 @@ fn seq_tiered_case(tasks: Tasks, dir: Dir, c: Clock, r: Random) -> Result[(), Er
     seq_model_rows(read_handle, snapshot(reopened), other, seq_model())?
     close(take reopened)
 }
+
+fn same_reads(a: List[Read], b: List[Read]) -> bool {
+    if list.len(a) != list.len(b) {
+        return false
+    }
+    for i in 0 .. list.len(a) {
+        match (a[i], b[i]) {
+            (Point(x), Point(y)) if x == y => (),
+            (Span(x1, x2), Span(y1, y2)) if x1 == y1 && x2 == y2 => (),
+            _ => return false,
+        }
+    }
+    true
+}
+
+fn resident_long_key(i: u64) -> String {
+    let mut prefix: Bytes = list.with_capacity(260)
+    for _ in 0 .. 250 {
+        list.push(mut prefix, b'a')
+    }
+    "\(result.unwrap(string.from_utf8(prefix)))-key-\(i)"
+}
+
+@test
+fn test_fetch_many_resident_hoisted_equivalence(
+    d: Dir,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+) -> Result[(), Error] waits {
+    let dir = disk_test_directory(d)
+    let mut settings = default_settings()
+    settings.resident_limit = Some(32 * history.MIB)
+    settings.journal_limit = Some(64 * history.MIB)
+    settings.checkpoint_bytes = Some(16 * history.MIB)
+    let opening = writer_opening(Directory, directory_writer_need(settings), settings)
+    let mut db = open(tasks, dir, c, r, clone(opening))?
+    let mut schema = declare(db, Migrate)?
+    let mut decl = declare_table_with(
+        mut schema,
+        "items",
+        std.codec.key_string(),
+        std.codec.of_u64(),
+    )?
+    let items = finish(mut schema, take decl)?
+    let mut empty_decl = declare_table_with(
+        mut schema,
+        "empty",
+        std.codec.key_string(),
+        std.codec.of_u64(),
+    )?
+    let empty_tbl = finish(mut schema, take empty_decl)?
+    let _ = seal(mut db, take schema)?
+
+    let mut other_db = memory(c, r, writer_opening(Memory, 16 * history.MIB, default_settings()))?
+    let mut other_schema = declare(other_db, Migrate)?
+    let mut other_decl = declare_table_with(
+        mut other_schema,
+        "other",
+        std.codec.key_string(),
+        std.codec.of_u64(),
+    )?
+    let foreign_tbl = finish(mut other_schema, take other_decl)?
+    let _ = seal(mut other_db, take other_schema)?
+
+    let keys: List[
+        String,
+    ] = [
+        resident_long_key(0),
+        resident_long_key(99),
+        resident_long_key(0),
+        resident_long_key(1),
+        resident_long_key(2),
+        resident_long_key(3),
+        resident_long_key(99),
+    ]
+    let committed = run(
+        mut db,
+        None,
+        (copy_env(items), copy_env(empty_tbl), clone(keys)),
+        fn(
+            mut tx: Tx,
+            env: (Table[String, u64], Table[String, u64], List[String]),
+        ) -> Result[(), Error] {
+            if fetch_many(tx, env.1, [])? != [] {
+                fail("empty key list on empty table returned non-empty")
+            }
+            if fetch_many(tx, env.1, clone(env.2))? != [None, None, None, None, None, None, None] {
+                fail("empty resident table returned a row")
+            }
+            put(mut tx, env.0, resident_long_key(0), 10u64)?
+            put(mut tx, env.0, resident_long_key(1), 20u64)?
+            put(mut tx, env.0, resident_long_key(2), 30u64)?
+            Ok(())
+        },
+    )?
+    let Committed(done) = committed else {
+        fail("initial resident commit failed")
+    }
+    durable(mut db, done.ticket)?
+
+    // Check staged puts, overwrites, and deletes inside a write tx against per-key fetch.
+    let staged_check = run(
+        mut db,
+        None,
+        (copy_env(items), copy_env(foreign_tbl), clone(keys)),
+        fn(
+            mut tx: Tx,
+            env: (Table[String, u64], Table[String, u64], List[String]),
+        ) -> Result[(), Error] {
+            put(mut tx, env.0, resident_long_key(1), 21u64)?
+            let _ = delete(mut tx, env.0, resident_long_key(2))?
+            put(mut tx, env.0, resident_long_key(3), 40u64)?
+            let got = fetch_many(tx, env.0, clone(env.2))?
+            let mut expected: List[Option[u64]] = list.new()
+            for k in env.2 {
+                list.push(mut expected, fetch(tx, env.0, clone(k))?)
+            }
+            if got != expected {
+                fail("staged fetch_many diverged from per-key fetch")
+            }
+            if let Error(Foreign) = fetch_many(tx, env.1, [resident_long_key(0)]) {} else {
+                fail("foreign table did not refuse fetch_many")
+            }
+            Ok(())
+        },
+    )?
+    let Committed(staged_done) = staged_check else {
+        fail("staged resident commit failed")
+    }
+    durable(mut db, staged_done.ticket)?
+
+    // Check exact values and ordered Point read-log equivalence via look.
+    let read_handle = reader(db)?
+    let snap = snapshot(db)
+    let Seen(
+        batched,
+    ) = look(
+        read_handle,
+        snap,
+        None,
+        (copy_env(items), clone(keys)),
+        fn(tx: Tx, env: (Table[String, u64], List[String])) -> Result[List[Option[u64]], Error] {
+            fetch_many(tx, env.0, clone(env.1))
+        },
+    )? else {
+        fail("batched look did not see snapshot")
+    }
+    let Seen(
+        serial,
+    ) = look(
+        read_handle,
+        snap,
+        None,
+        (copy_env(items), clone(keys)),
+        fn(tx: Tx, env: (Table[String, u64], List[String])) -> Result[List[Option[u64]], Error] {
+            let mut out: List[Option[u64]] = list.new()
+            for k in env.1 {
+                list.push(mut out, fetch(tx, env.0, clone(k))?)
+            }
+            Ok(take out)
+        },
+    )? else {
+        fail("serial look did not see snapshot")
+    }
+    if batched.value? != serial.value? || !same_reads(batched.reads, serial.reads) {
+        fail("resident fetch_many values or Point read log diverged from fetch")
+    }
+    drop(take snap)
+    drop(take read_handle)
+
+    // Check SharedCapture resident hoisted fetch_many + long-key pre-sizing.
+    let cut = checkpoint(mut db)?
+    durable(mut db, cut)?
+    close(take db)?
+    let shared = open_shared(dir, c, read_only_opening(dir)?)?
+    let ro = shared_read_only(shared)?
+    let ro_items = read_only_table(ro, "items", std.codec.key_string(), std.codec.of_u64())?
+    let ro_reader = read_only_reader(ro, 0)?
+    let ro_snap = read_only_snapshot(ro)
+    let Seen(
+        shared_batched,
+    ) = look(
+        ro_reader,
+        ro_snap,
+        None,
+        (copy_env(ro_items), clone(keys)),
+        fn(tx: Tx, env: (Table[String, u64], List[String])) -> Result[List[Option[u64]], Error] {
+            fetch_many(tx, env.0, clone(env.1))
+        },
+    )? else {
+        fail("shared batched look did not see snapshot")
+    }
+    let Seen(
+        shared_serial,
+    ) = look(
+        ro_reader,
+        ro_snap,
+        None,
+        (copy_env(ro_items), clone(keys)),
+        fn(tx: Tx, env: (Table[String, u64], List[String])) -> Result[List[Option[u64]], Error] {
+            let mut out: List[Option[u64]] = list.new()
+            for k in env.1 {
+                list.push(mut out, fetch(tx, env.0, clone(k))?)
+            }
+            Ok(take out)
+        },
+    )? else {
+        fail("shared serial look did not see snapshot")
+    }
+    if shared_batched.value? != shared_serial.value?
+        || !same_reads(shared_batched.reads, shared_serial.reads) {
+        fail("SharedCapture fetch_many diverged from fetch")
+    }
+    drop(take ro_snap)
+    drop(take ro_reader)
+    drop(take ro)
+    drop(take shared)
+    close(take other_db)
+}

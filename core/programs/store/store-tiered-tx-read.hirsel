@@ -9,13 +9,81 @@ pub opaque scoped type TxIndexTiered {
 /// (STORE-SPEC §13.3 "Batched point misses").
 /// Alloc: the result list. Cost: one `fetch` per key.
 pub fn fetch_many[K, V](tx: Tx, t: Table[K, V], keys: List[K]) -> Result[List[Option[V]], Error] {
+    let total = list.len(keys)
     let mut rows: List[Option[V]] = list.new()
-    failure_result_from_rep(types.capacity(list.try_reserve(mut rows, list.len(keys))))?
+    failure_result_from_rep(types.capacity(list.try_reserve(mut rows, total)))?
+    if let Some(attempt) = txn.tx_attempt(tx.inner) {
+        if pager.tiered_stopped(attempt) {
+            return Error(Missed)
+        }
+    }
+    if total == 0 {
+        return Ok(take rows)
+    }
+    check_table_read_bytes(tx, t.store, t.id, t.catalog_key, t.catalog_page)?
+    let plan = txn.prepare_resident_table_fetch(tx.inner, t.id)
+    let Some(fast) = plan else {
+        table_fetch_many_loop(
+            tx,
+            total,
+            scoped fn(i: u64) -> Result[(), Error] {
+                list.push(mut rows, fetch(tx, t, keys[i])?)
+                Ok(())
+            },
+        )?
+        return Ok(take rows)
+    }
+    let mut scratch: Bytes = list.with_capacity(16)
+    let use_full = fast.has_staged
+    if use_full {
+        list.put_word_be(mut scratch, t.id)
+    }
     table_fetch_many_loop(
         tx,
-        list.len(keys),
+        total,
         scoped fn(i: u64) -> Result[(), Error] {
-            list.push(mut rows, fetch(tx, t, keys[i])?)
+            let value = if fast.has_reads {
+                let key_len = std.codec.encoded_key_len(t.key, keys[i])
+                let mut full: Bytes = list.with_capacity(int.saturating_add(4u64, key_len))
+                list.put_word_be(mut full, t.id)
+                std.codec.encode_key(t.key, mut full, keys[i])
+                let decoded = failure_result_from_rep(txn.resident_table_fetch_with(
+                    tx.inner,
+                    fast,
+                    full,
+                    list.slice(full, 4, list.len(full)),
+                    scoped fn(raw: Bytes) -> Result[V, Error] {
+                        row_value(t.readers, t.id, raw)
+                    },
+                ))?
+                failure_result_from_rep(txn.note_read(tx.inner, point_event(take full)))?
+                decoded?
+            } else if use_full {
+                list.truncate(mut scratch, 4)
+                std.codec.encode_key(t.key, mut scratch, keys[i])
+                failure_result_from_rep(txn.resident_table_fetch_with(
+                    tx.inner,
+                    fast,
+                    scratch,
+                    list.slice(scratch, 4, list.len(scratch)),
+                    scoped fn(raw: Bytes) -> Result[V, Error] {
+                        row_value(t.readers, t.id, raw)
+                    },
+                ))??
+            } else {
+                list.clear(mut scratch)
+                std.codec.encode_key(t.key, mut scratch, keys[i])
+                failure_result_from_rep(txn.resident_table_fetch_with(
+                    tx.inner,
+                    fast,
+                    scratch,
+                    scratch,
+                    scoped fn(raw: Bytes) -> Result[V, Error] {
+                        row_value(t.readers, t.id, raw)
+                    },
+                ))??
+            }
+            list.push(mut rows, take value)
             Ok(())
         },
     )?

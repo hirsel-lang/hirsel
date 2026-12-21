@@ -20,6 +20,110 @@ fn walk_mixed_checkpoint_leaf(
     }
 }
 
+pub scoped type ResidentTableFetch {
+    source: ResidentTableSource,
+    has_staged: bool,
+    has_reads: bool,
+}
+
+scoped type ResidentTableSource =
+    ResidentTableEmpty
+    | ResidentTableHot(View[Arc[page_layout.Page]])
+    | ResidentTableShared(View[capture.SharedState], u32)
+
+pub fn prepare_resident_table_fetch[Event: inert + shareable + send](
+    tx: TxState[Event],
+    id: u32,
+) -> Option[ResidentTableFetch] in tx {
+    let mut id_key: Bytes = list.with_capacity(4)
+    list.put_word_be(mut id_key, id)
+    let has_staged = pages.data_row_count(tx.ops.rows) != 0 || list.len(tx.below) != 0
+    let has_reads = option.is_some(tx.reads)
+    if let Some(shared) = tx.shared {
+        let Some(root) = capture.shared_resident_table_root(shared, id_key) else {
+            return None
+        }
+        return Some(ResidentTableFetch(
+            source: ResidentTableShared(view shared, root),
+            has_staged,
+            has_reads,
+        ))
+    }
+    let tree = tx_collections(tx)
+    if option.is_some(view tree.checkpoint) {
+        return None
+    }
+    let source = match page_layout.collection_slot(tree.root, id_key) {
+        None => ResidentTableEmpty,
+        Some((HotPage(root), descriptor)) => {
+            let fields = pages.collection_descriptor(descriptor)
+            if fields.residency != ResidentMemory || fields.kind != TableCollection {
+                return None
+            }
+            ResidentTableHot(view root)
+        },
+        Some((ColdPage(_), _)) => return None,
+    }
+    Some(ResidentTableFetch(source, has_staged, has_reads))
+}
+
+pub fn resident_table_fetch_with[Event: inert + shareable + send, R, E](
+    tx: TxState[Event],
+    plan: ResidentTableFetch,
+    full_key: Bytes,
+    suffix: Bytes,
+    decode: scoped fn(Bytes) -> Result[R, E],
+) -> Result[Result[Option[R], E], types.Failure] {
+    if plan.has_staged {
+        if let Some(staged) = staged_row(tx, full_key) {
+            return match staged {
+                Some(raw) => match decode(raw) {
+                    Ok(take v) => Ok(Ok(Some(take v))),
+                    Error(take e) => Ok(Error(take e)),
+                },
+                None => Ok(Ok(None)),
+            }
+        }
+    }
+    match plan.source {
+        ResidentTableEmpty => Ok(Ok(None)),
+        ResidentTableShared(
+            shared,
+            root,
+        ) => match capture.shared_lookup_table_row(shared, root, suffix) {
+            Some(raw) => match decode(raw) {
+                Ok(take v) => Ok(Ok(Some(take v))),
+                Error(take e) => Ok(Error(take e)),
+            },
+            None => Ok(Ok(None)),
+        },
+        ResidentTableHot(root) => {
+            let Some((leaf, slot)) = page_layout.lookup_leaf_slot(root, suffix) else {
+                return Ok(Ok(None))
+            }
+            match page_inline.read_row(leaf, slot) {
+                None => Ok(Ok(None)),
+                Some(ResidentValue(data)) => match decode(data) {
+                    Ok(take v) => Ok(Ok(Some(take v))),
+                    Error(take e) => Ok(Error(take e)),
+                },
+                Some(ExternalValue(ptr)) => {
+                    let Some(attempt) = tx.attempt else {
+                        return Error(Missed)
+                    }
+                    pager.tiered_seek(attempt, SeekKey(types.copied(suffix)?))
+                    let resident = pager.tiered_pinned_blob(attempt, tx.pins, ptr)?
+                    pager.tiered_seek(attempt, SeekOperation)
+                    match decode(resident) {
+                        Ok(take v) => Ok(Ok(Some(take v))),
+                        Error(take e) => Ok(Error(take e)),
+                    }
+                },
+            }
+        },
+    }
+}
+
 fn fetch_base[Event: inert + shareable + send](
     tx: TxState[Event],
     key: Bytes,
