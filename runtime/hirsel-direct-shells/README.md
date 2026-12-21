@@ -24,13 +24,22 @@ operations. The request words below are 64 bits each.
 
 | Op | Handle | Mode | Operand | Success value |
 | --- | --- | --- | --- | --- |
+| 32 | Stdin (7) | 0 | address of the mutable Bytes header, Never | bytes appended |
+| 32 | Stdin (7) | 1 | address of `[Bytes header address, clock, absolute monotonic ns]` | bytes appended |
 | 248 | Clock | 0 | monotonic deadline in ns | 0 |
 | 249 | Cores | 0 | 0 | available count |
 | 249 | Cores | 1 | unsigned 32-bit count | new split handle |
 | 249 | split Cores | 2 | 0 | 0 |
 | 249 | Cores | 3 | address of `[tasks, budget, input, entry]` | task handle |
 
-A cancelled typed wait returns `error=7` (Aborted) with `status=0` and leaves
+Stdin reads return the count in both `value` and `written`. The reactor
+watches fd 0 for readiness without changing descriptor flags. Copies of
+Stdin serialize the final readiness check and read. On failure both counts
+are zero, `status=0`, and the buffer stays unchanged. The low byte of
+`error` is 1 for Aborted, 2 for TimedOut or 3 for Other with errno in the
+upper 32 bits.
+
+A cancelled op 248 wait returns `error=7` (Aborted) with `status=0` and leaves
 the request pending. Ordinary sleeps raise Cancelled. On capacity refusal,
 split and spawn return zero with `error=requested` and `written=available`.
 Spawn propagates the task status. Dedicated helpers run on a private worker

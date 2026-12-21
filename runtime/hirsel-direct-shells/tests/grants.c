@@ -1,5 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 #include <assert.h>
+#include <fcntl.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -28,6 +30,7 @@ extern Outcome hirsel_core_host_io(Word, uint8_t, Word, Word, uint8_t, Word);
 extern Spawn hirsel_core_spawn(Word, Word, Word, Word *, Body, Layout, Word);
 extern Join hirsel_core_join(Word, Word, Word *, Word);
 extern bool hirsel_core_direct_yield(Word);
+extern Word hirsel_core_direct_reactor(Word, Word, Word *);
 extern void hirsel_core_cancel(Word, Word);
 extern void hirsel_core_causes_drop(Word);
 extern bool hirsel_core_observers_install(const Word *);
@@ -132,7 +135,7 @@ static uint8_t marker(Word ctx, Word cfg, Word out) {
     return 0;
 }
 
-// Sim binds Stdin beside Stdout; only the latter writes through the shell.
+// The sourced launcher binds Stdin beside Stdout.
 static uint8_t piped(Word ctx, Word cfg, Word out) {
     (void)out;
     entered++;
@@ -326,7 +329,111 @@ static uint8_t idle(Word ctx, Word config, Word out) {
     return 0;
 }
 
+static int feed, flags;
+
+static uint8_t read_input(Word ctx, Word *result, Word *input) {
+    char bytes[] = "x!";
+    Word buf[] = {(Word)bytes, 1, 2};
+    Word until[] = {(Word)buf, 3, *input};
+    Outcome r = hirsel_core_host_io(ctx, 32, 7, *input ? (Word)until : (Word)buf, !!*input, 30);
+    assert(!r.status && !r.value && !r.written && buf[1] == 1 && !strcmp(bytes, "x!"));
+    assert(fcntl(0, F_GETFL) == flags);
+    *result = r.error;
+    return 0;
+}
+
+static uint8_t interrupt_input(Word ctx, Word *result, Word *input) {
+    Word snapshot[6];
+    assert(!hirsel_core_direct_reactor(ctx, 3, snapshot));
+    assert(snapshot[2] == 0 && snapshot[4] > snapshot[5]);
+    assert(fcntl(0, F_GETFL) == flags);
+    hirsel_core_cancel(ctx, *input);
+    *result = 1;
+    return 0;
+}
+
+static Word completed(Word ctx, Word task) {
+    Word value = 0;
+    Join j = hirsel_core_join(ctx, task, &value, 0);
+    assert(!j.status && !j.kind && !j.causes);
+    return value;
+}
+
+static uint8_t one_byte(Word ctx, Word *result, Word *input) {
+    char byte = 0;
+    Word buf[] = {(Word)&byte, 0, 1};
+    Word until[] = {(Word)buf, *input, UINT64_MAX};
+    Outcome r = hirsel_core_host_io(ctx, 32, 7, (Word)until, 1, 0);
+    assert(!r.status && !r.error && r.value == 1 && r.written == 1 && buf[1] == 1);
+    *result = byte;
+    return 0;
+}
+
+static uint8_t stdin_waits(Word ctx, Word cfg, Word out) {
+    (void)out;
+    assert(hirsel_core_entry_grant(cfg, 6, 0) == 7);
+    for (unsigned i = 0; i < 3; ++i) {
+        Word deadline = !i ? 0 : i == 1 ? UINT64_MAX : nanos(CLOCK_MONOTONIC) + 5000000;
+        Word reader = spawn(ctx, read_input, deadline);
+        assert(hirsel_core_direct_yield(ctx));
+        if (i < 2) assert(completed(ctx, spawn(ctx, interrupt_input, reader)) == 1);
+        assert(completed(ctx, reader) == (i < 2 ? 1 : 2));
+        if (i == 2) assert(nanos(CLOCK_MONOTONIC) >= deadline);
+
+        char byte = (char)('a' + i), data[] = "x!";
+        Word buf[] = {(Word)data, 1, 2};
+        assert(write(feed, &byte, 1) == 1);
+        Outcome r = hirsel_core_host_io(ctx, 32, 7, (Word)buf, 0, 0);
+        assert(!r.status && !r.error && r.value == 1 && r.written == 1);
+        assert(buf[1] == 2 && data[0] == 'x' && data[1] == byte);
+        struct pollfd p = {.fd = 0, .events = POLLIN};
+        assert(!poll(&p, 1, 0) && fcntl(0, F_GETFL) == flags);
+    }
+    char byte = '!';
+    Word buf[] = {(Word)&byte, 0, 1};
+    Word until[] = {(Word)buf, 3, 0};
+    assert(write(feed, "z", 1) == 1);
+    assert(hirsel_core_host_io(ctx, 32, 3, (Word)buf, 0, 0).error);
+    assert(hirsel_core_host_io(ctx, 32, 7, (Word)until, 1, 0).error == 2);
+    assert(!buf[1] && byte == '!');
+    buf[2] = 0;
+    Outcome full = hirsel_core_host_io(ctx, 32, 7, (Word)until, 1, 0);
+    assert(!full.error && !full.status && !full.value);
+    assert(completed(ctx, spawn(ctx, one_byte, 3)) == 'z');
+    Word first_read = spawn(ctx, one_byte, 3);
+    Word next_read = spawn(ctx, one_byte, 3);
+    assert(hirsel_core_direct_yield(ctx) && hirsel_core_direct_yield(ctx));
+    assert(write(feed, "pq", 2) == 2);
+    Word a = completed(ctx, first_read), b = completed(ctx, next_read);
+    assert((a == 'p' && b == 'q') || (a == 'q' && b == 'p'));
+    assert(!close(feed));
+    buf[2] = 1;
+    Outcome eof = hirsel_core_host_io(ctx, 32, 7, (Word)buf, 0, 0);
+    assert(!eof.status && !eof.error && !eof.value && !buf[1] && byte == '!');
+    return 0;
+}
+
+static void check_stdin(void) {
+    int saved = dup(0);
+    Word params[][2] = {{6, 0}, {2, 0}, {9, 0}};
+    Word input[40] = {1048576, [5] = (1 << 6) | 4 | (1 << 9), [7] = (Word)params, [8] = 3};
+    for (int i = 0; i < 2; ++i) {
+        int fds[2];
+        assert(!pipe(fds));
+        feed = fds[1];
+        if (fds[0] != 0) assert(dup2(fds[0], 0) == 0 && !close(fds[0]));
+        if (i) assert(!fcntl(0, F_SETFL, O_NONBLOCK));
+        flags = fcntl(0, F_GETFL);
+        assert(flags >= 0);
+        if (i) assert(!hirsel_core_os_run_with_sources(input, 0, 0, stdin_waits));
+        else assert(!hirsel_core_os_run(input, 0, stdin_waits));
+    }
+    if (saved >= 0) assert(dup2(saved, 0) == 0 && !close(saved));
+    else assert(!close(0));
+}
+
 int main(void) {
+    check_stdin();
     Word kinds[] = {2, 0, 9, 0};
     Word launch[40] = {1048576, [5]=4 | (1 << 9), [7]=(Word)kinds, [8]=2};
     Word simulated[40] = {1048576, [5]=1 << 9, [7]=(Word)(kinds + 2), [8]=1};
