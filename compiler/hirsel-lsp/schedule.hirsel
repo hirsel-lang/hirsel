@@ -1,0 +1,532 @@
+pub fn cancel_pending(r: protocol.StreamReader, id_raw: String) -> bool {
+    for take body in protocol.buffered(r) {
+        let Ok(text) = string.from_utf8(take body) else {
+            continue
+        }
+        region reg {
+            let Ok(msg) = std.json.parse(reg, text) else {
+                continue
+            }
+            let Some(m) = jfield(msg, "method") else {
+                continue
+            }
+            let Some(v) = jfield(msg, "jsonrpc") else {
+                continue
+            }
+            if jstr(v) != Some("2.0") {
+                continue
+            }
+            if let Some(iv) = jfield(msg, "id") {
+                if jraw_id(iv) == Some(clone(id_raw)) {
+                    return false
+                }
+                continue
+            }
+            if jstr(m) != Some("$/cancelRequest") {
+                continue
+            }
+            let Some(pv) = jfield(msg, "params") else {
+                continue
+            }
+            let Some(iv) = jfield(pv, "id") else {
+                continue
+            }
+            if jraw_id(iv) == Some(clone(id_raw)) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+fn publish_all(
+    out: Stdout,
+    input: Stdin,
+    mut r: protocol.StreamReader,
+    mut st: State,
+) -> Result[bool, WriteError] waits {
+    st.pending_publish = true
+    if superseded(input, mut r) {
+        return Ok(false)
+    }
+    let mut by_uri: Map[String, List[String]] = map.new()
+    let mut cfg_has_diags: Map[String, bool] = map.new()
+    for doc in st.docs {
+        if materialize.is_materialized(st.cache, doc.path) {
+            continue
+        }
+        if owns(st, doc.path) {
+            ensure_uri_entry(mut by_uri, doc.uri)
+        }
+    }
+    for cfg in st.configs {
+        let uri = match find_doc(st.docs, cfg.path) {
+            Some(idx) => clone(st.docs[idx].uri),
+            None => text.file_uri(cfg.path),
+        }
+        ensure_uri_entry(mut by_uri, uri)
+        if !list.is_empty(cfg.diagnostics) {
+            map.insert(mut cfg_has_diags, clone(uri), true)
+            for item in cfg.diagnostics {
+                put_diag_entry(mut by_uri, uri, clone(item))
+            }
+        }
+    }
+    for i in 0u64 .. list.len(st.projects) {
+        if !st.projects[i].opened {
+            st.projects[i].items = list.new()
+            for (mpath, msg) in st.projects[i].manifest_problems {
+                let muri = text.file_uri(mpath)
+                put_diag_entry(mut by_uri, muri, problem_item(msg))
+            }
+            if !list.is_empty(st.projects[i].manifest_problems) {
+                for doc in st.docs {
+                    if !config.is_config(doc.path) && in_project(st.projects[i], doc.path) {
+                        if let Some(take litem) = lexical_diag_item(doc, st.encoding) {
+                            put_diag_entry(mut by_uri, doc.uri, take litem)
+                        }
+                    }
+                }
+            }
+            if let Some(msg) = view st.projects[i].problem {
+                let item = problem_item(msg)
+                for doc in st.docs {
+                    if in_project(st.projects[i], doc.path) {
+                        if config.is_config(doc.path) {
+                            if is_manifest(doc.path)
+                                && option.is_none(map.get(cfg_has_diags, doc.uri)) {
+                                put_diag_entry(mut by_uri, doc.uri, clone(item))
+                            }
+                        } else {
+                            put_diag_entry(mut by_uri, doc.uri, clone(item))
+                        }
+                    }
+                }
+            }
+            continue
+        }
+        let answer = workspace.diagnostics(st.projects[i].prov)
+        let mut groups = diagnostics.project_answer(
+            answer,
+            st.projects[i].path,
+            st.docs,
+            st.encoding,
+            st.related_info,
+        )
+        if st.shadowed_arms {
+            let arms = workspace.advice(st.projects[i].prov, st.projects[i].path, None)
+            diagnostics.append_advice(mut groups, arms, st.docs, st.encoding)
+        }
+        let dropped = workspace.discarded(st.projects[i].prov, st.projects[i].path, None)
+        diagnostics.append_discarded(mut groups, dropped, st.docs, st.encoding)
+        let mut proj_items: List[String] = list.new()
+        for g in groups {
+            let is_cfg_uri = ends_with(g.uri, ".hdata")
+            let has_cfg = option.is_some(map.get(cfg_has_diags, g.uri))
+            for it in g.items {
+                list.push(mut proj_items, clone(it))
+                if is_cfg_uri && has_cfg && !is_coded_diag(it) {
+                    continue
+                }
+                put_diag_entry(mut by_uri, g.uri, clone(it))
+            }
+        }
+        for member in answer.members {
+            if let UnavailableMember(msg) = view member.coverage {
+                let item = problem_item(msg)
+                for doc in st.docs {
+                    if !config.is_config(doc.path) && in_project(st.projects[i], doc.path) {
+                        let belongs = if member.directory == diagnostics.ROOT_MEMBER {
+                            true
+                        } else if let Some((dm, _)) = member_for_path(st.projects[i], doc.path) {
+                            wire_dir(dm) == member.directory
+                        } else {
+                            false
+                        }
+                        if belongs {
+                            put_diag_entry(mut by_uri, doc.uri, clone(item))
+                        }
+                    }
+                }
+            }
+        }
+        st.projects[i].items = take proj_items
+    }
+    let mut uris: List[String] = list.new()
+    for (u, _) in by_uri {
+        list.push(mut uris, clone(u))
+    }
+    list.sort_ordered(mut uris)
+    if defer_publication(input, mut r) {
+        return Ok(false)
+    }
+    for old_uri in st.published_uris {
+        if !has_string(uris, old_uri) {
+            let params = diagnostics.publish_params(old_uri, None, list.new())
+            protocol.write_frame(
+                out,
+                protocol.json_notify("textDocument/publishDiagnostics", params),
+            )?
+        }
+    }
+    for u in uris {
+        let items = match map.get(by_uri, u) {
+            Some(xs) => clone(xs),
+            None => list.new(),
+        }
+        let ver = match find_doc_by_uri(st.docs, u) {
+            Some(idx) => Some(st.docs[idx].version),
+            None => None,
+        }
+        let params = diagnostics.publish_params(u, ver, items)
+        protocol.write_frame(out, protocol.json_notify("textDocument/publishDiagnostics", params))?
+    }
+    st.published_uris = take uris
+    st.pending_publish = false
+    Ok(true)
+}
+
+type Refresh: key = Overlay | Saved | Reload
+
+pub fn same_saved_inputs(a: workspace.Provider, b: workspace.Provider) -> bool {
+    if a.root_manifest != b.root_manifest
+        || a.std_capture != b.std_capture
+        || a.std_sources != b.std_sources
+        || a.root_lock != b.root_lock
+        || a.root_test_lock != b.root_test_lock
+        || a.workspace.target != b.workspace.target
+        || a.workspace.include_tests != b.workspace.include_tests
+        || !list.is_empty(a.workspace.pins)
+        || !list.is_empty(b.workspace.pins)
+        || list.len(a.workspace.members) != list.len(b.workspace.members)
+        || list.len(a.published) != list.len(b.published) {
+        return false
+    }
+    for i in 0u64 .. list.len(a.published) {
+        if a.published[i].id != b.published[i].id || a.published[i].root != b.published[i].root {
+            return false
+        }
+    }
+    for i in 0u64 .. list.len(a.workspace.members) {
+        let old = view a.workspace.members[i]
+        let fresh = view b.workspace.members[i]
+        if old.directory != fresh.directory || list.len(old.files) != list.len(fresh.files) {
+            return false
+        }
+        for j in 0u64 .. list.len(old.files) {
+            if old.files[j].path != fresh.files[j].path
+                || old.files[j].content != fresh.files[j].content {
+                return false
+            }
+        }
+    }
+    true
+}
+
+fn sync(
+    root: Dir,
+    out: Stdout,
+    input: Stdin,
+    mut r: protocol.StreamReader,
+    mut st: State,
+    refresh: Refresh,
+) -> Result[bool, WriteError] waits {
+    let mut wanted: List[(String, bool)] = list.new()
+    let mut paths: List[String] = list.new()
+    for doc in st.docs {
+        if materialize.is_materialized(st.cache, doc.path) {
+            continue
+        }
+        list.push(mut paths, clone(doc.path))
+    }
+    let mut changed: Map[String, String] = map.new()
+    for path in paths {
+        let Some((key, detached)) = project_key(root, mut st, path) else {
+            continue
+        }
+        if has_string(st.dirty, path) {
+            map.insert(mut changed, clone(path), clone(key))
+        }
+        let mut seen = false
+        for (k, _) in wanted {
+            if k == key {
+                seen = true
+                break
+            }
+        }
+        if !seen {
+            list.push(mut wanted, (take key, detached))
+        }
+    }
+    let mut next: List[Project] = list.new()
+    for p in st.projects {
+        let mut keep = false
+        for (k, d) in wanted {
+            if k == p.key && d == p.detached {
+                keep = true
+                break
+            }
+        }
+        if keep {
+            list.push(mut next, clone(p))
+        }
+    }
+    for (k, d) in wanted {
+        let mut found = false
+        for p in next {
+            if p.key == k {
+                found = true
+                break
+            }
+        }
+        if !found {
+            list.push(mut next, new_project(clone(k), d))
+        }
+    }
+    let interruptible = !list.is_empty(st.dirty)
+    let mut retained: List[u64] = []
+    for i in 0u64 .. list.len(next) {
+        if interruptible && superseded(input, mut r) {
+            return Ok(false)
+        }
+        let mut reopen = refresh != Overlay || !next[i].opened
+        let mut edits: List[compiler.WorkspaceEdit] = []
+        if !reopen {
+            for doc in st.docs {
+                let Some(key) = map.get(changed, doc.path) else {
+                    continue
+                }
+                if key != next[i].key {
+                    continue
+                }
+                if is_manifest(doc.path) {
+                    reopen = true
+                    break
+                }
+                if config.is_config(doc.path) {
+                    continue
+                }
+                let Some((dir, inner)) = member_for_path(next[i], doc.path) else {
+                    reopen = true
+                    break
+                }
+                list.push(
+                    mut edits,
+                    Put(
+                        directory: wire_dir(dir),
+                        file: compiler.WorkspaceFile(path: inner, content: clone(doc.text)),
+                    ),
+                )
+            }
+        }
+        if reopen {
+            let mut fresh = new_project(clone(next[i].key), next[i].detached)
+            open_project(root, mut st, mut fresh)
+            if refresh == Saved
+                && next[i].opened
+                && fresh.opened
+                && same_saved_inputs(next[i].prov, fresh.prov) {
+                reopen = false
+            } else {
+                next[i] = take fresh
+            }
+        } else if !list.is_empty(edits) {
+            workspace.apply(mut next[i].prov, edits)
+        }
+        if next[i].opened && (reopen || !list.is_empty(edits)) {
+            if !check_candidate(
+                mut next[i].prov,
+                mut r,
+                interruptible,
+                scoped fn(mut stream: protocol.StreamReader) waits {
+                    let _ = protocol.poll(input, mut stream)
+                },
+            ) {
+                return Ok(false)
+            }
+        }
+        list.push(mut retained, list.len(next[i].plans))
+        for j in 0u64 .. list.len(next[i].plans) {
+            next[i].plans[j].used = false
+        }
+    }
+    let mut next_configs: List[config.CachedConfig] = []
+    for di in 0u64 .. list.len(st.docs) {
+        let doc = view st.docs[di]
+        if !config.is_config(doc.path) || !owns(st, doc.path) {
+            continue
+        }
+        if interruptible && superseded(input, mut r) {
+            return Ok(false)
+        }
+        let prior = if has_string(st.dirty, doc.path) {
+            None
+        } else {
+            find_config(st.configs, doc.path)
+        }
+        let root_opt = config.document_root(doc.text)
+        let cfg = match config.select(doc.path, clone(root_opt)) {
+            config.BuiltIn(take roots) => {
+                if let Some(ci) = prior {
+                    list.push(mut next_configs, clone(st.configs[ci]))
+                    continue
+                }
+                config.prepare_hooks(mut st.schemas, list.slice(st.docs, di, di + 1))
+                if interruptible && superseded(input, mut r) {
+                    return Ok(false)
+                }
+                config.check_builtin(
+                    st.schemas,
+                    doc,
+                    take roots,
+                    root_opt,
+                    st.encoding,
+                    st.related_info,
+                )
+            },
+            config.Registered(take schema) => match project_for_list(next, doc.path) {
+                Some(pi) => {
+                    let mut plans = replace(mut next[pi].plans, [])
+                    let result = config.prepare_registered(
+                        mut plans,
+                        doc,
+                        schema,
+                        next[pi].prov,
+                        next[pi].path,
+                        next[pi].opened,
+                        next[pi].problem,
+                        st.encoding,
+                    )
+                    next[pi].plans = take plans
+                    match result {
+                        Error(take issue) => take issue,
+                        Ok((index, _)) => {
+                            if index < retained[pi] {
+                                if let Some(ci) = prior {
+                                    list.push(mut next_configs, clone(st.configs[ci]))
+                                    continue
+                                }
+                            }
+                            if interruptible && superseded(input, mut r) {
+                                return Ok(false)
+                            }
+                            config.check_registered(
+                                doc,
+                                next[pi].plans[index],
+                                st.encoding,
+                                st.related_info,
+                            )
+                        },
+                    }
+                },
+                None => config.single_diag_config(
+                    doc,
+                    schema.start,
+                    schema.end,
+                    "data.root.no_workspace", "document root \(schema.alias).\(schema.ty) is not built in, and no workspace encloses this file to register it",
+                    st.encoding,
+                ),
+            },
+        }
+        list.push(mut next_configs, take cfg)
+    }
+    if interruptible && superseded(input, mut r) {
+        return Ok(false)
+    }
+    for i in 0u64 .. list.len(next) {
+        let plans = replace(mut next[i].plans, [])
+        for take plan in plans {
+            if plan.used {
+                list.push(mut next[i].plans, take plan)
+            }
+        }
+    }
+    st.projects = take next
+    st.configs = take next_configs
+    st.dirty = []
+    publish_all(out, input, mut r, mut st)
+}
+
+pub fn queue_change(mut st: State, params: std.json.Json) -> Option[()] {
+    let td = jfield(params, "textDocument")?
+    let uri = jstr(jfield(td, "uri")?)?
+    let ver = std.json.as_i64(jfield(td, "version")?)?
+    let path = text.file_path(uri)?
+    let idx = find_doc(st.docs, path)?
+    let changes = parse_changes(params)?
+    let (take updated, take lines) = text.apply_changes(st.docs[idx], ver, changes, st.encoding)?
+    st.docs[idx].version = ver
+    st.docs[idx].text = take updated
+    st.docs[idx].lines = take lines
+    st.generation += 1
+    if !has_string(st.dirty, path) {
+        list.push(mut st.dirty, take path)
+    }
+    Some(())
+}
+
+fn notification(take body: Bytes) -> Option[String] {
+    let Ok(raw) = string.from_utf8(take body) else {
+        return None
+    }
+    region reg {
+        let Ok(msg) = std.json.parse(reg, raw) else {
+            return None
+        }
+        if option.is_some(jfield(msg, "id")) || jstr(jfield(msg, "jsonrpc")?) != Some("2.0") {
+            return None
+        }
+        return jstr(jfield(msg, "method")?)
+    }
+}
+
+pub fn change_next(r: protocol.StreamReader) -> bool {
+    let Some(take frame) = protocol.peek(r) else {
+        return false
+    }
+    notification(take frame) == Some("textDocument/didChange")
+}
+
+fn superseded(input: Stdin, mut r: protocol.StreamReader) -> bool waits {
+    let _ = protocol.poll(input, mut r)
+    change_next(r)
+}
+
+fn defer_publication(input: Stdin, mut r: protocol.StreamReader) -> bool waits {
+    let _ = protocol.poll(input, mut r)
+    for take body in protocol.buffered(r) {
+        let Some(method) = notification(take body) else {
+            continue
+        }
+        if method == "textDocument/didChange" || method == "hirsel/testBarrier" {
+            return true
+        }
+    }
+    false
+}
+
+pub fn check_candidate(
+    mut candidate: workspace.Provider,
+    mut r: protocol.StreamReader,
+    interruptible: bool,
+    poll: scoped fn(mut protocol.StreamReader) waits,
+) -> bool waits {
+    if interruptible {
+        poll(mut r)
+        if change_next(r) {
+            return false
+        }
+    }
+    let mut job = workspace.begin(mut candidate)
+    loop {
+        if interruptible {
+            poll(mut r)
+            if change_next(r) {
+                return false
+            }
+        }
+        if workspace.advance(mut candidate, mut job) {
+            return true
+        }
+    }
+}
