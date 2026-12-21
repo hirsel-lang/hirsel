@@ -210,6 +210,32 @@
     ret
 
 .section .text.task_work_steps
+    mov r9, rcx
+    mov rcx, rsi
+    xor eax, eax
+    test rdi, rdi
+    je .Lwork_add_weight
+    mov rax, rdi
+    sub rax, 1
+    shr rax, cl
+    add rax, 1
+.Lwork_add_weight:
+    add rax, rdx
+    jc .Lwork_slow
+    mov r10, [r14+16]
+    cmp rax, r10
+    jae .Lwork_slow
+    sub r10, rax
+    mov [r14+16], r10
+    xor edx, edx
+    ret
+.Lwork_slow:
+    mov r8, r9
+    mov rcx, rdx
+    mov rdx, rsi
+    STATUS_CALL
+
+.section .text.task_foreign_call
     mov r8, rcx
     mov rcx, rdx
     mov rdx, rsi

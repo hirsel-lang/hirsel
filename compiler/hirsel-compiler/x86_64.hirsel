@@ -136,7 +136,7 @@ fn field_op(mut a: Asm, opcode: u8, reg: u8, base: u8, off: u32) -> Result[(), E
     mem_op(mut a, (false, true, [opcode]), reg, base, off)
 }
 
-fn xmm_field_op(mut a: Asm, opcode: u8, base: u8, off: u32) -> Result[(), EncodeFault] {
+fn xmm_field_op(mut a: Asm, opcode: u8, xmm: u8, base: u8, off: u32) -> Result[(), EncodeFault] {
     let mode: u8 = if off == 0 && base & 7 != 5 {
         0
     } else if off <= 127 {
@@ -151,7 +151,7 @@ fn xmm_field_op(mut a: Asm, opcode: u8, base: u8, off: u32) -> Result[(), Encode
     }
     byte(mut a, 0x0F)?
     byte(mut a, opcode)?
-    byte(mut a, modrm(mode, 0, base))?
+    byte(mut a, modrm(mode, xmm, base))?
     if base & 7 == 4 {
         byte(mut a, 0x24)?
     }
@@ -163,16 +163,16 @@ fn xmm_field_op(mut a: Asm, opcode: u8, base: u8, off: u32) -> Result[(), Encode
     Ok(())
 }
 
-fn xmm_frame_op(mut a: Asm, at: At, opcode: u8, off: u64) -> Result[(), EncodeFault] {
+fn xmm_frame_op(mut a: Asm, at: At, opcode: u8, xmm: u8, off: u64) -> Result[(), EncodeFault] {
     start(mut a)
     byte(mut a, 0xF3)?
     byte(mut a, 0x0F)?
     byte(mut a, opcode)?
     if off <= 120 {
-        byte(mut a, modrm(1, 0, machine.RBP))?
+        byte(mut a, modrm(1, xmm, machine.RBP))?
         return byte(mut a, ir.narrow(248 - off))
     }
-    byte(mut a, modrm(2, 0, machine.RBP))?
+    byte(mut a, modrm(2, xmm, machine.RBP))?
     disp(mut a, at, off)
 }
 
@@ -479,6 +479,7 @@ fn op_max_bytes(o: machine.Op) -> u64 {
         machine.TaskGuard(..) => 56,
         machine.Wide(..) | machine.Jump(..) => 5,
         machine.BitCount(..) => 24,
+        machine.Prefetch(..) => 6,
         machine.Float(..) => 40,
         machine.FloatFlags(..) => 20,
         machine.Simd(..) => 24,
@@ -1196,6 +1197,26 @@ fn op(mut a: Asm, p: machine.Plan, at: At, o: machine.Op) -> Result[(), EncodeFa
             if b == machine.Clz {
                 op(mut a, p, at, machine.Imm(dst: machine.R10, bits: 63))?
                 reg_op(mut a, 0x31, machine.R10, d)?
+            }
+        }
+        machine.Prefetch(addr: r) => {
+            start(mut a)
+            if r >= 8 {
+                byte(mut a, rex(false, 0, r))?
+            }
+            byte(mut a, 0x0F)?
+            byte(mut a, 0x18)?
+            let mode: u8 = if r & 7 == 5 {
+                1
+            } else {
+                0
+            }
+            byte(mut a, modrm(mode, 1, r))?
+            if r & 7 == 4 {
+                byte(mut a, 0x24)?
+            }
+            if mode == 1 {
+                byte(mut a, 0)?
             }
         }
         machine.Wide(op: w) => {
@@ -1920,8 +1941,134 @@ fn encode_entry_mode(
                     if list.is_empty(ins) {
                         ins = live_ins(p)
                     }
+                    let mut fused_end = 0u64
+                    if !pair.is_store {
+                        let k1 = past(blk.ops, pair.end)
+                        if let Some(next) = movdqu_pair(blk.ops, k1, pops) {
+                            if next.is_store
+                                && next.low_slot == pair.low_slot
+                                && next.swap_halves == pair.swap_halves
+                                && !pair_slot_clash(next.base_slot, pair.low_slot)
+                                && (next.base_slot != None || next.base_reg != pair.scratch)
+                                && live_at(p, ins, i, next.end)
+                                    & (reg_bit(pair.scratch) | reg_bit(next.scratch))
+                                    == 0 {
+                                let dead = slots_dead_after(
+                                    p,
+                                    i,
+                                    j,
+                                    next.end,
+                                    pair.low_slot,
+                                    pair.low_slot - 8,
+                                )
+                                let no_swap = !dead
+                                    && pair.swap_halves
+                                    && slots_only_movdqu(p, ins, a.frame, pair.low_slot)
+                                emit_movdqu_copy16(
+                                    mut a,
+                                    At(block: i, op: j),
+                                    pair,
+                                    next,
+                                    dead,
+                                    no_swap,
+                                )?
+                                fused_end = next.end
+                            } else if !next.is_store
+                                && pair.low_slot != next.low_slot
+                                && pair.low_slot != next.low_slot - 8
+                                && next.low_slot != pair.low_slot - 8
+                                && !pair_slot_clash(next.base_slot, pair.low_slot)
+                                && (next.base_slot != None || next.base_reg != pair.scratch) {
+                                let k2 = past(blk.ops, next.end)
+                                if let Some(s0) = movdqu_pair(blk.ops, k2, pops) {
+                                    let k3 = past(blk.ops, s0.end)
+                                    if let Some(s1) = movdqu_pair(blk.ops, k3, pops) {
+                                        if s0.is_store
+                                            && s1.is_store
+                                            && s0.low_slot == pair.low_slot
+                                            && s0.swap_halves == pair.swap_halves
+                                            && s1.low_slot == next.low_slot
+                                            && s1.swap_halves == next.swap_halves
+                                            && !pair_slot_clash(s0.base_slot, pair.low_slot)
+                                            && !pair_slot_clash(s0.base_slot, next.low_slot)
+                                            && !pair_slot_clash(s1.base_slot, pair.low_slot)
+                                            && !pair_slot_clash(s1.base_slot, next.low_slot)
+                                            && (
+                                                s0.base_slot != None
+                                                    || (
+                                                        s0.base_reg != pair.scratch
+                                                            && s0.base_reg != next.scratch
+                                                    )
+                                            )
+                                            && (
+                                                s1.base_slot != None
+                                                    || (
+                                                        s1.base_reg != pair.scratch
+                                                            && s1.base_reg != next.scratch
+                                                            && s1.base_reg != s0.scratch
+                                                    )
+                                            )
+                                            && live_at(p, ins, i, s1.end)
+                                                & (
+                                                    reg_bit(pair.scratch)
+                                                        | reg_bit(next.scratch)
+                                                        | reg_bit(s0.scratch)
+                                                        | reg_bit(s1.scratch)
+                                                )
+                                                == 0 {
+                                            let dead0 = slots_dead_after(
+                                                p,
+                                                i,
+                                                j,
+                                                s1.end,
+                                                pair.low_slot,
+                                                pair.low_slot - 8,
+                                            )
+                                            let dead1 = slots_dead_after(
+                                                p,
+                                                i,
+                                                j,
+                                                s1.end,
+                                                next.low_slot,
+                                                next.low_slot - 8,
+                                            )
+                                            let no_swap0 = !dead0
+                                                && pair.swap_halves
+                                                && slots_only_movdqu(p, ins, a.frame, pair.low_slot)
+                                            let no_swap1 = !dead1
+                                                && next.swap_halves
+                                                && slots_only_movdqu(p, ins, a.frame, next.low_slot)
+                                            emit_movdqu_copy32(
+                                                mut a,
+                                                At(block: i, op: j),
+                                                pair,
+                                                next,
+                                                s0,
+                                                s1,
+                                                dead0,
+                                                dead1,
+                                                no_swap0,
+                                                no_swap1,
+                                            )?
+                                            fused_end = s1.end
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if fused_end != 0 {
+                        held = None
+                        copied = None
+                        stored = None
+                        resume = fused_end
+                        zero = None
+                        continue
+                    }
                     if live_at(p, ins, i, pair.end) & reg_bit(pair.scratch) == 0 {
-                        emit_movdqu_pair(mut a, At(block: i, op: j), pair)?
+                        let no_swap = pair.swap_halves
+                            && slots_only_movdqu(p, ins, a.frame, pair.low_slot)
+                        emit_movdqu_pair(mut a, At(block: i, op: j), pair, no_swap)?
                         held = None
                         copied = None
                         stored = None

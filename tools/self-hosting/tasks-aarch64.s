@@ -191,6 +191,27 @@
     RETURN
 
 .section .text.task_work_steps
+    mov x9, xzr
+    cbz x0, .Lwork_add_weight
+    sub x9, x0, #1
+    lsr x9, x9, x1
+    add x9, x9, #1
+.Lwork_add_weight:
+    adds x9, x9, x2
+    b.cs .Lwork_slow
+    ldr x10, [x28, #16]
+    cmp x9, x10
+    b.hs .Lwork_slow
+    sub x10, x10, x9
+    str x10, [x28, #16]
+    RETURN
+.Lwork_slow:
+    mov x4, x3
+    mov x3, x2
+    mov x2, x1
+    CHECK
+
+.section .text.task_foreign_call
     mov x4, x3
     mov x3, x2
     mov x2, x1

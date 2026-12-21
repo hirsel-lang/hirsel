@@ -1147,13 +1147,21 @@ fn reg_effect(p: machine.Plan, ops: List[machine.Op], j: u64) -> (u64, u64) {
         machine.Field(base: b, ..) => (reg_bit(b), 0),
         machine.Arith(dst: d, src: s, ..) => (reg_bit(d) | reg_bit(s), reg_bit(d)),
         machine.BitCount(dst: d, src: s, ..) => (reg_bit(s), reg_bit(d) | r10),
+        machine.Prefetch(addr: r) => (reg_bit(r), 0),
         machine.Wide(..) => (rax | rdx | r10, rax | rdx),
         machine.Shift(dst: d, ..) => (reg_bit(d) | reg_bit(machine.RCX), reg_bit(d)),
         machine.ShiftImm(dst: d, ..) => (reg_bit(d), reg_bit(d)),
         machine.Float(dst: d, left: l, right: r, ..) => (reg_bit(l) | reg_bit(r), reg_bit(d)),
         machine.FloatFlags(left: l, right: r, ..) => (reg_bit(l) | reg_bit(r), 0),
         machine.Simd(dst: d, left: l, right: r, ..) => (reg_bit(l) | reg_bit(r), reg_bit(d)),
-        machine.Swizzle16(out0: o0, out1: o1, t0: t0, t1: t1, i0: i0, i1: i1) => (
+        machine.Swizzle16(
+            out0: o0,
+            out1: o1,
+            t0: t0,
+            t1: t1,
+            i0: i0,
+            i1: i1,
+        ) => (
             loc_bit(t0) | loc_bit(t1) | loc_bit(i0) | loc_bit(i1),
             rax | r10 | r11 | loc_bit(o0) | loc_bit(o1),
         ),
@@ -1452,7 +1460,17 @@ fn overwritten(p: machine.Plan, ops: List[machine.Op], end: u64, mask: u64) -> b
     let mut pending = mask
     for j in end .. list.len(ops) {
         match ops[j] {
-            machine.Origin(..) | machine.Expect(..) | machine.Define(..) => continue,
+            machine.Origin(..) | machine.Term | machine.Expect(..) | machine.Define(..) => continue,
+            machine.Ret => {
+                let volatile = reg_bit(machine.RCX)
+                    | reg_bit(machine.RSI)
+                    | reg_bit(machine.RDI)
+                    | reg_bit(machine.R8)
+                    | reg_bit(machine.R9)
+                    | reg_bit(machine.R10)
+                    | reg_bit(machine.R11)
+                return pending & ~volatile == 0
+            }
             machine.Move(..)
                 | machine.Imm(..)
                 | machine.Arith(..)
@@ -1484,7 +1502,10 @@ fn word_rotate_imm(p: machine.Plan, ops: List[machine.Op], j: u64) -> Option[(u6
     let machine.ShiftImm(op: op1, dst: d1, count: n1) = ops[first] else {
         return None
     }
-    if d1 != left || n1 == 0 || n1 >= 64 || (op1 != machine.ShiftLeft && op1 != machine.ShiftRight) {
+    if d1 != left
+        || n1 == 0
+        || n1 >= 64
+        || (op1 != machine.ShiftLeft && op1 != machine.ShiftRight) {
         return None
     }
     let want_op2 = if op1 == machine.ShiftLeft {
@@ -1505,9 +1526,11 @@ fn word_rotate_imm(p: machine.Plan, ops: List[machine.Op], j: u64) -> Option[(u6
             }
             (r, false)
         }
-        machine.ShiftImm(op: op2, dst: d2, count: n2) if d2 == src
-            && op2 == want_op2
-            && n2 == want_n2 => (src, true),
+        machine.ShiftImm(
+            op: op2,
+            dst: d2,
+            count: n2,
+        ) if d2 == src && op2 == want_op2 && n2 == want_n2 => (src, true),
         _ => return None,
     }
     let combine = next_op(ops, mut at)?
@@ -1625,6 +1648,9 @@ fn side_access(
 // as unrolled.
 // Returns whether it emitted the loop and whether r10 still holds what it held.
 fn copy_loop(mut a: Asm, run: CopyRun, live: u64) -> Result[Option[bool], EncodeFault] {
+    if run.n < 5 {
+        return Ok(None)
+    }
     let Some(span): Option[i64] = int.try_narrow(run.n * 8) else {
         return Ok(None)
     }
@@ -2050,7 +2076,11 @@ type MovdquPair {
     scratch: u8,
 }
 
-fn movdqu_half_load(ops: List[machine.Op], k: u64, pops: u64) -> Option[(Option[u64], u8, u32, u64, u8, u64)] {
+fn movdqu_half_load(
+    ops: List[machine.Op],
+    k: u64,
+    pops: u64,
+) -> Option[(Option[u64], u8, u32, u64, u8, u64)] {
     if k >= pops {
         return None
     }
@@ -2095,7 +2125,11 @@ fn movdqu_half_load(ops: List[machine.Op], k: u64, pops: u64) -> Option[(Option[
     Some((base_slot, base, off, slot, d, k2 + 1))
 }
 
-fn movdqu_half_store(ops: List[machine.Op], k: u64, pops: u64) -> Option[(Option[u64], u8, u32, u64, u8, u64)] {
+fn movdqu_half_store(
+    ops: List[machine.Op],
+    k: u64,
+    pops: u64,
+) -> Option[(Option[u64], u8, u32, u64, u8, u64)] {
     if k >= pops {
         return None
     }
@@ -2205,21 +2239,301 @@ fn movdqu_pair(ops: List[machine.Op], j: u64, pops: u64) -> Option[MovdquPair] {
     None
 }
 
-fn emit_movdqu_pair(mut a: Asm, at: At, pair: MovdquPair) -> Result[(), EncodeFault] {
+fn op_reads_slot(o: machine.Op, s: u64) -> bool {
+    match o {
+        machine.Move(src: machine.Slot(x), ..) => x == s,
+        machine.Swizzle16(t0: a, t1: b, i0: c, i1: d, ..) => {
+            a == machine.Slot(s)
+                || b == machine.Slot(s)
+                || c == machine.Slot(s)
+                || d == machine.Slot(s)
+        }
+        machine.TaskGuard(site: machine.Slot(x), ..) => x == s,
+        machine.Lea(..) => true,
+        _ => false,
+    }
+}
+
+fn slots_dead_after(
+    p: machine.Plan,
+    blk: u64,
+    copy_start: u64,
+    after: u64,
+    s0: u64,
+    s1: u64,
+) -> bool {
+    let ops = view p.blocks[blk].ops
+    let mut dead0 = false
+    let mut dead1 = false
+    let mut j = after
+    while j < list.len(ops) {
+        let o = ops[j]
+        if (!dead0 && op_reads_slot(o, s0)) || (!dead1 && op_reads_slot(o, s1)) {
+            return false
+        }
+        match o {
+            machine.Move(dst: machine.Slot(x), src: machine.Reg(_)) => {
+                if x == s0 {
+                    dead0 = true
+                }
+                if x == s1 {
+                    dead1 = true
+                }
+            }
+            machine.Swizzle16(out0: a, out1: b, ..) => {
+                if a == machine.Slot(s0) || b == machine.Slot(s0) {
+                    dead0 = true
+                }
+                if a == machine.Slot(s1) || b == machine.Slot(s1) {
+                    dead1 = true
+                }
+            }
+            machine.Ret | machine.Trap => return true,
+            _ => {}
+        }
+        if dead0 && dead1 {
+            return true
+        }
+        j += 1
+    }
+    for bi in 0u64 .. list.len(p.blocks) {
+        let bops = view p.blocks[bi].ops
+        for k in 0u64 .. list.len(bops) {
+            if bi == blk && k >= copy_start {
+                continue
+            }
+            let o = bops[k]
+            if (!dead0 && op_reads_slot(o, s0)) || (!dead1 && op_reads_slot(o, s1)) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+fn pair_slot_clash(base_slot: Option[u64], low: u64) -> bool {
+    base_slot == Some(low) || base_slot == Some(low - 8)
+}
+
+fn op_touches_slot(o: machine.Op, s: u64) -> bool {
+    match o {
+        machine.Move(dst: machine.Slot(x), ..) => x == s,
+        machine.Move(src: machine.Slot(x), ..) => x == s,
+        machine.Swizzle16(out0: o0, out1: o1, t0: a, t1: b, i0: c, i1: d) => {
+            o0 == machine.Slot(s)
+                || o1 == machine.Slot(s)
+                || a == machine.Slot(s)
+                || b == machine.Slot(s)
+                || c == machine.Slot(s)
+                || d == machine.Slot(s)
+        }
+        machine.TaskGuard(site: machine.Slot(x), ..) => x == s,
+        machine.Lea(..) => true,
+        _ => false,
+    }
+}
+
+fn range_touches_pair(ops: List[machine.Op], start: u64, end: u64, s0: u64, s1: u64) -> bool {
+    let mut k = start
+    while k < end {
+        if op_touches_slot(ops[k], s0) || op_touches_slot(ops[k], s1) {
+            return true
+        }
+        k += 1
+    }
+    false
+}
+
+// True when every access to the adjacent spill pair `(low - 8, low)` in `p` is a fused
+// `movdqu_pair` with `swap_halves` that the encoder will actually emit as `movdqu`
+// (not preempted by `dead_load`, `fill_run`, `copy_run`, or an overlapping pair).
+fn slots_only_movdqu(p: machine.Plan, ins: List[u64], frame: u64, low: u64) -> bool {
+    if low < 8 {
+        return false
+    }
+    let s0 = low - 8
+    let s1 = low
+    for bi in 0u64 .. list.len(p.blocks) {
+        let bops = view p.blocks[bi].ops
+        let pops = restore_start(bops, frame)
+        let mut pending_addr = false
+        let mut retry = 0u64
+        let mut j = 0u64
+        while j < list.len(bops) {
+            let o = bops[j]
+            if !pending_addr && j < pops {
+                if let Some((_, end)) = dead_load(bops, j, pops) {
+                    if range_touches_pair(bops, j, end, s0, s1) {
+                        return false
+                    }
+                    j = end
+                    continue
+                }
+            }
+            if !pending_addr {
+                if let Some(run) = fill_run(bops, j, None) {
+                    if flags_dead(bops, run.end - 1)
+                        && range_touches_pair(bops, j, run.end, s0, s1) {
+                        return false
+                    }
+                }
+            }
+            if j >= retry && !pending_addr && run_start(o) {
+                match copy_run(p, bops, j, None) {
+                    Ok(run) => {
+                        retry = run.end
+                        if run.n >= 5 && flags_dead(bops, run.end - 1) {
+                            if range_touches_pair(bops, j, run.end, s0, s1) {
+                                return false
+                            }
+                            j = run.end
+                            continue
+                        }
+                    }
+                    Error(k) => {
+                        retry = k
+                    }
+                }
+            }
+            if !pending_addr && j < pops {
+                if let Some(mp) = movdqu_pair(bops, j, pops) {
+                    if live_at(p, ins, bi, mp.end) & reg_bit(mp.scratch) == 0 {
+                        if mp.low_slot == low
+                            && mp.swap_halves
+                            && mp.base_slot != Some(s0)
+                            && mp.base_slot != Some(s1) {
+                            j = mp.end
+                            continue
+                        }
+                        if range_touches_pair(bops, j, mp.end, s0, s1) {
+                            return false
+                        }
+                        j = mp.end
+                        continue
+                    }
+                }
+            }
+            if op_touches_slot(o, s0) || op_touches_slot(o, s1) {
+                return false
+            }
+            match o {
+                machine.Origin(..) | machine.Term | machine.Expect(..) | machine.Define(..) => {}
+                machine.Field(..) => {
+                    pending_addr = true
+                }
+                machine.Move(dst: machine.Reg(d), src: machine.Slot(_)) => {
+                    pending_addr = !pending_addr && d == machine.R10
+                }
+                _ => {
+                    pending_addr = false
+                }
+            }
+            j += 1
+        }
+    }
+    true
+}
+
+fn emit_movdqu_copy16(
+    mut a: Asm,
+    at: At,
+    load: MovdquPair,
+    store: MovdquPair,
+    dead: bool,
+    no_swap: bool,
+) -> Result[(), EncodeFault] {
+    if let Some(bs) = load.base_slot {
+        frame_op(mut a, at, 0x8B, machine.R10, bs)?
+    }
+    xmm_field_op(mut a, 0x6F, 0, load.base_reg, load.offset)?
+    if let Some(bs) = store.base_slot {
+        if store.base_slot != load.base_slot {
+            frame_op(mut a, at, 0x8B, machine.R10, bs)?
+        }
+    }
+    xmm_field_op(mut a, 0x7F, 0, store.base_reg, store.offset)?
+    if !dead {
+        if load.swap_halves && !no_swap {
+            insn(mut a, b"\x66\x0f\x70\xc0\x4e")?
+        }
+        xmm_frame_op(mut a, at, 0x7F, 0, load.low_slot)?
+    }
+    Ok(())
+}
+
+fn emit_movdqu_copy32(
+    mut a: Asm,
+    at: At,
+    l0: MovdquPair,
+    l1: MovdquPair,
+    s0: MovdquPair,
+    s1: MovdquPair,
+    dead0: bool,
+    dead1: bool,
+    no_swap0: bool,
+    no_swap1: bool,
+) -> Result[(), EncodeFault] {
+    let mut r10_slot: Option[u64] = None
+    if let Some(bs) = l0.base_slot {
+        frame_op(mut a, at, 0x8B, machine.R10, bs)?
+        r10_slot = Some(bs)
+    }
+    xmm_field_op(mut a, 0x6F, 0, l0.base_reg, l0.offset)?
+    if let Some(bs) = l1.base_slot {
+        if r10_slot != Some(bs) {
+            frame_op(mut a, at, 0x8B, machine.R10, bs)?
+            r10_slot = Some(bs)
+        }
+    }
+    xmm_field_op(mut a, 0x6F, 1, l1.base_reg, l1.offset)?
+    if let Some(bs) = s0.base_slot {
+        if r10_slot != Some(bs) {
+            frame_op(mut a, at, 0x8B, machine.R10, bs)?
+            r10_slot = Some(bs)
+        }
+    }
+    xmm_field_op(mut a, 0x7F, 0, s0.base_reg, s0.offset)?
+    if let Some(bs) = s1.base_slot {
+        if r10_slot != Some(bs) {
+            frame_op(mut a, at, 0x8B, machine.R10, bs)?
+        }
+    }
+    xmm_field_op(mut a, 0x7F, 1, s1.base_reg, s1.offset)?
+    if !dead0 {
+        if l0.swap_halves && !no_swap0 {
+            insn(mut a, b"\x66\x0f\x70\xc0\x4e")?
+        }
+        xmm_frame_op(mut a, at, 0x7F, 0, l0.low_slot)?
+    }
+    if !dead1 {
+        if l1.swap_halves && !no_swap1 {
+            insn(mut a, b"\x66\x0f\x70\xc9\x4e")?
+        }
+        xmm_frame_op(mut a, at, 0x7F, 1, l1.low_slot)?
+    }
+    Ok(())
+}
+
+fn emit_movdqu_pair(
+    mut a: Asm,
+    at: At,
+    pair: MovdquPair,
+    no_swap: bool,
+) -> Result[(), EncodeFault] {
     if let Some(bs) = pair.base_slot {
         frame_op(mut a, at, 0x8B, machine.R10, bs)?
     }
     if pair.is_store {
-        xmm_frame_op(mut a, at, 0x6F, pair.low_slot)?
-        if pair.swap_halves {
+        xmm_frame_op(mut a, at, 0x6F, 0, pair.low_slot)?
+        if pair.swap_halves && !no_swap {
             insn(mut a, b"\x66\x0f\x70\xc0\x4e")?
         }
-        xmm_field_op(mut a, 0x7F, pair.base_reg, pair.offset)
+        xmm_field_op(mut a, 0x7F, 0, pair.base_reg, pair.offset)
     } else {
-        xmm_field_op(mut a, 0x6F, pair.base_reg, pair.offset)?
-        if pair.swap_halves {
+        xmm_field_op(mut a, 0x6F, 0, pair.base_reg, pair.offset)?
+        if pair.swap_halves && !no_swap {
             insn(mut a, b"\x66\x0f\x70\xc0\x4e")?
         }
-        xmm_frame_op(mut a, at, 0x7F, pair.low_slot)
+        xmm_frame_op(mut a, at, 0x7F, 0, pair.low_slot)
     }
 }

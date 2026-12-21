@@ -1,0 +1,362 @@
+// Regression laws for Direct optimization batch:
+// 1. range_within / bounds_unless direct Bounds raise (zero list_at calls).
+// 2. Nested Inline indexing through a mut parameter (zero memmove; snapshot preserved on mutation).
+// 3. const Inline in .rodata, simd.from constant fold, and packed_inline stack-copy loop.
+// 4. Inline fast paths for unit-variant / Option equality and small Inline repeats.
+// 5. movdqu copy fusion without pshufd, plus list.prefetch / inline.prefetch on x86-64 and AArch64.
+
+fn opt_has_bytes(haystack: Bytes, needle: Bytes) -> bool {
+    let n = list.len(haystack)
+    let m = list.len(needle)
+    if m == 0 || m > n {
+        return false
+    }
+    for i in 0u64 .. (n - m + 1) {
+        let mut ok = true
+        for j in 0u64 .. m {
+            if haystack[i + j] != needle[j] {
+                ok = false
+                break
+            }
+        }
+        if ok {
+            return true
+        }
+    }
+    false
+}
+
+fn has_bounds_raise(b: ir.Body) -> bool {
+    for blk in b.blocks {
+        if let ir.Raise(cause: ir.Bounds, ..) = blk.term {
+            return true
+        }
+    }
+    false
+}
+
+fn count_const_insts(b: ir.Body) -> u64 {
+    let mut n = 0u64
+    for inst in b.insts {
+        if let ir.Const(..) = inst {
+            n += 1
+        }
+    }
+    n
+}
+
+@test
+fn range_within_raises_bounds_inline_without_list_at() {
+    let src =
+        #|fn sum_words(b: Bytes, at: u64, n: u64) -> u64 noalloc {
+        #|    let mut acc = 0u64
+        #|    let mut i = at
+        #|    while i + 8 <= n {
+        #|        acc = int.wrapping_add(acc, list.word_le(b, i))
+        #|        i += 8
+        #|    }
+        #|    acc
+        #|}
+        #|
+    let bodies = cost_bodies(src)
+    let b = view bodies[0]
+    assert(!calls_runtime(b, "list_at"))
+    assert(has_bounds_raise(b))
+    let plan = plan_of(b)
+    assert(direct_check.plan(b, plan) == Ok(()))
+    let m = encoded(plan, 0, 0)
+    assert(list.is_empty(m.refs))
+}
+
+@test
+fn nested_inline_mut_index_avoids_memmove_and_preserves_mutation_snapshot() {
+    let no_copy_src =
+        #|type T { a: Inline[u16, 512], b: Inline[u16, 64] }
+        #|type W { f: T }
+        #|fn f(mut w: W, i: u64) -> u16 {
+        #|    w.f.a[int.widen(w.f.b[i & 63]) & 511]
+        #|}
+        #|
+    let bodies = cost_bodies(no_copy_src)
+    assert(!calls_runtime(bodies[0], "move_bytes"))
+    let plan = plan_of(bodies[0])
+    assert(direct_check.plan(bodies[0], plan) == Ok(()))
+
+    let ran = rn_run_object(
+        #|type T { a: Inline[u16, 8], b: Inline[u16, 4] }
+        #|type W { f: T }
+        #|fn mutate_and_index(mut w: W) -> u64 {
+        #|    w.f.a[2] = 99u16
+        #|    2u64
+        #|}
+        #|fn read_pure(mut w: W, i: u64) -> u16 {
+        #|    w.f.a[int.widen(w.f.b[i & 3]) & 7]
+        #|}
+        #|fn read_mutating(mut w: W) -> u16 {
+        #|    w.f.a[mutate_and_index(mut w)]
+        #|}
+        #|fn main() -> i64 {
+        #|    let mut w = W(f: T(a: [10u16, 20, 30, 40, 50, 60, 70, 80], b: [3u16, 1, 2, 0]))
+        #|    let p: i64 = int.widen(read_pure(mut w, 2))
+        #|    let s: i64 = int.widen(read_mutating(mut w))
+        #|    let after: i64 = int.widen(w.f.a[2])
+        #|    p * 10000 + s * 100 + after
+        #|}
+        #|
+        ,
+    )
+    assert(ran.result == Some([303099]) && ran.leaked == 0)
+}
+
+@test
+fn const_inline_stays_in_rodata_and_folds_simd_from() {
+    let src =
+        #|const TBL: Inline[u8, 64] = [
+        #|    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+        #|    16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31,
+        #|    32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47,
+        #|    48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63
+        #|]
+        #|const MASK16: Inline[u8, 16] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+        #|fn read_bound(i: u64) -> u8 {
+        #|    let t = TBL
+        #|    t[i & 63]
+        #|}
+        #|fn simd_const(x: Simd[u8, 16]) -> u64 {
+        #|    simd.bitmask(simd.eq(x, simd.from(MASK16)))
+        #|}
+        #|
+    let bodies = cost_bodies(src)
+    // Binding `let t = TBL` must point to .rodata rather than materializing 64 scalar constants.
+    assert(count_const_insts(bodies[0]) < 16)
+    // `simd.from(MASK16)` folds directly to two u64 constants (the only two ir.Read ops read param `x`).
+    assert(count_const_insts(bodies[1]) == 2 && list.len(bodies[1].insts) <= 12)
+
+    let ran = rn_run_object(
+        #|const TBL: Inline[u8, 16] = [5, 10, 15, 20, 25, 30, 35, 40, 45, 50, 55, 60, 65, 70, 75, 80]
+        #|fn main() -> i64 {
+        #|    let t = TBL
+        #|    let mut m = TBL
+        #|    m[2] = 99u8
+        #|    let v: Simd[u8, 16] = simd.from(TBL)
+        #|    let target: Simd[u8, 16] = simd.splat(40u8)
+        #|    let hit = simd.bitmask(simd.eq(v, target))
+        #|    int.narrow(int.widen::[u8, u64](t[2]) * 10000 + int.widen::[u8, u64](m[2]) * 100 + hit)
+        #|}
+        #|
+        ,
+    )
+    // t[2] == 15, m[2] == 99, hit == (1 << 7) == 128 -> 150000 + 9900 + 128 = 160028.
+    assert(ran.result == Some([160028]) && ran.leaked == 0)
+}
+
+@test
+fn unit_enum_option_eq_and_small_inline_repeat_avoid_work_steps() -> Result[(), ()] {
+    let src =
+        #|type State: key = Idle | Busy | Done
+        #|fn eq_state(a: State, b: State) -> bool { a == b }
+        #|fn eq_none(x: Option[u64]) -> bool { x == None }
+        #|fn ne_none(x: Option[u64]) -> bool { x != None }
+        #|fn small_buf() -> Inline[u8, 64] { [0u8; 64] }
+        #|fn empty_buf() -> Inline[u8, 0] { [0u8; 0] }
+        #|@test
+        #|fn run() {
+        #|    assert(eq_state(Idle, Idle) && !eq_state(Idle, Done))
+        #|    assert(eq_none(None) && !eq_none(Some(7)) && ne_none(Some(7)))
+        #|    let b = small_buf()
+        #|    assert(b[0] == 0 && b[63] == 0)
+        #|    let _ = empty_buf()
+        #|    let r1 = bound steps 0 { eq_state(Idle, Busy) }
+        #|    let r2 = bound steps 0 { small_buf() }
+        #|    let ok1 = match r1 { Error(OutOfTime(steps: 0, ..)) => true, _ => false }
+        #|    let ok2 = match r2 { Error(OutOfTime(steps: 0, ..)) => true, _ => false }
+        #|    assert(ok1 && ok2)
+        #|}
+        #|
+    let (m, c) = suite_check(src)?
+    let bodies = native.bodies(m, c) ?=> |_| ()
+    let mut checked = 0u64
+    for i in 0u64 .. list.len(m.functions) {
+        let f = view m.functions[i]
+        if check.spelled(m, f.name, "eq_state")
+            || check.spelled(m, f.name, "eq_none")
+            || check.spelled(m, f.name, "ne_none")
+            || check.spelled(m, f.name, "small_buf") {
+            assert(!calls_runtime(bodies[i], "task_work_steps"))
+            assert(calls_runtime(bodies[i], "task_tick"))
+            if check.spelled(m, f.name, "eq_none") {
+                let mut eqs = 0u64
+                for inst in bodies[i].insts {
+                    if let ir.Compare(op: ir.Eq, ..) = inst {
+                        eqs += 1
+                    }
+                }
+                assert(eqs == 1)
+            }
+            checked += 1
+        }
+        if check.spelled(m, f.name, "empty_buf") {
+            assert(!calls_runtime(bodies[i], "task_work_steps"))
+            checked += 1
+        }
+    }
+    assert(checked == 5)
+    Ok(())
+}
+
+@test
+fn movdqu_copy_fuses_without_pshufd_on_16_and_32_bytes() {
+    // 64B lanes->set_lanes copy forces Simd stack-slot homes with only 4 register params;
+    // slots_only_movdqu must suppress pshufd $0x4e on every load and store.
+    let copy64_src =
+        #|fn copy64(src: Bytes, mut dst: Bytes, at: u64, to: u64) noalloc {
+        #|    let v0: Simd[u8, 32] = list.lanes(src, at)
+        #|    let v1: Simd[u8, 32] = list.lanes(src, at + 32)
+        #|    list.set_lanes(mut dst, to, v0)
+        #|    list.set_lanes(mut dst, to + 32, v1)
+        #|}
+        #|
+    let m = x86_native_member(copy64_src, false)
+    assert(has_opcode(m, 0x0F6F))
+    assert(has_opcode(m, 0x0F7F))
+    // Direct movdqu copy must not emit pshufd $0x4e (66 0F 70 C0/C9 4E).
+    assert(!opt_has_bytes(m.bytes, b"\x66\x0f\x70"))
+
+    let ran = rn_run_object(
+        #|fn copy64(src: Bytes, mut dst: Bytes, at: u64, to: u64) noalloc {
+        #|    let v0: Simd[u8, 32] = list.lanes(src, at)
+        #|    let v1: Simd[u8, 32] = list.lanes(src, at + 32)
+        #|    list.set_lanes(mut dst, to, v0)
+        #|    list.set_lanes(mut dst, to + 32, v1)
+        #|}
+        #|fn main() -> i64 {
+        #|    let mut src: Bytes = list.with_capacity(64)
+        #|    let mut dst: Bytes = list.with_capacity(64)
+        #|    for i in 0u64 .. 64 {
+        #|        list.push(mut src, int.narrow(i + 1))
+        #|        list.push(mut dst, 0u8)
+        #|    }
+        #|    copy64(src, mut dst, 0, 0)
+        #|    let mut ok = true
+        #|    for i in 0u64 .. 64 {
+        #|        if dst[i] != src[i] {
+        #|            ok = false
+        #|        }
+        #|    }
+        #|    if ok { 1 } else { 0 }
+        #|}
+        #|
+        ,
+    )
+    assert(ran.result == Some([1]) && ran.leaked == 0)
+}
+
+@test
+fn prefetch_emits_hardware_instructions_on_x86_and_aarch64_and_handles_oob() {
+    let src =
+        #|fn on_list(xs: List[u64], i: u64) -> u64 noalloc {
+        #|    list.prefetch(xs, i)
+        #|    list.len(xs)
+        #|}
+        #|fn on_inline(mut a: Inline[u16, 16], i: u64) -> u16 noalloc {
+        #|    inline.prefetch(a, i)
+        #|    a[0]
+        #|}
+        #|
+    let bodies = cost_bodies(src)
+    for b in bodies {
+        assert(!calls_runtime(b, "list_at"))
+        let xplan = plan_of(b)
+        assert(direct_check.plan(b, xplan) == Ok(()))
+        let xm = encoded(xplan, 0, 0)
+        assert(list.is_empty(xm.refs))
+        assert(has_opcode(xm, 0x0F18))
+
+        let aplan = match direct_aarch64.select(b) {
+            Ok(take p) => p,
+            Error(_) => fail("aarch64 select refused prefetch"),
+        }
+        assert(direct_check.arm_plan(b, aplan) == Ok(()))
+        let am = match direct_aarch64.encode(aplan, 0, 0) {
+            Ok(take m) => m,
+            Error(_) => fail("aarch64 encode refused prefetch"),
+        }
+        assert(list.is_empty(am.refs))
+        let mut saw_prfm = false
+        let mut off = 0u64
+        while off + 4 <= list.len(am.bytes) {
+            let word: u32 = list.word_le(am.bytes, off)
+            if (word & 0xFFFFFC1Fu32) == 0xF9800000u32 {
+                saw_prfm = true
+            }
+            off += 4
+        }
+        assert(saw_prfm)
+    }
+
+    // Run both in-bounds, out-of-bounds, empty-list, and inline prefetch on the AArch64 executor.
+    let link_list = source_link(
+        #|fn on_list(xs: List[u64], i: u64) -> u64 noalloc {
+        #|    list.prefetch(xs, i)
+        #|    list.len(xs)
+        #|}
+        #|
+        ,
+    )
+    let page: Bytes = [1, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0]
+    let start = native.STATE - list.len(page)
+    for i in [0u64, 1, 2, int.U64_MAX] {
+        let ran = execute_on(
+            link_list.image,
+            [start, 2, 2],
+            page,
+            link_list.starts[1],
+            [HEAP, i],
+            200,
+            512,
+        )
+        let x = returned(take ran)
+        assert(x[0] == 2 && x[1] == 0)
+    }
+    let empty_ran = execute_on(
+        link_list.image,
+        [0, 0, 0],
+        [],
+        link_list.starts[1],
+        [HEAP, 0],
+        200,
+        512,
+    )
+    let ex = returned(take empty_ran)
+    assert(ex[0] == 0 && ex[1] == 0)
+
+    // Also run all list-prefetch.hirsel semantics through rn_run_object.
+    let ran = rn_run_object(
+        #|fn on_list(i: u64) -> u64 {
+        #|    let mut xs: List[u64] = list.with_capacity(3)
+        #|    list.push(mut xs, 3u64)
+        #|    list.push(mut xs, 5u64)
+        #|    list.push(mut xs, 7u64)
+        #|    list.prefetch(xs, i)
+        #|    xs[0] + xs[1] + xs[2]
+        #|}
+        #|fn on_empty(i: u64) -> u64 {
+        #|    let xs: List[u64] = list.new()
+        #|    list.prefetch(xs, i)
+        #|    list.len(xs)
+        #|}
+        #|fn on_inline(i: u64) -> u64 {
+        #|    let a: Inline[u16, 3] = [1, 2, 3]
+        #|    inline.prefetch(a, i)
+        #|    int.widen(a[0] + a[1] + a[2])
+        #|}
+        #|fn main() -> i64 {
+        #|    int.narrow(on_list(0) + on_list(3) + on_list(18446744073709551615)
+        #|        + on_empty(0) + on_empty(18446744073709551615)
+        #|        + on_inline(2) + on_inline(18446744073709551615))
+        #|}
+        #|
+        ,
+    )
+    assert(ran.result == Some([57]) && ran.leaked == 0)
+}

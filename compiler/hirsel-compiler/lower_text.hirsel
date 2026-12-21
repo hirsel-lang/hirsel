@@ -781,6 +781,19 @@ fn same_contents(
     a: List[ir.ValueId],
     b: List[ir.ValueId],
 ) -> Option[ir.ValueId] {
+    let tags = types.tags(m, c.tys, t)
+    if tags > 0 && !list.is_empty(a) {
+        let const_tag = match const_bits(l, a[0]) {
+            Some(k) if k < int.widen(tags) => Some(ir.narrow::[u64, u32](k)),
+            _ => match const_bits(l, b[0]) {
+                Some(k) if k < int.widen(tags) => Some(ir.narrow::[u64, u32](k)),
+                _ => None,
+            },
+        }
+        if let Some(k) = const_tag && list.is_empty(types.payload(m, c.tys, c.field_ty, t, k)) {
+            return Some(compare(mut l, ir.Eq, types.U64, a[0], b[0]))
+        }
+    }
     if types.plain(m, c.tys, c.field_ty, t) {
         if list.is_empty(a) {
             return Some(constant(mut l, 1))
@@ -803,7 +816,6 @@ fn same_contents(
         ir.fill(mut fields, count, el)
         return same_fields(m, c, mut l, fields, a, b, 0)
     }
-    let tags = types.tags(m, c.tys, t)
     if tags == 0 {
         let el = list_element(c, t)?
         if types.plain(m, c.tys, c.field_ty, el) {
@@ -1008,9 +1020,25 @@ fn inline_copy(
     if l.cur == None {
         return Ok(None)
     }
-    let second = sub(m, c, mut l, m.args[a + 2].value)?
-    if l.cur == None {
-        return Ok(None)
+    let second_expr = m.args[a + 2].value
+    let static_src: Option[ir.ValueId] = if from_slice {
+        if let Some((cursor, _, _)) = static_constant(c, second_expr) {
+            let header = static_addr(mut l, check.static_address(cursor) - check.STATIC)
+            Some(read_word(mut l, header, 0))
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+    let second = if static_src == None {
+        let s = sub(m, c, mut l, second_expr)?
+        if l.cur == None {
+            return Ok(None)
+        }
+        s
+    } else {
+        ir.empty_list()
     }
     let count = one(sub(m, c, mut l, m.args[a + 3].value)?)
     if l.cur == None {
@@ -1045,7 +1073,10 @@ fn inline_copy(
         let to = wrap(mut l, ir.Mul, dest, stride)
         let size = wrap(mut l, ir.Mul, count, stride)
         let src = if from_slice {
-            inline_base(mut l, second)
+            match static_src {
+                Some(ptr) => ptr,
+                None => inline_base(mut l, second),
+            }
         } else {
             wrap(mut l, ir.Add, base, from)
         }
@@ -1077,6 +1108,9 @@ fn inline_word(
         let ptr = value(mut l)
         emit(mut l, ir.Locate(result: ptr, address: addr))
         ptr
+    } else if let Some((cursor, _, _)) = static_constant(c, array) {
+        let header = static_addr(mut l, check.static_address(cursor) - check.STATIC)
+        read_word(mut l, header, 0)
     } else if let Some(ptr) = inline_pointer(m, c, mut l, array, m.args[a + 1].value) {
         ptr
     } else {
@@ -1165,6 +1199,24 @@ fn inline_storage(m: source.syntax.Module, c: check.Checked, t: u32) -> bool {
     false
 }
 
+fn inline_address_safe(
+    m: source.syntax.Module,
+    c: check.Checked,
+    l: Lower,
+    local: u64,
+    index: source.syntax.ExprId,
+) -> bool {
+    if binding(l, local).shared
+        || (!c.local_mut[local] && types.plain(m, c.tys, c.field_ty, c.local_ty[local])) {
+        return true
+    }
+    let mut budget = 64u64
+    if leaf_expression(m, c, index, mut budget) {
+        return true
+    }
+    !l.program.captured[local] && !expr_may_modify_local(m, c, index, local)
+}
+
 // A call or assignment in the index can replace a mutable base before the load.
 fn inline_pointer(
     m: source.syntax.Module,
@@ -1177,10 +1229,7 @@ fn inline_pointer(
     if !has_home(l, local) || words(m, c, type_at(c, array)) == 0 {
         return None
     }
-    let mut budget = 64u64
-    if !binding(l, local).shared
-        && (c.local_mut[local] || !types.plain(m, c.tys, c.field_ty, c.local_ty[local]))
-        && !leaf_expression(m, c, index, mut budget) {
+    if !inline_address_safe(m, c, l, local, index) {
         let snapshot = argument_copy(m, c, mut l, array, false)?
         return snapshot.at
     }
@@ -1236,34 +1285,28 @@ fn inline_element(mut l: Lower, base: ir.ValueId, idx: ir.ValueId, w: u64, n: u6
 }
 
 // Fail with `Bounds` unless `ok`.
-fn bounds_unless(mut l: Lower, ok: ir.ValueId, ptr: ir.ValueId) {
-    let bad = block(mut l, 0)
-    let fine = block(mut l, 0)
-    branch(mut l, ok, fine, bad)
-    l.cur = Some(bad)
-    let n = read_word(mut l, ptr, 1)
-    let size = constant(mut l, 1)
-    let _ = runtime3(mut l, "list_at", ptr, n, size, 1, true)
-    jump0(mut l, fine)
-    l.cur = Some(fine)
+fn bounds_unless(mut l: Lower, ok: ir.ValueId, _ptr: ir.ValueId) {
+    l.unwind = true
+    inline_bounds(mut l, ok)
 }
 
 // Fail with `Bounds` unless `at <= len` and `count <= len - at` for the list at `ptr`.
 fn range_within(mut l: Lower, ptr: ir.ValueId, at: ir.ValueId, count: ir.ValueId) {
+    l.unwind = true
     let n = read_word(mut l, ptr, 1)
     if const_bits(l, at) == Some(0) {
         let fits = compare(mut l, ir.Le, types.U64, count, n)
-        bounds_unless_with_len(mut l, fits, ptr, n)
+        inline_bounds(mut l, fits)
         return
     }
     if const_bits(l, count) == Some(0) {
         let starts = compare(mut l, ir.Le, types.U64, at, n)
-        bounds_unless_with_len(mut l, starts, ptr, n)
+        inline_bounds(mut l, starts)
         return
     }
     if const_bits(l, count) == Some(1) {
         let inside = compare(mut l, ir.Lt, types.U64, at, n)
-        bounds_unless_with_len(mut l, inside, ptr, n)
+        inline_bounds(mut l, inside)
         return
     }
     let check2 = block(mut l, 0)
@@ -1276,21 +1319,14 @@ fn range_within(mut l: Lower, ptr: ir.ValueId, at: ir.ValueId, count: ir.ValueId
     let fits = compare(mut l, ir.Ge, types.U64, room, count)
     branch(mut l, fits, fine, bad)
     l.cur = Some(bad)
-    let size = constant(mut l, 1)
-    let _ = runtime3(mut l, "list_at", ptr, n, size, 1, true)
-    jump0(mut l, fine)
+    let cleanup = Some(fail_block(mut l))
+    close(mut l, ir.Raise(cause: ir.Bounds, cleanup: cleanup))
     l.cur = Some(fine)
 }
 
-fn bounds_unless_with_len(mut l: Lower, ok: ir.ValueId, ptr: ir.ValueId, n: ir.ValueId) {
-    let bad = block(mut l, 0)
-    let fine = block(mut l, 0)
-    branch(mut l, ok, fine, bad)
-    l.cur = Some(bad)
-    let size = constant(mut l, 1)
-    let _ = runtime3(mut l, "list_at", ptr, n, size, 1, true)
-    jump0(mut l, fine)
-    l.cur = Some(fine)
+fn bounds_unless_with_len(mut l: Lower, ok: ir.ValueId, _ptr: ir.ValueId, _n: ir.ValueId) {
+    l.unwind = true
+    inline_bounds(mut l, ok)
 }
 
 // Fail with `Bounds` when byte `at` of the string at `ptr` continues a scalar.
