@@ -1,0 +1,394 @@
+// Rows for the profile reader's `.debug_hirsel_remarks` section and the
+// detached debug file that carries them. Every cost row counts sites in one
+// definition's selected IR or placed code, never executions, and says so.
+
+const CHAIN_ARMS: u64 = 8
+
+pkg type Costs {
+    alloc: u64,
+    rc: u64,
+    copy: u64,
+    cleanup: u64,
+    chains: List[u64]
+}
+
+pkg type ElfSection {
+    name: String,
+    kind: u64,
+    flags: u64,
+    addr: u64,
+    off: u64,
+    size: u64,
+    align: u64
+}
+
+fn runtime_word(b: ir.Body, r: ir.Range) -> String {
+    let start: u64 = int.widen(r.start)
+    let raw = clone(ir.slice_list(string.as_bytes(b.spelling), start, start + int.widen(r.len)))
+    match string.from_utf8(take raw) {
+        Ok(take word) => take word,
+        Error(_) => ir.empty_text(),
+    }
+}
+
+fn add_runtime_cost(mut t: Costs, word: String) {
+    if word == "list_new"
+        || word == "list_reserve"
+        || word == "map_alloc"
+        || string.starts_with(word, "task_") && string.ends_with(word, "_new") {
+        t.alloc += 1
+    } else if string.ends_with(word, "_share")
+        || string.ends_with(word, "try_unwrap")
+        || string.ends_with(word, "arc_decrement")
+        || word == "task_arc_decrement_for_replay" {
+        t.rc += 1
+    } else if word == "move_bytes" {
+        t.copy += 1
+    } else if word == "free"
+        || word == "free_list"
+        || word == "task_resource_free"
+        || string.ends_with(word, "_drop") {
+        t.cleanup += 1
+    }
+}
+
+// Dispatch on a switch of eight or more arms is a linear compare chain on x86-64.
+pkg fn costs(b: ir.Body) -> Costs {
+    let mut t = Costs(alloc: 0, rc: 0, copy: 0, cleanup: 0, chains: ir.empty_list())
+    for inst in b.insts {
+        match inst {
+            ir.Drop(..) => {
+                t.cleanup += 1
+            }
+            ir.Call(call: id) => {
+                if let ir.Runtime(r) = b.calls[int.widen(id.id)].callee {
+                    add_runtime_cost(mut t, runtime_word(b, r))
+                }
+            }
+            _ => {}
+        }
+    }
+    for block in b.blocks {
+        if let ir.Switch(arms: r, ..) = block.term {
+            let arms: u64 = int.widen(r.len)
+            if arms >= CHAIN_ARMS {
+                ir.push(mut t.chains, arms)
+            }
+        }
+    }
+    t
+}
+
+/// The declaration of named definition `i`, or None for generated source or a
+/// session whose definition no longer matches the module.
+pkg fn definition_source(
+    m: source.syntax.Module,
+    mut lines: List[List[u32]],
+    generated: List[bool],
+    i: u64,
+    unit: String,
+    name: String,
+) -> Option[ForwardSource] {
+    if i >= list.len(m.functions) {
+        return None
+    }
+    let f = m.functions[i]
+    if m.units[int.widen(f.unit)].name != unit || check.token_text(m, f.name) != name {
+        return None
+    }
+    let at = source.syntax.token(m, f.name).span.start
+    if generated[check.source_file(m, at)] {
+        return None
+    }
+    let path = if string.is_empty(unit) {
+        ir.dup(name)
+    } else {
+        check.def_path(m, i)
+    }
+    let (take file, line, col) = check.source_position(m, mut lines, at)
+    Some(ForwardSource(
+        instance: ir.cat3(path, "#", ir.int_text(i)),
+        def_path: take path,
+        file: take file,
+        line: ir.narrow(line),
+        col: ir.narrow(col),
+    ))
+}
+
+fn push_cost_row(
+    mut rows: List[String],
+    src: ForwardSource,
+    outcome: String,
+    count: u64,
+    unit: String,
+    extra: String,
+) {
+    if count == 0 {
+        return
+    }
+    let mut out = ir.empty_text()
+    push_kv_str(mut out, "[", src.def_path)
+    push_kv_str(mut out, ",", src.instance)
+    push_kv_str(mut out, ",", src.file)
+    push_kv_u32(mut out, ",", src.line)
+    push_kv_u32(mut out, ",", src.col)
+    ir.put_text(mut out, ",\"direct_cost\",")
+    json_quoted(mut out, outcome)
+    push_kv_u64(mut out, ",", count)
+    push_kv_str(mut out, ",{\"evidence\":", "static")
+    push_kv_str(mut out, ",\"unit\":", unit)
+    ir.put_text(mut out, ",\"at\":\"definition\"")
+    ir.put_text(mut out, extra)
+    ir.put_text(mut out, "}]")
+    ir.push(mut rows, take out)
+}
+
+/// One definition's rows: each traced forwarding decision at its call, then
+/// its static cost sites. Spill and reload counts need placed x86-64 code.
+pkg fn definition_rows(
+    mut rows: List[String],
+    src: ForwardSource,
+    b: ir.Body,
+    traffic: Option[Traffic],
+    forwarding: List[lower.ForwardRemark],
+    sources: Map[lower.ForwardSite, ForwardSource],
+) {
+    for row in forwarding {
+        if let Some(at) = map.get(sources, row.site) {
+            let mut out = ir.empty_text()
+            push_source_remark(mut out, at, row)
+            ir.push(mut rows, take out)
+        }
+    }
+    let t = costs(b)
+    push_cost_row(mut rows, src, "alloc", t.alloc, "runtime_calls", "")
+    push_cost_row(mut rows, src, "rc", t.rc, "runtime_calls", "")
+    push_cost_row(mut rows, src, "copy", t.copy, "runtime_calls", "")
+    push_cost_row(mut rows, src, "cleanup", t.cleanup, "drops_and_frees", "")
+    if let Some(m) = traffic {
+        push_cost_row(mut rows, src, "spill", list.len(m.spills), "instructions", "")
+        push_cost_row(mut rows, src, "reload", list.len(m.reloads), "instructions", "")
+        push_cost_row(mut rows, src, "register_copy", list.len(m.copies), "instructions", "")
+    }
+    for arms in t.chains {
+        let mut extra = ir.empty_text()
+        push_kv_u64(mut extra, ",\"arms\":", arms)
+        push_cost_row(mut rows, src, "compare_chain", 1, "switches", extra)
+    }
+}
+
+pkg fn remarks_json(rows: List[String]) -> Bytes {
+    let mut out = ir.empty_text()
+    ir.put_text(mut out, "[")
+    for i in 0u64 .. list.len(rows) {
+        if i != 0 {
+            ir.put_text(mut out, ",")
+        }
+        ir.put_text(mut out, rows[i])
+    }
+    ir.put_text(mut out, "]")
+    string.into_bytes(take out)
+}
+
+pkg fn elf_sections(image: Bytes) -> Result[List[ElfSection], String] {
+    let total = list.len(image)
+    if total < 64 || image[4] != 2 || image[5] != 1 || le_word(image, 58, 2) != 64 {
+        return Error("placed image is not a little-endian ELF64 file")
+    }
+    let shoff = le_word(image, 40, 8)
+    let shnum = le_word(image, 60, 2)
+    let shstrndx = le_word(image, 62, 2)
+    if shstrndx >= shnum || shoff > total || shnum * 64 > total - shoff {
+        return Error("placed image section table out of range")
+    }
+    let names_at = le_word(image, shoff + shstrndx * 64 + 24, 8)
+    let names_len = le_word(image, shoff + shstrndx * 64 + 32, 8)
+    if names_at > total || names_len > total - names_at {
+        return Error("placed image section names out of range")
+    }
+    let mut out: List[ElfSection] = ir.empty_list()
+    for i in 0u64 .. shnum {
+        let h = shoff + i * 64
+        let name = le_word(image, h, 4)
+        let mut end = names_at + name
+        while name < names_len && end < names_at + names_len && image[end] != 0 {
+            end += 1
+        }
+        let text = if name < names_len && end < names_at + names_len {
+            match string.from_utf8(clone(ir.slice_list(image, names_at + name, end))) {
+                Ok(take s) => take s,
+                Error(_) => ir.empty_text(),
+            }
+        } else {
+            ir.empty_text()
+        }
+        ir.push(
+            mut out,
+            ElfSection(
+                name: take text,
+                kind: le_word(image, h + 4, 4),
+                flags: le_word(image, h + 8, 8),
+                addr: le_word(image, h + 16, 8),
+                off: le_word(image, h + 24, 8),
+                size: le_word(image, h + 32, 8),
+                align: le_word(image, h + 48, 8),
+            ),
+        )
+    }
+    Ok(take out)
+}
+
+fn put_le(mut out: Bytes, v: u64, n: u64) {
+    for i in 0u64 .. n {
+        if i < 8 {
+            ir.push(mut out, ir.narrow::[u64, u8]((v >> (i * 8)) & 255))
+        } else {
+            ir.push(mut out, 0)
+        }
+    }
+}
+
+fn pad_to(mut out: Bytes, align: u64) {
+    if align > 1 {
+        while list.len(out) % align != 0 {
+            ir.push(mut out, 0)
+        }
+    }
+}
+
+fn hex_text(b: Bytes) -> String {
+    let digits = "0123456789abcdef"
+    let d = string.as_bytes(digits)
+    let mut raw: Bytes = ir.empty_list()
+    for x in b {
+        ir.push(mut raw, d[int.widen(x >> 4)])
+        ir.push(mut raw, d[int.widen(x & 15)])
+    }
+    match string.from_utf8(take raw) {
+        Ok(take s) => take s,
+        Error(_) => ir.empty_text(),
+    }
+}
+
+/// The detached debug file for a placed ELF image and the path beside the
+/// image where the profile reader looks for it. The file repeats the image's
+/// GNU build ID and DWARF, so it verifies only against that image, and adds the
+/// remark rows. The image itself is not changed.
+pub fn detached_debug(image: Bytes, remarks: Bytes) -> Result[(String, Bytes), String] {
+    let sections = elf_sections(image)?
+    let total = list.len(image)
+    let mut kept: List[ElfSection] = ir.empty_list()
+    let mut id: Bytes = ir.empty_list()
+    for s in sections {
+        let note = s.name == ".note.gnu.build-id"
+        if !note && !string.starts_with(s.name, ".debug_") {
+            continue
+        }
+        if s.kind == 8 || s.off > total || s.size > total - s.off {
+            return Error("placed image debug section out of range")
+        }
+        if s.name == ".debug_hirsel_remarks" {
+            return Error("placed image already carries remarks")
+        }
+        if note {
+            if s.size < 16 || le_word(image, s.off, 4) != 4 || le_word(image, s.off + 8, 4) != 3 {
+                return Error("placed image has an invalid build ID note")
+            }
+            let n = le_word(image, s.off + 4, 4)
+            if n == 0 || n > s.size - 16 {
+                return Error("placed image has an invalid build ID note")
+            }
+            id = clone(ir.slice_list(image, s.off + 16, s.off + 16 + n))
+        }
+        ir.push(mut kept, ir.dup(s))
+    }
+    if list.is_empty(id) {
+        return Error("placed image has no GNU build ID")
+    }
+    ir.push(
+        mut kept,
+        ElfSection(
+            name: ".debug_hirsel_remarks",
+            kind: 1,
+            flags: 0,
+            addr: 0,
+            off: total,
+            size: list.len(remarks),
+            align: 1,
+        ),
+    )
+    let mut names: Bytes = [0]
+    let mut name_at: List[u64] = ir.empty_list()
+    for s in kept {
+        ir.push(mut name_at, list.len(names))
+        list.append(mut names, string.as_bytes(s.name))
+        ir.push(mut names, 0)
+    }
+    let shstrtab = list.len(names)
+    list.append(mut names, string.as_bytes(".shstrtab"))
+    ir.push(mut names, 0)
+    let mut out = clone(ir.slice_list(image, 0, 64))
+    let mut placed: List[u64] = ir.empty_list()
+    for s in kept {
+        pad_to(mut out, s.align)
+        ir.push(mut placed, list.len(out))
+        if s.off == total {
+            list.append(mut out, remarks)
+        } else {
+            list.append(mut out, ir.slice_list(image, s.off, s.off + s.size))
+        }
+    }
+    let names_off = list.len(out)
+    list.append(mut out, names)
+    pad_to(mut out, 8)
+    let shoff = list.len(out)
+    put_le(mut out, 0, 64)
+    for i in 0u64 .. list.len(kept) {
+        let s = view kept[i]
+        put_le(mut out, name_at[i], 4)
+        put_le(mut out, s.kind, 4)
+        put_le(mut out, s.flags & 2, 8)
+        put_le(mut out, s.addr, 8)
+        put_le(mut out, placed[i], 8)
+        put_le(mut out, s.size, 8)
+        put_le(mut out, 0, 8)
+        put_le(mut out, s.align, 8)
+        put_le(mut out, 0, 8)
+    }
+    put_le(mut out, shstrtab, 4)
+    put_le(mut out, 3, 4)
+    put_le(mut out, 0, 16)
+    put_le(mut out, names_off, 8)
+    put_le(mut out, list.len(names), 8)
+    put_le(mut out, 0, 8)
+    put_le(mut out, 1, 8)
+    put_le(mut out, 0, 8)
+    let count = list.len(kept) + 2
+    for (
+        at,
+        v,
+        n,
+    ) in [
+        (24u64, 0u64, 8u64),
+        (32, 0, 8),
+        (40, shoff, 8),
+        (54, 0, 2),
+        (56, 0, 2),
+        (58, 64, 2),
+        (60, count, 2),
+        (62, count - 1, 2),
+    ] {
+        for i in 0u64 .. n {
+            out[at + i] = ir.narrow::[u64, u8]((v >> (i * 8)) & 255)
+        }
+    }
+    let hex = hex_text(id)
+    let path = ir.cat5(
+        ".build-id/",
+        ir.slice_text(hex, 0, 2),
+        "/",
+        ir.slice_text(hex, 2, string.byte_len(hex)),
+        ".debug",
+    )
+    Ok((take path, take out))
+}

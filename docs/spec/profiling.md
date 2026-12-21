@@ -679,6 +679,20 @@ The linked image's debug product binds the remarks to the current source
 coordinates and carries them into the profile even when the line gets no
 CPU samples.
 
+A Direct `hirsel build --report-frames` on Linux also writes the image's
+detached debug file at `.build-id/XX/REST.debug` in the output directory. The
+executable is byte-identical to one built without the flag. The file's
+`.debug_hirsel_remarks` rows sit at each definition's declaration.
+`direct_forwarding` rows record each forwarding decision as `applied` or
+`missed`, with a reason when it was missed. `direct_cost` rows count, per
+definition, `alloc`, `rc` and `copy` runtime calls, `cleanup` drops and frees,
+`spill`, `reload` and `register_copy` instructions, and `compare_chain` for each
+switch of at least 8 arms, which Direct lowers to sequential compares. Every row's
+details carry `"evidence": "static"`: these count emitted sites, not executions.
+CPU samples from `prof run` or `prof attach --debug` show how hot those sites are, and
+`prof replay --mem=exact` counts allocations exactly. The profiler takes the
+rows only from a file whose GNU build ID matches the sampled image.
+
 ### Export
 
 `prof export --format pprof` writes an uncompressed pprof protobuf to the
