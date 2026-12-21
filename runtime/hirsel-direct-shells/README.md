@@ -41,9 +41,13 @@ create rights, unknown names and repeated rights refuse launch.
 | --- | --- | --- | --- | --- |
 | 82 | 2 | HostFile | Both null | 1 if the open file has owner execute permission (0100), otherwise 0 |
 | 83 | 1 | Dir | Single component and mutable output buffer | Byte count appended from the link itself |
+| 86 | none | Dir | Relative path (nested segments, `.`, or empty) and null data | 0 after opening beneath `Dir` without following symlinks, calling `fsync` / `F_FULLFSYNC`, and closing the temporary descriptor |
 
-Both operations require bit 32 and return `Denied` without the selected
+Ops 82 and 83 require bit 32 and return `Denied` without the selected
 right. A short output buffer gives `NoSpace` without modifying the buffer.
+Op 86 (`host.sync_dir_at`) validates the path against escape or traversal,
+rejects symlinks in any component, returns `Result[(), IoError]`, and never
+retains a file descriptor across the call.
 Child directories and files inherit the opening view. `host_dir_restrict`
 accepts only a subset of the low rights. An empty subset drops inspection
 and preserves read-only access. The original view and open files keep their

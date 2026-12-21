@@ -1,5 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 #include <assert.h>
+#include <dirent.h>
 #include <sys/stat.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -810,8 +811,85 @@ static void launch_views(void) {
     assert(!chdir("..") && !rmdir(tmp));
 }
 
+static unsigned count_open_fds(void) {
+    DIR *d = opendir("/proc/self/fd");
+    assert(d);
+    unsigned count = 0;
+    while (readdir(d)) count++;
+    closedir(d);
+    return count;
+}
+
+static uint8_t sync_dir_at_body(Word ctx, Word cfg, Word out) {
+    (void)out;
+    Word dir = hirsel_core_entry_grant(cfg, 0, 0);
+    assert(dir);
+    Buffer nested = {"a/b/c", 5, 0}, parent = {"a/b", 3, 0};
+    Buffer dot = {".", 1, 0}, empty = {"", 0, 0};
+    assert(!ok(hirsel_core_host_dir_entry(ctx, 86, dir, &nested, NULL, 0)));
+    assert(!ok(hirsel_core_host_dir_entry(ctx, 86, dir, &parent, NULL, 0)));
+    assert(!ok(hirsel_core_host_dir_entry(ctx, 86, dir, &dot, NULL, 0)));
+    assert(!ok(hirsel_core_host_dir_entry(ctx, 86, dir, &empty, NULL, 0)));
+    assert(!ok(hirsel_core_host_dir_entry(ctx, 86, dir | (1UL << 62), &nested, NULL, 0)));
+
+    Buffer bad[] = {
+        {"sym", 3, 0}, {"mid/b/c", 7, 0}, {"..", 2, 0}, {"../x", 4, 0},
+        {"a/../b", 6, 0}, {"/tmp", 4, 0}, {"a/", 2, 0}, {"a//b", 4, 0},
+        {"a/./b", 5, 0}, {"a\0b", 3, 0}
+    };
+    for (unsigned i = 0; i < sizeof bad / sizeof *bad; ++i)
+        denied(hirsel_core_host_dir_entry(ctx, 86, dir, &bad[i], NULL, 0));
+    denied(hirsel_core_host_dir_entry(ctx, 86, dir, NULL, NULL, 0));
+    denied(hirsel_core_host_dir_entry(ctx, 86, dir, &nested, &dot, 0));
+
+    Buffer regular_file = {"a/b/file", 8, 0};
+    denied(hirsel_core_host_dir_entry(ctx, 86, dir, &regular_file, NULL, 0));
+    Buffer missing = {"a/missing", 9, 0};
+    Outcome nf = hirsel_core_host_dir_entry(ctx, 86, dir, &missing, NULL, 0);
+    assert(!nf.status && nf.error == 1);
+
+    unsigned fd_before = count_open_fds();
+    char rel[16];
+    for (unsigned i = 0; i < 1120; ++i) {
+        int len = snprintf(rel, sizeof rel, "d/%04u", i);
+        assert(len > 0);
+        Buffer b = {rel, (Word)len, 0};
+        assert(!ok(hirsel_core_host_dir_entry(ctx, 86, dir, &b, NULL, 0)));
+    }
+    unsigned fd_after = count_open_fds();
+    assert(fd_after <= fd_before + 2);
+    return 0;
+}
+
+static void launch_sync_dir_at(void) {
+    char tmp[] = "sync-dir-at-XXXXXX";
+    assert(mkdtemp(tmp) && !chdir(tmp));
+    assert(!mkdir("a", 0700) && !mkdir("a/b", 0700) && !mkdir("a/b/c", 0700));
+    FILE *f = fopen("a/b/file", "wx");
+    assert(f && !fclose(f));
+    assert(!symlink("a/b", "sym") && !symlink("a", "mid"));
+    assert(!mkdir("d", 0700));
+    char rel[16];
+    for (unsigned i = 0; i < 1120; ++i) {
+        int len = snprintf(rel, sizeof rel, "d/%04u", i);
+        assert(len > 0 && !mkdir(rel, 0700));
+    }
+    Word params[] = {0, 0};
+    Word dirs[] = {(Word)".", 1};
+    Word input[40] = {1048576, [3] = (Word)dirs, [4] = 1, [7] = (Word)params, [8] = 1};
+    assert(!hirsel_core_os_run(input, 0, sync_dir_at_body));
+    for (unsigned i = 0; i < 1120; ++i) {
+        int len = snprintf(rel, sizeof rel, "d/%04u", i);
+        assert(len > 0 && !rmdir(rel));
+    }
+    assert(!rmdir("d") && !unlink("mid") && !unlink("sym") && !unlink("a/b/file"));
+    assert(!rmdir("a/b/c") && !rmdir("a/b") && !rmdir("a"));
+    assert(!chdir("..") && !rmdir(tmp));
+}
+
 int main(void) {
     launch_views();
+    launch_sync_dir_at();
     Word params[] = {9, 0, 0, 0, 0, 1}, dirs[] = {(Word)"/dev/shm", 8, (Word)".", 1};
     Word input[40] = {1048576, [3] = (Word)dirs, [4] = 2, [5] = 1UL << 9, [7] = (Word)params, [8] = 3};
     assert(!hirsel_core_os_run(input, 0, run));
