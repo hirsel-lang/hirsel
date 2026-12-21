@@ -1,10 +1,15 @@
+#define _GNU_SOURCE
 #include <assert.h>
+#include <errno.h>
+#include <pthread.h>
 #include <stdbool.h>
 #include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
+#include <unistd.h>
 
 typedef uintptr_t Word;
 typedef uint8_t (*Entry)(Word, Word, uint8_t *);
@@ -21,9 +26,15 @@ extern uint8_t hirsel_core_os_run_with_sources(Word *, Word, Word, Entry);
 extern uint8_t hirsel_core_os_run_with_units(Word *, Word, Word, Entry, bool);
 extern uint8_t hirsel_core_os_run(Word *, Word, Entry);
 extern Allocation hirsel_core_alloc(Word, Word, Word, Word, Word, bool, uint8_t);
+extern Allocation hirsel_core_alloc_private_bytes(Word, Word, Word, bool);
+extern Word hirsel_core_context_new(Word);
+extern void hirsel_core_context_free(Word);
+extern void hirsel_core_task_bind(Word);
+extern void hirsel_core_refunds_drain(Word);
 extern void hirsel_core_free(Word, Word);
 extern Word hirsel_core_region_open(Word);
 extern Allocation hirsel_core_region_alloc(Word, Word, Word, Word, Word, bool);
+extern void hirsel_core_region_lower_charge(Word, Word, Word, Word);
 extern void hirsel_core_region_close(Word);
 extern Allocation hirsel_core_limit_enter(Word, Word);
 extern void hirsel_core_limit_exit(Word);
@@ -80,6 +91,32 @@ static void launch(Word ctx, Word budget, Word count) {
 
 static uint8_t regions(Word ctx, Word config, uint8_t *out) {
     assert(config && out);
+    Word r = hirsel_core_region_open(ctx);
+    Word first = hirsel_core_region_alloc(ctx, r, 17, 8, 24, false).ptr;
+    assert(first && hirsel_core_region_alloc(ctx, r, 17, 8, 24, false).ptr == first + 24);
+    assert(hirsel_core_region_alloc(ctx, r, 16, 8, 16, false).ptr == first + 48);
+    assert(hirsel_core_region_alloc(ctx, r, 4000, 8, 4000, false).ptr == first + 64);
+    hirsel_core_memory_checkpoint("tail", 4);
+    hirsel_core_region_close(r);
+    hirsel_core_memory_checkpoint("refund", 6);
+
+    r = hirsel_core_region_open(ctx);
+    first = hirsel_core_region_alloc(ctx, r, 3, 1, 8, false).ptr;
+    assert(first && hirsel_core_limit_enter(ctx, 24).ptr);
+    Allocation refused = hirsel_core_region_alloc(ctx, r, 25, 16, 32, false);
+    assert(!refused.ptr && refused.requested == 32 && refused.available == 24);
+    Word wide = hirsel_core_region_alloc(ctx, r, 17, 16, 24, false).ptr;
+    assert(wide == ((first + 3 + 15) & ~(Word)15));
+    *(uint8_t *)(wide + 16) = 93;
+    hirsel_core_limit_exit(ctx);
+    hirsel_core_region_lower_charge(r, 1, 24, 8);
+    assert(hirsel_core_region_alloc(ctx, r, 0, 8, 0, false).ptr == wide + 32);
+    assert(*(uint8_t *)(wide + 16) == 93);
+    assert(((Word *)r)[7] == wide + 40 - first);
+    assert(((Word *)r)[12] == 4096 - (wide + 40 - first));
+    hirsel_core_region_close(r);
+
+    // Independent tails contribute to total slack until each region closes.
     Word a = hirsel_core_region_open(ctx), b = hirsel_core_region_open(ctx);
     assert(hirsel_core_region_alloc(ctx, a, 17, 8, 24, false).ptr);
     assert(hirsel_core_region_alloc(ctx, a, 17, 8, 24, false).ptr);
@@ -90,6 +127,85 @@ static uint8_t regions(Word ctx, Word config, uint8_t *out) {
     hirsel_core_region_close(a);
     hirsel_core_memory_checkpoint("one", 3);
     hirsel_core_region_close(b);
+    return 0;
+}
+
+enum { WORKERS = 4, BATCH = 24, SLOTS = 3 * BATCH };
+static Word blocks[SLOTS];
+static const Word sizes[] = {224, 256, 512}, prices[] = {224, 240, 512};
+
+static void *remote_drop(void *arg) {
+    for (Word i = (Word)arg; i < SLOTS; i += WORKERS)
+        hirsel_core_free(blocks[i], prices[i % 3]);
+    return NULL;
+}
+
+static void return_batch(void) {
+    pthread_t workers[WORKERS];
+    for (Word i = 0; i < WORKERS; ++i)
+        assert(!pthread_create(&workers[i], NULL, remote_drop, (void *)i));
+    for (Word i = 0; i < WORKERS; ++i) assert(!pthread_join(workers[i], NULL));
+}
+
+static void fill_batch(Word ctx) {
+    for (Word i = 0; i < SLOTS; ++i) {
+        Word n = sizes[i % 3];
+        blocks[i] = hirsel_core_alloc_private_bytes(ctx, n, prices[i % 3], false).ptr;
+        assert(blocks[i] && !(blocks[i] & 31));
+        memset((void *)blocks[i], 0x55, n);
+    }
+}
+
+static void retired_batch(void) {
+    Word ctx = hirsel_core_context_new(65536);
+    hirsel_core_task_bind(ctx);
+    fill_batch(ctx);
+    hirsel_core_context_free(ctx);
+    for (Word i = 0; i < SLOTS; ++i)
+        assert(*(uint8_t *)(blocks[i] + sizes[i % 3] - 1) == 0x55);
+    return_batch();
+#ifdef __x86_64__
+    Word mask = (Word)sysconf(_SC_PAGESIZE) - 1;
+    unsigned char vec;
+    for (Word i = 0; i < SLOTS; ++i)
+        assert(mincore((void *)(blocks[i] & ~mask), 1, &vec) == -1 && errno == ENOMEM);
+#endif
+}
+
+static uint8_t slabs(Word ctx, Word config, uint8_t *out) {
+    assert(config && out);
+    // Five UDP rows cost 240 logical bytes with a 16-byte physical header.
+    assert(hirsel_core_limit_enter(ctx, 239).ptr);
+    Allocation fail = hirsel_core_alloc(ctx, 0, 256, 32, 240, false, 0);
+    assert(!fail.ptr && fail.requested == 240 && fail.available == 239);
+    fail = hirsel_core_alloc(ctx, 0, 512, 32, 1, true, 0);
+    assert(!fail.ptr && fail.requested == UINT64_MAX && fail.available == 239);
+    hirsel_core_limit_exit(ctx);
+    fill_batch(ctx);
+    hirsel_core_memory_checkpoint("live", 4);
+    return_batch();
+    hirsel_core_memory_checkpoint("returned", 8);
+    hirsel_core_refunds_drain(ctx);
+    hirsel_core_memory_checkpoint("credited", 8);
+    Word reused[SLOTS];
+    for (Word i = 0; i < SLOTS; ++i) {
+        Word n = sizes[i % 3];
+        Word p = hirsel_core_alloc(ctx, 0, n, 32, prices[i % 3], false, 0).ptr;
+        Word j = i % 3;
+        while (j < SLOTS && blocks[j] != p) j += 3;
+        assert(p && j < SLOTS);
+        blocks[j] = 0;
+        for (Word k = 0; k < n; ++k) assert(!*(uint8_t *)(p + k));
+        reused[i] = p;
+    }
+    for (Word i = 0; i < SLOTS; ++i) hirsel_core_free(reused[i], prices[i % 3]);
+    for (Word n = 224; n <= 513; ++n) {
+        Word alignment = n == 513 ? 4096 : 32;
+        Word p = hirsel_core_alloc(ctx, 0, n, alignment, n, false, 0).ptr;
+        assert(p && !(p & (alignment - 1)));
+        memset((void *)p, 0xa5, n);
+        hirsel_core_free(p, n);
+    }
     return 0;
 }
 
@@ -125,13 +241,19 @@ int main(int argc, char **argv) {
     }
     uint8_t status;
     bool region_test = !strcmp(argv[1], "regions");
+    bool slab_test = !strcmp(argv[1], "slabs");
     if (region_test) status = hirsel_core_os_run(input, 0, regions);
+    else if (slab_test) {
+        retired_batch();
+        status = hirsel_core_os_run(input, 0, slabs);
+    }
     else if (!strcmp(argv[1], "network")) status = hirsel_core_os_run(input, 0, entry);
     else if (worker) status = hirsel_core_os_run_with_units(input, 0, 0, entry, false);
     else status = hirsel_core_os_run_with_sources(input, 0, 0, entry);
     Word len;
     const char *report = hirsel_core_memory_report(&len);
     if (region_test) assert(hirsel_core_peak_charge() == 288 + 64 + 4000);
+    else if (slab_test) assert(hirsel_core_peak_charge() == 288 + BATCH * (224 + 240 + 512));
     else assert(hirsel_core_peak_charge() > bound);
     assert(fwrite(report, 1, len, stdout) == len);
     uint8_t written = hirsel_core_write_memory_report(argv[5]);
