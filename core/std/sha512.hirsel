@@ -1,28 +1,70 @@
 // FIPS 180-4 sections 5 and 6.4. Compression is provided by core.sha512.
 pub opaque type Sha512 {
     h: Inline[u64, 8],
-    pending: Inline[u8, 128],
+    pending: Inline[u64, 16],
     used: u64,
     total: u64
 }
 
+const INITIAL: Inline[
+    u64,
+    8,
+] = [
+    0x6a09e667f3bcc908,
+    0xbb67ae8584caa73b,
+    0x3c6ef372fe94f82b,
+    0xa54ff53a5f1d36f1,
+    0x510e527fade682d1,
+    0x9b05688c2b3e6c1f,
+    0x1f83d9abfb41bd6b,
+    0x5be0cd19137e2179,
+]
+
 /// Start from the FIPS 180-4 SHA-512 initial words. Alloc: none.
 pub fn start() -> Sha512 noalloc {
-    start_from([
-        0x6a09e667f3bcc908,
-        0xbb67ae8584caa73b,
-        0x3c6ef372fe94f82b,
-        0xa54ff53a5f1d36f1,
-        0x510e527fade682d1,
-        0x9b05688c2b3e6c1f,
-        0x1f83d9abfb41bd6b,
-        0x5be0cd19137e2179,
-    ])
+    start_from(INITIAL)
 }
 
 /// Start an empty stream from caller-supplied chaining words. Alloc: none.
 pub fn start_from(h: Inline[u64, 8]) -> Sha512 noalloc {
-    Sha512(h: h, pending: [0; 128], used: 0, total: 0)
+    Sha512(h: h, pending: [0; 16], used: 0, total: 0)
+}
+
+/// Start with one full block, given as sixteen little-endian words, and an empty
+/// pending buffer. Alloc: none. Work: O(1).
+pub fn start_block(b: Inline[u64, 16]) -> Sha512 noalloc {
+    start_block_from(INITIAL, b)
+}
+
+// `start_block` from caller-supplied chaining words.
+pkg fn start_block_from(h: Inline[u64, 8], b: Inline[u64, 16]) -> Sha512 noalloc {
+    let mut s = start_from(h)
+    sha512.block(mut s.h, b)
+    s.total = 128
+    s
+}
+
+// `pending` holds the open block's bytes as little-endian words, zero from
+// `used` on, so padding only sets its marker and length.
+fn fill(mut pending: Inline[u64, 16], used: u64, b: Bytes, from: u64, count: u64) noalloc {
+    let shift = used % 8 * 8
+    let words = count / 8
+    for i in 0 .. words {
+        let word: u64 = list.word_le(b, from + i * 8)
+        pending[used / 8 + i] |= word << shift
+        if shift != 0 {
+            pending[used / 8 + i + 1] = word >> (64 - shift)
+        }
+    }
+    for i in words * 8 .. count {
+        put(mut pending, used + i, b[from + i])
+    }
+}
+
+fn put(mut pending: Inline[u64, 16], at: u64, x: u8) noalloc {
+    let shift = at % 8 * 8
+    let byte: u64 = int.widen(x)
+    pending[at / 8] |= byte << shift
 }
 
 /// Append input[lo,hi), with list.slice's checked range semantics.
@@ -31,71 +73,86 @@ pub fn add(mut s: Sha512, input: Bytes, lo: u64, hi: u64) noalloc {
     let b = list.slice(input, lo, hi)
     let n = list.len(b)
     s.total = int.wrapping_add(s.total, n)
-    // Fill the pending block first even when it is empty. For aligned
-    // inputs the prefix and suffix copies then total one block, regardless
-    // of the pending fill at entry.
-    let room = 128 - s.used
-    let first = if n < room {
-        n
-    } else {
-        room
+    let mut at: u64 = 0
+    if s.used > 0 {
+        at = order.min(n, 128 - s.used)
+        fill(mut s.pending, s.used, b, 0, at)
+        s.used += at
+        if s.used < 128 {
+            return
+        }
+        sha512.block(mut s.h, s.pending)
+        s.pending = [0; 16]
     }
-    for i in 0 .. first {
-        s.pending[s.used + i] = b[i]
-    }
-    s.used += first
-    if s.used < 128 {
-        return
-    }
-    sha512.block(mut s.h, s.pending)
-    let whole = (n - first) / 128
-    sha512.blocks(mut s.h, b, first, whole)
-    let at = first + whole * 128
+    let whole = (n - at) / 128
+    sha512.blocks(mut s.h, b, at, whole)
+    at += whole * 128
     s.used = n - at
-    for i in 0 .. s.used {
-        s.pending[i] = b[at + i]
-    }
+    fill(mut s.pending, 0, b, at, s.used)
 }
 
 /// Append one byte. Alloc: none. Work: O(1).
 pub fn add_byte(mut s: Sha512, x: u8) noalloc {
     s.total = int.wrapping_add(s.total, 1)
-    s.pending[s.used] = x
+    put(mut s.pending, s.used, x)
     s.used += 1
     if s.used == 128 {
         sha512.block(mut s.h, s.pending)
+        s.pending = [0; 16]
         s.used = 0
+    }
+}
+
+// Pads the open block `tail`, which holds `used` of the message's `total` bytes.
+fn pad(mut h: Inline[u64, 8], mut tail: Inline[u64, 16], used: u64, total: u64) noalloc {
+    put(mut tail, used, 128)
+    if used >= 112 {
+        sha512.block(mut h, tail)
+        tail = [0; 16]
+    }
+    tail[14] = int.swap_bytes(total >> 61)
+    tail[15] = int.swap_bytes(total << 3)
+    sha512.block(mut h, tail)
+}
+
+// The final chaining words of `s`, which SHA-384 truncates.
+pkg fn finish_words(s: Sha512) -> Inline[u64, 8] noalloc {
+    let mut h = s.h
+    let mut tail = s.pending
+    pad(mut h, mut tail, s.used, s.total)
+    h
+}
+
+// Takes `h` from the initial words to the final ones over all of `b`.
+pkg fn hash_words(mut h: Inline[u64, 8], b: Bytes) noalloc {
+    let n = list.len(b)
+    sha512.blocks(mut h, b, 0, n / 128)
+    let mut tail: Inline[u64, 16] = [0; 16]
+    fill(mut tail, 0, b, n / 128 * 128, n % 128)
+    pad(mut h, mut tail, n % 128, n)
+}
+
+fn write_digest(mut out: Inline[u8, 64], h: Inline[u64, 8]) noalloc {
+    for i in 0 .. 8u64 {
+        inline.set_word_be(mut out, i * 8, h[i])
     }
 }
 
 /// Digest in big-endian order. Leaves s usable for further add calls.
 /// Alloc: none. Work: O(1).
 pub fn finish(s: Sha512) -> Inline[u8, 64] noalloc {
-    let mut h = s.h
-    let mut tail = s.pending
-    tail[s.used] = 128
-    for i in (s.used + 1) .. 128u64 {
-        tail[i] = 0
-    }
-    if s.used >= 112 {
-        sha512.block(mut h, tail)
-        tail = [0; 128]
-    }
-    inline.set_word_be(mut tail, 112, s.total >> 61)
-    inline.set_word_be(mut tail, 120, s.total << 3)
-    sha512.block(mut h, tail)
     let mut out: Inline[u8, 64] = [0; 64]
-    for i in 0 .. 8u64 {
-        inline.set_word_be(mut out, i * 8, h[i])
-    }
+    write_digest(mut out, finish_words(s))
     out
 }
 
 /// FIPS 180-4 SHA-512 over all bytes. Alloc: none. Work: O(n).
 pub fn hash(b: Bytes) -> Inline[u8, 64] noalloc {
-    let mut s = start()
-    add(mut s, b, 0, list.len(b))
-    finish(s)
+    let mut h = INITIAL
+    hash_words(mut h, b)
+    let mut out: Inline[u8, 64] = [0; 64]
+    write_digest(mut out, h)
+    out
 }
 
 /// Returns SHA-512 as 128 lowercase hex digits. Cost: O(n). Fails: Capacity.

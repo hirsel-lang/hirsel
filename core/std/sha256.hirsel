@@ -2,36 +2,51 @@
 // compression `sha256.blocks` and `sha256.block`, which this module extends.
 pub opaque type Sha256 {
     h: Inline[u32, 8],
-    pending: Inline[u8, 64],
+    pending: Inline[u64, 8],
     used: u64,
     total: u64
 }
 
+const INITIAL: Inline[
+    u32,
+    8,
+] = [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19]
+
 /// Initial SHA-256 state. Alloc: none. Cost: O(1).
 pub fn start() -> Sha256 noalloc {
-    Sha256(
-        h: [
-            0x6a09e667,
-            0xbb67ae85,
-            0x3c6ef372,
-            0xa54ff53a,
-            0x510e527f,
-            0x9b05688c,
-            0x1f83d9ab,
-            0x5be0cd19,
-        ],
-        pending: [0; 64],
-        used: 0,
-        total: 0,
-    )
+    Sha256(h: INITIAL, pending: [0; 8], used: 0, total: 0)
 }
 
-/// Start with one full block and an empty pending buffer. Alloc: none. Cost: O(1).
-pub fn start_block(b: Inline[u8, 64]) -> Sha256 noalloc {
+/// Start with one full block, given as eight little-endian words, and an empty
+/// pending buffer. Alloc: none. Cost: O(1).
+pub fn start_block(b: Inline[u64, 8]) -> Sha256 noalloc {
     let mut s = start()
     sha256.block(mut s.h, b)
     s.total = 64
     s
+}
+
+// `pending` holds the open block's bytes as little-endian words, zero from
+// `used` on, so padding only sets its marker and length.
+fn fill(mut pending: Inline[u64, 8], used: u64, b: Bytes, from: u64, count: u64) noalloc {
+    let shift = used % 8 * 8
+    let words = count / 8
+    for i in 0 .. words {
+        let word: u64 = list.word_le(b, from + i * 8)
+        pending[used / 8 + i] |= word << shift
+        if shift != 0 {
+            pending[used / 8 + i + 1] = word >> (64 - shift)
+        }
+    }
+    for i in words * 8 .. count {
+        put(mut pending, used + i, b[from + i])
+    }
+}
+
+fn put(mut pending: Inline[u64, 8], at: u64, x: u8) noalloc {
+    let shift = at % 8 * 8
+    let byte: u64 = int.widen(x)
+    pending[at / 8] |= byte << shift
 }
 
 /// Append input[lo,hi), with list.slice's checked range semantics.
@@ -42,30 +57,20 @@ pub fn add(mut s: Sha256, input: Bytes, lo: u64, hi: u64) noalloc {
     s.total = int.wrapping_add(s.total, n)
     let mut at: u64 = 0
     if s.used > 0 {
-        let room = 64 - s.used
-        let count = if n < room {
-            n
-        } else {
-            room
-        }
-        for i in 0 .. count {
-            s.pending[s.used + i] = b[i]
-        }
-        s.used += count
-        at = count
+        at = order.min(n, 64 - s.used)
+        fill(mut s.pending, s.used, b, 0, at)
+        s.used += at
         if s.used < 64 {
             return
         }
         sha256.block(mut s.h, s.pending)
-        s.used = 0
+        s.pending = [0; 8]
     }
     let whole = (n - at) / 64
     sha256.blocks(mut s.h, b, at, whole)
     at += whole * 64
     s.used = n - at
-    for i in 0 .. s.used {
-        s.pending[i] = b[at + i]
-    }
+    fill(mut s.pending, 0, b, at, s.used)
 }
 
 /// Append one byte, as `add` of a one-byte input. Lets a caller frame its
@@ -73,10 +78,11 @@ pub fn add(mut s: Sha256, input: Bytes, lo: u64, hi: u64) noalloc {
 /// Alloc: none. Cost: O(1), at most one compression block. Ex: `sha256.add_byte(mut s, 17)`.
 pub fn add_byte(mut s: Sha256, x: u8) noalloc {
     s.total = int.wrapping_add(s.total, 1)
-    s.pending[s.used] = x
+    put(mut s.pending, s.used, x)
     s.used += 1
     if s.used == 64 {
         sha256.block(mut s.h, s.pending)
+        s.pending = [0; 8]
         s.used = 0
     }
 }
@@ -86,15 +92,12 @@ pub fn add_byte(mut s: Sha256, x: u8) noalloc {
 /// Alloc: none. Cost: O(1). Ex: `let saved = sha256.save(s)`.
 pub fn save(s: Sha256) -> Inline[u8, 104] noalloc {
     let mut out: Inline[u8, 104] = [0; 104]
+    inline.set_word_be(mut out, 0, s.total)
     for i in 0 .. 8u64 {
-        out[i] = int.truncate(s.total >> ((7 - i) * 8))
+        inline.set_word_be(mut out, 8 + i * 4, s.h[i])
     }
-    for i in 0 .. 32u64 {
-        let shift: u32 = int.narrow(24 - (i % 4) * 8)
-        out[8 + i] = int.truncate(s.h[i / 4] >> shift)
-    }
-    for i in 0 .. s.used {
-        out[40 + i] = s.pending[i]
+    for i in 0 .. 8u64 {
+        inline.set_word_le(mut out, 40 + i * 8, s.pending[i])
     }
     out
 }
@@ -103,23 +106,38 @@ pub fn save(s: Sha256) -> Inline[u8, 104] noalloc {
 /// refused. This checks the encoding, not the provenance of the state.
 /// Alloc: none. Cost: O(1). Ex: `sha256.restore(saved)`.
 pub fn restore(saved: Inline[u8, 104]) -> Option[Sha256] noalloc {
-    let mut s = Sha256(h: [0; 8], pending: [0; 64], used: 0, total: 0)
-    for i in 0 .. 8u64 {
-        s.total = (s.total << 8) | int.widen(saved[i])
-    }
+    let mut s = start()
+    s.total = inline.word_be(saved, 0)
     s.used = s.total % 64
     for i in s.used .. 64u64 {
         if saved[40 + i] != 0 {
             return None
         }
     }
-    for i in 0 .. 32u64 {
-        s.h[i / 4] = (s.h[i / 4] << 8) | int.widen(saved[8 + i])
-    }
-    for i in 0 .. s.used {
-        s.pending[i] = saved[40 + i]
+    for i in 0 .. 8u64 {
+        s.h[i] = inline.word_be(saved, 8 + i * 4)
+        s.pending[i] = inline.word_le(saved, 40 + i * 8)
     }
     Some(s)
+}
+
+// Pads the open block `tail`, which holds `used` of the message's `total` bytes.
+fn pad(mut h: Inline[u32, 8], mut tail: Inline[u64, 8], used: u64, total: u64) noalloc {
+    put(mut tail, used, 128)
+    if used >= 56 {
+        sha256.block(mut h, tail)
+        tail = [0; 8]
+    }
+    tail[7] = int.swap_bytes(total << 3)
+    sha256.block(mut h, tail)
+}
+
+fn digest_of(h: Inline[u32, 8]) -> Inline[u8, 32] noalloc {
+    let mut out: Inline[u8, 32] = [0; 32]
+    for i in 0 .. 8u64 {
+        inline.set_word_be(mut out, i * 4, h[i])
+    }
+    out
 }
 
 /// Thirty-two network-order digest bytes. Leaves s usable for further add calls.
@@ -127,35 +145,20 @@ pub fn restore(saved: Inline[u8, 104]) -> Option[Sha256] noalloc {
 pub fn finish(s: Sha256) -> Inline[u8, 32] noalloc {
     let mut h = s.h
     let mut tail = s.pending
-    tail[s.used] = 128
-    for i in (s.used + 1) .. 64u64 {
-        tail[i] = 0
-    }
-    if s.used >= 56 {
-        sha256.block(mut h, tail)
-        for i in 0 .. 64u64 {
-            tail[i] = 0
-        }
-    }
-    let bits = s.total << 3
-    for i in 0 .. 8u64 {
-        tail[56 + i] = int.truncate(bits >> ((7 - i) * 8))
-    }
-    sha256.block(mut h, tail)
-    let mut out: Inline[u8, 32] = [0; 32]
-    for i in 0 .. 32u64 {
-        let shift: u32 = int.narrow(24 - (i % 4) * 8)
-        out[i] = int.truncate(h[i / 4] >> shift)
-    }
-    out
+    pad(mut h, mut tail, s.used, s.total)
+    digest_of(h)
 }
 
 /// FIPS 180-4 SHA-256 over all bytes. Alloc: none. Cost: O(n).
 /// Ex: `sha256.hash(string.as_bytes("abc"))`.
 pub fn hash(b: Bytes) -> Inline[u8, 32] noalloc {
-    let mut s = start()
-    add(mut s, b, 0, list.len(b))
-    finish(s)
+    let n = list.len(b)
+    let mut h = INITIAL
+    sha256.blocks(mut h, b, 0, n / 64)
+    let mut tail: Inline[u64, 8] = [0; 8]
+    fill(mut tail, 0, b, n / 64 * 64, n % 64)
+    pad(mut h, mut tail, n % 64, n)
+    digest_of(h)
 }
 
 /// Returns SHA-256 as 64 lowercase hex digits. Cost: O(n). Fails: Capacity.

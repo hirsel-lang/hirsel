@@ -420,8 +420,9 @@ Outcome: failure, primary cause `Fail("assert")` at 2:3.
   SHA-256 compression function to each of the `count` 64-byte blocks of `b` from `at`,
   in order, updating the eight state words `h`. A range outside `b`, including an end
   past `u64`, raises `Bounds` before `h` changes. `sha256.block(mut h, b)` compresses
-  the one block of an `Inline[u8, 64]`. Each call is `noalloc` and takes one Step;
-  `blocks` also takes the work steps of its `64 × count` bytes
+  the one block whose bytes are the little-endian words of an `Inline[u64, 8]`. Each
+  call is `noalloc` and takes one Step; `blocks` also takes the work steps of its
+  `64 × count` bytes
   ([MEM-30](budgets.md#mem-30-step-bounds)). An
   engine may use the CPU's SHA-256 instructions; the state words are the same on every
   CPU, so by [SEM-8](semantics.md#sem-8-determinism) a run behaves the same on every CPU.
@@ -430,7 +431,8 @@ Outcome: failure, primary cause `Fail("assert")` at 2:3.
   SHA-512 compression function to each of the `count` 128-byte blocks of `b` from `at`,
   in order, updating the eight `u64` state words `h` (an `Inline[u64, 8]`). A range outside
   `b`, including an end past `u64`, raises `Bounds` before `h` changes.
-  `sha512.block(mut h, b)` compresses the one block of an `Inline[u8, 128]`. The charge is
+  `sha512.block(mut h, b)` compresses the one block whose bytes are the
+  little-endian words of an `Inline[u64, 16]`. The charge is
   `sha256.blocks`' charge over `128 × count` bytes: each call is `noalloc` and takes one
   Step, and `blocks` also its work steps ([MEM-30](budgets.md#mem-30-step-bounds)). SHA-384 uses the same compression
   from its own initial words, so there is one kernel for both. The kernel is Hirsel's own

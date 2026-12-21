@@ -9,7 +9,8 @@ two inline padding blocks, and allocates nothing. SHA-1
 exists for RFC 6455 accept keys and for protocols that require HMAC-SHA1.
 Use [SHA-256](sha256.md) for new protocols.
 
-`start` and `start_block` prepare a streaming state. `add` takes a checked
+`start` prepares a streaming state, and `start_block` one that has taken a full
+block, given as eight little-endian `u64` words. `add` takes a checked
 byte range, `add_byte` takes one byte, and `finish` returns twenty inline
 digest bytes without changing the state. The streaming operations allocate
 nothing.
