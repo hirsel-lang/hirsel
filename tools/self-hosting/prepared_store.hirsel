@@ -1,0 +1,380 @@
+const RELEASE_LIMIT: u64 = 1073741824
+
+const REPORT_LIMIT: u64 = 268435456
+
+const DIAGNOSTIC_LIMIT: u64 = 1048576
+
+const COPY_CHUNK: u64 = 1048576
+
+type Operation {
+    flag: String,
+    header: Bytes,
+    store: Option[String],
+    snapshot: Option[String],
+    output: Option[String],
+}
+
+fn store_err(name: String, exit: render.Exit, code: String, message: String) -> render.Output {
+    render.refusal_output(false, name, "read", exit, code, message, None)
+}
+
+fn invalid(name: String, message: String) -> render.Output {
+    store_err(name, Class(Invalid()), "invalid_input", message)
+}
+
+fn io_message(e: IoError) -> String {
+    match e {
+        NotFound => "No such file or directory (os error 2)",
+        Denied => "Permission denied (os error 13)",
+        Exists => "File exists (os error 17)",
+        Closed => "Bad file descriptor (os error 9)",
+        NoSpace => "No space left on device (os error 28)",
+        Other(n) => "os error \(n)",
+    }
+}
+
+fn relative(given: String) -> Result[String, String] {
+    let Some(parts) = new_common.components(given) else {
+        return Error("\(given): the path must stay inside the working directory")
+    }
+    if list.is_empty(parts) {
+        return Error("\(given): Is a directory (os error 21)")
+    }
+    Ok(new_common.joined(parts))
+}
+
+fn operation(
+    commands: List[table.Command],
+    request: parse.Request,
+) -> Result[(String, Operation), String] {
+    let name = view commands[request.command].name
+    let usage = commands[request.command].usage
+    let usage_error = "usage: hirsel \(usage)"
+    let mut release: Option[String] = None
+    let mut snapshot: Option[String] = None
+    let mut output: Option[String] = None
+    for given in request.options {
+        let flag = view commands[request.command].options[given.option].names[0]
+        if flag == "--release" {
+            release = clone(given.value)
+        } else if flag == "--snapshot" {
+            snapshot = clone(given.value)
+        } else if flag == "-o" {
+            output = clone(given.value)
+        } else {
+            return Error(clone(usage_error))
+        }
+    }
+    let Some(exe) = release else {
+        return Error(clone(usage_error))
+    }
+    let store = clone(request.positional)
+    let (
+        flag,
+        header,
+    ): (
+        String,
+        Bytes,
+    ) = match (
+        name == "store rehearse",
+        name == "store snapshot",
+        name == "store verify",
+        option.is_some(store),
+        option.is_some(snapshot),
+        option.is_some(output),
+    ) {
+        (true, _, _, true, false, false) => ("--hirsel-dry-run", b"hirsel dry-run\n"),
+        (true, _, _, false, true, false) => ("--hirsel-snapshot-dry-run", b"hirsel dry-run\n"),
+        (_, true, _, true, false, true) => ("--hirsel-store-snapshot", b"hirsel store snapshot\n"),
+        (
+            _,
+            true,
+            _,
+            false,
+            false,
+            true
+        ) => ("--hirsel-release-snapshot", b"hirsel store snapshot\n"),
+        (_, _, true, true, false, false) => ("--hirsel-store-verify", b"hirsel store verify\n"),
+        (
+            false,
+            false,
+            false,
+            true,
+            false,
+            false
+        ) => ("--hirsel-store-repair", b"hirsel store repair\n"),
+        _ => return Error(clone(usage_error)),
+    }
+    if name != "store rehearse" && !list.is_empty(request.arguments) {
+        return Error(clone(usage_error))
+    }
+    Ok((take exe, Operation(flag, header, store, snapshot, output)))
+}
+
+fn is_place(image: Bytes) -> bool {
+    let info = dev_launch_core.inspect_elf_sections(image)
+    info.valid_elf
+        && info.has_launch_section
+        && list.len(info.launch_data) >= 8
+        && list.word_le(info.launch_data, 0) != 0
+}
+
+pub type Refused = Held | Setup(String) | Failed(u8, Bytes) | Unreported
+
+type Lock = Unheld(HostFile) | Writer
+
+fn hold_shared(store: Dir) -> Result[Lock, IoError] waits {
+    let mut lock = host.open(store, "LOCK", Read)?
+    if host.try_lock_shared(mut lock)? {
+        Ok(Unheld(take lock))
+    } else {
+        let _ = host.close(take lock)
+        Ok(Writer)
+    }
+}
+
+fn copy_file(from: Dir, to: Dir, name: String) -> Result[(), String] waits {
+    let mut src = host.open(from, clone(name), Read) ?=> |e| "\(name): \(io_message(e))"
+    let mut dst = host.open(to, clone(name), CreateNew) ?=> |e| "\(name): \(io_message(e))"
+    let mut chunk: Bytes = list.with_capacity(COPY_CHUNK)
+    loop {
+        list.clear(mut chunk)
+        let n = host.read(mut src, mut chunk) ?=> |e| "\(name): \(io_message(e))"
+        if n == 0 {
+            break
+        }
+        host.write(mut dst, chunk) ?=> |_| "\(name): write failed"
+    }
+    let _ = host.close(take src)
+    host.close(take dst) ?=> |e| "\(name): \(io_message(e))"
+    Ok(())
+}
+
+fn copy_store(store: Dir, image: Dir) -> Result[(), String] waits {
+    let mut entries: List[std.dir.Entry] = []
+    std.dir.list(store, mut entries, None) ?=> |_| "cannot list the store"
+    for entry in entries {
+        match entry.kind {
+            File => copy_file(store, image, clone(entry.name))?,
+            _ => return Error("unexpected entry in the store: \(entry.name)"),
+        }
+    }
+    Ok(())
+}
+
+pub fn launch(
+    d: Dir,
+    image: Bytes,
+    exe: String,
+    flag: String,
+    header: Bytes,
+    target: String,
+    arguments: List[String],
+) -> Result[Bytes, Refused] waits {
+    let mut argv: List[String] = [clone(exe), clone(flag), clone(target)]
+    for arg in arguments {
+        list.push(mut argv, clone(arg))
+    }
+    let (
+        status,
+        _,
+        stdout,
+        stderr,
+    ) = prepared_run.run_sealed_bounded(d, image, argv, b"", -1i64, REPORT_LIMIT, DIAGNOSTIC_LIMIT)
+        ?=> |_| Setup("cannot start the release")
+    if status != 0 {
+        return Error(Failed(status, take stderr))
+    }
+    let n = list.len(header)
+    if list.len(stdout) < n || list.slice(stdout, 0, n) != header {
+        return Error(Unreported)
+    }
+    Ok(clone(list.slice(stdout, n, list.len(stdout))))
+}
+
+pub fn rehearse(
+    d: Dir,
+    image: Bytes,
+    exe: String,
+    flag: String,
+    header: Bytes,
+    store: Option[Dir],
+    snapshot: Option[Bytes],
+    arguments: List[String],
+) -> Result[Bytes, Refused] waits {
+    let mut held: Option[HostFile] = None
+    if let Some(source) = store {
+        match hold_shared(source) ?=> |e| Setup("LOCK: \(io_message(e))") {
+            Unheld(take lock) => {
+                held = Some(take lock)
+            },
+            Writer => return Error(Held),
+        }
+    }
+    let mut temp = string.with_capacity(16 + host.TEMP_NAME_SPARE_BYTES)
+    string.push(mut temp, ".hirsel-store-")
+    let work = match host.mkdtemp(d, mut temp) {
+        Ok(dir) => dir,
+        Error(e) => {
+            if let Some(take lock) = replace(mut held, None) {
+                let _ = host.close(take lock)
+            }
+            return Error(Setup("cannot create the store image: \(io_message(e))"))
+        },
+    }
+    let prepared = scoped fn() -> Result[String, String] waits {
+        if let Some(source) = store {
+            copy_store(source, work)?
+        }
+        if let Some(data) = snapshot {
+            std.file.write(work, "catalog.snapshot", data)
+                ?=> |e| "catalog.snapshot: \(io_message(e))"
+        }
+        let target = prepared_run.absolute_dir(d, clone(temp))
+            ?=> |_| "cannot resolve the store image"
+        Ok(take target)
+    }
+    let ready = prepared()
+    if let Some(take lock) = replace(mut held, None) {
+        let _ = host.close(take lock)
+    }
+    let answer = match ready {
+        Ok(take target) => launch(d, image, exe, flag, header, target, arguments),
+        Error(why) => Error(Setup(clone(why))),
+    }
+    let _ = host.remove_tree(d, temp)
+    take answer
+}
+
+fn refused(name: String, exe: String, why: Refused) -> render.Output {
+    match why {
+        Held => store_err(name, Class(Blocked()), "held", "the store is held by a writer"),
+        Setup(message) => invalid(name, "\(exe): \(message)"),
+        Unreported => store_err(
+            name,
+            Class(Negative()),
+            "check_refused", "the executable did not report a \(name)",
+        ),
+        Failed(status, stderr) => render.Output(status, out: "", err: string.lossy_utf8(stderr)),
+    }
+}
+
+fn answered(
+    d: Dir,
+    name: String,
+    exe: String,
+    op: Operation,
+    take ran: Result[Bytes, Refused],
+) -> render.Output waits {
+    let body = match ran {
+        Ok(take body) => take body,
+        Error(why) => return refused(name, exe, why),
+    }
+    if let Some(path) = op.output {
+        let rel = match relative(path) {
+            Ok(take rel) => take rel,
+            Error(why) => return invalid(name, why),
+        }
+        if let Error(e) = std.file.write(d, rel, body) {
+            return invalid(name, "\(path): \(io_message(e))")
+        }
+        return render.Output(status: 0, out: "", err: "")
+    }
+    render.Output(status: 0, out: string.lossy_utf8(body), err: "")
+}
+
+fn read_input(d: Dir, given: String, limit: u64) -> Result[Bytes, String] waits {
+    let rel = relative(given)?
+    let mut data: Bytes = list.new()
+    match std.file.read_bounded(d, mut data, rel, limit) {
+        Ok(()) => Ok(take data),
+        Error(ReadError(Io(e))) => Error("\(given): \(io_message(e))"),
+        Error(_) => Error("\(given): cannot read the file"),
+    }
+}
+
+fn serve_release(
+    d: Dir,
+    commands: List[table.Command],
+    request: parse.Request,
+) -> render.Output waits {
+    let name = clone(commands[request.command].name)
+    let (exe, op) = match operation(commands, request) {
+        Ok(take parsed) => take parsed,
+        Error(why) => return invalid(name, why),
+    }
+    let image = match read_input(d, clone(exe), RELEASE_LIMIT) {
+        Ok(take data) => take data,
+        Error(why) => return invalid(name, why),
+    }
+    if !is_place(image) {
+        return store_err(name, Class(NotAPlace()), "not_a_place", "\(exe) is not a place")
+    }
+    let mut store: Option[(String, Dir)] = None
+    if let Some(given) = op.store {
+        let rel = match relative(given) {
+            Ok(take rel) => take rel,
+            Error(why) => return invalid(name, why),
+        }
+        let dir = match host.open_dir(d, clone(rel)) {
+            Ok(dir) => dir,
+            Error(e) => return invalid(name, "\(given): \(io_message(e))"),
+        }
+        store = Some((take rel, dir))
+    }
+    let mut snapshot: Option[Bytes] = None
+    if let Some(file) = op.snapshot {
+        snapshot = match read_input(d, clone(file), REPORT_LIMIT) {
+            Ok(take data) => Some(take data),
+            Error(why) => return invalid(name, why),
+        }
+    }
+    let flag = clone(op.flag)
+    let header = clone(op.header)
+    if flag != "--hirsel-store-repair" {
+        let dir = match store {
+            Some((_, dir)) => Some(dir),
+            None => None,
+        }
+        let ran = rehearse(d, image, clone(exe), flag, header, dir, snapshot, request.arguments)
+        return answered(d, name, exe, op, take ran)
+    }
+    let Some((rel, dir)) = store else {
+        return invalid(name, "usage: hirsel \(commands[request.command].usage)")
+    }
+    match hold_shared(dir) {
+        Ok(Unheld(take lock)) => {
+            let _ = host.close(take lock)
+        },
+        Ok(Writer) => return refused(name, exe, Held),
+        Error(e) => return invalid(name, "\(rel)/LOCK: \(io_message(e))"),
+    }
+    let target = match prepared_run.absolute_dir(d, clone(rel)) {
+        Ok(take path) => take path,
+        Error(
+            _,
+        ) => return invalid(
+            name, "\(rel): the store must be a directory owned by you and writable only by you",
+        ),
+    }
+    let ran = launch(d, image, clone(exe), flag, header, target, request.arguments)
+    answered(d, name, exe, op, take ran)
+}
+
+pub fn serve(d: Dir, commands: List[table.Command], request: parse.Request) -> render.Output waits {
+    let name = view commands[request.command].name
+    let release = parse.has_option(commands, request, "--release")
+    if name == "store snapshot"
+        && (
+            parse.has_option(commands, request, "--state")
+                || parse.has_option(commands, request, "--group")
+        ) {
+        return render.unserved("store snapshot --state")
+    }
+    if name == "store snapshot"
+        || name == "store rehearse"
+        || (release && (name == "store verify" || name == "store repair")) {
+        return serve_release(d, commands, request)
+    }
+    render.unserved(name)
+}
