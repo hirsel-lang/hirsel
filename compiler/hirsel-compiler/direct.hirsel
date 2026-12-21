@@ -925,7 +925,36 @@ type Builder {
     contained: bool,
     step_out: u32,
     // The comparisons whose block's branch tests their flags.
-    fused: List[bool]
+    fused: List[bool],
+    consts: List[Option[u64]]
+}
+
+pkg fn body_consts(b: ir.Body) -> List[Option[u64]] {
+    let mut out: List[Option[u64]] = ir.empty_list()
+    ir.fill(mut out, int.widen(b.values), None)
+    for inst in view b.insts {
+        if let ir.Const(result: r, bits: bits) = inst {
+            out[ir.value_name(r)] = Some(bits)
+        }
+    }
+    out
+}
+
+pkg fn const_shift(b: ir.Body, consts: List[Option[u64]], k: u64) -> Option[u64] {
+    let ir.Binary(op: op, ty: ty, right: x, fail: None, ..) = b.insts[k] else {
+        return None
+    }
+    if op != ir.Shl && op != ir.Shr {
+        return None
+    }
+    let Some(n) = consts[ir.value_name(x)] else {
+        return None
+    }
+    if n < width_of(ty) {
+        Some(n)
+    } else {
+        None
+    }
 }
 
 fn edge_target(b: ir.Body, bl: Builder, e: ir.EdgeId) -> u64 {
@@ -1056,6 +1085,39 @@ fn inst_ops(
             let name = ir.value_name(r)
             let left = ir.value_name(l)
             let right = ir.value_name(x)
+            if let Some(n) = const_shift(b, bl.consts, k) {
+                ir.push(mut ops, machine.Expect(loc: h.locs[right], name: right))
+                let dst = data_reg(h.locs[name])
+                load_expect(mut ops, dst, h.locs[left], left)
+                let width = width_of(ty)
+                if op == ir.Shl && width < 64 {
+                    let pad = 64 - width
+                    ir.push(
+                        mut ops,
+                        machine.ShiftImm(op: machine.ShiftLeft, dst: dst, count: ir.narrow(n + pad)),
+                    )
+                    let back = if signed(ty) {
+                        machine.ShiftArith
+                    } else {
+                        machine.ShiftRight
+                    }
+                    ir.push(
+                        mut ops,
+                        machine.ShiftImm(op: back, dst: dst, count: ir.narrow(pad)),
+                    )
+                } else {
+                    let kind = if op == ir.Shl {
+                        machine.ShiftLeft
+                    } else if signed(ty) {
+                        machine.ShiftArith
+                    } else {
+                        machine.ShiftRight
+                    }
+                    ir.push(mut ops, machine.ShiftImm(op: kind, dst: dst, count: ir.narrow(n)))
+                }
+                define_reg(mut ops, h, name, dst)
+                return Ok(())
+            }
             let fixed = op == ir.Div
                 || op == ir.Rem
                 || op == ir.Shl
@@ -1308,6 +1370,25 @@ fn inst_ops(
             if machine.inline_swizzle(b, k) {
                 return Ok(swizzle_ops(b, h, row, mut ops))
             }
+            if machine.inline_mul_wide(b, k) {
+                let ir.ByValue(al) = b.args[int.widen(row.args.start)] else {
+                    return Error(Unsupported(inst: k))
+                }
+                let ir.ByValue(ar) = b.args[int.widen(row.args.start) + 1] else {
+                    return Error(Unsupported(inst: k))
+                }
+                let hi = ir.value_name(b.pool[int.widen(row.results.start)])
+                let lo = ir.value_name(b.pool[int.widen(row.results.start) + 1])
+                let left = ir.value_name(al)
+                let right = ir.value_name(ar)
+                load_expect(mut ops, machine.RAX, h.locs[left], left)
+                load_expect(mut ops, machine.R10, h.locs[right], right)
+                ir.push(mut ops, machine.Wide(op: machine.UMul))
+                transfer(mut ops, h.locs[hi], machine.Reg(machine.RDX))
+                ir.push(mut ops, machine.Define(loc: h.locs[hi], name: hi))
+                result_to(mut ops, h.locs[lo], lo)
+                return Ok(())
+            }
             if let ir.Import(row: slot, context: context, indirect: indirect) = row.callee {
                 return import_ops(b, h, bl, k, row, slot, context, indirect, mut ops)
             }
@@ -1542,13 +1623,12 @@ fn shift(
     stub: u64,
     op: machine.ShiftOp,
 ) -> Result[(), SelectError] {
-    if f == None {
-        return Error(Unsupported(inst: k))
-    }
     let width = width_of(ty)
-    ir.push(mut ops, machine.Imm(dst: machine.R11, bits: width))
-    ir.push(mut ops, machine.Cmp(left: machine.R10, right: machine.R11))
-    ir.push(mut ops, machine.Branch(cond: machine.AboveEq, to: stub))
+    if f != None {
+        ir.push(mut ops, machine.Imm(dst: machine.R11, bits: width))
+        ir.push(mut ops, machine.Cmp(left: machine.R10, right: machine.R11))
+        ir.push(mut ops, machine.Branch(cond: machine.AboveEq, to: stub))
+    }
     ir.push(mut ops, machine.Move(dst: machine.Reg(machine.R11), src: machine.Reg(machine.RCX)))
     ir.push(mut ops, machine.Move(dst: machine.Reg(machine.RCX), src: machine.Reg(machine.R10)))
     ir.push(mut ops, machine.Shift(op: op, dst: machine.RAX))
@@ -1794,6 +1874,7 @@ fn plan(
         contained: contained,
         step_out: step_out,
         fused: fused_compares(b),
+        consts: body_consts(b),
     )
     let mut blocks: List[machine.MBlock] = list.with_capacity(next + 1)
     let mut params: List[ir.Range] = list.with_capacity(n)

@@ -39,6 +39,87 @@ fn arms_lend_mut(m: source.syntax.Module, c: check.Checked, arms: source.syntax.
     false
 }
 
+fn pattern_lends_wide_imm(
+    m: source.syntax.Module,
+    c: check.Checked,
+    l: Lower,
+    p: source.syntax.PatId,
+) -> bool {
+    let at: u64 = int.widen(p.index)
+    match source.syntax.pattern_of(m, p) {
+        source.syntax.Bind(name: name, mutable: false) => {
+            c.pat_kind[at] == patterns.P_BIND
+                && !explicit_take_bind(m, name, false)
+                && words(m, c, c.pat_ty[at]) >= SHARED_ARGUMENT
+                && !l.program.captured[int.widen(c.pat_target[at])]
+        }
+        source.syntax.Ctor(fields: fs, ..)
+            | source.syntax.TuplePattern(items: fs, ..)
+            | source.syntax.Alt(items: fs) => {
+            for f in check.low(fs) .. check.high(fs) {
+                if pattern_lends_wide_imm(m, c, l, m.pat_fields[f].pattern) {
+                    return true
+                }
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+fn arms_lend_wide_imm(
+    m: source.syntax.Module,
+    c: check.Checked,
+    l: Lower,
+    arms: source.syntax.Range,
+) -> bool {
+    for i in 0u64 .. int.widen(arms.len) {
+        if pattern_lends_wide_imm(m, c, l, m.arms[int.widen(arms.start) + i].pattern) {
+            return true
+        }
+    }
+    false
+}
+
+fn pattern_lends_wide_imm_local(
+    m: source.syntax.Module,
+    c: check.Checked,
+    l: Lower,
+    p: source.syntax.PatId,
+    local: u64,
+) -> bool {
+    let at: u64 = int.widen(p.index)
+    match source.syntax.pattern_of(m, p) {
+        source.syntax.Bind(name: name, mutable: false) => {
+            c.pat_kind[at] == patterns.P_BIND
+                && int.widen(c.pat_target[at]) == local
+                && !explicit_take_bind(m, name, false)
+                && words(m, c, c.pat_ty[at]) >= SHARED_ARGUMENT
+                && !l.program.captured[local]
+        }
+        source.syntax.Ctor(fields: fs, ..)
+            | source.syntax.TuplePattern(items: fs, ..)
+            | source.syntax.Alt(items: fs) => {
+            for f in check.low(fs) .. check.high(fs) {
+                if pattern_lends_wide_imm_local(m, c, l, m.pat_fields[f].pattern, local) {
+                    return true
+                }
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+fn arms_have_guard(m: source.syntax.Module, arms: source.syntax.Range) -> bool {
+    for i in 0u64 .. int.widen(arms.len) {
+        if m.arms[int.widen(arms.start) + i].guard != None {
+            return true
+        }
+    }
+    false
+}
+
 fn pattern_lends_local(
     m: source.syntax.Module,
     c: check.Checked,
@@ -140,6 +221,56 @@ fn match_expr(
         }
         _ => false,
     }
+    let mut imm_root = 0u64
+    let lend_imm = if !lend_root
+        && !check.spelled(m, tok, "|")
+        && kind != check.VIEW_BINDING
+        && !split
+        && !tried_owner
+        && !view_ok_call(m, c, x)
+        && !compact(c, st)
+        && resource_of(m, c, st) == None
+        && types.held(c.tys, st) == types.NO_TYPE
+        && !borrows_temp(m, c.tys, st)
+        && !arms_take_bind(m, c, arms)
+        && arms_lend_wide_imm(m, c, l, arms) {
+        if let Some(root) = borrow_root(m, c, x)
+            && !l.program.captured[root]
+            && !(check.spelled(m, tok, "let")
+                && kind == check.LOCAL
+                && binding(l, root).held != NO_MARK)
+            && can_borrow_place(m, c, l, x, root) {
+            let mut ok = true
+            for i in 0u64 .. int.widen(arms.len) {
+                let a = m.arms[int.widen(arms.start) + i]
+                if pattern_lends_wide_imm(m, c, l, a.pattern) {
+                    if let Some(g) = a.guard && expr_may_modify_local(m, c, g, root) {
+                        ok = false
+                        break
+                    }
+                    if expr_may_modify_local(m, c, a.body, root) {
+                        ok = false
+                        break
+                    }
+                }
+            }
+            if ok {
+                imm_root = root
+            }
+            ok
+        } else {
+            false
+        }
+    } else {
+        false
+    }
+    let lazy = (lend_root || lend_imm)
+        && words(m, c, st) >= SHARED_ARGUMENT
+        && !compact(c, st)
+        && resource_of(m, c, st) == None
+        && types.held(c.tys, st) == types.NO_TYPE
+        && !borrows_temp(m, c.tys, st)
+        && (!lend_root || !arms_have_guard(m, arms))
     let subject_value = if lend_root {
         let Some(base) = place(m, c, mut l, x)? else {
             return Ok(None)
@@ -148,11 +279,36 @@ fn match_expr(
             return Error(outside(m, x))
         }
         let mut loaded: List[ir.ValueId] = ir.empty_list()
-        for j in 0u64 .. words(m, c, st) {
-            let a = spot(mut l, base, j)
+        if lazy {
+            let a = spot(mut l, base, 0)
             ir.push(mut loaded, load(mut l, a))
+        } else {
+            for j in 0u64 .. words(m, c, st) {
+                let a = spot(mut l, base, j)
+                ir.push(mut loaded, load(mut l, a))
+            }
+            keep_headers(m, c, mut l, st, mut loaded)
         }
-        keep_headers(m, c, mut l, st, mut loaded)
+        l.owned = false
+        origin = Some(base)
+        Some(take loaded)
+    } else if lend_imm {
+        let Some(base) = borrow_place(m, c, mut l, x, imm_root)? else {
+            return Ok(None)
+        }
+        if base.byte {
+            return Error(outside(m, x))
+        }
+        let mut loaded: List[ir.ValueId] = ir.empty_list()
+        if lazy {
+            let a = spot(mut l, base, 0)
+            ir.push(mut loaded, load(mut l, a))
+        } else {
+            for j in 0u64 .. words(m, c, st) {
+                let a = spot(mut l, base, j)
+                ir.push(mut loaded, load(mut l, a))
+            }
+        }
         l.owned = false
         origin = Some(base)
         Some(take loaded)
@@ -366,13 +522,13 @@ fn match_expr(
         if !tests[i].by_key {
             let through = !list.is_empty(holder) && c.pat_ty[int.widen(p.index)] == st
             if through {
-                test_place(m, c, mut l, p, v, fails[i], keyed, 0, 0, payload_origin)?
+                test_place(m, c, mut l, p, v, fails[i], keyed, 0, 0, payload_origin, false)?
             } else if !list.is_empty(holder) {
-                test_place(m, c, mut l, p, holder, fails[i], keyed, own, 0, origin)?
+                test_place(m, c, mut l, p, holder, fails[i], keyed, own, 0, origin, false)?
             } else if !list.is_empty(lent) {
                 test_lent(m, c, mut l, p, v, fails[i], own, lent)?
             } else {
-                test_place(m, c, mut l, p, v, fails[i], keyed, own, 0, origin)?
+                test_place(m, c, mut l, p, v, fails[i], keyed, own, 0, origin, lend_imm)?
             }
         }
         let taken = replace(mut l.taken, ir.empty_list())
@@ -518,7 +674,7 @@ fn test_lent(
             }
         }
         let part = slice(v, at, words(m, c, ps[index]))
-        test_place(m, c, mut l, m.pat_fields[f].pattern, part, fail, false, part_own, at, None)?
+        test_place(m, c, mut l, m.pat_fields[f].pattern, part, fail, false, part_own, at, None, false)?
     }
     Ok(())
 }
@@ -901,7 +1057,51 @@ fn test(
     own: u8,
     offset: u64,
 ) -> Result[(), String] {
-    test_place(m, c, mut l, p, v, fail, decided, own, offset, None)
+    test_place(m, c, mut l, p, v, fail, decided, own, offset, None, false)
+}
+
+fn lazy_word0(
+    mut l: Lower,
+    v: List[ir.ValueId],
+    offset: u64,
+    origin: Option[Place],
+) -> ir.ValueId {
+    if !list.is_empty(v) {
+        return v[0]
+    }
+    let Some(base) = origin else {
+        return ir.ValueId(id: 0)
+    }
+    let a = spot(mut l, base, offset)
+    load(mut l, a)
+}
+
+fn lazy_words(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    ty: u32,
+    v: List[ir.ValueId],
+    offset: u64,
+    origin: Option[Place],
+) -> List[ir.ValueId] {
+    let w = words(m, c, ty)
+    if list.len(v) == w {
+        return ir.dup(v)
+    }
+    let Some(base) = origin else {
+        return ir.dup(v)
+    }
+    let mut out: List[ir.ValueId] = ir.empty_list()
+    for j in 0u64 .. w {
+        if j == 0 && !list.is_empty(v) {
+            ir.push(mut out, v[0])
+        } else {
+            let a = spot(mut l, base, offset + j)
+            ir.push(mut out, load(mut l, a))
+        }
+    }
+    out
 }
 
 fn test_place(
@@ -915,6 +1115,7 @@ fn test_place(
     own: u8,
     offset: u64,
     origin: Option[Place],
+    imm_lend: bool,
 ) -> Result[(), String] {
     if l.cur == None {
         return Ok(())
@@ -926,17 +1127,28 @@ fn test_place(
         source.syntax.Bind(name: name, mutable: mutable) => {
             if c.pat_kind[at] == patterns.P_TAG {
                 if !decided {
-                    let key = subject_key(c, mut l, ty, v)
+                    let key = if compact(c, ty) {
+                        subject_key(c, mut l, ty, v)
+                    } else {
+                        lazy_word0(mut l, v, offset, origin)
+                    }
                     expect_key(mut l, ty, key, int.widen(c.pat_target[at]), fail)
                 }
             } else {
                 let local: u64 = int.widen(c.pat_target[at])
                 let explicit_take = explicit_take_bind(m, name, mutable)
                 let taking = own == 1 || own == 2 && explicit_take
-                let lending = mutable && !taking
-                if lending {
+                let w = words(m, c, ty)
+                let mut_lend = mutable && !taking
+                let wide_imm_lend = imm_lend
+                    && !mutable
+                    && !taking
+                    && w >= SHARED_ARGUMENT
+                    && !l.program.captured[local]
+                    && binding(l, local).slot == check.NONE
+                if mut_lend || wide_imm_lend {
                     if let Some(base) = origin {
-                        if words(m, c, ty) == 0 {
+                        if w == 0 {
                             let s = slots_for(mut l, 0)
                             let row = bind_local(mut l, local)
                             l.locals[row].slot = s
@@ -946,51 +1158,55 @@ fn test_place(
                             emit(mut l, ir.Locate(result: ptr, address: addr))
                             let row = bind_local(mut l, local)
                             l.locals[row].ptr = ptr.id
+                            l.locals[row].shared = wide_imm_lend
                         }
                         return Ok(())
                     }
-                    if needs_drop(m, c, mut l, ty) {
+                    if mut_lend && needs_drop(m, c, mut l, ty) {
                         return Error(
                             "mutable owning pattern bindings are outside the native subset",
                         )
                     }
                 }
+                let vals = lazy_words(m, c, mut l, ty, v, offset, origin)
                 // A scoped capture borrows this home. The binding still
                 // owns the value after the callback returns.
                 if taking && needs_drop(m, c, mut l, c.local_ty[local]) {
                     if binding(l, local).slot != check.NONE {
-                        for j in 0u64 .. list.len(v) {
+                        for j in 0u64 .. list.len(vals) {
                             let a = home(mut l, local, j)
-                            emit(mut l, ir.Store(address: a, value: v[j]))
+                            emit(mut l, ir.Store(address: a, value: vals[j]))
                         }
                     } else {
-                        settle(mut l, local, v)
+                        settle(mut l, local, vals)
                     }
-                    ir.push(mut l.taken, (local, offset, list.len(v)))
+                    ir.push(mut l.taken, (local, offset, list.len(vals)))
                 } else if binding(l, local).slot != check.NONE {
-                    for j in 0u64 .. list.len(v) {
+                    for j in 0u64 .. list.len(vals) {
                         let a = home(mut l, local, j)
-                        emit(mut l, ir.Store(address: a, value: v[j]))
+                        emit(mut l, ir.Store(address: a, value: vals[j]))
                     }
                 } else if mutable {
-                    settle(mut l, local, v)
+                    settle(mut l, local, vals)
                 } else {
                     let row = bind_local(mut l, local)
-                    l.locals[row].words = ir.dup(v)
+                    l.locals[row].words = take vals
                 }
             }
         }
         source.syntax.ScalarRange(..) => {
+            let x0 = lazy_word0(mut l, v, offset, origin)
             let lo = constant(mut l, c.pat_bits[at])
             let hi = constant(mut l, c.pat_high[at])
-            let above = compare(mut l, ir.Le, ty, lo, v[0])
-            let below = compare(mut l, ir.Le, ty, v[0], hi)
+            let above = compare(mut l, ir.Le, ty, lo, x0)
+            let below = compare(mut l, ir.Le, ty, x0, hi)
             let inside = binary_op(mut l, ir.BitAnd, types.BOOL, above, below)
             let ok = block(mut l, 0)
             branch(mut l, inside, ok, fail)
             l.cur = Some(ok)
         }
         source.syntax.Scalar(..) => if !decided {
+            let x0 = lazy_word0(mut l, v, offset, origin)
             if ty == types.STRING
                 || (
                     match c.tys[int.widen(ty)] {
@@ -999,12 +1215,12 @@ fn test_place(
                     }
                 ) {
                 let text = static_addr(mut l, check.static_address(c.pat_bits[at]) - check.STATIC)
-                let equal = same_list(mut l, v[0], text, 1)
+                let equal = same_list(mut l, x0, text, 1)
                 let ok = block(mut l, 0)
                 branch(mut l, equal, ok, fail)
                 l.cur = Some(ok)
             } else {
-                expect_key(mut l, ty, v[0], c.pat_bits[at], fail)
+                expect_key(mut l, ty, x0, c.pat_bits[at], fail)
             }
         },
         source.syntax.Ctor(fields: fs, ..) => {
@@ -1015,7 +1231,11 @@ fn test_place(
                 c.pat_target[at]
             }
             if !record && !decided {
-                let key = subject_key(c, mut l, ty, v)
+                let key = if compact(c, ty) {
+                    subject_key(c, mut l, ty, v)
+                } else {
+                    lazy_word0(mut l, v, offset, origin)
+                }
                 expect_key(mut l, ty, key, int.widen(tag), fail)
             }
             if compact(c, ty) {
@@ -1048,7 +1268,7 @@ fn test_place(
                             start,
                             idx,
                         )?
-                        test_place(m, c, mut l, q, part, fail, false, 0, 0, None)?
+                        test_place(m, c, mut l, q, part, fail, false, 0, 0, None, false)?
                     }
                 }
                 return Ok(())
@@ -1070,14 +1290,19 @@ fn test_place(
                 for i in 0u64 .. index {
                     at += words(m, c, ps[i])
                 }
-                let part = slice(v, at, words(m, c, ps[index]))
+                let need = words(m, c, ps[index])
+                let part = if list.len(v) >= at + need {
+                    slice(v, at, need)
+                } else {
+                    ir.empty_list()
+                }
                 let q = m.pat_fields[f].pattern
                 // Owning the matched value does not transfer its borrowed fields.
                 let mode = match scoped_fields {
                     Some(fs) if borrowed_slot(m, c, check.low(fs) + index) => 0u8,
                     _ => own,
                 }
-                test_place(m, c, mut l, q, part, fail, false, mode, offset + at, origin)?
+                test_place(m, c, mut l, q, part, fail, false, mode, offset + at, origin, imm_lend)?
             }
         }
         source.syntax.Alt(items: is) => {
@@ -1088,7 +1313,8 @@ fn test_place(
                 let local: u64 = int.widen(held[i])
                 if option.is_some(origin)
                     && words(m, c, c.local_ty[local]) > 0
-                    && pattern_lends_local(m, c, p, local) {
+                    && (pattern_lends_local(m, c, p, local)
+                        || imm_lend && pattern_lends_wide_imm_local(m, c, l, p, local)) {
                     ir.push(mut lent, local)
                 } else if binding(l, local).slot == check.NONE {
                     let s = slots_for(mut l, words(m, c, c.local_ty[local]))
@@ -1099,7 +1325,19 @@ fn test_place(
             let matched = block(mut l, list.len(lent))
             for i in int.widen(is.start) .. ir.end(ir.Range(start: is.start, len: is.len)) {
                 let next = block(mut l, 0)
-                test_place(m, c, mut l, m.pat_fields[i].pattern, v, next, false, 0, offset, origin)?
+                test_place(
+                    m,
+                    c,
+                    mut l,
+                    m.pat_fields[i].pattern,
+                    v,
+                    next,
+                    false,
+                    0,
+                    offset,
+                    origin,
+                    imm_lend,
+                )?
                 if l.cur != None {
                     let mut ptrs: List[ir.ValueId] = ir.empty_list()
                     for k in 0u64 .. list.len(lent) {
@@ -1115,6 +1353,7 @@ fn test_place(
             for k in 0u64 .. list.len(lent) {
                 let row = bind_local(mut l, lent[k])
                 l.locals[row].ptr = ps[k].id
+                l.locals[row].shared = !c.local_mut[lent[k]]
             }
         }
         source.syntax.TuplePattern(items: fs, ..) => {
@@ -1125,9 +1364,14 @@ fn test_place(
                 for i in 0u64 .. index {
                     at += words(m, c, ps[i])
                 }
-                let part = slice(v, at, words(m, c, ps[index]))
+                let need = words(m, c, ps[index])
+                let part = if list.len(v) >= at + need {
+                    slice(v, at, need)
+                } else {
+                    ir.empty_list()
+                }
                 let q = m.pat_fields[f].pattern
-                test_place(m, c, mut l, q, part, fail, false, own, offset + at, origin)?
+                test_place(m, c, mut l, q, part, fail, false, own, offset + at, origin, imm_lend)?
             }
         }
     }

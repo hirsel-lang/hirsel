@@ -227,8 +227,8 @@ fn fail_with(mut l: Lower, text: ir.ValueId) {
     }
     let note = helper(mut l, FAIL_NOTE, types.U64)
     let _ = call(mut l, note, [ir.ByValue(text)], 0, false)
-    let held = slot_address(mut l, l.slots)
-    l.slots += 1
+    let s = slots_for(mut l, 1)
+    let held = slot_address(mut l, s)
     emit(mut l, ir.Store(address: held, value: text))
     let cleanup = Some(fail_block(mut l))
     close(mut l, ir.Raise(cause: ir.Fail(held), cleanup: cleanup))
@@ -364,8 +364,8 @@ fn failure_call(
         }
         let rethrow = helper(mut l, CAUSE_RETHROW, types.U64)
         let _ = call(mut l, rethrow, [ir.ByValue(value[0])], 0, false)
-        let held = slot_address(mut l, l.slots)
-        l.slots += 1
+        let s = slots_for(mut l, 1)
+        let held = slot_address(mut l, s)
         let zero = constant(mut l, 0)
         emit(mut l, ir.Store(address: held, value: zero))
         let cleanup = Some(fail_block(mut l))
@@ -1460,30 +1460,9 @@ fn column_place(
     Ok(Some(Place(local: p.local, at: Some(at), offset: off, byte: false)))
 }
 
-// Full 64 by 64 product as (high, low). The low word wraps. For the
-// high word, carry each half-product before adding the next so all
-// intermediate sums fit in 64 bits.
+// Full 64 by 64 product as (high, low), lowered to hardware mul / umulh+mul.
 fn mul_wide(mut l: Lower, x: ir.ValueId, y: ir.ValueId) -> List[ir.ValueId] {
-    let mask = constant(mut l, 4294967295)
-    let half = constant(mut l, 32)
-    let a = binary_op(mut l, ir.Shr, types.U64, x, half)
-    let b = binary_op(mut l, ir.BitAnd, types.U64, x, mask)
-    let c = binary_op(mut l, ir.Shr, types.U64, y, half)
-    let d = binary_op(mut l, ir.BitAnd, types.U64, y, mask)
-    let bd = wrapping(mut l, ir.Mul, b, d)
-    let carry = binary_op(mut l, ir.Shr, types.U64, bd, half)
-    let ad = wrapping(mut l, ir.Mul, a, d)
-    let mid = wrapping(mut l, ir.Add, ad, carry)
-    let rem = binary_op(mut l, ir.BitAnd, types.U64, mid, mask)
-    let high = binary_op(mut l, ir.Shr, types.U64, mid, half)
-    let bc = wrapping(mut l, ir.Mul, b, c)
-    let sum = wrapping(mut l, ir.Add, bc, rem)
-    let top = binary_op(mut l, ir.Shr, types.U64, sum, half)
-    let ac = wrapping(mut l, ir.Mul, a, c)
-    let upper = wrapping(mut l, ir.Add, ac, high)
-    let hi = wrapping(mut l, ir.Add, upper, top)
-    let lo = wrapping(mut l, ir.Mul, x, y)
-    [hi, lo]
+    runtime2(mut l, "u64_mul_wide", x, y, 2, false)
 }
 
 fn div_wide(mut l: Lower, hi: ir.ValueId, lo: ir.ValueId, d: ir.ValueId) -> List[ir.ValueId] {
@@ -1580,6 +1559,7 @@ fn local_field(
 ) -> Option[(u64, u64)] {
     let at: u64 = int.widen(e.index)
     match source.syntax.expr(m, e) {
+        Moved(mode: md, operand: inner, ..) if md == source.syntax.VIEW => local_field(m, c, inner),
         Name(..) if c.kind[at] == check.LOCAL => Some((int.widen(c.target[at]), 0)),
         Field(base: b, ..) if types.is_product(c.tys, type_at(c, b))
             && resource_of(m, c, type_at(c, b)) == None => {
@@ -1630,6 +1610,415 @@ fn place_root(m: source.syntax.Module, c: check.Checked, x: source.syntax.ExprId
         Field(base: b, ..) => place_root(m, c, b),
         Index(base: b, ..) => place_root(m, c, b),
         _ => None,
+    }
+}
+
+fn borrow_root(m: source.syntax.Module, c: check.Checked, x: source.syntax.ExprId) -> Option[u64] {
+    let at: u64 = int.widen(x.index)
+    match source.syntax.expr(m, x) {
+        Moved(mode: md, operand: o, ..) if md == source.syntax.VIEW => borrow_root(m, c, o),
+        Name(..) if c.kind[at] == check.LOCAL => Some(int.widen(c.target[at])),
+        Field(base: b, ..) => borrow_root(m, c, b),
+        Index(base: b, ..) => borrow_root(m, c, b),
+        _ => None,
+    }
+}
+
+fn args_mention_local(
+    m: source.syntax.Module,
+    c: check.Checked,
+    r: source.syntax.Range,
+    target: u64,
+) -> bool {
+    for i in check.low(r) .. check.high(r) {
+        if expr_mentions_local(m, c, m.args[i].value, target) {
+            return true
+        }
+    }
+    false
+}
+
+fn expr_mentions_local(
+    m: source.syntax.Module,
+    c: check.Checked,
+    e: source.syntax.ExprId,
+    target: u64,
+) -> bool {
+    let at: u64 = int.widen(e.index)
+    match source.syntax.expr(m, e) {
+        Literal(..) | Unit(..) | Continue(..) | SizeOf(..) => false,
+        Name(..) => c.kind[at] == check.LOCAL && int.widen(c.target[at]) == target,
+        Unary(operand: x, ..)
+            | Field(base: x, ..)
+            | Try(value: x, ..)
+            | Repeat(value: x, ..)
+            | Ascribe(value: x, ..)
+            | Moved(operand: x, ..)
+            | Explicit(callee: x, ..)
+            | RegionBlock(body: x, ..)
+            | Entered(body: x, ..)
+            | Closure(body: x, ..) => expr_mentions_local(m, c, x, target),
+        Binary(left: a, right: b, ..)
+            | Index(base: a, index: b, ..)
+            | Interval(low: a, high: b, ..)
+            | TryMap(value: a, mapper: b, ..)
+            | For(iter: a, body: b, ..)
+            | Bound(size: a, body: b, ..)
+            | StepBound(size: a, body: b, ..) => {
+            expr_mentions_local(m, c, a, target) || expr_mentions_local(m, c, b, target)
+        }
+        Return(value: ov, ..) | Break(value: ov, ..) => match ov {
+            Some(v) => expr_mentions_local(m, c, v, target),
+            None => false,
+        },
+        If(condition: cond, yes: y, no: n, ..) => {
+            expr_mentions_local(m, c, cond, target)
+                || expr_mentions_local(m, c, y, target)
+                || match n {
+                    Some(x) => expr_mentions_local(m, c, x, target),
+                    None => false,
+                }
+        }
+        Loop(body: b, limit: lim, ..) => {
+            expr_mentions_local(m, c, b, target)
+                || match lim {
+                    Some(x) => expr_mentions_local(m, c, x, target),
+                    None => false,
+                }
+        }
+        While(condition: cond, body: b, limit: lim, ..) => {
+            expr_mentions_local(m, c, cond, target)
+                || expr_mentions_local(m, c, b, target)
+                || match lim {
+                    Some(x) => expr_mentions_local(m, c, x, target),
+                    None => false,
+                }
+        }
+        Call(callee: f, args: r, ..) => {
+            expr_mentions_local(m, c, f, target) || args_mention_local(m, c, r, target)
+        }
+        Elements(items: r, ..) | Tuple(items: r, ..) | Format(fields: r, ..) => {
+            args_mention_local(m, c, r, target)
+        }
+        Update(source: s, fields: r, ..) => {
+            expr_mentions_local(m, c, s, target) || args_mention_local(m, c, r, target)
+        }
+        Match(subject: s, arms: ar, ..) => {
+            if expr_mentions_local(m, c, s, target) {
+                return true
+            }
+            for i in check.low(ar) .. check.high(ar) {
+                if let Some(g) = m.arms[i].guard && expr_mentions_local(m, c, g, target) {
+                    return true
+                }
+                if expr_mentions_local(m, c, m.arms[i].body, target) {
+                    return true
+                }
+            }
+            false
+        }
+        Block(stmts: st, tail: tl, ..) => {
+            for i in check.low(st) .. check.high(st) {
+                let hit = match m.stmts[i] {
+                    Let(value: v, ..) | Eval(v) => expr_mentions_local(m, c, v, target),
+                    Assign(target: t, value: v, ..) => {
+                        expr_mentions_local(m, c, t, target) || expr_mentions_local(m, c, v, target)
+                    }
+                }
+                if hit {
+                    return true
+                }
+            }
+            match tl {
+                Some(t) => expr_mentions_local(m, c, t, target),
+                None => false,
+            }
+        }
+    }
+}
+
+fn pattern_takes_bind(m: source.syntax.Module, c: check.Checked, p: source.syntax.PatId) -> bool {
+    match source.syntax.pattern_of(m, p) {
+        source.syntax.Bind(name: name, mutable: mutable) => {
+            c.pat_kind[int.widen(p.index)] == patterns.P_BIND
+                && explicit_take_bind(m, name, mutable)
+        }
+        source.syntax.Ctor(fields: fs, ..)
+            | source.syntax.TuplePattern(items: fs, ..)
+            | source.syntax.Alt(items: fs) => {
+            for f in check.low(fs) .. check.high(fs) {
+                if pattern_takes_bind(m, c, m.pat_fields[f].pattern) {
+                    return true
+                }
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+fn arms_take_bind(m: source.syntax.Module, c: check.Checked, arms: source.syntax.Range) -> bool {
+    for i in 0u64 .. int.widen(arms.len) {
+        if pattern_takes_bind(m, c, m.arms[int.widen(arms.start) + i].pattern) {
+            return true
+        }
+    }
+    false
+}
+
+fn args_may_modify_local(
+    m: source.syntax.Module,
+    c: check.Checked,
+    r: source.syntax.Range,
+    target: u64,
+) -> bool {
+    for i in check.low(r) .. check.high(r) {
+        let a = m.args[i]
+        if (a.mode == source.syntax.MUT || a.mode == source.syntax.TAKE)
+            && expr_mentions_local(m, c, a.value, target) {
+            return true
+        }
+        if expr_may_modify_local(m, c, a.value, target) {
+            return true
+        }
+    }
+    false
+}
+
+fn expr_may_modify_local(
+    m: source.syntax.Module,
+    c: check.Checked,
+    e: source.syntax.ExprId,
+    target: u64,
+) -> bool {
+    let at: u64 = int.widen(e.index)
+    match source.syntax.expr(m, e) {
+        Literal(..) | Name(..) | Unit(..) | Continue(..) | SizeOf(..) => false,
+        Unary(operand: x, ..)
+            | Field(base: x, ..)
+            | Try(value: x, ..)
+            | Repeat(value: x, ..)
+            | Ascribe(value: x, ..)
+            | Explicit(callee: x, ..)
+            | RegionBlock(body: x, ..)
+            | Entered(body: x, ..) => expr_may_modify_local(m, c, x, target),
+        Moved(mode: md, operand: x, ..) => {
+            (md == source.syntax.MUT || md == source.syntax.TAKE)
+                && expr_mentions_local(m, c, x, target)
+                || expr_may_modify_local(m, c, x, target)
+        }
+        Binary(left: a, right: b, ..)
+            | Index(base: a, index: b, ..)
+            | Interval(low: a, high: b, ..)
+            | TryMap(value: a, mapper: b, ..)
+            | For(iter: a, body: b, ..)
+            | Bound(size: a, body: b, ..)
+            | StepBound(size: a, body: b, ..) => {
+            expr_may_modify_local(m, c, a, target) || expr_may_modify_local(m, c, b, target)
+        }
+        Return(value: ov, ..) | Break(value: ov, ..) => match ov {
+            Some(v) => expr_may_modify_local(m, c, v, target),
+            None => false,
+        },
+        If(condition: cond, yes: y, no: n, ..) => {
+            expr_may_modify_local(m, c, cond, target)
+                || expr_may_modify_local(m, c, y, target)
+                || match n {
+                    Some(x) => expr_may_modify_local(m, c, x, target),
+                    None => false,
+                }
+        }
+        Loop(body: b, limit: lim, ..) => {
+            expr_may_modify_local(m, c, b, target)
+                || match lim {
+                    Some(x) => expr_may_modify_local(m, c, x, target),
+                    None => false,
+                }
+        }
+        While(condition: cond, body: b, limit: lim, ..) => {
+            expr_may_modify_local(m, c, cond, target)
+                || expr_may_modify_local(m, c, b, target)
+                || match lim {
+                    Some(x) => expr_may_modify_local(m, c, x, target),
+                    None => false,
+                }
+        }
+        Elements(items: r, ..) | Tuple(items: r, ..) | Format(fields: r, ..) => {
+            args_may_modify_local(m, c, r, target)
+        }
+        Update(source: s, fields: r, ..) => {
+            expr_mentions_local(m, c, s, target)
+                || expr_may_modify_local(m, c, s, target)
+                || args_may_modify_local(m, c, r, target)
+        }
+        Closure(..) => expr_mentions_local(m, c, e, target),
+        Call(callee: f, args: r, ..) => {
+            if expr_may_modify_local(m, c, f, target) {
+                return true
+            }
+            let kind = c.kind[at]
+            for k in 0u64 .. int.widen(r.len) {
+                let a = m.args[int.widen(r.start) + k]
+                let touches = expr_mentions_local(m, c, a.value, target)
+                if touches && (a.mode == source.syntax.MUT || a.mode == source.syntax.TAKE) {
+                    return true
+                }
+                if touches && kind == check.FUNCTION {
+                    let sig = view c.signatures[int.widen(c.target[at])]
+                    if k < list.len(sig.modes)
+                        && (sig.modes[k] == source.syntax.MUT
+                            || sig.modes[k] == source.syntax.TAKE) {
+                        return true
+                    }
+                } else if touches && kind == check.CALL_VALUE && a.mode != source.syntax.VIEW {
+                    return true
+                }
+                if expr_may_modify_local(m, c, a.value, target) {
+                    return true
+                }
+            }
+            false
+        }
+        Match(subject: s, arms: ar, ..) => {
+            if expr_may_modify_local(m, c, s, target) {
+                return true
+            }
+            if (arms_lend_mut(m, c, ar) || arms_take_bind(m, c, ar))
+                && expr_mentions_local(m, c, s, target) {
+                return true
+            }
+            for i in check.low(ar) .. check.high(ar) {
+                if let Some(g) = m.arms[i].guard && expr_may_modify_local(m, c, g, target) {
+                    return true
+                }
+                if expr_may_modify_local(m, c, m.arms[i].body, target) {
+                    return true
+                }
+            }
+            false
+        }
+        Block(stmts: st, tail: tl, ..) => {
+            for i in check.low(st) .. check.high(st) {
+                let hit = match m.stmts[i] {
+                    Let(value: v, ..) | Eval(v) => expr_may_modify_local(m, c, v, target),
+                    Assign(target: t, value: v, ..) => {
+                        expr_mentions_local(m, c, t, target)
+                            || expr_may_modify_local(m, c, t, target)
+                            || expr_may_modify_local(m, c, v, target)
+                    }
+                }
+                if hit {
+                    return true
+                }
+            }
+            match tl {
+                Some(t) => expr_may_modify_local(m, c, t, target),
+                None => false,
+            }
+        }
+    }
+}
+
+fn can_borrow_place(
+    m: source.syntax.Module,
+    c: check.Checked,
+    l: Lower,
+    x: source.syntax.ExprId,
+    root: u64,
+) -> bool {
+    let at: u64 = int.widen(x.index)
+    match source.syntax.expr(m, x) {
+        Moved(mode: md, operand: o, ..) if md == source.syntax.VIEW => can_borrow_place(m, c, l, o, root),
+        Name(..) => c.kind[at] == check.LOCAL && has_home(l, int.widen(c.target[at])),
+        Field(base: b, ..) => {
+            let mut bt = type_at(c, b)
+            while let types.BoxOf(inner) = c.tys[int.widen(bt)] {
+                bt = inner
+            }
+            types.is_product(c.tys, bt)
+                && resource_of(m, c, bt) == None
+                && !compact(c, bt)
+                && can_borrow_place(m, c, l, b, root)
+        }
+        Index(base: b, index: i, ..) => {
+            if column_of(m, c, b) != None
+                || static_constant(c, b) != None
+                || types.held(c.tys, type_at(c, b)) != types.NO_TYPE
+                || type_at(c, x) == types.U8
+                || expr_may_modify_local(m, c, i, root) {
+                return false
+            }
+            if types.inline_parts(c.tys, type_at(c, b)) != None {
+                return can_borrow_place(m, c, l, b, root)
+            }
+            types.element(c.tys, type_at(c, b)) != None && !expr_may_modify_local(m, c, b, root)
+        }
+        _ => false,
+    }
+}
+
+fn borrow_place(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    x: source.syntax.ExprId,
+    root: u64,
+) -> Result[Option[Place], String] {
+    let at: u64 = int.widen(x.index)
+    match source.syntax.expr(m, x) {
+        Moved(mode: md, operand: o, ..) if md == source.syntax.VIEW => borrow_place(m, c, mut l, o, root),
+        Name(..) => Ok(Some(Place(
+            local: int.widen(c.target[at]),
+            at: None,
+            offset: 0,
+            byte: false,
+        ))),
+        Field(base: b, ..) => {
+            let Some(base) = borrow_place(m, c, mut l, b, root)? else {
+                return Ok(None)
+            }
+            let mut p = base
+            let mut bt = type_at(c, b)
+            while let types.BoxOf(inner) = c.tys[int.widen(bt)] {
+                let slot = spot(mut l, p, 0)
+                let ptr = load(mut l, slot)
+                p = Place(local: p.local, at: Some(ptr), offset: 0, byte: false)
+                bt = inner
+            }
+            let k = offset_of(m, c, bt, int.widen(c.target[at]))
+            Ok(Some(Place(local: p.local, at: p.at, offset: p.offset + k, byte: false)))
+        }
+        Index(base: b, index: i, ..) => {
+            if let Some((el, n)) = types.inline_parts(c.tys, type_at(c, b)) {
+                let Some(p) = borrow_place(m, c, mut l, b, root)? else {
+                    return Ok(None)
+                }
+                let held = spot(mut l, p, 0)
+                let base = value(mut l)
+                emit(mut l, ir.Locate(result: base, address: held))
+                let idx = one(sub(m, c, mut l, i)?)
+                if l.cur == None {
+                    return Ok(None)
+                }
+                let addr = inline_element(mut l, base, idx, words(m, c, el), n)
+                return Ok(Some(Place(local: p.local, at: Some(addr), offset: 0, byte: false)))
+            }
+            let ptr = one(sub(m, c, mut l, b)?)
+            if l.cur == None {
+                return Ok(None)
+            }
+            let idx = one(sub(m, c, mut l, i)?)
+            if l.cur == None {
+                return Ok(None)
+            }
+            let ty = type_at(c, x)
+            let addr = indexed_address(mut l, ptr, idx, element_size(m, c, ty))
+            if l.cur == None {
+                return Ok(None)
+            }
+            Ok(Some(Place(local: root, at: Some(addr), offset: 0, byte: false)))
+        }
+        _ => Error(outside(m, x)),
     }
 }
 

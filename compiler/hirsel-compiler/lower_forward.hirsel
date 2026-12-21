@@ -129,6 +129,27 @@ pub fn forward_choices(
     control: ForwardControl,
     mut remarks: List[ForwardRemark],
 ) -> Result[(), ir.Invalid] {
+    let mut ignored: List[(u32, u32)] = ir.empty_list()
+    forward_choices_groups(
+        mut b,
+        out,
+        slot_results,
+        body,
+        control,
+        mut remarks,
+        mut ignored,
+    )
+}
+
+fn forward_choices_groups(
+    mut b: ir.Body,
+    out: u32,
+    slot_results: List[(u32, u64)],
+    body: u64,
+    control: ForwardControl,
+    mut remarks: List[ForwardRemark],
+    mut slot_groups: List[(u32, u32)],
+) -> Result[(), ir.Invalid] {
     ir.validate(b, ir.Before)?
     if !list.is_empty(b.calls) {
         let mut widths: List[u64] = ir.empty_list()
@@ -140,7 +161,7 @@ pub fn forward_choices(
         }
         for pass in 0u64 .. FORWARD_PASS_LIMIT {
             let site = ForwardSite(body: body, call: 0, pass: pass)
-            if !forward_pass(mut b, out, widths, site, control, mut remarks)? {
+            if !forward_pass(mut b, out, widths, site, control, mut remarks, mut slot_groups)? {
                 break
             }
         }
@@ -1283,6 +1304,7 @@ fn forward_pass(
     pass: ForwardSite,
     control: ForwardControl,
     mut remarks: List[ForwardRemark],
+    mut slot_groups: List[(u32, u32)],
 ) -> Result[bool, ir.Invalid] {
     let info = analyze(b, out)
     let ni = list.len(b.insts)
@@ -1342,7 +1364,7 @@ fn forward_pass(
     if list.len(plans) == 0 {
         return Ok(false)
     }
-    apply_plans(mut b, out, info, take plans)?
+    apply_plans(mut b, out, info, take plans, mut slot_groups)?
     Ok(true)
 }
 
@@ -1360,6 +1382,7 @@ fn apply_plans(
     out: u32,
     info: BodyInfo,
     take plans: List[ForwardPlan],
+    mut slot_groups: List[(u32, u32)],
 ) -> Result[(), ir.Invalid] {
     let before = ir.dup(b)
     let ni = list.len(b.insts)
@@ -1517,6 +1540,7 @@ fn apply_plans(
     b.origins = take origins
     b.insts = take new_insts
     let names = compact_body(mut b, elim_ranges, drop_param_blk, drop_edge_arg)
+    shift_slot_groups(mut slot_groups, elim_ranges)
     ir.validate(b, ir.After)?
     validate_forward(
         before,
@@ -1949,4 +1973,953 @@ fn compact_body(
     b.steps = take new_steps
     b.pool = take new_pool
     ForwardNames(values: take val_map, addresses: take addr_map, edges: take edge_map)
+}
+
+fn shift_slot_groups(mut groups: List[(u32, u32)], elim_ranges: List[(u64, u64)]) {
+    if list.is_empty(groups) || list.is_empty(elim_ranges) {
+        return
+    }
+    let mut kept: List[(u32, u32)] = ir.empty_list()
+    for i in 0u64 .. list.len(groups) {
+        let (lo, size) = groups[i]
+        let glo: u64 = int.widen(lo)
+        let ghi = glo + int.widen(size) - 1
+        let mut dropped = false
+        for j in 0u64 .. list.len(elim_ranges) {
+            let (elo, ehi) = elim_ranges[j]
+            if glo >= elo && ghi <= ehi {
+                dropped = true
+                break
+            }
+            if glo <= ehi && ghi >= elo {
+                groups = ir.empty_list()
+                return
+            }
+        }
+        if !dropped {
+            let nlo = glo - slot_shift(elim_ranges, glo)
+            ir.push(mut kept, (ir.narrow(nlo), size))
+        }
+    }
+    groups = take kept
+}
+
+const RS_MULTI: u64 = 18446744073709551614
+
+const RS_MAX_PACK: u64 = 1024
+
+fn type_may_borrow(m: source.syntax.Module, tys: List[types.TypeRow], t: u32) -> bool {
+    if t == types.STRING {
+        return true
+    }
+    if int.widen(t) < types.FIRST_COMPOSITE {
+        return false
+    }
+    match tys[int.widen(t)] {
+        types.ListOf(_) | types.OptionViewOf(..) | types.ViewParamOf(_) => true,
+        types.CallableOf(..) => types.scoped_callable(tys, t),
+        types.OptionOf(inner) => type_may_borrow(m, tys, inner),
+        types.ResultOf(ok: o, err: e) => type_may_borrow(m, tys, o) || type_may_borrow(m, tys, e),
+        types.TupleOf(head: h, rest: r) => type_may_borrow(m, tys, h) || type_may_borrow(m, tys, r),
+        _ => borrows_temp(m, tys, t),
+    }
+}
+
+fn direct_retains_arg(
+    m: source.syntax.Module,
+    c: check.Checked,
+    p: Program,
+    b: ir.Body,
+    cid: u64,
+    fid: u64,
+    has_slot_result: bool,
+) -> bool {
+    if fid >= list.len(c.signatures) {
+        let row = b.calls[cid]
+        return !(row.results.len == 0 && !has_slot_result && row.args.len <= 1)
+    }
+    if fid < list.len(p.header_counts) && p.header_counts[fid] != 0 {
+        return true
+    }
+    if fid < list.len(m.functions) {
+        if let Some(rt) = m.functions[fid].result && check.mentions_view(m, rt) {
+            return true
+        }
+    }
+    let sig = view c.signatures[fid]
+    if borrows_temp(m, c.tys, sig.result) {
+        return true
+    }
+    if int.widen(sig.result) >= types.FIRST_COMPOSITE {
+        if let types.ViewParamOf(_) = c.tys[int.widen(sig.result)] {
+            return true
+        }
+    }
+    if fid >= list.len(m.functions) && type_may_borrow(m, c.tys, sig.result) {
+        return true
+    }
+    for k in 0u64 .. list.len(sig.params) {
+        if sig.modes[k] == source.syntax.MUT && type_may_borrow(m, c.tys, sig.params[k]) {
+            return true
+        }
+    }
+    false
+}
+
+fn safe_nonretaining_runtime(b: ir.Body, r: ir.Range) -> bool {
+    ir.spelled(b, r, "move_bytes")
+        || ir.spelled(b, r, "zero_bytes")
+        || ir.spelled(b, r, "equal_bytes")
+        || ir.spelled(b, r, "compare_bytes")
+        || ir.spelled(b, r, "hash_bytes")
+        || ir.spelled(b, r, "write_bytes")
+}
+
+fn rs_merge_group(cur: u64, g: u64, ng: u64, mut escaped: List[bool]) -> u64 {
+    if g == NO_INDEX {
+        return cur
+    }
+    if g == RS_MULTI {
+        if cur < ng {
+            escaped[cur] = true
+        }
+        return RS_MULTI
+    }
+    if cur == NO_INDEX {
+        return g
+    }
+    if cur == g {
+        return cur
+    }
+    if cur < ng {
+        escaped[cur] = true
+    }
+    if g < ng {
+        escaped[g] = true
+    }
+    RS_MULTI
+}
+
+fn rs_escape(g: u64, ng: u64, mut escaped: List[bool]) {
+    if g < ng {
+        escaped[g] = true
+    }
+}
+
+fn rs_set_bit(mut bits: List[u64], base: u64, idx: u64) {
+    let w = base + idx / 64
+    let mask = 1u64 << (idx & 63)
+    bits[w] = bits[w] | mask
+}
+
+fn rs_clear_bit(mut bits: List[u64], base: u64, idx: u64) {
+    let w = base + idx / 64
+    let mask = 1u64 << (idx & 63)
+    bits[w] = bits[w] & (mask ^ 18446744073709551615u64)
+}
+
+fn rs_has_bit(bits: List[u64], base: u64, idx: u64) -> bool {
+    (bits[base + idx / 64] & (1u64 << (idx & 63))) != 0
+}
+
+fn rs_or_slice(mut dst: List[u64], dst_base: u64, src: List[u64], src_base: u64, nw: u64) {
+    for w in 0u64 .. nw {
+        dst[dst_base + w] = dst[dst_base + w] | src[src_base + w]
+    }
+}
+
+fn rs_clash_with(mut clash: List[u64], p: u64, cur: List[u64], nw: u64) {
+    let p_base = p * nw
+    let p_word = p / 64
+    let p_mask = 1u64 << (p & 63)
+    for w in 0u64 .. nw {
+        let mut word = cur[w]
+        if word == 0 {
+            continue
+        }
+        clash[p_base + w] = clash[p_base + w] | word
+        let base_q = w * 64
+        while word != 0 {
+            let tz = int.trailing_zeros(word)
+            let q = base_q + int.widen(tz)
+            clash[q * nw + p_word] = clash[q * nw + p_word] | p_mask
+            word = word & (word - 1)
+        }
+    }
+}
+
+fn rs_push_unique(mut items: List[u64], x: u64) {
+    if x == NO_INDEX {
+        return
+    }
+    for i in 0u64 .. list.len(items) {
+        if items[i] == x {
+            return
+        }
+    }
+    ir.push(mut items, x)
+}
+
+fn rs_collect_inst(
+    b: ir.Body,
+    k: u64,
+    inst_kill: List[u64],
+    call_out_group: List[u64],
+    addr_group: List[u64],
+    val_group: List[u64],
+    group_to_pack: List[u64],
+    ng: u64,
+    mut touched: List[u64],
+    mut uses: List[u64],
+) {
+    ir.clear(mut touched)
+    ir.clear(mut uses)
+    let kill = inst_kill[k]
+    if kill != NO_INDEX {
+        rs_push_unique(mut touched, kill)
+    }
+    match b.insts[k] {
+        ir.Read(address: a, ..) | ir.Drop(address: a, ..) => {
+            let g = addr_group[int.widen(a.id)]
+            if g < ng {
+                let p = group_to_pack[g]
+                rs_push_unique(mut touched, p)
+                rs_push_unique(mut uses, p)
+            }
+        }
+        ir.Store(address: a, ..) => {
+            let g = addr_group[int.widen(a.id)]
+            if g < ng {
+                let p = group_to_pack[g]
+                rs_push_unique(mut touched, p)
+                if p != kill {
+                    rs_push_unique(mut uses, p)
+                }
+            }
+        }
+        ir.Call(call: cid) => {
+            let row = b.calls[int.widen(cid.id)]
+            let skip0 = kill != NO_INDEX
+                && (call_out_group[int.widen(cid.id)] != NO_INDEX
+                    || match row.callee {
+                        ir.Runtime(r) => {
+                            ir.spelled(b, r, "move_bytes") || ir.spelled(b, r, "zero_bytes")
+                        }
+                        _ => false,
+                    })
+            match row.callee {
+                ir.Closure(a) => {
+                    let g = addr_group[int.widen(a.id)]
+                    if g < ng {
+                        let p = group_to_pack[g]
+                        rs_push_unique(mut touched, p)
+                        rs_push_unique(mut uses, p)
+                    }
+                }
+                ir.Indirect(v) => {
+                    let g = val_group[ir.value_name(v)]
+                    if g < ng {
+                        let p = group_to_pack[g]
+                        rs_push_unique(mut touched, p)
+                        rs_push_unique(mut uses, p)
+                    }
+                }
+                _ => {}
+            }
+            for j in 0u64 .. int.widen(row.args.len) {
+                let g = match b.args[int.widen(row.args.start) + j] {
+                    ir.ByAddress(a) => addr_group[int.widen(a.id)],
+                    ir.ByValue(v) => val_group[ir.value_name(v)],
+                }
+                if g < ng {
+                    let p = group_to_pack[g]
+                    rs_push_unique(mut touched, p)
+                    if !(skip0 && j == 0 && p == kill) {
+                        rs_push_unique(mut uses, p)
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn rs_term_uses(
+    b: ir.Body,
+    t: u64,
+    addr_group: List[u64],
+    group_to_pack: List[u64],
+    ng: u64,
+    mut uses: List[u64],
+) {
+    ir.clear(mut uses)
+    let ir.Raise(cause: cause, ..) = b.blocks[t].term else {
+        return
+    }
+    match cause {
+        ir.Fail(a) | ir.Unwrap(Some(a)) => {
+            let g = addr_group[int.widen(a.id)]
+            if g < ng {
+                rs_push_unique(mut uses, group_to_pack[g])
+            }
+        }
+        ir.Assert(text: tx, left: l, right: r, ..) => {
+            let g0 = addr_group[int.widen(tx.id)]
+            let g1 = addr_group[int.widen(l.id)]
+            let g2 = addr_group[int.widen(r.id)]
+            if g0 < ng { rs_push_unique(mut uses, group_to_pack[g0]) }
+            if g1 < ng { rs_push_unique(mut uses, group_to_pack[g1]) }
+            if g2 < ng { rs_push_unique(mut uses, group_to_pack[g2]) }
+        }
+        _ => {}
+    }
+}
+
+fn rs_or_succs(b: ir.Body, t: u64, live_in: List[u64], nw: u64, mut cur: List[u64]) {
+    match b.blocks[t].term {
+        ir.Jump(e) => {
+            let tb: u64 = int.widen(b.edges[int.widen(e.id)].target.id)
+            rs_or_slice(mut cur, 0, live_in, tb * nw, nw)
+        }
+        ir.Branch(yes: y, no: n, ..) => {
+            let ty: u64 = int.widen(b.edges[int.widen(y.id)].target.id)
+            let tn: u64 = int.widen(b.edges[int.widen(n.id)].target.id)
+            rs_or_slice(mut cur, 0, live_in, ty * nw, nw)
+            rs_or_slice(mut cur, 0, live_in, tn * nw, nw)
+        }
+        ir.Switch(arms: arms, otherwise: o, ..) => {
+            for i in int.widen(arms.start) .. ir.end(arms) {
+                let tb: u64 = int.widen(b.edges[int.widen(b.arms[i].edge.id)].target.id)
+                rs_or_slice(mut cur, 0, live_in, tb * nw, nw)
+            }
+            let to: u64 = int.widen(b.edges[int.widen(o.id)].target.id)
+            rs_or_slice(mut cur, 0, live_in, to * nw, nw)
+        }
+        ir.Raise(cleanup: Some(cb), ..) => {
+            let tc: u64 = int.widen(cb.id)
+            rs_or_slice(mut cur, 0, live_in, tc * nw, nw)
+        }
+        _ => {}
+    }
+}
+
+// Reuse non-overlapping dead aggregate frame slot groups (>= 2 words) while
+// keeping escaped aggregates pinned and placing 1-word slots above aggregates
+// so scalar slot promotion stays unaffected.
+fn reuse_slots(
+    m: source.syntax.Module,
+    c: check.Checked,
+    p: Program,
+    mut b: ir.Body,
+    slot_groups: List[(u32, u32)],
+    slot_results: List[(u32, u64)],
+) {
+    let nb = list.len(b.blocks)
+    if list.is_empty(slot_groups) || !list.is_empty(b.slot_words) || nb == 0 || nb > 4096 {
+        return
+    }
+    let ns = slot_bound(b)
+    if ns < 4 {
+        return
+    }
+    let na = list.len(b.addresses)
+    for i in 0u64 .. na {
+        if let ir.StackBase = b.addresses[i].base {
+            return
+        }
+    }
+    let ng = list.len(slot_groups)
+    let mut slot_to_group: List[u64] = ir.empty_list()
+    ir.fill(mut slot_to_group, ns, NO_INDEX)
+    let mut group_lo: List[u64] = ir.empty_list()
+    let mut group_size: List[u64] = ir.empty_list()
+    let mut group_used: List[bool] = ir.empty_list()
+    ir.fill(mut group_used, ng, false)
+    for g in 0u64 .. ng {
+        let glo: u64 = int.widen(slot_groups[g].0)
+        let gsz: u64 = int.widen(slot_groups[g].1)
+        ir.push(mut group_lo, glo)
+        ir.push(mut group_size, gsz)
+        if gsz == 0 || glo >= ns {
+            continue
+        }
+        if glo + gsz > ns {
+            return
+        }
+        for s in glo .. glo + gsz {
+            if slot_to_group[s] != NO_INDEX {
+                return
+            }
+            slot_to_group[s] = g
+        }
+    }
+    for i in 0u64 .. na {
+        if let ir.SlotBase(s) = b.addresses[i].base {
+            let sid: u64 = int.widen(s.id)
+            let g = slot_to_group[sid]
+            if g == NO_INDEX {
+                return
+            }
+            group_used[g] = true
+        }
+    }
+    let mut agg_count = 0u64
+    for g in 0u64 .. ng {
+        if group_used[g] && group_size[g] >= 2 {
+            agg_count += 1
+        }
+    }
+    if agg_count <= 1 {
+        return
+    }
+    let nc = list.len(b.calls)
+    let mut is_slot_result: List[bool] = ir.empty_list()
+    ir.fill(mut is_slot_result, nc, false)
+    let mut call_out_group: List[u64] = ir.empty_list()
+    ir.fill(mut call_out_group, nc, NO_INDEX)
+    for (cid, n) in slot_results {
+        let ci: u64 = int.widen(cid)
+        if ci < nc {
+            is_slot_result[ci] = true
+            let row = b.calls[ci]
+            if row.args.len > 0 {
+                if let ir.ByAddress(a) = b.args[int.widen(row.args.start)] {
+                    if let Some(s) = addr_slot(b, a) {
+                        let g = slot_to_group[int.widen(s)]
+                        if g != NO_INDEX
+                            && int.widen(s) == group_lo[g] + group_size[g] - 1
+                            && n == group_size[g] {
+                            call_out_group[ci] = g
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let mut call_retains: List[bool] = ir.empty_list()
+    for ci in 0u64 .. nc {
+        let retains = match b.calls[ci].callee {
+            ir.Direct(fid) => direct_retains_arg(m, c, p, b, ci, int.widen(fid), is_slot_result[ci]),
+            ir.Runtime(r) => !safe_nonretaining_runtime(b, r),
+            _ => true,
+        }
+        ir.push(mut call_retains, retains)
+    }
+    let nv: u64 = int.widen(b.values)
+    let mut addr_group: List[u64] = ir.empty_list()
+    ir.fill(mut addr_group, na, NO_INDEX)
+    let mut val_group: List[u64] = ir.empty_list()
+    ir.fill(mut val_group, nv, NO_INDEX)
+    let mut escaped: List[bool] = ir.empty_list()
+    ir.fill(mut escaped, ng, false)
+    let mut converged = false
+    for _ in 0u64 .. 8 {
+        let mut changed = false
+        for i in 0u64 .. na {
+            let row = b.addresses[i]
+            let g = match row.base {
+                ir.SlotBase(s) => slot_to_group[int.widen(s.id)],
+                ir.BaseAddress(x) => addr_group[int.widen(x.id)],
+                ir.ValueBase(v) => val_group[ir.value_name(v)],
+                _ => NO_INDEX,
+            }
+            let next = rs_merge_group(addr_group[i], g, ng, mut escaped)
+            if next != addr_group[i] {
+                addr_group[i] = next
+                changed = true
+            }
+            for j in int.widen(row.steps.start) .. ir.end(row.steps) {
+                match b.steps[j] {
+                    ir.Index(v) | ir.Element(v) | ir.Byte(v) => {
+                        rs_escape(val_group[ir.value_name(v)], ng, mut escaped)
+                    }
+                    _ => {}
+                }
+            }
+        }
+        for k in 0u64 .. list.len(b.insts) {
+            match b.insts[k] {
+                ir.Locate(result: r, address: a) => {
+                    let ri = ir.value_name(r)
+                    let next = rs_merge_group(val_group[ri], addr_group[int.widen(a.id)], ng, mut escaped)
+                    if next != val_group[ri] {
+                        val_group[ri] = next
+                        changed = true
+                    }
+                }
+                ir.Binary(op: op, result: r, left: x, right: y, ..) => {
+                    let gx = val_group[ir.value_name(x)]
+                    let gy = val_group[ir.value_name(y)]
+                    if op == ir.Add || op == ir.Sub {
+                        let ri = ir.value_name(r)
+                        let both = rs_merge_group(gx, gy, ng, mut escaped)
+                        let next = rs_merge_group(val_group[ri], both, ng, mut escaped)
+                        if next != val_group[ri] {
+                            val_group[ri] = next
+                            changed = true
+                        }
+                    } else {
+                        rs_escape(gx, ng, mut escaped)
+                        rs_escape(gy, ng, mut escaped)
+                    }
+                }
+                ir.Compare(left: x, right: y, ..) => {
+                    rs_escape(val_group[ir.value_name(x)], ng, mut escaped)
+                    rs_escape(val_group[ir.value_name(y)], ng, mut escaped)
+                }
+                ir.Store(value: v, ..) => {
+                    rs_escape(val_group[ir.value_name(v)], ng, mut escaped)
+                }
+                ir.Call(call: cid) => {
+                    let ci: u64 = int.widen(cid.id)
+                    if call_retains[ci] {
+                        let row = b.calls[ci]
+                        match row.callee {
+                            ir.Closure(a) => rs_escape(addr_group[int.widen(a.id)], ng, mut escaped),
+                            ir.Indirect(v) => rs_escape(val_group[ir.value_name(v)], ng, mut escaped),
+                            _ => {}
+                        }
+                        for j in int.widen(row.args.start) .. ir.end(row.args) {
+                            match b.args[j] {
+                                ir.ByValue(v) => rs_escape(val_group[ir.value_name(v)], ng, mut escaped),
+                                ir.ByAddress(a) => rs_escape(addr_group[int.widen(a.id)], ng, mut escaped),
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        for t in 0u64 .. nb {
+            match b.blocks[t].term {
+                ir.Jump(e) => {
+                    let edge = b.edges[int.widen(e.id)]
+                    let tb: u64 = int.widen(edge.target.id)
+                    for pi in 0u64 .. int.widen(edge.args.len) {
+                        let pv = ir.value_name(ir.param(b, tb, pi))
+                        let av = ir.value_name(b.pool[int.widen(edge.args.start) + pi])
+                        let next = rs_merge_group(val_group[pv], val_group[av], ng, mut escaped)
+                        if next != val_group[pv] {
+                            val_group[pv] = next
+                            changed = true
+                        }
+                    }
+                }
+                ir.Branch(yes: y, no: n, ..) => {
+                    let ey = b.edges[int.widen(y.id)]
+                    let ty: u64 = int.widen(ey.target.id)
+                    for pi in 0u64 .. int.widen(ey.args.len) {
+                        let pv = ir.value_name(ir.param(b, ty, pi))
+                        let av = ir.value_name(b.pool[int.widen(ey.args.start) + pi])
+                        let next = rs_merge_group(val_group[pv], val_group[av], ng, mut escaped)
+                        if next != val_group[pv] {
+                            val_group[pv] = next
+                            changed = true
+                        }
+                    }
+                    let en = b.edges[int.widen(n.id)]
+                    let tn: u64 = int.widen(en.target.id)
+                    for pi in 0u64 .. int.widen(en.args.len) {
+                        let pv = ir.value_name(ir.param(b, tn, pi))
+                        let av = ir.value_name(b.pool[int.widen(en.args.start) + pi])
+                        let next = rs_merge_group(val_group[pv], val_group[av], ng, mut escaped)
+                        if next != val_group[pv] {
+                            val_group[pv] = next
+                            changed = true
+                        }
+                    }
+                }
+                ir.Switch(arms: arms, otherwise: o, ..) => {
+                    for ai in int.widen(arms.start) .. ir.end(arms) {
+                        let ea = b.edges[int.widen(b.arms[ai].edge.id)]
+                        let ta: u64 = int.widen(ea.target.id)
+                        for pi in 0u64 .. int.widen(ea.args.len) {
+                            let pv = ir.value_name(ir.param(b, ta, pi))
+                            let av = ir.value_name(b.pool[int.widen(ea.args.start) + pi])
+                            let next = rs_merge_group(val_group[pv], val_group[av], ng, mut escaped)
+                            if next != val_group[pv] {
+                                val_group[pv] = next
+                                changed = true
+                            }
+                        }
+                    }
+                    let eo = b.edges[int.widen(o.id)]
+                    let to: u64 = int.widen(eo.target.id)
+                    for pi in 0u64 .. int.widen(eo.args.len) {
+                        let pv = ir.value_name(ir.param(b, to, pi))
+                        let av = ir.value_name(b.pool[int.widen(eo.args.start) + pi])
+                        let next = rs_merge_group(val_group[pv], val_group[av], ng, mut escaped)
+                        if next != val_group[pv] {
+                            val_group[pv] = next
+                            changed = true
+                        }
+                    }
+                }
+                ir.Return(r) => {
+                    for i in int.widen(r.start) .. ir.end(r) {
+                        rs_escape(val_group[ir.value_name(b.pool[i])], ng, mut escaped)
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !changed {
+            converged = true
+            break
+        }
+    }
+    if !converged {
+        return
+    }
+    let mut pack_groups: List[u64] = ir.empty_list()
+    for g in 0u64 .. ng {
+        if group_used[g] && group_size[g] >= 2 && !escaped[g] {
+            ir.push(mut pack_groups, g)
+        }
+    }
+    if list.len(pack_groups) <= 1 {
+        return
+    }
+    // Sort pack_groups descending by size so largest aggregates pack first
+    // (and if > RS_MAX_PACK, only the largest RS_MAX_PACK are packed).
+    for i in 1u64 .. list.len(pack_groups) {
+        let g = pack_groups[i]
+        let sz = group_size[g]
+        let mut j = i
+        while j > 0 && group_size[pack_groups[j - 1]] < sz {
+            pack_groups[j] = pack_groups[j - 1]
+            j -= 1
+        }
+        pack_groups[j] = g
+    }
+    let np = if list.len(pack_groups) > RS_MAX_PACK {
+        RS_MAX_PACK
+    } else {
+        list.len(pack_groups)
+    }
+    let mut group_to_pack: List[u64] = ir.empty_list()
+    ir.fill(mut group_to_pack, ng, NO_INDEX)
+    for pi in 0u64 .. np {
+        group_to_pack[pack_groups[pi]] = pi
+    }
+    let ni = list.len(b.insts)
+    let mut const_val: List[Option[u64]] = ir.empty_list()
+    ir.fill(mut const_val, nv, None)
+    let mut locate_base: List[u64] = ir.empty_list()
+    ir.fill(mut locate_base, nv, NO_INDEX)
+    for k in 0u64 .. ni {
+        match b.insts[k] {
+            ir.Const(result: r, bits: bits) => {
+                const_val[ir.value_name(r)] = Some(bits)
+            }
+            ir.Locate(result: r, address: a) => {
+                if let Some(s) = addr_slot(b, a) {
+                    let g = slot_to_group[int.widen(s)]
+                    if g != NO_INDEX && int.widen(s) == group_lo[g] + group_size[g] - 1 {
+                        locate_base[ir.value_name(r)] = g
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut inst_kill: List[u64] = ir.empty_list()
+    ir.fill(mut inst_kill, ni, NO_INDEX)
+    let mut slot_stamp: List[u64] = ir.empty_list()
+    ir.fill(mut slot_stamp, ns, 0)
+    let mut cur_stamp = 1u64
+    for t in 0u64 .. nb {
+        let blk = b.blocks[t]
+        let mut run_g = NO_INDEX
+        let mut run_start = 0u64
+        let mut run_count = 0u64
+        for k in int.widen(blk.insts.start) .. ir.end(blk.insts) {
+            if ir.fail_of(b, b.insts[k]) != None {
+                run_g = NO_INDEX
+                cur_stamp += 1
+            }
+            match b.insts[k] {
+                ir.Store(address: a, ..) => {
+                    if let Some(s) = addr_slot(b, a) {
+                        let sid: u64 = int.widen(s)
+                        let g = slot_to_group[sid]
+                        if g != NO_INDEX && group_to_pack[g] != NO_INDEX {
+                            if g != run_g {
+                                cur_stamp += 1
+                                run_g = g
+                                run_start = k
+                                run_count = 0
+                            }
+                            if slot_stamp[sid] != cur_stamp {
+                                slot_stamp[sid] = cur_stamp
+                                run_count += 1
+                                if run_count == group_size[g] {
+                                    inst_kill[run_start] = group_to_pack[g]
+                                    run_g = NO_INDEX
+                                    cur_stamp += 1
+                                }
+                            }
+                        } else if addr_group[int.widen(a.id)] == run_g {
+                            run_g = NO_INDEX
+                            cur_stamp += 1
+                        }
+                    } else if addr_group[int.widen(a.id)] == run_g {
+                        run_g = NO_INDEX
+                        cur_stamp += 1
+                    }
+                }
+                ir.Read(address: a, ..) | ir.Drop(address: a, ..) => {
+                    if addr_group[int.widen(a.id)] == run_g {
+                        run_g = NO_INDEX
+                        cur_stamp += 1
+                    }
+                }
+                ir.Call(call: cid) => {
+                    run_g = NO_INDEX
+                    cur_stamp += 1
+                    let ci: u64 = int.widen(cid.id)
+                    let row = b.calls[ci]
+                    let og = call_out_group[ci]
+                    if og != NO_INDEX && group_to_pack[og] != NO_INDEX {
+                        let mut aliased = false
+                        for j in 1u64 .. int.widen(row.args.len) {
+                            let ag = match b.args[int.widen(row.args.start) + j] {
+                                ir.ByAddress(a) => addr_group[int.widen(a.id)],
+                                ir.ByValue(v) => val_group[ir.value_name(v)],
+                            }
+                            if ag == og {
+                                aliased = true
+                                break
+                            }
+                        }
+                        if !aliased {
+                            inst_kill[k] = group_to_pack[og]
+                        }
+                    } else if let ir.Runtime(r) = row.callee {
+                        if ir.spelled(b, r, "move_bytes") && row.args.len == 3 {
+                            if let ir.ByValue(dst) = b.args[int.widen(row.args.start)] {
+                                if let ir.ByValue(src) = b.args[int.widen(row.args.start) + 1] {
+                                    if let ir.ByValue(len) = b.args[int.widen(row.args.start) + 2] {
+                                        let dg = locate_base[ir.value_name(dst)]
+                                        if dg != NO_INDEX
+                                            && group_to_pack[dg] != NO_INDEX
+                                            && val_group[ir.value_name(src)] != dg
+                                            && const_val[ir.value_name(len)] == Some(group_size[dg] * 8) {
+                                            inst_kill[k] = group_to_pack[dg]
+                                        }
+                                    }
+                                }
+                            }
+                        } else if ir.spelled(b, r, "zero_bytes") && row.args.len == 2 {
+                            if let ir.ByValue(dst) = b.args[int.widen(row.args.start)] {
+                                if let ir.ByValue(len) = b.args[int.widen(row.args.start) + 1] {
+                                    let dg = locate_base[ir.value_name(dst)]
+                                    if dg != NO_INDEX
+                                        && group_to_pack[dg] != NO_INDEX
+                                        && const_val[ir.value_name(len)] == Some(group_size[dg] * 8) {
+                                        inst_kill[k] = group_to_pack[dg]
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let nw = (np + 63) / 64
+    let mut live_in: List[u64] = ir.empty_list()
+    ir.fill(mut live_in, nb * nw, 0)
+    let mut cur: List[u64] = ir.empty_list()
+    ir.fill(mut cur, nw, 0)
+    let mut touched: List[u64] = ir.empty_list()
+    let mut uses: List[u64] = ir.empty_list()
+    let mut changed = true
+    while changed {
+        changed = false
+        let mut t = nb
+        while t > 0 {
+            t -= 1
+            for w in 0u64 .. nw {
+                cur[w] = 0
+            }
+            rs_or_succs(b, t, live_in, nw, mut cur)
+            rs_term_uses(b, t, addr_group, group_to_pack, ng, mut uses)
+            for u in 0u64 .. list.len(uses) {
+                rs_set_bit(mut cur, 0, uses[u])
+            }
+            let blk = b.blocks[t]
+            let start: u64 = int.widen(blk.insts.start)
+            let mut k = ir.end(blk.insts)
+            while k > start {
+                k -= 1
+                let fb = ir.fail_of(b, b.insts[k])
+                if let Some(f) = fb {
+                    let fi: u64 = int.widen(f.id)
+                    rs_or_slice(mut cur, 0, live_in, fi * nw, nw)
+                }
+                rs_collect_inst(
+                    b,
+                    k,
+                    inst_kill,
+                    call_out_group,
+                    addr_group,
+                    val_group,
+                    group_to_pack,
+                    ng,
+                    mut touched,
+                    mut uses,
+                )
+                let kill = inst_kill[k]
+                if kill != NO_INDEX {
+                    let keep_fail = match fb {
+                        Some(f) => rs_has_bit(live_in, int.widen(f.id) * nw, kill),
+                        None => false,
+                    }
+                    if !keep_fail {
+                        rs_clear_bit(mut cur, 0, kill)
+                    }
+                }
+                for u in 0u64 .. list.len(uses) {
+                    rs_set_bit(mut cur, 0, uses[u])
+                }
+            }
+            let base = t * nw
+            for w in 0u64 .. nw {
+                if live_in[base + w] != cur[w] {
+                    live_in[base + w] = cur[w]
+                    changed = true
+                }
+            }
+        }
+    }
+    let mut clash: List[u64] = ir.empty_list()
+    ir.fill(mut clash, np * nw, 0)
+    for t in 0u64 .. nb {
+        for w in 0u64 .. nw {
+            cur[w] = 0
+        }
+        rs_or_succs(b, t, live_in, nw, mut cur)
+        rs_term_uses(b, t, addr_group, group_to_pack, ng, mut uses)
+        for u in 0u64 .. list.len(uses) {
+            rs_set_bit(mut cur, 0, uses[u])
+        }
+        for u in 0u64 .. list.len(uses) {
+            rs_clash_with(mut clash, uses[u], cur, nw)
+        }
+        let blk = b.blocks[t]
+        let start: u64 = int.widen(blk.insts.start)
+        let mut k = ir.end(blk.insts)
+        while k > start {
+            k -= 1
+            let fb = ir.fail_of(b, b.insts[k])
+            if let Some(f) = fb {
+                let fi: u64 = int.widen(f.id)
+                rs_or_slice(mut cur, 0, live_in, fi * nw, nw)
+            }
+            rs_collect_inst(
+                b,
+                k,
+                inst_kill,
+                call_out_group,
+                addr_group,
+                val_group,
+                group_to_pack,
+                ng,
+                mut touched,
+                mut uses,
+            )
+            for ti in 0u64 .. list.len(touched) {
+                rs_clash_with(mut clash, touched[ti], cur, nw)
+                for tj in ti + 1 .. list.len(touched) {
+                    let a = touched[ti]
+                    let d = touched[tj]
+                    rs_set_bit(mut clash, a * nw, d)
+                    rs_set_bit(mut clash, d * nw, a)
+                }
+            }
+            let kill = inst_kill[k]
+            if kill != NO_INDEX {
+                let keep_fail = match fb {
+                    Some(f) => rs_has_bit(live_in, int.widen(f.id) * nw, kill),
+                    None => false,
+                }
+                if !keep_fail {
+                    rs_clear_bit(mut cur, 0, kill)
+                }
+            }
+            for u in 0u64 .. list.len(uses) {
+                rs_set_bit(mut cur, 0, uses[u])
+            }
+        }
+    }
+    // Anything still live at entry clashes with all other entry-live groups.
+    for w in 0u64 .. nw {
+        cur[w] = live_in[w]
+    }
+    for pi in 0u64 .. np {
+        if rs_has_bit(cur, 0, pi) {
+            rs_clash_with(mut clash, pi, cur, nw)
+        }
+    }
+    let mut new_lo: List[u64] = ir.empty_list()
+    ir.fill(mut new_lo, ng, 0)
+    let mut offset = 0u64
+    for g in 0u64 .. ng {
+        if group_used[g] && group_size[g] >= 2 && group_to_pack[g] == NO_INDEX {
+            new_lo[g] = offset
+            offset += group_size[g]
+        }
+    }
+    let pack_base = offset
+    let mut placed_lo: List[u64] = ir.empty_list()
+    ir.fill(mut placed_lo, np, 0)
+    let mut placed_hi: List[u64] = ir.empty_list()
+    ir.fill(mut placed_hi, np, 0)
+    let mut pack_end = pack_base
+    for pi in 0u64 .. np {
+        let g = pack_groups[pi]
+        let sz = group_size[g]
+        let mut cand = 0u64
+        loop {
+            let mut bumped = false
+            for qi in 0u64 .. pi {
+                if !rs_has_bit(clash, pi * nw, qi) {
+                    continue
+                }
+                if placed_lo[qi] < cand + sz && placed_hi[qi] > cand {
+                    cand = placed_hi[qi]
+                    bumped = true
+                }
+            }
+            if !bumped {
+                break
+            }
+        }
+        placed_lo[pi] = cand
+        placed_hi[pi] = cand + sz
+        new_lo[g] = pack_base + cand
+        if pack_base + cand + sz > pack_end {
+            pack_end = pack_base + cand + sz
+        }
+    }
+    offset = pack_end
+    for g in 0u64 .. ng {
+        if group_used[g] && group_size[g] == 1 {
+            new_lo[g] = offset
+            offset += 1
+        }
+    }
+    if offset >= ns {
+        return
+    }
+    for i in 0u64 .. na {
+        if let ir.SlotBase(s) = b.addresses[i].base {
+            let old_s: u64 = int.widen(s.id)
+            let g = slot_to_group[old_s]
+            let mapped = new_lo[g] + (old_s - group_lo[g])
+            b.addresses[i].base = ir.SlotBase(ir.SlotId(id: ir.narrow(mapped)))
+        }
+    }
 }

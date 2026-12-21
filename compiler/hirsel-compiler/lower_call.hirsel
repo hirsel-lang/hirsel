@@ -499,15 +499,62 @@ fn boxed_place(
     Ok(Place(local: local, at: Some(ptr), offset: 0, byte: false))
 }
 
+fn same_arg_layout(c: check.Checked, got: u32, want: u32) -> bool {
+    if got == want {
+        return true
+    }
+    let g = match c.tys[int.widen(got)] {
+        types.ViewParamOf(inner) => inner,
+        _ => got,
+    }
+    let w = match c.tys[int.widen(want)] {
+        types.ViewParamOf(inner) => inner,
+        _ => want,
+    }
+    g == w
+}
+
+fn args_leave_local(
+    m: source.syntax.Module,
+    c: check.Checked,
+    l: Lower,
+    args: source.syntax.Range,
+    sig: check.Signature,
+    typed: bool,
+    from: u64,
+    local: u64,
+) -> bool {
+    if l.program.captured[local] {
+        return false
+    }
+    for j in from .. int.widen(args.len) {
+        let b = m.args[int.widen(args.start) + j]
+        if expr_mentions_local(m, c, b.value, local) {
+            if b.mode == source.syntax.MUT || b.mode == source.syntax.TAKE {
+                return false
+            }
+            if typed
+                && j < list.len(sig.modes)
+                && (sig.modes[j] == source.syntax.MUT || sig.modes[j] == source.syntax.TAKE) {
+                return false
+            }
+        }
+        if expr_may_modify_local(m, c, b.value, local) {
+            return false
+        }
+    }
+    true
+}
+
 // Copy an addressable aggregate at argument evaluation time. Later
-// arguments can change the source before the call is emitted, but not a shared
-// parameter or the final argument, which pass on at their own address.
+// arguments can change the source before the call is emitted, unless the
+// binding is shared or no later argument can modify its root.
 fn argument_copy(
     m: source.syntax.Module,
     c: check.Checked,
     mut l: Lower,
     e: source.syntax.ExprId,
-    last: bool,
+    safe: bool,
 ) -> Option[Place] {
     let (local, offset) = local_field(m, c, e)?
     if !has_home(l, local) {
@@ -520,7 +567,7 @@ fn argument_copy(
     let src = value(mut l)
     let held = home(mut l, local, offset)
     emit(mut l, ir.Locate(result: src, address: held))
-    if last || binding(l, local).shared {
+    if safe || binding(l, local).shared {
         return Some(Place(local: local, at: Some(src), offset: 0, byte: false))
     }
     let dst = value(mut l)
@@ -530,6 +577,47 @@ fn argument_copy(
     let size = constant(mut l, count * 8)
     let _ = runtime3(mut l, "move_bytes", dst, src, size, 0, false)
     Some(Place(local: local, at: Some(dst), offset: 0, byte: false))
+}
+
+fn argument_place(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    e: source.syntax.ExprId,
+    safe: bool,
+) -> Result[Option[Place], String] {
+    if let Some(p) = argument_copy(m, c, mut l, e, safe) {
+        return Ok(Some(p))
+    }
+    let count = words(m, c, type_at(c, e))
+    if count < SHARED_ARGUMENT {
+        return Ok(None)
+    }
+    let Some(root) = borrow_root(m, c, e) else {
+        return Ok(None)
+    }
+    if !can_borrow_place(m, c, l, e, root) {
+        return Ok(None)
+    }
+    let Some(p) = borrow_place(m, c, mut l, e, root)? else {
+        return Ok(None)
+    }
+    if p.byte {
+        return Ok(None)
+    }
+    let src = value(mut l)
+    let held = spot(mut l, p, 0)
+    emit(mut l, ir.Locate(result: src, address: held))
+    if safe || binding(l, root).shared {
+        return Ok(Some(Place(local: root, at: Some(src), offset: 0, byte: false)))
+    }
+    let dst = value(mut l)
+    let first = slots_for(mut l, count)
+    let slot = slot_address(mut l, first)
+    emit(mut l, ir.Locate(result: dst, address: slot))
+    let size = constant(mut l, count * 8)
+    let _ = runtime3(mut l, "move_bytes", dst, src, size, 0, false)
+    Ok(Some(Place(local: root, at: Some(dst), offset: 0, byte: false)))
 }
 
 // Only a fresh local can serve as the destination during evaluation.
@@ -741,14 +829,23 @@ fn argument_values(
             ir.push(mut places, Place(local: 0, at: None, offset: 0, byte: false))
             continue
         }
-        if typed && a.mode == source.syntax.PLAIN && mode != source.syntax.TAKE {
-            if let Some(
-                snapshot,
-            ) = argument_copy(m, c, mut l, a.value, i + 1 == int.widen(args.len)) {
+        if typed
+            && (a.mode == source.syntax.PLAIN || a.mode == source.syntax.VIEW)
+            && mode != source.syntax.TAKE
+            && same_arg_layout(c, type_at(c, a.value), want) {
+            let safe = i + 1 == int.widen(args.len)
+                || match borrow_root(m, c, a.value) {
+                    Some(root) => args_leave_local(m, c, l, args, sig, typed, i + 1, root),
+                    None => false,
+                }
+            if let Some(snapshot) = argument_place(m, c, mut l, a.value, safe)? {
                 ir.push(mut indirect, true)
                 ir.push(mut values, ir.empty_list())
                 ir.push(mut places, snapshot)
                 continue
+            }
+            if l.cur == None {
+                break
             }
         }
         ir.push(mut indirect, a.mode == source.syntax.MUT)

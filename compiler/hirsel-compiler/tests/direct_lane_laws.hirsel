@@ -241,7 +241,14 @@ fn rn_binary(op: ir.BinaryOp, ty: ir.Int, x: u64, y: u64) -> Option[u64] {
                 Some(low)
             }
         }
-        ir.Shr => Some(x >> (y & 63)),
+        ir.Shr => {
+            let s = y & 63
+            if rn_signed(ty) && s != 0 && (x & (1u64 << 63)) != 0 {
+                Some((x >> s) | (RN_NONE << (64 - s)))
+            } else {
+                Some(x >> s)
+            }
+        }
         ir.BitAnd => Some(x & y),
         ir.BitOr => Some(x | y),
         ir.BitXor => Some(x ^ y),
@@ -2414,4 +2421,133 @@ fn direct_word_loads_and_stores_use_single_width_access_and_match_scalar() {
         #|}
         #|
     assert(rn_gave(rt_src, 42, ""))
+}
+
+fn lowered_first_body(text: String) -> ir.Body {
+    let mut raw: Bytes = list.new()
+    list.append(mut raw, string.as_bytes(text))
+    let mut m = result.unwrap(check.read(take raw, 1048576))
+    let c = result.unwrap(check.check(mut m))
+    let mut shared = lower.program(m, c)
+    result.unwrap(lower.function(m, c, 0, mut shared))
+}
+
+@test
+fn hardware_mul_wide_emits_single_mul_on_x86_and_umulh_mul_on_arm() {
+    let hi_src = "fn f(a: u64, b: u64) -> u64 { let (h, _) = int.mul_wide(a, b)\n h }\n"
+    let lo_src = "fn f(a: u64, b: u64) -> u64 { let (_, l) = int.mul_wide(a, b)\n l }\n"
+    let both_src = "fn f(a: u64, b: u64) -> u64 { let (h, l) = int.mul_wide(a, b)\n int.wrapping_add(h, l) }\n"
+    for src in [clone(hi_src), clone(lo_src), clone(both_src)] {
+        let b = lowered_first_body(src)
+        let x86 = re_compiled(clone(b))
+        let code = code_of(x86)
+        let insns = decoded(code)
+        let mut wide_muls = 0u64
+        for ins in view insns {
+            if ins.opcode == 0xF7 {
+                wide_muls += 1
+            }
+        }
+        assert(wide_muls == 1 && list.len(insns) < 25)
+        assert(direct_check.references([take x86], 0) == Ok(()))
+        let arm = result.unwrap(native.compile_target(take b, 0, member.Aarch64Linux))
+        assert(arm_words(arm, 0xffe0fc00, 0x9bc07c00) == 1)
+        assert(arm_words(arm, 0xffe0fc00, 0x9b007c00) == 1)
+        assert(direct_check.references([take arm], 0) == Ok(()))
+    }
+    let hi_arm = source_link(hi_src)
+    let lo_arm = source_link(lo_src)
+    let both_arm = source_link(both_src)
+    let pairs: List[(u64, u64)] = [
+        (0u64, 0u64),
+        (0, int.U64_MAX),
+        (1, 0x123456789ABCDEF0),
+        (1u64 << 32, 1u64 << 32),
+        (int.U64_MAX, int.U64_MAX),
+        (0xFEDCBA9876543210, 0x0123456789ABCDEF),
+        (0x8000000000000001, 0x8000000000000001),
+    ]
+    for (a, b) in pairs {
+        let (wh, wl) = int.mul_wide(a, b)
+        assert(fp_value(hi_arm, [a, b]) == wh)
+        assert(fp_value(lo_arm, [a, b]) == wl)
+        assert(fp_value(both_arm, [a, b]) == int.wrapping_add(wh, wl))
+    }
+    let x86_prog = "fn f(a: u64, b: u64) -> (u64, u64) { int.mul_wide(a, b) }\npub fn main() -> u64 {\n let (h1, l1) = f(18446744073709551615, 18446744073709551615)\n let (h2, l2) = f(0xFEDCBA9876543210, 0x0123456789ABCDEF)\n let (h3, l3) = int.mul_wide(0x8000000000000001, 0x8000000000000001)\n if h1 == 18446744073709551614 && l1 == 1 && h2 == 0x0121FA00AD77D742 && l2 == 0x2236D88FE5618CF0 && h3 == 0x4000000000000001 && l3 == 1 { 42 } else { 1 }\n}\n"
+    assert(rn_gave(x86_prog, 42, ""))
+}
+
+@test
+fn constant_and_wrapping_shifts_drop_bounds_guards_and_preserve_traps() {
+    let imm_cases: List[(String, u64, u64, u64)] = [
+        ("fn f(x: u64) -> u64 { x >> 51 }\n", 0xFFFFFFFFFFFFFFFFu64, 0x1FFFu64, 1u64),
+        ("fn f(x: u64) -> u64 { x << 1 }\n", 0x12345678u64, 0x2468ACF0u64, 1),
+        ("fn f(x: i64) -> i64 { x >> 3 }\n", 0xFFFFFFFFFFFFFF80u64, 0xFFFFFFFFFFFFFFF0u64, 1),
+        ("fn f(x: u8) -> u8 { x << 3 }\n", 0x25u64, 0x28u64, 2),
+        ("fn f(x: i8) -> i8 { x << 3 }\n", 0x15u64, 0xFFFFFFFFFFFFFFA8u64, 2),
+        ("fn f(x: u64) -> u64 { int.wrapping_shl(x, 65) }\n", 0x12345678u64, 0x2468ACF0u64, 1),
+        ("fn f(x: i64) -> i64 { int.wrapping_shr(x, 67) }\n", 0xFFFFFFFFFFFFFF80u64, 0xFFFFFFFFFFFFFFF0u64, 1),
+    ]
+    for (src, input, want, want_c1) in imm_cases {
+        let b = lowered_first_body(src)
+        let x86 = re_compiled(clone(b))
+        let code = code_of(x86)
+        let mut c1 = 0u64
+        let mut d3 = 0u64
+        let mut guards = 0u64
+        for ins in decoded(code) {
+            if ins.opcode == 0xC1 {
+                c1 += 1
+            }
+            if ins.opcode == 0xD3 {
+                d3 += 1
+            }
+            if ins.opcode == 0x73 || ins.opcode == 0x0F83 {
+                guards += 1
+            }
+        }
+        assert(c1 == want_c1 && d3 == 0 && guards == 0)
+        assert(direct_check.references([take x86], 0) == Ok(()))
+        let arm = result.unwrap(native.compile_target(take b, 0, member.Aarch64Linux))
+        assert(list.is_empty(arm.exec.fails))
+        assert(direct_check.references([take arm], 0) == Ok(()))
+        let l = source_link(src)
+        assert(fp_value(l, [input]) == want)
+    }
+    let wrap_cases: List[String] = [
+        "fn f(x: u64, n: u32) -> u64 { int.wrapping_shl(x, n) }\n",
+        "fn f(x: u64, n: u32) -> u64 { int.wrapping_shr(x, n) }\n",
+        "fn f(x: i64, n: u32) -> i64 { int.wrapping_shr(x, n) }\n",
+        "fn f(x: u32, n: u32) -> u32 { int.wrapping_shl(x, n) }\n",
+        "fn f(x: i8, n: u32) -> i8 { int.wrapping_shr(x, n) }\n",
+    ]
+    for src in wrap_cases {
+        let b = lowered_first_body(src)
+        let x86 = re_compiled(clone(b))
+        let mut guards = 0u64
+        for ins in decoded(code_of(x86)) {
+            if ins.opcode == 0x73 || ins.opcode == 0x0F83 {
+                guards += 1
+            }
+        }
+        assert(guards == 0)
+        assert(direct_check.references([take x86], 0) == Ok(()))
+        let arm = result.unwrap(native.compile_target(take b, 0, member.Aarch64Linux))
+        assert(list.is_empty(arm.exec.fails))
+        assert(direct_check.references([take arm], 0) == Ok(()))
+    }
+    let trap_src = "fn f(x: u64) -> u64 { x >> 64 }\n"
+    let tb = lowered_first_body(trap_src)
+    let tx86 = re_compiled(clone(tb))
+    let mut tguards = 0u64
+    for ins in decoded(code_of(tx86)) {
+        if ins.opcode == 0x73 || ins.opcode == 0x0F83 {
+            tguards += 1
+        }
+    }
+    assert(tguards == 1)
+    let tarm = result.unwrap(native.compile_target(take tb, 0, member.Aarch64Linux))
+    assert(arm_pair(clean([take tarm]), [123u64]) == (0, OVER))
+    let x86_prog = "fn sh_u64(x: u64) -> u64 { x >> 51 }\nfn sh_i64(x: i64) -> i64 { x >> 3 }\nfn sh_i8(x: i8) -> i8 { x << 3 }\nfn wshl(x: u64, n: u32) -> u64 { int.wrapping_shl(x, n) }\nfn wshr_i(x: i64, n: u32) -> i64 { int.wrapping_shr(x, n) }\npub fn main() -> u64 {\n if sh_u64(0xFFFFFFFFFFFFFFFF) == 0x1FFF && sh_i64(-128) == -16 && sh_i8(21) == -88 && wshl(1, 65) == 2 && wshr_i(-128, 67) == -16 { 42 } else { 1 }\n}\n"
+    assert(rn_gave(x86_prog, 42, ""))
 }
