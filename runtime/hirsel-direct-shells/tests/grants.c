@@ -19,6 +19,20 @@ typedef struct { Word size, align, logical, clean; } Value;
 typedef struct { Value input, result; } Layout;
 typedef struct { Word task, available; uint8_t status; } Spawn;
 typedef struct { uint8_t kind; Word causes; uint8_t status; } Join;
+typedef struct { Word first, second; } Pair;
+typedef struct { Word sender, receiver, available; uint8_t status; } Channel;
+typedef struct { uint8_t kind, status; } Transfer;
+extern Channel hirsel_core_channel_new(Word, Word, Value, Word);
+extern Channel hirsel_core_conn_new(Word, Word, Word, Word *, Word, Word);
+extern Transfer hirsel_core_receive_until(Word, Word, Word *, uint8_t, Word, Word, Word);
+extern Pair hirsel_core_conn_receive_until(Word, Word, Word *, uint8_t, Word, Word, Word);
+extern Transfer hirsel_core_send(Word, Word, Word *, Word);
+extern Transfer hirsel_core_conn_send(Word, Word, Word *, Word, bool);
+extern void hirsel_core_sender_drop(Word);
+extern uint8_t hirsel_core_receiver_drop(Word, Word);
+extern void hirsel_core_client_drop(Word, Word);
+extern uint8_t hirsel_core_inbox_drop(Word, Word);
+extern Pair hirsel_core_try_join(Word, Word, Word *);
 extern uint8_t hirsel_core_os_run(Word *, Word, Entry);
 extern uint8_t hirsel_core_os_run_with_sources(Word *, Word, Word, Entry);
 extern uint8_t hirsel_core_os_run_without_digest(Word *, Word, Word, Entry);
@@ -46,6 +60,8 @@ extern Outcome hirsel_core_kernel_clock(Word, uint8_t, Word, Word, uint8_t, Word
 extern void hirsel_core_hostfile_drop(Word, Word);
 extern uint8_t hirsel_core_cancel_visible(Word);
 typedef struct { Word ptr, requested, available; } Allocation;
+extern Allocation hirsel_core_limit_enter(Word, Word);
+extern void hirsel_core_limit_exit(Word);
 extern Allocation hirsel_core_resource_alloc(Word, Word, Word, Word, Word);
 extern void hirsel_core_finalizer_begin(Word, Word);
 extern void hirsel_core_finalizer_end(Word, Word);
@@ -257,6 +273,58 @@ static void check_epoch(Word ctx, Word clock, Word expected) {
     assert(!r.status && !r.error && !r.written && r.value == expected);
 }
 
+static void check_bounds(Word cause, Word site) {
+    assert(cause && ((Word *)cause)[2] == (1UL << 63) + 1 && ((Word *)cause)[3] == site);
+    hirsel_core_causes_drop(cause);
+}
+
+typedef struct { Word receiver, clock; bool connection; } Timed;
+
+static uint8_t timed_receive(Word ctx, Word *result, Word *input) {
+    Timed *t = (Timed *)*input;
+    if (t->connection) {
+        Pair r = hirsel_core_conn_receive_until(ctx, t->receiver, result, 1, t->clock, 73, 21);
+        assert(r.first == 0 || r.first == 256);
+        return r.first >> 8;
+    }
+    Transfer r = hirsel_core_receive_until(ctx, t->receiver, result, 1, t->clock, 73, 21);
+    assert(r.status || !r.kind);
+    return r.status;
+}
+
+static void timed_channel(Word ctx, bool connection) {
+    Word cross[] = {8, 0, 0}, value = 0, message = 123;
+    Channel c = connection ? hirsel_core_conn_new(ctx, 1, 0, cross, 8, 0)
+                           : hirsel_core_channel_new(ctx, 1, (Value){8, 8, 8, 0}, 0);
+    assert(c.sender && c.receiver && !c.status);
+    assert(hirsel_core_limit_enter(ctx, 16384).ptr);
+    Outcome clock = hirsel_core_provide_clock(ctx, 42, 900, 0);
+    assert(clock.value && clock.written);
+    Timed t = {c.receiver, clock.value, connection};
+    hirsel_core_hostfile_drop(ctx, clock.written);
+    Word task = spawn(ctx, timed_receive, (Word)&t);
+    assert(hirsel_core_direct_yield(ctx) && hirsel_core_try_join(ctx, task, &value).first == 3);
+    Transfer sent = connection ? hirsel_core_conn_send(ctx, c.sender, &message, 0, false)
+                               : hirsel_core_send(ctx, c.sender, &message, 0);
+    assert(!sent.status && sent.kind == !connection);
+    Join j = hirsel_core_join(ctx, task, &value, 1);
+    assert(!j.status && !j.kind && !j.causes && value == message);
+
+    task = spawn(ctx, timed_receive, (Word)&t);
+    assert(hirsel_core_direct_yield(ctx) && hirsel_core_try_join(ctx, task, &value).first == 3);
+    hirsel_core_limit_exit(ctx);
+    j = hirsel_core_join(ctx, task, &value, 1);
+    assert(!j.status && j.kind == 1);
+    check_bounds(j.causes, 21);
+    if (connection) {
+        hirsel_core_client_drop(ctx, c.sender);
+        assert(!hirsel_core_inbox_drop(ctx, c.receiver));
+    } else {
+        hirsel_core_sender_drop(c.sender);
+        assert(!hirsel_core_receiver_drop(ctx, c.receiver));
+    }
+}
+
 static uint8_t supplied(Word ctx, Word config, Word out) {
     (void)out;
     assert(!hirsel_core_entry_grant(config, 2, 0));
@@ -288,13 +356,27 @@ static uint8_t supplied(Word ctx, Word config, Word out) {
     j = hirsel_core_join(ctx, task, &value, 1);
     assert(!j.status && !j.kind && !j.causes && value == 7);
     assert(!hirsel_core_clock_idle(ctx, clock.written, 0).written);
+    task = spawn(ctx, abort_wait, clock.value);
+    assert(hirsel_core_clock_idle(ctx, clock.written, 0).value == UINT64_MAX);
+    hirsel_core_hostfile_drop(ctx, clock.written);
+    assert(hirsel_core_direct_yield(ctx) && hirsel_core_try_join(ctx, task, &value).first == 3);
+    hirsel_core_cancel(ctx, task);
+    j = hirsel_core_join(ctx, task, &value, 1);
+    assert(!j.status && !j.kind && !j.causes && value == 7);
+
+    assert(hirsel_core_limit_enter(ctx, 8192).ptr);
     clock = hirsel_core_provide_clock(ctx, 42, 900, 0);
     task = spawn(ctx, timer, clock.value);
     assert(hirsel_core_clock_idle(ctx, clock.written, 0).value == 73);
-    hirsel_core_hostfile_drop(ctx, clock.written);
+    hirsel_core_limit_exit(ctx);
     j = hirsel_core_join(ctx, task, &value, 1);
     assert(!j.status && j.kind == 1 && j.causes && ran == 1);
-    hirsel_core_causes_drop(j.causes);
+    check_bounds(j.causes, 17);
+    assert(hirsel_core_host_wait_until(ctx, clock.value, 73, 22).status == 1);
+    check_bounds(hirsel_core_causes_take(ctx), 22);
+    hirsel_core_hostfile_drop(ctx, clock.written);
+    timed_channel(ctx, false);
+    timed_channel(ctx, true);
     ran = 0;
     return 0;
 }

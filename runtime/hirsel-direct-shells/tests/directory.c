@@ -285,8 +285,19 @@ static void local_durable(Word ctx, Word dir) {
         }
         ok(hirsel_core_host_op(ctx, 3, file, NULL, 0, 0));
     }
-    assert(hirsel_core_host_op(ctx, 0, dir, &name, 7, 0).error == 2);
+    for (unsigned ro = 0; ro <= 1; ++ro) {
+        Word view = dir | ((Word)ro << 62);
+        Outcome r = hirsel_core_host_op(ctx, 0, view, &name, 7, 0);
+        assert(!r.status && !r.value && !r.written && r.error == (5 | (0x40000001UL << 32)));
+        Word file = ok(hirsel_core_host_op(ctx, 0, view, &name, 0, 0));
+        Buffer buf = {block, 0, 4};
+        assert(ok(file_at(ctx, 37, file, 4096, (Word)&buf)) == 4);
+        assert(buf.len == 4 && !memcmp(block, "dddd", 4));
+        ok(hirsel_core_host_op(ctx, 3, file, NULL, 0, 0));
+    }
+    assert(hirsel_core_host_op(ctx, 0, dir, &name, 8, 0).error == 2);
     assert(!unlink(path) && !close(fd));
+    assert(hirsel_core_host_op(ctx, 0, dir, &name, 7, 0).error == 1);
 }
 
 static void cancelled_stat(Word ctx, Word dir) {
