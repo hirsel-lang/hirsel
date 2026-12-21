@@ -188,8 +188,14 @@ install -m400 "$linux_arm/sim.shell.descriptor" "$arm/descriptor"
 
 For Darwin use the [Darwin ARM64 build](#darwin-arm64) below, the original Zig stub
 pinned in `tools/native-toolchain/native.lock.json`, and the host
-`static_lld` from `tools/native-toolchain/llvm-23.lock`. The stage includes
-the Sim archive, both import stubs and the verified Linux linker.
+`static_lld` from `tools/native-toolchain/llvm-23.lock`. The stage installs
+both import stubs, the verified Linux linker and these files under
+`toolchain/targets/aarch64-apple-darwin/`.
+
+| Runtime | Shell | Descriptor | Archive |
+|---|---|---|---|
+| Sim | `tasks-shell` | `descriptor` | `libhirsel_direct_sim_v1.a` |
+| Exec | `exec-shell` | `exec-descriptor` | `libhirsel_direct_exec_v1.a` |
 
 ```sh
 "$runner/host" "$runner/driver" stage-darwin runtime "$rt_build" "$kit" "$out/mac" "$zig_tbd" "$lld"
@@ -281,10 +287,17 @@ It runs the same checks as `darwin-link` in the output directory.
 "$runner/host" "$runner/driver" direct runtime "$rt_build" "$out/mac" "$cli" darwin-arm64 "$sdk"
 ```
 
-The compiler emits one Mach-O branch and relocation per slot. Each archive
-contains those veneers and the four bare Hirsel objects. The cross-link
-checks the complete export list, resolves the scoped HKDF program and
-checks both images for libSystem-only imports. Execution requires macOS.
+The compiler emits one Mach-O branch and relocation per slot. Network has
+160 slots. Sim and Exec share 213 ordered names. Exec uses the ABI header
+`hirsel-direct-exec-v1 darwin-lp64 live` so its pool has a distinct pin.
+Only the Exec archive includes the loader and `__hirsel_atom_exec_binding`,
+an eight-byte pointer to `_hirsel_core_os_exec_ops`. The pointer and table
+link into `__DATA_CONST,__const` outside the 213 slot exports.
+
+The cross-link checks the complete slot export list and libSystem-only
+imports for each library and scoped HKDF executable. The Exec link uses
+the Sim program object and explicitly requires the binding. Execution
+requires macOS.
 
 ## Telemetry on Direct
 
