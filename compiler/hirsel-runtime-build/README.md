@@ -216,6 +216,11 @@ shuffle and increment at 432 and 448. All loads use fixed offsets.
   `rt.mul25519(dst, a, b)` folds products modulo 2²⁵⁵ − 19 and propagates
   carries. Each input limb must be below 6 × 2⁵¹. Either input may alias
   the output. `rt.swap25519(a, b, bit)` swaps on one and retains on zero.
+* `rt.mod_add4(dst, a, b, m)`, `rt.mod_sub4(dst, a, b, m)` and
+  `rt.mont_mul4(dst, a, b, m)` operate in constant time on four little-endian
+  64-bit limbs modulo an odd 256-bit modulus at `m` (`0..32`). `rt.mont_mul4`
+  computes `a · b · 2⁻²⁵⁶ mod m` using `-m⁻¹ mod 2⁶⁴` stored at `m + 96`.
+  Either input may alias the output.
 
 ## Memory
 
