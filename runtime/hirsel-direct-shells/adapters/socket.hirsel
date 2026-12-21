@@ -185,6 +185,7 @@ pub fn hirsel_core_live_socket_drop(ctx: u64, key: u64) noalloc {
                 rt.store64(p, rt.load64(head))
                 rt.store64(p + 8, 0)
                 rt.store64(head, p)
+                c_void.hirsel_core_shared_pending(ctx)
             } else {
                 destroy(p)
             }
@@ -265,7 +266,7 @@ fn wait_ready(
     at: u64,
     site: u64,
 ) -> Outcome noalloc {
-    wait_socket(ctx, fd, events, kind, clock, at, site, false)
+    wait_socket(ctx, fd, events, kind, clock, at, site, 0)
 }
 
 @private_kernel
@@ -277,58 +278,48 @@ fn wait_socket(
     clock: u64,
     at: u64,
     site: u64,
-    recheck: bool,
+    queue: u64,
 ) -> Outcome noalloc {
-    let row = rt.stack_alloc(8, 8)
-    rt.store64(row, fd | (events << 32))
-    let provided = kind == 1u8 && clock != 3
-    let mut answer = net_deadline(ctx, kind, clock, at, site)
-    let mut pending = answer.error == 0 && answer.status == 0u8
-    while pending {
-        let ns = if kind == 0u8 || provided {
-            0
-        } else {
-            now(monotonic())
-        }
-        let expired = kind != 0u8 && !provided && ns >= at
-        let ms = if expired {
-            0
-        } else if provided || recheck {
-            1
-        } else if kind == 0u8 || at - ns >= 50000000 {
-            50
-        } else {
-            millis(at - ns - 1) + 1
-        }
-        if c.hirsel_core_poll_cancel(ctx, site) != 0u8 {
-            answer = cancelled()
-            pending = false
-        } else {
-            let rc = c.hirsel_core_host_poll(row, 1, 0)
-            let rc_wait = if rc == 0 && !expired && !c.hirsel_core_direct_yield(ctx) {
-                c.hirsel_core_host_poll(row, 1, ms)
+    let check = net_deadline(ctx, kind, clock, at, site)
+    if check.error != 0 || check.status != 0u8 {
+        check
+    } else if c.hirsel_core_poll_cancel(ctx, site) != 0u8 {
+        cancelled()
+    } else {
+        let rc = c.hirsel_core_io_wait(
+            ctx,
+            fd,
+            if events == 1 {
+                1
             } else {
-                rc
+                2
+            },
+            if kind == 0u8 {
+                0
+            } else {
+                clock
+            },
+            if kind == 0u8 {
+                0xffffffffffffffff
+            } else {
+                at
+            },
+            queue,
+        )
+        if c.hirsel_core_poll_cancel(ctx, site) != 0u8 {
+            cancelled()
+        } else if rc == 0 {
+            if kind != 0u8
+                && clock != 3
+                && rt.atomic_load64(clock + rt.offset_of(Cell, closed), Acquire) != 0 {
+                denied()
+            } else {
+                result(0, 6, 0)
             }
-            if rc_wait == 1 {
-                answer = result(0, 0, 0)
-                pending = false
-            } else if rc_wait == 0 && expired {
-                answer = result(0, 6, 0)
-                pending = false
-            } else if rc_wait != 0 && rt.sys_errno(rc_wait) != 4 {
-                answer = net_error(rt.sys_errno(rc_wait))
-                pending = false
-            } else if recheck {
-                answer = net_deadline(ctx, kind, clock, at, site)
-                pending = false
-            } else if provided {
-                answer = net_deadline(ctx, kind, clock, at, site)
-                pending = answer.error == 0 && answer.status == 0u8
-            }
+        } else {
+            net_error(rt.sys_errno(rc))
         }
     }
-    answer
 }
 
 @private_kernel
@@ -399,6 +390,50 @@ fn connect_fd(
 }
 
 @private_kernel
+fn accept_peer(
+    ctx: u64,
+    fd: u64,
+    addr: u64,
+    kind: u8,
+    clock: u64,
+    at: u64,
+    site: u64,
+) -> Outcome noalloc {
+    let mut answer = net_deadline(ctx, kind, clock, at, site)
+    let mut pending = true
+    while pending && answer.error == 0 && answer.status == 0u8 {
+        if c.hirsel_core_poll_cancel(ctx, site) != 0u8 {
+            answer = cancelled()
+        } else {
+            if addr != 0 {
+                rt.store64(addr + 32, 32)
+            }
+            let peer = c.hirsel_core_host_accept4(
+                fd,
+                addr,
+                if addr == 0 {
+                    0
+                } else {
+                    addr + 32
+                },
+                0x80800,
+            )
+            if shared_again(peer) {
+                answer = wait_ready(ctx, fd, 1, kind, clock, at, site)
+            } else {
+                pending = false
+                answer = if rt.sys_errno(peer) == 0 {
+                    result(peer, 0, 0)
+                } else {
+                    net_error(rt.sys_errno(peer))
+                }
+            }
+        }
+    }
+    answer
+}
+
+@private_kernel
 pub fn hirsel_core_live_accept(
     ctx: u64,
     key: u64,
@@ -414,42 +449,37 @@ pub fn hirsel_core_live_accept(
     if rt.sys_errno(fd) != 0 {
         no_address(denied())
     } else {
-        let ready = wait_ready(ctx, fd, 1, kind, clock, at, site)
+        let addr = rt.stack_alloc(40, 8)
+        let ready = accept_peer(ctx, fd, addr, kind, clock, at, site)
         if ready.error != 0 || ready.status != 0u8 {
             no_address(ready)
         } else {
-            let addr = rt.stack_alloc(40, 8)
-            rt.store64(addr + 32, 32)
-            let peer = c.hirsel_core_host_accept4(fd, addr, addr + 32, 0x80800)
-            if rt.sys_errno(peer) != 0 {
-                no_address(net_error(rt.sys_errno(peer)))
+            let peer = ready.value
+            let configured = rt.load64(opts) != 0xffffffffffffffff
+            let charge = if configured {
+                reserve_buffers(peer, opts, false)
             } else {
-                let configured = rt.load64(opts) != 0xffffffffffffffff
-                let charge = if configured {
-                    reserve_buffers(peer, opts, false)
-                } else {
-                    0
-                }
-                let error = if !configured {
-                    0
-                } else if charge == 0 {
-                    13
-                } else {
-                    apply_tcp_options(peer, opts, false, true)
-                }
-                let accepted = if error != 0 {
-                    let closed = c.hirsel_core_host_close(peer)
-                    result(0, error, 0)
-                } else if configured {
-                    tls_adopt(ctx, peer, addr, false, rt.load64(opts + 40), opts, charge)
-                } else {
-                    tls_adopt(ctx, peer, addr, false, 0, 0, 0)
-                }
-                if accepted.error != 0 {
-                    release_buffers(false, charge)
-                }
-                unpack_addr(accepted, addr)
+                0
             }
+            let error = if !configured {
+                0
+            } else if charge == 0 {
+                13
+            } else {
+                apply_tcp_options(peer, opts, false, true)
+            }
+            let accepted = if error != 0 {
+                let closed = c.hirsel_core_host_close(peer)
+                result(0, error, 0)
+            } else if configured {
+                tls_adopt(ctx, peer, addr, false, rt.load64(opts + 40), opts, charge)
+            } else {
+                tls_adopt(ctx, peer, addr, false, 0, 0, 0)
+            }
+            if accepted.error != 0 {
+                release_buffers(false, charge)
+            }
+            unpack_addr(accepted, addr)
         }
     }
 }
@@ -504,24 +534,46 @@ pub fn hirsel_core_live_recv_bounded(
         let io = [ctx, stream, rt.u64(kind), clock, at, site, 0, 0]
         tls_receive(rt.ptr(io), buf, max)
     } else {
-        let ready = wait_ready(ctx, fd, 1, kind, clock, at, site)
-        if ready.error != 0 || ready.status != 0u8 {
-            ready
-        } else {
-            let n = if max < cap - used {
-                max
+        let n = shared_min(max, cap - used)
+        let mut answer = check
+        let mut pending = true
+        while pending && answer.error == 0 && answer.status == 0u8 {
+            if c.hirsel_core_poll_cancel(ctx, site) != 0u8 {
+                answer = cancelled()
             } else {
-                cap - used
-            }
-            let rc = c.hirsel_core_host_recv(fd, rt.load64(buf) + used, n, 0)
-            if rt.sys_errno(rc) != 0 {
-                net_error(rt.sys_errno(rc))
-            } else {
-                rt.store64(buf + 8, used + rc)
-                result(rc, 0, rc)
+                let rc = c.hirsel_core_host_recv(
+                    fd,
+                    rt.load64(buf) + used,
+                    n,
+                    if apple() {
+                        128
+                    } else {
+                        64
+                    },
+                )
+                if shared_again(rc) {
+                    answer = wait_ready(ctx, fd, 1, kind, clock, at, site)
+                } else {
+                    pending = false
+                    if rt.sys_errno(rc) != 0 {
+                        answer = net_error(rt.sys_errno(rc))
+                    } else {
+                        rt.store64(buf + 8, used + rc)
+                        answer = result(rc, 0, rc)
+                    }
+                }
             }
         }
+        answer
     }
+}
+
+@private_kernel
+fn pair_header(msg: u64, prefix: u64, tail: u64) noalloc {
+    datagram_header(msg, 0, 0, rt.load64(prefix), rt.load64(prefix + 8))
+    rt.store32(msg + 24, 2)
+    rt.store64(msg + 72, rt.load64(tail))
+    rt.store64(msg + 80, rt.load64(tail + 8))
 }
 
 @private_kernel
@@ -542,37 +594,38 @@ pub fn hirsel_core_live_send_pair(
         let io = [ctx, stream, rt.u64(kind), clock, at, site, 0, 0]
         answer = tls_send_pair(rt.ptr(io), prefix, tail)
     } else if rt.sys_errno(fd) == 0 {
-        answer = wait_ready(ctx, fd, 4, kind, clock, at, site)
-        if answer.error == 0 && answer.status == 0u8 {
-            let mut i = 0
-            let mut sent = 0
-            while i < 2 {
-                let b = if i == 0 {
-                    prefix
-                } else {
-                    tail
-                }
-                let n = rt.load64(b + 8)
-                if n != 0 {
-                    let rc = c.hirsel_core_host_socket_send(fd, rt.load64(b), n, 0)
-                    if rt.sys_errno(rc) != 0 {
-                        if sent == 0 {
-                            answer = net_error(rt.sys_errno(rc))
-                        }
-                        i = 2
+        answer = net_deadline(ctx, kind, clock, at, site)
+        let msg = rt.stack_alloc(88, 8)
+        pair_header(msg, prefix, tail)
+        let mut pending = rt.load64(prefix + 8) != 0 || rt.load64(tail + 8) != 0
+        while pending && answer.error == 0 && answer.status == 0u8 {
+            if c.hirsel_core_poll_cancel(ctx, site) != 0u8 {
+                answer = cancelled()
+            } else {
+                // A short write is final for this call, including one ending in the prefix.
+                let rc = c.hirsel_core_host_sendmsg(
+                    fd,
+                    msg,
+                    if apple() {
+                        0x80080
                     } else {
-                        sent = sent + rc
+                        64
+                    },
+                )
+                if shared_again(rc) {
+                    answer = wait_ready(ctx, fd, 4, kind, clock, at, site)
+                } else {
+                    pending = false
+                    if rt.sys_errno(rc) != 0 {
+                        answer = net_error(rt.sys_errno(rc))
+                    } else {
                         let row = tls_row(ctx, key, 2)
                         if row != 0 && (rt.load64(row + 72) & 960) != 0 {
                             rt.store64(row + 48, (rt.load64(row + 48) + rc) & 0xffffffff)
                         }
-                        answer = result(sent, 0, sent)
-                        if rc < n {
-                            i = 2
-                        }
+                        answer = result(rc, 0, rc)
                     }
                 }
-                i = i + 1
             }
         }
     }

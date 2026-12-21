@@ -338,6 +338,15 @@ fn provided_deadlines(ctx: u64, cfg: u64, out: u64) -> u8 noalloc {
     let counters = rt.stack_alloc(72, 8)
     let snapshot = checked(c.hirsel_core_host_io(ctx, 241u8, 2, counters, 0u8, 0), 81)
     require(rt.load64(counters + 16) == 0 && rt.load64(counters + 24) == 0, 82)
+    let snapshot_out = rt.stack_alloc(48, 8)
+    require(c.hirsel_core_direct_reactor(ctx, 3, snapshot_out) == 0 - 2, 173)
+    require(
+        c.hirsel_core_direct_reactor(ctx, 2, snapshot_out) == 0
+            && rt.load64(snapshot_out) == 2
+            && rt.load64(snapshot_out + 32) == 0,
+        174,
+    )
+    require(c.hirsel_core_direct_reactor(ctx, 1, 0) == 0 - 16, 175)
     let a = c.hirsel_core_host_listen(ctx, 2, 0u8, 0, 0x7f000001, 0u16, 8u16, 0)
     require(a.error == 0 && a.port != 0u16, 66)
     let expired = c.hirsel_core_host_connect(ctx, 2, 0u8, 0, a.low, a.port, 1u8, clock, 0, 0)
@@ -376,6 +385,15 @@ fn provided_deadlines(ctx: u64, cfg: u64, out: u64) -> u8 noalloc {
     c_void.hirsel_core_socket_drop(ctx, receiver.value)
     c_void.hirsel_core_socket_drop(ctx, a.value)
     datagram(ctx, clock, timer.written, 1)
+    require(
+        c.hirsel_core_direct_reactor(ctx, 3, snapshot_out) == 0
+            && rt.load64(snapshot_out) == 2
+            && rt.load64(snapshot_out + 8) != rt.load64(snapshot_out + 16)
+            && rt.load64(snapshot_out + 24) >= 16384
+            && rt.load64(snapshot_out + 32) >= 3
+            && rt.load64(snapshot_out + 40) != 0,
+        176,
+    )
     0u8
 }
 
@@ -454,6 +472,7 @@ fn ordered_words() noalloc {
 @private_kernel
 fn entry(ctx: u64, cfg: u64, out: u64) -> u8 noalloc {
     ordered_words()
+    wait_laws(ctx)
     let until = c.hirsel_core_host_clock(ctx, 11u8, 3, 0, 0u8, 0).value + 2000000000
     tcp_laws(ctx, until)
     udp_buffer_laws(ctx, until)
@@ -481,6 +500,7 @@ fn entry(ctx: u64, cfg: u64, out: u64) -> u8 noalloc {
 pub fn hirsel_core_dispatch_test() -> i32 noalloc {
     require(hirsel_core_hook_laws() == 0i32, 150)
     launcher_laws()
+    watch_laws()
     let input = rt.stack_alloc(1024, 8)
     rt.zero(input, 1024)
     rt.store64(input, 67108864)
@@ -518,4 +538,91 @@ pub fn hirsel_core_dispatch_test() -> i32 noalloc {
     rt.store64(input + 40, 2)
     rt.store64(input + 64, 1)
     rt.i32(rt.u64(c.hirsel_core_os_run(input, 0, provided_deadlines)))
+}
+
+// Capacity one forces a race at every transition. Hold the receiver
+// until the sending unit has lost the race for space or completed.
+@private_kernel
+fn wait_sender(ctx: u64, out: u64, input: u64) -> u8 noalloc {
+    let ch = rt.load64(input)
+    let word = rt.stack_alloc(8, 8)
+    let mut i = 1
+    let mut status = 0u8
+    let mut open = true
+    while i <= 256 && open {
+        rt.store64(word, i)
+        let r = c.hirsel_core_send(ctx, ch, word, 0)
+        status = r.status
+        open = status == 0u8 && r.kind == 1u8
+        if open {
+            i = i + 1
+        } else {
+            require(rt.load64(word) == i, 177)
+        }
+    }
+    c_void.hirsel_core_sender_drop(ch)
+    rt.store64(out, i - 1)
+    status
+}
+
+@private_kernel
+fn wait_laws(ctx: u64) noalloc {
+    let before = c.hirsel_core_limit_enter(ctx, 0xffffffffffffffff).available
+    let word = Value(size: 8, align: 8, logical: 8, clean: 0)
+    let layout = Layout(input: word, result: word)
+    let unit = rt.stack_alloc(160, 8)
+    rt.zero(unit, 160)
+    rt.store64(unit, rt.ptr(wait_sender))
+    rt.copy(unit + 16, rt.ptr(layout), 64)
+    rt.store64(unit + 80, 8)
+    rt.store64(unit + 120, 8)
+    let data = rt.stack_alloc(8, 8)
+    let mut mode = 0
+    while mode < 3 {
+        let ch = c.hirsel_core_channel_new(ctx, 1, word, 0)
+        require(ch.sender != 0 && ch.status == 0u8, 178)
+        rt.store64(data, ch.sender)
+        let child = c.hirsel_core_spawn_unit(ctx, 0, 65536, data, unit, 0)
+        require(child.task != 0 && child.status == 0u8, 179)
+        let mut i = 0
+        let n = if mode == 0 {
+            256
+        } else {
+            1
+        }
+        while i < n {
+            let got = c.hirsel_core_receive(ctx, ch.receiver, data, 0)
+            i = i + 1
+            require(got.kind == 1u8 && got.status == 0u8 && rt.load64(data) == i, 180)
+        }
+        if mode == 0 {
+            require(c.hirsel_core_receive(ctx, ch.receiver, data, 0).kind == 0u8, 181)
+        }
+        if mode == 1 {
+            c_void.hirsel_core_cancel(ctx, child.task)
+        }
+        if mode == 2 {
+            require(c.hirsel_core_receiver_drop(ctx, ch.receiver) == 0u8, 182)
+        }
+        let done = c.hirsel_core_join(ctx, child.task, data, 0)
+        if mode == 1 {
+            require(done.kind == 2u8 && done.causes != 0, 183)
+            c_void.hirsel_core_causes_drop(done.causes)
+        } else {
+            require(done.kind == 0u8 && done.status == 0u8, 184)
+            require(
+                if mode == 0 {
+                    rt.load64(data) == 256
+                } else {
+                    rt.load64(data) <= 2
+                },
+                185,
+            )
+        }
+        if mode != 2 {
+            require(c.hirsel_core_receiver_drop(ctx, ch.receiver) == 0u8, 186)
+        }
+        require(c.hirsel_core_limit_enter(ctx, 0xffffffffffffffff).available == before, 187)
+        mode = mode + 1
+    }
 }

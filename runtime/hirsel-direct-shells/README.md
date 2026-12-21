@@ -37,6 +37,26 @@ Spawn propagates the task status. Dedicated helpers run on a private worker
 until completion. Join, successful try-join or cleanup reaps that worker
 and returns its loan to the nearest live handle.
 
+### Reactor diagnostics
+
+Trusted probes linked with the runtime archive can call this function inside
+an active run. It has no startup table slot, argument or environment setting.
+
+```c
+uint64_t hirsel_core_direct_reactor(uint64_t ctx, uint64_t mode, uint64_t *out);
+```
+
+Call with mode 2 before the first wait to force epoll on Linux or kqueue on
+Darwin. Mode 1 requires io_uring. Mode 0 opens the default backend on demand.
+Mode 3 only observes and returns `-ENOENT` if the run has no reactor. An
+incompatible request after initialization returns `-EBUSY`. The return word
+is zero on success or a negated error number.
+
+Pass null or space for six 64-bit words. On success they hold the selected
+backend (1 io_uring, 2 epoll, 3 kqueue), backend fd, last registered socket fd,
+last watch identity `(generation << 14) | slot`, registrations and deliveries.
+The descriptors are borrowed. A recorded socket may already have retired.
+
 ## Standalone Runner bindings
 
 The [binding bridge](kernel/bindings.hirsel) uses `host_io` mode 0.

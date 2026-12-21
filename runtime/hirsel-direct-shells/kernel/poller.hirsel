@@ -1,0 +1,407 @@
+// One readiness-only reactor per run. Its lock serializes nonblocking
+// turns with registration and retirement. Only the helper sleeps on the
+// backend descriptor. It never enters a task, owns a guest buffer or
+// submits a write. Stack and member tickets can detach before a late CQE.
+type DirectPoll {
+    lock: u64,
+    thread: u64,
+    size: u64,
+    backend: u64,
+    descriptor: u64,
+    fd: u64,
+    identity: u64,
+    submitted: u64,
+    delivered: u64,
+    token: u64
+}
+
+type IoTicket {
+    ready: u64,
+    clock: u64,
+    deadline: u64,
+    owner: u64,
+    token: u64,
+    queue: u64,
+    member: u64,
+    next: u64,
+    previous: u64,
+    result: u64
+}
+
+@private_kernel
+fn poll_location(ctx: u64) -> u64 noalloc {
+    idle_task(rt.load64(ctx + 344)) + rt.offset_of(IdleTask, poller)
+}
+
+@private_kernel
+fn poll_unlink(ticket: u64) noalloc {
+    let w = rt.borrow_mut(IoTicket, ticket)
+    if w.previous != 0 {
+        rt.store64(w.previous, w.next)
+        if w.next != 0 {
+            rt.store64(w.next + rt.offset_of(IoTicket, previous), w.previous)
+        } else {
+            rt.store64(w.queue + 8, w.previous)
+        }
+        w.previous = 0
+        w.next = 0
+    }
+}
+
+@private_kernel
+fn poll_deliver(ticket: u64, answer: u64) noalloc {
+    let w = rt.borrow_mut(IoTicket, ticket)
+    w.token = 0
+    w.result = answer
+    if w.queue == 0 {
+        signal_predicate(w.owner, ticket)
+    } else {
+        w.ready = c.hirsel_core_dest_id()
+        let tail = rt.load64(w.queue + 8)
+        w.previous = if tail == 0 {
+            w.queue
+        } else {
+            tail
+        }
+        rt.store64(w.previous, ticket)
+        rt.store64(w.queue + 8, ticket + rt.offset_of(IoTicket, next))
+        if rt.atomic_cas64(unit_pending(w.owner), 0, 1, AcqRel) == 0 {
+            notify_unit(w.owner)
+        }
+    }
+}
+
+@private_kernel
+fn poll_batch(p: u64) -> u64 noalloc {
+    let state = rt.borrow_mut(DirectPoll, p)
+    let r = p + bytes[DirectPoll]
+    let out = rt.stack_alloc(2560, 8)
+    let mut n = c.hirsel_core_reactor_turn(r, out, 64, 0)
+    // One descriptor can resolve several subscriptions. Drain only the
+    // already observed results (bounded by capacity) before sleeping.
+    let mut more = true
+    while more {
+        if n > 64 {
+            stop(102)
+        }
+        let mut i = 0
+        while i < n {
+            let row = out + i * 40
+            let ticket = rt.load64(row + 32)
+            if ticket != 0 {
+                poll_deliver(ticket, rt.load64(row + 8))
+                state.delivered = state.delivered + 1
+            }
+            i = i + 1
+        }
+        more = rt.load64(r + 232) != 0
+        if more {
+            n = c.hirsel_core_reactor_dispatch(r, out, 64)
+        }
+    }
+    n
+}
+
+@private_kernel
+fn poll_thread(p: u64) -> u64 noalloc {
+    let state = rt.borrow(DirectPoll, p)
+    let r = p + bytes[DirectPoll]
+    let pair = [state.descriptor | (1 << 32), rt.load64(r + 496) | (1 << 32)]
+    let mut live = true
+    while live {
+        let rc = c.hirsel_core_host_poll(rt.ptr(pair), 2, 0xffffffff)
+        if rc == (0 - 4) {
+            live = true
+        } else if rt.sys_errno(rc) != 0 {
+            stop(102)
+        } else if rt.load16(rt.ptr(pair) + 14) != 0 {
+            live = false
+        } else {
+            lock(p)
+            let mut n = poll_batch(p)
+            while n == 64 {
+                unlock(p)
+                lock(p)
+                n = poll_batch(p)
+            }
+            unlock(p)
+        }
+    }
+    0
+}
+
+@private_kernel
+fn poll_destroy(p: u64) noalloc {
+    let state = rt.borrow(DirectPoll, p)
+    let r = p + bytes[DirectPoll]
+    if rt.load64(r + 496) != 0xffffffffffffffff {
+        let interrupted = c.hirsel_core_reactor_interrupt(r, true)
+        if state.thread != 0 && c.pthread_join(state.thread, 0) != 0i32 {
+            stop(102)
+        }
+        let closed = c.hirsel_core_host_close(rt.load64(r + 496))
+    }
+    let rc = c.hirsel_core_reactor_stop(r)
+    if rc != 0 {
+        stop(102)
+    }
+    let out = rt.stack_alloc(2560, 8)
+    while c.hirsel_core_reactor_pending(r) != 0 {
+        let count = c.hirsel_core_reactor_turn(r, out, 64, 1)
+        if count > 64 {
+            stop(102)
+        }
+    }
+    if c.hirsel_core_reactor_destroy(r) != 0 {
+        stop(102)
+    }
+    unmap(p, state.size)
+}
+
+@private_kernel
+fn poll_open(location: u64, mode: u64) -> u64 noalloc {
+    let capacity = 4095
+    let size = bytes[DirectPoll] + c.hirsel_core_reactor_bytes(capacity)
+    let p = pages(size)
+    let state = rt.borrow_mut(DirectPoll, p)
+    let r = p + bytes[DirectPoll]
+    state.size = size
+    let mut rc = c.hirsel_core_reactor_init(r, capacity, mode, 65536)
+    if rc != 0 {
+        unmap(p, size)
+    } else {
+        state.backend = c.hirsel_core_reactor_backend(r)
+        state.descriptor = if state.backend == 1 {
+            rt.load64(r + 120)
+        } else {
+            rt.load64(r + 200)
+        }
+        let fd = c.hirsel_core_reactor_interrupt(r, false)
+        if rt.sys_errno(fd) != 0 {
+            rc = fd
+            rt.store64(r + 496, 0xffffffffffffffff)
+            poll_destroy(p)
+        } else {
+            rt.store64(r + 496, fd)
+            rt.atomic_store64(location, p, Release)
+        }
+    }
+    rc
+}
+
+// Trusted archive hook. Mode 3 only observes. No process-global setting
+// or guest-visible launch field is consulted or modified.
+@private_kernel
+pub fn hirsel_core_direct_reactor(ctx: u64, mode: u64, out: u64) -> u64 noalloc {
+    let location = poll_location(ctx)
+    lock(location - 8)
+    let mut rc = 0
+    if mode > 3 {
+        rc = 0 - 22
+    } else if rt.atomic_load64(location, Acquire) == 0 {
+        rc = if mode == 3 {
+            0 - 2
+        } else {
+            poll_open(location, mode)
+        }
+    }
+    let p = rt.atomic_load64(location, Acquire)
+    if rc == 0 {
+        lock(p)
+        if (mode == 1 || mode == 2) && rt.load64(p + bytes[DirectPoll] + 176) != mode {
+            rc = 0 - 16
+        }
+        if out != 0 {
+            rt.copy(out, p + rt.offset_of(DirectPoll, backend), 48)
+        }
+        unlock(p)
+    }
+    unlock(location - 8)
+    rc
+}
+
+@private_kernel
+fn poll_register(
+    ctx: u64,
+    ticket: u64,
+    fd: u64,
+    action: u64,
+    queue_ptr: u64,
+    member: u64,
+) -> u64 noalloc {
+    let location = poll_location(ctx)
+    let mut rc = 0
+    if rt.atomic_load64(location, Acquire) == 0 {
+        rc = hirsel_core_direct_reactor(ctx, 0, 0)
+    }
+    if rc == 0 {
+        let p = rt.atomic_load64(location, Acquire)
+        let r = p + bytes[DirectPoll]
+        let state = rt.borrow_mut(DirectPoll, p)
+        let w = rt.borrow_mut(IoTicket, ticket)
+        lock(p)
+        if w.token == 0 && w.previous == 0 {
+            state.token = state.token + 1
+            rc = c.hirsel_core_reactor_submit(r, state.token, action, fd, ticket, 0, 0)
+            if rc == 0 {
+                w.token = state.token
+                w.owner = if queue_ptr == 0 {
+                    ctx
+                } else {
+                    rt.load64(ctx + 520)
+                }
+                w.queue = queue_ptr
+                w.member = member
+                state.fd = fd
+                state.identity = rt.load64(c.hirsel_core_reactor_find(r, state.token, 8))
+                state.submitted = state.submitted + 1
+                let n = poll_batch(p)
+                if state.thread == 0 && w.token != 0 {
+                    let err = c.pthread_create(
+                        p + rt.offset_of(DirectPoll, thread),
+                        0,
+                        poll_thread,
+                        p,
+                    )
+                    if err != 0i32 {
+                        state.thread = 0
+                        poll_detach(p, ticket)
+                        rc = 0 - rt.u64(err)
+                    }
+                }
+            }
+        }
+        unlock(p)
+    }
+    rc
+}
+
+@private_kernel
+fn poll_detach(p: u64, ticket: u64) noalloc {
+    let w = rt.borrow_mut(IoTicket, ticket)
+    if w.token != 0 {
+        let r = p + bytes[DirectPoll]
+        let slot = c.hirsel_core_reactor_find(r, w.token, 8)
+        // The terminal record remains reactor-owned. Detach the borrow
+        // before issuing cancellation, including if the event is ready.
+        rt.store64(slot + 32, 0)
+        let rc = c.hirsel_core_reactor_cancel(r, w.token)
+        if rc != 0 {
+            stop(102)
+        }
+        w.token = 0
+        let n = poll_batch(p)
+    }
+    poll_unlink(ticket)
+}
+
+@private_kernel
+pub fn hirsel_core_io_unwatch(ctx: u64, ticket: u64) noalloc {
+    let p = rt.atomic_load64(poll_location(ctx), Acquire)
+    if p != 0 {
+        lock(p)
+        poll_detach(p, ticket)
+        unlock(p)
+    }
+}
+
+@private_kernel
+pub fn hirsel_core_io_watch(
+    ctx: u64,
+    ticket: u64,
+    fd: u64,
+    action: u64,
+    inbox: u64,
+    member: u64,
+) -> u64 noalloc {
+    poll_register(ctx, ticket, fd, action, inbox, member)
+}
+
+@private_kernel
+pub fn hirsel_core_io_take(ctx: u64, inbox: u64, refresh: bool) -> u64 noalloc {
+    let p = rt.atomic_load64(poll_location(ctx), Acquire)
+    let mut member = 0
+    if p != 0 {
+        lock(p)
+        if refresh {
+            let n = poll_batch(p)
+        }
+        let ticket = rt.load64(inbox)
+        if ticket != 0 {
+            member = rt.load64(ticket + rt.offset_of(IoTicket, member))
+            poll_unlink(ticket)
+        }
+        unlock(p)
+    }
+    member
+}
+
+// A UDP group shares an fd. A sibling can consume its readiness and
+// enqueue the packet for this member before the kernel watch is armed.
+// The queue holds a weak ticket only while this member is waiting.
+@private_kernel
+pub fn hirsel_core_io_queued(ctx: u64, group: u64) noalloc {
+    let p = rt.atomic_load64(poll_location(ctx), Acquire)
+    if p != 0 {
+        lock(p)
+        let ticket = rt.load64(group + 16)
+        if ticket != 0 {
+            let w = rt.borrow_mut(IoTicket, ticket)
+            w.result = 1
+            signal_predicate(w.owner, ticket)
+        }
+        unlock(p)
+    }
+}
+
+@private_kernel
+pub fn hirsel_core_io_wait(
+    ctx: u64,
+    fd: u64,
+    action: u64,
+    clock: u64,
+    deadline: u64,
+    group: u64,
+) -> u64 noalloc {
+    let ticket = rt.stack_alloc(bytes[IoTicket], 8)
+    rt.zero(ticket, bytes[IoTicket])
+    let mut rc = poll_register(ctx, ticket, fd, action, 0, 0)
+    if rc == 0 {
+        let p = rt.atomic_load64(poll_location(ctx), Acquire)
+        if group != 0 {
+            lock(p)
+            rt.store64(group + 16, ticket)
+            if rt.atomic_load64(group + 8, Acquire) != 0 {
+                rt.store64(ticket + rt.offset_of(IoTicket, result), 1)
+                rt.atomic_store64(ticket, 1, Release)
+            }
+            unlock(p)
+        }
+        let virtual = if clock == 0 || clock == 3 {
+            0
+        } else {
+            virtual_clock(ctx, clock)
+        }
+        let timer = rt.stack_alloc(16, 8)
+        if virtual != 0 {
+            arm(virtual, timer, deadline)
+        }
+        while rt.atomic_load64(ticket, Acquire) == 0
+            && hirsel_core_cancel_visible(ctx) == 0u8
+            && (virtual == 0 || rt.atomic_load64(virtual + 56, Acquire) == 0)
+            && (clock == 0 || clock_read(ctx, clock, 11u8) < deadline) {
+            park_predicate(ctx, ticket, virtual, deadline)
+        }
+        if virtual != 0 {
+            retire(virtual, timer)
+        }
+        lock(p)
+        if group != 0 {
+            rt.store64(group + 16, 0)
+        }
+        poll_detach(p, ticket)
+        rc = rt.load64(ticket + rt.offset_of(IoTicket, result))
+        unlock(p)
+    }
+    rc
+}

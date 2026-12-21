@@ -12,24 +12,105 @@ fn shared_again(n: u64) -> bool noalloc {
     n == (0 - 4) || n == (0 - 11) || (apple() && n == (0 - 35))
 }
 
+// Live socket readiness arrives through the inbox. The unit alone
+// maintains the active list, including local and provider-owned watches.
 @private_kernel
-fn shared_ready(fd: u64, events: u64) -> bool noalloc {
-    let row = rt.stack_alloc(8, 8)
-    rt.store64(row, fd | (events << 32))
-    let rc = c.hirsel_core_host_poll(row, 1, 0)
-    rc == 1 && (rt.load16(row + 6) & (events | 56)) != 0
+fn shared_track(at: u64) noalloc {
+    let m = rt.borrow_mut(Member, at)
+    if m.active_link == 0 {
+        let head = m.set + rt.offset_of(ReceiveSet, active)
+        m.active_next = rt.load64(head)
+        m.active_link = head
+        if m.active_next != 0 {
+            rt.store64(
+                m.active_next + rt.offset_of(Member, active_link),
+                at + rt.offset_of(Member, active_next),
+            )
+        }
+        rt.store64(head, at)
+    }
 }
 
-// Preserve the first observation until consumed. After a successful take
-// a still-hot socket goes behind the other ready readers.
+@private_kernel
+fn shared_untrack(at: u64) noalloc {
+    let m = rt.borrow_mut(Member, at)
+    if m.active_link != 0 {
+        rt.store64(m.active_link, m.active_next)
+        if m.active_next != 0 {
+            rt.store64(m.active_next + rt.offset_of(Member, active_link), m.active_link)
+        }
+        m.active_link = 0
+        m.active_next = 0
+    }
+}
+
+@private_kernel
+fn shared_arm(ctx: u64, at: u64) -> u64 noalloc {
+    let m = rt.borrow(Member, at)
+    let watch = at + rt.offset_of(Member, watch)
+    let mut rc = 0
+    if m.port != 0 {
+        shared_track(at)
+        c_void.hirsel_core_shared_pending(ctx)
+    } else {
+        let eligible = if m.kind == 1 {
+            m.credit != 0 && m.ended != 2
+        } else {
+            m.blocked != 0
+        }
+        if m.ready != 0 || (m.kind == 2 && (m.flags & 0x303) != 0) {
+            shared_track(at)
+        } else {
+            shared_untrack(at)
+        }
+        if !eligible {
+            c_void.hirsel_core_io_unwatch(ctx, watch)
+        } else if m.ready == 0 {
+            rc = c.hirsel_core_io_watch(
+                ctx,
+                watch,
+                m.fd,
+                m.kind,
+                m.set + rt.offset_of(ReceiveSet, inbox),
+                at,
+            )
+        }
+    }
+    rc
+}
+
+// Preserve the first observation until consumed. Re-arming a hot reader
+// after a take puts its next observation behind those already queued.
 @private_kernel
 fn shared_refresh(ctx: u64, p: u64) -> bool noalloc {
     let s = rt.borrow(ReceiveSet, p)
-    let mut link = p + rt.offset_of(ReceiveSet, members)
-    let mut at = s.members
+    let inbox = p + rt.offset_of(ReceiveSet, inbox)
+    let mut count = 0
+    let mut draining = true
+    while draining && count < 64 {
+        let member = c.hirsel_core_io_take(ctx, inbox, count == 0)
+        if member == 0 {
+            draining = false
+        } else {
+            let item = rt.borrow_mut(Member, member)
+            let watch = member + rt.offset_of(Member, watch)
+            item.ready = rt.load64(watch)
+            let err = rt.sys_errno(rt.load64(watch + 72))
+            if err != 0 {
+                item.error = net_error(err).error
+            }
+            shared_track(member)
+            count = count + 1
+        }
+    }
+    if count == 64 {
+        c_void.hirsel_core_shared_pending(ctx)
+    }
+    let mut at = s.active
     let mut any = false
     while at != 0 {
         let m = rt.borrow_mut(Member, at)
+        let next = m.active_next
         if m.call != 0 {
             shared_collect(at)
         }
@@ -42,39 +123,26 @@ fn shared_refresh(ctx: u64, p: u64) -> bool noalloc {
         } else if m.kind == 1 {
             due = m.credit != 0
                 && m.ended != 2
-                && (
-                    due
-                        || m.error != 0
-                        || m.ended == 1
-                        || (
-                            if m.port != 0 {
-                                m.call == 0
-                            } else {
-                                shared_ready(m.fd, 1)
-                            }
-                        )
-                )
-        } else if m.port == 0 {
-            if (m.flags & 0x303) != 0 {
-                drain_stamps(ctx, p, at)
-            }
-            due = due || (m.blocked != 0 && shared_ready(m.fd, 4))
+                && (due || m.error != 0 || m.ended == 1 || (m.port != 0 && m.call == 0))
+        } else if m.port == 0 && (m.flags & 0x303) != 0 {
+            drain_stamps(ctx, p, at)
+            c_void.hirsel_core_shared_pending(ctx)
         }
         if !due {
             m.ready = 0
+            if !retired && (m.kind == 3 || m.call != 0) {
+                c_void.hirsel_core_shared_pending(ctx)
+            }
         } else {
             if m.ready == 0 {
                 m.ready = c.hirsel_core_dest_id()
             }
             any = true
         }
-        // The inbox replaced or cleaned its watch, or a send spent the reservation.
         if retired {
-            shared_release_member(ctx, p, link, false)
-        } else {
-            link = at
+            shared_release_member(ctx, p, member_link(p, 3, m.key), false)
         }
-        at = rt.load64(link)
+        at = next
     }
     any || s.stamps != 0
 }
@@ -94,10 +162,12 @@ pub fn hirsel_core_shared_poll(ctx: u64, finish: bool) noalloc {
             shared_close(ctx, link)
         } else {
             let s = rt.borrow_mut(ReceiveSet, p)
-            if shared_refresh(ctx, p)
-                && s.armed != 0
-                && c.hirsel_core_shared_note(s.sender, s.note) {
-                s.armed = 0
+            if shared_refresh(ctx, p) && s.armed != 0 {
+                if c.hirsel_core_shared_note(s.sender, s.note) {
+                    s.armed = 0
+                } else {
+                    c_void.hirsel_core_shared_pending(ctx)
+                }
             }
             link = p
         }
@@ -107,7 +177,7 @@ pub fn hirsel_core_shared_poll(ctx: u64, finish: bool) noalloc {
 @private_kernel
 fn shared_next(p: u64, reads: bool, after: u64) -> u64 noalloc {
     let s = rt.borrow(ReceiveSet, p)
-    let mut at = s.members
+    let mut at = s.active
     let mut first = 0
     let mut order = 0xffffffffffffffff
     while at != 0 {
@@ -116,7 +186,7 @@ fn shared_next(p: u64, reads: bool, after: u64) -> u64 noalloc {
             first = at
             order = m.ready
         }
-        at = m.next
+        at = m.active_next
     }
     first
 }
@@ -140,6 +210,9 @@ fn shared_writable(ctx: u64, p: u64) -> Outcome noalloc {
         m.ready = 0
         m.blocked = 0
         m.committed = 0
+        if m.kind == 2 && m.port == 0 && (m.flags & 0x303) == 0 {
+            shared_untrack(at)
+        }
         if m.kind == 3 {
             let taken = c.hirsel_core_shared_local(ctx, 20, m.local, 0)
             if m.half == 21 {
@@ -153,14 +226,7 @@ fn shared_writable(ctx: u64, p: u64) -> Outcome noalloc {
 @private_kernel
 fn selectable(p: u64) -> bool noalloc {
     let s = rt.borrow(ReceiveSet, p)
-    let mut at = s.members
-    let mut valid = true
-    while valid && at != 0 {
-        let m = rt.borrow(Member, at)
-        valid = m.kind != 1 || (m.bounded != 0 && m.port == 0)
-        at = m.next
-    }
-    valid
+    s.unselectable == 0
 }
 
 @private_kernel
@@ -186,7 +252,14 @@ fn shared_hints(p: u64, buf: u64, used: u64, room: u64) -> Outcome noalloc {
 }
 
 @private_kernel
-fn shared_piece(ctx: u64, at: u64, buf: u64, used: u64, spare: u64, stamp: u64) -> Outcome noalloc {
+fn shared_consume(
+    ctx: u64,
+    at: u64,
+    buf: u64,
+    used: u64,
+    spare: u64,
+    stamp: u64,
+) -> Outcome noalloc {
     let m = rt.borrow_mut(Member, at)
     let room = shared_min(spare, m.credit)
     let dst = rt.load64(buf) + used
@@ -230,6 +303,21 @@ fn shared_piece(ctx: u64, at: u64, buf: u64, used: u64, spare: u64, stamp: u64) 
         rt.store64(buf + 8, used + n)
         result(m.key, 0, n)
     }
+}
+
+@private_kernel
+fn shared_piece(ctx: u64, at: u64, buf: u64, used: u64, spare: u64, stamp: u64) -> Outcome noalloc {
+    let answer = shared_consume(ctx, at, buf, used, spare, stamp)
+    let rc = shared_arm(ctx, at)
+    if rc != 0 {
+        // Preserve the committed read. Report a failed rearm on the next take.
+        let m = rt.borrow_mut(Member, at)
+        m.error = net_error(rt.sys_errno(rc)).error
+        m.ready = c.hirsel_core_dest_id()
+        shared_track(at)
+        c_void.hirsel_core_shared_pending(ctx)
+    }
+    answer
 }
 
 @private_kernel
