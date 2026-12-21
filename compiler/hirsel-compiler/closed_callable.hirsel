@@ -62,11 +62,12 @@ type Indices {
     // A list of declared elements: its storage row, and that row's element layout.
     owned_items: Map[u32, Fixed],
     storage_layouts: Map[u32, u32],
-    // A storage row whose elements are node pointers: payload row and edge.
-    storage_nodes: Map[u32, (u32, u8)],
+    // A storage row whose elements are node pointers: payload type, edge, and octets flag.
+    storage_nodes: Map[u32, (u32, u8, bool)],
     release: u32,
     work: u32,
     work_codes: Map[u32, bool],
+    limit_functions: Map[u32, bool],
     byte_uses: Map[u32, ByteUses],
     rows: List[RowOrigin],
     functions: List[u32],
@@ -368,7 +369,11 @@ fn check_holder_reads(
         } else if normal
             && (
                 kind == check.MAP_GET
-                    || kind == check.MAP_CALL && c.target[site] == check.MAP_OP_CONTAINS
+                    || kind == check.MAP_CALL
+                        && (
+                            c.target[site] == check.MAP_OP_CONTAINS
+                                || c.target[site] == check.MAP_OP_REMOVE
+                        )
             ) {
             if k == check.low(args) && held_map(c, t) {
                 held_payload(c, t)
@@ -451,6 +456,7 @@ fn indices(
         release: check.NONE,
         work: check.NONE,
         work_codes: map.new(),
+        limit_functions: map.new(),
         byte_uses: map.new(),
         rows: [Reserved, Reserved],
         functions: ir.empty_list(),
@@ -645,9 +651,16 @@ fn index_graph(
     if ids.normal {
         // A closure body has its own slots and cannot see the caller's
         // frame obligation, even for a scoped borrow.
-        for id in graph.lifted {
+        for k in 0u64 .. list.len(graph.lifted) {
+            let id = graph.lifted[k]
             for key in c.lifted[int.widen(id)].captures {
                 let _ = ir.map_remove(mut ids.byte_uses, key)
+            }
+            let parent = graph.literal_origins[k].0
+            if option.is_some(ir.map_get(ids.limit_functions, ids.functions[int.widen(parent)])) {
+                if let Some(number) = row_for(ids.signatures, c.lifted[int.widen(id)].ty) {
+                    ir.map_insert(mut ids.limit_functions, number, true)
+                }
             }
         }
     }
@@ -730,11 +743,19 @@ fn index_expression(
         Repeat(..) => {
             ids.work = 0
         },
+        Bound(..) => {
+            ir.map_insert(mut ids.limit_functions, number, true)
+        },
+        For(
+            pattern: p,
+            ..,
+        ) if ids.normal => include_type(m, c, mut ids, c.pat_ty[int.widen(p.index)])?,
         Call(callee: f, args: args, ..) => {
             // Latest consumes the Arc itself, arc.share lends it, and
             // arc.with_unique borrows it mutably with no implicit payload read.
             let op = latest_op(m, f)
-            let consumed = c.kind[j] == check.HANDLE_TAKE && (op == Some(10u8) || op == Some(12u8))
+            let consumed = c.kind[j] == check.HANDLE_TAKE
+                && (op == Some(3u8) || op == Some(10u8) || op == Some(12u8))
             let arc_direct = c.kind[j] == check.HANDLE_CALL && (op == Some(1u8) || op == Some(2u8))
             let box_direct = c.kind[j] == check.BOX_UNBOX
             if ids.normal && c.kind[j] == check.HANDLE_CALL && op == Some(2u8) {
@@ -742,6 +763,19 @@ fn index_expression(
                 if let types.ArcOf(item) = c.tys[int.widen(c.types[int.widen(first.index)])] {
                     if !empty_type(item) && option.is_none(declared(c, ids, item)) {
                         scalar_pointer(m, c, mut ids, item)?
+                    }
+                }
+            }
+            if ids.normal
+                && (c.kind[j] == check.MAP_CALL || c.kind[j] == check.MAP_INSERT)
+                && (
+                    c.target[j] == check.MAP_OP_UPDATE
+                        || c.target[j] == check.MAP_OP_UPDATE_OR_INSERT
+                ) {
+                let first = check.arg(m, args, 0).value
+                if let Some((_, val_ty)) = types.map_parts(c.tys, c.types[int.widen(first.index)]) {
+                    if !empty_type(val_ty) && option.is_none(declared(c, ids, val_ty)) {
+                        scalar_pointer(m, c, mut ids, val_ty)?
                     }
                 }
             }
@@ -799,7 +833,10 @@ fn index_expression(
     byte_uses(m, c, mut ids.byte_uses, j, ids.normal)
     // A normal clone copies each String of the value into fresh storage.
     if (ids.hook || ids.normal && !types.plain(m, c.tys, c.field_ty, c.types[j]))
-        && c.kind[j] == check.CLONE
+        && (
+            c.kind[j] == check.CLONE
+                || c.kind[j] == check.HANDLE_CALL && check.payload_clone(m, ir.narrow(j))
+        )
         && (ids.normal || c.types[j] == types.STRING) {
         if ids.storage == check.NONE {
             storage_layout(mut ids)
@@ -840,15 +877,27 @@ fn index_expression(
             grows(c.kind[j])
                 || c.kind[j] == check.LIST_INSERT
                 || c.kind[j] == check.INTO_BYTES
+                || c.kind[j] == check.STRING_RESERVE
                 || c.kind[j] == check.LIST_NEW && has_count(m, ir.narrow(j))
         ) {
         storage_layout(mut ids)
     }
-    // A normal lane load points at its first byte through a u8 pointee.
-    if ids.normal && c.kind[j] == check.LANES_CALL {
+    // A normal lane load or hash slice points at a byte through a u8 pointee.
+    if ids.normal
+        && (
+            c.kind[j] == check.LANES_CALL
+                || c.kind[j] == check.XXH3
+                || c.kind[j] == check.DIGEST_BLOCKS
+        ) {
         scalar_pointer(m, c, mut ids, types.U8)?
+        if ids.storage == check.NONE {
+            storage_layout(mut ids)
+        }
+        if c.kind[j] == check.DIGEST_BLOCKS {
+            ids.work = 0
+        }
     }
-    if c.kind[j] == check.FROM_UTF8 {
+    if c.kind[j] == check.FROM_UTF8 || c.kind[j] == check.VIEW_UTF8 {
         let raw = raw_static(mut ids, utf8_automaton())
         ir.map_insert(mut ids.literals, (ir.narrow(j), 0u64), raw)
     }

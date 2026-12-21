@@ -23,7 +23,7 @@ fn scope_tables(
             continue
         }
         let Some(layout) = declared(c, ids, ty) else {
-            return Error(normal_problem(Layout(ty)))
+            return Error(normal_layout_problem(m, c, ty))
         }
         let name = types.type_text(m, c.tys, ty)
         ir.map_insert(
@@ -42,7 +42,7 @@ fn scope_tables(
             continue
         }
         if !environment_callable(c, literal.ty) {
-            return Error(normal_problem(Layout(literal.ty)))
+            return Error(normal_layout_problem(m, c, literal.ty))
         }
         let Some(frame) = ir.map_get(ids.environments, id) else {
             if !owned_callable(c, literal.ty) {
@@ -70,27 +70,30 @@ fn scope_tables(
             if empty_type(t) {
                 continue
             }
-            // A captured aggregate local points at its data row, a plain fn
-            // value at its code row.
-            let code = if types.callable_scope(c.tys, t) == Some(source.syntax.PLAIN) {
-                code_row(ids, t)
-            } else {
-                None
-            }
+            // A captured aggregate local points at its data row, a plain fn or
+            // StaticFn value at its code or descriptor row.
+            let code = frame_code(c, ids, t)
             let (pt, scalar) = if let Some(row) = code {
-                (row, CODE_CAPTURE)
+                (
+                    row,
+                    if option.is_some(row_for(ids.descriptor_rows, t)) {
+                        DESCRIPTOR_CAPTURE
+                    } else {
+                        CODE_CAPTURE
+                    },
+                )
             } else if let Some(pt) = ir.map_get(ids.pointers, t) {
                 let Ok(scalar) = tag(t) else {
-                    return Error(normal_problem(Layout(t)))
+                    return Error(normal_layout_problem(m, c, t))
                 }
                 (ir.dup(pt), scalar)
             } else if let Some(layout) = declared(c, ids, t) {
                 if option.is_none(map.get(ids.data, layout.row)) {
-                    return Error(normal_problem(Layout(t)))
+                    return Error(normal_layout_problem(m, c, t))
                 }
                 (layout.row, DATA_CAPTURE)
             } else {
-                return Error(normal_problem(Layout(t)))
+                return Error(normal_layout_problem(m, c, t))
             }
             let mut written = false
             for local in literal.writes {
@@ -119,6 +122,8 @@ const DATA_CAPTURE: u8 = 255
 // A captured plain fn value. The wide frame follows it with the callable's
 // signature and the data digest of each aggregate row it names.
 const CODE_CAPTURE: u8 = 254
+
+const DESCRIPTOR_CAPTURE: u8 = 253
 
 fn scope_env(scopes: ScopeTables, n: u32) -> u32 {
     if let Some(row) = ir.map_get(scopes.env, n) {
@@ -187,8 +192,17 @@ fn wide_scope_signature(
             }
             continue
         }
+        if let Some(row) = code_row(ids, ty) {
+            let Some((kind, _)) = normal_code_type(ids, row) else {
+                return Error(normal_site_problem("wide_scope_signature.code_param", t))
+            }
+            ir.put_word_le(mut out, 4u32)
+            ir.put_word_le(mut out, int.widen::[u8, u32](kind))
+            captured_signature(c, ids, mut out, row)?
+            continue
+        }
         let Ok(k) = tag(field_carrier(ids, ty)) else {
-            return Error(normal_problem(Layout(t)))
+            return Error(normal_site_problem("wide_scope_signature.param", t))
         }
         let scalar: u32 = int.widen(k)
         if sig.modes[i] == source.syntax.MUT {
@@ -211,9 +225,17 @@ fn wide_scope_signature(
     }
     if empty_type(sig.result) {
         ir.put_word_le(mut out, 0u64)
+    } else if let Some(row) = code_row(ids, result) {
+        let Some((kind, _)) = normal_code_type(ids, row) else {
+            return Error(normal_site_problem("wide_scope_signature.code_result", sig.result))
+        }
+        ir.put_word_le(mut out, 1u64)
+        ir.put_word_le(mut out, 4u32)
+        ir.put_word_le(mut out, int.widen::[u8, u32](kind))
+        captured_signature(c, ids, mut out, row)?
     } else {
         let Ok(k) = tag(result) else {
-            return Error(normal_problem(Layout(sig.result)))
+            return Error(normal_site_problem("wide_scope_signature.result", sig.result))
         }
         ir.put_word_le(mut out, 1u64)
         for v in [0u32, 0, int.widen::[u8, u32](k)] {
@@ -330,7 +352,7 @@ fn scope_wire(
                         if k == DATA_CAPTURE {
                             ir.put_bytes(mut out, inline.as_list(data_digest(c, ids, row)?))
                         }
-                        if k == CODE_CAPTURE {
+                        if k == CODE_CAPTURE || k == DESCRIPTOR_CAPTURE {
                             captured_signature(c, ids, mut out, row)?
                         }
                         break
@@ -351,17 +373,12 @@ fn captured_signature(
     let Some((_, number)) = normal_code_type(ids, row) else {
         return Error("missing captured code signature")
     }
-    if number < ids.direct || int.widen(number - ids.direct) >= list.len(ids.callables) {
+    if number < ids.direct
+        || int.widen(number - ids.direct) >= list.len(ids.callables) + list.len(ids.extra) {
         return Error("missing captured code signature")
     }
     let mut rows = numbering()
-    wide_scope_signature(
-        c,
-        ids,
-        mut out,
-        ids.callables[int.widen(number - ids.direct)].1,
-        mut rows,
-    )?
+    wide_scope_signature(c, ids, mut out, code_signature(ids, number), mut rows)?
     for r in rows.order {
         ir.put_bytes(mut out, inline.as_list(data_digest(c, ids, r)?))
     }
@@ -396,7 +413,7 @@ fn normal_shape(
     } else {
         let shape = match map.get(p.scopes.shapes, row) {
             Some(s) => ir.dup(s),
-            None => return Error(normal_problem(Layout(row))),
+            None => return Error(normal_site_problem("normal_shape", row)),
         }
         let data = scope_wire(c, ids, mut p, shape, expand)?
         if expand {

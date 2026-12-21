@@ -118,7 +118,7 @@ fn word_at(mut w: Writer, base: u32, at: u32, t: u32) -> Result[u32, Issue] {
     ir.put_bytes3(mut w.addresses, 0u8, 0, tag(t)?)
     op(mut w, 11)
     id(mut w, dst)
-    byte(mut w, 0)
+    scoped_failure(mut w)
     Ok(dst)
 }
 
@@ -354,11 +354,11 @@ fn allocate_sequence(
     } else {
         None
     }
-    if let Some((payload, edge)) = node {
+    if let Some((payload, edge, is_octets)) = node {
         // Node elements are the node pointers the list names.
         byte(mut w, 9)
         byte(mut w, edge)
-        id(mut w, payload)
+        id(mut w, storage_node_row(ids, payload, is_octets))
     } else if let Some(row) = elements {
         // Declared elements name their layout instead of a scalar tag.
         byte(mut w, 1)
@@ -479,6 +479,47 @@ fn reserve_sequence(
     row: u32,
     item: Fixed,
 ) -> Result[(), Issue] {
+    let _ = reserve_sequence_core(mut w, ids, ptr, width, row, item, false)?
+    Ok(())
+}
+
+fn try_reserve_sequence(
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    ptr: u32,
+    width: u32,
+    row: u32,
+    item: Fixed,
+    dst: u32,
+) -> Result[(), Issue] {
+    let (requested, left, done) = reserve_sequence_core(mut w, ids, ptr, width, row, item, true)?
+    let finish = block(mut w)
+    set_case(mut w, dst, 1)
+    let cap_at = field_place(c, ids, mut w, dst, 1, 0, types.CAPACITY)?
+    let req_at = field_place(c, ids, mut w, cap_at, 0, 0, types.U64)?
+    write(mut w, req_at, requested)
+    let avail_at = field_place(c, ids, mut w, cap_at, 0, 1, types.U64)?
+    write(mut w, avail_at, left)
+    end(mut w, 64)
+    edge(mut w, finish)
+    start(mut w, done, 0)
+    set_case(mut w, dst, 0)
+    end(mut w, 64)
+    edge(mut w, finish)
+    start(mut w, finish, 0)
+    Ok(())
+}
+
+fn reserve_sequence_core(
+    mut w: Writer,
+    ids: Indices,
+    ptr: u32,
+    width: u32,
+    row: u32,
+    item: Fixed,
+    fallible: bool,
+) -> Result[(u32, u32, u32), Issue] {
     let base = declared_place(mut w, 1, ptr, row)
     let n = header_word(mut w, base, 1)?
     let old = if row == 0 {
@@ -487,7 +528,12 @@ fn reserve_sequence(
         header_word(mut w, base, 2)?
     }
     let (needed, over) = arithmetic(mut w, 0, n, width, true)?
-    let lacks = binary(mut w, source.syntax.GT, types.U64, needed, old)?
+    let lacks = if fallible || w.normal {
+        let gt = binary(mut w, source.syntax.GT, types.U64, needed, old)?
+        combine(mut w, 8, types.BOOL, over, gt)?
+    } else {
+        binary(mut w, source.syntax.GT, types.U64, needed, old)?
+    }
     let growth = block(mut w)
     let done = block(mut w)
     split(mut w, lacks, growth, done)
@@ -589,12 +635,16 @@ fn reserve_sequence(
     let requested = register(mut w, types.U64)?
     let left = register(mut w, types.U64)?
     w.here = int.widen(refused)
+    w.terminated = false
     id(mut w, 2)
     id(mut w, requested)
     id(mut w, left)
     id(mut w, 0)
     w.count = 12
     w.instructions = 0
+    if fallible {
+        return Ok((requested, left, done))
+    }
     end(mut w, 69)
     byte(mut w, 4)
     id(mut w, requested)
@@ -605,7 +655,7 @@ fn reserve_sequence(
         byte(mut w, 0)
     }
     start(mut w, done, 0)
-    Ok(())
+    Ok((check.NONE, check.NONE, check.NONE))
 }
 
 fn populate_bytes(
@@ -827,4 +877,233 @@ fn bytes_literal(
         byte(mut w, 1)
     }
     Ok(address_of(mut w, dst, 0))
+}
+
+fn require_in_bounds(mut w: Writer, ok: u32) {
+    let pass = block(mut w)
+    let bad = block(mut w)
+    split(mut w, ok, pass, bad)
+    start(mut w, bad, 0)
+    end(mut w, 69)
+    byte(mut w, 1)
+    failure_edge(mut w)
+    start(mut w, pass, 0)
+}
+
+fn ptr_runtime_call(
+    mut w: Writer,
+    op_code: u8,
+    r0: u32,
+    r1: u32,
+    r2: u32,
+    args: List[u32],
+    result: u32,
+) {
+    op(mut w, 17)
+    byte(mut w, 7)
+    byte(mut w, op_code)
+    id(mut w, r0)
+    id(mut w, r1)
+    id(mut w, r2)
+    id(mut w, ir.narrow(list.len(args)))
+    for v in args {
+        byte(mut w, 0)
+        id(mut w, v)
+    }
+    if result == check.NONE {
+        id(mut w, 0)
+    } else {
+        id(mut w, 1)
+        id(mut w, result)
+    }
+    byte(mut w, 0)
+}
+
+fn hash_call(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    x: source.syntax.ExprId,
+    args: source.syntax.Range,
+) -> Result[u32, Issue] {
+    let i: u64 = int.widen(x.index)
+    let kind = c.kind[i]
+    let mark = list.len(w.owned_text)
+    if kind == check.XXH3 {
+        let which = c.target[i]
+        if which == check.XXH3_SHORT || which == check.XXH3_SHORT_INLINE {
+            let input_expr = check.arg(m, args, 0).value
+            let input_ty = c.types[int.widen(input_expr.index)]
+            let input_ptr = expression(m, c, ids, mut w, input_expr)?
+            let (data_ptr, data_row, n) = if which == check.XXH3_SHORT {
+                let base = declared_place(mut w, 1, input_ptr, 0)
+                let len = header_word(mut w, base, 1)?
+                (map_data_pointer(mut w, ids, base), ids.storage, len)
+            } else {
+                let Some(layout) = declared(c, ids, input_ty) else {
+                    return Error(Layout(input_ty))
+                }
+                let len = expression(m, c, ids, mut w, check.arg(m, args, 1).value)?
+                (input_ptr, layout.row, len)
+            }
+            step(mut w)
+            let max = literal(mut w, types.U64, 240)?
+            let fits = binary(mut w, source.syntax.LE, types.U64, n, max)?
+            require_in_bounds(mut w, fits)
+            let res = register(mut w, types.U64)?
+            ptr_runtime_call(mut w, 38, data_row, 0, 0, [data_ptr, n], res)
+            release_text(mut w, mark)
+            return Ok(res)
+        }
+        let acc_expr = check.arg(m, args, 0).value
+        let acc_ty = c.types[int.widen(acc_expr.index)]
+        let Some(acc_layout) = declared(c, ids, acc_ty) else {
+            return Error(Layout(acc_ty))
+        }
+        let acc_base = mutable_place(m, c, ids, mut w, acc_expr)?
+        let state = address_of(mut w, acc_base, acc_layout.row)
+        let input_expr = check.arg(m, args, 1).value
+        let input_ty = c.types[int.widen(input_expr.index)]
+        let input_ptr = expression(m, c, ids, mut w, input_expr)?
+        let secret_expr = check.arg(m, args, 2).value
+        let secret_ty = c.types[int.widen(secret_expr.index)]
+        let Some(secret_layout) = declared(c, ids, secret_ty) else {
+            return Error(Layout(secret_ty))
+        }
+        let secret_ptr = expression(m, c, ids, mut w, secret_expr)?
+        let blocks = which == check.XXH3_BLOCKS
+        let offset = if blocks {
+            literal(mut w, types.U64, 0)?
+        } else {
+            expression(m, c, ids, mut w, check.arg(m, args, 3).value)?
+        }
+        step(mut w)
+        let (data_ptr, data_row, count) = if which == check.XXH3_STRIPE {
+            let Some(il) = declared(c, ids, input_ty) else {
+                return Error(Layout(input_ty))
+            }
+            (input_ptr, il.row, literal(mut w, types.U64, 1)?)
+        } else {
+            let base = declared_place(mut w, 1, input_ptr, 0)
+            let n = header_word(mut w, base, 1)?
+            let mask = literal(
+                mut w,
+                types.U64,
+                if blocks {
+                    1023u64
+                } else {
+                    63u64
+                },
+            )?
+            let tail = binary(mut w, source.syntax.BIT_AND, types.U64, n, mask)?
+            let zero = literal(mut w, types.U64, 0)?
+            let whole = binary(mut w, source.syntax.EQ, types.U64, tail, zero)?
+            require_in_bounds(mut w, whole)
+            let shift = literal(
+                mut w,
+                types.U64,
+                if blocks {
+                    10u64
+                } else {
+                    6u64
+                },
+            )?
+            let cnt = binary(mut w, source.syntax.SHR, types.U64, n, shift)?
+            (map_data_pointer(mut w, ids, base), ids.storage, cnt)
+        }
+        let (from_ptr, from_row) = if blocks {
+            (secret_ptr, secret_layout.row)
+        } else {
+            let end_off = literal(mut w, types.U64, 128)?
+            let valid = binary(mut w, source.syntax.LE, types.U64, offset, end_off)?
+            require_in_bounds(mut w, valid)
+            let (room, _) = arithmetic(mut w, 1, end_off, offset, false)?
+            let shift3 = literal(mut w, types.U64, 3)?
+            let more = binary(mut w, source.syntax.SHR, types.U64, room, shift3)?
+            let one = literal(mut w, types.U64, 1)?
+            let (windows, _) = arithmetic(mut w, 0, more, one, false)?
+            let fits = binary(mut w, source.syntax.LE, types.U64, count, windows)?
+            require_in_bounds(mut w, fits)
+            let u8_row = pointee(c, ids, types.U8)?
+            let from_addr = raw_byte(mut w, secret_ptr, offset, types.U8)?
+            (address_of(mut w, from_addr, u8_row), u8_row)
+        }
+        let rt_op: u8 = if blocks {
+            152u8
+        } else {
+            39u8
+        }
+        ptr_runtime_call(
+            mut w,
+            rt_op,
+            acc_layout.row,
+            data_row,
+            from_row,
+            [state, data_ptr, from_ptr, count],
+            check.NONE,
+        )
+        release_text(mut w, mark)
+        return Ok(check.NONE)
+    }
+    if c.target[i] != check.DIGEST_SHA256 {
+        return Error(Expression(x.index))
+    }
+    let state_expr = check.arg(m, args, 0).value
+    let state_ty = c.types[int.widen(state_expr.index)]
+    let Some(state_layout) = declared(c, ids, state_ty) else {
+        return Error(Layout(state_ty))
+    }
+    let state_base = mutable_place(m, c, ids, mut w, state_expr)?
+    let state = address_of(mut w, state_base, state_layout.row)
+    let input_expr = check.arg(m, args, 1).value
+    let input_ty = c.types[int.widen(input_expr.index)]
+    let input_ptr = expression(m, c, ids, mut w, input_expr)?
+    if kind == check.DIGEST_BLOCK {
+        let Some(il) = declared(c, ids, input_ty) else {
+            return Error(Layout(input_ty))
+        }
+        step(mut w)
+        let one = literal(mut w, types.U64, 1)?
+        ptr_runtime_call(
+            mut w,
+            17,
+            state_layout.row,
+            il.row,
+            0,
+            [state, input_ptr, one],
+            check.NONE,
+        )
+        release_text(mut w, mark)
+        return Ok(check.NONE)
+    }
+    let at_val = expression(m, c, ids, mut w, check.arg(m, args, 2).value)?
+    let count = expression(m, c, ids, mut w, check.arg(m, args, 3).value)?
+    step(mut w)
+    let base = declared_place(mut w, 1, input_ptr, 0)
+    let n = header_word(mut w, base, 1)?
+    let starts = binary(mut w, source.syntax.LE, types.U64, at_val, n)?
+    require_in_bounds(mut w, starts)
+    let (room, _) = arithmetic(mut w, 1, n, at_val, false)?
+    let shift6 = literal(mut w, types.U64, 6)?
+    let whole = binary(mut w, source.syntax.SHR, types.U64, room, shift6)?
+    let fits = binary(mut w, source.syntax.LE, types.U64, count, whole)?
+    require_in_bounds(mut w, fits)
+    let units = binary(mut w, source.syntax.SHL, types.U64, count, shift6)?
+    work_steps(mut w, ids, units, 8, 1)?
+    let zero = literal(mut w, types.U64, 0)?
+    let has = binary(mut w, source.syntax.NE, types.U64, count, zero)?
+    let run = block(mut w)
+    let done = block(mut w)
+    split(mut w, has, run, done)
+    start(mut w, run, 0)
+    let u8_row = pointee(c, ids, types.U8)?
+    let at_place = word_at(mut w, base, at_val, types.U8)?
+    let data_ptr = address_of(mut w, at_place, u8_row)
+    ptr_runtime_call(mut w, 17, state_layout.row, u8_row, 0, [state, data_ptr, count], check.NONE)
+    end(mut w, 64)
+    edge(mut w, done)
+    start(mut w, done, 0)
+    release_text(mut w, mark)
+    Ok(check.NONE)
 }

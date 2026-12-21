@@ -17,6 +17,8 @@ type Prepared: plain {
     size: u32,
     writer: u32,
     raw: bool,
+    hex: bool,
+    hex_bytes: u32,
     before: u32,
     text_len: u32,
 }
@@ -47,12 +49,18 @@ fn prepare_piece(
     let mut value = input
     let mut writer = check.NONE
     let mut raw = false
+    let mut hex = false
+    let mut hex_bytes = check.NONE
     let mut before = check.NONE
     let mut text_len = check.NONE
     let size = match view part {
         check.FormatLiteral(data) => {
             raw = !tail
-            if tail { string_length(mut w, ids, input)? } else { literal(mut w, types.U64, list.len(data))? }
+            if tail {
+                string_length(mut w, ids, input)?
+            } else {
+                literal(mut w, types.U64, list.len(data))?
+            }
         },
         check.FormatField(value: x, render: render) => match view render {
             check.FormatText => string_length(mut w, ids, value)?,
@@ -95,7 +103,15 @@ fn prepare_piece(
                 } else {
                     convert_format_word(mut w, input, types.U64, 5)?
                 }
-                let mode = literal(mut w, types.BOOL, if fixed { 1u64 } else { 0u64 })?
+                let mode = literal(
+                    mut w,
+                    types.BOOL,
+                    if fixed {
+                        1u64
+                    } else {
+                        0u64
+                    },
+                )?
                 let digits = literal(mut w, types.U64, p)?
                 value = render_call(c, ids, mut w, f, [bits, mode, digits])?
                 writer = b
@@ -116,10 +132,47 @@ fn prepare_piece(
                 writer = b
                 binary(mut w, source.syntax.ADD, types.U64, text_len, padding)?
             },
-            check.FormatHex(_) => return Error(Expression(x.index)),
+            check.FormatHex(_) => {
+                if tail {
+                    return Error(Expression(x.index))
+                }
+                hex = true
+                let ft = c.types[int.widen(x.index)]
+                let n = if let Some((_, count)) = types.inline_parts(c.tys, ft) {
+                    let Some(layout) = declared(c, ids, ft) else {
+                        return Error(Layout(ft))
+                    }
+                    let lo = literal(mut w, types.U64, 0)?
+                    let hi = literal(mut w, types.U64, count)?
+                    let dst = declared_slot(mut w, 0, 24)
+                    let base = declared_place(mut w, 1, value, layout.row)
+                    op(mut w, 52)
+                    id(mut w, dst)
+                    byte(mut w, 2)
+                    id(mut w, base)
+                    id(mut w, lo)
+                    id(mut w, hi)
+                    value = address_of(mut w, dst, 0)
+                    hi
+                } else {
+                    let src = declared_place(mut w, 1, value, 0)
+                    header_word(mut w, src, 1)?
+                }
+                hex_bytes = n
+                binary(mut w, source.syntax.ADD, types.U64, n, n)?
+            },
         },
     }
-    Ok(Prepared(value: value, size: size, writer: writer, raw: raw, before: before, text_len: text_len))
+    Ok(Prepared(
+        value: value,
+        size: size,
+        writer: writer,
+        raw: raw,
+        hex: hex,
+        hex_bytes: hex_bytes,
+        before: before,
+        text_len: text_len,
+    ))
 }
 
 fn invariant(mut w: Writer, fits: u32) {
@@ -148,7 +201,7 @@ fn raw_byte(mut w: Writer, ptr: u32, offset: u32, ty: u32) -> Result[u32, Issue]
     ir.put_bytes3(mut w.addresses, 0u8, 0, tag(ty)?)
     op(mut w, 11)
     id(mut w, dst)
-    byte(mut w, 0)
+    scoped_failure(mut w)
     Ok(dst)
 }
 
@@ -182,6 +235,38 @@ fn copy_piece(
     Ok(())
 }
 
+fn write_hex_digit(
+    ids: Indices,
+    mut w: Writer,
+    header: u32,
+    offset: u32,
+    nib: u32,
+) -> Result[(), Issue] {
+    let cap = byte_capacity(mut w, ids, header)?
+    let fits = binary(mut w, source.syntax.LT, types.U64, offset, cap)?
+    invariant(mut w, fits)
+    let base = declared_place(mut w, 1, header, ids.text)
+    let dst = word_at(mut w, base, offset, types.U8)?
+    let ten = literal(mut w, types.U8, 10)?
+    let small = binary(mut w, source.syntax.LT, types.U8, nib, ten)?
+    let low = block(mut w)
+    let high = block(mut w)
+    let done = block(mut w)
+    split(mut w, small, low, high)
+    start(mut w, low, 0)
+    let base_zero = literal(mut w, types.U8, 48)?
+    let d0 = binary(mut w, source.syntax.ADD, types.U8, nib, base_zero)?
+    write(mut w, dst, d0)
+    end(mut w, 64)
+    edge(mut w, done)
+    start(mut w, high, 0)
+    let base_a = literal(mut w, types.U8, 87)?
+    let d1 = binary(mut w, source.syntax.ADD, types.U8, nib, base_a)?
+    write(mut w, dst, d1)
+    jump_to(mut w, done)
+    Ok(())
+}
+
 fn write_piece(
     c: check.Checked,
     ids: Indices,
@@ -191,6 +276,26 @@ fn write_piece(
     p: Prepared,
     zero: u32,
 ) -> Result[(), Issue] {
+    if p.hex {
+        let done = block(mut w)
+        let mut j = range_head(mut w, zero, p.hex_bytes, done)?
+        let src = declared_place(mut w, 1, p.value, 0)
+        let elem = word_at(mut w, src, j.result, types.U8)?
+        let b = read(mut w, elem, types.U8)?
+        let four = literal(mut w, types.U8, 4)?
+        let mask = literal(mut w, types.U8, 15)?
+        let hi = binary(mut w, source.syntax.SHR, types.U8, b, four)?
+        let lo = binary(mut w, source.syntax.BIT_AND, types.U8, b, mask)?
+        let (doubled, _) = arithmetic(mut w, 0, j.result, j.result, false)?
+        let (off0, _) = arithmetic(mut w, 0, at, doubled, false)?
+        write_hex_digit(ids, mut w, header, off0, hi)?
+        let one = literal(mut w, types.U64, 1)?
+        let (off1, _) = arithmetic(mut w, 0, off0, one, false)?
+        write_hex_digit(ids, mut w, header, off1, lo)?
+        advance(mut w, mut j, one)?
+        start(mut w, done, 0)
+        return Ok(())
+    }
     if p.writer == check.NONE {
         return copy_piece(ids, mut w, header, at, p, zero)
     }
@@ -260,6 +365,14 @@ fn formatted(
                     if c.kind[k] != check.LOCAL && c.kind[k] != check.FIELD && !w.terminated {
                         ir.push(mut w.owned_text, value)
                     }
+                } else if let check.FormatHex(_) = view render {
+                    let ft = c.types[int.widen(v.index)]
+                    if !w.terminated
+                        && option.is_none(types.inline_parts(c.tys, ft))
+                        && fresh_owner_expr(m, c, ids, v, false) {
+                        bind_row(mut w.owned_rows, value, 0)
+                        ir.push(mut w.owned_text, value)
+                    }
                 }
                 value
             },
@@ -291,7 +404,11 @@ fn formatted(
         split(mut w, fits, write, done)
         start(mut w, write, 0)
         for p in parts {
-            let writer = if p.writer == check.NONE { put } else { p.writer }
+            let writer = if p.writer == check.NONE {
+                put
+            } else {
+                p.writer
+            }
             let _ = render_call(c, ids, mut w, writer, [tail, p.value])?
         }
         jump_to(mut w, done)
@@ -326,7 +443,14 @@ fn formatted(
     Ok(header)
 }
 
-fn copy_range(ids: Indices, mut w: Writer, dst: u32, at: u32, from: u32, count: u32) -> Result[(), Issue] {
+fn copy_range(
+    ids: Indices,
+    mut w: Writer,
+    dst: u32,
+    at: u32,
+    from: u32,
+    count: u32,
+) -> Result[(), Issue] {
     let to = word_at(mut w, dst, at, types.U8)?
     copy_steps(mut w, ids, count)?
     op(mut w, 24)
@@ -390,9 +514,12 @@ fn byte_slice(
     let k = check.low(args)
     let x = m.args[k].value
     let t = c.types[int.widen(x.index)]
-    let Some(layout) = declared(c, ids, t) else { return Error(Layout(t)) }
+    let Some(layout) = declared(c, ids, t) else {
+        return Error(Layout(t))
+    }
     // A projected inline aggregate lends the field place to the slice.
-    let src = if c.kind[int.widen(x.index)] == check.FIELD && option.is_some(types.inline_parts(c.tys, t)) {
+    let src = if c.kind[int.widen(x.index)] == check.FIELD
+        && option.is_some(types.inline_parts(c.tys, t)) {
         let field = operand(m, c, ids, mut w, x)?
         address_of(mut w, field, layout.row)
     } else {
@@ -429,7 +556,100 @@ fn byte_slice(
     Ok(address_of(mut w, dst, 0))
 }
 
-fn check_boundary(mut w: Writer, base: u32, pos: u32, len: u32, fail_block: u32) -> Result[(), Issue] {
+fn append_inline_call(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    args: source.syntax.Range,
+) -> Result[u32, Issue] {
+    let k = check.low(args)
+    let dst_expr = m.args[k].value
+    let src_expr = m.args[k + 1].value
+    let src_ty = c.types[int.widen(src_expr.index)]
+    let Some((_, count)) = types.inline_parts(c.tys, src_ty) else {
+        return Error(Layout(src_ty))
+    }
+    let Some(layout) = declared(c, ids, src_ty) else {
+        return Error(Layout(src_ty))
+    }
+    let mark = list.len(w.owned_text)
+    let dst_ptr = expression(m, c, ids, mut w, dst_expr)?
+    let src = if c.kind[int.widen(src_expr.index)] == check.FIELD {
+        let field = operand(m, c, ids, mut w, src_expr)?
+        address_of(mut w, field, layout.row)
+    } else {
+        expression(m, c, ids, mut w, src_expr)?
+    }
+    let lo = expression(m, c, ids, mut w, m.args[k + 2].value)?
+    let hi = expression(m, c, ids, mut w, m.args[k + 3].value)?
+    step(mut w)
+    let size = literal(mut w, types.U64, count)?
+    let ordered = binary(mut w, source.syntax.LE, types.U64, lo, hi)?
+    let within = binary(mut w, source.syntax.LE, types.U64, hi, size)?
+    let valid_range = combine(mut w, 7, types.BOOL, ordered, within)?
+    let mut j = Join(
+        block: block(mut w),
+        result: register(mut w, types.BOOL)?,
+        scalar: true,
+        site: check.NONE,
+        bytes: false,
+        row: check.NONE,
+    )
+    let in_range = block(mut w)
+    let out_range = block(mut w)
+    split(mut w, valid_range, in_range, out_range)
+    start(mut w, out_range, 0)
+    let no_val = literal(mut w, types.BOOL, 0)?
+    leg(mut w, mut j, no_val)?
+    start(mut w, in_range, 0)
+    let (span, _) = arithmetic(mut w, 1, hi, lo, false)?
+    let dst_base = declared_place(mut w, 1, dst_ptr, 0)
+    let len = header_word(mut w, dst_base, 1)?
+    let cap = header_word(mut w, dst_base, 2)?
+    let (room, _) = arithmetic(mut w, 1, cap, len, false)?
+    let fits = binary(mut w, source.syntax.LE, types.U64, span, room)?
+    let do_copy = block(mut w)
+    let no_room = block(mut w)
+    split(mut w, fits, do_copy, no_room)
+    start(mut w, no_room, 0)
+    let no_room_val = literal(mut w, types.BOOL, 0)?
+    leg(mut w, mut j, no_room_val)?
+    start(mut w, do_copy, 0)
+    let zero = literal(mut w, types.U64, 0)?
+    let nonempty = binary(mut w, source.syntax.NE, types.U64, span, zero)?
+    let copy_b = block(mut w)
+    let ok_b = block(mut w)
+    split(mut w, nonempty, copy_b, ok_b)
+    start(mut w, copy_b, 0)
+    let view_slot = declared_slot(mut w, 0, 24)
+    let src_base = declared_place(mut w, 1, src, layout.row)
+    op(mut w, 52)
+    id(mut w, view_slot)
+    byte(mut w, 2)
+    id(mut w, src_base)
+    id(mut w, lo)
+    id(mut w, hi)
+    let from = word_at(mut w, view_slot, zero, types.U8)?
+    copy_range(ids, mut w, dst_base, len, from, span)?
+    let (next_len, _) = arithmetic(mut w, 0, len, span, false)?
+    let len_place = place(mut w, 2, dst_base, Some(1), types.U64)?
+    write(mut w, len_place, next_len)
+    jump_to(mut w, ok_b)
+    let yes_val = literal(mut w, types.BOOL, 1)?
+    leg(mut w, mut j, yes_val)?
+    let res = resume(mut w, j)
+    release_text(mut w, mark)
+    Ok(res)
+}
+
+fn check_boundary(
+    mut w: Writer,
+    base: u32,
+    pos: u32,
+    len: u32,
+    fail_block: u32,
+) -> Result[(), Issue] {
     let inside = binary(mut w, source.syntax.LT, types.U64, pos, len)?
     let inspect = block(mut w)
     let ok = block(mut w)

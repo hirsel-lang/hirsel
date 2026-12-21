@@ -335,11 +335,20 @@ fn plan_storage(
 
 // A Cell owns one box. Reading or replacing a plain payload must copy
 // the former value before another operation can mutate the same cell.
-fn node_payload_row(c: check.Checked, ids: Indices, item: u32) -> u32 {
-    if let Some(layout) = declared(c, ids, item) {
-        return layout.row
+fn storage_node_row(ids: Indices, item: u32, is_octets: bool) -> u32 {
+    if is_octets {
+        return 0u32
     }
-    scalar_row(ids, item)
+    if !empty_type(item) {
+        if let Some(layout) = ir.map_get(ids.fixed, item) {
+            return layout.row
+        }
+    }
+    scalar_row(ids, field_carrier(ids, item))
+}
+
+fn node_payload_row(c: check.Checked, ids: Indices, item: u32) -> u32 {
+    storage_node_row(ids, item, octets(c, item))
 }
 
 fn payload_price(
@@ -456,19 +465,37 @@ fn cell_call(
         // Its first argument is the mutable payload, never the holder.
         let arg = check.arg(m, args, 1).value
         let function = check.arg(m, args, 2).value
-        if !types.plain(m, c.tys, c.field_ty, sig.params[1]) {
-            return Error(Layout(sig.params[1]))
+        let arg_ty = sig.params[1]
+        let value = if owned_callable(c, arg_ty) && c.kind[int.widen(arg.index)] == check.LOCAL {
+            move_callable(m, c, ids, mut w, arg, check.NONE)?
+        } else {
+            expression(m, c, ids, mut w, arg)?
         }
-        let value = expression(m, c, ids, mut w, arg)?
+        if w.terminated {
+            release_text(mut w, mark)
+            return Ok(check.NONE)
+        }
+        let arg_mark = list.len(w.owned_text)
+        let owned_arg = !types.plain(m, c.tys, c.field_ty, arg_ty)
+            && c.kind[int.widen(arg.index)] != check.LOCAL
+        if owned_arg {
+            if let Some(arg_layout) = declared(c, ids, arg_ty) {
+                bind_row(mut w.owned_rows, value, arg_layout.row)
+                ir.push(mut w.owned_text, value)
+            }
+        }
         let (kind, callee, signature) = callback_target(m, c, ids, mut w, sig.params[2], function)?
         step(mut w)
         let node = holder_word(mut w, first, node_ty, false)
         let payload = declared_place(mut w, 1, node, row)
-        let pointer = if option.is_some(layout) {
+        let pointer = if option.is_some(layout) || empty_type(item) {
             address_of(mut w, payload, row)
         } else {
             let at = field_place(c, ids, mut w, payload, 0, 0, item)?
             address_of(mut w, at, pointee(c, ids, item)?)
+        }
+        if owned_arg {
+            ir.truncate(mut w.owned_text, arg_mark)
         }
         let call_sig = view ids.callables[int.widen(signature - ids.direct)].1
         let result = prepared_call(
@@ -527,7 +554,7 @@ fn cell_call(
         if replacement != check.NONE {
             transfer(mut w, payload, replacement)
         }
-    } else {
+    } else if !empty_type(item) {
         let at = field_place(c, ids, mut w, payload, 0, 0, item)?
         if !make {
             result = read(mut w, at, item)?
@@ -556,5 +583,507 @@ fn cell_call(
     } else {
         release_text(mut w, mark)
     }
+    Ok(result)
+}
+
+fn isolate_expr(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    x: source.syntax.ExprId,
+    args: source.syntax.Range,
+    output: u32,
+) -> Result[u32, Issue] {
+    let t = c.types[int.widen(x.index)]
+    let types.ResultOf(ok: inner_ty, err: err_ty) = c.tys[int.widen(t)] else {
+        return Error(Layout(t))
+    }
+    let types.ResultOf(ok: r_ty, err: _) = c.tys[int.widen(inner_ty)] else {
+        return Error(Layout(inner_ty))
+    }
+    let Some(layout) = declared(c, ids, t) else {
+        return Error(Layout(t))
+    }
+    let callee_expr = check.arg(m, args, 0).value
+    let ft = c.types[int.widen(callee_expr.index)]
+    let (kind, callee, signature) = callback_target(m, c, ids, mut w, ft, callee_expr)?
+    let sig = view ids.callables[int.widen(signature - ids.direct)].1
+    let dst = if output == check.NONE {
+        declared_slot(mut w, layout.row, layout.size)
+    } else {
+        output
+    }
+    let entered = register(mut w, types.BOOL)?
+    let avail = register(mut w, types.U64)?
+    op(mut w, 17)
+    byte(mut w, 4)
+    byte(mut w, 27)
+    id(mut w, 0)
+    id(mut w, 2)
+    id(mut w, entered)
+    id(mut w, avail)
+    byte(mut w, 0)
+    let admitted = block(mut w)
+    let refused = block(mut w)
+    let caught = block(mut w)
+    let done = block(mut w)
+    split(mut w, entered, admitted, refused)
+    start(mut w, refused, 0)
+    set_case(mut w, dst, 1)
+    let cap_place = field_place(c, ids, mut w, dst, 1, 0, err_ty)?
+    let cell_cost = literal(mut w, types.U64, 32)?
+    task_capacity(c, ids, mut w, cap_place, cell_cost, avail)?
+    end(mut w, 64)
+    edge(mut w, done)
+    start(mut w, admitted, 0)
+    let prev_cleanup = w.call_cleanup
+    w.call_cleanup = caught
+    let val = prepared_call(
+        m,
+        c,
+        ids,
+        mut w,
+        kind,
+        callee,
+        signature,
+        sig,
+        source.syntax.Range(start: 0, len: 0),
+        ir.empty_list(),
+        check.NONE,
+    )?
+    w.call_cleanup = prev_cleanup
+    if !w.terminated {
+        op(mut w, 17)
+        byte(mut w, 4)
+        byte(mut w, 28)
+        id(mut w, 0)
+        id(mut w, 0)
+        byte(mut w, 0)
+        set_case(mut w, dst, 0)
+        let inner_place = field_place(c, ids, mut w, dst, 0, 0, inner_ty)?
+        set_case(mut w, inner_place, 0)
+        if !empty_type(r_ty) {
+            let ok_place = field_place(c, ids, mut w, inner_place, 0, 0, r_ty)?
+            if let Some(rl) = declared(c, ids, r_ty) {
+                let src = declared_place(mut w, 1, val, rl.row)
+                transfer(mut w, ok_place, src)
+            } else {
+                write(mut w, ok_place, val)
+            }
+        }
+        end(mut w, 64)
+        edge(mut w, done)
+    }
+    start(mut w, caught, 0)
+    let causes = pointer(mut w, CAUSE_TOKEN)
+    op(mut w, 17)
+    byte(mut w, 7)
+    byte(mut w, 29)
+    id(mut w, CAUSE_TOKEN)
+    id(mut w, 0)
+    id(mut w, 0)
+    id(mut w, 0)
+    id(mut w, 1)
+    id(mut w, causes)
+    failure_edge(mut w)
+    set_case(mut w, dst, 0)
+    let err_inner = field_place(c, ids, mut w, dst, 0, 0, inner_ty)?
+    set_case(mut w, err_inner, 1)
+    let cause_field = pointer_case(mut w, err_inner, 1, CAUSE_TOKEN)
+    write(mut w, cause_field, causes)
+    end(mut w, 64)
+    edge(mut w, done)
+    start(mut w, done, 0)
+    Ok(address_of(mut w, dst, layout.row))
+}
+
+fn fail_causes_expr(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    args: source.syntax.Range,
+) -> Result[u32, Issue] {
+    let arg = check.arg(m, args, 0).value
+    let ptr = expression(m, c, ids, mut w, arg)?
+    if c.kind[int.widen(arg.index)] == check.LOCAL {
+        clear_move_flag(mut w, c.target[int.widen(arg.index)])
+    }
+    let handle = token_handle(mut w, ptr, CAUSE_TOKEN)
+    op(mut w, 17)
+    byte(mut w, 7)
+    byte(mut w, 153)
+    id(mut w, CAUSE_TOKEN)
+    id(mut w, 0)
+    id(mut w, 0)
+    id(mut w, 1)
+    byte(mut w, 0)
+    id(mut w, handle)
+    id(mut w, 0)
+    failure_edge(mut w)
+    end(mut w, 68)
+    Ok(check.NONE)
+}
+
+fn same_words_expr(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    x: source.syntax.ExprId,
+    args: source.syntax.Range,
+    output: u32,
+) -> Result[u32, Issue] {
+    let i: u64 = int.widen(x.index)
+    let t = c.types[i]
+    let a = check.arg(m, args, 0).value
+    let src = c.types[int.widen(a.index)]
+    let mark = list.len(w.owned_text)
+    let v = expression(m, c, ids, mut w, a)?
+    if w.terminated {
+        release_text(mut w, mark)
+        return Ok(check.NONE)
+    }
+    if src == types.STRING && octets(c, t) {
+        lend_text(m, mut w, a, v)
+        step(mut w)
+        if w.normal {
+            // A slice gives the byte view its own header. Keep the
+            // source pointer typed as String throughout the loan.
+            let base = declared_place(mut w, 1, v, ids.text)
+            let lo = literal(mut w, types.U64, 0)?
+            let hi = header_word(mut w, base, 1)?
+            let dst = declared_slot(mut w, 0, 24)
+            op(mut w, 52)
+            id(mut w, dst)
+            byte(mut w, 2)
+            id(mut w, base)
+            id(mut w, lo)
+            id(mut w, hi)
+            return Ok(address_of(mut w, dst, 0))
+        }
+        // string.as_bytes is a fresh view of the same carrier.
+        let at = declared_place(mut w, 1, v, 0)
+        return Ok(address_of(mut w, at, 0))
+    }
+    if c.kind[i] == check.SAME_WORDS {
+        if let types.OptionViewOf(payload: elem, tuple_views: false) = c.tys[int.widen(src)] {
+            if let types.OptionOf(dest_elem) = c.tys[int.widen(t)] {
+                if elem == dest_elem && types.plain(m, c.tys, c.field_ty, elem) {
+                    step(mut w)
+                    let out = option_copied(c, ids, mut w, src, t, elem, v, output)?
+                    release_text(mut w, mark)
+                    return Ok(out)
+                }
+            }
+        }
+    }
+    step(mut w)
+    let char_word = c.kind[i] == check.SAME_WORDS && src == types.CHAR && t == types.U32
+    if !char_word && (!types.is_integer(src) || !types.is_integer(t)) {
+        return Error(Expression(x.index))
+    }
+    let dst = register(mut w, t)?
+    op(mut w, 7)
+    id(mut w, dst)
+    byte(mut w, 0)
+    id(mut w, v)
+    byte(
+        mut w,
+        if c.kind[i] == check.TRUNCATE {
+            1u8
+        } else {
+            0u8
+        },
+    )
+    release_text(mut w, mark)
+    Ok(dst)
+}
+
+fn option_copied(
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    src_ty: u32,
+    out_ty: u32,
+    elem: u32,
+    v: u32,
+    output: u32,
+) -> Result[u32, Issue] {
+    let Some(src_layout) = declared(c, ids, src_ty) else {
+        return Error(Layout(src_ty))
+    }
+    let Some(dst_layout) = declared(c, ids, out_ty) else {
+        return Error(Layout(out_ty))
+    }
+    let dst = if output == check.NONE {
+        declared_slot(mut w, dst_layout.row, dst_layout.size)
+    } else {
+        output
+    }
+    let some_b = block(mut w)
+    let none_b = block(mut w)
+    let done = block(mut w)
+    tag_test(mut w, v, src_layout.row, 1, some_b, none_b)?
+    start(mut w, some_b, 0)
+    set_case(mut w, dst, 1)
+    if !empty_type(elem) {
+        let from = declared_place(mut w, 1, v, src_layout.row)
+        let part = get_field(c, ids, mut w, from, 1, 0, elem)?
+        let at = field_place(c, ids, mut w, dst, 1, 0, elem)?
+        if let Some(child) = declared(c, ids, elem) {
+            let source = declared_place(mut w, 1, part, child.row)
+            transfer(mut w, at, source)
+        } else {
+            write(mut w, at, part)
+        }
+    }
+    end(mut w, 64)
+    edge(mut w, done)
+    start(mut w, none_b, 0)
+    set_case(mut w, dst, 0)
+    end(mut w, 64)
+    edge(mut w, done)
+    start(mut w, done, 0)
+    Ok(address_of(mut w, dst, dst_layout.row))
+}
+
+fn log_op(m: source.syntax.Module, f: source.syntax.ExprId) -> Option[u8] {
+    let target = match source.syntax.expr(m, f) {
+        source.syntax.Explicit(callee: value, ..) => value,
+        _ => f,
+    }
+    let source.syntax.Field(base: q, name: n) = source.syntax.expr(m, target) else {
+        return None
+    }
+    let module_tok = match source.syntax.expr(m, q) {
+        source.syntax.Name(token: t) => t,
+        source.syntax.Field(name: t, ..) => t,
+        _ => return None,
+    }
+    if !check.spelled(m, module_tok, "log") {
+        return None
+    }
+    if check.spelled(m, n, "new") {
+        return Some(0u8)
+    }
+    if check.spelled(m, n, "append") {
+        return Some(1u8)
+    }
+    if check.spelled(m, n, "finish") {
+        return Some(2u8)
+    }
+    None
+}
+
+fn log_call(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    x: source.syntax.ExprId,
+    args: source.syntax.Range,
+    output: u32,
+    op_kind: u8,
+) -> Result[u32, Issue] {
+    let log_ty = if op_kind == 0 {
+        c.types[int.widen(x.index)]
+    } else {
+        c.types[int.widen(check.arg(m, args, 0).value.index)]
+    }
+    let Some(log_layout) = declared(c, ids, log_ty) else {
+        return Error(Layout(log_ty))
+    }
+    let fields = layout_fields(m, c, log_ty, 0)
+    if list.len(fields) != 1 {
+        return Error(Layout(log_ty))
+    }
+    let cell_ty = fields[0]
+    let types.CellOf(list_ty) = c.tys[int.widen(cell_ty)] else {
+        return Error(Layout(cell_ty))
+    }
+    let types.ListOf(item_ty) = c.tys[int.widen(list_ty)] else {
+        return Error(Layout(list_ty))
+    }
+    let Some(cell_layout) = declared(c, ids, cell_ty) else {
+        return Error(Layout(cell_ty))
+    }
+    let Some(list_layout) = declared(c, ids, list_ty) else {
+        return Error(Layout(list_ty))
+    }
+    let node_ty = cell_layout.row + 1
+    let list_row = node_payload_row(c, ids, list_ty)
+    if op_kind == 0 {
+        step(mut w)
+        let empty_ptr = empty_sequence(mut w, check.NONE, list_layout.row)
+        let empty_place = declared_place(mut w, 1, empty_ptr, list_layout.row)
+        let (_, price) = payload_price(m, c, list_ty)?
+        let node = allocate_node(mut w, node_ty, list_row, list_layout.size, price, 2)?
+        let payload = declared_place(mut w, 1, node, list_row)
+        transfer(mut w, payload, empty_place)
+        let dst = if output == check.NONE {
+            declared_slot(mut w, log_layout.row, log_layout.size)
+        } else {
+            output
+        }
+        let cell_at = field_place(c, ids, mut w, dst, 0, 0, cell_ty)?
+        let field = pointer_field(mut w, 2, cell_at, 0, node_ty)
+        write(mut w, field, node)
+        return Ok(address_of(mut w, dst, log_layout.row))
+    }
+    let arg0 = check.arg(m, args, 0).value
+    let mark = list.len(w.owned_text)
+    if op_kind == 2 {
+        let log_val = expression(m, c, ids, mut w, arg0)?
+        if w.terminated {
+            release_text(mut w, mark)
+            return Ok(check.NONE)
+        }
+        if c.kind[int.widen(arg0.index)] == check.LOCAL {
+            clear_move_flag(mut w, c.target[int.widen(arg0.index)])
+        }
+        bind_row(mut w.owned_rows, log_val, log_layout.row)
+        ir.push(mut w.owned_text, log_val)
+        step(mut w)
+        let log_place = declared_place(mut w, 1, log_val, log_layout.row)
+        let cell_place = field_place(c, ids, mut w, log_place, 0, 0, cell_ty)?
+        let node = holder_word(mut w, cell_place, node_ty, true)
+        let payload = declared_place(mut w, 1, node, list_row)
+        let dst = if output == check.NONE {
+            declared_slot(mut w, list_layout.row, list_layout.size)
+        } else {
+            output
+        }
+        transfer(mut w, dst, payload)
+        let (_, price) = payload_price(m, c, list_ty)?
+        let charge = literal(mut w, types.U64, price)?
+        op(mut w, 20)
+        id(mut w, node)
+        id(mut w, charge)
+        ir.truncate(mut w.owned_text, mark)
+        return Ok(address_of(mut w, dst, list_layout.row))
+    }
+    let log_place = operand(m, c, ids, mut w, arg0)?
+    if w.terminated {
+        release_text(mut w, mark)
+        return Ok(check.NONE)
+    }
+    let arg1 = check.arg(m, args, 1).value
+    let item_mark = list.len(w.owned_text)
+    if scalar_list(c, ids, list_ty) {
+        let elem_val = expression(m, c, ids, mut w, arg1)?
+        if w.terminated {
+            release_text(mut w, mark)
+            return Ok(check.NONE)
+        }
+        step(mut w)
+        let cell_place = field_place(c, ids, mut w, log_place, 0, 0, cell_ty)?
+        let node = holder_word(mut w, cell_place, node_ty, false)
+        let list_place = declared_place(mut w, 1, node, list_row)
+        let list_ptr = address_of(mut w, list_place, list_layout.row)
+        let one = literal(mut w, types.U64, 1)?
+        let storage = sequence_item(ids, list_ty)
+        reserve_sequence(mut w, ids, list_ptr, one, list_layout.row, storage)?
+        let base = declared_place(mut w, 1, list_ptr, list_layout.row)
+        let old = header_word(mut w, base, 1)?
+        let cap = if list_layout.row == 0 {
+            byte_capacity(mut w, ids, list_ptr)?
+        } else {
+            header_word(mut w, base, 2)?
+        }
+        let next = range_end(mut w, old, one, cap, false)?
+        let to = scalar_element_place(c, ids, mut w, base, old, item_ty)?
+        write(mut w, to, elem_val)
+        let size = place(mut w, 2, base, Some(1), types.U64)?
+        write(mut w, size, next)
+        release_text(mut w, mark)
+        return Ok(check.NONE)
+    }
+    let Some(storage) = ir.map_get(ids.owned_items, list_ty) else {
+        return Error(Layout(list_ty))
+    }
+    let src = element_input(m, c, ids, mut w, arg1)?
+    if w.terminated {
+        release_text(mut w, mark)
+        return Ok(check.NONE)
+    }
+    step(mut w)
+    let cell_place = field_place(c, ids, mut w, log_place, 0, 0, cell_ty)?
+    let node = holder_word(mut w, cell_place, node_ty, false)
+    let list_place = declared_place(mut w, 1, node, list_row)
+    let list_ptr = address_of(mut w, list_place, list_layout.row)
+    let one = literal(mut w, types.U64, 1)?
+    reserve_sequence(mut w, ids, list_ptr, one, list_layout.row, storage)?
+    let base = declared_place(mut w, 1, list_ptr, list_layout.row)
+    let old = header_word(mut w, base, 1)?
+    let at = sequence_place(c, ids, mut w, base, old, item_ty)?
+    if !empty_type(item_ty) {
+        transfer(mut w, at, src)
+    }
+    element_moved(m, c, mut w, arg1, item_mark)
+    let (next, _) = arithmetic(mut w, 0, old, one, false)?
+    let length = place(mut w, 2, base, Some(1), types.U64)?
+    write(mut w, length, next)
+    release_text(mut w, mark)
+    Ok(check.NONE)
+}
+
+fn payload_clone(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    args: source.syntax.Range,
+    t: u32,
+    output: u32,
+) -> Result[u32, Issue] {
+    let input = check.arg(m, args, 0).value
+    if held_payload(c, c.types[int.widen(input.index)]) != t {
+        return Error(Expression(input.index))
+    }
+    let mark = list.len(w.owned_text)
+    let src = holder_payload(m, c, ids, mut w, input)?
+    let result = clone_value(m, c, ids, mut w, t, src, output, input)?
+    release_text(mut w, mark)
+    Ok(result)
+}
+
+fn holder_field(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    x: source.syntax.ExprId,
+    index: u32,
+    t: u32,
+) -> Result[u32, Issue] {
+    let ty = c.types[int.widen(x.index)]
+    let item = held_payload(c, ty)
+    if item == types.NO_TYPE {
+        return Error(Layout(ty))
+    }
+    let Some(layout) = declared(c, ids, ty) else {
+        return Error(Layout(ty))
+    }
+    let plain = types.plain(m, c.tys, c.field_ty, t)
+    let mark = list.len(w.owned_text)
+    let base = borrowed_holder(m, c, ids, mut w, x)?
+    // An owning field stays in the payload. Lend it only from a holder
+    // that outlives this expression.
+    if !plain && (list.len(w.owned_text) != mark || option.is_none(declared(c, ids, t))) {
+        return Error(Layout(t))
+    }
+    let node = holder_word(mut w, base, layout.row + 1, false)
+    let payload = holder_node_payload(c, ids, mut w, ty, node, item)
+    let value = get_field(c, ids, mut w, payload, 0, index, t)?
+    let result = if !plain {
+        value
+    } else if let Some(child) = declared(c, ids, t) {
+        snapshot(mut w, child, value)
+    } else {
+        value
+    }
+    release_text(mut w, mark)
     Ok(result)
 }

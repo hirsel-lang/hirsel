@@ -185,15 +185,46 @@ fn returned_bytes(m: source.syntax.Module, c: check.Checked, body: source.syntax
     }
 }
 
+type ActiveScope: plain {
+    is_step: bool,
+    owned_mark: u64,
+    catch_block: u32,
+}
+
+type Unwind {
+    target: u32,
+    values: List[u32],
+    output: bool,
+    erased_drops: u32,
+    scopes: List[ActiveScope],
+}
+
+fn scoped_failure(mut w: Writer) {
+    if w.normal && !list.is_empty(w.scopes) {
+        failure_edge(mut w)
+    } else {
+        byte(mut w, 0)
+    }
+}
+
 // A returned Bytes local owns the caller's destination from its
 // initialization until the return. Unwinding a call must drop it there.
 fn cleanup_target(mut w: Writer) -> u32 {
     if w.call_cleanup != check.NONE {
         return w.call_cleanup
     }
-    if !list.is_empty(w.owned_text) || w.erased_drops != 0 {
+    if !list.is_empty(w.owned_text) || w.erased_drops != 0 || !list.is_empty(w.scopes) {
         let target = block(mut w)
-        ir.push(mut w.unwinds, (target, ir.dup(w.owned_text), w.output_live, w.erased_drops))
+        ir.push(
+            mut w.unwinds,
+            Unwind(
+                target: target,
+                values: ir.dup(w.owned_text),
+                output: w.output_live,
+                erased_drops: w.erased_drops,
+                scopes: ir.dup(w.scopes),
+            ),
+        )
         return target
     }
     if !w.output_live {
@@ -217,12 +248,79 @@ fn failure_edge(mut w: Writer) {
 }
 
 fn finish_cleanup(mut w: Writer) {
-    while let Some((target, take values, output, erased_drops)) = ir.pop(mut w.unwinds) {
+    while let Some(
+        Unwind(
+            target: target,
+            values: take values,
+            output: output,
+            erased_drops: erased_drops,
+            scopes: take scopes,
+        ),
+    ) = ir.pop(mut w.unwinds) {
         start(mut w, target, 0)
-        let mut i = list.len(values)
-        while i > 0 {
-            i -= 1
-            drop_temporary(mut w, values[i])
+        let mut steps = 0u64
+        for s in scopes {
+            if s.is_step {
+                steps += 1
+            }
+        }
+        let mut cur_val = list.len(values)
+        let mut cur_scope = list.len(scopes)
+        while cur_scope > 0 {
+            let scope = scopes[cur_scope - 1]
+            while cur_val > scope.owned_mark {
+                cur_val -= 1
+                if steps > 0 {
+                    let next_fail = block(mut w)
+                    let mut rest_vals = ir.dup(values)
+                    ir.truncate(mut rest_vals, cur_val)
+                    let mut rest_scopes = ir.dup(scopes)
+                    ir.truncate(mut rest_scopes, cur_scope)
+                    ir.push(
+                        mut w.unwinds,
+                        Unwind(
+                            target: next_fail,
+                            values: take rest_vals,
+                            output: output,
+                            erased_drops: erased_drops,
+                            scopes: take rest_scopes,
+                        ),
+                    )
+                    drop_temporary_fail(mut w, values[cur_val], Some(next_fail))
+                } else {
+                    drop_temporary_fail(mut w, values[cur_val], None)
+                }
+            }
+            cur_scope -= 1
+            if !scope.is_step {
+                op(mut w, 30)
+            } else {
+                let caught = w.registers
+                w.registers += 1
+                ir.put_bytes2(mut w.values, 0u8, 0u8)
+                let site = w.registers
+                w.registers += 1
+                ir.put_bytes2(mut w.values, 0u8, 9u8)
+                op(mut w, 17)
+                byte(mut w, 4)
+                byte(mut w, 32)
+                id(mut w, 0)
+                id(mut w, 2)
+                id(mut w, caught)
+                id(mut w, site)
+                byte(mut w, 0)
+                let cont = block(mut w)
+                end(mut w, 65)
+                id(mut w, caught)
+                one_edge(mut w, scope.catch_block, site)
+                edge(mut w, cont)
+                start(mut w, cont, 0)
+                steps -= 1
+            }
+        }
+        while cur_val > 0 {
+            cur_val -= 1
+            drop_temporary_fail(mut w, values[cur_val], None)
         }
         // A drop of a formal can itself fail. Specializing to a plain
         // value erases the drop, but keeps its unwind continuation.
@@ -331,7 +429,20 @@ fn take_bytes(c: check.Checked, mut w: Writer, x: source.syntax.ExprId) -> Resul
     Ok(())
 }
 
+fn drop_edge(mut w: Writer, fail: Option[u32]) {
+    if let Some(target) = fail {
+        byte(mut w, 1)
+        id(mut w, target)
+    } else {
+        scoped_failure(mut w)
+    }
+}
+
 fn drop_temporary(mut w: Writer, value: u32) {
+    drop_temporary_fail(mut w, value, None)
+}
+
+fn drop_temporary_fail(mut w: Writer, value: u32, fail: Option[u32]) {
     let row = match row_for(w.owned_rows, value) {
         Some(id) => ir.dup(id),
         None => w.text_row,
@@ -359,7 +470,7 @@ fn drop_temporary(mut w: Writer, value: u32) {
         op(mut w, 33)
         id(mut w, at)
         id(mut w, ty)
-        byte(mut w, 0)
+        drop_edge(mut w, fail)
         jump_to(mut w, done)
         return
     }
@@ -382,14 +493,42 @@ fn drop_temporary(mut w: Writer, value: u32) {
         op(mut w, 33)
         id(mut w, at)
         id(mut w, ty)
-        byte(mut w, 0)
+        drop_edge(mut w, fail)
         jump_to(mut w, skip)
         return
     }
     op(mut w, 33)
     id(mut w, at)
     id(mut w, ty)
-    byte(mut w, 0)
+    drop_edge(mut w, fail)
+}
+
+fn exit_scopes(mut w: Writer, owned_mark: u64, scope_mark: u64) {
+    let saved_owned = ir.dup(w.owned_text)
+    let saved_scopes = ir.dup(w.scopes)
+    while list.len(w.scopes) > scope_mark {
+        let scope = w.scopes[list.len(w.scopes) - 1]
+        while list.len(w.owned_text) > scope.owned_mark {
+            let Some(v) = ir.pop(mut w.owned_text) else {
+                break
+            }
+            drop_temporary(mut w, v)
+        }
+        let _ = ir.pop(mut w.scopes)
+        if !scope.is_step {
+            op(mut w, 30)
+        } else {
+            emit_step_leave(mut w)
+        }
+    }
+    while list.len(w.owned_text) > owned_mark {
+        let Some(v) = ir.pop(mut w.owned_text) else {
+            break
+        }
+        drop_temporary(mut w, v)
+    }
+    w.owned_text = take saved_owned
+    w.scopes = take saved_scopes
 }
 
 // A literal or interpolation lent to a call owns its string until the
@@ -412,7 +551,12 @@ fn drop_live_text(mut w: Writer, mark: u64) {
 
 fn release_text(mut w: Writer, mark: u64) {
     if !w.terminated {
-        drop_live_text(mut w, mark)
+        while list.len(w.owned_text) > mark {
+            let Some(v) = ir.pop(mut w.owned_text) else {
+                break
+            }
+            drop_temporary(mut w, v)
+        }
     }
     ir.truncate(mut w.owned_text, mark)
 }
@@ -518,6 +662,164 @@ fn scoped_record(m: source.syntax.Module, c: check.Checked, t: u32) -> bool {
     m.records[int.widen(r)].is_scoped
 }
 
+fn args_fresh_owners(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    args: source.syntax.Range,
+    is_task: bool,
+) -> bool {
+    for k in check.low(args) .. check.high(args) {
+        let arg = m.args[k].value
+        let at = c.types[int.widen(arg.index)]
+        if types.owns(m, c.tys, c.field_ty, at, 0) && !fresh_owner_expr(m, c, ids, arg, is_task) {
+            return false
+        }
+    }
+    true
+}
+
+fn fresh_owner_expr(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    x: source.syntax.ExprId,
+    is_task: bool,
+) -> bool {
+    let i: u64 = int.widen(x.index)
+    let kind = c.kind[i]
+    if kind == check.CLONE
+        || kind == check.LIST_NEW
+        || kind == check.STATIC_TEXT
+        || kind == check.CODE_TYPE_TEXT
+        || kind == check.CALL_VALUE
+        || kind == check.UNWRAP
+        || kind == check.UNWRAP_OR
+        || kind == check.REPLACE
+        || kind == check.LIST_SET
+        || kind == check.LIST_POP
+        || kind == check.BOX_NEW
+        || kind == check.BOX_UNBOX
+        || kind == check.ISOLATE
+        || kind == check.FROM_UTF8
+        || kind == check.MAP_CALL
+        || is_task && (kind == check.HANDLE_TAKE || kind == check.HANDLE_CALL) {
+        return true
+    }
+    if kind == check.LIBRARY_CALL || kind == check.HANDLE_TAKE {
+        if let Call(callee: f, ..) = source.syntax.expr(m, x) {
+            if let Some(op) = log_op(m, f) {
+                if kind == check.LIBRARY_CALL && op == 0 || kind == check.HANDLE_TAKE && op == 2 {
+                    return true
+                }
+            }
+        }
+    }
+    if kind == check.VARIANT || kind == check.RECORD || kind == check.CORE_RECORD {
+        return match source.syntax.expr(m, x) {
+            Call(args: args, ..) => args_fresh_owners(m, c, ids, args, is_task),
+            _ => true,
+        }
+    }
+    if kind == check.FUNCTION {
+        return option.is_none(ir.map_get(ids.view_results, ids.functions[int.widen(c.target[i])]))
+    }
+    if option.is_some(row_for(ids.strings, x.index)) {
+        return true
+    }
+    match source.syntax.expr(m, x) {
+        Moved(mode: mode, ..) => mode == source.syntax.TAKE,
+        Tuple(items: args, ..) => args_fresh_owners(m, c, ids, args, is_task),
+        Elements(..) | Repeat(..) | Format(..) => true,
+        Ascribe(value: v, ..) => fresh_owner_expr(m, c, ids, v, is_task),
+        Bound(body: b, ..) | StepBound(body: b, ..) => fresh_owner_expr(m, c, ids, b, is_task),
+        Block(tail: Some(y), ..) => fresh_owner_expr(m, c, ids, y, is_task),
+        If(yes: y, no: Some(n), ..) => {
+            let y_div = c.types[int.widen(y.index)] == types.NEVER
+            let n_div = c.types[int.widen(n.index)] == types.NEVER
+            (!y_div || !n_div)
+                && (y_div || fresh_owner_expr(m, c, ids, y, is_task))
+                && (n_div || fresh_owner_expr(m, c, ids, n, is_task))
+        },
+        Match(arms: arms, ..) => {
+            let mut live = false
+            for k in check.low(arms) .. check.high(arms) {
+                let body = m.arms[k].body
+                if c.types[int.widen(body.index)] == types.NEVER {
+                    continue
+                }
+                live = true
+                if !fresh_owner_expr(m, c, ids, body, is_task) {
+                    return false
+                }
+            }
+            live
+        },
+        Try(value: v, ..) | TryMap(value: v, ..) => {
+            let j: u64 = int.widen(v.index)
+            if c.kind[j] == check.FUNCTION {
+                option.is_none(ir.map_get(ids.view_results, ids.functions[int.widen(c.target[j])]))
+            } else {
+                c.kind[j] == check.HANDLE_CALL
+                    || c.kind[j] == check.HANDLE_TAKE
+                    || c.kind[j] == check.CALL_VALUE
+                    || c.kind[j] == check.FROM_UTF8
+                    || c.kind[j] == check.CLONE
+                    || c.kind[j] == check.MAP_CALL
+            }
+        },
+        _ => false,
+    }
+}
+
+fn single_owned_owner(m: source.syntax.Module, c: check.Checked, t: u32) -> bool {
+    if task_owner(m, c, t) {
+        return true
+    }
+    if !types.owns(m, c.tys, c.field_ty, t, 0) {
+        return false
+    }
+    match c.tys[int.widen(t)] {
+        types.OptionOf(_) | types.ResultOf(..) | types.BoxOf(_) => true,
+        types.SumOf(_) => {
+            let count = types.tags(m, c.tys, t)
+            for arm in 0u32 .. count {
+                if list.len(types.payload(m, c.tys, c.field_ty, t, arm)) > 1 {
+                    return false
+                }
+            }
+            true
+        },
+        _ => false,
+    }
+}
+
+fn single_owned_temporary(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    x: source.syntax.ExprId,
+) -> bool {
+    let t = c.types[int.widen(x.index)]
+    single_owned_owner(m, c, t) && fresh_owner_expr(m, c, ids, x, true)
+}
+
+fn owned_temporary(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    x: source.syntax.ExprId,
+) -> bool {
+    let t = c.types[int.widen(x.index)]
+    if !types.owns(m, c.tys, c.field_ty, t, 0)
+        || scoped_record(m, c, t)
+        || owned_callable(c, t)
+        || option.is_some(resource_layout(c, ids, t)) {
+        return false
+    }
+    fresh_owner_expr(m, c, ids, x, true)
+}
+
 fn statement(
     m: source.syntax.Module,
     c: check.Checked,
@@ -553,93 +855,54 @@ fn statement(
             // The initializer owns a slot. Keep it live across each loan and
             // use the same guarded drop on normal and unwind paths.
             let kind = c.kind[int.widen(x.index)]
-            let moved = match source.syntax.expr(m, x) {
-                Moved(mode: mode, ..) => mode == source.syntax.TAKE,
-                _ => false,
-            }
             let task = w.normal && task_owner(m, c, t)
-            let owns_task = task
-                && (
-                    kind == check.HANDLE_TAKE
-                        || kind == check.HANDLE_CALL
-                        || kind == check.FUNCTION
-                            && option
-                                .is_none(ir.map_get(
-                                ids.view_results,
-                                ids.functions[int.widen(c.target[int.widen(x.index)])],
-                            ))
-                        || kind == check.UNWRAP
-                        || kind == check.REPLACE
-                        || kind == check.LIST_SET
-                        || kind == check.LIST_POP
-                        || kind == check.BOX_NEW
-                        || kind == check.BOX_UNBOX
-                        || moved
-                )
+            let owns_task = task && fresh_owner_expr(m, c, ids, x, true)
             if task && !owns_task && mutable {
                 return Error(Expression(x.index))
             }
             let cell = match c.tys[int.widen(t)] {
                 types.CellOf(_) | types.BoxOf(_) => true,
-                _ => false
+                _ => false,
             }
             let sequence = owned_sequence(c, t) || cell
-            let gives_owner = if w.normal && sequence && kind == check.FUNCTION {
-                let target = c.target[int.widen(x.index)]
-                option.is_none(ir.map_get(ids.view_results, ids.functions[int.widen(target)]))
-            } else if w.normal && sequence {
-                // `f()?` hands over the success payload of a fresh call result.
-                match source.syntax.expr(m, x) {
-                    Try(value: v, ..) | TryMap(value: v, ..) => {
-                        let j: u64 = int.widen(v.index)
-                        c.kind[j] == check.FUNCTION
-                            && option
-                                .is_none(ir.map_get(
-                                ids.view_results,
-                                ids.functions[int.widen(c.target[j])],
-                            ))
-                    },
-                    _ => false,
-                }
-            } else {
-                false
-            }
+            let owned_value = w.normal && !task && !sequence && owned_temporary(m, c, ids, x)
             if w.normal
                 && (
                     owns_task
-                        || gives_owner
                         || option.is_some(row_for(ids.strings, x.index))
-                        || sequence
-                            && (
-                                moved
-                                    || kind == check.LIST_NEW
-                                    || kind == check.UNWRAP
-                                    || kind == check.REPLACE
-                                    || kind == check.LIST_SET
-                                    || kind == check.LIST_POP
-                                    || kind == check.BOX_NEW
-                                    || kind == check.BOX_UNBOX
-                            )
+                        || sequence && fresh_owner_expr(m, c, ids, x, false)
+                        || owned_value
                 ) {
                 let Some(layout) = declared(c, ids, t) else {
                     return Error(Layout(t))
                 }
-                let home = match row_for(w.origins, v) {
-                    Some(origin) => ir.dup(origin),
-                    None => return Error(Expression(x.index)),
+                let (val, home) = match row_for(w.origins, v) {
+                    Some(origin) => (v, ir.dup(origin)),
+                    None => {
+                        if owned_value {
+                            let held = snapshot(mut w, layout, v)
+                            let Some(origin) = row_for(w.origins, held) else {
+                                return Error(Expression(x.index))
+                            }
+                            (held, ir.dup(origin))
+                        } else {
+                            return Error(Expression(x.index))
+                        }
+                    },
                 }
                 if mutable
                     && kind == check.LIST_NEW
                     && !has_count(m, x.index)
                     && octets(c, t)
-                    && only_lent(ids, key) {
+                    && only_lent(ids, key)
+                    && option.is_none(ir.map_get(ids.limit_functions, w.function)) {
                     let storage = declared_slot(mut w, FRAME_BYTES_ROW, 128)
                     bind_row(mut w.frames, home, storage)
-                    bind_row(mut w.byte_locals, v, home)
-                    bind_row(mut w.owned_rows, v, layout.row)
-                    ir.push(mut w.owned_text, v)
+                    bind_row(mut w.byte_locals, val, home)
+                    bind_row(mut w.owned_rows, val, layout.row)
+                    ir.push(mut w.owned_text, val)
                 } else {
-                    track_place_owner(mut w, key, v, home, layout.row)?
+                    track_place_owner(mut w, key, val, home, layout.row)?
                 }
                 bind(
                     mut w,
@@ -647,7 +910,7 @@ fn statement(
                     if mutable {
                         home
                     } else {
-                        v
+                        val
                     },
                 )
                 return Ok(())
@@ -770,6 +1033,42 @@ fn statement(
                     let dst = mutable_place(m, c, ids, mut w, x)?
                     let rhs = expression(m, c, ids, mut w, y)?
                     let src = declared_place(mut w, 1, rhs, layout.row)
+                    if w.normal && c.kind[i] == check.LOCAL {
+                        if let Some(found) = row_for(w.move_flags, c.target[i]) {
+                            let flag = ir.dup(found)
+                            let live = read(mut w, flag, types.BOOL)?
+                            let do_drop = block(mut w)
+                            let skip = block(mut w)
+                            split(mut w, live, do_drop, skip)
+                            start(mut w, do_drop, 0)
+                            let ty_id = if w.compact {
+                                w.core.shapes[int.widen(layout.row)]
+                            } else {
+                                layout.row
+                            }
+                            op(mut w, 33)
+                            id(mut w, dst)
+                            id(mut w, ty_id)
+                            drop_edge(mut w, None)
+                            jump_to(mut w, skip)
+                            transfer(mut w, dst, src)
+                            let set = literal(mut w, types.BOOL, 1)?
+                            write(mut w, flag, set)
+                            return Ok(())
+                        }
+                    } else if w.normal
+                        && !scoped_record(m, c, ty)
+                        && types.owns(m, c.tys, c.field_ty, ty, 0) {
+                        let ty_id = if w.compact {
+                            w.core.shapes[int.widen(layout.row)]
+                        } else {
+                            layout.row
+                        }
+                        op(mut w, 33)
+                        id(mut w, dst)
+                        id(mut w, ty_id)
+                        drop_edge(mut w, None)
+                    }
                     transfer(mut w, dst, src)
                     return Ok(())
                 }
