@@ -15,7 +15,7 @@ three executable controls and rejected relay import. Use a new private
 ```bash
 set -eu
 export HIRSEL_MAX_JOBS=2 HIRSEL_OFFLINE=1
-pin=5a12a9b0c7529f32d31519b7c78a2c520ee76b81
+pin=5a79c63b92b3952bd67cd2a1f8350008d9c8dd38
 git -C "$IROH" archive "$pin" -- libs/paths libs/nat_traversal libs/path_driver \
   libs/relay_wire libs/packet_relay tests/network_lab vendor | tar -xf - -C "$WORK"
 cp -R tools/tests/fixtures/fleet-transport "$WORK/tests/"
