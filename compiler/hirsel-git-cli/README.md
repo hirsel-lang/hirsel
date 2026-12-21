@@ -2,7 +2,7 @@
 
 Build from the checkout with `hirsel build compiler/hirsel-git-cli --release --output target/hirsel-git`. Run the resulting executable inside a repository or pass a relative directory with `-C`. The process receives its current directory, arguments and standard streams. It has no network or program execution grant.
 
-## Compatibility matrix v13
+## Compatibility matrix v14
 
 The comparison version is Git 2.43.0. Both SHA-1 and SHA-256 are supported. Raw paths in tree objects are preserved byte for byte with `-z`.
 
@@ -21,9 +21,12 @@ The comparison version is Git 2.43.0. Both SHA-1 and SHA-256 are supported. Raw 
 | `write-tree` | Optional `--missing-ok`, `--prefix=DIR` | Writes trees from the staged index without changing the index or refs. Requires resolved entries. Skips intent-to-add entries. |
 | `branch` | `--show-current` | Prints the current branch, including unborn branches. Detached HEAD produces no output. |
 | `symbolic-ref` | `[-q]` or `--quiet`, optional `--short`, `--recurse` or `--no-recurse`, then `HEAD` or a full ref | Read only. Resolves at most 16 names. Quiet mode exits 1 for a direct or absent reference. |
+| `commit-graph` | `verify`, `write --reachable` or `write --stdin-commits`, optional trailing `--no-progress` | Verifies the graph against commit objects. Writes a single file with topological levels and octopus edges. Refuses writes over split chains or in shallow repositories. |
 | `merge-base` | `--is-ancestor A B` | Returns 0 for an ancestor, 1 for a negative result and 128 on error. |
 | `tag` | No arguments, `-l` or `--list`, literal names, and one of `--merged`, `--no-merged`, `--contains`, `--no-contains` with an optional revision | Lists UTF-8 names in byte order. Filters default to HEAD and follow all parents. Tags pointing to trees or blobs are excluded from reachability queries. |
 | `ls-tree` | `-r`, `-t`, `-d`, `-z`, `--name-only` or `--name-status`, one tree or commit and optional literal paths | A directory name selects its entry. A trailing slash selects its children. The traversal permits 128 nested directories and 128 MiB of expanded tree paths. |
+
+Ancestry, all-parent counts and tag filters use Git's commit graph when the checksum, chain, parent positions and topological levels are valid. They fall back to commit objects for absent or invalid graphs, uncovered tips and shallow histories. The reader limits graph data to 128 MiB across all layers. Use `commit-graph verify` to check the indexed trees, parents and dates against objects.
 
 With `-C`, a linked worktree can use relative `gitdir` and `commondir` paths within the original directory grant. Absolute pointers are unsupported.
 

@@ -1,0 +1,590 @@
+const GRAPH_PATH: String = "objects/info/commit-graph"
+
+const GRAPH_CHAIN: String = "objects/info/commit-graphs/commit-graph-chain"
+
+const NO_PARENT: u64 = 0x70000000
+
+const EXTRA: u64 = 0x80000000
+
+type Layer {
+    raw: Bytes,
+    base: u64,
+    count: u64,
+    ids: u64,
+    data: u64,
+}
+
+type Graph {
+    layers: List[Layer],
+    width: u64,
+    levels: List[u64],
+    offsets: List[u64],
+    edges: List[u64],
+}
+
+fn position(graph: Graph, key: Bytes) -> Option[u64] {
+    for layer in graph.layers {
+        let mut lo = 0u64
+        let mut hi = layer.count
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2
+            let start = layer.ids + mid * graph.width
+            match list.compare_bytes(list.slice(layer.raw, start, start + graph.width), key) {
+                Equal => return Some(layer.base + mid),
+                Less => {
+                    lo = mid + 1
+                },
+                Greater => {
+                    hi = mid
+                },
+            }
+        }
+    }
+    None
+}
+
+fn graph_id(graph: Graph, pos: u64) -> String {
+    for layer in graph.layers {
+        if pos < layer.base + layer.count {
+            let start = layer.ids + (pos - layer.base) * graph.width
+            return std.hex.encode_slice(layer.raw, start, start + graph.width)
+        }
+    }
+    fail("invalid graph position")
+}
+
+fn graph_version(format: object.Format) -> u8 {
+    if format == Sha1 {
+        1
+    } else {
+        2
+    }
+}
+
+fn add_layer(
+    mut graph: Graph,
+    format: object.Format,
+    take raw: Bytes,
+    hashes: Bytes,
+    expected: Option[String],
+) -> Result[(), String] {
+    let w = graph.width
+    if list.len(raw) < 20 + w
+        || list.slice(raw, 0, 5) != b"CGPH\x01"
+        || raw[5] != graph_version(format)
+        || int.widen::[u8, u64](raw[7]) != list.len(graph.layers) {
+        return Error("invalid Git commit-graph header")
+    }
+    let end = list.len(raw) - w
+    let digest = object.checksum(format, list.slice(raw, 0, end))
+    if digest != std.hex.encode_slice(raw, end, end + w) {
+        return Error("wrong Git commit-graph checksum")
+    }
+    if let Some(hash) = expected && hash != digest {
+        return Error("wrong Git commit-graph layer")
+    }
+    let n: u64 = int.widen(raw[6])
+    let table = 8 + n * 12
+    if table + 12 > end
+        || list.word_be::[u64](raw, 12) != table + 12
+        || be32(raw, table) != 0
+        || list.word_be::[u64](raw, table + 4) != end {
+        return Error("invalid Git commit-graph table")
+    }
+    let mut chunks: Map[u64, (u64, u64)] = map.new()
+    for i in 0u64 .. n {
+        let at = 8 + 12 * i
+        let key = be32(raw, at)
+        let a = list.word_be::[u64](raw, at + 4)
+        let b = list.word_be::[u64](raw, at + 16)
+        if key == 0 || map.contains(chunks, key) || b < a || b > end {
+            return Error("invalid Git commit-graph chunk")
+        }
+        map.insert(mut chunks, key, (a, b))
+    }
+    let Some((fan, fan_end)) = map.get(chunks, 0x4f494446) else {
+        return Error("missing OIDF")
+    }
+    let Some((ids, ids_end)) = map.get(chunks, 0x4f49444c) else {
+        return Error("missing OIDL")
+    }
+    let Some((data, data_end)) = map.get(chunks, 0x43444154) else {
+        return Error("missing CDAT")
+    }
+    let (
+        base_at,
+        base_end,
+    ) = option.unwrap_or(option.copied(map.get(chunks, 0x42415345)), (0u64, 0u64))
+    let (
+        extra,
+        extra_end,
+    ) = option.unwrap_or(option.copied(map.get(chunks, 0x45444745)), (0u64, 0u64))
+    if list.slice(raw, base_at, base_end) != hashes
+        || fan_end - fan != 1024
+        || (extra_end - extra) % 4 != 0 {
+        return Error("invalid Git commit-graph base or chunk size")
+    }
+    let count = be32(raw, fan + 1020)
+    let base = list.len(graph.levels)
+    if ids_end - ids != count * w
+        || data_end - data != count * (w + 16)
+        || count + base >= NO_PARENT {
+        return Error("invalid Git commit-graph size")
+    }
+    list.reserve(mut graph.levels, count)
+    list.reserve(mut graph.edges, count)
+    list.reserve(mut graph.offsets, count)
+    let mut cursor = extra
+    let mut i = 0u64
+    for byte in 0u64 .. 256 {
+        let next = be32(raw, fan + byte * 4)
+        if next < i || next > count {
+            return Error("invalid Git commit-graph fanout")
+        }
+        while i < next {
+            let start = ids + w * i
+            let key = list.slice(raw, start, start + w)
+            if int.widen::[u8, u64](key[0]) != byte
+                || i > 0 && list.compare_bytes(list.slice(raw, start - w, start), key) != Less
+                || !list.is_empty(graph.layers) && option.is_some(position(graph, key)) {
+                return Error("invalid Git commit-graph object order")
+            }
+            let at = data + (w + 16) * i + w
+            let first = be32(raw, at)
+            let second = be32(raw, at + 4)
+            if first != NO_PARENT {
+                list.push(mut graph.edges, first)
+            } else if second != NO_PARENT {
+                return Error("missing first Git commit-graph parent")
+            }
+            if second >= EXTRA {
+                if extra + (second - EXTRA) * 4 != cursor {
+                    return Error("invalid Git commit-graph edge offset")
+                }
+                loop {
+                    if cursor >= extra_end {
+                        return Error("unterminated Git commit-graph edges")
+                    }
+                    let edge = be32(raw, cursor)
+                    cursor += 4
+                    list.push(mut graph.edges, edge & 0x7fffffff)
+                    if edge >= EXTRA {
+                        break
+                    }
+                }
+            } else if second != NO_PARENT {
+                list.push(mut graph.edges, second)
+            }
+            list.push(mut graph.offsets, list.len(graph.edges))
+            list.push(mut graph.levels, be32(raw, at + 8) >> 2)
+            i += 1
+        }
+    }
+    if cursor != extra_end {
+        return Error("unused Git commit-graph edges")
+    }
+    for pos in base .. base + count {
+        let mut level = 1u64
+        for at in graph.offsets[pos] .. graph.offsets[pos + 1] {
+            let p = graph.edges[at]
+            if p >= count + base {
+                return Error("invalid Git commit-graph parent")
+            }
+            level = order.max(level, graph.levels[p] + 1)
+        }
+        if graph.levels[pos] != level {
+            return Error("invalid Git commit-graph generation")
+        }
+    }
+    list.push(mut graph.layers, Layer(raw: take raw, base, count, ids, data))
+    Ok(())
+}
+
+fn read_graph(repo: Repository) -> Result[Graph, String] waits {
+    let mut graph = Graph(layers: [], width: repo.width, levels: [], offsets: [0u64], edges: [])
+    let mut raw: Bytes = []
+    match std.file.read_bounded(repo.common, mut raw, GRAPH_PATH, OBJECT_LIMIT) {
+        Ok(()) => {
+            add_layer(mut graph, repo.format, take raw, [], None)?
+            return Ok(take graph)
+        },
+        Error(ReadError(Io(NotFound))) => (),
+        Error(_) => return Error("cannot read Git commit-graph"),
+    }
+    let Some(chain) = text(repo.common, GRAPH_CHAIN)? else {
+        return Ok(take graph)
+    }
+    let mut at = 0u64
+    let mut hashes: Bytes = []
+    let mut remaining = OBJECT_LIMIT
+    while let Some((line, next)) = string.next_line(chain, at) {
+        if list.len(graph.layers) >= 256 || !oid(repo.width, line) {
+            return Error("invalid Git commit-graph chain")
+        }
+        let mut part: Bytes = []
+        std.file.read_bounded(
+            repo.common,
+            mut part, "objects/info/commit-graphs/graph-\(line).graph",
+            remaining,
+        )
+            ?=> |_| "cannot read Git commit-graph layer"
+        remaining -= list.len(part)
+        add_layer(mut graph, repo.format, take part, hashes, Some(clone(line)))?
+        list.append(mut hashes, result.unwrap(std.hex.decode_string(line)))
+        at = next
+    }
+    if list.is_empty(graph.layers) {
+        return Error("empty Git commit-graph chain")
+    }
+    Ok(take graph)
+}
+
+fn indexed_tip(mut repo: Repository, name: String) -> Result[Option[(Graph, u64)], String] waits {
+    let Error(NotFound) = host.stat(repo.common, "shallow") else {
+        return Ok(None)
+    }
+    let Ok(take graph) = read_graph(repo) else {
+        return Ok(None)
+    }
+    if list.is_empty(graph.levels) {
+        return Ok(None)
+    }
+    let (id, _) = commit(mut repo, name)?
+    let key = option.unwrap(object.parse(repo.format, id))
+    let Some(pos) = position(graph, object.raw_id(key)) else {
+        return Ok(None)
+    }
+    Ok(Some((take graph, pos)))
+}
+
+fn mark_ancestors(graph: Graph, tip: u64, floor: u64) -> Bytes {
+    let mut marked = list.filled(list.len(graph.levels), 0u8)
+    let mut todo: List[u64] = [tip]
+    marked[tip] = 1
+    while let Some(pos) = list.pop(mut todo) {
+        if graph.levels[pos] <= floor {
+            continue
+        }
+        for at in graph.offsets[pos] .. graph.offsets[pos + 1] {
+            let parent = graph.edges[at]
+            if marked[parent] == 0 && graph.levels[parent] >= floor {
+                marked[parent] = 1
+                list.push(mut todo, parent)
+            }
+        }
+    }
+    take marked
+}
+
+fn contains_tip(graph: Graph, mut known: Bytes, target: u64, tip: u64) -> bool {
+    let mut stack: List[(u64, u64)] = [(tip, graph.offsets[tip])]
+    while let Some((pos, at)) = list.pop(mut stack) {
+        if known[pos] != 0 {
+            continue
+        }
+        if graph.levels[pos] <= graph.levels[target] || at == graph.offsets[pos + 1] {
+            known[pos] = 2
+            continue
+        }
+        let parent = graph.edges[at]
+        if known[parent] == 1 {
+            known[pos] = 1
+        } else if known[parent] == 2 {
+            list.push(mut stack, (pos, at + 1))
+        } else {
+            list.push(mut stack, (pos, at))
+            list.push(mut stack, (parent, graph.offsets[parent]))
+        }
+    }
+    known[tip] == 1
+}
+
+fn indexed_tags(
+    graph: Graph,
+    tip: u64,
+    relation: Relation,
+    negate: bool,
+    names: List[String],
+    all: List[Tag],
+) -> Option[List[Tag]] {
+    let mut selected: List[(u64, u64)] = []
+    let mut floor = graph.levels[tip]
+    for i in 0u64 .. list.len(all) {
+        if !list.is_empty(names) && !list.contains(names, all[i].name) {
+            continue
+        }
+        let Some(pos) = position(graph, object.raw_id(all[i].id)) else {
+            return None
+        }
+        floor = order.min(floor, graph.levels[pos])
+        list.push(mut selected, (i, pos))
+    }
+    let mut known = match relation {
+        Merged => mark_ancestors(graph, tip, floor),
+        Contains => list.filled(list.len(graph.levels), 0u8),
+    }
+    known[tip] = 1
+    let mut result: List[Tag] = []
+    for (i, pos) in selected {
+        let hit = match relation {
+            Merged => known[pos] == 1,
+            Contains => contains_tip(graph, mut known, tip, pos),
+        }
+        if hit != negate {
+            list.push(mut result, clone(all[i]))
+        }
+    }
+    Some(take result)
+}
+
+type GraphCommit {
+    id: String,
+    tree: Bytes,
+    previous: List[String],
+    date: u64,
+    level: u64,
+}
+
+fn graph_commit(repo: Repository, id: String, obj: Object) -> Result[GraphCommit, String] {
+    let previous = parents(repo, map.new(), id, obj)?
+    let Some(tree) = object.parse(repo.format, field(obj.body, "tree ", 1)?) else {
+        return Error("invalid Git commit tree")
+    }
+    let committer = field(obj.body, "committer ", 1)?
+    let Some((before_zone, _)) = string.rsplit_once(committer, " ") else {
+        return Error("missing Git committer timezone")
+    }
+    let Some((_, stamp)) = string.rsplit_once(before_zone, " ") else {
+        return Error("missing Git commit date")
+    }
+    let date = int.parse::[u64](stamp) ?=> |_| "invalid Git commit date"
+    if date >= 0x400000000 {
+        return Error("Git commit date too large")
+    }
+    Ok(GraphCommit(
+        id: clone(id),
+        tree: clone(object.raw_id(tree)),
+        previous: take previous,
+        date,
+        level: 1,
+    ))
+}
+
+pub fn verify_commit_graph(mut repo: Repository) -> Result[(), String] waits {
+    let graph = read_graph(repo)?
+    for layer in graph.layers {
+        for i in 0u64 .. layer.count {
+            let pos = layer.base + i
+            let id = graph_id(graph, pos)
+            let obj = load(mut repo, id)?
+            let row = graph_commit(repo, id, obj)?
+            let at = layer.data + i * (graph.width + 16)
+            let date = list.word_be::[u64](layer.raw, at + graph.width + 8) & 0x3ffffffff
+            let start = graph.offsets[pos]
+            if list.slice(layer.raw, at, at + graph.width) != row.tree
+                || row.date != date
+                || graph.offsets[pos + 1] - start != list.len(row.previous) {
+                return Error("Git commit-graph differs from commit \(row.id)")
+            }
+            for j in 0u64 .. list.len(row.previous) {
+                if graph_id(graph, graph.edges[start + j]) != row.previous[j] {
+                    return Error("Git commit-graph parent mismatch for \(row.id)")
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn collect_graph(
+    mut repo: Repository,
+    tips: List[object.Id],
+) -> Result[List[GraphCommit], String] waits {
+    let mut done: Map[String, u64] = map.new()
+    let mut rows: List[GraphCommit] = []
+    let mut todo: List[(GraphCommit, u64)] = []
+    for tip in tips {
+        if object.format(tip) != repo.format {
+            return Error("wrong Git object format")
+        }
+        let raw = object.hex(tip)
+        if map.contains(done, raw) {
+            continue
+        }
+        let (
+            name,
+            obj,
+        ) = expression_object(mut repo, raw, Untagged) ?=> |_| "invalid object: \(raw)"
+        if obj.kind != Commit || map.contains(done, name) {
+            continue
+        }
+        list.push(mut todo, (graph_commit(repo, name, obj)?, 0u64))
+        while let Some((take item, cursor)) = list.pop(mut todo) {
+            let mut row = take item
+            let mut at = cursor
+            while at < list.len(row.previous) {
+                let Some(level) = map.get(done, row.previous[at]) else {
+                    break
+                }
+                row.level = order.max(row.level, level + 1)
+                at += 1
+            }
+            if at < list.len(row.previous) {
+                let earlier = load(mut repo, row.previous[at])?
+                let next = graph_commit(repo, row.previous[at], earlier)?
+                list.push(mut todo, (take row, at))
+                list.push(mut todo, (take next, 0u64))
+                continue
+            }
+            map.insert(mut done, clone(row.id), row.level)
+            list.push(mut rows, take row)
+        }
+    }
+    list.sort_stable(
+        mut rows,
+        fn(a: GraphCommit, b: GraphCommit) -> Order {
+            order.compare(a.id, b.id)
+        },
+    )
+    Ok(take rows)
+}
+
+fn graph_word(mut data: Bytes, value: u64) {
+    list.put_word_be(mut data, int.narrow::[u64, u32](value))
+}
+
+fn graph_position(positions: Map[String, u64], name: String) -> u64 {
+    option.unwrap(option.copied(map.get(positions, name)))
+}
+
+fn encode_graph(format: object.Format, rows: List[GraphCommit]) -> Result[Bytes, String] {
+    let mut positions: Map[String, u64] = map.new()
+    let mut extra = 0u64
+    for i in 0u64 .. list.len(rows) {
+        map.insert(mut positions, clone(rows[i].id), i)
+        let n = list.len(rows[i].previous)
+        if n > 2 {
+            extra += n - 1
+        }
+    }
+    let chunks = if extra == 0 {
+        3u8
+    } else {
+        4u8
+    }
+    let width = object.width(format)
+    let fan = 20 + 12 * int.widen::[u8, u64](chunks)
+    let ids = fan + 1024
+    let data = ids + list.len(rows) * width
+    let edges = data + list.len(rows) * (width + 16)
+    let end = edges + extra * 4
+    if end + width > OBJECT_LIMIT {
+        return Error("Git commit-graph too large")
+    }
+    let mut raw: Bytes = list.with_capacity(end + width)
+    list.append(mut raw, b"CGPH\x01")
+    list.push(mut raw, graph_version(format))
+    list.push(mut raw, chunks)
+    list.push(mut raw, 0)
+    for (name, at) in [(b"OIDF", fan), (b"OIDL", ids), (b"CDAT", data), (b"EDGE", edges)] {
+        if at < end {
+            list.append(mut raw, name)
+            list.put_word_be(mut raw, at)
+        }
+    }
+    graph_word(mut raw, 0)
+    list.put_word_be(mut raw, end)
+    let mut fanout = list.filled(256, 0u64)
+    let mut names: Bytes = list.with_capacity(list.len(rows) * width)
+    for row in rows {
+        let key = result.unwrap(std.hex.decode_string(row.id))
+        let byte: u64 = int.widen(key[0])
+        fanout[byte] += 1
+        list.append(mut names, key)
+    }
+    let mut sum = 0u64
+    for count in fanout {
+        sum += count
+        graph_word(mut raw, sum)
+    }
+    list.append(mut raw, names)
+    let mut overflow: Bytes = []
+    for row in rows {
+        list.append(mut raw, row.tree)
+        let n = list.len(row.previous)
+        graph_word(
+            mut raw,
+            if n == 0 {
+                NO_PARENT
+            } else {
+                graph_position(positions, row.previous[0])
+            },
+        )
+        if n <= 2 {
+            graph_word(
+                mut raw,
+                if n == 2 {
+                    graph_position(positions, row.previous[1])
+                } else {
+                    NO_PARENT
+                },
+            )
+        } else {
+            graph_word(mut raw, EXTRA + list.len(overflow) / 4)
+            for i in 1u64 .. n {
+                let last = if i + 1 == n {
+                    EXTRA
+                } else {
+                    0u64
+                }
+                graph_word(mut overflow, last + graph_position(positions, row.previous[i]))
+            }
+        }
+        list.put_word_be(mut raw, (row.level << 34) | row.date)
+    }
+    list.append(mut raw, overflow)
+    let checksum = object.checksum(format, raw)
+    list.append(mut raw, result.unwrap(std.hex.decode_string(checksum)))
+    Ok(take raw)
+}
+
+pub fn write_reachable_graph(mut repo: Repository) -> Result[(), String] waits {
+    let refs = references(repo, "refs")?
+    let mut tips: List[object.Id] = []
+    for (_, id) in refs {
+        list.push(mut tips, clone(id))
+    }
+    write_commit_graph(mut repo, tips)
+}
+
+pub fn write_commit_graph(mut repo: Repository, tips: List[object.Id]) -> Result[(), String] waits {
+    if list.is_empty(tips) {
+        return Ok(())
+    }
+    let Error(NotFound) = host.stat(repo.common, "shallow") else {
+        return Error("cannot write a shallow Git commit-graph")
+    }
+    let Error(NotFound) = host.stat(repo.common, GRAPH_CHAIN) else {
+        return Error("cannot replace a split Git commit-graph")
+    }
+    let rows = collect_graph(mut repo, tips)?
+    if list.is_empty(rows) {
+        return Ok(())
+    }
+    let raw = encode_graph(repo.format, rows)?
+    let dir = durable_parent(repo.common, GRAPH_PATH)?
+    let mut lock = host.open(dir, "commit-graph.lock", CreateNew)
+        ?=> |_| "cannot acquire Git commit-graph lock"
+    let staged = host.write(mut lock, raw)
+    let synced = host.sync(mut lock)
+    let closed = host.close(take lock)
+    if result.is_ok(staged)
+        && result.is_ok(synced)
+        && result.is_ok(closed)
+        && result.is_ok(host.rename(dir, "commit-graph.lock", "commit-graph")) {
+        host.sync_dir(dir) ?=> |_| "cannot sync Git commit-graph directory"
+        return Ok(())
+    }
+    host.remove(dir, "commit-graph.lock") ?=> |_| "cannot remove Git commit-graph lock"
+    Error("cannot publish Git commit-graph")
+}

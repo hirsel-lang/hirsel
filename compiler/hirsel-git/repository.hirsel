@@ -286,28 +286,33 @@ pub type Tag {
     id: object.Id,
 }
 
-pub fn tags(repo: Repository) -> Result[List[Tag], String] waits {
-    let rows = packed_refs(repo)?
-    let mut names: Map[String, object.Id] = map.new()
-    for (path, raw) in rows {
-        if let Some(name) = string.strip_prefix(path, "refs/tags/") {
-            map.insert(mut names, clone(name), clone(raw))
-        }
-    }
-    let mut packed = Some(take rows)
-    let mut walker = std.dir.walk(repo.common, Some("refs/tags"))
+fn loose_refs(
+    repo: Repository,
+    dir: Dir,
+    root: String,
+    prefix: String,
+    mut packed: Option[Map[String, object.Id]],
+    mut names: Map[String, object.Id],
+) -> Result[(), String] waits {
+    let mut walker = std.dir.walk(dir, Some(clone(root)))
     loop {
         let file = match std.dir.next(mut walker) {
             Ok(Some(take item)) => take item,
             Ok(None) => break,
             Error(e) => {
-                if let Io(NotFound) = e.error && e.path == "refs/tags" {
+                if let Io(NotFound) = e.error && e.path == root {
                     break
                 }
-                return Error("cannot list Git tags at \(e.path)")
+                return Error("cannot list Git refs at \(e.path)")
             },
         }
-        if string.starts_with(std.path.name(file.name), ".")
+        if root == "refs"
+            && (
+                file.name == "refs/bisect"
+                    || file.name == "refs/worktree"
+                    || file.name == "refs/rewritten"
+            )
+            || string.starts_with(std.path.name(file.name), ".")
             || string.ends_with(file.name, ".lock") {
             std.dir.skip(mut walker)
             continue
@@ -316,11 +321,35 @@ pub fn tags(repo: Repository) -> Result[List[Tag], String] waits {
             continue
         }
         let Some(raw) = ref_id(repo, file.name, mut packed)? else {
-            return Error("missing Git tag target \(file.name)")
+            return Error("missing Git reference target \(file.name)")
         }
-        let name = option.unwrap(string.strip_prefix(file.name, "refs/tags/"))
+        let name = option.unwrap(string.strip_prefix(file.name, prefix))
         map.insert(mut names, clone(name), option.unwrap(object.parse(repo.format, raw)))
     }
+    Ok(())
+}
+
+fn references(repo: Repository, root: String) -> Result[Map[String, object.Id], String] waits {
+    let rows = packed_refs(repo)?
+    let prefix = "\(root)/"
+    let mut names: Map[String, object.Id] = map.new()
+    for (path, raw) in rows {
+        if let Some(name) = string.strip_prefix(path, prefix) && !private_ref(path) {
+            map.insert(mut names, clone(name), clone(raw))
+        }
+    }
+    let mut packed = Some(take rows)
+    loose_refs(repo, repo.common, root, prefix, mut packed, mut names)?
+    if root == "refs" {
+        for private in ["refs/bisect", "refs/worktree", "refs/rewritten"] {
+            loose_refs(repo, repo.head, private, prefix, mut packed, mut names)?
+        }
+    }
+    Ok(take names)
+}
+
+pub fn tags(repo: Repository) -> Result[List[Tag], String] waits {
+    let names = references(repo, "refs/tags")?
     let mut result: List[Tag] = []
     for (name, id) in names {
         list.push(mut result, Tag(name: clone(name), id: clone(id)))
@@ -1126,6 +1155,13 @@ fn ancestors(mut repo: Repository, name: String) -> Result[Map[String, ()], Stri
 }
 
 pub fn commit_count(mut repo: Repository, name: String) -> Result[u64, String] waits {
+    if let Some((graph, tip)) = indexed_tip(mut repo, name)? {
+        let mut total = 0u64
+        for hit in mark_ancestors(graph, tip, 1) {
+            total += int.widen::[u8, u64](hit)
+        }
+        return Ok(total)
+    }
     let seen = ancestors(mut repo, name)?
     Ok(map.len(seen))
 }
@@ -1182,6 +1218,15 @@ pub fn is_ancestor(
     older: String,
     newer: String,
 ) -> Result[bool, String] waits {
+    if let Some((graph, tip)) = indexed_tip(mut repo, older)? {
+        let (id, _) = commit(mut repo, newer)?
+        let key = option.unwrap(object.parse(repo.format, id))
+        if let Some(pos) = position(graph, object.raw_id(key)) {
+            let mut known = list.filled(list.len(graph.levels), 0u8)
+            known[tip] = 1
+            return Ok(contains_tip(graph, mut known, tip, pos))
+        }
+    }
     let mut graph = ancestry(mut repo, older)?
     let (id, obj) = commit(mut repo, newer)?
     reaches(mut repo, mut graph, id, obj)
@@ -1196,6 +1241,12 @@ pub fn related_tags(
     negate: bool,
     names: List[String],
 ) -> Result[List[Tag], String] waits {
+    let all = tags(repo)?
+    if let Some((graph, tip)) = indexed_tip(mut repo, name)? {
+        if let Some(take filtered) = indexed_tags(graph, tip, relation, negate, names, all) {
+            return Ok(take filtered)
+        }
+    }
     let mut seen: Map[String, ()] = map.new()
     let mut graph = Ancestry(roots: map.new(), known: map.new())
     match relation {
@@ -1207,7 +1258,7 @@ pub fn related_tags(
         },
     }
     let mut out: List[Tag] = []
-    for take tag in tags(repo)? {
+    for take tag in all {
         if !list.is_empty(names) && !list.contains(names, tag.name) {
             continue
         }

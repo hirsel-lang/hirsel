@@ -24,7 +24,7 @@ For the libgit2 size comparison, run the fixture executable with `1024`, `102400
 
 ## Tag reachability
 
-The p1500 adaptation uses a deterministic SHA-1 history. The fixture program's `graph` operation emits a fast-import stream. In a fresh bare repository with initial branch `main`, feed it to isolated Git 2.53.0 with `fast-import --quiet --done`, then run `pack-refs --all`, `commit-graph write --reachable` and `fsck --full --no-dangling`. Leave the commit graph available to both clients. Git can read it directly. Hirsel verifies the underlying commit objects.
+The p1500 adaptation uses a deterministic SHA-1 history. The fixture program's `graph` operation emits a fast-import stream. In a fresh bare repository with initial branch `main`, feed it to isolated Git 2.53.0 with `fast-import --quiet --done`, then run `pack-refs --all`, `commit-graph write --reachable` and `fsck --full --no-dangling`. Leave the commit graph available to both clients. Run `commit-graph verify` in each client before measuring.
 
 Before timing, compare both clients' `rev-list --first-parent --max-count=8192 HEAD` output byte for byte. There are 8,192 first-parent commits, 128 merged side commits and two further lines of five commits each. One line branches from the oldest main commit and the other has an independent root. Each first-parent commit also has a packed ref under `refs/contains-perf/`.
 
