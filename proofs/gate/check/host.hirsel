@@ -411,72 +411,133 @@ pub fn load_rows(h: Host, path: String) -> Result[List[J], String] waits {
     Ok(out)
 }
 
-/// The trace a fresh run of a trace law printed, from a `hirsel test --json` report, written to
-/// dest. whole also refuses a report whose run failed elsewhere.
-pub fn fresh_trace(
-    h: Host,
-    report: String,
-    definition: String,
-    dest: String,
-    whole: bool,
-) -> Result[String, String] waits {
-    let raw = read_text(h, report) ?=> |e| "\(report): no test report (\(e))"
-    let envelope = parse_json(raw) ?=> |e| "\(report): no test report (\(e))"
-    let body = if num_at(envelope, "v") == Some(2) {
-        match get(envelope, "result") {
-            Some(Obj(fs)) => Obj(fs),
-            _ => Obj(list.new()),
-        }
-    } else {
-        clone(envelope)
-    }
-    if whole {
-        let exit = match num_at(envelope, "exit") {
-            Some(n) => n,
-            None => 0,
-        }
-        let failed = match get(body, "passed") {
-            Some(False) => true,
-            _ => false,
-        }
-        if exit != 0 || failed {
-            return Error("\(report): failed test report")
-        }
-    }
-    let mut found: List[J] = list.new()
-    for t in items(body, "tests") {
-        if text(t, "definition") == definition {
-            list.push(mut found, clone(t))
-        }
-    }
-    if list.len(found) != 1 {
-        if whole {
-            return Error("\(report): expected exactly one \(definition) row")
-        }
-        return Error("\(report): no \(definition) row")
-    }
-    let row = found[0]
-    let passed = match get(row, "passed") {
+fn report_true(j: J, key: String) -> bool {
+    match get(j, key) {
         Some(True) => true,
         _ => false,
     }
-    if !passed {
-        let err = text(row, "stderr")
-        let len = string.byte_len(err)
-        let from = if len > 2000 {
-            len - 2000
-        } else {
-            0
+}
+
+// Read the entire run before selecting stdout. Refusal fixtures are checked
+// during compilation and cannot stand in for executed test bodies.
+fn trace_report(envelope: J) -> Result[List[J], String] {
+    let Some(body) = get(envelope, "result") else {
+        return Error("missing test result")
+    }
+    let Some(outcome) = get(envelope, "outcome") else {
+        return Error("missing test outcome")
+    }
+    let Some(summary) = get(body, "summary") else {
+        return Error("missing test summary")
+    }
+    let rows = items(body, "tests")
+    if num_at(envelope, "v") != Some(2)
+        || text(envelope, "command") != "test"
+        || text(envelope, "contract") != "execute"
+        || num_at(envelope, "exit") != Some(0)
+        || text(envelope, "exit_class") != "ok"
+        || text(outcome, "kind") != "Passed"
+        || !report_true(body, "passed")
+        || !report_true(body, "impact_complete")
+        || list.len(rows) == 0
+        || num_at(summary, "passed") != Some(list.len(rows)) {
+        return Error("failed or incomplete test report")
+    }
+    for k in ["cached", "failed", "timed_out", "not_run"] {
+        if num_at(summary, k) != Some(0) {
+            return Error("expected zero \(k) tests")
         }
-        return Error("\(definition) failed: \(string.slice(err, from, len))")
     }
-    let source = match get(row, "source") {
-        Some(Str(s)) => s,
-        _ => "None",
+    let mut names: List[String] = list.new()
+    for row in rows {
+        let name = text(row, "definition")
+        if name == "" || list.contains(names, name) || !report_true(row, "passed") {
+            return Error("missing, duplicate or failed test: \(name)")
+        }
+        list.push(mut names, clone(name))
+        if text(row, "source") == "checked" && report_true(row, "refusal") {
+            continue
+        }
+        let fresh = match (
+            get(row, "timed_out"),
+            get(row, "wall_ms"),
+            get(row, "original_wall_ms"),
+        ) {
+            (Some(False), Some(Num(_)), Some(Null)) => true,
+            _ => false,
+        }
+        if !fresh || text(row, "source") != "executed" || num_at(row, "status") != Some(0) {
+            return Error("\(name) did not run fresh")
+        }
     }
-    let out = text(row, "stdout")
-    if source != "executed" || string.trim(out) == "" {
-        return Error("\(definition) did not run fresh (source \(source)): no trace")
+    Ok(take rows)
+}
+
+fn trace_stdout(rows: List[J], definition: String) -> Result[String, String] {
+    for row in rows {
+        if text(row, "definition") == definition && text(row, "source") == "executed" {
+            let out = text(row, "stdout")
+            if string.trim(out) != "" {
+                return Ok(take out)
+            }
+        }
+    }
+    Error("missing executed trace for \(definition)")
+}
+
+fn read_report(h: Host, report: String) -> Result[List[J], String] waits {
+    let raw = read_text(h, report)?
+    let envelope = strict_doc(raw) ?=> |e| "\(report): invalid test JSON (\(e))"
+    Ok(trace_report(envelope) ?=> |e| "\(report): \(e)")
+}
+
+fn same_trace(definition: String, actual: String, expected: String) -> Result[(), String] {
+    if actual != expected {
+        return Error("stale or partial trace for \(definition)")
+    }
+    Ok(())
+}
+
+fn trace_time(h: Host, path: String) -> Result[i64, String] waits {
+    let entry = std.dir.stat(h.root, path) ?=> |_| "cannot stat \(path)"
+    let File = entry.kind else {
+        return Error("expected a regular file: \(path)")
+    }
+    Ok(entry.modified_ns)
+}
+
+// A previously captured report and its matching stdout cannot certify a
+// newer implementation. The Runner head also executes Store code.
+fn check_producer(h: Host, root: String, captured: i64) -> Result[(), String] waits {
+    let mut walk = std.dir.walk(h.root, Some(clone(root)))
+    while let Some(file) = (std.dir.next(mut walk) ?=> |_| "cannot walk \(root)") {
+        if string.ends_with(file.name, ".hirsel")
+            || string.ends_with(file.name, ".hdata")
+            || string.ends_with(file.name, "/hirsel.lock") {
+            if trace_time(h, file.name)? > captured {
+                return Error("stale test run predates \(file.name)")
+            }
+        }
+    }
+    Ok(())
+}
+
+// The raw files come from --test-outputs in the same invocation. Keep them
+// separate from the checker's scratch space, which is cleared on each run.
+fn fresh_trace(
+    h: Host,
+    report: String,
+    rows: List[J],
+    definition: String,
+    dest: String,
+) -> Result[String, String] waits {
+    let out = trace_stdout(rows, definition)?
+    let raw = "\(report).outputs/\(definition).stdout"
+    same_trace(definition, out, read_text(h, raw)?)?
+    let captured = order.min(trace_time(h, report)?, trace_time(h, raw)?)
+    check_producer(h, "core/programs/store", captured)?
+    if definition == RUNNER_TRACE_TEST {
+        check_producer(h, "core/programs/runner", captured)?
     }
     write_text(h, dest, out)?
     Ok(clone(dest))

@@ -55,6 +55,52 @@ proofs_check lean core-ir
 
 `hirsel test proofs/gate/check --all -j 2` runs the checker's laws.
 
+## Fresh Store and Runner traces
+
+Run these commands from the checkout root with the helper above. Give each
+run an empty directory under `target` and stop on the first failure. Keep the
+report and its adjacent `.outputs` directory together in the same checkout.
+Run the checks sequentially because each area shares a scratch directory.
+
+```bash
+set -e
+export HIRSEL_MAX_JOBS=2
+mkdir -p target/proofs-gate
+run=$(mktemp -d target/proofs-gate/traces.XXXXXXXX)
+common=(--package-store core/vendor --frozen --all -j 2 --grant Tasks --grant Stdout
+        --grant Clock --grant Random --grant Telemetry --rerun --test-timeout 300 --json)
+hirsel test core/programs/store "${common[@]}" --grant Fs \
+    --exact store@1/store/test_store_retention_trace \
+    --exact store@1/store/test_store_fork_retention_trace \
+    --exact store@1/store/test_store_catchup_trace \
+    --test-outputs "$run/store.json.outputs" >"$run/store.json"
+proofs_check store --module StoreRetention --trace-only --workers 2 --trace-from-tests "$run/store.json"
+proofs_check store --module StoreForkJournal --trace-only --workers 2 --trace-from-tests "$run/store.json"
+proofs_check store --module StoreCatchUp --trace-only --workers 2 --trace-from-tests "$run/store.json"
+
+hirsel test core/programs/runner "${common[@]}" \
+    --exact runner@1/runner/test_runner_gate_trace \
+    --test-outputs "$run/runner.json.outputs" >"$run/runner.json"
+proofs_check runner --module RunnerGate --trace-only --workers 2 --trace-from-tests "$run/runner.json"
+```
+
+The checker requires a complete successful v2 report with zero cached, failed,
+timed out or skipped tests. Each requested selector must have one executed row
+and its stdout must match the raw file written by `--test-outputs`.
+StoreRetention requires both the retention and fork selectors in one report.
+The three Store schedules also match their committed traces byte for byte.
+RunnerGate requires both recoveries and checks for all gate witnesses by the
+first reopen. TLC checks every row, including the suffix whose timings vary.
+Both paths run their negative controls.
+
+The report and raw stdout must be at least as recent as the package sources,
+data and lockfiles. This check catches reuse across local edits. The v2 report
+has no revision identifier, so CI must generate it in the job that consumes it.
+Run all four checks on `core/programs/store/**` changes because RunnerGate uses
+the Store. Run RunnerGate on `core/programs/runner/**` changes. Include
+`proofs/gate/check/**`, `proofs/store/**` and `proofs/runner/**` for changes to
+the checker, models or fixtures.
+
 ## Compiled evidence tests
 
 `lean evidence` extends the local checked-IR build with an end-to-end test

@@ -1,0 +1,144 @@
+// Exercise the report reader independently of TLC. In particular, keep the
+// summary consistent when omitting a selector or adding a duplicate.
+fn trace_test_row(name: String) -> J {
+    Obj([
+        ("definition", Str(clone(name))),
+        ("passed", True),
+        ("source", Str("executed")),
+        ("status", num(0)),
+        ("timed_out", False),
+        ("wall_ms", Num("0.25")),
+        ("original_wall_ms", Null),
+        ("stdout", Str("one\ntwo\n")),
+    ])
+}
+
+fn trace_run_report(rows: List[J]) -> Result[J, String] {
+    strict_doc(
+        "{\"v\":2,\"command\":\"test\",\"contract\":\"execute\",\"exit\":0,\"exit_class\":\"ok\",\"outcome\":{\"kind\":\"Passed\"},\"result\":{\"impact_complete\":true,\"passed\":true,\"summary\":{\"passed\":\(list.len(rows)),\"failed\":0,\"cached\":0,\"timed_out\":0,\"not_run\":0},\"tests\":\(render(Arr(clone(rows))))}}",
+    )
+}
+
+@test
+fn trace_requires_complete_successful_execution() -> Result[(), String] {
+    let report = trace_run_report([trace_test_row(RUNNER_TRACE_TEST)])?
+    let body = option.unwrap(get(report, "result"))
+    let summary = option.unwrap(get(body, "summary"))
+    let rows = trace_report(report)?
+    let _ = trace_stdout(rows, RUNNER_TRACE_TEST)?
+    for bad in [
+        clone(body),
+        set_field(report, "v", num(1)),
+        set_field(report, "exit", num(1)),
+        set_field(report, "outcome", Obj([("kind", Str("Failed"))])),
+        set_field(report, "result", set_field(body, "passed", False)),
+        set_field(report, "result", set_field(body, "impact_complete", False)),
+        set_field(report, "result", set_field(body, "summary", Null)),
+        set_field(report, "result", set_field(body, "tests", Arr([]))),
+    ] {
+        if result.is_ok(trace_report(bad)) {
+            return Error("accepted failed or incomplete report")
+        }
+    }
+    for key in ["cached", "failed", "timed_out", "not_run", "passed"] {
+        let changed = set_field(summary, key, num(2))
+        if result
+            .is_ok(trace_report(set_field(report, "result", set_field(body, "summary", changed)))) {
+            return Error("accepted invalid \(key) count")
+        }
+    }
+    Ok(())
+}
+
+@test
+fn trace_rejects_cached_failed_and_duplicate_rows() -> Result[(), String] {
+    let row = trace_test_row(FORK_TEST)
+    for bad in [
+        set_field(row, "passed", False),
+        set_field(row, "source", Str("cached")),
+        set_field(row, "source", Str("not_run")),
+        set_field(row, "status", num(1)),
+        set_field(row, "timed_out", True),
+        set_field(row, "original_wall_ms", num(12)),
+        set_field(row, "wall_ms", Null),
+        trace_test_row(RETENTION_TEST),
+    ] {
+        let report = trace_run_report([trace_test_row(RETENTION_TEST), clone(bad)])?
+        if result.is_ok(trace_report(report)) {
+            return Error("accepted bad sibling or duplicate selector")
+        }
+    }
+    Ok(())
+}
+
+@test
+fn trace_requires_both_retention_selectors_without_archive_fallback() -> Result[(), String] {
+    let full = trace_report(
+        trace_run_report([trace_test_row(RETENTION_TEST), trace_test_row(FORK_TEST)])?,
+    )?
+    store_report(full, "StoreRetention")?
+    store_report(full, "StoreForkJournal")?
+    let fork = trace_test_row(FORK_TEST)
+    let retention = trace_test_row(RETENTION_TEST)
+    let checked = set_field(set_field(fork, "source", Str("checked")), "refusal", True)
+    let cases: List[
+        List[J],
+    ] = [
+        [clone(retention)],
+        [clone(fork)],
+        [clone(retention), set_field(fork, "stdout", Str(" \n"))],
+        [clone(retention), clone(checked)],
+    ]
+    for partial in cases {
+        let rows = trace_report(trace_run_report(partial)?)?
+        if result.is_ok(store_report(rows, "StoreRetention")) {
+            return Error("accepted missing retention or fork body")
+        }
+    }
+    if result.is_ok(store_report(full, "StoreCatchUp"))
+        || result.is_ok(store_report([clone(retention)], "StoreForkJournal"))
+        || result.is_ok(trace_stdout(full, RUNNER_TRACE_TEST)) {
+        return Error("accepted another module's trace")
+    }
+    Ok(())
+}
+
+@test
+fn trace_rejects_stale_and_truncated_stdout() -> Result[(), String] {
+    let rows = trace_report(trace_run_report([trace_test_row(CATCHUP_TEST)])?)?
+    let out = trace_stdout(rows, CATCHUP_TEST)?
+    same_trace(CATCHUP_TEST, out, "one\ntwo\n")?
+    for stale in ["", "one\n", "old\ntwo\n", "one\ntwo\nthree\n"] {
+        if result.is_ok(same_trace(CATCHUP_TEST, out, stale)) {
+            return Error("accepted stale or partial trace")
+        }
+    }
+    Ok(())
+}
+
+@test
+fn trace_requires_gate_witnesses_before_recovery_and_both_reopens() -> Result[(), String] {
+    let prefix = strict_doc(
+        "{\"rows\":[{\"kind\":\"execute\",\"mode\":\"fresh\",\"s\":1},{\"kind\":\"execute\",\"mode\":\"join\"},{\"kind\":\"execute\",\"mode\":\"fresh\",\"s\":2},{\"kind\":\"write_done\",\"acked\":1},{\"kind\":\"release\",\"rows\":[[],[]]},{\"kind\":\"execute\",\"mode\":\"commitless\",\"held\":false}]}",
+    )?
+    let held = strict_doc("{\"kind\":\"execute\",\"mode\":\"commitless\",\"held\":true}")?
+    let reopen = strict_doc("{\"kind\":\"reopen\",\"kept\":2}")?
+    let mut rows = items(prefix, "rows")
+    list.push(mut rows, clone(held))
+    list.push(mut rows, clone(reopen))
+    if list.len(fresh_gate_gaps(rows)) == 0 {
+        return Error("accepted only one recovery")
+    }
+    list.push(mut rows, clone(reopen))
+    if list.len(fresh_gate_gaps(rows)) != 0 {
+        return Error("rejected complete reach")
+    }
+    let mut old = items(prefix, "rows")
+    list.push(mut old, clone(reopen))
+    list.push(mut old, clone(held))
+    list.push(mut old, clone(reopen))
+    if list.len(gate_trace_gaps(old)) != 0 || list.len(fresh_gate_gaps(old)) == 0 {
+        return Error("accepted stale schedule as fresh")
+    }
+    Ok(())
+}

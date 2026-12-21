@@ -335,12 +335,8 @@ a new export, ship new work and install. The checker disables `Demote`, `Build` 
 `Crash` in turn and requires the corresponding search to close without its witness.
 
 The StoreCatchUp cell replays the archived `traces/catchup-trace-green.ndjson`.
-For a fresh comparison run the Directory law and supply its successful test report.
-
-```sh
-hirsel test --all core/programs/store --libraries core --exact store@1/store/test_store_catchup_trace --rerun --test-timeout 300 --json > catchup.json
-proofs_check store --module StoreCatchUp --trace-only --trace-from-tests catchup.json
-```
+For a fresh comparison, run the Directory law and check its report with the
+[production trace commands](../gate/check/README.md#fresh-store-and-runner-traces).
 
 The law reads the row, index state and Many entries from the copied child, from
 the holder after each write, demotion and build, from the child after each round,
@@ -429,10 +425,10 @@ first.
 
 The same fork trace is also checked against `StoreForkJournal` (below).
 
-The nightly Store retention check (the `store-retention-trace` job of `tools/perf/suites/checks.hirsel`) runs the green law once, fresh, and
-`proofs_check store --trace-only --trace-from-tests` on its report; a red law or a refused trace
-is a Store law red (about 10 s). A report that does not run `test_store_fork_retention_trace`
-replays the archived fork trace instead. Removal is observed by listing the directory after
+The [fresh StoreRetention check](../gate/check/README.md#fresh-store-and-runner-traces)
+requires both `test_store_retention_trace` and `test_store_fork_retention_trace` to
+execute successfully in the same run. A missing fork fails the check.
+Removal is observed by listing the directory after
 each call, so it is ordered against the call's publication only by the cut row that precedes it.
 
 ## Fork journal durability

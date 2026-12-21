@@ -74,16 +74,18 @@ answers, byte caps, crashes and reopens, and prints one NDJSON row per head tran
 whether the head may seal, release or answer is the model's decision. `WriteDone` and `Cap` are
 not observed and run between rows; a byte cap shows as an acknowledgement inside a group.
 
-```sh
-proofs_check runner --trace-only                  # the committed traces
-proofs_check runner --trace-only --trace-from-tests out.json
-```
+The [fresh RunnerGate check](../gate/check/README.md#fresh-store-and-runner-traces)
+starts with a scheduled pair of commits and a joined resend. It observes the
+first ticket's acknowledgement while the second is still owed. A duplicate
+then leaves immediately and the same duplicate waits behind a fresh commit.
+The law asserts both the split acknowledgement and the held answer before
+continuing the seeded crash walk. The checker verifies the observations
+independently and rejects a conforming trace that misses a required witness.
 
-`traces/runner-gate-trace-green.ndjson` (158 rows, 265 distinct states) must conform; the checker
-derives the bounds from the trace and names the first refused row otherwise. The head mutant
-`release_at_seal` in `mutants.txt` hands every held group to the publisher at the seal;
-`traces/runner-gate-trace-release-at-seal.ndjson` is its trace and must be refused (row 26). The
-nightly `runner-gate-trace` board job runs the law on the toolchain and checks a fresh trace.
+`proofs_check runner --module RunnerGate --trace-only` replays the archived
+158-row `traces/runner-gate-trace-green.ndjson`. Both checks require TLC to
+refuse `traces/runner-gate-trace-release-at-seal.ndjson` at row 26. The
+`release_at_seal` mutant hands every held group to the publisher at the seal.
 
 ## Call credit
 
