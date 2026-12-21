@@ -1949,18 +1949,88 @@ fn read_bench_const_rows(keys: List[u64], n: u64) -> List[Option[u64]] {
     take out
 }
 
-fn read_bench_mark_dequeue(req_id: u64, q_ns: u64, key_count: u64) {
+type ReadBenchProfStage = RbProfRequest | RbProfHeadQueue | RbProfHeadRun | RbProfStore
+
+type ReadBenchProfEdge = RbProfBegin | RbProfEnd
+
+type ReadBenchProfRequest {
+    id: u64
+}
+
+type ReadBenchProfOutcome = RbProfNone | RbProfCommit | RbProfRefused | RbProfAbandoned
+
+fn read_bench_prof_mark(
+    stage: ReadBenchProfStage,
+    edge: ReadBenchProfEdge,
+    request: ReadBenchProfRequest,
+    width: u64,
+    byte_count: u64,
+    outcome: ReadBenchProfOutcome,
+) noalloc {
+    let stage_code = match stage {
+        RbProfRequest => prof.STAGE_REQUEST,
+        RbProfHeadQueue => prof.STAGE_HEAD_QUEUE,
+        RbProfHeadRun => prof.STAGE_HEAD_RUN,
+        RbProfStore => prof.STAGE_STORE,
+    }
+    let edge_code = match edge {
+        RbProfBegin => prof.EDGE_BEGIN,
+        RbProfEnd => prof.EDGE_END,
+    }
+    let reason_code = match outcome {
+        RbProfNone => prof.REASON_NONE,
+        RbProfCommit => prof.REASON_COMMIT,
+        RbProfRefused => prof.REASON_REFUSED,
+        RbProfAbandoned => prof.REASON_ABANDONED,
+    }
+    prof.mark(
+        stage_code,
+        edge_code,
+        prof.ENTITY_REQUEST,
+        request.id,
+        width,
+        byte_count,
+        reason_code,
+    )
+}
+
+fn read_bench_mark_submit(req_id: u64, key_count: u64) noalloc {
     if prof.enabled() {
-        prof.mark(prof.ENTITY_REQUEST, req_id, prof.STAGE_HEAD_QUEUE, prof.EDGE_END, 0, 0, q_ns)
-        prof.mark(prof.ENTITY_REQUEST, req_id, prof.STAGE_HEAD_RUN, prof.EDGE_BEGIN, 0, 0, 0)
-        prof.mark(prof.ENTITY_REQUEST, req_id, prof.STAGE_STORE, prof.EDGE_BEGIN, 0, 0, key_count)
+        let req = ReadBenchProfRequest(id: req_id)
+        read_bench_prof_mark(RbProfRequest, RbProfBegin, req, key_count, 0u64, RbProfNone)
+        read_bench_prof_mark(RbProfHeadQueue, RbProfBegin, req, key_count, 0u64, RbProfNone)
     }
 }
 
-fn read_bench_mark_done(req_id: u64, s_ns: u64) {
+fn read_bench_mark_send_failed(req_id: u64, key_count: u64) noalloc {
     if prof.enabled() {
-        prof.mark(prof.ENTITY_REQUEST, req_id, prof.STAGE_STORE, prof.EDGE_END, 0, 0, s_ns)
-        prof.mark(prof.ENTITY_REQUEST, req_id, prof.STAGE_HEAD_RUN, prof.EDGE_END, 0, 0, s_ns)
+        let req = ReadBenchProfRequest(id: req_id)
+        read_bench_prof_mark(RbProfHeadQueue, RbProfEnd, req, key_count, 0u64, RbProfAbandoned)
+        read_bench_prof_mark(RbProfRequest, RbProfEnd, req, key_count, 0u64, RbProfAbandoned)
+    }
+}
+
+fn read_bench_mark_dequeue(req_id: u64, key_count: u64) noalloc {
+    if prof.enabled() {
+        let req = ReadBenchProfRequest(id: req_id)
+        read_bench_prof_mark(RbProfHeadQueue, RbProfEnd, req, key_count, 0u64, RbProfNone)
+        read_bench_prof_mark(RbProfHeadRun, RbProfBegin, req, key_count, 0u64, RbProfNone)
+        read_bench_prof_mark(RbProfStore, RbProfBegin, req, key_count, 0u64, RbProfNone)
+    }
+}
+
+fn read_bench_mark_done(req_id: u64, key_count: u64, outcome: ReadBenchProfOutcome) noalloc {
+    if prof.enabled() {
+        let req = ReadBenchProfRequest(id: req_id)
+        read_bench_prof_mark(RbProfStore, RbProfEnd, req, key_count, 0u64, outcome)
+        read_bench_prof_mark(RbProfHeadRun, RbProfEnd, req, key_count, 0u64, outcome)
+    }
+}
+
+fn read_bench_mark_reply(req_id: u64, key_count: u64, outcome: ReadBenchProfOutcome) noalloc {
+    if prof.enabled() {
+        let req = ReadBenchProfRequest(id: req_id)
+        read_bench_prof_mark(RbProfRequest, RbProfEnd, req, key_count, 0u64, outcome)
     }
 }
 
@@ -1980,12 +2050,21 @@ fn read_bench_loaded_service(
             LoadedProbe(req_id, take keys, submit_ns, take reply) => {
                 let start = host.mono_ns(c)
                 let q_ns = int.saturating_sub(start, submit_ns)
-                read_bench_mark_dequeue(req_id, q_ns, list.len(keys))
+                let key_count = list.len(keys)
+                if prof.enabled() {
+                    if req_id != 0u64 {
+                        read_bench_mark_dequeue(req_id, key_count)
+                    }
+                }
                 let snap = snapshot(db)
                 let (take rows, _) = read_bench_look(rd, snap, probe, keys, "serial")
                 let end = host.mono_ns(c)
                 let s_ns = int.saturating_sub(end, start)
-                read_bench_mark_done(req_id, s_ns)
+                if prof.enabled() {
+                    if req_id != 0u64 {
+                        read_bench_mark_done(req_id, key_count, RbProfCommit)
+                    }
+                }
                 let _ = channel.send(reply, (take rows, q_ns, s_ns, end))
             },
             LoadedBgRead(take keys, take reply) => {
@@ -2033,11 +2112,20 @@ fn read_bench_loaded_control_service(
             LoadedProbe(req_id, take keys, submit_ns, take reply) => {
                 let start = host.mono_ns(c)
                 let q_ns = int.saturating_sub(start, submit_ns)
-                read_bench_mark_dequeue(req_id, q_ns, list.len(keys))
+                let key_count = list.len(keys)
+                if prof.enabled() {
+                    if req_id != 0u64 {
+                        read_bench_mark_dequeue(req_id, key_count)
+                    }
+                }
                 let rows = read_bench_const_rows(keys, n)
                 let end = host.mono_ns(c)
                 let s_ns = int.saturating_sub(end, start)
-                read_bench_mark_done(req_id, s_ns)
+                if prof.enabled() {
+                    if req_id != 0u64 {
+                        read_bench_mark_done(req_id, key_count, RbProfCommit)
+                    }
+                }
                 let _ = channel.send(reply, (take rows, q_ns, s_ns, end))
             },
             LoadedBgRead(take keys, take reply) => {
@@ -2078,12 +2166,21 @@ fn read_bench_loaded_cross_service(
             CrossLoadedProbe(req_id, take keys, submit_ns, take reply) => {
                 let start = host.mono_ns(c)
                 let q_ns = int.saturating_sub(start, submit_ns)
-                read_bench_mark_dequeue(req_id, q_ns, list.len(keys))
+                let key_count = list.len(keys)
+                if prof.enabled() {
+                    if req_id != 0u64 {
+                        read_bench_mark_dequeue(req_id, key_count)
+                    }
+                }
                 let snap = snapshot(db)
                 let (take rows, _) = read_bench_look(rd, snap, probe, keys, "serial")
                 let end = host.mono_ns(c)
                 let s_ns = int.saturating_sub(end, start)
-                read_bench_mark_done(req_id, s_ns)
+                if prof.enabled() {
+                    if req_id != 0u64 {
+                        read_bench_mark_done(req_id, key_count, RbProfCommit)
+                    }
+                }
                 let _ = conn.send(
                     reply,
                     ReadBenchLoadedCrossReply(rows: take rows, q_ns, s_ns, end_ns: end),
@@ -2162,11 +2259,20 @@ fn read_bench_loaded_cross_control_service(
             CrossLoadedProbe(req_id, take keys, submit_ns, take reply) => {
                 let start = host.mono_ns(c)
                 let q_ns = int.saturating_sub(start, submit_ns)
-                read_bench_mark_dequeue(req_id, q_ns, list.len(keys))
+                let key_count = list.len(keys)
+                if prof.enabled() {
+                    if req_id != 0u64 {
+                        read_bench_mark_dequeue(req_id, key_count)
+                    }
+                }
                 let rows = read_bench_const_rows(keys, n)
                 let end = host.mono_ns(c)
                 let s_ns = int.saturating_sub(end, start)
-                read_bench_mark_done(req_id, s_ns)
+                if prof.enabled() {
+                    if req_id != 0u64 {
+                        read_bench_mark_done(req_id, key_count, RbProfCommit)
+                    }
+                }
                 let _ = conn.send(
                     reply,
                     ReadBenchLoadedCrossReply(rows: take rows, q_ns, s_ns, end_ns: end),
@@ -2514,25 +2620,38 @@ fn read_bench_loaded_run(
             Sender[(List[Option[u64]], u64, u64, u64)],
             Receiver[(List[Option[u64]], u64, u64, u64)],
         ) = channel.new(1)
-        let req_id = op + 1
+        let req_id = if collect {
+            op + 1u64
+        } else {
+            0u64
+        }
         let submit = host.mono_ns(c)
         if prof.enabled() {
-            prof.mark(
-                prof.ENTITY_REQUEST,
-                req_id,
-                prof.STAGE_HEAD_QUEUE,
-                prof.EDGE_BEGIN,
-                0,
-                0,
-                batch,
-            )
+            if req_id != 0u64 {
+                read_bench_mark_submit(req_id, batch)
+            }
         }
         let Ok(()) = channel.send(req, LoadedProbe(req_id, take keys, submit, take rtx)) else {
+            if prof.enabled() {
+                if req_id != 0u64 {
+                    read_bench_mark_send_failed(req_id, batch)
+                }
+            }
             fail("read bench: loaded service closed")
         }
         let enqueued = host.mono_ns(c)
         let Ok((take rows, q_ns, s_ns, end_ns)) = channel.receive(rrx) else {
+            if prof.enabled() {
+                if req_id != 0u64 {
+                    read_bench_mark_reply(req_id, batch, RbProfAbandoned)
+                }
+            }
             fail("read bench: loaded reply closed")
+        }
+        if prof.enabled() {
+            if req_id != 0u64 {
+                read_bench_mark_reply(req_id, batch, RbProfCommit)
+            }
         }
         let done = host.mono_ns(c)
         for row in rows {
@@ -2607,29 +2726,42 @@ fn read_bench_loaded_cross_run(
             list.push(mut keys, k)
             step_state = read_bench_row(step_state, Some(read_bench_value(k)))
         }
-        let req_id = op + 1
+        let req_id = if collect {
+            op + 1u64
+        } else {
+            0u64
+        }
         let submit = host.mono_ns(c)
         if prof.enabled() {
-            prof.mark(
-                prof.ENTITY_REQUEST,
-                req_id,
-                prof.STAGE_HEAD_QUEUE,
-                prof.EDGE_BEGIN,
-                0,
-                0,
-                batch,
-            )
+            if req_id != 0u64 {
+                read_bench_mark_submit(req_id, batch)
+            }
         }
         let Ok(
             (),
         ) = conn.send(req, CrossLoadedProbe(req_id, take keys, submit, conn.client(rtx))) else {
+            if prof.enabled() {
+                if req_id != 0u64 {
+                    read_bench_mark_send_failed(req_id, batch)
+                }
+            }
             fail("read bench: loaded cross service closed")
         }
         let enqueued = host.mono_ns(c)
         let Ok(
             ReadBenchLoadedCrossReply(rows: take rows, q_ns, s_ns, end_ns),
         ) = conn.receive(rrx) else {
+            if prof.enabled() {
+                if req_id != 0u64 {
+                    read_bench_mark_reply(req_id, batch, RbProfAbandoned)
+                }
+            }
             fail("read bench: loaded cross reply closed")
+        }
+        if prof.enabled() {
+            if req_id != 0u64 {
+                read_bench_mark_reply(req_id, batch, RbProfCommit)
+            }
         }
         let done = host.mono_ns(c)
         for row in rows {
