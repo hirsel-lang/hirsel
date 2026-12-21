@@ -3,21 +3,25 @@
 // A miss whose snapshot fits HIRSNAP v1 is built by the builder and read back.
 // A miss writes nothing; a hit writes the verified image. A declined attempt is
 // unavailable, so the driver falls back to the partition path.
-fn release(
+pub type ReleaseRoute = DepotOnly | WithBuilder(u64)
+
+pub fn release_route(
+    role: String,
     origin: String,
-    i: Stdin,
-    d: Dir,
-    n: Net,
-    c: Clock,
-    r: Random,
-    builder: Secret[Bytes],
-    cache: Secret[Bytes],
-) -> Result[Bytes, remote.client.Refusal] waits {
-    let raw = remote.fleet.input(i, 1048696 + remote.fleet.SNAPSHOT_LIMIT)
-        ?=> |why| Invalid(clone(why))
+    raw: Bytes,
+) -> Result[ReleaseRoute, remote.client.Refusal] {
     let size = list.len(raw)
     if size < 112 || list.slice(raw, 0, 8) != b"HIRRELQ\x01" || size > 112 && size < 120 {
         return Error(Invalid("malformed release query"))
+    }
+    if role == "lookup" {
+        if size != 112 || !string.is_empty(origin) {
+            return Error(Invalid("lookup requires a query without an origin or snapshot"))
+        }
+        return Ok(DepotOnly)
+    }
+    if role != "release" {
+        return Error(Invalid("invalid release role"))
     }
     let split = if size > 112 {
         let a: u64 = list.word_le(raw, 112)
@@ -28,6 +32,27 @@ fn release(
     } else {
         112
     }
+    Ok(WithBuilder(split))
+}
+
+fn release(
+    role: String,
+    origin: String,
+    i: Stdin,
+    d: Dir,
+    n: Net,
+    c: Clock,
+    r: Random,
+    builder: Secret[Bytes],
+    cache: Secret[Bytes],
+) -> Result[Bytes, remote.client.Refusal] waits {
+    let max = if role == "lookup" {
+        112u64
+    } else {
+        1048696 + remote.fleet.SNAPSHOT_LIMIT
+    }
+    let raw = remote.fleet.input(i, max) ?=> |why| Invalid(clone(why))
+    let route = release_route(role, origin, raw)?
     let compiler = remote.fleet.setting(d, "compiler") ?=> |why| Invalid(clone(why))
     let identity = remote.fleet.setting(d, "build.key") ?=> |why| Invalid(clone(why))
     let (
@@ -41,9 +66,16 @@ fn release(
     }
     let policy = std.hex.decode_string(policy) ?=> |_| Invalid("invalid release.policy")
     let audience = std.hex.decode_string(audience) ?=> |_| Invalid("invalid release.audience")
-    let session = remote.fleet.session(d, n, c, builder, "build") ?=> |why| Invalid(clone(why))
-    if origin != "https://\(session.peer.authority)" {
-        return Error(Invalid("origin does not match the authorized endpoint"))
+    let submission = match route {
+        DepotOnly => None,
+        WithBuilder(split) => {
+            let session = remote.fleet.session(d, n, c, builder, "build")
+                ?=> |why| Invalid(clone(why))
+            if origin != "https://\(session.peer.authority)" {
+                return Error(Invalid("origin does not match the authorized endpoint"))
+            }
+            Some((take session, split))
+        },
     }
     let depot = remote.fleet.session(d, n, c, cache, "depot") ?=> |why| Invalid(clone(why))
     let trust = remote.fleet.ReleaseTrust(
@@ -65,23 +97,27 @@ fn release(
     )
     let action = remote.fleet.release_action(trust, query) ?=> |why| Invalid(clone(why))
     let mut found = remote.fleet.lookup_release(depot, action) ?=> |why| Unavailable(clone(why))
-    let options = list.slice(raw, order.min(size, 120), split)
-    let capture = list.slice(raw, split, size)
-    let limit: u64 = list.word_le(raw, 104)
-    if option.is_none(found)
-        && list.len(options) > 0
-        && list.len(options) <= 1048576
-        && list.len(capture) > 0
-        && remote.fleet.MANIFEST_SIZE + list.len(options) + list.len(capture)
-            <= order.min(limit, remote.fleet.SNAPSHOT_LIMIT) {
-        let attempt = remote.client.release_attempt(session, r, trust, limit, options, capture)
-        if let Error(Invalid(why)) = attempt && string.starts_with(why, "attempt refused (HTTP ") {
-            return Error(Unavailable(clone(why)))
-        }
-        let _ = attempt?
-        found = remote.fleet.lookup_release(depot, action) ?=> |why| Unavailable(clone(why))
-        if option.is_none(found) {
-            return Error(Invalid("builder completed without publishing the release"))
+    if let Some((session, split)) = view submission && option.is_none(found) {
+        let size = list.len(raw)
+        let options = list.slice(raw, order.min(size, 120), split)
+        let capture = list.slice(raw, split, size)
+        let limit: u64 = list.word_le(raw, 104)
+        if list.len(options) > 0
+            && list.len(options) <= 1048576
+            && list.len(capture) > 0
+            && remote.fleet.MANIFEST_SIZE + list.len(options) + list.len(capture)
+                <= order.min(limit, remote.fleet.SNAPSHOT_LIMIT) {
+            let attempt = remote.client.release_attempt(session, r, trust, limit, options, capture)
+            if let Error(
+                Invalid(why),
+            ) = attempt && string.starts_with(why, "attempt refused (HTTP ") {
+                return Error(Unavailable(clone(why)))
+            }
+            let _ = attempt?
+            found = remote.fleet.lookup_release(depot, action) ?=> |why| Unavailable(clone(why))
+            if option.is_none(found) {
+                return Error(Invalid("builder completed without publishing the release"))
+            }
         }
     }
     let Some(found) = found else {
@@ -116,8 +152,8 @@ fn run(
 ) -> Result[Bytes, remote.client.Refusal] waits {
     let role = remote.service.argument(argv, 0) ?=> |why| Invalid(clone(why))
     let origin = remote.service.argument(argv, 1) ?=> |why| Invalid(clone(why))
-    if role == "release" {
-        return release(origin, i, d, n, c, r, secret.share(builder), secret.share(cache))
+    if role == "release" || role == "lookup" {
+        return release(role, origin, i, d, n, c, r, secret.share(builder), secret.share(cache))
     }
     let kind = match role {
         "build" => remote.attempts.Build,
