@@ -145,6 +145,7 @@ static void answer(int channel, char *name, Word capacity, const uint8_t *bytes,
 
 static void launcher(int channel) {
     const uint8_t ips[] = {0,4,192,0,2,7,6,0x20,1,13,184,0,0,0,0,0,0,0,0,0,0,0,1,0};
+    answer(channel, "localhost", 1, (uint8_t[]){0,4,127,0,0,1,0}, 7);
     answer(channel, "Alpha.Test", 2, ips, sizeof ips);
     answer(channel, "Alpha.Test", 2, ips, sizeof ips);
     answer(channel, "blocked.test", 1, (uint8_t[]){2}, 1);
@@ -173,6 +174,11 @@ static uint8_t pending(Word ctx, Word *result, Word *input) {
 static uint8_t live(Word ctx, Word cfg, Word out) {
     (void)cfg; (void)out;
     assert(fcntl(4, F_GETFD) & FD_CLOEXEC);
+    Ip loopback;
+    Buffer one = {&loopback, 0, 1};
+    assert(lookup(ctx, 2, "other.localhost", &one).error == 1 && !one.len);
+    assert(ok(lookup(ctx, 2, "localhost", &one)) == 1 && one.len == 1);
+    assert(!loopback.tag && !memcmp(loopback.v4, (uint8_t[]){127,0,0,1}, 4));
     addresses(ctx, 2);
     Ip ip;
     Buffer buf = {&ip, 0, 1}, name = text("late.test");
@@ -253,15 +259,21 @@ static uint8_t unreachable(Word ctx, Word cfg, Word out) {
 
 int main(void) {
     char patterns[] = "*.test,2001:db8:0:0:0:0:0:1";
-    Word rule[11] = {3, [4]=(Word)patterns, [5]=sizeof patterns - 1};
+    Word rules[][11] = {
+        {1,0,0x7f000001,32 | (1UL<<16) | (65535UL<<32)},
+        {0,0,0x7f000001,32 | (1UL<<16) | (65535UL<<32)},
+        {3, [4]=(Word)"localhost", [5]=9},
+        {3, [4]=(Word)patterns, [5]=sizeof patterns - 1}
+    };
     Word params[] = {1,0,2,0,9,0};
-    Word input[40] = {1048576, [5]=518, [7]=(Word)params, [8]=3, [9]=(Word)rule, [10]=1};
+    Word input[40] = {1048576, [5]=518, [7]=(Word)params, [8]=3, [9]=(Word)rules, [10]=3};
     const char *key = "HIRSEL_RESOLVER_INSTANCE";
     char instance[33];
     for (unsigned i = 0; i < 16; ++i)
         assert(snprintf(instance + 2*i, 3, "%x%X", i, i) == 2);
     assert(!unsetenv(key));
     assert(hirsel_core_os_run(input, 0, unreachable) == 103);
+    input[10] = 4;
     Word tasks[] = {9,0};
     Word sim[40] = {1048576, [5]=512, [7]=(Word)tasks, [8]=1};
     assert(!hirsel_core_os_run(sim, 0, served));

@@ -198,6 +198,48 @@ static void bound_scram(Word ctx, Word w) {
     assert(ok(hirsel_core_host_io(ctx, 238, handle, verify, 2, 0)) == 1);
 }
 
+typedef struct { Word sender, receiver, available; uint8_t status; } Channel;
+typedef struct { uint8_t kind, status; } Transfer;
+extern Channel hirsel_core_channel_new(Word, Word, Value, Word);
+extern Transfer hirsel_core_receive(Word, Word, Word *, Word);
+extern void hirsel_core_sender_drop(Word);
+extern uint8_t hirsel_core_receiver_drop(Word, Word);
+extern Outcome hirsel_core_host_shared_receive(Word, Word, Word, Word);
+
+static void shared_request(Word ctx, Word reader) {
+    Channel ch = hirsel_core_channel_new(ctx, 1, (Value){8,8,8,0}, 0);
+    assert(!ch.status && ch.sender);
+    Word set = ok(hirsel_core_host_shared_receive(ctx, ch.sender, 7, 0));
+    Word lend[] = {reader, 41, 0}, credit[] = {41, 2}, note = 0;
+    char data[16] = {'>'};
+    Buffer b = {data, 1, sizeof data};
+    Word stamp[] = {1, 1}, take[] = {(Word)&b, (Word)stamp};
+    if (scenario == PUBLIC) {
+        assert(!ok(hirsel_core_host_io(ctx, 221, set, lend, 2, 0)));
+        assert(hirsel_core_host_io(ctx, 221, set, take, 6, 0).error == 6 && b.len == 1);
+        assert(!ok(hirsel_core_host_io(ctx, 221, set, credit, 3, 0)));
+        assert(hirsel_core_receive(ctx, ch.receiver, &note, 0).kind == 1 && note == 7);
+        Word selected[] = {41, (Word)&b};
+        Outcome first = hirsel_core_host_io(ctx, 221, set, selected, 8, 0);
+        assert(ok(first) == 41 && first.written == 2 && b.len == 3 && !memcmp(data, ">qu", 3));
+        assert(hirsel_core_host_io(ctx, 221, set, take, 6, 0).error == 6 && b.len == 3);
+        credit[1] = 3;
+        assert(!ok(hirsel_core_host_io(ctx, 221, set, credit, 3, 0)));
+    } else {
+        assert(ok(hirsel_core_host_recv_bounded(ctx, reader, &b, 2, 0,0,0,0)) == 2);
+        assert(!ok(hirsel_core_host_io(ctx, 221, set, lend, 1, 0)));
+    }
+    // The peer waits for the reply. No new fd edge can announce this suffix.
+    assert(hirsel_core_receive(ctx, ch.receiver, &note, 0).kind == 1 && note == 7);
+    Outcome last = hirsel_core_host_io(ctx, 221, set, take, 9, 0);
+    assert(ok(last) == 41 && last.written == 3 && !stamp[0] && !stamp[1]);
+    assert(b.len == 6 && !memcmp(data, ">query", 6));
+    assert(!ok(hirsel_core_host_io(ctx, 221, set, credit, 4, 0)));
+    hirsel_core_socket_drop(ctx, set);
+    hirsel_core_sender_drop(ch.sender);
+    assert(!hirsel_core_receiver_drop(ctx, ch.receiver));
+}
+
 static uint8_t serve(Word ctx, Word *result, Word *arg) {
     Address a = hirsel_core_host_accept(ctx, *arg, 0,0,0,0);
     assert(!a.status && !a.error);
@@ -234,24 +276,35 @@ static uint8_t serve(Word ctx, Word *result, Word *arg) {
     receive(ctx, halves.value, "20:14:a b|a+b|YSBiXAo=\\\\\\n");
     if (scenario == PLAIN) receive(ctx, halves.value, BOUND_FINAL);
     if (scenario == ED25519) receive(ctx, halves.value, "Bearer fixture-token");
+    if (scenario == PUBLIC || scenario == HYBRID) shared_request(ctx, halves.value);
     send_text(ctx, halves.written, "reply");
     hirsel_core_socket_drop(ctx, halves.written);
-    hirsel_core_socket_drop(ctx, halves.value);
+    if (scenario != PUBLIC && scenario != HYBRID) hirsel_core_socket_drop(ctx, halves.value);
     return 0;
 }
 
-typedef struct { Word sender, receiver, available; uint8_t status; } Channel;
-extern Channel hirsel_core_channel_new(Word, Word, Value, Word);
-extern void hirsel_core_sender_drop(Word);
-extern uint8_t hirsel_core_receiver_drop(Word, Word);
-extern Outcome hirsel_core_host_shared_receive(Word, Word, Word, Word);
+static Outcome next_reply(Word ctx, Word set, Word receiver, Buffer *buf) {
+    Word take[] = {(Word)buf}, note = 0;
+    Outcome r = hirsel_core_host_io(ctx, 221, set, take, 6, 0);
+    while (r.error == 6) {
+        assert(hirsel_core_receive(ctx, receiver, &note, 0).kind == 1 && note == 7);
+        r = hirsel_core_host_io(ctx, 221, set, take, 6, 0);
+    }
+    return r;
+}
 
-static void shared_reply(Word ctx, Word writer) {
+static void shared_reply(Word ctx, Word reader, Word writer) {
     Channel ch = hirsel_core_channel_new(ctx, 1, (Value){8,8,8,0}, 0);
     assert(!ch.status && ch.sender);
     Word set = ok(hirsel_core_host_shared_receive(ctx, ch.sender, 7, 0));
     Word lend[] = {writer, 4};
     assert(!ok(hirsel_core_host_io(ctx, 221, set, lend, 10, 0)));
+    Word read_half[] = {reader, 4, 5};
+    assert(!ok(hirsel_core_host_io(ctx, 221, set, read_half, 2, 0)));
+    char data[8];
+    Buffer reply = {data, 0, sizeof data};
+    Outcome piece = next_reply(ctx, set, ch.receiver, &reply);
+    assert(ok(piece) == 4 && piece.written == 5 && reply.len == 5 && !memcmp(data, "reply", 5));
     Buffer head = text("do"), tail = text("ne");
     Word args[] = {4, (Word)&head, (Word)&tail};
     Word unsupported = 8 | (0x40000002UL << 32);
@@ -268,6 +321,13 @@ static void shared_reply(Word ctx, Word writer) {
     head.len = tail.len = 0;
     assert(!ok(hirsel_core_host_io(ctx, 221, set, args, 14, 0)));
     assert(!ok(hirsel_core_host_io(ctx, 221, set, args, 11, 0)));
+    Word take[] = {(Word)&reply}, credit[] = {4, 1};
+    assert(hirsel_core_host_io(ctx, 221, set, take, 6, 0).error == 6);
+    assert(!ok(hirsel_core_host_io(ctx, 221, set, credit, 3, 0)));
+    Outcome end = next_reply(ctx, set, ch.receiver, &reply);
+    assert(ok(end) == 4 && !end.written && reply.len == 5);
+    assert(hirsel_core_host_io(ctx, 221, set, take, 6, 0).error == 6);
+    assert(!ok(hirsel_core_host_io(ctx, 221, set, credit, 4, 0)));
     hirsel_core_socket_drop(ctx, set);
     hirsel_core_sender_drop(ch.sender);
     assert(!hirsel_core_receiver_drop(ctx, ch.receiver));
@@ -297,10 +357,13 @@ static void client(Word ctx, uint16_t port) {
     if (scenario != PRESENT) send_secret(ctx, halves.written);
     if (scenario == PLAIN) bound_scram(ctx, halves.written);
     if (scenario == ED25519) send_bearer(ctx, halves.written);
-    receive(ctx, ok(halves), "reply");
-    if (scenario == PRESENT) shared_reply(ctx, halves.written);
-    else hirsel_core_socket_drop(ctx, halves.written);
-    hirsel_core_socket_drop(ctx, halves.value);
+    if (scenario == PUBLIC || scenario == HYBRID) send_text(ctx, halves.written, "query");
+    if (scenario == PRESENT) shared_reply(ctx, ok(halves), halves.written);
+    else {
+        receive(ctx, ok(halves), "reply");
+        hirsel_core_socket_drop(ctx, halves.written);
+        hirsel_core_socket_drop(ctx, halves.value);
+    }
 }
 
 static uint8_t exercise(Word ctx, Word cfg, Word out) {
