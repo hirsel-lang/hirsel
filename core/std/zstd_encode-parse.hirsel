@@ -1,11 +1,10 @@
-// Look ahead two positions from each improving match. The short head
-// preserves four-byte matches without walking a chain of common prefixes.
-fn scan_lazy2(
+// Linear-buffer (ring == 0) lazy2 match finder for level 9.
+// Single full-width 5-byte hash table (1 << hlog entries) + bounded chain walk.
+fn scan_lazy2_linear(
     src: Bytes,
     start: u64,
     end: u64,
     base: u64,
-    ring: u64,
     hlog: u64,
     clog: u64,
     window: u64,
@@ -15,15 +14,16 @@ fn scan_lazy2(
     mut block_lits: Bytes,
     mut seqs: Bytes,
 ) -> (Inline[u64, 3], u64, u64) noalloc {
-    let half_b = 1u64 << (hlog + 1)
-    let short_shift64 = 63 - hlog
-    let short_bmask = half_b - 4
+    let h_shift32: u32 = int.truncate(62 - hlog)
+    let h_bmask = ((1u64 << hlog) - 1) << 2
     let mask = (1u64 << clog) - 1
     let c_bmask = mask << 2
-    assert(half_b + half_b <= list.len(heads))
+    assert(h_bmask + 4 <= list.len(heads))
     assert(c_bmask + 4 <= list.len(chains))
-    let no_ring = ring == 0
-    let mut reps = initial_reps
+    let block_lits_len = list.len(block_lits)
+    let mut r0 = initial_reps[0]
+    let mut r1 = initial_reps[1]
+    let mut r2 = initial_reps[2]
     let mut at = start
     let mut anchor = at
     let mut insert = at
@@ -36,79 +36,170 @@ fn scan_lazy2(
         let mut length = 0u64
         let mut distance = 0u64
         while int.wrapping_add(j, 8) <= end && j <= int.wrapping_add(at, 2) {
-            let mut short = 0u64
-            let mut cand = 0u64
-            let mut prefix = 0u64
-            // The chosen match covers the two lookahead positions. Insert
-            // each intervening prefix once, including the current position.
-            while insert <= j {
-                prefix = list.word_le(src, insert)
-                let h_off = (int.wrapping_mul(prefix, 0x9E3779B100000000u64) >> short_shift64)
-                    & short_bmask
-                let key = int.wrapping_mul(prefix & 0xffffffffff, 11400714819323198485u64)
-                let bucket_off = half_b | ((key >> short_shift64) & short_bmask)
+            // Insert intervening positions into the 5-byte chain (stride-2 inside matches).
+            while int.wrapping_add(insert, 4) <= j {
+                let w: u64 = list.word_le(src, insert)
+                let pos0 = int.wrapping_add(base, insert)
+                let key0 = int.wrapping_mul(w & 0xffffffffff, 11400714819323198485u64)
+                let b0 = int.wrapping_shr(key0, h_shift32) & h_bmask
+                let prev0: u32 = list.word_le(heads, b0)
+                let st0: u32 = int.truncate(int.wrapping_add(pos0, 1))
+                list.set_word_le(mut chains, (pos0 << 2) & c_bmask, prev0)
+                list.set_word_le(mut heads, b0, st0)
+                let pos2 = int.wrapping_add(pos0, 2)
+                let key2 = int.wrapping_mul((w >> 16) & 0xffffffffff, 11400714819323198485u64)
+                let b2 = int.wrapping_shr(key2, h_shift32) & h_bmask
+                let prev2: u32 = list.word_le(heads, b2)
+                let st2: u32 = int.truncate(int.wrapping_add(pos2, 1))
+                list.set_word_le(mut chains, (pos2 << 2) & c_bmask, prev2)
+                list.set_word_le(mut heads, b2, st2)
+                insert = int.wrapping_add(insert, 4)
+            }
+            while insert < j {
+                let p: u64 = list.word_le(src, insert)
+                let key = int.wrapping_mul(p & 0xffffffffff, 11400714819323198485u64)
+                let bucket_off = int.wrapping_shr(key, h_shift32) & h_bmask
                 let pos = int.wrapping_add(base, insert)
                 let stored: u32 = int.truncate(int.wrapping_add(pos, 1))
-                let short32: u32 = list.word_le(heads, h_off)
-                short = int.widen(short32)
                 let previous: u32 = list.word_le(heads, bucket_off)
-                cand = int.widen(previous)
                 list.set_word_le(mut chains, (pos << 2) & c_bmask, previous)
-                list.set_word_le(mut heads, h_off, stored)
                 list.set_word_le(mut heads, bucket_off, stored)
                 insert = int.wrapping_add(insert, 1)
             }
-            let rel1 = int.wrapping_add(int.wrapping_add(base, j), 1)
-            let jr = int.wrapping_add(j, ring)
-            let cap = if jr < window {
-                jr
+            let prefix: u64 = list.word_le(src, j)
+            let key = int.wrapping_mul(prefix & 0xffffffffff, 11400714819323198485u64)
+            let bucket_off = int.wrapping_shr(key, h_shift32) & h_bmask
+            let pos = int.wrapping_add(base, j)
+            let rel1 = int.wrapping_add(pos, 1)
+            let stored: u32 = int.truncate(rel1)
+            let previous: u32 = list.word_le(heads, bucket_off)
+            let mut cand: u64 = int.widen(previous)
+            list.set_word_le(mut chains, (pos << 2) & c_bmask, previous)
+            list.set_word_le(mut heads, bucket_off, stored)
+            insert = int.wrapping_add(j, 1)
+
+            let cap = if j < window {
+                j
             } else {
                 window
             }
             let oldest = int.wrapping_sub(rel1, cap)
-            let mut best = 2u64
             let avail = int.wrapping_sub(end, j)
-            for k in 0u64 .. 20 {
-                let dist = if k < 3 {
-                    let d = if j > anchor {
-                        reps[k]
-                    } else if k == 2 {
-                        int.wrapping_sub(reps[0], 1)
-                    } else {
-                        reps[int.wrapping_add(k, 1)]
-                    }
-                    if d == 0 || d > cap {
-                        continue
-                    }
-                    d
-                } else if k == 3 {
-                    if short == cand || short < oldest {
-                        continue
-                    }
-                    int.wrapping_sub(rel1, short)
+            let step_cost = int.wrapping_sub(j, first) << 1
+            let mut best: u64 = if score > 0 {
+                let min_need = int.wrapping_add(score, step_cost) >> 2
+                if min_need > 2 {
+                    min_need
                 } else {
-                    if cand < oldest {
-                        break
-                    }
-                    let d = int.wrapping_sub(rel1, cand)
-                    cand = if d > mask {
-                        0u64
-                    } else {
-                        let c32: u32 = list.word_le(
-                            chains,
-                            (int.wrapping_sub(cand, 1) << 2) & c_bmask,
+                    2u64
+                }
+            } else {
+                2u64
+            }
+            let mut end4: u32 = if best >= 3 && best < avail {
+                list.word_le(src, int.wrapping_add(j, int.wrapping_sub(best, 3)))
+            } else {
+                0u32
+            }
+
+            // 1. Check primary repeat offset (r0 if literals preceded, else r1; offset cost = 0).
+            if best < 64 && best < avail {
+                let dist = if j > anchor {
+                    r0
+                } else {
+                    r1
+                }
+                if dist > 0 && dist <= cap {
+                    let idx = int.wrapping_sub(j, dist)
+                    let ok_rep = if best >= 3 {
+                        let m4: u32 = list.word_le(
+                            src,
+                            int.wrapping_add(idx, int.wrapping_sub(best, 3)),
                         )
-                        int.widen(c32)
+                        m4 == end4
+                    } else {
+                        true
                     }
-                    d
+                    if ok_rep {
+                        let word: u64 = list.word_le(src, idx)
+                        let diff = word ^ prefix
+                        let n: u64 = if diff != 0 {
+                            int.widen(int.trailing_zeros(diff)) >> 3
+                        } else if avail >= 16 {
+                            let w2a: u64 = list.word_le(src, int.wrapping_add(idx, 8))
+                            let w2b: u64 = list.word_le(src, int.wrapping_add(j, 8))
+                            let diff2 = w2a ^ w2b
+                            if diff2 != 0 {
+                                int.wrapping_add(8, int.widen(int.trailing_zeros(diff2)) >> 3)
+                            } else {
+                                int.wrapping_add(
+                                    16,
+                                    shared(
+                                        src,
+                                        int.wrapping_add(idx, 16),
+                                        int.wrapping_add(j, 16),
+                                        int.wrapping_sub(avail, 16),
+                                    ),
+                                )
+                            }
+                        } else {
+                            int.wrapping_add(
+                                8,
+                                shared(
+                                    src,
+                                    int.wrapping_add(idx, 8),
+                                    int.wrapping_add(j, 8),
+                                    int.wrapping_sub(avail, 8),
+                                ),
+                            )
+                        }
+                        if n > best {
+                            best = n
+                            if best < avail {
+                                end4 = list.word_le(
+                                    src,
+                                    int.wrapping_add(j, int.wrapping_sub(best, 3)),
+                                )
+                            }
+                            let n4 = n << 2
+                            if n4 > int.wrapping_add(score, step_cost) {
+                                score = int.wrapping_sub(n4, step_cost)
+                                length = n
+                                at = j
+                                distance = dist
+                            }
+                        }
+                    }
                 }
-                let idx = if no_ring || dist <= j {
-                    int.wrapping_sub(j, dist)
-                } else {
-                    int.wrapping_sub(jr, dist)
-                }
-                if best >= 8 && src[int.wrapping_add(idx, best)] != src[int.wrapping_add(j, best)] {
-                    continue
+            }
+
+            // 2. Walk the 5-byte hash chain (12 hops at first position, 6 on lookahead).
+            let mut hops: u64 = if j == first {
+                12
+            } else {
+                6
+            }
+            while hops > 0 && best < 64 && best < avail && cand >= oldest {
+                hops = int.wrapping_sub(hops, 1)
+                let dist = int.wrapping_sub(rel1, cand)
+                let idx = int.wrapping_sub(j, dist)
+                let next_cand = cand
+                cand = 0u64
+                if best >= 3 {
+                    let m4: u32 = list.word_le(
+                        src,
+                        int.wrapping_add(idx, int.wrapping_sub(best, 3)),
+                    )
+                    if m4 != end4 {
+                        if hops > 0 && dist <= mask {
+                            let c32: u32 = list.word_le(
+                                chains,
+                                (int.wrapping_sub(next_cand, 1) << 2) & c_bmask,
+                            )
+                            cand = int.widen(c32)
+                        }
+                        continue
+                    }
                 }
                 let word: u64 = list.word_le(src, idx)
                 let diff = word ^ prefix
@@ -142,36 +233,35 @@ fn scan_lazy2(
                         ),
                     )
                 }
-                if n <= best {
-                    continue
-                }
-                best = n
-                let off_cost = if k < 3 {
-                    0u64
-                } else {
+                if n > best {
+                    best = n
+                    if best < avail {
+                        end4 = list.word_le(src, int.wrapping_add(j, int.wrapping_sub(best, 3)))
+                    }
                     let lz: u64 = int.widen(int.leading_zeros(int.wrapping_add(dist, 3)))
-                    int.wrapping_sub(65, lz)
+                    let cost = int.wrapping_add(step_cost, int.wrapping_sub(65, lz))
+                    let n4 = n << 2
+                    if n4 > int.wrapping_add(score, cost) {
+                        score = int.wrapping_sub(n4, cost)
+                        length = n
+                        at = j
+                        distance = dist
+                    }
                 }
-                let cost = int.wrapping_add(int.wrapping_sub(j, first) << 1, off_cost)
-                let n4 = n << 2
-                if n4 > int.wrapping_add(score, cost) {
-                    score = int.wrapping_sub(n4, cost)
-                    length = n
-                    at = j
-                    distance = dist
-                }
-                if best >= 128 || best == avail {
-                    break
+                if hops > 0 && best < 64 && best < avail && dist <= mask {
+                    let c32: u32 = list.word_le(
+                        chains,
+                        (int.wrapping_sub(next_cand, 1) << 2) & c_bmask,
+                    )
+                    cand = int.widen(c32)
                 }
             }
-            if length == 0 || length >= 128 {
+            if length == 0 || length >= 64 {
                 break
             }
             j = int.wrapping_add(j, 1)
         }
         if length == 0 {
-            // Thin out long literal runs, retaining the last eight prefixes
-            // before a probe so short local repetitions remain visible.
             at = int.wrapping_add(at, int.wrapping_add(1, int.wrapping_sub(at, anchor) >> 6))
             if int.wrapping_sub(at, anchor) > 128 && int.wrapping_add(insert, 8) < at {
                 insert = int.wrapping_sub(at, 8)
@@ -179,23 +269,453 @@ fn scan_lazy2(
             continue
         }
         let stop = int.wrapping_add(at, length)
-        if no_ring {
-            while at > anchor
-                && at > distance
-                && src[int.wrapping_sub(at, 1)]
-                    == src[int.wrapping_sub(int.wrapping_sub(at, 1), distance)] {
-                at = int.wrapping_sub(at, 1)
-            }
-        } else {
-            while at > anchor
-                && int.wrapping_add(at, ring) > distance
-                && src[int.wrapping_sub(at, 1)]
-                    == src[history_at(int.wrapping_sub(at, 1), distance, ring)] {
-                at = int.wrapping_sub(at, 1)
-            }
+        while at > anchor
+            && at > distance
+            && src[int.wrapping_sub(at, 1)]
+                == src[int.wrapping_sub(int.wrapping_sub(at, 1), distance)] {
+            at = int.wrapping_sub(at, 1)
         }
         let run = int.wrapping_sub(at, anchor)
-        let offset = encode_offset_value(run, distance, mut reps)
+        let offset: u64 = if run > 0 {
+            if distance == r0 {
+                1
+            } else if distance == r1 {
+                r1 = r0
+                r0 = distance
+                2
+            } else if distance == r2 {
+                r2 = r1
+                r1 = r0
+                r0 = distance
+                3
+            } else {
+                r2 = r1
+                r1 = r0
+                r0 = distance
+                int.wrapping_add(distance, 3)
+            }
+        } else if distance == r1 {
+            r1 = r0
+            r0 = distance
+            1
+        } else if distance == r2 {
+            r2 = r1
+            r1 = r0
+            r0 = distance
+            2
+        } else if r0 > 1 && distance == int.wrapping_sub(r0, 1) {
+            r2 = r1
+            r1 = r0
+            r0 = distance
+            3
+        } else {
+            r2 = r1
+            r1 = r0
+            r0 = distance
+            int.wrapping_add(distance, 3)
+        }
+        if run > 0 {
+            if run <= 16
+                && int.wrapping_add(anchor, 16) <= end
+                && int.wrapping_add(literals, 16) <= block_lits_len {
+                let lv: Simd[u8, 16] = list.lanes(src, anchor)
+                list.set_lanes(mut block_lits, literals, lv)
+                literals = int.wrapping_add(literals, run)
+            } else {
+                copy_lits_at(mut block_lits, mut literals, src, anchor, at)
+            }
+        }
+        list.set_word_le(
+            mut seqs,
+            count << 3,
+            run | (int.wrapping_sub(stop, at) << 18) | (offset << 36),
+        )
+        count = int.wrapping_add(count, 1)
+        anchor = stop
+        at = stop
+        if int.wrapping_add(insert, 64) < at {
+            insert = int.wrapping_sub(at, 64)
+        }
+    }
+    if count > 0 && anchor < end {
+        copy_lits_at(mut block_lits, mut literals, src, anchor, end)
+    }
+    ([r0, r1, r2], literals, count)
+}
+
+// Look ahead two positions from each improving match. The short head
+// preserves four-byte matches without walking a chain of common prefixes.
+fn scan_lazy2(
+    src: Bytes,
+    start: u64,
+    end: u64,
+    base: u64,
+    ring: u64,
+    hlog: u64,
+    clog: u64,
+    window: u64,
+    initial_reps: Inline[u64, 3],
+    mut heads: Bytes,
+    mut chains: Bytes,
+    mut block_lits: Bytes,
+    mut seqs: Bytes,
+) -> (Inline[u64, 3], u64, u64) noalloc {
+    if ring == 0 {
+        return scan_lazy2_linear(
+            src,
+            start,
+            end,
+            base,
+            hlog,
+            clog,
+            window,
+            initial_reps,
+            mut heads,
+            mut chains,
+            mut block_lits,
+            mut seqs,
+        )
+    }
+    scan_lazy2_chain(
+        src,
+        start,
+        end,
+        base,
+        ring,
+        hlog,
+        clog,
+        window,
+        initial_reps,
+        mut heads,
+        mut chains,
+        mut block_lits,
+        mut seqs,
+    )
+}
+
+fn scan_lazy2_chain(
+    src: Bytes,
+    start: u64,
+    end: u64,
+    base: u64,
+    ring: u64,
+    hlog: u64,
+    clog: u64,
+    window: u64,
+    initial_reps: Inline[u64, 3],
+    mut heads: Bytes,
+    mut chains: Bytes,
+    mut block_lits: Bytes,
+    mut seqs: Bytes,
+) -> (Inline[u64, 3], u64, u64) noalloc {
+    let h_shift32: u32 = int.truncate(62 - hlog)
+    let h_bmask = ((1u64 << hlog) - 1) << 2
+    let mask = (1u64 << clog) - 1
+    let c_bmask = mask << 2
+    assert(h_bmask + 4 <= list.len(heads))
+    assert(c_bmask + 4 <= list.len(chains))
+    let src_len = list.len(src)
+    let mut r0 = initial_reps[0]
+    let mut r1 = initial_reps[1]
+    let mut r2 = initial_reps[2]
+    let mut at = start
+    let mut anchor = at
+    let mut insert = at
+    let mut count = 0u64
+    let mut literals = 0u64
+    while int.wrapping_add(at, 8) <= end {
+        let first = at
+        let mut j = at
+        let mut score = 0u64
+        let mut length = 0u64
+        let mut distance = 0u64
+        while int.wrapping_add(j, 8) <= end && j <= int.wrapping_add(at, 2) {
+            while int.wrapping_add(insert, 4) <= j {
+                let w: u64 = list.word_le(src, insert)
+                let pos0 = int.wrapping_add(base, insert)
+                let key0 = int.wrapping_mul(w & 0xffffffffff, 11400714819323198485u64)
+                let b0 = int.wrapping_shr(key0, h_shift32) & h_bmask
+                let prev0: u32 = list.word_le(heads, b0)
+                let st0: u32 = int.truncate(int.wrapping_add(pos0, 1))
+                list.set_word_le(mut chains, (pos0 << 2) & c_bmask, prev0)
+                list.set_word_le(mut heads, b0, st0)
+                let pos2 = int.wrapping_add(pos0, 2)
+                let key2 = int.wrapping_mul((w >> 16) & 0xffffffffff, 11400714819323198485u64)
+                let b2 = int.wrapping_shr(key2, h_shift32) & h_bmask
+                let prev2: u32 = list.word_le(heads, b2)
+                let st2: u32 = int.truncate(int.wrapping_add(pos2, 1))
+                list.set_word_le(mut chains, (pos2 << 2) & c_bmask, prev2)
+                list.set_word_le(mut heads, b2, st2)
+                insert = int.wrapping_add(insert, 4)
+            }
+            while insert < j {
+                let p: u64 = list.word_le(src, insert)
+                let key = int.wrapping_mul(p & 0xffffffffff, 11400714819323198485u64)
+                let bucket_off = int.wrapping_shr(key, h_shift32) & h_bmask
+                let pos = int.wrapping_add(base, insert)
+                let stored: u32 = int.truncate(int.wrapping_add(pos, 1))
+                let previous: u32 = list.word_le(heads, bucket_off)
+                list.set_word_le(mut chains, (pos << 2) & c_bmask, previous)
+                list.set_word_le(mut heads, bucket_off, stored)
+                insert = int.wrapping_add(insert, 1)
+            }
+            let prefix: u64 = list.word_le(src, j)
+            let key = int.wrapping_mul(prefix & 0xffffffffff, 11400714819323198485u64)
+            let bucket_off = int.wrapping_shr(key, h_shift32) & h_bmask
+            let pos = int.wrapping_add(base, j)
+            let rel1 = int.wrapping_add(pos, 1)
+            let stored: u32 = int.truncate(rel1)
+            let previous: u32 = list.word_le(heads, bucket_off)
+            let mut cand: u64 = int.widen(previous)
+            list.set_word_le(mut chains, (pos << 2) & c_bmask, previous)
+            list.set_word_le(mut heads, bucket_off, stored)
+            insert = int.wrapping_add(j, 1)
+
+            let jr = int.wrapping_add(j, ring)
+            let cap = if jr < window {
+                jr
+            } else {
+                window
+            }
+            let oldest = int.wrapping_sub(rel1, cap)
+            let avail = int.wrapping_sub(end, j)
+            let step_cost = int.wrapping_sub(j, first) << 1
+            let mut best: u64 = if score > 0 {
+                let min_need = int.wrapping_add(score, step_cost) >> 2
+                if min_need > 2 {
+                    min_need
+                } else {
+                    2u64
+                }
+            } else {
+                2u64
+            }
+            let mut end4: u32 = if best >= 3 && best < avail {
+                list.word_le(src, int.wrapping_add(j, int.wrapping_sub(best, 3)))
+            } else {
+                0u32
+            }
+
+            if best < 64 && best < avail {
+                let dist = if j > anchor {
+                    r0
+                } else {
+                    r1
+                }
+                if dist > 0 && dist <= cap {
+                    let idx = if dist <= j {
+                        int.wrapping_sub(j, dist)
+                    } else {
+                        int.wrapping_sub(jr, dist)
+                    }
+                    let ok_rep = if best >= 3
+                        && int.wrapping_add(idx, int.wrapping_add(best, 1)) <= src_len {
+                        let m4: u32 = list.word_le(
+                            src,
+                            int.wrapping_add(idx, int.wrapping_sub(best, 3)),
+                        )
+                        m4 == end4
+                    } else {
+                        true
+                    }
+                    if ok_rep {
+                        let word: u64 = list.word_le(src, idx)
+                        let diff = word ^ prefix
+                        let n: u64 = if diff != 0 {
+                            int.widen(int.trailing_zeros(diff)) >> 3
+                        } else if avail >= 16 && int.wrapping_add(idx, 16) <= src_len {
+                            let w2a: u64 = list.word_le(src, int.wrapping_add(idx, 8))
+                            let w2b: u64 = list.word_le(src, int.wrapping_add(j, 8))
+                            let diff2 = w2a ^ w2b
+                            if diff2 != 0 {
+                                int.wrapping_add(8, int.widen(int.trailing_zeros(diff2)) >> 3)
+                            } else {
+                                int.wrapping_add(
+                                    16,
+                                    shared(
+                                        src,
+                                        int.wrapping_add(idx, 16),
+                                        int.wrapping_add(j, 16),
+                                        int.wrapping_sub(avail, 16),
+                                    ),
+                                )
+                            }
+                        } else {
+                            int.wrapping_add(
+                                8,
+                                shared(
+                                    src,
+                                    int.wrapping_add(idx, 8),
+                                    int.wrapping_add(j, 8),
+                                    int.wrapping_sub(avail, 8),
+                                ),
+                            )
+                        }
+                        if n > best {
+                            best = n
+                            if best < avail {
+                                end4 = list.word_le(
+                                    src,
+                                    int.wrapping_add(j, int.wrapping_sub(best, 3)),
+                                )
+                            }
+                            let n4 = n << 2
+                            if n4 > int.wrapping_add(score, step_cost) {
+                                score = int.wrapping_sub(n4, step_cost)
+                                length = n
+                                at = j
+                                distance = dist
+                            }
+                        }
+                    }
+                }
+            }
+
+            let mut hops: u64 = if j == first {
+                12
+            } else {
+                6
+            }
+            while hops > 0 && best < 64 && best < avail && cand >= oldest {
+                hops = int.wrapping_sub(hops, 1)
+                let dist = int.wrapping_sub(rel1, cand)
+                let idx = if dist <= j {
+                    int.wrapping_sub(j, dist)
+                } else {
+                    int.wrapping_sub(jr, dist)
+                }
+                let next_cand = cand
+                cand = 0u64
+                if best >= 3 && int.wrapping_add(idx, int.wrapping_add(best, 1)) <= src_len {
+                    let m4: u32 = list.word_le(
+                        src,
+                        int.wrapping_add(idx, int.wrapping_sub(best, 3)),
+                    )
+                    if m4 != end4 {
+                        if hops > 0 && dist <= mask {
+                            let c32: u32 = list.word_le(
+                                chains,
+                                (int.wrapping_sub(next_cand, 1) << 2) & c_bmask,
+                            )
+                            cand = int.widen(c32)
+                        }
+                        continue
+                    }
+                }
+                let word: u64 = list.word_le(src, idx)
+                let diff = word ^ prefix
+                let n: u64 = if diff != 0 {
+                    int.widen(int.trailing_zeros(diff)) >> 3
+                } else if avail >= 16 && int.wrapping_add(idx, 16) <= src_len {
+                    let w2a: u64 = list.word_le(src, int.wrapping_add(idx, 8))
+                    let w2b: u64 = list.word_le(src, int.wrapping_add(j, 8))
+                    let diff2 = w2a ^ w2b
+                    if diff2 != 0 {
+                        int.wrapping_add(8, int.widen(int.trailing_zeros(diff2)) >> 3)
+                    } else {
+                        int.wrapping_add(
+                            16,
+                            shared(
+                                src,
+                                int.wrapping_add(idx, 16),
+                                int.wrapping_add(j, 16),
+                                int.wrapping_sub(avail, 16),
+                            ),
+                        )
+                    }
+                } else {
+                    int.wrapping_add(
+                        8,
+                        shared(
+                            src,
+                            int.wrapping_add(idx, 8),
+                            int.wrapping_add(j, 8),
+                            int.wrapping_sub(avail, 8),
+                        ),
+                    )
+                }
+                if n > best {
+                    best = n
+                    if best < avail {
+                        end4 = list.word_le(src, int.wrapping_add(j, int.wrapping_sub(best, 3)))
+                    }
+                    let lz: u64 = int.widen(int.leading_zeros(int.wrapping_add(dist, 3)))
+                    let off_cost = int.wrapping_sub(65, lz)
+                    let cost = int.wrapping_add(step_cost, off_cost)
+                    let n4 = n << 2
+                    if n4 > int.wrapping_add(score, cost) {
+                        score = int.wrapping_sub(n4, cost)
+                        length = n
+                        at = j
+                        distance = dist
+                    }
+                }
+                if hops > 0 && best < 64 && best < avail && dist <= mask {
+                    let c32: u32 = list.word_le(
+                        chains,
+                        (int.wrapping_sub(next_cand, 1) << 2) & c_bmask,
+                    )
+                    cand = int.widen(c32)
+                }
+            }
+            if length == 0 || length >= 64 {
+                break
+            }
+            j = int.wrapping_add(j, 1)
+        }
+        if length == 0 {
+            at = int.wrapping_add(at, int.wrapping_add(1, int.wrapping_sub(at, anchor) >> 6))
+            if int.wrapping_sub(at, anchor) > 128 && int.wrapping_add(insert, 8) < at {
+                insert = int.wrapping_sub(at, 8)
+            }
+            continue
+        }
+        let stop = int.wrapping_add(at, length)
+        while at > anchor
+            && int.wrapping_add(at, ring) > distance
+            && src[int.wrapping_sub(at, 1)]
+                == src[history_at(int.wrapping_sub(at, 1), distance, ring)] {
+            at = int.wrapping_sub(at, 1)
+        }
+        let run = int.wrapping_sub(at, anchor)
+        let offset: u64 = if run > 0 {
+            if distance == r0 {
+                1
+            } else if distance == r1 {
+                r1 = r0
+                r0 = distance
+                2
+            } else if distance == r2 {
+                r2 = r1
+                r1 = r0
+                r0 = distance
+                3
+            } else {
+                r2 = r1
+                r1 = r0
+                r0 = distance
+                int.wrapping_add(distance, 3)
+            }
+        } else if distance == r1 {
+            r1 = r0
+            r0 = distance
+            1
+        } else if distance == r2 {
+            r2 = r1
+            r1 = r0
+            r0 = distance
+            2
+        } else if r0 > 1 && distance == int.wrapping_sub(r0, 1) {
+            r2 = r1
+            r1 = r0
+            r0 = distance
+            3
+        } else {
+            r2 = r1
+            r1 = r0
+            r0 = distance
+            int.wrapping_add(distance, 3)
+        }
         if run > 0 {
             copy_lits_at(mut block_lits, mut literals, src, anchor, at)
         }
@@ -207,14 +727,14 @@ fn scan_lazy2(
         count = int.wrapping_add(count, 1)
         anchor = stop
         at = stop
-        if int.wrapping_add(insert, 128) < at {
-            insert = int.wrapping_sub(at, 128)
+        if int.wrapping_add(insert, 64) < at {
+            insert = int.wrapping_sub(at, 64)
         }
     }
     if count > 0 && anchor < end {
         copy_lits_at(mut block_lits, mut literals, src, anchor, end)
     }
-    (reps, literals, count)
+    ([r0, r1, r2], literals, count)
 }
 
 type PathStep {
@@ -1980,6 +2500,64 @@ fn count_codes(
     let mut at = int.wrapping_add(start, lo * 3)
     let mut seq_off = lo << 3
     let last_off = int.wrapping_sub(hi, 1) << 3
+    let pair_limit = if hi >= 3 {
+        int.wrapping_sub(hi, 2) << 3
+    } else {
+        0u64
+    }
+    while seq_off < pair_limit {
+        let p0: u64 = list.word_le(seqs, seq_off)
+        let p1: u64 = list.word_le(seqs, int.wrapping_add(seq_off, 8))
+        let ll0 = p0 & 0x3ffff
+        let lc0: u64 = if ll0 < 16 {
+            ll0
+        } else if ll0 < 64 {
+            int.widen(ll_tbl[ll0])
+        } else {
+            int.wrapping_sub(82u64, int.widen(int.leading_zeros(ll0)))
+        }
+        let oc0: u64 = int.wrapping_sub(63u64, int.widen(int.leading_zeros(p0 >> 36)))
+        let m0 = int.wrapping_sub((p0 >> 18) & 0x3ffff, 3)
+        let mc0: u64 = if m0 < 32 {
+            m0
+        } else if m0 < 128 {
+            int.widen(ml_tbl[m0])
+        } else if m0 < 256 {
+            43
+        } else {
+            int.wrapping_sub(99u64, int.widen(int.leading_zeros(m0)))
+        }
+        counts.ll[lc0] = int.wrapping_add(counts.ll[lc0], 1u32)
+        counts.of[oc0] = int.wrapping_add(counts.of[oc0], 1u32)
+        counts.ml[mc0] = int.wrapping_add(counts.ml[mc0], 1u32)
+        let ll1 = p1 & 0x3ffff
+        let lc1: u64 = if ll1 < 16 {
+            ll1
+        } else if ll1 < 64 {
+            int.widen(ll_tbl[ll1])
+        } else {
+            int.wrapping_sub(82u64, int.widen(int.leading_zeros(ll1)))
+        }
+        let oc1: u64 = int.wrapping_sub(63u64, int.widen(int.leading_zeros(p1 >> 36)))
+        let m1 = int.wrapping_sub((p1 >> 18) & 0x3ffff, 3)
+        let mc1: u64 = if m1 < 32 {
+            m1
+        } else if m1 < 128 {
+            int.widen(ml_tbl[m1])
+        } else if m1 < 256 {
+            43
+        } else {
+            int.wrapping_sub(99u64, int.widen(int.leading_zeros(m1)))
+        }
+        counts.ll[lc1] = int.wrapping_add(counts.ll[lc1], 1u32)
+        counts.of[oc1] = int.wrapping_add(counts.of[oc1], 1u32)
+        counts.ml[mc1] = int.wrapping_add(counts.ml[mc1], 1u32)
+        let packed6 = lc0 | (oc0 << 8) | (mc0 << 16) | (lc1 << 24) | (oc1 << 32) | (mc1 << 40)
+        list.set_word_le(mut codes, at, packed6)
+        at = int.wrapping_add(at, 6)
+        seq_off = int.wrapping_add(seq_off, 16)
+        literals = int.wrapping_add(literals, int.wrapping_add(ll0, ll1))
+    }
     while seq_off < last_off {
         let packed: u64 = list.word_le(seqs, seq_off)
         let ll = packed & 0x3ffff
@@ -2159,8 +2737,8 @@ fn scan_block_double_fast_linear(
     let mut r2 = initial_reps[2]
     let mut lits_len: u64 = 0
     let mut seq_count: u64 = 0
-    let h_shift_short: u64 = 62 - hlog
-    let h_shift_long: u64 = 62 - clog
+    let h_shift_short32: u32 = int.truncate(62 - hlog)
+    let h_shift_long32: u32 = int.truncate(62 - clog)
     let h_bmask = ((1u64 << hlog) - 1) << 2
     let c_bmask = ((1u64 << clog) - 1) << 2
     assert(h_bmask + 4 <= list.len(heads))
@@ -2175,10 +2753,13 @@ fn scan_block_double_fast_linear(
         0u64
     }
     while at < limit {
-        let cur = int.wrapping_add(min_cand, at)
+        let cur_m1 = int.wrapping_add(min_rel, at)
+        let cur = int.wrapping_add(cur_m1, 1)
         let w8: u64 = list.word_le(src, at)
-        let h_long = (int.wrapping_mul(w8, 0xCF1BBCDCB7A56463u64) >> h_shift_long) & c_bmask
-        let h_short = (int.wrapping_mul(w8, 0x9E3779B100000000u64) >> h_shift_short) & h_bmask
+        let h_long = int.wrapping_shr(int.wrapping_mul(w8, 0xCF1BBCDCB7A56463u64), h_shift_long32)
+            & c_bmask
+        let h_short = int.wrapping_shr(int.wrapping_mul(w8, 0x9E3779B100000000u64), h_shift_short32)
+            & h_bmask
         let c_long32: u32 = list.word_le(chains, h_long)
         let c_short32: u32 = list.word_le(heads, h_short)
         let stored: u32 = int.truncate(cur)
@@ -2186,9 +2767,10 @@ fn scan_block_double_fast_linear(
         list.set_word_le(mut heads, h_short, stored)
         let mut m_len: u64 = 0
         let mut m_dist: u64 = 0
-        // 1. Check repeat offset r0 at at + 1 (r0 <= win is invariant since win >= 1024).
+        let gap = int.wrapping_sub(at, anchor)
         let at1 = int.wrapping_add(at, 1)
-        if r0 <= at1 {
+        // 1. Check repeat offset r0 at at + 1 when near anchor.
+        if gap < 4 && r0 <= at1 {
             let r_idx = int.wrapping_sub(at1, r0)
             let rw8: u64 = list.word_le(src, r_idx)
             let rdiff = rw8 ^ (w8 >> 8)
@@ -2207,143 +2789,133 @@ fn scan_block_double_fast_linear(
                 m_dist = r0
             }
         }
-        // 2. Check 8-byte long hash candidate.
-        if m_len == 0 && c_long32 != 0 {
+        if m_len == 0 {
+            let max_dist = if at < win {
+                at
+            } else {
+                win
+            }
             let c_long: u64 = int.widen(c_long32)
-            if cur > c_long {
+            let mut long_loaded = false
+            let mut long_diff: u64 = 0
+            // 2. Check 8-byte long hash candidate.
+            if int.wrapping_sub(cur_m1, c_long) < max_dist {
                 let dist = int.wrapping_sub(cur, c_long)
-                let max_dist = if at < win {
-                    at
-                } else {
-                    win
-                }
-                if dist <= max_dist {
-                    let c_idx = int.wrapping_sub(at, dist)
-                    let cw8: u64 = list.word_le(src, c_idx)
-                    if cw8 == w8 {
-                        let c8 = int.wrapping_add(c_idx, 8)
-                        let a8 = int.wrapping_add(at, 8)
-                        if int.wrapping_add(a8, 8) <= end {
-                            let cw2: u64 = list.word_le(src, c8)
-                            let aw2: u64 = list.word_le(src, a8)
-                            let d2 = cw2 ^ aw2
-                            m_len = if d2 != 0 {
-                                int.wrapping_add(8, int.widen(int.trailing_zeros(d2)) >> 3)
-                            } else {
-                                let a16 = int.wrapping_add(at, 16)
-                                int.wrapping_add(
-                                    16,
-                                    shared(
-                                        src,
-                                        int.wrapping_add(c_idx, 16),
-                                        a16,
-                                        int.wrapping_sub(end, a16),
-                                    ),
-                                )
-                            }
+                let c_idx = int.wrapping_sub(at, dist)
+                let cw8: u64 = list.word_le(src, c_idx)
+                long_diff = cw8 ^ w8
+                long_loaded = true
+                if long_diff == 0 {
+                    let c8 = int.wrapping_add(c_idx, 8)
+                    let a8 = int.wrapping_add(at, 8)
+                    if int.wrapping_add(a8, 8) <= end {
+                        let cw2: u64 = list.word_le(src, c8)
+                        let aw2: u64 = list.word_le(src, a8)
+                        let d2 = cw2 ^ aw2
+                        m_len = if d2 != 0 {
+                            int.wrapping_add(8, int.widen(int.trailing_zeros(d2)) >> 3)
                         } else {
-                            m_len = int.wrapping_add(
-                                8,
-                                shared(src, c8, a8, int.wrapping_sub(end, a8)),
+                            let a16 = int.wrapping_add(at, 16)
+                            int.wrapping_add(
+                                16,
+                                shared(
+                                    src,
+                                    int.wrapping_add(c_idx, 16),
+                                    a16,
+                                    int.wrapping_sub(end, a16),
+                                ),
                             )
                         }
-                        while at > anchor
-                            && at > dist
-                            && src[int.wrapping_sub(at, 1)]
-                                == src[int.wrapping_sub(int.wrapping_sub(at, 1), dist)] {
-                            at = int.wrapping_sub(at, 1)
-                            m_len = int.wrapping_add(m_len, 1)
-                        }
-                        m_dist = dist
+                    } else {
+                        m_len = int.wrapping_add(8, shared(src, c8, a8, int.wrapping_sub(end, a8)))
                     }
+                    while at > anchor
+                        && at > dist
+                        && src[int.wrapping_sub(at, 1)]
+                            == src[int.wrapping_sub(int.wrapping_sub(at, 1), dist)] {
+                        at = int.wrapping_sub(at, 1)
+                        m_len = int.wrapping_add(m_len, 1)
+                    }
+                    m_dist = dist
                 }
             }
-        }
-        // 3. Check 4-byte short hash candidate with 1-step long-match lookahead at at + 1.
-        if m_len == 0 && c_short32 != 0 {
-            let c_short: u64 = int.widen(c_short32)
-            if cur > c_short {
-                let dist = int.wrapping_sub(cur, c_short)
-                let max_dist = if at < win {
-                    at
-                } else {
-                    win
-                }
-                if dist <= max_dist {
+            // 3. Check 4-byte short hash candidate with 1-step long-match lookahead at at + 1.
+            if m_len == 0 {
+                let c_short: u64 = int.widen(c_short32)
+                if int.wrapping_sub(cur_m1, c_short) < max_dist {
+                    let dist = int.wrapping_sub(cur, c_short)
                     let c_idx = int.wrapping_sub(at, dist)
-                    let cw8: u64 = list.word_le(src, c_idx)
-                    let diff = cw8 ^ w8
+                    let diff: u64 = if long_loaded && c_short32 == c_long32 {
+                        long_diff
+                    } else {
+                        let cw8: u64 = list.word_le(src, c_idx)
+                        cw8 ^ w8
+                    }
                     if (diff & 0xffffffff) == 0 {
-                        let w8_1: u64 = list.word_le(src, at1)
-                        let h_long_1 = (
-                            int.wrapping_mul(w8_1, 0xCF1BBCDCB7A56463u64) >> h_shift_long
-                        )
-                            & c_bmask
-                        let c_long_1_32: u32 = list.word_le(chains, h_long_1)
-                        let cur1 = int.wrapping_add(cur, 1)
-                        let st1: u32 = int.truncate(cur1)
-                        list.set_word_le(mut chains, h_long_1, st1)
                         let mut took_next = false
-                        if c_long_1_32 != 0 {
+                        if diff != 0 {
+                            let w8_1: u64 = list.word_le(src, at1)
+                            let h_long_1 = int.wrapping_shr(
+                                int.wrapping_mul(w8_1, 0xCF1BBCDCB7A56463u64),
+                                h_shift_long32,
+                            )
+                                & c_bmask
+                            let c_long_1_32: u32 = list.word_le(chains, h_long_1)
+                            let cur1 = int.wrapping_add(cur, 1)
+                            let st1: u32 = int.truncate(cur1)
+                            list.set_word_le(mut chains, h_long_1, st1)
                             let c1_long: u64 = int.widen(c_long_1_32)
-                            if cur1 > c1_long {
+                            let max_dist1 = if at1 < win {
+                                at1
+                            } else {
+                                win
+                            }
+                            if int.wrapping_sub(cur, c1_long) < max_dist1 {
                                 let dist1 = int.wrapping_sub(cur1, c1_long)
-                                let max_dist1 = if at1 < win {
-                                    at1
-                                } else {
-                                    win
-                                }
-                                if dist1 <= max_dist1 {
-                                    let c1_idx = int.wrapping_sub(at1, dist1)
-                                    let cw8_1: u64 = list.word_le(src, c1_idx)
-                                    if cw8_1 == w8_1 {
-                                        at = at1
-                                        let c1_8 = int.wrapping_add(c1_idx, 8)
-                                        let a1_8 = int.wrapping_add(at, 8)
-                                        if int.wrapping_add(a1_8, 8) <= end {
-                                            let cw2: u64 = list.word_le(src, c1_8)
-                                            let aw2: u64 = list.word_le(src, a1_8)
-                                            let d2 = cw2 ^ aw2
-                                            m_len = if d2 != 0 {
-                                                int.wrapping_add(
-                                                    8,
-                                                    int.widen(int.trailing_zeros(d2)) >> 3,
-                                                )
-                                            } else {
-                                                let a16 = int.wrapping_add(at, 16)
-                                                int.wrapping_add(
-                                                    16,
-                                                    shared(
-                                                        src,
-                                                        int.wrapping_add(c1_idx, 16),
-                                                        a16,
-                                                        int.wrapping_sub(end, a16),
-                                                    ),
-                                                )
-                                            }
-                                        } else {
-                                            m_len = int.wrapping_add(
+                                let c1_idx = int.wrapping_sub(at1, dist1)
+                                let cw8_1: u64 = list.word_le(src, c1_idx)
+                                if cw8_1 == w8_1 {
+                                    at = at1
+                                    let c1_8 = int.wrapping_add(c1_idx, 8)
+                                    let a1_8 = int.wrapping_add(at, 8)
+                                    if int.wrapping_add(a1_8, 8) <= end {
+                                        let cw2: u64 = list.word_le(src, c1_8)
+                                        let aw2: u64 = list.word_le(src, a1_8)
+                                        let d2 = cw2 ^ aw2
+                                        m_len = if d2 != 0 {
+                                            int.wrapping_add(
                                                 8,
+                                                int.widen(int.trailing_zeros(d2)) >> 3,
+                                            )
+                                        } else {
+                                            let a16 = int.wrapping_add(at, 16)
+                                            int.wrapping_add(
+                                                16,
                                                 shared(
                                                     src,
-                                                    c1_8,
-                                                    a1_8,
-                                                    int.wrapping_sub(end, a1_8),
+                                                    int.wrapping_add(c1_idx, 16),
+                                                    a16,
+                                                    int.wrapping_sub(end, a16),
                                                 ),
                                             )
                                         }
-                                        while at > anchor
-                                            && at > dist1
-                                            && src[int.wrapping_sub(at, 1)]
-                                                == src[
-                                                    int.wrapping_sub(int.wrapping_sub(at, 1), dist1)
-                                                ] {
-                                            at = int.wrapping_sub(at, 1)
-                                            m_len = int.wrapping_add(m_len, 1)
-                                        }
-                                        m_dist = dist1
-                                        took_next = true
+                                    } else {
+                                        m_len = int.wrapping_add(
+                                            8,
+                                            shared(src, c1_8, a1_8, int.wrapping_sub(end, a1_8)),
+                                        )
                                     }
+                                    while at > anchor
+                                        && at > dist1
+                                        && src[int.wrapping_sub(at, 1)]
+                                            == src[
+                                                int.wrapping_sub(int.wrapping_sub(at, 1), dist1)
+                                            ] {
+                                        at = int.wrapping_sub(at, 1)
+                                        m_len = int.wrapping_add(m_len, 1)
+                                    }
+                                    m_dist = dist1
+                                    took_next = true
                                 }
                             }
                         }
@@ -2392,7 +2964,7 @@ fn scan_block_double_fast_linear(
             }
         }
         if m_len == 0 {
-            at = int.wrapping_add(at, int.wrapping_add(1, int.wrapping_sub(at, anchor) >> 7))
+            at = int.wrapping_add(at, int.wrapping_add(1, gap >> 6))
             continue
         }
         let ll = int.wrapping_sub(at, anchor)
@@ -2454,53 +3026,29 @@ fn scan_block_double_fast_linear(
         if p_in < limit {
             let w8_in: u64 = list.word_le(src, p_in)
             let st_in: u32 = int.truncate(int.wrapping_add(min_cand, p_in))
-            let hl_in = (int.wrapping_mul(w8_in, 0xCF1BBCDCB7A56463u64) >> h_shift_long) & c_bmask
-            let hs_in = (int.wrapping_mul(w8_in, 0x9E3779B100000000u64) >> h_shift_short) & h_bmask
+            let hl_in = int.wrapping_shr(
+                int.wrapping_mul(w8_in, 0xCF1BBCDCB7A56463u64),
+                h_shift_long32,
+            )
+                & c_bmask
             list.set_word_le(mut chains, hl_in, st_in)
-            list.set_word_le(mut heads, hs_in, st_in)
         }
-        if at >= int.wrapping_add(block_start, 2) && at < limit {
+        if m_len > 4 && at < limit {
             let p_end = int.wrapping_sub(at, 2)
             let w8_e: u64 = list.word_le(src, p_end)
             let st_e: u32 = int.truncate(int.wrapping_add(min_cand, p_end))
-            let hl_e = (int.wrapping_mul(w8_e, 0xCF1BBCDCB7A56463u64) >> h_shift_long) & c_bmask
-            let hs_e = (int.wrapping_mul(w8_e, 0x9E3779B100000000u64) >> h_shift_short) & h_bmask
+            let hl_e = int.wrapping_shr(
+                int.wrapping_mul(w8_e, 0xCF1BBCDCB7A56463u64),
+                h_shift_long32,
+            )
+                & c_bmask
+            let hs_e = int.wrapping_shr(
+                int.wrapping_mul(w8_e, 0x9E3779B100000000u64),
+                h_shift_short32,
+            )
+                & h_bmask
             list.set_word_le(mut chains, hl_e, st_e)
             list.set_word_le(mut heads, hs_e, st_e)
-        }
-        // Check immediate zero-literal repeat matches via r1.
-        while at < limit {
-            if r1 > at {
-                break
-            }
-            let r1_idx = int.wrapping_sub(at, r1)
-            let rw8: u64 = list.word_le(src, r1_idx)
-            let w8_r: u64 = list.word_le(src, at)
-            let rdiff = rw8 ^ w8_r
-            if (rdiff & 0xffffffff) != 0 {
-                break
-            }
-            let rm_len: u64 = if rdiff != 0 {
-                int.widen(int.trailing_zeros(rdiff)) >> 3
-            } else {
-                let a8 = int.wrapping_add(at, 8)
-                int.wrapping_add(
-                    8,
-                    shared(src, int.wrapping_add(r1_idx, 8), a8, int.wrapping_sub(end, a8)),
-                )
-            }
-            let rm_dist = r1
-            r1 = r0
-            r0 = rm_dist
-            list.set_word_le(mut seqs, seq_count << 3, (rm_len << 18) | (1u64 << 36))
-            seq_count = int.wrapping_add(seq_count, 1)
-            let st_r: u32 = int.truncate(int.wrapping_add(min_cand, at))
-            let hl_r = (int.wrapping_mul(w8_r, 0xCF1BBCDCB7A56463u64) >> h_shift_long) & c_bmask
-            let hs_r = (int.wrapping_mul(w8_r, 0x9E3779B100000000u64) >> h_shift_short) & h_bmask
-            list.set_word_le(mut chains, hl_r, st_r)
-            list.set_word_le(mut heads, hs_r, st_r)
-            at = int.wrapping_add(at, rm_len)
-            anchor = at
         }
     }
     if seq_count > 0 && anchor < end {
@@ -2549,8 +3097,8 @@ fn scan_block_double_fast(
     let mut r2 = initial_reps[2]
     let mut lits_len: u64 = 0
     let mut seq_count: u64 = 0
-    let h_shift_short: u64 = 62 - hlog
-    let h_shift_long: u64 = 62 - clog
+    let h_shift_short32: u32 = int.truncate(62 - hlog)
+    let h_shift_long32: u32 = int.truncate(62 - clog)
     let h_bmask = ((1u64 << hlog) - 1) << 2
     let c_bmask = ((1u64 << clog) - 1) << 2
     let mut at = block_start
@@ -2563,8 +3111,10 @@ fn scan_block_double_fast(
     while at < limit {
         let rel = int.wrapping_add(min_rel, at)
         let w8: u64 = list.word_le(src, at)
-        let h_long = (int.wrapping_mul(w8, 0xCF1BBCDCB7A56463u64) >> h_shift_long) & c_bmask
-        let h_short = (int.wrapping_mul(w8, 0x9E3779B100000000u64) >> h_shift_short) & h_bmask
+        let h_long = int.wrapping_shr(int.wrapping_mul(w8, 0xCF1BBCDCB7A56463u64), h_shift_long32)
+            & c_bmask
+        let h_short = int.wrapping_shr(int.wrapping_mul(w8, 0x9E3779B100000000u64), h_shift_short32)
+            & h_bmask
         let c_long32: u32 = list.word_le(chains, h_long)
         let c_short32: u32 = list.word_le(heads, h_short)
         let stored: u32 = int.truncate(int.wrapping_add(rel, 1))
@@ -2572,9 +3122,10 @@ fn scan_block_double_fast(
         list.set_word_le(mut heads, h_short, stored)
         let mut m_len: u64 = 0
         let mut m_dist: u64 = 0
-        // 1. Check repeat offset r0 at at + 1.
+        let gap = int.wrapping_sub(at, anchor)
+        // 1. Check repeat offset r0 at at + 1 when near anchor.
         let at1 = int.wrapping_add(at, 1)
-        if r0 <= int.wrapping_add(at1, ring) && r0 <= win {
+        if gap < 4 && r0 <= int.wrapping_add(at1, ring) && r0 <= win {
             let r_idx = if r0 <= at1 {
                 int.wrapping_sub(at1, r0)
             } else {
@@ -2643,51 +3194,58 @@ fn scan_block_double_fast(
                     let cw8: u64 = list.word_le(src, c_idx)
                     let diff = cw8 ^ w8
                     if (diff & 0xffffffff) == 0 {
-                        let w8_1: u64 = list.word_le(src, at1)
-                        let h_long_1 = (
-                            int.wrapping_mul(w8_1, 0xCF1BBCDCB7A56463u64) >> h_shift_long
-                        )
-                            & c_bmask
-                        let c_long_1_32: u32 = list.word_le(chains, h_long_1)
-                        let st1: u32 = int.truncate(int.wrapping_add(rel, 2))
-                        list.set_word_le(mut chains, h_long_1, st1)
                         let mut took_next = false
-                        if c_long_1_32 != 0 {
-                            let c1_long: u64 = int.widen(c_long_1_32)
-                            let c1_rel = int.wrapping_sub(c1_long, 1)
-                            let rel1 = int.wrapping_add(rel, 1)
-                            if int.wrapping_add(c1_rel, ring) >= min_rel && rel1 > c1_rel {
-                                let dist1 = int.wrapping_sub(rel1, c1_rel)
-                                if dist1 <= win {
-                                    let c1_idx = if dist1 <= at1 {
-                                        int.wrapping_sub(at1, dist1)
-                                    } else {
-                                        int.wrapping_sub(int.wrapping_add(at1, ring), dist1)
-                                    }
-                                    let cw8_1: u64 = list.word_le(src, c1_idx)
-                                    if cw8_1 == w8_1 {
-                                        at = at1
-                                        let a8 = int.wrapping_add(at, 8)
-                                        m_len = int.wrapping_add(
-                                            8,
-                                            shared(
-                                                src,
-                                                int.wrapping_add(c1_idx, 8),
-                                                a8,
-                                                int.wrapping_sub(end, a8),
-                                            ),
-                                        )
-                                        while at > anchor
-                                            && int.wrapping_add(at, ring) > dist1
-                                            && src[int.wrapping_sub(at, 1)]
-                                                == src[
-                                                    history_at(int.wrapping_sub(at, 1), dist1, ring)
-                                                ] {
-                                            at = int.wrapping_sub(at, 1)
-                                            m_len = int.wrapping_add(m_len, 1)
+                        if diff != 0 {
+                            let w8_1: u64 = list.word_le(src, at1)
+                            let h_long_1 = int.wrapping_shr(
+                                int.wrapping_mul(w8_1, 0xCF1BBCDCB7A56463u64),
+                                h_shift_long32,
+                            )
+                                & c_bmask
+                            let c_long_1_32: u32 = list.word_le(chains, h_long_1)
+                            let st1: u32 = int.truncate(int.wrapping_add(rel, 2))
+                            list.set_word_le(mut chains, h_long_1, st1)
+                            if c_long_1_32 != 0 {
+                                let c1_long: u64 = int.widen(c_long_1_32)
+                                let c1_rel = int.wrapping_sub(c1_long, 1)
+                                let rel1 = int.wrapping_add(rel, 1)
+                                if int.wrapping_add(c1_rel, ring) >= min_rel && rel1 > c1_rel {
+                                    let dist1 = int.wrapping_sub(rel1, c1_rel)
+                                    if dist1 <= win {
+                                        let c1_idx = if dist1 <= at1 {
+                                            int.wrapping_sub(at1, dist1)
+                                        } else {
+                                            int.wrapping_sub(int.wrapping_add(at1, ring), dist1)
                                         }
-                                        m_dist = dist1
-                                        took_next = true
+                                        let cw8_1: u64 = list.word_le(src, c1_idx)
+                                        if cw8_1 == w8_1 {
+                                            at = at1
+                                            let a8 = int.wrapping_add(at, 8)
+                                            m_len = int.wrapping_add(
+                                                8,
+                                                shared(
+                                                    src,
+                                                    int.wrapping_add(c1_idx, 8),
+                                                    a8,
+                                                    int.wrapping_sub(end, a8),
+                                                ),
+                                            )
+                                            while at > anchor
+                                                && int.wrapping_add(at, ring) > dist1
+                                                && src[int.wrapping_sub(at, 1)]
+                                                    == src[
+                                                        history_at(
+                                                            int.wrapping_sub(at, 1),
+                                                            dist1,
+                                                            ring,
+                                                        )
+                                                    ] {
+                                                at = int.wrapping_sub(at, 1)
+                                                m_len = int.wrapping_add(m_len, 1)
+                                            }
+                                            m_dist = dist1
+                                            took_next = true
+                                        }
                                     }
                                 }
                             }
@@ -2721,7 +3279,7 @@ fn scan_block_double_fast(
             }
         }
         if m_len == 0 {
-            at = int.wrapping_add(at, int.wrapping_add(1, int.wrapping_sub(at, anchor) >> 7))
+            at = int.wrapping_add(at, int.wrapping_add(1, gap >> 6))
             continue
         }
         let ll = int.wrapping_sub(at, anchor)
@@ -2775,57 +3333,29 @@ fn scan_block_double_fast(
         if p_in < limit {
             let w8_in: u64 = list.word_le(src, p_in)
             let st_in: u32 = int.truncate(int.wrapping_add(int.wrapping_add(min_rel, p_in), 1))
-            let hl_in = (int.wrapping_mul(w8_in, 0xCF1BBCDCB7A56463u64) >> h_shift_long) & c_bmask
-            let hs_in = (int.wrapping_mul(w8_in, 0x9E3779B100000000u64) >> h_shift_short) & h_bmask
+            let hl_in = int.wrapping_shr(
+                int.wrapping_mul(w8_in, 0xCF1BBCDCB7A56463u64),
+                h_shift_long32,
+            )
+                & c_bmask
             list.set_word_le(mut chains, hl_in, st_in)
-            list.set_word_le(mut heads, hs_in, st_in)
         }
-        if at >= int.wrapping_add(block_start, 2) && at < limit {
+        if m_len > 4 && at < limit {
             let p_end = int.wrapping_sub(at, 2)
             let w8_e: u64 = list.word_le(src, p_end)
             let st_e: u32 = int.truncate(int.wrapping_add(int.wrapping_add(min_rel, p_end), 1))
-            let hl_e = (int.wrapping_mul(w8_e, 0xCF1BBCDCB7A56463u64) >> h_shift_long) & c_bmask
-            let hs_e = (int.wrapping_mul(w8_e, 0x9E3779B100000000u64) >> h_shift_short) & h_bmask
+            let hl_e = int.wrapping_shr(
+                int.wrapping_mul(w8_e, 0xCF1BBCDCB7A56463u64),
+                h_shift_long32,
+            )
+                & c_bmask
+            let hs_e = int.wrapping_shr(
+                int.wrapping_mul(w8_e, 0x9E3779B100000000u64),
+                h_shift_short32,
+            )
+                & h_bmask
             list.set_word_le(mut chains, hl_e, st_e)
             list.set_word_le(mut heads, hs_e, st_e)
-        }
-        // Check immediate zero-literal repeat matches via r1.
-        while at < limit {
-            if r1 > int.wrapping_add(at, ring) || r1 > win {
-                break
-            }
-            let r1_idx = if r1 <= at {
-                int.wrapping_sub(at, r1)
-            } else {
-                int.wrapping_sub(int.wrapping_add(at, ring), r1)
-            }
-            let rw8: u64 = list.word_le(src, r1_idx)
-            let w8_r: u64 = list.word_le(src, at)
-            let rdiff = rw8 ^ w8_r
-            if (rdiff & 0xffffffff) != 0 {
-                break
-            }
-            let rm_len: u64 = if rdiff != 0 {
-                int.widen(int.trailing_zeros(rdiff)) >> 3
-            } else {
-                let a8 = int.wrapping_add(at, 8)
-                int.wrapping_add(
-                    8,
-                    shared(src, int.wrapping_add(r1_idx, 8), a8, int.wrapping_sub(end, a8)),
-                )
-            }
-            let rm_dist = r1
-            r1 = r0
-            r0 = rm_dist
-            list.set_word_le(mut seqs, seq_count << 3, (rm_len << 18) | (1u64 << 36))
-            seq_count = int.wrapping_add(seq_count, 1)
-            let st_r: u32 = int.truncate(int.wrapping_add(int.wrapping_add(min_rel, at), 1))
-            let hl_r = (int.wrapping_mul(w8_r, 0xCF1BBCDCB7A56463u64) >> h_shift_long) & c_bmask
-            let hs_r = (int.wrapping_mul(w8_r, 0x9E3779B100000000u64) >> h_shift_short) & h_bmask
-            list.set_word_le(mut chains, hl_r, st_r)
-            list.set_word_le(mut heads, hs_r, st_r)
-            at = int.wrapping_add(at, rm_len)
-            anchor = at
         }
     }
     if seq_count > 0 && anchor < end {

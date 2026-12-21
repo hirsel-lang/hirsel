@@ -759,6 +759,103 @@ fn assign_huff_codes(mut h: HuffEnc, last_sym: u64, tally: View[Inline[u64, 12]]
     }
 }
 
+// FSE-encode Huffman weights into out[start..limit], returning final position or 0 on overflow.
+fn encode_huff_weights_fse(
+    weights: View[Inline[u8, 256]],
+    m: u64,
+    ct: View[FseCTable],
+    acc: u64,
+    mut out: Inline[u8, 136],
+    start: u64,
+    pos_limit: u64,
+) -> u64 noalloc {
+    let mut pos = start
+    let mut word: u64 = 0
+    let mut bits: u64 = 0
+    let w_last: u64 = int.widen(weights[m - 1])
+    let w_prev: u64 = int.widen(weights[m - 2])
+    let mut s_even: u64 = 0
+    let mut s_odd: u64 = 0
+    if ((m - 1) & 1) == 0 {
+        s_even = int.widen(ct.state_table[ct.cumul[w_last]])
+        s_odd = int.widen(ct.state_table[ct.cumul[w_prev]])
+    } else {
+        s_odd = int.widen(ct.state_table[ct.cumul[w_last]])
+        s_even = int.widen(ct.state_table[ct.cumul[w_prev]])
+    }
+    let mut i = m - 2
+    if (i & 1) == 1 {
+        i -= 1
+        let w: u64 = int.widen(weights[i]) & 15
+        let nb = int.wrapping_add(s_even, int.widen(ct.delta_nb[w])) >> 16
+        let nb32: u32 = int.truncate(nb)
+        word |= int.wrapping_shl(
+            s_even & int.wrapping_sub(int.wrapping_shl(1u64, nb32), 1),
+            int.truncate(bits),
+        )
+        bits = int.wrapping_add(bits, nb)
+        let st_idx = int.wrapping_add(int.wrapping_shr(s_even, nb32), int.widen(ct.delta_fs[w]))
+            & 511
+        s_even = int.widen(ct.state_table[st_idx])
+    }
+    while i >= 2 {
+        i -= 2
+        let wo: u64 = int.widen(weights[i + 1]) & 15
+        let nb_o = int.wrapping_add(s_odd, int.widen(ct.delta_nb[wo])) >> 16
+        let nb_o32: u32 = int.truncate(nb_o)
+        word |= int.wrapping_shl(
+            s_odd & int.wrapping_sub(int.wrapping_shl(1u64, nb_o32), 1),
+            int.truncate(bits),
+        )
+        bits = int.wrapping_add(bits, nb_o)
+        let idx_o = int.wrapping_add(int.wrapping_shr(s_odd, nb_o32), int.widen(ct.delta_fs[wo]))
+            & 511
+        s_odd = int.widen(ct.state_table[idx_o])
+        let we: u64 = int.widen(weights[i]) & 15
+        let nb_e = int.wrapping_add(s_even, int.widen(ct.delta_nb[we])) >> 16
+        let nb_e32: u32 = int.truncate(nb_e)
+        word |= int.wrapping_shl(
+            s_even & int.wrapping_sub(int.wrapping_shl(1u64, nb_e32), 1),
+            int.truncate(bits),
+        )
+        bits = int.wrapping_add(bits, nb_e)
+        let idx_e = int.wrapping_add(int.wrapping_shr(s_even, nb_e32), int.widen(ct.delta_fs[we]))
+            & 511
+        s_even = int.widen(ct.state_table[idx_e])
+        while bits >= 8 {
+            if pos >= pos_limit {
+                return 0
+            }
+            out[pos] = int.truncate(word)
+            pos = int.wrapping_add(pos, 1)
+            word >>= 8
+            bits = int.wrapping_sub(bits, 8)
+        }
+    }
+    let acc32: u32 = int.truncate(acc)
+    let mask = int.wrapping_sub(int.wrapping_shl(1u64, acc32), 1)
+    word |= int.wrapping_shl(s_odd & mask, int.truncate(bits))
+    bits = int.wrapping_add(bits, acc)
+    word |= int.wrapping_shl(s_even & mask, int.truncate(bits))
+    bits = int.wrapping_add(bits, acc)
+    word |= int.wrapping_shl(1u64, int.truncate(bits))
+    bits = int.wrapping_add(bits, 1)
+    while bits > 0 {
+        if pos > pos_limit {
+            return 0
+        }
+        out[pos] = int.truncate(word)
+        pos = int.wrapping_add(pos, 1)
+        word >>= 8
+        bits = if bits > 8 {
+            int.wrapping_sub(bits, 8)
+        } else {
+            0
+        }
+    }
+    pos
+}
+
 // Serialize cand_huff weights[0..last_sym] into t.huff_hdr (including the leading 1-byte header).
 // Reuses t.cand_ll as temporary weight FSE table (unused until sequence selection).
 // Returns total header length, or 0 if unencodable (cannot beat raw).
@@ -805,121 +902,20 @@ fn write_huff_header(mut t: EncTables, last_sym: u64) -> u64 noalloc {
             for j in 0 .. hdr_len {
                 t.huff_hdr[1 + j] = t.hdr_ll[j]
             }
-            let mut pos = 1 + hdr_len
-            let pos_limit = 1 + max_payload
-            let mut word: u64 = 0
-            let mut bits: u64 = 0
-            let w_last: u64 = int.widen(weights[m - 1])
-            let w_prev: u64 = int.widen(weights[m - 2])
-            let mut s_even: u64 = 0
-            let mut s_odd: u64 = 0
-            if ((m - 1) & 1) == 0 {
-                s_even = int.widen(t.cand_ll.state_table[t.cand_ll.cumul[w_last]])
-                s_odd = int.widen(t.cand_ll.state_table[t.cand_ll.cumul[w_prev]])
-            } else {
-                s_odd = int.widen(t.cand_ll.state_table[t.cand_ll.cumul[w_last]])
-                s_even = int.widen(t.cand_ll.state_table[t.cand_ll.cumul[w_prev]])
-            }
-            let mut i = m - 2
-            let mut ok = true
-            if (i & 1) == 1 {
-                i -= 1
-                let w: u64 = int.widen(weights[i]) & 15
-                let nb = (int.wrapping_add(s_even, int.widen(t.cand_ll.delta_nb[w])) >> 16) & 15
-                let nb32: u32 = int.truncate(nb)
-                word |= int.wrapping_shl(
-                    s_even & int.wrapping_sub(int.wrapping_shl(1u64, nb32), 1),
-                    int.truncate(bits),
-                )
-                bits = int.wrapping_add(bits, nb)
-                s_even = int.widen(
-                    t.cand_ll.state_table[
-                        int.wrapping_add(
-                            int.wrapping_shr(s_even, nb32),
-                            int.widen(t.cand_ll.delta_fs[w]),
-                        )
-                            & 511
-                    ],
-                )
-            }
-            while i >= 2 {
-                i -= 2
-                let wo: u64 = int.widen(weights[i + 1]) & 15
-                let nb_o = (int.wrapping_add(s_odd, int.widen(t.cand_ll.delta_nb[wo])) >> 16) & 15
-                let nb_o32: u32 = int.truncate(nb_o)
-                word |= int.wrapping_shl(
-                    s_odd & int.wrapping_sub(int.wrapping_shl(1u64, nb_o32), 1),
-                    int.truncate(bits),
-                )
-                bits = int.wrapping_add(bits, nb_o)
-                s_odd = int.widen(
-                    t.cand_ll.state_table[
-                        int.wrapping_add(
-                            int.wrapping_shr(s_odd, nb_o32),
-                            int.widen(t.cand_ll.delta_fs[wo]),
-                        )
-                            & 511
-                    ],
-                )
-                let we: u64 = int.widen(weights[i]) & 15
-                let nb_e = (int.wrapping_add(s_even, int.widen(t.cand_ll.delta_nb[we])) >> 16) & 15
-                let nb_e32: u32 = int.truncate(nb_e)
-                word |= int.wrapping_shl(
-                    s_even & int.wrapping_sub(int.wrapping_shl(1u64, nb_e32), 1),
-                    int.truncate(bits),
-                )
-                bits = int.wrapping_add(bits, nb_e)
-                s_even = int.widen(
-                    t.cand_ll.state_table[
-                        int.wrapping_add(
-                            int.wrapping_shr(s_even, nb_e32),
-                            int.widen(t.cand_ll.delta_fs[we]),
-                        )
-                            & 511
-                    ],
-                )
-                while bits >= 8 {
-                    if pos >= pos_limit {
-                        ok = false
-                        break
-                    }
-                    t.huff_hdr[pos] = int.truncate(word)
-                    pos += 1
-                    word >>= 8
-                    bits -= 8
-                }
-                if !ok {
-                    break
-                }
-            }
-            if ok {
-                let mask = (1u64 << acc) - 1
-                word |= (s_odd & mask) << bits
-                bits += acc
-                word |= (s_even & mask) << bits
-                bits += acc
-                word |= 1u64 << bits
-                bits += 1
-                while bits > 0 {
-                    if pos > pos_limit {
-                        ok = false
-                        break
-                    }
-                    t.huff_hdr[pos] = int.truncate(word)
-                    pos += 1
-                    word >>= 8
-                    bits = if bits > 8 {
-                        bits - 8
-                    } else {
-                        0
-                    }
-                }
-                if ok {
-                    let payload_len = pos - 1
-                    if payload_len <= max_payload {
-                        t.huff_hdr[0] = int.truncate(payload_len)
-                        return pos
-                    }
+            let pos = encode_huff_weights_fse(
+                view weights,
+                m,
+                view t.cand_ll,
+                acc,
+                mut t.huff_hdr,
+                1 + hdr_len,
+                1 + max_payload,
+            )
+            if pos > 0 {
+                let payload_len = pos - 1
+                if payload_len <= max_payload {
+                    t.huff_hdr[0] = int.truncate(payload_len)
+                    return pos
                 }
             }
         }
@@ -974,36 +970,75 @@ fn encode_huff_stream_at(
     let mut acc: u64 = 0
     let mut bits: u64 = 0
     let mut i = hi
+    let lo8 = int.wrapping_add(lo, 8)
+    while i >= lo8 {
+        i = int.wrapping_sub(i, 8)
+        let w: u64 = list.word_le(lits, i)
+        let e7: u64 = int.widen(h.entries[w >> 56])
+        acc |= int.wrapping_shl(e7 >> 8, int.truncate(bits))
+        bits = int.wrapping_add(bits, e7 & 15)
+        let e6: u64 = int.widen(h.entries[(w >> 48) & 255])
+        acc |= int.wrapping_shl(e6 >> 8, int.truncate(bits))
+        bits = int.wrapping_add(bits, e6 & 15)
+        let e5: u64 = int.widen(h.entries[(w >> 40) & 255])
+        acc |= int.wrapping_shl(e5 >> 8, int.truncate(bits))
+        bits = int.wrapping_add(bits, e5 & 15)
+        let e4: u64 = int.widen(h.entries[(w >> 32) & 255])
+        acc |= int.wrapping_shl(e4 >> 8, int.truncate(bits))
+        bits = int.wrapping_add(bits, e4 & 15)
+        list.set_word_le(mut out, pos, acc)
+        let nb_hi = bits >> 3
+        pos = int.wrapping_add(pos, nb_hi)
+        bits &= 7
+        acc = int.wrapping_shr(acc, int.truncate(nb_hi << 3))
+        let e3: u64 = int.widen(h.entries[(w >> 24) & 255])
+        acc |= int.wrapping_shl(e3 >> 8, int.truncate(bits))
+        bits = int.wrapping_add(bits, e3 & 15)
+        let e2: u64 = int.widen(h.entries[(w >> 16) & 255])
+        acc |= int.wrapping_shl(e2 >> 8, int.truncate(bits))
+        bits = int.wrapping_add(bits, e2 & 15)
+        let e1: u64 = int.widen(h.entries[(w >> 8) & 255])
+        acc |= int.wrapping_shl(e1 >> 8, int.truncate(bits))
+        bits = int.wrapping_add(bits, e1 & 15)
+        let e0: u64 = int.widen(h.entries[w & 255])
+        acc |= int.wrapping_shl(e0 >> 8, int.truncate(bits))
+        bits = int.wrapping_add(bits, e0 & 15)
+        list.set_word_le(mut out, pos, acc)
+        let nb_lo = bits >> 3
+        pos = int.wrapping_add(pos, nb_lo)
+        bits &= 7
+        acc = int.wrapping_shr(acc, int.truncate(nb_lo << 3))
+    }
     let lo4 = int.wrapping_add(lo, 4)
-    while i >= lo4 {
+    if i >= lo4 {
         i = int.wrapping_sub(i, 4)
         let w: u32 = list.word_le(lits, i)
         let w64: u64 = int.widen(w)
         let e3: u64 = int.widen(h.entries[w64 >> 24])
-        acc |= (e3 >> 8) << bits
+        acc |= int.wrapping_shl(e3 >> 8, int.truncate(bits))
         bits = int.wrapping_add(bits, e3 & 15)
         let e2: u64 = int.widen(h.entries[(w64 >> 16) & 255])
-        acc |= (e2 >> 8) << bits
+        acc |= int.wrapping_shl(e2 >> 8, int.truncate(bits))
         bits = int.wrapping_add(bits, e2 & 15)
         let e1: u64 = int.widen(h.entries[(w64 >> 8) & 255])
-        acc |= (e1 >> 8) << bits
+        acc |= int.wrapping_shl(e1 >> 8, int.truncate(bits))
         bits = int.wrapping_add(bits, e1 & 15)
         let e0: u64 = int.widen(h.entries[w64 & 255])
-        acc |= (e0 >> 8) << bits
+        acc |= int.wrapping_shl(e0 >> 8, int.truncate(bits))
         bits = int.wrapping_add(bits, e0 & 15)
         list.set_word_le(mut out, pos, acc)
         let nb = bits >> 3
         pos = int.wrapping_add(pos, nb)
         bits &= 7
-        acc >>= nb << 3
+        acc = int.wrapping_shr(acc, int.truncate(nb << 3))
     }
     while i > lo {
         i = int.wrapping_sub(i, 1)
         let e0: u64 = int.widen(h.entries[lits[i]])
-        acc |= (e0 >> 8) << bits
+        acc |= int.wrapping_shl(e0 >> 8, int.truncate(bits))
         bits = int.wrapping_add(bits, e0 & 15)
     }
-    acc |= 1u64 << bits
+    acc |= int.wrapping_shl(1u64, int.truncate(bits))
     bits = int.wrapping_add(bits, 1)
     while bits > 0 {
         out[pos] = int.truncate(acc)
@@ -1136,7 +1171,8 @@ fn encode_literals_section(
         let (distinct, last_sym, new_bits) = build_huff_lengths(mut t, largest64, mut tally)
         let mut new_hdr_len: u64 = 0
         let mut new_est: u64 = 0xffffffffffffffff
-        if distinct >= 2 && 5 + stream_overhead + (new_bits + 7) / 8 < raw_total {
+        let beat_target = zstd.smaller(raw_total, prev_est)
+        if distinct >= 2 && 5 + stream_overhead + (new_bits + 7) / 8 < beat_target {
             new_hdr_len = write_huff_header(mut t, last_sym)
             if new_hdr_len > 0 {
                 new_est = 5 + new_hdr_len + stream_overhead + (new_bits + 7) / 8
@@ -1607,12 +1643,12 @@ fn copy_lits_at(mut dst: Bytes, mut pos: u64, src: Bytes, lo: u64, hi: u64) noal
     pos = int.wrapping_add(pos, n)
 }
 
-fn scan_block_fast(
+// Linear-buffer (ring == 0) fast match finder for level 1.
+fn scan_block_fast_linear(
     src: Bytes,
     block_start: u64,
     end: u64,
     min_rel: u64,
-    ring: u64,
     hlog: u64,
     win: u64,
     initial_reps: Inline[u64, 3],
@@ -1625,12 +1661,11 @@ fn scan_block_fast(
     let mut r2 = initial_reps[2]
     let mut lits_len: u64 = 0
     let mut seq_count: u64 = 0
-    let h_shift: u64 = 62 - hlog
+    let h_shift32: u32 = int.truncate(62 - hlog)
     let h_bmask = ((1u64 << hlog) - 1) << 2
     assert(h_bmask + 4 <= list.len(heads))
     let block_lits_len = list.len(block_lits)
     let min_cand = min_rel + 1
-    let no_ring = ring == 0
     let mut at = block_start
     let mut anchor = block_start
     let limit = if end >= 8 {
@@ -1639,21 +1674,19 @@ fn scan_block_fast(
         0u64
     }
     while at < limit {
-        let cur = int.wrapping_add(min_cand, at)
+        let cur_m1 = int.wrapping_add(min_rel, at)
+        let cur = int.wrapping_add(cur_m1, 1)
         let prefix: u64 = list.word_le(src, at)
-        let h_off = (int.wrapping_mul(prefix, 227718039650203u64 << 16) >> h_shift) & h_bmask
+        let h_off = int.wrapping_shr(int.wrapping_mul(prefix, 227718039650203u64 << 16), h_shift32)
+            & h_bmask
         let cand32: u32 = list.word_le(heads, h_off)
         let st0: u32 = int.truncate(cur)
         list.set_word_le(mut heads, h_off, st0)
         let mut m_len: u64 = 0
         let mut m_dist: u64 = 0
         let at1 = int.wrapping_add(at, 1)
-        if r0 <= int.wrapping_add(at1, ring) {
-            let r_idx = if no_ring || r0 <= at1 {
-                int.wrapping_sub(at1, r0)
-            } else {
-                int.wrapping_sub(int.wrapping_add(at1, ring), r0)
-            }
+        if r0 <= at1 {
+            let r_idx = int.wrapping_sub(at1, r0)
             let rw: u64 = list.word_le(src, r_idx)
             let diff = rw ^ (prefix >> 8)
             if (diff & 0xffffffff) == 0 {
@@ -1670,8 +1703,6 @@ fn scan_block_fast(
                     )
                 }
             } else if at == anchor && r0 > 1 && r0 <= 8 && (diff & 0x00ffffffffffff00) == 0 {
-                // A short stride can repeat after two varying bytes. Keep its
-                // repeat code instead of taking a distant hash hit.
                 at = int.wrapping_add(at, 2)
                 m_dist = r0
                 let a6 = int.wrapping_add(at, 6)
@@ -1681,55 +1712,48 @@ fn scan_block_fast(
                 )
             }
         }
-        if m_len == 0 && cand32 != 0 {
+        if m_len == 0 {
             let cand: u64 = int.widen(cand32)
-            if cur > cand {
+            let max_dist = if at < win {
+                at
+            } else {
+                win
+            }
+            if int.wrapping_sub(cur_m1, cand) < max_dist {
                 let dist = int.wrapping_sub(cur, cand)
-                let at_r = int.wrapping_add(at, ring)
-                let max_dist = if at_r < win {
-                    at_r
-                } else {
-                    win
-                }
-                if dist <= max_dist {
-                    let c_idx = if no_ring || dist <= at {
-                        int.wrapping_sub(at, dist)
+                let c_idx = int.wrapping_sub(at, dist)
+                let cw: u64 = list.word_le(src, c_idx)
+                let diff = cw ^ prefix
+                if (diff & 0xffffffff) == 0 {
+                    m_dist = dist
+                    if diff != 0 {
+                        m_len = int.widen(int.trailing_zeros(diff)) >> 3
                     } else {
-                        int.wrapping_sub(at_r, dist)
-                    }
-                    let cw: u64 = list.word_le(src, c_idx)
-                    let diff = cw ^ prefix
-                    if (diff & 0xffffffff) == 0 {
-                        m_dist = dist
-                        if diff != 0 {
-                            m_len = int.widen(int.trailing_zeros(diff)) >> 3
-                        } else {
-                            let c8 = int.wrapping_add(c_idx, 8)
-                            let a8 = int.wrapping_add(at, 8)
-                            if int.wrapping_add(a8, 8) <= end {
-                                let cw2: u64 = list.word_le(src, c8)
-                                let aw2: u64 = list.word_le(src, a8)
-                                let d2 = cw2 ^ aw2
-                                m_len = if d2 != 0 {
-                                    int.wrapping_add(8, int.widen(int.trailing_zeros(d2)) >> 3)
-                                } else {
-                                    let a16 = int.wrapping_add(at, 16)
-                                    int.wrapping_add(
-                                        16,
-                                        shared(
-                                            src,
-                                            int.wrapping_add(c_idx, 16),
-                                            a16,
-                                            int.wrapping_sub(end, a16),
-                                        ),
-                                    )
-                                }
+                        let c8 = int.wrapping_add(c_idx, 8)
+                        let a8 = int.wrapping_add(at, 8)
+                        if int.wrapping_add(a8, 8) <= end {
+                            let cw2: u64 = list.word_le(src, c8)
+                            let aw2: u64 = list.word_le(src, a8)
+                            let d2 = cw2 ^ aw2
+                            m_len = if d2 != 0 {
+                                int.wrapping_add(8, int.widen(int.trailing_zeros(d2)) >> 3)
                             } else {
-                                m_len = int.wrapping_add(
-                                    8,
-                                    shared(src, c8, a8, int.wrapping_sub(end, a8)),
+                                let a16 = int.wrapping_add(at, 16)
+                                int.wrapping_add(
+                                    16,
+                                    shared(
+                                        src,
+                                        int.wrapping_add(c_idx, 16),
+                                        a16,
+                                        int.wrapping_sub(end, a16),
+                                    ),
                                 )
                             }
+                        } else {
+                            m_len = int.wrapping_add(
+                                8,
+                                shared(src, c8, a8, int.wrapping_sub(end, a8)),
+                            )
                         }
                     }
                 }
@@ -1741,15 +1765,20 @@ fn scan_block_fast(
                 at = int.wrapping_add(at, int.wrapping_add(1, gap >> 6))
                 continue
             }
-            // The six-byte hashes at +1 and +2 fit in the word already loaded.
             let skip = gap >> 7
             if skip > 0 {
-                let h1 = (int.wrapping_mul(prefix >> 8, 227718039650203u64 << 16) >> h_shift)
+                let h1 = int.wrapping_shr(
+                    int.wrapping_mul(prefix >> 8, 227718039650203u64 << 16),
+                    h_shift32,
+                )
                     & h_bmask
                 let st1: u32 = int.truncate(int.wrapping_add(cur, 1))
                 list.set_word_le(mut heads, h1, st1)
                 if skip > 1 {
-                    let h2 = (int.wrapping_mul(prefix >> 16, 227718039650203u64 << 16) >> h_shift)
+                    let h2 = int.wrapping_shr(
+                        int.wrapping_mul(prefix >> 16, 227718039650203u64 << 16),
+                        h_shift32,
+                    )
                         & h_bmask
                     let st2: u32 = int.truncate(int.wrapping_add(cur, 2))
                     list.set_word_le(mut heads, h2, st2)
@@ -1758,27 +1787,26 @@ fn scan_block_fast(
             at = int.wrapping_add(at, int.wrapping_add(1, skip))
             continue
         }
-        let h1 = (int.wrapping_mul(prefix >> 8, 227718039650203u64 << 16) >> h_shift) & h_bmask
+        let h1 = int.wrapping_shr(
+            int.wrapping_mul(prefix >> 8, 227718039650203u64 << 16),
+            h_shift32,
+        )
+            & h_bmask
         let st1: u32 = int.truncate(int.wrapping_add(cur, 1))
         list.set_word_le(mut heads, h1, st1)
-        let h2 = (int.wrapping_mul(prefix >> 16, 227718039650203u64 << 16) >> h_shift) & h_bmask
+        let h2 = int.wrapping_shr(
+            int.wrapping_mul(prefix >> 16, 227718039650203u64 << 16),
+            h_shift32,
+        )
+            & h_bmask
         let st2: u32 = int.truncate(int.wrapping_add(cur, 2))
         list.set_word_le(mut heads, h2, st2)
         let match_end = int.wrapping_add(at, m_len)
-        if no_ring {
-            while at > anchor
-                && at > m_dist
-                && src[int.wrapping_sub(at, 1)]
-                    == src[int.wrapping_sub(int.wrapping_sub(at, 1), m_dist)] {
-                at = int.wrapping_sub(at, 1)
-            }
-        } else {
-            while at > anchor
-                && int.wrapping_add(at, ring) > m_dist
-                && src[int.wrapping_sub(at, 1)]
-                    == src[history_at(int.wrapping_sub(at, 1), m_dist, ring)] {
-                at = int.wrapping_sub(at, 1)
-            }
+        while at > anchor
+            && at > m_dist
+            && src[int.wrapping_sub(at, 1)]
+                == src[int.wrapping_sub(int.wrapping_sub(at, 1), m_dist)] {
+            at = int.wrapping_sub(at, 1)
         }
         let lit_len = int.wrapping_sub(at, anchor)
         m_len = int.wrapping_sub(match_end, at)
@@ -1836,7 +1864,258 @@ fn scan_block_fast(
         if match_end < limit {
             let pos = int.wrapping_sub(match_end, 1)
             let word: u64 = list.word_le(src, pos)
-            let he = (int.wrapping_mul(word, 227718039650203u64 << 16) >> h_shift) & h_bmask
+            let he = int.wrapping_shr(int.wrapping_mul(word, 227718039650203u64 << 16), h_shift32)
+                & h_bmask
+            let ste: u32 = int.truncate(int.wrapping_add(min_cand, pos))
+            list.set_word_le(mut heads, he, ste)
+        }
+        at = match_end
+        anchor = at
+    }
+    if seq_count > 0 && anchor < end {
+        copy_lits_at(mut block_lits, mut lits_len, src, anchor, end)
+    }
+    ([r0, r1, r2], lits_len, seq_count)
+}
+
+fn scan_block_fast(
+    src: Bytes,
+    block_start: u64,
+    end: u64,
+    min_rel: u64,
+    ring: u64,
+    hlog: u64,
+    win: u64,
+    initial_reps: Inline[u64, 3],
+    mut heads: Bytes,
+    mut block_lits: Bytes,
+    mut seqs: Bytes,
+) -> (Inline[u64, 3], u64, u64) noalloc {
+    if ring == 0 {
+        return scan_block_fast_linear(
+            src,
+            block_start,
+            end,
+            min_rel,
+            hlog,
+            win,
+            initial_reps,
+            mut heads,
+            mut block_lits,
+            mut seqs,
+        )
+    }
+    let mut r0 = initial_reps[0]
+    let mut r1 = initial_reps[1]
+    let mut r2 = initial_reps[2]
+    let mut lits_len: u64 = 0
+    let mut seq_count: u64 = 0
+    let h_shift32: u32 = int.truncate(62 - hlog)
+    let h_bmask = ((1u64 << hlog) - 1) << 2
+    assert(h_bmask + 4 <= list.len(heads))
+    let min_cand = min_rel + 1
+    let mut at = block_start
+    let mut anchor = block_start
+    let limit = if end >= 8 {
+        end - 8
+    } else {
+        0u64
+    }
+    while at < limit {
+        let cur = int.wrapping_add(min_cand, at)
+        let prefix: u64 = list.word_le(src, at)
+        let h_off = int.wrapping_shr(int.wrapping_mul(prefix, 227718039650203u64 << 16), h_shift32)
+            & h_bmask
+        let cand32: u32 = list.word_le(heads, h_off)
+        let st0: u32 = int.truncate(cur)
+        list.set_word_le(mut heads, h_off, st0)
+        let mut m_len: u64 = 0
+        let mut m_dist: u64 = 0
+        let at1 = int.wrapping_add(at, 1)
+        if r0 <= int.wrapping_add(at1, ring) {
+            let r_idx = if r0 <= at1 {
+                int.wrapping_sub(at1, r0)
+            } else {
+                int.wrapping_sub(int.wrapping_add(at1, ring), r0)
+            }
+            let rw: u64 = list.word_le(src, r_idx)
+            let diff = rw ^ (prefix >> 8)
+            if (diff & 0xffffffff) == 0 {
+                at = at1
+                m_dist = r0
+                let diff7 = diff & 0x00ffffffffffffff
+                m_len = if diff7 != 0 {
+                    int.widen(int.trailing_zeros(diff7)) >> 3
+                } else {
+                    let a7 = int.wrapping_add(at, 7)
+                    int.wrapping_add(
+                        7,
+                        shared(src, int.wrapping_add(r_idx, 7), a7, int.wrapping_sub(end, a7)),
+                    )
+                }
+            } else if at == anchor && r0 > 1 && r0 <= 8 && (diff & 0x00ffffffffffff00) == 0 {
+                at = int.wrapping_add(at, 2)
+                m_dist = r0
+                let a6 = int.wrapping_add(at, 6)
+                m_len = int.wrapping_add(
+                    6,
+                    shared(src, int.wrapping_add(r_idx, 7), a6, int.wrapping_sub(end, a6)),
+                )
+            }
+        }
+        if m_len == 0 && cand32 != 0 {
+            let cand: u64 = int.widen(cand32)
+            if cur > cand {
+                let dist = int.wrapping_sub(cur, cand)
+                let at_r = int.wrapping_add(at, ring)
+                let max_dist = if at_r < win {
+                    at_r
+                } else {
+                    win
+                }
+                if dist <= max_dist {
+                    let c_idx = if dist <= at {
+                        int.wrapping_sub(at, dist)
+                    } else {
+                        int.wrapping_sub(at_r, dist)
+                    }
+                    let cw: u64 = list.word_le(src, c_idx)
+                    let diff = cw ^ prefix
+                    if (diff & 0xffffffff) == 0 {
+                        m_dist = dist
+                        if diff != 0 {
+                            m_len = int.widen(int.trailing_zeros(diff)) >> 3
+                        } else {
+                            let c8 = int.wrapping_add(c_idx, 8)
+                            let a8 = int.wrapping_add(at, 8)
+                            if int.wrapping_add(a8, 8) <= end {
+                                let cw2: u64 = list.word_le(src, c8)
+                                let aw2: u64 = list.word_le(src, a8)
+                                let d2 = cw2 ^ aw2
+                                m_len = if d2 != 0 {
+                                    int.wrapping_add(8, int.widen(int.trailing_zeros(d2)) >> 3)
+                                } else {
+                                    let a16 = int.wrapping_add(at, 16)
+                                    int.wrapping_add(
+                                        16,
+                                        shared(
+                                            src,
+                                            int.wrapping_add(c_idx, 16),
+                                            a16,
+                                            int.wrapping_sub(end, a16),
+                                        ),
+                                    )
+                                }
+                            } else {
+                                m_len = int.wrapping_add(
+                                    8,
+                                    shared(src, c8, a8, int.wrapping_sub(end, a8)),
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if m_len == 0 {
+            let gap = int.wrapping_sub(at, anchor)
+            if seq_count == 0 {
+                at = int.wrapping_add(at, int.wrapping_add(1, gap >> 6))
+                continue
+            }
+            let skip = gap >> 7
+            if skip > 0 {
+                let h1 = int.wrapping_shr(
+                    int.wrapping_mul(prefix >> 8, 227718039650203u64 << 16),
+                    h_shift32,
+                )
+                    & h_bmask
+                let st1: u32 = int.truncate(int.wrapping_add(cur, 1))
+                list.set_word_le(mut heads, h1, st1)
+                if skip > 1 {
+                    let h2 = int.wrapping_shr(
+                        int.wrapping_mul(prefix >> 16, 227718039650203u64 << 16),
+                        h_shift32,
+                    )
+                        & h_bmask
+                    let st2: u32 = int.truncate(int.wrapping_add(cur, 2))
+                    list.set_word_le(mut heads, h2, st2)
+                }
+            }
+            at = int.wrapping_add(at, int.wrapping_add(1, skip))
+            continue
+        }
+        let h1 = int.wrapping_shr(
+            int.wrapping_mul(prefix >> 8, 227718039650203u64 << 16),
+            h_shift32,
+        )
+            & h_bmask
+        let st1: u32 = int.truncate(int.wrapping_add(cur, 1))
+        list.set_word_le(mut heads, h1, st1)
+        let h2 = int.wrapping_shr(
+            int.wrapping_mul(prefix >> 16, 227718039650203u64 << 16),
+            h_shift32,
+        )
+            & h_bmask
+        let st2: u32 = int.truncate(int.wrapping_add(cur, 2))
+        list.set_word_le(mut heads, h2, st2)
+        let match_end = int.wrapping_add(at, m_len)
+        while at > anchor
+            && int.wrapping_add(at, ring) > m_dist
+            && src[int.wrapping_sub(at, 1)]
+                == src[history_at(int.wrapping_sub(at, 1), m_dist, ring)] {
+            at = int.wrapping_sub(at, 1)
+        }
+        let lit_len = int.wrapping_sub(at, anchor)
+        m_len = int.wrapping_sub(match_end, at)
+        if lit_len > 0 {
+            copy_lits_at(mut block_lits, mut lits_len, src, anchor, at)
+        }
+        let off_val: u64 = if lit_len > 0 {
+            if m_dist == r0 {
+                1
+            } else if m_dist == r1 {
+                r1 = r0
+                r0 = m_dist
+                2
+            } else if m_dist == r2 {
+                r2 = r1
+                r1 = r0
+                r0 = m_dist
+                3
+            } else {
+                r2 = r1
+                r1 = r0
+                r0 = m_dist
+                int.wrapping_add(m_dist, 3)
+            }
+        } else if m_dist == r1 {
+            r1 = r0
+            r0 = m_dist
+            1
+        } else if m_dist == r2 {
+            r2 = r1
+            r1 = r0
+            r0 = m_dist
+            2
+        } else if r0 > 1 && m_dist == int.wrapping_sub(r0, 1) {
+            r2 = r1
+            r1 = r0
+            r0 = m_dist
+            3
+        } else {
+            r2 = r1
+            r1 = r0
+            r0 = m_dist
+            int.wrapping_add(m_dist, 3)
+        }
+        list.set_word_le(mut seqs, seq_count << 3, lit_len | (m_len << 18) | (off_val << 36))
+        seq_count = int.wrapping_add(seq_count, 1)
+        if match_end < limit {
+            let pos = int.wrapping_sub(match_end, 1)
+            let word: u64 = list.word_le(src, pos)
+            let he = int.wrapping_shr(int.wrapping_mul(word, 227718039650203u64 << 16), h_shift32)
+                & h_bmask
             let ste: u32 = int.truncate(int.wrapping_add(min_cand, pos))
             list.set_word_le(mut heads, he, ste)
         }
