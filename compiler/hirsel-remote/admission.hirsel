@@ -1,0 +1,172 @@
+/// One service's own approved configuration. A declaration is rebuilt from
+/// these values, so the sender chooses only its attempt, source and options.
+pub type Approved: shareable + send {
+    caller: String,
+    principal: String,
+    compiler: String,
+    kit: String,
+    generation: String,
+    build_identity: String,
+    test_identity: String,
+    profile: String,
+    trust: String,
+    audience: String,
+    isolation: String,
+    release: Option[(Bytes, Bytes)],
+}
+
+pub fn approved(d: Dir) -> Result[Approved, String] waits {
+    let mut roots: Bytes = []
+    std.file.read_bounded(d, mut roots, "roots.pem", 1048576) ?=> |_| "cannot read roots.pem"
+    let raw = fleet.setting(d, "compute.addr")?
+    let address = std.net.parse_addr(raw) ?=> |_| "invalid compute address"
+    let policy = host.stat(d, "release.policy")
+    let release = if let Error(NotFound) = policy {
+        None
+    } else {
+        Some((fleet.release_pin(d, "release.policy")?, fleet.release_pin(d, "release.audience")?))
+    }
+    let a = Approved(
+        caller: fleet.setting(d, "caller")?,
+        principal: fleet.setting(d, "principal")?,
+        compiler: fleet.setting(d, "compiler")?,
+        kit: fleet.setting(d, "kit")?,
+        generation: fleet.setting(d, "generation")?,
+        build_identity: fleet.setting(d, "build.key")?,
+        test_identity: fleet.setting(d, "test.key")?,
+        profile: fleet.setting(d, "profile")?,
+        trust: std.sha256.hex(roots),
+        audience: "https://\(fleet.setting(d, "compute.name")?):\(address.port)",
+        isolation: fleet.setting(d, "isolation")?,
+        release: take release,
+    )
+    for pin in [
+        clone(a.compiler),
+        clone(a.kit),
+        clone(a.generation),
+        clone(a.build_identity),
+        clone(a.test_identity),
+    ] {
+        if !wire.hex(pin, 64) {
+            return Error("invalid approved identity")
+        }
+    }
+    Ok(take a)
+}
+
+pub fn release_trust(a: Approved, origin: String) -> Option[fleet.ReleaseTrust] {
+    let Some((policy, audience)) = view a.release else {
+        return None
+    }
+    Some(fleet.ReleaseTrust(
+        origin: clone(origin),
+        builder: attempts.Worker(
+            role: attempts.Build,
+            compiler: clone(a.compiler),
+            target: "x86_64-unknown-linux-gnu",
+            identity: clone(a.build_identity),
+        ),
+        policy: clone(policy),
+        audience: clone(audience),
+    ))
+}
+
+fn bounds(a: Approved, d: Descriptor) -> bool {
+    if d.role == Test {
+        return list.is_empty(d.options)
+            && d.input_bytes <= attempts.input_limit(attempts.Test)
+            && d.output_bytes > 0
+            && d.output_bytes <= RESULT_LIMIT
+    }
+    if list.is_empty(d.options) {
+        return d.input_bytes <= attempts.input_limit(attempts.Build)
+            && d.output_bytes == fleet.MAX_RECORD
+    }
+    let Some(trust) = release_trust(a, a.audience) else {
+        return false
+    }
+    let Ok((options, capture)) = fleet.snapshot_sizes(d.options, trust, fleet.MAX_RECORD) else {
+        return false
+    }
+    d.input_bytes == fleet.MANIFEST_SIZE + options + capture
+        && d.output_bytes == list.word_le::[u64](d.options, 104)
+}
+
+/// The declaration this service would itself have made for `role`, which comes
+/// from the authenticated bearer. Anything else is refused before placement.
+pub fn review(
+    a: Approved,
+    role: compute.session.Role,
+    d: Descriptor,
+) -> Result[(Descriptor, Policy), compute.protocol.Refusal] {
+    if d.role != role
+        || !wire.hex(d.attempt, 32)
+        || !compute.session.digest(d.source)
+        || d.input_bytes == 0
+        || !bounds(a, d) {
+        return Error(Denied)
+    }
+    let publishes = role == Build
+    let rules = policy(Effects(
+        grants: [],
+        single_handle: false,
+        deterministic: publishes,
+        proven: false,
+        publishes,
+    ))
+    let mut want = compute.session.Descriptor(
+        action: "",
+        caller: clone(a.caller),
+        principal: clone(a.principal),
+        attempt: clone(d.attempt),
+        role,
+        compiler: clone(a.compiler),
+        kit: clone(a.kit),
+        target: "x86_64-unknown-linux-gnu",
+        identity: clone(
+            if publishes {
+                a.build_identity
+            } else {
+                a.test_identity
+            },
+        ),
+        profile: clone(a.profile),
+        grants: [],
+        trust: clone(a.trust),
+        audience: clone(a.audience),
+        options: clone(d.options),
+        source: clone(d.source),
+        isolation: clone(a.isolation),
+        input_bytes: d.input_bytes,
+        output_bytes: d.output_bytes,
+        retry: compute.dispatcher.classify(rules),
+    )
+    want.action = action(want) ?=> |_| BoundExhausted
+    compute.session.authorize(Declare(clone(d)), want, a.caller, a.principal, rules)?
+    Ok((take want, rules))
+}
+
+/// The uploaded bytes are the declared ones and name this compiler and role.
+pub fn source_matches(a: Approved, d: Descriptor, source: Bytes) -> bool {
+    if list.len(source) != d.input_bytes || std.sha256.hex(source) != d.source {
+        return false
+    }
+    if !list.is_empty(d.options) {
+        let Some(trust) = release_trust(a, a.audience) else {
+            return false
+        }
+        return result.is_ok(fleet.check_snapshot(source, trust, fleet.MAX_RECORD))
+            && list.slice(source, 0, fleet.MANIFEST_SIZE) == d.options
+    }
+    let role = if d.role == Test {
+        attempts.Test
+    } else {
+        attempts.Build
+    }
+    fleet.request_matches(source, a.compiler, role)
+}
+
+/// True only for terminal bytes bound to this exact declaration.
+pub fn receipt_matches(d: Descriptor, data: Bytes) -> bool {
+    result.is_ok(verified(d, data))
+}

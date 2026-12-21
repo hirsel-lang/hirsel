@@ -1,0 +1,208 @@
+type Worker: send {
+    name: String,
+    session: remote.client.Session,
+}
+
+const WORKERS: u64 = 32
+
+const PIN_MS: u64 = 5000
+
+const OFFER_MS: u64 = 20000
+
+const RELAY_MS: u64 = 1980000
+
+const LINK_LIMIT: u64 = 131072
+
+fn messages() -> std.codec.Codec[compute.service.Message] {
+    std.codec.of()
+}
+
+fn events() -> std.codec.Codec[compute.session.Event] {
+    std.codec.of()
+}
+
+fn call(
+    s: remote.client.Session,
+    method: String,
+    path: String,
+    fields: List[(String, String)],
+    body: Bytes,
+    ms: u64,
+) -> Option[Bytes] waits {
+    let until = std.clock.deadline_after_ms(host.mono_ns(s.clock), ms)
+    let reply = result
+        .ok(remote.client.exchange(
+        s.net,
+        s.clock,
+        s.peer,
+        method,
+        path,
+        fields,
+        body,
+        LINK_LIMIT,
+        until,
+    ))?
+    if reply.status != 200 {
+        return None
+    }
+    Some(clone(reply.body))
+}
+
+fn tell(
+    w: Worker,
+    path: String,
+    message: compute.service.Message,
+) -> Option[compute.service.Message] waits {
+    let body = result.ok(remote.link.encode(messages(), message))?
+    let answer = call(w.session, "POST", path, [], body, OFFER_MS)?
+    result.ok(remote.link.decode(messages(), answer))
+}
+
+// A worker is used only while it names itself and the approved generation.
+fn ready(w: Worker, generation: String) -> Option[remote.link.Ready] waits {
+    let codec: std.codec.Codec[remote.link.Ready] = std.codec.of()
+    let body = call(w.session, "GET", remote.link.PIN_ROUTE, [], [], PIN_MS)?
+    let r = result.ok(remote.link.decode(codec, body))?
+    if r.host != remote.link.host_id(w.name)
+        || r.pin.worker != w.name
+        || r.pin.generation != generation {
+        return None
+    }
+    Some(take r)
+}
+
+// None means this worker did not take the attempt and holds no source for it.
+fn place_on(
+    s: Site,
+    index: u64,
+    d: remote.client.Descriptor,
+    rules: remote.client.Policy,
+) -> Option[compute.session.Event] waits {
+    let w = view s.workers[index]
+    let up = ready(w, s.approved.generation)?
+    let Some(Offered(offer)) = tell(w, remote.link.OFFER_ROUTE, Seek(clone(d))) else {
+        return None
+    }
+    let give_back: compute.service.Message = Return(offer.credit)
+    let (reply, answer): (Sender[Opened], Receiver[Opened]) = channel.new(1)
+    let sent = channel.send(s.up, Open(clone(d), rules, index, take up, offer, take reply))
+    if !result.is_ok(sent) {
+        return Some(Undecided)
+    }
+    let reserve = match channel.receive(answer) {
+        Ok(Assigned(take message)) => take message,
+        Ok(Stale) => {
+            let _ = tell(w, remote.link.RETURN_ROUTE, give_back)
+            return None
+        },
+        Ok(Refuse(why)) => {
+            let _ = tell(w, remote.link.RETURN_ROUTE, give_back)
+            return Some(Rejected(why))
+        },
+        Error(_) => return Some(Undecided),
+    }
+    let Some(Confirm(checkout)) = tell(w, remote.link.RESERVE_ROUTE, reserve) else {
+        let _ = channel.send(s.up, Abandon(clone(d.attempt)))
+        let _ = tell(w, remote.link.RETURN_ROUTE, give_back)
+        return None
+    }
+    let (
+        done,
+        placed,
+    ): (Sender[compute.session.Event], Receiver[compute.session.Event]) = channel.new(1)
+    let _ = channel.send(s.up, Confirmed(clone(d.attempt), checkout, take done))
+    match channel.receive(placed) {
+        Ok(event) => Some(take event),
+        Error(_) => Some(Undecided),
+    }
+}
+
+fn place(
+    s: Site,
+    role: compute.session.Role,
+    d: remote.client.Descriptor,
+) -> compute.session.Event waits {
+    let (_, rules) = match remote.client.review(s.approved, role, d) {
+        Ok(take reviewed) => take reviewed,
+        Error(why) => {
+            let _ = channel.send(s.up, Denied)
+            return Rejected(why)
+        },
+    }
+    let count = list.len(s.workers)
+    let digest = std.sha256.hash(string.as_bytes(d.attempt))
+    let first = list.word_le::[u64](bytebuf.view_inline(digest, 0, 32), 0) % count
+    // The second round retries an offer that a concurrent one overtook.
+    for step in 0u64 .. 2 * count {
+        if let Some(take event) = place_on(s, (first + step) % count, d, rules) {
+            return take event
+        }
+    }
+    let _ = channel.send(s.up, Exhausted)
+    Rejected(Capacity)
+}
+
+fn relay(
+    s: Site,
+    role: compute.session.Role,
+    up: remote.link.Upload,
+    source: Bytes,
+) -> compute.session.Event waits {
+    let (reply, opened): (Sender[Option[Relay]], Receiver[Option[Relay]]) = channel.new(1)
+    let _ = channel.send(
+        s.up,
+        Start(
+            role,
+            remote.link.Upload(
+                action: clone(up.action),
+                attempt: clone(up.attempt),
+                pin: clone(up.pin),
+            ),
+            take reply,
+        ),
+    )
+    let Ok(Some(target)) = channel.receive(opened) else {
+        return Rejected(Denied)
+    }
+    if !remote.client.source_matches(s.approved, target.d, source) {
+        let _ = channel.send(s.up, Refused(clone(up.attempt)))
+        return Rejected(Denied)
+    }
+    let answer = call(
+        s.workers[target.worker].session,
+        "PUT",
+        remote.client.RUN_ROUTE,
+        remote.link.upload_fields(up),
+        source,
+        RELAY_MS,
+    )
+    let event: compute.session.Event = match view answer {
+        Some(body) => match remote.link.decode(events(), body) {
+            Ok(take e) => take e,
+            Error(_) => Undecided,
+        },
+        None => Undecided,
+    }
+    match take event {
+        Terminal(take data) => {
+            let verified = remote.client.receipt_matches(target.d, data)
+            let (
+                done,
+                published,
+            ): (Sender[compute.session.Event], Receiver[compute.session.Event]) = channel.new(1)
+            let _ = channel.send(s.up, Publish(clone(up.attempt), take data, verified, take done))
+            match channel.receive(published) {
+                Ok(take final) => take final,
+                Error(_) => Undecided,
+            }
+        },
+        Rejected(why) => {
+            let _ = channel.send(s.up, Refused(clone(up.attempt)))
+            Rejected(why)
+        },
+        _ => {
+            let _ = channel.send(s.up, Lost(clone(up.attempt)))
+            Undecided
+        },
+    }
+}

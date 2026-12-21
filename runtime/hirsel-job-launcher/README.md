@@ -16,7 +16,7 @@ host paths, UIDs or pins from uploaded content. Use a cgroup v2 service with
 launcher outside the worker's failure and cancellation domain.
 
 ```text
-job-launcher build   ID DEADLINE LIMIT CONTROL_UID JOB_UID PUB_UID SHIELD WORKER WORKER_SHA256
+job-launcher build   ID DEADLINE LIMIT CONTROL_UID JOB_UID PUB_UID SHIELD WORKER WORKER_SHA256 [TOOLCHAIN]
 job-launcher r1build ID DEADLINE LIMIT CONTROL_UID JOB_UID PUB_UID SHIELD WORKER WORKER_SHA256 [TOOLCHAIN]
 job-launcher test    ID DEADLINE LIMIT CONTROL_UID JOB_UID PUB_UID SHIELD KIT TEST_WORKER_SHA256 HIRSEL_SHA256
 ```
@@ -40,8 +40,8 @@ job-launcher test    ID DEADLINE LIMIT CONTROL_UID JOB_UID PUB_UID SHIELD KIT TE
   the cordon after exclusive release, reconciliation and a fresh health check.
 * Use absolute paths and lowercase SHA-256 pins. WORKER is a root-owned
   single-link 0755 native build worker. TOOLCHAIN is a root-owned read-only
-  mount containing the pinned runtime and standard library. The release
-  worker receives `--hirsel-dir=toolchain /toolchain --` for this mount,
+  mount containing the pinned runtime and standard library. Either build
+  role receives `--hirsel-dir=toolchain /toolchain --` for this mount,
   which is read-only, nosuid, nodev and noexec inside the job.
 * KIT is a root-managed read-only mount with `test-worker`, `hirsel`,
   the matching toolchain, Exec helper and `exec.hdata`. Both images are

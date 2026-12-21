@@ -1,0 +1,143 @@
+// publish SOCKET ROLE OUTBOX -- PUBLISHER ARGUMENT...
+//
+// The publisher program holds the signing key and Depot token. This process
+// holds the attempt's lease until that program has exited and been reaped.
+//
+// "HIRPUB\x01\x01"
+const checked_prefix: Inline[u64, 1] = [0x0101425550524948]
+
+@private_kernel
+fn publication(conn: u64, header: u64, msg: u64, role: u64) -> bool noalloc {
+    let request = rt.load32(msg + 160)
+    let result = rt.load32(msg + 164)
+    let now = now_ms()
+    let deadline = rt.load64(header + 8)
+    let id = rt.stack_alloc(40, 8)
+    rt.copy(id, header + 16, 32)
+    rt.store8(id + 32, 0)
+    rt.load64(msg + 152) == 3
+        && rt.load64(header) == role
+        && attempt_id(id)
+        && deadline > now
+        && deadline - now <= 1800000
+        && rt.syscall(72, request, 1034, 0) == 15
+        && rt.syscall(72, result, 1034, 0) == 15
+        && within_limits(role, file_size(request))
+        && within_limits(1, file_size(result))
+}
+
+// The framed pair goes to one publisher process. SIGPIPE and the deadline
+// alarm end this process, which closes the launcher's channel unconfirmed.
+@private_kernel
+fn run_publisher(args: u64, role: u64, request: u64, result: u64) -> bool noalloc {
+    let ends = rt.stack_alloc(8, 8)
+    let lengths = rt.stack_alloc(16, 8)
+    let info = rt.stack_alloc(128, 8)
+    let table = rt.stack_alloc(32, 8)
+    rt.zero(table, 32)
+    rt.store64(lengths, file_size(request))
+    rt.store64(lengths + 8, file_size(result))
+    let program = rt.load64(args + 40)
+    let image = rt.syscall(257, 0 - 100, program, 0x80000, 0)
+    let parent = rt.syscall(39)
+    let mut ok = false
+    if !bad(image) && rt.syscall(293, ends, 0x80000) == 0 {
+        let pid = rt.syscall(57)
+        if pid == 0 {
+            if rt.syscall(292, rt.load32(ends), 0, 0) == 0 {
+                exec_child(parent, image, args + 40, rt.global(empty_env), table)
+            }
+            let failed = rt.syscall(231, 127)
+        }
+        close_fd(rt.load32(ends))
+        let input = rt.load32(ends + 4)
+        if !bad(pid) {
+            ok = (role != 3 || write_all(input, rt.global(checked_prefix), 8))
+                && write_all(input, lengths, 16)
+                && copy_bytes(request, input, rt.load64(lengths), false)
+                && copy_bytes(result, input, rt.load64(lengths + 8), false)
+            close_fd(input)
+            rt.zero(info, 128)
+            ok = rt.syscall(247, 1, pid, info, 4, 0) == 0
+                && rt.load32(info + 8) == 1
+                && rt.load32(info + 24) == 0
+                && ok
+        }
+    }
+    ok
+}
+
+// Tests have no Depot result. The checked output is returned by attempt ID.
+@private_kernel
+fn deliver(outbox: u64, id: u64, result: u64) -> bool noalloc {
+    let dir = directory(0 - 100, outbox)
+    let part = rt.stack_alloc(40, 8)
+    rt.store8(part, 46)
+    rt.copy(part + 1, id, 32)
+    rt.store8(part + 33, 0)
+    let mut ok = false
+    if !bad(dir) {
+        let fd = rt.syscall(257, dir, part, 0x800c1, 416)
+        ok = !bad(fd)
+            && rt.syscall(91, fd, 416) == 0
+            && copy_bytes(result, fd, file_size(result), false)
+            && rt.syscall(74, fd) == 0
+            && rt.syscall(264, dir, part, dir, id) == 0
+            && rt.syscall(74, dir) == 0
+    }
+    ok
+}
+
+@private_kernel
+fn handle_publication(args: u64, role: u64, conn: u64) -> i32 noalloc {
+    let header = rt.stack_alloc(64, 8)
+    let msg = rt.stack_alloc(224, 8)
+    let id = rt.stack_alloc(40, 8)
+    let mut ok = false
+    if peer_uid(conn, 0)
+        && wait_event(conn, 1, 0 - 1)
+        && receive_packet(conn, header, 64, msg) == 48
+        && publication(conn, header, msg, role) {
+        let deadline = rt.load64(header + 8)
+        let remaining = ((deadline - now_ms()) * 0x10624dd3) >> 38
+        let armed = rt.syscall(37, remaining + 1)
+        rt.copy(id, header + 16, 32)
+        rt.store8(id + 32, 0)
+        ok = run_publisher(args, role, rt.load32(msg + 160), rt.load32(msg + 164))
+            && (role != 2 || deliver(rt.load64(args + 24), id, rt.load32(msg + 164)))
+            && now_ms() < deadline
+            && confirm(conn, 5)
+    }
+    if ok {
+        0i32
+    } else {
+        75i32
+    }
+}
+
+@private_kernel
+fn publish(args: u64) -> i32 noalloc {
+    let kind = rt.load64(args + 16)
+    let role = if named(kind, rt.global(build_kind), 5) {
+        1
+    } else if named(kind, rt.global(test_kind), 4) {
+        2
+    } else if named(kind, rt.global(release_kind), 7) {
+        3
+    } else {
+        0
+    }
+    if role == 0
+        || rt.syscall(107) == 0
+        || !named(rt.load64(args + 32), rt.global(command_mark), 2)
+        || rt.load8(rt.load64(args + 40)) != 47 {
+        78i32
+    } else {
+        let sock = listener(rt.load64(args + 8))
+        if bad(sock) {
+            78i32
+        } else {
+            handle_publication(args, role, accept_each(sock))
+        }
+    }
+}

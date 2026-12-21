@@ -1,0 +1,310 @@
+type Site: send {
+    clock: Clock,
+    err: Stderr,
+    tls: std.https.Server,
+    access: remote.wire.Access,
+    ready: remote.link.Ready,
+    feed: Dir,
+    broker: Broker,
+    up: Sender[Cmd],
+}
+
+type Connection: send {
+    socket: Socket,
+    site: Site,
+}
+
+const CONNECTIONS: u64 = 8
+
+const CONNECTION_BYTES: u64 = 335544320
+
+fn messages() -> std.codec.Codec[compute.service.Message] {
+    std.codec.of()
+}
+
+fn events() -> std.codec.Codec[compute.session.Event] {
+    std.codec.of()
+}
+
+fn admit(req: remote.wire.Request, length: u64) -> Result[(), u16] {
+    if req.method == "GET" && req.path == remote.link.PIN_ROUTE && length == 0 {
+        return Ok(())
+    }
+    if req.method == "PUT" && req.path == remote.client.RUN_ROUTE {
+        if option.is_none(remote.link.upload(req)) {
+            return Error(400)
+        }
+        return Ok(())
+    }
+    if req.method == "POST"
+        && (
+            req.path == remote.link.OFFER_ROUTE
+                || req.path == remote.link.RESERVE_ROUTE
+                || req.path == remote.link.RETURN_ROUTE
+        ) {
+        if length > compute.session.MAX_PAYLOAD + 4 {
+            return Error(413)
+        }
+        return Ok(())
+    }
+    Error(404)
+}
+
+fn offer(c: Site, take d: remote.client.Descriptor) -> Result[compute.service.Message, u16] waits {
+    let Some(take now) = sample(c.feed, c.broker) else {
+        return Ok(Refusal(Capacity))
+    }
+    let (
+        reply,
+        rx,
+    ): (Sender[compute.service.Message], Receiver[compute.service.Message]) = channel.new(1)
+    channel.send(c.up, Seek(take d, take now, take reply)) ?=> |_| 503u16
+    Ok(channel.receive(rx) ?=> |_| 503u16)
+}
+
+fn dispatch(c: Site, req: remote.wire.Request) -> Result[remote.wire.Reply, u16] waits {
+    if req.method == "GET" {
+        let codec: std.codec.Codec[remote.link.Ready] = std.codec.of()
+        return remote.link.framed(codec, c.ready)
+    }
+    if req.method == "PUT" {
+        let Some(take up) = remote.link.upload(req) else {
+            return Error(400)
+        }
+        let (
+            reply,
+            rx,
+        ): (Sender[compute.session.Event], Receiver[compute.session.Event]) = channel.new(1)
+        channel.send(c.up, Run(take up, clone(req.body), take reply)) ?=> |_| 503u16
+        let event = channel.receive(rx) ?=> |_| 503u16
+        return remote.link.framed(events(), event)
+    }
+    let message = remote.link.decode(messages(), req.body) ?=> |_| 400u16
+    let route = view req.path
+    match take message {
+        Seek(take d) if route == remote.link.OFFER_ROUTE => {
+            let answer = offer(c, take d)?
+            remote.link.framed(messages(), answer)
+        },
+        Reserve(take d, credit) if route == remote.link.RESERVE_ROUTE => {
+            let (
+                reply,
+                rx,
+            ): (Sender[compute.service.Message], Receiver[compute.service.Message]) = channel.new(1)
+            channel.send(c.up, Reserve(take d, credit, take reply)) ?=> |_| 503u16
+            let answer = channel.receive(rx) ?=> |_| 503u16
+            remote.link.framed(messages(), answer)
+        },
+        Return(credit) if route == remote.link.RETURN_ROUTE => {
+            channel.send(c.up, Return(credit)) ?=> |_| 503u16
+            Ok(remote.wire.reply(204))
+        },
+        _ => Error(400),
+    }
+}
+
+fn converse(take c: Connection) waits {
+    let Connection(socket: take socket, site: take site) = take c
+    let served = remote.wire.serve_one(
+        take socket,
+        site.tls,
+        site.access,
+        remote.attempts.BUILD_LIMIT,
+        site.clock,
+        admit,
+        scoped fn(req: remote.wire.Request) -> Result[remote.wire.Reply, u16] waits {
+            dispatch(site, req)
+        },
+    )
+    if let Error(why) = served {
+        // log-only: a lost diagnostic must not end the service.
+        let _ = stderr.write(site.err, "\(why)\n")
+    }
+}
+
+fn setup(
+    config: Dir,
+    feed: Dir,
+    outbox: Dir,
+    n: Net,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+    e: Exec,
+    cache: Secret[Bytes],
+    up: Sender[Cmd],
+    take commands: Receiver[Cmd],
+) -> Result[Setup, String] waits {
+    let approved = remote.client.approved(config)?
+    let Some(take grant) = record::[Allocation](feed, "capacity.json") else {
+        return Error("cannot read capacity.json")
+    }
+    let Some(take capacity) = record::[Capacity](config, "worker.json") else {
+        return Error("cannot read worker.json")
+    }
+    if !admits(capacity.build, grant.funded) || !admits(capacity.test_cost, grant.funded) {
+        return Error("a role's cost does not fit the funded capacity")
+    }
+    let Some(run) = incarnation(feed) else {
+        return Error("Fleet has not published this node's incarnation")
+    }
+    let broker = Broker(e, clock: c, socket: remote.fleet.setting(config, "broker.socket")?)
+    if option.is_none(shield(broker, false)) {
+        return Error("cannot reach the job broker")
+    }
+    let mut nonce: Bytes = list.with_capacity(8)
+    host.random(r, mut nonce)
+    Ok(Setup(
+        tasks,
+        commands: take commands,
+        up: channel.sender(up),
+        ready: remote.link.Ready(
+            host: remote.link.host_id(grant.name),
+            run: list.word_le::[u64](nonce, 0) | 1,
+            pin: compute.session.Pin(
+                worker: clone(grant.name),
+                run: "\(run)",
+                generation: clone(approved.generation),
+            ),
+        ),
+        approved: take approved,
+        pool: grant.funded,
+        capacity: take capacity,
+        broker: take broker,
+        outbox,
+        depot: remote.fleet.session(config, n, c, cache, "depot")?,
+        random: r,
+    ))
+}
+
+fn outcome(take ended: Result[Result[(), String], JoinError]) -> String {
+    match take ended {
+        Ok(Ok(())) => "worker task ended",
+        Ok(Error(why)) => why,
+        Error(Failed(causes)) | Error(Cancelled(causes)) => std.task.causes_text(causes),
+    }
+}
+
+fn running(mut held: Option[Task[Result[(), String]]]) -> Result[(), String] {
+    let Some(take h) = replace(mut held, None) else {
+        return Error("worker task ended")
+    }
+    match task.try_join(take h) {
+        Ok(take done) => Error(outcome(take done)),
+        Error(take live) => {
+            held = Some(take live)
+            Ok(())
+        },
+    }
+}
+
+fn run(
+    argv: Args,
+    err: Stderr,
+    n: Net,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+    e: Exec,
+    config: Dir,
+    feed: Dir,
+    outbox: Dir,
+    tls: Secret[Bytes],
+    token: Secret[Bytes],
+    cache: Secret[Bytes],
+) -> Result[(), String] waits {
+    if args.len(argv) != 2 {
+        return Error("expected LISTEN_ADDRESS TLS_NAME")
+    }
+    let raw = remote.service.argument(argv, 0)?
+    let address = std.net.parse_addr(raw) ?=> |_| "invalid listen address"
+    let name = remote.service.argument(argv, 1)?
+    let (up, commands): (Sender[Cmd], Receiver[Cmd]) = channel.new(64)
+    let s = setup(config, feed, outbox, n, c, r, tasks, e, cache, up, take commands)?
+    let site = Site(
+        clock: c,
+        err,
+        tls: remote.wire.identity(config, name, tls)?,
+        access: remote.wire.access(token)?,
+        ready: clone(s.ready),
+        feed,
+        broker: clone(s.broker),
+        up: channel.sender(up),
+    )
+    let report_job = Report(
+        feed,
+        broker: clone(s.broker),
+        ready: clone(s.ready),
+        up: channel.sender(up),
+    )
+    let Some(room) = owner_bytes(s.capacity) else {
+        return Error("worker.json needs a slot for each role")
+    }
+    let Ok(take first) = task.try_spawn(tasks, bytes room, take s, own) else {
+        return Error("worker.json slots exceed the memory limit")
+    }
+    let mut owner = Some(take first)
+    let mut reporter = Some(task.spawn(tasks, bytes 16777216, take report_job, report))
+    remote.service.crowd(
+        n,
+        address,
+        c,
+        tasks,
+        CONNECTIONS,
+        bytes CONNECTION_BYTES,
+        scoped fn(take socket: Socket) -> Connection {
+            Connection(socket: take socket, site: share(site))
+        },
+        converse,
+        scoped fn() -> Result[(), String] waits {
+            running(mut owner)?
+            running(mut reporter)
+        },
+    )
+}
+
+fn share(s: Site) -> Site {
+    Site(
+        clock: s.clock,
+        err: s.err,
+        tls: std.https.share(s.tls),
+        access: clone(s.access),
+        ready: clone(s.ready),
+        feed: s.feed,
+        broker: clone(s.broker),
+        up: channel.sender(s.up),
+    )
+}
+
+pub fn main(
+    argv: Args,
+    err: Stderr,
+    n: Net,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+    e: Exec,
+    config: Dir,
+    feed: Dir,
+    outbox: Dir,
+    tls: Secret[Bytes],
+    token: Secret[Bytes],
+    cache: Secret[Bytes],
+) -> Result[(), Exit] waits {
+    let outcome = run(
+        argv,
+        err,
+        n,
+        c,
+        r,
+        tasks,
+        e,
+        host.read_only(config),
+        feed,
+        outbox,
+        tls,
+        token,
+        cache,
+    )
+    remote.service.finish(err, take outcome)
+}

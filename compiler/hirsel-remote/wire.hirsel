@@ -29,14 +29,29 @@ pub fn hex(text: String, digits: u64) -> bool noalloc {
 
 const CHECK: String = "hirsel.remote.bearer.v1"
 
-pub opaque type Access {
+pub opaque type Access: shareable + send {
     tag: Inline[u8, 32],
     source: Option[(String, Inline[u8, 32])],
+    second: Option[Inline[u8, 32]],
 }
 
 pub fn access(token: Secret[Bytes]) -> Result[Access, String] {
     let tag = secret.hmac_sha256(token, string.as_bytes(CHECK)) ?=> |_| "cannot bind token"
-    Ok(Access(tag, source: None))
+    Ok(Access(tag, source: None, second: None))
+}
+
+/// Accepts a second bearer whose requests carry its own principal.
+pub fn with_role(base: Access, token: Secret[Bytes]) -> Result[Access, String] {
+    let role = access(token)?
+    if std.hmac.equal(bytebuf.view_inline(role.tag, 0, 32), bytebuf.view_inline(base.tag, 0, 32)) {
+        return Error("distinct role authority required")
+    }
+    Ok(Access(tag: base.tag, source: clone(base.source), second: Some(role.tag)))
+}
+
+/// The `hirsel-principal` value of requests carrying this access's own bearer.
+pub fn principal(a: Access) -> String {
+    std.hex.encode(bytebuf.view_inline(a.tag, 0, 32))
 }
 
 pub fn with_source(base: Access, source: Secret[Bytes], audience: Bytes) -> Result[Access, String] {
@@ -48,25 +63,42 @@ pub fn with_source(base: Access, source: Secret[Bytes], audience: Bytes) -> Resu
         ) {
         return Error("distinct source authority required")
     }
-    Ok(Access(tag: base.tag, source: Some((std.hex.encode(audience), second.tag))))
+    Ok(Access(
+        tag: base.tag,
+        source: Some((std.hex.encode(audience), second.tag)),
+        second: base.second,
+    ))
 }
 
-fn authorized(token: Access, value: String, audience: Option[String]) -> bool {
-    let Some(bearer) = string.strip_prefix(value, "Bearer ") else {
-        return false
-    }
+fn authorized(token: Access, value: String, audience: Option[String]) -> Option[Inline[u8, 32]] {
+    let bearer = string.strip_prefix(value, "Bearer ")?
     if string.is_empty(bearer) {
-        return false
+        return None
     }
     let tag = std.hmac.sha256(string.as_bytes(bearer), string.as_bytes(CHECK))
     if let Some(scope) = audience {
         let Some((allowed, key)) = view token.source else {
-            return false
+            return None
         }
-        return scope == allowed
-            && std.hmac.equal(bytebuf.view_inline(tag, 0, 32), bytebuf.view_inline(key, 0, 32))
+        return if scope == allowed && same(tag, key) {
+            Some(tag)
+        } else {
+            None
+        }
     }
-    std.hmac.equal(bytebuf.view_inline(tag, 0, 32), bytebuf.view_inline(token.tag, 0, 32))
+    if same(tag, token.tag) {
+        return Some(tag)
+    }
+    if let Some(second) = token.second {
+        if same(tag, second) {
+            return Some(tag)
+        }
+    }
+    None
+}
+
+fn same(a: Inline[u8, 32], b: Inline[u8, 32]) -> bool {
+    std.hmac.equal(bytebuf.view_inline(a, 0, 32), bytebuf.view_inline(b, 0, 32))
 }
 
 fn text(input: Bytes, span: std.http1.Span) -> Result[String, u16] {
@@ -146,7 +178,7 @@ fn receive(
         None
     }
     let path = text(raw, h.target)?
-    if !authorized(access, bearer, audience) {
+    let Some(tag) = authorized(access, bearer, audience) else {
         return Error(401)
     }
     if map.contains(fields, "hirsel-principal") {
@@ -178,7 +210,7 @@ fn receive(
         map.insert(
             mut request.fields,
             "hirsel-principal",
-            std.hex.encode(bytebuf.view_inline(access.tag, 0, 32)),
+            std.hex.encode(bytebuf.view_inline(tag, 0, 32)),
         )
     }
     admit(request, length)?

@@ -1,0 +1,229 @@
+// The JSON records of fleet/compute_pulse.hirsel, which reads them strictly.
+type Allocation: codec {
+    name: String,
+    funded: fleet_resources.vector.Vector,
+    pressure_limit100: u64,
+}
+
+type Journal: codec {
+    phase: String,
+    candidate: String,
+    epoch: u64,
+    previous: String,
+    policy: String,
+    cause: String,
+}
+
+type Selection: codec {
+    epoch: u64,
+    generation: String,
+    previous: String,
+    policy: String,
+    fenced: bool,
+}
+
+type Qualification: codec {
+    candidate: String,
+    policy: String,
+    epoch: u64,
+    previous: String,
+    at_ms: u64,
+    reserved: fleet_resources.vector.Vector,
+    holder: String,
+    build_pin: compute.session.Pin,
+    build_record: Bytes,
+    test_record: Bytes,
+    tests_passed: bool,
+    test_pin: compute.session.Pin,
+    wrong_role_refused: bool,
+    depot_verified: bool,
+    drained: bool,
+}
+
+type Report: send {
+    feed: Dir,
+    broker: Broker,
+    ready: remote.link.Ready,
+    up: Sender[Cmd],
+}
+
+const REPORT_MS: u64 = 5000
+
+fn record[T: codec](d: Dir, path: String) -> Option[T] waits {
+    let mut raw = string.new()
+    result.ok(std.file.read_string_bounded(d, mut raw, path, 65536))?
+    let format: std.json.Format[T] = result.ok(std.json.typed())?
+    result.ok(std.json.from_string_in_scope(format, raw))
+}
+
+fn metric(d: Dir, path: String) -> Option[String] waits {
+    let mut raw = string.new()
+    result.ok(std.file.read_string_bounded(d, mut raw, path, 16384))?
+    Some(take raw)
+}
+
+fn available_memory(raw: String) -> Option[u64] {
+    let (_, rest) = string.split_once(raw, "\nMemAvailable:")?
+    let (amount, _) = string.split_once(rest, " kB")?
+    int.checked_mul(result.ok(int.parse::[u64](string.trim_ascii(amount)))?, 1024)
+}
+
+fn pressure100(raw: String) -> Option[u64] {
+    let rest = string.strip_prefix(raw, "some avg10=")?
+    let (value, _) = string.split_once(rest, " ")?
+    let (whole, part) = string.split_once(value, ".")?
+    if string.byte_len(part) != 2 {
+        return None
+    }
+    let high = int.checked_mul(result.ok(int.parse::[u64](whole))?, 100)?
+    int.checked_add(high, result.ok(int.parse::[u64](part))?)
+}
+
+// Tag 7 carries the cordon and, after `drain`, an exclusively taken lease.
+fn shield(b: Broker, probe: bool) -> Option[(bool, bool)] waits {
+    let verb = if probe {
+        "drain"
+    } else {
+        "status"
+    }
+    let raw = answer(b, [verb], 24)?
+    if list.len(raw) != 24 || list.word_le::[u64](raw, 0) != 7 {
+        return None
+    }
+    Some((list.word_le::[u64](raw, 8) != 0, list.word_le::[u64](raw, 16) == 1))
+}
+
+fn answer(b: Broker, words: List[String], room: u64) -> Option[Bytes] waits {
+    let Spawned(take process, _, take output, _) = result.ok(invoke(b, words, false))?
+    let mut child = take process
+    let Some(take pipe) = take output else {
+        return None
+    }
+    let mut reader = take pipe
+    let until = At(b.clock, std.clock.deadline_after_ms(host.mono_ns(b.clock), 10000))
+    let mut raw: Bytes = list.with_capacity(room + 64)
+    while result.ok(host.recv_bounded(mut reader, mut raw, 64, until))? != 0 {
+        if list.len(raw) > room {
+            return None
+        }
+    }
+    let Ok(Exited(0)) = exec.wait(mut child, until) else {
+        return None
+    }
+    Some(take raw)
+}
+
+// The root broker's current copy, which a consumed attempt can only confirm.
+fn retained(b: Broker, held: Option[(String, Bytes)]) -> Option[Bytes] waits {
+    let Some((id, known)) = view held else {
+        return None
+    }
+    let raw = answer(b, ["record", clone(id)], 56)?
+    if list.len(raw) != 24 + list.len(known)
+        || list.word_le::[u64](raw, 0) != 6
+        || list.slice(raw, 24, list.len(raw)) != known {
+        return None
+    }
+    Some(clone(known))
+}
+
+fn sample(d: Dir, b: Broker) -> Option[Sample] waits {
+    let grant = record::[Allocation](d, "capacity.json")?
+    let pressure = pressure100(metric(d, "cpu-pressure")?)?
+    let mut free = grant.funded
+    free.memory_bytes = order.min(free.memory_bytes, available_memory(metric(d, "meminfo")?)?)
+    let (cordoned, _) = shield(b, false)?
+    Some(Sample(free, cordoned, pressed: pressure >= grant.pressure_limit100))
+}
+
+fn incarnation(d: Dir) -> Option[u64] waits {
+    let run = result.ok(int.parse::[u64](string.trim_ascii(metric(d, "incarnation")?)))?
+    if run == 0 {
+        return None
+    }
+    Some(run)
+}
+
+fn active(d: Dir) -> Option[Selection] waits {
+    if let Error(NotFound) = host.stat(d, "rollout/active.json") {
+        return Some(Selection(epoch: 0, generation: "", previous: "", policy: "", fenced: true))
+    }
+    record::[Selection](d, "rollout/active.json")
+}
+
+// The rollout this worker's generation is a candidate of, or already serves.
+fn rollout(d: Dir, generation: String, now: Selection) -> Option[Selection] waits {
+    if let Some(j) = record::[Journal](d, "rollout/journal.json") {
+        if j.phase == "prepared" && j.candidate == generation {
+            return Some(Selection(
+                epoch: j.epoch,
+                generation: clone(j.candidate),
+                previous: clone(j.previous),
+                policy: clone(j.policy),
+                fenced: now.fenced,
+            ))
+        }
+    }
+    if now.generation == generation {
+        return Some(clone(now))
+    }
+    None
+}
+
+// Writes nothing unless every fact is present, so a missing one goes stale.
+fn qualify(r: Report) -> Option[()] waits {
+    let (reply, answer_rx): (Sender[Known], Receiver[Known]) = channel.new(1)
+    result.ok(channel.send(r.up, Inspect(take reply)))?
+    let known = result.ok(channel.receive(answer_rx))?
+    let selected = active(r.feed)?
+    let target = rollout(r.feed, r.ready.pin.generation, selected)?
+    let (cordoned, drained) = shield(r.broker, target.fenced && !known.busy)?
+    let build_record = retained(r.broker, known.build)?
+    let test_record = retained(r.broker, known.test)?
+    let q = Qualification(
+        candidate: clone(target.generation),
+        policy: clone(target.policy),
+        epoch: target.epoch,
+        previous: clone(target.previous),
+        at_ms: host.wall_ms(r.broker.clock),
+        reserved: known.reserved,
+        holder: if cordoned {
+            "cordon"
+        } else {
+            ""
+        },
+        build_pin: clone(r.ready.pin),
+        build_record: take build_record,
+        test_record: take test_record,
+        tests_passed: known.tests_passed,
+        test_pin: clone(r.ready.pin),
+        wrong_role_refused: known.refused,
+        depot_verified: known.depot,
+        drained,
+    )
+    let format: std.json.Format[Qualification] = result.ok(std.json.typed())?
+    let mut raw = string.new()
+    let mut scratch: Bytes = []
+    result.ok(std.json.push_typed(mut raw, format, q, mut scratch))?
+    result.ok(std.file.replace(r.feed, "qualification.json", string.as_bytes(raw)))
+}
+
+fn current(r: Report) -> bool waits {
+    let Some(run) = incarnation(r.feed) else {
+        return false
+    }
+    r.ready.pin.run == "\(run)"
+}
+
+fn report(take r: Report) -> Result[(), String] waits {
+    loop {
+        if !current(r) {
+            return Error("Fleet incarnation changed")
+        }
+        let _ = qualify(r)
+        let next = std.clock.deadline_after_ms(host.mono_ns(r.broker.clock), REPORT_MS)
+        if !result.is_ok(host.wait_until(r.broker.clock, next)) {
+            return Ok(())
+        }
+    }
+}

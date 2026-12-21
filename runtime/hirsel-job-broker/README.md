@@ -1,0 +1,59 @@
+# Job broker
+
+The root side of a Compute worker. It runs one
+[job launcher](../hirsel-job-launcher/README.md) per attempt, so the network-facing worker
+never holds root, a publisher identity or the Depot signer. Linux only.
+
+One image has three modes.
+
+```text
+job-broker serve SOCKET CONTROL_UID JOB_UID SHIELD LAUNCHER LAUNCHER_SHA256 \
+    BUILD_SOCKET BUILD_PUB_UID BUILD_WORKER BUILD_SHA256 \
+    RELEASE_SOCKET RELEASE_PUB_UID RELEASE_WORKER RELEASE_SHA256 TOOLCHAIN \
+    TEST_SOCKET TEST_PUB_UID KIT TEST_WORKER_SHA256 HIRSEL_SHA256
+job-broker request SOCKET build|r1build|test ID LIFETIME_MS LIMIT
+job-broker request SOCKET record ID
+job-broker request SOCKET status|drain
+job-broker publish SOCKET build|test OUTBOX|- -- PUBLISHER ARG...
+```
+
+* `serve` runs as root in the launcher's delegated cgroup. Its working directory is the
+  root-owned 0700 directory that holds the attempt records. Only CONTROL_UID may connect.
+  Write `-` for a role's socket to disable that role, and for TOOLCHAIN when neither
+  build worker needs one. The shipped build worker needs it for every request. Paths and
+  pins follow the launcher's rules.
+* `request` is what the Compute worker runs, as CONTROL_UID. SOCKET must be absolute. It
+  writes byte 1 once the launcher holds the shared lease, reads a u64 length and the
+  request from standard input, then writes the broker's last packet. Closing it cancels the
+  attempt. It exits 0 with an answer, 75 without one and 78 for bad arguments.
+* `publish` runs as that role's publisher account and starts PUBLISHER once per result. The
+  test role then writes the checked result to `OUTBOX/ID` for the Compute worker. A build
+  has no outbox because its result is the signed Depot record.
+
+## Answers
+
+An attempt or `record` answer is tag 6, the launcher's exit status, the record size and the
+record. A worker may trust a status of 0 only when the record also carries both of the
+launcher's checkpoints. `status` and `drain` answer tag 7, whether `box.cordon` exists and,
+for `drain`, whether the exclusive lease was free. Ask for `drain` only with nothing in
+flight.
+
+LIMIT also caps every file the job writes, so a test attempt needs room for the native test
+binary it links, not only for its result. The Compute worker passes the launcher's maximum
+for tests and checks the result against the declared bound itself.
+
+## Build
+
+From the checkout root, with `RT_BUILD` from `hirsel build hirsel-runtime-build`:
+
+```bash
+shared=(runtime/hirsel-serving-linux/*.hirsel runtime/hirsel-rt-host/native/linux_amd64.hirsel
+    runtime/hirsel-rt-tls/bare/sha256.hirsel
+    runtime/hirsel-launcher-shell/linux/resolver{,_abi,_image}.hirsel
+    runtime/hirsel-launcher-shell/native/resolve_names.hirsel runtime/hirsel-job-launcher/*.hirsel)
+"$RT_BUILD" --runtime-build --emit=obj --target=linux-x86_64 "${shared[@]}" >"$out/launcher.o"
+"$RT_BUILD" --runtime-build --emit=obj --target=linux-x86_64 "${shared[@]}" \
+    runtime/hirsel-job-broker/*.hirsel >"$out/broker.o"
+cc -pie -Wl,-z,noexecstack,--defsym,main=hirsel_core_job_launcher "$out/launcher.o" -o "$out/job-launcher"
+cc -pie -Wl,-z,noexecstack,--defsym,main=hirsel_core_job_broker "$out/broker.o" -o "$out/job-broker"
+```

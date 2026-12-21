@@ -1,0 +1,477 @@
+// The owner task alone holds the desk and every attempt's reservation, so one
+// attempt ID is placed at most once and its source is relayed at most once.
+type Opened: send = Assigned(compute.service.Message) | Stale | Refuse(compute.protocol.Refusal)
+
+type Relay: send {
+    worker: u64,
+    d: remote.client.Descriptor,
+}
+
+type Cmd: send =
+    Open(
+        remote.client.Descriptor,
+        remote.client.Policy,
+        u64,
+        remote.link.Ready,
+        compute.protocol.Offer[u64, u64],
+        Sender[Opened],
+    )
+    | Confirmed(String, compute.service.Checkout, Sender[compute.session.Event])
+    | Abandon(String)
+    | Start(compute.session.Role, remote.link.Upload, Sender[Option[Relay]])
+    | Publish(String, Bytes, bool, Sender[compute.session.Event])
+    | Refused(String)
+    | Lost(String)
+    | Status(compute.session.Role, compute.session.Request, Sender[compute.session.Event])
+    | Exhausted
+    | Denied
+    | Report(Sender[Totals])
+
+type Desk {
+    state: Option[compute.service.Desk],
+    streams: Map[u64, (u64, u64)],
+}
+
+type Phase: key = Reserved | Admitted | Running | Finished | Unresolved
+
+type Row {
+    reservation: Option[compute.service.Reservation],
+    d: remote.client.Descriptor,
+    pin: compute.session.Pin,
+    worker: u64,
+    connection: u64,
+    credit: compute.service.Credit,
+    checkout: Option[compute.service.Checkout],
+    phase: Phase,
+    // Monotonic: when an unanswered phase is given up, or the row is forgotten.
+    until: u64,
+    opened_ms: u64,
+    changed_ms: u64,
+}
+
+type Owner {
+    approved: remote.client.Approved,
+    clock: Clock,
+    desk: Desk,
+    rows: Map[String, Row],
+    seq: u64,
+    stats: Stats,
+    queued: Window,
+    lasted: Window,
+    inherited: List[Attempt],
+}
+
+type Setup: send {
+    approved: remote.client.Approved,
+    clock: Clock,
+    commands: Receiver[Cmd],
+    inherited: List[Attempt],
+}
+
+const PLACED: u64 = 16
+
+const ROWS: u64 = 512
+
+const RESERVE_MS: u64 = 30000
+
+// Longer than the worker waits for source, so its slot is already free.
+const SOURCE_MS: u64 = 75000
+
+const ATTEMPT_MS: u64 = 2100000
+
+const SESSION: u64 = 1
+
+fn steps(
+    mut o: Owner,
+    take events: List[compute.desk.Event[u64, u64]],
+) -> List[compute.desk.Action[u64, u64]] {
+    let mut out: List[compute.desk.Action[u64, u64]] = []
+    for take event in events {
+        let (
+            next,
+            take actions,
+        ) = compute.desk.step(option.unwrap(replace(mut o.desk.state, None)), take event)
+        o.desk.state = Some(take next)
+        for take action in actions {
+            list.push(mut out, take action)
+        }
+    }
+    take out
+}
+
+fn stream(mut o: Owner, ready: remote.link.Ready) -> u64 {
+    let mut last = 0u64
+    if let Some((run, held)) = map.get(o.desk.streams, ready.host) {
+        if run == ready.run {
+            return held
+        }
+        last = held
+    }
+    let next = last + 1
+    map.insert(mut o.desk.streams, ready.host, (ready.run, next))
+    let _ = steps(
+        mut o,
+        [Attach(ready.host, ready.run, next), Assume(ready.host, ready.run, next, 1)],
+    )
+    next
+}
+
+fn active(o: Owner) -> u64 {
+    let mut n = 0u64
+    for (_, row) in o.rows {
+        if row.phase == Reserved || row.phase == Admitted || row.phase == Running {
+            n += 1
+        }
+    }
+    n
+}
+
+// A forgotten finished attempt answers its lookup as undecided.
+fn room(mut o: Owner) -> bool {
+    if map.len(o.rows) < ROWS {
+        return true
+    }
+    let mut oldest: Option[(u64, String)] = None
+    let now = host.wall_ms(o.clock)
+    for (id, row) in o.rows {
+        if row.phase == Finished && !recent(row, now) {
+            let older = match view oldest {
+                Some((at, _)) => row.until < at,
+                None => true,
+            }
+            if older {
+                oldest = Some((row.until, clone(id)))
+            }
+        }
+    }
+    let Some((_, id)) = oldest else {
+        return false
+    }
+    let _ = map.remove(mut o.rows, clone(id))
+    true
+}
+
+fn open(
+    mut o: Owner,
+    d: remote.client.Descriptor,
+    rules: remote.client.Policy,
+    worker: u64,
+    ready: remote.link.Ready,
+    offer: compute.protocol.Offer[u64, u64],
+) -> Opened {
+    let now = host.mono_ns(o.clock)
+    if map.contains(o.rows, d.attempt) {
+        return Refuse(DigestConflict)
+    }
+    if active(o) >= PLACED || !room(mut o) {
+        return Refuse(Capacity)
+    }
+    let principal = if d.role == Test {
+        2u64
+    } else {
+        1u64
+    }
+    o.seq += 1
+    let connection = o.seq
+    let digest = std.sha256.hash(string.as_bytes(d.action))
+    let words = bytebuf.view_inline(digest, 0, 32)
+    let review = compute.service.Review(
+        expected: clone(d),
+        caller: clone(o.approved.caller),
+        principal: clone(o.approved.principal),
+        attempt: compute.protocol.Attempt(
+            caller: 1,
+            principal,
+            session: SESSION,
+            seq: connection,
+            digest: (list.word_le(words, 0), list.word_le(words, 8)),
+        ),
+        policy: rules,
+        class_id: principal - 1,
+        deadline: std.clock.deadline_after_ms(now, ATTEMPT_MS),
+        pin: clone(ready.pin),
+        host: ready.host,
+        run: ready.run,
+        desk: SESSION,
+    )
+    let started = match compute.service.begin(review, d, now) {
+        Ok(take s) => take s,
+        Error(why) => return Refuse(why),
+    }
+    let link = stream(mut o, ready)
+    let _ = steps(mut o, [Connect(connection)])
+    let (
+        next,
+        _,
+    ) = compute.service.demand(
+        option.unwrap(replace(mut o.desk.state, None)),
+        review,
+        d,
+        connection,
+        now,
+    )
+    o.desk.state = Some(take next)
+    let out = steps(mut o, [Offer(clone(offer), link), Pop(principal - 1, principal, now)])
+    let mut granted = false
+    for action in out {
+        if let Grant(ask, credit) = action {
+            granted = ask.connection == connection && credit == offer.credit
+        }
+    }
+    let (held, message) = if granted {
+        compute.service.pin(take started, offer.credit, now)
+    } else {
+        (take started, None)
+    }
+    let Some(take reserve) = take message else {
+        let _ = steps(mut o, [Withdraw(offer.credit, link), Disconnect(connection)])
+        return Stale
+    }
+    let wall = host.wall_ms(o.clock)
+    map.insert(
+        mut o.rows,
+        clone(d.attempt),
+        Row(
+            reservation: Some(take held),
+            d: clone(d),
+            pin: clone(ready.pin),
+            worker,
+            connection,
+            credit: offer.credit,
+            checkout: None,
+            phase: Reserved,
+            until: std.clock.deadline_after_ms(now, RESERVE_MS),
+            opened_ms: wall,
+            changed_ms: wall,
+        ),
+    )
+    Assigned(take reserve)
+}
+
+fn enter(mut o: Owner, mut row: Row, phase: Phase, ms: u64) {
+    row.phase = phase
+    row.until = std.clock.deadline_after_ms(host.mono_ns(o.clock), ms)
+    row.changed_ms = order.max(row.changed_ms, host.wall_ms(o.clock))
+}
+
+// The desk's grant ends here. A lost worker still meters its own custody.
+fn settle(mut o: Owner, mut row: Row, phase: Phase) {
+    let _ = steps(mut o, [Settle(row.connection, row.credit), Disconnect(row.connection)])
+    enter(mut o, mut row, phase, ATTEMPT_MS)
+}
+
+fn confirmed(
+    mut o: Owner,
+    id: String,
+    checkout: compute.service.Checkout,
+) -> compute.session.Event {
+    let Some(take held) = map.remove(mut o.rows, id) else {
+        return Undecided
+    }
+    let mut row = take held
+    let now = host.mono_ns(o.clock)
+    let Some(take reservation) = replace(mut row.reservation, None) else {
+        return Undecided
+    }
+    let (next, event) = compute.service.confirm(take reservation, checkout, now)
+    row.reservation = Some(take next)
+    if let Placed(_) = event {
+        row.checkout = Some(checkout)
+        o.stats.starts += 1
+        enter(mut o, mut row, Admitted, SOURCE_MS)
+        observe(mut o.queued, row.changed_ms - row.opened_ms)
+    } else {
+        settle(mut o, mut row, Finished)
+    }
+    map.insert(mut o.rows, clone(id), take row)
+    take event
+}
+
+fn begin_relay(mut o: Owner, role: compute.session.Role, up: remote.link.Upload) -> Option[Relay] {
+    let mut row = map.remove(mut o.rows, up.attempt)?
+    let open = row.phase == Admitted
+        && row.d.role == role
+        && row.d.action == up.action
+        && remote.link.same_pin(row.pin, up.pin)
+    let relay = if open {
+        enter(mut o, mut row, Running, ATTEMPT_MS)
+        Some(Relay(worker: row.worker, d: clone(row.d)))
+    } else {
+        None
+    }
+    map.insert(mut o.rows, clone(up.attempt), take row)
+    take relay
+}
+
+fn publish(mut o: Owner, id: String, take data: Bytes, verified: bool) -> compute.session.Event {
+    let Some(take held) = map.remove(mut o.rows, id) else {
+        return Undecided
+    }
+    let mut row = take held
+    let mut event: compute.session.Event = Undecided
+    if let (
+        Some(checkout),
+        Some(take reservation),
+    ) = (row.checkout, replace(mut row.reservation, None)) {
+        let mut state = take reservation
+        event = compute.service.published(mut state, checkout, verified, take data)
+        row.reservation = Some(take state)
+    }
+    if let Terminal(_) = event {
+        o.stats.completed += 1
+        settle(mut o, mut row, Finished)
+        observe(mut o.lasted, row.changed_ms - row.opened_ms)
+    } else {
+        event = Undecided
+        settle(mut o, mut row, Unresolved)
+    }
+    map.insert(mut o.rows, clone(id), take row)
+    take event
+}
+
+fn end(mut o: Owner, id: String, phase: Phase) {
+    if let Some(take held) = map.remove(mut o.rows, id) {
+        let mut row = take held
+        settle(mut o, mut row, phase)
+        map.insert(mut o.rows, clone(id), take row)
+    }
+}
+
+fn status(
+    mut o: Owner,
+    role: compute.session.Role,
+    request: compute.session.Request,
+) -> compute.session.Event {
+    let Status(caller, principal, id) = view request else {
+        return Rejected(Denied)
+    }
+    if caller != o.approved.caller || principal != o.approved.principal {
+        return Rejected(Denied)
+    }
+    let Some(take held) = map.remove(mut o.rows, id) else {
+        return Undecided
+    }
+    let mut row = take held
+    let mut event: compute.session.Event = Rejected(Denied)
+    if row.d.role == role {
+        if let Some(take reservation) = replace(mut row.reservation, None) {
+            let mut state = take reservation
+            event = compute.service.status(
+                mut state,
+                o.approved.caller,
+                o.approved.principal,
+                request,
+            )
+            row.reservation = Some(take state)
+        }
+    }
+    map.insert(mut o.rows, clone(id), take row)
+    take event
+}
+
+fn sweep(mut o: Owner) {
+    let now = host.mono_ns(o.clock)
+    let mut late: List[String] = []
+    for (id, row) in o.rows {
+        if now >= row.until {
+            list.push(mut late, clone(id))
+        }
+    }
+    for id in late {
+        let Some(take held) = map.remove(mut o.rows, id) else {
+            continue
+        }
+        let mut row = take held
+        match row.phase {
+            Finished => continue,
+            Reserved | Admitted => {
+                o.stats.expired_credits += 1
+                settle(mut o, mut row, Finished)
+            },
+            Running => settle(mut o, mut row, Unresolved),
+            Unresolved => enter(mut o, mut row, Finished, ATTEMPT_MS),
+        }
+        map.insert(mut o.rows, clone(id), take row)
+    }
+}
+
+fn own(take s: Setup) -> Result[(), String] waits {
+    let mut o = Owner(
+        approved: clone(s.approved),
+        clock: s.clock,
+        desk: Desk(
+            state: Some(compute
+                .desk
+                .init(compute.desk.Config(
+                session: SESSION,
+                workers: WORKERS,
+                metadata_bytes: 1048576,
+                initial_ns: [1000000000, 1000000000],
+                connections: PLACED,
+                pending_per_connection: 1,
+                pending_per_principal: PLACED,
+                grants_per_connection: 1,
+                grants_per_principal: PLACED,
+                shares: [
+                    compute.desk.Share(principal: 1, weight: 1),
+                    compute.desk.Share(principal: 2, weight: 1),
+                ],
+            ))),
+            streams: map.new(),
+        ),
+        rows: map.new(),
+        seq: 0,
+        stats: no_stats(),
+        queued: Window(count: 0, recent: []),
+        lasted: Window(count: 0, recent: []),
+        inherited: clone(s.inherited),
+    )
+    while let Ok(take command) = channel.receive(s.commands) {
+        sweep(mut o)
+        match take command {
+            Open(d, rules, worker, ready, offer, reply) => {
+                let answer = open(mut o, d, rules, worker, ready, offer)
+                let id = clone(d.attempt)
+                let placed = match view answer {
+                    Assigned(_) => true,
+                    _ => false,
+                }
+                if !result.is_ok(channel.send(reply, take answer)) && placed {
+                    end(mut o, id, Finished)
+                }
+            },
+            Confirmed(id, checkout, reply) => {
+                let _ = channel.send(reply, confirmed(mut o, id, checkout))
+            },
+            // No source ever left for this placement, so the ID may be placed again.
+            Abandon(id) => {
+                end(mut o, id, Finished)
+                let _ = map.remove(mut o.rows, id)
+            },
+            Start(role, up, reply) => {
+                let _ = channel.send(reply, begin_relay(mut o, role, up))
+            },
+            Publish(id, take data, verified, reply) => {
+                let _ = channel.send(reply, publish(mut o, id, take data, verified))
+            },
+            Refused(id) => {
+                o.stats.denials += 1
+                end(mut o, id, Finished)
+            },
+            Lost(id) => end(mut o, id, Unresolved),
+            Status(role, request, reply) => {
+                let _ = channel.send(reply, status(mut o, role, request))
+            },
+            Exhausted => {
+                o.stats.rights_exhausted += 1
+            },
+            Denied => {
+                o.stats.denials += 1
+            },
+            Report(reply) => {
+                let _ = channel.send(reply, totals(o))
+            },
+        }
+    }
+    Ok(())
+}

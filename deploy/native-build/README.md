@@ -59,8 +59,11 @@ Use lowercase hex throughout.
   `Secret:token=file:token mac`. Install the PEM chain in `config/chain.pem`
   and the matching PKCS#8 DER private key in `tls.key`. The signer is the
   admitted builder's Ed25519 public key.
-* The Compute worker starts a [job launcher](../../runtime/hirsel-job-launcher/README.md)
-  per attempt. Configure its delegation, accounts, mounts and worker pins
+* The [Compute coordinator](../../compiler/hirsel-compute-coordinator/README.md) and each
+  [Compute worker](../../compiler/hirsel-compute-worker/README.md) take
+  `LISTEN_ADDRESS TLS_NAME`. Their READMEs list the config files and grants.
+* The Compute worker asks the root [job broker](../../runtime/hirsel-job-broker/README.md)
+  to start a [job launcher](../../runtime/hirsel-job-launcher/README.md) per attempt. Configure its delegation, accounts, mounts and worker pins
   before admitting jobs. Bind each publisher's read-only config outside
   launcher state under a separate service identity.
   Provide `role`, `compiler`, `depot.addr`, `depot.name` and `roots.pem`.

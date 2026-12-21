@@ -1,0 +1,194 @@
+// Operator arguments: socket, control UID, job UID, shield, launcher image and
+// pin, then build (publisher socket and UID, worker, pin), release (the same),
+// the toolchain both mount, test (publisher socket and UID, kit, both pins).
+//
+// A request is u64 operation, u64 lifetime, u64 output limit, 32 ID bytes.
+// Operations 1 to 3 are the launcher's roles, 4 reads a record, 5 the cordon
+// and 6 also probes the exclusive lease.
+@private_kernel
+fn answer(conn: u64, tag: u64, first: u64, second: u64, extra: u64, n: u64) noalloc {
+    let out = rt.stack_alloc(64, 8)
+    let msg = rt.stack_alloc(160, 8)
+    rt.store64(out, tag)
+    rt.store64(out + 8, first)
+    rt.store64(out + 16, second)
+    if n != 0 {
+        rt.copy(out + 24, extra, n)
+    }
+    let sent = hirsel_core_host_send(conn, out, 24 + n, 0, 0, msg)
+}
+
+// Tag 6 carries the exit status, record size and at most 32 record bytes.
+@private_kernel
+fn answer_record(conn: u64, status: u64, id: u64) noalloc {
+    let data = rt.stack_alloc(32, 8)
+    let mut n = 0
+    let fd = rt.syscall(257, 0 - 100, id, 0xa0000, 0)
+    if !bad(fd) {
+        if file_size(fd) <= 32 {
+            n = rt.syscall(17, fd, data, 32, 0)
+        }
+        close_fd(fd)
+    }
+    if n > 32 {
+        n = 0
+    }
+    answer(conn, 6, status, n, data, n)
+}
+
+@private_kernel
+fn role_arguments(args: u64, op: u64, line: u64, conn: u64) -> u64 noalloc {
+    let base = if op == 1 {
+        args + 56
+    } else if op == 3 {
+        args + 88
+    } else {
+        args + 128
+    }
+    let socket = rt.load64(base)
+    let uid = account(rt.load64(base + 8))
+    let mut peer = 0 - 1
+    if !named(socket, rt.global(absent), 1) && uid != 0 {
+        rt.store64(line + 56, rt.load64(base + 8))
+        rt.store64(line + 72, rt.load64(base + 16))
+        rt.store64(line + 80, rt.load64(base + 24))
+        // Both build roles share one toolchain. A test needs its compiler pin.
+        let extra = if op == 2 {
+            rt.load64(base + 32)
+        } else {
+            rt.load64(args + 120)
+        }
+        if !named(extra, rt.global(absent), 1) {
+            rt.store64(line + 88, extra)
+        }
+        peer = connected(socket, uid)
+    }
+    peer
+}
+
+@private_kernel
+fn launch_attempt(args: u64, op: u64, q: u64, conn: u64) noalloc {
+    let line = rt.stack_alloc(104, 8)
+    let id = rt.stack_alloc(40, 8)
+    let deadline = rt.stack_alloc(32, 8)
+    let limit = rt.stack_alloc(32, 8)
+    let table = rt.stack_alloc(32, 8)
+    let child = rt.stack_alloc(32, 8)
+    let info = rt.stack_alloc(128, 8)
+    let ttl = rt.load64(q + 8)
+    let bound = rt.load64(q + 16)
+    rt.zero(line, 104)
+    rt.zero(table, 32)
+    rt.copy(id, q + 24, 32)
+    rt.store8(id + 32, 0)
+    let mut status = 78
+    if attempt_id(id) && ttl != 0 && ttl <= 1800000 && bound != 0 && bound <= 134217728 {
+        write_number(deadline, now_ms() + ttl)
+        write_number(limit, bound)
+        rt.store64(line, rt.load64(args + 40))
+        rt.store64(
+            line + 8,
+            if op == 1 {
+                rt.global(build_kind)
+            } else if op == 2 {
+                rt.global(test_kind)
+            } else {
+                rt.global(release_kind)
+            },
+        )
+        rt.store64(line + 16, id)
+        rt.store64(line + 24, deadline)
+        rt.store64(line + 32, limit)
+        rt.store64(line + 40, rt.load64(args + 16))
+        rt.store64(line + 48, rt.load64(args + 24))
+        rt.store64(line + 64, rt.load64(args + 32))
+        let publisher = role_arguments(args, op, line, conn)
+        let image = pinned(rt.load64(args + 40), rt.load64(args + 48))
+        rt.store32(table + 12, conn)
+        rt.store32(table + 16, publisher)
+        if !bad(publisher)
+            && !bad(image)
+            && launch(child, 0, 0, image, line, rt.global(empty_env), table) {
+            // The launcher owns both deadlines and the whole cgroup leaf.
+            let done = hirsel_core_host_reap(rt.load32(child), info, 0)
+            status = if done == 0 && rt.load32(info + 8) == 1 {
+                rt.load32(info + 24)
+            } else {
+                75
+            }
+        }
+    }
+    answer_record(conn, status, id)
+}
+
+// The exclusive probe uses a private descriptor. The caller asks for it only
+// with nothing in flight, so it never contends with its own admission.
+@private_kernel
+fn answer_shield(args: u64, conn: u64, probe: bool) noalloc {
+    let shield = directory(0 - 100, rt.load64(args + 32))
+    let mut cordoned = 1
+    let mut drained = 0
+    if !bad(shield) {
+        let marker = opened(shield, rt.global(cordon_file), 0x200000)
+        if marker == 0 - 2 {
+            cordoned = 0
+        }
+        let lease = if probe {
+            opened(shield, rt.global(lease_file), 0x800)
+        } else {
+            0 - 1
+        }
+        if !bad(lease) && !bad(file_size(lease)) && rt.syscall(73, lease, 6) == 0 {
+            drained = 1
+        }
+    }
+    answer(conn, 7, cordoned, drained, 0, 0)
+}
+
+@private_kernel
+fn handle_request(args: u64, conn: u64) -> i32 noalloc {
+    let q = rt.stack_alloc(64, 8)
+    let msg = rt.stack_alloc(224, 8)
+    rt.zero(q, 64)
+    if !peer_uid(conn, account(rt.load64(args + 16)))
+        || !wait_event(conn, 1, 10000)
+        || receive_packet(conn, q, 64, msg) != 56
+        || rt.load64(msg + 152) != 0 {
+        78i32
+    } else {
+        let op = rt.load64(q)
+        if op >= 1 && op <= 3 {
+            launch_attempt(args, op, q, conn)
+        } else if op == 4 && attempt_id(q + 24) {
+            answer_record(conn, 0, q + 24)
+        } else if op == 5 || op == 6 {
+            answer_shield(args, conn, op == 6)
+        }
+        0i32
+    }
+}
+
+@private_kernel
+fn serve(args: u64) -> i32 noalloc {
+    let stat = rt.stack_alloc(256, 8)
+    let image = pinned(rt.load64(args + 40), rt.load64(args + 48))
+    let state = directory(0 - 100, rt.global(cwd_path))
+    if rt.syscall(107) != 0
+        || account(rt.load64(args + 16)) == 0
+        || bad(image)
+        || bad(state)
+        || rt.syscall(332, state, rt.global(one) + 1, 4096, 0x7ff, stat) != 0
+        || rt.load16(stat + 28) != 0x41c0
+        || rt.load32(stat + 20) != 0 {
+        78i32
+    } else {
+        close_fd(image)
+        close_fd(state)
+        let sock = listener(rt.load64(args + 8))
+        if bad(sock) {
+            78i32
+        } else {
+            handle_request(args, accept_each(sock))
+        }
+    }
+}

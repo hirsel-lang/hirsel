@@ -1,0 +1,268 @@
+// One attempt owns its broker client process for its whole life. Dropping the
+// process closes the launcher's control channel, which cancels the child tree.
+type Step: send = Go | Source(Bytes, Sender[compute.session.Event], bool)
+
+type Evidence: send {
+    ok: bool,
+    record: Bytes,
+    tests_passed: bool,
+    depot: bool,
+    refused: bool,
+}
+
+type Broker: shareable + send {
+    e: Exec,
+    clock: Clock,
+    socket: String,
+}
+
+type Job: send {
+    d: remote.client.Descriptor,
+    approved: remote.client.Approved,
+    broker: Broker,
+    outbox: Dir,
+    depot: remote.client.Session,
+    random: Random,
+    up: Sender[Cmd],
+    inbox: Receiver[Step],
+}
+
+type Lease {
+    process: Proc,
+    input: WriteHalf,
+    output: ReadHalf,
+}
+
+type Final {
+    status: u64,
+    record: Bytes,
+}
+
+const OFFER_MS: u64 = 15000
+
+const SOURCE_MS: u64 = 60000
+
+const ATTEMPT_MS: u64 = 1800000
+
+fn invoke(b: Broker, words: List[String], input: bool) -> Result[Spawned, String] waits {
+    let mut line: List[Bytes] = [b"request", clone(string.as_bytes(b.socket))]
+    for word in words {
+        list.push(mut line, clone(string.as_bytes(word)))
+    }
+    let launch = Launch(
+        program: "broker",
+        args: take line,
+        env: [],
+        dir: "work",
+        path: "",
+        io: Streams(
+            stdin: if input {
+                Piped
+            } else {
+                Discard
+            },
+            stdout: Piped,
+            stderr: Discard,
+        ),
+    )
+    Ok(exec.spawn(b.e, launch) ?=> |_| "cannot start the broker client")
+}
+
+fn lease(b: Broker, kind: String, id: String, ms: u64, limit: u64) -> Option[Lease] waits {
+    let started = invoke(b, [clone(kind), clone(id), "\(ms)", "\(limit)"], true)
+    let Ok(Spawned(take process, Some(take input), Some(take output), _)) = take started else {
+        return None
+    }
+    let mut held = Lease(process: take process, input: take input, output: take output)
+    let mut first: Bytes = list.with_capacity(1)
+    let until = At(b.clock, std.clock.deadline_after_ms(host.mono_ns(b.clock), OFFER_MS))
+    // Byte 1 confirms the lease. A refusal starts with the final packet's tag.
+    let got = host.recv_bounded(mut held.output, mut first, 1, until)
+    if let Ok(1) = got {
+        if first[0] == 1 {
+            return Some(take held)
+        }
+    }
+    None
+}
+
+fn final_packet(mut output: ReadHalf, until: Until) -> Option[Final] waits {
+    let mut raw: Bytes = list.with_capacity(128)
+    loop {
+        match host.recv_bounded(mut output, mut raw, 64, until) {
+            Ok(0) => break,
+            Ok(_) if list.len(raw) <= 56 => (),
+            _ => return None,
+        }
+    }
+    if list.len(raw) < 24 {
+        return None
+    }
+    let size: u64 = list.word_le(raw, 16)
+    if list.word_le::[u64](raw, 0) != 6 || size > 32 || list.len(raw) != 24 + size {
+        return None
+    }
+    Some(Final(status: list.word_le(raw, 8), record: clone(list.slice(raw, 24, 24 + size))))
+}
+
+fn execute(b: Broker, take held: Lease, source: Bytes, ms: u64) -> Option[Final] waits {
+    let Lease(process: take process, input: take input, output: take output) = take held
+    let mut child = take process
+    let mut writer = take input
+    let mut reader = take output
+    let until = At(b.clock, std.clock.deadline_after_ms(host.mono_ns(b.clock), ms + SOURCE_MS))
+    let mut size: Bytes = []
+    list.put_word_le(mut size, list.len(source))
+    let sent = std.net.send_all(mut writer, size, source, until)
+    let done = if result.is_ok(sent) {
+        final_packet(mut reader, until)
+    } else {
+        None
+    }
+    let _ = take writer
+    if option.is_none(done) {
+        return None
+    }
+    let Ok(Exited(0)) = exec.wait(mut child, until) else {
+        return None
+    }
+    take done
+}
+
+// custody.hirsel's record: role, deadline and limit words, then one synced byte
+// after the child drained and one after its publisher confirmed.
+fn confirmed(f: Final, role: u64, limit: u64) -> bool {
+    f.status == 0
+        && list.len(f.record) == 26
+        && list.word_le::[u64](f.record, 0) == role
+        && list.word_le::[u64](f.record, 16) == limit
+        && list.slice(f.record, 24, 26) == b"11"
+}
+
+fn role_of(d: remote.client.Descriptor) -> (String, u64) {
+    if d.role == Test {
+        ("test", 2)
+    } else if list.is_empty(d.options) {
+        ("build", 1)
+    } else {
+        ("r1build", 3)
+    }
+}
+
+// The launcher applies one limit to every file its job writes. A test job links
+// native binaries, so it gets the launcher's maximum. `receipt` still holds the
+// checked result to the descriptor's own bound.
+fn job_limit(d: remote.client.Descriptor) -> u64 {
+    if d.role == Test {
+        134217728
+    } else {
+        d.output_bytes
+    }
+}
+
+fn nothing() -> Evidence {
+    Evidence(ok: false, record: [], tests_passed: false, depot: false, refused: false)
+}
+
+// The checked test result, or the partition's own signed Depot record.
+fn verify(job: Job, source: Bytes, take done: Final) -> Option[(Bytes, Evidence)] waits {
+    let (_, role) = role_of(job.d)
+    if !confirmed(done, role, job_limit(job.d)) {
+        return None
+    }
+    let mut proof = nothing()
+    let mut answer: Bytes = []
+    if role == 2 {
+        let read = std.file.read_bounded(
+            job.outbox,
+            mut answer,
+            job.d.attempt,
+            remote.client.RESULT_LIMIT,
+        )
+        if !result.is_ok(read) || !result.is_ok(host.remove(job.outbox, job.d.attempt)) {
+            return None
+        }
+        let outcome = result
+            .ok(evaluator.remote_test_client_plan.terminal(answer, std.sha256.hash(source)))?
+        proof.tests_passed = outcome.status == 0
+    } else if role == 1 {
+        let (scope, name) = result.ok(remote.fleet.batch(source, job.approved.compiler))?
+        let signer = result.ok(std.hex.decode_string(job.approved.build_identity))?
+        let mut depot = remote.link.duplicate(job.depot)
+        depot.deadline = std.clock.deadline_after_ms(host.mono_ns(depot.clock), 120000)
+        let found = result.ok(remote.client.lookup(depot, signer, scope, name))?
+        if option.is_none(found) {
+            return None
+        }
+        proof.depot = true
+    }
+    proof.ok = true
+    proof.record = clone(done.record)
+    Some((take answer, take proof))
+}
+
+// Offers the accepted test request to the build role. Only a drained child that
+// its launcher refused to publish counts, never a failure to start one.
+fn wrong_role(job: Job, source: Bytes) -> bool waits {
+    let mut nonce: Bytes = list.with_capacity(16)
+    host.random(job.random, mut nonce)
+    let id = std.hex.encode(nonce)
+    let Some(take held) = lease(job.broker, "build", id, 120000, remote.fleet.MAX_RECORD) else {
+        return false
+    }
+    let Some(take done) = execute(job.broker, take held, source, 120000) else {
+        return false
+    }
+    done.status != 0
+        && list.len(done.record) == 25
+        && list.word_le::[u64](done.record, 0) == 1
+        && done.record[24] == b'1'
+}
+
+fn conduct(job: Job) -> Evidence waits {
+    let clock = job.broker.clock
+    let (kind, _) = role_of(job.d)
+    let held = lease(job.broker, kind, job.d.attempt, ATTEMPT_MS, job_limit(job.d))
+    let ready = option.is_some(held)
+    if !result.is_ok(channel.send(job.up, Leased(clone(job.d.attempt), ready))) {
+        return nothing()
+    }
+    let Some(take ticket) = take held else {
+        return nothing()
+    }
+    let first = At(clock, std.clock.deadline_after_ms(host.mono_ns(clock), OFFER_MS))
+    let Ok(Go) = channel.receive_until(job.inbox, first) else {
+        return nothing()
+    }
+    let second = At(clock, std.clock.deadline_after_ms(host.mono_ns(clock), SOURCE_MS))
+    let Ok(Source(take source, reply, probe)) = channel.receive_until(job.inbox, second) else {
+        return nothing()
+    }
+    if !remote.client.source_matches(job.approved, job.d, source) {
+        let _ = channel.send(reply, Rejected(Denied))
+        return nothing()
+    }
+    let Some(take done) = execute(job.broker, take ticket, source, ATTEMPT_MS) else {
+        let _ = channel.send(reply, Undecided)
+        return nothing()
+    }
+    let Some((take answer, take known)) = verify(job, source, take done) else {
+        let _ = channel.send(reply, Undecided)
+        return nothing()
+    }
+    let mut proof = take known
+    let event: compute.session.Event = match remote.client.receipt(job.d, answer) {
+        Ok(take sealed) => Terminal(take sealed),
+        Error(_) => Undecided,
+    }
+    let _ = channel.send(reply, take event)
+    if probe && proof.tests_passed {
+        proof.refused = wrong_role(job, source)
+    }
+    take proof
+}
+
+fn attempt(take job: Job) waits {
+    let proof = conduct(job)
+    let _ = channel.send(job.up, Ended(clone(job.d.attempt), take proof))
+}

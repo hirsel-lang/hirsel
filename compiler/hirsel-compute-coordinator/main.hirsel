@@ -1,0 +1,251 @@
+type Site: send {
+    clock: Clock,
+    err: Stderr,
+    tls: std.https.Server,
+    access: remote.wire.Access,
+    // The builder's and tester's authenticated principals.
+    roles: (String, String),
+    approved: remote.client.Approved,
+    workers: List[Worker],
+    up: Sender[Cmd],
+}
+
+type Connection: send {
+    socket: Socket,
+    site: Site,
+}
+
+// Every placed attempt can hold one upload open while lookups still get in.
+const CONNECTIONS: u64 = 20
+
+const CONNECTION_BYTES: u64 = 335544320
+
+fn role(s: Site, req: remote.wire.Request) -> Option[compute.session.Role] {
+    let who = map.get(req.fields, "hirsel-principal")?
+    if who == s.roles.0 {
+        return Some(Build)
+    }
+    if who == s.roles.1 {
+        return Some(Test)
+    }
+    None
+}
+
+fn admit(req: remote.wire.Request, length: u64) -> Result[(), u16] {
+    if req.method == "POST" && req.path == remote.client.SESSION_ROUTE {
+        if map.get(req.fields, "content-type") != Some(view remote.client.SESSION_TYPE) {
+            return Error(415)
+        }
+        if length > compute.session.MAX_PAYLOAD + 4 {
+            return Error(413)
+        }
+        return Ok(())
+    }
+    if req.method == "PUT" && req.path == remote.client.RUN_ROUTE {
+        if option.is_none(remote.link.upload(req)) {
+            return Error(400)
+        }
+        return Ok(())
+    }
+    Error(404)
+}
+
+fn dispatch(s: Site, req: remote.wire.Request) -> Result[remote.wire.Reply, u16] waits {
+    let Some(who) = role(s, req) else {
+        return Error(403)
+    }
+    if req.method == "PUT" {
+        let Some(up) = remote.link.upload(req) else {
+            return Error(400)
+        }
+        return remote.link.framed(events(), relay(s, who, up, req.body))
+    }
+    let codec: std.codec.Codec[compute.session.Request] = std.codec.of()
+    let request = remote.link.decode(codec, req.body) ?=> |_| 400u16
+    let event: compute.session.Event = match view request {
+        Declare(d) => place(s, who, d),
+        Status(..) => {
+            let (
+                reply,
+                answer,
+            ): (Sender[compute.session.Event], Receiver[compute.session.Event]) = channel.new(1)
+            channel.send(s.up, Status(who, clone(request), take reply)) ?=> |_| 503u16
+            channel.receive(answer) ?=> |_| 503u16
+        },
+    }
+    remote.link.framed(events(), event)
+}
+
+fn converse(take c: Connection) waits {
+    let Connection(socket: take socket, site: take site) = take c
+    let served = remote.wire.serve_one(
+        take socket,
+        site.tls,
+        site.access,
+        remote.attempts.BUILD_LIMIT,
+        site.clock,
+        admit,
+        scoped fn(req: remote.wire.Request) -> Result[remote.wire.Reply, u16] waits {
+            dispatch(site, req)
+        },
+    )
+    if let Error(why) = served {
+        // log-only: a lost diagnostic must not end the service.
+        let _ = stderr.write(site.err, "\(why)\n")
+    }
+}
+
+fn share(s: Site) -> Site {
+    let mut workers: List[Worker] = []
+    for w in s.workers {
+        list.push(
+            mut workers,
+            Worker(name: clone(w.name), session: remote.link.duplicate(w.session)),
+        )
+    }
+    Site(
+        clock: s.clock,
+        err: s.err,
+        tls: std.https.share(s.tls),
+        access: clone(s.access),
+        roles: clone(s.roles),
+        approved: clone(s.approved),
+        workers: take workers,
+        up: channel.sender(s.up),
+    )
+}
+
+// `workers` lists one name per line; each has its own NAME.addr and NAME.name.
+fn fleet(
+    config: Dir,
+    n: Net,
+    c: Clock,
+    token: Secret[Bytes],
+) -> Result[List[Worker], String] waits {
+    let raw = remote.fleet.setting(config, "workers")?
+    let mut out: List[Worker] = []
+    let mut seen: Map[String, ()] = map.new()
+    let mut at = 0u64
+    while let Some((line, next)) = string.next_split(raw, at, "\n") {
+        at = next
+        if string.is_empty(line)
+            || string.contains(line, "/")
+            || map.contains(seen, line)
+            || list.len(out) == WORKERS {
+            return Error("invalid workers")
+        }
+        map.insert(mut seen, clone(line), ())
+        let session = remote.fleet.session(config, n, c, token, line)?
+        list.push(mut out, Worker(name: clone(line), session: take session))
+    }
+    if list.is_empty(out) {
+        return Error("invalid workers")
+    }
+    Ok(take out)
+}
+
+fn running(mut held: Option[Task[Result[(), String]]]) -> Result[(), String] {
+    let Some(take h) = replace(mut held, None) else {
+        return Error("coordinator task ended")
+    }
+    match task.try_join(take h) {
+        Ok(Ok(Error(why))) => Error(why),
+        Ok(Ok(Ok(()))) => Error("coordinator task ended"),
+        Ok(Error(Failed(causes))) | Ok(Error(Cancelled(causes))) => {
+            Error(std.task.causes_text(causes))
+        },
+        Error(take live) => {
+            held = Some(take live)
+            Ok(())
+        },
+    }
+}
+
+fn run(
+    argv: Args,
+    err: Stderr,
+    n: Net,
+    c: Clock,
+    tasks: Tasks,
+    config: Dir,
+    feed: Dir,
+    tls: Secret[Bytes],
+    builder: Secret[Bytes],
+    tester: Secret[Bytes],
+    link: Secret[Bytes],
+) -> Result[(), String] waits {
+    if args.len(argv) != 2 {
+        return Error("expected LISTEN_ADDRESS TLS_NAME")
+    }
+    let raw = remote.service.argument(argv, 0)?
+    let address = std.net.parse_addr(raw) ?=> |_| "invalid listen address"
+    let name = remote.service.argument(argv, 1)?
+    let approved = remote.client.approved(config)?
+    let build_access = remote.wire.access(builder)?
+    let test_access = remote.wire.access(tester)?
+    let (up, commands): (Sender[Cmd], Receiver[Cmd]) = channel.new(64)
+    let site = Site(
+        clock: c,
+        err,
+        tls: remote.wire.identity(config, name, tls)?,
+        access: remote.wire.with_role(build_access, tester)?,
+        roles: (remote.wire.principal(build_access), remote.wire.principal(test_access)),
+        approved: clone(approved),
+        workers: fleet(config, n, c, link)?,
+        up: channel.sender(up),
+    )
+    let setup = Setup(
+        inherited: inherited(feed, approved.generation),
+        approved: take approved,
+        clock: c,
+        commands: take commands,
+    )
+    let reports = Reporter(feed, clock: c, up: channel.sender(up))
+    let mut owner = Some(task.spawn(tasks, bytes 536870912, take setup, own))
+    let mut reporter = Some(task.spawn(tasks, bytes 67108864, take reports, report))
+    remote.service.crowd(
+        n,
+        address,
+        c,
+        tasks,
+        CONNECTIONS,
+        bytes CONNECTION_BYTES,
+        scoped fn(take socket: Socket) -> Connection {
+            Connection(socket: take socket, site: share(site))
+        },
+        converse,
+        scoped fn() -> Result[(), String] waits {
+            running(mut owner)?
+            running(mut reporter)
+        },
+    )
+}
+
+pub fn main(
+    argv: Args,
+    err: Stderr,
+    n: Net,
+    c: Clock,
+    tasks: Tasks,
+    config: Dir,
+    feed: Dir,
+    tls: Secret[Bytes],
+    builder: Secret[Bytes],
+    tester: Secret[Bytes],
+    link: Secret[Bytes],
+) -> Result[(), Exit] waits {
+    let outcome = run(
+        argv,
+        err,
+        n,
+        c,
+        tasks,
+        host.read_only(config),
+        feed,
+        tls,
+        builder,
+        tester,
+        link,
+    )
+    remote.service.finish(err, take outcome)
+}

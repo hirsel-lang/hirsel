@@ -1,0 +1,250 @@
+// Mirrors Fleet's totals.json. cpu_ms and the phases inside a worker stay at
+// zero with an empty count, because this service does not observe them.
+type Distribution: codec + send {
+    count: u64,
+    p50: u64,
+    p95: u64,
+    p99: u64,
+}
+
+type Stats: codec + send {
+    starts: u64,
+    completed: u64,
+    cpu_ms: u64,
+    denials: u64,
+    rights_exhausted: u64,
+    expired_credits: u64,
+    queue: Distribution,
+    first_byte: Distribution,
+    transfer: Distribution,
+    compute: Distribution,
+    verify: Distribution,
+    drain: Distribution,
+    duration: Distribution,
+}
+
+type Attempt: codec + send {
+    id: String,
+    host: String,
+    role: String,
+    generation: String,
+    phase: String,
+    start_ms: u64,
+    at_ms: u64,
+    occupied: bool,
+    duration_ms: u64,
+}
+
+type Totals: codec + send {
+    generation: String,
+    at_ms: u64,
+    stats: Stats,
+    attempts: List[Attempt],
+}
+
+type Window {
+    count: u64,
+    recent: List[u64],
+}
+
+type Reporter: send {
+    feed: Dir,
+    clock: Clock,
+    up: Sender[Cmd],
+}
+
+const WINDOW: u64 = 256
+
+const REPORT_MS: u64 = 2000
+
+// Fleet refuses a feed whose row vanishes before it was seen as terminal.
+const SHOWN_MS: u64 = 15000
+
+const SHOWN: u64 = 128
+
+fn none() -> Distribution {
+    Distribution(count: 0, p50: 0, p95: 0, p99: 0)
+}
+
+fn no_stats() -> Stats {
+    Stats(
+        starts: 0,
+        completed: 0,
+        cpu_ms: 0,
+        denials: 0,
+        rights_exhausted: 0,
+        expired_credits: 0,
+        queue: none(),
+        first_byte: none(),
+        transfer: none(),
+        compute: none(),
+        verify: none(),
+        drain: none(),
+        duration: none(),
+    )
+}
+
+fn observe(mut w: Window, ms: u64) {
+    if list.len(w.recent) < WINDOW {
+        list.push(mut w.recent, ms)
+    } else {
+        w.recent[w.count % WINDOW] = ms
+    }
+    w.count += 1
+}
+
+fn distribution(w: Window) -> Distribution {
+    let n = list.len(w.recent)
+    if n == 0 {
+        return none()
+    }
+    let mut sorted = clone(w.recent)
+    list.sort_stable(
+        mut sorted,
+        scoped fn(a: u64, b: u64) -> Order {
+            order.compare(a, b)
+        },
+    )
+    Distribution(
+        count: w.count,
+        p50: sorted[(n * 50 - 1) / 100],
+        p95: sorted[(n * 95 - 1) / 100],
+        p99: sorted[(n * 99 - 1) / 100],
+    )
+}
+
+fn recent(row: Row, now: u64) -> bool {
+    now < row.changed_ms || now - row.changed_ms <= SHOWN_MS
+}
+
+// A reservation can still move to another worker, so it is not shown.
+fn shown(row: Row, now: u64) -> Option[Attempt] {
+    if row.phase == Reserved || row.phase == Finished && !recent(row, now) {
+        return None
+    }
+    let c: std.codec.Codec[compute.session.Request] = std.codec.of()
+    let framed = result.ok(compute.session.frame(c, Declare(clone(row.d))))?
+    let hash = std.sha256.hash(framed)
+    Some(Attempt(
+        id: std.hex.encode(bytebuf.view_inline(hash, 0, 4)),
+        host: clone(row.pin.worker),
+        role: if row.d.role == Test {
+            "test"
+        } else {
+            "build"
+        },
+        generation: clone(row.pin.generation),
+        phase: match row.phase {
+            Reserved => "reserved",
+            Admitted => "admitted",
+            Running => "running",
+            Finished => "terminal",
+            Unresolved => "unresolved",
+        },
+        start_ms: row.opened_ms,
+        at_ms: row.changed_ms,
+        occupied: row.phase != Finished,
+        duration_ms: row.changed_ms - row.opened_ms,
+    ))
+}
+
+fn totals(o: Owner) -> Totals {
+    let now = host.wall_ms(o.clock)
+    let mut stats = clone(o.stats)
+    stats.queue = distribution(o.queued)
+    stats.duration = distribution(o.lasted)
+    let mut attempts = earlier(o.inherited, now)
+    let mut order_of: List[(u64, String)] = []
+    for (id, row) in o.rows {
+        list.push(mut order_of, (row.connection, clone(id)))
+    }
+    list.sort_stable(
+        mut order_of,
+        scoped fn(a: (u64, String), b: (u64, String)) -> Order {
+            order.compare(a.0, b.0)
+        },
+    )
+    // Oldest first, so a full feed never drops a row it already showed.
+    for (_, id) in order_of {
+        let Some(row) = map.get(o.rows, id) else {
+            continue
+        }
+        if list.len(attempts) < SHOWN {
+            if let Some(take entry) = shown(row, now) {
+                list.push(mut attempts, take entry)
+            }
+        }
+    }
+    Totals(
+        generation: clone(o.approved.generation),
+        at_ms: now,
+        stats: take stats,
+        attempts: take attempts,
+    )
+}
+
+// Attempts an earlier process of this service left open. Their custody is
+// unknown until the longest attempt must have ended.
+fn earlier(rows: List[Attempt], now: u64) -> List[Attempt] {
+    let mut out: List[Attempt] = []
+    for row in rows {
+        let ends = row.start_ms + ATTEMPT_MS
+        if row.phase == "terminal" {
+            if now <= row.at_ms + SHOWN_MS {
+                list.push(mut out, clone(row))
+            }
+            continue
+        }
+        if now > ends + SHOWN_MS {
+            continue
+        }
+        let mut next = clone(row)
+        next.occupied = now < ends
+        next.phase = if next.occupied {
+            "unresolved"
+        } else {
+            "terminal"
+        }
+        next.at_ms = order.max(row.at_ms, order.min(now, ends))
+        next.duration_ms = next.at_ms - row.start_ms
+        list.push(mut out, take next)
+    }
+    take out
+}
+
+fn previous(d: Dir) -> Option[Totals] waits {
+    let mut raw = string.new()
+    result.ok(std.file.read_string_bounded(d, mut raw, "totals.json", 262144))?
+    let format: std.json.Format[Totals] = result.ok(std.json.typed())?
+    result.ok(std.json.from_string_in_scope(format, raw))
+}
+
+fn inherited(d: Dir, generation: String) -> List[Attempt] waits {
+    match previous(d) {
+        Some(old) if old.generation == generation => clone(old.attempts),
+        _ => [],
+    }
+}
+
+fn write(d: Dir, t: Totals) -> Option[()] waits {
+    let format: std.json.Format[Totals] = result.ok(std.json.typed())?
+    let mut raw = string.new()
+    let mut scratch: Bytes = []
+    result.ok(std.json.push_typed(mut raw, format, t, mut scratch))?
+    result.ok(std.file.replace(d, "totals.json", string.as_bytes(raw)))
+}
+
+fn report(take r: Reporter) -> Result[(), String] waits {
+    loop {
+        let (reply, answer): (Sender[Totals], Receiver[Totals]) = channel.new(1)
+        channel.send(r.up, Report(take reply)) ?=> |_| "coordinator owner ended"
+        let current = channel.receive(answer) ?=> |_| "coordinator owner ended"
+        if option.is_none(write(r.feed, current)) {
+            return Error("cannot write totals.json")
+        }
+        let next = std.clock.deadline_after_ms(host.mono_ns(r.clock), REPORT_MS)
+        if !result.is_ok(host.wait_until(r.clock, next)) {
+            return Ok(())
+        }
+    }
+}

@@ -129,6 +129,10 @@ test result. Only the broker can attest the wrong-role refusal, Depot verificati
 reserved resources, shield holder and drain. Missing or expired evidence confers
 no rollout authority.
 
+The Fleet node writes its current incarnation as decimal text to `incarnation` in the
+same directory. The Compute worker uses that number as its pin's `run` and exits when it
+changes, so evidence from an earlier incarnation never carries over.
+
 Mount the operator's single generation directory read-only at both
 `STATE/fleet/rollout` on workers and `STATE/identity/rollout` on the controller.
 The active selection and prepared journal are read separately. The controller
