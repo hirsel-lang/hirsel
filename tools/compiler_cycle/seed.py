@@ -257,14 +257,14 @@ NATIVE_HELPERS = {
 }
 NATIVE_SEEDS = {
     ("linux", "x86_64"): {
-        "url": "https://github.com/hirsel-lang/hirsel/releases/download/bootstrap-1e2b59fb/hirsel-seed-x86_64-unknown-linux-gnu.tar.gz",
-        "archive_sha256": "d14008dc2abaaf45be82f7cba4f94bf0b930e21ab9ec5b4b3d61f9ae586bc6a7",
-        "executable_sha256": "c33654a5a12b385a24ad6f9f424b0b488ad397479c12f6f0aa1a96cc6b6fea4b",
+        "url": "https://github.com/hirsel-lang/hirsel/releases/download/bootstrap-2a343082/hirsel-seed-x86_64-unknown-linux-gnu.tar.gz",
+        "archive_sha256": "83aae18617817b45d7768afbf0989054d796dabbfe84faa2b6f571c616d841ba",
+        "executable_sha256": "6dd5754323ed3514db230e75a7c5d228dbb916ab7addfcdb720ef485d9cc97b8",
     },
     ("darwin", "arm64"): {
-        "url": "https://github.com/hirsel-lang/hirsel/releases/download/bootstrap-1e2b59fb/hirsel-seed-aarch64-apple-darwin.tar.gz",
-        "archive_sha256": "ee6d4cae2ea293353bf4fcd77759e15975024a4b7e0b17605fb0f1ffc43ae4bb",
-        "executable_sha256": "e54edb217add87382fd69282328797e9e69e4c6b621ac19a36731198adeb3ca8",
+        "url": "https://github.com/hirsel-lang/hirsel/releases/download/bootstrap-2a343082/hirsel-seed-aarch64-apple-darwin.tar.gz",
+        "archive_sha256": "232d4707963209604b1438c5529dcf69c7a4bd5e26027a27c3f5d6c4117f263a",
+        "executable_sha256": "20b17920390ade85bf5b8615678c4c1302c01a36a1fa83aeee52dd5230631cf2",
     },
 }
 
