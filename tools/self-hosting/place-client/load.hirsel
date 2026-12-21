@@ -34,6 +34,7 @@ fn start_load_server(
     random: Random,
     telemetry: Telemetry,
     paired: bool,
+    transport: Control,
 ) -> LoadServer waits {
     let release = runner.ReleaseImage(digest: b"", revision: b"load", target: "fixture")
     let manifest = result
@@ -64,11 +65,15 @@ fn start_load_server(
         },
     )
     let peer = if paired {
-        Some(load_bridge(n, tasks, clock, upstream, clone(manifest)))
+        Some(load_bridge(n, tasks, clock, upstream, clone(manifest), Tunnel))
     } else {
         None
     }
-    let (port, take server) = load_bridge(n, tasks, clock, upstream, take manifest)
+    let tunnel: BridgeStep = match transport {
+        Plain => PlainTunnel,
+        _ => Tunnel,
+    }
+    let (port, take server) = load_bridge(n, tasks, clock, upstream, take manifest, take tunnel)
     LoadServer(
         port,
         peer: take peer,
@@ -86,6 +91,7 @@ fn load_bridge(
     clock: Clock,
     upstream: Addr,
     take manifest: String,
+    take tunnel: BridgeStep,
 ) -> (u16, Task[u64]) waits {
     let (take chain, take key, _) = proxy_cert_with_origin()
     let (take listener, addr) = result.unwrap(host.listen(n, std.net.localhost(0), 2))
@@ -94,7 +100,7 @@ fn load_bridge(
         tasks,
         bytes 8388608,
         Bridge(
-            steps: [Catalog, Tunnel],
+            steps: [Catalog, take tunnel],
             listener: take listener,
             upstream: Some(upstream),
             manifest: take manifest,
@@ -145,10 +151,16 @@ pub fn place_serve(
     telemetry: Telemetry,
     out: Stdout,
 ) -> Result[(), ()] waits {
-    if args.len(a) > 1 || (args.len(a) == 1 && args.get(a, 0) != Some("--paired")) {
+    if args.len(a) > 1 {
         return Error(())
     }
-    let job = start_load_server(n, tasks, clock, random, telemetry, args.len(a) == 1)
+    let (paired, transport): (bool, Control) = match args.get(a, 0) {
+        None => (false, Normal),
+        Some("--paired") => (true, Normal),
+        Some("--plain") => (false, Plain),
+        _ => return Error(()),
+    }
+    let job = start_load_server(n, tasks, clock, random, telemetry, paired, transport)
     if let Some((port, _)) = job.peer {
         say(out, "listening \(job.port) \(port)")?
     } else {
@@ -175,7 +187,7 @@ fn wire_payload(template: Bytes, i: u64) -> Bytes {
     take raw
 }
 
-type Control: key = Normal | Slow | Bounded | Cancel | Recover | Unaffected
+type Control: key = Normal | Slow | Bounded | Cancel | Recover | Unaffected | Plain
 
 type Pending: key = Waiting | Withdrawn | Settled
 
@@ -567,7 +579,7 @@ pub fn place_load(
     if args.len(a) != 5 && args.len(a) != 6 {
         let _ = stderr.write_line(
             err,
-            "usage: place_load wire|place PORT RPS DURATION_S WARMUP_S [--expect-wrong|--slow|--bounded|--cancel|--recover|--unaffected]",
+            "usage: place_load wire|place PORT RPS DURATION_S WARMUP_S [--expect-wrong|--slow|--bounded|--cancel|--recover|--unaffected|--plain]",
         )
         return Error(())
     }
@@ -583,6 +595,7 @@ pub fn place_load(
         Some("--cancel") if mode == "wire" => Cancel,
         Some("--recover") => Recover,
         Some("--unaffected") => Unaffected,
+        Some("--plain") => Plain,
         _ => return Error(()),
     }
     let wrong = args.get(a, 5) == Some("--expect-wrong")
@@ -598,8 +611,12 @@ pub fn place_load(
     }
     let spec = Spec(mode: clone(mode), rate, duration_s, warmup_s, reply: 1024, wrong)
     let (stats, counts) = run_load(n, tasks, clock, random, int.narrow(port), spec, control)
+    let transport = match control {
+        Plain => "loopback ws",
+        _ => "TLS1.3 http/1.1 TLS_AES_256_GCM_SHA384 full",
+    }
     let _ = stderr.write_line(
-        err, "TLS1.3 http/1.1 TLS_AES_256_GCM_SHA384 full peak=\(counts.peak) submitted=\(stats.total_sent - counts.queue_drops) queue_drops=\(counts.queue_drops) cancelled=\(counts.cancelled) raced=\(counts.raced) overloaded=\(counts.refused) resets=0 retries=0 outstanding=0 drain_ns=\(counts.drain_ns) recovery_ns=\(counts.recovery_ns)",
+        err, "\(transport) peak=\(counts.peak) submitted=\(stats.total_sent - counts.queue_drops) queue_drops=\(counts.queue_drops) cancelled=\(counts.cancelled) raced=\(counts.raced) overloaded=\(counts.refused) resets=0 retries=0 outstanding=0 drain_ns=\(counts.drain_ns) recovery_ns=\(counts.recovery_ns)",
     )
     if stats.mismatched != 0 {
         let _ = stderr.write_line(err, "response bytes differ from the request")
@@ -625,7 +642,7 @@ fn run_load(
     control: Control,
 ) -> (Stats, Counts) waits {
     let (_, _, take roots) = proxy_cert_with_origin()
-    let h = Host(
+    let mut h = Host(
         tasks,
         random,
         clock,
@@ -639,6 +656,11 @@ fn run_load(
     let m = match catalog(h) {
         Ok(take raw) => result.unwrap(evaluator.mcp_schema.decode_manifest(raw)),
         Error(why) => fail(why),
+    }
+    // Keep discovery on the authenticated bridge. Only the measured loopback
+    // socket changes, with a synthetic credential and the same forwarding hops.
+    if control == Plain {
+        h.url = "ws://127.0.0.1:\(port)/hirsel"
     }
     let entry = if spec.mode == "place" {
         "main/echo_payload"
