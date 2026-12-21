@@ -6,7 +6,7 @@
 
 The [Mac workflow](../../../.github/workflows/mac-ci.yml) no longer runs the
 embedding probes. To qualify a release, stage the generated Swift packages,
-archives, headers and symbol reference fixture on a Mac with Xcode and an
+archives, headers and symbol reference lists on a Mac with Xcode and an
 iOS simulator. Record the results against these criteria.
 
 1. **Check the XCFramework against Apple's tools.** Run `xcodebuild -create-xcframework`
@@ -22,7 +22,7 @@ iOS simulator. Record the results against these criteria.
    members also embed LLVM bitcode newer than Xcode's reader. It also rejects any
    `hirsel_embed` symbol, prefixed or not, whose name contains `_v1_`, `callback` or
    `thunk`. Link the EMB-6 symbol reference
-   fixture against the iOS SDK for the device and the simulator. Also compile two generated
+   lists against the iOS SDK for the device and the simulator. Also compile two generated
    Swift packages with equal binding projections in release mode (`-O`) and link both
    against both lazy archives in both link orders (`A, B` and `B, A`), asserting a
    duplicate `hirsel_embed_v4_*` link error in both orders (EMB-1, EMB-5).

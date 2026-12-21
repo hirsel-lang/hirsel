@@ -30,7 +30,6 @@ The bootstrap, cross-link and foreign archive builders use separate inputs.
 | Launcher producer, Linux and Darwin arm64 | Linux uses GNU tools. Darwin uses Clang and `ld64.lld`. | Links the entry object, launcher, platform and runtime into the launcher shell. |
 | Linux to Darwin arm64 Direct link | Verified static `ld.lld -flavor darwin -adhoc_codesign` | Links the program object, Sim archive and libSystem stub. The program import stub controls allowed imports. |
 | macOS arm64 host | `ld.lld`, `llvm-ar` and `llvm-objcopy` load `@rpath/libLLVM.23.1.dylib`. System `codesign` checks signatures. | The host kit retains the signed tools and dylib, runtime archives and text stubs. |
-| Linux link kit producer | Bootstrap Clang, `llvm-ar` and `llvm-readelf` load stock libLLVM. Static LLD loads none. | Produces the ABI stubs, CRT objects, unwind archives and link manifest. The producer keeps these inputs separate from the ordinary kit. |
 | Specialist Linux links including foreign archives | Static LLD | Consumes the registered runtime and kit operands, archive objects and declared system stubs. |
 | Darwin foreign archive producer, Linux and macOS | Private pinned Clang, `llvm-ar`, `llvm-objcopy` and LLD with the host's tool libraries | `darwin/prepare-inputs.py` stages headers and tools separately. `foreign-archive.sh` links, limits exports and archives the object. |
 | Empty shell bootstrap, Linux x86-64 | Bootstrap Clang and `llvm-readelf` with stock libLLVM, static `ld.lld` | Builds and checks libc stubs, then links the CRT and empty shell. |
@@ -107,13 +106,13 @@ GitHub excludes the release from its latest-release endpoint.
 
 ## Additional native inputs
 
-`native.lock.json` pins Arm GNU 14.3.Rel1 (including its Linux sysroot), Debian's
+`native.lock.json` pins the AArch64-hosted Arm GNU 14.3.Rel1 (including its Linux sysroot), Debian's
 static AArch64 qemu, Ubuntu's Valgrind 3.22.0 with a matching libc 2.39 loader and
-debug symbols, Ubuntu noble's git 2.43 and the link kit inputs, each by SHA-256 and
+debug symbols, Ubuntu noble's git 2.43 and the inputs for Linux shells and Apple stubs, each by SHA-256 and
 byte size.
 
 The release named by `asset_pool` in `llvm-23.lock` retains the Debian and Ubuntu
-packages used by qemu, Valgrind and the link kit. When updating a distro pin,
+packages used by qemu, Valgrind and the Linux shells. When updating a distro pin,
 verify the package's SHA-256 and byte size, upload it under its original
 basename, then put the release download URL and the verified values in
 `native.lock.json`. Use Debian or Ubuntu snapshots to recover pinned versions
@@ -122,34 +121,18 @@ for older commits.
 
 ## Link kit
 
-The `link_kit` section of `native.lock.json` pins the inputs used by
-`link_kit.py` for specialist links.
+The `link_kit` section of `native.lock.json` pins two sets of inputs:
 
-- Debian's glibc 2.28-10+deb10u1 `libc6` and `libc6-dev` and Linux 4.19
-  `linux-libc-dev` for amd64 and arm64, plus the amd64 glibc 2.36 static archives,
-  retained in the asset pool;
-- LLVM 23.1.5's `libunwind` and `compiler-rt` from its combined source archive;
-- Zig's `lib/libc/glibc/abilists` and `lib/libc/darwin/libSystem.tbd` at `bff490a2`.
+- The Linux empty shell uses Debian's glibc 2.28-10+deb10u1 `libc6` and `libc6-dev`
+  and Linux 4.19 `linux-libc-dev` for amd64 and arm64, Zig's
+  `lib/libc/glibc/abilists` at `bff490a2`, and the `crtbegin.c` and `crtend.c`
+  from LLVM 23.1.5's `compiler-rt`.
+- `link_kit.py` checks the macOS libSystem names against Zig's
+  `lib/libc/darwin/libSystem.tbd` at `bff490a2`.
 
-The static PIE recipe uses the following Linux inputs. The static
-startup objects (`rcrt1.o`, `crti.o`, `crtn.o`) and libc archives come from
-Debian 2.36-9+deb12u14 on x86-64 and the Arm GNU Toolchain 14.3.rel1 sysroot
-on arm64. The link uses PIC inputs and the static LLVM unwinder. It roots
-`__cxa_thread_atexit_impl` because Rust std references it weakly. Images
-whose closure includes an FFI-3 native archive use the dynamic recipe.
-Contained Wasm adds no native archive to that closure.
-
-For the dynamic recipe the kit holds `Scrt1.o`, `crti.o`, `crtn.o` and `libc_nonshared.a`
-from glibc 2.28 unchanged; stub DSOs for libc, libm, libpthread, libdl, librt,
-libutil, libresolv and the loader generated (Zig's `.symver` technique) from
-the 2.28 libraries' public versioned symbols with their kinds, sizes, bindings
-and default versions, cross-checked against abilists; `crtbeginS.o`/`crtendS.o`
-from compiler-rt's `crtbegin.c`/`crtend.c`; and a static `libunwind.a` built with
-LLVM's own static configuration against the 2.28 headers. `manifest.json`
-records each file's SHA-256, source and flags, the clang and lld versions and
-the SHA-256 of `ld.lld`; `digest` (the manifest's SHA-256) is the
-kit's identity for links that use it. The runtime archive's own
-`compiler_builtins` provides every compiler builtin, and the kit supplies the C unwind personality for static glibc.
+`link_kit.py` generates the Apple stubs without a compiler or linker.
+`manifest.json` records each stub's SHA-256, source and symbol count. `digest`
+is the manifest's SHA-256.
 
 Each desktop list names its install name or soname, floor and audited symbols.
 Darwin names use Mach-O spelling. A class reference lists its literal symbol,
@@ -175,23 +158,20 @@ owner of `NSMutableData` and links literal arm64 references to `_realpath`,
 `_realpath$DARWIN_EXTSN`, and `_umask` without rewriting libSystem. Use `--check` to verify the committed files
 byte for byte. Commit only the generated `.symbols`.
 
-`:glibc_floor` unpacks the same `libc6` packages as
-`<triple>/` loader and library directories for running executables at the
-floor through that loader (never a link input).
-
 The iOS rows (`aarch64-apple-ios`, `aarch64-apple-ios-sim`) each hold `libSystem.tbd`,
 `CoreFoundation.tbd` and `Security.tbd` from `ios/<library>.symbols` (EMB-6). Both rows
 take their platform and floor from the Apple target records. `libSystem` drops the macOS
 symbols for operations excluded by EMB-7. The frameworks cover the iOS SecTrust verifier.
-For each variant, generate the SDK-link fixture from a built kit:
+Generate both rows with:
 
 ```sh
-python3 tools/native-toolchain/link_kit.py symbol-fixture \
-  --llvm "$LLVM" --kit "$KIT" --target "$TRIPLE" --output "$OBJECT"
+python3 tools/native-toolchain/link_kit.py "$KIT"
 ```
 
-The object has a retained reference to every export. Link it as a dylib with the
-variant's iOS SDK and both frameworks to check the lists against Apple (EMB-9).
+`$KIT/$TRIPLE.references` is a linker response file that requires every stub
+export. Pass `@$KIT/$TRIPLE.references` to Xcode's `clang -dynamiclib` with the
+variant's iOS SDK and both frameworks. The link fails if Apple does not export a
+listed name (EMB-9).
 
 Valgrind's declared libc/debug dependency is included in its input tree.
 The proof's C executable selects that loader and library directory, and
