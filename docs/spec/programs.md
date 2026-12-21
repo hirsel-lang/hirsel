@@ -215,9 +215,11 @@ replaces, and its test sources. Test sources join the package's modules for `hir
 and `hirsel test`. Only test runs build those sources into an executable. A configuration naming a test the package does not have is refused. Of the
 declared grants a test is granted only those its parameters take, so a test without
 parameters is granted nothing and no test's configuration changes another test's run. Each
-test run starts in a working directory of its own, empty when the run starts, and a relative
-directory grant resolves against it as a launch's does
-([launch](launch.md#release-recipe-and-host-assembly)). `Ok(())`
+test run starts in a working directory of its own, empty when the run starts.
+In local tests, relative writable directory grants resolve there. Relative
+read-only directory grants and approved `Exec` policy files resolve from the
+invoking directory, so each test can use its declared inputs while keeping
+its writes private. See [entry grants](hdata.md#grants). `Ok(())`
 passes the test; `Error(e)` fails it, `e` cleaned as its run ends whatever `E` is, an `Exit`
 included; a failure fails it; a run stop fails the test it stops and ends no other test's
 run. A recorded pass can stand in for a determined run. A determined run has fixed

@@ -585,8 +585,9 @@ define the two subsets used by test overrides.
 | `InstalledExec` | As `Exec`, with `policy` a path beneath the installation root, the directory that holds the running image. See [installed policies](exec.md#installed-policies). |
 
 Program grant paths that are relative resolve where the executable starts.
-Test directory grants are relative to the isolated test work directory when
-given as relative paths. When `Program.grants` is present, the CLI refuses
+In local tests, a relative `Dir` resolves inside the test's isolated working
+directory. A relative `ReadOnlyDir` or `Exec` policy file resolves from the
+directory where `hirsel test` was invoked. When `Program.grants` is present, the CLI refuses
 competing `--dir` and `--grant` arguments. Foreign and Exec approvals still
 follow the CLI merge rules. See [entry grants](capabilities.md#cap-4-entry-grants)
 and [test authority](programs.md#prog-4-tests) for capability rules.
