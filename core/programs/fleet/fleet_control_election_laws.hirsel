@@ -1852,3 +1852,118 @@ fn topology_observed_recovered_call(c: Clock, tasks: Tasks) -> Result[(), ()] wa
     let _ = audit(s3.bucket.finish(take bucket))
     Ok(())
 }
+
+fn projection_client(
+    link: SimLink,
+    n: Net,
+    tasks: Tasks,
+    c: Clock,
+    unused: Random,
+) -> Result[s3.Client, store.Error] waits {
+    sim_client(link, n, tasks, c, provide.random(link.seed))
+}
+
+pub type ElectionObservation = WatchRead(u64) | WonHead(u64) | ClaimAdvanced | BeatRefused
+
+pkg fn observed_election(
+    c: Clock,
+    tasks: Tasks,
+    seed: u64,
+    take settings: Election,
+) -> List[ElectionObservation] waits {
+    let mut spec = elect_spec([])
+    spec.seed = seed
+    spec.plan = std.sim.world.plan_from(std.sim.world.Script(tail: Some(seed), streams: []), 3)
+    let bucket = s3.bucket.start(tasks, c, take spec)
+    let mut inc = found_incumbent(bucket, tasks)
+    let mut cfg = take settings
+    cfg.expected = inc.control
+    let link = SimLink(endpoint: bucket.endpoint, host: "spare.test", seed)
+    let (
+        take successor,
+        take watcher,
+    ) = result
+        .unwrap(elect_controller(
+        link,
+        projection_client,
+        cfg,
+        bucket.network,
+        tasks,
+        bucket.time,
+        provide.random(seed),
+    ))
+    let claim = result.unwrap(store.claim_of(successor))
+    assert(claim.epoch == inc.claim.epoch + 1 && claim.holder != inc.claim.holder)
+    assert(!beat_once(mut inc))
+    let before = option.unwrap(live.claim_pair(inc.claim))
+    let after = option.unwrap(live.claim_pair(claim))
+    let Incumbent(db: take old, ..) = take inc
+    let _ = store.close(take old)
+    result.unwrap(store.close(take successor))
+    let _ = take watcher
+    let report = s3.bucket.finish(take bucket)
+    let t = audit(report)
+    let replaced = head_write(report, report.requests[t.last_beat].request)
+    let adopted = head_write(report, report.requests[t.adopt].request)
+    let (prior, _) = result.unwrap(store.history.history_decode_head_attach(replaced.data))
+    let (next, _) = result.unwrap(store.history.history_decode_head_attach(adopted.data))
+    assert(prior.head.pair.epoch == before.epoch && next.head.pair.epoch == after.epoch)
+    assert(
+        prior.head.pair.holder.hi == before.holder.hi
+            && prior.head.pair.holder.lo == before.holder.lo,
+    )
+    assert(
+        next.head.pair.holder.hi == after.holder.hi && next.head.pair.holder.lo == after.holder.lo,
+    )
+    assert(store.history.history_ref_matches(prior.head.entry, next.head.entry))
+    let mut seen: List[ElectionObservation] = list.new()
+    let mut advanced = false
+    let mut refused = 0u64
+    for i in t.last_beat + 1 .. list.len(report.requests) {
+        let r = report.requests[i]
+        if r.key != ELECT_HEAD {
+            continue
+        }
+        let spare = from_spare(report, r.request)
+        if i < t.adopt {
+            // The incumbent probes with If-None-Match. Only the standby reads a Watch input.
+            let expected = if spare {
+                200u16
+            } else {
+                304u16
+            }
+            if r.method != "GET" || r.status != expected {
+                fail(
+                    "seed \(seed) head request \(r.request) before adoption: \(r.method) \(r.status) spare=\(spare)",
+                )
+            }
+            if spare {
+                list.push(mut seen, WatchRead(r.at_ns))
+            }
+        } else if i == t.adopt {
+            assert(spare && r.method == "PUT" && r.status == 200 && r.applied)
+            list.push(mut seen, WonHead(r.at_ns))
+        } else if r.method == "PUT" && spare {
+            // The claim replaces the holder first, then advances the journal before serving.
+            assert(!advanced && refused == 0 && r.applied && r.status == 200)
+            let written = head_write(report, r.request)
+            assert(written.if_match == Some(clone(adopted.etag)))
+            let (opened, _) = result.unwrap(store.history.history_decode_head_attach(written.data))
+            assert(store.history.history_pair_matches(opened.head.pair, next.head.pair))
+            assert(
+                opened.head.entry.epoch == after.epoch
+                    && opened.head.entry.seq == next.head.entry.seq + 1,
+            )
+            list.push(mut seen, ClaimAdvanced)
+            advanced = true
+        } else if r.method == "PUT" {
+            assert(advanced && !r.applied && r.status == 412)
+            list.push(mut seen, BeatRefused)
+            refused += 1
+        }
+    }
+    if refused != 1 || t.after_refusal != 0 {
+        fail("seed \(seed) deposed beats refused=\(refused) later writes=\(t.after_refusal)")
+    }
+    take seen
+}

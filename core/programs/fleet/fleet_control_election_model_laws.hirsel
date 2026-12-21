@@ -520,3 +520,87 @@ fn control_election_reducer_closed() -> Result[(), ()] {
         std.model.Bounds(depth: 200, states: 4000000, step_steps: 200000, step_bytes: 1048576),
     )
 }
+
+fn project_election(
+    observations: List[fleet_control.ElectionObservation],
+    draw: u64,
+    tick: u64,
+) -> List[Act] {
+    let mut actions: List[Act] = list.new()
+    let mut previous: Option[u64] = None
+    let mut opening = false
+    for event in observations {
+        match event {
+            WatchRead(at) => {
+                if let Some(last) = previous {
+                    // Store re-reads the watched head when opening the claimant at the same instant.
+                    if at == last {
+                        opening = true
+                        continue
+                    }
+                    if opening || at != last + tick {
+                        fail("unexpected poll interval from \(last) to \(at), opening=\(opening)")
+                    }
+                    list.push(mut actions, Tick)
+                }
+                list.push(mut actions, Observe(0))
+                if previous == None {
+                    list.push(mut actions, Jitter(0, draw))
+                }
+                previous = Some(at)
+            },
+            WonHead(at) => {
+                if !opening || previous != Some(at) {
+                    fail("claim at \(at) did not re-read the watched head")
+                }
+                list.push(mut actions, Apply(0))
+            },
+            ClaimAdvanced => list.push(mut actions, Answer(1)),
+            BeatRefused => list.push(mut actions, Beat),
+        }
+    }
+    take actions
+}
+
+@test
+fn control_election_live_projection(tasks: Tasks, seed_grant: Env) -> Result[(), ()] waits {
+    let seed = match std.sim.world.test_seed(seed_grant) {
+        Some(n) => n,
+        None => 9341u64,
+    }
+    let mut cfg = model_election()
+    // One beat per tick. The two possible jitter draws delay contention by zero or one poll.
+    cfg.beat_ms = 750
+    cfg.window_ms = WINDOW_MS * cfg.beat_ms
+    let tick = cfg.beat_ms * NS
+    let mut bytes_drawn: Bytes = list.with_capacity(8)
+    host.random(provide.random(seed), mut bytes_drawn)
+    let draw = list.word_le(bytes_drawn, 0) % (JITTER_MS + 1)
+    let (take world, c) = std.sim.world.new(seed, 0, 1369353600000)
+    let driver = task.spawn(tasks, bytes 65536, take world, std.sim.world.drive_until_cancelled)
+    let observed = fleet_control.observed_election(c, tasks, seed, take cfg)
+    let _ = task.cancel_join(take driver)
+    let actions = project_election(observed, draw, tick)
+    let bounds = std.model.Bounds(depth: 32, states: 1, step_steps: 200000, step_bytes: 1048576)
+    let model = election_model()
+    let hits = match std.model.follow(model, bounds, actions) {
+        FollowedTrace(take witnessed) => take witnessed,
+        FollowFailed(at, _) => fail("live election diverged at action \(at) for seed \(seed)"),
+    }
+    let mut expected: List[(String, u64)] = [("adopt_applied", 3), ("deposed_beat_refused", 1)]
+    if draw == JITTER_MS {
+        list.push(mut expected, ("adopt_after_full_jitter", 1))
+    }
+    assert(hits == expected)
+    for (name, count) in hits {
+        let _ = std.prop.sometimes(clone(name), count > 0)
+    }
+    let mut outrun = take actions
+    let claim = list.len(outrun) - 3
+    list.insert(mut outrun, claim, Beat)
+    let FollowFailed(at, Disabled) = std.model.follow(model, bounds, outrun) else {
+        fail("an outrun claimant answered as leader")
+    }
+    assert(at == claim + 3)
+    Ok(())
+}
