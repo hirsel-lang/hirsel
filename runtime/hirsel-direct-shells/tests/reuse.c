@@ -296,6 +296,81 @@ static void port_limits(Context *ctx) {
     hirsel_core_limit_exit(ctx);
 }
 
+static uint8_t concurrent_worker(Context *ctx, void *result, void *input) {
+    volatile unsigned char frame[4096];
+    frame[0] = (unsigned char)(*(Word *)input);
+    frame[4095] = frame[0];
+    HirselCoreAllocation a = hirsel_core_alloc(ctx, NULL, 128, 8, 128, false, 0);
+    assert(a.pointer);
+    memset(a.pointer, 0x33, 128);
+    assert(hirsel_core_direct_yield(ctx));
+    hirsel_core_free(a.pointer, 128);
+    *(Word *)result = *(Word *)input + frame[4095];
+    return 0;
+}
+
+static uint8_t leak_to_parent(Context *ctx, void *result, void *input) {
+    Word n = *(Word *)input;
+    HirselCoreAllocation a = hirsel_core_alloc(ctx, NULL, n, 16, n, false, 0);
+    assert(a.pointer);
+    memset(a.pointer, 0x77, n);
+    *(Word *)result = (Word)a.pointer;
+    return 0;
+}
+
+static void concurrent_spawn_reuse(Context *ctx) {
+    enum { Conc = 32, Rounds = 20 };
+    HirselCoreTask *tasks[Conc];
+    HirselCoreValueLayout word = {8, 8, 8, NULL};
+    HirselCoreTaskLayout layout = {word, word};
+    // Warm up slabs (touching all 4 pages of each cached 16 KiB slab) and 32 cached stacks.
+    for (unsigned w = 0; w < 10; ++w) {
+        for (Word i = 0; i < Conc; ++i) {
+            HirselCoreSpawn s = hirsel_core_spawn(ctx, 10, 4096, &i, concurrent_worker, layout, 0);
+            assert(s.task && !s.status);
+            tasks[i] = s.task;
+        }
+        for (Word i = 0; i < Conc; ++i) assert(join(ctx, tasks[i]) == 2 * i);
+    }
+
+    struct rusage ru0, ru1;
+    assert(!getrusage(RUSAGE_SELF, &ru0));
+    for (unsigned r = 0; r < Rounds; ++r) {
+        for (Word i = 0; i < Conc; ++i) {
+            HirselCoreSpawn s = hirsel_core_spawn(ctx, 10, 4096, &i, concurrent_worker, layout, 0);
+            assert(s.task && !s.status);
+            tasks[i] = s.task;
+        }
+        for (Word i = 0; i < Conc; ++i) assert(join(ctx, tasks[i]) == 2 * i);
+    }
+    assert(!getrusage(RUSAGE_SELF, &ru1));
+    assert(ru1.ru_minflt - ru0.ru_minflt == 0);
+
+    // Verify a child's slab-backed initial payer safely outlives child context reuse.
+    assert(hirsel_core_limit_enter(ctx, 4096).pointer);
+    Word ptrs[4];
+    for (unsigned i = 0; i < 4; ++i) {
+        Word n = 256;
+        HirselCoreSpawn s = hirsel_core_spawn(ctx, 10, 256, &n, leak_to_parent, layout, 0);
+        assert(s.task && !s.status);
+        ptrs[i] = join(ctx, s.task);
+        assert(ptrs[i]);
+    }
+    // Spawn and join fresh children while the 4 earlier payers remain pinned.
+    for (Word i = 0; i < 8; ++i) {
+        HirselCoreSpawn s = hirsel_core_spawn(ctx, 10, 256, &i, concurrent_worker, layout, 0);
+        assert(s.task && !s.status);
+        assert(join(ctx, s.task) == 2 * i);
+    }
+    // Budget must still hold the 4 * 256 = 1024 bytes charged to the closed payers.
+    assert(!hirsel_core_frame_admit(ctx, 3073, false).pointer);
+    for (unsigned i = 0; i < 4; ++i) hirsel_core_free((void *)ptrs[i], 256);
+    hirsel_core_refunds_drain(ctx);
+    assert(hirsel_core_frame_admit(ctx, 4096, false).pointer);
+    hirsel_core_frame_refund(ctx, 4096);
+    hirsel_core_limit_exit(ctx);
+}
+
 static uint8_t exercise(Context *ctx, const HirselCoreProcessConfig *cfg, HirselCoreMainResult *out) {
     assert(cfg && out);
     assert(join(ctx, spawn(ctx, request, 0)) == 1);
@@ -341,6 +416,7 @@ static uint8_t exercise(Context *ctx, const HirselCoreProcessConfig *cfg, Hirsel
     budget_wait(ctx);
     port_limits(ctx);
     stack_isolation(ctx);
+    concurrent_spawn_reuse(ctx);
     live_stacks(ctx);
     return 0;
 }
