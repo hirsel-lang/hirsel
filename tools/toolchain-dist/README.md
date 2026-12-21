@@ -94,9 +94,13 @@ GitHub Actions candidate workflows (`release.yml`, `_dist-pipeline.yml`,
 `release-macos.yml`) hold no signing key by design and therefore require no new CI
 secret.
 
-A `--local` Linux bundle builds inside the pinned manylinux_2_28 image, where
-the system glibc is 2.28. The `Manylinux` workflow action installs the host tools
-and exports the compiler and config exporter inside the container. Without `--local` it links on Kiln against the pinned glibc 2.28 sysroot.
+The Linux build needs no Buck. It stages the zero-Rust kit with the seed
+compiler (`tools/self-hosting/bootstrap_zero_rust.sh` and `build_3target_kits.sh`),
+copies `kits/linux-x86_64` into the prefix and installs the core products, packs
+and helpers with the kit's own `hirsel`. Set `HIRSEL_BIN` to the seed compiler.
+`--check-glibc PREFIX` keeps every dynamic helper at or below `GLIBC_2.28`, and the
+static `hirsel` runs under host `qemu-x86_64 -cpu Nehalem` (`x86-64-v2`).
+Only Linux x86-64 builds this way; Linux ARM64 follows once its kit assembles without Buck.
 
 ### Release decision
 
@@ -164,7 +168,7 @@ The signing host cuts a prerelease with
 `tools/toolchain-dist/cut pre TAG --commit SHA --key KEY`. SHA must be the head
 of origin's `release/X.Y.Z` branch, and origin must not have TAG yet. Before any
 tag exists the cut takes the same fast path as a canary: it runs the release
-gates at SHA, builds both Linux hosts and smokes each through a clean
+gates at SHA, builds the Linux x86-64 host and smokes it through a clean
 install-and-run, in about 15 to 20 minutes. It does not wait on a main
 sentinel test cycle, a nightly delta or the workspace law board; those keep
 judging main continuously, and the hosted Release workflow runs the full Linux
@@ -173,11 +177,8 @@ annotated tag, through `tools/ci-dispatch release.yml TAG --push-tag` from the
 builder checkout at SHA, so the tag records a passed gate and a red never burns
 a version. Without `--key` the cut stops after pushing the tag.
 A canary checks notices and both exact clean install-and-run results.
-Prerelease and canary builds cross-link
-both Linux compilers on Kiln with `dist-floor-x86_64` and `dist-floor-aarch64`.
-The signing host uses AArch64 binfmt for actions that run the target compiler.
-The host checks the glibc floor and smokes a clean container for each
-architecture before it publishes. Stable promotion takes `--stable-run RUN` and checks
+Prerelease and canary builds produce the Linux x86-64 host on the signing host.
+The host checks the glibc floor and smokes a clean install before it publishes. Stable promotion takes `--stable-run RUN` and checks
 the full green release and attested exact Linux inventory before it signs a
 pointer. Signing keys remain on that host.
 
