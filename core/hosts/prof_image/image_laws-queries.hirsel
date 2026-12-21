@@ -1337,3 +1337,233 @@ fn tiered_pager_hit_miss_and_corrupt_fallback_totals() {
     assert(counter_total(partial_stages, "io_tier_get_attempts") == None)
     assert(counter_total(partial_stages, "io_tier_get_retries") == None)
 }
+
+@test
+fn direct_remarks_schema_annotate_and_static_dynamic_separation() {
+    // 1. Structured Direct SourceRemark JSON sidecar parsing (applied + missed + full details).
+    let sidecar = string.into_bytes(
+        "[[\"app/scan\",\"scan[u64]\",\"src/scan.hirsel\",42,8,\"bounds_check\",\"applied\",3,{\"scope\":\"static\",\"symbol\":\"app__scan\",\"reason\":\"loop_bound_proven\",\"target\":\"x86_64-linux-gnu\",\"features\":[\"avx2\",\"bmi2\"],\"selected\":\"cmp_elided\",\"residual_cost\":{\"insns\":2,\"spills\":0,\"calls\":0}}],[\"app/scan\",\"scan[u64]\",\"src/scan.hirsel\",42,16,\"devirt\",\"missed\",5,{\"scope\":\"static\",\"symbol\":\"app__scan\",\"reason\":\"open_trait_receiver\",\"target\":\"x86_64-linux-gnu\",\"features\":[\"avx2\",\"bmi2\"],\"selected\":\"indirect_call\",\"residual_cost\":{\"insns\":6,\"spills\":1,\"calls\":1}}],[\"app/scan\",\"scan[u64]\",\"src/scan.hirsel\",42,24,\"devirt\",\"missed\",7,{\"scope\":\"static\",\"symbol\":\"app__scan\",\"reason\":\"open_trait_receiver\",\"target\":\"x86_64-linux-gnu\",\"features\":[\"avx2\",\"bmi2\"],\"selected\":\"indirect_call\",\"residual_cost\":{\"insns\":4,\"spills\":2,\"calls\":1}}]]",
+    )
+    let Ok(parsed) = image.parse_direct_remarks_json(clone(sidecar)) else {
+        fail("direct remarks JSON must parse cleanly")
+    }
+    assert(list.len(parsed) == 3)
+    let (r0, d0) = parsed[0]
+    assert(r0.def_path == "app/scan" && r0.line == 42 && r0.col == 8 && r0.outcome == "applied")
+    assert(
+        d0.scope == Some("static")
+            && d0.symbol == Some("app__scan")
+            && d0.reason == Some("loop_bound_proven")
+            && d0.target == Some("x86_64-linux-gnu")
+            && d0.features == ["avx2", "bmi2"]
+            && d0.selected == Some("cmp_elided")
+            && d0.residual_cost == Some(image.ResidualCost(insns: 2, spills: 0, calls: 0)),
+    )
+
+    // 2. Strict refusals on malformed JSON, missing scope, non-static scope, and malformed residual_cost.
+    let bad_inputs: List[
+        String,
+    ] = [
+        "{not-json",
+        "[[\"app/a\",\"a\",\"a.hirsel\",1,1,\"bounds_check\",\"applied\",1,{}]]",
+        "[[\"app/a\",\"a\",\"a.hirsel\",1,1,\"bounds_check\",\"applied\",1,{\"scope\":\"dynamic\"}]]",
+        "[[\"app/a\",\"a\",\"a.hirsel\",1,1,\"bounds_check\",\"applied\",1,{\"scope\":\"static\",\"residual_cost\":{\"insns\":1,\"spills\":0}}]]",
+        "[[\"app/a\",\"a\",\"a.hirsel\",1,1,\"bounds_check\",\"applied\",1,{\"scope\":\"static\",\"features\":[123]}]]",
+        "[[\"app/a\",\"a\",\"a.hirsel\",1,1,\"\",\"applied\",1,{\"scope\":\"static\"}]]",
+    ]
+    for bad in bad_inputs {
+        assert(result.is_err(image.parse_direct_remarks_json(string.into_bytes(clone(bad)))))
+    }
+
+    // 3. Pure-static remarks census without .hprof or ELF loading.
+    let Ok(raw_remarks) = image.parse_remarks_json(clone(sidecar)) else {
+        fail("parse_remarks_json must succeed")
+    }
+    let Ok(static_res) = prof_query.query_remarks_static(clone(raw_remarks), 20) else {
+        fail("query_remarks_static must succeed")
+    }
+    assert(option.is_none(static_res.dynamic_context))
+    assert(
+        static_res.static_summary.total_sites == 3
+            && static_res.static_summary.applied_sites == 1
+            && static_res.static_summary.missed_sites == 2
+            && static_res.static_summary.total_static_count == 15
+            && static_res.static_summary.residual_cost
+                == image.ResidualCost(insns: 12, spills: 3, calls: 2),
+    )
+    assert(list.len(static_res.groups.rows) == 2)
+    // Missed group has 2 static sites so sorts first; dynamic is None.
+    assert(
+        static_res.groups.rows[0].kind == "devirt"
+            && static_res.groups.rows[0].outcome == "missed"
+            && static_res.groups.rows[0].static_sites == 2
+            && static_res.groups.rows[0].static_count == 12
+            && static_res.groups.rows[0].residual_cost
+                == Some(image.ResidualCost(insns: 10, spills: 3, calls: 2))
+            && option.is_none(static_res.groups.rows[0].dynamic),
+    )
+    let mut static_json = std.json.builder()
+    prof_query.write_remarks(mut static_json, static_res)
+    let sj = std.json.finish_builder(take static_json)
+    assert(
+        has_sub(sj, "\"measurement_separation\":\"static_and_dynamic_never_combined\"")
+            && has_sub(sj, "\"measurement_basis\":\"static\"")
+            && has_sub(sj, "\"dynamic\":null"),
+    )
+
+    // 4. Profile-joined annotate + remarks: multiple static remarks on the same hot line
+    //    must NEVER multiply dynamic samples or periods.
+    let mut b = prof_import.new_builder(100)
+    let _ = prof_import.intern_thread(mut b, 100, "main", 0)
+    let f_scan = prof_import.intern_function(
+        mut b,
+        Some("app/scan"),
+        "scan[u64]",
+        "app__scan",
+        "hirsel",
+    )
+    let fr_scan = prof_import.intern_frame(
+        mut b,
+        None,
+        None,
+        Some(f_scan),
+        Some("src/scan.hirsel"),
+        Some(42),
+        Some(8),
+        false,
+    )
+    let fr_other = prof_import.intern_frame(
+        mut b,
+        None,
+        None,
+        Some(f_scan),
+        Some("src/scan.hirsel"),
+        Some(99),
+        Some(1),
+        false,
+    )
+    let c_scan = prof_import.intern_callsite(mut b, None, fr_scan)
+    let c_other = prof_import.intern_callsite(mut b, None, fr_other)
+    // Total dynamic profile: 200 period (100 at line 42 across 1 sample, 100 at line 99).
+    list.push(
+        mut b.hprof.cpu_samples,
+        hprof_format.CpuSampleRow(
+            id: 1,
+            ts_ns: 1000,
+            thread_id: 1,
+            cpu: Some(0),
+            task_id: None,
+            callsite_id: c_scan,
+            raw_pc: 0x100,
+            event: "cycles",
+            period: 100,
+            stack_root: "fiber",
+            unwind_status: "fiber_root",
+        ),
+    )
+    list.push(
+        mut b.hprof.cpu_samples,
+        hprof_format.CpuSampleRow(
+            id: 2,
+            ts_ns: 2000,
+            thread_id: 1,
+            cpu: Some(0),
+            task_id: None,
+            callsite_id: c_other,
+            raw_pc: 0x140,
+            event: "cycles",
+            period: 100,
+            stack_root: "fiber",
+            unwind_status: "fiber_root",
+        ),
+    )
+    for (r, _) in parsed {
+        list.push(
+            mut b.hprof.codegen_remarks,
+            hprof_format.CodegenRemarkRow(
+                function_id: f_scan,
+                file: clone(r.file),
+                line: r.line,
+                col: r.col,
+                kind: clone(r.kind),
+                outcome: clone(r.outcome),
+                evidence_level: clone("source_remark"),
+                count: r.count,
+                details: clone(r.details),
+            ),
+        )
+    }
+    let Ok(
+        p,
+    ) = prof_import.finalize(
+        take b,
+        prof_import.RunMetaInput(
+            capture_mode: "run",
+            target: "x86_64-unknown-linux-gnu",
+            cmdline: "[\"app\"]",
+            build_id: "",
+            image_digest: "",
+            symbol_tier: "full_dwarf",
+            clock: "CLOCK_MONOTONIC",
+            primary_event: "cycles",
+            primary_unit: "cycles",
+            freq_hz: 997,
+            fallback_reason: "",
+            start_ns: 0,
+            duration_ns: 10000,
+            samples_lost: 0,
+        ),
+    ) else {
+        fail("finalize must succeed")
+    }
+
+    // 4a. `prof annotate` exposes structured Direct fields cleanly without mislabeling as llvm.
+    let Ok(ann) = prof_query.query_annotate(p, "src/scan.hirsel:42", 10) else {
+        fail("query_annotate must succeed")
+    }
+    assert(list.len(ann.rows) == 1 && list.len(ann.rows[0].remarks) == 3)
+    let first_rem = ann.rows[0].remarks[0]
+    assert(
+        first_rem.col == 8
+            && first_rem.def_path == Some("app/scan")
+            && first_rem.symbol == Some("app__scan")
+            && first_rem.scope == "static"
+            && first_rem.reason == Some("loop_bound_proven")
+            && first_rem.selected == Some("cmp_elided")
+            && first_rem.residual_cost == Some(image.ResidualCost(insns: 2, spills: 0, calls: 0))
+            && option.is_none(first_rem.llvm),
+    )
+    let mut ann_json = std.json.builder()
+    assert(result.is_ok(prof_query.write_annotate(mut ann_json, ann)))
+    let aj = std.json.finish_builder(take ann_json)
+    assert(
+        has_sub(aj, "\"measurement_basis\":\"dynamic\"")
+            && has_sub(aj, "\"measurement_basis\":\"static\"")
+            && has_sub(aj, "\"static_count\":3")
+            && has_sub(aj, "\"reason\":\"open_trait_receiver\"")
+            && has_sub(aj, "\"residual_cost\":{\"insns\":6,\"spills\":1,\"calls\":1}")
+            && !has_sub(aj, "\"llvm\":"),
+    )
+
+    // 4b. `prof remarks` joins dynamic line samples ONCE per distinct line (1 sample, 100 period, 50% share),
+    //     even though 2 missed remarks (count 5+7=12) live on that same line.
+    let Ok(rem_q) = prof_query.query_remarks(p, 10) else {
+        fail("query_remarks must succeed")
+    }
+    let Some(dc) = rem_q.dynamic_context else {
+        fail("joined query_remarks must include dynamic_context")
+    }
+    assert(dc.primary_event == "cycles" && dc.total_period == 200)
+    let missed_group = rem_q.groups.rows[0]
+    assert(missed_group.static_sites == 2 && missed_group.static_count == 12)
+    let Some(dg) = missed_group.dynamic else {
+        fail("joined group must include dynamic metrics")
+    }
+    assert(dg.samples == 1 && dg.period == 100 && near(dg.share_pct, 50.0))
+
+    // 4c. Non-static scope inside profile remarks is refused.
+    let mut p_bad = clone(p)
+    p_bad.codegen_remarks[0].details = clone("{\"scope\":\"dynamic\"}")
+    assert(result.is_err(prof_query.query_annotate(p_bad, "src/scan.hirsel:42", 10)))
+    assert(result.is_err(prof_query.query_remarks(p_bad, 10)))
+}

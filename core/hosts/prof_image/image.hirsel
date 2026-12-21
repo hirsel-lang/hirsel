@@ -28,8 +28,27 @@ pub type Mapping {
     path: String,
 }
 
+// Static residual machine-code cost reported by Direct optimization remarks.
+pub type ResidualCost: key {
+    insns: u64,
+    spills: u64,
+    calls: u64,
+}
+
+// Structured fields parsed from a Direct remark's `details` JSON object.
+// Kept strictly static: never carries dynamic execution counts or timings.
+pub type RemarkDetails: key {
+    scope: Option[String],
+    symbol: Option[String],
+    reason: Option[String],
+    target: Option[String],
+    features: List[String],
+    selected: Option[String],
+    residual_cost: Option[ResidualCost],
+}
+
 // One `.debug_hirsel_remarks` entry: definition, instance, source position,
-// remark kind and outcome, occurrence count and the LLVM details object as JSON.
+// remark kind and outcome, static occurrence count and the details JSON object.
 pub type SourceRemark {
     def_path: String,
     instance: String,
@@ -472,7 +491,112 @@ fn read_remark(s: String, mut c: std.json.Cursor) -> Result[SourceRemark, std.js
     ))
 }
 
-fn parse_remarks_json(raw: Bytes) -> Result[List[SourceRemark], String] {
+fn opt_details_str(doc: std.json.Json, key: String) -> Result[Option[String], String] {
+    match std.json.field(doc, key) {
+        None => Ok(None),
+        Some(v) => match v {
+            Null => Ok(None),
+            _ => match std.json.as_text(v) {
+                Some(s) => Ok(Some(clone(s))),
+                None => Error("remark details field '\(key)' must be a string"),
+            },
+        },
+    }
+}
+
+fn opt_details_features(doc: std.json.Json) -> Result[List[String], String] {
+    let mut out: List[String] = list.new()
+    match std.json.field(doc, "features") {
+        None => Ok(take out),
+        Some(v) => match v {
+            Null => Ok(take out),
+            Arr(items) => {
+                for item in items {
+                    let Some(s) = std.json.as_text(item) else {
+                        return Error("remark details field 'features' must be a list of strings")
+                    }
+                    list.push(mut out, clone(s))
+                }
+                Ok(take out)
+            },
+            _ => Error("remark details field 'features' must be an array of strings"),
+        },
+    }
+}
+
+fn req_cost_u64(doc: std.json.Json, key: String) -> Result[u64, String] {
+    let Some(v) = std.json.field(doc, key) else {
+        return Error("remark details 'residual_cost' is missing '\(key)'")
+    }
+    let Some(n) = std.json.as_u64(v) else {
+        return Error("remark details 'residual_cost.\(key)' must be a non-negative integer")
+    }
+    Ok(n)
+}
+
+fn opt_residual_cost(doc: std.json.Json) -> Result[Option[ResidualCost], String] {
+    match std.json.field(doc, "residual_cost") {
+        None => Ok(None),
+        Some(v) => match v {
+            Null => Ok(None),
+            Obj(_) => {
+                let insns = req_cost_u64(v, "insns")?
+                let spills = req_cost_u64(v, "spills")?
+                let calls = req_cost_u64(v, "calls")?
+                Ok(Some(ResidualCost(insns: insns, spills: spills, calls: calls)))
+            },
+            _ => Error("remark details field 'residual_cost' must be an object"),
+        },
+    }
+}
+
+// Parse structured Direct optimization remark fields from a `details` JSON object.
+// Unknown keys (for example legacy LLVM remark fields) are preserved as opaque and ignored here.
+pub fn parse_remark_details(details: String) -> Result[RemarkDetails, String] {
+    region heap {
+        let Ok(doc) = std.json.parse(heap, details) else {
+            return Error("invalid remark details JSON")
+        }
+        let Obj(_) = doc else {
+            return Error("remark details must be a JSON object")
+        }
+        let scope = opt_details_str(doc, "scope")?
+        let symbol = opt_details_str(doc, "symbol")?
+        let reason = opt_details_str(doc, "reason")?
+        let target = opt_details_str(doc, "target")?
+        let features = opt_details_features(doc)?
+        let selected = opt_details_str(doc, "selected")?
+        let residual_cost = opt_residual_cost(doc)?
+        Ok(RemarkDetails(
+            scope: scope,
+            symbol: symbol,
+            reason: reason,
+            target: target,
+            features: take features,
+            selected: selected,
+            residual_cost: residual_cost,
+        ))
+    }
+}
+
+// Validate a Direct optimization remark strictly: requires non-empty kind/outcome,
+// well-formed structured details, and `scope == "static"`.
+pub fn validate_direct_remark(r: SourceRemark) -> Result[RemarkDetails, String] {
+    if string.is_empty(r.kind) {
+        return Error("remark kind must not be empty")
+    }
+    if string.is_empty(r.outcome) {
+        return Error("remark outcome must not be empty")
+    }
+    let d = parse_remark_details(r.details)?
+    match d.scope {
+        Some(s) if s == "static" => Ok(clone(d)),
+        Some(s) => Error("direct remark scope must be 'static', got '\(s)'"),
+        None => Error("direct remark is missing required 'scope': 'static'"),
+    }
+}
+
+pub fn parse_remarks_json(raw: Bytes) -> Result[List[SourceRemark], String] {
     let Some(doc) = string.view_utf8(raw) else {
         return Error("codegen remarks section is not UTF-8")
     }
@@ -486,6 +610,28 @@ fn parse_remarks_json(raw: Bytes) -> Result[List[SourceRemark], String] {
     )
         ?=> |_| "invalid codegen remarks JSON"
     Ok(take remarks)
+}
+
+pub fn parse_direct_remarks_json(
+    raw: Bytes,
+) -> Result[List[(SourceRemark, RemarkDetails)], String] {
+    let remarks = parse_remarks_json(raw)?
+    let mut out: List[(SourceRemark, RemarkDetails)] = list.with_capacity(list.len(remarks))
+    for r in remarks {
+        let d = validate_direct_remark(r)?
+        list.push(mut out, (clone(r), d))
+    }
+    Ok(take out)
+}
+
+// Read `.debug_hirsel_remarks` directly from an executable or detached debug object
+// without loading DWARF or unwind tables.
+pub fn read_remarks_from_object(raw: Bytes) -> Result[Option[List[SourceRemark]], String] {
+    let obj = object.parse(raw)?
+    match object.section_uncompressed_bytes(raw, obj, REMARK_SECTION)? {
+        Some(sec_bytes) => Ok(Some(parse_remarks_json(sec_bytes)?)),
+        None => Ok(None),
+    }
 }
 
 // A slab image's text as its host installed it: one executable band at

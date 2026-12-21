@@ -1,0 +1,877 @@
+// Offline Direct optimization remark census & diff runner.
+//
+// Reads `.debug_hirsel_remarks` from an ELF64 executable or detached debug file, OR
+// reads the same 9-tuple JSON array directly from a static sidecar file without ELF
+// loading. Keeps static counts strictly separated from dynamic timings and refuses
+// remark-instrumented builds as timing evidence.
+
+const REMARK_SECTION: String = ".debug_hirsel_remarks"
+
+const TEXT_SECTION: String = ".text"
+
+// ---- ELF64 section helpers ----------------------------------------------------------------
+
+fn word(raw: Bytes, at: u64, width: u64) -> Option[u64] {
+    if at > list.len(raw) || list.len(raw) - at < width {
+        return None
+    }
+    let mut v = 0u64
+    for i in 0u64 .. width {
+        let b: u64 = int.widen(raw[at + i])
+        v |= b << (i * 8u64)
+    }
+    Some(v)
+}
+
+fn is_elf_magic(raw: Bytes) -> bool {
+    list.len(raw) >= 4u64
+        && raw[0u64] == 0x7fu8
+        && raw[1u64] == 0x45u8
+        && raw[2u64] == 0x4cu8
+        && raw[3u64] == 0x46u8
+}
+
+fn check_elf64_le(raw: Bytes) -> Result[(), String] {
+    if list.len(raw) < 64u64 {
+        return Error(string.from("not an ELF64 file"))
+    }
+    if !is_elf_magic(raw) || raw[4u64] != 2u8 || raw[5u64] != 1u8 {
+        return Error(string.from("not a little-endian ELF64 file"))
+    }
+    Ok(())
+}
+
+fn cstr_eq(raw: Bytes, start: u64, end: u64, want: String) -> bool {
+    let wb = string.as_bytes(want)
+    let wn = list.len(wb)
+    if start > end || end - start < wn {
+        return false
+    }
+    for i in 0u64 .. wn {
+        if raw[start + i] != wb[i] {
+            return false
+        }
+    }
+    start + wn < end && raw[start + wn] == 0u8
+}
+
+type SectionSpan {
+    offset: u64,
+    size: u64,
+    sh_type: u64
+}
+
+fn find_elf64_section(raw: Bytes, want: String) -> Result[Option[SectionSpan], String] {
+    check_elf64_le(raw)?
+    let (
+        Some(shoff),
+        Some(shentsize),
+        Some(shnum),
+        Some(shstrndx),
+    ) = (
+        word(raw, 0x28u64, 8u64),
+        word(raw, 0x3au64, 2u64),
+        word(raw, 0x3cu64, 2u64),
+        word(raw, 0x3eu64, 2u64),
+    ) else {
+        return Error(string.from("truncated ELF64 header"))
+    }
+    if shoff == 0u64 || shnum == 0u64 {
+        return Ok(None)
+    }
+    if shentsize < 64u64 || shstrndx >= shnum {
+        return Error(string.from("invalid ELF64 section header table"))
+    }
+    let str_at = shoff + shstrndx * shentsize
+    let (
+        Some(str_off),
+        Some(str_size),
+    ) = (word(raw, str_at + 0x18u64, 8u64), word(raw, str_at + 0x20u64, 8u64)) else {
+        return Error(string.from("truncated ELF64 shstrtab header"))
+    }
+    let Some(str_end) = int.checked_add(str_off, str_size) else {
+        return Error(string.from("ELF64 shstrtab overflows address space"))
+    }
+    if str_end > list.len(raw) {
+        return Error(string.from("truncated ELF64 shstrtab"))
+    }
+    for i in 0u64 .. shnum {
+        let at = shoff + i * shentsize
+        let (
+            Some(name_off),
+            Some(sh_type),
+            Some(offset),
+            Some(size),
+        ) = (
+            word(raw, at, 4u64),
+            word(raw, at + 4u64, 4u64),
+            word(raw, at + 0x18u64, 8u64),
+            word(raw, at + 0x20u64, 8u64),
+        ) else {
+            return Error(string.from("truncated ELF64 section header"))
+        }
+        let Some(name_start) = int.checked_add(str_off, name_off) else {
+            continue
+        }
+        if name_start < str_end && cstr_eq(raw, name_start, str_end, want) {
+            return Ok(Some(SectionSpan(offset: offset, size: size, sh_type: sh_type)))
+        }
+    }
+    Ok(None)
+}
+
+/// Returns the raw payload bytes of section `name` in a little-endian ELF64 image.
+pub fn elf_section(raw: Bytes, name: String) -> Result[Option[Bytes], String] {
+    let Some(span) = find_elf64_section(raw, name)? else {
+        return Ok(None)
+    }
+    if span.sh_type == 8u64 {
+        // SHT_NOBITS carries no file bytes.
+        return Ok(None)
+    }
+    let Some(end) = int.checked_add(span.offset, span.size) else {
+        return Error("ELF64 section \(name) overflows address space")
+    }
+    if end > list.len(raw) {
+        return Error("ELF64 section \(name) extends past end of file")
+    }
+    Ok(Some(clone(list.slice(raw, span.offset, end))))
+}
+
+/// Returns the byte size of `.text` from a little-endian ELF64 image, if present.
+pub fn elf_text_bytes(raw: Bytes) -> Result[Option[u64], String] {
+    match find_elf64_section(raw, TEXT_SECTION)? {
+        Some(span) => Ok(Some(span.size)),
+        None => Ok(None),
+    }
+}
+
+/// Whether a little-endian ELF64 file carries `.debug_hirsel_remarks`.
+pub fn has_remarks_section(raw: Bytes) -> Result[bool, String] {
+    if !is_elf_magic(raw) {
+        return Ok(false)
+    }
+    match find_elf64_section(raw, REMARK_SECTION)? {
+        Some(_) => Ok(true),
+        None => Ok(false),
+    }
+}
+
+/// Refuses an executable carrying `.debug_hirsel_remarks` from being admitted as timing evidence.
+pub fn check_uninstrumented_image(raw: Bytes) -> Result[(), String] {
+    let has = has_remarks_section(raw)?
+    match model.remarks.require_uninstrumented_for_timing(has, false) {
+        Ok(()) => Ok(()),
+        Error(e) => Error(error_text(e)),
+    }
+}
+
+// ---- Strict Direct remark JSON parser -----------------------------------------------------
+
+fn opt_str_field(doc: std.json.Json, key: String) -> Result[Option[String], String] {
+    match std.json.field(doc, key) {
+        None => Ok(None),
+        Some(v) => match v {
+            Null => Ok(None),
+            _ => match std.json.as_text(v) {
+                Some(s) => Ok(Some(clone(s))),
+                None => Error("remark details field '\(key)' must be text"),
+            },
+        },
+    }
+}
+
+fn opt_features_field(doc: std.json.Json) -> Result[List[String], String] {
+    let mut out: List[String] = list.new()
+    match std.json.field(doc, "features") {
+        None => Ok(take out),
+        Some(v) => match v {
+            Null => Ok(take out),
+            Arr(items) => {
+                for item in items {
+                    let Some(s) = std.json.as_text(item) else {
+                        return Error(string.from(
+                            "remark details field 'features' must hold strings",
+                        ))
+                    }
+                    list.push(mut out, clone(s))
+                }
+                Ok(take out)
+            },
+            _ => Error(string.from("remark details field 'features' must be an array")),
+        },
+    }
+}
+
+fn req_cost_field(doc: std.json.Json, key: String) -> Result[u64, String] {
+    let Some(v) = std.json.field(doc, key) else {
+        return Error("remark details 'residual_cost' is missing '\(key)'")
+    }
+    let Some(n) = std.json.as_u64(v) else {
+        return Error("remark details 'residual_cost.\(key)' must be a non-negative integer")
+    }
+    Ok(n)
+}
+
+fn opt_residual_cost(doc: std.json.Json) -> Result[Option[model.remarks.ResidualCost], String] {
+    match std.json.field(doc, "residual_cost") {
+        None => Ok(None),
+        Some(v) => match v {
+            Null => Ok(None),
+            Obj(
+                _,
+            ) => Ok(Some(model.remarks.ResidualCost(
+                insns: req_cost_field(v, "insns")?,
+                spills: req_cost_field(v, "spills")?,
+                calls: req_cost_field(v, "calls")?,
+            ))),
+            _ => Error(string.from("remark details field 'residual_cost' must be an object")),
+        },
+    }
+}
+
+fn parse_one_remark(entry: std.json.Json) -> Result[model.remarks.DirectRemark, String] {
+    let Arr(items) = entry else {
+        return Error(string.from("each remark must be a 9-element JSON array"))
+    }
+    let mut def_path = string.new()
+    let mut instance = string.new()
+    let mut file = string.new()
+    let mut line_u64 = 0u64
+    let mut col_u64 = 0u64
+    let mut kind = string.new()
+    let mut outcome = string.new()
+    let mut count = 0u64
+    let mut scope = string.new()
+    let mut symbol: Option[String] = None
+    let mut reason: Option[String] = None
+    let mut target: Option[String] = None
+    let mut features: List[String] = list.new()
+    let mut selected: Option[String] = None
+    let mut residual_cost: Option[model.remarks.ResidualCost] = None
+    let mut idx = 0u64
+    for item in items {
+        if idx == 0u64 {
+            let Some(v) = std.json.as_text(item) else {
+                return Error(string.from("remark[0] def_path must be text"))
+            }
+            def_path = clone(v)
+        } else if idx == 1u64 {
+            let Some(v) = std.json.as_text(item) else {
+                return Error(string.from("remark[1] instance must be text"))
+            }
+            instance = clone(v)
+        } else if idx == 2u64 {
+            let Some(v) = std.json.as_text(item) else {
+                return Error(string.from("remark[2] file must be text"))
+            }
+            file = clone(v)
+        } else if idx == 3u64 {
+            let Some(v) = std.json.as_u64(item) else {
+                return Error(string.from("remark[3] line must be a non-negative integer"))
+            }
+            if v > 4294967295u64 {
+                return Error(string.from("remark[3] line overflows u32"))
+            }
+            line_u64 = v
+        } else if idx == 4u64 {
+            let Some(v) = std.json.as_u64(item) else {
+                return Error(string.from("remark[4] col must be a non-negative integer"))
+            }
+            if v > 4294967295u64 {
+                return Error(string.from("remark[4] col overflows u32"))
+            }
+            col_u64 = v
+        } else if idx == 5u64 {
+            let Some(v) = std.json.as_text(item) else {
+                return Error(string.from("remark[5] kind must be text"))
+            }
+            if string.is_empty(v) {
+                return Error(string.from("remark kind must not be empty"))
+            }
+            kind = clone(v)
+        } else if idx == 6u64 {
+            let Some(v) = std.json.as_text(item) else {
+                return Error(string.from("remark[6] outcome must be text"))
+            }
+            if string.is_empty(v) {
+                return Error(string.from("remark outcome must not be empty"))
+            }
+            outcome = clone(v)
+        } else if idx == 7u64 {
+            let Some(v) = std.json.as_u64(item) else {
+                return Error(string.from("remark[7] count must be a non-negative integer"))
+            }
+            count = v
+        } else if idx == 8u64 {
+            let Obj(_) = item else {
+                return Error(string.from("remark[8] details must be a JSON object"))
+            }
+            scope = match opt_str_field(item, "scope")? {
+                Some(s) if s == "static" => clone(s),
+                Some(s) => return Error("remark scope must be 'static', got '\(s)'"),
+                None => return Error(string.from(
+                    "remark details is missing required 'scope': 'static'",
+                )),
+            }
+            symbol = opt_str_field(item, "symbol")?
+            reason = opt_str_field(item, "reason")?
+            target = opt_str_field(item, "target")?
+            features = opt_features_field(item)?
+            selected = opt_str_field(item, "selected")?
+            residual_cost = opt_residual_cost(item)?
+        } else {
+            return Error(string.from("remark tuple must have 9 elements"))
+        }
+        idx += 1u64
+    }
+    if idx != 9u64 {
+        return Error("remark tuple must have 9 elements, got \(idx)")
+    }
+    Ok(model.remarks.DirectRemark(
+        def_path: take def_path,
+        instance: take instance,
+        file: take file,
+        line: int.truncate(line_u64),
+        col: int.truncate(col_u64),
+        kind: take kind,
+        outcome: take outcome,
+        count: count,
+        scope: take scope,
+        symbol: symbol,
+        reason: reason,
+        target: target,
+        features: take features,
+        selected: selected,
+        residual_cost: residual_cost,
+    ))
+}
+
+/// Strictly parses a Direct remarks JSON array (`[[def_path, instance, file, line, col, kind,
+/// outcome, count, details], ...]`), refusing malformed tuples or missing/non-static scope.
+pub fn parse_remarks_json(raw: Bytes) -> Result[List[model.remarks.DirectRemark], String] {
+    let Some(text) = string.view_utf8(raw) else {
+        return Error(string.from("remarks payload is not UTF-8"))
+    }
+    region heap {
+        let Ok(doc) = std.json.parse(heap, text) else {
+            return Error(string.from("remarks payload is not valid JSON"))
+        }
+        let Arr(entries) = doc else {
+            return Error(string.from("remarks payload must be a JSON array"))
+        }
+        let mut out: List[model.remarks.DirectRemark] = list.new()
+        for entry in entries {
+            list.push(mut out, parse_one_remark(entry)?)
+        }
+        Ok(take out)
+    }
+}
+
+// ---- Aggregation & diff -------------------------------------------------------------------
+
+fn compare_features(a: List[String], b: List[String]) -> Order {
+    let an = list.len(a)
+    let bn = list.len(b)
+    let lim = if an < bn {
+        an
+    } else {
+        bn
+    }
+    for i in 0u64 .. lim {
+        let c = order.compare(a[i], b[i])
+        if c != Equal {
+            return c
+        }
+    }
+    order.compare(an, bn)
+}
+
+fn compare_group_key(a: model.remarks.GroupKey, b: model.remarks.GroupKey) -> Order {
+    let kc = order.compare(a.kind, b.kind)
+    if kc != Equal {
+        return kc
+    }
+    let oc = order.compare(a.outcome, b.outcome)
+    if oc != Equal {
+        return oc
+    }
+    let rc = order.compare(a.reason, b.reason)
+    if rc != Equal {
+        return rc
+    }
+    let tc = order.compare(a.target, b.target)
+    if tc != Equal {
+        return tc
+    }
+    compare_features(a.features, b.features)
+}
+
+/// Aggregates parsed static Direct remarks into a checked `RemarksCensus`.
+pub fn aggregate(
+    source: model.remarks.SourceKind,
+    remarks: List[model.remarks.DirectRemark],
+    text_bytes: Option[u64],
+) -> Result[model.remarks.RemarksCensus, String] {
+    let mut applied = 0u64
+    let mut missed = 0u64
+    let mut other = 0u64
+    let mut total_count = 0u64
+    let mut total_cost = model.remarks.zero_cost()
+    let mut groups: List[model.remarks.RemarkGroup] = list.new()
+    for r in remarks {
+        if r.scope != "static" {
+            return Error("remark scope must be 'static', got '\(r.scope)'")
+        }
+        if r.outcome == "applied" {
+            applied += 1u64
+        } else if r.outcome == "missed" {
+            missed += 1u64
+        } else {
+            other += 1u64
+        }
+        total_count += r.count
+        let rc = match r.residual_cost {
+            Some(c) => c,
+            None => model.remarks.zero_cost(),
+        }
+        total_cost = model.remarks.add_cost(total_cost, rc)
+        let k = model.remarks.GroupKey(
+            kind: clone(r.kind),
+            outcome: clone(r.outcome),
+            reason: clone(r.reason),
+            target: clone(r.target),
+            features: clone(r.features),
+        )
+        let mut found = false
+        for gi in 0u64 .. list.len(groups) {
+            if groups[gi].key == k {
+                groups[gi].static_sites += 1u64
+                groups[gi].static_count += r.count
+                groups[gi].residual_cost = model.remarks.add_cost(groups[gi].residual_cost, rc)
+                found = true
+                break
+            }
+        }
+        if !found {
+            list.push(
+                mut groups,
+                model.remarks.RemarkGroup(
+                    key: take k,
+                    static_sites: 1u64,
+                    static_count: r.count,
+                    residual_cost: rc,
+                ),
+            )
+        }
+    }
+    std.list.sort_stable(
+        mut groups,
+        scoped fn(a: model.remarks.RemarkGroup, b: model.remarks.RemarkGroup) -> Order {
+            let sc = order.compare(b.static_sites, a.static_sites)
+            if sc != Equal {
+                return sc
+            }
+            let cc = order.compare(b.static_count, a.static_count)
+            if cc != Equal {
+                return cc
+            }
+            compare_group_key(a.key, b.key)
+        },
+    )
+    let c = model.remarks.RemarksCensus(
+        source: source,
+        measurement_basis: string.from("static"),
+        timing_eligible: false,
+        text_bytes: text_bytes,
+        total_sites: list.len(remarks),
+        applied_sites: applied,
+        missed_sites: missed,
+        other_sites: other,
+        total_static_count: total_count,
+        residual_cost: total_cost,
+        groups: take groups,
+    )
+    match model.remarks.check_census(c) {
+        Ok(()) => Ok(c),
+        Error(e) => Error("remarks census refused: \(error_text(e))"),
+    }
+}
+
+/// Builds an offline census from a `.debug_hirsel_remarks` ELF64 file (executable or detached
+/// debug). When `exe_for_text` is provided alongside a detached debug file, its build ID must
+/// match and its `.text` size is reported.
+pub fn census_from_elf(
+    raw: Bytes,
+    is_debug: bool,
+    exe_for_text: Option[Bytes],
+) -> Result[model.remarks.RemarksCensus, String] {
+    if is_debug {
+        if let Some(exe) = exe_for_text {
+            let _ = census.matched_debug(exe, raw) ?=> |e| "debug: \(e)"
+        }
+    }
+    let Some(payload) = elf_section(raw, REMARK_SECTION)? else {
+        return Error(string.from("ELF file contains no .debug_hirsel_remarks section"))
+    }
+    let remarks = parse_remarks_json(payload)?
+    let text_bytes = match exe_for_text {
+        Some(exe) => elf_text_bytes(exe)?,
+        None => elf_text_bytes(raw)?,
+    }
+    let src = if is_debug {
+        model.remarks.DetachedDebug
+    } else {
+        model.remarks.ExecutableElf
+    }
+    aggregate(src, remarks, text_bytes)
+}
+
+/// Builds an offline census from a JSON remarks sidecar without ELF loading.
+pub fn census_from_sidecar(
+    raw: Bytes,
+    exe_for_text: Option[Bytes],
+) -> Result[model.remarks.RemarksCensus, String] {
+    let remarks = parse_remarks_json(raw)?
+    let text_bytes = match exe_for_text {
+        Some(exe) => elf_text_bytes(exe)?,
+        None => None,
+    }
+    aggregate(model.remarks.JsonSidecar, remarks, text_bytes)
+}
+
+/// Auto-detects an ELF64 file vs JSON remarks sidecar for offline diffing.
+pub fn census_auto(
+    raw: Bytes,
+    exe_for_text: Option[Bytes],
+) -> Result[model.remarks.RemarksCensus, String] {
+    if is_elf_magic(raw) {
+        census_from_elf(raw, option.is_some(exe_for_text), exe_for_text)
+    } else {
+        census_from_sidecar(raw, exe_for_text)
+    }
+}
+
+/// Computes a strictly static before-vs-after diff between two remarks censuses.
+pub fn diff(
+    before: model.remarks.RemarksCensus,
+    after: model.remarks.RemarksCensus,
+) -> Result[model.remarks.RemarksDiff, String] {
+    match model.remarks.check_census(before) {
+        Ok(()) => {},
+        Error(e) => return Error("before census refused: \(error_text(e))"),
+    }
+    match model.remarks.check_census(after) {
+        Ok(()) => {},
+        Error(e) => return Error("after census refused: \(error_text(e))"),
+    }
+    let mut keys: List[model.remarks.GroupKey] = list.new()
+    for g in before.groups {
+        if !list.contains(keys, g.key) {
+            list.push(mut keys, clone(g.key))
+        }
+    }
+    for g in after.groups {
+        if !list.contains(keys, g.key) {
+            list.push(mut keys, clone(g.key))
+        }
+    }
+    std.list.sort_stable(mut keys, compare_group_key)
+    let mut deltas: List[model.remarks.GroupDelta] = list.with_capacity(list.len(keys))
+    for k in keys {
+        let mut b_sites = 0u64
+        let mut b_count = 0u64
+        let mut b_cost = model.remarks.zero_cost()
+        for g in before.groups {
+            if g.key == k {
+                b_sites = g.static_sites
+                b_count = g.static_count
+                b_cost = g.residual_cost
+                break
+            }
+        }
+        let mut a_sites = 0u64
+        let mut a_count = 0u64
+        let mut a_cost = model.remarks.zero_cost()
+        for g in after.groups {
+            if g.key == k {
+                a_sites = g.static_sites
+                a_count = g.static_count
+                a_cost = g.residual_cost
+                break
+            }
+        }
+        list.push(
+            mut deltas,
+            model.remarks.GroupDelta(
+                key: clone(k),
+                before_sites: b_sites,
+                after_sites: a_sites,
+                before_count: b_count,
+                after_count: a_count,
+                before_residual_cost: b_cost,
+                after_residual_cost: a_cost,
+            ),
+        )
+    }
+    let d = model.remarks.RemarksDiff(
+        measurement_basis: string.from("static"),
+        timing_eligible: false,
+        before_text_bytes: before.text_bytes,
+        after_text_bytes: after.text_bytes,
+        before_total_sites: before.total_sites,
+        after_total_sites: after.total_sites,
+        before_applied_sites: before.applied_sites,
+        after_applied_sites: after.applied_sites,
+        before_missed_sites: before.missed_sites,
+        after_missed_sites: after.missed_sites,
+        before_other_sites: before.other_sites,
+        after_other_sites: after.other_sites,
+        before_total_static_count: before.total_static_count,
+        after_total_static_count: after.total_static_count,
+        before_residual_cost: before.residual_cost,
+        after_residual_cost: after.residual_cost,
+        groups: take deltas,
+    )
+    match model.remarks.check_diff(d) {
+        Ok(()) => Ok(d),
+        Error(e) => Error("remarks diff refused: \(error_text(e))"),
+    }
+}
+
+pub fn error_text(e: model.remarks.RemarksError) -> String {
+    match e {
+        NonStaticBasis(b) => "remarks census requires measurement_basis 'static', got '\(b)'",
+        TimingEligibleClaimed => string.from("remarks census can never be timing_eligible"),
+        SiteSumMismatch(total, sum) => "site total \(total) does not match outcome sum \(sum)",
+        DuplicateGroup(k, o) => "duplicate remark group \(k)/\(o)",
+        InstrumentedTimingRefused => string.from(
+            "executable carries .debug_hirsel_remarks; remark-instrumented builds cannot be used as timing evidence",
+        ),
+    }
+}
+
+// ---- JSON & human-readable rendering ------------------------------------------------------
+
+fn write_cost(mut b: std.json.Builder, c: model.remarks.ResidualCost) {
+    std.json.begin_object(mut b)
+    std.json.builder_field_u64(mut b, "insns", c.insns)
+    std.json.builder_field_u64(mut b, "spills", c.spills)
+    std.json.builder_field_u64(mut b, "calls", c.calls)
+    std.json.end_object(mut b)
+}
+
+fn write_signed_delta(mut b: std.json.Builder, before: u64, after: u64) {
+    if after >= before {
+        let diff: i64 = int.truncate(after - before)
+        std.json.builder_i64(mut b, diff)
+    } else {
+        let diff: i64 = int.truncate(before - after)
+        std.json.builder_i64(mut b, -diff)
+    }
+}
+
+fn format_delta(before: u64, after: u64) -> String {
+    if after >= before {
+        "+\(after - before)"
+    } else {
+        "-\(before - after)"
+    }
+}
+
+fn format_features(fs: List[String]) -> String {
+    if list.is_empty(fs) {
+        return string.from("-")
+    }
+    let mut out = string.new()
+    for i in 0u64 .. list.len(fs) {
+        if i > 0u64 {
+            string.push(mut out, ",")
+        }
+        string.push(mut out, fs[i])
+    }
+    out
+}
+
+pub fn census_json(c: model.remarks.RemarksCensus) -> String {
+    let mut b = std.json.builder()
+    std.json.begin_object(mut b)
+    std.json.builder_field_str(mut b, "source", model.remarks.source_kind_name(c.source))
+    std.json.builder_field_str(mut b, "measurement_basis", c.measurement_basis)
+    std.json.builder_field_bool(mut b, "timing_eligible", c.timing_eligible)
+    std.json.builder_key(mut b, "text_bytes")
+    match c.text_bytes {
+        Some(n) => std.json.builder_u64(mut b, n),
+        None => std.json.builder_null(mut b),
+    }
+    std.json.builder_field_object(mut b, "static")
+    std.json.builder_field_u64(mut b, "total_sites", c.total_sites)
+    std.json.builder_field_u64(mut b, "applied_sites", c.applied_sites)
+    std.json.builder_field_u64(mut b, "missed_sites", c.missed_sites)
+    std.json.builder_field_u64(mut b, "other_sites", c.other_sites)
+    std.json.builder_field_u64(mut b, "total_static_count", c.total_static_count)
+    std.json.builder_key(mut b, "residual_cost")
+    write_cost(mut b, c.residual_cost)
+    std.json.end_object(mut b)
+    std.json.builder_field_array(mut b, "groups")
+    for g in c.groups {
+        std.json.begin_object(mut b)
+        std.json.builder_field_str(mut b, "kind", g.key.kind)
+        std.json.builder_field_str(mut b, "outcome", g.key.outcome)
+        std.json.builder_field_opt_str(mut b, "reason", g.key.reason)
+        std.json.builder_field_opt_str(mut b, "target", g.key.target)
+        std.json.builder_field_array(mut b, "features")
+        for f in g.key.features {
+            std.json.builder_string(mut b, f)
+        }
+        std.json.end_array(mut b)
+        std.json.builder_field_u64(mut b, "static_sites", g.static_sites)
+        std.json.builder_field_u64(mut b, "static_count", g.static_count)
+        std.json.builder_key(mut b, "residual_cost")
+        write_cost(mut b, g.residual_cost)
+        std.json.end_object(mut b)
+    }
+    std.json.end_array(mut b)
+    std.json.end_object(mut b)
+    std.json.finish_builder(take b)
+}
+
+pub fn census_text(c: model.remarks.RemarksCensus) -> String {
+    let mut out = string.new()
+    string.push(
+        mut out, "codegen remarks census (STATIC ONLY; timing_eligible=false; source=\(model.remarks.source_kind_name(c.source)))\n",
+    )
+    if let Some(tb) = c.text_bytes {
+        string.push(mut out, "text_bytes: \(tb)\n")
+    }
+    string.push(
+        mut out, "static sites: total=\(c.total_sites) applied=\(c.applied_sites) missed=\(c.missed_sites) other=\(c.other_sites) static_count=\(c.total_static_count) residual_cost=(insns=\(c.residual_cost.insns), spills=\(c.residual_cost.spills), calls=\(c.residual_cost.calls))\n",
+    )
+    for g in c.groups {
+        let reason = match g.key.reason {
+            Some(r) => clone(r),
+            None => string.from("-"),
+        }
+        let target = match g.key.target {
+            Some(t) => clone(t),
+            None => string.from("-"),
+        }
+        string.push(
+            mut out, "  \(g.key.kind) [\(g.key.outcome)] reason=\(reason) target=\(target) features=\(format_features(g.key.features)) sites=\(g.static_sites) count=\(g.static_count) residual=(insns=\(g.residual_cost.insns),spills=\(g.residual_cost.spills),calls=\(g.residual_cost.calls))\n",
+        )
+    }
+    out
+}
+
+pub fn diff_json(d: model.remarks.RemarksDiff) -> String {
+    let mut b = std.json.builder()
+    std.json.begin_object(mut b)
+    std.json.builder_field_str(mut b, "measurement_basis", d.measurement_basis)
+    std.json.builder_field_bool(mut b, "timing_eligible", d.timing_eligible)
+    std.json.builder_field_object(mut b, "text_bytes")
+    std.json.builder_key(mut b, "before")
+    match d.before_text_bytes {
+        Some(n) => std.json.builder_u64(mut b, n),
+        None => std.json.builder_null(mut b),
+    }
+    std.json.builder_key(mut b, "after")
+    match d.after_text_bytes {
+        Some(n) => std.json.builder_u64(mut b, n),
+        None => std.json.builder_null(mut b),
+    }
+    std.json.builder_key(mut b, "delta")
+    match (d.before_text_bytes, d.after_text_bytes) {
+        (Some(bn), Some(an)) => write_signed_delta(mut b, bn, an),
+        _ => std.json.builder_null(mut b),
+    }
+    std.json.end_object(mut b)
+    std.json.builder_field_object(mut b, "static")
+    std.json.builder_field_u64(mut b, "before_total_sites", d.before_total_sites)
+    std.json.builder_field_u64(mut b, "after_total_sites", d.after_total_sites)
+    std.json.builder_key(mut b, "delta_total_sites")
+    write_signed_delta(mut b, d.before_total_sites, d.after_total_sites)
+    std.json.builder_field_u64(mut b, "before_applied_sites", d.before_applied_sites)
+    std.json.builder_field_u64(mut b, "after_applied_sites", d.after_applied_sites)
+    std.json.builder_key(mut b, "delta_applied_sites")
+    write_signed_delta(mut b, d.before_applied_sites, d.after_applied_sites)
+    std.json.builder_field_u64(mut b, "before_missed_sites", d.before_missed_sites)
+    std.json.builder_field_u64(mut b, "after_missed_sites", d.after_missed_sites)
+    std.json.builder_key(mut b, "delta_missed_sites")
+    write_signed_delta(mut b, d.before_missed_sites, d.after_missed_sites)
+    std.json.builder_field_u64(mut b, "before_total_static_count", d.before_total_static_count)
+    std.json.builder_field_u64(mut b, "after_total_static_count", d.after_total_static_count)
+    std.json.builder_key(mut b, "before_residual_cost")
+    write_cost(mut b, d.before_residual_cost)
+    std.json.builder_key(mut b, "after_residual_cost")
+    write_cost(mut b, d.after_residual_cost)
+    std.json.builder_field_object(mut b, "delta_residual_cost")
+    std.json.builder_key(mut b, "insns")
+    write_signed_delta(mut b, d.before_residual_cost.insns, d.after_residual_cost.insns)
+    std.json.builder_key(mut b, "spills")
+    write_signed_delta(mut b, d.before_residual_cost.spills, d.after_residual_cost.spills)
+    std.json.builder_key(mut b, "calls")
+    write_signed_delta(mut b, d.before_residual_cost.calls, d.after_residual_cost.calls)
+    std.json.end_object(mut b)
+    std.json.end_object(mut b)
+    std.json.builder_field_array(mut b, "groups")
+    for g in d.groups {
+        std.json.begin_object(mut b)
+        std.json.builder_field_str(mut b, "kind", g.key.kind)
+        std.json.builder_field_str(mut b, "outcome", g.key.outcome)
+        std.json.builder_field_opt_str(mut b, "reason", g.key.reason)
+        std.json.builder_field_opt_str(mut b, "target", g.key.target)
+        std.json.builder_field_array(mut b, "features")
+        for f in g.key.features {
+            std.json.builder_string(mut b, f)
+        }
+        std.json.end_array(mut b)
+        std.json.builder_field_u64(mut b, "before_sites", g.before_sites)
+        std.json.builder_field_u64(mut b, "after_sites", g.after_sites)
+        std.json.builder_key(mut b, "delta_sites")
+        write_signed_delta(mut b, g.before_sites, g.after_sites)
+        std.json.builder_field_u64(mut b, "before_count", g.before_count)
+        std.json.builder_field_u64(mut b, "after_count", g.after_count)
+        std.json.builder_key(mut b, "delta_count")
+        write_signed_delta(mut b, g.before_count, g.after_count)
+        std.json.builder_key(mut b, "before_residual_cost")
+        write_cost(mut b, g.before_residual_cost)
+        std.json.builder_key(mut b, "after_residual_cost")
+        write_cost(mut b, g.after_residual_cost)
+        std.json.end_object(mut b)
+    }
+    std.json.end_array(mut b)
+    std.json.end_object(mut b)
+    std.json.finish_builder(take b)
+}
+
+pub fn diff_text(d: model.remarks.RemarksDiff) -> String {
+    let mut out = string.new()
+    string.push(mut out, "codegen remarks diff (STATIC ONLY; timing_eligible=false)\n")
+    match (d.before_text_bytes, d.after_text_bytes) {
+        (
+            Some(bn),
+            Some(an),
+        ) => string.push(mut out, "text_bytes: \(bn) -> \(an) (\(format_delta(bn, an)))\n"),
+        _ => {},
+    }
+    string.push(
+        mut out, "static sites: total \(d.before_total_sites)->\(d.after_total_sites) (\(format_delta(d.before_total_sites, d.after_total_sites))) applied \(d.before_applied_sites)->\(d.after_applied_sites) (\(format_delta(d.before_applied_sites, d.after_applied_sites))) missed \(d.before_missed_sites)->\(d.after_missed_sites) (\(format_delta(d.before_missed_sites, d.after_missed_sites)))\n",
+    )
+    string.push(
+        mut out, "residual_cost: insns \(d.before_residual_cost.insns)->\(d.after_residual_cost.insns) (\(format_delta(d.before_residual_cost.insns, d.after_residual_cost.insns))) spills \(d.before_residual_cost.spills)->\(d.after_residual_cost.spills) (\(format_delta(d.before_residual_cost.spills, d.after_residual_cost.spills))) calls \(d.before_residual_cost.calls)->\(d.after_residual_cost.calls) (\(format_delta(d.before_residual_cost.calls, d.after_residual_cost.calls)))\n",
+    )
+    for g in d.groups {
+        let reason = match g.key.reason {
+            Some(r) => clone(r),
+            None => string.from("-"),
+        }
+        let target = match g.key.target {
+            Some(t) => clone(t),
+            None => string.from("-"),
+        }
+        string.push(
+            mut out, "  \(g.key.kind) [\(g.key.outcome)] reason=\(reason) target=\(target) features=\(format_features(g.key.features)) sites \(g.before_sites)->\(g.after_sites) (\(format_delta(g.before_sites, g.after_sites))) count \(g.before_count)->\(g.after_count) (\(format_delta(g.before_count, g.after_count)))\n",
+        )
+    }
+    out
+}

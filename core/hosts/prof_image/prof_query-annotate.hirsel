@@ -88,6 +88,9 @@ pub type AnnotateCpuGroup {
 }
 
 type AnnotateRemarkGroup {
+    def_path: Option[String],
+    col: u32,
+    symbol: Option[String],
     kind: String,
     outcome: String,
     evidence_level: String,
@@ -104,13 +107,22 @@ type AnnotateAllocGroup {
     estimated_bytes_x1000: u64,
 }
 
-// One remark group at a line. `llvm` is the captured LLVM remark object, an
-// opaque JSON document from the compiler, with the remark's instance added.
+// One static remark group at a line. Static counts (`count`) and structured Direct fields
+// are kept strictly separated from dynamic `cpu` periods and samples.
 pub type AnnotateRemark {
+    def_path: Option[String],
+    col: u32,
+    symbol: Option[String],
     kind: String,
     outcome: String,
     evidence_level: String,
+    scope: String,
     count: u64,
+    reason: Option[String],
+    target: Option[String],
+    features: List[String],
+    selected: Option[String],
+    residual_cost: Option[image.ResidualCost],
     llvm: Option[String],
 }
 
@@ -303,21 +315,29 @@ pub fn query_annotate(
             },
         )
 
-        // Remarks grouped by (kind, outcome, evidence_level, details, instance)
+        // Remarks grouped by (def_path, col, kind, outcome, evidence_level, details, instance)
         let mut rem_g: List[AnnotateRemarkGroup] = list.new()
         for ri in 0u64 .. list.len(p.codegen_remarks) {
             let r = p.codegen_remarks[ri]
             let fn_ok = option.is_some(line_target) || match_fns_has(match_fns, r.function_id)
             if fn_ok && r.file == k.file && r.line == k.line {
+                let mut def_path: Option[String] = None
+                let mut sym_fallback: Option[String] = None
                 let mut inst: Option[String] = None
-                if r.details != "{}" {
-                    if let Some(fn_row) = hprof_format.find_function(p, r.function_id) {
+                if let Some(fn_row) = hprof_format.find_function(p, r.function_id) {
+                    def_path = clone(fn_row.def_path)
+                    if !string.is_empty(fn_row.name) {
+                        sym_fallback = Some(clone(fn_row.name))
+                    }
+                    if r.details != "{}" {
                         inst = Some(clone(fn_row.instance_label))
                     }
                 }
                 let mut found = false
                 for gi in 0u64 .. list.len(rem_g) {
-                    if rem_g[gi].kind == r.kind
+                    if rem_g[gi].def_path == def_path
+                        && rem_g[gi].col == r.col
+                        && rem_g[gi].kind == r.kind
                         && rem_g[gi].outcome == r.outcome
                         && rem_g[gi].evidence_level == r.evidence_level
                         && rem_g[gi].details == r.details
@@ -331,6 +351,9 @@ pub fn query_annotate(
                     list.push(
                         mut rem_g,
                         AnnotateRemarkGroup(
+                            def_path: take def_path,
+                            col: r.col,
+                            symbol: take sym_fallback,
                             kind: clone(r.kind),
                             outcome: clone(r.outcome),
                             evidence_level: clone(r.evidence_level),
@@ -345,6 +368,10 @@ pub fn query_annotate(
         std.list.sort_stable(
             mut rem_g,
             scoped fn(a: AnnotateRemarkGroup, b: AnnotateRemarkGroup) -> Order {
+                let col_order = order.compare(a.col, b.col)
+                if col_order != Equal {
+                    return col_order
+                }
                 let kind_order = order.compare(a.kind, b.kind)
                 if kind_order != Equal {
                     return kind_order
@@ -357,6 +384,10 @@ pub fn query_annotate(
                 if evidence_level_order != Equal {
                     return evidence_level_order
                 }
+                let dp_order = order.compare(a.def_path, b.def_path)
+                if dp_order != Equal {
+                    return dp_order
+                }
                 std.order.then(
                     order.compare(a.details, b.details),
                     order.compare(a.instance, b.instance),
@@ -365,19 +396,53 @@ pub fn query_annotate(
         )
         let mut remarks: List[AnnotateRemark] = list.new()
         for r in rem_g {
-            let llvm = match r.instance {
-                Some(
-                    inst,
-                ) => Some(llvm_details(r.details, inst) ?=> |_| "invalid LLVM remark details"),
-                None => None,
+            let parsed = image.parse_remark_details(r.details)?
+            let scope = match parsed.scope {
+                Some(s) => {
+                    if s != "static" {
+                        return Error("remark scope must be 'static', got '\(s)'")
+                    }
+                    clone(s)
+                },
+                None => clone("static"),
+            }
+            let has_direct = option.is_some(parsed.scope)
+                || option.is_some(parsed.symbol)
+                || option.is_some(parsed.reason)
+                || option.is_some(parsed.target)
+                || !list.is_empty(parsed.features)
+                || option.is_some(parsed.selected)
+                || option.is_some(parsed.residual_cost)
+            let llvm = if has_direct {
+                None
+            } else {
+                match r.instance {
+                    Some(
+                        inst,
+                    ) => Some(llvm_details(r.details, inst) ?=> |_| "invalid LLVM remark details"),
+                    None => None,
+                }
+            }
+            let symbol = match parsed.symbol {
+                Some(s) => Some(clone(s)),
+                None => clone(r.symbol),
             }
             list.push(
                 mut remarks,
                 AnnotateRemark(
+                    def_path: clone(r.def_path),
+                    col: r.col,
+                    symbol: symbol,
                     kind: clone(r.kind),
                     outcome: clone(r.outcome),
                     evidence_level: clone(r.evidence_level),
+                    scope: scope,
                     count: r.count,
+                    reason: clone(parsed.reason),
+                    target: clone(parsed.target),
+                    features: clone(parsed.features),
+                    selected: clone(parsed.selected),
+                    residual_cost: clone(parsed.residual_cost),
                     llvm: llvm,
                 ),
             )
@@ -460,11 +525,27 @@ pub fn query_annotate(
     Ok(prof_export.Table(rows: take lines, limit: limit, total: kn))
 }
 
+fn write_residual_cost(mut doc: std.json.Builder, rc: image.ResidualCost) {
+    std.json.begin_object(mut doc)
+    std.json.builder_key(mut doc, "insns")
+    prof_export.write_count(mut doc, rc.insns)
+    std.json.builder_key(mut doc, "spills")
+    prof_export.write_count(mut doc, rc.spills)
+    std.json.builder_key(mut doc, "calls")
+    prof_export.write_count(mut doc, rc.calls)
+    std.json.end_object(mut doc)
+}
+
 pub fn write_annotate(
     mut doc: std.json.Builder,
     t: prof_export.Table[AnnotateLine],
 ) -> Result[(), String] {
     std.json.begin_object(mut doc)
+    std.json.builder_field_str(
+        mut doc,
+        "measurement_separation",
+        "static_and_dynamic_never_combined",
+    )
     std.json.builder_field_array(mut doc, "rows")
     for k in t.rows {
         std.json.begin_object(mut doc)
@@ -475,6 +556,7 @@ pub fn write_annotate(
         std.json.builder_field_array(mut doc, "cpu")
         for r in k.cpu {
             std.json.begin_object(mut doc)
+            std.json.builder_field_str(mut doc, "measurement_basis", "dynamic")
             std.json.builder_field_str(mut doc, "event", r.event)
             std.json.builder_key(mut doc, "self_total")
             prof_export.write_count(mut doc, r.self_total)
@@ -486,11 +568,43 @@ pub fn write_annotate(
         std.json.builder_field_array(mut doc, "remarks")
         for r in k.remarks {
             std.json.begin_object(mut doc)
+            std.json.builder_field_str(mut doc, "measurement_basis", "static")
+            std.json.builder_field_str(mut doc, "scope", r.scope)
+            std.json.builder_key(mut doc, "col")
+            prof_export.write_count(mut doc, int.widen(r.col))
+            if let Some(dp) = r.def_path {
+                std.json.builder_field_str(mut doc, "def_path", dp)
+            }
+            if let Some(sym) = r.symbol {
+                std.json.builder_field_str(mut doc, "symbol", sym)
+            }
             std.json.builder_field_str(mut doc, "kind", r.kind)
             std.json.builder_field_str(mut doc, "outcome", r.outcome)
             std.json.builder_field_str(mut doc, "evidence_level", r.evidence_level)
+            std.json.builder_key(mut doc, "static_count")
+            prof_export.write_count(mut doc, r.count)
             std.json.builder_key(mut doc, "count")
             prof_export.write_count(mut doc, r.count)
+            if let Some(reason) = r.reason {
+                std.json.builder_field_str(mut doc, "reason", reason)
+            }
+            if let Some(target) = r.target {
+                std.json.builder_field_str(mut doc, "target", target)
+            }
+            if !list.is_empty(r.features) {
+                std.json.builder_field_array(mut doc, "features")
+                for feat in r.features {
+                    std.json.builder_string(mut doc, feat)
+                }
+                std.json.end_array(mut doc)
+            }
+            if let Some(selected) = r.selected {
+                std.json.builder_field_str(mut doc, "selected", selected)
+            }
+            if let Some(rc) = r.residual_cost {
+                std.json.builder_key(mut doc, "residual_cost")
+                write_residual_cost(mut doc, rc)
+            }
             if let Some(llvm) = r.llvm {
                 std.json.builder_field_raw(mut doc, "llvm", llvm)
                     ?=> |_| "invalid LLVM remark details"
@@ -1093,4 +1207,532 @@ pub fn write_diff(mut doc: std.json.Builder, r: DiffResult) -> Result[(), String
     write_alloc_diff(mut doc, r.allocations)
     std.json.end_object(mut doc)
     Ok(())
+}
+
+// --- Query 13: Remarks Census (static remarks strictly separated from dynamic samples) ---
+
+pub type RemarkSiteRef: key {
+    def_path: Option[String],
+    symbol: Option[String],
+    file: String,
+    line: u32,
+    col: u32,
+    selected: Option[String],
+}
+
+pub type RemarkGroupDynamic {
+    samples: u64,
+    period: u64,
+    share_pct: f64,
+}
+
+pub type RemarkGroupRow {
+    kind: String,
+    outcome: String,
+    reason: Option[String],
+    target: Option[String],
+    features: List[String],
+    static_sites: u64,
+    static_count: u64,
+    residual_cost: Option[image.ResidualCost],
+    sample_sites: List[RemarkSiteRef],
+    dynamic: Option[RemarkGroupDynamic],
+}
+
+pub type RemarksStaticSummary {
+    total_sites: u64,
+    applied_sites: u64,
+    missed_sites: u64,
+    other_sites: u64,
+    total_static_count: u64,
+    residual_cost: image.ResidualCost,
+}
+
+pub type RemarksDynamicContext {
+    primary_event: String,
+    total_samples: u64,
+    total_period: u64,
+}
+
+pub type RemarksResult {
+    static_summary: RemarksStaticSummary,
+    dynamic_context: Option[RemarksDynamicContext],
+    groups: prof_export.Table[RemarkGroupRow],
+}
+
+type RemarkGroupAcc {
+    kind: String,
+    outcome: String,
+    reason: Option[String],
+    target: Option[String],
+    features: List[String],
+    static_sites: u64,
+    static_count: u64,
+    has_residual_cost: bool,
+    insns: u64,
+    spills: u64,
+    calls: u64,
+    sample_sites: List[RemarkSiteRef],
+    lines: List[FileLineKey],
+}
+
+fn add_remark_acc(
+    mut groups: List[RemarkGroupAcc],
+    mut summary: RemarksStaticSummary,
+    def_path: Option[String],
+    symbol: Option[String],
+    file: String,
+    line: u32,
+    col: u32,
+    kind: String,
+    outcome: String,
+    count: u64,
+    details: image.RemarkDetails,
+) {
+    summary.total_sites += 1
+    if outcome == "applied" {
+        summary.applied_sites += 1
+    } else if outcome == "missed" {
+        summary.missed_sites += 1
+    } else {
+        summary.other_sites += 1
+    }
+    summary.total_static_count += count
+    if let Some(rc) = details.residual_cost {
+        summary.residual_cost.insns += rc.insns
+        summary.residual_cost.spills += rc.spills
+        summary.residual_cost.calls += rc.calls
+    }
+
+    let site = RemarkSiteRef(
+        def_path: clone(def_path),
+        symbol: clone(symbol),
+        file: clone(file),
+        line: line,
+        col: col,
+        selected: clone(details.selected),
+    )
+
+    let mut idx: Option[u64] = None
+    for i in 0u64 .. list.len(groups) {
+        if groups[i].kind == kind
+            && groups[i].outcome == outcome
+            && groups[i].reason == details.reason
+            && groups[i].target == details.target
+            && groups[i].features == details.features {
+            idx = Some(i)
+            break
+        }
+    }
+    match idx {
+        Some(gi) => {
+            groups[gi].static_sites += 1
+            groups[gi].static_count += count
+            if let Some(rc) = details.residual_cost {
+                groups[gi].has_residual_cost = true
+                groups[gi].insns += rc.insns
+                groups[gi].spills += rc.spills
+                groups[gi].calls += rc.calls
+            }
+            if list.len(groups[gi].sample_sites) < 5
+                && !list.contains(groups[gi].sample_sites, site) {
+                list.push(mut groups[gi].sample_sites, take site)
+            }
+            add_file_line(mut groups[gi].lines, clone(file), line)
+        },
+        None => {
+            let mut sites: List[RemarkSiteRef] = list.new()
+            list.push(mut sites, take site)
+            let mut lines: List[FileLineKey] = list.new()
+            list.push(mut lines, FileLineKey(file: clone(file), line: line))
+            let (has_rc, insns, spills, calls) = match details.residual_cost {
+                Some(rc) => (true, rc.insns, rc.spills, rc.calls),
+                None => (false, 0u64, 0u64, 0u64),
+            }
+            list.push(
+                mut groups,
+                RemarkGroupAcc(
+                    kind: clone(kind),
+                    outcome: clone(outcome),
+                    reason: clone(details.reason),
+                    target: clone(details.target),
+                    features: clone(details.features),
+                    static_sites: 1,
+                    static_count: count,
+                    has_residual_cost: has_rc,
+                    insns: insns,
+                    spills: spills,
+                    calls: calls,
+                    sample_sites: take sites,
+                    lines: take lines,
+                ),
+            )
+        },
+    }
+}
+
+fn compare_features(a: List[String], b: List[String]) -> Order {
+    let an = list.len(a)
+    let bn = list.len(b)
+    let lim = if an < bn {
+        an
+    } else {
+        bn
+    }
+    for i in 0u64 .. lim {
+        let c = order.compare(a[i], b[i])
+        if c != Equal {
+            return c
+        }
+    }
+    order.compare(an, bn)
+}
+
+fn sort_remark_accs(mut groups: List[RemarkGroupAcc]) {
+    std.list.sort_stable(
+        mut groups,
+        scoped fn(a: RemarkGroupAcc, b: RemarkGroupAcc) -> Order {
+            // Largest static_sites first, then static_count, then deterministic key order.
+            let sc = order.compare(b.static_sites, a.static_sites)
+            if sc != Equal {
+                return sc
+            }
+            let cc = order.compare(b.static_count, a.static_count)
+            if cc != Equal {
+                return cc
+            }
+            let kc = order.compare(a.kind, b.kind)
+            if kc != Equal {
+                return kc
+            }
+            let oc = order.compare(a.outcome, b.outcome)
+            if oc != Equal {
+                return oc
+            }
+            let rc = order.compare(a.reason, b.reason)
+            if rc != Equal {
+                return rc
+            }
+            let tc = order.compare(a.target, b.target)
+            if tc != Equal {
+                return tc
+            }
+            compare_features(a.features, b.features)
+        },
+    )
+}
+
+fn has_file_line(lines: List[FileLineKey], file: String, line: u32) -> bool noalloc {
+    for i in 0u64 .. list.len(lines) {
+        if lines[i].file == file && lines[i].line == line {
+            return true
+        }
+    }
+    false
+}
+
+// Summarize optimization remarks stored in an `.hprof` profile, strictly separating
+// static remark counts/residual costs from joined dynamic attributed samples/periods.
+pub fn query_remarks(p: hprof_format.Hprof, limit: u64) -> Result[RemarksResult, String] {
+    if limit == 0 {
+        return Error("--limit must be positive")
+    }
+    let q = compute_quality(p)?
+    let mut total_samples = 0u64
+    let mut total_period = 0u64
+    for i in 0u64 .. list.len(p.cpu_samples) {
+        let s = p.cpu_samples[i]
+        if s.event == q.primary_event {
+            total_samples += 1
+            total_period += s.period
+        }
+    }
+    if total_samples == 0 && total_period == 0 {
+        for i in 0u64 .. list.len(p.line_cpu_summary) {
+            let r = p.line_cpu_summary[i]
+            if r.event == q.primary_event {
+                total_samples += r.sample_count
+                total_period += r.self_total
+            }
+        }
+    }
+
+    let mut summary = RemarksStaticSummary(
+        total_sites: 0,
+        applied_sites: 0,
+        missed_sites: 0,
+        other_sites: 0,
+        total_static_count: 0,
+        residual_cost: image.ResidualCost(insns: 0, spills: 0, calls: 0),
+    )
+    let mut groups: List[RemarkGroupAcc] = list.new()
+    for i in 0u64 .. list.len(p.codegen_remarks) {
+        let r = p.codegen_remarks[i]
+        let parsed = image.parse_remark_details(r.details)?
+        if let Some(sc) = parsed.scope {
+            if sc != "static" {
+                return Error("remark scope must be 'static', got '\(sc)'")
+            }
+        }
+        let mut def_path: Option[String] = None
+        let mut sym = clone(parsed.symbol)
+        if let Some(fn_row) = hprof_format.find_function(p, r.function_id) {
+            def_path = clone(fn_row.def_path)
+            if option.is_none(sym) && !string.is_empty(fn_row.name) {
+                sym = Some(clone(fn_row.name))
+            }
+        }
+        add_remark_acc(
+            mut groups,
+            mut summary,
+            take def_path,
+            take sym,
+            r.file,
+            r.line,
+            r.col,
+            r.kind,
+            r.outcome,
+            r.count,
+            parsed,
+        )
+    }
+
+    sort_remark_accs(mut groups)
+    let total_groups = list.len(groups)
+    list.truncate(mut groups, limit)
+
+    let mut rows: List[RemarkGroupRow] = list.with_capacity(list.len(groups))
+    for g in groups {
+        // Join dynamic samples over distinct (file, line) sites in this group.
+        // Multiple static remarks on the same line never multiply dynamic samples.
+        let mut dyn_samples = 0u64
+        let mut dyn_period = 0u64
+        for li in 0u64 .. list.len(p.line_cpu_summary) {
+            let lr = p.line_cpu_summary[li]
+            if lr.event == q.primary_event && has_file_line(g.lines, lr.file, lr.line) {
+                dyn_samples += lr.sample_count
+                dyn_period += lr.self_total
+            }
+        }
+        let share: f64 = if total_period == 0 {
+            0.0
+        } else {
+            let dp_f: f64 = float.from_int(dyn_period)
+            let tp_f: f64 = float.from_int(total_period)
+            dp_f * 100.0 / tp_f
+        }
+        let rc = if g.has_residual_cost {
+            Some(image.ResidualCost(insns: g.insns, spills: g.spills, calls: g.calls))
+        } else {
+            None
+        }
+        list.push(
+            mut rows,
+            RemarkGroupRow(
+                kind: clone(g.kind),
+                outcome: clone(g.outcome),
+                reason: clone(g.reason),
+                target: clone(g.target),
+                features: clone(g.features),
+                static_sites: g.static_sites,
+                static_count: g.static_count,
+                residual_cost: rc,
+                sample_sites: clone(g.sample_sites),
+                dynamic: Some(RemarkGroupDynamic(
+                    samples: dyn_samples,
+                    period: dyn_period,
+                    share_pct: share,
+                )),
+            ),
+        )
+    }
+    Ok(RemarksResult(
+        static_summary: summary,
+        dynamic_context: Some(RemarksDynamicContext(
+            primary_event: clone(q.primary_event),
+            total_samples: total_samples,
+            total_period: total_period,
+        )),
+        groups: prof_export.Table(rows: take rows, limit: limit, total: total_groups),
+    ))
+}
+
+// Pure-static remarks summary from a detached JSON sidecar or `.debug_hirsel_remarks` section.
+// Requires every remark to pass strict Direct validation (`scope == "static"`).
+pub fn query_remarks_static(
+    remarks: List[image.SourceRemark],
+    limit: u64,
+) -> Result[RemarksResult, String] {
+    if limit == 0 {
+        return Error("--limit must be positive")
+    }
+    let mut summary = RemarksStaticSummary(
+        total_sites: 0,
+        applied_sites: 0,
+        missed_sites: 0,
+        other_sites: 0,
+        total_static_count: 0,
+        residual_cost: image.ResidualCost(insns: 0, spills: 0, calls: 0),
+    )
+    let mut groups: List[RemarkGroupAcc] = list.new()
+    for r in remarks {
+        let parsed = image.validate_direct_remark(r)?
+        let dp = if string.is_empty(r.def_path) {
+            None
+        } else {
+            Some(clone(r.def_path))
+        }
+        add_remark_acc(
+            mut groups,
+            mut summary,
+            dp,
+            clone(parsed.symbol),
+            r.file,
+            r.line,
+            r.col,
+            r.kind,
+            r.outcome,
+            r.count,
+            parsed,
+        )
+    }
+    sort_remark_accs(mut groups)
+    let total_groups = list.len(groups)
+    list.truncate(mut groups, limit)
+    let mut rows: List[RemarkGroupRow] = list.with_capacity(list.len(groups))
+    for g in groups {
+        let rc = if g.has_residual_cost {
+            Some(image.ResidualCost(insns: g.insns, spills: g.spills, calls: g.calls))
+        } else {
+            None
+        }
+        list.push(
+            mut rows,
+            RemarkGroupRow(
+                kind: clone(g.kind),
+                outcome: clone(g.outcome),
+                reason: clone(g.reason),
+                target: clone(g.target),
+                features: clone(g.features),
+                static_sites: g.static_sites,
+                static_count: g.static_count,
+                residual_cost: rc,
+                sample_sites: clone(g.sample_sites),
+                dynamic: None,
+            ),
+        )
+    }
+    Ok(RemarksResult(
+        static_summary: summary,
+        dynamic_context: None,
+        groups: prof_export.Table(rows: take rows, limit: limit, total: total_groups),
+    ))
+}
+
+pub fn write_remarks(mut doc: std.json.Builder, r: RemarksResult) {
+    std.json.begin_object(mut doc)
+    std.json.builder_field_str(
+        mut doc,
+        "measurement_separation",
+        "static_and_dynamic_never_combined",
+    )
+    std.json.builder_key(mut doc, "static")
+    std.json.begin_object(mut doc)
+    std.json.builder_field_str(mut doc, "measurement_basis", "static")
+    std.json.builder_key(mut doc, "total_sites")
+    prof_export.write_count(mut doc, r.static_summary.total_sites)
+    std.json.builder_key(mut doc, "applied_sites")
+    prof_export.write_count(mut doc, r.static_summary.applied_sites)
+    std.json.builder_key(mut doc, "missed_sites")
+    prof_export.write_count(mut doc, r.static_summary.missed_sites)
+    std.json.builder_key(mut doc, "other_sites")
+    prof_export.write_count(mut doc, r.static_summary.other_sites)
+    std.json.builder_key(mut doc, "total_static_count")
+    prof_export.write_count(mut doc, r.static_summary.total_static_count)
+    std.json.builder_key(mut doc, "residual_cost")
+    write_residual_cost(mut doc, r.static_summary.residual_cost)
+    std.json.end_object(mut doc)
+
+    std.json.builder_key(mut doc, "dynamic")
+    match r.dynamic_context {
+        Some(dc) => {
+            std.json.begin_object(mut doc)
+            std.json.builder_field_str(mut doc, "measurement_basis", "dynamic")
+            std.json.builder_field_str(mut doc, "primary_event", dc.primary_event)
+            std.json.builder_key(mut doc, "total_samples")
+            prof_export.write_count(mut doc, dc.total_samples)
+            std.json.builder_key(mut doc, "total_period")
+            prof_export.write_count(mut doc, dc.total_period)
+            std.json.end_object(mut doc)
+        },
+        None => std.json.builder_null(mut doc),
+    }
+
+    std.json.builder_field_array(mut doc, "groups")
+    for g in r.groups.rows {
+        std.json.begin_object(mut doc)
+        std.json.builder_field_str(mut doc, "kind", g.kind)
+        std.json.builder_field_str(mut doc, "outcome", g.outcome)
+        std.json.builder_field_opt_str(mut doc, "reason", g.reason)
+        std.json.builder_field_opt_str(mut doc, "target", g.target)
+        if !list.is_empty(g.features) {
+            std.json.builder_field_array(mut doc, "features")
+            for feat in g.features {
+                std.json.builder_string(mut doc, feat)
+            }
+            std.json.end_array(mut doc)
+        }
+        std.json.builder_key(mut doc, "static")
+        std.json.begin_object(mut doc)
+        std.json.builder_field_str(mut doc, "measurement_basis", "static")
+        std.json.builder_key(mut doc, "sites")
+        prof_export.write_count(mut doc, g.static_sites)
+        std.json.builder_key(mut doc, "count")
+        prof_export.write_count(mut doc, g.static_count)
+        if let Some(rc) = g.residual_cost {
+            std.json.builder_key(mut doc, "residual_cost")
+            write_residual_cost(mut doc, rc)
+        }
+        std.json.end_object(mut doc)
+
+        std.json.builder_key(mut doc, "dynamic")
+        match g.dynamic {
+            Some(dg) => {
+                std.json.begin_object(mut doc)
+                std.json.builder_field_str(mut doc, "measurement_basis", "dynamic")
+                std.json.builder_key(mut doc, "samples")
+                prof_export.write_count(mut doc, dg.samples)
+                std.json.builder_key(mut doc, "period")
+                prof_export.write_count(mut doc, dg.period)
+                std.json.builder_field_f64(mut doc, "share_pct", dg.share_pct)
+                std.json.end_object(mut doc)
+            },
+            None => std.json.builder_null(mut doc),
+        }
+
+        std.json.builder_field_array(mut doc, "sites")
+        for s in g.sample_sites {
+            std.json.begin_object(mut doc)
+            if let Some(dp) = s.def_path {
+                std.json.builder_field_str(mut doc, "def_path", dp)
+            }
+            if let Some(sym) = s.symbol {
+                std.json.builder_field_str(mut doc, "symbol", sym)
+            }
+            std.json.builder_field_str(mut doc, "file", s.file)
+            std.json.builder_key(mut doc, "line")
+            prof_export.write_count(mut doc, int.widen(s.line))
+            std.json.builder_key(mut doc, "col")
+            prof_export.write_count(mut doc, int.widen(s.col))
+            if let Some(sel) = s.selected {
+                std.json.builder_field_str(mut doc, "selected", sel)
+            }
+            std.json.end_object(mut doc)
+        }
+        std.json.end_array(mut doc)
+        std.json.end_object(mut doc)
+    }
+    std.json.end_array(mut doc)
+    prof_export.write_table_cap(mut doc, r.groups)
+    std.json.end_object(mut doc)
 }
