@@ -1,0 +1,229 @@
+// Allocate indices before lowering. Calls into the toolchain and generated
+// wrappers have no source sites in the package being measured.
+fn coverage_sites(
+    m: source.syntax.Module,
+    mut c: check.Checked,
+    package: u32,
+    mut p: coverage.Profile,
+) -> Result[List[String], String] {
+    let scope = view m.packages[int.widen(package)].id
+    if !list.contains(p.scope, scope) {
+        list.push(mut p.scope, clone(scope))
+    }
+    let mut keys: List[String] = []
+    let mut lines: List[List[u32]] = []
+    for i in 0u64 .. list.len(m.functions) {
+        let f = view m.functions[i]
+        if m.units[int.widen(f.unit)].package != package
+            || check.signature_only(f)
+            || f.generics.len != 0 {
+            continue
+        }
+        let name = check.def_path(m, i)
+        let at = source.syntax.token(m, f.name).span.start
+        let start: u64 = int.widen(at)
+        let end = source.lex.end(source.syntax.expr_span(m, f.body))
+        if end <= start {
+            continue
+        }
+        let src = coverage.digest(list.slice(m.source, start, end))
+        let (file, line, col) = check.source_position(m, mut lines, at)
+        let entry = "\(name)#e"
+        coverage.add_site(
+            mut p,
+            coverage.Site(
+                key: clone(entry),
+                definition: clone(name),
+                file: take file,
+                line,
+                col,
+                arm: "",
+                src: clone(src),
+            ),
+        )?
+        map.insert(mut c.coverage, f.body.index, list.len(keys))
+        list.push(mut keys, take entry)
+        let nodes = check.inspection_nodes(m, c, i)
+        for id in nodes.exprs {
+            let e = source.syntax.ExprId(index: id)
+            let (anchor, count) = match source.syntax.expr(m, e) {
+                If(condition: x, ..) | While(condition: x, ..) => (x, 1u64),
+                For(iter: it, ..) => match source.syntax.expr(m, it) {
+                    Interval(inclusive: true, ..) => (e, 2u64),
+                    _ => (e, 1u64),
+                },
+                Try(..) => (e, 1u64),
+                _ => continue,
+            }
+            let span = source.syntax.expr_span(m, anchor)
+            let (path, row, column) = check.source_position(m, mut lines, span.start)
+            let lo: u64 = int.widen(span.start)
+            if lo < start {
+                return Error("invalid coverage anchor")
+            }
+            map.insert(mut c.coverage, id, list.len(keys))
+            for ordinal in 0u64 .. count {
+                for arm in ["no", "yes"] {
+                    let key = "\(name)@\(lo - start)-\(source.lex.end(span) - start).\(ordinal):\(arm)"
+                    coverage.add_site(
+                        mut p,
+                        coverage.Site(
+                            key: clone(key),
+                            definition: clone(name),
+                            file: clone(path),
+                            line: row,
+                            col: column,
+                            arm: clone(arm),
+                            src: clone(src),
+                        ),
+                    )?
+                    list.push(mut keys, take key)
+                }
+            }
+        }
+    }
+    Ok(take keys)
+}
+
+// Use the normal selected-test checker, shell, grant admission and scheduler.
+// Coverage images never consult or populate the verdict or executable caches.
+fn covered_image(
+    launcher: Launcher,
+    run: driver.FrozenTests,
+    opts: driver.TestOptions,
+    mut profile: coverage.Profile,
+    mut keys: List[String],
+) -> Result[Prepared, PrepareError] waits {
+    let (mut input, _, shell) = source_input(launcher.toolchain, run.capture, run.member, true)?
+    if opts.native.engine != "direct" || opts.native.triple != standalone.shell_triple(shell) {
+        return Error(Compile("incompatible coverage launch plan"))
+    }
+    if opts.inputs.root_limit != None {
+        input.root_limit = opts.inputs.root_limit
+    }
+    if list.is_empty(run.names) || (run.cases && !list.is_empty(input.refusals)) {
+        return Error(CheckFailed("coverage requires executable tests"))
+    }
+    let mut m = read_target(input, shell)?
+    let entry = check.prepare_selected_tests(input, mut m, run.names, [])
+        ?=> |why| CheckFailed(clone(why.1))
+    let streams = entry.streams
+    worker_grant(streams, opts.native) ?=> |why| CheckFailed(clone(why))
+    let mut c = check.check_entry(mut m, Some(take entry))
+        ?=> |r| CheckFailed(driver_call.format_refusal(m, r))
+    c.worker_count = opts.native.workers
+    let grants = test_grants(launcher, m, mut c, input, run.names[0], opts.grants)?
+    if lower.task_root(c)
+        || lower.scoped_root(c)
+        || lower.host_exec(c)
+        || !list.is_empty(input.foreign)
+        || list.contains(opts.grants, "Stdout") {
+        return Error(CheckFailed(
+            "coverage requires a standalone test without stdout or foreign code",
+        ))
+    }
+    let rights = sealed_rights(m, c, input, run.directory, run.location, run.names[0])?
+    keys = coverage_sites(m, mut c, input.selected, mut profile) ?=> |why| Compile(clone(why))
+    let pin = standalone.Pin(
+        target: standalone.shell_target(shell),
+        shell_digest: Some(descriptor_pin()),
+        image_digest: None,
+        abi_digest: None,
+        entry_origin: None,
+        output_limit: 67108864,
+    )
+    let mut session = native.one_shot()
+    let data = standalone.compile_standalone(mut session, m, c, grants, shell, pin)
+        ?=> |fault| Compile(standalone.fault_text(fault))
+    let (take image, device, inode) = seal_run(data) ?=> prepare_exec
+    let mut images: List[HostFile] = list.new()
+    list.push(mut images, take image)
+    let mut fixtures: List[HeldFixture] = list.new()
+    match Prepared(
+        compiler: clone(launcher.compiler),
+        capture: standalone.sha256_bytes(run.capture),
+        streams,
+        invocation: Tests(clone(run.names), [], clone(opts)),
+        workspace: launcher.workspace,
+        argv: [argument(run.member) ?=> prepare_exec],
+        images: take images,
+        cases: None,
+        store: None,
+        device,
+        inode,
+        fixtures: take fixtures,
+        rights: take rights,
+    ) {
+        Ok(take p) => Ok(take p),
+        Error(_) => Error(Failed(Other(12))),
+    }
+}
+
+pub fn cover(
+    launcher: Launcher,
+    spec: driver.TestSpec,
+    mut profile: coverage.Profile,
+) -> Result[List[evaluator.test_report.TestResult], String] waits {
+    let opts = view spec.options
+    if opts.runs != evaluator.remote_test_client_plan.Once
+        || opts.inputs.laws
+        || opts.try_sends != None
+        || opts.link_only
+        || !list.is_empty(spec.fixtures) {
+        return Error(
+            "coverage requires ordinary executable tests without law observation or fixtures",
+        )
+    }
+    let mut rows: List[evaluator.test_report.TestResult] = []
+    let mut state = progress(0)
+    for run in spec.runs {
+        if !list.is_empty(run.names) {
+            let policy = map.get(run.groups, run.names[0])
+            for name in run.names {
+                if map.get(run.groups, name) != policy {
+                    return Error("coverage requires a single launch policy per member")
+                }
+            }
+        }
+        let mut keys: List[String] = []
+        let prepared = match covered_image(launcher, run, opts, mut profile, mut keys) {
+            Ok(take p) => take p,
+            Error(CheckFailed(take why)) | Error(Compile(take why)) => return Error(take why),
+            Error(_) => return Error("could not prepare coverage tests"),
+        }
+        let never = scoped fn() -> bool waits {
+            false
+        }
+        let Some(
+            mut results,
+        ) = run_suite_inner(
+            prepared,
+            run.names,
+            mut state,
+            spec.jobs,
+            spec.timeout_secs,
+            false,
+            never,
+        )
+            ?=> |_| "cannot execute coverage tests" else {
+            return Error("coverage interrupted")
+        }
+        for i in 0u64 .. list.len(results) {
+            if results[i].cause == Some("not_run") {
+                continue
+            }
+            let data = replace(mut results[i].stdout, [])
+            coverage.record(
+                mut profile,
+                keys,
+                results[i].name,
+                evaluator.test_report.succeeded(results[i]),
+                data,
+            )?
+        }
+        for take row in results {
+            list.push(mut rows, take row)
+        }
+    }
+    Ok(take rows)
+}

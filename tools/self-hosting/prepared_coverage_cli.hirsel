@@ -1,0 +1,168 @@
+fn saved_profile(d: Dir, path: String) -> Result[coverage.Profile, String] waits {
+    let raw = self_host.product_input(d, path, 67108864)?
+    let text = string.from_utf8(take raw) ?=> |_| "invalid profile encoding in \(path)"
+    Ok(coverage.read(text) ?=> |why| "\(path): \(why)")
+}
+
+fn write_profile(d: Dir, output: Option[String], p: coverage.Profile) -> Result[(), String] waits {
+    if let Some(path) = output {
+        let rel = self_host.product_output(d, path)?
+        let text = coverage.report(p, true, None)
+        self_host.atomic_write_rel(d, rel, string.as_bytes(text))?
+    }
+    Ok(())
+}
+
+fn coverage_command(
+    d: Dir,
+    t: Dir,
+    e: driver_call.Backend,
+    commands: List[table.Command],
+    request: parse.Request,
+    mut held: List[driver_call.HeldFixture],
+) -> Result[render.Output, String] waits {
+    let name = view commands[request.command].name
+    let json = parse.has_option(commands, request, "--json")
+    if name == "test" {
+        // Preserve the usual selection, impact expansion, grant and fixture checks.
+        let mut ordinary = clone(request)
+        ordinary.options = []
+        for opt in request.options {
+            let flag = view commands[request.command].options[opt.option].names[0]
+            if flag != "--coverage" && flag != "--coverage-out" && flag != "--coverage-base" {
+                list.push(mut ordinary.options, clone(opt))
+            }
+        }
+        let chosen = serve(d, t, e, commands, ordinary, mut held)
+        let spec = match take chosen {
+            Shown(take o) => return Ok(take o),
+            Handed(Selected(take spec)) => take spec,
+            _ => return Error("expected a test selection"),
+        }
+        let mut p = coverage.empty(spec.options.native.triple, spec.options.native.release)
+        let rows = prepared_run.cover(e, spec, mut p)?
+        let mut warnings = ""
+        let diff = match coverage_base(
+            d,
+            p,
+            flag_value(commands, request, "--coverage-base"),
+            json,
+        ) {
+            Ok(take value) => take value,
+            Error(why) => {
+                string.push(mut warnings, "hirsel: --coverage-base: \(why)\n")
+                None
+            },
+        }
+        if let Error(why) = write_profile(d, flag_value(commands, request, "--coverage-out"), p) {
+            string.push(mut warnings, "hirsel: --coverage-out: \(why)\n")
+        }
+        let summary = coverage.report(p, json, diff)
+        let operand = option.unwrap_or(clone(request.positional), ".")
+        let report = evaluator.test_report.native(rows, operand, spec.repro, json, None)
+        let ok = report.failed == 0 && report.timed_out == 0
+        let status = if ok {
+            0u8
+        } else {
+            1u8
+        }
+        if let evaluator.test_report.TextDiagnostics(text) = view report.diagnostics {
+            return Ok(render.Output(
+                status,
+                out: "\(report.rows)\(report.summary)\(text)\(summary)",
+                err: take warnings,
+            ))
+        }
+        let counts = "{\"passed\":\(report.passed),\"failed\":\(report.failed),\"timed_out\":\(report.timed_out),\"cached\":0,\"not_run\":\(report.not_run)}"
+        let result = "{\"impact_complete\":\(spec.delta.complete),\"passed\":\(ok),\"tests\":\(report.rows),\"summary\":\(counts),\"coverage\":\(summary)}"
+        if !ok {
+            let mut r = render.refusal_envelope(
+                "test",
+                "execute",
+                Class(Negative()),
+                "test_failed",
+                Refusal(),
+                clone(report.summary),
+                None,
+            )
+            let evaluator.test_report.Problems(take problems) = clone(report.diagnostics) else {
+                fail("expected test problems")
+            }
+            let mut issues: List[render.TestIssue] = []
+            for take problem in problems {
+                let issue = match take problem {
+                    evaluator.test_report.RefusalProblem(
+                        take text,
+                    ) => render.CaseFailure(take text),
+                    evaluator.test_report.ExecutionProblem(
+                        take key,
+                        take text,
+                        take site,
+                        take cause,
+                    ) => render.ExecutionFailure(
+                        code: take key,
+                        message: take text,
+                        position: take site,
+                        cause: take cause,
+                    ),
+                }
+                list.push(mut issues, take issue)
+            }
+            r.diagnostics = TestIssues(take issues)
+            r.result = take result
+            let mut answer = render.refused(r)
+            answer.err = take warnings
+            return Ok(take answer)
+        }
+        return Ok(render.Output(
+            status: 0,
+            out: "{\"v\":2,\"command\":\"test\",\"contract\":\"execute\",\"exit\":0,\"exit_class\":\"ok\",\"outcome\":{\"kind\":\"Passed\",\"effect\":\"none\"},\"result\":\(result),\"diagnostics\":[],\"error\":null,\"next\":[]}\n",
+            err: take warnings,
+        ))
+    }
+    let test = flag_value(commands, request, "--test")
+    if option.is_none(request.positional)
+        || (
+            name == "coverage diff" && (option.is_none(test) != (list.len(request.arguments) == 1))
+        ) {
+        return Ok(render.Output(
+            status: 2,
+            out: "",
+            err: "usage: hirsel \(commands[request.command].usage)\n",
+        ))
+    }
+    let first = option.unwrap(clone(request.positional))
+    for flag in ["--map", "--targets"] {
+        if parse.has_option(commands, request, flag) {
+            return Error("unsupported profile option \(flag)")
+        }
+    }
+    let mut profile = saved_profile(d, first)?
+    let text = if name == "coverage diff" {
+        if let Some(definition) = test {
+            coverage.test_difference(profile, definition, json)?
+        } else {
+            coverage.difference(profile, saved_profile(d, request.arguments[0])?, json)
+        }
+    } else {
+        for path in request.arguments {
+            coverage.merge(mut profile, saved_profile(d, path)?) ?=> |why| "\(path): \(why)"
+        }
+        let diff = coverage_base(d, profile, flag_value(commands, request, "--base"), json)?
+        write_profile(d, flag_value(commands, request, "-o"), profile)?
+        coverage.report(profile, json, diff)
+    }
+    Ok(render.Output(status: 0, out: "\(text)\n", err: ""))
+}
+
+fn coverage_base(
+    d: Dir,
+    p: coverage.Profile,
+    base: Option[String],
+    json: bool,
+) -> Result[Option[String], String] waits {
+    if let Some(path) = base {
+        return Ok(Some(coverage.difference(saved_profile(d, path)?, p, json)))
+    }
+    Ok(None)
+}

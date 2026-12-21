@@ -1,0 +1,483 @@
+// The profile owns keys, never compiler row numbers. Indices in an execution
+// stream and bits in a saved profile refer to that input's own site order.
+pub type Site: key {
+    key: String,
+    definition: String,
+    file: String,
+    line: u64,
+    col: u64,
+    arm: String,
+    src: String,
+}
+
+pub type Run {
+    name: String,
+    passed: bool,
+    hits: List[String],
+}
+
+pub type Profile {
+    target: String,
+    release: bool,
+    scope: List[String],
+    sites: Map[String, Site],
+    runs: Map[String, Run],
+}
+
+pub fn empty(target: String, release: bool) -> Profile {
+    Profile(target: clone(target), release, scope: [], sites: map.new(), runs: map.new())
+}
+
+pub fn digest(raw: Bytes) -> String {
+    let hex = pkg_archive_core.hex_of(std.sha256.hash(clone(raw)))
+    clone(string.slice(hex, 0, 16))
+}
+
+pub fn add_site(mut p: Profile, site: Site) -> Result[(), String] {
+    if let Some(old) = map.get(p.sites, site.key) {
+        if old != site {
+            return Error("different sources or placements for \(site.key)")
+        }
+    } else {
+        map.insert(mut p.sites, clone(site.key), clone(site))
+    }
+    Ok(())
+}
+
+pub fn add_run(mut p: Profile, take run: Run) -> Result[(), String] {
+    if map.contains(p.runs, run.name) {
+        return Error("same run twice: \(run.name)")
+    }
+    map.insert(mut p.runs, clone(run.name), take run)
+    Ok(())
+}
+
+pub fn record(
+    mut p: Profile,
+    keys: List[String],
+    name: String,
+    passed: bool,
+    data: Bytes,
+) -> Result[(), String] {
+    if list.len(data) % 8 != 0 {
+        return Error("incomplete coverage event")
+    }
+    let mut hits: List[String] = []
+    let mut seen: Map[u64, bool] = map.new()
+    for i in 0u64 .. list.len(data) / 8 {
+        let index: u64 = list.word_le(data, 8 * i)
+        if index >= list.len(keys) {
+            return Error("unknown coverage site")
+        }
+        if !map.contains(seen, index) {
+            map.insert(mut seen, index, true)
+            list.push(mut hits, clone(keys[index]))
+        }
+    }
+    if passed && !list.contains(hits, "\(name)#e") {
+        return Error("missing coverage entry for \(name)")
+    }
+    add_run(mut p, Run(name: clone(name), passed, hits: take hits))
+}
+
+fn sorted[V](rows: Map[String, V]) -> List[String] {
+    let mut keys: List[String] = []
+    for (name, _) in rows {
+        list.push(mut keys, clone(name))
+    }
+    list.sort_ordered(mut keys)
+    take keys
+}
+
+fn selection(p: Profile) -> String {
+    let mut encoded: Bytes = []
+    for name in sorted(p.runs) {
+        list.put_word_le(mut encoded, string.byte_len(name))
+        list.append(mut encoded, string.as_bytes(name))
+        list.put_word_le(mut encoded, 0u64)
+    }
+    digest(encoded)
+}
+
+fn q(s: String) -> String {
+    compiler_flags_core.quote_json(s)
+}
+
+fn array(values: List[String]) -> String {
+    let mut out = "["
+    string.join(mut out, values, ",")
+    string.push(mut out, "]")
+    take out
+}
+
+fn strings(values: List[String]) -> String {
+    let mut rows: List[String] = []
+    for value in values {
+        list.push(mut rows, q(value))
+    }
+    array(rows)
+}
+
+fn bit(i: u64) -> u8 {
+    1u8 << int.truncate(i % 8)
+}
+
+fn bitset(index: Map[String, u64], hits: List[String]) -> String {
+    let mut raw: Bytes = []
+    for _ in 0u64 .. (map.len(index) + 7) / 8 {
+        list.push(mut raw, 0u8)
+    }
+    for key in hits {
+        let i = option.unwrap(map.get(index, key))
+        raw[i / 8] = raw[i / 8] | bit(i)
+    }
+    let mut out = ""
+    std.base64.encode(mut out, raw)
+    take out
+}
+
+fn counts(p: Profile) -> Map[String, (u64, u64)] {
+    let mut result: Map[String, (u64, u64)] = map.new()
+    for (_, run) in p.runs {
+        for key in run.hits {
+            let (yes, no) = map.get_or(result, key, (0u64, 0u64))
+            map.insert(
+                mut result,
+                clone(key),
+                if run.passed {
+                    (yes + 1, no)
+                } else {
+                    (yes, no + 1)
+                },
+            )
+        }
+    }
+    take result
+}
+
+fn totals(reached: u64, total: u64) -> String {
+    "{\"reached\":\(reached),\"total\":\(total)}"
+}
+
+pub fn report(p: Profile, json: bool, diff: Option[String]) -> String {
+    let keys = sorted(p.sites)
+    let mut index: Map[String, u64] = map.new()
+    let mut sites: List[String] = []
+    let mut functions: List[String] = []
+    let mut tests: List[String] = []
+    let mut uncovered: List[String] = []
+    let mut lines = ""
+    let mut entered = 0u64
+    let mut taken = 0u64
+    let hits = counts(p)
+    for i in 0u64 .. list.len(keys) {
+        let key = view keys[i]
+        map.insert(mut index, clone(key), i)
+        let s = option.unwrap(map.get(p.sites, key))
+        let (passed, failed) = map.get_or(hits, key, (0u64, 0u64))
+        let entry = s.arm == ""
+        let place = "\"definition\":\(q(s.definition)),\"file\":\(q(s.file)),\"line\":\(s.line),\"col\":\(s.col)"
+        let kind = if entry {
+            list.push(
+                mut functions, "{\(place),\"src\":\(q(s.src)),\"entered_runs\":\(passed + failed)}",
+            )
+            if passed + failed != 0 {
+                entered += 1
+            }
+            "\"kind\":\"entry\""
+        } else {
+            if passed + failed != 0 {
+                taken += 1
+            }
+            "\"kind\":\"arm\",\"arm\":\(q(s.arm)),\"function\":\(q(s.definition))"
+        }
+        let site = "\"site\":\(q(key)),\(kind),\(place)"
+        list.push(mut sites, "{\(site),\"passed_runs\":\(passed),\"failed_runs\":\(failed)}")
+        if passed + failed == 0 {
+            let state = if entry {
+                "never entered"
+            } else if map.contains(hits, "\(s.definition)#e") {
+                "arm not taken"
+            } else {
+                "function not entered"
+            }
+            list.push(mut uncovered, "{\(site),\"state\":\(q(state))}")
+            string.push(mut lines, "  \(s.file):\(s.line):\(s.col) \(key) \(state)\n")
+        }
+    }
+    let nf = list.len(functions)
+    let na = list.len(keys) - nf
+    if !json {
+        return "coverage: functions \(entered)/\(nf), arms \(taken)/\(na)\n\(lines)\(option.unwrap_or(clone(diff), ""))"
+    }
+    let mut failures = 0u64
+    for name in sorted(p.runs) {
+        let run = option.unwrap(map.get(p.runs, name))
+        let failed = if run.passed {
+            0u64
+        } else {
+            1u64
+        }
+        failures += failed
+        list.push(
+            mut tests, "{\"definition\":\(q(name)),\"build\":0,\"seeds\":[null],\"runs\":1,\"failed_runs\":\(failed),\"reached\":\(q(bitset(index, run.hits)))}",
+        )
+    }
+    let n = list.len(tests)
+    let extra = match diff {
+        Some(d) => ",\"diff\":\(d)",
+        None => ""
+    }
+    let build = "{\"engine\":\"direct\",\"optimize\":\(p.release),\"target\":\(q(p.target))}"
+    let run_info = "\"selection\":{\"tests\":\(n),\"runs\":\(n),\"digest\":\(q(selection(p)))},\"runs\":\(n),\"failed_runs\":\(failures),\"unobserved_runs\":0"
+    let total = "{\"functions\":\(totals(entered, nf)),\"arms\":\(totals(taken, na)),\"unreferenced\":0}"
+    "{\"hirsel_coverage\":3,\"builds\":[\(build)],\"scope\":\(strings(p.scope)),\(run_info),\"totals\":\(total),\"functions\":\(array(functions)),\"sites\":\(array(sites)),\"tests\":\(array(tests)),\"uncovered\":\(array(uncovered)),\"unreferenced\":[]\(extra)}"
+}
+
+pub fn difference(base: Profile, current: Profile, json: bool) -> String {
+    let before = counts(base)
+    let after = counts(current)
+    let mut changed: Map[String, bool] = map.new()
+    let mut gained: List[String] = []
+    let mut lost: List[String] = []
+    let mut n = 0u64
+    let mut m = 0u64
+    for (key, site) in current.sites {
+        if let Some(old) = map.get(base.sites, key) && old.src != site.src {
+            map.insert(mut changed, clone(site.definition), true)
+        }
+    }
+    for key in sorted(before) {
+        let site = option.unwrap(map.get(base.sites, key))
+        if !map.contains(changed, site.definition) {
+            n += 1
+            if !map.contains(after, key) {
+                list.push(mut lost, clone(key))
+            }
+        }
+    }
+    for key in sorted(after) {
+        let site = option.unwrap(map.get(current.sites, key))
+        if !map.contains(changed, site.definition) {
+            m += 1
+            if !map.contains(before, key) {
+                list.push(mut gained, clone(key))
+            }
+        }
+    }
+    let id = selection(base)
+    let different = id != selection(current)
+    if json {
+        return "{\"base\":\(q(id)),\"selection_changed\":\(different),\"reached\":{\"before\":\(n),\"after\":\(m)},\"gained\":\(strings(gained)),\"lost\":\(strings(lost)),\"changed_functions\":\(strings(sorted(changed)))}"
+    }
+    let mut text = "coverage: \(n) -> \(m) sites\n"
+    if different {
+        string.push(mut text, "selection differs\n")
+    }
+    for k in gained {
+        string.push(mut text, "+ \(k)\n")
+    }
+    for k in lost {
+        string.push(mut text, "- \(k)\n")
+    }
+    for k in sorted(changed) {
+        string.push(mut text, "changed \(k)\n")
+    }
+    take text
+}
+
+fn read_doc(doc: std.json.Json) -> Result[Profile, String] {
+    let bad = "invalid coverage profile"
+    if std.json.u64_field(doc, "hirsel_coverage") ?=> |_| "missing coverage version" != 3 {
+        return Error("unsupported coverage version")
+    }
+    let builds = std.json.array_field(doc, "builds") ?=> |_| clone(bad)
+    if std.json.array_len(builds) != Some(1u64) {
+        return Error("expected a single Direct build")
+    }
+    let build = option.unwrap(std.json.array_get(builds, 0))
+    let engine = std.json.text_field(build, "engine") ?=> |_| clone(bad)
+    if engine != "direct" {
+        return Error("expected a Direct profile")
+    }
+    let target = std.json.text_field(build, "target") ?=> |_| clone(bad)
+    let release = std.json.bool_field(build, "optimize") ?=> |_| clone(bad)
+    let mut profile = empty(target, release)
+    let scopes = std.json.array_field(doc, "scope") ?=> |_| clone(bad)
+    for i in 0u64 .. option.unwrap(std.json.array_len(scopes)) {
+        let Some(name) = std.json.as_text(option.unwrap(std.json.array_get(scopes, i))) else {
+            return Error(clone(bad))
+        }
+        list.push(mut profile.scope, clone(name))
+    }
+    let mut sources: Map[String, String] = map.new()
+    let functions = std.json.array_field(doc, "functions") ?=> |_| clone(bad)
+    for i in 0u64 .. option.unwrap(std.json.array_len(functions)) {
+        let row = option.unwrap(std.json.array_get(functions, i))
+        let name = std.json.text_field(row, "definition") ?=> |_| clone(bad)
+        let src = std.json.text_field(row, "src") ?=> |_| clone(bad)
+        if map.contains(sources, name) {
+            return Error("duplicate function")
+        }
+        map.insert(mut sources, take name, take src)
+    }
+    let sites = std.json.array_field(doc, "sites") ?=> |_| clone(bad)
+    let n = option.unwrap(std.json.array_len(sites))
+    let mut expected: List[(u64, u64)] = []
+    let mut keys: List[String] = []
+    for i in 0u64 .. n {
+        let row = option.unwrap(std.json.array_get(sites, i))
+        let key = std.json.text_field(row, "site") ?=> |_| clone(bad)
+        let definition = std.json.text_field(row, "definition") ?=> |_| clone(bad)
+        let Some(src) = map.get(sources, definition) else {
+            return Error("missing function")
+        }
+        let kind = std.json.text_field(row, "kind") ?=> |_| clone(bad)
+        let arm = if kind == "entry" && key == "\(definition)#e" {
+            ""
+        } else if kind == "arm" && string.starts_with(key, "\(definition)@") {
+            let edge = std.json.text_field(row, "arm") ?=> |_| clone(bad)
+            if (edge != "no" && edge != "yes") || !string.ends_with(key, ":\(edge)") {
+                return Error("invalid coverage arm")
+            }
+            take edge
+        } else {
+            return Error("invalid coverage site")
+        }
+        if map.contains(profile.sites, key) {
+            return Error("duplicate site")
+        }
+        let file = std.json.text_field(row, "file") ?=> |_| clone(bad)
+        let line = std.json.u64_field(row, "line") ?=> |_| clone(bad)
+        let col = std.json.u64_field(row, "col") ?=> |_| clone(bad)
+        add_site(
+            mut profile,
+            Site(
+                key: clone(key),
+                definition: take definition,
+                file: take file,
+                line,
+                col,
+                arm: take arm,
+                src: clone(src),
+            ),
+        )?
+        list.push(mut keys, take key)
+        let passed = std.json.u64_field(row, "passed_runs") ?=> |_| clone(bad)
+        let failed = std.json.u64_field(row, "failed_runs") ?=> |_| clone(bad)
+        list.push(mut expected, (passed, failed))
+    }
+    let tests = std.json.array_field(doc, "tests") ?=> |_| clone(bad)
+    let mut failures = 0u64
+    for i in 0u64 .. option.unwrap(std.json.array_len(tests)) {
+        let row = option.unwrap(std.json.array_get(tests, i))
+        let name = std.json.text_field(row, "definition") ?=> |_| clone(bad)
+        let failed = std.json.u64_field(row, "failed_runs") ?=> |_| clone(bad)
+        let runs = std.json.u64_field(row, "runs") ?=> |_| clone(bad)
+        let id = std.json.u64_field(row, "build") ?=> |_| clone(bad)
+        let seeds = std.json.array_field(row, "seeds") ?=> |_| clone(bad)
+        if runs != 1 || failed > 1 || id != 0 || std.json.array_len(seeds) != Some(1u64) {
+            return Error("expected one unseeded run per test")
+        }
+        let Null = option.unwrap(std.json.array_get(seeds, 0)) else {
+            return Error("expected an unseeded run")
+        }
+        failures += failed
+        let text = std.json.text_field(row, "reached") ?=> |_| clone(bad)
+        let mut raw: Bytes = []
+        if !std.base64.decode(mut raw, string.as_bytes(text)) || list.len(raw) != (n + 7) / 8 {
+            return Error("invalid reach bitset")
+        }
+        let mut hits: List[String] = []
+        for j in 0u64 .. list.len(raw) * 8 {
+            if raw[j / 8] & bit(j) != 0 {
+                if j >= n {
+                    return Error("invalid reach padding")
+                }
+                list.push(mut hits, clone(keys[j]))
+            }
+        }
+        add_run(mut profile, Run(name: take name, passed: failed == 0, hits: take hits))?
+    }
+    let runs = std.json.u64_field(doc, "runs") ?=> |_| clone(bad)
+    let failed = std.json.u64_field(doc, "failed_runs") ?=> |_| clone(bad)
+    let missing = std.json.u64_field(doc, "unobserved_runs") ?=> |_| clone(bad)
+    if runs != map.len(profile.runs) || failed != failures || missing != 0 {
+        return Error("inconsistent run totals")
+    }
+    let actual = counts(profile)
+    for i in 0u64 .. n {
+        if map.get_or(actual, keys[i], (0u64, 0u64)) != expected[i] {
+            return Error("inconsistent site counts for \(keys[i])")
+        }
+    }
+    Ok(take profile)
+}
+
+pub fn read(raw: String) -> Result[Profile, String] {
+    region r {
+        let doc = std.json.parse(r, raw) ?=> |_| "invalid profile JSON"
+        read_doc(doc)
+    }
+}
+
+pub fn merge(mut left: Profile, right: Profile) -> Result[(), String] {
+    if left.target != right.target || left.release != right.release {
+        return Error("coverage builds do not match")
+    }
+    for (_, site) in right.sites {
+        add_site(mut left, site)?
+    }
+    for (_, run) in right.runs {
+        add_run(mut left, clone(run))?
+    }
+    for name in right.scope {
+        if !list.contains(left.scope, name) {
+            list.push(mut left.scope, clone(name))
+        }
+    }
+    list.sort_ordered(mut left.scope)
+    Ok(())
+}
+
+pub fn test_difference(p: Profile, name: String, json: bool) -> Result[String, String] {
+    if !map.contains(p.runs, name) {
+        return Error("no coverage for test \(name)")
+    }
+    let mut selected: Map[String, bool] = map.new()
+    let mut rest: Map[String, bool] = map.new()
+    for (test, run) in p.runs {
+        for key in run.hits {
+            if test == name {
+                map.insert(mut selected, clone(key), true)
+            } else {
+                map.insert(mut rest, clone(key), true)
+            }
+        }
+    }
+    let mut others: List[String] = []
+    let mut only: List[String] = []
+    for key in sorted(rest) {
+        if !map.contains(selected, key) {
+            list.push(mut others, clone(key))
+        }
+    }
+    for key in sorted(selected) {
+        if !map.contains(rest, key) {
+            list.push(mut only, clone(key))
+        }
+    }
+    if json {
+        return Ok(
+            "{\"test\":\(q(name)),\"others_only\":\(strings(others)),\"test_only\":\(strings(only))}",
+        )
+    }
+    let mut out = "others against \(name)  +\(list.len(others)) sites, -\(list.len(only))\n"
+    for key in others {
+        string.push(mut out, "  + \(key)\n")
+    }
+    for key in only {
+        string.push(mut out, "  - \(key)\n")
+    }
+    Ok(take out)
+}
