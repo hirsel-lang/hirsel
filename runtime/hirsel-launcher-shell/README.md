@@ -283,7 +283,7 @@ A passing refusal law only verifies the absence of unauthorized effects.
 
 | Positive case | Isolated test double | Required authority |
 | --- | --- | --- |
-| Select the active or named private context for list and revoke | Temporary context tree with trusted and untrusted owner, mode and symlink cases | Read private `contexts.json` through verified ancestors and bind its local state and catalog pin |
+| **Supported and verified on Linux** — active or named local context for operator list and revoke | `--contexts OUT` runs the prepared CLI and a pinned test client in an isolated tree, including changed pins and replaced state directories | `startup_image` slot 26 reads private `contexts.json` (0700 directories, 0600 single-link file, no symlinks) and returns only state and catalog pin. `issue_piped` slot 16 mode 6 checks the pin and held directory identity before launching `fleet_ask`. No home grant. |
 | `host pair` and `up --invitation` | Disposable pairing peer and an exclusive output directory with a pre-existing-file case | Dedicated `launcher-pair.sock` connection and exclusive private invitation creation |
 | Activate host or runner units and verify the service | Recording systemd and account-manager doubles with a simulated main PID | Scoped unit activation, account management for the runner and service liveness checks |
 | Join, restart a joined host and apply enrollment on readiness | Disposable enrollment responder and restartable temporary custody store | Authenticated enrollment, durable private write and verified reread of the joined Fleet link |
