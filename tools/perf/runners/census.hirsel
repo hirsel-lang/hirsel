@@ -952,6 +952,185 @@ pub fn vaddr_of(segs: List[Segment], offset: u64) -> Option[u64] {
     None
 }
 
+// ---- compiler move evidence ---------------------------------------------------------------
+
+/// What the x86-64 Direct backend says a frame or register move is, from the traffic of
+/// `hirsel build --report-frames --json`: a spill to or reload from an allocator home, another
+/// frame-slot store or load, fixed entry, call or return work (`Abi`), a narrow transfer
+/// (`Width`), a register copy, or a copy of a value the destination already holds.
+pub type Move: key = Spill | Reload | FrameStore | FrameLoad | Abi | Width | CopyMove | Redundant
+
+pub fn moves() -> List[Move] {
+    [Spill, Reload, FrameStore, FrameLoad, Abi, Width, CopyMove, Redundant]
+}
+
+/// The traffic field naming each move.
+pub fn move_name(m: Move) -> String {
+    match m {
+        Spill => string.from("spills"),
+        Reload => string.from("reloads"),
+        FrameStore => string.from("frame_stores"),
+        FrameLoad => string.from("frame_loads"),
+        Abi => string.from("abi"),
+        Width => string.from("width"),
+        CopyMove => string.from("copies"),
+        Redundant => string.from("redundant"),
+    }
+}
+
+fn move_index(m: Move) -> u64 {
+    match m {
+        Spill => 0u64,
+        Reload => 1u64,
+        FrameStore => 2u64,
+        FrameLoad => 3u64,
+        Abi => 4u64,
+        Width => 5u64,
+        CopyMove => 6u64,
+        Redundant => 7u64,
+    }
+}
+
+/// One move the compiler placed at image address `at`.
+pub type Placed: key {
+    at: u64,
+    move: Move
+}
+
+fn offsets(frame: std.json.Json, key: String) -> Result[List[u64], String] {
+    let Some(xs) = std.json.field(frame, key) else {
+        return Error("traffic field \(key) is missing")
+    }
+    let Some(n) = std.json.array_len(xs) else {
+        return Error("traffic field \(key) is not an array")
+    }
+    let mut out: List[u64] = list.new()
+    for i in 0u64 .. n {
+        let Some(x) = std.json.array_get(xs, i) else {
+            return Error("traffic field \(key) is not an array")
+        }
+        let Some(v) = std.json.as_u64(x) else {
+            return Error("traffic field \(key) holds a non-offset")
+        }
+        list.push(mut out, v)
+    }
+    Ok(take out)
+}
+
+/// The moves a frame report records, at image addresses in order. The report must name the
+/// measured image: `result.native.identity` is its SHA-256, given here as `image_hex`. Each
+/// traffic offset is relative to its frame's `file_offset`; one that no executable segment maps,
+/// or an address given two classes, refuses the report. Frames without traffic (no Direct code)
+/// contribute nothing.
+pub fn frame_moves(
+    json: String,
+    image_hex: String,
+    segs: List[Segment],
+) -> Result[List[Placed], String] {
+    let mut out: List[Placed] = list.new()
+    region r {
+        let Ok(doc) = std.json.parse(r, json) else {
+            return Error(string.from("the frame report is not JSON"))
+        }
+        let Some(result) = std.json.field(doc, "result") else {
+            return Error(string.from("the frame report has no result"))
+        }
+        let Some(native) = std.json.field(result, "native") else {
+            return Error(string.from("the frame report names no native image"))
+        }
+        let Ok(identity) = std.json.text_field(native, "identity") else {
+            return Error(string.from("the frame report's image has no identity"))
+        }
+        if identity != image_hex {
+            return Error("the frame report is for image \(identity), not the measured \(image_hex)")
+        }
+        let Some(frames) = std.json.field(result, "frames") else {
+            return Error(string.from(
+                "the frame report lists no frames; build with --report-frames",
+            ))
+        }
+        let Some(n) = std.json.array_len(frames) else {
+            return Error(string.from("frames are not an array"))
+        }
+        for i in 0u64 .. n {
+            let Some(frame) = std.json.array_get(frames, i) else {
+                return Error(string.from("frames are not an array"))
+            }
+            let Some(t) = std.json.field(frame, "traffic") else {
+                continue
+            }
+            let Ok(base) = std.json.u64_field(t, "file_offset") else {
+                return Error(string.from("traffic has no file_offset"))
+            }
+            for m in moves() {
+                for o in offsets(t, move_name(m))? {
+                    let Some(fo) = int.checked_add(base, o) else {
+                        return Error("move offset \(o) past \(base) leaves the address space")
+                    }
+                    let Some(v) = vaddr_of(segs, fo) else {
+                        return Error("move at file offset \(fo) is outside the image's code")
+                    }
+                    list.push(mut out, Placed(at: v, move: m))
+                }
+            }
+        }
+    }
+    list.sort(mut out, by_at)
+    let mut i = 1u64
+    while i < list.len(out) {
+        if out[i - 1u64].at == out[i].at {
+            return Error("address \(out[i].at) is given two moves")
+        }
+        i += 1u64
+    }
+    Ok(take out)
+}
+
+fn by_at(a: Placed, b: Placed) -> Order {
+    if a.at < b.at {
+        Less
+    } else if a.at > b.at {
+        Greater
+    } else {
+        Equal
+    }
+}
+
+fn move_at(ms: List[Placed], v: u64) -> Option[Move] {
+    let mut lo = 0u64
+    let mut hi = list.len(ms)
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if ms[mid].at < v {
+            lo = mid + 1u64
+        } else if ms[mid].at > v {
+            hi = mid
+        } else {
+            return Some(ms[mid].move)
+        }
+    }
+    None
+}
+
+/// Static moves per class in `moves()` order, and how many lie where the listing shows no
+/// stack access or register copy (a disagreement between the report and the listing).
+pub fn move_counts(img: Image, ms: List[Placed]) -> (List[u64], u64) {
+    let mut by = zeros(8u64)
+    let mut unmarked = 0u64
+    for p in ms {
+        by[move_index(p.move)] += 1u64
+        match class_at(img.marks, p.at) {
+            Some(StackStore) => (),
+            Some(StackLoad) => (),
+            Some(Copy) => (),
+            _ => {
+                unmarked += 1u64
+            },
+        }
+    }
+    (take by, unmarked)
+}
+
 // ---- sampled evidence ---------------------------------------------------------------------
 
 /// One event's samples over the image: the weight, how many attributed samples landed on each
@@ -969,7 +1148,8 @@ pub type Tally: key {
     stack_by_cause: List[u64],
     copies_by_cause: List[u64],
     stack_by_func: List[u64],
-    copies_by_func: List[u64]
+    copies_by_func: List[u64],
+    by_move: List[u64]
 }
 
 /// What `perf report --stats` and the `perf report --stdio` header say about a recording:
@@ -1093,6 +1273,7 @@ pub fn tally(
     segs: List[Segment],
     img: Image,
     syms: Symbols,
+    ms: List[Placed],
 ) -> Result[Tally, String] {
     let rec = recording(meta)?
     let mut by_func = zeros(list.len(img.funcs))
@@ -1102,6 +1283,7 @@ pub fn tally(
     let mut stack_by_cause = zeros(6u64)
     let mut copies_by_cause = zeros(6u64)
     let mut runtime = 0u64
+    let mut by_move = zeros(8u64)
     let mut event: Option[String] = None
     let mut period = 0u64
     let mut samples = 0u64
@@ -1159,6 +1341,9 @@ pub fn tally(
         if closure_body(img.funcs[f]) {
             closures += 1u64
         }
+        if let Some(mv) = move_at(ms, v) {
+            by_move[move_index(mv)] += 1u64
+        }
         let Some(m) = mark_at(img.marks, v) else {
             continue
         }
@@ -1208,6 +1393,7 @@ pub fn tally(
         copies_by_cause: take copies_by_cause,
         stack_by_func: take stack_by_func,
         copies_by_func: take copies_by_func,
+        by_move: take by_move,
     ))
 }
 
@@ -1255,7 +1441,7 @@ pub const NO_SPILL_RECORD: String =
     "disassembly alone cannot identify allocator homes. For x86-64 Direct, match hirsel build --report-frames --json result.native.identity to the image digest and use result.frames[].traffic.spill_displacements"
 
 pub const NO_MOVE_RECORD: String =
-    "the Direct backend records no copy provenance: shape alone cannot tell a copy an allocator could coalesce from one that joins two live values"
+    "disassembly alone cannot tell a copy of a value the destination already holds from one that joins two live values. For x86-64 Direct, pass the image's hirsel build --report-frames --json report as --frames"
 
 pub const NO_SYMTAB: String =
     "the image and its debug file carry no symbol table, so native code outside the debug ranges has no function names"
@@ -1289,13 +1475,15 @@ fn hex_text(n: u64) -> String {
 
 /// The census of one workload: static cells from the image, exact cells from the counts and
 /// sampled cells from each recording, plus a gap for every metric no instrument here observes.
-/// `syms` is None when no symbol table was read; runtime code is then a gap. Each recording
-/// reports its `top` hottest runtime symbols.
+/// `syms` is None when no symbol table was read; runtime code is then a gap. `ms` is None when
+/// no frame report was read; spills and removable copies are then gaps. Each recording reports
+/// its `top` hottest runtime symbols.
 pub fn census(
     pins: model.census.Pins,
     workload: String,
     img: Image,
     syms: Option[Symbols],
+    ms: Option[List[Placed]],
     counts: List[host.counters.Count],
     tallies: List[Tally],
     top: u64,
@@ -1314,8 +1502,6 @@ pub fn census(
         cell(Spills, Counted("stack_loads", t.stack_loads)),
         cell(Spills, Counted("register_copies", t.copies)),
         cell(Spills, Gap("stack_executions", NO_SITE_COUNTS)),
-        cell(Spills, Gap("true_spills", NO_SPILL_RECORD)),
-        cell(Spills, Gap("redundant_moves", NO_MOVE_RECORD)),
         cell(Captures, Counted("closure_bodies", closure_bodies(img))),
         cell(Captures, Gap("env_allocations", NO_ENV_KIND)),
     ]
@@ -1323,6 +1509,22 @@ pub fn census(
         let i = cause_index(c)
         list.push(mut cells, cell(Spills, Counted("stack/\(cause_name(c))", stack_static[i])))
         list.push(mut cells, cell(Spills, Counted("copies/\(cause_name(c))", copies_static[i])))
+    }
+    match ms {
+        Some(placed) => {
+            let (by, unmarked) = move_counts(img, placed)
+            for m in moves() {
+                list.push(
+                    mut cells,
+                    cell(Spills, Counted("moves/\(move_name(m))", by[move_index(m)])),
+                )
+            }
+            list.push(mut cells, cell(Spills, Counted("moves/unmarked", unmarked)))
+        },
+        None => {
+            list.push(mut cells, cell(Spills, Gap("true_spills", NO_SPILL_RECORD)))
+            list.push(mut cells, cell(Spills, Gap("redundant_moves", NO_MOVE_RECORD)))
+        },
     }
     match syms {
         Some(s) => {
@@ -1367,6 +1569,21 @@ pub fn census(
                 mut cells,
                 cell(Spills, Sampled(w, Hirsel, "copies/\(cause_name(c))", tl.copies_by_cause[i])),
             )
+        }
+        if option.is_some(ms) {
+            for m in moves() {
+                list.push(
+                    mut cells,
+                    cell(
+                        Spills,
+                        Sampled(
+                            clone(tl.weight),
+                            Hirsel, "moves/\(move_name(m))",
+                            tl.by_move[move_index(m)],
+                        ),
+                    ),
+                )
+            }
         }
         if let Some(s) = syms {
             list.push(
