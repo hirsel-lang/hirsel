@@ -1,0 +1,62 @@
+# Git safety checks
+
+Run from the repository root with the toolchain pinned in `tools/lean` and
+the TLC jar used by [the formal checks](../gate/check/README.md).
+
+```sh
+lean +"$(cat tools/lean/lean-toolchain)" proofs/git/TreeEdit.lean
+lean +"$(cat tools/lean/lean-toolchain)" proofs/git/Delta.lean
+cd proofs/git
+java -cp ~/.local/opt/fleet-formal/tla2tools-1.8.0.jar tlc2.TLC -workers 2 -noGenerateSpecTE -config Publication.cfg Publication.tla
+```
+
+`Git.Delta.Apply` relates the entire input to a sequence of instructions
+and the emitted bytes. The two size fields each have 64 bits available.
+`prefixBound` proves that every accepted prefix stays within the target,
+each copy is complete, and both input consumption and output growth bound
+instruction count. `applied` includes the headers and caller's output cap.
+The model uses natural numbers and the same remaining-length checks as a
+bounded implementation. It assumes the input and base fit in memory.
+
+`Git.untouchedBatch` compares the whole subtree, including its mode and
+ID, at any path incomparable by component prefix with every edit. Rebuilding
+may prune empty directories. The ID width and parent calculation are
+arbitrary. The proof assumes a validated tree and applicable edits. Neither
+Lean development establishes a refinement from the executable.
+
+## One loose proposal ref
+
+Two writers A and B have distinct intended commits and both expect the
+base, or A expects a stale ID. The initial lock is absent or foreign.
+Persisting a commit covers its entire object closure. Rename replaces the
+whole ref and releases the lock. File sync protects the bytes and parent
+sync protects the name. An unsynced rename may survive or disappear.
+The check allows one process interruption and one power loss in either
+order, including loss of a reply. An orphaned lock can block all progress.
+A retry observing its intended ID syncs the parent before success.
+The old ID permits another attempt and a different ID means conflict.
+
+The four initial states reach 1,081 distinct states at depth 19.
+The model checks safety only. It excludes unrelated ref mutations,
+change-away-and-back detection, object collection and multi-ref updates.
+The durability assumptions require separate filesystem checks.
+
+### Counterexamples
+
+Substitute each `Publication<guard>Negative.cfg` in the TLC command.
+Each check must exit 12 with the named invariant violation. These are
+action traces from TLC. Unless specified, start unlocked with both writers
+expecting base. Actions belong to A unless prefixed with B.
+`stage` abbreviates Persist, Acquire, Check, Write, SyncFile in order.
+A disabled operation keeps its place in the trace and omits its effect.
+
+| Guard | Trace | Violation |
+|---|---|---|
+| Objects | stage, Rename | Reachable. A is visible before its objects exist. |
+| Exclusive | Foreign lock present. stage, B.Persist, B.Acquire, B.Check, Rename, B.Write, B.SyncFile, B.Rename | Conditional. Both passed the check against base and B replaced A. |
+| Expected | A expects old. stage, Rename | Conditional. A replaced base despite its stale expectation. |
+| Atomic | stage, Rename | Intact. Readers see a partial ref. |
+| File | stage, Rename, PowerLoss keeping A's name | Intact. The file contents are lost. |
+| Parent | stage, Rename, SyncParent, Reply | Acknowledged. Base is still the durable ref. |
+| Recovery | stage, Rename, Interrupt, Reconcile, SyncParent, Reply | Acknowledged. Seeing A after restart did not make it durable. |
+| Blind | stage, Rename, PowerLoss keeping A, Reconcile, Acquire, Check | Reconciled. Repeating the conditional write reported a conflict with A's own commit. |
