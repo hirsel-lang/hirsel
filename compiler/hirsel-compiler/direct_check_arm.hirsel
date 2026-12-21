@@ -46,8 +46,8 @@ type Facts {
     test: u64,
     kept: u64,
     closing: u64,
-    floats: List[u64],
-    bits: List[u64],
+    floats: Inline[u64, 8],
+    bits: Inline[u64, 8],
     quad: Option[(u8, u64, u64)],
     copies: Copies
 }
@@ -77,12 +77,8 @@ fn arm_constant(c: Arm, name: u64) -> Option[u64] {
 
 fn forget_floats(mut f: Facts) {
     f.quad = None
-    ir.clear(mut f.floats)
-    ir.clear(mut f.bits)
-    for _ in 0u64 .. FLOATS {
-        ir.push(mut f.floats, UNKNOWN)
-        ir.push(mut f.bits, 0)
-    }
+    // A bits entry is readable only after a BITS write in this instruction.
+    f.floats = [UNKNOWN; 8]
 }
 
 // The float an `fmov` immediate stands for, from the manual's VFPExpandImm.
@@ -272,12 +268,14 @@ fn arm_join(mut c: Arm, to: u64, s: List[u64]) {
         c.changed = true
         return
     }
+    let mut lowered = false
     for i in 0u64 .. c.locs {
         let old = c.states[base + i]
+        if old == UNKNOWN || old == s[i] {
+            continue
+        }
         let new = if old == TOP {
             s[i]
-        } else if old == s[i] {
-            old
         } else if status_like(old) && status_like(s[i]) {
             MAYBE
         } else {
@@ -285,9 +283,12 @@ fn arm_join(mut c: Arm, to: u64, s: List[u64]) {
         }
         if new != old {
             c.states[base + i] = new
-            c.dirty[to] = true
-            c.changed = true
+            lowered = true
         }
+    }
+    if lowered {
+        c.dirty[to] = true
+        c.changed = true
     }
 }
 
@@ -848,11 +849,14 @@ fn probe_loop(ops: List[direct_aarch64.Op], j: u64) -> u64 {
 // A Tasks cleanup stub may store over the kept cause after it has handed both causes
 // to the runtime, exactly as `direct_aarch64.record_both` emits it.
 fn arm_records_both(b: ir.Body, p: direct_aarch64.Plan, ops: List[direct_aarch64.Op]) -> bool {
+    if b.task_base == 0 {
+        return false
+    }
     let at = direct_aarch64.sp_offset(p.frame, p.status)
     let Ok(want) = direct_aarch64.record_both(at) else {
         return false
     }
-    if b.task_base == 0 || list.len(ops) <= list.len(want) {
+    if list.len(ops) <= list.len(want) {
         return false
     }
     for j in 0u64 .. list.len(want) {
@@ -895,14 +899,21 @@ fn records_both(b: ir.Body, ops: List[machine.Op], at: u64) -> bool {
 }
 
 // Run machine block `i` from its entry state, joining into its successors.
-fn arm_run(b: ir.Body, p: direct_aarch64.Plan, mut c: Arm, i: u64) -> Result[(), CheckFault] {
-    let mut s: List[u64] = ir.dup(ir.slice_list(c.states, i * c.locs, i * c.locs + c.locs))
+fn arm_run(
+    b: ir.Body,
+    p: direct_aarch64.Plan,
+    mut c: Arm,
+    mut s: List[u64],
+    mut f: Facts,
+    mut g: Group,
+    i: u64,
+) -> Result[(), CheckFault] {
+    list.copy_from_slice(mut s, 0, ir.slice_list(c.states, i * c.locs, (i + 1) * c.locs))
     let blk = view p.blocks[i]
     let body = match blk.kind {
         machine.Body(block: t) => Some(t),
         _ => None,
     }
-    let mut g = new_group()
     reset_group(
         mut g,
         match body {
@@ -918,22 +929,15 @@ fn arm_run(b: ir.Body, p: direct_aarch64.Plan, mut c: Arm, i: u64) -> Result[(),
         },
         _ => false,
     }
-    if arm_records_both(b, p, blk.ops) {
+    if drop_stub && arm_records_both(b, p, blk.ops) {
         drop_stub = false
     }
-    let mut f = Facts(
-        far: UNKNOWN,
-        test: UNKNOWN,
-        kept: UNKNOWN,
-        closing: 0,
-        floats: ir.empty_list(),
-        bits: ir.empty_list(),
-        quad: None,
-        copies: new_copies(),
-    )
-    if c.locs > 256 && body != None && list.len(blk.ops) > 256 {
-        build_copies_dense(mut f.copies, ir.names(b), s)
-    }
+    f.far = UNKNOWN
+    f.test = UNKNOWN
+    f.kept = UNKNOWN
+    f.closing = 0
+    reset_copies(mut f.copies)
+    let mut defines = 0u64
     forget_floats(mut f)
     // The opening form: 0 before the pair store, 1 before the frame pointer, 2 while sp
     // falls, 3 once the frame is open.
@@ -1291,15 +1295,20 @@ fn arm_run(b: ir.Body, p: direct_aarch64.Plan, mut c: Arm, i: u64) -> Result[(),
                 ir.push(mut g.expects, name)
             }
             direct_aarch64.Define(loc: at, name: name) => {
-                let have = arm_get(c, s, at, i, j)?
+                let Some(loc) = arm_index(c, at) else {
+                    return Error(Shape(block: i, op: j))
+                }
+                let have = s[loc]
                 if have != RESULT && have != ZERO && have != CONST && !kept(b, g, have, name) {
                     return Error(Result(block: i, op: j))
                 }
-                invalidate(mut f.copies, mut s, name)
-                arm_set(c, mut s, at, name, i, j)?
-                if let Some(loc) = arm_index(c, at) {
-                    remember(mut f.copies, loc, name)
+                if c.locs > COPY_LOCS && defines == 1 && body != None {
+                    build_copies_dense(mut f.copies, ir.names(b), s)
                 }
+                defines += 1
+                invalidate(mut f.copies, mut s, name)
+                s[loc] = name
+                remember(mut f.copies, loc, name)
                 ir.push(mut g.defines, name)
             }
         }
@@ -1381,6 +1390,19 @@ pub fn arm_plan(b: ir.Body, p: direct_aarch64.Plan) -> Result[(), CheckFault] {
     for i in 0u64 .. int.widen(entry.len) {
         c.states[int.widen(direct_aarch64.arg_reg(i))] = ir.value_name(ir.param(b, 0, i))
     }
+    let mut f = Facts(
+        far: UNKNOWN,
+        test: UNKNOWN,
+        kept: UNKNOWN,
+        closing: 0,
+        floats: [UNKNOWN; 8],
+        bits: [0; 8],
+        quad: None,
+        copies: new_copies(),
+    )
+    let mut g = new_group()
+    let mut s: List[u64] = ir.empty_list()
+    ir.fill(mut s, locs, UNKNOWN)
     // Each changing pass lowers some entry word, which can fall at most three times.
     let limit = cells * 3 + 2
     let mut passes = 0u64
@@ -1391,7 +1413,7 @@ pub fn arm_plan(b: ir.Body, p: direct_aarch64.Plan) -> Result[(), CheckFault] {
             // schedule this block again on the next pass.
             if c.dirty[i] {
                 c.dirty[i] = false
-                arm_run(b, p, mut c, i)?
+                arm_run(b, p, mut c, mut s, mut f, mut g, i)?
             }
         }
         if !c.changed {
