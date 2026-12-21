@@ -455,6 +455,63 @@ pub fn main(
             Error(_) => Error(Exit(status: 75u8)),
         }
     }
+    if root == "catalog-key" && args.len(argv) == 1 {
+        let (
+            take host_state,
+            _,
+        ) = open_catalog(
+            tasks,
+            d,
+            c,
+            r,
+            platform.settings_bytes(Some(fleet_resources.vector.PLACE_METADATA_BYTES), None),
+            err,
+        )?
+        let key = platform.catalog_public_key(host_state) ?=> |_| Exit(status: 74)
+        store.close(platform.close(take host_state)) ?=> |_| Exit(status: 74)
+        std.file.replace(d, "public.key", key) ?=> |_| Exit(status: 74)
+        return Ok(())
+    }
+    if root == "catalog" && args.len(argv) == 3 {
+        let uid = number(argv, 1)?
+        let Some(listen) = args.get(argv, 2) else {
+            return Error(Exit(status: 64))
+        }
+        if uid > 4294967295 || result.is_err(std.net.parse_addr(listen)) {
+            return Error(Exit(status: 64))
+        }
+        let mut config = platform.settings_bytes(
+            Some(fleet_resources.vector.PLACE_METADATA_BYTES),
+            None,
+        )
+        config
+            .fleet = Some(platform.FleetSettings(
+            listen: Some(clone(listen)),
+            region: None,
+            bucket_credential: None,
+            background: None,
+            score_window_s: None,
+            capacity_bytes: None,
+        ))
+        let policy = platform.resolve(config) ?=> |_| Exit(status: 64)
+        let (take h, take hello) = open_catalog(tasks, d, c, r, config, err)?
+        return serve_catalog(
+            take h,
+            take hello,
+            policy,
+            "ctl",
+            "launcher.sock",
+            "operator.sock",
+            uid,
+            true,
+            None,
+            c,
+            tasks,
+            err,
+            n,
+            true,
+        )
+    }
     let Some(path) = args.get(argv, 1u64) else {
         return Error(Exit(status: 64u8))
     }
@@ -556,9 +613,98 @@ pub fn main(
         state: string.from(state_dir),
         target: string.from(target),
     )
-    let socket = match host.connect_unix(n, root, path, Never) {
-        Ok(take s) => take s,
-        Error(_) => return Error(Exit(status: 75u8))
+    let mut h = take h0
+    let trace_pid = if args.get(argv, 53u64) == Some("wake-phases") {
+        platform.trace_wakes(mut h, c)
+        Some(number(argv, 54u64)?)
+    } else {
+        None
+    }
+    if option.is_some(args.get(argv, 47u64)) {
+        let total = number(argv, 47u64)?
+        let tcp = number(argv, 48u64)?
+        let udp = number(argv, 49u64)?
+        let poll = number(argv, 50u64)?
+        let timestamps = number(argv, 51u64)?
+        if total > 4294967295u64 || poll > 4294967295u64 || timestamps > 1u64 {
+            return Error(Exit(status: 64u8))
+        }
+        platform.set_dedicated_total(mut h, int.narrow(total))
+        platform.set_net_capabilities(
+            mut h,
+            operator.NodeNetCapabilities(
+                tcp_kernel_bytes_total: tcp,
+                udp_kernel_bytes_total: udp,
+                busy_poll_us_max: int.narrow(poll),
+                hw_timestamps: timestamps == 1u64,
+            ),
+        )
+    }
+    match args.get(argv, 46u64) {
+        Some("package-dev") => platform.enable_package_dev(mut h),
+        Some("development") => platform.enable_loopback_origins(mut h),
+        _ => (),
+    }
+    platform.set_publish_toolchain(mut h, take identity)
+    platform.set_operator_bounds(mut h, take bounds)
+    serve_catalog(
+        take h,
+        take hello,
+        policy,
+        root,
+        path,
+        operator_path,
+        uid,
+        streamed,
+        trace_pid,
+        c,
+        tasks,
+        err,
+        n,
+        false,
+    )
+}
+
+fn serve_catalog(
+    take h0: platform.Host,
+    take hello: List[launcher.Request],
+    policy: platform.Policy,
+    root: String,
+    path: String,
+    operator_path: String,
+    uid: u64,
+    streamed: bool,
+    trace_pid: Option[u64],
+    c: Clock,
+    tasks: Tasks,
+    err: Stderr,
+    n: Net,
+    joined: bool,
+) -> Result[(), Exit] waits {
+    let mut h = take h0
+    platform.set_hub_clock(mut h, c)
+    if streamed {
+        platform.enable_fleet_journal(mut h)
+    }
+    // The supervisor starts the two pinned images independently.
+    let until = std.clock.deadline_after_ms(host.mono_ns(c), 5000)
+    let mut connected: Option[Socket] = None
+    loop {
+        match host.connect_unix(n, root, path, Never) {
+            Ok(take s) => {
+                connected = Some(take s)
+                break
+            },
+            Error(_) => {
+                if !joined || host.mono_ns(c) >= until {
+                    return Error(Exit(status: 75))
+                }
+                std.clock.sleep_ns(c, ACCEPT_BACKOFF_MS * 1000000)
+            },
+        }
+    }
+    let Some(take socket) = take connected else {
+        return Error(Exit(status: 75))
     }
     let listener = match host.listen_unix(n, root, operator_path, 16u16) {
         Ok(take l) => take l,
@@ -607,44 +753,6 @@ pub fn main(
     let mut journal_pending: Map[u64, (ReadHalf, WriteHalf)] = map.new()
     let mut journal_connected: Option[u64] = None
     let mut journal_active: Option[Task[()]] = None
-    let mut h = take h0
-    platform.set_hub_clock(mut h, c)
-    let trace_pid = if args.get(argv, 53u64) == Some("wake-phases") {
-        platform.trace_wakes(mut h, c)
-        Some(number(argv, 54u64)?)
-    } else {
-        None
-    }
-    if option.is_some(args.get(argv, 47u64)) {
-        let total = number(argv, 47u64)?
-        let tcp = number(argv, 48u64)?
-        let udp = number(argv, 49u64)?
-        let poll = number(argv, 50u64)?
-        let timestamps = number(argv, 51u64)?
-        if total > 4294967295u64 || poll > 4294967295u64 || timestamps > 1u64 {
-            return Error(Exit(status: 64u8))
-        }
-        platform.set_dedicated_total(mut h, int.narrow(total))
-        platform.set_net_capabilities(
-            mut h,
-            operator.NodeNetCapabilities(
-                tcp_kernel_bytes_total: tcp,
-                udp_kernel_bytes_total: udp,
-                busy_poll_us_max: int.narrow(poll),
-                hw_timestamps: timestamps == 1u64,
-            ),
-        )
-    }
-    match args.get(argv, 46u64) {
-        Some("package-dev") => platform.enable_package_dev(mut h),
-        Some("development") => platform.enable_loopback_origins(mut h),
-        _ => (),
-    }
-    if streamed {
-        platform.enable_fleet_journal(mut h)
-    }
-    platform.set_publish_toolchain(mut h, take identity)
-    platform.set_operator_bounds(mut h, take bounds)
     let (
         placement_to,
         placement_from,

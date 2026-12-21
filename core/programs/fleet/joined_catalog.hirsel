@@ -1,0 +1,220 @@
+// The launcher verifies the local receipt before opening its sealed grant.
+// Recheck the public Fleet signature against the actual link identity here.
+pkg fn signed_worker(
+    node: u64,
+    catalog_text: String,
+    enrollment_text: String,
+    identity: quic.handshake.Identity,
+) -> Option[(platform.operator.Seed, Bytes)] {
+    let catalog = result.ok(std.hex.decode_string(catalog_text))?
+    let raw = result.ok(std.hex.decode_string(enrollment_text))?
+    let EnrollAsk(id, take seed, pin, signature) = platform.operator.decode_ask(raw)? else {
+        return None
+    }
+    let actual = result.ok(host_links.identity_pin(identity))?
+    let digest = fleet_kernel.roster.pin_digest(actual)
+    if node == 0
+        || id != node
+        || list.len(catalog) != 32
+        || pin != bytebuf.view_inline(digest, 0, 32)
+        || !ed25519.verify(
+            seed.fleet_key,
+            platform.operator.enrollment_message(
+                node,
+                pin,
+                platform.operator.seed_digest(seed),
+                catalog,
+            ),
+            signature,
+        ) {
+        return None
+    }
+    Some((take seed, take catalog))
+}
+
+fn request(mut rd: ReadHalf) -> Option[platform.launcher.Request] waits {
+    let raw = platform.launcher.read_frame(mut rd, Never)?
+    result.ok(platform.launcher.decode_request(raw))
+}
+
+fn respond(mut wr: WriteHalf, take event: platform.launcher.Event) -> bool waits {
+    let codec: std.codec.Codec[platform.launcher.Event] = std.codec.of()
+    let mut raw: Bytes = []
+    result.is_ok(std.codec.encode(codec, mut raw, event))
+        && platform.launcher.send_frame(mut wr, raw, Never)
+}
+
+// The managed subtree has been drained by host-run. This worker has no local
+// workload launcher or artifact store. Never acknowledge a child operation.
+fn idle_request(req: platform.launcher.Request, mut wr: WriteHalf) -> bool waits {
+    match req {
+        EdgeRoutes(_) => true,
+        CollectBegin => respond(mut wr, Fenced),
+        Collect(_) | CollectAbort => respond(mut wr, Collected(0)),
+        SampleWorkloads(
+            id,
+            children,
+        ) if list.is_empty(children) => respond(mut wr, WorkloadsSampled(id, [])),
+        _ => false,
+    }
+}
+
+fn catalog_loop(take pair: (ReadHalf, WriteHalf)) waits {
+    let (take input, take output) = take pair
+    let mut rd = take input
+    let mut wr = take output
+    while let Some(req) = request(mut rd) {
+        if !idle_request(req, mut wr) {
+            return
+        }
+    }
+}
+
+type WorkerJournal: send {
+    tasks: Tasks,
+    clock: Clock,
+    random: Random,
+    err: Stderr,
+    catalog: Bytes,
+    rights: fleet_janitor.Rights
+}
+
+// A new host has an independent stream even when several hosts share a
+// bucket. Its id survives a restart and does not depend on the incarnation.
+fn journal_loop(take job: WorkerJournal) waits {
+    let WorkerJournal(tasks, clock, random, err, catalog, rights: take rights) = take job
+    let plan = store.StreamPlan(
+        sid: store.HostStreamId(
+            hi: list.word_le::[u64](catalog, 0),
+            lo: list.word_le::[u64](catalog, 8),
+        ),
+        prefix: "streams",
+        batching: store.Batching(max_wait_ms: Some(0), max_batch_bytes: Some(16781392)),
+        stream: store.StreamSettings(
+            max_slots: Some(3),
+            max_pins: Some(8),
+            hold_ms: Some(60000),
+            idle_poll_ms: Some(1000),
+            index_every: Some(512),
+            pin_ttl_s: Some(86400),
+            slot_bytes: Some(65536),
+            max_parked: Some(16),
+        ),
+        pool: store.StreamPool(lanes: Some(2), reserve: Some(1)),
+    )
+    if let Error(
+        exit,
+    ) = fleet_janitor.serve_plan(
+        take plan,
+        15000,
+        1,
+        1048576,
+        67108864,
+        tasks,
+        clock,
+        random,
+        err,
+        take rights,
+    ) {
+        let _ = stderr.write(err, "hirsel worker Journal exited (\(exit.status))\n")
+    }
+}
+
+fn joined_catalog(
+    n: Net,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+    err: Stderr,
+    credential: Cred,
+    listen: String,
+    node: u64,
+    seed: platform.operator.Seed,
+    catalog: Bytes,
+) -> Result[(u64, Task[()], Task[()]), ()] waits {
+    let mut listener = host.listen_unix(n, "host", "launcher.sock", 1u16) ?=> |_| ()
+    let socket = host.accept_unix(mut listener, Never) ?=> |_| ()
+    let (take input, take output) = net.split(take socket)
+    let mut rd = take input
+    let mut wr = take output
+    let Some(Hello) = request(mut rd) else {
+        return Error(())
+    }
+    if !respond(mut wr, Inventory([], [], [])) {
+        return Error(())
+    }
+    let mut pending: Option[u64] = None
+    while let Some(req) = request(mut rd) {
+        match req {
+            StartJournal(inc, endpoint, aws, bucket, prefix) => {
+                let b = view seed.bucket
+                if inc == 0
+                    || option.is_some(pending)
+                    || b.endpoint != endpoint
+                    || b.aws_region != aws
+                    || b.name != bucket
+                    || b.prefix != prefix {
+                    return Error(())
+                }
+                pending = Some(inc)
+            },
+            StartLink(address, id, inc, row) => {
+                if address != listen
+                    || id != node
+                    || row != seed.controller
+                    || pending != Some(inc) {
+                    return Error(())
+                }
+                let stream = host.connect_unix(n, "host", "fleet-journal.sock", Never) ?=> |_| ()
+                let (take reader, take writer) = net.split(take stream)
+                let mut out = take writer
+                let mut session: Bytes = []
+                list.put_word_le(mut session, inc)
+                std.net.send_all(mut out, session, b"", Never) ?=> |_| ()
+                let joined = net.join(take reader, take out) ?=> |_| ()
+                if !respond(mut wr, JournalConnected(inc)) {
+                    return Error(())
+                }
+                let b = view seed.bucket
+                let home = s3.Bucket(
+                    endpoint: clone(b.endpoint),
+                    aws_region: clone(b.aws_region),
+                    bucket: clone(b.name),
+                    prefix: clone(b.prefix),
+                    style: Path,
+                )
+                let rights = fleet_janitor.Rights(
+                    catalog: take joined,
+                    endpoint_net: n,
+                    home: take home,
+                    credential: Refreshing(credential),
+                    transfer: runner.fleet_journal_streams,
+                    fork_transfer: runner.fleet_fork_links,
+                )
+                let journal = task.try_spawn(
+                    tasks,
+                    bytes 536870912,
+                    WorkerJournal(
+                        tasks,
+                        clock: c,
+                        random: r,
+                        err,
+                        catalog: clone(catalog),
+                        rights: take rights,
+                    ),
+                    journal_loop,
+                )
+                    ?=> |_| ()
+                let driver = task.try_spawn(tasks, bytes 33554432, (take rd, take wr), catalog_loop)
+                    ?=> |_| ()
+                return Ok((inc, take journal, take driver))
+            },
+            _ => {
+                if !idle_request(req, mut wr) {
+                    return Error(())
+                }
+            },
+        }
+    }
+    Error(())
+}

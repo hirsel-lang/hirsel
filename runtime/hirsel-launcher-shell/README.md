@@ -364,6 +364,36 @@ catalog. Each request carries its pin. The CLI currently has no private
 context reader, so these positive paths use an injected resolver in laws.
 A context name never doubles as a state path.
 
+### Joined Linux workers
+
+Create private `catalog/` and `fleet/` directories under the owned host state.
+Before authorizing a new worker, run the pinned `platform_main catalog-key`
+in that state directory. It opens the real catalog and atomically writes its
+32-byte attestation public key to `catalog/public.key` after closing the Store.
+Include that key, the worker vault recipient, the approved seed digest and the
+listen address in `fleet/join.authority` as described below. Provision the
+worker vault with the controller's recovery public key.
+
+On restart the pinned join helper returns a SHA-256 digest of the verified
+receipt before its public projection. The launcher checks the digest on
+reread, the recipient, recovery key and envelope generation. Only the
+worker's `fleet_bucket` grant travels through slot 16 mode 3 to `host-run`
+on fd 7. Plain startup still uses slot 10. Only the pinned `fleet_link`
+inherits the worker pipe. Neither the ingress nor the catalog inherits it.
+The package must authorize UDP sends to the enrolled controller. For the
+bucket endpoint, host-run serves the pinned link image's Resolve rules over
+NET-11 on fd 4. It does not forward the caller's resolver environment.
+
+After draining the old children, `host-run` starts ingress, link and catalog
+in separate leaves. The catalog accepts signed enrollment via
+`fleet_ask ready joined`. The link checks the worker identity and both catalog
+requests against the signed seed, then uses the catalog's durable incarnation
+for QUIC and the Journal session. The Journal must pass the bucket purge probe
+and deliver its stream plan before readiness can pass. The worker supervisor
+supports an empty workload inventory and refuses unsupported child operations.
+Joined readiness alone makes no claim about application failover or compute
+admission.
+
 ### Verification status
 
 The following positive cases are **unsupported-pending-grant-design**.

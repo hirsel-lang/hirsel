@@ -1030,11 +1030,11 @@ pub fn run_host_helper(
     image: String,
     cwd: String,
     argv: List[String],
-    joined: Option[(u64, u64)],
+    joined: Option[(u64, u64, service_commands.FleetLink, Bytes)],
     io: scoped fn(u64, String, Bytes) -> Result[Bytes, String] waits,
 ) -> Result[u8, PrepareError] waits {
     if image == "libexec/hirsel/fleet_control" {
-        if joined != None
+        if option.is_some(joined)
             || cwd == ""
             || list.len(argv) != 2
             || argv[0] == ""
@@ -1070,8 +1070,16 @@ pub fn run_host_helper(
     for word in argv {
         list.push(mut words, clone(word))
     }
-    if let Some((dev, ino)) = joined {
+    if let Some((dev, ino, _, digest)) = view joined {
         if flags != 3 || list.len(argv) != 10 {
+            return Error(Refused)
+        }
+        let (state, device, inode) = readonly_dir(cwd) ?=> |_| Refused
+        if device != dev || inode != ino {
+            return Error(Refused)
+        }
+        let mut record: Bytes = []
+        if let Error(_) = std.file.read_bounded(state, mut record, "fleet/enrollment", 1048576) {
             return Error(Refused)
         }
         let (
@@ -1082,7 +1090,13 @@ pub fn run_host_helper(
         let mut bound = take ids
         list.push(mut bound, dev)
         list.push(mut bound, ino)
-        let started = issue_libexec(file, launcher.toolchain, launcher.workspace, specs, bound)
+        let Ok(take body) = secret_vault.worker_rights(cwd, record, digest, io) else {
+            let _ = host.close(take file)
+            return Error(Refused)
+        }
+        let mut rights = take body
+        let started = issue_piped(file, launcher.toolchain, specs, rights, bound)
+        secret_crypto.zero_bytes(mut rights)
         let _ = host.close(take file)
         let _ = started ?=> prepare_exec
         return Error(Refused)
@@ -1311,7 +1325,7 @@ pub fn read_join(
     dev: u64,
     ino: u64,
     token: String,
-) -> Result[service_commands.JoinedHost, String] waits {
+) -> Result[(service_commands.FleetLink, Bytes), String] waits {
     let bad = "Fleet enrollment unavailable or untrusted"
     let image = host_image_path(launcher, "fleet_link") ?=> |_| bad
     let pin = serving_pin("fleet_join") ?=> |_| bad
@@ -1339,12 +1353,21 @@ pub fn read_join(
     let Ok(Exited(0)) = exec.wait(mut proc, Never) else {
         return Error(bad)
     }
-    let reply = captured_with_limit(take output, 65536) ?=> |_| bad
+    let reply = captured_with_limit(take output, 65568) ?=> |_| bad
     let diagnostic = captured_with_limit(take errors, 1024) ?=> |_| bad
     if !list.is_empty(diagnostic) {
         return Error(bad)
     }
-    service_commands.joined_host(reply, image)
+    let start = if token == "" {
+        32u64
+    } else {
+        0u64
+    }
+    if list.len(reply) <= start || list.len(reply) - start > 65536 {
+        return Error(bad)
+    }
+    let projection = service_commands.joined_host(list.slice(reply, start, list.len(reply)), image)?
+    Ok((take projection, clone(list.slice(reply, 0, start))))
 }
 
 pub fn install_join(
@@ -1390,7 +1413,7 @@ pub fn run_fleet_helper(
         if name == "fleet_ask"
             && argv == ["ready", "host"]
             && service_commands.joined_state(state)? {
-            let joined = read_join(launcher, cwd, dev, ino, "")?
+            let (joined, _) = read_join(launcher, cwd, dev, ino, "")?
             args = ["ready", "joined", clone(joined.catalog), clone(joined.enrollment)]
         } else if ready_pin || (name == "fleet_ask" && argv == ["ready", "host"]) {
             args[1] = service_commands.readiness_mode(state)?
