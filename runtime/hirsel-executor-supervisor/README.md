@@ -43,9 +43,10 @@ executor-supervisor serve test FRONT_UID WORKER_UID PUBLISHER_UID KIT TEST_WORKE
   matching the worker's embedded SHA-256 pins. The worker verifies the files.
   The supervisor checks the directory at startup and again before mounting
   it inside the worker at `/toolchain` with `ro,nosuid,nodev,noexec`. It passes
-  `["worker", "--hirsel-dir=toolchain", "/toolchain"]`. Omitting the directory
-  gives a fixture worker `["worker"]` and no mount. The test kit and its
-  executable pins are separate.
+  `["worker", "--hirsel-dir=toolchain", "/toolchain", "--"]`. Direct requires
+  the final `--` to end the launch options. Omitting the directory gives a
+  fixture worker `["worker"]` and no mount. The test kit and its executable
+  pins are separate.
 * For test service, KIT names an absolute, root-managed, read-only mount of
   the operator-verified native kit. Include `test-worker`, `hirsel`, the full
   matching toolchain and Exec helper, and `exec.hdata`. Make them accessible
