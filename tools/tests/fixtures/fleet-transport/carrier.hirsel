@@ -1,0 +1,199 @@
+fn key(d: Dir, id: u64) -> Bytes waits {
+    let mut raw: Bytes = []
+    result.unwrap(std.file.read_bounded(d, mut raw, "\(id)", 32))
+    assert(list.len(raw) == 32)
+    take raw
+}
+
+fn address(id: u64, transit: bool) -> Addr {
+    assert(id == 1 || id == 2)
+    result.unwrap(std.net.parse_addr(
+        if transit {
+            "10.77.\(id).2:38223"
+        } else {
+            "10.77.\(id).1:38222"
+        },
+    ))
+}
+
+fn socket(n: Net, local: Addr) -> UdpSocket waits {
+    let options = UdpOptions(
+        slots: 1,
+        slot_bytes: 1536,
+        recv_bytes: 0,
+        send_bytes: 0,
+        busy_poll_us: 0,
+        stamps: None,
+    )
+    let (take sock, _) = result.unwrap(host.udp_bind(n, local, options))
+    take sock
+}
+
+fn limit(c: Clock, ms: u64) -> Until {
+    At(c, std.clock.deadline_after_ms(host.mono_ns(c), ms))
+}
+
+fn signed(secret: Bytes, step: u8, data: Bytes) -> Bytes {
+    let mut packet: Bytes = [step]
+    list.append(mut packet, data)
+    let tag = std.hmac.sha256(secret, packet)
+    list.append(mut packet, bytebuf.view_inline(tag, 0, 32))
+    take packet
+}
+
+fn verify(secret: Bytes, step: u8, packet: Bytes) -> Option[Bytes] {
+    if list.len(packet) < 33 || packet[0] != step {
+        return None
+    }
+    let end = list.len(packet) - 32
+    let tag = std.hmac.sha256(secret, list.slice(packet, 0, end))
+    if !std.hmac.equal(bytebuf.view_inline(tag, 0, 32), list.slice(packet, end, list.len(packet))) {
+        return None
+    }
+    Some(clone(list.slice(packet, 1, end)))
+}
+
+fn write(mut sock: UdpSocket, c: Clock, to: Addr, secret: Bytes, step: u8, data: Bytes) waits {
+    let packet = signed(secret, step, data)
+    let tx = UdpTx(to, at: 0, len: list.len(packet), ecn: 0, dscp: 0)
+    assert(result.unwrap(host.udp_send(mut sock, packet, [tx], limit(c, 1000))) == 1)
+}
+
+fn read(mut sock: UdpSocket, until: Until) -> Result[(Addr, Bytes), NetError] waits {
+    let mut bytes_in: Bytes = list.with_capacity(1536)
+    let mut packets: List[UdpPacket] = list.with_capacity(1)
+    let count = host.udp_recv(mut sock, mut bytes_in, mut packets, until)?
+    let UdpPacket(peer, len, truncated: false, ..) = packets[0] else {
+        fail("truncated packet")
+    }
+    assert(count == 1 && len == list.len(bytes_in))
+    Ok((peer, take bytes_in))
+}
+
+fn receive(mut sock: UdpSocket, c: Clock, peer: Addr, secret: Bytes, step: u8) -> Bytes waits {
+    let (addr, take packet) = result.unwrap(read(mut sock, limit(c, 10000)))
+    assert(addr == peer)
+    option.unwrap(verify(secret, step, packet))
+}
+
+fn direct(id: u64) -> Addr {
+    result.unwrap(std.net.parse_addr("10.77.0.\(id):38224"))
+}
+
+fn mixed_mode(a: Args, at: u64) -> Result[bool, Exit] {
+    if args.len(a) == at {
+        return Ok(false)
+    }
+    if args.len(a) == at + 1 && args.get(a, at) == Some("mixed") {
+        return Ok(true)
+    }
+    Error(Exit(status: 64))
+}
+
+fn mixed_path(
+    id: u64,
+    d: Dir,
+    n: Net,
+    c: Clock,
+    out: Stdout,
+    mut relay: UdpSocket,
+    client: packet_relay.Client,
+    original: Bytes,
+) waits {
+    let remote = direct(3 - id)
+    let peer = address(id, true)
+    let secret = key(d, id)
+    let shared = key(d, 3)
+    let mut lan = socket(n, direct(id))
+    let mut pending = clone(original)
+    pending[0] = pending[0] ^ 1
+    if id == 1 {
+        write(mut lan, c, remote, shared, 10, original)
+        assert(receive(mut lan, c, remote, shared, 11) == original)
+        let start = host.mono_ns(c)
+        write(mut lan, c, remote, shared, 12, pending)
+        let Error(TimedOut) = read(mut lan, limit(c, 400)) else {
+            fail("missing reply loss")
+        }
+        write(mut relay, c, peer, secret, 6, result.unwrap(packet_relay.frame(client, pending, 0)))
+        let reply = receive(mut relay, c, peer, secret, 7)
+        assert(packet_relay.receive(client, reply) == Ok(pending))
+        let elapsed = (host.mono_ns(c) - start) / 1000000
+        result.unwrap(stdout.write_line(out, "direct reply lost, relay recovery \(elapsed) ms"))
+        write(mut lan, c, remote, shared, 13, original)
+        assert(receive(mut lan, c, remote, shared, 14) == original)
+    } else {
+        assert(receive(mut lan, c, remote, shared, 10) == original)
+        write(mut lan, c, remote, shared, 11, original)
+        let accepted = receive(mut lan, c, remote, shared, 12)
+        assert(accepted == pending)
+        let retry = receive(mut relay, c, peer, secret, 7)
+        assert(packet_relay.receive(client, retry) == Ok(clone(accepted)))
+        write(mut relay, c, peer, secret, 6, result.unwrap(packet_relay.frame(client, accepted, 0)))
+        assert(receive(mut lan, c, remote, shared, 13) == original)
+        write(mut lan, c, remote, shared, 14, original)
+    }
+    result.unwrap(stdout.write_line(out, "direct restored"))
+}
+
+pub fn endpoint(
+    d: Dir,
+    n: Net,
+    c: Clock,
+    r: Random,
+    a: Args,
+    out: Stdout,
+) -> Result[(), Exit] waits {
+    let mixed = mixed_mode(a, 1)?
+    let id = match args.get(a, 0) {
+        Some("1") => 1u64,
+        Some("2") => 2u64,
+        _ => return Error(Exit(status: 64)),
+    }
+    let secret = key(d, id)
+    let peer = address(id, true)
+    let mut sock = socket(n, address(id, false))
+    write(mut sock, c, peer, secret, 1, b"open")
+    let slot = receive(mut sock, c, peer, secret, 2)
+    let client = result.unwrap(packet_relay.installed(slot, 3, 1400))
+    let mut challenge: Bytes = list.with_capacity(32)
+    if id == 1 {
+        host.random(r, mut challenge)
+        write(mut sock, c, peer, secret, 3, result.unwrap(packet_relay.frame(client, challenge, 0)))
+    }
+    let wire = receive(mut sock, c, peer, secret, 4)
+    assert(wire[0] == 0x31)
+    let data = result.unwrap(packet_relay.receive(client, wire))
+    assert(list.len(data) == 32)
+    if id == 2 {
+        write(mut sock, c, peer, secret, 3, result.unwrap(packet_relay.frame(client, data, 0)))
+    } else {
+        assert(challenge == data)
+    }
+    if mixed {
+        mixed_path(id, d, n, c, out, mut sock, client, data)
+    }
+    if id == 1 {
+        write(mut sock, c, peer, secret, 5, result.unwrap(packet_relay.frame(client, challenge, 0)))
+        assert(receive(mut sock, c, peer, secret, 8) == b"withdrawn")
+        write(mut sock, c, peer, secret, 9, result.unwrap(packet_relay.frame(client, challenge, 0)))
+    }
+    let Error(TimedOut) = read(mut sock, limit(c, 1200)) else {
+        fail("unexpected delivery after withdrawal")
+    }
+    if mixed {
+        let mut sibling = socket(n, direct(id))
+        let target = direct(3 - id)
+        let shared = key(d, 3)
+        if id == 1 {
+            write(mut sibling, c, target, shared, 15, data)
+            assert(receive(mut sibling, c, target, shared, 16) == data)
+        } else {
+            assert(receive(mut sibling, c, target, shared, 15) == data)
+            write(mut sibling, c, target, shared, 16, data)
+        }
+        result.unwrap(stdout.write_line(out, "direct sibling live after relay withdrawal"))
+    }
+    result.unwrap(stdout.write_line(out, "endpoint \(id) sha256=\(std.sha256.hex(data))"))
+    Ok(())
+}

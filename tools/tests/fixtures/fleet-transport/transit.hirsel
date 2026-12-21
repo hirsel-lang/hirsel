@@ -1,0 +1,131 @@
+fn binding(id: u64) -> service.Session {
+    service.Session(version: 3, endpoint: id, peer: 3 - id, profile: 1, revision: 1, class: Control)
+}
+
+pub fn main(
+    keys: Dir,
+    quota: Dir,
+    n: Net,
+    c: Clock,
+    out: Stdout,
+    a: Args,
+) -> Result[(), Exit] waits {
+    let rounds = if mixed_mode(a, 0)? {
+        2u64
+    } else {
+        1u64
+    }
+    let mut sock = socket(n, result.unwrap(std.net.parse_addr("0.0.0.0:38223")))
+    let pool: service.Pool = Relay(1)
+    let cap = service.Limits(
+        total: 2,
+        per_source: 1,
+        per_owner: 1,
+        frame: 1400,
+        queued: 196608,
+        idle: 30000000000,
+        rate: 196608,
+        retries: 0,
+        control_reserve: 0,
+    )
+    result.unwrap(service.fund(quota, pool, 196608))
+    let (take opened, _) = result.unwrap(service.recover(quota, pool, cap))
+    let mut s = take opened
+    let mut seen = 0u64
+    for _ in 0u64 .. 2 {
+        let (source, take packet) = result.unwrap(read(mut sock, limit(c, 15000)))
+        let id = if source == address(1, false) {
+            1u64
+        } else {
+            2u64
+        }
+        assert(source == address(id, false) && verify(key(keys, id), 1, packet) == Some(b"open"))
+        seen = seen | id
+    }
+    assert(seen == 3)
+    let expires = std.clock.deadline_after_ms(host.mono_ns(c), 20000)
+    let g = service.Grant(
+        pool,
+        boot: service.boot(s),
+        id: 1,
+        pair: service.Pair(left: 1, right: 2),
+        source: 1,
+        owner: 1,
+        profile: 1,
+        revision: 1,
+        class: Control,
+        reverse: true,
+        expires,
+        bytes: 264 * rounds,
+        attempts: 2 * rounds,
+        mtu: 1400,
+        invitation: None,
+    )
+    let approval = service.Approval(operator: g, left: Some(g), right: Some(g), proof: None)
+    let h = result.unwrap(service.authorize(mut s, approval, host.mono_ns(c)))
+    for id in [2u64, 1] {
+        write(mut sock, c, address(id, false), key(keys, id), 2, service.provision(h))
+    }
+    for pass in 0u64 .. rounds {
+        let step = if pass == 0 {
+            3u8
+        } else {
+            6u8
+        }
+        for id in [1u64, 2] {
+            let wire = receive(mut sock, c, address(id, false), key(keys, id), step)
+            assert(list.len(wire) == 66 && wire[0] == 0x30)
+            let hold = result
+                .unwrap(service.enqueue(
+                mut s,
+                Some(binding(id)),
+                h,
+                wire,
+                expires,
+                0,
+                host.mono_ns(c),
+            ))
+            let _ = result
+                .unwrap(service.charge(mut s, Control, hold.reservation_id, host.mono_ns(c)))
+            let dest = 3 - id
+            let peer = address(dest, false)
+            let k = key(keys, dest)
+            let sent = result
+                .unwrap(service.issue(mut s, Control, hold.reservation_id, host.mono_ns(c)))
+            assert(sent.destination == dest && sent.wire[0] == 0x31)
+            write(mut sock, c, peer, k, step + 1, sent.wire)
+            let t = result.unwrap(service.traffic(s, h, id))
+            assert(
+                t.issued_bytes == 66 * (pass + 1)
+                    && t.issued_datagrams == pass + 1
+                    && t.admitted_bytes == t.issued_bytes
+                    && t.admitted_datagrams == t.issued_datagrams,
+            )
+            result
+                .unwrap(stdout.write_line(
+                out, "sender \(id) admitted=\(t.admitted_bytes) issued=\(t.issued_bytes)",
+            ))
+        }
+    }
+    let extra = receive(mut sock, c, address(1, false), key(keys, 1), 5)
+    let Error(
+        Exhausted,
+    ) = service.enqueue(mut s, Some(binding(1)), h, extra, expires, 0, host.mono_ns(c)) else {
+        fail("exceeded allowance")
+    }
+    result.unwrap(service.withdraw(mut s, h))
+    write(mut sock, c, address(1, false), key(keys, 1), 8, b"withdrawn")
+    let after = receive(mut sock, c, address(1, false), key(keys, 1), 9)
+    assert(after == extra)
+    assert(result
+        .is_err(service.enqueue(mut s, Some(binding(1)), h, extra, expires, 0, host.mono_ns(c))))
+    result.unwrap(service.close(take s))
+    let (take renewed, _) = result.unwrap(service.recover(quota, pool, cap))
+    let mut next = take renewed
+    assert(service.boot(next) > g.boot)
+    assert(result
+        .is_err(service.enqueue(mut next, Some(binding(1)), h, extra, expires, 0, host.mono_ns(c))))
+    result.unwrap(service.close(take next))
+    result.unwrap(stdout.write_line(out, "quota, withdrawal and restart refused stale traffic"))
+    Ok(())
+}
