@@ -12,6 +12,7 @@ same state directory with this argument order.
 
 ```text
 executor-supervisor serve build FRONT_UID WORKER_UID PUBLISHER_UID WORKER WORKER_SHA256 PUBLISHER PUBLISHER_SHA256
+executor-supervisor serve r1build FRONT_UID WORKER_UID PUBLISHER_UID WORKER WORKER_SHA256 PUBLISHER PUBLISHER_SHA256 [TOOLCHAIN_DIR]
 executor-supervisor serve test FRONT_UID WORKER_UID PUBLISHER_UID KIT TEST_WORKER_SHA256 PUBLISHER PUBLISHER_SHA256 HIRSEL_SHA256
 ```
 
@@ -30,11 +31,21 @@ executor-supervisor serve test FRONT_UID WORKER_UID PUBLISHER_UID KIT TEST_WORKE
 * Supply absolute paths to root-owned, single-link, mode 0755 native images
   and their lowercase SHA-256 digests. The worker reads the request on stdin
   and writes its binary result on stdout. It must exit zero for publication.
-  Both images receive an empty environment. Only the test worker receives an
-  argument beyond argv[0].
+  Both images receive an empty environment. The publisher receives only
+  its program name.
 * For build service, WORKER is the `libexec/hirsel/build-worker` of the kit
   whose compiler the runner serves. The release binds it to that compiler and
   it refuses a batch pinned to any other.
+* For `r1build`, supply TOOLCHAIN_DIR when the worker is built with
+  `LaunchReadOnlyDir=toolchain`. Use an absolute, root-owned directory on a
+  read-only mount with group and other write permissions disabled. Provision
+  only the worker-readable standard library, shell, Tasks shell and descriptor
+  matching the worker's embedded SHA-256 pins. The worker verifies the files.
+  The supervisor checks the directory at startup and again before mounting
+  it inside the worker at `/toolchain` with `ro,nosuid,nodev,noexec`. It passes
+  `["worker", "--hirsel-dir=toolchain", "/toolchain"]`. Omitting the directory
+  gives a fixture worker `["worker"]` and no mount. The test kit and its
+  executable pins are separate.
 * For test service, KIT names an absolute, root-managed, read-only mount of
   the operator-verified native kit. Include `test-worker`, `hirsel`, the full
   matching toolchain and Exec helper, and `exec.hdata`. Make them accessible
@@ -88,8 +99,8 @@ across restarts. Restart fences the old cgroup and removes the old result.
 
 ## Complete executable protocol
 
-Run the frontend and supervisor with role `r1build` and the same argument
-order as `build`. Use a worker that implements `HIRSNAP` v1 and the
+Run the frontend and supervisor with role `r1build` and the optional
+supervisor directory above. Use a worker that implements `HIRSNAP` v1 and the
 `local/hirsel_depot_publisher@0/main/release` publisher. Each frontend serves
 one authenticated source audience. Configure `release.origin` as the exact
 HTTPS Depot origin and `release.policy` and `release.audience` as lowercase
@@ -167,6 +178,21 @@ mkdir "$out/state"
 (cd "$out/state" && ../laws)
 ```
 
+To check the toolchain directory rules with Bubblewrap, map the caller
+to UID 0 inside a private user namespace. The two read-only test mounts
+differ in group write permission. The writable root and the foreign-owned
+`/usr` mount must also be refused.
+
+```sh
+mkdir "$out/source" "$out/unsafe"
+chmod 755 "$out/source"
+chmod 775 "$out/unsafe"
+bwrap --unshare-user --uid 0 --gid 0 --ro-bind /usr /usr \
+    --symlink usr/lib /lib --symlink usr/lib64 /lib64 --ro-bind "$out/laws" /laws \
+    --ro-bind "$out/source" /source --ro-bind "$out/unsafe" /unsafe \
+    --dir /writable --chdir / /laws --roots /source /writable /unsafe /usr
+```
+
 The ARM64 VM law additionally links `tests/guest.hirsel` with the above
 sources and entry `hirsel_core_executor_guest`. Boot a disposable cgroup v2
 initramfs with this image as `/init`, `/source/hirsel` and `/source/test-worker`
@@ -176,4 +202,6 @@ signing-key path (0400), the target loader and libc at their multiarch paths,
 and empty `/proc`, `/dev`, `/scratch` and `/cgroup2` directories. Use root
 ownership and mode 0755 for directories. Expect `executor guest passed` and
 poweroff. The VM exercises both child roles and the test service as separate
-UIDs, including rejection of a writable or incorrectly pinned kit.
+UIDs, including rejection of a writable or incorrectly pinned kit. The
+`r1build` fixture uses the same source mount to check the launcher arguments,
+read a file under `/toolchain`, verify the mount flags and reject a write.
