@@ -65,7 +65,7 @@ pub type HorizonTimeEntry: codec + key + send {
 pub type Wire: codec + key + send =
     MoveClaim(u64, fleet_kernel.move_kernel.ClaimAuth, u64)
     | MoveOpened(u64, fleet_kernel.move_kernel.Id16)
-    | MoveReport(u64, u64, Gauge, u64)
+    | MoveReport(u64, u64, u64, Gauge, u64)
     | Assign(u64, Order, Bytes)
     | Assigned(u64, u64, Outcome)
     | Move(u64, Order, Bytes, Bytes)
@@ -158,7 +158,7 @@ pub type Worker {
     held: Map[u64, Held],
     refused: Map[u64, fleet_kernel.move_kernel.Id16],
     check_ns: u64,
-    slots: u64,
+    metadata_bytes: u64,
     progress: u64,
     reported: Option[u64],
     reported_at: u64,
@@ -208,7 +208,7 @@ pub fn place_client(
 
 pub fn open_worker(
     controller: u64,
-    slots: u64,
+    metadata_bytes: u64,
     tasks: Tasks,
     take fleet: PlaceBucket,
     check_ns: u64,
@@ -220,7 +220,7 @@ pub fn open_worker(
         held: map.new(),
         refused: map.new(),
         check_ns,
-        slots,
+        metadata_bytes,
         progress: 0,
         reported: None,
         reported_at: 0,
@@ -322,6 +322,10 @@ fn close_held(take old: Held) waits {
     let _ = store.close(take db)
 }
 
+fn worker_room(w: Worker) -> bool {
+    map.len(w.held) < w.metadata_bytes / fleet_resources.vector.PLACE_METADATA_BYTES
+}
+
 pub fn worker_genesis(
     mut w: Worker,
     clock: Clock,
@@ -336,6 +340,9 @@ pub fn worker_genesis(
     }
     if map.contains(w.held, place) {
         return Error(Busy)
+    }
+    if !worker_room(w) {
+        return Error(TargetFull)
     }
     let mut db = open_place(w, place, clock, random, true, None) ?=> |_| Storage
     let part = place_schema(mut db)?
@@ -420,7 +427,7 @@ fn claim_place(
         Some(attempt) => attempt == auth.attempt,
         None => false,
     }
-    if refused_before || (!reopen && map.len(w.held) >= w.slots) {
+    if refused_before || (!reopen && !worker_room(w)) {
         return Ok(None)
     }
     drop_place(mut w, place)
@@ -600,7 +607,12 @@ pub fn worker_poll(
         w.reported_at = now
         let mut gauge = gauge_with_net(w.net)
         gauge.cores = w.cores
-        send(mut hub, w.controller, 0, MoveReport(w.slots, w.progress, take gauge, 0u64))
+        send(
+            mut hub,
+            w.controller,
+            0,
+            MoveReport(2, w.metadata_bytes, w.progress, take gauge, 0u64),
+        )
     }
     let mut places: List[u64] = list.new()
     for (place, _) in w.held {
@@ -628,12 +640,86 @@ pub fn worker_poll(
     Ok(())
 }
 
-fn score_limits(c: Control) -> fleet_kernel.placement.Limits {
-    fleet_kernel.placement.Limits(
-        host_max: c.place_host_max,
-        prefer_ppm: c.score_prefer_ppm,
-        max_ppm: c.score_max_ppm,
+type Available {
+    funded: fleet_resources.vector.Vector,
+    headroom: fleet_resources.vector.Vector,
+    pressure_ppm: u64,
+}
+
+fn resources_for(
+    metadata_bytes: u64,
+    net: platform.operator.NodeNetCapabilities,
+    cores: NodeCoreCapabilities,
+) -> fleet_resources.vector.Vector noalloc {
+    let mut v = fleet_resources.vector.metadata(metadata_bytes)
+    v.dedicated_cores = int.widen(cores.dedicated_total)
+    v.tcp_bytes = net.tcp_kernel_bytes_total
+    v.udp_bytes = net.udp_kernel_bytes_total
+    v
+}
+
+fn capacity_for(
+    c: Control,
+    node: u64,
+    incarnation: u64,
+    metadata_bytes: u64,
+    net: platform.operator.NodeNetCapabilities,
+    cores: NodeCoreCapabilities,
+    demand: platform.operator.NetAllowances,
+    dedicated: u32,
+    places: u64,
+) -> Option[Available] {
+    let funded = resources_for(metadata_bytes, net, cores)
+    let load = load_of(c, node)
+    let mut charged = fleet_resources.vector.metadata(
+        int.checked_mul(load.reserved, fleet_resources.vector.PLACE_METADATA_BYTES)?,
     )
+    charged.dedicated_cores = int.widen(load.charged_dedicated_cores)
+    charged.tcp_bytes = load.charged_tcp_kernel_bytes
+    charged.udp_bytes = load.charged_udp_kernel_bytes
+    let mut request = fleet_resources.vector.metadata(
+        int.checked_mul(places, fleet_resources.vector.PLACE_METADATA_BYTES)?,
+    )
+    request.dedicated_cores = int.widen(dedicated)
+    request.tcp_bytes = demand.tcp_kernel_bytes
+    request.udp_bytes = demand.udp_kernel_bytes
+    let headroom = fleet_resources.vector.debit(funded, charged)?
+    let _ = fleet_resources.vector.debit(headroom, request)?
+    let mut pressure_ppm = 0u64
+    if let Some((at, g)) = map.get(c.gauge, node) {
+        if at == incarnation && g.capacity_bytes != 0 {
+            let used = order.max(g.resident_bytes, g.wanted_bytes)
+            if used >= g.capacity_bytes {
+                return None
+            }
+            pressure_ppm = int.saturating_mul(used, 1000000) / g.capacity_bytes
+        }
+    }
+    Some(Available(funded, headroom, pressure_ppm))
+}
+
+fn move_room(
+    c: Control,
+    seen: Witness,
+    demand: platform.operator.NetAllowances,
+    dedicated: u32,
+    places: u64,
+) -> Option[Available] {
+    capacity_for(
+        c,
+        seen.node,
+        seen.incarnation,
+        seen.metadata_bytes,
+        seen.net,
+        seen.cores,
+        demand,
+        dedicated,
+        places,
+    )
+}
+
+fn score_limits(c: Control) -> fleet_kernel.placement.Limits {
+    fleet_kernel.placement.Limits(prefer_ppm: c.score_prefer_ppm, max_ppm: c.score_max_ppm)
 }
 
 fn score_view_prefer(
@@ -641,13 +727,9 @@ fn score_view_prefer(
     member: fleet_kernel.roster.Member,
     room: runner.ResolvedRoom,
     preferred: Option[u64],
-    capacity: (u64, Option[fleet_kernel.roster.Domain]),
+    capacity: Available,
 ) -> fleet_kernel.placement.ScoreView {
     let node = member.node
-    let (wanted_bytes, capacity_bytes) = match map.get(c.gauge, node) {
-        Some((at, g)) if at == member.incarnation => (g.wanted_bytes, g.capacity_bytes),
-        _ => (0, 0),
-    }
     let shares_pool = match room {
         Pool(pool) => option.is_some(map.get(c.pool_members, (node, clone(pool)))),
         Process => false,
@@ -655,22 +737,21 @@ fn score_view_prefer(
     fleet_kernel.placement.ScoreView(
         node,
         incarnation: placement_incarnation(c, member),
-        free_slots: capacity.0,
-        failure_domain: capacity.1,
-        held: load_of(c, node).held,
-        wanted_bytes,
-        capacity_bytes,
+        headroom: capacity.headroom,
+        funded: capacity.funded,
+        pressure_ppm: capacity.pressure_ppm,
+        failure_domain: member.failure_domain,
         shares_pool,
         preferred_anchor: preferred == Some(node),
     )
 }
 
-fn destination_for_slots(
+fn destination_for_demand(
     c: Control,
     hub: host_links.HostLinks,
     leaving: u64,
     room: runner.ResolvedRoom,
-    slots_needed: u64,
+    places: u64,
     preferred: Option[u64],
     demand: platform.operator.NetAllowances,
     cores: u32,
@@ -687,9 +768,8 @@ fn destination_for_slots(
             || !node_net_eligible(c, m.node, seen.net, demand) {
             continue
         }
-        let free = int.saturating_sub(seen.slots, reserved(c, m.node))
-        if free >= slots_needed {
-            list.push(mut views, score_view_prefer(c, m, room, preferred, (free, m.failure_domain)))
+        if let Some(free) = move_room(c, seen, demand, cores, places) {
+            list.push(mut views, score_view_prefer(c, m, room, preferred, free))
         }
     }
     // Fenced destinations use the load order without a completion plan.
@@ -705,7 +785,7 @@ fn destination_prefer(
     demand: platform.operator.NetAllowances,
     cores: u32,
 ) -> Option[u64] {
-    destination_for_slots(c, hub, leaving, room, 1u64, preferred, demand, cores)
+    destination_for_demand(c, hub, leaving, room, 1u64, preferred, demand, cores)
 }
 
 fn destination_for_unit(
@@ -713,11 +793,11 @@ fn destination_for_unit(
     hub: host_links.HostLinks,
     leaving: u64,
     room: runner.ResolvedRoom,
-    slots_needed: u64,
+    places: u64,
     demand: platform.operator.NetAllowances,
     cores: u32,
 ) -> Option[u64] {
-    destination_for_slots(c, hub, leaving, room, slots_needed, None, demand, cores)
+    destination_for_demand(c, hub, leaving, room, places, None, demand, cores)
 }
 
 fn destination(
@@ -726,7 +806,7 @@ fn destination(
     leaving: u64,
     room: runner.ResolvedRoom,
 ) -> Option[u64] {
-    destination_for_slots(
+    destination_for_demand(
         c,
         hub,
         leaving,

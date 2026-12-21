@@ -131,7 +131,8 @@ pub fn total_ns(window: Window, target: survival.Target) -> u64 {
 
 pub type DomainGoal {
     mandatory: List[roster.Domain],
-    surviving_slots: u64
+    recovery: List[resources.Vector],
+    simultaneous: List[List[roster.Domain]]
 }
 
 pub type Plan {
@@ -145,27 +146,27 @@ pub type Plan {
 pub type ScoreView {
     node: u64,
     incarnation: u64,
-    held: u64,
-    wanted_bytes: u64,
-    capacity_bytes: u64,
+    funded: resources.Vector,
+    pressure_ppm: u64,
     shares_pool: bool,
     preferred_anchor: bool,
     failure_domain: Option[roster.Domain],
-    free_slots: u64
+    headroom: resources.Vector
 }
 
 pub type Limits {
-    host_max: u64,
     prefer_ppm: u64,
     max_ppm: u64
 }
 
-fn load(v: ScoreView, host_max: u64) -> u64 noalloc {
-    let count = int.saturating_mul(v.held, SCORE_ONE) / host_max
-    if v.capacity_bytes == 0 {
-        return count
+fn load(v: ScoreView) -> u64 {
+    if v.headroom.metadata_bytes < fleet_resources.vector.PLACE_METADATA_BYTES {
+        return int.U64_MAX
     }
-    order.max(count, int.saturating_mul(v.wanted_bytes, SCORE_ONE) / v.capacity_bytes)
+    let Some(used) = fleet_resources.vector.debit(v.funded, v.headroom) else {
+        return int.U64_MAX
+    }
+    order.max(v.pressure_ppm, resources.pressure(used, v.funded))
 }
 
 pub fn feasible(
@@ -199,9 +200,40 @@ pub fn feasible(
     true
 }
 
-// These are residual slots from admission, never an advertised fleet total.
-// Losing the largest single domain leaves the minimum surviving capacity.
-// Domain keys used by failure witnesses must agree with the roster partition.
+fn loss_fit(
+    plan: Plan,
+    survivors: List[ScoreView],
+    goal: DomainGoal,
+    ids: Map[roster.Domain, u64],
+    lost: List[roster.Domain],
+    now: u64,
+) -> bool {
+    if list.is_empty(lost) {
+        return false
+    }
+    let mut removed: List[u64] = list.new()
+    if option.is_some(plan.policy.host_loss) {
+        for domain in lost {
+            let Some(id) = map.get(ids, domain) else {
+                return false
+            }
+            list.push(mut removed, id)
+        }
+    }
+    let mut hosts: List[resources.Vector] = list.new()
+    for v in survivors {
+        if std.list.contains(lost, option.unwrap(v.failure_domain)) {
+            continue
+        }
+        let target = survival.Target(node: v.node, incarnation: v.incarnation)
+        let site = option.unwrap(map.get(plan.sites, target))
+        if survival.after_loss(plan.policy, site, removed, now) {
+            list.push(mut hosts, v.headroom)
+        }
+    }
+    resources.recovers(hosts, goal.recovery)
+}
+
 pub fn domains_fit(
     plan: Plan,
     views: List[ScoreView],
@@ -211,11 +243,11 @@ pub fn domains_fit(
     if option.is_none(plan.domains) && option.is_none(plan.policy.host_loss) {
         return true
     }
-    let mut by_domain: Map[roster.Domain, u64] = map.new()
+    let mut by_domain: Map[roster.Domain, bool] = map.new()
+    let mut survivors: List[ScoreView] = list.new()
+    let mut seen: Map[u64, bool] = map.new()
     let mut names: Map[u64, roster.Domain] = map.new()
     let mut ids: Map[roster.Domain, u64] = map.new()
-    let mut total = 0u64
-    let mut largest = 0u64
     for v in views {
         let target = survival.Target(node: v.node, incarnation: v.incarnation)
         if !map.get_or(eligible, target, false) {
@@ -240,13 +272,12 @@ pub fn domains_fit(
             map.insert(mut names, id, domain)
             map.insert(mut ids, domain, id)
         }
-        if v.free_slots == 0 || v.free_slots > int.U64_MAX - total {
+        if map.contains(seen, v.node) || load(v) == int.U64_MAX {
             return false
         }
-        total += v.free_slots
-        let capacity = map.get_or(by_domain, domain, 0u64) + v.free_slots
-        map.insert(mut by_domain, domain, capacity)
-        largest = order.max(largest, capacity)
+        map.insert(mut seen, v.node, true)
+        map.insert(mut by_domain, domain, true)
+        list.push(mut survivors, v)
     }
     if let Some(goal) = view plan.domains {
         for required in goal.mandatory {
@@ -254,8 +285,18 @@ pub fn domains_fit(
                 return false
             }
         }
-        if total - largest < goal.surviving_slots {
+        if map.len(by_domain) == 0 {
             return false
+        }
+        for (domain, _) in by_domain {
+            if !loss_fit(plan, survivors, goal, ids, [domain], now) {
+                return false
+            }
+        }
+        for lost in goal.simultaneous {
+            if !loss_fit(plan, survivors, goal, ids, lost, now) {
+                return false
+            }
         }
     }
     true
@@ -306,13 +347,10 @@ pub fn evaluate(
     project: bool,
 ) -> Evaluation {
     let mut candidates: List[survival.Target] = list.new()
-    if limits.host_max == 0 {
-        return Evaluation(target: None, basis: Load, candidates: take candidates)
-    }
     let mut eligible: Map[survival.Target, bool] = map.new()
     if let Some(evidence) = view plan {
         for v in views {
-            if load(v, limits.host_max) < limits.max_ppm {
+            if load(v) < limits.max_ppm {
                 map.insert(
                     mut eligible,
                     survival.Target(node: v.node, incarnation: v.incarnation),
@@ -329,7 +367,7 @@ pub fn evaluate(
     let mut comparable = true
     for v in views {
         let target = survival.Target(node: v.node, incarnation: v.incarnation)
-        let score = load(v, limits.host_max)
+        let score = load(v)
         if score >= limits.max_ppm {
             continue
         }

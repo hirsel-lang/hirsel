@@ -39,11 +39,11 @@ fn placement_capacity(
     m: fleet_kernel.roster.Member,
     demand: platform.operator.NetAllowances,
     cores: u32,
-) -> Result[(u64, Option[fleet_kernel.roster.Domain]), MoveError] {
+) -> Result[Available, MoveError] {
     if m.status != Serving {
         return Error(TargetNotServing)
     }
-    let (slots, caps, offered) = if m.node == c.me {
+    let (metadata_bytes, caps, offered) = if m.node == c.me {
         let Some((_, count)) = c.founder else {
             return Error(TargetNotServing)
         }
@@ -55,17 +55,28 @@ fn placement_capacity(
         let Some(seen) = fresh_witness(c, hub, m.node) else {
             return Error(TargetUnhealthy)
         }
-        (seen.slots, seen.net, seen.cores)
+        (seen.metadata_bytes, seen.net, seen.cores)
     }
     if !cores_fit(c, m.node, offered, cores) {
         return Error(CoreAllowance)
     }
     check_net_eligibility(c, m.node, caps, demand)?
-    let used = reserved(c, m.node)
-    if used >= slots {
+    let Some(
+        available,
+    ) = capacity_for(
+        c,
+        m.node,
+        placement_incarnation(c, m),
+        metadata_bytes,
+        caps,
+        offered,
+        demand,
+        cores,
+        1,
+    ) else {
         return Error(TargetFull)
     }
-    Ok((slots - used, m.failure_domain))
+    Ok(available)
 }
 
 fn placement_incarnation(c: Control, m: fleet_kernel.roster.Member) -> u64 {
@@ -81,7 +92,7 @@ fn pinned_target(
     c: Control,
     hub: host_links.HostLinks,
     member: fleet_kernel.roster.Member,
-    free: u64,
+    free: Available,
     plan: Option[fleet_kernel.placement.Plan],
 ) -> Result[(u64, u64), MoveError] {
     let incarnation = placement_incarnation(c, member)
@@ -89,7 +100,7 @@ fn pinned_target(
         let target = fleet_kernel.survival.Target(node: member.node, incarnation)
         let mut eligible: Map[fleet_kernel.survival.Target, bool] = map.new()
         map.insert(mut eligible, target, true)
-        let v = score_view_prefer(c, member, Process, None, (free, member.failure_domain))
+        let v = score_view_prefer(c, member, Process, None, free)
         let now = host_links.boot_now(hub)
         if !fleet_kernel.placement.domains_fit(evidence, [v], eligible, now)
             || !fleet_kernel.placement.feasible(evidence, target, eligible, now) {
@@ -132,7 +143,7 @@ fn placement_target(
         let Some(m) = host_links.member(hub, req) else {
             return Error(TargetNotServing)
         }
-        let (free, _) = placement_capacity(c, hub, m, demand, cores)?
+        let free = placement_capacity(c, hub, m, demand, cores)?
         return pinned_target(c, hub, m, free, plan)
     }
     if let Some(nodes) = command.allowed {
@@ -146,7 +157,7 @@ fn placement_target(
             let Some(m) = host_links.member(hub, nodes[0]) else {
                 return Error(TargetNotServing)
             }
-            let (free, _) = placement_capacity(c, hub, m, demand, cores)?
+            let free = placement_capacity(c, hub, m, demand, cores)?
             return pinned_target(c, hub, m, free, plan)
         }
     }
@@ -974,16 +985,21 @@ fn host_place_full(
     snap: store.Snapshot,
     node: u64,
 ) -> Result[bool, MoveError] waits {
-    let held = match store.get(reader, snap, c.tables.host_request_counts, node) ?=> |_| Storage {
+    let held = match store.get(reader, snap, c.tables.host_request_bytes, node) ?=> |_| Storage {
         Some(n) => n,
         None => 0u64,
     }
-    let retained = match store.get(reader, snap, c.tables.host_retained_counts, node)
+    let retained = match store.get(reader, snap, c.tables.host_retained_bytes, node)
         ?=> |_| Storage {
         Some(n) => n,
         None => 0u64,
     }
-    Ok(held >= c.place_host_max || retained >= c.place_host_retained_max)
+    Ok(
+        int.saturating_sub(c.place_metadata_bytes, held)
+            < fleet_resources.vector.PLACE_METADATA_BYTES
+            || int.saturating_sub(c.place_retained_bytes, retained)
+                < fleet_resources.vector.PLACE_METADATA_BYTES,
+    )
 }
 
 fn want_answer(
@@ -1073,11 +1089,11 @@ fn want_commit(
         fn(mut tx, e) -> Result[bool, store.Error] {
             put_delivery(mut tx, e.1, e.2)?
             store.put(mut tx, e.0.host_requested, e.2.order.place, clone(e.3))?
-            let held = match store.fetch(tx, e.0.host_request_counts, e.3.node)? {
+            let held = match store.fetch(tx, e.0.host_request_bytes, e.3.node)? {
                 Some(n) => n,
                 None => 0u64,
             }
-            store.put(mut tx, e.0.host_request_counts, e.3.node, held + 1)?
+            store.put(mut tx, e.0.host_request_bytes, e.3.node, charge_record(held)?)?
             Ok(option.is_some(grant_entry(mut tx, e.0, e.1, e.4, e.5, e.6)?))
         },
     )?
@@ -1296,7 +1312,8 @@ pub fn placement_advice(
             continue
         }
         if let Ok(available) = placement_capacity(c, hub, m, demand, cores) {
-            if available.0 >= list.len(unit) {
+            if available.headroom.metadata_bytes / fleet_resources.vector.PLACE_METADATA_BYTES
+                >= list.len(unit) {
                 list.push(mut views, score_view_prefer(c, m, Process, None, available))
                 map.insert(mut capacity, target, true)
             }

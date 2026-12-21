@@ -59,7 +59,7 @@ fn invent_other(
     Some(pollen.OTHER)
 }
 
-fn count_blind(
+fn headroom_blind(
     views: List[fleet_kernel.placement.ScoreView],
     limits: fleet_kernel.placement.Limits,
     plan: Option[fleet_kernel.placement.Plan],
@@ -68,7 +68,7 @@ fn count_blind(
     let mut blind: List[fleet_kernel.placement.ScoreView] = list.new()
     for v in views {
         let mut w = v
-        w.held = 0
+        w.headroom = w.funded
         list.push(mut blind, w)
     }
     fleet_kernel.placement.choose(blind, limits, plan, now)
@@ -87,11 +87,13 @@ fn basis_point_gauges(f: envoy.Fixture) -> List[fleet_kernel.placement.ScoreView
                 fleet_kernel.placement.ScoreView(
                     node,
                     incarnation: 0,
-                    free_slots: 0,
+                    funded: fleet_kernel.resources.records(1),
                     failure_domain: None,
-                    held: 0,
-                    wanted_bytes: p[i].local * ports.MAX_PPM,
-                    capacity_bytes: p[i].upstream * fleet_kernel.placement.SCORE_ONE,
+                    headroom: fleet_kernel.resources.records(1),
+                    pressure_ppm: ports.share(
+                        p[i].local * ports.MAX_PPM,
+                        p[i].upstream * fleet_kernel.placement.SCORE_ONE,
+                    ),
                     shares_pool: false,
                     preferred_anchor: false,
                 ),
@@ -334,7 +336,7 @@ fn fleet_compares_capacity_not_frequency() -> Result[(), ()] {
         "fleet admitted the saturated local zone",
     ))
     assert(tripped(
-        ports.check_capacity_predicate(ports.gauges, count_blind),
+        ports.check_capacity_predicate(ports.gauges, headroom_blind),
         "fleet admitted a full node",
     ))
     assert(tripped(
@@ -387,7 +389,7 @@ fn fleet_replica_release_needs_surviving_capacity_and_a_fenced_move() -> Result[
     }
     let choose: ports.Selector = fleet_kernel.placement.choose
     assert(tripped(
-        ports.check_release_handoff(fleet_kernel.move_kernel.step, count_blind),
+        ports.check_release_handoff(fleet_kernel.move_kernel.step, headroom_blind),
         "a full survivor was counted as capacity",
     ))
     assert(tripped(
@@ -412,8 +414,8 @@ fn zone(id: u64) -> fleet_kernel.roster.Domain {
     option.unwrap(fleet_kernel.roster.parse_domain("zone-\(id)"))
 }
 
-// Each healthy upstream host funds one slot. Each local host reserves one
-// upstream slot in its own zone, taking the lowest node IDs first.
+// Each healthy upstream host funds one record. Each local host reserves one
+// upstream record in its own zone, taking the lowest node IDs first.
 fn placement_page(f: envoy.Fixture) -> PlacementPage {
     let mut views: List[fleet_kernel.placement.ScoreView] = list.new()
     let mut targets: List[fleet_kernel.survival.Target] = list.new()
@@ -428,11 +430,10 @@ fn placement_page(f: envoy.Fixture) -> PlacementPage {
             let score = fleet_kernel.placement.ScoreView(
                 node,
                 incarnation: 1,
-                free_slots: 1,
+                funded: fleet_kernel.resources.records(1),
                 failure_domain: Some(zone(row.zone)),
-                held: 0,
-                wanted_bytes: 0,
-                capacity_bytes: 0,
+                headroom: fleet_kernel.resources.records(1),
+                pressure_ppm: 0,
                 shares_pool: false,
                 preferred_anchor: false,
             )
@@ -463,7 +464,6 @@ fn preview(
         plan: take plan,
     )
     let limits = fleet_kernel.placement.Limits(
-        host_max: 1,
         prefer_ppm: 0,
         max_ppm: fleet_kernel.placement.SCORE_ONE,
     )
@@ -500,7 +500,8 @@ fn check_domain_nodes(
     for (id, _) in expected {
         let goal = Some(fleet_kernel.placement.DomainGoal(
             mandatory: [zone(id)],
-            surviving_slots: 0,
+            recovery: [],
+            simultaneous: [],
         ))
         let mut nodes: List[u64] = list.new()
         for v in page.views {
@@ -521,7 +522,7 @@ fn refused(decision: fleet.live.PlacementDecision) -> bool {
     decision.decision == Refused(TargetFull) && list.len(decision.candidates) == 0
 }
 
-fn check_surviving_slots(decision: fleet.live.PlacementDecision, fits: bool) -> Result[(), String] {
+fn check_recovery(decision: fleet.live.PlacementDecision, fits: bool) -> Result[(), String] {
     if fits {
         if let Selected(_, _, _) = decision.decision {
             return Ok(())
@@ -541,7 +542,8 @@ fn check_missing_domain(
 ) -> Result[(), String] {
     let goal = Some(fleet_kernel.placement.DomainGoal(
         mandatory: [zone(missing)],
-        surviving_slots: 0,
+        recovery: [],
+        simultaneous: [],
     ))
     let decision = project(page, page.views, goal)
     if !refused(decision) {
@@ -557,10 +559,15 @@ fn check_envoy_domains(
     surviving: u64,
 ) -> Result[(), ()] {
     let page = placement_page(f)
-    let fits = Some(fleet_kernel.placement.DomainGoal(mandatory: [], surviving_slots: surviving))
+    let fits = Some(fleet_kernel.placement.DomainGoal(
+        mandatory: [],
+        recovery: fleet_kernel.resources.recover_places(surviving),
+        simultaneous: [],
+    ))
     let exceeds = Some(fleet_kernel.placement.DomainGoal(
         mandatory: [],
-        surviving_slots: surviving + 1,
+        recovery: fleet_kernel.resources.recover_places(surviving + 1),
+        simultaneous: [],
     ))
     if let Error(why) = check_domain_nodes(page, preview, expected) {
         fail(take why)
@@ -568,10 +575,10 @@ fn check_envoy_domains(
     if let Error(why) = check_missing_domain(page, preview, missing) {
         fail(take why)
     }
-    if let Error(why) = check_surviving_slots(preview(page, page.views, fits), true) {
+    if let Error(why) = check_recovery(preview(page, page.views, fits), true) {
         fail(take why)
     }
-    if let Error(why) = check_surviving_slots(preview(page, page.views, exceeds), false) {
+    if let Error(why) = check_recovery(preview(page, page.views, exceeds), false) {
         fail(take why)
     }
     assert(tripped(
@@ -583,11 +590,11 @@ fn check_envoy_domains(
         "placement admitted an unavailable mandatory domain",
     ))
     assert(tripped(
-        check_surviving_slots(collapse_domains(page, page.views, fits), true),
+        check_recovery(collapse_domains(page, page.views, fits), true),
         "placement refused surviving capacity",
     ))
     assert(tripped(
-        check_surviving_slots(skip_domain_goal(page, page.views, exceeds), false),
+        check_recovery(skip_domain_goal(page, page.views, exceeds), false),
         "placement admitted insufficient surviving capacity",
     ))
     Ok(())
