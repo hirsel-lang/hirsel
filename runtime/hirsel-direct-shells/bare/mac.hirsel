@@ -15,7 +15,14 @@ fn mac(
         cancelled()
     } else {
         acquire(cfg)
-        let allowed = permits_derived(secret_at(cfg, handle), if verify { 1 } else { 3 })
+        let allowed = permits_derived(
+            secret_at(cfg, handle),
+            if verify {
+                1
+            } else {
+                3
+            },
+        )
         release(cfg)
         if allowed && size == 0 {
             c_void.hirsel_core_raise_builtin(ctx, 1u8, site)
@@ -130,7 +137,15 @@ pub fn hirsel_core_secret_verify_hmac_sha384(
 
 @private_kernel
 fn jws_size(alg: u64) -> u64 noalloc {
-    if alg == 0 { 32 } else if alg == 1 { 48 } else if alg == 2 { 64 } else { 0 }
+    if alg == 0 {
+        32
+    } else if alg == 1 {
+        48
+    } else if alg == 2 {
+        64
+    } else {
+        0
+    }
 }
 
 @private_kernel
@@ -168,35 +183,117 @@ fn verify_policy(p: u64, n: u64) -> bool noalloc {
 }
 
 @private_kernel
+fn narrow_word(held: u64, wanted: u64, word: u64, out: u64) -> u64 noalloc {
+    let source = if rt.load64(wanted + 8) != 0 {
+        wanted
+    } else {
+        held
+    }
+    let p = rt.load64(source)
+    let size = rt.load64(source + 8)
+    if size == 0 {
+        0
+    } else if word == 0x10000000 || word == 0x20000000 {
+        // Each nonempty pairwise intersection is the narrower input pattern.
+        let prefix = if word == 0x10000000 {
+            9
+        } else {
+            15
+        }
+        let first = scope_filter(wanted, held, prefix, out + prefix, 0)
+        let count = scope_filter(held, wanted, prefix, out + prefix, first)
+        if count == 0 {
+            0
+        } else {
+            rt.copy(out, p, prefix)
+            tls_byte(out, prefix + count, 41)
+        }
+    } else if (word == 1048576 || word == 0x40000000)
+        && !matches_text(p, size, rt.load64(held), rt.load64(held + 8)) {
+        0
+    } else {
+        rt.copy(out, p, size)
+        size
+    }
+}
+
+@private_kernel
+fn narrow_text(held: u64, wanted: u64, common: u64, out: u64) -> u64 noalloc {
+    let mut i = 0
+    let mut n = 0
+    while i < 320 {
+        let word = rt.load64(rt.global(policy_order) + (i >> 1))
+        if (common & word) == word {
+            let at = if n == 0 {
+                0
+            } else {
+                n + 1
+            }
+            let size = narrow_word(held + i, wanted + i, word, out + at)
+            if size != 0 {
+                if n != 0 {
+                    rt.store8(out + n, 32)
+                }
+                n = at + size
+            }
+        }
+        i = i + 16
+    }
+    n
+}
+
+@private_kernel
 pub fn hirsel_core_secret_narrow(ctx: u64, id: u64, to: u64, site: u64) -> Outcome noalloc {
     let cfg = config_of(ctx)
     let target = rt.load64(to)
     let n = rt.load64(to + 8)
+    let request = rt.stack_alloc(320, 8)
+    let bound = rt.stack_alloc(320, 8)
+    let wanted = policy_uses(target, n, 0, request)
     let mut answer = denied()
     let mut narrowed = 0
     acquire(cfg)
     let key = secret_at(cfg, id)
-    let signed = key != 0 && signing_subset(key, target, n)
-    if key != 0 && (signed || seal_policy(target, n) || tls_send_scope(target, n, 0, 0)
-        || mtls_policy(target, n, 0, 0) || matches_text(target, n, rt.global(serve_use), 9)
-        || (ticket_key(key) && matches_text(target, n, rt.global(ticket_use), 10))) {
+    if key != 0 {
         let policy = key + 56
         let size = rt.load64(key + 48)
-        if (size == n && same(policy, target, n))
-            || (verify_policy(policy, size) && mac_policy(target, n)) {
+        let count = rt.load64(key + 24)
+        let rights = policy_uses(policy, size, count, bound)
+        if (rights != 0 && policy_within(bound, rights, request, wanted))
+            || (
+                rights == 0
+                    && target != 0
+                    && matches_text(policy, size, target, n)
+                    && sealable_policy(target, n, count)
+            ) {
             let refs = rt.load64(key + 32)
             if refs < 0xffffffffffffffff {
                 rt.store64(key + 32, refs + 1)
                 answer = result(id, 0, 0)
             }
-        } else if signed || (mac_policy(policy, size) && verify_policy(target, n)) {
-            let count = rt.load64(key + 24)
-            let r = secret_record(ctx, target, n, count, rt.load64(key + 40))
-            narrowed = r.ptr
-            if narrowed == 0 {
-                answer = result(r.requested, 2, r.available)
+        } else if (rights & wanted) != 0 {
+            let local = rt.stack_alloc(256, 8)
+            let text = if size + n <= 256 {
+                local
             } else {
-                rt.copy(narrowed + 56 + n, policy + size, count)
+                c.calloc(1, size + n)
+            }
+            if text == 0 {
+                answer = result(size + n, 2, 0)
+            } else {
+                let len = narrow_text(bound, request, rights & wanted, text)
+                if len != 0 {
+                    let r = secret_record(ctx, text, len, count, rt.load64(key + 40))
+                    narrowed = r.ptr
+                    if narrowed == 0 {
+                        answer = result(r.requested, 2, r.available)
+                    } else {
+                        rt.copy(material(narrowed), material(key), count)
+                    }
+                }
+                if text != local {
+                    c_void.free(text)
+                }
             }
         }
     }

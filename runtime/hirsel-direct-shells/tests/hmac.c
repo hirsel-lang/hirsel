@@ -39,6 +39,43 @@ static Word seal(Word ctx, Word n, Buffer *uses) {
     return id;
 }
 
+static void narrow(Word ctx) {
+    Buffer both = TEXT("mac kdf"), mixed = TEXT("digest verify"), bad = TEXT("mac verify");
+    unsigned char out[64];
+    Buffer tag = {out, 32, 0};
+    Word key = seal(ctx, 32, &both);
+    ok(hirsel_core_secret_jws_hmac_sign(ctx, key, &msg, out, 0, 0));
+    Word limited = ok(hirsel_core_secret_narrow(ctx, key, &verify, 0));
+    Word partial = ok(hirsel_core_secret_narrow(ctx, key, &mixed, 0));
+    Word again = ok(hirsel_core_secret_narrow(ctx, limited, &both, 0));
+    refused(hirsel_core_secret_narrow(ctx, key, &bad, 0), 1);
+    hirsel_core_secret_drop(ctx, key);
+    Word views[] = {limited, partial, again};
+    for (Word i = 0; i < sizeof views / sizeof *views; ++i) {
+        Word id = views[i];
+        assert(ok(hirsel_core_secret_jws_hmac_verify(ctx, id, &msg, &tag, 0, 0)) == 1);
+        refused(hirsel_core_secret_jws_hmac_sign(ctx, id, &msg, out, 0, 0), 1);
+        refused(hirsel_core_secret_derive_hmac_sha256(ctx, id, &empty, &msg, &mac, 0), 1);
+        refused(hirsel_core_secret_narrow(ctx, id, &kdf, 0), 1);
+        refused(hirsel_core_secret_narrow(ctx, id, &(Buffer)TEXT("digest"), 0), 1);
+        hirsel_core_secret_drop(ctx, id);
+    }
+
+    Buffer bound = TEXT("tls_send(*.a.test,x.b.test) mac aead(aes256-gcm) redact(32)");
+    Buffer wanted = TEXT("tls_send(x.a.test,*.b.test) open(aes256-gcm) redact(64)");
+    key = seal(ctx, 32, &bound);
+    limited = ok(hirsel_core_secret_narrow(ctx, key, &wanted, 0));
+    Buffer kept[] = {TEXT("tls_send(X.A.TEST.)"), TEXT("tls_send(x.b.test)"), TEXT("open(aes256-gcm)")};
+    Buffer denied[] = {TEXT("tls_send(y.a.test)"), TEXT("tls_send(y.b.test)"),
+                       TEXT("open(aes128-gcm)"), TEXT("redact(32)"), TEXT("redact(64)"), TEXT("verify")};
+    for (Word i = 0; i < sizeof kept / sizeof *kept; ++i)
+        hirsel_core_secret_drop(ctx, ok(hirsel_core_secret_narrow(ctx, limited, kept + i, 0)));
+    for (Word i = 0; i < sizeof denied / sizeof *denied; ++i)
+        refused(hirsel_core_secret_narrow(ctx, limited, denied + i, 0), 1);
+    hirsel_core_secret_drop(ctx, limited);
+    hirsel_core_secret_drop(ctx, key);
+}
+
 static void signed_tag(Word ctx, Word id, Word alg, unsigned char *out, const char *hex) {
     unsigned char expected[64] = {0};
     assert(strlen(hex) == 2 * (32 + 16 * alg));
@@ -92,6 +129,7 @@ static void derive(Word ctx, Word parent, Word n, const char *hex) {
 static uint8_t exercise(Word ctx, Word cfg, Word result) {
     (void)cfg;
     (void)result;
+    narrow(ctx);
     jws(ctx, 0, "0c0be2fb1f7591da03ebb53a1e6ad2f4c897023f506629e34bea9be40596b824");
     jws(ctx, 1, "8de301eb7911c55d4ab2018c78d51bf134cc9a2654f09b7ebefcd53125b7aa3f"
                 "0887b269b6468569d455524e38497698");
