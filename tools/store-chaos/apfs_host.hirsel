@@ -1,0 +1,992 @@
+type Reply {
+    code: i64,
+    out: String,
+    err: String
+}
+
+type Op = Run(List[String]) | Probe(List[String]) | Pause(u64) | Note(String) | Unlink(String)
+
+const LAST_ATTEMPT: u64 = 4
+
+fn busy_delay(attempt: u64) -> u64 {
+    [250u64, 500, 1000, 2000][attempt]
+}
+
+fn quiet() -> Reply {
+    Reply(code: 0, out: "", err: "")
+}
+
+fn diagnostic(r: Reply) -> String {
+    string.from(string.trim_ascii(r.err))
+}
+
+fn run_ok(
+    sh: scoped fn(Op) -> Result[Reply, String] waits,
+    argv: List[String],
+) -> Result[String, String] waits {
+    let r = sh(Run(clone(argv)))?
+    if r.code != 0 {
+        return Error("\(argv[0]) \(argv[1]) exited \(r.code): \(diagnostic(r))")
+    }
+    Ok(clone(r.out))
+}
+
+fn image_busy(r: Reply) -> bool {
+    if r.code != 1 && r.code != 16 {
+        return false
+    }
+    let mut at = 0u64
+    while let Some((line, next)) = string.next_line(r.err, at) {
+        at = next
+        if string.starts_with(line, "hdiutil: ") && string.ends_with(line, " - Resource busy") {
+            return true
+        }
+    }
+    false
+}
+
+fn decimal(s: String) -> bool {
+    if s == "" {
+        return false
+    }
+    for b in string.as_bytes(s) {
+        if b < b'0' || b > b'9' {
+            return false
+        }
+    }
+    true
+}
+
+fn whole_disk(node: String) -> Option[String] {
+    let Some(rest) = string.strip_prefix(node, "/dev/disk") else {
+        return None
+    }
+    let disk = match string.split_once(rest, "s") {
+        Some((n, slice)) => if decimal(slice) {
+            n
+        } else {
+            return None
+        },
+        None => rest,
+    }
+    if !decimal(disk) {
+        return None
+    }
+    Some("/dev/disk\(disk)")
+}
+
+fn plist_space(xml: String, at: u64) -> u64 {
+    let b = string.as_bytes(xml)
+    let mut i = at
+    while i < list.len(b) && (b[i] == 32 || b[i] == 9 || b[i] == 10 || b[i] == 13) {
+        i += 1
+    }
+    i
+}
+
+fn plist_tag(xml: String, mut at: u64) -> Result[String, String] {
+    let start = plist_space(xml, at)
+    if start >= string.byte_len(xml) || string.as_bytes(xml)[start] != b'<' {
+        return Error("expected a plist element")
+    }
+    let Some(end) = string.find(xml, start, ">") else {
+        return Error("unterminated plist element")
+    }
+    at = end + 1
+    Ok(string.from(string.slice(xml, start + 1, end)))
+}
+
+fn plist_text(xml: String, mut at: u64, tag: String) -> Result[String, String] {
+    let close = "</\(tag)>"
+    let Some(end) = string.find(xml, at, close) else {
+        return Error("unterminated plist <\(tag)>")
+    }
+    let raw = string.slice(xml, at, end)
+    at = end + string.byte_len(close)
+    let mut out = string.new()
+    let mut i = 0u64
+    while let Some(amp) = string.find(raw, i, "&") {
+        string.push(mut out, string.slice(raw, i, amp))
+        let Some(semi) = string.find(raw, amp, ";") else {
+            return Error("unterminated plist entity")
+        }
+        let entity = string.slice(raw, amp + 1, semi)
+        string.push(
+            mut out,
+            match entity {
+                "amp" => "&",
+                "lt" => "<",
+                "gt" => ">",
+                "quot" => "\"",
+                "apos" => "'",
+                _ => return Error("unsupported plist entity &\(entity);"),
+            },
+        )
+        i = semi + 1
+    }
+    string.push(mut out, string.slice(raw, i, string.byte_len(raw)))
+    Ok(take out)
+}
+
+fn plist_item(xml: String, mut at: u64, tag: String, mut out: String) -> Result[(), String] {
+    match tag {
+        "dict/" => string.push(mut out, "{}"),
+        "array/" => string.push(mut out, "[]"),
+        "string/" => string.push(mut out, "\"\""),
+        "true/" => string.push(mut out, "true"),
+        "false/" => string.push(mut out, "false"),
+        "string" | "data" | "date" | "real" => {
+            string.push(mut out, std.json.quote(plist_text(xml, mut at, tag)?))
+        },
+        "integer" => {
+            let raw = plist_text(xml, mut at, tag)?
+            let n = int.parse_int(string.trim_ascii(raw), 10) ?=> |_| "invalid plist integer"
+            string.push(mut out, "\(n)")
+        },
+        "dict" => {
+            string.push(mut out, "{")
+            let mut first = true
+            loop {
+                let key = plist_tag(xml, mut at)?
+                if key == "/dict" {
+                    break
+                }
+                if key != "key" {
+                    return Error("expected a plist key, got <\(key)>")
+                }
+                if !first {
+                    string.push(mut out, ",")
+                }
+                first = false
+                string.push(mut out, std.json.quote(plist_text(xml, mut at, "key")?))
+                string.push(mut out, ":")
+                let value = plist_tag(xml, mut at)?
+                plist_item(xml, mut at, value, mut out)?
+            }
+            string.push(mut out, "}")
+        },
+        "array" => {
+            string.push(mut out, "[")
+            let mut first = true
+            loop {
+                let value = plist_tag(xml, mut at)?
+                if value == "/array" {
+                    break
+                }
+                if !first {
+                    string.push(mut out, ",")
+                }
+                first = false
+                plist_item(xml, mut at, value, mut out)?
+            }
+            string.push(mut out, "]")
+        },
+        _ => return Error("unsupported plist element <\(tag)>"),
+    }
+    Ok(())
+}
+
+fn plist_json(xml: String) -> Result[String, String] {
+    let Some(start) = string.find(xml, 0, "<plist") else {
+        return Error("missing plist root")
+    }
+    let Some(end) = string.find(xml, start, ">") else {
+        return Error("unterminated plist root")
+    }
+    let mut at = end + 1
+    let mut out = string.new()
+    let tag = plist_tag(xml, mut at)?
+    plist_item(xml, mut at, tag, mut out)?
+    if plist_tag(xml, mut at)? != "/plist" || plist_space(xml, at) != string.byte_len(xml) {
+        return Error("trailing plist content")
+    }
+    Ok(take out)
+}
+
+fn image_records(
+    sh: scoped fn(Op) -> Result[Reply, String] waits,
+    image: String,
+) -> Result[List[List[String]], String] waits {
+    let text = plist_json(run_ok(sh, ["hdiutil", "info", "-plist"])?)?
+    let mut records: List[List[String]] = []
+    region r {
+        let doc = std.json.parse(r, text) ?=> |_| "invalid image registry"
+        let Ok(Arr(images)) = std.json.array_field(doc, "images") else {
+            return Error("image registry lacks images")
+        }
+        for row in images {
+            if std.json.text_field(row, "image-path") != Ok(clone(image)) {
+                continue
+            }
+            let Ok(Arr(entities)) = std.json.array_field(row, "system-entities") else {
+                return Error("image registry lacks system entities")
+            }
+            let mut nodes: List[String] = []
+            for entity in entities {
+                if let Ok(node) = std.json.text_field(entity, "dev-entry") {
+                    list.push(mut nodes, take node)
+                }
+            }
+            list.push(mut records, take nodes)
+        }
+    }
+    Ok(take records)
+}
+
+fn record_devices(nodes: List[String]) -> List[String] {
+    let mut devices: List[String] = []
+    for node in nodes {
+        if let Some(device) = whole_disk(node) {
+            if !list.contains(devices, device) {
+                list.push(mut devices, take device)
+            }
+        }
+    }
+    take devices
+}
+
+fn image_attached(
+    sh: scoped fn(Op) -> Result[Reply, String] waits,
+    image: String,
+    device: String,
+    sole: bool,
+) -> Result[bool, String] waits {
+    let records = image_records(sh, image)?
+    if list.is_empty(records) {
+        return Ok(false)
+    }
+    if sole && list.len(records) != 1 {
+        return Error("multiple attachments for \(image)")
+    }
+    for nodes in records {
+        if list.contains(record_devices(nodes), device) {
+            return Ok(true)
+        }
+    }
+    Error("\(image) is no longer bound to its attached device \(device)")
+}
+
+fn probe(sh: scoped fn(Op) -> Result[Reply, String] waits, argv: List[String]) -> String waits {
+    match sh(Probe(clone(argv))) {
+        Ok(r) => clone(r.out),
+        Error(why) => "(\(why))",
+    }
+}
+
+fn holder_tool(line: String) -> bool {
+    let name = match string.rsplit_once(line, "/") {
+        Some((_, tail)) => string.from(tail),
+        None => string.from(line),
+    }
+    let mut lower = string.new()
+    string.push_lower(mut lower, name)
+    for tool in [
+        "fsck",
+        "mds",
+        "apfs",
+        "diskimage",
+        "fseventsd",
+        "hdiutil",
+        "diskarbitration",
+        "storagekit",
+    ] {
+        if string.contains(lower, tool) {
+            return true
+        }
+    }
+    false
+}
+
+fn holders(
+    sh: scoped fn(Op) -> Result[Reply, String] waits,
+    image: String,
+    device: String,
+    stage: String,
+) -> String waits {
+    let mut nodes: List[String] = [clone(device)]
+    match image_records(sh, image) {
+        Ok(records) => {
+            for record in records {
+                for node in record {
+                    if node != "" && !list.contains(nodes, node) {
+                        list.push(mut nodes, clone(node))
+                    }
+                }
+            }
+        },
+        Error(why) => {
+            let _ = sh(Note("image registry unavailable: \(why)"))
+        },
+    }
+    let mut lsof: List[String] = ["sudo", "-n", "lsof", "-n", "--"]
+    for node in nodes {
+        list.push(mut lsof, clone(node))
+    }
+    for node in nodes {
+        if let Some(rest) = string.strip_prefix(node, "/dev/disk") {
+            list.push(mut lsof, "/dev/rdisk\(rest)")
+        }
+    }
+    let mut mounts = ""
+    let table = probe(sh, ["mount"])
+    let mut at = 0u64
+    while let Some((line, next)) = string.next_line(table, at) {
+        at = next
+        for node in nodes {
+            if string.starts_with(line, "\(node) ") {
+                string.push(mut mounts, "\n\(line)")
+                break
+            }
+        }
+    }
+    let mut text = "APFS busy holders of \(image) at \(device) (\(stage)); nodes"
+    for node in nodes {
+        string.push(mut text, " \(node)")
+    }
+    if mounts == "" {
+        mounts = " no"
+    }
+    string.push(mut text, "\nmounted:\(mounts)\nlsof:\n\(probe(sh, lsof))\ndisk daemons:")
+    let processes = probe(sh, ["ps", "-axo", "pid,ppid,stat,etime,comm"])
+    at = 0
+    while let Some((line, next)) = string.next_line(processes, at) {
+        at = next
+        if holder_tool(line) {
+            string.push(mut text, "\n\(line)")
+        }
+    }
+    take text
+}
+
+fn detach(
+    sh: scoped fn(Op) -> Result[Reply, String] waits,
+    image: String,
+    device: String,
+    sole: bool,
+    stage: String,
+) -> Result[(), String] waits {
+    if !image_attached(sh, image, device, sole)? {
+        return Error("\(image) disappeared before detach of \(device)")
+    }
+    let mut captured = ""
+    for attempt in 0u64 .. LAST_ATTEMPT + 1 {
+        let last = attempt == LAST_ATTEMPT
+        let argv: List[String] = if last {
+            ["hdiutil", "detach", "-force", clone(device)]
+        } else {
+            ["hdiutil", "detach", clone(device)]
+        }
+        let r = sh(Run(clone(argv)))?
+        if r.code == 0 {
+            if image_attached(sh, image, device, sole)? {
+                return Error("\(image) is still attached at \(device)")
+            }
+            return Ok(())
+        }
+        let text = diagnostic(r)
+        let _ = sh(Note(clone(text)))?
+        let busy = image_busy(r)
+        let missing = text == "hdiutil: detach failed - No such file or directory"
+        let failure = "hdiutil detach \(device) exited \(r.code): \(text)"
+        if !busy && !missing {
+            return Error(failure)
+        }
+        if !image_attached(sh, image, device, sole)? {
+            return Ok(())
+        }
+        if busy && captured == "" {
+            captured = holders(sh, image, device, stage)
+            let _ = sh(Note(clone(captured)))?
+        }
+        if !busy || last {
+            if captured != "" {
+                return Error("\(failure)\n\(captured)")
+            }
+            return Error(failure)
+        }
+        let _ = sh(Pause(busy_delay(attempt)))?
+        if !image_attached(sh, image, device, sole)? {
+            return Ok(())
+        }
+    }
+    Error("\(image) detach attempts exhausted")
+}
+
+fn release_image(
+    sh: scoped fn(Op) -> Result[Reply, String] waits,
+    image: String,
+) -> Result[(), String] waits {
+    for nodes in image_records(sh, image)? {
+        let devices = record_devices(nodes)
+        let mut names = ""
+        for device in devices {
+            string.push(mut names, " \(device)")
+        }
+        let _ = sh(Note("releasing stale attachment of \(image):\(names)"))?
+        for device in devices {
+            if image_attached(sh, image, device, false)? {
+                detach(sh, image, device, false, "detach")?
+            }
+        }
+    }
+    if !list.is_empty(image_records(sh, image)?) {
+        return Error("\(image) is still attached after release")
+    }
+    let _ = sh(Unlink(clone(image)))?
+    Ok(())
+}
+
+fn create_image(
+    sh: scoped fn(Op) -> Result[Reply, String] waits,
+    root: String,
+    name: String,
+) -> Result[String, String] waits {
+    for attempt in 0u64 .. LAST_ATTEMPT + 1 {
+        let image = "\(root)/scratch-\(attempt).sparseimage"
+        let r = sh(Run([
+            "hdiutil",
+            "create",
+            "-size",
+            "96m",
+            "-type",
+            "SPARSE",
+            "-fs",
+            "APFS",
+            "-volname",
+            clone(name),
+            clone(image),
+        ]))?
+        if r.code == 0 {
+            return Ok(take image)
+        }
+        let text = diagnostic(r)
+        let _ = sh(Note(clone(text)))?
+        if !image_busy(r) || attempt == LAST_ATTEMPT {
+            return Error("hdiutil create \(image) exited \(r.code): \(text)")
+        }
+        release_image(sh, image)?
+        let _ = sh(Pause(busy_delay(attempt)))?
+    }
+    Error("APFS image creation attempts exhausted")
+}
+
+fn attach(
+    sh: scoped fn(Op) -> Result[Reply, String] waits,
+    image: String,
+    volume: String,
+) -> Result[String, String] waits {
+    if !list.is_empty(image_records(sh, image)?) {
+        return Error("refusing to attach \(image) over a stale attachment")
+    }
+    let _ = run_ok(
+        sh,
+        ["hdiutil", "attach", "-nobrowse", "-mountpoint", clone(volume), clone(image)],
+    )?
+    let text = plist_json(run_ok(sh, ["diskutil", "info", "-plist", clone(volume)])?)?
+    let mut store = ""
+    region r {
+        let info = std.json.parse(r, text) ?=> |_| "invalid volume information"
+        if std.json.text_field(info, "FilesystemType") != Ok("apfs")
+            || std.json.text_field(info, "MountPoint") != Ok(clone(volume)) {
+            return Error("expected a mounted APFS image at \(volume)")
+        }
+        // The first attach entity can be a synthesized APFS volume. Eject the physical
+        // backing disk, which survives the volume unmount phase of hdiutil detach.
+        let Ok(Arr(stores)) = std.json.array_field(info, "APFSPhysicalStores") else {
+            return Error("expected APFS physical stores at \(volume)")
+        }
+        if seq.len(stores) != 1 {
+            return Error("expected a single APFS physical store at \(volume)")
+        }
+        for row in stores {
+            store = std.json.text_field(row, "APFSPhysicalStore")
+                ?=> |_| "invalid APFS physical store at \(volume)"
+        }
+    }
+    let Some(device) = whole_disk("/dev/\(store)") else {
+        return Error("invalid APFS physical store at \(volume): \(store)")
+    }
+    if !image_attached(sh, image, device, true)? {
+        return Error("attachment of \(image) to \(device) was not registered")
+    }
+    Ok(take device)
+}
+
+type Mac {
+    m: Machine,
+    out: Stdout,
+    err: Stderr,
+    evidence: Dir
+}
+
+type Scratch {
+    cell: String,
+    case: String,
+    image: String,
+    volume: String,
+    device: String
+}
+
+fn mac_shell(m: Machine, err: Stderr, op: Op) -> Result[Reply, String] waits {
+    match op {
+        Run(argv) => {
+            let raw = checked(m, machine_command("", argv))?
+            Ok(Reply(
+                code: status_code(raw.termination),
+                out: string.lossy_utf8(raw.stdout.data),
+                err: string.lossy_utf8(raw.stderr.data),
+            ))
+        },
+        Probe(argv) => {
+            let until = At(m.clock, host.mono_ns(m.clock) + 30000000000)
+            let cmd = machine_command("", argv)
+            let text = match std.exec.output(
+                m.tasks,
+                m.tools,
+                cmd,
+                bytes 1048576,
+                bytes 1048576,
+                until,
+            ) {
+                Ok(raw) => {
+                    let mut data = clone(raw.stdout.data)
+                    list.append(mut data, raw.stderr.data)
+                    let joined = string.lossy_utf8(data)
+                    let trimmed = string.from(string.trim_ascii(joined))
+                    if trimmed == "" {
+                        "(exit \(status_code(raw.termination)))"
+                    } else {
+                        trimmed
+                    }
+                },
+                Error(e) => "(\(process_error(e)))",
+            }
+            Ok(Reply(code: 0, out: text, err: ""))
+        },
+        Pause(ms) => {
+            host.sleep_until(m.clock, host.mono_ns(m.clock) + ms * 1000000)
+            Ok(quiet())
+        },
+        Note(text) => {
+            let _ = stderr.write_line(err, text)
+            Ok(quiet())
+        },
+        Unlink(image) => {
+            let Some(path) = string.strip_prefix(image, "\(m.base)/") else {
+                return Error("refusing to remove \(image) outside the APFS work directory")
+            }
+            match host.remove(m.root, path) {
+                Ok(()) | Error(NotFound) => Ok(quiet()),
+                Error(_) => Error("cannot remove \(image)"),
+            }
+        },
+    }
+}
+
+fn mac_mount(h: Mac, cell: String, case: String) -> Result[Scratch, String] waits {
+    let sh = scoped fn(op: Op) -> Result[Reply, String] waits {
+        mac_shell(h.m, h.err, op)
+    }
+    let root = "\(h.m.base)/\(cell)"
+    host.mkdir(h.m.root, "\(cell)/volume") ?=> |_| "cannot create APFS mount point"
+    let image = create_image(sh, root, "Hirsel APFS \(cell)")?
+    let volume = "\(root)/volume"
+    match attach(sh, image, volume) {
+        Ok(
+            take device,
+        ) => Ok(Scratch(
+            cell: clone(cell),
+            case: clone(case),
+            image: take image,
+            volume: take volume,
+            device: take device,
+        )),
+        Error(why) => match release_image(sh, image) {
+            Ok(()) => Error(why),
+            Error(also) => Error("\(why)\n\(also)"),
+        },
+    }
+}
+
+fn mac_remount(h: Mac, mut s: Scratch) -> Result[(), String] waits {
+    let sh = scoped fn(op: Op) -> Result[Reply, String] waits {
+        mac_shell(h.m, h.err, op)
+    }
+    let previous = replace(mut s.device, "")
+    detach(sh, s.image, previous, true, "\(s.case) remount")?
+    s.device = attach(sh, s.image, s.volume)?
+    Ok(())
+}
+
+fn mac_close(h: Mac, mut s: Scratch) -> Result[(), String] waits {
+    let sh = scoped fn(op: Op) -> Result[Reply, String] waits {
+        mac_shell(h.m, h.err, op)
+    }
+    let device = replace(mut s.device, "")
+    if device != "" {
+        detach(sh, s.image, device, true, "\(s.case) release")?
+    } else {
+        release_image(sh, s.image)?
+    }
+    let (inner, _) = mount_stat(h.m, s.cell, "volume", true)?
+    let (outer, _) = mount_stat(h.m, s.cell, ".", true)?
+    if inner != outer {
+        return Error("APFS volume is still mounted")
+    }
+    Ok(())
+}
+
+type Fill {
+    bytes: u64,
+    rounds: u64,
+    available: u64
+}
+
+fn fill_json(f: Fill) -> String {
+    "{\"bytes\":\(f.bytes),\"errno\":28,\"rounds\":\(f.rounds),\"available\":\(f.available)}"
+}
+
+fn df_available(raw: String) -> Result[u64, String] {
+    let Some((_, row)) = string.split_once(string.trim_ascii(raw), "\n") else {
+        return Error("invalid df report")
+    }
+    let mut fields: List[String] = []
+    let mut at = 0u64
+    while let Some((word, next)) = string.next_split(row, at, " ") {
+        at = next
+        if word != "" {
+            list.push(mut fields, string.from(word))
+        }
+    }
+    if list.len(fields) < 4 {
+        return Error("invalid df report")
+    }
+    Ok(number(fields[3])? * 1024)
+}
+
+fn fill_apfs(m: Machine, mount: String, request1: FillRequest) -> Result[Fill, String] waits {
+    let (device, _) = mount_stat(m, mount, ".", true)?
+    let (parent, _) = mount_stat(m, mount, "..", true)?
+    if device != request1.device
+        || device == parent
+        || !std.path.is_name(request1.source)
+        || mount_stat(m, mount, "store/\(request1.source)", true)? != (device, request1.inode) {
+        return Error("refusing to fill outside a private mount at \(mount)")
+    }
+    let mut file = host.open(m.root, "\(mount)/fill", CreateNew) ?=> |_| "cannot create APFS filler"
+    let held = host.stat_file(mut file) ?=> |_| "cannot stat APFS filler"
+    if mount_stat(m, mount, "fill", true)? != (device, held.inode) {
+        return Error("wrong APFS filler mount")
+    }
+    let mut total = 0u64
+    let mut rounds = 0u64
+    let mut converged = false
+    while !converged && rounds < 32 {
+        rounds += 1
+        let mut added = 0u64
+        for size in request1.chunks {
+            let mut block = list.filled(size, 0u8)
+            block[0] = 1
+            loop {
+                match host.write(mut file, block) {
+                    Ok(()) => {
+                        added += size
+                    },
+                    Error(WriteError(error: NoSpace, written: n)) => {
+                        added += n
+                        break
+                    },
+                    Error(_) => return Error("APFS fill failed before ENOSPC"),
+                }
+            }
+        }
+        total += added
+        match host.sync(mut file) {
+            Ok(()) => {
+                converged = added == 0
+            },
+            Error(NoSpace) => {
+                converged = true
+            },
+            Error(_) => return Error("cannot sync APFS filler"),
+        }
+    }
+    if !converged {
+        return Error("APFS filler did not converge after \(total) bytes")
+    }
+    if total == 0 {
+        return Error("disposable volume had no space before filling")
+    }
+    match host.close(take file) {
+        Ok(()) | Error(NoSpace) => (),
+        Error(_) => return Error("cannot close APFS filler"),
+    }
+    let available = df_available(utility(m, mount, ["df", "-P", "-k", "."])?)?
+    Ok(Fill(bytes: total, rounds, available))
+}
+
+fn apfs_fixture(
+    h: Mac,
+    cell: String,
+    mode: String,
+    fault: String,
+    ops: List[u64],
+) -> Result[FixtureReply, String] waits {
+    let mount = "\(cell)/volume"
+    let store = "\(mount)/store"
+    if mode == "init" || mode == "dump" {
+        let raw = checked(h.m, fixture_command(store, [clone(mode)]))?
+        return Ok(FixtureReply(
+            status: status_code(raw.termination),
+            output: string.lossy_utf8(raw.stdout.data),
+            error: string.lossy_utf8(raw.stderr.data),
+            trace: [],
+            events: [],
+        ))
+    }
+    let cmd = fixture_command(store, ["--hirsel-fault-disk=stdio", clone(mode)])
+    let mut w = start_writer(h.m, store, "apfs", fault, true, take cmd)?
+    let mut output = read_rows(h.m, mount, mut w, true)?
+    string.push(mut output, "READY\n")
+    for op in ops {
+        if w.done {
+            break
+        }
+        let sent = send_op(h.m, mut w, int.narrow(op))
+        string.push(mut output, read_rows(h.m, mount, mut w, false)?)
+        if !w.done {
+            sent?
+        }
+    }
+    let status = drain_writer(h.m, mount, mut w, false)?
+    string.push(mut output, string.lossy_utf8(w.buffer))
+    let _ = disk_finish(w.state)?
+    let mut trace = clone(w.state.report.trace)
+    if let Some(fill) = w.fill {
+        for i in 0u64 .. list.len(trace) {
+            if trace[i] == "FILL" {
+                trace[i] = "FILL \(fill.bytes) \(ENOSPC) \(fill.rounds) \(fill.available)"
+            }
+        }
+    }
+    Ok(FixtureReply(
+        status,
+        output: take output,
+        error: "",
+        trace: take trace,
+        events: clone(w.state.report.events),
+    ))
+}
+
+fn apfs_report(h: Mac, line: String) -> Result[(), String] waits {
+    let mut f = host.open(h.evidence, "cases.ndjson", Append) ?=> |_| "cannot open APFS receipts"
+    host.write(mut f, string.as_bytes("\(line)\n")) ?=> |_| "cannot write APFS receipt"
+    host.sync(mut f) ?=> |_| "cannot sync APFS receipt"
+    host.close(take f) ?=> |_| "cannot close APFS receipt"
+    Ok(())
+}
+
+fn apfs_say(h: Mac, line: String) -> Result[(), String] waits {
+    stdout.write(h.out, "\(line)\n") ?=> |_| "cannot write APFS progress"
+    Ok(())
+}
+
+fn absolute_base(argv: Args) -> Result[String, String] {
+    let Some(base) = args.get(argv, 0) else {
+        return Error("expected the absolute APFS work directory")
+    }
+    if !string.starts_with(base, "/") {
+        return Error("expected the absolute APFS work directory")
+    }
+    Ok(string.from(base))
+}
+
+fn system_forms(forms: List[List[String]]) -> String {
+    let mut out = ""
+    for form in forms {
+        string.push(mut out, "[Lit(\"--\")")
+        for word in form {
+            if word == "*" {
+                string.push(mut out, ",Any")
+            } else if word == "**" {
+                string.push(mut out, ",Rest")
+            } else {
+                string.push(mut out, ",Lit(\(std.json.quote(word)))")
+            }
+        }
+        string.push(mut out, "],")
+    }
+    take out
+}
+
+fn sign_forms() -> List[List[String]] {
+    [
+        ["codesign", "--force", "--sign", "-", "fixture"],
+        ["codesign", "--verify", "--strict", "fixture"],
+    ]
+}
+
+fn host_forms() -> List[List[String]] {
+    [
+        ["hdiutil", "info", "-plist"],
+        [
+            "hdiutil",
+            "create",
+            "-size",
+            "96m",
+            "-type",
+            "SPARSE",
+            "-fs",
+            "APFS",
+            "-volname",
+            "*",
+            "*",
+        ],
+        ["hdiutil", "attach", "-nobrowse", "-mountpoint", "*", "*"],
+        ["hdiutil", "detach", "*"],
+        ["hdiutil", "detach", "-force", "*"],
+        ["diskutil", "info", "-plist", "*"],
+        ["stat", "-f", "%d %i", "*"],
+        ["df", "-P", "-k", "."],
+        ["mount"],
+        ["ps", "-axo", "pid,ppid,stat,etime,comm"],
+        ["sudo", "-n", "lsof", "-n", "--", "**"],
+    ]
+}
+
+fn write_policy(
+    bin: Dir,
+    root: Dir,
+    base: String,
+    name: String,
+    forms: List[List[String]],
+    fixture: bool,
+) -> Result[(), String] waits {
+    let mut profiles = machine_profile(
+        "system",
+        "/usr/bin/env",
+        std.sha256.hex(contents(bin, "env")?),
+        system_forms(forms),
+        base,
+    )
+    if fixture {
+        let pinned = machine_profile(
+            "fixture", "\(base)/fixture",
+            std.sha256.hex(contents(root, "fixture")?),
+            "[Lit(\"init\")],[Lit(\"dump\")],[Lit(\"--hirsel-fault-disk=stdio\"),Lit(\"serve\")],[Lit(\"--hirsel-fault-disk=stdio\"),Lit(\"pressure\")]",
+            base,
+        )
+        string.push(mut profiles, ",\(pinned)")
+    }
+    let policy = "exec_v1.Policy(profiles:[\(profiles)])\n"
+    std.file.replace(root, name, string.as_bytes(policy)) ?=> |_| "cannot save \(name)"
+    Ok(())
+}
+
+fn sign_fixture(root: Dir, tools: Exec, tasks: Tasks) -> Result[(), String] waits {
+    for argv in sign_forms() {
+        let raw = std.exec.output(
+            tasks,
+            tools,
+            machine_command("", argv),
+            bytes 1048576,
+            bytes 1048576,
+            Never,
+        )
+            ?=> |e| "codesign: \(process_error(e))"
+        if status_code(raw.termination) != 0 {
+            return Error("codesign \(argv[1]) failed: \(string.lossy_utf8(raw.stderr.data))")
+        }
+    }
+    let _ = host.stat(root, "fixture") ?=> |_| "missing signed fixture"
+    Ok(())
+}
+
+fn run_mac(h: Mac, mode: String, shard: u64) -> Result[(), String] waits {
+    let receipts = host.open(h.evidence, "cases.ndjson", CreateNew)
+        ?=> |_| "expected a fresh APFS evidence directory"
+    host.close(take receipts) ?=> |_| "cannot create APFS receipts"
+    let done = run_apfs(h, mode, shard)?
+    std.file.write(h.evidence, "completed.json", string.as_bytes("\(done)\n"))
+        ?=> |_| "cannot record APFS completion"
+    Ok(())
+}
+
+fn refuse(err: Stderr, result1: Result[(), String]) -> Result[(), Exit] waits {
+    if let Error(why) = result1 {
+        let _ = stderr.write_line(err, why)
+        return Error(Exit(status: 1))
+    }
+    Ok(())
+}
+
+fn prepare_mac(
+    bin: Dir,
+    root: Dir,
+    base: String,
+    tools: Exec,
+    tasks: Tasks,
+) -> Result[(), String] waits {
+    sign_fixture(root, tools, tasks)?
+    write_policy(bin, root, base, "apfs.hdata", host_forms(), true)
+}
+
+fn host_mac(
+    argv: Args,
+    work: Dir,
+    evidence: Dir,
+    clock: Clock,
+    tools: Exec,
+    tasks: Tasks,
+    random: Random,
+    out: Stdout,
+    err: Stderr,
+) -> Result[(), String] waits {
+    let base = absolute_base(argv)?
+    let (Some(mode), Some(shard)) = (args.get(argv, 1), args.get(argv, 2)) else {
+        return Error("expected an APFS mode and shard")
+    }
+    let h = Mac(m: Machine(root: work, clock, tools, tasks, random, base), out, err, evidence)
+    run_mac(h, mode, number(shard)?)
+}
+
+pub fn apfs_policy(argv: Args, bin: Dir, root: Dir, err: Stderr) -> Result[(), Exit] waits {
+    refuse(
+        err,
+        match absolute_base(argv) {
+            Ok(take base) => write_policy(bin, root, base, "sign.hdata", sign_forms(), false),
+            Error(take why) => Error(take why),
+        },
+    )
+}
+
+pub fn apfs_prepare(
+    argv: Args,
+    bin: Dir,
+    root: Dir,
+    tools: Exec,
+    tasks: Tasks,
+    err: Stderr,
+) -> Result[(), Exit] waits {
+    refuse(
+        err,
+        match absolute_base(argv) {
+            Ok(take base) => prepare_mac(bin, root, base, tools, tasks),
+            Error(take why) => Error(take why),
+        },
+    )
+}
+
+pub fn apfs_host(
+    argv: Args,
+    work: Dir,
+    evidence: Dir,
+    clock: Clock,
+    tools: Exec,
+    tasks: Tasks,
+    random: Random,
+    out: Stdout,
+    err: Stderr,
+) -> Result[(), Exit] waits {
+    refuse(err, host_mac(argv, work, evidence, clock, tools, tasks, random, out, err))
+}

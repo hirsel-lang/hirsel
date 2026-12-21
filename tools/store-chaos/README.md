@@ -8,10 +8,9 @@ mkdir -p target
 "$HIRSEL" build tools/store-chaos --frozen --grant Stdin --grant Stdout --grant Stderr --grant Clock --dir . --backend direct --no-debug-bundle -o target/store-chaos
 "$HIRSEL" test tools/store-chaos --frozen --backend direct --all --grant Fs --grant Stdout -j 2
 "$HIRSEL" test tools/store-chaos/stage --frozen --backend direct --all --grant Fs --grant Stdin --grant Stdout -j 2
-python3 -B tools/store-chaos/test_harness.py
 ```
 
-Keep the host controller separate from cross-compiled guest artifacts. The APFS builder puts a target-native copy beside the fixture. Transfer both executables together. The Python checks cover only the macOS image launcher.
+Keep the host controller separate from cross-compiled guest artifacts. The APFS builder puts a target-native copy beside the fixture. Transfer both executables together.
 
 ## Bucket qualification
 
@@ -97,13 +96,30 @@ mapfile -t args <"$work/args"
   --no-debug-bundle "${args[@]}" -o "$work/fixture"
 ```
 
-APFS launches `store-chaos disk-peer` in the fixture directory. The checker hashes the fixture, emits the 64-byte HFD1 plan and reads the private fixture socket on standard input. It checks the handshake and pairs each completion with its issue before reporting it. On APFS, each manifest rename must follow a successful full sync on the same inode.
-
-The APFS host passes the socket to the fixture. The Linux guest sends the same plan on standard input and reads receipts from standard error while draining regular fixture replies from standard output. Each host handles requests to fill the disposable volume. It verifies the held inode and mount identity before creating the fill file and releases the hold only after the fill succeeds. Direct's private disk runtime uses synchronous I/O and refuses ring-only plans.
+Both hosts launch the fixture with `--hirsel-fault-disk=stdio`, send the 64-byte HFD1 plan on standard input and read receipts from standard error while draining regular fixture replies from standard output. The checker hashes the fixture, checks the handshake and pairs each completion with its issue before reporting it. On APFS, each manifest rename must follow a successful full sync on the same inode. Each host handles requests to fill the disposable volume. It verifies the held inode and mount identity before creating the fill file and releases the hold only after the fill succeeds. Direct's private disk runtime uses synchronous I/O and refuses ring-only plans.
 
 ## APFS publication and crash recovery
 
-On macOS, run `python3 tools/store-chaos/recover.py apfs FIXTURE OUTPUT MODE SHARD`. The host signs the fixture and manages disposable images. The native checker drives two mirrored publications, four cuts around the two renames, and an ENOSPC case. Each case checks the remounted manifests before reopening the Store and replaying its acknowledged transactions.
+On macOS, build and run the three APFS host entries from the repository root. `apfs_policy` writes the codesign policy. `apfs_prepare` signs the fixture and pins it in the run policy. `apfs_host` manages the disposable images. Each Exec grant must be launched with the same string it was built with.
+
+```sh
+mode=qualification shard=0 evidence="target/store-apfs-evidence-1-$shard"
+mkdir -p target "$evidence"
+work=$(mktemp -d target/apfs-work.XXXXXX)
+base=$(cd "$work" && pwd -P)
+install -m 700 FIXTURE "$work/fixture"
+flags=(--frozen --backend direct --no-debug-bundle)
+"$HIRSEL" build tools/store-chaos --entry local/store_chaos@1/main/apfs_policy "${flags[@]}" --grant ReadOnlyDir=/usr/bin --dir "$work" --grant Stderr -o target/apfs-policy
+target/apfs-policy "$base"
+sign="$work/sign.hdata system"
+"$HIRSEL" build tools/store-chaos --entry local/store_chaos@1/main/apfs_prepare "${flags[@]}" --grant ReadOnlyDir=/usr/bin --dir "$work" --grant "Exec=$sign" --grant Tasks --grant Stderr -o target/apfs-prepare
+target/apfs-prepare "--hirsel-exec=$sign" "$base"
+grant="$work/apfs.hdata system,fixture"
+"$HIRSEL" build tools/store-chaos --entry local/store_chaos@1/main/apfs_host "${flags[@]}" --dir "$work" --dir "$evidence" --grant Clock --grant "Exec=$grant" --grant Tasks --grant Random --grant Stdout --grant Stderr -o target/apfs-host
+target/apfs-host "--hirsel-exec=$grant" "$base" "$mode" "$shard"
+```
+
+The image logic runs behind a shell seam, so `"$HIRSEL" test tools/store-chaos --filter apfs` checks the hdiutil and diskutil handling on any host. The native checker drives two mirrored publications, four cuts around the two renames, and an ENOSPC case. Each case checks the remounted manifests before reopening the Store and replaying its acknowledged transactions.
 
 Use `qualification` for one cycle on shard 0 or `deep` for three shards of at least 180 minutes each. Collect each output as `store-apfs-evidence-ATTEMPT-SHARD` in a fresh directory. From that directory, run the local platform's `store-chaos apfs-aggregate MODE ATTEMPT` to validate all rows and print the summary.
 
