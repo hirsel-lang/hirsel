@@ -1,0 +1,317 @@
+const MAX_BYTES: u64 = 67108864
+
+fn size(d: Dir) -> Result[u64, String] waits {
+    let mut walk = std.dir.walk(d, None)
+    let mut n = 0u64
+    while let Some(e) = (std.dir.next(mut walk) ?=> |_| "cannot walk snapshots") {
+        match e.kind {
+            File => {
+                let info = host.stat(d, e.name) ?=> |_| "cannot stat \(e.name)"
+                n += info.size
+            },
+            Directory => (),
+            _ => return Error("unexpected snapshot entry \(e.name)"),
+        }
+    }
+    Ok(n)
+}
+
+fn install_tree(src: Dir, parent: Dir, name: String, limit: u64) -> Result[(), String] waits {
+    if !std.path.is_name(name) {
+        return Error("invalid target name")
+    }
+    let mut next = string.with_capacity(32 + host.TEMP_NAME_SPARE_BYTES)
+    string.push(mut next, ".incoming-")
+    let dest = std.dir.create_temp(parent, mut next) ?=> |_| "cannot stage \(name)"
+    if let Error(why) = copy_tree(src, dest, limit) {
+        let _ = std.dir.remove_all(parent, next)
+        return Error(clone(why))
+    }
+    let previous = "\(next).previous"
+    let old = exists(parent, name)?
+    if old {
+        host.rename_dir(parent, name, previous) ?=> |_| "cannot save previous \(name)"
+    }
+    if let Error(_) = host.rename_dir(parent, next, name) {
+        if old {
+            host.rename_dir(parent, previous, name) ?=> |_| "restore \(name) from \(previous)"
+        }
+        let _ = std.dir.remove_all(parent, next)
+        return Error("cannot install \(name)")
+    }
+    if old {
+        std.dir.remove_all(parent, previous) ?=> |_| "cannot remove \(previous)"
+    }
+    Ok(())
+}
+
+type Case {
+    kind: String,
+    scenario: String,
+    cut: u64,
+    bytes: u64
+}
+
+type Manifest {
+    commit: String,
+    format: u64,
+    cases: List[Case]
+}
+
+fn id(c: Case) -> String {
+    "\(c.kind)-\(c.scenario)-cut\(c.cut)"
+}
+
+fn parse_manifest(raw: String) -> Result[Manifest, String] {
+    region r {
+        let doc = std.json.parse(r, raw) ?=> |_| "invalid W2 manifest"
+        let commit = std.json.text_field(doc, "commit") ?=> |_| "missing commit"
+        let fmt = std.json.u64_field(doc, "format") ?=> |_| "missing format"
+        let total = std.json.u64_field(doc, "total_bytes") ?=> |_| "missing total_bytes"
+        let Ok(Arr(items)) = std.json.array_field(doc, "cases") else {
+            return Error("missing cases")
+        }
+        let mut cases: List[Case] = []
+        let mut seen: List[String] = []
+        let mut actual = 0u64
+        for item in items {
+            let name = std.json.text_field(item, "id") ?=> |_| "missing id"
+            let kind = std.json.text_field(item, "kind") ?=> |_| "missing kind"
+            let scenario = std.json.text_field(item, "scenario") ?=> |_| "missing scenario"
+            let cut = std.json.u64_field(item, "cut") ?=> |_| "missing cut"
+            let bytes1 = std.json.u64_field(item, "bytes") ?=> |_| "missing bytes"
+            let c = Case(kind, scenario, cut, bytes: bytes1)
+            if (c.kind != "disk" && c.kind != "journal")
+                || !list.contains(scenarios(c.kind, true), c.scenario)
+                || !std.path.is_name(name)
+                || name != id(c)
+                || list.contains(seen, name)
+                || bytes1 == 0
+                || bytes1 > MAX_BYTES - actual {
+                return Error("invalid W2 case \(name)")
+            }
+            actual += bytes1
+            list.push(mut seen, take name)
+            list.push(mut cases, take c)
+        }
+        if list.is_empty(cases) || actual != total {
+            return Error("empty or inconsistent W2 manifest")
+        }
+        return Ok(Manifest(commit, format: fmt, cases: take cases))
+    }
+}
+
+fn load(d: Dir) -> Result[Manifest, String] waits {
+    let m = parse_manifest(text(d, "manifest.json")?)?
+    for c in m.cases {
+        let dir = narrow(d, id(c))?
+        if !exists(dir, "meta.txt")? || size(dir)? != c.bytes {
+            return Error("incomplete W2 case \(id(c))")
+        }
+    }
+    Ok(take m)
+}
+
+fn promote_set(
+    stage_dir: Dir,
+    parent: Dir,
+    out: Stdout,
+    words: List[String],
+) -> Result[(), String] waits {
+    let opts = tool.flags.parse(words, ["--max-bytes"], [])?
+    let limit = tool.flags.number(opts, "--max-bytes", MAX_BYTES)?
+    if list.len(opts.positional) != 1 || limit > MAX_BYTES {
+        return Error("expected TARGET_NAME [--max-bytes N]")
+    }
+    let bytes1 = size(stage_dir)?
+    if bytes1 > limit {
+        return Error("staged set (\(bytes1) B) exceeds disk cap (\(limit) B)")
+    }
+    let _ = load(stage_dir)?
+    install_tree(stage_dir, parent, opts.positional[0], limit)?
+    say(out, "promoted last-green W2 set (\(bytes1) B)")
+}
+
+pub fn promote(
+    argv: Args,
+    stage_dir: Dir,
+    parent: Dir,
+    out: Stdout,
+    err: Stderr,
+) -> Result[(), Exit] waits {
+    finish(err, promote_set(stage_dir, parent, out, args_list(argv)))
+}
+
+fn cuts(n: u64, cap: u64) -> List[u64] {
+    let mut picked: List[u64] = []
+    if n < cap {
+        for i in 0u64 .. n + 1 {
+            list.push(mut picked, i)
+        }
+        return take picked
+    }
+    picked = [0, 1, n - 1, n]
+    let denominator = cap - 3
+    for i in 1u64 .. denominator {
+        let part = i * (n % denominator)
+        let q = i * (n / denominator) + part / denominator
+        let r = 2 * (part % denominator)
+        let k = if r > denominator || (r == denominator && q % 2 == 1) {
+            q + 1
+        } else {
+            q
+        }
+        if !list.contains(picked, k) {
+            list.push(mut picked, k)
+        }
+    }
+    list.sort_ordered(mut picked)
+    take picked
+}
+
+fn capture(
+    h: Driver,
+    fmt: u64,
+    run_dir: Dir,
+    run_path: String,
+    commit: String,
+    limit: u64,
+    max_cuts: u64,
+) -> Result[(), String] waits {
+    if max_cuts < 4 || limit > MAX_BYTES || !string.starts_with(run_path, "/") || commit == "" {
+        return Error("invalid W2 capture settings")
+    }
+    let name = "cross-build-stage"
+    if exists(run_dir, name)? {
+        std.dir.remove_all(run_dir, name) ?=> |_| "cannot clear previous stage"
+    }
+    let stage_dir = mkdir(run_dir, name)?
+    let mut rows: List[String] = []
+    let mut total = 0u64
+    let mut capped = false
+    for kind in ["disk", "journal"] {
+        for scenario in scenarios(kind, true) {
+            if capped {
+                break
+            }
+            let n = count(h, kind, scenario)?
+            let cap = if scenario == "install" {
+                24u64
+            } else {
+                16u64
+            }
+            for cut in cuts(n, order.min(cap, max_cuts)) {
+                let key = "\(kind)-\(scenario)-cut\(cut)"
+                let _ = checked(
+                    h,
+                    kind,
+                    [clone(scenario), "\(cut)"],
+                    [("HIRSEL_W2_DUMP_DIR", "\(run_path)/\(name)/\(key)")],
+                )?
+                let dir = narrow(stage_dir, key)?
+                if !exists(dir, "meta.txt")? {
+                    return Error("missing \(key) metadata")
+                }
+                let nbytes = size(dir)?
+                if nbytes > limit - total {
+                    std.dir.remove_all(stage_dir, key) ?=> |_| "cannot discard oversized case"
+                    capped = true
+                    break
+                }
+                total += nbytes
+                list.push(
+                    mut rows, "{\"id\":\"\(key)\",\"kind\":\"\(kind)\",\"scenario\":\"\(scenario)\",\"cut\":\(cut),\"bytes\":\(nbytes)}",
+                )
+            }
+        }
+    }
+    if list.is_empty(rows) {
+        return Error("capture produced zero cases within disk budget")
+    }
+    let Some(t) = std.time.from_unix_ms(host.wall_ms(h.clock)) else {
+        return Error("clock unavailable")
+    }
+    let mut date = ""
+    std.time.push_rfc3339(mut date, t, 0, 6) ?=> |_| "invalid capture time"
+    let mut manifest = "{\"commit\":\(std.json.quote(commit)),\"format\":\(fmt),\"captured_utc\":\"\(date)\",\"total_bytes\":\(total),\"max_bytes\":\(limit),\"capped\":\(capped),\"cases\":["
+    string.join(mut manifest, rows, ",")
+    string.push(mut manifest, "]}\n")
+    put(stage_dir, "manifest.json", manifest)?
+    say(h.out, "captured \(list.len(rows)) W2 states (\(total) B, format \(fmt))")
+}
+
+fn reopen(h: Driver, fmt: u64, run_dir: Dir, saved: Dir, path: String) -> Result[(), String] waits {
+    let log = "cross-build.jsonl"
+    if !exists(saved, "manifest.json")? {
+        if !list.is_empty(entries(saved)?) {
+            return Error("saved W2 set lacks a manifest")
+        }
+        put(
+            run_dir,
+            log, "{\"kind\":\"summary\",\"status\":\"bootstrap_empty\",\"current_format\":\(fmt),\"checked\":0,\"failed\":0}\n",
+        )?
+        return say(h.out, "cross-build reopen: no prior last-green set (bootstrap)")
+    }
+    let m = load(saved)?
+    let mut report = ""
+    let mut failed = 0u64
+    let mut seen = 0u64
+    let retired = m.format != fmt
+    for c in m.cases {
+        let name = id(c)
+        if retired
+            && !exists(saved, "\(name)/fs/MANIFEST.a")?
+            && !exists(saved, "\(name)/fs/MANIFEST.b")? {
+            continue
+        }
+        let result1 = fixture(
+            h,
+            c.kind,
+            [clone(c.scenario), "count"],
+            [("HIRSEL_W2_LOAD_DIR", "\(path)/\(name)")],
+        )
+        seen += 1
+        let (passed, code, err) = match result1 {
+            Ok(reply) => (
+                if retired {
+                    reply.code == 35 && string.ends_with(reply.err, "store phase read: status 35\n")
+                } else {
+                    reply.code == 0
+                }, "\(reply.code)",
+                clone(reply.err),
+            ),
+            Error(why) => (false, "null", clone(why)),
+        }
+        if !passed {
+            failed += 1
+        }
+        string.push(
+            mut report, "{\"kind\":\"case\",\"id\":\"\(name)\",\"scenario\":\"\(c.scenario)\",\"cut\":\(c.cut),\"passed\":\(passed),\"exit_status\":\(code),\"stderr\":\(std.json.quote(err))}\n",
+        )
+        if retired {
+            break
+        }
+    }
+    let status = if seen == 0 {
+        failed = 1
+        "no_manifest_sample"
+    } else if retired {
+        if failed == 0 {
+            "format_retired"
+        } else {
+            "retired_format_accepted"
+        }
+    } else if failed == 0 {
+        "ok"
+    } else {
+        "failed"
+    }
+    string.push(
+        mut report, "{\"kind\":\"summary\",\"status\":\"\(status)\",\"saved_commit\":\(std.json.quote(m.commit)),\"saved_format\":\(m.format),\"current_format\":\(fmt),\"checked\":\(seen),\"failed\":\(failed)}\n",
+    )
+    put(run_dir, log, report)?
+    if failed != 0 {
+        return Error("cross-build reopen \(status): \(failed) failed")
+    }
+    say(h.out, "cross-build reopen \(status): \(seen)/\(seen) passed")
+}

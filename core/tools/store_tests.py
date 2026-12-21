@@ -1,6 +1,4 @@
-#!/usr/bin/env python3
-"""Run Store package tests and evaluator laws across selected engines."""
-import argparse
+"""Package inputs for the Python Fleet, Lean and VOPR consumers."""
 import hashlib
 import json
 import os
@@ -17,21 +15,6 @@ except ModuleNotFoundError:
     from tools.lib import hdata
 
 from case_progress import run_case
-from std_native import ROOT, Evaluator, library_sources
-
-
-BYTE_LAWS = ('refused_reply', 'directory_overwrite_images',
-             'model', 'snapshots', 'reads_ranges', 'call_info', 'resident', 'foreign', 'frames', 'follow', 'node_ids',
-             'typed_indexes', 'schema_numbers', 'catalog_invalid', 'index_refusal', 'put_validation',
-             'typed_foreign', 'drop_recreate', 'typed_resident', 'typed_model', 'close_follow', 'abort_budget',
-             'look', 'look_faults', 'changes', 'shared_changes', 'changes_identity', 'info_mut', 'changes_rewritten_equal',
-             'assembly_indexed_recreate', 'read_liveness', 'overwrite_account', 'index_writes', 'read_cover', 'read_spans', 'range_prefix', 'published_value',
-             'frame_size', 'stored_size', 'shared_payload_copy', 'branches', 'pin_settle',
-             'fork_shared_head', 'fork_old_snapshot', 'fork_settle', 'pinned_delete', 'step_bounds',
-             'streams', 'request_digest', 'keyset_pages')
-
-
-INSTRUCTION_ALLOWANCES = {'overwrite_account': 2_938_057_059}
 
 
 TOOLCHAIN_PACKAGES = {'store', 'doc', 'runner', 'lease_directory', 'replay', 'platform', 'search', 'mcp', 'cli'}
@@ -141,28 +124,14 @@ def _vendored_corpus(root, hex_digest):
     return package, [dep_root for _, _, dep_root in deps]
 
 
-def vendored_package(root, name):
-    found = []
-    for shard in sorted((root / 'core/vendor').iterdir()):
-        if not shard.is_dir():
-            continue
-        for entry in sorted(shard.iterdir()):
-            package, _ = _vendored_corpus(root, shard.name + entry.name)
-            if package['package']['name'] == name:
-                found.append(package)
-    if len(found) != 1:
-        raise ValueError(f'core/vendor holds {len(found)} copies of {name}; expected one')
-    return found[0]
-
-
-def inputs(root, tests=False, package='store', with_tests=(), compiler=None, *, preserve_aliases=False):
+def inputs(root, tests=False, package='store', with_tests=(), compiler=None):
     packages = []
     for name in ('core', 'std'):
         packages.append({
             'package': {'name': name, 'version': '1'},
             'comptime': {} if name == 'core' else hdata.package(root / 'core/std', compiler)['comptime'],
             'dependencies': [] if name == 'core' else [{'name': 'core', 'version': '1'}],
-            'sources': library_sources(root / 'core' / name, name == 'core', compiler=compiler)})
+            'sources': hdata.library_sources(root / 'core' / name, name == 'core', compiler=compiler)})
     placed = set()
     placed_roots = set()
 
@@ -197,9 +166,7 @@ def inputs(root, tests=False, package='store', with_tests=(), compiler=None, *, 
         for alias, dep in manifest['dependencies'].items():
             dependency = {'name': dep['package'], 'version': str(dep['major'])}
             if alias != dep['package'].rsplit('/', 1)[-1]:
-                if not preserve_aliases:
-                    raise ValueError(f"{manifest['name']}: --inputs cannot carry alias {alias} for {dep['package']}")
-                dependency['alias'] = alias
+                raise ValueError(f"{manifest['name']}: --inputs cannot carry alias {alias} for {dep['package']}")
             dependencies.append(dependency)
         packages.append({
             'package': {'name': manifest['name'], 'version': str(manifest['version'].split('.')[0])},
@@ -218,24 +185,6 @@ def runner_inputs(root):
     return inputs(root, tests=True, package='runner', with_tests=('store',))
 
 
-def crash_inputs(root):
-    return inputs(root, package='store-crash', with_tests=('store', 'runner'))
-
-
-def runner_manifest(root, work, name, runner=None, extra=(), crash=False):
-    m = crash_inputs(root) if crash else runner_inputs(root)
-    sources = next(p for p in m['packages'] if p['package']['name'] == 'runner')['sources']
-    if runner is not None:
-        for s in sources:
-            if s['file'].endswith('/runner.hirsel'):
-                s['file'] = str(runner)
-    for path, module in extra:
-        m['packages'][-1]['sources'].append(dict(file=str(path), modules=[module], signatures=False))
-    out = work / (name + '.json')
-    out.write_text(json.dumps(m))
-    return out
-
-
 def split_entry(entry):
     segments = entry.split('/')
     at = next(i for i, segment in enumerate(segments) if '@' in segment)
@@ -244,7 +193,7 @@ def split_entry(entry):
     return name, version, modules, function
 
 
-def fixture_member(work, packages, entry, exports, test_limit=None, test_grants=()):
+def fixture_member(work, packages, entry, exports):
     package_name, _, modules, function = split_entry(entry)
     module = '.'.join(modules)
     paths = {p['package']['name']: p['package']['name'].rsplit('/', 1)[-1]
@@ -257,19 +206,13 @@ def fixture_member(work, packages, entry, exports, test_limit=None, test_grants=
     for package in packages:
         name = package['package']['name']
         sources = package['sources']
-        if name == 'core':
-            for row in sources:
-                destination = (libraries / name).joinpath(*row['modules']).with_suffix('.hirsel')
-                destination.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copyfile(row['file'], destination)
-            continue
-        directory = libraries / 'std' if name == 'std' else programs / paths[name]
+        directory = programs / paths[name]
         directory.mkdir()
         source_rows = []
         for row in sources:
             source = Path(row['file'])
-            filename = row['package_path'] if name == 'std' else source.name
-            if name != 'std' and (directory / filename).exists():
+            filename = source.name
+            if (directory / filename).exists():
                 filename = f'{len(source_rows)}-{filename}'
             (directory / filename).parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(source, directory / filename)
@@ -288,14 +231,7 @@ def fixture_member(work, packages, entry, exports, test_limit=None, test_grants=
                 dependencies.append(f'("{alias}", Path(package: "{dep}", major: {major}, '
                                     f'path: "../{paths[dep]}", authority: {authority}))')
         fields = ''
-        if name == package_name and test_limit is not None:
-            grants = ', '.join(test_grants)
-            fields = f'tests: Some(Tests(sources: [], root_limit: Some({test_limit}), grants: [{grants}], runs: [])),'
-        elif name == package_name:
-            if exports is None:
-                declared = hdata.package(Path(sources[0]['file']).parent)['program']['exports']
-                exports = [(label, hdata.option(row['module']) or 'main', row['function'])
-                           for label, row in declared if row['role']['case'] == 'Replay']
+        if name == package_name:
             rows = ', '.join(f'("{label}", Export(role: Replay, module: Some("{mod}"), function: "{fn}"))'
                              for label, mod, fn in exports)
             fields = (f'program: Some(Program(module: Some("{module}"), function: Some("{function}"),'
@@ -310,307 +246,8 @@ def fixture_member(work, packages, entry, exports, test_limit=None, test_grants=
     return programs / paths[package_name]
 
 
-def place_fixture(work, corpus, entry, exports=None):
-    member = fixture_member(work, corpus['packages'], entry, exports)
-    return [str(member), '--libraries', str(work / 'libraries')]
-
-
-def native_fixture(compiler, work, corpus, entry, exports=None, *, test_limit=None, test_grants=()):
+def native_fixture(compiler, work, corpus, entry, exports):
     packages = [p for p in corpus['packages'] if p['package']['name'] not in ('core', 'std')]
-    member = fixture_member(work, packages, entry, exports, test_limit, test_grants)
+    member = fixture_member(work, packages, entry, exports)
     run_case(f'{entry}:lock', 'direct', [compiler, 'lock', '.', '--offline'], cwd=member.parent, check=True)
     return member.relative_to(work.parent)
-
-
-DEPENDENT_CONTROLS = ('journal_input_refused', 'holder_table_refused', 'declare_state_refused',
-                      'pack_disk_state_refused', 'pager_state_refused', 'disk_pager_state_refused',
-                      'record_retention_refused', 'dir_journal_state_refused',
-                      'history_register_refused', 'history_locator_refused', 'history_open_base_refused',
-                      'history_pack_stream_refused', 'prepared_register_head_refused',
-                      'prepared_capture_state_refused', 'capture_lock_refused', 'capture_packs_refused',
-                      'stream_settle_view_refused', 'stream_follow_material_refused',
-                      'stream_hold_guard_refused', 'stream_claim_machine_refused',
-                      'issued_register_head_refused', 'object_writer_state_refused',
-                      'object_worker_open_refused', 'object_cut_published_refused',
-                      'object_journal_start_refused', 'object_journal_session_refused',
-                      'index_owner_refused', 'index_bindings_refused', 'index_registry_refused',
-                      'index_registration_refused', 'registered_index_refused',
-                      'reader_state_refused', 'read_only_state_refused', 'entry_cursor_refused',
-                      'i8_row_escape_refused', 'tx_state_refused', 'transfer_state_refused', 'index_walk_refused')
-CHECKER_CONTROLS = ('look_put_refused', 'look_info_refused', 'index_rows_escape_refused',
-                    'index_rows_write_refused', 'completion_unreachable',
-                    'view_tx_write_refused', *DEPENDENT_CONTROLS)
-
-
-def checker_controls(root, compiler, work, controls=CHECKER_CONTROLS):
-    rows = []
-    for control in controls:
-        negative = inputs(root)
-        source = dict(
-            file=str(root / ('core/programs/store/' + control + '.hirsel')),
-            modules=[control], signatures=False)
-        if control in DEPENDENT_CONTROLS:
-            dependencies = ['core', 'store']
-            if control == 'history_pack_stream_refused':
-                dependencies.append('std')
-            if control in ('history_register_refused', 'stream_settle_view_refused',
-                           'stream_hold_guard_refused', 'issued_register_head_refused'):
-                dependencies.append('hirsel.ai/s3')
-            negative['packages'].append({
-                'package': {'name': control, 'version': '1'},
-                'dependencies': [{'name': name, 'version': '1'} for name in dependencies],
-                'sources': [source],
-            })
-        else:
-            negative['packages'][-1]['sources'].append(source)
-        rejected = work / (control + '.json')
-        rejected.write_text(json.dumps(negative))
-        result = run_case(control, 'checker', [str(compiler), 'check', '--inputs', str(rejected),
-                                 '--source-core', '--source-std', '--store', str(work / control),
-                                 '--json'], capture_output=True, text=True)
-        envelope = json.loads(result.stdout)
-        report = envelope['result']
-        diags = envelope.get('diagnostics', [])
-        ds = [d for d in diags if d.get('kind') == 'refusal']
-        expected = {
-            'completion_unreachable': [('PROG-2', '`store@1/store/Completion` is private or opaque')],
-            'journal_input_refused': [('PROG-2', '`store@1/format/JournalInput` is private or opaque')],
-            'holder_table_refused': [('PROG-2', '`store@1/pages/HolderTable` is private or opaque')],
-            'pack_disk_state_refused': [('PROG-2', '`store@1/manifest/PackDiskState` is private or opaque')],
-            'pager_state_refused': [('PROG-2', '`store@1/pager/PagerState` is private or opaque')],
-            'disk_pager_state_refused': [('PROG-2', '`store@1/pager/DiskPagerState` is private or opaque')],
-            'record_retention_refused': [('PROG-2', '`store@1/journal/RecordRetention` is private or opaque')],
-            'dir_journal_state_refused': [('PROG-2', '`store@1/journal/DirJournalState` is private or opaque')],
-            'history_register_refused': [('PROG-2', '`store@1/history/HistoryRegister` is private or opaque')],
-            'history_locator_refused': [('PROG-2', '`store@1/history/HistoryLocator` is private or opaque')],
-            'history_open_base_refused': [('PROG-2', '`store@1/history/HistoryOpenBase` is private or opaque')],
-            'history_pack_stream_refused': [('PROG-2', '`store@1/history/HistoryPackStream` is private or opaque')],
-            'prepared_register_head_refused': [('PROG-2', '`store@1/history/PreparedRegisterHead` is private or opaque')],
-            'prepared_capture_state_refused': [('PROG-2', '`store@1/capture/PreparedState` is private or opaque')],
-            'capture_lock_refused': [('PROG-2', '`store@1/capture/CaptureLock` is private or opaque')],
-            'capture_packs_refused': [('PROG-2', '`store@1/capture/CapturePacks` is private or opaque')],
-            'stream_settle_view_refused': [('PROG-2', '`store@1/host_stream/SettleView` is private or opaque')],
-            'stream_follow_material_refused': [('PROG-2', '`store@1/host_stream/StreamFollowMaterial` is private or opaque')],
-            'stream_hold_guard_refused': [('PROG-2', '`store@1/host_stream/HoldGuard` is private or opaque')],
-            'stream_claim_machine_refused': [('PROG-2', '`store@1/host_stream/ClaimMachine` is private or opaque')],
-            'issued_register_head_refused': [('PROG-2', '`store@1/history/IssuedRegisterHead` is private or opaque')],
-            'object_writer_state_refused': [('PROG-2', '`store@1/object_writer/ObjectWriterState` is private or opaque')],
-            'object_worker_open_refused': [('PROG-2', '`store@1/object_writer/ObjectWorkerOpen` is private or opaque')],
-            'object_cut_published_refused': [('PROG-2', '`store@1/object_writer/PublishedCut` is private or opaque')],
-            'object_journal_start_refused': [('PROG-2', '`store@1/object_writer/ObjectJournalStart` is private or opaque')],
-            'object_journal_session_refused': [('PROG-2', '`store@1/object_writer/ObjectJournalSession` is private or opaque')],
-            'index_owner_refused': [('PROG-2', '`store@1/indexes/IndexOwner` is private or opaque')],
-            'index_bindings_refused': [('PROG-2', '`store@1/indexes/IndexBindings` is private or opaque')],
-            'index_registry_refused': [('PROG-2', '`store@1/indexes/IndexRegistry` is private or opaque')],
-            'index_registration_refused': [('PROG-2', '`store@1/indexes/IndexRegistration` is private or opaque')],
-            'registered_index_refused': [('PROG-2', '`store@1/indexes/RegisteredIndex` is private or opaque')],
-            'reader_state_refused': [('PROG-2', '`store@1/read/ReaderState` is private or opaque')],
-            'tx_state_refused': [('PROG-2', '`store@1/txn/TxState` is private or opaque')],
-            'transfer_state_refused': [('PROG-2', '`store@1/transfer/TransferState` is private or opaque')],
-            'index_walk_refused': [('PROG-2', '`store@1/maintenance/IndexWalk` is private or opaque')],
-            'read_only_state_refused': [('PROG-2', '`store@1/read/ReadOnlyState` is private or opaque')],
-            'entry_cursor_refused': [('PROG-2', '`store@1/read/EntryCursor` is private or opaque')],
-            'i8_row_escape_refused': [('LANG-13', 'scoped[view] fn results with anchors are reserved')],
-            'declare_state_refused': [('PROG-2', '`store@1/catalog/DeclareState` is private or opaque')],
-            'index_rows_escape_refused': [('LANG-13', 'scoped[view] fn results with anchors are reserved')],
-            'index_rows_write_refused': [('OWN-10', '`tx` is viewed')],
-            'view_tx_write_refused': [('OWN-10', '`tx` is viewed')],
-            'look_info_refused': [('OWN-5', '`tx` is not writable'),
-                                  ('PROG-2', '`Tx` is opaque outside its module'),
-                                  ('PROG-2', '`RequestDigest` is opaque outside its module'),
-                                  ('PROG-2', '`RequestDigest` is opaque outside its module')],
-        }.get(control, [('OWN-5', '`tx` is not writable')])
-        actual = [(d.get('rule'), d.get('message')) for d in ds]
-        good = (result.returncode == 1 and report.get('accepted') is False
-                and sorted(actual) == sorted(expected)
-                and not any(d.get('kind') in ('gap', 'resource') for d in diags))
-        rows.append(dict(engine='checker', law=control, passed=good, result=report))
-        if (work / control).is_dir():
-            shutil.rmtree(work / control)
-        print(f'checker {control}: {"PASS" if good else "FAIL"}', flush=True)
-    return rows
-
-
-S1_EVAL_SHARDS = 8
-S1_NATIVE_SHARDS = 16
-RELEASE_SMOKE = (
-    'store@1/store/journal_cancel_issued_sync',
-    'store@1/store/journal_append_window',
-    'store@1/store/journal_failed_child_after_return',
-    'store@1/store/journal_follower_cut',
-    'store@1/store/journal_follower_poison',
-    'store@1/store/journal_follower_restart',
-    'store@1/store/journal_scheduled_ack',
-    'store@1/store/projector_survives_power_cut_in_merge_and_retire',
-    'store@1/store/tend_cut_survives_power_cut_with_commits_between_quanta',
-    'store@1/store/test_la5_backup_fresh_child',
-    'store@1/store/disk_test_manifest_dual_slot_rot_recovery',
-    'store@1/store/test_crash_arm_second_branch_after_rename',
-)
-
-
-def parse_eval_shard(spec):
-    parts = spec.split('/')
-    if len(parts) != 2 or not all(p.isdigit() for p in parts):
-        raise argparse.ArgumentTypeError(f'expected I/N shard spec, got {spec!r}')
-    index, total = int(parts[0]), int(parts[1])
-    if total < 1 or not 1 <= index <= total:
-        raise argparse.ArgumentTypeError(f'shard index must be in 1..{total}, got {index}')
-    return index, total
-
-
-def eval_shard_laws(index, total):
-    return BYTE_LAWS[index - 1::total]
-
-
-def native_shard_definitions(report, index, total):
-    body = report['result'] if report.get('v') == 2 else report
-    definitions = sorted({row['definition'] for row in body['tests']})
-    return definitions[index - 1::total]
-
-
-def main():
-    p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument('--root', type=Path, default=ROOT)
-    p.add_argument('--compiler', type=Path)
-    p.add_argument('--evaluator', type=Path)
-    p.add_argument('--runtime', type=Path, default=os.environ.get('HIRSEL_CORE_RT_ARCHIVE'))
-    p.add_argument('--schedule-runtime', type=Path, default=os.environ.get('HIRSEL_STD_SCHEDULE_RUNTIME'))
-    p.add_argument('--cc', type=Path)
-    p.add_argument('--backend', action='append', choices=['evaluator', 'direct', 'direct-release'])
-    p.add_argument('--no-checker', action='store_true', help='skip checker_controls when covered by another target')
-    p.add_argument('--checker-only', action='store_true', help='run only checker_controls')
-    p.add_argument('--eval-shard', type=parse_eval_shard, help='run 1-based shard I/N of evaluator BYTE_LAWS')
-    native_mode = p.add_mutually_exclusive_group()
-    native_mode.add_argument('--native-shard', type=parse_eval_shard)
-    native_mode.add_argument('--schedules-only', action='store_true')
-    native_mode.add_argument('--smoke', action='store_true', help='run only RELEASE_SMOKE, without schedules')
-    p.add_argument('--report', type=Path)
-    p.add_argument('--test-threads', type=int, choices=[1], default=1)
-    args = p.parse_args()
-    engines = () if args.checker_only else (args.backend or ['evaluator', 'direct', 'direct-release'])
-    if (args.native_shard or args.schedules_only or args.smoke) and (len(engines) != 1 or 'evaluator' in engines):
-        p.error('select one native backend for --native-shard, --schedules-only or --smoke')
-    if not os.environ.get('HIRSEL_CONFIG_EXPORTER'):
-        p.error('Store S1 requires HIRSEL_CONFIG_EXPORTER from the test inputs')
-    rows = []
-    with tempfile.TemporaryDirectory(prefix='hirsel-store-laws-') as tmp:
-        work = Path(tmp)
-        manifest = work / 'inputs.json'
-        manifest.write_text(json.dumps(inputs(args.root.resolve(), tests=True)))
-        if args.compiler is not None and not args.no_checker:
-            rows.extend(checker_controls(args.root.resolve(), args.compiler.resolve(), work))
-        for engine in engines:
-            if engine == 'evaluator':
-                if args.evaluator is None:
-                    p.error('evaluator backend requires --evaluator')
-                laws = eval_shard_laws(*args.eval_shard) if args.eval_shard else BYTE_LAWS
-                with Evaluator(args.evaluator.resolve()) as evaluator:
-                    for name in laws:
-                        result = evaluator.evaluate(manifest, 'store@1/store/law_' + name,
-                                                    instructions=INSTRUCTION_ALLOWANCES.get(name))
-                        try:
-                            report = json.loads(result.stdout)
-                        except ValueError:
-                            report = {'stdout': result.stdout.decode(errors='replace'), 'stderr': result.stderr.decode(errors='replace')}
-                        good = result.returncode == 0 and report.get('outcome') == {'kind': 'returned', 'values': [1]}
-                        rows.append(dict(engine=engine, law=name, passed=good, result=report))
-                        print(f'{engine} {name}: {"PASS" if good else "FAIL"}; admitted={report.get("used")}'
-                              + (f'; {report.get("error")}' if not good else ''), flush=True)
-            else:
-                if args.compiler is None or args.runtime is None:
-                    p.error('native backends require --compiler and --runtime')
-                package = [str(args.compiler.resolve()), 'test', '--all', str(args.root.resolve() / 'core/programs/store'),
-                           '--libraries', str(args.root.resolve() / 'core'), '--source-core', '--source-std',
-                           '--backend', 'direct' if engine == 'direct-release' else engine,
-                           '--store', str(work / engine), '--json']
-                if engine == 'direct-release':
-                    package.append('--release')
-                if args.cc:
-                    package += ['--cc', str(args.cc.resolve())]
-                if not args.schedules_only:
-                    selected = None
-                    test_command = [*package, '--runtime', str(args.runtime.resolve())]
-                    if args.native_shard:
-                        listed = run_case('list Store tests', engine, [*test_command, '--list'],
-                                          check=True, capture_output=True, text=True)
-                        selected = native_shard_definitions(json.loads(listed.stdout), *args.native_shard)
-                        if not selected:
-                            raise ValueError(f'empty Store native shard {args.native_shard}')
-                    elif args.smoke:
-                        selected = list(RELEASE_SMOKE)
-                    for definition in selected or ():
-                        test_command.extend(['--exact', definition])
-                    result = run_case('store package', engine, test_command, capture_output=True, text=True)
-                    try:
-                        report = json.loads(result.stdout)
-                        if isinstance(report, dict) and report.get('v') == 2 and isinstance(report.get('result'), dict):
-                            report = report['result']
-                    except ValueError:
-                        report = {'stdout': result.stdout, 'stderr': result.stderr}
-                    tests = report.get('tests', [])
-                    good = result.returncode == 0 and report.get('passed') is True
-                    if selected is not None:
-                        native_definitions = {
-                            test.get('definition') for test in tests if test.get('refusal') is not True
-                        }
-                        good = good and native_definitions == set(selected)
-                    rows.append(dict(engine=engine, passed=good, result=report))
-                    print(f'{engine}: {sum(bool(t.get("passed")) for t in tests)}/{len(tests)} passed', flush=True)
-                if args.native_shard or args.smoke:
-                    continue
-                from fault_fixture import fixture_compiler, qualify_fixture_image, run_fixture
-
-                park = 'runner@1/steps/journal_test_steps_park'
-                runner = [*package[:2], str(args.root.resolve() / 'core/programs/runner'), *package[3:],
-                          '--runtime', str(args.runtime.resolve()), '--exact', park, '--rerun']
-                result = run_case(park, engine, runner, capture_output=True, text=True)
-                report = json.loads(result.stdout)
-                if report.get('v') == 2:
-                    report = report['result']
-                ran = [t for t in report['tests'] if not t.get('refusal')]
-                good = (result.returncode == 0 and report['passed'] and len(ran) == 1
-                        and ran[0]['definition'] == park and ran[0]['source'] == 'executed')
-                rows.append(dict(engine=engine, law=park, passed=good, result=report))
-                if args.schedule_runtime is None:
-                    p.error('follow_schedules requires its private schedule runtime')
-                compiler = fixture_compiler(work / 'fault-install', args.runtime)
-                for law in ('follow_schedules', 'journal_scheduled_group', 'journal_scheduled_rotate',
-                            'journal_scheduled_ack'):
-                    output = work / f'{engine}-{law}-images'
-                    scheduled = [*package[1:], '--runtime', str(args.schedule_runtime.resolve()),
-                                 '--exact', f'store@1/store/{law}', '-o', str(output)]
-                    if '--cc' in scheduled:
-                        at = scheduled.index('--cc')
-                        del scheduled[at:at + 2]
-                    result = run_fixture([compiler, '32', str((1 << 64) - 1)],
-                                         test=scheduled, launch=lambda command, **options:
-                                         run_case(law, engine, command, **options),
-                                         capture_output=True, text=True)
-                    qualify_fixture_image(output)
-                    try:
-                        report = json.loads(result.stdout)
-                        if isinstance(report, dict) and report.get('v') == 2 and isinstance(report.get('result'), dict):
-                            report = report['result']
-                    except ValueError:
-                        report = {'stdout': result.stdout, 'stderr': result.stderr}
-                    tests = report.get('tests', [])
-                    runs = [test for test in tests if not test.get('refusal')]
-                    good = (result.returncode == 0 and report.get('passed') is True and len(runs) == 1
-                            and all(test.get('passed') for test in tests)
-                            and runs[0].get('definition') == f'store@1/store/{law}'
-                            and runs[0].get('source') == 'executed')
-                    rows.append(dict(engine=engine, law=law, schedules=32, passed=good, result=report))
-                    print(f'{engine}: {law} across 32 schedules {"PASS" if good else "FAIL"}', flush=True)
-                if (work / engine).is_dir():
-                    shutil.rmtree(work / engine)
-    if args.report:
-        args.report.write_text(json.dumps(rows, indent=2) + '\n')
-    failures = [row for row in rows if row['passed'] is False]
-    if failures:
-        print(json.dumps(failures, indent=2))
-    return int(bool(failures))
-
-
-if __name__ == '__main__':
-    raise SystemExit(main())

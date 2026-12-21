@@ -87,6 +87,7 @@ build() {
     "$compiler" version --json
     cp -RL "$kit" "$built/kit"
     [[ $(basename "$compiler") == hirsel ]] || cp -L "$compiler" "$built/kit/hirsel"
+    chmod 500 "$built/kit/hirsel"
     exporter=$(realpath -- "${HIRSEL_CONFIG_EXPORTER:-$(tools/compiler-cycle config-exporter)}")
     mkdir "$built/config-export"
     cp -L "$exporter" "$built/config-export/hirsel-config-export"
@@ -103,6 +104,20 @@ build() {
     fi
     install -m400 "$HIRSEL_STORE_CRASH_RUNTIME" "$built/w2-shell"
   ) 2>&1 | tee "$built/build.log"
+}
+
+prepare_w2() {
+  local compiler=$1 runtime=$2 work=target/store-checks
+  local pkg=tools/ci/store_checks entry=local/store_checks@1/main
+  mkdir -p "$work" &&
+    "$compiler" build "$pkg" --frozen --entry "$entry/policy" --dir . \
+      --grant "ReadOnlyDir=$(dirname "$compiler")" --grant ReadOnlyDir=/usr/bin --grant Stderr -o "$work/policy" &&
+    "$work/policy" "$PWD" "$HOME" "$compiler" &&
+    "$compiler" run "$pkg" --frozen --dir . --grant Tasks --grant Stdout --grant Stderr \
+      --grant "Exec=$work/build.hdata hirsel,chmod" -- prepare "$PWD" "$runtime" &&
+    "$compiler" build "$pkg" --frozen --entry "$entry/w2" --grant ReadOnlyDir=core/programs/store \
+      --dir "$run" --grant "ReadOnlyDir=$scratch/last-green-w2" --grant Tasks --grant Clock \
+      --grant Random --grant Stdout --grant Stderr --grant "Exec=$work/w2.hdata disk,journal" -o "$work/w2"
 }
 
 shard() {
@@ -193,18 +208,16 @@ shard() {
     if [[ -f $scratch/last-green-w2.tar.zst ]]; then
       tar -C "$scratch/last-green-w2" --zstd -xf "$scratch/last-green-w2.tar.zst"
     fi
-    step "$phase" -- python3 core/tools/store_cross_build.py reopen \
-      --compiler "$compiler" --runtime "$crash_runtime" \
-      --stage-bins "$scratch/w2-bins" --saved "$scratch/last-green-w2" \
-      --output "$run/cross-build.jsonl" || status=$?
-    step "$phase" -- python3 core/tools/vopr_nightly_negative.py "$compiler" "$runtime" \
-      "$manifest" "$scratch/negative" "$run/negative.jsonl" \
-      --disk-bin "$scratch/w2-bins/disk" || status=$?
-    if [[ -x "$scratch/w2-bins/disk" && -x "$scratch/w2-bins/journal" ]]; then
-      step "$phase" -- python3 core/tools/store_cross_build.py capture \
-        --disk-bin "$scratch/w2-bins/disk" --journal-bin "$scratch/w2-bins/journal" \
-        --commit "$(git rev-parse HEAD)" \
-        --stage "$run/cross-build-stage" || status=$?
+    local w2=(target/store-checks/w2 "--hirsel-exec=target/store-checks/w2.hdata disk,journal")
+    if step "$phase" -- prepare_w2 "$compiler" "$crash_runtime"; then
+      step "$phase" -- "${w2[@]}" smoke || status=$?
+      step "$phase" -- "${w2[@]}" reopen "$scratch/last-green-w2" || status=$?
+      step "$phase" -- python3 core/tools/vopr_nightly_negative.py "$compiler" "$runtime" \
+        "$manifest" "$scratch/negative" "$run/negative.jsonl" \
+        --disk-bin "$checkout/target/store-checks/disk" || status=$?
+      step "$phase" -- "${w2[@]}" capture "$run" "$(git rev-parse HEAD)" || status=$?
+    else
+      status=$?
     fi
     step "$phase" -- "$compiler" test core/programs/store --all --package-store core/vendor \
       --backend direct --filter /test_ace_exhaustive_ --rerun --json \
@@ -279,7 +292,9 @@ verdict() {
   fi
   local scratch
   scratch=$(mktemp -d)
-  vopr_tool "$(realpath -- "${HIRSEL_BIN:-$(tools/compiler-cycle native)}")"
+  local compiler
+  compiler=$(realpath -- "${HIRSEL_BIN:-$(tools/compiler-cycle native)}")
+  vopr_tool "$compiler"
   mkdir -p "$nights/previous"
   fetch_asset receipts.ndjson "$nights"
   fetch_asset failure-history.jsonl "$scratch"
@@ -310,8 +325,10 @@ verdict() {
         "$night/failure-groups.jsonl" "$(basename "$night")" > "$scratch/failure-history.jsonl"
       assets+=("$scratch/failure-history.jsonl")
       if (( status == 0 )) && [[ -f $night/cross-build-stage/manifest.json ]]; then
-        python3 core/tools/store_cross_build.py promote \
-          --stage "$night/cross-build-stage" --target "$scratch/last-green-w2"
+        "$compiler" build tools/ci/store_checks --frozen --entry local/store_checks@1/main/promote \
+          --grant "ReadOnlyDir=$night/cross-build-stage" --dir "$scratch" --grant Stdout --grant Stderr \
+          -o target/vopr/promote
+        target/vopr/promote last-green-w2
         tar -C "$scratch/last-green-w2" --zstd -cf "$scratch/last-green-w2.tar.zst" .
         assets+=("$scratch/last-green-w2.tar.zst")
       fi

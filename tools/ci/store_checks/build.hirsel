@@ -1,0 +1,189 @@
+fn cli(h: Host, a: List[String]) -> Result[tool.command.Text, String] waits {
+    tool.command.run(
+        h.tasks,
+        h.tools,
+        tool.command.new("hirsel", "repo", a),
+        tool.command.Limits(stdout: 16777216, stderr: 4194304),
+        Never,
+    )
+}
+
+fn run(h: Host, a: List[String]) -> Result[String, String] waits {
+    let reply = cli(h, a)?
+    if reply.code != 0 {
+        return Error("hirsel \(a[0]) exited \(reply.code): \(reply.out)\(reply.err)")
+    }
+    Ok(clone(reply.out))
+}
+
+fn fixture_manifest(source: String) -> Result[String, String] {
+    let Some((prod, tests)) = string.split_once(source, "    tests: Some(Tests(") else {
+        return Error("missing Store tests")
+    }
+    let Some((_, rest)) = string.split_once(tests, "sources: [") else {
+        return Error("missing Store test sources")
+    }
+    let Some((rows, _)) = string.split_once(rest, "\n        ],") else {
+        return Error("unterminated Store test sources")
+    }
+    let Some((head, tail)) = string.split_once(prod, "    sources: [") else {
+        return Error("missing Store sources")
+    }
+    let Some((fields, _)) = string.split_once(tail, "    program:") else {
+        return Error("missing Store program")
+    }
+    Ok(
+        "\(head)    sources: [\(rows)\(fields)    build: Some(Build(root_limit: Some(268435456))),\n    program: Some(Program(module: Some(\"store\"),function: Some(\"corpus_freeze_main\"))),\n)\n",
+    )
+}
+
+fn stage(h: Host, d: Dir, path: String, app: Option[String]) -> Result[(), String] waits {
+    for name in ["store", "claim_rule"] {
+        copy_tree(narrow(h.root, "core/programs/\(name)")?, mkdir(d, name)?, 268435456)?
+    }
+    let mut members = "\"store\",\"claim_rule\""
+    if let Some(manifest) = app {
+        put(mkdir(d, "app")?, "hirsel.hdata", manifest)?
+        string.push(mut members, ",\"app\"")
+    } else {
+        put(d, "store/hirsel.hdata", fixture_manifest(text(d, "store/hirsel.hdata")?)?)?
+    }
+    put(d, "hirsel.hdata", "pkg_v1.Workspace(members:[\(members)])\n")?
+    let _ = run(h, ["lock", clone(path), "--package-store", "core/vendor", "--offline"])?
+    Ok(())
+}
+
+fn app_manifest(declarations: String, deps: String) -> String {
+    "pkg_v1.Package(name:\"local/store_probe\",version:\"1.0.0\",min_hirsel:\"0.6.0\",charge:ChargeV1,build:Some(Build(root_limit:Some(67108864))),sources:[\(declarations)],dependencies:[(\"std\",Toolchain(package:\"std\",major:1,authority:[])),(\"store\",Path(package:\"store\",major:1,path:\"../store\",authority:[Dir,Net,Clock,Random,Telemetry,Tasks])),\(deps)])\n"
+}
+
+fn fixture_args(subject: String, dirs: List[String]) -> List[String] {
+    let mut a: List[
+        String,
+    ] = [
+        "build",
+        clone(subject),
+        "--package-store",
+        "core/vendor",
+        "--frozen",
+        "--grant",
+        "Clock",
+        "--grant",
+        "Random",
+        "--grant",
+        "Tasks",
+        "--grant",
+        "Stdout",
+    ]
+    for dir in dirs {
+        list.push(mut a, "--dir")
+        list.push(mut a, clone(dir))
+    }
+    take a
+}
+
+fn via_schema(output: String, expected: String) -> Result[Bytes, String] {
+    let Some((schema, actual)) = string.split_once(output, "\n") else {
+        return Error("missing schema")
+    }
+    if schema == "" || actual != expected {
+        return Error("expected \(expected), saw \(output)")
+    }
+    Ok(std.hex.decode_string(schema) ?=> |_| "invalid schema hex")
+}
+
+fn via(h: Host, d: Dir, path: String) -> Result[(), String] waits {
+    let source = text(h.root, "core/tools/store_cross_build_via.hirsel")?
+    let Some((head, tail)) = string.split_once(source, "    value + 1u64\n") else {
+        return Error("missing via helper")
+    }
+    if string.contains(tail, "    value + 1u64\n") {
+        return Error("ambiguous via helper")
+    }
+    let _ = mkdir(d, "data")?
+    let app = mkdir(d, "app")?
+    put(app, "main.hirsel", source)?
+    stage(h, d, path, Some(app_manifest("(\"main.hirsel\",\"main\")", "")))?
+    let build = fixture_args("\(path)/app", ["\(path)/data"])
+    let first = via_schema(
+        launch(h, build, "\(path)/a", ["write", "9", "14", "2", "5", "7", "5"])?,
+        "entry 2 2 8\nentry 7 7 13\nentry 9 9 24\n",
+    )?
+    put(app, "main.hirsel", "\(head)    value + 11u64\n\(tail)")?
+    let second = via_schema(
+        launch(h, build, "\(path)/b", ["reopen"])?,
+        "Open Changed(cover)\nFollower Changed(cover)\nentry 2 2 18\nentry 7 7 23\nentry 9 9 34\n",
+    )?
+    if first != second {
+        return Error("via-helper codec schema changed")
+    }
+    say(h.out, "cross-build via-helper: PASS")
+}
+
+fn build_w2(
+    h: Host,
+    d: Dir,
+    path: String,
+    base: String,
+    shell: String,
+) -> Result[(), String] waits {
+    stage(h, d, path, None)?
+    let mut profiles: List[String] = []
+    for kind in ["disk", "journal"] {
+        let dest = "\(WORK)/\(kind)"
+        let mut a = fixture_args("\(path)/store", ["."])
+        for word in [
+            "--entry", "store@1/store/\(kind)_crash_main",
+            "--set",
+            "build.root_limit=67108864",
+            "--release",
+            "--runtime",
+            clone(shell),
+            "-o",
+            clone(dest),
+        ] {
+            list.push(mut a, clone(word))
+        }
+        let _ = run(h, a)?
+        list.push(
+            mut profiles,
+            profile(
+                kind, "\(base)/\(dest)",
+                read(h.root, dest)?,
+                base,
+                "[Lit(\"--hirsel-fault-fixture=stdio\")]",
+                "(\"HIRSEL_W2_DUMP_DIR\",Caller),(\"HIRSEL_W2_LOAD_DIR\",Caller)",
+            ),
+        )
+    }
+    let _ = tool.command.success(
+        "chmod",
+        tool.command.run(
+            h.tasks,
+            h.tools,
+            tool.command.new("chmod", "repo", ["500", "\(WORK)/disk", "\(WORK)/journal"]),
+            tool.command.Limits(stdout: 4096, stderr: 4096),
+            Never,
+        )?,
+    )?
+    let mut policy_text = "exec_v1.Policy(profiles:["
+    string.join(mut policy_text, profiles, ",")
+    put(h.root, "\(WORK)/w2.hdata", "\(policy_text)])\n")
+}
+
+fn launch(
+    h: Host,
+    build: List[String],
+    image: String,
+    operands: List[String],
+) -> Result[String, String] waits {
+    let mut a = clone(build)
+    list.push(mut a, "-o")
+    list.push(mut a, clone(image))
+    let _ = run(h, a)?
+    let mut cmd: List[String] = ["launcher", "run", clone(image), "--"]
+    for word in operands {
+        list.push(mut cmd, clone(word))
+    }
+    run(h, cmd)
+}

@@ -1,0 +1,246 @@
+type Driver {
+    tasks: Tasks,
+    tools: Exec,
+    random: Random,
+    clock: Clock,
+    out: Stdout
+}
+
+fn scenarios(kind: String, snapshot: bool) -> List[String] {
+    if kind == "disk" {
+        let mut disk: List[
+            String,
+        ] = [
+            "checkpoint",
+            "gap",
+            "oversize",
+            "schema",
+            "refusal",
+            "genesis",
+            "branches",
+            "migrate",
+            "install",
+            "index-build",
+        ]
+        if !snapshot {
+            for s in ["read-only", "catch-up", "publication-retain", "publication-release"] {
+                list.push(mut disk, clone(s))
+            }
+        }
+        return take disk
+    }
+    let mut journal: List[String] = ["journal", "journal-group", "journal-rotate", "journal-fork"]
+    if !snapshot {
+        for s in ["journal-place-split", "journal-place-idle", "journal-tail"] {
+            list.push(mut journal, clone(s))
+        }
+    }
+    take journal
+}
+
+fn fixture(
+    h: Driver,
+    kind: String,
+    operands: List[String],
+    vars: List[(String, String)],
+) -> Result[tool.command.Text, String] waits {
+    let mut nonce: Bytes = list.with_capacity(8)
+    list.fill(mut nonce, 8, 0u8)
+    host.random(h.random, mut nonce)
+    if nonce == b"\0\0\0\0\0\0\0\0" {
+        nonce[0] = 1
+    }
+    let mut header = b"HFL1"
+    list.append(mut header, nonce)
+    list.append(mut header, b"\x0e\x0f\x01\x00")
+    let mut receipt = b"\x00\x01\x07"
+    list.append(mut receipt, header)
+    let mut cmd = tool.command.new(kind, "repo", ["--hirsel-fault-fixture=stdio"])
+    cmd.env = clone(vars)
+    cmd.input = take header
+    list.push(mut cmd.input, int.narrow(list.len(operands)))
+    for operand in operands {
+        let n = string.byte_len(operand)
+        if n == 0 || n >= 128 || string.contains(operand, "\0") {
+            return Error("invalid W2 operand")
+        }
+        list.push(mut cmd.input, int.narrow(n))
+        list.append(mut cmd.input, string.as_bytes(operand))
+    }
+    let result1 = tool.command.capture(
+        h.tasks,
+        h.tools,
+        cmd,
+        tool.command.Limits(stdout: 65536, stderr: 1048576),
+        At(h.clock, std.clock.deadline_after_ms(host.mono_ns(h.clock), 300000)),
+    )
+        ?=> |e| match e {
+            Collect(Process(Denied)) => "W2 launch denied",
+            Collect(Process(Other(code))) => "W2 exec error \(code)",
+            Stdin(_) => "W2 stdin refused",
+            Collect(Worker(_)) => "W2 pipe worker failed",
+            _ => "W2 pipe error"
+        }
+    tool.command.complete(kind, result1)?
+    let err = view result1.stderr.data
+    if list.len(err) < 19 || list.slice(err, 0, 19) != receipt {
+        return Error("missing W2 launch acknowledgement for \(kind)")
+    }
+    if let Signalled(_) = result1.termination {
+        return Error("W2 \(kind) killed by signal")
+    }
+    Ok(tool.command.Text(
+        code: tool.command.status(result1.termination),
+        out: string.lossy_utf8(result1.stdout.data),
+        err: string.lossy_utf8(list.slice(err, 19, list.len(err))),
+    ))
+}
+
+fn checked(
+    h: Driver,
+    kind: String,
+    args1: List[String],
+    vars: List[(String, String)],
+) -> Result[String, String] waits {
+    let reply = fixture(h, kind, args1, vars)?
+    if reply.code != 0 {
+        return Error("\(kind) \(args1[0]) \(args1[1]) exited \(reply.code): \(reply.err)")
+    }
+    Ok(clone(reply.out))
+}
+
+fn cut_count(s: String) -> Result[u64, String] {
+    let Some(tail) = string.strip_prefix(s, "cuts ") else {
+        return Error("missing W2 count: \(s)")
+    }
+    let Some(n) = string.strip_suffix(tail, "\n") else {
+        return Error("malformed count")
+    }
+    let count: u64 = int.parse(n) ?=> |_| "non-numeric W2 count"
+    if count == 0 || count == 18446744073709551615 || s != "cuts \(count)\n" {
+        return Error("invalid W2 count: \(s)")
+    }
+    Ok(count)
+}
+
+fn count(h: Driver, kind: String, s: String) -> Result[u64, String] waits {
+    cut_count(checked(h, kind, [clone(s), "count"], [])?)
+}
+
+fn sweep(h: Driver, seed: Option[u64], only: Option[String]) -> Result[(), String] waits {
+    let mut passed = 0u64
+    let mut failed = 0u64
+    let rounds = if seed == None {
+        1u64
+    } else {
+        4u64
+    }
+    let first = option.unwrap_or(seed, 0)
+    if first > 18446744073709551612 {
+        return Error("four seeds must fit u64")
+    }
+    for kind in ["disk", "journal"] {
+        for s in scenarios(kind, false) {
+            if let Some(name) = only && name != s {
+                continue
+            }
+            let n = match count(h, kind, s) {
+                Ok(n) => n,
+                Error(e) => {
+                    say(h.out, e)?
+                    failed += 1
+                    continue
+                },
+            }
+            for i in 0u64 .. rounds {
+                for cut in 0u64 .. n + 1 {
+                    let mut a: List[String] = [clone(s), "\(cut)"]
+                    if seed != None {
+                        list.push(mut a, "0")
+                        list.push(mut a, "\(first+i)")
+                    }
+                    match checked(h, kind, a, []) {
+                        Ok(_) => {
+                            passed += 1
+                        },
+                        Error(msg) => {
+                            failed += 1
+                            say(h.out, "seed \(first+i): \(msg)")?
+                        },
+                    }
+                }
+            }
+            say(h.out, "\(kind) \(s) cuts 0–\(n), \(rounds) round(s)")?
+        }
+    }
+    if passed == 0 || failed > 0 {
+        return Error("W2: \(passed) passed, \(failed) failed")
+    }
+    say(h.out, "W2: \(passed) passed")
+}
+
+fn dispatch(
+    h: Driver,
+    store: Dir,
+    run_dir: Dir,
+    saved: Dir,
+    a: List[String],
+) -> Result[(), String] waits {
+    if a == ["smoke"] {
+        for (kind, s) in [("disk", "genesis"), ("journal", "journal")] {
+            let n = count(h, kind, s)?
+            let _ = checked(h, kind, [clone(s), "0"], [])?
+            let _ = checked(h, kind, [clone(s), "\(n)", "0", "17"], [])?
+            say(h.out, "\(s): cuts \(n), clean 0 and damaged \(n) passed")?
+        }
+        return Ok(())
+    }
+    if list.len(a) == 2 && a[0] == "reopen" {
+        return reopen(h, version(store)?, run_dir, saved, a[1])
+    }
+    if !list.is_empty(a) && a[0] == "capture" {
+        let opts = tool.flags.parse(a, ["--max-bytes", "--max-cuts"], [])?
+        if list.len(opts.positional) != 3 {
+            return Error("capture RUN COMMIT [--max-bytes N] [--max-cuts N]")
+        }
+        return capture(
+            h,
+            version(store)?,
+            run_dir,
+            opts.positional[1],
+            opts.positional[2],
+            tool.flags.number(opts, "--max-bytes", MAX_BYTES)?,
+            tool.flags.number(opts, "--max-cuts", 24)?,
+        )
+    }
+    if !list.is_empty(a) && (a[0] == "clean" || a[0] == "sweep") {
+        let opts = tool.flags.parse(a, ["--scenario"], [])?
+        let only = tool.flags.value(opts, "--scenario")
+        if opts.positional == ["clean"] {
+            return sweep(h, None, only)
+        }
+        if list.len(opts.positional) == 2 && a[0] == "sweep" {
+            let n: u64 = int.parse(opts.positional[1]) ?=> |_| "invalid first seed"
+            return sweep(h, Some(n), only)
+        }
+    }
+    Error("expected smoke, clean, sweep FIRST_SEED, capture RUN COMMIT or reopen SAVED")
+}
+
+pub fn w2(
+    argv: Args,
+    store: Dir,
+    run_dir: Dir,
+    saved: Dir,
+    tasks: Tasks,
+    tools: Exec,
+    random: Random,
+    clock: Clock,
+    out: Stdout,
+    err: Stderr,
+) -> Result[(), Exit] waits {
+    finish(
+        err,
+        dispatch(Driver(tasks, tools, random, clock, out), store, run_dir, saved, args_list(argv)),
+    )
+}

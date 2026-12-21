@@ -7,9 +7,11 @@ type LawLocationSource: key =
     | LawPin(pages.PinOwner, String, u8)
     | LawList(u8)
 
-type LawLocationTree: key = LawCollections | LawData | LawPacks | LawRows | LawFrees
+type LawLocationTree: key = LawCollections | LawData | LawPacks | LawRows | LawFrees | LawFixed
 
 type LawLocationFrame {
+    tree: LawLocationTree,
+    height: u64,
     place: page_layout.PagePtr,
     class: u8,
     outgoing: List[u64]
@@ -335,11 +337,18 @@ fn law_follow_bounded(
     let width: u64 = int.widen(ptr.wire)
     pack.live += width
     map.insert(mut graph.packs, ptr.pack, pack)
-    let mut frame = LawLocationFrame(place: ptr, class: class, outgoing: list.new())
+    let mut frame = LawLocationFrame(
+        place: ptr,
+        class: class,
+        tree,
+        height: 0,
+        outgoing: list.new(),
+    )
     if class != 1 && class != 4 {
         let flags: u16 = list.word_le(raw, ptr.offset + 2)
         let page = law_frame_logical(raw, flags, ptr.offset + 16, ptr.offset + 16 + width)
         let slots = format.read_le(page, 2, 2)
+        frame.height = int.widen(page[0u64]) + 1
         let on_branch = page[0u64] != 0
         let mut slot = list.len(page) - 2 * slots
         let mut previous: Option[Bytes] = None
@@ -558,7 +567,7 @@ fn law_parse_locations(
                 if tree == 0 {
                     LawCollections
                 } else {
-                    LawData
+                    LawFixed
                 },
                 LawBranch(id, tree),
             )?
@@ -593,7 +602,7 @@ fn law_parse_locations(
                 if tree == 0 {
                     LawCollections
                 } else {
-                    LawData
+                    LawFixed
                 },
                 LawPin(owner, clone(name), tree),
             )?
@@ -1426,4 +1435,129 @@ fn disk_test_location_separator_bounds(
         fail("location law: the recovered Many or Unique index differs from the table")
     }
     close(take reopened)
+}
+
+// R6 only charges PAGE packs. The checkpoint envelope names the separate index pack.
+fn r6_closure(before: LawLocationGraph, after: LawLocationGraph) -> Map[u64, ()] {
+    let mut live: Map[u64, u64] = map.new()
+    for (stamp, frame) in before.frames {
+        if map.contains(after.frames, stamp) {
+            let seq = frame.place.pack
+            let bytes1 = map.get_or(live, seq, 0) + int.widen(frame.place.wire)
+            map.insert(mut live, seq, bytes1)
+        }
+    }
+    let mut closure: Map[u64, ()] = map.new()
+    let mut changed = true
+    while changed limit map.len(after.frames) + 1 {
+        changed = false
+        for (stamp, frame) in after.frames {
+            if map.contains(closure, stamp) {
+                continue
+            }
+            let Some(old) = map.get(before.frames, stamp) else {
+                continue
+            }
+            let seq = old.place.pack
+            let pack = option.unwrap(map.get(before.packs, seq))
+            let mut moved = pack.frames > 1 && 2 * map.get_or(live, seq, 0) < pack.payload_bytes
+            for child in frame.outgoing {
+                if map.contains(closure, child) {
+                    moved = true
+                }
+            }
+            if moved {
+                map.insert(mut closure, stamp, ())
+                changed = true
+            }
+        }
+    }
+    take closure
+}
+
+fn r6_height(graph: LawLocationGraph, tree: LawLocationTree) -> u64 {
+    let mut height = 0u64
+    for (_, frame) in graph.frames {
+        if frame.tree == tree {
+            height = order.max(height, frame.height)
+        }
+    }
+    height
+}
+
+fn r6_bounds(before: LawLocationGraph, after: LawLocationGraph, index_pack: u64) {
+    let closure = r6_closure(before, after)
+    let mut edits = 0u64
+    for (seq, pack) in before.listed {
+        if let Some(other) = map.get(after.listed, seq) && law_same_pack(pack, other) {
+            continue
+        }
+        edits += 1
+    }
+    for (seq, _) in after.listed {
+        if !map.contains(before.listed, seq) {
+            edits += 1
+        }
+    }
+    let mut count: Map[LawLocationTree, u64] = map.new()
+    let mut pages1 = 0u64
+    let mut written = 0u64
+    for seq in before.next_pack .. after.next_pack {
+        if seq == index_pack {
+            continue
+        }
+        let Some(pack) = map.get(after.packs, seq) else {
+            fail("R6 emitted an unreachable pack")
+        }
+        assert(pack.class == 0 || pack.class == 2)
+        let n: u64 = int.widen(pack.frames)
+        pages1 += n
+        written += pack.payload_bytes + 16 * n
+    }
+    let mut seen = 0u64
+    for ((seq, _), ptr) in after.physical {
+        if seq < before.next_pack {
+            continue
+        }
+        let Some(frame) = map.get(after.frames, ptr.stamp) else {
+            fail("R6 emitted an unreachable PAGE")
+        }
+        assert(frame.place == ptr)
+        seen += 1
+        if ptr.stamp < before.next_stamp {
+            assert(map.contains(closure, ptr.stamp))
+        } else {
+            assert(frame.tree == LawData || frame.tree == LawCollections || frame.tree == LawPacks)
+            let n = map.get_or(count, frame.tree, 0)
+            map.insert(mut count, frame.tree, n + 1)
+        }
+    }
+    assert(seen == pages1 && pages1 > 0 && written <= pages1 * (4096 + 16))
+    for (tree, updates) in [(LawData, 64u64), (LawCollections, 64u64), (LawPacks, edits)] {
+        let height = order.max(r6_height(before, tree), r6_height(after, tree))
+        assert(map.get_or(count, tree, 0) <= updates * (3 * height + 1))
+    }
+}
+
+@test
+fn disk_r6_page_bounds(d: Dir, c: Clock, r: Random, tasks: Tasks) -> Result[(), Error] waits {
+    let dir = disk_test_directory(d)
+    let options = result.unwrap(bind_settings(Directory, 2147483648u64, default_settings()))
+    let mut db = open_funded(tasks, dir, c, r, options)?
+    let _ = law_table(mut db, "rows", std.codec.key_u64(), std.codec.of_u64())?
+    let rows = table(mut db, "rows", std.codec.key_u64(), std.codec.of_u64())?
+    for k in 0u64 .. 512 {
+        assert(typed_put(mut db, rows, k, k))
+    }
+    let _ = checkpoint(mut db)?
+    let before = law_compare_locations(db)?
+    assert(r6_height(before, LawData) > 1)
+    for i in 0u64 .. 64 {
+        assert(typed_put(mut db, rows, splitmix64(i) % 512, 100000 + i))
+    }
+    let _ = checkpoint(mut db)?
+    let after = law_compare_locations(db)?
+    let raw = failure_result_from_rep(manifest.read_page_manifest_bytes(dir))?
+    r6_bounds(before, after, list.word_le(raw, 312))
+    close(take db)
 }
