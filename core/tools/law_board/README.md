@@ -1,6 +1,6 @@
 # law_board
 
-Runs each `core/programs` workspace member's laws through `hirsel test --rerun` and publishes the
+Runs each tested `core/programs` member through `hirsel test --all --backend direct --rerun` and publishes the
 red labels and the count of members that completed a body. A red `law:<definition>` records the test
 outcome. The separate `law:<definition>:evidence` label records missing evidence and cannot
 be waived by the tier's known-red list. A passing test keeps its PROG-4 outcome even when
@@ -12,21 +12,33 @@ as a positive integer. Missing tests, unobserved runs, cached results and depth 
 supply that evidence. Expected counterexamples and per-seed probes have different obligations.
 Update the declarations alongside any change to a required model or coverage label.
 
+The board compares complete native discovery with the package minimums in `inventory.hirsel`.
+Every listed definition must execute exactly once on Direct. Missing packages, shorter lists,
+duplicates, ignored tests and cached bodies fail the gate. The tiers runner cannot waive
+`law:<package>:inventory`, lost evidence or an empty part.
+
+Linux CI passes a NUL-delimited list from `git diff --no-renames --name-only -z` to
+`--changed FILE`. Changes under `core/std` and `core/core` also select their vector or
+standard-library consumers. Nightly uses `--scope libraries` for hosts, tools, SDK, standard
+library and vector packages. Both runs stage private copies of `core/net_client` and
+`core/hosts/prof_image` under `$work/isolated/core/` at the same relative paths.
+The SDK recordings law runs separately with its named fixture and declared root limit.
+
 While members run, the labels file ends in `law:board:infra`, so a board cut off part way is red
 and keeps the reds it has already found. When it finishes, the file holds only the members' reds.
 The exit is 1 if any label remains.
 
 `hirsel run` reaches the CLI only through `std.exec`, using the `hirsel` profile from a policy
 written for each job. A served run only takes relative `--dir` grants, so each member's TMPDIR
-parent is reached through a link inside the checkout. Output paths must be inside the checkout.
+parent and all output paths must be inside the checkout.
 Run it from the checkout root (linux-full's "Run the part's workspace members' laws" step):
 
 ```bash
 work=target/law-board
 mkdir -p "$work"
 image=$(realpath "$HIRSEL_BIN"); sha=$(sha256sum "$image" | cut -d' ' -f1)
-scratch=$(mktemp -d "$RUNNER_TEMP/law-board.XXXXXXXX")
-ln -sfn "$scratch" "$work/scratch"
+mkdir -p "$work/scratch"
+scratch="$PWD/$work/scratch"
 printf 'exec_v1.Policy(profiles: [("hirsel", Profile(image: "%s", sha256: "%s", argv0: "hirsel", args: [[Rest]], env: [("PATH", Fixed("%s")), ("HOME", Fixed("%s")), ("HIRSEL_MAX_JOBS", Fixed("2")), ("TMPDIR", Caller)], dirs: [("repo", "%s")])),])\n' \
   "$image" "$sha" "$PATH" "$HOME" "$PWD" > "$work/exec.hdata"
 "$HIRSEL_BIN" run core/tools/law_board --offline --grant Stdout --grant Stderr \

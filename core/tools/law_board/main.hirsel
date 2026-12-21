@@ -4,14 +4,14 @@
 //
 //   hirsel run core/tools/law_board --grant Stdout --grant Stderr --grant "Exec=POLICY hirsel" \
 //       --dir . --dir SCRATCH -- --root ABS --scratch ABS_SCRATCH --logs DIR --test-cache DIR \
-//       [--labels F] [--part I/N --bodies F] [--packages M,M..]
+//       [--labels F] [--part I/N --bodies F] [--packages M,M.. | --changed FILE | --scope libraries]
 //
 // The policy's `hirsel` profile runs in the policy dir `repo` (ABS) and takes TMPDIR from the
-// caller. SCRATCH is a checkout-relative link to ABS_SCRATCH, where each member gets a fresh
+// caller. SCRATCH is the checkout-relative form of ABS_SCRATCH, where each member gets a fresh
 // TMPDIR. Output paths are checkout-relative. core/tools/law_board/README.md has the policy.
 
 const USAGE: String =
-    "usage: law_board --root ABS --scratch ABS --logs DIR [--test-cache DIR] [--labels F] [--part I/N --bodies F] [--packages M,M..]"
+    "usage: law_board --root ABS --scratch ABS --logs DIR [--test-cache DIR] [--labels F] [--part I/N --bodies F] [--packages M,M.. | --changed FILE | --scope libraries]"
 
 pub type Options {
     root: String,
@@ -22,6 +22,8 @@ pub type Options {
     part: Option[(u64, u64)],
     bodies: Option[String],
     packages: Option[List[String]],
+    changed: Option[String],
+    libraries: bool,
 }
 
 fn options(words: List[String]) -> Result[Options, String] {
@@ -34,6 +36,8 @@ fn options(words: List[String]) -> Result[Options, String] {
         part: None,
         bodies: None,
         packages: None,
+        changed: None,
+        libraries: false,
     )
     let n = list.len(words)
     let mut i = 0u64
@@ -59,6 +63,10 @@ fn options(words: List[String]) -> Result[Options, String] {
             o.part = Some(parse_part(v)?)
         } else if w == "--bodies" {
             o.bodies = Some(v)
+        } else if w == "--changed" {
+            o.changed = Some(v)
+        } else if w == "--scope" && v == "libraries" {
+            o.libraries = true
         } else if w == "--packages" {
             let mut names: List[String] = list.new()
             let mut at = 0u64
@@ -78,6 +86,13 @@ fn options(words: List[String]) -> Result[Options, String] {
     }
     if option.is_some(o.part) != option.is_some(o.bodies) {
         return Error("--part and --bodies go together")
+    }
+    if (o.libraries && option.is_some(o.changed))
+        || (
+            (o.libraries || option.is_some(o.changed))
+                && (option.is_some(o.packages) || option.is_some(o.part))
+        ) {
+        return Error("changed or library runs cannot narrow the package set")
     }
     Ok(o)
 }
@@ -125,6 +140,9 @@ fn write_out(h: Host, path: String, text: String) -> Result[(), String] waits {
 /// The checked config `FILE` in checkout directory `dir`, as `config export` prints its value.
 fn exported(h: Host, dir: String, root: String) -> Result[J, String] waits {
     let ran = hirsel(h, ["config", "export", "./hirsel.hdata", "--json"], list.new(), dir)?
+    if ran.code != 0 {
+        return Error("config export failed for \(dir): \(ran.err)")
+    }
     let doc = parse_json(string.from(string.trim(ran.out)))
         ?=> |_| "config export failed for \(dir)/hirsel.hdata (exit \(ran.code)): \(ran.err)"
     let Some(result) = get(doc, "result") else {
@@ -156,9 +174,24 @@ fn workspace_members(h: Host) -> Result[List[String], String] waits {
 
 /// The member's `name@major` and whether its manifest declares `tests`.
 fn manifest(h: Host, member: String) -> Result[(String, bool), String] waits {
-    let value = exported(h, "core/programs/\(member)", "pkg_v1.Package")?
+    let path = package_path(member)
+    let value = if path == "core/sdk_client" {
+        let workspace = exported(h, path, "pkg_v1.Workspace")?
+        let Some(root) = get(workspace, "root_package") else {
+            return Error("missing SDK root")
+        }
+        let Some(fields) = items(root, "fields") else {
+            return Error("missing SDK root")
+        }
+        if list.len(fields) != 1 {
+            return Error("missing SDK root")
+        }
+        clone(fields[0])
+    } else {
+        exported(h, path, "pkg_v1.Package")?
+    }
     let (Some(name), Some(version)) = (str_at(value, "name"), str_at(value, "version")) else {
-        return Error("core/programs/\(member)/hirsel.hdata has no name or version")
+        return Error("\(path)/hirsel.hdata has no name or version")
     }
     let has_tests = match get(value, "tests") {
         Some(t) => str_at(t, "case") == Some("Some"),
@@ -169,6 +202,14 @@ fn manifest(h: Host, member: String) -> Result[(String, bool), String] waits {
 
 /// The members this run covers: the workspace, narrowed to --packages, then to --part.
 fn selection(o: Options, all: List[String]) -> Result[List[String], String] {
+    if list.len(sorted_set(all)) != list.len(all) {
+        return Error("duplicate workspace members")
+    }
+    for (member, _) in programs() {
+        if !list.contains(all, member) {
+            return Error("workspace lost tested package \(member)")
+        }
+    }
     for r in required() {
         if !list.contains(all, r.member) {
             return Error("workspace lost required evidence member \(r.member)")
@@ -209,7 +250,73 @@ fn publish(h: Host, o: Options, labels: List[String]) -> Result[(), String] wait
 
 fn run_member(h: Host, o: Options, member: String) -> Result[Outcome, String] waits {
     let (package, has_tests) = manifest(h, member)?
-    let logs = "\(o.logs)/\(member)"
+    let path = package_path(member)
+    let floor = floor_for(member)
+    if !has_tests && floor == 0 && testless(member) {
+        say(h, "\(path): manifest declares no tests")?
+        return Ok(Outcome(labels: [], lines: [], body: false))
+    }
+    let cwd = if isolated(member) {
+        "\(parent(o.logs))/isolated"
+    } else {
+        ""
+    }
+    let mut discover: List[
+        String,
+    ] = [
+        "test",
+        clone(path),
+        "--all",
+        "--backend",
+        "direct",
+        "--locked",
+        "--list",
+        "--json",
+        "-j",
+        "2",
+    ]
+    if !isolated(member) {
+        list.push(mut discover, "--package-store")
+        list.push(mut discover, "core/vendor")
+    }
+    let found = hirsel(h, discover, [], cwd)?
+    let expected = if found.code == 0 {
+        listed(found.out, floor)
+    } else {
+        Error("discovery failed: \(found.err) \(found.out)")
+    }
+    let expected = match expected {
+        Ok(names) => names,
+        Error(why) => {
+            warn(h, "\(path): \(why)")?
+            return Ok(Outcome(labels: ["law:\(package):inventory"], lines: [], body: false))
+        },
+    }
+    let mut result = Outcome(labels: [], lines: [], body: true)
+    for batch in batches(member, expected)? {
+        let got = run_batch(h, o, member, package, has_tests, cwd, batch)?
+        result.body = result.body && got.body
+        for label in got.labels {
+            list.push(mut result.labels, clone(label))
+        }
+    }
+    Ok(result)
+}
+
+fn run_batch(
+    h: Host,
+    o: Options,
+    member: String,
+    package: String,
+    has_tests: bool,
+    cwd: String,
+    expected: List[String],
+) -> Result[Outcome, String] waits {
+    let logs = if member == "core/sdk_client" && list.contains(expected, RECORDINGS) {
+        "\(o.logs)/\(member)/recordings"
+    } else {
+        "\(o.logs)/\(member)"
+    }
     make_dir(h, logs)?
     let mut name = string.with_capacity(host.TEMP_NAME_SPARE_BYTES + 64)
     string.push(mut name, "hirsel-laws-")
@@ -218,12 +325,22 @@ fn run_member(h: Host, o: Options, member: String) -> Result[Outcome, String] wa
     let _ = std.dir.create_temp(h.scratch, mut name)
         ?=> |_| "cannot create a scratch dir in \(o.scratch)"
     let env: List[(String, String)] = [("TMPDIR", "\(o.scratch)/\(name)")]
-    let ran = hirsel(h, test_command(member, o.test_cache, has_tests), env, "")
+    let command = if string.starts_with(member, "core/") {
+        library_command(member, expected)
+    } else {
+        test_command(member, o.test_cache, has_tests)
+    }
+    let dir = if local_root(member) || member == "runner" || member == "platform" {
+        package_path(member)
+    } else {
+        clone(cwd)
+    }
+    let ran = hirsel(h, command, env, dir)
     let _ = std.dir.remove_all(h.scratch, name)
     let ran = ran?
     write_text(h, "\(logs)/tests.jsonl", ran.out)?
     write_text(h, "\(logs)/stderr.log", ran.err)?
-    let got = outcome(member, package, ran.code, ran.out, "\(o.root)/\(logs)/tests.jsonl")
+    let got = outcome(member, package, ran.code, ran.out, "\(o.root)/\(logs)/tests.jsonl", expected)
     for line in got.lines {
         say(h, line)?
     }
@@ -247,7 +364,29 @@ fn run(h: Host, words: List[String]) -> Result[u64, String] waits {
     }
     o.bodies = bodies_path
     publish(h, o, opening())?
-    let selected = selection(o, workspace_members(h)?)?
+    let mut selected: List[String] = []
+    if !o.libraries {
+        selected = selection(o, workspace_members(h)?)?
+    }
+    if o.libraries || option.is_some(o.changed) {
+        for path in library_members(h)? {
+            list.push(mut selected, clone(path))
+        }
+    }
+    if let Some(file) = o.changed {
+        let paths = read_text(h, checkout_path(o.root, file, "--changed")?)?
+        let mut affected: List[String] = []
+        for member in selected {
+            if touched(member, paths) {
+                list.push(mut affected, clone(member))
+            }
+        }
+        if list.is_empty(affected) {
+            say(h, "No changes to tested core packages")?
+            return Ok(0)
+        }
+        selected = take affected
+    }
     let mut b = board()
     for member in selected {
         let outcome = run_member(h, o, member)?
@@ -259,7 +398,7 @@ fn run(h: Host, words: List[String]) -> Result[u64, String] waits {
     } else if b.bodies == 0 {
         warn(h, "workspace: no completed test bodies")?
     }
-    let labels = closing(b, option.is_some(o.bodies))
+    let labels = closing(b)
     publish(h, o, labels)?
     if list.len(labels) != 0 {
         Ok(1)
