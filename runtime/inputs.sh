@@ -57,6 +57,7 @@ runtime_inputs() {
 # that order also indexes the digests embedded in a staged serving CLI.
 serving_programs=(platform_main supervisor fleet_control fleet_ask fleet_link fleet_redeem
                   fleet_dev fleet_sim fleet_janitor local_bucket
-                  store_desk store_tool store_control store_retain fleet_pair fleet_join)
+                  store_desk store_tool store_control store_retain fleet_pair fleet_join
+                  store_seal store_open)
 serving_helpers=(host-run host-units "${serving_programs[@]}")
 linux_helpers=("${serving_helpers[@]}" executor-supervisor)
