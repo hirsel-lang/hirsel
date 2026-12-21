@@ -252,358 +252,38 @@ fn cleanup_slots(m: source.syntax.Module, mut c: Ctx, w: Flow) -> Result[(), Ref
     Ok(())
 }
 
-fn template_cleanup(
-    m: source.syntax.Module, mut c: Ctx, f: source.syntax.Function, name: u32, ty: source.syntax.TypeId,
-) -> Result[(), Refusal] {
-    let empty = source.syntax.Range(start: 0, len: 0)
-    let t = resolve_template_type(m, mut c, f.unit, f.generics, ty, empty)?
-    cleanup_bound(m, mut c, name, t)
-}
-
-pub fn owning_type(m: source.syntax.Module, c: Ctx, t: u32) -> bool {
-    types.owns(m, c.tys, c.field_ty, t, 0)
-}
-
-fn template_binding(
-    m: source.syntax.Module,
-    f: source.syntax.Function,
-    locals: List[TemplateLocal],
-    name: u32,
+// An arm that yields a name its pattern binds out of a view a call returns, as `let-else` binds it.
+fn views_reader_payload(
+    m: source.syntax.Module, c: Ctx, x: source.syntax.ExprId, p: source.syntax.PatId, body: source.syntax.ExprId,
 ) -> bool {
-    for local in locals {
-        if same_name(m, local.name, name) { return true }
-    }
-    for i in low(f.params) .. high(f.params) {
-        if same_name(m, m.params[i].name, name) { return true }
-    }
-    false
+    let at: u64 = int.widen(body.index)
+    let Name(..) = source.syntax.expr(m, body) else { return false }
+    let Call(..) = source.syntax.expr(m, x) else { return false }
+    c.kind[at] == LOCAL && is_view_option(c, c.types[int.widen(x.index)]) && view_bind(m, c, p, c.target[at])
 }
 
-fn template_call(
-    m: source.syntax.Module,
-    mut c: Ctx,
-    f: source.syntax.Function,
-    mut locals: List[TemplateLocal],
-    e: source.syntax.ExprId,
-    target: source.syntax.ExprId,
-    r: source.syntax.Range,
-    returning: bool,
-) -> Result[bool, Refusal] {
-    template_drop(m, mut c, f, locals, target, r)?
-    if let Some((x, tag)) = template_variant(m, c, f, locals, target)? {
-        template_payload(m, f, locals, x, tag, r, returning)?
-    } else {
-        template_operators(m, mut c, f, mut locals, target)?
-    }
-    if returning && scoped_ctor(m, c, f, locals, target)? != None && !template_held(m, c, f, locals, e, false)? {
-        return Error(refuse(m, token_of(m, e), "returned view is not derived from its anchor"))
-    }
-    if list.is_empty(c.generic.scoped_sums) { return Ok(false) }
-    let Name(token: n) = source.syntax.expr(m, target) else { return Ok(false) }
-    if !returning && spelled(m, n, "clone") {
-        template_transfer(m, mut c, f, locals, e)?
-    }
-    if returning && (spelled(m, n, "Some") || spelled(m, n, "Ok")) {
-        if let Some(t) = f.result { return Ok(sum_slot(m, f.unit, t) != None) }
-    }
-    Ok(false)
-}
-
-// A template may have no concrete instance. Its explicit core drop moves the
-// argument as a returned value would, so it is refused here on the same terms.
-fn template_drop(
-    m: source.syntax.Module,
-    mut c: Ctx,
-    f: source.syntax.Function,
-    locals: List[TemplateLocal],
-    target: source.syntax.ExprId,
-    args: source.syntax.Range,
-) -> Result[(), Refusal] {
-    let base = match source.syntax.expr(m, target) {
-        Name(token: n) => {
-            if !spelled(m, n, "drop") || function_in(m, f.unit, n) != None {
-                return Ok(())
-            }
-            n
-        }
-        Field(base: b, name: n) => {
-            let Name(token: q) = source.syntax.expr(m, b) else { return Ok(()) }
-            if !spelled(m, q, "core") || !spelled(m, n, "drop") {
-                return Ok(())
-            }
-            q
-        }
-        _ => return Ok(()),
-    }
-    if template_binding(m, f, locals, base) || args.len != 1 { return Ok(()) }
-    template_transfer(m, mut c, f, locals, arg(m, args, 0).value)
-}
-
-fn template_variant(
-    m: source.syntax.Module,
-    c: Ctx,
-    f: source.syntax.Function,
-    locals: List[TemplateLocal],
-    e: source.syntax.ExprId,
-) -> Result[Option[(u32, u32)], Refusal] {
-    if list.is_empty(c.generic.scoped_sums) { return Ok(None) }
-    let (unit, n) = match source.syntax.expr(m, e) {
-        Name(token: n) => {
-            if template_binding(m, f, locals, n) { return Ok(None) }
-            (f.unit, n)
-        }
-        Field(base: b, name: n) => {
-            let Some(q) = namespace(m, c, b) else { return Ok(None) }
-            if template_binding(m, f, locals, q.0) { return Ok(None) }
-            let Some(u) = constructor_unit(m, f.unit, q, n)? else { return Ok(None) }
-            (u, n)
-        }
-        _ => return Ok(None),
-    }
-    for i in c.generic.scoped_sums {
-        if m.sums[int.widen(i)].unit == unit {
-            if let Some(tag) = tag_in(m, i, n) {
-                if record_in(m, unit, n) != None || function_in(m, unit, n) != None || unscoped_variant(m, unit, n) { return Ok(None) }
-                let def = m.sums[int.widen(i)]
-                if !visible(m, def.visibility, unit, f.unit) {
-                    return Error(refuse(m, n, "type is not public"))
-                }
-                if def.sealed && unit != f.unit { return Error(refuse(m, n, OPAQUE)) }
-                return Ok(Some((i, tag)))
-            }
-        }
-    }
-    Ok(None)
-}
-
-fn hide_pattern(m: source.syntax.Module, mut locals: List[TemplateLocal], p: source.syntax.PatId) {
+fn view_bind(m: source.syntax.Module, c: Ctx, p: source.syntax.PatId, local: u32) -> bool {
+    let at: u64 = int.widen(p.index)
     match source.syntax.pattern_of(m, p) {
-        Bind(name: n, ..) => ir.push(mut locals, TemplateLocal(name: n, ty: None, anchored: false)),
-        Ctor(fields: r, ..)
-            | TuplePattern(items: r, ..)
-            | Alt(items: r) => for i in low(r) .. high(r) {
-            hide_pattern(m, mut locals, m.pat_fields[i].pattern)
-        },
-        _ => {}
-    }
-}
-
-fn scoped_tuple(m: source.syntax.Module, unit: u32, t: source.syntax.TypeId) -> Option[source.syntax.Range] {
-    let TupleType(items: r, ..) = source.syntax.type_expr_of(m, t) else { return None }
-    for i in low(r) .. high(r) {
-        if scoped_sum(m, unit, m.type_args[i]) != None { return Some(r) }
-    }
-    None
-}
-
-pub fn match_subject(m: source.syntax.Module, mut c: Ctx, e: source.syntax.ExprId) -> Result[u32, Refusal] {
-    if let Ascribe(value: v, ty: t, ..) = source.syntax.expr(m, e) {
-        if let Some(r) = scoped_tuple(m, c.unit, t) {
-            let mut items: List[u32] = ir.empty_list()
-            for j in low(r) .. high(r) {
-                let item = m.type_args[j]
-                let ty = if scoped_sum(m, c.unit, item) != None {
-                    signature_type(m, mut c, c.unit, item, false)?
-                } else {
-                    resolve_type(m, mut c, c.unit, item)?
-                }
-                ir.push(mut items, ty)
+        Bind(name: n, mutable: mutable) => !mutable && c.pat_kind[at] == patterns.P_BIND && c.pat_target[at] == local
+            && !(n > 0 && spelled(m, n - 1, "take")),
+        Ctor(fields: r, ..) | TuplePattern(items: r, ..) => {
+            for i in low(r) .. high(r) {
+                if view_bind(m, c, m.pat_fields[i].pattern, local) { return true }
             }
-            let want = tuple_of(mut c, items)
-            let got = expr(m, mut c, v, want)?
-            expect(m, c, v, got, want)?
-            return Ok(set(mut c, e, want))
-        }
-    }
-    expr(m, mut c, e, types.NO_TYPE)
-}
-
-fn template_subject(
-    m: source.syntax.Module,
-    mut c: Ctx,
-    f: source.syntax.Function,
-    mut locals: List[TemplateLocal],
-    e: source.syntax.ExprId,
-) -> Result[Option[TemplateType], Refusal] {
-    if !list.is_empty(c.generic.scoped_sums) {
-        if let Ascribe(value: v, ty: t, ..) = source.syntax.expr(m, e) {
-            if let Some(r) = scoped_tuple(m, f.unit, t) {
-                for j in low(r) .. high(r) {
-                    let item = m.type_args[j]
-                    if scoped_sum(m, f.unit, item) != None {
-                        template_signature(m, mut c, f, item, source.syntax.PLAIN, false)?
-                    } else {
-                        template_types(m, mut c, f.unit, f.generics, item, false)?
-                    }
-                }
-                template_operators(m, mut c, f, mut locals, v)?
-                return Ok(Some(written_type(f.unit, t)))
-            }
-        }
-    }
-    template_operators(m, mut c, f, mut locals, e)?
-    if list.is_empty(c.generic.scoped_sums) { return Ok(None) }
-    match template_type(m, f, locals, e) {
-        Some(take t) if sum_slot(m, t.unit, t.ty) != None => Ok(Some(take t)),
-        _ => Ok(None),
-    }
-}
-
-fn template_borrow(
-    m: source.syntax.Module,
-    f: source.syntax.Function,
-    locals: List[TemplateLocal],
-    e: source.syntax.ExprId,
-) -> bool {
-    let Some(t) = f.result else { return false }
-    if t.anchor == source.syntax.NO_TOKEN { return false }
-    if let Some(root) = assigned(m, e) {
-        let mut i = list.len(locals)
-        while i > 0 {
-            i -= 1
-            if same_name(m, locals[i].name, root) { return locals[i].anchored }
-        }
-        for i in 0u64 .. int.widen(f.params.len) {
-            if same_name(m, m.params[low(f.params) + i].name, root) {
-                if let Ok(Some(j)) = view_input(m, f.params, i) {
-                    return same_name(m, t.anchor, m.params[low(f.params) + j].name)
-                }
-            }
-        }
-        return same_name(m, t.anchor, root)
-    }
-    match source.syntax.expr(m, e) {
-        Try(value: v, ..) => template_borrow(m, f, locals, v),
-        Call(callee: target, args: r, ..) => {
-            let Name(token: n) = source.syntax.expr(m, target) else { return false }
-            if template_binding(m, f, locals, n) { return false }
-            let Some(i) = function_in(m, f.unit, n) else { return false }
-            let Ok(Some(k)) = view_parameter(m, m.functions[int.widen(i)]) else { return false }
-            k < int.widen(r.len) && template_borrow(m, f, locals, arg(m, r, k).value)
+            false
         }
         _ => false,
     }
 }
 
-fn template_payload(
-    m: source.syntax.Module,
-    f: source.syntax.Function,
-    locals: List[TemplateLocal],
-    x: u32,
-    tag: u32,
-    args: source.syntax.Range,
-    returning: bool,
-) -> Result[(), Refusal] {
-    let v = m.variants[low(m.sums[int.widen(x)].variants) + int.widen(tag)]
-    if args.len != v.fields.len { return Error(refuse(m, v.name, "wrong payload arity")) }
-    for i in 0u64 .. int.widen(args.len) {
-        let a = arg(m, args, i)
-        let mut j = low(v.fields) + i
-        if m.fields[j].name != source.syntax.NO_TOKEN {
-            j = low(v.fields)
-            while j < high(v.fields) && !field_label(m, a, m.fields[j].name) { j += 1 }
-            if j == high(v.fields) { return Error(refuse(m, token_of(m, a.value), "unknown payload label")) }
-        } else if a.label != source.syntax.NO_TOKEN {
-            return Error(refuse(m, a.label, "unexpected payload label"))
-        }
-        if !direct_view(m, m.fields[j].ty) {
-            if a.mode == source.syntax.VIEW {
-                return Error(refuse(m, token_of(m, a.value), "unexpected view payload"))
-            }
-            continue
-        }
-        let mut source_place = a.value
-        if a.mode != source.syntax.VIEW && !template_view(m, locals, a.value) {
-            let projected = match source.syntax.expr(m, a.value) {
-                Try(..) => true,
-                Call(callee: target, args: r, ..) if r.len == 3 => {
-                    let Field(base: b, name: n) = source.syntax.expr(m, target) else {
-                        return Error(refuse(m, token_of(m, a.value), SCOPED_SUM_VALUE))
-                    }
-                    source_place = arg(m, r, 0).value
-                    match source.syntax.expr(m, b) {
-                        Name(token: q) => spelled(m, n, "slice") && (spelled(m, q, "list") || spelled(m, q, "string")),
-                        _ => false,
-                    }
-                }
-                _ => false,
-            }
-            if !projected || a.mode != source.syntax.PLAIN {
-                return Error(refuse(m, token_of(m, a.value), SCOPED_SUM_VALUE))
-            }
-        }
-        if returning {
-            let Some(t) = f.result else { return Error(refuse(m, v.name, SCOPED_SUM_VALUE)) }
-            if sum_slot(m, f.unit, t) != Some(x) {
-                return Error(refuse(m, v.name, SCOPED_SUM_VALUE))
-            }
-            if let Some(root) = assigned(m, source_place) {
-                if !template_borrow(m, f, locals, source_place) {
-                    return Error(refuse(m, root, "returned view is not derived from its anchor"))
-                }
-            }
-        }
+// A `match` some arm of which yields such a binding: the local it makes views as the binding does.
+fn view_arms(m: source.syntax.Module, c: Ctx, v: source.syntax.ExprId) -> bool {
+    let Match(subject: x, arms: r, ..) = source.syntax.expr(m, v) else { return false }
+    for i in low(r) .. high(r) {
+        if views_reader_payload(m, c, x, m.arms[i].pattern, m.arms[i].body) { return true }
     }
-    Ok(())
-}
-
-// Before instantiation, a parameter of type T can be returned by value only
-// if the function owns it or the bounds make it a copy. A concrete call
-// with a plain argument cannot establish this for the whole template.
-fn template_transfer(
-    m: source.syntax.Module,
-    mut c: Ctx,
-    f: source.syntax.Function,
-    locals: List[TemplateLocal],
-    e: source.syntax.ExprId,
-) -> Result[(), Refusal] {
-    let mut cloning = false
-    let value = match source.syntax.expr(m, e) {
-        Moved(mode: md, operand: x, ..) if md == source.syntax.TAKE => x,
-        Call(callee: target, args: args, ..) if args.len == 1 => {
-            let Name(token: n) = source.syntax.expr(m, target) else { return Ok(()) }
-            if !spelled(m, n, "clone") || function_in(m, f.unit, n) != None {
-                return Ok(())
-            }
-            if template_binding(m, f, locals, n) { return Ok(()) }
-            cloning = true
-            arg(m, args, 0).value
-        }
-        Name(..) => e,
-        _ => return Ok(()),
-    }
-    let Name(token: n) = source.syntax.expr(m, value) else { return Ok(()) }
-    let mut k = list.len(locals)
-    while k > 0 {
-        k -= 1
-        if !same_name(m, locals[k].name, n) { continue }
-        if let Some(t) = locals[k].ty {
-            if sum_slot(m, t.unit, t.ty) != None { return Error(refuse(m, n, SCOPED_SUM_VALUE)) }
-        }
-        return Ok(())
-    }
-    for i in low(f.params) .. high(f.params) {
-        let p = m.params[i]
-        if !same_name(m, p.name, n) { continue }
-        if sum_slot(m, f.unit, p.ty) != None {
-            return Error(refuse(m, n, SCOPED_SUM_VALUE))
-        }
-        let Named(name: ty, args: a) = source.syntax.type_expr_of(m, p.ty) else { return Ok(()) }
-        if a.len != 0 { return Ok(()) }
-        for j in low(f.generics) .. high(f.generics) {
-            if !same_name(m, m.generics[j].name, ty) { continue }
-            let empty = source.syntax.Range(start: 0, len: 0)
-            let t = intern(mut c, types.Formal(index: ir.narrow(j), bounds: empty))
-            if cloning {
-                if unique_storage(m, c, t, true) {
-                    return Error(refuse(m, n, "cannot clone a resource or scoped value"))
-                }
-            } else if p.mode != source.syntax.TAKE && !types.plain(m, c.tys, c.field_ty, t) {
-                return Error(refuse(m, n, "cannot move out of a view"))
-            }
-        }
-    }
-    Ok(())
+    false
 }
 
 // The state after one of two paths, given whether each reaches its end: `a` and `alive_a`
@@ -1441,7 +1121,7 @@ fn statement(m: source.syntax.Module, mut c: Ctx, mut w: Flow, s: u64) -> Result
                 }
             }
             reads(m, c, mut w, k, mark, v, false)?
-            w.views[k] = payload || view_value(m, c, w, v) && !literal_view(m, v)
+            w.views[k] = payload || view_value(m, c, w, v) && !literal_view(m, v) || view_arms(m, c, v)
             w.owning[k] = !payload && !projected && (owning_type(m, c, c.local_ty[int.widen(local)])
                 || types.scoped_callable(c.tys, c.local_ty[int.widen(local)])) && !borrowed(m, c, w, v)
             if let Some(t) = ty {
