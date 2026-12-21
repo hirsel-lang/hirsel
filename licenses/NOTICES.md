@@ -12,6 +12,8 @@ upstream license texts under the bundle's `notices/` directory; see
 | Source | Adapted | Where in this tree | Upstream revision | License |
 |---|---|---|---|---|
 | web-platform-tests | EventSource split byte order mark and unfinished event at EOF | `core/std/tests/sse.hirsel` | web-platform-tests/wpt `ac78b567f5404b6f2dc0418ea380af3946a47fca` | BSD-3-Clause, `core/std/tests/vectors/wpt-LICENSE` |
+| Chromium | `net/cookies/cookie_util_unittest.cc` cookie date rows | `core/std/tests/http_cookie.hirsel` | Chromium 140.0.7339.80 | BSD-3-Clause, `core/std/tests/vectors/chromium-LICENSE` |
+| Go standard library | `src/net/http/cookie_test.go` TestParseCookie and TestParseSetCookie; `src/mime/multipart/multipart_test.go` parseTests, line endings and truncated bodies | `core/std/tests/http_cookie.hirsel`, `core/std/tests/http_multipart.hirsel` | golang/go `203c30e5a71d9c7be4c271af79364a1120c6c541` | BSD-3-Clause (Go) |
 | json-canonicalization | RFC 8785 `testdata/input`/`output` files and the README IEEE 754 number samples | `core/std/tests/json_canonicalization_laws.hirsel` | cyberphone/json-canonicalization `32a48195b9b20fe67b1795e39e4509f14d860b45` | Apache-2.0, `core/std/tests/vectors/json-canonicalization-LICENSE` |
 | json-patch-tests | RFC 6902 `tests.json` and `spec_tests.json` cases | `core/std/tests/json_patch_tests_laws.hirsel` | json-patch/json-patch-tests `2a928f9044aad35c74e2788d498bcf2c6b91adea` | Apache-2.0, `core/std/tests/vectors/json-patch-tests-LICENSE` |
 | llhttp | `test/response/pipelining.md` response boundaries and unfinished body | `core/std/tests/direct_http/pipelining.hirsel` | nodejs/llhttp `485eb19ecd469c37e40e3d5ae444415c7c4b2eae` | MIT, `core/std/tests/vectors/llhttp-LICENSE` |
