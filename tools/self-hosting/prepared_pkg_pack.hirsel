@@ -828,3 +828,233 @@ pub fn serve_pack(
     let out = "{\"v\":2,\"command\":\"pack\",\"contract\":\"execute\",\"exit\":0,\"exit_class\":\"ok\",\"outcome\":{\"kind\":\"Applied\",\"effect\":\"local\"},\"result\":\(res_json),\"diagnostics\":[],\"error\":null,\"next\":[]}\n"
     render.Output(status: 0u8, out: take out, err: "")
 }
+
+pub type Acquisition {
+    snapshots: Map[(String, String), pkg_git.Snapshot],
+    records: Map[source.lock.LockSource, Inline[u8, 32]],
+    contents: Map[String, DecodedContent],
+    fetched: List[String],
+    active: Map[source.lock.LockSource, bool],
+    remaining: u64,
+}
+
+pub fn acquisition() -> Acquisition {
+    Acquisition(
+        snapshots: map.new(),
+        records: map.new(),
+        contents: map.new(),
+        fetched: [],
+        active: map.new(),
+        remaining: 1073741824,
+    )
+}
+
+fn remember(
+    mut state: Acquisition,
+    root: Inline[u8, 32],
+    content: DecodedContent,
+) -> Result[(), String] {
+    let key = hex_of(root)
+    if map.contains(state.contents, key) {
+        return Ok(())
+    }
+    if map.len(state.contents) >= PACKAGE_LIMIT || list.len(content.raw) > state.remaining {
+        return Error("Git package closure exceeds limit")
+    }
+    state.remaining -= list.len(content.raw)
+    map.insert(mut state.contents, take key, clone(content))
+    Ok(())
+}
+
+fn closure(
+    mut state: Acquisition,
+    store: Option[Dir],
+    head: Inline[u8, 32],
+) -> Result[Option[DecodedPackageArchive], String] waits {
+    let mut entries: List[(Inline[u8, 32], Bytes)] = []
+    let mut queue: List[Inline[u8, 32]] = [head]
+    let mut seen: Map[String, bool] = map.new()
+    let mut at = 0u64
+    while at < list.len(queue) {
+        let root = queue[at]
+        at += 1
+        let key = hex_of(root)
+        if map.contains(seen, key) {
+            continue
+        }
+        map.insert(mut seen, clone(key), true)
+        if !map.contains(state.contents, key) {
+            let Some(dir) = store else {
+                return Ok(None)
+            }
+            let Some(take decoded) = pkg_archive_core.store_read(dir, root)? else {
+                return Ok(None)
+            }
+            remember(mut state, root, decoded)?
+        }
+        let Some(content) = map.get(state.contents, key) else {
+            return Error("missing Git package content")
+        }
+        for binding in content.bindings {
+            if let Some(child) = binding.root {
+                list.push(mut queue, child)
+            }
+        }
+        list.push(mut entries, (root, clone(content.raw)))
+    }
+    let raw = encode_library_archive(head, entries)?
+    Ok(Some(verify_package_archive(take raw, ARCHIVE_LIMIT, PACKAGE_LIMIT)?))
+}
+
+pub fn git_bundle(
+    d: Dir,
+    mut state: Acquisition,
+    loc: source.lock.LockSource,
+    store: Option[Dir],
+    offline: bool,
+) -> Result[DecodedPackageArchive, String] waits {
+    let Git(dir: dir, url: url, rev: rev) = view loc else {
+        return Error("expected Git locator")
+    }
+    let spelling = source.lock.source_display(loc)
+    let cached = if let Some(record) = map.get(state.records, loc) {
+        Some(clone(record))
+    } else if let Some(s) = store {
+        pkg_git.record(s, loc)?
+    } else {
+        None
+    }
+    if let Some(head) = cached {
+        if let Some(take bundle) = closure(mut state, store, head)? {
+            map.insert(mut state.records, clone(loc), head)
+            return Ok(take bundle)
+        }
+    }
+    if offline {
+        return Error("\(spelling) is absent from the offline package store")
+    }
+    if !string.starts_with(url, "file:///") {
+        return Error("\(spelling): Git transport is unavailable")
+    }
+    if map.contains(state.active, loc) {
+        return Error("\(spelling): cyclic Git dependency")
+    }
+    map.insert(mut state.active, clone(loc), true)
+    let selected = option.unwrap_or(clone(dir), "")
+    let key = (clone(url), clone(rev))
+    let mut snap = if let Some(existing) = map.get(state.snapshots, key) {
+        clone(existing)
+    } else {
+        if list.len(state.fetched) >= 256 {
+            return Error("over the limit of 256 Git fetches")
+        }
+        let opened = pkg_git.snapshot(
+            loc,
+            scoped fn(path: String) -> Result[(Dir, u64, u64), String] waits {
+                Ok(driver_call.open_readonly_dir(path) ?=> |_| "cannot open Git directory \(path)")
+            },
+        )?
+        map.insert(mut state.snapshots, take key, clone(opened))
+        list.push(mut state.fetched, clone(spelling))
+        take opened
+    }
+    let ws = loaded_workspace(pkg_resolve.git_workspace(mut snap, selected)?)?
+    let order = pub_topological_order(ws, false)?
+    let mut staged: Map[String, StagedMember] = map.new()
+    let mut source = Some(take snap)
+    for idx in order {
+        let member = view ws.members[idx]
+        if member.has_foreign || member.has_driver {
+            return Error("\(member.id): Git source requires unsupported foreign or driver input")
+        }
+        for dep in member.deps {
+            if dep.kind != DEP_PUBLISHED {
+                continue
+            }
+            let Some(pin) = dep.root else {
+                return Error("missing published root")
+            }
+            match view dep.locator {
+                Git(..) => {
+                    let child = git_bundle(d, mut state, dep.locator, store, offline)?
+                    if child.head != pin {
+                        return Error("\(dep.alias): Git fetch mismatch")
+                    }
+                },
+                Archive(path) => {
+                    let Some(full) = resolve_rel_from(member.dir_rel, path) else {
+                        return Error("archive \(path) leaves the workspace")
+                    }
+                    let rel = dep_edit_core.dep_relative_path(ws.root_rel, full)
+                    let raw = if let Some(mut active) = source {
+                        pkg_git.required(mut active, ws.root_rel, rel, ARCHIVE_LIMIT)?
+                    } else {
+                        return Error("missing Git snapshot")
+                    }
+                    let bundle = verify_package_archive(take raw, ARCHIVE_LIMIT, PACKAGE_LIMIT)?
+                    if bundle.head != pin {
+                        return Error("\(path): archive root mismatch")
+                    }
+                    for (root, content) in bundle.entries {
+                        remember(mut state, root, content)?
+                    }
+                },
+                _ => (),
+            }
+        }
+        let (
+            take encoded,
+            root,
+        ) = encode_member(d, mut source, ws, member, staged, map.new(), false, false)?
+        let decoded = decode_content(take encoded, root)?
+        remember(mut state, root, decoded)?
+        map.insert(
+            mut staged,
+            clone(member.id),
+            StagedMember(
+                id: clone(member.id),
+                version_str: clone(member.version_str),
+                minor: member.minor,
+                patch: member.patch,
+                root,
+            ),
+        )
+    }
+    let Some(head) = map.get(staged, ws.members[0].id) else {
+        return Error("missing Git package head")
+    }
+    let Some(take bundle) = closure(mut state, store, head.root)? else {
+        return Error("\(spelling): missing source for nested package")
+    }
+    let _ = map.remove(mut state.active, loc)
+    map.insert(mut state.records, clone(loc), head.root)
+    Ok(take bundle)
+}
+
+pub fn install_acquisition(
+    d: Dir,
+    store_path: Option[String],
+    state: Acquisition,
+) -> Result[(), String] waits {
+    if list.is_empty(state.fetched) {
+        return Ok(())
+    }
+    let store = if let Some(path) = view store_path {
+        let Some(relative) = norm_dir_rel(path) else {
+            return Error("writable package store must be under the working directory")
+        }
+        pkg_archive_core.store_directory(d, relative)?
+    } else {
+        prepared_run.package_store_dir()?
+    }
+    for (hex, item) in state.contents {
+        let Some(root) = pkg_archive_core.parse_hex32(hex) else {
+            return Error("invalid package root")
+        }
+        let _ = pkg_archive_core.store_install(store, root, item.raw)?
+    }
+    for (loc, root) in state.records {
+        pkg_git.bind(store, loc, root)?
+    }
+    Ok(())
+}

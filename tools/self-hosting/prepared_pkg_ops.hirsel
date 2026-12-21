@@ -140,7 +140,7 @@ fn ops_resolve_published(
     include_tests: bool,
 ) -> Result[ResolvedPublished, String] waits {
     let mut reference: Option[check_revision.Reference] = None
-    resolve_from_pool(d, mut reference, ws, store_dir_opt, include_tests, map.new())
+    resolve_from_pool(d, mut reference, ws, store_dir_opt, include_tests, map.new(), map.new())
 }
 
 fn resolve_from_pool(
@@ -150,6 +150,7 @@ fn resolve_from_pool(
     store_dir_opt: Option[Dir],
     include_tests: bool,
     take initial: Map[String, pkg_archive.DecodedContent],
+    records: Map[source.lock.LockSource, Inline[u8, 32]],
 ) -> Result[ResolvedPublished, String] waits {
     let mut toolchain_table: Map[String, List[ToolchainLockBinding]] = map.new()
     for entry in toolchain_lock_packages() {
@@ -189,6 +190,11 @@ fn resolve_from_pool(
             }
             let Some(root) = dep.root else {
                 return Error("\(m.id): published dependency \(dep_id) has no pinned root")
+            }
+            if let Git(..) = view dep.locator {
+                if option.copied(map.get(records, dep.locator)) != Some(root) {
+                    pkg_git.require_record(store_dir_opt, dep.locator, root)?
+                }
             }
             let mut loc = clone(dep.locator)
             if let Archive(arg) = view dep.locator {
@@ -259,7 +265,10 @@ fn resolve_from_pool(
         while head < list.len(queue) {
             let (dep_id, root) = clone(queue[head])
             head += 1
-            if option.is_some(map.get(row_by_id, dep_id)) {
+            if let Some(prior) = map.get(row_by_id, dep_id) {
+                if prior.root != Some(root) {
+                    return Error("\(dep_id) is bound to more than one root")
+                }
                 continue
             }
             let rhex = pkg_archive.hex_digest(root)
@@ -422,37 +431,24 @@ fn resolve_from_pool(
     Ok(ResolvedPublished(rows: take rows, pool: take pool, pool_roots: take pool_roots))
 }
 
-fn ops_verify_or_commit_lock(
+fn commit_inputs(
     d: Dir,
-    lock_rel: String,
-    expected_bytes: Bytes,
+    store: Option[String],
+    acquired: pkg_archive.Acquisition,
+    locks: List[(String, Bytes)],
     locked: bool,
     frozen: bool,
-) -> Result[bool, String] waits {
-    let existing_opt = dep_read_optional(d, map.new(), clone(lock_rel), dep_hdata_limits().bytes)?
-    let unchanged = match view existing_opt {
-        Some(existing) => ops_bytes_eq(existing, expected_bytes),
-        None => false,
-    }
-    if locked {
-        let flag = if frozen {
-            "--frozen"
-        } else {
-            "--locked"
+) -> Result[(), String] waits {
+    let mut edits: List[pkg_resolve.Edit] = []
+    for (path, data) in locks {
+        let prior = dep_read_optional(d, map.new(), path, dep_hdata_limits().bytes)?
+        if pkg_archive_core.reconcile_lock(path, prior, data, locked, frozen)? {
+            list.push(mut edits, (clone(path), take prior, clone(data)))
         }
-        match existing_opt {
-            None => return Error("\(lock_rel) is missing under \(flag)"),
-            Some(_) => if !unchanged {
-                return Error("\(lock_rel) is out of date under \(flag)")
-            },
-        }
-        return Ok(false)
     }
-    if unchanged {
-        return Ok(false)
-    }
-    dep_atomic_write(d, lock_rel, expected_bytes)?
-    Ok(true)
+    pkg_archive.install_acquisition(d, store, acquired)?
+    let _ = pkg_resolve.commit_edits(d, edits) ?=> |f| pkg_resolve.edit_reason(f.primary)
+    Ok(())
 }
 
 fn ops_install_pool_to_rel_store(
@@ -492,6 +488,44 @@ fn missing_cache_root() -> render.Output {
     )
 }
 
+fn resolve_inputs(
+    d: Dir,
+    ws: pkg_resolve.DepWorkspace,
+    store: Option[Dir],
+    tests: bool,
+    offline: bool,
+    mut acquired: pkg_archive.Acquisition,
+) -> Result[ResolvedPublished, String] waits {
+    for member in ws.members {
+        let mut edges = clone(member.deps)
+        if tests {
+            for dep in member.test_deps {
+                list.push(mut edges, clone(dep))
+            }
+        }
+        for dep in edges {
+            if let Git(..) = view dep.locator {
+                let arc = pkg_archive.git_bundle(d, mut acquired, dep.locator, store, offline)?
+                if dep.root != Some(arc.head) {
+                    return Error(
+                        "\(dep.alias): Git fetch mismatch for \(source.lock.source_display(dep.locator)), found \(pkg_archive.format_root_hex(arc.head))",
+                    )
+                }
+            }
+        }
+    }
+    let mut reference: Option[check_revision.Reference] = None
+    resolve_from_pool(
+        d,
+        mut reference,
+        ws,
+        store,
+        tests,
+        clone(acquired.contents),
+        acquired.records,
+    )
+}
+
 fn ops_run_lock_or_fetch(
     d: Dir,
     commands: List[table.Command],
@@ -500,6 +534,7 @@ fn ops_run_lock_or_fetch(
 ) -> render.Output waits {
     let cmd = view commands[request.command]
     let mut store_opt: Option[String] = None
+    let mut offline = false
     let mut locked = false
     let mut frozen = false
 
@@ -507,6 +542,8 @@ fn ops_run_lock_or_fetch(
         let names = view cmd.options[opt.option].names
         if dep_opt_has(names, "--package-store") {
             store_opt = clone(opt.value)
+        } else if dep_opt_has(names, "--offline") {
+            offline = true
         } else if dep_opt_has(names, "--locked") {
             locked = true
         } else if dep_opt_has(names, "--frozen") {
@@ -514,6 +551,7 @@ fn ops_run_lock_or_fetch(
         }
     }
     if frozen {
+        offline = true
         locked = true
     }
 
@@ -565,7 +603,8 @@ fn ops_run_lock_or_fetch(
         Error(take msg) => return render.Output(status: 1u8, out: "", err: "hirsel: \(msg)\n"),
     }
 
-    let resolved_main = match ops_resolve_published(d, ws, store_dir_opt, false) {
+    let mut acquired = pkg_archive.acquisition()
+    let resolved_main = match resolve_inputs(d, ws, store_dir_opt, false, offline, mut acquired) {
         Ok(take r) => take r,
         Error(take msg) => return render.Output(status: 1u8, out: "", err: "hirsel: \(msg)\n"),
     }
@@ -580,14 +619,18 @@ fn ops_run_lock_or_fetch(
     }
 
     let lock_rel = dep_join_rel(ws.root_rel, "hirsel.lock")
-    if let Error(take msg) = ops_verify_or_commit_lock(d, lock_rel, lock_bytes, locked, frozen) {
-        return render.Output(status: 1u8, out: "", err: "hirsel: \(msg)\n")
-    }
-
+    let mut locks: List[(String, Bytes)] = [(take lock_rel, take lock_bytes)]
     let has_test_deps = ops_workspace_has_test_deps(ws)
     let mut resolved_test_opt: Option[ResolvedPublished] = None
     if has_test_deps {
-        let resolved_test = match ops_resolve_published(d, ws, store_dir_opt, true) {
+        let resolved_test = match resolve_inputs(
+            d,
+            ws,
+            store_dir_opt,
+            true,
+            offline,
+            mut acquired,
+        ) {
             Ok(take r) => take r,
             Error(take msg) => return render.Output(status: 1u8, out: "", err: "hirsel: \(msg)\n"),
         }
@@ -605,14 +648,13 @@ fn ops_run_lock_or_fetch(
             Error(take msg) => return render.Output(status: 1u8, out: "", err: "hirsel: \(msg)\n"),
         }
         let tlock_rel = dep_join_rel(ws.root_rel, "hirsel.test.lock")
-        if let Error(
-            take msg,
-        ) = ops_verify_or_commit_lock(d, tlock_rel, tlock_bytes, locked, frozen) {
-            return render.Output(status: 1u8, out: "", err: "hirsel: \(msg)\n")
-        }
+        list.push(mut locks, (take tlock_rel, take tlock_bytes))
         resolved_test_opt = Some(take resolved_test)
     }
 
+    if let Error(take msg) = commit_inputs(d, store_opt, acquired, locks, locked, frozen) {
+        return render.Output(status: 1u8, out: "", err: "hirsel: \(msg)\n")
+    }
     if is_fetch {
         if let Some(store_given) = store_opt {
             if let Some(store_rel) = dep_norm_dir_rel(clone(store_given)) {
@@ -630,7 +672,11 @@ fn ops_run_lock_or_fetch(
         }
     }
 
-    render.Output(status: 0u8, out: "", err: "")
+    let mut out = string.new()
+    for locator in acquired.fetched {
+        string.push(mut out, "fetched \(locator)\n")
+    }
+    render.Output(status: 0u8, out: take out, err: "")
 }
 
 fn verify_workspace_locks(
@@ -662,7 +708,7 @@ pub fn verify_input_locks(
         let Some(take actual) = input_optional(d, mut reference, map.new(), path, 16777216)? else {
             return Error("\(path) is missing under --locked/--frozen")
         }
-        let resolved = resolve_from_pool(d, mut reference, ws, store, tests, map.new())?
+        let resolved = resolve_from_pool(d, mut reference, ws, store, tests, map.new(), map.new())?
         let (expected, _, _) = pkg_resolve.dep_build_lock_bytes(ws, resolved.rows, name, tests)?
         if !ops_bytes_eq(actual, expected) {
             return Error("\(path) is out of date under --locked/--frozen")
@@ -764,6 +810,8 @@ fn ops_trial_check_with_published(
     t: Dir,
     ws: pkg_resolve.DepWorkspace,
     resolved: ResolvedPublished,
+    tests: bool,
+    mut masks: Map[String, u32],
 ) -> Result[List[check.AuditViolationInfo], String] waits {
     // Load std@1 capture once.
     let mut std_bytes: Bytes = list.new()
@@ -792,7 +840,13 @@ fn ops_trial_check_with_published(
             map.insert(mut pkg_slot, clone(m.id), slot)
             list.push(mut report_pkgs, slot)
             list.push(mut packages, check.audit_package(m.id)?)
-            for dep in m.deps {
+            let mut edges = clone(m.deps)
+            if tests && idx == root_idx {
+                for edge in m.test_deps {
+                    list.push(mut edges, clone(edge))
+                }
+            }
+            for dep in edges {
                 if dep.kind == DEP_KIND_PATH {
                     let Some(ddir) = dep_resolve_rel_from(m.dir_rel, dep.path) else {
                         return Error("path dependency \(dep.path) escapes cwd")
@@ -848,7 +902,13 @@ fn ops_trial_check_with_published(
             }
             let mut aliases: List[source.syntax.Binding] = list.new()
             let mut seen_alias: Map[String, bool] = map.new()
-            for dep in m.deps {
+            let mut edges = clone(m.deps)
+            if tests && idx == root_idx {
+                for edge in m.test_deps {
+                    list.push(mut edges, clone(edge))
+                }
+            }
+            for dep in edges {
                 if dep.kind == DEP_KIND_TOOLCHAIN {
                     if dep.package_name == "std" && dep.major == 1 {
                         if option.is_none(map.get(seen_alias, dep.alias)) {
@@ -917,7 +977,13 @@ fn ops_trial_check_with_published(
                 }
             }
             packages[int.widen(slot)].aliases = take aliases
-            for src in m.sources {
+            let mut files = clone(m.sources)
+            if tests && idx == root_idx {
+                for file in m.test_sources {
+                    list.push(mut files, clone(file))
+                }
+            }
+            for src in files {
                 let (srel, smod) = view src
                 let full_rel = dep_join_rel(m.dir_rel, srel)
                 let raw = dep_read_regular(d, map.new(), clone(full_rel), 67108864u64)?
@@ -991,6 +1057,10 @@ fn ops_trial_check_with_published(
             ceilings,
             report_pkgs,
         )?
+        for card in res.cards {
+            let prev = option.unwrap_or(option.copied(map.get(masks, card.id)), 0u32)
+            map.insert(mut masks, clone(card.id), prev | card.kinds_mask)
+        }
         for v in res.violations {
             list.push(mut all_violations, clone(v))
         }
@@ -1633,7 +1703,15 @@ pub fn serve_update(
     }
 
     // Run full in-process typecheck + CAP-10 authority check on the trial graph.
-    let violations = match ops_trial_check_with_published(d, t, trial_ws, resolved_main) {
+    let mut masks: Map[String, u32] = map.new()
+    let violations = match ops_trial_check_with_published(
+        d,
+        t,
+        trial_ws,
+        resolved_main,
+        false,
+        mut masks,
+    ) {
         Ok(take vs) => take vs,
         Error(
             take msg,
@@ -1952,7 +2030,7 @@ pub fn publication_lock(
         map.insert(mut pool, clone(hex), take content)
     }
     let mut reference: Option[check_revision.Reference] = None
-    let mut resolved = resolve_from_pool(d, mut reference, ws, None, false, take pool)?
+    let mut resolved = resolve_from_pool(d, mut reference, ws, None, false, take pool, map.new())?
     for i in 0u64 .. list.len(resolved.rows) {
         if source.lock.published(resolved.rows[i]) {
             resolved.rows[i].kind = Published(Store)

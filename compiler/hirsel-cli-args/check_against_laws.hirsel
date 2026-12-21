@@ -992,3 +992,147 @@ fn git_pinned_local_alternates_and_bare_boundaries(parent: Dir) waits {
     assert(why == "alternate denied")
     result.unwrap(std.dir.remove_all(parent, name))
 }
+
+@test
+fn git_package_snapshot_containment_and_record(parent: Dir) waits {
+    let mut name = string.with_capacity(host.TEMP_NAME_SPARE_BYTES)
+    let d = result.unwrap(std.dir.create_temp(parent, mut name))
+    let bare = result.unwrap(std.dir.create_dir_all(d, "repo"))
+    let repo = result.unwrap(git.repository.open(bare, bare))
+    let data = result.unwrap(git.repository.write(repo, Blob, b"committed\n"))
+    let link = result.unwrap(git.repository.write(repo, Blob, b"source"))
+    let escape = result.unwrap(git.repository.write(repo, Blob, b"../secret"))
+    let tree = result
+        .unwrap(git.tree.encode(
+        Sha1,
+        [
+            git.tree.Entry(mode: File, name: b"source", id: clone(data)),
+            git.tree.Entry(mode: Link, name: b"main.hirsel", id: clone(link)),
+            git.tree.Entry(mode: Link, name: b"other", id: clone(escape)),
+            git.tree.Entry(mode: Submodule, name: b"dependency", id: clone(data)),
+        ],
+    ))
+    let inner = result.unwrap(git.repository.write(repo, Tree, tree))
+    let outer = result
+        .unwrap(git.tree.encode(
+        Sha1,
+        [
+            git.tree.Entry(mode: Directory, name: b"lib", id: clone(inner)),
+            git.tree.Entry(mode: File, name: b"secret", id: clone(data)),
+        ],
+    ))
+    let root = result.unwrap(git.repository.write(repo, Tree, outer))
+    let id = result
+        .unwrap(git.repository.write(
+        repo,
+        Commit,
+        string.as_bytes("tree \(git.object.hex(root))\n\ncommit\n"),
+    ))
+    write_ref(bare, "HEAD", OLD)
+    write_ref(bare, "lib/source", "uncommitted")
+    let loc = match pkg_git.operand("git+file:///repo?dir=lib#\(git.object.hex(id))") {
+        Ok(take l) => take l,
+        Error(why) => fail(why)
+    }
+    let mut snap = result
+        .unwrap(pkg_git.snapshot(
+        loc,
+        scoped fn(path: String) -> Result[(Dir, u64, u64), String] waits {
+            assert(path == "/repo")
+            Ok((bare, 1, 2))
+        },
+    ))
+    assert(pkg_git.required(mut snap, "lib", "main.hirsel", 10) == Ok(b"committed\n"))
+    assert(
+        pkg_git.required(mut snap, "lib", "other", 100)
+            == Error("other resolves outside the package"),
+    )
+    assert(
+        pkg_git.required(mut snap, "lib", "dependency", 100)
+            == Error("dependency reaches submodule"),
+    )
+    let pin: Inline[u8, 32] = [41u8; 32]
+    result.unwrap(pkg_git.bind(d, loc, pin))
+    assert(pkg_git.record(d, loc) == Ok(Some(pin)))
+    for spec in [
+        "git+file:///repo?dir=lib#\(OLD)", "git+file:///repo#\(git.object.hex(id))", "git+file:///different?dir=lib#\(git.object.hex(id))",
+    ] {
+        assert(pkg_git.record(d, result.unwrap(pkg_git.operand(spec))) == Ok(None))
+    }
+    for bad in [
+        "git+file:///repo#HEAD", "git+file:///repo?dir=../other#\(OLD)",
+        "git+file:///repo#deadbeef",
+    ] {
+        assert(!result.is_ok(pkg_git.operand(bad)))
+    }
+    result.unwrap(std.dir.remove_all(parent, name))
+}
+
+fn manifest_tree(repo: git.repository.Repository, manifest: Bytes) -> git.object.Id waits {
+    let blob = result.unwrap(git.repository.write(repo, Blob, manifest))
+    let body = result
+        .unwrap(git.tree.encode(
+        Sha1,
+        [git.tree.Entry(mode: File, name: b"hirsel.hdata", id: take blob)],
+    ))
+    result.unwrap(git.repository.write(repo, Tree, body))
+}
+
+@test
+fn git_package_reached_members(parent: Dir) waits {
+    let mut name = string.with_capacity(host.TEMP_NAME_SPARE_BYTES)
+    let d = result.unwrap(std.dir.create_temp(parent, mut name))
+    let mut repo = result.unwrap(git.repository.open(d, d))
+    let header = result
+        .unwrap(git.repository.write(
+        repo,
+        Blob,
+        b"pkg_v1.Workspace(members:[\"app\",\"lib\",\"broken\"],charge:Some(ChargeV1))",
+    ))
+    let app = manifest_tree(
+        repo,
+        b"pkg_v1.Package(name:\"example.test/app\",version:\"1.0.0\",min_hirsel:\"0.6.0\",charge:WorkspaceCharge,sources:[(\"main.hirsel\",\"app\")],dependencies:[(\"lib\",Path(package:\"example.test/lib\",major:1,path:\"../lib\",authority:[]))],tests:Some(Tests(sources:[(\"test.hirsel\",\"test\")],grants:[],runs:[])))",
+    )
+    let lib = manifest_tree(
+        repo,
+        b"pkg_v1.Package(name:\"example.test/lib\",version:\"1.0.0\",min_hirsel:\"0.6.0\",charge:ChargeV1,sources:[(\"lib.hirsel\",\"lib\")],dependencies:[])",
+    )
+    let broken = manifest_tree(repo, b"not a manifest")
+    let alias = result.unwrap(git.repository.write(repo, Blob, b"app"))
+    let body = result
+        .unwrap(git.tree.encode(
+        Sha1,
+        [
+            git.tree.Entry(mode: File, name: b"hirsel.hdata", id: take header),
+            git.tree.Entry(mode: Directory, name: b"app", id: clone(app)),
+            git.tree.Entry(mode: Directory, name: b"unlisted", id: take app),
+            git.tree.Entry(mode: Link, name: b"alias", id: take alias),
+            git.tree.Entry(mode: Directory, name: b"broken", id: take broken),
+            git.tree.Entry(mode: Directory, name: b"lib", id: take lib),
+        ],
+    ))
+    let root = result.unwrap(git.repository.write(repo, Tree, body))
+    let id = result
+        .unwrap(git.repository.write(
+        repo,
+        Commit,
+        string.as_bytes("tree \(git.object.hex(root))\n\ncommit\n"),
+    ))
+    let revision = result.unwrap(git.repository.pinned(mut repo, id))
+    let mut snap = pkg_git.Snapshot(repo: take repo, revision: take revision)
+    for dir in ["app", "alias"] {
+        let ws = match pkg_resolve.git_workspace(mut snap, dir) {
+            Ok(take w) => take w,
+            Error(why) => fail(why),
+        }
+        assert(ws.members[0].id == "example.test/app@1")
+        assert(list.is_empty(ws.members[0].test_sources))
+        assert(ws.members[1].id == "example.test/lib@1")
+        assert(!map.contains(ws.by_dir, "broken"))
+    }
+    let Error(why) = pkg_resolve.git_workspace(mut snap, "unlisted") else {
+        fail("admitted an unlisted directory with the same tree id")
+    }
+    assert(why == "unlisted: path not a member")
+    result.unwrap(std.dir.remove_all(parent, name))
+}

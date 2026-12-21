@@ -1,0 +1,203 @@
+pub type Snapshot {
+    repo: git.repository.Repository,
+    revision: git.repository.Revision,
+}
+
+pub fn operand(text: String) -> Result[source.lock.LockSource, String] {
+    let Some(rest) = string.strip_prefix(text, "git+") else {
+        return Error("expected a Git source")
+    }
+    let Some((origin, rev)) = string.split_once(rest, "#") else {
+        return Error("a local repository requires a full commit id")
+    }
+    let (url, dir) = match string.split_once(origin, "?dir=") {
+        Some((base, path)) => (clone(base), Some(clone(path))),
+        None => (clone(origin), None),
+    }
+    source.lock.git_source(url, rev, dir)
+}
+
+pub fn snapshot(
+    loc: source.lock.LockSource,
+    open_dir: scoped fn(String) -> Result[(Dir, u64, u64), String] waits,
+) -> Result[Snapshot, String] waits {
+    let Git(url: url, rev: rev, ..) = view loc else {
+        return Error("expected a Git source")
+    }
+    let Some(path) = string.strip_prefix(url, "file://") else {
+        return Error("expected a local repository")
+    }
+    let mut repo = git.repository.local(path, open_dir)?
+    let Some(take id) = git.object.parse(git.repository.format(repo), rev) else {
+        return Error("wrong Git object format")
+    }
+    let revision = git.repository.pinned(mut repo, id)
+        ?=> |why| "\(path) has no commit \(rev): \(why)"
+    Ok(Snapshot(repo: take repo, revision: take revision))
+}
+
+fn walk(
+    mut repo: git.repository.Repository,
+    root: git.object.Id,
+    path: String,
+    folder: bool,
+) -> Result[Option[(git.object.Id, String)], String] waits {
+    let mut parents: List[git.object.Id] = [clone(root)]
+    let mut names: List[String] = []
+    let mut pending = clone(path)
+    let mut links = 0u64
+    let mut start = 0u64
+    while let Some((part, next)) = string.next_split(pending, start, "/") {
+        start = next
+        if part == "" || part == "." {
+            continue
+        }
+        if part == ".." {
+            if list.len(parents) == 1 {
+                return Error("\(path) resolves outside the package")
+            }
+            let _ = list.pop(mut parents)
+            let _ = list.pop(mut names)
+            continue
+        }
+        let Some(key) = git.object.path(string.as_bytes(part)) else {
+            return Error("invalid Git path \(path)")
+        }
+        let Some(
+            entry,
+        ) = git.repository.lookup(mut repo, parents[list.len(parents) - 1], key)? else {
+            return Ok(None)
+        }
+        match entry.mode {
+            Directory => {
+                list.push(mut parents, clone(entry.id))
+                list.push(mut names, clone(part))
+            },
+            Submodule => return Error("\(path) reaches submodule"),
+            Link => {
+                links += 1
+                if links > 40 {
+                    return Error("\(path) does not resolve to a regular file")
+                }
+                let obj = git.repository.read(mut repo, entry.id)?
+                if obj.kind != Blob
+                    || list.is_empty(obj.body)
+                    || list.len(obj.body) > 4096
+                    || obj.body[0] == b'/'
+                    || std.list.find_byte(obj.body, 0, list.len(obj.body), 0) != None {
+                    return Error("\(path) resolves outside the package")
+                }
+                let Some(target) = string.view_utf8(obj.body) else {
+                    return Error("\(path) resolves outside the package")
+                }
+                let more = if start <= string.byte_len(pending) {
+                    "\(target)/\(string.slice(pending, start, string.byte_len(pending)))"
+                } else {
+                    clone(target)
+                }
+                pending = take more
+                start = 0
+            },
+            _ => {
+                if folder || start <= string.byte_len(pending) {
+                    return Error("\(path) is not a directory")
+                }
+                return Ok(Some((clone(entry.id), "")))
+            },
+        }
+    }
+    if !folder {
+        return Error("\(path) does not resolve to a regular file")
+    }
+    let mut identity = string.new()
+    string.join(mut identity, names, "/")
+    Ok(Some((option.unwrap(list.pop(mut parents)), take identity)))
+}
+
+pub fn directory(mut source: Snapshot, base: String, path: String) -> Result[String, String] waits {
+    let Some((root, _)) = walk(mut source.repo, source.revision.tree, base, true)? else {
+        return Error("\(base): missing Git directory")
+    }
+    let Some((_, identity)) = walk(mut source.repo, root, path, true)? else {
+        return Error("\(path): missing Git directory")
+    }
+    Ok(dep_edit_core.dep_join_rel(base, identity))
+}
+
+pub fn file(
+    mut source: Snapshot,
+    base: String,
+    path: String,
+    limit: u64,
+) -> Result[Option[Bytes], String] waits {
+    let Some((root, _)) = walk(mut source.repo, source.revision.tree, base, true)? else {
+        return Ok(None)
+    }
+    let Some((id, _)) = walk(mut source.repo, root, path, false)? else {
+        return Ok(None)
+    }
+    let obj = git.repository.read(mut source.repo, id)?
+    if obj.kind != Blob || list.len(obj.body) > limit {
+        return Error("invalid or oversized Git blob \(path)")
+    }
+    let git.repository.Object(body: take raw, ..) = take obj
+    Ok(Some(take raw))
+}
+
+pub fn required(
+    mut source: Snapshot,
+    base: String,
+    path: String,
+    limit: u64,
+) -> Result[Bytes, String] waits {
+    let Some(take data) = file(mut source, base, path, limit)? else {
+        return Error("missing Git file \(dep_edit_core.dep_join_rel(base, path))")
+    }
+    Ok(take data)
+}
+
+fn record_name(loc: source.lock.LockSource) -> String {
+    std.sha256.hex(string.as_bytes(source.lock.source_display(loc)))
+}
+
+pub fn record(
+    store: Dir,
+    loc: source.lock.LockSource,
+) -> Result[Option[Inline[u8, 32]], String] waits {
+    let path = "git/\(record_name(loc))"
+    let Some(data) = pkg_resolve.dep_read_optional(store, map.new(), path, 32)? else {
+        return Ok(None)
+    }
+    let mut at = 0u64
+    Ok(Some(pkg_archive_core.read_digest(data, mut at)?))
+}
+
+pub fn bind(
+    store: Dir,
+    loc: source.lock.LockSource,
+    root: Inline[u8, 32],
+) -> Result[(), String] waits {
+    let dir = std.dir.create_dir_all(store, "git") ?=> |_| "cannot open Git commit records"
+    let mut raw: Bytes = []
+    for b in root {
+        list.push(mut raw, b)
+    }
+    std.file.replace(dir, record_name(loc), raw) ?=> |_| "cannot write Git commit record"
+    host.sync_dir(store) ?=> |_| "cannot sync Git commit records"
+    Ok(())
+}
+
+pub fn require_record(
+    store: Option[Dir],
+    loc: source.lock.LockSource,
+    pin: Inline[u8, 32],
+) -> Result[(), String] waits {
+    if let Some(dir) = store {
+        if record(dir, loc)? == Some(pin) {
+            return Ok(())
+        }
+    }
+    Error(
+        "missing Git commit record for \(source.lock.source_display(loc)) at \(pkg_archive_core.root_display(pin))",
+    )
+}
