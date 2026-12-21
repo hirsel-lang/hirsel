@@ -1,0 +1,216 @@
+// MEM-9, MEM-10 and MEM-12 byte layouts, checked against encodings derived from the spec.
+
+fn cl_le(v: u64, w: u64) -> Bytes {
+    let mut out: Bytes = list.new()
+    for k in 0u64 .. w {
+        list.push(mut out, int.narrow((v >> int.narrow(8 * k)) & 255))
+    }
+    out
+}
+
+fn cl_cat(parts: List[Bytes]) -> Bytes {
+    let mut out: Bytes = list.new()
+    for p in parts {
+        list.append(mut out, p)
+    }
+    out
+}
+
+// Free a list's storage, first keeping its bytes when the VM collects them.
+fn cl_free_data(mut vm: RnVm, header: u64) {
+    let data = rn_load(vm, header)
+    if vm.freed != None {
+        let mut seen: Bytes = list.new()
+        for i in 0u64 .. (if data == 0 { 0 } else { rn_load(vm, header + 8) }) {
+            list.push(mut seen, int.narrow(rn_byte(vm, data + i)))
+        }
+        let Some(take kept) = replace(mut vm.freed, None) else { fail("freed bytes") }
+        let mut kept = take kept
+        list.push(mut kept, take seen)
+        vm.freed = Some(take kept)
+    }
+    rn_free(mut vm, data)
+}
+
+// Run `code`, whose `main` gives 42 when its reads agree, and check that one freed
+// document holds exactly `want`.
+fn cl_blob(code: String, want: Bytes) -> bool {
+    let Ok(take parsed) = check.read(clone(string.as_bytes(code)), 1048576) else { fail("unread") }
+    let mut m = take parsed
+    let c = match check.check(mut m) {
+        Ok(take c) => c,
+        Error(r) => fail("refused: \(r.message)"),
+    }
+    let bodies = match native.bodies(m, c) {
+        Ok(take b) => b,
+        Error(why) => fail("not lowered: \(why)"),
+    }
+    let Some(entry) = c.entry else { fail("no main") }
+    let mut vm = rn_vm()
+    vm.freed = Some([])
+    if c.static_count != 0 {
+        let elf = native.elf([], c)
+        let offset: u64 = list.word_le(elf, 72)
+        let base: u64 = list.word_le(elf, 80)
+        let size: u64 = list.word_le(elf, 96)
+        for i in 0u64 .. size {
+            rn_put_byte(mut vm, base + i, int.widen(elf[offset + i]))
+        }
+        vm.sealed = base
+    }
+    let mut args: List[u64] = list.new()
+    list.fill(mut args, int.widen(bodies[int.widen(entry)].blocks[0].params.len), 0)
+    if rn_resource_entry(mut vm, bodies, int.widen(entry), args) != Some([42]) || map.len(vm.live) != 0 {
+        fail("main did not give 42 with every block freed")
+    }
+    let Some(freed) = replace(mut vm.freed, None) else { fail("no freed lists") }
+    for b in freed {
+        if b == want { return true }
+    }
+    false
+}
+
+@test
+fn compact_links_are_holder_width_distances_back_to_the_child() -> Result[(), ()] {
+    let hop =
+        #|@compact(u16) type C = Stop(u8) | Hop(Link[C])
+        #|fn depth(x: C) -> u64 {
+        #|    match x { Stop(n) => int.widen(n), Hop(next) => 10 + depth(next) }
+        #|}
+        #|fn build(r: Region, cap: u64) -> Result[u64, BuildError] {
+        #|    let b = build_in(r, bytes cap, fn(mut d: Dest[C]) -> Result[Child[C], BuildError] {
+        #|        let stop = dest.put(mut d, Stop(1))?
+        #|        dest.put(mut d, Hop(stop))
+        #|    })?
+        #|    Ok(depth(finish(take b)))
+        #|}
+        #|fn main() -> i64 {
+        #|    region r {
+        #|        let Ok(v) = build(r, 5) else { return -1 }
+        #|        let Error(Overflow()) = build(r, 4) else { return -2 }
+        #|        if v == 11 { 42 } else { -3 }
+        #|    }
+        #|}
+        #|
+    assert(cl_blob(hop, [0u8, 1u8, 1u8, 3u8, 0u8]))
+    for (name, w) in [("u16", 2u64), ("u32", 4u64), ("u64", 8u64)] {
+        let total = 6 + 4 * w
+        let template =
+            #|@compact(WIDTH) type E = Num(u8) | Add(Link[E], Link[E])
+            #|fn eval(e: E) -> u64 {
+            #|    match e { Num(n) => int.widen(n), Add(a, b) => 10 * eval(a) + eval(b) }
+            #|}
+            #|fn build(r: Region, cap: u64) -> Result[u64, BuildError] {
+            #|    let b = build_in(r, bytes cap, fn(mut d: Dest[E]) -> Result[Child[E], BuildError] {
+            #|        let one = dest.put(mut d, Num(1))?
+            #|        let two = dest.put(mut d, Num(2))?
+            #|        let sum = dest.put(mut d, Add(one, two))?
+            #|        dest.put(mut d, Add(sum, two))
+            #|    })?
+            #|    Ok(eval(finish(take b)))
+            #|}
+            #|fn main() -> i64 {
+            #|    region r {
+            #|        let Ok(v) = build(r, TOTAL) else { return -1 }
+            #|        let Error(Overflow()) = build(r, LESS) else { return -2 }
+            #|        if v == 122 { 42 } else { -3 }
+            #|    }
+            #|}
+            #|
+        let code = swap(swap(swap(template, "WIDTH", name), "TOTAL", "\(total)"), "LESS", "\(total - 1)")
+        // Num(1) at 0, Num(2) at 2, Add at 4 with fields at 5 and 5 + w, the root Add at
+        // 5 + 2w with fields at 6 + 2w and 6 + 3w.
+        let want = cl_cat([
+            [0u8, 1u8, 0u8, 2u8, 1u8], cl_le(5, w), cl_le(3 + w, w),
+            [1u8], cl_le(2 + 2 * w, w), cl_le(4 + 3 * w, w),
+        ])
+        assert(list.len(want) == total)
+        assert(cl_blob(code, want))
+    }
+    Ok(())
+}
+
+@test
+fn compact_indexed_spans_use_holder_width_words() -> Result[(), ()] {
+    let read =
+        #|fn score(xs: IndexedSpan[Row]) -> u64 {
+        #|    let mut total = seq.len(xs) * 1000
+        #|    for x in xs { total += int.widen(x.n) * 100 + int.widen(x.k) + text.len(x.t) }
+        #|    match indexed.get(xs, 1) { Some(x) => total + int.widen(x.n) * 10000, None => 0 }
+        #|}
+        #|fn rows[in r](take xs: Writer[IndexedSpan[Row], in r]) -> Result[Child[IndexedSpan[Row]], BuildError] {
+        #|    writer.append(mut xs, fn(take row: Writer[Row, in r]) -> Result[Child[Row], BuildError] {
+        #|        emit(take row, Row(n: 7, k: 258, t: "hi"))
+        #|    })?
+        #|    writer.append(mut xs, fn(take row: Writer[Row, in r]) -> Result[Child[Row], BuildError] {
+        #|        emit(take row, Row(n: 9, k: 3, t: ""))
+        #|    })?
+        #|    writer.close(take xs)
+        #|}
+        #|
+    for (name, w) in [("u16", 2u64), ("u32", 4u64), ("u64", 8u64)] {
+        let total = 9 + 6 * w
+        let template =
+            #|@compact(WIDTH) type Row { n: u8, k: u16, t: Text }
+            #|@compact(WIDTH) type Doc = Rows(IndexedSpan[Row])
+            #|fn make(r: Region, cap: u64) -> Result[u64, BuildError] {
+            #|    let b = build_stream_in(r, bytes cap, fn(take w: Writer[Doc, in r]) -> Result[Child[Doc], BuildError] {
+            #|        emit(take w, Rows(emit(fn(take xs: Writer[IndexedSpan[Row], in r]) -> Result[Child[IndexedSpan[Row]], BuildError] {
+            #|            rows(take xs)
+            #|        })))
+            #|    })?
+            #|    match finish(take b) { Rows(xs) => Ok(score(xs)) }
+            #|}
+            #|fn main() -> i64 {
+            #|    region r {
+            #|        let Ok(v) = make(r, TOTAL) else { return -1 }
+            #|        let Error(Overflow()) = make(r, LESS) else { return -2 }
+            #|        if v == 93863 { 42 } else { -3 }
+            #|    }
+            #|}
+            #|
+        let sized = swap(swap(template, "TOTAL", "\(total)"), "LESS", "\(total - 1)")
+        let code = "\(swap(swap(sized, "WIDTH", name), "WIDTH", name))\(read)"
+        // Tag, count 2, byte length of both rows, the rows, then their offsets 0 and 5 + w.
+        let want = cl_cat([
+            [0u8], cl_le(2, w), cl_le(8 + 2 * w, w),
+            [7u8, 2u8, 1u8], cl_le(2, w), [104u8, 105u8],
+            [9u8, 3u8, 0u8], cl_le(0, w),
+            cl_le(0, w), cl_le(5 + w, w),
+        ])
+        assert(list.len(want) == total)
+        assert(cl_blob(code, want))
+    }
+    let standalone =
+        #|@compact(u16) type Row { n: u8, k: u16 }
+        #|fn score(xs: IndexedSpan[Row]) -> u64 {
+        #|    let mut total = seq.len(xs) * 1000
+        #|    for x in xs { total += int.widen(x.n) * 100 + int.widen(x.k) }
+        #|    match indexed.get(xs, 1) { Some(x) => total + int.widen(x.n) * 10000, None => 0 }
+        #|}
+        #|fn make(r: Region, cap: u64) -> Result[u64, BuildError] {
+        #|    let b = build_stream_in(r, bytes cap, fn(take xs: Writer[IndexedSpan[Row], in r]) -> Result[Child[IndexedSpan[Row]], BuildError] {
+        #|        writer.append(mut xs, fn(take row: Writer[Row, in r]) -> Result[Child[Row], BuildError] {
+        #|            emit(take row, Row(n: 7, k: 258))
+        #|        })?
+        #|        writer.append(mut xs, fn(take row: Writer[Row, in r]) -> Result[Child[Row], BuildError] {
+        #|            emit(take row, Row(n: 9, k: 3))
+        #|        })?
+        #|        writer.close(take xs)
+        #|    })?
+        #|    Ok(score(finish(take b)))
+        #|}
+        #|fn main() -> i64 {
+        #|    region r {
+        #|        let Ok(v) = make(r, 38) else { return -1 }
+        #|        let Error(Overflow()) = make(r, 37) else { return -2 }
+        #|        if v == 93861 { 42 } else { -3 }
+        #|    }
+        #|}
+        #|
+    // MEM-9: a sequence outside every compact type has u64 count, length and offsets.
+    let want = cl_cat([cl_le(2, 8), cl_le(6, 8), [7u8, 2u8, 1u8, 9u8, 3u8, 0u8], cl_le(0, 8), cl_le(3, 8)])
+    assert(list.len(want) == 38)
+    assert(cl_blob(standalone, want))
+    Ok(())
+}

@@ -16,8 +16,44 @@ fn compact_add(mut l: Lower, pos: ir.ValueId, n: u64) -> ir.ValueId {
     binary_op(mut l, ir.Add, types.U64, pos, count)
 }
 
-fn compact_word(mut l: Lower, data: ir.ValueId, pos: ir.ValueId) -> ir.ValueId {
-    one(integer_call(mut l, check.WORD_LE, types.U32, [data, pos]))
+fn compact_word(mut l: Lower, data: ir.ValueId, pos: ir.ValueId, width: u64) -> ir.ValueId {
+    let word = if width == 2 { types.U16 } else if width == 8 { types.U64 } else { types.U32 }
+    one(integer_call(mut l, check.WORD_LE, word, [data, pos]))
+}
+
+// MEM-9 encodes a sequence with its holder's W and a standalone one with u64. A span
+// view does not carry W, so every holder of one element type must agree on it.
+fn indexed_width(m: source.syntax.Module, name: u32) -> Result[u64, String] {
+    let mut found = 0u64
+    for r in m.records {
+        if r.compact != source.syntax.NO_TOKEN { held_width(m, r.unit, r.fields, compact_width(m, r.compact), name, mut found)? }
+    }
+    for s in m.sums {
+        if s.compact == source.syntax.NO_TOKEN { continue }
+        for i in check.low(s.variants) .. check.high(s.variants) {
+            held_width(m, s.unit, m.variants[i].fields, compact_width(m, s.compact), name, mut found)?
+        }
+    }
+    Ok(if found == 0 { 8 } else { found })
+}
+
+fn held_width(
+    m: source.syntax.Module, unit: u32, fields: source.syntax.Range, width: u64, name: u32, mut found: u64,
+) -> Result[(), String] {
+    for i in check.low(fields) .. check.high(fields) {
+        let Some((held, Some(_))) = check.compact_projection(m, unit, m.fields[i].ty, unit) else { continue }
+        if held != name { continue }
+        if found != 0 && found != width { return Error("an indexed span element is held at two compact widths") }
+        found = width
+    }
+    Ok(())
+}
+
+fn span_width(m: source.syntax.Module, c: check.Checked, t: u32) -> Result[u64, String] {
+    let types.CompactRef(name: name, indexed: true, ..) = c.tys[int.widen(t)] else {
+        return Error("expected an indexed compact span")
+    }
+    indexed_width(m, name)
 }
 
 // Published compact text has validated UTF-8. A returned view
@@ -31,20 +67,22 @@ fn compact_string(mut l: Lower, values: List[ir.ValueId]) -> ir.ValueId {
     local_slice(mut l, ptr, len)
 }
 
-fn compact_element(mut l: Lower, data: ir.ValueId, pos: ir.ValueId, i: ir.ValueId) -> ir.ValueId {
-    let length = compact_add(mut l, pos, 4)
-    let size = compact_word(mut l, data, length)
-    let start = compact_add(mut l, pos, 8)
+fn compact_element(mut l: Lower, data: ir.ValueId, pos: ir.ValueId, i: ir.ValueId, width: u64) -> ir.ValueId {
+    let length = compact_add(mut l, pos, width)
+    let size = compact_word(mut l, data, length, width)
+    let start = compact_add(mut l, pos, 2 * width)
     let table = binary_op(mut l, ir.Add, types.U64, start, size)
-    let width = constant(mut l, 4)
-    let index = binary_op(mut l, ir.Mul, types.U64, i, width)
+    let stride = constant(mut l, width)
+    let index = binary_op(mut l, ir.Mul, types.U64, i, stride)
     let entry = binary_op(mut l, ir.Add, types.U64, table, index)
-    let offset = compact_word(mut l, data, entry)
+    let offset = compact_word(mut l, data, entry, width)
     binary_op(mut l, ir.Add, types.U64, start, offset)
 }
 
-fn compact_get(mut l: Lower, data: ir.ValueId, pos: ir.ValueId, arena: ir.ValueId, i: ir.ValueId) -> List[ir.ValueId] {
-    let n = compact_word(mut l, data, pos)
+fn compact_get(
+    mut l: Lower, data: ir.ValueId, pos: ir.ValueId, arena: ir.ValueId, i: ir.ValueId, width: u64,
+) -> List[ir.ValueId] {
+    let n = compact_word(mut l, data, pos, width)
     let present = compare(mut l, ir.Lt, types.U64, i, n)
     let found = block(mut l, 0)
     let missing = block(mut l, 0)
@@ -54,7 +92,7 @@ fn compact_get(mut l: Lower, data: ir.ValueId, pos: ir.ValueId, arena: ir.ValueI
     let zero = constant(mut l, 0)
     jump(mut l, done, [zero, zero, zero, zero])
     l.cur = Some(found)
-    let offset = compact_element(mut l, data, pos, i)
+    let offset = compact_element(mut l, data, pos, i, width)
     jump(mut l, done, [present, data, offset, arena])
     l.cur = Some(done)
     params_of(l, done)
@@ -137,11 +175,13 @@ fn compact_field(
             if j == k { return Ok(compact_scalar(mut l, v[0], pos, sc)) }
             pos = compact_add(mut l, pos, compact_scalar_bytes(sc))
         } else if check.link_target(m, unit, field, unit) != None {
-            if j == k { return Ok([v[0], compact_word(mut l, v[0], pos), v[2]]) }
-            pos = compact_add(mut l, pos, 4)
+            if j == k {
+                let back = compact_word(mut l, v[0], pos, width)
+                return Ok([v[0], binary_op(mut l, ir.Sub, types.U64, pos, back), v[2]])
+            }
+            pos = compact_add(mut l, pos, width)
         } else if check.compact_projection(m, unit, field, unit) == Some((source.syntax.NO_TOKEN, None)) {
-            let word = if width == 2 { types.U16 } else if width == 8 { types.U64 } else { types.U32 }
-            let len = one(integer_call(mut l, check.WORD_LE, word, [v[0], pos]))
+            let len = compact_word(mut l, v[0], pos, width)
             let body = compact_add(mut l, pos, width)
             if j == k { return Ok([v[0], body, len]) }
             pos = binary_op(mut l, ir.Add, types.U64, body, len)
@@ -171,10 +211,6 @@ fn stream_store_le(mut l: Lower, root: ir.ValueId, at: ir.ValueId, value: ir.Val
         let pos = wrap(mut l, ir.Add, at, off)
         stream_store_byte(mut l, root, pos, octet)
     }
-}
-
-fn stream_store_u32(mut l: Lower, root: ir.ValueId, at: ir.ValueId, value: ir.ValueId) {
-    stream_store_le(mut l, root, at, value, 4)
 }
 
 fn stream_copy_bytes(mut l: Lower, root: ir.ValueId, at: ir.ValueId, src: ir.ValueId, len: ir.ValueId) {
@@ -248,8 +284,8 @@ fn stream_open_frame(c: check.Checked, mut l: Lower, root: ir.ValueId, item: u32
         store_word(mut l, frame, 1, start)
         store_word(mut l, frame, 2, prefix)
     } else if stream_is_indexed(c, item) {
-        let eight = constant(mut l, 8)
-        let start = stream_reserve(mut l, root, eight, overflow)
+        let head = constant(mut l, 2 * width)
+        let start = stream_reserve(mut l, root, head, overflow)
         let offsets = one(runtime0(mut l, "list_new", 1, true))
         store_word(mut l, frame, 1, start)
         store_word(mut l, frame, 3, offsets)
@@ -589,6 +625,9 @@ fn stream_build(m: source.syntax.Module, c: check.Checked, mut l: Lower, args: s
     let Some(item) = stream_cb_item(c, cb) else {
         return refuse(m, cb, "expected a writer callback")
     }
+    if let types.CompactRef(name: name, indexed: true, ..) = c.tys[int.widen(item)] && indexed_width(m, name)? != 8 {
+        return refuse(m, cb, "a standalone indexed span is u64-wide but its element is held at a narrower width")
+    }
     let zero = constant(mut l, 0)
     let one_v = constant(mut l, 1)
     let width = stream_width(m, c, item)
@@ -644,13 +683,16 @@ fn dest_build_lower(m: source.syntax.Module, c: check.Checked, mut l: Lower, arg
     let cap = one(sub(m, c, mut l, m.args[start + 1].value)?)
     if l.cur == None { return Ok(None) }
     let cb = m.args[start + 2].value
+    let Some(item) = stream_cb_item(c, cb) else {
+        return refuse(m, cb, "expected a destination callback")
+    }
     let zero = constant(mut l, 0)
     let one_v = constant(mut l, 1)
-    let max_u32 = constant(mut l, 4294967295)
+    let maximum = constant(mut l, stream_max(stream_width(m, c, item)))
     let alloc_blk = block(mut l, 0)
     let overflow = block(mut l, 0)
     let join = block(mut l, 4)
-    let ok_cap = compare(mut l, ir.Le, types.U64, cap, max_u32)
+    let ok_cap = compare(mut l, ir.Le, types.U64, cap, maximum)
     branch(mut l, ok_cap, alloc_blk, overflow)
     l.cur = Some(overflow)
     jump(mut l, join, [one_v, zero, zero, zero])
@@ -719,9 +761,11 @@ fn dest_put_lower(
         _ => return refuse(m, ctor_expr, "expected a construction literal"),
     }
     let is_sum = stream_is_sum(m, name)
+    let width = stream_width(m, c, item)
     let mut child_ids: List[ir.ValueId] = ir.empty_list()
     let mut vals: List[ir.ValueId] = ir.empty_list()
     let mut widths: List[u64] = ir.empty_list()
+    let mut links: List[bool] = ir.empty_list()
     let mut node_size: u64 = if is_sum { 1 } else { 0 }
     for j in check.low(op_args) .. check.high(op_args) {
         let fv = m.args[j].value
@@ -733,8 +777,9 @@ fn dest_put_lower(
                 if rl == types.CHILD {
                     ir.push(mut child_ids, v[0])
                     ir.push(mut vals, v[1])
-                    ir.push(mut widths, 4)
-                    node_size += 4
+                    ir.push(mut widths, width)
+                    ir.push(mut links, true)
+                    node_size += width
                     continue
                 }
             }
@@ -742,6 +787,7 @@ fn dest_put_lower(
         let w = compact_scalar_bytes(fty)
         ir.push(mut vals, one(v))
         ir.push(mut widths, w)
+        ir.push(mut links, false)
         node_size += w
     }
     let zero = constant(mut l, 0)
@@ -768,7 +814,9 @@ fn dest_put_lower(
             let off_val = constant(mut l, cur_off)
             wrap(mut l, ir.Add, node_off, off_val)
         }
-        stream_store_le(mut l, root, at, vals[k], widths[k])
+        // MEM-10: a link is the distance back from its field to the earlier child.
+        let stored = if links[k] { wrap(mut l, ir.Sub, at, vals[k]) } else { vals[k] }
+        stream_store_le(mut l, root, at, stored, widths[k])
         cur_off += widths[k]
     }
     jump(mut l, join, [zero, dest_id, node_off])
@@ -968,19 +1016,28 @@ fn doc_stream_write(
         if item == types.STRING {
             stream_close_text(mut l, frame, root, overflow)
         } else {
+            let width = span_width(m, c, item)?
             let fstart = read_word(mut l, frame, 1)
             let used = read_word(mut l, root, 2)
             let count = read_word(mut l, frame, 2)
             let offsets = read_word(mut l, frame, 3)
-            let four = constant(mut l, 4)
+            let word = constant(mut l, width)
+            let head = constant(mut l, 2 * width)
             let eight = constant(mut l, 8)
-            let head_end = wrap(mut l, ir.Add, fstart, eight)
+            let head_end = wrap(mut l, ir.Add, fstart, head)
             let payload = wrap(mut l, ir.Sub, used, head_end)
-            let trailer = wrap(mut l, ir.Mul, count, four)
+            if width < 8 {
+                let max = constant(mut l, stream_max(width))
+                let fits = compare(mut l, ir.Le, types.U64, payload, max)
+                let ok = block(mut l, 0)
+                branch(mut l, fits, ok, overflow)
+                l.cur = Some(ok)
+            }
+            let trailer = wrap(mut l, ir.Mul, count, word)
             let tpos = stream_reserve(mut l, root, trailer, overflow)
-            stream_store_u32(mut l, root, fstart, count)
-            let p_at = wrap(mut l, ir.Add, fstart, four)
-            stream_store_u32(mut l, root, p_at, payload)
+            stream_store_le(mut l, root, fstart, count, width)
+            let p_at = wrap(mut l, ir.Add, fstart, word)
+            stream_store_le(mut l, root, p_at, payload, width)
             let odata = read_word(mut l, offsets, 0)
             let lh = block(mut l, 1)
             let lb = block(mut l, 0)
@@ -994,9 +1051,9 @@ fn doc_stream_write(
             let o_off = wrap(mut l, ir.Mul, k, eight)
             let oa = wrap(mut l, ir.Add, odata, o_off)
             let rel = read_word(mut l, oa, 0)
-            let d_off = wrap(mut l, ir.Mul, k, four)
+            let d_off = wrap(mut l, ir.Mul, k, word)
             let dst = wrap(mut l, ir.Add, tpos, d_off)
-            stream_store_u32(mut l, root, dst, rel)
+            stream_store_le(mut l, root, dst, rel, width)
             let next_k = wrap(mut l, ir.Add, k, one_v)
             jump1(mut l, lh, next_k)
             l.cur = Some(ld)
@@ -1008,10 +1065,11 @@ fn doc_stream_write(
         let Some(el_item) = stream_cb_item(c, cb) else {
             return refuse(m, cb, "expected a writer callback")
         }
+        let width = span_width(m, c, item)?
         let elem_start = read_word(mut l, root, 2)
-        let eight = constant(mut l, 8)
+        let head = constant(mut l, 2 * width)
         let fstart = read_word(mut l, frame, 1)
-        let seq_start = wrap(mut l, ir.Add, fstart, eight)
+        let seq_start = wrap(mut l, ir.Add, fstart, head)
         let rel = wrap(mut l, ir.Sub, elem_start, seq_start)
         let offsets = read_word(mut l, frame, 3)
         let slot = reserve_one(mut l, offsets, ListLayout(stride: 8, logical: 0))
@@ -1019,7 +1077,7 @@ fn doc_stream_write(
         let old_count = read_word(mut l, frame, 2)
         let next_count = wrap(mut l, ir.Add, old_count, one_v)
         store_word(mut l, frame, 2, next_count)
-        stream_run_child(m, c, mut l, root, el_item, 4, cb, overflow)?
+        stream_run_child(m, c, mut l, root, el_item, width, cb, overflow)?
         if l.cur != None { jump(mut l, join, ir.dup(ok_args)) }
     } else if check.spelled(m, name, "emit") {
         stream_emit_literal(m, c, mut l, root, item, m.args[start + 1].value, overflow)?
