@@ -290,7 +290,11 @@ cancellation point at entry and while waiting. Its issue and delivery pass
 the replay point ([CAP-8](#cap-8-the-replay-point)). Native entry installs the
 handlers before entering a program that receives `Process`. A second SIGTERM
 or SIGINT takes its default action and ends the process immediately. A launch
-without `Process` leaves the host's signal dispositions untouched.
+without `Process` leaves the host's signal dispositions untouched, except as PID 1.
+Linux discards a signal with the default action sent to PID 1, so native entry there
+gives SIGTERM and SIGINT a handler if their action is the default. The signal ends the
+process at once with status 128 plus its number: 143 or 130. The second signal of a
+launch with `Process` does the same.
 
 `places.ensure`, `places.ensure_from`, `places.remove` and `places.list` are provider
 operations of a `Places` grant. Forking through `ensure_from` additionally requires

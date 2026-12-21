@@ -40,8 +40,6 @@ R="$PWD/tools/pack-host/.build/ordinary.a"
   --grant Foreign=local/pack_ops@0/pack/Host --filter /pack/
 "$H" test "$work/workspace/pack-runtime" --frozen --backend cranelift --runtime "$R" --cc /usr/bin/cc --rerun -j 2 --test-timeout 300 \
   --grant Foreign=local/pack_runtime@0/runtime/Host --filter /runtime/
-"$H" test "$work/workspace/host" --frozen --backend llvm --runtime "$R" --cc /usr/bin/cc --rerun -j 2 --test-timeout 300 \
-  --grant Foreign=local/pack_ops@0/pack/Host --grant Foreign=local/pack_runtime@0/runtime/Host --filter export_abi
 "${pack[@]}" kernel
 "${pack[@]}" loaded
 "${pack[@]}" live

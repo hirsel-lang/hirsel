@@ -2,7 +2,7 @@
 
 This package supplies the checked model and the bare core of the
 [unified runtime](../README.md). Use the parent build and
-law commands. The [static ELF harness](../tests/unified.sh) links
+law commands. The [static ELF harness](../tests/driver/unified.hirsel) links
 [core checks](tests/native.c) and [provider replay](../tests/replay.c)
 into the same process as containment, TLS, the reactor and the profiler.
 The checked [reader](tests/reader/main.hirsel) consumes its output.
@@ -11,7 +11,7 @@ The checked [reader](tests/reader/main.hirsel) consumes its output.
 
 Core and the [kernel](../hirsel-rt-kernel) share one object on all three
 targets. The [trace digest](../hirsel-rt-sim/bare/trace.hirsel) belongs to
-the simulator. The [parity harness](../tests/parity.sh) runs static Linux
+the simulator. The [parity harness](../tests/driver/linux.hirsel) runs static Linux
 x86-64 and arm64 binaries and a checked reader.
 
 ## Recording and replay
