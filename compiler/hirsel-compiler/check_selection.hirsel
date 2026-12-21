@@ -1,0 +1,204 @@
+fn first_token_from(m: source.syntax.Module, at: u64) -> u64 {
+    let mut lo = 0u64
+    let mut hi = list.len(m.tokens)
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if int.widen::[u32, u64](m.tokens[mid].span.start) < at {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+fn contains_test_reference(m: source.syntax.Module, id: source.syntax.ExprId, at: u32) -> bool {
+    let span = source.syntax.expr_span(m, id)
+    span.start <= at && int.widen::[u32, u64](at) < source.lex.end(span)
+}
+
+fn function_reference(
+    m: source.syntax.Module,
+    f: source.syntax.Function,
+    nodes: BodyNodes,
+    expr: u32,
+    tests_only: bool,
+) -> Option[u32] {
+    let (first, target) = match source.syntax.expr(m, source.syntax.ExprId(index: expr)) {
+        Name(token: n) => (n, function_in(m, f.unit, n)?),
+        Field(base: b, name: n) => {
+            let path = expr_module_chain(m, b)?
+            (path.0, function_in(m, unit_named(m, f.unit, path)?, n)?)
+        },
+        _ => return None,
+    }
+    if tests_only && !m.functions[int.widen(target)].test {
+        return None
+    }
+    // A name shared with a local is not a dependency on the shadowed test.
+    let at = source.syntax.token(m, first).span.start
+    let mut locals: List[TemplateLocal] = ir.empty_list()
+    for row in nodes.exprs {
+        let id = source.syntax.ExprId(index: row)
+        if !contains_test_reference(m, id, at) {
+            continue
+        }
+        match source.syntax.expr(m, id) {
+            Block(stmts: r, ..) => for i in low(r) .. high(r) {
+                if let Let(
+                    name: n,
+                    value: v,
+                    ..,
+                ) = m.stmts[
+                    i
+                ] && same_name(m, n, first)
+                    && source.lex.end(source.syntax.expr_span(m, v)) <= int.widen::[u32, u64](at) {
+                    return None
+                }
+            },
+            Closure(params: ps, ..) => for i in low(ps) .. high(ps) {
+                if same_name(m, m.params[i].name, first) {
+                    return None
+                }
+            },
+            RegionBlock(name: n, ..) if same_name(m, n, first) => return None,
+            TryMap(
+                param: n,
+                mapper: x,
+                ..,
+            ) if n != source.syntax.NO_TOKEN
+                && same_name(m, n, first)
+                && contains_test_reference(m, x, at) => return None,
+            For(
+                pattern: p,
+                body: b,
+                ..,
+            ) if contains_test_reference(m, b, at) => hide_pattern(m, mut locals, p),
+            Match(arms: r, ..) => for i in low(r) .. high(r) {
+                let arm = m.arms[i]
+                if contains_test_reference(m, arm.body, at) {
+                    hide_pattern(m, mut locals, arm.pattern)
+                }
+                if let Some(g) = arm.guard && contains_test_reference(m, g, at) {
+                    hide_pattern(m, mut locals, arm.pattern)
+                }
+            },
+            _ => (),
+        }
+    }
+    if template_binding(m, f, locals, first) {
+        return None
+    }
+    Some(target)
+}
+
+/// The selected tests and each test they may name, outside the suite dispatch table.
+/// Production and dependency checks stay intact.
+pub fn prepare_selected_tests(
+    input: MemberInput,
+    mut m: source.syntax.Module,
+    exact: List[String],
+    fixtures: List[String],
+) -> Result[MemberEntry, (u8, String)] {
+    let mut entry = member_test_suite_with_fixtures(input, m, exact, fixtures)?
+    keep_named_closure(input, mut m, mut entry, true)
+    Ok(take entry)
+}
+
+/// Drops each function of the selected package, or only each test, that neither the entry,
+/// a kept body nor a selected-package item outside every droppable function names.
+/// Every dependency stays intact.
+pub fn keep_named_closure(
+    input: MemberInput,
+    mut m: source.syntax.Module,
+    mut entry: MemberEntry,
+    tests_only: bool,
+) {
+    let n = list.len(m.functions)
+    let mut keep: List[bool] = ir.empty_list()
+    ir.fill(mut keep, n, true)
+    let mut inside: List[bool] = ir.empty_list()
+    ir.fill(mut inside, list.len(m.tokens), false)
+    let mut droppable = 0u64
+    for i in 0u64 .. n {
+        let f = m.functions[i]
+        if m.units[int.widen(f.unit)].package != input.selected
+            || signature_only(f)
+            || (tests_only && !f.test) {
+            continue
+        }
+        keep[i] = false
+        droppable += 1
+        let end = source.lex.end(source.syntax.expr_span(m, f.body))
+        for t in int.widen::[u32, u64](f.name) .. first_token_from(m, end) {
+            inside[t] = true
+        }
+    }
+    let mut pending: List[u32] = if list.is_empty(entry.suite) {
+        [entry.row]
+    } else {
+        ir.dup(entry.suite)
+    }
+    if droppable == list.len(pending) {
+        return
+    }
+    for k in 0u64 .. list.len(m.units) {
+        let u = view m.units[k]
+        if tests_only || u.package != input.selected {
+            continue
+        }
+        for t in first_token_from(m, u.start) .. first_token_from(m, u.start + u.len) {
+            if inside[t] || m.tokens[t].kind != source.lex.IDENT {
+                continue
+            }
+            let Some(rows) = source.syntax.named(m, ir.narrow(t)) else {
+                continue
+            }
+            for s in rows {
+                if s.kind == source.syntax.FUNCTION_NAME && !keep[int.widen(s.row)] {
+                    ir.push(mut pending, s.row)
+                }
+            }
+        }
+    }
+    while let Some(row) = ir.pop(mut pending) {
+        let i: u64 = int.widen(row)
+        if keep[i] {
+            continue
+        }
+        keep[i] = true
+        let f = m.functions[i]
+        let mut nodes = BodyNodes(
+            arguments: ir.empty_list(),
+            structure: [0u32; 8],
+            first_token: 0,
+            formats: ir.empty_list(),
+            exprs: ir.empty_list(),
+            stmts: ir.empty_list(),
+            pats: ir.empty_list(),
+            pat_fields: ir.empty_list(),
+            args: ir.empty_list(),
+        )
+        walk_expr_nodes(m, mut nodes, f.body)
+        for expr in nodes.exprs {
+            if let Some(target) = function_reference(m, f, nodes, expr, tests_only)
+                && !keep[int.widen(target)] {
+                ir.push(mut pending, target)
+            }
+        }
+    }
+    let mut remap: List[u32] = ir.empty_list()
+    let mut retained: List[source.syntax.Function] = ir.empty_list()
+    for i in 0u64 .. n {
+        ir.push(mut remap, ir.narrow(list.len(retained)))
+        if keep[i] {
+            ir.push(mut retained, m.functions[i])
+        }
+    }
+    entry.row = remap[int.widen(entry.row)]
+    for i in 0u64 .. list.len(entry.suite) {
+        entry.suite[i] = remap[int.widen(entry.suite[i])]
+    }
+    m.functions = take retained
+    source.syntax.index_items(mut m)
+}

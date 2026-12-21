@@ -21,6 +21,7 @@ from tools.lib.hashutil import sha256_bytes
 
 ROOT = Path(__file__).resolve().parents[2]
 SELF_HOST_STAGE_CMD = "hirsel self-host stage --out target/self-host-stage"
+os.environ["LC_ALL"] = "C"
 
 
 def _read_regular_nofollow(path: Path, *, max_bytes: int | None = None) -> bytes:

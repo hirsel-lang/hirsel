@@ -807,3 +807,106 @@ pub fn check_record(launcher: Launcher, key: Bytes, status: u8, out: String, err
         let _ = self_host.cache_store(cache, check_scope(), key, body)
     }
 }
+
+fn whole_scope() -> Bytes {
+    standalone.sha256_bytes(string.as_bytes("hirsel.test.whole-check.v1"))
+}
+
+// A test run checks its whole member once per compiler, sources and selection inputs. Later
+// runs check and emit only the closure its selected tests name, or the whole on a refusal.
+fn selected_check(
+    launcher: Launcher,
+    request: Request,
+    input: check.MemberInput,
+    mut m: source.syntax.Module,
+    take entry: check.MemberEntry,
+) -> Result[check.Checked, check.Refusal] waits {
+    let Tests(_, fx_names, opts) = view request.invocation else {
+        return check.check_entry(mut m, Some(entry))
+    }
+    let mut label: Bytes = list.new()
+    list.append(mut label, string.as_bytes("\(hex_lower(launcher.compiler))/\(request.member)/"))
+    list.append(mut label, standalone.sha256_bytes(request.capture))
+    for name in fx_names {
+        list.append(mut label, string.as_bytes("/fixture:\(name)"))
+    }
+    if opts.doc {
+        list.append(mut label, b"/doc")
+    }
+    if let Some(limit) = opts.inputs.root_limit {
+        list.append(mut label, string.as_bytes("/root:\(limit)"))
+    }
+    if let Granted(given, _) = view request.permissions {
+        for spec in given {
+            list.append(mut label, string.as_bytes("/grant:\(spec)"))
+        }
+    }
+    let key = standalone.sha256_bytes(label)
+    let cache = self_host.cache_open_default(launcher.workspace, launcher, None, None, true)
+    let proven = match view cache {
+        Ok(store) => self_host.cache_peek(store, whole_scope(), key),
+        Error(_) => false,
+    }
+    if !proven {
+        let checked = check.check_entry(mut m, Some(entry))
+        if result.is_ok(checked) {
+            if let Ok(store) = view cache {
+                let _ = self_host.cache_store(store, whole_scope(), key, [1u8])
+            }
+        }
+        return checked
+    }
+    let mut part = clone(m)
+    let mut selected = clone(entry)
+    check.keep_named_closure(input, mut part, mut selected, false)
+    if let Ok(take checked) = check.check_entry(mut part, Some(selected)) {
+        m = take part
+        return Ok(take checked)
+    }
+    check.check_entry(mut m, Some(entry))
+}
+
+// Concurrent runs of one cold test key wait for the first to record its passes.
+// The first claimant holds the flight lock until its run ends.
+fn claim_flight(store: TestStore, request: Request, timeout: Option[u64]) -> Option[HostFile] waits {
+    let Tests(names, _, _) = view request.invocation else {
+        return None
+    }
+    let mut label = "\(store.image)/\(option.unwrap_or(timeout, 0u64))"
+    for name in names {
+        label = "\(label)/\(name)"
+    }
+    let key = standalone.sha256_bytes(string.as_bytes(label))
+    let (d, dir) = self_host.cache_lock(store.cache, "flights")
+    if let Error(_) = self_host.ensure_dir_all(d, clone(dir)) {
+        return None
+    }
+    let mut f = match host.open(d, "\(dir)/\(hex_lower([key[0], key[1]])).lock", ReadWrite) {
+        Ok(take h) => take h,
+        Error(_) => return None,
+    }
+    let mut waited = 0i64
+    let mut step = 1i64
+    while waited < 600000i64 {
+        match host.try_lock(mut f) {
+            Ok(true) => {
+                if waited == 0i64 {
+                    return Some(take f)
+                }
+                self_host.release_lock(take f)
+                return None
+            },
+            Ok(false) => {},
+            Error(_) => {
+                waited = 600000i64
+            },
+        }
+        pause_ms(step)
+        waited = waited + step
+        if step < 64i64 {
+            step = step * 2i64
+        }
+    }
+    let _ = host.close(take f)
+    None
+}
