@@ -1,64 +1,13 @@
 type J = doc.json.Value
 
-type Driver {
-    net: Net,
-    clock: Clock,
-    port: u16
-}
-
-fn need(obj: J, key: String) -> Result[J, String] {
-    let Some(take value) = doc.json.get(obj, key) else {
-        return Error("missing WebDriver field \(key)")
-    }
-    Ok(take value)
-}
-
-fn webdriver(driver: Driver, method: String, path: String, payload: J) -> Result[J, String] waits {
-    let raw = if method != "POST" {
-        ""
-    } else {
-        doc.json.compact(payload)
-    }
-    let deadline = std.clock.deadline_after_ms(host.mono_ns(driver.clock), 40000)
-    let address = Addr(ip: std.net.LOCALHOST_V4, port: driver.port)
-    let mut conn = std.http_client.open(
-        driver.net,
-        address, "127.0.0.1:\(driver.port)",
-        driver.clock,
-        deadline,
-    )
-        ?=> |_| "cannot connect to ChromeDriver"
-    let request = std.http_client.Request(
-        method: clone(method),
-        target: clone(path),
-        headers: [std.http_client.Header(name: "Content-Type", value: Public(b"application/json"))],
-        body: Fixed(string.byte_len(raw)),
-    )
-    std.http_client.start(mut conn, request, deadline) ?=> |_| "cannot start WebDriver request"
-    if raw != "" {
-        std.http_client.write(mut conn, string.as_bytes(raw))
-            ?=> |_| "cannot send WebDriver request"
-    }
-    std.http_client.finish_request(mut conn, 1048576) ?=> |_| "missing WebDriver response"
-    let status = std.http_client.status(std.http_client.head(conn))
-    if status != 200 {
-        return Error("WebDriver \(method) returned HTTP \(status)")
-    }
-    let mut body: Bytes = list.with_capacity(1048577)
-    while (std.http_client.read(mut conn, mut body) ?=> |_| "cannot read WebDriver response")
-        != 0 {}
-    let response = string.from_utf8(take body) ?=> |_| "invalid WebDriver response"
-    need(doc.json.parse(response)?, "value")
-}
-
-fn visit(driver: Driver, session: String, port: u16) -> Result[J, String] waits {
+fn visit(driver: wd.driver.Driver, session: String, port: u16) -> Result[J, String] waits {
     let url = "http://127.0.0.1:\(port)/"
-    let _ = webdriver(driver, "POST", "\(session)/url", Obj([("url", Str(take url))]))?
+    let _ = wd.driver.request(driver, "POST", "\(session)/url", Obj([("url", Str(take url))]))?
     let script =
         #|const done = arguments[0];
         #|import('/browser.mjs').then(module => module.runPage()).then(
         #|    result => done({result}), error => done({error: error.stack || String(error)}));
-    let value = webdriver(
+    let value = wd.driver.request(
         driver,
         "POST", "\(session)/execute/async",
         Obj([("args", Arr([])), ("script", Str(take script))]),
@@ -66,16 +15,20 @@ fn visit(driver: Driver, session: String, port: u16) -> Result[J, String] waits 
     if let Some(why) = doc.json.str_at(value, "error") {
         return Error(clone(why))
     }
-    need(value, "result")
+    wd.driver.need(value, "result")
 }
 
-fn session_run(driver: Driver, chrome: String, port: u16) -> Result[String, String] waits {
+fn session_run(
+    driver: wd.driver.Driver,
+    chrome: String,
+    port: u16,
+) -> Result[String, String] waits {
     let opts: J = Obj([
         ("binary", Str(clone(chrome))),
         ("args", doc.json.strs(["--headless", "--no-proxy-server"])),
     ])
     let caps: J = Obj([("browserName", Str("chrome")), ("goog:chromeOptions", take opts)])
-    let session = webdriver(
+    let session = wd.driver.request(
         driver,
         "POST",
         "/session",
@@ -86,46 +39,17 @@ fn session_run(driver: Driver, chrome: String, port: u16) -> Result[String, Stri
     }
     let base = "/session/\(id)"
     let value = visit(driver, base, port)
-    let closed = webdriver(driver, "DELETE", base, Null)
+    let closed = wd.driver.request(driver, "DELETE", base, Null)
     let Obj(take fields) = value? else {
         return Error("invalid worker result")
     }
     let _ = closed?
-    let version = need(need(session, "capabilities")?, "browserVersion")?
+    let version = wd.driver.need(wd.driver.need(session, "capabilities")?, "browserVersion")?
     let mut report: List[(String, J)] = [("chrome", take version)]
     for field in fields {
         list.push(mut report, clone(field))
     }
     Ok(doc.json.compact(Obj(take report)))
-}
-
-fn started(clock: Clock, mut pipe: ReadHalf) -> Result[u16, String] waits {
-    let until = At(clock, std.clock.deadline_after_ms(host.mono_ns(clock), 15000))
-    let mut buf: Bytes = list.with_capacity(8192)
-    for _ in 0u64 .. 8192 {
-        let n = host.recv_bounded(mut pipe, mut buf, 1, until)
-            ?=> |_| "cannot read ChromeDriver startup"
-        if n == 0 {
-            break
-        }
-        if buf[list.len(buf) - 1] == b'\n' {
-            let line = string.lossy_utf8(buf)
-            if let Some((_, tail)) = string.split_once(line, "started successfully on port ") {
-                let number = string.trim(tail)
-                let digits = if let Some(raw) = string.strip_suffix(number, ".") {
-                    clone(raw)
-                } else {
-                    clone(number)
-                }
-                let p: u16 = int.parse(digits) ?=> |_| "invalid ChromeDriver port"
-                if p != 0 {
-                    return Ok(p)
-                }
-            }
-            list.clear(mut buf)
-        }
-    }
-    Error("ChromeDriver did not announce a port")
 }
 
 fn browser(x: Exec, n: Net, c: Clock, chrome: String, port: u16) -> Result[String, String] waits {
@@ -146,11 +70,11 @@ fn browser(x: Exec, n: Net, c: Clock, chrome: String, port: u16) -> Result[Strin
     }
     let mut process = take endpoint
     let mut pipe = take output
-    let result1 = match started(c, mut pipe) {
+    let result1 = match wd.driver.started(c, mut pipe) {
         Ok(driver_port) => {
-            let driver = Driver(net: n, clock: c, port: driver_port)
+            let driver = wd.driver.Driver(net: n, clock: c, port: driver_port)
             let result1 = session_run(driver, chrome, port)
-            let _ = webdriver(driver, "GET", "/shutdown", Null)
+            let _ = wd.driver.request(driver, "GET", "/shutdown", Null)
             result1
         },
         Error(why) => Error(clone(why)),

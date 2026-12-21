@@ -1,0 +1,367 @@
+type Browser {
+    host1: Host,
+    driver: wd.driver.Driver,
+    chrome: String,
+    protocol: String,
+    root: String,
+    rtt: u64,
+}
+
+fn field(j: J, k: String) -> Result[J, String] {
+    let Some(take val1) = doc.json.get(j, k) else {
+        return Error("missing \(k)")
+    }
+    Ok(take val1)
+}
+
+fn text1(j: J, k: String) -> Result[String, String] {
+    let Str(take v) = field(j, k)? else {
+        return Error("non-string \(k)")
+    }
+    Ok(take v)
+}
+
+fn number(j: J, k: String) -> Result[u64, String] {
+    let Some(n) = doc.json.int_at(j, k) else {
+        return Error("invalid number \(k)")
+    }
+    Ok(n)
+}
+
+fn tls_details(response: J) -> Result[J, String] {
+    let details = field(response, "securityDetails")?
+    let mut tls: List[(String, J)] = []
+    for key in ["protocol", "cipher", "keyExchangeGroup", "serverSignatureAlgorithm"] {
+        let v = field(details, key)?
+        if let Null = v {
+            return Error("missing TLS \(key)")
+        }
+        list.push(mut tls, (clone(key), take v))
+    }
+    Ok(Obj(take tls))
+}
+
+fn cold_response(response: J, protocol: String, html: bool) -> Result[(), String] {
+    if number(response, "status")? != 200 || text1(response, "protocol")? != protocol {
+        return Error("mismatched cold response")
+    }
+    let Obj(rows) = field(response, "headers")? else {
+        return Error("no response headers")
+    }
+    let mut fields: Map[String, String] = map.new()
+    for (name, v) in rows {
+        if let Str(value) = v {
+            let mut k = clone(name)
+            string.make_ascii_lower(mut k)
+            let mut s = clone(value)
+            if k == "vary" {
+                string.make_ascii_lower(mut s)
+            }
+            map.insert(mut fields, take k, take s)
+        }
+    }
+    if !header_is(fields, "content-encoding", "gzip")
+        || !header_is(fields, "cache-control", policy(html))
+        || !header_is(fields, "vary", "accept-encoding")
+        || !map.contains(fields, "etag")
+        || header_is(fields, "etag", "") {
+        return Error("invalid cold caching headers")
+    }
+    Ok(())
+}
+
+// ExtraInfo may precede the corresponding response, and the renderer can
+// present a cached 200 even when the network supplied a 304.
+fn responses(
+    logs: J,
+    origin: String,
+    files: List[Asset],
+    protocol: String,
+    cold: bool,
+) -> Result[J, String] {
+    let Arr(rows) = logs else {
+        return Error("missing performance log")
+    }
+    let mut codes: Map[String, u64] = map.new()
+    let mut seen: Map[String, J] = map.new()
+    let mut nav = ""
+    for row in rows {
+        let event = doc.json.project(text1(row, "message")?, ["message"])?
+        let method = text1(event, "method")?
+        if method != "Network.responseReceived" && method != "Network.responseReceivedExtraInfo" {
+            continue
+        }
+        let params = field(event, "params")?
+        let id = text1(params, "requestId")?
+        if method == "Network.responseReceivedExtraInfo" {
+            map.insert(mut codes, take id, number(params, "statusCode")?)
+            continue
+        }
+        let response = field(params, "response")?
+        let url = text1(response, "url")?
+        let Some(path) = string.strip_prefix(url, origin) else {
+            continue
+        }
+        if path != "/index.html" && !string.starts_with(path, "/modules/") {
+            continue
+        }
+        if path == "/index.html" {
+            nav = take id
+        }
+        if map.contains(seen, path) {
+            return Error("duplicate response \(path)")
+        }
+        map.insert(mut seen, clone(path), take response)
+    }
+    if nav == "" {
+        return Error("missing HTML response")
+    }
+    if !cold {
+        let Some(304) = map.get(codes, nav) else {
+            return Error("navigation did not revalidate on wire")
+        }
+        return Ok(Obj([("wire_status", Num("304"))]))
+    }
+    if map.len(seen) != list.len(files) {
+        return Error("cold response count mismatch")
+    }
+    let mut tls: J = Null
+    for file in files {
+        let Some(res) = map.get(seen, file.url) else {
+            return Error("missing \(file.url)")
+        }
+        let html = file.url == "/index.html"
+        cold_response(res, protocol, html)?
+        if html {
+            tls = tls_details(res)?
+        }
+    }
+    Ok(take tls)
+}
+
+fn metrics() -> String {
+    #|const done = arguments[0], end = performance.now() + 25000;
+    #|function collect() {
+    #|    const ready = window.__esmBenchReady;
+    #|    if (!ready && performance.now() < end) return setTimeout(collect, 10);
+    #|    if (!ready || !Number.isFinite(ready.readyMs)) return done(null);
+    #|    const nav = performance.getEntriesByType('navigation')[0];
+    #|    const entries = performance.getEntriesByType('resource')
+    #|        .filter(r => new URL(r.name).pathname.startsWith('/modules/'));
+    #|    const samples = [nav, ...entries].map(r => ({
+    #|        url: new URL(r.name).pathname, protocol: r.nextHopProtocol,
+    #|        encoded: r.encodedBodySize, decoded: r.decodedBodySize, transfer: r.transferSize
+    #|    }));
+    #|    done({checksum: ready.checksum, count: ready.moduleCount,
+    #|          ready_us: Math.round(1000 * ready.readyMs), load_us: Math.round(1000 * nav.loadEventEnd), samples});
+    #|}
+    #|collect();
+}
+
+fn validate(data: J, protocol: String, files: List[Asset], cold: bool) -> Result[u64, String] {
+    if number(data, "checksum")? != 3186280292
+        || number(data, "count")? != 168
+        || number(data, "ready_us")? == 0 {
+        return Error("page did not reach expected checksum and ready time")
+    }
+    let Arr(rows) = field(data, "samples")? else {
+        return Error("missing resource timing")
+    }
+    if list.len(rows) != list.len(files) {
+        return Error("missing module timings")
+    }
+    let mut index: Map[String, J] = map.new()
+    for row in rows {
+        map.insert(mut index, text1(row, "url")?, clone(row))
+    }
+    let mut transferred = 0u64
+    for file in files {
+        let Some(row) = map.get(index, file.url) else {
+            return Error("missing timing for \(file.url)")
+        }
+        let size = number(row, "transfer")?
+        let html = file.url == "/index.html"
+        if (cold || html) && text1(row, "protocol")? != protocol {
+            return Error("unexpected protocol for \(file.url)")
+        }
+        if (cold || !html)
+            && (
+                number(row, "encoded")? != file.encoded
+                    || number(row, "decoded")? != file.decoded
+                    || (size > 0) != cold
+            ) {
+            return Error("wrong size or cache state for \(file.url)")
+        }
+        transferred += size
+    }
+    Ok(transferred)
+}
+
+fn visit(
+    b: Browser,
+    sid: String,
+    origin: String,
+    files: List[Asset],
+    cold: bool,
+) -> Result[(J, J, u64), String] waits {
+    let _ = wd.driver.request(
+        b.driver,
+        "POST", "\(sid)/url",
+        Obj([("url", Str("\(origin)/index.html"))]),
+    )?
+    let data = wd.driver.request(
+        b.driver,
+        "POST", "\(sid)/execute/async",
+        Obj([("args", Arr([])), ("script", Str(metrics()))]),
+    )?
+    let transferred = validate(data, b.protocol, files, cold)?
+    let logs = wd.driver.request(
+        b.driver,
+        "POST", "\(sid)/se/log",
+        Obj([("type", Str("performance"))]),
+    )?
+    let evidence = responses(logs, origin, files, b.protocol, cold)?
+    Ok((take data, take evidence, transferred))
+}
+
+fn pause(c: Clock, ms: u64) waits {
+    host.sleep_until(c, std.clock.deadline_after_ms(host.mono_ns(c), ms))
+}
+
+fn phase(
+    b: Browser,
+    sid: String,
+    origin: String,
+    files: List[Asset],
+    label1: String,
+    stage: String,
+) -> Result[J, String] waits {
+    let path = "\(label1)-\(stage).pcap"
+    let cmd = tool.command.new(
+        "tcpdump",
+        "work",
+        ["--immediate-mode", "-U", "-i", "vc", "-s", "96", "-w", clone(path), "host", "10.209.0.1"],
+    )
+    let child = exec.spawn(b.host1.x, tool.command.launch(cmd))
+        ?=> |_| "cannot start packet capture"
+    let Spawned(take worker, _, take output, take diagnostics) = take child
+    let mut proc = take worker
+    let clock = b.host1.c
+    pause(clock, 200)
+    let cold = stage == "cold"
+    let result1 = visit(b, sid, origin, files, cold)
+    pause(clock, 100)
+    let _ = exec.signal(mut proc, SigInt)
+    let Exited(
+        0,
+    ) = exec.wait(mut proc, At(clock, std.clock.deadline_after_ms(host.mono_ns(clock), 5000)))
+        ?=> |_| "cannot stop packet capture" else {
+        return Error("packet capture failed")
+    }
+    let _ = (take output, take diagnostics)
+    let (take data, take evidence, transferred) = result1?
+    let mut bytes1: Bytes = []
+    std.file.read_bounded(b.host1.d, mut bytes1, path, 16777216) ?=> |_| "cannot read \(path)"
+    let counts = flights(bytes1, b.rtt)?
+    if counts.trips == 0 || counts.server == 0 {
+        return Error("missing packet capture for \(stage)")
+    }
+    Ok(Obj([
+        ("ready_us", field(data, "ready_us")?),
+        ("load_us", field(data, "load_us")?),
+        ("flights", doc.json.num(counts.trips)),
+        ("server_bytes", doc.json.num(counts.download)),
+        ("client_bytes", doc.json.num(counts.upload)),
+        ("client_packets", doc.json.num(counts.client)),
+        ("server_packets", doc.json.num(counts.server)),
+        ("duration_ns", doc.json.num(counts.elapsed_ns)),
+        ("transfer_bytes", doc.json.num(transferred)),
+        (
+            "network_resources",
+            doc.json.num(
+                if cold {
+                    168
+                } else {
+                    0
+                },
+            ),
+        ),
+        (
+            "cached_resources",
+            doc.json.num(
+                if cold {
+                    0
+                } else {
+                    168
+                },
+            ),
+        ),
+        ("response", take evidence),
+        ("perf", take data),
+    ]))
+}
+
+fn sample(
+    b: Browser,
+    files: List[Asset],
+    label1: String,
+    port: u16,
+    spki: String,
+) -> Result[J, String] waits {
+    let mut flags: List[
+        String,
+    ] = [
+        "--headless=new",
+        "--disable-gpu",
+        "--disable-background-networking",
+        "--disable-component-update",
+        "--no-first-run",
+        "--no-proxy-server", "--user-data-dir=\(b.root)/\(label1)",
+        "--host-resolver-rules=MAP localhost 10.209.0.1", "--ignore-certificate-errors-spki-list=\(spki)",
+    ]
+    if b.protocol == "h3" {
+        list.push(mut flags, "--enable-quic")
+        list.push(mut flags, "--origin-to-force-quic-on=localhost:\(port)")
+    }
+    let opts: J = Obj([("binary", Str(clone(b.chrome))), ("args", doc.json.strs(flags))])
+    let caps: J = Obj([
+        ("browserName", Str("chrome")),
+        ("goog:loggingPrefs", Obj([("performance", Str("ALL"))])),
+        ("goog:chromeOptions", take opts),
+    ])
+    let origin = "https://localhost:\(port)"
+    let mut report: List[(String, J)] = []
+    std.dir.create_dir(b.host1.d, label1) ?=> |_| "expected fresh profile \(label1)"
+    for fresh in [false, true] {
+        let session = wd.driver.request(
+            b.driver,
+            "POST",
+            "/session",
+            Obj([("capabilities", Obj([("alwaysMatch", clone(caps))]))]),
+        )?
+        let id = text1(session, "sessionId")?
+        let sid = "/session/\(id)"
+        let stages: List[String] = if fresh {
+            ["warm_fresh"]
+        } else {
+            ["cold", "warm"]
+        }
+        let mut failure: Option[String] = None
+        for stage in stages {
+            match phase(b, sid, origin, files, label1, stage) {
+                Ok(take v) => list.push(mut report, (clone(stage), take v)),
+                Error(take why) => {
+                    failure = Some(take why)
+                    break
+                },
+            }
+        }
+        let closed = wd.driver.request(b.driver, "DELETE", sid, Null)
+        if let Some(take why) = take failure {
+            return Error(take why)
+        }
+        let _ = closed?
+    }
+    std.dir.remove_all(b.host1.d, label1) ?=> |_| "cannot retire profile"
+    Ok(Obj(take report))
+}

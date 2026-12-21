@@ -1,0 +1,382 @@
+type J = doc.json.Value
+
+type Host {
+    d: Dir,
+    x: Exec,
+    tasks: Tasks,
+    c: Clock,
+}
+
+type Asset {
+    url: String,
+    source: String,
+    encoded: u64,
+    decoded: u64
+}
+
+const IMMUTABLE: String = "public, max-age=31536000, immutable"
+
+fn asset(d: Dir, url: String, source: String) -> Result[Asset, String] waits {
+    Ok(Asset(
+        url: clone(url),
+        source: clone(source),
+        encoded: list.len(read(d, "\(source).gz")?),
+        decoded: list.len(read(d, source)?),
+    ))
+}
+
+fn policy(html: bool) -> String {
+    if html {
+        "no-cache"
+    } else {
+        IMMUTABLE
+    }
+}
+
+fn peer_version(v: String, protocol: String) -> bool {
+    let words = tool.text.words(v)
+    string.starts_with(v, "nginx version: nginx/1.30.8\n")
+        && (
+            string.contains(v, "\nbuilt with OpenSSL 3.5.4 ")
+                || string.contains(v, "\nbuilt with OpenSSL 3.5.4\n")
+        )
+        && list.contains(words, "--with-http_gzip_static_module")
+        && list.contains(
+            words,
+            if protocol == "h2" {
+                "--with-http_v2_module"
+            } else {
+                "--with-http_v3_module"
+            },
+        )
+}
+
+fn header_is(fields: Map[String, String], key: String, value: String) -> bool {
+    if let Some(v) = map.get(fields, key) {
+        return v == value
+    }
+    false
+}
+
+fn validator(raw: String, html: bool, gzip: bool, revalidate: String) -> Result[String, String] {
+    let status = if revalidate == "" {
+        "HTTP/1.1 200 "
+    } else {
+        "HTTP/1.1 304 "
+    }
+    if !string.starts_with(raw, status) {
+        return Error("unexpected status: \(raw)")
+    }
+    let mut at = 0u64
+    let mut fields: Map[String, String] = map.new()
+    while let Some((line, next)) = string.next_line(raw, at) {
+        at = next
+        if let Some((name, value)) = std.string.split_once(line, ":") {
+            let mut k = string.from(name)
+            string.make_ascii_lower(mut k)
+            let mut val1 = string.from(string.trim(value))
+            if k == "vary" {
+                string.make_ascii_lower(mut val1)
+            }
+            if map.contains(fields, k) {
+                return Error("duplicate header \(k)")
+            }
+            map.insert(mut fields, take k, take val1)
+        }
+    }
+    let Some(tag) = map.get(fields, "etag") else {
+        return Error("no ETag")
+    }
+    if !string.starts_with(tag, "\"")
+        || !string.ends_with(tag, "\"")
+        || !header_is(fields, "vary", "accept-encoding")
+        || !header_is(fields, "cache-control", policy(html)) {
+        return Error("invalid caching headers: \(raw)")
+    }
+    if revalidate != "" {
+        if tag != revalidate {
+            return Error("304 changed ETag")
+        }
+    } else {
+        let encoding = if gzip {
+            header_is(fields, "content-encoding", "gzip")
+        } else {
+            !map.contains(fields, "content-encoding")
+        }
+        let mime = if html {
+            "text/html"
+        } else {
+            "text/javascript"
+        }
+        if !encoding
+            || map.contains(fields, "last-modified")
+            || !header_is(fields, "content-type", mime) {
+            return Error("invalid representation: \(raw)")
+        }
+    }
+    Ok(clone(tag))
+}
+
+fn command(h: Host, name: String, argv: List[String]) -> Result[tool.command.Text, String] waits {
+    let reply = tool.command.run(
+        h.tasks,
+        h.x,
+        tool.command.new(name, "work", argv),
+        tool.command.Limits(stdout: 262144, stderr: 65536),
+        Never,
+    )?
+    if reply.code != 0 {
+        return Error("\(name) exited \(reply.code): \(reply.err)")
+    }
+    Ok(take reply)
+}
+
+fn config(protocol: String) -> String {
+    let quic = if protocol == "h3" {
+        "listen 10.209.0.1:18443 quic; add_header Alt-Svc 'h3=\":18443\"';"
+    } else {
+        ""
+    }
+    let curves = if protocol == "h3" {
+        "X25519"
+    } else {
+        "X25519MLKEM768:X25519"
+    }
+    let mut result1 =
+        #|daemon off;
+        #|master_process off;
+        #|pid nginx.pid;
+        #|error_log stderr warn;
+        #|events { worker_connections 256; }
+        #|http {
+        #|    access_log off;
+        #|    sendfile on;
+        #|    types { text/html html; text/javascript js; }
+        #|    server {
+        #|        listen 10.209.0.1:18443 ssl;
+    string.push(mut result1, "\n        \(quic)\n        ssl_ecdh_curve \(curves);\n")
+    string.push(
+        mut result1,
+        #|        http2 on;
+        #|        add_header_inherit merge;
+        #|        server_name localhost;
+        #|        root www;
+        #|        ssl_certificate leaf.pem;
+        #|        ssl_certificate_key leaf.key;
+        #|        ssl_protocols TLSv1.3;
+        #|        ssl_conf_command Ciphersuites TLS_AES_128_GCM_SHA256;
+        #|        ssl_session_cache off;
+        #|        ssl_session_tickets off;
+        #|        gzip_static on;
+        #|        if_modified_since off;
+        #|        add_header Last-Modified "";
+        #|        location = /index.html {
+        #|            add_header Cache-Control no-cache;
+        #|            add_header Vary Accept-Encoding;
+        #|        }
+        #|        location /modules/ {
+        #|            add_header Cache-Control "public, max-age=31536000, immutable";
+        #|            add_header Vary Accept-Encoding;
+        #|        }
+        #|    }
+        #|}
+        ,
+    )
+    take result1
+}
+
+fn prepare_peer(h: Host, files: List[Asset], protocol: String) -> Result[String, String] waits {
+    let version = command(h, "nginx", ["-V"])?
+    if !peer_version(version.err, protocol) {
+        return Error("expected nginx 1.30.8 with OpenSSL 3.5.4, gzip_static and \(protocol)")
+    }
+    for path in ["logs", "www"] {
+        std.dir.create_dir(h.d, path) ?=> |_| "expected fresh \(path)"
+    }
+    for file in files {
+        let dest = "www\(file.url)"
+        let Some((parent, _)) = string.rsplit_once(dest, "/") else {
+            return Error("bad alias")
+        }
+        let _ = std.dir.create_dir_all(h.d, parent) ?=> |_| "cannot create \(parent)"
+        for ext in ["", ".gz"] {
+            std.file.write(h.d, "\(dest)\(ext)", read(h.d, "\(file.source)\(ext)")?)
+                ?=> |_| "cannot copy \(dest)"
+        }
+    }
+    std.file.write(h.d, "nginx.conf", string.as_bytes(config(protocol)))
+        ?=> |_| "cannot write nginx.conf"
+    let _ = command(
+        h,
+        "identity",
+        ["cert", "ca.pem", "ca.key", "edge-latency fixture CA", "2", "ca"],
+    )?
+    let _ = command(
+        h,
+        "identity",
+        ["cert", "leaf.pem", "leaf.key", "localhost", "2", "ca.pem", "ca.key", "DNS:localhost"],
+    )?
+    let der = tool.command.capture(
+        h.tasks,
+        h.x,
+        tool.command.new("identity", "work", ["der", "leaf.pem"]),
+        tool.command.Limits(stdout: 16384, stderr: 4096),
+        Never,
+    )
+        ?=> |_| "cannot decode nginx certificate"
+    let Exited(0) = der.termination else {
+        return Error("identity refused certificate")
+    }
+    if der.stdout.truncated {
+        return Error("nginx certificate error")
+    }
+    std.file.write(h.d, "peer.der", der.stdout.data) ?=> |_| "cannot write peer.der"
+    Ok(clone(version.err))
+}
+
+fn verify(
+    h: Host,
+    port: u16,
+    key: String,
+    file: Asset,
+    encoding: String,
+    etag: String,
+) -> Result[String, String] waits {
+    let mut argv: List[
+        String,
+    ] = [
+        "-q",
+        "--noproxy",
+        "*",
+        "-ksS",
+        "--http1.1",
+        "--tlsv1.3",
+        "--max-time",
+        "10",
+        "--pinnedpubkey", "sha256//\(key)",
+        "-H", "Accept-Encoding: \(encoding)",
+        "--resolve", "localhost:\(port):10.209.0.1",
+        "-D",
+        "-",
+        "-o",
+        "body", "https://localhost:\(port)\(file.url)",
+    ]
+    if etag != "" {
+        list.push(mut argv, "-H")
+        list.push(mut argv, "If-None-Match: \(etag)")
+    }
+    std.file.write(h.d, "body", b"") ?=> |_| "cannot reset response"
+    let result1 = command(h, "curl", argv)?
+    let gzip = encoding == "gzip"
+    let tag = validator(result1.out, file.url == "/index.html", gzip, etag)?
+    let expected = if etag != "" {
+        b""
+    } else if gzip {
+        read(h.d, "\(file.source).gz")?
+    } else {
+        read(h.d, file.source)?
+    }
+    if read(h.d, "body")? != expected {
+        return Error("body mismatch on \(port) for \(file.url) \(encoding)")
+    }
+    Ok(take tag)
+}
+
+fn shaped(h: Host, dev: String) -> Result[(), String] waits {
+    let info = command(h, "tc", ["qdisc", "show", "dev", clone(dev)])?
+    let rules = tool.text.words(info.out)
+    if !list.contains(rules, "netem")
+        || !string.contains(info.out, "delay 20ms")
+        || list.contains(rules, "loss") {
+        return Error("expected 20ms netem and zero loss on \(dev): \(info.out)")
+    }
+    Ok(())
+}
+
+fn serve_pair(h: Host, protocol: String, input: Stdin, out: Stdout) -> Result[(), String] waits {
+    if protocol != "h2" && protocol != "h3" {
+        return Error("expected h2 or h3")
+    }
+    shaped(h, "vs")?
+    let files = assets(h.d)?
+    let version = prepare_peer(h, files, protocol)?
+    let child = exec.spawn(
+        h.x,
+        tool.command.launch(tool.command.new("edge", "work", ["10.209.0.1", clone(protocol)])),
+    )
+        ?=> |_| "cannot start Edge"
+    let Spawned(take endpoint, _, Some(take output), take errors) = take child else {
+        return Error("missing Edge output")
+    }
+    let mut server = take endpoint
+    let port = tool.command.listening_port(
+        At(h.c, std.clock.deadline_after_ms(host.mono_ns(h.c), 15000)),
+        take output,
+    )?
+    let peer = exec.spawn(
+        h.x,
+        tool.command.launch(tool.command.new("nginx", "work", ["-p", "./", "-c", "nginx.conf"])),
+    )
+        ?=> |_| "cannot start nginx"
+    let Spawned(take worker, _, take logs, take diagnostics) = take peer
+    let mut nginx = take worker
+    let key = pin(h.d, "meta/leaf.der")?
+    let other = pin(h.d, "peer.der")?
+    for file in files {
+        let restored = command(h, "gzip", ["-dc", "--", "\(file.source).gz"])?
+        if string.as_bytes(restored.out) != read(h.d, file.source)? {
+            return Error("corrupt gzip \(file.source)")
+        }
+        for (p, k) in [(port, clone(key)), (18443u16, clone(other))] {
+            let tag = verify(h, p, k, file, "gzip", "")?
+            if verify(h, p, k, file, "identity", "")? == tag {
+                return Error("shared ETag for \(file.url)")
+            }
+            if file.url == "/index.html" {
+                let _ = verify(h, p, k, file, "gzip", tag)?
+            }
+        }
+    }
+    let ready: J = Obj([
+        ("protocol", Str(clone(protocol))),
+        ("peer", Str(take version)),
+        ("port", doc.json.num(int.widen(port))),
+        ("hirsel", Str(take key)),
+        ("nginx", Str(take other)),
+        ("responses_checked", Num("676")),
+        ("html_revalidations", Num("2")),
+    ])
+    std.file.replace(h.d, "ready.json", string.as_bytes(doc.json.compact(ready)))
+        ?=> |_| "cannot publish endpoints"
+    stdout.write_line(out, "Both servers verified. Run the client, then press Enter to stop.")
+        ?=> |_| "cannot announce readiness"
+    let mut signal: Bytes = list.with_capacity(1)
+    let _ = stdin.read(input, mut signal, Never)
+    let _ = host.remove(h.d, "ready.json")
+    let _ = exec.signal(mut server, SigTerm)
+    let _ = exec.signal(mut nginx, SigTerm)
+    let _ = exec.wait(mut server, Never)
+    let _ = exec.wait(mut nginx, Never)
+    let _ = (take logs, take diagnostics, take errors)
+    Ok(())
+}
+
+pub fn peer(
+    d: Dir,
+    x: Exec,
+    tasks: Tasks,
+    clock: Clock,
+    input: Stdin,
+    argv: Args,
+    out: Stdout,
+    err: Stderr,
+) -> Result[(), Exit] waits {
+    let Some(protocol) = args.get(argv, 0) else {
+        return Error(Exit(status: 2))
+    }
+    if let Error(why) = serve_pair(Host(d, x, tasks, c: clock), protocol, input, out) {
+        let _ = stderr.write_line(err, why)
+        return Error(Exit(status: 2))
+    }
+    Ok(())
+}
