@@ -29,19 +29,60 @@ type PacketPeer {
 fn packet_peer(row: u64) -> PacketPeer noalloc {
     let family = rt.u8(rt.load8(row))
     let port = rt.u16(rt.load16(row + 18))
-    let mut hi = 0
-    let mut lo = 0
     if family == 0u8 {
-        lo = number(row + 2, 4)
+        let lo = (rt.load8(row + 2) << 24)
+            | (rt.load8(row + 3) << 16)
+            | (rt.load8(row + 4) << 8)
+            | rt.load8(row + 5)
+        PacketPeer(family: family, hi: 0, lo: lo, port: port)
     } else {
-        let mut i = 0
-        while i < 4 {
-            hi = (hi << 16) | rt.load16(row + 2 + 2 * i)
-            lo = (lo << 16) | rt.load16(row + 10 + 2 * i)
-            i = i + 1
-        }
+        let hi = (rt.load16(row + 2) << 48)
+            | (rt.load16(row + 4) << 32)
+            | (rt.load16(row + 6) << 16)
+            | rt.load16(row + 8)
+        let lo = (rt.load16(row + 10) << 48)
+            | (rt.load16(row + 12) << 32)
+            | (rt.load16(row + 14) << 16)
+            | rt.load16(row + 16)
+        PacketPeer(family: family, hi: hi, lo: lo, port: port)
     }
-    PacketPeer(family: family, hi: hi, lo: lo, port: port)
+}
+
+@private_kernel
+fn same_tx_key(a: u64, b: u64) -> bool noalloc {
+    rt.load64(a + 24) == rt.load64(b + 24)
+        && rt.load64(a + 32) == rt.load64(b + 32)
+        && (rt.load64(a + 40) & 0x0000ffffffffffff) == (rt.load64(b + 40) & 0x0000ffffffffffff)
+}
+
+@private_kernel
+fn same_policy_key(a: u64, b: u64) -> bool noalloc {
+    rt.load64(a + 24) == rt.load64(b + 24)
+        && rt.load64(a + 32) == rt.load64(b + 32)
+        && (rt.load64(a + 40) & 0x0000ff00ffffffff) == (rt.load64(b + 40) & 0x0000ff00ffffffff)
+}
+
+type UdpTarget {
+    fd: u64,
+    net: u64,
+    base: u64,
+}
+
+@private_kernel
+fn udp_send_target(ctx: u64, key: u64) -> UdpTarget noalloc {
+    let cfg = config_of(ctx)
+    acquire(cfg)
+    let p = rt.load64(find_link(cfg, key & 0xfffffffffffffffc))
+    let mut fd = 0 - 1
+    let mut net = 0
+    let mut base = 0
+    if p != 0 && (key & 3) == 0 && rt.load64(p + 16) == 3 && (rt.load64(p + 32) & 4) != 0 {
+        fd = rt.load64(p + 24)
+        net = rt.load64(p + 40)
+        base = rt.load64(p + 56)
+    }
+    release(cfg)
+    UdpTarget(fd: fd, net: net, base: base)
 }
 
 @private_kernel
@@ -143,7 +184,7 @@ fn udp_train(row: u64, remaining: u64) -> u64 noalloc {
     while more && count < remaining && count < 64 {
         let next = row + 48 * count
         let n = rt.load64(next + 16)
-        more = n != 0 && n <= stride && count * stride + n <= 65507 && same(row + 24, next + 24, 22)
+        more = n != 0 && n <= stride && count * stride + n <= 65507 && same_tx_key(row, next)
         if more {
             count = count + 1
             more = n == stride
@@ -237,19 +278,12 @@ fn live_udp_send(
     at: u64,
     site: u64,
 ) -> Outcome noalloc {
-    let fd = descriptor(ctx, key, 3, 4)
-    let record = udp_record(ctx, key)
-    let net = if record == 0 {
-        0
-    } else {
-        rt.load64(record + 40)
-    }
-    let base = if record == 0 {
-        0
-    } else {
-        rt.load64(record + 56)
-    }
+    let target = udp_send_target(ctx, key)
+    let fd = target.fd
+    let net = target.net
+    let base = target.base
     let addr = rt.stack_alloc(32, 8)
+    let rows_ptr = rt.load64(packets)
     let count = rt.load64(packets + 8)
     let size = rt.load64(payload + 8)
     let mut answer = net_deadline(ctx, kind, clock, at, site)
@@ -261,11 +295,17 @@ fn live_udp_send(
         && c.hirsel_core_work_steps(ctx, count, 6, 0, site) != 0u8 {
         answer = cancelled()
     }
+    let sock_family = if base != 0 {
+        rt.load64(base + rt.offset_of(UdpPool, family))
+    } else {
+        2
+    }
+    let mut checked_row = 0
     let mut sum_lo = 0
     let mut sum_hi = 0
     let mut i = 0
     while i < count && answer.error == 0 && answer.status == 0u8 {
-        let row = rt.load64(packets) + 48 * i
+        let row = rows_ptr + 48 * i
         let off = rt.load64(row + 8)
         let len = rt.load64(row + 16)
         let family = rt.load8(row + 24)
@@ -274,21 +314,24 @@ fn live_udp_send(
         } else {
             65527
         }
-        if rt.load8(row) != 0
-            || rt.load8(row + 44) > 3
-            || (base != 0 && rt.load64(base + rt.offset_of(UdpPool, family)) != family)
-            || udp_address(ctx, net, row, 0, false) == 0 {
+        if rt.load8(row) != 0 || rt.load8(row + 44) > 3 || (base != 0 && sock_family != family) {
             answer = denied()
-        } else if len > max {
-            answer = result(0, 12 | (max << 32), 0)
-        } else if off > size || len > size - off {
+        } else if (checked_row == 0 || !same_policy_key(checked_row, row))
+            && udp_address(ctx, net, row, 0, false) == 0 {
             answer = denied()
         } else {
-            let next = sum_lo + len
-            if next < sum_lo {
-                sum_hi = sum_hi + 1
+            checked_row = row
+            if len > max {
+                answer = result(0, 12 | (max << 32), 0)
+            } else if off > size || len > size - off {
+                answer = denied()
+            } else {
+                let next = sum_lo + len
+                if next < sum_lo {
+                    sum_hi = sum_hi + 1
+                }
+                sum_lo = next
             }
-            sum_lo = next
         }
         i = i + 1
     }
