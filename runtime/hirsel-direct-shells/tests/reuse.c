@@ -73,6 +73,33 @@ static uint8_t parked(Context *ctx, void *result, void *input) {
     return 0;
 }
 
+static uint8_t taint_stack(Context *ctx, void *result, void *input) {
+    (void)ctx;
+    (void)input;
+    volatile unsigned char buf[98304];
+    for (size_t i = 0; i < sizeof buf; ++i) buf[i] = 0x5a;
+    *(Word *)result = (Word)&buf[0];
+    return 0;
+}
+
+static uint8_t check_clean_stack(Context *ctx, void *result, void *input) {
+    (void)ctx;
+    Word prev = *(Word *)input;
+    volatile unsigned char buf[98304];
+    // Verify stack reuse lands on the exact same virtual stack region and
+    // that both the warm top slice and cold pages below 64 KiB are zeroed.
+    assert((Word)&buf[0] == prev);
+    for (size_t i = 0; i < sizeof buf; ++i) assert(buf[i] == 0);
+    *(Word *)result = 1;
+    return 0;
+}
+
+static void stack_isolation(Context *ctx) {
+    Word addr = join(ctx, spawn(ctx, taint_stack, 0));
+    assert(addr);
+    assert(join(ctx, spawn(ctx, check_clean_stack, addr)) == 1);
+}
+
 static void live_stacks(Context *ctx) {
     HirselCoreTask *tasks[Live];
     HirselCoreValueLayout word = {8, 8, 8, NULL};
@@ -316,6 +343,7 @@ static uint8_t exercise(Context *ctx, const HirselCoreProcessConfig *cfg, Hirsel
     waiter_sweep(ctx);
     budget_wait(ctx);
     port_limits(ctx);
+    stack_isolation(ctx);
     live_stacks(ctx);
     return 0;
 }
