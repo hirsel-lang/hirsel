@@ -235,24 +235,49 @@ trusted checkout at the measured revision. The tool directory must contain
 the pinned Lean installation. Use a fresh private measurement directory
 for every run. Only the controller writes measurements.
 
+The bitmap claim uses its registered Lean theorem in every arm. Billing
+uses `verify --maintain` with the independently compiled recipient rule.
+The baseline requests `--strategy baseline`, automatic repair requests
+`--strategy auto`, and explicit replay adds `--suggestion` to auto.
+Provide a recorded `hirsel.verify.suggestion.v1` document under the read-only
+tools grant at `<revision>/<billing-edit>/suggestion.json` for each Billing edit.
+Use the image, subject and rule digests in the baseline's maintenance context
+to bind a previously recorded proof script. Never tune the script on this
+corpus. The CLI checks for counterexamples and unsupported IR before it
+considers a suggestion.
+
+For the separate controls, supply `<revision>/stale.json` from another
+image of the same claim and `<revision>/forbidden.json` with a `sorry`
+tactic. Both must exit 2 with the specific refusal and leave no plan.
+The same control run requires an inconclusive plan with bound remaining
+obligations and actual Lean heartbeat exhaustion at 1,000 steps. These
+checks run outside the timed cohort.
+
 ```bash
 set -eu
 rev=$(git rev-parse HEAD)
 run=$(mktemp -d target/repair.XXXXXXXX)
-arm=baseline_reprove
-mkdir -p "$run/$rev/$arm"
 policy="target/producer-exec.hdata git,builder,recheck"
 hirsel build proofs/gate/check --frozen --entry local/proofs_check@0/main/repair_benchmark \
   --grant Stdout --grant Stderr --grant Clock --grant "Exec=$policy" \
   --dir . --grant ReadOnlyDir=target/proof-tools -o "$run/trial"
-for edit in bitmap.offset bitmap.boundary bitmap.limit bitmap.loop \
-            billing.refund billing.equality billing.limit billing.loop
-do
-  f="$run/$rev/$arm/$edit"
-  start=$(date +%s%N)
-  /usr/bin/time -f %M -o "$f.rss" "$run/trial" "--hirsel-exec=$policy" \
-    "$PWD" "$PWD/target/proof-tools" "$rev" "$edit" "$arm" >"$f.out" 2>"$f.err"
-  echo "$(($(date +%s%N) - start))" >"$f.wall"
+mkdir -p "$run/$rev/suggestion_controls"
+"$run/trial" "--hirsel-exec=$policy" "$PWD" "$PWD/target/proof-tools" \
+  "$rev" billing.refund suggestion_controls >"$run/$rev/suggestion_controls/billing.refund.out"
+for arm in baseline_reprove bounded_auto_repair explicit_suggestion_replay; do
+  mkdir "$run/$rev/$arm"
+  for edit in bitmap.offset bitmap.boundary bitmap.limit bitmap.loop \
+              billing.refund billing.equality billing.limit billing.loop
+  do
+    f="$run/$rev/$arm/$edit"
+    start=$(date +%s%N)
+    /usr/bin/time -f %M -o "$f.rss" "$run/trial" "--hirsel-exec=$policy" \
+      "$PWD" "$PWD/target/proof-tools" "$rev" "$edit" "$arm" >"$f.out" 2>"$f.err"
+    echo "$(($(date +%s%N) - start))" >"$f.wall"
+    if test "$arm" = explicit_suggestion_replay; then
+      cp "target/proof-tools/$rev/$edit.manual" "$f.manual"
+    fi
+  done
 done
 hirsel build tools/perf/cli --frozen --entry local/perf_cli@1/proof_repair/main \
   --grant "ReadOnlyDir=$run" --grant Stdout --grant Stderr -o "$run/report"
@@ -266,14 +291,13 @@ unsolved valid case. A wrong answer requires an observed mismatch.
 Inspect stderr for witnesses and tactic diagnostics. A successful trial
 exit means the outcome was measured. It confers no admission.
 
-For `bounded_auto_repair` and `explicit_suggestion_replay`, stage only
-untrusted proof suffixes at `<revision>/<arm>/<edit>/proof.zst` under the
-read-only tools grant. Run the same trials and include production in the
-external time and RSS measurements. Record the observed manual input count
-in each suggestion trial's `.manual` file. Explicit suggestion replay
-measures recorded suggestions only. It never measures live agent work.
-Leave unavailable treatment directories absent. The report rejects partial
-cohorts, unmatched evidence or rule digests, and every false acceptance.
+The gate builds the staged contract in isolation and sends its proof suffix
+to the pinned offline checker against the original inputs. A staged plan
+alone always remains inconclusive. Record the actual manual intervention
+count in each replay edit's `<revision>/<edit>.manual` file, including zero
+for unattended replay. This measures recorded suggestions only. The report
+requires all three arms and the controls. It rejects partial cohorts,
+unmatched evidence or rule digests, wrong methods and every false acceptance.
 The nightly rows sum trial wall time and bounded evidence replay time,
 take maximum process RSS and count gained and lost solves against baseline.
 

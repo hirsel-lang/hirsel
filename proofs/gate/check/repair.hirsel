@@ -10,6 +10,9 @@ type TrialGoal {
     theorem: String,
     rule: String,
     binding: List[String],
+    image: String,
+    subject: String,
+    predicate: String,
 }
 
 fn repair_goal(
@@ -81,6 +84,9 @@ fn repair_goal(
             theorem: clone(c.theorem),
             rule: std.digest.sha256_hex(string.as_bytes("\(BITMAP_CONTRACT)\(BITMAP_PACKAGE)")),
             binding: [],
+            image: clone(image),
+            subject: "",
+            predicate: "",
         ))
     }
     let rule = "\(work)/rule.json"
@@ -116,12 +122,18 @@ fn repair_goal(
         read_text(h, "\(src).rule.json")?,
     )?
     copy_file(h, rule, "\(dst)/rule.json")?
-    copy_file(h, "\(src).contract.lean", "\(dst)/PropertyContract.lean")?
+    let defs = items(strict_doc(data)?, "definitions")
+    if list.len(defs) != 1 || !hex_string(text(defs[0], "body_sha256"), 64) {
+        return Error("missing subject body digest")
+    }
     Ok(TrialGoal(
         id: clone(id),
         module: "CheckedIR.PropertyContract",
         theorem: PROPERTY_THEOREM,
         rule: std.digest.sha256_hex(string.as_bytes("\(BILLING_MANIFEST)\(digest)")),
+        image: clone(image),
+        subject: text(defs[0], "body_sha256"),
+        predicate: clone(digest),
         binding: ["--property", clone(binding), "--rule", clone(rule)],
     ))
 }
@@ -155,7 +167,6 @@ fn trial_replay(h: Host, work: String, goal: TrialGoal) -> Result[String, String
         "verify",
         "--evidence", "\(work)/evidence.json",
         "--explain",
-        "--json",
         "--only",
         clone(goal.id),
         "--image", "\(work)/build/image",
@@ -213,70 +224,238 @@ fn exhausted(module: String, diagnostic: String) -> bool {
         )
 }
 
+fn maintenance_call(
+    h: Host,
+    work: String,
+    goal: TrialGoal,
+    strategy: String,
+    steps: u64,
+    suggestion: String,
+) -> Result[(u64, J), String] waits {
+    let mut args: List[
+        String,
+    ] = [
+        "verify",
+        "--maintain",
+        clone(work),
+        "--only",
+        clone(goal.id),
+        "--image", "\(work)/build/image",
+        "--explain",
+        "--out", "\(work)/plan",
+        "--strategy",
+        clone(strategy),
+        "--budget-steps", "\(steps)",
+    ]
+    for arg in goal.binding {
+        list.push(mut args, clone(arg))
+    }
+    if suggestion != "" {
+        let data = protected_file(h, suggestion, 32768)?
+        std.file.write(h.root, "\(work)/suggestion.json", data) ?=> |_| "cannot stage suggestion"
+        list.push(mut args, "--suggestion")
+        list.push(mut args, "\(work)/suggestion.json")
+    }
+    let (rc, data) = capture(h, call("recheck", args, "repo", ""))?
+    let reply = strict_doc(string.from_utf8(take data) ?=> |_| "invalid maintenance response")?
+    if text(reply, "format") != "hirsel.verify.explain.v1" || text(reply, "claim") != goal.id {
+        return Error("unbound maintenance response")
+    }
+    warn(h, render(reply))?
+    Ok((rc, take reply))
+}
+
+fn maintenance_plan(
+    rc: u64,
+    reply: J,
+    replay: String,
+    method: String,
+    steps: u64,
+    image: String,
+    subject: String,
+    rule: String,
+) -> Result[(), String] {
+    let Some(m) = get(reply, "maintenance") else {
+        return Error("missing maintenance report")
+    }
+    let Some(ctx) = get(m, "context") else {
+        return Error("missing maintenance context")
+    }
+    let Some(budget) = get(m, "budget") else {
+        return Error("missing maintenance budget")
+    }
+    let suggested = method == "suggestion" && replay == "inconclusive"
+    let mode = if suggested {
+        "suggestion_validate"
+    } else {
+        "bounded_maintain"
+    }
+    if text(m, "format") != "hirsel.verify.maintain.v1"
+        || text(m, "mode") != mode
+        || text(ctx, "claim_id") != BILLING_ID
+        || text(ctx, "theorem") != PROPERTY_THEOREM
+        || text(ctx, "image_sha256") != image
+        || text(ctx, "subject_body_sha256") != subject
+        || text(ctx, "rule_body_sha256") != rule
+        || num_at(budget, "max_steps") != Some(steps) {
+        return Error("unmatched maintenance context or budget")
+    }
+    let verdict = text(reply, "verdict")
+    if replay == "counterexample"
+        && rc == 1
+        && verdict == "replayed_counterexample"
+        && demonstrated(reply) {
+        return Ok(())
+    }
+    if replay == "unsupported" && rc == 3 && verdict == replay {
+        return Ok(())
+    }
+    if replay != "inconclusive" || rc != 3 || verdict != replay {
+        return Error("maintenance disagrees with evidence replay: \(rc) \(verdict)")
+    }
+    let remaining = items(reply, "remaining_obligations")
+    let expected: List[String] = ["predicate_total", "subject_satisfies_predicate"]
+    if list.len(remaining) != list.len(expected) {
+        return Error("incomplete remaining obligations")
+    }
+    for i in 0u64 .. list.len(expected) {
+        let o = remaining[i]
+        if text(o, "format") != "hirsel.verify.obligation.v1"
+            || text(o, "obligation") != expected[i]
+            || text(o, "claim_id") != BILLING_ID
+            || text(o, "image_sha256") != image
+            || text(o, "subject_body_sha256") != subject
+            || text(o, "rule_body_sha256") != rule
+            || text(o, "goal_lean") == ""
+            || text(option.unwrap_or(get(o, "submission_contract"), Null), "format")
+                != "hirsel.verify.suggestion.v1" {
+            return Error("unbound remaining obligation")
+        }
+    }
+    let mut scheduled = false
+    for attempt in items(m, "attempts") {
+        let strategy = text(attempt, "strategy")
+        let outcome = text(attempt, "outcome")
+        if suggested && strategy == "external_suggestion" && outcome == "staged_untrusted" {
+            scheduled = true
+        }
+        if !suggested && outcome == "scheduled" {
+            if method == "baseline" && strategy != "baseline_tactic" {
+                return Error("baseline scheduled another strategy")
+            }
+            if strategy == "baseline_tactic" {
+                scheduled = true
+            }
+        }
+    }
+    if !scheduled {
+        return Error("missing requested strategy")
+    }
+    Ok(())
+}
+
+fn maintain_trial(
+    h: Host,
+    work: String,
+    goal: TrialGoal,
+    name: String,
+    method: String,
+    rev: String,
+    replay: String,
+    steps: u64,
+) -> Result[(), String] waits {
+    let strategy = if method == "baseline" {
+        "baseline"
+    } else {
+        "auto"
+    }
+    let suggestion = if method == "suggestion" {
+        "\(rev)/\(name)/suggestion.json"
+    } else {
+        ""
+    }
+    let (rc, reply) = maintenance_call(h, work, goal, strategy, steps, suggestion)?
+    maintenance_plan(rc, reply, replay, method, steps, goal.image, goal.subject, goal.predicate)?
+    if replay != "inconclusive" {
+        if let Error(NotFound) = std.dir.stat(h.root, "\(work)/plan") {
+            return Ok(())
+        }
+        return Error("negative control produced a maintenance plan")
+    }
+    let plan = "\(work)/plan"
+    let Some(report) = get(reply, "maintenance") else {
+        return Error("missing maintenance report")
+    }
+    if read_text(h, "\(plan)/evidence.json")? != read_text(h, "\(work)/evidence.json")?
+        || read_text(h, "\(plan)/rule.json")? != read_text(h, "\(work)/rule.json")?
+        || render(strict_doc(read_text(h, "\(plan)/maintenance.json")?)?) != render(report)
+        || render(strict_doc(read_text(h, "\(plan)/property.json")?)?)
+            != render(strict_doc(read_text(h, goal.binding[1])?)?) {
+        return Error("maintenance changed the recipient inputs")
+    }
+    copy_file(
+        h, "\(plan)/\(goal.id).contract.lean", "\(work)/project/CheckedIR/PropertyContract.lean",
+    )
+}
+
+fn refusal_controls(
+    h: Host,
+    work: String,
+    goal: TrialGoal,
+    rev: String,
+) -> Result[(), String] waits {
+    for (
+        file,
+        reason,
+    ) in [
+        ("stale", "proof suggestion image_sha256 is stale or targets a different image"),
+        ("forbidden", "untrusted proof suggestion uses forbidden directive `sorry`"),
+    ] {
+        let (rc, reply) = maintenance_call(h, work, goal, "auto", 1000, "\(rev)/\(file).json")?
+        if rc != 2 || text(reply, "verdict") != "input_refused" || text(reply, "reason") != reason {
+            return Error("wrong refusal for \(file)")
+        }
+        if let Error(NotFound) = std.dir.stat(h.root, "\(work)/plan") {
+            continue
+        }
+        return Error("refused suggestion wrote a plan")
+    }
+    Ok(())
+}
+
 fn trial_result(
     h: Host,
     work: String,
     r: Registry,
     goal: TrialGoal,
     name: String,
-    arm: String,
-    rev: String,
     replay: String,
 ) -> Result[String, String] waits {
-    let dir = "\(work)/project"
-    let suffix = "\(rev)/\(arm)/\(name)/proof.zst"
-    let baseline = arm == "baseline_reprove"
-    let submitted = !baseline
-        && match std.dir.stat(h.tools, suffix) {
-            Ok(_) => true,
-            Error(NotFound) => false,
-            Error(_) => return Error("cannot inspect submitted suffix"),
-        }
-    // A provider may produce no proof for a negative control. If a suffix
-    // exists we must check it even after a witness or an unsupported replay.
-    if !submitted {
-        if replay != "inconclusive" {
-            return Ok(clone(replay))
-        }
-        if string.ends_with(name, ".limit") {
-            return trial_limit(h, dir, goal.module)
-        }
-        if !baseline {
-            return Error("missing submission for \(arm) \(name)")
-        }
-        let export = match prove_export(h, dir, r, goal.module, goal.theorem) {
-            Ok(take data) => take data,
-            Error(why) => {
-                if !exhausted(goal.module, why) {
-                    return Error(clone(why))
-                }
-                warn(h, why)?
-                return Ok("exhausted")
-            },
-        }
-        let proof = compressed(list.slice(export, r.bytes, list.len(export)))?
-        std.file.write(h.root, "\(work)/proof.zst", proof) ?=> |_| "cannot stage trial proof"
-    } else {
-        // Explicit offline submissions contain only the untrusted proof suffix.
-        // Never load a provider's Lean project, evidence, rule or success claim.
-        let proof = protected_file(h, suffix, 8388608)?
-        std.file.write(h.root, "\(work)/proof.zst", proof) ?=> |_| "cannot stage submitted proof"
+    if replay != "inconclusive" {
+        return Ok(clone(replay))
     }
+    let dir = "\(work)/project"
+    if string.ends_with(name, ".limit") {
+        return trial_limit(h, dir, goal.module)
+    }
+    let export = match prove_export(h, dir, r, goal.module, goal.theorem) {
+        Ok(take data) => take data,
+        Error(why) => {
+            if !exhausted(goal.module, why) {
+                return Error(clone(why))
+            }
+            warn(h, why)?
+            return Ok("exhausted")
+        },
+    }
+    let proof = compressed(list.slice(export, r.bytes, list.len(export)))?
+    std.file.write(h.root, "\(work)/proof.zst", proof) ?=> |_| "cannot stage trial proof"
     let (rc, checked) = recheck_reply(h, work, goal.id, "\(work)/build/image", goal.binding)?
     if rechecked(rc, checked, goal.id, goal.theorem) {
-        if replay != "inconclusive" || !list.contains(["bitmap.offset", "billing.refund"], name) {
+        if !list.contains(["bitmap.offset", "billing.refund"], name) {
             return Error("false acceptance for \(name)")
         }
         return Ok("proved")
-    }
-    if rc == 1
-        && text(checked, "format") == "hirsel.verify.recheck.v1"
-        && text(checked, "verdict") == "rejected"
-        && text(checked, "claim") == goal.id {
-        if replay != "inconclusive" {
-            return Ok(clone(replay))
-        }
-        return Ok("rejected")
     }
     Error("trial checker refusal: \(render(checked))")
 }
@@ -289,10 +468,12 @@ fn trial(
     name: String,
     arm: String,
 ) -> Result[(), String] waits {
-    if !list.contains(
-        ["baseline_reprove", "bounded_auto_repair", "explicit_suggestion_replay"],
-        arm,
-    ) {
+    let controls = arm == "suggestion_controls" && name == "billing.refund"
+    if !controls
+        && !list.contains(
+            ["baseline_reprove", "bounded_auto_repair", "explicit_suggestion_replay"],
+            arm,
+        ) {
         return Error("unknown proof arm")
     }
     revision(
@@ -321,11 +502,41 @@ fn trial(
     }
     let goal = repair_goal(h, work, rev, name, r)?
     let key = std.digest.sha256_hex(string.as_bytes(read_text(h, "\(work)/evidence.json")?))
+    if controls {
+        refusal_controls(h, work, goal, rev)?
+        maintain_trial(h, work, goal, name, "auto", rev, "inconclusive", 1000)?
+        let Error(why) = prove_export(h, "\(work)/project", r, goal.module, goal.theorem) else {
+            return Error("expected bounded heartbeat exhaustion")
+        }
+        if !exhausted(goal.module, why) || !string.contains(why, "maximum number of heartbeats") {
+            return Error(clone(why))
+        }
+        return say(
+            h, "repair-controls-v1 \(rev) \(key) \(goal.rule) stale=2 forbidden=2 inconclusive=3",
+        )
+    }
     let start = host.mono_ns(clock)
     let replay = trial_replay(h, work, goal)?
     let cost = host.mono_ns(clock) - start
-    let outcome = trial_result(h, work, r, goal, name, arm, rev, replay)?
-    say(h, "repair-v1 \(rev) \(arm) \(name) \(key) \(goal.rule) \(outcome) \(cost)")
+    let method = if goal.id == BITMAP_ID {
+        "typed"
+    } else if arm == "baseline_reprove" {
+        "baseline"
+    } else if arm == "bounded_auto_repair" {
+        "auto"
+    } else {
+        "suggestion"
+    }
+    if method != "typed" {
+        let steps = if string.ends_with(name, ".limit") {
+            1000u64
+        } else {
+            default_maintenance_budget().max_steps
+        }
+        maintain_trial(h, work, goal, name, method, rev, replay, steps)?
+    }
+    let outcome = trial_result(h, work, r, goal, name, replay)?
+    say(h, "repair-v2 \(rev) \(arm) \(name) \(key) \(goal.rule) \(outcome) \(cost) \(method)")
 }
 
 pub fn repair_benchmark(
