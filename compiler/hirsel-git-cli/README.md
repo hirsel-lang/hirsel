@@ -2,7 +2,7 @@
 
 Build from the checkout with `hirsel build compiler/hirsel-git-cli --release --output target/hirsel-git`. Run the resulting executable inside a repository or pass a relative directory with `-C`. The process receives its current directory, arguments and standard streams. It has no network or program execution grant.
 
-## Compatibility matrix v11
+## Compatibility matrix v12
 
 The comparison version is Git 2.43.0. Both SHA-1 and SHA-256 are supported. Raw paths in tree objects are preserved byte for byte with `-z`.
 
@@ -16,7 +16,7 @@ The comparison version is Git 2.43.0. Both SHA-1 and SHA-256 are supported. Raw 
 | `cat-file` | `-t`, `-s`, `-e`, `-p`, explicit type and one expression | The explicit type must match. |
 | `cat-file --batch-all-objects` | `--batch-check`, `--batch-check=%(objectname)`, optional `--unordered` or `-Z` | Metadata reads verify the complete object. The client buffers the output. |
 | `ls-files` | `-c`, `--cached`, `-s`, `--stage`, `-u`, `--unmerged`, `-z`, literal paths after `--` | Index versions 2 to 4 with checksums. Split and sparse indexes are unsupported. Index input and expanded path bytes each have a 128 MiB limit. |
-| `diff` | `--cached` or `--staged` with `--no-renames` and `--name-only` or `--name-status`, optional `-z`, commit and literal paths after `--` | Compares the index to the commit tree. Defaults to HEAD or the empty tree on an unborn branch. The traversal permits 128 nested directories and 128 MiB of expanded tree paths. |
+| `diff` | `--no-renames` with `--name-only` or `--name-status`, optional `-z`, and either two revisions or `--cached [REV]` / `--staged [REV]`. Literal paths follow `--`. | Compares two trees or compares a tree to the index. The staged form defaults to HEAD or the empty tree on an unborn branch. Equal subtrees are skipped in two-tree comparisons. The traversal permits 128 nested directories and 128 MiB of expanded tree paths. |
 | `update-index` | `[--add] --cacheinfo MODE,OID,PATH`, three separate arguments, or `--force-remove [--] PATH` | One literal path and full object ID. Refuses unresolved paths, file/directory conflicts and extensions it cannot preserve. Invalidates derived caches. |
 | `write-tree` | Optional `--missing-ok`, `--prefix=DIR` | Writes trees from the staged index without changing the index or refs. Requires resolved entries. Skips intent-to-add entries. |
 | `branch` | `--show-current` | Prints the current branch, including unborn branches. Detached HEAD produces no output. |

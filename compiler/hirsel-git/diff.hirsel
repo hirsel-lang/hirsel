@@ -147,14 +147,11 @@ fn regular_mode(mode: tree.Mode) -> bool noalloc {
     mode == File || mode == Executable || mode == GroupWritable
 }
 
-fn change(old: tree.Entry, current: index.Entry) -> Option[Status] noalloc {
-    if current.stage != 0 {
-        return Some(Unmerged)
-    }
-    if old.mode != current.mode && !(regular_mode(old.mode) && regular_mode(current.mode)) {
+fn change(old: tree.Entry, mode: tree.Mode, id: object.Id) -> Option[Status] noalloc {
+    if old.mode != mode && !(regular_mode(old.mode) && regular_mode(mode)) {
         return Some(TypeChanged)
     }
-    if old.id != current.id || (old.mode == Executable) != (current.mode == Executable) {
+    if old.id != id || (old.mode == Executable) != (mode == Executable) {
         return Some(Modified)
     }
     None
@@ -187,7 +184,11 @@ pub fn staged_changes(
         )?
         while let Some((take path, row)) = next_tree(mut repo, mut walk)? {
             let status = match map.remove(mut remaining, path) {
-                Some(i) => change(row, entries[i]),
+                Some(i) => if entries[i].stage != 0 {
+                    Some(Unmerged)
+                } else {
+                    change(row, entries[i].mode, entries[i].id)
+                },
                 None => Some(Deleted),
             }
             if let Some(kind) = status {
@@ -203,11 +204,128 @@ pub fn staged_changes(
         }
         list.push(mut out, Change(path: clone(path), status))
     }
-    list.sort_stable(
-        mut out,
-        fn(a: Change, b: Change) -> Order {
-            list.compare_bytes(object.path_bytes(a.path), object.path_bytes(b.path))
-        },
-    )
+    list.sort_stable(mut out, change_order)
     Ok(take out)
+}
+
+type TreePair {
+    before: Option[object.Id],
+    after: Option[object.Id],
+    prefix: Bytes,
+    depth: u64,
+}
+
+fn entries_at(
+    mut repo: Repository,
+    id: Option[object.Id],
+) -> Result[List[tree.Entry], String] waits {
+    let Some(key) = id else {
+        return Ok([])
+    }
+    let obj = read(mut repo, key)?
+    if obj.kind != Tree {
+        return Error("invalid Git tree")
+    }
+    Ok(tree.decode(repo.format, obj.body) ?=> |_| "invalid Git tree")
+}
+
+fn subtree(entry: Option[tree.Entry]) -> Option[object.Id] {
+    if let Some(row) = entry && row.mode == Directory {
+        return Some(clone(row.id))
+    }
+    None
+}
+
+fn leaf_change(before: Option[tree.Entry], after: Option[tree.Entry]) -> Option[Status] noalloc {
+    if let Some(old) = before && old.mode != Directory {
+        if let Some(new) = after && new.mode != Directory {
+            return change(old, new.mode, new.id)
+        }
+        return Some(Deleted)
+    }
+    if let Some(new) = after && new.mode != Directory {
+        return Some(Added)
+    }
+    None
+}
+
+pub fn tree_changes(
+    mut repo: Repository,
+    before: object.Id,
+    after: object.Id,
+    roots: List[object.Path],
+) -> Result[List[Change], String] waits {
+    let mut changes: List[Change] = []
+    let mut pending: List[
+        TreePair,
+    ] = [TreePair(before: Some(clone(before)), after: Some(clone(after)), prefix: [], depth: 0)]
+    let mut room = OBJECT_LIMIT
+    while let Some(pair) = list.pop(mut pending) {
+        if pair.depth > 128 {
+            return Error("Git tree nesting limit")
+        }
+        let left = entries_at(mut repo, pair.before)?
+        if pair.before == pair.after {
+            continue
+        }
+        let right = entries_at(mut repo, pair.after)?
+        let mut rows: Map[Bytes, (Option[tree.Entry], Option[tree.Entry])] = map.new()
+        for take row in left {
+            let key = clone(row.name)
+            map.insert(mut rows, take key, (Some(take row), None))
+        }
+        for take row in right {
+            let key = clone(row.name)
+            let (take old, _) = option.unwrap_or(map.remove(mut rows, key), (None, None))
+            map.insert(mut rows, take key, (take old, Some(take row)))
+        }
+        for (name, (old, new)) in rows {
+            let mut raw = clone(pair.prefix)
+            list.append(mut raw, name)
+            if list.len(raw) > room {
+                return Error("Git tree paths too large")
+            }
+            room -= list.len(raw)
+            let Some(take path) = object.path(raw) else {
+                return Error("invalid Git tree path")
+            }
+            let a = subtree(old)
+            let b = subtree(new)
+            if a != b && intersects(path, roots) {
+                list.push(mut raw, b'/')
+                list.push(
+                    mut pending,
+                    TreePair(
+                        before: take a,
+                        after: take b,
+                        prefix: take raw,
+                        depth: pair.depth + 1,
+                    ),
+                )
+            }
+            if selected(path, roots) {
+                if let Some(status) = leaf_change(old, new) {
+                    list.push(mut changes, Change(path: take path, status))
+                }
+            }
+        }
+    }
+    list.sort_stable(mut changes, change_order)
+    Ok(take changes)
+}
+
+fn intersects(path: object.Path, roots: List[object.Path]) -> bool noalloc {
+    if selected(path, roots) {
+        return true
+    }
+    for root in roots {
+        if below(object.path_bytes(root), object.path_bytes(path)) {
+            return true
+        }
+    }
+    false
+}
+
+fn change_order(a: Change, b: Change) -> Order {
+    list.compare_bytes(object.path_bytes(a.path), object.path_bytes(b.path))
 }
