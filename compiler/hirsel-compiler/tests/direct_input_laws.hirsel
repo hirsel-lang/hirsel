@@ -538,6 +538,53 @@ fn direct_exec_pin_mismatch_names_the_profile_before_entry() -> Result[(), ()] {
     Ok(())
 }
 
+fn rn_net_host_io(mut vm: RnVm, b: ir.Body, r: ir.Range, args: List[u64]) -> Option[List[u64]] {
+    if ir.spelled(b, r, "task_net_denials") {
+        return rn_net_denials(mut vm, args[0], args[1])
+    }
+    if ir.spelled(b, r, "task_net_listen_with") {
+        return rn_listen_with(mut vm, args[0], args[1])
+    }
+    None
+}
+
+// Op 245 block words, derived from the runtime contract rather than the lowering.
+fn rn_listen_with(mut vm: RnVm, input: u64, out: u64) -> Option[List[u64]] {
+    assert(rn_load(vm, input) == 245 && rn_load(vm, input + 24) == 0)
+    let net = rn_load(vm, input + 8)
+    let data = rn_load(vm, input + 16)
+    let expected: List[u64] = match net {
+        50 => [
+            1,
+            0x20010db800000000,
+            1,
+            8443,
+            512,
+            0b0110,
+            65536 | 131072 << 32,
+            7000 | 16384 << 32,
+            50 | 30 << 32,
+            5 | 4 << 32,
+        ],
+        51 => [0, 0, 0x0a000002, 80, 16, 0b1001, 0, 0, 0, 0],
+        _ => fail("unexpected Net handle"),
+    }
+    for i in 0u64 .. 10 {
+        assert(rn_load(vm, data + 8 * i) == expected[i])
+    }
+    if net == 51 {
+        rn_store(mut vm, out + 8, 0x4000000200000008)
+        return Some([])
+    }
+    let bound: List[u64] = [0, 0, 0x7f000001, 41000]
+    for i in 0u64 .. 4 {
+        rn_store(mut vm, data + 8 * i, bound[i])
+    }
+    rn_store(mut vm, out, 40)
+    rn_store(mut vm, out + 8, 0)
+    Some([])
+}
+
 fn rn_net_denials(mut vm: RnVm, input: u64, out: u64) -> Option[List[u64]] {
     assert(rn_load(vm, input) == 241 && rn_load(vm, input + 24) == 0)
     let net = rn_load(vm, input + 8)
@@ -834,6 +881,77 @@ fn direct_call_secret_requires_provider_support_and_releases_the_designation() -
         }
         assert(why == "requires a Direct shell with provide.secret")
         shell.call_secret_io = true
+        assert(standalone.check_host_operations(shell, link, false) == Ok(()))
+    }
+    Ok(())
+}
+
+@test
+fn direct_listen_with_packs_tcp_options_into_op_245_and_owns_the_listener() -> Result[(), ()] {
+    let source =
+        #|fn paced(n: Net) -> u64 waits {
+        #|    let opts = TcpOptions(
+        #|        nodelay: false, quick_ack: true, keepalive: Some(TcpKeepalive(idle_s: 30, interval_s: 5, count: 4)),
+        #|        user_timeout_ms: 7000, notsent_lowat: 16384, recv_bytes: 65536, send_bytes: 131072,
+        #|        busy_poll_us: 50, stamps: None,
+        #|    )
+        #|    let at = Addr(ip: V6(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1), port: 8443)
+        #|    match host.listen_with(n, at, 512, opts) {
+        #|        Ok((take listener, bound)) => {
+        #|            let _ = take listener
+        #|            let V4(127, 0, 0, 1) = bound.ip else { return 1 }
+        #|            int.widen(bound.port)
+        #|        },
+        #|        Error(_) => 2,
+        #|    }
+        #|}
+        #|fn stamped(n: Net, c: Clock) -> u64 waits {
+        #|    let mask = TimestampMask(rx: true, tx_sched: false, tx_sw: false, tx_hw: false, tx_ack: false)
+        #|    let opts = TcpOptions(
+        #|        nodelay: true, quick_ack: false, keepalive: None, user_timeout_ms: 0, notsent_lowat: 0,
+        #|        recv_bytes: 0, send_bytes: 0, busy_poll_us: 0, stamps: Some(Stamps(clock: c, domain: Hardware, mask: mask)),
+        #|    )
+        #|    match host.listen_with(n, Addr(ip: V4(10, 0, 0, 2), port: 80), 16, opts) {
+        #|        Ok(_) => 1,
+        #|        Error(Other(code)) => int.widen(code),
+        #|        Error(_) => 2,
+        #|    }
+        #|}
+        #|pub fn main(n: Net, c: Clock) -> Result[(), Exit] waits {
+        #|    if paced(n) != 41000 || stamped(n, c) != 0x40000002 { return Error(Exit(status: 1)) }
+        #|    Ok(())
+        #|}
+    let (m, c, graph) = wf_lower(source)
+    let mut vm = rn_vm()
+    assert(rn_body(mut vm, graph, wf_fn_index(m, "paced"), [50]) == Some([41000]))
+    assert(vm.out == [3u8])
+    assert(rn_body(mut vm, graph, wf_fn_index(m, "stamped"), [51, 9]) == Some([0x40000002]))
+    assert(vm.out == [3u8])
+    let grants: List[
+        native.Grant,
+    ] = [
+        option.unwrap(native.grant("Net=Listen 0.0.0.0/0 0-65535;Listen ::/0 0-65535")),
+        option.unwrap(native.grant("Clock")),
+    ]
+    for target in [member.X86_64Linux, member.Aarch64Linux] {
+        let mut session = native.session()
+        if let Error(why) = native.shell_target(mut session, m, c, grants, target, true) {
+            fail(why)
+        }
+        let Some(link) = native.checked_link(session) else {
+            fail("missing Net link")
+        }
+        assert(native.needs_task_op(link, "task_net_listen_with"))
+        let Ok(mut shell) = standalone.read_shell(target, st_make_shell(target, 65536, true)) else {
+            return Error(())
+        }
+        let Error(
+            standalone.CompileFailed(reason: why),
+        ) = standalone.check_host_operations(shell, link, false) else {
+            fail("accepted a shell without host.listen_with")
+        }
+        assert(why == "requires a Direct shell with host.listen_with")
+        shell.listen_with = true
         assert(standalone.check_host_operations(shell, link, false) == Ok(()))
     }
     Ok(())
