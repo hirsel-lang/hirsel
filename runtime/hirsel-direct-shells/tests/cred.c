@@ -70,9 +70,11 @@ static uint8_t cancelled(Word ctx, Word *out, Word *input) {
     return r.status;
 }
 
+static Word seat(Word, uint8_t);
+
 static uint8_t exercise(Word ctx, Word cfg, Word out) {
     (void)out;
-    assert(!getenv(RIGHTS));
+    assert(!getenv(RIGHTS) && !seat(ctx, 4) && !seat(ctx, 5));
     Word cred = hirsel_core_entry_grant(cfg, 14, 0);
     unsigned char a[8] = "a", b[8] = "b";
     Buffer id = {a, 1, 8}, token = {b, 1, 8};
@@ -176,7 +178,79 @@ static uint8_t unreachable(Word ctx, Word cfg, Word out) {
     abort();
 }
 
+static Word seat(Word ctx, uint8_t mode) {
+    Outcome r = hirsel_core_host_io(ctx, 242, 0, 0, mode, 0);
+    assert(!r.status && !r.error && !r.written);
+    return r.value;
+}
+
+static const char *coords[] = {"https://bucket.invalid", "auto", "example", "fleet/"};
+static uint8_t controller(Word ctx, Word cfg, Word out) {
+    (void)out;
+    Word control = hirsel_core_entry_grant(cfg, 14, 0), bucket = seat(ctx, 5);
+    assert(control && bucket && control != bucket && seat(ctx, 4) == 2);
+    assert(!hirsel_core_host_io(ctx, 242, 1, 0, 5, 0).value);
+    for (Word i = 0; i < 4; ++i) {
+        size_t n = strlen(coords[i]);
+        assert(hirsel_core_host_io(ctx, 243, 35, i, 1, 0).value == n);
+        for (size_t j = 0; j <= n; ++j)
+            assert(hirsel_core_host_io(ctx, 243, 36, i << 32 | j, 1, 0).value == (Word)coords[i][j]);
+    }
+    assert(!hirsel_core_host_io(ctx, 243, 35, 4, 1, 0).value);
+    for (int i = 0; i < 2; ++i) {
+        unsigned char a[16], b[16];
+        Buffer id = {a, 0, 16}, token = {b, 0, 16};
+        Word args[] = {(Word)&id, (Word)&token, 0, 0, 0};
+        Outcome r = FETCH(i ? bucket : control);
+        assert(!r.status && !r.error && r.value);
+        assert(id.len == 2 && !memcmp(a, i ? "WK" : "ID", 2));
+        hirsel_core_secret_drop(ctx, r.value);
+    }
+    return 0;
+}
+
+static void fleet_rights(void) {
+    Word params[][2] = {{1, 0}, {14, 0}}, net[11] = {0};
+    Word names[] = {(Word)"net", 3, (Word)"credential", 10};
+    Word row[] = {(Word)"credential", 10, (Word)"sealed:fleet_control_write", 26, (Word)"kdf", 3};
+    Word input[40] = {1048576, [5]=2, [7]=(Word)params, [8]=2, [9]=(Word)net, [10]=1,
+                      [25]=(Word)row, [26]=1};
+    const char worker[] = "{\"AccessKeyId\":\"WK\",\"SecretAccessKey\":\"worker\",\"Token\":\"\",\"Expiration\":\"never\"}";
+    for (int test = 0; test < 7; ++test) {
+        unsigned char wire[1024] = {2};
+        size_t at = 1;
+        for (Word i = 0; i < 2; ++i) {
+            Word label = 5UL << 32 | (test == 1 ? 0 : i);
+            memcpy(wire + at, &label, 8);
+            memcpy(wire + at + 8, "\003\000kdf", 5);
+            const char *doc = i && test != 2 ? worker : fixed;
+            uint32_t n = strlen(doc);
+            memcpy(wire + at + 13, &n, 4);
+            memcpy(wire + at + 17, doc, n);
+            at += 17 + n;
+        }
+        for (int i = 0; i < 4; ++i) {
+            uint32_t n = strlen(coords[i]);
+            memcpy(wire + at, &n, 4);
+            memcpy(wire + at + 4, coords[i], n);
+            at += 4 + n;
+        }
+        if (test == 3) --at;
+        if (test == 4) ++at;
+        row[3] = test == 5 ? 25 : 26;
+        input[5] = test == 6 ? 0 : 2;
+        int pair[2];
+        assert(!pipe(pair) && write(pair[1], wire, at) == (ssize_t)at && !close(pair[1]));
+        char env[64];
+        snprintf(env, sizeof env, "%d:%d", getppid(), pair[0]);
+        assert(!setenv(RIGHTS, env, 1));
+        assert(hirsel_core_os_run(input, (Word)names, test ? unreachable : controller) == (test ? 103 : 0));
+        assert(!getenv(RIGHTS) && fcntl(pair[0], F_GETFD) == -1 && errno == EBADF);
+    }
+}
+
 int main(void) {
+    fleet_rights();
     Word params[][2] = {{2, 0}, {14, 0}};
     Word names[] = {(Word)"clock", 5, (Word)"aws", 3};
     Word row[] = {(Word)"aws", 3, (Word)"sealed:TEST", 11, (Word)"kdf", 3};
@@ -216,4 +290,5 @@ int main(void) {
         assert(fcntl(fd, F_GETFD) == -1 && errno == EBADF);
     }
     puts("Sealed Cred launch, fetch, cancellation, Room, expiry, admission and opaque KDF passed");
+    return 0;
 }

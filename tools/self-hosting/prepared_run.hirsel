@@ -582,9 +582,18 @@ fn prepare_libexec(
     list.push(mut specs, take rel_arg)
     // Slot 10 Place and slot 16 Fleet both use 5. Fleet needs the state path.
     let place = flags == 5 && rel == "libexec/hirsel/place-client"
-    if place || flags == 7 || flags == 8 || flags == 9 || flags == 10 || flags == 12 {
+    let control = flags == 5 && rel == "libexec/hirsel/fleet_control"
+    let pinned = place
+        || control
+        || flags == 7
+        || flags == 8
+        || flags == 9
+        || flags == 10
+        || flags == 12
+    if pinned {
         list.push(mut specs, take exe_bytes)
-    } else {
+    }
+    if control || !pinned {
         let Ok(dir_arg) = argument(target_dir) else {
             let _ = host.close(take exe_file)
             return Error(Refused)
@@ -693,6 +702,304 @@ pub fn host_platform_path(launcher: Launcher) -> Result[String, PrepareError] wa
     host_image_path(launcher, "platform_main")
 }
 
+type ControlStore {
+    descriptor: Bytes,
+    coordinates: Bytes,
+    prefix: String,
+    expected: Bytes,
+    fresh: bool,
+}
+
+fn control_setting(
+    name: String,
+    default_value: String,
+    io: scoped fn(u64, String, Bytes) -> Result[Bytes, String] waits,
+) -> Result[String, PrepareError] waits {
+    let key = if name == "PLACE_MOVE_MAX_OUTBOX" || name == "PLACE_MOVE_MAX_HISTORY" {
+        "HIRSEL_\(name)"
+    } else {
+        "HIRSEL_FLEET_\(name)"
+    }
+    let raw = io(19, key, b"") ?=> |_| Refused
+    if list.is_empty(raw) {
+        return Ok(clone(default_value))
+    }
+    Ok(string.from_utf8(clone(list.slice(raw, 1, list.len(raw)))) ?=> |_| Refused)
+}
+
+fn control_store(
+    founder: bool,
+    io: scoped fn(u64, String, Bytes) -> Result[Bytes, String] waits,
+) -> Result[ControlStore, PrepareError] waits {
+    let mut saved = io(20, "", b"") ?=> |_| Refused
+    let fresh = list.is_empty(saved)
+    if fresh {
+        if !founder {
+            return Error(Refused)
+        }
+        let random = io(12, "", b"") ?=> |_| Refused
+        if list.len(random) != 32 {
+            return Error(Refused)
+        }
+        list.append(mut saved, b"FCS1")
+        list.append(mut saved, random)
+    }
+    if list.len(saved) < 36 || list.slice(saved, 0, 4) != b"FCS1" {
+        return Error(Refused)
+    }
+    let mut at = 36u64
+    let mut prefix = string.from("")
+    for field in ["BUCKET_ENDPOINT", "BUCKET_REGION", "BUCKET_NAME", "BUCKET_PREFIX"] {
+        let mut value = string.from("")
+        if !fresh {
+            if list.len(saved) - at < 4 {
+                return Error(Refused)
+            }
+            let n: u64 = int.widen(list.word_le::[u32](saved, at))
+            at += 4
+            if n > list.len(saved) - at {
+                return Error(Refused)
+            }
+            value = string.from_utf8(clone(list.slice(saved, at, at + n))) ?=> |_| Refused
+            at += n
+        }
+        let supplied = control_setting(field, value, io)?
+        if (!fresh && supplied != value) || (field != "BUCKET_PREFIX" && supplied == "") {
+            return Error(Refused)
+        }
+        for b in string.as_bytes(supplied) {
+            if b < 32u8 || b == 127u8 {
+                return Error(Refused)
+            }
+        }
+        if field == "BUCKET_PREFIX" {
+            prefix = clone(supplied)
+        }
+        if fresh {
+            list.put_word_le(mut saved, int.narrow::[u64, u32](string.byte_len(supplied)))
+            list.append(mut saved, string.as_bytes(supplied))
+            at = list.len(saved)
+        }
+    }
+    let remaining = list.len(saved) - at
+    if (remaining != 16 && (remaining != 0 || !founder)) || at > 65520 {
+        return Error(Refused)
+    }
+    if prefix != "" && !string.ends_with(prefix, "/") {
+        string.push(mut prefix, "/")
+    }
+    let suffix = hex_lower(list.slice(saved, 4, 36))
+    let expected = clone(list.slice(saved, at, list.len(saved)))
+    let coordinates = clone(list.slice(saved, 36, at))
+    Ok(ControlStore(
+        descriptor: take saved,
+        coordinates: take coordinates,
+        prefix: "\(prefix)control/\(suffix)/",
+        expected: take expected,
+        fresh,
+    ))
+}
+
+fn control_words(
+    intent: List[String],
+    store: ControlStore,
+    io: scoped fn(u64, String, Bytes) -> Result[Bytes, String] waits,
+) -> Result[List[String], PrepareError] waits {
+    let mut words: List[String] = ["fleet_control", clone(intent[0]), "", ""]
+    for (
+        name,
+        value,
+    ) in [
+        ("PLACE_HOST_MAX", "64"),
+        ("PLACE_BATCH", "64"),
+        ("CONTROL_HEAD_CLIENTS", "64"),
+        ("CONTROL_BACKGROUND", "1"),
+        ("CONTROL_COLD_HEADS_PER_S", "10"),
+        ("HORIZON_TIME_RESERVE_MS", "10000"),
+        ("PLACE_HOST_RETAINED_MAX", "64"),
+    ] {
+        list.push(mut words, control_setting(name, value, io)?)
+    }
+    list.push(mut words, clone(intent[1]))
+    list.push(mut words, clone(store.prefix))
+    for at in [0u64, 8u64] {
+        let half = if list.is_empty(store.expected) {
+            string.from("")
+        } else {
+            let word: u64 = list.word_le(store.expected, at)
+            "\(word)"
+        }
+        list.push(mut words, take half)
+    }
+    for (
+        name,
+        value,
+    ) in [
+        ("BUCKET_RECOVER_DAYS", "7"),
+        ("PLACE_SCORE_PREFER_PPM", "1000000"),
+        ("PLACE_SCORE_MAX_PPM", "2000000"),
+        ("PLACE_MOVE_MAX_OUTBOX", ""),
+        ("PLACE_MOVE_MAX_HISTORY", ""),
+    ] {
+        list.push(mut words, control_setting(name, value, io)?)
+    }
+    Ok(take words)
+}
+
+fn control_issue(
+    launcher: Launcher,
+    cwd: String,
+    intent: List[String],
+    io: scoped fn(u64, String, Bytes) -> Result[Bytes, String] waits,
+) -> Result[(Proc, HostFile, HostFile, ControlStore), PrepareError] waits {
+    let (_, dev, ino) = readonly_dir(cwd) ?=> |_| Refused
+    let store = control_store(intent[1] == "1", io)?
+    let argv = control_words(intent, store, io)?
+    let (
+        take file,
+        specs,
+        take ids,
+    ) = prepare_libexec(
+        launcher,
+        "libexec/hirsel/fleet_control",
+        serving_pin("fleet_control")?,
+        cwd,
+        argv,
+        5,
+        268435456,
+    )?
+    let mut bound = take ids
+    list.push(mut bound, dev)
+    list.push(mut bound, ino)
+    let Ok(take body) = secret_vault.fleet_rights(store.coordinates, io) else {
+        let _ = host.close(take file)
+        return Error(Refused)
+    }
+    let mut rights = take body
+    if store.fresh && io(21, "", store.descriptor) != Ok(b"") {
+        secret_crypto.zero_bytes(mut rights)
+        let _ = host.close(take file)
+        return Error(Refused)
+    }
+    let started = issue_piped(file, launcher.toolchain, specs, rights, bound)
+    secret_crypto.zero_bytes(mut rights)
+    let _ = host.close(take file)
+    let (take child, take reader, take writer) = started ?=> prepare_exec
+    Ok((take child, take reader, take writer, take store))
+}
+
+fn control_read(mut reader: HostFile, n: u64) -> Result[Bytes, PrepareError] waits {
+    let mut body: Bytes = list.with_capacity(n)
+    while list.len(body) < n {
+        if (host.read(mut reader, mut body) ?=> |_| Refused) == 0 {
+            if list.is_empty(body) {
+                break
+            }
+            return Error(Refused)
+        }
+    }
+    if !list.is_empty(body) && list.len(body) != n {
+        return Error(Refused)
+    }
+    Ok(take body)
+}
+
+fn control_pin(
+    mut reader: HostFile,
+    store: ControlStore,
+    io: scoped fn(u64, String, Bytes) -> Result[Bytes, String] waits,
+) -> Result[(), PrepareError] waits {
+    let frame = control_read(mut reader, 24)?
+    if list.len(frame) != 24 || list.slice(frame, 0, 8) != b"\x14\x00\x00\x00STOR" {
+        return Error(Refused)
+    }
+    let id = list.slice(frame, 8, 24)
+    if list.is_empty(store.expected) {
+        let mut pinned = clone(store.descriptor)
+        list.append(mut pinned, id)
+        let _ = io(22, "", pinned) ?=> |_| Refused
+    } else if store.expected != id || (io(20, "", b"") ?=> |_| Refused) != store.descriptor {
+        return Error(Refused)
+    }
+    Ok(())
+}
+
+fn control_utc(sample: Bytes) -> Bytes {
+    if list.len(sample) == 32 {
+        let sec: u64 = list.word_le(sample, 0)
+        let part: u64 = list.word_le(sample, 8)
+        let error_us: u64 = list.word_le(sample, 16)
+        let nanos: u64 = list.word_le(sample, 24)
+        let us = if nanos != 0 {
+            part / 1000
+        } else {
+            part
+        }
+        if sec > 0 && sec <= 18446744073708 && us < 1000000 && error_us < sec * 1000000 {
+            let mut answer = clone(b"\x0c\x00\x00\x00UTC1")
+            list.put_word_le(mut answer, (sec * 1000000 + us - error_us) / 1000)
+            return take answer
+        }
+    }
+    b"\x00\x00\x00\x00"
+}
+
+fn control_serve(
+    mut reader: HostFile,
+    mut writer: HostFile,
+    io: scoped fn(u64, String, Bytes) -> Result[Bytes, String] waits,
+) -> Result[(), PrepareError] waits {
+    host.write(mut writer, b"\x02\x00\x00\x00OK") ?=> |_| Refused
+    loop {
+        let request = control_read(mut reader, 21)?
+        if list.is_empty(request) {
+            break
+        }
+        if request != b"\x11\x00\x00\x00clock lower bound" {
+            return Error(Refused)
+        }
+        let sample = io(23, "", b"") ?=> |_| Refused
+        host.write(mut writer, control_utc(sample)) ?=> |_| Refused
+    }
+    Ok(())
+}
+
+fn run_control(
+    launcher: Launcher,
+    cwd: String,
+    intent: List[String],
+    io: scoped fn(u64, String, Bytes) -> Result[Bytes, String] waits,
+) -> Result[u8, PrepareError] waits {
+    let _ = io(1, "", string.as_bytes(cwd)) ?=> |_| Refused
+    let Ok(
+        (take child, take input, take output, store),
+    ) = control_issue(launcher, cwd, intent, io) else {
+        let _ = io(5, "", b"")
+        return Error(Refused)
+    }
+    let mut proc = take child
+    let mut reader = take input
+    let mut writer = take output
+    let pinned = control_pin(mut reader, store, io)
+    let released = io(5, "", b"")
+    let served = if let (Ok(()), Ok(_)) = (pinned, released) {
+        control_serve(mut reader, mut writer, io)
+    } else {
+        Error(Refused)
+    }
+    let _ = host.close(take reader)
+    let _ = host.close(take writer)
+    let status = exec.wait(mut proc, Never) ?=> prepare_exec
+    match status {
+        Exited(0u8) => {
+            let _ = served?
+            Ok(0u8)
+        },
+        Exited(code) => Ok(code),
+        Signalled(signal) => Ok(128u8 + signal),
+    }
+}
+
 // Linux mode 3 replaces the caller on the checked descriptor. Mode 4 is
 // the ordinary child path with a confined cwd and no runtime socket grant.
 pub fn run_host_helper(
@@ -701,7 +1008,18 @@ pub fn run_host_helper(
     cwd: String,
     argv: List[String],
     joined: Option[(u64, u64)],
+    io: scoped fn(u64, String, Bytes) -> Result[Bytes, String] waits,
 ) -> Result[u8, PrepareError] waits {
+    if image == "libexec/hirsel/fleet_control" {
+        if joined != None
+            || cwd == ""
+            || list.len(argv) != 2
+            || argv[0] == ""
+            || (argv[1] != "0" && argv[1] != "1") {
+            return Error(Refused)
+        }
+        return run_control(launcher, cwd, argv, io)
+    }
     let (name, flags) = match image {
         "libexec/hirsel/host-run" => ("host-run", 3u64),
         "libexec/hirsel/host-units" => ("host-units", 4u64),
