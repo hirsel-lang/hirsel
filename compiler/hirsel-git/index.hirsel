@@ -28,7 +28,14 @@ fn path_name(raw: Bytes) -> Result[object.Path, String] {
     let mut start = 0u64
     for i in 0u64 .. list.len(raw) + 1 {
         if i == list.len(raw) || raw[i] == b'/' {
-            if list.slice(raw, start, i) == b".git" {
+            if let Some(
+                part,
+            ) = string
+                .view_utf8(list.slice(
+                raw,
+                start,
+                i,
+            )) && std.string.eq_ignore_ascii_case(part, ".git") {
                 return Error("invalid Git index path")
             }
             start = i + 1
@@ -38,6 +45,22 @@ fn path_name(raw: Bytes) -> Result[object.Path, String] {
 }
 
 pub fn decode(format: object.Format, input: Bytes, max_paths: u64) -> Result[List[Entry], String] {
+    parse(format, input, max_paths, false)
+}
+
+fn checksum(format: object.Format, data: Bytes) -> String {
+    match format {
+        Sha1 => std.sha1.hex(data),
+        Sha256 => std.sha256.hex(data),
+    }
+}
+
+fn parse(
+    format: object.Format,
+    input: Bytes,
+    max_paths: u64,
+    editing: bool,
+) -> Result[List[Entry], String] {
     let width = object.width(format)
     let size = list.len(input)
     if size < 12 + width || list.slice(input, 0, 4) != b"DIRC" {
@@ -49,11 +72,7 @@ pub fn decode(format: object.Format, input: Bytes, max_paths: u64) -> Result[Lis
     }
     let end = size - width
     let data = list.slice(input, 0, end)
-    let sum = match format {
-        Sha1 => std.sha1.hex(data),
-        Sha256 => std.sha256.hex(data),
-    }
-    if sum != std.hex.encode_slice(input, end, size) {
+    if checksum(format, data) != std.hex.encode_slice(input, end, size) {
         return Error("wrong Git index checksum")
     }
     let count: u64 = int.widen(list.word_be::[u32](data, 8))
@@ -167,6 +186,15 @@ pub fn decode(format: object.Format, input: Bytes, max_paths: u64) -> Result[Lis
         if data[at] < b'A' || data[at] > b'Z' {
             return Error("unsupported required Git index extension")
         }
+        let extension = list.slice(data, at, at + 4)
+        if editing
+            && extension != b"TREE"
+            && extension != b"EOIE"
+            && extension != b"IEOT"
+            && extension != b"UNTR"
+            && extension != b"FSMN" {
+            return Error("cannot preserve Git index extension")
+        }
         let n: u64 = int.widen(list.word_be::[u32](data, at + 4))
         at += 8
         if n > end - at {
@@ -175,4 +203,196 @@ pub fn decode(format: object.Format, input: Bytes, max_paths: u64) -> Result[Lis
         at += n
     }
     Ok(take rows)
+}
+
+pub type Edit: key + send = CacheInfo(tree.Mode, object.Id, bool) | Remove
+
+fn append_prefix(mut out: Bytes, previous: Bytes, path: Bytes) {
+    let mut keep = 0u64
+    while keep < list.len(previous) && keep < list.len(path) && previous[keep] == path[keep] {
+        keep += 1
+    }
+    let mut remove = list.len(previous) - keep
+    let mut code: Bytes = [int.narrow(remove & 127)]
+    while remove > 127 {
+        remove = (remove >> 7) - 1
+        list.push(mut code, int.narrow(128 | (remove & 127)))
+    }
+    while let Some(b) = list.pop(mut code) {
+        list.push(mut out, b)
+    }
+    list.append(mut out, list.slice(path, keep, list.len(path)))
+    list.push(mut out, 0)
+}
+
+fn encode(
+    format: object.Format,
+    version: u32,
+    rows: List[Entry],
+    limit: u64,
+) -> Result[Bytes, String] {
+    let mut raw: Bytes = b"DIRC"
+    list.put_word_be(mut raw, version)
+    list.put_word_be(mut raw, int.narrow::[u64, u32](list.len(rows)))
+    let mut room = limit
+    for i in 0u64 .. list.len(rows) {
+        let row = view rows[i]
+        let path = object.path_bytes(row.path)
+        if list.len(path) > room {
+            return Error("Git index paths too large")
+        }
+        room -= list.len(path)
+        let at = list.len(raw)
+        let mode: u32 = match row.mode {
+            File => 0x81a4,
+            Executable => 0x81ed,
+            Link => 0xa000,
+            Submodule => 0xe000,
+            _ => return Error("unsupported Git index mode"),
+        }
+        let stat = view row.stat
+        for word in [
+            stat.ctime,
+            stat.ctime_ns,
+            stat.mtime,
+            stat.mtime_ns,
+            stat.device,
+            stat.inode,
+            mode,
+            stat.uid,
+            stat.gid,
+            stat.size,
+        ] {
+            list.put_word_be(mut raw, word)
+        }
+        list.append(mut raw, object.raw_id(row.id))
+        let mut flags: u16 = int.narrow(order.min(list.len(path), 4095))
+        flags |= row.stage << 12
+        if row.assume_valid {
+            flags |= 0x8000
+        }
+        let mut extra = 0u16
+        if row.skip_worktree {
+            extra |= 0x4000
+        }
+        if row.intent_to_add {
+            extra |= 0x2000
+        }
+        if extra != 0 {
+            flags |= 0x4000
+        }
+        list.put_word_be(mut raw, flags)
+        if extra != 0 {
+            list.put_word_be(mut raw, extra)
+        }
+        if version == 4 {
+            if i == 0 {
+                append_prefix(mut raw, [], path)
+            } else {
+                append_prefix(mut raw, object.path_bytes(rows[i - 1].path), path)
+            }
+        } else {
+            list.append(mut raw, path)
+            let padding = 8 - (list.len(raw) - at) % 8
+            list.fill(mut raw, padding, 0)
+        }
+        if list.len(raw) > limit {
+            return Error("Git index too large")
+        }
+    }
+    if list.len(raw) + object.width(format) > limit {
+        return Error("Git index too large")
+    }
+    let digest = checksum(format, raw)
+    list.append(mut raw, result.unwrap(std.hex.decode_string(digest)))
+    Ok(take raw)
+}
+
+fn child_of(path: Bytes, parent: Bytes) -> bool noalloc {
+    let n = list.len(parent)
+    list.len(path) > n && path[n] == b'/' && list.slice(path, 0, n) == parent
+}
+
+pub fn edited(
+    format: object.Format,
+    input: Option[(Bytes, i64)],
+    path: object.Path,
+    edit: Edit,
+    limit: u64,
+) -> Result[Option[Bytes], String] {
+    let raw = object.path_bytes(path)
+    let _ = path_name(raw)?
+    let mut version = 2u32
+    let mut rows: List[Entry] = []
+    if let Some((data, modified_ns)) = input {
+        rows = parse(format, data, limit, true)?
+        version = list.word_be(data, 4)
+        // Advancing the index timestamp must not make a racy stat match look clean.
+        for i in 0u64 .. list.len(rows) {
+            let seconds: i64 = int.widen(rows[i].stat.mtime)
+            if seconds >= modified_ns / 1000000000 {
+                rows[i].stat.size = 0
+            }
+        }
+    }
+    let mut pos = 0u64
+    let mut found = false
+    for row in rows {
+        let other = object.path_bytes(row.path)
+        if edit != Remove && (child_of(raw, other) || child_of(other, raw)) {
+            return Error("Git index file and directory conflict")
+        }
+        if raw == other {
+            if row.stage != 0 {
+                return Error("cannot edit an unmerged Git index path")
+            }
+            found = true
+        } else if list.compare_bytes(other, raw) == Less {
+            pos += 1
+        }
+    }
+    if found {
+        let _ = list.remove(mut rows, pos)
+    }
+    match edit {
+        Remove => {
+            if !found {
+                return Ok(None)
+            }
+        },
+        CacheInfo(mode, id, add) => {
+            if !found && !add {
+                return Error("missing --add for new Git index path")
+            }
+            if object.format(id) != format
+                || object.raw_id(id) == list.filled(object.width(format), 0u8) {
+                return Error("invalid staged object name")
+            }
+            list.insert(
+                mut rows,
+                pos,
+                Entry(
+                    path: clone(path),
+                    mode,
+                    id: clone(id),
+                    stage: 0,
+                    assume_valid: false,
+                    skip_worktree: false,
+                    intent_to_add: false,
+                    stat: Stat(
+                        ctime: 0,
+                        ctime_ns: 0,
+                        mtime: 0,
+                        mtime_ns: 0,
+                        device: 0,
+                        inode: 0,
+                        uid: 0,
+                        gid: 0,
+                        size: 0,
+                    ),
+                ),
+            )
+        },
+    }
+    Ok(Some(encode(format, version, rows, limit)?))
 }
