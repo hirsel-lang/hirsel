@@ -2277,3 +2277,136 @@ fn symbolic_ref_edits_only_bare_head_under_its_own_lock(parent: Dir) waits {
     assert(run(d, ["symbolic-ref", "HEAD"], []) == Ok(b"refs/heads/main\n"))
     result.unwrap(std.dir.remove_all(parent, name))
 }
+
+fn commit_file(d: Dir, path: String) -> String waits {
+    let mut buffer = string.new()
+    result.unwrap(std.file.read_string(d, mut buffer, path))
+    take buffer
+}
+
+@test
+fn staged_commit_records_index_and_preserves_worktree(parent: Dir) waits {
+    for (
+        fmt,
+        blob,
+        base,
+        child,
+    ) in [
+        (
+            "sha1",
+            "df967b96a579e45a18b8251732d16804b2e56a55",
+            "c7877af10a7f09e33f9a36f20dca8652d39a31e7",
+            "bd2a5632634f88d97189f8b510096d61cd2602f3",
+        ),
+        (
+            "sha256",
+            "abed979e3cd3667c5a295c2641f8319f950860c65cc168eebd1571c51bb4f6fc",
+            "d2a514c803639c6f3f307959581d2948b9777ce9a0e90db073809d53a6cb44c9",
+            "936b54635b723d8adaa8d1188ba610cbffecc9eb38ba86c5dcfbe21b7521baa9",
+        ),
+    ] {
+        let mut name = string.with_capacity(host.TEMP_NAME_SPARE_BYTES)
+        let d = result.unwrap(std.dir.create_temp(parent, mut name))
+        result.unwrap(run(d, ["init", "-q", "--object-format=\(fmt)", "-b", "team/main"], []))
+        result.unwrap(run(d, ["hash-object", "-w", "--stdin"], b"base\n"))
+        result.unwrap(run(d, ["update-index", "--add", "--cacheinfo", "100644,\(blob),item"], []))
+        result.unwrap(std.file.write(d, "item", b"edited\n"))
+        let before = index_bytes(d)
+        assert(
+            run(d, ["commit", "-q", "-m", "\n  base  title  \n\n", "-m", "\nbody\t"], []) == Ok([]),
+        )
+        assert(commit_file(d, ".git/COMMIT_EDITMSG") == "  base  title\n\nbody\n")
+        assert(commit_file(d, ".git/refs/heads/team/main") == "\(base)\n")
+        assert(index_bytes(d) == before)
+        let mut diag = new_diagnostics()
+        assert(
+            dispatch(d, ["commit", "-q", "-m", "again"], [], mut diag)
+                == Error("nothing to commit"),
+        )
+        assert(diag.quiet)
+        result.unwrap(run(d, ["read-tree", "--empty"], []))
+        assert(run(d, ["commit", "--quiet", "-F", "-"], b"next") == Ok([]))
+        assert(commit_file(d, ".git/HEAD") == "ref: refs/heads/team/main\n")
+        assert(commit_file(d, ".git/refs/heads/team/main") == "\(child)\n")
+        assert(commit_file(d, "item") == "edited\n")
+        let who = "B Example <b@example.org> 1609462800 -0430"
+        let mut zero = string.new()
+        string.push_repeat(mut zero, "0", string.byte_len(base))
+        let logs = "\(zero) \(base) \(who)\tcommit (initial): base title\n\(base) \(child) \(who)\tcommit: next\n"
+        for path in ["HEAD", "refs/heads/team/main"] {
+            assert(commit_file(d, ".git/logs/\(path)") == logs)
+        }
+        result.unwrap(std.dir.remove_all(parent, name))
+    }
+}
+
+@test
+fn staged_commit_rejects_foreign_locks_hooks_and_indirect_branches(parent: Dir) waits {
+    let mut name = string.with_capacity(host.TEMP_NAME_SPARE_BYTES)
+    let d = result.unwrap(std.dir.create_temp(parent, mut name))
+    result.unwrap(run(d, ["init", "-q", "-b", "main"], []))
+    result.unwrap(host.mkdir(d, ".git/hooks"))
+    let words: List[String] = ["commit", "-q", "--allow-empty", "-m", "root"]
+    let locks: List[
+        String,
+    ] = ["HEAD.lock", "packed-refs.lock", "index.lock", "refs/heads/main.lock"]
+    for path in [
+        "HEAD.lock",
+        "packed-refs.lock",
+        "index.lock",
+        "refs/heads/main.lock",
+        "hooks/pre-commit",
+        "hooks/reference-transaction",
+        "MERGE_HEAD",
+        "CHERRY_PICK_HEAD",
+        "refs/heads/main",
+    ] {
+        let file = ".git/\(path)"
+        result.unwrap(std.file.write(d, file, b"ref: refs/heads/other\n"))
+        assert(result.is_err(run(d, words, [])))
+        assert(commit_file(d, file) == "ref: refs/heads/other\n")
+        result.unwrap(host.remove(d, file))
+        for lock in locks {
+            assert(missing(d, ".git/\(lock)"))
+        }
+        for untouched in [
+            "COMMIT_EDITMSG",
+            "refs/heads/main",
+            "refs/heads/other",
+            "logs/HEAD",
+            "index",
+        ] {
+            assert(missing(d, ".git/\(untouched)"))
+        }
+    }
+    let config = commit_file(d, ".git/config")
+    for extra in [
+        "\tbare = invalid\n",
+        "\tlogallrefupdates = false\n",
+        "[commit]\n\tgpgsign = true\n",
+    ] {
+        result.unwrap(std.file.write(d, ".git/config", string.as_bytes("\(config)\(extra)")))
+        assert(result.is_err(run(d, words, [])))
+        assert(missing(d, ".git/refs/heads/main"))
+    }
+    result.unwrap(std.file.write(d, ".git/config", string.as_bytes(config)))
+    assert(run(d, ["cat-file", "--batch-all-objects", "--batch-check=%(objectname)"], []) == Ok([]))
+    assert(run(d, words, []) == Ok([]))
+    let previous = commit_file(d, ".git/refs/heads/main")
+    let log = commit_file(d, ".git/logs/HEAD")
+    let mut diag = new_diagnostics()
+    assert(
+        dispatch(d, ["commit", "-q", "--allow-empty", "-m", " \t"], [], mut diag)
+            == Error("Aborting commit due to empty commit message."),
+    )
+    assert(diag.quiet)
+    assert(
+        commit_file(d, ".git/refs/heads/main") == previous
+            && commit_file(d, ".git/logs/HEAD") == log,
+    )
+    assert(
+        run(d, ["commit", "-q", "--allow-empty", "--allow-empty-message", "-m", ""], []) == Ok([]),
+    )
+    assert(string.ends_with(commit_file(d, ".git/logs/HEAD"), "\tcommit:\n"))
+    result.unwrap(std.dir.remove_all(parent, name))
+}

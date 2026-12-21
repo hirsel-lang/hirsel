@@ -309,12 +309,7 @@ fn prune_ref_parents(root: Dir, name: String) -> Result[(), String] waits {
     Ok(())
 }
 
-fn edit_loose(
-    mut repo: Repository,
-    name: String,
-    expected: RefExpectation,
-    desired: Option[object.Id],
-) -> Result[(), String] waits {
+fn unpacked_target(repo: Repository, name: String) -> Result[PackedRefs, String] waits {
     let rows = packed_refs(repo)?
     let mut at = 0u64
     while let Some((_, next)) = string.next_split(name, at, "/") {
@@ -330,7 +325,16 @@ fn edit_loose(
     if pos < list.len(rows.entries) && string.starts_with(packed_name(rows, pos), prefix) {
         return Error("packed Git reference below \(name)")
     }
-    let mut packed = Some(take rows)
+    Ok(take rows)
+}
+
+fn edit_loose(
+    mut repo: Repository,
+    name: String,
+    expected: RefExpectation,
+    desired: Option[object.Id],
+) -> Result[(), String] waits {
+    let mut packed = Some(unpacked_target(repo, name)?)
     let parent = write_parent(repo.common, name, mut repo.write_dirs)?
     let leaf = std.path.name(name)
     let adjacent = "\(leaf).lock"
@@ -479,6 +483,17 @@ pub fn write_commit(
     }
     let from = signature_line(author)?
     let by = signature_line(committer)?
+    commit_object(mut repo, tree, parents, from, by, message)
+}
+
+fn commit_object(
+    mut repo: Repository,
+    tree: object.Id,
+    parents: List[object.Id],
+    from: String,
+    by: String,
+    message: String,
+) -> Result[object.Id, String] waits {
     check_commit_input(mut repo, tree, Tree)?
     let mut body = "tree \(object.hex(tree))\n"
     let mut seen: Map[object.Id, ()] = map.new()
@@ -493,4 +508,190 @@ pub fn write_commit(
     string.push(mut body, "author \(from)\ncommitter \(by)\n\n")
     string.push(mut body, message)
     write(repo, Commit, string.as_bytes(body))
+}
+
+pub type CommitOutcome = Committed(object.Id) | Unchanged | EmptyMessage
+
+type CommitInput {
+    author: String,
+    committer: String,
+    message: String,
+    allow_empty: bool,
+    allow_empty_message: bool,
+}
+
+pub fn commit_index(
+    worktree: Dir,
+    author: Signature,
+    committer: Signature,
+    message: String,
+    allow_empty: bool,
+    allow_empty_message: bool,
+) -> Result[CommitOutcome, String] waits {
+    let dir = host.open_dir(worktree, ".git") ?=> |_| "expected a local Git worktree"
+    let mut repo = open(dir, dir)?
+    if !repo.staged_commits {
+        return Error("commit requires a worktree with basic configuration and branch reflogs")
+    }
+    if string.contains(message, "\0") {
+        return Error("a NUL byte in commit log message not allowed.")
+    }
+    let input = CommitInput(
+        author: signature_line(author)?,
+        committer: signature_line(committer)?,
+        message: clone(message),
+        allow_empty,
+        allow_empty_message,
+    )
+    let index = index_lock(repo)?
+    let outcome = lock_commit(mut repo, input)
+    finish_index(repo, take index, Ok(None))?
+    take outcome
+}
+
+fn lock_commit(mut repo: Repository, input: CommitInput) -> Result[CommitOutcome, String] waits {
+    let head_lock = host.open(repo.head, "HEAD.lock", CreateNew) ?=> |_| "cannot lock ref 'HEAD'"
+    let outcome = match host.open(repo.common, "packed-refs.lock", CreateNew) {
+        Error(_) => Error("cannot acquire Git packed reference lock"),
+        Ok(take guard) => {
+            let staged = commit_branch(mut repo, input)
+            let closed = host.close(take guard)
+            if result.is_err(host.remove(repo.common, "packed-refs.lock"))
+                || result.is_err(closed) {
+                Error("cannot release Git packed reference lock")
+            } else {
+                take staged
+            }
+        },
+    }
+    let closed = host.close(take head_lock)
+    host.remove(repo.head, "HEAD.lock") ?=> |_| "cannot release Git HEAD lock"
+    closed ?=> |_| "cannot close Git HEAD lock"
+    take outcome
+}
+
+fn commit_branch(mut repo: Repository, input: CommitInput) -> Result[CommitOutcome, String] waits {
+    for path in [
+        "commondir",
+        "worktrees",
+        "MERGE_HEAD",
+        "CHERRY_PICK_HEAD",
+        "REVERT_HEAD",
+        "BISECT_LOG",
+        "rebase-apply",
+        "rebase-merge",
+        "sequencer",
+        "hooks/pre-commit",
+        "hooks/prepare-commit-msg",
+        "hooks/commit-msg",
+        "hooks/post-commit",
+        "hooks/reference-transaction",
+        "hooks/post-index-change",
+    ] {
+        let Error(NotFound) = host.stat(repo.common, path) else {
+            return Error("cannot commit with \(path)")
+        }
+    }
+    let Some(name) = symbolic_target(mut repo, "HEAD", false)? else {
+        return Error("cannot commit on a detached HEAD")
+    }
+    if !string.starts_with(name, "refs/heads/") {
+        return Error("expected a local Git branch")
+    }
+    let mut packed = Some(unpacked_target(repo, name)?)
+    let parent = write_parent(repo.common, name, mut repo.write_dirs)?
+    let leaf = std.path.name(name)
+    let adjacent = "\(leaf).lock"
+    let mut lock = host.open(parent, adjacent, CreateNew) ?=> |_| "cannot lock ref '\(name)'"
+    let outcome = stage_commit(mut repo, name, input, mut packed, mut lock)
+    let staged: Result[Publication, String] = match view outcome {
+        Ok(Committed(_)) => Ok(Applied),
+        _ => Ok(Already),
+    }
+    let _ = finish_ref(parent, leaf, adjacent, take lock, take staged, false)?
+    take outcome
+}
+
+fn stage_commit(
+    mut repo: Repository,
+    name: String,
+    input: CommitInput,
+    mut packed: Option[PackedRefs],
+    mut lock: HostFile,
+) -> Result[CommitOutcome, String] waits {
+    let mut parents: List[object.Id] = []
+    let mut previous = object.identify(repo.format, Tree, b"")
+    let mut old = string.new()
+    let mut action = "commit"
+    if let Some(take id) = direct_from(repo, name, mut packed)? {
+        let base = pinned(mut repo, id)?
+        previous = clone(base.tree)
+        old = object.hex(id)
+        list.push(mut parents, take id)
+    } else {
+        string.push_repeat(mut old, "0", repo.width * 2)
+        action = "commit (initial)"
+    }
+    let log = "logs/\(name)"
+    for path in ["COMMIT_EDITMSG", "logs/HEAD", clone(log)] {
+        match host.stat(repo.common, path) {
+            Ok(Stat(kind: File, ..)) | Error(NotFound) => (),
+            _ => return Error("cannot write Git \(path)"),
+        }
+    }
+    let tree = write_tree(mut repo, None, false)?
+    std.file.replace(repo.head, "COMMIT_EDITMSG", string.as_bytes(input.message))
+        ?=> |_| "cannot write Git commit message"
+    if !input.allow_empty && previous == tree {
+        return Ok(Unchanged)
+    }
+    if !input.allow_empty_message && string.is_empty(input.message) {
+        return Ok(EmptyMessage)
+    }
+    let id = commit_object(mut repo, tree, parents, input.author, input.committer, input.message)?
+    write_ref_lock(mut lock, id)?
+    let mut line = "\(old) \(object.hex(id)) \(input.committer)\t\(action):"
+    if let Some((subject, _)) = string.next_line(input.message, 0) {
+        let raw = string.as_bytes(subject)
+        let mut start = 0u64
+        for i in 0u64 .. list.len(raw) + 1 {
+            if i == list.len(raw) || list.contains(b" \t\r", raw[i]) {
+                if i > start {
+                    string.push(mut line, " ")
+                    string.push(mut line, string.slice(subject, start, i))
+                }
+                start = i + 1
+            }
+        }
+    }
+    string.push(mut line, "\n")
+    let branch = write_parent(repo.common, log, mut repo.write_dirs)?
+    let head = write_parent(repo.common, "logs/HEAD", mut repo.write_dirs)?
+    let file = host.open(branch, std.path.name(log), Append) ?=> |_| "cannot open Git branch reflog"
+    let head_file = match host.open(head, "HEAD", Append) {
+        Ok(take handle) => take handle,
+        Error(_) => {
+            let _ = host.close(take file)
+            return Error("cannot open Git HEAD reflog")
+        },
+    }
+    let appended = append_log(branch, take file, line)
+    if let Error(why) = appended {
+        let _ = host.close(take head_file)
+        return Error(clone(why))
+    }
+    append_log(head, take head_file, line)?
+    Ok(Committed(take id))
+}
+
+fn append_log(dir: Dir, take file: HostFile, line: String) -> Result[(), String] waits {
+    let mut handle = take file
+    let written = host.write(mut handle, string.as_bytes(line))
+    let synced = host.sync(mut handle)
+    let closed = host.close(take handle)
+    written ?=> |_| "cannot write Git reflog"
+    synced ?=> |_| "cannot sync Git reflog"
+    closed ?=> |_| "cannot close Git reflog"
+    host.sync_dir(dir) ?=> |_| "cannot sync Git reflog directory"
+    Ok(())
 }

@@ -774,6 +774,132 @@ fn commit_signature(
     Ok(git.repository.Signature(name: take name, email: take email, seconds, zone: take offset))
 }
 
+fn append_message(
+    mut message: String,
+    option: String,
+    value: String,
+    d: Dir,
+    streams: Option[(Stdin, Stdout)],
+    input: Bytes,
+    mut consumed: bool,
+) -> Result[(), String] waits {
+    if !string.is_empty(message) {
+        string.push(mut message, "\n")
+    }
+    if option == "-m" {
+        string.push(mut message, value)
+        if !string.is_empty(message) && !string.ends_with(message, "\n") {
+            string.push(mut message, "\n")
+        }
+    } else if value == "-" {
+        if !consumed {
+            read_message(mut message, streams, input)?
+            consumed = true
+        }
+    } else {
+        let mut text = string.new()
+        std.file.read_string_bounded(d, mut text, value, 134217728)
+            ?=> |_| "cannot read commit message"
+        string.push(mut message, text)
+    }
+    Ok(())
+}
+
+fn cleaned_message(raw: String) -> String {
+    let mut message = string.new()
+    let mut at = 0u64
+    let mut blank = false
+    while let Some((line, next)) = string.next_line(raw, at) {
+        at = next
+        let data = string.as_bytes(line)
+        let mut end = list.len(data)
+        while end > 0 && list.contains(b" \t\r", data[end - 1]) {
+            end -= 1
+        }
+        if end == 0 {
+            blank = !string.is_empty(message)
+            continue
+        }
+        if blank {
+            string.push(mut message, "\n")
+            blank = false
+        }
+        string.push(mut message, string.slice(line, 0, end))
+        string.push(mut message, "\n")
+    }
+    take message
+}
+
+fn commit_staged(
+    d: Dir,
+    words: List[String],
+    input: Bytes,
+    streams: Option[(Stdin, Stdout)],
+    get: scoped fn(name: String) -> Result[String, String],
+    mut diagnostics: Diagnostics,
+) -> Result[Bytes, String] waits {
+    let mut quiet = false
+    let mut allow_empty = false
+    let mut allow_empty_message = false
+    let mut file = false
+    let mut inline_message = false
+    let mut consumed = false
+    let mut raw = string.new()
+    let mut at = 1u64
+    while at < list.len(words) {
+        let w = view words[at]
+        at += 1
+        if w == "-q" || w == "--quiet" {
+            quiet = true
+        } else if w == "--allow-empty" {
+            allow_empty = true
+        } else if w == "--allow-empty-message" {
+            allow_empty_message = true
+        } else if w == "--no-gpg-sign" {
+            continue
+        } else if (w == "-m" || w == "-F") && at < list.len(words) {
+            if file || w == "-F" && inline_message {
+                return Error("options '-m' and '-F' cannot be used together")
+            }
+            file = w == "-F"
+            inline_message = !file
+            append_message(mut raw, w, words[at], d, streams, input, mut consumed)?
+            at += 1
+        } else {
+            return Error("unsupported commit argument '\(w)'")
+        }
+    }
+    if !quiet || !file && !inline_message {
+        return Error("expected commit --quiet with -m or -F")
+    }
+    let author = commit_signature(get, "AUTHOR")?
+    let committer = commit_signature(get, "COMMITTER")?
+    let message = cleaned_message(raw)
+    if string.contains(message, "\0") {
+        diagnostics.detail = Some("a NUL byte in commit log message not allowed.")
+        return Error("failed to write commit object")
+    }
+    match git.repository.commit_index(
+        d,
+        author,
+        committer,
+        message,
+        allow_empty,
+        allow_empty_message,
+    )? {
+        Committed(_) => Ok([]),
+        Unchanged => {
+            diagnostics.quiet = true
+            Error("nothing to commit")
+        },
+        EmptyMessage => {
+            diagnostics.quiet = true
+            diagnostics.plain = Some("Aborting commit due to empty commit message.")
+            Error("Aborting commit due to empty commit message.")
+        },
+    }
+}
+
 fn commit_tree(
     mut repo: git.repository.Repository,
     d: Dir,
@@ -810,25 +936,7 @@ fn commit_tree(
         } else if (w == "-m" || w == "-F") && at < list.len(words) {
             let value = view words[at]
             at += 1
-            if !string.is_empty(message) {
-                string.push(mut message, "\n")
-            }
-            if w == "-m" {
-                string.push(mut message, value)
-                if !string.is_empty(message) && !string.ends_with(message, "\n") {
-                    string.push(mut message, "\n")
-                }
-            } else if value == "-" {
-                if !consumed {
-                    read_message(mut message, streams, input)?
-                    consumed = true
-                }
-            } else {
-                let mut text = string.new()
-                std.file.read_string_bounded(d, mut text, value, 134217728)
-                    ?=> |_| "cannot read commit message"
-                string.push(mut message, text)
-            }
+            append_message(mut message, w, value, d, streams, input, mut consumed)?
         } else if target == None && !string.starts_with(w, "-") {
             target = Some(
                 git.repository.resolve_object(mut repo, w) ?=> |_| "not a valid object name \(w)",
@@ -1363,10 +1471,11 @@ fn rev_list(
 }
 
 fn new_diagnostics() -> Diagnostics {
-    Diagnostics(warning: None, progress: "", quiet: false, detail: None)
+    Diagnostics(warning: None, plain: None, progress: "", quiet: false, detail: None)
 }
 
 type Diagnostics {
+    plain: Option[String],
     warning: Option[String],
     progress: String,
     quiet: bool,
@@ -1713,6 +1822,9 @@ fn command(
     if words[0] == "init" {
         return init(d, words)
     }
+    if words[0] == "commit" {
+        return commit_staged(d, words, input, streams, get, mut diagnostics)
+    }
     if words[0] == "hash-object" {
         return hash_object(grant, d, cwd, words, input)
     }
@@ -1736,6 +1848,7 @@ fn command(
             while let Some((line, next)) = string.next_line(lines, at) {
                 let Some(take id) = git.object.parse(git.repository.format(repo), line) else {
                     diagnostics = Diagnostics(
+                        plain: None,
                         warning: None,
                         progress: "",
                         quiet: true,
@@ -1748,6 +1861,7 @@ fn command(
             }
             if let Error(why) = git.repository.write_commit_graph(mut repo, tips) {
                 diagnostics = Diagnostics(
+                    plain: None,
                     warning: None,
                     progress: "",
                     quiet: true,
@@ -1910,6 +2024,9 @@ pub fn main(
             }
             if let Some(detail) = diagnostics.detail {
                 let _ = stderr.write_line(err, "error: \(detail)")
+            }
+            if let Some(message) = diagnostics.plain {
+                let _ = stderr.write_line(err, message)
             }
             if diagnostics.quiet {
                 return Error(Exit(status: 1))

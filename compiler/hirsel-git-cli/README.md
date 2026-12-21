@@ -2,7 +2,7 @@
 
 Build from the checkout with `hirsel build compiler/hirsel-git-cli --release --output target/hirsel-git`. Run the resulting executable inside a repository or pass a relative directory with `-C`. The process receives its current directory, arguments, standard streams and six Git identity variables. It has no network or program execution grant.
 
-## Compatibility matrix v23
+## Compatibility matrix v24
 
 The comparison versions are Git 2.43.0 and 2.53.0. Both SHA-1 and SHA-256 are supported. Raw paths in tree objects are preserved byte for byte with `-z`.
 
@@ -20,6 +20,7 @@ The comparison versions are Git 2.43.0 and 2.53.0. Both SHA-1 and SHA-256 are su
 | `update-ref` | `REF NEW [OLD]`, `-d REF [OLD]` or `--stdin` with repeated `start`, one `create`, `update` or `delete`, then `commit` on separate lines | Direct loose refs under `refs/heads/` and `refs/tags/` in bare repositories with basic local configuration. Refuses packed targets, linked worktrees, transaction hooks and affected reflogs. Stdin is buffered. Each commit is independent. |
 | `update-index` | `[--add] --cacheinfo MODE,OID,PATH`, three separate arguments, or `--force-remove [--] PATH` | One literal path and full object ID. Refuses unresolved paths, file/directory conflicts and extensions it cannot preserve. Invalidates derived caches. Both index writers reject symlinks named `.gitmodules`. |
 | `mktree` | `-z`, `--missing`, `--batch` | Reads one directory of `ls-tree` records in any order. Accepts quoted names or raw bytes with `-z`. A blank record in batch mode writes a tree and prints its ID immediately. Missing gitlink targets are allowed. `--missing` also permits absent blobs and trees. Present objects must match their declared type. |
+| `commit` | `-q` or `--quiet` with repeated `-m TEXT` or one `-F FILE` or `-F -`. Optional `--allow-empty`, `--allow-empty-message` and `--no-gpg-sign`. | Commits the staged index on a direct loose local branch. Requires a basic worktree with branch reflogs, explicit identities and a UTF-8 message. Refuses hooks, linked worktrees and operations in progress. Leaves the index and worktree files untouched. An unchanged tree exits 1 without a worktree status summary. |
 | `commit-tree` | One tree, repeated `-p COMMIT`, `-m TEXT`, `-F FILE`, `-F -`, `--no-gpg-sign` | Writes an unsigned commit only. Preserves parent order and ignores duplicate parents with a diagnostic. Requires basic local configuration, explicit identities and UTF-8 messages. |
 | `read-tree` | One tree, commit or tag, or `--empty`. Optional `-n` or `--dry-run`. | Replaces the index under lock without changing worktree files or refs. The dry run validates the proposed index and releases the lock. No merges or sparse indexes. |
 | `write-tree` | Optional `--missing-ok`, `--prefix=DIR` | Writes trees from the staged index without changing the index or refs. Requires resolved entries. Skips intent-to-add entries. |
@@ -34,7 +35,7 @@ The comparison versions are Git 2.43.0 and 2.53.0. Both SHA-1 and SHA-256 are su
 | `tag` writes | `NAME [OBJECT]` with optional leading `-f` or `--force`, `-d NAME` or `--delete NAME` | One direct loose lightweight tag in a bare repository. Defaults to HEAD and preserves the selected object ID. |
 | `ls-tree` | `-r`, `-t`, `-d`, `-z`, `--name-only` or `--name-status`, one tree or commit and optional literal paths | A directory name selects its entry. A trailing slash selects its children. The traversal permits 128 nested directories and 128 MiB of expanded tree paths. |
 
-For `commit-tree`, set `GIT_AUTHOR_NAME`, `GIT_AUTHOR_EMAIL`, `GIT_AUTHOR_DATE` and the three corresponding `GIT_COMMITTER_*` variables. Dates use Unix seconds and a numeric offset such as `1609459200 +0530`. Git requires a leading `@` for seconds below `100000000` and also accepts it for later dates. Names and addresses must be nonempty and need no Git sanitization. The command reads stdin if no message was supplied. It leaves the index, worktree and refs alone.
+For `commit` and `commit-tree`, set `GIT_AUTHOR_NAME`, `GIT_AUTHOR_EMAIL`, `GIT_AUTHOR_DATE` and the three corresponding `GIT_COMMITTER_*` variables. Dates use Unix seconds and a numeric offset such as `1609459200 +0530`. Git requires a leading `@` for seconds below `100000000` and also accepts it for later dates. Names and addresses must be nonempty and need no Git sanitization. `commit-tree` reads stdin if no message was supplied. It leaves the index, worktree and refs alone.
 
 Branch and tag writes use the same local configuration, hook, worktree and reflog restrictions as `update-ref`. They compare the previous value under lock before replacing or deleting it. A short name shared by a tag and branch raises a warning. A new branch requires an unambiguous starting ref.
 
