@@ -16,7 +16,7 @@ git clone https://github.com/hirsel-lang/analytics.git target/ranges/analytics
 )
 store=$PWD/target/ranges/analytics/packages
 cp target/ranges/analytics/fixtures/events.parquet target/ranges/
-hirsel test "$p" --all -j 2 --no-cache --frozen --package-store "$store" \
+hirsel test "$p" --all -j 2 --rerun --frozen --package-store "$store" \
   --grant Clock --test-timeout 300
 hirsel build "$p" --release --frozen --package-store "$store" \
   --grant Stdout --grant Clock --grant Random --grant Tasks \
@@ -28,25 +28,59 @@ for g in 8 16 32 64 256; do hirsel launcher run ./read -- write "$g"; done
 
 The four-group object comes from PyArrow. Larger objects keep the same schema,
 32 rows per group, uncompressed pages and 1 KiB of payload between projected
-columns. Copy the six Parquet files unchanged to a separate host. Serve them from memory with
-the repository's signed object fixture. From the repository root on the
-fixture host, run the following with the fixture directory as the argument.
-Keep the fixture alive during verification and timing.
+columns. Copy the six Parquet files unchanged to a separate host. From the
+checkout root on that host, build the [native local bucket](../../../core/programs/local_bucket/cli.hirsel)
+and serve a fresh in-memory store. The `serve` entry reads the configuration
+through `START` and keeps serving after stdin closes. Keep the fixture running
+through verification and timing, then interrupt it to release the scratch directory.
 
 ```bash
-PYTHONPATH=tools/tests python3 -B - /path/to/objects <<'PY'
-import functools, pathlib, sys
-from http.server import ThreadingHTTPServer
-import store_object_server as fixture
-fixture.ObjectHandler.disable_nagle_algorithm = True
-fixture.etag = functools.lru_cache(maxsize=10)(fixture.etag)
-with ThreadingHTTPServer(("127.0.0.1", 19074), fixture.ObjectHandler) as server:
-    server.objects = {p.name: p.read_bytes() for p in pathlib.Path(sys.argv[1]).glob("*.parquet")}
-    server.denied, server.requests = [], []
-    for data in server.objects.values():
-        fixture.etag(data)
-    server.serve_forever()
-PY
+set -e
+mkdir -p target
+hirsel build core/programs/local_bucket --frozen --package-store core/vendor \
+  --entry hirsel.ai/local_bucket@1/local_bucket_main/serve \
+  --grant Stdin --grant Stdout --grant Stderr --grant Clock --grant Random --grant Tasks \
+  --grant 'Net=Listen 127.0.0.1/32 19074-19074' --dir . \
+  --set build.root_limit=536870912 -o target/local-serve
+(
+  bucket=$PWD/target/local-serve
+  work=$(mktemp -d /dev/shm/hirsel-ranges.XXXXXXXX)
+  trap 'rm -rf -- "$work"' EXIT
+  seed=$(openssl rand -hex 32)
+  printf 'machine 127.0.0.1 login seed password %s\n' "$seed" >"$work/netrc"
+  printf 'Upload credentials file is %s/netrc\n' "$work"
+  mkdir "$work/store"
+  cd "$work/store"
+  "$bucket" <<CFG
+bucket drill
+region us-east-1
+port 19074
+max_body 16777216
+max_connections 2
+handler_bytes 67108864
+principal seed $seed
+grant drill * 01000
+principal reader reader-fixture-secret
+grant drill * 10000
+START
+CFG
+)
+```
+
+After `READY`, run the following in a second terminal in the directory containing
+the six files. The bucket verifies SigV4 and signs replies. Only `seed` can
+write, and only `reader` can read. Set `NETRC` to the temporary file path
+printed on startup. The reader key is public fixture data for loopback only.
+The conditional uploads refuse to replace existing objects. Make no further
+writes during the run.
+
+```bash
+set -e
+for name in events.parquet rows-{8,16,32,64,256}.parquet; do
+  curl --fail --silent --show-error --aws-sigv4 aws:amz:us-east-1:s3 \
+    --netrc-file "${NETRC:?set NETRC to the printed path}" -H 'Expect:' -H 'If-None-Match: *' \
+    --upload-file "$name" "http://127.0.0.1:19074/drill/$name"
+done
 ```
 
 On the reader host, forward the fixture with
@@ -92,7 +126,7 @@ and length. Both arms use conditional GETs, including the single full-length
 GET. A warm scan reuses that revision without another HEAD. The fault laws count interrupted payloads and
 their retries. A hidden transport retry invalidates a timed sample because
 the client exposes attempt counts but no byte count for a discarded prefix.
-For a server-side trace, record method, Range, If-Match, response code,
-Content-Range, ETag and delivered length at ObjectHandler.answer. HEAD has
+For a wire trace, record method, Range, If-Match, response code,
+Content-Range, ETag and delivered length on the fixture loopback. HEAD has
 no response body. Match every GET against the opening ETag and verify that
 the sum of response lengths agrees with the client.

@@ -3,7 +3,7 @@
 Use the same sealed kit and build directory as the [native client](../fleet-client/README.md).
 Build the reader after the client and keep both executables and their JSON build
 records together. The [operator peer](../../receipt-peer/main.hirsel) checks the
-reader over a private Unix socket. It and the two-hub observer share the
+reader over a private Unix socket using the
 [reference frames](../../receipt-peer/operator.json). Run from the checkout root.
 
 ```bash
@@ -41,25 +41,25 @@ For the fixture laws alone, run the following from the checkout root.
 (cd tools/tests/receipt-peer && "$KIT/hirsel" test . --all --filter receipt_peer_ --grant Fs --frozen)
 ```
 
-Add an `origin_receipt` object to the staged `launch.json` for the primary Wire
-route's **birth** at `group:holder@1` on hub-a. Copy the following fields from
-the reviewed operation, all in lowercase hex.
+To check a primary Wire birth for `group:holder@1`, run the reader from
+the directory containing `state/operator.sock` on the birth host. Supply six
+arguments in order, with all binary values in lowercase hex.
 
-| Field | Value |
+| Argument | Value |
 | --- | --- |
-| `catalog` | Birth Catalog StoreId, 16 digits for hi followed by 16 for lo |
-| `request` | Original 16-byte child request ID |
-| `digest` | 32-byte `platform.operator.origin_digest` for the primary Wire origin |
+| 1 and 2 | Birth Catalog StoreId high and low words, 16 digits each |
+| 3 | Original 16-byte child request ID |
+| 4 | 32-byte `platform.operator.origin_digest` for the primary Wire origin |
+| 5 | Primary Wire hostname |
+| 6 | 32-byte holder release digest |
 
-At launch the harness pins these inputs, the kit inventory and the reader.
-During collection the reader queries the pinned local Catalog through
-`state/operator.sock` under hub-a. It checks the returned primary Wire birth
-against the woken holder release and group. The receipt identity is lowercase
+The reader queries the pinned local Catalog and checks the birth against the
+holder release and group. The receipt identity is lowercase
 hex SHA-256 over the exact encoded `OriginReceipt` in the reply, excluding
 the frame length and the Answer and Some tags. The kit identity is lowercase
 hex SHA-256 over the sealed `kit.sha256` inventory.
 
-Missing staging or an absent row leaves the observation OPEN. A refusal,
+An absent row prints `absent`. A refusal,
 a malformed answer, an answer exceeding one operator frame or an identity
 mismatch is an error. Historical installation evidence cannot establish a
 current grant, session or publication.

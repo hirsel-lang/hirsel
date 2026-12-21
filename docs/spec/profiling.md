@@ -446,10 +446,9 @@ that selection and works offline. Open the local HTML directly, or
 drag the timeline JSON onto [hirsel.ai/profiler/](https://hirsel.ai/profiler/).
 The page reads the file locally without uploading it.
 
-On a host with Chrome for Testing, run
-`python3 core/hosts/prof_image/viewer_browser.py` for fixture tests or
-`python3 core/hosts/prof_image/viewer_browser.py --report FILE.html --timeline FILE.json`
-to check an embedded incident against the corresponding timeline output.
+The [Linux profiler gate](../../tools/tests/prof-gate/README.md) checks
+timeline output and HTML generation. To inspect an incident in a browser,
+open the HTML and compare it with the JSON from the same selection.
 
 Both `prof timeline` and `prof view` accept the same half-open range and
 optional incident ID. The incident ID is

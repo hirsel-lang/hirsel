@@ -871,10 +871,10 @@ can request local founder placement, which also verifies its Catalog attestation
   so the controller's next resend asks again. Every other refusal travels back in the
   host's words. The endpoint repeats its last answer to a resent order without asking the
   host. It passes each move and its signature to the host as `MoveAsk` the same way and
-  sends no answer back: the controller settles a move from the Place's head. Law
-  `fleet-deploy-delivery` (`tools/tests/fleet_deploy_delivery.py`): a controller process
-  and a host process share no state directory, no operator command runs beside the host,
-  and a deploy starts a registered group that had idled out.
+  sends no answer back. The controller settles a move from the Place's head.
+  The controller and host can use separate state directories. A deploy must start
+  a registered group that idled out without an operator command beside the host.
+  The native law `fleet_deploy_delivers_signed_order` checks delivery and replay.
 - **Operator placement.** The controlling host accepts `PlacementAsk` on its
   operator ingress. A root group the catalog
   admitted reports `awaiting_store` until an operator Placement assigns its Place. The separate Fleet link listener denies this request. The host
@@ -2640,16 +2640,15 @@ Three points reach below Fleet, and each slice that depends on one names it.
    pins the seed's coordinates and assignment key in `platform.node`. Law
    `node_incarnation` checks refusal of a conflicting seed.
 3. **The link helper.** `fleet_link`, its start and restart by the host,
-   `host.fleet.listen`, and the deletions. Law `fleet-deploy-delivery` drives a host
-   that no operator command runs beside: a deploy starts the group; after the host
-   restarts, an order signed for the earlier incarnation is refused and one for the new
-   incarnation is taken without operator action; killing the helper leaves the
+   `host.fleet.listen`, and the deletions. A deploy starts the group. After the host
+   restarts, it refuses an order signed for the earlier incarnation and takes one for
+   the new incarnation without operator action. Killing the helper leaves the
    incarnation unchanged. Depends on slice 2 and on the launcher's helper start that
    `certs@1` uses.
 4. **The seat.** The credential settings, the seat on the serving launch, the rights
    descriptor's bucket rights, `runner.seat`, `Seated`, `NoSeat` and `NoCredentials`.
-   Law `fleet_host_seat_opens_under_claim`, in the `fleet-deploy-delivery` harness
-   against the in-process S3 stand-in the move laws use: a deployed group's head appears
+   The native law `signed_assignment_opens_selected_runner_seat` checks seat selection.
+   A deployed group's head appears
    at `<prefix>place/<P>/` and the controller binds it; a group whose `configure` returns
    its own Bucket backing serves nothing and no object is written under any prefix; a
    group entry that asks for the seat's rights as parameters fails admission. Depends on

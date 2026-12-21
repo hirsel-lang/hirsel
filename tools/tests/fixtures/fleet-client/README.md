@@ -32,32 +32,17 @@ For a runner prefix, pin the runner as the profile image and argv0, use its
 digest, and prepend `Lit("$KIT/hirsel")` to each argument form. Pass
 `"$KIT/hirsel"` as the final builder argument for both client and receipt.
 
-Set `client` in the harness's `launch.json` to the absolute path of
-`$BUILD/fleet-client`. Keep `fleet-client.json` beside it. The launcher checks
-the binary and kit inventory hashes for accidental changes. Stage the synthetic
-TLS roots in `run/client/roots.pem`. Supply two independently configured Wire
-routes in `launch.json`. These example names require matching Front routes and
-certificates.
-
-```json
-{
-  "kit": "/absolute/kit",
-  "client": "/absolute/build/fleet-client",
-  "group": "group:holder@1",
-  "collection": "effects",
-  "routes": {
-    "primary": {"hub": "hub-b", "name": "withdraw.test"},
-    "sibling": {"hub": "hub-a", "name": "survive.test"}
-  }
-}
-```
+Keep `fleet-client.json` beside `$BUILD/fleet-client` to identify the binary and
+kit. Put the synthetic TLS roots in `roots.pem` in the client's working
+directory. Configure independent primary and sibling Wire routes with matching
+Front routes and certificates.
 
 The client takes four arguments in order, the primary socket address and TLS
 name followed by the sibling socket address and TLS name. Both use port 8443
 and `/hirsel`. The client uses anonymous SDK sessions. The names select routes
 and confer no grant identity.
 
-The harness supplies one line on stdin per active phase and waits for the
+Supply one line on stdin per active phase and wait for the
 corresponding `client-ready PHASE` line before sampling the Store. The client
 opens both sessions at `session`. At `work` it issues blue at sequence 0, green
 at stale sequence 0, then unchanged blue at sequence 1. Both sessions remain
@@ -106,16 +91,16 @@ hirsel build "$WS/native" --offline --frozen --package-store "$PWD/core/vendor" 
   --grant Clock --grant Random --grant Tasks --grant Stdin --grant Stdout \
   --grant 'Net=UdpBind 10.77.0.3/32 7340-7340;UdpBind 10.77.0.1/32 7339-7339;UdpBind 10.77.0.2/32 7339-7339;UdpSend 10.77.0.1/32 7339-7339;UdpSend 10.77.0.2/32 7339-7339;UdpSend 10.77.0.3/32 7340-7340' \
   -o "$WS/wire-probe"
-python3 core/programs/fleet/netns/two_hub.py selftest "$OUT" --case native --native-probe "$PWD/$WS/wire-probe"
 ```
 
-Look in `$OUT/native/records.jsonl`. A `Bound` row records the actual socket
-before the handshake. `Connected` confirms the pinned peer on that socket.
-Only accepted datagrams in `LegWrite` count as sends. A handshake alone leaves
-the path open. Switch counters independently identify the active ports.
-
-Run `python3 core/programs/fleet/netns/two_hub.py run "$STAGED_OUT"` for the
-two launchers. The executable built by `build.py` still takes the TLS arguments
-above. Native launcher coverage requires the receiving Wire service and the
-owner's scoped bindings, including withdrawal, in the staged client and Hubs.
-Keep the kit, holder, identity checks and independent receipt in place.
+Run separate copies of `wire-probe` with the arguments `hub-a`, `hub-b` and
+`client` on hosts with addresses 10.77.0.1, 10.77.0.2 and 10.77.0.3 respectively.
+Relay the raw `iroh.ID_BYTES` public IDs between the client's and each listener's
+stdout and stdin over private pipes. Pair hub-a first, then hub-b after the
+client prints `client-ready hub-a`. Each exchange has a five-second deadline.
+Read the intervening `client-network` JSON lines separately. Count only the
+datagrams written in `LegWrite` records as sends. A successful client prints
+`client-ready hub-b` and exits with status zero.
+This probe exercises transport only. Testing withdrawal also requires the
+receiving Wire service, the owner's scoped bindings and independent
+[receipt evidence](../fleet-receipt/README.md).

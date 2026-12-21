@@ -2324,9 +2324,8 @@ Catalog, controller, bucket, and journal as `hirsel host run`.
 Systemd completes startup after `hirsel host ready` observes answers from both the catalog
 and the local Fleet controller (failing immediately if `$MAINPID` exits early). For the
 loopback install it also waits for founder enrollment and the journal plan.
-Run [`bare_box_up.py`](../../tools/tests/bare_box_up.py) as root on a fresh Linux systemd VM
-with an installed `hirsel` binary as its argument to verify occupied-port refusal, socket
-activation, streamed single-node startup, repeated install, acknowledged-row recovery, the
+On a fresh Linux systemd VM, verify occupied-port refusal, socket activation,
+streamed single-node startup, repeated install, acknowledged-row recovery, the
 stop transaction, and HTTP service without activation.
 
 ### Runner installation
@@ -4459,9 +4458,8 @@ the idle stop and wake. The pack host keeps the last admitted release's launch p
 serving descriptors in memory. It opens the assembled native module on wake and checks
 it against those descriptors. The budget measures this fixture under those conditions.
 
-Run [`cold_wake_probe.py`](../../tools/tests/cold_wake_probe.py) from the repository root
-with the release bundle directory as its argument. Use a private `TMPDIR` and set
-`HIRSEL_MEMORY_LIMIT=8G` for the deploy setup. The probe checks the response, serving
+For the cold-wake measurement, use a private `TMPDIR` and set
+`HIRSEL_MEMORY_LIMIT=8G` for the deploy setup. Check the response, serving
 generation, pack host PID, and elapsed time.
 
 **Move envelope.** For install mode (tag 0), the fields are the generation, install
