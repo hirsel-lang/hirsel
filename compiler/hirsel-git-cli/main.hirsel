@@ -593,15 +593,146 @@ fn write_tree(
     Ok(string.into_bytes("\(git.object.hex(id))\n"))
 }
 
+type RefColumn =
+    Literal(String)
+    | FullName
+    | HexId
+    | TypeName
+    | Counts(List[Option[(u64, u64)]])
+    | Base(String, Option[u64])
+
+fn ref_columns(
+    mut repo: git.repository.Repository,
+    mut refs: git.repository.RefList,
+    scope: git.repository.RefScope,
+    format: String,
+) -> Result[List[RefColumn], String] waits {
+    let mut columns: List[RefColumn] = []
+    let mut at = 0u64
+    let n = string.byte_len(format)
+    while at < n {
+        let start = option.unwrap_or(string.find(format, at, "%"), n)
+        if start > at {
+            list.push(mut columns, Literal(clone(string.slice(format, at, start))))
+        }
+        if start == n {
+            break
+        }
+        if string.starts_with(string.slice(format, start, n), "%%") {
+            list.push(mut columns, Literal("%"))
+            at = start + 2
+            continue
+        }
+        if !string.starts_with(string.slice(format, start, n), "%(") {
+            return Error("unsupported reference format")
+        }
+        let Some(end) = string.find(format, start + 2, ")") else {
+            return Error("unterminated reference format")
+        }
+        let token = string.slice(format, start + 2, end)
+        let column: RefColumn = match token {
+            "refname" => FullName,
+            "objectname" => HexId,
+            "objecttype" => TypeName,
+            "ahead-behind" | "is-base" => return Error("expected format: %(\(token):<committish>)"),
+            _ => {
+                let Some((kind, revision)) = string.split_once(token, ":") else {
+                    return Error("unsupported reference format")
+                }
+                if kind == "ahead-behind" {
+                    Counts(git.repository.ahead_behind(mut repo, revision, mut refs)?)
+                } else if kind == "is-base" && scope != Branches {
+                    Base(
+                        clone(revision),
+                        git.repository.first_parent_base(mut repo, revision, mut refs)?,
+                    )
+                } else {
+                    return Error("unsupported reference format")
+                }
+            },
+        }
+        list.push(mut columns, take column)
+        at = end + 1
+    }
+    Ok(take columns)
+}
+
+fn formatted_refs(
+    mut repo: git.repository.Repository,
+    mut refs: git.repository.RefList,
+    scope: git.repository.RefScope,
+    format: String,
+    mut diagnostics: Diagnostics,
+) -> Result[Bytes, String] waits {
+    let columns = ref_columns(mut repo, mut refs, scope, format)?
+    let entries = view refs.entries
+    let mut warnings = string.new()
+    let prefix = match scope {
+        AllRefs => "",
+        Tags => "refs/tags/",
+        Branches => "refs/heads/",
+    }
+    let mut out = string.new()
+    for i in 0u64 .. list.len(entries) {
+        let entry = view entries[i]
+        for col in columns {
+            match col {
+                Literal(s) => string.push(mut out, s),
+                FullName => {
+                    string.push(mut out, prefix)
+                    string.push(mut out, entry.name)
+                },
+                HexId => string.push(mut out, git.object.hex(entry.id)),
+                TypeName => {
+                    let kind = if let Some(known) = entry.kind {
+                        known
+                    } else {
+                        let obj = git.repository.read(mut repo, entry.id)?
+                        obj.kind
+                    }
+                    string.push(mut out, git.object.name(kind))
+                },
+                Counts(values) => {
+                    if let Some((ahead, behind)) = values[i] {
+                        string.push(mut out, "\(ahead) \(behind)")
+                    } else {
+                        let obj = git.repository.read(mut repo, entry.id)?
+                        let message = "object \(git.object.hex(entry.id)) is a \(git.object.name(obj.kind)), not a commit"
+                        if !string.is_empty(warnings) {
+                            string.push(mut warnings, "\nerror: ")
+                        }
+                        string.push(mut warnings, message)
+                    }
+                },
+                Base(name, selected) => {
+                    if selected == Some(i) {
+                        string.push(mut out, "(\(name))")
+                    }
+                },
+            }
+        }
+        string.push(mut out, "\n")
+    }
+    if !string.is_empty(warnings) {
+        diagnostics.detail = Some(take warnings)
+    }
+    Ok(string.into_bytes(take out))
+}
+
 fn list_refs(
     mut repo: git.repository.Repository,
     words: List[String],
     input: Bytes,
+    mut diagnostics: Diagnostics,
 ) -> Result[Bytes, String] waits {
     let branch = words[0] == "branch"
     let each = words[0] == "for-each-ref"
     let mut read_patterns = false
-    let mut format = ""
+    let mut format = if each {
+        Some("%(objectname) %(objecttype)\t%(refname)")
+    } else {
+        None
+    }
     let mut relation: Option[git.repository.Relation] = None
     let mut negate = false
     let mut revision = "HEAD"
@@ -615,11 +746,8 @@ fn list_refs(
             read_patterns = true
             continue
         }
-        if let Some(value) = string.strip_prefix(w, "--format=") && each {
-            if value != "%(refname)" && value != "%(objectname)" && value != "%(objecttype)" {
-                return Error("unsupported reference format")
-            }
-            format = clone(value)
+        if let Some(value) = string.strip_prefix(w, "--format=") {
+            format = Some(clone(value))
             continue
         }
         if !each && (w == "-l" || w == "--list") {
@@ -675,31 +803,12 @@ fn list_refs(
     } else {
         Tags
     }
-    let refs = git.repository.list_refs(mut repo, scope, relation, revision, negate, names)?
+    let mut refs = git.repository.list_refs(mut repo, scope, relation, revision, negate, names)?
+    if let Some(value) = format {
+        return formatted_refs(mut repo, mut refs, scope, value, mut diagnostics)
+    }
     let mut out = string.new()
     for entry in refs.entries {
-        if each && format != "%(refname)" {
-            if format != "%(objecttype)" {
-                string.push(mut out, git.object.hex(entry.id))
-            }
-            if format != "%(objectname)" {
-                let kind = if let Some(known) = entry.kind {
-                    known
-                } else {
-                    let obj = git.repository.read(mut repo, entry.id)?
-                    obj.kind
-                }
-                if format == "" {
-                    string.push(mut out, " ")
-                }
-                string.push(mut out, git.object.name(kind))
-            }
-            if format != "" {
-                string.push(mut out, "\n")
-                continue
-            }
-            string.push(mut out, "\t")
-        }
         if branch {
             let mark = if map.contains(refs.linked, entry.name) {
                 "+ "
@@ -993,7 +1102,7 @@ fn command(
         return current_branch(repo)
     }
     if words[0] == "tag" || words[0] == "branch" || words[0] == "for-each-ref" {
-        return list_refs(mut repo, words, input)
+        return list_refs(mut repo, words, input, mut diagnostics)
     }
     if words[0] == "merge-base" && n == 4 && words[1] == "--is-ancestor" {
         if git.repository.is_ancestor(mut repo, words[2], words[3])? {
@@ -1075,6 +1184,9 @@ pub fn main(argv: Args, input: Stdin, out: Stdout, err: Stderr, d: Dir) -> Resul
     let mut diagnostics = Diagnostics(quiet: false, detail: None)
     match dispatch(d, words, data, mut diagnostics) {
         Ok(take raw) => {
+            if let Some(detail) = diagnostics.detail {
+                let _ = stderr.write_line(err, "error: \(detail)")
+            }
             stdout.write_bytes(out, raw) ?=> |_| Exit(status: 1)
             Ok(())
         },

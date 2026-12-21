@@ -586,3 +586,199 @@ pub fn write_commit_graph(mut repo: Repository, tips: List[object.Id]) -> Result
     host.remove(dir, "commit-graph.lock") ?=> |_| "cannot remove Git commit-graph lock"
     Error("cannot publish Git commit-graph")
 }
+
+type History {
+    offsets: List[u64],
+    edges: List[u64],
+    base: u64,
+    tips: List[Option[u64]],
+}
+
+fn intern_commit(
+    mut names: List[String],
+    mut positions: Map[String, u64],
+    take name: String,
+) -> u64 {
+    if let Some(pos) = map.get(positions, name) {
+        return pos
+    }
+    let pos = list.len(names)
+    map.insert(mut positions, clone(name), pos)
+    list.push(mut names, take name)
+    pos
+}
+
+fn comparison_history(
+    mut repo: Repository,
+    revision: String,
+    mut refs: RefList,
+) -> Result[History, String] waits {
+    let base_name = if string.contains(revision, "^") || string.contains(revision, "~") {
+        clone(revision)
+    } else {
+        resolve_from(mut repo, revision, mut refs.packed)
+            ?=> |why| if why == "unknown revision" {
+                "failed to find '\(revision)'"
+            } else {
+                clone(why)
+            }
+    }
+    let (take base_id, _) = commit(mut repo, base_name)?
+    let roots = shallow_roots(repo)?
+    let mut indexed: Option[Graph] = None
+    if map.len(roots) == 0 {
+        if let Ok(take graph) = read_graph(repo) {
+            indexed = Some(take graph)
+        }
+    }
+    let mut names: List[String] = []
+    let mut positions: Map[String, u64] = map.new()
+    let base = intern_commit(mut names, mut positions, take base_id)
+    let mut tips: List[Option[u64]] = []
+    for entry in refs.entries {
+        let raw = object.hex(entry.id)
+        if let Some(
+            graph,
+        ) = view indexed && option.is_some(position(graph, object.raw_id(entry.id))) {
+            list.push(mut tips, Some(intern_commit(mut names, mut positions, take raw)))
+            continue
+        }
+        let (
+            take id,
+            obj,
+        ) = expression_object(mut repo, raw, Untagged) ?=> |error| resolution_error(error)
+        if obj.kind == Commit {
+            list.push(mut tips, Some(intern_commit(mut names, mut positions, take id)))
+        } else {
+            list.push(mut tips, None)
+        }
+    }
+    if let Some(take graph) = take indexed {
+        let mut mapped: List[u64] = []
+        for name in names {
+            let id = option.unwrap(object.parse(repo.format, name))
+            let Some(pos) = position(graph, object.raw_id(id)) else {
+                break
+            }
+            list.push(mut mapped, pos)
+        }
+        if list.len(mapped) == list.len(names) {
+            for i in 0u64 .. list.len(tips) {
+                if let Some(pos) = tips[i] {
+                    tips[i] = Some(mapped[pos])
+                }
+            }
+            let Graph(offsets: take offsets, edges: take edges, ..) = take graph
+            return Ok(History(
+                offsets: take offsets,
+                edges: take edges,
+                base: mapped[base],
+                tips: take tips,
+            ))
+        }
+    }
+    let mut offsets: List[u64] = [0u64]
+    let mut edges: List[u64] = []
+    let mut i = 0u64
+    while i < list.len(names) {
+        let obj = load(mut repo, names[i])?
+        let earlier = parents(repo, roots, names[i], obj)?
+        for take parent in earlier {
+            let pos = intern_commit(mut names, mut positions, take parent)
+            list.push(mut edges, pos)
+        }
+        list.push(mut offsets, list.len(edges))
+        i += 1
+    }
+    Ok(History(offsets: take offsets, edges: take edges, base, tips: take tips))
+}
+
+fn mark_history(history: History, start: u64, mut marks: Bytes, bit: u8) {
+    let mut stack: List[u64] = [start]
+    marks[start] |= bit
+    while let Some(pos) = list.pop(mut stack) {
+        for at in history.offsets[pos] .. history.offsets[pos + 1] {
+            let parent = history.edges[at]
+            if marks[parent] & bit == 0 {
+                marks[parent] |= bit
+                list.push(mut stack, parent)
+            }
+        }
+    }
+}
+
+pub fn ahead_behind(
+    mut repo: Repository,
+    revision: String,
+    mut refs: RefList,
+) -> Result[List[Option[(u64, u64)]], String] waits {
+    let history = comparison_history(mut repo, revision, mut refs)?
+    let mut marks = list.filled(list.len(history.offsets) - 1, 0u8)
+    mark_history(history, history.base, mut marks, 1)
+    let mut out: List[Option[(u64, u64)]] = []
+    for tip in history.tips {
+        let Some(pos) = tip else {
+            list.push(mut out, None)
+            continue
+        }
+        mark_history(history, pos, mut marks, 2)
+        let mut ahead = 0u64
+        let mut behind = 0u64
+        for i in 0u64 .. list.len(marks) {
+            if marks[i] == 2 {
+                ahead += 1
+            }
+            if marks[i] == 1 {
+                behind += 1
+            }
+            marks[i] &= 1
+        }
+        list.push(mut out, Some((ahead, behind)))
+    }
+    Ok(take out)
+}
+
+pub fn first_parent_base(
+    mut repo: Repository,
+    revision: String,
+    mut refs: RefList,
+) -> Result[Option[u64], String] waits {
+    let history = comparison_history(mut repo, revision, mut refs)?
+    for i in 0u64 .. list.len(history.tips) {
+        if history.tips[i] == Some(history.base) {
+            return Ok(Some(i))
+        }
+    }
+    let none = list.len(history.offsets)
+    let mut distance = list.filled(none, none)
+    let mut cursor = history.base
+    let mut steps = 0u64
+    loop {
+        distance[cursor] = steps
+        let first = history.offsets[cursor]
+        if first == history.offsets[cursor + 1] {
+            break
+        }
+        cursor = history.edges[first]
+        steps += 1
+    }
+    let mut best = none
+    let mut selected: Option[u64] = None
+    for i in 0u64 .. list.len(history.tips) {
+        let Some(tip) = history.tips[i] else {
+            continue
+        }
+        cursor = tip
+        while distance[cursor] == none && history.offsets[cursor] != history.offsets[cursor + 1] {
+            cursor = history.edges[history.offsets[cursor]]
+        }
+        if distance[cursor] < best {
+            selected = Some(i)
+            best = distance[cursor]
+            if best == 0 {
+                break
+            }
+        }
+    }
+    Ok(take selected)
+}

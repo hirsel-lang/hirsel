@@ -26,7 +26,7 @@ For the libgit2 size comparison, run the fixture executable with `1024`, `102400
 
 The p1500 adaptation uses a deterministic SHA-1 history. The fixture program's `graph` operation emits a fast-import stream. In a fresh bare repository with initial branch `main`, feed it to isolated Git 2.53.0 with `fast-import --quiet --done`, then run `pack-refs --all`, `commit-graph write --reachable` and `fsck --full --no-dangling`. Leave the commit graph available to both clients. Run `commit-graph verify` in each client before measuring.
 
-Before timing, compare both clients' `rev-list --first-parent --max-count=8192 HEAD` output byte for byte. There are 8,192 first-parent commits, 128 merged side commits and two further lines of five commits each. One line branches from the oldest main commit and the other has an independent root. Each first-parent commit also has a packed ref under `refs/contains-perf/`.
+Before timing, compare both clients' `rev-list --first-parent --max-count=8192 HEAD` output byte for byte. There are 8,192 first-parent commits, 128 merged side commits and two further lines of five commits each. One line branches from the oldest main commit and the other has an independent root. A separate root named `refs/heads/disjoint-base` has no shared history with these commits. Each first-parent commit also has a packed ref under `refs/contains-perf/`.
 
 Pass all 50 literal names `tag-00` through `tag-49` or `ref-00` through `ref-49` as separate arguments after each filter. Check the entire stream in ascending name order, one LF per name, against both the expected range and the reference process. Each branch line begins with two spaces because none of the selected branches is checked out.
 
@@ -40,6 +40,10 @@ Pass all 50 literal names `tag-00` through `tag-49` or `ref-00` through `ref-49`
 For the two `for-each-ref` filters, prepare the first 50 full names in reverse byte order from `for-each-ref --format='%(refname)' 'refs/heads/*' 'refs/tags/*'`. Pass that file to `for-each-ref --merged=HEAD --stdin` and `for-each-ref --contains=refs/contains-perf-base --stdin`. The same tag ranges apply. Each output row includes the commit ID, a space, `commit`, a tab, the full ref and LF.
 
 For the shared-history case run `for-each-ref --contains=refs/contains-perf-base refs/contains-perf/`. Match all 8,192 rows against the saved first-parent IDs in order, from `refs/contains-perf/0001` through `refs/contains-perf/8192`. Capture and compare the complete output of every trial with the reference process.
+
+For the three ahead and behind comparisons use `--format='%(ahead-behind:HEAD)'` with `for-each-ref --stdin` and the saved input names, `branch -l` with the 50 branch names and `tag -l` with the 50 tag names. Expect 50 lines. Each has two decimal counts separated by one space, starting with `0 0` and ending with `5 8320`.
+
+For the two base comparisons use `for-each-ref --stdin` with the same input and `--format='%(is-base:HEAD)'` or `--format='%(is-base:refs/heads/disjoint-base)'`. The first output has `(HEAD)` on its first line and 49 empty lines. The second has 50 empty lines. Compare all bytes including the final LF.
 
 ## Windows
 

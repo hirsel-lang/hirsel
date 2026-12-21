@@ -2,7 +2,7 @@
 
 Build from the checkout with `hirsel build compiler/hirsel-git-cli --release --output target/hirsel-git`. Run the resulting executable inside a repository or pass a relative directory with `-C`. The process receives its current directory, arguments and standard streams. It has no network or program execution grant.
 
-## Compatibility matrix v16
+## Compatibility matrix v17
 
 The comparison version is Git 2.43.0. Both SHA-1 and SHA-256 are supported. Raw paths in tree objects are preserved byte for byte with `-z`.
 
@@ -19,13 +19,15 @@ The comparison version is Git 2.43.0. Both SHA-1 and SHA-256 are supported. Raw 
 | `diff` | `--no-renames` with `--name-only` or `--name-status`, optional `-z`, and either two revisions or `--cached [REV]` / `--staged [REV]`. Literal paths follow `--`. | Compares two trees or compares a tree to the index. The staged form defaults to HEAD or the empty tree on an unborn branch. Equal subtrees are skipped in two-tree comparisons. The traversal permits 128 nested directories and 128 MiB of expanded tree paths. |
 | `update-index` | `[--add] --cacheinfo MODE,OID,PATH`, three separate arguments, or `--force-remove [--] PATH` | One literal path and full object ID. Refuses unresolved paths, file/directory conflicts and extensions it cannot preserve. Invalidates derived caches. |
 | `write-tree` | Optional `--missing-ok`, `--prefix=DIR` | Writes trees from the staged index without changing the index or refs. Requires resolved entries. Skips intent-to-add entries. |
-| `for-each-ref` | Full ref names, directory prefixes, final `/*`, `--stdin`, the same reachability filters as `tag`, and `--format=` with one of `%(refname)`, `%(objectname)`, `%(objecttype)` | Default output gives object ID, type and full ref. Annotated tags keep their own ID and type when their commit matches. |
+| `for-each-ref` | Full ref names, directory prefixes, final `/*`, `--stdin`, the same reachability filters as `tag`, and `--format=` | Default output gives object ID, type and full ref. Annotated tags keep their own ID and type when their commit matches. |
 | `branch` | `--show-current`, local listings with `-l` or `--list`, literal names and the same reachability filters as `tag` | Marks the current branch with `*` and branches checked out in other worktrees with `+`. With detached HEAD, `--show-current` prints nothing and listings require literal names. |
 | `symbolic-ref` | `[-q]` or `--quiet`, optional `--short`, `--recurse` or `--no-recurse`, then `HEAD` or a full ref | Read only. Resolves at most 16 names. Quiet mode exits 1 for a direct or absent reference. |
 | `commit-graph` | `verify`, `write --reachable` or `write --stdin-commits`, optional trailing `--no-progress` | Verifies the graph against commit objects. Writes a single file with topological levels and octopus edges. Refuses writes over split chains or in shallow repositories. |
 | `merge-base` | `--is-ancestor A B` | Returns 0 for an ancestor, 1 for a negative result and 128 on error. |
 | `tag` | No arguments, `-l` or `--list`, literal names, and one of `--merged`, `--no-merged`, `--contains`, `--no-contains` with an optional revision | Lists UTF-8 names in byte order. Filters default to HEAD and follow all parents. Tags pointing to trees or blobs are excluded from reachability queries. |
 | `ls-tree` | `-r`, `-t`, `-d`, `-z`, `--name-only` or `--name-status`, one tree or commit and optional literal paths | A directory name selects its entry. A trailing slash selects its children. The traversal permits 128 nested directories and 128 MiB of expanded tree paths. |
+
+The `--format=` option on `for-each-ref`, `branch --list` and `tag --list` accepts literal text, `%%`, `%(refname)`, `%(objectname)`, `%(objecttype)`, `%(ahead-behind:REV)` and, for tags and `for-each-ref`, `%(is-base:REV)`. Counts use all parents. Base selection prefers an exact tip, then the closest first-parent intersection and finally the first ref in name order. Each base field retains its position when another field has no match. Git 2.53 can shift a later match into an earlier empty field.
 
 Ancestry, all-parent counts and tag filters use Git's commit graph when the checksum, chain, parent positions and topological levels are valid. They fall back to commit objects for absent or invalid graphs, uncovered tips and shallow histories. The reader limits graph data to 128 MiB across all layers. Use `commit-graph verify` to check the indexed trees, parents and dates against objects.
 
