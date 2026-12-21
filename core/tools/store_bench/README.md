@@ -6,6 +6,7 @@ Prepares the Store and std.omap bench binaries that `hirsel-perf` samples for th
 ```text
 store_bench memory --host DIR [--profile dev|release]... [--store-source FILE]
 store_bench disk   --host DIR [--profile dev|release]... [--runtime ARCHIVE --cc LINKER]
+store_bench read   --host DIR [--profile dev|release]... [--runtime ARCHIVE --cc LINKER]
 store_bench omap   --host DIR [--profile dev|release]... [--runtime ARCHIVE] [--benchmarks DIR]
 ```
 
@@ -14,6 +15,12 @@ store_bench omap   --host DIR [--profile dev|release]... [--runtime ARCHIVE] [--
 - `disk` builds R4-R8, RB and BL15 with `disk_bench.hirsel` appended to the store module and the
   store's test sources as ordinary sources (entry `store@1/store/disk_bench_main`).
   `--runtime` with `--cc` builds the allocation-counting `hirsel-<profile>-allocations`.
+- `read` builds the `store/read/` rows with `read_bench.hirsel` appended to the store module
+  and no test sources (entry `store@1/store/read_bench_main`). Its first argument names a
+  versioned workload (`fetch-many/v1`, `membership/v1`, `long-key/v1`, `checkpoint-cache/v1`,
+  `reopen/v1`); the rest are that workload's cell, as `suites.sr.read_argv` spells it. Every
+  fixture is seeded, and every timed pass checks its digest, read order and work counts
+  against an oracle computed before `READY`.
 - `omap` builds `bench/programs/omap` (entry `local/omap_bench@1/main/main`) after checking
   that `resource_refused.hirsel` is refused under LANG-12. The checkout comes from
   `--benchmarks DIR`, then `HIRSEL_BENCHMARKS_DIR`, then `../hirsel-benchmarks`. Relative
@@ -24,6 +31,16 @@ the target. Each arm works in `target/store-bench/ARM`, a locked workspace (the 
 copy of `core/vendor` as the package store), and leaves `hirsel-dev` and `hirsel-release` there.
 It prints each binary's sha256 for the row's `pins.image`.
 
+A `read` binary prints `READY`, then blocks on one byte from the FIFO `DIR/gate` before each
+timed pass. It then prints `DONE <digest> <ns>`, `WORK ...` and, after a latency pass,
+`READS <n>` and `LAT <p50> <p95> <p99>` (nanoseconds per batch). `reopen/v1 open` prints
+`WORK rows <n> open_ns <ns> version <v>` instead. `reopen/v1 load` prints `DURABLE <n>` and
+waits for the driver to kill it, so `open` then reopens a store that crashed for real. The
+driver saves stdout as the row's `report` next to `workload`, `response.json` and `counts`, plus
+`PEAK_KB <kb>` from `/usr/bin/time -f 'PEAK_KB %M'`.
+`hirsel-perf run store --evidence DIR` checks the report and adds wall time, keys per second,
+p50/p95/p99 and peak RSS to the row's counters.
+
 Run it from the repository root. It launches only `hirsel`, under an Exec policy that pins the
 compiler image and names one directory per arm:
 
@@ -31,9 +48,9 @@ compiler image and names one directory per arm:
 store_bench() {
     local i
     i=$HOME/.cache/hirsel/self-host/hirsel
-    mkdir -p target/store-bench/memory target/store-bench/disk target/store-bench/omap
-    printf 'exec_v1.Policy(profiles: [("hirsel", Profile(image: "%s", sha256: "%s", argv0: "hirsel", args: [[Rest]], env: [("PATH", Fixed("/usr/bin:/bin")), ("HOME", Fixed("%s")), ("HIRSEL_MEMORY_LIMIT", Fixed("2G"))], dirs: [("memory", "%s/target/store-bench/memory"), ("disk", "%s/target/store-bench/disk"), ("omap", "%s/target/store-bench/omap")]))])\n' \
-        "$i" "$(sha256sum "$i" | cut -d' ' -f1)" "$HOME" "$PWD" "$PWD" "$PWD" > target/store-bench.exec.hdata
+    mkdir -p target/store-bench/memory target/store-bench/disk target/store-bench/read target/store-bench/omap
+    printf 'exec_v1.Policy(profiles: [("hirsel", Profile(image: "%s", sha256: "%s", argv0: "hirsel", args: [[Rest]], env: [("PATH", Fixed("/usr/bin:/bin")), ("HOME", Fixed("%s")), ("HIRSEL_MEMORY_LIMIT", Fixed("2G"))], dirs: [("memory", "%s/target/store-bench/memory"), ("disk", "%s/target/store-bench/disk"), ("read", "%s/target/store-bench/read"), ("omap", "%s/target/store-bench/omap")]))])\n' \
+        "$i" "$(sha256sum "$i" | cut -d' ' -f1)" "$HOME" "$PWD" "$PWD" "$PWD" "$PWD" > target/store-bench.exec.hdata
     "$i" build core/tools/store_bench --grant Stdin --grant Stdout --grant Stderr \
         --grant Env=PWD,HIRSEL_BENCHMARKS_DIR --grant ReadOnlyDir=/ \
         --grant "Exec=target/store-bench.exec.hdata hirsel" --dir . -o target/store-bench/prepare
@@ -41,6 +58,7 @@ store_bench() {
 }
 
 store_bench memory --profile release --host "$PWD/target/store-bench/host"
+store_bench read --profile release --host /tmp/store-bench-host
 store_bench omap --profile dev --host "$PWD/target/store-bench/host" --benchmarks ../hirsel-benchmarks
 ```
 

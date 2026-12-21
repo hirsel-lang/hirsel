@@ -1,5 +1,5 @@
-// The Store & Runner catalog: Store memory, journal and disk rows, the Metal transfer windows and
-// the keynote S4 three-engine cells. Checkbox rows belong to runners.awfy. Every row is qualified
+// The Store & Runner catalog: Store memory, journal, read and disk rows, the Metal transfer
+// windows and the keynote S4 three-engine cells. Checkbox rows belong to runners.awfy. Every row is qualified
 // only under the durable-before-client-ack contract, after a reopen that reproduces the totals.
 
 pub const ROUTE: String = "suites/sr"
@@ -100,6 +100,12 @@ pub fn rows() -> List[model.catalog.Row] {
         count("dtlb_load_misses"),
     ]
     list.push(mut out, runners.decl.row(memory, "store/r5/release", take r5))
+    for cell in read_cells() {
+        list.push(
+            mut out,
+            runners.decl.row(read_family(), "store/read/\(cell)/release", read_metrics(cell)),
+        )
+    }
     let disk = family("store-disk", "boat", ["disk"], 1800u64)
     let fsync: List[
         model.wire.MetricDecl,
@@ -124,6 +130,193 @@ pub fn rows() -> List[model.catalog.Row] {
         list.push(mut out, runners.decl.row(s4, "keynote2/\(cell)", take ms))
     }
     out
+}
+
+/// The read rows' family: the `read` arm of core/tools/store_bench on the Store memory hosts.
+fn read_family() -> runners.decl.Family {
+    family("store-read", "i9", ["pmu", "reserved-cores"], 3600u64)
+}
+
+/// Every read cell, `<workload>/<version>/<argument>...`: resident fetch_many by shape, batch
+/// and arm with a Cold control; membership against fetch and fetch_bytes across the inline and
+/// BLOB value sizes; long String keys; checkpoint cache admission; and opening after SIGKILL.
+pub fn read_cells() -> List[String] {
+    let mut out: List[String] = list.new()
+    for shape in ["fit", "large"] {
+        for batch in ["1", "4", "16", "64", "256"] {
+            list.push(mut out, "fetch-many/v1/\(shape)/\(batch)/serial")
+        }
+    }
+    for shape in ["skew", "same-leaf", "dispersed", "dup", "miss", "staged"] {
+        list.push(mut out, "fetch-many/v1/\(shape)/64/serial")
+    }
+    for batch in ["16", "64", "256"] {
+        list.push(mut out, "fetch-many/v1/cold/\(batch)/serial")
+    }
+    for size in ["16", "1000", "1040", "16384"] {
+        for op in ["member", "fetch-bytes", "fetch"] {
+            list.push(mut out, "membership/v1/\(size)/\(op)")
+        }
+    }
+    for shape in ["short", "long", "collide"] {
+        list.push(mut out, "long-key/v1/\(shape)")
+    }
+    for pattern in ["scan-hot", "reverse", "small-repeat", "mixed"] {
+        list.push(mut out, "checkpoint-cache/v1/\(pattern)")
+    }
+    list.push(mut out, "reopen/v1/open")
+    out
+}
+
+/// A read cell's bench arguments: the versioned workload, then its own arguments.
+pub fn read_argv(cell: String) -> Result[List[String], String] {
+    let mut parts: List[String] = list.new()
+    let mut at = 0u64
+    while let Some((p, next)) = string.next_split(cell, at, "/") {
+        list.push(mut parts, string.from(p))
+        at = next
+    }
+    if list.len(parts) < 3 || !list.contains(read_cells(), cell) {
+        return Error("\(cell) is not a read cell")
+    }
+    let mut out: List[String] = list.new()
+    list.push(mut out, "\(parts[0])/\(parts[1])")
+    for i in 2u64 .. list.len(parts) {
+        list.push(mut out, clone(parts[i]))
+    }
+    Ok(take out)
+}
+
+/// Clean metrics come from the bench's timed passes and the runner's peak RSS; the whole-process
+/// counters (fixture build included) are diagnostics only.
+fn read_metrics(cell: String) -> List[model.wire.MetricDecl] {
+    let mut out: List[model.wire.MetricDecl] = [runners.decl.wall_ns("wall_ns")]
+    if string.starts_with(cell, "reopen/") {
+        list.push(mut out, runners.decl.wall_ns("open_ns"))
+    } else {
+        list.push(mut out, runners.decl.rate("keys_per_s"))
+        for p in ["p50_ns", "p95_ns", "p99_ns"] {
+            list.push(mut out, runners.decl.wall_ns(p))
+        }
+    }
+    list.push(mut out, runners.decl.peak_rss())
+    list.push(mut out, runners.decl.optional(runners.decl.instructions()))
+    list.push(mut out, runners.decl.optional(runners.decl.cycles()))
+    take out
+}
+
+fn read_word(words: List[String], i: u64, line: String) -> Result[u64, String] {
+    if i >= list.len(words) {
+        return Error("read report line `\(line)` is short")
+    }
+    let v: Result[u64, ParseError] = int.parse(words[i])
+    Ok(v ?=> |_| "read report line `\(line)` has a non-number")
+}
+
+fn read_value(words: List[String], name: String, line: String) -> Result[u64, String] {
+    for i in 0u64 .. list.len(words) {
+        if words[i] == name {
+            return read_word(words, i + 1u64, line)
+        }
+    }
+    Error("read report line `\(line)` has no \(name)")
+}
+
+/// The clean metrics of one read row from its report: the bench's stdout (`DONE <digest> <ns>`,
+/// `WORK ...`, `READS <n>`, `LAT <p50> <p95> <p99>`) and the runner's `PEAK_KB <kb>`. The bench
+/// fails before WORK unless its digest matched the key oracle, so a report without WORK, with
+/// a reordered or short read log, or with unordered tails is refused.
+pub fn read_report(row: String, report: String) -> Result[List[model.wire.Metric], String] {
+    let Some(r) = declared(row) else {
+        return Error("\(row) is not a Store row")
+    }
+    if !string.starts_with(row, "store/read/") {
+        return Error("\(row) is not a read row")
+    }
+    let mut done: Option[u64] = None
+    let mut keys: Option[u64] = None
+    let mut open_ns: Option[u64] = None
+    let mut reads: Option[u64] = None
+    let mut tails: Option[(u64, u64, u64)] = None
+    let mut peak: Option[u64] = None
+    let mut at = 0u64
+    while let Some((raw, next)) = string.next_line(report, at) {
+        at = next
+        let line = string.from(string.trim(raw))
+        let mut words: List[String] = list.new()
+        let mut w = 0u64
+        while let Some((word, after)) = string.next_split(line, w, " ") {
+            list.push(mut words, string.from(word))
+            w = after
+        }
+        if list.is_empty(words) {
+            continue
+        }
+        match words[0] {
+            "DONE" => {
+                done = Some(read_word(words, 2u64, line)?)
+            },
+            "WORK" => {
+                if list.len(words) > 1u64 && words[1] == "rows" {
+                    keys = Some(read_value(words, "rows", line)?)
+                    open_ns = Some(read_value(words, "open_ns", line)?)
+                } else {
+                    keys = Some(read_value(words, "keys", line)?)
+                }
+            },
+            "READS" => {
+                reads = Some(read_word(words, 1u64, line)?)
+            },
+            "LAT" => {
+                tails = Some((
+                    read_word(words, 1u64, line)?,
+                    read_word(words, 2u64, line)?,
+                    read_word(words, 3u64, line)?,
+                ))
+            },
+            "PEAK_KB" => {
+                peak = Some(read_word(words, 1u64, line)?)
+            },
+            _ => (),
+        }
+    }
+    let (Some(ns), Some(n), Some(kb)) = (done, keys, peak) else {
+        return Error("\(row) report lacks DONE, WORK or PEAK_KB")
+    }
+    if ns == 0u64 || n == 0u64 || kb == 0u64 {
+        return Error("\(row) report has an empty timed pass")
+    }
+    let mut out: List[model.wire.Metric] = [runners.decl.whole("wall_ns", ns)]
+    if let Some(o) = open_ns {
+        list.push(mut out, runners.decl.whole("open_ns", o))
+    } else {
+        let Some((p50, p95, p99)) = tails else {
+            return Error("\(row) report lacks LAT")
+        }
+        if p50 == 0u64 || p50 > p95 || p95 > p99 {
+            return Error("\(row) report has unordered latency tails")
+        }
+        if string.starts_with(row, "store/read/fetch-many/")
+            && !string.contains(row, "/staged/")
+            && !string.contains(row, "/cold/")
+            && reads != Some(n) {
+            return Error("\(row) report logged a read count other than its \(n) keys")
+        }
+        list.push(
+            mut out,
+            runners.decl.dec("keys_per_s", runners.decl.fraction(n * 1000000000u64, ns, 3u64)),
+        )
+        list.push(mut out, runners.decl.whole("p50_ns", p50))
+        list.push(mut out, runners.decl.whole("p95_ns", p95))
+        list.push(mut out, runners.decl.whole("p99_ns", p99))
+    }
+    list.push(mut out, runners.decl.whole("peak_rss_bytes", kb * 1024u64))
+    for m in out {
+        if option.is_none(model.wire.find_decl(r.metrics, m.name)) {
+            return Error("\(row) declares no metric \(m.name)")
+        }
+    }
+    Ok(take out)
 }
 
 /// What a Store arm says it was built and run as: `backend` and `runtime` are the build
