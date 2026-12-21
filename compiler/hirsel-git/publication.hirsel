@@ -563,11 +563,6 @@ pub fn commit_index(
     allow_empty: bool,
     allow_empty_message: bool,
 ) -> Result[CommitOutcome, String] waits {
-    let dir = host.open_dir(worktree, ".git") ?=> |_| "expected a local Git worktree"
-    let mut repo = open(dir, dir)?
-    if !repo.staged_commits {
-        return Error("commit requires a worktree with basic configuration and branch reflogs")
-    }
     if string.contains(message, "\0") {
         return Error("a NUL byte in commit log message not allowed.")
     }
@@ -578,18 +573,28 @@ pub fn commit_index(
         allow_empty,
         allow_empty_message,
     )
-    let index = index_lock(repo)?
-    let outcome = lock_commit(mut repo, input)
-    finish_index(repo, take index, Ok(None))?
-    take outcome
+    with_worktree(
+        worktree,
+        scoped fn(mut repo: Repository) -> Result[CommitOutcome, String] waits {
+            lock_commit(mut repo, input)
+        },
+    )
 }
 
-fn lock_commit(mut repo: Repository, input: CommitInput) -> Result[CommitOutcome, String] waits {
-    let head_lock = host.open(repo.head, "HEAD.lock", CreateNew) ?=> |_| "cannot lock ref 'HEAD'"
+fn with_worktree[T](
+    worktree: Dir,
+    operation: scoped fn(mut repo: Repository) -> Result[T, String] waits,
+) -> Result[T, String] waits {
+    let dir = host.open_dir(worktree, ".git") ?=> |_| "expected a local Git worktree"
+    let mut repo = open(dir, dir)?
+    if !repo.worktree_ref_writes {
+        return Error("expected a worktree with basic configuration and branch reflogs")
+    }
+    let index = index_lock(repo)?
     let outcome = match host.open(repo.common, "packed-refs.lock", CreateNew) {
         Error(_) => Error("cannot acquire Git packed reference lock"),
         Ok(take guard) => {
-            let staged = commit_branch(mut repo, input)
+            let staged = operation(mut repo)
             let closed = host.close(take guard)
             if result.is_err(host.remove(repo.common, "packed-refs.lock"))
                 || result.is_err(closed) {
@@ -599,13 +604,20 @@ fn lock_commit(mut repo: Repository, input: CommitInput) -> Result[CommitOutcome
             }
         },
     }
+    finish_index(repo, take index, Ok(None))?
+    take outcome
+}
+
+fn lock_commit(mut repo: Repository, input: CommitInput) -> Result[CommitOutcome, String] waits {
+    let head_lock = host.open(repo.head, "HEAD.lock", CreateNew) ?=> |_| "cannot lock ref 'HEAD'"
+    let outcome = commit_branch(mut repo, input)
     let closed = host.close(take head_lock)
     host.remove(repo.head, "HEAD.lock") ?=> |_| "cannot release Git HEAD lock"
     closed ?=> |_| "cannot close Git HEAD lock"
     take outcome
 }
 
-fn commit_branch(mut repo: Repository, input: CommitInput) -> Result[CommitOutcome, String] waits {
+fn worktree_branch(mut repo: Repository) -> Result[String, String] waits {
     for path in [
         "commondir",
         "worktrees",
@@ -616,22 +628,33 @@ fn commit_branch(mut repo: Repository, input: CommitInput) -> Result[CommitOutco
         "rebase-apply",
         "rebase-merge",
         "sequencer",
-        "hooks/pre-commit",
-        "hooks/prepare-commit-msg",
-        "hooks/commit-msg",
-        "hooks/post-commit",
         "hooks/reference-transaction",
         "hooks/post-index-change",
     ] {
         let Error(NotFound) = host.stat(repo.common, path) else {
-            return Error("cannot commit with \(path)")
+            return Error("cannot update branch with \(path)")
         }
     }
     let Some(name) = symbolic_target(mut repo, "HEAD", false)? else {
-        return Error("cannot commit on a detached HEAD")
+        return Error("cannot update branch on a detached HEAD")
     }
     if !string.starts_with(name, "refs/heads/") {
         return Error("expected a local Git branch")
+    }
+    Ok(take name)
+}
+
+fn commit_branch(mut repo: Repository, input: CommitInput) -> Result[CommitOutcome, String] waits {
+    let name = worktree_branch(mut repo)?
+    for path in [
+        "hooks/pre-commit",
+        "hooks/prepare-commit-msg",
+        "hooks/commit-msg",
+        "hooks/post-commit",
+    ] {
+        let Error(NotFound) = host.stat(repo.common, path) else {
+            return Error("cannot commit with \(path)")
+        }
     }
     let mut packed = Some(packed_for_edit(repo, name)?)
     let parent = write_parent(repo.common, name, mut repo.write_dirs)?
@@ -728,5 +751,144 @@ fn append_log(dir: Dir, take file: HostFile, line: String) -> Result[(), String]
     synced ?=> |_| "cannot sync Git reflog"
     closed ?=> |_| "cannot close Git reflog"
     host.sync_dir(dir) ?=> |_| "cannot sync Git reflog directory"
+    Ok(())
+}
+
+pub fn switch_branch(
+    worktree: Dir,
+    branch: String,
+    create: bool,
+    committer: Signature,
+) -> Result[(), String] waits {
+    let target = "refs/heads/\(branch)"
+    if !valid_ref(target) || string.starts_with(branch, "-") || branch == "HEAD" || branch == "@" {
+        return Error("invalid Git branch name")
+    }
+    let who = signature_line(committer)?
+    with_worktree(
+        worktree,
+        scoped fn(mut repo: Repository) -> Result[(), String] waits {
+            let mut lock = host.open(repo.head, "HEAD.lock", CreateNew)
+                ?=> |_| "cannot lock ref 'HEAD'"
+            let mut held: List[(Dir, String)] = []
+            let staged = stage_switch(mut repo, target, create, who, mut lock, mut held)
+            let outcome = finish_ref(repo.head, "HEAD", "HEAD.lock", take lock, take staged, false)
+            let mut failed = false
+            for (dir, path) in held {
+                if result.is_err(host.remove(dir, path)) {
+                    failed = true
+                }
+            }
+            if failed {
+                return Error("cannot release Git branch lock")
+            }
+            let _ = outcome?
+            Ok(())
+        },
+    )
+}
+
+fn hold_branch(
+    mut repo: Repository,
+    name: String,
+    mut held: List[(Dir, String)],
+) -> Result[Dir, String] waits {
+    let parent = write_parent(repo.common, name, mut repo.write_dirs)?
+    let lock = "\(std.path.name(name)).lock"
+    let file = host.open(parent, lock, CreateNew) ?=> |_| "cannot lock ref '\(name)'"
+    list.push(mut held, (parent, take lock))
+    host.close(take file) ?=> |_| "cannot close Git branch lock"
+    Ok(parent)
+}
+
+fn stage_switch(
+    mut repo: Repository,
+    target: String,
+    create: bool,
+    who: String,
+    mut lock: HostFile,
+    mut held: List[(Dir, String)],
+) -> Result[Publication, String] waits {
+    let current = worktree_branch(mut repo)?
+    let Error(NotFound) = host.stat(repo.common, "hooks/post-checkout") else {
+        return Error("cannot switch with hooks/post-checkout")
+    }
+    let old_name = option.unwrap(string.strip_prefix(current, "refs/heads/"))
+    let new_name = option.unwrap(string.strip_prefix(target, "refs/heads/"))
+    let mut packed = Some(packed_for_edit(repo, target)?)
+    if !create && direct_from(repo, target, mut packed)? == None {
+        return Error("invalid reference: \(new_name)")
+    }
+    for path in ["logs/HEAD", "logs/\(target)"] {
+        match host.stat(repo.common, path) {
+            Ok(Stat(kind: File, ..)) | Error(NotFound) => (),
+            _ => return Error("cannot write Git \(path)"),
+        }
+    }
+    let parent = hold_branch(mut repo, target, mut held)?
+    if current != target {
+        let _ = hold_branch(mut repo, current, mut held)?
+    }
+    let source = direct_from(repo, current, mut packed)?
+    let destination = direct_from(repo, target, mut packed)?
+    if create && destination != None {
+        return Error("a branch named '\(new_name)' already exists")
+    }
+    if !create && destination == None {
+        return Error("invalid reference: \(new_name)")
+    }
+    if ref_value(repo, "refs/tags/\(new_name)", mut packed)? != None {
+        return Error("ambiguous Git branch name")
+    }
+    for row in staged(repo)? {
+        if row.stage != 0 {
+            return Error("unmerged Git index")
+        }
+    }
+    let Some(from) = view source else {
+        if !create {
+            return Error("switch from unborn branch requires a new branch")
+        }
+        write_ref_line(mut lock, "ref: \(target)")?
+        return Ok(Applied)
+    }
+    let base = pinned(mut repo, from)?
+    let to = option.unwrap_or(take destination, clone(from))
+    if to != from && pinned(mut repo, to)?.tree != base.tree {
+        return Error("switch would change worktree files")
+    }
+    check_commit_input(mut repo, base.tree, Tree)?
+    let before = object.hex(from)
+    let after = object.hex(to)
+    let line = "\(before) \(after) \(who)\tcheckout: moving from \(old_name) to \(new_name)\n"
+    write_ref_line(mut lock, "ref: \(target)")?
+    let logs = write_parent(repo.common, "logs/HEAD", mut repo.write_dirs)?
+    let head_file = host.open(logs, "HEAD", Append) ?=> |_| "cannot open Git HEAD reflog"
+    if create {
+        let created = create_branch(mut repo, parent, target, after, who)
+        if let Error(why) = created {
+            let _ = host.close(take head_file)
+            return Error(clone(why))
+        }
+    }
+    append_log(logs, take head_file, line)?
+    Ok(Applied)
+}
+
+fn create_branch(
+    mut repo: Repository,
+    parent: Dir,
+    target: String,
+    id: String,
+    who: String,
+) -> Result[(), String] waits {
+    let path = "logs/\(target)"
+    let logs = write_parent(repo.common, path, mut repo.write_dirs)?
+    let leaf = std.path.name(target)
+    let file = host.open(logs, leaf, Append) ?=> |_| "cannot open Git branch reflog"
+    let mut zero = string.new()
+    string.push_repeat(mut zero, "0", repo.width * 2)
+    append_log(logs, take file, "\(zero) \(id) \(who)\tbranch: Created from HEAD\n")?
+    std.file.replace(parent, leaf, string.as_bytes("\(id)\n")) ?=> |_| "cannot create Git branch"
     Ok(())
 }
