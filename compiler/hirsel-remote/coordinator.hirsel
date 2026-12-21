@@ -1,0 +1,314 @@
+pub const SESSION_ROUTE: String = "/v1/compute/session"
+
+pub const RUN_ROUTE: String = "/v1/compute/run"
+
+pub const SESSION_TYPE: String = "application/vnd.hirsel.compute-session.v1"
+
+pub const SOURCE_TYPE: String = "application/octet-stream"
+
+const REPLY_LIMIT: u64 = 1048576
+
+pub const RESULT_LIMIT: u64 = 65472
+
+pub type Descriptor = compute.session.Descriptor
+
+pub type Policy = compute.dispatcher.ReleasePolicy
+
+pub type Binding: send {
+    caller: String,
+    principal: String,
+    compiler: String,
+    kit: String,
+    target: String,
+    identity: String,
+    profile: String,
+    trust: String,
+    audience: String,
+    isolation: String,
+}
+
+/// What the action may touch. Only a proven, grant-free, deterministic action
+/// that publishes nothing may be repeated.
+pub type Effects: send {
+    grants: List[String],
+    single_handle: bool,
+    deterministic: bool,
+    proven: bool,
+    publishes: bool,
+}
+
+pub fn policy(e: Effects) -> Policy {
+    let mut net = e.publishes
+    for grant in e.grants {
+        if string.starts_with(grant, "Net") {
+            net = true
+        }
+    }
+    compute.dispatcher.ReleasePolicy(
+        no_grants: list.is_empty(e.grants),
+        deterministic: e.deterministic,
+        tolerates_duplicates: e.proven && !e.publishes,
+        sinks_deduplicate: false,
+        single_handle: e.single_handle,
+        has_net: net,
+    )
+}
+
+pub fn grants(names: List[String]) -> Result[Bytes, String] {
+    let mut sorted = clone(names)
+    list.sort_stable(
+        mut sorted,
+        scoped fn(a: String, b: String) -> Order {
+            order.compare(a, b)
+        },
+    )
+    let mut out: Bytes = []
+    for i in 0u64 .. list.len(sorted) {
+        let name = sorted[i]
+        if string.is_empty(name) || string.contains(name, "\n") {
+            return Error("invalid grant")
+        }
+        if i > 0 && sorted[i - 1] == name {
+            continue
+        }
+        list.append(mut out, string.as_bytes(name))
+        list.push(mut out, b'\n')
+    }
+    Ok(take out)
+}
+
+fn requests() -> std.codec.Codec[compute.session.Request] {
+    std.codec.of()
+}
+
+fn action(d: Descriptor) -> Result[String, String] {
+    let mut anonymous = clone(d)
+    anonymous.action = ""
+    anonymous.caller = ""
+    anonymous.principal = ""
+    anonymous.attempt = ""
+    let framed = compute.session.frame(requests(), Declare(take anonymous))
+        ?=> |_| "declaration exceeds the session frame"
+    let mut scope = clone(string.as_bytes("hirsel.compute.action.v1\n"))
+    list.append(mut scope, framed)
+    Ok(std.sha256.hex(scope))
+}
+
+pub fn declaration(
+    b: Binding,
+    attempt: String,
+    role: compute.session.Role,
+    e: Effects,
+    options: Bytes,
+    source: Bytes,
+    output_bytes: u64,
+) -> Result[(Descriptor, Policy), String] {
+    if !wire.hex(attempt, 32) || list.is_empty(source) || output_bytes == 0 {
+        return Error("invalid attempt")
+    }
+    let rules = policy(e)
+    let mut d = compute.session.Descriptor(
+        action: "",
+        caller: clone(b.caller),
+        principal: clone(b.principal),
+        attempt: clone(attempt),
+        role,
+        compiler: clone(b.compiler),
+        kit: clone(b.kit),
+        target: clone(b.target),
+        identity: clone(b.identity),
+        profile: clone(b.profile),
+        grants: grants(e.grants)?,
+        trust: clone(b.trust),
+        audience: clone(b.audience),
+        options: clone(options),
+        source: std.sha256.hex(source),
+        isolation: clone(b.isolation),
+        input_bytes: list.len(source),
+        output_bytes,
+        retry: compute.dispatcher.classify(rules),
+    )
+    d.action = action(d)?
+    compute.session.authorize(Declare(clone(d)), d, b.caller, b.principal, rules)
+        ?=> |_| "incomplete declaration"
+    Ok((take d, rules))
+}
+
+fn binding(d: Descriptor) -> Result[Bytes, Refusal] {
+    let framed = compute.session.frame(requests(), Declare(clone(d)))
+        ?=> |_| Invalid("declaration exceeds the session frame")
+    let mut scope = clone(string.as_bytes("hirsel.compute.terminal.v1\n"))
+    list.append(mut scope, framed)
+    let hash = std.sha256.hash(scope)
+    Ok(clone(bytebuf.view_inline(hash, 0, 32)))
+}
+
+/// The coordinator's terminal bytes: the declaration binding, then the result.
+pub fn receipt(d: Descriptor, result: Bytes) -> Result[Bytes, Refusal] {
+    let mut out = binding(d)?
+    list.append(mut out, result)
+    Ok(take out)
+}
+
+fn verified(d: Descriptor, data: Bytes) -> Result[Bytes, Refusal] {
+    if list.len(data) < 32 || list.slice(data, 0, 32) != binding(d)? {
+        return Error(Invalid("terminal result is not bound to this declaration"))
+    }
+    let result = list.slice(data, 32, list.len(data))
+    if list.len(result) > d.output_bytes || d.role == Build && !list.is_empty(result) {
+        return Error(Invalid("terminal result exceeds its declared bound"))
+    }
+    Ok(clone(result))
+}
+
+fn refused(r: compute.protocol.Refusal) -> Refusal {
+    match r {
+        Capacity | Limit => Unavailable("coordinator has no capacity"),
+        _ => Invalid("coordinator refused the declaration"),
+    }
+}
+
+fn token(value: String) -> bool {
+    if string.is_empty(value) || string.byte_len(value) > 128 {
+        return false
+    }
+    for ch in string.as_bytes(value) {
+        if ch < 0x21 || ch > 0x7e {
+            return false
+        }
+    }
+    true
+}
+
+fn undecided() -> Refusal {
+    Unavailable("attempt custody is undecided")
+}
+
+fn events(
+    c: std.codec.Codec[compute.session.Event],
+    body: Bytes,
+) -> Result[compute.session.Event, Refusal] {
+    let mut at = 0u64
+    while at < list.len(body) {
+        let rest = list.slice(body, at, list.len(body))
+        let Some(
+            (take event, used),
+        ) = compute.session.read(c, rest) ?=> |_| Invalid("malformed coordinator event") else {
+            return Error(Invalid("truncated coordinator event"))
+        }
+        at += used
+        if let Queued = event {
+            continue
+        }
+        if at != list.len(body) {
+            return Error(Invalid("coordinator sent events after a decision"))
+        }
+        return Ok(take event)
+    }
+    Error(Invalid("coordinator sent no decision"))
+}
+
+fn decision(reply: Response) -> Result[compute.session.Event, Refusal] {
+    if reply.status != 200 {
+        return Error(rejected(reply.status))
+    }
+    events(std.codec.of(), reply.body)
+}
+
+fn settle(d: Descriptor, event: compute.session.Event) -> Result[Bytes, Refusal] {
+    match event {
+        Terminal(data) => verified(d, data),
+        Rejected(why) => Error(refused(why)),
+        Undecided => Error(undecided()),
+        Queued | Placed(_) => Error(Invalid("coordinator answered out of order")),
+    }
+}
+
+fn post(
+    s: Session,
+    request: compute.session.Request,
+) -> Result[Result[Response, String], Refusal] waits {
+    let framed = compute.session.frame(requests(), request)
+        ?=> |_| Invalid("declaration exceeds the session frame")
+    Ok(exchange(
+        s.net,
+        s.clock,
+        s.peer,
+        "POST",
+        SESSION_ROUTE,
+        [("content-type", SESSION_TYPE)],
+        framed,
+        REPLY_LIMIT,
+        s.deadline,
+    ))
+}
+
+/// The single recovery lookup. A loss is never turned into a fresh execution.
+fn recover(s: Session, d: Descriptor) -> Result[Bytes, Refusal] waits {
+    let status: compute.session.Request = Status(
+        clone(d.caller),
+        clone(d.principal),
+        clone(d.attempt),
+    )
+    let Ok(reply) = post(s, status)? else {
+        return Error(undecided())
+    }
+    match decision(reply)? {
+        Queued | Placed(_) => Error(undecided()),
+        event => settle(d, event),
+    }
+}
+
+/// Declares one action to the coordinator and uploads its source only to the
+/// pinned worker run. The answer is the verified result.
+pub fn run(
+    s: Session,
+    d: Descriptor,
+    rules: Policy,
+    source: Bytes,
+) -> Result[Bytes, Refusal] waits {
+    if list.len(source) != d.input_bytes || std.sha256.hex(source) != d.source {
+        return Error(Invalid("source does not match its declaration"))
+    }
+    compute.session.authorize(Declare(clone(d)), d, d.caller, d.principal, rules)
+        ?=> |_| Invalid("incomplete declaration")
+    let Ok(opened) = post(s, Declare(clone(d)))? else {
+        return recover(s, d)
+    }
+    let pin = match decision(opened)? {
+        Placed(pin) => pin,
+        event => return settle(d, event),
+    }
+    if !compute.session.digest(pin.generation) || !token(pin.worker) || !token(pin.run) {
+        return Error(Invalid("coordinator placed the attempt on an invalid pin"))
+    }
+    let fields: List[
+        (String, String),
+    ] = [
+        ("content-type", SOURCE_TYPE),
+        ("hirsel-action", clone(d.action)),
+        ("hirsel-attempt", clone(d.attempt)),
+        ("hirsel-worker", clone(pin.worker)),
+        ("hirsel-run", clone(pin.run)),
+        ("hirsel-generation", clone(pin.generation)),
+    ]
+    let Ok(
+        answer,
+    ) = exchange(
+        s.net,
+        s.clock,
+        s.peer,
+        "PUT",
+        RUN_ROUTE,
+        fields,
+        source,
+        REPLY_LIMIT,
+        s.deadline,
+    ) else {
+        return recover(s, d)
+    }
+    if answer.status >= 502 && answer.status <= 504 {
+        return recover(s, d)
+    }
+    settle(d, decision(answer)?)
+}

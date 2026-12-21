@@ -1,6 +1,6 @@
 // HIRRELQ v1 carries compiler, effective plan and captured action digests and
 // the transfer ceiling, then optionally the options length, options and capture.
-// A miss whose snapshot fits HIRSNAP v1 is built by the builder and read back.
+// A miss whose snapshot fits HIRSNAP v1 is declared to the coordinator and read back.
 // A miss writes nothing; a hit writes the verified image. A declined attempt is
 // unavailable, so the driver falls back to the partition path.
 pub type ReleaseRoute = DepotOnly | WithBuilder(u64)
@@ -33,6 +33,57 @@ pub fn release_route(
         112
     }
     Ok(WithBuilder(split))
+}
+
+fn coordinator(
+    d: Dir,
+    n: Net,
+    c: Clock,
+    token: Secret[Bytes],
+    origin: String,
+    identity: String,
+) -> Result[(remote.client.Session, remote.client.Binding), remote.client.Refusal] waits {
+    let session = remote.fleet.session(d, n, c, token, "compute") ?=> |why| Invalid(clone(why))
+    let audience = "https://\(session.peer.authority)"
+    if !string.is_empty(origin) && origin != audience {
+        return Error(Invalid("origin does not match the authorized endpoint"))
+    }
+    let setting = scoped fn(name: String) -> Result[String, remote.client.Refusal] waits {
+        Ok(remote.fleet.setting(d, name) ?=> |why| Invalid(clone(why)))
+    }
+    let compiler = setting("compiler")?
+    let kit = setting("kit")?
+    if !remote.wire.hex(identity, 64)
+        || !remote.wire.hex(compiler, 64)
+        || !remote.wire.hex(kit, 64) {
+        return Error(Invalid("invalid identity"))
+    }
+    let mut roots: Bytes = []
+    std.file.read_bounded(d, mut roots, "roots.pem", 1048576)
+        ?=> |_| Invalid("cannot read roots.pem")
+    let binding = remote.client.Binding(
+        caller: setting("caller")?,
+        principal: setting("principal")?,
+        compiler: take compiler,
+        kit: take kit,
+        target: "x86_64-unknown-linux-gnu",
+        identity: clone(identity),
+        profile: setting("profile")?,
+        trust: std.sha256.hex(roots),
+        audience: take audience,
+        isolation: setting("isolation")?,
+    )
+    Ok((take session, take binding))
+}
+
+fn attempt_id(r: Random) -> String {
+    let mut nonce: Bytes = list.with_capacity(16)
+    host.random(r, mut nonce)
+    std.hex.encode(nonce)
+}
+
+fn effects(deterministic: bool, publishes: bool) -> remote.client.Effects {
+    remote.client.Effects(grants: [], single_handle: false, deterministic, proven: false, publishes)
 }
 
 fn release(
@@ -68,14 +119,7 @@ fn release(
     let audience = std.hex.decode_string(audience) ?=> |_| Invalid("invalid release.audience")
     let submission = match route {
         DepotOnly => None,
-        WithBuilder(split) => {
-            let session = remote.fleet.session(d, n, c, builder, "build")
-                ?=> |why| Invalid(clone(why))
-            if !string.is_empty(origin) && origin != "https://\(session.peer.authority)" {
-                return Error(Invalid("origin does not match the authorized endpoint"))
-            }
-            Some((take session, split))
-        },
+        WithBuilder(split) => Some((coordinator(d, n, c, builder, origin, identity)?, split)),
     }
     let depot = remote.fleet.session(d, n, c, cache, "depot") ?=> |why| Invalid(clone(why))
     let trust = remote.fleet.ReleaseTrust(
@@ -97,7 +141,7 @@ fn release(
     )
     let action = remote.fleet.release_action(trust, query) ?=> |why| Invalid(clone(why))
     let mut found = remote.fleet.lookup_release(depot, action) ?=> |why| Unavailable(clone(why))
-    if let Some((session, split)) = view submission && option.is_none(found) {
+    if let Some(((session, binding), split)) = view submission && option.is_none(found) {
         let size = list.len(raw)
         let options = list.slice(raw, order.min(size, 120), split)
         let capture = list.slice(raw, split, size)
@@ -107,13 +151,25 @@ fn release(
             && list.len(capture) > 0
             && remote.fleet.MANIFEST_SIZE + list.len(options) + list.len(capture)
                 <= order.min(limit, remote.fleet.SNAPSHOT_LIMIT) {
-            let attempt = remote.client.release_attempt(session, r, trust, limit, options, capture)
-            if let Error(
-                Invalid(why),
-            ) = attempt && string.starts_with(why, "attempt refused (HTTP ") {
-                return Error(Unavailable(clone(why)))
-            }
-            let _ = attempt?
+            let manifest = remote.fleet.snapshot_manifest(trust, limit, options, capture)
+                ?=> |why| Invalid(clone(why))
+            let mut source = clone(manifest)
+            list.append(mut source, options)
+            list.append(mut source, capture)
+            let (
+                declared,
+                rules,
+            ) = remote.client.declaration(
+                binding,
+                attempt_id(r),
+                Build,
+                effects(true, true),
+                manifest,
+                source,
+                limit,
+            )
+                ?=> |why| Invalid(clone(why))
+            let _ = remote.client.run(session, declared, rules, source)?
             found = remote.fleet.lookup_release(depot, action) ?=> |why| Unavailable(clone(why))
             if option.is_none(found) {
                 return Error(Invalid("builder completed without publishing the release"))
@@ -165,37 +221,50 @@ fn run(
     } else {
         secret.share(builder)
     }
-    let session = remote.fleet.session(d, n, c, token, role) ?=> |why| Invalid(clone(why))
-    if !string.is_empty(origin) && origin != "https://\(session.peer.authority)" {
-        return Error(Invalid("origin does not match the authorized endpoint"))
-    }
-    let compiler = remote.fleet.setting(d, "compiler") ?=> |why| Invalid(clone(why))
     let identity = remote.fleet.setting(d, "\(role).key") ?=> |why| Invalid(clone(why))
-    if !remote.wire.hex(identity, 64) || !remote.wire.hex(compiler, 64) {
-        return Error(Invalid("invalid identity"))
-    }
-    let w = remote.attempts.Worker(
-        role: kind,
-        compiler: clone(compiler),
-        target: "x86_64-unknown-linux-gnu",
-        identity: clone(identity),
-    )
+    let (session, binding) = coordinator(d, n, c, token, origin, identity)?
     let raw = remote.fleet.input(i, remote.attempts.input_limit(kind)) ?=> |why| Invalid(clone(why))
-    if !remote.fleet.request_matches(raw, compiler, kind) {
+    if !remote.fleet.request_matches(raw, binding.compiler, kind) {
         return Error(Invalid("wrong request identity"))
     }
     if kind == Test {
-        return remote.client.attempt(session, r, w, raw)
+        let (
+            declared,
+            rules,
+        ) = remote.client.declaration(
+            binding,
+            attempt_id(r),
+            Test,
+            effects(false, false),
+            [],
+            raw,
+            remote.client.RESULT_LIMIT,
+        )
+            ?=> |why| Invalid(clone(why))
+        return remote.client.run(session, declared, rules, raw)
     }
     let signer = std.hex.decode_string(identity) ?=> |_| Invalid("invalid builder")
-    let (scope, name) = remote.fleet.batch(raw, compiler) ?=> |why| Invalid(clone(why))
+    let (scope, name) = remote.fleet.batch(raw, binding.compiler) ?=> |why| Invalid(clone(why))
     let depot = remote.fleet.session(d, n, c, cache, "depot") ?=> |why| Invalid(clone(why))
     if let Some(
         take hit,
     ) = remote.client.lookup(depot, signer, scope, name) ?=> |why| Unavailable(clone(why)) {
         return Ok(take hit)
     }
-    let _ = remote.client.attempt(session, r, w, raw)?
+    let (
+        declared,
+        rules,
+    ) = remote.client.declaration(
+        binding,
+        attempt_id(r),
+        Build,
+        effects(true, true),
+        [],
+        raw,
+        remote.fleet.MAX_RECORD,
+    )
+        ?=> |why| Invalid(clone(why))
+    let _ = remote.client.run(session, declared, rules, raw)?
     let Some(
         take result,
     ) = remote.client.lookup(depot, signer, scope, name) ?=> |why| Unavailable(clone(why)) else {

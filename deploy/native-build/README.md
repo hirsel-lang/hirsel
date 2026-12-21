@@ -1,6 +1,6 @@
 # Native build services
 
-Review the two hosted Programs from the checkout root. Choose a new output
+Review the hosted Depot Program from the checkout root. Choose a new output
 path for each archive.
 
 ```sh
@@ -13,22 +13,19 @@ hirsel inspect native-build.hpkg --json
 | Hosted Program | Package | TCP listener |
 | --- | --- | --- |
 | depot | hirsel-depot-server | 0.0.0.0:17443 |
-| executor | hirsel-executor | 0.0.0.0:17444 |
 
-Check both keys under `release.roots`, their `Host` declarations with
-`program: true` in `provenance`, and the two `connect.exports` rows.
-The deployment manifests request grants for the kit sources linked under
+Check its key under `release.roots`, its `Host` declaration with
+`program: true` in `provenance`, and its `connect.exports` row.
+The deployment manifest requests grants for the kit sources linked under
 `src/`. Pack from the checkout root so those links resolve. For standalone
 package checks, first materialize the workspace with its links dereferenced.
-Offline planning leaves the two recipe bindings and Executor's Exec approval
-to the operator. Archive review grants no permission to start a process.
+Offline planning leaves the recipe binding to the operator. Archive review grants no permission to start a process.
 
-Both sockets listen on all IPv4 interfaces. Each `0.0.0.0/0` listen rule
+The socket listens on all IPv4 interfaces. The `0.0.0.0/0` listen rule
 allows only its service port. Restrict ingress to authorized private peers
 before startup. For a single-interface deployment set the App address,
 a matching /32 Net rule and `LISTEN_IP` together. Give clients a
-routable address and pin the TLS name independently. Assign each executor
-host either the build or the test role.
+routable address and pin the TLS name independently.
 
 ## Storage before startup
 
@@ -42,11 +39,11 @@ Use a filesystem quota, monitor free bytes and inodes and stop admission
 before the volume fills. Preserve the exclusive lock, catalogs and referenced
 packs together.
 
-Set `WORK_BYTES` to `134217728` (128 MiB) for both services. This bounds a
+Set `WORK_BYTES` to `134217728` (128 MiB). This bounds a
 single transfer and the Depot's individual object reads. The allowed range
 is 1 through 268435456 bytes. It neither reserves disk nor limits accumulated
 packs. Keep the root filesystem budget below 20 GiB by placing Depot state,
-persistent executor attempt directories and kit staging on data volumes.
+launcher state and kit staging on data volumes.
 Bound logs separately. The worker's per-attempt tmpfs uses memory.
 
 ## Operator inputs
@@ -70,15 +67,19 @@ Use lowercase hex throughout.
   Scope the Depot token to `tls_send(DEPOT_NAME)`, pin the trust bundle in
   the Net TLS rule and allow only the Depot socket. The test publisher
   validates the request-bound result without writing a build record.
-* The remote client needs `compiler`, `roots.pem`, numeric `.addr` files
-  including ports and DNS `.name` files for `depot`, `build` and `test`,
-  plus `build.key` and `test.key` containing the corresponding public keys.
-  Grant separate `builder`, `tester` and `cache` tokens, each restricted to its
-  peer with `tls_send`. Match Connect and TLS rules to the addresses, names,
-  ports and SHA-256 of the roots file. Keep all private material outside the
-  workspace and the worker kit.
+* The remote client talks to one Compute coordinator and the Depot. It needs
+  `compiler`, `kit`, `caller`, `principal`, `profile`, `isolation`,
+  `roots.pem`, numeric `.addr` files including ports and DNS `.name` files
+  for `compute` and `depot`, plus `build.key` and `test.key` containing the
+  builder and tester public keys. Grant separate `builder`, `tester` and
+  `cache` tokens, each restricted to its peer with `tls_send`. Match Connect
+  and TLS rules to the addresses, names, ports and SHA-256 of the roots file.
+  Keep all private material outside the workspace and the worker kit.
+* The client declares each action once, sends its source only to the pinned
+  worker run, and makes at most one `Status` lookup when custody is lost.
+  An undecided custody exits as unavailable and is never retried.
 
 Before enabling traffic, submit a fresh grant-free build, link and run its
-signed result, then repeat with the builder stopped to check the Depot read.
-Run a selected test and check its executed count. Verify a different token
-gets HTTP 401 with no new attempt or Depot object.
+signed result, then repeat with the coordinator stopped to check the Depot
+read. Run a selected test and check its executed count. Verify a different
+token gets HTTP 401 with no new attempt or Depot object.

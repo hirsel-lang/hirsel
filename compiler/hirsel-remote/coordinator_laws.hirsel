@@ -1,0 +1,389 @@
+fn effects(grants: List[String], single_handle: bool, publishes: bool) -> Effects {
+    Effects(grants: clone(grants), single_handle, deterministic: true, proven: true, publishes)
+}
+
+@test
+fn comp4_net_or_single_handle_forces_effectful_retry() {
+    let cases: List[
+        (Effects, compute.protocol.RetryClass),
+    ] = [
+        (effects([], false, false), Pure),
+        (effects(["Net(Connect)"], false, false), Effectful),
+        (effects(["Dir(\".\")", "NetTls"], false, false), Effectful),
+        (effects([], true, false), Effectful),
+        (effects([], false, true), Effectful),
+        (effects(["Dir(\".\")"], false, false), Effectful),
+        (
+            Effects(
+                grants: [],
+                single_handle: false,
+                deterministic: true,
+                proven: false,
+                publishes: false,
+            ),
+            Effectful,
+        ),
+    ]
+    for (e, want) in cases {
+        assert(compute.dispatcher.classify(policy(e)) == want)
+    }
+}
+
+fn binding_for(caller: String) -> Binding {
+    Binding(
+        caller: clone(caller),
+        principal: std.sha256.hex(b"principal"),
+        compiler: std.sha256.hex(b"compiler"),
+        kit: std.sha256.hex(b"kit"),
+        target: "x86_64-unknown-linux-gnu",
+        identity: std.sha256.hex(b"identity"),
+        profile: "release",
+        trust: std.sha256.hex(b"roots"),
+        audience: "https://authority",
+        isolation: "approved",
+    )
+}
+
+@test
+fn a_declaration_binds_its_retry_class_and_exact_source() {
+    let attempt = "0123456789abcdef0123456789abcdef"
+    let Ok(
+        (d, rules),
+    ) = declaration(
+        binding_for("ci"),
+        attempt,
+        Test,
+        effects(["Net(Connect)"], false, false),
+        [],
+        b"source",
+        64,
+    ) else {
+        fail("declaration refused")
+    }
+    assert(d.retry == Effectful)
+    assert(d.source == std.sha256.hex(b"source") && d.input_bytes == 6)
+    assert(compute.session.authorize(Declare(clone(d)), d, "ci", d.principal, rules) == Ok(()))
+    let mut relabeled = clone(d)
+    relabeled.retry = Pure
+    assert(
+        compute.session.authorize(Declare(clone(relabeled)), relabeled, "ci", d.principal, rules)
+            != Ok(()),
+    )
+    let Ok(
+        (other, _),
+    ) = declaration(
+        binding_for("ci"),
+        attempt,
+        Test,
+        effects(["Net(Connect)"], false, false),
+        [],
+        b"Source",
+        64,
+    ) else {
+        fail("declaration refused")
+    }
+    assert(other.action != d.action)
+    let Error(
+        short,
+    ) = declaration(
+        binding_for("ci"),
+        "0123",
+        Test,
+        effects([], false, false),
+        [],
+        b"source",
+        64,
+    ) else {
+        fail("accepted a short attempt")
+    }
+    assert(short == "invalid attempt")
+    let Error(
+        empty,
+    ) = declaration(binding_for("ci"), attempt, Test, effects([], false, false), [], [], 64) else {
+        fail("accepted an empty source")
+    }
+    assert(empty == "invalid attempt")
+}
+
+type Step {
+    method: String,
+    path: String,
+    status: u16,
+    body: Bytes,
+}
+
+type Attempt: send {
+    s: Session,
+    d: Descriptor,
+    rules: Policy,
+    source: Bytes,
+}
+
+fn attempt_once(take job: Attempt) -> Result[Bytes, String] waits {
+    match run(job.s, job.d, job.rules, job.source) {
+        Ok(data) => Ok(data),
+        Error(Unavailable(why)) => Error("unavailable: \(why)"),
+        Error(Invalid(why)) => Error("invalid: \(why)"),
+    }
+}
+
+type Coordinator {
+    n: Net,
+    clock: Clock,
+    tasks: Tasks,
+    roots: Bytes,
+    tls: std.https.Server,
+    access: wire.Access,
+}
+
+fn stream(list_of: List[compute.session.Event]) -> Bytes {
+    let mut out: Bytes = []
+    for event in list_of {
+        list.append(mut out, result.unwrap(compute.session.frame(std.codec.of(), event)))
+    }
+    take out
+}
+
+fn expected(
+    step: Step,
+    d: Descriptor,
+    pin: compute.session.Pin,
+    source: Bytes,
+    req: wire.Request,
+) -> bool {
+    if req.method != step.method || req.path != step.path {
+        return false
+    }
+    if req.method == "PUT" {
+        return req.body == source
+            && map.get(req.fields, "hirsel-action") == Some(view d.action)
+            && map.get(req.fields, "hirsel-attempt") == Some(view d.attempt)
+            && map.get(req.fields, "hirsel-worker") == Some(view pin.worker)
+            && map.get(req.fields, "hirsel-run") == Some(view pin.run)
+            && map.get(req.fields, "hirsel-generation") == Some(view pin.generation)
+    }
+    let Ok(Some((take request, used))) = compute.session.read(requests(), req.body) else {
+        return false
+    }
+    if used != list.len(req.body) {
+        return false
+    }
+    match request {
+        Declare(declared) => {
+            let Ok(got) = compute.session.frame(requests(), Declare(clone(declared))) else {
+                return false
+            }
+            let Ok(want) = compute.session.frame(requests(), Declare(clone(d))) else {
+                return false
+            }
+            got == want
+        },
+        Status(
+            caller,
+            principal,
+            attempt,
+        ) => caller == d.caller && principal == d.principal && attempt == d.attempt,
+    }
+}
+
+// Serves `script` one connection per step, then requires that the client opened no other.
+fn serve(
+    site: Coordinator,
+    d: Descriptor,
+    rules: Policy,
+    pin: compute.session.Pin,
+    source: Bytes,
+    script: List[Step],
+) -> Result[Result[Bytes, String], String] waits {
+    let (take owned, address) = host.listen(site.n, std.net.localhost(0), 4) ?=> |_| "cannot listen"
+    let mut listener = take owned
+    let token = secret.seal(b"test-bearer", "tls_send(edge.test)") ?=> |_| "cannot bind token"
+    let peer = Endpoint(
+        source_audience: None,
+        address,
+        authority: "edge.test:\(address.port)",
+        name: "edge.test",
+        trust: Roots(clone(site.roots)),
+        token: take token,
+    )
+    let deadline = std.clock.deadline_after_ms(host.mono_ns(site.clock), 5000)
+    let job = Attempt(
+        s: Session(net: site.n, clock: site.clock, peer: take peer, limit: 1048576, deadline),
+        d: clone(d),
+        rules,
+        source: clone(source),
+    )
+    let worker = task.spawn(site.tasks, bytes 16777216, take job, attempt_once)
+    for step in script {
+        let (
+            take socket,
+            _,
+        ) = host.accept(mut listener, At(site.clock, deadline)) ?=> |_| "accept failed"
+        wire.serve_one(
+            take socket,
+            site.tls,
+            site.access,
+            1048576,
+            site.clock,
+            scoped fn(req: wire.Request, _length: u64) -> Result[(), u16] {
+                if req.method != step.method || req.path != step.path {
+                    return Error(409)
+                }
+                Ok(())
+            },
+            scoped fn(req: wire.Request) -> Result[wire.Reply, u16] waits {
+                if !expected(step, d, pin, source, req) {
+                    return Error(409)
+                }
+                Ok(wire.Reply(status: step.status, headers: [], body: clone(step.body)))
+            },
+        )?
+    }
+    let outcome = task.join(take worker) ?=> |_| "client stopped"
+    let quiet = At(site.clock, std.clock.deadline_after_ms(host.mono_ns(site.clock), 200))
+    if let Ok(_) = host.accept(mut listener, quiet) {
+        return Error("client opened an unscripted connection")
+    }
+    Ok(outcome)
+}
+
+fn declare_step(status: u16, take body: Bytes) -> Step {
+    Step(method: "POST", path: SESSION_ROUTE, status, body)
+}
+
+fn run_step(status: u16, take body: Bytes) -> Step {
+    Step(method: "PUT", path: RUN_ROUTE, status, body)
+}
+
+@test
+fn coordinator_session(n: Net, clock: Clock, tasks: Tasks, r: Random) -> Result[(), String] waits {
+    let mut ca = result
+        .unwrap(std.https.run_ca(
+        provide.random(9049),
+        "edge law CA",
+        option.unwrap(std.time.from_unix_ms(0)),
+        option.unwrap(std.time.from_unix_ms(4102444800000)),
+    ))
+    let mut roots: Bytes = []
+    std.https.push_roots(mut roots, ca)
+    let cert = result.unwrap(std.https.issue(mut ca, r, "edge.test", [Dns("edge.test")]))
+    let site = Coordinator(
+        n,
+        clock,
+        tasks,
+        roots: take roots,
+        tls: option.unwrap(std.https.server([take cert])),
+        access: wire.access(result.unwrap(secret.seal(b"test-bearer", "mac")))?,
+    )
+    let source = b"check this unit"
+    let Ok(
+        (d, rules),
+    ) = declaration(
+        binding_for("ci"),
+        "0123456789abcdef0123456789abcdef",
+        Test,
+        effects([], false, false),
+        [],
+        source,
+        64,
+    ) else {
+        return Error("declaration refused")
+    }
+    let Ok(
+        (stranger, _),
+    ) = declaration(
+        binding_for("other"),
+        "0123456789abcdef0123456789abcdef",
+        Test,
+        effects([], false, false),
+        [],
+        source,
+        64,
+    ) else {
+        return Error("declaration refused")
+    }
+    let pin = compute.session.Pin(
+        worker: "w-1",
+        run: "r-7",
+        generation: std.sha256.hex(b"generation"),
+    )
+    let placed = stream([Queued, Queued, Placed(clone(pin))])
+    let done = stream([Terminal(result.unwrap(receipt(d, b"passed")))])
+
+    // A denied declaration ends the attempt before any source byte leaves.
+    let denied = serve(
+        site,
+        d,
+        rules,
+        pin,
+        source,
+        [declare_step(200, stream([Queued, Rejected(Denied)]))],
+    )?
+    assert(denied == Error("invalid: coordinator refused the declaration"))
+
+    let ok = serve(
+        site,
+        d,
+        rules,
+        pin,
+        source,
+        [declare_step(200, clone(placed)), run_step(200, clone(done))],
+    )?
+    assert(ok == Ok(b"passed"))
+
+    // A lost run is recovered by exactly one Status lookup, never a second Declare.
+    let recovered = serve(
+        site,
+        d,
+        rules,
+        pin,
+        source,
+        [declare_step(200, clone(placed)), run_step(503, []), declare_step(200, clone(done))],
+    )?
+    assert(recovered == Ok(b"passed"))
+
+    let undecided = serve(
+        site,
+        d,
+        rules,
+        pin,
+        source,
+        [
+            declare_step(200, clone(placed)),
+            run_step(504, []),
+            declare_step(200, stream([Undecided])),
+        ],
+    )?
+    assert(undecided == Error("unavailable: attempt custody is undecided"))
+    let pending = serve(
+        site,
+        d,
+        rules,
+        pin,
+        source,
+        [
+            declare_step(200, clone(placed)),
+            run_step(502, []),
+            declare_step(200, stream([Queued, Placed(clone(pin))])),
+        ],
+    )?
+    assert(pending == Error("unavailable: attempt custody is undecided"))
+
+    let foreign = stream([Terminal(result.unwrap(receipt(stranger, b"passed")))])
+    let forged = serve(
+        site,
+        d,
+        rules,
+        pin,
+        source,
+        [declare_step(200, clone(placed)), run_step(200, clone(foreign))],
+    )?
+    assert(forged == Error("invalid: terminal result is not bound to this declaration"))
+
+    let bad_pin = stream([
+        Placed(compute.session.Pin(worker: "w 1", run: "r-7", generation: clone(pin.generation))),
+    ])
+    let unpinned = serve(site, d, rules, pin, source, [declare_step(200, clone(bad_pin))])?
+    assert(unpinned == Error("invalid: coordinator placed the attempt on an invalid pin"))
+    Ok(())
+}

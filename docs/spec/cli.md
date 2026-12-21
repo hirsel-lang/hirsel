@@ -1615,10 +1615,10 @@ in any other request.
 ### Remote compilation
 
 Bare `--remote` on `build --release` or `test` selects the trusted kit's
-configured worker pool. An explicit HTTPS origin must match the configured
-origin. The client ranks authenticated offers, skipping incompatible or
-leased workers. Equal offers rotate by caller. Only a successful reservation
-permits an upload, and an uncertain acceptance stays with that worker.
+configured coordinator. An explicit HTTPS origin must match the configured
+origin. The client declares each action once in a single authenticated
+coordinator session, and uploads source only to the worker run the
+coordinator pins for that attempt.
 
 `hirsel build --release --remote [HTTPS_URL] [package-dir]` requires one
 grant-free x86-64 Linux executable. The client refuses foreign code, grants,
@@ -1637,32 +1637,37 @@ The client speaks to the builder under the same TLS policy as `test --remote`,
 and never follows a redirect. See the [builder guide](../remote-build-runner.md)
 for credentials, size limits and installation.
 
-- `GET /v1/build-attempts/<attempt>/admission`, under a fresh random 128-bit
-  attempt ID in lowercase hex, sends no program data. `Hirsel-Compiler` names
-  the compiler identity and `Hirsel-Builder` the trusted key, both in 64
-  lowercase hex digits, and `Hirsel-Target` the host target triple. The
-  builder answers 204 when it serves all three, or 412 naming the first that
-  differs.
-- `PUT /v1/build-attempts/<attempt>` sends the same headers,
-  `Content-Type: application/vnd.hirsel.build.v1` and the batch (at most
-  32 MiB) as the body. An accepted attempt answers 202 with
-  `Hirsel-Custody-Remaining-Ms`, which bounds the wait. A builder that omits
-  it fails the protocol.
-- `GET` on the same URL answers 202 while the attempt runs, 200 with an empty
-  body once its results are published to the Depot, and 422 with a short
-  diagnostic when the compilation failed.
-- `DELETE` on the same URL cancels the attempt. The client sends it whenever it
-  stops waiting, including after Ctrl-C, which exits 130.
+- `GET /v1/build-attempts/<attempt>/admission`,- `POST /v1/compute/session` with
+  `Content-Type: application/vnd.hirsel.compute-session.v1` sends one
+  length-prefixed `Declare` frame (u32 little-endian, at most 64 KiB) under a
+  fresh random 128-bit attempt ID in lowercase hex. The declaration binds the
+  64-hex action, kit, source manifest and compiler identities, the caller,
+  principal, role, target, builder or tester identity, profile, canonical
+  grants and options, trust policy, audience, isolation approval, input and
+  output bounds, and the retry class. A `Net` grant or a single handle always
+  declares `Effectful`. It sends no program data. The coordinator answers
+  with zero or more `Queued` frames, then one decision: `Placed` with the
+  worker, run and generation, `Terminal`, `Rejected` or `Undecided`.
+- `PUT /v1/compute/run` sends the source (the batch for a build, at most
+  32 MiB) with `Content-Type: application/octet-stream` and the
+  `Hirsel-Action`, `Hirsel-Attempt`, `Hirsel-Worker`, `Hirsel-Run` and
+  `Hirsel-Generation` of the pinned run, and answers with one decision frame.
+  A `Terminal` result is accepted only when it is bound to the exact
+  declaration and within its output bound. A build publishes its results
+  to the Depot and returns an empty result.
+- When the session or the run is lost, the client makes exactly one
+  `Status` lookup for its own caller, principal and attempt. It never
+  declares the action again.
+- Ctrl-C closes the session and exits 130.
 
-A 429, 502, 503 or 504, a transport failure or an expired wait exits 75 and
-names the builder as unavailable. A 422 or any other answer exits 2. The
-client never retries an attempt and never compiles a missing partition
-locally. Running the request again reads the Depot first, so it reuses
-whatever an earlier attempt published.
+A 429, 502, 503 or 504, a transport failure, an expired wait, a capacity
+refusal, or custody that stays `Queued`, `Placed` or `Undecided` after the
+lookup exits 75 and names the coordinator as unavailable. Any other refusal
+or answer exits 2. The client never retries an attempt and never compiles a
+missing partition locally. Running the request again reads the Depot first,
+so it reuses whatever an earlier attempt published.
 
-## Resident compiler
-
-`hirsel serve` keeps one compiler process per user and toolchain. That
+compiler process per user and toolchain. That
 process answers `check`, `build`, `run` and `test` requests from every directory and
 store, and keeps in memory the state those requests derive from unchanged
 inputs, shared between working copies of the same sources. A toolchain is
