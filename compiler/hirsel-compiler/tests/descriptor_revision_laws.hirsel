@@ -506,3 +506,345 @@ fn two_module_revision(rules: String, app: String) -> Bytes {
         Error(take why) => fail(take why),
     }
 }
+
+@test
+fn revision_links_unit_captures_and_mutable_unit_parameters() {
+    // runner.emit monomorphizes a generic topic K = () and captures it inside
+    // a scoped closure alongside non-unit locals, then passes it to another
+    // generic helper. Scoped closures capturing only (), and mut () params,
+    // must also erase () instead of asking for a scalar pointer layout.
+    let mixed =
+        #|fn root(p: Payload) -> u32 { emit((), p) }
+        #|type Payload { id: u32 }
+        #|fn apply[I, R](take input: I, body: scoped fn(take I) -> R) -> R { body(take input) }
+        #|fn use_topic[K](_topic: K, p: Payload) -> u32 { p.id + 1u32 }
+        #|fn emit[K](topic: K, p: Payload) -> u32 {
+        #|    apply(take (), scoped fn(take _u: ()) -> u32 { use_topic(topic, p) })
+        #|}
+        #|
+    let only_unit =
+        #|fn root() -> u64 { wrap(()) }
+        #|fn run(body: scoped fn() -> u64) -> u64 { body() }
+        #|fn wrap[K](topic: K) -> u64 {
+        #|    run(scoped fn() -> u64 { let _ = topic; 7u64 })
+        #|}
+        #|
+    let mutable_unit =
+        #|fn root() -> u64 {
+        #|    let mut u = ()
+        #|    let k = ()
+        #|    set_unit(mut u, k)
+        #|    let f = scoped fn(mut x: ()) -> u64 { x = k; 9u64 }
+        #|    f(mut u)
+        #|}
+        #|fn set_unit[T](mut slot: T, v: T) { slot = v }
+        #|
+    let expected_mixed = revision_of_root(mixed)
+    assert(expected_mixed != revision_of_root(swap(mixed, "+ 1u32", "+ 2u32")))
+    let expected_only = revision_of_root(only_unit)
+    assert(expected_only != revision_of_root(swap(only_unit, "7u64", "8u64")))
+    let expected_mut = revision_of_root(mutable_unit)
+    assert(expected_mut != revision_of_root(swap(mutable_unit, "9u64", "10u64")))
+}
+
+@test
+fn revision_links_never_layouts_results_and_calls() {
+    // runner.transact_recovered describes a write_row function returning
+    // Result[(), Never], and generic helpers can mention Option[Never],
+    // Result[u32, Never], Never parameters, and -> Never helpers.
+    let result_never =
+        #|fn root(x: u32) -> Result[(), Never] {
+        #|    if x == 0u32 { Ok(()) } else { finish(x) }
+        #|}
+        #|fn finish(x: u32) -> Result[(), Never] {
+        #|    let r: Result[u32, Never] = Ok(x + 1u32)
+        #|    let same = r == Ok(2u32)
+        #|    if same { Ok(()) } else { Ok(()) }
+        #|}
+        #|
+    let never_calls_and_params =
+        #|fn root(flag: bool, opt: Option[Never]) -> u64 {
+        #|    match opt {
+        #|        None => if flag { 11u64 } else { halt() },
+        #|        Some(n) => absorb(n),
+        #|    }
+        #|}
+        #|fn halt() -> Never { core.fail("stop") }
+        #|fn absorb(n: Never) -> u64 { n }
+        #|
+    let expected_result = revision_of_root(result_never)
+    assert(expected_result != revision_of_root(swap(result_never, "+ 1u32", "+ 2u32")))
+    let expected_calls = revision_of_root(never_calls_and_params)
+    assert(expected_calls != revision_of_root(swap(never_calls_and_params, "11u64", "12u64")))
+    assert(expected_calls != revision_of_root(swap(never_calls_and_params, "\"stop\"", "\"halt\"")))
+}
+
+@test
+fn revision_links_held_map_lookups_and_code_identity() {
+    // runner.emit looks up a StaticFn identity in Arc[Map[Bytes, V]].
+    let held_map_and_identity =
+        #|fn root(dir: Arc[Map[Bytes, Entry]], f: StaticFn[fn(u32) -> u32]) -> u32 {
+        #|    if map.is_empty(dir) || map.len(dir) == 0u64 { return 0u32 }
+        #|    let key = code.identity(f)
+        #|    if !map.contains(dir, key) { return 1u32 }
+        #|    let Some(entry) = map.get(dir, key) else { return 2u32 }
+        #|    entry.tag + 3u32
+        #|}
+        #|type Entry: shareable + send { tag: u32, schema: Bytes }
+        #|
+    let expected_map = revision_of_root(held_map_and_identity)
+    assert(expected_map != revision_of_root(swap(held_map_and_identity, "+ 3u32", "+ 4u32")))
+}
+
+@test
+fn revision_links_held_list_indexing() {
+    // std.omap indexes elements out of Arc[List[T]].
+    let held_list_index =
+        #|fn root(xs: Arc[List[Item]]) -> u64 {
+        #|    if list.is_empty(xs) { return 0u64 }
+        #|    share_item(xs[0]).value + 5u64
+        #|}
+        #|type Item: shareable + send { value: u64, raw: Arc[Bytes] }
+        #|fn share_item(it: Item) -> Item { Item(value: it.value, raw: arc.share(it.raw)) }
+        #|
+    let expected_list = revision_of_root(held_list_index)
+    assert(expected_list != revision_of_root(swap(held_list_index, "+ 5u64", "+ 6u64")))
+}
+
+@test
+fn revision_links_arc_with_unique_and_owned_list_mutations() {
+    // std.omap updates Arc[List[Separator]] via option.unwrap(replace(...)),
+    // arc.with_unique, list.capacity (held and direct), list.reserve, list.set,
+    // list.swap, list.pop, and arc.new(take ks).
+    let omap_update =
+        #|fn root(mut node: Node, replacement: Sep, take extra: Option[Sep]) -> u64 {
+        #|    let mut la = option.unwrap(replace(mut node.lows, None))
+        #|    let delta = arc.with_unique(
+        #|        mut la,
+        #|        scoped fn(mut ks: List[Sep]) -> (u64, u64) {
+        #|            let old_cap = list.capacity(ks)
+        #|            if list.len(ks) > 0u64 {
+        #|                let prev = list.set(mut ks, 0, share_sep(replacement))
+        #|                if list.len(ks) > 1u64 {
+        #|                    list.swap(mut ks, 0, 1)
+        #|                }
+        #|                if list.capacity(ks) <= list.len(ks) {
+        #|                    list.reserve(mut ks, 1)
+        #|                }
+        #|                list.push(mut ks, take prev)
+        #|                let _ = list.pop(mut ks)
+        #|            }
+        #|            (old_cap, list.capacity(ks))
+        #|        },
+        #|    )
+        #|    match take delta {
+        #|        Some((a, b)) => {
+        #|            node.lows = Some(take la)
+        #|            a + b + 11u64
+        #|        },
+        #|        None => {
+        #|            let cap = list.capacity(la)
+        #|            let mut ks: List[Sep] = list.with_capacity(list.len(la) + 1u64)
+        #|            if let Some(take s0) = take extra {
+        #|                list.push(mut ks, take s0)
+        #|            } else if list.len(la) > 0u64 {
+        #|                list.push(mut ks, share_sep(la[0]))
+        #|            }
+        #|            node.lows = Some(arc.new(take ks))
+        #|            cap + 13u64
+        #|        },
+        #|    }
+        #|}
+        #|type Sep: shareable + send { tag: u64, raw: Arc[Bytes] }
+        #|type Node: shareable + send { lows: Option[Arc[List[Sep]]] }
+        #|fn share_sep(s: Sep) -> Sep { Sep(tag: s.tag, raw: arc.share(s.raw)) }
+        #|
+    let expected = revision_of_root(omap_update)
+    assert(expected != revision_of_root(swap(omap_update, "+ 11u64", "+ 12u64")))
+    assert(expected != revision_of_root(swap(omap_update, "+ 13u64", "+ 14u64")))
+}
+
+@test
+fn revision_links_anchored_views_ordering_string_push_and_box() {
+    // Exercises anchored View[T], Option[View[V]], Option[(View[K], View[V])],
+    // Result[View[Bytes], u64], option.unwrap on views, order.compare/min/max/clamp,
+    // string.push, and box.new/box.unbox.
+    let source =
+        #|fn root(node: Arc[Node], needle: Bytes, mut out: String, a: u64, b: u64) -> u64 {
+        #|    let mut total = order.min(a, b) + order.max(a, b) + order.clamp(a, 0u64, 100u64)
+        #|    string.push(mut out, "ok")
+        #|    if let Some(v) = lookup(node, needle) {
+        #|        total += list.len(v.raw)
+        #|    }
+        #|    if let Some((k, v)) = first_pair(node) {
+        #|        let _ = order.compare(k, needle)
+        #|        total += v.tag
+        #|    }
+        #|    if let Ok(slice) = head_bytes(needle) {
+        #|        total += list.len(slice)
+        #|    }
+        #|    if list.len(node.entries) > 0u64 {
+        #|        let top = option.unwrap(first_entry(node))
+        #|        total += top.tag
+        #|    }
+        #|    let boxed = box.new(Entry(tag: total, raw: b"x"))
+        #|    let got = boxed.tag
+        #|    let unboxed = box.unbox(take boxed)
+        #|    got + unboxed.tag + 17u64
+        #|}
+        #|type Entry: shareable + send { tag: u64, raw: Bytes }
+        #|type Node: shareable + send { entries: List[Arc[Entry]] }
+        #|fn entry_key(e: Entry) -> View[Bytes] in e noalloc { view e.raw }
+        #|fn entry_tag(e: Entry) -> View[u64] in e noalloc { view e.tag }
+        #|fn first_entry(n: Arc[Node]) -> Option[View[Entry]] in n noalloc {
+        #|    if list.len(n.entries) > 0u64 {
+        #|        Some(view n.entries[0])
+        #|    } else {
+        #|        None
+        #|    }
+        #|}
+        #|fn lookup(n: Arc[Node], k: Bytes) -> Option[View[Entry]] in n noalloc {
+        #|    if list.len(n.entries) == 0u64 {
+        #|        return None
+        #|    }
+        #|    let first = n.entries[0]
+        #|    match order.compare(entry_key(first), k) {
+        #|        Equal => Some(view first),
+        #|        Less | Greater => None,
+        #|    }
+        #|}
+        #|fn first_pair(n: Arc[Node]) -> Option[(View[Bytes], View[Entry])] in n noalloc {
+        #|    if list.len(n.entries) > 0u64 {
+        #|        let _ = entry_tag(n.entries[0])
+        #|        Some((view n.entries[0].raw, view n.entries[0]))
+        #|    } else {
+        #|        None
+        #|    }
+        #|}
+        #|fn head_bytes(raw: Bytes) -> Result[View[Bytes], u64] in raw noalloc {
+        #|    if list.len(raw) == 0u64 {
+        #|        Error(1u64)
+        #|    } else {
+        #|        Ok(list.slice(raw, 0, 1))
+        #|    }
+        #|}
+        #|
+    let expected = revision_of_root(source)
+    assert(expected != revision_of_root(swap(source, "+ 17u64", "+ 18u64")))
+}
+
+@test
+fn revision_links_generic_closures_and_map_growth() {
+    // Two instantiations of a generic function containing a scoped closure must
+    // carry distinct CoreIR instance arguments, and Map[K, V] growth must lower
+    // map allocation (FieldTy::Map) and entry pushes cleanly.
+    let source =
+        #|fn root(take k: Bytes, take v: Bytes) -> u64 {
+        #|    let mut a: Arc[List[u64]] = arc.new([1u64, 2u64])
+        #|    let mut b: Arc[List[Bytes]] = arc.new([b"x"])
+        #|    let n1 = touch_head(mut a)
+        #|    let n2 = touch_head(mut b)
+        #|    let mut m: Map[Bytes, u64] = map.new()
+        #|    map.insert(mut m, take k, n1 + n2)
+        #|    let mut s: Map[Bytes, ()] = map.new()
+        #|    map.insert(mut s, take v, ())
+        #|    map.len(m) + map.len(s) + 23u64
+        #|}
+        #|fn touch_head[T: shareable + send](mut slot: Arc[List[T]]) -> u64 {
+        #|    match arc.with_unique(mut slot, scoped fn(mut items: List[T]) -> u64 {
+        #|        list.len(items)
+        #|    }) {
+        #|        Some(n) => n,
+        #|        None => 0u64,
+        #|    }
+        #|}
+        #|
+    let expected = revision_of_root(source)
+    assert(expected != revision_of_root(swap(source, "+ 23u64", "+ 24u64")))
+}
+
+@test
+fn revision_links_variant_constants_and_shared_clones() {
+    // Fieldless variant constants (matching toolchain target.arch), shared.new/share,
+    // and deep clones across sums and shared holders must link cleanly.
+    let source =
+        #|type Arch: key + shareable = Wasm32 | X86_64
+        #|const CURRENT: Arch = X86_64
+        #|type Origin: key + shareable + cross { epoch: u64, raw: Bytes }
+        #|type Outcome: shareable + send = Empty | Held(Shared[Origin])
+        #|fn root(o: Option[Origin]) -> u64 {
+        #|    let out: Outcome = match o {
+        #|        Some(v) => if CURRENT == Wasm32 {
+        #|            Empty
+        #|        } else {
+        #|            let s = shared.new(clone(v))
+        #|            let dup = shared.share(s)
+        #|            let _ = clone(dup)
+        #|            Held(take s)
+        #|        },
+        #|        None => Empty,
+        #|    }
+        #|    match clone(out) {
+        #|        Empty => 1u64,
+        #|        Held(h) => h.epoch + 29u64,
+        #|    }
+        #|}
+        #|
+    let expected = revision_of_root(source)
+    assert(expected != revision_of_root(swap(source, "+ 29u64", "+ 30u64")))
+}
+
+@test
+fn revision_links_inline_loops_nonplain_while_let_and_store_intrinsics() {
+    // Inline[T, N] iteration, non-plain while-let loops, bounded loops, and
+    // store sequence/word/bit intrinsics must link cleanly into CoreIR.
+    let source =
+        #|type Prefix: key = Named | Sequence
+        #|fn root(take seed: Bytes, take s: String) -> u64 {
+        #|    let tags: Inline[Prefix, 2] = [Named, Sequence]
+        #|    let mut acc = 0u64
+        #|    for tag in tags {
+        #|        match tag {
+        #|            Named => { acc += 1u64 },
+        #|            Sequence => { acc += 2u64 },
+        #|        }
+        #|    }
+        #|    let mut pairs: List[(Bytes, Bytes)] = [(clone(seed), string.into_bytes(take s))]
+        #|    while let Some((take k, raw)) = next_pair(mut pairs) forever {
+        #|        if list.compare_bytes(k, raw) == Equal {
+        #|            acc += 3u64
+        #|        }
+        #|    }
+        #|    let mut buf: Bytes = list.with_capacity(16)
+        #|    let _ = list.fill_within(mut buf, 8, 0u8)
+        #|    list.set_word_le(mut buf, 0, 42u32)
+        #|    list.set_word_be(mut buf, 4, 7u32)
+        #|    list.copy_within(mut buf, 0, 4, 4)
+        #|    list.fill_slice(mut buf, 4, 2, 1u8)
+        #|    list.copy_from_slice(mut buf, 6, b"ab")
+        #|    let mut nums: List[u64] = [1u64, 3u64]
+        #|    list.insert(mut nums, 1, 2u64)
+        #|    let first = {
+        #|        let sub = list.slice(nums, 0, 2)
+        #|        match list.get(sub, 0) {
+        #|            Some(v) => v,
+        #|            None => 0u64,
+        #|        }
+        #|    }
+        #|    list.truncate(mut nums, 1)
+        #|    list.clear(mut nums)
+        #|    let mut i = 0u64
+        #|    while i < 3u64 limit 4u64 {
+        #|        i += 1u64
+        #|    }
+        #|    let (lo, hi) = int.mul_wide(acc, i)
+        #|    let bits: u64 = int.widen(int.count_ones(int.swap_bytes(first)))
+        #|    option.unwrap_or(Some(lo + hi + bits), 0u64) + 31u64
+        #|}
+        #|fn next_pair(mut xs: List[(Bytes, Bytes)]) -> Option[(Bytes, Bytes)] {
+        #|    list.pop(mut xs)
+        #|}
+        #|
+    let expected = revision_of_root(source)
+    assert(expected != revision_of_root(swap(source, "+ 31u64", "+ 32u64")))
+}

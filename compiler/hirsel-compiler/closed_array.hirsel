@@ -175,7 +175,7 @@ fn store_element(
     if let Some(child) = declared(c, ids, item) {
         let src = declared_place(mut w, 1, value, child.row)
         transfer(mut w, addr, src)
-    } else if item != types.UNIT {
+    } else if !empty_type(item) {
         write(mut w, addr, value)
     }
     Ok(())
@@ -229,16 +229,20 @@ fn array_word(
     let Some((element, n)) = types.inline_parts(c.tys, ty) else {
         return Error(Layout(ty))
     }
-    if element != types.U8 || c.target[int.widen(x.index)] != 0 {
+    if element != types.U8 {
         return Error(Expression(x.index))
     }
+    let big = c.target[int.widen(x.index)] == 1
     let ptr = expression(m, c, ids, mut w, base)?
     let at = expression(m, c, ids, mut w, m.args[k + 1].value)?
-    let (t, v) = if args.len == 3 {
+    let (t, mut v) = if args.len == 3 {
         let a = m.args[k + 2].value
         (c.types[int.widen(a.index)], expression(m, c, ids, mut w, a)?)
     } else {
         (c.types[int.widen(x.index)], check.NONE)
+    }
+    if big && v != check.NONE {
+        v = swap_word(mut w, t, v)?
     }
     step(mut w)
     let length = literal(mut w, types.U64, n)?
@@ -246,8 +250,768 @@ fn array_word(
     let _ = range_end(mut w, at, width, length, true)?
     let addr = raw_byte(mut w, ptr, at, t)?
     if v == check.NONE {
-        return read(mut w, addr, t)
+        let word = read(mut w, addr, t)?
+        if big {
+            return swap_word(mut w, t, word)
+        }
+        return Ok(word)
     }
     write(mut w, addr, v)
     Ok(check.NONE)
+}
+
+fn list_elem_place(
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    t: u32,
+    item: u32,
+    root: u32,
+    at_idx: u32,
+) -> Result[u32, Issue] {
+    if octets(c, t) {
+        word_at(mut w, root, at_idx, types.U8)
+    } else {
+        sequence_place(c, ids, mut w, root, at_idx, item)
+    }
+}
+
+fn copy_slot_value(
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    item: u32,
+    dst: u32,
+    src: u32,
+) -> Result[(), Issue] {
+    if empty_type(item) {
+        return Ok(())
+    }
+    if option.is_some(declared(c, ids, item)) {
+        transfer(mut w, dst, src)
+    } else {
+        let v = read(mut w, src, item)?
+        write(mut w, dst, v)
+    }
+    Ok(())
+}
+
+fn list_extra_call(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    x: source.syntax.ExprId,
+    args: source.syntax.Range,
+    output: u32,
+) -> Result[u32, Issue] {
+    let kind = c.kind[int.widen(x.index)]
+    if kind == check.LIST_CLEAR {
+        return list_clear_call(m, c, ids, mut w, args)
+    }
+    if kind == check.LIST_TRUNCATE {
+        return list_truncate_call(m, c, ids, mut w, args)
+    }
+    if kind == check.LIST_GET {
+        return list_get_call(m, c, ids, mut w, x, args, output)
+    }
+    if kind == check.LIST_SLICE {
+        return list_slice_call(m, c, ids, mut w, x, args, output)
+    }
+    if kind == check.LIST_INSERT {
+        return list_insert_call(m, c, ids, mut w, args)
+    }
+    if kind == check.SWAP_REMOVE {
+        return list_swap_remove_call(m, c, ids, mut w, args, output)
+    }
+    if kind == check.COPY_FROM_SLICE {
+        return list_copy_from_slice_call(m, c, ids, mut w, args)
+    }
+    if kind == check.COPY_WITHIN {
+        return list_copy_within_call(m, c, ids, mut w, x, args)
+    }
+    if kind == check.FILL_SLICE {
+        return list_fill_slice_call(m, c, ids, mut w, args)
+    }
+    if kind == check.FILL_WITHIN {
+        return list_fill_within_call(m, c, ids, mut w, x, args)
+    }
+    Error(Expression(x.index))
+}
+
+fn list_clear_call(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    args: source.syntax.Range,
+) -> Result[u32, Issue] {
+    let first = check.arg(m, args, 0).value
+    let t = c.types[int.widen(first.index)]
+    let Some(layout) = declared(c, ids, t) else {
+        return Error(Layout(t))
+    }
+    let ptr = expression(m, c, ids, mut w, first)?
+    step(mut w)
+    let base = declared_place(mut w, 1, ptr, layout.row)
+    let length = place(mut w, 2, base, Some(1), types.U64)?
+    let zero = literal(mut w, types.U64, 0)?
+    write(mut w, length, zero)
+    Ok(check.NONE)
+}
+
+fn list_truncate_call(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    args: source.syntax.Range,
+) -> Result[u32, Issue] {
+    let first = check.arg(m, args, 0).value
+    let second = check.arg(m, args, 1).value
+    let t = c.types[int.widen(first.index)]
+    let Some(layout) = declared(c, ids, t) else {
+        return Error(Layout(t))
+    }
+    let ptr = expression(m, c, ids, mut w, first)?
+    let want = expression(m, c, ids, mut w, second)?
+    step(mut w)
+    let base = declared_place(mut w, 1, ptr, layout.row)
+    let cur = header_word(mut w, base, 1)?
+    let shrink = binary(mut w, source.syntax.LT, types.U64, want, cur)?
+    let yes = block(mut w)
+    let done = block(mut w)
+    split(mut w, shrink, yes, done)
+    start(mut w, yes, 0)
+    let root = declared_place(mut w, 1, ptr, layout.row)
+    let length = place(mut w, 2, root, Some(1), types.U64)?
+    write(mut w, length, want)
+    end(mut w, 64)
+    edge(mut w, done)
+    start(mut w, done, 0)
+    Ok(check.NONE)
+}
+
+fn list_get_call(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    x: source.syntax.ExprId,
+    args: source.syntax.Range,
+    output: u32,
+) -> Result[u32, Issue] {
+    let first = check.arg(m, args, 0).value
+    let second = check.arg(m, args, 1).value
+    let raw_ty = c.types[int.widen(first.index)]
+    let through = w.normal && held_list(c, raw_ty)
+    let t = if through {
+        held_payload(c, raw_ty)
+    } else {
+        raw_ty
+    }
+    let types.ListOf(item) = c.tys[int.widen(t)] else {
+        return Error(Expression(first.index))
+    }
+    let Some(layout) = declared(c, ids, t) else {
+        return Error(Layout(t))
+    }
+    let out_ty = c.types[int.widen(x.index)]
+    let Some(out_layout) = declared(c, ids, out_ty) else {
+        return Error(Layout(out_ty))
+    }
+    let ptr = if through {
+        holder_payload(m, c, ids, mut w, first)?
+    } else {
+        expression(m, c, ids, mut w, first)?
+    }
+    let at_idx = index_u64(m, c, ids, mut w, second)?
+    step(mut w)
+    let dst = if output == check.NONE {
+        declared_slot(mut w, out_layout.row, out_layout.size)
+    } else {
+        output
+    }
+    let base = declared_place(mut w, 1, ptr, layout.row)
+    let n = header_word(mut w, base, 1)?
+    let valid = binary(mut w, source.syntax.LT, types.U64, at_idx, n)?
+    let hit = block(mut w)
+    let miss = block(mut w)
+    let done = block(mut w)
+    split(mut w, valid, hit, miss)
+    start(mut w, hit, 0)
+    set_case(mut w, dst, 1)
+    if !empty_type(item) {
+        let root = declared_place(mut w, 1, ptr, layout.row)
+        let at = list_elem_place(c, ids, mut w, t, item, root, at_idx)?
+        let out_at = field_place(c, ids, mut w, dst, 1, 0, item)?
+        copy_slot_value(c, ids, mut w, item, out_at, at)?
+    }
+    set_case(mut w, dst, 1)
+    end(mut w, 64)
+    edge(mut w, done)
+    start(mut w, miss, 0)
+    set_case(mut w, dst, 0)
+    end(mut w, 64)
+    edge(mut w, done)
+    start(mut w, done, 0)
+    Ok(address_of(mut w, dst, out_layout.row))
+}
+
+fn list_slice_call(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    x: source.syntax.ExprId,
+    args: source.syntax.Range,
+    output: u32,
+) -> Result[u32, Issue] {
+    let first = check.arg(m, args, 0).value
+    let raw_ty = c.types[int.widen(first.index)]
+    let through = w.normal && held_list(c, raw_ty)
+    let t = if through {
+        held_payload(c, raw_ty)
+    } else {
+        raw_ty
+    }
+    let Some(layout) = declared(c, ids, t) else {
+        return Error(Layout(t))
+    }
+    let ptr = if through {
+        holder_payload(m, c, ids, mut w, first)?
+    } else {
+        expression(m, c, ids, mut w, first)?
+    }
+    let lo = expression(m, c, ids, mut w, check.arg(m, args, 1).value)?
+    let hi = expression(m, c, ids, mut w, check.arg(m, args, 2).value)?
+    step(mut w)
+    let base = declared_place(mut w, 1, ptr, layout.row)
+    let n = header_word(mut w, base, 1)?
+    let ordered = binary(mut w, source.syntax.LE, types.U64, lo, hi)?
+    let check_hi = block(mut w)
+    let oob = block(mut w)
+    let fine = block(mut w)
+    split(mut w, ordered, check_hi, oob)
+    start(mut w, oob, 0)
+    end(mut w, 69)
+    byte(mut w, 1)
+    failure_edge(mut w)
+    start(mut w, check_hi, 0)
+    let bounded = binary(mut w, source.syntax.LE, types.U64, hi, n)?
+    split(mut w, bounded, fine, oob)
+    start(mut w, fine, 0)
+    let dst = if output == check.NONE {
+        declared_slot(mut w, layout.row, layout.size)
+    } else {
+        output
+    }
+    let root = declared_place(mut w, 1, ptr, layout.row)
+    op(mut w, 52)
+    id(mut w, dst)
+    byte(mut w, 2)
+    id(mut w, root)
+    id(mut w, lo)
+    id(mut w, hi)
+    Ok(address_of(mut w, dst, layout.row))
+}
+
+fn list_insert_call(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    args: source.syntax.Range,
+) -> Result[u32, Issue] {
+    let first = check.arg(m, args, 0).value
+    let second = check.arg(m, args, 1).value
+    let third = check.arg(m, args, 2).value
+    let t = c.types[int.widen(first.index)]
+    let owned = w.normal && option.is_some(ir.map_get(ids.owned_items, t))
+    if !scalar_list(c, ids, t) && !owned {
+        return Error(Expression(first.index))
+    }
+    let Some(layout) = declared(c, ids, t) else {
+        return Error(Layout(t))
+    }
+    let types.ListOf(item) = c.tys[int.widen(t)] else {
+        return Error(Layout(t))
+    }
+    let elem = if let Some(storage) = ir.map_get(ids.owned_items, t) {
+        ir.dup(storage)
+    } else {
+        sequence_item(ids, t)
+    }
+    let mark = list.len(w.owned_text)
+    let ptr = expression(m, c, ids, mut w, first)?
+    let at_idx = index_u64(m, c, ids, mut w, second)?
+    let src = if empty_type(item) {
+        let _ = expression(m, c, ids, mut w, third)?
+        check.NONE
+    } else if option.is_some(declared(c, ids, item)) {
+        element_input(m, c, ids, mut w, third)?
+    } else {
+        expression(m, c, ids, mut w, third)?
+    }
+    step(mut w)
+    let base = declared_place(mut w, 1, ptr, layout.row)
+    let n = header_word(mut w, base, 1)?
+    let valid = binary(mut w, source.syntax.LE, types.U64, at_idx, n)?
+    let ok_b = block(mut w)
+    let oob = block(mut w)
+    split(mut w, valid, ok_b, oob)
+    start(mut w, oob, 0)
+    end(mut w, 69)
+    byte(mut w, 1)
+    failure_edge(mut w)
+    start(mut w, ok_b, 0)
+    let one = literal(mut w, types.U64, 1)?
+    reserve_sequence(mut w, ids, ptr, one, layout.row, elem)?
+    let root = declared_place(mut w, 1, ptr, layout.row)
+    let (next_n, _) = arithmetic(mut w, 0, n, one, false)?
+    let length = place(mut w, 2, root, Some(1), types.U64)?
+    write(mut w, length, next_n)
+    if !empty_type(item) {
+        let cursor = slot(mut w, types.U64)?
+        write(mut w, cursor, n)
+        let head = block(mut w)
+        let shift_b = block(mut w)
+        let place_b = block(mut w)
+        jump_to(mut w, head)
+        let cur = read(mut w, cursor, types.U64)?
+        let more = binary(mut w, source.syntax.GT, types.U64, cur, at_idx)?
+        split(mut w, more, shift_b, place_b)
+        start(mut w, shift_b, 0)
+        let (prev, _) = arithmetic(mut w, 1, cur, one, false)?
+        let sroot = declared_place(mut w, 1, ptr, layout.row)
+        let dst_p = list_elem_place(c, ids, mut w, t, item, sroot, cur)?
+        let src_p = list_elem_place(c, ids, mut w, t, item, sroot, prev)?
+        copy_slot_value(c, ids, mut w, item, dst_p, src_p)?
+        step(mut w)
+        write(mut w, cursor, prev)
+        end(mut w, 64)
+        edge(mut w, head)
+        start(mut w, place_b, 0)
+        let wroot = declared_place(mut w, 1, ptr, layout.row)
+        let at_p = list_elem_place(c, ids, mut w, t, item, wroot, at_idx)?
+        if option.is_some(declared(c, ids, item)) {
+            transfer(mut w, at_p, src)
+        } else {
+            write(mut w, at_p, src)
+        }
+    }
+    element_moved(m, c, mut w, third, mark)
+    Ok(check.NONE)
+}
+
+fn list_swap_remove_call(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    args: source.syntax.Range,
+    output: u32,
+) -> Result[u32, Issue] {
+    let first = check.arg(m, args, 0).value
+    let second = check.arg(m, args, 1).value
+    let t = c.types[int.widen(first.index)]
+    let owned = w.normal && option.is_some(ir.map_get(ids.owned_items, t))
+    if !scalar_list(c, ids, t) && !owned {
+        return Error(Expression(first.index))
+    }
+    let Some(layout) = declared(c, ids, t) else {
+        return Error(Layout(t))
+    }
+    let types.ListOf(item) = c.tys[int.widen(t)] else {
+        return Error(Layout(t))
+    }
+    let ptr = expression(m, c, ids, mut w, first)?
+    let at_idx = index_u64(m, c, ids, mut w, second)?
+    step(mut w)
+    let base = declared_place(mut w, 1, ptr, layout.row)
+    let n = header_word(mut w, base, 1)?
+    let valid = binary(mut w, source.syntax.LT, types.U64, at_idx, n)?
+    let ok_b = block(mut w)
+    let oob = block(mut w)
+    split(mut w, valid, ok_b, oob)
+    start(mut w, oob, 0)
+    end(mut w, 69)
+    byte(mut w, 1)
+    failure_edge(mut w)
+    start(mut w, ok_b, 0)
+    let one = literal(mut w, types.U64, 1)?
+    let (last, _) = arithmetic(mut w, 1, n, one, false)?
+    let mut out_val = check.NONE
+    if !empty_type(item) {
+        let root = declared_place(mut w, 1, ptr, layout.row)
+        let at_p = list_elem_place(c, ids, mut w, t, item, root, at_idx)?
+        if let Some(il) = declared(c, ids, item) {
+            let dst = if output == check.NONE {
+                declared_slot(mut w, il.row, il.size)
+            } else {
+                output
+            }
+            transfer(mut w, dst, at_p)
+            out_val = address_of(mut w, dst, il.row)
+        } else {
+            out_val = read(mut w, at_p, item)?
+        }
+        let neq = binary(mut w, source.syntax.NE, types.U64, at_idx, last)?
+        let move_b = block(mut w)
+        let done_b = block(mut w)
+        split(mut w, neq, move_b, done_b)
+        start(mut w, move_b, 0)
+        let mroot = declared_place(mut w, 1, ptr, layout.row)
+        let dst_p = list_elem_place(c, ids, mut w, t, item, mroot, at_idx)?
+        let src_p = list_elem_place(c, ids, mut w, t, item, mroot, last)?
+        copy_slot_value(c, ids, mut w, item, dst_p, src_p)?
+        end(mut w, 64)
+        edge(mut w, done_b)
+        start(mut w, done_b, 0)
+    }
+    let wroot = declared_place(mut w, 1, ptr, layout.row)
+    let length = place(mut w, 2, wroot, Some(1), types.U64)?
+    write(mut w, length, last)
+    Ok(out_val)
+}
+
+fn list_copy_from_slice_call(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    args: source.syntax.Range,
+) -> Result[u32, Issue] {
+    let first = check.arg(m, args, 0).value
+    let second = check.arg(m, args, 1).value
+    let third = check.arg(m, args, 2).value
+    let t = c.types[int.widen(first.index)]
+    let Some(layout) = declared(c, ids, t) else {
+        return Error(Layout(t))
+    }
+    let types.ListOf(item) = c.tys[int.widen(t)] else {
+        return Error(Layout(t))
+    }
+    let dst_ptr = expression(m, c, ids, mut w, first)?
+    let at_idx = expression(m, c, ids, mut w, second)?
+    let src_ptr = expression(m, c, ids, mut w, third)?
+    step(mut w)
+    let dst_base = declared_place(mut w, 1, dst_ptr, layout.row)
+    let dst_n = header_word(mut w, dst_base, 1)?
+    let src_base = declared_place(mut w, 1, src_ptr, layout.row)
+    let src_n = header_word(mut w, src_base, 1)?
+    let _ = range_end(mut w, at_idx, src_n, dst_n, true)?
+    if !empty_type(item) {
+        let zero = literal(mut w, types.U64, 0)?
+        let one = literal(mut w, types.U64, 1)?
+        let cursor = slot(mut w, types.U64)?
+        write(mut w, cursor, zero)
+        let head = block(mut w)
+        let body = block(mut w)
+        let done = block(mut w)
+        jump_to(mut w, head)
+        let k = read(mut w, cursor, types.U64)?
+        let more = binary(mut w, source.syntax.LT, types.U64, k, src_n)?
+        split(mut w, more, body, done)
+        start(mut w, body, 0)
+        let (dst_k, _) = arithmetic(mut w, 0, at_idx, k, false)?
+        let droot = declared_place(mut w, 1, dst_ptr, layout.row)
+        let sroot = declared_place(mut w, 1, src_ptr, layout.row)
+        let dp = list_elem_place(c, ids, mut w, t, item, droot, dst_k)?
+        let sp = list_elem_place(c, ids, mut w, t, item, sroot, k)?
+        copy_slot_value(c, ids, mut w, item, dp, sp)?
+        step(mut w)
+        let (nk, _) = arithmetic(mut w, 0, k, one, false)?
+        write(mut w, cursor, nk)
+        end(mut w, 64)
+        edge(mut w, head)
+        start(mut w, done, 0)
+    }
+    Ok(check.NONE)
+}
+
+fn list_copy_within_call(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    x: source.syntax.ExprId,
+    args: source.syntax.Range,
+) -> Result[u32, Issue] {
+    let from_slice = c.target[int.widen(x.index)] == 1
+    let first = check.arg(m, args, 0).value
+    let t = c.types[int.widen(first.index)]
+    let Some(layout) = declared(c, ids, t) else {
+        return Error(Layout(t))
+    }
+    let inline_info = types.inline_parts(c.tys, t)
+    let item = if let Some((el, _)) = inline_info {
+        el
+    } else if let types.ListOf(el) = c.tys[int.widen(t)] {
+        el
+    } else {
+        return Error(Layout(t))
+    }
+    let dst_ptr = expression(m, c, ids, mut w, first)?
+    let at_idx = expression(m, c, ids, mut w, check.arg(m, args, 1).value)?
+    let arg2 = expression(m, c, ids, mut w, check.arg(m, args, 2).value)?
+    let count = expression(m, c, ids, mut w, check.arg(m, args, 3).value)?
+    step(mut w)
+    let total = if let Some((_, n)) = inline_info {
+        literal(mut w, types.U64, n)?
+    } else {
+        let base = declared_place(mut w, 1, dst_ptr, layout.row)
+        header_word(mut w, base, 1)?
+    }
+    let _ = range_end(mut w, at_idx, count, total, true)?
+    if !from_slice {
+        let _ = range_end(mut w, arg2, count, total, true)?
+    } else {
+        let zero_check = literal(mut w, types.U64, 0)?
+        let _ = range_end(mut w, zero_check, count, total, true)?
+    }
+    if !empty_type(item) {
+        let zero = literal(mut w, types.U64, 0)?
+        let one = literal(mut w, types.U64, 1)?
+        let cursor = slot(mut w, types.U64)?
+        let forward = if from_slice {
+            literal(mut w, types.BOOL, 1)?
+        } else {
+            binary(mut w, source.syntax.LE, types.U64, at_idx, arg2)?
+        }
+        let fwd_init = block(mut w)
+        let bwd_init = block(mut w)
+        let fwd_head = block(mut w)
+        let fwd_body = block(mut w)
+        let bwd_head = block(mut w)
+        let bwd_body = block(mut w)
+        let done = block(mut w)
+        split(mut w, forward, fwd_init, bwd_init)
+        start(mut w, fwd_init, 0)
+        write(mut w, cursor, zero)
+        end(mut w, 64)
+        edge(mut w, fwd_head)
+        start(mut w, fwd_head, 0)
+        let kf = read(mut w, cursor, types.U64)?
+        let fmore = binary(mut w, source.syntax.LT, types.U64, kf, count)?
+        split(mut w, fmore, fwd_body, done)
+        start(mut w, fwd_body, 0)
+        let (df, _) = arithmetic(mut w, 0, at_idx, kf, false)?
+        let droot = declared_place(mut w, 1, dst_ptr, layout.row)
+        let sroot = declared_place(
+            mut w,
+            1,
+            if from_slice {
+                arg2
+            } else {
+                dst_ptr
+            },
+            layout.row,
+        )
+        let dp = if option.is_some(inline_info) {
+            element_at(c, ids, mut w, droot, df, item)?
+        } else {
+            list_elem_place(c, ids, mut w, t, item, droot, df)?
+        }
+        let sp = if from_slice {
+            element_at(c, ids, mut w, sroot, kf, item)?
+        } else {
+            let (sf, _) = arithmetic(mut w, 0, arg2, kf, false)?
+            if option.is_some(inline_info) {
+                element_at(c, ids, mut w, sroot, sf, item)?
+            } else {
+                list_elem_place(c, ids, mut w, t, item, sroot, sf)?
+            }
+        }
+        copy_slot_value(c, ids, mut w, item, dp, sp)?
+        step(mut w)
+        let (nkf, _) = arithmetic(mut w, 0, kf, one, false)?
+        write(mut w, cursor, nkf)
+        end(mut w, 64)
+        edge(mut w, fwd_head)
+        start(mut w, bwd_init, 0)
+        write(mut w, cursor, count)
+        end(mut w, 64)
+        edge(mut w, bwd_head)
+        start(mut w, bwd_head, 0)
+        let kb = read(mut w, cursor, types.U64)?
+        let bmore = binary(mut w, source.syntax.GT, types.U64, kb, zero)?
+        split(mut w, bmore, bwd_body, done)
+        start(mut w, bwd_body, 0)
+        let (idx_b, _) = arithmetic(mut w, 1, kb, one, false)?
+        let (db, _) = arithmetic(mut w, 0, at_idx, idx_b, false)?
+        let (sb, _) = arithmetic(mut w, 0, arg2, idx_b, false)?
+        let bdroot = declared_place(mut w, 1, dst_ptr, layout.row)
+        let bdp = if option.is_some(inline_info) {
+            element_at(c, ids, mut w, bdroot, db, item)?
+        } else {
+            list_elem_place(c, ids, mut w, t, item, bdroot, db)?
+        }
+        let bsp = if option.is_some(inline_info) {
+            element_at(c, ids, mut w, bdroot, sb, item)?
+        } else {
+            list_elem_place(c, ids, mut w, t, item, bdroot, sb)?
+        }
+        copy_slot_value(c, ids, mut w, item, bdp, bsp)?
+        step(mut w)
+        write(mut w, cursor, idx_b)
+        end(mut w, 64)
+        edge(mut w, bwd_head)
+        start(mut w, done, 0)
+    }
+    Ok(check.NONE)
+}
+
+fn list_fill_slice_call(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    args: source.syntax.Range,
+) -> Result[u32, Issue] {
+    let first = check.arg(m, args, 0).value
+    let t = c.types[int.widen(first.index)]
+    let Some(layout) = declared(c, ids, t) else {
+        return Error(Layout(t))
+    }
+    let types.ListOf(item) = c.tys[int.widen(t)] else {
+        return Error(Layout(t))
+    }
+    let ptr = expression(m, c, ids, mut w, first)?
+    let at_idx = expression(m, c, ids, mut w, check.arg(m, args, 1).value)?
+    let count = expression(m, c, ids, mut w, check.arg(m, args, 2).value)?
+    let val = expression(m, c, ids, mut w, check.arg(m, args, 3).value)?
+    step(mut w)
+    let base = declared_place(mut w, 1, ptr, layout.row)
+    let n = header_word(mut w, base, 1)?
+    let _ = range_end(mut w, at_idx, count, n, true)?
+    if !empty_type(item) {
+        let zero = literal(mut w, types.U64, 0)?
+        let one = literal(mut w, types.U64, 1)?
+        let cursor = slot(mut w, types.U64)?
+        write(mut w, cursor, zero)
+        let head = block(mut w)
+        let body = block(mut w)
+        let done = block(mut w)
+        jump_to(mut w, head)
+        let k = read(mut w, cursor, types.U64)?
+        let more = binary(mut w, source.syntax.LT, types.U64, k, count)?
+        split(mut w, more, body, done)
+        start(mut w, body, 0)
+        let (dk, _) = arithmetic(mut w, 0, at_idx, k, false)?
+        let root = declared_place(mut w, 1, ptr, layout.row)
+        let dp = list_elem_place(c, ids, mut w, t, item, root, dk)?
+        if let Some(il) = declared(c, ids, item) {
+            let sp = declared_place(mut w, 1, val, il.row)
+            transfer(mut w, dp, sp)
+        } else {
+            write(mut w, dp, val)
+        }
+        step(mut w)
+        let (nk, _) = arithmetic(mut w, 0, k, one, false)?
+        write(mut w, cursor, nk)
+        end(mut w, 64)
+        edge(mut w, head)
+        start(mut w, done, 0)
+    }
+    Ok(check.NONE)
+}
+
+fn list_fill_within_call(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    x: source.syntax.ExprId,
+    args: source.syntax.Range,
+) -> Result[u32, Issue] {
+    let fill = c.target[int.widen(x.index)] == 1
+    let first = check.arg(m, args, 0).value
+    let t = c.types[int.widen(first.index)]
+    let Some(layout) = declared(c, ids, t) else {
+        return Error(Layout(t))
+    }
+    let types.ListOf(item) = c.tys[int.widen(t)] else {
+        return Error(Layout(t))
+    }
+    let ptr = expression(m, c, ids, mut w, first)?
+    let count = if fill {
+        expression(m, c, ids, mut w, check.arg(m, args, 1).value)?
+    } else {
+        literal(mut w, types.U64, 1)?
+    }
+    let val = expression(
+        m,
+        c,
+        ids,
+        mut w,
+        check.arg(
+            m,
+            args,
+            if fill {
+                2
+            } else {
+                1
+            },
+        )
+            .value,
+    )?
+    step(mut w)
+    let base = declared_place(mut w, 1, ptr, layout.row)
+    let n = header_word(mut w, base, 1)?
+    let cap = header_word(mut w, base, 2)?
+    let (end_n, over) = arithmetic(mut w, 0, n, count, true)?
+    let check_cap = block(mut w)
+    let fits_b = block(mut w)
+    let no_room = block(mut w)
+    let done = block(mut w)
+    let res = slot(mut w, types.BOOL)?
+    split(mut w, over, no_room, check_cap)
+    start(mut w, check_cap, 0)
+    let ok = binary(mut w, source.syntax.LE, types.U64, end_n, cap)?
+    split(mut w, ok, fits_b, no_room)
+    start(mut w, no_room, 0)
+    let f = literal(mut w, types.BOOL, 0)?
+    write(mut w, res, f)
+    end(mut w, 64)
+    edge(mut w, done)
+    start(mut w, fits_b, 0)
+    if !empty_type(item) {
+        let zero = literal(mut w, types.U64, 0)?
+        let one = literal(mut w, types.U64, 1)?
+        let cursor = slot(mut w, types.U64)?
+        write(mut w, cursor, zero)
+        let head = block(mut w)
+        let body = block(mut w)
+        let after = block(mut w)
+        jump_to(mut w, head)
+        let k = read(mut w, cursor, types.U64)?
+        let more = binary(mut w, source.syntax.LT, types.U64, k, count)?
+        split(mut w, more, body, after)
+        start(mut w, body, 0)
+        let (dk, _) = arithmetic(mut w, 0, n, k, false)?
+        let root = declared_place(mut w, 1, ptr, layout.row)
+        let dp = list_elem_place(c, ids, mut w, t, item, root, dk)?
+        if let Some(il) = declared(c, ids, item) {
+            let sp = declared_place(mut w, 1, val, il.row)
+            transfer(mut w, dp, sp)
+        } else {
+            write(mut w, dp, val)
+        }
+        step(mut w)
+        let (nk, _) = arithmetic(mut w, 0, k, one, false)?
+        write(mut w, cursor, nk)
+        end(mut w, 64)
+        edge(mut w, head)
+        start(mut w, after, 0)
+    }
+    let wroot = declared_place(mut w, 1, ptr, layout.row)
+    let length = place(mut w, 2, wroot, Some(1), types.U64)?
+    write(mut w, length, end_n)
+    let tr = literal(mut w, types.BOOL, 1)?
+    write(mut w, res, tr)
+    end(mut w, 64)
+    edge(mut w, done)
+    start(mut w, done, 0)
+    read(mut w, res, types.BOOL)
 }

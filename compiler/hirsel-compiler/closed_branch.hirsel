@@ -180,7 +180,7 @@ fn bind_parts(
             if let Some(layout) = declared(c, ids, t) {
                 let at = declared_place(mut w, 1, value, layout.row)
                 bind(mut w, local, at)
-            } else if t != types.UNIT {
+            } else if !empty_type(t) {
                 let at = slot(mut w, t)?
                 write(mut w, at, value)
                 bind(mut w, local, at)
@@ -243,7 +243,7 @@ fn pattern_fields(
             return Error(Expression(site))
         }
         let ty = c.pat_ty[at]
-        if ty == types.UNIT && c.pat_kind[at] != patterns.P_BIND {
+        if empty_type(ty) && c.pat_kind[at] != patterns.P_BIND {
             continue
         }
         let Some(parent) = declared(c, ids, c.pat_ty[index]) else {
@@ -251,12 +251,12 @@ fn pattern_fields(
         }
         let from = declared_place(mut w, 1, value, parent.row)
         // A mut binding without take lends the stored payload in place.
-        if !selecting && ty != types.UNIT && lent_payload(m, c, part) {
+        if !selecting && !empty_type(ty) && lent_payload(m, c, part) {
             let address = field_place(c, ids, mut w, from, arm, c.pat_field[k], ty)?
             bind(mut w, c.pat_target[at], address)
             continue
         }
-        let v = if ty == types.UNIT {
+        let v = if empty_type(ty) {
             // A bound payload has a place even when its ABI value is empty.
             let Some(layout) = inline_layout(c, ids, ty) else {
                 return Error(Layout(ty))
@@ -498,6 +498,25 @@ fn payload_join(
     true
 }
 
+fn pattern_has_bindings(m: source.syntax.Module, c: check.Checked, p: source.syntax.PatId) -> bool {
+    let at: u64 = int.widen(p.index)
+    if c.pat_kind[at] == patterns.P_BIND {
+        return true
+    }
+    let fields = match source.syntax.pattern_of(m, p) {
+        Ctor(fields: fs, ..) => fs,
+        TuplePattern(items: fs, ..) => fs,
+        Alt(items: fs) => fs,
+        _ => return false,
+    }
+    for k in check.low(fields) .. check.high(fields) {
+        if pattern_has_bindings(m, c, m.pat_fields[k].pattern) {
+            return true
+        }
+    }
+    false
+}
+
 fn has_nested_tag(m: source.syntax.Module, c: check.Checked, p: source.syntax.PatId) -> bool {
     let fields = match source.syntax.pattern_of(m, p) {
         Ctor(fields: fs, ..) => fs,
@@ -507,7 +526,11 @@ fn has_nested_tag(m: source.syntax.Module, c: check.Checked, p: source.syntax.Pa
     for k in check.low(fields) .. check.high(fields) {
         let part = m.pat_fields[k].pattern
         let at: u64 = int.widen(part.index)
-        if c.pat_kind[at] == patterns.P_TAG || has_nested_tag(m, c, part) {
+        if c.pat_kind[at] == patterns.P_TAG
+            || c.pat_kind[at] == patterns.P_ALT
+            || c.pat_kind[at] == patterns.P_VALUE
+            || c.pat_kind[at] == patterns.P_RANGE
+            || has_nested_tag(m, c, part) {
             return true
         }
     }
@@ -527,6 +550,34 @@ fn test_pattern(
     let index: u64 = int.widen(p.index)
     let kind = c.pat_kind[index]
     if kind == patterns.P_WILD || kind == patterns.P_BIND {
+        return Ok(())
+    }
+    if kind == patterns.P_VALUE || kind == patterns.P_RANGE {
+        let yes = block(mut w)
+        scalar_test(m, c, mut w, p, c.pat_ty[index], value, yes, fail, site)?
+        start(mut w, yes, 0)
+        return Ok(())
+    }
+    if kind == patterns.P_ALT {
+        let source.syntax.Alt(items: items) = source.syntax.pattern_of(m, p) else {
+            return Error(Expression(site))
+        }
+        let yes = block(mut w)
+        for m_i in check.low(items) .. check.high(items) {
+            let last = m_i + 1 == check.high(items)
+            let try_next = if last {
+                fail
+            } else {
+                block(mut w)
+            }
+            test_pattern(m, c, ids, mut w, m.pat_fields[m_i].pattern, value, try_next, site)?
+            end(mut w, 64)
+            edge(mut w, yes)
+            if !last {
+                start(mut w, try_next, 0)
+            }
+        }
+        start(mut w, yes, 0)
         return Ok(())
     }
     let Some(parent) = declared(c, ids, c.pat_ty[index]) else {
@@ -554,7 +605,7 @@ fn test_pattern(
             continue
         }
         let ty = c.pat_ty[at]
-        if ty == types.UNIT {
+        if empty_type(ty) {
             continue
         }
         let from = declared_place(mut w, 1, value, parent.row)
@@ -590,10 +641,13 @@ fn match_value(
     // The matching arm enters the body directly, without a match result join.
     let repeating = keyword == "while"
     if repeating
-        && (types.tags(m, c.tys, t) == 0 || (!ids.hook && !types.plain(m, c.tys, c.field_ty, t))) {
+        && (
+            types.tags(m, c.tys, t) == 0
+                || (!ids.hook && !w.normal && !types.plain(m, c.tys, c.field_ty, t))
+        ) {
         return Error(Expression(x.index))
     }
-    if arms.len != 0 && (types.is_integer(t) || t == types.CHAR) {
+    if arms.len != 0 && (types.is_integer(t) || t == types.CHAR || t == types.BOOL) {
         return scalar_match(m, c, ids, mut w, x, subject, arms, output)
     }
     if types.tags(m, c.tys, t) == 0 && arms.len == 1 && types.is_product(c.tys, t) {
@@ -642,7 +696,9 @@ fn match_value(
             || c.pat_kind[int.widen(other.pattern.index)] != patterns.P_WILD
             || a.guard != None
             || other.guard != None
-            || repeating && list.len(types.payload(m, c.tys, c.field_ty, t, c.pat_target[at])) > 1 {
+            || repeating
+                && !w.normal
+                && list.len(types.payload(m, c.tys, c.field_ty, t, c.pat_target[at])) > 1 {
             return Error(Expression(x.index))
         }
         let nested = has_nested_tag(m, c, a.pattern)
@@ -718,6 +774,71 @@ fn match_value(
                 start(mut w, yes, 0)
                 chosen_arm(m, c, ids, mut w, ptr, layout.row, a.pattern, x.index)?
             }
+        } else if c.pat_kind[at] == patterns.P_ALT {
+            let source.syntax.Alt(items: items) = source.syntax.pattern_of(m, a.pattern) else {
+                return Error(Expression(x.index))
+            }
+            next = block(mut w)
+            if !pattern_has_bindings(m, c, a.pattern) {
+                let matched = block(mut w)
+                for m_i in check.low(items) .. check.high(items) {
+                    let last = m_i + 1 == check.high(items)
+                    let try_next = if last {
+                        next
+                    } else {
+                        block(mut w)
+                    }
+                    test_pattern(
+                        m,
+                        c,
+                        ids,
+                        mut w,
+                        m.pat_fields[m_i].pattern,
+                        ptr,
+                        try_next,
+                        x.index,
+                    )?
+                    end(mut w, 64)
+                    edge(mut w, matched)
+                    if !last {
+                        start(mut w, try_next, 0)
+                    }
+                }
+                start(mut w, matched, 0)
+            } else {
+                for m_i in check.low(items) .. check.high(items) {
+                    let last = m_i + 1 == check.high(items)
+                    let try_next = if last {
+                        next
+                    } else {
+                        block(mut w)
+                    }
+                    let alt = m.pat_fields[m_i].pattern
+                    test_pattern(m, c, ids, mut w, alt, ptr, try_next, x.index)?
+                    bind_parts(m, c, ids, mut w, alt, ptr, x.index)?
+                    if let Some(guard) = a.guard {
+                        let pred = expression(m, c, ids, mut w, guard)?
+                        let pass = block(mut w)
+                        split(mut w, pred, pass, try_next)
+                        start(mut w, pass, 0)
+                    }
+                    let dest = if j.scalar {
+                        check.NONE
+                    } else {
+                        j.result
+                    }
+                    let v = expression_to(m, c, ids, mut w, a.body, dest)?
+                    leg(mut w, mut j, v)?
+                    if !last {
+                        start(mut w, try_next, 0)
+                    }
+                }
+                start(mut w, next, 0)
+                if k + 1 == end_at {
+                    end(mut w, 68)
+                }
+                continue
+            }
         } else if c.pat_kind[at] == patterns.P_WILD || c.pat_kind[at] == patterns.P_BIND {
             if a.guard == None && k + 1 != end_at {
                 return Error(Expression(x.index))
@@ -770,7 +891,7 @@ fn wrap_payload(
     op(mut w, 27)
     id(mut w, dst)
     id(mut w, tag)
-    if field != types.UNIT {
+    if !empty_type(field) {
         let at = field_place(c, ids, mut w, dst, tag, 0, field)?
         if let Some(child) = declared(c, ids, field) {
             let source = declared_place(mut w, 1, part, child.row)
@@ -971,6 +1092,8 @@ fn unwrap_value(
     from: u32,
     arm: u32,
     t: u32,
+    output: u32,
+    moving: bool,
 ) -> Result[u32, Issue] {
     let value = selector(mut w, from)?
     let success = block(mut w)
@@ -1001,6 +1124,21 @@ fn unwrap_value(
         byte(mut w, 0)
     }
     start(mut w, success, 0)
+    if empty_type(t) {
+        return Ok(check.NONE)
+    }
+    if w.normal && moving {
+        if let Some(layout) = declared(c, ids, t) {
+            let at = field_place(c, ids, mut w, from, arm, 0, t)?
+            let dst = if output == check.NONE {
+                declared_slot(mut w, layout.row, layout.size)
+            } else {
+                output
+            }
+            transfer(mut w, dst, at)
+            return Ok(address_of(mut w, dst, layout.row))
+        }
+    }
     get_field(c, ids, mut w, from, arm, 0, t)
 }
 
@@ -1066,7 +1204,7 @@ fn walk_key(
         let fields = types.payload(m, c.tys, c.field_ty, t, 0)
         for i in 0u64 .. list.len(fields) {
             let item = fields[i]
-            if item == types.UNIT {
+            if empty_type(item) {
                 continue
             }
             let x = field_place(c, ids, mut w, a, 0, ir.narrow(i), item)?
@@ -1089,7 +1227,7 @@ fn walk_key(
         let mut pairs: List[(u32, u32, u32)] = ir.empty_list()
         for i in 0u64 .. list.len(fields) {
             let item = fields[i]
-            if item == types.UNIT {
+            if empty_type(item) {
                 continue
             }
             if next == check.NONE {
@@ -1179,4 +1317,353 @@ fn key_equality(
     let order = resume(mut w, j)
     let zero = literal(mut w, types.I8, 0)?
     binary(mut w, operator, types.I8, order, zero)
+}
+
+fn pick_ordered(mut w: Writer, ty: u32, operator: u8, a: u32, b: u32) -> Result[u32, Issue] {
+    let take_a = binary(mut w, operator, ty, a, b)?
+    let mut j = Join(
+        block: block(mut w),
+        result: register(mut w, ty)?,
+        scalar: true,
+        site: check.NONE,
+        bytes: false,
+        row: check.NONE,
+    )
+    let left = block(mut w)
+    let right = block(mut w)
+    split(mut w, take_a, left, right)
+    start(mut w, left, 0)
+    leg(mut w, mut j, a)?
+    start(mut w, right, 0)
+    leg(mut w, mut j, b)?
+    Ok(resume(mut w, j))
+}
+
+fn order_minmax_call(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    x: source.syntax.ExprId,
+    args: source.syntax.Range,
+) -> Result[u32, Issue] {
+    let i: u64 = int.widen(x.index)
+    let ty = c.types[i]
+    let which = c.target[i]
+    let a = expression(m, c, ids, mut w, check.arg(m, args, 0).value)?
+    let b = expression(m, c, ids, mut w, check.arg(m, args, 1).value)?
+    if which == 0 {
+        step(mut w)
+        return pick_ordered(mut w, ty, source.syntax.LT, a, b)
+    }
+    if which == 1 {
+        step(mut w)
+        return pick_ordered(mut w, ty, source.syntax.GT, a, b)
+    }
+    let hi = expression(m, c, ids, mut w, check.arg(m, args, 2).value)?
+    step(mut w)
+    let ok = binary(mut w, source.syntax.LE, ty, b, hi)?
+    let good = block(mut w)
+    let bad = block(mut w)
+    split(mut w, ok, good, bad)
+    start(mut w, bad, 0)
+    end(mut w, 69)
+    byte(mut w, 1)
+    failure_edge(mut w)
+    start(mut w, good, 0)
+    let low = pick_ordered(mut w, ty, source.syntax.GT, a, b)?
+    pick_ordered(mut w, ty, source.syntax.LT, low, hi)
+}
+
+fn order_scalar(
+    mut w: Writer,
+    t: u32,
+    x: u32,
+    y: u32,
+    less_b: u32,
+    greater_b: u32,
+) -> Result[(), Issue] {
+    let lt = binary(mut w, source.syntax.LT, t, x, y)?
+    let check_gt = block(mut w)
+    split(mut w, lt, less_b, check_gt)
+    start(mut w, check_gt, 0)
+    let gt = binary(mut w, source.syntax.GT, t, x, y)?
+    let next = block(mut w)
+    split(mut w, gt, greater_b, next)
+    start(mut w, next, 0)
+    Ok(())
+}
+
+fn walk_order(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    t: u32,
+    a: u32,
+    b: u32,
+    less_b: u32,
+    greater_b: u32,
+) -> Result[(), Issue] {
+    if empty_type(t) {
+        return Ok(())
+    }
+    if types.is_integer(t) || t == types.BOOL || t == types.CHAR {
+        let x = read(mut w, a, t)?
+        let y = read(mut w, b, t)?
+        return order_scalar(mut w, t, x, y, less_b, greater_b)
+    }
+    if t == types.STRING || octets(c, t) {
+        let len_a = header_word(mut w, a, 1)?
+        let len_b = header_word(mut w, b, 1)?
+        let limit = pick_ordered(mut w, types.U64, source.syntax.LT, len_a, len_b)?
+        let zero = literal(mut w, types.U64, 0)?
+        let cursor = slot(mut w, types.U64)?
+        write(mut w, cursor, zero)
+        let head = block(mut w)
+        let body = block(mut w)
+        let after = block(mut w)
+        jump_to(mut w, head)
+        let idx = read(mut w, cursor, types.U64)?
+        let more = binary(mut w, source.syntax.LT, types.U64, idx, limit)?
+        split(mut w, more, body, after)
+        start(mut w, body, 0)
+        let pa = word_at(mut w, a, idx, types.U8)?
+        let pb = word_at(mut w, b, idx, types.U8)?
+        let ba = read(mut w, pa, types.U8)?
+        let bb = read(mut w, pb, types.U8)?
+        order_scalar(mut w, types.U8, ba, bb, less_b, greater_b)?
+        step(mut w)
+        let one = literal(mut w, types.U64, 1)?
+        let (next, _) = arithmetic(mut w, 0, idx, one, false)?
+        write(mut w, cursor, next)
+        end(mut w, 64)
+        edge(mut w, head)
+        start(mut w, after, 0)
+        return order_scalar(mut w, types.U64, len_a, len_b, less_b, greater_b)
+    }
+    if let types.ListOf(item) = c.tys[int.widen(t)] {
+        let len_a = header_word(mut w, a, 1)?
+        let len_b = header_word(mut w, b, 1)?
+        let limit = pick_ordered(mut w, types.U64, source.syntax.LT, len_a, len_b)?
+        let zero = literal(mut w, types.U64, 0)?
+        let cursor = slot(mut w, types.U64)?
+        write(mut w, cursor, zero)
+        let head = block(mut w)
+        let body = block(mut w)
+        let after = block(mut w)
+        jump_to(mut w, head)
+        let idx = read(mut w, cursor, types.U64)?
+        let more = binary(mut w, source.syntax.LT, types.U64, idx, limit)?
+        split(mut w, more, body, after)
+        start(mut w, body, 0)
+        if !empty_type(item) {
+            let pa = sequence_place(c, ids, mut w, a, idx, item)?
+            let pb = sequence_place(c, ids, mut w, b, idx, item)?
+            walk_order(m, c, ids, mut w, item, pa, pb, less_b, greater_b)?
+        }
+        step(mut w)
+        let one = literal(mut w, types.U64, 1)?
+        let (next, _) = arithmetic(mut w, 0, idx, one, false)?
+        write(mut w, cursor, next)
+        end(mut w, 64)
+        edge(mut w, head)
+        start(mut w, after, 0)
+        return order_scalar(mut w, types.U64, len_a, len_b, less_b, greater_b)
+    }
+    if let Some((item, count)) = types.inline_parts(c.tys, t) {
+        if count != 0 && !empty_type(item) {
+            let limit = literal(mut w, types.U64, count)?
+            let zero = literal(mut w, types.U64, 0)?
+            let cursor = slot(mut w, types.U64)?
+            write(mut w, cursor, zero)
+            let head = block(mut w)
+            let body = block(mut w)
+            let after = block(mut w)
+            jump_to(mut w, head)
+            let idx = read(mut w, cursor, types.U64)?
+            let more = binary(mut w, source.syntax.LT, types.U64, idx, limit)?
+            split(mut w, more, body, after)
+            start(mut w, body, 0)
+            let pa = element_at(c, ids, mut w, a, idx, item)?
+            let pb = element_at(c, ids, mut w, b, idx, item)?
+            walk_order(m, c, ids, mut w, item, pa, pb, less_b, greater_b)?
+            step(mut w)
+            let one = literal(mut w, types.U64, 1)?
+            let (next, _) = arithmetic(mut w, 0, idx, one, false)?
+            write(mut w, cursor, next)
+            end(mut w, 64)
+            edge(mut w, head)
+            start(mut w, after, 0)
+        }
+        return Ok(())
+    }
+    if types.is_product(c.tys, t) {
+        let fields = types.payload(m, c.tys, c.field_ty, t, 0)
+        for i in 0u64 .. list.len(fields) {
+            let item = fields[i]
+            if empty_type(item) {
+                continue
+            }
+            let x = field_place(c, ids, mut w, a, 0, ir.narrow(i), item)?
+            let y = field_place(c, ids, mut w, b, 0, ir.narrow(i), item)?
+            walk_order(m, c, ids, mut w, item, x, y, less_b, greater_b)?
+        }
+        return Ok(())
+    }
+    let tags = types.tags(m, c.tys, t)
+    if tags == 0 {
+        return Error(Layout(t))
+    }
+    let left = selector(mut w, a)?
+    let right = selector(mut w, b)?
+    order_scalar(mut w, types.U32, left, right, less_b, greater_b)?
+    let after = block(mut w)
+    for k in 0u32 .. tags {
+        let fields = types.payload(m, c.tys, c.field_ty, t, k)
+        let mut next = check.NONE
+        let mut pairs: List[(u32, u32, u32)] = ir.empty_list()
+        for i in 0u64 .. list.len(fields) {
+            let item = fields[i]
+            if empty_type(item) {
+                continue
+            }
+            if next == check.NONE {
+                let tag_value = literal(mut w, types.U32, int.widen(k))?
+                let on = binary(mut w, source.syntax.EQ, types.U32, left, tag_value)?
+                let yes = block(mut w)
+                next = block(mut w)
+                split(mut w, on, yes, next)
+                start(mut w, yes, 0)
+            }
+            let x = field_place(c, ids, mut w, a, k, ir.narrow(i), item)?
+            let y = field_place(c, ids, mut w, b, k, ir.narrow(i), item)?
+            ir.push(mut pairs, (item, x, y))
+        }
+        if next == check.NONE {
+            continue
+        }
+        for (item, x, y) in pairs {
+            walk_order(m, c, ids, mut w, item, x, y, less_b, greater_b)?
+        }
+        end(mut w, 64)
+        edge(mut w, after)
+        start(mut w, next, 0)
+    }
+    jump_to(mut w, after)
+    Ok(())
+}
+
+fn order_compare_call(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    args: source.syntax.Range,
+    out_ty: u32,
+    output: u32,
+) -> Result[u32, Issue] {
+    let first = check.arg(m, args, 0).value
+    let second = check.arg(m, args, 1).value
+    let raw_ty = c.types[int.widen(first.index)]
+    let through_a = w.normal && held_payload(c, raw_ty) != types.NO_TYPE
+    let ty = if through_a {
+        held_payload(c, raw_ty)
+    } else {
+        raw_ty
+    }
+    let through_b = w.normal && held_payload(c, c.types[int.widen(second.index)]) == ty
+    let Some(out_layout) = declared(c, ids, out_ty) else {
+        return Error(Layout(out_ty))
+    }
+    let mark = list.len(w.owned_text)
+    let a = if through_a {
+        holder_payload(m, c, ids, mut w, first)?
+    } else {
+        expression(m, c, ids, mut w, first)?
+    }
+    let b = if through_b {
+        holder_payload(m, c, ids, mut w, second)?
+    } else {
+        expression(m, c, ids, mut w, second)?
+    }
+    step(mut w)
+    let dst = if output == check.NONE {
+        declared_slot(mut w, out_layout.row, out_layout.size)
+    } else {
+        output
+    }
+    let less_b = block(mut w)
+    let greater_b = block(mut w)
+    let done = block(mut w)
+    if let Some(layout) = declared(c, ids, ty) {
+        let pa = declared_place(mut w, 1, a, layout.row)
+        let pb = declared_place(mut w, 1, b, layout.row)
+        walk_order(m, c, ids, mut w, ty, pa, pb, less_b, greater_b)?
+    } else if !empty_type(ty) {
+        order_scalar(mut w, ty, a, b, less_b, greater_b)?
+    }
+    set_case(mut w, dst, 1)
+    end(mut w, 64)
+    edge(mut w, done)
+    start(mut w, less_b, 0)
+    set_case(mut w, dst, 0)
+    end(mut w, 64)
+    edge(mut w, done)
+    start(mut w, greater_b, 0)
+    set_case(mut w, dst, 2)
+    end(mut w, 64)
+    edge(mut w, done)
+    start(mut w, done, 0)
+    release_text(mut w, mark)
+    Ok(address_of(mut w, dst, out_layout.row))
+}
+
+fn unwrap_or_call(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    x: source.syntax.ExprId,
+    args: source.syntax.Range,
+    output: u32,
+) -> Result[u32, Issue] {
+    let first = check.arg(m, args, 0).value
+    let second = check.arg(m, args, 1).value
+    let src_ty = c.types[int.widen(first.index)]
+    let out_ty = c.types[int.widen(x.index)]
+    let ok_arm = if types.option_of(c.tys, src_ty) != None {
+        1u32
+    } else if types.result_parts(c.tys, src_ty) != None {
+        0u32
+    } else {
+        return Error(Expression(x.index))
+    }
+    let Some(src_layout) = declared(c, ids, src_ty) else {
+        return Error(Layout(src_ty))
+    }
+    let ptr = operand(m, c, ids, mut w, first)?
+    let fallback = expression(m, c, ids, mut w, second)?
+    step(mut w)
+    let mut j = join(c, ids, mut w, x, output)?
+    let ok_b = block(mut w)
+    let else_b = block(mut w)
+    tag_test(mut w, ptr, src_layout.row, ok_arm, ok_b, else_b)?
+    start(mut w, ok_b, 0)
+    let ok_val = if empty_type(out_ty) {
+        check.NONE
+    } else {
+        let base = declared_place(mut w, 1, ptr, src_layout.row)
+        let field = field_place(c, ids, mut w, base, ok_arm, 0, out_ty)?
+        if let Some(ol) = declared(c, ids, out_ty) {
+            transfer(mut w, j.result, field)
+            address_of(mut w, j.result, ol.row)
+        } else {
+            read(mut w, field, out_ty)?
+        }
+    }
+    leg(mut w, mut j, ok_val)?
+    start(mut w, else_b, 0)
+    leg(mut w, mut j, fallback)?
+    Ok(resume(mut w, j))
 }

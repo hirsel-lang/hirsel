@@ -19,8 +19,12 @@ fn empty_niche() -> Niche {
     Niche(offset: 0, width: 0, start: 0, count: 0)
 }
 
+fn empty_type(t: u32) -> bool {
+    t == types.UNIT || t == types.NEVER
+}
+
 fn declared(c: check.Checked, ids: Indices, t: u32) -> Option[Fixed] {
-    if t == types.UNIT {
+    if empty_type(t) {
         return None
     }
     inline_layout(c, ids, t)
@@ -211,7 +215,7 @@ fn measure(
             return Ok(Fixed(row: check.NONE, size: 8, logical: 8, align: 8, spare: empty_niche()))
         }
         if let Some((item, _)) = normal_node(c, t) {
-            if item == types.UNIT {
+            if empty_type(item) {
                 return Error(Layout(t))
             }
             let row = add_row(mut ids, Plain)
@@ -355,7 +359,7 @@ fn measure(
             view_option = true
         },
         types.TupleOf(..) | types.OptionOf(_) | types.ResultOf(..) => {},
-        _ if t == types.UNIT || ids.normal && (t == types.EXIT || t == types.CAPACITY) => {},
+        _ if empty_type(t) || ids.normal && (t == types.EXIT || t == types.CAPACITY) => {},
         _ => return Error(Layout(t)),
     }
     let mut rows: List[Case] = ir.empty_list()
@@ -768,7 +772,7 @@ fn get_field(
     index: u32,
     t: u32,
 ) -> Result[u32, Issue] {
-    if t == types.UNIT {
+    if empty_type(t) {
         return Ok(check.NONE)
     }
     let at = field_place(c, ids, mut w, base, arm, index, t)?
@@ -799,6 +803,87 @@ fn snapshot(mut w: Writer, layout: Fixed, value: u32) -> u32 {
     let src = declared_place(mut w, 1, value, layout.row)
     transfer(mut w, dst, src)
     address_of(mut w, dst, layout.row)
+}
+
+fn borrowed_field(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    w: Writer,
+    t: u32,
+    output: u32,
+    arm: u32,
+    index: u32,
+) -> bool {
+    if !w.normal {
+        return false
+    }
+    if option.is_some(map.get(w.view_places, output)) {
+        return true
+    }
+    if output != check.NONE
+        && output == w.output
+        && option.is_some(ir.map_get(ids.view_results, w.function)) {
+        return true
+    }
+    match c.tys[int.widen(t)] {
+        types.OptionViewOf(..) => true,
+        types.RecordOf(r) => {
+            let rec = m.records[int.widen(r)]
+            rec.is_scoped && check.direct_view(m, m.fields[int.widen(rec.fields.start + index)].ty)
+        },
+        types.SumOf(s) => {
+            let sum = m.sums[int.widen(s)]
+            if !sum.is_scoped {
+                return false
+            }
+            let item = m.variants[int.widen(sum.variants.start + arm)]
+            check.direct_view(m, m.fields[int.widen(item.fields.start + index)].ty)
+        },
+        _ => false,
+    }
+}
+
+fn constant_value(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    target: u32,
+    t: u32,
+    output: u32,
+) -> Result[u32, Issue] {
+    if option.is_some(types.inline_parts(c.tys, t)) {
+        return array_value(c, ids, mut w, target, t)
+    }
+    let k: u64 = int.widen(target)
+    let bound = m.constants[k].value
+    if bound.index == source.syntax.NO_BODY {
+        if list.len(c.const_words[k]) == 1 {
+            let word = c.const_words[k][0]
+            if let Some(layout) = declared(c, ids, t) && types.tags(m, c.tys, t) != 0 {
+                let dst = if output == check.NONE {
+                    declared_slot(mut w, layout.row, layout.size)
+                } else {
+                    output
+                }
+                set_case(mut w, dst, ir.narrow(word))
+                return Ok(address_of(mut w, dst, layout.row))
+            }
+            return literal(mut w, t, word)
+        }
+        return Error(Unbound(target))
+    }
+    if (ids.compact || w.normal) && c.kind[int.widen(bound.index)] == check.VARIANT {
+        return construct(m, c, ids, mut w, bound, output)
+    }
+    if !c.constant[int.widen(bound.index)] {
+        if w.normal {
+            return expression_to(m, c, ids, mut w, bound, output)
+        }
+        return Error(Unbound(target))
+    }
+    literal(mut w, t, c.bits[int.widen(bound.index)])
 }
 
 fn construct(
@@ -856,17 +941,60 @@ fn construct(
         }
         if let Some(child) = inline {
             let at = field_place(c, ids, mut w, to, arm, index, ty)?
-            let ptr = address_of(mut w, at, child.row)
-            let inner = declared_place(mut w, 1, ptr, child.row)
-            let mut v = expression_to(m, c, ids, mut w, arg, inner)?
-            if option.is_some(types.inline_parts(c.tys, ty))
-                && c.kind[int.widen(arg.index)] == check.LOCAL
-                && c.local_mut[int.widen(c.target[int.widen(arg.index)])] {
-                v = snapshot(mut w, child, v)
-            }
-            if v != check.NONE && !points_at(w, v, inner) {
-                let from = declared_place(mut w, 1, v, child.row)
-                transfer(mut w, inner, from)
+            if borrowed_field(m, c, ids, w, t, to, arm, index) {
+                let is_tuple = match source.syntax.expr(m, arg) {
+                    Tuple(..) => true,
+                    _ => false,
+                }
+                if is_tuple {
+                    ir.map_insert(mut w.view_places, at, true)
+                    let v = expression_to(m, c, ids, mut w, arg, at)?
+                    if w.terminated {
+                        return Ok(check.NONE)
+                    }
+                    if v != check.NONE && !points_at(w, v, at) {
+                        let from = declared_place(mut w, 1, v, child.row)
+                        op(mut w, 24)
+                        id(mut w, at)
+                        id(mut w, from)
+                        byte(mut w, 0)
+                        byte(mut w, 2)
+                    }
+                } else {
+                    let arg_ty = c.types[int.widen(arg.index)]
+                    let v = if w.normal && ty != arg_ty && ty == held_payload(c, arg_ty) {
+                        holder_payload(m, c, ids, mut w, arg)?
+                    } else {
+                        expression(m, c, ids, mut w, arg)?
+                    }
+                    if w.terminated {
+                        return Ok(check.NONE)
+                    }
+                    if v != check.NONE {
+                        let from = declared_place(mut w, 1, v, child.row)
+                        op(mut w, 24)
+                        id(mut w, at)
+                        id(mut w, from)
+                        byte(mut w, 0)
+                        byte(mut w, 2)
+                    }
+                }
+            } else {
+                let ptr = address_of(mut w, at, child.row)
+                let inner = declared_place(mut w, 1, ptr, child.row)
+                let mut v = expression_to(m, c, ids, mut w, arg, inner)?
+                if w.terminated {
+                    return Ok(check.NONE)
+                }
+                if option.is_some(types.inline_parts(c.tys, ty))
+                    && c.kind[int.widen(arg.index)] == check.LOCAL
+                    && c.local_mut[int.widen(c.target[int.widen(arg.index)])] {
+                    v = snapshot(mut w, child, v)
+                }
+                if v != check.NONE && !points_at(w, v, inner) {
+                    let from = declared_place(mut w, 1, v, child.row)
+                    transfer(mut w, inner, from)
+                }
             }
             if c.kind[i] == check.VARIANT {
                 op(mut w, 27)
@@ -877,6 +1005,9 @@ fn construct(
             let at = field_place(c, ids, mut w, to, arm, index, ty)?
             let ptr = address_of(mut w, at, pointee(c, ids, ty)?)
             let v = expression(m, c, ids, mut w, arg)?
+            if w.terminated {
+                return Ok(check.NONE)
+            }
             op(mut w, 27)
             id(mut w, to)
             id(mut w, arm)
@@ -884,7 +1015,10 @@ fn construct(
             write(mut w, inner, v)
         } else {
             let v = expression(m, c, ids, mut w, arg)?
-            if ty != types.UNIT {
+            if w.terminated {
+                return Ok(check.NONE)
+            }
+            if !empty_type(ty) {
                 let at = field_place(c, ids, mut w, to, arm, index, ty)?
                 write(mut w, at, v)
             }

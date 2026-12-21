@@ -34,6 +34,7 @@ type Writer {
     move_guards: Map[u32, u32],
     owned_rows: Map[u32, u32],
     byte_locals: Map[u32, u32],
+    view_places: Map[u32, bool],
     scalar_loans: Map[u32, bool],
     initializers: Map[u32, source.syntax.ExprId],
     owned_text: List[u32],
@@ -357,6 +358,7 @@ fn writer(base: u32) -> Writer {
         move_guards: map.new(),
         owned_rows: map.new(),
         byte_locals: map.new(),
+        view_places: map.new(),
         scalar_loans: map.new(),
         initializers: map.new(),
         owned_text: ir.empty_list(),
@@ -425,8 +427,8 @@ fn enter(
     environment: u32,
 ) -> Result[(u32, u32), Issue] {
     let destination = declared(c, ids, carried(ids, sig.result, source.syntax.PLAIN))
-    if let Some((row, _)) = ir.map_get(ids.view_results, w.function) {
-        let _ = pointer(mut w, row)
+    if let Some(vr) = ir.map_get(ids.view_results, w.function) {
+        let _ = pointer(mut w, vr.row)
     } else if let Some(layout) = destination {
         let _ = pointer(mut w, layout.row)
     }
@@ -437,7 +439,7 @@ fn enter(
     }
     for k in 0u64 .. list.len(sig.params) {
         let t = carried(ids, sig.params[k], sig.modes[k])
-        let reg = if t == types.UNIT {
+        let reg = if empty_type(t) {
             check.NONE
         } else if let Some(layout) = declared(c, ids, t) {
             pointer(mut w, layout.row)
@@ -547,7 +549,7 @@ fn lower_body(
     }
     for k in 0u64 .. list.len(sig.params) {
         let t = sig.params[k]
-        if sig.modes[k] == source.syntax.TAKE && t != types.UNIT {
+        if sig.modes[k] == source.syntax.TAKE && !empty_type(t) {
             let reg = w.locals[k]
             if let Some(layout) = declared(c, ids, t) {
                 let at = declared_place(mut w, 1, reg, layout.row)
@@ -571,7 +573,7 @@ fn lower_body(
             }
             continue
         }
-        if sig.modes[k] != source.syntax.MUT {
+        if sig.modes[k] != source.syntax.MUT || empty_type(t) {
             continue
         }
         if let Some(layout) = declared(c, ids, sig.params[k]) {
@@ -613,9 +615,13 @@ fn lower_body(
         byte(mut w, 0)
     }
     if let Some(layout) = declared(c, ids, sig.result) {
-        let dst = if let Some((row, _)) = ir.map_get(ids.view_results, w.function) {
-            let wrap = declared_place(mut w, 1, dest, row)
-            field_place(c, ids, mut w, wrap, 0, 0, sig.result)?
+        let dst = if let Some(vr) = ir.map_get(ids.view_results, w.function) {
+            let wrap = declared_place(mut w, 1, dest, vr.row)
+            if vr.wrapped {
+                field_place(c, ids, mut w, wrap, 0, 0, sig.result)?
+            } else {
+                wrap
+            }
         } else {
             declared_place(mut w, 1, dest, layout.row)
         }
@@ -787,7 +793,7 @@ fn apply_call(
     for k in check.low(args) .. check.high(args) {
         let x = m.args[k].value
         let t = sig.params[k - check.low(args)]
-        let v = if sig.modes[k - check.low(args)] == source.syntax.MUT && t != types.UNIT {
+        let v = if sig.modes[k - check.low(args)] == source.syntax.MUT && !empty_type(t) {
             let home = mutable_place(m, c, ids, mut w, x)?
             address_of(mut w, home, pointee(c, ids, t)?)
         } else if sig.modes[k - check.low(args)] == source.syntax.TAKE
@@ -800,6 +806,10 @@ fn apply_call(
             holder_payload(m, c, ids, mut w, x)?
         } else {
             expression(m, c, ids, mut w, x)?
+        }
+        if w.terminated {
+            release_text(mut w, mark)
+            return Ok(check.NONE)
         }
         let form = c.kind[int.widen(x.index)]
         if form == check.LIST_NEW && c.bits[int.widen(x.index)] == 1 && octets(c, t) {
@@ -931,8 +941,10 @@ fn emit_call(
     let ty = carried(ids, sig.result, source.syntax.PLAIN)
     let mut result = output
     if let Some(layout) = destination {
-        if let Some((row, _)) = ir.map_get(ids.view_results, signature) {
-            result = declared_slot(mut w, row, layout.size)
+        if let Some(vr) = ir.map_get(ids.view_results, signature) {
+            if vr.wrapped || result == check.NONE {
+                result = declared_slot(mut w, vr.row, layout.size)
+            }
         } else if result == check.NONE {
             result = declared_slot(mut w, layout.row, layout.size)
         }
@@ -949,7 +961,7 @@ fn emit_call(
     }
     for k in 0u64 .. list.len(sig.params) {
         let t = sig.params[k]
-        if t == types.UNIT {
+        if empty_type(t) {
             continue
         }
         let v = values[k]
@@ -995,8 +1007,10 @@ fn emit_call(
             let at = place(mut w, 2, result, None, ty)?
             write(mut w, at, returned)
         }
-        if option.is_some(ir.map_get(ids.view_results, signature)) {
-            result = field_place(c, ids, mut w, result, 0, 0, sig.result)?
+        if let Some(vr) = ir.map_get(ids.view_results, signature) {
+            if vr.wrapped {
+                result = field_place(c, ids, mut w, result, 0, 0, sig.result)?
+            }
         }
         return Ok(address_of(mut w, result, layout.row))
     }
@@ -1022,11 +1036,14 @@ fn invoke(
         compact_index(mut target, callee)
         let mut results: List[u32] = ir.empty_list()
         let mut value = check.NONE
-        if !dest && ty != types.UNIT {
+        if !dest && !empty_type(ty) {
             value = value_register(c, mut w, ty)?
             ir.push(mut results, value)
         }
         core_call(mut w, target, signature, n, operands, results, true)
+        if ty == types.NEVER {
+            end(mut w, 68)
+        }
         return Ok(value)
     }
     op(mut w, 17)
@@ -1036,7 +1053,7 @@ fn invoke(
     let mut result = check.NONE
     id(mut w, n)
     ir.extend(mut w.blocks[w.here], operands)
-    if dest || ty == types.UNIT {
+    if dest || empty_type(ty) {
         id(mut w, 0)
     } else {
         result = value_register(c, mut w, ty)?
@@ -1044,6 +1061,9 @@ fn invoke(
         id(mut w, result)
     }
     failure_edge(mut w)
+    if ty == types.NEVER {
+        end(mut w, 68)
+    }
     Ok(result)
 }
 
@@ -1092,17 +1112,7 @@ fn expression_to(
         return literal(mut w, t, c.bits[i])
     }
     if c.kind[i] == check.CONSTANT {
-        if option.is_some(types.inline_parts(c.tys, t)) {
-            return array_value(c, ids, mut w, c.target[i], t)
-        }
-        let bound = m.constants[int.widen(c.target[i])].value
-        if ids.compact && c.kind[int.widen(bound.index)] == check.VARIANT {
-            return construct(m, c, ids, mut w, bound, output)
-        }
-        if !c.constant[int.widen(bound.index)] {
-            return Error(Unbound(c.target[i]))
-        }
-        return literal(mut w, t, c.bits[int.widen(bound.index)])
+        return constant_value(m, c, ids, mut w, c.target[i], t, output)
     }
     if w.normal && c.kind[i] == check.DROP {
         return explicit_drop(m, c, ids, mut w, x)
@@ -1143,7 +1153,7 @@ fn expression_to(
             clear_callable(mut w, layout, from)
             return Ok(address_of(mut w, output, layout.row))
         }
-        if c.local_mut[int.widen(key)] && t != types.UNIT {
+        if c.local_mut[int.widen(key)] && !empty_type(t) {
             if let Some(layout) = declared(c, ids, t) {
                 let ptr = address_of(mut w, home, layout.row)
                 if key == w.returned_local && output == w.output {
@@ -1173,6 +1183,9 @@ fn expression_to(
             || c.kind[i] == check.TRY_NARROW
             || c.kind[i] == check.LEADING_ZEROS
             || c.kind[i] == check.TRAILING_ZEROS
+            || c.kind[i] == check.COUNT_ONES
+            || c.kind[i] == check.REVERSE
+            || c.kind[i] == check.MUL_WIDE
             || c.kind[i] == check.CHECKED
             || c.kind[i] == check.WRAPPING
             || c.kind[i] == check.SATURATING => integer_call(m, c, ids, mut w, x, args),
@@ -1284,10 +1297,8 @@ fn expression_to(
             failure_edge(mut w)
             Ok(dst)
         },
-        Loop(body: b, limit: None, ..) if t == types.NEVER || t == types.UNIT => {
-            let head = block(mut w)
-            jump_to(mut w, head)
-            repeat_body(m, c, ids, mut w, b, head, check.NONE)
+        Loop(body: b, limit: lim, ..) if t == types.NEVER || t == types.UNIT => {
+            bounded_loop(m, c, ids, mut w, b, lim)
         },
         Break(value: None, ..) => leave_iteration(mut w, x, false),
         Continue(..) => leave_iteration(mut w, x, true),
@@ -1382,10 +1393,10 @@ fn expression_to(
             let ptr = expression(m, c, ids, mut w, input)?
             clone_value(m, c, ids, mut w, t, ptr, output, input)
         },
-        Call(args: args, ..) if c.kind[i] == check.UNWRAP => {
+        Call(args: args, ..) if c.kind[i] == check.UNWRAP || c.kind[i] == check.UNWRAP_VIEW => {
             let v = operand(m, c, ids, mut w, check.arg(m, args, 0).value)?
             step(mut w)
-            unwrap_value(c, ids, mut w, v, c.target[i], t)
+            unwrap_value(c, ids, mut w, v, c.target[i], t, output, c.kind[i] == check.UNWRAP)
         },
         Call(args: args, ..) if c.kind[i] == check.FLOAT_CALL => {
             let kind = c.target[i] / 256
@@ -1451,7 +1462,8 @@ fn expression_to(
             args: args,
             ..,
         ) if grows(c.kind[i])
-            && c.kind[i] != check.PUT_WORD_LE => extend(m, c, ids, mut w, c.kind[i], args),
+            && c.kind[i] != check.PUT_WORD_LE
+            && c.kind[i] != check.LIST_RESERVE => extend(m, c, ids, mut w, c.kind[i], args),
         Format(..) => formatted(m, c, ids, mut w, x, None),
         Call(args: args, ..) if c.kind[i] == check.OF_BYTES => {
             let arg = check.arg(m, args, 0).value
@@ -1459,6 +1471,34 @@ fn expression_to(
             take_bytes(c, mut w, arg)?
             step(mut w)
             Ok(v)
+        },
+        Call(args: args, ..) if c.kind[i] == check.INTO_BYTES => {
+            let arg = check.arg(m, args, 0).value
+            let v = expression(m, c, ids, mut w, arg)?
+            step(mut w)
+            if w.normal {
+                return clone_octets(ids, mut w, ids.text, v, output)
+            }
+            Ok(v)
+        },
+        Call(args: args, ..) if w.normal && c.kind[i] == check.LENT_BYTES => {
+            let arg = check.arg(m, args, 0).value
+            let Some(fl) = declared(c, ids, c.types[int.widen(arg.index)]) else {
+                return Error(Layout(c.types[int.widen(arg.index)]))
+            }
+            let v = expression(m, c, ids, mut w, arg)?
+            step(mut w)
+            let base = declared_place(mut w, 1, v, fl.row)
+            let dst = if output == check.NONE {
+                declared_slot(mut w, 0, 24)
+            } else {
+                output
+            }
+            op(mut w, 52)
+            id(mut w, dst)
+            byte(mut w, 11)
+            id(mut w, base)
+            Ok(address_of(mut w, dst, 0))
         },
         Literal(..) if t == types.STRING => static_value(ids, mut w, x),
         Literal(..) if octets(c, t) => bytes_literal(ids, mut w, x, output),
@@ -1477,6 +1517,21 @@ fn expression_to(
             let desc = expression(m, c, ids, mut w, input)?
             step(mut w)
             callable(mut w, ids, t, desc)
+        },
+        Call(args: args, ..) if w.normal && c.kind[i] == check.CODE_IDENTITY => {
+            let input = check.arg(m, args, 0).value
+            let desc = expression(m, c, ids, mut w, input)?
+            step(mut w)
+            let dst = if output == check.NONE {
+                declared_slot(mut w, 0, 24)
+            } else {
+                output
+            }
+            op(mut w, 52)
+            id(mut w, dst)
+            byte(mut w, 6)
+            id(mut w, desc)
+            Ok(address_of(mut w, dst, 0))
         },
         Call(args: args, ..) if w.normal && c.kind[i] == check.WRITE_BYTES && c.target[i] <= 4 => {
             write_stream(m, c, ids, mut w, args, t, c.target[i], output)
@@ -1763,19 +1818,52 @@ fn expression_to(
             next_scalar(m, c, ids, mut w, x, args, output)
         },
         Call(args: args, ..) if c.kind[i] == check.LIST_CAPACITY => {
-            let input = check.arg(m, args, 0).value
-            let src = c.types[int.widen(input.index)]
-            if option.is_some(ir.map_get(ids.sequence_items, src)) {
-                let base = operand(m, c, ids, mut w, input)?
-                step(mut w)
-                return header_word(mut w, base, 2)
-            }
-            if !octets(c, src) {
-                return Error(Expression(x.index))
-            }
-            let ptr = expression(m, c, ids, mut w, input)?
-            step(mut w)
-            byte_capacity(mut w, ids, ptr)
+            list_capacity_call(m, c, ids, mut w, x, args)
+        },
+        Call(args: args, ..) if c.kind[i] == check.LIST_RESERVE => {
+            list_reserve_call(m, c, ids, mut w, args)
+        },
+        Call(args: args, ..) if c.kind[i] == check.LIST_SET => {
+            list_set_call(m, c, ids, mut w, args, output)
+        },
+        Call(args: args, ..) if c.kind[i] == check.LIST_SWAP => {
+            list_swap_call(m, c, ids, mut w, args)
+        },
+        Call(args: args, ..) if c.kind[i] == check.LIST_POP => {
+            list_pop_call(m, c, ids, mut w, x, args, output)
+        },
+        Call(args: args, ..) if c.kind[i] == check.ORDER => {
+            order_minmax_call(m, c, ids, mut w, x, args)
+        },
+        Call(args: args, ..) if c.kind[i] == check.UNWRAP_OR => {
+            unwrap_or_call(m, c, ids, mut w, x, args, output)
+        },
+        Call(
+            args: args,
+            ..,
+        ) if c.kind[i] == check.LIST_CLEAR
+            || c.kind[i] == check.LIST_TRUNCATE
+            || c.kind[i] == check.LIST_GET
+            || c.kind[i] == check.LIST_INSERT
+            || c.kind[i] == check.SWAP_REMOVE
+            || c.kind[i] == check.COPY_FROM_SLICE
+            || c.kind[i] == check.COPY_WITHIN
+            || c.kind[i] == check.FILL_SLICE
+            || c.kind[i] == check.FILL_WITHIN
+            || w.normal && c.kind[i] == check.LIST_SLICE => {
+            list_extra_call(m, c, ids, mut w, x, args, output)
+        },
+        Call(
+            args: args,
+            ..,
+        ) if c.kind[i] == check.COMPARE_ORDER || c.kind[i] == check.COMPARE_BYTES => {
+            order_compare_call(m, c, ids, mut w, args, t, output)
+        },
+        Call(args: args, ..) if w.normal && c.kind[i] == check.BOX_NEW => {
+            box_new_call(m, c, ids, mut w, args, t, output)
+        },
+        Call(args: args, ..) if w.normal && c.kind[i] == check.BOX_UNBOX => {
+            box_unbox_call(m, c, ids, mut w, args, t, output)
         },
         Call(
             callee: f,
@@ -1788,7 +1876,8 @@ fn expression_to(
             ..,
         ) if c.kind[i] == check.WORD_LE
             || c.kind[i] == check.WORD_BE
-            || c.kind[i] == check.PUT_WORD_LE => {
+            || c.kind[i] == check.PUT_WORD_LE
+            || c.kind[i] == check.SET_WORD_LE => {
             let mark = list.len(w.owned_text)
             let value = word_call(m, c, ids, mut w, x, args)?
             release_text(mut w, mark)
@@ -1834,11 +1923,17 @@ fn expression_to(
         },
         Call(args: args, ..) if c.kind[i] == check.LIST_LEN => {
             let arg = check.arg(m, args, 0).value
-            let through = w.normal && held_list(c, c.types[int.widen(arg.index)])
+            let raw_ty = c.types[int.widen(arg.index)]
+            let through = w.normal
+                && (
+                    held_list(c, raw_ty)
+                        || held_map(c, raw_ty)
+                        || held_payload(c, raw_ty) == types.STRING
+                )
             let src = if through {
-                held_payload(c, c.types[int.widen(arg.index)])
+                held_payload(c, raw_ty)
             } else {
-                c.types[int.widen(arg.index)]
+                raw_ty
             }
             let is_seq = match c.tys[int.widen(src)] {
                 types.ListOf(_) => true,
@@ -1876,18 +1971,10 @@ fn expression_to(
             release_text(mut w, mark)
             Ok(n)
         },
-        While(condition: condition, body: body, limit: None, ..) => {
-            let head = block(mut w)
-            let yes = block(mut w)
-            let no = block(mut w)
-            end(mut w, 64)
-            edge(mut w, head)
-            start(mut w, head, 0)
-            let pred = expression(m, c, ids, mut w, condition)?
-            split(mut w, pred, yes, no)
-            start(mut w, yes, 0)
-            repeat_body(m, c, ids, mut w, body, head, no)
+        While(condition: condition, body: body, limit: lim, ..) => {
+            bounded_while(m, c, ids, mut w, condition, body, lim)
         },
+        Entered(body: b, ..) => entered_loop(m, c, ids, mut w, b, output),
         // A record update moves the fields it keeps out of its source, which no
         // closed operation can describe yet.
         Update(..) => Error(Expression(x.index)),

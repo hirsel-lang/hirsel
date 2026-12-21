@@ -18,6 +18,12 @@ type RowOrigin =
     // The resource holder row whose node this pointer row names.
     | ResourceNode(u32)
 
+type ViewResult: plain {
+    row: u32,
+    param: u32,
+    wrapped: bool,
+}
+
 type Indices {
     normal: bool,
     hook: bool,
@@ -46,7 +52,7 @@ type Indices {
     static_ids: Map[Bytes, u32],
     static_ranges: Map[u32, (u64, u64)],
     aggregate_rows: Map[u32, u32],
-    view_results: Map[u32, (u32, u32)],
+    view_results: Map[u32, ViewResult],
     text: u32,
     raw_text: List[u32],
     static_string: u32,
@@ -105,7 +111,11 @@ fn add_row(mut ids: Indices, origin: RowOrigin) -> u32 {
 
 // Rows past the table, such as scalar rows, have no recorded origin.
 fn origin_of(ids: Indices, row: u32) -> RowOrigin noalloc {
-    if int.widen(row) < list.len(ids.rows) { ids.rows[int.widen(row)] } else { Plain }
+    if int.widen(row) < list.len(ids.rows) {
+        ids.rows[int.widen(row)]
+    } else {
+        Plain
+    }
 }
 
 fn static_ref(ids: Indices, row: u32) -> Option[u32] noalloc {
@@ -198,6 +208,22 @@ fn held_list(c: check.Checked, t: u32) -> bool {
         }
 }
 
+fn held_map(c: check.Checked, t: u32) -> bool {
+    if types.held(c.tys, t) == types.NO_TYPE {
+        return false
+    }
+    let item = held_payload(c, t)
+    item != types.NO_TYPE && types.map_parts(c.tys, item) != None
+}
+
+fn held_indexable(c: check.Checked, t: u32) -> bool {
+    if held_list(c, t) {
+        return true
+    }
+    let item = held_payload(c, t)
+    item != types.NO_TYPE && option.is_some(types.inline_parts(c.tys, item))
+}
+
 // A plain or scoped callable can sit in an option, a list or a field, or
 // come from code.callable, with no literal or parameter of its own type.
 // It still needs its ABI before code rows are fixed.
@@ -235,6 +261,9 @@ fn nested_signatures(
     }
     if let types.StaticFnOf(ft) = c.tys[int.widen(t)] {
         return nested_signatures(m, c, mut ids, mut seen, ft, depth + 1)
+    }
+    if let Some((item, _)) = normal_node(c, t) {
+        return nested_signatures(m, c, mut ids, mut seen, item, depth + 1)
     }
     if let Some((item, _)) = types.inline_parts(c.tys, t) {
         return nested_signatures(m, c, mut ids, mut seen, item, depth + 1)
@@ -281,13 +310,28 @@ fn check_holder_reads(
         return Ok(())
     }
     // A normal body clones or lends a shared payload in place.
-    if normal && kind == check.HANDLE_CALL && check.payload_clone(m, ir.narrow(site)) {
+    if normal
+        && (
+            kind == check.CLONE
+                || kind == check.HANDLE_CALL && check.payload_clone(m, ir.narrow(site))
+        ) {
         return Ok(())
     }
     if normal
-        && kind == check.LIST_LEN
-        && held_list(c, c.types[int.widen(check.arg(m, args, 0).value.index)]) {
-        return Ok(())
+        && (
+            kind == check.LIST_LEN
+                || kind == check.LIST_IS_EMPTY
+                || kind == check.LIST_CAPACITY
+                || kind == check.LIST_GET
+                || kind == check.LIST_SLICE
+                || kind == check.COMPARE_BYTES
+        ) {
+        let t0 = c.types[int.widen(check.arg(m, args, 0).value.index)]
+        if held_list(c, t0)
+            || kind != check.LIST_CAPACITY
+                && (held_map(c, t0) || held_payload(c, t0) == types.STRING) {
+            return Ok(())
+        }
     }
     for k in check.low(args) .. check.high(args) {
         let a = m.args[k]
@@ -296,7 +340,7 @@ fn check_holder_reads(
         }
         let t = c.types[int.widen(a.value.index)]
         if kind == check.VARIANT {
-            if types.copied_payload(
+            let want = types.copied_payload(
                 m,
                 c.tys,
                 c.field_ty,
@@ -306,16 +350,43 @@ fn check_holder_reads(
                 c.arg_field[k],
                 k - check.low(args),
             )
-                != types.NO_TYPE {
+            if want != types.NO_TYPE && !(normal && want == held_payload(c, t)) {
                 return Error(Expression(a.value.index))
             }
             continue
         }
         let param = if kind == check.FUNCTION {
             c.signatures[int.widen(c.target[site])].params[k - check.low(args)]
-        } else if normal && kind == check.LIST_PUSH && k == check.low(args) + 1 {
-            // A pushed holder moves into the list whole, so nothing reads it.
+        } else if normal
+            && (
+                kind == check.LIST_PUSH && k == check.low(args) + 1
+                    || (kind == check.LIST_SET || kind == check.LIST_INSERT)
+                        && k == check.low(args) + 2
+            ) {
+            // A pushed or set holder moves into the list whole, so nothing reads it.
             list_item(c, c.types[int.widen(m.args[check.low(args)].value.index)])
+        } else if normal
+            && (
+                kind == check.MAP_GET
+                    || kind == check.MAP_CALL && c.target[site] == check.MAP_OP_CONTAINS
+            ) {
+            if k == check.low(args) && held_map(c, t) {
+                held_payload(c, t)
+            } else if k == check.low(args) + 1 {
+                let raw_map = c.types[int.widen(m.args[check.low(args)].value.index)]
+                let map_ty = if held_map(c, raw_map) {
+                    held_payload(c, raw_map)
+                } else {
+                    raw_map
+                }
+                if let Some((key_ty, _)) = types.map_parts(c.tys, map_ty) {
+                    key_ty
+                } else {
+                    types.NO_TYPE
+                }
+            } else {
+                types.NO_TYPE
+            }
         } else {
             types.NO_TYPE
         }
@@ -549,7 +620,9 @@ fn index_graph(
         for j in 0u64 .. list.len(sig.params) {
             let t = sig.params[j]
             include_type(m, c, mut ids, t)?
-            if sig.modes[j] == source.syntax.MUT && option.is_none(declared(c, ids, t)) {
+            if sig.modes[j] == source.syntax.MUT
+                && !empty_type(t)
+                && option.is_none(declared(c, ids, t)) {
                 scalar_pointer(m, c, mut ids, t)?
             }
         }
@@ -582,9 +655,15 @@ fn index_graph(
     for k in 0u64 .. list.len(graph.members) {
         let f = m.functions[int.widen(graph.members[k])]
         for j in graph.starts[k] .. int.widen::[u32, u64](f.body.index) + 1 {
-            if c.kind[j] == check.CONSTANT
-                && option.is_some(types.inline_parts(c.tys, c.types[j])) {
-                array_static(c, mut ids, c.target[j], c.types[j])?
+            if c.kind[j] == check.CONSTANT {
+                if option.is_some(types.inline_parts(c.tys, c.types[j])) {
+                    array_static(c, mut ids, c.target[j], c.types[j])?
+                } else if ids.normal {
+                    let bound = m.constants[int.widen(c.target[j])].value
+                    if bound.index != source.syntax.NO_BODY && !c.constant[int.widen(bound.index)] {
+                        index_expression(m, c, mut ids, int.widen(bound.index), ir.narrow(k))?
+                    }
+                }
             }
         }
     }
@@ -652,11 +731,21 @@ fn index_expression(
             ids.work = 0
         },
         Call(callee: f, args: args, ..) => {
-            // Latest consumes the Arc itself and arc.share lends it, with no
-            // implicit payload read.
+            // Latest consumes the Arc itself, arc.share lends it, and
+            // arc.with_unique borrows it mutably with no implicit payload read.
             let op = latest_op(m, f)
             let consumed = c.kind[j] == check.HANDLE_TAKE && (op == Some(10u8) || op == Some(12u8))
-            if !(ids.normal && (consumed || c.kind[j] == check.HANDLE_CALL && op == Some(1u8))) {
+            let arc_direct = c.kind[j] == check.HANDLE_CALL && (op == Some(1u8) || op == Some(2u8))
+            let box_direct = c.kind[j] == check.BOX_UNBOX
+            if ids.normal && c.kind[j] == check.HANDLE_CALL && op == Some(2u8) {
+                let first = check.arg(m, args, 0).value
+                if let types.ArcOf(item) = c.tys[int.widen(c.types[int.widen(first.index)])] {
+                    if !empty_type(item) && option.is_none(declared(c, ids, item)) {
+                        scalar_pointer(m, c, mut ids, item)?
+                    }
+                }
+            }
+            if !(ids.normal && (consumed || arc_direct || box_direct)) {
                 check_holder_reads(m, c, j, args, ids.normal)?
             }
         },
@@ -668,7 +757,13 @@ fn index_expression(
             && !(
                 ids.normal && held_payload(c, c.types[int.widen(b.index)]) != types.NO_TYPE
             ) => return Error(Expression(ir.narrow(j))),
-        Index(base: b, ..) if held_place(c, b) => return Error(Expression(ir.narrow(j))),
+        Index(
+            base: b,
+            ..,
+        ) if held_place(c, b)
+            && !(
+                ids.normal && held_indexable(c, c.types[int.widen(b.index)])
+            ) => return Error(Expression(ir.narrow(j))),
         If(condition: x, ..) if held_place(c, x) => return Error(Expression(x.index)),
         While(condition: x, ..) if held_place(c, x) => return Error(Expression(x.index)),
         Unary(operand: x, ..) if held_place(c, x) => return Error(Expression(x.index)),
@@ -741,7 +836,12 @@ fn index_expression(
         ids.work = 0
     }
     if ids.storage == check.NONE
-        && (grows(c.kind[j]) || c.kind[j] == check.LIST_NEW && has_count(m, ir.narrow(j))) {
+        && (
+            grows(c.kind[j])
+                || c.kind[j] == check.LIST_INSERT
+                || c.kind[j] == check.INTO_BYTES
+                || c.kind[j] == check.LIST_NEW && has_count(m, ir.narrow(j))
+        ) {
         storage_layout(mut ids)
     }
     // A normal lane load points at its first byte through a u8 pointee.
@@ -906,7 +1006,7 @@ fn adapter_writer(
     let mut values: List[u32] = ir.empty_list()
     for k in 0u64 .. list.len(sig.params) {
         let t = sig.params[k]
-        if t == types.UNIT {
+        if empty_type(t) {
             ir.push(mut values, check.NONE)
             continue
         }
