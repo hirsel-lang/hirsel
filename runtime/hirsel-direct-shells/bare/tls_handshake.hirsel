@@ -27,11 +27,12 @@ fn tls_pull(io: u64, encrypted: bool, out: u64, n: u64) -> bool noalloc {
 fn tls_read_message(io: u64, encrypted: bool) -> u64 noalloc {
     let a = rt.borrow(TlsIo, io)
     let s = rt.borrow_mut(TlsStream, a.stream)
-    let p = s.transcript + s.used
     let mut tag = 0
-    if s.used <= 262140 && tls_pull(io, encrypted, p, 4) {
-        let n = number(p + 1, 3)
-        if n <= 262140 - s.used && tls_pull(io, encrypted, p + 4, n) {
+    if tls_transcript_reserve(a.stream, s.used + 4) && tls_pull(io, encrypted, s.transcript + s.used, 4) {
+        let n = number(s.transcript + s.used + 1, 3)
+        if tls_transcript_reserve(a.stream, s.used + 4 + n)
+            && tls_pull(io, encrypted, s.transcript + s.used + 4, n) {
+            let p = s.transcript + s.used
             s.message = p + 4
             s.size = n
             s.used = s.used + 4 + n
@@ -140,7 +141,7 @@ fn tls_finished(io: u64, send: bool) -> bool noalloc {
         && hash_bytes(n, s.transcript, s.used, tmp + 48)
         && hmac(n, tmp, n, tmp + 48, n, tmp + 96)
     if ok && send {
-        ok = s.used + 4 + n <= 262144
+        ok = tls_transcript_reserve(a.stream, s.used + 4 + n)
         if ok {
             rt.copy(s.transcript + s.used + 4, tmp + 96, n)
             ok = tls_emit(io, 20, true, n)
@@ -182,8 +183,10 @@ fn tls_extension(p: u64, kind: u64, n: u64) noalloc {
 @private_kernel
 fn tls_extensions(p: u64, end: u64, table: u64) -> bool noalloc {
     rt.zero(table, 512)
+    let small = rt.stack_alloc(64, 8)
     let seen = rt.stack_alloc(8192, 8)
-    rt.zero(seen, 8192)
+    let mut count = 0
+    let mut wide = false
     let mut ok = p <= end && end - p >= 2 && number(p, 2) == end - p - 2
     let mut i = p + 2
     while ok && i < end {
@@ -191,11 +194,41 @@ fn tls_extensions(p: u64, end: u64, table: u64) -> bool noalloc {
         if ok {
             let tag = number(i, 2)
             let n = number(i + 2, 2)
-            let at = seen + (tag >> 3)
-            let mask = 1 << (tag & 7)
-            ok = n <= end - i - 4 && (rt.load8(at) & mask) == 0
-            rt.store8(at, rt.load8(at) | mask)
-            if tag < 64 {
+            ok = n <= end - i - 4
+            if ok {
+                if !wide {
+                    let mut j = 0
+                    while ok && j < count {
+                        ok = rt.load16(small + j * 2) != tag
+                        j = j + 1
+                    }
+                    if ok {
+                        if count < 32 {
+                            rt.store16(small + count * 2, tag)
+                            count = count + 1
+                        } else {
+                            rt.zero(seen, 8192)
+                            let mut k = 0
+                            while k < 32 {
+                                let prev = rt.load16(small + k * 2)
+                                let pat = seen + (prev >> 3)
+                                rt.store8(pat, rt.load8(pat) | (1 << (prev & 7)))
+                                k = k + 1
+                            }
+                            let at = seen + (tag >> 3)
+                            let mask = 1 << (tag & 7)
+                            rt.store8(at, rt.load8(at) | mask)
+                            wide = true
+                        }
+                    }
+                } else {
+                    let at = seen + (tag >> 3)
+                    let mask = 1 << (tag & 7)
+                    ok = (rt.load8(at) & mask) == 0
+                    rt.store8(at, rt.load8(at) | mask)
+                }
+            }
+            if ok && tag < 64 {
                 rt.store64(table + tag * 8, i + 2)
             }
             i = i + 4 + n
@@ -250,65 +283,9 @@ fn tls_p256_share(io: u64, scalar: u64, public: u64) -> bool noalloc {
 }
 
 @private_kernel
-fn tls_client_hello(io: u64, offers: u64, state: u64, random: u64, cookie: u64) -> bool noalloc {
+fn tls_client_hello(io: u64, offers: u64, state: u64, random: u64, cookie_in: u64) -> bool noalloc {
     let a = rt.borrow(TlsIo, io)
     let s = rt.borrow(TlsStream, a.stream)
-    let p = s.transcript + s.used + 4
-    rt.store16(p, 0x0303)
-    let seed = rt.stack_alloc(96, 8)
-    rt.copy(p + 2, random, 32)
-    let mut ok = s.group == 23 || draw(seed, 96)
-    rt.store8(p + 34, 0)
-    let mut q = p + 35
-    let public = s.group == 29 || s.group == 23
-    big_endian(
-        q,
-        2,
-        if public {
-            6
-        } else {
-            2
-        },
-    )
-    big_endian(q + 2, 2, 0x1302)
-    q = q + 4
-    if public {
-        big_endian(q, 2, 0x1301)
-        big_endian(q + 2, 2, 0x1303)
-        q = q + 4
-    }
-    rt.store16(q, 1)
-    let extensions = q + 2
-    q = q + 4
-    if s.name_len != 0 {
-        tls_extension(q, 0, 5 + s.name_len)
-        big_endian(q + 4, 2, 3 + s.name_len)
-        rt.store8(q + 6, 0)
-        big_endian(q + 7, 2, s.name_len)
-        rt.copy(q + 9, a.stream + rt.offset_of(TlsStream, name), s.name_len)
-        q = q + 9 + s.name_len
-    }
-    let len = rt.load64(offers + 8)
-    if len != 0 {
-        tls_extension(q, 16, 2 + len)
-        big_endian(q + 4, 2, len)
-        rt.copy(q + 6, rt.load64(offers), len)
-        q = q + 6 + len
-    }
-    tls_extension(q, 43, 3)
-    big_endian(q + 4, 3, 0x020304)
-    tls_extension(q + 7, 13, 6)
-    big_endian(q + 11, 6, 0x000404030807)
-    if public {
-        tls_extension(q + 17, 10, 6)
-        big_endian(q + 21, 6, 0x0004001d0017)
-        q = q + 27
-    } else {
-        tls_extension(q + 17, 10, 4)
-        big_endian(q + 21, 2, 2)
-        big_endian(q + 23, 2, s.group)
-        q = q + 25
-    }
     let n = if s.group == 29 {
         32
     } else if s.group == 23 {
@@ -318,31 +295,104 @@ fn tls_client_hello(io: u64, offers: u64, state: u64, random: u64, cookie: u64) 
     } else {
         1568
     }
-    tls_extension(q, 51, n + 6)
-    big_endian(q + 4, 2, n + 4)
-    tls_extension(q + 6, s.group, n)
+    let cookie_len = if cookie_in != 0 {
+        4 + number(cookie_in, 2)
+    } else {
+        0
+    }
+    let old = s.transcript
+    let mut ok = tls_transcript_reserve(
+        a.stream,
+        s.used + 200 + s.name_len + rt.load64(offers + 8) + n + cookie_len,
+    )
+    let cookie = if ok && cookie_in != 0 {
+        s.transcript + (cookie_in - old)
+    } else {
+        cookie_in
+    }
+    let seed = rt.stack_alloc(96, 8)
     if ok {
-        if s.group == 29 {
-            rt.copy(state, seed, 32)
-            hirsel_core_x25519_public(state, q + 10)
-        } else if s.group == 23 {
-            ok = tls_p256_share(io, state, q + 10)
-        } else if s.group == 0x11ec {
-            hirsel_core_hybrid_offer(seed, q + 10, state)
+        let p = s.transcript + s.used + 4
+        rt.store16(p, 0x0303)
+        rt.copy(p + 2, random, 32)
+        ok = s.group == 23 || draw(seed, 96)
+        rt.store8(p + 34, 0)
+        let mut q = p + 35
+        let public = s.group == 29 || s.group == 23
+        big_endian(
+            q,
+            2,
+            if public {
+                6
+            } else {
+                2
+            },
+        )
+        big_endian(q + 2, 2, 0x1302)
+        q = q + 4
+        if public {
+            big_endian(q, 2, 0x1301)
+            big_endian(q + 2, 2, 0x1303)
+            q = q + 4
+        }
+        rt.store16(q, 1)
+        let extensions = q + 2
+        q = q + 4
+        if s.name_len != 0 {
+            tls_extension(q, 0, 5 + s.name_len)
+            big_endian(q + 4, 2, 3 + s.name_len)
+            rt.store8(q + 6, 0)
+            big_endian(q + 7, 2, s.name_len)
+            rt.copy(q + 9, a.stream + rt.offset_of(TlsStream, name), s.name_len)
+            q = q + 9 + s.name_len
+        }
+        let len = rt.load64(offers + 8)
+        if len != 0 {
+            tls_extension(q, 16, 2 + len)
+            big_endian(q + 4, 2, len)
+            rt.copy(q + 6, rt.load64(offers), len)
+            q = q + 6 + len
+        }
+        tls_extension(q, 43, 3)
+        big_endian(q + 4, 3, 0x020304)
+        tls_extension(q + 7, 13, 6)
+        big_endian(q + 11, 6, 0x000404030807)
+        if public {
+            tls_extension(q + 17, 10, 6)
+            big_endian(q + 21, 6, 0x0004001d0017)
+            q = q + 27
         } else {
-            c_void.hirsel_core_mlkem1024_keygen(seed, q + 10, state)
+            tls_extension(q + 17, 10, 4)
+            big_endian(q + 21, 2, 2)
+            big_endian(q + 23, 2, s.group)
+            q = q + 25
         }
-        q = q + 10 + n
-        if cookie != 0 {
-            let size = 4 + number(cookie, 2)
-            ok = ok && q + size - extensions - 2 <= 65535
-            if ok {
-                rt.copy(q, cookie - 2, size)
-                q = q + size
+        tls_extension(q, 51, n + 6)
+        big_endian(q + 4, 2, n + 4)
+        tls_extension(q + 6, s.group, n)
+        if ok {
+            if s.group == 29 {
+                rt.copy(state, seed, 32)
+                hirsel_core_x25519_public(state, q + 10)
+            } else if s.group == 23 {
+                ok = tls_p256_share(io, state, q + 10)
+            } else if s.group == 0x11ec {
+                hirsel_core_hybrid_offer(seed, q + 10, state)
+            } else {
+                c_void.hirsel_core_mlkem1024_keygen(seed, q + 10, state)
             }
+            q = q + 10 + n
+            if cookie != 0 {
+                let size = 4 + number(cookie, 2)
+                ok = ok && q + size - extensions - 2 <= 65535
+                if ok {
+                    rt.copy(q, cookie - 2, size)
+                    q = q + size
+                }
+            }
+            big_endian(extensions, 2, q - extensions - 2)
+            ok = ok && tls_emit(io, 1, false, q - p)
         }
-        big_endian(extensions, 2, q - extensions - 2)
-        ok = ok && tls_emit(io, 1, false, q - p)
     }
     rt.wipe(seed, 96)
     ok
