@@ -6,6 +6,7 @@ pub opaque type Repository {
     common: Dir,
     width: u64,
     format: object.Format,
+    databases: List[(Dir, String)],
     indexes: Option[List[Index]],
 }
 
@@ -162,18 +163,20 @@ fn resolve(mut repo: Repository, name: String) -> Result[String, String] waits {
     }
     let mut answer: Option[String] = None
     let fan = string.slice(prefix, 0, 2)
-    let mut files: List[std.dir.Entry] = []
-    match std.dir.list(repo.common, mut files, Some("objects/\(fan)")) {
-        Ok(()) | Error(Io(NotFound)) => (),
-        Error(_) => return Error("cannot list Git objects"),
-    }
-    for file in files {
-        let id = "\(fan)\(file.name)"
-        if string.starts_with(id, prefix) && oid(repo.width, id) {
-            if answer != None {
-                return Error("ambiguous revision")
+    for (db, base) in repo.databases {
+        let mut files: List[std.dir.Entry] = []
+        match std.dir.list(db, mut files, Some("\(base)\(fan)")) {
+            Ok(()) | Error(Io(NotFound)) => (),
+            Error(_) => return Error("cannot list Git objects"),
+        }
+        for file in files {
+            let id = "\(fan)\(file.name)"
+            if string.starts_with(id, prefix) && oid(repo.width, id) {
+                if let Some(prior) = view answer && prior != id {
+                    return Error("ambiguous revision")
+                }
+                answer = Some(take id)
             }
-            answer = Some(take id)
         }
     }
     ensure_indexes(mut repo)?
@@ -235,51 +238,52 @@ fn load_once(mut repo: Repository, id: String, depth: u64) -> Result[Object, Loa
     if depth > 128 || !oid(repo.width, id) {
         return Error(Invalid("invalid Git object reference"))
     }
-    let path = "objects/\(string.slice(id, 0, 2))/\(string.slice(id, 2, string.byte_len(id)))"
+    let path = "\(string.slice(id, 0, 2))/\(string.slice(id, 2, string.byte_len(id)))"
     let mut compressed: Bytes = []
-    match std.file.read_bounded(repo.common, mut compressed, path, OBJECT_LIMIT) {
-        Ok(()) => {
-            let mut raw: Bytes = []
-            std.flate.decode(mut raw, Zlib, compressed, OBJECT_LIMIT)
-                ?=> |_| Invalid("invalid loose Git object")
-            let Some(end) = std.list.find_slice(raw, b"\0") else {
-                return Error(Invalid("missing Git header"))
+    for (db, base) in repo.databases {
+        match std.file.read_bounded(db, mut compressed, "\(base)\(path)", OBJECT_LIMIT) {
+            Ok(()) => {
+                let mut raw: Bytes = []
+                std.flate.decode(mut raw, Zlib, compressed, OBJECT_LIMIT)
+                    ?=> |_| Invalid("invalid loose Git object")
+                let Some(end) = std.list.find_slice(raw, b"\0") else {
+                    return Error(Invalid("missing Git header"))
+                }
+                let Some(header) = string.view_utf8(list.slice(raw, 0, end)) else {
+                    return Error(Invalid("bad Git header"))
+                }
+                let Some((kind, size)) = string.split_once(header, " ") else {
+                    return Error(Invalid("bad Git header"))
+                }
+                if size != "\(list.len(raw) - end - 1)" {
+                    return Error(Invalid("wrong Git object size"))
+                }
+                let obj = verified(
+                    repo.width,
+                    id,
+                    Object(
+                        kind: match kind {
+                            "blob" => Blob,
+                            "tree" => Tree,
+                            "commit" => Commit,
+                            "tag" => Tag,
+                            _ => return Error(Invalid("unsupported Git object type")),
+                        },
+                        body: clone(list.slice(raw, end + 1, list.len(raw))),
+                    ),
+                )
+                    ?=> |why| Invalid(clone(why))
+                return Ok(take obj)
             }
-            let Some(header) = string.view_utf8(list.slice(raw, 0, end)) else {
-                return Error(Invalid("bad Git header"))
-            }
-            let Some((kind, size)) = string.split_once(header, " ") else {
-                return Error(Invalid("bad Git header"))
-            }
-            if size != "\(list.len(raw) - end - 1)" {
-                return Error(Invalid("wrong Git object size"))
-            }
-            let obj = verified(
-                repo.width,
-                id,
-                Object(
-                    kind: match kind {
-                        "blob" => Blob,
-                        "tree" => Tree,
-                        "commit" => Commit,
-                        "tag" => Tag,
-                        _ => return Error(Invalid("unsupported Git object type")),
-                    },
-                    body: clone(list.slice(raw, end + 1, list.len(raw))),
-                ),
-            )
-                ?=> |why| Invalid(clone(why))
-            Ok(take obj)
+            Error(ReadError(Io(NotFound))) => continue,
+            Error(_) => return Error(Invalid("cannot read Git object \(id)")),
         }
-        Error(ReadError(Io(NotFound))) => {
-            ensure_indexes(mut repo) ?=> |why| Invalid(clone(why))
-            let (path, pos) = locate(repo, id)?
-            let obj = packed_object(mut repo, path, pos, depth)?
-            let checked = verified(repo.width, id, take obj) ?=> |why| Invalid(clone(why))
-            Ok(take checked)
-        }
-        Error(_) => Error(Invalid("cannot read Git object \(id)")),
     }
+    ensure_indexes(mut repo) ?=> |why| Invalid(clone(why))
+    let (db, path, pos) = locate(repo, id)?
+    let obj = packed_object(mut repo, db, path, pos, depth)?
+    let checked = verified(repo.width, id, take obj) ?=> |why| Invalid(clone(why))
+    Ok(take checked)
 }
 
 fn field(data: Bytes, key: String, number: u64) -> Result[String, String] {
@@ -393,7 +397,7 @@ pub fn open(head: Dir, common: Dir) -> Result[Repository, String] waits {
     } else {
         Sha256
     }
-    Ok(Repository(head, common, width, format, indexes: None))
+    Ok(Repository(head, common, width, format, databases: [(common, "objects/")], indexes: None))
 }
 
 pub fn format(repo: Repository) -> object.Format {
@@ -469,9 +473,9 @@ fn repository_at(
     root: Dir,
     path: String,
     open_dir: scoped fn(String) -> Result[Dir, String] waits,
-) -> Result[Option[(Dir, Dir)], String] waits {
+) -> Result[Option[(Dir, Dir, String)], String] waits {
     if let Ok(git) = host.open_dir(root, ".git") {
-        return Ok(Some((git, git)))
+        return Ok(Some((git, git, "\(path)/.git")))
     }
     let mut raw = string.new()
     match std.file.read_string_bounded(root, mut raw, ".git", 8192) {
@@ -490,7 +494,7 @@ fn repository_at(
     let head = open_dir(head_path)?
     let mut shared = string.new()
     match std.file.read_string_bounded(head, mut shared, "commondir", 8192) {
-        Error(ReadError(Io(NotFound))) => Ok(Some((head, head))),
+        Error(ReadError(Io(NotFound))) => Ok(Some((head, head, take head_path))),
         Error(_) => Error("cannot read Git common directory"),
         Ok(()) => {
             let name = string.trim_ascii(shared)
@@ -499,7 +503,7 @@ fn repository_at(
             } else {
                 "\(head_path)/\(name)"
             }
-            Ok(Some((head, open_dir(common)?)))
+            Ok(Some((head, open_dir(common)?, take common)))
         }
     }
 }
@@ -518,7 +522,7 @@ pub fn find(
         } else {
             open_dir(parent)?
         }
-        if let Some((head, common)) = repository_at(root, parent, open_dir)? {
+        if let Some((head, common, _)) = repository_at(root, parent, open_dir)? {
             return Ok((
                 open(head, common)?,
                 if string.is_empty(relative) {
@@ -550,4 +554,76 @@ pub fn find(
         }
         parent = take next
     }
+}
+
+/// Open exactly this location, never a containing checkout. The caller grants
+/// each gitdir, common directory and alternate object database independently.
+pub fn local(
+    path: String,
+    open_dir: scoped fn(String) -> Result[(Dir, u64, u64), String] waits,
+) -> Result[Repository, String] waits {
+    let (base, _, _) = open_dir(path)?
+    let layout = repository_at(
+        base,
+        path,
+        scoped fn(p: String) -> Result[Dir, String] waits {
+            let (dir, _, _) = open_dir(p)?
+            Ok(dir)
+        },
+    )?
+    let (head, common, common_path) = match take layout {
+        Some(take dirs) => take dirs,
+        None => {
+            if option.is_none(text(base, "HEAD")?) {
+                return Error("not a Git repository")
+            }
+            (base, base, clone(path))
+        },
+    }
+    let mut repo = open(head, common)?
+    let objects = host.open_dir(common, "objects") ?=> |_| "cannot open Git object database"
+    let mut sources: List[(Dir, String)] = [(objects, "\(common_path)/objects")]
+    let mut seen: Map[(u64, u64), ()] = map.new()
+    let mut next = 0u64
+    while next < list.len(sources) {
+        let (dir, location) = clone(sources[next])
+        next += 1
+        let mut lines = string.new()
+        match std.file.read_string_bounded(dir, mut lines, "info/alternates", 1048576) {
+            Error(ReadError(Io(NotFound))) => continue,
+            Error(_) => return Error("cannot read Git alternate object directories"),
+            Ok(()) => (),
+        }
+        let mut at = 0u64
+        while let Some((row, following)) = string.next_line(lines, at) {
+            at = following
+            if string.is_empty(row) || string.starts_with(row, "#") {
+                continue
+            }
+            let name = if string.starts_with(row, "/") {
+                clone(row)
+            } else {
+                "\(location)/\(row)"
+            }
+            let (db, dev, ino) = open_dir(name)?
+            if map.contains(seen, (dev, ino)) {
+                continue
+            }
+            map.insert(mut seen, (dev, ino), ())
+            list.push(mut repo.databases, (db, ""))
+            list.push(mut sources, (db, take name))
+        }
+    }
+    Ok(take repo)
+}
+
+pub fn pinned(mut repo: Repository, expected: object.Id) -> Result[Revision, String] waits {
+    let obj = read(mut repo, expected)?
+    if obj.kind != Commit {
+        return Error("Git object is not a commit")
+    }
+    let Some(take tree) = object.parse(repo.format, field(obj.body, "tree ", 1)?) else {
+        return Error("invalid Git tree")
+    }
+    Ok(Revision(id: clone(expected), tree: take tree))
 }
