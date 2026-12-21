@@ -121,6 +121,46 @@ The Linux x86-64 `--slots` fixture exercises this boundary using a disposable
 Direct program, loopback sockets and synthetic credentials. Refusals require
 no child and empty output on both streams.
 
+## Pinned Store helpers on Linux
+
+Call `prepared_run.run_store_helper(launcher, name, dirs, argv, input)` with
+directory paths in descriptor order and arguments excluding argv[0]. It returns
+`Result[(u8, Bytes, Bytes), String]` with the exit status, stdout and stderr.
+The installed helper name fixes the grants.
+
+| Helper | fd 8 (also cwd) | fd 9 |
+|---|---|---|
+| `store_desk` | ReadOnlyDir | absent |
+| `store_tool` | Dir | Dir |
+| `store_control` | Dir | Dir |
+| `store_retain` | Dir | absent |
+
+ABI03 `issue_piped` (slot 16) uses flag 7. Pass the open executable and
+toolchain root, binary stdin (up to 64 MiB) and these lists for N directories.
+
+| Operand | Contents |
+|---|---|
+| Identity | Executable device, inode, byte length, 7, then N directory device/inode pairs |
+| Spec 0 | `libexec/hirsel/<name>` |
+| Spec 1 | Raw SHA-256 pin-verified ELF bytes, up to 256 MiB |
+| Specs 2 through N+1 | Directory paths relative to launcher cwd or absolute |
+| Specs N+2 onward | Helper basename as argv[0], then arguments |
+
+Each text spec ends with exactly one NUL. The prepared caller holds the
+selected directories through launch. The shell checks the installed 0500
+file against the supplied bytes and executes a sealed copy. It opens each
+directory without following links, rejects empty, dot and parent components,
+and verifies the identity, effective owner and absence of group or other
+write permission. The child inherits only the three captured streams and
+the listed directory descriptors, with an empty environment.
+
+Linux opens all directories with `O_RDONLY | O_DIRECTORY`. The pinned Direct
+program binds its Dir grants through `/proc/self/fd`. Landlock additionally
+restricts file writes, truncation, removal, creation and renames to writable
+roots. A kernel without Landlock ABI 3 or later cannot start these helpers.
+Darwin refuses this mode. The `--slots` Linux x86-64 check exercises the
+kernel restrictions with a bare Hirsel child, including writes through links.
+
 ## Sealed test credentials
 
 `issue_test_rights` (slot 35) starts a selected test like `issue_piped`,

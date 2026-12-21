@@ -1,0 +1,175 @@
+// O_RDONLY on a directory does not prevent openat from writing beneath it.
+// Landlock ABI 3 covers writes, truncation, removal, creation and renames.
+// The child has already set no_new_privs and marked all non-stream fds CLOEXEC.
+@private_kernel
+fn store_install(plan: u64) -> u64 noalloc {
+    let attr = rt.stack_alloc(16, 8)
+    rt.store64(attr, 0x7ff2)
+    let rules = rt.syscall(444, attr, 8, 0)
+    let mut rc = if failed(rules) {
+        rules
+    } else {
+        0
+    }
+    let mut i = 0
+    while i < rt.load64(plan) && rc == 0 && rt.load64(plan + 8) != 0 {
+        let fd = rt.load64(plan + 16 + i * 8)
+        rt.store64(attr, 0x61b2)
+        rt.store64(attr + 8, fd)
+        rc = rt.syscall(445, rules, 1, attr, 0)
+        i = i + 1
+    }
+    if rc == 0 {
+        rc = rt.syscall(446, rules, 0)
+    }
+    i = 0
+    while i < rt.load64(plan) && rc == 0 {
+        let placed = install(rt.load64(plan + 16 + i * 8), 8 + i)
+        if failed(placed) {
+            rc = placed
+        }
+        i = i + 1
+    }
+    rc
+}
+
+// Reopen without following links and compare the selected identity on the
+// very descriptor inherited by the child. Keep sources above all destinations.
+@private_kernel
+fn store_directory(item: u64, identity: u64) -> u64 noalloc {
+    let p = ptr(item)
+    let n = count(item)
+    let mut ok = n > 1 && n <= 4096 && terminated(item)
+    let absolute = ok && rt.load8(p) == 47
+    let mut first = if absolute {
+        1
+    } else {
+        0
+    }
+    let mut at = first
+    while ok && at < n {
+        if rt.load8(p + at) == 47 || rt.load8(p + at) == 0 {
+            ok = valid_part(p + first, at - first)
+            first = at + 1
+        }
+        at = at + 1
+    }
+    let fd = if ok {
+        os_open(
+            0 - 100,
+            p,
+            3,
+            if absolute {
+                6
+            } else {
+                14
+            },
+        )
+    } else {
+        0 - 13
+    }
+    if failed(fd) {
+        fd
+    } else {
+        let s = rt.stack_alloc(56, 8)
+        let dup_fd = if facts(fd, s) == 0 && private_dir(s) && same(s, identity, 16) {
+            duplicate(fd, 12)
+        } else {
+            0 - 13
+        }
+        close_fd(fd)
+        dup_fd
+    }
+}
+
+@private_kernel
+fn store_spawn(
+    out: u64,
+    image: u64,
+    args: u64,
+    input: u64,
+    ids: u64,
+    n: u64,
+    role: u64,
+) -> Reply noalloc {
+    let plan = rt.stack_alloc(32, 8)
+    rt.store64(plan, n)
+    rt.store64(
+        plan + 8,
+        if role == 1 {
+            0
+        } else {
+            1
+        },
+    )
+    let mut held = 0
+    let mut ok = true
+    while ok && held < n {
+        let dir = store_directory(rt.load64(ptr(args) + 16 + held * 8), ids + 32 + held * 16)
+        ok = !failed(dir)
+        if ok {
+            rt.store64(plan + 16 + held * 8, dir)
+            held = held + 1
+        }
+    }
+    let answer = if ok {
+        let exe = duplicate(image, 12)
+        if failed(exe) {
+            execution(out, exe)
+        } else {
+            let r = spawn_mode(out, exe, rt.load64(plan + 16), args, 2 + n, 2, input, plan, 7)
+            close_fd(exe)
+            r
+        }
+    } else {
+        refused(out)
+    }
+    while held > 0 {
+        held = held - 1
+        close_fd(rt.load64(plan + 16 + held * 8))
+    }
+    answer
+}
+
+@private_kernel
+fn issue_store(out: u64, image: u64, base: u64, args: u64, input: u64, ids: u64) -> Reply noalloc {
+    if count(args) < 4 || (image >> 32) != 1 || raw(image) < 3 || count(input) > 67108864 {
+        refused(out)
+    } else {
+        let rel = ptr(ptr(args))
+        let pinned = rt.load64(ptr(args) + 8)
+        let role = store_role(rel)
+        let n = if role == 2 {
+            2
+        } else {
+            1
+        }
+        let s = rt.stack_alloc(56, 8)
+        if role == 0
+            || count(ids) != 4 + 2 * n
+            || count(args) < 3 + n
+            || count(pinned) < 64
+            || count(pinned) > 268435456
+            || count(pinned) != rt.load64(ptr(ids) + 16)
+            || facts(image, s) != 0
+            || !same(s, ptr(ids), 16)
+            || !match_path(base, ptr(rel), 0, 14, s)
+            || !release_matches(raw(image), pinned) {
+            refused(out)
+        } else {
+            let name = rt.load64(ptr(args) + 16 + n * 8)
+            let file = rt.stack_alloc(32, 8)
+            if count(name) != count(rel) - 15
+                || !same(ptr(name), ptr(rel) + 15, count(name))
+                || seal_run(file, pinned).fault != 0
+                || rt.load64(file) != 0 {
+                refused(out)
+            } else {
+                let exe = rt.load64(file + 8)
+                let r = store_spawn(out, exe, args, input, ptr(ids), n, role)
+                close_fd(exe)
+                r
+            }
+        }
+    }
+}
