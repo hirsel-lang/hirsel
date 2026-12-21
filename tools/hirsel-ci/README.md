@@ -200,6 +200,11 @@ returns failure if any failed. Names may be comma-separated. Changed mode
 takes one base commit, default HEAD; `--base REV` sets the comparison point
 for named gates. Workflow and runner edits select every gate.
 
+The table order is the registry order in `policy.hirsel`. Every listing,
+selection and run follows it. A gate with a workflow home must be run by that
+workflow's generated YAML, in registry order, and by no other workflow;
+`workflow-gates` checks this.
+
 | Gate | Check |
 |---|---|
 | lint | Graph resolution and Git whitespace checks against the base |
@@ -220,6 +225,7 @@ for named gates. Workflow and runner edits select every gate.
 | doc-refs | Repository paths, line numbers, Markdown links and anchors, onboarding release pins and Hirsel CLI names in documentation resolve |
 | doc-registry | `docs/gated-documents.txt` names tracked files, known gates and byte caps, and every Markdown file with a Hirsel fence is registered or exempt |
 | agent-docs | Commands and options taught in Markdown exist in `hirsel help --json` from the policy's CLI. Fences carry a language tag, stale phrases stay out, and agent documents stay within their byte budgets. |
+| workflow-gates | Each tracked workflow's `native-ci gate` lists name exactly the registry gates homed in that workflow, in registry order. `linux-ci` runs the documentation gates and this gate, and `darwin-antirot` runs `darwin-archive`. Other gates have no workflow home. |
 
 ## Runtime archive and bootstrap seed
 
