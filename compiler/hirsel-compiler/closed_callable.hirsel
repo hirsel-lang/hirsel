@@ -4,6 +4,20 @@ const ENV: u32 = 2
 
 type Emission: key = Guest | HookImage | CompactImage | NormalizedBody
 
+// Why a layout row exists. A row's number is its index in Indices.rows.
+type RowOrigin =
+    Reserved
+    | Code
+    | Plain
+    // The static that a normal body reads through this pointer row.
+    | StaticRef(u32)
+    // The descriptor signature that this code row names.
+    | Descriptor(u32)
+    // The owned node type that this pointer row, beside its holder, names.
+    | OwnerNode(u32)
+    // The resource holder row whose node this pointer row names.
+    | ResourceNode(u32)
+
 type Indices {
     normal: bool,
     hook: bool,
@@ -20,7 +34,6 @@ type Indices {
     fixed: Map[u32, Fixed],
     data: Map[u32, DataShape],
     env_payloads: Map[u32, u32],
-    owner_nodes: Map[u32, u32],
     map_entries: Map[u32, MapLayout],
     tag_words: Map[u32, u32],
     pointers: Map[u32, u32],
@@ -31,7 +44,6 @@ type Indices {
     lengths: List[u64],
     statics: Bytes,
     static_ids: Map[Bytes, u32],
-    static_refs: Map[u32, u32],
     static_ranges: Map[u32, (u64, u64)],
     aggregate_rows: Map[u32, u32],
     view_results: Map[u32, (u32, u32)],
@@ -50,7 +62,7 @@ type Indices {
     work: u32,
     work_codes: Map[u32, bool],
     byte_uses: Map[u32, ByteUses],
-    rows: u32,
+    rows: List[RowOrigin],
     functions: List[u32],
     callables: List[(u32, check.Signature)],
     lifted: Map[u32, u32],
@@ -60,14 +72,12 @@ type Indices {
     wrappers: Map[(u32, u32), u32],
     descriptor_ids: Map[(u32, u32), u32],
     descriptor_rows: Map[u32, u32],
-    descriptor_signatures: Map[u32, u32],
     descriptors: Bytes,
     extra: List[check.Signature],
     field_callbacks: List[u32],
     // A resource holder row, the adjacent node pointee row, and each
     // finalizer's generated member number by record.
     resources: Map[u32, ResourceLayout],
-    resource_nodes: Map[u32, u32],
     finalizers: Map[u32, u32],
     hook_names: Map[u32, String],
 }
@@ -80,6 +90,59 @@ fn bind_row(mut rows: Map[u32, u32], key: u32, row: u32) {
 
 fn row_for(rows: Map[u32, u32], key: u32) -> Option[u32] noalloc {
     ir.map_get(rows, key)
+}
+
+// The number the next layout row takes.
+fn next_row(ids: Indices) -> u32 noalloc {
+    ir.narrow(list.len(ids.rows))
+}
+
+fn add_row(mut ids: Indices, origin: RowOrigin) -> u32 {
+    let row = next_row(ids)
+    ir.push(mut ids.rows, origin)
+    row
+}
+
+// Rows past the table, such as scalar rows, have no recorded origin.
+fn origin_of(ids: Indices, row: u32) -> RowOrigin noalloc {
+    if int.widen(row) < list.len(ids.rows) { ids.rows[int.widen(row)] } else { Plain }
+}
+
+fn static_ref(ids: Indices, row: u32) -> Option[u32] noalloc {
+    match origin_of(ids, row) {
+        StaticRef(number) => Some(number),
+        _ => None,
+    }
+}
+
+fn descriptor_signature(ids: Indices, row: u32) -> Option[u32] noalloc {
+    match origin_of(ids, row) {
+        Descriptor(sig) => Some(sig),
+        _ => None,
+    }
+}
+
+fn owner_node(ids: Indices, row: u32) -> Option[u32] noalloc {
+    match origin_of(ids, row) {
+        OwnerNode(t) => Some(t),
+        _ => None,
+    }
+}
+
+fn has_owner_nodes(ids: Indices) -> bool noalloc {
+    for origin in ids.rows {
+        if let OwnerNode(_) = origin {
+            return true
+        }
+    }
+    false
+}
+
+fn resource_node(ids: Indices, row: u32) -> Option[u32] noalloc {
+    match origin_of(ids, row) {
+        ResourceNode(holder) => Some(holder),
+        _ => None,
+    }
 }
 
 fn bind_layout(mut layouts: Map[u32, Fixed], key: u32, layout: Fixed) {
@@ -292,7 +355,6 @@ fn indices(
         fixed: map.new(),
         data: map.new(),
         env_payloads: map.new(),
-        owner_nodes: map.new(),
         map_entries: map.new(),
         tag_words: map.new(),
         pointers: map.new(),
@@ -303,7 +365,6 @@ fn indices(
         lengths: ir.empty_list(),
         statics: ir.empty_list(),
         static_ids: map.new(),
-        static_refs: map.new(),
         static_ranges: map.new(),
         aggregate_rows: map.new(),
         view_results: map.new(),
@@ -320,7 +381,7 @@ fn indices(
         work: check.NONE,
         work_codes: map.new(),
         byte_uses: map.new(),
-        rows: 2,
+        rows: [Reserved, Reserved],
         functions: ir.empty_list(),
         callables: ir.empty_list(),
         lifted: map.new(),
@@ -330,12 +391,10 @@ fn indices(
         wrappers: map.new(),
         descriptor_ids: map.new(),
         descriptor_rows: map.new(),
-        descriptor_signatures: map.new(),
         descriptors: ir.empty_list(),
         extra: ir.empty_list(),
         field_callbacks: ir.empty_list(),
         resources: map.new(),
-        resource_nodes: map.new(),
         finalizers: map.new(),
         hook_names: map.new(),
     )
@@ -449,8 +508,12 @@ fn index_graph(
             }
         }
     }
+    // The environment row, then one code row per callable signature.
     if !list.is_empty(ids.callables) {
-        ids.rows = 3 + ir.narrow::[u64, u32](list.len(ids.callables))
+        ir.push(mut ids.rows, Reserved)
+        for _ in 0u64 .. list.len(ids.callables) {
+            ir.push(mut ids.rows, Code)
+        }
     }
     for k in 0u64 .. list.len(ids.callables) {
         let ty = ids.callables[k].0
@@ -531,9 +594,9 @@ fn index_graph(
     // names its concrete environment, checked at entry and projected directly.
     for id in graph.lifted {
         if option.is_some(ir.map_get(ids.environments, id)) {
-            ir.map_insert(mut ids.captures, id, (next, ids.rows))
+            let row = add_row(mut ids, Plain)
+            ir.map_insert(mut ids.captures, id, (next, row))
             callable_layout(mut ids.tables, next)
-            ids.rows += 1
             next += 1
         }
     }
@@ -735,7 +798,7 @@ fn include_indirect_types(
     let mut at = 0u64
     while at < list.len(ids.extra)
         || !list.is_empty(ids.field_callbacks)
-        || ids.normal && row < ids.rows {
+        || ids.normal && row < next_row(ids) {
         if at < list.len(ids.extra) || !list.is_empty(ids.field_callbacks) {
             let sig = if let Some(number) = ir.pop(mut ids.field_callbacks) {
                 ir.dup(ids.callables[int.widen(number - ids.direct)].1)
@@ -748,7 +811,7 @@ fn include_indirect_types(
             }
             include_type(m, c, mut ids, sig.result)?
         } else {
-            if let Some(t) = row_for(ids.owner_nodes, row) {
+            if let Some(t) = owner_node(ids, row) {
                 let Some((item, _)) = normal_node(c, t) else {
                     return Error(Layout(t))
                 }
