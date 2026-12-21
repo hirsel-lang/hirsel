@@ -31,6 +31,22 @@ fn repository(d: Dir) waits {
 }
 
 fn compare(d: Dir, argv: List[String], outcome: String) -> render.Output waits {
+    compare_revision(d, argv, outcome, d, None)
+}
+
+type Sample {
+    commit: String,
+    blob: String,
+    data: Bytes,
+}
+
+fn compare_revision(
+    d: Dir,
+    argv: List[String],
+    outcome: String,
+    common: Dir,
+    sample: Option[Sample],
+) -> render.Output waits {
     let commands = table.table()
     let supplied.Compile(req) = main.answer(commands, clone(argv)) else {
         fail("missing check request")
@@ -40,6 +56,12 @@ fn compare(d: Dir, argv: List[String], outcome: String) -> render.Output waits {
         commands,
         req,
         scoped fn(path: String) -> Result[Dir, String] waits {
+            if path == "/repo/.git/worktrees/topic" {
+                return Ok(host.open_dir(common, "worktrees/topic") ?=> |_| "missing worktree")
+            }
+            if path == "/repo/.git/worktrees/topic/../.." {
+                return Ok(common)
+            }
             if path == "/repo/places" && outcome == "nested" {
                 return Ok(host.open_dir(d, "repo/places") ?=> |_| "missing parent")
             }
@@ -70,8 +92,17 @@ fn compare(d: Dir, argv: List[String], outcome: String) -> render.Output waits {
             assert(path == ".")
             if reference {
                 let mut raw: Bytes = []
-                result.unwrap(std.file.read(root, mut raw, "main.hirsel"))
-                assert(raw == b"old\n")
+                if let Some(expected) = sample {
+                    result.unwrap(std.file.read(root, mut raw, "sample.txt"))
+                    if raw != expected.data
+                        || git_id(string.byte_len(expected.blob) == 64, "blob", raw)
+                            != expected.blob {
+                        return Error("wrong sample at \(argv[2]): \(string.lossy_utf8(raw))")
+                    }
+                } else {
+                    result.unwrap(std.file.read(root, mut raw, "main.hirsel"))
+                    assert(raw == b"old\n")
+                }
                 if outcome == "old-build" {
                     return Error("bad old package")
                 }
@@ -99,7 +130,17 @@ fn compare(d: Dir, argv: List[String], outcome: String) -> render.Output waits {
             let info = dev_launch_core.inspect_elf_sections(image)
             if flag == "--hirsel-release-snapshot" {
                 assert(header == b"hirsel store snapshot\n" && snapshot == None)
-                assert(exe == "HEAD~1" && info.launch_data[0] == 1)
+                assert(
+                    exe
+                        == (
+                            if let Some(_) = sample {
+                                argv[2]
+                            } else {
+                                "HEAD~1"
+                            }
+                        )
+                        && info.launch_data[0] == 1,
+                )
                 if outcome == "unreported" {
                     return store_cli.release_answer(0, header, b"wrong", b"")
                 }
@@ -352,4 +393,225 @@ fn check_against_sha256_and_invalid_symbolic_ref(parent: Dir) waits {
     result.unwrap(std.file.write(heads, "main", b"ref: refs/../elsewhere\n"))
     assert(read() == Error("invalid Git reference"))
     result.unwrap(std.dir.remove_all(parent, name))
+}
+
+fn git_hash(sha256: bool, input: Bytes) -> String {
+    if sha256 {
+        std.sha256.hex(input)
+    } else {
+        std.sha1.hex(input)
+    }
+}
+
+fn git_id(sha256: bool, kind: String, data: Bytes) -> String {
+    let mut raw = string.into_bytes("\(kind) \(list.len(data))\0")
+    list.append(mut raw, data)
+    git_hash(sha256, raw)
+}
+
+type GitObject {
+    id: String,
+    kind: String,
+    data: Bytes,
+}
+
+type PackRow {
+    id: Bytes,
+    crc: u32,
+    offset: u32,
+}
+
+fn write_pack(common: Dir, sha256: bool, objects: List[GitObject]) waits {
+    let mut pack: Bytes = b"PACK\0\0\0\x02"
+    list.put_word_be(mut pack, (int.narrow(list.len(objects)) : u32))
+    let mut rows: List[PackRow] = []
+    for obj in objects {
+        let start = list.len(pack)
+        let kind = match obj.kind {
+            "commit" => 1u8,
+            "tree" => 2,
+            "blob" => 3,
+            "tag" => 4,
+            _ => fail("unknown object kind"),
+        }
+        let mut size = list.len(obj.data)
+        let mut byte = kind * 16 + int.truncate::[u64, u8](size % 16)
+        size /= 16
+        while size > 0 {
+            list.push(mut pack, byte | 128)
+            byte = int.truncate(size % 128)
+            size /= 128
+        }
+        list.push(mut pack, byte)
+        std.flate.encode(mut pack, Zlib, obj.data, option.unwrap(std.flate.checked_level(6)))
+        list.push(
+            mut rows,
+            PackRow(
+                id: result.unwrap(std.hex.decode_string(obj.id)),
+                crc: std.crc32.update(0, pack, start, list.len(pack)),
+                offset: int.narrow(start),
+            ),
+        )
+    }
+    let checksum = git_hash(sha256, pack)
+    let trailer = result.unwrap(std.hex.decode_string(checksum))
+    list.append(mut pack, trailer)
+    list.sort(
+        mut rows,
+        scoped fn(a: PackRow, b: PackRow) -> Order {
+            order.compare(a.id, b.id)
+        },
+    )
+    let mut index: Bytes = b"\xfftOc\0\0\0\x02"
+    let mut at = 0u64
+    for fan in 0u64 .. 256 {
+        while at < list.len(rows) && int.widen::[u8, u64](rows[at].id[0]) <= fan {
+            at += 1
+        }
+        list.put_word_be(mut index, (int.narrow(at) : u32))
+    }
+    for row in rows {
+        list.append(mut index, row.id)
+    }
+    for row in rows {
+        list.put_word_be(mut index, row.crc)
+    }
+    for row in rows {
+        list.put_word_be(mut index, row.offset)
+    }
+    list.append(mut index, trailer)
+    let sum = git_hash(sha256, index)
+    list.append(mut index, result.unwrap(std.hex.decode_string(sum)))
+    let dir = result.unwrap(std.dir.create_dir_all(common, "objects/pack"))
+    result.unwrap(std.file.write(dir, "pack-\(checksum).pack", pack))
+    result.unwrap(std.file.write(dir, "pack-\(checksum).idx", index))
+}
+
+fn sample_commit(
+    mut objects: List[GitObject],
+    blob: String,
+    data: Bytes,
+    parent: String,
+) -> Sample {
+    let sha256 = string.byte_len(blob) == 64
+    list.push(mut objects, GitObject(id: clone(blob), kind: "blob", data: clone(data)))
+    let mut tree: Bytes = b"100644 sample.txt\0"
+    list.append(mut tree, result.unwrap(std.hex.decode_string(blob)))
+    let tree_id = git_id(sha256, "tree", tree)
+    list.push(mut objects, GitObject(id: clone(tree_id), kind: "tree", data: take tree))
+    let who = "Author <author@example.org> 1700000000 +0000"
+    let body = string.into_bytes(
+        "tree \(tree_id)\n\(parent)author \(who)\ncommitter \(who)\n\nsample\n",
+    )
+    let commit = git_id(sha256, "commit", body)
+    list.push(mut objects, GitObject(id: clone(commit), kind: "commit", data: take body))
+    Sample(commit: take commit, blob: clone(blob), data: clone(data))
+}
+
+fn write_ref(dir: Dir, path: String, value: String) waits {
+    let parent = result.unwrap(std.dir.create_dir_all(dir, option.unwrap(std.path.parent(path))))
+    result.unwrap(std.file.write(parent, std.path.name(path), string.as_bytes("\(value)\n")))
+}
+
+fn expect_sample(work: Dir, common: Dir, revision: String, expected: Sample) waits {
+    let reply = compare_revision(
+        work,
+        ["check", "--against", clone(revision), "--json"],
+        "clean",
+        common,
+        Some(clone(expected)),
+    )
+    if reply.status != 0 || !string.contains(reply.out, "\"object\":\"\(expected.commit)\"") {
+        fail("\(revision) expected \(expected.commit), got \(reply.out) \(reply.err)")
+    }
+}
+
+@test
+fn check_against_worktree_private_refs(parent: Dir) waits {
+    for (
+        sha256,
+        base,
+        change,
+    ) in [
+        (
+            false,
+            "df967b96a579e45a18b8251732d16804b2e56a55",
+            "0835e4f9714005ed591f68d306eea0d6d2ae8fd7",
+        ),
+        (
+            true,
+            "abed979e3cd3667c5a295c2641f8319f950860c65cc168eebd1571c51bb4f6fc",
+            "2f46b964cf615d9cdcc0da6c78c0ace2e8839486f8bd72a19dde75063c355634",
+        ),
+    ] {
+        let mut objects: List[GitObject] = []
+        let a = sample_commit(mut objects, base, b"base\n", "")
+        let b = sample_commit(mut objects, change, b"change\n", "parent \(a.commit)\n")
+        for packed in [false, true] {
+            let mut name = string.with_capacity(host.TEMP_NAME_SPARE_BYTES)
+            let root = result.unwrap(std.dir.create_temp(parent, mut name))
+            let main = result.unwrap(std.dir.create_dir_all(root, "main"))
+            let linked = result.unwrap(std.dir.create_dir_all(root, "linked"))
+            let common = result.unwrap(std.dir.create_dir_all(main, ".git"))
+            let head = result.unwrap(std.dir.create_dir_all(common, "worktrees/topic"))
+            result.unwrap(std.file.write(linked, ".git", b"gitdir: /repo/.git/worktrees/topic\n"))
+            result.unwrap(std.file.write(head, "commondir", b"../..\n"))
+            result.unwrap(std.file.write(common, "HEAD", b"ref: refs/heads/main\n"))
+            result.unwrap(std.file.write(head, "HEAD", b"ref: refs/heads/topic\n"))
+            if sha256 {
+                result
+                    .unwrap(std.file.write(
+                    common,
+                    "config",
+                    b"[core]\nrepositoryFormatVersion = 1\n[extensions]\nobjectFormat = sha256\n",
+                ))
+            }
+            if packed {
+                write_pack(common, sha256, objects)
+                result
+                    .unwrap(std.file.write(
+                    common,
+                    "packed-refs",
+                    string.as_bytes("\(a.commit) refs/heads/main\n\(b.commit) refs/heads/topic\n"),
+                ))
+            } else {
+                for obj in objects {
+                    loose(common, obj.id, obj.kind, obj.data)
+                }
+                write_ref(common, "refs/heads/main", a.commit)
+                write_ref(common, "refs/heads/topic", b.commit)
+            }
+            for prefix in ["worktree", "bisect", "rewritten"] {
+                write_ref(common, "refs/\(prefix)/current", a.commit)
+                write_ref(head, "refs/\(prefix)/current", b.commit)
+                write_ref(common, "refs/\(prefix)s/current", a.commit)
+            }
+            for work in [main, linked] {
+                expect_sample(work, common, "refs/heads/main", a)
+                expect_sample(work, common, "refs/heads/topic", b)
+            }
+            expect_sample(main, common, "HEAD", a)
+            expect_sample(linked, common, "HEAD", b)
+            expect_sample(main, common, "refs/worktree/current", a)
+            expect_sample(linked, common, "refs/worktree/current", b)
+            expect_sample(linked, common, "worktree/current", b)
+            for prefix in ["bisect", "rewritten", "worktree"] {
+                expect_sample(linked, common, "refs/\(prefix)s/current", a)
+                write_ref(head, "refs/\(prefix)/symbolic", "ref: refs/heads/main")
+                expect_sample(linked, common, "refs/\(prefix)/symbolic", a)
+                write_ref(common, "refs/heads/alias", "ref: refs/\(prefix)/current")
+                expect_sample(linked, common, "refs/heads/alias", b)
+                write_ref(common, "refs/\(prefix)/missing", a.commit)
+                let reply = compare_revision(
+                    linked,
+                    ["check", "--against", "refs/\(prefix)/missing"],
+                    "unused",
+                    common,
+                    None,
+                )
+                assert(reply.status == 2 && string.contains(reply.err, "unknown revision"))
+            }
+            result.unwrap(std.dir.remove_all(parent, name))
+        }
+    }
 }
