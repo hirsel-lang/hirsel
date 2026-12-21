@@ -65,12 +65,19 @@ fn poll_unlink(p: u64, ticket: u64) noalloc {
 }
 
 @private_kernel
-fn poll_deliver(ticket: u64, answer: u64) noalloc {
+fn poll_deliver(p: u64, ticket: u64, answer: u64) noalloc {
     let w = rt.borrow_mut(IoTicket, ticket)
     w.token = 0
     w.result = answer
     if w.queue == 0 {
-        signal_predicate(w.owner, ticket)
+        let owner = w.owner
+        if owner != 0 {
+            w.owner = 0
+            rt.atomic_store64(ticket, 1, Release)
+            let prior = rt.atomic_fetch_sub64(p + rt.offset_of(DirectPoll, attached), 1, Release)
+            notify_unit(owner)
+            promote_task(owner)
+        }
     } else {
         w.ready = c.hirsel_core_dest_id()
         let tail = rt.load64(w.queue + 8)
@@ -105,7 +112,7 @@ fn poll_batch(p: u64) -> u64 noalloc {
             let row = out + i * 40
             let ticket = rt.load64(row + 32)
             if ticket != 0 {
-                poll_deliver(ticket, rt.load64(row + 8))
+                poll_deliver(p, ticket, rt.load64(row + 8))
                 state.delivered = state.delivered + 1
             }
             i = i + 1
@@ -434,6 +441,64 @@ pub fn hirsel_core_io_queued(ctx: u64, group: u64) noalloc {
 }
 
 @private_kernel
+fn direct_poll_wait(ctx: u64, fd: u64, action: u64, clock: u64, deadline: u64) -> u64 noalloc {
+    if fd > 0x7fffffff {
+        0 - 9
+    } else {
+        let events = if action == 1 {
+            1
+        } else {
+            4
+        }
+        let entry = (fd & 0xffffffff) | (events << 32)
+        let pfd = [entry]
+        let mut rc = 0
+        let mut done = false
+        while !done {
+            if hirsel_core_cancel_visible(ctx) != 0u8 {
+                rc = 0
+                done = true
+            } else {
+                let mut millis = 0xffffffff
+                if clock != 0 && deadline != 0xffffffffffffffff {
+                    let now = host_nanos(1)
+                    if now >= deadline {
+                        rc = 0
+                        done = true
+                    } else {
+                        let rem = deadline - now
+                        millis = if rem >= 60000000000 {
+                            60000
+                        } else {
+                            (((rem + 999999) >> 6) * 1125899907) >> 44
+                        }
+                    }
+                }
+                if !done {
+                    rt.store64(rt.ptr(pfd), entry)
+                    let n = c.hirsel_core_host_poll(rt.ptr(pfd), 1, millis)
+                    if n == (0 - 4) {
+                        done = false
+                    } else if rt.sys_errno(n) != 0 {
+                        rc = n
+                        done = true
+                    } else if n > 0 {
+                        let rev = rt.load16(rt.ptr(pfd) + 6)
+                        rc = if (rev & 0x20) != 0 {
+                            0 - 9
+                        } else {
+                            rev
+                        }
+                        done = true
+                    }
+                }
+            }
+        }
+        rc
+    }
+}
+
+@private_kernel
 pub fn hirsel_core_io_wait(
     ctx: u64,
     fd: u64,
@@ -442,45 +507,62 @@ pub fn hirsel_core_io_wait(
     deadline: u64,
     group: u64,
 ) -> u64 noalloc {
-    let ticket = rt.stack_alloc(bytes[IoTicket], 8)
-    rt.zero(ticket, bytes[IoTicket])
-    let mut rc = poll_register(ctx, ticket, fd, action, 0, 0)
-    if rc == 0 {
-        let p = rt.atomic_load64(poll_location(ctx), Acquire)
-        if group != 0 {
-            lock(p)
-            rt.store64(group + 16, ticket)
-            if rt.atomic_load64(group + 8, Acquire) != 0 {
-                rt.store64(ticket + rt.offset_of(IoTicket, result), 1)
-                rt.atomic_store64(ticket, 1, Release)
+    if (action == 1 || action == 2)
+        && group == 0
+        && (clock == 0 || clock == 3)
+        && ctx == rt.load64(ctx + 344)
+        && rt.load64(ctx + 232) == 0
+        && rt.load64(queue(ctx)) == 0
+        && rt.load64(idle_task(ctx)) == 0
+        && rt.load64(ctx + 472) == 0
+        && rt.load64(ctx + 592) == 0
+        && rt.atomic_load64(poll_location(ctx), Acquire) == 0 {
+        direct_poll_wait(ctx, fd, action, clock, deadline)
+    } else {
+        let ticket = rt.stack_alloc(bytes[IoTicket], 8)
+        rt.zero(ticket, bytes[IoTicket])
+        let mut rc = poll_register(ctx, ticket, fd, action, 0, 0)
+        if rc == 0 {
+            let p = rt.atomic_load64(poll_location(ctx), Acquire)
+            if group != 0 {
+                lock(p)
+                rt.store64(group + 16, ticket)
+                if rt.atomic_load64(group + 8, Acquire) != 0 {
+                    rt.store64(ticket + rt.offset_of(IoTicket, result), 1)
+                    rt.atomic_store64(ticket, 1, Release)
+                }
+                unlock(p)
             }
-            unlock(p)
+            let virtual = if clock == 0 || clock == 3 {
+                0
+            } else {
+                virtual_clock(ctx, clock)
+            }
+            let timer = rt.stack_alloc(16, 8)
+            if virtual != 0 {
+                arm(virtual, timer, deadline)
+            }
+            while rt.atomic_load64(ticket, Acquire) == 0
+                && hirsel_core_cancel_visible(ctx) == 0u8
+                && (virtual == 0 || !clock_withdrawn(virtual))
+                && (clock == 0 || clock_read(ctx, clock, 11u8) < deadline) {
+                park_predicate(ctx, ticket, virtual, deadline)
+            }
+            if virtual != 0 {
+                retire(virtual, timer)
+            }
+            if group == 0 && rt.atomic_load64(ticket, Acquire) != 0 {
+                rc = rt.load64(ticket + rt.offset_of(IoTicket, result))
+            } else {
+                lock(p)
+                if group != 0 {
+                    rt.store64(group + 16, 0)
+                }
+                poll_detach(p, ticket)
+                rc = rt.load64(ticket + rt.offset_of(IoTicket, result))
+                unlock(p)
+            }
         }
-        let virtual = if clock == 0 || clock == 3 {
-            0
-        } else {
-            virtual_clock(ctx, clock)
-        }
-        let timer = rt.stack_alloc(16, 8)
-        if virtual != 0 {
-            arm(virtual, timer, deadline)
-        }
-        while rt.atomic_load64(ticket, Acquire) == 0
-            && hirsel_core_cancel_visible(ctx) == 0u8
-            && (virtual == 0 || !clock_withdrawn(virtual))
-            && (clock == 0 || clock_read(ctx, clock, 11u8) < deadline) {
-            park_predicate(ctx, ticket, virtual, deadline)
-        }
-        if virtual != 0 {
-            retire(virtual, timer)
-        }
-        lock(p)
-        if group != 0 {
-            rt.store64(group + 16, 0)
-        }
-        poll_detach(p, ticket)
-        rc = rt.load64(ticket + rt.offset_of(IoTicket, result))
-        unlock(p)
+        rc
     }
-    rc
 }
