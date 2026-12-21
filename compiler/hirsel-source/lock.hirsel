@@ -1,0 +1,787 @@
+// The pkg_v1.Lock wire format shared by the compiler, resolver and dependency editor.
+// Keep digests as bytes and locators as data until the final HDATA write.
+pub type LockSource: key =
+    Via(String)
+    | Registry(String)
+    | Store
+    | Archive(String)
+    | Url(String)
+    | Git(url: String, rev: String, dir: Option[String])
+
+pub type LockRowKind: key = Toolchain | Member | Published(LockSource)
+
+pub type LockRow: key {
+    id: String,
+    kind: LockRowKind,
+    version: String,
+    dir: String,
+    root: Option[Inline[u8, 32]],
+    edges: List[String],
+    tested: List[(String, Inline[u8, 32])],
+}
+
+pub fn published(row: LockRow) -> bool {
+    match row.kind {
+        Published(_) => true,
+        _ => false,
+    }
+}
+
+pub fn display(row: LockRow) -> String {
+    match row.kind {
+        Toolchain => "toolchain",
+        Member => "member:\(row.dir)",
+        Published(locator) => source_display(locator),
+    }
+}
+
+pub fn source_display(locator: LockSource) -> String {
+    match locator {
+        Store => "store",
+        Via(id) => "via:\(id)",
+        Registry(url) => "registry:\(url)",
+        Archive(path) => "archive:\(path)",
+        Url(url) => "url:\(url)",
+        Git(url: url, rev: rev, dir: dir) => match dir {
+            Some(path) => "git:\(url)#\(rev)/\(path)",
+            None => "git:\(url)#\(rev)",
+        },
+    }
+}
+
+pub fn identity(id: String) -> Option[(String, u32)] {
+    let Some((name, digits)) = string.split_once(id, "@") else {
+        return None
+    }
+    let Ok(major) = hdata.version_number(string.as_bytes(digits)) else {
+        return None
+    }
+    if string.is_empty(name) {
+        return None
+    }
+    Some((clone(name), major))
+}
+
+pub fn before(a: String, b: String) -> bool {
+    let Some((an, am)) = identity(a) else {
+        return false
+    }
+    let Some((bn, bm)) = identity(b) else {
+        return false
+    }
+    an < bn || an == bn && am < bm
+}
+
+pub fn sort_ids(mut ids: List[String]) -> Result[(), String] {
+    let mut keys: List[(String, u32)] = []
+    for id in ids {
+        let Some(key) = identity(id) else {
+            return Error("invalid lock identity")
+        }
+        list.push(mut keys, take key)
+    }
+    list.sort_ordered(mut keys)
+    for i in 0u64 .. list.len(keys) {
+        ids[i] = "\(keys[i].0)@\(keys[i].1)"
+    }
+    Ok(())
+}
+
+fn hex_of(d: Inline[u8, 32]) -> String {
+    let digits = b"0123456789abcdef"
+    let mut out: Bytes = list.with_capacity(64)
+    for b in d {
+        list.push(mut out, digits[int.widen(b >> 4u8)])
+        list.push(mut out, digits[int.widen(b & 15u8)])
+    }
+    match string.from_utf8(take out) {
+        Ok(take s) => take s,
+        Error(_) => string.new(),
+    }
+}
+
+fn hex_nibble(b: u8) -> Option[u8] {
+    if b >= b'0' && b <= b'9' {
+        return Some(b - b'0')
+    }
+    if b >= b'a' && b <= b'f' {
+        return Some(b - b'a' + 10u8)
+    }
+    None
+}
+
+fn parse_hex32(text: String) -> Option[Inline[u8, 32]] {
+    let b = string.as_bytes(text)
+    if list.len(b) != 64 {
+        return None
+    }
+    let mut out: Inline[u8, 32] = [0u8; 32]
+    for i in 0u64 .. 32 {
+        let Some(hi) = hex_nibble(b[i * 2]) else {
+            return None
+        }
+        let Some(lo) = hex_nibble(b[i * 2 + 1]) else {
+            return None
+        }
+        out[i] = (hi << 4u8) | lo
+    }
+    Some(out)
+}
+
+pub fn parse_root_str(text: String) -> Option[Inline[u8, 32]] {
+    let Some(rest) = string.strip_prefix(text, "sha256:") else {
+        return None
+    }
+    parse_hex32(clone(rest))
+}
+
+pub fn root_display(d: Inline[u8, 32]) -> String {
+    "sha256:\(hex_of(d))"
+}
+
+fn is_node(doc: hdata.Document, id: hdata.NodeId, kind: u8, name: String) -> bool {
+    let n = hdata.node(doc, id)
+    n.kind == kind
+        && n.token.index != hdata.NONE
+        && lex.spelled(doc.source, hdata.token(doc, n.token).span, name)
+}
+
+fn text_value(doc: hdata.Document, id: hdata.NodeId) -> Option[String] {
+    let n = hdata.node(doc, id)
+    if n.kind != hdata.LITERAL || n.token.index == hdata.NONE {
+        return None
+    }
+    let tok = hdata.token(doc, n.token)
+    let mut data: Bytes = list.new()
+    if tok.kind != lex.STRING || !lex.decode(doc.source, tok, mut data, 65536) {
+        return None
+    }
+    match string.from_utf8(take data) {
+        Ok(take s) => Some(take s),
+        Error(_) => None,
+    }
+}
+
+fn some_value(doc: hdata.Document, id: hdata.NodeId) -> Option[hdata.NodeId] {
+    if is_node(doc, id, hdata.CALL, "Some") && hdata.node(doc, id).count == 1 {
+        return Some(hdata.child(doc, id, 0))
+    }
+    None
+}
+
+fn significant(tokens: List[lex.Token], from: u64) -> u64 {
+    if from >= list.len(tokens) {
+        return list.len(tokens) - 1
+    }
+    let mut i = from
+    while tokens[i].kind == lex.COMMENT || tokens[i].kind == lex.DOC {
+        i += 1
+    }
+    i
+}
+
+fn package_document(doc: hdata.Document, kind: String) -> bool {
+    let root = hdata.root()
+    if !is_node(doc, root, hdata.ROOT, "pkg_v1") {
+        return false
+    }
+    let first_tok = hdata.node(doc, root).token
+    let first_idx: u64 = int.widen(first_tok.index)
+    let dot_idx = significant(doc.tokens, first_idx + 1)
+    let last_tok = lex.TokenId(index: int.narrow(significant(doc.tokens, dot_idx + 1)))
+    let root_sp = hdata.token(doc, last_tok).span
+    lex.spelled(doc.source, root_sp, kind)
+}
+
+fn required_text(doc: hdata.Document, node: hdata.NodeId, name: String) -> Result[String, String] {
+    let Ok(Some(child)) = hdata.field(doc, node, name) else {
+        return Error("missing or duplicate \(name)")
+    }
+    let Some(take s) = text_value(doc, child) else {
+        return Error("invalid \(name)")
+    }
+    Ok(take s)
+}
+
+pub fn optional_text(
+    doc: hdata.Document,
+    node: hdata.NodeId,
+    name: String,
+) -> Result[Option[String], String] {
+    let Some(child) = hdata.field(doc, node, name) ?=> |_| "duplicate \(name)" else {
+        return Ok(None)
+    }
+    if is_node(doc, child, hdata.NAME, "None") {
+        return Ok(None)
+    }
+    let Some(inner) = some_value(doc, child) else {
+        return Error("invalid \(name)")
+    }
+    let Some(take s) = text_value(doc, inner) else {
+        return Error("invalid \(name)")
+    }
+    Ok(Some(take s))
+}
+
+fn fields(doc: hdata.Document, id: hdata.NodeId, allowed: List[String]) -> Result[(), String] {
+    for k in 0u32 .. hdata.node(doc, id).count {
+        let arg = hdata.child(doc, id, k)
+        let mut known = false
+        for name in allowed {
+            if is_node(doc, arg, hdata.LABELLED, name) {
+                known = true
+            }
+        }
+        if !known {
+            return Error("unsupported lock field")
+        }
+    }
+    Ok(())
+}
+
+pub fn git_revision(rev: String) -> bool {
+    if string.byte_len(rev) != 40 && string.byte_len(rev) != 64 {
+        return false
+    }
+    for b in string.as_bytes(rev) {
+        if option.is_none(hex_nibble(b)) {
+            return false
+        }
+    }
+    true
+}
+
+fn relative_path(path: String, package_path: bool) -> bool {
+    if package_path && string.byte_len(path) > 1024 {
+        return false
+    }
+    let mut at: u64 = 0
+    while let Some((part, next)) = string.next_split(path, at, "/") {
+        if part == "" || part == "." || part == ".." {
+            return false
+        }
+        if package_path {
+            let raw = string.as_bytes(part)
+            if list.len(raw) > 255 || raw[0] == b'.' || raw[0] == b'-' {
+                return false
+            }
+            for b in raw {
+                if option.is_none(int.ascii_digit(b, 36)) && b != b'_' && b != b'.' && b != b'-' {
+                    return false
+                }
+            }
+        }
+        at = next
+    }
+    true
+}
+
+fn lock_git_url(url: String) -> bool {
+    if string.contains(url, "?") || string.contains(url, "#") {
+        return false
+    }
+    if let Some(path) = string.strip_prefix(url, "file:///") {
+        return relative_path(path, false)
+    }
+    let Some(rest) = string.strip_prefix(url, "https://") else {
+        return false
+    }
+    let Some((authority, _)) = string.split_once(rest, "/") else {
+        return false
+    }
+    if string.contains(authority, "@") {
+        return false
+    }
+    let host = match string.split_once(authority, ":") {
+        Some((host, _)) => host,
+        None => view authority,
+    }
+    for b in string.as_bytes(host) {
+        if b >= b'A' && b <= b'Z' {
+            return false
+        }
+    }
+    host != ""
+}
+
+fn registry_origin(url: String) -> bool {
+    let Some(rest) = string.strip_prefix(url, "https://") else {
+        return false
+    }
+    let authority = if string.ends_with(rest, "/") {
+        string.slice(rest, 0, string.byte_len(rest) - 1)
+    } else {
+        view rest
+    }
+    let host = match string.split_once(authority, ":") {
+        Some((host, digits)) => {
+            let Ok(port) = hdata.version_number(string.as_bytes(digits)) else {
+                return false
+            }
+            if port == 0 || port > 65535 {
+                return false
+            }
+            host
+        },
+        None => view authority,
+    }
+    if string.byte_len(host) > 253 {
+        return false
+    }
+    let mut at = 0u64
+    while let Some((part, next)) = string.next_split(host, at, ".") {
+        let n = string.byte_len(part)
+        if n == 0 || n > 63 || string.starts_with(part, "-") || string.ends_with(part, "-") {
+            return false
+        }
+        for b in string.as_bytes(part) {
+            if option.is_none(int.ascii_digit(b, 36)) && b != b'-' {
+                return false
+            }
+        }
+        at = next
+    }
+    true
+}
+
+pub fn locator(
+    doc: hdata.Document,
+    node: hdata.NodeId,
+    manifest: bool,
+) -> Result[LockSource, String] {
+    if is_node(doc, node, hdata.NAME, "Store") {
+        return Ok(Store)
+    }
+    if is_node(doc, node, hdata.CALL, "Git") {
+        if manifest {
+            fields(doc, node, ["url", "rev", "dir", "reference"])?
+        } else {
+            fields(doc, node, ["url", "rev", "dir"])?
+        }
+        let url = required_text(doc, node, "url")?
+        let rev = required_text(doc, node, "rev")?
+        let dir = optional_text(doc, node, "dir")?
+        if !git_revision(rev) {
+            return Error("expected a full Git commit id")
+        }
+        if !lock_git_url(url) {
+            return Error("invalid Git URL")
+        }
+        if let Some(path) = dir {
+            if !relative_path(path, true) || string.ends_with(path, ".hirsel") {
+                return Error("invalid Git directory")
+            }
+        }
+        if manifest {
+            let _ = optional_text(doc, node, "reference")?
+        }
+        return Ok(Git(url: take url, rev: take rev, dir: take dir))
+    }
+    if hdata.node(doc, node).count != 1 {
+        return Error("invalid package locator")
+    }
+    let Some(arg) = text_value(doc, hdata.child(doc, node, 0)) else {
+        return Error("expected a package locator string")
+    }
+    if string.is_empty(arg) {
+        return Error("empty package locator")
+    }
+    if is_node(doc, node, hdata.CALL, "Registry") {
+        if !registry_origin(arg) {
+            return Error("expected an HTTPS registry origin")
+        }
+        return Ok(Registry(take arg))
+    }
+    if is_node(doc, node, hdata.CALL, "Url") {
+        if !string.starts_with(arg, "https://") {
+            return Error("expected an HTTPS package URL")
+        }
+        return Ok(Url(take arg))
+    }
+    if is_node(doc, node, hdata.CALL, "Archive") {
+        return Ok(Archive(take arg))
+    }
+    if !manifest && is_node(doc, node, hdata.CALL, "Via") && option.is_some(identity(arg)) {
+        return Ok(Via(take arg))
+    }
+    Error("unsupported package locator")
+}
+
+fn tested_overrides(
+    doc: hdata.Document,
+    kind: hdata.NodeId,
+    edges: List[String],
+) -> Result[List[(String, Inline[u8, 32])], String] {
+    let Some(node) = hdata.field(doc, kind, "tested") ?=> |_| "duplicate tested" else {
+        return Ok([])
+    }
+    if is_node(doc, node, hdata.NAME, "None") {
+        return Ok([])
+    }
+    let Some(items) = some_value(doc, node) else {
+        return Error("invalid tested")
+    }
+    let rows = hdata.node(doc, items)
+    if rows.kind != hdata.LIST || rows.count == 0 {
+        return Error("invalid tested edges")
+    }
+    let mut pins: Map[String, Inline[u8, 32]] = map.new()
+    for i in 0u32 .. rows.count {
+        let row = hdata.child(doc, items, i)
+        if !is_node(doc, row, hdata.CALL, "TestedOverride") {
+            return Error("expected TestedOverride")
+        }
+        fields(doc, row, ["edge", "root"])?
+        let edge = required_text(doc, row, "edge")?
+        let Some(pin) = parse_root_str(required_text(doc, row, "root")?) else {
+            return Error("invalid tested root")
+        }
+        if map.contains(pins, edge) {
+            return Error("duplicate tested edge \(edge)")
+        }
+        map.insert(mut pins, take edge, pin)
+    }
+    // The editor can read a noncanonical lock. Order overrides by the same
+    // numeric key it will use when it rewrites the dependency edges.
+    let mut ordered = clone(edges)
+    if rows.count > 1 {
+        sort_ids(mut ordered)?
+    }
+    let mut out: List[(String, Inline[u8, 32])] = []
+    for edge in ordered {
+        if let Some(pin) = option.copied(map.get(pins, edge)) {
+            list.push(mut out, (clone(edge), pin))
+        }
+    }
+    if list.len(out) != map.len(pins) {
+        return Error("tested override does not identify a dependency")
+    }
+    Ok(take out)
+}
+
+pub fn is_legacy_toml(raw: Bytes) -> bool {
+    let Ok(text) = string.from_utf8(clone(raw)) else {
+        return false
+    }
+    let b = string.as_bytes(text)
+    let n = list.len(b)
+    let mut saw_comment = false
+    let mut start = 0u64
+    for i in 0u64 .. n + 1 {
+        if i == n || b[i] == b'\n' {
+            let mut lo = start
+            let mut hi = i
+            while lo < hi && (b[lo] == b' ' || b[lo] == b'\t' || b[lo] == b'\r') {
+                lo += 1
+            }
+            while hi > lo && (b[hi - 1] == b' ' || b[hi - 1] == b'\t' || b[hi - 1] == b'\r') {
+                hi -= 1
+            }
+            start = i + 1
+            if lo == hi {
+                continue
+            }
+            let line = string.slice(text, lo, hi)
+            if b[lo] == b'#' {
+                saw_comment = true
+                continue
+            }
+            if line == "[[package]]" || line == "[packages]" {
+                return true
+            }
+            if string.starts_with(line, "version") && string.contains(line, "=") {
+                return true
+            }
+            return saw_comment && string.contains(line, " = ")
+        }
+    }
+    false
+}
+
+pub fn read(raw: Bytes) -> Result[List[LockRow], String] {
+    if is_legacy_toml(raw) {
+        return Error(
+            "hirsel.lock uses the retired TOML format. Delete hirsel.lock and run `hirsel lock`.",
+        )
+    }
+    let mut syntax = hdata.limits()
+    syntax.depth = 129
+    let doc = match hdata.read(clone(raw), syntax) {
+        Ok(take d) => take d,
+        Error(_) => return Error("invalid hirsel.lock"),
+    }
+    let root = hdata.root()
+    if !package_document(doc, "Lock") || hdata.node(doc, root).count != 1 {
+        return Error("expected pkg_v1.Lock")
+    }
+    let Ok(Some(pkgs_id)) = hdata.field(doc, root, "packages") else {
+        return Error("invalid hirsel.lock: missing packages")
+    }
+    let pn = hdata.node(doc, pkgs_id)
+    if pn.kind != hdata.LIST {
+        return Error("invalid hirsel.lock: packages must be a list")
+    }
+    let mut seen: Map[String, bool] = map.new()
+    let mut rows: List[LockRow] = list.new()
+    for i in 0u32 .. pn.count {
+        let pair = hdata.child(doc, pkgs_id, i)
+        let pair_n = hdata.node(doc, pair)
+        if pair_n.kind != hdata.TUPLE || pair_n.count != 2 {
+            return Error("invalid hirsel.lock: expected package tuple")
+        }
+        let Some(take id) = text_value(doc, hdata.child(doc, pair, 0)) else {
+            return Error("invalid hirsel.lock: expected package identity")
+        }
+        if option.is_none(identity(id)) {
+            return Error("invalid package identity \"\(id)\"")
+        }
+        if map.contains(seen, id) {
+            return Error("duplicate lock row \(id)")
+        }
+        map.insert(mut seen, clone(id), true)
+        let rv = hdata.child(doc, pair, 1)
+        if !is_node(doc, rv, hdata.CALL, "LockRow") {
+            return Error("invalid hirsel.lock: expected LockRow")
+        }
+        fields(doc, rv, ["kind", "edges"])?
+        let Ok(Some(kv)) = hdata.field(doc, rv, "kind") else {
+            return Error("invalid hirsel.lock: missing kind")
+        }
+        let Ok(Some(ev)) = hdata.field(doc, rv, "edges") else {
+            return Error("invalid hirsel.lock: missing edges")
+        }
+        let en = hdata.node(doc, ev)
+        if en.kind != hdata.LIST {
+            return Error("invalid hirsel.lock: edges must be a list")
+        }
+        let mut edge_ids: Map[String, bool] = map.new()
+        let mut edges: List[String] = list.new()
+        for k in 0u32 .. en.count {
+            let Some(take eid) = text_value(doc, hdata.child(doc, ev, k)) else {
+                return Error("invalid hirsel.lock: bad edge")
+            }
+            if option.is_none(identity(eid)) || map.contains(edge_ids, eid) {
+                return Error("invalid edge \(eid)")
+            }
+            map.insert(mut edge_ids, clone(eid), true)
+            list.push(mut edges, take eid)
+        }
+        if is_node(doc, kv, hdata.NAME, "Toolchain") {
+            list.push(
+                mut rows,
+                LockRow(
+                    id: take id,
+                    kind: Toolchain,
+                    version: "",
+                    dir: "",
+                    root: None,
+                    tested: [],
+                    edges: take edges,
+                ),
+            )
+        } else if is_node(doc, kv, hdata.CALL, "Member") {
+            let Ok(Some(vn)) = hdata.field(doc, kv, "version") else {
+                return Error("invalid Member row")
+            }
+            fields(doc, kv, ["version", "dir", "exact_root"])?
+            let Ok(Some(dn)) = hdata.field(doc, kv, "dir") else {
+                return Error("invalid Member row")
+            }
+            let Some(take ver) = text_value(doc, vn) else {
+                return Error("invalid Member version")
+            }
+            let (major, _, _, _) = hdata.package_version(ver)?
+            if !string.ends_with(id, "@\(major)") {
+                return Error("version does not match \(id)")
+            }
+            let Some(mdir) = text_value(doc, dn) else {
+                return Error("invalid Member dir")
+            }
+            let mut exact: Option[Inline[u8, 32]] = None
+            if let Some(pin) = optional_text(doc, kv, "exact_root")? {
+                let Some(rd) = parse_root_str(pin) else {
+                    return Error("invalid exact_root")
+                }
+                exact = Some(rd)
+            }
+            list.push(
+                mut rows,
+                LockRow(
+                    id: take id,
+                    kind: Member,
+                    version: take ver,
+                    dir: clone(mdir),
+                    root: exact,
+                    tested: [],
+                    edges: take edges,
+                ),
+            )
+        } else if is_node(doc, kv, hdata.CALL, "Published") {
+            let Ok(Some(vn)) = hdata.field(doc, kv, "version") else {
+                return Error("invalid Published row")
+            }
+            fields(doc, kv, ["version", "root", "source", "tested"])?
+            let Ok(Some(rn)) = hdata.field(doc, kv, "root") else {
+                return Error("invalid Published row")
+            }
+            let Ok(Some(sn)) = hdata.field(doc, kv, "source") else {
+                return Error("invalid Published row")
+            }
+            let Some(take ver) = text_value(doc, vn) else {
+                return Error("invalid Published version")
+            }
+            let (major, _, _, _) = hdata.package_version(ver)?
+            if !string.ends_with(id, "@\(major)") {
+                return Error("version does not match \(id)")
+            }
+            let Some(rtxt) = text_value(doc, rn) else {
+                return Error("invalid Published root")
+            }
+            let Some(rd) = parse_root_str(rtxt) else {
+                return Error("\(id): invalid root \"\(rtxt)\"")
+            }
+            let loc = locator(doc, sn, false)?
+            let tested = tested_overrides(doc, kv, edges)?
+            list.push(
+                mut rows,
+                LockRow(
+                    id: take id,
+                    kind: Published(take loc),
+                    version: take ver,
+                    dir: "",
+                    root: Some(rd),
+                    tested: take tested,
+                    edges: take edges,
+                ),
+            )
+        } else {
+            return Error("invalid hirsel.lock: unsupported LockRow kind")
+        }
+    }
+    Ok(take rows)
+}
+
+fn quote(s: String) -> String {
+    let mut out = "\""
+    let raw = string.as_bytes(s)
+    let mut start = 0u64
+    for i in 0u64 .. list.len(raw) {
+        let c = raw[i]
+        if c != b'"' && c != b'\\' && c >= 32 {
+            continue
+        }
+        string.push(mut out, string.slice(s, start, i))
+        if c == b'"' {
+            string.push(mut out, "\\\"")
+        } else if c == b'\\' {
+            string.push(mut out, "\\\\")
+        } else if c == b'\n' {
+            string.push(mut out, "\\n")
+        } else if c == b'\r' {
+            string.push(mut out, "\\r")
+        } else if c == b'\t' {
+            string.push(mut out, "\\t")
+        } else {
+            let digits = "0123456789abcdef"
+            let hi: u64 = int.widen(c >> 4u8)
+            let lo: u64 = int.widen(c & 15u8)
+            string.push(
+                mut out, "\\u{\(string.slice(digits, hi, hi + 1))\(string.slice(digits, lo, lo + 1))}",
+            )
+        }
+        start = i + 1
+    }
+    string.push(mut out, string.slice(s, start, list.len(raw)))
+    string.push(mut out, "\"")
+    take out
+}
+
+fn source_text(loc: LockSource) -> String {
+    match loc {
+        Store => "Store",
+        Registry(origin) => "Registry(\(quote(origin)))",
+        Url(url) => "Url(\(quote(url)))",
+        Via(id) => "Via(\(quote(id)))",
+        Archive(path) => "Archive(\(quote(path)))",
+        Git(url: url, rev: rev, dir: dir) => {
+            let mut literal = "Git(url: \(quote(url)), rev: \(quote(rev))"
+            if let Some(path) = dir {
+                string.push(mut literal, ", dir: Some(\(quote(path)))")
+            }
+            string.push(mut literal, ")")
+            take literal
+        },
+    }
+}
+
+// Rows and edges must be in strict (name, numeric major) order. Never silently
+// canonicalize a frozen input when checking it against its original bytes.
+pub fn encode(rows: List[LockRow], file: String) -> Result[Bytes, String] {
+    let mut text = "// \(file): written by hirsel; do not edit.\n"
+    if list.is_empty(rows) {
+        string.push(mut text, "pkg_v1.Lock(packages: [])\n")
+        return Ok(string.into_bytes(take text))
+    }
+    string.push(mut text, "pkg_v1.Lock(\n    packages: [\n")
+    for i in 0u64 .. list.len(rows) {
+        let row = view rows[i]
+        if i > 0 && !before(rows[i - 1].id, row.id) {
+            return Error("unordered lock rows")
+        }
+        string.push(mut text, "        (\(quote(row.id)), LockRow(\n            kind: ")
+        match row.kind {
+            Toolchain => string.push(mut text, "Toolchain,\n"),
+            Member => {
+                string.push(
+                    mut text, "Member(\n                version: \(quote(row.version)),\n                dir: \(quote(row.dir)),\n",
+                )
+                if let Some(pin) = row.root {
+                    string.push(
+                        mut text, "                exact_root: Some(\"\(root_display(pin))\"),\n",
+                    )
+                }
+                string.push(mut text, "            ),\n")
+            },
+            Published(loc) => {
+                let Some(root) = row.root else {
+                    return Error("missing published root")
+                }
+                string.push(
+                    mut text, "Published(\n                version: \(quote(row.version)),\n                root: \"\(root_display(root))\",\n                source: \(source_text(loc)),\n",
+                )
+                if !list.is_empty(row.tested) {
+                    string.push(mut text, "                tested: Some([\n")
+                    for (edge, pin) in row.tested {
+                        string.push(
+                            mut text, "                    TestedOverride(edge: \(quote(edge)), root: \"\(root_display(pin))\"),\n",
+                        )
+                    }
+                    string.push(mut text, "                ]),\n")
+                }
+                string.push(mut text, "            ),\n")
+            },
+        }
+        string.push(mut text, "            edges: [")
+        for j in 0u64 .. list.len(row.edges) {
+            if j > 0 {
+                if !before(row.edges[j - 1], row.edges[j]) {
+                    return Error("unordered lock edges")
+                }
+                string.push(mut text, ", ")
+            }
+            string.push(mut text, quote(row.edges[j]))
+        }
+        string.push(mut text, "],\n        )),\n")
+    }
+    string.push(mut text, "    ],\n)\n")
+    Ok(string.into_bytes(take text))
+}
+
+pub fn remote_locator(loc: LockSource) -> bool {
+    match loc {
+        Registry(_) => true,
+        Url(_) => true,
+        Git(..) => true,
+        _ => false,
+    }
+}

@@ -1,4 +1,4 @@
-// HDATA manifest editor, workspace discovery, lockfile builder, and trial checker
+// HDATA manifest editor, workspace discovery, and trial checker
 // for standalone `hirsel add` and `hirsel remove`.
 
 const DEP_KIND_TOOLCHAIN: u8 = 0u8
@@ -20,80 +20,6 @@ const TABLE_TESTS: u8 = 2u8
 const DEP_ARCHIVE_LIMIT: u64 = 536870912u64
 
 const DEP_PACKAGE_LIMIT: u64 = 4096u64
-
-pub type DepEntry {
-    alias: String,
-    kind: u8,
-    package_name: String,
-    major: u32,
-    path: String,
-    root: Option[Inline[u8, 32]],
-    locator_kind: String,
-    locator_arg: String,
-    locator_display: String,
-    authority_mask: u32,
-    inherited: bool,
-}
-
-pub type DepMember {
-    doc: source.hdata.Document,
-    node: source.hdata.NodeId,
-    id: String,
-    name: String,
-    major: u32,
-    version_str: String,
-    minor: u32,
-    patch: u32,
-    pre: String,
-    minimum: (u32, u32, u32),
-    assets: List[String],
-    dir_rel: String,
-    manifest_rel: String,
-    sources: List[(String, List[String])],
-    deps: List[DepEntry],
-    test_sources: List[(String, List[String])],
-    test_deps: List[DepEntry],
-}
-
-pub type DepWorkspace {
-    root_bytes: Bytes,
-    declared: u64,
-    is_workspace: bool,
-    has_root_package: bool,
-    root_rel: String,
-    root_manifest_rel: String,
-    selected_idx: Option[u64],
-    workspace_deps: List[DepEntry],
-    members: List[DepMember],
-    by_id: Map[String, u64],
-    by_dir: Map[String, u64],
-}
-
-type DepPublished {
-    id: String,
-    version_str: String,
-    root: Inline[u8, 32],
-    source_display: String,
-    source_hdata: String,
-    bindings: List[pkg_archive.DecodedBinding],
-    sources: List[pkg_archive.DecodedSource],
-}
-
-type LockRowSpec {
-    id: String,
-    kind: u8,
-    version: String,
-    dir: String,
-    root_hex: String,
-    source_hdata: String,
-    edges: List[String],
-}
-
-type PrunedLockRow {
-    id: String,
-    version: Option[String],
-    root: Option[String],
-}
 
 fn dep_opt_has(names: List[String], flag: String) -> bool {
     dep_edit_core.dep_opt_has(names, flag)
@@ -312,357 +238,35 @@ fn format_toolchain_dep_literal(pkg_name: String, major: u32) -> String {
 // Workspace loading (with in-memory manifest overrides) & trial checking
 // =========================================================================
 
-fn dep_parse_authority(
-    doc: source.hdata.Document,
-    dep_node: source.hdata.NodeId,
-) -> Result[u32, String] {
-    let Ok(opt) = source.hdata.field(doc, dep_node, "authority") else {
-        return Error("duplicate authority field")
-    }
-    let Some(an) = opt else {
-        return Ok(0u32)
-    }
-    let anode = source.hdata.node(doc, an)
-    if anode.kind != source.hdata.LIST {
-        return Error("authority must be a list")
-    }
-    let mut mask = 0u32
-    for i in 0u32 .. anode.count {
-        let item = source.hdata.child(doc, an, i)
-        let Some(name) = dep_cfg_name(doc, item) else {
-            return Error("invalid authority kind")
-        }
-        let Some(bit) = check.audit_grant_mask(clone(name)) else {
-            return Error("unknown authority kind \(name)")
-        }
-        if (mask & bit) != 0u32 {
-            return Error("duplicate authority kind \(name)")
-        }
-        mask = mask | bit
-    }
-    Ok(mask)
-}
-
-fn dep_parse_sources(
-    doc: source.hdata.Document,
-    sn: source.hdata.NodeId,
-) -> Result[List[(String, List[String])], String] {
-    let snode = source.hdata.node(doc, sn)
-    if snode.kind != source.hdata.LIST {
-        return Error("sources must be a list")
-    }
-    let mut out: List[(String, List[String])] = list.new()
-    for i in 0u32 .. snode.count {
-        let pair = source.hdata.child(doc, sn, i)
-        let pn = source.hdata.node(doc, pair)
-        if pn.kind != source.hdata.TUPLE || pn.count != 2 {
-            return Error("invalid sources entry")
-        }
-        let Some(take sp) = dep_cfg_text(doc, source.hdata.child(doc, pair, 0)) else {
-            return Error("invalid source path")
-        }
-        let Some(sm) = dep_cfg_text(doc, source.hdata.child(doc, pair, 1)) else {
-            return Error("invalid module path")
-        }
-        let Some(take parts) = dep_split_dot_module(sm) else {
-            return Error("invalid module path \(sm)")
-        }
-        list.push(mut out, (take sp, take parts))
-    }
-    Ok(take out)
-}
-
-fn dep_parse_dep_list(
-    doc: source.hdata.Document,
-    dn: source.hdata.NodeId,
-    ws_deps: List[DepEntry],
-    ws_root_rel: String,
-    member_dir_rel: String,
-) -> Result[List[DepEntry], String] {
-    let dnode = source.hdata.node(doc, dn)
-    if dnode.kind != source.hdata.LIST {
-        return Error("dependencies must be a list")
-    }
-    let mut deps: List[DepEntry] = list.new()
-    for i in 0u32 .. dnode.count {
-        let pair = source.hdata.child(doc, dn, i)
-        let pn = source.hdata.node(doc, pair)
-        if pn.kind != source.hdata.TUPLE || pn.count != 2 {
-            return Error("invalid dependency entry")
-        }
-        let Some(take alias) = dep_cfg_text(doc, source.hdata.child(doc, pair, 0)) else {
-            return Error("invalid dependency alias")
-        }
-        let v = source.hdata.child(doc, pair, 1)
-        if dep_cfg_is(doc, v, source.hdata.NAME, "Inherit") {
-            let mut resolved: Option[DepEntry] = None
-            for wd in ws_deps {
-                if wd.alias == alias {
-                    let mut entry = clone(wd)
-                    entry.inherited = true
-                    if entry.kind == DEP_KIND_PATH {
-                        let Some(target_dir) = dep_resolve_rel_from(ws_root_rel, entry.path) else {
-                            return Error("inherited path \(alias) escapes cwd")
-                        }
-                        entry.path = dep_relative_path(member_dir_rel, target_dir)
-                    } else if entry.locator_kind == "archive" {
-                        let Some(path) = dep_resolve_rel_from(ws_root_rel, entry.locator_arg) else {
-                            return Error("inherited archive \(alias) escapes cwd")
-                        }
-                        entry.locator_arg = dep_relative_path(member_dir_rel, path)
-                    }
-                    resolved = Some(take entry)
-                    break
-                }
-            }
-            match take resolved {
-                Some(take e) => list.push(mut deps, take e),
-                None => return Error(
-                    "inherited dependency \(alias) is not declared in workspace dependencies",
-                ),
-            }
-            continue
-        }
-        if dep_cfg_is(doc, v, source.hdata.NAME, "Open") {
-            let no_root: Option[Inline[u8, 32]] = None
-            list.push(
-                mut deps,
-                DepEntry(
-                    alias: take alias,
-                    kind: DEP_KIND_OPEN,
-                    package_name: "",
-                    major: 0u32,
-                    path: "",
-                    root: no_root,
-                    locator_kind: "open",
-                    locator_arg: "",
-                    locator_display: "open",
-                    authority_mask: 0u32,
-                    inherited: false,
-                ),
-            )
-            continue
-        }
-        let auth_mask = dep_parse_authority(doc, v)?
-        if dep_cfg_is(doc, v, source.hdata.CALL, "Toolchain") {
-            let Ok(Some(pn2)) = source.hdata.field(doc, v, "package") else {
-                return Error("missing Toolchain package")
-            }
-            let Ok(Some(mn2)) = source.hdata.field(doc, v, "major") else {
-                return Error("missing Toolchain major")
-            }
-            let Some(take pname) = dep_cfg_text(doc, pn2) else {
-                return Error("invalid Toolchain package")
-            }
-            let Some(pmaj) = dep_cfg_u32(doc, mn2) else {
-                return Error("invalid Toolchain major")
-            }
-            let no_root: Option[Inline[u8, 32]] = None
-            list.push(
-                mut deps,
-                DepEntry(
-                    alias: take alias,
-                    kind: DEP_KIND_TOOLCHAIN,
-                    package_name: take pname,
-                    major: pmaj,
-                    path: "",
-                    root: no_root,
-                    locator_kind: "toolchain",
-                    locator_arg: "",
-                    locator_display: "toolchain",
-                    authority_mask: auth_mask,
-                    inherited: false,
-                ),
-            )
-        } else if dep_cfg_is(doc, v, source.hdata.CALL, "Path") {
-            let Ok(Some(pn2)) = source.hdata.field(doc, v, "path") else {
-                return Error("missing Path path")
-            }
-            let Some(take dpath) = dep_cfg_text(doc, pn2) else {
-                return Error("invalid Path path")
-            }
-            let mut pname = string.new()
-            let mut pmaj = 0u32
-            if let Ok(Some(pkgn)) = source.hdata.field(doc, v, "package") {
-                if let Some(take s) = dep_cfg_text(doc, pkgn) {
-                    pname = take s
-                }
-            }
-            if let Ok(Some(majn)) = source.hdata.field(doc, v, "major") {
-                if let Some(m) = dep_cfg_u32(doc, majn) {
-                    pmaj = m
-                }
-            }
-            let no_root: Option[Inline[u8, 32]] = None
-            list.push(
-                mut deps,
-                DepEntry(
-                    alias: take alias,
-                    kind: DEP_KIND_PATH,
-                    package_name: take pname,
-                    major: pmaj,
-                    path: take dpath,
-                    root: no_root,
-                    locator_kind: "path",
-                    locator_arg: "",
-                    locator_display: "",
-                    authority_mask: auth_mask,
-                    inherited: false,
-                ),
-            )
-        } else if dep_cfg_is(doc, v, source.hdata.CALL, "Published") {
-            let Ok(Some(pn2)) = source.hdata.field(doc, v, "package") else {
-                return Error("missing Published package")
-            }
-            let Ok(Some(mn2)) = source.hdata.field(doc, v, "major") else {
-                return Error("missing Published major")
-            }
-            let Ok(Some(rn2)) = source.hdata.field(doc, v, "root") else {
-                return Error("missing Published root")
-            }
-            let Ok(Some(ln2)) = source.hdata.field(doc, v, "locator") else {
-                return Error("missing Published locator")
-            }
-            let Some(take pname) = dep_cfg_text(doc, pn2) else {
-                return Error("invalid Published package")
-            }
-            let Some(pmaj) = dep_cfg_u32(doc, mn2) else {
-                return Error("invalid Published major")
-            }
-            let Some(rtxt) = dep_cfg_text(doc, rn2) else {
-                return Error("invalid Published root")
-            }
-            let Some(rd) = pkg_archive.parse_root_hex(clone(rtxt)) else {
-                return Error("invalid Published root \(rtxt)")
-            }
-            let mut lkind = "store"
-            let mut larg = string.new()
-            let mut ldisp = "store"
-            if dep_cfg_is(doc, ln2, source.hdata.NAME, "Store") {
-                lkind = "store"
-                ldisp = "store"
-            } else if dep_cfg_is(doc, ln2, source.hdata.CALL, "Archive")
-                && source.hdata.node(doc, ln2).count == 1 {
-                lkind = "archive"
-                larg = option.unwrap_or(dep_cfg_text(doc, source.hdata.child(doc, ln2, 0)), "")
-                ldisp = "archive:\(larg)"
-            } else if dep_cfg_is(doc, ln2, source.hdata.CALL, "Url")
-                && source.hdata.node(doc, ln2).count == 1 {
-                lkind = "url"
-                larg = option.unwrap_or(dep_cfg_text(doc, source.hdata.child(doc, ln2, 0)), "")
-                ldisp = "url:\(larg)"
-            } else if dep_cfg_is(doc, ln2, source.hdata.CALL, "Registry")
-                && source.hdata.node(doc, ln2).count == 1 {
-                lkind = "registry"
-                larg = option.unwrap_or(dep_cfg_text(doc, source.hdata.child(doc, ln2, 0)), "")
-                ldisp = "registry:\(larg)"
-            } else if dep_cfg_is(doc, ln2, source.hdata.CALL, "Git") {
-                lkind = "git"
-                ldisp = "git"
-            }
-            list.push(
-                mut deps,
-                DepEntry(
-                    alias: take alias,
-                    kind: DEP_KIND_PUBLISHED,
-                    package_name: take pname,
-                    major: pmaj,
-                    path: "",
-                    root: Some(rd),
-                    locator_kind: lkind,
-                    locator_arg: take larg,
-                    locator_display: take ldisp,
-                    authority_mask: auth_mask,
-                    inherited: false,
-                ),
-            )
-        } else {
-            return Error("unsupported dependency binding for \(alias)")
-        }
-    }
-    Ok(take deps)
-}
-
 fn dep_parse_member(
     doc: source.hdata.Document,
     node: source.hdata.NodeId,
     dir_rel: String,
     manifest_rel: String,
-    ws_deps: List[DepEntry],
+    ws_deps: List[pkg_resolve.DepEntry],
     ws_root_rel: String,
     include_tests: bool,
-) -> Result[DepMember, String] {
+) -> Result[pkg_resolve.DepMember, String] {
     let check.PackageHeader(
         name: take name,
         version: take ver_str,
         parsed: (major, minor, patch, take pre),
         minimum: minimum,
     ) = check.package_header(doc, node) ?=> |why| "\(manifest_rel): \(why)"
-    let mut assets: List[String] = list.new()
-    if let Some(an) = source.hdata.field(doc, node, "assets") ?=> |_| "duplicate assets" {
-        if let Some(inner) = dep_cfg_some(doc, an) {
-            let anode = source.hdata.node(doc, inner)
-            if anode.kind != source.hdata.LIST {
-                return Error("assets must be a list")
-            }
-            for i in 0u32 .. anode.count {
-                let Some(take ap) = dep_cfg_text(doc, source.hdata.child(doc, inner, i)) else {
-                    return Error("invalid asset path")
-                }
-                list.push(mut assets, take ap)
-            }
-        }
-    }
-    let sources = match source.hdata.field(doc, node, "sources") {
-        Ok(Some(sn)) => dep_parse_sources(doc, sn)?,
-        _ => list.new(),
-    }
-    let deps = match source.hdata.field(doc, node, "dependencies") {
-        Ok(Some(dn)) => dep_parse_dep_list(doc, dn, ws_deps, ws_root_rel, dir_rel)?,
-        _ => list.new(),
-    }
-    let mut test_sources: List[(String, List[String])] = list.new()
-    let mut test_deps: List[DepEntry] = list.new()
-    if include_tests {
-        if let Ok(Some(tn)) = source.hdata.field(doc, node, "tests") {
-            if let Some(inner) = dep_cfg_some(doc, tn) {
-                if let Ok(Some(tsn)) = source.hdata.field(doc, inner, "sources") {
-                    test_sources = dep_parse_sources(doc, tsn)?
-                }
-                if let Ok(Some(tdn)) = source.hdata.field(doc, inner, "dependencies") {
-                    let list_node = option.unwrap_or(dep_cfg_some(doc, tdn), tdn)
-                    if source.hdata.node(doc, list_node).kind == source.hdata.LIST {
-                        test_deps = dep_parse_dep_list(
-                            doc,
-                            list_node,
-                            ws_deps,
-                            ws_root_rel,
-                            dir_rel,
-                        )?
-                    }
-                }
-            }
-        }
-    }
-    Ok(DepMember(
-        doc: clone(doc),
-        node: node,
-        id: "\(name)@\(major)",
-        name: take name,
-        major: major,
-        version_str: take ver_str,
-        minor: minor,
-        patch: patch,
-        pre: take pre,
-        minimum: minimum,
-        assets: take assets,
-        dir_rel: clone(dir_rel),
-        manifest_rel: clone(manifest_rel),
-        sources: take sources,
-        deps: take deps,
-        test_sources: take test_sources,
-        test_deps: take test_deps,
-    ))
+    pkg_resolve.member(
+        doc,
+        node,
+        dir_rel,
+        manifest_rel,
+        ws_deps,
+        ws_root_rel,
+        include_tests,
+        take name,
+        take ver_str,
+        (major, minor, patch, take pre),
+        minimum,
+        check.audit_grant_mask,
+    )
 }
 
 fn dep_load_workspace_doc(
@@ -672,19 +276,26 @@ fn dep_load_workspace_doc(
     doc: source.hdata.Document,
     selected_dir_rel: Option[String],
     include_tests: bool,
-) -> Result[DepWorkspace, String] waits {
+) -> Result[pkg_resolve.DepWorkspace, String] waits {
     let root = source.hdata.root()
     let syntax = dep_hdata_limits()
     let declared_dirs = check.root_workspace_members(doc.source)?
     let standalone = option.is_none(view declared_dirs)
-    let mut ws_deps: List[DepEntry] = list.new()
-    let empty_deps: List[DepEntry] = list.new()
+    let mut ws_deps: List[pkg_resolve.DepEntry] = list.new()
+    let empty_deps: List[pkg_resolve.DepEntry] = list.new()
     if let Ok(Some(wdn)) = source.hdata.field(doc, root, "dependencies") {
         if let Some(list_node) = dep_cfg_some(doc, wdn) {
-            ws_deps = dep_parse_dep_list(doc, list_node, empty_deps, ws_root_rel, ws_root_rel)?
+            ws_deps = pkg_resolve.dep_parse_dep_list(
+                doc,
+                list_node,
+                empty_deps,
+                ws_root_rel,
+                ws_root_rel,
+                check.audit_grant_mask,
+            )?
         }
     }
-    let mut members: List[DepMember] = list.new()
+    let mut members: List[pkg_resolve.DepMember] = list.new()
     let mut by_id: Map[String, u64] = map.new()
     let mut by_dir: Map[String, u64] = map.new()
     let mut selected_idx: Option[u64] = None
@@ -788,7 +399,7 @@ fn dep_load_workspace_doc(
     if let Some(sel_dir) = selected_dir_rel {
         selected_idx = option.copied(map.get(by_dir, sel_dir))
     }
-    Ok(DepWorkspace(
+    Ok(pkg_resolve.DepWorkspace(
         root_bytes: clone(doc.source),
         declared: declared,
         is_workspace: !standalone,
@@ -801,227 +412,6 @@ fn dep_load_workspace_doc(
         by_id: take by_id,
         by_dir: take by_dir,
     ))
-}
-
-fn dep_lock_source_hdata(row: pkg_archive.ParsedLockRow) -> String {
-    if row.source_kind == "archive" {
-        return "Archive(\(dep_quote_hdata(row.source_arg)))"
-    }
-    if row.source_kind == "url" {
-        return "Url(\(dep_quote_hdata(row.source_arg)))"
-    }
-    if row.source_kind == "registry" {
-        return "Registry(\(dep_quote_hdata(row.source_arg)))"
-    }
-    if row.source_kind == "via" {
-        return "Via(\(dep_quote_hdata(row.source_arg)))"
-    }
-    "Store"
-}
-
-fn dep_id_name(id: String) -> String {
-    let b = string.as_bytes(id)
-    let n = list.len(b)
-    for i in 0u64 .. n {
-        if b[i] == b'@' {
-            return clone(string.slice(id, 0, i))
-        }
-    }
-    clone(id)
-}
-
-fn dep_sort_ids_by_name(mut ids: List[String]) {
-    let n = list.len(ids)
-    for i in 1u64 .. n {
-        let mut j = i
-        while j > 0 && dep_str_lt(dep_id_name(ids[j]), dep_id_name(ids[j - 1])) {
-            let a = clone(ids[j - 1])
-            let b = clone(ids[j])
-            ids[j - 1] = take b
-            ids[j] = take a
-            j -= 1
-        }
-    }
-}
-
-fn dep_build_lock_bytes(
-    ws: DepWorkspace,
-    old_rows: List[pkg_archive.ParsedLockRow],
-    lock_name: String,
-    include_tests: bool,
-) -> Result[(Bytes, List[LockRowSpec], List[PrunedLockRow]), String] {
-    let mut old_by_id: Map[String, u64] = map.new()
-    for i in 0u64 .. list.len(old_rows) {
-        map.insert(mut old_by_id, clone(old_rows[i].id), i)
-    }
-    let mut row_map: Map[String, LockRowSpec] = map.new()
-    let mut ids: List[String] = list.new()
-    let mut pub_queue: List[String] = list.new()
-    let mut toolchain_deps: List[String] = list.new()
-    for m in ws.members {
-        let mut edges: List[String] = list.new()
-        let mut deps = clone(m.deps)
-        if include_tests {
-            for td in m.test_deps {
-                list.push(mut deps, clone(td))
-            }
-        }
-        for dep in deps {
-            if dep.kind == DEP_KIND_OPEN {
-                continue
-            }
-            if dep.kind == DEP_KIND_TOOLCHAIN {
-                let tid = "\(dep.package_name)@\(dep.major)"
-                list.push(mut edges, clone(tid))
-                list.push(mut toolchain_deps, clone(tid))
-                list.push(mut pub_queue, take tid)
-            } else if dep.kind == DEP_KIND_PATH {
-                let Some(ddir) = dep_resolve_rel_from(m.dir_rel, dep.path) else {
-                    return Error("path dependency \(dep.path) escapes cwd")
-                }
-                let Some(didx) = option.copied(map.get(ws.by_dir, ddir)) else {
-                    return Error("unknown path dependency \(dep.path)")
-                }
-                if ws.members[didx].id != "\(dep.package_name)@\(dep.major)" {
-                    return Error("wrong member path for \(dep.package_name)@\(dep.major)")
-                }
-                list.push(mut edges, clone(ws.members[didx].id))
-            } else if dep.kind == DEP_KIND_PUBLISHED {
-                let pid = "\(dep.package_name)@\(dep.major)"
-                list.push(mut edges, clone(pid))
-                list.push(mut pub_queue, take pid)
-            }
-        }
-        dep_sort_ids_by_name(mut edges)
-        let clean_edges = dep_dedup_sorted(take edges)
-        if option.is_none(map.get(row_map, m.id)) {
-            list.push(mut ids, clone(m.id))
-        }
-        map.insert(
-            mut row_map,
-            clone(m.id),
-            LockRowSpec(
-                id: clone(m.id),
-                kind: pkg_archive.BRIDGE_LOCK_MEMBER,
-                version: clone(m.version_str),
-                dir: dep_lock_dir_str(ws.root_rel, m.dir_rel),
-                root_hex: "",
-                source_hdata: "",
-                edges: take clean_edges,
-            ),
-        )
-    }
-    // Preserve reachable published rows from existing lockfile (transitively).
-    let mut head = 0u64
-    while head < list.len(pub_queue) {
-        let pid = clone(pub_queue[head])
-        head += 1
-        if option.is_some(map.get(row_map, pid)) {
-            continue
-        }
-        if let Some(oi) = option.copied(map.get(old_by_id, pid)) {
-            let orow = view old_rows[oi]
-            let rhex = match orow.root {
-                Some(r) => pkg_archive.format_root_hex(r),
-                None => "",
-            }
-            for e in orow.edges {
-                if option.is_none(map.get(row_map, e)) {
-                    list.push(mut pub_queue, clone(e))
-                }
-            }
-            let mut ecopy = clone(orow.edges)
-            dep_sort_ids_by_name(mut ecopy)
-            list.push(mut ids, clone(pid))
-            map.insert(
-                mut row_map,
-                clone(pid),
-                LockRowSpec(
-                    id: take pid,
-                    kind: orow.kind,
-                    version: clone(orow.version),
-                    dir: clone(orow.dir),
-                    root_hex: take rhex,
-                    source_hdata: dep_lock_source_hdata(clone(orow)),
-                    edges: dep_dedup_sorted(take ecopy),
-                ),
-            )
-        }
-    }
-    for tid in toolchain_deps {
-        if option.is_none(map.get(row_map, tid)) {
-            list.push(mut ids, clone(tid))
-            map.insert(
-                mut row_map,
-                clone(tid),
-                LockRowSpec(
-                    id: clone(tid),
-                    kind: pkg_archive.BRIDGE_LOCK_TOOLCHAIN,
-                    version: "",
-                    dir: "",
-                    root_hex: "",
-                    source_hdata: "",
-                    edges: list.new(),
-                ),
-            )
-        }
-    }
-    dep_sort_ids_by_name(mut ids)
-    let sorted_ids = dep_dedup_sorted(take ids)
-    let mut specs: List[LockRowSpec] = list.with_capacity(list.len(sorted_ids))
-    let mut text = "// \(lock_name): written by hirsel; do not edit.\npkg_v1.Lock(\n    packages: [\n"
-    for i in 0u64 .. list.len(sorted_ids) {
-        let id = sorted_ids[i]
-        let Some(row) = map.get(row_map, id) else {
-            continue
-        }
-        string.push(mut text, "        (\(dep_quote_hdata(row.id)), LockRow(\n            kind: ")
-        if row.kind == pkg_archive.BRIDGE_LOCK_TOOLCHAIN {
-            string.push(mut text, "Toolchain,\n")
-        } else if row.kind == pkg_archive.BRIDGE_LOCK_MEMBER {
-            string.push(
-                mut text, "Member(\n                version: \(dep_quote_hdata(row.version)),\n                dir: \(dep_quote_hdata(row.dir)),\n            ),\n",
-            )
-        } else {
-            string.push(
-                mut text, "Published(\n                version: \(dep_quote_hdata(row.version)),\n                root: \(dep_quote_hdata(row.root_hex)),\n                source: \(row.source_hdata),\n            ),\n",
-            )
-        }
-        string.push(mut text, "            edges: [")
-        for j in 0u64 .. list.len(row.edges) {
-            if j > 0 {
-                string.push(mut text, ", ")
-            }
-            string.push(mut text, dep_quote_hdata(row.edges[j]))
-        }
-        string.push(mut text, "],\n        )),\n")
-        list.push(mut specs, clone(row))
-    }
-    string.push(mut text, "    ],\n)\n")
-    let out_bytes = clone(string.as_bytes(text))
-    if let Error(_) = source.hdata.read(clone(out_bytes), dep_hdata_limits()) {
-        return Error("generated \(lock_name) failed HDATA verification")
-    }
-    // Identify pruned rows from old_rows.
-    let mut pruned: List[PrunedLockRow] = list.new()
-    for orow in old_rows {
-        if option.is_none(map.get(row_map, orow.id)) {
-            let ver_opt: Option[String] = if string.is_empty(orow.version) {
-                None
-            } else {
-                Some(clone(orow.version))
-            }
-            let root_opt: Option[String] = match orow.root {
-                Some(r) => Some(pkg_archive.format_root_hex(r)),
-                None => None,
-            }
-            list.push(
-                mut pruned,
-                PrunedLockRow(id: clone(orow.id), version: take ver_opt, root: take root_opt),
-            )
-        }
-    }
-    Ok((take out_bytes, take specs, take pruned))
 }
 
 fn dep_open_store(store_opt: Option[String]) -> Result[Option[Dir], String] waits {
@@ -1039,7 +429,7 @@ fn dep_open_store(store_opt: Option[String]) -> Result[Option[Dir], String] wait
 
 fn dep_check_root_member(
     d: Dir,
-    ws: DepWorkspace,
+    ws: pkg_resolve.DepWorkspace,
     root_idx: u64,
     include_tests: bool,
     std_bytes: Bytes,
@@ -1246,7 +636,7 @@ fn dep_check_root_member(
 fn dep_trial_check(
     d: Dir,
     t: Dir,
-    ws: DepWorkspace,
+    ws: pkg_resolve.DepWorkspace,
     include_tests: bool,
 ) -> Result[(List[check.AuditViolationInfo], Map[String, u32]), String] waits {
     let mut card_masks: Map[String, u32] = map.new()

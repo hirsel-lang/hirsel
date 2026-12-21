@@ -44,7 +44,7 @@ pub fn ops_discover_at(
     overrides: Map[String, Bytes],
     target_rel: String,
     include_tests: bool,
-) -> Result[DepWorkspace, String] waits {
+) -> Result[pkg_resolve.DepWorkspace, String] waits {
     let syntax = dep_hdata_limits()
     let mut cursor = clone(target_rel)
     while let Some(take parent) = dep_parent_dir_rel(cursor) {
@@ -78,7 +78,7 @@ pub fn ops_discover_at(
     dep_load_workspace_doc(d, overrides, target_rel, doc, None, include_tests)
 }
 
-pub fn ops_workspace_has_test_deps(ws: DepWorkspace) -> bool {
+pub fn ops_workspace_has_test_deps(ws: pkg_resolve.DepWorkspace) -> bool {
     for m in ws.members {
         if !list.is_empty(m.test_deps) {
             return true
@@ -106,28 +106,14 @@ fn ops_load_store_content(
 }
 
 type ResolvedPublished {
-    rows: List[pkg_archive.ParsedLockRow],
+    rows: List[source.lock.LockRow],
     pool: Map[String, pkg_archive.DecodedContent],
     pool_roots: List[Inline[u8, 32]],
 }
 
-fn ops_id_lt(a: String, b: String) -> bool {
-    let an = dep_id_name(a)
-    let bn = dep_id_name(b)
-    if an != bn {
-        return dep_str_lt(an, bn)
-    }
-    let la = list.len(string.as_bytes(a))
-    let lb = list.len(string.as_bytes(b))
-    if la != lb {
-        return la < lb
-    }
-    dep_str_lt(a, b)
-}
-
 fn ops_add_binder(mut binders: Map[String, String], root_hex: String, id: String) {
     let replace = match map.get(binders, root_hex) {
-        Some(prev) => ops_id_lt(id, prev),
+        Some(prev) => source.lock.before(id, prev),
         None => true,
     }
     if replace {
@@ -137,7 +123,7 @@ fn ops_add_binder(mut binders: Map[String, String], root_hex: String, id: String
 
 fn ops_resolve_published(
     d: Dir,
-    ws: DepWorkspace,
+    ws: pkg_resolve.DepWorkspace,
     store_dir_opt: Option[Dir],
     include_tests: bool,
 ) -> Result[ResolvedPublished, String] waits {
@@ -146,7 +132,7 @@ fn ops_resolve_published(
 
 fn resolve_from_pool(
     d: Dir,
-    ws: DepWorkspace,
+    ws: pkg_resolve.DepWorkspace,
     store_dir_opt: Option[Dir],
     include_tests: bool,
     take initial: Map[String, pkg_archive.DecodedContent],
@@ -161,10 +147,10 @@ fn resolve_from_pool(
     }
     let mut pool = take initial
     let mut pool_roots: List[Inline[u8, 32]] = list.new()
-    let mut row_by_id: Map[String, pkg_archive.ParsedLockRow] = map.new()
+    let mut row_by_id: Map[String, source.lock.LockRow] = map.new()
     let mut row_ids: List[String] = list.new()
-    // root hex -> (source_kind, source_arg, source_display) a member declared.
-    let mut declared: Map[String, (String, String, String)] = map.new()
+    // Root digest to locator declared by a member.
+    let mut declared: Map[String, source.lock.LockSource] = map.new()
     let mut binders: Map[String, String] = map.new()
     let mut queue: List[(String, Inline[u8, 32])] = list.new()
     let mut toolchain_queue: List[String] = list.new()
@@ -190,12 +176,10 @@ fn resolve_from_pool(
             let Some(root) = dep.root else {
                 return Error("\(m.id): published dependency \(dep_id) has no pinned root")
             }
-            let mut src_kind = clone(dep.locator_kind)
-            let mut src_arg = clone(dep.locator_arg)
-            let mut src_disp = clone(dep.locator_display)
-            if dep.locator_kind == "archive" && !string.is_empty(dep.locator_arg) {
-                let Some(arc_rel) = dep_resolve_rel_from(m.dir_rel, dep.locator_arg) else {
-                    return Error("\(m.id): archive \(dep.locator_arg) escapes the workspace")
+            let mut loc = clone(dep.locator)
+            if let Archive(arg) = view dep.locator {
+                let Some(arc_rel) = dep_resolve_rel_from(m.dir_rel, arg) else {
+                    return Error("\(m.id): archive \(arg) escapes the workspace")
                 }
                 let raw = dep_read_regular(d, map.new(), clone(arc_rel), DEP_ARCHIVE_LIMIT)?
                 let arc = pkg_archive.verify_package_archive(
@@ -205,7 +189,7 @@ fn resolve_from_pool(
                 )?
                 if !pkg_archive.digests_equal(arc.head, root) {
                     return Error(
-                        "\(m.id): archive \(dep.locator_arg) root \(pkg_archive.format_root_hex(arc.head)) does not match pinned \(pkg_archive.format_root_hex(root))",
+                        "\(m.id): archive \(arg) root \(pkg_archive.format_root_hex(arc.head)) does not match pinned \(pkg_archive.format_root_hex(root))",
                     )
                 }
                 for item in arc.entries {
@@ -217,18 +201,12 @@ fn resolve_from_pool(
                     }
                 }
                 // Lockfile stores archive path relative to workspace root.
-                src_kind = "archive"
-                src_arg = dep_relative_path(ws.root_rel, arc_rel)
-                src_disp = "archive:\(src_arg)"
+                loc = Archive(dep_relative_path(ws.root_rel, arc_rel))
             }
-            if src_kind != "store" && option.is_none(map.get(ws.by_id, dep_id)) {
+            if loc != source.lock.Store && option.is_none(map.get(ws.by_id, dep_id)) {
                 let rhex = pkg_archive.hex_digest(root)
                 if option.is_none(map.get(declared, rhex)) {
-                    map.insert(
-                        mut declared,
-                        take rhex,
-                        (take src_kind, take src_arg, take src_disp),
-                    )
+                    map.insert(mut declared, take rhex, take loc)
                 }
             }
             list.push(mut queue, (take dep_id, root))
@@ -242,7 +220,7 @@ fn resolve_from_pool(
         while toolchain_head < list.len(toolchain_queue) {
             let tid = clone(toolchain_queue[toolchain_head])
             toolchain_head += 1
-            if dep_id_name(tid) == "std"
+            if string.starts_with(tid, "std@")
                 || option.is_some(map.get(ws.by_id, tid))
                 || option.is_some(map.get(toolchain_seen, tid)) {
                 continue
@@ -296,10 +274,8 @@ fn resolve_from_pool(
                 }
             } else {
                 let remote = match map.get(declared, rhex) {
-                    Some(
-                        (kind, _, disp),
-                    ) => if kind == "registry" || kind == "url" || kind == "git" {
-                        clone(disp)
+                    Some(loc) => if source.lock.remote_locator(loc) {
+                        source.lock.source_display(loc)
                     } else {
                         string.new()
                     },
@@ -354,22 +330,19 @@ fn resolve_from_pool(
                     },
                 }
             }
-            dep_sort_ids_by_name(mut edges)
+            source.lock.sort_ids(mut edges)?
             let clean_edges = dep_dedup_sorted(take edges)
             list.push(mut row_ids, clone(dep_id))
-            let no_source = string.new()
             map.insert(
                 mut row_by_id,
                 clone(dep_id),
-                pkg_archive.ParsedLockRow(
+                source.lock.LockRow(
                     id: take dep_id,
-                    kind: pkg_archive.BRIDGE_LOCK_PUBLISHED,
+                    kind: Published(Store),
                     version: take version,
                     dir: "",
                     root: Some(root),
-                    source_kind: clone(no_source),
-                    source_arg: clone(no_source),
-                    source_display: take no_source,
+                    tested: [],
                     edges: take clean_edges,
                 ),
             )
@@ -377,7 +350,7 @@ fn resolve_from_pool(
     }
 
     let no_root: Option[Inline[u8, 32]] = None
-    let mut rows: List[pkg_archive.ParsedLockRow] = list.new()
+    let mut rows: List[source.lock.LockRow] = list.new()
     for tid in toolchain_ids {
         let mut edges: List[String] = list.new()
         if let Some(bindings) = map.get(toolchain_table, tid) {
@@ -388,18 +361,16 @@ fn resolve_from_pool(
                 list.push(mut edges, clone(b.id))
             }
         }
-        dep_sort_ids_by_name(mut edges)
+        source.lock.sort_ids(mut edges)?
         list.push(
             mut rows,
-            pkg_archive.ParsedLockRow(
+            source.lock.LockRow(
                 id: clone(tid),
-                kind: pkg_archive.BRIDGE_LOCK_TOOLCHAIN,
+                kind: source.lock.Toolchain,
                 version: "",
                 dir: "",
                 root: no_root,
-                source_kind: "",
-                source_arg: "",
-                source_display: "",
+                tested: [],
                 edges: dep_dedup_sorted(take edges),
             ),
         )
@@ -407,15 +378,13 @@ fn resolve_from_pool(
     if needs_std_toolchain {
         list.push(
             mut rows,
-            pkg_archive.ParsedLockRow(
+            source.lock.LockRow(
                 id: "std@1",
-                kind: pkg_archive.BRIDGE_LOCK_TOOLCHAIN,
+                kind: source.lock.Toolchain,
                 version: "",
                 dir: "",
                 root: no_root,
-                source_kind: "",
-                source_arg: "",
-                source_display: "",
+                tested: [],
                 edges: list.new(),
             ),
         )
@@ -429,17 +398,10 @@ fn resolve_from_pool(
             continue
         }
         let rhex = pkg_archive.hex_digest(root)
-        if let Some((kind, arg, disp)) = map.get(declared, rhex) {
-            out.source_kind = clone(kind)
-            out.source_arg = clone(arg)
-            out.source_display = clone(disp)
+        if let Some(loc) = map.get(declared, rhex) {
+            out.kind = Published(clone(loc))
         } else if let Some(binder) = map.get(binders, rhex) {
-            out.source_kind = "via"
-            out.source_arg = clone(binder)
-            out.source_display = "via:\(binder)"
-        } else {
-            out.source_kind = "store"
-            out.source_display = "store"
+            out.kind = Published(Via(clone(binder)))
         }
         list.push(mut rows, take out)
     }
@@ -598,7 +560,7 @@ fn ops_run_lock_or_fetch(
         lock_bytes,
         _,
         _,
-    ) = match dep_build_lock_bytes(ws, resolved_main.rows, "hirsel.lock", false) {
+    ) = match pkg_resolve.dep_build_lock_bytes(ws, resolved_main.rows, "hirsel.lock", false) {
         Ok(take triple) => take triple,
         Error(take msg) => return render.Output(status: 1u8, out: "", err: "hirsel: \(msg)\n"),
     }
@@ -619,7 +581,12 @@ fn ops_run_lock_or_fetch(
             tlock_bytes,
             _,
             _,
-        ) = match dep_build_lock_bytes(ws, resolved_test.rows, "hirsel.test.lock", true) {
+        ) = match pkg_resolve.dep_build_lock_bytes(
+            ws,
+            resolved_test.rows,
+            "hirsel.test.lock",
+            true,
+        ) {
             Ok(take triple) => take triple,
             Error(take msg) => return render.Output(status: 1u8, out: "", err: "hirsel: \(msg)\n"),
         }
@@ -654,7 +621,7 @@ fn ops_run_lock_or_fetch(
 
 pub fn verify_workspace_locks(
     d: Dir,
-    ws: DepWorkspace,
+    ws: pkg_resolve.DepWorkspace,
     store_opt: Option[String],
 ) -> Result[(), String] waits {
     let store = dep_open_store(store_opt)?
@@ -672,7 +639,7 @@ pub fn verify_workspace_locks(
             return Error("\(path) is missing under --locked/--frozen")
         }
         let resolved = ops_resolve_published(d, ws, store, tests)?
-        let (expected, _, _) = dep_build_lock_bytes(ws, resolved.rows, name, tests)?
+        let (expected, _, _) = pkg_resolve.dep_build_lock_bytes(ws, resolved.rows, name, tests)?
         if !ops_bytes_eq(actual, expected) {
             return Error("\(path) is out of date under --locked/--frozen")
         }
@@ -693,11 +660,15 @@ pub fn compute_lock_for_dir(
 
 pub fn production_lock(
     d: Dir,
-    ws: DepWorkspace,
+    ws: pkg_resolve.DepWorkspace,
     store: Option[Dir],
 ) -> Result[Bytes, String] waits {
     let resolved = ops_resolve_published(d, ws, store, false)?
-    let (lock_data, _, _) = dep_build_lock_bytes(ws, resolved.rows, "hirsel.lock", false)?
+    let (
+        lock_data,
+        _,
+        _,
+    ) = pkg_resolve.dep_build_lock_bytes(ws, resolved.rows, "hirsel.lock", false)?
     Ok(take lock_data)
 }
 
@@ -727,7 +698,7 @@ fn ops_parse_update_target(spec_opt: Option[String]) -> Result[dep_edit_core.Upd
     dep_edit_core.ops_parse_update_target(spec_opt)
 }
 
-fn ops_target_matches(target: dep_edit_core.UpdateTarget, dep: DepEntry) -> bool {
+fn ops_target_matches(target: dep_edit_core.UpdateTarget, dep: pkg_resolve.DepEntry) -> bool {
     let dep_id = "\(dep.package_name)@\(dep.major)"
     match target {
         dep_edit_core.TargetAll() => true,
@@ -767,7 +738,7 @@ type UpdateRebound {
 fn ops_trial_check_with_published(
     d: Dir,
     t: Dir,
-    ws: DepWorkspace,
+    ws: pkg_resolve.DepWorkspace,
     resolved: ResolvedPublished,
 ) -> Result[List[check.AuditViolationInfo], String] waits {
     // Load std@1 capture once.
@@ -1227,25 +1198,23 @@ pub fn serve_update(
                 continue
             }
             let dep_id = "\(dep.package_name)@\(dep.major)"
-            if dep.locator_kind == "registry"
-                || dep.locator_kind == "url"
-                || dep.locator_kind == "git" {
+            if source.lock.remote_locator(dep.locator) {
                 return dep_error_output(
                     "update",
                     plan_mode,
                     Class(Negative()),
-                    "network", "cannot update \(dep.alias) (\(dep_id)) from remote \(dep.locator_display) offline: standalone hirsel has no network grant (Net)",
+                    "network", "cannot update \(dep.alias) (\(dep_id)) from remote \(source.lock.source_display(dep.locator)) offline: standalone hirsel has no network grant (Net)",
                     None,
                     json,
                 )
             }
-            if dep.locator_kind == "archive" && !string.is_empty(dep.locator_arg) {
-                let Some(arc_rel) = dep_resolve_rel_from(ws.root_rel, dep.locator_arg) else {
+            if let Archive(arg) = view dep.locator {
+                let Some(arc_rel) = dep_resolve_rel_from(ws.root_rel, arg) else {
                     return dep_error_output(
                         "update",
                         plan_mode,
                         Class(Negative()),
-                        "invalid_input", "archive \(dep.locator_arg) escapes the workspace",
+                        "invalid_input", "archive \(arg) escapes the workspace",
                         None,
                         json,
                     )
@@ -1281,7 +1250,7 @@ pub fn serve_update(
                         "update",
                         plan_mode,
                         Class(Negative()),
-                        "archive_rejected", "\(dep.locator_arg): \(msg)",
+                        "archive_rejected", "\(arg): \(msg)",
                         None,
                         json,
                     ),
@@ -1299,7 +1268,7 @@ pub fn serve_update(
                         "update",
                         plan_mode,
                         Class(Negative()),
-                        "archive_rejected", "\(dep.locator_arg): missing head entry",
+                        "archive_rejected", "\(arg): missing head entry",
                         None,
                         json,
                     )
@@ -1309,7 +1278,7 @@ pub fn serve_update(
                         "update",
                         plan_mode,
                         Class(Negative()),
-                        "conflict", "\(dep.locator_arg): contains \(head_content.id), expected \(dep_id)",
+                        "conflict", "\(arg): contains \(head_content.id), expected \(dep_id)",
                         None,
                         json,
                     )
@@ -1320,7 +1289,7 @@ pub fn serve_update(
                             "update",
                             plan_mode,
                             Class(Negative()),
-                            "conflict", "\(dep.locator_arg): version \(head_content.version) does not match requested \(want_ver)",
+                            "conflict", "\(arg): version \(head_content.version) does not match requested \(want_ver)",
                             None,
                             json,
                         )
@@ -1336,7 +1305,7 @@ pub fn serve_update(
                         dep.package_name,
                         dep.major,
                         clone(new_hex),
-                        dep.locator_arg,
+                        arg,
                         dep.authority_mask,
                     )
                     let mut cur_copy: Bytes = list.new()
@@ -1431,25 +1400,23 @@ pub fn serve_update(
                     continue
                 }
                 let dep_id = "\(dep.package_name)@\(dep.major)"
-                if dep.locator_kind == "registry"
-                    || dep.locator_kind == "url"
-                    || dep.locator_kind == "git" {
+                if source.lock.remote_locator(dep.locator) {
                     return dep_error_output(
                         "update",
                         plan_mode,
                         Class(Negative()),
-                        "network", "cannot update \(dep.alias) (\(dep_id)) from remote \(dep.locator_display) offline: standalone hirsel has no network grant (Net)",
+                        "network", "cannot update \(dep.alias) (\(dep_id)) from remote \(source.lock.source_display(dep.locator)) offline: standalone hirsel has no network grant (Net)",
                         None,
                         json,
                     )
                 }
-                if dep.locator_kind == "archive" && !string.is_empty(dep.locator_arg) {
-                    let Some(arc_rel) = dep_resolve_rel_from(m.dir_rel, dep.locator_arg) else {
+                if let Archive(arg) = view dep.locator {
+                    let Some(arc_rel) = dep_resolve_rel_from(m.dir_rel, arg) else {
                         return dep_error_output(
                             "update",
                             plan_mode,
                             Class(Negative()),
-                            "invalid_input", "archive \(dep.locator_arg) escapes the workspace",
+                            "invalid_input", "archive \(arg) escapes the workspace",
                             None,
                             json,
                         )
@@ -1485,7 +1452,7 @@ pub fn serve_update(
                             "update",
                             plan_mode,
                             Class(Negative()),
-                            "archive_rejected", "\(dep.locator_arg): \(msg)",
+                            "archive_rejected", "\(arg): \(msg)",
                             None,
                             json,
                         ),
@@ -1503,7 +1470,7 @@ pub fn serve_update(
                             "update",
                             plan_mode,
                             Class(Negative()),
-                            "archive_rejected", "\(dep.locator_arg): missing head entry",
+                            "archive_rejected", "\(arg): missing head entry",
                             None,
                             json,
                         )
@@ -1513,7 +1480,7 @@ pub fn serve_update(
                             "update",
                             plan_mode,
                             Class(Negative()),
-                            "conflict", "\(dep.locator_arg): contains \(head_content.id), expected \(dep_id)",
+                            "conflict", "\(arg): contains \(head_content.id), expected \(dep_id)",
                             None,
                             json,
                         )
@@ -1524,7 +1491,7 @@ pub fn serve_update(
                                 "update",
                                 plan_mode,
                                 Class(Negative()),
-                                "conflict", "\(dep.locator_arg): version \(head_content.version) does not match requested \(want_ver)",
+                                "conflict", "\(arg): version \(head_content.version) does not match requested \(want_ver)",
                                 None,
                                 json,
                             )
@@ -1540,7 +1507,7 @@ pub fn serve_update(
                             dep.package_name,
                             dep.major,
                             clone(new_hex),
-                            dep.locator_arg,
+                            arg,
                             dep.authority_mask,
                         )
                         let mut cur_copy: Bytes = list.new()
@@ -1680,7 +1647,7 @@ pub fn serve_update(
         new_lock_bytes,
         _,
         _,
-    ) = match dep_build_lock_bytes(trial_ws, resolved_main.rows, "hirsel.lock", false) {
+    ) = match pkg_resolve.dep_build_lock_bytes(trial_ws, resolved_main.rows, "hirsel.lock", false) {
         Ok(take triple) => take triple,
         Error(
             take msg,
@@ -1737,7 +1704,12 @@ pub fn serve_update(
             tb,
             _,
             _,
-        ) = match dep_build_lock_bytes(trial_ws, resolved_test.rows, "hirsel.test.lock", true) {
+        ) = match pkg_resolve.dep_build_lock_bytes(
+            trial_ws,
+            resolved_test.rows,
+            "hirsel.test.lock",
+            true,
+        ) {
             Ok(take triple) => take triple,
             Error(
                 take msg,
@@ -1915,7 +1887,7 @@ pub fn publication_lock(
     manifests: List[(String, Bytes)],
     libraries: Map[String, (Inline[u8, 32], Bytes)],
 ) -> Result[Bytes, String] waits {
-    let mut ws = DepWorkspace(
+    let mut ws = pkg_resolve.DepWorkspace(
         root_bytes: [],
         declared: list.len(manifests),
         is_workspace: true,
@@ -1957,7 +1929,7 @@ pub fn publication_lock(
         )?
         for i in 0u64 .. list.len(member.deps) {
             if member.deps[i].kind == DEP_KIND_PUBLISHED {
-                member.deps[i].locator_kind = "store"
+                member.deps[i].locator = Store
             }
         }
         let idx = list.len(ws.members)
@@ -1972,8 +1944,10 @@ pub fn publication_lock(
     }
     let mut resolved = resolve_from_pool(d, ws, None, false, take pool)?
     for i in 0u64 .. list.len(resolved.rows) {
-        resolved.rows[i].source_kind = "store"
+        if source.lock.published(resolved.rows[i]) {
+            resolved.rows[i].kind = Published(Store)
+        }
     }
-    let (data, _, _) = dep_build_lock_bytes(ws, resolved.rows, "hirsel.lock", false)?
+    let (data, _, _) = pkg_resolve.dep_build_lock_bytes(ws, resolved.rows, "hirsel.lock", false)?
     Ok(take data)
 }

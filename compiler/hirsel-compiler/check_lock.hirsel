@@ -1,296 +1,164 @@
-// The lock `file` hirsel writes for `rows`, with every member's test edges when `test` holds.
-fn lock_text(rows: List[LocalMember], by_id: Map[String, u64], file: String, test: bool) -> Result[String, String] {
-    let mut names: List[String] = ir.empty_list()
-    let mut encoded: Map[String, String] = map.new()
-    let mut needs_std = false
-    for row in rows {
-        let mut all = ir.dup(row.edges)
-        if test {
-            for e in row.test_edges { ir.push(mut all, ir.dup(e)) }
-        }
-        let mut targets: List[String] = ir.empty_list()
-        let mut edges: Map[String, String] = map.new()
-        for e in all {
-            if e.kind == EDGE_OPEN { continue }
-            if e.kind == EDGE_PATH {
-                let _ = edge_target(rows, by_id, e.base, e.id, e.path)?
-            } else if e.kind == EDGE_TOOLCHAIN && e.id == "std@1" {
-                needs_std = true
-            }
-            if !option.is_some(map.get(edges, e.name)) {
-                ir.push(mut targets, ir.dup(e.name))
-                ir.map_insert(mut edges, ir.dup(e.name), ir.dup(e.id))
-            }
-        }
-        let mut line = ir.cat3("        (\"", row.id, "\", LockRow(\n            kind: Member(\n")
-        ir.put_text5(mut line, "                version: \"", row.version, "\",\n                dir: \"", row.dir, "\",\n")
-        ir.put_text(mut line, "            ),\n            edges: [")
-        list.sort_ordered(mut targets)
-        for k in 0u64 .. list.len(targets) {
-            if k > 0 { ir.put_text(mut line, ", ") }
-            let Some(id) = map.get(edges, targets[k]) else { return Error("missing lock edge") }
-            ir.put_text3(mut line, "\"", id, "\"")
-        }
-        ir.put_text(mut line, "],\n        )),\n")
-        ir.push(mut names, ir.dup(row.name))
-        ir.map_insert(mut encoded, ir.dup(row.name), take line)
-    }
-    if needs_std {
-        ir.push(mut names, "std")
-        ir.map_insert(mut encoded, "std", "        (\"std@1\", LockRow(\n            kind: Toolchain,\n            edges: [],\n        )),\n")
-    }
-    list.sort_ordered(mut names)
-    let mut text = ir.cat3("// ", file, ": written by hirsel; do not edit.\npkg_v1.Lock(\n    packages: [\n")
-    for name in names {
-        let Some(line) = map.get(encoded, name) else { return Error("missing lock row") }
-        ir.put_text(mut text, line)
-    }
-    ir.put_text(mut text, "    ],\n)\n")
-    Ok(take text)
+fn frozen_lock(
+    rows: List[LocalMember],
+    by_id: Map[String, u64],
+    mut files: Map[String, Bytes],
+    file: String,
+    test: bool,
+) -> Result[List[source.lock.LockRow], String] {
+    let lock = captured_file(mut files, file)?
+    Ok(verify_lock(rows, by_id, lock, file, test) ?=> |why| ir.cat3(file, ":1: ", why))
 }
 
-fn split_lock_id(id: String) -> Result[(String, String), String] {
-    let b = string.as_bytes(id)
-    let mut at: Option[u64] = None
-    for i in 0u64 .. list.len(b) {
-        if b[i] == b'@' {
-            if option.is_some(at) { return Error("invalid lock package id") }
-            at = Some(i)
-        }
-    }
-    let Some(pos) = at else { return Error("invalid lock package id") }
-    let name = ir.dup(ir.slice_text(id, 0, pos))
-    let major = ir.dup(ir.slice_text(id, pos + 1, list.len(b)))
-    let _ = source.hdata.version_number(string.as_bytes(major))?
-    Ok((take name, take major))
-}
-
-fn sorted_member_edge_ids(row: LocalMember, test: bool) -> List[String] {
-    let mut names: List[String] = ir.empty_list()
-    let mut by_name: Map[String, String] = map.new()
-    for e in row.edges {
-        if e.kind == EDGE_OPEN { continue }
-        if !option.is_some(map.get(by_name, e.name)) {
-            ir.push(mut names, ir.dup(e.name))
-            ir.map_insert(mut by_name, ir.dup(e.name), ir.dup(e.id))
-        }
-    }
-    if test {
-        for e in row.test_edges {
-            if e.kind == EDGE_OPEN { continue }
-            if !option.is_some(map.get(by_name, e.name)) {
-                ir.push(mut names, ir.dup(e.name))
-                ir.map_insert(mut by_name, ir.dup(e.name), ir.dup(e.id))
-            }
-        }
-    }
-    list.sort_ordered(mut names)
-    let mut out: List[String] = ir.empty_list()
-    for name in names {
-        if let Some(id) = map.get(by_name, name) { ir.push(mut out, ir.dup(id)) }
-    }
-    take out
-}
-
-const LOCK_MEMBER: u8 = 0
-const LOCK_TOOLCHAIN: u8 = 1
-const LOCK_PUBLISHED: u8 = 2
-
-type ParsedLockRow {
-    id: String,
-    kind: u8,
-    version: String,
-    dir: String,
-    root: String,
-    source_text: String,
-    via: Option[String],
-    edges: List[String]
-}
-
-fn parse_lock_row(
-    doc: source.hdata.Document, v: source.hdata.NodeId, id: String, name: String,
-) -> Result[ParsedLockRow, String] {
-    if !cfg_is(doc, v, source.hdata.CALL, "LockRow") { return Error("frozen member lock mismatch") }
-    cfg_fields(doc, v, ["kind", "edges"]) ?=> |_| "frozen member lock mismatch"
-    let kv = cfg_get(doc, v, "kind")?
-    let ev = cfg_get(doc, v, "edges")?
-    let en = source.hdata.node(doc, ev)
-    if en.kind != source.hdata.LIST { return Error("frozen member lock mismatch") }
-    let mut edges: List[String] = ir.empty_list()
-    let mut prev_edge = ir.empty_text()
-    for k in 0u32 .. en.count {
-        let eid = cfg_text(doc, source.hdata.child(doc, ev, k))?
-        let (ename, _) = split_lock_id(eid)?
-        if !string.is_empty(prev_edge) && ename <= prev_edge { return Error("frozen member lock mismatch") }
-        prev_edge = take ename
-        ir.push(mut edges, take eid)
-    }
-    let mut kind = LOCK_TOOLCHAIN
-    let mut version = ir.empty_text()
-    let mut dir = ir.empty_text()
-    let mut root = ir.empty_text()
-    let mut source_text = ir.empty_text()
-    let mut via: Option[String] = None
-    if cfg_is(doc, kv, source.hdata.NAME, "Toolchain") {
-        if !local_word(name) { return Error("frozen member lock mismatch") }
-    } else if cfg_is(doc, kv, source.hdata.CALL, "Member") {
-        kind = LOCK_MEMBER
-        let _ = member_root(name)?
-        cfg_fields(doc, kv, ["version", "dir"]) ?=> |_| "frozen member lock mismatch"
-        version = cfg_text(doc, cfg_get(doc, kv, "version")?)?
-        let _ = source.hdata.package_version(version)?
-        dir = cfg_text(doc, cfg_get(doc, kv, "dir")?)?
-        if !plain_lock_str(dir) { return Error("frozen member lock mismatch") }
-    } else if cfg_is(doc, kv, source.hdata.CALL, "Published") {
-        kind = LOCK_PUBLISHED
-        let _ = member_root(name)?
-        cfg_fields(doc, kv, ["version", "root", "source"]) ?=> |_| "frozen member lock mismatch"
-        version = cfg_text(doc, cfg_get(doc, kv, "version")?)?
-        let _ = source.hdata.package_version(version)?
-        root = cfg_text(doc, cfg_get(doc, kv, "root")?)?
-        if !valid_sha256_root(root) { return Error("frozen member lock mismatch") }
-        let sv = cfg_get(doc, kv, "source")?
-        if cfg_is(doc, sv, source.hdata.NAME, "Store") {
-            source_text = "Store"
-        } else if cfg_is(doc, sv, source.hdata.CALL, "Via") && source.hdata.node(doc, sv).count == 1 {
-            let target = cfg_text(doc, source.hdata.child(doc, sv, 0))?
-            if !plain_lock_str(target) { return Error("frozen member lock mismatch") }
-            source_text = ir.cat3("Via(\"", target, "\")")
-            via = Some(take target)
-        } else if cfg_is(doc, sv, source.hdata.CALL, "Registry") && source.hdata.node(doc, sv).count == 1 {
-            let url = cfg_text(doc, source.hdata.child(doc, sv, 0))?
-            if !plain_lock_str(url) { return Error("frozen member lock mismatch") }
-            source_text = ir.cat3("Registry(\"", url, "\")")
-        } else if cfg_is(doc, sv, source.hdata.CALL, "Url") && source.hdata.node(doc, sv).count == 1 {
-            let url = cfg_text(doc, source.hdata.child(doc, sv, 0))?
-            if !plain_lock_str(url) { return Error("frozen member lock mismatch") }
-            source_text = ir.cat3("Url(\"", url, "\")")
-        } else if cfg_is(doc, sv, source.hdata.CALL, "Archive") && source.hdata.node(doc, sv).count == 1 {
-            let arc = cfg_text(doc, source.hdata.child(doc, sv, 0))?
-            let Some(norm) = archive_path(".", arc) else { return Error("frozen member lock mismatch") }
-            if norm != arc { return Error("frozen member lock mismatch") }
-            source_text = ir.cat3("Archive(\"", arc, "\")")
-        } else {
-            return Error("frozen member lock mismatch")
-        }
-    } else {
+fn verify_lock(
+    rows: List[LocalMember],
+    by_id: Map[String, u64],
+    lock: Bytes,
+    file: String,
+    test: bool,
+) -> Result[List[source.lock.LockRow], String] {
+    let parsed = source.lock.read(lock) ?=> |_| "frozen member lock mismatch"
+    let canonical = source.lock.encode(parsed, file) ?=> |_| "frozen member lock mismatch"
+    if canonical != lock {
         return Error("frozen member lock mismatch")
     }
-    Ok(ParsedLockRow(
-        id: ir.dup(id), kind: kind, version: take version, dir: take dir,
-        root: take root, source_text: take source_text, via: take via, edges: take edges,
-    ))
-}
-
-fn write_lock_row(mut canon: String, row: ParsedLockRow) {
-    let ParsedLockRow(id: id, kind: kind, version: version, dir: dir, root: root, source_text: source_text, edges: edges, ..) = view row
-    ir.put_text3(mut canon, "        (\"", id, "\", LockRow(\n")
-    if kind == LOCK_TOOLCHAIN {
-        ir.put_text(mut canon, "            kind: Toolchain,\n")
-    } else if kind == LOCK_MEMBER {
-        ir.put_text5(mut canon, "            kind: Member(\n                version: \"", version, "\",\n                dir: \"", dir, "\",\n            ),\n")
-    } else {
-        ir.put_text7(mut canon, "            kind: Published(\n                version: \"", version, "\",\n                root: \"", root, "\",\n                source: ", source_text, ",\n            ),\n")
-    }
-    ir.put_text(mut canon, "            edges: [")
-    for k in 0u64 .. list.len(edges) {
-        if k > 0 { ir.put_text(mut canon, ", ") }
-        ir.put_text3(mut canon, "\"", edges[k], "\"")
-    }
-    ir.put_text(mut canon, "],\n        )),\n")
-}
-
-fn verify_external_lock(rows: List[LocalMember], by_id: Map[String, u64], lock: Bytes, file: String, test: bool) -> Result[List[ParsedLockRow], String] {
-    let header = ir.cat3("// ", file, ": written by hirsel; do not edit.\n")
-    let hb = string.as_bytes(header)
-    if list.len(lock) < list.len(hb) || ir.slice_list(lock, 0, list.len(hb)) != hb {
-        return Error("frozen member lock mismatch")
-    }
-    let doc = cfg_document(ir.dup(lock), "Lock", ["packages"]) ?=> |_| "frozen member lock mismatch"
-    let pairs = cfg_pairs_of(doc, cfg_get(doc, source.hdata.root(), "packages")?, "packages") ?=> |_| "frozen member lock mismatch"
-    let mut parsed: List[ParsedLockRow] = ir.empty_list()
     let mut idx_by_id: Map[String, u64] = map.new()
-    let mut prev_name = ir.empty_text()
     let mut member_count = 0u64
-    let mut canon = ir.cat2(header, "pkg_v1.Lock(\n    packages: [\n")
-    for (id, v) in pairs {
-        let (name, _) = split_lock_id(id)?
-        if !string.is_empty(prev_name) && name <= prev_name { return Error("frozen member lock mismatch") }
-        prev_name = ir.dup(name)
-        let row = parse_lock_row(doc, v, id, name)?
-        if row.kind == LOCK_MEMBER { member_count += 1 }
-        write_lock_row(mut canon, row)
-        index_name(mut idx_by_id, ir.dup(id), list.len(parsed))
-        ir.push(mut parsed, take row)
-    }
-    ir.put_text(mut canon, "    ],\n)\n")
-    if string.as_bytes(canon) != lock { return Error("frozen member lock mismatch") }
-    if member_count != list.len(rows) { return Error("frozen member lock mismatch") }
-    for row in rows {
-        let Some(li) = name_index(idx_by_id, row.id) else { return Error("frozen member lock mismatch") }
-        let lr = view parsed[li]
-        if lr.kind != LOCK_MEMBER || lr.version != row.version || lr.dir != row.dir {
+    for i in 0u64 .. list.len(parsed) {
+        let row = view parsed[i]
+        let Some((name, _)) = source.lock.identity(row.id) else {
             return Error("frozen member lock mismatch")
         }
-        if lr.edges != sorted_member_edge_ids(row, test) { return Error("frozen member lock mismatch") }
+        if row.kind == source.lock.Toolchain {
+            if !local_word(name) || row.id == "std@1" && !list.is_empty(row.edges) {
+                return Error("frozen member lock mismatch")
+            }
+        } else {
+            let _ = member_root(name)?
+        }
+        if row.kind == source.lock.Member {
+            member_count += 1
+        }
+        if let Published(Archive(path)) = view row.kind {
+            if archive_path(".", path) != Some(ir.dup(path)) {
+                return Error("frozen member lock mismatch")
+            }
+        }
+        index_name(mut idx_by_id, ir.dup(row.id), i)
+    }
+    if member_count != list.len(rows) {
+        return Error("frozen member lock mismatch")
+    }
+    for row in rows {
+        let Some(li) = name_index(idx_by_id, row.id) else {
+            return Error("frozen member lock mismatch")
+        }
+        let lr = view parsed[li]
+        if lr.kind != source.lock.Member || lr.version != row.version || lr.dir != row.dir {
+            return Error("frozen member lock mismatch")
+        }
+        let mut ids: List[String] = []
+        let mut seen: Map[String, bool] = map.new()
         let mut all = ir.dup(row.edges)
         if test {
-            for e in row.test_edges { ir.push(mut all, ir.dup(e)) }
+            for e in row.test_edges {
+                ir.push(mut all, ir.dup(e))
+            }
         }
         for e in all {
-            if e.kind == EDGE_OPEN { continue }
+            if e.kind == EDGE_OPEN {
+                continue
+            }
+            if !has_name(seen, e.id) {
+                mark_name(mut seen, ir.dup(e.id))
+                ir.push(mut ids, ir.dup(e.id))
+            }
             if e.kind == EDGE_PATH {
                 let _ = edge_target(rows, by_id, e.base, e.id, e.path)?
             } else if e.kind == EDGE_TOOLCHAIN {
-                let Some(ti) = name_index(idx_by_id, e.id) else { return Error("frozen member lock mismatch") }
-                if parsed[ti].kind != LOCK_TOOLCHAIN { return Error("frozen member lock mismatch") }
-            } else {
-                let Some(pi) = name_index(idx_by_id, e.id) else { return Error("frozen member lock mismatch") }
-                if parsed[pi].kind != LOCK_PUBLISHED || parsed[pi].root != e.root {
+                let Some(ti) = name_index(idx_by_id, e.id) else {
                     return Error("frozen member lock mismatch")
                 }
-                if !string.is_empty(e.path) && !option.is_some(parsed[pi].via)
-                    && parsed[pi].source_text != ir.cat3("Archive(\"", e.path, "\")") {
+                if parsed[ti].kind != source.lock.Toolchain {
                     return Error("frozen member lock mismatch")
+                }
+            } else {
+                let Some(pi) = name_index(idx_by_id, e.id) else {
+                    return Error("frozen member lock mismatch")
+                }
+                let Published(loc) = view parsed[pi].kind else {
+                    return Error("frozen member lock mismatch")
+                }
+                if parsed[pi].root != source.lock.parse_root_str(e.root) {
+                    return Error("frozen member lock mismatch")
+                }
+                if !string.is_empty(e.path) {
+                    let matched = match loc {
+                        Via(_) => true,
+                        Archive(path) => path == e.path,
+                        _ => false,
+                    }
+                    if !matched {
+                        return Error("frozen member lock mismatch")
+                    }
                 }
             }
+        }
+        source.lock.sort_ids(mut ids)?
+        if lr.edges != ids {
+            return Error("frozen member lock mismatch")
         }
     }
     let n = list.len(parsed)
     let mut state: List[u8] = ir.empty_list()
     ir.fill(mut state, n, 0)
     for i in 0u64 .. n {
-        if let Some(target) = view parsed[i].via {
-            if !option.is_some(name_index(idx_by_id, target)) { return Error("frozen member lock mismatch") }
+        if let Published(Via(target)) = view parsed[i].kind {
+            if !option.is_some(name_index(idx_by_id, target)) {
+                return Error("frozen member lock mismatch")
+            }
         }
         for eid in parsed[i].edges {
-            if !option.is_some(name_index(idx_by_id, eid)) { return Error("frozen member lock mismatch") }
+            if !option.is_some(name_index(idx_by_id, eid)) {
+                return Error("frozen member lock mismatch")
+            }
         }
     }
     for root in 0u64 .. n {
-        if parsed[root].kind != LOCK_MEMBER || state[root] != 0 { continue }
+        if parsed[root].kind != source.lock.Member || state[root] != 0 {
+            continue
+        }
         let mut stack: List[(u64, u64)] = [(root, 0)]
         while let Some((i, edge)) = ir.pop(mut stack) {
             state[i] = 1
             if edge == list.len(parsed[i].edges) {
                 state[i] = 2
             } else {
-                let Some(j) = name_index(idx_by_id, parsed[i].edges[edge]) else { return Error("frozen member lock mismatch") }
-                if state[j] == 1 { return Error("member dependency cycle") }
+                let Some(j) = name_index(idx_by_id, parsed[i].edges[edge]) else {
+                    return Error("frozen member lock mismatch")
+                }
+                if state[j] == 1 {
+                    return Error("member dependency cycle")
+                }
                 ir.push(mut stack, (i, edge + 1))
-                if state[j] == 0 { ir.push(mut stack, (j, 0)) }
+                if state[j] == 0 {
+                    ir.push(mut stack, (j, 0))
+                }
             }
         }
     }
     for i in 0u64 .. n {
-        if state[i] == 0 { return Error("frozen member lock mismatch") }
+        if state[i] == 0 {
+            return Error("frozen member lock mismatch")
+        }
     }
     Ok(take parsed)
 }
 
 pub fn archive_path(from_dir: String, raw: String) -> Option[String] {
     let rb = string.as_bytes(raw)
-    if !plain_lock_str(raw) || rb[0] == b'/' { return None }
+    if !plain_lock_str(raw) || rb[0] == b'/' {
+        return None
+    }
     let mut parts: List[String] = ir.empty_list()
     if from_dir != "." && !string.is_empty(from_dir) {
         let fb = string.as_bytes(from_dir)
@@ -298,7 +166,9 @@ pub fn archive_path(from_dir: String, raw: String) -> Option[String] {
         for i in 0u64 .. list.len(fb) + 1 {
             if i == list.len(fb) || fb[i] == b'/' {
                 let seg = ir.dup(ir.slice_text(from_dir, s, i))
-                if !string.is_empty(seg) && seg != "." { ir.push(mut parts, take seg) }
+                if !string.is_empty(seg) && seg != "." {
+                    ir.push(mut parts, take seg)
+                }
                 s = i + 1
             }
         }
@@ -308,17 +178,23 @@ pub fn archive_path(from_dir: String, raw: String) -> Option[String] {
         if i == list.len(rb) || rb[i] == b'/' {
             let seg = ir.dup(ir.slice_text(raw, s, i))
             if seg == ".." {
-                let Some(_) = ir.pop(mut parts) else { return None }
+                let Some(_) = ir.pop(mut parts) else {
+                    return None
+                }
             } else if !string.is_empty(seg) && seg != "." {
                 ir.push(mut parts, take seg)
             }
             s = i + 1
         }
     }
-    if list.is_empty(parts) { return None }
+    if list.is_empty(parts) {
+        return None
+    }
     let mut out = ir.empty_text()
     for i in 0u64 .. list.len(parts) {
-        if i > 0 { ir.put_text(mut out, "/") }
+        if i > 0 {
+            ir.put_text(mut out, "/")
+        }
         ir.put_text(mut out, parts[i])
     }
     Some(take out)
