@@ -3930,6 +3930,20 @@
     pop rbx
     finish
 
+.section .text.stdin_terminal,"ax"
+    sub rsp, 72
+    xor edi, edi
+    mov esi, 0x5401
+    mov rdx, rsp
+    mov eax, 16
+    syscall
+    add rsp, 72
+    test rax, rax
+    mov eax, 1
+    jz 1f
+    xor eax, eax
+1:  finish
+
 .ifndef PREPARED_RUN
 # HIRSEL_UNITS_V01 multi-core worker dispatch (Tasks + Cores via launcher-shell).
 .section .text.parallel_borrow_ptr,"ax"

@@ -733,6 +733,18 @@
     add sp, sp, #32
     finish
 
+.section .text.stdin_terminal,"ax"
+    sub sp, sp, #64
+    mov x0, #0
+    mov x1, #0x5401
+    mov x2, sp
+    mov x8, #29
+    svc #0
+    add sp, sp, #64
+    cmp x0, #0
+    cset x0, eq
+    finish
+
 .section .text.file_read,"ax"
     tbz x0, #32, 4f
     mov w3, w0
