@@ -314,7 +314,7 @@ fn exercise_manager(d: Dir) waits {
         transaction(d, "/tools", release, Install(clone(raw)), admit, different, refuse)
             == Error("cannot create executable bin/ld.lld"),
     )
-    let Error(NotFound) = host.stat(d, "toolchains/v1.2.3/\(TEST_HOST)/staging-generation") else {
+    let Error(NotFound) = host.stat(d, ".install/staging-generation") else {
         fail("leaked stage")
     }
     let Error(NotFound) = host.stat(state, "default.json") else {
@@ -777,6 +777,7 @@ fn start_manager(home: Dir, id: String) -> Result[String, String] waits {
 type Fault: key =
     Control
     | Cancel
+    | ProbeRejected
     | Refuse
     | Full
     | Published
@@ -794,7 +795,7 @@ type Model {
 }
 
 fn predict(fault: Fault) -> Model {
-    let published = fault != Cancel && fault != Full
+    let published = fault != Cancel && fault != Full && fault != ProbeRejected
     let selected = published && fault != Published && fault != Partial && fault != Refuse
     Model(
         published: published,
@@ -827,6 +828,53 @@ fn fixture_access(
         LinkTarget => Ok(Alias(read(root, path, 4096)?)),
         WriteAlias => fail("unexpected archive link"),
     }
+}
+
+fn verify_shell_install(home: Dir, state: Dir, release: Release, path: String, id: String) waits {
+    let profile = result.unwrap(std.dir.create_dir_all(home, "user"))
+    result.unwrap(std.file.write(profile, ".bashrc", b"# user settings"))
+    let check = scoped fn(_dir: Dir) -> Result[(), String] waits {
+        Ok(())
+    }
+    let integrate_profile = scoped fn() -> Result[(), String] waits {
+        integrate(home, "/tools", release, Some((profile, ".bashrc")), check)
+    }
+    let receipt = "\(path)/install-receipt.json"
+    result.unwrap(integrate(home, "/tools", release, None, check))
+    assert(string.contains(result.unwrap(read(home, "env", 4096)), "export PATH='/tools/bin'"))
+    assert(string.contains(
+        result.unwrap(read(home, "env.fish", 4096)),
+        "set -gx PATH '/tools/bin'",
+    ))
+    assert(result.unwrap(read(profile, ".bashrc", 4096)) == "# user settings")
+    assert(string.contains(
+        result.unwrap(read(home, receipt, 4096)),
+        "\"policy\":\"no-modify\",\"status\":\"skipped\"",
+    ))
+    result.unwrap(integrate_profile())
+    result.unwrap(integrate_profile())
+    assert(
+        result.unwrap(read(profile, ".bashrc", 4096))
+            == "# user settings\n[ ! -f '/tools/env' ] || . '/tools/env'\n",
+    )
+    assert(string.contains(
+        result.unwrap(read(home, receipt, 4096)),
+        "\"policy\":\"manage\",\"status\":\"managed\"",
+    ))
+    result.unwrap(std.file.write(state, "record-\(id).tag", b"\"v1.2.3\""))
+    let select = scoped fn(record: String) -> Result[Release, String] waits {
+        assert(record == id)
+        Ok(clone(release))
+    }
+    assert(installed_paths(home, "/tools", select) == Ok("/tools/\(path)"))
+    let denied = scoped fn(_record: String) -> Result[Release, String] waits {
+        Error("unauthorized retained record")
+    }
+    assert(installed_paths(home, "/tools", denied) == Error("unauthorized retained record"))
+    let mut lease = result.unwrap(lock_file(state, "lease-\(std.sha256.hex_of(release.archive))"))
+    assert(result.unwrap(host.try_lock(mut lease)))
+    assert(installed_paths(home, "/tools", select) == Error("generation busy"))
+    assert(integrate_profile() == Error("generation busy"))
 }
 
 fn simulate(home: Dir, release: Release, raw: Bytes, fault: Fault) waits {
@@ -868,13 +916,17 @@ fn simulate(home: Dir, release: Release, raw: Bytes, fault: Fault) waits {
             },
             scoped fn(
                 _root: Dir,
-                _base: String,
+                base: String,
                 _version: String,
                 _host: String,
                 image: Bytes,
             ) -> Result[(), String] waits {
                 assert(image == b"compiler")
                 probes += 1
+                assert(base == ".install/staging-generation")
+                if inject == ProbeRejected {
+                    return Error("candidate version mismatch")
+                }
                 Ok(())
             },
             fixture_access,
@@ -933,7 +985,7 @@ fn simulate(home: Dir, release: Release, raw: Bytes, fault: Fault) waits {
     }
     let installed = run(Install(clone(raw)), fault)
     match fault {
-        Cancel | Full | Published | Partial => {
+        Cancel | ProbeRejected | Full | Published | Partial => {
             let Error(f) = installed else {
                 fail("unexpected publication")
             }
@@ -944,10 +996,20 @@ fn simulate(home: Dir, release: Release, raw: Bytes, fault: Fault) waits {
                     f.cleanup[0].reason == "cleanup refused"
                         && f.cleanup[0].step == "remove generation stage",
                 )
+                assert(f.cleanup[0].resource == ".install/staging-generation")
+            } else if fault == ProbeRejected {
                 assert(
-                    f.cleanup[0].resource
-                        == "toolchains/\(release.tag)/\(release.host)/staging-generation",
+                    f.primary.message == "candidate version mismatch" && list.is_empty(f.cleanup),
                 )
+                assert(result.unwrap(absent(state, "default.json")))
+                assert(result
+                    .unwrap(absent(
+                    state, "generation-\(std.sha256.hex(string.as_bytes(release.tag))).json",
+                )))
+                assert(result
+                    .unwrap(absent(
+                    state, "inventories/\(std.sha256.hex_of(release.archive)).json",
+                )))
             } else if fault == Cancel {
                 assert(f.primary.message == "cancelled" && list.is_empty(f.cleanup))
             } else {
@@ -969,6 +1031,7 @@ fn simulate(home: Dir, release: Release, raw: Bytes, fault: Fault) waits {
             let activation = run(Activate(None), fault)
             if fault == Control {
                 assert(result.unwrap(take activation) == Activated)
+                verify_shell_install(home, state, release, path, id)
             } else {
                 let Error(f) = activation else {
                     fail("unexpected activation")
@@ -1001,10 +1064,7 @@ fn simulate(home: Dir, release: Release, raw: Bytes, fault: Fault) waits {
         },
     }
     assert(result.unwrap(absent(home, path)) != model.published)
-    assert(
-        result.unwrap(absent(home, "toolchains/\(release.tag)/\(release.host)/staging-generation"))
-            == (fault != Full),
-    )
+    assert(result.unwrap(absent(home, ".install/staging-generation")) == (fault != Full))
     assert(result.unwrap(absent(home, ".current-next")) != model.staged)
     assert(result.unwrap(absent(home, "current")) != model.current)
     let selected = result.unwrap(heads(state))
@@ -1072,6 +1132,7 @@ fn manager_fault_sequences(tasks: Tasks) -> Result[(), ()] waits {
     for fault in [
         Control,
         Cancel,
+        ProbeRejected,
         Refuse,
         Full,
         Published,
@@ -1185,7 +1246,7 @@ fn cancel_after_default_replacement(tasks: Tasks) -> Result[(), ()] waits {
     let old = "toolchains/v1.0.0/\(TEST_HOST)/\(hash)"
     let root = result.unwrap(std.dir.create_dir_all(home, old))
     let key = "generation-\(std.sha256.hex(b"v1.0.0")).json"
-    let history = "{\"tag\":\"v1.0.0\",\"archive\":\"\(hash)\",\"record\":\"\(prior)\"}"
+    let history = "{\"tag\":\"v1.0.0\",\"archive\":\"\(hash)\",\"record\":\"\(prior)\",\"inventory\":\"\(hash)\",\"compiler_leases\":true}"
     result.unwrap(std.file.write(state, key, string.as_bytes(history)))
     result.unwrap(std.file.write(home, "current", string.as_bytes(old)))
     let foreign = installation_receipt(
@@ -1194,6 +1255,7 @@ fn cancel_after_default_replacement(tasks: Tasks) -> Result[(), ()] waits {
         "1.0.0",
         TEST_HOST,
         hash,
+        false,
     )
     result.unwrap(std.file.write(root, "install-receipt.json", string.as_bytes(foreign)))
     let Error(conflict) = interrupted_switch(home, record, prior, None) else {
@@ -1208,6 +1270,7 @@ fn cancel_after_default_replacement(tasks: Tasks) -> Result[(), ()] waits {
         "1.0.0",
         TEST_HOST,
         hash,
+        false,
     )
     result.unwrap(std.file.write(root, "install-receipt.json", string.as_bytes(owned)))
     drop(take root)

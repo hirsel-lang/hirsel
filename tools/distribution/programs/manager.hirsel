@@ -6,10 +6,6 @@ pub fn report_program(name: String, result: Result[(u8, String), String]) -> ren
     }
 }
 
-pub fn launch_result(take result: Result[String, String]) -> Result[(u8, String), String] {
-    Ok((0, (take result)?))
-}
-
 pub type Qualification {
     anchor: Bytes,
     keys: Bytes,
@@ -152,19 +148,21 @@ fn launch_selection(
     release: dist.catalog.Release,
     action: dist.archive.Action,
     checkpoint: scoped fn(dist.archive.Barrier) -> Result[(), String] waits,
-) -> Result[String, String] waits {
+) -> Result[(u8, String), String] waits {
     let effect = apply_selection(home, prefix, a, release, action, checkpoint)
         ?=> |f| dist.archive.describe(f)
-    Ok(selection_message(effect, dist.catalog.hex32(release.record)))
+    Ok((0, selection_message(effect, dist.catalog.hex32(release.record))))
 }
 
 pub fn launch_program(
     d: Dir,
     root: Dir,
+    clock: Clock,
+    random: Random,
     target_name: String,
     words: List[String],
     fixture: Option[Qualification],
-) -> Result[String, String] waits {
+) -> Result[(u8, String), String] waits {
     let mut at = 0u64
     let path = if list.len(words) >= 2 && words[0] == "--prefix" {
         at = 2
@@ -189,6 +187,16 @@ pub fn launch_program(
     let args = list.slice(words, at, list.len(words))
     if list.len(args) >= 2 && args[0] == "toolchain" {
         let verb = view args[1]
+        if verb == "list" && list.len(args) == 2 && tag == None {
+            let paths = dist.archive.installed_paths(
+                home,
+                prefix,
+                scoped fn(id: String) -> Result[dist.archive.Release, String] waits {
+                    Ok(archive_release(retained(home, a, id)?))
+                },
+            )?
+            return Ok((0, take paths))
+        }
         if verb == "rollback" && list.len(args) == 2 {
             let Some(id) = dist.archive.manager_head(home, true)? else {
                 return Error("no previous generation")
@@ -214,11 +222,55 @@ pub fn launch_program(
             return launch_selection(home, prefix, a, release, action, dist.archive.proceed)
         }
     }
+    let upgrade = list.len(args) >= 2 && args[0] == "upgrade" && args[1] == "--check"
+    if upgrade
+        && (
+            tag != None || !(list.len(args) == 2 || (list.len(args) == 3 && args[2] == "--offline"))
+        ) {
+        return Error("usage: hirsel upgrade --check [--offline]")
+    }
     let release = retained(home, a, selection_id(home, tag)?)?
     if list.len(args) == 2 && args[0] == "toolchain" && args[1] == "show" {
-        return Ok("\(release.tag.canonical) \(dist.catalog.hex32(release.record))")
+        return Ok((0, "\(release.tag.canonical) \(dist.catalog.hex32(release.record))"))
     }
     let selected = archive_release(release)
+    if upgrade {
+        let state = host.open_dir(home, ".install") ?=> |_| "missing manager state"
+        let offline = list.len(args) == 3 || prepared_run.manager_setting(d, 14)? == "1"
+        let (next, _) = lookup_release(clock, random, a, DefaultCh, fixture, Some(state), offline)?
+        if next.launcher_asset == None {
+            return Error("missing signed launcher")
+        }
+        dist.archive.run_generation(
+            home,
+            prefix,
+            selected,
+            true,
+            scoped fn() -> Result[(), String] waits {
+                let _ = retained(home, a, dist.catalog.hex32(release.record))?
+                let trust = dist.catalog.current_trust(state, a)?
+                let _ = dist.catalog.open_record(trust, next.envelope, next.tag, Some(next.record))
+                    ?=> |_| "release no longer authorized"
+                Ok(())
+            },
+            installed_access,
+            scoped fn(_dir: Dir, _image: Bytes, mut _lease: HostFile) -> Result[(), String] waits {
+                Ok(())
+            },
+        )?
+        let before = string.slice(release.tag.canonical, 1, string.byte_len(release.tag.canonical))
+        let after = string.slice(next.tag.canonical, 1, string.byte_len(next.tag.canonical))
+        if next.tag.canonical == release.tag.canonical {
+            if next.archive != release.archive {
+                return Error("signed release archive changed")
+            }
+            return Ok((0, "Hirsel \(before) is up to date."))
+        }
+        if dist.catalog.cmp_precedence(release.tag, next.tag) > 0 {
+            return Ok((0, "Keeping Hirsel \(before) (selected \(after))."))
+        }
+        return Ok((1, "Hirsel \(before) → \(after) is available."))
+    }
     dist.archive.run_generation(
         home,
         prefix,
@@ -270,14 +322,126 @@ fn flag_value(flags: Map[String, String], name: String) -> Option[String] {
     }
 }
 
+fn profile_for(d: Dir, root: Dir, target_name: String) -> Result[(Dir, String), String] waits {
+    let base = prepared_run.default_prefix(d)?
+    let home = option.unwrap(string.strip_suffix(base, "/.hirsel"))
+    let shell = prepared_run.manager_setting(d, 11)?
+    let fish = shell == "fish" || string.ends_with(shell, "/fish")
+    let zsh = shell == "zsh" || string.ends_with(shell, "/zsh")
+    let mut directory = clone(home)
+    let mut file = ".profile"
+    if fish {
+        let config = prepared_run.manager_setting(d, 13)?
+        let parent = if string.starts_with(config, "/") {
+            clone(config)
+        } else {
+            "\(home)/.config"
+        }
+        directory = "\(parent)/fish/conf.d"
+        file = "hirsel.fish"
+    } else if zsh {
+        let dot = prepared_run.manager_setting(d, 12)?
+        if string.starts_with(dot, "/") {
+            directory = take dot
+        }
+        file = ".zshrc"
+    } else if shell == "bash" || string.ends_with(shell, "/bash") {
+        file = if string.ends_with(target_name, "-darwin") {
+            ".bash_profile"
+        } else {
+            ".bashrc"
+        }
+    }
+    let (parent, rel) = path_under(d, root, directory)?
+    let dir = if fish {
+        std.dir.create_dir_all(parent, rel) ?=> |_| "cannot create fish profile directory"
+    } else {
+        host.open_dir(parent, rel) ?=> |_| "cannot open profile directory"
+    }
+    Ok((dir, take file))
+}
+
+type ChannelCache {
+    sequence: u64,
+    expires: u64,
+    digest: String,
+    envelope: String,
+}
+
+fn cached_channel(
+    state: Dir,
+    name: String,
+) -> Result[Option[(dist.catalog.Checkpoint, Bytes)], client.release_download.Refusal] waits {
+    let file = "channel-\(name).json"
+    match host.stat(state, file) {
+        Error(NotFound) => return Ok(None),
+        Error(e) => return Error(Filesystem(e)),
+        Ok(_) => (),
+    }
+    let mut raw = string.new()
+    std.file.read_string_bounded(state, mut raw, file, 2 * dist.catalog.ENVELOPE_LIMIT + 1024)
+        ?=> |_| Integrity("cannot read channel checkpoint")
+    region r {
+        let doc = std.json.parse(r, take raw) ?=> |_| Integrity("invalid channel checkpoint")
+        let Obj(fields) = doc else {
+            return Error(Integrity("invalid channel checkpoint"))
+        }
+        if seq.len(fields) != 4 {
+            return Error(Integrity("invalid channel checkpoint"))
+        }
+        let sequence = std.json.u64_field(doc, "sequence")
+            ?=> |_| Integrity("invalid channel sequence")
+        let expires = std.json.u64_field(doc, "expires") ?=> |_| Integrity("invalid channel expiry")
+        let digest = std.json.text_field(doc, "digest") ?=> |_| Integrity("invalid channel digest")
+        let envelope = std.json.text_field(doc, "envelope")
+            ?=> |_| Integrity("invalid channel envelope")
+        let hash = std.sha256.hash(string.as_bytes(envelope))
+        if dist.catalog.hex32(hash) != digest {
+            return Error(Integrity("invalid channel digest"))
+        }
+        let cp = dist.catalog.Checkpoint(sequence: sequence, expires: expires, envelope: hash)
+        Ok(Some((cp, string.into_bytes(take envelope))))
+    }
+}
+
+fn remember_channel(state: Dir, name: String, cached: ChannelCache) -> Result[(), String] waits {
+    if let Some((prior, _)) = (cached_channel(state, name) ?=> |_| "invalid channel checkpoint") {
+        if prior.sequence > cached.sequence
+            || (
+                prior.sequence == cached.sequence
+                    && dist.catalog.hex32(prior.envelope) != cached.digest
+            ) {
+            return Error("replayed channel checkpoint")
+        }
+    }
+    let mut out = std.json.builder()
+    std.json.begin_object(mut out)
+    std.json.builder_field_u64(mut out, "sequence", cached.sequence)
+    std.json.builder_field_u64(mut out, "expires", cached.expires)
+    std.json.builder_field_str(mut out, "digest", cached.digest)
+    std.json.builder_field_str(mut out, "envelope", cached.envelope)
+    std.json.end_object(mut out)
+    let raw = std.json.finish_builder(take out)
+    std.file.replace(state, "channel-\(name).json", string.as_bytes(raw))
+        ?=> |_| "cannot retain channel checkpoint"
+    Ok(())
+}
+
 fn lookup_release(
     clock: Clock,
     random: Random,
     a: dist.catalog.Authority,
     ch: dist.catalog.Channel,
     fixture: Option[Qualification],
-) -> Result[dist.catalog.Release, String] waits {
-    let trust = dist.catalog.trust_update(a.root, a.keys, 0) ?=> |_| "invalid release authorization"
+    state: Option[Dir],
+    offline: bool,
+) -> Result[(dist.catalog.Release, Option[(String, ChannelCache)]), String] waits {
+    let trust = match state {
+        Some(dir) => dist.catalog.current_trust(dir, a)?,
+        None => dist.catalog.trust_update(a.root, a.keys, 0)
+            ?=> |_| "invalid release authorization",
+    }
+    let mut save: Option[(String, ChannelCache)] = None
     let deadline = int.saturating_add(host.mono_ns(clock), 60000000000u64)
     let selected = dist.catalog.resolve_bootstrap(
         trust,
@@ -285,16 +449,30 @@ fn lookup_release(
         a.targets,
         ch,
         host.wall_ms(clock) / 1000,
-        false,
+        offline,
         scoped fn(
-            _name: String,
+            name: String,
         ) -> Result[Option[dist.catalog.Checkpoint], client.release_download.Refusal] waits {
+            if let Some(dir) = state {
+                if let Some((cp, _)) = cached_channel(dir, name)? {
+                    return Ok(Some(cp))
+                }
+            }
             Ok(None)
         },
         scoped fn(
-            _key: dist.catalog.Lookup,
+            key: dist.catalog.Lookup,
         ) -> Result[Option[Bytes], client.release_download.Refusal] waits {
-            Ok(None)
+            let Some(dir) = state else {
+                return Ok(None)
+            }
+            if let PointerKey(name) = key {
+                return match cached_channel(dir, name)? {
+                    Some((_, take raw)) => Ok(Some(take raw)),
+                    None => Ok(None),
+                }
+            }
+            dist.catalog.state_statement(dir, key)
         },
         scoped fn(
             key: dist.catalog.Lookup,
@@ -320,16 +498,29 @@ fn lookup_release(
             }
         },
         scoped fn(
-            _name: String,
-            _cp: dist.catalog.Checkpoint,
-            _bytes: Bytes,
+            name: String,
+            cp: dist.catalog.Checkpoint,
+            raw: Bytes,
             _release: dist.catalog.Release,
         ) -> Result[(), client.release_download.Refusal] waits {
+            if name == "stable" || name == "latest" {
+                let envelope = string.from_utf8(clone(raw))
+                    ?=> |_| Integrity("invalid channel envelope")
+                save = Some((
+                    clone(name),
+                    ChannelCache(
+                        sequence: cp.sequence,
+                        expires: cp.expires,
+                        digest: dist.catalog.hex32(cp.envelope),
+                        envelope: take envelope,
+                    ),
+                ))
+            }
             Ok(())
         },
     )
     match selected {
-        Ok(take release) => Ok(take release),
+        Ok(take release) => Ok((take release, take save)),
         Error(Integrity(take why)) | Error(Unavailable(take why)) => Error(take why),
         Error(ReleaseMissing) => Error("release missing"),
         Error(_) => Error("cannot resolve signed release"),
@@ -452,7 +643,17 @@ pub fn install_program(
     )
         ?=> |_| "invalid version or channel"
     let a = authority_for(target_name, fixture)?
-    let release = lookup_release(clock, random, a, channel, fixture)?
+    let (parent, rel) = path_under(d, root, name)?
+    let state = match host.open_dir(parent, rel) {
+        Ok(home) => match host.open_dir(home, ".install") {
+            Ok(dir) => Some(dir),
+            Error(NotFound) => None,
+            Error(_) => return Error("cannot open manager state"),
+        },
+        Error(NotFound) => None,
+        Error(_) => return Error("cannot open prefix"),
+    }
+    let (release, pointer) = lookup_release(clock, random, a, channel, fixture, state, false)?
     let tag = view release.tag.canonical
     let asset = "hirsel-\(tag)-\(target_name).tar.gz"
     let hash = dist.catalog.hex32(release.archive)
@@ -562,5 +763,23 @@ pub fn install_program(
         Ok(other) => return Ok((75, selection_message(other, dist.catalog.hex32(release.record)))),
         Error(f) => return Ok((75, dist.archive.describe(f))),
     }
+    let profile = if map.contains(flags, "--no-modify-path") {
+        None
+    } else {
+        Some(profile_for(d, root, target_name)?)
+    }
+    dist.archive.integrate(
+        home,
+        prefix,
+        archive_release(release),
+        profile,
+        scoped fn(dir: Dir) -> Result[(), String] waits {
+            let _ = retained(home, a, dist.catalog.hex32(release.record))?
+            if let Some((slot, cached)) = pointer {
+                remember_channel(dir, slot, cached)?
+            }
+            Ok(())
+        },
+    )?
     Ok((0, "Installed Hirsel \(tag) in \(prefix)."))
 }

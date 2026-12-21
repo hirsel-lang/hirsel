@@ -344,16 +344,24 @@ fn owns_link(
     if !std.path.is_name(tag) || !std.path.is_name(platform) || !hex_text(hash, 64) {
         return Ok(false)
     }
-    let receipt = installation_receipt(owner, prefix, version, platform, hash)
-    if read(home, "\(path)/install-receipt.json", 1048576)? != receipt {
+    let receipt = read(home, "\(path)/install-receipt.json", 1048576)?
+    if !valid_receipt(receipt, owner, prefix, version, platform, hash) {
         return Ok(false)
     }
     let key = "generation-\(std.sha256.hex(string.as_bytes(tag))).json"
     let raw = read(state, key, 1048576)?
     region r {
         let doc = std.json.parse(r, take raw) ?=> |_| "invalid generation history"
+        let Obj(fields) = doc else {
+            return Ok(false)
+        }
+        let Some(inventory) = text(doc, "inventory") else {
+            return Ok(false)
+        }
         Ok(
-            unique(doc)
+            seq.len(fields) == 5
+                && hex_text(inventory, 64)
+                && result.is_ok(std.json.bool_field(doc, "compiler_leases"))
                 && text(doc, "tag") == Some(clone(tag))
                 && text(doc, "archive") == Some(clone(hash))
                 && text(doc, "record") == Some(clone(id)),
@@ -638,8 +646,26 @@ fn installation_receipt(
     version: String,
     target: String,
     hash: String,
+    manage: bool,
 ) -> String {
-    "{\"v\":1,\"product\":\"hirsel\",\"install_id\":\"\(id)\",\"method\":\"standalone\",\"installed_by\":\"hirsel toolchain\",\"version\":\(quote(version)),\"target\":\(quote(target)),\"archive_sha256\":\"\(hash)\",\"prefix\":\(quote(prefix)),\"path\":{\"policy\":\"no-modify\",\"status\":\"skipped\"}}\n"
+    let path = if manage {
+        "{\"policy\":\"manage\",\"status\":\"managed\"}"
+    } else {
+        "{\"policy\":\"no-modify\",\"status\":\"skipped\"}"
+    }
+    "{\"v\":1,\"product\":\"hirsel\",\"install_id\":\"\(id)\",\"method\":\"standalone\",\"installed_by\":\"hirsel toolchain\",\"version\":\(quote(version)),\"target\":\(quote(target)),\"archive_sha256\":\"\(hash)\",\"prefix\":\(quote(prefix)),\"path\":\(path)}\n"
+}
+
+fn valid_receipt(
+    receipt: String,
+    id: String,
+    prefix: String,
+    version: String,
+    target: String,
+    hash: String,
+) -> bool {
+    receipt == installation_receipt(id, prefix, version, target, hash, false)
+        || receipt == installation_receipt(id, prefix, version, target, hash, true)
 }
 
 fn verify_tree(
@@ -951,20 +977,26 @@ fn apply(
     }
     let version = string.slice(release.tag, 1, string.byte_len(release.tag))
     let tag = quote(release.tag)
-    let receipt = installation_receipt(id, prefix, version, release.host, hash)
     let path = "toolchains/\(release.tag)/\(release.host)"
     if let Collect(..) = action {
         if let Some(reason) = protection(state, record, equivalent)? {
             return Ok(Retained(clone(reason)))
         }
     }
+    let receipt = if install && absent(home, "\(path)/\(hash)")? {
+        installation_receipt(id, prefix, version, release.host, hash, false)
+    } else {
+        let root = host.open_dir(home, "\(path)/\(hash)") ?=> |_| "missing generation"
+        let saved = read(root, "install-receipt.json", 1048576)?
+        if !valid_receipt(saved, id, prefix, version, release.host, hash) {
+            return Error("wrong installation receipt")
+        }
+        take saved
+    }
     let (take tree, leases) = match take incoming {
         Some(take pair) => take pair,
         None => {
             let root = host.open_dir(home, "\(path)/\(hash)") ?=> |_| "missing generation"
-            if read(root, "install-receipt.json", 1048576)? != receipt {
-                return Error("wrong installation receipt")
-            }
             let tree = directory_image(root, true, DEFAULT, "\(path)/\(hash)", access)?
             let leases = check_release(tree, release.host, release.commit)?
             (take tree, leases)
@@ -984,11 +1016,12 @@ fn apply(
         let inventories = ensure_dir(state, "inventories")?
         if absent(parent_dir, hash)? {
             let staging = "staging-generation"
-            clean(parent_dir, staging)?
-            let stage_path = "\(path)/\(staging)"
+            // The physical toolchains namespace requires published history and a shared lease.
+            clean(state, staging)?
+            let stage_path = ".install/\(staging)"
             f.primary.step = Extract
             checkpoint(ExtractBefore)?
-            let root = extract_at(parent_dir, staging, tree, stage_path, access, mut f)?
+            let root = extract_at(state, staging, tree, stage_path, access, mut f)?
             f.primary.step = PublishGeneration
             let published = scoped fn() -> Result[(), String] waits {
                 checkpoint(ExtractAfter)?
@@ -999,13 +1032,14 @@ fn apply(
                 retain(inventories, "\(hash).json", members, mut f)?
                 retain(state, key, history, mut f)?
                 checkpoint(PublishBefore)?
-                host.rename_dir(parent_dir, staging, hash) ?=> |_| "cannot publish generation"
+                host.rename_dir(home, stage_path, "\(path)/\(hash)")
+                    ?=> |_| "cannot publish generation"
                 Ok(())
             }
             if let Error(take why) = published() {
                 let cleanup = scoped fn() -> Result[(), String] waits {
                     checkpoint(CleanupStage)?
-                    clean(parent_dir, staging)
+                    clean(state, staging)
                 }
                 if let Error(reason) = cleanup() {
                     std.failure.add(mut f, "remove generation stage", stage_path, reason)
@@ -1014,6 +1048,7 @@ fn apply(
             }
             f.primary.generation = Unsynced
             host.sync_dir(parent_dir) ?=> |_| "generation published but not synced"
+            host.sync_dir(state) ?=> |_| "cannot sync stage removal"
             f.primary.generation = Visible
             checkpoint(PublishAfter)?
             f.primary.step = RememberSelection

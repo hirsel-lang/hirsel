@@ -71,13 +71,14 @@ pub fn run_generation(
     if !(host.try_lock_shared(mut lease) ?=> |_| "cannot lock generation") {
         return Error("generation busy")
     }
-    let (root, tree) = installed_tree(home, prefix, id, release, access)?
+    let (root, tree) = installed_tree(home, state, prefix, id, release, access)?
     host.unlock(mut lock) ?=> |_| "cannot unlock manager"
     run(root, release_file(tree, "hirsel", true)?, mut lease)
 }
 
 fn installed_tree(
     home: Dir,
+    state: Dir,
     prefix: String,
     id: String,
     release: Release,
@@ -86,10 +87,8 @@ fn installed_tree(
     let hash = std.sha256.hex_of(release.archive)
     let path = "toolchains/\(release.tag)/\(release.host)/\(hash)"
     let root = host.open_dir(home, path) ?=> |_| "missing generation"
-    let version = string.slice(release.tag, 1, string.byte_len(release.tag))
-    let receipt = installation_receipt(id, prefix, version, release.host, hash)
-    if read(root, "install-receipt.json", 1048576)? != receipt {
-        return Error("wrong installation receipt")
+    if !owns_link(home, state, prefix, id, path, Some(std.sha256.hex_of(release.record)))? {
+        return Error("invalid installed generation")
     }
     let tree = directory_image(root, true, DEFAULT, path, access)?
     let _ = check_release(tree, release.host, release.commit)?
@@ -98,6 +97,179 @@ fn installed_tree(
         return Error("installed tree differs from signed release")
     }
     Ok((root, take tree))
+}
+
+pub fn installed_paths(
+    home: Dir,
+    prefix: String,
+    select: scoped fn(String) -> Result[Release, String] waits,
+) -> Result[String, String] waits {
+    let state = host.open_dir(home, ".install") ?=> |_| "missing manager state"
+    let mut lock = lock_file(state, "lock")?
+    if !(host.try_lock_shared(mut lock) ?=> |_| "cannot lock manager") {
+        return Error("manager busy")
+    }
+    let id = owner_id(state)?
+    let active = heads(state)?.current
+    let mut found = active == None
+    let mut paths: List[String] = []
+    for item in manager_entries(state)? {
+        if !digest_name(item.name, "record-", ".tag") {
+            continue
+        }
+        let record = string.slice(item.name, 7, 71)
+        let release = select(record)?
+        let hash = std.sha256.hex_of(release.archive)
+        let path = "toolchains/\(release.tag)/\(release.host)/\(hash)"
+        if absent(home, path)? {
+            continue
+        }
+        let mut lease = lock_file(state, "lease-\(hash)")?
+        if !(host.try_lock_shared(mut lease) ?=> |_| "cannot lock generation") {
+            return Error("generation busy")
+        }
+        if !owns_link(home, state, prefix, id, path, Some(clone(record)))? {
+            return Error("invalid installed generation")
+        }
+        found = found || active == Some(clone(record))
+        list.push(mut paths, "\(prefix)/\(path)")
+    }
+    if !found {
+        return Error("missing default generation")
+    }
+    std.list.sort(
+        mut paths,
+        scoped fn(a: String, b: String) -> Order {
+            list.compare_bytes(string.as_bytes(a), string.as_bytes(b))
+        },
+    )
+    let mut out = string.new()
+    std.string.join(mut out, paths, "\n")
+    Ok(take out)
+}
+
+fn shell_path(path: String, fish: bool) -> String {
+    let mut quoted = string.new()
+    string.push(mut quoted, "'")
+    if fish {
+        let mut escaped = string.new()
+        string.push_replaced(mut escaped, path, "\\", "\\\\")
+        string.push_replaced(mut quoted, escaped, "'", "\\'")
+    } else {
+        string.push_replaced(mut quoted, path, "'", "'\\''")
+    }
+    string.push(mut quoted, "'")
+    take quoted
+}
+
+fn environment(prefix: String) -> List[(String, String)] {
+    let bin = shell_path("\(prefix)/bin", false)
+    let fish = shell_path("\(prefix)/bin", true)
+    [
+        (
+            "env", "case \":$PATH:\" in\n  *:\(bin):*) ;;\n  *) export PATH=\(bin)\":$PATH\" ;;\nesac\n",
+        ),
+        ("env.fish", "if not contains -- \(fish) $PATH\n    set -gx PATH \(fish) $PATH\nend\n"),
+    ]
+}
+
+fn add_profile(dir: Dir, file: String, prefix: String) -> Result[(), String] waits {
+    let line = if file == "hirsel.fish" {
+        let path = shell_path("\(prefix)/env.fish", true)
+        "test -f \(path); and source \(path)"
+    } else {
+        let path = shell_path("\(prefix)/env", false)
+        "[ ! -f \(path) ] || . \(path)"
+    }
+    let mode = if absent(dir, file)? {
+        CreateNew
+    } else {
+        let _ = lock_file(dir, file)?
+        Append
+    }
+    let mut output = host.open(dir, file, mode) ?=> |_| "cannot open shell profile"
+    if !(host.try_lock(mut output) ?=> |_| "cannot lock shell profile") {
+        return Error("shell profile busy")
+    }
+    let meta = host.stat_file(mut output) ?=> |_| "cannot inspect shell profile"
+    let File = meta.kind else {
+        return Error("expected regular shell profile")
+    }
+    let original = read(dir, file, 4194304)?
+    let after = host.stat(dir, file) ?=> |_| "cannot inspect shell profile"
+    if meta.inode != after.inode
+        || meta.size != string.byte_len(original)
+        || meta.size != after.size {
+        return Error("shell profile changed")
+    }
+    if !string.contains("\n\(original)\n", "\n\(line)\n") {
+        let start = if string.is_empty(original) || string.ends_with(original, "\n") {
+            ""
+        } else {
+            "\n"
+        }
+        host.write(mut output, string.as_bytes("\(start)\(line)\n"))
+            ?=> |_| "cannot update shell profile"
+        host.sync(mut output) ?=> |_| "cannot sync shell profile"
+        host.sync_dir(dir) ?=> |_| "cannot sync profile directory"
+    }
+    Ok(())
+}
+
+pub fn integrate(
+    home: Dir,
+    prefix: String,
+    release: Release,
+    profile: Option[(Dir, String)],
+    recheck: scoped fn(Dir) -> Result[(), String] waits,
+) -> Result[(), String] waits {
+    let state = host.open_dir(home, ".install") ?=> |_| "missing manager state"
+    let mut lock = lock_file(state, "lock")?
+    if !(host.try_lock(mut lock) ?=> |_| "cannot lock manager") {
+        return Error("manager busy")
+    }
+    let id = owner_id(state)?
+    let hash = std.sha256.hex_of(release.archive)
+    let path = "toolchains/\(release.tag)/\(release.host)/\(hash)"
+    let mut lease = lock_file(state, "lease-\(hash)")?
+    if !(host.try_lock(mut lease) ?=> |_| "cannot lock generation") {
+        return Error("generation busy")
+    }
+    let active = heads(state)?.current
+    if active != Some(std.sha256.hex_of(release.record))
+        || !owns_link(home, state, prefix, id, path, active)? {
+        return Error("installed generation changed")
+    }
+    recheck(state)?
+    let root = host.open_dir(home, path) ?=> |_| "missing generation"
+    for (name, body) in environment(prefix) {
+        if absent(home, name)? {
+            let mut file = host.open(home, name, CreateNew)
+                ?=> |_| "cannot create shell environment"
+            host.write(mut file, string.as_bytes(body)) ?=> |_| "cannot write shell environment"
+            host.sync(mut file) ?=> |_| "cannot sync shell environment"
+        } else if read(home, name, 65536)? != body {
+            return Error("unmanaged shell environment")
+        }
+    }
+    host.sync_dir(home) ?=> |_| "cannot sync prefix"
+    if let Some((dir, file)) = profile {
+        add_profile(dir, file, prefix)?
+    }
+    let version = string.slice(release.tag, 1, string.byte_len(release.tag))
+    let receipt = installation_receipt(
+        id,
+        prefix,
+        version,
+        release.host,
+        hash,
+        option.is_some(profile),
+    )
+    if read(root, "install-receipt.json", 1048576)? != receipt {
+        std.file.replace(root, "install-receipt.json", string.as_bytes(receipt))
+            ?=> |_| "cannot update installation receipt"
+    }
+    Ok(())
 }
 
 fn manager_entries(dir: Dir) -> Result[List[std.dir.Entry], String] waits {
@@ -121,6 +293,8 @@ fn managed_file(name: String) -> bool {
         || name == "owner.json"
         || name == "default.json"
         || name == "release-keys.json"
+        || name == "channel-stable.json"
+        || name == "channel-latest.json"
         || digest_name(name, "record-", ".json")
         || digest_name(name, "record-", ".tag")
         || digest_name(name, "tag-", ".json")
@@ -242,7 +416,7 @@ pub fn uninstall(
                 if absent(state, "lease-\(hash)")? {
                     return Error("missing generation lease")
                 }
-                let _ = installed_tree(home, prefix, id, release, access)?
+                let _ = installed_tree(home, state, prefix, id, release, access)?
                 list.push(mut paths, take path)
             }
         }
@@ -273,6 +447,11 @@ pub fn uninstall(
     }
     for dir in parents {
         remove_empty(home, dir)?
+    }
+    for (name, body) in environment(prefix) {
+        if !absent(home, name)? && read(home, name, 65536) == Ok(clone(body)) {
+            host.remove(home, name) ?=> |_| "cannot remove shell environment"
+        }
     }
     remove_empty(home, "bin")?
     remove_empty(home, "toolchains")?
