@@ -135,3 +135,105 @@ pub fn units_runtime() -> Option[(u64, u64)] waits {
     }
     Some((workers, run_addr))
 }
+
+// Private slot 26. The launcher clears the operation word on success. A shell
+// that only returns the image path cannot supply a key.
+fn vault_io(op: u64, name: String, data: Bytes) -> Result[Bytes, String] waits {
+    if string.byte_len(name) > 255 || list.len(data) > 65536 {
+        return Error("HostSealRefused")
+    }
+    let mut packet: Bytes = list.with_capacity(65824)
+    list.append(mut packet, b"HIRSEL_VAULT__01")
+    list.put_word_le(mut packet, op)
+    list.put_word_le(mut packet, list.len(data))
+    list.append(mut packet, string.as_bytes(name))
+    list.fill(mut packet, 256 - string.byte_len(name), 0u8)
+    list.append(mut packet, data)
+    list.fill(mut packet, 65536 - list.len(data), 0u8)
+    let reply = startup_image(mut packet)
+    if let Ok(n) = reply {
+        if n >= 288
+            && n <= list.len(packet)
+            && list.word_le(packet, 16) == 0
+            && list.slice(packet, 0, 16) == b"HIRSEL_VAULT__01" {
+            let payload = clone(list.slice(packet, 288, n))
+            secret_crypto.zero_bytes(mut packet)
+            return Ok(take payload)
+        }
+    }
+    secret_crypto.zero_bytes(mut packet)
+    Error("HostSealRefused")
+}
+
+pub fn vault(
+    state: Option[String],
+    context: Option[String],
+    action: secret_vault.Action,
+    input: Stdin,
+) -> Result[String, String] waits {
+    let path_name = match state {
+        Some(path) => clone(path),
+        None => {
+            let local = operator_context(context) ?=> |_| "HostSealRefused"
+            clone(local.state)
+        },
+    }
+    let limit = match action {
+        Recover => 32u64,
+        Install(name: _, rotate: _, encrypted: true) => (secret_crypto.MAX_SECRET_VALUE + 2048) * 2,
+        Install(name: _, rotate: _, encrypted: false) => secret_crypto.MAX_SECRET_VALUE,
+        _ => 0u64,
+    }
+    let mut data = if limit == 0 {
+        b""
+    } else {
+        let _ = vault_io(18, "", b"")?
+        let mut raw: Bytes = list.with_capacity(limit + 1)
+        while list.len(raw) <= limit {
+            match stdin.read(input, mut raw, Never) {
+                Ok(0) => break,
+                Ok(_) => {},
+                Error(_) => {
+                    secret_crypto.zero_bytes(mut raw)
+                    return Error("input stream error")
+                },
+            }
+        }
+        take raw
+    }
+    let result = if (limit > 0 && list.is_empty(data)) || list.len(data) > limit {
+        Error("sealed input is empty or too large")
+    } else {
+        secret_vault.execute(path_name, state == None, action, data, vault_io)
+    }
+    secret_crypto.zero_bytes(mut data)
+    take result
+}
+
+pub fn create_custody(state: String, kind: secret_vault.Custody) -> Result[(), String] waits {
+    secret_vault.create_custody(state, kind, vault_io)
+}
+
+pub fn run_custody(
+    launcher: prepared_run.Launcher,
+    kind: secret_vault.Custody,
+    dirs: List[String],
+    argv: List[String],
+    input: Bytes,
+) -> Result[(u8, Bytes, Bytes), String] waits {
+    let (name, count) = match kind {
+        Checkpoint => ("store_seal", 3u64),
+        Opener(epoch: _) => ("store_open", 4u64),
+    }
+    if list.len(dirs) != count {
+        return Error("HostSealRefused")
+    }
+    secret_vault.deliver_custody(
+        dirs[2],
+        kind,
+        vault_io,
+        scoped fn(take key: Bytes) -> Result[(u8, Bytes, Bytes), String] waits {
+            prepared_run.run_store_custody(launcher, name, dirs, argv, input, take key)
+        },
+    )
+}
