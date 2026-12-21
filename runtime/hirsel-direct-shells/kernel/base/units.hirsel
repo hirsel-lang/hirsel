@@ -36,17 +36,19 @@ fn notify_dispatchers(ctx: u64) noalloc {
 @private_kernel
 fn notify_pool(pool: u64) noalloc {
     rt.fence(SeqCst)
-    // The low bit reserves one wake among the registered sleepers. A
-    // relay can publish several times before the first sleeper runs.
-    let mut idle = rt.atomic_load64(pool + 32, SeqCst)
-    while idle != 0 && (idle & 1) == 0 {
-        let prior = rt.atomic_cas64(pool + 32, idle, idle + 1, SeqCst)
-        if prior == idle {
-            let old = rt.atomic_fetch_add32(pool + 12, 1, Release)
-            wake_one(pool + 12)
-            idle = 0
-        } else {
-            idle = prior
+    if rt.atomic_load64(pool + 56, SeqCst) == 0 {
+        // The low bit reserves one wake among the registered sleepers. A
+        // relay can publish several times before the first sleeper runs.
+        let mut idle = rt.atomic_load64(pool + 32, SeqCst)
+        while idle != 0 && (idle & 1) == 0 {
+            let prior = rt.atomic_cas64(pool + 32, idle, idle + 1, SeqCst)
+            if prior == idle {
+                let old = rt.atomic_fetch_add32(pool + 12, 1, Release)
+                wake_one(pool + 12)
+                idle = 0
+            } else {
+                idle = prior
+            }
         }
     }
 }
@@ -146,7 +148,7 @@ fn dedicated_main(t: u64) -> u64 noalloc {
         if at != 0 {
             park_until(signal, ticket, at)
         }
-        run_one(q)
+        let ran = run_one(q)
     }
     finish_unit(t, 0)
     0
@@ -479,13 +481,16 @@ fn suspend_unit(w: u64, t: u64) noalloc {
     }
     lock(w)
     let claim = rt.atomic_load64(t + 192, Acquire)
-    if deadline == 0 || (claim & (1 << 18)) != 0 {
+    if deadline != 0 && (claim & (1 << 18)) != 0 {
+        deadline = idle_deadline(t + 128, 0xffffffffffffffff)
+    }
+    if deadline == 0 {
         post_unit(w, t, false)
     } else {
         if deadline != 0xffffffffffffffff {
             add_timer(w, t, deadline)
         }
-        rt.atomic_store64(t + 192, (claim ^ (1 << 17)) | (1 << 19), Release)
+        rt.atomic_store64(t + 192, (claim & 0xfffffffffff9ffff) | (1 << 19), Release)
     }
     unlock(w)
 }
@@ -549,10 +554,10 @@ fn run_unit(w: u64, t: u64) noalloc {
     // intact. Return to the inbox and due timers after eight turns.
     let mut budget = 8
     while budget != 0 && rt.load64(q) != 0 {
-        run_one(q)
-        budget = budget - 1
-        if idle_deadline(q, 0xffffffffffffffff) != 0 {
+        if !run_one(q) || idle_deadline(q, 0xffffffffffffffff) != 0 {
             budget = 0
+        } else {
+            budget = budget - 1
         }
     }
     if rt.load64(q) != 0 {
@@ -582,47 +587,23 @@ fn find_unit(w: u64, pool: u64, index: u64, wake: u64) -> u64 noalloc {
 fn ready_after_wake(pool: u64) -> bool noalloc {
     // A cold worker can steal the continuation while the publisher is
     // switching stacks. Let a lone active worker claim a short handoff
-    // first, decay the spin window across consecutive misses so concurrent
-    // producers pay near-zero wait, and immediately restore on any handoff.
+    // first, while bounding the wait and checking host_nanos in small
+    // batches so concurrent producers pay minimal spin overhead.
     let count = rt.load64(pool + 24)
     let map = ready_map(pool)
     let mut bits = rt.atomic_load64(map, Acquire)
-    if bits == 0 {
-        if rt.atomic_load64(pool + 56, Relaxed) != 0 {
-            rt.atomic_store64(pool + 56, 0, Relaxed)
-        }
-    } else if count <= 64
+    if bits != 0
+        && count <= 64
         && (bits & (bits - 1)) == 0
         && (rt.atomic_load64(pool + 32, Acquire) >> 1) + 1 == count {
-        let miss = rt.atomic_load64(pool + 56, Relaxed)
-        let limit = if miss == 0 {
-            4000
-        } else if miss == 1 {
-            2000
-        } else if miss == 2 || miss >= 16 {
-            1000
-        } else {
-            0
-        }
-        if limit == 0 {
-            rt.atomic_store64(pool + 56, miss + 1, Relaxed)
-        } else {
-            let start = host_nanos(1)
-            let mut spins = 0
-            while bits != 0
-                && (bits & (bits - 1)) == 0
-                && (rt.atomic_load64(pool + 32, Acquire) >> 1) + 1 == count
-                && (spins < 16 || host_nanos(1) - start < limit) {
-                bits = rt.atomic_load64(map, Acquire)
-                spins = if spins < 16 { spins + 1 } else { 0 }
-            }
-            if bits == 0 {
-                if miss != 0 {
-                    rt.atomic_store64(pool + 56, 0, Relaxed)
-                }
-            } else if (bits & (bits - 1)) == 0 {
-                rt.atomic_store64(pool + 56, if miss >= 16 { 3 } else { miss + 1 }, Relaxed)
-            }
+        let start = host_nanos(1)
+        let mut spins = 0
+        while bits != 0
+            && (bits & (bits - 1)) == 0
+            && (rt.atomic_load64(pool + 32, Acquire) >> 1) + 1 == count
+            && (spins < 16 || host_nanos(1) - start < 8000) {
+            bits = rt.atomic_load64(map, Acquire)
+            spins = if spins < 16 { spins + 1 } else { 0 }
         }
     }
     bits != 0
@@ -644,6 +625,63 @@ fn worker_main(w: u64) -> u64 noalloc {
             next_unit(w, a.index, wake)
         }
         // @observe if t != 0 { trace_search(w, 0) }
+        if t == 0 && active && rt.load64(wake) == 0xffffffffffffffff {
+            let count = rt.load64(pool + 24)
+            if (rt.atomic_load64(pool + 32, Acquire) >> 1) + 2 <= count
+                && rt.atomic_cas64(pool + 56, 0, 1, SeqCst) == 0 {
+                let map = ready_map(pool)
+                let own_ready = w + rt.offset_of(Worker, ready)
+                let own_injected = w + rt.offset_of(Worker, injected)
+                let start = host_nanos(1)
+                let mut steal_at = 0
+                let mut spins = 0
+                let mut waiting = true
+                while waiting {
+                    if rt.atomic_load64(own_ready, Acquire) != 0
+                        || rt.atomic_load64(own_injected, Acquire) != 0 {
+                        t = next_unit(w, a.index, wake)
+                        waiting = false
+                    } else if rt.atomic_load64(pool + 16, Acquire) != 0
+                        || (rt.atomic_load64(pool + 32, Acquire) >> 1) + 2 > count {
+                        waiting = false
+                    } else {
+                        let bits = rt.atomic_load64(map, Acquire)
+                        if bits != 0 {
+                            if count <= 64 && (bits & (bits - 1)) != 0 {
+                                t = find_unit(w, pool, a.index, wake)
+                                waiting = false
+                            } else if steal_at == 0 {
+                                steal_at = host_nanos(1)
+                            } else if spins == 16 && host_nanos(1) - steal_at >= 8000 {
+                                t = find_unit(w, pool, a.index, wake)
+                                waiting = false
+                            }
+                        } else {
+                            steal_at = 0
+                        }
+                        if waiting {
+                            if spins < 16 {
+                                spins = spins + 1
+                            } else {
+                                spins = 0
+                                if host_nanos(1) - start >= 25000 {
+                                    waiting = false
+                                }
+                            }
+                        }
+                    }
+                }
+                rt.atomic_store64(pool + 56, 0, SeqCst)
+                if t == 0
+                    && (rt.atomic_load64(own_ready, SeqCst) != 0
+                        || rt.atomic_load64(own_injected, SeqCst) != 0) {
+                    t = next_unit(w, a.index, wake)
+                }
+                if rt.atomic_load64(map, SeqCst) != 0 {
+                    notify_pool(pool)
+                }
+            }
+        }
         if t == 0 {
             // Sample before registering so even a wake before the
             // wait syscall obliges a worker to retire the reservation.

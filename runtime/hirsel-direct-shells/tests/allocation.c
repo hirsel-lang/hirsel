@@ -202,9 +202,9 @@ static void verify_extended_bins_and_slabs(void) {
         hirsel_core_free(sec.pointer, n);
     }
 
-    // 2. Extended PageBin classes: 256 KiB, 512 KiB, 1 MiB, 2 MiB (1 MiB + header).
+    // 2. Extended PageBin classes: 256 KiB, 512 KiB, 1 MiB, 2 MiB (+1 page slop).
     // Each bin caches at most 4 mappings; the 5th free must unmap immediately.
-    const size_t bin_sizes[] = {200000, 300000, 700000, 1048576};
+    const size_t bin_sizes[] = {262144, 524288, 1048576, 2097152};
     for (size_t b = 0; b < sizeof(bin_sizes) / sizeof(bin_sizes[0]); ++b) {
         size_t n = bin_sizes[b];
         void *ptrs[5];
