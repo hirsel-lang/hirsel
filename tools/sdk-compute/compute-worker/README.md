@@ -51,8 +51,31 @@ appears as deadline lateness when the worker runs again.
 synchronous `shutdown(machine)` for a live guest, then closes the machine even
 if shutdown throws. A later `receive()` reports `closed`.
 
-To run the Chrome law, generate a TypeScript compute SDK for `tests/fixture`
-with `hirsel sdk ts --target wasm32 --output <sdk> tests/fixture`, then run
-`python3 ../../../core/tools/sdk_compute_chrome.py <sdk>` using the host's Chrome for Testing pair. It
-also loads and opens a copy of the fixture padded past 8 MB on the page's main
-thread, where Chrome refuses a synchronous instance.
+## Run the Chrome law
+
+Set `sdk` to an SDK generated from `tests/fixture` with stateful Compute support.
+It must contain `index.js`, `codec.js` and `compute.wasm`. The current standalone
+compiler cannot generate this stateful SDK. A scalar SDK cannot exercise the worker.
+
+From the repository root, use the matching sandboxed Chrome for Testing pair.
+The driver copy needs read and execute permissions only. The policy pins its
+bytes and limits it to an ephemeral port.
+
+```sh
+browser="$HOME/.local/share/hirsel-browser/current"
+work=target/compute-chrome
+mkdir -p "$work"
+install -m 0500 "$browser/chromedriver" "$work/chromedriver"
+driver="$PWD/$work/chromedriver"
+pin=$(sha256sum "$driver" | cut -d' ' -f1)
+printf 'exec_v1.Policy(profiles: [("chromedriver", Profile(image: "%s", sha256: "%s", argv0: "chromedriver", args: [[Lit("--port=0")]], env: [("HOME", Fixed("%s")), ("PATH", Fixed("/usr/bin:/bin"))], dirs: [("work", "%s")]))])\n' "$driver" "$pin" "$HOME" "$PWD" > "$work/driver.hdata"
+hirsel build tools/ci/compute_chrome --frozen \
+  --grant ReadOnlyDir=tools/sdk-compute/compute-worker --grant "ReadOnlyDir=$sdk" \
+  --grant Args --grant Tasks --grant Clock --grant Stderr --grant Stdout \
+  --grant 'Net=Listen 127.0.0.1/32 0-65535;Connect 127.0.0.1/32 1-65535' \
+  --grant "Exec=$work/driver.hdata chromedriver" -o "$work/gate"
+"$work/gate" "--hirsel-exec=$work/driver.hdata chromedriver" "$(realpath "$browser/chrome")"
+```
+
+The page also opens a copy of the fixture padded past 8 MB on its main thread,
+where Chrome refuses a synchronous instance.

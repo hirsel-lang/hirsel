@@ -1,0 +1,182 @@
+type Asset: shareable + send {
+    path: String,
+    body: Arc[Bytes]
+}
+
+fn padded(wasm: Bytes, index: String) -> Result[(Bytes, String), String] {
+    let marker = "artifactHash = \""
+    let Some((before, rest)) = string.split_once(index, marker) else {
+        return Error("missing SDK artifact hash")
+    }
+    let Some((hash, after)) = string.split_once(rest, "\"") else {
+        return Error("unterminated SDK artifact hash")
+    }
+    if hash != std.sha256.hex(wasm) || string.find(rest, 0, marker) != None {
+        return Error("expected one matching SDK artifact hash")
+    }
+    // A custom section (id 0) containing the name "padding" and 9 MiB of
+    // zeros. The payload is 9437192 bytes, unsigned LEB128 88 80 c0 04.
+    let mut large: Bytes = list.with_capacity(list.len(wasm) + 9437197)
+    list.append(mut large, wasm)
+    list.append(mut large, b"\x00\x88\x80\xc0\x04\x07padding")
+    list.fill(mut large, 9437184, 0u8)
+    let digest = std.sha256.hex(large)
+    Ok((take large, "\(before)\(marker)\(digest)\"\(after)"))
+}
+
+fn read(d: Dir, path: String) -> Result[Bytes, String] waits {
+    let mut data: Bytes = []
+    std.file.read(d, mut data, path) ?=> |_| "cannot read \(path)"
+    Ok(take data)
+}
+
+fn files(worker: Dir, sdk: Dir) -> Result[List[Asset], String] waits {
+    let wasm = read(sdk, "compute.wasm")?
+    let index = read(sdk, "index.js")?
+    let src = string.from_utf8(take index) ?=> |_| "invalid SDK index"
+    let (take large, take js) = padded(wasm, src)?
+    let codec = arc.new(read(sdk, "codec.js")?)
+    Ok([
+        Asset(
+            path: "/",
+            body: arc.new(
+                b"<!doctype html><meta charset=\"utf-8\"><title>Compute worker law</title>",
+            ),
+        ),
+        Asset(path: "/worker.mjs", body: arc.new(read(worker, "index.mjs")?)),
+        Asset(path: "/browser.mjs", body: arc.new(read(worker, "tests/browser.mjs")?)),
+        Asset(path: "/sdk/index.js", body: arc.new(string.into_bytes(take src))),
+        Asset(path: "/sdk/codec.js", body: arc.share(codec)),
+        Asset(path: "/sdk/compute.wasm", body: arc.new(take wasm)),
+        Asset(path: "/large/codec.js", body: take codec),
+        Asset(path: "/large/index.js", body: arc.new(string.into_bytes(take js))),
+        Asset(path: "/large/compute.wasm", body: arc.new(take large)),
+    ])
+}
+
+fn asset(
+    req: std.http.Request,
+    _scratch: Region,
+    mut _out: std.http.Responder,
+    assets: List[Asset],
+) -> Result[std.http.Outcome, std.http.HandlerError] {
+    for f in assets {
+        if std.http.path(req) == string.as_bytes(f.path) {
+            let mut response = std.http.response_shared(200, arc.share(f.body), false)?
+            let mime = if f.path == "/" {
+                b"text/html"
+            } else if string.ends_with(f.path, ".wasm") {
+                b"application/wasm"
+            } else {
+                b"text/javascript"
+            }
+            std.http.header(mut response, b"content-type", take mime)?
+            return Ok(Reply(take response))
+        }
+    }
+    Ok(Reply(std.http.response(404, b"", true)?))
+}
+
+type Server: send {
+    listener: Listener,
+    assets: List[Asset],
+    clock: Clock,
+    tasks: Tasks,
+    err: Stderr,
+    stop: Receiver[u64]
+}
+
+fn serve(take seed: Server) -> Result[(), String] waits {
+    let Server(
+        listener: take listener,
+        assets: take assets,
+        clock,
+        tasks,
+        err,
+        stop: take stop,
+    ) = take seed
+    let mut routes: std.router.Builder[List[Asset]] = std.router.builder()
+    for f in assets {
+        std.router.add(mut routes, "GET", f.path, std.router.raw(asset)) ?=> |_| "duplicate asset"
+    }
+    let router = std.router.build(take routes) ?=> |_| "cannot build routes"
+    let mut cfg = std.http.defaults()
+    cfg.http_max = 16
+    cfg.sockets_max = 16
+    cfg.ip_sockets_max = 16
+    cfg.conns_max = 16
+    std.http.serve_with_stop(
+        Listeners([take listener], None),
+        clock,
+        tasks,
+        err,
+        take cfg,
+        take router,
+        take assets,
+        take stop,
+    )
+        ?=> |_| "asset server failed"
+    Ok(())
+}
+
+fn run(
+    worker: Dir,
+    sdk: Dir,
+    argv: Args,
+    net: Net,
+    c: Clock,
+    tasks: Tasks,
+    err: Stderr,
+    x: Exec,
+) -> Result[String, String] waits {
+    let Some(chrome) = args.get(argv, 0) else {
+        return Error("expected Chrome binary path")
+    }
+    let assets = files(worker, sdk)?
+    let (
+        take listener,
+        address,
+    ) = host.listen(net, std.net.localhost(0), 16) ?=> |_| "cannot listen"
+    let (send, stop): (Sender[u64], Receiver[u64]) = channel.new(1)
+    let server = task.spawn(
+        tasks,
+        bytes 134217728,
+        Server(
+            listener: take listener,
+            assets: take assets,
+            clock: c,
+            tasks: tasks,
+            err: err,
+            stop: take stop,
+        ),
+        serve,
+    )
+    let result1 = browser(x, net, c, chrome, address.port)
+    let _ = channel.send(send, std.clock.deadline_after_ms(host.mono_ns(c), 2000))
+    let served = task.join(take server) ?=> |_| "asset server task failed"
+    served?
+    result1
+}
+
+pub fn main(
+    worker: Dir,
+    sdk: Dir,
+    argv: Args,
+    net: Net,
+    c: Clock,
+    tasks: Tasks,
+    err: Stderr,
+    out: Stdout,
+    x: Exec,
+) -> Result[(), Exit] waits {
+    match run(worker, sdk, argv, net, c, tasks, err, x) {
+        Ok(s) => {
+            stdout.write_line(out, s) ?=> |_| Exit(status: 1)
+            Ok(())
+        },
+        Error(why) => {
+            let _ = stderr.write_line(err, why)
+            Error(Exit(status: 1))
+        },
+    }
+}
