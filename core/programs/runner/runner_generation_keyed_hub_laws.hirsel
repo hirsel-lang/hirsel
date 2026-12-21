@@ -1571,3 +1571,594 @@ fn continuity_stage_declines() -> Result[(), ()] {
     }
     Ok(())
 }
+
+// Internal Runner/Place regression & perf control (not a flagship benchmark or app policy):
+// two subscribed tabs, a lost committed reply past the server, a competing overwrite,
+// an idempotent retry of the original claim, and a compatible live edit that lowers
+// the write limit without resetting live subscriptions.
+type TwoTabTables: shareable + send {
+    state: store.Table[u64, u64],
+    meta: store.Table[u64, u64],
+    events: store.Table[u64, u64],
+}
+
+type TwoTabWrite: codec {
+    value: u64,
+}
+
+type TwoTabReceipt: codec {
+    written: u64,
+    seq: u64,
+}
+
+type TwoTabView: codec {
+    current: u64,
+    events: u64,
+    limit: u64,
+}
+
+fn two_tab_schema(mut decl: store.Declare) -> Result[TwoTabTables, store.Error] {
+    let state_decl = store.declare_table_with(
+        mut decl,
+        "two_tab_state",
+        std.codec.key_u64(),
+        std.codec.of_u64(),
+    )?
+    let meta_decl = store.declare_table_with(
+        mut decl,
+        "two_tab_meta",
+        std.codec.key_u64(),
+        std.codec.of_u64(),
+    )?
+    let events_decl = store.declare_table_with(
+        mut decl,
+        "two_tab_events",
+        std.codec.key_u64(),
+        std.codec.of_u64(),
+    )?
+    let state = store.finish(mut decl, take state_decl)?
+    let meta = store.finish(mut decl, take meta_decl)?
+    let events = store.finish(mut decl, take events_decl)?
+    Ok(TwoTabTables(state, meta, events))
+}
+
+fn two_tab_write_def(_arg: TwoTabWrite) -> Result[TwoTabReceipt, u64] {
+    Error(0u64)
+}
+
+fn two_tab_view_def(_arg: u32) -> TwoTabView {
+    TwoTabView(current: 0u64, events: 0u64, limit: 0u64)
+}
+
+fn two_tab_write_with_limit(
+    mut tx: store.Tx,
+    h: TwoTabTables,
+    _caller: Caller,
+    take input: TwoTabWrite,
+    limit: u64,
+) -> Result[TwoTabReceipt, u64] {
+    if input.value > limit {
+        return Error(limit)
+    }
+    let prev = match result.unwrap(store.fetch(tx, h.meta, 0u64)) {
+        Some(n) => n,
+        None => 0u64,
+    }
+    let seq = prev + 1u64
+    result.unwrap(store.put(mut tx, h.state, 0u64, input.value))
+    result.unwrap(store.put(mut tx, h.meta, 0u64, seq))
+    result.unwrap(store.put(mut tx, h.events, seq, input.value))
+    Ok(TwoTabReceipt(written: input.value, seq))
+}
+
+fn two_tab_view_with_limit(
+    tx: store.Tx,
+    h: TwoTabTables,
+    _caller: Caller,
+    take _arg: u32,
+    limit: u64,
+) -> Result[Answer[TwoTabView], Capacity] {
+    let current = match result.unwrap(store.fetch(tx, h.state, 0u64)) {
+        Some(n) => n,
+        None => 0u64,
+    }
+    let events = match result.unwrap(store.fetch(tx, h.meta, 0u64)) {
+        Some(n) => n,
+        None => 0u64,
+    }
+    Ok(Answer(value: TwoTabView(current, events, limit), covers: covers()))
+}
+
+fn two_tab_register(
+    mut reg: Registry[(), TwoTabTables],
+    limit: u64,
+    reads: Reads,
+) -> Result[(), RegisterError] {
+    transact_via_recovered(
+        mut reg,
+        two_tab_write_def,
+        limit,
+        two_tab_write_with_limit,
+        65536u64,
+        DEFAULT_STEPS,
+    )?
+    let write_key = http_law_key(reg.t.exported[0u64])
+    let mut fields: List[FieldSource] = list.with_capacity(1u64)
+    list.push(mut fields, FieldSource(field: "value", source: Body))
+    let binding = HttpBinding(
+        op: string.from("set_value"),
+        method: Post,
+        path: string.from("/set"),
+        entry: take write_key,
+        fields: take fields,
+        mode: Keyed,
+        ok_status: 200u16,
+        error_status: 422u16,
+        body_max: 1024u64,
+        arg_max: 65536u64,
+        deadline_ms: 1000u64,
+        steps: DEFAULT_STEPS,
+    )
+    bind_keyed(
+        mut reg,
+        take binding,
+        KeyedRule(
+            claim: keyed_http_law_claim(),
+            retention_ms: 60000u64,
+            keys_max: 8u64,
+            principal_keys_max: 8u64,
+        ),
+    )?
+    register_query(
+        mut reg,
+        two_tab_view_def,
+        limit,
+        two_tab_view_with_limit,
+        true,
+        slots(),
+        store.copy_env,
+        65536u64,
+        DEFAULT_STEPS,
+        reads,
+        None,
+    )
+}
+
+fn two_tab_gen1(mut reg: Registry[(), TwoTabTables]) -> Result[(), RegisterError] {
+    two_tab_register(mut reg, 100u64, Primary)
+}
+
+fn two_tab_gen2(mut reg: Registry[(), TwoTabTables]) -> Result[(), RegisterError] {
+    two_tab_register(mut reg, 50u64, Follower(250u64))
+}
+
+fn two_tab_request(
+    entry: Bytes,
+    id: u64,
+    value: u64,
+    take claim_key: Bytes,
+    deadline: u64,
+    take relay: Sender[RelayEvent],
+) -> Request {
+    let mut raw: Bytes = list.new()
+    let inputs: std.codec.Codec[TwoTabWrite] = std.codec.of()
+    result.unwrap(std.codec.encode(inputs, mut raw, TwoTabWrite(value)))
+    Request(
+        flight: flight_dispatched(None),
+        caller: store.Caller(issuer: 7u8, subject: b"tab"),
+        stream: list.new(),
+        stream_id: store.StreamId(t: 0, n: 0),
+        p: 0,
+        key: b"set_value",
+        ordinal: None,
+        digest: store.request_digest(entry, raw),
+        arg: take raw,
+        deadline,
+        claim: Some(take claim_key),
+        origin: Relayed(RelayRecipient(
+            to: take relay,
+            position: id,
+            backing: list.with_capacity(65536),
+            session: None,
+        )),
+        live: latest.new(arc.new(HeadLife(active: true))),
+        identity: latest.new(arc.new(OwnerNumber(number: 0))),
+        seed: None,
+        activation: None,
+    )
+}
+
+fn two_tab_decode_reply(
+    c: Clock,
+    inbox: Receiver[RelayEvent],
+    expected_id: u64,
+    expected_replay: bool,
+) -> Result[TwoTabReceipt, u64] waits {
+    let deadline = std.clock.deadline_after_ms(host.mono_ns(c), 5000u64)
+    let RelayTold(
+        id,
+        take answer,
+    ) = result.unwrap(channel.receive_until(inbox, At(c, deadline))) else {
+        fail("missing two-tab relay delivery")
+    }
+    assert(id == expected_id && answer.replayed == expected_replay)
+    let outcome_codec: std.codec.Codec[Outcome] = std.codec.of()
+    let Returned(raw) = result.unwrap(std.codec.decode(outcome_codec, answer.payload)) else {
+        fail("two-tab keyed op did not return a reply")
+    }
+    let reply_codec: std.codec.Codec[Result[TwoTabReceipt, u64]] = std.codec.of()
+    result.unwrap(std.codec.decode(reply_codec, raw))
+}
+
+fn two_tab_expect_view(
+    c: Clock,
+    from: Receiver[WireEvent],
+    sub: u32,
+    want_current: u64,
+    want_events: u64,
+    want_limit: u64,
+) waits {
+    let view_codec: std.codec.Codec[TwoTabView] = std.codec.of()
+    let deadline = std.clock.deadline_after_ms(host.mono_ns(c), 5000u64)
+    loop {
+        let Notice(
+            e: take e,
+        ) = publisher_notice(result.unwrap(channel.receive_until(from, At(c, deadline))))
+        if let Updated(Update(version: _, content: Some(take owe), outcomes: _, ..)) = take e {
+            if let Reset(_) = owe.body {
+                fail("compatible edit or write must not reset a live tab subscription")
+            }
+            let content = owe_content_view(owe)
+            if list.len(content.ended) != 0u64 {
+                fail("live tab subscription ended unexpectedly")
+            }
+            for i in 0 .. list.len(content.groups) {
+                let raw = match unpack_group(content.groups[i]) {
+                    Complete(group_sub, take value, _, _) => {
+                        if group_sub != sub {
+                            continue
+                        }
+                        take value
+                    },
+                    Delta(group_sub, Some(take value), _, _, _) => {
+                        if group_sub != sub {
+                            continue
+                        }
+                        take value
+                    },
+                    Delta(_, None, _, _, _) => continue,
+                }
+                let got = result.unwrap(std.codec.decode(view_codec, raw))
+                assert(
+                    got.current == want_current
+                        && got.events == want_events
+                        && got.limit == want_limit,
+                )
+                return ()
+            }
+        }
+    }
+}
+
+fn two_tab_switch(
+    mut hd: Head[(), TwoTabTables],
+    control: HeadDrain,
+    take publisher_generations: Sender[Box[PublisherGeneration[(), TwoTabTables]]],
+    place: StaticFn[fn(mut Registry[(), TwoTabTables]) -> Result[(), RegisterError]],
+) waits {
+    let n = HTTP_LAW_PLACE_BYTES
+    let (version, take prior) = result.unwrap(latest_release(hd.db))
+    let (
+        take registry,
+        take description,
+        take record,
+    ) = result.unwrap(stage_resident(place, control.clock, two_tab_schema, n, continuity_image()))
+    let (
+        answer,
+        verdict,
+    ): (
+        Sender[Result[u64, GenerationRefusal]],
+        Receiver[Result[u64, GenerationRefusal]],
+    ) = channel.new(1)
+    let (publish, published): (Sender[Sender[()]], Receiver[Sender[()]]) = channel.new(1)
+    let (
+        send,
+        staged,
+    ): (
+        Sender[Box[StagedGeneration[(), TwoTabTables]]],
+        Receiver[Box[StagedGeneration[(), TwoTabTables]]],
+    ) = channel.new(1)
+    let ports: Generations[
+        (),
+        TwoTabTables,
+        (),
+    ] = Generations(
+        staged: take staged,
+        publisher: take publisher_generations,
+        serving: 0,
+        http: None,
+        http_claims: None,
+    )
+    let candidate = StagedGeneration(
+        http_seed: http_seed(registry, arc.new(b""), None),
+        stamp: result.unwrap(generation_stamp(registry, n, registry_bytes(32, 29u8))),
+        head: take registry,
+        publisher: result.unwrap(placed(place, n)),
+        sessions: None,
+        grants: None,
+        handle: 0u64,
+        expected: store.identity_words(hd.db),
+        activation: version,
+        predecessor: clone(prior.binding),
+        fates: places.Fates(all: Some(Release), entries: list.new()),
+        description: clone(description),
+        record: take record,
+        generation: [0u8; 32],
+        deadline: std.clock.deadline_after_ms(host.mono_ns(control.clock), 5000),
+        answer: take answer,
+        published: take published,
+    )
+    result.unwrap(channel.send(send, box.new(take candidate)))
+    let mut state = head_loop(0)
+    let mut pending: Option[Box[StagedGeneration[(), TwoTabTables]]] = None
+    stage_generation(mut hd, mut state, control, ports, mut pending)
+    assert(option.is_some(state.pause) && option.is_some(pending))
+    let peer = task.spawn(
+        control.tasks,
+        bytes 1048576,
+        (take verdict, take description, take publish, None),
+        continuity_host,
+    )
+    while option.is_some(pending) {
+        result.unwrap(switch_generation(mut hd, mut state, control, ports, mut pending))
+    }
+    let PlaceStaged(at, _) = result.unwrap(task.join(take peer)) else {
+        fail("compatible edit failed to stage")
+    }
+    assert(at > version && at == result.unwrap(activation_version(hd.db)))
+}
+
+@test
+fn two_tab_lost_reply_overwrite_and_compatible_edit_control(
+    d: Dir,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+    trace_sink: Telemetry,
+) -> Result[(), ()] waits {
+    let (time, _hand) = provide.clock(0, 100)
+    let mut name = string.with_capacity(host.TEMP_NAME_SPARE_BYTES)
+    let dir = result.unwrap(host.mkdtemp(d, mut name))
+    let mut sizes = store.default_settings()
+    sizes.resident_limit = Some(268435456)
+    sizes.shared_cache_bytes = Some(33554432)
+    let options = store.writer_opening(Directory, 2147483648, sizes)
+    let n = HTTP_LAW_PLACE_BYTES
+    let mut db = result.unwrap(store.open(tasks, dir, time, r, options))
+    let (
+        take reg,
+        take h,
+        _,
+    ) = result
+        .unwrap(head_prepare(
+        mut db,
+        Install(fate.none()),
+        false,
+        two_tab_gen1,
+        two_tab_schema,
+        n,
+        tasks,
+    ))
+    let write_entry = http_law_key(reg.t.exported[0u64])
+    let view_entry = http_law_key(reg.t.exported[1u64])
+    let recovery = result.unwrap(startup_claims(mut db, reg, operator.defaults()))
+    let Mailbox(
+        to: take pub_to,
+        from: take pub_from,
+        rounds: take rounds,
+    ) = result.unwrap(mailbox(64u64, RowsOnly))
+    let (
+        ready_to,
+        ready_from,
+    ): (Sender[Option[RegisterError]], Receiver[Option[RegisterError]]) = channel.new(1u64)
+    let (
+        gen_to,
+        gen_from,
+    ): (
+        Sender[Box[PublisherGeneration[(), TwoTabTables]]],
+        PublisherGenerations[(), TwoTabTables],
+    ) = channel.new(4u64)
+    let base = store.snapshot(db)
+    let reader = result.unwrap(store.reader(db))
+    let pub_task = task.spawn(
+        tasks,
+        bytes 8388608u64,
+        Publish(
+            registration: result.unwrap(placed(two_tab_gen1, n)),
+            staging: Some(n),
+            h: arc.new(clone(h)),
+            read_handle: take reader,
+            base: RowsAt(take base),
+            from: take pub_from,
+            rounds: take rounds,
+            ready: take ready_to,
+            generations: Some(take gen_from),
+            waker: None,
+        ),
+        publish,
+    )
+    if let Ok(None) = channel.receive(ready_from) {} else {
+        fail("two-tab publisher did not start")
+    }
+    let mut hd: Head[
+        (),
+        TwoTabTables,
+    ] = Head(
+        publisher_funded: store.reader_pins_active(db),
+        db: take db,
+        publish_images: true,
+        anonymous: anonymous_streams(),
+        r: take reg,
+        h: arc.new(take h),
+        out: share_post(pub_to),
+        busy: map.new(),
+        waiting: list.new(),
+        group: list.new(),
+        last: None,
+        held: list.new(),
+        wakes: false,
+        minted: 0,
+        ports: head_ports(),
+        cut: false,
+        trigger_drive: None,
+        parked: list.new(),
+        recovery: take recovery,
+        session: None,
+        desk: no_desk(),
+        upkeep: upkeep(operator.upkeep_defaults()),
+        tel: head_telemetry(trace_sink, r, 1000000),
+    )
+    let (head_sink, _head_events): (Sender[HeadInput], Receiver[HeadInput]) = channel.new(4)
+    let control = option
+        .unwrap(owned_law_drain(c, tasks, head_sink, standalone_fields(launch_env())))
+
+    // Subscribe Tab 1 and Tab 2 to the live view.
+    let (tab1_to, tab1_from): (Sender[WireEvent], Receiver[WireEvent]) = channel.new(32u64)
+    let (tab2_to, tab2_from): (Sender[WireEvent], Receiver[WireEvent]) = channel.new(32u64)
+    let tab1 = join_as(pub_to, wire_port(take tab1_to), None)
+    let tab2 = join_as(pub_to, wire_port(take tab2_to), None)
+    result
+        .unwrap(send_input(
+        pub_to,
+        Subscribed(tab1, 1u32, law_caller(tab1), clone(view_entry), no_arg()),
+    ))
+    result
+        .unwrap(send_input(
+        pub_to,
+        Subscribed(tab2, 1u32, law_caller(tab2), clone(view_entry), no_arg()),
+    ))
+    two_tab_expect_view(c, tab1_from, 1u32, 0u64, 0u64, 100u64)
+    two_tab_expect_view(c, tab2_from, 1u32, 0u64, 0u64, 100u64)
+
+    // (a) Tab 1 submits keyed write A = 10; its reply transport drops past the server.
+    let (lost_to, lost_from): (Sender[RelayEvent], Receiver[RelayEvent]) = channel.new(1u64)
+    drop(take lost_from)
+    result
+        .unwrap(begin_keyed_request(
+        mut hd,
+        two_tab_request(clone(write_entry), 1u64, 10u64, b"claim-a", 90000000u64, take lost_to),
+    ))
+    result.unwrap(gate(mut hd))
+    two_tab_expect_view(c, tab1_from, 1u32, 10u64, 1u64, 100u64)
+    two_tab_expect_view(c, tab2_from, 1u32, 10u64, 1u64, 100u64)
+
+    // Competing overwrite from Tab 2: keyed write B = 20.
+    let (
+        tab2_reply_to,
+        tab2_reply_from,
+    ): (Sender[RelayEvent], Receiver[RelayEvent]) = channel.new(4u64)
+    result
+        .unwrap(begin_keyed_request(
+        mut hd,
+        two_tab_request(
+            clone(write_entry),
+            2u64,
+            20u64,
+            b"claim-b",
+            90000000u64,
+            channel.sender(tab2_reply_to),
+        ),
+    ))
+    result.unwrap(gate(mut hd))
+    let Ok(b_receipt) = two_tab_decode_reply(c, tab2_reply_from, 2u64, false) else {
+        fail("competing write B failed")
+    }
+    assert(b_receipt.written == 20u64 && b_receipt.seq == 2u64)
+    two_tab_expect_view(c, tab1_from, 1u32, 20u64, 2u64, 100u64)
+    two_tab_expect_view(c, tab2_from, 1u32, 20u64, 2u64, 100u64)
+    let version_after_b = store.version(store.snapshot(hd.db))
+
+    // (b) Tab 1 retries its original claim for A = 10: reconciles A's receipt, preserves B, no new event.
+    let (
+        tab1_retry_to,
+        tab1_retry_from,
+    ): (Sender[RelayEvent], Receiver[RelayEvent]) = channel.new(4u64)
+    result
+        .unwrap(begin_keyed_request(
+        mut hd,
+        two_tab_request(
+            clone(write_entry),
+            3u64,
+            10u64,
+            b"claim-a",
+            90000000u64,
+            channel.sender(tab1_retry_to),
+        ),
+    ))
+    result.unwrap(gate(mut hd))
+    let Ok(a_replayed) = two_tab_decode_reply(c, tab1_retry_from, 3u64, true) else {
+        fail("original retry did not reconcile A receipt")
+    }
+    assert(a_replayed.written == 10u64 && a_replayed.seq == 1u64)
+    assert(store.version(store.snapshot(hd.db)) == version_after_b)
+    let snap_b = store.snapshot(hd.db)
+    let rd = result.unwrap(store.reader(hd.db))
+    assert(option.unwrap(result.unwrap(store.get(rd, snap_b, hd.h.state, 0u64))) == 20u64)
+    assert(option.unwrap(result.unwrap(store.get(rd, snap_b, hd.h.meta, 0u64))) == 2u64)
+    assert(option.is_none(result.unwrap(store.get(rd, snap_b, hd.h.events, 3u64))))
+
+    // (c) Compatible live edit lowers limit from 100 -> 50; live queries observe limit 50 without reset.
+    two_tab_switch(mut hd, control, take gen_to, two_tab_gen2)
+    two_tab_expect_view(c, tab1_from, 1u32, 20u64, 2u64, 50u64)
+    two_tab_expect_view(c, tab2_from, 1u32, 20u64, 2u64, 50u64)
+
+    // (d) Fresh call with value = 75 (> 50, would pass Gen 1) rejects under the new limit;
+    // original claim-a retry across the edit still replays A's receipt with no new event.
+    result
+        .unwrap(begin_keyed_request(
+        mut hd,
+        two_tab_request(
+            clone(write_entry),
+            4u64,
+            75u64,
+            b"claim-c",
+            90000000u64,
+            channel.sender(tab2_reply_to),
+        ),
+    ))
+    result.unwrap(gate(mut hd))
+    let Error(rejected_limit) = two_tab_decode_reply(c, tab2_reply_from, 4u64, false) else {
+        fail("fresh call above new limit was not rejected")
+    }
+    assert(rejected_limit == 50u64)
+
+    result
+        .unwrap(begin_keyed_request(
+        mut hd,
+        two_tab_request(
+            clone(write_entry),
+            5u64,
+            10u64,
+            b"claim-a",
+            90000000u64,
+            channel.sender(tab1_retry_to),
+        ),
+    ))
+    result.unwrap(gate(mut hd))
+    let Ok(a_after_edit) = two_tab_decode_reply(c, tab1_retry_from, 5u64, true) else {
+        fail("claim-a replay failed after compatible edit")
+    }
+    assert(a_after_edit.written == 10u64 && a_after_edit.seq == 1u64)
+
+    let snap_final = store.snapshot(hd.db)
+    assert(option.unwrap(result.unwrap(store.get(rd, snap_final, hd.h.state, 0u64))) == 20u64)
+    assert(option.unwrap(result.unwrap(store.get(rd, snap_final, hd.h.meta, 0u64))) == 2u64)
+    assert(option.is_none(result.unwrap(store.get(rd, snap_final, hd.h.events, 3u64))))
+
+    result.unwrap(send_input(pub_to, Halt))
+    let _ = task.join(take pub_task)
+    let Head(db: take finished, ..) = take hd
+    result.unwrap(store.close(take finished))
+    result.unwrap(std.dir.remove_all(d, name))
+    Ok(())
+}
