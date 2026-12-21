@@ -32,11 +32,12 @@ Persisting a commit covers its entire object closure. Rename replaces the
 whole ref and releases the lock. File sync protects the bytes and parent
 sync protects the name. An unsynced rename may survive or disappear.
 The check allows one process interruption and one power loss in either
-order, including loss of a reply. An orphaned lock can block all progress.
+order, including loss of a reply. A rollback can recover the lock creation without its rename.
+An orphaned lock can block all progress.
 A retry observing its intended ID syncs the parent before success.
 The old ID permits another attempt and a different ID means conflict.
 
-The four initial states reach 1,081 distinct states at depth 19.
+The four initial states reach 1,085 distinct states at depth 19.
 The model checks safety only. It excludes unrelated ref mutations,
 change-away-and-back detection, object collection and multi-ref updates.
 The durability assumptions require separate filesystem checks.
@@ -60,3 +61,15 @@ A disabled operation keeps its place in the trace and omits its effect.
 | Parent | stage, Rename, SyncParent, Reply | Acknowledged. Base is still the durable ref. |
 | Recovery | stage, Rename, Interrupt, Reconcile, SyncParent, Reply | Acknowledged. Seeing A after restart did not make it durable. |
 | Blind | stage, Rename, PowerLoss keeping A, Reconcile, Acquire, Check | Reconciled. Repeating the conditional write reported a conflict with A's own commit. |
+
+## Filesystem replay
+
+Run the schedules on isolated `std.sim.fs` mounts with a Tasks grant.
+The loose SHA-1 and SHA-256 fixtures contain a commit, tree and blob per
+proposal. The laws issue the host operations directly and check the ref,
+lock and exact object bytes on the reopened mount. They exercise the
+filesystem assumptions independently of any Git client.
+
+```sh
+HIRSEL_MAX_JOBS=2 hirsel test proofs/git/replay --all --libraries core -j 2 --test-timeout 300 --grant Tasks --filter local/git_replay@0/publication/
+```

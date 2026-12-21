@@ -1,0 +1,130 @@
+fn stage(refs: Dir, proposal: Snapshot) waits {
+    let mut lock = result.unwrap(host.open(refs, "topic.lock", CreateNew))
+    result.unwrap(host.write(mut lock, line(proposal)))
+    result.unwrap(host.sync(mut lock))
+    result.unwrap(host.close(take lock))
+}
+
+@test
+fn competing_lock_and_stale_reader(tasks: Tasks) -> Result[(), ()] waits {
+    let (clock, hand) = provide.clock(0, 0)
+    for wide in [false, true] {
+        let (repo, disk) = std.sim.fs.mount(tasks, clock, std.sim.fs.new(), 65536, bytes 4194304)
+        let base = snapshot(wide, b"old")
+        let a = snapshot(wide, b"one")
+        let b = snapshot(wide, b"two")
+        let first = setup(repo, wide, base)
+        let second = result.unwrap(host.open_dir(repo, "refs/proposals"))
+        save(repo, a)
+        save(repo, b)
+        let expected = stored(second, "topic")
+        stage(first, a)
+        let Error(Exists) = host.open(second, "topic.lock", CreateNew) else {
+            fail("second writer acquired the occupied proposal lock")
+        }
+        assert(stored(second, "topic.lock") == line(a))
+        assert(expected == line(base) && stored(first, "topic") == expected)
+        result.unwrap(host.rename(first, "topic.lock", "topic"))
+        result.unwrap(host.sync_dir(first))
+        let lock = result.unwrap(host.open(second, "topic.lock", CreateNew))
+        let observed = stored(second, "topic")
+        assert(observed != expected && observed == line(a))
+        result.unwrap(host.close(take lock))
+        result.unwrap(host.remove(second, "topic.lock"))
+        assert(stored(first, "topic") == line(a))
+        intact(repo, a)
+        intact(repo, b)
+        let _ = result.unwrap(task.join(take disk))
+    }
+    drop(take hand)
+    Ok(())
+}
+
+type Cut: key = BeforeRename | AfterRename | AfterSync | Reconciled
+
+fn interrupt(tasks: Tasks, c: Clock, wide: bool, cut: Cut, words: List[u64], new_ref: bool) waits {
+    let (repo, disk) = std.sim.fs.mount(tasks, c, std.sim.fs.new(), 65536, bytes 4194304)
+    let base = snapshot(wide, b"before")
+    let next = snapshot(wide, b"after")
+    let refs = setup(repo, wide, base)
+    save(repo, next)
+    stage(refs, next)
+    assert(stored(refs, "topic") == line(base))
+    if cut != BeforeRename {
+        result.unwrap(host.rename(refs, "topic.lock", "topic"))
+        assert(stored(refs, "topic") == line(next))
+    }
+    if cut == AfterSync {
+        result.unwrap(host.sync_dir(refs))
+    }
+    let server = if cut == Reconciled {
+        let image = result.unwrap(task.join(take disk))
+        let (again, restarted) = std.sim.fs.mount(tasks, c, take image, 65536, bytes 4194304)
+        let reopened = result.unwrap(host.open_dir(again, "refs/proposals"))
+        assert(stored(reopened, "topic") == line(next))
+        result.unwrap(host.sync_dir(reopened))
+        take restarted
+    } else {
+        take disk
+    }
+    let plan = std.sim.world.plan_from(std.sim.world.Script(tail: None, streams: [clone(words)]), 0)
+    let image = result.unwrap(std.sim.fs.power_cut(take server, take plan))
+    let (fresh, reader) = std.sim.fs.mount(tasks, c, take image, 65536, bytes 4194304)
+    let observed = stored(fresh, "refs/proposals/topic")
+    if new_ref {
+        assert(observed == line(next))
+        let Error(NotFound) = host.stat(fresh, "refs/proposals/topic.lock") else {
+            fail("recovered rename retained its source")
+        }
+    } else {
+        assert(observed == line(base))
+    }
+    intact(fresh, base)
+    intact(fresh, next)
+    let _ = result.unwrap(task.join(take reader))
+}
+
+@test
+fn publication_power_cuts(tasks: Tasks) -> Result[(), ()] waits {
+    let (clock, hand) = provide.clock(0, 0)
+    let all: List[u64] = [0xffffffffffffffff, 0x8000000000000000]
+    for wide in [false, true] {
+        interrupt(tasks, clock, wide, BeforeRename, all, false)
+        interrupt(tasks, clock, wide, AfterRename, [0u64], false)
+        interrupt(tasks, clock, wide, AfterRename, all, true)
+        interrupt(tasks, clock, wide, AfterSync, [0u64], true)
+        interrupt(tasks, clock, wide, Reconciled, [0u64], true)
+    }
+    drop(take hand)
+    Ok(())
+}
+
+@test
+fn rollback_can_leave_the_lock_busy(tasks: Tasks) -> Result[(), ()] waits {
+    let (clock, hand) = provide.clock(0, 0)
+    let (repo, disk) = std.sim.fs.mount(tasks, clock, std.sim.fs.new(), 65536, bytes 4194304)
+    let base = snapshot(false, b"before")
+    let next = snapshot(false, b"after")
+    let refs = setup(repo, false, base)
+    save(repo, next)
+    stage(refs, next)
+    result.unwrap(host.rename(refs, "topic.lock", "topic"))
+    // Keep the lock creation and discard the rename as one indivisible name change.
+    let all = 0xffffffffffffffffu64
+    let plan = std.sim.world.plan_from(
+        std.sim.world.Script(tail: None, streams: [[all, all, all, 0u64]]),
+        0,
+    )
+    let image = result.unwrap(std.sim.fs.power_cut(take disk, take plan))
+    let (fresh, reader) = std.sim.fs.mount(tasks, clock, take image, 65536, bytes 4194304)
+    let recovered = result.unwrap(host.open_dir(fresh, "refs/proposals"))
+    assert(stored(recovered, "topic") == line(base))
+    let Error(Exists) = host.open(recovered, "topic.lock", CreateNew) else {
+        fail("lost the surviving lock on retry")
+    }
+    assert(stored(recovered, "topic.lock") == line(next))
+    intact(fresh, next)
+    let _ = result.unwrap(task.join(take reader))
+    drop(take hand)
+    Ok(())
+}

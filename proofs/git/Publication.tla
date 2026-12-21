@@ -73,7 +73,7 @@ PowerLoss ==
     /\ \E name \in {durable, ref} :
         /\ ref' = IF name \in synced THEN name ELSE "partial"
         /\ durable' = ref'
-    /\ lock' \in SUBSET lock
+        /\ lock' \in (SUBSET lock) \cup (IF name # ref THEN {{ref}} ELSE {})
     /\ pc' = [w \in Writers |-> IF pc[w] \in Terminal \cup {"new"} THEN pc[w] ELSE "uncertain"]
     /\ UNCHANGED <<objects, synced, expected, lost, stale>>
 
