@@ -53,13 +53,16 @@ pub fn read_compute_transport_settings(
     std.data.decode(witness, input, limits)
 }
 
-pub type ComputeTransportError = ControlSlack | IdleTime | Transport(quic.QuicError)
+pub type ComputeTransportError = Members | ControlSlack | IdleTime | Transport(quic.QuicError)
 
 /// `members` must be at least 2.
 pub fn bind_compute_transport(
     cfg: ComputeTransportSettings,
     members: u64,
 ) -> Result[ComputeTransportPolicy, ComputeTransportError] {
+    if members < 2 {
+        return Error(Members)
+    }
     let control_slack_ms = transport_setting(cfg.control_slack_ms, 50u32)
     if control_slack_ms == 0 {
         return Error(ControlSlack)
@@ -122,6 +125,9 @@ fn compute_burst(
     ingress: u64,
     incoming: u64,
 ) -> Result[u64, ComputeRateRefusal] noalloc {
+    if incoming == 0 {
+        return Error(BurstRange)
+    }
     let ms: u64 = int.widen(slack_ms)
     // Divide the ingress share only in the final quotient so the cap has one floor.
     if egress <= ingress / incoming {
@@ -310,11 +316,19 @@ type ComputeLink {
     pending: bool,
 }
 
+type ComputeReadCursor = KindByte | Length(u64, u64) | Body(u64)
+
+type ComputeFraming {
+    send_kind: bool,
+    cursor: ComputeReadCursor,
+}
+
 type ComputeLinks {
     policy: ComputeTransportPolicy,
     funded: bool,
     packet_bytes: u16,
     links: Map[u64, ComputeLink],
+    framing: Map[u64, Map[quic.StreamId, ComputeFraming]],
     last_generation: u64,
     retry: Map[u64, u64],
     refused: Map[u64, ComputeRateRefusal],
@@ -341,6 +355,7 @@ fn compute_links(policy: ComputeTransportPolicy, funded: bool, packet_bytes: u16
         funded,
         packet_bytes,
         links: map.new(),
+        framing: map.new(),
         last_generation: 0,
         retry: map.new(),
         refused: map.new(),
@@ -415,7 +430,38 @@ pub fn compute_open(
     generation: u64,
 ) -> Result[quic.StreamId, LinkError] {
     let link = ready_compute(h, node, generation)?
-    Ok(quic.open(mut h.ep, link.handle, true) ?=> |e| Transport(e))
+    let s = quic.open(mut h.ep, link.handle, true) ?=> |e| Transport(e)
+    set_framing(mut h.compute, node, s, ComputeFraming(send_kind: true, cursor: Length(0, 0)))
+    Ok(s)
+}
+
+fn set_framing(mut links: ComputeLinks, node: u64, s: quic.StreamId, frame: ComputeFraming) {
+    let _ = map.update(
+        mut links.framing,
+        node,
+        scoped fn(mut streams: Map[quic.StreamId, ComputeFraming]) {
+            map.insert(mut streams, s, frame)
+        },
+    )
+}
+
+fn end_framing(mut links: ComputeLinks, node: u64, s: quic.StreamId) {
+    let _ = map.update(
+        mut links.framing,
+        node,
+        scoped fn(mut streams: Map[quic.StreamId, ComputeFraming]) {
+            let _ = map.remove(mut streams, s)
+        },
+    )
+}
+
+fn framing(links: ComputeLinks, node: u64, s: quic.StreamId) -> Result[ComputeFraming, LinkError] {
+    if let Some(streams) = map.get(links.framing, node) {
+        if let Some(f) = map.get(streams, s) {
+            return Ok(f)
+        }
+    }
+    Error(Transport(UnknownStream))
 }
 
 pub fn compute_send(
@@ -426,9 +472,29 @@ pub fn compute_send(
     take frame: Bytes,
 ) -> Result[(), LinkError] {
     let link = ready_compute(h, node, generation)?
+    let mut f = framing(h.compute, node, s)?
+    let at = if f.send_kind {
+        1u64
+    } else {
+        0u64
+    }
+    if list.len(frame) < at + 4 {
+        return Error(BadFrame)
+    }
+    if f.send_kind {
+        let _ = compute_stream_kind(frame[0]) ?=> |_| BadFrame
+    }
+    let size: u32 = list.word_le(frame, at)
+    if size > h.compute.policy.frame_bytes || int.widen(size) != list.len(frame) - at - 4 {
+        return Error(BadFrame)
+    }
     let data = quic.payload_whole(shared.new(take frame))
     if !(quic.write_shared(mut h.ep, link.handle, s, take data, false) ?=> |e| Transport(e)) {
         return Error(Transport(Limit))
+    }
+    if f.send_kind {
+        f.send_kind = false
+        set_framing(mut h.compute, node, s, f)
     }
     if let Some(found) = compute_link(h, node) {
         let mut live = found
@@ -436,6 +502,47 @@ pub fn compute_send(
         map.insert(mut h.compute.links, node, live)
     }
     Ok(())
+}
+
+// QUIC reads can split a prefix or span many frames. Retain only the partial
+// length or the number of body bytes to skip, never a copy of the message.
+fn advance_compute_read(mut cursor: ComputeReadCursor, input: Bytes, max: u32) -> bool {
+    let mut at = 0u64
+    while at < list.len(input) {
+        match cursor {
+            KindByte => {
+                if let Error(_) = compute_stream_kind(input[at]) {
+                    return false
+                }
+                at += 1
+                cursor = Length(0, 0)
+            },
+            Length(value, shift) => {
+                let byte: u64 = int.widen(input[at])
+                let size = value | (byte << shift)
+                at += 1
+                if shift < 24 {
+                    cursor = Length(size, shift + 8)
+                } else if size > int.widen(max) {
+                    return false
+                } else if size == 0 {
+                    cursor = Length(0, 0)
+                } else {
+                    cursor = Body(size)
+                }
+            },
+            Body(left) => {
+                let n = order.min(left, list.len(input) - at)
+                at += n
+                cursor = if n == left {
+                    Length(0, 0)
+                } else {
+                    Body(left - n)
+                }
+            },
+        }
+    }
+    true
 }
 
 pub fn compute_read(
@@ -446,6 +553,7 @@ pub fn compute_read(
     mut into: Bytes,
 ) -> Result[(u64, bool), LinkError] {
     let link = ready_compute(h, node, generation)?
+    let mut f = framing(h.compute, node, s)?
     let spare = list.capacity(into) - list.len(into)
     if link.read_left == 0 && spare > 0 {
         return Ok((0, false))
@@ -465,6 +573,18 @@ pub fn compute_read(
         live.read_left -= n
         map.insert(mut h.compute.links, node, live)
     }
+    if n > 0 {
+        if !advance_compute_read(
+            mut f.cursor,
+            list.slice(into, before, list.len(into)),
+            h.compute.policy.frame_bytes,
+        ) {
+            list.truncate(mut into, before)
+            let _ = compute_reset(mut h, node, generation, s, 2)
+            return Error(BadFrame)
+        }
+        set_framing(mut h.compute, node, s, f)
+    }
     Ok((n, fin))
 }
 
@@ -477,6 +597,7 @@ pub fn compute_reset(
 ) -> Result[(), LinkError] {
     let link = ready_compute(h, node, generation)?
     quic.reset(mut h.ep, link.handle, s, code, 0) ?=> |e| Transport(e)
+    end_framing(mut h.compute, node, s)
     quic.stop(mut h.ep, link.handle, s, code) ?=> |e| Transport(e)
     Ok(())
 }
@@ -510,6 +631,7 @@ fn compute_link_valid(h: HostLinks, node: u64) -> bool {
 
 fn close_compute(mut h: HostLinks, node: u64) {
     if let Some(link) = map.remove(mut h.compute.links, node) {
+        let _ = map.remove(mut h.compute.framing, node)
         quic.close(mut h.ep, link.handle, 1, b"compute link withdrawn")
         if link.ready {
             list.push(
@@ -700,6 +822,7 @@ fn accept_compute(mut h: HostLinks, c: quic.ConnectionHandle) -> bool {
         return false
     }
     h.compute.last_generation = generation
+    map.insert(mut h.compute.framing, m.node, map.new())
     list.push(mut h.compute.events, ComputeUp(node: m.node, incarnation: m.incarnation, generation))
     true
 }
@@ -715,6 +838,7 @@ fn compute_event(mut h: HostLinks, event: quic.Event, at: u64) {
             if let Some(node) = compute_node(h, c) {
                 map.insert(mut h.compute.retry, node, int.saturating_add(at, RETRY_NS))
                 if let Some(link) = map.remove(mut h.compute.links, node) {
+                    let _ = map.remove(mut h.compute.framing, node)
                     if link.ready {
                         list.push(
                             mut h.compute.events,
@@ -774,6 +898,11 @@ fn compute_stream_event(
     }
     if !link.ready || !compute_link_valid(h, node) {
         return
+    }
+    if let Some(_) = ended {
+        end_framing(mut h.compute, node, s)
+    } else if !readable {
+        set_framing(mut h.compute, node, s, ComputeFraming(send_kind: false, cursor: KindByte))
     }
     let event = match ended {
         Some((code, true)) => ComputeReset(node, generation: link.generation, stream: s, code),
