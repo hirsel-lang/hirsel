@@ -1399,155 +1399,6 @@ fn adjust(mut a: Asm, r: u8, group: u8, amount: u32) -> Result[(), EncodeFault] 
     }
 }
 
-fn side_access(
-    mut a: Asm,
-    opcode: u8,
-    s: Side,
-    rise: bool,
-    up: u8,
-    down: u8,
-    span: i64,
-) -> Result[bool, EncodeFault] {
-    match s {
-        InSlot(off) => {
-            let Some(o): Option[i64] = int.try_narrow(off) else {
-                return Ok(false)
-            }
-            let d = if rise {
-                -8 - o + span
-            } else {
-                -8 - o - span
-            }
-            if rel32(d) == None {
-                return Ok(false)
-            }
-            indexed_op(
-                mut a,
-                opcode,
-                machine.RAX,
-                if rise {
-                    up
-                } else {
-                    down
-                },
-                d,
-            )?
-        }
-        InField(base: b, offset: off) => field_op(mut a, opcode, machine.RAX, b, ir.narrow(off))?,
-    }
-    Ok(true)
-}
-
-// Emit `run` as a counted loop when that is shorter than its unrolled words. Each frame
-// side indexes rbp with a counter that reaches zero after the last word, a field side
-// steps its base and restores it after, and rax ends holding the last word as unrolled.
-// Returns whether it emitted the loop and whether r10 still holds what it held.
-fn copy_loop(mut a: Asm, run: CopyRun, live: u64) -> Result[Option[bool], EncodeFault] {
-    let Some(span): Option[i64] = int.try_narrow(run.n * 8) else {
-        return Ok(None)
-    }
-    if span > 2147483647 {
-        return Ok(None)
-    }
-    let src_up = rises(run.src, run.src_step)
-    let dst_up = rises(run.dst, run.dst_step)
-    let mut avoid = live | reg_bit(machine.RAX)
-    let mut base: Option[(u8, bool)] = None
-    if let InField(base: b, ..) = run.src {
-        base = Some((b, src_up))
-    }
-    if let InField(base: b, ..) = run.dst {
-        base = Some((b, dst_up))
-    }
-    if let Some((b, _)) = base {
-        avoid = avoid | reg_bit(b)
-    }
-    let need_up = is_slot(run.src) && src_up || is_slot(run.dst) && dst_up
-    let need_down = is_slot(run.src) && !src_up || is_slot(run.dst) && !dst_up
-    let mut up = machine.RAX
-    let mut down = machine.RAX
-    if need_up {
-        let Some(r) = free_reg(avoid) else {
-            return Ok(None)
-        }
-        up = r
-        avoid = avoid | reg_bit(r)
-    }
-    if need_down {
-        let Some(r) = free_reg(avoid) else {
-            return Ok(None)
-        }
-        down = r
-    }
-    let mark = list.len(a.bytes)
-    let marked = list.len(a.insns)
-    let amount: u32 = ir.narrow(span)
-    if need_up {
-        start(mut a)
-        byte(mut a, rex(true, 0, up))?
-        byte(mut a, 0xC7)?
-        byte(mut a, modrm(3, 0, up))?
-        let Some(bits) = rel32(-span) else {
-            return Error(Full)
-        }
-        le32(mut a, bits)?
-    }
-    if need_down {
-        start(mut a)
-        if down >= 8 {
-            byte(mut a, rex(false, 0, down))?
-        }
-        byte(mut a, 0xB8 + (down & 7))?
-        le32(mut a, amount)?
-    }
-    let top = list.len(a.bytes)
-    let fits = side_access(mut a, 0x8B, run.src, src_up, up, down, span)?
-        && side_access(mut a, 0x89, run.dst, dst_up, up, down, span)?
-    if fits {
-        if let Some((b, rise)) = base {
-            adjust(
-                mut a,
-                b,
-                if rise {
-                    0
-                } else {
-                    5
-                },
-                8,
-            )?
-        }
-        if need_up {
-            adjust(mut a, up, 0, 8)?
-        }
-        if need_down {
-            adjust(mut a, down, 5, 8)?
-        }
-        start(mut a)
-        byte(mut a, 0x75)?
-        let back: i64 = ir.narrow(top) - ir.narrow(list.len(a.bytes) + 1)
-        let b: i8 = ir.narrow(back)
-        byte(mut a, int.truncate(b))?
-        if let Some((b, rise)) = base {
-            adjust(
-                mut a,
-                b,
-                if rise {
-                    5
-                } else {
-                    0
-                },
-                amount,
-            )?
-        }
-    }
-    if !fits || list.len(a.bytes) - mark >= run.bytes {
-        ir.truncate(mut a.bytes, mark)
-        ir.truncate(mut a.insns, marked)
-        return Ok(None)
-    }
-    Ok(Some(!(need_up && up == machine.R10 || need_down && down == machine.R10)))
-}
-
 // The member of function `id` at body revision `revision`.
 pub fn encode(p: machine.Plan, id: u32, revision: u64) -> Result[member.Member, EncodeFault] {
     encode_entry(p, id, revision, false, false)
@@ -1686,6 +1537,19 @@ fn encode_entry(
                     held = None
                     copied = None
                     resume = end
+                    zero = None
+                    continue
+                }
+            }
+            if let Some(run) = fill_run(blk.ops, j, zero) && frame == None && field == None {
+                if list.is_empty(ins) {
+                    ins = live_ins(p)
+                }
+                if flags_dead(blk.ops, run.end - 1)
+                    && fill_loop(mut a, run, live_at(p, ins, i, run.end))? {
+                    held = None
+                    copied = None
+                    resume = run.end
                     zero = None
                     continue
                 }
