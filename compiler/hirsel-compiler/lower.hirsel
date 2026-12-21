@@ -1,22 +1,5 @@
-// Lowering of a checked module to raw graph bodies, one per function in source order.
-// A value of a source type is the words `types.words` counts: a record is its fields'
-// words in order, a list one pointer, and a sum, `Option` or `Result` its tag word, then
-// the active payload's words, then zeros up to the largest payload. Mutable locals and
-// addressable inline arrays live in frame slots, with word `j` at
-// slot `base - j`, so the region's address is that of its first word. A `mut` parameter
-// is the address of its argument's words. A result over two words is stored through an
-// address the caller passes first, unless every return gives all but at most two of its
-// words as `known` constants, which stay with the caller. A valued `if`, `match` or
-// `&&`/`||` joins in block parameters; a `match` switches on its subject's tag or value.
-// Checked arithmetic, calls and runtime operations unwind through shared cleanup blocks.
-// Function `i` is the direct callee `f<i>`. Drop and clone bodies follow the functions.
-//
-// A list is a pointer to a header of three words: data pointer, length and capacity.
-// Elements of `u8` take one byte, every other element eight bytes per word. The runtime
-// operations `list_new`, `list_reserve` (the address of a new last element), `list_at`
-// (the address of an element, or a bounds failure), `narrow` (a value at most a bound, or
-// an overflow failure) and `write_bytes` (a list's bytes to a standard stream, with
-// the negative errno and the bytes written before a failure) do the rest.
+// Word j lives at slot base - j so the address of the first word is the
+// address of the aggregate. Mutable parameters carry that address.
 
 type Draft {
     params: ir.Range,
@@ -679,13 +662,8 @@ fn value_form(
             let exit = block(mut l, words(m, c, ty))
             jump0(mut l, head)
             l.cur = Some(head)
-            let f = Frame(
-                head: head,
-                for_step: false,
-                exit: exit,
-                scope: list.len(l.scope),
-                count: count,
-            )
+            let scope = list.len(l.scope)
+            let f = Frame(head: head, for_step: false, exit: exit, scope: scope, count: count)
             ir.push(mut l.loops, f)
             let _ = sub(m, c, mut l, b)?
             task_tick(mut l)
@@ -709,13 +687,8 @@ fn value_form(
                 branch(mut l, cond, body, exit)
             }
             l.cur = Some(body)
-            let f = Frame(
-                head: head,
-                for_step: false,
-                exit: exit,
-                scope: list.len(l.scope),
-                count: count,
-            )
+            let scope = list.len(l.scope)
+            let f = Frame(head: head, for_step: false, exit: exit, scope: scope, count: count)
             ir.push(mut l.loops, f)
             let _ = sub(m, c, mut l, b)?
             task_tick(mut l)
@@ -781,43 +754,24 @@ fn value_form(
                     }
                 }
             }
-            if l.cur == None {
+            let Some(entry) = l.cur else {
                 return Ok(None)
             }
-            let s = l.slots
-            l.slots += 1
-            let a = slot_address(mut l, s)
-            emit(mut l, ir.Store(address: a, value: low))
+            let calls = list.len(l.calls)
             let head = block(mut l, 0)
             let body = block(mut l, 0)
             let step = block(mut l, 0)
             let exit = block(mut l, 0)
-            jump0(mut l, head)
-            l.cur = Some(head)
-            let ha = slot_address(mut l, s)
-            let i = load(mut l, ha)
-            let below = if inclusive {
-                ir.Le
-            } else {
-                ir.Lt
-            }
-            let more = compare(mut l, below, it_ty, i, high)
-            coverage_edge(c, mut l, e, 0, more)
-            branch(mut l, more, body, exit)
+            let i = value(mut l)
             l.cur = Some(body)
             let mark = list.len(l.scope)
             let v = match items {
                 Some((p, true)) => {
                     let w = words(m, c, c.pat_ty[int.widen(pt.index)])
                     let size = constant(mut l, 8 * w)
-                    let offset = binary_op(mut l, ir.Mul, types.U64, i, size)
-                    let addr = binary_op(mut l, ir.Add, types.U64, p, offset)
-                    let mut out: List[ir.ValueId] = ir.empty_list()
-                    for k in 0u64 .. w {
-                        let v = read_word(mut l, addr, ir.narrow(k))
-                        ir.push(mut out, v)
-                    }
-                    out
+                    let offset = wrap(mut l, ir.Mul, i, size)
+                    let addr = wrap(mut l, ir.Add, p, offset)
+                    read_words(mut l, addr, 0, w)
                 }
                 Some((p, false)) if span != None => {
                     let (pos, arena, width) = option.unwrap(span)
@@ -825,13 +779,24 @@ fn value_form(
                 }
                 Some((p, false)) => {
                     let el = c.pat_ty[int.widen(pt.index)]
-                    let stride = if types.map_parts(c.tys, type_at(c, it)) != None {
+                    let sequence = type_at(c, it)
+                    let table = types.map_parts(c.tys, sequence) != None
+                    let stride = if table {
                         element_size(m, c, el) + 8
                     } else {
                         element_size(m, c, el)
                     }
                     let size = constant(mut l, stride)
-                    let addr = one(runtime3(mut l, "list_at", p, i, size, 1, true))
+                    // Iteration freezes a named sequence or takes its storage. The
+                    // guard uses that same header's length, including for map rows.
+                    let addr = if c.kind[int.widen(it.index)] == check.LOCAL
+                        && (table || types.element(c.tys, sequence) != None) {
+                        let data = read_word(mut l, p, 0)
+                        let offset = wrap(mut l, ir.Mul, i, size)
+                        wrap(mut l, ir.Add, data, offset)
+                    } else {
+                        one(runtime3(mut l, "list_at", p, i, size, 1, true))
+                    }
                     let row = element(m, c, mut l, el, addr)
                     if consuming && needs_drop(m, c, mut l, el) {
                         let zero = constant(mut l, 0)
@@ -855,11 +820,43 @@ fn value_form(
             close_to(m, c, mut l, mark)
             jump0(mut l, step)
             let _ = ir.pop(mut l.loops)
+            // Bind the head after lowering the body. Across calls a private
+            // slot avoids spilling the head parameter on both incoming edges.
+            l.cur = Some(entry)
+            let slot: Option[u32] = if list.len(l.calls) == calls {
+                let start: u32 = ir.narrow(list.len(l.pool))
+                ir.push(mut l.pool, i)
+                l.drafts[int.widen(head)].params = ir.Range(start: start, len: 1)
+                jump1(mut l, head, low)
+                l.cur = Some(head)
+                None
+            } else {
+                let s = slots_for(mut l, 1)
+                store_slots(mut l, s, [low])
+                jump0(mut l, head)
+                l.cur = Some(head)
+                let a = slot_address(mut l, s)
+                emit(mut l, ir.Read(result: i, address: a))
+                Some(s)
+            }
+            let below = if inclusive {
+                ir.Le
+            } else {
+                ir.Lt
+            }
+            let more = compare(mut l, below, it_ty, i, high)
+            coverage_edge(c, mut l, e, 0, more)
+            branch(mut l, more, body, exit)
             l.cur = Some(step)
             task_tick(mut l)
-            let sa = slot_address(mut l, s)
-            let now = load(mut l, sa)
-            // An inclusive range ends at its bound before the step past it could overflow.
+            let now = if let Some(s) = slot {
+                let a = slot_address(mut l, s)
+                load(mut l, a)
+            } else {
+                i
+            }
+            // Fallthrough and continue reach the same step. After the inclusive
+            // exit, now < high at the original width, so adding one cannot fail.
             if inclusive {
                 let last = compare(mut l, ir.Eq, it_ty, now, high)
                 let bump = block(mut l, 0)
@@ -868,10 +865,13 @@ fn value_form(
                 l.cur = Some(bump)
             }
             let one_more = constant(mut l, 1)
-            let next = binary_op(mut l, ir.Add, it_ty, now, one_more)
-            let na = slot_address(mut l, s)
-            emit(mut l, ir.Store(address: na, value: next))
-            jump0(mut l, head)
+            let next = wrap(mut l, ir.Add, now, one_more)
+            if let Some(s) = slot {
+                store_slots(mut l, s, [next])
+                jump0(mut l, head)
+            } else {
+                jump1(mut l, head, next)
+            }
             l.cur = Some(exit)
             close_to(m, c, mut l, before)
             ir.empty_list()
