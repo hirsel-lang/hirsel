@@ -218,31 +218,52 @@ def build_direct_shells(cli: Path, root: Path = ROOT) -> tuple[bytes, tuple[byte
         return tasks, (exec_shell, helper)
 
 
-def build_place_client(cli: Path, root: Path = ROOT) -> bytes:
-    """Build the Linux x86-64 Place client that `hirsel call` and `hirsel mcp` launch, with `cli`.
+def _tree_fields(h: hashlib._Hash, base: Path) -> None:
+    for path in sorted(p for p in base.rglob("*") if p.is_file() or p.is_symlink()):
+        _hash_field(h, os.fsencode(path.relative_to(base)))
+        _hash_field(h, b"link:" + os.fsencode(os.readlink(path)) if path.is_symlink() else _read_regular_nofollow(path))
 
-    It holds no Dir. The launcher replaces its 21 placeholder Net rows and its credential Env per run."""
+
+def build_place_client(cli: Path, root: Path = ROOT) -> tuple[bytes, bool]:
+    """The Linux x86-64 Place client that `hirsel call` and `hirsel mcp` launch, built with `cli`, and
+    whether it came from the user cache.
+
+    It holds no Dir. The launcher replaces its 21 placeholder Net rows and its credential Env per run.
+    The cache key covers `cli`, the build arguments and every file of the generated, locked workspace."""
     rows = ";".join(["Connect 192.0.2.1/32 1-1"] * 21)
     grants = ["Stdin", "Stdout", "Stderr", "Clock", "Random", "Tasks", f"Net={rows}", "Env=HIRSEL_PLACE_CREDENTIAL"]
+    build = ["build", "place-client", "--frozen", "--entry", "local/place_client@1/main/main",
+             "--set", "build.root_limit=536870912", *(w for g in grants for w in ("--grant", g))]
     store = str(root / "core/vendor")
+
+    def run(cwd: Path, argv: list[str]) -> None:
+        proc = subprocess.run(argv, cwd=cwd, capture_output=True, text=True)
+        if proc.returncode:
+            raise Refused(f"Place client build failed: {proc.stderr.strip()}")
+
     with tempfile.TemporaryDirectory(prefix="place-client-") as work:
         base = Path(work)
+        ws = base / "ws"
         shutil.copytree(root / "tools/distribution/stage", base / "stage")
-        (base / "ws").mkdir()
-        steps = (
-            (base, [str(cli), "build", "stage", "--frozen", "--dir", str(root), "--dir", str(base / "ws"),
-                    "--grant", "Stdout", "--grant", "Stderr", "-o", "project"]),
-            (base, [str(base / "project"), "place-client"]),
-            (base / "ws", [str(cli), "lock", ".", "--package-store", store, "--offline"]),
-            (base / "ws", [str(cli), "build", "place-client", "--package-store", store, "--frozen",
-                           "--entry", "local/place_client@1/main/main", "--set", "build.root_limit=536870912",
-                           *(w for g in grants for w in ("--grant", g)), "-o", "place-client.elf"]),
-        )
-        for cwd, step in steps:
-            proc = subprocess.run(step, cwd=cwd, capture_output=True, text=True)
-            if proc.returncode:
-                raise Refused(f"Place client build failed: {proc.stderr.strip()}")
-        return _read_regular_nofollow(base / "ws/place-client.elf", max_bytes=256 << 20)
+        ws.mkdir()
+        run(base, [str(cli), "build", "stage", "--frozen", "--dir", str(root), "--dir", str(ws),
+                   "--grant", "Stdout", "--grant", "Stderr", "-o", "project"])
+        run(base, [str(base / "project"), "place-client"])
+        run(ws, [str(cli), "lock", ".", "--package-store", store, "--offline"])
+        h = hashlib.sha256(b"hirsel.place-client.v1\0")
+        _hash_field(h, bytes.fromhex(sha256_bytes(_read_regular_nofollow(cli))))
+        _hash_field(h, "\0".join(build).encode())
+        _tree_fields(h, ws)
+        cached = cache_root() / "place-client" / h.hexdigest()
+        if cached.is_file() and not cached.is_symlink():
+            data = _read_regular_nofollow(cached, max_bytes=256 << 20)
+            if data[:4] == b"\x7fELF":
+                return data, True
+        run(ws, [str(cli), *build, "--package-store", store, "-o", "place-client.elf"])
+        data = _read_regular_nofollow(ws / "place-client.elf", max_bytes=256 << 20)
+        cached.parent.mkdir(parents=True, exist_ok=True)
+        atomic_write_bytes(cached, data, mode=0o400)
+        return data, False
 
 
 def build_launcher_shell(cli: Path, root: Path = ROOT) -> bytes:
@@ -362,10 +383,10 @@ def stage_shell_kit(dest: Path, *, root: Path = ROOT, seed: Path) -> None:
                            mode=0o400)
         shells = (launcher, tasks, exec_runtime)
     if linux_x86:
-        # Rebuilt every time: the client's sources span the compiler, Runner and network trees.
+        # Reused from the user cache while the CLI and the generated client workspace are unchanged.
         launcher, tasks, exec_runtime = shells
         stage_hirsel(dest, root=root, tasks_shell=tasks, launcher_shell=launcher, exec_runtime=exec_runtime,
-                     place_client=build_place_client(cli, root), seed=cli)
+                     place_client=build_place_client(cli, root)[0], seed=cli)
 
 
 def stage_config_export() -> Path:
