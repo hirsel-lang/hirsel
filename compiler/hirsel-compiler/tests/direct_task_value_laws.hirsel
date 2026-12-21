@@ -302,7 +302,10 @@ fn dedicated_launch_preserves_zero_and_binds_the_requested_count() {
             Error(why) => fail(why),
         }
         let at = 8 + list.len(c.statics)
-        assert(list.word_le::[u64](data, at + 40) == 0x800200)
+        assert(list.word_le::[u64](data, at + 40) == 0x2000000000800200)
+        assert(list.word_le::[u64](data, at + 280) == 0)
+        assert(list.word_le::[u64](data, at + 288) == 0)
+        assert(list.word_le::[u64](data, at + 296) == 0)
         assert(list.word_le::[u64](data, at + 304) == n + 1)
         let req = list.word_le::[u64](data, at + 56) - check.STATIC
         assert(list.word_le::[u64](data, at + req + 16) == 23)
@@ -471,4 +474,152 @@ fn direct_owned_cores_splits_are_released_on_every_exit_and_the_root_never_is() 
     assert(rn_body(mut vm, bodies, hold, [19, 1]) == Some([0u64]))
     assert(rn_body(mut vm, bodies, wf_fn_index(m, "borrow"), [19]) == Some([1u64]))
     assert(map.len(vm.live) == 0)
+}
+
+@test
+fn worker_pool_follows_reached_unit_spawns_only() -> Result[(), ()] {
+    let source =
+        #|fn work(take x: u64) -> u64 { x + 1 }
+        #|fn launch(t: Tasks) waits {
+        #|    let child = result.unwrap(task.spawn_unit(t, bytes 4096, 32u64, work))
+        #|    assert(result.unwrap(task.join(take child)) == 33)
+        #|}
+        #|pub fn main(t: Tasks) -> Result[(), Exit] waits {
+        #|    launch(t)
+        #|    Ok(())
+        #|}
+        #|
+    let grants: List[native.Grant] = [option.unwrap(native.grant("Tasks"))]
+    for reached in [true, false] {
+        let program = if reached {
+            clone(source)
+        } else {
+            swap(source, "launch(t)", "let _ = task.spawn(t, bytes 4096, 32u64, work)")
+        }
+        let (m, take mut c) = st_check_source(program)?
+        assert(lower.scoped_root(c) == reached)
+        if !reached {
+            c.charge_report = Some("charges.json")
+        }
+        let mask = if reached {
+            1u64 << 61
+        } else {
+            1u64 << 63
+        }
+        for width in [0u64, 1, 1024] {
+            if width != 0 {
+                c.worker_count = Some(width)
+            }
+            let mut session = native.session()
+            let data = match native.standalone_link(mut session, m, c, grants) {
+                Ok(take data) => take data,
+                Error(why) => fail(why),
+            }
+            let base = 8 + list.len(c.statics)
+            assert(list.word_le::[u64](data, base + 40) == (mask | 512u64))
+            assert(list.word_le::[u64](data, base + 280) == width)
+            assert(list.word_le::[u64](data, base + 288) == 0)
+            assert(list.word_le::[u64](data, base + 296) == 0)
+        }
+    }
+    Ok(())
+}
+
+@test
+fn worker_modes_follow_each_reached_foreign_interface_once() {
+    let manifest =
+        #|pkg_v1.Package(
+        #|    name: "local/lanes", version: "1.0.0", min_hirsel: "0.6.0", charge: ChargeV1,
+        #|    sources: [("main.hirsel", "main"), ("free.hirsel", "free"), ("cold.hirsel", "cold"),
+        #|              ("owner.hirsel", "owner"), ("initial.hirsel", "initial")],
+        #|    dependencies: [],
+        #|    program: Some(Program(grants: Some([Tasks, Foreign("local/lanes@1/main/A"),
+        #|        Foreign("local/lanes@1/main/B"), Foreign("local/lanes@1/main/C")]))),
+        #|    foreign: Some([
+        #|        ("free", Native(symbols: "a_", thread: Some(Any), archives: [])),
+        #|        ("cold", Native(symbols: "d_", thread: Some(Own), archives: [])),
+        #|        ("owner", Native(symbols: "b_", thread: Some(Own), archives: [])),
+        #|        ("initial", Native(symbols: "c_", thread: Some(Initial), archives: [])),
+        #|    ]),
+        #|)
+        #|
+    let program =
+        #|pub opaque type A {}
+        #|pub opaque type B {}
+        #|pub opaque type C {}
+        #|pub opaque type D {}
+        #|fn unused(d: Foreign[D]) waits { let _ = cold.read(d) }
+        #|fn visit(c: Foreign[C]) waits { let _ = initial.read(c) }
+        #|pub fn main(t: Tasks, a: Foreign[A], b: Foreign[B], c: Foreign[C]) -> Result[(), Exit] waits {
+        #|    let _ = free.read(a)
+        #|    let _ = owner.read(b)
+        #|    let _ = owner.next(b)
+        #|    visit(c)
+        #|    Ok(())
+        #|}
+        #|
+    for initial in [true, false] {
+        let mut raw: Bytes = []
+        capture_record(mut raw, "hirsel.hdata", manifest)
+        let source = if initial {
+            clone(program)
+        } else {
+            swap(program, "visit(c)", "let _ = c")
+        }
+        capture_record(mut raw, "main.hirsel", source)
+        capture_record(mut raw, "free.hirsel", "pub fn read(f: Foreign[main.A]) -> u64 waits\n")
+        capture_record(mut raw, "cold.hirsel", "pub fn read(f: Foreign[main.D]) -> u64 waits\n")
+        capture_record(
+            mut raw,
+            "owner.hirsel",
+            "pub fn read(f: Foreign[main.B]) -> u64 waits\npub fn next(f: Foreign[main.B]) -> u64 waits\n",
+        )
+        capture_record(mut raw, "initial.hirsel", "pub fn read(f: Foreign[main.C]) -> u64 waits\n")
+        let input = match check.member_input(raw, ".", b"") {
+            Ok(take input) => take input,
+            Error(why) => fail(why),
+        }
+        let mut next = check.source_reads(false)
+        let mut m = result
+            .unwrap(check.read_member(input, 1048576, check.source_reads(false), mut next))
+        let entry = result.unwrap(check.member_entry(input, m, false))
+        let mut c = match check.check_entry(mut m, Some(take entry)) {
+            Ok(take checked) => take checked,
+            Error(r) => fail(r.message),
+        }
+        check.bind_worker_threads(mut c, input)
+        let grants = result.unwrap(native.manifest_grants(m, c, input.dirs, input.net, None))
+        let mask = if initial {
+            0x2000000000001200u64
+        } else {
+            0x1200u64
+        }
+        let modes = if initial {
+            b"\x00\x01\x02"
+        } else {
+            b"\x00\x01"
+        }
+        for width in [0u64, 17] {
+            if width != 0 {
+                c.worker_count = Some(width)
+            }
+            let mut session = native.session()
+            let data = match native.standalone_link(mut session, m, c, grants) {
+                Ok(take data) => take data,
+                Error(why) => fail(why),
+            }
+            let base = 8 + list.len(c.statics)
+            assert(list.word_le::[u64](data, base + 40) == mask)
+            assert(list.word_le::[u64](data, base + 280) == width)
+            let address = list.word_le::[u64](data, base + 288)
+            let count = list.word_le::[u64](data, base + 296)
+            if width == 0 {
+                assert(count == list.len(modes) && address >= check.STATIC)
+                let offset = base + (address - check.STATIC)
+                assert(list.slice(data, offset, offset + count) == modes)
+            } else {
+                assert(address == 0 && count == 0)
+            }
+        }
+    }
 }

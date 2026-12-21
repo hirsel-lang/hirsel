@@ -880,10 +880,18 @@ fn scoped_seal(m: source.syntax.Module, c: Checked, expr: u32) -> bool {
     string.contains(text, "tls_send(") || string.contains(text, "mtls_client_id(")
 }
 
+fn unit_spawn(m: source.syntax.Module, expr: u32) -> bool {
+    let Some((q, op)) = handle_call_target(m, expr) else {
+        return false
+    }
+    spelled(m, q, "task") && (spelled(m, op, "spawn_unit") || spelled(m, op, "spawn_unit_on"))
+}
+
 fn needs_call_selection(m: source.syntax.Module, c: Ctx, i: u64) -> bool {
     if c.kind[i] == FUNCTION || c.kind[i] == FUNCTION_VALUE {
         let row: u64 = int.widen(c.target[i])
-        return row < list.len(m.functions) && runner_hook(m, row) != None
+        return row < list.len(m.functions)
+            && (foreign_unit(m, m.functions[row].unit) || runner_hook(m, row) != None)
     }
     if c.kind[i] == HOST_CALL && c.target[i] == WAIT_UNTIL {
         return true
@@ -896,7 +904,7 @@ fn needs_call_selection(m: source.syntax.Module, c: Ctx, i: u64) -> bool {
     }
     if c.kind[i] == HANDLE_TAKE {
         let (_, key_ops, _) = library_requirements(m, ir.narrow(i))
-        return key_ops || seals_secret(m, ir.narrow(i))
+        return key_ops || seals_secret(m, ir.narrow(i)) || unit_spawn(m, ir.narrow(i))
     }
     if c.kind[i] == HANDLE_CALL {
         return c.target[i] == types.DIR || c.target[i] == types.PROCESS || c.target[i] == types.EXEC
@@ -922,7 +930,9 @@ pub fn runner_hook(m: source.syntax.Module, i: u64) -> Option[u64] {
 
 fn select_entry_calls(m: source.syntax.Module, mut c: Checked, row: u32) {
     c.test_entry = m.functions[int.widen(row)].test
-    let (take callbacks, served, launch) = selected_calls(m, c, row)
+    let (take callbacks, served, launch, pool, take foreign) = selected_calls(m, c, row)
+    c.bindings.unit_pool = pool
+    c.bindings.foreign_reach = take foreign
     c.runner_launch = launch
     if c.test_entry {
         c.test_callbacks = take callbacks
@@ -939,7 +949,9 @@ fn selected_calls(
     m: source.syntax.Module,
     c: Checked,
     entry: u32,
-) -> (List[bool], ServedProviders, bool) {
+) -> (List[bool], ServedProviders, bool, bool, List[bool]) {
+    let mut pool = false
+    let mut foreign: List[bool] = ir.empty_list()
     let mut launch = false
     let mut served = c.served
     let mut waits_clock = false
@@ -990,6 +1002,9 @@ fn selected_calls(
         }
         for expr in nodes.exprs {
             let at: u64 = int.widen(expr)
+            if c.kind[at] == HANDLE_TAKE && unit_spawn(m, expr) {
+                pool = true
+            }
             if c.kind[at] == HANDLE_TAKE
                 && seals_secret(m, expr)
                 && (served.net || scoped_seal(m, c, expr)) {
@@ -1052,6 +1067,13 @@ fn selected_calls(
             if i >= list.len(m.functions) {
                 continue
             }
+            let unit = m.functions[i].unit
+            if foreign_unit(m, unit) {
+                if list.is_empty(foreign) {
+                    ir.fill(mut foreign, list.len(m.units), false)
+                }
+                foreign[int.widen(unit)] = true
+            }
             if !launch && runner_hook(m, i) != None {
                 launch = true
             }
@@ -1084,7 +1106,33 @@ fn selected_calls(
     }
     // Keep c.called complete for direct_only, borrowed results and ABI
     // planning. Only dispatch may omit a checked function value.
-    (take enabled, served, launch)
+    (take enabled, served, launch, pool, take foreign)
+}
+
+pub fn bind_worker_threads(mut c: Checked, input: MemberInput) {
+    if list.is_empty(c.bindings.foreign_reach) {
+        return
+    }
+    let mut modes: Bytes = ir.empty_list()
+    let mut pinned = false
+    for (unit, symbols) in input.foreign {
+        if !c.bindings.foreign_reach[unit] {
+            continue
+        }
+        let mode = match symbols.thread {
+            "initial" => 2u8,
+            "own" => 1u8,
+            _ => 0u8,
+        }
+        if mode == 2 {
+            c.bindings.unit_pool = true
+        }
+        pinned = pinned || mode != 0
+        ir.put_byte(mut modes, mode)
+    }
+    if pinned {
+        c.bindings.foreign_modes = take modes
+    }
 }
 
 /// Check the reader against the actual shipped schema during native staging.
@@ -1144,6 +1192,9 @@ fn test_policy(doc: source.hdata.Document, grants: source.hdata.NodeId) -> Resul
 // Bindings are part of the launch policy. These contain designations and
 // manifest literals only. Never read a host file while listing test cases.
 pub type TestBindings: key {
+    unit_pool: bool,
+    foreign_reach: List[bool],
+    foreign_modes: Bytes,
     cores: Option[u32],
     pools: List[String],
     secrets: List[(String, String)],
@@ -1155,6 +1206,9 @@ pub type TestBindings: key {
 
 pub fn no_bindings() -> TestBindings {
     TestBindings(
+        unit_pool: false,
+        foreign_reach: ir.empty_list(),
+        foreign_modes: ir.empty_list(),
         cores: None,
         pools: ir.empty_list(),
         secrets: ir.empty_list(),

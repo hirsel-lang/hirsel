@@ -866,9 +866,9 @@ The linker is selected independently of the code generator.
 For a source build, the JSON settings field `native_build` and the build result's
 `native.plan` describe the request and its resolved profile, engine, target, ABI,
 optimization policy, runtime policy, linker and tool digests. The build also
-names the producing engine in `native.backend`. The CLI accepts 1 through 4
-workers for ordinary Direct Tasks builds and 1 through 1024 for a private Sim
-runtime. The launch width does not change compiled member keys. The effective key
+names the producing engine in `native.backend`. The CLI accepts 1 through 1024
+workers for both ordinary Direct Tasks builds and a private Sim runtime.
+The launch width does not change compiled member keys. The effective key
 excludes redundant spelling of defaults. When reachable code determines the
 runtime, the build also reports the chosen shell's SHA-256. A normalized recipe
 retains its target and defers linking. It carries no source profile, so assembly
