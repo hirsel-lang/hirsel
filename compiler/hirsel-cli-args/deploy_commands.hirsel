@@ -185,3 +185,173 @@ pub fn offline_output(
         err: "",
     )
 }
+
+pub type InstanceUpdate {
+    alias: String,
+    target: String,
+    offline: bool,
+    root: Option[Inline[u8, 32]],
+    plan_out: Option[String]
+}
+
+// An installation alias is 1 to 64 of [a-z0-9-_.], starting with a letter or digit.
+fn installation_alias(alias: String) -> bool {
+    let b = string.as_bytes(alias)
+    if list.len(b) == 0u64 || list.len(b) > 64u64 {
+        return false
+    }
+    for i in 0u64 .. list.len(b) {
+        let c = b[i]
+        let alnum = (c >= b'a' && c <= b'z') || (c >= b'0' && c <= b'9')
+        if !alnum && (i == 0u64 || (c != b'-' && c != b'_' && c != b'.')) {
+            return false
+        }
+    }
+    true
+}
+
+// `update --instance ALIAS REF` reviews an installation update. Its arguments are
+// checked before any host authority is sought, and only an offline plan of a
+// local App archive runs without the host.
+pub fn instance_update(cmd: table.Command, req: parse.Request) -> Result[InstanceUpdate, String] {
+    let allowed: List[String] = ["--instance", "--root", "--plan", "--plan-out", "--recipe", "--code-store", "--context", "--request-id", "--set", "--package-store", "--offline", "--json"]
+    let mut opts: Map[String, String] = map.new()
+    for given in req.options {
+        let flag = view cmd.options[given.option].names[0]
+        if !list.contains(allowed, flag) {
+            return Error("installation update cannot be mixed with dependency or project options")
+        }
+        let text = match given.value {
+            Some(s) => clone(s),
+            None => ""
+        }
+        if option.is_some(given.value) && text == "" {
+            return Error("\(flag) requires a nonempty value")
+        }
+        if flag == "--set" && option.is_none(string.split_once(text, "=")) {
+            return Error("--set requires KEY=VALUE")
+        }
+        if flag == "--recipe" {
+            let digest = match string.split_once(text, "=") {
+                Some((_, h)) => clone(h),
+                None => clone(text),
+            }
+            if option.is_none(pkg_archive_core.parse_hex32(digest)) {
+                return Error("--recipe expects 64 lowercase hexadecimal digits")
+            }
+        }
+        map.insert(mut opts, clone(flag), take text)
+    }
+    let alias = match map.get(opts, "--instance") {
+        Some(a) => clone(a),
+        None => ""
+    }
+    if !installation_alias(alias) {
+        return Error("invalid installation alias")
+    }
+    let target = match req.positional {
+        Some(s) => clone(s),
+        None => ""
+    }
+    if target == "" {
+        return Error("installation update requires an App reference")
+    }
+    if let Some(id) = map.get(opts, "--request-id") {
+        hex_id(id, "--request-id")?
+    }
+    let offline = map.contains(opts, "--offline")
+    let planning = map.contains(opts, "--plan")
+    if (offline || map.contains(opts, "--plan-out")) && !planning {
+        return Error("--offline and --plan-out require --plan")
+    }
+    let root = match map.get(opts, "--root") {
+        Some(text) => match pkg_archive_core.parse_root_str(text) {
+            Some(r) => Some(r),
+            None => return Error("--root expects sha256:HEX"),
+        },
+        None => None,
+    }
+    if offline {
+        if !string.ends_with(target, ".hpkg") {
+            return Error("a static installation review requires a local .hpkg App archive")
+        }
+        for flag in ["--recipe", "--code-store", "--context", "--request-id", "--set", "--package-store"] {
+            if map.contains(opts, flag) {
+                return Error("\(flag) is not supported in a static installation review")
+            }
+        }
+    }
+    Ok(InstanceUpdate(alias: take alias, target: take target, offline, root, plan_out: optional(opts, "--plan-out")))
+}
+
+fn json_strings(items: List[String]) -> String {
+    let mut out = "["
+    for i in 0u64 .. list.len(items) {
+        if i > 0 {
+            string.push(mut out, ",")
+        }
+        std.json.push_quoted(mut out, items[i])
+    }
+    string.push(mut out, "]")
+    out
+}
+
+// The static review of an installation update. The archive's signed release names
+// the App, but only the host knows the installed predecessor, so the lineage and
+// version-precedence checks against it stay unresolved and the plan is not
+// reviewable.
+pub fn instance_report(
+    update: InstanceUpdate,
+    root: Inline[u8, 32],
+    release: Option[Bytes],
+    members: List[String],
+) -> Result[String, String] {
+    let Some(raw) = release else {
+        return Error("installation update requires authenticated lineage")
+    }
+    let st = app_review_core.decode_release_statement(clone(raw))?
+    if !app_review_core.digests_eq(st.root, root) {
+        return Error("wrong signed App root")
+    }
+    if list.is_empty(members) {
+        return Error("App requires hosted members")
+    }
+    let mut added = clone(members)
+    app_review_core.sort_strings(mut added)
+    let mut out = "{\"mode\":\"offline\",\"alias\":"
+    std.json.push_quoted(mut out, update.alias)
+    string.push(mut out, ",\"action\":\"update\",\"root\":")
+    std.json.push_quoted(mut out, pkg_archive_core.root_display(root))
+    string.push(mut out, ",\"release\":{\"origin\":")
+    std.json.push_quoted(mut out, st.lineage.origin)
+    string.push(mut out, ",\"scope\":")
+    std.json.push_quoted(mut out, st.lineage.scope)
+    string.push(mut out, ",\"name\":")
+    std.json.push_quoted(mut out, st.scoped_name)
+    string.push(mut out, ",\"version\":")
+    std.json.push_quoted(mut out, st.version)
+    string.push(mut out, "},\"previous\":null,\"hold\":\"installation receipt and authenticated floor required\",\"added\":\(json_strings(added)),\"carried\":[],\"reviewable\":false,\"unresolved\":[\"host predecessor\",\"release lineage\",\"version precedence\"]}")
+    Ok(take out)
+}
+
+pub fn instance_output(d: Dir, update: InstanceUpdate, json: bool, review: Result[String, String]) -> render.Output waits {
+    let result = match review {
+        Ok(r) => clone(r),
+        Error(why) => return startup_cmds.install_failure_output("update", "plan", json, None, Class(Negative()), "check_refused", None, clone(why), []),
+    }
+    let report = "{\"v\":2,\"command\":\"update\",\"contract\":\"plan\",\"exit\":0,\"exit_class\":\"ok\",\"outcome\":{\"kind\":\"Planned\",\"effect\":\"none\"},\"result\":\(result),\"diagnostics\":[],\"error\":null,\"next\":[]}\n"
+    if let Some(path) = update.plan_out {
+        if let Error(_) = new_common.create_exclusive(d, path, string.as_bytes(report)) {
+            return startup_cmds.install_failure_output("update", "plan", json, None, Class(Negative()), "io", Some("plan-out"), "cannot create a new --plan-out file", [])
+        }
+    }
+    render.Output(
+        status: 0,
+        out: if json {
+            take report
+        } else {
+            "static installation review of \(update.alias) (host predecessor, lineage and precedence unresolved)\n\(result)\n"
+        },
+        err: "",
+    )
+}
