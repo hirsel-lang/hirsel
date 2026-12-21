@@ -1,0 +1,560 @@
+const installed: Inline[u64, 1] = [0]
+
+type PackRuntime {
+    load: fn(u64, u32, u64) -> i32,
+    release: fn(u64),
+    launch: fn(u64, u64) -> i32,
+    open: fn(u64, u64, u64, u64) -> u64,
+    admit: fn(u64, u64, u64, u64, u64) -> bool,
+    stop: fn(u64, bool) -> bool,
+    close: fn(u64),
+    stage: fn(u64, u64, u32, u64, u64, u64) -> i32,
+    publish: fn(u64, u64, u64, u64) -> i32,
+    abandon: fn(u64, u64),
+    retire: fn(u64, u64, bool) -> i32,
+    unit: fn(u64) -> u64,
+    widen: fn(u64, u64, u64) -> Room,
+    give_back: fn(u64, u64) -> Room
+}
+
+type Room {
+    admitted: u64,
+    available: u64
+}
+
+type PackImage {
+    owner: u64,
+    scope: u64,
+    epoch: u64,
+    mounts: u64,
+    code_bytes: u64,
+    entry: u64
+}
+
+type PackLaunch {
+    plan: u64,
+    execution: u64,
+    inputs: u64,
+    refusal: u64,
+    pool: u64
+}
+
+type Generation {
+    image: PackImage,
+    registration: u64,
+    lease: u64,
+    next: u64
+}
+
+type Slot {
+    rt: u64,
+    pool: u64,
+    run: u64,
+    root: u64,
+    head: u64,
+    pending: u64,
+    retired: u64,
+    version: u64,
+    used: u64,
+    budget: u64,
+    status: u64,
+    prepare: bool,
+    started: bool,
+    stopping: bool,
+    lock: Inline[u64, 8],
+    ready: Inline[u64, 8]
+}
+
+@private_kernel
+fn kind_serving() -> u32 noalloc {
+    0u32
+}
+
+@private_kernel
+fn kind_prepare() -> u32 noalloc {
+    1u32
+}
+
+@private_kernel
+fn code(error: i32) -> u64 noalloc {
+    rt.u64(error) & 0xffffffff
+}
+
+@private_kernel
+fn unended() -> u64 noalloc {
+    0xffffffffffffffff
+}
+
+@private_kernel
+pub fn hirsel_core_hpr_install(table: u64) -> bool noalloc {
+    let mut complete = table != 0
+    let mut at = 0
+    while complete && at < bytes[PackRuntime] {
+        complete = rt.load64(table + at) != 0
+        at = at + 8
+    }
+    complete && rt.atomic_cas64(rt.global(installed), 0, table, AcqRel) == 0
+}
+
+@private_kernel
+fn slot_lock(s: u64) -> u64 noalloc {
+    s + rt.offset_of(Slot, lock)
+}
+
+@private_kernel
+fn slot_ready(s: u64) -> u64 noalloc {
+    s + rt.offset_of(Slot, ready)
+}
+
+@private_kernel
+fn hold(s: u64) noalloc {
+    let ignored = c.pthread_mutex_lock(slot_lock(s))
+}
+
+@private_kernel
+fn let_go(s: u64) noalloc {
+    let ignored = c.pthread_mutex_unlock(slot_lock(s))
+}
+
+@private_kernel
+fn ended_with(s: u64) -> u64 noalloc {
+    hold(s)
+    let result = rt.borrow(Slot, s).status
+    let_go(s)
+    result
+}
+
+@private_kernel
+fn ended(s: u64, result: u16) noalloc {
+    hold(s)
+    let slot = rt.borrow_mut(Slot, s)
+    slot.status = rt.u64(result)
+    let woke = c.pthread_cond_signal(slot_ready(s))
+    let_go(s)
+}
+
+@private_kernel
+fn drop_generation(table: u64, g: u64) noalloc {
+    rt.borrow(PackRuntime, table).release(rt.borrow(PackImage, g).owner)
+    c_void.free(g)
+}
+
+@private_kernel
+fn load_generation(
+    table: u64,
+    offer: u64,
+    kind: u32,
+    scope: u64,
+    epoch: u64,
+    mounts: u64,
+    out: u64,
+) -> u64 noalloc {
+    let g = c.calloc(1, bytes[Generation])
+    if g == 0 {
+        12
+    } else {
+        let error = code(rt.borrow(PackRuntime, table).load(offer, kind, g))
+        let image = rt.borrow(PackImage, g)
+        if error != 0 {
+            c_void.free(g)
+            error
+        } else if image.owner == 0 {
+            c_void.free(g)
+            1
+        } else if image.scope != scope
+            || image.epoch != epoch
+            || image.mounts != mounts
+            || (rt.u64(kind) <= 1 && image.entry == 0) {
+            drop_generation(table, g)
+            1
+        } else {
+            rt.store64(out, g)
+            0
+        }
+    }
+}
+
+@private_kernel
+fn stage_generation(s: u64, g: u64, kind: u32, lease: u64) -> u64 noalloc {
+    let slot = rt.borrow_mut(Slot, s)
+    let table = rt.borrow(PackRuntime, slot.rt)
+    let generation = rt.borrow_mut(Generation, g)
+    let owner = rt.borrow(PackImage, g).owner
+    let id = rt.stack_alloc(8, 8)
+    rt.store64(id, 0)
+    let error = code(table.stage(owner, slot.run, kind, slot.version, lease, id))
+    if error != 0 {
+        error
+    } else if rt.load64(id) == 0 {
+        table.abandon(owner, 0)
+        22
+    } else {
+        generation.registration = rt.load64(id)
+        generation.lease = lease
+        slot.pending = g
+        0
+    }
+}
+
+@private_kernel
+fn open_run(s: u64) -> u64 noalloc {
+    let slot = rt.borrow_mut(Slot, s)
+    let table = rt.borrow(PackRuntime, slot.rt)
+    let out = rt.stack_alloc(bytes[PackLaunch], 8)
+    rt.zero(out, bytes[PackLaunch])
+    let error = code(table.launch(rt.borrow(PackImage, slot.root).owner, out))
+    if error != 0 {
+        error
+    } else {
+        let start = rt.borrow(PackLaunch, out)
+        slot.pool = start.pool
+        slot.run = table.open(start.plan, start.execution, start.inputs, start.refusal)
+        if slot.run == 0 {
+            13
+        } else if slot.prepare {
+            0
+        } else {
+            let staged = stage_generation(s, slot.root, kind_serving(), 0)
+            if staged != 0 {
+                table.close(slot.run)
+            }
+            staged
+        }
+    }
+}
+
+@private_kernel
+fn open_slot(s: u64, offer: u64, scope: u64, epoch: u64, mounts: u64) -> u64 noalloc {
+    let slot = rt.borrow_mut(Slot, s)
+    let mut error = c.pthread_mutex_init(slot_lock(s), 0) & 0xffffffff
+    if error == 0 {
+        error = c.pthread_cond_init(slot_ready(s), 0) & 0xffffffff
+        if error == 0 {
+            let kind = if slot.prepare {
+                kind_prepare()
+            } else {
+                kind_serving()
+            }
+            let root = s + rt.offset_of(Slot, root)
+            error = load_generation(slot.rt, offer, kind, scope, epoch, mounts, root)
+            if error == 0 {
+                error = open_run(s)
+                if error != 0 {
+                    drop_generation(slot.rt, slot.root)
+                }
+            }
+            if error != 0 {
+                let destroyed = c.pthread_cond_destroy(slot_ready(s))
+            }
+        }
+        if error != 0 {
+            let destroyed = c.pthread_mutex_destroy(slot_lock(s))
+        }
+    }
+    error
+}
+
+@private_kernel
+pub fn hirsel_core_hpr_open(
+    offer: u64,
+    prepare: u8,
+    scope: u64,
+    epoch: u64,
+    mounts: u64,
+    budget: u64,
+    error: u64,
+    n: u64,
+) -> u64 noalloc {
+    let table = rt.atomic_load64(rt.global(installed), Acquire)
+    if n != 1 {
+        0
+    } else if table == 0 {
+        rt.store32(error, e_notsup())
+        0
+    } else if offer == 0 || scope == 0 || epoch == 0 || rt.u64(prepare) > 1 {
+        rt.store32(error, 22)
+        0
+    } else {
+        let s = c.calloc(1, bytes[Slot])
+        if s == 0 {
+            rt.store32(error, 12)
+            0
+        } else {
+            let slot = rt.borrow_mut(Slot, s)
+            slot.rt = table
+            slot.budget = budget
+            slot.prepare = prepare == 1u8
+            slot.status = unended()
+            let rc = open_slot(s, offer, scope, epoch, mounts)
+            rt.store32(error, rc)
+            if rc == 0 {
+                s
+            } else {
+                c_void.free(s)
+                0
+            }
+        }
+    }
+}
+
+@private_kernel
+pub fn hirsel_core_hpr_admit_entry(s: u64) -> u64 noalloc {
+    let slot = rt.borrow_mut(Slot, s)
+    if slot.started || slot.stopping || (!slot.prepare && slot.head == 0) {
+        22
+    } else {
+        let entry = rt.borrow(PackImage, slot.root).entry
+        if rt.borrow(PackRuntime, slot.rt).admit(slot.pool, slot.run, entry, s, rt.ptr(ended)) {
+            slot.started = true
+            0
+        } else {
+            slot.stopping = true
+            13
+        }
+    }
+}
+
+@private_kernel
+pub fn hirsel_core_hpr_stage(s: u64, offer: u64, head: u64, lease: u64) -> u64 noalloc {
+    let slot = rt.borrow(Slot, s)
+    if !slot.started || slot.prepare || slot.stopping || ended_with(s) != unended() {
+        22
+    } else if head != slot.version || slot.pending != 0 {
+        16
+    } else if head == 0xffffffffffffffff {
+        e_overflow()
+    } else {
+        let old = rt.borrow(PackImage, slot.head)
+        if old.code_bytes > slot.budget - slot.used {
+            28
+        } else {
+            let kind = if lease != 0 {
+                3u32
+            } else {
+                2u32
+            }
+            let cell = rt.stack_alloc(8, 8)
+            let mut error = load_generation(
+                slot.rt,
+                offer,
+                kind,
+                old.scope,
+                old.epoch,
+                old.mounts,
+                cell,
+            )
+            if error == 0 {
+                error = stage_generation(s, rt.load64(cell), kind, lease)
+                if error != 0 {
+                    drop_generation(slot.rt, rt.load64(cell))
+                }
+            }
+            error
+        }
+    }
+}
+
+@private_kernel
+pub fn hirsel_core_hpr_registration(s: u64) -> u64 noalloc {
+    let g = rt.borrow(Slot, s).pending
+    if g == 0 {
+        0
+    } else {
+        rt.borrow(Generation, g).registration
+    }
+}
+
+@private_kernel
+fn retire_head(s: u64) noalloc {
+    let slot = rt.borrow_mut(Slot, s)
+    if slot.head != 0 {
+        slot.used = slot.used + rt.borrow(PackImage, slot.head).code_bytes
+        let generation = rt.borrow_mut(Generation, slot.head)
+        generation.next = slot.retired
+        slot.retired = slot.head
+    }
+}
+
+@private_kernel
+pub fn hirsel_core_hpr_publish(s: u64, head: u64, registration: u64, lease: u64) -> u64 noalloc {
+    let slot = rt.borrow_mut(Slot, s)
+    let g = slot.pending
+    if g == 0
+        || slot.version != head
+        || rt.borrow(Generation, g).registration != registration
+        || rt.borrow(Generation, g).lease != lease
+        || slot.stopping
+        || ended_with(s) != unended() {
+        1
+    } else {
+        let owner = rt.borrow(PackImage, g).owner
+        let error = code(rt.borrow(PackRuntime, slot.rt).publish(owner, registration, head, lease))
+        if error == 0 {
+            retire_head(s)
+            slot.version = slot.version + 1
+            slot.head = g
+            slot.pending = 0
+        }
+        error
+    }
+}
+
+@private_kernel
+pub fn hirsel_core_hpr_abandon(s: u64, registration: u64) -> u64 noalloc {
+    let slot = rt.borrow_mut(Slot, s)
+    let g = slot.pending
+    if g == 0 || rt.borrow(Generation, g).registration != registration {
+        1
+    } else {
+        rt.borrow(PackRuntime, slot.rt).abandon(rt.borrow(PackImage, g).owner, registration)
+        slot.pending = 0
+        if g == slot.root {
+            slot.stopping = true
+        } else {
+            drop_generation(slot.rt, g)
+        }
+        0
+    }
+}
+
+@private_kernel
+pub fn hirsel_core_hpr_request_stop(s: u64, force: u8) -> u64 noalloc {
+    let slot = rt.borrow_mut(Slot, s)
+    if !slot.started || ended_with(s) != unended() {
+        10
+    } else if rt.borrow(PackRuntime, slot.rt).stop(slot.run, force != 0u8) {
+        slot.stopping = true
+        0
+    } else {
+        e_already()
+    }
+}
+
+@private_kernel
+fn reclaim(s: u64, blocking: bool) -> u64 noalloc {
+    let slot = rt.borrow_mut(Slot, s)
+    let table = rt.borrow(PackRuntime, slot.rt)
+    let mut link = s + rt.offset_of(Slot, retired)
+    let mut error = 0
+    while error == 0 && rt.load64(link) != 0 {
+        let g = rt.load64(link)
+        let generation = rt.borrow(Generation, g)
+        let image = rt.borrow(PackImage, g)
+        error = code(table.retire(image.owner, generation.registration, blocking))
+        if !blocking && error == 16 {
+            error = 0
+            link = g + rt.offset_of(Generation, next)
+        } else if error == 0 {
+            rt.store64(link, generation.next)
+            slot.used = slot.used - image.code_bytes
+            // The root factory pin also covers every helper of the execution.
+            if g != slot.root {
+                drop_generation(slot.rt, g)
+            }
+        }
+    }
+    error
+}
+
+@private_kernel
+pub fn hirsel_core_hpr_collect(s: u64, info: u64, n: u64) -> u64 noalloc {
+    if n != 4 {
+        22
+    } else {
+        let error = reclaim(s, false)
+        if error == 0 {
+            let slot = rt.borrow(Slot, s)
+            let result = ended_with(s)
+            let done = result != unended()
+            rt.store64(info, slot.version)
+            rt.store64(info + 8, slot.used)
+            rt.store64(
+                info + 16,
+                if done {
+                    1
+                } else {
+                    0
+                },
+            )
+            rt.store64(
+                info + 24,
+                if done {
+                    result
+                } else {
+                    0
+                },
+            )
+        }
+        error
+    }
+}
+
+@private_kernel
+pub fn hirsel_core_hpr_retire(s: u64) noalloc {
+    let slot = rt.borrow_mut(Slot, s)
+    let table = rt.borrow(PackRuntime, slot.rt)
+    if slot.pending != 0 {
+        let abandoned = hirsel_core_hpr_abandon(s, hirsel_core_hpr_registration(s))
+    }
+    if slot.started && ended_with(s) == unended() {
+        let asked = table.stop(slot.run, true)
+        hold(s)
+        while rt.borrow(Slot, s).status == unended() {
+            let ignored = c.pthread_cond_wait(slot_ready(s), slot_lock(s))
+        }
+        let_go(s)
+    }
+    retire_head(s)
+    if reclaim(s, true) != 0 {
+        c_void.abort()
+    }
+    table.close(slot.run)
+    drop_generation(slot.rt, slot.root)
+    let ready = c.pthread_cond_destroy(slot_ready(s))
+    let lock = c.pthread_mutex_destroy(slot_lock(s))
+    c_void.free(s)
+}
+
+@private_kernel
+fn resized(room: u64, admitted: u64, available: u64) -> u64 noalloc {
+    rt.store64(room, available)
+    if admitted != 0 {
+        1
+    } else {
+        2
+    }
+}
+
+@private_kernel
+pub fn hirsel_core_hpr_widen_unit_root(n: u64, ceiling: u64, room: u64, count: u64) -> u64 noalloc {
+    let table = rt.atomic_load64(rt.global(installed), Acquire)
+    let limit = rt.stack_alloc(8, 8)
+    if table == 0 || count != 1 {
+        0
+    } else {
+        let ctx = rt.borrow(PackRuntime, table).unit(limit)
+        if ctx == 0 || ceiling != rt.load64(limit) {
+            0
+        } else {
+            let r = rt.borrow(PackRuntime, table).widen(ctx, n, ceiling)
+            resized(room, r.admitted, r.available)
+        }
+    }
+}
+
+@private_kernel
+pub fn hirsel_core_hpr_give_back_unit_root(n: u64, room: u64, count: u64) -> u64 noalloc {
+    let table = rt.atomic_load64(rt.global(installed), Acquire)
+    let limit = rt.stack_alloc(8, 8)
+    if table == 0 || count != 1 {
+        0
+    } else {
+        let ctx = rt.borrow(PackRuntime, table).unit(limit)
+        if ctx == 0 {
+            0
+        } else {
+            let r = rt.borrow(PackRuntime, table).give_back(ctx, n)
+            resized(room, r.admitted, r.available)
+        }
+    }
+}

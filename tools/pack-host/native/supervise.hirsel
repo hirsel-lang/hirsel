@@ -1,0 +1,413 @@
+type Child {
+    pid: u64,
+    event: u64
+}
+
+type Launch {
+    image: u64,
+    path: u64,
+    length: u64,
+    dir: u64,
+    group: u64,
+    floor: u64,
+    map: u64,
+    n: u64,
+    argv: u64,
+    env: u64,
+    data: u64,
+    files: u64
+}
+
+@private_kernel
+fn no_fd() -> u64 noalloc {
+    0xffffffff
+}
+
+@private_kernel
+fn interrupted(rc: u64) -> bool noalloc {
+    rc == 0 - 4
+}
+
+@private_kernel
+fn error_of(rc: u64) -> u64 noalloc {
+    if failed(rc) {
+        0 - rc
+    } else {
+        0
+    }
+}
+
+@private_kernel
+fn bound(kind: u64, value: u64) -> u64 noalloc {
+    let pair = rt.stack_alloc(16, 8)
+    rt.store64(pair, value)
+    rt.store64(pair + 8, value)
+    error_of(os_limit(kind, pair))
+}
+
+@private_kernel
+pub fn hirsel_core_hpr_harden(data: u64, files: u64) -> u64 noalloc {
+    let mut error = bound(4, 0)
+    if error == 0 && data != 0 {
+        error = bound(2, data)
+    }
+    if error == 0 && files != 0 {
+        error = bound(limit_files(), files)
+    }
+    if error == 0 {
+        error = error_of(undumpable())
+    }
+    error
+}
+
+@private_kernel
+pub fn hirsel_core_hpr_pid(p: u64) -> u64 noalloc {
+    rt.borrow(Child, p).pid
+}
+
+@private_kernel
+pub fn hirsel_core_hpr_signal(p: u64, force: u8) -> u64 noalloc {
+    let child = rt.borrow(Child, p)
+    if child.pid == 0 {
+        10
+    } else {
+        let error = error_of(signal_child(child.pid, child.event, force != 0u8))
+        if error == 3 {
+            0
+        } else {
+            error
+        }
+    }
+}
+
+@private_kernel
+pub fn hirsel_core_hpr_close(p: u64) noalloc {
+    let child = rt.borrow(Child, p)
+    if child.pid != 0 {
+        let sent = hirsel_core_hpr_signal(p, 1u8)
+        while interrupted(wait_child(child.pid, 0, 0, 0)) {}
+    }
+    if child.event != no_fd() {
+        let closed = os_close(child.event)
+    }
+    c_void.free(p)
+}
+
+@private_kernel
+fn exited(p: u64) -> u64 noalloc {
+    let child = rt.borrow(Child, p)
+    if child.pid == 0 {
+        0 - 10
+    } else {
+        let info = rt.stack_alloc(128, 8)
+        rt.zero(info, 128)
+        let mut rc = peek_child(child.pid, child.event, info)
+        while interrupted(rc) {
+            rc = peek_child(child.pid, child.event, info)
+        }
+        if failed(rc) {
+            rc
+        } else if rt.load32(info + info_pid()) == child.pid {
+            1
+        } else {
+            0
+        }
+    }
+}
+
+@private_kernel
+fn watched(p: u64, interrupt: u64, ms: u64) -> u64 noalloc {
+    let fds = rt.stack_alloc(16, 8)
+    let end = millis() + ms
+    let mut out = 0
+    let mut waiting = true
+    while waiting {
+        out = exited(p)
+        if out != 0 {
+            waiting = false
+        } else {
+            rt.store32(fds, rt.borrow(Child, p).event)
+            rt.store32(fds + 4, 1)
+            rt.store32(fds + 8, interrupt)
+            rt.store32(fds + 12, 1)
+            let now = millis()
+            let left = if now >= end {
+                0
+            } else {
+                end - now
+            }
+            let ready = os_poll(fds, 2, left)
+            if !interrupted(ready) || left == 0 {
+                waiting = false
+                out = if failed(ready) || ready == 0 {
+                    ready
+                } else if ((rt.load16(fds + 6) | rt.load16(fds + 14)) & 0x20) != 0 {
+                    0 - 9
+                } else if rt.load16(fds + 14) != 0 {
+                    2
+                } else {
+                    exited(p)
+                }
+            }
+        }
+    }
+    out
+}
+
+@private_kernel
+pub fn hirsel_core_hpr_observe(p: u64, interrupt: i32, ms: i32) -> u64 noalloc {
+    if interrupt < -1i32 || ms < 0i32 {
+        0 - 22
+    } else {
+        watched(p, rt.u64(interrupt) & 0xffffffff, rt.u64(ms))
+    }
+}
+
+@private_kernel
+fn micros(t: u64) -> u64 noalloc {
+    rt.load64(t) * 1000000 + rt.load32(t + 8)
+}
+
+@private_kernel
+fn collect(p: u64, usage: u64) -> u64 noalloc {
+    let child = rt.borrow_mut(Child, p)
+    let status_word = rt.stack_alloc(8, 8)
+    let spent = rt.stack_alloc(144, 8)
+    let mut rc = wait_child(child.pid, status_word, 1, spent)
+    while interrupted(rc) {
+        rc = wait_child(child.pid, status_word, 1, spent)
+    }
+    if failed(rc) || rc == 0 {
+        rc
+    } else {
+        child.pid = 0
+        let code = rt.load32(status_word)
+        let sig = code & 0x7f
+        rt.store64(
+            usage,
+            if sig == 0 {
+                (code >> 8) & 0xff
+            } else {
+                0
+            },
+        )
+        rt.store64(usage + 8, sig)
+        rt.store64(usage + 16, micros(spent))
+        rt.store64(usage + 24, micros(spent + 16))
+        rt.store64(usage + 32, rt.load64(spent + 32) * resident_unit())
+        1
+    }
+}
+
+@private_kernel
+pub fn hirsel_core_hpr_reap(p: u64, usage: u64, n: u64) -> u64 noalloc {
+    if n != 5 {
+        0 - 22
+    } else {
+        let ready = exited(p)
+        if ready == 1 {
+            collect(p, usage)
+        } else {
+            ready
+        }
+    }
+}
+
+@private_kernel
+fn words(p: u64, n: u64) -> u64 noalloc {
+    let mut count = 1
+    let mut at = 0
+    while at < n {
+        if rt.load8(p + at) == 0 {
+            count = count + 1
+        }
+        at = at + 1
+    }
+    let out = c.calloc(count, 8)
+    if out != 0 {
+        let mut next = out
+        at = 0
+        while at < n {
+            if at == 0 || rt.load8(p + at - 1) == 0 {
+                rt.store64(next, p + at)
+                next = next + 8
+            }
+            at = at + 1
+        }
+    }
+    out
+}
+
+@private_kernel
+fn terminated(p: u64, n: u64) -> bool noalloc {
+    n == 0 || rt.load8(p + n - 1) == 0
+}
+
+@private_kernel
+fn assigned(map: u64, n: u64, fd: u64) -> bool noalloc {
+    let mut at = 0
+    while at < n && rt.load32(map + at * 4 + 4) != fd {
+        at = at + 2
+    }
+    at < n
+}
+
+// The first descriptor above every destination, or 0 for an invalid map.
+@private_kernel
+fn floor_of(map: u64, n: u64, files: u64) -> u64 noalloc {
+    let mut floor = 3
+    let mut at = 0
+    while floor != 0 && at < n {
+        let from = rt.load32(map + at * 4)
+        let to = rt.load32(map + at * 4 + 4)
+        if from > 0x7fffffff
+            || to >= 0x7fffffff
+            || (files != 0 && to >= files)
+            || failed(os_fcntl(from, 1, 0))
+            || assigned(map, at, to) {
+            floor = 0
+        } else if to >= floor {
+            floor = to + 1
+        }
+        at = at + 2
+    }
+    floor
+}
+
+@private_kernel
+fn launchable(image: u64, dir: u64) -> bool noalloc {
+    let st = rt.stack_alloc(144, 8)
+    !failed(os_fstat(image, st))
+        && is_regular(st)
+        && (st_mode(st) & 0xfff) == 0x140
+        && st_uid(st) == os_geteuid()
+        && !failed(os_fstat(dir, st))
+        && is_directory(st)
+}
+
+// Copy every source above all destinations before changing any descriptor.
+@private_kernel
+fn mapped(p: u64, l: u64, map: u64) -> u64 noalloc {
+    let plan = rt.borrow(Launch, l)
+    let mut error = 0
+    let mut made = 0
+    while error == 0 && made < plan.n {
+        let fd = os_dup_floor(rt.load32(map + made * 4), plan.floor)
+        if failed(fd) {
+            error = 0 - fd
+        } else {
+            rt.store32(plan.map + made * 4, fd)
+            rt.store32(plan.map + made * 4 + 4, rt.load32(map + made * 4 + 4))
+            made = made + 2
+        }
+    }
+    if error == 0 {
+        error = launch(p, l)
+    }
+    while made > 0 {
+        made = made - 2
+        let closed = os_close(rt.load32(plan.map + made * 4))
+    }
+    error
+}
+
+@private_kernel
+fn launched(p: u64, l: u64, map: u64) -> u64 noalloc {
+    let plan = rt.borrow_mut(Launch, l)
+    let image = os_dup_floor(plan.image, plan.floor)
+    if failed(image) {
+        0 - image
+    } else {
+        plan.image = image
+        let error = if plan.argv == 0 || plan.env == 0 || plan.map == 0 {
+            12
+        } else {
+            mapped(p, l, map)
+        }
+        let closed = os_close(image)
+        error
+    }
+}
+
+@private_kernel
+pub fn hirsel_core_hpr_spawn_on_parent(
+    image: u32,
+    path: u64,
+    length: u64,
+    dir: u32,
+    group: u32,
+    map: u64,
+    n: u64,
+    argv: u64,
+    argc: u64,
+    env: u64,
+    envc: u64,
+    data: u64,
+    files: u64,
+    error: u64,
+    count: u64,
+) -> u64 noalloc {
+    if count != 1 {
+        0
+    } else {
+        rt.store32(error, 22)
+        let floor = if argc != 0
+            && rt.load8(argv) != 0
+            && terminated(argv, argc)
+            && terminated(env, envc)
+            && (n & 1) == 0
+            && launchable(rt.u64(image), rt.u64(dir)) {
+            floor_of(map, n, files)
+        } else {
+            0
+        }
+        if floor == 0 {
+            0
+        } else {
+            let p = c.calloc(1, bytes[Child])
+            if p == 0 {
+                rt.store32(error, 12)
+                0
+            } else {
+                let child = rt.borrow_mut(Child, p)
+                child.event = no_fd()
+                let l = rt.stack_alloc(bytes[Launch], 8)
+                let plan = rt.borrow_mut(Launch, l)
+                plan.image = rt.u64(image)
+                plan.path = path
+                plan.length = length
+                plan.dir = rt.u64(dir)
+                plan.group = rt.u64(group)
+                plan.floor = floor
+                plan.map = c.calloc(n + 1, 4)
+                plan.n = n
+                plan.argv = words(argv, argc)
+                plan.env = words(env, envc)
+                plan.data = data
+                plan.files = files
+                let rc = launched(p, l, map)
+                rt.store32(error, rc)
+                c_void.free(plan.map)
+                c_void.free(plan.argv)
+                c_void.free(plan.env)
+                if rc == 0 {
+                    p
+                } else {
+                    hirsel_core_hpr_close(p)
+                    0
+                }
+            }
+        }
+    }
+}
+
+@private_kernel
+pub fn hirsel_core_hpr_descriptor(g: u64) -> u64 noalloc {
+    rt.load64(g)
+}
+
+@private_kernel
+pub fn hirsel_core_hpr_release(g: u64) noalloc {
+    let closed = os_close(rt.load64(g))
+    c_void.free(g)
+}
