@@ -137,9 +137,11 @@ fn read_family() -> runners.decl.Family {
     family("store-read", "i9", ["pmu", "reserved-cores"], 3600u64)
 }
 
-/// Every read cell, `<workload>/<version>/<argument>...`: resident fetch_many by shape, batch
-/// and arm with a Cold control; membership against fetch and fetch_bytes across the inline and
-/// BLOB value sizes; long String keys; checkpoint cache admission; and opening after SIGKILL.
+/// Every read cell, `<workload>/<version>/<argument>...`: resident and Directory fetch_many by
+/// shape, batch and arm with a Cold control; membership against fetch and fetch_bytes across
+/// the inline and BLOB value sizes; long String keys; checkpoint cache admission; explicit
+/// storage-tier separation (resident, lazy-checkpoint, confirmed tiered-pager); loaded-latency
+/// controls separating load interference from batch size; and opening after SIGKILL.
 pub fn read_cells() -> List[String] {
     let mut out: List[String] = list.new()
     for shape in ["fit", "large"] {
@@ -165,7 +167,42 @@ pub fn read_cells() -> List[String] {
         list.push(mut out, "checkpoint-cache/v1/\(pattern)")
     }
     list.push(mut out, "reopen/v1/open")
+    for shape in ["dir-fit", "dir-large"] {
+        list.push(mut out, "fetch-many/v1/\(shape)/64/serial")
+    }
+    for tier in ["resident", "lazy-checkpoint", "tiered-pager"] {
+        for batch in ["16", "64"] {
+            list.push(mut out, "tier/v1/\(tier)/\(batch)")
+        }
+    }
+    for mode in ["alone", "disjoint-read"] {
+        for batch in ["1", "4", "16", "64"] {
+            list.push(mut out, "loaded-latency/v1/\(mode)/\(batch)")
+        }
+    }
+    list.push(mut out, "loaded-latency/v1/disjoint-write/1")
     out
+}
+
+fn is_tiered_read(s: String) -> bool {
+    string.contains(s, "/cold/")
+        || string.starts_with(s, "checkpoint-cache/")
+        || string.contains(s, "/checkpoint-cache/")
+        || string.starts_with(s, "tier/v1/tiered-pager/")
+        || string.contains(s, "/tier/v1/tiered-pager/")
+}
+
+fn is_lazy_read(s: String) -> bool {
+    string.starts_with(s, "tier/v1/lazy-checkpoint/")
+        || string.contains(s, "/tier/v1/lazy-checkpoint/")
+}
+
+fn is_loaded_read(s: String) -> bool {
+    string.starts_with(s, "loaded-latency/") || string.contains(s, "/loaded-latency/")
+}
+
+fn is_disjoint_loaded(s: String) -> bool {
+    is_loaded_read(s) && string.contains(s, "/disjoint-")
 }
 
 /// A read cell's bench arguments: the versioned workload, then its own arguments.
@@ -188,7 +225,8 @@ pub fn read_argv(cell: String) -> Result[List[String], String] {
 }
 
 /// Clean metrics come from the bench's timed passes and the runner's peak RSS; the whole-process
-/// counters (fixture build included) are diagnostics only.
+/// counters (fixture build included) are diagnostics only. Tiered, lazy-checkpoint and
+/// loaded-latency rows also require their runtime path-confirmation counters.
 fn read_metrics(cell: String) -> List[model.wire.MetricDecl] {
     let mut out: List[model.wire.MetricDecl] = [runners.decl.wall_ns("wall_ns")]
     if string.starts_with(cell, "reopen/") {
@@ -197,6 +235,23 @@ fn read_metrics(cell: String) -> List[model.wire.MetricDecl] {
         list.push(mut out, runners.decl.rate("keys_per_s"))
         for p in ["p50_ns", "p95_ns", "p99_ns"] {
             list.push(mut out, runners.decl.wall_ns(p))
+        }
+    }
+    if is_tiered_read(cell) {
+        list.push(mut out, count("pager_demands"))
+        list.push(mut out, count("pager_faults"))
+        list.push(mut out, runners.decl.tally("pager_cache_hits"))
+    }
+    if is_lazy_read(cell) {
+        list.push(mut out, runners.decl.size("lazy_cached_bytes"))
+        list.push(mut out, count("lazy_cached_pages"))
+    }
+    if is_loaded_read(cell) {
+        for w in ["queue_p50_ns", "queue_p99_ns", "service_p50_ns", "service_p99_ns"] {
+            list.push(mut out, runners.decl.wall_ns(w))
+        }
+        if is_disjoint_loaded(cell) {
+            list.push(mut out, count("traffic_ops"))
         }
     }
     list.push(mut out, runners.decl.peak_rss())
@@ -223,9 +278,11 @@ fn read_value(words: List[String], name: String, line: String) -> Result[u64, St
 }
 
 /// The clean metrics of one read row from its report: the bench's stdout (`DONE <digest> <ns>`,
-/// `WORK ...`, `READS <n>`, `LAT <p50> <p95> <p99>`) and the runner's `PEAK_KB <kb>`. The bench
-/// fails before WORK unless its digest matched the key oracle, so a report without WORK, with
-/// a reordered or short read log, or with unordered tails is refused.
+/// `WORK ...`, `READS <n>`, `LAT <p50> <p95> <p99>`, plus `PAGER`/`CACHE`/`WAIT`/`TRAFFIC`
+/// where required) and the runner's `PEAK_KB <kb>`. The bench fails before WORK unless its
+/// digest matched the key oracle, so a report with a zero digest, without WORK, with a
+/// reordered or short read log, with unordered tails, or lacking confirmed tier/traffic
+/// counters is refused.
 pub fn read_report(row: String, report: String) -> Result[List[model.wire.Metric], String] {
     let Some(r) = declared(row) else {
         return Error("\(row) is not a Store row")
@@ -233,11 +290,16 @@ pub fn read_report(row: String, report: String) -> Result[List[model.wire.Metric
     if !string.starts_with(row, "store/read/") {
         return Error("\(row) is not a read row")
     }
+    let mut work_digest: Option[u64] = None
     let mut done: Option[u64] = None
     let mut keys: Option[u64] = None
     let mut open_ns: Option[u64] = None
     let mut reads: Option[u64] = None
     let mut tails: Option[(u64, u64, u64)] = None
+    let mut pager: Option[(u64, u64, u64, u64, u64)] = None
+    let mut cache: Option[(u64, u64)] = None
+    let mut waits: Option[(u64, u64, u64, u64)] = None
+    let mut traffic: Option[u64] = None
     let mut peak: Option[u64] = None
     let mut at = 0u64
     while let Some((raw, next)) = string.next_line(report, at) {
@@ -254,6 +316,7 @@ pub fn read_report(row: String, report: String) -> Result[List[model.wire.Metric
         }
         match words[0] {
             "DONE" => {
+                work_digest = Some(read_word(words, 1u64, line)?)
                 done = Some(read_word(words, 2u64, line)?)
             },
             "WORK" => {
@@ -274,14 +337,43 @@ pub fn read_report(row: String, report: String) -> Result[List[model.wire.Metric
                     read_word(words, 3u64, line)?,
                 ))
             },
+            "PAGER" => {
+                pager = Some((
+                    read_value(words, "demands", line)?,
+                    read_value(words, "frames", line)?,
+                    read_value(words, "faults", line)?,
+                    read_value(words, "hits", line)?,
+                    read_value(words, "tiered", line)?,
+                ))
+            },
+            "CACHE" => {
+                cache = Some((
+                    read_value(words, "cached_bytes", line)?,
+                    read_value(words, "pages", line)?,
+                ))
+            },
+            "WAIT" => {
+                waits = Some((
+                    read_value(words, "queue_p50", line)?,
+                    read_value(words, "queue_p99", line)?,
+                    read_value(words, "service_p50", line)?,
+                    read_value(words, "service_p99", line)?,
+                ))
+            },
+            "TRAFFIC" => {
+                traffic = Some(read_value(words, "ops", line)?)
+            },
             "PEAK_KB" => {
                 peak = Some(read_word(words, 1u64, line)?)
             },
             _ => (),
         }
     }
-    let (Some(ns), Some(n), Some(kb)) = (done, keys, peak) else {
+    let (Some(digest), Some(ns), Some(n), Some(kb)) = (work_digest, done, keys, peak) else {
         return Error("\(row) report lacks DONE, WORK or PEAK_KB")
+    }
+    if digest == 0u64 {
+        return Error("\(row) report has an empty work digest")
     }
     if ns == 0u64 || n == 0u64 || kb == 0u64 {
         return Error("\(row) report has an empty timed pass")
@@ -296,9 +388,12 @@ pub fn read_report(row: String, report: String) -> Result[List[model.wire.Metric
         if p50 == 0u64 || p50 > p95 || p95 > p99 {
             return Error("\(row) report has unordered latency tails")
         }
-        if string.starts_with(row, "store/read/fetch-many/")
-            && !string.contains(row, "/staged/")
-            && !string.contains(row, "/cold/")
+        if (
+            string.starts_with(row, "store/read/fetch-many/")
+                && !string.contains(row, "/staged/")
+                && !string.contains(row, "/cold/")
+                || string.starts_with(row, "store/read/tier/")
+        )
             && reads != Some(n) {
             return Error("\(row) report logged a read count other than its \(n) keys")
         }
@@ -309,6 +404,48 @@ pub fn read_report(row: String, report: String) -> Result[List[model.wire.Metric
         list.push(mut out, runners.decl.whole("p50_ns", p50))
         list.push(mut out, runners.decl.whole("p95_ns", p95))
         list.push(mut out, runners.decl.whole("p99_ns", p99))
+    }
+    if is_tiered_read(row) {
+        let Some((demands, frames, faults, hits, tiered)) = pager else {
+            return Error("\(row) report lacks PAGER confirmation")
+        }
+        if demands == 0u64 || faults == 0u64 || tiered == 0u64 || frames < faults {
+            return Error("\(row) report did not confirm Tiered pager faults")
+        }
+        list.push(mut out, runners.decl.whole("pager_demands", demands))
+        list.push(mut out, runners.decl.whole("pager_faults", faults))
+        list.push(mut out, runners.decl.whole("pager_cache_hits", hits))
+    }
+    if is_lazy_read(row) {
+        let Some((cached_bytes, pages)) = cache else {
+            return Error("\(row) report lacks CACHE confirmation")
+        }
+        if cached_bytes == 0u64 || pages == 0u64 {
+            return Error("\(row) report did not confirm lazy checkpoint reads")
+        }
+        list.push(mut out, runners.decl.whole("lazy_cached_bytes", cached_bytes))
+        list.push(mut out, runners.decl.whole("lazy_cached_pages", pages))
+    }
+    if is_loaded_read(row) {
+        let Some((qp50, qp99, sp50, sp99)) = waits else {
+            return Error("\(row) report lacks WAIT attribution")
+        }
+        if qp50 == 0u64 || qp50 > qp99 || sp50 == 0u64 || sp50 > sp99 {
+            return Error("\(row) report has invalid queue or service wait tails")
+        }
+        list.push(mut out, runners.decl.whole("queue_p50_ns", qp50))
+        list.push(mut out, runners.decl.whole("queue_p99_ns", qp99))
+        list.push(mut out, runners.decl.whole("service_p50_ns", sp50))
+        list.push(mut out, runners.decl.whole("service_p99_ns", sp99))
+        if is_disjoint_loaded(row) {
+            let Some(ops) = traffic else {
+                return Error("\(row) report lacks TRAFFIC count")
+            }
+            if ops == 0u64 {
+                return Error("\(row) report logged no disjoint concurrent traffic")
+            }
+            list.push(mut out, runners.decl.whole("traffic_ops", ops))
+        }
     }
     list.push(mut out, runners.decl.whole("peak_rss_bytes", kb * 1024u64))
     for m in out {

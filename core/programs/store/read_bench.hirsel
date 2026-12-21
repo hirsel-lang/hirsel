@@ -87,17 +87,106 @@ fn read_bench_value(k: u64) -> u64 {
     k * 3 + 1
 }
 
-fn read_bench_tails(take samples: List[u64]) -> String {
+fn read_bench_percentiles(take samples: List[u64]) -> (u64, u64, u64) {
     let mut s = take samples
     list.sort_ordered(mut s)
     let n = list.len(s)
     if n == 0 {
-        return "LAT 0 0 0"
+        return (0, 0, 0)
     }
     let p50 = s[order.min(n - 1, n * 500 / 1000)]
     let p95 = s[order.min(n - 1, n * 950 / 1000)]
     let p99 = s[order.min(n - 1, n * 990 / 1000)]
+    (p50, p95, p99)
+}
+
+fn read_bench_tails(take samples: List[u64]) -> String {
+    let (p50, p95, p99) = read_bench_percentiles(take samples)
     "LAT \(p50) \(p95) \(p99)"
+}
+
+type ReadBenchPagerStats: send {
+    demands: u64,
+    frames: u64,
+    faults: u64,
+    hits: u64
+}
+
+fn read_bench_pager_proxy(
+    take link: (Receiver[pager.PagerCommand], pager.PagerPort),
+) -> ReadBenchPagerStats waits {
+    let (take inbox, take outlet) = take link
+    let mut demands = 0u64
+    let mut frames = 0u64
+    let mut faults = 0u64
+    let mut hits = 0u64
+    loop forever {
+        let Ok((take message, _)) = channel.receive(inbox) else {
+            return ReadBenchPagerStats(demands, frames, faults, hits)
+        }
+        match take message {
+            PagerPoint(take demand, take orig_answer) => {
+                let (
+                    take tx,
+                    take rx,
+                ): (
+                    Sender[Result[pager.TieredPointDelivery, types.Failure]],
+                    Receiver[Result[pager.TieredPointDelivery, types.Failure]],
+                ) = channel.new(1)
+                let Ok(()) = pager.send_pager(outlet, PagerPoint(take demand, take tx)) else {
+                    return ReadBenchPagerStats(demands, frames, faults, hits)
+                }
+                let Ok(take reply) = channel.receive(rx) else {
+                    return ReadBenchPagerStats(demands, frames, faults, hits)
+                }
+                if let Ok(delivery) = view reply {
+                    demands += 1
+                    let count = list.len(delivery.frames)
+                    frames += count
+                    faults += delivery.faults
+                    hits += int.saturating_sub(count, delivery.faults)
+                }
+                let _ = channel.send(orig_answer, take reply)
+            },
+            take other => {
+                let Ok(()) = pager.send_pager(outlet, take other) else {
+                    return ReadBenchPagerStats(demands, frames, faults, hits)
+                }
+            },
+        }
+    }
+}
+
+fn read_bench_proxy_reader(db: Db, tasks: Tasks) -> (Reader, Task[ReadBenchPagerStats]) waits {
+    let Some(real) = pager.pager_requests(db.pager) else {
+        fail("read bench: expected Tiered pager port")
+    }
+    let (proxy, inbox, _) = pager.pager_channel(16)
+    let counter = task.spawn(
+        tasks,
+        bytes 2097152,
+        (take inbox, pager.share_port(real)),
+        read_bench_pager_proxy,
+    )
+    let mut r = read_bench_ok(
+        open_reader(db.store, open_number(db), Some(take proxy), pager.reader_pins(db.pager)),
+        "proxy reader",
+    )
+    if let Some(disk) = view db.disk {
+        r.hydrated = Some(latest.handle(disk.hydrated_holders))
+        r.lazy_cache = Some(latest.handle(disk.lazy_read_cache))
+    }
+    (take r, take counter)
+}
+
+fn read_bench_join_pager(take counter: Task[ReadBenchPagerStats]) -> ReadBenchPagerStats waits {
+    match task.join(take counter) {
+        Ok(stats) => stats,
+        Error(Failed(cs)) => fail("read bench: pager proxy failed: \(std.task.causes_text(cs))"),
+        Error(
+            Cancelled(cs),
+        ) => fail("read bench: pager proxy cancelled: \(std.task.causes_text(cs))"),
+    }
 }
 
 fn read_bench_body(
@@ -115,6 +204,9 @@ fn read_bench_body(
         let arm = read_bench_arg(argv, 3)
         if shape == "cold" {
             return read_bench_cold(d, c, r, tasks, out, batch, arm)
+        }
+        if shape == "dir-fit" || shape == "dir-large" {
+            return read_bench_dir_fetch_many(d, c, r, tasks, out, shape, batch, arm)
         }
         return read_bench_fetch_many(d, c, r, out, shape, batch, arm)
     }
@@ -134,6 +226,28 @@ fn read_bench_body(
     }
     if workload == "checkpoint-cache/v1" {
         return read_bench_checkpoint_cache(d, c, r, tasks, out, read_bench_arg(argv, 1))
+    }
+    if workload == "tier/v1" {
+        return read_bench_tier(
+            d,
+            c,
+            r,
+            tasks,
+            out,
+            read_bench_arg(argv, 1),
+            read_bench_number(argv, 2),
+        )
+    }
+    if workload == "loaded-latency/v1" {
+        return read_bench_loaded_latency(
+            d,
+            c,
+            r,
+            tasks,
+            out,
+            read_bench_arg(argv, 1),
+            read_bench_number(argv, 2),
+        )
     }
     if workload == "reopen/v1" {
         return read_bench_reopen(d, c, r, tasks, out, read_bench_arg(argv, 1))
@@ -608,8 +722,151 @@ fn read_bench_cold_read(
     clone(ran.value)
 }
 
+fn read_bench_tiered_look_u64(
+    rd: Reader,
+    snap: Snapshot,
+    t: Table[u64, u64],
+    keys: List[u64],
+    arm: String,
+) -> (List[Option[u64]], List[Read]) waits {
+    let looked = result
+        .unwrap(look_scoped(
+        rd,
+        snap,
+        Some(READ_BENCH_STEPS),
+        scoped fn(tx: Tx) -> Result[List[Option[u64]], Error] {
+            read_bench_arm(tx, t, keys, arm)
+        },
+    ))
+    let Seen(take seen) = take looked else {
+        fail("read bench: the tiered look stopped")
+    }
+    let Seen(value: take value, reads: take reads, ..) = take seen
+    (result.unwrap(take value), take reads)
+}
+
+// Real Directory pair (`dir-fit` = 4,096 rows, `dir-large` = 262,144 rows): durable checkpoint
+// before READY, hot resident reads (`!has_lazy_checkpoint(db)` and `accounts(db).tiered == 0`),
+// plus post-run reopen verification against the oracle digest.
+fn read_bench_dir_fetch_many(
+    d: Dir,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+    out: Stdout,
+    shape: String,
+    batch: u64,
+    arm: String,
+) -> Result[(), Exit] waits {
+    let n = if shape == "dir-fit" {
+        READ_BENCH_FIT_ROWS
+    } else {
+        262144u64
+    }
+    let batch_shape = if shape == "dir-fit" {
+        "fit"
+    } else {
+        "large"
+    }
+    let mut label = string.with_capacity(64)
+    string.push(mut label, "read-dir-")
+    let child = result.unwrap(host.mkdtemp(d, mut label))
+    let mut db = read_bench_ok(
+        open(tasks, child, c, r, read_bench_reopen_opening(true)),
+        "dir open",
+    )
+    let t = read_bench_table(mut db, "rows")
+    read_bench_fill(mut db, t, n)
+    let ticket = read_bench_ok(checkpoint(mut db), "dir checkpoint")
+    read_bench_ok(durable(mut db, ticket), "dir durable")
+    if has_lazy_checkpoint(db) {
+        fail("read bench: resident directory fixture unexpectedly lazy")
+    }
+    if accounts(db).tiered != 0 {
+        fail("read bench: resident directory fixture unexpectedly tiered")
+    }
+    let batches = read_bench_batches(batch_shape, n, batch)
+    let (expected, hits) = read_bench_oracle(batches, n)
+    let rd = result.unwrap(reader(db))
+    let snap = snapshot(db)
+    let mut gate = result.unwrap(host.open(d, "gate", Read))
+    if arm == "walk-serial" || arm == "walk-interleave" {
+        read_bench_line(out, "READY")
+        read_bench_gate(mut gate)?
+        let started = host.mono_ns(c)
+        let mut found = 0u64
+        for keys in batches {
+            found += read_bench_walk_look(rd, snap, t, keys, arm)
+        }
+        let elapsed = host.mono_ns(c) - started
+        read_bench_line(out, "DONE \(found) \(elapsed)")
+        if found != hits {
+            fail("read bench: dir walk found \(found) != oracle \(hits)")
+        }
+        read_bench_line(
+            out, "WORK ops \(list.len(batches)) keys \(READ_BENCH_KEYS) hits \(hits) rows \(n)",
+        )
+        read_bench_line(out, "LAT 0 0 0")
+        result.unwrap(close(take db))
+        return read_bench_gate(mut gate)
+    }
+    read_bench_line(out, "READY")
+    read_bench_gate(mut gate)?
+    let started = host.mono_ns(c)
+    let mut digest = 0u64
+    for keys in batches {
+        let (take rows, _) = read_bench_look(rd, snap, t, keys, arm)
+        for row in rows {
+            digest = read_bench_row(digest, row)
+        }
+    }
+    let elapsed = host.mono_ns(c) - started
+    read_bench_line(out, "DONE \(digest) \(elapsed)")
+    if digest != expected {
+        fail("read bench: dir fetch-many digest \(digest) != oracle \(expected)")
+    }
+    read_bench_line(
+        out, "WORK ops \(list.len(batches)) keys \(READ_BENCH_KEYS) hits \(hits) rows \(n)",
+    )
+    let mut samples: List[u64] = list.with_capacity(list.len(batches))
+    let mut events = 0u64
+    for keys in batches {
+        let at = host.mono_ns(c)
+        let (_, reads) = read_bench_look(rd, snap, t, keys, arm)
+        list.push(mut samples, host.mono_ns(c) - at)
+        read_bench_check_reads(keys, reads)
+        events += list.len(reads)
+    }
+    read_bench_line(out, "READS \(events)")
+    read_bench_line(out, read_bench_tails(take samples))
+    drop(take rd)
+    result.unwrap(close(take db))
+    // Reopen verification: durable Directory checkpoint reproduces the first batch's rows.
+    let mut reopened = read_bench_ok(
+        open(tasks, child, c, r, read_bench_reopen_opening(false)),
+        "dir reopen verify",
+    )
+    let rt = read_bench_ok(
+        table(mut reopened, "rows", std.codec.key_u64(), std.codec.of_u64()),
+        "dir reopen table",
+    )
+    let rrd = result.unwrap(reader(reopened))
+    let rsnap = snapshot(reopened)
+    let (take check_rows, _) = read_bench_look(rrd, rsnap, rt, batches[0], arm)
+    for j in 0 .. list.len(batches[0]) {
+        if check_rows[j] != Some(read_bench_value(batches[0][j])) {
+            fail("read bench: dir reopen verification mismatch")
+        }
+    }
+    drop(take rrd)
+    result.unwrap(close(take reopened))
+    read_bench_gate(mut gate)
+}
+
 // Each operation is one writer `run` over a freshly reopened Tiered table: its first touches
 // are Cold, so the body reruns once per batch while the batch's misses are served together.
+// Pass 1 times cold writer runs unproxied; Pass 2 reopens fresh for cold per-op latency tails;
+// Pass 3 reopens fresh with a counting pager proxy to confirm real disk pager faults > 0.
 fn read_bench_cold(
     d: Dir,
     c: Clock,
@@ -636,6 +893,13 @@ fn read_bench_cold(
         table(mut db, "rows", std.codec.key_u64(), std.codec.of_u64()),
         "cold table",
     )
+    if !pager.has_requests(db.pager) {
+        fail("read bench: cold reopen has no Tiered pager")
+    }
+    let tiered_bytes = accounts(db).tiered
+    if tiered_bytes == 0 {
+        fail("read bench: cold reopen has 0 tiered bytes")
+    }
     let before = accounts(db).rerun_attempts
     let mut gate = result.unwrap(host.open(d, "gate", Read))
     read_bench_line(out, "READY")
@@ -653,17 +917,60 @@ fn read_bench_cold(
         fail("read bench: cold digest \(digest) != oracle \(expected)")
     }
     let reruns = accounts(db).rerun_attempts - before
+    if reruns == 0 {
+        fail("read bench: cold pass had 0 Tiered reruns")
+    }
     read_bench_line(
         out, "WORK ops \(ops) keys \(ops * batch) hits \(hits) rows \(n) reruns \(reruns)",
+    )
+    result.unwrap(close(take db))
+    // Pass 2: fresh cold reopen for unproxied per-op cold latency tails.
+    let mut db2 = read_bench_ok(
+        open(tasks, child, c, r, read_bench_tiered_opening(false)),
+        "cold reopen latency",
+    )
+    let t2 = read_bench_ok(
+        table(mut db2, "rows", std.codec.key_u64(), std.codec.of_u64()),
+        "cold table latency",
     )
     let mut samples: List[u64] = list.with_capacity(ops)
     for keys in batches {
         let at = host.mono_ns(c)
-        let _ = read_bench_cold_read(mut db, t, keys, arm)
+        let _ = read_bench_cold_read(mut db2, t2, keys, arm)
         list.push(mut samples, host.mono_ns(c) - at)
     }
+    result.unwrap(close(take db2))
+    // Pass 3: fresh cold reopen through counting pager proxy to confirm disk faults > 0.
+    let mut db3 = read_bench_ok(
+        open(tasks, child, c, r, read_bench_tiered_opening(false)),
+        "cold reopen confirm",
+    )
+    let t3 = read_bench_ok(
+        table(mut db3, "rows", std.codec.key_u64(), std.codec.of_u64()),
+        "cold table confirm",
+    )
+    let snap3 = snapshot(db3)
+    let (take prd, take counter) = read_bench_proxy_reader(db3, tasks)
+    let mut confirm = 0u64
+    for keys in batches {
+        let (take rows, _) = read_bench_tiered_look_u64(prd, snap3, t3, keys, arm)
+        for row in rows {
+            confirm = read_bench_row(confirm, row)
+        }
+    }
+    drop(take prd)
+    let stats = read_bench_join_pager(take counter)
+    result.unwrap(close(take db3))
+    if confirm != expected {
+        fail("read bench: cold pager confirmation digest \(confirm) != oracle \(expected)")
+    }
+    if stats.demands == 0 || stats.faults == 0 {
+        fail("read bench: cold pass did not exercise Tiered pager faults")
+    }
+    read_bench_line(
+        out, "PAGER demands \(stats.demands) frames \(stats.frames) faults \(stats.faults) hits \(stats.hits) reruns \(reruns) tiered \(tiered_bytes)",
+    )
     read_bench_line(out, read_bench_tails(take samples))
-    result.unwrap(close(take db))
     read_bench_gate(mut gate)
 }
 
@@ -956,7 +1263,7 @@ fn read_bench_string_look(
 
 // ---- checkpoint-cache/v1 -------------------------------------------------------------------
 
-const READ_BENCH_CACHE_VALUE: u64 = 512
+const READ_BENCH_CACHE_VALUE: u64 = 1000
 
 const READ_BENCH_CACHE_BATCH: u64 = 64
 
@@ -1068,6 +1375,35 @@ fn read_bench_cache_run(
     ran.value
 }
 
+fn read_bench_tiered_look_bytes(
+    rd: Reader,
+    snap: Snapshot,
+    t: Table[u64, Bytes],
+    keys: List[u64],
+) -> (u64, List[Read]) waits {
+    let looked = result
+        .unwrap(look_scoped(
+        rd,
+        snap,
+        Some(READ_BENCH_STEPS),
+        scoped fn(tx: Tx) -> Result[u64, Error] {
+            let mut sum = 0u64
+            for row in fetch_many(tx, t, keys)? {
+                let Some(v) = row else {
+                    return Error(Missing("read bench row"))
+                }
+                sum += list.len(v) + int.widen(v[0])
+            }
+            Ok(sum)
+        },
+    ))
+    let Seen(take seen) = take looked else {
+        fail("read bench: tiered bytes look stopped")
+    }
+    let Seen(value: take value, reads: take reads, ..) = take seen
+    (result.unwrap(take value), take reads)
+}
+
 fn read_bench_checkpoint_cache(
     d: Dir,
     c: Clock,
@@ -1084,7 +1420,9 @@ fn read_bench_checkpoint_cache(
     let n = order.max(4096u64, plan.cache_bytes * 2 / (READ_BENCH_CACHE_VALUE + 64) / 64 * 64)
     let ops = read_bench_cache_ops(pattern, n)
     let mut expected = 0u64
+    let mut total_keys = 0u64
     for (keys, _) in ops {
+        total_keys += list.len(keys)
         for k in keys {
             expected += READ_BENCH_CACHE_VALUE + k % 251
         }
@@ -1103,13 +1441,14 @@ fn read_bench_checkpoint_cache(
     read_bench_ok(set_residency(mut db, t.id, Tiered(compress: false)), "cache residency")
     let mut first = 0u64
     while first < n forever {
+        let last = order.min(n, first + 1024)
         let done = read_bench_ok(
             run(
                 mut db,
                 Some(READ_BENCH_STEPS),
-                (copy_env(t), first),
-                fn(mut tx: Tx, env: (Table[u64, Bytes], u64)) -> Result[(), Error] {
-                    for k in env.1 .. env.1 + 64 {
+                (copy_env(t), first, last),
+                fn(mut tx: Tx, env: (Table[u64, Bytes], u64, u64)) -> Result[(), Error] {
+                    for k in env.1 .. env.2 {
                         put(mut tx, env.0, k, read_bench_cache_value(k))?
                     }
                     Ok(())
@@ -1120,7 +1459,7 @@ fn read_bench_checkpoint_cache(
         let Committed(_) = done else {
             fail("read bench: cache fill")
         }
-        first += 64
+        first = last
     }
     let ticket = read_bench_ok(checkpoint(mut db), "cache checkpoint")
     read_bench_ok(durable(mut db, ticket), "cache durable")
@@ -1133,6 +1472,13 @@ fn read_bench_checkpoint_cache(
         table(mut db, "pages", std.codec.key_u64(), std.codec.of_bytes()),
         "cache table",
     )
+    if !pager.has_requests(db.pager) {
+        fail("read bench: cache reopen has no Tiered pager")
+    }
+    let tiered_bytes = accounts(db).tiered
+    if tiered_bytes == 0 {
+        fail("read bench: cache reopen has 0 tiered bytes")
+    }
     let before = accounts(db).rerun_attempts
     let mut gate = result.unwrap(host.open(d, "gate", Read))
     read_bench_line(out, "READY")
@@ -1153,16 +1499,895 @@ fn read_bench_checkpoint_cache(
     if total != expected {
         fail("read bench: cache total \(total) != oracle \(expected)")
     }
+    let total_reruns = accounts(db).rerun_attempts - before
+    if total_reruns == 0 {
+        fail("read bench: cache pass had 0 Tiered reruns")
+    }
     let tail = order.min(64u64, list.len(reruns))
     let mut last = 0u64
     for i in list.len(reruns) - tail .. list.len(reruns) {
         last += reruns[i]
     }
     read_bench_line(
-        out, "WORK ops \(list.len(ops)) rows \(n) cache \(plan.cache_bytes) reruns \(accounts(db).rerun_attempts - before) tail_reruns \(last)",
+        out, "WORK ops \(list.len(ops)) keys \(total_keys) rows \(n) cache \(plan.cache_bytes) reruns \(total_reruns) tail_reruns \(last)",
+    )
+    result.unwrap(close(take db))
+    // Fresh reopen with counting pager proxy confirms real disk pager faults > 0.
+    let mut db2 = read_bench_ok(
+        open(tasks, child, c, r, read_bench_tiered_opening(false)),
+        "cache reopen confirm",
+    )
+    let t2 = read_bench_ok(
+        table(mut db2, "pages", std.codec.key_u64(), std.codec.of_bytes()),
+        "cache table confirm",
+    )
+    let snap2 = snapshot(db2)
+    let (take prd, take counter) = read_bench_proxy_reader(db2, tasks)
+    let mut confirm = 0u64
+    for (keys, _) in ops {
+        let (part, _) = read_bench_tiered_look_bytes(prd, snap2, t2, keys)
+        confirm += part
+    }
+    drop(take prd)
+    let stats = read_bench_join_pager(take counter)
+    result.unwrap(close(take db2))
+    if confirm != expected {
+        fail("read bench: cache pager confirm \(confirm) != oracle \(expected)")
+    }
+    if stats.demands == 0 || stats.faults == 0 {
+        fail("read bench: cache pass did not exercise Tiered pager faults")
+    }
+    read_bench_line(
+        out, "PAGER demands \(stats.demands) frames \(stats.frames) faults \(stats.faults) hits \(stats.hits) reruns \(total_reruns) tiered \(tiered_bytes)",
     )
     read_bench_line(out, read_bench_tails(take samples))
+    read_bench_gate(mut gate)
+}
+
+// ---- tier/v1 -------------------------------------------------------------------------------
+// Equal-budget comparison across Resident, Lazy Checkpoint, and Confirmed Tiered Pager paths
+// on identical 65,536-row inline tables (`u64 -> Bytes(256)`), identical seeded key batches
+// (16,384 keys), and the same `Reader` + `look_scoped` + `fetch_many` read path.
+
+const READ_BENCH_TIER_ROWS: u64 = 65536
+
+const READ_BENCH_TIER_VALUE: u64 = 256
+
+const READ_BENCH_TIER_KEYS: u64 = 16384
+
+fn read_bench_tier_value(k: u64) -> Bytes {
+    read_bench_blob(k, READ_BENCH_TIER_VALUE)
+}
+
+fn read_bench_tier_fill(mut db: Db, t: Table[u64, Bytes], n: u64, tiered: bool) waits {
+    let mut first = 0u64
+    while first < n forever {
+        let last = order.min(n, first + 1024)
+        let steps = if tiered {
+            Some(READ_BENCH_STEPS)
+        } else {
+            None
+        }
+        let done = read_bench_ok(
+            run(
+                mut db,
+                steps,
+                (copy_env(t), first, last),
+                fn(mut tx: Tx, env: (Table[u64, Bytes], u64, u64)) -> Result[(), Error] {
+                    for k in env.1 .. env.2 {
+                        put(mut tx, env.0, k, read_bench_tier_value(k))?
+                    }
+                    Ok(())
+                },
+            ),
+            "tier fill",
+        )
+        let Committed(_) = done else {
+            fail("read bench: tier fill")
+        }
+        first = last
+    }
+}
+
+fn read_bench_tier_look(
+    rd: Reader,
+    snap: Snapshot,
+    t: Table[u64, Bytes],
+    keys: List[u64],
+    tiered: bool,
+) -> (u64, List[Read]) waits {
+    let steps = if tiered {
+        Some(READ_BENCH_STEPS)
+    } else {
+        None
+    }
+    let looked = result
+        .unwrap(look_scoped(
+        rd,
+        snap,
+        steps,
+        scoped fn(tx: Tx) -> Result[u64, Error] {
+            let mut sum = 0u64
+            for row in fetch_many(tx, t, keys)? {
+                let Some(v) = row else {
+                    return Error(Missing("read bench tier row"))
+                }
+                sum = read_bench_mix(sum, list.len(v) * 256 + int.widen(v[0]))
+            }
+            Ok(sum)
+        },
+    ))
+    let Seen(take seen) = take looked else {
+        fail("read bench: tier look stopped")
+    }
+    let Seen(value: take value, reads: take reads, ..) = take seen
+    (result.unwrap(take value), take reads)
+}
+
+fn read_bench_tier(
+    d: Dir,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+    out: Stdout,
+    tier: String,
+    batch: u64,
+) -> Result[(), Exit] waits {
+    if tier != "resident" && tier != "lazy-checkpoint" && tier != "tiered-pager" {
+        fail("read bench: unknown storage tier \(tier)")
+    }
+    let n = READ_BENCH_TIER_ROWS
+    let all = read_bench_batches("large", n, batch)
+    let ops = order.min(list.len(all), READ_BENCH_TIER_KEYS / batch)
+    let mut batches: List[List[u64]] = list.with_capacity(ops)
+    let mut expected = 0u64
+    let mut total_keys = 0u64
+    for i in 0 .. ops {
+        let keys = clone(all[i])
+        let mut batch_digest = 0u64
+        for k in keys {
+            batch_digest = read_bench_mix(batch_digest, READ_BENCH_TIER_VALUE * 256 + k % 251)
+            total_keys += 1
+        }
+        expected = read_bench_mix(expected, batch_digest)
+        list.push(mut batches, take keys)
+    }
+    let mut label = string.with_capacity(64)
+    string.push(mut label, "read-tier-")
+    let child = result.unwrap(host.mkdtemp(d, mut label))
+    let is_tiered = tier == "tiered-pager"
+    let opening = if is_tiered {
+        read_bench_tiered_opening(true)
+    } else {
+        read_bench_reopen_opening(true)
+    }
+    let mut db = read_bench_ok(open(tasks, child, c, r, opening), "tier open")
+    let mut decl = read_bench_ok(declare(db, Migrate), "tier declare")
+    let declared = read_bench_ok(
+        declare_table_with(mut decl, "rows", std.codec.key_u64(), std.codec.of_bytes()),
+        "tier declare table",
+    )
+    let t = read_bench_ok(finish(mut decl, take declared), "tier finish")
+    let _ = read_bench_ok(seal(mut db, take decl), "tier seal")
+    if is_tiered {
+        read_bench_ok(set_residency(mut db, t.id, Tiered(compress: false)), "tier residency")
+    }
+    read_bench_tier_fill(mut db, t, n, is_tiered)
+    let ticket = read_bench_ok(checkpoint(mut db), "tier checkpoint")
+    read_bench_ok(durable(mut db, ticket), "tier durable")
+    let mut gate = result.unwrap(host.open(d, "gate", Read))
+    if tier == "resident" {
+        if has_lazy_checkpoint(db) || accounts(db).tiered != 0 {
+            fail("read bench: resident tier violated residency invariants")
+        }
+        let rd = result.unwrap(reader(db))
+        let snap = snapshot(db)
+        read_bench_line(out, "READY")
+        read_bench_gate(mut gate)?
+        let started = host.mono_ns(c)
+        let mut digest = 0u64
+        for keys in batches {
+            let (part, _) = read_bench_tier_look(rd, snap, t, keys, false)
+            digest = read_bench_mix(digest, part)
+        }
+        let elapsed = host.mono_ns(c) - started
+        read_bench_line(out, "DONE \(digest) \(elapsed)")
+        if digest != expected {
+            fail("read bench: resident tier digest \(digest) != oracle \(expected)")
+        }
+        read_bench_line(out, "WORK ops \(ops) keys \(total_keys) hits \(total_keys) rows \(n)")
+        let mut samples: List[u64] = list.with_capacity(ops)
+        let mut events = 0u64
+        for keys in batches {
+            let at = host.mono_ns(c)
+            let (_, reads) = read_bench_tier_look(rd, snap, t, keys, false)
+            list.push(mut samples, host.mono_ns(c) - at)
+            read_bench_check_reads(keys, reads)
+            events += list.len(reads)
+        }
+        read_bench_line(out, "TIER resident lazy 0 tiered 0")
+        read_bench_line(out, "READS \(events)")
+        read_bench_line(out, read_bench_tails(take samples))
+        drop(take rd)
+        result.unwrap(close(take db))
+        // Durable reopen verification.
+        let mut check_db = read_bench_ok(
+            open(tasks, child, c, r, read_bench_reopen_opening(false)),
+            "tier resident reopen verify",
+        )
+        let ct = read_bench_ok(
+            table(mut check_db, "rows", std.codec.key_u64(), std.codec.of_bytes()),
+            "tier resident reopen table",
+        )
+        let crd = result.unwrap(reader(check_db))
+        let csnap = snapshot(check_db)
+        let (first_part, _) = read_bench_tier_look(crd, csnap, ct, batches[0], false)
+        let mut expect0 = 0u64
+        for k in batches[0] {
+            expect0 = read_bench_mix(expect0, READ_BENCH_TIER_VALUE * 256 + k % 251)
+        }
+        if first_part != expect0 {
+            fail("read bench: resident tier reopen verify mismatch")
+        }
+        drop(take crd)
+        result.unwrap(close(take check_db))
+        return read_bench_gate(mut gate)
+    }
     result.unwrap(close(take db))
+    if tier == "lazy-checkpoint" {
+        let mut ldb = read_bench_ok(
+            open(tasks, child, c, r, read_bench_reopen_opening(false)),
+            "lazy reopen",
+        )
+        if !has_lazy_checkpoint(ldb) {
+            fail("read bench: lazy-checkpoint reopen did not stay lazy")
+        }
+        let lt = read_bench_ok(
+            table(mut ldb, "rows", std.codec.key_u64(), std.codec.of_bytes()),
+            "lazy table",
+        )
+        let lrd = result.unwrap(reader(ldb))
+        let lsnap = snapshot(ldb)
+        read_bench_line(out, "READY")
+        read_bench_gate(mut gate)?
+        let started = host.mono_ns(c)
+        let mut digest = 0u64
+        for keys in batches {
+            let (part, _) = read_bench_tier_look(lrd, lsnap, lt, keys, false)
+            digest = read_bench_mix(digest, part)
+        }
+        let elapsed = host.mono_ns(c) - started
+        read_bench_line(out, "DONE \(digest) \(elapsed)")
+        if digest != expected {
+            fail("read bench: lazy-checkpoint digest \(digest) != oracle \(expected)")
+        }
+        if !has_lazy_checkpoint(ldb) {
+            fail("read bench: lazy-checkpoint reads hydrated the checkpoint")
+        }
+        let (cached_bytes, scan_bytes, cached_pages, cached_nodes, cached_packs, cached_blobs) = {
+            let Some(disk) = view ldb.disk else {
+                fail("read bench: lazy-checkpoint missing disk state")
+            }
+            let cache = latest.read(disk.lazy_read_cache)
+            if cache.retired || cache.cached_bytes == 0 || map.len(cache.pages) == 0 {
+                fail("read bench: lazy-checkpoint cache did not record page reads")
+            }
+            (
+                cache.cached_bytes,
+                cache.scan_bytes,
+                map.len(cache.pages),
+                map.len(cache.nodes),
+                map.len(cache.packs_raw),
+                map.len(cache.blobs),
+            )
+        }
+        drop(take lrd)
+        result.unwrap(close(take ldb))
+        // Pass 2: fresh reopen so latency tails measure true cold lazy-checkpoint reads.
+        let mut ldb2 = read_bench_ok(
+            open(tasks, child, c, r, read_bench_reopen_opening(false)),
+            "lazy reopen latency",
+        )
+        if !has_lazy_checkpoint(ldb2) {
+            fail("read bench: lazy-checkpoint latency reopen did not stay lazy")
+        }
+        let lt2 = read_bench_ok(
+            table(mut ldb2, "rows", std.codec.key_u64(), std.codec.of_bytes()),
+            "lazy table latency",
+        )
+        let lrd2 = result.unwrap(reader(ldb2))
+        let lsnap2 = snapshot(ldb2)
+        let mut samples: List[u64] = list.with_capacity(ops)
+        let mut events = 0u64
+        for keys in batches {
+            let at = host.mono_ns(c)
+            let (_, reads) = read_bench_tier_look(lrd2, lsnap2, lt2, keys, false)
+            list.push(mut samples, host.mono_ns(c) - at)
+            read_bench_check_reads(keys, reads)
+            events += list.len(reads)
+        }
+        drop(take lrd2)
+        result.unwrap(close(take ldb2))
+        read_bench_line(out, "WORK ops \(ops) keys \(total_keys) hits \(total_keys) rows \(n)")
+        read_bench_line(
+            out, "CACHE cached_bytes \(cached_bytes) scan_bytes \(scan_bytes) pages \(cached_pages) nodes \(cached_nodes) packs \(cached_packs) blobs \(cached_blobs)",
+        )
+        read_bench_line(out, "READS \(events)")
+        read_bench_line(out, read_bench_tails(take samples))
+        return read_bench_gate(mut gate)
+    }
+    // tier == "tiered-pager":
+    let mut tdb = read_bench_ok(
+        open(tasks, child, c, r, read_bench_tiered_opening(false)),
+        "tiered reopen",
+    )
+    if !pager.has_requests(tdb.pager) {
+        fail("read bench: tiered-pager reopen has no pager")
+    }
+    let tiered_bytes = accounts(tdb).tiered
+    if tiered_bytes == 0 {
+        fail("read bench: tiered-pager reopen has 0 tiered bytes")
+    }
+    let tt = read_bench_ok(
+        table(mut tdb, "rows", std.codec.key_u64(), std.codec.of_bytes()),
+        "tiered table",
+    )
+    let trd = result.unwrap(reader(tdb))
+    let tsnap = snapshot(tdb)
+    read_bench_line(out, "READY")
+    read_bench_gate(mut gate)?
+    let started = host.mono_ns(c)
+    let mut digest = 0u64
+    for keys in batches {
+        let (part, _) = read_bench_tier_look(trd, tsnap, tt, keys, true)
+        digest = read_bench_mix(digest, part)
+    }
+    let elapsed = host.mono_ns(c) - started
+    read_bench_line(out, "DONE \(digest) \(elapsed)")
+    if digest != expected {
+        fail("read bench: tiered-pager digest \(digest) != oracle \(expected)")
+    }
+    drop(take trd)
+    result.unwrap(close(take tdb))
+    // Pass 2: fresh reopen for unproxied cold Tiered pager per-op latency tails.
+    let mut tdb2 = read_bench_ok(
+        open(tasks, child, c, r, read_bench_tiered_opening(false)),
+        "tiered reopen latency",
+    )
+    let tt2 = read_bench_ok(
+        table(mut tdb2, "rows", std.codec.key_u64(), std.codec.of_bytes()),
+        "tiered table latency",
+    )
+    let trd2 = result.unwrap(reader(tdb2))
+    let tsnap2 = snapshot(tdb2)
+    let mut samples: List[u64] = list.with_capacity(ops)
+    let mut events = 0u64
+    for keys in batches {
+        let at = host.mono_ns(c)
+        let (_, reads) = read_bench_tier_look(trd2, tsnap2, tt2, keys, true)
+        list.push(mut samples, host.mono_ns(c) - at)
+        read_bench_check_reads(keys, reads)
+        events += list.len(reads)
+    }
+    drop(take trd2)
+    result.unwrap(close(take tdb2))
+    // Pass 3: fresh reopen with counting pager proxy confirms real disk pager faults > 0.
+    let mut tdb3 = read_bench_ok(
+        open(tasks, child, c, r, read_bench_tiered_opening(false)),
+        "tiered reopen confirm",
+    )
+    let tt3 = read_bench_ok(
+        table(mut tdb3, "rows", std.codec.key_u64(), std.codec.of_bytes()),
+        "tiered table confirm",
+    )
+    let tsnap3 = snapshot(tdb3)
+    let (take prd, take counter) = read_bench_proxy_reader(tdb3, tasks)
+    let mut confirm = 0u64
+    for keys in batches {
+        let (part, _) = read_bench_tier_look(prd, tsnap3, tt3, keys, true)
+        confirm = read_bench_mix(confirm, part)
+    }
+    drop(take prd)
+    let stats = read_bench_join_pager(take counter)
+    result.unwrap(close(take tdb3))
+    if confirm != expected {
+        fail("read bench: tiered-pager confirm \(confirm) != oracle \(expected)")
+    }
+    if stats.demands == 0 || stats.faults == 0 {
+        fail("read bench: tiered-pager did not exercise Tiered pager faults")
+    }
+    read_bench_line(out, "WORK ops \(ops) keys \(total_keys) hits \(total_keys) rows \(n)")
+    read_bench_line(
+        out, "PAGER demands \(stats.demands) frames \(stats.frames) faults \(stats.faults) hits \(stats.hits) reruns 0 tiered \(tiered_bytes)",
+    )
+    read_bench_line(out, "READS \(events)")
+    read_bench_line(out, read_bench_tails(take samples))
+    read_bench_gate(mut gate)
+}
+
+// ---- loaded-latency/v1 ---------------------------------------------------------------------
+// Dependent probe `get`s (`batch=1`) and dependent batched `fetch_many` (`batch=4,16,64`) at
+// equal key budget (8,192 keys) on a durable Directory store: `alone` vs `disjoint-read` vs
+// `disjoint-write` on a completely disjoint `bg` table, separating queue wait vs service wait.
+
+const READ_BENCH_LOADED_ROWS: u64 = 65536
+
+const READ_BENCH_LOADED_KEYS: u64 = 8192
+
+const READ_BENCH_LOADED_SEED: u64 = 0x9E3779B97F4A7C15u64
+
+type ReadBenchLoadedReq: send =
+    LoadedProbe(u64, List[u64], u64, Sender[(List[Option[u64]], u64, u64)])
+    | LoadedBgRead(List[u64], Sender[u64])
+    | LoadedBgWrite(u64, u64, Sender[u64])
+
+fn read_bench_loaded_service(
+    mut db: Db,
+    rd: Reader,
+    probe: Table[u64, u64],
+    bg: Table[u64, u64],
+    c: Clock,
+    take inbox: Receiver[ReadBenchLoadedReq],
+) waits {
+    loop forever {
+        let Ok(take req) = channel.receive(inbox) else {
+            return ()
+        }
+        match take req {
+            LoadedProbe(req_id, take keys, submit_ns, take reply) => {
+                let start = host.mono_ns(c)
+                let q_ns = int.saturating_sub(start, submit_ns)
+                if prof.enabled() {
+                    prof.mark(
+                        prof.ENTITY_REQUEST,
+                        req_id,
+                        prof.STAGE_HEAD_QUEUE,
+                        prof.EDGE_END,
+                        0,
+                        0,
+                        q_ns,
+                    )
+                    prof.mark(
+                        prof.ENTITY_REQUEST,
+                        req_id,
+                        prof.STAGE_HEAD_RUN,
+                        prof.EDGE_BEGIN,
+                        0,
+                        0,
+                        0,
+                    )
+                    prof.mark(
+                        prof.ENTITY_REQUEST,
+                        req_id,
+                        prof.STAGE_STORE,
+                        prof.EDGE_BEGIN,
+                        0,
+                        0,
+                        list.len(keys),
+                    )
+                }
+                let snap = snapshot(db)
+                let (take rows, _) = read_bench_look(rd, snap, probe, keys, "serial")
+                let end = host.mono_ns(c)
+                let s_ns = int.saturating_sub(end, start)
+                if prof.enabled() {
+                    prof.mark(
+                        prof.ENTITY_REQUEST,
+                        req_id,
+                        prof.STAGE_STORE,
+                        prof.EDGE_END,
+                        0,
+                        0,
+                        s_ns,
+                    )
+                    prof.mark(
+                        prof.ENTITY_REQUEST,
+                        req_id,
+                        prof.STAGE_HEAD_RUN,
+                        prof.EDGE_END,
+                        0,
+                        0,
+                        s_ns,
+                    )
+                }
+                let _ = channel.send(reply, (take rows, q_ns, s_ns))
+            },
+            LoadedBgRead(take keys, take reply) => {
+                let snap = snapshot(db)
+                let (take rows, _) = read_bench_look(rd, snap, bg, keys, "serial")
+                let mut hits = 0u64
+                for row in rows {
+                    if option.is_some(row) {
+                        hits += 1
+                    }
+                }
+                let _ = channel.send(reply, hits)
+            },
+            LoadedBgWrite(k, v, take reply) => {
+                let done = read_bench_ok(
+                    run(
+                        mut db,
+                        None,
+                        (copy_env(bg), k, v),
+                        fn(mut tx: Tx, env: (Table[u64, u64], u64, u64)) -> Result[(), Error] {
+                            put(mut tx, env.0, env.1, env.2)
+                        },
+                    ),
+                    "loaded bg write",
+                )
+                let Committed(_) = done else {
+                    fail("read bench: loaded bg write did not commit")
+                }
+                let _ = channel.send(reply, 1u64)
+            },
+        }
+    }
+}
+
+type ReadBenchProbeClient: send {
+    c: Clock,
+    req: Sender[ReadBenchLoadedReq],
+    stops: List[Sender[()]],
+    ready_rxs: List[Receiver[()]],
+    n: u64,
+    batch: u64,
+    ops: u64
+}
+
+type ReadBenchProbeResult: send {
+    digest: u64,
+    elapsed: u64,
+    digest2: u64,
+    totals: List[u64],
+    queues: List[u64],
+    services: List[u64]
+}
+
+fn read_bench_probe_client(take p: ReadBenchProbeClient) -> ReadBenchProbeResult waits {
+    let ReadBenchProbeClient(
+        c: c,
+        req: take req,
+        stops: take stops,
+        ready_rxs: take ready_rxs,
+        n: n,
+        batch: batch,
+        ops: ops,
+    ) = take p
+    for rx in ready_rxs {
+        let _ = channel.receive(rx)
+    }
+    let started = host.mono_ns(c)
+    let (digest, _, _, _) = read_bench_loaded_run(c, channel.sender(req), n, batch, ops, false)
+    let elapsed = host.mono_ns(c) - started
+    let (
+        digest2,
+        take totals,
+        take queues,
+        take services,
+    ) = read_bench_loaded_run(c, channel.sender(req), n, batch, ops, true)
+    for stx in stops {
+        let _ = channel.try_send(stx, ())
+    }
+    drop(take req)
+    ReadBenchProbeResult(
+        digest,
+        elapsed,
+        digest2,
+        totals: take totals,
+        queues: take queues,
+        services: take services,
+    )
+}
+
+type ReadBenchBgWorker: send {
+    req: Sender[ReadBenchLoadedReq],
+    stop: Receiver[()],
+    started: Sender[()],
+    seed: u64,
+    n: u64,
+    writes: bool
+}
+
+fn read_bench_bg_worker(take w: ReadBenchBgWorker) -> u64 waits {
+    let ReadBenchBgWorker(
+        req: take req,
+        stop: take stop,
+        started: take started,
+        seed: seed,
+        n: n,
+        writes: writes,
+    ) = take w
+    let mut ops = 0u64
+    let mut state = seed
+    let mut notified = false
+    loop forever {
+        match channel.try_receive(stop) {
+            Ok(_) => return ops,
+            Error(Closed) => return ops,
+            Error(Empty) => (),
+        }
+        if writes {
+            let k = splitmix64(state) % n
+            state += 1
+            let (take rtx, take rrx): (Sender[u64], Receiver[u64]) = channel.new(1)
+            let Ok(
+                (),
+            ) = channel.send(req, LoadedBgWrite(k, read_bench_value(k) + 1, take rtx)) else {
+                return ops
+            }
+            let Ok(_) = channel.receive(rrx) else {
+                return ops
+            }
+        } else {
+            let mut keys: List[u64] = list.with_capacity(64)
+            for j in 0u64 .. 64 {
+                list.push(mut keys, splitmix64(state + j) % n)
+            }
+            state += 64
+            let (take rtx, take rrx): (Sender[u64], Receiver[u64]) = channel.new(1)
+            let Ok(()) = channel.send(req, LoadedBgRead(take keys, take rtx)) else {
+                return ops
+            }
+            let Ok(_) = channel.receive(rrx) else {
+                return ops
+            }
+        }
+        ops += 1
+        if !notified {
+            notified = true
+            let _ = channel.try_send(started, ())
+        }
+    }
+}
+
+fn read_bench_loaded_oracle(n: u64, batch: u64, ops: u64) -> u64 {
+    let mut state = READ_BENCH_LOADED_SEED
+    let mut digest = 0u64
+    for op in 0 .. ops {
+        for j in 0 .. batch {
+            let k = read_bench_mix(state, op * 256 + j) % n
+            let v = read_bench_value(k)
+            state = read_bench_row(state, Some(v))
+            digest = read_bench_row(digest, Some(v))
+        }
+    }
+    digest
+}
+
+fn read_bench_loaded_run(
+    c: Clock,
+    req: Sender[ReadBenchLoadedReq],
+    n: u64,
+    batch: u64,
+    ops: u64,
+    collect: bool,
+) -> (u64, List[u64], List[u64], List[u64]) waits {
+    let mut state = READ_BENCH_LOADED_SEED
+    let mut digest = 0u64
+    let mut totals: List[u64] = if collect {
+        list.with_capacity(ops)
+    } else {
+        list.new()
+    }
+    let mut queues: List[u64] = if collect {
+        list.with_capacity(ops)
+    } else {
+        list.new()
+    }
+    let mut services: List[u64] = if collect {
+        list.with_capacity(ops)
+    } else {
+        list.new()
+    }
+    for op in 0 .. ops {
+        let mut keys: List[u64] = list.with_capacity(batch)
+        let mut step_state = state
+        for j in 0 .. batch {
+            let k = read_bench_mix(step_state, op * 256 + j) % n
+            list.push(mut keys, k)
+            step_state = read_bench_row(step_state, Some(read_bench_value(k)))
+        }
+        let (
+            take rtx,
+            take rrx,
+        ): (
+            Sender[(List[Option[u64]], u64, u64)],
+            Receiver[(List[Option[u64]], u64, u64)],
+        ) = channel.new(1)
+        let req_id = op + 1
+        let submit = host.mono_ns(c)
+        if prof.enabled() {
+            prof.mark(
+                prof.ENTITY_REQUEST,
+                req_id,
+                prof.STAGE_HEAD_QUEUE,
+                prof.EDGE_BEGIN,
+                0,
+                0,
+                batch,
+            )
+        }
+        let Ok(()) = channel.send(req, LoadedProbe(req_id, take keys, submit, take rtx)) else {
+            fail("read bench: loaded service closed")
+        }
+        let Ok((take rows, q_ns, s_ns)) = channel.receive(rrx) else {
+            fail("read bench: loaded reply closed")
+        }
+        let done = host.mono_ns(c)
+        for row in rows {
+            state = read_bench_row(state, row)
+            digest = read_bench_row(digest, row)
+        }
+        if collect {
+            list.push(mut totals, int.saturating_sub(done, submit))
+            list.push(mut queues, q_ns)
+            list.push(mut services, s_ns)
+        }
+    }
+    (digest, take totals, take queues, take services)
+}
+
+fn read_bench_loaded_latency(
+    d: Dir,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+    out: Stdout,
+    mode: String,
+    batch: u64,
+) -> Result[(), Exit] waits {
+    if mode != "alone" && mode != "disjoint-read" && mode != "disjoint-write" {
+        fail("read bench: unknown loaded-latency mode \(mode)")
+    }
+    if batch == 0 || READ_BENCH_LOADED_KEYS % batch != 0 {
+        fail("read bench: invalid loaded-latency batch \(batch)")
+    }
+    let n = READ_BENCH_LOADED_ROWS
+    let ops = READ_BENCH_LOADED_KEYS / batch
+    let expected = read_bench_loaded_oracle(n, batch, ops)
+    let mut label = string.with_capacity(64)
+    string.push(mut label, "read-loaded-")
+    let child = result.unwrap(host.mkdtemp(d, mut label))
+    let mut db = read_bench_ok(
+        open(tasks, child, c, r, read_bench_reopen_opening(true)),
+        "loaded open",
+    )
+    let mut decl = read_bench_ok(declare(db, Migrate), "loaded declare")
+    let decl_probe = read_bench_ok(
+        declare_table_with(mut decl, "probe", std.codec.key_u64(), std.codec.of_u64()),
+        "loaded declare probe",
+    )
+    let probe = read_bench_ok(finish(mut decl, take decl_probe), "loaded finish probe")
+    let decl_bg = read_bench_ok(
+        declare_table_with(mut decl, "bg", std.codec.key_u64(), std.codec.of_u64()),
+        "loaded declare bg",
+    )
+    let bg = read_bench_ok(finish(mut decl, take decl_bg), "loaded finish bg")
+    let _ = read_bench_ok(seal(mut db, take decl), "loaded seal")
+    read_bench_fill(mut db, probe, n)
+    read_bench_fill(mut db, bg, n)
+    let ticket = read_bench_ok(checkpoint(mut db), "loaded checkpoint")
+    read_bench_ok(durable(mut db, ticket), "loaded durable")
+    let rd = result.unwrap(reader(db))
+    let (
+        take req_tx,
+        take req_rx,
+    ): (Sender[ReadBenchLoadedReq], Receiver[ReadBenchLoadedReq]) = channel.new(16)
+    let mut stops: List[Sender[()]] = list.new()
+    let mut workers: List[Task[u64]] = list.new()
+    let mut ready_rxs: List[Receiver[()]] = list.new()
+    let mut gate = result.unwrap(host.open(d, "gate", Read))
+    read_bench_line(out, "READY")
+    read_bench_gate(mut gate)?
+    if mode == "disjoint-read" {
+        for w in 0u64 .. 2 {
+            let (take stx, take srx): (Sender[()], Receiver[()]) = channel.new(1)
+            let (take rtx, take rrx): (Sender[()], Receiver[()]) = channel.new(1)
+            let h = task.spawn(
+                tasks,
+                bytes 4194304,
+                ReadBenchBgWorker(
+                    req: channel.sender(req_tx),
+                    stop: take srx,
+                    started: take rtx,
+                    seed: 1000003u64 + w * 999983u64,
+                    n: n,
+                    writes: false,
+                ),
+                read_bench_bg_worker,
+            )
+            list.push(mut stops, take stx)
+            list.push(mut workers, take h)
+            list.push(mut ready_rxs, take rrx)
+        }
+    } else if mode == "disjoint-write" {
+        let (take stx, take srx): (Sender[()], Receiver[()]) = channel.new(1)
+        let (take rtx, take rrx): (Sender[()], Receiver[()]) = channel.new(1)
+        let h = task.spawn(
+            tasks,
+            bytes 4194304,
+            ReadBenchBgWorker(
+                req: channel.sender(req_tx),
+                stop: take srx,
+                started: take rtx,
+                seed: 2000003u64,
+                n: n,
+                writes: true,
+            ),
+            read_bench_bg_worker,
+        )
+        list.push(mut stops, take stx)
+        list.push(mut workers, take h)
+        list.push(mut ready_rxs, take rrx)
+    }
+    let client = task.spawn(
+        tasks,
+        bytes 16777216,
+        ReadBenchProbeClient(
+            c: c,
+            req: take req_tx,
+            stops: take stops,
+            ready_rxs: take ready_rxs,
+            n: n,
+            batch: batch,
+            ops: ops,
+        ),
+        read_bench_probe_client,
+    )
+    read_bench_loaded_service(mut db, rd, probe, bg, c, take req_rx)
+    let ReadBenchProbeResult(
+        digest,
+        elapsed,
+        digest2,
+        totals: take totals,
+        queues: take queues,
+        services: take services,
+    ) = result.unwrap(task.join(take client))
+    let mut traffic_ops = 0u64
+    while !list.is_empty(workers) forever {
+        let h = option.unwrap(list.pop(mut workers))
+        traffic_ops += result.unwrap(task.join(take h))
+    }
+    read_bench_line(out, "DONE \(digest) \(elapsed)")
+    if digest != expected {
+        fail("read bench: loaded-latency digest \(digest) != oracle \(expected)")
+    }
+    if digest2 != expected {
+        fail("read bench: loaded-latency latency pass digest \(digest2) != oracle \(expected)")
+    }
+    if mode != "alone" && traffic_ops == 0 {
+        fail("read bench: disjoint traffic executed 0 ops")
+    }
+    let (qp50, _, qp99) = read_bench_percentiles(take queues)
+    let (sp50, _, sp99) = read_bench_percentiles(take services)
+    read_bench_line(
+        out, "WORK ops \(ops) keys \(READ_BENCH_LOADED_KEYS) hits \(READ_BENCH_LOADED_KEYS) rows \(n)",
+    )
+    read_bench_line(out, "TRAFFIC ops \(traffic_ops)")
+    read_bench_line(
+        out, "WAIT queue_p50 \(qp50) queue_p99 \(qp99) service_p50 \(sp50) service_p99 \(sp99)",
+    )
+    read_bench_line(out, read_bench_tails(take totals))
+    drop(take rd)
+    result.unwrap(close(take db))
+    // Reopen verification: durable Directory probe table survived intact.
+    let mut check_db = read_bench_ok(
+        open(tasks, child, c, r, read_bench_reopen_opening(false)),
+        "loaded reopen verify",
+    )
+    let ct = read_bench_ok(
+        table(mut check_db, "probe", std.codec.key_u64(), std.codec.of_u64()),
+        "loaded reopen table",
+    )
+    let crd = result.unwrap(reader(check_db))
+    let csnap = snapshot(check_db)
+    let (take check_rows, _) = read_bench_look(crd, csnap, ct, [0u64, 1u64, n - 1], "serial")
+    if check_rows
+        != [Some(read_bench_value(0)), Some(read_bench_value(1)), Some(read_bench_value(n - 1))] {
+        fail("read bench: loaded-latency reopen verify mismatch")
+    }
+    drop(take crd)
+    result.unwrap(close(take check_db))
     read_bench_gate(mut gate)
 }
 
