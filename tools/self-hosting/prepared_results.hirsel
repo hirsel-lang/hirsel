@@ -128,13 +128,16 @@ fn spawn_test(
     index: u64,
     name: String,
     argv: List[Bytes],
+    seeded: bool,
     mut progress: Progress,
     id: u64,
 ) -> Result[(Proc, ActiveTest), ExecError] waits {
     event(mut progress, id, "started")?
     let start_ns = sample_time()
     phase(mut progress, "worker_process", start_ns, None, Some(id))?
-    let (take proc, take out, take err) = if !list.is_empty(p.rights) {
+    let (take proc, take out, take err) = if seeded && list.len(p.images) > 1 {
+        issue_test(p.images[1], p.twin.0, p.twin.1, p.workspace, argv)?
+    } else if !list.is_empty(p.rights) {
         issue_test_rights(p.images[0], p.workspace, argv, p.rights, [p.device, p.inode])?
     } else if list.is_empty(p.fixtures) {
         issue_test(p.images[0], p.device, p.inode, p.workspace, argv)?
@@ -269,24 +272,11 @@ fn refused_row(name: String, why: String) -> evaluator.test_report.TestResult {
     take row
 }
 
-// A replay token names the build it was recorded for, and the runner does not
-// yet keep the test image's digest to compare against.
 fn replay_refusal(p: Prepared) -> Option[String] {
     let Tests(_, _, opts) = view p.invocation else {
         return None
     }
-    let Some(sim) = view opts.controls.sim else {
-        return None
-    }
-    let Some(_) = view sim.replay else {
-        return None
-    }
-    if opts.controls.drift {
-        return None
-    }
-    Some(
-        "--sim-replay cannot check the token's build against this test image yet; pass --allow-build-drift to replay it unchecked",
-    )
+    test_controls.replay_refusal(opts.controls.sim, p.image, opts.controls.drift)
 }
 
 fn launch_once(
@@ -299,7 +289,10 @@ fn launch_once(
     id: u64,
 ) -> Result[evaluator.test_report.TestResult, ExecError] waits {
     let argv = test_control_args(test_argv(p, names, index, seed)?, controls)?
-    let (take proc, take slot) = spawn_test(p, index, names[index], argv, mut progress, id)?
+    let (
+        take proc,
+        take slot,
+    ) = spawn_test(p, index, names[index], argv, seed != None, mut progress, id)?
     let mut child = take proc
     let status = exec.wait(mut child, Never)?
     finish_active(take slot, status, sample_time(), false, 0, mut progress, id)
@@ -576,7 +569,7 @@ fn dispatch_suite(
             let (
                 take proc,
                 take item,
-            ) = spawn_test(p, idx, names[idx], argv, mut progress, first + idx)?
+            ) = spawn_test(p, idx, names[idx], argv, seed != None, mut progress, first + idx)?
             list.push(mut procs, take proc)
             list.push(mut active, take item)
         }
@@ -762,6 +755,63 @@ type TestStore {
     eligible: bool,
 }
 
+// The user cache's store of recorded test passes and failure history.
+pub const DEFAULT_TEST_STORE: String = "test-passes"
+
+fn test_store(
+    launcher: Launcher,
+    opts: driver.TestOptions,
+    write: bool,
+) -> Result[Option[TestStore], PrepareError] waits {
+    let mut opened: Option[self_host.BuildCache] = None
+    if let Some(path) = view opts.cache {
+        let existing = match host.stat(launcher.workspace, clone(path)) {
+            Error(NotFound) => false,
+            Ok(_) => true,
+            Error(_) => return Error(CheckFailed("cannot inspect test cache")),
+        }
+        if write || existing {
+            opened = Some(
+                self_host.cache_open(launcher.workspace, launcher, clone(path), None, write)
+                    ?=> |why| CheckFailed(clone(why)),
+            )
+        }
+    } else if !opts.rerun || opts.write || opts.failed {
+        // Without --test-cache, passes are recorded in their own store under the user's
+        // cache root, apart from the build cache and its lock. A store that cannot be
+        // opened only costs the reuse: the tests still run. A run that neither reads nor
+        // records passes (`--no-cache`, `--expect-try-sends`) opens none.
+        let found = match generation_platform.cache_root() {
+            Ok(Some(_)) => match cache_root_dir() {
+                Ok(root) => self_host.cache_open(root, launcher, DEFAULT_TEST_STORE, None, write),
+                Error(_) => Error("cannot open the user cache root"),
+            },
+            _ => self_host.cache_open(
+                launcher.workspace,
+                launcher,
+                "target/hirsel-test-cache",
+                None,
+                write,
+            ),
+        }
+        if let Ok(take cache) = found {
+            opened = Some(take cache)
+        }
+    }
+    let Some(take cache) = opened else {
+        return Ok(None)
+    }
+    let scope = standalone.sha256_bytes(string.as_bytes("hirsel.test.direct.v1/\(opts.location)"))
+    Ok(Some(TestStore(
+        cache: take cache,
+        scope: take scope,
+        image: "",
+        write: write,
+        rerun: opts.rerun || opts.failed,
+        eligible: false,
+    )))
+}
+
 fn store_key(store: TestStore, name: String, kind: String) -> Bytes {
     standalone.sha256_bytes(string.as_bytes("\(hex_lower(store.scope))/\(kind)/\(name)"))
 }
@@ -860,19 +910,45 @@ fn failure_line(name: String, seed: Option[u64]) -> String {
     }
 }
 
-// A `--failed` image is seeded when every recorded failure of its tests was: a seeded
-// entry takes exactly one seed and an unseeded one none.
-pub fn failed_image_seeded(recorded: List[(String, Option[u64])], names: List[String]) -> bool {
-    let mut seeded = false
-    for (name, seed) in recorded {
-        if list.contains(names, name) {
-            if seed == None {
-                return false
-            }
-            seeded = true
-        }
+// A `--failed` selection whose history holds both seeded and unseeded failures replays the
+// seeded ones on a second, seeded image of the same tests, launched with the same arguments.
+fn seeded_twin(
+    launcher: Launcher,
+    request: Request,
+    fixtures: List[HeldFixture],
+    argv: List[Bytes],
+    mut progress: Progress,
+) -> Result[Option[(HostFile, u64, u64)], PrepareError] waits {
+    let Tests(names, fx_names, opts) = view request.invocation else {
+        return Ok(None)
     }
-    seeded
+    if !opts.failed || !list.is_empty(fixtures) {
+        return Ok(None)
+    }
+    let Some(store) = test_store(launcher, opts, false)? else {
+        return Ok(None)
+    }
+    if !test_controls.failed_images(recorded_failures(store)?, names).1 {
+        return Ok(None)
+    }
+    let mut seeded = clone(opts)
+    seeded.failed = false
+    seeded.runs = evaluator.remote_test_client_plan.Seeded(first: 0, count: 1)
+    let mut twin = clone(request)
+    twin.invocation = Tests(clone(names), clone(fx_names), take seeded)
+    let mut twin_argv: List[Bytes] = [argument(request.member) ?=> prepare_exec]
+    let (
+        _,
+        take emitted,
+        _,
+        _,
+        take rights,
+    ) = emit_run(launcher, launcher.toolchain, twin, fixtures, false, mut progress, mut twin_argv)?
+    if twin_argv != argv || !list.is_empty(rights) || list.is_empty(emitted) {
+        return Ok(None)
+    }
+    let (take image, device, inode) = seal_run(emitted) ?=> prepare_exec
+    Ok(Some((take image, device, inode)))
 }
 
 // The rounds a `--failed` run repeats: each recorded seed once, in the order of its first
@@ -1070,7 +1146,7 @@ fn run_suite_inner(
     if opts.failed {
         if let Some(store) = view p.store {
             let recorded = recorded_failures(store) ?=> |_| Other(5)
-            image_seeded = failed_image_seeded(recorded, names)
+            image_seeded = test_controls.failed_images(recorded, names).0
             rounds = failed_rounds(recorded, names)
         }
     } else {
@@ -1081,7 +1157,7 @@ fn run_suite_inner(
     }
     let mut executed: List[evaluator.test_report.TestResult] = []
     for (seed, names) in rounds {
-        if (seed != None) != image_seeded {
+        if (seed != None) != image_seeded && list.len(p.images) < 2 {
             let why = match seed {
                 Some(n) => "a seeded failure reruns alone with --seed \(n)",
                 None => "an unseeded failure reruns alone without --seed",
@@ -1687,4 +1763,135 @@ fn lsp_merge(
     let out = captured_with_limit(take output, 268435456) ?=> prepare_exec
     let err = captured_with_limit(take errors, 1048576) ?=> prepare_exec
     Ok((status, take out, take err))
+}
+
+// Re-read under the writer lock. Publish all immutable dependencies before
+// replacing the index, then sweep only names owned by this store format.
+fn commit_revision(
+    store: self_host.BuildCache,
+    take row: Revision,
+    objects: Objects,
+) -> Result[(), String] waits {
+    let dir = host.open_dir(store.workspace, "\(store.cache_rel)/packs/g0")
+        ?=> |_| "cannot open native packs"
+    let mut rows: List[Revision] = []
+    let mut live: Map[String, bool] = map.new()
+    let mut used = 0u64
+    let codec: std.codec.Codec[List[Revision]] = std.codec.of()
+    let single: std.codec.Codec[Revision] = std.codec.of()
+    let mut index_len = std.codec.encoded_len(codec, rows) ?=> |_| "cannot measure native index"
+    let mut candidates = history_index(store, false)
+    let index_codec: std.codec.Codec[HistoryIndex] = std.codec.of()
+    index_len += 8
+    let mut total = 0u64
+    list.insert(mut candidates, 0, take row)
+    for take entry in candidates {
+        if !list.is_empty(rows) && same_revision(rows[0], entry) {
+            continue
+        }
+        let n = std.codec.encoded_len(single, entry) ?=> |_| "cannot measure native revision"
+        let space = pack.record_pack_bytes((index_len + n + 7) / 8 * 8, 1, 8388608)
+        let cost = charge_revision(mut live, entry)
+        if let Some(size) = space && used + cost + size <= store.capacity {
+            index_len += n
+            used += cost
+            total = used + size
+            list.push(mut rows, take entry)
+        } else if list.is_empty(rows) {
+            live = map.new()
+        } else {
+            break
+        }
+    }
+    live = map.new()
+    if list.is_empty(rows) {
+        match std.file.remove(dir, INDEX_NAME) {
+            Ok(()) | Error(NotFound) => {},
+            Error(_) => return Error("cannot remove native index"),
+        }
+    } else {
+        for entry in rows {
+            let _ = charge_revision(mut live, entry)
+        }
+        for (hash, data) in objects {
+            let name = blob_name(hash)
+            if !map.contains(live, name) {
+                continue
+            }
+            let key = cache_auth.inline32_to_bytes(hash)
+            if let Some(held) = open_record(store, name, key) && held == data {
+                continue
+            }
+            write_record(store, dir, name, key, data)?
+        }
+        let mut encoded: Bytes = []
+        std.codec.encode(index_codec, mut encoded, (total, take rows))
+            ?=> |_| "cannot encode native index"
+        write_record(store, dir, INDEX_NAME, history_scope(), encoded)?
+    }
+    sweep_objects(dir, live)
+}
+
+pub fn save_revision(
+    store: self_host.BuildCache,
+    identity: Bytes,
+    root: String,
+    take artifact: Option[Artifact],
+    take saved: Previous,
+    take component: Option[standalone.ComponentState],
+) -> Result[(), String] waits {
+    let (take members, take facts) = take saved
+    let mut objects: Objects = map.new()
+    let mut row = Revision(
+        identity: clone(identity),
+        root: clone(root),
+        output: None,
+        pages: NoPages,
+        component: if let Some(data) = view component {
+            component_pages(mut objects, data)
+        } else {
+            []
+        },
+        members: map.new(),
+    )
+    if let Some((take key, take runtime, reach, take published, take image)) = take artifact {
+        if list.len(image) + 1024 <= cache_auth.MAX_PACK_BYTES {
+            row
+                .output = Some((
+                take key,
+                take runtime,
+                reach,
+                take published,
+                add_object(mut objects, take image),
+            ))
+        }
+    }
+    for (id, saved) in members {
+        let data = view saved.content
+        if !list.is_empty(data) && list.len(data) + 1024 <= cache_auth.MAX_PACK_BYTES {
+            let blob = add_object(mut objects, clone(data))
+            map.insert(
+                mut row.members,
+                id,
+                native.CheckpointMember(fingerprint: saved.fingerprint, content: blob),
+            )
+        }
+    }
+    row.pages = match take facts {
+        UncheckedRevision => NoPages,
+        ReleaseRevision(
+            take checkpoint,
+            lowering,
+        ) => add_proofs(mut objects, take checkpoint, lowering),
+        DevelopmentRevision(bodies) => {
+            let codec: std.codec.Codec[List[check.CachedBody]] = std.codec.of()
+            let mut data: Bytes = []
+            std.codec.encode(codec, mut data, bodies) ?=> |_| "cannot encode native checkpoint"
+            DevelopmentPages(add_pages(mut objects, data))
+        },
+    }
+    let lock = self_host.acquire_lock(store.workspace, clone(store.lock_rel), true)?
+    let result = commit_revision(store, take row, objects)
+    self_host.release_lock(take lock)
+    take result
 }
