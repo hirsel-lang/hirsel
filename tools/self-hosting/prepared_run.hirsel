@@ -521,7 +521,7 @@ fn prepare_libexec(
         return Error(Refused)
     }
     list.push(mut specs, take rel_arg)
-    if flags == 7 {
+    if flags == 7 || flags == 8 {
         list.push(mut specs, take exe_bytes)
     } else {
         let Ok(dir_arg) = argument(target_dir) else {
@@ -585,6 +585,7 @@ pub fn serving_helpers() -> List[String] {
         "store_tool",
         "store_control",
         "store_retain",
+        "fleet_pair",
     ]
 }
 
@@ -720,6 +721,70 @@ pub fn run_store_helper(
     Ok((status, take out, take err))
 }
 
+// Mode 8 takes either the retained local context or the identity of the
+// directory used by the successful ready probe. Only the two catalog words
+// reach the helper argv. Neither stream is ever forwarded to the terminal.
+fn run_pair(
+    launcher: Launcher,
+    state: String,
+    argv: List[String],
+) -> Result[(u8, Bytes, Bytes), String] waits {
+    let denied = "local pairing unavailable"
+    if list.len(argv) != 3 && list.len(argv) != 5 {
+        return Error(denied)
+    }
+    let (parent, leaf) = match string.rsplit_once(argv[2], "/") {
+        Some((p, l)) => (clone(p), clone(l)),
+        None => (".", clone(argv[2])),
+    }
+    let held = hold_fixture("invitation", parent) ?=> |_| denied
+    let mut dest: Bytes = []
+    list.put_word_le(mut dest, held.device)
+    list.put_word_le(mut dest, held.inode)
+    list.append(mut dest, argument(parent) ?=> |_| denied)
+    list.append(mut dest, string.as_bytes(leaf))
+    let pin = serving_pin("fleet_pair") ?=> |_| denied
+    let (
+        take file,
+        take words,
+        take ids,
+    ) = prepare_libexec(
+        launcher,
+        "libexec/hirsel/fleet_pair",
+        pin,
+        "",
+        [clone(state)],
+        8,
+        268435456,
+    )
+        ?=> |_| denied
+    let mut specs = take words
+    list.push(mut specs, clone(dest))
+    for arg in ["fleet_pair", clone(argv[0]), clone(argv[1])] {
+        list.push(mut specs, argument(arg) ?=> |_| denied)
+    }
+    let mut bound = take ids
+    if list.len(argv) == 5 {
+        list.push(mut bound, int.parse(argv[3]) ?=> |_| denied)
+        list.push(mut bound, int.parse(argv[4]) ?=> |_| denied)
+    }
+    let started = issue_piped(file, launcher.toolchain, specs, b"", bound)
+    let _ = host.close(take file)
+    let (take child, take output, take errors) = (take started) ?=> |_| denied
+    let mut proc = take child
+    let Ok(Exited(0)) = exec.wait(mut proc, Never) else {
+        return Error(denied)
+    }
+    let _ = captured_with_limit(take errors, 0) ?=> |_| denied
+    let mut data = captured_with_limit(take output, 2064) ?=> |_| denied
+    let published = write_staged_file(launcher.workspace, dest, data, 384)
+    for i in 0u64 .. list.len(data) {
+        data[i] = 0u8
+    }
+    let _ = published ?=> |_| denied
+    Ok((0, b"", b""))
+}
+
 // Mode 5 verifies the state directory on the descriptor used for chdir.
 // Mode 6 also binds chdir to the identity retained by context lookup.
 // The piped slot keeps stdout and stderr separate from the CLI envelope.
@@ -729,6 +794,10 @@ pub fn run_fleet_helper(
     cwd: String,
     argv: List[String],
 ) -> Result[(u8, Bytes, Bytes), String] waits {
+    if name == "fleet_pair" {
+        return run_pair(launcher, cwd, argv)
+    }
+    let ready_pin = name == "fleet_ask" && argv == ["ready", "host", "catalog"]
     if (name != "fleet_ask" && name != "fleet_dev") || string.is_empty(cwd) {
         return Error("expected a Fleet client and private state directory")
     }
@@ -741,7 +810,7 @@ pub fn run_fleet_helper(
         6u64
     } else {
         let (state, dev, ino) = readonly_dir(cwd) ?=> |_| "cannot open Fleet state directory"
-        if name == "fleet_ask" && argv == ["ready", "host"] {
+        if ready_pin || (name == "fleet_ask" && argv == ["ready", "host"]) {
             args[1] = service_commands.readiness_mode(state)?
         }
         state_ids = [dev, ino]
@@ -778,6 +847,15 @@ pub fn run_fleet_helper(
     }
     let Ok(take err) = captured_with_limit(take errors, 1048576) else {
         return Ok((74, b"", b"cannot read Fleet diagnostic"))
+    }
+    if ready_pin {
+        if status != 0 || list.len(out) != 16 || !list.is_empty(err) {
+            return Error("missing readiness receipt")
+        }
+        let mut receipt = take out
+        list.put_word_le(mut receipt, state_ids[0])
+        list.put_word_le(mut receipt, state_ids[1])
+        return Ok((0, take receipt, take err))
     }
     Ok((status, take out, take err))
 }

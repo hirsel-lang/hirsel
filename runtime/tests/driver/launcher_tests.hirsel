@@ -801,13 +801,13 @@ fn launcher_store(b: Build, work: String, prefix: String) -> Result[(), String] 
     report(h, "Store helper grants and refusals passed")
 }
 
-fn launcher_contexts(b: Build) -> Result[(), String] waits {
+fn launcher_contexts(b: Build, pair: Option[String]) -> Result[(), String] waits {
     let h = view b.host
     let repo = "\(b.runtime)/.."
     run(h, repo, ["mkdir", "-p", "target"])?
     let scratch = text(h, repo, ["mktemp", "-d", "target/operator.XXXXXX"])?
     let root = absolute(h, "\(repo)/\(scratch)")?
-    let result = stage_context_client(b, repo, scratch, root)
+    let result = stage_context_client(b, repo, scratch, root, pair)
     run(h, repo, ["rm", "-rf", "--", clone(scratch)])?
     result
 }
@@ -817,6 +817,7 @@ fn stage_context_client(
     repo: String,
     scratch: String,
     root: String,
+    pair: Option[String],
 ) -> Result[(), String] waits {
     let h = view b.host
     let cli = hirsel(h)
@@ -872,6 +873,8 @@ fn stage_context_client(
     ] {
         run(h, root, ["cp", "helpers/fleet_ask", "helpers/\(name)"])?
     }
+    let helper = option.unwrap_or(pair, "helpers/fleet_ask")
+    run(h, root, ["cp", clone(helper), "helpers/fleet_pair"])?
     run(h, root, ["cp", "\(b.out)/host/linux-x86_64", "shell"])?
     let _ = capture(
         h,
@@ -890,6 +893,26 @@ fn stage_context_client(
     )?
     let src = "\(b.runtime)/hirsel-launcher-shell"
     let prefix = "\(b.out)/host/linux-x86_64"
+    if option.is_some(pair) {
+        compile_unit(b, "linux-x86_64", get(h, "\(src)/tests/pair_peer.hirsel")?, "pair-peer.o")?
+        run(
+            h,
+            src,
+            [
+                "gcc",
+                "-static",
+                "-Wl,-z,noexecstack,--defsym,main=hirsel_core_pair_peer", "\(b.work)/pair-peer.o",
+                "-o", "\(root)/kit/pair-peer",
+            ],
+        )?
+        // A private runtime tree meets the context ancestor checks and
+        // allows execution of the sealed helper on AppArmor hosts.
+        let uid = text(h, root, ["id", "-u"])?
+        let work = text(h, root, ["mktemp", "-d", "/run/user/\(uid)/hirsel-pair.XXXXXXXX"])?
+        let result = pair_cases(h, work, "\(root)/kit")
+        run(h, root, ["rm", "-rf", "--", clone(work)])?
+        return result
+    }
     compile_unit(b, "linux-x86_64", get(h, "\(src)/tests/context_slot.hirsel")?, "context-slot.o")?
     run(
         h,
@@ -1162,4 +1185,127 @@ fn context_cases(h: Host, root: String) -> Result[(), String] waits {
         verify(text(h, work, ["find", ".", "-name", "called"])? == "", "unexpected context child")?
     }
     report(h, "48 isolated operator cases and 3 context binding checks passed")
+}
+
+fn pair_cases(h: Host, work: String, kit: String) -> Result[(), String] waits {
+    run(
+        h,
+        work,
+        ["mkdir", "-m700", "home", "home/.config", "home/.config/hirsel", "first", "work"],
+    )?
+    let file = "home/.config/hirsel/contexts.json"
+    let local = "{\"kind\":\"local\",\"state\":\"\(work)/first\",\"authority\":\"000000000000000b0000000000000025\"}"
+    save(h, "\(work)/\(file)", "{\"active\":\"one\",\"entries\":{\"one\":\(local)}}")?
+    run(h, work, ["chmod", "600", clone(file)])?
+    let mut expected = b"HOPAIR03"
+    list.fill(mut expected, 2008, 0u8)
+    list.put_word_le(mut expected, 37u64)
+    list.put_word_le(mut expected, 11u64)
+    list.append(mut expected, b"secret")
+    list.fill(mut expected, 26, 0u8)
+    for up in [false, true] {
+        for test in [
+            "authorized",
+            "existing",
+            "symlink",
+            "wrong-host",
+            "denied-peer",
+            "fsync-error",
+            "mode",
+            "partial",
+            "trailing",
+            "operator-only",
+            "race",
+            "unready",
+        ] {
+            if !up && test == "unready" {
+                continue
+            }
+            let label = "pair \(test), up=\(up)"
+            let socket = if test == "operator-only" {
+                "operator.sock"
+            } else {
+                "launcher-pair.sock"
+            }
+            let mut cmd: List[
+                String,
+            ] = [
+                "env",
+                "-i", "HOME=\(work)/home", "\(kit)/pair-peer",
+                clone(test), "\(work)/first/\(socket)",
+                "invite", "\(kit)/hirsel",
+            ]
+            if up {
+                extend(
+                    mut cmd,
+                    ["up", "--state", "\(work)/first", "--invitation", "\(work)/work/invite"],
+                )
+            } else {
+                extend(mut cmd, ["host", "pair", "invite", "--context", "one"])
+            }
+            match test {
+                "existing" => save(h, "\(work)/work/invite", "untouched")?,
+                "symlink" => {
+                    save(h, "\(work)/work/target", "untouched")?
+                    run(h, work, ["ln", "-s", "target", "work/invite"])?
+                },
+                "unready" => run(h, work, ["touch", "first/unready"])?,
+                _ => (),
+            }
+            let before = text(h, work, ["find", "work", "-printf", "%p %y %i %m %s %l\n"])?
+            let reply = invoke(h, "\(work)/work", cmd, b"")?
+            let ok = test == "authorized"
+            let error = if ok {
+                b""
+            } else if test == "unready" {
+                b"hirsel: unavailable: local host readiness required before pairing\n"
+            } else {
+                b"hirsel: unavailable: local pairing unavailable\n"
+            }
+            verify(
+                reply.code
+                    == (
+                        if ok {
+                            0u64
+                        } else {
+                            75u64
+                        }
+                    )
+                    && list.is_empty(reply.data)
+                    && reply.diagnostics
+                        == error, "\(label) unexpected status \(reply.code) or output",
+            )?
+            if ok {
+                verify(
+                    text(h, work, ["stat", "-c", "%a %h %s", "work/invite"])? == "600 1 2064"
+                        && get(h, "\(work)/work/invite")? == expected, "\(label) private record",
+                )?
+            } else if test == "race" {
+                verify(
+                    text(h, work, ["stat", "-c", "%s", "work/invite"])?
+                        == "0", "\(label) clobbered competing file",
+                )?
+            } else {
+                verify(
+                    text(h, work, ["find", "work", "-printf", "%p %y %i %m %s %l\n"])?
+                        == before, "\(label) directory mutated",
+                )?
+                if test == "existing" || test == "symlink" {
+                    verify(
+                        get(h, "\(work)/work/invite")? == b"untouched", "\(label) clobbered file",
+                    )?
+                }
+            }
+            run(
+                h,
+                work,
+                ["rm", "-f", "work/invite", "work/target", "first/unready", "first/\(socket)"],
+            )?
+            verify(
+                text(h, work, ["find", "work", "-mindepth", "1"])?
+                    == "", "\(label) residual staging file",
+            )?
+        }
+    }
+    report(h, "23 isolated host pair and up invitation cases passed")
 }
