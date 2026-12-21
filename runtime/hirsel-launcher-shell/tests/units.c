@@ -6,6 +6,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 typedef uint64_t W;
@@ -83,6 +84,59 @@ static Byte ready(W ctx, W *dst, Input *src) {
     return 0;
 }
 
+static Byte rest(W ctx, W *dst, Input *src) {
+    usleep(src->number);
+    *dst = src->number;
+    return ops->check_cancel(ctx, 12);
+}
+
+static Byte brief(W ctx, W *dst, Input *src) {
+    for (volatile W i=0; i<src->number; i++) {}
+    *dst = src->number;
+    return ops->check_cancel(ctx, 13);
+}
+
+static W cpu_ns(void) {
+    struct timespec t;
+    assert(!clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t));
+    return t.tv_sec * 1000000000ull + t.tv_nsec;
+}
+
+// Mode 0 joins, 1 cancels then joins, and 2 drops.
+static void settle(W ctx, W task, W number, int mode) {
+    if (mode == 2) {
+        assert(!ops->drop(ctx,task));
+        return;
+    }
+    W x = 0;
+    if (mode) ops->cancel(ctx,task);
+    Join j = ops->join(ctx,task,&x,14);
+    assert(!j.status && (j.kind ? mode && j.kind == 2 : x == number));
+    if (j.causes) ops->causes_drop(j.causes);
+}
+
+static void waits(W ctx, W tasks, W cores, Input *data, Entry *e) {
+    Input arg = *data;
+    for (int mode=0; mode<3; mode++) {
+        e->bridge = rest;
+        arg.number = 200000;
+        Spawn s = ops->spawn_unit_on(ctx,tasks,cores,8192,&arg,e,15);
+        assert(s.task && !s.status);
+        W before = cpu_ns();
+        settle(ctx,s.task,arg.number,mode);
+        assert(cpu_ns() - before < 20000000);
+    }
+    // A lost wake leaves the root parked until the alarm.
+    e->bridge = brief;
+    for (int i=0; i<6000; i++) {
+        arg.number = (i * 37 % 64) * 64;
+        Spawn s = ops->spawn_unit_on(ctx,tasks,cores,8192,&arg,e,16);
+        assert(s.task && !s.status);
+        settle(ctx,s.task,arg.number,i%3);
+    }
+    assert(ops->available(cores) == 2);
+}
+
 static bool clean(W ctx, W *value, W *cursor, W *work) {
     (void)ctx; (void)cursor; (void)work;
     assert(pthread_equal(owner, pthread_self()) && *value == 10001);
@@ -133,6 +187,8 @@ static Byte root(W ctx, W tasks, W cores, Input *data, const Ops *api) {
     }
     s = ops->spawn_unit_on(ctx,tasks,cores,8192,data,&e,9);
     assert(s.task && !ops->drop(ctx,s.task) && ops->available(cores) == 2);
+    waits(ctx,tasks,cores,data,&e);
+    e.bridge = until_cancel;
     // Early return with one running task and one unclaimed result.
     assert(ops->spawn_unit_on(ctx,tasks,cores,8192,data,&e,10).task);
     e.bridge = ready;

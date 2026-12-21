@@ -267,6 +267,29 @@ static uint8_t cancelled(Context *ctx, void *dst, void *src) {
     (void)dst; (void)src;
     return hirsel_core_check_cancel(ctx, 99);
 }
+static atomic_int fiber_ran;
+static uint8_t fiber(Context *ctx, void *dst, void *src) {
+    (void)ctx; (void)dst; (void)src;
+    atomic_store(&fiber_ran, 1);
+    return 0;
+}
+static uint8_t after_fiber(Context *ctx, void *dst, void *src) {
+    (void)ctx; (void)src;
+    while (!atomic_load(&fiber_ran)) usleep(100);
+    *(uint64_t *)dst = 1;
+    return 0;
+}
+// The unit cannot finish until the waiting root has run its own fiber.
+static void queued_fiber(Context *ctx) {
+    uint64_t arg = 0, out = 0;
+    Entry entry = {after_fiber, 0, {word, word}, flat, flat};
+    atomic_store(&fiber_ran, 0);
+    HirselCoreSpawnUnit u = hirsel_core_spawn_unit(ctx, 1, 8192, &arg, &entry, 0);
+    HirselCoreSpawn s = hirsel_core_spawn(ctx, 1, 16, &arg, fiber, entry.layout, 0);
+    assert(u.task && s.task);
+    assert(!hirsel_core_join(ctx, u.task, &out, 0).kind && out == 1);
+    assert(!hirsel_core_join(ctx, s.task, &out, 0).kind);
+}
 static void tasks(Context *ctx) {
     uint64_t before = room(ctx), arg = 37, a = 0, b = 0;
     Entry entry = {worker, 0, {word, word}, flat, flat};
@@ -290,6 +313,7 @@ static void tasks(Context *ctx) {
     assert(hirsel_core_cores_available(root) == 1);
     hirsel_core_test_cores_root_drop(root);
     pthread_barrier_destroy(&barrier);
+    queued_fiber(ctx);
     assert(room(ctx) == before);
 }
 extern void *hirsel_core_code_bind(const void *);
@@ -334,6 +358,23 @@ static uint64_t borrow_handle(uint64_t *a) { return a[1] + 1; }
 static uint64_t releases;
 static uint64_t drop_handle(uint64_t *a) { releases = releases * 10 + a[1]; return 0; }
 static const Kind kind = {.release=drop_handle, .waits=true};
+static uint64_t foreign_after_fiber(uint64_t *a) {
+    while (!atomic_load(&fiber_ran)) usleep(100);
+    return a[0];
+}
+static uint64_t foreign_sleep(uint64_t *a) { usleep(200000); return a[0]; }
+static void foreign_waits(Context *ctx) {
+    uint64_t arg = 9, out = 0;
+    atomic_store(&fiber_ran, 0);
+    HirselCoreSpawn s = hirsel_core_spawn(ctx, 1, 16, &arg, fiber, (HirselCoreTaskLayout){word, word}, 0);
+    assert(s.task && !hirsel_core_foreign_wait(ctx, foreign_after_fiber, &arg, 0, &out, 1) && out == 9);
+    assert(!hirsel_core_join(ctx, s.task, &out, 0).kind);
+    struct timespec a, b;
+    assert(!clock_gettime(CLOCK_THREAD_CPUTIME_ID, &a));
+    assert(!hirsel_core_foreign_wait(ctx, foreign_sleep, &arg, 0, &out, 1) && out == 9);
+    assert(!clock_gettime(CLOCK_THREAD_CPUTIME_ID, &b));
+    assert((b.tv_sec-a.tv_sec)*1000000000ll + b.tv_nsec-a.tv_nsec < 20000000);
+}
 static void foreign(Context *ctx) {
     uint64_t args[] = {0xff800001, (uintptr_t)&args}, out = 0;
     set_fp(FP_DOWN);
@@ -362,6 +403,7 @@ static void foreign(Context *ctx) {
     uint64_t paths[] = {0,0, 16,1, 0,1,1,UINT64_MAX,0,0,0, 24,1, 0,1,0,UINT64_MAX,0,0,0};
     hirsel_core_foreign_cleanup(ctx,payload,paths,sizeof paths / sizeof *paths);
     assert(releases == 675);
+    foreign_waits(ctx);
 }
 static uint8_t zero_steps(Context *ctx, const HirselCoreProcessConfig *cfg, HirselCoreMainResult *out) {
     (void)cfg;
