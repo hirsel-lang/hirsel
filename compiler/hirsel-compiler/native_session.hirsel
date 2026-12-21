@@ -257,16 +257,8 @@ pub fn configure_reports(mut s: Session, evidence: bool, frame_json: bool) {
     s.trace_forwarding = frame_json
 }
 
-// Members are unlinked. Admission, reachability and layout run on every miss.
-pub type CheckpointMember[T]: codec {
-    fingerprint: Digest,
-    content: T
-}
-
-pub type Members = Map[u32, CheckpointMember[Bytes]]
-
-// A discovery can only be published with the fingerprint it proves.
-type CheckpointSlot = Fingerprinted(Digest) | Proven(SavedDiscovery)
+// A discovery can only be published with the fingerprint and callees it proves.
+type CheckpointSlot = Fingerprinted(Digest, List[u32]) | Proven(SavedDiscovery)
 
 pub type Fingerprint = StaticFn[fn(ir.Body, u8) -> Option[Inline[u32, 8]]]
 
@@ -306,11 +298,12 @@ fn cached_member(mut batch: Batch, id: u32, body: ir.Body) -> Option[member.Memb
         return None
     }
     let target = target_tag(batch.target)
-    let Some(digest) = member_digest(fingerprint, body, target) else {
+    let Some((digest, take callees)) = canonical_digest(fingerprint, body, id, target) else {
         return None
     }
-    ir.map_insert(mut batch.next.slots, id, Fingerprinted(digest))
-    stored_member(mut batch, id, digest)
+    let item = stored_member(mut batch, id, digest, callees)
+    ir.map_insert(mut batch.next.slots, id, Fingerprinted(digest, take callees))
+    take item
 }
 
 fn target_tag(target: member.Target) -> u8 {
@@ -321,21 +314,35 @@ fn target_tag(target: member.Target) -> u8 {
     }
 }
 
-fn stored_member(mut batch: Batch, id: u32, digest: Digest) -> Option[member.Member] {
+fn stored_member(
+    mut batch: Batch,
+    id: u32,
+    digest: Digest,
+    callees: List[u32],
+) -> Option[member.Member] {
     let Some((_, prior)) = view batch.next.prior else {
         return None
     }
-    let Some(saved) = map.get(prior, id) else {
+    let Some(loc) = map.get(prior.index, digest) else {
         return None
     }
-    if saved.fingerprint != digest {
+    let page_idx: u64 = int.widen(loc.page)
+    if page_idx >= list.len(prior.pages) {
         return None
     }
+    let start: u64 = int.widen(loc.offset)
+    let end = start + int.widen(loc.len)
     let mut ok = true
-    let mut pos = 0u64
-    let encoded = view saved.content
-    let item = decode_member(encoded, mut pos, id, batch.target, mut ok)
-    if !ok || pos != list.len(encoded) {
+    let item = decode_canonical_member(
+        prior.pages[page_idx],
+        start,
+        end,
+        id,
+        callees,
+        batch.target,
+        mut ok,
+    )
+    if !ok {
         return None
     }
     batch.next.reused += 1
@@ -346,85 +353,60 @@ type CheckpointJob {
     id: u32,
     slot: u64,
     fingerprint: Digest,
+    callees: List[u32],
 }
-
-const CHECKPOINT_HEADER: u64 = 4 + 32 + 8
 
 fn checkpoint_jobs(s: Session) -> List[CheckpointJob] {
     let mut jobs: List[CheckpointJob] = list.with_capacity(map.len(s.inputs.index))
+    let mut seen: Map[Digest, bool] = map.new()
     for (id, slot) in s.inputs.index {
         let Some(state) = map.get(s.inputs.slots, id) else {
             continue
         }
-        let digest = match state {
-            Fingerprinted(key) => key,
-            Proven(saved) => saved.fingerprint,
+        let (digest, callees) = match view state {
+            Fingerprinted(key, cs) => (key, ir.dup(cs)),
+            Proven(saved) => (saved.fingerprint, ir.dup(saved.callees)),
         }
-        ir.push(mut jobs, CheckpointJob(id: id, slot: slot + 1, fingerprint: digest))
+        if map.contains(seen, digest) {
+            continue
+        }
+        ir.map_insert(mut seen, digest, true)
+        ir.push(
+            mut jobs,
+            CheckpointJob(id: id, slot: slot + 1, fingerprint: digest, callees: take callees),
+        )
     }
     take jobs
 }
 
 pub fn checkpoint(s: Session) -> Members {
-    let mut next: Members = map.new()
+    let mut next = empty_members()
     let Some(link) = checked_link(s) else {
         return take next
     }
-    for job in checkpoint_jobs(s) {
-        let mut encoded: Bytes = []
-        encode_member(mut encoded, link.members[job.slot])
-        ir.map_insert(
-            mut next,
-            job.id,
-            CheckpointMember(fingerprint: job.fingerprint, content: take encoded),
-        )
+    let jobs = checkpoint_jobs(s)
+    let mut idxs: List[u64] = list.with_capacity(list.len(jobs))
+    for i in 0u64 .. list.len(jobs) {
+        ir.push(mut idxs, i)
+    }
+    sort_job_indices(jobs, mut idxs)
+    let mut page: Bytes = []
+    for idx in idxs {
+        let job = view jobs[idx]
+        let start = list.len(page)
+        append_digest(mut page, job.fingerprint)
+        ir.put_word_le(mut page, 0u64)
+        if !encode_canonical_member(mut page, link.members[job.slot], job.id, job.callees) {
+            ir.truncate(mut page, start)
+            continue
+        }
+        let size = list.len(page) - start - CHECKPOINT_ROW_HEADER
+        ir.set_word_le(mut page, start + CHECKPOINT_ROW_HEADER - 8, size)
+    }
+    if !list.is_empty(page) {
+        let _ = merge_member_page(mut next, take page)
     }
     take next
-}
-
-// Build pages on complete 64-member boundaries. A size split may move
-// the last row to a fresh page but cannot disturb the next group.
-fn checkpoint_stream(
-    members: List[member.Member],
-    jobs: List[CheckpointJob],
-    first: u64,
-    end: u64,
-    width: u64,
-    limit: u64,
-) -> Bytes {
-    let mut buf: Bytes = []
-    let mut page = 0u64
-    ir.put_word_le(mut buf, 0u64)
-    for i in first .. end {
-        let start = list.len(buf)
-        ir.put_word_le(mut buf, jobs[i].id)
-        append_digest(mut buf, jobs[i].fingerprint)
-        ir.put_word_le(mut buf, 0u64)
-        encode_member(mut buf, members[jobs[i].slot])
-        let span = list.len(buf) - start
-        let size = span - CHECKPOINT_HEADER
-        ir.set_word_le(mut buf, start + CHECKPOINT_HEADER - 8, size)
-        if span > limit {
-            ir.truncate(mut buf, start)
-        } else if list.len(buf) - page - 8 > limit {
-            let row = ir.dup(ir.slice_list(buf, start, list.len(buf)))
-            ir.truncate(mut buf, start)
-            ir.set_word_le(mut buf, page, start - page - 8)
-            page = start
-            ir.put_word_le(mut buf, 0u64)
-            ir.extend(mut buf, row)
-        }
-        if (i + 1) % width == 0 || i + 1 == end || span > limit {
-            let length = list.len(buf) - page - 8
-            if length != 0 {
-                ir.set_word_le(mut buf, page, length)
-                page = list.len(buf)
-                ir.put_word_le(mut buf, 0u64)
-            }
-        }
-    }
-    ir.truncate(mut buf, page)
-    take buf
 }
 
 pub fn checkpoint_pages(s: Session, limit: u64) -> List[Bytes] {
@@ -436,30 +418,55 @@ pub fn checkpoint_pages(s: Session, limit: u64) -> List[Bytes] {
     if n == 0 {
         return []
     }
-    let width = if n < 64 {
+    let nb = if n < CHECKPOINT_BUCKETS {
         1u64
     } else {
-        64u64
+        CHECKPOINT_BUCKETS
     }
-    let groups = (n + width - 1) / width
-    let workers = par_width(groups, Some(worker_count(n)))
+    let mut buckets: List[List[u64]] = list.with_capacity(nb)
+    for _ in 0u64 .. nb {
+        ir.push(mut buckets, [])
+    }
+    for i in 0u64 .. n {
+        let b = if nb == 1 {
+            0u64
+        } else {
+            int.widen::[u32, u64](jobs[i].fingerprint[0]) & (CHECKPOINT_BUCKETS - 1)
+        }
+        ir.push(mut buckets[b], i)
+    }
+    for b in 0u64 .. nb {
+        sort_job_indices(jobs, mut buckets[b])
+    }
+    let workers = par_width(nb, Some(worker_count(n)))
     let streams = match par_map(
         workers,
         scoped fn(w: u64) -> Bytes {
-            let first = groups * w / workers * width
-            let last = groups * (w + 1) / workers * width
-            let end = if last < n {
-                last
-            } else {
-                n
+            let mut out: Bytes = []
+            let first = nb * w / workers
+            let last = nb * (w + 1) / workers
+            for b in first .. last {
+                if !list.is_empty(buckets[b]) {
+                    let chunk = encode_bucket_pages(link.members, jobs, buckets[b], limit)
+                    ir.extend(mut out, chunk)
+                }
             }
-            checkpoint_stream(link.members, jobs, first, end, width, limit)
+            take out
         },
     ) {
         Some(take results) => results,
-        None => [checkpoint_stream(link.members, jobs, 0, n, width, limit)],
+        None => {
+            let mut out: Bytes = []
+            for b in 0u64 .. nb {
+                if !list.is_empty(buckets[b]) {
+                    let chunk = encode_bucket_pages(link.members, jobs, buckets[b], limit)
+                    ir.extend(mut out, chunk)
+                }
+            }
+            [take out]
+        }
     }
-    let mut pages: List[Bytes] = list.with_capacity(groups)
+    let mut pages: List[Bytes] = list.with_capacity(nb)
     for data in view streams {
         let mut at = 0u64
         while at < list.len(data) {
@@ -476,32 +483,6 @@ pub fn checkpoint_pages(s: Session, limit: u64) -> List[Bytes] {
         }
     }
     take pages
-}
-
-pub fn checkpoint_page(page: Bytes) -> Option[Members] {
-    let mut rows: Members = map.new()
-    let mut at = 0u64
-    while at < list.len(page) {
-        if list.len(page) - at < CHECKPOINT_HEADER {
-            return None
-        }
-        let id: u32 = ir.word_le(page, at)
-        at += 4
-        let mut digest: Digest = [0u32; 8]
-        for k in 0u64 .. 8 {
-            digest[k] = ir.word_le(page, at)
-            at += 4
-        }
-        let n: u64 = ir.word_le(page, at)
-        at += 8
-        if n == 0 || n > list.len(page) - at || map.contains(rows, id) {
-            return None
-        }
-        let payload = ir.dup(ir.slice_list(page, at, at + n))
-        ir.map_insert(mut rows, id, CheckpointMember(fingerprint: digest, content: take payload))
-        at += n
-    }
-    Some(take rows)
 }
 
 fn definition(m: source.syntax.Module, n: u64, p: lower.Program, i: u64) -> Definition {
@@ -1187,7 +1168,8 @@ pub fn scoped_executable(
 type SavedDiscovery: codec {
     proof: Discovery,
     edges: List[u32],
-    fingerprint: Digest
+    fingerprint: Digest,
+    callees: List[u32]
 }
 
 pub opaque type Lowering: codec {
@@ -1313,7 +1295,7 @@ fn replay_discovery(
             return None
         }
     }
-    let item = stored_member(mut batch, id, saved.fingerprint)?
+    let item = stored_member(mut batch, id, saved.fingerprint, saved.callees)?
     for pair in proof.additions {
         ir.push(mut p.helpers, pair)
         current = extend(current, pair)
@@ -1326,11 +1308,11 @@ fn replay_discovery(
     Some((take item, ir.dup(saved.edges)))
 }
 
-fn pending_fingerprint(batch: Batch, id: u32) -> Option[Digest] {
-    let Fingerprinted(key) = map.get(batch.next.slots, id)? else {
+fn pending_fingerprint(batch: Batch, id: u32) -> Option[(Digest, List[u32])] {
+    let Fingerprinted(key, callees) = view map.get(batch.next.slots, id)? else {
         return None
     }
-    Some(key)
+    Some((key, ir.dup(callees)))
 }
 
 fn save_discovery(
@@ -1356,7 +1338,7 @@ fn save_discovery(
     let Some(digest) = key else {
         return
     }
-    let Some(fingerprint) = pending_fingerprint(batch, id) else {
+    let Some((fingerprint, take callees)) = pending_fingerprint(batch, id) else {
         return
     }
     let site = if !has_sites {
@@ -1373,6 +1355,11 @@ fn save_discovery(
         site: take site,
         additions: ir.dup(ir.slice_list(p.helpers, start, list.len(p.helpers))),
     )
-    let saved = SavedDiscovery(proof: take proof, edges: take edges, fingerprint)
+    let saved = SavedDiscovery(
+        proof: take proof,
+        edges: take edges,
+        fingerprint: fingerprint,
+        callees: take callees,
+    )
     ir.map_insert(mut batch.next.slots, id, Proven(take saved))
 }

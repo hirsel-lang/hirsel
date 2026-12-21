@@ -808,6 +808,50 @@ pub fn check_record(launcher: Launcher, key: Bytes, status: u8, out: String, err
     }
 }
 
+pub fn check_flight(launcher: Launcher, key: Bytes) -> Option[HostFile] waits {
+    let Ok(
+        cache,
+    ) = self_host.cache_open_default(launcher.workspace, launcher, None, None, true) else {
+        return None
+    }
+    let (d, dir) = self_host.cache_lock(cache, "flights")
+    if let Error(_) = self_host.ensure_dir_all(d, clone(dir)) {
+        return None
+    }
+    let mut f = match host.open(d, "\(dir)/chk-\(hex_lower([key[0], key[1]])).lock", ReadWrite) {
+        Ok(take h) => take h,
+        Error(_) => return None,
+    }
+    let mut waited = 0i64
+    let mut step = 1i64
+    while waited < 600000i64 {
+        match host.try_lock(mut f) {
+            Ok(true) => {
+                if waited == 0i64 {
+                    return Some(take f)
+                }
+                self_host.release_lock(take f)
+                return None
+            },
+            Ok(false) => {},
+            Error(_) => {
+                waited = 600000i64
+            },
+        }
+        pause_ms(step)
+        waited = waited + step
+        if step < 16i64 {
+            step = step * 2i64
+        }
+    }
+    let _ = host.close(take f)
+    None
+}
+
+pub fn release_flight(take lock: HostFile) waits {
+    self_host.release_lock(take lock)
+}
+
 fn whole_scope() -> Bytes {
     standalone.sha256_bytes(string.as_bytes("hirsel.test.whole-check.v1"))
 }
@@ -903,10 +947,759 @@ fn claim_flight(store: TestStore, request: Request, timeout: Option[u64]) -> Opt
         }
         pause_ms(step)
         waited = waited + step
-        if step < 64i64 {
+        if step < 16i64 {
             step = step * 2i64
         }
     }
     let _ = host.close(take f)
     None
+}
+
+type Blob = (Inline[u8, 32], u64)
+
+type BodyHashes = List[Inline[u32, 8]]
+
+type OutputRef = (Bytes, String, Option[(u64, u64)], Option[Bytes], Blob)
+
+type ReleasePages: codec {
+    context: Inline[u32, 8],
+    surface_context: Inline[u32, 8],
+    bodies: Blob,
+    checked: List[Blob],
+    lowered: List[Blob]
+}
+
+type RevisionPages: codec = NoPages | DevelopmentPages(List[Blob]) | ReleaseProofs(ReleasePages)
+
+pub opaque type Revision: codec {
+    identity: Bytes,
+    root: String,
+    output: Option[OutputRef],
+    pages: RevisionPages,
+    component: List[Blob],
+    members: List[Blob]
+}
+
+type HistoryIndex = (u64, List[Revision])
+
+type Objects = Map[Inline[u8, 32], Bytes]
+
+type ParseIndex = (Option[Blob], List[Blob])
+
+pub type Artifact = (Bytes, String, Option[(u64, u64)], Option[Bytes], Bytes)
+
+type EffectiveBuild = (
+    (String, Option[u64], List[String], String, u64),
+    (bool, String, Bytes),
+    (u32, u32, List[(u32, String, bool, bool)]),
+    (Option[u64], Option[u64], Option[u64], Option[String]),
+    (bool, bool),
+)
+
+const INDEX_NAME: String = "direct-index.hpack"
+
+const HISTORY_OBJECT_BYTES: u64 = 67108864
+
+const MAX_PROOF_BYTES: u64 = 134217728
+
+const SWEEP_BATCH_LIMIT: u64 = 64
+
+pub fn member_pages(code: native.Session) -> List[Bytes] {
+    native.checkpoint_pages(code, HISTORY_OBJECT_BYTES - 1024)
+}
+
+fn history_scope() -> Bytes {
+    cache_auth.inline32_to_bytes(std.sha256.hash(b"hirsel.direct.history.v5"))
+}
+
+fn parse_scope() -> Bytes {
+    cache_auth.inline32_to_bytes(std.sha256.hash(b"hirsel.parse.units.v1"))
+}
+
+fn blob_name(hash: Inline[u8, 32]) -> String {
+    "direct-\(std.sha256.hex_of(hash)).hpack"
+}
+
+fn parse_blob_name(hash: Inline[u8, 32]) -> String {
+    "parse-\(std.sha256.hex_of(hash)).hpack"
+}
+
+fn parse_index_name(identity: Bytes) -> String {
+    let h = std.sha256.hex_of(std.sha256.hash(identity))
+    "parse-index-\(string.slice(h, 0, 16)).hpack"
+}
+
+fn open_record_in(
+    store: self_host.BuildCache,
+    scope: Bytes,
+    name: String,
+    key: Bytes,
+) -> Option[Bytes] waits {
+    let path = "\(self_host.history_rel(store))/\(name)"
+    let Ok(
+        take raw,
+    ) = self_host.read_regular_bounded(store.workspace, path, cache_auth.MAX_PACK_BYTES) else {
+        return None
+    }
+    let Ok(
+        take data,
+    ) = cache_auth.open_sealed_record(
+        store.master,
+        scope,
+        key,
+        take raw,
+        cache_auth.MAX_PACK_BYTES,
+    ) else {
+        return None
+    }
+    Some(take data)
+}
+
+fn open_record(store: self_host.BuildCache, name: String, key: Bytes) -> Option[Bytes] waits {
+    open_record_in(store, history_scope(), name, key)
+}
+
+fn read_object(store: self_host.BuildCache, ref: Blob) -> Option[Bytes] waits {
+    let data = open_record(store, blob_name(ref.0), cache_auth.inline32_to_bytes(ref.0))?
+    if list.len(data) != ref.1 {
+        return None
+    }
+    Some(take data)
+}
+
+fn read_pages(store: self_host.BuildCache, pages: List[Blob]) -> Option[Bytes] waits {
+    let mut data: Bytes = []
+    for page in pages {
+        let part = read_object(store, page)?
+        list.append(mut data, part)
+    }
+    Some(take data)
+}
+
+fn object_exists(dir: Dir, name: String) -> bool waits {
+    if let Ok(take f) = host.open(dir, name, Read) {
+        let _ = host.close(take f)
+        return true
+    }
+    false
+}
+
+fn history_index(store: self_host.BuildCache, reading: bool) -> List[Revision] waits {
+    let Some(take raw) = open_record(store, INDEX_NAME, history_scope()) else {
+        return []
+    }
+    let codec: std.codec.Codec[HistoryIndex] = std.codec.of()
+    let Ok((total, take rows)) = std.codec.decode(codec, raw) else {
+        return []
+    }
+    if reading && total > store.capacity {
+        return []
+    }
+    take rows
+}
+
+pub fn revisions(store: self_host.BuildCache, identity: Bytes) -> List[Revision] waits {
+    let mut found: List[Revision] = []
+    for take row in history_index(store, true) {
+        if row.identity == identity {
+            list.push(mut found, take row)
+        }
+    }
+    take found
+}
+
+pub fn exact_artifact(
+    store: self_host.BuildCache,
+    mut rows: List[Revision],
+    key: Bytes,
+) -> Option[Artifact] waits {
+    for i in 0u64 .. list.len(rows) {
+        if let Some(
+            (saved, runtime, reach, objects, image),
+        ) = clone(rows[i].output) && saved == key {
+            if let Some(take binary) = read_object(store, image) {
+                return Some((clone(saved), clone(runtime), reach, clone(objects), take binary))
+            }
+            let _ = list.remove(mut rows, i)
+            return None
+        }
+    }
+    None
+}
+
+fn nearest(
+    store: self_host.BuildCache,
+    rows: List[Revision],
+    root: String,
+    next: check.Checkpoint,
+) -> u64 waits {
+    if list.len(rows) == 1 {
+        return 0
+    }
+    let mut best = 0u64
+    let mut best_tier = 0u64
+    let mut best_score = 0u64
+    for i in 0u64 .. list.len(rows) {
+        let row = view rows[i]
+        let ReleaseProofs(pages) = view row.pages else {
+            continue
+        }
+        if row.root == root {
+            return i
+        }
+        let tier = if pages.context == next.context {
+            2u64
+        } else if pages.surface_context == next.surface_context
+            && !list.is_empty(next.unit_decls) {
+            1u64
+        } else {
+            0u64
+        }
+        if tier == 0 || tier < best_tier {
+            continue
+        }
+        let mut score_here = 1u64
+        if tier == 2 {
+            if let Some(take data) = read_object(store, pages.bodies) {
+                let codec: std.codec.Codec[BodyHashes] = std.codec.of()
+                if let Ok(take bodies) = std.codec.decode(codec, data)
+                    && list.len(bodies) == list.len(next.bodies) {
+                    for j in 0u64 .. list.len(bodies) {
+                        if bodies[j] == next.bodies[j] {
+                            score_here += 1
+                        }
+                    }
+                }
+            }
+        }
+        if tier > best_tier || score_here > best_score {
+            best = i
+            best_tier = tier
+            best_score = score_here
+        }
+    }
+    best
+}
+
+fn read_checkpoint(
+    store: self_host.BuildCache,
+    row: ReleasePages,
+) -> Option[check.Checkpoint] waits {
+    let hashes = read_object(store, row.bodies)?
+    let codec: std.codec.Codec[BodyHashes] = std.codec.of()
+    let Ok(take bodies) = std.codec.decode(codec, hashes) else {
+        return None
+    }
+    let data = read_pages(store, row.checked)?
+    let saved: std.codec.Codec[check.Checkpoint] = std.codec.of()
+    let Ok(take original) = std.codec.decode(saved, data) else {
+        return None
+    }
+    let mut cp = take original
+    cp.bodies = take bodies
+    Some(take cp)
+}
+
+pub type RevisionFacts =
+    UncheckedRevision
+    | DevelopmentRevision(List[check.CachedBody])
+    | ReleaseRevision(check.Checkpoint, native.Lowering)
+
+pub type Previous = (native.Members, RevisionFacts)
+
+pub fn prior_check_revision(
+    store: self_host.BuildCache,
+    rows: List[Revision],
+    root: String,
+    next: check.Checkpoint,
+    release: bool,
+) -> (Option[u64], RevisionFacts) waits {
+    if list.is_empty(rows) {
+        return (None, UncheckedRevision)
+    }
+    let chosen = nearest(store, rows, root, next)
+    let row = view rows[chosen]
+    if let DevelopmentPages(pages) = view row.pages && !release {
+        if let Some(take data) = read_pages(store, pages) {
+            let codec: std.codec.Codec[List[check.CachedBody]] = std.codec.of()
+            if let Ok(take saved) = std.codec.decode(codec, data) {
+                return (Some(chosen), DevelopmentRevision(take saved))
+            }
+        }
+    }
+    if let ReleaseProofs(pages) = view row.pages && release && !list.is_empty(next.bodies) {
+        let exact_ctx = pages.context == next.context
+        let surface_ctx = !exact_ctx
+            && pages.surface_context == next.surface_context
+            && !list.is_empty(next.unit_decls)
+        if exact_ctx || surface_ctx {
+            if let Some(take saved) = read_checkpoint(store, pages) {
+                let mut facts = native.no_lowering()
+                if exact_ctx {
+                    if let Some(take data) = read_pages(store, pages.lowered) {
+                        let codec: std.codec.Codec[native.Lowering] = std.codec.of()
+                        if let Ok(take parsed) = std.codec.decode(codec, data) {
+                            facts = take parsed
+                        }
+                    }
+                }
+                return (Some(chosen), ReleaseRevision(take saved, take facts))
+            }
+        }
+    }
+    (Some(chosen), UncheckedRevision)
+}
+
+pub fn prior_members(
+    store: self_host.BuildCache,
+    rows: List[Revision],
+    chosen: Option[u64],
+) -> native.Members waits {
+    let mut members = native.empty_members()
+    let Some(idx) = chosen else {
+        return take members
+    }
+    if idx >= list.len(rows) {
+        return take members
+    }
+    let row = view rows[idx]
+    for page in row.members {
+        if let Some(take raw) = read_object(store, page) {
+            let _ = native.merge_member_page(mut members, take raw)
+        }
+    }
+    take members
+}
+
+pub fn prior_revision(
+    store: self_host.BuildCache,
+    rows: List[Revision],
+    root: String,
+    next: check.Checkpoint,
+    release: bool,
+) -> Previous waits {
+    let (chosen, take facts) = prior_check_revision(store, rows, root, next, release)
+    let members = prior_members(store, rows, chosen)
+    (take members, take facts)
+}
+
+pub fn load_parse_cache(
+    store: self_host.BuildCache,
+    identity: Bytes,
+) -> check.UnitParseCache waits {
+    let mut cache = check.empty_parse_cache()
+    let scope = parse_scope()
+    let Some(take raw_idx) = open_record_in(store, scope, parse_index_name(identity), identity) else {
+        return take cache
+    }
+    let codec: std.codec.Codec[ParseIndex] = std.codec.of()
+    let Ok((take sr_opt, take pages)) = std.codec.decode(codec, raw_idx) else {
+        return take cache
+    }
+    if let Some(sr) = view sr_opt {
+        if let Some(take data) = open_record_in(
+            store,
+            scope,
+            parse_blob_name(sr.0),
+            cache_auth.inline32_to_bytes(sr.0),
+        ) && list.len(data) == sr.1 {
+            let _ = check.merge_std_refs(mut cache, data)
+        }
+    }
+    for blob in pages {
+        if let Some(take data) = open_record_in(
+            store,
+            scope,
+            parse_blob_name(blob.0),
+            cache_auth.inline32_to_bytes(blob.0),
+        ) && list.len(data) == blob.1 {
+            let _ = check.merge_parse_page(mut cache, take data)
+        }
+    }
+    take cache
+}
+
+pub fn save_parse_cache(
+    store: self_host.BuildCache,
+    identity: Bytes,
+    cache: check.UnitParseCache,
+) waits {
+    let Ok(dir) = host.open_dir(store.workspace, self_host.history_rel(store)) else {
+        return
+    }
+    let scope = parse_scope()
+    let mut page_blobs: List[Blob] = []
+    for (pd, page) in check.parse_cache_pages(cache) {
+        let _ = pd
+        let hash = std.sha256.hash(page)
+        let name = parse_blob_name(hash)
+        let n = list.len(page)
+        if !object_exists(dir, clone(name)) {
+            if let Ok(
+                sealed,
+            ) = cache_auth.seal_record(
+                store.master,
+                scope,
+                cache_auth.inline32_to_bytes(hash),
+                page,
+                cache_auth.MAX_PACK_BYTES,
+            ) {
+                let _ = publish_unsynced(dir, name, sealed)
+            }
+        }
+        list.push(mut page_blobs, (hash, n))
+    }
+    let sr_bytes = check.encode_std_refs(cache)
+    let sr_hash = std.sha256.hash(sr_bytes)
+    let sr_name = parse_blob_name(sr_hash)
+    if !object_exists(dir, clone(sr_name)) {
+        if let Ok(
+            sealed,
+        ) = cache_auth.seal_record(
+            store.master,
+            scope,
+            cache_auth.inline32_to_bytes(sr_hash),
+            sr_bytes,
+            cache_auth.MAX_PACK_BYTES,
+        ) {
+            let _ = publish_unsynced(dir, sr_name, sealed)
+        }
+    }
+    let idx: ParseIndex = (Some((sr_hash, list.len(sr_bytes))), take page_blobs)
+    let codec: std.codec.Codec[ParseIndex] = std.codec.of()
+    let mut encoded: Bytes = []
+    if result.is_ok(std.codec.encode(codec, mut encoded, idx)) {
+        if let Ok(
+            sealed,
+        ) = cache_auth.seal_record(
+            store.master,
+            scope,
+            identity,
+            encoded,
+            cache_auth.MAX_PACK_BYTES,
+        ) {
+            let _ = publish_unsynced(dir, parse_index_name(identity), sealed)
+        }
+    }
+}
+
+fn add_object(mut objects: Objects, take data: Bytes) -> Blob {
+    let hash = std.sha256.hash(data)
+    let n = list.len(data)
+    map.insert(mut objects, hash, take data)
+    (hash, n)
+}
+
+fn add_proofs(
+    mut objects: Objects,
+    take checkpoint: check.Checkpoint,
+    facts: native.Lowering,
+) -> RevisionPages {
+    if list.is_empty(checkpoint.rounds) {
+        return NoPages
+    }
+    let mut cp = take checkpoint
+    let bodies = replace(mut cp.bodies, [])
+    let hashes: std.codec.Codec[BodyHashes] = std.codec.of()
+    let checker: std.codec.Codec[check.Checkpoint] = std.codec.of()
+    let lowering: std.codec.Codec[native.Lowering] = std.codec.of()
+    let mut keys: Bytes = []
+    let mut first: Bytes = []
+    let mut second: Bytes = []
+    if result.is_err(std.codec.encode(hashes, mut keys, bodies))
+        || result.is_err(std.codec.encode(checker, mut first, cp))
+        || result.is_err(std.codec.encode(lowering, mut second, facts))
+        || list.len(keys) + list.len(first) + list.len(second) > MAX_PROOF_BYTES {
+        return NoPages
+    }
+    ReleaseProofs(ReleasePages(
+        context: cp.context,
+        surface_context: cp.surface_context,
+        bodies: add_object(mut objects, take keys),
+        checked: add_pages(mut objects, first),
+        lowered: add_pages(mut objects, second),
+    ))
+}
+
+fn charge_blob(mut live: Map[String, bool], blob: Blob) -> u64 {
+    let name = blob_name(blob.0)
+    if map.contains(live, name) {
+        return 0
+    }
+    map.insert(mut live, take name, true)
+    option.unwrap_or(
+        pack.record_pack_bytes((blob.1 + 7) / 8 * 8, 1, HISTORY_OBJECT_BYTES),
+        int.U64_MAX,
+    )
+}
+
+fn charge_revision(mut live: Map[String, bool], row: Revision) -> u64 {
+    let mut size = 0u64
+    if let Some((_, _, _, _, image)) = view row.output {
+        size = int.saturating_add(size, charge_blob(mut live, image))
+    }
+    for blob in row.component {
+        size = int.saturating_add(size, charge_blob(mut live, blob))
+    }
+    match view row.pages {
+        NoPages => {},
+        DevelopmentPages(pages) => {
+            for blob in pages {
+                size = int.saturating_add(size, charge_blob(mut live, blob))
+            }
+        },
+        ReleaseProofs(pages) => {
+            size = int.saturating_add(size, charge_blob(mut live, pages.bodies))
+            for blob in pages.checked {
+                size = int.saturating_add(size, charge_blob(mut live, blob))
+            }
+            for blob in pages.lowered {
+                size = int.saturating_add(size, charge_blob(mut live, blob))
+            }
+        },
+    }
+    for page in row.members {
+        size = int.saturating_add(size, charge_blob(mut live, page))
+    }
+    size
+}
+
+fn write_record(
+    store: self_host.BuildCache,
+    dir: Dir,
+    name: String,
+    key: Bytes,
+    data: Bytes,
+) -> Result[(), String] waits {
+    let sealed = cache_auth.seal_record(
+        store.master,
+        history_scope(),
+        key,
+        data,
+        cache_auth.MAX_PACK_BYTES,
+    )?
+    publish_unsynced(dir, clone(name), sealed)
+}
+
+fn sweep_objects(dir: Dir, live: Map[String, bool]) -> Result[(), String] waits {
+    let mut files: List[std.dir.Entry] = []
+    std.dir.list(dir, mut files, None) ?=> |_| "cannot list native packs"
+    let mut swept = 0u64
+    for file in files {
+        if swept >= SWEEP_BATCH_LIMIT {
+            break
+        }
+        let name = view file.name
+        if let File = file
+            .kind && string.byte_len(name) == 77
+            && string.starts_with(name, "direct-")
+            && string.ends_with(name, ".hpack")
+            && !map.contains(live, name)
+            && option.is_some(self_host.hex_decode_32(string.slice(name, 7, 71))) {
+            std.file.remove(dir, clone(name)) ?=> |_| "cannot reclaim \(name)"
+            swept += 1
+        }
+    }
+    Ok(())
+}
+
+fn same_revision(a: Revision, b: Revision) -> bool {
+    if a.identity != b.identity {
+        return false
+    }
+    match (view a.output, view b.output) {
+        (Some(x), Some(y)) => x.0 == y.0,
+        (None, None) => a.root == b.root,
+        _ => false,
+    }
+}
+
+pub fn publish_unsynced(dir: Dir, name: String, data: Bytes) -> Result[(), String] waits {
+    let mut tmp = string.with_capacity(13 + host.TEMP_NAME_SPARE_BYTES)
+    string.push(mut tmp, ".hirsel-tmp-0")
+    let mut f = std.file.create_temp(dir, mut tmp) ?=> |_| "cannot create a cache temporary"
+    let ok = match host.write(mut f, data) {
+        Ok(_) => result.is_ok(host.close(take f)),
+        Error(_) => {
+            let _ = host.close(take f)
+            false
+        },
+    }
+    if ok {
+        if let Ok(()) = host.rename(dir, clone(tmp), clone(name)) {
+            return Ok(())
+        }
+    }
+    let _ = host.remove(dir, tmp)
+    Error("cannot publish cache pack \(name)")
+}
+
+fn member_hashes(pages: List[Bytes]) -> List[Inline[u8, 32]] {
+    let n = list.len(pages)
+    let workers = native.par_width(n, None)
+    let mut out: List[Inline[u8, 32]] = list.with_capacity(n)
+    if let Some(take rows) = native.par_map(
+        workers,
+        scoped fn(w: u64) -> Bytes {
+            let mut buf: Bytes = []
+            let mut i = w
+            while i < n {
+                list.append(mut buf, cache_auth.inline32_to_bytes(std.sha256.hash(pages[i])))
+                i += workers
+            }
+            take buf
+        },
+    ) {
+        for i in 0u64 .. n {
+            let mut hash: Inline[u8, 32] = [0; 32]
+            for j in 0u64 .. 32 {
+                hash[j] = rows[i % workers][i / workers * 32 + j]
+            }
+            list.push(mut out, hash)
+        }
+    } else {
+        for page in pages {
+            list.push(mut out, std.sha256.hash(page))
+        }
+    }
+    take out
+}
+
+pub fn artifact_key(
+    plan: compiler_flags_core.NativePlan,
+    root: String,
+    standard: Bytes,
+    input: check.MemberInput,
+    grants: List[native.Grant],
+    instance_limit: Option[u64],
+    n_place: Option[u64],
+    charge_report: Option[String],
+    report_reach: bool,
+    census: bool,
+    private_runtime: bool,
+) -> Option[Bytes] {
+    if plan.emit_evidence
+        || census
+        || plan.linker != "direct"
+        || string.is_empty(plan.build_request)
+        || !check.self_contained(input) {
+        return None
+    }
+    let mut bound: List[(u32, String, bool, bool)] = []
+    for grant in grants {
+        if option.is_some(view grant.policy) {
+            return None
+        }
+        list.push(mut bound, (grant.kind, clone(grant.value), grant.read_only, grant.installed))
+    }
+    let mut streams = if list.is_empty(input.module) {
+        0u32
+    } else {
+        input.streams
+    }
+    let mut dirs: u32 = int.narrow(list.len(input.dirs))
+    if result.is_err(program_grants(mut streams, mut dirs, grants))
+        || result.is_err(worker_grant(streams, plan)) {
+        return None
+    }
+    let request: EffectiveBuild = (
+        (
+            compiler_flags_core.native_identity(plan),
+            plan.workers,
+            clone(input.module),
+            clone(input.function),
+            plan.page,
+        ),
+        (plan.from_recipe, clone(root), standalone.sha256_bytes(standard)),
+        (streams, dirs, take bound),
+        (input.root_limit, instance_limit, n_place, clone(charge_report)),
+        (report_reach, private_runtime),
+    )
+    let codec: std.codec.Codec[EffectiveBuild] = std.codec.of()
+    let mut key: Bytes = []
+    if let Error(_) = std.codec.encode(codec, mut key, request) {
+        return None
+    }
+    Some(standalone.sha256_bytes(key))
+}
+
+pub fn current_artifact(
+    tools: Dir,
+    cache: driver_call.WatchCheckCache,
+    art: Artifact,
+    key: Bytes,
+    runtime: Bytes,
+    capture: Bytes,
+) -> bool waits {
+    let (saved, digest, _, objects, image) = view art
+    if saved != key || list.is_empty(image) {
+        return false
+    }
+    if digest != std.sha256.hex(runtime) {
+        let Ok(live) = trusted_input(tools, "tasks-shell", tasks_shell_pin()) else {
+            return false
+        }
+        if digest != std.sha256.hex(live) {
+            return false
+        }
+    }
+    if let driver_call.PublicationStore(store, _) = view cache {
+        let Some(pin) = objects else {
+            return false
+        }
+        if !self_host.published_content(store, "direct", pin)
+            || !self_host.published_content(store, "source", standalone.sha256_bytes(capture)) {
+            return false
+        }
+    }
+    true
+}
+
+fn test_binary_scope() -> Bytes {
+    standalone.sha256_bytes(b"hirsel.test.binary.v1")
+}
+
+fn test_binary_key(
+    launcher: Launcher,
+    request: Request,
+    standard: Bytes,
+    active_shell: Bytes,
+    active_descriptor: Bytes,
+    seeded: bool,
+) -> Option[Bytes] {
+    let Tests(names, fx_names, opts) = view request.invocation else {
+        return None
+    }
+    if !list.is_empty(fx_names) {
+        return None
+    }
+    let mut sorted = clone(names)
+    list.sort(
+        mut sorted,
+        fn(a: String, b: String) -> Order {
+            order.compare(a, b)
+        },
+    )
+    let mut buf: Bytes = []
+    list.append(mut buf, launcher.compiler)
+    list.append(mut buf, standalone.sha256_bytes(standard))
+    list.append(mut buf, standalone.sha256_bytes(active_shell))
+    list.append(mut buf, active_descriptor)
+    list.append(mut buf, string.as_bytes(compiler_flags_core.native_identity(request.native)))
+    list.append(mut buf, string.as_bytes("/w:\(option.unwrap_or(request.native.workers, 0u64))/"))
+    list.append(mut buf, standalone.sha256_bytes(request.capture))
+    list.append(mut buf, string.as_bytes("/m:\(request.member)/"))
+    for n in sorted {
+        list.append(mut buf, string.as_bytes("\(n)\u{0}"))
+    }
+    list.push(mut buf, if seeded { 1u8 } else { 0u8 })
+    list.push(mut buf, if opts.doc { 1u8 } else { 0u8 })
+    list.push(mut buf, if opts.inputs.laws { 1u8 } else { 0u8 })
+    if let Some(limit) = opts.inputs.root_limit {
+        list.append(mut buf, string.as_bytes("/root:\(limit)"))
+    }
+    if let Some((path, count)) = view opts.try_sends {
+        list.append(mut buf, string.as_bytes("/try:\(path):\(count)"))
+    }
+    Some(standalone.sha256_bytes(buf))
 }

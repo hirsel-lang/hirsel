@@ -27,34 +27,6 @@ pub type PackageOutcome =
     | Refused(Counts, List[diagnostic.Diagnostic])
     | Failed(u8, String)
 
-pub fn unit_counts(units: List[source.syntax.Unit], root: String) -> Counts {
-    let mut files = 0u64
-    let mut source_bytes = 0u64
-    for u in units {
-        if u.package > check.STD_PACKAGE {
-            files += 1
-            source_bytes += u.len
-        }
-    }
-    Counts(
-        native_artifact: None,
-        evidence_json: "",
-        files: files,
-        checked_definitions: 0,
-        rechecked: 0,
-        lowering_hits: (0, 0),
-        compiled: 0,
-        reused: 0,
-        source_bytes: source_bytes,
-        root: clone(root),
-        reachable: None,
-        phases: [],
-        frames: [],
-        debug: None,
-        advice: [],
-    )
-}
-
 fn plain_diag(kind: String, message: String) -> diagnostic.Diagnostic {
     diagnostic.Diagnostic(
         kind: clone(kind),
@@ -976,6 +948,7 @@ fn compile_input(
             history = prepared_run.revisions(store, identity)
             if let Some(want) = view exact {
                 let cached = prepared_run.exact_artifact(store, mut history, want)
+                let mut local_hit = false
                 let mut restored = match take cached {
                     Some(
                         take art,
@@ -987,11 +960,15 @@ fn compile_input(
                         runtime.bytes,
                         capture,
                     ) {
+                        local_hit = true
                         Some(take art)
                     } else {
                         None
                     },
                     None => None,
+                }
+                if local_hit {
+                    prepared_run.tally(store.workspace, clone(store.cache_rel), b"h")
                 }
                 if option.is_none(view restored)
                     && record
@@ -1043,6 +1020,7 @@ fn compile_input(
                     counts.phases = [("artifact_hit", native.clock_ns() - started)]
                     return Accepted(take counts, take binary)
                 }
+                prepared_run.tally(store.workspace, clone(store.cache_rel), b"m")
                 if record
                     && !required
                     && list.is_empty(grants)
@@ -1088,8 +1066,27 @@ fn compile_input(
         Some(CheckedRevision(take previous, take resident)) => (take previous, Some(take resident)),
         Some(RejectedRevision) | None => (check.source_reads(watching), None),
     }
-    let mut next_reads = check.source_reads(watching)
+    let parse_key = compiler_pin()
+    let mut next_reads = if !watching {
+        if let Some(store) = view storage {
+            check.source_reads_cached(false, prepared_run.load_parse_cache(store, parse_key))
+        } else {
+            check.source_reads(false)
+        }
+    } else {
+        check.source_reads(true)
+    }
     let parsed = check.read_member(input, MAX_REQUEST_BYTES, reads, mut next_reads)
+    let (take saved_parse_cache, parse_dirty) = if !watching && option.is_some(view storage) {
+        check.take_parse_cache(mut next_reads)
+    } else {
+        (check.empty_parse_cache(), false)
+    }
+    let saved_parse_cache = if parse_dirty {
+        Some(take saved_parse_cache)
+    } else {
+        None
+    }
     // Only a diagnostic request may read beyond a syntax fault. Use a
     // fresh parser and a one-shot checker. Never publish recovered rows.
     let parsed = if checking && !result.is_ok(parsed) {
@@ -1147,12 +1144,11 @@ fn compile_input(
     } else {
         check.no_checkpoint()
     }
-    let (take previous, take facts) = if let Some(store) = view storage {
-        prepared_run.prior_revision(store, history, root_hex, next, release)
+    let (chosen_rev, take facts) = if let Some(store) = view storage {
+        prepared_run.prior_check_revision(store, history, root_hex, next, release)
     } else {
-        (map.new(), prepared_run.UncheckedRevision)
+        (None, prepared_run.UncheckedRevision)
     }
-    drop(take history)
     let mut checkpoint = check.no_checkpoint()
     let mut lowering = native.no_lowering()
     let mut rows: List[check.CachedBody] = []
@@ -1263,6 +1259,11 @@ fn compile_input(
                     shape: None,
                 ),
             )
+        }
+        if let Some(take pc) = take saved_parse_cache {
+            if let Some(store) = view storage {
+                prepared_run.save_parse_cache(store, parse_key, take pc)
+            }
         }
         return Accepted(take counts, b"")
     }
@@ -1425,6 +1426,16 @@ fn compile_input(
         sources_digest: list.new(),
         report: Emit,
     )
+    let previous = if revision != None {
+        if let Some(store) = view storage {
+            prepared_run.prior_members(store, history, chosen_rev)
+        } else {
+            native.empty_members()
+        }
+    } else {
+        native.empty_members()
+    }
+    drop(take history)
     let mut code = if revision != None {
         let encoder = code.describe(encode_body_key)
         let decoder = code.describe(decode_body_key)
@@ -1533,6 +1544,13 @@ fn compile_input(
                     if let Error(why) = result && required {
                         return Failed(65, "hirsel: --code-store: \(why)")
                     }
+                    if let Some(take pc) = take saved_parse_cache {
+                        prepared_run.save_parse_cache(store, parse_key, take pc)
+                    }
+                }
+            } else if let Some(take pc) = take saved_parse_cache {
+                if let Some(store) = view storage {
+                    prepared_run.save_parse_cache(store, parse_key, take pc)
                 }
             }
             if let Some(take lock) = take flight {
@@ -1559,25 +1577,6 @@ fn compile_input(
         },
         Error(why) => Failed(70, clone(why)),
     }
-}
-
-pub fn verify_runtime_shell(data: Bytes) -> bool {
-    let digest = standalone.sha256_bytes(data)
-    if digest == shell_pin() {
-        return true
-    }
-    let live = tasks_shell_pin()
-    list.len(live) == 32u64 && digest == live
-}
-
-pub fn compiler_pin_bytes() -> Bytes {
-    compiler_pin()
-}
-
-fn join_mod_slashes(parts: List[String]) -> String {
-    let mut out = string.new()
-    std.string.join(mut out, parts, "/")
-    take out
 }
 
 pub fn compile_test_entry(
@@ -1986,67 +1985,4 @@ pub fn corpus_input(
         foreign: [],
     )
     Ok((take input, take capture))
-}
-
-// Observe the final link of this request. In particular no selector is
-// added to the entry roots, even if a registered subject is unreachable.
-fn placed_report(
-    counts: Counts,
-    req: SourceRequest,
-    checked: check.Checked,
-    code: native.Session,
-    image: Bytes,
-    capture: Bytes,
-) -> Result[String, String] {
-    let Some(artifact) = view counts.native_artifact else {
-        return Error("missing build plan")
-    }
-    let Some(shell) = view req.shell else {
-        return Error("missing runtime")
-    }
-    let registry = recheck.installed_registry()?
-    let mut rows: List[verification.J] = []
-    let digest = standalone.sha256_bytes(capture)
-    for c in registry.claims {
-        let exported = evidence.export(
-            1,
-            req.module,
-            checked,
-            code,
-            shell.bytes,
-            shell.descriptor,
-            digest,
-            list.len(req.units),
-            image,
-            verification.selectors(c),
-        )
-        let row = match take exported {
-            Error(
-                why,
-            ) => verification.build_claim(
-                c,
-                registry,
-                verification.assessment(Inconclusive, why),
-                None,
-            ),
-            Ok(take raw) => {
-                let detail = match recheck.replay_bound(c, raw, image) {
-                    Ok(take result) => take result,
-                    Error(why) => verification.assessment(InputRefused, why),
-                }
-                verification.build_claim(c, registry, detail, Some(take raw))
-            }
-        }
-        list.push(mut rows, take row)
-    }
-    let report = verification.build_report(
-        registry,
-        compiler_flags_core.native_identity(artifact.plan),
-        artifact.plan.triple,
-        artifact.runtime_sha256,
-        std.sha256.hex(image),
-        counts.root,
-        take rows,
-    )
-    Ok(verification.render(report))
 }

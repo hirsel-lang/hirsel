@@ -221,35 +221,259 @@ fn parallel_parse_units(
     if !list.is_empty(prior.uses) || next.keep && (prior.keep || !core) {
         return None
     }
+    let use_cache = next.parse_cache.record || !map.is_empty(next.parse_cache.units)
     let workers = parse_worker_count(list.len(ends))
-    if workers <= 1 {
+    if !use_cache && workers <= 1 {
         return None
     }
-    let mut bodies: List[bool] = list.with_capacity(list.len(ends))
+    let n = list.len(ends)
+    let mut bodies: List[bool] = list.with_capacity(n)
     for o in owners {
         list.push(mut bodies, core && o.package == CORE_PACKAGE)
     }
-    let par = run_parse_workers(
-        text,
-        names,
-        ends,
-        max_bytes,
-        staged,
-        bodies,
-        workers,
-        next.prepared,
-    )
-    if let Some(_) = view par {
-        next.workers = list.len(ends)
-        let mut start = 0u64
-        for u in 0u64 .. list.len(ends) {
-            count_read(mut next, u, names[u], ir.slice_list(text, start, ends[u]), max_bytes)
-            start = ends[u]
+    if !use_cache {
+        let par = run_parse_workers(
+            text,
+            names,
+            ends,
+            max_bytes,
+            staged,
+            bodies,
+            workers,
+            next.prepared,
+        )
+        if let Some(_) = view par {
+            next.workers = n
+            let mut start = 0u64
+            for u in 0u64 .. n {
+                count_read(mut next, u, names[u], ir.slice_list(text, start, ends[u]), max_bytes)
+                start = ends[u]
+            }
+        } else {
+            next.fallbacks += 1
         }
-    } else {
-        next.fallbacks += 1
+        return take par
     }
-    take par
+    let mut start_check = 0u64
+    for u in 0u64 .. n {
+        if ends[u] - start_check > max_bytes {
+            return None
+        }
+        start_check = ends[u]
+    }
+    let mut bufs = replace(mut next.parse_cache.pages, ir.empty_list())
+    let mut owner: List[u64] = ir.empty_list()
+    ir.fill(mut owner, n, 0u64)
+    let mut offsets: List[u64] = ir.empty_list()
+    ir.fill(mut offsets, n, 0u64)
+    let mut all_bits = 0u64
+    let mut groups = 0u64
+    let mut misses: List[(u64, Digest)] = ir.empty_list()
+    let mut start = 0u64
+    for u in 0u64 .. n {
+        let piece = ir.slice_list(text, start, ends[u])
+        let uk = unit_parse_key(staged[u], bodies[u], piece)
+        if let Some(r) = ir.map_get(next.parse_cache.units, uk)
+            && int.widen::[u32, u64](r.page) < list.len(bufs)
+            && int.widen::[u32, u64](r.offset) + int.widen::[u32, u64](r.len)
+                <= list.len(bufs[int.widen(r.page)]) {
+            owner[u] = int.widen(r.page)
+            offsets[u] = int.widen(r.offset)
+            all_bits = all_bits | r.ubits
+            groups = groups | r.named
+        } else {
+            ir.push(mut misses, (u, uk))
+        }
+        start = ends[u]
+    }
+    let nm = list.len(misses)
+    if nm > 0 {
+        if nm < 8 || workers <= 1 {
+            let page_idx = list.len(bufs)
+            let mut buf: Bytes = list.with_capacity(65536)
+            let mut miss_refs: List[(u64, Digest, UnitParseRef)] = list.with_capacity(nm)
+            for m_i in 0u64 .. nm {
+                let (u, uk) = misses[m_i]
+                let ustart = if u == 0 { 0u64 } else { ends[u - 1] }
+                let piece = ir.slice_list(text, ustart, ends[u])
+                let Ok(tokens) = prepared_tokens(next.prepared, u, names[u], piece, max_bytes) else {
+                    next.parse_cache.pages = take bufs
+                    next.fallbacks += 1
+                    return None
+                }
+                let uses = unit_uses(piece, tokens)
+                let ubits = pack_uses(uses)
+                let body_start = list.len(buf)
+                if !source.syntax.parse_unit_wire(piece, tokens, staged[u], bodies[u], mut buf) {
+                    next.parse_cache.pages = take bufs
+                    next.fallbacks += 1
+                    return None
+                }
+                let body_len = list.len(buf) - body_start
+                all_bits = all_bits | ubits
+                groups = groups | uses.named
+                ir.push(
+                    mut miss_refs,
+                    (
+                        u,
+                        uk,
+                        UnitParseRef(
+                            page: ir.narrow(page_idx),
+                            offset: ir.narrow(body_start),
+                            len: ir.narrow(body_len),
+                            ubits: ubits,
+                            named: uses.named,
+                        ),
+                    ),
+                )
+            }
+            ir.push(mut bufs, take buf)
+            for (u, uk, r) in miss_refs {
+                owner[u] = int.widen(r.page)
+                offsets[u] = int.widen(r.offset)
+                if next.parse_cache.record {
+                    ir.map_insert(mut next.parse_cache.units, uk, r)
+                    next.parse_dirty = true
+                }
+            }
+        } else {
+            let mut mw = workers
+            if nm / 2 < mw {
+                mw = nm / 2
+            }
+            if mw < 2 {
+                mw = 2
+            }
+            let Some(take mbufs) = run_miss_parse_workers(
+                text,
+                names,
+                ends,
+                max_bytes,
+                staged,
+                bodies,
+                misses,
+                mw,
+                next.prepared,
+            ) else {
+                next.parse_cache.pages = take bufs
+                next.fallbacks += 1
+                return None
+            }
+            let base_page = list.len(bufs)
+            let mut cursors: List[u64] = list.with_capacity(mw)
+            for w in 0u64 .. mw {
+                if list.is_empty(mbufs[w]) || mbufs[w][0] != 0u8 {
+                    next.parse_cache.pages = take bufs
+                    next.fallbacks += 1
+                    return None
+                }
+                ir.push(mut cursors, 1u64)
+            }
+            for take mb in take mbufs {
+                ir.push(mut bufs, take mb)
+            }
+            for m_i in 0u64 .. nm {
+                let (u, uk) = misses[m_i]
+                let w = m_i % mw
+                let p = base_page + w
+                let pos = cursors[w]
+                let blen = list.len(bufs[p])
+                if pos + 20 > blen {
+                    next.parse_cache.pages = take bufs
+                    next.fallbacks += 1
+                    return None
+                }
+                let plen_w: u32 = ir.word_le(bufs[p], pos)
+                let plen: u64 = int.widen(plen_w)
+                let ubits: u64 = ir.word_le(bufs[p], pos + 4)
+                let named: u64 = ir.word_le(bufs[p], pos + 12)
+                let body_pos = pos + 20
+                if body_pos + plen > blen {
+                    next.parse_cache.pages = take bufs
+                    next.fallbacks += 1
+                    return None
+                }
+                all_bits = all_bits | ubits
+                groups = groups | named
+                owner[u] = p
+                offsets[u] = body_pos
+                cursors[w] = body_pos + plen
+                if next.parse_cache.record {
+                    ir.map_insert(
+                        mut next.parse_cache.units,
+                        uk,
+                        UnitParseRef(
+                            page: ir.narrow(p),
+                            offset: ir.narrow(body_pos),
+                            len: plen_w,
+                            ubits: ubits,
+                            named: named,
+                        ),
+                    )
+                    next.parse_dirty = true
+                }
+            }
+        }
+        for (u, _) in misses {
+            let ustart = if u == 0 { 0u64 } else { ends[u - 1] }
+            count_read(mut next, u, names[u], ir.slice_list(text, ustart, ends[u]), max_bytes)
+        }
+    }
+    next.workers = n
+    Some(ParallelParsed(
+        used: unpack_uses(all_bits, groups),
+        owners: take owner,
+        bufs: take bufs,
+        offsets: take offsets,
+    ))
+}
+
+fn run_miss_parse_workers(
+    text: Bytes,
+    names: List[String],
+    ends: List[u64],
+    max_bytes: u64,
+    staged: List[bool],
+    bodies: List[bool],
+    misses: List[(u64, Digest)],
+    workers: u64,
+    prepared: List[Option[Prepared]],
+) -> Option[List[Bytes]] {
+    let nm = list.len(misses)
+    native.par_map(
+        workers,
+        scoped fn(w: u64) -> Bytes {
+            let mut buf: Bytes = list.with_capacity(262144)
+            ir.push(mut buf, 0u8)
+            let mut ok = true
+            let mut m_i = w
+            while m_i < nm {
+                let u = misses[m_i].0
+                let start = if u == 0 { 0u64 } else { ends[u - 1] }
+                let piece = ir.slice_list(text, start, ends[u])
+                let Ok(tokens) = prepared_tokens(prepared, u, names[u], piece, max_bytes) else {
+                    ok = false
+                    break
+                }
+                let uses = unit_uses(piece, tokens)
+                let len_pos = list.len(buf)
+                ir.put_word_le(mut buf, 0u32)
+                ir.put_word_le(mut buf, pack_uses(uses))
+                ir.put_word_le(mut buf, uses.named)
+                let body_start = list.len(buf)
+                if !source.syntax.parse_unit_wire(piece, tokens, staged[u], bodies[u], mut buf) {
+                    ok = false
+                    break
+                }
+                patch_u32_le(mut buf, len_pos, list.len(buf) - body_start)
+                m_i += workers
+            }
+            if !ok {
+                buf = [1u8]
+            }
+            take buf
+        },
+    )
 }
 
 fn run_parse_workers(
@@ -357,7 +581,8 @@ fn finish_read_sources(
     mut next: SourceReads,
 ) -> Result[source.syntax.Module, source.syntax.Fault] {
     if let Some(take p) = take par {
-        return source.syntax.assemble_parallel_units(
+        let ParallelParsed(owners: take o, bufs: take b, offsets: take off, ..) = take p
+        let res = source.syntax.assemble_parallel_units(
             take all,
             every,
             held,
@@ -366,10 +591,14 @@ fn finish_read_sources(
             max_bytes,
             staged,
             pre_count,
-            p.owners,
-            p.bufs,
-            p.offsets,
+            o,
+            b,
+            off,
         )
+        if next.parse_cache.record || !map.is_empty(next.parse_cache.units) {
+            next.parse_cache.pages = take b
+        }
+        return take res
     }
     source.syntax.read_cached(
         take all,

@@ -1,0 +1,840 @@
+// Symbol-canonical member fingerprinting, relocation remapping, and
+// content-bucketed zero-copy indexed member pages.
+
+pub type MemberRef: key + codec {
+    page: u32,
+    offset: u32,
+    len: u32
+}
+
+pub type Members: codec {
+    pages: List[Bytes],
+    index: Map[Digest, MemberRef]
+}
+
+pub fn empty_members() -> Members {
+    Members(pages: [], index: map.new())
+}
+
+pub fn members_len(m: Members) -> u64 {
+    map.len(m.index)
+}
+
+const OWN_POOL: u32 = 4294967295
+const CHECKPOINT_ROW_HEADER: u64 = 32 + 8
+const CHECKPOINT_BUCKETS: u64 = 64
+
+fn wr32(mut out: Bytes, v: u64) {
+    ir.put_word_le(mut out, ir.narrow::[u64, u32](v))
+}
+
+fn rd8(buf: Bytes, mut pos: u64, mut ok: bool) -> u8 {
+    if !ok || pos >= list.len(buf) {
+        ok = false
+        return 0u8
+    }
+    let v = buf[pos]
+    pos += 1
+    v
+}
+
+fn rd32(buf: Bytes, mut pos: u64, mut ok: bool) -> u64 {
+    if !ok || pos + 4 > list.len(buf) {
+        ok = false
+        return 0u64
+    }
+    let v: u32 = ir.word_le(buf, pos)
+    pos += 4
+    int.widen(v)
+}
+
+fn rd64(buf: Bytes, mut pos: u64, mut ok: bool) -> u64 {
+    if !ok || pos + 8 > list.len(buf) {
+        ok = false
+        return 0u64
+    }
+    let v: u64 = ir.word_le(buf, pos)
+    pos += 8
+    v
+}
+
+fn encode_member(mut out: Bytes, m: member.Member) {
+    ir.put_word_le(mut out, m.header.limit)
+    wr32(mut out, list.len(m.bytes))
+    ir.put_bytes(mut out, m.bytes)
+    let has_data = list.len(m.sections) > 1
+    let has_pool = list.len(m.defs) > 1
+    ir.push(
+        mut out,
+        (if has_data { 1u8 } else { 0u8 }) | (if has_pool { 2u8 } else { 0u8 }),
+    )
+    wr32(mut out, m.sections[0].len)
+    if has_data {
+        wr32(mut out, m.sections[1].align)
+        wr32(mut out, m.sections[1].start)
+    }
+    if has_pool {
+        let member.Pool(pid) = m.defs[1].symbol else {
+            fail("expected pool def")
+        }
+        ir.put_word_le(mut out, pid)
+    }
+    wr32(mut out, list.len(m.refs))
+    for r in m.refs {
+        let kb = match r.kind {
+            member.CallRel32 => 0u8,
+            member.JumpRel32 => 1u8,
+            member.Call26 => 2u8,
+            member.Jump26 => 3u8,
+            member.Page21 => 4u8,
+            member.Low12Add => 5u8,
+            member.Low12Load => 6u8,
+            member.SlotRel32 => 7u8,
+            member.AddressRel32 => 8u8,
+        }
+        let pb = if r.pc == member.FieldStart { 0u8 } else { 16u8 }
+        let nb = if r.addend < 0 { 32u8 } else { 0u8 }
+        let (sb, sid) = match r.target {
+            member.Function(id) => (0u8, id),
+            member.Pool(id) => (64u8, id),
+            member.Runtime(id) => (128u8, id),
+            member.Slot(id) => (192u8, id),
+        }
+        ir.push(mut out, kb | pb | nb | sb)
+        wr32(mut out, r.section)
+        wr32(mut out, r.insn)
+        wr32(mut out, r.field)
+        wr32(mut out, r.width)
+        ir.put_word_le(mut out, int.unsigned_abs(r.addend))
+        ir.put_word_le(mut out, sid)
+    }
+    let e = view m.exec
+    ir.put_word_le(mut out, e.frame)
+    ir.put_word_le(mut out, e.status)
+    wr32(mut out, list.len(e.insns))
+    let mut prev = 0u64
+    for v in e.insns {
+        if v >= prev && v - prev < 255 {
+            ir.push(mut out, ir.narrow(v - prev))
+        } else {
+            ir.put_byte(mut out, 255u8)
+            wr32(mut out, v)
+        }
+        prev = v
+    }
+    wr32(mut out, list.len(e.calls))
+    for v in e.calls {
+        wr32(mut out, v)
+    }
+    wr32(mut out, list.len(e.returns))
+    for v in e.returns {
+        wr32(mut out, v)
+    }
+    wr32(mut out, list.len(e.fails))
+    for f in e.fails {
+        wr32(mut out, f.insn)
+        wr32(mut out, f.site)
+    }
+}
+
+fn decode_member(
+    buf: Bytes,
+    mut pos: u64,
+    id: u32,
+    target: member.Target,
+    mut ok: bool,
+) -> member.Member {
+    let limit = rd64(buf, mut pos, mut ok)
+    let blen = rd32(buf, mut pos, mut ok)
+    let mut code_bytes: Bytes = ir.empty_list()
+    if ok && pos + blen <= list.len(buf) {
+        code_bytes = list.with_capacity(blen)
+        ir.extend(mut code_bytes, ir.slice_list(buf, pos, pos + blen))
+        pos += blen
+    } else {
+        ok = false
+    }
+    let flags = rd8(buf, mut pos, mut ok)
+    let code_len = rd32(buf, mut pos, mut ok)
+    let sym = member.Function(id)
+    let mut sections: List[member.Section] = [
+        member.Section(role: member.Code, align: 16, start: 0, len: code_len, zero: 0),
+    ]
+    let mut defs: List[member.Def] = [
+        member.Def(
+            symbol: sym,
+            revision: 0,
+            visibility: member.Exported,
+            section: 0,
+            offset: 0,
+            extent: code_len,
+            role: member.Code,
+        ),
+    ]
+    if (flags & 1u8) != 0 {
+        let dalign = rd32(buf, mut pos, mut ok)
+        let dstart = rd32(buf, mut pos, mut ok)
+        let dlen = if blen >= dstart {
+            blen - dstart
+        } else {
+            ok = false
+            0u64
+        }
+        ir.push(
+            mut sections,
+            member.Section(role: member.Data, align: dalign, start: dstart, len: dlen, zero: 0),
+        )
+        if (flags & 2u8) != 0 {
+            let pid: u32 = ir.narrow(rd32(buf, mut pos, mut ok))
+            ir.push(
+                mut defs,
+                member.Def(
+                    symbol: member.Pool(pid),
+                    revision: 0,
+                    visibility: member.Local,
+                    section: 1,
+                    offset: 0,
+                    extent: dlen,
+                    role: member.Data,
+                ),
+            )
+        }
+    }
+    let rlen = rd32(buf, mut pos, mut ok)
+    let mut refs: List[member.Reference] = ir.empty_list()
+    for _ in 0u64 .. rlen {
+        let b = rd8(buf, mut pos, mut ok)
+        let kb = b & 15u8
+        let kind = if kb == 0 {
+            member.CallRel32
+        } else if kb == 1 {
+            member.JumpRel32
+        } else if kb == 2 {
+            member.Call26
+        } else if kb == 3 {
+            member.Jump26
+        } else if kb == 4 {
+            member.Page21
+        } else if kb == 5 {
+            member.Low12Add
+        } else if kb == 6 {
+            member.Low12Load
+        } else if kb == 7 {
+            member.SlotRel32
+        } else if kb == 8 {
+            member.AddressRel32
+        } else {
+            ok = false
+            member.CallRel32
+        }
+        let pc = if (b & 16u8) == 0 { member.FieldStart } else { member.InstructionStart }
+        let neg = (b & 32u8) != 0
+        let sb = b >> 6
+        let section = rd32(buf, mut pos, mut ok)
+        let insn = rd32(buf, mut pos, mut ok)
+        let field = rd32(buf, mut pos, mut ok)
+        let width = rd32(buf, mut pos, mut ok)
+        let mag = rd64(buf, mut pos, mut ok)
+        let opt: Option[i64] = int.try_narrow(mag)
+        let addend: i64 = if !neg {
+            match opt {
+                Some(v) => v,
+                None => {
+                    ok = false
+                    0i64
+                }
+            }
+        } else if mag == 9223372036854775808u64 {
+            -9223372036854775807i64 - 1i64
+        } else {
+            match opt {
+                Some(v) => 0i64 - v,
+                None => {
+                    ok = false
+                    0i64
+                }
+            }
+        }
+        let sid: u32 = ir.narrow(rd32(buf, mut pos, mut ok))
+        let rt = if sb == 0 {
+            member.Function(sid)
+        } else if sb == 1 {
+            member.Pool(sid)
+        } else if sb == 2 {
+            member.Runtime(sid)
+        } else {
+            member.Slot(sid)
+        }
+        ir.push(
+            mut refs,
+            member.Reference(
+                kind: kind,
+                section: section,
+                insn: insn,
+                field: field,
+                width: width,
+                addend: addend,
+                pc: pc,
+                target: rt,
+            ),
+        )
+    }
+    let frame = rd64(buf, mut pos, mut ok)
+    let status = rd64(buf, mut pos, mut ok)
+    let ilen = rd32(buf, mut pos, mut ok)
+    let mut insns: List[u64] = list.with_capacity(ilen)
+    let mut prev = 0u64
+    for _ in 0u64 .. ilen {
+        let d = rd8(buf, mut pos, mut ok)
+        let v = if d < 255 {
+            prev + int.widen(d)
+        } else {
+            rd32(buf, mut pos, mut ok)
+        }
+        ir.push(mut insns, v)
+        prev = v
+    }
+    let clen = rd32(buf, mut pos, mut ok)
+    let mut calls: List[u64] = ir.empty_list()
+    for _ in 0u64 .. clen {
+        ir.push(mut calls, rd32(buf, mut pos, mut ok))
+    }
+    let retlen = rd32(buf, mut pos, mut ok)
+    let mut returns: List[u64] = ir.empty_list()
+    for _ in 0u64 .. retlen {
+        ir.push(mut returns, rd32(buf, mut pos, mut ok))
+    }
+    let flen = rd32(buf, mut pos, mut ok)
+    let mut fails: List[member.FailSite] = ir.empty_list()
+    for _ in 0u64 .. flen {
+        let insn = rd32(buf, mut pos, mut ok)
+        let site = rd32(buf, mut pos, mut ok)
+        ir.push(mut fails, member.FailSite(insn: insn, site: site))
+    }
+    member.Member(
+        header: member.Header(
+            schema: member.SCHEMA,
+            target: target,
+            backend: member.DIRECT,
+            origin: sym,
+            revision: 0,
+            sections: list.len(sections),
+            limit: limit,
+        ),
+        bytes: take code_bytes,
+        sections: take sections,
+        defs: take defs,
+        refs: take refs,
+        exec: member.Exec(
+            entry: 0,
+            frame: frame,
+            status: status,
+            insns: take insns,
+            calls: take calls,
+            returns: take returns,
+            fails: take fails,
+        ),
+    )
+}
+
+fn intern_callee(mut callees: List[u32], f: u32) -> u32 {
+    if f == callees[0] {
+        return 0u32
+    }
+    for k in 1u64 .. list.len(callees) {
+        if callees[k] == f {
+            return ir.narrow(k)
+        }
+    }
+    let idx: u32 = ir.narrow(list.len(callees))
+    ir.push(mut callees, f)
+    idx
+}
+
+fn canonicalize_body(body: ir.Body, id: u32) -> (ir.Body, List[u32]) {
+    let mut callees: List[u32] = [id]
+    let mut canon = ir.dup(body)
+    for k in 0u64 .. list.len(canon.calls) {
+        match canon.calls[k].callee {
+            ir.Direct(f) => {
+                canon.calls[k].callee = ir.Direct(intern_callee(mut callees, f))
+            }
+            ir.TaskEntry(f) => {
+                canon.calls[k].callee = ir.TaskEntry(intern_callee(mut callees, f))
+            }
+            _ => {}
+        }
+    }
+    for k in 0u64 .. list.len(canon.addresses) {
+        if let ir.FunctionBase(f) = canon.addresses[k].base {
+            canon.addresses[k].base = ir.FunctionBase(intern_callee(mut callees, f))
+        }
+    }
+    (take canon, take callees)
+}
+
+fn canonical_digest(
+    key: MemberKey,
+    body: ir.Body,
+    id: u32,
+    target: u8,
+) -> Option[(Digest, List[u32])] {
+    let (take canon, take callees) = canonicalize_body(body, id)
+    let digest = member_digest(key, canon, target)?
+    Some((digest, take callees))
+}
+
+fn callee_slot(callees: List[u32], f: u32) -> Option[u32] {
+    for k in 0u64 .. list.len(callees) {
+        if callees[k] == f {
+            return Some(ir.narrow(k))
+        }
+    }
+    None
+}
+
+fn encode_canonical_member(
+    mut out: Bytes,
+    m: member.Member,
+    id: u32,
+    callees: List[u32],
+) -> bool {
+    let start = list.len(out)
+    ir.put_word_le(mut out, m.header.limit)
+    wr32(mut out, list.len(m.bytes))
+    ir.put_bytes(mut out, m.bytes)
+    let has_data = list.len(m.sections) > 1
+    let has_pool = list.len(m.defs) > 1
+    let own_pool = if has_pool {
+        match m.defs[1].symbol {
+            member.Pool(pid) => pid == id,
+            _ => {
+                ir.truncate(mut out, start)
+                return false
+            }
+        }
+    } else {
+        false
+    }
+    let flags = (if has_data { 1u8 } else { 0u8 })
+        | (if has_pool { 2u8 } else { 0u8 })
+        | (if own_pool { 4u8 } else { 0u8 })
+    ir.push(mut out, flags)
+    wr32(mut out, m.sections[0].len)
+    if has_data {
+        wr32(mut out, m.sections[1].align)
+        wr32(mut out, m.sections[1].start)
+    }
+    if has_pool && !own_pool {
+        let member.Pool(pid) = m.defs[1].symbol else {
+            ir.truncate(mut out, start)
+            return false
+        }
+        ir.put_word_le(mut out, pid)
+    }
+    wr32(mut out, list.len(m.refs))
+    for r in m.refs {
+        let kb = match r.kind {
+            member.CallRel32 => 0u8,
+            member.JumpRel32 => 1u8,
+            member.Call26 => 2u8,
+            member.Jump26 => 3u8,
+            member.Page21 => 4u8,
+            member.Low12Add => 5u8,
+            member.Low12Load => 6u8,
+            member.SlotRel32 => 7u8,
+            member.AddressRel32 => 8u8,
+        }
+        let pb = if r.pc == member.FieldStart { 0u8 } else { 16u8 }
+        let nb = if r.addend < 0 { 32u8 } else { 0u8 }
+        let (sb, sid) = match r.target {
+            member.Function(f) => {
+                let Some(slot) = callee_slot(callees, f) else {
+                    ir.truncate(mut out, start)
+                    return false
+                }
+                (0u8, slot)
+            }
+            member.Pool(pid) => {
+                if own_pool && pid == id {
+                    (64u8, OWN_POOL)
+                } else if own_pool && pid == OWN_POOL {
+                    ir.truncate(mut out, start)
+                    return false
+                } else {
+                    (64u8, pid)
+                }
+            }
+            member.Runtime(rid) => (128u8, rid),
+            member.Slot(sid) => (192u8, sid),
+        }
+        ir.push(mut out, kb | pb | nb | sb)
+        wr32(mut out, r.section)
+        wr32(mut out, r.insn)
+        wr32(mut out, r.field)
+        wr32(mut out, r.width)
+        ir.put_word_le(mut out, int.unsigned_abs(r.addend))
+        ir.put_word_le(mut out, sid)
+    }
+    let e = view m.exec
+    ir.put_word_le(mut out, e.frame)
+    ir.put_word_le(mut out, e.status)
+    wr32(mut out, list.len(e.insns))
+    let mut prev = 0u64
+    for v in e.insns {
+        if v >= prev && v - prev < 255 {
+            ir.push(mut out, ir.narrow(v - prev))
+        } else {
+            ir.put_byte(mut out, 255u8)
+            wr32(mut out, v)
+        }
+        prev = v
+    }
+    wr32(mut out, list.len(e.calls))
+    for v in e.calls {
+        wr32(mut out, v)
+    }
+    wr32(mut out, list.len(e.returns))
+    for v in e.returns {
+        wr32(mut out, v)
+    }
+    wr32(mut out, list.len(e.fails))
+    for f in e.fails {
+        wr32(mut out, f.insn)
+        wr32(mut out, f.site)
+    }
+    true
+}
+
+fn decode_canonical_member(
+    buf: Bytes,
+    start: u64,
+    end: u64,
+    id: u32,
+    callees: List[u32],
+    target: member.Target,
+    mut ok: bool,
+) -> member.Member {
+    let mut pos = start
+    if end > list.len(buf) || start > end {
+        ok = false
+    }
+    let limit = rd64(buf, mut pos, mut ok)
+    let blen = rd32(buf, mut pos, mut ok)
+    let mut code_bytes: Bytes = ir.empty_list()
+    if ok && pos + blen <= end {
+        code_bytes = list.with_capacity(blen)
+        ir.extend(mut code_bytes, ir.slice_list(buf, pos, pos + blen))
+        pos += blen
+    } else {
+        ok = false
+    }
+    let flags = rd8(buf, mut pos, mut ok)
+    let code_len = rd32(buf, mut pos, mut ok)
+    let sym = member.Function(id)
+    let mut sections: List[member.Section] = [
+        member.Section(role: member.Code, align: 16, start: 0, len: code_len, zero: 0),
+    ]
+    let mut defs: List[member.Def] = [
+        member.Def(
+            symbol: sym,
+            revision: 0,
+            visibility: member.Exported,
+            section: 0,
+            offset: 0,
+            extent: code_len,
+            role: member.Code,
+        ),
+    ]
+    let own_pool = (flags & 4u8) != 0
+    if (flags & 1u8) != 0 {
+        let dalign = rd32(buf, mut pos, mut ok)
+        let dstart = rd32(buf, mut pos, mut ok)
+        let dlen = if blen >= dstart {
+            blen - dstart
+        } else {
+            ok = false
+            0u64
+        }
+        ir.push(
+            mut sections,
+            member.Section(role: member.Data, align: dalign, start: dstart, len: dlen, zero: 0),
+        )
+        if (flags & 2u8) != 0 {
+            let pid: u32 = if own_pool {
+                id
+            } else {
+                ir.narrow(rd32(buf, mut pos, mut ok))
+            }
+            ir.push(
+                mut defs,
+                member.Def(
+                    symbol: member.Pool(pid),
+                    revision: 0,
+                    visibility: member.Local,
+                    section: 1,
+                    offset: 0,
+                    extent: dlen,
+                    role: member.Data,
+                ),
+            )
+        }
+    }
+    let rlen = rd32(buf, mut pos, mut ok)
+    let mut refs: List[member.Reference] = ir.empty_list()
+    for _ in 0u64 .. rlen {
+        let b = rd8(buf, mut pos, mut ok)
+        let kb = b & 15u8
+        let kind = if kb == 0 {
+            member.CallRel32
+        } else if kb == 1 {
+            member.JumpRel32
+        } else if kb == 2 {
+            member.Call26
+        } else if kb == 3 {
+            member.Jump26
+        } else if kb == 4 {
+            member.Page21
+        } else if kb == 5 {
+            member.Low12Add
+        } else if kb == 6 {
+            member.Low12Load
+        } else if kb == 7 {
+            member.SlotRel32
+        } else if kb == 8 {
+            member.AddressRel32
+        } else {
+            ok = false
+            member.CallRel32
+        }
+        let pc = if (b & 16u8) == 0 { member.FieldStart } else { member.InstructionStart }
+        let neg = (b & 32u8) != 0
+        let sb = b >> 6
+        let section = rd32(buf, mut pos, mut ok)
+        let insn = rd32(buf, mut pos, mut ok)
+        let field = rd32(buf, mut pos, mut ok)
+        let width = rd32(buf, mut pos, mut ok)
+        let mag = rd64(buf, mut pos, mut ok)
+        let opt: Option[i64] = int.try_narrow(mag)
+        let addend: i64 = if !neg {
+            match opt {
+                Some(v) => v,
+                None => {
+                    ok = false
+                    0i64
+                }
+            }
+        } else if mag == 9223372036854775808u64 {
+            -9223372036854775807i64 - 1i64
+        } else {
+            match opt {
+                Some(v) => 0i64 - v,
+                None => {
+                    ok = false
+                    0i64
+                }
+            }
+        }
+        let sid: u32 = ir.narrow(rd32(buf, mut pos, mut ok))
+        let rt = if sb == 0 {
+            let slot: u64 = int.widen(sid)
+            if slot < list.len(callees) {
+                member.Function(callees[slot])
+            } else {
+                ok = false
+                member.Function(id)
+            }
+        } else if sb == 1 {
+            if own_pool && sid == OWN_POOL {
+                member.Pool(id)
+            } else {
+                member.Pool(sid)
+            }
+        } else if sb == 2 {
+            member.Runtime(sid)
+        } else {
+            member.Slot(sid)
+        }
+        ir.push(
+            mut refs,
+            member.Reference(
+                kind: kind,
+                section: section,
+                insn: insn,
+                field: field,
+                width: width,
+                addend: addend,
+                pc: pc,
+                target: rt,
+            ),
+        )
+    }
+    let frame = rd64(buf, mut pos, mut ok)
+    let status = rd64(buf, mut pos, mut ok)
+    let ilen = rd32(buf, mut pos, mut ok)
+    let mut insns: List[u64] = list.with_capacity(ilen)
+    let mut prev = 0u64
+    for _ in 0u64 .. ilen {
+        let d = rd8(buf, mut pos, mut ok)
+        let v = if d < 255 {
+            prev + int.widen(d)
+        } else {
+            rd32(buf, mut pos, mut ok)
+        }
+        ir.push(mut insns, v)
+        prev = v
+    }
+    let clen = rd32(buf, mut pos, mut ok)
+    let mut calls: List[u64] = ir.empty_list()
+    for _ in 0u64 .. clen {
+        ir.push(mut calls, rd32(buf, mut pos, mut ok))
+    }
+    let retlen = rd32(buf, mut pos, mut ok)
+    let mut returns: List[u64] = ir.empty_list()
+    for _ in 0u64 .. retlen {
+        ir.push(mut returns, rd32(buf, mut pos, mut ok))
+    }
+    let flen = rd32(buf, mut pos, mut ok)
+    let mut fails: List[member.FailSite] = ir.empty_list()
+    for _ in 0u64 .. flen {
+        let insn = rd32(buf, mut pos, mut ok)
+        let site = rd32(buf, mut pos, mut ok)
+        ir.push(mut fails, member.FailSite(insn: insn, site: site))
+    }
+    if pos != end {
+        ok = false
+    }
+    member.Member(
+        header: member.Header(
+            schema: member.SCHEMA,
+            target: target,
+            backend: member.DIRECT,
+            origin: sym,
+            revision: 0,
+            sections: list.len(sections),
+            limit: limit,
+        ),
+        bytes: take code_bytes,
+        sections: take sections,
+        defs: take defs,
+        refs: take refs,
+        exec: member.Exec(
+            entry: 0,
+            frame: frame,
+            status: status,
+            insns: take insns,
+            calls: take calls,
+            returns: take returns,
+            fails: take fails,
+        ),
+    )
+}
+
+fn digest_less(a: Digest, b: Digest) -> bool {
+    for k in 0u64 .. 8 {
+        if a[k] != b[k] {
+            return a[k] < b[k]
+        }
+    }
+    false
+}
+
+fn sort_job_indices(jobs: List[CheckpointJob], mut idxs: List[u64]) {
+    let n = list.len(idxs)
+    let mut i = 1u64
+    while i < n {
+        let key = idxs[i]
+        let kd = jobs[key].fingerprint
+        let mut j = i
+        while j > 0 && digest_less(kd, jobs[idxs[j - 1]].fingerprint) {
+            idxs[j] = idxs[j - 1]
+            j -= 1
+        }
+        idxs[j] = key
+        i += 1
+    }
+}
+
+pub fn merge_member_page(mut m: Members, take page: Bytes) -> bool {
+    let mut seen: Map[Digest, MemberRef] = map.new()
+    let page_idx: u32 = ir.narrow(list.len(m.pages))
+    let plen = list.len(page)
+    let mut at = 0u64
+    while at < plen {
+        if plen - at < CHECKPOINT_ROW_HEADER {
+            return false
+        }
+        let mut digest: Digest = [0u32; 8]
+        for k in 0u64 .. 8 {
+            digest[k] = ir.word_le(page, at)
+            at += 4
+        }
+        let n: u64 = ir.word_le(page, at)
+        at += 8
+        if n == 0 || n > plen - at || map.contains(seen, digest) {
+            return false
+        }
+        ir.map_insert(
+            mut seen,
+            digest,
+            MemberRef(page: page_idx, offset: ir.narrow(at), len: ir.narrow(n)),
+        )
+        at += n
+    }
+    ir.push(mut m.pages, take page)
+    for (digest, loc) in seen {
+        if !map.contains(m.index, digest) {
+            ir.map_insert(mut m.index, digest, loc)
+        }
+    }
+    true
+}
+
+pub fn checkpoint_page(page: Bytes) -> Option[Members] {
+    let mut m = empty_members()
+    if !merge_member_page(mut m, ir.dup(page)) {
+        return None
+    }
+    Some(take m)
+}
+
+fn encode_bucket_pages(
+    members: List[member.Member],
+    jobs: List[CheckpointJob],
+    bucket: List[u64],
+    limit: u64,
+) -> Bytes {
+    let mut buf: Bytes = []
+    let mut page = 0u64
+    ir.put_word_le(mut buf, 0u64)
+    for idx in bucket {
+        let job = view jobs[idx]
+        let start = list.len(buf)
+        append_digest(mut buf, job.fingerprint)
+        ir.put_word_le(mut buf, 0u64)
+        if !encode_canonical_member(mut buf, members[job.slot], job.id, job.callees) {
+            ir.truncate(mut buf, start)
+            continue
+        }
+        let span = list.len(buf) - start
+        let size = span - CHECKPOINT_ROW_HEADER
+        ir.set_word_le(mut buf, start + CHECKPOINT_ROW_HEADER - 8, size)
+        if span > limit {
+            ir.truncate(mut buf, start)
+        } else if list.len(buf) - page - 8 > limit {
+            let row = ir.dup(ir.slice_list(buf, start, list.len(buf)))
+            ir.truncate(mut buf, start)
+            ir.set_word_le(mut buf, page, start - page - 8)
+            page = start
+            ir.put_word_le(mut buf, 0u64)
+            ir.extend(mut buf, row)
+        }
+    }
+    let tail = list.len(buf) - page - 8
+    if tail != 0 {
+        ir.set_word_le(mut buf, page, tail)
+    } else {
+        ir.truncate(mut buf, page)
+    }
+    take buf
+}
