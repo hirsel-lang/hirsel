@@ -1,7 +1,7 @@
 # Private Direct fault shells
 
-Use a native `hirsel-runtime-build` executable, LLVM tools on PATH and the
-Direct shell's Linux linker prerequisites. Darwin also needs a native
+Use a native `hirsel-runtime-build` executable. Linux targets also need the
+Direct shell's linker prerequisites. Darwin instead needs a native
 `hirsel-compiler` executable for its branch veneer. The builds print the
 paths to pass to the fixture drivers. Build the [native test driver](../hirsel-native-tests/README.md)
 in the same relative output directory for the Linux x86-64 checks.

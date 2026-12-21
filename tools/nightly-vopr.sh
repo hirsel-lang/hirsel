@@ -213,7 +213,7 @@ shard() {
     if step "$phase" -- prepare_w2 "$compiler" "$crash_runtime"; then
       step "$phase" -- "${w2[@]}" smoke || status=$?
       step "$phase" -- "${w2[@]}" reopen "$scratch/last-green-w2" || status=$?
-      step "$phase" -- python3 core/tools/vopr_nightly_negative.py "$compiler" "$runtime" \
+      step "$phase" -- python3 core/tools/vopr_nightly_negative.py "$compiler" \
         "$manifest" "$scratch/negative" "$run/negative.jsonl" \
         --disk-bin "$checkout/target/store-checks/disk" || status=$?
       step "$phase" -- "${w2[@]}" capture "$run" "$(git rev-parse HEAD)" || status=$?

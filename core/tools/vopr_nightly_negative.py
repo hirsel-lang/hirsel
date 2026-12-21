@@ -8,7 +8,7 @@ from pathlib import Path
 import struct
 import subprocess
 
-from sim_campaign import CANARY, SEED, staged_libraries
+from sim_campaign import CANARY, ROOT, SEED
 from fault_fixture import run_fixture
 
 
@@ -19,9 +19,9 @@ STORE_CONTROLS = {
 CONTROL_NAMES = (*STORE_CONTROLS, "W2 prefix", "SEM-8 replay")
 
 
-def run(command, **options):
+def run(command, timeout=300, **options):
     return subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True,
-                          text=True, timeout=300, **options)
+                          text=True, timeout=timeout, **options)
 
 
 def run_controls(log, checks):
@@ -55,13 +55,12 @@ def store_laws_passed(report, wanted):
 
 
 def store_control(args, name):
-    libraries = staged_libraries(args.manifest.parent)
     law = STORE_CONTROLS[name]
-    cc = Path(os.environ["LLVM_SYS_231_PREFIX"]) / "bin/hirsel-clang"
-    result = run([args.compiler, "test", "--backend", "cranelift", "--runtime", args.runtime,
-                  "--source-core", "--source-std", "--cc", cc, "--rerun",
-                  "--libraries", libraries, "--store", args.work / "store-objects",
-                  "--json", "--exact", law, libraries / "programs" / "store"], cwd=args.work)
+    result = run([args.compiler, "test", "--frozen", "--all", "--backend", "direct", "--rerun", "-j", "2",
+                  "--libraries", ROOT / "core", "--store", args.work / "store-objects", "--json",
+                  *(word for grant in ("Clock", "Random", "Tasks", "Telemetry", "Env", "Net", "Fs")
+                    for word in ("--grant", grant)),
+                  "--exact", law, ROOT / "core/programs/store"], timeout=900, cwd=args.work)
     if result.returncode:
         return result, False
     return result, store_laws_passed(result.stdout, {law})
@@ -121,7 +120,7 @@ def replay_control(args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    for name in ("compiler", "runtime", "manifest", "work", "output"):
+    for name in ("compiler", "manifest", "work", "output"):
         parser.add_argument(name, type=Path)
     parser.add_argument("--disk-bin", required=True, type=Path)
     args = parser.parse_args()

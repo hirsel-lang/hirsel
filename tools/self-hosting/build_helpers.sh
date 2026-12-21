@@ -172,7 +172,7 @@ cc -Wl,-z,noexecstack,--defsym,main=hirsel_core_retain_driver "$check/launch.o" 
 await flags
 for target in "${targets[@]}"; do
     (cd "$check" && ./launch ./check-retain build "$xkit" "$root" project "$target" "$target" "${shells[$target]}")
-    (cd "$check" && ./launch ./check-retain linkage "$target")
+    (cd "$check" && ./launch ./check-retain linkage "$target" "$work/rt-build")
     if [[ $target == linux-* ]]; then
         build_serving "$target"
     fi

@@ -26,7 +26,8 @@ prepared Linux x86-64 host kit and `RT_BUILD` to the host's
 x86-64 launcher to pass raw arguments, bind descriptor 8 and redirect output
 to files or `/dev/full`. Run the pair only with trusted tools and inputs.
 Registration uses `cat` and `realpath` to read the external installation.
-The linkage checks use `file`, LLVM 21, `readelf` and `strings`. The confinement
+The linkage checks use `file`, `nm`, `readelf` and `strings`. For a Darwin image, append the absolute
+`$RT_BUILD` path to `linkage` or `inspect`. The confinement
 check uses `ln` and `readlink`.
 
 ```bash

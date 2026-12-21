@@ -29,6 +29,21 @@ limit is 4 MiB. Arguments retain their own source boundaries and share one
 declaration namespace. Syntax, signature and lowering errors refuse the
 whole output before any bytes are written.
 
+`--runtime-archive --target=darwin-arm64 OBJECT...` writes a BSD archive of
+the named arm64 Mach-O objects. `--runtime-inspect --target=darwin-arm64 FILE`
+reports one Mach-O file, or every member of a BSD archive, as text lines:
+
+| Line | Meaning |
+| --- | --- |
+| `object CPU KIND NAME` | Start of a file, with its Mach-O header numbers |
+| `command KIND` | Load command |
+| `library KIND PATH` | Library or loader named by that command |
+| `entry OFFSET` | Main entry offset |
+| `import NAME`, `define NAME`, `local NAME` | Symbol, without debug entries |
+
+Both read paths beneath the working directory and refuse damaged input
+without writing to standard output.
+
 The ordinary checker rejects private kernel bodies. No program grant selects
 this lowering. Runtime authors are responsible for raw address validity,
 exclusivity, pinning and release, stack capacity, callback and import

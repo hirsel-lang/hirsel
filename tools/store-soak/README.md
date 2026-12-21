@@ -16,7 +16,7 @@ mkdir -p "$BIN" "$RUN_PARENT"
 
 The last command creates a fresh `positive/` directory and must exit 1 with the private-memory slope diagnostic. Verify the six samples and rejection with the monitor. The supervisor repeats this check before starting a run.
 
-Use Bash to stage the checkout's Store and the Place in a fresh workspace. Build the workload with a Store-capable LLVM driver, the checkout's glibc runtime and its C linker driver. Set `BUNDLE` to an installed Hirsel distribution containing the launcher and Store helpers.
+Use Bash to stage the checkout's Store and the Place in a fresh workspace. Set `BUNDLE` to an installed Hirsel distribution containing the launcher and Store helpers.
 
 ```sh
 (cd "$RUN_PARENT" && "$BIN/soak" proof positive)
@@ -26,8 +26,8 @@ work=$(mktemp -d target/soak-place.XXXXXXXX)
 "$HIRSEL" run tools/store-chaos/stage --frozen -- soak "$work" >"$work/args"
 mapfile -t args <"$work/args"
 "$HIRSEL" lock "$work/src" --offline --package-store core/vendor
-"$DRIVER" build "$work/src/store" --frozen --package-store core/vendor --backend llvm \
-  --runtime "$RUNTIME" --cc "$CC" "${args[@]}" -o "$work/soak-place"
+"$HIRSEL" build "$work/src/store" --frozen --package-store core/vendor --backend direct \
+  "${args[@]}" -o "$work/soak-place"
 mv "$work/soak-place" "$BIN/soak-place"
 ```
 
