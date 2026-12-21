@@ -1,0 +1,205 @@
+pub type Inputs {
+    directory: String,
+    include_tests: bool,
+    toolchain: String,
+    build: String,
+    policy: String,
+    toolchains: List[(String, Bytes)],
+    published: List[(String, Bytes)],
+}
+
+pub type Key: key {
+    tree: git.object.Id,
+    directory: String,
+    include_tests: bool,
+    revision: String,
+    toolchain: String,
+    build: String,
+    policy: String,
+    toolchains: List[(String, String)],
+    published: List[(String, String)],
+}
+
+pub opaque type Index {
+    key: Key,
+    checked: analysis.workspace.Workspace,
+}
+
+pub type Unavailable: key = Unknown(String)
+
+pub fn key_of(index: Index) -> Key {
+    clone(index.key)
+}
+
+fn join(dir: String, name: String) -> String {
+    if dir == "." {
+        return clone(name)
+    }
+    "\(dir)/\(name)"
+}
+
+fn file(
+    mut repo: git.repository.Repository,
+    snapshot: views.workspace.Snapshot,
+    path: String,
+) -> Result[Option[Bytes], String] waits {
+    let Some(name) = git.object.path(string.as_bytes(path)) else {
+        return Error("invalid source path")
+    }
+    let Some(take data) = views.workspace.read(mut repo, snapshot, name)? else {
+        return Ok(None)
+    }
+    if data.mode != File && data.mode != Executable && data.mode != GroupWritable {
+        return Error("source is not a regular file")
+    }
+    let views.workspace.Content(body: take body, ..) = take data
+    Ok(Some(take body))
+}
+
+fn sources(
+    mut repo: git.repository.Repository,
+    snapshot: views.workspace.Snapshot,
+    dir: String,
+) -> Result[List[analysis.workspace.WorkspaceFile], String] waits {
+    let tree = if dir == "." {
+        views.workspace.root(snapshot)
+    } else {
+        let Some(path) = git.object.path(string.as_bytes(dir)) else {
+            return Error("invalid package path")
+        }
+        let Some(entry) = views.workspace.lookup(mut repo, snapshot, path)? else {
+            return Error("missing package \(dir)")
+        }
+        if entry.mode != Directory {
+            return Error("expected package directory")
+        }
+        clone(entry.id)
+    }
+    let mut pending: List[(String, git.object.Id)] = [(".", take tree)]
+    let mut files: List[analysis.workspace.WorkspaceFile] = []
+    while let Some((take prefix, take id)) = list.pop(mut pending) {
+        let rows = views.workspace.entries(mut repo, snapshot, id)?
+        for row in rows {
+            let Some(name) = string.view_utf8(row.name) else {
+                return Error("non-UTF-8 package path")
+            }
+            if name == "." || name == ".." {
+                return Error("invalid package entry")
+            }
+            let path = join(prefix, name)
+            if row.mode == Directory {
+                list.push(mut pending, (take path, clone(row.id)))
+            } else if path == "hirsel.hdata"
+                || string.ends_with(path, ".hirsel")
+                || string.ends_with(path, ".hdata") {
+                let Some(take content) = file(mut repo, snapshot, join(dir, path))? else {
+                    return Error("missing source \(path)")
+                }
+                list.push(
+                    mut files,
+                    analysis.workspace.WorkspaceFile(path: take path, content: take content),
+                )
+            }
+        }
+    }
+    Ok(take files)
+}
+
+fn capture(
+    mut repo: git.repository.Repository,
+    snapshot: views.workspace.Snapshot,
+    inputs: Inputs,
+) -> Result[analysis.workspace.WorkspaceSnapshot, String] waits {
+    let dir = view inputs.directory
+    let Some(take manifest) = file(mut repo, snapshot, join(dir, "hirsel.hdata"))? else {
+        return Error("missing hirsel.hdata")
+    }
+    let mut members: List[analysis.workspace.WorkspaceMember] = []
+    let mut root_manifest: Option[Bytes] = None
+    if let Some(paths) = hcompiler.check.test_workspace_members(manifest)? {
+        for path in paths {
+            if path == "." {
+                return Error("workspace root package requires a separate capture")
+            }
+            let files = sources(mut repo, snapshot, join(dir, path))?
+            list.push(
+                mut members,
+                analysis.workspace.WorkspaceMember(directory: clone(path), files: take files),
+            )
+        }
+        root_manifest = Some(take manifest)
+    } else {
+        let files = sources(mut repo, snapshot, dir)?
+        list.push(
+            mut members,
+            analysis.workspace.WorkspaceMember(
+                directory: clone(analysis.workspace.ROOT_MEMBER),
+                files: take files,
+            ),
+        )
+    }
+    Ok(analysis.workspace.WorkspaceSnapshot(
+        members: take members,
+        root_manifest: take root_manifest,
+        root_lock: file(mut repo, snapshot, join(dir, "hirsel.lock"))?,
+        root_test_lock: if inputs.include_tests {
+            file(mut repo, snapshot, join(dir, "hirsel.test.lock"))?
+        } else {
+            None
+        },
+        include_tests: inputs.include_tests,
+    ))
+}
+
+fn fingerprints(frames: List[(String, Bytes)]) -> List[(String, String)] {
+    let mut out: List[(String, String)] = []
+    for (name, data) in frames {
+        list.push(mut out, (clone(name), std.sha256.hex(data)))
+    }
+    take out
+}
+
+/// Caller-supplied build, policy and toolchain identities are part of the key.
+/// Only the selected Git tree and explicitly supplied verified packages feed the checker.
+pub fn derive(
+    mut repo: git.repository.Repository,
+    snapshot: views.workspace.Snapshot,
+    inputs: Inputs,
+) -> Result[Index, Unavailable] waits {
+    for label in [clone(inputs.toolchain), clone(inputs.build), clone(inputs.policy)] {
+        if string.is_empty(string.trim_ascii(label)) {
+            return Error(Unknown("missing build identity"))
+        }
+    }
+    let source = capture(mut repo, snapshot, inputs) ?=> |why| Unknown(clone(why))
+    let mut ws = analysis.workspace.new()
+    for (id, data) in inputs.toolchains {
+        analysis.workspace.set_toolchain(mut ws, id, data) ?=> |why| Unknown(clone(why))
+    }
+    analysis.workspace.set_published_hpkg(mut ws, inputs.published) ?=> |why| Unknown(clone(why))
+    let checked = analysis.workspace.open_frozen(take ws, take source) ?=> |why| Unknown(clone(why))
+    let diagnostics = analysis.workspace.diagnostics(checked)
+    if list.is_empty(diagnostics.members) {
+        return Error(Unknown("no checked member"))
+    }
+    for member in diagnostics.members {
+        if member.coverage != CoverageComplete {
+            return Error(Unknown("incomplete coverage of \(member.directory)"))
+        }
+        for row in member.rows {
+            return Error(Unknown("\(row.rule) \(row.message)"))
+        }
+    }
+    let key = Key(
+        tree: views.workspace.root(snapshot),
+        directory: clone(inputs.directory),
+        include_tests: inputs.include_tests,
+        revision: analysis.workspace.revision(checked),
+        toolchain: clone(inputs.toolchain),
+        build: clone(inputs.build),
+        policy: clone(inputs.policy),
+        toolchains: fingerprints(inputs.toolchains),
+        published: fingerprints(inputs.published),
+    )
+    Ok(Index(key: take key, checked: take checked))
+}

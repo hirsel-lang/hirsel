@@ -1,0 +1,220 @@
+fn options() -> Inputs {
+    Inputs(
+        directory: "pkg",
+        include_tests: false,
+        toolchain: "example-kit",
+        build: "debug",
+        policy: "local",
+        toolchains: [],
+        published: [],
+    )
+}
+
+fn repo_at(d: Dir) -> git.repository.Repository waits {
+    let repo = result.unwrap(git.repository.open(d, d))
+    let tree = result.unwrap(git.repository.write(repo, Tree, b""))
+    let who = "Writer <writer@example.org> 1000000000 +0000"
+    let raw = "tree \(git.object.hex(tree))\nauthor \(who)\ncommitter \(who)\n\nbase\n"
+    let id = result.unwrap(git.repository.write(repo, Commit, string.as_bytes(raw)))
+    result.unwrap(std.file.write(d, "HEAD", string.as_bytes("\(git.object.hex(id))\n")))
+    take repo
+}
+
+fn add(
+    mut repo: git.repository.Repository,
+    snapshot: views.workspace.Snapshot,
+    path: Bytes,
+    body: Bytes,
+) -> views.workspace.Snapshot waits {
+    result
+        .unwrap(views.workspace.edit(
+        mut repo,
+        snapshot,
+        option.unwrap(git.object.path(path)),
+        None,
+        Some(views.workspace.Content(mode: File, body: clone(body))),
+    ))
+}
+
+fn project(mut repo: git.repository.Repository) -> views.workspace.Snapshot waits {
+    let base = result.unwrap(views.workspace.capture(mut repo, "HEAD"))
+    add(
+        mut repo,
+        base,
+        b"pkg/hirsel.hdata",
+        b"pkg_v1.Package(name: \"local/sample\", version: \"0.1.0\", min_hirsel: \"0.6.0\", charge: ChargeV1, sources: [(\"code.hirsel\", \"code\")], dependencies: [])\n",
+    )
+}
+
+fn effect(report: Report, name: String) -> Effect {
+    for row in report.affected {
+        if row.symbol == "local/sample@0/code/\(name)" {
+            return clone(row)
+        }
+    }
+    fail("missing affected function \(name)")
+}
+
+@test
+fn rebuild_authority_and_unchanged_caller(scratch: Dir) -> Result[(), ()] waits {
+    let mut name = string.with_capacity(host.TEMP_NAME_SPARE_BYTES)
+    let d = result.unwrap(std.dir.create_temp(scratch, mut name))
+    let mut repo = repo_at(d)
+    let base = project(mut repo)
+    let old = add(
+        mut repo,
+        base,
+        b"pkg/code.hirsel",
+        b"pub fn emit(out: Stdout) -> Result[(), WriteError] waits { Ok(()) }\npub fn relay(out: Stdout) -> Result[(), WriteError] waits { emit(out) }\n",
+    )
+    let next = add(
+        mut repo,
+        base,
+        b"pkg/code.hirsel",
+        b"pub fn emit(out: Stdout) -> Result[(), WriteError] waits { stdout.write(out, \"hi\") }\npub fn relay(out: Stdout) -> Result[(), WriteError] waits { emit(out) }\n",
+    )
+    let before = result.unwrap(derive(mut repo, old, options()))
+    let after = result.unwrap(derive(mut repo, next, options()))
+    let delta = result.unwrap(compare(before, after))
+    assert(
+        delta.before.tree == views.workspace.root(old)
+            && delta.after.tree == views.workspace.root(next),
+    )
+    assert(
+        delta.definitions
+            == [
+                Definition(
+                    symbol: "local/sample@0/code/emit",
+                    change: DefEdited(signature: false, body: true),
+                ),
+            ],
+    )
+    for symbol in ["emit", "relay"] {
+        let row = effect(delta, symbol)
+        assert(row.change == Changed)
+        let Known(kinds: kinds, ..) = view row.after else {
+            fail("missing output authority")
+        }
+        assert(list.contains(kinds, "Stdout"))
+    }
+    drop(take after)
+    let rebuilt = result.unwrap(derive(mut repo, next, options()))
+    assert(compare(before, rebuilt) == Ok(clone(delta)))
+    let mut settings = options()
+    settings.policy = "restricted"
+    let restricted = result.unwrap(derive(mut repo, next, settings))
+    assert(key_of(restricted) != key_of(rebuilt))
+    let Error(_) = git.repository.read(mut repo, delta.after.tree) else {
+        fail("analysis wrote pending snapshot to Git")
+    }
+    result.unwrap(std.dir.remove_all(scratch, name))
+    Ok(())
+}
+
+@test
+fn rename_and_recursive_callers(scratch: Dir) -> Result[(), ()] waits {
+    let mut name = string.with_capacity(host.TEMP_NAME_SPARE_BYTES)
+    let d = result.unwrap(std.dir.create_temp(scratch, mut name))
+    let mut repo = repo_at(d)
+    let base = project(mut repo)
+    let old = add(
+        mut repo,
+        base,
+        b"pkg/code.hirsel",
+        b"pub fn scale(x: u64) -> u64 { x + 1u64 }\npub fn ping(x: u64) -> u64 { if x == 0u64 { scale(x) } else { pong(x - 1u64) } }\nfn pong(x: u64) -> u64 { ping(x) }\n",
+    )
+    let next = add(
+        mut repo,
+        base,
+        b"pkg/code.hirsel",
+        b"pub fn bump(x: u64) -> u64 { x + 1u64 }\npub fn ping(x: u64) -> u64 { if x == 0u64 { bump(x) } else { pong(x - 1u64) } }\nfn pong(x: u64) -> u64 { ping(x) }\n",
+    )
+    let before = result.unwrap(derive(mut repo, old, options()))
+    let after = result.unwrap(derive(mut repo, next, options()))
+    let delta = result.unwrap(compare(before, after))
+    assert(list.contains(
+        delta.definitions,
+        Definition(
+            symbol: "local/sample@0/code/scale",
+            change: DefRenamed("local/sample@0/code/bump"),
+        ),
+    ))
+    assert(effect(delta, "scale").after == Absent && effect(delta, "bump").before == Absent)
+    assert(effect(delta, "ping").change == Unchanged)
+    assert(effect(delta, "pong").change == Inconclusive)
+    result.unwrap(std.dir.remove_all(scratch, name))
+    Ok(())
+}
+
+@test
+fn incomplete_evidence_and_checker_refusal(scratch: Dir) -> Result[(), ()] waits {
+    let mut name = string.with_capacity(host.TEMP_NAME_SPARE_BYTES)
+    let d = result.unwrap(std.dir.create_temp(scratch, mut name))
+    let mut repo = repo_at(d)
+    let base = project(mut repo)
+    let Error(Unknown(_)) = derive(mut repo, base, options()) else {
+        fail("missing source was considered checked")
+    }
+    let broken = add(mut repo, base, b"pkg/code.hirsel", b"pub fn broken() -> u64 { false }\n")
+    let Error(Unknown(_)) = derive(mut repo, broken, options()) else {
+        fail("unchecked merge was accepted")
+    }
+    let mut settings = options()
+    settings.build = ""
+    let Error(Unknown("missing build identity")) = derive(mut repo, base, settings) else {
+        fail("indexed without build identity")
+    }
+    result.unwrap(std.dir.remove_all(scratch, name))
+    Ok(())
+}
+
+@test
+fn contract_and_unpinned_dependency(scratch: Dir) -> Result[(), ()] waits {
+    let mut name = string.with_capacity(host.TEMP_NAME_SPARE_BYTES)
+    let d = result.unwrap(std.dir.create_temp(scratch, mut name))
+    let mut repo = repo_at(d)
+    let project_root = project(mut repo)
+    let old = add(
+        mut repo,
+        project_root,
+        b"pkg/code.hirsel",
+        b"pub fn value(x: u64) -> u64 { x }\npub fn use_value() -> u64 { value(1u64) }\n",
+    )
+    let next = add(
+        mut repo,
+        project_root,
+        b"pkg/code.hirsel",
+        b"pub fn value(x: u64) -> u64 noalloc { x }\npub fn use_value() -> u64 { value(1u64) }\n",
+    )
+    let before = result.unwrap(derive(mut repo, old, options()))
+    let after = result.unwrap(derive(mut repo, next, options()))
+    let delta = result.unwrap(compare(before, after))
+    assert(
+        delta.definitions
+            == [
+                Definition(
+                    symbol: "local/sample@0/code/value",
+                    change: DefEdited(signature: true, body: false),
+                ),
+            ],
+    )
+    assert(effect(delta, "use_value").change == Unchanged)
+    let empty = result.unwrap(views.workspace.capture(mut repo, "HEAD"))
+    let manifest = add(
+        mut repo,
+        empty,
+        b"pkg/hirsel.hdata",
+        b"pkg_v1.Package(name: \"local/sample\", version: \"0.1.0\", min_hirsel: \"0.6.0\", charge: ChargeV1, sources: [(\"code.hirsel\", \"code\")], dependencies: [(\"std\", Toolchain(package: \"std\", major: 1, authority: []))])\n",
+    )
+    let unlocked = add(
+        mut repo,
+        manifest,
+        b"pkg/code.hirsel",
+        b"pub fn value(x: u64) -> u64 { x }\n",
+    )
+    let Error(Unknown("missing hirsel.lock")) = derive(mut repo, unlocked, options()) else {
+        fail("missing dependency lock was not reported")
+    }
+    result.unwrap(std.dir.remove_all(scratch, name))
+    Ok(())
+}
