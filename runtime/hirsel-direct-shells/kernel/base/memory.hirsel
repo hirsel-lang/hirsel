@@ -309,12 +309,127 @@ fn alloc_trace_emit(ks: u64, address: u64, size: u64, class: u64, pc: u64) noall
 }
 
 @private_kernel
-fn alloc_trace_alloc(p: u64, n: u64, pc: u64) noalloc {
+fn alloc_trace_helper_caller(ret0: u64, caller_sp: u64, caller_fp: u64) -> u64 noalloc {
+    if ret0 < 4096 || caller_fp <= caller_sp || caller_fp - caller_sp > 0x100000 {
+        0
+    } else if alloc_trace_is_arm64() {
+        let w0 = rt.load64(ret0)
+        if w0 == 0xb40000c0f9400be0
+            || w0 == 0xb40002a0f94013e0
+            || w0 == 0xb4000260f94013e0
+            || w0 == 0xb400066bf94023eb
+            || w0 == 0xb40005abf94023eb
+            || w0 == 0xb4000a16f9401bf6
+            || w0 == 0xb4000280f9401be0 {
+            rt.load64(caller_sp)
+        } else {
+            0
+        }
+    } else {
+        let w0 = rt.load64(ret0)
+        let w1 = rt.load32(ret0 + 8)
+        let off = if w0 == 0xc085481024448b48 && w1 == 0x0018840f {
+            0x38
+        } else if w0 == 0xc085481024448b48 && (w1 == 0x0065840f || w1 == 0x0053840f) {
+            0x48
+        } else if w0 == 0xff854810247c8b48 && (w1 == 0x0108840f || w1 == 0x00e0840f) {
+            0x78
+        } else if (w0 == 0xff854810247c8b48 && w1 == 0x016c840f)
+            || (w0 == 0xc085481024448b48 && w1 == 0x004e840f) {
+            0x98
+        } else {
+            0
+        }
+        if off != 0 && caller_sp + off + 8 <= caller_fp {
+            rt.load64(caller_sp + off)
+        } else {
+            0
+        }
+    }
+}
+
+@private_kernel
+fn alloc_trace_alloc(ctx: u64, p: u64, n: u64, fp: u64) noalloc {
     let ks = alloc_trace_state()
     if ks != 0 {
         let payload = if n == 0 { 0 } else { (n + 15) & 0xfffffffffffffff0 }
         let class = if payload > 262144 { 255 } else { 1 }
-        alloc_trace_emit(ks, p, payload, class, if pc == 0 { 1 } else { pc })
+        let ret0 = if fp == 0 { 0 } else { rt.load64(fp + 8) }
+        let mut pc0 = ret0
+        let callers = rt.stack_alloc(112, 8)
+        let mut n_callers = 0
+        if ctx != 0 && fp != 0 {
+            let guard = rt.load64(ctx + 24)
+            let reserve = rt.load64(ctx + 368)
+            if guard != 0 && reserve != 0 {
+                let top = guard + 7864320
+                let bot = top - reserve
+                if fp >= bot && fp + 16 <= top {
+                    let caller_fp = rt.load64(fp)
+                    let caller_sp = fp + 16
+                    if caller_fp >= bot && caller_fp + 16 <= top && caller_fp > fp {
+                        let unwrapped = alloc_trace_helper_caller(ret0, caller_sp, caller_fp)
+                        if unwrapped >= 4096 {
+                            pc0 = unwrapped
+                        }
+                    }
+                    let mut prev = fp
+                    let mut cur = caller_fp
+                    while n_callers < 14
+                        && cur >= bot
+                        && cur + 16 <= top
+                        && cur > prev
+                        && (cur & 7) == 0 {
+                        let next_fp = rt.load64(cur)
+                        let ra = rt.load64(cur + 8)
+                        if ra < 4096 {
+                            cur = 0
+                        } else {
+                            rt.store64(callers + n_callers * 8, ra)
+                            n_callers = n_callers + 1
+                            prev = cur
+                            cur = next_fp
+                        }
+                    }
+                }
+            }
+        }
+        let rec_count = 1 + ((n_callers + 1) >> 1)
+        let buf = rt.stack_alloc(320, 8)
+        let mutex = ks + rt.offset_of(KernelState, alloc_trace_lock)
+        lock(mutex)
+        let ts = host_nanos(alloc_trace_clock())
+        let mut pos = 0
+        let mut i = 0
+        while i < n_callers {
+            let a = rt.load64(callers + i * 8)
+            let b = if i + 1 < n_callers { rt.load64(callers + (i + 1) * 8) } else { 0 }
+            rt.store64(buf + pos, ts)
+            rt.store64(buf + pos + 8, p)
+            rt.store64(buf + pos + 16, a)
+            rt.store64(buf + pos + 24, 257)
+            rt.store64(buf + pos + 32, b)
+            pos = pos + 40
+            i = i + 2
+        }
+        rt.store64(buf + pos, ts)
+        rt.store64(buf + pos + 8, p)
+        rt.store64(buf + pos + 16, payload)
+        rt.store64(buf + pos + 24, class)
+        rt.store64(buf + pos + 32, if pc0 == 0 { 1 } else { pc0 })
+        let total = rec_count * 40
+        let mut off = 0
+        while off < total {
+            let rc = alloc_trace_write(buf + off, total - off)
+            if rt.sys_errno(rc) != 4 {
+                if rt.sys_errno(rc) != 0 || rc == 0 {
+                    unlock(mutex)
+                    stop(74)
+                }
+                off = off + rc
+            }
+        }
+        unlock(mutex)
     }
 }
 
@@ -327,7 +442,7 @@ fn alloc_trace_free(p: u64) noalloc {
 }
 
 @private_kernel
-fn block_pc(ctx: u64, payer: u64, n: u64, a: u64, charge: u64, pc: u64) -> u64 noalloc {
+fn block_fp(ctx: u64, payer: u64, n: u64, a: u64, charge: u64, fp: u64) -> u64 noalloc {
     let obs = if ctx == 0 {
         0
     } else {
@@ -344,13 +459,13 @@ fn block_pc(ctx: u64, payer: u64, n: u64, a: u64, charge: u64, pc: u64) -> u64 n
     // @observe trace_block(ctx, p, n)
     rt.store64(p - 16, charge)
     rt.store64(p - 8, payer)
-    alloc_trace_alloc(p, n, pc)
+    alloc_trace_alloc(ctx, p, n, fp)
     p
 }
 
 @private_kernel
 fn block(ctx: u64, payer: u64, n: u64, a: u64, charge: u64) -> u64 noalloc {
-    block_pc(ctx, payer, n, a, charge, rt.return_address())
+    block_fp(ctx, payer, n, a, charge, rt.frame_pointer())
 }
 
 @private_kernel
@@ -662,10 +777,10 @@ pub fn hirsel_core_limit_exit(ctx: u64) noalloc {
 }
 
 @private_kernel
-fn alloc_pc(ctx: u64, n: u64, a: u64, charge: u64, overflow: bool, pc: u64) -> Allocation noalloc {
+fn alloc_fp(ctx: u64, n: u64, a: u64, charge: u64, overflow: bool, fp: u64) -> Allocation noalloc {
     let p = rt.load64(ctx)
     if admit_charge(ctx, p, charge, overflow, 0) {
-        Allocation(ptr: block_pc(ctx, p, n, a, charge, pc), requested: 0, available: 0)
+        Allocation(ptr: block_fp(ctx, p, n, a, charge, fp), requested: 0, available: 0)
     } else {
         Allocation(ptr: 0, requested: if overflow { 0xffffffffffffffff } else { charge }, available: rt.load64(p))
     }
@@ -673,12 +788,12 @@ fn alloc_pc(ctx: u64, n: u64, a: u64, charge: u64, overflow: bool, pc: u64) -> A
 
 @private_kernel
 pub fn hirsel_core_alloc(ctx: u64, reserved: u64, n: u64, a: u64, charge: u64, overflow: bool, kind: u8) -> Allocation noalloc {
-    alloc_pc(ctx, n, a, charge, overflow, rt.return_address())
+    alloc_fp(ctx, n, a, charge, overflow, rt.frame_pointer())
 }
 
 @private_kernel
 pub fn hirsel_core_alloc_admitted(ctx: u64, payer: u64, n: u64, a: u64, kind: u8) -> u64 noalloc {
-    block_pc(ctx, payer, n, a, 0, rt.return_address())
+    block_fp(ctx, payer, n, a, 0, rt.frame_pointer())
 }
 
 @private_kernel

@@ -251,35 +251,22 @@ pub fn native_capture(d: Dir, r: supervisor.Request, ordinal: u64) -> Result[Byt
         aux: [],
     )
     let heap = if r.mem_rate == 0 {
-        []
+        HeapNone
     } else if ordinal != 0 {
-        let data = read_dir_bytes(d, "heap.cut")?
-        if list.len(data) < 48 {
-            []
-        } else {
-            clone(list.slice(data, 0, 8 + (list.len(data) - 8) / 40 * 40))
-        }
+        HeapFile(clone("heap.cut"), true)
     } else {
-        read_dir_bytes(d, "heap")?
+        HeapFile(clone("heap"), false)
     }
-    let (
-        take p,
-        take notes,
-    ) = assemble_capture(
-        d,
-        take bundle,
-        if ordinal != 0 && list.is_empty(heap) {
-            0u64
-        } else {
-            r.mem_rate
-        },
-        heap,
-    )?
+    let (take p, take notes) = assemble_capture(d, take bundle, r.mem_rate, take heap)?
     if r.op == "run" || (r.op == "exec" && !list.is_empty(r.second)) {
         return Ok(encode_capture_output(hprof_format.encode(p), notes))
     }
     Ok(hprof_format.encode(p))
 }
+
+const DIRECT_HEAP_CHUNK: u64 = 163840
+
+type DirectHeap = HeapNone | HeapBytes(Bytes) | HeapFile(String, bool)
 
 type DirectEvent {
     ts: u64,
@@ -287,6 +274,512 @@ type DirectEvent {
     size: u64,
     class: u64,
     pc: u64,
+}
+
+type DirectLive {
+    si: u64,
+    size: u64,
+    start: u64,
+    total: u64,
+}
+
+type DirectState {
+    seed: u64,
+    rate: u64,
+    end: u64,
+    live: Map[u64, DirectLive],
+    tombstones: u64,
+    pc_frames: Map[u64, List[SampleFrame]],
+    stack_sites: Map[Bytes, (u64, u64)],
+    pending_callers: List[u64],
+    site_pos: Map[u64, u64],
+    site_live: List[PeakMember],
+    frame_cache: image.FrameCache,
+    totals: List[AllocTotal],
+    total_index: Map[(u64, bool), u64],
+    retained: u64,
+    peak_ts: u64,
+    peak_size: u64,
+    peak_epoch: u64,
+    peak_stream_events: u64,
+    epoch: u64,
+    stream_events: u64,
+    records: u64,
+    alloc_count: u64,
+    previous: u64,
+}
+
+fn new_direct_state(seed: u64, rate: u64, end: u64) -> DirectState {
+    DirectState(
+        seed: seed,
+        rate: rate,
+        end: end,
+        live: map.new(),
+        tombstones: 0,
+        pc_frames: map.new(),
+        stack_sites: map.new(),
+        pending_callers: list.new(),
+        site_pos: map.new(),
+        site_live: list.new(),
+        frame_cache: image.new_frame_cache(),
+        totals: list.new(),
+        total_index: map.new(),
+        retained: 0,
+        peak_ts: 0,
+        peak_size: 0,
+        peak_epoch: 0,
+        peak_stream_events: 0,
+        epoch: 0,
+        stream_events: 0,
+        records: 0,
+        alloc_count: 0,
+        previous: 0,
+    )
+}
+
+fn push_u64_le(mut out: Bytes, v: u64) {
+    list.push(mut out, int.truncate(v))
+    list.push(mut out, int.truncate(v >> 8))
+    list.push(mut out, int.truncate(v >> 16))
+    list.push(mut out, int.truncate(v >> 24))
+    list.push(mut out, int.truncate(v >> 32))
+    list.push(mut out, int.truncate(v >> 40))
+    list.push(mut out, int.truncate(v >> 48))
+    list.push(mut out, int.truncate(v >> 56))
+}
+
+fn direct_stack_key(pc0: u64, callers: List[u64]) -> Bytes {
+    let mut key: Bytes = list.with_capacity((1 + list.len(callers)) * 8)
+    push_u64_le(mut key, pc0)
+    for i in 0u64 .. list.len(callers) {
+        push_u64_le(mut key, callers[i])
+    }
+    take key
+}
+
+fn direct_resolve_pc(
+    b: prof_import.ProfileBuilder,
+    main: image.Image,
+    mut st: DirectState,
+    ts: u64,
+    raw_pc: u64,
+) -> Result[List[SampleFrame], String] {
+    if let Some(cached) = map.get(st.pc_frames, raw_pc) {
+        return Ok(clone(cached))
+    }
+    let mut frames: List[SampleFrame] = []
+    // PERF_RECORD_EXIT may already have retired the executable.
+    // Recover the mapping at the event time, including the PIE slide.
+    let relative_pc = raw_pc >> 63 != 0 && main.arch == object.Aarch64
+    let pc = if relative_pc {
+        let Some(base) = main.direct_text else {
+            return Error("missing Direct text section")
+        }
+        let offset = raw_pc & 0x7fffffffffffffff
+        if offset < 4 || offset % 4 != 0 || offset > int.U64_MAX - base {
+            return Error("invalid Direct ARM64 return address")
+        }
+        base + offset - 4
+    } else {
+        raw_pc - 1
+    }
+    let mut address = pc
+    let mut relative = pc
+    let mut mapping: Option[u64] = None
+    for row in b.hprof.mappings {
+        if row.start_addr > pc
+            || pc >= row.end_addr
+            || ts < row.start_ns
+            || ts > option.unwrap_or(row.end_ns, int.U64_MAX)
+            || row.image_digest != Some(clone(main.digest)) {
+            continue
+        }
+        let map_row = image.Mapping(
+            start: row.start_addr,
+            end: row.end_addr,
+            offset: row.file_offset,
+            path: clone(row.path),
+        )
+        let Some(base) = image.virtual_start(main, map_row) else {
+            continue
+        }
+        relative = pc - row.start_addr
+        let Some(addr) = int.checked_add(base, relative) else {
+            return Error("allocation PC overflow")
+        }
+        address = addr
+        mapping = Some(row.id)
+        break
+    }
+    for sym in image.frames_cached(main, mut st.frame_cache, address)? {
+        list.push(
+            mut frames,
+            SampleFrame(mapping_id: mapping, rel_pc: Some(relative), symbol: clone(sym)),
+        )
+    }
+    map.insert(mut st.pc_frames, raw_pc, clone(frames))
+    Ok(take frames)
+}
+
+fn compact_direct_live(mut live: Map[u64, DirectLive]) {
+    let mut fresh: Map[u64, DirectLive] = map.new()
+    map.reserve(mut fresh, map.len(live) + 16)
+    for (addr, entry) in live {
+        map.insert(mut fresh, addr, clone(entry))
+    }
+    live = take fresh
+}
+
+fn compact_peak_live(mut live: Map[u64, (u64, u64)]) {
+    let mut fresh: Map[u64, (u64, u64)] = map.new()
+    map.reserve(mut fresh, map.len(live) + 16)
+    for (addr, entry) in live {
+        map.insert(mut fresh, addr, entry)
+    }
+    live = take fresh
+}
+
+fn decode_direct_event(buf: Bytes, pos: u64) -> Result[DirectEvent, String] {
+    let Some(ts) = object.word_at(buf, pos, U64Le) else {
+        return Error("unexpected end of capture")
+    }
+    let Some(address) = object.word_at(buf, pos + 8, U64Le) else {
+        return Error("unexpected end of capture")
+    }
+    let Some(size) = object.word_at(buf, pos + 16, U64Le) else {
+        return Error("unexpected end of capture")
+    }
+    let Some(class) = object.word_at(buf, pos + 24, U64Le) else {
+        return Error("unexpected end of capture")
+    }
+    let Some(pc) = object.word_at(buf, pos + 32, U64Le) else {
+        return Error("unexpected end of capture")
+    }
+    Ok(DirectEvent(ts: ts, address: address, size: size, class: class, pc: pc))
+}
+
+fn direct_step(
+    mut b: prof_import.ProfileBuilder,
+    mut notes: SourceNotes,
+    main: image.Image,
+    mut st: DirectState,
+    ev: DirectEvent,
+) -> Result[bool, String] {
+    if ev.ts < st.previous || ev.address == 0 {
+        return Error("invalid allocation event")
+    }
+    if ev.ts > st.end {
+        list.clear(mut st.pending_callers)
+        return Ok(false)
+    }
+    st.previous = ev.ts
+    st.stream_events += 1
+    if ev.class == 257 {
+        if ev.size != 0 && list.len(st.pending_callers) < 64 {
+            list.push(mut st.pending_callers, ev.size)
+        }
+        if ev.pc != 0 && list.len(st.pending_callers) < 64 {
+            list.push(mut st.pending_callers, ev.pc)
+        }
+        return Ok(true)
+    }
+    st.epoch += 1
+    st.records += 1
+    if ev.class == 256 {
+        list.clear(mut st.pending_callers)
+        let Some(entry) = map.remove(mut st.live, ev.address) else {
+            return Error("unmatched Direct free")
+        }
+        st.tombstones += 1
+        if st.tombstones >= 4096 && st.tombstones >= map.len(st.live) {
+            compact_direct_live(mut st.live)
+            st.tombstones = 0
+        }
+        st.retained -= entry.size
+        st.site_live[entry.si].size -= entry.size
+        st.site_live[entry.si].count -= 1
+        if entry.total != int.U64_MAX {
+            let ti = entry.total
+            st.totals[ti].freed += 1
+            let span = if ev.ts > entry.start {
+                ev.ts - entry.start
+            } else {
+                0u64
+            }
+            let Some(nl) = int.checked_add(st.totals[ti].lifetime, span) else {
+                return Error("allocation lifetime exceeds u64")
+            }
+            st.totals[ti].lifetime = nl
+        }
+        return Ok(true)
+    }
+    if map.contains(st.live, ev.address) || ev.pc == 0 {
+        return Error("invalid Direct allocation")
+    }
+    let stack_key = direct_stack_key(ev.pc, st.pending_callers)
+    let (site, si) = match option.copied(map.get(st.stack_sites, stack_key)) {
+        Some(pair) => {
+            list.clear(mut st.pending_callers)
+            pair
+        },
+        None => {
+            let mut frames: List[SampleFrame] = []
+            for sf in direct_resolve_pc(b, main, mut st, ev.ts, ev.pc)? {
+                list.push(mut frames, clone(sf))
+            }
+            let n_callers = list.len(st.pending_callers)
+            for ci in 0u64 .. n_callers {
+                let caller_pc = st.pending_callers[ci]
+                for sf in direct_resolve_pc(b, main, mut st, ev.ts, caller_pc)? {
+                    list.push(mut frames, clone(sf))
+                }
+            }
+            list.clear(mut st.pending_callers)
+            let s = callsite_of(mut b, mut notes, frames)
+            let idx = match option.copied(map.get(st.site_pos, s)) {
+                Some(x) => x,
+                None => {
+                    let x = list.len(st.site_live)
+                    list.push(mut st.site_live, PeakMember(site: s, size: 0, count: 0))
+                    map.insert(mut st.site_pos, s, x)
+                    x
+                },
+            }
+            map.insert(mut st.stack_sites, take stack_key, (s, idx))
+            (s, idx)
+        },
+    }
+    st.alloc_count += 1
+    let id = st.alloc_count
+    let is_heap = (ev.class & 255) == 255
+    let (probability, is_sampled): (f64, bool) = if st.rate == 1 || ev.size == 0 {
+        (1.0, true)
+    } else {
+        let p: f64 = -std.float.expm1(
+            float.from_int(ev.size) * std.float.log1p(-1.0 / float.from_int(st.rate)),
+        )
+        let draw = std.digest.sha256_hex(string.as_bytes("\(st.seed):\(id)"))
+        let bits = result.unwrap(int.parse_uint(string.slice(draw, 0, 13), 16))
+        (p, float.lt(float.from_int(bits) / 4503599627370496.0, p))
+    }
+    let total_slot = if is_sampled {
+        let key = (site, is_heap)
+        let ti = match option.copied(map.get(st.total_index, key)) {
+            Some(t) => t,
+            None => {
+                let t = list.len(st.totals)
+                let kind = if is_heap {
+                    clone("heap")
+                } else {
+                    clone("arena")
+                }
+                list.push(
+                    mut st.totals,
+                    AllocTotal(
+                        site: site,
+                        kind: take kind,
+                        count: 0,
+                        size: 0,
+                        estimated_count: 0.0,
+                        estimated_bytes: 0.0,
+                        freed: 0,
+                        lifetime: 0,
+                    ),
+                )
+                map.insert(mut st.total_index, key, t)
+                t
+            },
+        }
+        st.totals[ti].count += 1
+        let Some(nb) = int.checked_add(st.totals[ti].size, ev.size) else {
+            return Error("allocation bytes exceed u64")
+        }
+        st.totals[ti].size = nb
+        st.totals[ti].estimated_count = st.totals[ti].estimated_count + 1.0 / probability
+        st.totals[ti]
+            .estimated_bytes = st.totals[ti].estimated_bytes + float.from_int(ev.size) / probability
+        ti
+    } else {
+        int.U64_MAX
+    }
+    map.insert(
+        mut st.live,
+        ev.address,
+        DirectLive(si: si, size: ev.size, start: ev.ts, total: total_slot),
+    )
+    let Some(sb) = int.checked_add(st.site_live[si].size, ev.size) else {
+        return Error("peak bytes exceed u64")
+    }
+    st.site_live[si].size = sb
+    st.site_live[si].count += 1
+    let Some(next) = int.checked_add(st.retained, ev.size) else {
+        return Error("retained bytes overflow")
+    }
+    st.retained = next
+    if st.retained > st.peak_size {
+        st.peak_ts = ev.ts
+        st.peak_size = st.retained
+        st.peak_epoch = st.epoch
+        st.peak_stream_events = st.stream_events
+    }
+    Ok(true)
+}
+
+fn collect_live_members(
+    site_live: List[PeakMember],
+    expected: u64,
+) -> Result[List[PeakMember], String] {
+    let mut members: List[PeakMember] = list.new()
+    let mut total = 0u64
+    for i in 0u64 .. list.len(site_live) {
+        if site_live[i].count == 0 {
+            continue
+        }
+        let Some(t) = int.checked_add(total, site_live[i].size) else {
+            return Error("peak bytes exceed u64")
+        }
+        total = t
+        list.push(mut members, clone(site_live[i]))
+    }
+    if total != expected {
+        return Error("inconsistent Direct allocation peak")
+    }
+    std.list.sort_stable(
+        mut members,
+        scoped fn(x: PeakMember, y: PeakMember) -> Order {
+            order.compare(x.site, y.site)
+        },
+    )
+    Ok(take members)
+}
+
+fn direct_peak_step(
+    stack_sites: Map[Bytes, (u64, u64)],
+    mut pending_callers: List[u64],
+    mut peak_live: Map[u64, (u64, u64)],
+    mut tombstones: u64,
+    mut peak_sites: List[PeakMember],
+    ev: DirectEvent,
+) -> Result[(), String] {
+    if ev.class == 257 {
+        if ev.size != 0 && list.len(pending_callers) < 64 {
+            list.push(mut pending_callers, ev.size)
+        }
+        if ev.pc != 0 && list.len(pending_callers) < 64 {
+            list.push(mut pending_callers, ev.pc)
+        }
+        return Ok(())
+    }
+    if ev.class == 256 {
+        list.clear(mut pending_callers)
+        let Some((si, size)) = map.remove(mut peak_live, ev.address) else {
+            return Error("inconsistent Direct allocation peak")
+        }
+        tombstones += 1
+        if tombstones >= 4096 && tombstones >= map.len(peak_live) {
+            compact_peak_live(mut peak_live)
+            tombstones = 0
+        }
+        peak_sites[si].size -= size
+        peak_sites[si].count -= 1
+        return Ok(())
+    }
+    let stack_key = direct_stack_key(ev.pc, pending_callers)
+    list.clear(mut pending_callers)
+    let Some((_, si)) = option.copied(map.get(stack_sites, stack_key)) else {
+        return Error("inconsistent Direct allocation peak")
+    }
+    map.insert(mut peak_live, ev.address, (si, ev.size))
+    let Some(sb) = int.checked_add(peak_sites[si].size, ev.size) else {
+        return Error("peak bytes exceed u64")
+    }
+    peak_sites[si].size = sb
+    peak_sites[si].count += 1
+    Ok(())
+}
+
+fn init_peak_sites(site_live: List[PeakMember]) -> List[PeakMember] {
+    let mut out: List[PeakMember] = list.with_capacity(list.len(site_live))
+    for i in 0u64 .. list.len(site_live) {
+        list.push(mut out, PeakMember(site: site_live[i].site, size: 0, count: 0))
+    }
+    take out
+}
+
+fn emit_direct_snapshot(
+    mut b: prof_import.ProfileBuilder,
+    ts: u64,
+    total: u64,
+    members: List[PeakMember],
+) {
+    let sid = push_peak_snapshot(mut b, "retained_bytes", None, ts, total, None)
+    for i in 0u64 .. list.len(members) {
+        list.push(
+            mut b.hprof.peak_callsites,
+            hprof_format.PeakCallsiteRow(
+                snapshot_id: sid,
+                callsite_id: members[i].site,
+                live_bytes: members[i].size,
+                resident_bytes: None,
+                live_count: members[i].count,
+            ),
+        )
+    }
+}
+
+fn direct_finish(
+    mut b: prof_import.ProfileBuilder,
+    mut notes: SourceNotes,
+    mut st: DirectState,
+    peak_members: List[PeakMember],
+    end_members: List[PeakMember],
+) {
+    let _ = callsite_of(mut b, mut notes, [])
+    emit_direct_snapshot(mut b, st.peak_ts, st.peak_size, peak_members)
+    emit_direct_snapshot(mut b, st.end, st.retained, end_members)
+    std.list.sort_stable(
+        mut st.totals,
+        scoped fn(x: AllocTotal, y: AllocTotal) -> Order {
+            std.order.then(order.compare(x.site, y.site), order.compare(x.kind, y.kind))
+        },
+    )
+    for i in 0u64 .. list.len(st.totals) {
+        let t = view st.totals[i]
+        list.push(
+            mut b.hprof.mem_alloc_agg,
+            hprof_format.MemAllocAggRow(
+                callsite_id: t.site,
+                allocation_kind: clone(t.kind),
+                observed_count: t.count,
+                observed_bytes: t.size,
+                estimated_count_x1000: x1000(t.estimated_count),
+                estimated_bytes_x1000: x1000(t.estimated_bytes),
+                freed_count: t.freed,
+                lifetime_ns: t.lifetime,
+            ),
+        )
+    }
+    hprof_format.meta_set(mut b.hprof.meta, "mem_mode", "sampled", false)
+    hprof_format.meta_set(mut b.hprof.meta, "metric_version", "1", true)
+    hprof_format.meta_set(mut b.hprof.meta, "mem_records", "\(st.records)", true)
+    hprof_format.meta_set(mut b.hprof.meta, "mem_records_lost", "0", true)
+    hprof_format.meta_set(mut b.hprof.meta, "mem_state_lost", "0", true)
+    hprof_format.meta_set(mut b.hprof.meta, "mem_unmatched", "0", true)
+    hprof_format.meta_set(mut b.hprof.meta, "mem_stacks", "\(st.alloc_count)", true)
+    hprof_format.meta_set(mut b.hprof.meta, "mem_stacks_truncated", "0", true)
+    hprof_format.meta_set(mut b.hprof.meta, "mem_unwind_failed", "0", true)
+    hprof_format.meta_set(mut b.hprof.meta, "mem_callsites_exact", "0", true)
+    hprof_format.meta_set(mut b.hprof.meta, "host.prof.mem_rate", "\(st.rate)", true)
+    hprof_format.meta_set(mut b.hprof.meta, "memory_enabled", "1", true)
+    hprof_format.meta_set(mut b.hprof.meta, "mem_provider", "direct_allocator", false)
+    hprof_format.meta_set(
+        mut b.hprof.meta,
+        "mem_absent_metrics",
+        "charged_bytes,slack_bytes,budget_near_misses,rss",
+        false,
+    )
+    hprof_format.meta_set(mut b.hprof.meta, "live_bytes", "\(st.retained)", true)
+    hprof_format.meta_set(mut b.hprof.meta, "peak_live_bytes", "\(st.peak_size)", true)
 }
 
 fn direct_memory(
@@ -297,167 +790,198 @@ fn direct_memory(
     raw: Bytes,
     end: u64,
 ) -> Result[(), String] {
-    let mut c = std.cursor.new(raw)
-    let seed = cap_u64(mut c)?
-    if std.cursor.remaining(c) == 0 {
+    let len = list.len(raw)
+    if len < 8 {
+        return Error("unexpected end of capture")
+    }
+    let Some(seed) = object.word_at(raw, 0, U64Le) else {
+        return Error("unexpected end of capture")
+    }
+    if len == 8 {
         return Error("missing Direct allocation observations")
     }
-    let mut m = new_memory_import()
-    let mut live: Map[u64, (u64, u64)] = map.new()
-    let mut sites: Map[u64, u64] = map.new()
-    let mut frame_cache = image.new_frame_cache()
-    let mut retained = 0u64
-    let mut peak = MemSnapshot(metric: "retained_bytes", scope: None, ts: 0, size: 0, epoch: 0)
-    let mut epoch = 0u64
-    let mut previous = 0u64
-    let mut traffic: List[MemAlloc] = []
-    let mut sampled: List[bool] = []
-    while std.cursor.remaining(c) > 0 {
-        let ev = DirectEvent(
-            ts: cap_u64(mut c)?,
-            address: cap_u64(mut c)?,
-            size: cap_u64(mut c)?,
-            class: cap_u64(mut c)?,
-            pc: cap_u64(mut c)?,
-        )
-        if ev.ts < previous || ev.address == 0 {
-            return Error("invalid allocation event")
-        }
-        if ev.ts > end {
+    let mut st = new_direct_state(seed, rate, end)
+    let mut pos = 8u64
+    while pos < len {
+        let ev = decode_direct_event(raw, pos)?
+        if !direct_step(mut b, mut notes, main, mut st, ev)? {
             break
         }
-        previous = ev.ts
-        epoch += 1
-        if ev.class == 256 {
-            let Some((id, size)) = map.remove(mut live, ev.address) else {
-                return Error("unmatched Direct free")
+        pos += 40
+    }
+    map.clear(mut st.live)
+    let end_members = collect_live_members(st.site_live, st.retained)?
+    let peak_members = if st.peak_size == 0 {
+        list.new()
+    } else if st.peak_epoch == st.epoch {
+        clone(end_members)
+    } else {
+        let mut peak_live: Map[u64, (u64, u64)] = map.new()
+        let mut peak_tombstones = 0u64
+        let mut peak_sites = init_peak_sites(st.site_live)
+        let mut peak_pending: List[u64] = list.new()
+        let mut ppos = 8u64
+        for _ in 0u64 .. st.peak_stream_events {
+            let ev = decode_direct_event(raw, ppos)?
+            direct_peak_step(
+                st.stack_sites,
+                mut peak_pending,
+                mut peak_live,
+                mut peak_tombstones,
+                mut peak_sites,
+                ev,
+            )?
+            ppos += 40
+        }
+        collect_live_members(peak_sites, st.peak_size)?
+    }
+    direct_finish(mut b, mut notes, mut st, peak_members, end_members)
+    Ok(())
+}
+
+fn read_chunk_at(
+    mut f: HostFile,
+    off: u64,
+    want: u64,
+    mut buf: Bytes,
+) -> Result[u64, String] waits {
+    list.clear(mut buf)
+    while list.len(buf) < want {
+        let n = std.file.read_at(mut f, off + list.len(buf), mut buf)
+            ?=> |_| "could not read Direct allocation stream"
+        if n == 0 {
+            break
+        }
+    }
+    if list.len(buf) > want {
+        Ok(want)
+    } else {
+        Ok(list.len(buf))
+    }
+}
+
+fn direct_memory_open(
+    mut f: HostFile,
+    limit: u64,
+    mut b: prof_import.ProfileBuilder,
+    mut notes: SourceNotes,
+    main: image.Image,
+    rate: u64,
+    end: u64,
+) -> Result[(), String] waits {
+    if limit < 8 {
+        return Error("unexpected end of capture")
+    }
+    let mut hdr: Bytes = list.with_capacity(8)
+    let got_hdr = read_chunk_at(mut f, 0, 8, mut hdr)?
+    if got_hdr < 8 {
+        return Error("unexpected end of capture")
+    }
+    let Some(seed) = object.word_at(hdr, 0, U64Le) else {
+        return Error("unexpected end of capture")
+    }
+    if limit == 8 {
+        return Error("missing Direct allocation observations")
+    }
+    let mut st = new_direct_state(seed, rate, end)
+    let mut buf: Bytes = list.with_capacity(DIRECT_HEAP_CHUNK)
+    let mut off = 8u64
+    let mut stopped = false
+    while off < limit && !stopped {
+        let rem = limit - off
+        let want = if rem > DIRECT_HEAP_CHUNK {
+            DIRECT_HEAP_CHUNK
+        } else {
+            rem
+        }
+        let avail = read_chunk_at(mut f, off, want, mut buf)?
+        if avail == 0 {
+            break
+        }
+        let mut pos = 0u64
+        while pos + 40 <= avail {
+            let ev = decode_direct_event(buf, pos)?
+            if !direct_step(mut b, mut notes, main, mut st, ev)? {
+                stopped = true
+                break
             }
-            mem_record(mut m, ev.ts, MemFree(id, epoch), None)?
-            retained -= size
-            continue
+            pos += 40
         }
-        if map.contains(live, ev.address) || ev.pc == 0 {
-            return Error("invalid Direct allocation")
+        if !stopped && pos != avail {
+            return Error("unexpected end of capture")
         }
-        let site = match option.copied(map.get(sites, ev.pc)) {
-            Some(s) => s,
-            None => {
-                let mut frames: List[SampleFrame] = []
-                // PERF_RECORD_EXIT may already have retired the executable.
-                // Recover the mapping at the event time, including the PIE slide.
-                let relative_pc = ev.pc >> 63 != 0 && main.arch == object.Aarch64
-                let pc = if relative_pc {
-                    let Some(base) = main.direct_text else {
-                        return Error("missing Direct text section")
-                    }
-                    let offset = ev.pc & 0x7fffffffffffffff
-                    if offset < 4 || offset % 4 != 0 || offset > int.U64_MAX - base {
-                        return Error("invalid Direct ARM64 return address")
-                    }
-                    base + offset - 4
-                } else {
-                    ev.pc - 1
-                }
-                let mut address = pc
-                let mut relative = pc
-                let mut mapping: Option[u64] = None
-                for row in b.hprof.mappings {
-                    if row.start_addr > pc
-                        || pc >= row.end_addr
-                        || ev.ts < row.start_ns
-                        || ev.ts > option.unwrap_or(row.end_ns, int.U64_MAX)
-                        || row.image_digest != Some(clone(main.digest)) {
-                        continue
-                    }
-                    let map_row = image.Mapping(
-                        start: row.start_addr,
-                        end: row.end_addr,
-                        offset: row.file_offset,
-                        path: clone(row.path),
-                    )
-                    let Some(base) = image.virtual_start(main, map_row) else {
-                        continue
-                    }
-                    relative = pc - row.start_addr
-                    let Some(addr) = int.checked_add(base, relative) else {
-                        return Error("allocation PC overflow")
-                    }
-                    address = addr
-                    mapping = Some(row.id)
-                    break
-                }
-                for sym in image.frames_cached(main, mut frame_cache, address)? {
-                    list.push(
-                        mut frames,
-                        SampleFrame(
-                            mapping_id: mapping,
-                            rel_pc: Some(relative),
-                            symbol: clone(sym),
-                        ),
-                    )
-                }
-                let s = callsite_of(mut b, mut notes, frames)
-                map.insert(mut sites, ev.pc, s)
-                s
-            },
-        }
-        let id = list.len(m.allocs) + 1
-        let kind = if ev.class & 255 == 255 {
-            "heap"
-        } else {
-            "arena"
-        }
-        let probability = if rate == 1 || ev.size == 0 {
-            1.0
-        } else {
-            -std.float.expm1(float.from_int(ev.size) * std.float.log1p(-1.0 / float.from_int(rate)))
-        }
-        let draw = std.digest.sha256_hex(string.as_bytes("\(seed):\(id)"))
-        let bits = result.unwrap(int.parse_uint(string.slice(draw, 0, 13), 16))
-        list.push(mut sampled, float.lt(float.from_int(bits) / 4503599627370496.0, probability))
-        mem_record(mut m, ev.ts, MemAllocate(id, ev.size, kind, probability, epoch), Some(site))?
-        map.insert(mut live, ev.address, (id, ev.size))
-        let Some(next) = int.checked_add(retained, ev.size) else {
-            return Error("retained bytes overflow")
-        }
-        retained = next
-        if retained > peak.size {
-            peak.ts = ev.ts
-            peak.size = retained
-            peak.epoch = epoch
-        }
+        off += avail
     }
-    let high = peak.size
-    list.push(mut m.snapshots, take peak)
-    list.push(
-        mut m.snapshots,
-        MemSnapshot(metric: "retained_bytes", scope: None, ts: end, size: retained, epoch: epoch),
-    )
-    let unknown = callsite_of(mut b, mut notes, [])
-    if !mem_peaks(mut b, mut m, unknown)? {
-        return Error("inconsistent Direct allocation peak")
-    }
-    for i in 0u64 .. list.len(sampled) {
-        if sampled[i] {
-            list.push(mut traffic, clone(m.allocs[i]))
+    map.clear(mut st.live)
+    let end_members = collect_live_members(st.site_live, st.retained)?
+    let peak_members = if st.peak_size == 0 {
+        list.new()
+    } else if st.peak_epoch == st.epoch {
+        clone(end_members)
+    } else {
+        let mut peak_live: Map[u64, (u64, u64)] = map.new()
+        let mut peak_tombstones = 0u64
+        let mut peak_sites = init_peak_sites(st.site_live)
+        let mut peak_pending: List[u64] = list.new()
+        let peak_limit = 8 + st.peak_stream_events * 40
+        let mut poff = 8u64
+        while poff < peak_limit {
+            let rem = peak_limit - poff
+            let want = if rem > DIRECT_HEAP_CHUNK {
+                DIRECT_HEAP_CHUNK
+            } else {
+                rem
+            }
+            let avail = read_chunk_at(mut f, poff, want, mut buf)?
+            if avail < want {
+                return Error("unexpected end of capture")
+            }
+            let mut pos = 0u64
+            while pos < avail {
+                let ev = decode_direct_event(buf, pos)?
+                direct_peak_step(
+                    st.stack_sites,
+                    mut peak_pending,
+                    mut peak_live,
+                    mut peak_tombstones,
+                    mut peak_sites,
+                    ev,
+                )?
+                pos += 40
+            }
+            poff += avail
         }
+        collect_live_members(peak_sites, st.peak_size)?
     }
-    m.allocs = take traffic
-    m.snapshots = []
-    m.stacks = list.len(sampled)
-    m.meta = Some((1, 0))
-    mem_finish(mut b, mut m, "sampled", 0, None, unknown, true)?
-    hprof_format.meta_set(mut b.hprof.meta, "host.prof.mem_rate", "\(rate)", true)
-    hprof_format.meta_set(mut b.hprof.meta, "memory_enabled", "1", true)
-    hprof_format.meta_set(mut b.hprof.meta, "mem_provider", "direct_allocator", false)
-    hprof_format.meta_set(
-        mut b.hprof.meta,
-        "mem_absent_metrics",
-        "charged_bytes,slack_bytes,budget_near_misses,rss",
-        false,
-    )
-    hprof_format.meta_set(mut b.hprof.meta, "live_bytes", "\(retained)", true)
-    hprof_format.meta_set(mut b.hprof.meta, "peak_live_bytes", "\(high)", true)
+    direct_finish(mut b, mut notes, mut st, peak_members, end_members)
+    Ok(())
+}
+
+fn direct_memory_file(
+    d: Dir,
+    path: String,
+    is_cut: bool,
+    mut b: prof_import.ProfileBuilder,
+    mut notes: SourceNotes,
+    main: image.Image,
+    rate: u64,
+    end: u64,
+) -> Result[(), String] waits {
+    let mut f = std.file.open(d, path, Read) ?=> |_| "could not read file: \(path)"
+    let st = std.file.stat(mut f) ?=> |_| "could not read file: \(path)"
+    let limit = if is_cut {
+        if st.size < 48 {
+            std.file.close(take f) ?=> |_| "could not close file: \(path)"
+            return Ok(())
+        }
+        8 + (st.size - 8) / 40 * 40
+    } else {
+        st.size
+    }
+    let res = direct_memory_open(mut f, limit, mut b, mut notes, main, rate, end)
+    let closed = std.file.close(take f)
+    res?
+    closed ?=> |_| "could not close file: \(path)"
     Ok(())
 }
 
@@ -701,30 +1225,50 @@ pub fn allocation_profile(
     data: Bytes,
     end: u64,
 ) -> Result[hprof_format.Hprof, String] {
+    allocation_profile_with_rate(img, data, end, 1)
+}
+
+pub fn allocation_profile_with_rate(
+    img: image.Image,
+    data: Bytes,
+    end: u64,
+    rate: u64,
+) -> Result[hprof_format.Hprof, String] {
     let mut b = prof_import.new_builder(1)
     let mut notes = new_source_notes()
-    direct_memory(mut b, mut notes, img, 1, data, end)?
+    direct_memory(mut b, mut notes, img, rate, data, end)?
     Ok(clone(b.hprof))
 }
 
 pub fn mach_memory(d: Dir, r: supervisor.Request, path: String) -> Result[Bytes, String] waits {
-    let raw = read_dir_bytes(d, path)?
-    let len = list.len(raw)
+    let mut f = std.file.open(d, path, Read) ?=> |_| "could not read file: \(path)"
+    let st = std.file.stat(mut f) ?=> |_| "could not read file: \(path)"
+    let len = st.size
     if len < 32 || (len - 32) % 40 != 0 {
+        let _ = std.file.close(take f)
         return Error("invalid allocation stream")
     }
-    let mut trailer = std.cursor.new(list.slice(raw, len - 24, len))
+    let mut trailer_buf: Bytes = list.with_capacity(24)
+    let got = read_chunk_at(mut f, len - 24, 24, mut trailer_buf)?
+    if got < 24 {
+        let _ = std.file.close(take f)
+        return Error("invalid allocation stream")
+    }
+    let mut trailer = std.cursor.new(trailer_buf)
     let start = cap_u64(mut trailer)?
     let end = cap_u64(mut trailer)?
     let pid: u32 = int.truncate(cap_u64(mut trailer)?)
     if start > end || pid == 0 {
+        let _ = std.file.close(take f)
         return Error("invalid allocation interval")
     }
     let exe = string.from_utf8(clone(r.input)) ?=> |_| "invalid executable path"
     let (main, tier, _) = load_main_image(d, exe, "", false)?
     let mut b = prof_import.new_builder(pid)
     let mut notes = new_source_notes()
-    direct_memory(mut b, mut notes, main, r.mem_rate, list.slice(raw, 0, len - 24), end)?
+    let mem_res = direct_memory_open(mut f, len - 24, mut b, mut notes, main, r.mem_rate, end)
+    let _ = std.file.close(take f)
+    mem_res?
     let mut cmd = std.json.builder()
     std.json.begin_array(mut cmd)
     std.json.builder_string(mut cmd, exe)

@@ -657,3 +657,182 @@ fn prof_run_release_entry_and_exec_tasks_encode_into_plan_tail() {
             == b"./bin\0\0t.hprof\0\0arg1\0\0HIRSEL_PROFILE_TASKS=1\0\0",
     )
 }
+
+@test
+fn direct_memory_streams_high_volume_events_within_bounded_memory() {
+    let img = result
+        .unwrap(image.parse(synthetic_macho_arm64(), image.SymtabOnly, true, Some(object.Aarch64)))
+    // 65,536 short-lived alloc+free pairs (131,072 events) + 1 mid-stream heap
+    // peak + 1 end-retained arena allocation, exercising live-map tombstone
+    // compaction and exact Pass-2 peak reconstruction.
+    let pairs = 65536u64
+    let mut trace: Bytes = list.with_capacity(8 + (pairs * 2 + 4) * 40)
+    list.put_word_le(mut trace, 42u64)
+    let mut ts = 100u64
+    // Long-lived baseline allocation retained through the end.
+    for v in [ts, 0x1000u64, 128u64, 1u64, 0x100001011u64] {
+        list.put_word_le(mut trace, v)
+    }
+    ts += 10
+    for i in 0u64 .. pairs {
+        if i == 32768 {
+            // Mid-stream 1 MiB heap spike freed immediately after.
+            for v in [ts, 0x200000u64, 1048576u64, 255u64, 0x100001011u64] {
+                list.put_word_le(mut trace, v)
+            }
+            ts += 5
+            for v in [ts, 0x200000u64, 1048576u64, 256u64, 0u64] {
+                list.put_word_le(mut trace, v)
+            }
+            ts += 5
+        }
+        let addr = 0x10000u64 + (i % 64) * 64
+        for v in [ts, addr, 64u64, 1u64, 0x100001011u64] {
+            list.put_word_le(mut trace, v)
+        }
+        ts += 2
+        for v in [ts, addr, 64u64, 256u64, 0u64] {
+            list.put_word_le(mut trace, v)
+        }
+        ts += 2
+    }
+    let end = ts + 10
+    let p = result.unwrap(prof_rolling.allocation_profile(img, trace, end))
+    assert(list.len(p.peak_snapshots) == 2)
+    assert(p.peak_snapshots[0].total_bytes == 1048704)
+    assert(p.peak_snapshots[1].total_bytes == 128)
+    assert(list.len(p.peak_callsites) == 2)
+    assert(p.peak_callsites[0].live_count == 2 && p.peak_callsites[0].live_bytes == 1048704)
+    assert(p.peak_callsites[1].live_count == 1 && p.peak_callsites[1].live_bytes == 128)
+    assert(list.len(p.mem_alloc_agg) == 2)
+    assert(p.mem_alloc_agg[0].allocation_kind == "arena")
+    assert(p.mem_alloc_agg[0].observed_count == pairs + 1)
+    assert(p.mem_alloc_agg[0].observed_bytes == pairs * 64 + 128)
+    assert(p.mem_alloc_agg[0].freed_count == pairs)
+    assert(p.mem_alloc_agg[0].lifetime_ns == pairs * 2)
+    assert(p.mem_alloc_agg[1].allocation_kind == "heap")
+    assert(p.mem_alloc_agg[1].observed_count == 1 && p.mem_alloc_agg[1].observed_bytes == 1048576)
+    assert(p.mem_alloc_agg[1].freed_count == 1 && p.mem_alloc_agg[1].lifetime_ns == 5)
+    assert(hprof_format.meta_get(p, "mem_records") == Some("\(pairs * 2 + 3)"))
+    assert(hprof_format.meta_get(p, "mem_stacks") == Some("\(pairs + 2)"))
+    assert(hprof_format.meta_get(p, "peak_live_bytes") == Some("1048704"))
+    assert(hprof_format.meta_get(p, "live_bytes") == Some("128"))
+
+    let sampled = result.unwrap(prof_rolling.allocation_profile_with_rate(img, trace, end, 524288))
+    assert(sampled.peak_snapshots[0].total_bytes == 1048704)
+    assert(sampled.peak_snapshots[1].total_bytes == 128)
+    assert(hprof_format.meta_get(sampled, "peak_live_bytes") == Some("1048704"))
+    assert(hprof_format.meta_get(sampled, "live_bytes") == Some("128"))
+    assert(hprof_format.meta_get(sampled, "mem_records") == Some("\(pairs * 2 + 3)"))
+}
+
+@test
+fn direct_memory_preserves_multiframe_stacks_source_lines_and_peak_order() {
+    // 1. Multi-frame class-257 caller continuation records produce full callsite
+    //    parent chains and reconstruct Pass-2 peaks identically.
+    let img = result
+        .unwrap(image.parse(synthetic_macho_arm64(), image.SymtabOnly, true, Some(object.Aarch64)))
+    let mut trace: Bytes = list.new()
+    list.put_word_le(mut trace, 7u64)
+    // Early small single-frame allocation (callsite_id smaller).
+    for v in [100u64, 0x1000u64, 64u64, 1u64, 0x100001011u64] {
+        list.put_word_le(mut trace, v)
+    }
+    // Large multi-frame allocation: 2 caller PCs in a class-257 continuation
+    // record followed by the leaf allocation record.
+    for v in [200u64, 0x2000u64, 0x100001041u64, 257u64, 0x100001081u64] {
+        list.put_word_le(mut trace, v)
+    }
+    for v in [200u64, 0x2000u64, 4194304u64, 255u64, 0x100001021u64] {
+        list.put_word_le(mut trace, v)
+    }
+    // Free the large allocation so Pass-2 must replay class-257 records to
+    // rebuild the peak at ts=200.
+    for v in [300u64, 0x2000u64, 4194304u64, 256u64, 0u64] {
+        list.put_word_le(mut trace, v)
+    }
+    let p = result.unwrap(prof_rolling.allocation_profile(img, trace, 400))
+    assert(hprof_format.meta_get(p, "mem_records") == Some("3"))
+    assert(hprof_format.meta_get(p, "mem_stacks") == Some("2"))
+    assert(p.peak_snapshots[0].total_bytes == 4194368)
+    assert(p.peak_snapshots[1].total_bytes == 64)
+    // Find the 4 MiB peak callsite and verify its 3-frame stack depth.
+    let mut big_cs_id = 0u64
+    for pc in p.peak_callsites {
+        if pc.live_bytes == 4194304 {
+            big_cs_id = pc.callsite_id
+            break
+        }
+    }
+    assert(big_cs_id != 0)
+    let big_cs = option.unwrap(hprof_format.find_callsite(p, big_cs_id))
+    assert(big_cs.depth == 2)
+    let parent1_id = option.unwrap(big_cs.parent_id)
+    let parent1 = option.unwrap(hprof_format.find_callsite(p, parent1_id))
+    assert(parent1.depth == 1)
+    let root_id = option.unwrap(parent1.parent_id)
+    let root_cs = option.unwrap(hprof_format.find_callsite(p, root_id))
+    assert(root_cs.depth == 0 && option.is_none(root_cs.parent_id))
+
+    // 2. query_peak_mem sorts Direct peak_callsites by live_bytes DESC when
+    //    resident_bytes is None, and callsite_site walks past a lineless
+    //    runtime/helper leaf frame to the innermost caller with file:line.
+    let mut q = clone(p)
+    let user_fn = hprof_format.FunctionRow(
+        id: list.len(q.functions) + 1,
+        def_path: Some("local/net@1/recv/alloc_buf"),
+        instance_label: "",
+        name: "alloc_buf",
+        module_kind: "hirsel",
+    )
+    list.push(mut q.functions, clone(user_fn))
+    let user_fr = hprof_format.FrameRow(
+        id: list.len(q.frames) + 1,
+        mapping_id: None,
+        rel_pc: None,
+        function_id: Some(user_fn.id),
+        file: Some("src/net.hirsel"),
+        line: Some(42u32),
+        col: Some(9u32),
+        inlined: false,
+    )
+    list.push(mut q.frames, clone(user_fr))
+    let helper_fn = hprof_format.FunctionRow(
+        id: list.len(q.functions) + 1,
+        def_path: None,
+        instance_label: "",
+        name: "hirsel_core_alloc_private_bytes",
+        module_kind: "runtime",
+    )
+    list.push(mut q.functions, clone(helper_fn))
+    let helper_fr = hprof_format.FrameRow(
+        id: list.len(q.frames) + 1,
+        mapping_id: None,
+        rel_pc: None,
+        function_id: Some(helper_fn.id),
+        file: None,
+        line: None,
+        col: None,
+        inlined: false,
+    )
+    list.push(mut q.frames, clone(helper_fr))
+    // Attach user frame to parent1 and lineless runtime frame to big_cs.
+    for i in 0u64 .. list.len(q.callsites) {
+        if q.callsites[i].id == parent1_id {
+            q.callsites[i].frame_id = user_fr.id
+        } else if q.callsites[i].id == big_cs_id {
+            q.callsites[i].frame_id = helper_fr.id
+        }
+    }
+    let pm = result.unwrap(prof_query.query_peak_mem(q, 10))
+    assert(list.len(pm.peak_callsites.rows) >= 2)
+    // Largest live_bytes callsite must sort first (not by callsite_id ASC).
+    assert(pm.peak_callsites.rows[0].callsite_id == big_cs_id)
+    assert(pm.peak_callsites.rows[0].live_bytes == 4194304)
+    assert(pm.peak_callsites.rows[0].def_path == Some("local/net@1/recv/alloc_buf"))
+    assert(pm.peak_callsites.rows[0].file == Some("src/net.hirsel"))
+    assert(pm.peak_callsites.rows[0].line == Some(42u32))
+    assert(pm.allocations.rows[0].callsite_id == big_cs_id)
+    assert(pm.allocations.rows[0].file == Some("src/net.hirsel"))
+    assert(pm.allocations.rows[0].line == Some(42u32))
+}

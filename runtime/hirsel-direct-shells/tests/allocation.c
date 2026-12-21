@@ -120,14 +120,17 @@ static void verify_alloc_observer(void) {
     assert(live);
     size_t live_n = 0;
     uint64_t prev_ts = 0;
-    int saw_arena = 0, saw_heap = 0, saw_free = 0;
+    int saw_arena = 0, saw_heap = 0, saw_free = 0, saw_stack = 0;
     for (size_t i = 0; i < count; ++i) {
         uint64_t rec[5];
         assert(read(fd, rec, sizeof(rec)) == (ssize_t)sizeof(rec));
         uint64_t ts = rec[0], addr = rec[1], size = rec[2], cls = rec[3], pc = rec[4];
         assert(ts >= prev_ts && addr != 0);
         prev_ts = ts;
-        if (cls == 256) {
+        if (cls == 257) {
+            assert(size != 0);
+            saw_stack++;
+        } else if (cls == 256) {
             assert(size == 0 && pc == 0);
             size_t found = live_n;
             for (size_t j = 0; j < live_n; ++j) {
@@ -145,6 +148,7 @@ static void verify_alloc_observer(void) {
         }
     }
     assert(saw_arena >= 1 && saw_heap >= 1 && saw_free >= 2 + BLOCKS);
+    (void)saw_stack;
     free(live);
     fclose(tmp);
 }
