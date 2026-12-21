@@ -18,6 +18,7 @@ fn block(mut l: Lower, params: u64) -> u32 {
             insts: ir.empty_list(),
             origins: ir.empty_list(),
             raise_site: 0,
+            cleared_slots: None,
             term: ir.Unreachable,
         ),
     )
@@ -707,4 +708,127 @@ fn dispatch_result(
         ir.push(mut stack, v)
     }
     one(stack)
+}
+
+fn callable_entries(mut l: Lower, id: ir.ValueId, targets: List[u64]) -> List[u32] {
+    let mut entries: List[u32] = ir.empty_list()
+    for _ in 0u64 .. list.len(targets) {
+        ir.push(mut entries, block(mut l, 0))
+    }
+    let start: u32 = ir.narrow(list.len(l.arms))
+    for q in 0u64 .. list.len(targets) {
+        let edge = edge(mut l, entries[q], ir.empty_list())
+        ir.push(mut l.arms, ir.Arm(key: targets[q], edge: edge))
+    }
+    let none = block(mut l, 0)
+    let otherwise = edge(mut l, none, ir.empty_list())
+    let arms = ir.Range(start: start, len: ir.narrow(list.len(targets)))
+    close(mut l, ir.Switch(value: id, arms: arms, otherwise: otherwise))
+    take entries
+}
+
+const DISPATCH: u8 = 26
+
+// Each nonempty argument occupies one ABI word, with an address for
+// aggregates and mutable places. The selector occupies one more word.
+fn dispatch_shape(m: source.syntax.Module, c: check.Checked, ft: u32) -> Option[(u64, u64)] {
+    let (params, result) = types.callable_parts(c.tys, ft)?
+    let modes = types.callable_modes(c.tys, ft)
+    let mut args = 1u64
+    for i in 0u64 .. list.len(params) {
+        if modes[i] == source.syntax.TAKE {
+            return None
+        }
+        if modes[i] == source.syntax.MUT || words(m, c, params[i]) != 0 {
+            args += 1
+        }
+    }
+    let mut results = if result == types.NEVER {
+        0u64
+    } else {
+        words(m, c, result)
+    }
+    if results > 2 {
+        args += 1
+        results = 0
+    }
+    if args > machine.ARGS {
+        return None
+    }
+    Some((args, results))
+}
+
+fn share_dispatch(
+    m: source.syntax.Module,
+    c: check.Checked,
+    l: Lower,
+    ft: u32,
+    targets: List[u64],
+) -> bool {
+    if list.len(targets) < 16 || c.observe_laws || l.program.component_headers != None {
+        return false
+    }
+    for id in targets {
+        if id >= list.len(m.functions) || l.program.header_counts[id] != 0 {
+            return false
+        }
+        if l.program.tasks && l.program.verifier_units[int.widen(m.functions[id].unit)] {
+            return false
+        }
+    }
+    dispatch_shape(m, c, ft) != None
+}
+
+fn dispatch_body(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ft: u32,
+    mut p: Program,
+) -> Result[ir.Body, String] {
+    let Some((count, results)) = dispatch_shape(m, c, ft) else {
+        return Error("missing dispatch signature")
+    }
+    let mut l = fresh(c, types.UNIT, replace(mut p, blank()))
+    let entry = block(mut l, count)
+    l.cur = Some(entry)
+    task_stack_check(mut l)
+    let args = params_of(l, entry)
+    let mut passed: List[ir.Arg] = ir.empty_list()
+    for i in 0u64 .. count - 1 {
+        ir.push(mut passed, ir.ByValue(args[i]))
+    }
+    let targets = dispatch_targets(m, c, mut l, ft, false)
+    let entries = callable_entries(mut l, args[count - 1], targets)
+    let join = block(mut l, results)
+    for i in 0u64 .. list.len(entries) {
+        l.cur = Some(entries[i])
+        let target = ir.Direct(ir.narrow(targets[i]))
+        let out = call(mut l, target, ir.dup(passed), results, true)
+        jump(mut l, join, out)
+    }
+    l.cur = Some(join)
+    let out = params_of(l, join)
+    ret(m, c, mut l, out)
+    assemble(take l, mut p)
+}
+
+fn fill_words(mut l: Lower, addr: ir.AddressId, count: u64, word: ir.ValueId) {
+    let base = value(mut l)
+    emit(mut l, ir.Locate(result: base, address: addr))
+    let stride = constant(mut l, 8)
+    let span = constant(mut l, count * 8)
+    let stop = wrap(mut l, ir.Add, base, span)
+    let body = block(mut l, 1)
+    let done = block(mut l, 0)
+    jump1(mut l, body, base)
+    l.cur = Some(body)
+    let ptr = one(params_of(l, body))
+    store_word(mut l, ptr, 0, word)
+    let next = wrap(mut l, ir.Add, ptr, stride)
+    let more = compare(mut l, ir.Ne, types.U64, next, stop)
+    let again = block(mut l, 0)
+    branch(mut l, more, again, done)
+    l.cur = Some(again)
+    jump1(mut l, body, next)
+    l.cur = Some(done)
 }
