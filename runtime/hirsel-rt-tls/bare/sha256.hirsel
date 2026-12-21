@@ -3,80 +3,79 @@ fn ror32(x: u64, n: u64) -> u64 noalloc {
     ((x >> n) | (x << (32 - n))) & 0xffffffff
 }
 
+// FIPS 180-4 K in little-endian pairs, followed by the SSSE3 mask
+// that reverses each input word. Neither input nor table needs SIMD alignment.
+const sha256_table: Inline[
+    u64,
+    34,
+] = [
+    0x71374491428a2f98,
+    0xe9b5dba5b5c0fbcf,
+    0x59f111f13956c25b,
+    0xab1c5ed5923f82a4,
+    0x12835b01d807aa98,
+    0x550c7dc3243185be,
+    0x80deb1fe72be5d74,
+    0xc19bf1749bdc06a7,
+    0xefbe4786e49b69c1,
+    0x240ca1cc0fc19dc6,
+    0x4a7484aa2de92c6f,
+    0x76f988da5cb0a9dc,
+    0xa831c66d983e5152,
+    0xbf597fc7b00327c8,
+    0xd5a79147c6e00bf3,
+    0x1429296706ca6351,
+    0x2e1b213827b70a85,
+    0x53380d134d2c6dfc,
+    0x766a0abb650a7354,
+    0x92722c8581c2c92e,
+    0xa81a664ba2bfe8a1,
+    0xc76c51a3c24b8b70,
+    0xd6990624d192e819,
+    0x106aa070f40e3585,
+    0x1e376c0819a4c116,
+    0x34b0bcb52748774c,
+    0x4ed8aa4a391c0cb3,
+    0x682e6ff35b9cca4f,
+    0x78a5636f748f82ee,
+    0x8cc7020884c87814,
+    0xa4506ceb90befffa,
+    0xc67178f2bef9a3f7,
+    0x0405060700010203,
+    0x0c0d0e0f08090a0b,
+]
+
+// Shared by Direct, TLS and standalone hosts. Callers need no constructor.
+// 0 = unprobed, 1 = scalar, 2 = SHA-NI or ARMv8 SHA2.
+const sha256_dispatch: u64 = 0
+
 @private_kernel
 pub fn hirsel_core_sha256_blocks(state: u64, data: u64, blocks: u64) noalloc {
-    let k: Inline[
-        u64,
-        64,
-    ] = [
-        0x428a2f98,
-        0x71374491,
-        0xb5c0fbcf,
-        0xe9b5dba5,
-        0x3956c25b,
-        0x59f111f1,
-        0x923f82a4,
-        0xab1c5ed5,
-        0xd807aa98,
-        0x12835b01,
-        0x243185be,
-        0x550c7dc3,
-        0x72be5d74,
-        0x80deb1fe,
-        0x9bdc06a7,
-        0xc19bf174,
-        0xe49b69c1,
-        0xefbe4786,
-        0x0fc19dc6,
-        0x240ca1cc,
-        0x2de92c6f,
-        0x4a7484aa,
-        0x5cb0a9dc,
-        0x76f988da,
-        0x983e5152,
-        0xa831c66d,
-        0xb00327c8,
-        0xbf597fc7,
-        0xc6e00bf3,
-        0xd5a79147,
-        0x06ca6351,
-        0x14292967,
-        0x27b70a85,
-        0x2e1b2138,
-        0x4d2c6dfc,
-        0x53380d13,
-        0x650a7354,
-        0x766a0abb,
-        0x81c2c92e,
-        0x92722c85,
-        0xa2bfe8a1,
-        0xa81a664b,
-        0xc24b8b70,
-        0xc76c51a3,
-        0xd192e819,
-        0xd6990624,
-        0xf40e3585,
-        0x106aa070,
-        0x19a4c116,
-        0x1e376c08,
-        0x2748774c,
-        0x34b0bcb5,
-        0x391c0cb3,
-        0x4ed8aa4a,
-        0x5b9cca4f,
-        0x682e6ff3,
-        0x748f82ee,
-        0x78a5636f,
-        0x84c87814,
-        0x8cc70208,
-        0x90befffa,
-        0xa4506ceb,
-        0xbef9a3f7,
-        0xc67178f2,
-    ]
+    if blocks != 0 {
+        let slot = rt.global(sha256_dispatch)
+        let mut mode = rt.atomic_load64(slot, Acquire)
+        if mode == 0 {
+            mode = 1 + rt.sha256_supported()
+            let prior = rt.atomic_cas64(slot, 0, mode, AcqRel)
+            if prior != 0 {
+                mode = prior
+            }
+        }
+        let k = rt.global(sha256_table)
+        if mode == 2 {
+            rt.sha256_hw(state, data, blocks, k)
+        } else {
+            sha256_scalar(state, data, blocks, k)
+        }
+    }
+}
+
+@private_kernel
+fn sha256_scalar(state: u64, data: u64, blocks: u64, k: u64) noalloc {
     let schedule = rt.stack_alloc(256, 16)
-    let mut block = 0
-    while block < blocks {
+    let mut src = data
+    let end = data + blocks * 64
+    while src < end {
         let mut a = rt.load32(state + 0)
         let mut b = rt.load32(state + 4)
         let mut z = rt.load32(state + 8)
@@ -86,29 +85,25 @@ pub fn hirsel_core_sha256_blocks(state: u64, data: u64, blocks: u64) noalloc {
         let mut g = rt.load32(state + 24)
         let mut h = rt.load32(state + 28)
         let mut i = 0
-        while i < 64 {
-            let slot = schedule + i * 4
-            let word = if i < 16 {
-                let p = data + block * 64 + i * 4
-                (rt.load8(p) << 24)
-                    | (rt.load8(p + 1) << 16)
-                    | (rt.load8(p + 2) << 8)
-                    | rt.load8(p + 3)
+        while i < 256 {
+            let slot = schedule + i
+            let word = if i < 64 {
+                rt.reverse64(rt.load32(src + i)) >> 32
             } else {
                 let w0 = rt.load32(slot - 64)
                 let w1 = rt.load32(slot - 60)
                 let w9 = rt.load32(slot - 28)
                 let w14 = rt.load32(slot - 8)
-                let s0 = ror32(w1, 7) ^ ror32(w1, 18) ^ (w1 >> 3)
-                let s1 = ror32(w14, 17) ^ ror32(w14, 19) ^ (w14 >> 10)
+                let s0 = rt.ror32(w1, 7) ^ rt.ror32(w1, 18) ^ (w1 >> 3)
+                let s1 = rt.ror32(w14, 17) ^ rt.ror32(w14, 19) ^ (w14 >> 10)
                 (w0 + s0 + w9 + s1) & 0xffffffff
             }
             rt.store32(slot, word)
-            let big1 = ror32(e, 6) ^ ror32(e, 11) ^ ror32(e, 25)
+            let big1 = rt.ror32(e, 6) ^ rt.ror32(e, 11) ^ rt.ror32(e, 25)
             let ch = g ^ (e & (f ^ g))
-            let t1 = h + big1 + ch + k[i] + word
-            let big0 = ror32(a, 2) ^ ror32(a, 13) ^ ror32(a, 22)
-            let maj = (a & b) ^ (a & z) ^ (b & z)
+            let t1 = h + big1 + ch + rt.load32(k + i) + word
+            let big0 = rt.ror32(a, 2) ^ rt.ror32(a, 13) ^ rt.ror32(a, 22)
+            let maj = (a & b) ^ (z & (a ^ b))
             h = g
             g = f
             f = e
@@ -117,7 +112,7 @@ pub fn hirsel_core_sha256_blocks(state: u64, data: u64, blocks: u64) noalloc {
             z = b
             b = a
             a = (t1 + big0 + maj) & 0xffffffff
-            i = i + 1
+            i = i + 4
         }
         rt.store32(state + 0, rt.load32(state + 0) + a)
         rt.store32(state + 4, rt.load32(state + 4) + b)
@@ -127,7 +122,7 @@ pub fn hirsel_core_sha256_blocks(state: u64, data: u64, blocks: u64) noalloc {
         rt.store32(state + 20, rt.load32(state + 20) + f)
         rt.store32(state + 24, rt.load32(state + 24) + g)
         rt.store32(state + 28, rt.load32(state + 28) + h)
-        block = block + 1
+        src = src + 64
     }
     rt.wipe(schedule, 256)
 }

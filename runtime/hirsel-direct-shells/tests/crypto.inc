@@ -1,3 +1,4 @@
+extern fn hirsel_core_sha256_blocks(state: u64, data: u64, blocks: u64) noalloc
 extern fn hirsel_core_secret_derive_hkdf_sha256(ctx: u64, key: u64, salt: u64, info: u64, len: u64, uses: u64, site: u64) -> Reply noalloc
 extern fn hirsel_core_secret_aead_seal(ctx: u64, key: u64, alg: u64, kind: u8, nonce: u64, handle: u64, seq: u64, aad: u64, src: u64, out: u64, site: u64) -> Reply noalloc
 extern fn hirsel_core_secret_aead_open(ctx: u64, key: u64, alg: u64, kind: u8, nonce: u64, handle: u64, seq: u64, aad: u64, src: u64, out: u64, site: u64) -> Reply noalloc
