@@ -39,7 +39,7 @@ extern Word hirsel_core_causes_take(Word);
 extern void hirsel_core_causes_drop(Word);
 extern Word hirsel_core_channel_depth(Word);
 
-enum { N = 65536 };
+static Word N;
 static Word bytes[] = {0, 0, 1, 1};
 static Word seq[] = {24, (Word)bytes, 1};
 
@@ -218,7 +218,7 @@ static uint8_t exclusions(Word ctx, Word config, Word out) {
     Channel c = hirsel_core_conn_new(ctx, 1, 8192, seq, 24, 0);
     uint8_t frame[8192];
     for (unsigned i = 0; i < 6; ++i) {
-        Word n = i == 2 ? 4096 : 8192;
+        Word n = i == 2 ? 512 : 8192;
         Word data = i == 0 ? (Word)frame :
                     i == 1 ? hirsel_core_admit_lent_frame(ctx, (Word)frame, n, n, false).ptr :
                     i == 3 ? hirsel_core_alloc_private_bytes(ctx, n, n, false).ptr :
@@ -267,7 +267,12 @@ static uint8_t exclusions(Word ctx, Word config, Word out) {
 int main(void) {
     Word params[] = {9, 0, 23, 0};
     Word input[40] = {1 << 22, [5]=(1 << 9) | (1 << 23), [7]=(Word)params, [8]=2, [35]=2, [38]=2};
-    assert(!hirsel_core_os_run(input, 0, crossing));
+    // A mapping of its own, then the largest and smallest adoptable slab blocks.
+    const Word sizes[] = {65536, 4096, 520};
+    for (unsigned i = 0; i < sizeof sizes / sizeof *sizes; ++i) {
+        N = sizes[i];
+        assert(!hirsel_core_os_run(input, 0, crossing));
+    }
     assert(!hirsel_core_os_run(input, 0, exclusions));
     puts("Direct connection, pool and dedicated ownership transfers passed");
 }

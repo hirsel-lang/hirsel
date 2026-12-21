@@ -107,13 +107,19 @@ fn channel_waiters(p: u64) -> u64 noalloc {
     }
 }
 
+// The caller holds the ring lock and passes the result to unlock_ring.
 @private_kernel
-fn channel_wake(p: u64, send: bool, all: bool) noalloc {
+fn channel_wake(p: u64, send: bool, all: bool) -> u64 noalloc {
+    let mut owed = 0
     let mut at = rt.load64(channel_waiters(p))
     while at != 0 {
         let next = rt.load64(at)
         if rt.atomic_load64(at + 24, Acquire) == 0 && (all || (rt.load64(at + 16) != 0) == send) {
-            signal_predicate(rt.load64(at + 8), at + 24)
+            let ctx = rt.load64(at + 8)
+            // @observe trace_wake(ctx, rt.tls_get(), 1)
+            rt.atomic_store64(at + 24, 1, Release)
+            owed = owed | notify_ready(ctx, 0)
+            promote_task(ctx)
             at = if all {
                 next
             } else {
@@ -122,6 +128,15 @@ fn channel_wake(p: u64, send: bool, all: bool) noalloc {
         } else {
             at = next
         }
+    }
+    owed
+}
+
+@private_kernel
+fn unlock_ring(p: u64, owed: u64) noalloc {
+    unlock(p + 64)
+    if owed != 0 {
+        notify_pool(owed)
     }
 }
 
@@ -156,6 +171,7 @@ fn park_channel(ctx: u64, p: u64, send: bool, clock: u64, deadline: u64) -> bool
 fn channel_wait(ctx: u64, p: u64, send: bool, data: u64, clock: u64, deadline: u64) -> u8 noalloc {
     lock(p + 64)
     let mut result = 1u8
+    let mut owed = 0
     if hirsel_core_cancel_visible(ctx) == 0u8 {
         result = ring_transfer(p, data, send)
         if result == 1u8 {
@@ -166,12 +182,15 @@ fn channel_wait(ctx: u64, p: u64, send: bool, data: u64, clock: u64, deadline: u
                 if hirsel_core_cancel_visible(ctx) == 0u8 {
                     result = ring_transfer(p, data, send)
                 } else {
-                    channel_wake(p, send, false)
+                    owed = channel_wake(p, send, false)
                 }
             }
         }
     }
-    unlock(p + 64)
+    if result == 0u8 {
+        owed = channel_wake(p, !send, false)
+    }
+    unlock_ring(p, owed)
     result
 }
 
@@ -180,13 +199,14 @@ fn release_channel(p: u64) noalloc {
     progress(rt.tls_get())
     lock(p + 64)
     let last = hirsel_core_arc_decrement_for_replay(p)
+    let mut owed = 0
     if !last && rt.atomic_load64(p, Acquire) == 1 {
-        channel_wake(p, false, true)
+        owed = channel_wake(p, false, true)
         if rt.load64(p + 72) != 0 {
             wake_watch(p)
         }
     }
-    unlock(p + 64)
+    unlock_ring(p, owed)
     if last {
         if rt.load64(p + 72) != 0 {
             discard(rt.load64(p + 72))
@@ -251,33 +271,40 @@ fn ring_transfer(p: u64, data: u64, send: bool) -> u8 noalloc {
             rt.copy(data, ring_step(p, 56), rt.load64(p + 24))
             rt.atomic_store64(p + 40, n - 1, Release)
         }
-        if rt.load64(p + 72) == 0 {
-            channel_wake(p, !send, false)
-        }
         progress(rt.tls_get())
         0u8
     }
 }
 
 @private_kernel
-fn try_send(p: u64, src: u64) -> u8 noalloc {
+fn try_transfer(p: u64, data: u64, send: bool) -> u8 noalloc {
     lock(p + 64)
-    let result = ring_transfer(p, src, true)
-    unlock(p + 64)
+    let result = ring_transfer(p, data, send)
+    unlock_ring(
+        p,
+        if result == 0u8 {
+            channel_wake(p, !send, false)
+        } else {
+            0
+        },
+    )
     result
 }
 
 @private_kernel
+fn try_send(p: u64, src: u64) -> u8 noalloc {
+    try_transfer(p, src, true)
+}
+
+@private_kernel
 pub fn hirsel_core_try_receive(p: u64, dest: u64) -> u8 noalloc {
-    lock(p + 64)
-    let result = ring_transfer(p, dest, false)
-    unlock(p + 64)
-    result
+    try_transfer(p, dest, false)
 }
 
 @private_kernel
 pub fn hirsel_core_receiver_drop(ctx: u64, p: u64) -> u8 noalloc {
     lock(p + 64)
+    let mut owed = 0
     rt.store64(p + 8, 0)
     if rt.load64(p + 72) != 0 {
         let watched = rt.load64(p + 96)
@@ -287,9 +314,9 @@ pub fn hirsel_core_receiver_drop(ctx: u64, p: u64) -> u8 noalloc {
         }
         wake_room(p)
     } else {
-        channel_wake(p, true, true)
+        owed = channel_wake(p, true, true)
     }
-    unlock(p + 64)
+    unlock_ring(p, owed)
     while hirsel_core_channel_depth(p) > 0 {
         let data = ring_step(p, 56)
         rt.store64(p + 40, rt.load64(p + 40) - 1)
@@ -494,6 +521,7 @@ pub fn hirsel_core_conn_send(
         }
         if status == 0u8 {
             lock(p + 64)
+            let mut owed = 0
             let n = hirsel_core_channel_depth(p)
             if rt.load64(p + 8) == 0 {
                 kind = 1u8
@@ -515,7 +543,7 @@ pub fn hirsel_core_conn_send(
                 rt.store64(p + 80, rt.load64(p + 80) - cost)
                 rt.atomic_store64(p + 40, n + 1, Release)
                 progress(ctx)
-                channel_wake(p, false, false)
+                owed = channel_wake(p, false, false)
                 wake_room(p)
                 wake_watch(p)
                 kind = 0u8
@@ -525,7 +553,7 @@ pub fn hirsel_core_conn_send(
                     enqueue_room(p, ticket)
                 }
             }
-            unlock(p + 64)
+            unlock_ring(p, owed)
             if status != 0u8 {
                 hirsel_core_raise_builtin(ctx, 1u8, site)
             }
@@ -631,6 +659,7 @@ fn receive_item(
         }
         if waiting {
             lock(p + 64)
+            let mut owed = 0
             if hirsel_core_channel_depth(p) == 0 && rt.atomic_load64(p, Acquire) != 1 {
                 let signalled = park_channel(
                     ctx,
@@ -644,10 +673,10 @@ fn receive_item(
                     },
                 )
                 if signalled && hirsel_core_cancel_visible(ctx) != 0u8 {
-                    channel_wake(p, false, false)
+                    owed = channel_wake(p, false, false)
                 }
             }
-            unlock(p + 64)
+            unlock_ring(p, owed)
         }
     }
     if virtual != 0 {
