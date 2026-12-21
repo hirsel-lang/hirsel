@@ -140,3 +140,1191 @@ fn provider_lincheck(time: Clock, mut a: s3.Client, mut b: s3.Client) waits {
     }
     assert(conflict.operation == stale && conflict.completed == stale)
 }
+
+// Lost-reply histories. A conditional PUT whose reply never arrived may take
+// effect late or never, and the checker never learns which ETag it produced.
+// Each such PUT is tried against every observed tag the provider's tag policy
+// still allows plus a fresh equality class; std.sim.lincheck then looks for a
+// witness under each assignment. One witness accepts; rejection needs every
+// assignment to fail; a spent budget is inconclusive.
+
+type LostCall[T] = LostGet | LostPut(Option[T], u8)
+
+type LostReply[T] = LostValue(Option[(u8, T)]) | LostApplied(T) | LostMismatch
+
+type LostRow[T] {
+    started: u64,
+    call: LostCall[T],
+    reply: Option[(u64, LostReply[T])],
+}
+
+/// FreshTags: every applied PUT gets a tag never seen before, even for
+/// identical body, as local_bucket's sequence-numbered ETags do.
+/// ContentTags: the tag is a function of the body, so rewriting identical
+/// body brings the same tag back.
+type TagPolicy: key = FreshTags | ContentTags
+
+type LostReject: key = TagLaw(u64) | NoWitness(u64)
+
+type LostVerdict: key =
+    Accepted
+    | Rejected(LostReject)
+    | Inconclusive(std.sim.lincheck.Limit)
+    | Invalid(u64)
+
+// Histories with each distinct tag replaced by its equality class.
+type ClassCall = ClassGet | ClassPut(Option[u32], u8)
+
+type ClassReply = ClassValue(Option[(u8, u32)]) | ClassApplied(u32) | ClassMismatch
+
+type ClassRow {
+    started: u64,
+    call: ClassCall,
+    reply: Option[(u64, ClassReply)],
+}
+
+type ModelCall = ModelGet | ModelPut(Option[u32], u8, u32)
+
+type ModelReply: key = ModelValue(Option[(u8, u32)]) | ModelWrote(bool)
+
+fn head_tag(head: Option[(u8, u32)]) -> Option[u32] {
+    match head {
+        Some((_, tag)) => Some(tag),
+        None => None,
+    }
+}
+
+fn model_step(head: Option[(u8, u32)], call: ModelCall) -> (Option[(u8, u32)], ModelReply) {
+    match call {
+        ModelGet => (head, ModelValue(head)),
+        ModelPut(expect, body, made) if head_tag(head) == expect => {
+            (Some((body, made)), ModelWrote(true))
+        },
+        ModelPut(_, _, _) => (head, ModelWrote(false)),
+    }
+}
+
+fn intern[T: key + plain](mut tags: List[T], tag: T) -> u32 {
+    for i in 0 .. list.len(tags) {
+        if tags[i] == tag {
+            return int.truncate(i)
+        }
+    }
+    list.push(mut tags, tag)
+    int.truncate(list.len(tags) - 1)
+}
+
+fn intern_option[T: key + plain](mut tags: List[T], tag: Option[T]) -> Option[u32] {
+    match tag {
+        Some(t) => Some(intern(mut tags, t)),
+        None => None,
+    }
+}
+
+// Ok carries the class rows and the class count; Error names the first
+// malformed row: a reply before its call or a reply of the wrong kind.
+fn classify[T: key + plain](rows: List[LostRow[T]]) -> Result[(List[ClassRow], u64), u64] {
+    let mut tags: List[T] = list.new()
+    let mut out: List[ClassRow] = list.new()
+    for i in 0 .. list.len(rows) {
+        let row = view rows[i]
+        let call = match row.call {
+            LostGet => ClassGet,
+            LostPut(expect, body) => ClassPut(intern_option(mut tags, expect), body),
+        }
+        let reply = match row.reply {
+            None => None,
+            Some((ended, seen)) => {
+                if ended < row.started {
+                    return Error(i)
+                }
+                let class = match (call, seen) {
+                    (ClassGet, LostValue(None)) => ClassValue(None),
+                    (ClassGet, LostValue(Some((body, tag)))) => {
+                        ClassValue(Some((body, intern(mut tags, tag))))
+                    },
+                    (ClassPut(_, _), LostApplied(tag)) => ClassApplied(intern(mut tags, tag)),
+                    (ClassPut(_, _), LostMismatch) => ClassMismatch,
+                    _ => return Error(i),
+                }
+                Some((ended, class))
+            },
+        }
+        list.push(mut out, ClassRow(started: row.started, call, reply))
+    }
+    let classes = list.len(tags)
+    Ok((take out, classes))
+}
+
+fn put_body(call: ClassCall) -> u8 {
+    match call {
+        ClassPut(_, body) => body,
+        ClassGet => 0,
+    }
+}
+
+// Each tag names one content under either policy; ContentTags also gives each
+// content one tag. Definite facts that break this cannot be explained by any
+// assignment. FreshTags also forbids two definite PUTs producing one tag.
+fn tag_law(
+    rows: List[ClassRow],
+    policy: TagPolicy,
+    mut owner: List[Option[u8]],
+    mut produced: List[bool],
+) -> Option[u64] {
+    for i in 0 .. list.len(rows) {
+        let (body, tag, write) = match rows[i].reply {
+            Some((_, ClassValue(Some((body, tag))))) => (body, tag, false),
+            Some((_, ClassApplied(tag))) => (put_body(rows[i].call), tag, true),
+            _ => continue,
+        }
+        let c: u64 = int.widen(tag)
+        if write {
+            if policy == FreshTags && produced[c] {
+                return Some(i)
+            }
+            produced[c] = true
+        }
+        match owner[c] {
+            Some(other) if other != body => return Some(i),
+            Some(_) => (),
+            None => {
+                if policy == ContentTags {
+                    for d in 0 .. list.len(owner) {
+                        if owner[d] == Some(body) {
+                            return Some(i)
+                        }
+                    }
+                }
+                owner[c] = Some(body)
+            },
+        }
+    }
+    None
+}
+
+// The tags a lost PUT of `body` may produce. Classes at or past `classes`
+// are fresh: one per lost PUT under FreshTags, one per content under
+// ContentTags.
+fn tag_choices(
+    policy: TagPolicy,
+    owner: List[Option[u8]],
+    produced: List[bool],
+    body: u8,
+    nth: u64,
+) -> List[u32] {
+    let classes = list.len(owner)
+    let mut out: List[u32] = list.new()
+    match policy {
+        FreshTags => {
+            for c in 0 .. classes {
+                if !produced[c] && (owner[c] == None || owner[c] == Some(body)) {
+                    list.push(mut out, int.truncate(c))
+                }
+            }
+            list.push(mut out, int.truncate(classes + nth))
+        },
+        ContentTags => {
+            for c in 0 .. classes {
+                if owner[c] == Some(body) {
+                    list.push(mut out, int.truncate(c))
+                    return out
+                }
+            }
+            for c in 0 .. classes {
+                if owner[c] == None {
+                    list.push(mut out, int.truncate(c))
+                }
+            }
+            list.push(mut out, int.truncate(classes + int.widen(body)))
+        },
+    }
+    out
+}
+
+fn picks_consistent(
+    policy: TagPolicy,
+    lost_body: List[u8],
+    choices: List[List[u32]],
+    digit: List[u64],
+) -> bool {
+    let n = list.len(digit)
+    for a in 0 .. n {
+        for b in a + 1 .. n {
+            let same_tag = choices[a][digit[a]] == choices[b][digit[b]]
+            let same_body = lost_body[a] == lost_body[b]
+            let fits = match policy {
+                FreshTags => !same_tag,
+                ContentTags => same_tag == same_body,
+            }
+            if !fits {
+                return false
+            }
+        }
+    }
+    true
+}
+
+fn next_pick(mut digit: List[u64], choices: List[List[u32]]) -> bool {
+    for i in 0 .. list.len(digit) {
+        digit[i] += 1
+        if digit[i] < list.len(choices[i]) {
+            return true
+        }
+        digit[i] = 0
+    }
+    false
+}
+
+fn assigned_check(
+    rows: List[ClassRow],
+    slot: List[u64],
+    choices: List[List[u32]],
+    digit: List[u64],
+    bounds: std.sim.lincheck.Bounds,
+) -> std.sim.lincheck.Verdict {
+    let mut trace: std.sim.lincheck.History[(), ModelCall, ModelReply] = std.sim.lincheck.new()
+    for i in 0 .. list.len(rows) {
+        let row = view rows[i]
+        let ClassPut(expect, body) = row.call else {
+            if let Some((ended, ClassValue(value))) = row.reply {
+                let _ = std.sim.lincheck.record(
+                    mut trace,
+                    (),
+                    row.started,
+                    ModelGet,
+                    Returned(ended, ModelValue(value)),
+                )
+            }
+            continue
+        }
+        let (made, completion): (u32, std.sim.lincheck.Completion[ModelReply]) = match row.reply {
+            Some((ended, ClassApplied(tag))) => (tag, Returned(ended, ModelWrote(true))),
+            Some((ended, _)) => (0u32, Returned(ended, ModelWrote(false))),
+            None => (choices[slot[i]][digit[slot[i]]], Indeterminate),
+        }
+        let _ = std.sim.lincheck.record(
+            mut trace,
+            (),
+            row.started,
+            ModelPut(expect, body, made),
+            completion,
+        )
+    }
+    let empty: Option[(u8, u32)] = None
+    std.sim.lincheck.check(trace, empty, model_step, bounds)
+}
+
+/// Checks a history whose lost PUTs are rows without a reply. Lincheck
+/// steps, memo states and body are split evenly across the tag assignments
+/// it tries, so the whole check stays within `bounds`.
+fn lost_check[T: key + plain](
+    rows: List[LostRow[T]],
+    policy: TagPolicy,
+    bounds: std.sim.lincheck.Bounds,
+) -> LostVerdict {
+    let (take classed, classes) = match classify(rows) {
+        Ok(take pair) => take pair,
+        Error(i) => return Invalid(i),
+    }
+    class_verdict(classed, classes, policy, bounds)
+}
+
+fn class_verdict(
+    rows: List[ClassRow],
+    classes: u64,
+    policy: TagPolicy,
+    bounds: std.sim.lincheck.Bounds,
+) -> LostVerdict {
+    let no_body: Option[u8] = None
+    let mut owner = list.filled(classes, no_body)
+    let mut produced = list.filled(classes, false)
+    if let Some(i) = tag_law(rows, policy, mut owner, mut produced) {
+        return Rejected(TagLaw(i))
+    }
+    let mut slot = list.filled(list.len(rows), 0u64)
+    let mut lost_body: List[u8] = list.new()
+    let mut choices: List[List[u32]] = list.new()
+    let mut raw: u64 = 1
+    for i in 0 .. list.len(rows) {
+        let ClassPut(_, body) = rows[i].call else {
+            continue
+        }
+        if option.is_some(rows[i].reply) {
+            continue
+        }
+        slot[i] = list.len(choices)
+        let options = tag_choices(policy, owner, produced, body, list.len(choices))
+        let width = list.len(options)
+        if raw > bounds.states / width {
+            return Inconclusive(States)
+        }
+        raw = raw * width
+        list.push(mut lost_body, body)
+        list.push(mut choices, take options)
+    }
+    if raw > bounds.states {
+        return Inconclusive(States)
+    }
+    let mut digit = list.filled(list.len(choices), 0u64)
+    let mut assignments: u64 = 0
+    loop {
+        if picks_consistent(policy, lost_body, choices, digit) {
+            assignments += 1
+        }
+        if !next_pick(mut digit, choices) {
+            break
+        }
+    }
+    if assignments == 0 {
+        return Rejected(NoWitness(0))
+    }
+    let share = std.sim.lincheck.Bounds(
+        steps: bounds.steps / assignments,
+        states: bounds.states / assignments,
+        bytes: bounds.bytes / assignments,
+    )
+    let mut spent: Option[std.sim.lincheck.Limit] = None
+    let mut failed: u64 = 0
+    loop {
+        if picks_consistent(policy, lost_body, choices, digit) {
+            match assigned_check(rows, slot, choices, digit, share) {
+                Linearizable => return Accepted,
+                NotLinearizable(_) => {
+                    failed += 1
+                },
+                Incomplete(limit) => {
+                    spent = Some(limit)
+                },
+                InvalidHistory(i) => return Invalid(i),
+            }
+        }
+        if !next_pick(mut digit, choices) {
+            break
+        }
+    }
+    match spent {
+        Some(limit) => Inconclusive(limit),
+        None => Rejected(NoWitness(failed)),
+    }
+}
+
+// Independent oracle for short histories: every tag for every lost PUT,
+// every real-time-respecting order of every subset of lost PUTs, the
+// sequential register run directly, and the tag policy checked afterwards on
+// the writes that applied.
+
+fn oracle_policy(rows: List[ClassRow], applied: List[(u8, u32)], policy: TagPolicy) -> bool {
+    let mut facts: List[(u8, u32)] = list.new()
+    for (body, tag) in applied {
+        for (_, other) in facts {
+            if policy == FreshTags && other == tag {
+                return false
+            }
+        }
+        list.push(mut facts, (body, tag))
+    }
+    for row in rows {
+        if let Some((_, ClassValue(Some(fact)))) = row.reply {
+            list.push(mut facts, fact)
+        }
+    }
+    for (a_body, a_tag) in facts {
+        for (b_body, b_tag) in facts {
+            if a_tag == b_tag && a_body != b_body {
+                return false
+            }
+            if policy == ContentTags && a_body == b_body && a_tag != b_tag {
+                return false
+            }
+        }
+    }
+    true
+}
+
+fn oracle_ready(rows: List[ClassRow], placed: List[bool], i: u64) -> bool {
+    for k in 0 .. list.len(rows) {
+        if k != i && !placed[k] {
+            if let Some((ended, _)) = rows[k].reply {
+                if ended < rows[i].started {
+                    return false
+                }
+            }
+        }
+    }
+    true
+}
+
+fn oracle_order(
+    rows: List[ClassRow],
+    pick: List[u32],
+    mut placed: List[bool],
+    head: Option[(u8, u32)],
+    mut applied: List[(u8, u32)],
+    policy: TagPolicy,
+) -> bool {
+    let mut done = true
+    for k in 0 .. list.len(rows) {
+        if !placed[k] && option.is_some(rows[k].reply) {
+            done = false
+        }
+    }
+    if done {
+        return oracle_policy(rows, applied, policy)
+    }
+    for i in 0 .. list.len(rows) {
+        if placed[i] || !oracle_ready(rows, placed, i) {
+            continue
+        }
+        let (
+            next,
+            write,
+        ): (Option[(u8, u32)], Option[(u8, u32)]) = match (rows[i].call, rows[i].reply) {
+            (ClassGet, Some((_, ClassValue(value)))) => {
+                if value != head {
+                    continue
+                }
+                (head, None)
+            },
+            (ClassGet, _) => continue,
+            (ClassPut(expect, body), reply) => {
+                let hit = head_tag(head) == expect
+                match reply {
+                    Some((_, ClassApplied(tag))) => {
+                        if !hit {
+                            continue
+                        }
+                        (Some((body, tag)), Some((body, tag)))
+                    },
+                    Some((_, _)) => {
+                        if hit {
+                            continue
+                        }
+                        (head, None)
+                    },
+                    None => if hit {
+                        (Some((body, pick[i])), Some((body, pick[i])))
+                    } else {
+                        (head, None)
+                    },
+                }
+            },
+        }
+        placed[i] = true
+        if let Some(fact) = write {
+            list.push(mut applied, fact)
+        }
+        let found = oracle_order(rows, pick, mut placed, next, mut applied, policy)
+        if option.is_some(write) {
+            let _ = list.pop(mut applied)
+        }
+        placed[i] = false
+        if found {
+            return true
+        }
+    }
+    false
+}
+
+fn oracle_accepts(rows: List[ClassRow], classes: u64, policy: TagPolicy) -> bool {
+    let n = list.len(rows)
+    let mut lost: List[u64] = list.new()
+    for i in 0 .. n {
+        if let ClassPut(_, _) = rows[i].call {
+            if !option.is_some(rows[i].reply) {
+                list.push(mut lost, i)
+            }
+        }
+    }
+    let mut digit = list.filled(list.len(lost), 0u64)
+    loop {
+        let mut pick = list.filled(n, 0u32)
+        for j in 0 .. list.len(lost) {
+            let i = lost[j]
+            pick[i] = if digit[j] < classes {
+                int.truncate(digit[j])
+            } else {
+                match policy {
+                    FreshTags => int.truncate(classes + j),
+                    ContentTags => int.truncate(classes + int.widen(put_body(rows[i].call))),
+                }
+            }
+        }
+        let mut placed = list.filled(n, false)
+        let mut applied: List[(u8, u32)] = list.new()
+        let empty: Option[(u8, u32)] = None
+        if oracle_order(rows, pick, mut placed, empty, mut applied, policy) {
+            return true
+        }
+        let mut carried = true
+        for j in 0 .. list.len(digit) {
+            if carried {
+                digit[j] += 1
+                carried = digit[j] > classes
+                if carried {
+                    digit[j] = 0
+                }
+            }
+        }
+        if carried {
+            return false
+        }
+    }
+}
+
+fn wide_bounds() -> std.sim.lincheck.Bounds {
+    std.sim.lincheck.Bounds(steps: 20000000, states: 65536, bytes: 16777216)
+}
+
+// Checks a history with both the assignment checker and the oracle and
+// returns the checker's verdict after requiring they agree.
+fn agreed[T: key + plain](rows: List[LostRow[T]], policy: TagPolicy) -> LostVerdict {
+    let verdict = lost_check(rows, policy, wide_bounds())
+    let Ok((take classed, classes)) = classify(rows) else {
+        return verdict
+    }
+    let oracle = oracle_accepts(classed, classes, policy)
+    match verdict {
+        Accepted => assert(oracle),
+        Rejected(_) => assert(!oracle),
+        _ => fail("lost-reply check: inconclusive at wide bounds"),
+    }
+    verdict
+}
+
+fn lr_get(started: u64, ended: u64, value: Option[(u8, u32)]) -> LostRow[u32] {
+    LostRow(started, call: LostGet, reply: Some((ended, LostValue(value))))
+}
+
+fn lr_put(
+    started: u64,
+    ended: u64,
+    expect: Option[u32],
+    body: u8,
+    reply: LostReply[u32],
+) -> LostRow[u32] {
+    LostRow(started, call: LostPut(expect, body), reply: Some((ended, reply)))
+}
+
+fn lr_lost(started: u64, expect: Option[u32], body: u8) -> LostRow[u32] {
+    LostRow(started, call: LostPut(expect, body), reply: None)
+}
+
+fn both_policies(rows: List[LostRow[u32]], accepted: bool) {
+    for policy in [FreshTags, ContentTags] {
+        assert((agreed(rows, policy) == Accepted) == accepted)
+    }
+}
+
+@test
+fn lost_put_orders_before_matching_put() -> Result[(), ()] {
+    // initially empty -> lost PUT Absent b1 -> GET (b1, T7) -> PUT Match(T7) b2.
+    // The GET saw the lost PUT applied and nothing else writes, so the
+    // matching PUT must apply.
+    both_policies(
+        [
+            lr_lost(0, None, 1),
+            lr_get(2, 3, Some((1, 7))),
+            lr_put(4, 5, Some(7), 2, LostApplied(8)),
+            lr_get(6, 7, Some((2, 8))),
+        ],
+        true,
+    )
+    for policy in [FreshTags, ContentTags] {
+        let Rejected(
+            NoWitness(_),
+        ) = agreed(
+            [
+                lr_lost(0, None, 1),
+                lr_get(2, 3, Some((1, 7))),
+                lr_put(4, 5, Some(7), 2, LostMismatch),
+            ],
+            policy,
+        ) else {
+            fail("a definite mismatch after the GET saw T7 has no witness")
+        }
+    }
+    // The same mismatch before the lost PUT is seen: the PUT commits late.
+    both_policies(
+        [
+            lr_lost(0, None, 1),
+            lr_put(1, 2, Some(7), 2, LostMismatch),
+            lr_get(3, 4, Some((1, 7))),
+            lr_put(5, 6, Some(7), 2, LostApplied(8)),
+        ],
+        true,
+    )
+    Ok(())
+}
+
+@test
+fn lost_put_dropped_overwritten_or_retried() -> Result[(), ()] {
+    // Dropped: the lost PUT never shows up.
+    both_policies(
+        [
+            lr_put(0, 1, None, 1, LostApplied(7)),
+            lr_lost(2, Some(7), 2),
+            lr_get(3, 4, Some((1, 7))),
+            lr_put(5, 6, Some(7), 3, LostApplied(9)),
+            lr_get(7, 8, Some((3, 9))),
+        ],
+        true,
+    )
+    // Overwritten: the lost PUT's tag is only ever seen by a GET, then a
+    // definite writer replaces it.
+    both_policies(
+        [
+            lr_put(0, 1, None, 1, LostApplied(7)),
+            lr_lost(2, Some(7), 2),
+            lr_get(3, 4, Some((2, 8))),
+            lr_put(5, 6, Some(8), 3, LostApplied(9)),
+            lr_get(7, 8, Some((3, 9))),
+        ],
+        true,
+    )
+    // A retry after a lost reply mismatches because the first attempt landed.
+    both_policies(
+        [
+            lr_put(0, 1, None, 1, LostApplied(7)),
+            lr_lost(2, Some(7), 2),
+            lr_put(3, 4, Some(7), 2, LostMismatch),
+            lr_get(5, 6, Some((2, 8))),
+        ],
+        true,
+    )
+    // Or the retry applies because the first attempt never did.
+    both_policies(
+        [
+            lr_put(0, 1, None, 1, LostApplied(7)),
+            lr_lost(2, Some(7), 2),
+            lr_put(3, 4, Some(7), 2, LostApplied(8)),
+            lr_get(5, 6, Some((2, 8))),
+        ],
+        true,
+    )
+    // Two definite successes on one precondition.
+    both_policies(
+        [
+            lr_put(0, 1, None, 1, LostApplied(7)),
+            lr_put(2, 3, Some(7), 2, LostApplied(8)),
+            lr_put(4, 5, Some(7), 2, LostApplied(9)),
+        ],
+        false,
+    )
+    Ok(())
+}
+
+@test
+fn lost_put_overlapping_reads() -> Result[(), ()] {
+    // A long GET overlapping a short one may linearize before the lost PUT.
+    both_policies([lr_lost(0, None, 1), lr_get(1, 5, None), lr_get(2, 3, Some((1, 7)))], true)
+    // A write cannot be undone by later reads.
+    both_policies([lr_lost(0, None, 1), lr_get(1, 2, Some((1, 7))), lr_get(3, 4, None)], false)
+    // Two lost PUTs racing on one precondition: at most one lands.
+    both_policies(
+        [
+            lr_put(0, 1, None, 1, LostApplied(7)),
+            lr_lost(2, Some(7), 2),
+            lr_lost(2, Some(7), 3),
+            lr_get(4, 5, Some((3, 8))),
+            lr_get(6, 7, Some((3, 8))),
+        ],
+        true,
+    )
+    both_policies(
+        [
+            lr_put(0, 1, None, 1, LostApplied(7)),
+            lr_lost(2, Some(7), 2),
+            lr_lost(2, Some(7), 3),
+            lr_get(4, 5, Some((3, 8))),
+            lr_get(6, 7, Some((2, 9))),
+        ],
+        false,
+    )
+    Ok(())
+}
+
+@test
+fn lost_put_identical_bytes_follow_tag_policy() -> Result[(), ()] {
+    // Rewriting b1 over (b1, T7): a fresh tag explains the mismatch; a
+    // content tag keeps T7, so the matching PUT had to apply.
+    let rewrite: List[
+        LostRow[u32],
+    ] = [
+        lr_put(0, 1, None, 1, LostApplied(7)),
+        lr_lost(2, Some(7), 1),
+        lr_get(3, 4, Some((1, 7))),
+        lr_put(5, 6, Some(7), 2, LostMismatch),
+    ]
+    assert(agreed(rewrite, FreshTags) == Accepted)
+    let Rejected(NoWitness(_)) = agreed(rewrite, ContentTags) else {
+        fail("content tags: rewriting b1 keeps T7")
+    }
+    // A -> B -> A: content tags bring T7 back; fresh tags never reuse it.
+    let aba: List[
+        LostRow[u32],
+    ] = [
+        lr_put(0, 1, None, 1, LostApplied(7)),
+        lr_put(2, 3, Some(7), 2, LostApplied(8)),
+        lr_lost(4, Some(8), 1),
+        lr_get(5, 6, Some((1, 7))),
+    ]
+    assert(agreed(aba, ContentTags) == Accepted)
+    let Rejected(NoWitness(_)) = agreed(aba, FreshTags) else {
+        fail("fresh tags: T7 cannot return")
+    }
+    // Identical body written twice with two tags.
+    let twice: List[
+        LostRow[u32],
+    ] = [
+        lr_put(0, 1, None, 1, LostApplied(7)),
+        lr_put(2, 3, Some(7), 1, LostApplied(8)),
+        lr_get(4, 5, Some((1, 8))),
+    ]
+    assert(agreed(twice, FreshTags) == Accepted)
+    assert(agreed(twice, ContentTags) == Rejected(TagLaw(1)))
+    Ok(())
+}
+
+@test
+fn lost_put_corruption_is_rejected() -> Result[(), ()] {
+    // Bytes nobody wrote under a known tag.
+    both_policies([lr_put(0, 1, None, 1, LostApplied(7)), lr_get(2, 3, Some((9, 7)))], false)
+    // A tag nobody could have produced.
+    both_policies([lr_put(0, 1, None, 1, LostApplied(7)), lr_get(2, 3, Some((1, 5)))], false)
+    // A lost PUT can explain an unseen tag, but not body it did not carry.
+    both_policies([lr_lost(0, None, 1), lr_get(1, 2, Some((1, 5)))], true)
+    both_policies(
+        [lr_put(0, 1, None, 1, LostApplied(7)), lr_lost(2, Some(7), 2), lr_get(3, 4, Some((3, 8)))],
+        false,
+    )
+    // Fresh tags: two definite writes cannot report one tag.
+    assert(
+        agreed(
+            [lr_put(0, 1, None, 1, LostApplied(7)), lr_put(2, 3, Some(7), 2, LostApplied(7))],
+            FreshTags,
+        )
+            == Rejected(TagLaw(1)),
+    )
+    Ok(())
+}
+
+@test
+fn lost_put_across_crash_recovery() -> Result[(), ()] {
+    // Two PUTs in flight at a crash; after recovery one of them shows.
+    both_policies(
+        [
+            lr_put(0, 1, None, 1, LostApplied(7)),
+            lr_lost(2, Some(7), 2),
+            lr_lost(2, Some(7), 3),
+            lr_get(10, 11, Some((2, 8))),
+            lr_put(12, 13, Some(8), 4, LostApplied(9)),
+            lr_get(14, 15, Some((4, 9))),
+        ],
+        true,
+    )
+    // A lost PUT may surface only after recovery.
+    both_policies(
+        [
+            lr_put(0, 1, None, 1, LostApplied(7)),
+            lr_lost(2, Some(7), 2),
+            lr_get(10, 11, Some((1, 7))),
+            lr_get(12, 13, Some((2, 8))),
+        ],
+        true,
+    )
+    // An acknowledged PUT lost across recovery.
+    both_policies(
+        [
+            lr_put(0, 1, None, 1, LostApplied(7)),
+            lr_put(2, 3, Some(7), 2, LostApplied(8)),
+            lr_get(10, 11, Some((1, 7))),
+        ],
+        false,
+    )
+    Ok(())
+}
+
+@test
+fn lost_put_budget_and_invalid_input() -> Result[(), ()] {
+    // Two candidate tags for the lost PUT (T5 or fresh): the assignment cap
+    // sits at states == 2.
+    let pair: List[LostRow[u32]] = [lr_lost(0, None, 1), lr_get(1, 2, Some((1, 5)))]
+    let roomy = std.sim.lincheck.Bounds(steps: 1000000, states: 2, bytes: 1048576)
+    let short = std.sim.lincheck.Bounds(steps: 1000000, states: 1, bytes: 1048576)
+    assert(lost_check(pair, FreshTags, roomy) == Accepted)
+    assert(lost_check(pair, FreshTags, short) == Inconclusive(States))
+    // A rejected history with a spent budget is inconclusive, never rejected.
+    let refuted: List[
+        LostRow[u32],
+    ] = [lr_lost(0, None, 1), lr_get(2, 3, Some((1, 7))), lr_put(4, 5, Some(7), 2, LostMismatch)]
+    let tiny = std.sim.lincheck.Bounds(steps: 1, states: 4, bytes: 1048576)
+    let Inconclusive(_) = lost_check(refuted, FreshTags, tiny) else {
+        fail("a spent budget must not reject")
+    }
+    // Many lost PUTs exceed the assignment budget before any search.
+    let mut crowd: List[LostRow[u32]] = [lr_put(0, 1, None, 1, LostApplied(7))]
+    for i in 0u64 .. 8 {
+        list.push(mut crowd, lr_get(2 + 2 * i, 3 + 2 * i, Some((2, int.truncate(10 + i)))))
+        list.push(mut crowd, lr_lost(2, Some(7), 2))
+    }
+    assert(lost_check(crowd, FreshTags, wide_bounds()) == Inconclusive(States))
+    // Invalid rows win over any verdict, including a definite tag-law break.
+    let reversed: List[
+        LostRow[u32],
+    ] = [
+        lr_put(0, 1, None, 1, LostApplied(7)),
+        lr_put(2, 3, Some(7), 2, LostApplied(7)),
+        lr_get(5, 4, None),
+    ]
+    assert(lost_check(reversed, FreshTags, wide_bounds()) == Invalid(2))
+    let mismatched: List[
+        LostRow[u32],
+    ] = [LostRow(started: 0, call: LostGet, reply: Some((1, LostMismatch)))]
+    assert(lost_check(mismatched, FreshTags, wide_bounds()) == Invalid(0))
+    Ok(())
+}
+
+// Generated histories: a sequential register run at random linearization
+// points inside random intervals, some PUT replies dropped (their effect kept
+// or skipped), and sometimes one definite reply corrupted.
+
+type LostCase {
+    policy: TagPolicy,
+    rows: List[LostRow[u32]],
+    corrupted: bool,
+}
+
+fn draw_lost_case(mut s: std.prop.Source) -> LostCase {
+    let policy = if std.prop.below(mut s, 2) == 0 {
+        FreshTags
+    } else {
+        ContentTags
+    }
+    let n = 2 + std.prop.below(mut s, 4)
+    let mut started: List[u64] = list.new()
+    let mut ended: List[u64] = list.new()
+    let mut point: List[u64] = list.new()
+    for _ in 0 .. n {
+        let at = std.prop.below(mut s, 8)
+        let span = 1 + std.prop.below(mut s, 4)
+        list.push(mut started, at)
+        list.push(mut ended, at + span)
+        list.push(mut point, at + std.prop.below(mut s, span + 1))
+    }
+    let mut order: List[u64] = list.new()
+    for i in 0 .. n {
+        let mut at = list.len(order)
+        while at > 0 && point[order[at - 1]] > point[i] {
+            at -= 1
+        }
+        list.insert(mut order, at, i)
+    }
+    let mut rows: List[LostRow[u32]] = list.new()
+    for i in 0 .. n {
+        list.push(mut rows, LostRow(started: started[i], call: LostGet, reply: None))
+    }
+    let mut head: Option[(u8, u32)] = None
+    let mut fresh: u32 = 104
+    for i in order {
+        if std.prop.below(mut s, 5) < 2 {
+            rows[i].reply = Some((ended[i], LostValue(head)))
+            continue
+        }
+        let body: u8 = int.truncate(1 + std.prop.below(mut s, 3))
+        let expect = match std.prop.below(mut s, 5) {
+            0 | 1 | 2 => head_tag(head),
+            3 => None,
+            _ => Some(int.truncate(100 + std.prop.below(mut s, 4))),
+        }
+        let lost = std.prop.below(mut s, 10) < 3
+        let lands = !lost || std.prop.below(mut s, 2) == 0
+        let hit = head_tag(head) == expect
+        rows[i].call = LostPut(expect, body)
+        let tag: u32 = match policy {
+            FreshTags => fresh,
+            ContentTags => 100 + int.widen(body),
+        }
+        if hit && lands {
+            head = Some((body, tag))
+            fresh += 1
+        }
+        if !lost {
+            let reply = if hit {
+                LostApplied(tag)
+            } else {
+                LostMismatch
+            }
+            rows[i].reply = Some((ended[i], reply))
+        }
+    }
+    let mut corrupted = false
+    if std.prop.below(mut s, 3) == 0 {
+        let r = std.prop.below(mut s, n)
+        let swap = std.prop.below(mut s, 4)
+        let changed = match rows[r].reply {
+            Some((_, LostValue(Some((body, tag))))) => if swap < 2 {
+                Some(LostValue(Some(((body % 3) + 1, tag))))
+            } else {
+                Some(LostValue(Some((body, tag + 1))))
+            },
+            Some((_, LostValue(None))) => Some(LostValue(Some((1, 100)))),
+            Some((_, LostApplied(_))) => Some(LostMismatch),
+            Some((_, LostMismatch)) => {
+                Some(LostApplied(int.truncate(100 + std.prop.below(mut s, 6))))
+            },
+            None => None,
+        }
+        if let Some(reply) = changed {
+            rows[r].reply = Some((ended[r], reply))
+            corrupted = true
+        }
+    }
+    LostCase(policy, rows: take rows, corrupted)
+}
+
+fn show_lost_case(c: LostCase, mut out: String) {
+    string.push(
+        mut out,
+        if c.policy == FreshTags {
+            "fresh"
+        } else {
+            "content"
+        },
+    )
+    for row in c.rows {
+        string.push(mut out, " [\(row.started)")
+        match row.call {
+            LostGet => string.push(mut out, " get"),
+            LostPut(Some(tag), body) => string.push(mut out, " put T\(tag) b\(body)"),
+            LostPut(None, body) => string.push(mut out, " put absent b\(body)"),
+        }
+        match row.reply {
+            None => string.push(mut out, " lost]"),
+            Some((ended, LostValue(Some((body, tag))))) => {
+                string.push(mut out, " -> b\(body) T\(tag) @\(ended)]")
+            },
+            Some((ended, LostValue(None))) => string.push(mut out, " -> empty @\(ended)]"),
+            Some((ended, LostApplied(tag))) => string.push(mut out, " -> T\(tag) @\(ended)]"),
+            Some((ended, LostMismatch)) => string.push(mut out, " -> mismatch @\(ended)]"),
+        }
+    }
+}
+
+fn check_lost_case(c: LostCase) -> Result[(), String] {
+    let verdict = lost_check(c.rows, c.policy, wide_bounds())
+    let Ok((take classed, classes)) = classify(c.rows) else {
+        return Error(string.from("generated history was malformed"))
+    }
+    let oracle = oracle_accepts(classed, classes, c.policy)
+    match verdict {
+        Accepted if oracle => (),
+        Rejected(_) if !oracle => (),
+        _ => return Error(string.from("checker and oracle disagree")),
+    }
+    if !c.corrupted && verdict != Accepted {
+        return Error(string.from("a real execution was rejected"))
+    }
+    for (steps, states) in [(1u64, 1u64), (30, 2), (300, 8), (3000, 64)] {
+        let tight = std.sim.lincheck.Bounds(steps, states, bytes: 1048576)
+        match lost_check(c.rows, c.policy, tight) {
+            Inconclusive(_) => (),
+            other if other == verdict => (),
+            _ => return Error(string.from("a tight budget changed the verdict")),
+        }
+    }
+    Ok(())
+}
+
+@test
+fn lost_put_checker_matches_exhaustive_oracle() -> Result[(), ()] {
+    let gen = std.prop.make(draw_lost_case, show_lost_case)
+    let mut config = std.prop.config()
+    config.seed = 4417
+    config.cases = 600
+    config.case_steps = 1000000000
+    config.case_bytes = 67108864
+    if let Error(_) = std.prop.check(config, take gen, check_lost_case) {
+        fail("lost-reply checker disagrees with the exhaustive oracle")
+    }
+    Ok(())
+}
+
+// Real local provider: lost replies are PUT replies the fixture discards
+// unread, so the checker sees only the call. The provider restarts on the
+// same directory between the lost PUTs and the reads that settle them.
+
+fn lost_fixture_get(
+    mut rows: List[LostRow[s3.ETag]],
+    time: Clock,
+    mut client: s3.Client,
+) -> Option[(u8, s3.ETag)] waits {
+    let deadline = s3.deadline_after_ms(client, 15000)
+    let started = host.mono_ns(time)
+    let (result, body) = s3.fetch(mut client, "lost", list.with_capacity(64), deadline)
+    let ended = host.mono_ns(time)
+    let value = match result {
+        Ok(meta) => {
+            assert(list.len(body) == 1 && meta.size == 1 && meta.etag.len > 0)
+            Some((body[0], meta.etag))
+        },
+        Error(NotFound) => None,
+        Error(_) => fail("lost-reply fixture: GET failed"),
+    }
+    list.push(mut rows, LostRow(started, call: LostGet, reply: Some((ended, LostValue(value)))))
+    value
+}
+
+// Returns the applied tag, or None for a mismatch or a discarded reply.
+fn lost_fixture_put(
+    mut rows: List[LostRow[s3.ETag]],
+    time: Clock,
+    mut client: s3.Client,
+    expect: Option[s3.ETag],
+    content: u8,
+    discard: bool,
+) -> Option[s3.ETag] waits {
+    let condition: s3.Precondition = match expect {
+        None => Absent,
+        Some(tag) => Match(tag),
+    }
+    let payload: Bytes = [content]
+    let deadline = s3.deadline_after_ms(client, 15000)
+    let started = host.mono_ns(time)
+    let Ok(
+        take pending,
+    ) = s3.store_if_issue(mut client, "lost", condition, take payload, deadline) else {
+        fail("lost-reply fixture: could not issue conditional PUT")
+    }
+    let (reply, _) = s3.store_if_finish(mut client, take pending)
+    let ended = host.mono_ns(time)
+    let call = LostPut(expect, content)
+    if discard {
+        list.push(mut rows, LostRow(started, call, reply: None))
+        return None
+    }
+    let (seen, tag) = match reply {
+        Ok(Applied(meta)) => (LostApplied(meta.etag), Some(meta.etag)),
+        Ok(Mismatch) => (LostMismatch, None),
+        Error(_) => fail("lost-reply fixture: no definite conditional PUT reply"),
+    }
+    list.push(mut rows, LostRow(started, call, reply: Some((ended, seen))))
+    tag
+}
+
+fn lost_fixture_server(
+    tasks: Tasks,
+    net: Net,
+    root: Dir,
+    clock: Clock,
+    random: Random,
+    take key: Secret[Bytes],
+) -> local_bucket.ServerHandle waits {
+    let cfg = local_bucket.default_config("lost-bucket", "us-east-1", "AKIALOST", take key)
+    result
+        .unwrap(local_bucket.start_server(
+        tasks,
+        net,
+        root,
+        clock,
+        random,
+        http_server_cfg(take cfg, 4),
+        std.net.localhost(0u16),
+    ))
+}
+
+fn lost_fixture_client(
+    net: Net,
+    tasks: Tasks,
+    clock: Clock,
+    random: Random,
+    server: local_bucket.ServerHandle,
+    take key: Secret[Bytes],
+) -> s3.Client waits {
+    let endpoint = local_bucket.server_endpoint(server)
+    http_make_client(
+        net,
+        tasks,
+        clock,
+        random,
+        endpoint,
+        "lost-bucket",
+        "",
+        "AKIALOST",
+        take key,
+        1,
+    )
+}
+
+@test
+fn provider_lost_reply_lincheck(
+    parent: Dir,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    net: Net,
+) -> Result[(), String] waits {
+    let mut name = string.with_capacity(host.TEMP_NAME_SPARE_BYTES)
+    let root = result.unwrap(host.mkdtemp(parent, mut name))
+    let key = http_seal("provider-lost-reply-key")
+    let mut rows: List[LostRow[s3.ETag]] = list.new()
+
+    let server = lost_fixture_server(tasks, net, root, clock, random, secret.share(key))
+    let mut a = lost_fixture_client(net, tasks, clock, random, server, secret.share(key))
+    let mut b = lost_fixture_client(net, tasks, clock, random, server, secret.share(key))
+    // initially empty -> lost PUT Absent b1 -> GET (b1, T) -> PUT Match(T) b2
+    let _ = lost_fixture_put(mut rows, clock, mut a, None, 1, true)
+    let Some((1, first)) = lost_fixture_get(mut rows, clock, mut b) else {
+        fail("lost-reply fixture: the lost PUT never landed")
+    }
+    let matching = list.len(rows)
+    let Some(second) = lost_fixture_put(mut rows, clock, mut a, Some(first), 2, false) else {
+        fail("lost-reply fixture: the matching PUT mismatched")
+    }
+    // A stale lost PUT, then a lost rewrite of the identical bytes b2.
+    let _ = lost_fixture_put(mut rows, clock, mut b, Some(first), 3, true)
+    let _ = lost_fixture_put(mut rows, clock, mut a, Some(second), 2, true)
+    let _ = take a
+    let _ = take b
+    result.unwrap(local_bucket.stop_server(take server))
+
+    let server = lost_fixture_server(tasks, net, root, clock, random, secret.share(key))
+    let mut c = lost_fixture_client(net, tasks, clock, random, server, secret.share(key))
+    let mut d = lost_fixture_client(net, tasks, clock, random, server, take key)
+    let Some((2, third)) = lost_fixture_get(mut rows, clock, mut c) else {
+        fail("lost-reply fixture: recovery lost the b2 rewrite")
+    }
+    assert(third != second)
+    assert(!option.is_some(lost_fixture_put(mut rows, clock, mut d, Some(second), 4, false)))
+    let Some(_) = lost_fixture_put(mut rows, clock, mut d, Some(third), 4, false) else {
+        fail("lost-reply fixture: PUT on the recovered tag mismatched")
+    }
+    let last = list.len(rows)
+    let Some((4, _)) = lost_fixture_get(mut rows, clock, mut c) else {
+        fail("lost-reply fixture: final GET missed b4")
+    }
+    let _ = take c
+    let _ = take d
+    result.unwrap(local_bucket.stop_server(take server))
+
+    assert(agreed(rows, FreshTags) == Accepted)
+    // Identical bytes b2 came back under a new tag: not content-addressed.
+    let Rejected(TagLaw(_)) = lost_check(rows, ContentTags, wide_bounds()) else {
+        fail("lost-reply fixture: content tags must refuse two tags for b2")
+    }
+    let mut refused = clone(rows)
+    if let Some((ended, _)) = refused[matching].reply {
+        refused[matching].reply = Some((ended, LostMismatch))
+    }
+    let Rejected(NoWitness(_)) = agreed(refused, FreshTags) else {
+        fail("lost-reply fixture: missed a mismatch after the GET saw the lost PUT")
+    }
+    let mut rolled = clone(rows)
+    if let Some((ended, _)) = rolled[last].reply {
+        rolled[last].reply = Some((ended, LostValue(Some((2, third)))))
+    }
+    let Rejected(NoWitness(_)) = agreed(rolled, FreshTags) else {
+        fail("lost-reply fixture: missed an acknowledged PUT rolled back")
+    }
+    Ok(())
+}
