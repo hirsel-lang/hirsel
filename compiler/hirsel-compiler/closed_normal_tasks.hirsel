@@ -1,5 +1,7 @@
 // Runtime calls transport work in declared places even for scalar
 // callbacks. A task and a failure's cause chain are distinct tokens.
+const CORES_TOKEN: u32 = 0xfffffff7
+
 const TASK_TOKEN: u32 = 0xfffffffd
 
 const SENDER_TOKEN: u32 = 0xfffffff9
@@ -217,14 +219,59 @@ fn task_signature(c: check.Checked, ids: Indices, mut p: Plan, key: Atom) -> Res
             index_v14(mut row, number_row(mut p.pointees, TASK_TOKEN))
         }
         ir.put_bytes(mut row, b"\x01\x00\x00\x09\x02\x00\x00\x09\x00\x00\x09")
-    } else if op == 0 {
-        ir.put_bytes(mut row, b"\x04\x00\x00\x09\x01\x01")
+    } else if op == 186 || op == 187 {
+        ir.put_bytes2(
+            mut row,
+            if op == 186 {
+                1u8
+            } else {
+                2u8
+            },
+            3,
+        )
+        let cores = number_row(mut p.pointees, CORES_TOKEN)
+        index_v14(mut row, cores)
+        ir.put_byte(mut row, 1u8)
+        if op == 186 {
+            ir.put_bytes(mut row, b"\x01\x00\x00\x08")
+        } else {
+            ir.put_bytes(mut row, b"\x00\x00\x08\x03\x01")
+            index_v14(mut row, cores)
+            ir.put_bytes(mut row, b"\x00\x00\x09\x00\x00\x09")
+        }
+    } else if spawn_op(op) {
+        ir.put_byte(
+            mut row,
+            if op == 188 {
+                5u8
+            } else {
+                4u8
+            },
+        )
+        ir.put_bytes(mut row, b"\x00\x00\x09\x01\x01")
         ir.put_bytes(mut row, normal_shape(c, ids, mut p, x, false)?)
         ir.put_bytes2(mut row, 2u8, 3)
         normal_pointer_ref(c, ids, mut p, mut row, callback, false)?
-        ir.put_bytes(mut row, b"\x01\x00\x00\x09\x02\x01")
+        ir.put_bytes(mut row, b"\x01\x00\x00\x09")
+        if op == 188 {
+            ir.put_byte(mut row, 3u8)
+            index_v14(mut row, number_row(mut p.pointees, CORES_TOKEN))
+            ir.put_byte(mut row, 1u8)
+        }
+        ir.put_bytes2(
+            mut row,
+            if op == 0 {
+                2u8
+            } else {
+                3u8
+            },
+            1,
+        )
         index_v14(mut row, number_row(mut p.pointees, TASK_TOKEN))
         ir.put_bytes3(mut row, 0u8, 0, 9)
+        if op != 0 {
+            ir.put_bytes3(mut row, 0u8, 0, 9)
+        }
     } else {
         ir.put_bytes2(mut row, 2u8, 3)
         index_v14(mut row, number_row(mut p.pointees, TASK_TOKEN))
@@ -300,11 +347,26 @@ fn task_op(m: source.syntax.Module, f: source.syntax.ExprId) -> Option[u8] {
         }
         return None
     }
+    if check.spelled(m, t, "cores") {
+        if check.spelled(m, n, "available") {
+            return Some(186u8)
+        }
+        if check.spelled(m, n, "split") {
+            return Some(187u8)
+        }
+        return None
+    }
     if !check.spelled(m, t, "task") {
         return None
     }
     if check.spelled(m, n, "spawn") || check.spelled(m, n, "try_spawn") {
         return Some(0u8)
+    }
+    if check.spelled(m, n, "spawn_unit") {
+        return Some(56u8)
+    }
+    if check.spelled(m, n, "spawn_unit_on") {
+        return Some(188u8)
     }
     if check.spelled(m, n, "join") {
         return Some(1u8)
@@ -324,6 +386,10 @@ fn task_op(m: source.syntax.Module, f: source.syntax.ExprId) -> Option[u8] {
     None
 }
 
+fn spawn_op(op: u8) -> bool {
+    op == 0 || op == 56 || op == 188
+}
+
 fn task_spawn(
     m: source.syntax.Module,
     c: check.Checked,
@@ -332,6 +398,7 @@ fn task_spawn(
     args: source.syntax.Range,
     ty: u32,
     output: u32,
+    operation: u8,
 ) -> Result[u32, Issue] {
     let (task, back) = match c.tys[int.widen(ty)] {
         types.ResultOf(ok: h, err: b) => (h, Some(b)),
@@ -344,8 +411,9 @@ fn task_spawn(
         return Error(Layout(ty))
     }
     let first = check.low(args)
-    let input = m.args[first + 2].value
-    let callback = m.args[first + 3].value
+    let budget_at = check.high(args) - 3
+    let input = m.args[budget_at + 1].value
+    let callback = m.args[budget_at + 2].value
     let xt = c.types[int.widen(input.index)]
     let ft = c.types[int.widen(callback.index)]
     let Some(code) = code_row(ids, ft) else {
@@ -354,7 +422,13 @@ fn task_spawn(
     let x = task_argument(m, c, ids, xt)?
     let r = task_argument(m, c, ids, result)?
     let tasks = expression(m, c, ids, mut w, m.args[first].value)?
-    let budget = expression(m, c, ids, mut w, m.args[first + 1].value)?
+    let cores = if operation == 188 {
+        let ptr = expression(m, c, ids, mut w, m.args[first + 1].value)?
+        Some(token_handle(mut w, ptr, CORES_TOKEN))
+    } else {
+        None
+    }
+    let budget = expression(m, c, ids, mut w, m.args[budget_at].value)?
     let value = expression(m, c, ids, mut w, input)?
     let function = expression(m, c, ids, mut w, callback)?
     step(mut w)
@@ -368,20 +442,36 @@ fn task_spawn(
         }
         home
     }
-    let Some(size) = types.logical_size(m, c.tys, c.field_ty, result) else {
-        return Error(Layout(result))
+    let mut inputs: List[(u8, u32)] = [(0u8, budget), (1u8, from), (0u8, function), (0u8, tasks)]
+    if let Some(pool) = cores {
+        ir.push(mut inputs, (0u8, pool))
     }
-    // The parent's reservation includes the task record and the cause cell.
-    let Some(total) = int.checked_add(size, 256u64 + 32u64) else {
-        return Error(Layout(result))
-    }
-    let overhead = literal(mut w, types.U64, total)?
-    let (price, overflow) = arithmetic(mut w, 0, budget, overhead, true)?
-    let requested = saturated_price(mut w, price, overflow)?
     let handle = pointer(mut w, TASK_TOKEN)
     let available = register(mut w, types.U64)?
-    task_header(mut w, 0, x, r, code, [(0u8, budget), (1u8, from), (0u8, function), (0u8, tasks)])
-    task_outputs(mut w, handle, available)
+    let requested = if operation == 0 {
+        let Some(size) = types.logical_size(m, c.tys, c.field_ty, result) else {
+            return Error(Layout(result))
+        }
+        // The parent's reservation includes the task record and the cause cell.
+        let Some(total) = int.checked_add(size, 256u64 + 32u64) else {
+            return Error(Layout(result))
+        }
+        let overhead = literal(mut w, types.U64, total)?
+        let (price, overflow) = arithmetic(mut w, 0, budget, overhead, true)?
+        let requested = saturated_price(mut w, price, overflow)?
+        task_header(mut w, operation, x, r, code, inputs)
+        task_outputs(mut w, handle, available)
+        requested
+    } else {
+        let need = register(mut w, types.U64)?
+        task_header(mut w, operation, x, r, code, inputs)
+        id(mut w, 3)
+        id(mut w, handle)
+        id(mut w, need)
+        id(mut w, available)
+        failure_edge(mut w)
+        need
+    }
     let null = pointer(mut w, TASK_TOKEN)
     op(mut w, 0)
     id(mut w, null)
@@ -452,9 +542,9 @@ fn set_case(mut w: Writer, at: u32, arm: u32) {
     id(mut w, arm)
 }
 
-fn task_handle(mut w: Writer, ptr: u32) -> u32 {
-    let slot = pointer_field(mut w, 1, ptr, 0, TASK_TOKEN)
-    let task = pointer(mut w, TASK_TOKEN)
+fn token_handle(mut w: Writer, ptr: u32, token: u32) -> u32 {
+    let slot = pointer_field(mut w, 1, ptr, 0, token)
+    let task = pointer(mut w, token)
     op(mut w, 12)
     id(mut w, task)
     id(mut w, slot)
@@ -490,14 +580,27 @@ fn task_control(
     code: u8,
 ) -> Result[u32, Issue] {
     let mut inputs: List[(u8, u32)] = ir.empty_list()
-    if code == 2 || code == 143 {
+    if code == 186 || code == 187 {
+        let ptr = expression(m, c, ids, mut w, check.arg(m, args, 0).value)?
+        let pool = token_handle(mut w, ptr, CORES_TOKEN)
+        ir.push(mut inputs, (0u8, pool))
+        if code == 186 {
+            step(mut w)
+            let count = register(mut w, types.U32)?
+            task_header(mut w, code, check.NONE, check.NONE, check.NONE, inputs)
+            id(mut w, 1)
+            id(mut w, count)
+            byte(mut w, 0)
+            return Ok(count)
+        }
+    } else if code == 2 || code == 143 {
         let input = check.arg(m, args, 0).value
         let h = c.types[int.widen(input.index)]
         if !task_type(c, h) {
             return Error(Layout(h))
         }
         let ptr = expression(m, c, ids, mut w, input)?
-        ir.push(mut inputs, (0u8, task_handle(mut w, ptr)))
+        ir.push(mut inputs, (0u8, token_handle(mut w, ptr, TASK_TOKEN)))
     }
     if code == 2 {
         step(mut w)
@@ -509,17 +612,32 @@ fn task_control(
     let Some(layout) = declared(c, ids, ty) else {
         return Error(Layout(ty))
     }
-    let requested = expression(m, c, ids, mut w, m.args[check.high(args) - 1].value)?
-    ir.push(mut inputs, (0u8, requested))
+    let amount = expression(m, c, ids, mut w, m.args[check.high(args) - 1].value)?
+    ir.push(mut inputs, (0u8, amount))
     step(mut w)
-    let admitted = register(mut w, types.U64)?
     let available = register(mut w, types.U64)?
-    task_header(mut w, code, check.NONE, check.NONE, check.NONE, inputs)
-    id(mut w, 2)
-    id(mut w, admitted)
+    let (admitted, requested, zero) = if code == 187 {
+        let child = pointer(mut w, CORES_TOKEN)
+        let need = register(mut w, types.U64)?
+        let null = pointer(mut w, CORES_TOKEN)
+        op(mut w, 0)
+        id(mut w, null)
+        operand_bits(mut w, 0)
+        task_header(mut w, code, check.NONE, check.NONE, check.NONE, inputs)
+        id(mut w, 3)
+        id(mut w, child)
+        id(mut w, need)
+        (child, need, null)
+    } else {
+        let granted = register(mut w, types.U64)?
+        let zero = literal(mut w, types.U64, 0)?
+        task_header(mut w, code, check.NONE, check.NONE, check.NONE, inputs)
+        id(mut w, 2)
+        id(mut w, granted)
+        (granted, amount, zero)
+    }
     id(mut w, available)
     byte(mut w, 0)
-    let zero = literal(mut w, types.U64, 0)?
     let got = binary(mut w, source.syntax.NE, types.U64, admitted, zero)?
     let dst = if output == check.NONE {
         declared_slot(mut w, layout.row, layout.size)
@@ -532,6 +650,10 @@ fn task_control(
     split(mut w, got, ok, refused)
     start(mut w, ok, 0)
     set_case(mut w, dst, 0)
+    if code == 187 {
+        let field = pointer_case(mut w, dst, 0, CORES_TOKEN)
+        write(mut w, field, admitted)
+    }
     end(mut w, 64)
     edge(mut w, done)
     start(mut w, refused, 0)
@@ -577,7 +699,7 @@ fn task_join(
     let r = task_argument(m, c, ids, t)?
     let ptr = expression(m, c, ids, mut w, input)?
     step(mut w)
-    let task = task_handle(mut w, ptr)
+    let task = token_handle(mut w, ptr, TASK_TOKEN)
     let size = if let Some(shape) = declared(c, ids, t) {
         shape.size
     } else {
@@ -731,6 +853,9 @@ fn task_owner(m: source.syntax.Module, c: check.Checked, t: u32) -> bool {
         }
     }
     if let types.ResultOf(ok: inner, err: h) = c.tys[int.widen(t)] {
+        if inner == types.CORES && h == types.CAPACITY {
+            return true
+        }
         if task_type(c, h) && join_type(m, c, inner) {
             return true
         }

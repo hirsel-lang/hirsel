@@ -20,6 +20,7 @@ fn hostable_test(c: check.Checked, row: u32) -> bool {
             continue
         }
         if ty != types.TASKS
+            && ty != types.CORES
             && ty != types.DIR
             && ty != types.EXEC
             && ty != types.COMPILER
@@ -93,7 +94,8 @@ pub fn task_root(c: check.Checked) -> bool {
 }
 
 pub fn requires_scope(ty: u32) -> bool {
-    ty == types.NET
+    ty == types.CORES
+        || ty == types.NET
         || ty == types.SECRET_BYTES_GRANT
         || ty == types.CRED
         || ty == types.TELEMETRY
@@ -127,6 +129,7 @@ pub fn provider_scope(c: check.Checked) -> bool {
         || c.fault_runtime
         || option.is_some(c.exec_helper)
         || c.served.key_ops
+        || entry_takes(c, types.CORES)
         || (c.served.sleep || c.served.clock) && entry_takes(c, types.CLOCK)
         || c.served.random && entry_takes(c, types.RANDOM)
         || c.served.process && entry_takes(c, types.PROCESS)
@@ -487,10 +490,12 @@ fn spawn_task(
     ty: u32,
     name: String,
 ) -> Result[Values, String] {
-    let unit = name == "spawn_unit"
+    let dedicated = name == "spawn_unit_on"
+    let unit = dedicated || name == "spawn_unit"
     let attempt = name != "spawn"
     let first = check.low(args)
-    let callback = m.args[first + 3].value
+    let budget_at = check.high(args) - 3
+    let callback = m.args[budget_at + 2].value
     let at: u64 = int.widen(callback.index)
     let direct = c.kind[at] == check.FUNCTION_VALUE || c.kind[at] == check.CLOSURE
     let targets: List[u64] = if c.kind[at] == check.FUNCTION_VALUE {
@@ -504,7 +509,7 @@ fn spawn_task(
         }
         callable_targets(m, c, ft, true)
     }
-    let input_ty = type_at(c, m.args[first + 2].value)
+    let input_ty = type_at(c, m.args[budget_at + 1].value)
     for f in targets {
         let sig = view c.signatures[f]
         let lifted = f >= list.len(m.functions)
@@ -526,8 +531,13 @@ fn spawn_task(
         }
     }
     let grant = one(sub(m, c, mut l, m.args[first].value)?)
-    let budget = one(sub(m, c, mut l, m.args[first + 1].value)?)
-    let Some(take input) = value_at(m, c, mut l, m.args[first + 2].value, MOVE)? else {
+    let cores = if dedicated {
+        Some(one(sub(m, c, mut l, m.args[first + 1].value)?))
+    } else {
+        None
+    }
+    let budget = one(sub(m, c, mut l, m.args[budget_at].value)?)
+    let Some(take input) = value_at(m, c, mut l, m.args[budget_at + 1].value, MOVE)? else {
         return Ok(None)
     }
     if l.cur == None {
@@ -625,8 +635,21 @@ fn spawn_task(
         store_words(mut l, entry, 0, [body, zero])
         unit_cross(mut l, entry, 10, input_plan)
         unit_cross(mut l, entry, 15, result_plan)
-        let out = scratch_words(mut l, 4)
-        let _ = runtime(mut l, "task_spawn_unit", [out, grant, budget, data, entry, site], 0, true)
+        let out = if let Some(pool) = cores {
+            let request = scratch_words(mut l, 4)
+            store_words(mut l, request, 0, [grant, budget, data, entry])
+            tls_io(mut l, "cores_io", 249, 3, pool, request, site)
+        } else {
+            let ptr = scratch_words(mut l, 4)
+            let _ = runtime(
+                mut l,
+                "task_spawn_unit",
+                [ptr, grant, budget, data, entry, site],
+                0,
+                true,
+            )
+            ptr
+        }
         let reply = read_words(mut l, out, 0, 3)
         [reply[0], reply[2], reply[1]]
     } else {
@@ -1576,8 +1599,23 @@ fn try_task_or_channel_call(
     if l.program.network_run && check.spelled(m, t, "secret") {
         return live_operation(m, c, mut l, false, name, args, ty)
     }
+    if check.spelled(m, t, "cores") {
+        let handle = one(sub(m, c, mut l, check.arg(m, args, 0).value)?)
+        let site = task_site(mut l)
+        let zero = constant(mut l, 0)
+        if name == "available" {
+            let out = tls_io(mut l, "cores_io", 249, 0, handle, zero, site)
+            return Ok(Some(Some([read_word(mut l, out, 0)])))
+        }
+        let count = one(sub(m, c, mut l, check.arg(m, args, 1).value)?)
+        let out = tls_io(mut l, "cores_io", 249, 1, handle, count, site)
+        let got = read_words(mut l, out, 0, 3)
+        let failed = compare(mut l, ir.Eq, types.U64, got[0], zero)
+        let first = select(mut l, failed, got[1], got[0])
+        return Ok(Some(Some([failed, first, select(mut l, failed, got[2], zero)])))
+    }
     if check.spelled(m, t, "task") {
-        if name == "spawn" || name == "try_spawn" || name == "spawn_unit" {
+        if check.listed(" spawn try_spawn spawn_unit spawn_unit_on ", name) {
             return Ok(Some(spawn_task(m, c, mut l, e, args, ty, name)?))
         }
         if name == "join" || name == "try_join" {

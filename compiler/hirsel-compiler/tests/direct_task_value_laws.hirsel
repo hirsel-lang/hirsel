@@ -177,3 +177,255 @@ fn a_never_payload_read_ends_its_arm() {
     let mut vm = rn_vm()
     assert(rn_body(mut vm, bodies, f, [5]) == Some([1u64, 5u64]))
 }
+
+fn rn_scheduler(mut vm: RnVm, b: ir.Body, r: ir.Range, args: List[u64]) -> Option[List[u64]] {
+    if ir.spelled(b, r, "wait_until") {
+        assert(args == [43u64])
+        return Some([vm.refusal])
+    }
+    if ir.spelled(b, r, "task_host_wait_until") {
+        let input = args[0]
+        assert(rn_load(vm, input) == 248 && rn_load(vm, input + 24) == 0)
+        let clock = rn_load(vm, input + 8)
+        let deadline = rn_load(vm, input + 16)
+        let (now, code) = option.unwrap_or(option.copied(map.get(vm.files, clock)), (0u64, 1u64))
+        if code == 0 && deadline > now {
+            map.insert(mut vm.files, clock, (deadline, 0))
+        }
+        rn_store(mut vm, args[1] + 8, code)
+        return Some([])
+    }
+    if !ir.spelled(b, r, "task_cores_io") {
+        return None
+    }
+    let input = args[0]
+    let out = args[1]
+    assert(rn_load(vm, input) == 249 && rn_load(vm, input + 8) == 19)
+    let room = vm.room
+    let operand = rn_load(vm, input + 16)
+    match rn_load(vm, input + 24) {
+        0 => {
+            assert(operand == 0)
+            rn_store(mut vm, out, room)
+        },
+        1 => {
+            assert(operand == 2)
+            rn_store(mut vm, out, 0)
+            rn_store(mut vm, out + 8, operand)
+            rn_store(mut vm, out + 16, room)
+        },
+        3 => {
+            assert(rn_load(vm, operand) == 17 && rn_load(vm, operand + 8) == 4096)
+            let data = rn_load(vm, operand + 16)
+            assert(rn_load(vm, data) == 4096 && rn_load(vm, data + 8) == 32)
+            let entry = rn_load(vm, operand + 24)
+            assert(rn_load(vm, entry) != 0 && rn_load(vm, entry + 8) == 0)
+            rn_store(mut vm, out, 0)
+            rn_store(mut vm, out + 8, 1)
+            rn_store(mut vm, out + 16, 0)
+        },
+        _ => fail("unexpected Cores operation"),
+    }
+    Some([])
+}
+
+fn dedicated_source() -> String {
+    #|fn work(take x: u64) -> u64 { x + 1 }
+    #|fn launch(t: Tasks, c: Cores) -> Result[Task[u64], (Capacity, u64)] {
+    #|    task.spawn_unit_on(t, c, bytes 4096, 32u64, work)
+    #|}
+    #|fn split(c: Cores) -> Result[Cores, Capacity] { cores.split(c, 2) }
+    #|fn available(c: Cores) -> u32 { cores.available(c) }
+    #|pub fn main(t: Tasks, c: Cores) -> Result[(), Exit] waits {
+    #|    let before = available(c)
+    #|    let Error(cap) = split(c) else { fail("unexpected split") }
+    #|    assert(cap.requested == 2)
+    #|    if let Ok(take child) = launch(t, c) {
+    #|        assert(available(c) == 0)
+    #|        assert(result.unwrap(task.join(take child)) == 33)
+    #|    }
+    #|    assert(available(c) == before)
+    #|    Ok(())
+    #|}
+    #|
+}
+
+@test
+fn dedicated_launch_preserves_zero_and_binds_the_requested_count() {
+    for invalid in ["Cores", "Cores=", "Cores=-1", "Cores=1x", "Cores=4294967296"] {
+        assert(option.is_none(native.grant(invalid)))
+    }
+    let source = dedicated_source()
+    assert(
+        checked(swap(source, "bytes 4096", "4096"))
+            == Error("argument and parameter differ in `bytes` mark"),
+    )
+    assert(
+        checked(swap(source, "t, c, bytes", "t, t, bytes")) == Error("expected Cores, found Tasks"),
+    )
+    let base =
+        "pkg_v1.Package(name: \"local/demo\", version: \"1.0.0\", min_hirsel: \"0.6.0\", charge: ChargeV1, sources: [(\"main.hirsel\", \"main\")], dependencies: [], program: Some(Program(grants: Some([Tasks, "
+    for n in [0u64, 1u64] {
+        let mut raw: Bytes = []
+        capture_record(mut raw, "hirsel.hdata", "\(base)Cores(\(n))]))))")
+        capture_record(mut raw, "main.hirsel", source)
+        let input = result.unwrap(check.member_input(raw, ".", b""))
+        let mut next = check.source_reads(false)
+        let mut m = result
+            .unwrap(check.read_member(input, 1048576, check.source_reads(false), mut next))
+        let entry = result.unwrap(check.member_entry(input, m, false))
+        let c = match check.check_entry(mut m, Some(take entry)) {
+            Ok(take c) => take c,
+            Error(r) => fail(r.message),
+        }
+        let grants = result.unwrap(native.manifest_grants(m, c, input.dirs, input.net, None))
+        assert(list.len(grants) == 2 && grants[1].kind == types.CORES && grants[1].value == "\(n)")
+        let mut session = native.session()
+        assert(
+            native.standalone_link(mut session, m, c, list.slice(grants, 0, 1))
+                == Error("entry capability requires a matching grant"),
+        )
+        assert(option.is_none(native.checked_link(session)))
+        let data = match native.standalone_link(mut session, m, c, grants) {
+            Ok(take data) => take data,
+            Error(why) => fail(why),
+        }
+        let at = 8 + list.len(c.statics)
+        assert(list.word_le::[u64](data, at + 40) == 0x800200)
+        assert(list.word_le::[u64](data, at + 304) == n + 1)
+        let req = list.word_le::[u64](data, at + 56) - check.STATIC
+        assert(list.word_le::[u64](data, at + req + 16) == 23)
+    }
+    for bad in ["Cores(1), Cores(2)", "Cores(4294967296)", "Cores()"] {
+        let mut raw: Bytes = []
+        capture_record(mut raw, "hirsel.hdata", "\(base)\(bad)]))))")
+        capture_record(mut raw, "main.hirsel", source)
+        assert(!result.is_ok(check.member_input(raw, ".", b"")))
+    }
+}
+
+@test
+fn direct_dedicated_spawn_returns_the_input_and_exact_refusal() {
+    let (m, c, bodies) = wf_lower(dedicated_source())
+    let launch = wf_fn_index(m, "launch")
+    let b = view bodies[launch]
+    assert(calls_runtime(b, "task_cores_io") && has_const(b, 249))
+    assert(!calls_runtime(b, "task_spawn") && !calls_runtime(b, "task_spawn_unit"))
+    wf_verify_direct(b)
+    let mut vm = rn_vm()
+    vm.room = 1
+    assert(rn_body(mut vm, bodies, wf_fn_index(m, "available"), [19]) == Some([1u64]))
+    let out = rn_alloc(mut vm, 32)
+    assert(rn_body(mut vm, bodies, wf_fn_index(m, "split"), [out, 19]) == Some([]))
+    assert(rn_load(vm, out) == 1 && rn_load(vm, out + 8) == 2 && rn_load(vm, out + 16) == 1)
+    vm.room = 0
+    assert(rn_body(mut vm, bodies, launch, [out, 17, 19]) == Some([]))
+    assert(rn_load(vm, out) == 1 && rn_load(vm, out + 8) == 1)
+    assert(rn_load(vm, out + 16) == 0 && rn_load(vm, out + 24) == 32)
+    rn_free(mut vm, out)
+    let grants: List[
+        native.Grant,
+    ] = [option.unwrap(native.grant("Tasks")), option.unwrap(native.grant("Cores=1"))]
+    for target in [member.X86_64Linux, member.Aarch64Linux] {
+        let mut session = native.session()
+        if let Error(why) = native.standalone_target(mut session, m, c, grants, target) {
+            fail(why)
+        }
+        let Some(link) = native.checked_link(session) else {
+            fail("missing scheduler link")
+        }
+        assert(native.needs_task_op(link, "task_cores_io"))
+        let mut found = false
+        for (_, name) in result.unwrap(native.task_imports(link, true)) {
+            if name == "hirsel_core_host_io" {
+                found = true
+            }
+            assert(name != "hirsel_core_spawn" && name != "hirsel_core_spawn_unit")
+        }
+        assert(found)
+    }
+}
+
+fn wait_probe() -> String {
+    #|fn probe(c: Clock, at: u64) -> u64 waits {
+    #|    match host.wait_until(c, at) { Ok(()) => 31, Error(Aborted()) => 47 }
+    #|}
+    #|
+}
+
+@test
+fn direct_provided_wait_uses_the_designated_clock_and_aborts_without_advancing() {
+    for params in ["", "t: Tasks"] {
+        let source = "\(wait_probe())pub fn main(\(params)) -> Result[(), Exit] waits { let (v, h) = provide.clock(17, 23); let _ = probe(v, 43); Ok(()) }\n"
+        let (m, c, bodies) = wf_lower(source)
+        assert(lower.task_root(c))
+        let f = wf_fn_index(m, "probe")
+        let b = view bodies[f]
+        assert(calls_runtime(b, "task_host_wait_until") && has_const(b, 248))
+        assert(!calls_runtime(b, "wait_until") && !calls_runtime(b, "mono_ns"))
+        assert(calls_runtime(bodies[wf_fn_index(m, "main")], "task_provide_clock"))
+        let mut vm = rn_vm()
+        map.insert(mut vm.files, 12, (17, 0))
+        map.insert(mut vm.files, 13, (19, 7))
+        assert(rn_body(mut vm, bodies, f, [12, 43]) == Some([31u64]))
+        assert(rn_body(mut vm, bodies, f, [12, 9]) == Some([31u64]))
+        assert(rn_body(mut vm, bodies, f, [13, 61]) == Some([47u64]))
+        assert(option.copied(map.get(vm.files, 12)) == Some((43u64, 0u64)))
+        assert(option.copied(map.get(vm.files, 13)) == Some((19u64, 7u64)))
+        assert(rn_body(mut vm, bodies, f, [14, 43]) == None)
+        let mut session = native.session()
+        let mut grants: List[native.Grant] = []
+        if params != "" {
+            list.push(mut grants, option.unwrap(native.grant("Tasks")))
+        }
+        if let Error(why) = native.standalone_link(mut session, m, c, grants) {
+            fail(why)
+        }
+        let Some(link) = native.checked_link(session) else {
+            fail("missing clock link")
+        }
+        assert(native.needs_task_op(link, "task_host_wait_until"))
+    }
+}
+
+@test
+fn direct_descriptor_wait_reads_its_result_and_task_wait_uses_a_registry() {
+    for extra in ["", ", t: Tasks"] {
+        let source = "\(wait_probe())pub fn main(c: Clock\(extra)) -> Result[(), Exit] waits { let _ = probe(c, 43); Ok(()) }\n"
+        let (m, c, bodies) = wf_lower(source)
+        let f = wf_fn_index(m, "probe")
+        if extra != "" {
+            assert(lower.scoped_root(c) && calls_runtime(bodies[f], "task_host_wait_until"))
+            continue
+        }
+        assert(!lower.scoped_root(c) && calls_runtime(bodies[f], "wait_until"))
+        let mut vm = rn_vm()
+        assert(rn_body(mut vm, bodies, f, [0, 43]) == Some([31u64]))
+        vm.refusal = 7
+        assert(rn_body(mut vm, bodies, f, [0, 43]) == Some([47u64]))
+    }
+}
+
+@test
+fn packed_program_lowers_dedicated_and_ordinary_unit_rows_and_wait() {
+    let spawn =
+        #|fn work(take x: u64) -> u64 { x }
+        #|fn main(t: Tasks, c: Cores) {
+        #|    let _ = cores.available(c)
+        #|    let _ = cores.split(c, 2)
+        #|    let _ = task.spawn_unit(t, bytes 32, 1u64, work)
+        #|    let _ = task.spawn_unit_on(t, c, bytes 32, 1u64, work)
+        #|}
+        #|
+    let wait = "fn main(c: Clock) waits { let _ = host.wait_until(c, host.mono_ns(c)) }\n"
+    for src in [wait, spawn] {
+        let mut m = inc_read_units([("std.float", ""), ("guest", clone(src))])
+        let c = match check.check(mut m) {
+            Ok(take c) => take c,
+            Error(r) => fail(r.message),
+        }
+        if let Error(why) = closed.normalized_program(m, c, option.unwrap(c.entry)) {
+            fail(why)
+        }
+    }
+}
