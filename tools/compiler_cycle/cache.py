@@ -100,7 +100,8 @@ def find_hirsel_seed(root: Path = ROOT) -> Path:
 
 
 def stage_hirsel(target: Path, *, root: Path, seed: Path, tasks_shell: bytes | None = None,
-                 launcher_shell: bytes | None = None, exec_runtime: tuple[bytes, bytes] | None = None) -> None:
+                 launcher_shell: bytes | None = None, exec_runtime: tuple[bytes, bytes] | None = None,
+                 place_client: bytes | None = None) -> None:
     out_rel = str(target.resolve().relative_to(root.resolve()))
     cmd = [str(seed), "self-host", "stage", "--out", out_rel, "--no-refresh-units"]
     with ExitStack() as staging:
@@ -117,6 +118,8 @@ def stage_hirsel(target: Path, *, root: Path, seed: Path, tasks_shell: bytes | N
             cmd.extend(["--launcher-shell", local(launcher_shell), sha256_bytes(launcher_shell)])
         if exec_runtime is not None:
             cmd.extend(["--exec-shell", local(exec_runtime[0]), local(exec_runtime[1])])
+        if place_client is not None:
+            cmd.extend(["--place-client", local(place_client)])
 
         profiler = (target == native_cli_dir(root) and (root / "tools/prof/build.sh").is_file()
                     and sys.platform == "linux" and platform.machine() == "x86_64")
@@ -147,6 +150,9 @@ def stage_hirsel(target: Path, *, root: Path, seed: Path, tasks_shell: bytes | N
         if (record.get("launcher_shell_digest") != digest
                 or sha256_bytes(_read_regular_nofollow(target / "toolchain/launcher-shell", max_bytes=64 << 20)) != digest):
             raise Refused("staged launcher shell does not match the requested shell and record.json")
+    if place_client is not None and sha256_bytes(_read_regular_nofollow(
+            target / "toolchain/libexec/hirsel/place-client", max_bytes=256 << 20)) != sha256_bytes(place_client):
+        raise Refused("staged Place client does not match the requested image")
     # The driver pins the Exec shell and helper; the files must be the ones supplied.
     if exec_runtime is not None and _staged_exec_runtime(target) != exec_runtime:
         raise Refused("staged Exec shell and helper do not match the requested runtime")
@@ -210,6 +216,33 @@ def build_direct_shells(cli: Path, root: Path = ROOT) -> tuple[bytes, tuple[byte
         step("Exec helper build", ["bash", "runtime/hirsel-exec-helper/build.sh", work, str(out / "helpers"), ""])
         helper = _read_regular_nofollow(out / "helpers/linux-x86_64/hirsel-exec-helper", max_bytes=64 << 20)
         return tasks, (exec_shell, helper)
+
+
+def build_place_client(cli: Path, root: Path = ROOT) -> bytes:
+    """Build the Linux x86-64 Place client that `hirsel call` and `hirsel mcp` launch, with `cli`.
+
+    It holds no Dir. The launcher replaces its 21 placeholder Net rows and its credential Env per run."""
+    rows = ";".join(["Connect 192.0.2.1/32 1-1"] * 21)
+    grants = ["Stdin", "Stdout", "Stderr", "Clock", "Random", "Tasks", f"Net={rows}", "Env=HIRSEL_PLACE_CREDENTIAL"]
+    store = str(root / "core/vendor")
+    with tempfile.TemporaryDirectory(prefix="place-client-") as work:
+        base = Path(work)
+        shutil.copytree(root / "tools/distribution/stage", base / "stage")
+        (base / "ws").mkdir()
+        steps = (
+            (base, [str(cli), "build", "stage", "--frozen", "--dir", str(root), "--dir", str(base / "ws"),
+                    "--grant", "Stdout", "--grant", "Stderr", "-o", "project"]),
+            (base, [str(base / "project"), "place-client"]),
+            (base / "ws", [str(cli), "lock", ".", "--package-store", store, "--offline"]),
+            (base / "ws", [str(cli), "build", "place-client", "--package-store", store, "--frozen",
+                           "--entry", "local/place_client@1/main/main", "--set", "build.root_limit=536870912",
+                           *(w for g in grants for w in ("--grant", g)), "-o", "place-client.elf"]),
+        )
+        for cwd, step in steps:
+            proc = subprocess.run(step, cwd=cwd, capture_output=True, text=True)
+            if proc.returncode:
+                raise Refused(f"Place client build failed: {proc.stderr.strip()}")
+        return _read_regular_nofollow(base / "ws/place-client.elf", max_bytes=256 << 20)
 
 
 def build_launcher_shell(cli: Path, root: Path = ROOT) -> bytes:
@@ -294,6 +327,7 @@ def stage_shell_kit(dest: Path, *, root: Path = ROOT, seed: Path) -> None:
 
     On Linux x86-64 the launcher, Tasks and Exec shells and the Exec helper are linked with the staged CLI
     and recorded beside the kit, which reuses them while its record matches this checkout's shell sources.
+    The CLI staged with those shells then builds the pinned Place client, and a last restage adds it.
     Other hosts link the Tasks shell and keep the seed's launcher."""
     inputs = shell_inputs_fingerprint(root)
     linux_x86 = sys.platform == "linux" and platform.machine() == "x86_64"
@@ -301,27 +335,37 @@ def stage_shell_kit(dest: Path, *, root: Path = ROOT, seed: Path) -> None:
     linked = _linked_shells(dest, inputs) if linux_x86 else None
     stage_hirsel(dest, root=root, seed=seed)
     cli = dest / "hirsel"
+    shells = None
     if linked is not None:
         launcher, tasks, exec_runtime = linked
         try:
-            return stage_hirsel(dest, root=root, tasks_shell=tasks, launcher_shell=launcher,
-                                exec_runtime=exec_runtime, seed=cli)
+            stage_hirsel(dest, root=root, tasks_shell=tasks, launcher_shell=launcher,
+                         exec_runtime=exec_runtime, seed=cli)
+            shells = linked
         except Refused as exc:
             if "invalid --tasks-shell: standalone.read_shell refused" not in str(exc):
                 raise
-    (dest / SHELL_INPUTS).unlink(missing_ok=True)
-    (dest / "toolchain/tasks-shell").unlink(missing_ok=True)
-    _drop_exec_runtime(dest)
+    if shells is None:
+        (dest / SHELL_INPUTS).unlink(missing_ok=True)
+        (dest / "toolchain/tasks-shell").unlink(missing_ok=True)
+        _drop_exec_runtime(dest)
+        if linux_x86:
+            launcher = build_launcher_shell(cli, root)
+            tasks, exec_runtime = build_direct_shells(cli, root)
+        else:
+            launcher, exec_runtime = None, None
+            tasks = build_tasks_shell(cli, root)
+        stage_hirsel(dest, root=root, tasks_shell=tasks, launcher_shell=launcher, exec_runtime=exec_runtime,
+                     seed=cli)
+        staged = _read_regular_nofollow(dest / "toolchain/launcher-shell", max_bytes=64 << 20)
+        atomic_write_bytes(dest / SHELL_INPUTS, canonical_json(_shell_record(inputs, staged, tasks, exec_runtime)),
+                           mode=0o400)
+        shells = (launcher, tasks, exec_runtime)
     if linux_x86:
-        launcher = build_launcher_shell(cli, root)
-        tasks, exec_runtime = build_direct_shells(cli, root)
-    else:
-        launcher, exec_runtime = None, None
-        tasks = build_tasks_shell(cli, root)
-    stage_hirsel(dest, root=root, tasks_shell=tasks, launcher_shell=launcher, exec_runtime=exec_runtime, seed=cli)
-    staged = _read_regular_nofollow(dest / "toolchain/launcher-shell", max_bytes=64 << 20)
-    atomic_write_bytes(dest / SHELL_INPUTS, canonical_json(_shell_record(inputs, staged, tasks, exec_runtime)),
-                       mode=0o400)
+        # Rebuilt every time: the client's sources span the compiler, Runner and network trees.
+        launcher, tasks, exec_runtime = shells
+        stage_hirsel(dest, root=root, tasks_shell=tasks, launcher_shell=launcher, exec_runtime=exec_runtime,
+                     place_client=build_place_client(cli, root), seed=cli)
 
 
 def stage_config_export() -> Path:
