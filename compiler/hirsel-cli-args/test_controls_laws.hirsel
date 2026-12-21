@@ -148,6 +148,7 @@ fn sim_controls_reach_the_child_and_replay_owns_its_schedule() -> Result[(), ()]
         strategy: Some("pct2"),
         replay: None,
         capture: None,
+        until: None,
     )
     assert(
         test_controls.sim_env(plain, Some(9))
@@ -162,10 +163,15 @@ fn sim_controls_reach_the_child_and_replay_owns_its_schedule() -> Result[(), ()]
         strategy: None,
         replay: Some(clone(replay)),
         capture: Some("c.json"),
+        until: Some(5000000000),
     )
     let words: List[
         String,
-    ] = ["HIRSEL_TEST_SIM_REPLAY=\(token())", "HIRSEL_TEST_SIM_CAPTURE=c.json"]
+    ] = [
+        "HIRSEL_TEST_SIM_REPLAY=\(token())",
+        "HIRSEL_TEST_SIM_UNTIL_NS=5000000000",
+        "HIRSEL_TEST_SIM_CAPTURE=c.json",
+    ]
     assert(test_controls.sim_env(replayed, None) == Ok(clone(words)))
     assert(test_controls.sim_env(replayed, Some(0xfeedfacecafe0042)) == Ok(words))
     assert(result.is_err(test_controls.sim_env(replayed, Some(1))))
@@ -174,6 +180,7 @@ fn sim_controls_reach_the_child_and_replay_owns_its_schedule() -> Result[(), ()]
         strategy: None,
         replay: Some(replay),
         capture: None,
+        until: None,
     )
     assert(result.is_err(test_controls.sim_env(skewed, None)))
     assert(
@@ -188,6 +195,32 @@ fn sim_controls_reach_the_child_and_replay_owns_its_schedule() -> Result[(), ()]
 }
 
 @test
+fn sim_until_scales_each_unit_and_refuses_overflow() {
+    assert(test_controls.sim_until("5s") == Ok(5000000000))
+    assert(test_controls.sim_until("500ms") == Ok(500000000))
+    assert(test_controls.sim_until("100us") == Ok(100000))
+    assert(test_controls.sim_until("1000ns") == Ok(1000))
+    assert(test_controls.sim_until("0ns") == Ok(0))
+    assert(test_controls.sim_until("18446744073709551615ns") == Ok(18446744073709551615))
+    // 2^64 ns is 18446744073.709551616 s.
+    assert(test_controls.sim_until("18446744073s") == Ok(18446744073000000000))
+    for bad in [
+        "18446744074s",
+        "18446744073709551616ns",
+        "5",
+        "s",
+        "5 s",
+        "1.5s",
+        "5S",
+        "-1s",
+        "5m",
+        "",
+    ] {
+        assert(result.is_err(test_controls.sim_until(bad)))
+    }
+}
+
+@test
 fn a_replay_runs_only_against_the_sealed_image_its_token_names() -> Result[(), ()] {
     // SHA-256("abc") begins ba7816bf8f01cfea; SHA-256("abd") begins a52d159f262b2c6d.
     let token = "hsim1:ba7816bf8f01cfea:feedfacecafe0042:bounded:aeaa"
@@ -197,6 +230,7 @@ fn a_replay_runs_only_against_the_sealed_image_its_token_names() -> Result[(), (
         strategy: None,
         replay: Some(replay),
         capture: None,
+        until: None,
     ))
     assert(test_controls.replay_refusal(sim, digest(b"abc"), false) == None)
     let Some(why) = test_controls.replay_refusal(sim, digest(b"abd"), false) else {
@@ -302,4 +336,136 @@ fn only_a_whole_report_of_a_reused_epoll_slot_passes_a_reactor_run() {
         assert(result.is_err(test_controls.reactor_platform(triple)))
     }
     assert(result.is_err(test_controls.reactor_kind("kqueue")))
+}
+
+const TRACE: String = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+const EVIDENCE: String = "v1:fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
+
+// A capture as the runtime writes it, with `outcome` holding everything from the
+// outcome key up to script_matched.
+fn capture(evidence: String, outcome: String) -> Bytes {
+    let text = "{\"root_seed\":0,\"strategy\":\"random\",\"skew_mode\":\"none\",\"trace_digest\":\"\(TRACE)\",\"provider_evidence_digest\":\"\(evidence)\",\"preemptions\":0,\"now_world_ns\":4000000000,\"step_count\":4,\"decisions_len\":0,\(outcome),\"script_matched\":true,\"sparse_overrides\":[],\"skew_events\":[],\"ran_units\":[0],\"ran_tasks\":[[0,0],[0,1]],\"unrun_units\":[],\"unrun_tasks\":[[0,2]],\"interleaving\":[\"run 0 at 0\"]}"
+    clone(string.as_bytes(text))
+}
+
+const TIMER_CUT: String =
+    "\"outcome\":\"horizon_exceeded\",\"horizon_ns\":5000000000,\"next_timer_ns\":6000000000,\"last_progress\":{\"step\":4,\"elapsed_ns\":4000000000,\"summary\":\"before timer advance\"}"
+
+fn exited(status: u8) -> evaluator.test_report.TestResult {
+    evaluator.test_report.TestResult(
+        models: [],
+        witnessed: None,
+        name: "sim",
+        cached: false,
+        refusal: None,
+        seed: Some(0),
+        status: Exited(status),
+        elapsed_ns: 1000000,
+        stdout: [],
+        stderr: [],
+        timed_out: false,
+        cause: None,
+        detail: None,
+        site: None,
+        sim: None,
+    )
+}
+
+fn settled(status: u8, data: Result[Bytes, String]) -> evaluator.test_report.TestResult {
+    let mut row = exited(status)
+    test_controls.simulated(mut row, data)
+    take row
+}
+
+@test
+fn sim_horizon_cuts_report_incomplete_and_never_pass() {
+    let cut = settled(103, Ok(capture(EVIDENCE, TIMER_CUT)))
+    assert(!evaluator.test_report.succeeded(cut) && cut.cause == Some("horizon_exceeded"))
+    assert(evaluator.test_report.encode_pass(cut) == Ok(b"failed"))
+    let Some(run) = view cut.sim else {
+        fail("a horizon cut kept no capture")
+    }
+    assert(run.provider_evidence_digest == EVIDENCE && run.trace_digest == TRACE)
+    assert(run.unrun_tasks == [2] && !run.verified)
+    let skew =
+        "\"outcome\":\"horizon_exceeded\",\"horizon_ns\":5000000000,\"next_timer_ns\":null,\"last_progress\":{\"step\":4,\"elapsed_ns\":5000000000,\"summary\":\"before clock skew\"}"
+    let skewed = settled(103, Ok(capture(EVIDENCE, skew)))
+    assert(skewed.cause == Some("horizon_exceeded"))
+    let report = evaluator.test_report.native(
+        [clone(cut), take skewed, settled(0, Ok(capture(EVIDENCE, "\"outcome\":\"exited:0\"")))],
+        ".",
+        [],
+        true,
+        None,
+    )
+    assert(report.incomplete == 2 && report.failed == 0 && report.passed == 1)
+    assert(string.contains(report.rows, "\"incomplete\":true"))
+    // The child's exit must agree with the capture: a cut that exits 0 is not a pass.
+    let lying = settled(0, Ok(capture(EVIDENCE, TIMER_CUT)))
+    assert(!evaluator.test_report.succeeded(lying) && lying.cause == Some("sim_capture"))
+}
+
+@test
+fn sim_captures_fail_closed_on_partial_or_inconsistent_records() {
+    let whole = capture(EVIDENCE, TIMER_CUT)
+    let torn = clone(list.slice(whole, 0, list.len(whole) / 2))
+    let bad: List[
+        Bytes,
+    ] = [
+        clone(torn),
+        capture(
+            "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210",
+            "\"outcome\":\"exited:0\"",
+        ),
+        capture(
+            "v1:FEDCBA9876543210fedcba9876543210fedcba9876543210fedcba9876543210",
+            "\"outcome\":\"exited:0\"",
+        ),
+        capture(EVIDENCE, "\"outcome\":\"exited:256\""),
+        // A timer cut whose next timer is still inside the horizon did not cross it.
+        capture(
+            EVIDENCE,
+            "\"outcome\":\"horizon_exceeded\",\"horizon_ns\":5000000000,\"next_timer_ns\":4000000000,\"last_progress\":{\"step\":4,\"elapsed_ns\":4000000000,\"summary\":\"before timer advance\"}",
+        ),
+        // A skew cut names no timer, so a timer summary contradicts it.
+        capture(
+            EVIDENCE,
+            "\"outcome\":\"horizon_exceeded\",\"horizon_ns\":5000000000,\"next_timer_ns\":null,\"last_progress\":{\"step\":4,\"elapsed_ns\":4000000000,\"summary\":\"before timer advance\"}",
+        ),
+        // Progress already past the horizon cannot be its last step before it.
+        capture(
+            EVIDENCE,
+            "\"outcome\":\"horizon_exceeded\",\"horizon_ns\":5000000000,\"next_timer_ns\":6000000000,\"last_progress\":{\"step\":4,\"elapsed_ns\":5000000001,\"summary\":\"before timer advance\"}",
+        ),
+    ]
+    for data in bad {
+        let row = settled(0, Ok(clone(data)))
+        assert(!evaluator.test_report.succeeded(row) && row.cause == Some("sim_capture"))
+    }
+    let missing = settled(0, Error("the simulated test published no capture"))
+    assert(!evaluator.test_report.succeeded(missing))
+    // A run that already failed keeps its own cause.
+    assert(settled(101, Ok(clone(torn))).cause == None)
+}
+
+@test
+fn sim_replays_verify_only_an_identical_second_record() {
+    let done = "\"outcome\":\"exited:0\""
+    let mut same = settled(0, Ok(capture(EVIDENCE, done)))
+    test_controls.verify_replay(mut same, settled(0, Ok(capture(EVIDENCE, done))))
+    let Some(run) = view same.sim else {
+        fail("a verified replay lost its capture")
+    }
+    assert(run.verified && evaluator.test_report.succeeded(same))
+    let other = "v1:0000000000000000000000000000000000000000000000000000000000000000"
+    let mut moved = settled(0, Ok(capture(EVIDENCE, done)))
+    test_controls.verify_replay(mut moved, settled(0, Ok(capture(other, done))))
+    assert(!evaluator.test_report.succeeded(moved) && moved.cause == Some("replay_diverged"))
+    let mut lost = settled(0, Ok(capture(EVIDENCE, done)))
+    test_controls.verify_replay(
+        mut lost,
+        settled(0, Error("the simulated test published no capture")),
+    )
+    assert(!evaluator.test_report.succeeded(lost))
 }

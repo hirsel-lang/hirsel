@@ -22,6 +22,7 @@ fn checked_case(path: String, take failures: List[String]) -> evaluator.test_rep
         site: None,
         detail: None,
         refusal: Some(take failures),
+        sim: None,
     )
 }
 
@@ -44,74 +45,6 @@ fn captured_with_limit(take file: HostFile, limit: u64) -> Result[Bytes, ExecErr
         }
     }
     Ok(take data)
-}
-
-fn failure(mut row: evaluator.test_report.TestResult) {
-    let Exited(status) = row.status else {
-        row.cause = Some("signal")
-        return
-    }
-    if status == 0 {
-        return
-    }
-    if status == 1 {
-        row.cause = Some("error")
-        return
-    }
-    row.cause = Some("exit")
-    row.detail = Some("status \(status)")
-    if status != 101 {
-        return
-    }
-    let mut start = list.len(row.stderr)
-    if start > 0 && row.stderr[start - 1] == b'\n' {
-        start -= 1
-    }
-    while start > 0 && row.stderr[start - 1] != b'\n' {
-        start -= 1
-    }
-    let line = clone(list.slice(row.stderr, start, list.len(row.stderr)))
-    let Ok(text) = string.from_utf8(take line) else {
-        return
-    }
-    let last = string.trim(text)
-    let causes: List[
-        String,
-    ] = [
-        "Fail(\"assert\")",
-        "Overflow",
-        "Bounds",
-        "Division",
-        "Unwrap",
-        "Fail",
-        "OutOfTime",
-        "Capacity",
-    ]
-    for kind in causes {
-        let Some(at) = std.string.rfind(last, "\(kind) at ") else {
-            continue
-        }
-        let location = string.slice(last, at + string.byte_len(kind) + 4, string.byte_len(last))
-        row.cause = Some(
-            if kind == "Fail(\"assert\")" {
-                "Fail"
-            } else {
-                clone(kind)
-            },
-        )
-        if let Some((site, detail)) = std.string.split_once(location, ": ") {
-            row.site = Some(clone(site))
-            row.detail = Some(clone(detail))
-        } else {
-            row.site = Some(clone(location))
-            row.detail = if kind == "Fail(\"assert\")" {
-                Some("assert")
-            } else {
-                None
-            }
-        }
-        return
-    }
 }
 
 resource type ActiveTest {
@@ -193,8 +126,7 @@ fn finish_active(
     take slot: ActiveTest,
     status: Termination,
     end_ns: u64,
-    timed_out: bool,
-    timeout_secs: u64,
+    take stopped: Option[(String, String)],
     mut progress: Progress,
     id: u64,
 ) -> Result[evaluator.test_report.TestResult, ExecError] waits {
@@ -210,6 +142,15 @@ fn finish_active(
     phase(mut progress, "worker_process", start_ns, Some(end_ns), Some(id))?
     event(mut progress, id, "executed")?
     let elapsed_ns = end_ns - start_ns
+    let timed_out = match view stopped {
+        Some((cause, _)) => cause == "timed_out",
+        None => false,
+    }
+    let (cause, detail) = match take stopped {
+        Some((take cause, take detail)) => (Some(take cause), Some(take detail)),
+        None => (None, None),
+    }
+    let failed = cause != None
     let mut row = evaluator.test_report.TestResult(
         models: [],
         witnessed: None,
@@ -218,24 +159,17 @@ fn finish_active(
         seed: None,
         name: take name,
         status: status,
-        stdout: captured(take out)?,
-        stderr: captured(take err)?,
+        stdout: test_controls.bounded_output(take out) ?=> |_| Other(5),
+        stderr: test_controls.bounded_output(take err) ?=> |_| Other(5),
         elapsed_ns: elapsed_ns,
         timed_out: timed_out,
-        cause: if timed_out {
-            Some("timed_out")
-        } else {
-            None
-        },
+        cause: take cause,
         site: None,
-        detail: if timed_out {
-            Some("timed out after \(timeout_secs)s")
-        } else {
-            None
-        },
+        detail: take detail,
+        sim: None,
     )
-    if !timed_out {
-        failure(mut row)
+    if !failed {
+        test_controls.exit_cause(mut row)
     }
     Ok(take row)
 }
@@ -272,13 +206,6 @@ fn test_argv(
         list.push(mut argv, argument("HIRSEL_TEST_SIM_SEED=\(n)")?)
     }
     Ok(take argv)
-}
-
-fn sim_controls(opts: driver.TestOptions, seed: Option[u64]) -> Result[List[String], ExecError] {
-    let Some(plan) = view opts.controls.sim else {
-        return Ok([])
-    }
-    Ok(test_controls.sim_env(plan, seed) ?=> |_| Denied)
 }
 
 fn refused_row(name: String, why: String) -> evaluator.test_report.TestResult {
@@ -319,7 +246,7 @@ fn launch_once(
     ) = spawn_test(p, cwd, index, names[index], argv, seed != None, mut progress, id)?
     let mut child = take proc
     let status = exec.wait(mut child, Never)?
-    finish_active(take slot, status, sample_time(), false, 0, mut progress, id)
+    finish_active(take slot, status, sample_time(), None, mut progress, id)
 }
 
 // Every ordinal gets its own cwd. The launcher pins a private report
@@ -508,7 +435,12 @@ fn observed(
     mut progress: Progress,
 ) {
     if opts.inputs.laws {
+        let clipped = test_controls.output_clipped(row.stdout)
         evaluator.test_report.observe_laws(mut row)
+        if clipped && evaluator.test_report.succeeded(row) {
+            row.cause = Some("unobserved")
+            row.detail = Some("the test's output was clipped, so its law observations are partial")
+        }
     }
     if opts.inputs.fail_fast && !evaluator.test_report.succeeded(row) {
         progress.stopped = true
@@ -536,6 +468,13 @@ fn dispatch_suite(
         return Ok(None)
     }
     let first = schedule(mut progress, names, seed)?
+    let replaying = match view opts.controls.sim {
+        Some(plan) => {
+            let _ = test_controls.sim_env(plan, seed) ?=> |_| Denied
+            option.is_some(plan.replay)
+        },
+        None => false,
+    }
     let mut limit = match jobs {
         Some(n) => if n == 0 {
             1u64
@@ -595,7 +534,7 @@ fn dispatch_suite(
             let cwd = "\(root)/\(idx)"
             std.dir.create_dir(p.workspace, cwd) ?=> |_| Other(5)
             let base = test_argv(p, names, idx, seed)?
-            let mut controls = sim_controls(opts, seed)?
+            let mut controls: List[String] = []
             if let Some(kind) = view opts.controls.reactor {
                 if seed != None {
                     let why = "--require-reactor-reuse runs only unseeded tests"
@@ -605,6 +544,10 @@ fn dispatch_suite(
                 }
                 std.dir.create_dir(p.workspace, "\(cwd)/.hirsel-test-control") ?=> |_| Other(5)
                 controls = test_controls.reactor_env(kind, TEST_REPORT)
+            } else if let Some(plan) = view opts.controls.sim {
+                // The settings were checked before the first launch, so only the path is new.
+                std.dir.create_dir(p.workspace, "\(cwd)/.hirsel-test-control") ?=> |_| Other(5)
+                controls = test_controls.sim_launch(plan, seed, TEST_REPORT) ?=> |_| Denied
             }
             let argv = test_control_args(base, controls)?
             let (
@@ -617,12 +560,9 @@ fn dispatch_suite(
         if list.is_empty(procs) {
             break
         }
+        // Wake at least each second to check the running tests' output against its cap.
         let mut poll_ms: i64 = match limit_ns {
-            None => if watching {
-                40i64
-            } else {
-                -1i64
-            },
+            None => 1000i64,
             Some(max_ns) => {
                 let now = sample_time()
                 let mut earliest = active[0].start_ns + max_ns
@@ -644,12 +584,15 @@ fn dispatch_suite(
                 }
             },
         }
+        if poll_ms > 1000i64 {
+            poll_ms = 1000i64
+        }
         if watching && poll_ms > 40i64 {
             poll_ms = 40i64
         }
         let mut ready = poll_ready(procs, poll_ms)?
         if watching && cancel() {
-            return Ok(None)
+            return abandon(take procs, take active, mut progress, first)
         }
         while ready < list.len(procs) {
             let last = list.len(procs) - 1
@@ -670,13 +613,11 @@ fn dispatch_suite(
                 take slot,
                 status,
                 sample_time(),
-                false,
-                0,
+                None,
                 mut progress,
                 first + idx,
             )?
-            observed(mut row, opts, mut progress)
-            finish_test_dir(p.workspace, "\(root)/\(idx)", opts, mut row, mut progress)?
+            collected(p, root, opts, names, idx, seed, mut row, replaying, mut progress)?
             let _ = list.set(mut slots, idx, Some(take row))
             if list.is_empty(procs) {
                 break
@@ -684,43 +625,55 @@ fn dispatch_suite(
             ready = poll_ready(procs, 0i64)?
         }
         if watching && cancel() {
-            return Ok(None)
+            return abandon(take procs, take active, mut progress, first)
         }
-        if let Some(max_ns) = limit_ns {
-            let now = sample_time()
-            let mut i = 0u64
-            while i < list.len(procs) {
-                if now >= active[i].start_ns && now - active[i].start_ns >= max_ns {
-                    let last = list.len(procs) - 1
-                    if i != last {
-                        list.swap(mut procs, i, last)
-                        list.swap(mut active, i, last)
-                    }
-                    let Some(take proc) = list.pop(mut procs) else {
-                        return Error(Other(5))
-                    }
-                    let Some(take slot) = list.pop(mut active) else {
-                        return Error(Other(5))
-                    }
-                    // Dropping `proc` kills its process group and reaps the leader via exec_drop.
-                    let _ = take proc
-                    let idx = slot.index
-                    let mut row = finish_active(
-                        take slot,
-                        Signalled(9u8),
-                        sample_time(),
-                        true,
-                        timeout_label,
-                        mut progress,
-                        first + idx,
-                    )?
-                    observed(mut row, opts, mut progress)
-                    finish_test_dir(p.workspace, "\(root)/\(idx)", opts, mut row, mut progress)?
-                    let _ = list.set(mut slots, idx, Some(take row))
-                } else {
-                    i += 1
-                }
+        let now = sample_time()
+        let mut i = 0u64
+        while i < list.len(procs) {
+            let o = test_controls.written(mut active[i].out)
+            let e = test_controls.written(mut active[i].err)
+            let ran = if now >= active[i].start_ns {
+                now - active[i].start_ns
+            } else {
+                0
             }
+            let stop = test_controls.stop_reason(
+                o,
+                e,
+                active[i].body_ns,
+                now,
+                ran,
+                limit_ns,
+                timeout_label,
+            )
+            let Some(take why) = stop else {
+                i += 1
+                continue
+            }
+            let last = list.len(procs) - 1
+            if i != last {
+                list.swap(mut procs, i, last)
+                list.swap(mut active, i, last)
+            }
+            let Some(take proc) = list.pop(mut procs) else {
+                return Error(Other(5))
+            }
+            let Some(take slot) = list.pop(mut active) else {
+                return Error(Other(5))
+            }
+            // Dropping `proc` kills its process group and reaps the leader via exec_drop.
+            let _ = take proc
+            let idx = slot.index
+            let mut row = finish_active(
+                take slot,
+                Signalled(9u8),
+                sample_time(),
+                Some(take why),
+                mut progress,
+                first + idx,
+            )?
+            collected(p, root, opts, names, idx, seed, mut row, false, mut progress)?
+            let _ = list.set(mut slots, idx, Some(take row))
         }
     }
     for i in 0u64 .. total {
@@ -732,14 +685,74 @@ fn dispatch_suite(
     Ok(Some(take rows))
 }
 
+// Close the phases of every test still running when a suite is cancelled, from the
+// runner's own clock, and kill its process group. The suite root removes its files.
+fn abandon(
+    take procs: List[Proc],
+    take active: List[ActiveTest],
+    mut progress: Progress,
+    first: u64,
+) -> Result[Option[List[evaluator.test_report.TestResult]], ExecError] waits {
+    let _ = take procs
+    let now = sample_time()
+    for slot in active {
+        phase(mut progress, "body", slot.body_ns, Some(now), Some(first + slot.index))?
+        phase(mut progress, "worker_process", slot.start_ns, Some(now), Some(first + slot.index))?
+    }
+    Ok(None)
+}
+
+// Settle a collected row: its law observations, then the evidence in its test
+// directory, then for a passing replay a second run that must reproduce it.
+fn collected(
+    p: Prepared,
+    root: String,
+    opts: driver.TestOptions,
+    names: List[String],
+    idx: u64,
+    seed: Option[u64],
+    mut row: evaluator.test_report.TestResult,
+    replaying: bool,
+    mut progress: Progress,
+) -> Result[(), ExecError] waits {
+    observed(mut row, opts, mut progress)
+    finish_test_dir(p.workspace, "\(root)/\(idx)", opts, mut row)?
+    if replaying && evaluator.test_report.succeeded(row) {
+        let mut quiet = Progress(stopped: false, pid: 0, next: 1, failed: false)
+        let cwd = "\(root)/\(idx)-replay"
+        std.dir.create_dir(p.workspace, cwd) ?=> |_| Other(5)
+        std.dir.create_dir(p.workspace, "\(cwd)/.hirsel-test-control") ?=> |_| Other(5)
+        let launched = match view opts.controls.sim {
+            Some(plan) => match test_controls.sim_launch(plan, seed, TEST_REPORT) {
+                Ok(take controls) => launch_once(p, cwd, names, idx, seed, controls, mut quiet, 0),
+                Error(_) => Error(Denied),
+            },
+            None => Error(Other(5)),
+        }
+        let mut again = launched?
+        finish_test_dir(p.workspace, cwd, opts, mut again)?
+        test_controls.verify_replay(mut row, again)
+    }
+    if opts.inputs.fail_fast && !evaluator.test_report.succeeded(row) {
+        progress.stopped = true
+    }
+    Ok(())
+}
+
+// Read and remove a test's directory once its child has exited. For a reactor run a
+// child failure stands, a pass without a valid report fails, and a valid report is its
+// evidence; a simulated run settles from its capture.
 fn finish_test_dir(
     workspace: Dir,
     cwd: String,
     opts: driver.TestOptions,
     mut row: evaluator.test_report.TestResult,
-    mut progress: Progress,
 ) -> Result[(), ExecError] waits {
     let Some(kind) = view opts.controls.reactor else {
+        if option.is_some(opts.controls.sim) {
+            let data = test_controls.read_capture(workspace, "\(cwd)/\(TEST_REPORT)")
+            test_controls.simulated(mut row, data)
+        }
         std.dir.remove_all(workspace, cwd) ?=> |_| Other(5)
         return Ok(())
     }
@@ -762,9 +775,6 @@ fn finish_test_dir(
             row.status = Exited(1u8)
             row.cause = Some("reactor_reuse")
             row.detail = Some(clone(why))
-            if opts.inputs.fail_fast {
-                progress.stopped = true
-            }
         },
     }
     Ok(())

@@ -258,6 +258,38 @@ pub fn sim_strategy(value: String) -> Result[String, String] {
     Error("--sim-strategy expects pct, pct2, pct3, pct4, uniform, or adversarial (got `\(value)`)")
 }
 
+// A virtual-time horizon: decimal digits and one unit of s, ms, us or ns, as nanoseconds.
+pub fn sim_until(value: String) -> Result[u64, String] {
+    let bad = "--sim-until expects a duration such as 5s, 500ms, 100us or 1000ns (got `\(value)`)"
+    let raw = string.as_bytes(value)
+    let mut digits = 0u64
+    let mut n = 0u64
+    while digits < list.len(raw) && raw[digits] >= b'0' && raw[digits] <= b'9' {
+        let d: u64 = int.widen(raw[digits] - b'0')
+        if n > (18446744073709551615u64 - d) / 10 {
+            return Error(bad)
+        }
+        n = n * 10 + d
+        digits += 1
+    }
+    let unit = string.slice(value, digits, list.len(raw))
+    let scale = if unit == "s" {
+        1000000000u64
+    } else if unit == "ms" {
+        1000000u64
+    } else if unit == "us" {
+        1000u64
+    } else if unit == "ns" {
+        1u64
+    } else {
+        return Error(bad)
+    }
+    if digits == 0 || n > 18446744073709551615u64 / scale {
+        return Error(bad)
+    }
+    Ok(n * scale)
+}
+
 pub type Replay {
     token: String,
     build: u64,
@@ -390,6 +422,8 @@ pub type Sim {
     strategy: Option[String],
     replay: Option[Replay],
     capture: Option[String],
+    // The virtual-time horizon in nanoseconds of elapsed common time.
+    until: Option[u64],
 }
 
 // Child controls for one simulated launch. Only a replay's own seed may run beside it.
@@ -420,6 +454,9 @@ pub fn sim_env(plan: Sim, seed: Option[u64]) -> Result[List[String], String] {
             list.push(mut words, "HIRSEL_TEST_SIM_STRATEGY=\(strategy)")
         }
     }
+    if let Some(ns) = plan.until {
+        list.push(mut words, "HIRSEL_TEST_SIM_UNTIL_NS=\(ns)")
+    }
     if let Some(path) = view plan.capture {
         if string.is_empty(path) {
             return Error("the simulation capture path is empty")
@@ -427,6 +464,299 @@ pub fn sim_env(plan: Sim, seed: Option[u64]) -> Result[List[String], String] {
         list.push(mut words, "HIRSEL_TEST_SIM_CAPTURE=\(path)")
     }
     Ok(take words)
+}
+
+// Child controls for one simulated launch that publishes its capture at `path`.
+pub fn sim_launch(plan: Sim, seed: Option[u64], path: String) -> Result[List[String], String] {
+    let mut launch = clone(plan)
+    launch.capture = Some(clone(path))
+    sim_env(launch, seed)
+}
+
+// The simulation settings a recorded pass depends on. A replay never records one.
+pub fn sim_identity(sim: Option[Sim]) -> String {
+    let Some(plan) = view sim else {
+        return "none"
+    }
+    let skew = option.unwrap_or(clone(plan.skew), "default")
+    let strategy = option.unwrap_or(clone(plan.strategy), "default")
+    let until = match plan.until {
+        Some(ns) => "\(ns)",
+        None => "unbounded",
+    }
+    "skew=\(skew);strategy=\(strategy);until_ns=\(until)"
+}
+
+fn lower_hex(s: String, n: u64) -> bool {
+    let raw = string.as_bytes(s)
+    if list.len(raw) != n {
+        return false
+    }
+    for b in raw {
+        if !((b >= b'0' && b <= b'9') || (b >= b'a' && b <= b'f')) {
+            return false
+        }
+    }
+    true
+}
+
+fn capture_members(doc: std.json.Json, key: String, tasks: bool) -> Result[List[u64], String] {
+    let bad = "the simulation capture has a malformed \(key)"
+    let items = std.json.array_field(doc, key) ?=> |_| clone(bad)
+    let Some(n) = std.json.array_len(items) else {
+        return Error(clone(bad))
+    }
+    let mut out: List[u64] = []
+    for i in 0u64 .. n {
+        let Some(item) = std.json.array_get(items, i) else {
+            return Error(clone(bad))
+        }
+        let id = if tasks {
+            if std.json.array_len(item) != Some(2) {
+                return Error(clone(bad))
+            }
+            match std.json.array_get(item, 1) {
+                Some(n) => std.json.as_u64(n),
+                None => None,
+            }
+        } else {
+            std.json.as_u64(item)
+        }
+        let Some(n) = id else {
+            return Error(clone(bad))
+        }
+        list.push(mut out, n)
+    }
+    Ok(take out)
+}
+
+// Read a capture strictly: a partial, truncated or inconsistent record is an error,
+// never a pass.
+pub fn parse_capture(data: Bytes) -> Result[evaluator.test_report.SimRun, String] {
+    let Some(text) = string.view_utf8(data) else {
+        return Error("the simulation capture is not UTF-8")
+    }
+    region r {
+        let doc = std.json.parse(r, clone(text))
+            ?=> |_| "the simulation capture is not one complete JSON object"
+        let trace = std.json.text_field(doc, "trace_digest") ?=> |_| ""
+        let evidence = std.json.text_field(doc, "provider_evidence_digest") ?=> |_| ""
+        let Some(hex) = string.strip_prefix(evidence, "v1:") else {
+            return Error("the simulation capture has no v1 provider_evidence_digest")
+        }
+        if !lower_hex(trace, 64) || !lower_hex(hex, 64) {
+            return Error("the simulation capture has a malformed digest")
+        }
+        let now = std.json.u64_field(doc, "now_world_ns")
+            ?=> |_| "the simulation capture has no now_world_ns"
+        let outcome = std.json.text_field(doc, "outcome") ?=> |_| ""
+        let mut exited: Option[u8] = None
+        let mut horizon: Option[evaluator.test_report.SimHorizon] = None
+        if let Some(digits) = string.strip_prefix(outcome, "exited:") {
+            let status: u64 = int.parse(digits)
+                ?=> |_| "the simulation capture has a malformed exit"
+            if status > 255 {
+                return Error("the simulation capture has a malformed exit")
+            }
+            exited = Some(int.narrow(status))
+        } else if outcome == "horizon_exceeded" {
+            let bad = "the simulation capture has a malformed horizon"
+            let limit = std.json.u64_field(doc, "horizon_ns") ?=> |_| bad
+            let next = match std.json.field(doc, "next_timer_ns") {
+                Some(Null) => None,
+                Some(n) => match std.json.as_u64(n) {
+                    Some(at) => Some(at),
+                    None => return Error(bad),
+                },
+                None => return Error(bad),
+            }
+            let last = std.json.object_field(doc, "last_progress") ?=> |_| bad
+            let step = std.json.u64_field(last, "step") ?=> |_| bad
+            let elapsed = std.json.u64_field(last, "elapsed_ns") ?=> |_| bad
+            let summary = std.json.text_field(last, "summary") ?=> |_| bad
+            let timer = summary == "before timer advance"
+            let crossed = match next {
+                Some(at) => timer && at > limit,
+                None => summary == "before clock skew",
+            }
+            if !crossed || elapsed > limit {
+                return Error(bad)
+            }
+            horizon = Some(evaluator.test_report.SimHorizon(
+                horizon_ns: limit,
+                next_timer_ns: next,
+                last_progress: evaluator.test_report.SimProgress(
+                    step: step,
+                    elapsed_ns: elapsed,
+                    summary: take summary,
+                ),
+            ))
+        } else {
+            return Error("the simulation capture has an unknown outcome")
+        }
+        Ok(evaluator.test_report.SimRun(
+            trace_digest: take trace,
+            provider_evidence_digest: take evidence,
+            now_world_ns: now,
+            exited: exited,
+            horizon: take horizon,
+            ran_units: capture_members(doc, "ran_units", false)?,
+            ran_tasks: capture_members(doc, "ran_tasks", true)?,
+            unrun_units: capture_members(doc, "unrun_units", false)?,
+            unrun_tasks: capture_members(doc, "unrun_tasks", true)?,
+            verified: false,
+        ))
+    }
+}
+
+fn horizon_text(h: evaluator.test_report.SimHorizon) -> String {
+    let crossing = match h.next_timer_ns {
+        Some(at) => "the next timer at \(at) ns",
+        None => "scheduler clock skew",
+    }
+    let p = view h.last_progress
+    "virtual time reached the --sim-until horizon of \(h.horizon_ns) ns before \(crossing) (last progress: step \(p.step) at \(p.elapsed_ns) ns, \(p.summary))"
+}
+
+// Settle a simulated row from its capture. A horizon cut is incomplete and never a
+// pass. A missing, malformed or contradicting capture fails a run that would pass;
+// a run that already failed keeps its own failure.
+pub fn simulated(mut row: evaluator.test_report.TestResult, data: Result[Bytes, String]) {
+    if row.timed_out {
+        return
+    }
+    let parsed = match data {
+        Ok(raw) => parse_capture(raw),
+        Error(why) => Error(clone(why)),
+    }
+    let capture = match parsed {
+        Ok(take capture) => take capture,
+        Error(take why) => {
+            if evaluator.test_report.succeeded(row) {
+                row.status = Exited(1u8)
+                row.cause = Some("sim_capture")
+                row.detail = Some(take why)
+            }
+            return
+        },
+    }
+    let expected = option.unwrap_or(capture.exited, 103u8)
+    let agrees = match row.status {
+        Exited(code) => code == expected,
+        Signalled(_) => false,
+    }
+    if !agrees {
+        row.status = Exited(1u8)
+        row.cause = Some("sim_capture")
+        row.detail = Some("the simulation capture disagrees with the child's exit")
+    } else if let Some(h) = view capture.horizon {
+        row.cause = Some("horizon_exceeded")
+        row.detail = Some(horizon_text(h))
+    }
+    row.sim = Some(take capture)
+}
+
+fn divergence(
+    first: evaluator.test_report.SimRun,
+    again: Option[evaluator.test_report.SimRun],
+) -> Option[String] {
+    let Some(second) = view again else {
+        return Some("its second run published no capture")
+    }
+    if first.provider_evidence_digest != second.provider_evidence_digest {
+        return Some(
+            "provider evidence \(first.provider_evidence_digest) became \(second.provider_evidence_digest)",
+        )
+    }
+    if first != second {
+        return Some("its schedule, participation or outcome changed between runs")
+    }
+    None
+}
+
+// A replay counts as verified only when a second run publishes the same record;
+// otherwise it fails closed. A horizon cut is never verified.
+pub fn verify_replay(
+    mut row: evaluator.test_report.TestResult,
+    again: evaluator.test_report.TestResult,
+) {
+    let why = match view row.sim {
+        Some(first) => if first.horizon != None || row.cause == Some("sim_capture") {
+            return
+        } else {
+            divergence(first, again.sim)
+        },
+        None => return,
+    }
+    if let Some(take why) = why {
+        row.status = Exited(1u8)
+        row.cause = Some("replay_diverged")
+        row.detail = Some("the replay did not reproduce itself: \(why)")
+    } else if let Some(take s) = replace(mut row.sim, None) {
+        let mut verified = take s
+        verified.verified = true
+        row.sim = Some(take verified)
+    }
+}
+
+// A test's stdout and stderr keep this much of their start and end. The rest is
+// counted, not held, so one huge write or two busy writers cannot exhaust the runner.
+const OUTPUT_HEAD: u64 = 49152
+
+const OUTPUT_TAIL: u64 = 16384
+
+// A larger simulation capture is refused rather than read.
+const CAPTURE_LIMIT: u64 = 67108864
+
+fn read_span(mut f: HostFile, at: u64, n: u64, mut data: Bytes) -> Result[(), IoError] waits {
+    let start = list.len(data)
+    while list.len(data) < start + n {
+        list.reserve(mut data, start + n - list.len(data))
+        if host.read_at(mut f, at + list.len(data) - start, mut data)? == 0 {
+            break
+        }
+    }
+    list.truncate(mut data, start + n)
+    Ok(())
+}
+
+// Read a finished test's stream as its head, an explicit count of what was left out,
+// and its tail. The file's own size makes the count exact.
+pub fn bounded_output(take file: HostFile) -> Result[Bytes, IoError] waits {
+    let mut f = take file
+    let size = host.stat_file(mut f)?.size
+    let mut data: Bytes = []
+    if size <= OUTPUT_HEAD + OUTPUT_TAIL {
+        read_span(mut f, 0, size, mut data)?
+    } else {
+        read_span(mut f, 0, OUTPUT_HEAD, mut data)?
+        let omitted = size - OUTPUT_HEAD - OUTPUT_TAIL
+        list.append(mut data, string.as_bytes("\n[hirsel: \(omitted) of \(size) bytes omitted]\n"))
+        read_span(mut f, size - OUTPUT_TAIL, OUTPUT_TAIL, mut data)?
+    }
+    let _ = host.close(take f)
+    Ok(take data)
+}
+
+// Whether a stream outgrew what a report keeps, so laws or proof data read from it
+// are partial.
+pub fn output_clipped(data: Bytes) -> bool {
+    list.len(data) > OUTPUT_HEAD + OUTPUT_TAIL
+}
+
+pub fn read_capture(dir: Dir, name: String) -> Result[Bytes, String] waits {
+    let size = match host.stat(dir, clone(name)) {
+        Ok(found) => found.size,
+        Error(_) => return Error("the simulated test published no capture"),
+    }
+    if size > CAPTURE_LIMIT {
+        return Error("the simulation capture exceeds \(CAPTURE_LIMIT) bytes")
+    }
+    let mut data: Bytes = []
+    match std.file.read(dir, mut data, name) {
+        Ok(()) => Ok(take data),
+        Error(_) => Error("the simulation capture could not be read"),
+    }
 }
 
 // What `hirsel test` asked the test child to do beyond running it once.
@@ -438,4 +768,119 @@ pub type Plan {
     drift: bool,
     // The run reports as JSON, which also reports whether run-directive cases close coverage.
     json: bool,
+}
+
+// Name why a finished child failed from its exit and the panic line ending its stderr.
+pub fn exit_cause(mut row: evaluator.test_report.TestResult) {
+    let Exited(status) = row.status else {
+        row.cause = Some("signal")
+        return
+    }
+    if status == 0 {
+        return
+    }
+    if status == 1 {
+        row.cause = Some("error")
+        return
+    }
+    row.cause = Some("exit")
+    row.detail = Some("status \(status)")
+    if status != 101 {
+        return
+    }
+    let mut start = list.len(row.stderr)
+    if start > 0 && row.stderr[start - 1] == b'\n' {
+        start -= 1
+    }
+    while start > 0 && row.stderr[start - 1] != b'\n' {
+        start -= 1
+    }
+    let line = clone(list.slice(row.stderr, start, list.len(row.stderr)))
+    let Ok(text) = string.from_utf8(take line) else {
+        return
+    }
+    let last = string.trim(text)
+    let causes: List[
+        String,
+    ] = [
+        "Fail(\"assert\")",
+        "Overflow",
+        "Bounds",
+        "Division",
+        "Unwrap",
+        "Fail",
+        "OutOfTime",
+        "Capacity",
+    ]
+    for kind in causes {
+        let Some(at) = std.string.rfind(last, "\(kind) at ") else {
+            continue
+        }
+        let location = string.slice(last, at + string.byte_len(kind) + 4, string.byte_len(last))
+        row.cause = Some(
+            if kind == "Fail(\"assert\")" {
+                "Fail"
+            } else {
+                clone(kind)
+            },
+        )
+        if let Some((site, detail)) = std.string.split_once(location, ": ") {
+            row.site = Some(clone(site))
+            row.detail = Some(clone(detail))
+        } else {
+            row.site = Some(clone(location))
+            row.detail = if kind == "Fail(\"assert\")" {
+                Some("assert")
+            } else {
+                None
+            }
+        }
+        return
+    }
+}
+
+// The output a running test may write before the runner stops it.
+pub const OUTPUT_FILE_LIMIT: u64 = 1073741824
+
+pub fn written(mut f: HostFile) -> Option[u64] waits {
+    match host.stat_file(mut f) {
+        Ok(s) => Some(s.size),
+        Error(_) => None,
+    }
+}
+
+fn counted(n: Option[u64]) -> String {
+    match n {
+        Some(k) => "\(k)",
+        None => "an unknown number of",
+    }
+}
+
+// Why a running test must stop now, `ran_ns` after it started: its timeout passed or
+// its output outgrew the cap. The sizes come from the runner's own handles
+// before the child is reaped, so a stalled child cannot hold it up.
+pub fn stop_reason(
+    o: Option[u64],
+    e: Option[u64],
+    body_ns: u64,
+    now: u64,
+    ran_ns: u64,
+    limit_ns: Option[u64],
+    label: u64,
+) -> Option[(String, String)] {
+    let (cause, why) = if let Some(max_ns) = limit_ns && ran_ns >= max_ns {
+        ("timed_out", "timed out after \(label)s")
+    } else if option.unwrap_or(o, 0) + option.unwrap_or(e, 0) > OUTPUT_FILE_LIMIT {
+        ("output_limit", "stopped for writing more than \(OUTPUT_FILE_LIMIT) bytes of output")
+    } else {
+        return None
+    }
+    let body_ms = if now >= body_ns {
+        (now - body_ns) / 1000000
+    } else {
+        0
+    }
+    Some((
+        cause, "\(why) in phase body after \(body_ms) ms; it had written \(counted(o)) bytes of stdout and \(counted(e)) bytes of stderr",
+    ))
 }

@@ -82,6 +82,7 @@ Key `--sim` flags:
 | `--sim-skew off\|bounded\|adversarial` | Override the crossing-point clock skew mode |
 | `--sim-minimize` / `--no-sim-minimize` | Try to reduce schedule and skew overrides after a failure (default on). Disabling reduction still verifies a script before publishing it |
 | `--sim-fail-on-starvation` | Fail a closed simulation if a ready Unit or task never ran, even if the test returned success |
+| `--sim-until DURATION` | Stop each run once common virtual time would pass `DURATION` (`5s`, `500ms`, `100us`, `1000ns`). A cut run reports `incomplete`, never a pass, and is never cached |
 | `--sim-replay TOKEN` | Run an `hsim1:...` script using its embedded seed and skew mode. Retain the original strategy and test settings |
 | `--allow-build-drift` | With `--sim-replay`, permit replaying a token from a different build digest for diagnostics |
 | `--allow-host-grants` | Admit real host dependencies for a diagnostic run. Incompatible with replay |
@@ -143,6 +144,8 @@ hirsel test --all --rerun
 ```
 
 ### Reading a simulation failure
+
+Every simulated row carries `sim.trace_digest` and, separately, `sim.provider_evidence_digest` (`v1:` plus 64 hex digits), which binds the provider replies the run observed. A `--sim-replay` run executes twice and counts as verified (`sim.replay: "verified"`) only when both runs publish the same record; a changed evidence digest fails it as `replay_diverged`. A `--sim-until` cut reports `sim.outcome: "horizon_exceeded"` with the horizon, the next timer (null for clock skew), the last progress before the cut and the Units and tasks left unrun. A missing, truncated or inconsistent capture fails the run closed.
 
 For a closed deterministic run, the original seed, build and simulation settings are authoritative. Start with the JSON `repro` command on the build identified by `sim.build_digest_short`. The original trace is identified by `sim.original_trace_digest`.
 

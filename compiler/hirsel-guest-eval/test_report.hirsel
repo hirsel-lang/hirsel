@@ -141,6 +141,7 @@ fn code(kind: String) -> String {
         "nondeterministic" => "nondeterministic",
         "unobserved" => "unobserved_laws",
         "incomplete" => "unproved",
+        "horizon_exceeded" => "incomplete",
         "stopped" => "launch_failed",
         "failure" => "runtime_failure",
         _ => if string.is_empty(link(kind)) {
@@ -710,6 +711,78 @@ pub type TestResult {
     cause: Option[String],
     site: Option[String],
     detail: Option[String],
+    // A simulated run's capture, once the runner has read and checked it.
+    sim: Option[SimRun],
+}
+
+pub type SimProgress: key {
+    step: u64,
+    elapsed_ns: u64,
+    summary: String,
+}
+
+pub type SimHorizon: key {
+    horizon_ns: u64,
+    // None when scheduler skew, not a timer, would have crossed the horizon.
+    next_timer_ns: Option[u64],
+    last_progress: SimProgress,
+}
+
+// What a simulated child publishes through HIRSEL_TEST_SIM_CAPTURE. The provider
+// evidence binds the observed provider replies and stays apart from the
+// schedule's trace digest and the hsim1 replay token.
+pub type SimRun: key {
+    trace_digest: String,
+    provider_evidence_digest: String,
+    now_world_ns: u64,
+    // The child's exit status, or None when the virtual-time horizon stopped it.
+    exited: Option[u8],
+    horizon: Option[SimHorizon],
+    ran_units: List[u64],
+    ran_tasks: List[u64],
+    unrun_units: List[u64],
+    unrun_tasks: List[u64],
+    // A replay whose second run published the same record.
+    verified: bool,
+}
+
+fn ids_json(mut out: String, key: String, ids: List[u64]) {
+    string.push(mut out, ",\"\(key)\":[")
+    for i in 0u64 .. list.len(ids) {
+        if i != 0 {
+            string.push(mut out, ",")
+        }
+        string.push(mut out, "\(ids[i])")
+    }
+    string.push(mut out, "]")
+}
+
+fn sim_json(mut out: String, s: SimRun) {
+    string.push(
+        mut out, ",\"sim\":{\"trace_digest\":\(quoted(s.trace_digest)),\"provider_evidence_digest\":\(quoted(s.provider_evidence_digest)),\"now_world_ns\":\(s.now_world_ns)",
+    )
+    if let Some(h) = view s.horizon {
+        let next = match h.next_timer_ns {
+            Some(at) => "\(at)",
+            None => "null",
+        }
+        let p = view h.last_progress
+        string.push(
+            mut out, ",\"outcome\":\"horizon_exceeded\",\"horizon_ns\":\(h.horizon_ns),\"next_timer_ns\":\(next),\"last_progress\":{\"step\":\(p.step),\"elapsed_ns\":\(p.elapsed_ns),\"summary\":\(quoted(p.summary))}",
+        )
+    } else if let Some(code) = s.exited {
+        string.push(mut out, ",\"outcome\":\"exited:\(code)\"")
+    }
+    ids_json(mut out, "ran_units", s.ran_units)
+    ids_json(mut out, "ran_tasks", s.ran_tasks)
+    ids_json(mut out, "unrun_units", s.unrun_units)
+    ids_json(mut out, "unrun_tasks", s.unrun_tasks)
+    let replay = if s.verified {
+        "\"verified\""
+    } else {
+        "null"
+    }
+    string.push(mut out, ",\"replay\":\(replay)}")
 }
 
 fn signal_name(n: u8) -> String {
@@ -879,6 +952,7 @@ pub fn restore_pass(name: String, data: Bytes, laws: bool) -> Result[Option[Test
         cause: None,
         detail: None,
         site: None,
+        sim: None,
     )))
 }
 
@@ -898,6 +972,7 @@ pub fn not_run(name: String, seed: Option[u64]) -> TestResult {
         cause: Some("not_run"),
         detail: None,
         site: None,
+        sim: None,
     )
 }
 
@@ -958,6 +1033,13 @@ fn native_text(mut out: String, row: TestResult, ok: bool, command: String, save
         }
     } else if row.cached {
         string.push(mut out, "pass cached \(label)\n")
+    } else if row.cause == Some("horizon_exceeded") {
+        let why = option.unwrap_or(clone(row.detail), "")
+        string.push(
+            mut out, "incomplete executed \(label): \(why) (\(millis(row.elapsed_ns)) ms)\n",
+        )
+        stream_lines(mut out, "stdout", display(row.stdout))
+        string.push(mut out, "  repro: \(command)\n")
     } else if ok {
         string.push(mut out, "pass executed \(label) (\(millis(row.elapsed_ns)) ms)\n")
     } else {
@@ -1064,6 +1146,12 @@ fn native_json(mut out: String, row: TestResult, ok: bool, command: String, save
     string.push(
         mut out, ",\"timed_out\":\(timeout),\"wall_ms\":\(millis(row.elapsed_ns)),\"original_wall_ms\":null",
     )
+    if let Some(s) = view row.sim {
+        if row.cause == Some("horizon_exceeded") {
+            string.push(mut out, ",\"incomplete\":true")
+        }
+        sim_json(mut out, s)
+    }
     if let Some(path) = view saved {
         string.push(mut out, ",\"stderr_path\":\(quoted(path))")
     }
@@ -1092,6 +1180,8 @@ pub type NativeReport {
     passed: u64,
     failed: u64,
     timed_out: u64,
+    // Simulated runs that a virtual-time horizon stopped: neither passed nor failed.
+    incomplete: u64,
     cached: u64,
     rows: String,
     diagnostics: NativeDiagnostics,
@@ -1116,6 +1206,7 @@ pub fn native(
     let mut problems: List[NativeProblem] = []
     let mut failed = 0u64
     let mut timed = 0u64
+    let mut incomplete = 0u64
     let mut cached = 0u64
     let mut skipped = 0u64
     for i in 0u64 .. list.len(evidence) {
@@ -1154,6 +1245,8 @@ pub fn native(
         }
         if row.timed_out {
             timed += 1
+        } else if row.cause == Some("horizon_exceeded") {
+            incomplete += 1
         } else {
             failed += 1
         }
@@ -1207,12 +1300,13 @@ pub fn native(
             render(mut diagnostics, g)
         }
     }
-    let fresh = list.len(evidence) - failed - timed - cached - skipped
+    let fresh = list.len(evidence) - failed - timed - incomplete - cached - skipped
     NativeReport(
         not_run: skipped,
         passed: fresh,
         failed: failed,
         timed_out: timed,
+        incomplete: incomplete,
         cached: cached,
         rows: take rows,
         diagnostics: if json {
@@ -1220,7 +1314,7 @@ pub fn native(
         } else {
             TextDiagnostics(take diagnostics)
         },
-        summary: summary_line(json, fresh, failed, timed, 0, cached, skipped),
+        summary: summary_line(json, fresh, failed, timed, incomplete, cached, skipped),
     )
 }
 
