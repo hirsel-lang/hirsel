@@ -25,7 +25,9 @@ hirsel build https_auth --release --grant Args --grant Stderr --dir . --grant Cl
 
 Use `fetch -q --no-tags --no-write-fetch-head URL SRC:DST` in a bare repository. The source and destination must be full branch or tag names. The client requests full history, verifies the received objects in a temporary repository and publishes under the same constraints as local fetch.
 
-## Compatibility matrix v36
+Use `clone -q --bare URL DESTINATION` to copy full history for direct branches and tags. The source must have a symbolic HEAD pointing to an advertised branch. The client records the URL as `origin` and publishes only after verifying the pack and refs.
+
+## Compatibility matrix v37
 
 The comparison versions are Git 2.43.0 and 2.53.0. Both SHA-1 and SHA-256 are supported. Raw paths in tree objects are preserved byte for byte with `-z`.
 

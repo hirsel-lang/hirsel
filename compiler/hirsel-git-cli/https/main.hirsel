@@ -1,10 +1,24 @@
+type Command: key = Fetch | CloneBare
+
 type Request: key {
+    command: Command,
     url: String,
     from: String,
     to: String,
 }
 
 fn parse(words: List[String]) -> Result[Request, String] {
+    if list.len(words) == 5
+        && words[0] == "clone"
+        && list.contains(words, "--bare")
+        && (list.contains(words, "-q") || list.contains(words, "--quiet")) {
+        let _ = network.client.endpoint(Git(clone(words[3])))
+            ?=> |_| "expected an HTTPS Git repository URL"
+        if !std.path.is_name(words[4]) || string.starts_with(words[4], "-") {
+            return Error("expected a new Git directory name")
+        }
+        return Ok(Request(command: CloneBare, url: clone(words[3]), from: "", to: clone(words[4])))
+    }
     if list.len(words) != 6
         || words[0] != "fetch"
         || !list.contains(words, "--no-tags")
@@ -25,7 +39,7 @@ fn parse(words: List[String]) -> Result[Request, String] {
     }
     let _ = network.client.endpoint(Git(clone(words[4])))
         ?=> |_| "expected an HTTPS Git repository URL"
-    Ok(Request(url: clone(words[4]), from: clone(from), to: clone(to)))
+    Ok(Request(command: Fetch, url: clone(words[4]), from: clone(from), to: clone(to)))
 }
 
 fn import_pack(
@@ -56,6 +70,70 @@ fn import_pack(
     Ok(())
 }
 
+fn receive_clone(
+    d: Dir,
+    staging: Dir,
+    request: Request,
+    mut remote: network.package_fetch.Remote,
+    caps: network.git.Capabilities,
+    refs: List[network.git.Reference],
+    format: git.object.Format,
+) -> Result[(), String] waits {
+    let Error(NotFound) = host.stat(d, request.to) else {
+        return Error("Git clone destination already exists")
+    }
+    let mut tips: List[String] = []
+    let mut selected: Map[String, String] = map.new()
+    let mut unique: Map[String, ()] = map.new()
+    let mut head: Option[(String, String)] = None
+    for row in refs {
+        if row.name == "HEAD" {
+            let Some(name) = row.symref else {
+                return Error("cannot clone detached HEAD")
+            }
+            if head != None {
+                return Error("duplicate Git HEAD")
+            }
+            head = Some((clone(name), clone(row.id)))
+        } else if string.starts_with(row.name, "refs/heads/")
+            || string.starts_with(row.name, "refs/tags/") {
+            if row.symref != None || map.contains(selected, row.name) {
+                return Error("invalid remote branch or tag")
+            }
+            map.insert(mut selected, clone(row.name), clone(row.id))
+            if !map.contains(unique, row.id) {
+                list.push(mut tips, clone(row.id))
+                map.insert(mut unique, clone(row.id), ())
+            }
+        }
+    }
+    let Some((target, oid)) = head else {
+        return Error("missing default Git branch")
+    }
+    let Some(branch) = string.strip_prefix(target, "refs/heads/") else {
+        return Error("expected a branch for HEAD")
+    }
+    let Some(id) = map.get(selected, target) else {
+        return Error("missing default Git branch")
+    }
+    if id != oid {
+        return Error("inconsistent Git HEAD")
+    }
+    let mut repo = git.repository.initialize(staging, true, format, branch)?
+    let pack = network.package_fetch.history(mut remote, caps, tips)?
+    import_pack(repo, pack)?
+    for (name, value) in selected {
+        let Some(take key) = git.object.parse(format, value) else {
+            return Error("invalid remote Git object ID")
+        }
+        git.repository.update_ref(mut repo, name, Absent, Some(take key))
+            ?=> |_| "cannot install remote Git ref"
+    }
+    git.repository.clone_bare(mut repo, d, request.to, request.url)
+        ?=> |_| "cannot publish Git clone"
+    Ok(())
+}
+
 fn receive(
     d: Dir,
     staging: Dir,
@@ -66,6 +144,9 @@ fn receive(
     let format: git.object.Format = match caps.format {
         Sha1 => Sha1,
         Sha256 => Sha256
+    }
+    if request.command == CloneBare {
+        return receive_clone(d, staging, request, mut remote, caps, refs, format)
     }
     let mut destination = git.repository.open(d, d)?
     if format != git.repository.format(destination) {
