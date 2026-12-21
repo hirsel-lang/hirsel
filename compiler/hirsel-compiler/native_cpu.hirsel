@@ -1,0 +1,251 @@
+const FEATURE_AES: u64 = 1
+
+const FEATURE_CLMUL: u64 = 2
+
+fn required_cpu_features(members: List[member.Member]) -> u64 {
+    let total = list.len(direct.runtime_names())
+    let aes_id = direct.FIRST_RUNTIME + ir.narrow(total - 3)
+    let clmul_id = direct.FIRST_RUNTIME + ir.narrow(total - 2)
+    let mut mask = 0u64
+    for m in members {
+        for r in m.refs {
+            if r.target == member.Runtime(aes_id) {
+                mask = mask | FEATURE_AES
+            }
+            if r.target == member.Runtime(clmul_id) {
+                mask = mask | FEATURE_CLMUL
+            }
+        }
+    }
+    mask
+}
+
+fn cpu_feature_message(features: u64) -> String {
+    if features == FEATURE_AES {
+        "CpuFeature: missing aes\n"
+    } else if features == FEATURE_CLMUL {
+        "CpuFeature: missing pclmulqdq\n"
+    } else {
+        "CpuFeature: missing aes, pclmulqdq\n"
+    }
+}
+
+// The AArch64 Linux counterpart of `cpu_feature_gate` for starts without the config word. It
+// follows the two-word static data address placeholder that must stay at offset 0.
+// The ID_AA64ISAR0_EL1 AES field is 1 with AES and 2 with AES and PMULL.
+// Uses x9 and, only on failure, x0-x2, x8 and 48 bytes of stack.
+fn arm_cpu_feature_gate(features: u64, take start: Bytes) -> Bytes {
+    if features == 0 {
+        return take start
+    }
+    let mut code = clone(list.slice(start, 0, 8))
+    let raw = string.as_bytes(cpu_feature_message(features))
+    let mut fail: List[u64] = [0xD100C3FFu64]
+    let mut off = 0u64
+    while off < list.len(raw) {
+        for h in 0u64 .. 4 {
+            let mut half = 0u64
+            for j in 0u64 .. 2 {
+                if off + h * 2 + j < list.len(raw) {
+                    half = half | (int.widen(raw[off + h * 2 + j]) << (j * 8))
+                }
+            }
+            let op = if h == 0 {
+                0xD2800009u64
+            } else {
+                0xF2800009u64
+            }
+            ir.push(mut fail, op | (h << 21) | (half << 5))
+        }
+        ir.push(mut fail, 0xF90003E9u64 | ((off / 8) << 10))
+        off += 8
+    }
+    for w in [
+        0xD2800040u64,
+        0x910003E1,
+        0xD2800002 | (list.len(raw) << 5),
+        0xD2800808,
+        0xD4000001,
+    ] {
+        ir.push(mut fail, w)
+    }
+    for w in [0xD2800CE0u64, 0xD2800BC8, 0xD4000001] {
+        ir.push(mut fail, w)
+    }
+    let need = if (features & FEATURE_CLMUL) != 0 {
+        2u64
+    } else {
+        1u64
+    }
+    let head = [
+        0xD5380609u64,
+        0xD3441D29,
+        0xF100013F | (need << 10),
+        0x54000002 | ((list.len(fail) + 1) << 5),
+    ]
+    for w in head {
+        ir.put_word_le(mut code, ir.narrow::[u64, u32](w))
+    }
+    for w in fail {
+        ir.put_word_le(mut code, ir.narrow::[u64, u32](w))
+    }
+    ir.extend(mut code, list.slice(start, 8, list.len(start)))
+    code
+}
+
+// Refuse at startup (exit 103) if required hardware AES-NI / PCLMULQDQ is absent.
+fn cpu_feature_gate(features: u64) -> Bytes {
+    if features == 0 {
+        return ir.empty_list()
+    }
+    let mask: u32 = (
+        if (features & FEATURE_AES) != 0 {
+            0x02000000u32
+        } else {
+            0
+        }
+    )
+        | (
+            if (features & FEATURE_CLMUL) != 0 {
+                0x00000002u32
+            } else {
+                0
+            }
+        )
+    let raw = string.as_bytes(cpu_feature_message(features))
+    let mut fail_body: Bytes = b"\x48\x83\xec\x30"
+    let mut off = 0u64
+    while off < list.len(raw) {
+        let mut word = 0u64
+        for j in 0u64 .. 8 {
+            if off + j < list.len(raw) {
+                word = word | (int.widen(raw[off + j]) << (j * 8))
+            }
+        }
+        ir.put_bytes(mut fail_body, b"\x48\xb8")
+        ir.put_word_le(mut fail_body, word)
+        if off == 0 {
+            ir.put_bytes(mut fail_body, b"\x48\x89\x04\x24")
+        } else {
+            ir.put_bytes(mut fail_body, b"\x48\x89\x44\x24")
+            ir.put_byte(mut fail_body, ir.narrow(off))
+        }
+        off += 8
+    }
+    ir.put_bytes(mut fail_body, b"\xbf\x02\x00\x00\x00\x48\x89\xe6\xba")
+    ir.put_word_le(mut fail_body, ir.narrow::[u64, u32](list.len(raw)))
+    ir.put_bytes(
+        mut fail_body,
+        b"\xb8\x01\x00\x00\x00\x0f\x05\xbf\x67\x00\x00\x00\xb8\xe7\x00\x00\x00\x0f\x05",
+    )
+    let mut code: Bytes = b"\x53\xb8\x01\x00\x00\x00\x31\xc9\x0f\xa2\x5b\x81\xe1"
+    ir.put_word_le(mut code, mask)
+    ir.put_bytes(mut code, b"\x81\xf9")
+    ir.put_word_le(mut code, mask)
+    ir.put_bytes(mut code, b"\x0f\x84")
+    ir.put_word_le(mut code, ir.narrow::[u64, u32](list.len(fail_body)))
+    ir.put_bytes(mut code, fail_body)
+    code
+}
+
+// SSE2 rounding of xmm0 into xmm0 or xmm1 for the SSE4.1 `round` immediates 8 (nearest even),
+// 9 (floor), 10 (ceil) and 11 (trunc). A magnitude of at least 2^52 (2^23 for f32), an infinity or
+// a NaN is already integral and passes through. Below that the integer conversion is exact, nearest
+// even rounds |x| + 2^52 - 2^52, and restoring the sign bit keeps negative zero.
+// Uses rax, rcx, r8, r9, xmm2 and xmm3.
+fn round_lane(single: bool, mode: u8, into: u8) -> Bytes {
+    let mut code: Bytes = if single {
+        b"\x66\x0f\x7e\xc0\x41\x89\xc1\x41\x81\xe1\xff\xff\xff\x7f\x41\x81\xf9\x00\x00\x00\x4b\x89\xc1"
+    } else {
+        b"\x66\x48\x0f\x7e\xc0\x49\xb8\xff\xff\xff\xff\xff\xff\xff\x7f\x49\x89\xc1\x4d\x21\xc1\x49\xb8\x00\x00\x00\x00\x00\x00\x30\x43\x4d\x39\xc1\x48\x89\xc1"
+    }
+    let mut small: Bytes = ir.empty_list()
+    if mode == 8 {
+        ir.put_bytes(
+            mut small,
+            if single {
+                b"\x66\x41\x0f\x6e\xd1\x41\xb8\x00\x00\x00\x4b\x66\x41\x0f\x6e\xd8\xf3\x0f\x58\xd3\xf3\x0f\x5c\xd3"
+            } else {
+                b"\x66\x49\x0f\x6e\xd1\x66\x49\x0f\x6e\xd8\xf2\x0f\x58\xd3\xf2\x0f\x5c\xd3"
+            },
+        )
+    } else {
+        let back: Bytes = if single {
+            b"\xf3\x0f\x2a\xd1"
+        } else {
+            b"\xf2\x48\x0f\x2a\xd1"
+        }
+        ir.put_bytes(
+            mut small,
+            if single {
+                b"\xf3\x0f\x2c\xc8"
+            } else {
+                b"\xf2\x48\x0f\x2c\xc8"
+            },
+        )
+        // Floor steps down when the truncation is above x and ceil steps up when it is below.
+        if mode == 9 || mode == 10 {
+            ir.put_bytes(mut small, back)
+            if !single {
+                ir.put_byte(mut small, 0x66)
+            }
+            ir.put_bytes(
+                mut small,
+                if mode == 9 {
+                    b"\x0f\x2e\xd0\x76"
+                } else {
+                    b"\x0f\x2e\xc2\x76"
+                },
+            )
+            if single {
+                ir.put_byte(mut small, 3)
+            } else {
+                ir.put_bytes(mut small, b"\x04\x48")
+            }
+            ir.put_bytes(
+                mut small,
+                if mode == 9 {
+                    b"\x83\xe9\x01"
+                } else {
+                    b"\x83\xc1\x01"
+                },
+            )
+        }
+        ir.put_bytes(mut small, back)
+    }
+    ir.put_bytes(
+        mut small,
+        if single {
+            b"\x66\x0f\x7e\xd1\x41\x89\xc0\x45\x31\xc8\x44\x09\xc1"
+        } else {
+            b"\x66\x48\x0f\x7e\xd1\x49\x89\xc0\x4d\x31\xc8\x4c\x09\xc1"
+        },
+    )
+    ir.put_bytes(mut code, b"\x0f\x83")
+    ir.put_word_le(mut code, ir.narrow::[u64, u32](list.len(small)))
+    ir.put_bytes(mut code, small)
+    ir.put_bytes(
+        mut code,
+        if single {
+            b"\x66\x0f\x6e"
+        } else {
+            b"\x66\x48\x0f\x6e"
+        },
+    )
+    ir.put_byte(
+        mut code,
+        if into == 0 {
+            0xC1
+        } else {
+            0xC9
+        },
+    )
+    code
+}
+
+fn rounded(prefix: Bytes, single: bool, mode: u8, into: u8, rest: Bytes) -> Bytes {
+    let mut code = clone(prefix)
+    ir.put_bytes(mut code, round_lane(single, mode, into))
+    ir.put_bytes(mut code, rest)
+    code
+}

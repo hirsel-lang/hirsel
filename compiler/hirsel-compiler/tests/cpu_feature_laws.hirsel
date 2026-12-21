@@ -1,0 +1,204 @@
+// A linked image may execute an instruction beyond the x86-64 SSE2 or AArch64 base only
+// behind a start gate that refuses a host without it, for every kind of entry.
+
+const X86_AES: u32 = 0x02000000
+
+const X86_CLMUL: u32 = 0x00000002
+
+// The cpuid leaf 1 ecx bits that the x86 code of `m` needs. SSE4.1 and the rest of the
+// 0F38 and 0F3A maps have no gate, so they must not appear at all.
+fn x86_needs(m: member.Member) -> u32 {
+    let mut need = 0u32
+    for sec in m.sections {
+        if sec.role != member.Code {
+            continue
+        }
+        let code = clone(list.slice(m.bytes, sec.start, sec.start + sec.len))
+        let Ok(insns) = direct_check.decode(code) else {
+            fail("undecodable x86 member")
+        }
+        for insn in insns {
+            if insn.opcode != 0x0F38 && insn.opcode != 0x0F3A {
+                continue
+            }
+            let mut k = insn.at
+            while code[k] != 0x0F {
+                k += 1
+            }
+            let op = code[k + 2]
+            if insn.opcode == 0x0F38 && (op == 0xDC || op == 0xDD) {
+                need = need | X86_AES
+            } else if insn.opcode == 0x0F3A && op == 0x44 {
+                need = need | X86_CLMUL
+            } else {
+                fail("ungated x86 instruction 0f \(insn.opcode & 0xFF) \(op)")
+            }
+        }
+    }
+    need
+}
+
+fn runtime_index(name: String) -> u64 {
+    let names = direct.runtime_names()
+    for i in 0u64 .. list.len(names) {
+        if names[i] == name {
+            return i
+        }
+    }
+    fail("missing runtime \(name)")
+}
+
+// The ecx mask the start compares after cpuid, or zero without a gate.
+fn x86_gate(start: Bytes) -> u32 {
+    let Ok(insns) = direct_check.decode(start) else {
+        fail("undecodable x86 start")
+    }
+    for i in 0u64 .. list.len(insns) {
+        if insns[i].opcode == 0x0FA2 {
+            // push rbx; mov eax, 1; xor ecx, ecx; cpuid; pop rbx; and ecx, imm32
+            let and_at = insns[i + 2].at
+            assert(start[and_at] == 0x81 && start[and_at + 1] == 0xE1)
+            return list.word_le(start, and_at + 2)
+        }
+    }
+    0
+}
+
+// 1 for AES and 2 for AES with PMULL, as the ID_AA64ISAR0_EL1 AES field counts them.
+fn arm_needs(m: member.Member) -> u64 {
+    let mut need = 0u64
+    for pc in m.exec.insns {
+        let w: u32 = list.word_le(m.bytes, pc)
+        if (w & 0xFFFFCC00) == 0x4E284800 && need == 0 {
+            need = 1
+        }
+        if (w & 0xBFE0FC00) == 0x0EE0E000 {
+            need = 2
+        }
+    }
+    need
+}
+
+// The AES field level a start refuses to run below: the config word of the sealed start,
+// or the comparison after the task start's own ID_AA64ISAR0_EL1 read.
+fn arm_gate(start: member.Member, sealed: bool) -> u64 {
+    let code = view start.bytes
+    if sealed {
+        let cfg: u64 = list.word_le(code, list.len(code) - 16)
+        return if (cfg >> 63) != 0 {
+            2
+        } else {
+            cfg >> 62
+        }
+    }
+    for pc in start.exec.insns {
+        if list.word_le::[u32](code, pc) == 0xD5380609 {
+            let cmp: u32 = list.word_le(code, pc + 8)
+            assert((cmp & 0xFFC003FF) == 0xF100013F)
+            return int.widen((cmp >> 10) & 0xFFF)
+        }
+    }
+    0
+}
+
+@test
+fn instructions_beyond_the_base_isa_run_only_behind_the_start_gate() -> Result[(), ()] {
+    let rounding =
+        #|fn f(x: f64, y: f32) -> i64 {
+        #|    let a = float.floor(x) + float.ceil(x) + float.trunc(x) + float.round(x) + float.round_even(x)
+        #|    let b = float.floor(y) + float.ceil(y) + float.trunc(y) + float.round(y) + float.round_even(y)
+        #|    let r: Result[i64, FloatError] = float.to_int(a)
+        #|    let s: Result[i32, FloatError] = float.to_int(b)
+        #|    match (r, s) {
+        #|        (Ok(p), Ok(q)) => p + int.widen(q),
+        #|        _ => 0,
+        #|    }
+        #|}
+        #|
+    let crypto =
+        #|fn g() -> bool {
+        #|    let s: Simd[u8, 16] = simd.splat(1u8)
+        #|    let a: Simd[u64, 2] = simd.from([3u64, 0])
+        #|    simd.any(simd.aes_round(s, s, simd.MixColumns)) && simd.any(simd.clmul(a, a, simd.Low64, simd.Low64))
+        #|}
+        #|
+    let aes =
+        #|fn g() -> bool {
+        #|    let s: Simd[u8, 16] = simd.splat(1u8)
+        #|    simd.any(simd.aes_round(s, s, simd.LastRound))
+        #|}
+        #|
+    let plain_main = "fn main() -> i64 { 0 }\n"
+    let task_main =
+        "pub fn main(t: Tasks) -> Result[(), Exit] waits {\n    let _ = t\n    Ok(())\n}\n"
+    let float_main = "fn main() -> i64 { f(2.5, 2.5f32) }\n"
+    let gate_main = "fn main() -> i64 { if g() { 1 } else { 0 } }\n"
+    let gate_task =
+        "pub fn main(t: Tasks) -> Result[(), Exit] waits {\n    let _ = t\n    assert(g())\n    Ok(())\n}\n"
+    let float_task =
+        "pub fn main(t: Tasks) -> Result[(), Exit] waits {\n    let _ = t\n    assert(f(0.5, 0.5f32) == 0)\n    Ok(())\n}\n"
+    let gate_net =
+        "pub fn main(n: Net, t: Tasks) -> Result[(), Exit] waits {\n    let _ = n\n    let _ = t\n    assert(g())\n    Ok(())\n}\n"
+    // The grants are none, Tasks, or Net and Tasks for a scoped root.
+    let cases: List[
+        (String, u64, u32, u64),
+    ] = [
+        (plain_main, 0, 0, 0),
+        (task_main, 1, 0, 0),
+        ("\(rounding)\(float_main)", 0, 0, 0),
+        ("\(rounding)\(float_task)", 1, 0, 0),
+        ("\(crypto)\(gate_main)", 0, X86_AES | X86_CLMUL, 2),
+        ("\(crypto)\(gate_task)", 1, X86_AES | X86_CLMUL, 2),
+        ("\(aes)\(gate_task)", 1, X86_AES, 1),
+        ("\(crypto)\(gate_net)", 2, X86_AES | X86_CLMUL, 2),
+    ]
+    for (src, kind, x86_want, arm_want) in cases {
+        let (m, c) = st_check_source(src)?
+        let is_task = kind != 0
+        let mut grants: List[native.Grant] = ir.empty_list()
+        if kind == 2 {
+            ir.push(mut grants, option.unwrap(native.grant("Net=Connect 127.0.0.0/8 80-80")))
+        }
+        if is_task {
+            ir.push(mut grants, option.unwrap(native.grant("Tasks")))
+        }
+        let mut sx = native.session()
+        if let Error(why) = native.standalone_target(mut sx, m, c, grants, member.X86_64Linux) {
+            fail(why)
+        }
+        let Some(xlink) = native.checked_link(sx) else {
+            fail("missing x86 link")
+        }
+        let mut need = 0u32
+        let mut rounds = 0u64
+        for mem in xlink.members {
+            need = need | x86_needs(mem)
+            for name in ["f64_floor", "f32_round_even", "f64_to_int", "f32_to_int"] {
+                if mem.header.origin
+                    == member.Runtime(direct.FIRST_RUNTIME + int.narrow(runtime_index(name))) {
+                    rounds += 1
+                }
+            }
+        }
+        assert((rounds == 4) == string.contains(src, "float.floor"))
+        assert(need == x86_want)
+        assert(x86_gate(xlink.members[0].bytes) == need)
+        let mut sa = native.session()
+        if let Error(why) = native.standalone_target(mut sa, m, c, grants, member.Aarch64Linux) {
+            fail(why)
+        }
+        let Some(alink) = native.checked_link(sa) else {
+            fail("missing aarch64 link")
+        }
+        let mut aneed = 0u64
+        for mem in alink.members {
+            let n = arm_needs(mem)
+            if n > aneed {
+                aneed = n
+            }
+        }
+        assert(aneed == arm_want)
+        assert(arm_gate(alink.members[0], !is_task) == aneed)
+    }
+    Ok(())
+}
