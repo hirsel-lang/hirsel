@@ -33,6 +33,15 @@ extern UnitSpawn hirsel_core_spawn_unit(Word, Word, Word, Word *, const Unit *, 
 extern Join hirsel_core_join(Word, Word, Word *, Word);
 extern bool hirsel_core_observers_install(const void *);
 
+typedef struct { char *data; Word len, cap; } Buffer;
+extern Outcome hirsel_core_provide_dir(Word, Word, Word);
+extern Outcome hirsel_core_provide_clock(Word, Word, Word, Word);
+extern Outcome hirsel_core_host_op(Word, uint8_t, Word, Buffer *, uint8_t, Word);
+extern Outcome hirsel_core_port_next(Word, Word, Word);
+extern Outcome hirsel_core_port_reply(Word, Word, Word, Word, Word, Word, Word, Word, Word, Word, Word);
+extern Outcome hirsel_core_port_fill(Word, Word, Word, Buffer *, Word);
+extern Outcome hirsel_core_call_word(Word, Word, Word, Word);
+
 static char path[] = "sim-controls-XXXXXX";
 static unsigned requested;
 static bool admission;
@@ -239,6 +248,149 @@ static void live_grants(void) {
     }
 }
 
+static Word ok(Outcome r) {
+    assert(!r.error && !r.status);
+    return r.value;
+}
+
+static unsigned variant;
+static uint8_t disk(Word ctx, Word *out, Word *input) {
+    const Word ops[] = {0, 12, 10, 18};
+    Word port = *input;
+    for (unsigned i = 0; i < 4; ++i) {
+        Word id = ok(hirsel_core_port_next(ctx, port, 0));
+        assert(id && ok(hirsel_core_call_word(ctx, id, 0, 0)) == ops[i]);
+        Word tag = 0, value = 0;
+        if (!i) {
+            tag = 6;
+            value = 41;
+        } else if (i == 2 && variant == 4) {
+            tag = 1;
+            value = 2;
+        } else if (i == 2) {
+            Buffer bytes = {variant == 3 ? "replY" : "reply", 5, 5};
+            assert(ok(hirsel_core_port_fill(ctx, port, id, &bytes, 0)) == 5);
+            tag = 3;
+            value = 5;
+        }
+        assert(!ok(hirsel_core_port_reply(ctx, port, id, tag, value, 0, 0, 0, 0, 0, 0)));
+    }
+    *out = 1;
+    return 0;
+}
+
+static uint8_t fixture(Word ctx, Word cfg, Word out) {
+    (void)cfg;
+    (void)out;
+    const Value word = {8, 8, 8, 0};
+    Word dir = ok(hirsel_core_provide_dir(ctx, 128, 0)), result;
+    Spawn server = hirsel_core_spawn(ctx, 10, 4096, &dir, disk, (Layout){word, word}, 1);
+    assert(server.task);
+    Buffer name = {"log", 3, 3};
+    Word file = ok(hirsel_core_host_op(ctx, 0, dir, &name, 4, 0));
+    char storage[64];
+    memset(storage, (int)variant, sizeof storage);
+    char *ptr = storage + variant;
+    memcpy(ptr, variant == 2 ? "draFt" : "draft", 5);
+    Buffer write = {ptr, 5, sizeof storage - variant};
+    Outcome sent = hirsel_core_host_op(ctx, 2, file, &write, 0, 0);
+    assert(!ok(sent) && sent.written == 5);
+    Buffer read = {ptr + 16, 0, 12};
+    Outcome received = hirsel_core_host_op(ctx, 1, file, &read, 0, 0);
+    if (variant == 4) assert(received.error == 2 && !read.len);
+    else assert(ok(received) == 5 && read.len == 5 && !memcmp(read.data, variant == 3 ? "replY" : "reply", 5));
+    assert(!ok(hirsel_core_host_op(ctx, 3, file, NULL, 0, 0)));
+    assert(!hirsel_core_join(ctx, server.task, &result, 3).kind && result == 1);
+    Word now = variant == 5 ? 43 : 42;
+    Word supplied = ok(hirsel_core_provide_clock(ctx, now, 0, 0));
+    assert(ok(hirsel_core_host_clock(ctx, 11, supplied, 0, 0, 0)) == now);
+    return 0;
+}
+
+static const char *evidence(const char *json) {
+    const char prefix[] = "\"provider_evidence_digest\":\"v1:";
+    const char *p = strstr(json, prefix);
+    assert(p);
+    p += sizeof prefix - 1;
+    assert(strspn(p, "0123456789abcdef") == 64 && p[64] == '"');
+    return p;
+}
+
+static void providers(void) {
+    Word params[] = {9, 0};
+    Word input[48] = {[0]=65536, [5]=512, [7]=(Word)params, [8]=1};
+    assert(!setenv("HIRSEL_TEST_SIM_CAPTURE", path, 1));
+    assert(!setenv("HIRSEL_TEST_SIM_SEED", "7", 1));
+    assert(!setenv("HIRSEL_TEST_SIM_SKEW", "off", 1));
+    char first[4096] = {0};
+    assert(!hirsel_core_os_run(input, 0, fixture));
+    report(first, sizeof first);
+    assert(!strstr(first, "draft") && !strstr(first, "reply"));
+    assert(!unsetenv("HIRSEL_TEST_SIM_SKEW"));
+    assert(!setenv("HIRSEL_TEST_SIM_REPLAY", "hsim1:0000000000000000:0000000000000007:off:aeaqaaa", 1));
+    for (variant = 1; variant <= 5; ++variant) {
+        char next[4096] = {0};
+        assert(!hirsel_core_os_run(input, 0, fixture));
+        report(next, sizeof next);
+        assert(!memcmp(strstr(first, "\"trace_digest\":"), strstr(next, "\"trace_digest\":"), 16 + 64));
+        assert((!memcmp(evidence(first), evidence(next), 64)) == (variant == 1));
+        assert(strstr(next, "\"script_matched\":true"));
+    }
+    assert(!unsetenv("HIRSEL_TEST_SIM_CAPTURE"));
+    assert(!unsetenv("HIRSEL_TEST_SIM_SEED"));
+    assert(!unsetenv("HIRSEL_TEST_SIM_REPLAY"));
+}
+
+static uint8_t advance(Word ctx, Word cfg, Word out) {
+    (void)cfg;
+    (void)out;
+    for (Word i = 5; i <= 10; i += 5) {
+        assert(!ok(hirsel_core_host_clock(ctx, 13, 0, i, 0, 0)));
+        assert(ok(hirsel_core_host_clock(ctx, 11, 3, 0, 0, 0)) == i);
+    }
+    if (variant == 1) hirsel_core_host_clock(ctx, 13, 0, 15, 0, 0);
+    if (variant == 2) hirsel_core_host_sleep_until(ctx, 3, 15, 0);
+    assert(!variant);
+    return 0;
+}
+
+static void horizon(void) {
+    Word params[] = {2, 0, 9, 0};
+    Word input[48] = {[0]=65536, [5]=516, [7]=(Word)params, [8]=2};
+    assert(!setenv("HIRSEL_TEST_SIM_CAPTURE", path, 1));
+    for (variant = 0; variant < 4; ++variant) {
+        assert(!setenv("HIRSEL_TEST_SIM_UNTIL_NS", variant == 3 ? "76" : "10", 1));
+        if (variant == 3) assert(!setenv("HIRSEL_TEST_SIM_REPLAY", TOKEN "aeaqcaabaeau2", 1));
+        pid_t child = fork();
+        assert(child >= 0);
+        if (!child) _exit(hirsel_core_os_run(input, 0, variant == 3 ? schedule : advance));
+        int status;
+        assert(waitpid(child, &status, 0) == child && WIFEXITED(status));
+        assert(WEXITSTATUS(status) == (variant ? 103 : 0));
+        char json[4096] = {0};
+        report(json, sizeof json);
+        if (!variant) {
+            assert(strstr(json, "\"outcome\":\"exited:0\"") && strstr(json, "\"now_world_ns\":10,"));
+            continue;
+        }
+        assert(strstr(json, "\"outcome\":\"horizon_exceeded\"") && strstr(json, "\"script_matched\":false"));
+        assert(strstr(json, "\"last_progress\":{\"step\":0,\"elapsed_ns\":"));
+        if (variant == 3) {
+            assert(strstr(json, "\"horizon_ns\":76,\"next_timer_ns\":null"));
+            assert(strstr(json, "\"unrun_units\":[2],\"unrun_tasks\":[[0,1]]"));
+            assert(strstr(json, "\"now_world_ns\":0,") && strstr(json, "\"interleaving\":[]"));
+        } else {
+            assert(strstr(json, "\"horizon_ns\":10,\"next_timer_ns\":15"));
+            assert(strstr(json, "\"elapsed_ns\":10,") && strstr(json, "\"now_world_ns\":10,"));
+        }
+    }
+    assert(!unsetenv("HIRSEL_TEST_SIM_REPLAY"));
+    assert(!unsetenv("HIRSEL_TEST_SIM_CAPTURE"));
+    assert(!setenv("HIRSEL_TEST_SIM_UNTIL_NS", "18446744073709551616", 1));
+    assert(hirsel_core_os_run(input, 0, advance) == 103);
+    assert(!unsetenv("HIRSEL_TEST_SIM_UNTIL_NS"));
+}
+
 int main(void) {
     int fd = mkstemp(path);
     assert(fd >= 0 && !close(fd) && !unlink(path));
@@ -249,5 +401,8 @@ int main(void) {
     assert(hirsel_core_observers_install(ops));
     replay();
     live_grants();
+    providers();
+    horizon();
+    puts("Sim capture, evidence, replay, horizon and refusals passed");
     return 0;
 }
