@@ -24,7 +24,7 @@ type FrontRow {
     backlog: Deque[(u8, Bytes)],
     uncovered: u64,
     scratch: bool,
-    paused_piece: Option[FrontPieceSource],
+    paused_piece: Option[(FrontPieceSource, Bytes, u64)],
     shared: bool,
     shared_key: u64,
     assembly_ns: u64,
@@ -412,12 +412,11 @@ fn front_row_decode(
     session: u64,
     mut row: Box[FrontRow],
     data: Bytes,
-    start: u64,
+    mut cursor: u64,
     sampled: Option[u64],
     take first: Option[(std.websocket.Event, CreditAmount)],
     out: Sender[FrontIn],
 ) -> Option[bool] {
-    let mut cursor = start
     let maximum = row.maximum
     let mut cached_now = sampled
     let mut pending = take first
@@ -600,7 +599,7 @@ fn front_row_decode(
             },
             None => front_row_flush(mut group, session, mut row, out),
         }
-        if flushed != Some(true) {
+        if flushed != Some(true) || front_needs_credit(row) {
             return flushed
         }
     }
@@ -609,17 +608,15 @@ fn front_row_decode(
 
 type FrontPieceSource = SharedPiece | RelayedPiece | LocalPiece
 
-fn front_pause_piece(mut row: Box[FrontRow], source: FrontPieceSource) -> bool {
-    if row.state == Live && row.credit == 0u64 && map.len(row.hashes.partial) != 0u64 {
-        row.paused_piece = Some(source)
-        return true
-    }
-    false
+fn front_needs_credit(row: Box[FrontRow]) -> bool noalloc {
+    row.state == Live
+        && row.credit == 0u64
+        && (map.len(row.hashes.partial) != 0u64 || row.stated && deque.len(row.backlog) != 0u64)
 }
 
 type FrontPieceRead =
     MoreBytes(u64)
-    | PausedBytes
+    | PausedBytes(u64)
     | DrainBytes(Option[(std.websocket.Event, CreditAmount)])
 
 fn front_row_bytes(
@@ -653,8 +650,9 @@ fn front_row_bytes(
                 let (take event, remaining) = front_row_next(mut row, data, mut cursor, mut spare)
                 if let Need = event {
                     if std.websocket.incomplete(row.decoder) {
-                        if front_pause_piece(mut row, source) {
-                            return PausedBytes
+                        if front_needs_credit(row) {
+                            row.paused_piece = Some((source, list.new(), 0u64))
+                            return PausedBytes(row.shared_key)
                         }
                         return MoreBytes(row.shared_key)
                     }
@@ -666,21 +664,47 @@ fn front_row_bytes(
     group.scratch_left = spare
     let first = match take read {
         None => return true,
-        Some(PausedBytes) => return true,
+        Some(PausedBytes(key)) => return front_pause_read(mut group, key, source),
         Some(MoreBytes(key)) => return front_next_piece(mut group, session, key, source, out),
         Some(DrainBytes(take ready)) => take ready,
     }
     let mut row = option.unwrap(map.remove(mut group.rows, session))
     let id = row.connection
-    let kept = front_row_decode(mut group, session, mut row, data, cursor, sampled, take first, out)
+    let kept = front_row_decode(
+        mut group,
+        session,
+        mut row,
+        data,
+        mut cursor,
+        sampled,
+        take first,
+        out,
+    )
     let key = row.shared_key
-    let pause = kept == Some(true) && front_pause_piece(mut row, source)
+    let pause = kept == Some(true) && front_needs_credit(row)
+    if pause {
+        // Keep only the unread suffix of this loan. Resume it before renewing socket credit.
+        row.paused_piece = Some((source, clone(list.slice(data, cursor, list.len(data))), 0u64))
+    }
     map.insert(mut group.rows, session, take row)
     match kept {
         None => false,
         Some(false) => finish_front_client(mut group, id, out),
-        Some(true) => pause || front_next_piece(mut group, session, key, source, out),
+        Some(true) => if pause {
+            front_pause_read(mut group, key, source)
+        } else {
+            front_next_piece(mut group, session, key, source, out)
+        },
     }
+}
+
+fn front_pause_read(mut group: FrontGroup, key: u64, source: FrontPieceSource) -> bool {
+    if let SharedPiece = source {
+        if let Some(mut shared) = group.shared {
+            let _ = std.net.shared_credit(mut shared, key, 0u64)
+        }
+    }
+    true
 }
 
 fn front_next_piece(
@@ -1099,17 +1123,35 @@ fn front_row_credit(
     }
     let mut row = take held
     let id = row.connection
-    let delivered = if row.state == Live {
+    let mut delivered = if row.state == Live {
         row.credit = int.saturating_add(row.credit, grant)
         front_row_flush(mut group, session, mut row, out)
     } else {
         Some(true)
     }
     let key = row.shared_key
-    let resume = if row.credit > 0u64 {
-        replace(mut row.paused_piece, None)
-    } else {
-        None
+    let mut resume: Option[FrontPieceSource] = None
+    if delivered == Some(true) && row.state == Live && !front_needs_credit(row) {
+        if let Some((source, take data, start)) = replace(mut row.paused_piece, None) {
+            let mut cursor = start
+            if cursor < list.len(data) {
+                delivered = front_row_decode(
+                    mut group,
+                    session,
+                    mut row,
+                    data,
+                    mut cursor,
+                    None,
+                    None,
+                    out,
+                )
+            }
+            if front_needs_credit(row) {
+                row.paused_piece = Some((source, take data, cursor))
+            } else {
+                resume = Some(source)
+            }
+        }
     }
     map.insert(mut group.rows, session, take row)
     match delivered {

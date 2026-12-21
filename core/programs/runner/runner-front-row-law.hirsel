@@ -1945,3 +1945,137 @@ fn grant_cut_filters_interleaved_session_input() -> Result[(), ()] {
     assert(!front_exclude_input(mut callback, 7u64))
     Ok(())
 }
+
+@test
+fn front_subscribe_flood_preserves_the_overload_reply(
+    n: Net,
+    clock: Clock,
+    tasks: Tasks,
+    random: Random,
+) -> Result[(), String] waits {
+    let mut front = framed_law(n, clock, tasks)
+    let (session, take source, take sink) = framed_law_client(mut front, n)
+    let mut reader = take source
+    let mut writer = take sink
+    framed_law_hello(mut front, session, mut writer)
+    framed_law_send(mut front, Bound(session, 0u64, 0u64))
+    let (head, _requests): (Sender[HeadInput], Receiver[HeadInput]) = channel.new(1u64)
+    let reg = result.unwrap(placed(subs_place, 1048576u64))
+    let cfg = wire_defaults(1048576u64, std.http_origin.native_origin())
+    let encoder = result.unwrap(std.wsock.outbound(Server, cfg.socket, None))
+    let service: Service[
+        WireSession[()],
+    ] = wire_service_seed(random, no_wire(), head, clock, tasks, cfg, string.new())
+    let Service(context: take initial, ..) = take service
+    let mut owner = take initial
+    let mut work = wire_work()
+    let (post, inbox) = publisher_channel(1u64, RowsOnly)
+    owner.publisher = Some(share_post(post))
+    owner.seat.joined = Some(7u64)
+    wire_law_open(mut owner, law_caller(1u64))
+    wire_know(mut owner, reg, query_key(q1))
+    result.unwrap(try_input(post, Drained))
+    let codec: std.codec.Codec[Frame] = std.codec.of()
+    let mut flood: Bytes = list.new()
+    for id in 1u32 .. 65u32 {
+        let mut payload: Bytes = list.new()
+        result
+            .unwrap(std.codec.encode(
+            codec,
+            mut payload,
+            Subscribe(id, 0u32, no_arg(), None, None, None),
+        ))
+        list.append(mut flood, framed_law_frame(130u8, payload))
+    }
+    assert(list.len(flood) > 1024u64)
+    framed_law_send(mut front, Credit(session, 1u64))
+    let barrier: FrontOut = Unit(
+        session,
+        FrontRelease(auth_end: None, guarded: false, starts_frame: true),
+        result.unwrap(wire_encode(encoder, Pong(1u64))),
+    )
+    let Pong(1u64) = placed_call_deliver(mut front, mut reader, take barrier) else {
+        fail("session was not ready")
+    }
+    let _ = placed_call_sent(mut front, session)
+    result.unwrap(host.send_pair(mut writer, flood, b"", Never))
+    let until = At(clock, std.clock.deadline_after_ms(host.mono_ns(clock), 5000u64))
+    for id in 1u32 .. 65u32 {
+        let (take spans, take raw) = match row_law_receive_until(mut front, until) {
+            Some(Messages(take spans, take raw)) => (take spans, take raw),
+            Some(Closed(_, Violation(code))) => fail("subscription \(id) closed with \(code)"),
+            Some(Closed(..)) => fail("subscription \(id) closed"),
+            Some(_) => fail("unexpected event at subscription \(id)"),
+            None => fail("subscription \(id) stalled"),
+        }
+        assert(list.len(spans) == 1u64 && spans[0u64] == (session, list.len(raw)))
+        let Subscribe(
+            sub,
+            slot,
+            take arg,
+            None,
+            None,
+            None,
+        ) = result.unwrap(std.codec.decode(codec, raw)) else {
+            fail("lost subscription")
+        }
+        assert(sub == id && arg == no_arg())
+        let plan = result
+            .unwrap(wire_plan_subscribe(mut owner, reg, sub, slot, take arg, None, None, None))
+        let PlannedSubscribe(..) = view plan else {
+            fail("unexpected subscription refusal")
+        }
+        let _ = result.unwrap(wire_step(mut owner, mut work, WPrepared(box.new(take plan))))
+        let reply = option.unwrap(result.unwrap(wire_step(mut owner, mut work, WPoll(true))))
+        let Ended(refused, Refused(Overloaded)) = view reply else {
+            fail("expected publisher overload at \(id)")
+        }
+        assert(refused == id && list.is_empty(owner.seat.subs))
+        if id == 64u32 {
+            let unit: FrontOut = Unit(
+                session,
+                FrontRelease(auth_end: None, guarded: false, starts_frame: true),
+                result.unwrap(wire_encode(encoder, reply)),
+            )
+            let Ended(
+                64u32,
+                Refused(Overloaded),
+            ) = placed_call_deliver(mut front, mut reader, take unit) else {
+                fail("peer did not receive the refusal")
+            }
+            let _ = placed_call_sent(mut front, session)
+        }
+        framed_law_send(mut front, Credit(session, 1u64))
+    }
+    let Ok(Command(Drained)) = channel.try_receive(plain_messages(inbox)) else {
+        fail("publisher queue changed under refusal")
+    }
+    placed_call_send(mut writer, Subscribe(65u32, 0u32, no_arg(), None, None, None))
+    let Some(Messages(_, take raw)) = row_law_receive_until(mut front, until) else {
+        fail("the session did not resume")
+    }
+    let Subscribe(
+        65u32,
+        slot,
+        take arg,
+        None,
+        None,
+        None,
+    ) = result.unwrap(std.codec.decode(codec, raw)) else {
+        fail("wrong subscription after drain")
+    }
+    let plan = result
+        .unwrap(wire_plan_subscribe(mut owner, reg, 65u32, slot, take arg, None, None, None))
+    let PlannedSubscribe(..) = view plan else {
+        fail("unexpected subscription refusal")
+    }
+    let _ = result.unwrap(wire_step(mut owner, mut work, WPrepared(box.new(take plan))))
+    let Ok(
+        Command(WireSubscribed(7u64, 65u32, _, _)),
+    ) = channel.try_receive(plain_messages(inbox)) else {
+        fail("subscription did not reach the publisher after drain")
+    }
+    let FramedLaw(group: take group, ..) = take front
+    let _ = task.cancel_join(take group)
+    Ok(())
+}
