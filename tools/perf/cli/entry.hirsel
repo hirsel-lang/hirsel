@@ -1,12 +1,98 @@
-// hirsel-perf-entry: the measurement host's fixed SSH command, `ENTRY ROLE`. It holds no
-// directory or exec grant, so one user-owned binary at the deployment's `entry` path serves it
-// with nothing else installed: one bounded frame in on stdin, one frame out on stdout.
+// hirsel-perf-entry: the measurement host's fixed SSH command, `ENTRY ROLE`, run as the
+// box's user from any user-owned path: one bounded frame in on stdin, one frame out on
+// stdout. It holds no exec grant. A `probe` body is a lease id: the entry spools a probe
+// request for the box lease service (deploy/box-lease), holds an exclusive lock on its
+// .alive file while it waits, so the service ends the window if this process ends, and
+// returns the service's answer. A dropped non-interactive SSH connection does not end it
+// before it writes, so a lost client's window runs to measurement or the watchdog.
 
 const USAGE_EXIT: u8 = 64u8
 
 const WRITE: u8 = 74u8
 
-pub fn main(argv: Args, input: Stdin, out: Stdout, err: Stderr) -> Result[(), Exit] waits {
+/// The longest a probe waits: the watchdog, the restore reserve and a minute of slack.
+const PROBE_WAIT_S: u64 = 1245u64
+
+fn removed(d: Dir, p: String) waits {
+    let _ = std.file.remove(d, p)
+}
+
+/// Writes the request under a name the path unit ignores, then renames it into place, so
+/// the service never reads a partial request. A plain write keeps the entry's group-readable
+/// mode, which the unprivileged lease user reads through the spool's group.
+fn spool_request(spool: Dir, id: String) -> Result[(), String] waits {
+    let part = "\(id).part"
+    std.file.write(spool, part, string.into_bytes(string.from("probe\n")))
+        ?=> |_| string.from("write")
+    let from = std.dir.component(string.into_bytes(take part)) ?=> |_| string.from("name")
+    let to = std.dir.component(string.into_bytes("\(id).request")) ?=> |_| string.from("name")
+    std.file.rename_component(spool, from, to) ?=> |_| string.from("rename")
+    Ok(())
+}
+
+/// Spools one probe window and waits for the lease service's whole answer.
+pub fn probe_window(spool: Dir, c: Clock, body: String) -> String waits {
+    let id = string.from(string.trim(body))
+    if !boxlease.lease_id_ok(id) {
+        return string.from("refused: a probe body is one lease id of letters, digits and dashes")
+    }
+    let alive = "\(id).alive"
+    let reply = "\(id).reply"
+    let request = "\(id).request"
+    let f = match std.file.open(spool, alive, CreateNew) {
+        Ok(take f) => take f,
+        Error(Exists) => return "refused: lease \(id) is already spooled",
+        Error(e) => return "blocked: cannot spool \(id): \(host.durable.io_text(e))",
+    }
+    let held = match std.file.try_lock(take f) {
+        Ok(take l) => take l,
+        Error(_) => {
+            removed(spool, alive)
+            return "blocked: cannot lock \(alive)"
+        },
+    }
+    let mut answer = "failed: the lease service gave no answer within \(PROBE_WAIT_S) s"
+    match std.file.write(spool, reply, list.new()) {
+        Ok(()) => (),
+        Error(e) => {
+            answer = "blocked: cannot create \(reply): \(host.durable.io_text(e))"
+        },
+    }
+    if string.starts_with(answer, "failed") {
+        match spool_request(spool, id) {
+            Ok(()) => {
+                for _ in 0u64 .. PROBE_WAIT_S {
+                    std.clock.sleep_ns(c, 1000000000u64)
+                    let mut got = string.new()
+                    if result.is_ok(std.file.read_string_bounded(spool, mut got, reply, 65536u64))
+                        && string.ends_with(got, boxlease.END) {
+                        let n = string.byte_len(got) - string.byte_len(boxlease.END)
+                        answer = string.from(string.slice(got, 0u64, n))
+                        break
+                    }
+                }
+            },
+            Error(_) => {
+                answer = "blocked: cannot spool \(request)"
+            },
+        }
+    }
+    removed(spool, "\(id).part")
+    removed(spool, request)
+    removed(spool, reply)
+    removed(spool, alive)
+    let _ = take held
+    answer
+}
+
+pub fn main(
+    argv: Args,
+    input: Stdin,
+    out: Stdout,
+    err: Stderr,
+    spool: Dir,
+    c: Clock,
+) -> Result[(), Exit] waits {
     let role = match (args.len(argv), args.get(argv, 0u64)) {
         (1u64, Some(r)) => clone(r),
         _ => string.new(),
@@ -18,6 +104,18 @@ pub fn main(argv: Args, input: Stdin, out: Stdout, err: Stderr) -> Result[(), Ex
     }
     let mut raw: Bytes = list.new()
     std.io.read_all(input, mut raw) ?=> |_| Exit(status: WRITE)
-    stdout.write_bytes(out, commands.receive(role, take raw)) ?=> |_| Exit(status: WRITE)
+    let framed = if role == "probe" {
+        let answer = match control.transport.decode(role, take raw) {
+            Ok(body) => match string.from_utf8(take body) {
+                Ok(text) => probe_window(spool, c, text),
+                Error(_) => string.from("refused: request is not UTF-8"),
+            },
+            Error(e) => "refused: \(control.transport.frame_error_text(e))",
+        }
+        control.transport.encode(role, string.into_bytes(take answer))
+    } else {
+        commands.receive(role, take raw)
+    }
+    stdout.write_bytes(out, framed) ?=> |_| Exit(status: WRITE)
     Ok(())
 }

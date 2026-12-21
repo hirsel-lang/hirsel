@@ -1,0 +1,87 @@
+# Box timing lease
+
+`hirsel-perf-lease` takes the timing lease on a measurement box for the perf
+controller. It runs only under the system unit `hirsel-perf-lease.service`.
+The unit runs it as the unprivileged `hirsel-perf-lease` user, because the Exec
+helper refuses to run as root. `50-hirsel-perf-lease.rules` lets that user
+start and stop `kiln-executor.service` and nothing else. Reading unit state
+needs no authorization.
+
+The SSH entry (`hirsel-perf-entry probe`) runs as the box user. It writes a
+request into `/var/lib/hirsel-perf-lease/spool`, then holds a lock on its
+`.alive` file while it waits. The path unit sees the request and starts the
+service, which handles one request per run:
+
+- It takes `/workspace/tmp/box.lock` exclusively without waiting. If the lock
+  is held, it defers and leaves the executor alone. It opens the inode
+  read-only and never creates, renames or unlinks it.
+- It requires `kiln-executor.service` to be active. It records the drain in
+  `/var/lib/hirsel-perf-lease/drained`, then stops the unit, which is
+  NativeLink's own drain.
+- It measures only when the unit is inactive, `kiln.slice/kiln-executor.slice`
+  has no live job cgroup, load1 is below 1, and the unit's activation
+  timestamp has not changed.
+- The window ends when it is measured, when the entry process ends, on the
+  1,100 s `RuntimeMaxSec` watchdog, or on a crash. In every case
+  `ExecStopPost` restarts the drained units in reverse order and checks that
+  they are active. It then confirms the lock is released and writes the reply.
+- If a restore fails, it writes `/var/lib/hirsel-perf-lease/quarantine`, and
+  every later window is refused until an operator removes that file.
+
+A non-interactive SSH session does not signal the entry when the connection
+drops: the entry notices only when it writes its reply. A lost client
+therefore leaves the window running until it is measured or the watchdog
+fires. The executor is restored either way.
+
+## Install
+
+The launcher accepts an Exec approval only when it repeats the build's grant
+string, so build with `Exec=exec.policy systemctl` from a directory holding
+`exec.policy`, and start the binary from `/etc/hirsel-perf-lease`. The build
+also records the toolchain's absolute `hirsel-exec-helper` path. Build with a
+toolchain copy at `/usr/local/lib/hirsel-perf-lease/kit` and install that
+helper, owned by root, at the same path on the box.
+
+On the controller, from the repository root:
+
+```
+k=/usr/local/lib/hirsel-perf-lease/kit
+sudo install -d -o "$USER" -m 0755 "$k" && cp -a ~/.cache/hirsel/self-host/. "$k/"
+cp deploy/box-lease/exec.policy exec.policy
+"$k/hirsel" build tools/perf/cli --frozen --release --entry local/perf_cli@1/boxlease/main \
+  --grant ReadOnlyDir=/workspace/tmp --dir /var/lib/hirsel-perf-lease \
+  --grant ReadOnlyDir=/sys/fs/cgroup --grant ReadOnlyDir=/proc \
+  --grant Stdout --grant Stderr --grant Tasks --grant Clock \
+  --grant "Exec=exec.policy systemctl" -o target/hirsel-perf-lease
+rm exec.policy
+"$k/hirsel" build tools/perf/cli --frozen --release --entry local/perf_cli@1/entry/main \
+  --grant Stdin --grant Stdout --grant Stderr \
+  --dir /var/lib/hirsel-perf-lease/spool --grant Clock -o target/hirsel-perf-entry
+```
+
+On the box, as the operator, with the binaries, the helper (`$k/toolchain/runtime/linux-x86_64/<digest>/hirsel-exec-helper`)
+and this directory's files copied over:
+
+```
+sudo useradd --system --no-create-home --home-dir /var/lib/hirsel-perf-lease \
+  --shell /usr/sbin/nologin --gid ops hirsel-perf-lease
+sudo install -d -o root -g root -m 0755 /etc/hirsel-perf-lease
+sudo install -d -o hirsel-perf-lease -g ops -m 0755 /var/lib/hirsel-perf-lease
+sudo install -d -o hirsel-perf-lease -g ops -m 2770 /var/lib/hirsel-perf-lease/spool
+sudo install -d -o root -g root -m 0755 /usr/local/lib/hirsel-perf-lease/kit/toolchain/runtime/linux-x86_64/<digest>
+sudo install -o root -g root -m 0755 hirsel-exec-helper /usr/local/lib/hirsel-perf-lease/kit/toolchain/runtime/linux-x86_64/<digest>/
+sudo install -o root -g root -m 0644 exec.policy /etc/hirsel-perf-lease/exec.policy
+sudo install -o root -g root -m 0755 hirsel-perf-lease /usr/local/sbin/hirsel-perf-lease
+sudo install -o root -g root -m 0644 50-hirsel-perf-lease.rules /etc/polkit-1/rules.d/
+sudo install -o root -g root -m 0644 hirsel-perf-lease.service hirsel-perf-lease.path /etc/systemd/system/
+sudo systemctl daemon-reload && sudo systemctl enable --now hirsel-perf-lease.path
+install -m 0555 hirsel-perf-entry ~/.local/bin/hirsel-perf-entry
+```
+
+Ten failed starts in five minutes trip the unit's start limit, which also
+stops the path unit. After fixing the cause, run
+`sudo systemctl reset-failed hirsel-perf-lease.service hirsel-perf-lease.path`
+and start the path unit again.
+
+To clear a quarantine, first confirm that `kiln-executor.service` is active
+and registered, then run `sudo rm /var/lib/hirsel-perf-lease/quarantine`.

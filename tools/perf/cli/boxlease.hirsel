@@ -1,0 +1,546 @@
+// hirsel-perf-lease: the measurement box's timing lease, installed by the operator as
+// /usr/local/sbin/hirsel-perf-lease and started only by the system unit
+// hirsel-perf-lease.service (see deploy/box-lease). The Exec helper refuses root, so the unit
+// runs it as the unprivileged hirsel-perf-lease user, which a polkit rule lets start and stop
+// the executor unit and nothing else. The unstarted SSH entry spools a request and holds a
+// liveness lock on it; the path unit starts the service, which serves one request per run.
+//
+// `serve` takes the exclusive box lock on the stable inode without waiting (a held lock is a
+// clean deferral that touches no executor), then drives control.lease.step with what the box
+// shows: the executor's activity, its job cgroups and load1. The unit's RuntimeMaxSec is the
+// watchdog and its ExecStopPost runs `restore`, so systemd restores the executor when the
+// window ends, when the client's entry process ends, when the watchdog fires and when this process
+// dies. `restore` acts only after a drain was requested, restarts the units in reverse order,
+// verifies each is active and quarantines the box when one is not. The lock file is opened
+// read-only: this service never creates, renames or unlinks it.
+
+pub const BOX_LOCK: String = "box.lock"
+
+/// The executor slice below the cgroup root: every job cgroup lives under it.
+pub const JOB_SLICE: String = "kiln.slice/kiln-executor.slice"
+
+/// The unit whose RuntimeMaxSec arms the watchdog and whose ExecStopPost restores.
+pub const UNIT: String = "hirsel-perf-lease.service"
+
+pub const SPOOL: String = "spool"
+
+/// Written before the first drain request and removed only after a verified restore.
+pub const DRAINED: String = "drained"
+
+/// Present after a failed restore; blocks every later window until an operator removes it.
+pub const QUARANTINE: String = "quarantine"
+
+/// The reply's last line: a reader that sees it has the whole reply.
+pub const END: String = "\nend\n"
+
+/// How long `restore` waits for an external exclusive locker before restarting anyway.
+const LOCK_WAIT_S: u64 = 20u64
+
+/// How long `restore` waits for each restarted unit to report active.
+const ACTIVE_WAIT_S: u64 = 60u64
+
+/// The executor units a window drains, in drain order; restore runs in reverse.
+pub fn executor_units() -> List[String] {
+    ["kiln-executor.service"]
+}
+
+/// A lease id names spool files: 1 to 96 ASCII letters, digits and dashes, not led by a dash.
+pub fn lease_id_ok(id: String) -> bool {
+    let n = string.byte_len(id)
+    if n == 0u64 || n > 96u64 || string.starts_with(id, "-") {
+        return false
+    }
+    for b in string.as_bytes(id) {
+        if !(int.is_ascii_alnum(b) || b == b'-') {
+            return false
+        }
+    }
+    true
+}
+
+fn field(text: String, key: String) -> Option[String] {
+    let want = "\(key) "
+    let mut at = 0u64
+    while let Some((line, next)) = string.next_line(text, at) {
+        if let Some(v) = string.strip_prefix(line, want) {
+            return Some(string.from(string.trim(v)))
+        }
+        at = next
+    }
+    None
+}
+
+/// load1 from /proc/loadavg in thousandths.
+pub fn load_milli(loadavg: String) -> Result[u64, String] {
+    let t = string.trim(loadavg)
+    let first = match string.split_once(t, " ") {
+        Some((a, _)) => string.from(a),
+        None => string.from(t),
+    }
+    let Some((whole, frac)) = string.split_once(first, ".") else {
+        return Error("loadavg \(first) has no decimal point")
+    }
+    let digits = string.byte_len(frac)
+    if digits == 0u64 || digits > 3u64 {
+        return Error("loadavg \(first) is not a decimal")
+    }
+    let (Ok(w), Ok(f)) = (int.parse_uint(whole, 10), int.parse_uint(frac, 10)) else {
+        return Error("loadavg \(first) is not a decimal")
+    }
+    let mut scale = 1u64
+    for _ in digits .. 3u64 {
+        scale = scale * 10u64
+    }
+    Ok(w * 1000u64 + f * scale)
+}
+
+/// The live job cgroups under the executor slice, from its cgroup.events and cgroup.stat. Dying
+/// descendants are freed memory accounting, not jobs; a populated slice with no live child
+/// still holds processes and counts as one.
+pub fn job_cgroups(events: String, stat: String) -> Result[u64, String] {
+    let Some(populated) = field(events, "populated") else {
+        return Error(string.from("cgroup.events has no populated line"))
+    }
+    let Some(n) = field(stat, "nr_descendants") else {
+        return Error(string.from("cgroup.stat has no nr_descendants line"))
+    }
+    let Ok(live) = int.parse_uint(n, 10) else {
+        return Error("nr_descendants \(n) is not a count")
+    }
+    match populated {
+        "0" => Ok(live),
+        "1" => Ok(order.max(live, 1u64)),
+        _ => Error("populated \(populated) is neither 0 nor 1"),
+    }
+}
+
+/// What the lease sees of the first executor unit: `systemctl is-active` text, the unit's
+/// ActiveEnterTimestampMonotonic (its registration: a restart changes it), live job cgroups
+/// and load1. An active unit is connected; a stopped one is drained.
+pub fn observed(
+    unit: String,
+    boot: String,
+    active: String,
+    since: u64,
+    jobs: u64,
+    load: u64,
+) -> control.lease.Observed {
+    control.lease.Observed(
+        worker: clone(unit),
+        boot: clone(boot),
+        pid: 0u64,
+        started: since,
+        connected: active == "active",
+        paused: false,
+        draining: active == "inactive" || active == "failed",
+        actions: jobs,
+        load_milli: load,
+    )
+}
+
+/// The final answer from the window's record and the restore: ok only when the window
+/// measured, every unit came back active and the lock was released.
+pub fn verdict(id: String, window: Option[String], restored: Result[String, String]) -> String {
+    let Some(w) = window else {
+        return match restored {
+            Ok(r) => "failed: lease \(id) ended before its window was recorded\n\(r)",
+            Error(why) => "quarantined: lease \(id) ended unrecorded and \(why)",
+        }
+    }
+    match restored {
+        Ok(r) => if string.starts_with(w, "ok") {
+            "\(w)\n\(r)"
+        } else {
+            "failed: \(w)\n\(r)"
+        },
+        Error(why) => "quarantined: \(why)\n\(w)",
+    }
+}
+
+// ---- the box ------------------------------------------------------------------------------
+
+type Box {
+    locks: Dir,
+    state: Dir,
+    cgroups: Dir,
+    proc: Dir,
+    tasks: Tasks,
+    e: Exec,
+    c: Clock
+}
+
+fn seconds(b: Box) -> u64 {
+    core.host.mono_ns(b.c) / 1000000000u64
+}
+
+fn nap(b: Box) waits {
+    std.clock.sleep_ns(b.c, 1000000000u64)
+}
+
+fn ctl(b: Box, args: List[String], secs: u64) -> Result[(u8, String), String] waits {
+    let mut argv: List[Bytes] = list.new()
+    for a in args {
+        list.push(mut argv, string.into_bytes(clone(a)))
+    }
+    let spec = host.command.Spec(
+        program: string.from("systemctl"),
+        args: take argv,
+        env: list.new(),
+        dir: string.from("root"),
+        path: string.new(),
+        stdout_max: 65536u64,
+        stderr_max: 65536u64,
+        timeout_ns: int.saturating_mul(secs, 1000000000u64),
+    )
+    let r = host.command.run(b.tasks, b.e, b.c, spec)
+        ?=> |e| "systemctl \(args[0u64]): \(host.command.error_text(e))"
+    let status = match r.termination {
+        Exited(n) => n,
+        Signalled(n) => return Error("systemctl \(args[0u64]) died on signal \(n)"),
+    }
+    match string.from_utf8(clone(r.stdout.data)) {
+        Ok(s) => Ok((status, string.from(string.trim(s)))),
+        Error(_) => Error("systemctl \(args[0u64]) wrote non-UTF-8"),
+    }
+}
+
+fn is_active(b: Box, unit: String) -> Result[String, String] waits {
+    let (_, text) = ctl(b, ["is-active", clone(unit)], 10u64)?
+    Ok(text)
+}
+
+fn text(d: Dir, p: String) -> Result[String, String] waits {
+    let mut s = string.new()
+    match std.file.read_string_bounded(d, mut s, p, 65536u64) {
+        Ok(()) => Ok(s),
+        Error(_) => Error("cannot read \(p)"),
+    }
+}
+
+fn exists(d: Dir, p: String) -> bool waits {
+    result.is_ok(std.dir.stat(d, p))
+}
+
+fn observe(b: Box) -> Result[control.lease.Observed, String] waits {
+    let unit = clone(executor_units()[0u64])
+    let active = is_active(b, unit)?
+    let (
+        _,
+        raw,
+    ) = ctl(b, ["show", "-p", "ActiveEnterTimestampMonotonic", "--value", clone(unit)], 10u64)?
+    let Ok(since) = int.parse_uint(raw, 10) else {
+        return Error("ActiveEnterTimestampMonotonic \(raw) is not a count")
+    }
+    let jobs = if exists(b.cgroups, JOB_SLICE) {
+        job_cgroups(
+            text(b.cgroups, "\(JOB_SLICE)/cgroup.events")?,
+            text(b.cgroups, "\(JOB_SLICE)/cgroup.stat")?,
+        )?
+    } else {
+        0u64
+    }
+    let load = load_milli(text(b.proc, "loadavg")?)?
+    let boot = text(b.proc, "sys/kernel/random/boot_id")?
+    Ok(observed(unit, string.from(string.trim(boot)), active, since, jobs, load))
+}
+
+fn spool(id: String, ext: String) -> String {
+    "\(SPOOL)/\(id).\(ext)"
+}
+
+/// The client holds an exclusive lock on its .alive file for as long as it waits.
+fn alive(b: Box, id: String) -> bool waits {
+    let Ok(f) = std.file.open(b.state, spool(id, "alive"), Read) else {
+        return false
+    }
+    match std.file.try_lock(take f) {
+        Ok(_) => false,
+        Error(Held(_)) => true,
+        Error(_) => false,
+    }
+}
+
+fn answer(b: Box, id: String, reply: String) -> Result[(), String] waits {
+    std.file.write(b.state, spool(id, "reply"), string.into_bytes("\(reply)\(END)"))
+        ?=> |e| "write the reply for \(id): \(host.durable.io_text(e))"
+    Ok(())
+}
+
+fn next_request(b: Box) -> Result[Option[String], String] waits {
+    let mut entries: List[std.dir.Entry] = list.new()
+    std.dir.list(b.state, mut entries, Some(string.from(SPOOL)))
+        ?=> |_| string.from("cannot list the spool")
+    let mut ids: List[String] = list.new()
+    for x in entries {
+        if let Some(id) = string.strip_suffix(x.name, ".request") {
+            list.push(mut ids, string.from(id))
+        }
+    }
+    list.sort_ordered(mut ids)
+    if list.is_empty(ids) {
+        return Ok(None)
+    }
+    Ok(Some(clone(ids[0u64])))
+}
+
+fn lock_file(b: Box) -> Result[HostFile, String] waits {
+    let f = std.file.open(b.locks, BOX_LOCK, Read)
+        ?=> |e| "open /workspace/tmp/box.lock: \(host.durable.io_text(e))"
+    Ok(take f)
+}
+
+/// Runs the requested window, if any, and returns the line to log.
+fn serve(b: Box) -> Result[String, String] waits {
+    let Some(id) = next_request(b)? else {
+        return Ok(string.from("no request is spooled"))
+    }
+    let kind = text(b.state, spool(id, "request"))?
+    std.file.remove(b.state, spool(id, "request")) ?=> |e| "claim \(id): \(host.durable.io_text(e))"
+    if !lease_id_ok(id) {
+        return Ok("dropped a request with a malformed lease id")
+    }
+    if string.trim(kind) != "probe" {
+        answer(b, id, "refused: the lease service runs probe windows only")?
+        return Ok("refused \(id): unknown kind")
+    }
+    if exists(b.state, QUARANTINE) {
+        let why = text(b.state, QUARANTINE)?
+        answer(b, id, "blocked: quarantined: \(string.trim(why))")?
+        return Ok("refused \(id): quarantined")
+    }
+    if !alive(b, id) {
+        return Ok("dropped \(id): its client is gone")
+    }
+    let f = lock_file(b)?
+    let held = match std.file.try_lock(take f) {
+        Ok(take l) => take l,
+        Error(Held(_)) => {
+            answer(b, id, "deferred: another run holds the box lock; the executor was not touched")?
+            return Ok("deferred \(id): box lock held")
+        },
+        Error(_) => return Error(string.from("cannot lock /workspace/tmp/box.lock")),
+    }
+    let units = executor_units()
+    let mut l = control.lease.begin(clone(id), string.from("box"), clone(units))
+    let mut a = control.lease.step(mut l, LockHeld, seconds(b))
+    let mut facts: List[String] = list.new()
+    loop {
+        let ev: control.lease.Event = match a {
+            ProbeOwner => match observe(b) {
+                Ok(x) => Probe(x),
+                Error(why) => Interrupted(why),
+            },
+            ArmWatchdog(_) => {
+                let cg = text(b.proc, "self/cgroup")?
+                if string.contains(cg, "/\(UNIT)") {
+                    WatchdogArmed
+                } else {
+                    Interrupted("not running under \(UNIT), whose RuntimeMaxSec is the watchdog")
+                }
+            },
+            RequestDrain(u) => {
+                std.file.write(b.state, DRAINED, string.into_bytes(clone(id)))
+                    ?=> |e| "record the drain: \(host.durable.io_text(e))"
+                match ctl(b, ["stop", "--no-block", clone(u)], 30u64) {
+                    Ok((0u8, _)) => DrainSet(clone(u)),
+                    Ok((n, out)) => DrainRefused(clone(u), "systemctl stop exited \(n): \(out)"),
+                    Error(why) => DrainRefused(clone(u), why),
+                }
+            },
+            Wait(s) => {
+                let mut gone = false
+                for _ in 0u64 .. order.max(s, 1u64) {
+                    nap(b)
+                    if !alive(b, id) {
+                        gone = true
+                        break
+                    }
+                }
+                if gone {
+                    Interrupted(string.from("client disconnected"))
+                } else {
+                    match observe(b) {
+                        Ok(x) => Poll(x),
+                        Error(why) => Interrupted(why),
+                    }
+                }
+            },
+            Measure(left) => match observe(b) {
+                Ok(x) => {
+                    let st = match l.started {
+                        Some(t) => seconds(b) - t,
+                        None => 0u64,
+                    }
+                    list.push(mut facts, "drained \(x.worker) in \(st) s")
+                    list.push(mut facts, "job_cgroups \(x.actions)")
+                    list.push(mut facts, "load_milli \(x.load_milli)")
+                    list.push(mut facts, "acquisition_left_s \(left)")
+                    MeasureDone(x.actions == 0u64 && x.draining && alive(b, id))
+                },
+                Error(why) => Interrupted(why),
+            },
+            TakeLock => break,
+            Restore(_) => break,
+            Alert(_) => break,
+            Stop => break,
+        }
+        a = control.lease.step(mut l, ev, seconds(b))
+    }
+    let outcome = match l.outcome {
+        Some(o) => clone(o),
+        None => control.lease.phase_text(l.phase),
+    }
+    if l.started == None {
+        // No drain was requested: nothing to restore, so this is the whole answer.
+        answer(b, id, "\(control.lease.phase_text(l.phase)); the executor was not touched")?
+        return Ok("\(id): \(control.lease.phase_text(l.phase))")
+    }
+    let mut record = if outcome == "ok" {
+        "ok: lease \(id) window measured"
+    } else {
+        "lease \(id) \(outcome)"
+    }
+    for x in facts {
+        string.push(mut record, "\n")
+        string.push(mut record, x)
+    }
+    std.file.write(b.state, "\(id).window", string.into_bytes(clone(record)))
+        ?=> |e| "record the window: \(host.durable.io_text(e))"
+    let _ = take held
+    Ok("\(id): \(outcome); restore follows in ExecStopPost")
+}
+
+fn wait_lock(b: Box) -> Option[std.file.Lock] waits {
+    for _ in 0u64 .. LOCK_WAIT_S {
+        if let Ok(f) = lock_file(b) {
+            if let Ok(take l) = std.file.try_lock(take f) {
+                return Some(take l)
+            }
+        }
+        nap(b)
+    }
+    None
+}
+
+fn restart(b: Box) -> Result[String, String] waits {
+    let mut lines: List[String] = list.new()
+    let units = executor_units()
+    let n = list.len(units)
+    for i in 0u64 .. n {
+        let u = clone(units[n - 1u64 - i])
+        let (code, out) = ctl(b, ["start", "--no-block", clone(u)], 30u64)?
+        if code != 0u8 {
+            return Error("systemctl start \(u) exited \(code): \(out)")
+        }
+        let mut state = string.new()
+        for _ in 0u64 .. ACTIVE_WAIT_S {
+            state = is_active(b, u)?
+            if state == "active" {
+                break
+            }
+            nap(b)
+        }
+        if state != "active" {
+            return Error("\(u) is \(state) after \(ACTIVE_WAIT_S) s")
+        }
+        list.push(mut lines, "restored \(u) active")
+    }
+    let mut out = string.new()
+    std.string.join(mut out, lines, "\n")
+    Ok(out)
+}
+
+/// ExecStopPost: restores what a drain stopped, then answers the client.
+fn restore(b: Box) -> Result[String, String] waits {
+    if !exists(b.state, DRAINED) {
+        return Ok(string.from("nothing to restore"))
+    }
+    let id = string.from(string.trim(text(b.state, DRAINED)?))
+    let (waited, guard) = match wait_lock(b) {
+        Some(take l) => (false, Some(take l)),
+        None => (true, None),
+    }
+    let restored = match restart(b) {
+        Ok(r) => {
+            std.file.remove(b.state, DRAINED)
+                ?=> |e| "clear the drain record: \(host.durable.io_text(e))"
+            let _ = take guard
+            let mut f = lock_file(b)?
+            let inode = match std.file.stat(mut f) {
+                Ok(s) => s.inode,
+                Error(_) => 0u64,
+            }
+            let free = result.is_ok(std.file.try_lock(take f))
+            if waited {
+                Ok("\(r)\nlock held by an external locker during the restore; inode \(inode)")
+            } else if free {
+                Ok("\(r)\nlock released; inode \(inode)")
+            } else {
+                Ok("\(r)\nlock taken by the next locker on release; inode \(inode)")
+            }
+        },
+        Error(why) => {
+            std.file.write(b.state, QUARANTINE, string.into_bytes("restore failed: \(why)"))
+                ?=> |e| "write the quarantine: \(host.durable.io_text(e))"
+            Error("restore failed: \(why)")
+        },
+    }
+    let window = match text(b.state, "\(id).window") {
+        Ok(w) => Some(w),
+        Error(_) => None,
+    }
+    let failed = !result.is_ok(restored)
+    let reply = verdict(id, window, clone(restored))
+    if lease_id_ok(id) {
+        let _ = answer(b, id, reply)
+    }
+    let _ = std.file.remove(b.state, "\(id).window")
+    if failed {
+        return Error(reply)
+    }
+    Ok(reply)
+}
+
+const USAGE: u8 = 64u8
+
+const FAILED: u8 = 1u8
+
+const WRITE: u8 = 74u8
+
+pub fn main(
+    argv: Args,
+    out: Stdout,
+    err: Stderr,
+    locks: Dir,
+    state: Dir,
+    cgroups: Dir,
+    proc: Dir,
+    tasks: Tasks,
+    e: Exec,
+    c: Clock,
+) -> Result[(), Exit] waits {
+    let role = match (args.len(argv), args.get(argv, 0u64)) {
+        (1u64, Some(r)) => clone(r),
+        _ => string.new(),
+    }
+    let b = Box(locks: locks, state: state, cgroups: cgroups, proc: proc, tasks: tasks, e: e, c: c)
+    let done = match role {
+        "serve" => serve(b),
+        "restore" => restore(b),
+        _ => {
+            stderr.write(err, "usage: hirsel-perf-lease (serve|restore)\n")
+                ?=> |_| Exit(status: WRITE)
+            return Error(Exit(status: USAGE))
+        },
+    }
+    match done {
+        Ok(line) => {
+            stdout.write(out, "\(line)\n") ?=> |_| Exit(status: WRITE)
+            Ok(())
+        },
+        Error(why) => {
+            stderr.write(err, "hirsel-perf-lease \(role): \(why)\n") ?=> |_| Exit(status: WRITE)
+            Error(Exit(status: FAILED))
+        },
+    }
+}

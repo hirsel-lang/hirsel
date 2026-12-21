@@ -295,8 +295,8 @@ fn over_the_wire(r: control.measure.Request) -> Result[String, String] {
 @test
 fn only_a_released_window_on_the_asked_host_reaches_history() -> Result[(), String] {
     let r = request([ROW])
-    // This entry has no lease service: a well-formed request is blocked with the operator's
-    // missing pieces, and the flight records nothing.
+    // No kit runner measures under the lease service: a well-formed request is blocked
+    // before any drain, and the flight records nothing.
     let answer = over_the_wire(clone(r))?
     if answer != "blocked: \(commands.LEASE_BLOCKED)" {
         return Error("a well-formed request was answered `\(answer)`")
@@ -1635,4 +1635,111 @@ fn sentinel_git_profile_only_fetches_the_configured_main() {
         }
     }
     assert(fetch)
+}
+
+// ---- box lease ----------------------------------------------------------------------------
+
+@test
+fn job_cgroups_count_live_descendants_and_populated_slices_only() -> Result[(), String] {
+    // cgroup v2: populated covers every live process in the subtree; nr_descendants counts
+    // live child cgroups and nr_dying_descendants freed ones still holding memory charges.
+    let busy = "nr_descendants 3\nnr_subsys_cpu 4\nnr_dying_descendants 410\n"
+    let drained = "nr_descendants 0\nnr_subsys_cpu 0\nnr_dying_descendants 410\n"
+    for (
+        events,
+        stat,
+        want,
+    ) in [
+        ("populated 1\nfrozen 0\n", clone(busy), 3u64),
+        ("populated 0\nfrozen 0\n", clone(drained), 0u64),
+        ("populated 1\nfrozen 0\n", clone(drained), 1u64),
+        ("populated 0\nfrozen 0\n", "nr_descendants 2\nnr_dying_descendants 0\n", 2u64),
+    ] {
+        let got = boxlease.job_cgroups(events, stat)?
+        if got != want {
+            return Error("\(events) \(stat) gave \(got) job cgroups, not \(want)")
+        }
+    }
+    assert(!result.is_ok(boxlease.job_cgroups("frozen 0\n", drained)))
+    Ok(())
+}
+
+@test
+fn load1_reads_in_thousandths() -> Result[(), String] {
+    for (
+        text,
+        want,
+    ) in [
+        ("0.02 0.10 0.62 1/1234 5678\n", 20u64),
+        ("0.94 0.95 1.00 2/900 1\n", 940u64),
+        ("1.00 0.10 0.62 1/1234 5678\n", 1000u64),
+        ("16.5 3.00 1.00 9/9 9\n", 16500u64),
+    ] {
+        let got = boxlease.load_milli(text)?
+        if got != want {
+            return Error("\(text) read as \(got), not \(want)")
+        }
+    }
+    assert(!result.is_ok(boxlease.load_milli("2 1 1 1/1 1\n")))
+    Ok(())
+}
+
+fn seen(active: String, since: u64, jobs: u64, load: u64) -> control.lease.Observed {
+    boxlease.observed("kiln-executor.service", "boot-1", active, since, jobs, load)
+}
+
+/// Feeds the lease what systemctl and the cgroup tree show and returns its last action.
+fn walk(polls: List[control.lease.Observed]) -> control.lease.Action {
+    let units: List[String] = ["kiln-executor.service"]
+    let mut l = control.lease.begin("l1", "box", units)
+    let _ = control.lease.step(mut l, LockHeld, 0u64)
+    let _ = control.lease.step(mut l, Probe(seen("active", 77u64, 3u64, 400u64)), 1u64)
+    let _ = control.lease.step(mut l, WatchdogArmed, 2u64)
+    let mut a = control.lease.step(mut l, DrainSet("kiln-executor.service"), 3u64)
+    let mut t = 3u64
+    for x in polls {
+        t += 30u64
+        a = control.lease.step(mut l, Poll(clone(x)), t)
+    }
+    a
+}
+
+@test
+fn only_a_stopped_executor_with_no_job_cgroups_at_idle_load_is_measured() {
+    // A stopping executor is still finishing the actions it holds: wait, never measure.
+    assert(walk([seen("deactivating", 77u64, 0u64, 10u64)]) == Wait(30u64))
+    // Stopped, but a job cgroup survives or the box is busy: wait.
+    assert(walk([seen("inactive", 77u64, 1u64, 10u64)]) == Wait(30u64))
+    assert(walk([seen("inactive", 77u64, 0u64, 1000u64)]) == Wait(30u64))
+    // Stopped, empty and idle: measure within the acquisition ceiling.
+    match walk([seen("deactivating", 77u64, 2u64, 10u64), seen("inactive", 77u64, 0u64, 999u64)]) {
+        Measure(_) => (),
+        other => assert(false),
+    }
+    // Someone restarted the executor during the drain: restore, never measure.
+    match walk([seen("active", 91u64, 0u64, 10u64)]) {
+        Restore(us) => assert(us == ["kiln-executor.service"]),
+        other => assert(false),
+    }
+}
+
+@test
+fn a_window_is_ok_only_when_measured_and_restored() {
+    let restored: Result[String, String] = Ok(string.from("restored kiln-executor.service active"))
+    let lost: Result[String, String] = Error(string.from("kiln-executor.service is failed"))
+    let measured = Some(string.from("ok: lease l1 window measured"))
+    let refused = Some(string.from("lease l1 deferred: executor did not become idle"))
+    assert(string.starts_with(boxlease.verdict("l1", clone(measured), clone(restored)), "ok:"))
+    assert(string.starts_with(boxlease.verdict("l1", clone(measured), clone(lost)), "quarantined:"))
+    assert(string.starts_with(boxlease.verdict("l1", refused, clone(restored)), "failed:"))
+    assert(string.starts_with(boxlease.verdict("l1", None, restored), "failed:"))
+    assert(string.starts_with(boxlease.verdict("l1", None, lost), "quarantined:"))
+}
+
+@test
+fn lease_ids_name_one_spool_file() {
+    assert(boxlease.lease_id_ok("20808-bazelbox-04-1766345678"))
+    for bad in ["", "../drained", "a/b", "-x", "a.request", "a b"] {
+        assert(!boxlease.lease_id_ok(bad))
+    }
 }
