@@ -633,7 +633,8 @@ fn worker_lower_program(p: lower.Program) -> lower.Program {
         lines: ir.empty_list(),
         known: par_borrow_list(p.known),
         header_counts: par_borrow_list(p.header_counts),
-        positions: par_borrow_list(p.positions),
+        // Captures and lifted bodies can bind the same checked local.
+        positions: ir.dup(p.positions),
         captured: par_borrow_list(p.captured),
         held_takes: par_borrow_list(p.held_takes),
         need: ir.dup(p.need),
@@ -1024,7 +1025,18 @@ fn compile_waves(
                     }
                 }
             }
-            save_discovery(mut batch, m, id, p, start, mut prefix, key, body, take edges, mut marks)
+            save_discovery(
+                mut batch,
+                m,
+                id,
+                p,
+                start,
+                mut prefix,
+                key,
+                !list.is_empty(body.sites),
+                take edges,
+                mut marks,
+            )
             ir.push(mut members, take item)
         }
         batch.marks.lowered = clock_ns()
@@ -1067,6 +1079,151 @@ fn compile_waves(
     Ok(())
 }
 
+// The checkpoint walk follows IR edges in instruction order. Emission can
+// fold calls or place them in a different order.
+pkg fn body_edges(body: ir.Body) -> List[u32] {
+    let mut edges: List[u32] = list.with_capacity(list.len(body.calls))
+    for block in body.blocks {
+        for k in int.widen(block.insts.start) .. ir.end(block.insts) {
+            match body.insts[k] {
+                ir.Call(call: call) => {
+                    match body.calls[int.widen(call.id)].callee {
+                        ir.Direct(f) | ir.TaskEntry(f) => ir.push(mut edges, f),
+                        _ => {}
+                    }
+                }
+                ir.Place(address: a, ..) => {
+                    if let ir.FunctionBase(f) = body.addresses[int.widen(a.id)].base {
+                        ir.push(mut edges, f)
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    take edges
+}
+
+type ColdMember {
+    item: member.Member,
+    digest: Digest,
+    edges: List[u32],
+    has_sites: bool,
+}
+
+// A new helper takes its ID from discovery order. Leave any body
+// introducing one to the ordered walk, including its fingerprint.
+fn cold_body(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut wp: lower.Program,
+    id: u32,
+    target: member.Target,
+    fingerprint: Fingerprint,
+    mut buf: Bytes,
+) {
+    let i: u64 = int.widen(id)
+    let n = list.len(c.signatures)
+    let start = list.len(wp.helpers)
+    let lowered = if i < n {
+        lower.function(m, c, i, mut wp)
+    } else {
+        lower.native_helper(m, c, i - n, mut wp)
+    }
+    if list.len(wp.helpers) != start {
+        ir.truncate(mut wp.helpers, start)
+        return
+    }
+    let Ok(take body) = take lowered else {
+        return
+    }
+    let Some(digest) = (code.callable(fingerprint))(body, target_tag(target)) else {
+        return
+    }
+    let Ok(take item) = compile_target(body, id, target) else {
+        return
+    }
+    let edges = body_edges(body)
+    wr32(mut buf, i)
+    append_digest(mut buf, digest)
+    ir.put_byte(
+        mut buf,
+        if list.is_empty(body.sites) {
+            0u8
+        } else {
+            1u8
+        },
+    )
+    wr32(mut buf, list.len(edges))
+    for f in edges {
+        wr32(mut buf, int.widen(f))
+    }
+    encode_member(mut buf, item)
+}
+
+fn cold_members(
+    m: source.syntax.Module,
+    c: check.Checked,
+    p: lower.Program,
+    jobs: List[u32],
+    target: member.Target,
+    allow_hooks: bool,
+    fingerprint: Fingerprint,
+) -> Map[u32, ColdMember] {
+    let count = list.len(jobs)
+    let workers = worker_count(count)
+    let Some(take bufs) = par_map(
+        workers,
+        scoped fn(w: u64) -> Bytes {
+            let mut wp = worker_lower_program(p)
+            let mut buf: Bytes = list.with_capacity(65536)
+            let mut q = w
+            while q < count {
+                let id = jobs[q]
+                q += workers
+                if allow_hooks && parallel_hook_name(m, c, int.widen(id)) != None {
+                    continue
+                }
+                cold_body(m, c, mut wp, id, target, fingerprint, mut buf)
+            }
+            take buf
+        },
+    ) else {
+        return map.new()
+    }
+    let mut ready: Map[u32, ColdMember] = map.new()
+    for buf in view bufs {
+        let mut pos = 0u64
+        let mut ok = true
+        while pos < list.len(buf) {
+            let id: u32 = ir.narrow(rd32(buf, mut pos, mut ok))
+            let mut digest: Digest = [0u32; 8]
+            for k in 0u64 .. 8 {
+                digest[k] = ir.narrow(rd32(buf, mut pos, mut ok))
+            }
+            let sites = rd8(buf, mut pos, mut ok)
+            let n = rd32(buf, mut pos, mut ok)
+            if !ok || sites > 1 || n > (list.len(buf) - pos) / 4 {
+                return map.new()
+            }
+            let mut edges: List[u32] = list.with_capacity(n)
+            for _ in 0u64 .. n {
+                ir.push(mut edges, ir.narrow::[u64, u32](rd32(buf, mut pos, mut ok)))
+            }
+            let item = decode_member(buf, mut pos, id, target, mut ok)
+            if !ok {
+                return map.new()
+            }
+            ir.map_insert(
+                mut ready,
+                id,
+                ColdMember(item: take item, digest, edges: take edges, has_sites: sites != 0),
+            )
+        }
+    }
+    take ready
+}
+
 fn lower_slots(
     s: Session,
     initial: Option[Digest],
@@ -1085,8 +1242,26 @@ fn lower_slots(
     let n = list.len(c.signatures)
     let mut slots: List[MemberSlot] = ir.empty_list()
     let mut lower_err: Option[String] = None
+    let cold = match view batch.next.prior {
+        Some((fingerprint, prior)) if map.len(prior) == 0 => Some(fingerprint),
+        _ => None,
+    }
+    let mut ready: Map[u32, ColdMember] = map.new()
+    let mut end = 0u64
     let mut next = 0u64
     while next < list.len(pending) {
+        if let Some(fp) = cold && next >= end && list.len(pending) - next >= PAR_WAVE_MIN_JOBS {
+            end = list.len(pending)
+            ready = cold_members(
+                m,
+                c,
+                p,
+                ir.slice_list(pending, next, end),
+                batch.target,
+                allow_hooks,
+                fp,
+            )
+        }
         let id = pending[next]
         let i: u64 = int.widen(id)
         next += 1
@@ -1124,6 +1299,33 @@ fn lower_slots(
             ir.push(mut slots, ReadyMember(take hit))
             continue
         }
+        if let Some(
+            ColdMember(item: take item, digest: digest, edges: take edges, has_sites: sites),
+        ) = ir.map_remove(mut ready, id) {
+            for f in edges {
+                enqueue(mut seen, mut pending, f)?
+            }
+            if track_batch {
+                batch.next.lowered += 1
+                ir.map_insert(mut batch.next.index, id, list.len(batch.next.rows))
+                ir.push(mut batch.next.rows, input(definition(m, n, p, i), ir.empty()))
+            }
+            ir.map_insert(mut batch.next.slots, id, Fingerprinted(digest))
+            save_discovery(
+                mut batch,
+                m,
+                id,
+                p,
+                start,
+                mut prefix,
+                key,
+                sites,
+                take edges,
+                mut marks,
+            )
+            ir.push(mut slots, ReadyMember(take item))
+            continue
+        }
         let body = if i < n {
             match lower.function(m, c, i, mut p) {
                 Ok(take b) => b,
@@ -1155,45 +1357,26 @@ fn lower_slots(
             ir.map_insert(mut batch.next.index, id, list.len(batch.next.rows))
             ir.push(mut batch.next.rows, input(definition(m, n, p, i), ir.empty()))
         }
-        let mut edges: List[u32] = []
-        for t in 0u64 .. list.len(body.blocks) {
-            let range = body.blocks[t].insts
-            for k in int.widen(range.start) .. ir.end(range) {
-                match body.insts[k] {
-                    ir.Call(call: call) => {
-                        match body.calls[int.widen(call.id)].callee {
-                            ir.Direct(f) | ir.TaskEntry(f) => {
-                                if key != None {
-                                    ir.push(mut edges, f)
-                                }
-                                if let Error(why) = enqueue(mut seen, mut pending, f) {
-                                    lower_err = Some(take why)
-                                    break
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                    ir.Place(address: a, ..) => {
-                        if let ir.FunctionBase(f) = body.addresses[int.widen(a.id)].base {
-                            if key != None {
-                                ir.push(mut edges, f)
-                            }
-                            if let Error(why) = enqueue(mut seen, mut pending, f) {
-                                lower_err = Some(take why)
-                                break
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            if lower_err != None {
+        let edges = body_edges(body)
+        for f in edges {
+            if let Error(why) = enqueue(mut seen, mut pending, f) {
+                lower_err = Some(why)
                 break
             }
         }
         let cached = cached_member(mut batch, id, body)
-        save_discovery(mut batch, m, id, p, start, mut prefix, key, body, take edges, mut marks)
+        save_discovery(
+            mut batch,
+            m,
+            id,
+            p,
+            start,
+            mut prefix,
+            key,
+            !list.is_empty(body.sites),
+            take edges,
+            mut marks,
+        )
         if let Some(take item) = take cached {
             ir.push(mut slots, ReadyMember(take item))
         } else {
