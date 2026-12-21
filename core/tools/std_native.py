@@ -35,26 +35,6 @@ from loopback_peer import accept_from
 LOOPBACK_RULES = ('Connect 127.0.0.0/8 1-65535', 'Listen 127.0.0.0/8 1-65535', 'Tls *.test 0-65535 System')
 
 
-def reviewed_cases(root, contracts):
-    for case in contracts:
-        if not case.call.endswith('(reviewed)'):
-            yield case
-            continue
-        artifact = os.environ.get('HIRSEL_REVIEWED_HTTP1')
-        if artifact:
-            rows = json.loads(Path(artifact).read_bytes())
-        else:
-            rows = json.loads(subprocess.check_output([
-                sys.executable, root / 'tools/decoder-fuzz/fixtures.py', 'http1',
-                root / 'core/tests/decoder-corpus/http1.json',
-            ]))
-        if not rows:
-            raise ValueError('empty reviewed HTTP projection')
-        for row in rows:
-            yield dataclasses.replace(case, reviewed_id=row['id'],
-                                      reviewed_source=row['source'])
-
-
 def simulation_support(module, *, queue_bytes=None):
     return f"""
 type ContractSimulationWorker: send {{
@@ -534,7 +514,7 @@ def save_row(rows, row, output):
 
 def run(root, compiler, runtime, contracts, engines, output, owners, cc=None, timeout=30, evaluator=None, target=None, emulator=None, sysroot=None, compare_revisions=False, typescript=None, node='node', schedule_runtime=None, record_runtime=None, direct_profile='release', replay=False, agree=False, probe_native_only=False):
     rows = []
-    contracts = list(reviewed_cases(root, contracts))
+    contracts = list(contracts)
     requested_engines = set(engines)
     engines = list(engines)
     profiles = {}
