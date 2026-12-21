@@ -103,13 +103,6 @@ fn wire_output_at(output: WireOutputQueue, i: u64) -> View[WireOutput] in output
     option.unwrap(deque.get(output.items, i))
 }
 
-fn wire_replace_output(mut output: WireOutputQueue, i: u64, take item: WireOutput) -> WireOutput {
-    let charge = wire_item_charge(item)
-    let old = deque.set(mut output.items, i, take item)
-    output.payload_bytes = output.payload_bytes - wire_item_charge(old) + charge
-    take old
-}
-
 fn wire_queue_external(
     mut work: WireWork,
     max_frame: u64,
@@ -574,31 +567,48 @@ fn wire_filter_needed(
     false
 }
 
-fn wire_supersede(mut output: WireOutputQueue, replacing: List[(u32, u64)]) {
-    let mut kept = 0u64
-    for index in 0 .. deque.len(output.items) {
-        if kept == index
-            && !wire_filter_needed(wire_output_at(output, index).generations, replacing, true) {
-            kept += 1u64
-            continue
-        }
-        let empty = WireOutput(
-            frame: Reset(0u64, Holder, 0u64, list.new(), list.new(), list.new()),
-            encoded: list.new(),
-            tapes: list.new(),
-            marks: list.new(),
-            generations: list.new(),
-            external: Managed,
-            check: None,
-        )
-        let queued = wire_replace_output(mut output, index, take empty)
-        if let Some(take current) = wire_superseded(take queued, replacing) {
-            let _ = wire_replace_output(mut output, kept, take current)
-            kept += 1u64
-        }
+fn wire_vacant_output() -> WireOutput {
+    WireOutput(
+        frame: Reset(0u64, Holder, 0u64, list.new(), list.new(), list.new()),
+        encoded: list.new(),
+        tapes: list.new(),
+        marks: list.new(),
+        generations: list.new(),
+        external: Managed,
+        check: None,
+    )
+}
+
+// The slot stays vacant until `wire_settle_output` fills or closes it.
+fn wire_lift_output(mut output: WireOutputQueue, at: u64) -> WireOutput {
+    let item = deque.set(mut output.items, at, wire_vacant_output())
+    output.payload_bytes -= wire_item_charge(item)
+    take item
+}
+
+fn wire_settle_output(mut output: WireOutputQueue, at: u64, take kept: Option[WireOutput]) -> u64 {
+    match take kept {
+        Some(take item) => {
+            output.payload_bytes += wire_item_charge(item)
+            let _ = deque.set(mut output.items, at, take item)
+            at + 1u64
+        },
+        None => {
+            let _ = deque.remove(mut output.items, at)
+            at
+        },
     }
-    while deque.len(output.items) > kept {
-        let _ = wire_pop_back(mut output)
+}
+
+fn wire_supersede(mut output: WireOutputQueue, replacing: List[(u32, u64)]) {
+    let mut at = 0u64
+    while at < deque.len(output.items) {
+        if wire_filter_needed(wire_output_at(output, at).generations, replacing, true) {
+            let queued = wire_lift_output(mut output, at)
+            at = wire_settle_output(mut output, at, wire_superseded(take queued, replacing))
+        } else {
+            at += 1u64
+        }
     }
 }
 
@@ -646,61 +656,109 @@ fn wire_prune_output_seat(
     mut seat: WireServiceSeat,
     publisher: Option[PublisherPost],
     mut output: WireOutputQueue,
-    retired: Option[u32],
 ) {
     if has_retired_event(output, seat.subs) {
-        let version = seat.last
-        result
-            .unwrap(wire_reset_rows_seat(
-            mut seat,
-            publisher,
-            mut output,
-            version,
-            list.new(),
-            list.new(),
-            list.new(),
-        ))
+        wire_reset_retired(mut seat, publisher, mut output)
         return
     }
-    let mut kept = 0u64
-    for index in 0 .. deque.len(output.items) {
-        if kept == index && !wire_prune_needed(wire_output_at(output, index), seat.subs) {
-            kept += 1u64
-            continue
+    let mut at = 0u64
+    while at < deque.len(output.items) {
+        if wire_prune_needed(wire_output_at(output, at), seat.subs) {
+            let queued = wire_lift_output(mut output, at)
+            at = wire_settle_output(mut output, at, wire_current_output(seat.subs, take queued))
+        } else {
+            at += 1u64
         }
-        let empty = WireOutput(
-            frame: Reset(0u64, Holder, 0u64, list.new(), list.new(), list.new()),
-            encoded: list.new(),
-            tapes: list.new(),
-            marks: list.new(),
-            generations: list.new(),
-            external: Managed,
-            check: None,
-        )
-        let queued = wire_replace_output(mut output, index, take empty)
-        if queued.external != External {
-            if let Ended(sub, _) = queued.frame {
-                if retired == Some(sub) {
-                    continue
-                }
-            }
-        }
-        if let Some(take current) = wire_current_output(seat.subs, take queued) {
-            let _ = wire_replace_output(mut output, kept, take current)
-            kept += 1u64
-        }
-    }
-    while deque.len(output.items) > kept {
-        let _ = wire_pop_back(mut output)
     }
 }
 
-fn wire_prune_output[G: send](
-    mut s: WireSession[G],
+fn wire_prune_output[G: send](mut s: WireSession[G], mut output: WireOutputQueue) {
+    wire_prune_output_seat(mut s.seat, s.publisher, mut output)
+}
+
+fn wire_reset_retired(
+    mut seat: WireServiceSeat,
+    publisher: Option[PublisherPost],
     mut output: WireOutputQueue,
-    retired: Option[u32],
 ) {
-    wire_prune_output_seat(mut s.seat, s.publisher, mut output, retired)
+    let version = seat.last
+    result
+        .unwrap(wire_reset_rows_seat(
+        mut seat,
+        publisher,
+        mut output,
+        version,
+        list.new(),
+        list.new(),
+        list.new(),
+    ))
+}
+
+fn wire_ends(item: WireOutput, sub: u32) -> bool noalloc {
+    match item.frame {
+        Ended(ended, _) => ended == sub && item.external != External,
+        _ => false,
+    }
+}
+
+fn wire_stamped(item: WireOutput, sub: u32) -> bool noalloc {
+    for (id, _) in item.generations {
+        if id == sub {
+            return true
+        }
+    }
+    false
+}
+
+// The first item `sub` holds, and whether any of them is an event round.
+fn wire_first_retired(output: WireOutputQueue, sub: u32) -> Option[(u64, bool)] noalloc {
+    let mut first: Option[u64] = None
+    for at in 0u64 .. deque.len(output.items) {
+        let item = wire_output_at(output, at)
+        let stamped = wire_stamped(item, sub)
+        if stamped && item.external == EventRound {
+            return Some((at, true))
+        }
+        if option.is_none(first) && (stamped || wire_ends(item, sub)) {
+            first = Some(at)
+        }
+    }
+    match first {
+        Some(at) => Some((at, false)),
+        None => None,
+    }
+}
+
+// `sub` just left the active list. Every other stamp was settled when its own id left.
+fn wire_retire_output_seat(
+    mut seat: WireServiceSeat,
+    publisher: Option[PublisherPost],
+    mut output: WireOutputQueue,
+    sub: u32,
+) {
+    let Some((from, event)) = wire_first_retired(output, sub) else {
+        return
+    }
+    if event {
+        wire_reset_retired(mut seat, publisher, mut output)
+        return
+    }
+    let mut at = from
+    while at < deque.len(output.items) {
+        let (ends, stamped) = {
+            let item = wire_output_at(output, at)
+            (wire_ends(item, sub), wire_stamped(item, sub))
+        }
+        if ends {
+            let _ = wire_lift_output(mut output, at)
+            at = wire_settle_output(mut output, at, None)
+        } else if stamped {
+            let queued = wire_lift_output(mut output, at)
+            at = wire_settle_output(mut output, at, wire_current_output(seat.subs, take queued))
+        } else {
+            at += 1u64
+        }
+    }
 }
 
 // A content unit's Outcome rows are copied before it is handed out, so a Dropped Reset can
@@ -1702,7 +1760,7 @@ fn wire_stage_update_with_held_core(
                 }
             )
         if wire_queued_bytes(output) + charge > budget {
-            wire_prune_output_seat(mut seat, publisher, mut output, None)
+            wire_prune_output_seat(mut seat, publisher, mut output)
             if wire_queued_bytes(output) + charge > budget {
                 if seat.reset_seen {
                     return Error(1008u16)
