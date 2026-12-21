@@ -1044,11 +1044,154 @@
     add rax, rdx
 .endm
 
+# The start saves the entry stack at native.ENTRY_STACK. The first read finds
+# __vdso_clock_gettime through AT_SYSINFO_EHDR and keeps it at native.VDSO_CLOCK,
+# or 1 when there is none, so later reads make no system call.
 .section .text.mono_ns,"ax"
     push rbp
     mov rbp, rsp
     sub rsp, 16
-    monotonic .Lclock_error
+    and rsp, -16
+    mov r11d, 0x3ffc18
+    mov rax, [r11]
+    test rax, rax
+    jnz .Lmono_known
+    mov eax, 1
+    mov rcx, [r11-8]
+    test rcx, rcx
+    jz .Lmono_keep
+    mov rdx, [rcx]
+    lea rcx, [rcx+rdx*8+16]
+.Lmono_env:
+    mov rdx, [rcx]
+    add rcx, 8
+    test rdx, rdx
+    jnz .Lmono_env
+.Lmono_aux:
+    mov rdx, [rcx]
+    test rdx, rdx
+    jz .Lmono_keep
+    add rcx, 16
+    cmp rdx, 33
+    jne .Lmono_aux
+    mov r8, [rcx-8]
+    test r8, r8
+    jz .Lmono_keep
+    mov rsi, [r8+32]
+    add rsi, r8
+    movzx ecx, WORD PTR [r8+56]
+    movzx edi, WORD PTR [r8+54]
+    mov r10, r8
+    xor r9d, r9d
+    xor edx, edx
+.Lmono_phdr:
+    test ecx, ecx
+    jz .Lmono_phdr_done
+    mov eax, [rsi]
+    cmp eax, 2
+    jne .Lmono_not_dynamic
+    mov r9, [rsi+16]
+.Lmono_not_dynamic:
+    cmp eax, 1
+    jne .Lmono_next_phdr
+    test edx, edx
+    jnz .Lmono_next_phdr
+    mov edx, 1
+    mov r10, r8
+    mov rbx, [rsi+16]
+    sub r10, rbx
+    mov rbx, [rsi+8]
+    add r10, rbx
+.Lmono_next_phdr:
+    add rsi, rdi
+    sub ecx, 1
+    jmp .Lmono_phdr
+.Lmono_phdr_done:
+    mov eax, 1
+    test r9, r9
+    jz .Lmono_keep
+    add r9, r10
+    xor esi, esi
+    xor edi, edi
+    xor r8d, r8d
+.Lmono_dyn:
+    mov rdx, [r9]
+    test rdx, rdx
+    jz .Lmono_dyn_done
+    mov rcx, [r9+8]
+    add rcx, r10
+    cmp rdx, 4
+    cmove r8, rcx
+    cmp rdx, 5
+    cmove rsi, rcx
+    cmp rdx, 6
+    cmove rdi, rcx
+    add r9, 16
+    jmp .Lmono_dyn
+.Lmono_dyn_done:
+    mov eax, 1
+    test rsi, rsi
+    jz .Lmono_keep
+    test rdi, rdi
+    jz .Lmono_keep
+    test r8, r8
+    jz .Lmono_keep
+    mov ecx, [r8+4]
+    movabs rdx, 0x635f6f7364765f5f
+    movabs r8, 0x7465675f6b636f6c
+    movabs r9, 0x000000656d6974
+.Lmono_sym:
+    test ecx, ecx
+    jz .Lmono_keep
+    movzx eax, WORD PTR [rdi+6]
+    test eax, eax
+    jz .Lmono_next_sym
+    mov eax, [rdi]
+    add rax, rsi
+    cmp [rax], rdx
+    jne .Lmono_next_sym
+    cmp [rax+8], r8
+    jne .Lmono_next_sym
+    mov ebx, [rax+16]
+    movzx eax, BYTE PTR [rax+20]
+    shl rax, 32
+    or rax, rbx
+    cmp rax, r9
+    jne .Lmono_next_sym
+    mov rax, [rdi+8]
+    test rax, rax
+    jz .Lmono_next_sym
+    add rax, r10
+    jmp .Lmono_keep
+.Lmono_next_sym:
+    add rdi, 24
+    sub ecx, 1
+    mov eax, 1
+    jmp .Lmono_sym
+.Lmono_keep:
+    mov [r11], rax
+.Lmono_known:
+    cmp rax, 1
+    je .Lmono_system
+    mov edi, 1
+    lea rsi, [rbp-16]
+    call rax
+    test eax, eax
+    jnz .Lclock_error
+    jmp .Lmono_read
+.Lmono_system:
+    mov edi, 1
+    lea rsi, [rbp-16]
+    mov eax, 228
+    syscall
+    test rax, rax
+    js .Lclock_error
+.Lmono_read:
+    mov rax, [rbp-16]
+    mov ecx, 1000000000
+    imul rax, rcx
+    mov rcx, [rbp-8]
+    add rax, rcx
     leave
     finish
 .Lclock_error:
